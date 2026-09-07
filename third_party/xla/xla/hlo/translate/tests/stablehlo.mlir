@@ -1301,7 +1301,7 @@ module {
 // CHECK-NEXT:  %[[Arg_3_4:[^ ]+]] = bf16[] parameter(3)
 // CHECK-NEXT:  %[[Arg_0_1:[^ ]+]] = bf16[16,256] parameter(0)
 // CHECK-NEXT:  %[[Arg_2_3:[^ ]+]] = s32[16,256] parameter(2)
-// CHECK-NEXT:  %[[sort_11:[^ ]+]] = (bf16[16,256], s32[16,256]) sort(%[[Arg_0_1]], %[[Arg_2_3]]), dimensions={1}, to_apply=%[[$top_k_gt_comparator_5]], metadata=
+// CHECK-NEXT:  %[[sort_11:[^ ]+]] = (bf16[16,256], s32[16,256]) sort(%[[Arg_0_1]], %[[Arg_2_3]]), dimensions={1}, is_stable=true, to_apply=%[[$top_k_gt_comparator_5]], metadata=
 // CHECK-NEXT:  %[[get_tuple_element_12:[^ ]+]] = bf16[16,256] get-tuple-element(%[[sort_11]]), index=0, metadata=
 // CHECK-NEXT:  %[[slice_13:[^ ]+]] = bf16[16,4] slice(%[[get_tuple_element_12]]), slice={[0:16], [0:4]}, metadata=
 // CHECK-NEXT:  %[[get_tuple_element_14:[^ ]+]] = s32[16,256] get-tuple-element(%[[sort_11]]), index=1, metadata=
@@ -1897,7 +1897,7 @@ module {
 // CHECK:       %[[$region_0_4:[^ ]+]]
 // CHECK-NEXT:  %[[Arg_0_5:[^ ]+]] = f32[] parameter(0)
 // CHECK-NEXT:  %[[Arg_1_6:[^ ]+]] = f32[] parameter(1)
-// CHECK-NEXT:  ROOT %[[compare_7:[^ ]+]] = pred[] compare(%[[Arg_0_5]], %[[Arg_1_6]]), direction=GE, type=TOTALORDER, metadata=
+// CHECK-NEXT:  ROOT %[[compare_7:[^ ]+]] = pred[] compare(%[[Arg_0_5]], %[[Arg_1_6]]), direction=GE, order=TOTAL, metadata=
 
 // CHECK:       %[[$region_1_8:[^ ]+]]
 // CHECK-NEXT:  %[[Arg_0_9:[^ ]+]] = f32[] parameter(0)

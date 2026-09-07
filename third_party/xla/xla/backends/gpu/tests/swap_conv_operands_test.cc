@@ -26,6 +26,7 @@ limitations under the License.
 #include "xla/hlo/testlib/filecheck.h"
 #include "xla/stream_executor/device_description.h"
 #include "xla/tests/hlo_pjrt_interpreter_reference_mixin.h"
+#include "xla/xla.pb.h"
 
 namespace xla::gpu {
 namespace {
@@ -33,6 +34,13 @@ namespace {
 class SwapConvOperandsTest
     : public HloInterpreterReferenceMixin<HloPjRtGpuTestBase> {
  public:
+  DebugOptions GetDebugOptionsForTest() const override {
+    DebugOptions debug_options = HloInterpreterReferenceMixin<
+        HloPjRtGpuTestBase>::GetDebugOptionsForTest();
+    debug_options.set_xla_gpu_experimental_enable_conv_fusion(false);
+    return debug_options;
+  }
+
   void MatchOptimizedHlo(absl::string_view hlo,
                          absl::string_view expected_hlo) {
     ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> optimized_module,
@@ -132,7 +140,7 @@ ENTRY %conv3DBackpropInputV2(arg0.1: f32[3,3,3,2,3]) -> f32[2,4,3,3,2] {
 
   MatchOptimizedHlo(hlo_text,
                     R"(
-// CHECK: {{.*(custom-call|convolution)\(}}f32[2,3,2,2,2]{4,3,2,1,0} {{[^ ]+}}, f32[3,2,3,3,3]{4,3,2,1,0} {{[^ ]+}}), window={size=3x3x3 {{(stride=2x2x2 pad=0_0x1_1x1_1|pad=2_1x1_1x1_1 lhs_dilate=2x2x2)}}
+// CHECK: {{.*(custom-call|convolution)\(}}f32[2,3,2,2,2]{4,3,2,1,0} {{[^ ]+}}, f32[3,2,3,3,3]{4,3,2,1,0} {{[^ ]+}}), window={size=3x3x3 {{(stride=2x2x2 pad=0_0x1_1x1_1|pad=2_2x1_1x1_1 lhs_dilate=2x2x2)}}
 // CHECK: {{(__cudnn\$convBackwardInput|__cudnn\$fusion)}}
     )");
   EXPECT_TRUE(RunAndCompare(hlo_text, ErrorSpec{1e-5, 1e-5}));

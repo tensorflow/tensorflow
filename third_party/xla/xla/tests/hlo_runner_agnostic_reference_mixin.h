@@ -27,9 +27,9 @@ limitations under the License.
 #include "absl/base/nullability.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
+#include "absl/status/status_macros.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
-#include "xla/tsl/platform/status_macros.h"
 #include "xla/error_spec.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/testlib/verified_hlo_module.h"
@@ -127,11 +127,10 @@ class HloRunnerAgnosticReferenceMixin : public T {
       const std::function<void(HloModule*)>& reference_preprocessor = nullptr,
       const std::function<void(HloModule*)>& test_preprocessor = nullptr,
       const std::optional<int64_t> args_max_bits_of_precision = std::nullopt) {
+    FakeArgumentsOptions options;
+    options.max_bits_of_precision = args_max_bits_of_precision;
     const absl::StatusOr<std::vector<Literal>> fake_arguments =
-        MakeFakeArguments(module.get(), /*pseudo_random=*/true,
-                          /*use_large_range=*/false,
-                          /*treat_gte_as_data_formatting=*/false,
-                          args_max_bits_of_precision);
+        MakeFakeArguments(module.get(), options);
     if (!fake_arguments.ok()) {
       return ::testing::AssertionFailure() << fake_arguments.status().message();
     }
@@ -210,7 +209,7 @@ class HloRunnerAgnosticReferenceMixin : public T {
             "reference preprocessor must not modify the program shape");
       }
     }
-    RETURN_IF_ERROR(this->verifier().Run(reference_module.get()).status());
+    ABSL_RETURN_IF_ERROR(this->verifier().Run(reference_module.get()).status());
     return std::move(reference_module);
   }
 
@@ -223,10 +222,10 @@ class HloRunnerAgnosticReferenceMixin : public T {
       const std::optional<ErrorSpec>& error, bool run_hlo_passes,
       const std::function<void(HloModule*)>& reference_preprocessor = nullptr,
       const std::function<void(HloModule*)>& test_preprocessor = nullptr) {
-    RETURN_IF_ERROR(this->verifier().Run(module.get()).status());
-    ASSIGN_OR_RETURN(std::unique_ptr<HloModule> reference_module,
+    ABSL_RETURN_IF_ERROR(this->verifier().Run(module.get()).status());
+    ABSL_ASSIGN_OR_RETURN(std::unique_ptr<HloModule> reference_module,
                      MakeReferenceModule(*module, reference_preprocessor));
-    RETURN_IF_ERROR(this->PreprocessModuleForTestRunner(module.get()));
+    ABSL_RETURN_IF_ERROR(this->PreprocessModuleForTestRunner(module.get()));
     if (test_preprocessor != nullptr) {
       test_preprocessor(module.get());
     }
