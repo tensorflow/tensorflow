@@ -25,6 +25,7 @@ limitations under the License.
 #include <gtest/gtest.h>
 #include "absl/status/status.h"
 #include "absl/status/status_matchers.h"
+#include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/mutex.h"
 #include "llvm/TargetParser/Host.h"
@@ -45,12 +46,14 @@ limitations under the License.
 #include "xla/tsl/protobuf/error_codes.pb.h"
 #include "xla/tsl/protobuf/status.pb.h"
 #include "xla/util.h"
+#include "xla/xla.pb.h"
 #include "tsl/platform/path.h"
 #include "tsl/platform/protobuf.h"
 
 namespace xla {
 namespace {
 
+using ::testing::Contains;
 using ::testing::HasSubstr;
 using ::testing::IsEmpty;
 using ::testing::IsNull;
@@ -445,6 +448,107 @@ TEST_F(XlaCompileLibTest, LoadAutotuneDataCpu) {
 
   EXPECT_THAT(internal::LoadAutotuneDataFromModule(&mod, BackendType::kCpu),
               absl_testing::IsOkAndHolds(false));
+}
+
+constexpr absl::string_view kLibmHlo = R"(
+HloModule libm_ops
+
+ENTRY main {
+  a = f32[4] parameter(0)
+  b = f32[4] parameter(1)
+  e = f32[4] exponential(a)
+  l = f32[4] log(e)
+  p = f32[4] power(l, b)
+  at = f32[4] atan2(p, b)
+  th = f32[4] tanh(at)
+  sn = f32[4] sine(th)
+  cs = f32[4] cosine(sn)
+  rm = f32[4] remainder(cs, b)
+  ROOT out = f32[4] cbrt(rm)
+}
+)";
+
+bool HostSupportsSharedObject() {
+  llvm::Triple host(llvm::sys::getProcessTriple());
+  return host.isOSBinFormatELF() && !host.isX32() &&
+         (host.getArch() == llvm::Triple::x86_64 ||
+          host.getArch() == llvm::Triple::aarch64);
+}
+
+TEST_F(XlaCompileLibTest,
+       CompileExecutableWithoutSharedObjectFlagOmitsSharedObject) {
+  CompilationResult result;
+  ASSERT_OK_AND_ASSIGN(
+      std::string serialized,
+      CompileExecutable(std::move(module_), BackendType::kCpu,
+                        /*gpu_target_config=*/std::nullopt,
+                        /*cpu_target_config=*/std::nullopt,
+                        /*num_partitions=*/1, /*num_replicas=*/1, result));
+
+  cpu::CompilationResultProto proto;
+  ASSERT_TRUE(proto.ParseFromString(serialized));
+  EXPECT_THAT(proto.object_files(), Not(IsEmpty()));
+  EXPECT_FALSE(proto.has_shared_object());
+}
+
+TEST_F(XlaCompileLibTest, CompileExecutableWithSharedObject) {
+  if (!HostSupportsSharedObject()) {
+    GTEST_SKIP() << "Shared objects are not supported on "
+                 << llvm::sys::getProcessTriple();
+  }
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> libm_module,
+                       ParseAndReturnVerifiedModule(kLibmHlo));
+  libm_module->mutable_config()
+      .mutable_debug_options()
+      .set_xla_cpu_aot_emit_shared_object(true);
+
+  CompilationResult result;
+  ASSERT_OK_AND_ASSIGN(
+      std::string serialized,
+      CompileExecutable(std::move(libm_module), BackendType::kCpu,
+                        /*gpu_target_config=*/std::nullopt,
+                        /*cpu_target_config=*/std::nullopt,
+                        /*num_partitions=*/1, /*num_replicas=*/1, result));
+
+  cpu::CompilationResultProto proto;
+  ASSERT_TRUE(proto.ParseFromString(serialized));
+  EXPECT_THAT(proto.object_files(), Not(IsEmpty()));
+  ASSERT_TRUE(proto.has_shared_object());
+  EXPECT_THAT(proto.shared_object().contents(), Not(IsEmpty()));
+  EXPECT_THAT(proto.shared_object().imports(), Not(IsEmpty()));
+}
+
+TEST_F(XlaCompileLibTest, CompileExecutableWithSharedObjectAndMsan) {
+  if (!HostSupportsSharedObject() || !HostSupportsMsan()) {
+    GTEST_SKIP() << "Shared objects with msan are not supported on "
+                 << llvm::sys::getProcessTriple();
+  }
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> libm_module,
+                       ParseAndReturnVerifiedModule(kLibmHlo));
+  libm_module->mutable_config()
+      .mutable_debug_options()
+      .set_xla_cpu_aot_emit_shared_object(true);
+
+  CompilationResult result;
+  ASSERT_OK_AND_ASSIGN(
+      std::string serialized,
+      CompileExecutable(std::move(libm_module), BackendType::kCpu,
+                        /*gpu_target_config=*/std::nullopt,
+                        /*cpu_target_config=*/std::nullopt,
+                        /*num_partitions=*/1, /*num_replicas=*/1, result,
+                        /*target_platform_version=*/"",
+                        /*use_attached_device=*/false,
+                        CpuSanitizerOptions{/*sanitize_memory=*/true,
+                                            /*sanitize_memory_track_origins=*/
+                                            0}));
+
+  cpu::CompilationResultProto proto;
+  ASSERT_TRUE(proto.ParseFromString(serialized));
+  EXPECT_THAT(proto.object_files(), Not(IsEmpty()));
+  ASSERT_TRUE(proto.has_shared_object());
+  EXPECT_THAT(proto.shared_object().contents(), Not(IsEmpty()));
+  EXPECT_THAT(proto.shared_object().imports(),
+              Contains("__xla_cpu_runtime_emutls_get_address"));
 }
 
 }  // namespace

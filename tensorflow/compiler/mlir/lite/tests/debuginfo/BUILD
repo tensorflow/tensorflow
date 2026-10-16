@@ -69,6 +69,7 @@ py_binary(
     ),
     main = "saved_model_error.py",
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow:tensorflow_py",
         "@absl_py//absl:app",
@@ -87,6 +88,7 @@ py_binary(
     ),
     main = "concrete_function_error.py",
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow:tensorflow_py",
         "@absl_py//absl:app",

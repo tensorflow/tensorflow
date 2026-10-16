@@ -77,6 +77,7 @@ py_test(
         "//xla/hlo/tools:hlo-opt",
     ],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//xla/hlo/tools:generate_hlo_test_checks_lib",
         "@absl_py//absl/testing:absltest",

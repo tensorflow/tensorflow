@@ -2927,6 +2927,54 @@ TEST_F(LayoutAssignmentTest, CloneConditionalComputationWithMultipleCallsites) {
   ASSERT_NE(branch_comp_clone, nullptr);
 }
 
+TEST_F(LayoutAssignmentTest, CloneConditionalComputationDeterministicOrder) {
+  constexpr absl::string_view kModuleStr = R"hlo(
+  HloModule test
+
+  %branch_comp (param: f32[2,8]) -> f32[2,8] {
+    %param = f32[2,8] parameter(0)
+    %c1 = f32[2,8] constant({{1, 1, 1, 1, 1, 1, 1, 1}, {1, 1, 1, 1, 1, 1, 1, 1}})
+    ROOT %add = f32[2,8] add(%param, %c1)
+  }
+
+  %other_branch (param: f32[2,8]) -> f32[2,8] {
+    ROOT %param = f32[2,8] parameter(0)
+  }
+
+  ENTRY %main (param0: f32[2,8], pred0: pred[], pred1: pred[], pred2: pred[]) -> f32[2,8] {
+    %param0 = f32[2,8] parameter(0)
+    %pred0 = pred[] parameter(1)
+    %pred1 = pred[] parameter(2)
+    %pred2 = pred[] parameter(3)
+    %cond1 = f32[2,8] conditional(%pred0, %param0, %param0), true_computation=%branch_comp, false_computation=%other_branch
+    %cond2 = f32[2,8] conditional(%pred1, %param0, %param0), true_computation=%branch_comp, false_computation=%other_branch
+    %cond3 = f32[2,8] conditional(%pred2, %param0, %param0), true_computation=%branch_comp, false_computation=%other_branch
+    %sum1 = f32[2,8] add(%cond1, %cond2)
+    ROOT %sum2 = f32[2,8] add(%sum1, %cond3)
+  }
+  )hlo";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> m,
+                       ParseAndReturnVerifiedModule(kModuleStr));
+  ComputationLayout* computation_layout = m->mutable_entry_computation_layout();
+  LayoutAssignment layout_assignment(computation_layout);
+  ASSERT_OK(layout_assignment.Run(m.get()).status());
+
+  const HloInstruction* cond1 = FindInstruction(m.get(), "cond1");
+  const HloInstruction* cond2 = FindInstruction(m.get(), "cond2");
+  const HloInstruction* cond3 = FindInstruction(m.get(), "cond3");
+  ASSERT_NE(cond1, nullptr);
+  ASSERT_NE(cond2, nullptr);
+  ASSERT_NE(cond3, nullptr);
+
+  EXPECT_EQ(cond1->branch_computation(0)->name(), "branch_comp");
+  EXPECT_EQ(cond2->branch_computation(0)->name(), "branch_comp.clone");
+  EXPECT_EQ(cond3->branch_computation(0)->name(), "branch_comp.clone.1");
+  EXPECT_EQ(cond1->branch_computation(1)->name(), "other_branch");
+  EXPECT_EQ(cond2->branch_computation(1)->name(), "other_branch.clone");
+  EXPECT_EQ(cond3->branch_computation(1)->name(), "other_branch.clone.1");
+}
+
 TEST_F(LayoutAssignmentTest, SharedBranchComputationMismatch) {
   // LayoutAssignment forces all conditional branches to match the expected
   // layout from the largest branch (the branch computation with the highest

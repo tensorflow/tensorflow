@@ -76,6 +76,7 @@ tf_proto_library(
 #     name = "split_gen",
 #     srcs = ["split_gen.py"],
 #     strict_deps = True,
+#     type_checking = False,
 #     deps = [
 #         ":test_message_proto_py_pb2",
 #         "//tensorflow/python/lib/io:file_io",
@@ -92,6 +93,7 @@ tf_proto_library(
 #     name = "split_graph_def_gen",
 #     srcs = ["split_graph_def_gen.py"],
 #     strict_deps = True,
+#     type_checking = False,
 #     deps = [
 #         "//tensorflow/core:protos_all_py",
 #         "//tensorflow/python/lib/io:file_io",
@@ -108,6 +110,7 @@ tf_proto_library(
 #     name = "split_saved_model_gen",
 #     srcs = ["split_saved_model_gen.py"],
 #     strict_deps = True,
+#     type_checking = False,
 #     deps = [
 #         "//tensorflow/core:protos_all_py",
 #         "//tensorflow/python/lib/io:file_io",
@@ -124,6 +127,7 @@ tf_proto_library(
 #     name = "many_field_gen",
 #     srcs = ["many_field_gen.py"],
 #     strict_deps = True,
+#     type_checking = False,
 #     deps = [
 #         ":test_message_proto_py_pb2",
 #         "//tensorflow/python/lib/io:file_io",

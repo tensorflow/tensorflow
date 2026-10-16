@@ -30,6 +30,7 @@ package(
 py_library(
     name = "trackable",
     strict_deps = True,
+    type_checking = False,
     visibility = [
         "//tensorflow:internal",
         "//third_party/py/tf_agents:__subpackages__",
@@ -54,12 +55,14 @@ py_library(
     name = "trackable_init",
     srcs = ["__init__.py"],
     strict_deps = True,
+    type_checking = False,
 )
 
 py_library(
     name = "base",
     srcs = ["base.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":constants",
         "//tensorflow/python/eager:context",
@@ -89,12 +92,14 @@ py_library(
     name = "constants",
     srcs = ["constants.py"],
     strict_deps = True,
+    type_checking = False,
 )
 
 py_library(
     name = "converter",
     srcs = ["converter.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":base",
         ":data_structures",
@@ -109,6 +114,7 @@ py_library(
     name = "trackable_utils",
     srcs = ["trackable_utils.py"],
     strict_deps = True,
+    type_checking = False,
 )
 
 tf_py_strict_test(
@@ -124,6 +130,7 @@ py_library(
     name = "base_delegate",
     srcs = ["base_delegate.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow/python/util:tf_export",
     ],
@@ -151,6 +158,7 @@ py_library(
     name = "asset",
     srcs = ["asset.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":base",
         "//tensorflow/python/eager:context",
@@ -169,6 +177,7 @@ py_library(
     name = "autotrackable",
     srcs = ["autotrackable.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = ["//visibility:public"],
     deps = [
         ":base",
@@ -199,6 +208,7 @@ py_library(
     name = "resource",
     srcs = ["resource.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = [
         "//intelligence/climate_foundations/vlm/export:__subpackages__",
         "//tensorflow:internal",
@@ -231,6 +241,7 @@ py_library(
     name = "layer_utils",
     srcs = ["layer_utils.py"],
     strict_deps = True,
+    type_checking = False,
     deps = ["//tensorflow/python/util:object_identity"],
 )
 
@@ -238,6 +249,7 @@ py_library(
     name = "data_structures",
     srcs = ["data_structures.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":base",
         ":layer_utils",
@@ -282,6 +294,7 @@ py_library(
     name = "python_state",
     srcs = ["python_state.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":base",
         "//tensorflow/python/framework:constant_op",

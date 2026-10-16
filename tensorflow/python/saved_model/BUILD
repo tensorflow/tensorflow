@@ -32,6 +32,7 @@ py_library(
     name = "saved_model",
     srcs = ["saved_model.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = ["//visibility:public"],
     deps = [
         ":builder",
@@ -56,6 +57,7 @@ py_library(
     name = "constants",
     srcs = ["constants.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":pywrap_saved_model",
         "//tensorflow/python/util:tf_export",
@@ -66,6 +68,7 @@ py_library(
     name = "signature_constants",
     srcs = ["signature_constants.py"],
     strict_deps = True,
+    type_checking = False,
     deps = ["//tensorflow/python/util:tf_export"],
 )
 
@@ -73,6 +76,7 @@ py_library(
     name = "tag_constants",
     srcs = ["tag_constants.py"],
     strict_deps = True,
+    type_checking = False,
     deps = ["//tensorflow/python/util:tf_export"],
 )
 
@@ -83,6 +87,7 @@ py_library(
         "builder_impl.py",
     ],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":fingerprinting_utils",
         ":path_helpers",
@@ -111,6 +116,7 @@ py_library(
         "loader_impl.py",
     ],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":constants",
         ":path_helpers",
@@ -156,6 +162,7 @@ py_library(
     name = "simple_save",
     srcs = ["simple_save.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":builder",
         ":signature_constants",
@@ -174,6 +181,7 @@ py_library(
         "main_op_impl.py",
     ],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow/python/framework:ops",
         "//tensorflow/python/ops:control_flow_ops",
@@ -228,6 +236,7 @@ py_library(
     name = "path_helpers",
     srcs = ["path_helpers.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":constants",
         "//tensorflow/python/lib/io:file_io",
@@ -242,6 +251,7 @@ py_library(
         "utils_impl.py",
     ],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":nested_structure_coder",
         "//tensorflow/core:protos_all_py",
@@ -289,6 +299,7 @@ py_library(
         "signature_def_utils_impl.py",
     ],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":signature_constants",
         ":utils",
@@ -339,6 +350,7 @@ py_library(
     name = "signature_serialization",
     srcs = ["signature_serialization.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":function_serialization",
         ":revived_types",
@@ -361,6 +373,7 @@ py_library(
     name = "save_context",
     srcs = ["save_context.py"],
     strict_deps = True,
+    type_checking = False,
 )
 
 tf_py_strict_test(
@@ -378,6 +391,7 @@ py_library(
     name = "save",
     srcs = ["save.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":builder",
         ":fingerprinting_utils",
@@ -442,6 +456,7 @@ py_library(
         "tracing_utils.py",
     ],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow/python/checkpoint:saveable_compat",
         "//tensorflow/python/checkpoint:tensor_callable",
@@ -530,6 +545,7 @@ py_library(
     tags = [
         "ignore_for_dep=third_party.py.tf_keras.optimizers.optimizer_v2",
     ],
+    type_checking = False,
     deps = [
         ":fingerprinting",
         ":fingerprinting_utils",
@@ -583,6 +599,7 @@ py_library(
     name = "load_v1_in_v2",
     srcs = ["load_v1_in_v2.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":function_deserialization",
         ":loader",
@@ -732,6 +749,7 @@ py_library(
     name = "revived_types",
     srcs = ["revived_types.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow/core:protos_all_py",
         "//tensorflow/python/trackable:data_structures",
@@ -754,6 +772,7 @@ py_library(
     name = "function_serialization",
     srcs = ["function_serialization.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":nested_structure_coder",
         "//tensorflow/core:protos_all_py",
@@ -770,6 +789,7 @@ py_library(
     name = "function_deserialization",
     srcs = ["function_deserialization.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":nested_structure_coder",
         "//tensorflow/core:protos_all_py",
@@ -800,6 +820,7 @@ py_library(
     name = "nested_structure_coder",
     srcs = ["nested_structure_coder.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow/core:protos_all_py",
         "//tensorflow/python/framework:dtypes",
@@ -839,6 +860,7 @@ py_library(
     name = "save_options",
     srcs = ["save_options.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow/python/checkpoint/sharding:sharding_util",
         "//tensorflow/python/util:compat",
@@ -850,6 +872,7 @@ py_library(
     name = "load_options",
     srcs = ["load_options.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":save_options",
         "//tensorflow/python/util:tf_export",
@@ -860,6 +883,7 @@ py_library(
     name = "method_name_updater",
     srcs = ["method_name_updater.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":constants",
         ":loader",
@@ -1040,6 +1064,7 @@ py_library(
     name = "fingerprinting",
     srcs = ["fingerprinting.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":pywrap_saved_model",
         "//tensorflow/core:protos_all_py",
@@ -1051,6 +1076,7 @@ py_library(
     name = "fingerprinting_utils",
     srcs = ["fingerprinting_utils.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":fingerprinting",
         ":pywrap_saved_model",

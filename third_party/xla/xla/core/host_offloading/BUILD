@@ -377,6 +377,23 @@ cc_library(
     alwayslink = True,
 )
 
+strict_cc_test(
+    name = "hlo_host_device_type_call_wrapper_test",
+    srcs = ["hlo_host_device_type_call_wrapper_test.cc"],
+    deps = [
+        ":hlo_host_device_type_call_wrapper",
+        "//xla/hlo/ir:hlo",
+        "//xla/hlo/testlib:hlo_hardware_independent_test_base",
+        "//xla/hlo/testlib:verified_hlo_module",
+        "//xla/service:memory_annotations_hdr",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
 cc_library(
     name = "host_compute_asyncifier",
     srcs = [

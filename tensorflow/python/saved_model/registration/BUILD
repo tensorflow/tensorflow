@@ -29,6 +29,7 @@ py_library(
     name = "registration",
     srcs = ["__init__.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":registration_lib",
     ],
@@ -40,6 +41,7 @@ py_library(
         "registration.py",
     ],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow/python/util:tf_inspect",
         "@absl_py//absl/logging",
@@ -91,6 +93,7 @@ py_library(
         "test_util.py",
     ],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":registration_lib",
     ],

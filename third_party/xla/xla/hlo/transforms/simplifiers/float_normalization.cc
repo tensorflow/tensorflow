@@ -322,10 +322,15 @@ absl::Status FloatNormalizationVisitor::ConvertCalledComputations(
     HloInstruction* hlo,
     absl::Span<HloComputation* const> low_precision_called_comps) {
   absl::flat_hash_map<HloComputation*, HloComputation*> cloned_computations;
-  for (auto& comp : low_precision_called_comps) {
-    auto cloned = comp->parent()->AddEmbeddedComputation(comp->Clone());
-    cloned_computations[comp] = cloned;
-    changed_ = true;
+  std::vector<HloComputation*> ordered_cloned_computations;
+  ordered_cloned_computations.reserve(low_precision_called_comps.size());
+  for (HloComputation* comp : low_precision_called_comps) {
+    auto [it, inserted] = cloned_computations.try_emplace(comp, nullptr);
+    if (inserted) {
+      it->second = comp->parent()->AddEmbeddedComputation(comp->Clone());
+      ordered_cloned_computations.push_back(it->second);
+      changed_ = true;
+    }
   }
   hlo->ReplaceCalledComputations([&](HloComputation* comp) {
     auto it = cloned_computations.find(comp);
@@ -334,8 +339,7 @@ absl::Status FloatNormalizationVisitor::ConvertCalledComputations(
     }
     return comp;
   });
-  for (auto& comp_pair : cloned_computations) {
-    auto comp = comp_pair.second;
+  for (HloComputation* comp : ordered_cloned_computations) {
     ABSL_RETURN_IF_ERROR(InsertConvertAfterOutput(comp->root_instruction(),
                                              LowPrecisionType(),
                                              HighPrecisionType(), comp));

@@ -1097,5 +1097,62 @@ TEST_F(FloatNormalizationTest, S4PopulationCountNotNormalized) {
       S4);
 }
 
+TEST_F(FloatNormalizationTest, ConvertCalledComputationsDeterministicOrder) {
+  constexpr absl::string_view kHlo = R"(
+    HloModule select_and_scatter_normalization
+
+    ge_select {
+      lhs = bf16[] parameter(0)
+      rhs = bf16[] parameter(1)
+      diff = bf16[] subtract(lhs, rhs)
+      diff_f32 = f32[] convert(diff)
+      zero = f32[] constant(0)
+      ROOT cmp = pred[] compare(diff_f32, zero), direction=GE
+    }
+
+    add_scatter {
+      lhs = bf16[] parameter(0)
+      rhs = bf16[] parameter(1)
+      ROOT add = bf16[] add(lhs, rhs)
+    }
+
+    ENTRY main {
+      operand = bf16[4] parameter(0)
+      source = bf16[2] parameter(1)
+      init = bf16[] parameter(2)
+      ROOT sas = bf16[4] select-and-scatter(operand, source, init),
+          window={size=2 stride=2}, select=ge_select, scatter=add_scatter
+    })";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  EXPECT_TRUE(Normalize(module.get(), BF16, F32));
+
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  ASSERT_EQ(root->opcode(), HloOpcode::kConvert);
+  const HloInstruction* sas = root->operand(0);
+  ASSERT_EQ(sas->opcode(), HloOpcode::kSelectAndScatter);
+
+  const HloComputation* select_comp = sas->select();
+  const HloComputation* scatter_comp = sas->scatter();
+  EXPECT_EQ(select_comp->name(), "ge_select.clone");
+  EXPECT_EQ(scatter_comp->name(), "add_scatter.clone");
+
+  // Converts are inserted into ge_select.clone before add_scatter.clone in
+  // called_computations() order, producing deterministic uniquified names.
+  ASSERT_EQ(select_comp->parameter_instruction(0)->user_count(), 1);
+  ASSERT_EQ(select_comp->parameter_instruction(1)->user_count(), 1);
+  EXPECT_EQ(select_comp->parameter_instruction(0)->users()[0]->name(),
+            "convert.4");
+  EXPECT_EQ(select_comp->parameter_instruction(1)->users()[0]->name(),
+            "convert.5");
+  EXPECT_EQ(scatter_comp->root_instruction()->name(), "convert.6");
+  ASSERT_EQ(scatter_comp->parameter_instruction(0)->user_count(), 1);
+  ASSERT_EQ(scatter_comp->parameter_instruction(1)->user_count(), 1);
+  EXPECT_EQ(scatter_comp->parameter_instruction(0)->users()[0]->name(),
+            "convert.7");
+  EXPECT_EQ(scatter_comp->parameter_instruction(1)->users()[0]->name(),
+            "convert.8");
+}
+
 }  // namespace
 }  // namespace xla

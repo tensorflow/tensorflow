@@ -89,6 +89,7 @@ py_test(
     main = "status_casters_test.py",
     strict_deps = True,
     tags = ["no_oss"],
+    type_checking = False,
     deps = [
         ":status_casters_ext",
         "@absl_py//absl/testing:absltest",
@@ -165,6 +166,7 @@ py_test(
     main = "bytes_dtype_test.py",
     strict_deps = True,
     tags = ["no_oss"],
+    type_checking = False,
     deps = [
         ":bytes_dtype_test_ext",
         "//third_party/py/numpy",
@@ -630,6 +632,7 @@ py_test(
         "no_oss",
         "optonly",
     ],
+    type_checking = False,
     deps =
         if_google([
             "//third_party/py/jax",
@@ -857,6 +860,7 @@ py_test(
     main = "xla_compiler_test.py",
     strict_deps = True,
     tags = ["no_oss"],
+    type_checking = False,
     deps = [
         ":xla_extension",
         "//third_party/py/numpy",
@@ -887,6 +891,7 @@ py_test(
     name = "xla_transform_test",
     srcs = ["xla_transform_test.py"],
     tags = ["no_oss"],
+    type_checking = False,
     deps = [
         ":xla_extension",
         ":xla_transform",
@@ -901,6 +906,7 @@ py_test(
     main = "xla_hlo_test.py",
     strict_deps = True,
     tags = ["no_oss"],
+    type_checking = False,
     deps = [
         ":_hlo",
         ":xla_client",

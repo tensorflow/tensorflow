@@ -63,6 +63,7 @@ py_library(
     name = "xla_test",
     testonly = 1,
     srcs = ["xla_test.py"],
+    type_checking = False,
     visibility = [":friends"],
     deps = [
         "//tensorflow/core:protos_all_py",
@@ -91,6 +92,7 @@ py_library(
         "test_utils.py",
     ],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//third_party/py/numpy",
         "@six_archive//:six",
@@ -104,6 +106,7 @@ py_test(
     tags = [
         "no_pip",  # TODO(b/149738646): fix pip install so these tests run on kokoro pip
     ],
+    type_checking = False,
     deps = [
         ":xla_test",
         "//tensorflow/python/platform:client_testlib",
@@ -3036,6 +3039,7 @@ py_library(
     testonly = 1,
     srcs = ["lstm.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow/python/framework:dtypes",
         "//tensorflow/python/framework:ops",

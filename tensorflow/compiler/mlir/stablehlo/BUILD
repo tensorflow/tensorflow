@@ -80,6 +80,7 @@ py_test(
     name = "stablehlo_test",
     srcs = ["stablehlo_test.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":stablehlo",
         #internal proto upb dep

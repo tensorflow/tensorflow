@@ -21,17 +21,22 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include "absl/base/casts.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
+#include "absl/types/any_span.h"
 #include "llvm/TargetParser/Host.h"
+#include "xla/backends/cpu/codegen/ir_compiler.h"
+#include "xla/backends/cpu/codegen/shared_object_linker.h"
 #include "xla/backends/cpu/target_machine_options.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/service/compiled_module.h"
 #include "xla/service/compiler.h"
 #include "xla/service/cpu/cpu_aot_compilation_result.h"
 #include "xla/service/cpu/cpu_compiler.h"
+#include "xla/service/cpu/executable.pb.h"
 #include "xla/service/executable.h"
 #include "xla/service/xla_compile_result.pb.h"
 
@@ -84,33 +89,51 @@ absl::StatusOr<std::string> AotCompileCpuExecutable(
         absl::StrCat("sanitize_memory_track_origins must be 0, 1 or 2; got ",
                      sanitizer_options.sanitize_memory_track_origins));
   }
+  const bool emit_shared_object =
+      hlo_module->config().debug_options().xla_cpu_aot_emit_shared_object();
+  const bool sanitize_memory =
+      sanitizer_options.sanitize_memory ||
+      sanitizer_options.sanitize_memory_track_origins > 0;
   cpu::CpuCompiler cpu_compiler;
 
-  if (sanitizer_options.sanitize_memory ||
-      sanitizer_options.sanitize_memory_track_origins > 0) {
+  std::unique_ptr<CompiledModule> aot_result;
+  if (sanitize_memory) {
     ABSL_ASSIGN_OR_RETURN(
-        std::unique_ptr<CompiledModule> aot_result,
+        aot_result,
         CompileSanitized(cpu_compiler, std::move(hlo_module),
                          std::move(target_config), sanitizer_options));
     if (result != nullptr) {
       *result->mutable_hlo_module() = aot_result->optimized_module()->ToProto();
     }
-    return aot_result->SerializeAsString();
+  } else {
+    Compiler::CompileOptions compile_options;
+    if (target_config.has_value()) {
+      compile_options.cpu_target_config =
+          Compiler::CpuTargetConfig(*target_config);
+    }
+    ABSL_ASSIGN_OR_RETURN(std::vector<std::unique_ptr<Executable>> executables,
+                     cpu_compiler.Compile(std::move(hlo_module), {nullptr},
+                                          compile_options));
+    if (result != nullptr && !executables.empty()) {
+      *result->mutable_hlo_module() = executables[0]->module().ToProto();
+    }
+    ABSL_ASSIGN_OR_RETURN(aot_result, cpu_compiler.Export(executables[0].get()));
   }
 
-  Compiler::CompileOptions compile_options;
-  if (target_config.has_value()) {
-    compile_options.cpu_target_config =
-        Compiler::CpuTargetConfig(*target_config);
+  if (emit_shared_object) {
+    auto* cpu_aot_result =
+        absl::down_cast<cpu::CpuAotCompilationResult*>(aot_result.get());
+    const cpu::CompilationResultProto& proto = cpu_aot_result->proto();
+    ABSL_ASSIGN_OR_RETURN(cpu::SharedObjectProto shared_object,
+                     cpu::LinkSharedObject(
+                         proto.object_files(),
+                         absl::AnySpan<const std::string>(
+                             proto.compiled_symbols(), &cpu::SymbolProto::name),
+                         proto.target_machine_options().triple(),
+                         /*allow_msan_symbols=*/sanitize_memory ||
+                             cpu::IrCompiler::HostMsanEnabled()));
+    cpu_aot_result->set_shared_object(std::move(shared_object));
   }
-  ABSL_ASSIGN_OR_RETURN(
-      std::vector<std::unique_ptr<Executable>> executables,
-      cpu_compiler.Compile(std::move(hlo_module), {nullptr}, compile_options));
-  if (result != nullptr && !executables.empty()) {
-    *result->mutable_hlo_module() = executables[0]->module().ToProto();
-  }
-  ABSL_ASSIGN_OR_RETURN(std::unique_ptr<CompiledModule> aot_result,
-                   cpu_compiler.Export(executables[0].get()));
   return aot_result->SerializeAsString();
 }
 

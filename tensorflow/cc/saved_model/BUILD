@@ -296,6 +296,7 @@ py_binary(
         ":saved_model_static_hashtable_asset_data",
     ],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow/python/client:session",
         "//tensorflow/python/compat:v2_compat",
@@ -321,6 +322,7 @@ py_binary(
 #     name = "testdata/generate_chunked_models",
 #     srcs = ["testdata/generate_chunked_models.py"],
 #     strict_deps = True,
+#     type_checking = False,
 #     deps = [
 #         "//tensorflow/python/compat:v2_compat",
 #         "//tensorflow/python/eager:def_function",

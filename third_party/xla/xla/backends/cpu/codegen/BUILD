@@ -813,6 +813,7 @@ py_test(
     tags = [
         "no_oss",
     ],
+    type_checking = False,
     deps = [
         "//third_party/py/numpy",
         "//xla/backends/cpu/testlib",
@@ -866,6 +867,7 @@ cc_library(
     srcs = ["shared_object_linker.cc"],
     hdrs = ["shared_object_linker.h"],
     compatible_with = [],
+    visibility = internal_visibility([":friends"]),
     deps = [
         ":builtin_symbols",
         ":ir_compiler",
@@ -884,6 +886,7 @@ cc_library(
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:string_view",
         "@com_google_absl//absl/synchronization",
+        "@com_google_absl//absl/types:any_span",
         "@com_google_absl//absl/types:span",
         "@llvm-project//lld:Common",
         "@llvm-project//lld:ELF",  # buildcleaner: keep
@@ -903,9 +906,8 @@ xla_cc_test(
     deps = [
         ":builtin_symbols",
         ":ir_compiler",
-        ":kernel_api_ir_builder",
         ":shared_object_linker",
-        "//xla/backends/cpu:target_machine_options",
+        ":shared_object_test_util",
         "//xla/service/cpu:executable_proto_cc",
         "//xla/tsl/platform:env",
         "@com_google_absl//absl/base:core_headers",
@@ -920,10 +922,30 @@ xla_cc_test(
         "@com_google_absl//absl/strings:string_view",
         "@com_google_absl//absl/types:span",
         "@com_google_googletest//:gtest_main",
-        "@llvm-project//llvm:AsmParser",
         "@llvm-project//llvm:BinaryFormat",
         "@llvm-project//llvm:MC",
         "@llvm-project//llvm:Object",
+        "@llvm-project//llvm:Support",
+        "@llvm-project//llvm:TargetParser",
+    ],
+)
+
+cc_library(
+    name = "shared_object_test_util",
+    testonly = True,
+    srcs = ["shared_object_test_util.cc"],
+    hdrs = ["shared_object_test_util.h"],
+    deps = [
+        ":ir_compiler",
+        ":kernel_api_ir_builder",
+        "//xla/backends/cpu:target_machine_options",
+        "//xla/service/cpu:executable_proto_cc",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
+        "@llvm-project//llvm:AsmParser",
         "@llvm-project//llvm:Support",
         "@llvm-project//llvm:Target",
         "@llvm-project//llvm:TargetParser",
@@ -1051,6 +1073,7 @@ py_test(
     tags = [
         "no_oss",
     ],
+    type_checking = False,
     deps = [
         "//third_party/py/numpy",
         "//xla/backends/cpu/testlib",
@@ -1067,6 +1090,7 @@ py_test(
     tags = [
         "no_oss",
     ],
+    type_checking = False,
     deps = [
         "//third_party/py/numpy",
         "//xla/backends/cpu/testlib",

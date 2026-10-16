@@ -31,6 +31,7 @@ py_library(
     name = "types",
     srcs = ["types_.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = ["//visibility:public"],
     deps = [
         "//third_party/py/numpy",
@@ -43,6 +44,7 @@ py_library(
     name = "xla_shape",
     srcs = ["xla_shape.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = ["//visibility:public"],
     deps = [
         ":types",
@@ -55,6 +57,7 @@ py_library(
     name = "xla_literal",
     srcs = ["xla_literal.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = ["//visibility:public"],
     deps = [
         ":types",
@@ -71,6 +74,7 @@ py_test(
     tags = [
         "optonly",
     ],
+    type_checking = False,
     deps = [
         ":xla_shape",
         "//third_party/py/numpy",
@@ -86,6 +90,7 @@ py_test(
     tags = [
         "optonly",
     ],
+    type_checking = False,
     deps = [
         ":xla_literal",
         "//third_party/py/numpy",

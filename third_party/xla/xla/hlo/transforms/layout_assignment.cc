@@ -3259,15 +3259,13 @@ absl::Status LayoutAssignment::PrepareHloForLayoutAssignment(
     if (cond_callers.empty()) {
       continue;
     }
-    int clones_needed = cond_callers.size();
+    absl::c_sort(cond_callers, HloPtrComparator{});
     // If all unique caller instructions are conditionals that we want to clone,
-    // we can leave one of them to use the original computation. This avoids
-    // redundant cloning and prevents the original computation from becoming
-    // dead.
-    if (caller_instructions.size() == cond_callers.size()) {
-      clones_needed--;
-    }
-    for (int i = 0; i < clones_needed; ++i) {
+    // leave the first one using the original computation to avoid redundant
+    // cloning and prevent the original computation from becoming dead.
+    size_t first_to_clone =
+        caller_instructions.size() == cond_callers.size() ? 1 : 0;
+    for (size_t i = first_to_clone; i < cond_callers.size(); ++i) {
       clone_requests.push_back({cond_callers[i], computation});
     }
   }

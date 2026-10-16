@@ -107,6 +107,7 @@ py_test(
     tags = [
         "no_oss",
     ],
+    type_checking = False,
     deps = [
         ":_extension",  # buildcleaner: keep
         ":testlib",
