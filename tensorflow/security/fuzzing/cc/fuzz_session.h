@@ -24,36 +24,41 @@ limitations under the License.
 
 #include "fuzztest/fuzztest.h"
 #include "tensorflow/cc/framework/scope.h"
+#include "tensorflow/cc/ops/array_ops.h"  // tensorflow::ops::Placeholder
 #include "tensorflow/core/framework/tensor.h"
 #include "tensorflow/core/framework/types.h"
 #include "tensorflow/core/platform/status.h"
 #include "tensorflow/core/public/session.h"
 #include "tensorflow/core/public/session_options.h"
 
-// Standard builder for hooking one placeholder to one op.
-#define SINGLE_INPUT_OP_FUZZER(dtype, opName)                             \
-  class Fuzz##opName : public FuzzSession<Tensor> {                       \
-    void BuildGraph(const Scope& scope) override {                        \
+// Standard builder for hooking one placeholder to one op. The macro is
+// expansion-context robust: all names it emits are fully qualified.
+#define SINGLE_INPUT_OP_FUZZER(dtype, opName)                                     \
+  class Fuzz##opName                                                      \
+      : public tensorflow::fuzzing::FuzzSession<tensorflow::Tensor> {     \
+    void BuildGraph(const tensorflow::Scope& scope) override {            \
       auto op_node =                                                      \
           tensorflow::ops::Placeholder(scope.WithOpName("input"), dtype); \
       tensorflow::ops::opName(scope.WithOpName("output"), op_node);       \
     }                                                                     \
-    void FuzzImpl(const Tensor& input_tensor) final {                     \
+    void FuzzImpl(const tensorflow::Tensor& input_tensor) final {         \
       RunInputs({{"input", input_tensor}});                               \
     }                                                                     \
   }
 
-#define BINARY_INPUT_OP_FUZZER(dtype1, dtype2, opName)                         \
-  class Fuzz##opName : public FuzzSession<Tensor, Tensor> {                    \
-    void BuildGraph(const Scope& scope) override {                             \
+#define BINARY_INPUT_OP_FUZZER(dtype1, dtype2, opName)                            \
+  class Fuzz##opName                                                           \
+      : public tensorflow::fuzzing::FuzzSession<tensorflow::Tensor,            \
+                                                tensorflow::Tensor> {          \
+    void BuildGraph(const tensorflow::Scope& scope) override {                 \
       auto op_node1 =                                                          \
           tensorflow::ops::Placeholder(scope.WithOpName("input1"), dtype1);    \
       auto op_node2 =                                                          \
           tensorflow::ops::Placeholder(scope.WithOpName("input2"), dtype2);    \
       tensorflow::ops::opName(scope.WithOpName("output"), op_node1, op_node2); \
     }                                                                          \
-    void FuzzImpl(const Tensor& input_tensor1,                                 \
-                  const Tensor& input_tensor2) final {                         \
+    void FuzzImpl(const tensorflow::Tensor& input_tensor1,                     \
+                  const tensorflow::Tensor& input_tensor2) final {             \
       RunInputs({{"input1", input_tensor1}, {"input2", input_tensor2}});       \
     }                                                                          \
   }
