@@ -90,6 +90,10 @@
     which made the backward pass of the gradient take the positive branch and
     return `0` instead of a value close to `1`. Fixes
     [#124830](https://github.com/tensorflow/tensorflow/issues/124830).
+*   `tf.nn.softmax_cross_entropy_with_logits`: second derivatives are now
+    correct when `labels` depend on the same variables as `logits` (e.g.
+    distillation losses whose targets come from a softmax). The gradient term
+    that flows back through `labels` used to be dropped.
 
 ## Thanks to our Contributors
 
