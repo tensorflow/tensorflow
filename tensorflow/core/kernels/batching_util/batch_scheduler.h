@@ -115,6 +115,14 @@ class BatchTask {
   // Returns true if the RPC has been cancelled by the client.
   virtual bool IsCancelled() const { return false; }
 
+  // Returns the current shared status of the task, or OkStatus() if the task
+  // has not failed. For split subtasks that share status across siblings, a
+  // non-OK return value indicates that another subtask has already failed
+  // (e.g., due to eviction, cancellation, or execution error). Subclasses that
+  // return true from `is_subtask()` must override this method if sibling
+  // subtasks share failure state.
+  virtual absl::Status GetTaskStatus() const { return absl::OkStatus(); }
+
   // Called when the task is finished, either successfully or with an error.
   //
   // BatchScheduler guarantees that this method is invoked exactly once for each

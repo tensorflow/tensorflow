@@ -301,6 +301,7 @@ tf_cc_test(
         ":fake_clock_env",
         ":input_split_metadata",
         ":shared_batch_scheduler",
+        ":threadsafe_status",
         "//tensorflow/core:lib",
         "//tensorflow/core:protos_all_cc",
         "//tensorflow/core:test",

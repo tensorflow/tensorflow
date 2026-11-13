@@ -15,6 +15,7 @@ limitations under the License.
 
 #include "tensorflow/core/kernels/batching_util/batch_resource_base.h"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -62,6 +63,7 @@ limitations under the License.
 #include "tensorflow/core/kernels/batching_util/batch_stats.h"
 #include "tensorflow/core/kernels/batching_util/shared_batch_scheduler.h"
 #include "tensorflow/core/kernels/batching_util/threadsafe_status.h"
+#include "tensorflow/core/lib/gtl/cleanup.h"
 #include "tensorflow/core/lib/monitoring/cell_reader.h"
 #include "tensorflow/core/platform/context.h"
 #include "tensorflow/core/platform/logging.h"
@@ -960,6 +962,53 @@ TEST_F(SplitInputTaskTest, EvictedSiblingTaskAllowsResplit) {
   EXPECT_EQ(shared_status->status().code(), absl::StatusCode::kUnavailable);
 }
 
+TEST_F(SplitInputTaskTest, GetTaskStatusReflectsSharedStatusAcrossSplits) {
+  auto task = std::make_unique<BatchResourceBase::BatchTask>();
+  EXPECT_TRUE(task->GetTaskStatus().ok());
+
+  task->inputs.push_back(Tensor(DataType::DT_INT64, TensorShape({6, 4})));
+  task->context = context_.get();
+  task->output = std::make_shared<BatchResourceBase::TensorMatrix>();
+  task->status = std::make_shared<ThreadSafeStatus>();
+  task->guid = 0;
+  task->start_time = 0;
+
+  absl::Notification done;
+  task->set_done_callback([&done]() { done.Notify(); });
+
+  std::vector<std::unique_ptr<BatchResourceBase::BatchTask>> first_split;
+  TF_ASSERT_OK(
+      BatchResourceBase::SplitInputTask(&task, /*open_batch_remaining_slot=*/2,
+                                        /*max_batch_size=*/4, &first_split));
+  ASSERT_EQ(first_split.size(), 2);
+
+  auto subtask1 = std::move(first_split[1]);
+  std::vector<std::unique_ptr<BatchResourceBase::BatchTask>> second_split;
+  TF_ASSERT_OK(BatchResourceBase::SplitInputTask(
+      &subtask1, /*open_batch_remaining_slot=*/1,
+      /*max_batch_size=*/4, &second_split));
+  ASSERT_EQ(second_split.size(), 2);
+
+  EXPECT_TRUE(first_split[0]->GetTaskStatus().ok());
+  EXPECT_TRUE(second_split[0]->GetTaskStatus().ok());
+  EXPECT_TRUE(second_split[1]->GetTaskStatus().ok());
+
+  // Evicting the deepest resplit subtask updates GetTaskStatus() across all
+  // sibling and cousin subtasks immediately.
+  second_split[1]->FinishTask(
+      absl::UnavailableError("Task evicted due to priority queue full."));
+
+  EXPECT_EQ(first_split[0]->GetTaskStatus().code(),
+            absl::StatusCode::kUnavailable);
+  EXPECT_EQ(second_split[0]->GetTaskStatus().code(),
+            absl::StatusCode::kUnavailable);
+
+  first_split[0]->FinishTask(first_split[0]->GetTaskStatus());
+  second_split[0]->FinishTask(second_split[0]->GetTaskStatus());
+  ASSERT_TRUE(done.WaitForNotificationWithTimeout(absl::Seconds(5)));
+  EXPECT_EQ(context_->mutable_output(0), nullptr);
+}
+
 #if defined(PLATFORM_GOOGLE)
 TEST_F(SplitInputTaskTest, SplitTasksKeepCriticalityOfOriginalRequest) {
   // Create a task under kSheddablePlus criticality.
@@ -1021,6 +1070,150 @@ TEST_F(SplitInputTaskTest, SplitTasksKeepCriticalityOfOriginalRequest) {
     sub->FinishTask(absl::OkStatus());
   }
   ASSERT_TRUE(done.WaitForNotificationWithTimeout(absl::Seconds(5)));
+}
+
+class BlockingEchoBatchResource : public BatchResourceBase {
+ public:
+  BlockingEchoBatchResource(std::shared_ptr<BatcherT> batcher,
+                            const BatcherT::QueueOptions& batcher_queue_options,
+                            std::vector<int32_t> allowed_batch_sizes,
+                            absl::Notification* first_batch_started,
+                            absl::Notification* unblock_first_batch,
+                            std::atomic<int>* num_batches_executed)
+      : BatchResourceBase(/*has_process_batch_function=*/true,
+                          std::move(batcher), batcher_queue_options,
+                          std::move(allowed_batch_sizes)),
+        first_batch_started_(first_batch_started),
+        unblock_first_batch_(unblock_first_batch),
+        num_batches_executed_(num_batches_executed) {}
+
+  std::string DebugString() const override {
+    return "BlockingEchoBatchResource";
+  }
+
+ protected:
+  void ProcessFuncBatchImpl(
+      const BatchResourceBase::BatchTask& last_task,
+      absl::Span<const Tensor> inputs, std::vector<Tensor>* combined_outputs,
+      std::function<void(const absl::Status&)> done) const override {
+    num_batches_executed_->fetch_add(1, std::memory_order_relaxed);
+    if (!first_batch_started_->HasBeenNotified()) {
+      first_batch_started_->Notify();
+      unblock_first_batch_->WaitForNotification();
+    }
+    for (const Tensor& input : inputs) {
+      combined_outputs->push_back(input);
+    }
+    done(absl::OkStatus());
+  }
+
+ private:
+  absl::Notification* const first_batch_started_;
+  absl::Notification* const unblock_first_batch_;
+  std::atomic<int>* const num_batches_executed_;
+};
+
+TEST_F(SplitInputTaskTest, EvictedSubtaskAbortsQueuedSiblingsEndToEnd) {
+  SharedBatchScheduler<BatchResourceBase::BatchTask>::Options batcher_options;
+  batcher_options.num_batch_threads = 1;
+  std::shared_ptr<SharedBatchScheduler<BatchResourceBase::BatchTask>> batcher;
+  TF_ASSERT_OK(SharedBatchScheduler<BatchResourceBase::BatchTask>::Create(
+      batcher_options, &batcher));
+
+  // max_execution_batch_size = 4, max_enqueued_batches = 3 =>
+  // priority_aware max_queue_depth = 12, input_batch_size_limit = 12.
+  const std::vector<int32_t> allowed_batch_sizes = {4};
+  BatchResourceBase::BatcherT::QueueOptions queue_options =
+      TestBatchResourceBase::GetBatcherQueueOptions(
+          /*num_batch_threads=*/1, /*max_batch_size=*/12,
+          /*batch_timeout_micros=*/50 * 1000,
+          /*max_enqueued_batches=*/3, allowed_batch_sizes,
+          /*enable_large_batch_splitting=*/true,
+          /*disable_padding=*/false, kPadUpPolicy,
+          /*low_priority_max_batch_size=*/0,
+          /*low_priority_batch_timeout_micros=*/0,
+          /*low_priority_max_enqueued_batches=*/0,
+          /*low_priority_allowed_batch_sizes=*/{},
+          MixedPriorityBatchingPolicy::kLowPriorityPaddingWithMaxBatchSize,
+          /*enable_priority_aware_batch_scheduler=*/true,
+          /*enable_priority_aware_batch_scheduler_resplit=*/true,
+          /*enable_batching_task_lazy_cancellation=*/false,
+          /*per_criticality_batch_timeout_micros=*/{});
+
+  struct RequestState {
+    Tensor input;
+    std::vector<TensorValue> vals;
+    OpKernelContext::Params params;
+    std::unique_ptr<OpKernelContext> ctx;
+    absl::Notification done;
+  };
+  // Declare request state before `resource` so `resource` tears down its batch
+  // thread before any context/tensor/notification is destroyed on early return.
+  RequestState blocker, victim, high_pri;
+
+  absl::Notification first_batch_started, unblock_first_batch;
+  std::atomic<int> num_batches_executed{0};
+  tsl::core::RefCountPtr<BatchResourceBase> resource(
+      new BlockingEchoBatchResource(batcher, queue_options, allowed_batch_sizes,
+                                    &first_batch_started, &unblock_first_batch,
+                                    &num_batches_executed));
+  auto unblock_cleanup = gtl::MakeCleanup([&]() {
+    if (!unblock_first_batch.HasBeenNotified()) {
+      unblock_first_batch.Notify();
+    }
+  });
+
+  auto run_request = [&](int64_t guid, int rows, int64_t fill_value,
+                         tsl::criticality::Criticality criticality,
+                         RequestState* req) -> absl::Status {
+    req->input = Tensor(DataType::DT_INT64, TensorShape({rows, 4}));
+    req->input.flat<int64_t>().setConstant(fill_value);
+    req->vals = {TensorValue(&req->input)};
+    req->params = params_;
+    req->params.inputs = req->vals;
+    req->ctx = std::make_unique<OpKernelContext>(&req->params);
+    return resource->RegisterInput(
+        guid, req->ctx.get(), "priority_queue",
+        [criticality]() {
+          tsl::criticality::ScopedCriticality sc(criticality);
+          return std::make_unique<BatchResourceBase::BatchTask>();
+        },
+        [req]() { req->done.Notify(); });
+  };
+
+  // 1. Critical blocker of size 2 + Sheddable victim of size 9:
+  // Batch 1 (size 4) takes blocker (2) + victim_0 (2), leaving victim_1 (4)
+  // and victim_2 (3) queued (queued size = 7 / 12).
+  TF_ASSERT_OK(run_request(1, /*rows=*/2, /*fill_value=*/1,
+                           tsl::criticality::Criticality::kCritical, &blocker));
+  TF_ASSERT_OK(run_request(2, /*rows=*/9, /*fill_value=*/2,
+                           tsl::criticality::Criticality::kSheddable, &victim));
+
+  ASSERT_TRUE(
+      first_batch_started.WaitForNotificationWithTimeout(absl::Seconds(10)));
+
+  // 2. Critical high_pri request of size 8 (deficit = 7 + 8 - 12 = 3):
+  // Evicting tail victim_2 (size 3) immediately sweeps sibling victim_1
+  // (size 4) instead of executing victim_1 in a subsequent batch!
+  TF_ASSERT_OK(run_request(3, /*rows=*/8, /*fill_value=*/7,
+                           tsl::criticality::Criticality::kCritical,
+                           &high_pri));
+
+  // Unblock Batch 1. Only Batch 1 (blocker + victim_0) and Batches 2 & 3
+  // (high_pri size 8 -> [4, 4]) should execute = 3 total batches (NOT 4!).
+  unblock_first_batch.Notify();
+
+  ASSERT_TRUE(blocker.done.WaitForNotificationWithTimeout(absl::Seconds(10)));
+  ASSERT_TRUE(victim.done.WaitForNotificationWithTimeout(absl::Seconds(10)));
+  ASSERT_TRUE(high_pri.done.WaitForNotificationWithTimeout(absl::Seconds(10)));
+
+  TF_EXPECT_OK(blocker.ctx->status());
+  EXPECT_EQ(victim.ctx->status().code(), absl::StatusCode::kUnavailable);
+  EXPECT_EQ(victim.ctx->mutable_output(0), nullptr);
+  TF_EXPECT_OK(high_pri.ctx->status());
+  ASSERT_NE(high_pri.ctx->mutable_output(0), nullptr);
+  EXPECT_EQ(high_pri.ctx->mutable_output(0)->shape(), TensorShape({8, 4}));
+  EXPECT_EQ(num_batches_executed.load(std::memory_order_relaxed), 3);
 }
 #endif
 

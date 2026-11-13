@@ -498,8 +498,30 @@ class PriorityTaskQueue {
         QueueEntry evicted_entry = RemoveEntryInternal(it);
 
         if constexpr (std::is_base_of_v<BatchTask, TaskType>) {
+          const bool evicted_subtask = evicted_entry.task->is_subtask();
           evicted_entry.task->FinishTask(absl::UnavailableError(
               "Task evicted due to priority queue full."));
+          // Although AddTask only receives unsplit tasks, RemoveTask re-queues
+          // leftover split/resplit subtasks via AddEntryInternal with the
+          // parent's (criticality, start_time_micros). If evicting a tail
+          // subtask here fails the shared parent status, immediately remove
+          // any remaining queued sibling subtasks in that equal_range bucket
+          // so they do not hold onto queue capacity; unrelated live tasks in
+          // the same bucket still have an OK GetTaskStatus() and are skipped.
+          if (evicted_subtask) {
+            auto [sibling_it, range_end] = tasks_.equal_range(evicted_entry);
+            while (sibling_it != range_end) {
+              auto current_it = sibling_it++;
+              if (!current_it->task->is_subtask()) {
+                continue;
+              }
+              if (absl::Status task_status = current_it->task->GetTaskStatus();
+                  !task_status.ok()) {
+                QueueEntry sibling_entry = RemoveEntryInternal(current_it);
+                sibling_entry.task->FinishTask(task_status);
+              }
+            }
+          }
         }
       } else {
         return absl::UnavailableError(
@@ -530,10 +552,6 @@ class PriorityTaskQueue {
     while (remaining_size > 0 && !tasks_.empty()) {
       auto it = tasks_.begin();
 
-      // TODO(b/491965163): Consider optimizing by evicting the highest priority
-      // task if the shared status is an error potentially due to an evicted
-      // sibling/sub-task.
-
       // Lazy cancellation: skip cancelled/timed-out tasks first.
       if constexpr (std::is_base_of_v<BatchTask, TaskType>) {
         if (enable_lazy_cancellation_filtering_) {
@@ -552,6 +570,16 @@ class PriorityTaskQueue {
                                            kLazyCancellationReasonRpcCancelled);
             cancelled_entry.task->FinishTask(
                 absl::CancelledError("Task cancelled: RPC is cancelled."));
+            continue;
+          }
+        }
+        // Skip subtasks whose shared parent task has already failed (e.g., due
+        // to an evicted, cancelled, or failed sibling subtask).
+        if (it->task->is_subtask()) {
+          if (absl::Status task_status = it->task->GetTaskStatus();
+              !task_status.ok()) {
+            QueueEntry failed_entry = RemoveEntryInternal(it);
+            failed_entry.task->FinishTask(task_status);
             continue;
           }
         }

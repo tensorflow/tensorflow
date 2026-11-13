@@ -51,6 +51,8 @@ limitations under the License.
 #include "tensorflow/core/kernels/batching_util/batch_stats.h"
 #include "tensorflow/core/kernels/batching_util/fake_clock_env.h"
 #include "tensorflow/core/kernels/batching_util/input_split_metadata.h"
+#include "tensorflow/core/kernels/batching_util/threadsafe_status.h"
+#include "tensorflow/core/lib/gtl/cleanup.h"
 #include "tensorflow/core/platform/cpu_info.h"
 #include "tensorflow/core/platform/env.h"
 #include "tensorflow/core/platform/test.h"
@@ -100,12 +102,45 @@ class FakeTask : public BatchTask {
 
   bool IsCancelled() const override { return cancelled_; }
 
+  absl::Status GetTaskStatus() const override {
+    if (shared_status_ == nullptr) {
+      return absl::OkStatus();
+    }
+    return shared_status_->status();
+  }
+
+  const std::shared_ptr<ThreadSafeStatus>& shared_status() const {
+    return shared_status_;
+  }
+  void set_shared_status(std::shared_ptr<ThreadSafeStatus> shared_status) {
+    shared_status_ = std::move(shared_status);
+  }
+
+  const std::function<void(const absl::Status&)>& on_finish() const {
+    return on_finish_;
+  }
+  void set_on_finish(std::function<void(const absl::Status&)> on_finish) {
+    on_finish_ = std::move(on_finish);
+  }
+  const std::shared_ptr<absl::Notification>& done_notification() const {
+    return done_notification_;
+  }
+  const std::shared_ptr<absl::Status>& status_storage() const {
+    return status_storage_;
+  }
+
   void set_deadline(absl::Time deadline) { deadline_ = deadline; }
   void set_cancelled(bool cancelled) { cancelled_ = cancelled; }
 
   void FinishTaskImpl(const absl::Status& status) override {
+    if (!status.ok() && shared_status_ != nullptr) {
+      shared_status_->Update(status);
+    }
     if (status_storage_ != nullptr) {
       *status_storage_ = status;
+    }
+    if (on_finish_ != nullptr) {
+      on_finish_(status);
     }
     if (done_notification_ != nullptr) {
       done_notification_->Notify();
@@ -117,6 +152,9 @@ class FakeTask : public BatchTask {
   const tsl::criticality::Criticality criticality_;
   std::shared_ptr<absl::Notification> done_notification_;
   std::shared_ptr<absl::Status> status_storage_;
+  std::shared_ptr<ThreadSafeStatus> shared_status_ =
+      std::make_shared<ThreadSafeStatus>();
+  std::function<void(const absl::Status&)> on_finish_;
   bool is_subtask_ = false;
   bool is_warmup_ = false;
   std::optional<absl::Time> deadline_;
@@ -275,6 +313,10 @@ class SharedBatchSchedulerTestBase {
                 std::vector<std::unique_ptr<FakeTask>>* output_tasks)
                  -> absl::Status {
         std::unique_ptr<FakeTask> owned_input_task = std::move(*input_task);
+        DCHECK(owned_input_task->done_notification() == nullptr &&
+               owned_input_task->status_storage() == nullptr)
+            << "Split FakeTasks do not propagate done_notification or "
+               "status_storage; use set_on_finish() instead.";
         const int input_task_size = owned_input_task->size();
 
         const internal::InputSplitMetadata input_split_metadata(
@@ -289,6 +331,9 @@ class SharedBatchSchedulerTestBase {
           (*output_tasks)[i] = std::make_unique<FakeTask>(
               task_sizes[i], owned_input_task->criticality());
           (*output_tasks)[i]->set_is_subtask(true);
+          (*output_tasks)[i]->set_shared_status(
+              owned_input_task->shared_status());
+          (*output_tasks)[i]->set_on_finish(owned_input_task->on_finish());
         }
 
         return absl::OkStatus();
@@ -5353,6 +5398,466 @@ TEST_P(SharedBatchSchedulerPriorityAwareTest, OverridesDisablePaddingToFalse) {
     start_teardown.Notify();
   }
   stop_teardown.Notify();
+}
+
+TEST_P(SharedBatchSchedulerPriorityAwareTest,
+       EvictingSubtaskImmediatelyEvictsQueuedSiblingsAndFreesCapacity) {
+  if (!enable_input_batch_split()) {
+    GTEST_SKIP() << "Test only applies when large batch splitting is enabled.";
+  }
+
+  using ::tsl::criticality::Criticality;
+  test_util::FakeClockEnv env(Env::Default());
+  absl::Notification start_teardown, stop_teardown;
+  std::unique_ptr<Thread> teardown_thread =
+      CreateFakeClockAdvancerThread(&env, &start_teardown, &stop_teardown);
+  auto stop_cleanup = gtl::MakeCleanup([&]() { stop_teardown.Notify(); });
+
+  {
+    absl::Notification first_batch_started, unblock_first_batch;
+    absl::Notification all_batches_done;
+    int batch_count = 0;
+    int executed_sheddable_subtasks_after_first_batch = 0;
+    std::shared_ptr<Scheduler> scheduler;
+    std::unique_ptr<Queue> queue;
+    auto inner_cleanup = gtl::MakeCleanup([&]() {
+      if (!unblock_first_batch.HasBeenNotified()) {
+        unblock_first_batch.Notify();
+      }
+      start_teardown.Notify();
+    });
+
+    auto callback = [&](std::unique_ptr<Batch<FakeTask>> batch) {
+      batch_count++;
+      if (batch_count == 1) {
+        first_batch_started.Notify();
+        unblock_first_batch.WaitForNotification();
+      } else {
+        for (int i = 0; i < batch->num_tasks(); ++i) {
+          if (batch->task(i).criticality() == Criticality::kSheddable &&
+              batch->task(i).is_subtask()) {
+            executed_sheddable_subtasks_after_first_batch++;
+          }
+        }
+      }
+      for (int i = 0; i < batch->num_tasks(); ++i) {
+        batch->mutable_task(i)->FinishTask(absl::OkStatus());
+      }
+      if (batch_count == 4) {
+        all_batches_done.Notify();
+      }
+    };
+
+    TF_ASSERT_OK_AND_ASSIGN(
+        scheduler, CreateSharedBatchScheduler(/*num_batch_threads=*/1, &env));
+
+    QueueOptions options = CreatePriorityAwareQueueOptions(
+        /*max_execution_batch_size=*/5,
+        /*batch_timeout_micros=*/1000, /*max_queue_depth=*/15);
+
+    TF_ASSERT_OK_AND_ASSIGN(queue, CreateQueue(scheduler, options, callback));
+
+    // Schedule Critical blocker (size 3), then Sheddable large_task (size 11).
+    // Batch 1 (size 5) immediately takes blocker (3) and splits large_task (11)
+    // into [2, 5, 4]: subtask 0 (size 2) enters Batch 1, while subtasks 1
+    // (size 5) and 2 (size 4) remain queued (queued size = 9, capacity = 6).
+    TF_ASSERT_OK(
+        ScheduleTask(/*task_size=*/3, queue.get(), Criticality::kCritical));
+
+    absl::Mutex status_mu;
+    std::vector<absl::StatusCode> large_task_subtask_codes;
+    auto large_task =
+        std::make_unique<FakeTask>(/*size=*/11, Criticality::kSheddable);
+    large_task->set_on_finish([&](const absl::Status& status) {
+      absl::MutexLock l(status_mu);
+      large_task_subtask_codes.push_back(status.code());
+    });
+    TF_ASSERT_OK(queue->Schedule(&large_task));
+
+    ASSERT_TRUE(
+        first_batch_started.WaitForNotificationWithTimeout(absl::Seconds(10)));
+
+    {
+      std::optional<PriorityQueueState> state = queue->GetPriorityQueueState();
+      ASSERT_TRUE(state.has_value());
+      EXPECT_EQ(state->num_tasks.at(Criticality::kSheddable), 2);
+      EXPECT_EQ(state->size.at(Criticality::kSheddable), 9);
+      EXPECT_EQ(queue->SchedulingCapacity(), 6);
+    }
+
+    // Schedule Critical high_pri_task (size 10). Deficit is 4, which matches
+    // the tail subtask size (4), so without sibling eviction the size-5 sibling
+    // would remain queued and consume capacity. With sibling eviction, both
+    // queued subtasks (sizes 4 and 5) are immediately evicted.
+    auto high_pri_task =
+        std::make_unique<FakeTask>(/*size=*/10, Criticality::kCritical);
+    TF_ASSERT_OK(queue->Schedule(&high_pri_task));
+
+    {
+      absl::MutexLock l(status_mu);
+      ASSERT_EQ(large_task_subtask_codes.size(), 2);
+      EXPECT_EQ(large_task_subtask_codes[0], absl::StatusCode::kUnavailable);
+      EXPECT_EQ(large_task_subtask_codes[1], absl::StatusCode::kUnavailable);
+    }
+
+    {
+      std::optional<PriorityQueueState> state = queue->GetPriorityQueueState();
+      ASSERT_TRUE(state.has_value());
+      EXPECT_EQ(state->num_tasks.at(Criticality::kSheddable), 0);
+      EXPECT_EQ(state->size.at(Criticality::kSheddable), 0);
+      EXPECT_EQ(state->num_tasks.at(Criticality::kCritical), 1);
+      EXPECT_EQ(state->size.at(Criticality::kCritical), 10);
+      EXPECT_EQ(queue->SchedulingCapacity(), 5);
+    }
+
+    // The freed capacity (5) now admits a new Sheddable task of size 5.
+    auto live_sheddable_done = std::make_shared<absl::Notification>();
+    auto live_sheddable_status = std::make_shared<absl::Status>();
+    auto live_sheddable_task = std::make_unique<FakeTask>(
+        /*size=*/5, Criticality::kSheddable, live_sheddable_done,
+        live_sheddable_status);
+    TF_ASSERT_OK(queue->Schedule(&live_sheddable_task));
+
+    unblock_first_batch.Notify();
+    ASSERT_TRUE(
+        all_batches_done.WaitForNotificationWithTimeout(absl::Seconds(10)));
+    ASSERT_TRUE(
+        live_sheddable_done->WaitForNotificationWithTimeout(absl::Seconds(10)));
+    TF_EXPECT_OK(*live_sheddable_status);
+    EXPECT_EQ(executed_sheddable_subtasks_after_first_batch, 0);
+
+    {
+      absl::MutexLock l(status_mu);
+      ASSERT_EQ(large_task_subtask_codes.size(), 3);
+      EXPECT_EQ(large_task_subtask_codes[2], absl::StatusCode::kOk);
+    }
+  }
+}
+
+TEST_P(SharedBatchSchedulerPriorityAwareTest,
+       EvictingResplitSubtaskSparesUnrelatedSameTimestampTask) {
+  if (!enable_input_batch_split()) {
+    GTEST_SKIP() << "Test only applies when large batch splitting is enabled.";
+  }
+
+  using ::tsl::criticality::Criticality;
+  test_util::FakeClockEnv env(Env::Default());
+  absl::Notification start_teardown, stop_teardown;
+  std::unique_ptr<Thread> teardown_thread =
+      CreateFakeClockAdvancerThread(&env, &start_teardown, &stop_teardown);
+  auto stop_cleanup = gtl::MakeCleanup([&]() { stop_teardown.Notify(); });
+
+  {
+    absl::Notification batch1_started, unblock_batch1;
+    absl::Notification batch2_started, unblock_batch2;
+    int batch_count = 0;
+    std::shared_ptr<Scheduler> scheduler;
+    std::unique_ptr<Queue> queue;
+    auto inner_cleanup = gtl::MakeCleanup([&]() {
+      if (!unblock_batch1.HasBeenNotified()) {
+        unblock_batch1.Notify();
+      }
+      if (!unblock_batch2.HasBeenNotified()) {
+        unblock_batch2.Notify();
+      }
+      start_teardown.Notify();
+    });
+
+    auto callback = [&](std::unique_ptr<Batch<FakeTask>> batch) {
+      batch_count++;
+      if (batch_count == 1) {
+        batch1_started.Notify();
+        unblock_batch1.WaitForNotification();
+      } else if (batch_count == 2) {
+        batch2_started.Notify();
+        unblock_batch2.WaitForNotification();
+      }
+      for (int i = 0; i < batch->num_tasks(); ++i) {
+        batch->mutable_task(i)->FinishTask(absl::OkStatus());
+      }
+    };
+
+    TF_ASSERT_OK_AND_ASSIGN(
+        scheduler, CreateSharedBatchScheduler(/*num_batch_threads=*/1, &env));
+
+    QueueOptions options = CreatePriorityAwareQueueOptions(
+        /*max_execution_batch_size=*/10,
+        /*batch_timeout_micros=*/1000, /*max_queue_depth=*/25,
+        /*enable_task_resplit=*/true);
+
+    TF_ASSERT_OK_AND_ASSIGN(queue, CreateQueue(scheduler, options, callback));
+
+    // At t=0: schedule Critical c1 (size 6) and Sheddable victim (size 17).
+    // Batch 1 (size 10) takes c1 (6) and splits victim into [4, 10, 3], leaving
+    // victim_1 (10, t=0) and victim_2 (3, t=0) in the queue.
+    TF_ASSERT_OK(
+        ScheduleTask(/*task_size=*/6, queue.get(), Criticality::kCritical));
+
+    absl::Mutex victim_mu;
+    int victim_unavailable_count = 0;
+    auto victim =
+        std::make_unique<FakeTask>(/*size=*/17, Criticality::kSheddable);
+    victim->set_on_finish([&](const absl::Status& status) {
+      if (status.code() == absl::StatusCode::kUnavailable) {
+        absl::MutexLock l(victim_mu);
+        victim_unavailable_count++;
+      }
+    });
+    TF_ASSERT_OK(queue->Schedule(&victim));
+
+    ASSERT_TRUE(
+        batch1_started.WaitForNotificationWithTimeout(absl::Seconds(10)));
+
+    // Still at t=0: schedule an unrelated Sheddable task `innocent` (size 3)
+    // and Critical c2 (size 9). Queue holds:
+    // [c2 (9), victim_1 (10, t=0), victim_2 (3, t=0), innocent (3, t=0)].
+    auto innocent_done = std::make_shared<absl::Notification>();
+    auto innocent_status = std::make_shared<absl::Status>();
+    auto innocent = std::make_unique<FakeTask>(
+        /*size=*/3, Criticality::kSheddable, innocent_done, innocent_status);
+    TF_ASSERT_OK(queue->Schedule(&innocent));
+    TF_ASSERT_OK(
+        ScheduleTask(/*task_size=*/9, queue.get(), Criticality::kCritical));
+
+    // Unblock Batch 1 so Batch 2 forms: Batch 2 takes c2 (9) and resplits
+    // victim_1 (10) into [1, 9], inserting victim_1_1 (9, t=0) AFTER innocent!
+    // Queue at (kSheddable, t=0) is now:
+    // [victim_2 (3, t=0), innocent (3, t=0), victim_1_1 (9, t=0)] (size = 15).
+    unblock_batch1.Notify();
+    ASSERT_TRUE(
+        batch2_started.WaitForNotificationWithTimeout(absl::Seconds(10)));
+
+    // Schedule Critical c3 (size 15). Deficit is 5 (15 + 15 > 25).
+    // Evicting tail victim_1_1 (9) sweeps victim_2 (3) ahead of innocent while
+    // sparing innocent (3) despite identical criticality and timestamp.
+    // Because c3 (size 15 > max_execution_batch_size 10) will be split into
+    // [10, 5], track completion of both subtasks via set_on_finish.
+    absl::Mutex c3_mu;
+    int c3_ok_subtasks = 0;
+    absl::Notification c3_all_done;
+    auto c3 = std::make_unique<FakeTask>(/*size=*/15, Criticality::kCritical);
+    c3->set_on_finish([&](const absl::Status& status) {
+      TF_EXPECT_OK(status);
+      absl::MutexLock l(c3_mu);
+      if (++c3_ok_subtasks == 2) {
+        c3_all_done.Notify();
+      }
+    });
+    TF_ASSERT_OK(queue->Schedule(&c3));
+
+    EXPECT_FALSE(innocent_done->HasBeenNotified());
+    {
+      absl::MutexLock l(victim_mu);
+      EXPECT_EQ(victim_unavailable_count, 2);
+    }
+    {
+      std::optional<PriorityQueueState> state = queue->GetPriorityQueueState();
+      ASSERT_TRUE(state.has_value());
+      EXPECT_EQ(state->num_tasks.at(Criticality::kSheddable), 1);
+      EXPECT_EQ(state->size.at(Criticality::kSheddable), 3);
+      EXPECT_EQ(state->num_tasks.at(Criticality::kCritical), 1);
+      EXPECT_EQ(state->size.at(Criticality::kCritical), 15);
+    }
+
+    // Unblock Batch 2: Batch 3 immediately takes c3_0 (10), leaving c3_1 (5)
+    // and innocent (3) (total 8 < 10), which flush together on timeout!
+    unblock_batch2.Notify();
+    env.AdvanceByMicroseconds(1001);
+    ASSERT_TRUE(c3_all_done.WaitForNotificationWithTimeout(absl::Seconds(10)));
+    ASSERT_TRUE(
+        innocent_done->WaitForNotificationWithTimeout(absl::Seconds(10)));
+    TF_EXPECT_OK(*innocent_status);
+  }
+}
+
+TEST_P(SharedBatchSchedulerPriorityAwareTest,
+       RemoveTaskSkipsSubtaskWhoseSiblingFailedDuringExecution) {
+  if (!enable_input_batch_split()) {
+    GTEST_SKIP() << "Test only applies when large batch splitting is enabled.";
+  }
+
+  using ::tsl::criticality::Criticality;
+  absl::Notification first_batch_started, unblock_first_batch;
+  absl::Notification second_batch_processed;
+  int batch_count = 0;
+  std::shared_ptr<Scheduler> scheduler;
+  std::unique_ptr<Queue> queue;
+  auto unblock_cleanup = gtl::MakeCleanup([&]() {
+    if (!unblock_first_batch.HasBeenNotified()) {
+      unblock_first_batch.Notify();
+    }
+  });
+
+  auto callback = [&](std::unique_ptr<Batch<FakeTask>> batch) {
+    batch_count++;
+    if (batch_count == 1) {
+      first_batch_started.Notify();
+      unblock_first_batch.WaitForNotification();
+      // Fail the subtask in Batch 1 during execution.
+      batch->mutable_task(0)->FinishTask(absl::OkStatus());
+      batch->mutable_task(1)->FinishTask(
+          absl::InternalError("Batch execution failed"));
+      return;
+    }
+    if (batch_count == 2) {
+      // Both remaining subtasks of the failed task must be skipped, so Batch 2
+      // contains only the live Sheddable task of size 5.
+      EXPECT_EQ(batch->num_tasks(), 1);
+      EXPECT_EQ(batch->size(), 5);
+      EXPECT_EQ(batch->task(0).criticality(), Criticality::kSheddable);
+      batch->mutable_task(0)->FinishTask(absl::OkStatus());
+      second_batch_processed.Notify();
+      return;
+    }
+    ADD_FAILURE() << "Unexpected batch execution: " << batch_count;
+  };
+
+  TF_ASSERT_OK_AND_ASSIGN(scheduler,
+                          CreateSharedBatchScheduler(/*num_batch_threads=*/1));
+
+  QueueOptions options = CreatePriorityAwareQueueOptions(
+      /*max_execution_batch_size=*/5,
+      /*batch_timeout_micros=*/1000 * 1000, /*max_queue_depth=*/20);
+
+  TF_ASSERT_OK_AND_ASSIGN(queue, CreateQueue(scheduler, options, callback));
+
+  // Batch 1 (size 5) takes Critical blocker (3) + first split (2) of
+  // failing_task (9), leaving subtasks of sizes [5, 2] queued.
+  TF_ASSERT_OK(
+      ScheduleTask(/*task_size=*/3, queue.get(), Criticality::kCritical));
+
+  absl::Mutex status_mu;
+  std::vector<absl::Status> failing_subtask_statuses;
+  auto failing_task =
+      std::make_unique<FakeTask>(/*size=*/9, Criticality::kCritical);
+  failing_task->set_on_finish([&](const absl::Status& status) {
+    absl::MutexLock l(status_mu);
+    failing_subtask_statuses.push_back(status);
+  });
+  TF_ASSERT_OK(queue->Schedule(&failing_task));
+
+  ASSERT_TRUE(
+      first_batch_started.WaitForNotificationWithTimeout(absl::Seconds(10)));
+
+  auto live_done = std::make_shared<absl::Notification>();
+  auto live_status = std::make_shared<absl::Status>();
+  auto live_task = std::make_unique<FakeTask>(
+      /*size=*/5, Criticality::kSheddable, live_done, live_status);
+  TF_ASSERT_OK(queue->Schedule(&live_task));
+
+  unblock_first_batch.Notify();
+  ASSERT_TRUE(
+      second_batch_processed.WaitForNotificationWithTimeout(absl::Seconds(10)));
+  ASSERT_TRUE(live_done->WaitForNotificationWithTimeout(absl::Seconds(10)));
+  TF_EXPECT_OK(*live_status);
+
+  {
+    absl::MutexLock l(status_mu);
+    ASSERT_EQ(failing_subtask_statuses.size(), 3);
+    for (const absl::Status& status : failing_subtask_statuses) {
+      EXPECT_THAT(status,
+                  absl_testing::StatusIs(absl::StatusCode::kInternal,
+                                         HasSubstr("Batch execution failed")));
+    }
+  }
+}
+
+TEST_P(SharedBatchSchedulerPriorityAwareTest,
+       CloseAndWaitUntilEmptyDoesNotHangWhenFailedSiblingFiltered) {
+  if (!enable_input_batch_split()) {
+    GTEST_SKIP() << "Test only applies when large batch splitting is enabled.";
+  }
+
+  using ::tsl::criticality::Criticality;
+  for (bool rank_queues : {false, true}) {
+    SCOPED_TRACE(absl::StrCat("rank_queues=", rank_queues));
+    test_util::FakeClockEnv env(Env::Default());
+    absl::Notification start_teardown, stop_teardown;
+    std::unique_ptr<Thread> teardown_thread =
+        CreateFakeClockAdvancerThread(&env, &start_teardown, &stop_teardown);
+    auto stop_cleanup = gtl::MakeCleanup([&]() { stop_teardown.Notify(); });
+
+    {
+      absl::Notification first_batch_started, unblock_first_batch;
+      std::shared_ptr<Scheduler> scheduler;
+      std::unique_ptr<Queue> peer_queue;
+      std::unique_ptr<Queue> queue;
+      std::unique_ptr<Thread> close_thread;
+      auto inner_cleanup = gtl::MakeCleanup([&]() {
+        if (!unblock_first_batch.HasBeenNotified()) {
+          unblock_first_batch.Notify();
+        }
+        start_teardown.Notify();
+      });
+
+      auto callback = [&](std::unique_ptr<Batch<FakeTask>> batch) {
+        if (!first_batch_started.HasBeenNotified()) {
+          ASSERT_EQ(batch->num_tasks(), 1);
+          batch->mutable_task(0)->FinishTask(
+              absl::InternalError("Batch execution failed"));
+          first_batch_started.Notify();
+          unblock_first_batch.WaitForNotification();
+          return;
+        }
+        ADD_FAILURE() << "The subtask of a failed task must not be executed.";
+      };
+
+      TF_ASSERT_OK_AND_ASSIGN(
+          scheduler, CreateSharedBatchScheduler(/*num_batch_threads=*/1, &env,
+                                                rank_queues));
+
+      QueueOptions options = CreatePriorityAwareQueueOptions(
+          /*max_execution_batch_size=*/5,
+          /*batch_timeout_micros=*/1000, /*max_queue_depth=*/20);
+
+      TF_ASSERT_OK_AND_ASSIGN(peer_queue,
+                              CreateQueue(scheduler, options, callback));
+      TF_ASSERT_OK_AND_ASSIGN(queue, CreateQueue(scheduler, options, callback));
+
+      // The task (size 7) is split into subtasks of sizes [5, 2]. The first
+      // fails in Batch 1 while the single batch thread stays parked on
+      // unblock_first_batch, so CloseQueueThread deterministically registers
+      // empty_notification_ before ScheduleBatch() filters the second subtask.
+      absl::Mutex status_mu;
+      std::vector<absl::Status> subtask_statuses;
+      auto task =
+          std::make_unique<FakeTask>(/*size=*/7, Criticality::kCritical);
+      task->set_on_finish([&](const absl::Status& status) {
+        absl::MutexLock l(status_mu);
+        subtask_statuses.push_back(status);
+      });
+      TF_ASSERT_OK(queue->Schedule(&task));
+      ASSERT_TRUE(first_batch_started.WaitForNotificationWithTimeout(
+          absl::Seconds(10)));
+
+      // Close the queue while the second subtask is guaranteed still queued.
+      absl::Notification close_entering, queue_closed;
+      close_thread.reset(
+          Env::Default()->StartThread({}, "CloseQueueThread", [&]() {
+            close_entering.Notify();
+            queue.reset();
+            queue_closed.Notify();
+          }));
+      ASSERT_TRUE(
+          close_entering.WaitForNotificationWithTimeout(absl::Seconds(5)));
+      Env::Default()->SleepForMicroseconds(5 * 1000);
+      ASSERT_FALSE(queue_closed.HasBeenNotified());
+
+      unblock_first_batch.Notify();
+      env.AdvanceByMicroseconds(1001);
+
+      EXPECT_TRUE(
+          queue_closed.WaitForNotificationWithTimeout(absl::Seconds(5)));
+      {
+        absl::MutexLock l(status_mu);
+        ASSERT_EQ(subtask_statuses.size(), 2);
+        EXPECT_THAT(
+            subtask_statuses[1],
+            absl_testing::StatusIs(absl::StatusCode::kInternal,
+                                   HasSubstr("Batch execution failed")));
+      }
+    }
+  }
 }
 
 INSTANTIATE_TEST_SUITE_P(Parameter, SharedBatchSchedulerPriorityAwareTest,
