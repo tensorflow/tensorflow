@@ -82,6 +82,7 @@ limitations under the License.
 #include "xla/service/hlo.pb.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
+#include "xla/tsl/concurrency/ref_count.h"
 #include "xla/tsl/distributed_runtime/call_options.h"
 #include "xla/tsl/distributed_runtime/coordination/coordination_service_agent.h"
 #include "xla/tsl/framework/allocator.h"
@@ -119,6 +120,21 @@ static PJRT_Memory_LocalState* GetLocalState(PJRT_Memory* memory) {
       memory->vtable->get_user_data(memory, &kLocalStateKey));
 }
 
+static char kExecutableLocalStateKey = 0;
+
+static PJRT_Executable_LocalState* GetExecutableLocalState(
+    PJRT_Executable* executable) {
+  return static_cast<PJRT_Executable_LocalState*>(tsl::NoCfiCall(
+      executable->vtable->get_or_create_user_data, executable,
+      &kExecutableLocalStateKey,
+      +[](PJRT_Executable* exec) -> void* {
+        return new PJRT_Executable_LocalState();
+      },
+      +[](void* data) {
+        delete static_cast<PJRT_Executable_LocalState*>(data);
+      }));
+}
+
 // Performs one-time cost-analysis on an executable, and populates its cost
 // analysis properties. After this returns successfully, cost analysis
 // properties of the executable can be accessed without mutex.
@@ -127,19 +143,20 @@ static absl::Status PopulateExecutableCostAnalysis(
   // Call GetCostAnalysis in the underlying PjRtExecutable
   using PropertiesMapType =
       absl::flat_hash_map<std::string, xla::PjRtValueType>;
-  ABSL_ASSIGN_OR_RETURN(const PropertiesMapType properties,
-                   executable->get()->GetCostAnalysis());
+  ABSL_ASSIGN_OR_RETURN(
+      const PropertiesMapType properties,
+      xla::PjRtExecutableInterface::FromC(executable)->GetCostAnalysis());
   // If no output, return empty result
   if (properties.empty()) {
     return absl::OkStatus();
   }
 
   // Copy each returned property to cost analysis vectors in PJRT_Executable
+  PJRT_Executable_LocalState* state = GetExecutableLocalState(executable);
   std::vector<PJRT_NamedValue>& cost_analysis_properties =
-      executable->cost_analysis_properties;
+      state->cost_analysis_properties;
   cost_analysis_properties.resize((properties.size()));
-  std::vector<std::string>& cost_analysis_names =
-      executable->cost_analysis_names;
+  std::vector<std::string>& cost_analysis_names = state->cost_analysis_names;
   cost_analysis_names.resize(properties.size());
   size_t i = 0;
   for (const auto& property : properties) {
@@ -168,29 +185,32 @@ static absl::Status PopulateExecutableCostAnalysis(
 
 static absl::Status PopulateExecutableParameterShardings(
     PJRT_Executable* executable) {
+  xla::PjRtExecutableInterface* cpp_executable =
+      xla::PjRtExecutableInterface::FromC(executable);
+  PJRT_Executable_LocalState* state = GetExecutableLocalState(executable);
   std::optional<std::vector<xla::OpSharding>> shardings =
-      executable->get()->GetParameterShardings();
+      cpp_executable->GetParameterShardings();
   if (!shardings.has_value()) {
-    executable->has_parameter_shardings = false;
+    state->has_parameter_shardings = false;
     return absl::OkStatus();
   }
-  executable->has_parameter_shardings = true;
+  state->has_parameter_shardings = true;
 
-  executable->parameter_shardings.reserve(shardings->size());
-  executable->parameter_sharding_ptrs.reserve(shardings->size());
-  executable->parameter_sharding_sizes.reserve(shardings->size());
+  state->parameter_shardings.reserve(shardings->size());
+  state->parameter_sharding_ptrs.reserve(shardings->size());
+  state->parameter_sharding_sizes.reserve(shardings->size());
   for (const auto& sharding : *shardings) {
     std::string serialized;
     if (!sharding.SerializeToString(&serialized)) {
       return xla::InvalidArgument(
           "OpSharding serialization failed for executable %s.",
-          executable->get()->name());
+          cpp_executable->name());
     }
-    executable->parameter_shardings.push_back(std::move(serialized));
+    state->parameter_shardings.push_back(std::move(serialized));
   }
-  for (const auto& sharding_str : executable->parameter_shardings) {
-    executable->parameter_sharding_ptrs.push_back(sharding_str.data());
-    executable->parameter_sharding_sizes.push_back(sharding_str.size());
+  for (const auto& sharding_str : state->parameter_shardings) {
+    state->parameter_sharding_ptrs.push_back(sharding_str.data());
+    state->parameter_sharding_sizes.push_back(sharding_str.size());
   }
 
   return absl::OkStatus();
@@ -198,23 +218,25 @@ static absl::Status PopulateExecutableParameterShardings(
 
 static absl::Status EnsureExecutableParameterShardingsPopulated(
     PJRT_Executable* executable) {
-  absl::MutexLock lock(executable->mutex);
-  if (!executable->parameter_shardings_ran) {
+  PJRT_Executable_LocalState* state = GetExecutableLocalState(executable);
+  absl::MutexLock lock(state->mutex);
+  if (!state->parameter_shardings_ran) {
     ABSL_RETURN_IF_ERROR(PopulateExecutableParameterShardings(executable));
-    executable->parameter_shardings_ran = true;
+    state->parameter_shardings_ran = true;
   }
   return absl::OkStatus();
 }
 
 static absl::Status PopulateExecutableOutputElementTypes(
     PJRT_Executable* executable) {
-  ABSL_ASSIGN_OR_RETURN(auto output_types,
-                   executable->get()->GetOutputElementTypes());
+  xla::PjRtExecutableInterface* cpp_executable =
+      xla::PjRtExecutableInterface::FromC(executable);
+  ABSL_ASSIGN_OR_RETURN(auto output_types, cpp_executable->GetOutputElementTypes());
   if (output_types.empty()) {
     return xla::InvalidArgument(
         "Can't get output element types, the list is empty for executable "
         "%s.",
-        executable->get()->name());
+        cpp_executable->name());
   }
   if (output_types.size() != 1) {
     return xla::Unimplemented(
@@ -222,8 +244,9 @@ static absl::Status PopulateExecutableOutputElementTypes(
         "PJRT_Executable_OutputElementTypes).");
   }
 
+  PJRT_Executable_LocalState* state = GetExecutableLocalState(executable);
   std::vector<xla::PrimitiveType>& inner_output_types = output_types[0];
-  std::vector<PJRT_Buffer_Type>& out_types = executable->out_types;
+  std::vector<PJRT_Buffer_Type>& out_types = state->out_types;
   out_types.reserve(inner_output_types.size());
   for (const auto& element_type : inner_output_types) {
     out_types.push_back(ConvertToPjRtBufferType(element_type));
@@ -234,11 +257,13 @@ static absl::Status PopulateExecutableOutputElementTypes(
 
 static absl::Status PopulateExecutableOutputDimensions(
     PJRT_Executable* executable) {
-  ABSL_ASSIGN_OR_RETURN(auto output_dims, executable->get()->GetOutputDimensions());
+  xla::PjRtExecutableInterface* cpp_executable =
+      xla::PjRtExecutableInterface::FromC(executable);
+  ABSL_ASSIGN_OR_RETURN(auto output_dims, cpp_executable->GetOutputDimensions());
   if (output_dims.empty()) {
     return xla::InvalidArgument(
         "Can't get output dimensions, the list is empty for executable %s.",
-        executable->get()->name());
+        cpp_executable->name());
   }
   if (output_dims.size() != 1) {
     return xla::Unimplemented(
@@ -246,15 +271,16 @@ static absl::Status PopulateExecutableOutputDimensions(
         "PJRT_Executable_OutputDimensions).");
   }
 
+  PJRT_Executable_LocalState* state = GetExecutableLocalState(executable);
   std::vector<xla::DimensionVector>& inner_output_dims = output_dims[0];
-  std::vector<size_t>& out_dimension_sizes = executable->out_dimension_sizes;
+  std::vector<size_t>& out_dimension_sizes = state->out_dimension_sizes;
   out_dimension_sizes.reserve(inner_output_dims.size());
   size_t total_size = 0;
   for (const auto& dimension_vector : inner_output_dims) {
     out_dimension_sizes.push_back(dimension_vector.size());
     total_size += dimension_vector.size();
   }
-  std::vector<int64_t>& out_dimensions = executable->out_dimensions;
+  std::vector<int64_t>& out_dimensions = state->out_dimensions;
   out_dimensions.reserve(total_size);
   for (const auto& dimension_vector : inner_output_dims) {
     for (int i = 0; i < dimension_vector.size(); ++i) {
@@ -267,10 +293,11 @@ static absl::Status PopulateExecutableOutputDimensions(
 
 static absl::Status EnsureExecutableOutputDimensionsPopulated(
     PJRT_Executable* executable) {
-  absl::MutexLock lock(executable->mutex);
-  if (!executable->out_dimension_ran) {
+  PJRT_Executable_LocalState* state = GetExecutableLocalState(executable);
+  absl::MutexLock lock(state->mutex);
+  if (!state->out_dimension_ran) {
     ABSL_RETURN_IF_ERROR(PopulateExecutableOutputDimensions(executable));
-    executable->out_dimension_ran = true;
+    state->out_dimension_ran = true;
   }
   return absl::OkStatus();
 }
@@ -279,25 +306,27 @@ static absl::Status PopulateExecutableParameterLayouts(
     PJRT_Executable* executable) {
   ABSL_ASSIGN_OR_RETURN(
       std::vector<std::shared_ptr<const xla::PjRtLayout>> cpp_parameter_layouts,
-      executable->get()->GetParameterLayouts());
-  executable->parameter_layouts.reserve(cpp_parameter_layouts.size());
-  executable->parameter_layouts_pointers.reserve(cpp_parameter_layouts.size());
+      xla::PjRtExecutableInterface::FromC(executable)->GetParameterLayouts());
+  PJRT_Executable_LocalState* state = GetExecutableLocalState(executable);
+  state->parameter_layouts.reserve(cpp_parameter_layouts.size());
+  state->parameter_layouts_pointers.reserve(cpp_parameter_layouts.size());
   for (std::shared_ptr<const xla::PjRtLayout>& layout : cpp_parameter_layouts) {
-    executable->parameter_layouts.push_back(
+    state->parameter_layouts.push_back(
         PJRT_Layouts_MemoryLayout{std::move(layout)});
   }
-  for (PJRT_Layouts_MemoryLayout& layout : executable->parameter_layouts) {
-    executable->parameter_layouts_pointers.push_back(&layout);
+  for (PJRT_Layouts_MemoryLayout& layout : state->parameter_layouts) {
+    state->parameter_layouts_pointers.push_back(&layout);
   }
   return absl::OkStatus();
 }
 
 static absl::Status EnsureExecutableParameterLayoutsPopulated(
     PJRT_Executable* executable) {
-  absl::MutexLock lock(executable->mutex);
-  if (!executable->parameter_layouts_ran) {
+  PJRT_Executable_LocalState* state = GetExecutableLocalState(executable);
+  absl::MutexLock lock(state->mutex);
+  if (!state->parameter_layouts_ran) {
     ABSL_RETURN_IF_ERROR(PopulateExecutableParameterLayouts(executable));
-    executable->parameter_layouts_ran = true;
+    state->parameter_layouts_ran = true;
   }
   return absl::OkStatus();
 }
@@ -306,54 +335,58 @@ static absl::Status PopulateExecutableOutputLayouts(
     PJRT_Executable* executable) {
   ABSL_ASSIGN_OR_RETURN(
       std::vector<std::shared_ptr<const xla::PjRtLayout>> cpp_out_layouts,
-      executable->get()->GetOutputLayouts());
-  executable->out_layouts.reserve(cpp_out_layouts.size());
-  executable->out_layouts_pointers.reserve(cpp_out_layouts.size());
+      xla::PjRtExecutableInterface::FromC(executable)->GetOutputLayouts());
+  PJRT_Executable_LocalState* state = GetExecutableLocalState(executable);
+  state->out_layouts.reserve(cpp_out_layouts.size());
+  state->out_layouts_pointers.reserve(cpp_out_layouts.size());
   for (std::shared_ptr<const xla::PjRtLayout>& layout : cpp_out_layouts) {
-    executable->out_layouts.push_back(
-        PJRT_Layouts_MemoryLayout{std::move(layout)});
+    state->out_layouts.push_back(PJRT_Layouts_MemoryLayout{std::move(layout)});
   }
-  for (PJRT_Layouts_MemoryLayout& layout : executable->out_layouts) {
-    executable->out_layouts_pointers.push_back(&layout);
+  for (PJRT_Layouts_MemoryLayout& layout : state->out_layouts) {
+    state->out_layouts_pointers.push_back(&layout);
   }
   return absl::OkStatus();
 }
 
 static absl::Status EnsureExecutableOutputLayoutsPopulated(
     PJRT_Executable* executable) {
-  absl::MutexLock lock(executable->mutex);
-  if (!executable->out_layouts_ran) {
+  PJRT_Executable_LocalState* state = GetExecutableLocalState(executable);
+  absl::MutexLock lock(state->mutex);
+  if (!state->out_layouts_ran) {
     ABSL_RETURN_IF_ERROR(PopulateExecutableOutputLayouts(executable));
-    executable->out_layouts_ran = true;
+    state->out_layouts_ran = true;
   }
   return absl::OkStatus();
 }
 
 static absl::Status PopulateExecutableOutputShardings(
     PJRT_Executable* executable) {
+  xla::PjRtExecutableInterface* cpp_executable =
+      xla::PjRtExecutableInterface::FromC(executable);
+  PJRT_Executable_LocalState* state = GetExecutableLocalState(executable);
   std::optional<std::vector<xla::OpSharding>> shardings =
-      executable->get()->GetOutputShardings();
+      cpp_executable->GetOutputShardings();
   if (!shardings.has_value()) {
-    executable->has_output_shardings = false;
+    state->has_output_shardings = false;
     return absl::OkStatus();
   }
-  executable->has_output_shardings = true;
+  state->has_output_shardings = true;
 
-  executable->output_shardings.reserve(shardings->size());
-  executable->output_sharding_ptrs.reserve(shardings->size());
-  executable->output_sharding_sizes.reserve(shardings->size());
+  state->output_shardings.reserve(shardings->size());
+  state->output_sharding_ptrs.reserve(shardings->size());
+  state->output_sharding_sizes.reserve(shardings->size());
   for (const auto& sharding : *shardings) {
     std::string serialized;
     if (!sharding.SerializeToString(&serialized)) {
       return xla::InvalidArgument(
           "OpSharding serialization failed for executable %s.",
-          executable->get()->name());
+          cpp_executable->name());
     }
-    executable->output_shardings.push_back(std::move(serialized));
+    state->output_shardings.push_back(std::move(serialized));
   }
-  for (const auto& sharding_str : executable->output_shardings) {
-    executable->output_sharding_ptrs.push_back(sharding_str.data());
-    executable->output_sharding_sizes.push_back(sharding_str.size());
+  for (const auto& sharding_str : state->output_shardings) {
+    state->output_sharding_ptrs.push_back(sharding_str.data());
+    state->output_sharding_sizes.push_back(sharding_str.size());
   }
 
   return absl::OkStatus();
@@ -361,24 +394,27 @@ static absl::Status PopulateExecutableOutputShardings(
 
 static absl::Status EnsureExecutableOutputShardingsPopulated(
     PJRT_Executable* executable) {
-  absl::MutexLock lock(executable->mutex);
-  if (!executable->output_shardings_ran) {
+  PJRT_Executable_LocalState* state = GetExecutableLocalState(executable);
+  absl::MutexLock lock(state->mutex);
+  if (!state->output_shardings_ran) {
     ABSL_RETURN_IF_ERROR(PopulateExecutableOutputShardings(executable));
-    executable->output_shardings_ran = true;
+    state->output_shardings_ran = true;
   }
   return absl::OkStatus();
 }
 
 static absl::Status PopulateExecutableParameterMemoryKinds(
     PJRT_Executable* executable) {
+  xla::PjRtExecutableInterface* cpp_executable =
+      xla::PjRtExecutableInterface::FromC(executable);
   ABSL_ASSIGN_OR_RETURN(
       std::vector<std::vector<absl::string_view>> parameter_memories,
-      executable->get()->GetParameterMemoryKinds());
+      cpp_executable->GetParameterMemoryKinds());
   if (parameter_memories.empty()) {
     return xla::InvalidArgument(
         "Can't get parameter memory kinds, the list is empty for executable "
         "%s.",
-        executable->get()->name());
+        cpp_executable->name());
   }
   if (parameter_memories.size() != 1) {
     return xla::Unimplemented(
@@ -386,12 +422,13 @@ static absl::Status PopulateExecutableParameterMemoryKinds(
         "function PJRT_Executable_ParameterMemoryKinds).");
   }
 
+  PJRT_Executable_LocalState* state = GetExecutableLocalState(executable);
   std::vector<absl::string_view>& inner_parameter_memories =
       parameter_memories[0];
   std::vector<const char*>& parameter_memory_kinds =
-      executable->parameter_memory_kinds;
+      state->parameter_memory_kinds;
   std::vector<size_t>& parameter_memory_kind_sizes =
-      executable->parameter_memory_kind_sizes;
+      state->parameter_memory_kind_sizes;
   parameter_memory_kinds.reserve(inner_parameter_memories.size());
   parameter_memory_kind_sizes.reserve(inner_parameter_memories.size());
   for (absl::string_view memory : inner_parameter_memories) {
@@ -404,12 +441,14 @@ static absl::Status PopulateExecutableParameterMemoryKinds(
 
 static absl::Status PopulateExecutableOutputMemoryKinds(
     PJRT_Executable* executable) {
+  xla::PjRtExecutableInterface* cpp_executable =
+      xla::PjRtExecutableInterface::FromC(executable);
   ABSL_ASSIGN_OR_RETURN(std::vector<std::vector<absl::string_view>> output_memories,
-                   executable->get()->GetOutputMemoryKinds());
+                   cpp_executable->GetOutputMemoryKinds());
   if (output_memories.empty()) {
     return xla::InvalidArgument(
         "Can't get output memory kinds, the list is empty for executable %s.",
-        executable->get()->name());
+        cpp_executable->name());
   }
   if (output_memories.size() != 1) {
     return xla::Unimplemented(
@@ -417,11 +456,11 @@ static absl::Status PopulateExecutableOutputMemoryKinds(
         "function PJRT_Executable_GetOutputMemoryKinds).");
   }
 
+  PJRT_Executable_LocalState* state = GetExecutableLocalState(executable);
   std::vector<absl::string_view>& inner_output_memories = output_memories[0];
-  std::vector<const char*>& output_memory_kinds =
-      executable->output_memory_kinds;
+  std::vector<const char*>& output_memory_kinds = state->output_memory_kinds;
   std::vector<size_t>& output_memory_kind_sizes =
-      executable->output_memory_kind_sizes;
+      state->output_memory_kind_sizes;
   output_memory_kinds.reserve(inner_output_memories.size());
   output_memory_kind_sizes.reserve(inner_output_memories.size());
   for (absl::string_view memory : inner_output_memories) {
@@ -1177,9 +1216,9 @@ PJRT_Error* PJRT_Client_Load(PJRT_Client_Load_Args* args) {
   PJRT_RETURN_IF_ERROR(ActualStructSizeIsGreaterOrEqual(
       "PJRT_Client_Load_Args", PJRT_Client_Load_Args_STRUCT_SIZE,
       args->struct_size));
-  if (args->executable->shared_executable == nullptr) {
+  if (args->executable == nullptr) {
     absl::Status status =
-        absl::InvalidArgumentError("Missing shared_executable in the input.");
+        absl::InvalidArgumentError("Missing executable in the input.");
     return StatusToPjRtError(status);
   }
 
@@ -1192,8 +1231,9 @@ PJRT_Error* PJRT_Client_Load(PJRT_Client_Load_Args* args) {
 
   PJRT_ASSIGN_OR_RETURN(
       std::unique_ptr<xla::PjRtLoadedExecutable> loaded,
-      args->client->client->Load(args->executable->shared_executable,
-                                 xla::LoadOptions()));
+      args->client->client->Load(
+          tsl::FormRef(xla::PjRtExecutableInterface::FromC(args->executable)),
+          xla::LoadOptions()));
   args->loaded_executable =
       new PJRT_LoadedExecutable(std::move(loaded), args->client);
   return nullptr;
@@ -1857,7 +1897,9 @@ PJRT_Error* PJRT_Executable_Destroy(PJRT_Executable_Destroy_Args* args) {
   PJRT_RETURN_IF_ERROR(ActualStructSizeIsGreaterOrEqual(
       "PJRT_Executable_Destroy_Args", PJRT_Executable_Destroy_Args_STRUCT_SIZE,
       args->struct_size));
-  delete args->executable;
+  if (args->executable != nullptr) {
+    xla::PjRtExecutableInterface::FromC(args->executable)->DropRef();
+  }
   return nullptr;
 }
 
@@ -1874,7 +1916,8 @@ PJRT_Error* PJRT_Executable_Name(PJRT_Executable_Name_Args* args) {
   PJRT_RETURN_IF_ERROR(ActualStructSizeIsGreaterOrEqual(
       "PJRT_Executable_Name_Args", PJRT_Executable_Name_Args_STRUCT_SIZE,
       args->struct_size));
-  absl::string_view executable_name = args->executable->get()->name();
+  absl::string_view executable_name =
+      xla::PjRtExecutableInterface::FromC(args->executable)->name();
   args->executable_name = executable_name.data();
   args->executable_name_size = executable_name.size();
   return nullptr;
@@ -1885,7 +1928,8 @@ PJRT_Error* PJRT_Executable_NumReplicas(
   PJRT_RETURN_IF_ERROR(ActualStructSizeIsGreaterOrEqual(
       "PJRT_Executable_NumReplicas_Args",
       PJRT_Executable_NumReplicas_Args_STRUCT_SIZE, args->struct_size));
-  args->num_replicas = args->executable->get()->num_replicas();
+  args->num_replicas =
+      xla::PjRtExecutableInterface::FromC(args->executable)->num_replicas();
   return nullptr;
 }
 
@@ -1894,7 +1938,8 @@ PJRT_Error* PJRT_Executable_NumPartitions(
   PJRT_RETURN_IF_ERROR(ActualStructSizeIsGreaterOrEqual(
       "PJRT_Executable_NumPartitions_Args",
       PJRT_Executable_NumPartitions_Args_STRUCT_SIZE, args->struct_size));
-  args->num_partitions = args->executable->get()->num_partitions();
+  args->num_partitions =
+      xla::PjRtExecutableInterface::FromC(args->executable)->num_partitions();
   return nullptr;
 }
 
@@ -1932,7 +1977,8 @@ PJRT_Error* PJRT_Executable_NumOutputs(PJRT_Executable_NumOutputs_Args* args) {
       PJRT_Executable_NumOutputs_Args_STRUCT_SIZE, args->struct_size));
   PJRT_RETURN_IF_ERROR(
       EnsureExecutableOutputDimensionsPopulated(args->executable));
-  args->num_outputs = args->executable->out_dimension_sizes.size();
+  PJRT_Executable_LocalState* state = GetExecutableLocalState(args->executable);
+  args->num_outputs = state->out_dimension_sizes.size();
   return nullptr;
 }
 
@@ -1943,7 +1989,8 @@ PJRT_Error* PJRT_Executable_SizeOfGeneratedCodeInBytes(
       PJRT_Executable_SizeOfGeneratedCodeInBytes_Args_STRUCT_SIZE,
       args->struct_size));
 
-  args->size_in_bytes = args->executable->get()->SizeOfGeneratedCodeInBytes();
+  args->size_in_bytes = xla::PjRtExecutableInterface::FromC(args->executable)
+                            ->SizeOfGeneratedCodeInBytes();
   return nullptr;
 }
 
@@ -1959,19 +2006,21 @@ static absl::Status VerifyOptimizedProgramArgs(
 
 static absl::StatusOr<std::shared_ptr<xla::HloModule>>
 GetOptimizedProgramModule(const PJRT_Executable_OptimizedProgram_Args* args) {
+  xla::PjRtExecutableInterface* cpp_executable =
+      xla::PjRtExecutableInterface::FromC(args->executable);
   ABSL_ASSIGN_OR_RETURN(std::vector<std::shared_ptr<xla::HloModule>> hlo_modules,
-                   args->executable->get()->GetHloModules());
+                   cpp_executable->GetHloModules());
   if (hlo_modules.empty()) {
     return xla::InvalidArgument(
         "Can't get the optimized program for executable "
         "`%s`: HLO modules is empty.",
-        args->executable->get()->name());
+        cpp_executable->name());
   }
   if (hlo_modules.size() > 1) {
     return xla::Unimplemented(
         "Can't get the optimized program for executable "
         "`%s`: MPMD execution is not supported by PJRT C API",
-        args->executable->get()->name());
+        cpp_executable->name());
   }
   return std::move(hlo_modules[0]);
 }
@@ -2014,10 +2063,18 @@ PJRT_Error* PJRT_Executable_Fingerprint(
   PJRT_RETURN_IF_ERROR(ActualStructSizeIsGreaterOrEqual(
       "PJRT_Executable_Fingerprint_Args",
       PJRT_Executable_Fingerprint_Args_STRUCT_SIZE, args->struct_size));
-  PJRT_RETURN_IF_ERROR(args->executable->fingerprint.status());
-  args->executable_fingerprint = args->executable->fingerprint.value().c_str();
-  args->executable_fingerprint_size =
-      args->executable->fingerprint.value().size();
+  PJRT_Executable_LocalState* state = GetExecutableLocalState(args->executable);
+  {
+    absl::MutexLock lock(state->mutex);
+    if (!state->fingerprint_ran) {
+      state->fingerprint = xla::PjRtExecutableInterface::FromC(args->executable)
+                               ->FingerprintExecutable();
+      state->fingerprint_ran = true;
+    }
+  }
+  PJRT_RETURN_IF_ERROR(state->fingerprint.status());
+  args->executable_fingerprint = state->fingerprint.value().c_str();
+  args->executable_fingerprint_size = state->fingerprint.value().size();
   return nullptr;
 }
 
@@ -2027,18 +2084,19 @@ PJRT_Error* PJRT_Executable_GetCostAnalysis(
       "PJRT_Executable_GetCostAnalysis_Args",
       PJRT_Executable_GetCostAnalysis_Args_STRUCT_SIZE, args->struct_size));
 
+  PJRT_Executable_LocalState* state = GetExecutableLocalState(args->executable);
   {
-    absl::MutexLock lock(args->executable->mutex);
-    if (!args->executable->cost_analysis_ran) {
+    absl::MutexLock lock(state->mutex);
+    if (!state->cost_analysis_ran) {
       PJRT_RETURN_IF_ERROR(PopulateExecutableCostAnalysis(args->executable));
-      args->executable->cost_analysis_ran = true;
+      state->cost_analysis_ran = true;
     }
   }
 
   // Output cost analysis data in PJRT_Executable
-  args->num_properties = args->executable->cost_analysis_properties.size();
+  args->num_properties = state->cost_analysis_properties.size();
   if (args->num_properties > 0) {
-    args->properties = args->executable->cost_analysis_properties.data();
+    args->properties = state->cost_analysis_properties.data();
   } else {
     args->properties = nullptr;
   }
@@ -2055,16 +2113,17 @@ PJRT_Error* PJRT_Shardings_PJRT_Executable_ParameterShardings(
   PJRT_RETURN_IF_ERROR(
       EnsureExecutableParameterShardingsPopulated(args->executable));
 
-  if (!args->executable->has_parameter_shardings) {
+  PJRT_Executable_LocalState* state = GetExecutableLocalState(args->executable);
+  if (!state->has_parameter_shardings) {
     args->num_parameters = 0;
     args->shardings = nullptr;
     args->sharding_sizes = nullptr;
     return nullptr;
   }
 
-  args->num_parameters = args->executable->parameter_sharding_ptrs.size();
-  args->shardings = args->executable->parameter_sharding_ptrs.data();
-  args->sharding_sizes = args->executable->parameter_sharding_sizes.data();
+  args->num_parameters = state->parameter_sharding_ptrs.size();
+  args->shardings = state->parameter_sharding_ptrs.data();
+  args->sharding_sizes = state->parameter_sharding_sizes.data();
   return nullptr;
 }
 
@@ -2074,17 +2133,18 @@ PJRT_Error* PJRT_Executable_OutputElementTypes(
       "PJRT_Executable_OutputElementTypes_Args",
       PJRT_Executable_OutputElementTypes_Args_STRUCT_SIZE, args->struct_size));
 
+  PJRT_Executable_LocalState* state = GetExecutableLocalState(args->executable);
   {
-    absl::MutexLock lock(args->executable->mutex);
-    if (!args->executable->out_type_ran) {
+    absl::MutexLock lock(state->mutex);
+    if (!state->out_type_ran) {
       PJRT_RETURN_IF_ERROR(
           PopulateExecutableOutputElementTypes(args->executable));
-      args->executable->out_type_ran = true;
+      state->out_type_ran = true;
     }
   }
 
-  args->num_output_types = args->executable->out_types.size();
-  args->output_types = args->executable->out_types.data();
+  args->num_output_types = state->out_types.size();
+  args->output_types = state->out_types.data();
   return nullptr;
 }
 
@@ -2097,9 +2157,10 @@ PJRT_Error* PJRT_Executable_OutputDimensions(
   PJRT_RETURN_IF_ERROR(
       EnsureExecutableOutputDimensionsPopulated(args->executable));
 
-  args->num_outputs = args->executable->out_dimension_sizes.size();
-  args->dim_sizes = args->executable->out_dimension_sizes.data();
-  args->dims = args->executable->out_dimensions.data();
+  PJRT_Executable_LocalState* state = GetExecutableLocalState(args->executable);
+  args->num_outputs = state->out_dimension_sizes.size();
+  args->dim_sizes = state->out_dimension_sizes.data();
+  args->dims = state->out_dimensions.data();
   return nullptr;
 }
 
@@ -2113,16 +2174,17 @@ PJRT_Error* PJRT_Shardings_PJRT_Executable_OutputShardings(
   PJRT_RETURN_IF_ERROR(
       EnsureExecutableOutputShardingsPopulated(args->executable));
 
-  if (!args->executable->has_output_shardings) {
+  PJRT_Executable_LocalState* state = GetExecutableLocalState(args->executable);
+  if (!state->has_output_shardings) {
     args->num_outputs = 0;
     args->shardings = nullptr;
     args->sharding_sizes = nullptr;
     return nullptr;
   }
 
-  args->num_outputs = args->executable->output_sharding_ptrs.size();
-  args->shardings = args->executable->output_sharding_ptrs.data();
-  args->sharding_sizes = args->executable->output_sharding_sizes.data();
+  args->num_outputs = state->output_sharding_ptrs.size();
+  args->shardings = state->output_sharding_ptrs.data();
+  args->sharding_sizes = state->output_sharding_sizes.data();
   return nullptr;
 }
 
@@ -2133,19 +2195,19 @@ PJRT_Error* PJRT_Executable_ParameterMemoryKinds(
       PJRT_Executable_ParameterMemoryKinds_Args_STRUCT_SIZE,
       args->struct_size));
 
+  PJRT_Executable_LocalState* state = GetExecutableLocalState(args->executable);
   {
-    absl::MutexLock lock(args->executable->mutex);
-    if (!args->executable->parameter_memory_kind_ran) {
+    absl::MutexLock lock(state->mutex);
+    if (!state->parameter_memory_kind_ran) {
       PJRT_RETURN_IF_ERROR(
           PopulateExecutableParameterMemoryKinds(args->executable));
-      args->executable->parameter_memory_kind_ran = true;
+      state->parameter_memory_kind_ran = true;
     }
   }
 
-  args->num_parameters = args->executable->parameter_memory_kinds.size();
-  args->memory_kinds = args->executable->parameter_memory_kinds.data();
-  args->memory_kind_sizes =
-      args->executable->parameter_memory_kind_sizes.data();
+  args->num_parameters = state->parameter_memory_kinds.size();
+  args->memory_kinds = state->parameter_memory_kinds.data();
+  args->memory_kind_sizes = state->parameter_memory_kind_sizes.data();
   return nullptr;
 }
 
@@ -2155,18 +2217,19 @@ PJRT_Error* PJRT_Executable_OutputMemoryKinds(
       "PJRT_Executable_OutputMemoryKinds_Args",
       PJRT_Executable_OutputMemoryKinds_Args_STRUCT_SIZE, args->struct_size));
 
+  PJRT_Executable_LocalState* state = GetExecutableLocalState(args->executable);
   {
-    absl::MutexLock lock(args->executable->mutex);
-    if (!args->executable->output_memory_kind_ran) {
+    absl::MutexLock lock(state->mutex);
+    if (!state->output_memory_kind_ran) {
       PJRT_RETURN_IF_ERROR(
           PopulateExecutableOutputMemoryKinds(args->executable));
-      args->executable->output_memory_kind_ran = true;
+      state->output_memory_kind_ran = true;
     }
   }
 
-  args->num_outputs = args->executable->output_memory_kinds.size();
-  args->memory_kinds = args->executable->output_memory_kinds.data();
-  args->memory_kind_sizes = args->executable->output_memory_kind_sizes.data();
+  args->num_outputs = state->output_memory_kinds.size();
+  args->memory_kinds = state->output_memory_kinds.data();
+  args->memory_kind_sizes = state->output_memory_kind_sizes.data();
   return nullptr;
 }
 
@@ -2563,7 +2626,8 @@ PJRT_Error* PJRT_Executable_Serialize(PJRT_Executable_Serialize_Args* args) {
       PJRT_Executable_Serialize_Args_STRUCT_SIZE, args->struct_size));
   std::string serialization;
   PJRT_ASSIGN_OR_RETURN(serialization,
-                        args->executable->executable->SerializeExecutable());
+                        xla::PjRtExecutableInterface::FromC(args->executable)
+                            ->SerializeExecutable());
 
   PJRT_SerializedExecutable* serialized_exec = new PJRT_SerializedExecutable;
   if (serialized_exec == nullptr) {
@@ -2587,7 +2651,8 @@ PJRT_Error* PJRT_Executable_GetCompileOptions(
       "PJRT_Executable_GetCompileOptions_Args",
       PJRT_Executable_GetCompileOptions_Args_STRUCT_SIZE, args->struct_size));
   PJRT_ASSIGN_OR_RETURN(xla::CompileOptions options,
-                        args->executable->executable->GetCompileOptions());
+                        xla::PjRtExecutableInterface::FromC(args->executable)
+                            ->GetCompileOptions());
   PJRT_ASSIGN_OR_RETURN(xla::CompileOptionsProto options_proto,
                         options.ToProto());
   std::string serialized = options_proto.SerializeAsString();
@@ -2613,7 +2678,8 @@ PJRT_Error* PJRT_Executable_GetCompiledMemoryStats(
                        peak_memory_in_bytes),
       args->struct_size));
   PJRT_ASSIGN_OR_RETURN(auto memory_stats,
-                        args->executable->executable->GetCompiledMemoryStats());
+                        xla::PjRtExecutableInterface::FromC(args->executable)
+                            ->GetCompiledMemoryStats());
   args->generated_code_size_in_bytes =
       memory_stats.generated_code_size_in_bytes;
   args->argument_size_in_bytes = memory_stats.argument_size_in_bytes;
@@ -2710,8 +2776,13 @@ PJRT_Error* PJRT_LoadedExecutable_GetExecutable(
   PJRT_RETURN_IF_ERROR(ActualStructSizeIsGreaterOrEqual(
       "PJRT_LoadedExecutable_GetExecutable_Args",
       PJRT_LoadedExecutable_GetExecutable_Args_STRUCT_SIZE, args->struct_size));
-  args->executable =
-      new PJRT_Executable{args->loaded_executable->executable->GetExecutable()};
+  auto* exec = args->loaded_executable->executable->GetExecutable();
+  if (exec == nullptr) {
+    return StatusToPjRtError(
+        absl::FailedPreconditionError("Executable is not available."));
+  }
+  exec->AddRef();
+  args->executable = exec->ToCApiPtr();
   return nullptr;
 }
 
@@ -3430,7 +3501,8 @@ PJRT_Error* PJRT_Compile(PJRT_Compile_Args* args) {
                      },
                  },
                  std::move(module_or_hlo)));
-  args->executable = new PJRT_Executable(std::move(executable));
+  args->executable =
+      executable != nullptr ? executable.release()->ToCApiPtr() : nullptr;
   return nullptr;
 }
 
@@ -3589,8 +3661,9 @@ PJRT_Error* PJRT_Layouts_PJRT_Executable_GetParameterLayouts(
       args->struct_size));
   PJRT_RETURN_IF_ERROR(
       EnsureExecutableParameterLayoutsPopulated(args->executable));
-  args->num_parameters = args->executable->parameter_layouts_pointers.size();
-  args->layouts = args->executable->parameter_layouts_pointers.data();
+  PJRT_Executable_LocalState* state = GetExecutableLocalState(args->executable);
+  args->num_parameters = state->parameter_layouts_pointers.size();
+  args->layouts = state->parameter_layouts_pointers.data();
   return nullptr;
 }
 
@@ -3602,8 +3675,9 @@ PJRT_Error* PJRT_Layouts_PJRT_Executable_GetOutputLayouts(
       args->struct_size));
   PJRT_RETURN_IF_ERROR(
       EnsureExecutableOutputLayoutsPopulated(args->executable));
-  args->num_outputs = args->executable->out_layouts_pointers.size();
-  args->layouts = args->executable->out_layouts_pointers.data();
+  PJRT_Executable_LocalState* state = GetExecutableLocalState(args->executable);
+  args->num_outputs = state->out_layouts_pointers.size();
+  args->layouts = state->out_layouts_pointers.data();
   return nullptr;
 }
 
@@ -3803,15 +3877,9 @@ PJRT_Client::PJRT_Client(const PJRT_Api* api,
       client(std::move(cpp_client)),
       topology(pjrt::GetStatusOrTopologyDescription(*client)) {}
 
-PJRT_Executable::PJRT_Executable(xla::PjRtExecutableRef shared_executable)
-    : shared_executable(std::move(shared_executable)),
-      fingerprint(this->shared_executable->FingerprintExecutable()) {
-  executable = this->shared_executable.get();
-}
+PJRT_Executable_LocalState::PJRT_Executable_LocalState() = default;
 
-PJRT_Executable::PJRT_Executable(xla::PjRtExecutable* unowned_executable)
-    : executable(unowned_executable),
-      fingerprint(executable->FingerprintExecutable()) {}
+PJRT_Executable_LocalState::~PJRT_Executable_LocalState() = default;
 
 static void PopulatePjrtExecutableAddressableDeviceLogicalIds(
     PJRT_LoadedExecutable* executable) {

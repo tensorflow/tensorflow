@@ -114,7 +114,7 @@ namespace {
 static const MemoryKind kDefaultMemoryKind("device");
 
 absl::StatusOr<std::unique_ptr<XlaExecutableVersion>> GetXlaExecutableVersion(
-    xla::PjRtExecutable* pjrt_executable) {
+    xla::PjRtExecutableInterface* pjrt_executable) {
   if (pjrt_executable == nullptr) {
     return absl::InvalidArgumentError("pjrt_executable must not be null.");
   }
@@ -674,7 +674,12 @@ absl::StatusOr<std::optional<std::string>> PjRtExecutable::Fingerprint() const {
 }
 
 absl::StatusOr<std::string> PjRtExecutable::CommonMetadata::Serialize(
-    xla::PjRtExecutable* pjrt_executable) const {
+    xla::PjRtExecutableInterface* pjrt_executable) const {
+  if (pjrt_executable != nullptr &&
+      pjrt_executable->down_cast<xla::PjRtExecutable>() == nullptr) {
+    return absl::UnimplementedError(
+        "Serializing a non-C++ PjRtExecutableInterface is not supported.");
+  }
   const SerDesVersion serdes_version = SerDesWeek4OldVersionAccessor::Get();
 
   SerializedXlaExecutableMetadata metadata;

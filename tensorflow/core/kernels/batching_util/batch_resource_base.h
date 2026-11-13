@@ -25,6 +25,7 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include "absl/status/status.h"
 #include "absl/strings/str_join.h"
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/blocking_counter.h"
@@ -139,6 +140,13 @@ class BatchResourceBase : public ResourceBase {
     bool IsDeadlineExceeded(absl::Time now) const override;
 
     bool IsCancelled() const override;
+
+    absl::Status GetTaskStatus() const override {
+      if (status == nullptr) {
+        return absl::OkStatus();
+      }
+      return status->status();
+    }
 
     // Create a split task from this one. The caller needs to setup the inputs
     // of the new task

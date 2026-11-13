@@ -490,7 +490,7 @@ class PjRtStreamExecutorExecutableLoadState : public PjRtExecutableLoadState {
   void Delete() override { is_deleted_.store(true); }
   bool IsDeleted() const override { return is_deleted_.load(); }
 
-  absl::Status Preload(PjRtExecutable* executable) override;
+  absl::Status Preload(PjRtExecutableInterface* executable) override;
 
   absl::StatusOr<std::unique_ptr<PjRtRawLoadedExecutable>> LoadRawExecutable(
       tsl::AsyncValueRef<PjRtExecutable> executable,

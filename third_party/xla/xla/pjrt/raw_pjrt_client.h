@@ -151,9 +151,9 @@ class PjRtExecutableLoadStateInterface : public PJRT_ExecutableLoadState {
   bool IsDeleted() const;
   absl::Status ClearExecutionState();
 
-  absl::Status Preload(PjRtExecutable* executable);
+  absl::Status Preload(PjRtExecutableInterface* executable);
   absl::Status SetupMultiSliceConfig(
-      PjRtExecutable* executable,
+      PjRtExecutableInterface* executable,
       const MultiSliceConfig* multi_slice_config) const;
   absl::StatusOr<std::unique_ptr<PjRtRawLoadedExecutable>> LoadRawExecutable(
       tsl::AsyncValueRef<PjRtExecutable> executable,
@@ -181,12 +181,12 @@ class PjRtExecutableLoadState
 
   virtual absl::Status ClearExecutionState() { return absl::OkStatus(); }
 
-  virtual absl::Status Preload(PjRtExecutable* executable) {
+  virtual absl::Status Preload(PjRtExecutableInterface* executable) {
     return absl::OkStatus();
   }
 
   virtual absl::Status SetupMultiSliceConfig(
-      PjRtExecutable* executable,
+      PjRtExecutableInterface* executable,
       const MultiSliceConfig* multi_slice_config) const {
     return absl::OkStatus();
   }
@@ -437,7 +437,7 @@ class PjRtRawClientInterface : public PJRT_RawClient {
       const LoadOptions& load_options);
 
   absl::StatusOr<GlobalDeviceId> TranslateSubsliceDeviceId(
-      int64_t subslice_device_id, const PjRtExecutable* executable,
+      int64_t subslice_device_id, const PjRtExecutableInterface* executable,
       const PjRtDeviceDimensions& computation_origin) const;
 
   std::unique_ptr<ScopedAsyncTrackingEvent> CreateAsyncTrackingEvent(
@@ -701,7 +701,7 @@ class PjRtRawClient : public PjRtRawClientInterface {
   // Translates a subslice-relative device ID from an executable compiled for a
   // subslice into a full-topology GlobalDeviceId given `computation_origin`.
   virtual absl::StatusOr<GlobalDeviceId> TranslateSubsliceDeviceId(
-      int64_t subslice_device_id, const PjRtExecutable* executable,
+      int64_t subslice_device_id, const PjRtExecutableInterface* executable,
       const PjRtDeviceDimensions& computation_origin) const {
     return absl::UnimplementedError(
         "Subslice computation_origin is not supported.");

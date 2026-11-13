@@ -362,15 +362,17 @@ inline TfLiteStatus CheckTypes(TfLiteContext* context,
 
   // optional bias tensor.
   const bool is_optional_bias_float = !bias || (bias->type == kTfLiteFloat32);
-  const bool is_optional_bias_int =
-      !bias || (bias->type == kTfLiteInt32) || (bias->type == kTfLiteInt64);
+  const bool is_optional_bias_int32 = !bias || (bias->type == kTfLiteInt32);
+  // Only the kernels for int16 input and output read an int64 bias.
+  const bool is_optional_bias_int32_or_int64 =
+      is_optional_bias_int32 || (bias->type == kTfLiteInt64);
 
   if (is_quantized) {
     if (is_shuffled) {
       TF_LITE_ENSURE_TYPES_EQ(context, input->type, kTfLiteUInt8);
       TF_LITE_ENSURE_TYPES_EQ(context, filter->type, kTfLiteUInt8);
       TF_LITE_ENSURE_TYPES_EQ(context, output->type, kTfLiteInt16);
-      TF_LITE_ENSURE_EQ(context, is_optional_bias_int, true);
+      TF_LITE_ENSURE_EQ(context, is_optional_bias_int32, true);
     } else if (is_hybrid) {
       TF_LITE_ENSURE_TYPES_EQ(context, input->type, kTfLiteFloat32);
       TF_LITE_ENSURE_TYPES_EQ(context, output->type, kTfLiteFloat32);
@@ -381,15 +383,43 @@ inline TfLiteStatus CheckTypes(TfLiteContext* context,
     } else if (filter->type == kTfLiteInt16) {
       TF_LITE_ENSURE_TYPES_EQ(context, input->type, kTfLiteInt16);
       TF_LITE_ENSURE_TYPES_EQ(context, output->type, kTfLiteInt16);
-      TF_LITE_ENSURE_EQ(context, is_optional_bias_int, true);
+      TF_LITE_ENSURE_EQ(context, is_optional_bias_int32_or_int64, true);
     } else {
-      TF_LITE_ENSURE(context, input->type == kTfLiteUInt8 ||
-                                  input->type == kTfLiteInt8 ||
-                                  input->type == kTfLiteInt16);
-      TF_LITE_ENSURE(context, output->type == kTfLiteUInt8 ||
-                                  output->type == kTfLiteInt8 ||
-                                  output->type == kTfLiteInt16);
-      TF_LITE_ENSURE_EQ(context, is_optional_bias_int, true);
+      // `EvalQuantized` picks a kernel by the output type, and each kernel
+      // reads the input, the filter and the bias as the types required here.
+      const bool is_uint8_filter = filter->type == kTfLiteUInt8;
+      switch (output->type) {
+        case kTfLiteUInt8:
+          TF_LITE_ENSURE_TYPES_EQ(context, input->type, kTfLiteUInt8);
+          TF_LITE_ENSURE_TYPES_EQ(context, filter->type, kTfLiteUInt8);
+          TF_LITE_ENSURE_EQ(context, is_optional_bias_int32, true);
+          break;
+        case kTfLiteInt8:
+          TF_LITE_ENSURE_TYPES_EQ(context, input->type, kTfLiteInt8);
+          TF_LITE_ENSURE_MSG(context, !is_uint8_filter,
+                             "FullyConnected with int8 input and output "
+                             "requires an int8, int4 or int2 filter.");
+          TF_LITE_ENSURE_EQ(context, is_optional_bias_int32, true);
+          break;
+        case kTfLiteInt16:
+          if (input->type == kTfLiteInt16) {
+            TF_LITE_ENSURE_MSG(context, !is_uint8_filter,
+                               "FullyConnected with int16 input and output "
+                               "requires an int16, int8, int4 or int2 filter.");
+            TF_LITE_ENSURE_EQ(context, is_optional_bias_int32_or_int64, true);
+          } else {
+            // The uint8 kernel with an int16 output.
+            TF_LITE_ENSURE_TYPES_EQ(context, input->type, kTfLiteUInt8);
+            TF_LITE_ENSURE_TYPES_EQ(context, filter->type, kTfLiteUInt8);
+            TF_LITE_ENSURE_EQ(context, is_optional_bias_int32, true);
+          }
+          break;
+        default:
+          TF_LITE_KERNEL_LOG(context,
+                             "FullyConnected with these input and filter "
+                             "types requires a uint8, int8 or int16 output.");
+          return kTfLiteError;
+      }
     }
   } else {
     // Only float32 is supported currently
@@ -723,10 +753,6 @@ TfLiteStatus PrepareImpl(TfLiteContext* context, TfLiteNode* node,
       int exponent;
       QuantizeMultiplier(real_multiplier, &data->output_multiplier, &exponent);
       data->output_shift = exponent;
-    }
-
-    if (input->type == kTfLiteUInt8 && output->type == kTfLiteInt16) {
-      TF_LITE_ENSURE(context, filter->type == kTfLiteUInt8);
     }
 
     if (is_float_output) {

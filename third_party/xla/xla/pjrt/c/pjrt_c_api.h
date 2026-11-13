@@ -118,7 +118,7 @@ PJRT_DEFINE_STRUCT_TRAITS(PJRT_Extension_Base, next);
 // Changes include:
 // * Adding a new field to the PJRT_Api or argument structs
 // * Renaming a method or argument (doesn't affect ABI)
-#define PJRT_API_MINOR 120
+#define PJRT_API_MINOR 121
 
 // The plugin should set the major_version and minor_version of
 // PJRT_Api.pjrt_api_version to be the `PJRT_API_MAJOR` and `PJRT_API_MINOR` in
@@ -432,6 +432,33 @@ typedef struct PJRT_ShapeSpec PJRT_ShapeSpec;
 typedef struct PJRT_DeviceDescription PJRT_DeviceDescription;
 typedef struct PJRT_TopologyDescription PJRT_TopologyDescription;
 typedef struct PJRT_Executable PJRT_Executable;
+typedef struct PJRT_Executable_FunctionTable PJRT_Executable_FunctionTable;
+
+struct PJRT_Executable_FunctionTable {
+  size_t struct_size;
+  struct PJRT_Extension_Base* extension_start;
+  size_t instance_struct_size; /* = PJRT_Executable_STRUCT_SIZE; */
+  void (*inc_ref)(struct PJRT_Executable* executable);
+  void (*dec_ref)(struct PJRT_Executable* executable);
+  // Fetches or creates caller-side cached state keyed by pointer identity of
+  // `key`. If `key` is absent and `create` is null, returns null without
+  // inserting. Otherwise `create` may be called concurrently without holding
+  // internal locks; if `create` returns null, nothing is inserted and null is
+  // returned. On a concurrent-creation race, one value wins and is returned to
+  // all callers, and losing values are immediately passed to `dtor` (if
+  // non-null). Stored values are destroyed via `dtor` when `executable` is
+  // destroyed, in insertion order.
+  void* (*get_or_create_user_data)(
+      struct PJRT_Executable* executable, const void* key,
+      void* (*create)(struct PJRT_Executable* executable), void (*dtor)(void*));
+};
+PJRT_DEFINE_STRUCT_TRAITS(PJRT_Executable_FunctionTable,
+                          get_or_create_user_data);
+
+struct PJRT_Executable {
+  const struct PJRT_Executable_FunctionTable* vtable;
+};
+PJRT_DEFINE_STRUCT_TRAITS(PJRT_Executable, vtable);
 typedef struct PJRT_LoadedExecutable PJRT_LoadedExecutable;
 typedef struct PJRT_Buffer PJRT_Buffer;
 typedef struct PJRT_FulfillAliasBufferCallback PJRT_FulfillAliasBufferCallback;

@@ -561,9 +561,11 @@ absl::StatusOr<PjRtExecutableRef> AOTInterceptionPjrtClient::Compile(
       ABSL_ASSIGN_OR_RETURN(PjRtExecutableRef exec,
                        inner_client_->Compile(computation, std::move(options)));
       TF_RET_CHECK(exec != nullptr) << "Compile() returned nullptr";
+      const PjRtExecutable* cpp_exec = exec->down_cast<PjRtExecutable>();
+      TF_RET_CHECK(cpp_exec != nullptr) << "Expected PjRtExecutable";
       ABSL_RETURN_IF_ERROR(mode_ == AOTTestMode::kUpdateGolden
-                          ? DumpGolden(*exec)
-                          : VerifyAgainstGolden(*exec));
+                          ? DumpGolden(*cpp_exec)
+                          : VerifyAgainstGolden(*cpp_exec));
       return exec;
     }
   }

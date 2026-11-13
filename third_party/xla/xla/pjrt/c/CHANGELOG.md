@@ -1,5 +1,9 @@
 # PJRT C API changelog
 
+## 0.121
+
+*   Added `PJRT_Executable_FunctionTable*` to `PJRT_Executable`.
+
 ## 0.120
 
 *   Added type F8E5M3FNU.

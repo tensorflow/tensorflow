@@ -166,7 +166,10 @@ class FakeClient : public PjRtClient {
           execute_sharded_fn_(std::move(execute_sharded_fn)) {}
 
     PjRtClient* client() const override { return nullptr; }
-    PjRtExecutable* GetExecutable() const override { return executable_.get(); }
+    PjRtExecutable* GetExecutable() const override {
+      return executable_ != nullptr ? executable_->down_cast<PjRtExecutable>()
+                                    : nullptr;
+    }
     const DeviceAssignment& device_assignment() const override {
       return device_assignment_;
     }

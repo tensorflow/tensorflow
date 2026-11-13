@@ -35,12 +35,15 @@ limitations under the License.
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_split.h"
 #include "absl/strings/string_view.h"
+#include "absl/synchronization/mutex.h"
 #include "absl/types/span.h"
 #include "google/protobuf/descriptor.h"
 #include "xla/client/executable_build_options.h"
 #include "xla/debug_options_flags.h"
 #include "xla/hlo/ir/hlo_sharding.h"
 #include "xla/layout.h"
+#include "xla/pjrt/c/pjrt_c_api.h"
+#include "xla/pjrt/pjrt_abi_version.h"
 #include "xla/pjrt/pjrt_common.h"
 #include "xla/pjrt/pjrt_layout.h"
 #include "xla/pjrt/proto/compile_options.pb.h"
@@ -56,6 +59,7 @@ limitations under the License.
 #include "xla/shape_util.h"
 #include "xla/tsl/platform/errors.h"
 #include "xla/tsl/platform/statusor.h"
+#include "xla/tsl/util/no_cfi_call.h"
 #include "xla/util.h"
 #include "xla/xla.pb.h"
 #include "xla/xla_data.pb.h"
@@ -815,6 +819,257 @@ absl::Status CompileOptions::ApplyOptionFromString(
         *executable_build_options.mutable_debug_options()));
   }
   return absl::OkStatus();
+}
+
+void PjRtExecutableInterface::AddRef() {
+  tsl::NoCfiCall(vtable->inc_ref, this);
+}
+
+void PjRtExecutableInterface::DropRef() {
+  tsl::NoCfiCall(vtable->dec_ref, this);
+}
+
+int PjRtExecutableInterface::num_replicas() const {
+  if (const auto* cpp = down_cast<PjRtExecutable>()) {
+    return cpp->num_replicas();
+  }
+  LOG(FATAL) << "num_replicas is not supported.";
+}
+
+int PjRtExecutableInterface::num_partitions() const {
+  if (const auto* cpp = down_cast<PjRtExecutable>()) {
+    return cpp->num_partitions();
+  }
+  LOG(FATAL) << "num_partitions is not supported.";
+}
+
+int64_t PjRtExecutableInterface::SizeOfGeneratedCodeInBytes() const {
+  if (const auto* cpp = down_cast<PjRtExecutable>()) {
+    return cpp->SizeOfGeneratedCodeInBytes();
+  }
+  LOG(FATAL) << "SizeOfGeneratedCodeInBytes is not supported.";
+}
+
+absl::string_view PjRtExecutableInterface::name() const {
+  if (const auto* cpp = down_cast<PjRtExecutable>()) {
+    return cpp->name();
+  }
+  LOG(FATAL) << "name is not supported.";
+}
+
+absl::StatusOr<std::shared_ptr<HloModule>>
+PjRtExecutableInterface::GetHloModule() const {
+  if (const auto* cpp = down_cast<PjRtExecutable>()) {
+    return cpp->GetHloModule();
+  }
+  return absl::UnimplementedError("GetHloModule is not supported.");
+}
+
+absl::StatusOr<std::vector<std::shared_ptr<HloModule>>>
+PjRtExecutableInterface::GetHloModules() const {
+  if (const auto* cpp = down_cast<PjRtExecutable>()) {
+    return cpp->GetHloModules();
+  }
+  return absl::UnimplementedError("GetHloModules is not supported.");
+}
+
+std::optional<HloModuleProto> PjRtExecutableInterface::GetUnoptimizedHloModule()
+    const {
+  if (const auto* cpp = down_cast<PjRtExecutable>()) {
+    return cpp->GetUnoptimizedHloModule();
+  }
+  return std::nullopt;
+}
+
+absl::StatusOr<std::vector<Shape>> PjRtExecutableInterface::GetOutputShapes()
+    const {
+  if (const auto* cpp = down_cast<PjRtExecutable>()) {
+    return cpp->GetOutputShapes();
+  }
+  return absl::UnimplementedError("GetOutputShapes is not supported.");
+}
+
+absl::StatusOr<std::vector<std::vector<PrimitiveType>>>
+PjRtExecutableInterface::GetOutputElementTypes() const {
+  if (const auto* cpp = down_cast<PjRtExecutable>()) {
+    return cpp->GetOutputElementTypes();
+  }
+  return absl::UnimplementedError("GetOutputElementTypes is not supported.");
+}
+
+absl::StatusOr<std::vector<std::vector<DimensionVector>>>
+PjRtExecutableInterface::GetOutputDimensions() const {
+  if (const auto* cpp = down_cast<PjRtExecutable>()) {
+    return cpp->GetOutputDimensions();
+  }
+  return absl::UnimplementedError("GetOutputDimensions is not supported.");
+}
+
+absl::StatusOr<std::vector<std::shared_ptr<const PjRtLayout>>>
+PjRtExecutableInterface::GetParameterLayouts() const {
+  if (const auto* cpp = down_cast<PjRtExecutable>()) {
+    return cpp->GetParameterLayouts();
+  }
+  return absl::UnimplementedError("GetParameterLayouts is not supported.");
+}
+
+absl::StatusOr<std::vector<std::shared_ptr<const PjRtLayout>>>
+PjRtExecutableInterface::GetOutputLayouts() const {
+  if (const auto* cpp = down_cast<PjRtExecutable>()) {
+    return cpp->GetOutputLayouts();
+  }
+  return absl::UnimplementedError("GetOutputLayouts is not supported.");
+}
+
+absl::StatusOr<std::vector<std::vector<absl::string_view>>>
+PjRtExecutableInterface::GetParameterMemoryKinds() const {
+  if (const auto* cpp = down_cast<PjRtExecutable>()) {
+    return cpp->GetParameterMemoryKinds();
+  }
+  return absl::UnimplementedError("GetParameterMemoryKinds is not supported.");
+}
+
+absl::StatusOr<std::vector<std::vector<absl::string_view>>>
+PjRtExecutableInterface::GetOutputMemoryKinds() const {
+  if (const auto* cpp = down_cast<PjRtExecutable>()) {
+    return cpp->GetOutputMemoryKinds();
+  }
+  return absl::UnimplementedError("GetOutputMemoryKinds is not supported.");
+}
+
+std::optional<std::vector<OpSharding>>
+PjRtExecutableInterface::GetParameterShardings() const {
+  if (const auto* cpp = down_cast<PjRtExecutable>()) {
+    return cpp->GetParameterShardings();
+  }
+  return std::nullopt;
+}
+
+std::optional<std::vector<OpSharding>>
+PjRtExecutableInterface::GetOutputShardings() const {
+  if (const auto* cpp = down_cast<PjRtExecutable>()) {
+    return cpp->GetOutputShardings();
+  }
+  return std::nullopt;
+}
+
+absl::StatusOr<CompiledMemoryStats>
+PjRtExecutableInterface::GetCompiledMemoryStats() const {
+  if (const auto* cpp = down_cast<PjRtExecutable>()) {
+    return cpp->GetCompiledMemoryStats();
+  }
+  return absl::UnimplementedError("GetCompiledMemoryStats is not supported.");
+}
+
+absl::StatusOr<absl::flat_hash_map<std::string, PjRtValueType>>
+PjRtExecutableInterface::GetCostAnalysis() const {
+  if (const auto* cpp = down_cast<PjRtExecutable>()) {
+    return cpp->GetCostAnalysis();
+  }
+  return absl::UnimplementedError("GetCostAnalysis is not supported.");
+}
+
+absl::StatusOr<std::string> PjRtExecutableInterface::SerializeExecutable()
+    const {
+  if (const auto* cpp = down_cast<PjRtExecutable>()) {
+    return cpp->SerializeExecutable();
+  }
+  return absl::UnimplementedError("SerializeExecutable is not supported.");
+}
+
+absl::StatusOr<std::unique_ptr<PjRtExecutableAbiVersion>>
+PjRtExecutableInterface::GetAbiVersion() const {
+  if (const auto* cpp = down_cast<PjRtExecutable>()) {
+    return cpp->GetAbiVersion();
+  }
+  return absl::UnimplementedError("GetAbiVersion is not supported.");
+}
+
+absl::StatusOr<std::string> PjRtExecutableInterface::FingerprintExecutable()
+    const {
+  if (const auto* cpp = down_cast<PjRtExecutable>()) {
+    return cpp->FingerprintExecutable();
+  }
+  return absl::UnimplementedError("FingerprintExecutable is not supported.");
+}
+
+absl::StatusOr<struct CompileOptions>
+PjRtExecutableInterface::GetCompileOptions() const {
+  if (const auto* cpp = down_cast<PjRtExecutable>()) {
+    return cpp->GetCompileOptions();
+  }
+  return absl::UnimplementedError("GetCompileOptions is not supported.");
+}
+
+void* PjRtExecutable::GetOrCreateUserDataImpl(PJRT_Executable* executable,
+                                              const void* key,
+                                              void* (*create)(PJRT_Executable*),
+                                              CApiDtor dtor) {
+  auto* self = static_cast<PjRtExecutable*>(executable);
+  {
+    absl::MutexLock lock(self->user_data_mu_);
+    for (const auto& [k, v] : self->user_data_) {
+      if (k == key) {
+        return v.data;
+      }
+    }
+  }
+  if (create == nullptr) {
+    return nullptr;
+  }
+  void* created = tsl::NoCfiCall(create, executable);
+  if (created == nullptr) {
+    return nullptr;
+  }
+  void* existing = nullptr;
+  {
+    absl::MutexLock lock(self->user_data_mu_);
+    for (const auto& [k, v] : self->user_data_) {
+      if (k == key) {
+        existing = v.data;
+        break;
+      }
+    }
+    if (existing == nullptr) {
+      self->user_data_.emplace_back(key, UserData{created, dtor});
+      return created;
+    }
+  }
+  if (dtor != nullptr) {
+    tsl::NoCfiCall(dtor, created);
+  }
+  return existing;
+}
+
+/*static*/ const PJRT_Executable_FunctionTable
+    PjRtExecutable::kExecutableVtable = {
+        /*struct_size=*/PJRT_Executable_FunctionTable_STRUCT_SIZE,
+        /*extension_start=*/nullptr,
+        /*instance_struct_size=*/PJRT_Executable_STRUCT_SIZE,
+        /*inc_ref=*/
+        +[](PJRT_Executable* executable) {
+          static_cast<PjRtExecutable*>(executable)->AddRef();
+        },
+        /*dec_ref=*/
+        +[](PJRT_Executable* executable) {
+          static_cast<PjRtExecutable*>(executable)->DropRef();
+        },
+        /*get_or_create_user_data=*/&PjRtExecutable::GetOrCreateUserDataImpl,
+};
+
+PjRtExecutable::PjRtExecutable() { vtable = &kExecutableVtable; }
+
+PjRtExecutable::~PjRtExecutable() {
+  std::vector<std::pair<const void*, UserData>> user_data;
+  {
+    absl::MutexLock lock(user_data_mu_);
+    user_data.swap(user_data_);
+  }
+  for (auto& [key, value] : user_data) {
+    if (value.dtor != nullptr && value.data != nullptr) {
+      tsl::NoCfiCall(value.dtor, value.data);
+    }
+  }
 }
 
 }  // namespace xla

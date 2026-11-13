@@ -308,6 +308,64 @@ TfLiteStatus EvalBlockwise(TfLiteContext* context, TfLiteNode* node,
   return kTfLiteOk;
 }
 
+// One line of a looked up row of a table quantized with N-D blockwise
+// quantization (`kTfLiteBlockwiseQuantizationV2`): the elements along the last
+// dimension, and the block parameters of the first block of the line.
+struct BlockwiseLine {
+  const uint8_t* value_data;
+  // Index of the first element of the line in `value_data`.
+  int64_t value_line_offset;
+  int64_t line_size;
+  int64_t line_block_size;
+  const TfLiteTensor* scale_tensor;
+  int64_t scale_index;
+  int64_t scale_stride;
+  // Null if there is no zero point tensor, which means a zero point of 0.
+  const TfLiteTensor* zero_point_tensor;
+  int64_t zero_point_index;
+  int64_t zero_point_stride;
+};
+
+// Dequantizes `line` into `output_line`, which points to `line.line_size`
+// elements of type T. The block parameters are read once per block.
+//
+// This is the only part of the blockwise lookup that depends on the element
+// type of the table (kType) and of the output (T).
+template <TfLiteType kType, typename T>
+void DequantizeBlockwiseLine(const BlockwiseLine& line, void* output_line) {
+  const uint8_t* const value_data = line.value_data;
+  const int64_t value_line_offset = line.value_line_offset;
+  const int64_t line_size = line.line_size;
+  const int64_t line_block_size = line.line_block_size;
+  const TfLiteTensor* const scale_tensor = line.scale_tensor;
+  const TfLiteTensor* const zero_point_tensor = line.zero_point_tensor;
+  const int64_t scale_stride = line.scale_stride;
+  const int64_t zero_point_stride = line.zero_point_stride;
+  int64_t scale_index = line.scale_index;
+  int64_t zero_point_index = line.zero_point_index;
+  T* const output = static_cast<T*>(output_line);
+  for (int64_t start = 0; start < line_size; start += line_block_size) {
+    const float scale =
+        dequantize::GetBlockwiseParamAsFloat(scale_tensor, scale_index);
+    const float zero_point = zero_point_tensor == nullptr
+                                 ? 0.0f
+                                 : dequantize::GetBlockwiseParamAsFloat(
+                                       zero_point_tensor, zero_point_index);
+    const int64_t end = std::min(line_size, start + line_block_size);
+    for (int64_t k = start; k < end; ++k) {
+      const float q =
+          static_cast<float>(dequantize::GetBlockwiseQuantizedValue<kType>(
+              value_data, value_line_offset + k));
+      output[k] = static_cast<T>(scale * (q - zero_point));
+    }
+    scale_index += scale_stride;
+    zero_point_index += zero_point_stride;
+  }
+}
+
+using DequantizeBlockwiseLineFn = void (*)(const BlockwiseLine& line,
+                                           void* output_line);
+
 // Looks up rows of a table quantized with N-D blockwise quantization
 // (`kTfLiteBlockwiseQuantizationV2`) and dequantizes them:
 //
@@ -319,12 +377,17 @@ TfLiteStatus EvalBlockwise(TfLiteContext* context, TfLiteNode* node,
 // looked up rows are read, so the table is never unpacked as a whole. Each row
 // is walked as lines along the last dimension, and the block parameters are
 // read once per block of a line.
-template <TfLiteType kType, typename T>
+//
+// Everything here is independent of the element types of the table and of the
+// output, so there is a single copy of it. `dequantize_line` does the part that
+// depends on them and is called once per line; `output_element_size` is the
+// size of an output element in bytes.
 TfLiteStatus EvalBlockwiseV2Impl(TfLiteContext* context,
                                  const TfLiteTensor* lookup,
                                  const TfLiteTensor* value,
                                  const TfLiteBlockwiseQuantizationV2* params,
-                                 T* output_data) {
+                                 void* output_data, size_t output_element_size,
+                                 DequantizeBlockwiseLineFn dequantize_line) {
   const int lookup_size = SizeOfDimension(lookup, 0);
   if (lookup_size == 0) {
     return kTfLiteOk;
@@ -381,25 +444,21 @@ TfLiteStatus EvalBlockwiseV2Impl(TfLiteContext* context,
         zero_point_index += block_coord * zero_point_strides[d];
       }
       const int64_t line_offset = static_cast<int64_t>(line) * line_size;
-      const int64_t value_line_offset = value_offset.Value() + line_offset;
-      T* output_line = output_data + output_offset.Value() + line_offset;
-      for (int64_t start = 0; start < line_size; start += line_block_size) {
-        const float scale =
-            dequantize::GetBlockwiseParamAsFloat(scale_tensor, scale_index);
-        const float zero_point = zero_point_tensor == nullptr
-                                     ? 0.0f
-                                     : dequantize::GetBlockwiseParamAsFloat(
-                                           zero_point_tensor, zero_point_index);
-        const int64_t end = std::min(line_size, start + line_block_size);
-        for (int64_t k = start; k < end; ++k) {
-          const float q =
-              static_cast<float>(dequantize::GetBlockwiseQuantizedValue<kType>(
-                  value_data, value_line_offset + k));
-          output_line[k] = static_cast<T>(scale * (q - zero_point));
-        }
-        scale_index += scale_strides[last_dim];
-        zero_point_index += zero_point_strides[last_dim];
-      }
+      BlockwiseLine blockwise_line;
+      blockwise_line.value_data = value_data;
+      blockwise_line.value_line_offset = value_offset.Value() + line_offset;
+      blockwise_line.line_size = line_size;
+      blockwise_line.line_block_size = line_block_size;
+      blockwise_line.scale_tensor = scale_tensor;
+      blockwise_line.scale_index = scale_index;
+      blockwise_line.scale_stride = scale_strides[last_dim];
+      blockwise_line.zero_point_tensor = zero_point_tensor;
+      blockwise_line.zero_point_index = zero_point_index;
+      blockwise_line.zero_point_stride = zero_point_strides[last_dim];
+      dequantize_line(
+          blockwise_line,
+          static_cast<char*>(output_data) +
+              (output_offset.Value() + line_offset) * output_element_size);
       // Move to the next line in row-major order.
       for (int d = last_dim - 1; d >= 1; --d) {
         if (++line_coords[d] < SizeOfDimension(value, d)) break;
@@ -415,25 +474,26 @@ TfLiteStatus EvalBlockwiseV2(TfLiteContext* context, const TfLiteTensor* lookup,
                              const TfLiteTensor* value,
                              const TfLiteBlockwiseQuantizationV2* params,
                              T* output_data) {
+  DequantizeBlockwiseLineFn dequantize_line = nullptr;
   switch (value->type) {
     case kTfLiteInt2:
-      return EvalBlockwiseV2Impl<kTfLiteInt2>(context, lookup, value, params,
-                                              output_data);
+      dequantize_line = &DequantizeBlockwiseLine<kTfLiteInt2, T>;
+      break;
     case kTfLiteInt4:
-      return EvalBlockwiseV2Impl<kTfLiteInt4>(context, lookup, value, params,
-                                              output_data);
+      dequantize_line = &DequantizeBlockwiseLine<kTfLiteInt4, T>;
+      break;
     case kTfLiteUInt4:
-      return EvalBlockwiseV2Impl<kTfLiteUInt4>(context, lookup, value, params,
-                                               output_data);
+      dequantize_line = &DequantizeBlockwiseLine<kTfLiteUInt4, T>;
+      break;
     case kTfLiteInt8:
-      return EvalBlockwiseV2Impl<kTfLiteInt8>(context, lookup, value, params,
-                                              output_data);
+      dequantize_line = &DequantizeBlockwiseLine<kTfLiteInt8, T>;
+      break;
     case kTfLiteUInt8:
-      return EvalBlockwiseV2Impl<kTfLiteUInt8>(context, lookup, value, params,
-                                               output_data);
+      dequantize_line = &DequantizeBlockwiseLine<kTfLiteUInt8, T>;
+      break;
     case kTfLiteInt16:
-      return EvalBlockwiseV2Impl<kTfLiteInt16>(context, lookup, value, params,
-                                               output_data);
+      dequantize_line = &DequantizeBlockwiseLine<kTfLiteInt16, T>;
+      break;
     default:
       TF_LITE_KERNEL_LOG(context,
                          "Embedding Lookup: type %s is not supported for "
@@ -441,6 +501,8 @@ TfLiteStatus EvalBlockwiseV2(TfLiteContext* context, const TfLiteTensor* lookup,
                          TfLiteTypeGetName(value->type));
       return kTfLiteError;
   }
+  return EvalBlockwiseV2Impl(context, lookup, value, params, output_data,
+                             sizeof(T), dequantize_line);
 }
 
 TfLiteStatus EvalHybrid(TfLiteContext* context, TfLiteNode* node,
