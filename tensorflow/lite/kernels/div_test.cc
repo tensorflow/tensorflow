@@ -76,6 +76,11 @@ class QuantizedDivOpModel : public BaseDivOpModel {
   using BaseDivOpModel::BaseDivOpModel;
 
   template <typename integer_dtype>
+  std::vector<integer_dtype> GetOutput() {
+    return ExtractVector<integer_dtype>(output_);
+  }
+
+  template <typename integer_dtype>
   std::vector<float> GetDequantizedOutput() {
     return Dequantize<integer_dtype>(ExtractVector<integer_dtype>(output_),
                                      GetScale(output_), GetZeroPoint(output_));
@@ -497,6 +502,102 @@ TEST(QuantizedDivOpTest, AsymmetricQuantizedDivisorZeroCheck) {
     m.QuantizeAndPopulate<int8_t>(m.input1(), {1.0});
     m.QuantizeAndPopulate<int8_t>(m.input2(), {1.0});
     ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  }
+}
+
+TEST(QuantizedDivOpTest, QuantizedDivShiftBounds) {
+  struct QuantizedDivShiftCase {
+    std::vector<int8_t> input1;
+    float input1_scale;
+    int input1_zero_point;
+    int8_t divisor;
+    float input2_scale;
+    float output_scale;
+    int output_zero_point;
+    std::vector<int8_t> expected;
+  };
+
+  const std::vector<QuantizedDivShiftCase> cases = {
+      {{0, -1, 1, -2},
+       1.0f / 16.0f,
+       0,
+       -2,
+       1.0f / 16.0f,
+       1.0f / 16.0f,
+       0,
+       {0, 8, -8, 16}},
+      // Non-zero input1 zero point yielding effective dividends {0, -1, 1, -2}.
+      {{5, 4, 6, 3},
+       1.0f / 16.0f,
+       5,
+       -2,
+       1.0f / 16.0f,
+       1.0f / 16.0f,
+       0,
+       {0, 8, -8, 16}},
+      {{0, -1, -2, 3}, 1.0f, 0, 1, 1.0f, 2.5f, 0, {0, 0, -1, 1}},
+      {{0, -1, -2, 3}, 1.0f, 0, 1, 1.0f, 5.0f, 0, {0, 0, 0, 1}},
+      {{0, 1, -100, 100}, 1000.0f, 0, 1, 1e-5f, 1.0f, 0, {0, 127, -128, 127}},
+      // 1 / (3 * 1.98682155e-8) = 2^24 -> output_shift = 24, total_shift = 0.
+      {{0, -128, 127, -1},
+       1.0f,
+       0,
+       1,
+       3.0f,
+       1.98682155e-8f,
+       -128,
+       {-128, -128, 127, -128}},
+      // Scale ratio < 2^-31 quantizes to output_multiplier == 0.
+      {{0, -128, 127, 42}, 1e-10f, 0, 1, 1.0f, 1.0f, -7, {-7, -7, -7, -7}},
+  };
+
+  int case_idx = 0;
+  for (const QuantizedDivShiftCase& test_case : cases) {
+    SCOPED_TRACE(case_idx++);
+    for (bool broadcast : {false, true}) {
+      SCOPED_TRACE(broadcast);
+      QuantizedDivOpModel m(
+          {TensorType_INT8,
+           {1, 4},
+           0.0f,
+           0.0f,
+           test_case.input1_scale,
+           test_case.input1_zero_point},
+          {TensorType_INT8,
+           broadcast ? std::vector<int>{1, 1} : std::vector<int>{1, 4}, 0.0f,
+           0.0f, test_case.input2_scale, 0},
+          {TensorType_INT8,
+           {},
+           0.0f,
+           0.0f,
+           test_case.output_scale,
+           test_case.output_zero_point},
+          ActivationFunctionType_NONE);
+      m.PopulateTensor<int8_t>(m.input1(), test_case.input1);
+      m.PopulateTensor<int8_t>(
+          m.input2(),
+          std::vector<int8_t>(broadcast ? 1 : 4, test_case.divisor));
+      ASSERT_EQ(m.Invoke(), kTfLiteOk);
+      EXPECT_THAT(m.GetOutput<int8_t>(), ElementsAreArray(test_case.expected));
+    }
+  }
+
+  // Symmetric int16 [-0.25, 0.25] hits total_shift = +1 on ordinary scales.
+  constexpr float kInt16Scale = 0.25f / 32767.0f;
+  for (bool broadcast : {false, true}) {
+    SCOPED_TRACE(broadcast);
+    QuantizedDivOpModel m(
+        {TensorType_INT16, {1, 3}, 0.0f, 0.0f, kInt16Scale, 0},
+        {TensorType_INT16,
+         broadcast ? std::vector<int>{1, 1} : std::vector<int>{1, 3}, 0.0f,
+         0.0f, kInt16Scale, 0},
+        {TensorType_INT16, {}, 0.0f, 0.0f, kInt16Scale, 0},
+        ActivationFunctionType_NONE);
+    m.PopulateTensor<int16_t>(m.input1(), {0, 26214, -26214});
+    m.PopulateTensor<int16_t>(m.input2(),
+                              std::vector<int16_t>(broadcast ? 1 : 3, 1));
+    ASSERT_EQ(m.Invoke(), kTfLiteOk);
+    EXPECT_THAT(m.GetOutput<int16_t>(), ElementsAreArray({0, 32767, -32768}));
   }
 }
 
