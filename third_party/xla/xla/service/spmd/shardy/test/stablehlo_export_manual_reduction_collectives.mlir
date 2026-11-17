@@ -381,6 +381,74 @@ func.func @sharded_to_unreduced(%arg0: tensor<16x16xf32> {sdy.sharding = #sdy.sh
 
 // -----
 
+sdy.mesh @mesh_x_2_y_4 = <["x"=2, "y"=4]>
+sdy.mesh @mesh_x_2_y_4_z_3 = <["x"=2, "y"=4, "z"=3]>
+
+// CHECK-LABEL: func @sharded_to_unreduced_two_axes
+func.func @sharded_to_unreduced_two_axes(%arg0: tensor<8x5xf32> {sdy.sharding = #sdy.sharding<@mesh_x_2_y_4, [{"x", "y"}, {}]>}) -> tensor<8x5xf32> {
+  // CHECK-NEXT: %[[MANUAL_COMP:.*]] = sdy.manual_computation(%arg0)
+  // CHECK-SAME:     in_shardings=[<@mesh_x_2_y_4, [{"x", "y"}, {}]>]
+  // CHECK-SAME:     out_shardings=[<@mesh_x_2_y_4, [{}, {}], unreduced={"x", "y"}>]
+  // CHECK-SAME:     manual_axes={"x", "y"} (%arg1: tensor<1x5xf32>) {
+  // CHECK-NEXT:   %[[CST:.*]] = stablehlo.constant dense<0.000000e+00> : tensor<f32>
+  // CHECK-NEXT:   %[[BROADCAST:.*]] = stablehlo.broadcast %[[CST]], sizes = [8, 5] : (tensor<f32>) -> tensor<8x5xf32>
+  // CHECK-NEXT:   %[[PID:.*]] = stablehlo.partition_id : tensor<ui32>
+  // CHECK-NEXT:   %[[PID_I32:.*]] = stablehlo.convert %[[PID]] : (tensor<ui32>) -> tensor<i32>
+  // CHECK-NEXT:   %[[C4:.*]] = stablehlo.constant dense<4> : tensor<i32>
+  // CHECK-NEXT:   %[[REM_Y:.*]] = stablehlo.remainder %[[PID_I32]], %[[C4]] : tensor<i32>
+  // CHECK-NEXT:   %[[DIV_Y:.*]] = stablehlo.divide %[[PID_I32]], %[[C4]] : tensor<i32>
+  // CHECK-NEXT:   %[[C2:.*]] = stablehlo.constant dense<2> : tensor<i32>
+  // CHECK-NEXT:   %[[REM_X:.*]] = stablehlo.remainder %[[DIV_Y]], %[[C2]] : tensor<i32>
+  // CHECK-NEXT:   %[[DIV_X:.*]] = stablehlo.divide %[[DIV_Y]], %[[C2]] : tensor<i32>
+  // CHECK-NEXT:   %[[C0:.*]] = stablehlo.constant dense<0> : tensor<i32>
+  // CHECK-NEXT:   %[[MUL_X:.*]] = stablehlo.multiply %[[REM_X]], %[[C4]] : tensor<i32>
+  // CHECK-NEXT:   %[[ADD_Y:.*]] = stablehlo.add %[[MUL_X]], %[[REM_Y]] : tensor<i32>
+  // CHECK-NEXT:   %[[LOCAL_DIM:.*]] = stablehlo.constant dense<1> : tensor<i32>
+  // CHECK-NEXT:   %[[OFFSET:.*]] = stablehlo.multiply %[[ADD_Y]], %[[LOCAL_DIM]] : tensor<i32>
+  // CHECK-NEXT:   %[[DUS:.*]] = stablehlo.dynamic_update_slice %[[BROADCAST]], %arg1, %[[OFFSET]], %[[C0]] : (tensor<8x5xf32>, tensor<1x5xf32>, tensor<i32>, tensor<i32>) -> tensor<8x5xf32>
+  // CHECK-NEXT:   sdy.return %[[DUS]] : tensor<8x5xf32>
+  // CHECK-NEXT: } : (tensor<8x5xf32>) -> tensor<8x5xf32>
+  // CHECK-NEXT: return %[[MANUAL_COMP]] : tensor<8x5xf32>
+  %0 = sdy.sharded_to_unreduced [{"x", "y"}, {}] %arg0 out_sharding=<@mesh_x_2_y_4, [{}, {}], unreduced={"x", "y"}> : tensor<8x5xf32>
+  return %0 : tensor<8x5xf32>
+}
+
+// CHECK-LABEL: func @sharded_to_unreduced_three_axes
+func.func @sharded_to_unreduced_three_axes(%arg0: tensor<48x5xf32> {sdy.sharding = #sdy.sharding<@mesh_x_2_y_4_z_3, [{"x", "y", "z"}, {}]>}) -> tensor<48x5xf32> {
+  // CHECK-NEXT: %[[MANUAL_COMP:.*]] = sdy.manual_computation(%arg0)
+  // CHECK-SAME:     in_shardings=[<@mesh_x_2_y_4_z_3, [{"x", "y", "z"}, {}]>]
+  // CHECK-SAME:     out_shardings=[<@mesh_x_2_y_4_z_3, [{}, {}], unreduced={"x", "y", "z"}>]
+  // CHECK-SAME:     manual_axes={"x", "y", "z"} (%arg1: tensor<2x5xf32>) {
+  // CHECK-NEXT:   %[[CST:.*]] = stablehlo.constant dense<0.000000e+00> : tensor<f32>
+  // CHECK-NEXT:   %[[BROADCAST:.*]] = stablehlo.broadcast %[[CST]], sizes = [48, 5] : (tensor<f32>) -> tensor<48x5xf32>
+  // CHECK-NEXT:   %[[PID:.*]] = stablehlo.partition_id : tensor<ui32>
+  // CHECK-NEXT:   %[[PID_I32:.*]] = stablehlo.convert %[[PID]] : (tensor<ui32>) -> tensor<i32>
+  // CHECK-NEXT:   %[[C3:.*]] = stablehlo.constant dense<3> : tensor<i32>
+  // CHECK-NEXT:   %[[REM_Z:.*]] = stablehlo.remainder %[[PID_I32]], %[[C3]] : tensor<i32>
+  // CHECK-NEXT:   %[[DIV_Z:.*]] = stablehlo.divide %[[PID_I32]], %[[C3]] : tensor<i32>
+  // CHECK-NEXT:   %[[C4:.*]] = stablehlo.constant dense<4> : tensor<i32>
+  // CHECK-NEXT:   %[[REM_Y:.*]] = stablehlo.remainder %[[DIV_Z]], %[[C4]] : tensor<i32>
+  // CHECK-NEXT:   %[[DIV_Y:.*]] = stablehlo.divide %[[DIV_Z]], %[[C4]] : tensor<i32>
+  // CHECK-NEXT:   %[[C2:.*]] = stablehlo.constant dense<2> : tensor<i32>
+  // CHECK-NEXT:   %[[REM_X:.*]] = stablehlo.remainder %[[DIV_Y]], %[[C2]] : tensor<i32>
+  // CHECK-NEXT:   %[[DIV_X:.*]] = stablehlo.divide %[[DIV_Y]], %[[C2]] : tensor<i32>
+  // CHECK-NEXT:   %[[C0:.*]] = stablehlo.constant dense<0> : tensor<i32>
+  // CHECK-NEXT:   %[[MUL_X:.*]] = stablehlo.multiply %[[REM_X]], %[[C4]] : tensor<i32>
+  // CHECK-NEXT:   %[[ADD_Y:.*]] = stablehlo.add %[[MUL_X]], %[[REM_Y]] : tensor<i32>
+  // CHECK-NEXT:   %[[MUL_XY:.*]] = stablehlo.multiply %[[ADD_Y]], %[[C3]] : tensor<i32>
+  // CHECK-NEXT:   %[[ADD_Z:.*]] = stablehlo.add %[[MUL_XY]], %[[REM_Z]] : tensor<i32>
+  // CHECK-NEXT:   %[[LOCAL_DIM:.*]] = stablehlo.constant dense<2> : tensor<i32>
+  // CHECK-NEXT:   %[[OFFSET:.*]] = stablehlo.multiply %[[ADD_Z]], %[[LOCAL_DIM]] : tensor<i32>
+  // CHECK-NEXT:   %[[DUS:.*]] = stablehlo.dynamic_update_slice %[[BROADCAST]], %arg1, %[[OFFSET]], %[[C0]] : (tensor<48x5xf32>, tensor<2x5xf32>, tensor<i32>, tensor<i32>) -> tensor<48x5xf32>
+  // CHECK-NEXT:   sdy.return %[[DUS]] : tensor<48x5xf32>
+  // CHECK-NEXT: } : (tensor<48x5xf32>) -> tensor<48x5xf32>
+  // CHECK-NEXT: return %[[MANUAL_COMP]] : tensor<48x5xf32>
+  %0 = sdy.sharded_to_unreduced [{"x", "y", "z"}, {}] %arg0 out_sharding=<@mesh_x_2_y_4_z_3, [{}, {}], unreduced={"x", "y", "z"}> : tensor<48x5xf32>
+  return %0 : tensor<48x5xf32>
+}
+
+// -----
+
 sdy.mesh @mesh = <["x"=4, "y"=2, "z"=3]>
 
 // CHECK-LABEL: func @replicated_to_unreduced

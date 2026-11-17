@@ -350,5 +350,104 @@ TEST_F(ConstraintExpressionTest,
   EXPECT_FALSE(constraints.IsSatisfiedBy({20}));
 }
 
+TEST_F(ConstraintExpressionTest,
+       ExtractNecessaryConstraintsForVarTrivialExpressions) {
+  ConstraintExpression always_satisfied =
+      ConstraintExpression::GetAlwaysSatisfied();
+  EXPECT_TRUE(always_satisfied.ExtractNecessaryConstraintsForVar(0)
+                  .IsAlwaysSatisfied());
+
+  ConstraintExpression unsatisfiable = ConstraintExpression::GetUnsatisfiable();
+  EXPECT_FALSE(
+      unsatisfiable.ExtractNecessaryConstraintsForVar(0).is_satisfiable());
+}
+
+TEST_F(ConstraintExpressionTest, ExtractNecessaryConstraintsForVarRemapping) {
+  ConstraintExpression constraints(GetConstraint("v2 mod 4", 0, 0));
+  ConstraintExpression extracted =
+      constraints.ExtractNecessaryConstraintsForVar(2);
+
+  EXPECT_THAT(extracted, MatchConstraintExpressionString("v0 mod 4 in [0, 0]"));
+  EXPECT_TRUE(extracted.IsSatisfiedBy({4}));
+  EXPECT_TRUE(extracted.IsSatisfiedBy({12}));
+  EXPECT_FALSE(extracted.IsSatisfiedBy({6}));
+}
+
+TEST_F(ConstraintExpressionTest,
+       ExtractNecessaryConstraintsForVarDropsMultiVarConstraintsInConjunction) {
+  ConstraintExpression constraints = GetConstraint("v0", 1, 8) &&
+                                     GetConstraint("v0 + v1", 1, 16) &&
+                                     GetConstraint("v1", 2, 4);
+  ConstraintExpression extracted =
+      constraints.ExtractNecessaryConstraintsForVar(0);
+
+  EXPECT_THAT(extracted, MatchConstraintExpressionString("v0 in [1, 8]"));
+  EXPECT_TRUE(extracted.IsSatisfiedBy({4}));
+  EXPECT_FALSE(extracted.IsSatisfiedBy({10}));
+}
+
+TEST_F(ConstraintExpressionTest, ExtractNecessaryConstraintsForVarDisjunction) {
+  // (A(v) && B(w)) || (C(v) && D(w)) -> A(v) || C(v).
+  ConstraintExpression constraints =
+      (GetConstraint("v1", 2, 4) && GetConstraint("v0", 1, 3)) ||
+      (GetConstraint("v1", 8, 10) && GetConstraint("v0", 5, 7));
+  ConstraintExpression extracted =
+      constraints.ExtractNecessaryConstraintsForVar(1);
+
+  EXPECT_THAT(extracted,
+              MatchConstraintExpressionString("v0 in [2, 4] || v0 in [8, 10]"));
+  EXPECT_TRUE(extracted.IsSatisfiedBy({3}));
+  EXPECT_TRUE(extracted.IsSatisfiedBy({9}));
+  EXPECT_FALSE(extracted.IsSatisfiedBy({6}));
+}
+
+TEST_F(ConstraintExpressionTest,
+       ExtractNecessaryConstraintsForVarUnconstrainedBranchIsAlwaysSatisfied) {
+  // (A(v) && B(w)) || C(w) projected to {v} must collapse to AlwaysSatisfied
+  // because the second branch places no restriction on v.
+  ConstraintExpression constraints =
+      (GetConstraint("v0", 1, 4) && GetConstraint("v1", 1, 4)) ||
+      GetConstraint("v1", 8, 16);
+  ConstraintExpression extracted =
+      constraints.ExtractNecessaryConstraintsForVar(0);
+
+  EXPECT_TRUE(extracted.IsAlwaysSatisfied());
+}
+
+TEST_F(ConstraintExpressionTest,
+       ExtractNecessaryConstraintsForVarKeepsConstantFalseBranch) {
+  // (false && C(w)) || A(v) must keep the 0-variable constant-false constraint
+  // so that the first branch does not become empty and collapse to true.
+  ConstraintExpression constraints =
+      (GetConstraint("1", 2, 3) && GetConstraint("v1", 1, 4)) ||
+      GetConstraint("v0", 1, 4);
+  ConstraintExpression extracted =
+      constraints.ExtractNecessaryConstraintsForVar(0);
+
+  EXPECT_THAT(extracted, MatchConstraintExpressionString("v0 in [1, 4]"));
+  EXPECT_TRUE(extracted.IsSatisfiedBy({2}));
+  EXPECT_FALSE(extracted.IsSatisfiedBy({8}));
+}
+
+TEST_F(ConstraintExpressionTest,
+       ExtractNecessaryConstraintsForVarSkipsInfeasibleIntervalBranch) {
+  ConstraintExpression with_feasible_branch =
+      GetConstraint("v1", 2, 1) || GetConstraint("v0", 1, 4);
+  EXPECT_THAT(with_feasible_branch.ExtractNecessaryConstraintsForVar(0),
+              MatchConstraintExpressionString("v0 in [1, 4]"));
+
+  ConstraintExpression only_infeasible(GetConstraint("v1", 2, 1));
+  EXPECT_FALSE(
+      only_infeasible.ExtractNecessaryConstraintsForVar(0).is_satisfiable());
+}
+
+TEST_F(ConstraintExpressionTest,
+       ExtractNecessaryConstraintsForVarDisjointVarsIsAlwaysSatisfied) {
+  ConstraintExpression constraints =
+      GetConstraint("v1", 1, 4) && GetConstraint("v2", 1, 8);
+  EXPECT_TRUE(
+      constraints.ExtractNecessaryConstraintsForVar(0).IsAlwaysSatisfied());
+}
+
 }  // namespace
 }  // namespace xla

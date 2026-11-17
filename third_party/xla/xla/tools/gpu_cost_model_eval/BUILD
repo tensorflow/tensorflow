@@ -16,6 +16,9 @@
 load("@bazel_skylib//rules:build_test.bzl", "build_test")
 load("@local_config_rocm//rocm:build_defs.bzl", "if_rocm_is_configured")
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
+load("@xla//third_party/rules_python/python:py_binary.bzl", "py_binary")
+load("@xla//third_party/rules_python/python:py_library.bzl", "py_library")
+load("@xla//third_party/rules_python/python:py_test.bzl", "py_test")
 load(
     "//xla:xla.default.bzl",
     "xla_cc_binary",
@@ -150,5 +153,45 @@ xla_cc_test(
         "@com_google_absl//absl/time",
         "@com_google_googletest//:gtest_main",
         "@tsl//tsl/platform:path",
+    ],
+)
+
+py_library(
+    name = "model_eval_lib",
+    srcs = ["model_eval.py"],
+    strict_deps = True,
+    type_checking = True,
+    deps = [
+        ":config_estimates_proto_py_proto",
+        "//xla/backends/core/autotuner:autotuning_proto_py_proto",
+        "//xla/backends/core/autotuner:backends_proto_py_proto",
+        "@absl_py//absl:app",
+        "@absl_py//absl/flags",
+        "@com_google_protobuf//:protobuf_python",
+    ],
+)
+
+py_binary(
+    name = "model_eval",
+    srcs = ["model_eval.py"],
+    data = [":get_backend_estimates"],
+    main = "model_eval.py",
+    strict_deps = True,
+    tags = ["gpu"],
+    type_checking = True,
+    deps = [":model_eval_lib"],
+)
+
+py_test(
+    name = "model_eval_test",
+    srcs = ["model_eval_test.py"],
+    strict_deps = True,
+    type_checking = True,
+    deps = [
+        ":config_estimates_proto_py_proto",
+        ":model_eval_lib",
+        "//xla/backends/core/autotuner:autotuning_proto_py_proto",
+        "@absl_py//absl/testing:absltest",
+        "@com_google_protobuf//:protobuf_python",
     ],
 )
