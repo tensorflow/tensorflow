@@ -1453,8 +1453,6 @@ cc_library(
         "//tensorflow/compiler/mlir/tensorflow/transforms:lower_tf_lib",
         "//tensorflow/compiler/mlir/tensorflow/transforms:tensorflow_passes",
         "//tensorflow/compiler/mlir/tensorflow/transforms:unroll_batch_matmul_pass",
-        "//tensorflow/compiler/mlir/tf2xla/transforms:xla_legalize_tf",
-        "//tensorflow/compiler/mlir/tf2xla/transforms:xla_legalize_tf_with_tf2xla",
         "//tensorflow/core:framework",
         "//tensorflow/core:lib",
         "//tensorflow/core:protos_all_cc",
@@ -1481,7 +1479,6 @@ cc_library(
         "@llvm-project//mlir:Transforms",
         "@stablehlo//:stablehlo_ops",
         "@xla//xla/mlir_hlo",
-        "@xla//xla/mlir_hlo:type_conversion",
         "@xla//xla/mlir_hlo:unfuse_batch_norm",
     ],
 )
