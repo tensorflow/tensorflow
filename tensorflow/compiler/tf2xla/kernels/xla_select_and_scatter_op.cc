@@ -13,17 +13,100 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "tensorflow/compiler/tf2xla/mlir_xla_op_kernel.h"
+#include <cstdint>
+#include <utility>
+#include <vector>
+
+#include "absl/status/status.h"
+#include "tensorflow/compiler/tf2xla/xla_compiler.h"
+#include "tensorflow/compiler/tf2xla/xla_op_kernel.h"
 #include "tensorflow/compiler/tf2xla/xla_op_registry.h"
+#include "xla/hlo/builder/xla_builder.h"
+#include "xla/literal.h"
+#include "tensorflow/core/framework/attr_value.pb.h"
+#include "tensorflow/core/framework/op_kernel.h"
+#include "tensorflow/core/framework/op_requires.h"
+#include "tensorflow/core/framework/tensor_shape.h"
 
 namespace tensorflow {
 namespace {
+
+class XlaSelectAndScatterOp : public XlaOpKernel {
+ public:
+  explicit XlaSelectAndScatterOp(OpKernelConstruction* context)
+      : XlaOpKernel(context) {
+    OP_REQUIRES_OK(context, context->GetAttr("select", &select_));
+    OP_REQUIRES_OK(context, context->GetAttr("scatter", &scatter_));
+  }
+
+  void Compile(XlaOpKernelContext* ctx) override {
+    OP_REQUIRES(
+        ctx, ctx->compiler() != nullptr,
+        absl::InvalidArgumentError(
+            "XlaSelectAndScatter requires a valid XlaCompiler context"));
+
+    std::vector<int64_t> window_dimensions;
+    OP_REQUIRES_OK(ctx, ctx->ConstantInputAsIntVector("window_dimensions",
+                                                      &window_dimensions));
+    std::vector<int64_t> window_strides;
+    OP_REQUIRES_OK(
+        ctx, ctx->ConstantInputAsIntVector("window_strides", &window_strides));
+
+    xla::Literal padding_literal;
+    OP_REQUIRES_OK(
+        ctx, ctx->ConstantInputAsInt64Literal("padding", &padding_literal));
+    OP_REQUIRES(
+        ctx,
+        padding_literal.shape().dimensions_size() == 2 &&
+            padding_literal.shape().dimensions(1) == 2,
+        absl::InvalidArgumentError("padding must be a 2D [N, 2] tensor"));
+
+    const int64_t rank = padding_literal.shape().dimensions(0);
+    std::vector<std::pair<int64_t, int64_t>> padding;
+    padding.reserve(rank);
+    for (int64_t i = 0; i < rank; ++i) {
+      padding.emplace_back(padding_literal.Get<int64_t>({i, 0}),
+                           padding_literal.Get<int64_t>({i, 1}));
+    }
+
+    const DataType dtype = ctx->input_type(0);
+    XlaCompiler::Argument arg;
+    arg.kind = XlaCompiler::Argument::kParameter;
+    arg.type = dtype;
+    arg.shape = TensorShape();
+
+    XlaCompiler::CompileOptions compile_options;
+    compile_options.use_tuple_arg = false;
+    compile_options.always_return_tuple = false;
+    compile_options.is_entry_computation = false;
+
+    XlaCompiler::CompilationResult select_result;
+    OP_REQUIRES_OK(
+        ctx, ctx->compiler()->CompileFunction(compile_options, *select_,
+                                              {arg, arg}, &select_result));
+
+    XlaCompiler::CompilationResult scatter_result;
+    OP_REQUIRES_OK(
+        ctx, ctx->compiler()->CompileFunction(compile_options, *scatter_,
+                                              {arg, arg}, &scatter_result));
+
+    ctx->SetOutput(
+        0, xla::SelectAndScatterWithGeneralPadding(
+               ctx->Input("operand"), *select_result.computation,
+               window_dimensions, window_strides, padding, ctx->Input("source"),
+               ctx->Input("init_value"), *scatter_result.computation));
+  }
+
+ private:
+  const NameAttrList* select_ = nullptr;
+  const NameAttrList* scatter_ = nullptr;
+};
 
 REGISTER_XLA_OP(Name("XlaSelectAndScatter")
                     .CompileTimeConstantInput("window_dimensions")
                     .CompileTimeConstantInput("window_strides")
                     .CompileTimeConstantInput("padding"),
-                MlirXlaOpKernel);
+                XlaSelectAndScatterOp);
 
 }  // namespace
 }  // namespace tensorflow
