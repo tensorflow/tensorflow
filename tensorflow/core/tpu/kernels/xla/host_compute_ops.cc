@@ -21,7 +21,6 @@ limitations under the License.
 #include "absl/status/status.h"
 #include "absl/strings/str_cat.h"
 #include "absl/types/span.h"
-#include "tensorflow/compiler/tf2xla/mlir_xla_op_kernel.h"
 #include "tensorflow/compiler/tf2xla/shape_util.h"
 #include "tensorflow/compiler/tf2xla/side_effect_util.h"
 #include "tensorflow/compiler/tf2xla/xla_context.h"
@@ -540,10 +539,163 @@ class RecvFromHostOp : public XlaOpKernel {
   void operator=(const RecvFromHostOp&) = delete;
 };
 
+class HostComputeMlirOp : public XlaOpKernel {
+ public:
+  explicit HostComputeMlirOp(OpKernelConstruction* ctx) : XlaOpKernel(ctx) {
+    OP_REQUIRES_OK(ctx, ctx->GetAttr("Tinputs", &input_dtypes_));
+    OP_REQUIRES(ctx, ctx->num_inputs() == input_dtypes_.size(),
+                absl::InvalidArgumentError(absl::StrCat(
+                    "Tinputs size=", input_dtypes_.size(), " but expected ",
+                    ctx->num_inputs(), " inputs.")));
+    OP_REQUIRES_OK(ctx, ctx->GetAttr("Toutputs", &output_dtypes_));
+    OP_REQUIRES(ctx, ctx->num_outputs() == output_dtypes_.size(),
+                absl::InvalidArgumentError(absl::StrCat(
+                    "Toutputs size=", output_dtypes_.size(), " but expected ",
+                    ctx->num_outputs(), " outputs.")));
+    OP_REQUIRES_OK(ctx, ctx->GetAttr("send_key", &send_key_));
+    OP_REQUIRES_OK(ctx, ctx->GetAttr("recv_key", &recv_key_));
+    if (!ctx->GetAttr("manual_sharding", &manual_sharding_).ok()) {
+      manual_sharding_ = false;
+    }
+
+    if (ctx->num_outputs() > 0) {
+      std::vector<PartialTensorShape> partial_shapes;
+      OP_REQUIRES_OK(ctx, ctx->GetAttr("_output_shapes", &partial_shapes));
+      OP_REQUIRES(ctx, partial_shapes.size() == output_dtypes_.size(),
+                  absl::InvalidArgumentError(absl::StrCat(
+                      "_output_shapes size ", partial_shapes.size(),
+                      " differs from Toutputs size ", output_dtypes_.size())));
+      output_shapes_.resize(partial_shapes.size());
+      for (int i = 0; i < partial_shapes.size(); ++i) {
+        OP_REQUIRES(ctx, partial_shapes[i].AsTensorShape(&output_shapes_[i]),
+                    absl::InvalidArgumentError(absl::StrCat(
+                        "_XlaHostComputeMlir output ", i,
+                        " does not have a statically known shape: ",
+                        partial_shapes[i].DebugString())));
+      }
+      OP_REQUIRES_OK(ctx,
+                     MakeXlaShapes(output_shapes_, output_dtypes_,
+                                   &xla_output_shapes_, &xla_output_shape_));
+    }
+
+    if (!ctx->GetAttr(kXlaTokenInputNodesAttrName, &token_input_nodes_).ok()) {
+      token_input_nodes_.clear();
+    }
+    if (!ctx->GetAttr(kXlaOriginalOutsideCompilationNodeName,
+                      &original_node_name_)
+             .ok()) {
+      original_node_name_ = name();
+    }
+  }
+
+  ~HostComputeMlirOp() override = default;
+
+  void Compile(XlaOpKernelContext* ctx) override {
+    xla::XlaBuilder* b = ctx->builder();
+    XlaCompiler* compiler = ctx->compiler();
+    OP_REQUIRES(ctx, compiler != nullptr,
+                absl::InvalidArgumentError(
+                    "_XlaHostComputeMlir requires a valid XlaCompiler"));
+
+    std::vector<xla::XlaOp> input_handles;
+    std::vector<TensorShape> input_shapes;
+    OP_REQUIRES_OK(ctx,
+                   ctx->InputList("inputs", &input_handles, &input_shapes));
+
+    const xla::OpSharding sharding =
+        manual_sharding_ ? xla::sharding_builder::Manual()
+                         : xla::sharding_builder::SingleDevice(0);
+    xla::XlaScopedShardingAssignment assign_sharding(b, sharding);
+
+    xla::XlaOp token;
+    if (!token_input_nodes_.empty()) {
+      std::vector<xla::XlaOp> input_tokens;
+      for (const std::string& token_input_node : token_input_nodes_) {
+        auto token_or = compiler->GetNodeToken(token_input_node);
+        OP_REQUIRES_OK(ctx, token_or.status());
+        input_tokens.push_back(token_or.value());
+      }
+      token = xla::AfterAll(b, input_tokens);
+    } else {
+      token = xla::CreateToken(b);
+    }
+
+    std::vector<xla::XlaOp> send_tokens;
+    for (int i = 0; i < input_handles.size(); ++i) {
+      const std::string channel_name = GetDeviceToHostChannelName(send_key_, i);
+      xla::Shape xla_shape;
+      OP_REQUIRES_OK(ctx, TensorShapeToXLAShape(input_dtypes_[i],
+                                                input_shapes[i], &xla_shape));
+      xla::FrontendAttributes attrs;
+      (*attrs.mutable_map())[xla::kXlaHostTransferRendezvousNameAttr] =
+          channel_name;
+      (*attrs.mutable_map())[xla::kXlaHostTransferHandlerNameAttr] =
+          xla::kXlaHostTransferTfRendezvousHandlerName;
+      b->SetFrontendAttributes(attrs);
+      xla::ChannelHandle channel;
+      OP_REQUIRES_OK(
+          ctx, compiler->GetDeviceToHostChannelHandle(channel_name, &channel));
+      send_tokens.push_back(
+          xla::SendToHost(input_handles[i], token, xla_shape, channel));
+      b->ClearOpMetadata();
+    }
+    xla::XlaOp recv_token_in =
+        send_tokens.empty() ? token : xla::AfterAll(b, send_tokens);
+    if (!input_handles.empty()) {
+      OP_REQUIRES_OK(ctx, compiler->SetDeviceToHostMetadata(
+                              send_key_, input_dtypes_, input_shapes));
+    }
+
+    if (ctx->num_outputs() > 0) {
+      OP_REQUIRES_OK(ctx, compiler->SetHostToDeviceMetadata(
+                              recv_key_, output_dtypes_, output_shapes_));
+    }
+    std::vector<xla::XlaOp> recv_tokens;
+    for (int i = 0; i < output_shapes_.size(); ++i) {
+      const std::string channel_name = GetHostToDeviceChannelName(recv_key_, i);
+      xla::FrontendAttributes attrs;
+      (*attrs.mutable_map())[xla::kXlaHostTransferRendezvousNameAttr] =
+          channel_name;
+      (*attrs.mutable_map())[xla::kXlaHostTransferHandlerNameAttr] =
+          xla::kXlaHostTransferTfRendezvousHandlerName;
+      b->SetFrontendAttributes(attrs);
+      xla::ChannelHandle channel;
+      OP_REQUIRES_OK(
+          ctx, compiler->GetHostToDeviceChannelHandle(channel_name, &channel));
+      xla::XlaOp recv_tuple =
+          xla::RecvFromHost(recv_token_in, xla_output_shapes_[i], channel);
+      b->ClearOpMetadata();
+      recv_tokens.push_back(xla::GetTupleElement(recv_tuple, 1));
+      ctx->SetOutput(i, xla::GetTupleElement(recv_tuple, 0));
+    }
+
+    if (!token_input_nodes_.empty()) {
+      xla::XlaOp token_output =
+          recv_tokens.empty() ? recv_token_in : xla::AfterAll(b, recv_tokens);
+      OP_REQUIRES_OK(ctx,
+                     compiler->SetNodeToken(original_node_name_, token_output));
+    }
+  }
+
+ private:
+  DataTypeVector input_dtypes_;
+  DataTypeVector output_dtypes_;
+  std::vector<TensorShape> output_shapes_;
+  std::vector<xla::Shape> xla_output_shapes_;
+  xla::Shape xla_output_shape_;
+  std::string send_key_;
+  std::string recv_key_;
+  bool manual_sharding_ = false;
+  std::vector<std::string> token_input_nodes_;
+  std::string original_node_name_;
+  HostComputeMlirOp(const HostComputeMlirOp&) = delete;
+  void operator=(const HostComputeMlirOp&) = delete;
+};
+
 REGISTER_XLA_OP(Name("XlaHostCompute"), HostComputeOp);
 REGISTER_XLA_OP(Name("XlaSendToHost"), SendToHostOp);
 REGISTER_XLA_OP(Name("XlaRecvFromHost"), RecvFromHostOp);
-REGISTER_XLA_OP(Name("_XlaHostComputeMlir"), MlirXlaOpKernel);
+REGISTER_XLA_OP(Name("_XlaHostComputeMlir"), HostComputeMlirOp);
 
 }  // anonymous namespace
 }  // namespace tensorflow

@@ -20,14 +20,14 @@ limitations under the License.
 #include "absl/status/status.h"
 #include "absl/strings/str_cat.h"
 #include "absl/types/span.h"
-#include "tensorflow/compiler/tf2xla/mlir_xla_op_kernel.h"
 #include "tensorflow/compiler/tf2xla/xla_helpers.h"
 #include "tensorflow/compiler/tf2xla/xla_op_kernel.h"
 #include "tensorflow/compiler/tf2xla/xla_op_registry.h"
-#include "xla/hlo/builder/lib/arithmetic.h"
 #include "xla/hlo/builder/xla_builder.h"
+#include "tensorflow/core/framework/op_kernel.h"
+#include "tensorflow/core/framework/op_requires.h"
+#include "tensorflow/core/framework/tensor_shape.h"
 #include "tensorflow/core/framework/types.pb.h"
-#include "tensorflow/core/platform/macros.h"
 
 namespace tensorflow {
 namespace {
@@ -97,7 +97,49 @@ xla::XlaOp Quantize(xla::XlaBuilder* b, const xla::XlaOp input,
   return xla::Add(xla::Mul(rounded, input_scale), nudged_input_min);
 }
 
-REGISTER_XLA_OP(Name("FakeQuantWithMinMaxArgs"), MlirXlaOpKernel);
+class FakeQuantWithMinMaxArgsOp : public XlaOpKernel {
+ public:
+  explicit FakeQuantWithMinMaxArgsOp(OpKernelConstruction* ctx)
+      : XlaOpKernel(ctx) {
+    int num_bits;
+    OP_REQUIRES_OK(ctx, ctx->GetAttr("num_bits", &num_bits));
+    OP_REQUIRES(ctx, num_bits >= 2 && num_bits <= 16,
+                absl::InvalidArgumentError(
+                    absl::StrCat("num_bits is out of range, expected "
+                                 "between 2 and 16, was: ",
+                                 num_bits)));
+    bool narrow_range;
+    OP_REQUIRES_OK(ctx, ctx->GetAttr("narrow_range", &narrow_range));
+    quant_min_ = narrow_range ? 1 : 0;
+    quant_max_ = (1 << num_bits) - 1;
+    OP_REQUIRES_OK(ctx, ctx->GetAttr("min", &input_min_));
+    OP_REQUIRES_OK(ctx, ctx->GetAttr("max", &input_max_));
+  }
+
+  void Compile(XlaOpKernelContext* ctx) override {
+    xla::XlaBuilder* b = ctx->builder();
+    xla::XlaOp input = ctx->Input(0);
+    const DataType data_type = ctx->input_type(0);
+    xla::XlaOp input_min = XlaHelpers::FloatLiteral(b, data_type, input_min_);
+    xla::XlaOp input_max = XlaHelpers::FloatLiteral(b, data_type, input_max_);
+
+    xla::XlaOp nudged_input_min, nudged_input_max, input_scale;
+    XlaNudge(b, data_type, input_min, input_max, quant_min_, quant_max_,
+             &nudged_input_min, &nudged_input_max, &input_scale);
+
+    xla::XlaOp output = Quantize(b, input, data_type, nudged_input_min,
+                                 nudged_input_max, input_scale);
+    ctx->SetOutput(0, output);
+  }
+
+ private:
+  float quant_min_;
+  float quant_max_;
+  float input_min_;
+  float input_max_;
+};
+
+REGISTER_XLA_OP(Name("FakeQuantWithMinMaxArgs"), FakeQuantWithMinMaxArgsOp);
 
 class FakeQuantWithMinMaxArgsGradOp : public XlaOpKernel {
  public:

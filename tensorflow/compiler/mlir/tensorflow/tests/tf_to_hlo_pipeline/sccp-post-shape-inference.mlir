@@ -30,8 +30,8 @@ module attributes {tf.versions = {producer = 179 : i32}} {
     func.return %2 : tensor<?xi64>
   }
 
-  // CHECK-LABEL: func @get_shape
-  func.func @get_shape(%arg0 : tensor<*xi64>) -> tensor<?xi64> {
+  // CHECK-NOT: @get_shape
+  func.func private @get_shape(%arg0 : tensor<*xi64>) -> tensor<?xi64> {
     %0 = "tf.Shape"(%arg0) : (tensor<*xi64>) -> tensor<?xi64>
     func.return %0 : tensor<?xi64>
   }
