@@ -24,7 +24,6 @@ limitations under the License.
 #include "absl/container/inlined_vector.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
-#include "tensorflow/compiler/tf2xla/mlir_xla_op_kernel.h"
 #include "tensorflow/compiler/tf2xla/shape_util.h"
 #include "tensorflow/compiler/tf2xla/type_util.h"
 #include "tensorflow/compiler/tf2xla/xla_helpers.h"
@@ -342,7 +341,12 @@ class AvgPool2DOp : public AvgPoolOp {
 };
 REGISTER_XLA_OP(Name("AvgPool"), AvgPool2DOp);
 
-REGISTER_XLA_OP(Name("AvgPool3D"), MlirXlaOpKernel);
+class AvgPool3DOp : public AvgPoolOp {
+ public:
+  explicit AvgPool3DOp(OpKernelConstruction* ctx)
+      : AvgPoolOp(ctx, /*num_spatial_dims=*/3) {}
+};
+REGISTER_XLA_OP(Name("AvgPool3D"), AvgPool3DOp);
 
 // The operation to compute MaxPool gradients.
 // It takes three inputs:
@@ -422,8 +426,11 @@ class MaxPoolGradOp : public XlaOpKernel {
 
     // TODO(phawkins): The XLA version doesn't need tensor_out. Investigate
     // whether this is a good time/space tradeoff.
-    auto input = ctx->Input(0);
-    auto out_backprop = ctx->Input(2);
+    xla::XlaOp input = ctx->Input(0);
+    xla::XlaOp out_backprop = ctx->Input(2);
+    if (ctx->input_type(0) != ctx->input_type(2)) {
+      input = XlaHelpers::ConvertElementType(input, ctx->input_type(2));
+    }
     // We ensured padding_ is not EXPLICIT in the constructor.
     xla::Padding xla_padding =
         (padding_ == VALID) ? xla::Padding::kValid : xla::Padding::kSame;
@@ -432,7 +439,7 @@ class MaxPoolGradOp : public XlaOpKernel {
     // then throw away the operation because we don't actually need it here.
     TensorShape expected_out_shape;
     auto pooling =
-        xla::MaxPool(ctx->Input(0), ksize_, stride_, xla_padding,
+        xla::MaxPool(input, ksize_, stride_, xla_padding,
                      XlaTensorFormat(data_format_, tensor_in_shape.dims() - 2));
     auto status_or_shape = pooling.builder()->GetShape(pooling);
     OP_REQUIRES_OK(ctx, status_or_shape.status());
@@ -478,7 +485,17 @@ REGISTER_XLA_OP(Name("MaxPoolGradV2")
                     .CompileTimeConstantInput("strides"),
                 MaxPool2DGradOp);
 
-REGISTER_XLA_OP(Name("MaxPool3DGrad"), MlirXlaOpKernel);
+class MaxPool3DGradOp : public MaxPoolGradOp {
+ public:
+  explicit MaxPool3DGradOp(OpKernelConstruction* ctx)
+      : MaxPoolGradOp(ctx, /*num_spatial_dims=*/3) {
+    std::string data_format;
+    OP_REQUIRES_OK(ctx, ctx->GetAttr("data_format", &data_format));
+    OP_REQUIRES(ctx, FormatFromString(data_format, &data_format_),
+                absl::InvalidArgumentError("Invalid data format"));
+  }
+};
+REGISTER_XLA_OP(Name("MaxPool3DGrad"), MaxPool3DGradOp);
 
 // Average-pooling gradient
 class AvgPoolGradOp : public XlaOpKernel {

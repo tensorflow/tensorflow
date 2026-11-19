@@ -20,7 +20,6 @@ limitations under the License.
 #include <cstdint>
 #include <map>
 #include <memory>
-#include <optional>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -44,7 +43,6 @@ limitations under the License.
 #include "tensorflow/compiler/tf2xla/tf2xla_util.h"
 #include "tensorflow/compiler/tf2xla/type_util.h"
 #include "tensorflow/compiler/tf2xla/xla_compiler.h"
-#include "tensorflow/compiler/tf2xla/xla_helpers.h"
 #include "tensorflow/compiler/tf2xla/xla_resource.h"
 #include "xla/client/compile_only_client.h"
 #include "xla/debug_options_flags.h"
@@ -658,38 +656,6 @@ absl::Status CompileTFFunctionToHlo(
                                             compilation_result));
 
   return AnnotateHloWithXlaMetadata(node_to_metadata, compilation_result);
-}
-
-absl::Status GetShardingInfo(
-    const tpu::TPUCompileMetadataProto& metadata,
-    absl::Span<const TensorShape> arg_shapes,
-    const XlaShapeLayoutHelpers::ShapeDeterminationFns shape_determination_fns,
-    std::vector<tpu::ShardingAndIndex>* arg_core_mapping,
-    std::vector<std::vector<xla::Shape>>* per_core_arg_shapes) {
-  arg_core_mapping->clear();
-  arg_core_mapping->resize(metadata.args_size());
-
-  per_core_arg_shapes->clear();
-  per_core_arg_shapes->resize(metadata.num_cores_per_replica());
-
-  int num_inputs = metadata.args_size();
-  for (int i = 0; i < num_inputs; ++i) {
-    const auto& proto_arg = metadata.args(i);
-    TF_ASSIGN_OR_RETURN(auto arg_sharding,
-                        xla::HloSharding::FromProto(proto_arg.sharding()));
-    auto layout_preference = shape_determination_fns.layout_preference_fn(
-        arg_shapes[i], proto_arg.dtype(), std::nullopt);
-    TF_ASSIGN_OR_RETURN(auto xla_arg_shape,
-                        shape_determination_fns.shape_representation_fn(
-                            arg_shapes[i], proto_arg.dtype(),
-                            /*use_fast_memory=*/false, layout_preference));
-    TF_RETURN_IF_ERROR(
-        RewriteLayoutWithShardedShape(arg_sharding, /*use_fast_memory=*/false,
-                                      shape_determination_fns, &xla_arg_shape));
-    TF_RETURN_IF_ERROR(SetPerCoreArgShapes(
-        proto_arg, i, &xla_arg_shape, arg_core_mapping, per_core_arg_shapes));
-  }
-  return absl::OkStatus();
 }
 
 }  // namespace tpu

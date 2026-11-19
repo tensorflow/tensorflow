@@ -17,7 +17,6 @@
 #    TF2XLA Bridge transforms
 
 load("@llvm-project//mlir:tblgen.bzl", "gentbl_cc_library")
-load("@xla//xla/tsl/platform:build_config_root.bzl", "if_static")
 load("//tensorflow:tensorflow.bzl", "tf_cc_test")
 load("//tensorflow:tensorflow.default.bzl", "get_compatible_with_portable")
 load("//tensorflow/core/platform:rules_cc.bzl", "cc_library")
@@ -38,7 +37,6 @@ gentbl_cc_library(
         "//tensorflow/compiler/mlir/tensorflow:tensorflow_ops_td_files",
         "@llvm-project//llvm:Support",
         "@llvm-project//mlir:FuncTdFiles",
-        "@llvm-project//mlir:TensorOpsTdFiles",
         "@stablehlo//:chlo_ops_td_files",
         "@stablehlo//:stablehlo_ops_td_files",
         "@xla//xla/mlir_hlo:hlo_ops_td_files",
@@ -155,14 +153,9 @@ cc_library(
         "//tensorflow/compiler/mlir/tensorflow:dynamic_shape_utils",
         "//tensorflow/compiler/mlir/tensorflow:xla_sharding_util",
         "//tensorflow/core:framework",
-        "//tensorflow/core/kernels:conv_grad_shape_utils",
-        "@com_google_absl//absl/status",
         "@llvm-project//llvm:Support",
-        "@llvm-project//mlir:ArithDialect",
-        "@llvm-project//mlir:Dialect",
         "@llvm-project//mlir:FuncDialect",
         "@llvm-project//mlir:IR",
-        "@llvm-project//mlir:MemRefDialect",
         "@llvm-project//mlir:Pass",
         "@llvm-project//mlir:ShapeDialect",
         "@llvm-project//mlir:Support",
@@ -171,17 +164,11 @@ cc_library(
         "@stablehlo//:chlo_ops",
         "@stablehlo//:stablehlo_ops",
         "@stablehlo//:stablehlo_pass_utils",
-        "@tsl//tsl/platform:bfloat16",
-        "@tsl//tsl/platform:tensor_float_32_hdr_lib",
         "@xla//xla:xla_data_proto_cc",
-        "@xla//xla/hlo/builder:padding",
         "@xla//xla/hlo/builder:sharding_builder",
-        "@xla//xla/hlo/builder/lib:conv_grad_size_util",
-        "@xla//xla/hlo/translate/hlo_to_mhlo:attribute_importer",
         "@xla//xla/mlir_hlo",
         "@xla//xla/mlir_hlo:convert_op_folder",
-        "@xla//xla/tsl/platform:status",
-    ] + if_static(["@tsl//tsl/platform:tensor_float_32_utils"]),
+    ],
 )
 
 cc_library(
@@ -259,7 +246,6 @@ cc_library(
         "passes.h",
     ],
     deps = [
-        ":legalization_op_config",
         ":legalize_tf",
         ":legalize_utils",
         ":tf_xla_passes_inc_gen",
@@ -344,6 +330,7 @@ cc_library(
         "//tensorflow/core:protos_all_cc",
         "//tensorflow/core/framework:allocator",
         "//tensorflow/core/protobuf:for_core_protos_cc",
+        "//tensorflow/core/public:version",
         "@com_google_absl//absl/memory",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:statusor",
@@ -417,29 +404,18 @@ cc_library(
         "passes.h",
     ],
     deps = [
-        ":legalization_op_config",
+        ":legalize_tf",
         ":tf2xla_rewriter",
         ":tf_xla_passes_inc_gen",
         ":xla_legalize_tf_passes_inc_gen",
-        "//tensorflow/compiler/mlir:op_or_arg_name_mapper",
         "//tensorflow/compiler/mlir/tensorflow",
         "//tensorflow/compiler/mlir/tensorflow:tensorflow_ops",
+        "//tensorflow/compiler/mlir/tensorflow:tensorflow_types",
         "//tensorflow/compiler/mlir/tensorflow:tpu_embedding_ops_registry",
-        "//tensorflow/compiler/tf2xla:xla_compilation_device",
-        "//tensorflow/compiler/tf2xla:xla_context",
-        "//tensorflow/compiler/tf2xla:xla_expression",
-        "//tensorflow/compiler/tf2xla:xla_helpers",
+        "//tensorflow/compiler/mlir/tensorflow/transforms:lower_tf_lib",
         "//tensorflow/compiler/tf2xla:xla_op_registry",
-        "//tensorflow/core:core_cpu_lib",
         "//tensorflow/core:framework",
-        "//tensorflow/core:lib",
-        "//tensorflow/core:lib_internal",
-        "//tensorflow/core:protos_all_cc",
-        "@com_google_absl//absl/container:inlined_vector",
-        "@com_google_absl//absl/memory",
-        "@com_google_absl//absl/strings",
         "@llvm-project//llvm:Support",
-        "@llvm-project//mlir:FuncDialect",
         "@llvm-project//mlir:IR",
         "@llvm-project//mlir:Pass",
         "@llvm-project//mlir:Support",
@@ -458,57 +434,16 @@ tf_cc_test(
         ":tf_xla_passes",
         "//tensorflow/compiler/mlir/tensorflow",
         "//tensorflow/compiler/mlir/tensorflow:deserialize_mlir_module_utils",
-        "//tensorflow/compiler/tf2xla:xla_compilation_device",
-        "//tensorflow/compiler/tf2xla:xla_context",
-        "//tensorflow/compiler/tf2xla:xla_expression",
-        "//tensorflow/compiler/tf2xla:xla_helpers",
-        "//tensorflow/compiler/tf2xla:xla_op_registry",
-        "//tensorflow/core:core_cpu_base",
-        "//tensorflow/core/framework:allocator",
+        "//tensorflow/compiler/tf2xla/kernels:xla_ops",  # buildcleaner: keep
         "//tensorflow/core/lib/monitoring:cell_reader",
+        "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
         "@com_google_googletest//:gtest_main",
         "@llvm-project//llvm:Support",
-        "@llvm-project//mlir:FuncDialect",
         "@llvm-project//mlir:IR",
         "@llvm-project//mlir:Pass",
-        "@llvm-project//mlir:TransformUtils",
         "@xla//xla/tsl/platform:statusor",
-    ],
-)
-
-cc_library(
-    name = "legalization_op_config",
-    srcs = ["legalization_op_config.cc"],
-    hdrs = ["legalization_op_config.h"],
-    visibility = [
-        "//tensorflow/compiler/mlir/tensorflow/transforms:__pkg__",
-        "//tensorflow/compiler/mlir/tf2xla/internal:__subpackages__",
-    ],
-    deps = [
-        "//tensorflow/compiler/mlir/tensorflow",
-        "//tensorflow/compiler/mlir/tensorflow:tpu_embedding_ops_registry",
-        "@llvm-project//llvm:Support",
-        "@llvm-project//mlir:Support",
-    ],
-)
-
-tf_cc_test(
-    name = "legalization_op_config_test",
-    srcs = ["legalization_op_config_test.cc"],
-    deps = [
-        ":legalization_op_config",
-        ":legalize_tf",
-        "//tensorflow/compiler/jit",
-        "//tensorflow/compiler/mlir:register_common_dialects",
-        "//tensorflow/compiler/mlir/tensorflow",
-        "//tensorflow/compiler/tf2xla:xla_op_registry",
-        "//tensorflow/compiler/tf2xla/kernels:xla_ops",
-        "//tensorflow/core:protos_all_cc",
-        "@com_google_googletest//:gtest_main",
-        "@llvm-project//mlir:IR",
-        "@llvm-project//mlir:Support",
     ],
 )
 
