@@ -1015,6 +1015,268 @@ ENTRY entry {
   EXPECT_EQ(output_layout, expected_layout);
 }
 
+TEST_F(LayoutAssignmentTest, MoveToDeviceLocalityDomainInCalleeNotConstrained) {
+  const char* module_str = R"(
+HloModule TestModule,
+  entry_computation_layout={(f32[16,1024,2,1]{:S(16)})->f32[16,1024,2,1]{:S(16)}},
+  input_output_alias={ {}: (0, {}, may-alias) }
+
+callee {
+  p = f32[16,1024,2,1] parameter(0)
+  t0 = f32[16,2,1024,1] transpose(p), dimensions={0,2,1,3}
+  cc = f32[16,2,1024,1]{3,2,1,0} custom-call(t0),
+    custom_call_target="fixed_call",
+    operand_layout_constraints={f32[16,2,1024,1]{3,2,1,0}}
+  t1 = f32[16,1024,2,1] transpose(cc), dimensions={0,2,1,3}
+  ROOT move = f32[16,1024,2,1] custom-call(t1),
+    custom_call_target="MoveToDevice",
+    frontend_attributes={_xla_buffer_placement="locality_domain:0"}
+}
+
+ENTRY entry {
+  arg = f32[16,1024,2,1] parameter(0)
+  ROOT call = f32[16,1024,2,1] call(arg), to_apply=callee
+}
+)";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> m,
+                       ParseAndReturnVerifiedModule(module_str));
+  GpuLayoutAssignment layout_assignment(m->mutable_entry_computation_layout(),
+                                        default_gpu_cc_,
+                                        default_device_description_);
+  EXPECT_THAT(layout_assignment.Run(m.get()), absl_testing::IsOkAndHolds(true));
+
+  const HloInstruction* move = FindInstruction(m.get(), "move");
+  ASSERT_THAT(move, NotNull());
+  Layout expected_layout = LayoutUtil::MakeLayout({3, 1, 2, 0});
+  EXPECT_EQ(move->operand(0)->shape().layout(), expected_layout);
+  EXPECT_EQ(move->shape().layout(), expected_layout);
+
+  const Shape& param_shape =
+      m->entry_computation_layout().parameter_layout(0).shape();
+  const Shape& result_shape =
+      m->entry_computation_layout().result_layout().shape();
+  EXPECT_EQ(param_shape.layout().minor_to_major(),
+            expected_layout.minor_to_major());
+  EXPECT_EQ(param_shape.layout().memory_space(), 16);
+  EXPECT_EQ(result_shape.layout().minor_to_major(),
+            expected_layout.minor_to_major());
+  EXPECT_EQ(result_shape.layout().memory_space(), 16);
+}
+
+TEST_F(LayoutAssignmentTest, MoveToDeviceHostOffloadInCalleeStillConstrained) {
+  const char* module_str = R"(
+HloModule TestModule
+
+callee {
+  p = f32[16,1024,2,1] parameter(0)
+  t0 = f32[16,2,1024,1] transpose(p), dimensions={0,2,1,3}
+  cc = f32[16,2,1024,1]{3,2,1,0} custom-call(t0),
+    custom_call_target="fixed_call",
+    operand_layout_constraints={f32[16,2,1024,1]{3,2,1,0}}
+  t1 = f32[16,1024,2,1] transpose(cc), dimensions={0,2,1,3}
+  ROOT move = f32[16,1024,2,1] custom-call(t1),
+    custom_call_target="MoveToDevice",
+    frontend_attributes={_xla_buffer_placement="device"}
+}
+
+ENTRY entry {
+  arg = f32[16,1024,2,1] parameter(0)
+  ROOT call = f32[16,1024,2,1] call(arg), to_apply=callee
+}
+)";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> m,
+                       ParseAndReturnVerifiedModule(module_str));
+  ComputationLayout computation_layout(
+      m->entry_computation()->ComputeProgramShape());
+  computation_layout.mutable_parameter_layout(0)->Clear();
+  computation_layout.mutable_result_layout()->Clear();
+  GpuLayoutAssignment layout_assignment(&computation_layout, default_gpu_cc_,
+                                        default_device_description_);
+  EXPECT_THAT(layout_assignment.Run(m.get()), absl_testing::IsOkAndHolds(true));
+
+  const HloInstruction* move = FindInstruction(m.get(), "move");
+  ASSERT_THAT(move, NotNull());
+  EXPECT_EQ(move->operand(0)->shape().layout(),
+            LayoutUtil::GetDefaultLayoutForR4());
+  EXPECT_EQ(move->shape().layout(), LayoutUtil::GetDefaultLayoutForR4());
+}
+
+TEST_F(LayoutAssignmentTest, AutoLayoutMemorySpaceOnlyDotOperand) {
+  const char* module_str = R"(
+HloModule TestModule,
+  entry_computation_layout={(f32[16,32]{:S(16)}, f32[32,64]{1,0})->f32[16,64]{1,0}}
+
+ENTRY entry {
+  p0 = f32[16,32]{:S(16)} parameter(0)
+  p1 = f32[32,64]{1,0} parameter(1)
+  ROOT dot = f32[16,64] dot(p0, p1), lhs_contracting_dims={1}, rhs_contracting_dims={0}
+}
+)";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> m,
+                       ParseAndReturnVerifiedModule(module_str));
+  GpuLayoutAssignment layout_assignment(m->mutable_entry_computation_layout(),
+                                        default_gpu_cc_,
+                                        default_device_description_);
+  EXPECT_THAT(layout_assignment.Run(m.get()), absl_testing::IsOkAndHolds(true));
+
+  const Shape& p0_shape =
+      m->entry_computation_layout().parameter_layout(0).shape();
+  EXPECT_TRUE(LayoutUtil::HasMinorToMajorSetInLayout(p0_shape));
+  EXPECT_EQ(p0_shape.layout().memory_space(), 16);
+}
+
+TEST_F(LayoutAssignmentTest, AutoLayoutMemorySpaceOnlyReshapeOperandWithOnes) {
+  const char* module_str = R"(
+HloModule TestModule,
+  entry_computation_layout={(f32[16,1024,2,1]{:S(16)})->f32[16,1024,2]{2,1,0}}
+
+ENTRY entry {
+  p0 = f32[16,1024,2,1]{:S(16)} parameter(0)
+  ROOT reshape = f32[16,1024,2] reshape(p0)
+}
+)";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> m,
+                       ParseAndReturnVerifiedModule(module_str));
+  GpuLayoutAssignment layout_assignment(m->mutable_entry_computation_layout(),
+                                        default_gpu_cc_,
+                                        default_device_description_);
+  EXPECT_THAT(layout_assignment.Run(m.get()), absl_testing::IsOkAndHolds(true));
+
+  const Shape& p0_shape =
+      m->entry_computation_layout().parameter_layout(0).shape();
+  EXPECT_TRUE(LayoutUtil::HasMinorToMajorSetInLayout(p0_shape));
+  EXPECT_EQ(p0_shape.layout().memory_space(), 16);
+}
+
+TEST_F(LayoutAssignmentTest, AutoLayoutMemorySpaceOnlyReshapeOutputWithOnes) {
+  const char* module_str = R"(
+HloModule TestModule,
+  entry_computation_layout={(f32[16,1024,2]{2,1,0})->f32[16,1024,2,1]{:S(16)}}
+
+ENTRY entry {
+  p0 = f32[16,1024,2]{2,1,0} parameter(0)
+  ROOT reshape = f32[16,1024,2,1]{:S(16)} reshape(p0)
+}
+)";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> m,
+                       ParseAndReturnVerifiedModule(module_str));
+  GpuLayoutAssignment layout_assignment(m->mutable_entry_computation_layout(),
+                                        default_gpu_cc_,
+                                        default_device_description_);
+  EXPECT_THAT(layout_assignment.Run(m.get()), absl_testing::IsOkAndHolds(true));
+
+  const Shape& result_shape =
+      m->entry_computation_layout().result_layout().shape();
+  EXPECT_TRUE(LayoutUtil::HasMinorToMajorSetInLayout(result_shape));
+  EXPECT_EQ(result_shape.layout().memory_space(), 16);
+}
+
+TEST_F(LayoutAssignmentTest, AutoLayoutMemorySpaceOnlyCrossRankBitcastConvert) {
+  const char* module_str = R"(
+HloModule TestModule,
+  entry_computation_layout={(f16[3,5,2]{:S(16)})->f32[3,5]{1,0}}
+
+ENTRY entry {
+  p0 = f16[3,5,2]{:S(16)} parameter(0)
+  ROOT bc = f32[3,5] bitcast-convert(p0)
+}
+)";
+  // Unverified: ShapeInference::InferBitcastConvertShape in the verifier cannot
+  // handle a memory-space-only operand layout.
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> m,
+                       ParseAndReturnUnverifiedModule(module_str));
+  GpuLayoutAssignment layout_assignment(m->mutable_entry_computation_layout(),
+                                        default_gpu_cc_,
+                                        default_device_description_);
+  EXPECT_THAT(layout_assignment.Run(m.get()), absl_testing::IsOkAndHolds(true));
+
+  const HloInstruction* bc = FindInstruction(m.get(), "bc");
+  ASSERT_THAT(bc, NotNull());
+  EXPECT_EQ(bc->operand(0)->shape().layout().minor_to_major(),
+            LayoutUtil::MakeLayout({2, 1, 0}).minor_to_major());
+  EXPECT_EQ(bc->shape().layout().minor_to_major(),
+            LayoutUtil::MakeLayout({1, 0}).minor_to_major());
+  const Shape& p0_shape =
+      m->entry_computation_layout().parameter_layout(0).shape();
+  EXPECT_EQ(p0_shape.layout().memory_space(), 16);
+}
+
+TEST_F(LayoutAssignmentTest, MoveToHostLocalityDomainStillConstrained) {
+  const char* module_str = R"(
+HloModule TestModule
+
+callee {
+  p = f32[16,1024,2,1] parameter(0)
+  t0 = f32[16,2,1024,1] transpose(p), dimensions={0,2,1,3}
+  cc = f32[16,2,1024,1]{3,2,1,0} custom-call(t0),
+    custom_call_target="fixed_call",
+    operand_layout_constraints={f32[16,2,1024,1]{3,2,1,0}}
+  t1 = f32[16,1024,2,1] transpose(cc), dimensions={0,2,1,3}
+  ROOT move = f32[16,1024,2,1] custom-call(t1),
+    custom_call_target="MoveToHost",
+    frontend_attributes={_xla_buffer_placement="locality_domain:0"}
+}
+
+ENTRY entry {
+  arg = f32[16,1024,2,1] parameter(0)
+  ROOT call = f32[16,1024,2,1] call(arg), to_apply=callee
+}
+)";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> m,
+                       ParseAndReturnVerifiedModule(module_str));
+  ComputationLayout computation_layout(
+      m->entry_computation()->ComputeProgramShape());
+  computation_layout.mutable_parameter_layout(0)->Clear();
+  computation_layout.mutable_result_layout()->Clear();
+  GpuLayoutAssignment layout_assignment(&computation_layout, default_gpu_cc_,
+                                        default_device_description_);
+  EXPECT_THAT(layout_assignment.Run(m.get()), absl_testing::IsOkAndHolds(true));
+
+  const HloInstruction* move = FindInstruction(m.get(), "move");
+  ASSERT_THAT(move, NotNull());
+  EXPECT_EQ(move->operand(0)->shape().layout(),
+            LayoutUtil::GetDefaultLayoutForR4());
+  EXPECT_EQ(move->shape().layout(), LayoutUtil::GetDefaultLayoutForR4());
+}
+
+TEST_F(LayoutAssignmentTest,
+       DotSetsNonMandatoryConstraintThroughLocalityDomainMoveToDevice) {
+  const char* hlo = R"(
+  HloModule t,
+     entry_computation_layout={(f16[300,20]{1,0}, f16[40,20,50]{:S(16)})
+                               ->f16[300,2000]{1,0}}
+  ENTRY main {
+    p0 = f16[300,20] parameter(0)
+
+    p1 = f16[40,20,50] parameter(1)
+    move = f16[40,20,50] custom-call(p1),
+      custom_call_target="MoveToDevice",
+      frontend_attributes={_xla_buffer_placement="locality_domain:0"}
+    t1 = f16[40,50,20] transpose(move), dimensions={0,2,1}
+    r1 = f16[2000,20] reshape(t1)
+
+    ROOT dot = f16[300,2000] dot(p0, r1),
+      lhs_contracting_dims={1}, rhs_contracting_dims={1}
+  })";
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<HloModule> m,
+      ParseAndReturnUnverifiedModule(
+          hlo, {}, HloParserOptions().set_fill_missing_layouts(false)));
+  GpuLayoutAssignment layout_assignment(m->mutable_entry_computation_layout(),
+                                        default_gpu_cc_,
+                                        default_device_description_);
+  EXPECT_THAT(layout_assignment.Run(m.get()), absl_testing::IsOkAndHolds(true));
+  const Shape& p1_shape =
+      m->entry_computation_layout().parameter_layout(1).shape();
+  EXPECT_THAT(p1_shape.layout().minor_to_major(),
+              ::testing::ElementsAre(1, 2, 0));
+  EXPECT_EQ(p1_shape.layout().memory_space(), 16);
+  const HloInstruction* move = FindInstruction(m.get(), "move");
+  ASSERT_THAT(move, NotNull());
+  EXPECT_THAT(move->shape().layout().minor_to_major(),
+              ::testing::ElementsAre(1, 2, 0));
+}
+
 TEST_F(LayoutAssignmentTest, FP16ROCmConvolutionHasNCHWLayoutRDNA) {
   const char* hlo = R"(
 ENTRY entry {

@@ -430,5 +430,39 @@ ENTRY %main (p0: f32[4]) -> f32[4] {
               absl_testing::StatusIs(absl::StatusCode::kInternal));
 }
 
+TEST_F(LinkingTest, LinkComputationIntoPreservesTargetCanonicalModuleId) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule metadata_test
+
+ENTRY %main (p0: f32[4]) -> f32[4] {
+  %p0 = f32[4] parameter(0)
+  ROOT %neg = f32[4] negate(f32[4] %p0)
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(auto source_module, ParseAndReturnVerifiedModule(kHlo));
+  ASSERT_OK_AND_ASSIGN(auto target_module, ParseAndReturnVerifiedModule(kHlo));
+  source_module->metadata()->set_module_group_name("source_group");
+  source_module->metadata()->set_canonical_module_id(1111);
+  target_module->metadata()->set_canonical_module_id(2222);
+
+  HloLinkingManifest manifest;
+  manifest.module_config = source_module->shared_config();
+  manifest.compilation_environment =
+      std::make_unique<CompilationEnvironments>(source_module->comp_envs());
+
+  ASSERT_OK(LinkComputationInto(target_module.get(), manifest,
+                                source_module->entry_computation())
+                .status());
+  EXPECT_EQ(target_module->metadata()->proto().module_group_name(), "");
+  EXPECT_EQ(target_module->metadata()->proto().canonical_module_id(), 2222);
+
+  ASSERT_OK_AND_ASSIGN(
+      auto linked_module,
+      LinkComputation(manifest, source_module->entry_computation()));
+  EXPECT_EQ(linked_module->metadata()->proto().module_group_name(), "");
+  EXPECT_EQ(linked_module->metadata()->proto().canonical_module_id(),
+            linked_module->unique_id());
+}
+
 }  // namespace
 }  // namespace xla::parallel

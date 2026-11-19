@@ -60,9 +60,11 @@ limitations under the License.
 #include "xla/shape.h"
 #include "xla/shape_layout.h"
 #include "xla/shape_util.h"
+#include "xla/side_effect_util.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/stream_executor/device_description.h"
 #include "xla/stream_executor/dnn.h"
+#include "xla/stream_executor/gpu/locality_domain_memory.h"
 #include "xla/tsl/protobuf/dnn.pb.h"
 #include "xla/tsl/util/env_var.h"
 #include "xla/util.h"
@@ -340,7 +342,7 @@ Shape MoveDimToMajor(const Shape& shape, int64_t dim) {
   Shape ret = shape;
   ShapeUtil::ForEachMutableLeafShape(
       &ret, [dim](Shape* subshape, const ShapeIndex&) {
-        if (!subshape->has_layout()) {
+        if (!LayoutUtil::HasMinorToMajorSetInLayout(*subshape)) {
           LayoutUtil::SetToDefaultLayout(subshape);
         }
         *subshape->mutable_layout() =
@@ -436,6 +438,20 @@ bool IsCustomCallToBlockScaling(const HloInstruction& hlo) {
          target == BlockScalingRewriter::kBlockScaledDotCustomCallTarget;
 }
 
+// Returns true only for `MoveToDevice` custom calls whose
+// `_xla_buffer_placement` attribute parses as a canonical
+// `locality_domain:<id>` memory kind. `MoveToHost` and missing or malformed
+// placements return false.
+bool IsLocalityDomainMemoryPlacement(const HloInstruction* hlo) {
+  if (!hlo->IsCustomCall(memory_annotations::kMoveToDeviceCustomCallTarget)) {
+    return false;
+  }
+  const std::optional<std::string> placement =
+      hlo->get_frontend_attribute(kXlaBufferPlacementAttr);
+  return placement.has_value() &&
+         se::gpu::ParseLocalityDomainMemoryKind(*placement).ok();
+}
+
 // Go up the chain of elementwise instructions or transposes or reshapes or
 // concats to check whether hit any parameter with AUTO layout.
 bool ChainEndsWithAutoLayout(const HloInstruction* instruction,
@@ -449,17 +465,19 @@ bool ChainEndsWithAutoLayout(const HloInstruction* instruction,
   // - Return false for ops with rigid layouts (e.g., custom_call, non-AUTO).
   // However, fully following this logic led to model regressions.
   // So, traversal is currently restricted to elementwise unary, concats,
-  // transposes, and reshapes for now.
+  // transposes, reshapes, and locality-domain MoveToDevice placements for now.
   while ((instruction->IsElementwise() && instruction->operand_count() == 1) ||
          instruction->opcode() == HloOpcode::kTranspose ||
-         instruction->opcode() == HloOpcode::kReshape) {
+         instruction->opcode() == HloOpcode::kReshape ||
+         (instruction->operand_count() == 1 &&
+          IsLocalityDomainMemoryPlacement(instruction))) {
     instruction = instruction->operand(0);
   }
   switch (instruction->opcode()) {
     case HloOpcode::kParameter: {
       ShapeLayout parameter_layout =
           computation_layout.parameter_layout(instruction->parameter_number());
-      return !parameter_layout.AnyLayoutIsSet();
+      return !parameter_layout.AnyMinorToMajorInLayoutIsSet();
     }
     case HloOpcode::kConcatenate:
       for (const HloInstruction* operand : instruction->operands()) {
@@ -517,7 +535,7 @@ bool IsEntryComputationParameterWithAutoLayout(
       entry_computation_layout.parameter_layout(param->parameter_number());
   const Shape& subshape =
       ShapeUtil::GetSubshape(param_layout.shape(), shape_index);
-  return !subshape.has_layout() || subshape.layout().minor_to_major().empty();
+  return !LayoutUtil::HasMinorToMajorSetInLayout(subshape);
 }
 
 bool IsEntryComputationResultWithAutoLayout(
@@ -530,7 +548,7 @@ bool IsEntryComputationResultWithAutoLayout(
   }
   const ShapeLayout& result_layout = entry_computation_layout.result_layout();
   const Shape& subshape = ShapeUtil::GetSubshape(result_layout.shape(), index);
-  return !subshape.has_layout() || subshape.layout().minor_to_major().empty();
+  return !LayoutUtil::HasMinorToMajorSetInLayout(subshape);
 }
 
 }  // namespace
@@ -880,6 +898,9 @@ absl::Status GpuLayoutAssignment::AddBackendConstraints(
       // derived from the larger one.
       auto assign_layouts = [](Shape* larger_shape, Shape* smaller_shape) {
         const int changed_dim = larger_shape->dimensions().size() - 1;
+        if (!LayoutUtil::HasMinorToMajorSetInLayout(*larger_shape)) {
+          LayoutUtil::SetToDefaultLayout(larger_shape);
+        }
         *larger_shape->mutable_layout() =
             LayoutUtil::MoveDimToMinor(larger_shape->layout(), changed_dim);
         *smaller_shape->mutable_layout() =
@@ -963,11 +984,12 @@ absl::Status GpuLayoutAssignment::AddBackendConstraints(
       // Make sure that host memory buffers use the default layout so that
       // the compiler does not insert transposes on host memory buffers.
       //
-      // However, if the host memory custom call is on an entry computation
-      // parameter or result that has AUTO layout (no minor-to-major layout
-      // specified), we do not constrain it.
-      bool skip_constraint = false;
-      if (instruction->parent()->IsEntryComputation()) {
+      // However, do not constrain locality-domain device memory placements
+      // (which remain in device HBM and support arbitrary layouts) or host
+      // memory custom calls on entry computation parameters/results with AUTO
+      // layout (no minor-to-major layout specified).
+      bool skip_constraint = IsLocalityDomainMemoryPlacement(instruction);
+      if (!skip_constraint && instruction->parent()->IsEntryComputation()) {
         const ComputationLayout& entry_layout =
             saved_entry_computation_layout();
         if (IsEntryComputationParameterWithAutoLayout(instruction->operand(0),
@@ -1030,7 +1052,7 @@ absl::Status GpuLayoutAssignment::SetDotOperandLayout(
   Shape shape = instruction->operand(operand)->shape();
 
   // First, try to use the existing layout, if present.
-  if (shape.has_layout() &&
+  if (LayoutUtil::HasMinorToMajorSetInLayout(shape) &&
       MatrixLayout::For(shape, batch_dims, contracting_dims,
                         non_contracting_dims)
           .ok()) {
@@ -1070,7 +1092,7 @@ absl::Status GpuLayoutAssignment::SetDotOperandLayoutToMinorContracting(
   Shape shape = instruction->operand(operand)->shape();
 
   // If contracting dims are already minor, and the layout is valid, keep it.
-  if (shape.has_layout() &&
+  if (LayoutUtil::HasMinorToMajorSetInLayout(shape) &&
       shape.layout().minor_to_major().size() >= contracting_dims.size() &&
       AreContractingDimsMinor(shape.layout(), contracting_dims) &&
       MatrixLayout::For(shape, batch_dims, noncontracting_dims,
@@ -1281,9 +1303,10 @@ GpuLayoutAssignment::ChooseOperandLayoutFromOutputLayout(
         LayoutUtil::MinorToMajor(output_layout));
     Shape operand_shape = operand->shape();
     Layout template_layout =
-        operand->shape().has_layout()
+        LayoutUtil::HasMinorToMajorSetInLayout(operand->shape())
             ? operand->shape().layout()
             : LayoutUtil::GetDefaultLayoutForShape(operand_shape);
+    *operand_shape.mutable_layout() = template_layout;
 
     auto operand_layout = TryChooseReshapeBitcastLayout(
         output_shape_with_layout, operand_shape, template_layout);
@@ -1322,9 +1345,10 @@ GpuLayoutAssignment::ChooseOutputLayoutFromOperandLayout(
         LayoutUtil::MinorToMajor(operand_layout));
     Shape output_shape = user->shape();
     Layout template_layout =
-        user->shape().has_layout()
+        LayoutUtil::HasMinorToMajorSetInLayout(user->shape())
             ? user->shape().layout()
             : LayoutUtil::GetDefaultLayoutForShape(output_shape);
+    *output_shape.mutable_layout() = template_layout;
 
     auto user_layout = TryChooseReshapeBitcastLayout(
         operand_shape_with_layout, output_shape, template_layout);
