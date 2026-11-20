@@ -62,9 +62,8 @@ void PopulateLowerToMlProgramAndHloPipeline(mlir::OpPassManager& pm) {
   pm.addPass(mlir::TF::CreateTFShapeInferencePass());
 
   llvm::StringRef tf2xla_fallback_device_type = "XLA_CPU_JIT";
-  pm.addPass(mlir::mhlo::createLegalizeTFPass(
-      /*legalize_chlo=*/true, tf2xla_fallback_device_type,
-      /*prefer_tf2xla=*/false));
+  pm.addPass(mlir::mhlo::createLegalizeTFPass(/*legalize_chlo=*/true,
+                                              tf2xla_fallback_device_type));
 
   pm.addPass(mlir::TF::CreateStripTfAttributesPass());
 
