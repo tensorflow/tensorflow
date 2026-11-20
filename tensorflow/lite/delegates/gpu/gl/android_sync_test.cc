@@ -20,6 +20,7 @@ limitations under the License.
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include "tensorflow/lite/delegates/gpu/gl/egl_environment.h"
+#include "tensorflow/lite/delegates/gpu/gl/portable_egl.h"
 
 namespace tflite::gpu::gl {
 
@@ -28,11 +29,38 @@ TEST(AsyncBufferTest, FenceTest) {
   // Check falseness first
   EXPECT_EQ(CreateFdGpu(), -1);
   EXPECT_FALSE(WaitFdGpu(1));  // False because EGL isn't set up
-  std::unique_ptr<EglEnvironment> env;
-  EXPECT_OK(EglEnvironment::NewEglEnvironment(&env));
-  int gpu_fd = CreateFdGpu();
-  EXPECT_GE(gpu_fd, 0);
-  EXPECT_TRUE(WaitFdGpu(gpu_fd));
+
+  {
+    std::unique_ptr<EglEnvironment> env;
+    ASSERT_OK(EglEnvironment::NewEglEnvironment(&env));
+    EXPECT_NE(eglGetCurrentContext(), EGL_NO_CONTEXT);
+    EXPECT_TRUE(env->gpu_info().IsApiOpenGl31OrAbove());
+    int gpu_fd = CreateFdGpu();
+    EXPECT_GE(gpu_fd, 0);
+    EXPECT_TRUE(WaitFdGpu(gpu_fd));
+  }
+
+  // Check that the EGL context is unbound and display is torn down after
+  // EglEnvironment has been destroyed.
+  EXPECT_EQ(eglGetCurrentContext(), EGL_NO_CONTEXT);
+  EXPECT_EQ(CreateFdGpu(), -1);
+  EXPECT_FALSE(WaitFdGpu(1));  // False because EGL isn't set up
+
+  // Verify that a subsequent EglEnvironment on the same thread initializes
+  // cleanly after the previous one terminated the display.
+  {
+    std::unique_ptr<EglEnvironment> env;
+    ASSERT_OK(EglEnvironment::NewEglEnvironment(&env));
+    EXPECT_NE(eglGetCurrentContext(), EGL_NO_CONTEXT);
+    EXPECT_TRUE(env->gpu_info().IsApiOpenGl31OrAbove());
+    int gpu_fd = CreateFdGpu();
+    EXPECT_GE(gpu_fd, 0);
+    EXPECT_TRUE(WaitFdGpu(gpu_fd));
+  }
+
+  EXPECT_EQ(eglGetCurrentContext(), EGL_NO_CONTEXT);
+  EXPECT_EQ(CreateFdGpu(), -1);
+  EXPECT_FALSE(WaitFdGpu(1));  // False because EGL isn't set up
 }
 
 }  // namespace tflite::gpu::gl
