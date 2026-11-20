@@ -205,6 +205,26 @@ class SerializeSparseTest(test.TestCase):
         sparse_ops.serialize_sparse, sparse_ops.deserialize_sparse,
         dtypes.variant)
 
+  @test_util.run_deprecated_v1
+  def testDeserializeNestedBatchFailsOutOfBoundsIndex(self):
+    with self.cached_session(use_gpu=False) as sess:
+      sp_input = self._SparseTensorPlaceholder()
+      input_val = self._SparseTensorValue_5x6(np.arange(6))
+      # Column 6 is out of bounds for the dense shape [5, 6].
+      input_val.indices[3] = [1, 6]
+      serialized = sparse_ops.serialize_sparse(sp_input)
+      serialized = array_ops_stack.stack([serialized, serialized])
+      serialized = array_ops_stack.stack([serialized, serialized])
+
+      # Deserializing a batch of rank 2 or more reshapes the combined sparse
+      # tensor, which checks its indices.
+      sp_deserialized = sparse_ops.deserialize_sparse(
+          serialized, dtype=dtypes.int32
+      )
+
+      with self.assertRaisesOpError(r"Input index row 3 is out of bounds"):
+        sess.run(sp_deserialized, {sp_input: input_val})
+
   def _testFeedSerializeDeserializeBatchHelper(self,
                                                serialize_fn,
                                                deserialize_fn,
