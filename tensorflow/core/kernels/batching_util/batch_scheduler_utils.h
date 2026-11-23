@@ -104,6 +104,14 @@ inline constexpr absl::string_view kLazyCancellationReasonRpcCancelled =
 
 void RecordLazyCancelledTaskMetrics(int64_t size, absl::string_view reason);
 
+inline constexpr absl::string_view kPriorityQueueEvictionReasonCriticality =
+    "higher_criticality";
+inline constexpr absl::string_view kPriorityQueueEvictionReasonLatencyPriority =
+    "higher_latency_priority";
+
+void RecordPriorityQueueEvictedTaskMetrics(int64_t size,
+                                           absl::string_view reason);
+
 }  // namespace internal
 }  // namespace serving
 }  // namespace tensorflow
