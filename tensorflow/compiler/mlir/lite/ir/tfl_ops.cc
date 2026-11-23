@@ -2385,9 +2385,61 @@ LogicalResult DequantizeOp::verify() {
                                        input_type.getShape());
 }
 
+// Checks that a per-axis quantized `type` has one scale and one zero point for
+// each element along the quantized dimension of the op's value. We compare
+// against the value since its shape is always static, and then make sure the
+// shape of `type` itself agrees with the value where it is known.
+template <typename QConstOpT>
+static LogicalResult VerifyPerAxisQuantParams(QConstOpT op, Type type) {
+  auto shaped_type = mlir::cast<ShapedType>(type);
+  auto per_axis_type = mlir::dyn_cast<quant::UniformQuantizedPerAxisType>(
+      shaped_type.getElementType());
+  if (!per_axis_type) return success();
+  ShapedType value_type = op.getValue().getShapedType();
+  const int64_t value_rank = value_type.hasRank() ? value_type.getRank() : 0;
+  const int64_t quantized_dimension = per_axis_type.getQuantizedDimension();
+  if (quantized_dimension < 0 || quantized_dimension >= value_rank) {
+    return op.emitOpError("expects the quantized dimension ")
+           << quantized_dimension << " to be in the range [0, " << value_rank
+           << ") of value " << value_type;
+  }
+  const int64_t num_scales =
+      static_cast<int64_t>(per_axis_type.getScales().size());
+  const int64_t num_zero_points =
+      static_cast<int64_t>(per_axis_type.getZeroPoints().size());
+  if (value_type.getDimSize(quantized_dimension) != num_scales ||
+      value_type.getDimSize(quantized_dimension) != num_zero_points) {
+    return op.emitOpError("expects ")
+           << value_type.getDimSize(quantized_dimension)
+           << " scales and zero points to match dimension "
+           << quantized_dimension << " of value, got " << num_scales
+           << " scales and " << num_zero_points << " zero points";
+  }
+  if (shaped_type.hasRank() &&
+      (quantized_dimension < 0 ||
+       quantized_dimension >= shaped_type.getRank() ||
+       (!shaped_type.isDynamicDim(quantized_dimension) &&
+        shaped_type.getDimSize(quantized_dimension) != num_scales))) {
+    return op.emitOpError("expects ")
+           << type << " to match value " << value_type
+           << " along the quantized dimension " << quantized_dimension;
+  }
+  return success();
+}
+
+LogicalResult SparseQConstOp::verify() {
+  if (failed(VerifyPerAxisQuantParams(*this, getQtype()))) return failure();
+  return VerifyPerAxisQuantParams(*this, getOutput().getType());
+}
+
 LogicalResult QConstOp::verify() {
+  if (failed(VerifyPerAxisQuantParams(*this, getQtype()))) return failure();
+  if (failed(VerifyPerAxisQuantParams(*this, getOutput().getType()))) {
+    return failure();
+  }
+
   auto output_type = mlir::dyn_cast<RankedTensorType>(getOutput().getType());
-  if (!output_type) return success();
+  if (!output_type || !output_type.hasRank()) return success();
   auto blockwise_type =
       mlir::dyn_cast<BlockwiseQuantType>(output_type.getElementType());
   if (!blockwise_type) return success();
