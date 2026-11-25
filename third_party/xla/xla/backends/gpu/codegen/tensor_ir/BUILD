@@ -107,18 +107,11 @@ cc_library(
     name = "fusion",
     srcs = ["fusion.cc"],
     hdrs = ["fusion.h"],
-    # The tensor_ir compiler and runtime libraries include cuda.h; builds
-    # without CUDA link :fusion_stub instead.
-    tags = [
-        "cuda-only",
-        "gpu",
-    ],
     visibility = [
         "//xla/backends/gpu/codegen:__subpackages__",
         "//xla/service/gpu:__subpackages__",
     ],
     deps = [
-        ":fusion_compiler",
         ":support",
         ":tensor_ir_kernel",
         "//xla:future",
@@ -147,7 +140,8 @@ cc_library(
     name = "fusion_compiler",
     srcs = ["fusion_compiler.cc"],
     hdrs = ["fusion_compiler.h"],
-    # The tensor_ir compiler and runtime libraries include cuda.h.
+    # The tensor_ir compiler and runtime libraries include cuda.h; builds
+    # without CUDA link :fusion_compiler_stub instead.
     tags = [
         "cuda-only",
         "gpu",
@@ -236,18 +230,21 @@ cc_library(
 )
 
 cc_library(
-    name = "fusion_stub",
-    srcs = ["fusion_stub.cc"],
-    hdrs = ["fusion.h"],
+    name = "fusion_compiler_stub",
+    srcs = ["fusion_compiler_stub.cc"],
+    hdrs = ["fusion_compiler.h"],
     visibility = [
         "//xla/backends/gpu/codegen:__subpackages__",
     ],
     deps = [
-        "//xla/backends/gpu/codegen:fusion_emitter",
-        "//xla/backends/gpu/runtime:thunk",
-        "//xla/backends/gpu/thunk_emitter:thunk_emitter_context",
+        ":tensor_ir_kernel",
+        "//xla/codegen/emitters:kernel_arguments",
         "//xla/hlo/ir:hlo",
+        "//xla/service/gpu:backend_configs_cc",
+        "//xla/stream_executor:device_description",
         "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
+        "@llvm-project//mlir:IR",
     ],
 )
 

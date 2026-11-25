@@ -38,30 +38,6 @@ namespace mlir::triton::xla {
 
 namespace {
 
-class RewriteNegFToSubtract : public OpRewritePattern<mlir::arith::NegFOp> {
- public:
-  using OpRewritePattern::OpRewritePattern;
-
-  LogicalResult matchAndRewrite(mlir::arith::NegFOp op,
-                                PatternRewriter& rewriter) const override {
-    mlir::Type element_type = getElementTypeOrSelf(op.getType());
-    auto type = mlir::dyn_cast<mlir::FloatType>(element_type);
-
-    if (!type) {
-      return rewriter.notifyMatchFailure(op, "expected float type");
-    }
-
-    const llvm::fltSemantics& semantics = type.getFloatSemantics();
-    mlir::Value zero_value =
-        mlir::createScalarOrSplatConstant(rewriter, op->getLoc(), op.getType(),
-                                          mlir::APFloat::getZero(semantics));
-
-    rewriter.replaceOpWithNewOp<mlir::arith::SubFOp>(op, zero_value,
-                                                     op.getOperand());
-    return success();
-  }
-};
-
 class RewriteIsFinite : public OpRewritePattern<mlir::math::IsFiniteOp> {
  public:
   using OpRewritePattern::OpRewritePattern;
@@ -95,7 +71,7 @@ struct UnsupportedElementwiseToTritonPass
   void runOnOperation() override {
     auto module = getOperation();
     mlir::RewritePatternSet patterns(&getContext());
-    patterns.add<RewriteNegFToSubtract, RewriteIsFinite>(&getContext());
+    patterns.add<RewriteIsFinite>(&getContext());
     if (failed(applyPatternsGreedily(module, std::move(patterns)))) {
       signalPassFailure();
     }
