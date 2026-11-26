@@ -2222,7 +2222,8 @@ class Subgraph {
     return kTfLiteOk;
   }
 
-  static TfLiteStatus CheckNumInputs(TfLiteContext* context, TfLiteNode* node,
+  static TfLiteStatus CheckNumInputs(TfLiteContext* context,
+                                     const TfLiteNode* node,
                                      int expected_num_inputs,
                                      BuiltinOperator op_type, int node_index) {
     if (node->inputs->size != expected_num_inputs) {
@@ -2235,8 +2236,9 @@ class Subgraph {
     return kTfLiteOk;
   }
 
-  static TfLiteStatus CheckNumInputs(TfLiteContext* context, TfLiteNode* node,
-                                     int min_num_inputs, int max_num_inputs,
+  static TfLiteStatus CheckNumInputs(TfLiteContext* context,
+                                     const TfLiteNode* node, int min_num_inputs,
+                                     int max_num_inputs,
                                      BuiltinOperator op_type, int node_index) {
     if (node->inputs->size < min_num_inputs ||
         node->inputs->size > max_num_inputs) {
@@ -2248,7 +2250,8 @@ class Subgraph {
     return kTfLiteOk;
   }
 
-  static TfLiteStatus CheckNumOutputs(TfLiteContext* context, TfLiteNode* node,
+  static TfLiteStatus CheckNumOutputs(TfLiteContext* context,
+                                      const TfLiteNode* node,
                                       int expected_num_outputs,
                                       BuiltinOperator op_type, int node_index) {
     if (node->outputs->size != expected_num_outputs) {
@@ -2261,7 +2264,8 @@ class Subgraph {
     return kTfLiteOk;
   }
 
-  static TfLiteStatus CheckNumOutputs(TfLiteContext* context, TfLiteNode* node,
+  static TfLiteStatus CheckNumOutputs(TfLiteContext* context,
+                                      const TfLiteNode* node,
                                       int min_num_outputs, int max_num_outputs,
                                       BuiltinOperator op_type, int node_index) {
     if (node->outputs->size < min_num_outputs ||
@@ -2275,7 +2279,7 @@ class Subgraph {
   }
 
   static TfLiteStatus CheckNumInputsAndOutputs(
-      TfLiteContext* context, TfLiteNode* node, int min_num_inputs,
+      TfLiteContext* context, const TfLiteNode* node, int min_num_inputs,
       int max_num_inputs, int expected_num_outputs, BuiltinOperator op_type,
       int node_index) {
     TF_LITE_ENSURE_STATUS(CheckNumInputs(context, node, min_num_inputs,
@@ -2286,7 +2290,7 @@ class Subgraph {
   }
 
   static TfLiteStatus CheckNumInputsAndOutputs(
-      TfLiteContext* context, TfLiteNode* node, int expected_num_inputs,
+      TfLiteContext* context, const TfLiteNode* node, int expected_num_inputs,
       int expected_num_outputs, BuiltinOperator op_type, int node_index) {
     TF_LITE_ENSURE_STATUS(CheckNumInputs(context, node, expected_num_inputs,
                                          op_type, node_index));
@@ -3515,6 +3519,9 @@ class Subgraph {
     if (!delegate.support_variable_ops()) {
       return kTfLiteError;
     }
+    TF_LITE_ENSURE_STATUS(
+        CheckNumInputsAndOutputs(logging_context, node, 2, 0,
+                                 BuiltinOperator_ASSIGN_VARIABLE, node_index));
 
     const int resource_tensor_id = node->inputs->data[0];
     const int input_tensor_id = node->inputs->data[1];
@@ -3620,6 +3627,9 @@ class Subgraph {
       TfLiteContext* logging_context, int node_index, TfLiteNode* node,
       const TfLiteTensor* tensors, const TfLiteBatchMatMulParams* params,
       const std::unordered_map<int, uint32_t>& input_output_tensors) {
+    TF_LITE_ENSURE_STATUS(CheckNumInputsAndOutputs(
+        logging_context, node, 2, 1, BuiltinOperator_BATCH_MATMUL, node_index));
+
     // Check the input tensor types.
     const TfLiteTensor& input_a = tensors[node->inputs->data[0]];
     TF_LITE_ENSURE_STATUS(CheckTensorFloatOrQUInt8Type(
@@ -5757,6 +5767,9 @@ class Subgraph {
     if (!delegate.support_variable_ops()) {
       return kTfLiteError;
     }
+    TF_LITE_ENSURE_STATUS(
+        CheckNumInputsAndOutputs(logging_context, node, 1, 1,
+                                 BuiltinOperator_READ_VARIABLE, node_index));
     const int resource_tensor_id = node->inputs->data[0];
     const int output_tensor_id = node->outputs->data[0];
     const TfLiteTensor& output_tensor = tensors[output_tensor_id];
@@ -5986,6 +5999,9 @@ class Subgraph {
       TfLiteContext* logging_context, int node_index, TfLiteNode* node,
       const TfLiteTensor* tensors,
       const std::unordered_map<int, uint32_t>& input_output_tensors) {
+    TF_LITE_ENSURE_STATUS(CheckNumInputsAndOutputs(
+        logging_context, node, 3, 1, BuiltinOperator_SLICE, node_index));
+
     const int input_tensor_index = node->inputs->data[0];
     const int begin_tensor_index = node->inputs->data[1];
     const int size_tensor_index = node->inputs->data[2];
@@ -6322,6 +6338,10 @@ class Subgraph {
       TfLiteContext* logging_context, int node_index, TfLiteNode* node,
       const TfLiteTensor* tensors, const TfLiteStridedSliceParams* params,
       const std::unordered_map<int, uint32_t>& input_output_tensors) {
+    TF_LITE_ENSURE_STATUS(
+        CheckNumInputsAndOutputs(logging_context, node, 4, 1,
+                                 BuiltinOperator_STRIDED_SLICE, node_index));
+
     // Only support strided slice with no ellipsis mask, no new axis mask, and
     // no shrink_axis-mask.
     if (params->ellipsis_mask != 0 || params->new_axis_mask != 0 ||
@@ -6483,6 +6503,10 @@ class Subgraph {
       const TfLiteTensor* tensors, const float* scale_param,
       const float* cap_param,
       const std::unordered_map<int, uint32_t>& input_output_tensors) {
+    TF_LITE_ENSURE_STATUS(CheckNumInputsAndOutputs(
+        logging_context, node, 3, 4, 1, BuiltinOperator_STABLEHLO_COMPOSITE,
+        node_index));
+
     const TfLiteTensor& query_proj = tensors[node->inputs->data[0]];
     TF_LITE_ENSURE_STATUS(CheckTensorFloat32Type(
         logging_context, query_proj, node->inputs->data[0], node_index));
@@ -7196,6 +7220,8 @@ class Subgraph {
     if (!delegate.support_variable_ops()) {
       return kTfLiteError;
     }
+    TF_LITE_ENSURE_STATUS(CheckNumOutputs(
+        logging_context, node, 1, BuiltinOperator_VAR_HANDLE, node_index));
     const TfLiteVarHandleParams* params =
         static_cast<const TfLiteVarHandleParams*>(node->builtin_data);
     ResourceInfo& resource_info =

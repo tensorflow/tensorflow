@@ -1394,6 +1394,23 @@ cc_library(
 )
 
 cc_test(
+    name = "node_arity_test",
+    srcs = ["node_arity_test.cc"],
+    linkopts = select({
+        "//tensorflow:emscripten": EMSCRIPTEN_LINKOPTS,
+        "//conditions:default": [],
+    }),
+    deps = [
+        ":test_main",
+        ":xnnpack_delegate",
+        "//tensorflow/lite:builtin_ops",
+        "//tensorflow/lite:framework",
+        "//tensorflow/lite/core/c:common",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+cc_test(
     name = "qsa_delegate_kernel_test",
     srcs = ["qsa_delegate_kernel_test.cc"],
     linkopts = select({
