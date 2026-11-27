@@ -417,25 +417,42 @@ absl::StatusOr<absl::Span<const uint8_t>> FindCubinForArch(
       cc.GetPtxAsTargetName(), absl::StrJoin(found_archs, ", ")));
 }
 
-absl::StatusOr<std::vector<CudaComputeCapability>> ParseFatbinPtxArchs(
-    absl::Span<const uint8_t> fatbin) {
-  std::vector<CudaComputeCapability> ptx_archs;
+namespace {
+
+template <typename KindPredicate>
+absl::StatusOr<std::vector<CudaComputeCapability>> ParseFatbinArchsByKind(
+    absl::Span<const uint8_t> fatbin, KindPredicate&& matches_kind) {
+  std::vector<CudaComputeCapability> archs;
   const bool valid = ForEachFatEntry(fatbin, [&](const ParsedFatEntry& entry) {
-    if (entry.header.kind != kFatbinKindPtx) {
+    if (!matches_kind(entry.header.kind)) {
       return;
     }
-    std::optional<CudaComputeCapability> ptx_cc =
+    std::optional<CudaComputeCapability> cc =
         ParseFatEntryComputeCapability(entry.header);
-    if (ptx_cc.has_value() &&
-        absl::c_find(ptx_archs, *ptx_cc) == ptx_archs.end()) {
-      ptx_archs.push_back(*ptx_cc);
+    if (cc.has_value() && absl::c_find(archs, *cc) == archs.end()) {
+      archs.push_back(*cc);
     }
   });
   if (!valid) {
     return absl::InvalidArgumentError(
         "Input is not a valid CUDA fatbinary container");
   }
-  return ptx_archs;
+  return archs;
+}
+
+}  // namespace
+
+absl::StatusOr<std::vector<CudaComputeCapability>> ParseFatbinPtxArchs(
+    absl::Span<const uint8_t> fatbin) {
+  return ParseFatbinArchsByKind(
+      fatbin, [](uint16_t kind) { return kind == kFatbinKindPtx; });
+}
+
+absl::StatusOr<std::vector<CudaComputeCapability>> ParseFatbinCubinArchs(
+    absl::Span<const uint8_t> fatbin) {
+  return ParseFatbinArchsByKind(fatbin, [](uint16_t kind) {
+    return kind == kFatbinKindElf || kind == kFatbinKindElfAlt;
+  });
 }
 
 namespace {
