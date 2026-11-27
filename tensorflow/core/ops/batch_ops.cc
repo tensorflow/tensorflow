@@ -122,6 +122,14 @@ REGISTER_OP("BatchFunction")
     // If greater than zero, a separate thread pool with this number of threads
     // is used for processing warmup requests.
     .Attr("num_warmup_batch_threads: int = 0")
+    // If true, the queue uses PriorityTaskQueue on this batch op's own
+    // scheduler (unless `enable_priority_aware_batch_scheduler` or
+    // `mixed_priority_policy == 'priority_merge'` selects the process-wide
+    // scheduler). Ignored when `enable_priority_aware_batch_scheduler` is false
+    // and `mixed_priority_policy == 'priority_isolation'` with
+    // `low_priority_max_batch_size > 0`, falling back to the legacy queue to
+    // preserve priority isolation.
+    .Attr("enable_priority_task_queue: bool = false")
     // TODO(apassos): Fix this shape inference function. It requires shape
     // inference of function calls.
     .SetShapeFn(shape_inference::UnknownShape)

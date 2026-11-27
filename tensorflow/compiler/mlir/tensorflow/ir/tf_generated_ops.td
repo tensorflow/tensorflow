@@ -1143,7 +1143,8 @@ to be batched.}]>:$captured_tensors,
     DefaultValuedOptionalAttr<BoolAttr, "false">:$enable_priority_aware_batch_scheduler_resplit,
     DefaultValuedOptionalAttr<I64ArrayAttr, "{}">:$per_criticality_batch_timeout_micros,
     DefaultValuedOptionalAttr<BoolAttr, "false">:$enable_batching_task_lazy_cancellation,
-    DefaultValuedOptionalAttr<I64Attr, "0">:$num_warmup_batch_threads
+    DefaultValuedOptionalAttr<I64Attr, "0">:$num_warmup_batch_threads,
+    DefaultValuedOptionalAttr<BoolAttr, "false">:$enable_priority_task_queue
   );
 
   let results = (outs

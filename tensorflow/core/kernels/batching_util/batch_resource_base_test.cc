@@ -322,7 +322,7 @@ TEST_P(BatchResourceBaseWithPriorityTest, BatchingWithMixedPriorityPolicy) {
           /*low_priority_allowed_batch_sizes=*/allowed_batch_sizes,
           /*mixed_priority_batching_policy=*/
           GetParam().mixed_priority_batching_policy,
-          /*enable_priority_aware_batch_scheduler=*/false,
+          /*enable_priority_task_queue=*/false,
           /*enable_priority_aware_batch_scheduler_resplit=*/false,
           /*enable_batching_task_lazy_cancellation=*/
           GetParam().enable_batching_task_lazy_cancellation,
@@ -408,7 +408,7 @@ TEST_F(BatchResourceBaseWithPriorityTest,
           /*low_priority_allowed_batch_sizes=*/allowed_batch_sizes,
           /*mixed_priority_batching_policy=*/
           MixedPriorityBatchingPolicy::kLowPriorityPaddingWithMaxBatchSize,
-          /*enable_priority_aware_batch_scheduler=*/true,
+          /*enable_priority_task_queue=*/true,
           /*enable_priority_aware_batch_scheduler_resplit=*/false,
           /*enable_batching_task_lazy_cancellation=*/false,
           /*per_criticality_batch_timeout_micros=*/{});
@@ -443,6 +443,113 @@ TEST_F(BatchResourceBaseWithPriorityTest,
   EXPECT_GT(
       priority_queue_max_depth_reader_->Read("my_model_name", "my_batch_node"),
       0);
+}
+
+TEST_F(BatchResourceBaseWithPriorityTest,
+       PriorityAwareSchedulerPadsSheddableOnlyBatchWithHighAllowedSizes) {
+  class BlockFirstBatchResource : public TestBatchResourceBase {
+   public:
+    BlockFirstBatchResource(std::shared_ptr<BatcherT> batcher,
+                            const BatcherT::QueueOptions& queue_options,
+                            std::vector<int32_t> allowed_batch_sizes,
+                            absl::Notification* first_batch_started,
+                            absl::Notification* unblock_first_batch)
+        : TestBatchResourceBase(true, std::move(batcher), queue_options,
+                                std::move(allowed_batch_sizes)),
+          first_batch_started_(first_batch_started),
+          unblock_first_batch_(unblock_first_batch) {}
+
+   protected:
+    void ProcessFuncBatchImpl(
+        const BatchResourceBase::BatchTask& last_task,
+        absl::Span<const Tensor> inputs, std::vector<Tensor>* combined_outputs,
+        std::function<void(const absl::Status&)> done) const override {
+      if (!first_batch_started_->HasBeenNotified()) {
+        first_batch_started_->Notify();
+        unblock_first_batch_->WaitForNotification();
+      }
+      TestBatchResourceBase::ProcessFuncBatchImpl(last_task, inputs,
+                                                  combined_outputs, done);
+    }
+
+   private:
+    absl::Notification* first_batch_started_;
+    absl::Notification* unblock_first_batch_;
+  };
+
+  SharedBatchScheduler<BatchResourceBase::BatchTask>::Options batcher_options;
+  batcher_options.num_batch_threads = 1;
+  std::shared_ptr<SharedBatchScheduler<BatchResourceBase::BatchTask>> batcher;
+  TF_ASSERT_OK(SharedBatchScheduler<BatchResourceBase::BatchTask>::Create(
+      batcher_options, &batcher));
+  // Allowed batch sizes for the high-priority queue include 16, whereas
+  // low_priority_allowed_batch_sizes only goes up to 8. PriorityTaskQueue forms
+  // a 4-task sheddable batch of total size 12 (each task has size 3), which
+  // must pad using allowed_batch_sizes ({4, 8, 16} -> 16), not
+  // low_priority_allowed_batch_sizes ({4, 8}).
+  std::vector<int32_t> high_allowed = {4, 8, 16};
+  std::vector<int32_t> low_allowed = {4, 8};
+  int64_t batch_timeout = absl::ToInt64Microseconds(absl::Milliseconds(10));
+  BatchResourceBase::BatcherT::QueueOptions queue_options =
+      TestBatchResourceBase::GetBatcherQueueOptions(
+          /*num_batch_threads=*/1, /*max_batch_size=*/16,
+          /*batch_timeout_micros=*/batch_timeout,
+          /*max_enqueued_batches=*/6, high_allowed,
+          /*enable_large_batch_splitting=*/true,
+          /*disable_padding=*/false, kPadUpPolicy,
+          /*low_priority_max_batch_size=*/8,
+          /*low_priority_batch_timeout_micros=*/batch_timeout,
+          /*low_priority_max_enqueued_batches=*/6,
+          /*low_priority_allowed_batch_sizes=*/low_allowed,
+          /*mixed_priority_batching_policy=*/
+          MixedPriorityBatchingPolicy::kLowPriorityPaddingWithMaxBatchSize,
+          /*enable_priority_task_queue=*/true,
+          /*enable_priority_aware_batch_scheduler_resplit=*/false,
+          /*enable_batching_task_lazy_cancellation=*/false,
+          /*per_criticality_batch_timeout_micros=*/{});
+  absl::Notification first_batch_started;
+  absl::Notification unblock_first_batch;
+  tsl::core::RefCountPtr<BatchResourceBase> batch_resource(
+      new BlockFirstBatchResource(batcher, queue_options, high_allowed,
+                                  &first_batch_started, &unblock_first_batch));
+
+  // Hold the single batch thread with a blocker task so all 4 sheddable tasks
+  // are enqueued together before the next batch is formed.
+  std::vector<std::unique_ptr<OpKernelContext>> contexts;
+  for (int i = 0; i < 5; ++i) {
+    contexts.push_back(std::make_unique<OpKernelContext>(&params_));
+  }
+  absl::BlockingCounter counter(5);
+  TF_ASSERT_OK(batch_resource->RegisterInput(
+      /*guid=*/0, contexts[0].get(),
+      /*batcher_queue_name=*/"sheddable_pad_queue",
+      []() { return std::make_unique<BatchResourceBase::BatchTask>(); },
+      [&counter]() { counter.DecrementCount(); },
+      /*forced_warmup_batch_size=*/0));
+  first_batch_started.WaitForNotification();
+
+  for (int i = 1; i < 5; ++i) {
+    auto create_batch_task_fn = []() {
+      tsl::criticality::ScopedCriticality scoped_criticality(
+          tsl::criticality::Criticality::kSheddable);
+      return std::make_unique<BatchResourceBase::BatchTask>();
+    };
+    TF_ASSERT_OK(batch_resource->RegisterInput(
+        /*guid=*/i, contexts[i].get(),
+        /*batcher_queue_name=*/"sheddable_pad_queue", create_batch_task_fn,
+        [&counter]() { counter.DecrementCount(); },
+        /*forced_warmup_batch_size=*/0));
+  }
+  unblock_first_batch.Notify();
+  counter.Wait();
+
+  EXPECT_EQ(processed_batch_size_v2_reader_->Delta("my_model_name",
+                                                   "my_batch_node", "16"),
+            1);
+  EXPECT_EQ(
+      padding_size_v2_reader_->Delta("my_model_name", "16", "my_batch_node")
+          .sum(),
+      4);
 }
 
 INSTANTIATE_TEST_SUITE_P(
@@ -571,7 +678,7 @@ TEST(GetBatcherQueueOptionsTest,
           /*low_priority_allowed_batch_sizes=*/allowed_batch_sizes,
           /*mixed_priority_batching_policy=*/
           MixedPriorityBatchingPolicy::kLowPriorityPaddingWithMaxBatchSize,
-          /*enable_priority_aware_batch_scheduler=*/true,
+          /*enable_priority_task_queue=*/true,
           /*enable_priority_aware_batch_scheduler_resplit=*/false,
           /*enable_batching_task_lazy_cancellation=*/true,
           /*per_criticality_batch_timeout_micros=*/{});
@@ -595,7 +702,7 @@ TEST(GetBatcherQueueOptionsTest,
           /*low_priority_allowed_batch_sizes=*/allowed_batch_sizes,
           /*mixed_priority_batching_policy=*/
           MixedPriorityBatchingPolicy::kLowPriorityPaddingWithMaxBatchSize,
-          /*enable_priority_aware_batch_scheduler=*/true,
+          /*enable_priority_task_queue=*/true,
           /*enable_priority_aware_batch_scheduler_resplit=*/false,
           /*enable_batching_task_lazy_cancellation=*/false,
           /*per_criticality_batch_timeout_micros=*/{});
@@ -614,7 +721,7 @@ TEST(GetBatcherQueueOptionsTest,
           /*low_priority_allowed_batch_sizes=*/allowed_batch_sizes,
           /*mixed_priority_batching_policy=*/
           MixedPriorityBatchingPolicy::kLowPriorityPaddingWithMaxBatchSize,
-          /*enable_priority_aware_batch_scheduler=*/false,
+          /*enable_priority_task_queue=*/false,
           /*enable_priority_aware_batch_scheduler_resplit=*/false,
           /*enable_batching_task_lazy_cancellation=*/false,
           /*per_criticality_batch_timeout_micros=*/{});
@@ -954,7 +1061,7 @@ TEST_F(SplitInputTaskTest, PriorityAwareSplitFailureFailsRequest) {
           /*low_priority_allowed_batch_sizes=*/{},
           /*mixed_priority_batching_policy=*/
           MixedPriorityBatchingPolicy::kLowPriorityPaddingWithMaxBatchSize,
-          /*enable_priority_aware_batch_scheduler=*/true,
+          /*enable_priority_task_queue=*/true,
           /*enable_priority_aware_batch_scheduler_resplit=*/false,
           /*enable_batching_task_lazy_cancellation=*/false,
           /*per_criticality_batch_timeout_micros=*/{});
@@ -1043,7 +1150,7 @@ TEST_F(SplitInputTaskTest, EagerSplitFailureReturnsErrorWithoutLeaking) {
           /*low_priority_allowed_batch_sizes=*/{},
           /*mixed_priority_batching_policy=*/
           MixedPriorityBatchingPolicy::kLowPriorityPaddingWithMaxBatchSize,
-          /*enable_priority_aware_batch_scheduler=*/false,
+          /*enable_priority_task_queue=*/false,
           /*enable_priority_aware_batch_scheduler_resplit=*/false,
           /*enable_batching_task_lazy_cancellation=*/false,
           /*per_criticality_batch_timeout_micros=*/{});
@@ -2450,6 +2557,114 @@ TEST(BatchTaskTest, FinishTaskRestoresContext) {
   EXPECT_TRUE(Context(ContextKind::kThread) == initial_context);
 }
 #endif  // defined(PLATFORM_GOOGLE)
+
+class GetBatcherOptionsTest : public ::testing::Test {
+ protected:
+  GetBatcherOptionsTest() {
+    options_.num_batch_threads = 4;
+    options_.num_warmup_batch_threads = 2;
+    options_.mixed_priority_batching_policy =
+        MixedPriorityBatchingPolicy::kLowPriorityPaddingWithMaxBatchSize;
+    options_.enable_priority_aware_batch_scheduler = true;
+  }
+
+  BatchResourceOptions options_{};
+};
+
+TEST_F(GetBatcherOptionsTest, PriorityAwareOpsUseGlobalScheduler) {
+  for (bool enable_priority_task_queue : {false, true}) {
+    options_.enable_priority_aware_batch_scheduler = true;
+    options_.enable_priority_task_queue = enable_priority_task_queue;
+    BatchResourceBase::BatcherT::Options batcher_options =
+        BatchResourceBase::GetBatcherOptions(options_);
+    EXPECT_TRUE(batcher_options.use_global_scheduler);
+    EXPECT_TRUE(batcher_options.rank_queues);
+    EXPECT_EQ(batcher_options.num_batch_threads, 4);
+    EXPECT_EQ(batcher_options.num_warmup_batch_threads, 2);
+  }
+}
+
+TEST_F(GetBatcherOptionsTest,
+       PriorityMergeUsesGlobalSchedulerRegardlessOfFlags) {
+  options_.mixed_priority_batching_policy =
+      MixedPriorityBatchingPolicy::kPriorityMerge;
+  for (bool enable_priority_aware : {false, true}) {
+    for (bool enable_priority_task_queue : {false, true}) {
+      options_.enable_priority_aware_batch_scheduler = enable_priority_aware;
+      options_.enable_priority_task_queue = enable_priority_task_queue;
+      BatchResourceBase::BatcherT::Options batcher_options =
+          BatchResourceBase::GetBatcherOptions(options_);
+      EXPECT_TRUE(batcher_options.use_global_scheduler);
+      EXPECT_TRUE(batcher_options.rank_queues);
+      EXPECT_EQ(batcher_options.num_batch_threads, 4);
+      EXPECT_EQ(batcher_options.num_warmup_batch_threads, 2);
+    }
+  }
+}
+
+TEST_F(GetBatcherOptionsTest, PriorityTaskQueueOnlyUsesPrivateScheduler) {
+  options_.enable_priority_aware_batch_scheduler = false;
+  options_.enable_priority_task_queue = true;
+  BatchResourceBase::BatcherT::Options batcher_options =
+      BatchResourceBase::GetBatcherOptions(options_);
+  EXPECT_FALSE(batcher_options.use_global_scheduler);
+  EXPECT_FALSE(batcher_options.rank_queues);
+  EXPECT_EQ(batcher_options.num_batch_threads, 4);
+  EXPECT_EQ(batcher_options.num_warmup_batch_threads, 2);
+}
+
+TEST_F(GetBatcherOptionsTest, OtherOpsUseOwnScheduler) {
+  options_.enable_priority_aware_batch_scheduler = false;
+  options_.enable_priority_task_queue = false;
+  BatchResourceBase::BatcherT::Options batcher_options =
+      BatchResourceBase::GetBatcherOptions(options_);
+  EXPECT_FALSE(batcher_options.use_global_scheduler);
+  EXPECT_FALSE(batcher_options.rank_queues);
+  EXPECT_EQ(batcher_options.num_batch_threads, 4);
+  EXPECT_EQ(batcher_options.num_warmup_batch_threads, 2);
+}
+
+TEST(ShouldEnablePriorityTaskQueueTest,
+     PriorityAwareAlwaysUsesPriorityTaskQueue) {
+  BatchResourceOptions options{};
+  options.enable_priority_aware_batch_scheduler = true;
+  options.mixed_priority_batching_policy =
+      MixedPriorityBatchingPolicy::kPriorityIsolation;
+  options.low_priority_max_batch_size = 8;
+  for (bool enable_priority_task_queue : {false, true}) {
+    options.enable_priority_task_queue = enable_priority_task_queue;
+    EXPECT_TRUE(BatchResourceBase::ShouldEnablePriorityTaskQueue(options));
+  }
+}
+
+TEST(ShouldEnablePriorityTaskQueueTest,
+     PriorityTaskQueueFallsBackToLegacyForPriorityIsolation) {
+  BatchResourceOptions options{};
+  options.enable_priority_aware_batch_scheduler = false;
+  options.enable_priority_task_queue = true;
+  options.mixed_priority_batching_policy =
+      MixedPriorityBatchingPolicy::kPriorityIsolation;
+
+  options.low_priority_max_batch_size = 8;
+  EXPECT_FALSE(BatchResourceBase::ShouldEnablePriorityTaskQueue(options));
+
+  // Without a low-priority queue, `priority_isolation` is a no-op.
+  options.low_priority_max_batch_size = 0;
+  EXPECT_TRUE(BatchResourceBase::ShouldEnablePriorityTaskQueue(options));
+
+  // Other policies with a low-priority queue use PriorityTaskQueue.
+  options.low_priority_max_batch_size = 8;
+  options.mixed_priority_batching_policy =
+      MixedPriorityBatchingPolicy::kLowPriorityPaddingWithMaxBatchSize;
+  EXPECT_TRUE(BatchResourceBase::ShouldEnablePriorityTaskQueue(options));
+}
+
+TEST(ShouldEnablePriorityTaskQueueTest, DisabledWhenNeitherFlagSet) {
+  BatchResourceOptions options{};
+  options.enable_priority_aware_batch_scheduler = false;
+  options.enable_priority_task_queue = false;
+  EXPECT_FALSE(BatchResourceBase::ShouldEnablePriorityTaskQueue(options));
+}
 
 class PreallocatedOutputBatchResource : public BatchResourceBase {
  public:

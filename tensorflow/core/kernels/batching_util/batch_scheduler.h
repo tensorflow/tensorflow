@@ -404,7 +404,7 @@ class Batch {
 
 // A snapshot of the per-criticality state of a priority-aware task queue.
 // Used by schedulers that maintain a criticality-ordered queue (i.e. when
-// `enable_priority_aware_batch_scheduler` is true) to export per-criticality
+// `enable_priority_task_queue` is true) to export per-criticality
 // queue utilization metrics.
 //
 // A criticality band that is absent from a map has no enqueued tasks;
@@ -476,7 +476,7 @@ class BatchScheduler {
 
   // Returns a snapshot of the per-criticality state of the scheduler's
   // priority-aware task queue, or nullopt if this scheduler does not maintain
-  // such a queue (e.g. `enable_priority_aware_batch_scheduler` is false).
+  // such a queue (e.g. `enable_priority_task_queue` is false).
   // Intended for monitoring/metrics export.
   virtual std::optional<PriorityQueueState> GetPriorityQueueState() const {
     return std::nullopt;

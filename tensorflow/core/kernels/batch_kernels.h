@@ -122,6 +122,7 @@ class BatchFunctionKernel : public AsyncOpKernel {
   bool enable_large_batch_splitting_ = false;
   bool has_attribute_enable_large_batch_splitting_ = false;
   bool enable_priority_aware_batch_scheduler_ = false;
+  bool enable_priority_task_queue_ = false;
   bool enable_priority_aware_batch_scheduler_resplit_ = false;
   std::vector<int64_t> per_criticality_batch_timeout_micros_ = {};
   // If true, the priority-aware batch scheduler will lazily filter out and

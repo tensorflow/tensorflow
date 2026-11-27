@@ -176,18 +176,7 @@ class BatchResource : public serving::BatchResourceBase {
                              const serving::BatchResourceOptions& options,
                              bool enable_large_batch_splitting,
                              std::unique_ptr<BatchResource>* resource) {
-    BatcherT::Options batcher_options;
-    batcher_options.num_batch_threads = options.num_batch_threads;
-    batcher_options.num_warmup_batch_threads = options.num_warmup_batch_threads;
-    if (options.mixed_priority_batching_policy ==
-        serving::MixedPriorityBatchingPolicy::kPriorityMerge) {
-      batcher_options.use_global_scheduler = true;
-      batcher_options.rank_queues = true;
-    }
-    if (options.enable_priority_aware_batch_scheduler) {
-      batcher_options.use_global_scheduler = true;
-      batcher_options.rank_queues = true;
-    }
+    BatcherT::Options batcher_options = GetBatcherOptions(options);
     LOG(INFO) << "Batcher options: "
               << "num_batch_threads=" << batcher_options.num_batch_threads
               << ", num_warmup_batch_threads="
@@ -210,7 +199,7 @@ class BatchResource : public serving::BatchResourceBase {
             options.low_priority_max_enqueued_batches,
             options.low_priority_allowed_batch_sizes,
             options.mixed_priority_batching_policy,
-            options.enable_priority_aware_batch_scheduler,
+            ShouldEnablePriorityTaskQueue(options),
             options.enable_priority_aware_batch_scheduler_resplit,
             options.enable_batching_task_lazy_cancellation,
             options.per_criticality_batch_timeout_micros),
@@ -324,6 +313,11 @@ BatchFunctionKernel::BatchFunctionKernel(OpKernelConstruction* c)
   if (c->HasAttr("enable_priority_aware_batch_scheduler")) {
     OP_REQUIRES_OK(c, c->GetAttr("enable_priority_aware_batch_scheduler",
                                  &enable_priority_aware_batch_scheduler_));
+  }
+
+  if (c->HasAttr("enable_priority_task_queue")) {
+    OP_REQUIRES_OK(c, c->GetAttr("enable_priority_task_queue",
+                                 &enable_priority_task_queue_));
   }
 
   if (c->HasAttr("enable_priority_aware_batch_scheduler_resplit")) {
@@ -480,6 +474,8 @@ void BatchFunctionKernel::ComputeAsync(OpKernelContext* c, DoneCallback done) {
           low_priority_allowed_batch_sizes_;
       batch_resource_options.enable_priority_aware_batch_scheduler =
           enable_priority_aware_batch_scheduler_;
+      batch_resource_options.enable_priority_task_queue =
+          enable_priority_task_queue_;
       batch_resource_options.enable_priority_aware_batch_scheduler_resplit =
           enable_priority_aware_batch_scheduler_resplit_;
       batch_resource_options.enable_batching_task_lazy_cancellation =

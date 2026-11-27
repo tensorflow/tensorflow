@@ -63,6 +63,7 @@ struct BatchResourceOptions {
   std::vector<int32_t> low_priority_allowed_batch_sizes;
   MixedPriorityBatchingPolicy mixed_priority_batching_policy;
   bool enable_priority_aware_batch_scheduler;
+  bool enable_priority_task_queue = false;
   bool enable_priority_aware_batch_scheduler_resplit;
   bool enable_batching_task_lazy_cancellation;
   int32_t num_warmup_batch_threads;
@@ -295,7 +296,7 @@ class BatchResourceBase : public ResourceBase {
       int32_t low_priority_max_enqueued_batches,
       const std::vector<int32>& low_priority_allowed_batch_sizes,
       MixedPriorityBatchingPolicy mixed_priority_batching_policy,
-      bool enable_priority_aware_batch_scheduler,
+      bool enable_priority_task_queue,
       bool enable_priority_aware_batch_scheduler_resplit,
       bool enable_batching_task_lazy_cancellation,
       const std::vector<int64_t>& per_criticality_batch_timeout_micros);
@@ -304,6 +305,25 @@ class BatchResourceBase : public ResourceBase {
       int32_t max_batch_size, int32_t batch_timeout_micros,
       int32_t max_enqueued_batches, bool enable_large_batch_splitting,
       const std::vector<int32>& allowed_batch_sizes, bool disable_padding);
+
+  // Returns whether a batch op with `options` should use `PriorityTaskQueue`.
+  // - If `enable_priority_aware_batch_scheduler` is true, always returns true.
+  // - Otherwise, if `enable_priority_task_queue` is true, returns false (with a
+  //   warning) when `mixed_priority_batching_policy` is `kPriorityIsolation`
+  //   with `low_priority_max_batch_size > 0` so the op stays on the legacy
+  //   queue and preserves priority isolation; otherwise returns true.
+  static bool ShouldEnablePriorityTaskQueue(
+      const BatchResourceOptions& options);
+
+  // Returns the `SharedBatchScheduler` options for a batch op with `options`:
+  // - Copies `num_batch_threads` and `num_warmup_batch_threads` from `options`.
+  // - If `mixed_priority_batching_policy` is `kPriorityMerge` or
+  //   `enable_priority_aware_batch_scheduler` is true, selects the
+  //   process-wide scheduler with queues ranked by priority.
+  // - Otherwise (including `enable_priority_task_queue` without
+  //   `enable_priority_aware_batch_scheduler`), configures a private scheduler.
+  static BatcherT::Options GetBatcherOptions(
+      const BatchResourceOptions& options);
 
   // Split 'input' of 'input_task_ptr' along 0th dimension, into a list of
   // 'output_tasks'.
