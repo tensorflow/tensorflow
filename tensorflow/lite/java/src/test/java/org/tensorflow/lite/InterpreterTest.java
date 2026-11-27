@@ -83,7 +83,7 @@ public final class InterpreterTest {
   }
 
   @Test
-  @SuppressWarnings("deprecation")
+  @SuppressWarnings("deprecation") // Still need to test using the deprecated options.
   public void testInterpreterWithOptions() throws Exception {
     try (Interpreter interpreter =
         new Interpreter(
@@ -110,6 +110,43 @@ public final class InterpreterTest {
       assertThat(interpreter.getOutputTensorCount()).isEqualTo(1);
       assertThat(interpreter.getOutputTensor(0).dataType()).isEqualTo(DataType.FLOAT32);
     }
+  }
+
+  @Test
+  @SuppressWarnings("deprecation") // Still need to test using the deprecated options.
+  public void testOptionsCopyConstructor() throws Exception {
+    Interpreter.Options original =
+        new Interpreter.Options()
+            .setNumThreads(4)
+            .setUseNNAPI(true)
+            .setUseXNNPACK(false)
+            .setCancellable(true)
+            .setRuntime(InterpreterApi.Options.TfLiteRuntime.PREFER_SYSTEM_OVER_APPLICATION)
+            .setAllowFp16PrecisionForFp32(true)
+            .setAllowBufferHandleOutput(true)
+            .setCompressQuantizationZeroPoints(true);
+
+    // Verify the copy constructor is public (accessible outside org.tensorflow.lite) and preserves
+    // both InterpreterApi.Options and InterpreterImpl.Options fields.
+    Interpreter.Options copy =
+        Interpreter.Options.class.getConstructor(Interpreter.Options.class).newInstance(original);
+    assertThat(copy.getNumThreads()).isEqualTo(4);
+    assertThat(copy.getUseNNAPI()).isTrue();
+    assertThat(copy.getUseXNNPACK()).isFalse();
+    assertThat(copy.isCancellable()).isTrue();
+    assertThat(copy.getRuntime())
+        .isEqualTo(InterpreterApi.Options.TfLiteRuntime.PREFER_SYSTEM_OVER_APPLICATION);
+    assertThat(copy.allowFp16PrecisionForFp32).isTrue();
+    assertThat(copy.allowBufferHandleOutput).isTrue();
+    assertThat(copy.getCompressQuantizationZeroPoints()).isTrue();
+
+    // Verify direct construction and independence from later mutations to the original.
+    Interpreter.Options directCopy = new Interpreter.Options(original);
+    original.setNumThreads(1).setCompressQuantizationZeroPoints(false);
+    assertThat(directCopy.getNumThreads()).isEqualTo(4);
+    assertThat(directCopy.allowFp16PrecisionForFp32).isTrue();
+    assertThat(directCopy.allowBufferHandleOutput).isTrue();
+    assertThat(directCopy.getCompressQuantizationZeroPoints()).isTrue();
   }
 
   @Test
