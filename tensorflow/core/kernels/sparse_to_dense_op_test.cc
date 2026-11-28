@@ -266,6 +266,72 @@ TEST_F(SparseToDenseTest, ZeroD_OneValue_TooManyIndices) {
               ::testing::HasSubstr("should have at most 1 row"));
 }
 
+// A valid 2-D request that stays on the packed-key fast path. Benign control
+// for the invalid cases below: the same registered kernel and the same
+// IndicesValidMatrix32BitFastPath must keep accepting valid coordinates.
+TEST_F(SparseToDenseTest, TwoD_PackedKeyFastPathControl) {
+  MakeOp(2, DT_INT64, DT_FLOAT);
+
+  // sparse_indices
+  AddInputFromArray<int64_t>(TensorShape({2, 2}), {0, 1, 2, 3});
+  // output_shape
+  AddInputFromArray<int64_t>(TensorShape({2}), {3, 4});
+  // sparse_values
+  AddInputFromArray<float>(TensorShape({2}), {11, 22});
+  // default_value
+  AddInputFromArray<float>(TensorShape({}), {-2});
+
+  TF_ASSERT_OK(RunOpKernel());
+
+  Tensor expected(allocator(), DT_FLOAT, {3, 4});
+  expected.flat<float>().setConstant(-2);
+  expected.tensor<float, 2>()(0, 1) = 11;
+  expected.tensor<float, 2>()(2, 3) = 22;
+  test::ExpectTensorEqual<float>(expected, *GetOutput(0));
+}
+
+// Coordinates whose low 32 bits are negative overflow the packed row/column
+// key in IndicesValidMatrix32BitFastPath before the fix.
+TEST_F(SparseToDenseTest, TwoD_PackedKeyOverflowRejected) {
+  MakeOp(2, DT_INT64, DT_FLOAT);
+
+  // sparse_indices
+  AddInputFromArray<int64_t>(TensorShape({1, 2}),
+                             {int64_t{INT32_MIN}, int64_t{-858993345}});
+  // output_shape
+  AddInputFromArray<int64_t>(TensorShape({2}), {10, 10});
+  // sparse_values
+  AddInputFromArray<float>(TensorShape({}), {7});
+  // default_value
+  AddInputFromArray<float>(TensorShape({}), {-2});
+
+  absl::Status status = RunOpKernel();
+  EXPECT_TRUE(absl::IsInvalidArgument(status)) << status;
+  EXPECT_THAT(status.message(), ::testing::HasSubstr("is out of bounds"));
+}
+
+// Extreme 3-D coordinates overflow the previous/next coordinate difference in
+// IndicesValidHelper<true> before the fix.
+TEST_F(SparseToDenseTest, ThreeD_ExtremeCoordinateDiffRejected) {
+  MakeOp(3, DT_INT64, DT_FLOAT);
+
+  // sparse_indices: the middle coordinate of the second row is INT64_MIN, so
+  // the difference against the first row overflows int64_t.
+  AddInputFromArray<int64_t>(
+      TensorShape({2, 3}),
+      {int64_t{0}, int64_t{1}, int64_t{0}, int64_t{0}, INT64_MIN, int64_t{0}});
+  // output_shape
+  AddInputFromArray<int64_t>(TensorShape({3}), {10, 10, 10});
+  // sparse_values
+  AddInputFromArray<float>(TensorShape({}), {7});
+  // default_value
+  AddInputFromArray<float>(TensorShape({}), {-2});
+
+  absl::Status status = RunOpKernel();
+  EXPECT_TRUE(absl::IsInvalidArgument(status)) << status;
+  EXPECT_THAT(status.message(), ::testing::HasSubstr("is out of bounds"));
+}
+
 }  // namespace
 
 static void BM_SparseToDense(::testing::benchmark::State& state) {

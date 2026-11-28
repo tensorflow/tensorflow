@@ -15,6 +15,9 @@ limitations under the License.
 
 #include "tensorflow/core/util/sparse/sparse_tensor.h"
 
+#include <cstdint>
+#include <limits>
+
 #include "tensorflow/core/lib/strings/strcat.h"
 
 namespace tensorflow {
@@ -24,13 +27,18 @@ namespace {
 
 int UnsafeGetDimsFromIx(const Tensor& ix) {
   DCHECK(TensorShapeUtils::IsMatrix(ix.shape()));
-  return ix.dim_size(1);
+  DCHECK_LE(ix.dim_size(1), std::numeric_limits<int>::max());
+  return static_cast<int>(ix.dim_size(1));
 }
 
 absl::Status GetDimsFromIx(const Tensor& ix, int* result) {
   if (!TensorShapeUtils::IsMatrix(ix.shape())) {
     return absl::InvalidArgumentError(absl::StrCat(
         "indices must be a matrix, but got: ", ix.shape().DebugString()));
+  }
+  if (ix.dim_size(1) > std::numeric_limits<int>::max()) {
+    return absl::InvalidArgumentError(
+        absl::StrCat("indices rank exceeds int max, got: ", ix.dim_size(1)));
   }
   *result = UnsafeGetDimsFromIx(ix);
   return absl::Status();
@@ -50,19 +58,19 @@ absl::Status GetDimsFromIx(const Tensor& ix, int* result) {
     return absl::InvalidArgumentError(absl::StrCat(
         "vals must be a vec, but got: ", vals.shape().DebugString()));
   }
+  int dims = 0;
+  TF_RETURN_IF_ERROR(GetDimsFromIx(ix, &dims));
   if (ix.shape().dim_size(0) != vals.shape().dim_size(0)) {
     return absl::InvalidArgumentError(absl::StrCat(
         "indices and values rows (indexing "
         "dimension) must match. (indices = ",
         ix.shape().dim_size(0), ", values = ", vals.shape().dim_size(0), ")"));
   }
-  int dims = 0;
-  TF_RETURN_IF_ERROR(GetDimsFromIx(ix, &dims));
-  if (order.size() != dims) {
+  if (order.size() != static_cast<size_t>(dims)) {
     return absl::InvalidArgumentError(
         "Order length must be SparseTensor rank.");
   }
-  if (shape.size() != dims) {
+  if (shape.size() != static_cast<size_t>(dims)) {
     return absl::InvalidArgumentError("Shape rank must be SparseTensor rank.");
   }
 
@@ -122,6 +130,7 @@ SparseTensor::SparseTensor(Tensor ix, Tensor vals, const VarDimArray shape,
 bool SparseTensor::IndicesValidVectorFastPath() const {
   DCHECK_EQ(shape_.size(), 1);
   DCHECK_EQ(order_[0], 0);
+  DCHECK_GE(shape_[0], 0);
 
   const int64_t max_index = shape_[0];
 
@@ -159,67 +168,49 @@ bool SparseTensor::IndicesValidMatrix32BitFastPath() const {
   DCHECK_EQ(shape_.size(), 2);
   DCHECK_EQ(order_[0], 0);
   DCHECK_EQ(order_[1], 1);
+  DCHECK_GE(shape_ptr[0], 0);
   DCHECK_LE(shape_ptr[0], std::numeric_limits<int32_t>::max());
+  DCHECK_GE(shape_ptr[1], 0);
   DCHECK_LE(shape_ptr[1], std::numeric_limits<int32_t>::max());
 
-  const int32_t max_rows = static_cast<int32_t>(shape_ptr[0]);
-  const int32_t max_cols = static_cast<int32_t>(shape_ptr[1]);
+  const int64_t max_rows = shape_ptr[0];
+  const int64_t max_cols = shape_ptr[1];
 
   // We maintain separate bools for each validation predicate to enable
   // vectorization across loop iterations.
-  bool row_zeros_valid = true;
   bool row_in_range_valid = true;
-  bool col_zeros_valid = true;
   bool col_in_range_valid = true;
   bool order_valid = true;
 
   int64_t prev_index = -1;
 
-  // Points to the beginning of the current row of the indices matrix.
-  // Each row has two int64 elements, but we use an int32 pointer to access
-  // the low and high 32 bits of each element separately. This means that our
-  // stride per row is 4 elements.
-  const int32_t* const index_base_ptr =
-      reinterpret_cast<const int32_t*>(ix_t.data());
-  const size_t kInt32ElementsPerRow = 4;
+  // Each row of the indices matrix stores two int64_t elements: (row, col).
+  const int64_t* const index_base_ptr = ix_t.data();
+  constexpr size_t kInt64ElementsPerRow = 2;
 
   for (std::size_t n = 0; n < ix_t.dimension(0); ++n) {
-    const int32_t* const index_ptr = index_base_ptr + n * kInt32ElementsPerRow;
+    const int64_t row = index_base_ptr[n * kInt64ElementsPerRow];
+    const int64_t col = index_base_ptr[n * kInt64ElementsPerRow + 1];
 
-    // Unpack the values on the current row of the indices matrix.
-#if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
-    const int32 row_zeros = index_ptr[0];
-    const int32 row_32 = index_ptr[1];
-    const int32 col_zeros = index_ptr[2];
-    const int32 col_32 = index_ptr[3];
-#else
-    const int32_t row_32 = index_ptr[0];
-    const int32_t row_zeros = index_ptr[1];
-    const int32_t col_32 = index_ptr[2];
-    const int32_t col_zeros = index_ptr[3];
-#endif
+    // Validate that row and column indices are within [0, max_rows) and
+    // [0, max_cols). Since max_rows, max_cols <= INT32_MAX, valid values fit
+    // in non-negative 31-bit integers with zero high 32 bits.
+    row_in_range_valid = row_in_range_valid & (row >= 0) & (row < max_rows);
+    col_in_range_valid = col_in_range_valid & (col >= 0) & (col < max_cols);
 
-    // Validate that the high 32 bits of the row and column indices are zero.
-    row_zeros_valid = row_zeros_valid & (row_zeros == 0);
-    col_zeros_valid = col_zeros_valid & (col_zeros == 0);
-
-    // Validate that the low 32 bits of the row and column indices are within
-    // range of the shape.
-    row_in_range_valid =
-        row_in_range_valid & (row_32 >= 0) & (row_32 < max_rows);
-    col_in_range_valid =
-        col_in_range_valid & (col_32 >= 0) & (col_32 < max_cols);
-
-    // Interpret the row and column as a concatenated 64-bit integer, and
-    // validate that the concatenated indices are in strictly increasing order.
-    const int64_t concatenated_index =
-        (static_cast<int64_t>(row_32) << 32) + col_32;
+    // Interpret valid (row, col) pairs as a concatenated non-negative 64-bit
+    // integer, and validate that the concatenated indices are in strictly
+    // increasing order. Masking to 31 bits keeps the packed value within
+    // [0, INT64_MAX] without signed overflow or sign-changing conversions on
+    // invalid inputs, while preserving the exact key for all valid indices.
+    const int64_t concatenated_index = static_cast<int64_t>(
+        ((static_cast<uint64_t>(row) & 0x7fffffffULL) << 32) |
+        (static_cast<uint64_t>(col) & 0x7fffffffULL));
     order_valid = order_valid & (concatenated_index > prev_index);
     prev_index = concatenated_index;
   }
 
-  return row_zeros_valid & row_in_range_valid & col_zeros_valid &
-         col_in_range_valid & order_valid;
+  return row_in_range_valid & col_in_range_valid & order_valid;
 }
 
 template <bool standard_order>
@@ -243,11 +234,12 @@ absl::Status SparseTensor::IndicesValidHelper() const {
         if (standard_order) {
           ordered_dim = di;
         } else {
-          ordered_dim = order_[di];
+          ordered_dim = static_cast<int>(order_[di]);
         }
-        int64_t diff = ix_t(n, ordered_dim) - ix_t(n - 1, ordered_dim);
-        if (diff > 0) different = true;
-        if (!different && diff < 0) increasing = false;
+        const int64_t curr = ix_t(n, ordered_dim);
+        const int64_t prev = ix_t(n - 1, ordered_dim);
+        if (curr > prev) different = true;
+        if (!different && curr < prev) increasing = false;
       }
     }
     if (TF_PREDICT_FALSE(!valid || !increasing || !different)) {
@@ -277,8 +269,12 @@ absl::Status SparseTensor::IndicesValidHelper() const {
 }
 
 absl::Status SparseTensor::IndicesValid() const {
-  if (shape_.size() == 1 && IndicesValidVectorFastPath()) {
-    return absl::OkStatus();
+  if (ix_.dtype() != DT_INT64 || !TensorShapeUtils::IsMatrix(ix_.shape()) ||
+      !ix_.IsInitialized() || !ix_.IsAligned() || dims_ < 0 ||
+      ix_.dim_size(1) != dims_ || shape_.size() != static_cast<size_t>(dims_) ||
+      order_.size() != static_cast<size_t>(dims_)) {
+    return absl::InvalidArgumentError(
+        "SparseTensor indices, shape, and order metadata are invalid.");
   }
 
   bool standard_order = true;
@@ -288,7 +284,26 @@ absl::Status SparseTensor::IndicesValid() const {
           "Order was not provided.  Provide an order at "
           "construction time or run ReorderInPlace");
     }
-    standard_order = standard_order && order_[i] == i;
+    standard_order = standard_order && order_[i] == static_cast<int64_t>(i);
+  }
+  if (!standard_order) {
+    absl::InlinedVector<bool, 8> seen_dim(dims_, false);
+    for (size_t i = 0; i < order_.size(); ++i) {
+      if (order_[i] >= dims_ || seen_dim[order_[i]]) {
+        return absl::InvalidArgumentError(
+            absl::StrCat("Order must be a permutation of [0, ", dims_,
+                         "), got: [", absl::StrJoin(order_, ","), "]"));
+      }
+      seen_dim[order_[i]] = true;
+    }
+  }
+
+  for (size_t i = 0; i < shape_.size(); ++i) {
+    if (shape_[i] < 0) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          "SparseTensor shape dimensions must be non-negative, got: [",
+          absl::StrJoin(shape_, ","), "]"));
+    }
   }
 
   if (standard_order) {

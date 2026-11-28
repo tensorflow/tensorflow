@@ -18,15 +18,15 @@ limitations under the License.
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "absl/container/inlined_vector.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
 #include "absl/strings/str_join.h"
-#include "unsupported/Eigen/CXX11/Tensor"  // from @eigen_archive
-#include "xla/tsl/protobuf/error_codes.pb.h"
 #include "tensorflow/core/framework/tensor.h"
 #include "tensorflow/core/framework/tensor_types.h"
 #include "tensorflow/core/framework/types.pb.h"
@@ -36,6 +36,8 @@ limitations under the License.
 #include "tensorflow/core/platform/statusor.h"
 #include "tensorflow/core/platform/test.h"
 #include "tensorflow/core/platform/test_benchmark.h"
+#include "unsupported/Eigen/CXX11/Tensor"  // from @eigen_archive
+#include "xla/tsl/protobuf/error_codes.pb.h"
 
 namespace tensorflow {
 namespace sparse {
@@ -752,6 +754,344 @@ TEST(SparseTensorTest, Dim0SparseTensorToDenseTensor) {
   st.ToDense<int32_t>(&dense);
 
   EXPECT_EQ(dense.scalar<int32_t>()(), 5);
+}
+
+TEST(SparseTensorTest, ValidMatrix32BitFastPathControl) {
+  Tensor ix(DT_INT64, TensorShape({2, 2}));
+  Tensor vals(DT_INT32, TensorShape({2}));
+  ix.matrix<int64_t>()(0, 0) = 0;
+  ix.matrix<int64_t>()(0, 1) = 1;
+  ix.matrix<int64_t>()(1, 0) = 2;
+  ix.matrix<int64_t>()(1, 1) = 3;
+  vals.vec<int32_t>()(0) = 11;
+  vals.vec<int32_t>()(1) = 22;
+
+  SparseTensor st;
+  TF_ASSERT_OK(
+      SparseTensor::Create(ix, vals, TensorShape({4, 5}), {0, 1}, &st));
+  TF_EXPECT_OK(st.IndicesValid());
+
+  Tensor dense(DT_INT32, TensorShape({4, 5}));
+  ASSERT_TRUE(st.ToDense<int32_t>(&dense));
+  EXPECT_EQ(dense.matrix<int32_t>()(0, 1), 11);
+  EXPECT_EQ(dense.matrix<int32_t>()(2, 3), 22);
+
+  const int64_t kMax32 = std::numeric_limits<int32_t>::max();
+  Tensor ix_max(DT_INT64, TensorShape({4, 2}));
+  Tensor vals_max(DT_INT32, TensorShape({4}));
+  ix_max.matrix<int64_t>()(0, 0) = 0;
+  ix_max.matrix<int64_t>()(0, 1) = 0;
+  ix_max.matrix<int64_t>()(1, 0) = 0;
+  ix_max.matrix<int64_t>()(1, 1) = kMax32 - 1;
+  ix_max.matrix<int64_t>()(2, 0) = kMax32 - 1;
+  ix_max.matrix<int64_t>()(2, 1) = 0;
+  ix_max.matrix<int64_t>()(3, 0) = kMax32 - 1;
+  ix_max.matrix<int64_t>()(3, 1) = kMax32 - 1;
+  for (int i = 0; i < 4; ++i) vals_max.vec<int32_t>()(i) = i + 1;
+
+  SparseTensor st_max;
+  TF_ASSERT_OK(SparseTensor::Create(ix_max, vals_max,
+                                    SparseTensor::VarDimArray{kMax32, kMax32},
+                                    {0, 1}, &st_max));
+  TF_EXPECT_OK(st_max.IndicesValid());
+
+  // 1-D vector fast-path benign control (including INT64_MAX boundary).
+  const int64_t kMax64 = std::numeric_limits<int64_t>::max();
+  Tensor ix1(DT_INT64, TensorShape({2, 1}));
+  Tensor vals1(DT_INT32, TensorShape({2}));
+  ix1.matrix<int64_t>()(0, 0) = 0;
+  ix1.matrix<int64_t>()(1, 0) = kMax64 - 1;
+  vals1.vec<int32_t>()(0) = 1;
+  vals1.vec<int32_t>()(1) = 2;
+  SparseTensor st1;
+  TF_ASSERT_OK(SparseTensor::Create(
+      ix1, vals1, SparseTensor::VarDimArray{kMax64}, {0}, &st1));
+  TF_EXPECT_OK(st1.IndicesValid());
+
+  // Empty 2-D matrix with zero dimensions and valid non-standard-order 2-D.
+  Tensor ix_empty(DT_INT64, TensorShape({0, 2}));
+  Tensor vals_empty(DT_INT32, TensorShape({0}));
+  SparseTensor st_empty;
+  TF_ASSERT_OK(SparseTensor::Create(ix_empty, vals_empty, TensorShape({0, 0}),
+                                    {0, 1}, &st_empty));
+  TF_EXPECT_OK(st_empty.IndicesValid());
+
+  Tensor ix_colmajor(DT_INT64, TensorShape({2, 2}));
+  Tensor vals_colmajor(DT_INT32, TensorShape({2}));
+  ix_colmajor.matrix<int64_t>()(0, 0) = 5;
+  ix_colmajor.matrix<int64_t>()(0, 1) = 0;
+  ix_colmajor.matrix<int64_t>()(1, 0) = 1;
+  ix_colmajor.matrix<int64_t>()(1, 1) = 2;
+  vals_colmajor.vec<int32_t>()(0) = 7;
+  vals_colmajor.vec<int32_t>()(1) = 8;
+  SparseTensor st_colmajor;
+  TF_ASSERT_OK(SparseTensor::Create(
+      ix_colmajor, vals_colmajor, TensorShape({10, 10}), {1, 0}, &st_colmajor));
+  TF_EXPECT_OK(st_colmajor.IndicesValid());
+}
+
+TEST(SparseTensorTest, InvalidMatrix32BitFastPathOverflowAndBoundsRejected) {
+  struct RowCol {
+    int64_t row;
+    int64_t col;
+  };
+  const int64_t kMin32 = std::numeric_limits<int32_t>::min();
+  const int64_t kMax32 = std::numeric_limits<int32_t>::max();
+  const RowCol cases[] = {
+      {kMin32, -858993345LL},
+      {kMin32, -1LL},
+      {kMin32, kMin32},
+      {-1LL, 0LL},
+      {0LL, -1LL},
+      {1LL << 31, 1LL << 31},
+      {0LL, 1LL << 31},
+      {1LL << 32, 0LL},
+      {0LL, 1LL << 32},
+      {kMax32, 0LL},
+      {0LL, kMax32},
+      {10LL, 0LL},
+      {0LL, 10LL},
+  };
+  for (const RowCol& rc : cases) {
+    Tensor ix(DT_INT64, TensorShape({1, 2}));
+    Tensor vals(DT_INT32, TensorShape({1}));
+    ix.matrix<int64_t>()(0, 0) = rc.row;
+    ix.matrix<int64_t>()(0, 1) = rc.col;
+    vals.vec<int32_t>()(0) = 1;
+
+    SparseTensor st;
+    TF_ASSERT_OK(
+        SparseTensor::Create(ix, vals, TensorShape({10, 10}), {0, 1}, &st));
+    absl::Status status = st.IndicesValid();
+    EXPECT_TRUE(absl::IsInvalidArgument(status));
+    EXPECT_NE(status.message().find("is out of bounds"), std::string::npos);
+  }
+
+  // Out-of-order and repeated entries in the 32-bit matrix fast path.
+  Tensor ix_ooo(DT_INT64, TensorShape({2, 2}));
+  Tensor vals_ooo(DT_INT32, TensorShape({2}));
+  ix_ooo.matrix<int64_t>()(0, 0) = 1;
+  ix_ooo.matrix<int64_t>()(0, 1) = 0;
+  ix_ooo.matrix<int64_t>()(1, 0) = 0;
+  ix_ooo.matrix<int64_t>()(1, 1) = 1;
+  vals_ooo.vec<int32_t>()(0) = 1;
+  vals_ooo.vec<int32_t>()(1) = 2;
+  SparseTensor st_ooo;
+  TF_ASSERT_OK(SparseTensor::Create(ix_ooo, vals_ooo, TensorShape({10, 10}),
+                                    {0, 1}, &st_ooo));
+  absl::Status status_ooo = st_ooo.IndicesValid();
+  EXPECT_TRUE(absl::IsInvalidArgument(status_ooo));
+  EXPECT_NE(status_ooo.message().find("is out of order"), std::string::npos);
+
+  Tensor ix_dup(DT_INT64, TensorShape({2, 2}));
+  Tensor vals_dup(DT_INT32, TensorShape({2}));
+  ix_dup.matrix<int64_t>()(0, 0) = 0;
+  ix_dup.matrix<int64_t>()(0, 1) = 1;
+  ix_dup.matrix<int64_t>()(1, 0) = 0;
+  ix_dup.matrix<int64_t>()(1, 1) = 1;
+  vals_dup.vec<int32_t>()(0) = 1;
+  vals_dup.vec<int32_t>()(1) = 2;
+  SparseTensor st_dup;
+  TF_ASSERT_OK(SparseTensor::Create(ix_dup, vals_dup, TensorShape({10, 10}),
+                                    {0, 1}, &st_dup));
+  absl::Status status_dup = st_dup.IndicesValid();
+  EXPECT_TRUE(absl::IsInvalidArgument(status_dup));
+  EXPECT_NE(status_dup.message().find("is repeated"), std::string::npos);
+}
+
+TEST(SparseTensorTest, InvalidIndicesHelperExtremeInt64DiffRejected) {
+  const int64_t kMin64 = std::numeric_limits<int64_t>::min();
+  const int64_t kMax64 = std::numeric_limits<int64_t>::max();
+
+  // 2-D fast-path fallthrough into IndicesValidHelper<true> (negative and
+  // positive subtraction overflow directions).
+  for (const std::pair<int64_t, int64_t>& pair :
+       std::vector<std::pair<int64_t, int64_t>>{{1, kMin64}, {-1, kMax64}}) {
+    Tensor ix(DT_INT64, TensorShape({2, 2}));
+    Tensor vals(DT_INT32, TensorShape({2}));
+    ix.matrix<int64_t>()(0, 0) = pair.first;
+    ix.matrix<int64_t>()(0, 1) = 0;
+    ix.matrix<int64_t>()(1, 0) = pair.second;
+    ix.matrix<int64_t>()(1, 1) = 0;
+    vals.vec<int32_t>()(0) = 1;
+    vals.vec<int32_t>()(1) = 2;
+
+    SparseTensor st;
+    TF_ASSERT_OK(
+        SparseTensor::Create(ix, vals, TensorShape({10, 10}), {0, 1}, &st));
+    absl::Status status = st.IndicesValid();
+    EXPECT_TRUE(absl::IsInvalidArgument(status));
+    EXPECT_NE(status.message().find("is out of bounds"), std::string::npos);
+  }
+
+  // 3-D IndicesValidHelper<true> in both overflow directions.
+  for (const std::pair<int64_t, int64_t>& pair :
+       std::vector<std::pair<int64_t, int64_t>>{{1, kMin64}, {-1, kMax64}}) {
+    Tensor ix3(DT_INT64, TensorShape({2, 3}));
+    Tensor vals3(DT_INT32, TensorShape({2}));
+    ix3.matrix<int64_t>()(0, 0) = 0;
+    ix3.matrix<int64_t>()(0, 1) = pair.first;
+    ix3.matrix<int64_t>()(0, 2) = 0;
+    ix3.matrix<int64_t>()(1, 0) = 0;
+    ix3.matrix<int64_t>()(1, 1) = pair.second;
+    ix3.matrix<int64_t>()(1, 2) = 0;
+    vals3.vec<int32_t>()(0) = 1;
+    vals3.vec<int32_t>()(1) = 2;
+
+    SparseTensor st3;
+    TF_ASSERT_OK(SparseTensor::Create(ix3, vals3, TensorShape({10, 10, 10}),
+                                      {0, 1, 2}, &st3));
+    absl::Status status3 = st3.IndicesValid();
+    EXPECT_TRUE(absl::IsInvalidArgument(status3));
+    EXPECT_NE(status3.message().find("is out of bounds"), std::string::npos);
+  }
+
+  // Non-standard-order IndicesValidHelper<false> in both overflow directions.
+  for (const std::pair<int64_t, int64_t>& pair :
+       std::vector<std::pair<int64_t, int64_t>>{{2, kMin64}, {-2, kMax64}}) {
+    Tensor ix_nonstd(DT_INT64, TensorShape({2, 2}));
+    Tensor vals_nonstd(DT_INT32, TensorShape({2}));
+    ix_nonstd.matrix<int64_t>()(0, 0) = 0;
+    ix_nonstd.matrix<int64_t>()(0, 1) = pair.first;
+    ix_nonstd.matrix<int64_t>()(1, 0) = 0;
+    ix_nonstd.matrix<int64_t>()(1, 1) = pair.second;
+    vals_nonstd.vec<int32_t>()(0) = 1;
+    vals_nonstd.vec<int32_t>()(1) = 2;
+
+    SparseTensor st_nonstd;
+    TF_ASSERT_OK(SparseTensor::Create(
+        ix_nonstd, vals_nonstd, TensorShape({10, 10}), {1, 0}, &st_nonstd));
+    absl::Status status_nonstd = st_nonstd.IndicesValid();
+    EXPECT_TRUE(absl::IsInvalidArgument(status_nonstd));
+    EXPECT_NE(status_nonstd.message().find("is out of bounds"),
+              std::string::npos);
+  }
+}
+
+TEST(SparseTensorTest, InvalidNegativeVarDimShapeRejected) {
+  const int64_t kTruncatingNegDim = -4294967286LL;  // low 32 bits == 10
+  for (const auto& neg_shape : std::vector<std::vector<int64_t>>{
+           {kTruncatingNegDim, 10}, {10, kTruncatingNegDim}}) {
+    // Non-empty 2-D matrix with a negative dimension truncating to +10.
+    Tensor ix(DT_INT64, TensorShape({1, 2}));
+    Tensor vals(DT_INT32, TensorShape({1}));
+    ix.matrix<int64_t>()(0, 0) = 0;
+    ix.matrix<int64_t>()(0, 1) = 0;
+    vals.vec<int32_t>()(0) = 1;
+
+    SparseTensor st;
+    TF_ASSERT_OK(SparseTensor::Create(
+        ix, vals, SparseTensor::VarDimArray(neg_shape), {0, 1}, &st));
+    absl::Status status = st.IndicesValid();
+    EXPECT_TRUE(absl::IsInvalidArgument(status));
+    EXPECT_NE(status.message().find("non-negative"), std::string::npos);
+
+    // Empty 2-D matrix with a negative dimension must also be rejected.
+    Tensor ix_empty(DT_INT64, TensorShape({0, 2}));
+    Tensor vals_empty(DT_INT32, TensorShape({0}));
+    SparseTensor st_empty;
+    TF_ASSERT_OK(SparseTensor::Create(ix_empty, vals_empty,
+                                      SparseTensor::VarDimArray(neg_shape),
+                                      {0, 1}, &st_empty));
+    absl::Status empty_status = st_empty.IndicesValid();
+    EXPECT_TRUE(absl::IsInvalidArgument(empty_status));
+    EXPECT_NE(empty_status.message().find("non-negative"), std::string::npos);
+  }
+
+  // Empty 1-D and 3-D tensors with negative VarDimArray shapes.
+  Tensor ix1(DT_INT64, TensorShape({0, 1}));
+  Tensor vals1(DT_INT32, TensorShape({0}));
+  SparseTensor st1;
+  TF_ASSERT_OK(SparseTensor::Create(ix1, vals1, SparseTensor::VarDimArray{-1LL},
+                                    {0}, &st1));
+  absl::Status status1 = st1.IndicesValid();
+  EXPECT_TRUE(absl::IsInvalidArgument(status1));
+  EXPECT_NE(status1.message().find("non-negative"), std::string::npos);
+
+  Tensor ix3(DT_INT64, TensorShape({0, 3}));
+  Tensor vals3(DT_INT32, TensorShape({0}));
+  SparseTensor st3;
+  TF_ASSERT_OK(SparseTensor::Create(
+      ix3, vals3, SparseTensor::VarDimArray{4, -1LL, 4}, {0, 1, 2}, &st3));
+  absl::Status status3 = st3.IndicesValid();
+  EXPECT_TRUE(absl::IsInvalidArgument(status3));
+  EXPECT_NE(status3.message().find("non-negative"), std::string::npos);
+}
+
+TEST(SparseTensorTest, InvalidOrderRejected) {
+  // 1-D tensor without provided order must return FailedPreconditionError, not
+  // bypass order validation via IndicesValidVectorFastPath.
+  Tensor ix1(DT_INT64, TensorShape({2, 1}));
+  Tensor vals1(DT_INT32, TensorShape({2}));
+  ix1.matrix<int64_t>()(0, 0) = 0;
+  ix1.matrix<int64_t>()(1, 0) = 1;
+  vals1.vec<int32_t>()(0) = 1;
+  vals1.vec<int32_t>()(1) = 2;
+
+  SparseTensor st1_unordered;
+  TF_ASSERT_OK(
+      SparseTensor::Create(ix1, vals1, TensorShape({10}), &st1_unordered));
+  absl::Status status1_unordered = st1_unordered.IndicesValid();
+  EXPECT_TRUE(absl::IsFailedPrecondition(status1_unordered));
+  EXPECT_NE(status1_unordered.message().find("Order was not provided"),
+            std::string::npos);
+
+  // 1-D tensor with out-of-range order dimension.
+  SparseTensor st1_oob;
+  TF_ASSERT_OK(
+      SparseTensor::Create(ix1, vals1, TensorShape({10}), {1}, &st1_oob));
+  absl::Status status1_oob = st1_oob.IndicesValid();
+  EXPECT_TRUE(absl::IsInvalidArgument(status1_oob));
+  EXPECT_NE(status1_oob.message().find("permutation"), std::string::npos);
+
+  // 2-D tensors with out-of-range, 32-bit-truncating, or duplicate order dims.
+  Tensor ix2(DT_INT64, TensorShape({2, 2}));
+  Tensor vals2(DT_INT32, TensorShape({2}));
+  ix2.matrix<int64_t>()(0, 0) = 0;
+  ix2.matrix<int64_t>()(0, 1) = 0;
+  ix2.matrix<int64_t>()(1, 0) = 0;
+  ix2.matrix<int64_t>()(1, 1) = 1;
+  vals2.vec<int32_t>()(0) = 1;
+  vals2.vec<int32_t>()(1) = 2;
+
+  for (const std::vector<int64_t>& bad_order :
+       std::vector<std::vector<int64_t>>{
+           {0, 2}, {2, 0}, {0, 1LL << 32}, {0, 0}, {1, 1}}) {
+    SparseTensor st2;
+    TF_ASSERT_OK(SparseTensor::Create(ix2, vals2, TensorShape({10, 10}),
+                                      bad_order, &st2));
+    absl::Status status2 = st2.IndicesValid();
+    EXPECT_TRUE(absl::IsInvalidArgument(status2));
+    EXPECT_NE(status2.message().find("permutation"), std::string::npos);
+  }
+}
+
+TEST(SparseTensorTest, DefaultConstructedAndMalformedCreateRejected) {
+  // Default-constructed SparseTensor has uninitialized/non-matrix ix_.
+  SparseTensor default_st;
+  absl::Status default_status = default_st.IndicesValid();
+  EXPECT_TRUE(absl::IsInvalidArgument(default_status));
+  EXPECT_NE(default_status.message().find("metadata are invalid"),
+            std::string::npos);
+
+  // 0-D scalar indices tensor must be rejected before reading dim_size(0).
+  Tensor scalar_ix(DT_INT64, TensorShape({}));
+  Tensor empty_vals(DT_INT32, TensorShape({0}));
+  SparseTensor out_st;
+  absl::Status scalar_status =
+      SparseTensor::Create(scalar_ix, empty_vals, TensorShape({}), {}, &out_st);
+  EXPECT_TRUE(absl::IsInvalidArgument(scalar_status));
+  EXPECT_NE(scalar_status.message().find("indices must be a matrix"),
+            std::string::npos);
+
+  // Zero-row indices matrix with rank exceeding int max (truncates to 0 in
+  // 32-bit int) must be rejected instead of succeeding as rank 0.
+  Tensor huge_rank_ix(DT_INT64, TensorShape({0, 1LL << 32}));
+  absl::Status huge_rank_status = SparseTensor::Create(
+      huge_rank_ix, empty_vals, TensorShape({}), {}, &out_st);
+  EXPECT_TRUE(absl::IsInvalidArgument(huge_rank_status));
+  EXPECT_NE(huge_rank_status.message().find("exceeds int max"),
+            std::string::npos);
 }
 
 static void BM_SparseReorderFloat(::testing::benchmark::State& state) {
