@@ -15,7 +15,6 @@ limitations under the License.
 #include "xla/pjrt/c/pjrt_c_api_cpu.h"
 
 #include <array>
-#include <cstddef>
 #include <cstdint>
 #include <cstring>
 
