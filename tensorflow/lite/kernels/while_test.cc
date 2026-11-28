@@ -21,6 +21,7 @@ limitations under the License.
 #include <gtest/gtest.h>
 #include "tensorflow/lite/core/interpreter.h"
 #include "tensorflow/lite/delegates/xnnpack/xnnpack_delegate.h"
+#include "tensorflow/lite/kernels/control_flow_common.h"
 #include "tensorflow/lite/kernels/internal/tensor_ctypes.h"
 #include "tensorflow/lite/kernels/subgraph_test_util.h"
 #include "tensorflow/lite/profiling/memory_info.h"
@@ -37,6 +38,45 @@ using subgraph_test_util::FillScalarStringTensor;
 namespace {
 
 class WhileTest : public ControlFlowOpTest {};
+
+TEST_F(WhileTest, RejectsOutOfRangeTensorIndices) {
+  int child_index = -1;
+  AddSubgraphs(1, &child_index);
+  Subgraph* src = interpreter_->subgraph(0);
+  Subgraph* dst = interpreter_->subgraph(child_index);
+  ASSERT_NE(src, nullptr);
+  ASSERT_NE(dst, nullptr);
+
+  int first_tensor = -1;
+  ASSERT_EQ(src->AddTensors(1, &first_tensor), kTfLiteOk);
+  ASSERT_EQ(dst->AddTensors(1, &first_tensor), kTfLiteOk);
+
+  EXPECT_EQ(ops::builtin::CopyTensorsShapeAndType(dst->context(), src,
+                                                  std::vector<int>{1}, dst,
+                                                  std::vector<int>{0}, false),
+            kTfLiteError);
+  EXPECT_EQ(ops::builtin::CopyTensorsShapeAndType(dst->context(), src,
+                                                  std::vector<int>{0}, dst,
+                                                  std::vector<int>{1}, false),
+            kTfLiteError);
+}
+
+TEST_F(WhileTest, RejectsOptionalNodeInput) {
+  interpreter_ = std::make_unique<Interpreter>();
+  AddSubgraphs(2);
+  builder_->BuildLessEqualCondSubgraph(interpreter_->subgraph(1), 10);
+  builder_->BuildAccumulateLoopBodySubgraph(interpreter_->subgraph(2));
+  builder_->BuildWhileSubgraph(&interpreter_->primary_subgraph());
+
+  // The condition subgraph reads its first input, so the WHILE node cannot
+  // leave that input out.
+  auto* node_and_registration =
+      interpreter_->primary_subgraph().node_and_registration(0);
+  ASSERT_NE(node_and_registration, nullptr);
+  node_and_registration->first.inputs->data[0] = kTfLiteOptionalTensor;
+
+  EXPECT_EQ(interpreter_->AllocateTensors(), kTfLiteError);
+}
 
 TEST_F(WhileTest, TestWithXNNPACK) {
   interpreter_ = std::make_unique<Interpreter>();

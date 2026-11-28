@@ -944,6 +944,7 @@ absl::Status CheckGpuDelegateCompatibility(const OpSignature& op_sig,
                                          /*required_outputs=*/1));
       return absl::OkStatus();
 
+    case kTfLiteBuiltinRelu0To1:
     case kTfLiteBuiltinReluN1To1:
       return absl::OkStatus();
 

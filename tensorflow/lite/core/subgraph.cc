@@ -927,6 +927,11 @@ void Subgraph::SetCancellationFunction(void* data,
 }
 
 TfLiteStatus Subgraph::EnsureTensorDataIsReadable(int tensor_index) {
+  // Callers such as Interpreter::Invoke pass indices that come from the model,
+  // for example kTfLiteOptionalTensor in the list of subgraph outputs.
+  TF_LITE_ENSURE(
+      &context_,
+      tensor_index >= 0 && static_cast<size_t>(tensor_index) < tensors_.size());
   TfLiteTensor* t = &tensors_[tensor_index];
   TF_LITE_ENSURE(&context_, t != nullptr);
   TfLiteStatus status = kTfLiteOk;

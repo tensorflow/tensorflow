@@ -3162,6 +3162,108 @@ TEST_P(SparseHybridFullyConnectedOpTest, RejectsWeightsWithZeroPoints) {
   EXPECT_EQ(m.AllocateTensors(), kTfLiteError);
 }
 
+TEST(SparseFullyConnectedOptimizedTest, RejectsBlockIndexOutsideInput) {
+  TensorData weight = {};
+  weight.type = TensorType_FLOAT32;
+  weight.shape = {2, 16};
+  weight.traversal_order = {0, 1, 2};
+  weight.format = {kTfLiteDimDense, kTfLiteDimSparseCSR};
+  weight.block_map = {1};
+  weight.block_size = {4};
+  SparseFullyConnectedOpModel<float> m(
+      ops::builtin::Register_FULLY_CONNECTED_GENERIC_OPT(), /*units=*/2,
+      /*batches=*/1, /*input=*/{TensorType_FLOAT32, {1, 16}}, weight,
+      /*weights_data=*/std::vector<float>(2 * 16, 1.0f));
+  m.SetBias({0, 0});
+  m.SetInput(std::vector<float>(16, 1.0f));
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+
+  TfLiteTensor* filter = m.weight_tensor();
+  ASSERT_NE(filter, nullptr);
+  ASSERT_NE(filter->sparsity, nullptr);
+  TfLiteIntArray* indices = filter->sparsity->dim_metadata[1].array_indices;
+  ASSERT_EQ(indices->size, 8);
+  const int original_index = indices->data[1];
+  // An index names a block of 4 input elements, so 16 input elements only
+  // allow the indices 0 to 3.
+  for (int invalid_index : {4, 12, -1}) {
+    SCOPED_TRACE(invalid_index);
+    indices->data[1] = invalid_index;
+    EXPECT_EQ(m.Invoke(), kTfLiteError);
+  }
+  indices->data[1] = original_index;
+  EXPECT_EQ(m.Invoke(), kTfLiteOk);
+}
+
+TEST(SparseFullyConnectedOptimizedTest, RejectsMalformedSegments) {
+  TensorData weight = {};
+  weight.type = TensorType_FLOAT32;
+  weight.shape = {2, 4};
+  weight.traversal_order = {0, 1};
+  weight.format = {kTfLiteDimDense, kTfLiteDimSparseCSR};
+  SparseFullyConnectedOpModel<float> m(
+      ops::builtin::Register_FULLY_CONNECTED_GENERIC_OPT(), /*units=*/2,
+      /*batches=*/1, /*input=*/{TensorType_FLOAT32, {1, 4}}, weight,
+      /*weights_data=*/{1, 2, 3, 4, 5, 6, 7, 8});
+  m.SetBias({1, 2});
+  m.SetInput({1, 2, 3, 4});
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+
+  TfLiteTensor* filter = m.weight_tensor();
+  ASSERT_NE(filter, nullptr);
+  ASSERT_NE(filter->sparsity, nullptr);
+  TfLiteIntArray* segments = filter->sparsity->dim_metadata[1].array_segments;
+  ASSERT_EQ(segments->size, 3);
+  ASSERT_THAT(std::vector<int>(segments->data, segments->data + 3),
+              ElementsAre(0, 4, 8));
+
+  // The segments must start at 0, never decrease and end at the number of
+  // indices.
+  const std::vector<std::vector<int>> malformed_segments = {
+      {0, 4, 3}, {1, 4, 8}, {0, 4, 7}};
+  for (const std::vector<int>& malformed : malformed_segments) {
+    SCOPED_TRACE(::testing::PrintToString(malformed));
+    std::copy(malformed.begin(), malformed.end(), segments->data);
+    EXPECT_EQ(m.Invoke(), kTfLiteError);
+  }
+  const std::vector<int> original_segments = {0, 4, 8};
+  std::copy(original_segments.begin(), original_segments.end(), segments->data);
+  EXPECT_EQ(m.Invoke(), kTfLiteOk);
+}
+
+TEST_P(SparseHybridFullyConnectedOpTest, RejectsMalformedSegments) {
+  TensorData weight = {};
+  weight.type = TensorType_FLOAT32;
+  weight.shape = {4, 16};
+  weight.traversal_order = {0, 1, 2};
+  weight.format = {kTfLiteDimDense, kTfLiteDimSparseCSR};
+  weight.block_map = {1};
+  weight.block_size = {16};
+  SparseFullyConnectedOpModel<float> m(
+      GetRegistration(),
+      /*units=*/4, /*batches=*/1,
+      /*input=*/{TensorType_FLOAT32, {1, 16}}, weight,
+      /*weights_data=*/std::vector<float>(4 * 16, 1.0f),
+      /*output=*/{TensorType_FLOAT32},
+      /*bias_tensor_optional=*/false, /*num_threads=*/1,
+      /*symmetric_quantize_weights=*/true,
+      /*asymmetric_quantize_inputs=*/GetParam().asymmetric_quantize_input,
+      /*allocate_and_delegate=*/false);
+
+  TfLiteTensor* filter = m.weight_tensor();
+  ASSERT_NE(filter, nullptr);
+  ASSERT_NE(filter->sparsity, nullptr);
+  TfLiteIntArray* segments = filter->sparsity->dim_metadata[1].array_segments;
+  ASSERT_EQ(segments->size, 5);
+  ASSERT_EQ(filter->sparsity->dim_metadata[1].array_indices->size, 4);
+
+  // The ledger holds one count for each row and one entry for each index.
+  // These segments would describe 8 indices where the model has 4.
+  const std::vector<int> malformed = {0, 4, 0, 4, 4};
+  std::copy(malformed.begin(), malformed.end(), segments->data);
+  EXPECT_EQ(m.AllocateTensors(), kTfLiteError);
+}
+
 // TODO(b/148391360): Add tests for unsupported sparsity format.
 // TEST_P(SparseFullyConnectedOpTest, TestUnsupportedSparsityFormat)
 
