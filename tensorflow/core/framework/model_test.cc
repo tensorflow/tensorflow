@@ -27,6 +27,8 @@ limitations under the License.
 
 #include <gtest/gtest.h>
 #include "absl/status/status.h"
+#include "absl/synchronization/notification.h"
+#include "absl/time/time.h"
 #include "tensorflow/core/framework/cancellation.h"
 #include "tensorflow/core/framework/model.pb.h"
 #include "tensorflow/core/framework/op_def.pb.h"
@@ -1465,6 +1467,35 @@ TEST(ModelTest, ModelCollectAndDestroyRaceCondition) {
   thread::ThreadPool threads(Env::Default(), "collect_and_destroy_race", 2);
   threads.Schedule([&]() { cell_reader.Read(model_id); });
   threads.Schedule([&]() { delete model; });
+}
+
+TEST(ModelTest, OptimizeLoopCancellationWakeup) {
+  model::Model model;
+  std::shared_ptr<Node> root = model::MakeUnknownNode({0, "unknown0", nullptr});
+  model.AddNode([&root](model::Node::Args args) { return root; }, root->name(),
+                nullptr, &root);
+  CancellationManager cancellation_manager;
+  RamBudgetManager ram_budget_manager(0);
+  absl::Notification started;
+  absl::Notification finished;
+
+  thread::ThreadPool threads(Env::Default(), "optimize_loop_cancellation", 1);
+  threads.Schedule([&]() {
+    started.Notify();
+    EXPECT_TRUE(model
+                    .OptimizeLoop(AutotuneAlgorithm::STAGE_BASED,
+                                  CpuBudgetFunc(40),
+                                  /*ram_budget_share=*/1.0,
+                                  /*fixed_ram_budget=*/1000,
+                                  ram_budget_manager, &cancellation_manager)
+                    .ok());
+    finished.Notify();
+  });
+
+  started.WaitForNotification();
+  Env::Default()->SleepForMicroseconds(10000);  // 10ms
+  cancellation_manager.StartCancel();
+  EXPECT_TRUE(finished.WaitForNotificationWithTimeout(absl::Seconds(5)));
 }
 
 class ModelTimingTest : public ::testing::Test {

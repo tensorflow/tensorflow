@@ -1093,6 +1093,21 @@ class IteratorTest(test_base.DatasetTestBase, parameterized.TestCase):
     for i in range(3, 6):
       self.assertEqual(next(it), expected[i])
 
+  @combinations.generate(test_base.eager_only_combinations())
+  def testIteratorDeletionAutotuneNoStall(self):
+    # Regression test for #130773: deleting an iterator must not stall in
+    # Model::OptimizeLoop cancellation.
+    ds = (
+        dataset_ops.Dataset.range(1000)
+        .map(lambda x: x * 2, num_parallel_calls=2)
+        .batch(4)
+        .prefetch(2)
+    )
+    for _ in range(5):
+      it = iter(ds)
+      _ = next(it)
+      del it
+
 
 if __name__ == "__main__":
   test.main()

@@ -2543,11 +2543,20 @@ absl::Status Model::OptimizeLoop(AutotuneAlgorithm algorithm,
                                  std::optional<int64_t> fixed_ram_budget,
                                  RamBudgetManager& ram_budget_manager,
                                  CancellationManager* cancellation_manager) {
+  // Set under `mu_` by the cancellation callback below. Checking only
+  // `IsCancelled()` loses the wakeup: the cancellation manager sets it after
+  // all callbacks have returned, so the thread woken by notify_all() can still
+  // see false and wait for the rest of the optimization period. The callback
+  // only runs before this function returns: we return after seeing
+  // `cancelled` (the callback has released `mu_` by then) or `IsCancelled()`
+  // (all callbacks have returned).
+  bool cancelled = false;
   std::function<void()> unused;
   TF_RETURN_IF_ERROR(RegisterCancellationCallback(
       cancellation_manager,
-      [this]() {
+      [this, &cancelled]() {
         mutex_lock l(mu_);
+        cancelled = true;
         optimize_cond_var_.notify_all();
       },
       /*deregister_fn=*/&unused));
@@ -2557,7 +2566,7 @@ absl::Status Model::OptimizeLoop(AutotuneAlgorithm algorithm,
   while (true) {
     {
       mutex_lock l(mu_);
-      while (!cancellation_manager->IsCancelled() &&
+      while (!cancelled && !cancellation_manager->IsCancelled() &&
              last_optimization_ms + optimization_period_ms_ > current_time_ms) {
         auto wait_ms =
             last_optimization_ms + optimization_period_ms_ - current_time_ms;
@@ -2565,7 +2574,7 @@ absl::Status Model::OptimizeLoop(AutotuneAlgorithm algorithm,
         optimize_cond_var_.wait_for(l, std::chrono::milliseconds(wait_ms));
         current_time_ms = EnvTime::NowMicros() / EnvTime::kMillisToMicros;
       }
-      if (cancellation_manager->IsCancelled()) {
+      if (cancelled || cancellation_manager->IsCancelled()) {
         return absl::OkStatus();
       }
     }
