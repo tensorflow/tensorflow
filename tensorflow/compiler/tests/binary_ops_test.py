@@ -900,7 +900,7 @@ class BinaryOpsTest(xla_test.XLATestCase):
             (8388611.0, 1.5, 5592407.0),
             (16777222.0, 3.0, 5592407.0),
             (1.0e38, 0.1, np.inf),
-            (-3.0e38, 2.5e38, -2.0),
+            (-3.3e38, 8.0e37, -5.0),
             (1.0, np.inf, 0.0),
             (-5.0, np.inf, -0.0),
             (1.0, 0.0, np.inf),
@@ -916,8 +916,8 @@ class BinaryOpsTest(xla_test.XLATestCase):
               div_tf = math_ops.floordiv(x_tf, y_tf)
             div_val = session.run(div_tf, {x_tf: x_np})
             self.assertAllEqual(div_val, np.array([expected_q], dtype=dtype))
-            if expected_q == 0.0 and np.signbit(expected_q):
-              self.assertTrue(np.signbit(div_val[0]))
+            if expected_q == 0.0:
+              self.assertEqual(np.signbit(div_val[0]), np.signbit(expected_q))
 
   def testLogicalOps(self):
     self._testBinary(

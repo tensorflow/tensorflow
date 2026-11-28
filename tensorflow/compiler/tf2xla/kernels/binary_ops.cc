@@ -118,6 +118,10 @@ static xla::XlaOp FloorModNoBroadcast(xla::XlaBuilder* b, DataType dtype,
                                       xla::XlaOp x, xla::XlaOp y) {
   auto zero = XlaHelpers::Zero(b, dtype);
   auto trunc_mod = xla::Rem(x, y);
+  if (DataTypeIsFloating(dtype)) {
+    trunc_mod = xla::Select(xla::Ge(xla::Abs(trunc_mod), xla::Abs(y)), zero,
+                            trunc_mod);
+  }
   auto trunc_mod_not_zero = xla::Ne(trunc_mod, zero);
   auto do_plus = xla::And(xla::Ne(xla::Lt(trunc_mod, zero), xla::Lt(y, zero)),
                           trunc_mod_not_zero);
