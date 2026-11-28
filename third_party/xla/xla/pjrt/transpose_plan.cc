@@ -1106,6 +1106,10 @@ bool Loop::operator==(const Loop& other) const {
 struct ChunkPlanBuilder {
   const Planner& plan;
   absl::Span<const Loop> chunk_loops;
+  // First `tile_level` that belongs to a hardware tile interior for each
+  // dimension: `1` normally, or `2` when `BuildChunkPlan` inserted a software
+  // cache-blocking split at `tile_level == 1`.
+  absl::Span<const int> min_hw_tile_level;
   int elements_per_byte;
   // Loop index in `chunk_loops` where tile padding is emitted (immediately
   // after the transfer of `chunk_loops[*pad_idx..]`), or `std::nullopt` when
@@ -1120,9 +1124,11 @@ struct ChunkPlanBuilder {
   // full-row `Fill1D` calls identically to whole-chunk padding.
   std::optional<size_t> pad_idx;
 
-  ChunkPlanBuilder(const Planner& plan, int chunk_id)
+  ChunkPlanBuilder(const Planner& plan, absl::Span<const Loop> loops,
+                   absl::Span<const int> min_hw_tile_level)
       : plan(plan),
-        chunk_loops(plan.chunk_loops[chunk_id]),
+        chunk_loops(loops),
+        min_hw_tile_level(min_hw_tile_level),
         elements_per_byte((plan.transformation == Transformation::kPackSubbyte)
                               ? (8 / plan.bits_per_element)
                               : 1) {
@@ -1367,7 +1373,8 @@ struct ChunkPlanBuilder {
     rem_pad[a_dim] = saved_avail;
 
     const int64_t used = num_full + (rem > 0 ? 1 : 0);
-    if (loop.tile_level > 0 && used < loop.full_extent) {
+    if (loop.tile_level >= min_hw_tile_level[a_dim] &&
+        used < loop.full_extent) {
       const int64_t pad_start = std::max(loop.start, used);
       const int64_t pad_end = std::min(loop.end, loop.full_extent);
       if (pad_start < pad_end) {
@@ -1431,8 +1438,115 @@ struct ChunkPlanBuilder {
 // Builds the execution `Plan` for `chunk_id`.
 Plan Planner::BuildChunkPlan(int chunk_id) const {
   DCHECK(!a_dims.empty());
-  ChunkPlanBuilder builder(*this, chunk_id);
+  // Split long top-level loops into 256 KiB blocks (half of a typical L2 cache)
+  // along their larger stride so `ChooseLoopOrder` can interleave them around
+  // another dimension.
+  //
+  // Example: `float[64, 224, 224, 3]` -> `[224, 224, 3, 64]` (coalesced to
+  // `[64, 150528]` -> `[150528, 64]`):
+  //   Before (walks 38 MiB of B per pass of dim 0):
+  //     Loop(count=4, da=9633792, db=64,
+  //       Loop(count=9408, da=64, db=4096,
+  //         Transpose2D(a_elems=16, b_elems=16)))
+  //   After (each inner pass stays within 256 KiB of B):
+  //     Loop(count=147, da=4096, db=262144,
+  //       Loop(count=4, da=9633792, db=64,
+  //         Loop(count=64, da=64, db=4096,
+  //           Transpose2D(a_elems=16, b_elems=16))))
+  //
+  // If `ChooseLoopOrder` leaves `outer` and `inner` adjacent, `Plan::MakeLoop`
+  // collapses them back into one loop automatically.
+  constexpr int64_t kSplitTargetBytes = 256 * 1024;
+  // Require each inner block to cover at least one 4 KiB page of output writes
+  // so we don't shatter sequential write streams (like `512^3 perm {2, 0, 1}`)
+  // into tiny 512 B bursts separated by multi-megabyte jumps.
+  constexpr int64_t kMinSplitBurstBytes = 4096;
+  const bool is_memcpy = inner_kernel_is_memcpy();
+  // `ChooseLoopOrder` places `tile_level == 0` before deeper levels of the same
+  // dimension, so we can split and rebase deeper levels in a single O(n) pass.
+  std::vector<Loop> loops;
+  loops.reserve(chunk_loops[chunk_id].size() * 2);
+  absl::InlinedVector<std::optional<int64_t>, 4> split_dim_size(a_dims.size());
+  absl::InlinedVector<int, 4> min_hw_tile_level(a_dims.size(), 1);
+  bool did_split = false;
+  for (const Loop& orig : chunk_loops[chunk_id]) {
+    if (orig.tile_level > 0) {
+      Loop l = orig;
+      if (split_dim_size[l.dim_in_a].has_value()) {
+        ++l.tile_level;
+        l.dim_size = *split_dim_size[l.dim_in_a];
+      }
+      loops.push_back(l);
+      continue;
+    }
+    // Only split top-level loops (leaving hardware tile interiors untouched),
+    // and never split the contiguous `Copy1D`/`PackSubbyte` leaf.
+    if (is_memcpy && orig.is_inner_dim_in_a) {
+      loops.push_back(orig);
+      continue;
+    }
+    const int64_t count = std::min(orig.end, orig.full_extent) - orig.start;
+    const int64_t step =
+        orig.inc * std::max(std::abs(orig.lda), std::abs(orig.ldb));
+    if (step <= 0 || orig.lda == 0 || orig.ldb == 0) {
+      loops.push_back(orig);
+      continue;
+    }
+    const int64_t factor = (kSplitTargetBytes / step) * orig.inc;
+    // Avoid tiny inner loops (especially on `memcpy` plans where each inner
+    // iteration is already a contiguous copy).
+    const int64_t min_factor = (is_memcpy ? 8 : 4) * orig.inc;
+    if (factor < min_factor || factor >= count ||
+        factor * std::abs(orig.ldb) < kMinSplitBurstBytes) {
+      loops.push_back(orig);
+      continue;
+    }
+    // Rebase `[orig.start, orig.end)` to `[0, count)` for this chunk and record
+    // the chunk's valid element count so deeper tile levels rebase to match.
+    const int64_t chunk_dim_size = std::min(
+        orig.dim_size - orig.start * orig.unit_size, count * orig.unit_size);
+    split_dim_size[orig.dim_in_a] = chunk_dim_size;
+    min_hw_tile_level[orig.dim_in_a] = 2;
+    Loop outer = orig;
+    outer.dim_size = chunk_dim_size;
+    outer.unit_size *= factor;
+    outer.full_extent = CeilOfRatio(count, factor);
+    outer.start = 0;
+    outer.end = outer.full_extent;
+    outer.lda *= factor;
+    outer.ldb *= factor;
+    outer.is_inner_dim_in_a = outer.is_inner_dim_in_b = false;
+    outer.inc = 1;
+    Loop inner = orig;
+    ++inner.tile_level;
+    inner.dim_size = chunk_dim_size;
+    inner.full_extent = factor;
+    inner.start = 0;
+    inner.end = factor;
+    loops.push_back(outer);
+    loops.push_back(inner);
+    did_split = true;
+  }
+
+  if (did_split || chunk_contiguity != ChunkContiguity::kNone) {
+    for (Loop& l : loops) {
+      l.contiguity = 0;
+    }
+    const int output_elements_per_byte =
+        (transformation == Transformation::kPackSubbyte)
+            ? (8 / bits_per_element)
+            : 1;
+    ChooseLoopOrder(loops, is_memcpy, ChunkContiguity::kNone,
+                    is_identity_permutation, output_elements_per_byte);
+  }
+
+  ChunkPlanBuilder builder(*this, loops, min_hw_tile_level);
   absl::InlinedVector<int64_t, 4> rem_elems(a_dims.begin(), a_dims.end());
+  for (const Loop& l : loops) {
+    if (l.is_partial()) {
+      rem_elems[l.dim_in_a] = l.dim_size;
+    }
+  }
   return builder.BuildTransfer(/*idx=*/0, /*a_elems=*/0, /*b_elems=*/0,
                                rem_elems);
 }
@@ -1842,20 +1956,6 @@ absl::Status Planner::Initialize() {
                               /*ldb=*/elem_size_in_bytes});
   }
   VLOG(5) << "After RemoveTrivialLoops: " << loops_to_string(loop_order);
-  // TODO(phawkins): Use the coalesced stride-1 extents for default 2D block
-  // sizing once loop cache blocking lands. Without blocking, picking larger 2D
-  // blocks on coalesced shapes (e.g. [64, 224, 224, 3] perm [1, 2, 3, 0])
-  // regresses Arm.
-  int64_t a_stride1_bound = 1;
-  int64_t b_stride1_bound = 1;
-  for (const Loop& l : loop_order) {
-    if (l.unit_size == 1 && l.lda == elem_size_in_bytes) {
-      a_stride1_bound = MaxValidTripCount(l);
-    }
-    if (l.unit_size == 1 && l.ldb == elem_size_in_bytes) {
-      b_stride1_bound = MaxValidTripCount(l);
-    }
-  }
   CoalesceLoops(loop_order);
   VLOG(5) << "After CoalesceLoops: " << loops_to_string(loop_order);
 
@@ -2012,20 +2112,18 @@ absl::Status Planner::Initialize() {
     }
 
     if (inner_kernel_kind == InnerKernelKind::kDefault) {
-      const int64_t a_bound = std::min(a_trip, a_stride1_bound);
-      const int64_t b_bound = std::min(b_trip, b_stride1_bound);
       int inner_bs = max_inner_block_elems;
-      while (inner_bs > 1 && inner_bs > std::min(a_bound, b_bound)) {
+      while (inner_bs > 1 && inner_bs > std::min(a_trip, b_trip)) {
         inner_bs /= 2;
       }
       inner_bs = std::max(inner_bs, 1);
       inner_block_elems = inner_bs;
       outer_block_elems_a = std::max<int64_t>(
           1, FloorOfRatio<int64_t>(
-                 std::min<int64_t>(max_outer_block_elems, a_bound), inner_bs));
+                 std::min<int64_t>(max_outer_block_elems, a_trip), inner_bs));
       outer_block_elems_b = std::max<int64_t>(
           1, FloorOfRatio<int64_t>(
-                 std::min<int64_t>(max_outer_block_elems, b_bound), inner_bs));
+                 std::min<int64_t>(max_outer_block_elems, b_trip), inner_bs));
       const int64_t default_a_align =
           (transformation == Transformation::kF64ToEf57) ? 2 : 1;
       const int64_t default_b_align =
@@ -2153,9 +2251,15 @@ void ChooseLoopOrder(std::vector<Loop>& loop_order, bool is_memcpy,
         //   reuse).
         // - Strides >= 128 bytes incur a full cache-line miss per iteration.
         constexpr double kCacheLineBytes = 128.0;
+        constexpr double kPageBytes = 4096.0;
+        constexpr double kPagePenalty = 0.25;
 
-        const double misses_a = std::min(1.0, a_bytes / kCacheLineBytes);
-        const double misses_b = std::min(1.0, b_bytes / kCacheLineBytes);
+        const double misses_a =
+            std::min(1.0, a_bytes / kCacheLineBytes) +
+            kPagePenalty * std::min(1.0, a_bytes / kPageBytes);
+        const double misses_b =
+            std::min(1.0, b_bytes / kCacheLineBytes) +
+            kPagePenalty * std::min(1.0, b_bytes / kPageBytes);
         const double base_cost = misses_a + misses_b * kOutputPenalty;
 
         // Break ties among loops with full cache-line misses using tile level

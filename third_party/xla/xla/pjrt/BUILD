@@ -1412,6 +1412,7 @@ xla_cc_test(
     deps = [
         ":transpose",
         ":transpose_kernels",
+        ":transpose_ops",
         ":transpose_plan",
         "//xla:array",
         "//xla:ef57",
