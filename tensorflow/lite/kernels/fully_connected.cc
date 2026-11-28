@@ -142,9 +142,25 @@ bool SupportedSparsityFormat(const TfLiteSparsity& sparsity) {
   }
   if (sparsity.dim_metadata[0].format == kTfLiteDimDense &&
       sparsity.dim_metadata[1].format == kTfLiteDimSparseCSR) {
-    return sparsity.dim_metadata[1].array_segments != nullptr &&
-           sparsity.dim_metadata[1].array_segments->size >= 1 &&
-           sparsity.dim_metadata[1].array_indices != nullptr;
+    const TfLiteIntArray* segments = sparsity.dim_metadata[1].array_segments;
+    const TfLiteIntArray* indices = sparsity.dim_metadata[1].array_indices;
+    if (segments == nullptr || segments->size < 1 || indices == nullptr) {
+      return false;
+    }
+    // The segments give each of the `dim_metadata[0].dense_size` rows its
+    // range in the indices array, so they must start at 0, end at the number
+    // of indices and never decrease.
+    if (segments->size - 1 != sparsity.dim_metadata[0].dense_size ||
+        segments->data[0] != 0 ||
+        segments->data[segments->size - 1] != indices->size) {
+      return false;
+    }
+    for (int i = 0; i + 1 < segments->size; ++i) {
+      if (segments->data[i] > segments->data[i + 1]) {
+        return false;
+      }
+    }
+    return true;
   }
 
   return false;
@@ -181,7 +197,7 @@ TfLiteStatus PopulateLedgerData(const TfLiteSparsity* sparsity,
     output_data_ptr++;
 
     for (int j = row_start; j < row_end; j++) {
-      if (array_indices->data[j] > UINT8_MAX) {
+      if (array_indices->data[j] < 0 || array_indices->data[j] > UINT8_MAX) {
         return kTfLiteError;
       }
       // Copy indices of non-zero blocks in row i.
@@ -843,6 +859,9 @@ TfLiteStatus PrepareImpl(TfLiteContext* context, TfLiteNode* node,
       auto status =
           CreateLedgerTensor(filter->sparsity, context, filter_ledger);
       if (status != kTfLiteOk) return status;
+      // The sparse kernel reads one ledger row for each unit.
+      TF_LITE_ENSURE_EQ(context, filter->sparsity->dim_metadata[0].dense_size,
+                        num_units);
     }
   }
 
@@ -2157,8 +2176,9 @@ TfLiteStatus EvalHybrid(TfLiteContext* context, TfLiteNode* node,
 
   TfLiteTensor* filter_ledger = &context->tensors[node->temporaries->data[5]];
   if (!data->ledger_initialized) {
-    PopulateLedgerData(filter->sparsity, context,
-                       GetTensorData<uint8_t>(filter_ledger));
+    TF_LITE_ENSURE_OK(
+        context, PopulateLedgerData(filter->sparsity, context,
+                                    GetTensorData<uint8_t>(filter_ledger)));
     data->ledger_initialized = true;
   }
 
@@ -2503,11 +2523,21 @@ bool VerifySparsity(const RuntimeShape& weights_shape,
   // Verify output size is enough.
   if (output_elements < max_output) return false;
 
+  // In the block sparse formats an index names a block of
+  // `dim_metadata[2].dense_size` consecutive input elements.
+  const int block_size =
+      sparsity->dim_metadata_size == kDimMetadataSizeBlockSparse
+          ? sparsity->dim_metadata[2].dense_size
+          : 1;
+  if (block_size < 1) return false;
+
   // Verify index from sparse in input is valid.
   for (int i = 0; i < sparsity->dim_metadata[1].array_indices->size; ++i) {
-    if (input_elements <=
-        max_batch_depth + sparsity->dim_metadata[1].array_indices->data[i])
+    const int64_t index = sparsity->dim_metadata[1].array_indices->data[i];
+    if (index < 0 ||
+        input_elements < max_batch_depth + (index + 1) * block_size) {
       return false;
+    }
   }
   return true;
 }

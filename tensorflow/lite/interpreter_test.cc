@@ -485,6 +485,25 @@ TEST(BasicInterpreter, NoOpInterpreter) {
   ASSERT_EQ(interpreter.Invoke(), kTfLiteOk);
 }
 
+TEST(BasicInterpreter, EnsureTensorDataIsReadableRejectsInvalidIndex) {
+  Interpreter interpreter;
+  ASSERT_EQ(interpreter.AddTensors(1), kTfLiteOk);
+  ASSERT_EQ(interpreter.SetInputs({0}), kTfLiteOk);
+  // kTfLiteOptionalTensor is accepted in the list of outputs but it does not
+  // name a tensor.
+  ASSERT_EQ(interpreter.SetOutputs({0, kTfLiteOptionalTensor}), kTfLiteOk);
+
+  ASSERT_EQ(interpreter.SetTensorParametersReadWrite(
+                0, kTfLiteFloat32, "", {3}, TfLiteQuantizationParams()),
+            kTfLiteOk);
+  ASSERT_EQ(interpreter.AllocateTensors(), kTfLiteOk);
+
+  EXPECT_EQ(interpreter.EnsureTensorDataIsReadable(kTfLiteOptionalTensor),
+            kTfLiteError);
+  EXPECT_EQ(interpreter.EnsureTensorDataIsReadable(1), kTfLiteError);
+  EXPECT_EQ(interpreter.Invoke(), kTfLiteError);
+}
+
 TEST(BasicInterpreter, RedundantAllocateTensors) {
   Interpreter interpreter;
   ASSERT_EQ(interpreter.AddTensors(1), kTfLiteOk);

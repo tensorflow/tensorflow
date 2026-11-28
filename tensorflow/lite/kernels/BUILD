@@ -2998,6 +2998,7 @@ cc_test(
     srcs = ["while_test.cc"],
     tags = ["tflite_not_portable_ios"],
     deps = [
+        ":control_flow_common",
         ":subgraph_test_util",
         ":test_main",
         "//tensorflow/lite:framework_stable",
