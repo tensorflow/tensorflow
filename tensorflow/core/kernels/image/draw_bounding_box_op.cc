@@ -14,6 +14,7 @@ limitations under the License.
 ==============================================================================*/
 // See ../ops/image_ops.cc for details.
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <vector>
 
@@ -53,6 +54,32 @@ std::vector<std::vector<float>> DefaultColorTable(int depth) {
     }
   }
   return color_table;
+}
+
+// Scales a non-NaN normalized box coordinate and clamps to [-1, dim] before
+// converting to int64_t so out-of-range float values cannot trigger undefined
+// behavior or wrap across sign boundaries.
+int64_t ScaleAndClampBoxCoord(float coord, int64_t dim) {
+  if (dim <= 0) {
+    return 0;
+  }
+  if (std::isinf(coord)) {
+    return coord < 0 ? int64_t{-1} : dim;
+  }
+  const int64_t max_index = dim - 1;
+  const float scaled = coord * static_cast<float>(max_index);
+  const double scaled_d = static_cast<double>(scaled);
+  if (!(scaled_d > -1.0)) {
+    return -1;
+  }
+  // Largest double strictly less than 2^63 (2^63 - 1024), so any value
+  // strictly below `upper` converts to int64_t without overflow.
+  constexpr double kMaxSafeInt64 = 9223372036854774784.0;
+  const double upper = std::min(static_cast<double>(dim), kMaxSafeInt64);
+  if (scaled_d >= upper) {
+    return dim;
+  }
+  return static_cast<int64_t>(scaled_d);
 }
 }  // namespace
 
@@ -133,20 +160,27 @@ class DrawBoundingBoxesOp : public OpKernel {
       const auto tboxes = boxes.tensor<float, 3>();
       for (int64_t bb = 0; bb < num_boxes; ++bb) {
         int64_t color_index = bb % color_table.size();
-        const int64_t min_box_row =
-            static_cast<float>(tboxes(b, bb, 0)) * (height - 1);
+        const float y_min = tboxes(b, bb, 0);
+        const float x_min = tboxes(b, bb, 1);
+        const float y_max = tboxes(b, bb, 2);
+        const float x_max = tboxes(b, bb, 3);
+        if (std::isnan(y_min) || std::isnan(x_min) || std::isnan(y_max) ||
+            std::isnan(x_max)) {
+          LOG(WARNING) << "Bounding box (" << y_min << "," << x_min << ","
+                       << y_max << "," << x_max
+                       << ") contains NaN and will not be drawn.";
+          continue;
+        }
+        const int64_t min_box_row = ScaleAndClampBoxCoord(y_min, height);
         const int64_t min_box_row_clamp =
             std::max<int64_t>(min_box_row, int64_t{0});
-        const int64_t max_box_row =
-            static_cast<float>(tboxes(b, bb, 2)) * (height - 1);
+        const int64_t max_box_row = ScaleAndClampBoxCoord(y_max, height);
         const int64_t max_box_row_clamp =
             std::min<int64_t>(max_box_row, height - 1);
-        const int64_t min_box_col =
-            static_cast<float>(tboxes(b, bb, 1)) * (width - 1);
+        const int64_t min_box_col = ScaleAndClampBoxCoord(x_min, width);
         const int64_t min_box_col_clamp =
             std::max<int64_t>(min_box_col, int64_t{0});
-        const int64_t max_box_col =
-            static_cast<float>(tboxes(b, bb, 3)) * (width - 1);
+        const int64_t max_box_col = ScaleAndClampBoxCoord(x_max, width);
         const int64_t max_box_col_clamp =
             std::min<int64_t>(max_box_col, width - 1);
 

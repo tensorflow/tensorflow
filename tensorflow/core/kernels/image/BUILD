@@ -605,3 +605,12 @@ filegroup(
     srcs = ["mirror_pad_op.h"],
     visibility = ["//visibility:public"],
 )
+
+tf_cc_test(
+    name = "draw_bounding_box_op_test",
+    size = "small",
+    srcs = ["draw_bounding_box_op_test.cc"],
+    deps = [
+        ":draw_bounding_box_op",
+    ] + IMAGE_TEST_DEPS,
+)
