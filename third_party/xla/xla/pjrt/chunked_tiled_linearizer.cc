@@ -18,6 +18,7 @@ limitations under the License.
 #include <memory>
 #include <optional>
 #include <utility>
+#include <vector>
 
 #include "absl/algorithm/container.h"
 #include "absl/base/no_destructor.h"
@@ -107,43 +108,31 @@ TiledLinearizer::CreateChunkedTransposePlan(
   // - On-device element bit widths that differ from the primitive storage width
   //   (`elem_bits != primitive_util::StorageBitWidth(...)`, e.g., `E(16)` or
   //   `E(32)` padding on 8/16-bit types, or sub-byte types with `E(0)`).
-  // - Packed D2H (`!is_h2d && packing_factor > 1`): 2-level packed D2H tiles
-  //   `{T0/pf, 128, pf}` currently tie on outer stride in
-  //   `TransposePlan::Create` and fall back to scalar `memcpy`.
-  //   TODO(b/575488723): Break outer-stride ties using in-tile stride in
-  //   `TransposePlan` for packed D2H.
   // - `> 32`-bit types (`elem_bits > 32`): TPU splits 64-bit elements into
   //   separate high/low 32-bit words across tiles.
   // - Non-byte-multiple widths or non-32-bit packed words.
   if (elem_bits < 8 || elem_bits > 32 || elem_bits % 8 != 0 ||
       elem_bits !=
           primitive_util::StorageBitWidth(device_shape.element_type()) ||
-      (!is_h2d && packing_factor > 1) || elem_bits * packing_factor != 32) {
-    return nullptr;
-  }
-  const int64_t second_minor_dim = minor_to_major[1];
-  if (dims[second_minor_dim] % packing_factor != 0) {
+      elem_bits * packing_factor != 32) {
     return nullptr;
   }
 
-  // TransposePlan models second-level packing (sub-tile (packing_factor, 1)) as
-  // an extra minor dimension of size `packing_factor` split off
-  // `second_minor_dim`, with 3D device tiling
-  // {tiles[0].dimension(0) / packing_factor, tiles[0].dimension(1),
-  //  packing_factor}.
   constexpr int64_t kMaxChunks = 1024;
   TransposePlan::Options options;
   options.elem_size_in_bytes = elem_bits / 8;
   options.num_threads = static_cast<int>(
       std::min(kMaxChunks,
                CeilOfRatio<int64_t>(total_device_bytes, target_chunk_bytes)));
-  absl::InlinedVector<int64_t, 5> plan_dims;
-  absl::InlinedVector<int64_t, 5> permutation;
-  absl::InlinedVector<int64_t, 5> input_strides;
-  absl::InlinedVector<int64_t, 3> device_tiling = {
-      tiles[0].dimension(0) / packing_factor, tiles[0].dimension(1)};
+  absl::InlinedVector<int64_t, 4> plan_dims;
+  absl::InlinedVector<int64_t, 4> permutation;
+  absl::InlinedVector<int64_t, 4> input_strides;
+  const int64_t top_tile[2] = {tiles[0].dimension(0), tiles[0].dimension(1)};
+  const int64_t sub_tile[2] = {packing_factor, 1};
+  std::vector<TransposePlan::Tiling> device_tilings = {
+      TransposePlan::Tiling{top_tile}};
   if (packing_factor > 1) {
-    device_tiling.push_back(packing_factor);
+    device_tilings.push_back(TransposePlan::Tiling{sub_tile});
   }
   auto has_unpacked_host_layout = [&](const Shape& s) {
     if (!s.has_layout()) {
@@ -173,21 +162,12 @@ TiledLinearizer::CreateChunkedTransposePlan(
     }
     plan_dims.assign(dims.begin(), dims.end());
     permutation.assign(minor_to_major.rbegin(), minor_to_major.rend());
-    if (packing_factor > 1) {
-      const int64_t stride = input_strides[second_minor_dim];
-      plan_dims[second_minor_dim] /= packing_factor;
-      input_strides[second_minor_dim] = stride * packing_factor;
-      permutation.push_back(plan_dims.size());
-      plan_dims.push_back(packing_factor);
-      input_strides.push_back(stride);
-    }
     options.input_striding = TransposePlan::Striding{input_strides};
-    options.output_tiling = {TransposePlan::Tiling{device_tiling}};
+    options.output_tiling = std::move(device_tilings);
     options.chunk_contiguity = TransposePlan::ChunkContiguity::kOutput;
     options.tile_padding = uint8_t{0};
   } else {
     DCHECK(!host_byte_strides.has_value());
-    DCHECK_EQ(packing_factor, 1);
     if (!has_unpacked_host_layout(host_shape)) {
       return nullptr;
     }
@@ -197,10 +177,16 @@ TiledLinearizer::CreateChunkedTransposePlan(
       plan_dims.push_back(dims[*it]);
     }
     absl::Span<int64_t const> host_m2m = host_shape.layout().minor_to_major();
+    // TODO(phawkins): Lift the same-minormost-dimension restriction once
+    // `TransposePlan` adds vectorized kernels for transposed and 3D-rotated
+    // packed layouts.
+    if (packing_factor > 1 && host_m2m[0] != minor_to_major[0]) {
+      return nullptr;
+    }
     for (auto it = host_m2m.rbegin(); it != host_m2m.rend(); ++it) {
       permutation.push_back(logical_to_phys[*it]);
     }
-    options.input_tiling = {TransposePlan::Tiling{device_tiling}};
+    options.input_tiling = std::move(device_tilings);
     options.chunk_contiguity = TransposePlan::ChunkContiguity::kInput;
   }
   options.dims = plan_dims;

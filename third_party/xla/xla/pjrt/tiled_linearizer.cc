@@ -484,6 +484,48 @@ absl::InlinedVector<int64_t, 2> GetResolvedTopLevelTiling(
   return tiling_vec;
 }
 
+// Returns true when `TransposePlan` can pack (or unpack) TPU 32-bit words as
+// part of the transpose itself, avoiding a second pass over the whole buffer
+// (`RepackToHardwareLayout` / `RepackToHostLayout`).
+//
+// Currently restricted to 8- and 16-bit packed types (`bf16`, `s8`, `u8`,
+// `pred`, etc.) whose minormost host dimension matches the device lane axis,
+// where `TransposePlan` uses its direct 2D interleave/deinterleave kernels.
+// TODO(phawkins): Lift the 8/16-bit and same-minormost-dimension restrictions
+// once `TransposePlan` adds vectorized kernels for sub-byte, transposed, and
+// 3D-rotated packed layouts.
+bool CanFuseSubtilePacking(const Shape& device_shape,
+                           absl::Span<const int64_t> top_level_tiling,
+                           int64_t byte_width, int bits_per_pack,
+                           TransposePlan::Transformation transformation,
+                           bool same_minormost_dim) {
+  const auto tiles = device_shape.layout().tiles();
+  const int packing_factor = 32 / bits_per_pack;
+  const bool has_subtile_packing =
+      packing_factor > 1 &&
+      (tiles.size() > 1 ||
+       (!tiles.empty() && tiles[0].dimensions().size() > 1));
+  if (!has_subtile_packing || !same_minormost_dim ||
+      transformation != TransposePlan::Transformation::kNone) {
+    return false;
+  }
+  if (top_level_tiling.size() != 2 || top_level_tiling[0] <= 0 ||
+      top_level_tiling[1] != 128 || top_level_tiling[0] % packing_factor != 0) {
+    return false;
+  }
+  if (tiles.size() > 2) {
+    return false;
+  }
+  if (tiles.size() == 2) {
+    const auto subtile = tiles[1].dimensions();
+    if (subtile.size() != 2 || subtile[0] != packing_factor ||
+        subtile[1] != 1) {
+      return false;
+    }
+  }
+  return bits_per_pack == byte_width * 8 && byte_width * packing_factor == 4;
+}
+
 }  // namespace
 
 /* static */ absl::Status TiledLinearizer::LinearizeUsingTransposeInto(
@@ -592,14 +634,24 @@ absl::InlinedVector<int64_t, 2> GetResolvedTopLevelTiling(
       packing_factor > 1 &&
       (tiles.size() > 1 ||
        (!tiles.empty() && tiles[0].dimensions().size() > 1));
+  const bool same_minormost_dim =
+      !permutation.empty() &&
+      input_strides[permutation.back()] == transpose_byte_width;
+  const bool fuse_subtile_packing = CanFuseSubtilePacking(
+      device_shape, output_tiling_vec, transpose_byte_width, bits_per_pack,
+      transformation, same_minormost_dim);
   const uint8_t pad_byte = set_padding_to_nan ? kPadByte : uint8_t{0};
+  const int64_t subtile_dims[2] = {packing_factor, 1};
 
   TransposePlan::Options options;
   options.elem_size_in_bytes = transpose_byte_width;
   options.dims = dims;
   options.permutation = permutation;
   options.input_striding = TransposePlan::Striding{input_strides};
-  if (!output_tiling_vec.empty()) {
+  if (fuse_subtile_packing) {
+    options.output_tiling = {TransposePlan::Tiling{output_tiling_vec},
+                             TransposePlan::Tiling{subtile_dims}};
+  } else if (!output_tiling_vec.empty()) {
     options.output_tiling = {TransposePlan::Tiling{output_tiling_vec}};
   }
   options.transformation = transformation;
@@ -660,15 +712,15 @@ absl::InlinedVector<int64_t, 2> GetResolvedTopLevelTiling(
   } else {
     parallelism_options.run_plan(*plan, data, dst.data());
   }
-  // TODO(phawkins): it would be preferable to sink the repacking into the
-  // transpose computation to improve cache locality.
+  // TODO(phawkins): Sink the remaining fallback repacking (for layouts not yet
+  // handled directly by `TransposePlan`) into the transpose computation.
 
   // TODO(b/188059010, b/194422623): Ideally we want to check LaneCount ==
   // kTcLaneCount here, but chip variants without TC have zero LaneCount, and
   // it's not clear what that means.
   // TODO (b/274171729): For SparseCore currently the data is being packed
   // linearly.
-  if (has_subtile_packing) {
+  if (has_subtile_packing && !fuse_subtile_packing) {
     const auto lane_tile_dims =
         (tiles.size() > 1 ? tiles[tiles.size() - 2] : tiles[0]).dimensions();
     TF_RET_CHECK(!lane_tile_dims.empty());
@@ -930,12 +982,28 @@ absl::Status DelinearizeUsingTranspose(
   }
 
   int byte_width = primitive_util::ByteWidth(literal_shape.element_type());
+  const auto tiles = device_shape.layout().tiles();
+  const int bits_per_pack = 32 / packing_factor;
+  const bool has_subtile_packing =
+      packing_factor > 1 &&
+      (tiles.size() > 1 ||
+       (!tiles.empty() && tiles[0].dimensions().size() > 1));
+  const bool same_minormost_dim =
+      !permutation.empty() &&
+      permutation.back() == static_cast<int64_t>(input_dims.size()) - 1;
+  const bool fuse_subtile_packing = CanFuseSubtilePacking(
+      device_shape, input_tiling_vec, byte_width, bits_per_pack,
+      TransposePlan::Transformation::kNone, same_minormost_dim);
+  const int64_t subtile_dims[2] = {packing_factor, 1};
 
   TransposePlan::Options options;
   options.elem_size_in_bytes = byte_width;
   options.dims = input_dims;
   options.permutation = permutation;
-  if (!input_tiling_vec.empty()) {
+  if (fuse_subtile_packing) {
+    options.input_tiling = {TransposePlan::Tiling{input_tiling_vec},
+                            TransposePlan::Tiling{subtile_dims}};
+  } else if (!input_tiling_vec.empty()) {
     options.input_tiling = {TransposePlan::Tiling{input_tiling_vec}};
   }
   options.transformation = TransposePlan::Transformation::kNone;
@@ -946,16 +1014,10 @@ absl::Status DelinearizeUsingTranspose(
     ABSL_ASSIGN_OR_RETURN(plan, linearizer_cache->cache.GetOrCreate(options));
   }
 
-  // TODO(phawkins): sink unpacking code into transpose plan.
   Buffer unpacked_values;
-  const auto tiles = device_shape.layout().tiles();
-  const bool has_subtile_packing =
-      packing_factor > 1 &&
-      (tiles.size() > 1 ||
-       (!tiles.empty() && tiles[0].dimensions().size() > 1));
   // TODO (b/274171729): For SparseCore currently the data is being packed
   // linearly.
-  if (has_subtile_packing) {
+  if (has_subtile_packing && !fuse_subtile_packing) {
     const auto lane_tile_dims =
         (tiles.size() > 1 ? tiles[tiles.size() - 2] : tiles[0]).dimensions();
     TF_RET_CHECK(!lane_tile_dims.empty());

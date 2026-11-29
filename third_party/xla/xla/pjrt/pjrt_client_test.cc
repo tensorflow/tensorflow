@@ -1291,7 +1291,9 @@ TEST(PjRtClientTest, ChunkedLinearizeAndDelinearizeRoundTrip) {
         common_client->CreateChunkedTransposePlan(
             /*is_h2d=*/false, host_shape, /*host_byte_strides=*/std::nullopt,
             device_shape);
-    if (test_packing > 1) {
+    const bool same_minormost_dim = host_shape.layout().minor_to_major(0) ==
+                                    device_shape.layout().minor_to_major(0);
+    if (test_packing > 1 && !same_minormost_dim) {
       EXPECT_EQ(delin_plan, nullptr);
     } else {
       ASSERT_NE(delin_plan, nullptr);
@@ -1328,8 +1330,8 @@ TEST(PjRtClientTest, ChunkedLinearizeAndDelinearizeRoundTrip) {
   EXPECT_GE(partial_tile_cases, 4);
 
   // 4. Fallback conditions: <= 2 MiB tensor, dynamic shape, rank-1 shape with
-  // 2D tile, non-128 minor tile, invalid sub-tiles / layout fields, and
-  // unaligned sublane dim.
+  // 2D tile, non-128 minor tile, and invalid sub-tiles / layout fields (plus
+  // unaligned sublane dim accepted on H2D).
   auto make_bf16_tiled = [&](const Shape& logical,
                              const Layout* layout = nullptr) {
     absl::StatusOr<Shape> dev = common_client->MakeDefaultShapeForMemorySpace(
@@ -1351,7 +1353,7 @@ TEST(PjRtClientTest, ChunkedLinearizeAndDelinearizeRoundTrip) {
   Shape unaligned_sublane = ShapeUtil::MakeShapeWithDenseLayout(
       BF16, {2, 16, 128, 257}, {2, 3, 0, 1});
   Shape host_shape = ShapeUtil::MakeShape(BF16, {2, 16, 128, 257});
-  EXPECT_EQ(common_client->CreateChunkedTransposePlan(
+  EXPECT_NE(common_client->CreateChunkedTransposePlan(
                 /*is_h2d=*/true, host_shape, /*host_byte_strides=*/std::nullopt,
                 make_bf16_tiled(host_shape, &unaligned_sublane.layout())),
             nullptr);
