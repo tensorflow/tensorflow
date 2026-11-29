@@ -68,7 +68,7 @@ third_party/tensorflow/lite/schema/metadata_schema.fbs
 Populate matadata and label file into an image classifier model.
 
 First, based on metadata_schema.fbs, generate the metadata for this image
-classifer model using Flatbuffers API. Attach the label file onto the ouput
+classifier model using Flatbuffers API. Attach the label file onto the ouput
 tensor (the tensor of probabilities) in the metadata.
 
 Then, pack the metadata and label file into the model as follows.
@@ -142,7 +142,7 @@ File not found.
 `ValueError`<a id="ValueError"></a>
 </td>
 <td>
-the model does not have the expected flatbuffer identifer.
+the model does not have the expected flatbuffer identifier.
 </td>
 </tr>
 </table>
