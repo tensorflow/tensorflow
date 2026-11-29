@@ -247,6 +247,12 @@ if(CMAKE_SYSTEM_NAME MATCHES "Android")
     log
   )
 endif()
+if(CMAKE_SYSTEM_NAME STREQUAL "OHOS")
+  # minimal_logging_default.cc mirrors the log into hilog on OpenHarmony.
+  list(APPEND TFLITE_TARGET_DEPENDENCIES
+    hilog_ndk.z
+  )
+endif()
 # Build a list of source files to compile into the TF Lite library.
 populate_tflite_source_vars("." TFLITE_SRCS)
 if(CMAKE_SYSTEM_NAME MATCHES "Windows" AND BUILD_SHARED_LIBS)
