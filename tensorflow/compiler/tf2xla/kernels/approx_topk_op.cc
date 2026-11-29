@@ -16,6 +16,8 @@ limitations under the License.
 #include <cstdint>
 #include <string>
 
+#include "absl/status/status.h"
+#include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
@@ -58,8 +60,16 @@ class ApproxTopKOpBase : public XlaOpKernel {
     // k is static instead of dynamic.
     // This is required for deriving the approximation algorithm.
     OP_REQUIRES_OK(ctx, ctx->GetAttr("k", &k_));
+    OP_REQUIRES(ctx, k_ >= 0,
+                absl::InvalidArgumentError(
+                    absl::StrCat("Need k >= 0, got ", k_)));
     OP_REQUIRES_OK(ctx, ctx->GetAttr("reduction_dimension", &reduction_dim_));
     OP_REQUIRES_OK(ctx, ctx->GetAttr("recall_target", &recall_target_));
+    OP_REQUIRES(
+        ctx, recall_target_ > 0.0f && recall_target_ <= 1.0f,
+        absl::InvalidArgumentError(absl::StrCat(
+            "Invalid recall target: ", recall_target_,
+            ". Valid value range in : (0, 1.0].")));
     OP_REQUIRES_OK(ctx, ctx->GetAttr("is_max_k", &is_max_k_));
     OP_REQUIRES_OK(ctx, ctx->GetAttr("reduction_input_size_override",
                                      &reduction_input_size_override_));
@@ -67,14 +77,29 @@ class ApproxTopKOpBase : public XlaOpKernel {
   }
 
   void Compile(XlaOpKernelContext* ctx) override {
-    xla::Shape op_shape = ctx->InputXlaShape(0).value();
+    OP_REQUIRES_VALUE(xla::Shape op_shape, ctx, ctx->InputXlaShape(0));
     xla::PrimitiveType op_type = op_shape.element_type();
+
+    int64_t rank = op_shape.dimensions().size();
+    OP_REQUIRES(ctx, rank >= 1,
+                absl::InvalidArgumentError(absl::StrCat(
+                    "input must be >= 1-D, got shape ", op_shape.ToString())));
 
     int64_t reduction_dim = reduction_dim_;
     if (reduction_dim < 0) {
       // Reverse index.
-      reduction_dim += op_shape.dimensions().size();
+      reduction_dim += rank;
     }
+    OP_REQUIRES(ctx, reduction_dim >= 0 && reduction_dim < rank,
+                absl::InvalidArgumentError(absl::StrCat(
+                    "Invalid reduction dimension: ", reduction_dim_,
+                    ". Must be within the range of [", -rank, ", ", rank - 1,
+                    "]")));
+    int64_t reduction_dim_size = op_shape.dimensions(reduction_dim);
+    OP_REQUIRES(ctx, reduction_dim_size >= k_,
+                absl::InvalidArgumentError(absl::StrCat(
+                    "input must have reduction dimension >= k = ", k_,
+                    " but was ", reduction_dim_size)));
     auto cmp_builder = ctx->builder()->CreateSubBuilder(
         absl::StrFormat("top_k_%s_comparator", is_max_k_ ? "gt" : "lt"));
     xla::XlaComputation comparator =

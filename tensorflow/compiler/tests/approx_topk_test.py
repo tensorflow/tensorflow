@@ -23,7 +23,9 @@ from tensorflow.python.eager import backprop
 from tensorflow.python.eager import test
 from tensorflow.python.eager.def_function import function
 from tensorflow.python.framework import dtypes
+from tensorflow.python.framework import errors
 from tensorflow.python.framework import ops
+from tensorflow.python.framework import tensor_spec
 from tensorflow.python.ops import array_ops
 from tensorflow.python.ops import math_ops
 from tensorflow.python.ops import nn_ops
@@ -249,6 +251,39 @@ class ApproxTopkTest(test.TestCase, parameterized.TestCase):
     gt = np.argsort(-db2)[:, :k]
     ann_recall = self.compute_recall(result2[1].numpy(), gt)
     self.assertGreaterEqual(ann_recall, 0.95)
+
+  def test_invalid_shape_and_dim_raises(self):
+    @function(
+        jit_compile=True,
+        input_signature=[tensor_spec.TensorSpec(shape=None, dtype=dtypes.float32)],
+    )
+    def ann_unknown_rank(x):
+      return nn_ops.approx_max_k(x, k=1, reduction_dimension=1)
+
+    with ops.device('/device:TPU:0'):
+      with self.assertRaisesRegex(
+          errors.InvalidArgumentError, r'input must be >= 1-D'
+      ):
+        ann_unknown_rank(array_ops.constant(1.0, dtype=dtypes.float32))
+      with self.assertRaisesRegex(
+          errors.InvalidArgumentError, r'Invalid reduction dimension'
+      ):
+        ann_unknown_rank(array_ops.constant([1.0, 2.0], dtype=dtypes.float32))
+
+    @function(
+        jit_compile=True,
+        input_signature=[
+            tensor_spec.TensorSpec(shape=[None, None], dtype=dtypes.float32)
+        ],
+    )
+    def ann_small_dim(x):
+      return nn_ops.approx_max_k(x, k=5)
+
+    with ops.device('/device:TPU:0'):
+      with self.assertRaisesRegex(
+          errors.InvalidArgumentError, r'reduction dimension >= k'
+      ):
+        ann_small_dim(array_ops.zeros([2, 3], dtype=dtypes.float32))
 
 if __name__ == '__main__':
   test.main()
