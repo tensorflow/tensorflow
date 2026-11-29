@@ -481,6 +481,68 @@ TEST_F(ArenaPlannerTest, SimpleGraphWithChainOfInplaceOps) {
   EXPECT_EQ(GetOffset(2), GetOffset(7));
 }
 
+TEST_F(ArenaPlannerTest, InplaceOpKeepsBufferSharedThroughReshape) {
+  TestGraph graph(
+      {0, 1},
+      {
+          /* in, out, tmp */
+          {{0}, {2}, {}},
+          {{2}, {3}, {}},  // In-place op, tensor 3 shares the buffer of 2.
+          {{3, 1},
+           {4},
+           {},
+           kTfLiteBuiltinReshape,
+           kTfLiteInplaceOpInput0Shared | kTfLiteInplaceOpDataUnmodified},
+          // In-place op on the reshaped tensor. Tensor 3 is read again below,
+          // so the output must not overwrite the buffer.
+          {{4}, {5}, {}},
+          {{3}, {6}, {}},
+          {{5, 6}, {7}, {}},
+      },
+      {7});
+  for (int tensor : {2, 3, 4, 5, 6}) {
+    (*graph.tensors())[tensor].bytes = 24;
+  }
+  SetGraph(&graph);
+  Execute(0, graph.nodes().size() - 1);
+
+  // Tensors 2, 3 and 4 should have the same offset.
+  EXPECT_EQ(GetOffset(2), GetOffset(3));
+  EXPECT_EQ(GetOffset(2), GetOffset(4));
+  // Tensor 5 should have a different offset.
+  EXPECT_NE(GetOffset(2), GetOffset(5));
+}
+
+TEST_F(ArenaPlannerTest, InplaceOpReusesBufferSharedThroughReshape) {
+  TestGraph graph(
+      {0, 1},
+      {
+          /* in, out, tmp */
+          {{0}, {2}, {}},
+          {{2}, {3}, {}},  // In-place op, tensor 3 shares the buffer of 2.
+          {{3, 1},
+           {4},
+           {},
+           kTfLiteBuiltinReshape,
+           kTfLiteInplaceOpInput0Shared | kTfLiteInplaceOpDataUnmodified},
+          // In-place op on the reshaped tensor. Nothing reads tensors 2, 3 or
+          // 4 afterwards, so the output can overwrite the buffer.
+          {{4}, {5}, {}},
+          {{5}, {6}, {}},
+      },
+      {6});
+  for (int tensor : {2, 3, 4, 5}) {
+    (*graph.tensors())[tensor].bytes = 24;
+  }
+  SetGraph(&graph);
+  Execute(0, graph.nodes().size() - 1);
+
+  // Tensors 2, 3, 4 and 5 should have the same offset.
+  EXPECT_EQ(GetOffset(2), GetOffset(3));
+  EXPECT_EQ(GetOffset(2), GetOffset(4));
+  EXPECT_EQ(GetOffset(2), GetOffset(5));
+}
+
 TEST_F(ArenaPlannerTest, SimpleGraphsWithReshapeInputOutput) {
   TestGraph graph(
       {0, 1},

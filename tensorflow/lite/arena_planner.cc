@@ -158,9 +158,20 @@ void ArenaPlanner::IdentifyInPlaceTensors() {
   actual_tensor_id_.clear();
   const int num_execution_nodes = graph_info_->num_execution_nodes();
   TfLiteTensor* tensors = graph_info_->tensors();
+  // The number of references to each buffer from nodes that have not run yet,
+  // indexed by the tensor which owns the buffer. References to a tensor which
+  // shares the buffer of another tensor are counted on the owner.
+  std::vector<int> pending_refcounts = refcounts_;
   for (int i = 0; i < num_execution_nodes; ++i) {
     const TfLiteRegistration& registration = graph_info_->registration(i);
     const TfLiteNode& node = graph_info_->node(i);
+    // The inputs of this node are no longer pending once it has run.
+    for (int j = 0; j < node.inputs->size; ++j) {
+      const int tensor_index = node.inputs->data[j];
+      if (tensor_index != kTfLiteOptionalTensor) {
+        --pending_refcounts[FindSharedTensor(tensor_index)];
+      }
+    }
     if (node.outputs->size < 1) continue;
     bool tensor_changed =
         !(registration.inplace_operator & kTfLiteInplaceOpDataUnmodified);
@@ -196,8 +207,15 @@ void ArenaPlanner::IdentifyInPlaceTensors() {
       if (refcounts_[actual_output_tensor_id] > 1) {
         continue;
       }
+      // Other tensors may share this buffer, for example through a reshape.
+      // The op must not overwrite it while a later node still reads one of
+      // them.
+      if (pending_refcounts[actual_output_tensor_id] > 0) {
+        continue;
+      }
     }
     actual_tensor_id_[output_id] = actual_output_tensor_id;
+    pending_refcounts[actual_output_tensor_id] += pending_refcounts[output_id];
   }
 }
 
