@@ -113,19 +113,20 @@ class DenseBincountOp : public XlaOpKernel {
                     "1. Received ",
                     weights_shape.ToString())));
 
-    auto size = input_shape.dimensions(0);
+    int64_t size = (rank == 0) ? 1 : input_shape.dimensions(0);
 
     if (!size) {
-      output = xla::Broadcast(zero, {output_size});
+      if (rank == 2) {
+        output = xla::Broadcast(zero, {0, output_size});
+      } else {
+        output = xla::Broadcast(zero, {output_size});
+      }
       ctx->SetOutput(0, output);
       return;
     }
 
-    auto weights_size = weights_shape.dimensions(0);
-    bool has_weights = false;
-    if (weights_size) {
-      has_weights = true;
-    }
+    bool has_weights = weights_shape.dimensions().empty() ||
+                       weights_shape.dimensions(0) != 0;
 
     xla::Shape output_shape = xla::ShapeUtil::MakeShape(dtype, {output_size});
     xla::ScatterDimensionNumbers scatter_dnums;
@@ -189,7 +190,7 @@ class DenseBincountOp : public XlaOpKernel {
       updates = xla::Broadcast(one, {size});
       output = xla::Broadcast(zero, {output_size});
       if (has_weights && !binary_output_) {
-        updates = weights;
+        updates = xla::Reshape(weights, {size});
       }
     }
 

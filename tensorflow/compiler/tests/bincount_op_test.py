@@ -134,6 +134,43 @@ class BincountTest(xla_test.XLATestCase):
         )
         self.assertAllEqual([[1, 0, 1, 0], [0, 1, 0, 1]], result)
 
+  def testScalarInputAndWeights(self):
+    """Scalar (rank-0) inputs and weights should match eager semantics."""
+    with self.session():
+      with self.test_scope():
+
+        @def_function.function(jit_compile=True)
+        def f_unweighted(arr):
+          return gen_math_ops.dense_bincount(input=arr, size=4, weights=[])
+
+        @def_function.function(jit_compile=True)
+        def f_weighted(arr, w):
+          return gen_math_ops.dense_bincount(input=arr, size=4, weights=w)
+
+        res1 = self.evaluate(f_unweighted(array_ops.constant(2, dtypes.int32)))
+        self.assertAllEqual([0, 0, 1, 0], res1)
+
+        res2 = self.evaluate(
+            f_weighted(
+                array_ops.constant(1, dtypes.int32),
+                array_ops.constant(3.5, dtypes.float32),
+            )
+        )
+        self.assertAllClose([0.0, 3.5, 0.0, 0.0], res2)
+
+  def testEmpty2dInput(self):
+    """Empty 2D input [0, N] should preserve rank 2 output [0, size]."""
+    with self.session():
+      with self.test_scope():
+
+        @def_function.function(jit_compile=True)
+        def f(arr):
+          return gen_math_ops.dense_bincount(input=arr, size=4, weights=[])
+
+        empty = array_ops.zeros([0, 3], dtype=dtypes.int32)
+        result = self.evaluate(f(empty))
+        self.assertEqual((0, 4), result.shape)
+
 
 if __name__ == "__main__":
   v2_compat.enable_v2_behavior()
