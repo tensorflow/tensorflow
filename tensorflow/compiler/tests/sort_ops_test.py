@@ -22,6 +22,7 @@ import numpy as np
 from tensorflow.compiler.tests import xla_test
 from tensorflow.compiler.tf2xla.python import xla
 from tensorflow.python.framework import dtypes
+from tensorflow.python.framework import errors
 from tensorflow.python.framework import function
 from tensorflow.python.framework import tensor
 from tensorflow.python.framework import test_util
@@ -364,6 +365,17 @@ class XlaSortOpTest(xla_test.XLATestCase, parameterized.TestCase):
             np.array([float("inf"), 2.0, 1.0, -1.0, -2.0, -float("inf")],
                      dtype=dtype), results[0])
         self.assertEqual(list([2, 1, 0, 4, 5, 3]), list(results[1]))
+
+  def testTopKScalarInputRaises(self):
+    """Tests that 0-D scalar input raises InvalidArgumentError cleanly."""
+    with self.session() as sess:
+      p = array_ops.placeholder(np.float32)
+      with self.test_scope():
+        topk = nn_ops.top_k(p, k=1)
+      with self.assertRaisesRegex(
+          errors.InvalidArgumentError, r"input must be >= 1-D"
+      ):
+        sess.run(topk, {p: np.array(1.0, dtype=np.float32)})
 
   @parameterized.named_parameters(
       ("Int32", np.int32),
