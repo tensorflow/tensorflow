@@ -1164,18 +1164,109 @@ struct ChunkPlanBuilder {
     return (n * l.ldb) / elements_per_byte;
   }
 
+  // Direct 2D interleave leaf: zips `k` rows of length `a_elems` from A into B.
+  // On an incomplete edge block (`b_elems < k`) of a tiled output, copies the
+  // `b_elems` valid rows into a `k`-row temporary buffer, fills the remaining
+  // `k - b_elems` rows with `*tile_padding`, and zips all `k` rows into B (or
+  // uses a scalar 2D transpose directly when `tile_padding` is unset, so
+  // padding must be left untouched).
+  //
+  // Partial strips wider than `kMaxPartialStripScratchBytes` are split into
+  // chunks inside the leaf so the temporary buffer stays within the 4 KiB
+  // stack scratch buffer in `transpose.cc` (avoiding per-Execute heap
+  // allocations) without shrinking strip widths for full `k`-row groups.
+  static constexpr int64_t kMaxPartialStripScratchBytes = 2048;
+
+  template <typename BuildChunkFn>
+  static Plan SplitPartialStrip(int total_cols, int max_cols,
+                                int64_t a_col_stride, int64_t b_col_stride,
+                                BuildChunkFn build_chunk) {
+    DCHECK_GE(max_cols, 1);
+    if (total_cols <= max_cols) {
+      return build_chunk(total_cols);
+    }
+    const int full = total_cols / max_cols;
+    const int rem = total_cols % max_cols;
+    Plan p =
+        Plan::MakeLoop(full, int64_t{max_cols} * a_col_stride,
+                       int64_t{max_cols} * b_col_stride, build_chunk(max_cols));
+    if (rem > 0) {
+      p = Plan::MakeSeq(
+          std::move(p),
+          Plan::MakeOffset(int64_t{full} * max_cols * a_col_stride,
+                           int64_t{full} * max_cols * b_col_stride,
+                           build_chunk(rem)));
+    }
+    return p;
+  }
+
+  Plan BuildInterleaveLeaf(int a_elems, int b_elems, int64_t lda,
+                           int64_t ldb) const {
+    const int k = plan.interleave_size;
+    const int elem_size = static_cast<int>(plan.elem_size_in_bytes);
+    if (b_elems == k) {
+      return Plan::MakeInterleave(elem_size, k, a_elems, lda);
+    }
+    DCHECK_LT(b_elems, k);
+    DCHECK(plan.b_is_tiled);
+    DCHECK(plan.transformation == Transformation::kNone);
+    if (!plan.tile_padding.has_value()) {
+      return Plan::MakeTranspose2D(elem_size, /*inner_block_elems=*/1, a_elems,
+                                   b_elems, lda, ldb);
+    }
+    const uint8_t pad_byte = *plan.tile_padding;
+    const int max_cols =
+        static_cast<int>(kMaxPartialStripScratchBytes / (k * elem_size));
+    return SplitPartialStrip(
+        a_elems, max_cols, elem_size, ldb, [&](int cols) -> Plan {
+          const int64_t row_bytes = int64_t{cols} * elem_size;
+          Plan step1 = Plan::MakeSeq(
+              Plan::MakeLoop(b_elems, lda, row_bytes,
+                             Plan::MakeCopy1D(row_bytes)),
+              Plan::MakeOffset(
+                  0, int64_t{b_elems} * row_bytes,
+                  Plan::MakeFill1D(int64_t{k - b_elems} * row_bytes,
+                                   pad_byte)));
+          Plan step2 = Plan::MakeInterleave(elem_size, k, cols, row_bytes);
+          return Plan::MakePipe(int64_t{k} * row_bytes, std::move(step1),
+                                std::move(step2));
+        });
+  }
+
+  // Direct 2D deinterleave leaf: unzips `b_elems` `k`-element groups from A
+  // into `k` rows of B. On an incomplete edge block (`a_elems < k`) of a tiled
+  // input, unzips all `k` rows into a temporary buffer and copies out the
+  // `a_elems` valid rows.
+  Plan BuildDeinterleaveLeaf(int a_elems, int b_elems, int64_t ldb) const {
+    const int k = plan.interleave_size;
+    const int elem_size = static_cast<int>(plan.elem_size_in_bytes);
+    if (a_elems == k) {
+      return Plan::MakeDeinterleave(elem_size, k, b_elems, ldb);
+    }
+    DCHECK_LT(a_elems, k);
+    DCHECK(plan.a_is_tiled);
+    const int max_cols =
+        static_cast<int>(kMaxPartialStripScratchBytes / (k * elem_size));
+    return SplitPartialStrip(
+        b_elems, max_cols, int64_t{k} * elem_size, elem_size,
+        [&](int cols) -> Plan {
+          const int64_t row_bytes = int64_t{cols} * elem_size;
+          Plan step1 = Plan::MakeDeinterleave(elem_size, k, cols, row_bytes);
+          Plan step2 = Plan::MakeLoop(a_elems, row_bytes, ldb,
+                                      Plan::MakeCopy1D(row_bytes));
+          return Plan::MakePipe(int64_t{k} * row_bytes, std::move(step1),
+                                std::move(step2));
+        });
+  }
+
   Plan MakeInnerLeaf(int a_elems, int b_elems, int64_t lda, int64_t ldb) const {
     switch (plan.inner_kernel_kind) {
       case InnerKernelKind::kInterleave:
-        DCHECK_EQ(b_elems, plan.interleave_size);
         DCHECK_EQ(ldb, int64_t{plan.interleave_size} * plan.elem_size_in_bytes);
-        return Plan::MakeInterleave(plan.elem_size_in_bytes,
-                                    plan.interleave_size, a_elems, lda);
+        return BuildInterleaveLeaf(a_elems, b_elems, lda, ldb);
       case InnerKernelKind::kDeinterleave:
-        DCHECK_EQ(a_elems, plan.interleave_size);
         DCHECK_EQ(lda, int64_t{plan.interleave_size} * plan.elem_size_in_bytes);
-        return Plan::MakeDeinterleave(plan.elem_size_in_bytes,
-                                      plan.interleave_size, b_elems, ldb);
+        return BuildDeinterleaveLeaf(a_elems, b_elems, ldb);
       case InnerKernelKind::kDefault:
         return Plan::MakeTranspose2D(plan.elem_size_in_bytes,
                                      plan.inner_block_elems, a_elems, b_elems,
@@ -1339,10 +1430,14 @@ struct ChunkPlanBuilder {
           chunk_count, /*da=*/0, loop.ldb,
           PadFrom(loops, idx + 1, /*is_padding=*/true, rem_pad));
     }
-    if (!loop.is_partial()) {
+    const bool leaf_pads =
+        (plan.inner_kernel_kind == InnerKernelKind::kInterleave) &&
+        loop.is_inner_dim_in_b;
+    if (!loop.is_partial() || leaf_pads) {
       if (idx + 1 == loops.size()) {
         return Plan::MakeNoop();
       }
+      DCHECK(!leaf_pads || chunk_count == loop.full_extent);
       return Plan::MakeLoop(
           chunk_count, /*da=*/0, loop.ldb,
           PadFrom(loops, idx + 1, /*is_padding=*/false, rem_pad));
@@ -1959,29 +2054,33 @@ absl::Status Planner::Initialize() {
   CoalesceLoops(loop_order);
   VLOG(5) << "After CoalesceLoops: " << loops_to_string(loop_order);
 
-  // Locate the stride-1 loops in A and B.
-  int loop_b_idx = -1;
-  for (int i = static_cast<int>(loop_order.size()) - 1; i >= 0; --i) {
-    if (loop_order[i].unit_size == 1 &&
-        loop_order[i].ldb == elem_size_in_bytes) {
-      loop_b_idx = i;
-      break;
-    }
-  }
-  CHECK_GE(loop_b_idx, 0);
-
-  int loop_a_idx = -1;
-  if (loop_order[loop_b_idx].lda == elem_size_in_bytes) {
-    loop_a_idx = loop_b_idx;
-  } else {
+  // Locate the stride-1 loops in B and A. Prefer a loop with > 1 valid element
+  // over a size-1 partial-tile loop whose stride happens to equal
+  // `elem_size_in_bytes` (for example, `bf16[1, 768]` with `(2, 128)(2, 1)`),
+  // so vectorized interleave/deinterleave runs across the 768 elements instead
+  // of 768 1-element `memcpy` calls.
+  auto find_stride1_loop = [&](int64_t Loop::* stride) {
+    int fallback = -1;
     for (int i = static_cast<int>(loop_order.size()) - 1; i >= 0; --i) {
       if (loop_order[i].unit_size == 1 &&
-          loop_order[i].lda == elem_size_in_bytes) {
-        loop_a_idx = i;
-        break;
+          loop_order[i].*stride == elem_size_in_bytes) {
+        if (MaxValidTripCount(loop_order[i]) > 1) {
+          return i;
+        }
+        if (fallback < 0) {
+          fallback = i;
+        }
       }
     }
-  }
+    return fallback;
+  };
+  int loop_b_idx = find_stride1_loop(&Loop::ldb);
+  CHECK_GE(loop_b_idx, 0);
+
+  int loop_a_idx = (loop_order[loop_b_idx].lda == elem_size_in_bytes &&
+                    MaxValidTripCount(loop_order[loop_b_idx]) > 1)
+                       ? loop_b_idx
+                       : find_stride1_loop(&Loop::lda);
 
   // Fallback to whole-array PackIntN when sub-byte output strides or extents
   // are not byte-aligned.
@@ -2077,12 +2176,14 @@ absl::Status Planner::Initialize() {
 
     const int64_t interleave_stride = b_full * elem_size_in_bytes;
     const int64_t deinterleave_stride = a_full * elem_size_in_bytes;
+    const bool b_ok = !lb.is_partial() || b_is_tiled;
+    const bool a_ok = !la.is_partial() || a_is_tiled;
 
     // Direct 2D interleave or deinterleave when one array's small innermost
     // loop (`K`) sits right next to the other array's innermost loop in memory.
     inner_kernel_kind = InnerKernelKind::kDefault;
     if (transformation == Transformation::kNone) {
-      if (!lb.is_partial() && sentinel_ldb == interleave_stride &&
+      if (b_ok && sentinel_ldb == interleave_stride &&
           SmallDimKernelIsFaster(InnerKernelKind::kInterleave, b_full,
                                  elem_size_in_bytes) &&
           a_trip >= 8) {
@@ -2095,7 +2196,7 @@ absl::Status Planner::Initialize() {
         outer_block_elems_b = 1;
         loop_order[loop_a_idx].inc = outer_block_elems_a;
         loop_order[loop_b_idx].inc = k;
-      } else if (!la.is_partial() && sentinel_lda == deinterleave_stride &&
+      } else if (a_ok && sentinel_lda == deinterleave_stride &&
                  SmallDimKernelIsFaster(InnerKernelKind::kDeinterleave, a_full,
                                         elem_size_in_bytes) &&
                  b_trip >= 8) {

@@ -1372,6 +1372,21 @@ static std::vector<TransposeTestCase> BenchmarkCases() {
       TransposeTestCase(/*dims=*/{64, 130, 130}, /*permutation=*/{1, 2, 0},
                         /*input_tiling=*/{}, /*output_tiling=*/{8, 128},
                         /*input_striding=*/{}, /*tile_padding=*/uint8_t{0}),
+      // Multi-level tiled cases (exact-multiple and partial trailing strip).
+      TransposeTestCase::MultiLevel(
+          /*dims=*/{512, 512}, /*permutation=*/{0, 1}, /*input_tilings=*/{},
+          /*output_tilings=*/{{8, 128}, {4, 1}}, /*input_striding=*/{},
+          /*tile_padding=*/uint8_t{0}),
+      TransposeTestCase::MultiLevel(
+          /*dims=*/{513, 512}, /*permutation=*/{0, 1}, /*input_tilings=*/{},
+          /*output_tilings=*/{{8, 128}, {4, 1}}, /*input_striding=*/{},
+          /*tile_padding=*/uint8_t{0}),
+      TransposeTestCase::MultiLevel(
+          /*dims=*/{512, 512}, /*permutation=*/{0, 1},
+          /*input_tilings=*/{{8, 128}, {4, 1}}, /*output_tilings=*/{}),
+      TransposeTestCase::MultiLevel(
+          /*dims=*/{513, 512}, /*permutation=*/{0, 1},
+          /*input_tilings=*/{{8, 128}, {4, 1}}, /*output_tilings=*/{}),
   };
 }
 
@@ -1405,6 +1420,9 @@ void BM_Transpose(const TransposeTestCase& bm, int parallelism,
   options.elem_size_in_bytes = sizeof(T);
   options.dims = bm.dims;
   options.permutation = bm.permutation;
+  for (const auto& t : bm.input_tilings) {
+    options.input_tiling.push_back(TransposePlan::Tiling{t});
+  }
   for (const auto& t : bm.output_tilings) {
     options.output_tiling.push_back(TransposePlan::Tiling{t});
   }
@@ -1414,8 +1432,10 @@ void BM_Transpose(const TransposeTestCase& bm, int parallelism,
   options.num_threads = parallelism;
 
   TF_ASSERT_OK_AND_ASSIGN(auto plan, TransposePlan::Create(options));
-  Array<T> input(bm.dims);
-  input.FillIota(0);
+  std::vector<T> input(plan->InputNumElems());
+  for (size_t i = 0; i < input.size(); ++i) {
+    input[i] = static_cast<T>(i);
+  }
   std::vector<T> output(plan->OutputNumElems());
   tsl::thread::ThreadPool threadpool(tsl::Env::Default(), "Transpose",
                                      parallelism);
@@ -1485,28 +1505,43 @@ static void* benchmarks = []() {
     std::string name;
     BenchmarkFn fn;
     std::vector<int> threads;
-    bool supports_tiling;
+    bool supports_input_tiling;
+    bool supports_output_tiling;
   };
   const std::vector<Variant> variants = {
-      {"BM_Eigen_uint8", BM_Eigen_uint8, {1}, /*supports_tiling=*/false},
+      {"BM_Eigen_uint8",
+       BM_Eigen_uint8,
+       {1},
+       /*supports_input_tiling=*/false,
+       /*supports_output_tiling=*/false},
       {"BM_Transpose_uint8",
        BM_Transpose_uint8,
        {1, 4, 8},
-       /*supports_tiling=*/true},
-      {"BM_Eigen_float", BM_Eigen_float, {1}, /*supports_tiling=*/false},
+       /*supports_input_tiling=*/true,
+       /*supports_output_tiling=*/true},
+      {"BM_Eigen_float",
+       BM_Eigen_float,
+       {1},
+       /*supports_input_tiling=*/false,
+       /*supports_output_tiling=*/false},
       {"BM_Transpose_float",
        BM_Transpose_float,
        {1, 4, 8},
-       /*supports_tiling=*/true},
+       /*supports_input_tiling=*/true,
+       /*supports_output_tiling=*/true},
       {"BM_Transpose_Pack4",
        BM_Transpose_Pack4,
        {1, 4, 8},
-       /*supports_tiling=*/true},
+       /*supports_input_tiling=*/false,
+       /*supports_output_tiling=*/true},
   };
   auto benchmark_cases = BenchmarkCases();
   for (const auto& benchmark_case : benchmark_cases) {
     for (const Variant& variant : variants) {
-      if (!benchmark_case.output_tilings.empty() && !variant.supports_tiling) {
+      if ((!benchmark_case.input_tilings.empty() &&
+           !variant.supports_input_tiling) ||
+          (!benchmark_case.output_tilings.empty() &&
+           !variant.supports_output_tiling)) {
         continue;
       }
       for (int num_threads : variant.threads) {
@@ -1514,11 +1549,20 @@ static void* benchmarks = []() {
             absl::StrCat(variant.name, "_threads_", num_threads, "_",
                          absl::StrJoin(benchmark_case.dims, "_"), "_perm_",
                          absl::StrJoin(benchmark_case.permutation, "_"));
+        if (!benchmark_case.input_tilings.empty()) {
+          absl::StrAppend(&name, "_intile");
+          for (const auto& t : benchmark_case.input_tilings) {
+            absl::StrAppend(&name, "_", absl::StrJoin(t, "_"));
+          }
+        }
         if (!benchmark_case.output_tilings.empty()) {
-          absl::StrAppend(
-              &name, "_tile_",
-              absl::StrJoin(benchmark_case.output_tilings[0], "_"),
-              benchmark_case.tile_padding.has_value() ? "_pad" : "");
+          absl::StrAppend(&name, "_tile");
+          for (const auto& t : benchmark_case.output_tilings) {
+            absl::StrAppend(&name, "_", absl::StrJoin(t, "_"));
+          }
+          if (benchmark_case.tile_padding.has_value()) {
+            absl::StrAppend(&name, "_pad");
+          }
         }
 
         TransposeTestCase testcase = benchmark_case;
@@ -2280,8 +2324,8 @@ TEST(TransposeTest, InterleaveAndDeinterleaveSelection) {
     std::vector<int64_t> permutation;
     size_t elem_size = 4;
     std::vector<int64_t> input_striding;
-    std::vector<int64_t> input_tiling;
-    std::vector<int64_t> output_tiling;
+    std::vector<std::vector<int64_t>> input_tiling;
+    std::vector<std::vector<int64_t>> output_tiling;
     Kind expected_kind;
     int expected_k = 0;
   };
@@ -2345,21 +2389,40 @@ TEST(TransposeTest, InterleaveAndDeinterleaveSelection) {
        4,
        {},
        {},
-       {8, 128},
+       {{8, 128}},
        Kind::kDeinterleave,
        3},
       {{32, 3, 224, 224},
        {0, 2, 3, 1},
        4,
        {},
-       {8, 128},
+       {{8, 128}},
        {},
        Kind::kInterleave,
        3},
-      {{6, 8}, {1, 0}, 4, {}, {}, {3}, Kind::kInterleave, 6},
-      {{8, 6}, {1, 0}, 2, {}, {3}, {}, Kind::kDeinterleave, 6},
-      {{7, 8}, {1, 0}, 4, {}, {}, {3}, Kind::kDefault, 0},
-      {{8, 7}, {1, 0}, 4, {}, {3}, {}, Kind::kDefault, 0},
+      {{6, 8}, {1, 0}, 4, {}, {}, {{3}}, Kind::kInterleave, 6},
+      {{8, 6}, {1, 0}, 2, {}, {{3}}, {}, Kind::kDeinterleave, 6},
+      {{7, 8}, {1, 0}, 4, {}, {}, {{3}}, Kind::kDefault, 0},
+      {{8, 7}, {1, 0}, 4, {}, {{3}}, {}, Kind::kDefault, 0},
+      // Partial multi-level tiled edge blocks still select interleave and
+      // deinterleave kernels.
+      {{5, 70}, {0, 1}, 2, {}, {}, {{8, 128}, {2, 1}}, Kind::kInterleave, 2},
+      {{5, 70}, {0, 1}, 2, {}, {{8, 128}, {2, 1}}, {}, Kind::kDeinterleave, 2},
+      {{7, 70}, {0, 1}, 1, {}, {}, {{8, 128}, {4, 1}}, Kind::kInterleave, 4},
+      {{7, 70}, {0, 1}, 1, {}, {{8, 128}, {4, 1}}, {}, Kind::kDeinterleave, 4},
+      {{5, 600}, {0, 1}, 2, {}, {}, {{8, 1024}, {2, 1}}, Kind::kInterleave, 2},
+      {{5, 600},
+       {0, 1},
+       2,
+       {},
+       {{8, 1024}, {2, 1}},
+       {},
+       Kind::kDeinterleave,
+       2},
+      // Single-row partial strip still picks interleave/deinterleave across
+      // the 768-element axis instead of a 1-element `memcpy` loop.
+      {{1, 768}, {0, 1}, 2, {}, {}, {{2, 128}, {2, 1}}, Kind::kInterleave, 2},
+      {{1, 768}, {1, 0}, 2, {}, {{2, 128}, {2, 1}}, {}, Kind::kDeinterleave, 2},
   };
   for (const auto& tc : cases) {
     transpose_internal::PlanOptions o;
@@ -2369,11 +2432,11 @@ TEST(TransposeTest, InterleaveAndDeinterleaveSelection) {
     if (!tc.input_striding.empty()) {
       o.input_striding = tc.input_striding;
     }
-    if (!tc.input_tiling.empty()) {
-      o.input_tiling = {tc.input_tiling};
+    for (const auto& t : tc.input_tiling) {
+      o.input_tiling.push_back(t);
     }
-    if (!tc.output_tiling.empty()) {
-      o.output_tiling = {tc.output_tiling};
+    for (const auto& t : tc.output_tiling) {
+      o.output_tiling.push_back(t);
     }
     ASSERT_OK_AND_ASSIGN(transpose_internal::FlattenedPlan plan,
                          transpose_internal::BuildTransposePlan(o));
@@ -2924,6 +2987,30 @@ TEST(TransposeTest, MultiLevelTiling2DAllPackingFactors) {
               TransposePlan::ChunkContiguity::kInput, chunked);
         }
       }
+    }
+
+    // Wide partial edge blocks exceeding the 2048-byte `Pipe` scratch cap
+    // (`max_a = 2048 / (pf * elem_size) = 512 < 600`), forcing multi-block
+    // partial interleave/deinterleave execution.
+    const std::vector<std::vector<int64_t>> wide_tilings = {{spec.t0, 1024},
+                                                            {spec.pf, 1}};
+    const int64_t m_partial = spec.t0 + spec.pf - 1;
+    for (std::optional<uint8_t> pad : {std::optional<uint8_t>(std::nullopt),
+                                       std::optional<uint8_t>(uint8_t{0xaa})}) {
+      for (bool chunked : {false, true}) {
+        ExecuteTest(TransposeTestCase::MultiLevel({m_partial, 600}, {0, 1}, {},
+                                                  wide_tilings, {}, pad),
+                    spec.elem_size, /*parallelism=*/2,
+                    TransposePlan::Transformation::kNone,
+                    TransposePlan::ChunkContiguity::kOutput, chunked);
+      }
+    }
+    for (bool chunked : {false, true}) {
+      ExecuteTest(TransposeTestCase::MultiLevel({m_partial, 600}, {0, 1},
+                                                wide_tilings, {}),
+                  spec.elem_size, /*parallelism=*/2,
+                  TransposePlan::Transformation::kNone,
+                  TransposePlan::ChunkContiguity::kInput, chunked);
     }
   }
 }
