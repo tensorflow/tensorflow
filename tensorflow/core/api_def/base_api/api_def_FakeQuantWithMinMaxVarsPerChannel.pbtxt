@@ -2,9 +2,10 @@ op {
   graph_op_name: "FakeQuantWithMinMaxVarsPerChannel"
   summary: "Fake-quantize the \'inputs\' tensor of type float via per-channel floats"
   description: <<END
-Fake-quantize the `inputs` tensor of type float per-channel and one of the
-shapes: `[d]`, `[b, d]` `[b, h, w, d]` via per-channel floats `min` and `max`
-of shape `[d]` to `outputs` tensor of same shape as `inputs`.
+The float tensor `inputs` must have rank at least 1 and shape `[..., d]`,
+where the last dimension indexes the channels. The vectors `min` and `max`
+each have shape `[d]` and specify the clamping range for each channel.
+The output has the same shape as `inputs`.
 
 Attributes
 
