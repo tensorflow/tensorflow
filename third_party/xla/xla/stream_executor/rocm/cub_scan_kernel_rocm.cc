@@ -23,7 +23,7 @@ limitations under the License.
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "rocm/include/hip/hip_runtime.h"
-#include "xla/backends/gpu/ffi.h"
+#include "xla/backends/gpu/ffi/ffi.h"
 #include "xla/ffi/ffi.h"
 #include "xla/service/gpu/cublas_cudnn.h"
 #include "xla/xla_data.pb.h"

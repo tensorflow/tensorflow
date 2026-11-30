@@ -37,7 +37,7 @@ limitations under the License.
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
 #include "xla/backends/cpu/ffi.h"
-#include "xla/backends/gpu/ffi.h"
+#include "xla/backends/gpu/ffi/ffi.h"
 #include "xla/custom_options.h"
 #include "xla/executable_run_options.h"
 #include "xla/ffi/api/api.h"

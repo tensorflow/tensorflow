@@ -3394,7 +3394,7 @@ cc_library(
         ":cuda_status",
         "//xla:shape_util",
         "//xla:xla_data_proto_cc",
-        "//xla/backends/gpu:ffi",
+        "//xla/backends/gpu/ffi",
         "//xla/backends/gpu/libraries/cub:cub_sort_utils",
         "//xla/ffi",
         "//xla/ffi:ffi_api",
@@ -3447,7 +3447,7 @@ cc_library(
     deps = [
         ":cub_scan_kernel_cuda_impl",
         "//xla:xla_data_proto_cc",
-        "//xla/backends/gpu:ffi",
+        "//xla/backends/gpu/ffi",
         "//xla/ffi",
         "//xla/service/gpu:cublas_cudnn",
         "@com_google_absl//absl/status",

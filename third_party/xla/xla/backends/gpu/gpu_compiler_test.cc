@@ -52,7 +52,7 @@ limitations under the License.
 #include "xla/backends/core/autotuner/in_memory_store.h"
 #include "xla/backends/gpu/autotuner/autotuner_cache.h"
 #include "xla/backends/gpu/export_hlo.h"
-#include "xla/backends/gpu/ffi.h"
+#include "xla/backends/gpu/ffi/ffi.h"
 #include "xla/backends/gpu/runtime/async_thunk.h"
 #include "xla/backends/gpu/runtime/gpu_executable.h"
 #include "xla/backends/gpu/runtime/host_execute_thunk.h"

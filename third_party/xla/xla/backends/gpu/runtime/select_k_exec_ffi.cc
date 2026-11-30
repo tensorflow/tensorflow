@@ -19,7 +19,7 @@ limitations under the License.
 #include "absl/log/log.h"
 #include "absl/status/status.h"
 #include "absl/strings/str_cat.h"
-#include "xla/backends/gpu/ffi.h"
+#include "xla/backends/gpu/ffi/ffi.h"
 #include "xla/backends/gpu/runtime/select_k_exec.h"
 #include "xla/ffi/ffi.h"
 #include "xla/primitive_util.h"

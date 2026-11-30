@@ -465,7 +465,7 @@ xla_cc_test(
         "//xla:executable_run_options",
         "//xla:xla_data_proto_cc",
         "//xla/backends/cpu:ffi",
-        "//xla/backends/gpu:ffi",
+        "//xla/backends/gpu/ffi",
         "//xla/ffi/api:c_api",
         "//xla/stream_executor:device_address",
         "//xla/stream_executor:stream",

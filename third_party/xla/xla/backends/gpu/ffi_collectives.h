@@ -16,35 +16,7 @@ limitations under the License.
 #ifndef XLA_BACKENDS_GPU_FFI_COLLECTIVES_H_
 #define XLA_BACKENDS_GPU_FFI_COLLECTIVES_H_
 
-#include "xla/backends/gpu/runtime/collective_clique_requests.h"
-#include "xla/backends/gpu/runtime/collective_cliques.h"
-#include "xla/backends/gpu/runtime/collective_memory.h"
-#include "xla/backends/gpu/runtime/collective_memory_requests.h"
-#include "xla/backends/gpu/runtime/collective_params.h"
-#include "xla/ffi/api/collectives_c_api.h"
-
-namespace xla::gpu {
-
-// Per-invocation collective state read by the collectives FFI extension
-// callbacks via `XLA_FFI_Collectives_Extension::state`. Pointers are non-owning
-// and only valid for the stage they belong to:
-//   * `collective_clique_requests` / `collective_memory_requests` — Prepare.
-//   * `collective_cliques` / `collective_memory` — Initialize / Execute /
-//   Record.
-struct GpuCollectivesState {
-  const CollectiveParams* collective_params = nullptr;
-  CollectiveCliqueRequests* collective_clique_requests = nullptr;
-  CollectiveMemoryRequests* collective_memory_requests = nullptr;
-  const CollectiveCliques* collective_cliques = nullptr;
-  const CollectiveMemory* collective_memory = nullptr;
-};
-
-// Builds a collectives FFI extension whose callbacks read `state`. Borrows
-// `state`, which must outlive the returned extension (both are typically stack
-// locals for the duration of the invocation).
-XLA_FFI_Collectives_Extension MakeCollectivesExtension(
-    GpuCollectivesState* state);
-
-}  // namespace xla::gpu
+// IWYU pragma: private, include "xla/backends/gpu/ffi/ffi_collectives.h"
+#include "xla/backends/gpu/ffi/ffi_collectives.h"  // IWYU pragma: export // INLINER_FORWARD_TO
 
 #endif  // XLA_BACKENDS_GPU_FFI_COLLECTIVES_H_
