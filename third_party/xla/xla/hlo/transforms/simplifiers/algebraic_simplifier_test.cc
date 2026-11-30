@@ -75,6 +75,7 @@ limitations under the License.
 namespace xla {
 namespace {
 
+using ::testing::AllOf;
 using ::testing::ElementsAre;
 namespace m = match;
 namespace op = xla::testing::opcode_matchers;
@@ -16980,6 +16981,120 @@ TEST_F(AlgebraicSimplifierTest, CanonicalizesMultiDimShuffleRotate) {
   EXPECT_EQ(shuffle->rotate().shifts(0), 3);
   EXPECT_EQ(shuffle->dimensions()[1], 1);
   EXPECT_EQ(shuffle->rotate().shifts(1), 3);
+}
+
+TEST_F(AlgebraicSimplifierTest,
+       RemoveDegenerateDimensionFromDotPreservesReshapeMetadata) {
+  constexpr absl::string_view kModuleStr = R"(
+    HloModule m
+    ENTRY test {
+      lhs = f32[1,2,8] parameter(0)
+      rhs = f32[8,3,1] parameter(1)
+      ROOT dot = f32[1,2,3,1] dot(lhs, rhs),
+        lhs_contracting_dims={2}, rhs_contracting_dims={0},
+        metadata={op_type="dot_general" op_name="jit(_gemm)/dot_general" source_file="test.py" source_line=42},
+        frontend_attributes={MUST_FUSE="123"}
+    }
+  )";
+  ASSERT_OK_AND_ASSIGN(auto m, ParseAndReturnVerifiedModule(kModuleStr));
+  const OpMetadata expected_metadata =
+      m->entry_computation()->root_instruction()->metadata();
+  ASSERT_THAT(AlgebraicSimplifier(default_options_).Run(m.get()),
+              absl_testing::IsOkAndHolds(true));
+  const HloInstruction* root = m->entry_computation()->root_instruction();
+  const HloInstruction* lhs_reshape = nullptr;
+  const HloInstruction* rhs_reshape = nullptr;
+  ASSERT_THAT(root, GmockMatch(m::Reshape(
+                        m::Dot(m::Reshape(&lhs_reshape, m::Parameter(0)),
+                               m::Reshape(&rhs_reshape, m::Parameter(1))))));
+  EXPECT_THAT(lhs_reshape, op::Metadata(expected_metadata));
+  EXPECT_FALSE(lhs_reshape->has_frontend_attributes());
+  EXPECT_THAT(rhs_reshape, op::Metadata(expected_metadata));
+  EXPECT_FALSE(rhs_reshape->has_frontend_attributes());
+}
+
+TEST_F(AlgebraicSimplifierTest,
+       RewriteBatchPlusContractingAsReducePreservesMetadata) {
+  constexpr absl::string_view kModuleStr = R"(
+    HloModule m
+    ENTRY test {
+      lhs = f8e4m3fn[8] parameter(0), metadata={op_name="lhs_param"}
+      rhs = f8e4m3fn[8,4] parameter(1), metadata={op_name="rhs_param"},
+        frontend_attributes={rhs_attr="1"}
+      dot0 = bf16[4] dot(lhs, rhs),
+        lhs_contracting_dims={0}, rhs_contracting_dims={0},
+        metadata={op_type="dot_general" op_name="jit(_gemm)/dot_general" source_file="test.py" source_line=44},
+        frontend_attributes={MUST_FUSE="123"},
+        sharding={devices=[2]<=[2]}
+      dot1 = bf16[4] dot(rhs, lhs),
+        lhs_contracting_dims={0}, rhs_contracting_dims={0},
+        metadata={op_type="dot_general" op_name="jit(_gemm)/dot_general" source_file="test.py" source_line=45},
+        frontend_attributes={MUST_FUSE="456"},
+        sharding={devices=[2]<=[2]}
+      ROOT tuple = (bf16[4], bf16[4]) tuple(dot0, dot1)
+    }
+  )";
+  ASSERT_OK_AND_ASSIGN(auto m, ParseAndReturnVerifiedModule(kModuleStr));
+  const HloInstruction* root_tuple = m->entry_computation()->root_instruction();
+  const HloInstruction* orig_dot0 = root_tuple->operand(0);
+  const HloInstruction* orig_dot1 = root_tuple->operand(1);
+  const OpMetadata lhs_param_metadata = orig_dot0->operand(0)->metadata();
+  const OpMetadata rhs_param_metadata = orig_dot0->operand(1)->metadata();
+  const OpMetadata expected_metadata0 = orig_dot0->metadata();
+  const OpMetadata expected_metadata1 = orig_dot1->metadata();
+  ASSERT_THAT(AlgebraicSimplifier(default_options_).Run(m.get()),
+              absl_testing::IsOkAndHolds(true));
+
+  const HloInstruction* new_dot0 =
+      m->entry_computation()->root_instruction()->operand(0);
+  const HloInstruction* lhs_broadcast = nullptr;
+  const HloInstruction* rhs_transpose = nullptr;
+  ASSERT_THAT(
+      new_dot0,
+      GmockMatch(m::Convert(m::Reduce(
+          m::Convert(m::Multiply(
+              m::Broadcast(&lhs_broadcast, m::Convert(m::Parameter(0))),
+              m::Convert(m::Transpose(&rhs_transpose, m::Parameter(1))))),
+          m::Constant()))));
+  auto has_dot0_metadata = op::Metadata(expected_metadata0);
+  auto lhs_param = AllOf(op::Parameter(0), op::Metadata(lhs_param_metadata));
+  auto rhs_param = AllOf(op::Parameter(1), op::Metadata(rhs_param_metadata));
+  auto lhs_broadcast_matcher =
+      AllOf(op::Broadcast(AllOf(op::Convert(lhs_param), has_dot0_metadata)),
+            has_dot0_metadata);
+  auto rhs_convert_matcher =
+      AllOf(op::Convert(AllOf(op::Transpose(rhs_param), has_dot0_metadata)),
+            has_dot0_metadata);
+  auto multiply =
+      AllOf(op::Multiply(lhs_broadcast_matcher, rhs_convert_matcher),
+            has_dot0_metadata);
+  auto reduce =
+      AllOf(op::Reduce(AllOf(op::Convert(multiply), has_dot0_metadata),
+                       AllOf(op::Constant(), op::Metadata(OpMetadata{}))),
+            has_dot0_metadata);
+  EXPECT_THAT(new_dot0, AllOf(op::Convert(reduce), has_dot0_metadata));
+  EXPECT_FALSE(lhs_broadcast->has_frontend_attributes());
+  EXPECT_FALSE(lhs_broadcast->has_sharding());
+  EXPECT_FALSE(rhs_transpose->has_frontend_attributes());
+
+  const HloInstruction* new_dot1 =
+      m->entry_computation()->root_instruction()->operand(1);
+  const HloInstruction* lhs_transpose = nullptr;
+  const HloInstruction* rhs_broadcast = nullptr;
+  const HloInstruction* zero1 = nullptr;
+  ASSERT_THAT(
+      new_dot1,
+      GmockMatch(m::Convert(m::Reduce(
+          m::Convert(m::Multiply(
+              m::Convert(m::Transpose(&lhs_transpose, m::Parameter(1))),
+              m::Broadcast(&rhs_broadcast, m::Convert(m::Parameter(0))))),
+          m::Constant(&zero1)))));
+  EXPECT_THAT(lhs_transpose, op::Metadata(expected_metadata1));
+  EXPECT_FALSE(lhs_transpose->has_frontend_attributes());
+  EXPECT_THAT(rhs_broadcast, op::Metadata(expected_metadata1));
+  EXPECT_FALSE(rhs_broadcast->has_frontend_attributes());
+  EXPECT_FALSE(rhs_broadcast->has_sharding());
+  EXPECT_THAT(zero1, op::Metadata(OpMetadata{}));
 }
 
 }  // namespace
