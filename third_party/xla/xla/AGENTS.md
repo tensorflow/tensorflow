@@ -147,6 +147,24 @@ suggesting, or modifying code within the OpenXLA codebase (everything under
             (`<ranges>`).
         *   Prefer `absl::bit_cast` (`absl/base/casts.h`) over `std::bit_cast`
             for portability across older `libstdc++` sysroots (e.g., GCC 10).
+    *   **Preferred C++20 idioms**:
+        *   Use `= default` for memberwise `operator==` and omit redundant
+            `operator!=` overloads (C++20 synthesizes `!=` from `==`).
+        *   Use defaulted `operator<=>` (`<compare>`) when all members compare
+            lexicographically in declaration order. In headers reachable from
+            CUDA (`.cu.cc`) translation units, prefer a member
+            `auto operator<=>(const T&) const = default;` (or explicitly default
+            `operator==` alongside a `friend operator<=>`) to avoid an
+            NVCC <=13.2 `cudafe++` bug (`nvbug3908399`) where a defaulted
+            `friend operator<=>` emits an undefined `friend operator==`.
+        *   Prefer `std::erase` / `std::erase_if` (from the container's own
+            header, not `<algorithm>`) over the erase-remove idiom,
+            `.contains(key)` over `.find(key) != .end()` on associative
+            containers when the value is not also looked up, and `requires`
+            clauses over `std::enable_if` SFINAE.
+    *   **C++17 compatibility boundaries**: Keep `xla/tsl/` (shared with
+        TensorFlow mobile builds) and external-facing ABI headers under
+        `xla/ffi/api/` compatible with C++17.
     *   **Braces and early returns**: Always enclose `if`, `for`, and `while`
         bodies in `{}` braces, even for single-line statements (preventing macro
         expansion bugs with `ABSL_RETURN_IF_ERROR`), and prefer early returns or
