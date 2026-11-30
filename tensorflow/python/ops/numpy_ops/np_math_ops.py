@@ -1688,9 +1688,13 @@ def _argminmax(fn, a, axis=None, keepdims=False):
   if keepdims:
     if axis is None:
       # NumPy returns an array with every dimension of `a` set to 1.
-      result = array_ops.reshape(
-          result, array_ops.ones_like(array_ops.shape(a))
-      )
+      ndims = a.shape.rank
+      if ndims is not None:
+        result = array_ops.reshape(result, [1] * ndims)
+      else:
+        result = array_ops.reshape(
+            result, array_ops.ones_like(array_ops.shape(a))
+        )
     else:
       result = array_ops.expand_dims(result, axis)
   return result
