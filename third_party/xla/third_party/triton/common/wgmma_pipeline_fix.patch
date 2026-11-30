@@ -10,7 +10,7 @@ clobbers live RS WGMMA input registers when pendings = 1, b/477287509).
 
 --- a/lib/Dialect/TritonGPU/Transforms/Pipeliner/WGMMAPipeline.cpp
 +++ b/lib/Dialect/TritonGPU/Transforms/Pipeliner/WGMMAPipeline.cpp
-@@ -667,6 +667,10 @@
+@@ -667,6 +667,10 @@ static void insertAsyncWarpGroupDotWaitInLoop(
      }
    }
  
@@ -21,7 +21,7 @@ clobbers live RS WGMMA input registers when pendings = 1, b/477287509).
    for (auto asyncDot : llvm::make_first_range(properlyAsyncDots)) {
      // If the dot takes the LHS on registers i, we add a wait for the number
      // of properly async dots in the loop minus one.
-@@ -674,7 +678,8 @@
+@@ -674,7 +678,8 @@ static void insertAsyncWarpGroupDotWaitInLoop(
      // iteration has completed, as to avoid rewriting the registers.
      if (!rsDotNeedsWait(asyncDot, forOp))
        continue;
@@ -31,7 +31,7 @@ clobbers live RS WGMMA input registers when pendings = 1, b/477287509).
      OpBuilder builder(asyncDot);
      builder.setInsertionPointAfter(asyncDot);
      auto newWait = ttng::WarpGroupDotWaitOp::create(
-@@ -696,13 +701,10 @@
+@@ -696,13 +701,10 @@ static void insertAsyncWarpGroupDotWaitInLoop(
    auto lastAsyncDot = properlyAsyncDots.back().first;
    // If the last dot is an RS dot, we don't need to insert a wait
    // as we have already inserted a wait(properlyAsyncDots.size() - 1)
@@ -51,7 +51,7 @@ clobbers live RS WGMMA input registers when pendings = 1, b/477287509).
 
 --- a/python/test/unit/language/test_pipeliner.py
 +++ b/python/test/unit/language/test_pipeliner.py
-@@ -53,7 +53,9 @@
+@@ -53,7 +53,9 @@ def test_wgmma_register_operand_lifetime(device):
      assert loop is not None, sass
      instructions = [line.split("\t")[-1] for line in loop[2].splitlines()]
      assert any("LDSM.16.M88.4" in instruction for instruction in instructions), sass
@@ -65,7 +65,7 @@ clobbers live RS WGMMA input registers when pendings = 1, b/477287509).
 
 --- a/test/TritonGPU/loop-pipeline-hopper.mlir
 +++ b/test/TritonGPU/loop-pipeline-hopper.mlir
-@@ -805,9 +805,8 @@
+@@ -805,9 +805,8 @@ module attributes {"ttg.target" = "cuda:90", "ttg.num-ctas" = 1 : i32, "ttg.num-
      // CHECK:   ttg.async_wait {{.*}} {num = 2 : i32}
      // CHECK:   ttg.local_load
      // CHECK:   ttng.warp_group_dot
@@ -77,7 +77,7 @@ clobbers live RS WGMMA input registers when pendings = 1, b/477287509).
      // CHECK:   ttg.async_copy_global_to_local
      // CHECK:   ttg.async_commit_group
      // CHECK:   ttg.async_copy_global_to_local
-@@ -869,9 +868,8 @@
+@@ -869,9 +868,8 @@ module attributes {"ttg.target" = "cuda:90", "ttg.num-ctas" = 1 : i32, "ttg.num-
      // CHECK: scf.for
      // CHECK:   ttg.async_wait {{.*}} {num = 2 : i32}
      // CHECK:   ttng.warp_group_dot
@@ -89,7 +89,7 @@ clobbers live RS WGMMA input registers when pendings = 1, b/477287509).
      // CHECK:   ttg.async_copy_global_to_local
      // CHECK:   ttg.async_copy_global_to_local
      // CHECK:   ttg.async_commit_group
-@@ -959,10 +957,8 @@
+@@ -959,10 +957,8 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, ttg.targ
      // CHECK:   ttg.local_load
      // CHECK:   ttg.local_load
      // CHECK:   ttng.warp_group_dot

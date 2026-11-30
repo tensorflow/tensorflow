@@ -132,8 +132,6 @@ static void MakeTTGIR(mlir::OpPassManager* pm,
         mlir::createTritonAMDGPUInThreadTranspose());
     pm->addPass(mt::gpu::createTritonGPURemoveLayoutConversions());
   }
-  pm->addNestedPass<mlir::triton::FuncOp>(
-      mlir::createTritonAMDGPUMoveUpPrologueLoads());
   if (use_block_pingpong && num_stages > 1) {
     pm->addPass(mlir::createTritonAMDGPUBlockPingpong({num_stages}));
   }

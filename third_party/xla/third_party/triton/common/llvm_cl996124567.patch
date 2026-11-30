@@ -1,6 +1,6 @@
 --- a/third_party/amd/lib/TritonAMDGPUToLLVM/TritonGPUToLLVM.cpp
 +++ b/third_party/amd/lib/TritonAMDGPUToLLVM/TritonGPUToLLVM.cpp
-@@ -206,16 +206,16 @@ struct ConvertTritonAMDGPUToLLVM
+@@ -209,16 +209,16 @@ struct ConvertTritonAMDGPUToLLVM
      mlir::triton::AMD::populateWarpIdOpToLLVMPattern(typeConverter, targetInfo,
                                                       patterns, commonBenefit);
  

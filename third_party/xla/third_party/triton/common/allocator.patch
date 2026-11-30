@@ -1,6 +1,6 @@
 --- a/python/triton/experimental/gsan/src/AllocatorCommon.h
 +++ b/python/triton/experimental/gsan/src/AllocatorCommon.h
-@@ -232,8 +232,14 @@
+@@ -232,8 +232,14 @@ inline CUresult ensureContext(int device) {
    CUresult res = cuCtxGetCurrent(&ctx);
    if (res != CUDA_SUCCESS)
      return res;
@@ -20,7 +20,7 @@
 
 --- a/python/triton/experimental/gsan/src/GSan.h
 +++ b/python/triton/experimental/gsan/src/GSan.h
-@@ -15,7 +15,7 @@
+@@ -15,7 +15,7 @@ struct LaunchState {
  };
  
  // Allocate 8 TiB per pool

@@ -26,7 +26,7 @@
 
 --- a/third_party/amd/lib/Analysis/RangeAnalysis.cpp
 +++ b/third_party/amd/lib/Analysis/RangeAnalysis.cpp
-@@ -754,6 +754,7 @@ void TritonIntegerRangeAnalysis::visitRegionSuccessors(
+@@ -746,6 +746,7 @@ void TritonIntegerRangeAnalysis::visitRegionSuccessors(
             "expected the same number of successor inputs as operands");
  
      auto valueToLattices = [&](Value v) { return getLatticeElement(v); };
@@ -34,7 +34,7 @@
      unsigned firstIndex = 0;
      if (inputs.size() != lattices.size()) {
        if (!point->isBlockStart()) {
-@@ -767,7 +768,7 @@ void TritonIntegerRangeAnalysis::visitRegionSuccessors(
+@@ -759,7 +760,7 @@ void TritonIntegerRangeAnalysis::visitRegionSuccessors(
                  llvm::map_to_vector(nonSuccessorInputs, valueToLattices);
          visitNonControlFlowArguments(branch, parentSuccessor,
                                       nonSuccessorInputs,
@@ -43,7 +43,7 @@
        } else {
          if (!inputs.empty())
            firstIndex = cast<BlockArgument>(inputs.front()).getArgNumber();
-@@ -779,7 +780,7 @@ void TritonIntegerRangeAnalysis::visitRegionSuccessors(
+@@ -771,7 +772,7 @@ void TritonIntegerRangeAnalysis::visitRegionSuccessors(
                  llvm::map_to_vector(nonSuccessorInputs, valueToLattices);
          visitNonControlFlowArguments(branch, RegionSuccessor(region),
                                       nonSuccessorInputs,

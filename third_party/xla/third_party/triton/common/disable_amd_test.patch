@@ -4,7 +4,7 @@ would not be able to get run on presubmit anyway.
 
 --- a/python/test/unit/language/test_compile_only.py
 +++ b/python/test/unit/language/test_compile_only.py
-@@ -94,6 +94,7 @@
+@@ -94,6 +94,7 @@ def test_compile_only_sm100() -> None:
      assert k.asm["cubin"] != b""
  
  
@@ -12,7 +12,7 @@ would not be able to get run on presubmit anyway.
  @pytest.mark.parametrize("arch", ["gfx942", "gfx950"])
  @pytest.mark.parametrize("transpose", [False, True])
  def test_compile_only_amd_static_lds_metadata(arch, transpose):
-@@ -565,6 +566,7 @@
+@@ -565,6 +566,7 @@ def test_signature_ordering():
      triton.compile(src=src, target=target)
  
  
