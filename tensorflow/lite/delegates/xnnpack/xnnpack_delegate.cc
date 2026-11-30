@@ -86,6 +86,7 @@ const float kConstantClampData = 0.f;
 
 constexpr char kOdmlSDPA[] = "odml.scaled_dot_product_attention";
 constexpr char kOdmlRmsNorm[] = "odml.rms_norm";
+constexpr char kOdmlSwiglu[] = "odml.swiglu";
 
 // Use this to create a maybe unique_ptr that owns its data.
 auto kOwned = [](auto* v) { delete v; };
@@ -3518,6 +3519,12 @@ class Subgraph {
               context->tensors_size, composite_params->attributes,
               composite_params->attributes_size, input_output_tensors,
               enable_fp16);
+        } else if (strcmp(composite_params->name, kOdmlSwiglu) == 0) {
+          return VisitSwigluCompositeNode(
+              subgraph, logging_context, node_index, node, context->tensors,
+              context->tensors_size, composite_params->attributes,
+              composite_params->attributes_size, input_output_tensors,
+              enable_fp16);
         } else {
 #ifdef XNNPACK_DELEGATE_ENABLE_LOGGING
           TF_LITE_KERNEL_LOG(context,
@@ -6853,6 +6860,294 @@ class Subgraph {
                                 xnn_output_id, /*flags=*/0));
         }
       }
+    }
+
+    return kTfLiteOk;
+  }
+
+  // Lowers `odml.swiglu` STABLEHLO_COMPOSITE into XNNPACK subgraph ops:
+  //   1. Split (1-input form `[..., 2*N]` only):
+  //        `gate, up = xnn_define_even_split(x, split_dim=-1)`
+  //      (2-input form uses `gate = input[0]`, `up = input[1]` directly.)
+  //   2. Gate activation (selected by `activation` attribute):
+  //      - `"silu"` (default):
+  //          `sig = xnn_unary_sigmoid(gate)`
+  //          `act_gate = xnn_binary_multiply(gate, sig)`
+  //      - `"gelu_tanh"` / `"gelu_pytorch_tanh"`:
+  //          `act_gate = xnn_unary_approxgelu(gate)`
+  //      - `"gelu"`:
+  //          `act_gate = xnn_unary_gelu(gate)`
+  //   3. Gated product:
+  //        `output = xnn_binary_multiply(act_gate, up)`
+  static TfLiteStatus VisitSwigluCompositeNode(
+      xnn_subgraph_t subgraph, TfLiteContext* logging_context, int node_index,
+      TfLiteNode* node, const TfLiteTensor* tensors, size_t tensors_size,
+      const uint8_t* buffer, const size_t buffer_size,
+      const std::unordered_map<int, uint32_t>& input_output_tensors,
+      bool enable_fp16) {
+    TF_LITE_ENSURE_STATUS(CheckNumInputsAndOutputs(
+        logging_context, node, 1, 2, 1, BuiltinOperator_STABLEHLO_COMPOSITE,
+        node_index));
+
+    const int input0_id = node->inputs->data[0];
+    const int output_id = node->outputs->data[0];
+    if (input0_id < 0 || static_cast<size_t>(input0_id) >= tensors_size ||
+        output_id < 0 || static_cast<size_t>(output_id) >= tensors_size) {
+      TF_LITE_MAYBE_KERNEL_LOG(
+          logging_context, "invalid tensor index in odml.swiglu operator #%d",
+          node_index);
+      return kTfLiteError;
+    }
+    const TfLiteTensor& input0_tensor = tensors[input0_id];
+    const TfLiteTensor& output_tensor = tensors[output_id];
+
+    TF_LITE_ENSURE_STATUS(CheckTensorFloatType(logging_context, input0_tensor,
+                                               input0_id, node_index));
+    if (input0_tensor.dims == nullptr || output_tensor.dims == nullptr) {
+      TF_LITE_MAYBE_KERNEL_LOG(
+          logging_context, "missing tensor shape in odml.swiglu operator #%d",
+          node_index);
+      return kTfLiteError;
+    }
+    TF_LITE_ENSURE_STATUS(
+        CheckTensorShape(logging_context, input0_tensor, /*min_num_dims=*/1,
+                         /*max_num_dims=*/XNN_MAX_TENSOR_DIMS, input0_id,
+                         BuiltinOperator_STABLEHLO_COMPOSITE, node_index));
+    TF_LITE_ENSURE_STATUS(CheckTensorFloatType(logging_context, output_tensor,
+                                               output_id, node_index));
+    TF_LITE_ENSURE_STATUS(
+        CheckTensorShape(logging_context, output_tensor, /*min_num_dims=*/1,
+                         /*max_num_dims=*/XNN_MAX_TENSOR_DIMS, output_id,
+                         BuiltinOperator_STABLEHLO_COMPOSITE, node_index));
+    if (input0_tensor.type != output_tensor.type) {
+      TF_LITE_MAYBE_KERNEL_LOG(
+          logging_context,
+          "unsupported mixed types in odml.swiglu operator #%d", node_index);
+      return kTfLiteError;
+    }
+
+    const bool has_second_input =
+        node->inputs->size >= 2 &&
+        node->inputs->data[1] != kTfLiteOptionalTensor;
+    if (has_second_input) {
+      const int input1_id = node->inputs->data[1];
+      if (input1_id < 0 || static_cast<size_t>(input1_id) >= tensors_size) {
+        TF_LITE_MAYBE_KERNEL_LOG(
+            logging_context,
+            "invalid second input tensor index (%d) in odml.swiglu operator "
+            "#%d",
+            input1_id, node_index);
+        return kTfLiteError;
+      }
+      const TfLiteTensor& input1_tensor = tensors[input1_id];
+      TF_LITE_ENSURE_STATUS(CheckTensorFloatType(logging_context, input1_tensor,
+                                                 input1_id, node_index));
+      if (input1_tensor.dims == nullptr) {
+        TF_LITE_MAYBE_KERNEL_LOG(
+            logging_context,
+            "missing second input shape in odml.swiglu operator #%d",
+            node_index);
+        return kTfLiteError;
+      }
+      TF_LITE_ENSURE_STATUS(
+          CheckTensorShape(logging_context, input1_tensor, /*min_num_dims=*/1,
+                           /*max_num_dims=*/XNN_MAX_TENSOR_DIMS, input1_id,
+                           BuiltinOperator_STABLEHLO_COMPOSITE, node_index));
+      if (input1_tensor.type != input0_tensor.type) {
+        TF_LITE_MAYBE_KERNEL_LOG(
+            logging_context,
+            "unsupported mixed second input type in odml.swiglu operator #%d",
+            node_index);
+        return kTfLiteError;
+      }
+      if (!HaveSameShapes(&input0_tensor, &output_tensor) ||
+          !HaveSameShapes(&input1_tensor, &output_tensor)) {
+        TF_LITE_MAYBE_KERNEL_LOG(
+            logging_context,
+            "mismatching input and output shapes in odml.swiglu operator #%d",
+            node_index);
+        return kTfLiteError;
+      }
+    } else {
+      const int rank = NumDimensions(&input0_tensor);
+      if (rank != NumDimensions(&output_tensor)) {
+        TF_LITE_MAYBE_KERNEL_LOG(
+            logging_context,
+            "mismatching input and output ranks in odml.swiglu operator #%d",
+            node_index);
+        return kTfLiteError;
+      }
+      for (int i = 0; i < rank - 1; ++i) {
+        if (SizeOfDimension(&input0_tensor, i) !=
+            SizeOfDimension(&output_tensor, i)) {
+          TF_LITE_MAYBE_KERNEL_LOG(
+              logging_context,
+              "mismatching leading dimensions in odml.swiglu operator #%d",
+              node_index);
+          return kTfLiteError;
+        }
+      }
+      const int in_last = SizeOfDimension(&input0_tensor, rank - 1);
+      const int out_last = SizeOfDimension(&output_tensor, rank - 1);
+      if (out_last <= 0 || in_last % 2 != 0 || in_last / 2 != out_last) {
+        TF_LITE_MAYBE_KERNEL_LOG(
+            logging_context,
+            "unsupported split dimensions (%d -> %d) in odml.swiglu operator "
+            "#%d",
+            in_last, out_last, node_index);
+        return kTfLiteError;
+      }
+    }
+
+    enum class GluActivation { kSilu, kGeluTanh, kGelu };
+    GluActivation activation = GluActivation::kSilu;
+    if (buffer != nullptr && buffer_size > 0) {
+      if (!flexbuffers::VerifyBuffer(buffer, buffer_size)) {
+        TF_LITE_MAYBE_KERNEL_LOG(
+            logging_context,
+            "malformed attributes flexbuffer in odml.swiglu operator #%d",
+            node_index);
+        return kTfLiteError;
+      }
+      const flexbuffers::Reference root =
+          flexbuffers::GetRoot(buffer, buffer_size);
+      if (!root.IsMap()) {
+        TF_LITE_MAYBE_KERNEL_LOG(
+            logging_context, "non-map attributes in odml.swiglu operator #%d",
+            node_index);
+        return kTfLiteError;
+      }
+      const flexbuffers::Map flexbuffer_map = root.AsMap();
+      const flexbuffers::TypedVector keys = flexbuffer_map.Keys();
+      for (size_t i = 0; i < keys.size(); ++i) {
+        const char* key = keys[i].AsKey();
+        if (key == nullptr ||
+            (strcmp(key, "gate_size") != 0 && strcmp(key, "activation") != 0)) {
+          TF_LITE_MAYBE_KERNEL_LOG(
+              logging_context,
+              "unsupported attribute \"%s\" in odml.swiglu operator #%d",
+              key != nullptr ? key : "", node_index);
+          return kTfLiteError;
+        }
+      }
+      const flexbuffers::Reference gate_size_ref = flexbuffer_map["gate_size"];
+      if (!gate_size_ref.IsNull()) {
+        if (!gate_size_ref.IsInt()) {
+          TF_LITE_MAYBE_KERNEL_LOG(
+              logging_context,
+              "non-integer gate_size attribute in odml.swiglu operator #%d",
+              node_index);
+          return kTfLiteError;
+        }
+        const int64_t gate_size = gate_size_ref.AsInt64();
+        const int out_last =
+            SizeOfDimension(&output_tensor, NumDimensions(&output_tensor) - 1);
+        if (gate_size <= 0 || gate_size != out_last) {
+          TF_LITE_MAYBE_KERNEL_LOG(
+              logging_context,
+              "unsupported gate_size attribute (%lld) in odml.swiglu operator "
+              "#%d",
+              static_cast<long long>(gate_size), node_index);
+          return kTfLiteError;
+        }
+      }
+      const flexbuffers::Reference act_ref = flexbuffer_map["activation"];
+      if (!act_ref.IsNull()) {
+        if (!act_ref.IsString()) {
+          TF_LITE_MAYBE_KERNEL_LOG(
+              logging_context,
+              "non-string activation attribute in odml.swiglu operator #%d",
+              node_index);
+          return kTfLiteError;
+        }
+        const std::string act_str = act_ref.AsString().str();
+        if (act_str == "silu") {
+          activation = GluActivation::kSilu;
+        } else if (act_str == "gelu_tanh" || act_str == "gelu_pytorch_tanh") {
+          activation = GluActivation::kGeluTanh;
+        } else if (act_str == "gelu") {
+          activation = GluActivation::kGelu;
+        } else {
+          TF_LITE_MAYBE_KERNEL_LOG(
+              logging_context,
+              "unsupported activation attribute \"%s\" in odml.swiglu operator "
+              "#%d",
+              act_str.c_str(), node_index);
+          return kTfLiteError;
+        }
+      }
+    }
+
+    if (subgraph != nullptr) {
+      const uint32_t xnn_input0_id = input_output_tensors.at(input0_id);
+      const uint32_t xnn_output_id = input_output_tensors.at(output_id);
+      const xnn_datatype datatype =
+          (enable_fp16 || input0_tensor.type == kTfLiteFloat16)
+              ? xnn_datatype_fp16
+              : xnn_datatype_fp32;
+
+      auto define_temp_tensor = [&](uint32_t* id) {
+        return xnn_define_tensor_value(subgraph, datatype, /*num_dims=*/0,
+                                       /*dims=*/nullptr, /*data=*/nullptr,
+                                       XNN_INVALID_VALUE_ID, /*flags=*/0, id);
+      };
+
+      uint32_t gate_id = XNN_INVALID_VALUE_ID;
+      uint32_t up_id = XNN_INVALID_VALUE_ID;
+      if (has_second_input) {
+        gate_id = xnn_input0_id;
+        up_id = input_output_tensors.at(node->inputs->data[1]);
+      } else {
+        TF_LITE_ENSURE_EQ(logging_context, xnn_status_success,
+                          define_temp_tensor(&gate_id));
+        TF_LITE_ENSURE_EQ(logging_context, xnn_status_success,
+                          define_temp_tensor(&up_id));
+        const uint32_t split_outputs[2] = {gate_id, up_id};
+        TF_LITE_ENSURE_EQ(
+            logging_context, xnn_status_success,
+            xnn_define_even_split(subgraph, /*split_dim=*/-1, xnn_input0_id,
+                                  /*num_outputs=*/2, split_outputs,
+                                  /*flags=*/0));
+      }
+
+      uint32_t act_gate_id = XNN_INVALID_VALUE_ID;
+      TF_LITE_ENSURE_EQ(logging_context, xnn_status_success,
+                        define_temp_tensor(&act_gate_id));
+      switch (activation) {
+        case GluActivation::kSilu: {
+          uint32_t sig_id = XNN_INVALID_VALUE_ID;
+          TF_LITE_ENSURE_EQ(logging_context, xnn_status_success,
+                            define_temp_tensor(&sig_id));
+          TF_LITE_ENSURE_EQ(
+              logging_context, xnn_status_success,
+              xnn_define_unary(subgraph, xnn_unary_sigmoid, /*params=*/nullptr,
+                               gate_id, sig_id, /*flags=*/0));
+          TF_LITE_ENSURE_EQ(
+              logging_context, xnn_status_success,
+              xnn_define_binary(subgraph, xnn_binary_multiply,
+                                /*params=*/nullptr, gate_id, sig_id,
+                                act_gate_id, /*flags=*/0));
+          break;
+        }
+        case GluActivation::kGeluTanh:
+          TF_LITE_ENSURE_EQ(
+              logging_context, xnn_status_success,
+              xnn_define_unary(subgraph, xnn_unary_approxgelu,
+                               /*params=*/nullptr, gate_id, act_gate_id,
+                               /*flags=*/0));
+          break;
+        case GluActivation::kGelu:
+          TF_LITE_ENSURE_EQ(
+              logging_context, xnn_status_success,
+              xnn_define_unary(subgraph, xnn_unary_gelu, /*params=*/nullptr,
+                               gate_id, act_gate_id, /*flags=*/0));
+          break;
+      }
+
+      TF_LITE_ENSURE_EQ(
+          logging_context, xnn_status_success,
+          xnn_define_binary(subgraph, xnn_binary_multiply, /*params=*/nullptr,
+                            act_gate_id, up_id, xnn_output_id, /*flags=*/0));
     }
 
     return kTfLiteOk;
