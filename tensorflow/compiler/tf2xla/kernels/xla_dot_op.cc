@@ -16,7 +16,6 @@ limitations under the License.
 #include <optional>
 #include <string>
 
-#include "tensorflow/compiler/tf2xla/mlir_xla_op_kernel.h"
 #include "tensorflow/compiler/tf2xla/type_util.h"
 #include "tensorflow/compiler/tf2xla/xla_op_kernel.h"
 #include "tensorflow/compiler/tf2xla/xla_op_registry.h"
@@ -72,7 +71,7 @@ class XlaDotOp : public XlaOpKernel {
   void operator=(const XlaDotOp&) = delete;
 };
 
-REGISTER_XLA_OP(Name("XlaDot"), MlirXlaOpKernel);
+REGISTER_XLA_OP(Name("XlaDot"), XlaDotOp);
 
 class XlaDotV2Op : public XlaDotOp {
  public:
@@ -91,7 +90,7 @@ class XlaDotV2Op : public XlaDotOp {
   void operator=(const XlaDotV2Op&) = delete;
 };
 
-REGISTER_XLA_OP(Name("XlaDotV2"), MlirXlaOpKernel);
+REGISTER_XLA_OP(Name("XlaDotV2"), XlaDotV2Op);
 
 }  // namespace
 }  // namespace tensorflow
