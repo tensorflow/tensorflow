@@ -164,6 +164,20 @@ void DynamicallyQuantizedFullyConnectedTester::Test(TfLiteDelegate* delegate) {
 
   ASSERT_EQ(delegate_interpreter->ModifyGraphWithDelegate(delegate), kTfLiteOk);
 
+  if (!block_shape_.empty()) {
+    bool is_delegated = false;
+    for (int node_idx : delegate_interpreter->execution_plan()) {
+      const auto* node_and_reg =
+          delegate_interpreter->node_and_registration(node_idx);
+      ASSERT_NE(node_and_reg, nullptr);
+      if (node_and_reg->first.delegate == delegate) {
+        is_delegated = true;
+        break;
+      }
+    }
+    EXPECT_EQ(is_delegated, expect_delegated_);
+  }
+
   if (weights_cache_ != nullptr) {
     TfLiteXNNPackDelegateWeightsCacheFinalizeSoft(weights_cache_);
   }
@@ -208,17 +222,51 @@ std::vector<char> DynamicallyQuantizedFullyConnectedTester::CreateTfLiteModel()
   std::generate(bias_data.begin(), bias_data.end(), std::ref(bias_rng));
 
   /****************************** Define buffers ******************************/
-  const std::array<flatbuffers::Offset<Buffer>, 3> buffersq{{
-      CreateBuffer(builder, builder.CreateVector({})),
-      CreateBuffer(builder,
-                   builder.CreateVector(
-                       reinterpret_cast<const uint8_t*>(filter_data.data()),
-                       sizeof(int8_t) * filter_data.size())),
-      CreateBuffer(builder,
-                   builder.CreateVector(
-                       reinterpret_cast<const uint8_t*>(bias_data.data()),
-                       sizeof(float) * bias_data.size())),
-  }};
+  std::vector<flatbuffers::Offset<Buffer>> buffersq;
+  buffersq.push_back(CreateBuffer(builder, builder.CreateVector({})));
+  buffersq.push_back(CreateBuffer(
+      builder,
+      builder.CreateVector(reinterpret_cast<const uint8_t*>(filter_data.data()),
+                           sizeof(int8_t) * filter_data.size())));
+  buffersq.push_back(CreateBuffer(
+      builder,
+      builder.CreateVector(reinterpret_cast<const uint8_t*>(bias_data.data()),
+                           sizeof(float) * bias_data.size())));
+  int32_t blockwise_scale_buffer_idx = -1;
+  int32_t blockwise_zp_buffer_idx = -1;
+  std::vector<int32_t> blockwise_scale_shape;
+  if (!block_shape_.empty()) {
+    EXPECT_EQ(block_shape_.size(), 2);
+    const int32_t out_blocks =
+        (OutputChannels() + block_shape_[0] - 1) / block_shape_[0];
+    const int32_t in_blocks =
+        (InputChannels() + block_shape_[1] - 1) / block_shape_[1];
+    blockwise_scale_shape = {out_blocks, in_blocks};
+    const int32_t num_scales = out_blocks * in_blocks;
+    blockwise_scale_buffer_idx = static_cast<int32_t>(buffersq.size());
+    if (blockwise_scale_type_ == TensorType_FLOAT16) {
+      std::vector<uint16_t> scale_fp16(
+          num_scales, fp16_ieee_from_fp32_value(FilterScale()));
+      buffersq.push_back(CreateBuffer(
+          builder, builder.CreateVector(
+                       reinterpret_cast<const uint8_t*>(scale_fp16.data()),
+                       sizeof(uint16_t) * scale_fp16.size())));
+    } else {
+      std::vector<float> scale_fp32(num_scales, FilterScale());
+      buffersq.push_back(CreateBuffer(
+          builder, builder.CreateVector(
+                       reinterpret_cast<const uint8_t*>(scale_fp32.data()),
+                       sizeof(float) * scale_fp32.size())));
+    }
+    if (blockwise_zero_point_) {
+      blockwise_zp_buffer_idx = static_cast<int32_t>(buffersq.size());
+      std::vector<int8_t> zp_int8(num_scales, 0);
+      buffersq.push_back(CreateBuffer(
+          builder,
+          builder.CreateVector(reinterpret_cast<const uint8_t*>(zp_int8.data()),
+                               sizeof(int8_t) * zp_int8.size())));
+    }
+  }
 
   /****************************** Define tensors ******************************/
   const std::array<int32_t, 2> filter_shape{
@@ -226,45 +274,84 @@ std::vector<char> DynamicallyQuantizedFullyConnectedTester::CreateTfLiteModel()
   const std::array<int32_t, 1> bias_shape{{OutputChannels()}};
   const std::vector<int32_t> output_shape = OutputShape();
   std::vector<flatbuffers::Offset<Tensor>> tensors;
+  int32_t blockwise_scale_tensor_idx = -1;
+  int32_t blockwise_zp_tensor_idx = -1;
+  if (!block_shape_.empty()) {
+    blockwise_scale_tensor_idx = static_cast<int32_t>(tensors.size());
+    tensors.emplace_back(CreateTensor(
+        builder,
+        builder.CreateVector<int32_t>(blockwise_scale_shape.data(),
+                                      blockwise_scale_shape.size()),
+        blockwise_scale_type_, /*buffer=*/blockwise_scale_buffer_idx));
+    if (blockwise_zero_point_) {
+      blockwise_zp_tensor_idx = static_cast<int32_t>(tensors.size());
+      tensors.emplace_back(CreateTensor(
+          builder,
+          builder.CreateVector<int32_t>(blockwise_scale_shape.data(),
+                                        blockwise_scale_shape.size()),
+          TensorType_INT8, /*buffer=*/blockwise_zp_buffer_idx));
+    }
+  }
+  const int32_t input_tensor_idx = static_cast<int32_t>(tensors.size());
   tensors.emplace_back(CreateTensor(
       builder,
       builder.CreateVector<int32_t>(InputShape().data(), InputShape().size()),
       Float16() ? TensorType_FLOAT16 : TensorType_FLOAT32, /*buffer=*/0));
-  tflite::TensorType filter_tensor_type;
-  std::vector<float> filter_scale;
-  std::vector<int64_t> filter_zero_point;
-  switch (WeightsType()) {
-    case WeightsType::kChannelWiseQuantizedInt4:
-      filter_tensor_type = tflite::TensorType_INT4;
-      filter_scale.assign(OutputChannels(), FilterScale());
-      filter_zero_point.assign(OutputChannels(), 0);
-      break;
-    case WeightsType::kChannelWiseQuantizedInt8:
-      filter_tensor_type = tflite::TensorType_INT8;
-      filter_scale.assign(OutputChannels(), FilterScale());
-      filter_zero_point.assign(OutputChannels(), 0);
-      break;
-    case WeightsType::kTensorWiseQuantizedInt8: {
-      filter_tensor_type = tflite::TensorType_INT8;
-      filter_scale = {FilterScale()};
-      filter_zero_point = {0};
-      break;
+  const int32_t filter_tensor_idx = static_cast<int32_t>(tensors.size());
+  if (!block_shape_.empty()) {
+    auto details = CreateBlockwiseQuantization(
+        builder, /*scales=*/blockwise_scale_tensor_idx,
+        /*zero_points=*/blockwise_zp_tensor_idx,
+        /*block_size=*/0,
+        builder.CreateVector<int32_t>(block_shape_.data(),
+                                      block_shape_.size()));
+    tensors.emplace_back(CreateTensor(
+        builder,
+        builder.CreateVector<int32_t>(filter_shape.data(), filter_shape.size()),
+        TensorType_INT4, /*buffer=*/1, /*name=*/0,
+        CreateQuantizationParameters(
+            builder, /*min=*/0, /*max=*/0, /*scale=*/0, /*zero_point=*/0,
+            QuantizationDetails_BlockwiseQuantization, details.Union())));
+  } else {
+    tflite::TensorType filter_tensor_type;
+    std::vector<float> filter_scale;
+    std::vector<int64_t> filter_zero_point;
+    switch (WeightsType()) {
+      case WeightsType::kChannelWiseQuantizedInt4:
+        filter_tensor_type = tflite::TensorType_INT4;
+        filter_scale.assign(OutputChannels(), FilterScale());
+        filter_zero_point.assign(OutputChannels(), 0);
+        break;
+      case WeightsType::kChannelWiseQuantizedInt8:
+        filter_tensor_type = tflite::TensorType_INT8;
+        filter_scale.assign(OutputChannels(), FilterScale());
+        filter_zero_point.assign(OutputChannels(), 0);
+        break;
+      case WeightsType::kTensorWiseQuantizedInt8: {
+        filter_tensor_type = tflite::TensorType_INT8;
+        filter_scale = {FilterScale()};
+        filter_zero_point = {0};
+        break;
+      }
     }
+    tensors.emplace_back(CreateTensor(
+        builder,
+        builder.CreateVector<int32_t>(filter_shape.data(), filter_shape.size()),
+        filter_tensor_type, /*buffer=*/1, /*name=*/0,
+        CreateQuantizationParameters(
+            builder, /*min=*/0, /*max=*/0,
+            builder.CreateVector<float>(filter_scale),
+            builder.CreateVector<int64_t>(filter_zero_point))));
   }
-  tensors.emplace_back(CreateTensor(
-      builder,
-      builder.CreateVector<int32_t>(filter_shape.data(), filter_shape.size()),
-      filter_tensor_type, /*buffer=*/1, /*name=*/0,
-      CreateQuantizationParameters(
-          builder, /*min=*/0, /*max=*/0,
-          builder.CreateVector<float>(filter_scale),
-          builder.CreateVector<int64_t>(filter_zero_point))));
+  int32_t bias_tensor_idx = -1;
   if (HasBias()) {
+    bias_tensor_idx = static_cast<int32_t>(tensors.size());
     tensors.emplace_back(CreateTensor(
         builder,
         builder.CreateVector<int32_t>(bias_shape.data(), bias_shape.size()),
         TensorType_FLOAT32, /*buffer=*/2));
   }
+  const int32_t output_tensor_idx = static_cast<int32_t>(tensors.size());
   tensors.emplace_back(CreateTensor(
       builder,
       builder.CreateVector<int32_t>(output_shape.data(), output_shape.size()),
@@ -276,14 +363,11 @@ std::vector<char> DynamicallyQuantizedFullyConnectedTester::CreateTfLiteModel()
           builder, Activation(), FullyConnectedOptionsWeightsFormat_DEFAULT,
           KeepDims(), /*asymmetric_quantize_inputs=*/true);
 
-  std::vector<int32_t> op_inputs{{static_cast<int32_t>(tensors.size()) - 3,
-                                  static_cast<int32_t>(tensors.size()) - 2}};
+  std::vector<int32_t> op_inputs{input_tensor_idx, filter_tensor_idx};
   if (HasBias()) {
-    op_inputs.insert(op_inputs.begin(),
-                     static_cast<int32_t>(tensors.size()) - 4);
+    op_inputs.push_back(bias_tensor_idx);
   }
-  const std::array<int32_t, 1> op_outputs{
-      {static_cast<int32_t>(tensors.size()) - 1}};
+  const std::array<int32_t, 1> op_outputs{{output_tensor_idx}};
   operators.emplace_back(CreateOperator(
       builder, /*opcode_index=*/0,
       builder.CreateVector<int32_t>(op_inputs.data(), op_inputs.size()),
@@ -291,10 +375,8 @@ std::vector<char> DynamicallyQuantizedFullyConnectedTester::CreateTfLiteModel()
       BuiltinOptions_FullyConnectedOptions, fully_connected_options.Union()));
 
   /****************************** Define subgraph *****************************/
-  const std::array<int32_t, 1> subgraph_inputs{
-      {static_cast<int>(tensors.size()) - 3 - static_cast<int>(HasBias())}};
-  const std::array<int32_t, 1> subgraph_outputs{
-      {static_cast<int>(tensors.size()) - 1}};
+  const std::array<int32_t, 1> subgraph_inputs{{input_tensor_idx}};
+  const std::array<int32_t, 1> subgraph_outputs{{output_tensor_idx}};
   flatbuffers::Offset<SubGraph> subgraph = CreateSubGraph(
       builder, builder.CreateVector(tensors.data(), tensors.size()),
       builder.CreateVector<int32_t>(subgraph_inputs.data(),
