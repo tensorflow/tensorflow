@@ -78,6 +78,7 @@ limitations under the License.
 #include "xla/backends/gpu/hlo/transforms/add_tracking_suffix_to_instruction_names.h"
 #include "xla/backends/gpu/hlo/transforms/algebraic_simplifier.h"
 #include "xla/backends/gpu/hlo/transforms/algorithm_checker.h"
+#include "xla/backends/gpu/hlo/transforms/alias_passthrough_params.h"
 #include "xla/backends/gpu/hlo/transforms/async_wrapper.h"
 #include "xla/backends/gpu/hlo/transforms/block_scaling_rewriter.h"
 #include "xla/backends/gpu/hlo/transforms/collective_ptable_stats_collection.h"
@@ -101,7 +102,9 @@ limitations under the License.
 #include "xla/backends/gpu/hlo/transforms/collectives/legalize_collective_domain.h"
 #include "xla/backends/gpu/hlo/transforms/collectives/reduce_scatter_combiner.h"
 #include "xla/backends/gpu/hlo/transforms/config_assigner_pass.h"
+#include "xla/backends/gpu/hlo/transforms/constant_fill_copy_rewriter.h"
 #include "xla/backends/gpu/hlo/transforms/convert_triton_gemm_config.h"
+#include "xla/backends/gpu/hlo/transforms/copy_fusion.h"
 #include "xla/backends/gpu/hlo/transforms/cublas_pad_for_gemms.h"
 #include "xla/backends/gpu/hlo/transforms/deviceless_estimate_cub_sort_scratch_size.h"
 #include "xla/backends/gpu/hlo/transforms/dot_algorithm_rewriter.h"
@@ -239,6 +242,7 @@ limitations under the License.
 #include "xla/hlo/transforms/host_offloader.h"
 #include "xla/hlo/transforms/host_offloading_prepare.h"
 #include "xla/hlo/transforms/layout_assignment.h"
+#include "xla/hlo/transforms/loop_schedule_linearizer.h"
 #include "xla/hlo/transforms/operand_upcaster.h"
 #include "xla/hlo/transforms/propagate_call_metadata.h"
 #include "xla/hlo/transforms/simplifiers/algebraic_simplifier.h"
@@ -309,7 +313,6 @@ limitations under the License.
 #include "xla/service/gpu/kernel_reuse_cache.h"
 #include "xla/service/gpu/kernel_reuse_cache.pb.h"
 #include "xla/service/gpu/metrics.h"
-#include "xla/service/gpu/pre_scheduling_copy_insertion_pipeline.h"
 #include "xla/service/gpu/stream_executor_util.h"
 #include "xla/service/gpu_topology.h"
 #include "xla/service/hlo.pb.h"
@@ -1946,12 +1949,43 @@ absl::Status GpuCompiler::OptimizeHloModule(
 absl::Status GpuCompiler::RunPreSchedulingCopyInsertion(
     HloModule& hlo_module, const se::DeviceDescription& device_description,
     const GpuAliasInfo* alias_info) {
+  // In some cases, we have to place the result of an instruction in a temporary
+  // buffer. For instance, the buffer that holds an external parameter is
+  // assumed immutable at this point, and should not be reused for output
+
+  // Therefore, in that case, we set the output to be a copy of the parameter.
+  HloPassPipeline pipeline("pre-scheduling-copy-insertion");
+  HloVerifierOpts opts =
+      HloVerifierOpts{}.MakeLayoutSensitive().WithInstructionCanChangeLayout(
+          LayoutAssignment::InstructionCanChangeLayout);
+  auto verifier_metadata =
+      std::make_unique<CpuGpuVerifierMetadata>(std::move(opts));
+  pipeline.AddInvariantCheckerDebug<HloVerifier>(std::move(verifier_metadata),
+                                                 "hlo verifier (debug)");
+
+  // Copy insertion should be performed immediately before IR emission to avoid
+  // inserting unnecessary copies (later pass adds an instruction which
+  // materializes the value) or missing a necessary copy (later pass removes an
+  // instruction which materializes the value). DCE must be run immediately
+  // before (and sometime after) copy insertion, to avoid dead code from
+  // interfering with the rewrites.
+  pipeline.AddPass<HloDCE>();
+  if (hlo_module.config().alias_passthrough_params()) {
+    pipeline.AddPass<AliasPassthroughParams>();
+  }
+  pipeline.AddPass<LoopScheduleLinearizer>(alias_info);
+
+  pipeline.AddPass<CopyInsertion>(alias_info);
+
+  pipeline.AddPass<ConstantFillCopyRewriter>();
+  pipeline.AddPass<CopyFusion>(device_description);
+  pipeline.AddPass<SanitizeConstantNames>();
+
   // Computations wrapped by the stream-annotation async wrappers run on the
   // parallel execution thread. Copy insertion is required for correctness
   // there too (e.g. in-place loop-carried updates in while loops need copies
   // or ordering edges), so run the pipeline on both threads.
-  return PreSchedulingCopyInsertionPipeline(hlo_module.config(), alias_info,
-                                            device_description)
+  return pipeline
       .Run(&hlo_module, {HloInstruction::kMainExecutionThread,
                          HloInstruction::kParallelExecutionThread})
       .status();
