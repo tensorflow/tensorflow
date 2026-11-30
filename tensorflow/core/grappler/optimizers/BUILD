@@ -345,6 +345,22 @@ tf_cuda_cc_test(
     ],
 )
 
+tf_cc_test(
+    name = "arithmetic_optimizer_fold_transpose_into_matmul_test",
+    size = "small",
+    srcs = ["arithmetic_optimizer_fold_transpose_into_matmul_test.cc"],
+    deps = [
+        ":arithmetic_optimizer",
+        ":arithmetic_optimizer_test_utils",
+        "//tensorflow/core:protos_all_cc",
+        "//tensorflow/core:test",
+        "//tensorflow/core:test_main",
+        "//tensorflow/core/grappler:grappler_item",
+        "//tensorflow/core/grappler:utils",
+        "@com_google_absl//absl/strings",
+    ],
+)
+
 cc_library(
     name = "common_subgraph_elimination",
     srcs = ["common_subgraph_elimination.cc"],
