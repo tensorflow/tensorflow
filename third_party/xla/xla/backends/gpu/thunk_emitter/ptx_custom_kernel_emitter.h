@@ -28,13 +28,13 @@ class HloCustomCallInstruction;
 namespace gpu {
 
 class Thunk;
-class IrEmitterContext;
+class ThunkEmitterContext;
 
 // Emit a platform-specific custom kernel thunk for PTX custom calls.
 // This function has separate implementations for CUDA and ROCm backends,
 // selected at build time via conditional compilation in BUILD rules.
 absl::StatusOr<std::unique_ptr<Thunk>> EmitPtxCustomKernelThunk(
-    const HloCustomCallInstruction* instr, IrEmitterContext* context);
+    const HloCustomCallInstruction* instr, ThunkEmitterContext* context);
 
 }  // namespace gpu
 }  // namespace xla

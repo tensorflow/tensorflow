@@ -22,9 +22,9 @@ limitations under the License.
 #include "mlir/IR/MLIRContext.h"
 #include "mlir/IR/OwningOpRef.h"
 #include "xla/backends/gpu/codegen/fusion_emitter.h"
+#include "xla/backends/gpu/thunk_emitter/thunk_emitter_context.h"
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/service/buffer_assignment.h"
-#include "xla/service/gpu/ir_emitter_context.h"
 #include "xla/service/gpu/launch_dimensions.h"
 
 namespace xla::gpu {
@@ -39,8 +39,9 @@ CreateSliceToDynamicMlirModule(mlir::MLIRContext& mlir_context,
                                const LaunchDimensions& launch_dimensions);
 
 // Emits the kernel thunk for a `SliceToDynamic` custom call instruction on GPU.
-AsyncThunkSequence EmitSliceToDynamic(const HloCustomCallInstruction* instr,
-                                      IrEmitterContext* ir_emitter_context);
+AsyncThunkSequence EmitSliceToDynamic(
+    const HloCustomCallInstruction* instr,
+    ThunkEmitterContext* thunk_emitter_context);
 
 }  // namespace xla::gpu
 

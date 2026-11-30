@@ -16,8 +16,8 @@ limitations under the License.
 #define XLA_BACKENDS_GPU_CODEGEN_CUSTOM_H_
 
 #include "xla/backends/gpu/codegen/fusion_emitter.h"
+#include "xla/backends/gpu/thunk_emitter/thunk_emitter_context.h"
 #include "xla/hlo/ir/hlo_instructions.h"
-#include "xla/service/gpu/ir_emitter_context.h"
 
 namespace xla {
 namespace gpu {
@@ -27,7 +27,7 @@ namespace gpu {
 // details.
 class CustomFusion : public FusionInterface {
  public:
-  AsyncThunkSequence Emit(IrEmitterContext& ir_emitter_context,
+  AsyncThunkSequence Emit(ThunkEmitterContext& thunk_emitter_context,
                           const HloFusionInstruction& fusion) const final;
 };
 

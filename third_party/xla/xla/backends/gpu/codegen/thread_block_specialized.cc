@@ -80,6 +80,7 @@ limitations under the License.
 #include "xla/backends/gpu/runtime/custom_kernel_thunk.h"
 #include "xla/backends/gpu/runtime/gpu_constants.h"
 #include "xla/backends/gpu/runtime/thunk.h"
+#include "xla/backends/gpu/thunk_emitter/thunk_emitter_context.h"
 #include "xla/codegen/emitters/computation_fingerprint.h"
 #include "xla/codegen/emitters/ir/xla_ops.h"
 #include "xla/codegen/emitters/kernel_api_builder.h"
@@ -97,7 +98,6 @@ limitations under the License.
 #include "xla/hlo/utils/hlo_traversal.h"
 #include "xla/service/buffer_assignment.h"
 #include "xla/service/gpu/ir_emission_utils.h"
-#include "xla/service/gpu/ir_emitter_context.h"
 #include "xla/service/gpu/kernel_reuse_cache.h"
 #include "xla/service/gpu/launch_dimensions.h"
 #include "xla/service/llvm_ir/llvm_util.h"
@@ -817,77 +817,80 @@ ThreadBlockSpecializedFusion::CreateLLVMModule(
 }
 
 AsyncThunkSequence ThreadBlockSpecializedFusion::Emit(
-    IrEmitterContext& ir_emitter_context,
+    ThunkEmitterContext& thunk_emitter_context,
     const HloFusionInstruction& fusion) const {
   VLOG(4) << "ThreadBlockSpecializedFusion: "
           << fusion.fused_instructions_computation()->ToString();
   if (launch_dimensions().cluster_dims().has_value()) {
-    const auto* cuda_cc =
-        ir_emitter_context.gpu_compute_capability().cuda_compute_capability();
+    const auto* cuda_cc = thunk_emitter_context.gpu_compute_capability()
+                              .cuda_compute_capability();
     if (cuda_cc == nullptr || !cuda_cc->IsAtLeastHopper()) {
       return absl::UnimplementedError(absl::StrCat(
           "PhasedBlockClusterFusion requires CUDA Hopper (SM90+), got: ",
-          ir_emitter_context.gpu_compute_capability().ToString()));
+          thunk_emitter_context.gpu_compute_capability().ToString()));
     }
   }
 
-  ABSL_ASSIGN_OR_RETURN(
-      emitters::KernelArguments args,
-      emitters::KernelArguments::Create(ir_emitter_context.buffer_assignment(),
-                                        GetDefaultBufferAlignment(), &fusion));
+  ABSL_ASSIGN_OR_RETURN(emitters::KernelArguments args,
+                   emitters::KernelArguments::Create(
+                       thunk_emitter_context.buffer_assignment(),
+                       GetDefaultBufferAlignment(), &fusion));
 
   std::string discriminator = GetSpecCacheDiscriminator(root_spec_);
   std::string fingerprint = emitters::GetComputationFingerprint(
       fusion.fused_instructions_computation(), args.args(), discriminator);
-  auto [future_entry, cached] = ir_emitter_context.kernel_cache().GetWithStatus(
-      fingerprint, args, [&]() -> xla::Future<KernelReuseCache::Entry> {
-        std::string kernel_name = ir_emitter_context.GetSanitizedUniqueName(
-            std::string(fusion.name()));
-        BorrowedMlirContext borrowed_context =
-            ir_emitter_context.BorrowMlirContext();
-        ABSL_ASSIGN_OR_RETURN(
-            LlvmKernelSourceWrapper llvm_source_wrapper,
-            CreateLLVMModule(
-                ir_emitter_context.gpu_device_info(), fusion, kernel_name,
-                &ir_emitter_context.buffer_assignment(), **borrowed_context));
+  auto [future_entry, cached] =
+      thunk_emitter_context.kernel_cache().GetWithStatus(
+          fingerprint, args, [&]() -> xla::Future<KernelReuseCache::Entry> {
+            std::string kernel_name =
+                thunk_emitter_context.GetSanitizedUniqueName(
+                    std::string(fusion.name()));
+            BorrowedMlirContext borrowed_context =
+                thunk_emitter_context.BorrowMlirContext();
+            ABSL_ASSIGN_OR_RETURN(
+                LlvmKernelSourceWrapper llvm_source_wrapper,
+                CreateLLVMModule(thunk_emitter_context.gpu_device_info(),
+                                 fusion, kernel_name,
+                                 &thunk_emitter_context.buffer_assignment(),
+                                 **borrowed_context));
 
-        llvm::orc::ThreadSafeModule safe_module =
-            std::move(llvm_source_wrapper.source).thread_safe_module();
-        LaunchDimensions launch_dims = launch_dimensions();
-        ABSL_RETURN_IF_ERROR(AnnotateMlirKernelLlvmModule(
-            ir_emitter_context.gpu_device_info(), launch_dims, kernel_name,
-            ir_emitter_context.data_layout(),
-            ir_emitter_context.target_triple(),
-            safe_module.getModuleUnlocked()));
+            llvm::orc::ThreadSafeModule safe_module =
+                std::move(llvm_source_wrapper.source).thread_safe_module();
+            LaunchDimensions launch_dims = launch_dimensions();
+            ABSL_RETURN_IF_ERROR(AnnotateMlirKernelLlvmModule(
+                thunk_emitter_context.gpu_device_info(), launch_dims,
+                kernel_name, thunk_emitter_context.data_layout(),
+                thunk_emitter_context.target_triple(),
+                safe_module.getModuleUnlocked()));
 
-        bool use_pdl =
-            IsPdlEnabled(fusion.GetModule()->config().debug_options(),
-                         ir_emitter_context.gpu_compute_capability());
+            bool use_pdl =
+                IsPdlEnabled(fusion.GetModule()->config().debug_options(),
+                             thunk_emitter_context.gpu_compute_capability());
 
-        GpuKernelSpec spec{std::move(kernel_name), std::move(launch_dims), args,
-                           std::nullopt, use_pdl};
-        return ir_emitter_context.kernel_compiler()
-            ->CompileToTargetBinary(LlvmKernelSource(std::move(safe_module)),
-                                    fingerprint, spec)
-            .Map([spec = std::move(spec),
-                  max_shmem_bytes = llvm_source_wrapper.max_shmem_bytes](
-                     const std::vector<uint8_t>& cubin) mutable {
-              KernelReuseCache::Entry entry{
-                  std::string{spec.name()}, spec.launch_dimensions(),
-                  max_shmem_bytes,
-                  std::make_shared<const std::vector<uint8_t>>(cubin)};
-              entry.use_pdl = spec.use_pdl();
-              return entry;
-            });
-      });
+            GpuKernelSpec spec{std::move(kernel_name), std::move(launch_dims),
+                               args, std::nullopt, use_pdl};
+            return thunk_emitter_context.kernel_compiler()
+                ->CompileToTargetBinary(
+                    LlvmKernelSource(std::move(safe_module)), fingerprint, spec)
+                .Map([spec = std::move(spec),
+                      max_shmem_bytes = llvm_source_wrapper.max_shmem_bytes](
+                         const std::vector<uint8_t>& cubin) mutable {
+                  KernelReuseCache::Entry entry{
+                      std::string{spec.name()}, spec.launch_dimensions(),
+                      max_shmem_bytes,
+                      std::make_shared<const std::vector<uint8_t>>(cubin)};
+                  entry.use_pdl = spec.use_pdl();
+                  return entry;
+                });
+          });
 
   Thunk::ThunkInfo thunk_info = Thunk::ThunkInfo::WithProfileAnnotation(
-      &fusion, ir_emitter_context.GetNextThunkId());
+      &fusion, thunk_emitter_context.GetNextThunkId());
   bool kernel_cached = cached;
   return future_entry.Map(
       [&fusion, thunk_info = std::move(thunk_info), kernel_cached,
        devices_in_process =
-           ir_emitter_context.gpu_topology().num_devices_per_process()](
+           thunk_emitter_context.gpu_topology().num_devices_per_process()](
           const KernelReuseCache::Kernel& entry) mutable
           -> absl::StatusOr<ThunkSequence> {
         if (kernel_cached) {

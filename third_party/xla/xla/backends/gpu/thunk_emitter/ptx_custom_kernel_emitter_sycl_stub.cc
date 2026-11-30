@@ -25,7 +25,8 @@ namespace xla {
 namespace gpu {
 
 absl::StatusOr<std::unique_ptr<Thunk>> EmitPtxCustomKernelThunk(
-    const HloCustomCallInstruction* /*instr*/, IrEmitterContext* /*context*/) {
+    const HloCustomCallInstruction* /*instr*/,
+    ThunkEmitterContext* /*context*/) {
   return absl::UnimplementedError(
       "Custom kernel emitter for PTX custom call is not yet implemented in "
       "SYCL platform.");

@@ -1545,7 +1545,7 @@ class PriorityFusionQueue {
 // Return true, if instr is a small constant.
 //
 // There is not single definition for what is a small constant in XLA.
-// IrEmitterContext::emit_constant treats as small only constants of 1 element.
+// ThunkEmitter::EmitConstant treats as small only constants of 1 element.
 // HloPrintOptions::print_large_constants is effective for constants larger
 // than 10 elements.
 //

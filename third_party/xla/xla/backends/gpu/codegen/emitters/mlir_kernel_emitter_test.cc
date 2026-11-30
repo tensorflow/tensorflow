@@ -54,6 +54,7 @@ limitations under the License.
 #include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
 #include "xla/backends/gpu/runtime/thunk.h"
 #include "xla/backends/gpu/target_config/target_config.h"
+#include "xla/backends/gpu/thunk_emitter/thunk_emitter_context.h"
 #include "xla/codegen/emitters/computation_partitioner.h"
 #include "xla/codegen/llvm_kernel_source.h"
 #include "xla/codegen/mlir_kernel_source.h"
@@ -72,7 +73,6 @@ limitations under the License.
 #include "xla/service/buffer_assignment.h"
 #include "xla/service/buffer_value.h"
 #include "xla/service/gpu/gpu_device_info_for_tests.h"
-#include "xla/service/gpu/ir_emitter_context.h"
 #include "xla/service/gpu/launch_dimensions.h"
 #include "xla/service/gpu/mlir_context_pool.h"
 #include "xla/service/gpu_topology.h"
@@ -713,7 +713,7 @@ absl::StatusOr<int> CountCompiledKernelsOnMI300(HloModule& module) {
   std::unique_ptr<mlir::MLIRContext> mlir_context = CreateMlirContext();
   MlirContextPool mlir_context_pool([]() { return CreateMlirContext(); });
   CountingKernelCompiler kernel_compiler;
-  IrEmitterContext ir_emitter_context(
+  ThunkEmitterContext thunk_emitter_context(
       &module, assignment.get(), /*execution_stream_assignment=*/nullptr,
       /*platform_name=*/"ROCM", gpu_topology, mlir_context.get(),
       llvm::Triple("amdgcn-amd-amdhsa"), /*data_layout=*/"", &kernel_compiler,
@@ -723,7 +723,7 @@ absl::StatusOr<int> CountCompiledKernelsOnMI300(HloModule& module) {
        module.entry_computation()->instructions()) {
     if (const auto* fusion = DynCast<HloFusionInstruction>(instruction)) {
       ABSL_RETURN_IF_ERROR(
-          emitter.Emit(ir_emitter_context, *fusion).Await().status());
+          emitter.Emit(thunk_emitter_context, *fusion).Await().status());
     }
   }
   return kernel_compiler.num_compiled_kernels();

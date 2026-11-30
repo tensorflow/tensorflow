@@ -22,9 +22,9 @@ limitations under the License.
 #include "mlir/IR/MLIRContext.h"
 #include "mlir/IR/OwningOpRef.h"
 #include "xla/backends/gpu/codegen/fusion_emitter.h"
+#include "xla/backends/gpu/thunk_emitter/thunk_emitter_context.h"
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/service/buffer_assignment.h"
-#include "xla/service/gpu/ir_emitter_context.h"
 #include "xla/service/gpu/launch_dimensions.h"
 
 namespace xla::gpu {
@@ -39,7 +39,7 @@ absl::StatusOr<mlir::OwningOpRef<mlir::ModuleOp>> CreatePadToStaticMlirModule(
 
 // Emits the kernel thunk for a `PadToStatic` custom call instruction on GPU.
 AsyncThunkSequence EmitPadToStatic(const HloCustomCallInstruction* instr,
-                                   IrEmitterContext* ir_emitter_context);
+                                   ThunkEmitterContext* thunk_emitter_context);
 
 }  // namespace xla::gpu
 

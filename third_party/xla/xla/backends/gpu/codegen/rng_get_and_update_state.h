@@ -22,9 +22,9 @@ limitations under the License.
 #include "mlir/IR/MLIRContext.h"
 #include "mlir/IR/OwningOpRef.h"
 #include "xla/backends/gpu/codegen/fusion_emitter.h"
+#include "xla/backends/gpu/thunk_emitter/thunk_emitter_context.h"
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/service/buffer_assignment.h"
-#include "xla/service/gpu/ir_emitter_context.h"
 
 namespace xla::gpu {
 
@@ -40,7 +40,7 @@ CreateRngGetAndUpdateStateMlirModule(
 // Emits the kernel thunk for an `RngGetAndUpdateState` instruction on GPU.
 AsyncThunkSequence EmitRngGetAndUpdateState(
     const HloRngGetAndUpdateStateInstruction* instr,
-    IrEmitterContext* ir_emitter_context);
+    ThunkEmitterContext* thunk_emitter_context);
 
 }  // namespace xla::gpu
 

@@ -31,11 +31,11 @@ limitations under the License.
 #include "llvm/IR/IRBuilder.h"
 #include "mlir/IR/AffineMap.h"
 #include "xla/backends/gpu/runtime/thunk.h"
+#include "xla/backends/gpu/thunk_emitter/thunk_emitter_context.h"
 #include "xla/codegen/emitters/kernel_arguments.h"
 #include "xla/hlo/analysis/indexing_analysis.h"
 #include "xla/hlo/analysis/indexing_map.h"
 #include "xla/hlo/ir/hlo_instructions.h"
-#include "xla/service/gpu/ir_emitter_context.h"
 #include "xla/service/gpu/launch_dimensions.h"
 #include "xla/shape.h"
 #include "xla/stream_executor/device_description.h"
@@ -47,7 +47,7 @@ class FusionInterface {
  public:
   virtual ~FusionInterface() = default;
 
-  virtual AsyncThunkSequence Emit(IrEmitterContext& ir_emitter_context,
+  virtual AsyncThunkSequence Emit(ThunkEmitterContext& thunk_emitter_context,
                                   const HloFusionInstruction& fusion) const = 0;
 };
 

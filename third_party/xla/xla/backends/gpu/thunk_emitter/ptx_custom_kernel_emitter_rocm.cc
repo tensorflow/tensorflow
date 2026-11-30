@@ -25,7 +25,7 @@ namespace xla {
 namespace gpu {
 
 absl::StatusOr<std::unique_ptr<Thunk>> EmitPtxCustomKernelThunk(
-    const HloCustomCallInstruction* instr, IrEmitterContext* /*context*/) {
+    const HloCustomCallInstruction* instr, ThunkEmitterContext* /*context*/) {
   return absl::UnimplementedError(
       "ROCm custom kernel emitter is not yet implemented for PTX custom calls");
 }

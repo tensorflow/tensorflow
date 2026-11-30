@@ -35,7 +35,7 @@ limitations under the License.
 namespace xla::gpu {
 
 absl::StatusOr<std::unique_ptr<Thunk>> EmitPtxCustomKernelThunk(
-    const HloCustomCallInstruction* instr, IrEmitterContext* context) {
+    const HloCustomCallInstruction* instr, ThunkEmitterContext* context) {
   absl::string_view backend_config_str = instr->raw_backend_config_string();
   if (backend_config_str.empty()) {
     return absl::InvalidArgumentError(

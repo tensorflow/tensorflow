@@ -54,20 +54,19 @@ using InstructionToHostExecuteAsyncEvents =
     absl::flat_hash_map<const HloInstruction*,
                         std::shared_ptr<HostExecuteAsyncEvents>>;
 
-// IrEmitterContext encapsulates common (mutable and immutable) data structures
-// used by both IrEmitterNested and IrEmitterUnnested, such as the buffer
-// assignment and the name uniquer.
-class IrEmitterContext {
+// ThunkEmitterContext encapsulates common (mutable and immutable) data
+// structures used during thunk emission, such as the buffer assignment and the
+// name uniquer.
+class ThunkEmitterContext {
  public:
-  IrEmitterContext(const HloModule* hlo_module,
-                   const BufferAssignment* buffer_assignment,
-                   const ExecutionStreamAssignment* execution_stream_assignment,
-                   absl::string_view platform_name,
-                   const GpuTopology& gpu_topology,
-                   mlir::MLIRContext* mlir_context, llvm::Triple target_triple,
-                   std::string data_layout, KernelCompiler* compiler,
-                   xla::cpu::TargetMachineOptions cpu_target_machine_options,
-                   MlirContextPool* pool)
+  ThunkEmitterContext(
+      const HloModule* hlo_module, const BufferAssignment* buffer_assignment,
+      const ExecutionStreamAssignment* execution_stream_assignment,
+      absl::string_view platform_name, const GpuTopology& gpu_topology,
+      mlir::MLIRContext* mlir_context, llvm::Triple target_triple,
+      std::string data_layout, KernelCompiler* compiler,
+      xla::cpu::TargetMachineOptions cpu_target_machine_options,
+      MlirContextPool* pool)
       : hlo_module_(hlo_module),
         buffer_assignment_(buffer_assignment),
         execution_stream_assignment_(execution_stream_assignment),
@@ -85,8 +84,8 @@ class IrEmitterContext {
   }
 
   // Disallow copy and assign.
-  IrEmitterContext(const IrEmitterContext&) = delete;
-  IrEmitterContext& operator=(const IrEmitterContext&) = delete;
+  ThunkEmitterContext(const ThunkEmitterContext&) = delete;
+  ThunkEmitterContext& operator=(const ThunkEmitterContext&) = delete;
 
   // Simple accessors.
   const HloModule& hlo_module() const { return *hlo_module_; }

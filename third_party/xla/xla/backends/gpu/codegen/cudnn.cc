@@ -24,32 +24,32 @@ limitations under the License.
 #include "xla/backends/gpu/runtime/gpu_constants.h"
 #include "xla/backends/gpu/runtime/thunk.h"
 #include "xla/backends/gpu/target_config/cudnn_device_props_json.h"
+#include "xla/backends/gpu/thunk_emitter/thunk_emitter_context.h"
 #include "xla/codegen/emitters/computation_fingerprint.h"
 #include "xla/codegen/emitters/kernel_arguments.h"
 #include "xla/hlo/ir/hlo_instructions.h"
-#include "xla/service/gpu/ir_emitter_context.h"
 #include "xla/tsl/platform/statusor.h"
 
 namespace xla {
 namespace gpu {
 
-AsyncThunkSequence CuDnnFusion::Emit(IrEmitterContext& ir_emitter_context,
+AsyncThunkSequence CuDnnFusion::Emit(ThunkEmitterContext& thunk_emitter_context,
                                      const HloFusionInstruction& fusion) const {
   VLOG(3) << fusion.ToString();
 
-  ABSL_ASSIGN_OR_RETURN(
-      auto kernel_arguments,
-      emitters::KernelArguments::Create(ir_emitter_context.buffer_assignment(),
-                                        GetDefaultBufferAlignment(), &fusion));
+  ABSL_ASSIGN_OR_RETURN(auto kernel_arguments,
+                   emitters::KernelArguments::Create(
+                       thunk_emitter_context.buffer_assignment(),
+                       GetDefaultBufferAlignment(), &fusion));
   return ThunkSequence::Of<CuDnnThunk>(
       emitters::GetComputationFingerprint(
           fusion.fused_instructions_computation(), {}),
       Thunk::ThunkInfo::WithProfileAnnotation(
-          &fusion, ir_emitter_context.GetNextThunkId()),
+          &fusion, thunk_emitter_context.GetNextThunkId()),
       kernel_arguments.GetArgumentShapedSlices(),
       kernel_arguments.GetArgumentOutputFlags(),
       /*should_memzero=*/false, /*sdpa_dropout_seed=*/std::nullopt,
-      GetCudnnGraphTargetDevice(ir_emitter_context.gpu_device_info()));
+      GetCudnnGraphTargetDevice(thunk_emitter_context.gpu_device_info()));
 }
 
 }  // namespace gpu

@@ -16,15 +16,15 @@ limitations under the License.
 #include "absl/status/status.h"
 #include "xla/backends/gpu/codegen/tensor_ir/fusion.h"
 #include "xla/backends/gpu/runtime/thunk.h"
+#include "xla/backends/gpu/thunk_emitter/thunk_emitter_context.h"
 #include "xla/hlo/ir/hlo_instructions.h"
-#include "xla/service/gpu/ir_emitter_context.h"
 
 namespace xla::gpu {
 
 // Stands in for the TensorIR emitter in builds without CUDA: the tensor_ir
 // runtime and compiler libraries include cuda.h.
 AsyncThunkSequence TensorIrFusion::Emit(
-    IrEmitterContext& ir_emitter_context,
+    ThunkEmitterContext& thunk_emitter_context,
     const HloFusionInstruction& fusion) const {
   return absl::UnimplementedError(
       "The TensorIR fusion emitter is only available in CUDA builds.");

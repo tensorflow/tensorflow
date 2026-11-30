@@ -15,11 +15,13 @@ limitations under the License.
 #include "xla/backends/gpu/codegen/custom.h"
 
 #include "absl/status/status.h"
+#include "xla/backends/gpu/runtime/thunk.h"
+#include "xla/backends/gpu/thunk_emitter/thunk_emitter_context.h"
 
 namespace xla {
 namespace gpu {
 
-AsyncThunkSequence CustomFusion::Emit(IrEmitterContext&,
+AsyncThunkSequence CustomFusion::Emit(ThunkEmitterContext&,
                                       const HloFusionInstruction&) const {
   return absl::UnimplementedError("Custom kernel fusion is not supported.");
 }

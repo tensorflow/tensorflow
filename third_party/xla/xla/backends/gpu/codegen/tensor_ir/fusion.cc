@@ -58,6 +58,7 @@ limitations under the License.
 #include "xla/backends/gpu/runtime/custom_kernel_thunk.h"
 #include "xla/backends/gpu/runtime/gpu_constants.h"
 #include "xla/backends/gpu/runtime/thunk.h"
+#include "xla/backends/gpu/thunk_emitter/thunk_emitter_context.h"
 #include "xla/codegen/emitters/kernel_arguments.h"
 #include "xla/future.h"
 #include "xla/hlo/ir/hlo_computation.h"
@@ -67,7 +68,6 @@ limitations under the License.
 #include "xla/service/dump.h"
 #include "xla/service/gpu/backend_configs.pb.h"
 #include "xla/service/gpu/ir_emission_utils.h"
-#include "xla/service/gpu/ir_emitter_context.h"
 #include "xla/service/gpu/kernel_reuse_cache.h"
 #include "xla/service/llvm_ir/llvm_util.h"
 #include "xla/tools/hlo_decomposer.h"
@@ -145,13 +145,15 @@ CompileWithDumping(mlir::nv_tensor_ir::ICompiler& compiler,
 
 // Imports, lowers and compiles the fusion to a cubin.
 absl::StatusOr<KernelReuseCache::Entry> CompileFusion(
-    IrEmitterContext& ir_emitter_context, const HloFusionInstruction& fusion,
+    ThunkEmitterContext& thunk_emitter_context,
+    const HloFusionInstruction& fusion,
     const TensorIrFusionConfig& tensor_ir_config,
     const emitters::KernelArguments& kernel_arguments) {
   const HloComputation* computation = fusion.fused_instructions_computation();
 
   // Create the MLIR context and module.
-  BorrowedMlirContext borrowed_context = ir_emitter_context.BorrowMlirContext();
+  BorrowedMlirContext borrowed_context =
+      thunk_emitter_context.BorrowMlirContext();
   mlir::MLIRContext& context = **borrowed_context;
   context.loadDialect<mlir::nv_tensor_ir::TensorIRDialect,
                       mlir::cuda_tile::CudaTileDialect,
@@ -207,7 +209,7 @@ absl::StatusOr<KernelReuseCache::Entry> CompileFusion(
   }
   mlir::nv_tensor_ir::CompilerInvocation compile_options =
       tensor_ir::GetPipelineOptions(
-          ir_emitter_context.gpu_device_info().gpu_compute_capability(),
+          thunk_emitter_context.gpu_device_info().gpu_compute_capability(),
           tile_size, reduction_tile_size);
 
   // Note: the graph is *not* lowered here. `ICompiler::compile()` runs the
@@ -276,7 +278,7 @@ absl::StatusOr<KernelReuseCache::Entry> CompileFusion(
 }  // namespace
 
 AsyncThunkSequence TensorIrFusion::Emit(
-    IrEmitterContext& ir_emitter_context,
+    ThunkEmitterContext& thunk_emitter_context,
     const HloFusionInstruction& fusion) const {
   // Verify the fusion is supported.
   ABSL_ASSIGN_OR_RETURN(GpuBackendConfig gpu_backend_config,
@@ -296,7 +298,7 @@ AsyncThunkSequence TensorIrFusion::Emit(
       backend_config.tensor_ir_fusion_config();
 
   if (auto decision = tensor_ir::IsSupportedComputeCapability(
-          ir_emitter_context.gpu_device_info().gpu_compute_capability());
+          thunk_emitter_context.gpu_device_info().gpu_compute_capability());
       !decision.IsAllowed()) {
     return absl::InvalidArgumentError(
         absl::StrCat("TensorIrFusion: ", decision.Explain()));
@@ -309,29 +311,30 @@ AsyncThunkSequence TensorIrFusion::Emit(
         absl::StrCat("TensorIrFusion: ", decision.Explain()));
   }
 
-  ABSL_ASSIGN_OR_RETURN(
-      emitters::KernelArguments kernel_arguments,
-      emitters::KernelArguments::Create(ir_emitter_context.buffer_assignment(),
-                                        GetDefaultBufferAlignment(), &fusion));
+  ABSL_ASSIGN_OR_RETURN(emitters::KernelArguments kernel_arguments,
+                   emitters::KernelArguments::Create(
+                       thunk_emitter_context.buffer_assignment(),
+                       GetDefaultBufferAlignment(), &fusion));
 
   // Kernels are shared between identical fusions; the tiling is part of the
   // key because the same computation can be compiled with different tilings.
   std::string discriminator = absl::StrCat(
       "TensorIrFusion:", absl::StrJoin(tensor_ir_config.tile_size(), ","), ":",
       tensor_ir_config.reduction_tile_size());
-  auto [future_entry, cached] = ir_emitter_context.kernel_cache().GetWithStatus(
-      computation, kernel_arguments, discriminator,
-      [&]() -> xla::Future<KernelReuseCache::Entry> {
-        return CompileFusion(ir_emitter_context, fusion, tensor_ir_config,
-                             kernel_arguments);
-      });
+  auto [future_entry, cached] =
+      thunk_emitter_context.kernel_cache().GetWithStatus(
+          computation, kernel_arguments, discriminator,
+          [&]() -> xla::Future<KernelReuseCache::Entry> {
+            return CompileFusion(thunk_emitter_context, fusion,
+                                 tensor_ir_config, kernel_arguments);
+          });
   Thunk::ThunkInfo thunk_info = Thunk::ThunkInfo::WithProfileAnnotation(
-      &fusion, ir_emitter_context.GetNextThunkId());
+      &fusion, thunk_emitter_context.GetNextThunkId());
   return future_entry.Map(
       [fusion_name = std::string(fusion.name()),
        thunk_info = std::move(thunk_info), cached = cached,
        devices_in_process =
-           ir_emitter_context.gpu_topology().num_devices_per_process()](
+           thunk_emitter_context.gpu_topology().num_devices_per_process()](
           KernelReuseCache::Kernel entry) mutable
           -> absl::StatusOr<ThunkSequence> {
         if (cached) {

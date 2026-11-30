@@ -25,11 +25,11 @@ limitations under the License.
 #include "xla/backends/gpu/codegen/fusion_emitter.h"
 #include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
 #include "xla/backends/gpu/runtime/thunk.h"
+#include "xla/backends/gpu/thunk_emitter/thunk_emitter_context.h"
 #include "xla/codegen/xtile/block_level_parameters.h"
 #include "xla/future.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
-#include "xla/service/gpu/ir_emitter_context.h"
 #include "xla/service/gpu/kernel_reuse_cache.h"
 #include "xla/service/gpu/launch_dimensions.h"
 #include "xla/stream_executor/device_description.h"
@@ -47,7 +47,7 @@ class TritonFusion : public FusionInterface {
   explicit TritonFusion(const HloFusionAnalysis& analysis)
       : analysis_(analysis) {}
 
-  AsyncThunkSequence Emit(IrEmitterContext& ir_emitter_context,
+  AsyncThunkSequence Emit(ThunkEmitterContext& thunk_emitter_context,
                           const HloFusionInstruction& fusion) const final;
 
   using EmitThunk = absl::AnyInvocable<absl::StatusOr<ThunkSequence>(
@@ -79,7 +79,7 @@ class TritonFusion : public FusionInterface {
  private:
   // Compiles (or fetches from cache) the Triton kernel for `fusion`.
   xla::Future<KernelReuseCache::Kernel> EmitKernel(
-      IrEmitterContext& ir_emitter_context,
+      ThunkEmitterContext& thunk_emitter_context,
       const HloFusionInstruction& fusion) const;
 
   const HloFusionAnalysis& analysis_;

@@ -23,11 +23,11 @@ limitations under the License.
 #include "xla/backends/gpu/codegen/fusion_emitter.h"
 #include "xla/backends/gpu/runtime/device_to_device_copy_thunk.h"
 #include "xla/backends/gpu/runtime/thunk.h"
+#include "xla/backends/gpu/thunk_emitter/thunk_emitter_context.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/utils/hlo_traversal.h"
 #include "xla/service/buffer_assignment.h"
-#include "xla/service/gpu/ir_emitter_context.h"
 #include "xla/service/shaped_slice.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
@@ -36,7 +36,7 @@ namespace xla {
 namespace gpu {
 
 AsyncThunkSequence MemcpyFusion::Emit(
-    IrEmitterContext& ir_emitter_context,
+    ThunkEmitterContext& thunk_emitter_context,
     const HloFusionInstruction& fusion) const {
   std::vector<BufferAllocation::Slice> src_buffers;
   std::vector<Shape> src_shapes;
@@ -44,9 +44,9 @@ AsyncThunkSequence MemcpyFusion::Emit(
     const HloInstruction* root = &root_adaptor.instruction();
     const HloInstruction* src_instr =
         fusion.operand(root->operand(0)->parameter_number());
-    ABSL_ASSIGN_OR_RETURN(
-        BufferAllocation::Slice slice,
-        ir_emitter_context.buffer_assignment().GetUniqueSlice(src_instr, {}));
+    ABSL_ASSIGN_OR_RETURN(BufferAllocation::Slice slice,
+                     thunk_emitter_context.buffer_assignment().GetUniqueSlice(
+                         src_instr, {}));
     src_buffers.push_back(slice);
     src_shapes.push_back(root->operand(0)->shape());
   }
@@ -57,9 +57,10 @@ AsyncThunkSequence MemcpyFusion::Emit(
         if (!subshape.IsArray()) {
           return absl::OkStatus();
         }
-        ABSL_ASSIGN_OR_RETURN(BufferAllocation::Slice slice,
-                         ir_emitter_context.buffer_assignment().GetUniqueSlice(
-                             &fusion, index));
+        ABSL_ASSIGN_OR_RETURN(
+            BufferAllocation::Slice slice,
+            thunk_emitter_context.buffer_assignment().GetUniqueSlice(&fusion,
+                                                                     index));
         dst_buffers.push_back(slice);
         return absl::OkStatus();
       }));
@@ -69,7 +70,7 @@ AsyncThunkSequence MemcpyFusion::Emit(
     if (src_buffers[i] != dst_buffers[i]) {
       thunks.emplace_back(std::make_unique<DeviceToDeviceCopyThunk>(
           Thunk::ThunkInfo::WithProfileAnnotation(
-              &fusion, ir_emitter_context.GetNextThunkId()),
+              &fusion, thunk_emitter_context.GetNextThunkId()),
           /*source_buffer=*/ShapedSlice{src_buffers[i], src_shapes[i]},
           /*destination_buffer=*/ShapedSlice{dst_buffers[i], src_shapes[i]},
           /*mem_size=*/src_buffers[i].size()));

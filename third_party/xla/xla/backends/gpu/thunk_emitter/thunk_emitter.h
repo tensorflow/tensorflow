@@ -86,19 +86,19 @@ struct StaticSliceCopyFusion;
 // computation.
 //
 // Thunk emission also records large-constant initializations in
-// `ir_emitter_context_`. Large constants do not get initializers in generated
-// code and must be initialized by XLA from the stored content. Constants with
-// initializers in generated code have empty content.
+// `thunk_emitter_context_`. Large constants do not get initializers in
+// generated code and must be initialized by XLA from the stored content.
+// Constants with initializers in generated code have empty content.
 class ThunkEmitter {
  public:
   friend class NativeCustomCallEmitterContextImpl;
 
   absl::string_view platform_name() const {
-    return ir_emitter_context_->platform_name();
+    return thunk_emitter_context_->platform_name();
   }
 
   explicit ThunkEmitter(
-      IrEmitterContext* absl_nonnull ir_emitter_context,
+      ThunkEmitterContext* absl_nonnull thunk_emitter_context,
       llvm_ir::LLVMCommandLineOptionsReleasableLock* absl_nonnull
           llvm_options_lock);
 
@@ -270,7 +270,7 @@ class ThunkEmitter {
 
   // Emits the thunk sequence produced by a registered thunk-folding handler
   // (see native_custom_call_handler_registry.h). Builds a
-  // NativeCustomCallEmitterContext from `ir_emitter_context_` and invokes
+  // NativeCustomCallEmitterContext from `thunk_emitter_context_` and invokes
   // `handler`, folding its ThunkSequence directly into the graph.
   absl::StatusOr<ThunkSequence> EmitNativeCustomCallThunks(
       const HloCustomCallInstruction* instr,
@@ -359,9 +359,9 @@ class ThunkEmitter {
 
   InstructionToHostExecuteAsyncEvents&
   GetInstructionToHostExecuteAsyncEvents() {
-    return ir_emitter_context_->instruction_to_host_execute_async_events();
+    return thunk_emitter_context_->instruction_to_host_execute_async_events();
   }
-  IrEmitterContext* ir_emitter_context_;
+  ThunkEmitterContext* thunk_emitter_context_;
 
   // Completion events shared by host-transfer send/recv start and done thunks.
   std::shared_ptr<HostSendRecvAsyncEvents> send_recv_events_;
@@ -424,7 +424,7 @@ struct CompileModuleResults {
   CompilationCacheProto kernel_compilation_cache;
 };
 
-absl::Status LoadCache(IrEmitterContext& ir_emitter_context,
+absl::Status LoadCache(ThunkEmitterContext& thunk_emitter_context,
                        absl::string_view cache_file_path);
 
 absl::StatusOr<CompileModuleResults> CompileModuleToThunks(

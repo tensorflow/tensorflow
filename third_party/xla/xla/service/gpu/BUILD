@@ -362,15 +362,6 @@ cc_library(
 )
 
 cc_library(
-    name = "ir_emitter_context",
-    hdrs = ["ir_emitter_context.h"],
-    tags = if_google(["avoid_dep"]),
-    deps = [
-        "//xla/backends/gpu/thunk_emitter:thunk_emitter_context",
-    ],
-)
-
-cc_library(
     name = "thunk_emitter",
     hdrs = ["thunk_emitter.h"],
     tags = ["gpu"] + if_google(["avoid_dep"]),

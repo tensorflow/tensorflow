@@ -38,6 +38,7 @@ limitations under the License.
 #include "mlir/Pass/PassManager.h"
 #include "xla/backends/gpu/codegen/fusion_emitter.h"
 #include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
+#include "xla/backends/gpu/thunk_emitter/thunk_emitter_context.h"
 #include "xla/codegen/emitters/computation_partitioner.h"
 #include "xla/codegen/emitters/ir/xla_ops.h"
 #include "xla/codegen/llvm_kernel_source.h"
@@ -47,7 +48,6 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/mlir/tools/mlir_replay/public/compiler_trace.pb.h"
 #include "xla/service/buffer_assignment.h"
-#include "xla/service/gpu/ir_emitter_context.h"
 #include "xla/service/gpu/launch_dimensions.h"
 #include "xla/shape.h"
 #include "xla/stream_executor/device_description.h"
@@ -193,7 +193,7 @@ class MlirKernelFusion final : public KernelFusionInterface {
     return emitter_->ComputeThreadIdToInputIndexing(root_index, ctx);
   }
 
-  AsyncThunkSequence Emit(IrEmitterContext& ir_emitter_context,
+  AsyncThunkSequence Emit(ThunkEmitterContext& thunk_emitter_context,
                           const HloFusionInstruction& fusion) const final;
 
   MlirKernelEmitter* mlir_kernel_emitter() { return emitter_.get(); }

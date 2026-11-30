@@ -48,6 +48,7 @@ limitations under the License.
 #include "xla/backends/gpu/codegen/kernel_compiler.h"
 #include "xla/backends/gpu/runtime/gpu_constants.h"
 #include "xla/backends/gpu/runtime/thunk.h"
+#include "xla/backends/gpu/thunk_emitter/thunk_emitter_context.h"
 #include "xla/codegen/emitters/ir/xla_ops.h"
 #include "xla/codegen/emitters/kernel_api_builder.h"
 #include "xla/codegen/emitters/kernel_arguments.h"
@@ -60,7 +61,6 @@ limitations under the License.
 #include "xla/primitive_util.h"
 #include "xla/service/buffer_assignment.h"
 #include "xla/service/gpu/ir_emission_utils.h"
-#include "xla/service/gpu/ir_emitter_context.h"
 #include "xla/service/gpu/launch_dimensions.h"
 #include "xla/service/llvm_ir/llvm_util.h"
 #include "xla/shape.h"
@@ -274,49 +274,50 @@ CreateSliceToDynamicMlirModule(mlir::MLIRContext& mlir_context,
   return module;
 }
 
-AsyncThunkSequence EmitSliceToDynamic(const HloCustomCallInstruction* instr,
-                                      IrEmitterContext* ir_emitter_context) {
+AsyncThunkSequence EmitSliceToDynamic(
+    const HloCustomCallInstruction* instr,
+    ThunkEmitterContext* thunk_emitter_context) {
   TF_RET_CHECK(instr != nullptr);
-  TF_RET_CHECK(ir_emitter_context != nullptr);
+  TF_RET_CHECK(thunk_emitter_context != nullptr);
   TF_RET_CHECK(instr->shape().IsArray())
       << "Expected array output shape: " << instr->ToString();
 
   const Shape output_shape = ShapeUtil::MakeStaticShape(instr->shape());
   constexpr int kUnrollFactor = 1;
   LaunchDimensions launch_dimensions = CalculateLaunchDimensions(
-      output_shape, ir_emitter_context->gpu_device_info(), kUnrollFactor);
+      output_shape, thunk_emitter_context->gpu_device_info(), kUnrollFactor);
 
-  ABSL_ASSIGN_OR_RETURN(
-      emitters::KernelArguments kernel_arguments,
-      emitters::KernelArguments::Create(ir_emitter_context->buffer_assignment(),
-                                        GetDefaultBufferAlignment(), instr));
+  ABSL_ASSIGN_OR_RETURN(emitters::KernelArguments kernel_arguments,
+                   emitters::KernelArguments::Create(
+                       thunk_emitter_context->buffer_assignment(),
+                       GetDefaultBufferAlignment(), instr));
 
   std::string sanitized_kernel_name =
-      ir_emitter_context->GetSanitizedUniqueName(std::string(instr->name()));
+      thunk_emitter_context->GetSanitizedUniqueName(std::string(instr->name()));
   Thunk::ThunkInfo thunk_info = Thunk::ThunkInfo::WithProfileAnnotation(
-      instr, ir_emitter_context->GetNextThunkId());
+      instr, thunk_emitter_context->GetNextThunkId());
 
   BorrowedMlirContext borrowed_context =
-      ir_emitter_context->BorrowMlirContext();
+      thunk_emitter_context->BorrowMlirContext();
   mlir::MLIRContext* mlir_context = borrowed_context->get();
   mlir_context->appendDialectRegistry(MlirKernelEmitter::GetDialectRegistry());
   mlir_context->loadAllAvailableDialects();
 
   ABSL_ASSIGN_OR_RETURN(
       mlir::OwningOpRef<mlir::ModuleOp> mlir_module,
-      CreateSliceToDynamicMlirModule(*mlir_context, instr,
-                                     &ir_emitter_context->buffer_assignment(),
-                                     sanitized_kernel_name, launch_dimensions));
+      CreateSliceToDynamicMlirModule(
+          *mlir_context, instr, &thunk_emitter_context->buffer_assignment(),
+          sanitized_kernel_name, launch_dimensions));
 
   bool use_pdl = IsPdlEnabled(
       instr->GetModule()->config().debug_options(),
-      ir_emitter_context->gpu_device_info().gpu_compute_capability());
+      thunk_emitter_context->gpu_device_info().gpu_compute_capability());
   GpuKernelSpec spec(std::move(sanitized_kernel_name), launch_dimensions,
                      std::move(kernel_arguments), std::nullopt, use_pdl);
   MlirKernelDefinition kernel_def(
       std::move(spec), MlirKernelSource(nullptr, std::move(mlir_module)));
   std::string fingerprint = instr->ToString(HloPrintOptions::Fingerprint());
-  return ir_emitter_context->kernel_compiler()
+  return thunk_emitter_context->kernel_compiler()
       ->Compile(std::move(thunk_info), std::move(kernel_def), fingerprint,
                 std::move(borrowed_context), *instr->GetModule(),
                 /*unroll_factor=*/0)

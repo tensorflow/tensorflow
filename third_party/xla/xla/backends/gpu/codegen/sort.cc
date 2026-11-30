@@ -63,6 +63,7 @@ limitations under the License.
 #include "xla/backends/gpu/runtime/device_to_device_copy_thunk.h"
 #include "xla/backends/gpu/runtime/gpu_constants.h"
 #include "xla/backends/gpu/runtime/thunk.h"
+#include "xla/backends/gpu/thunk_emitter/thunk_emitter_context.h"
 #include "xla/codegen/emitters/computation_fingerprint.h"
 #include "xla/codegen/emitters/computation_partitioner.h"
 #include "xla/codegen/emitters/elemental_hlo_to_mlir.h"
@@ -82,7 +83,6 @@ limitations under the License.
 #include "xla/layout_util.h"
 #include "xla/service/buffer_assignment.h"
 #include "xla/service/gpu/ir_emission_utils.h"
-#include "xla/service/gpu/ir_emitter_context.h"
 #include "xla/service/gpu/kernel_reuse_cache.h"
 #include "xla/service/gpu/launch_dimensions.h"
 #include "xla/service/llvm_ir/llvm_util.h"
@@ -925,7 +925,7 @@ absl::StatusOr<mlir::OwningOpRef<mlir::ModuleOp>> CreateBitonicSortMlirModule(
 }  // namespace
 
 AsyncThunkSequence EmitBitonicSort(const HloSortInstruction* sort,
-                                   IrEmitterContext* ir_emitter_context) {
+                                   ThunkEmitterContext* thunk_emitter_context) {
   std::string op_name(sort->name());
 
   int64_t dimension_to_sort = sort->sort_dimension();
@@ -946,11 +946,11 @@ AsyncThunkSequence EmitBitonicSort(const HloSortInstruction* sort,
         sort->operand(i)->shape().element_type());
   }
   const uint64_t kMaxSharedMemoryPerBlock =
-      ir_emitter_context->gpu_device_info().shared_memory_per_block();
+      thunk_emitter_context->gpu_device_info().shared_memory_per_block();
   uint64_t max_tile_size_fitting_into_shared_memory =
       kMaxSharedMemoryPerBlock / total_element_size;
   const uint64_t kMaxThreadsPerBlock =
-      ir_emitter_context->gpu_device_info().threads_per_block_limit();
+      thunk_emitter_context->gpu_device_info().threads_per_block_limit();
   uint64_t tile_size =
       std::min(std::min(kMaxThreadsPerBlock * kBitonicSortUnrollFactor,
                         max_tile_size_fitting_into_shared_memory),
@@ -966,7 +966,7 @@ AsyncThunkSequence EmitBitonicSort(const HloSortInstruction* sort,
                                           standard_num_iterations_in_sort_dim);
 
   LaunchDimensions standard_launch_dimensions = CalculateLaunchDimensions(
-      standard_iteration_shape, ir_emitter_context->gpu_device_info());
+      standard_iteration_shape, thunk_emitter_context->gpu_device_info());
 
   uint64_t rounded_bound = RoundUpTo(dimension_to_sort_bound, tile_size);
   Shape iteration_shape = keys_shape;
@@ -988,14 +988,14 @@ AsyncThunkSequence EmitBitonicSort(const HloSortInstruction* sort,
       is_fusion ? sort->parent()->FusionInstruction() : sort;
   ABSL_ASSIGN_OR_RETURN(auto kernel_arguments,
                    emitters::KernelArguments::Create(
-                       ir_emitter_context->buffer_assignment(),
+                       thunk_emitter_context->buffer_assignment(),
                        GetDefaultBufferAlignment(), hlo_with_buffers));
 
   bool use_pdl = IsPdlEnabled(
       sort->GetModule()->config().debug_options(),
-      ir_emitter_context->gpu_device_info().gpu_compute_capability());
+      thunk_emitter_context->gpu_device_info().gpu_compute_capability());
   int devices_in_process =
-      ir_emitter_context->gpu_topology().num_devices_per_process();
+      thunk_emitter_context->gpu_topology().num_devices_per_process();
 
   // The sort prints its operands as shapes only, so say which of them are
   // iotas and along which dimension, e.g. "_,iota1" for sort(p0, iota).
@@ -1038,10 +1038,10 @@ AsyncThunkSequence EmitBitonicSort(const HloSortInstruction* sort,
         launch_dimensions.ToString());
     auto compile = [&]() -> Future<KernelReuseCache::Entry> {
       std::string sanitized_kernel_name =
-          ir_emitter_context->GetSanitizedUniqueName(op_name);
+          thunk_emitter_context->GetSanitizedUniqueName(op_name);
 
       BorrowedMlirContext borrowed_context =
-          ir_emitter_context->BorrowMlirContext();
+          thunk_emitter_context->BorrowMlirContext();
       MLIRContext* mlir_context = borrowed_context->get();
       mlir_context->appendDialectRegistry(
           MlirKernelEmitter::GetDialectRegistry());
@@ -1051,8 +1051,8 @@ AsyncThunkSequence EmitBitonicSort(const HloSortInstruction* sort,
           mlir::OwningOpRef<mlir::ModuleOp> mlir_module,
           CreateBitonicSortMlirModule(
               *mlir_context, sort, hlo_with_buffers,
-              &ir_emitter_context->buffer_assignment(), sanitized_kernel_name,
-              kernel_spec, launch_dimensions,
+              &thunk_emitter_context->buffer_assignment(),
+              sanitized_kernel_name, kernel_spec, launch_dimensions,
               kernel_spec.is_tiled() ? num_iterations_in_sort_dim
                                      : standard_num_iterations_in_sort_dim,
               tile_size, kBitonicSortUnrollFactor, emit_iota));
@@ -1064,7 +1064,7 @@ AsyncThunkSequence EmitBitonicSort(const HloSortInstruction* sort,
                          kernel_arguments, std::nullopt, use_pdl);
       MlirKernelDefinition kernel_def(
           spec, MlirKernelSource(nullptr, std::move(mlir_module)));
-      return ir_emitter_context->kernel_compiler()
+      return thunk_emitter_context->kernel_compiler()
           ->CompileToTargetBinary(std::move(kernel_def), fingerprint,
                                   std::move(borrowed_context),
                                   *sort->GetModule(), /*unroll_factor=*/0)
@@ -1077,7 +1077,7 @@ AsyncThunkSequence EmitBitonicSort(const HloSortInstruction* sort,
             return entry;
           });
     };
-    auto [kernel, cached] = ir_emitter_context->kernel_cache().GetWithStatus(
+    auto [kernel, cached] = thunk_emitter_context->kernel_cache().GetWithStatus(
         fingerprint, kernel_arguments, compile);
     if (cached) {
       VLOG(2) << op_name << " reuses previously compiled kernel";
@@ -1093,7 +1093,7 @@ AsyncThunkSequence EmitBitonicSort(const HloSortInstruction* sort,
     bool current_emit_iota = emit_iota_operands;
     emit_iota_operands = false;
     Thunk::ThunkInfo thunk_info = Thunk::ThunkInfo::WithProfileAnnotation(
-        hlo_with_buffers, ir_emitter_context->GetNextThunkId());
+        hlo_with_buffers, thunk_emitter_context->GetNextThunkId());
 
     return get_or_compile_kernel(kernel_spec, current_emit_iota)
         .Map([thunk_info = std::move(thunk_info), devices_in_process,
@@ -1149,7 +1149,7 @@ AsyncThunkSequence EmitBitonicSort(const HloSortInstruction* sort,
       });
 }
 
-AsyncThunkSequence SortFusion::Emit(IrEmitterContext& ir_emitter_context,
+AsyncThunkSequence SortFusion::Emit(ThunkEmitterContext& thunk_emitter_context,
                                     const HloFusionInstruction& fusion) const {
   std::vector<BufferAllocation::Slice> src_buffers;
   std::vector<BufferAllocation::Slice> dst_buffers;
@@ -1175,13 +1175,13 @@ AsyncThunkSequence SortFusion::Emit(IrEmitterContext& ir_emitter_context,
     if (HloPredicateIsOp<HloOpcode::kParameter>(sort->operand(i))) {
       const HloInstruction* src_instr =
           fusion.operand(sort->operand(i)->parameter_number());
-      ABSL_ASSIGN_OR_RETURN(
-          BufferAllocation::Slice slice,
-          ir_emitter_context.buffer_assignment().GetUniqueSlice(src_instr, {}));
+      ABSL_ASSIGN_OR_RETURN(BufferAllocation::Slice slice,
+                       thunk_emitter_context.buffer_assignment().GetUniqueSlice(
+                           src_instr, {}));
       src_buffers.push_back(slice);
       src_shapes.push_back(sort->operand(i)->shape());
       ABSL_ASSIGN_OR_RETURN(slice,
-                       ir_emitter_context.buffer_assignment().GetUniqueSlice(
+                       thunk_emitter_context.buffer_assignment().GetUniqueSlice(
                            &fusion, shape_index));
       dst_buffers.push_back(slice);
     } else {
@@ -1194,13 +1194,13 @@ AsyncThunkSequence SortFusion::Emit(IrEmitterContext& ir_emitter_context,
     if (src_buffers[i] != dst_buffers[i]) {
       thunks.emplace_back(std::make_unique<DeviceToDeviceCopyThunk>(
           Thunk::ThunkInfo::WithProfileAnnotation(
-              &fusion, ir_emitter_context.GetNextThunkId()),
+              &fusion, thunk_emitter_context.GetNextThunkId()),
           /*source_buffer=*/ShapedSlice{src_buffers[i], src_shapes[i]},
           /*destination_buffer=*/ShapedSlice{dst_buffers[i], src_shapes[i]},
           /*mem_size=*/src_buffers[i].size()));
     }
   }
-  return EmitBitonicSort(sort, &ir_emitter_context)
+  return EmitBitonicSort(sort, &thunk_emitter_context)
       .Map([thunks = std::move(thunks)](ThunkSequence sort_thunks) mutable {
         thunks.insert(thunks.end(),
                       std::make_move_iterator(sort_thunks.begin()),
