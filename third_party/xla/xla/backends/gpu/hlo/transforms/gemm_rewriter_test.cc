@@ -15,7 +15,6 @@ limitations under the License.
 
 #include "xla/backends/gpu/hlo/transforms/gemm_rewriter.h"
 
-#include <algorithm>
 #include <memory>
 #include <optional>
 #include <string>
