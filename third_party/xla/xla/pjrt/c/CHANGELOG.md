@@ -1,5 +1,9 @@
 # PJRT C API changelog
 
+## 0.120
+
+*   Added type F8E5M3FNU.
+
 ## 0.119
 
 *   Added `is_mutable` field to `PJRT_Client_CreateViewOfDeviceBuffer_Args`.
