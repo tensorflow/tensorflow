@@ -3572,6 +3572,97 @@ ENTRY %entry {
   ExpectNoReadAfterOverwrite(device, "x", "dus");
 }
 
+// In a conditional branch, an in-place DUS fusion overwrites a parameter
+// element. A reader smaller than the parameter is not rematerialized past the
+// DUS fusion, a larger reader saves a pre-overwrite copy of the parameter, and
+// the DUS fusion itself is not cloned.
+TEST_P(RematWithAliasInfoTest,
+       ConditionalBranchInPlaceDusFusionProtectsParameterReaders) {
+  const std::string hlo_string = R"hlo(
+HloModule m, is_scheduled=true
+
+%slice_fusion (p: f32[4096]) -> f32[2048] {
+  %p = f32[4096]{0} parameter(0)
+  ROOT %s = f32[2048]{0} slice(%p), slice={[0:2048]}
+}
+
+%concat_fusion (p: f32[4096]) -> f32[8192] {
+  %p = f32[4096]{0} parameter(0)
+  ROOT %c = f32[8192]{0} concatenate(%p, %p), dimensions={0}
+}
+
+%dus_fusion_body (p0: f32[4096], p1: f32[2048], p2: s32[]) -> f32[4096] {
+  %p0 = f32[4096]{0} parameter(0)
+  %p1 = f32[2048]{0} parameter(1)
+  %p2 = s32[] parameter(2)
+  ROOT %d = f32[4096]{0} dynamic-update-slice(%p0, %p1, %p2)
+}
+
+%dus_fusion_body_2 (p0: f32[4096], p1: f32[2048], p2: s32[]) -> f32[4096] {
+  %p0 = f32[4096]{0} parameter(0)
+  %p1 = f32[2048]{0} parameter(1)
+  %p2 = s32[] parameter(2)
+  ROOT %d = f32[4096]{0} dynamic-update-slice(%p0, %p1, %p2)
+}
+
+%true_branch (arg: (f32[4096])) -> (f32[4096]) {
+  %arg = (f32[4096]{0}) parameter(0)
+  %h = f32[4096]{0} get-tuple-element(%arg), index=0
+  %zero_idx = s32[] constant(0)
+  %small_reader = f32[2048]{0} fusion(%h), kind=kLoop, calls=%slice_fusion
+  %big_reader = f32[8192]{0} fusion(%h), kind=kLoop, calls=%concat_fusion
+  %upd = f32[2048]{0} custom-call(%small_reader, %big_reader), custom_call_target="Gemm"
+  %dus_fusion = f32[4096]{0} fusion(%h, %upd, %zero_idx), kind=kLoop, calls=%dus_fusion_body
+  %mid = f32[1024]{0} custom-call(%dus_fusion), custom_call_target="Mid"
+  %peak = f32[8192]{0} custom-call(%mid), custom_call_target="Peak"
+  %peak_summary = f32[] custom-call(%peak), custom_call_target="PeakSummary"
+  %sink = f32[2048]{0} custom-call(%peak_summary, %small_reader, %big_reader), custom_call_target="Matmul"
+  %dus_fusion_2 = f32[4096]{0} fusion(%dus_fusion, %sink, %zero_idx), kind=kLoop, calls=%dus_fusion_body_2
+  ROOT %out = (f32[4096]{0}) tuple(%dus_fusion_2)
+}
+
+%false_branch (arg_false: (f32[4096])) -> (f32[4096]) {
+  ROOT %arg_false = (f32[4096]{0}) parameter(0)
+}
+
+ENTRY %entry {
+  %cond_pred = pred[] parameter(0)
+  %x = f32[4096]{0} parameter(1)
+  %copy_x = f32[4096]{0} copy(%x)
+  %arg = (f32[4096]{0}) tuple(%copy_x)
+  %cond = (f32[4096]{0}) conditional(%cond_pred, %arg, %arg), true_computation=%true_branch, false_computation=%false_branch
+  ROOT %res = f32[4096]{0} get-tuple-element(%cond), index=0
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+  HloComputation* true_branch = module->GetComputationWithName("true_branch");
+  ASSERT_NE(true_branch, nullptr);
+  ASSERT_OK_AND_ASSIGN(bool changed, Run(module.get(), 96 * 1024));
+  EXPECT_TRUE(changed);
+
+  const HloInstruction* dus_fusion =
+      true_branch->GetInstructionWithName("dus_fusion");
+  const HloInstruction* dus_fusion_2 =
+      true_branch->GetInstructionWithName("dus_fusion_2");
+  const HloInstruction* sink = true_branch->GetInstructionWithName("sink");
+  ASSERT_NE(dus_fusion, nullptr);
+  ASSERT_NE(dus_fusion_2, nullptr);
+  ASSERT_NE(sink, nullptr);
+
+  // In-place DUS fusion is pinned and not cloned.
+  EXPECT_EQ(dus_fusion_2->operand(0), dus_fusion);
+  // Small reader (8 KiB) is not rematerialized past the 16 KiB overwrite.
+  EXPECT_EQ(sink->operand(1)->name(), "small_reader");
+  // Large reader (32 KiB) is rematerialized using a copy saved before
+  // %dus_fusion.
+  const HloInstruction* big_remat = sink->operand(2);
+  EXPECT_EQ(big_remat->name(), "big_reader.remat");
+  const HloInstruction* saved_copy = big_remat->operand(0);
+  EXPECT_THAT(saved_copy, op::Copy(op::GetTupleElement(op::Parameter(0), 0)));
+  EXPECT_THAT(saved_copy->control_successors(), Contains(dus_fusion));
+  ExpectNoReadAfterOverwrite(true_branch, "h", "dus_fusion");
+}
+
 INSTANTIATE_TEST_SUITE_P(
     Algorithms, RematWithAliasInfoTest,
     ::testing::Values(HloRematerialization::RematAlgorithm::kAlwaysRemat,

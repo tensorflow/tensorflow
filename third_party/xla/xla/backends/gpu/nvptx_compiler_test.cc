@@ -37,9 +37,11 @@ limitations under the License.
 #include "xla/backends/gpu/runtime/gpu_constants.h"
 #include "xla/backends/gpu/tests/hlo_pjrt_gpu_test_base.h"
 #include "xla/hlo/analysis/hlo_ordering.h"
+#include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_opcode.h"
+#include "xla/hlo/ir/hlo_schedule.h"
 #include "xla/hlo/utils/hlo_query.h"
 #include "xla/service/buffer_assignment.h"
 #include "xla/service/buffer_value.h"
@@ -56,6 +58,8 @@ limitations under the License.
 namespace xla {
 namespace gpu {
 namespace {
+
+using ::testing::Contains;
 
 int64_t CountCopies(const HloComputation& computation) {
   int64_t count = 0;
@@ -489,6 +493,116 @@ ENTRY main {
   // Make sure that the copy of the all-gather has been removed.
   EXPECT_EQ(while_op->while_body()->root_instruction()->operand(1)->opcode(),
             HloOpcode::kAllGather);
+}
+
+TEST_F(NVPTXCompilerTest,
+       PostSchedulingRematerializationRespectsInPlaceDusFusion) {
+  const absl::string_view hlo_text = R"hlo(
+HloModule remat_inplace_dus, is_scheduled=true
+
+%slice_fusion (p: f32[4096]) -> f32[2048] {
+  %p = f32[4096]{0} parameter(0)
+  ROOT %s = f32[2048]{0} slice(%p), slice={[0:2048]}
+}
+
+%concat_fusion (p: f32[4096]) -> f32[8192] {
+  %p = f32[4096]{0} parameter(0)
+  ROOT %c = f32[8192]{0} concatenate(%p, %p), dimensions={0}
+}
+
+%dus_fusion_body (p0: f32[4096], p1: f32[2048], p2: s32[]) -> f32[4096] {
+  %p0 = f32[4096]{0} parameter(0)
+  %p1 = f32[2048]{0} parameter(1)
+  %p2 = s32[] parameter(2)
+  ROOT %d = f32[4096]{0} dynamic-update-slice(%p0, %p1, %p2)
+}
+
+%dus_fusion_body_2 (p0: f32[4096], p1: f32[2048], p2: s32[]) -> f32[4096] {
+  %p0 = f32[4096]{0} parameter(0)
+  %p1 = f32[2048]{0} parameter(1)
+  %p2 = s32[] parameter(2)
+  ROOT %d = f32[4096]{0} dynamic-update-slice(%p0, %p1, %p2)
+}
+
+%true_branch (arg: (f32[4096])) -> (f32[4096]) {
+  %arg = (f32[4096]{0}) parameter(0)
+  %h = f32[4096]{0} get-tuple-element(%arg), index=0
+  %zero_idx = s32[] constant(0)
+  %small_reader = f32[2048]{0} fusion(%h), kind=kLoop, calls=%slice_fusion
+  %big_reader = f32[8192]{0} fusion(%h), kind=kLoop, calls=%concat_fusion
+  %upd = f32[2048]{0} custom-call(%small_reader, %big_reader), custom_call_target="Gemm"
+  %dus_fusion = f32[4096]{0} fusion(%h, %upd, %zero_idx), kind=kLoop, calls=%dus_fusion_body
+  %mid = f32[1024]{0} custom-call(%dus_fusion), custom_call_target="Mid"
+  %peak = f32[8192]{0} custom-call(%mid), custom_call_target="Peak"
+  %peak_summary = f32[] custom-call(%peak), custom_call_target="PeakSummary"
+  %sink = f32[2048]{0} custom-call(%peak_summary, %small_reader, %big_reader), custom_call_target="Matmul"
+  %dus_fusion_2 = f32[4096]{0} fusion(%dus_fusion, %sink, %zero_idx), kind=kLoop, calls=%dus_fusion_body_2
+  ROOT %out = (f32[4096]{0}) tuple(%dus_fusion_2)
+}
+
+%false_branch (arg_false: (f32[4096])) -> (f32[4096]) {
+  ROOT %arg_false = (f32[4096]{0}) parameter(0)
+}
+
+ENTRY %entry {
+  %cond_pred = pred[] parameter(0)
+  %x = f32[4096]{0} parameter(1)
+  %copy_x = f32[4096]{0} copy(%x)
+  %arg = (f32[4096]{0}) tuple(%copy_x)
+  %cond = (f32[4096]{0}) conditional(%cond_pred, %arg, %arg), true_computation=%true_branch, false_computation=%false_branch
+  ROOT %res = f32[4096]{0} get-tuple-element(%cond), index=0
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(hlo_text));
+
+  NVPTXCompiler compiler;
+  std::unique_ptr<GpuAliasInfo> alias_info =
+      compiler.GetAliasInfo(device_description());
+  GpuTopology gpu_topology(/*platform_version=*/"", 1, 1, 1,
+                           gpu_target_config());
+  ASSERT_OK(compiler.RunPostSchedulingPipelines(
+      module.get(), /*scheduler_mem_limit=*/80 * 1024, gpu_topology,
+      alias_info.get()));
+
+  HloComputation* true_branch = module->GetComputationWithName("true_branch");
+  ASSERT_NE(true_branch, nullptr);
+  const HloInstruction* h = true_branch->GetInstructionWithName("h");
+  const HloInstruction* dus_fusion =
+      true_branch->GetInstructionWithName("dus_fusion");
+  const HloInstruction* dus_fusion_2 =
+      true_branch->GetInstructionWithName("dus_fusion_2");
+  const HloInstruction* sink = true_branch->GetInstructionWithName("sink");
+  ASSERT_NE(h, nullptr);
+  ASSERT_NE(dus_fusion, nullptr);
+  ASSERT_NE(dus_fusion_2, nullptr);
+  ASSERT_NE(sink, nullptr);
+
+  // In-place DUS fusion must stay pinned and not be cloned.
+  EXPECT_EQ(dus_fusion_2->operand(0), dus_fusion);
+  // Small reader must not be rematerialized after the in-place overwrite.
+  EXPECT_EQ(sink->operand(1)->name(), "small_reader");
+  // Large reader is rematerialized from a saved copy ordered before
+  // %dus_fusion.
+  const HloInstruction* big_remat = sink->operand(2);
+  EXPECT_EQ(big_remat->name(), "big_reader.remat");
+  const HloInstruction* saved_copy = big_remat->operand(0);
+  EXPECT_EQ(saved_copy->opcode(), HloOpcode::kCopy);
+  EXPECT_EQ(saved_copy->operand(0), h);
+  EXPECT_THAT(saved_copy->control_successors(), Contains(dus_fusion));
+
+  // Verify no reader of %h is scheduled after %dus_fusion.
+  const HloInstructionSequence& sequence =
+      module->schedule().sequence(true_branch);
+  auto position = [&](const HloInstruction* instr) {
+    return absl::c_find(sequence.instructions(), instr) -
+           sequence.instructions().begin();
+  };
+  for (const HloInstruction* user : h->users()) {
+    EXPECT_LE(position(user), position(dus_fusion))
+        << user->name() << " reads %h after %dus_fusion overwrote it:\n"
+        << true_branch->ToString();
+  }
 }
 
 }  // namespace

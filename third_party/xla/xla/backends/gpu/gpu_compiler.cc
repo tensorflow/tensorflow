@@ -3127,7 +3127,8 @@ HloCostAnalysis::Options CreateHloAnalysisOpts(
 
 HloRematerialization::Options CreateRematOpts(
     const HloModule& module, const se::DeviceDescription& gpu_device_info,
-    HloCostAnalysis& hlo_cost_analysis, int64_t scheduler_mem_limit) {
+    HloCostAnalysis& hlo_cost_analysis, int64_t scheduler_mem_limit,
+    const AliasInfo* alias_info) {
   tsl::profiler::TraceMe traceme("CreateRematOpts");
   bool enable_offloading =
       module.config().debug_options().xla_gpu_enable_host_memory_offloading();
@@ -3154,6 +3155,8 @@ HloRematerialization::Options CreateRematOpts(
       /*block_size_limit=*/1, /*block_rematerialization_factor=*/1,
       /*min_remat_size=*/0, /*compact_shape_function=*/nullptr,
       /*host_memory_offload_config=*/offloading_config);
+  // Runs after copy insertion, so values may share storage.
+  options.alias_info = alias_info;
   return options;
 }
 
@@ -3197,7 +3200,7 @@ absl::Status GpuCompiler::RunPostSchedulingPipelines(
         remat_mem_limit += ShapeSizeBytesFunction()(subshape);
       });
   HloRematerialization::Options remat_opts = CreateRematOpts(
-      *module, gpu_device_info, hlo_cost_analysis, remat_mem_limit);
+      *module, gpu_device_info, hlo_cost_analysis, remat_mem_limit, alias_info);
   {
     HloPassPipeline& pipeline =
         main_pipeline.AddPass<HloPassPipeline>("remat-pipeline");
