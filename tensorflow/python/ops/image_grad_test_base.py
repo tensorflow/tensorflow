@@ -89,7 +89,6 @@ class ResizeNearestNeighborOpTestBase(test.TestCase):
                 resize_nn, [input_tensor], delta=1 / 8))
         self.assertLess(err, 1e-3)
 
-
   def testLowPrecisionGradientAccumulation(self):
     for dtype, source_size in [
         (dtypes.bfloat16, 16),
@@ -104,7 +103,8 @@ class ResizeNearestNeighborOpTestBase(test.TestCase):
       actual = self.evaluate(result)
       expected = (384 // source_size) ** 2
       self.assertAllEqual(
-          actual, np.full_like(actual, expected))
+          actual, np.full(actual.shape, expected))
+
   def testCompareGpuVsCpu(self):
     in_shape = [1, 4, 6, 3]
     out_shape = (1, 8, 16, 3)
