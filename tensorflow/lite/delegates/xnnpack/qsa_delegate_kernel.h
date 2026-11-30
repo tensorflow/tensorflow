@@ -31,6 +31,10 @@ namespace xnnpack {
 //   * `odml.qsa_indexer_update`: updates the indexer ring buffer and the
 //     compressed block-key pool, scores the complete blocks and selects the
 //     top-k block indices.
+//   * `odml.cache_update`: quantizes float K/V updates into symmetric
+//     per-tensor INT8 KV caches (matching ML Drift's GPU contract when the
+//     TFLite decomposition's `DYNAMIC_UPDATE_SLICE` cannot mix float updates
+//     with INT8 caches).
 //
 // XNNPACK has no top-k or dynamic gather, so both composites are executed by
 // hand-written C++ kernels parallelized with the delegate's pthreadpool. Each

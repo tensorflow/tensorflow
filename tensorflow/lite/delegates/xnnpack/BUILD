@@ -1413,6 +1413,7 @@ cc_test(
         "//tensorflow/lite:framework",
         "//tensorflow/lite:util",
         "//tensorflow/lite/core/c:common",
+        "@com_google_absl//absl/algorithm:container",
         "@com_google_googletest//:gtest",
         "@flatbuffers//:runtime_cc",
     ],
