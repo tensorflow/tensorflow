@@ -293,12 +293,6 @@ bool IsValidDuringPureMemoryOffload(const HloInstruction* instruction) {
   return absl::c_linear_search(allowed_opcodes, instruction->opcode());
 }
 
-bool operator==(const InstructionAndShapeIndex& lhs,
-                const InstructionAndShapeIndex& rhs) {
-  return lhs.instruction == rhs.instruction &&
-         lhs.shape_index == rhs.shape_index;
-}
-
 std::string InstructionAndShapeIndex::ToString() const {
   return absl::StrFormat("{Instr: %s, ShapeIndex: %s}", instruction->name(),
                          shape_index.ToString());

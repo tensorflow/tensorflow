@@ -80,8 +80,6 @@ class GpuTopology {
            host_target_machine_options_ == other.host_target_machine_options_;
   }
 
-  bool operator!=(const GpuTopology& other) const { return !(*this == other); }
-
   int number_of_devices() const {
     return is_topology_symmetric() ? number_of_hosts() * num_devices_per_host_
                                    : -1;

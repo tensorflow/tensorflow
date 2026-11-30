@@ -16,6 +16,7 @@ limitations under the License.
 #ifndef XLA_SERVICE_SCHEDULING_ANNOTATIONS_UTIL_H_
 #define XLA_SERVICE_SCHEDULING_ANNOTATIONS_UTIL_H_
 
+#include <compare>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -47,21 +48,8 @@ struct AnnotationIterationId {
   // TODO(b/399444332): extend this to be a pair of ids marking the relative
   // iteration index for the async-start and async-done instructions.
   int64_t iteration_id;
-  friend bool operator==(const AnnotationIterationId& a,
-                         const AnnotationIterationId& b) {
-    return a.iteration_id == b.iteration_id;
-  }
-  friend bool operator!=(const AnnotationIterationId& a,
-                         const AnnotationIterationId& b) {
-    return !(a == b);
-  }
-  friend bool operator<(const AnnotationIterationId& a,
-                        const AnnotationIterationId& b) {
-    if (a == b) {
-      return false;
-    }
-    return a.iteration_id < b.iteration_id;
-  }
+  std::strong_ordering operator<=>(const AnnotationIterationId&) const =
+      default;
 };
 
 using AnnotationGroupId = int64_t;
@@ -89,12 +77,7 @@ struct Annotation {
     }
     return "";
   }
-  friend bool operator==(const Annotation& a, const Annotation& b) {
-    return ((a.group_id == b.group_id) && (a.iteration_id == b.iteration_id));
-  }
-  friend bool operator!=(const Annotation& a, const Annotation& b) {
-    return !(a == b);
-  }
+  friend bool operator==(const Annotation& a, const Annotation& b) = default;
   friend bool operator<(const Annotation& a, const Annotation& b) {
     if (a.group_id == b.group_id) {
       if (a.iteration_id == b.iteration_id) {

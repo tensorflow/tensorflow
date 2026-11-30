@@ -144,7 +144,6 @@ class HloBuffer {
   std::string ToDebugString() const;
 
   bool operator==(const HloBuffer& other) const;
-  bool operator!=(const HloBuffer& other) const { return !(*this == other); }
 
  private:
   absl::StatusOr<BufferValue::Color> ComputeColorSlowPath() const;

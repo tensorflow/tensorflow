@@ -27,9 +27,7 @@ namespace xla {
 // Program's schedule configuration.
 struct ScheduleConfig {
   std::vector<std::string> schedule;
-  bool operator==(const ScheduleConfig& other) const {
-    return schedule == other.schedule;
-  }
+  bool operator==(const ScheduleConfig& other) const = default;
   static ScheduleConfig FromProto(const ScheduleConfigProto& proto);
   static ScheduleConfigProto ToProto(const ScheduleConfig& config);
 };

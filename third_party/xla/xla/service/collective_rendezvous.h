@@ -63,15 +63,8 @@ struct RendezvousKey {
     return H::combine(std::move(h), k.run_id, k.global_devices,
                       k.num_local_participants, k.collective_op_kind, k.op_id);
   }
-  friend bool operator==(const RendezvousKey& a, const RendezvousKey& b) {
-    return a.run_id == b.run_id && a.global_devices == b.global_devices &&
-           a.num_local_participants == b.num_local_participants &&
-           a.collective_op_kind == b.collective_op_kind &&  //
-           a.op_id == b.op_id;
-  }
-  friend bool operator!=(const RendezvousKey& a, const RendezvousKey& b) {
-    return !(a == b);
-  }
+  friend bool operator==(const RendezvousKey& a,
+                         const RendezvousKey& b) = default;
 
   absl::string_view CollectiveOpKindString() const;
   std::string ToString() const;

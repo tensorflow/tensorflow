@@ -164,10 +164,7 @@ class DynamicDimensionInference {
     }
 
     friend bool operator==(const DynamicDimension& lhs,
-                           const DynamicDimension& rhs) {
-      return lhs.inst == rhs.inst && lhs.index == rhs.index &&
-             lhs.dim == rhs.dim;
-    }
+                           const DynamicDimension& rhs) = default;
 
     std::tuple<int, int64_t, std::string, int64_t> ToTuple() const {
       return std::make_tuple(

@@ -44,9 +44,7 @@ struct SourceTargetPair {
   int64_t target;
   SourceTargetPair() = default;
   SourceTargetPair(int64_t s, int64_t t) : source(s), target(t) {}
-  bool operator==(const SourceTargetPair& other) const {
-    return source == other.source && target == other.target;
-  }
+  bool operator==(const SourceTargetPair& other) const = default;
 };
 
 inline constexpr char kSendRecvSourceTargetPairsAttr[] =
@@ -127,9 +125,7 @@ class SourceTargetPairs {
     return pairs_[i];
   }
 
-  bool operator==(const SourceTargetPairs& other) const {
-    return pairs_ == other.pairs_;
-  }
+  bool operator==(const SourceTargetPairs& other) const = default;
 
   template <typename Sink>
   friend void AbslStringify(Sink& sink, const SourceTargetPairs& pairs) {

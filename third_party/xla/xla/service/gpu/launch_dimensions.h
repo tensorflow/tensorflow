@@ -19,7 +19,6 @@ limitations under the License.
 #include <cstdint>
 #include <optional>
 #include <string>
-#include <tuple>
 
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
@@ -100,17 +99,7 @@ class LaunchDimensions {
       const LaunchDimensionsProto& proto);
 
   friend constexpr bool operator==(const LaunchDimensions& lhs,
-                                   const LaunchDimensions& rhs) {
-    return std::tie(lhs.block_counts_, lhs.thread_counts_per_block_,
-                    lhs.cluster_dims_) == std::tie(rhs.block_counts_,
-                                                   rhs.thread_counts_per_block_,
-                                                   rhs.cluster_dims_);
-  }
-
-  friend constexpr bool operator!=(const LaunchDimensions& lhs,
-                                   const LaunchDimensions& rhs) {
-    return !(lhs == rhs);
-  }
+                                   const LaunchDimensions& rhs) = default;
 
  private:
   se::BlockDim block_counts_;

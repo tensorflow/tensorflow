@@ -32,9 +32,7 @@ namespace xla {
 struct NodeShardingConfig {
   std::optional<HloSharding> sharding;
   std::vector<NodeShardingConfig> nodes;
-  bool operator==(const NodeShardingConfig& other) const {
-    return sharding == other.sharding && nodes == other.nodes;
-  }
+  bool operator==(const NodeShardingConfig& other) const = default;
   static std::string Indent(int level) { return std::string(level * 2, ' '); }
   void Print(Printer* printer, int indent = 0) const;
 
@@ -44,9 +42,7 @@ struct NodeShardingConfig {
 // Program's sharding configuration.
 struct ShardingConfig {
   std::vector<NodeShardingConfig> nodes;
-  bool operator==(const ShardingConfig& other) const {
-    return nodes == other.nodes;
-  }
+  bool operator==(const ShardingConfig& other) const = default;
   static ShardingConfig FromProto(const ShardingConfigProto& proto);
   static ShardingConfigProto ToProto(const ShardingConfig& config);
 

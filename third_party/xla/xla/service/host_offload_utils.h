@@ -53,10 +53,10 @@ struct InstructionAndShapeIndex {
   friend H AbslHashValue(H h, const InstructionAndShapeIndex& i) {
     return InstructionAndShapeIndex::Hash(std::move(h), i);
   }
-};
 
-bool operator==(const InstructionAndShapeIndex& lhs,
-                const InstructionAndShapeIndex& rhs);
+  friend bool operator==(const InstructionAndShapeIndex& lhs,
+                         const InstructionAndShapeIndex& rhs) = default;
+};
 
 // If an instruction's user is a call, we descend into the call first.
 // Eventually, a later invocation of this function while walking the graph will

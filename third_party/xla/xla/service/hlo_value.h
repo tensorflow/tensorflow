@@ -53,10 +53,7 @@ struct HloPosition {
 
   std::string ToString() const;
 
-  bool operator==(const HloPosition& other) const {
-    return instruction == other.instruction && index == other.index;
-  }
-  bool operator!=(const HloPosition& other) const { return !(*this == other); }
+  bool operator==(const HloPosition& other) const = default;
 
   // Sort by instruction ID, then index.
   bool operator<(const HloPosition& other) const {
@@ -94,13 +91,7 @@ struct HloUse {
 
   std::string ToString() const;
 
-  bool operator==(const HloUse& other) const {
-    return instruction == other.instruction &&
-           operand_number == other.operand_number &&
-           operand_index == other.operand_index;
-  }
-
-  bool operator!=(const HloUse& other) const { return !(*this == other); }
+  bool operator==(const HloUse& other) const = default;
 
   template <typename H>
   friend H AbslHashValue(H h, const HloUse& use) {
@@ -178,7 +169,6 @@ class HloValue : public BufferValue {
   bool live_out_of_module() const { return live_out_of_module_; }
 
   bool operator==(const HloValue& other) const { return this == &other; }
-  bool operator!=(const HloValue& other) const { return !(*this == other); }
 
   // Return a single-line string representation of the value.
   std::string ToShortString() const;
@@ -284,7 +274,6 @@ class HloValueSet {
     }
     return true;
   }
-  bool operator!=(const HloValueSet& other) const { return !(*this == other); }
 
   std::string ToString() const;
 

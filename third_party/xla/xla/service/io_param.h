@@ -43,7 +43,7 @@ class IOParam {
   IOParam(IOParam&& other) = default;
   IOParam& operator=(IOParam&& other) = default;
 
-  bool operator==(const IOParam& other) const { return value_ == other.value_; }
+  bool operator==(const IOParam& other) const = default;
   bool operator<(const IOParam& other) const;
 
   template <typename H>

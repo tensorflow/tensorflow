@@ -16,6 +16,7 @@ limitations under the License.
 #ifndef XLA_SERVICE_GPU_MATMUL_UTILS_H_
 #define XLA_SERVICE_GPU_MATMUL_UTILS_H_
 
+#include <compare>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -290,13 +291,8 @@ struct TritonGemmConfig {
 
   std::string ToString() const;
 
-  bool operator==(const TritonGemmConfig& other) const {
-    return ToTuple() == other.ToTuple();
-  }
-
-  bool operator<(const TritonGemmConfig& other) const {
-    return ToTuple() < other.ToTuple();
-  }
+  std::strong_ordering operator<=>(const TritonGemmConfig& other) const =
+      default;
 
   template <typename H>
   friend H AbslHashValue(H h, const TritonGemmConfig& config) {

@@ -74,10 +74,7 @@ class ConstantValue {
   uint64_t GetUnsignedValue() const { return value_; }
   int32_t GetBitwidth() const { return bitwidth_; }
   bool IsSigned() const { return is_signed_; }
-  bool operator==(const ConstantValue& other) const {
-    return value_ == other.value_ && bitwidth_ == other.bitwidth_ &&
-           is_signed_ == other.is_signed_;
-  }
+  bool operator==(const ConstantValue& other) const = default;
   std::string ToString() const;
 
  private:
