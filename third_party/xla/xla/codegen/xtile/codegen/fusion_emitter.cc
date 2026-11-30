@@ -1914,6 +1914,22 @@ TensorValue EmitTranspose(mlir::ImplicitLocOpBuilder& b,
                                                 order);
 }
 
+TensorValue EmitReverse(mlir::ImplicitLocOpBuilder& b,
+                        ArrayRef<int64_t> dimensions, TensorValue input) {
+  ArrayRef<int64_t> input_shape = input.getType().getShape();
+  SmallVector<int64_t> non_trivial_dims;
+  for (int64_t dim : dimensions) {
+    if (input_shape[dim] > 1) {
+      non_trivial_dims.push_back(dim);
+    }
+  }
+  if (non_trivial_dims.empty()) {
+    return input;
+  }
+  return stablehlo::ReverseOp::create(b, input,
+                                      b.getDenseI64ArrayAttr(non_trivial_dims));
+}
+
 // Returns the integer type to use for the pad bounds mask computation
 // `iota * tile_stride < pad_input_dim_size - tile_offset` of a single
 // dimension. Returns `i32` if all intermediate values are statically known to
@@ -2733,6 +2749,10 @@ EmitTiledHloInstructionImpl(EmitterContext& emitter_ctx,
       return EmitTiledBroadcastedReshape(
           emitter_ctx.b(), hlo->shape(), storage_tile_sizes,
           emitter_ctx.TiledHloToTensorValue(*tiled_hlo.operand(0)));
+    }
+    case HloOpcode::kReverse: {
+      return EmitReverse(b, hlo->dimensions(),
+                         mlir::cast<TensorValue>(operands[0]));
     }
     case HloOpcode::kSlice: {
       return emitter_ctx.TiledHloToTensorValue(*tiled_hlo.operand(0));

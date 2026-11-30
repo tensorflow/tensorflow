@@ -1027,3 +1027,127 @@ func.func @reduce_with_parameter_only_reducer_and_non_neutral_init(%arg0: tensor
   }) {dimensions = array<i64: 0>} : (tensor<16x8xf32>, tensor<f32>) -> tensor<8xf32>
   return %1 : tensor<8xf32>
 }
+
+// -----
+
+func.func @lower_reverse_f32(%arg0: tensor<4x8xf32>) -> tensor<4x8xf32> {
+  %0 = stablehlo.reverse %arg0, dims = [1] : tensor<4x8xf32>
+  return %0 : tensor<4x8xf32>
+}
+// CHECK-LABEL: func @lower_reverse_f32
+// CHECK-SAME: (%[[ARG0:.*]]: tensor<4x8xf32>) -> tensor<4x8xf32>
+
+// CHECK: %[[BITS:.*]] = tt.bitcast %[[ARG0]] : tensor<4x8xf32> -> tensor<4x8xi32>
+// CHECK: %[[Y0:.*]] = tt.reshape %[[BITS]] : tensor<4x8xi32> -> tensor<4x2x2x2xi32>
+// CHECK: %[[R0:.*]] = "tt.reduce"(%[[Y0]]) <{axis = 1 : i32}>
+// CHECK:   arith.xori
+// CHECK:   tt.reduce.return
+// CHECK: %[[E0:.*]] = tt.expand_dims %[[R0]] {axis = 1 : i32} : tensor<4x2x2xi32> -> tensor<4x1x2x2xi32>
+// CHECK: %[[B0:.*]] = tt.broadcast %[[E0]] : tensor<4x1x2x2xi32> -> tensor<4x2x2x2xi32>
+// CHECK: %[[Y1:.*]] = arith.xori %[[Y0]], %[[B0]] : tensor<4x2x2x2xi32>
+// CHECK: "tt.reduce"(%[[Y1]]) <{axis = 2 : i32}>
+// CHECK: "tt.reduce"({{.*}}) <{axis = 3 : i32}>
+// CHECK: %[[FLAT:.*]] = tt.reshape {{.*}} : tensor<4x2x2x2xi32> -> tensor<4x8xi32>
+// CHECK: %[[OUT:.*]] = tt.bitcast %[[FLAT]] : tensor<4x8xi32> -> tensor<4x8xf32>
+// CHECK: return %[[OUT]] : tensor<4x8xf32>
+
+// -----
+
+func.func @lower_reverse_1d_size_2(%arg0: tensor<2xi32>) -> tensor<2xi32> {
+  %0 = stablehlo.reverse %arg0, dims = [0] : tensor<2xi32>
+  return %0 : tensor<2xi32>
+}
+// CHECK-LABEL: func @lower_reverse_1d_size_2
+// CHECK-SAME: (%[[ARG0:.*]]: tensor<2xi32>) -> tensor<2xi32>
+
+// CHECK: %[[R:.*]] = "tt.reduce"(%[[ARG0]]) <{axis = 0 : i32}>
+// CHECK:   arith.xori
+// CHECK:   tt.reduce.return
+// CHECK: %[[S:.*]] = tt.splat %[[R]] : i32 -> tensor<2xi32>
+// CHECK: %[[OUT:.*]] = arith.xori %[[ARG0]], %[[S]] : tensor<2xi32>
+// CHECK: return %[[OUT]] : tensor<2xi32>
+
+// -----
+
+func.func @lower_reverse_i1(%arg0: tensor<4xi1>) -> tensor<4xi1> {
+  %0 = stablehlo.reverse %arg0, dims = [0] : tensor<4xi1>
+  return %0 : tensor<4xi1>
+}
+// CHECK-LABEL: func @lower_reverse_i1
+// CHECK-SAME: (%[[ARG0:.*]]: tensor<4xi1>) -> tensor<4xi1>
+
+// CHECK-NOT: stablehlo.reverse
+// CHECK: %[[EXT:.*]] = arith.extui %[[ARG0]] : tensor<4xi1> to tensor<4xi8>
+// CHECK: %[[Y0:.*]] = tt.reshape %[[EXT]] : tensor<4xi8> -> tensor<2x2xi8>
+// CHECK: "tt.reduce"(%[[Y0]]) <{axis = 0 : i32}>
+// CHECK: "tt.reduce"({{.*}}) <{axis = 1 : i32}>
+// CHECK: %[[FLAT:.*]] = tt.reshape {{.*}} : tensor<2x2xi8> -> tensor<4xi8>
+// CHECK: %[[OUT:.*]] = arith.trunci %[[FLAT]] : tensor<4xi8> to tensor<4xi1>
+// CHECK: return %[[OUT]] : tensor<4xi1>
+
+// -----
+
+func.func @lower_reverse_2d(%arg0: tensor<4x8xi32>) -> tensor<4x8xi32> {
+  %0 = stablehlo.reverse %arg0, dims = [0, 1] : tensor<4x8xi32>
+  return %0 : tensor<4x8xi32>
+}
+// CHECK-LABEL: func @lower_reverse_2d
+// CHECK-SAME: (%[[ARG0:.*]]: tensor<4x8xi32>) -> tensor<4x8xi32>
+// CHECK-NOT: stablehlo.reverse
+// CHECK: %[[Y0:.*]] = tt.reshape %[[ARG0]] : tensor<4x8xi32> -> tensor<2x2x8xi32>
+// CHECK: "tt.reduce"(%[[Y0]]) <{axis = 0 : i32}>
+// CHECK: "tt.reduce"({{.*}}) <{axis = 1 : i32}>
+// CHECK: %[[D0:.*]] = tt.reshape {{.*}} : tensor<2x2x8xi32> -> tensor<4x8xi32>
+// CHECK: %[[Y1:.*]] = tt.reshape %[[D0]] : tensor<4x8xi32> -> tensor<4x2x2x2xi32>
+// CHECK: "tt.reduce"(%[[Y1]]) <{axis = 1 : i32}>
+// CHECK: "tt.reduce"({{.*}}) <{axis = 2 : i32}>
+// CHECK: "tt.reduce"({{.*}}) <{axis = 3 : i32}>
+// CHECK: %[[OUT:.*]] = tt.reshape {{.*}} : tensor<4x2x2x2xi32> -> tensor<4x8xi32>
+// CHECK: return %[[OUT]] : tensor<4x8xi32>
+
+// -----
+
+func.func @lower_reverse_unit_dim_is_noop(%arg0: tensor<1x4xf32>) -> tensor<1x4xf32> {
+  %0 = stablehlo.reverse %arg0, dims = [0] : tensor<1x4xf32>
+  return %0 : tensor<1x4xf32>
+}
+// CHECK-LABEL: func @lower_reverse_unit_dim_is_noop
+// CHECK-SAME: (%[[ARG0:.*]]: tensor<1x4xf32>) -> tensor<1x4xf32>
+// CHECK-NEXT: return %[[ARG0]] : tensor<1x4xf32>
+
+// -----
+
+func.func @lower_reverse_empty_dims_is_noop(%arg0: tensor<4xf32>) -> tensor<4xf32> {
+  %0 = stablehlo.reverse %arg0, dims = [] : tensor<4xf32>
+  return %0 : tensor<4xf32>
+}
+// CHECK-LABEL: func @lower_reverse_empty_dims_is_noop
+// CHECK-SAME: (%[[ARG0:.*]]: tensor<4xf32>) -> tensor<4xf32>
+// CHECK-NEXT: return %[[ARG0]] : tensor<4xf32>
+
+// -----
+
+func.func @lower_reverse_unsigned_falls_back_to_stablehlo(%arg0: tensor<4xui32>) -> tensor<4xui32> {
+  %0 = stablehlo.reverse %arg0, dims = [0] : tensor<4xui32>
+  return %0 : tensor<4xui32>
+}
+// CHECK-LABEL: func @lower_reverse_unsigned_falls_back_to_stablehlo
+// CHECK: stablehlo.reverse %{{.*}}, dims = [0] : tensor<4xui32>
+
+// -----
+
+func.func @lower_reverse_non_pow2_falls_back_to_stablehlo(%arg0: tensor<6xf32>) -> tensor<6xf32> {
+  %0 = stablehlo.reverse %arg0, dims = [0] : tensor<6xf32>
+  return %0 : tensor<6xf32>
+}
+// CHECK-LABEL: func @lower_reverse_non_pow2_falls_back_to_stablehlo
+// CHECK: stablehlo.reverse %{{.*}}, dims = [0] : tensor<6xf32>
+
+// -----
+
+func.func @lower_reverse_unsupported_bitwidth_falls_back_to_stablehlo(%arg0: tensor<4xi4>) -> tensor<4xi4> {
+  %0 = stablehlo.reverse %arg0, dims = [0] : tensor<4xi4>
+  return %0 : tensor<4xi4>
+}
+// CHECK-LABEL: func @lower_reverse_unsupported_bitwidth_falls_back_to_stablehlo
+// CHECK: stablehlo.reverse %{{.*}}, dims = [0] : tensor<4xi4>

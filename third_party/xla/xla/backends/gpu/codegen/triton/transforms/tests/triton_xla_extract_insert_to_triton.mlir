@@ -811,3 +811,31 @@ module {
 // CHECK:         %[[LOAD:.*]] = tt.load %{{.*}} : tensor<32x4x!tt.ptr<f32>>
 // CHECK:         arith.cmpi
 // CHECK:         tt.store %{{.*}}, %[[LOAD]], %{{.*}} : tensor<32x4x!tt.ptr<f32>>
+
+// -----
+
+// AMD TDM clamps negative offsets to zero extent, so TDM must be declined when
+// a non-singleton tile dim offset can be negative (e.g. from reverse tiling).
+#indexing_map_neg_offset = #xla.indexing_map<"(pid) -> (-pid * 32 + 25), domain: pid in [0, 1]">
+module {
+  func.func @tdm_declined_for_negative_offset(
+      %arg0: !tt.ptr<bf16>, %arg1: !tt.ptr<bf16>) {
+    %0 = tt.get_program_id x : i32
+    %1 = arith.index_cast %0 : i32 to index
+    %2 = xla.apply_indexing #indexing_map_neg_offset(%1)
+    %extracted_tile = triton_xla.extract from %arg0
+        as memref<57x64xbf16, #xtile.layout<[1, 0]>>
+        [%2, 0] [32, 64] [1, 1] : tensor<32x64xbf16>
+    triton_xla.insert %extracted_tile into %arg1
+        as memref<57x64xbf16, #xtile.layout<[1, 0]>>
+        [0, 0] [32, 64] [1, 1] : tensor<32x64xbf16>
+    func.return
+  }
+}
+
+// CHECK-TDM-LABEL: tt.func @tdm_declined_for_negative_offset
+// CHECK-TDM-NOT:     tt.descriptor_load
+// CHECK-TDM:         arith.cmpi slt
+// CHECK-TDM:         tt.load
+// CHECK-TDM:         tt.make_tensor_descriptor
+// CHECK-TDM:         tt.descriptor_store

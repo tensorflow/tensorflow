@@ -32,6 +32,8 @@ limitations under the License.
 #include "mlir/IR/ValueRange.h"
 #include "mlir/Support/LLVM.h"
 #include "xla/backends/gpu/codegen/triton/lowering_util.h"
+#include "xla/codegen/emitters/ir/xla_ops.h"
+#include "xla/hlo/analysis/interval.h"
 #include "xla/service/decision.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/Triton/IR/Types.h"
@@ -98,14 +100,24 @@ SmallVector<int64_t> GetSingletonTileDims(
         "surviving minor-most dim spans fewer than 2 dwords.");
   }
   // Singleton dims are folded into the base pointer and escape the hardware
-  // bounds check, so their offsets must be provably in bounds.
+  // bounds check, so their offsets must be provably in bounds. Non-singleton
+  // dims must still have provably non-negative offsets because AMD TDM clamps
+  // negative offsets to zero extent.
   CHECK_EQ(tile_offsets.size(), tile_sizes.size());
   for (auto [dim, size] : llvm::enumerate(tile_sizes)) {
-    if (size == 1 && !xtriton::IsGuaranteedInBounds(tile_offsets[dim], size,
-                                                    /*tile_stride=*/1,
-                                                    original_shape[dim])) {
+    if (size == 1) {
+      if (!xtriton::IsGuaranteedInBounds(tile_offsets[dim], size,
+                                         /*tile_stride=*/1,
+                                         original_shape[dim])) {
+        return ::xla::Decision::Forbid(
+            "singleton tile dim offset is not provably in bounds.");
+      }
+      continue;
+    }
+    std::optional<::xla::Interval> range = ::xla::GetRange(tile_offsets[dim]);
+    if (!range.has_value() || !range->IsFeasible() || range->lower < 0) {
       return ::xla::Decision::Forbid(
-          "singleton tile dim offset is not provably in bounds.");
+          "tile dim offset is not provably non-negative.");
     }
   }
   return ::xla::Decision::Allow();

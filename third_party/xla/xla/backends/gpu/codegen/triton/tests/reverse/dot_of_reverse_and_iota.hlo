@@ -1,0 +1,36 @@
+// RUN: fusion_to_triton %s | FileCheck %s
+// RUN: triton_test_correctness %s --abs_error_bound=1e-3 --rel_error_bound=1e-3
+
+fusion {
+  p0 = f32[16,25]{1,0} parameter(0)
+  p1 = f32[25,16]{1,0} parameter(1)
+  rev0 = f32[16,25]{1,0} reverse(p0), dimensions={1}
+  rev1 = f32[25,16]{1,0} reverse(p1), dimensions={0}
+  dot = f32[16,16]{1,0} dot(rev0, rev1),
+    lhs_contracting_dims={1}, rhs_contracting_dims={0}
+  iota = f32[16,16]{1,0} iota(), iota_dimension=1
+  rev_iota = f32[16,16]{1,0} reverse(iota), dimensions={1}
+  ROOT add = f32[16,16]{1,0} add(dot, rev_iota)
+}
+// CHECK: xtile.entry_func @triton_fn
+// CHECK: tt.reshape %{{.*}} : tensor<16x32xi32> -> tensor<16x2x2x2x2x2xi32>
+// CHECK: tt.reshape %{{.*}} : tensor<32x16xi32> -> tensor<2x2x2x2x2x16xi32>
+// CHECK: tt.dot %{{.*}}, %{{.*}}, %{{.*}} : tensor<16x32xf32> * tensor<32x16xf32> -> tensor<16x16xf32>
+// CHECK: tt.make_range
+// CHECK: tt.reshape %{{.*}} : tensor<16x16xi32> -> tensor<16x2x2x2x2xi32>
+// CHECK: arith.addf %{{.*}}, %{{.*}} : tensor<16x16xf32>
+// CHECK: xtile.insert %{{.*}} [16, 16] [1, 1] : tensor<16x16xf32> -> memref<16x16xf32>
+
+ENTRY main {
+  p0 = f32[16,25]{1,0} parameter(0)
+  p1 = f32[25,16]{1,0} parameter(1)
+  ROOT fusion = f32[16,16]{1,0} fusion(p0, p1),
+    kind=kCustom, calls=fusion, backend_config={
+      "fusion_backend_config":{
+        "kind":"__triton_nested_gemm_fusion",
+        "block_level_fusion_config":{
+          "output_tiles":[{"sizes":["16","16"]}],
+          "num_warps":"4",
+          "num_ctas":"1",
+          "num_stages":"1"}}}
+}

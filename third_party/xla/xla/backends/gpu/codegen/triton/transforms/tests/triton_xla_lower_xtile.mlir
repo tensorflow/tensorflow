@@ -240,3 +240,25 @@ func.func @unlegalized_i1_insert_fails(%output: memref<32xi1>, %off: index, %til
   xtile.insert %tile into %output[%off][4][1] : tensor<4xi1> -> memref<32xi1>
   return
 }
+
+// -----
+
+xtile.entry_func @negative_constant_offset(
+    %input: memref<25xf32, #nvvm.memory_space<global>>,
+    %output: memref<25xf32, #nvvm.memory_space<global>>,
+    %tile_id: index) {
+  %c_neg7 = arith.constant -7 : index
+  %tile = xtile.extract %input[%c_neg7][32][1] : memref<25xf32, #nvvm.memory_space<global>> -> tensor<32xf32>
+  xtile.insert %tile into %output[%c_neg7][32][1] : tensor<32xf32> -> memref<25xf32, #nvvm.memory_space<global>>
+  xtile.return
+}
+
+// CHECK-LABEL: func.func @negative_constant_offset(
+// CHECK-SAME:    %[[ARG0:.*]]: !tt.ptr<f32>, %[[ARG1:.*]]: !tt.ptr<f32>) {
+// CHECK:         %[[NEG7:.*]] = arith.constant -7 : index
+// CHECK:         %[[TILE:.*]] = triton_xla.extract from %[[ARG0]]
+// CHECK-SAME:      as memref<25xf32, #xtile.layout<[0]>> [%[[NEG7]]] [32] [1] : tensor<32xf32>
+// CHECK:         triton_xla.insert %[[TILE]] into %[[ARG1]]
+// CHECK-SAME:      as memref<25xf32, #xtile.layout<[0]>> [%[[NEG7]]] [32] [1] : tensor<32xf32>
+// CHECK:         return
+// CHECK:       }

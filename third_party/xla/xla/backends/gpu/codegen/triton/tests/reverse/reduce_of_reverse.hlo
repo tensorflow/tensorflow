@@ -1,0 +1,38 @@
+// RUN: fusion_to_triton %s | FileCheck %s
+// RUN: triton_test_correctness %s
+
+max_comp {
+  lhs = f32[] parameter(0)
+  rhs = f32[] parameter(1)
+  ROOT max = f32[] maximum(lhs, rhs)
+}
+
+fusion {
+  p0 = f32[13,37]{1,0} parameter(0)
+  rev = f32[13,37]{1,0} reverse(p0), dimensions={0,1}
+  init = f32[] constant(-inf)
+  ROOT red = f32[13]{0} reduce(rev, init), dimensions={1}, to_apply=max_comp
+}
+// CHECK: xtile.entry_func @triton_fn
+// CHECK: xtile.extract %{{.*}} [8, 64] [1, 1] : memref<13x37xf32{{.*}}> -> tensor<8x64xf32>
+// CHECK: tt.bitcast {{.*}} : tensor<8x64xf32> -> tensor<8x64xi32>
+// CHECK: tt.reshape {{.*}} : tensor<8x64xi32> -> tensor<2x2x2x64xi32>
+// CHECK: tt.reshape {{.*}} : tensor<2x2x2x64xi32> -> tensor<8x2x2x2x2x2x2xi32>
+// CHECK: tt.reshape {{.*}} : tensor<8x2x2x2x2x2x2xi32> -> tensor<8x64xi32>
+// CHECK: tt.bitcast {{.*}} : tensor<8x64xi32> -> tensor<8x64xf32>
+// CHECK: "tt.reduce"({{.*}}) <{axis = 1 : i32}>
+// CHECK:   arith.maximumf
+// CHECK: xtile.insert {{.*}} [8] [1] : tensor<8xf32> -> memref<13xf32{{.*}}>
+
+ENTRY main {
+  p0 = f32[13,37]{1,0} parameter(0)
+  ROOT fusion = f32[13]{0} fusion(p0),
+    kind=kCustom, calls=fusion, backend_config={
+      "fusion_backend_config":{
+        "kind":"__triton_nested_gemm_fusion",
+        "block_level_fusion_config":{
+          "output_tiles":[{"sizes":["8"]}],
+          "num_warps":"2",
+          "num_ctas":"1",
+          "num_stages":"1"}}}
+}

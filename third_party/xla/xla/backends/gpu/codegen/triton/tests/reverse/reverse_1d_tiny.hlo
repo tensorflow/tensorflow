@@ -1,0 +1,26 @@
+// RUN: fusion_to_triton %s | FileCheck %s
+// RUN: triton_test_correctness %s
+
+fusion {
+  p0 = s32[2]{0} parameter(0)
+  ROOT rev = s32[2]{0} reverse(p0), dimensions={0}
+}
+// CHECK: xtile.entry_func @triton_fn
+// CHECK: xtile.extract %{{.*}} [2] [1] : memref<2xi32> -> tensor<2xi32>
+// CHECK: "tt.reduce"(%{{.*}}) <{axis = 0 : i32}>
+// CHECK: tt.splat %{{.*}} : i32 -> tensor<2xi32>
+// CHECK: arith.xori %{{.*}}, %{{.*}} : tensor<2xi32>
+// CHECK: xtile.insert %{{.*}} [2] [1] : tensor<2xi32> -> memref<2xi32>
+
+ENTRY main {
+  p0 = s32[2]{0} parameter(0)
+  ROOT fusion = s32[2]{0} fusion(p0),
+    kind=kCustom, calls=fusion, backend_config={
+      "fusion_backend_config":{
+        "kind":"__triton_nested_gemm_fusion",
+        "block_level_fusion_config":{
+          "output_tiles":[{"sizes":["2"]}],
+          "num_warps":"1",
+          "num_ctas":"1",
+          "num_stages":"1"}}}
+}

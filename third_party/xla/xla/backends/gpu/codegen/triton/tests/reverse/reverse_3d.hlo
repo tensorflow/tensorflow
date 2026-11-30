@@ -1,0 +1,35 @@
+// RUN: fusion_to_triton %s | FileCheck %s
+// RUN: triton_test_correctness %s
+
+fusion {
+  p0 = f32[5,13,100]{2,1,0} parameter(0)
+  ROOT rev = f32[5,13,100]{2,1,0} reverse(p0), dimensions={0,2}
+}
+// CHECK: xtile.entry_func @triton_fn
+// CHECK: xtile.extract %{{.*}} [4, 8, 32] [1, 1, 1] : memref<5x13x100xf32> -> tensor<4x8x32xf32>
+// CHECK: tt.bitcast {{.*}} : tensor<4x8x32xf32> -> tensor<4x8x32xi32>
+// CHECK: tt.reshape {{.*}} : tensor<4x8x32xi32> -> tensor<2x2x8x32xi32>
+// CHECK: "tt.reduce"({{.*}}) <{axis = 0 : i32}>
+// CHECK: "tt.reduce"({{.*}}) <{axis = 1 : i32}>
+// CHECK: tt.reshape {{.*}} : tensor<2x2x8x32xi32> -> tensor<4x8x2x2x2x2x2xi32>
+// CHECK: "tt.reduce"({{.*}}) <{axis = 2 : i32}>
+// CHECK: "tt.reduce"({{.*}}) <{axis = 3 : i32}>
+// CHECK: "tt.reduce"({{.*}}) <{axis = 4 : i32}>
+// CHECK: "tt.reduce"({{.*}}) <{axis = 5 : i32}>
+// CHECK: "tt.reduce"({{.*}}) <{axis = 6 : i32}>
+// CHECK: tt.reshape {{.*}} : tensor<4x8x2x2x2x2x2xi32> -> tensor<4x8x32xi32>
+// CHECK: tt.bitcast {{.*}} : tensor<4x8x32xi32> -> tensor<4x8x32xf32>
+// CHECK: xtile.insert {{.*}} [4, 8, 32] [1, 1, 1] : tensor<4x8x32xf32> -> memref<5x13x100xf32>
+
+ENTRY main {
+  p0 = f32[5,13,100]{2,1,0} parameter(0)
+  ROOT fusion = f32[5,13,100]{2,1,0} fusion(p0),
+    kind=kCustom, calls=fusion, backend_config={
+      "fusion_backend_config":{
+        "kind":"__triton_nested_gemm_fusion",
+        "block_level_fusion_config":{
+          "output_tiles":[{"sizes":["4","8","32"]}],
+          "num_warps":"4",
+          "num_ctas":"1",
+          "num_stages":"1"}}}
+}

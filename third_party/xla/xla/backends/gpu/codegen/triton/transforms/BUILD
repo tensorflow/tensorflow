@@ -34,6 +34,8 @@ cc_library(
     hdrs = ["tdm_lowering_util.h"],
     deps = [
         "//xla/backends/gpu/codegen/triton:lowering_util",
+        "//xla/codegen/emitters/ir:xla",
+        "//xla/hlo/analysis:interval",
         "//xla/service:decision",
         "@com_google_absl//absl/log",
         "@com_google_absl//absl/log:check",
