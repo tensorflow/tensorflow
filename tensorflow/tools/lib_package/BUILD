@@ -14,7 +14,7 @@
 # ==============================================================================
 
 # Packaging for TensorFlow artifacts other than the Python API (pip whl).
-# This includes the C API, Java API, and protocol buffer files.
+# This includes the C API and protocol buffer files.
 
 load("@local_config_cuda//cuda:build_defs.bzl", "if_cuda")
 load("@rules_pkg//:pkg.bzl", "pkg_tar", "pkg_zip")

@@ -160,10 +160,8 @@ tf_staging/tensorflow/tools/def_file_filter/BUILD:
 tf_staging/tensorflow/tools/def_file_filter/def_file_filter.py.tpl:
 tf_staging/tensorflow/tools/def_file_filter/def_file_filter_configure.bzl:
 tf_staging/tensorflow/tools/lib_package/BUILD:
-tf_staging/tensorflow/tools/lib_package/LibTensorFlowTest.java:
 tf_staging/tensorflow/tools/lib_package/README.md:
 tf_staging/tensorflow/tools/lib_package/concat_licenses.sh:
-tf_staging/tensorflow/tools/lib_package/libtensorflow_java_test.sh:
 tf_staging/tensorflow/tools/lib_package/libtensorflow_test.c:
 tf_staging/tensorflow/tools/lib_package/libtensorflow_test.sh:
 tf_staging/tensorflow/tools/pip_package/BUILD:

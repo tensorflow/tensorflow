@@ -16,14 +16,12 @@ limitations under the License.
 /**
  * Defines classes to build, save, load and execute TensorFlow models.
  *
-  *<aside class="warning">
- * <b>Warning:</b> This API is deprecated and will be removed in a future
- *       version of TensorFlow after <a href="https://tensorflow.org/java">the replacement</a>
- *       is stable.
- *</aside>
- *
- * <p>To get started, see the <a href="https://tensorflow.org/install/lang_java_legacy">
- * installation instructions.</a></p>
+ * <aside class="warning">
+ * This package documents the deprecated TensorFlow 1.x Java API. For new projects, see the
+ * <a href="https://tensorflow.github.io/java/references/">TensorFlow
+ * Java API reference</a> and <a href="https://tensorflow.github.io/java/install/">installation
+ * instructions</a> for the <a href="https://github.com/tensorflow/java">maintained Java client</a>.
+ * </aside>
  *
  * <p>The <a
  * href="https://www.tensorflow.org/code/tensorflow/java/src/main/java/org/tensorflow/examples/LabelImage.java">LabelImage</a>
@@ -38,8 +36,5 @@ limitations under the License.
  *   <li>Graph execution: Using a Session to execute the graphs and find the best label for an
  *       image.
  * </ul>
- *
- * <p>Additional examples can be found in the <a
- * href="https://github.com/tensorflow/java">tensorflow/java</a> GitHub repository.
  */
 package org.tensorflow;
