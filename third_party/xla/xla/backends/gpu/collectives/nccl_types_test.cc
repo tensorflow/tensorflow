@@ -89,6 +89,16 @@ TEST(NcclTypesTest, ToNcclDataTypeFp8Hopper) {
               IsOkAndHolds(ncclFloat8e4m3));
 }
 
+TEST(NcclTypesTest, ToNcclDataTypeNonReducibleFp8) {
+  se::CudaComputeCapability cc(9, 0);
+  for (PrimitiveType dtype : {F8E5M2FNUZ, F8E4M3FNUZ, F8E8M0FNU}) {
+    EXPECT_THAT(ToNcclDataType(dtype, /*is_reduction_op=*/false, cc),
+                IsOkAndHolds(ncclInt8));
+    EXPECT_THAT(ToNcclDataType(dtype, /*is_reduction_op=*/true, cc),
+                StatusIs(absl::StatusCode::kInvalidArgument));
+  }
+}
+
 TEST(NcclTypesTest, ToNcclDataTypeUnsupported) {
   se::CudaComputeCapability cc(8, 0);
   EXPECT_THAT(ToNcclDataType(TOKEN, false, cc),

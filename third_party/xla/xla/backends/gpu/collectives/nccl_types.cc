@@ -35,10 +35,16 @@ absl::StatusOr<ncclDataType_t> ToNcclDataType(
     PrimitiveType dtype, bool is_reduction_op,
     stream_executor::CudaComputeCapability cc) {
   switch (dtype) {
-    case S8:
     case F8E5M2FNUZ:
     case F8E4M3FNUZ:
     case F8E8M0FNU:
+      if (is_reduction_op) {
+        return InvalidArgument(
+            "Unsupported data type for reduction operation: %s",
+            primitive_util::LowercasePrimitiveTypeName(dtype));
+      }
+      [[fallthrough]];
+    case S8:
       return ncclInt8;
     // For pre-Hopper FP8 reductions, let NCCL throw appropriate errors.
     case F8E5M2:
