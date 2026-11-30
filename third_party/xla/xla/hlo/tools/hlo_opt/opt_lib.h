@@ -84,7 +84,7 @@ class OptProvider {
   template <typename T, typename... Args>
   void RegisterPass(Args... args) {
     std::string pass_name(T(args...).name());
-    if (pass_registry_.find(pass_name) != pass_registry_.end()) {
+    if (pass_registry_.contains(pass_name)) {
       LOG(FATAL) << "Pass " << pass_name
                  << " already registered to the hlo-opt tool. Please use a "
                  << "different name.";

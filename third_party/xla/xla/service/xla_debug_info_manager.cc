@@ -99,7 +99,7 @@ void XlaDebugInfoManager::StopTracing(
 
 bool XlaDebugInfoManager::TracksModule(ModuleIdentifier module_id) const {
   absl::MutexLock lock(mutex_);
-  return modules_.find(module_id) != modules_.end();
+  return modules_.contains(module_id);
 }
 
 }  // namespace xla

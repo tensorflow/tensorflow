@@ -174,7 +174,7 @@ absl::StatusOr<bool> WhileLoopExpensiveInvariantCodeMotion::
     }
 
     auto is_invariant = [&](HloInstruction* op) {
-      return invariant_instructions.find(op) != invariant_instructions.end();
+      return invariant_instructions.contains(op);
     };
 
     if (!absl::c_all_of(instruction->operands(), is_invariant)) {

@@ -3685,7 +3685,7 @@ absl::Status LayoutAssignment::ClearPreviousPassSideEffects(
     const absl::flat_hash_set<absl::string_view>& execution_threads) {
   VLOG(5) << "Clearing previous side effects";
   for (HloComputation* computation : module->computations(execution_threads)) {
-    if (computation_layouts_.find(computation) != computation_layouts_.end()) {
+    if (computation_layouts_.contains(computation)) {
       mutable_computation_constraints(computation)->ResetOperandConstraints();
     }
   }

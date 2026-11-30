@@ -6044,8 +6044,7 @@ bool HloParserImpl::ParseSubAttributes(
   // Check that all required attrs were seen.
   // Check that all required attrs were seen.
   for (const auto& attr_it : attrs) {
-    if (attr_it.second.required &&
-        seen_attrs.find(attr_it.first) == seen_attrs.end()) {
+    if (attr_it.second.required && !seen_attrs.contains(attr_it.first)) {
       return Error(loc, StrFormat("sub-attribute %s is expected but not seen",
                                   attr_it.first));
     }
@@ -6069,8 +6068,7 @@ bool HloParserImpl::ParseAttributes(
 
   // Check that all required attrs were seen.
   for (const auto& attr_it : attrs) {
-    if (attr_it.second.required &&
-        seen_attrs.find(attr_it.first) == seen_attrs.end()) {
+    if (attr_it.second.required && !seen_attrs.contains(attr_it.first)) {
       return Error(loc, StrFormat("attribute %s is expected but not seen",
                                   attr_it.first));
     }
@@ -6614,7 +6612,7 @@ bool HloParserImpl::CopyAttributeToProtoMessage(
 
   for (const auto& p : attrs) {
     const std::string& name = p.first;
-    if (non_proto_attrs.find(name) != non_proto_attrs.end()) {
+    if (non_proto_attrs.contains(name)) {
       continue;
     }
     const tsl::protobuf::FieldDescriptor* fd =
@@ -6711,7 +6709,7 @@ bool HloParserImpl::ParseAttributesAsProtoMessage(
     // If an attribute is both specified within 'non_proto_attrs' and an
     // attribute of the proto message, we prefer the attribute of the proto
     // message.
-    if (attrs.find(attr_name) == attrs.end()) {
+    if (!attrs.contains(attr_name)) {
       non_proto_attrs_names.insert(attr_name);
       attrs[attr_name] = p.second;
     }

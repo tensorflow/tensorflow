@@ -101,7 +101,7 @@ std::pair<CycleType, std::set<int>> GetCycleTypeAndIndices(
   // array will be fairly small in practice, so this is not adding too much to
   // the runtime.
   for (auto& [replica_id, index] : tentative_results) {
-    if (seen_replica_ids.find(replica_id) != seen_replica_ids.end()) {
+    if (seen_replica_ids.contains(replica_id)) {
       final_results.insert(index);
     }
   }
@@ -193,7 +193,7 @@ absl::Status DecomposeCollectivePermuteCycle(
   absl::string_view cp_name = cp->name();
   std::vector<std::pair<int64_t, int64_t>> back_pairs, fwd_pairs;
   for (int i = 0; i < pairs.size(); ++i) {
-    if (indices_to_break_out.find(i) != indices_to_break_out.end()) {
+    if (indices_to_break_out.contains(i)) {
       back_pairs.push_back(pairs[i]);
     } else {
       fwd_pairs.push_back(pairs[i]);

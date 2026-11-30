@@ -733,7 +733,7 @@ std::string HloDotDumper::DumpSubcomputation(
 
   // Have we already dumped this subcomputation?  If so, generating the edge
   // linking it and parent_instr is all we want to do in this function.
-  if (cluster_ids_.find(subcomp) != cluster_ids_.end()) {
+  if (cluster_ids_.contains(subcomp)) {
     return "";
   }
 

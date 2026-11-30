@@ -891,7 +891,7 @@ class AsyncCommandBufferCmdEmitterTest : public CommandBufferCmdEmitterTest {
   bool HappensBefore(CommandExecutor& commands, const std::string& before,
                      const std::string& after) {
     auto ids = NamesToNodeIds(commands);
-    if (ids.find(before) == ids.end() || ids.find(after) == ids.end()) {
+    if (!ids.contains(before) || !ids.contains(after)) {
       return false;
     }
     auto graph = commands.execution_graph();

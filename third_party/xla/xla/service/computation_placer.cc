@@ -69,7 +69,7 @@ void ComputationPlacer::RegisterComputationPlacer(
     se::PlatformId id, CreationFunction creation_function) {
   absl::MutexLock lock(placer_mutex);
   PlacerFactoryMap& placers = GetPlatformComputationPlacers();
-  if (placers.find(id) != placers.end()) {
+  if (placers.contains(id)) {
     LOG(WARNING) << "Computation placer creation function is already "
                     "registered for this platform";
   }

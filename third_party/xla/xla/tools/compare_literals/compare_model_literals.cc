@@ -151,7 +151,7 @@ absl::StatusOr<ModelComparisonResult> CompareModelDirectories(
   model_result.devices = std::move(discovered_devices);
 
   for (const auto& [key, unused_path] : test_map) {
-    if (golden_map.find(key) == golden_map.end()) {
+    if (!golden_map.contains(key)) {
       LOG(WARNING) << "Missing in golden_dir: literal " << key.literal_id
                    << ", device " << key.device_id;
       model_result.missing_in_golden.push_back(key);

@@ -51,8 +51,9 @@ static bool IsReachable(Edges *edges, int from, int to,
     if (edge->from == from) {
       if (edge->to == to) {  // success via edge directly
         return true;
-      } else if (seen->find(edge->to) == seen->end() &&  // success via edge
-                 IsReachable(edges, edge->to, to, seen)) {
+      }
+      if (!seen->contains(edge->to) &&  // success via edge
+          IsReachable(edges, edge->to, to, seen)) {
         return true;
       }
     }

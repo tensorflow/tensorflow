@@ -3157,7 +3157,7 @@ ShapeInference::InferCollectivePermuteDoneShape(const Shape& operand_shape) {
   std::vector<int64_t> new_dimensions;
   std::vector<bool> new_is_dynamic;
   for (int i = 0; i < arg.dimensions().size(); ++i) {
-    if (dimensions_to_reduce_set.find(i) == dimensions_to_reduce_set.end()) {
+    if (!dimensions_to_reduce_set.contains(i)) {
       new_dimensions.push_back(arg.dimensions(i));
       new_is_dynamic.push_back(arg.is_dynamic_dimension(i));
     }

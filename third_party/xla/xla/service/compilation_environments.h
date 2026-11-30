@@ -185,7 +185,7 @@ const T& CompilationEnvironments::GetEnv() {
 template <typename T>
 bool CompilationEnvironments::HasEnv() const {
   auto descriptor = T::descriptor();
-  return environments_.find(descriptor) != environments_.end();
+  return environments_.contains(descriptor);
 }
 
 template <typename T>

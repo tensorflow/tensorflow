@@ -120,7 +120,7 @@ absl::StatusOr<bool> CombineInstructionsByKey(
       }
 
       // Check instruction is in the active group.
-      if (group->find(instruction) == group->end()) {
+      if (!group->contains(instruction)) {
         continue;
       }
 

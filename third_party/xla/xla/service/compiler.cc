@@ -81,7 +81,7 @@ Compiler::GetPlatformCompilers() {
     se::Platform::Id platform_id, CompilerFactory compiler_factory) {
   absl::MutexLock lock(platform_compiler_mutex_);
   auto* factories = GetPlatformCompilerFactories();
-  CHECK(factories->find(platform_id) == factories->end())
+  CHECK(!factories->contains(platform_id))
       << "Compiler factory already registered for platform";
   (*factories)[platform_id] = std::move(compiler_factory);
 }

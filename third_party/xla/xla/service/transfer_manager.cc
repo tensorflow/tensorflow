@@ -206,7 +206,7 @@ absl::Status TransferManager::ReadDynamicShapes(
     TransferManagerCreationFunction creation_function) {
   absl::MutexLock lock(TransferManager::platform_transfer_manager_mutex_);
   auto* managers = GetPlatformTransferManagers();
-  CHECK(managers->find(platform_id) == managers->end());
+  CHECK(!managers->contains(platform_id));
   (*managers)[platform_id].creation_function = creation_function;
 }
 

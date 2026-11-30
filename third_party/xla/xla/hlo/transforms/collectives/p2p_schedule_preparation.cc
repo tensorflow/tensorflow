@@ -437,7 +437,7 @@ absl::Status MayAddWhileOpToPipelinedGroup(HloInstruction* while_op,
       continue;
     }
     int64_t channel_id = hlo->channel_id().value();
-    if (p2p_in_while->second.find(channel_id) == p2p_in_while->second.end()) {
+    if (!p2p_in_while->second.contains(channel_id)) {
       continue;
     }
     auto group = p2p_group_map.find(channel_id);

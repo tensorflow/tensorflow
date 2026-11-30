@@ -94,7 +94,7 @@ absl::Status PlatformManagerImpl::RegisterPlatform(
   CHECK(platform != nullptr);
   std::string key = absl::AsciiStrToLower(platform->Name());
   absl::MutexLock lock(mu_);
-  if (name_map_.find(key) != name_map_.end()) {
+  if (name_map_.contains(key)) {
     return absl::InternalError("platform is already registered with name: \"" +
                                platform->Name() + "\"");
   }

@@ -5367,7 +5367,7 @@ absl::StatusOr<XlaComputation> XlaBuilder::BuildConstantSubGraph(
 
   // Add related ops to the computation.
   for (int64_t id : related_ops) {
-    if (substitutions.find(id) != substitutions.end()) {
+    if (substitutions.contains(id)) {
       // Skip adding this instruction; we will replace references to it with the
       // substitution instruction's id.
       continue;

@@ -667,7 +667,7 @@ std::vector<int64_t> ComputeFullIndexToOperandDims(
       dim_numbers.scatter_dims_to_operand_dims().end());
 
   for (int i = 0; i < operand_shape.dimensions().size(); i++) {
-    if (existing_dims.find(i) == existing_dims.end()) {
+    if (!existing_dims.contains(i)) {
       full_index_to_operand_dims.push_back(i);
     }
   }

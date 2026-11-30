@@ -1581,7 +1581,7 @@ void GpuExecutable::LogChangedAllocationsInBetweenExecutions(
   std::vector<std::pair<int32_t, std::string>> changed_allocations;
 
   absl::MutexLock lock(module_allocations_mutex_);
-  if (module_allocations_.find(executor) == module_allocations_.end()) {
+  if (!module_allocations_.contains(executor)) {
     std::vector<se::DeviceAddressBase> allocs_addr;
     allocs_addr.reserve(buffer_allocations.size());
     for (int i = 0; i < buffer_allocations.size(); i++) {

@@ -263,7 +263,7 @@ std::optional<HloInstruction*> ArCrsCombiner::ConditionalFromBodyParameter(
 std::optional<std::vector<HloInstruction*>> ArCrsCombiner::GetAllTuples(
     HloInstruction* instruction,
     absl::flat_hash_set<HloInstruction*>* visited) {
-  if (visited->find(instruction) != visited->end()) {
+  if (visited->contains(instruction)) {
     return std::vector<HloInstruction*>();
   }
   visited->insert(instruction);
@@ -460,7 +460,7 @@ void ArCrsCombiner::GroupAllReducesById(HloModule* module) {
       if (maybe_pair) {
         auto pair = *maybe_pair;
         int64_t ar_id = *(instruction->channel_id());
-        if (discarded_ar_ids.find(ar_id) != discarded_ar_ids.end()) {
+        if (discarded_ar_ids.contains(ar_id)) {
           continue;
         }
         auto it = crs_reserved_map_.find(pair.crs);
@@ -469,7 +469,7 @@ void ArCrsCombiner::GroupAllReducesById(HloModule* module) {
           // Since there is another AR paired with CRS,
           // all_reduce_map_[prev_ar_id] should exist, but
           // all_reduce_map_[ar_id] shouldn't.
-          CHECK(all_reduce_map_.find(ar_id) == all_reduce_map_.end());
+          CHECK(!all_reduce_map_.contains(ar_id));
           CHECK_NE(prev_ar_id, ar_id);
           auto prev_pair = all_reduce_map_[prev_ar_id].back();
           int64_t prev_distance = prev_pair.distance;
@@ -488,7 +488,7 @@ void ArCrsCombiner::GroupAllReducesById(HloModule* module) {
             discarded_ar_ids.insert(ar_id);
           }
         } else {
-          if (all_reduce_map_.find(ar_id) != all_reduce_map_.end()) {
+          if (all_reduce_map_.contains(ar_id)) {
             int64_t prev_distance = all_reduce_map_[ar_id].back().distance;
             CHECK_EQ(prev_distance, pair.distance)
                 << "All ARs with the same AR ID must have the same distance "
