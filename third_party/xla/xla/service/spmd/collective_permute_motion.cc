@@ -125,6 +125,11 @@ std::optional<MovableCluster> FindMovableClusterAtBodyRoot(
                 << " multiple collective permutes";
         return std::nullopt;
       }
+      if (visiting->operand_count() != 1) {
+        VLOG(2) << "Cannot move: " << visiting->name()
+                << " unsupported collective permute arity";
+        return std::nullopt;
+      }
       cluster.collective_permute = visiting;
       continue;
     }
@@ -145,6 +150,11 @@ std::optional<MovableCluster> FindMovableClusterAtBodyRoot(
 }
 
 absl::flat_hash_set<int64_t> FindIndicesUnusedAfterLoop(HloInstruction* loop) {
+  // A root while returns its entire tuple from the enclosing computation, even
+  // when users() is empty or only extracts a subset of elements.
+  if (loop->IsRoot()) {
+    return {};
+  }
   absl::flat_hash_set<int64_t> indices;
   int64_t count = loop->shape().tuple_shapes().size();
   for (int64_t i = 0; i < count; ++i) {
