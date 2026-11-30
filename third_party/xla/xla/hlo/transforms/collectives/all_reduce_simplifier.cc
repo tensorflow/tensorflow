@@ -152,7 +152,7 @@ absl::StatusOr<bool> AllReduceSimplifier::RunImpl(
       // replica spmd.
       //
       // 3. The AllReduce is not cross replica and the module is not using spmd.
-      if (group_size == -1 ||
+      if (group_size <= 0 ||
           (!inst->IsCrossReplicaAllReduce() && group_size != 1) ||
           (!inst->IsCrossReplicaAllReduce() &&
            !module->config().use_spmd_partitioning())) {
@@ -181,27 +181,54 @@ absl::StatusOr<bool> AllReduceSimplifier::RunImpl(
     HloInstruction* replacement;
     switch (all_reduce->to_apply()->root_instruction()->opcode()) {
       case HloOpcode::kAdd: {
+        if (replica_group_size > INT32_MAX) {
+          continue;
+        }
+        PrimitiveType element_type = all_reduce->shape().element_type();
+        PrimitiveType mul_type = element_type;
+        if (!ShapeUtil::ElementIsIntegral(all_reduce->shape())) {
+          // Promote to F32 if the group size rounds or overflows in the type.
+          auto conv = LiteralUtil::CreateR0<int64_t>(replica_group_size)
+                          .Convert(element_type);
+          if (!conv.ok() || !conv->IsEqualAt({}, replica_group_size)) {
+            if (!ShapeUtil::ElementIsFloating(all_reduce->shape()) ||
+                element_type == F32 || element_type == F64 ||
+                static_cast<int64_t>(static_cast<float>(replica_group_size)) !=
+                    replica_group_size) {
+              continue;
+            }
+            mul_type = F32;
+          }
+        }
+        Shape mul_shape =
+            ShapeUtil::ChangeElementType(all_reduce->shape(), mul_type);
         // Create the multiplier:
         //   broadcast(convert_to_matching_type(s32 group size))
         auto multiplier =
             all_reduce->parent()->AddInstruction(HloInstruction::CreateConstant(
                 LiteralUtil::CreateR0<int32_t>(replica_group_size)));
-        if (all_reduce->shape().element_type() != S32) {
+        if (mul_type != S32) {
           multiplier = all_reduce->parent()->AddInstruction(
               HloInstruction::CreateConvert(
-                  ShapeUtil::ChangeElementType(
-                      multiplier->shape(), all_reduce->shape().element_type()),
+                  ShapeUtil::ChangeElementType(multiplier->shape(), mul_type),
                   multiplier));
         }
-        if (all_reduce->shape().dimensions().size() > 0) {
+        if (!all_reduce->shape().dimensions().empty()) {
           multiplier = all_reduce->parent()->AddInstruction(
-              HloInstruction::CreateBroadcast(all_reduce->shape(), multiplier,
-                                              {}));
+              HloInstruction::CreateBroadcast(mul_shape, multiplier, {}));
+        }
+        HloInstruction* lhs = all_reduce->mutable_operand(0);
+        if (mul_type != element_type) {
+          lhs = all_reduce->parent()->AddInstruction(
+              HloInstruction::CreateConvert(mul_shape, lhs));
         }
         replacement =
             all_reduce->parent()->AddInstruction(HloInstruction::CreateBinary(
-                all_reduce->shape(), HloOpcode::kMultiply,
-                all_reduce->mutable_operand(0), multiplier));
+                mul_shape, HloOpcode::kMultiply, lhs, multiplier));
+        if (mul_type != element_type) {
+          replacement = all_reduce->parent()->AddInstruction(
+              HloInstruction::CreateConvert(all_reduce->shape(), replacement));
+        }
         break;
       }
       case HloOpcode::kMultiply: {

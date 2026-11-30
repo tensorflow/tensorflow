@@ -15,6 +15,7 @@ limitations under the License.
 
 #include "xla/hlo/transforms/simplifiers/algebraic_simplifier.h"
 
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <initializer_list>
@@ -15996,6 +15997,73 @@ TEST_F(AlgebraicSimplifierTest, AllReduceAndReduceScatterSumOfConstant) {
   EXPECT_EQ(vmem_root->shape().layout().memory_space(), 1);
   EXPECT_EQ(vmem_root->operand(0)->shape().layout().memory_space(),
             Layout::kDefaultMemorySpace);
+}
+
+TEST_F(AlgebraicSimplifierTest,
+       AllReduceAndReduceScatterSumNarrowFloatAndIntegerOverflow) {
+  struct TestCase {
+    absl::string_view name, dtype, val, groups;
+    int bcast_n;
+    double expected;
+    bool expect_neg_zero;
+  };
+  static constexpr TestCase kCases[] = {
+      {"ar_f4_8", "f4e2m1fn", "0.5", "{{0,1,2,3,4,5,6,7}}", -2, 4.0, false},
+      {"rs_f4_8", "f4e2m1fn", "0.5", "{{0,1,2,3,4,5,6,7}}", 8, 4.0, false},
+      {"ar_f4_7", "f4e2m1fn", "0.5", "{{0,1,2,3,4,5,6}}", -2, 4.0, false},
+      {"ar_f8b11_32", "f8e4m3b11fnuz", "0.5", "[1,32]<=[32]", 0, 16.0, false},
+      {"rs_f8b11_32_zero", "f8e4m3b11fnuz", "0", "[1,32]<=[32]", 32, 0.0,
+       false},
+      {"ar_f8e4m3fn_512", "f8e4m3fn", "0.5", "[1,512]<=[512]", 0, 256.0, false},
+      {"ar_f8e4m3fn_neg0", "f8e4m3fn", "-0.0", "[1,512]<=[512]", 0, 0.0, true},
+      {"ar_f16_65536", "f16", "0.5", "[1,65536]<=[65536]", 0, 32768.0, false},
+      {"ar_f16_neg0", "f16", "-0.0", "[1,65536]<=[65536]", 0, 0.0, true},
+      {"ar_bf16_257", "bf16", "3", "[1,257]<=[257]", 0, 772.0, false},
+      {"ar_e8m0_8", "f8e8m0fnu", "0.5", "{{0,1,2,3,4,5,6,7}}", 0, 4.0, false},
+      {"ar_s32_wrap", "s32", "1073741824", "{{0,1,2,3}}", 0, 0.0, false},
+      {"ar_s16_wrap", "s16", "30000", "{{0,1,2,3}}", 0, -11072.0, false},
+      {"ar_u16_wrap", "u16", "60000", "[1,60000]<=[60000]", 0, 41984.0, false},
+  };
+  for (const TestCase& tc : kCases) {
+    SCOPED_TRACE(tc.name);
+    const std::string body =
+        tc.bcast_n > 0
+            ? absl::StrCat("  b = ", tc.dtype, "[", tc.bcast_n,
+                           "] broadcast(c), dimensions={}\n  ROOT r = ",
+                           tc.dtype, "[1] reduce-scatter(b), dimensions={0}")
+        : tc.bcast_n < 0
+            ? absl::StrCat("  b = ", tc.dtype, "[", -tc.bcast_n,
+                           "] broadcast(c), dimensions={}\n  ROOT r = ",
+                           tc.dtype, "[", -tc.bcast_n, "] all-reduce(b)")
+            : absl::StrCat("  ROOT r = ", tc.dtype, "[] all-reduce(c)");
+    const std::string hlo =
+        absl::StrCat("HloModule m\nadd {\n  p0 = ", tc.dtype,
+                     "[] parameter(0)\n  p1 = ", tc.dtype,
+                     "[] parameter(1)\n  ROOT a = ", tc.dtype,
+                     "[] add(p0, p1)\n}\nENTRY test {\n  c = ", tc.dtype,
+                     "[] constant(", tc.val, ")\n", body,
+                     ", to_apply=add, replica_groups=", tc.groups, "\n}\n");
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> m,
+                         ParseAndReturnVerifiedModule(hlo));
+    ASSERT_THAT(AlgebraicSimplifier(default_options_).Run(m.get()),
+                absl_testing::IsOkAndHolds(true));
+    const HloInstruction* root = m->entry_computation()->root_instruction();
+    const HloInstruction* c_inst = root;
+    if (tc.bcast_n != 0) {
+      ASSERT_THAT(root, GmockMatch(m::Broadcast(m::Constant(&c_inst))));
+    } else {
+      ASSERT_EQ(root->opcode(), HloOpcode::kConstant);
+    }
+    if (ShapeUtil::ElementIsIntegral(c_inst->shape())) {
+      EXPECT_EQ(c_inst->literal().GetFirstInteger(),
+                static_cast<int64_t>(tc.expected));
+    } else {
+      std::optional<double> got = c_inst->literal().GetAsDouble({});
+      ASSERT_TRUE(got.has_value());
+      EXPECT_EQ(*got, tc.expected);
+      EXPECT_EQ(std::signbit(*got), tc.expect_neg_zero);
+    }
+  }
 }
 
 TEST_F(AlgebraicSimplifierTest, UniformCollectiveNegativeCases) {

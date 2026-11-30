@@ -1450,7 +1450,7 @@ absl::Status AlgebraicSimplifierVisitor::HandleAllReduceOrReduceScatter(
       ABSL_ASSIGN_OR_RETURN(
           (std::optional<std::pair<int64_t, int64_t>> count_and_size),
           GetReplicaGroupCountAndSize(collective));
-      if (!count_and_size.has_value()) {
+      if (!count_and_size.has_value() || count_and_size->second <= 0) {
         return absl::OkStatus();
       }
       int64_t group_size = count_and_size->second;
@@ -1465,8 +1465,19 @@ absl::Status AlgebraicSimplifierVisitor::HandleAllReduceOrReduceScatter(
             if constexpr (primitive_util::IsIntegralType(type_constant) ||
                           primitive_util::IsFloatingPointType(type_constant)) {
               T val = literal.Get<T>({});
-              T result = val * static_cast<T>(group_size);
-              new_literal = LiteralUtil::CreateR0<T>(result);
+              if constexpr (primitive_util::IsIntegralType(type_constant)) {
+                new_literal = LiteralUtil::CreateR0<T>(
+                    static_cast<T>(static_cast<uint64_t>(val) * group_size));
+              } else {
+                // Fold via binary tree addition in T so narrow float group
+                // sizes do not overflow or round, while preserving -0.0.
+                std::optional<T> acc;
+                for (uint64_t n = group_size; n > 0U; n >>= 1U) {
+                  acc = (n & 1U) ? (acc ? *acc + val : val) : acc;
+                  val = (n > 1U) ? val + val : val;
+                }
+                new_literal = LiteralUtil::CreateR0<T>(acc.value_or(val));
+              }
             }
           },
           element_type);

@@ -15,7 +15,9 @@ limitations under the License.
 
 #include "xla/hlo/transforms/collectives/all_reduce_simplifier.h"
 
+#include <cstdint>
 #include <memory>
+#include <string>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
@@ -161,6 +163,73 @@ test {
           m::MultiplyAnyOrder(m::Parameter(0),
                               m::Broadcast(m::Convert(m::ConstantScalar(4)))),
           m::Parameter(0), m::AllReduce(m::Parameter(1)))));
+}
+
+TEST_F(AllReduceSimplifierTest, NarrowFloatAndInexactGroupSizeGuard) {
+  enum class ExpectedRewrite { kDirect, kPromoteF32, kSkip };
+  struct TestCase {
+    const char* dtype;
+    int64_t replicas;
+    ExpectedRewrite expected;
+  };
+  static constexpr TestCase kCases[] = {
+      {"f4e2m1fn", 8, ExpectedRewrite::kPromoteF32},
+      {"f4e2m1fn", 7, ExpectedRewrite::kPromoteF32},
+      {"f8e4m3b11fnuz", 32, ExpectedRewrite::kPromoteF32},
+      {"f8e4m3fn", 17, ExpectedRewrite::kPromoteF32},
+      {"f8e4m3fn", 512, ExpectedRewrite::kPromoteF32},
+      {"bf16", 257, ExpectedRewrite::kPromoteF32},
+      {"f16", 65536, ExpectedRewrite::kPromoteF32},
+      {"f8e8m0fnu", 3, ExpectedRewrite::kPromoteF32},
+      {"f4e2m1fn", 4, ExpectedRewrite::kDirect},
+      {"f4e2m1fn", 6, ExpectedRewrite::kDirect},
+      {"f8e4m3b11fnuz", 16, ExpectedRewrite::kDirect},
+      {"f8e4m3fn", 32, ExpectedRewrite::kDirect},
+      {"bf16", 512, ExpectedRewrite::kDirect},
+      {"f8e8m0fnu", 8, ExpectedRewrite::kDirect},
+      {"s8", 256, ExpectedRewrite::kDirect},
+      {"f32", 16777217, ExpectedRewrite::kSkip},
+      {"bf16", 16777217, ExpectedRewrite::kSkip},
+      {"c64", 16777217, ExpectedRewrite::kSkip},
+  };
+  for (const TestCase& tc : kCases) {
+    const std::string hlo =
+        std::string("HloModule m\nsum {\n  a = ") + tc.dtype +
+        "[] parameter(0)\n  b = " + tc.dtype +
+        "[] parameter(1)\n  ROOT s = " + tc.dtype +
+        "[] add(a, b)\n}\nENTRY main {\n  p = " + tc.dtype +
+        "[8] parameter(0), parameter_replication={true}\n  ROOT ar = " +
+        tc.dtype + "[8] all-reduce(p), replica_groups={}, to_apply=sum\n}\n";
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         ParseAndReturnVerifiedModule(hlo, tc.replicas));
+    AllReduceSimplifier simplifier;
+    ASSERT_OK_AND_ASSIGN(bool changed, simplifier.Run(module.get()));
+    if (tc.expected == ExpectedRewrite::kSkip) {
+      EXPECT_FALSE(changed) << tc.dtype << " n=" << tc.replicas;
+      EXPECT_THAT(module->entry_computation()->root_instruction(),
+                  GmockMatch(m::AllReduce(m::Parameter(0))));
+    } else if (tc.expected == ExpectedRewrite::kPromoteF32) {
+      EXPECT_TRUE(changed) << tc.dtype << " n=" << tc.replicas;
+      EXPECT_THAT(
+          module->entry_computation()->root_instruction(),
+          GmockMatch(m::Convert(m::MultiplyAnyOrder(
+              m::Convert(m::Parameter(0)),
+              m::Broadcast(m::Convert(m::ConstantScalar(tc.replicas)))))));
+      EXPECT_EQ(module->entry_computation()
+                    ->root_instruction()
+                    ->operand(0)
+                    ->shape()
+                    .element_type(),
+                F32);
+    } else {
+      EXPECT_TRUE(changed) << tc.dtype << " n=" << tc.replicas;
+      EXPECT_THAT(
+          module->entry_computation()->root_instruction(),
+          GmockMatch(m::MultiplyAnyOrder(
+              m::Parameter(0),
+              m::Broadcast(m::Convert(m::ConstantScalar(tc.replicas))))));
+    }
+  }
 }
 
 TEST_F(AllReduceSimplifierTest, TrivialSubgroupAllReduce) {
