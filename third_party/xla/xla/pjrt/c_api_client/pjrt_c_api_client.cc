@@ -1687,6 +1687,7 @@ class PjRtCApiAsyncHostToDeviceTransferManager
                             ::pjrt::MakeAsyncHostToDeviceTransferManagerDeleter(
                                 client->pjrt_c_api())) {}
 
+  ABSL_ATTRIBUTE_NO_SANITIZE_CFI
   size_t buffer_count() const override {
     PJRT_AsyncHostToDeviceTransferManager_BufferCount_Args args;
     args.struct_size =
@@ -2274,6 +2275,7 @@ PjRtCApiAsyncTrackingEvent::PjRtCApiAsyncTrackingEvent(
     const PJRT_Api* c_api, PJRT_AsyncTrackingEvent* event)
     : c_api_(c_api), event_(event) {}
 
+ABSL_ATTRIBUTE_NO_SANITIZE_CFI
 PjRtCApiAsyncTrackingEvent::~PjRtCApiAsyncTrackingEvent() {
   PJRT_AsyncTrackingEvent_Destroy_Args args;
   args.struct_size = PJRT_AsyncTrackingEvent_Destroy_Args_STRUCT_SIZE;
@@ -2365,6 +2367,7 @@ PjRtCApiExecutable::PjRtCApiExecutable(const PJRT_Api* c_api,
     : c_api_(c_api),
       executable_(executable, ::pjrt::MakeExecutableDeleter(c_api)) {}
 
+ABSL_ATTRIBUTE_NO_SANITIZE_CFI
 absl::string_view PjRtCApiExecutable::name() const {
   auto* c_api = pjrt_c_api();
   auto* executable = c_executable();
@@ -3767,6 +3770,7 @@ PjRtCApiBuffer::PjRtCApiBuffer(PjRtCApiClient* client, PJRT_Buffer* buffer)
       readiness_event_(nullptr,
                        ::pjrt::MakeEventDeleter(client->pjrt_c_api())) {}
 
+ABSL_ATTRIBUTE_NO_SANITIZE_CFI
 PrimitiveType PjRtCApiBuffer::element_type() const {
   PJRT_Buffer_ElementType_Args args;
   args.struct_size = PJRT_Buffer_ElementType_Args_STRUCT_SIZE;
