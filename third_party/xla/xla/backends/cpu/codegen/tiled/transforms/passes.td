@@ -152,6 +152,22 @@ def NormalizeVectorContractPass
   ];
 }
 
+def HoistGemvReductionPass
+    : Pass<"xtile-cpu-hoist-gemv-reduction", "mlir::func::FuncOp"> {
+  let summary = "Hoists K-minor GEMV horizontal reductions out of scf.for loops.";
+  let dependentDialects = [
+    "::mlir::arith::ArithDialect",
+    "::mlir::scf::SCFDialect",
+    "::mlir::vector::VectorDialect",
+  ];
+  let options = [
+    Option<"vector_width_", "vector_width", "int32_t",
+           /*default=*/"256",
+           "Target SIMD register width in bits used to bound live accumulator "
+           "registers across the loop.">,
+  ];
+}
+
 def LowerVectorContractPass
     : Pass<"xtile-cpu-lower-vector-contract", "mlir::ModuleOp"> {
   let summary = "Lowers vector.contract via outer products.";
