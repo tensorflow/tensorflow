@@ -117,7 +117,7 @@ class Tile {
   absl::InlinedVector<int64_t, 2> dimensions_;
 };
 
-using TileVector = absl::InlinedVector<Tile, 2>;
+using TileVector = absl::InlinedVector<Tile, 1>;
 
 // Describes how data is split between different memories. Each SplitConfig
 // object represents a split in one dimension. Each SplitConfig is associated
