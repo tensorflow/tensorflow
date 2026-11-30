@@ -39,7 +39,8 @@ using ::testing::Values;
 class BaseHadamardRotationOpModel : public SingleOpModel {
  public:
   BaseHadamardRotationOpModel(const int size, const TensorData& input,
-                              const TensorData& output) {
+                              const TensorData& output,
+                              bool allocate_and_delegate = true) {
     input1_ = AddInput(input);
     output1_ = AddOutput(output);
 
@@ -55,7 +56,9 @@ class BaseHadamardRotationOpModel : public SingleOpModel {
     fbb.Finish();
     SetCustomOp("aeq.hadamard_rotation", fbb.GetBuffer(),
                 Register_HADAMARD_ROTATION);
-    BuildInterpreter({GetShape(input1_)});
+    BuildInterpreter({GetShape(input1_)}, /*num_threads=*/-1,
+                     /*allow_fp32_relax_to_fp16=*/false,
+                     /*apply_delegate=*/true, allocate_and_delegate);
   }
 
   int input1() { return input1_; }
@@ -166,6 +169,42 @@ TEST_P(HadamardRotationOpTest, RandomInputTest) {
 
 INSTANTIATE_TEST_SUITE_P(HadamardSizes, HadamardRotationOpTest,
                          Values(4, 16, 64));
+
+TEST(HadamardRotationOpValidationTest, ResizesOutputToInputShape) {
+  // The output shape the model declares is not what Eval() writes: it copies
+  // the whole input. Prepare() has to size the output from the input.
+  BaseHadamardRotationOpModel m(64, {TensorType_FLOAT32, {1, 128}},
+                                {TensorType_FLOAT32, {1, 1}});
+  m.SetInput1<float>(std::vector<float>(128, 1.0f));
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  EXPECT_THAT(m.GetOutputShape1(), ElementsAre(1, 128));
+  std::vector<float> output = m.GetOutput1<float>();
+  ASSERT_EQ(output.size(), 128u);
+  EXPECT_FLOAT_EQ(output[0], 8.0);
+  EXPECT_FLOAT_EQ(output[64], 8.0);
+}
+
+TEST(HadamardRotationOpValidationTest, RejectsMismatchedOutputType) {
+  BaseHadamardRotationOpModel m(64, {TensorType_FLOAT32, {1, 128}},
+                                {TensorType_INT8, {1, 128}},
+                                /*allocate_and_delegate=*/false);
+  EXPECT_EQ(m.AllocateTensors(), kTfLiteError);
+}
+
+TEST(HadamardRotationOpValidationTest, RejectsRank1Input) {
+  // Eval() reads dims->data[1] whatever the rank is.
+  BaseHadamardRotationOpModel m(64, {TensorType_FLOAT32, {128}},
+                                {TensorType_FLOAT32, {128}},
+                                /*allocate_and_delegate=*/false);
+  EXPECT_EQ(m.AllocateTensors(), kTfLiteError);
+}
+
+TEST(HadamardRotationOpValidationTest, RejectsNonPositiveHadamardSize) {
+  BaseHadamardRotationOpModel m(0, {TensorType_FLOAT32, {1, 128}},
+                                {TensorType_FLOAT32, {1, 128}},
+                                /*allocate_and_delegate=*/false);
+  EXPECT_EQ(m.AllocateTensors(), kTfLiteError);
+}
 
 }  // namespace
 }  // namespace custom

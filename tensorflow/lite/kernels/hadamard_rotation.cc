@@ -148,7 +148,20 @@ TfLiteStatus Prepare(TfLiteContext* context, TfLiteNode* node) {
   TF_LITE_ENSURE(context, input_tensor->type == kTfLiteFloat32 ||
                               input_tensor->type == kTfLiteInt32);
 
-  return kTfLiteOk;
+  // Eval() reads dims->data[0] and dims->data[1] unconditionally, and only
+  // treats the leading dimension as a batch for rank 3.
+  TF_LITE_ENSURE(context, NumDimensions(input_tensor) == 2 ||
+                              NumDimensions(input_tensor) == 3);
+  // Eval() divides the feature size by this.
+  TF_LITE_ENSURE(context, op_data->hadamard_size > 0);
+
+  TfLiteTensor* output;
+  TF_LITE_ENSURE_OK(context,
+                    GetOutputSafe(context, node, kOutputTensor, &output));
+  TF_LITE_ENSURE_TYPES_EQ(context, input_tensor->type, output->type);
+
+  return context->ResizeTensor(context, output,
+                               TfLiteIntArrayCopy(input_tensor->dims));
 }
 
 void Free(TfLiteContext* context, void* buffer) {
