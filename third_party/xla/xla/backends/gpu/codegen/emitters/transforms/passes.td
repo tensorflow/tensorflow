@@ -260,4 +260,26 @@ def VirtualizeSubKernelPass
   ];
 }
 
+def VectorizeLoadsAndStoresPass
+    : Pass<"xla-gpu-vectorize-loads-stores", "mlir::func::FuncOp"> {
+  let summary = "Vectorizes loads and stores.";
+
+  let description = [{
+    Rewrites tensor.extract and tensor.insert ops inside loops to their vector
+    equivalents (vector.transfer_read and vector.transfer_write + vector.extract
+    and vector.insert).
+  }];
+
+  let dependentDialects = [
+    "mlir::arith::ArithDialect",
+    "mlir::vector::VectorDialect",
+  ];
+
+  let options = [
+    Option<"gpu_compute_capability_", "gpu_compute_capability", "std::string",
+           /*default=*/"",
+           "Serialized stream_executor::GpuComputeCapabilityProto.">,
+  ];
+}
+
 #endif  // XLA_SERVICE_GPU_FUSIONS_TRANSFORMS_PASSES_TD_

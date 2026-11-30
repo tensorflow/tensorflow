@@ -22,6 +22,7 @@ limitations under the License.
 #include "absl/algorithm/container.h"
 #include "absl/log/check.h"
 #include "absl/numeric/bits.h"
+#include "absl/status/statusor.h"
 #include "llvm/ADT/APInt.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLExtras.h"
@@ -47,21 +48,20 @@ limitations under the License.
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 #include "google/protobuf/text_format.h"
 #include "xla/backends/gpu/codegen/emitters/ir/xla_gpu_ops.h"
-#include "xla/codegen/device_spec.h"
+#include "xla/backends/gpu/codegen/emitters/transforms/passes.h"
 #include "xla/codegen/emitters/ir/xla_ops.h"
 #include "xla/codegen/emitters/transforms/atomic_rmw_utils.h"
 #include "xla/codegen/emitters/transforms/lower_tensors_common.h"
-#include "xla/codegen/emitters/transforms/passes.h"
 #include "xla/hlo/analysis/symbolic_expr.h"
+#include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/stream_executor/device_description.h"
 #include "xla/stream_executor/device_description.pb.h"
-#include "tsl/platform/protobuf.h"
 
 namespace xla {
-namespace emitters {
+namespace gpu {
 
 #define GEN_PASS_DEF_VECTORIZELOADSANDSTORESPASS
-#include "xla/codegen/emitters/transforms/passes.h.inc"
+#include "xla/backends/gpu/codegen/emitters/transforms/passes.h.inc"
 
 namespace {
 
@@ -112,8 +112,12 @@ int64_t GetAlignmentOfRemainder(SymbolicExpr expr, SymbolicExpr dim_or_sym) {
 
     switch (expr.GetType()) {
       case SymbolicExprType::kAdd:
-        if (expr.GetLHS() == dim_or_sym) return rhs_align;
-        if (expr.GetRHS() == dim_or_sym) return lhs_align;
+        if (expr.GetLHS() == dim_or_sym) {
+          return rhs_align;
+        }
+        if (expr.GetRHS() == dim_or_sym) {
+          return lhs_align;
+        }
         return std::gcd(lhs_align, rhs_align);
       case SymbolicExprType::kMul:
         return lhs_align * rhs_align;
@@ -184,8 +188,10 @@ mlir::VectorType GetVectorTypeForAtomicRMW(mlir::RankedTensorType tensor_type,
     return nullptr;
   }
 
-  if (tensor_type.getElementType() != mlir::Float32Type::get(loop.getContext()))
+  if (tensor_type.getElementType() !=
+      mlir::Float32Type::get(loop.getContext())) {
     return nullptr;
+  }
 
   if (mlir::getConstantIntValue(loop.getStep()) != 1 ||
       mlir::getConstantIntValue(loop.getLowerBound()) != 0) {
@@ -273,11 +279,11 @@ bool IsConflictFree(mlir::tensor::ExtractOp op) {
       op->getParentRegion());
 }
 
-struct VectorizeLoad : mlir::OpRewritePattern<mlir::tensor::ExtractOp> {
+class VectorizeLoad : public mlir::OpRewritePattern<mlir::tensor::ExtractOp> {
  public:
-  VectorizeLoad(mlir::MLIRContext* context, const DeviceSpec& device_spec)
-      : OpRewritePattern<mlir::tensor::ExtractOp>(context),
-        device_spec_(device_spec) {}
+  VectorizeLoad(mlir::MLIRContext* context,
+                const se::GpuComputeCapability& gpu_cc)
+      : OpRewritePattern<mlir::tensor::ExtractOp>(context), gpu_cc_(gpu_cc) {}
 
   mlir::LogicalResult matchAndRewrite(
       mlir::tensor::ExtractOp op,
@@ -309,8 +315,9 @@ struct VectorizeLoad : mlir::OpRewritePattern<mlir::tensor::ExtractOp> {
           }
           return absl::c_any_of(op->getUsers(), [&](mlir::Operation* user) {
             auto trunc = mlir::dyn_cast<mlir::arith::TruncIOp>(user);
-            if (trunc && IsSubByteIntOrFloatType(trunc.getResult().getType()))
+            if (trunc && IsSubByteIntOrFloatType(trunc.getResult().getType())) {
               return true;
+            }
             return llvm::all_of(
                        user->getResultTypes(),
                        [](mlir::Type t) { return t.isIntOrFloat(); }) &&
@@ -318,8 +325,8 @@ struct VectorizeLoad : mlir::OpRewritePattern<mlir::tensor::ExtractOp> {
           });
         };
     auto element_type = vector_type.getElementType();
-    if (device_spec_.IsIntelGpu() && (IsSubByteIntOrFloatType(element_type) ||
-                                      has_sub_byte_trunc_user(op))) {
+    if (gpu_cc_.IsOneAPI() && (IsSubByteIntOrFloatType(element_type) ||
+                               has_sub_byte_trunc_user(op))) {
       return rewriter.notifyMatchFailure(
           op, "sub-byte types are not supported for vector loads on Intel GPU");
     }
@@ -341,7 +348,7 @@ struct VectorizeLoad : mlir::OpRewritePattern<mlir::tensor::ExtractOp> {
   }
 
  private:
-  const DeviceSpec& device_spec_;
+  const se::GpuComputeCapability& gpu_cc_;
 };
 
 // Verifies that the insertions happening in the loop can all safely be batched
@@ -359,20 +366,21 @@ bool IsConflictFree(mlir::Operation* op, Value destination) {
 }
 
 bool IsSharedMemoryTensor(Value tensor) {
-  Value root = TraceDestinationBuffer(tensor);
-  return root && root.getDefiningOp<gpu::AllocateSharedOp>() != nullptr;
+  Value root = emitters::TraceDestinationBuffer(tensor);
+  return root && root.getDefiningOp<AllocateSharedOp>() != nullptr;
 }
 
 class VectorizeAtomicRMW : public mlir::OpRewritePattern<AtomicRMWOp> {
  public:
-  VectorizeAtomicRMW(mlir::MLIRContext* context, const DeviceSpec& device_spec)
-      : OpRewritePattern<AtomicRMWOp>(context), device_spec_(device_spec) {}
-  using OpRewritePattern::OpRewritePattern;
+  VectorizeAtomicRMW(mlir::MLIRContext* context,
+                     const se::GpuComputeCapability& gpu_cc)
+      : OpRewritePattern<AtomicRMWOp>(context), gpu_cc_(gpu_cc) {}
 
   mlir::LogicalResult matchAndRewrite(
       AtomicRMWOp op, mlir::PatternRewriter& rewriter) const override {
-    if (!device_spec_.IsNvidiaGpu() ||
-        !device_spec_.gpu().cuda_compute_capability().IsAtLeastHopper()) {
+    const se::CudaComputeCapability* cuda_cc =
+        gpu_cc_.cuda_compute_capability();
+    if (cuda_cc == nullptr || !cuda_cc->IsAtLeastHopper()) {
       return rewriter.notifyMatchFailure(
           op,
           "atomic vectorization currently only supported on Hopper or later");
@@ -458,14 +466,15 @@ class VectorizeAtomicRMW : public mlir::OpRewritePattern<AtomicRMWOp> {
     return mlir::success();
   }
 
-  const DeviceSpec& device_spec_;
+ private:
+  const se::GpuComputeCapability& gpu_cc_;
 };
 
-struct VectorizeStore : mlir::OpRewritePattern<mlir::tensor::InsertOp> {
+class VectorizeStore : public mlir::OpRewritePattern<mlir::tensor::InsertOp> {
  public:
-  VectorizeStore(mlir::MLIRContext* context, const DeviceSpec& device_spec)
-      : OpRewritePattern<mlir::tensor::InsertOp>(context),
-        device_spec_(device_spec) {}
+  VectorizeStore(mlir::MLIRContext* context,
+                 const se::GpuComputeCapability& gpu_cc)
+      : OpRewritePattern<mlir::tensor::InsertOp>(context), gpu_cc_(gpu_cc) {}
 
   mlir::LogicalResult matchAndRewrite(
       mlir::tensor::InsertOp op,
@@ -487,7 +496,7 @@ struct VectorizeStore : mlir::OpRewritePattern<mlir::tensor::InsertOp> {
     // types are packed (e.g., 2 int4s per byte) and are currently not
     // supported in the LLVM SPIR-V backend as vector store operations.
     auto element_type = vector_type.getElementType();
-    if (device_spec_.IsIntelGpu() && IsSubByteIntOrFloatType(element_type)) {
+    if (gpu_cc_.IsOneAPI() && IsSubByteIntOrFloatType(element_type)) {
       return rewriter.notifyMatchFailure(
           op,
           "sub-byte types are not supported for vector stores on Intel GPU");
@@ -532,7 +541,7 @@ struct VectorizeStore : mlir::OpRewritePattern<mlir::tensor::InsertOp> {
   }
 
  private:
-  const DeviceSpec& device_spec_;
+  const se::GpuComputeCapability& gpu_cc_;
 };
 
 struct FoldVectorInsertExtractPairs
@@ -636,34 +645,26 @@ class VectorizeLoadsAndStoresPass
     : public impl::VectorizeLoadsAndStoresPassBase<
           VectorizeLoadsAndStoresPass> {
  public:
-  VectorizeLoadsAndStoresPass() = default;
+  using VectorizeLoadsAndStoresPassBase::VectorizeLoadsAndStoresPassBase;
 
-  explicit VectorizeLoadsAndStoresPass(
-      const VectorizeLoadsAndStoresPassOptions& options)
-      : VectorizeLoadsAndStoresPassBase(options) {}
-
-  explicit VectorizeLoadsAndStoresPass(
-      const se::DeviceDescription& device_description)
-      : device_spec_(device_description) {}
+  explicit VectorizeLoadsAndStoresPass(const se::GpuComputeCapability& gpu_cc)
+      : gpu_cc_(gpu_cc) {}
 
   void runOnOperation() override {
-    if (target_type_ == "gpu" && !gpu_device_info_.empty()) {
-      se::GpuDeviceInfoProto device_info;
-      CHECK(tsl::protobuf::TextFormat::ParseFromString(gpu_device_info_,
-                                                       &device_info));
-      absl::StatusOr<se::DeviceDescription> device_description =
-          se::DeviceDescription::FromProto(device_info);
-      CHECK_OK(device_description.status());
-      *device_spec_.mutable_type() = *device_description;
-    } else if (target_type_ == "cpu") {
-      CHECK(gpu_device_info_.empty());
-      *device_spec_.mutable_type() = CpuDeviceSpec{};
+    if (!gpu_compute_capability_.empty()) {
+      se::GpuComputeCapabilityProto gpu_cc_proto;
+      CHECK(google::protobuf::TextFormat::ParseFromString(gpu_compute_capability_,
+                                                &gpu_cc_proto));
+      absl::StatusOr<se::GpuComputeCapability> gpu_cc =
+          se::GpuComputeCapability::FromProto(gpu_cc_proto);
+      CHECK_OK(gpu_cc.status());
+      gpu_cc_ = *std::move(gpu_cc);
     }
     mlir::MLIRContext* mlir_context = &getContext();
     mlir::RewritePatternSet patterns(mlir_context);
-    patterns.add<VectorizeLoad, VectorizeStore>(mlir_context, device_spec_);
+    patterns.add<VectorizeLoad, VectorizeStore>(mlir_context, gpu_cc_);
     patterns.add<FoldVectorInsertExtractPairs>(mlir_context);
-    patterns.add<VectorizeAtomicRMW>(mlir_context, device_spec_);
+    patterns.add<VectorizeAtomicRMW>(mlir_context, gpu_cc_);
     AtomicRMWOp::getCanonicalizationPatterns(patterns, mlir_context);
     if (mlir::failed(
             mlir::applyPatternsGreedily(getOperation(), std::move(patterns)))) {
@@ -671,15 +672,16 @@ class VectorizeLoadsAndStoresPass
     }
   }
 
-  DeviceSpec device_spec_;
+ private:
+  se::GpuComputeCapability gpu_cc_;
 };
 
 }  // namespace
 
 std::unique_ptr<mlir::Pass> createVectorizeLoadsAndStoresPass(
-    const se::DeviceDescription& device_description) {
-  return std::make_unique<VectorizeLoadsAndStoresPass>(device_description);
+    const se::GpuComputeCapability& gpu_cc) {
+  return std::make_unique<VectorizeLoadsAndStoresPass>(gpu_cc);
 }
 
-}  // namespace emitters
+}  // namespace gpu
 }  // namespace xla

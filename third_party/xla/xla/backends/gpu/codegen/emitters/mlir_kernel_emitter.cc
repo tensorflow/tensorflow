@@ -759,7 +759,8 @@ void AddLoopTransformationPasses(mlir::OpPassManager& pm,
   // opportunities for LICM. This would not be necessary if LICM also moved
   // instructions over ifs.
   pm.addPass(mlir::createLoopInvariantCodeMotionPass());
-  pm.addNestedPass<FuncOp>(emitters::createVectorizeLoadsAndStoresPass(device));
+  pm.addNestedPass<FuncOp>(
+      createVectorizeLoadsAndStoresPass(device.gpu_compute_capability()));
   // Unroll inner loops (such as small reduction loops in kLoop fusions) first
   // so that any outer unroll loop becomes the innermost loop, exposing
   // unit-stride accesses for a second vectorization pass before unrolling
@@ -771,7 +772,8 @@ void AddLoopTransformationPasses(mlir::OpPassManager& pm,
       createOptimizeLoopsPass(inner_optimize_loops_options));
   pm.addPass(mlir::createCanonicalizerPass());
   pm.addPass(mlir::createCSEPass());
-  pm.addNestedPass<FuncOp>(emitters::createVectorizeLoadsAndStoresPass(device));
+  pm.addNestedPass<FuncOp>(
+      createVectorizeLoadsAndStoresPass(device.gpu_compute_capability()));
   OptimizeLoopsPassOptions optimize_loops_options;
   optimize_loops_options.max_unroll_factor_ = max_unroll_factor;
   pm.addNestedPass<FuncOp>(createOptimizeLoopsPass(optimize_loops_options));
