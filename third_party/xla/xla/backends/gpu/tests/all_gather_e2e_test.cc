@@ -88,8 +88,8 @@ class AllGatherTest : public CollectiveOpsWithFlagsBase {
             /*enable_async=*/true,
             /*enable_p2p_memcpy=*/false,
             /*enable_symmetric_buffer=*/true,
-            /*memory_size=*/32 * kMB,
-            /*collectives_memory_size=*/32 * kMB) {}
+            /*memory_size=*/512 * kMB,
+            /*collectives_memory_size=*/256 * kMB) {}
 
  protected:
   void SetUp() override {
@@ -786,6 +786,93 @@ INSTANTIATE_TEST_SUITE_P(
            info) {
       return absl::StrCat(std::get<0>(info.param).name, "_",
                           StrategyTestSuffix(std::get<1>(info.param)));
+    });
+
+struct AutoStrategyTestCase {
+  std::string name;
+  PrimitiveType type;
+  std::vector<int64_t> input_dims;
+  gpu::CollectiveBackendConfig::CollectiveKernelStrategy expected_strategy;
+};
+
+class AllGatherAutoStrategyTest
+    : public AllGatherTest,
+      public ::testing::WithParamInterface<AutoStrategyTestCase> {};
+
+TEST_P(AllGatherAutoStrategyTest, SelectsExpectedStrategy) {
+  constexpr int32_t kNumReplicas = 2;
+  if (!SetUpTwoShotTest(kNumReplicas)) {
+    return;
+  }
+
+  const AutoStrategyTestCase& tc = GetParam();
+  std::vector<int64_t> output_dims = tc.input_dims;
+  output_dims[0] *= kNumReplicas;
+  const Shape input_shape = ShapeUtil::MakeShape(tc.type, tc.input_dims);
+  const Shape output_shape = ShapeUtil::MakeShape(tc.type, output_dims);
+
+  const std::string module_str = absl::StrFormat(
+      R"(
+  HloModule test_auto_strategy
+  ENTRY test_computation {
+    param_0 = %s parameter(0)
+    ROOT all-gather = %s all-gather(param_0), dimensions={0},
+      replica_groups={{0,1}}
+  }
+  )",
+      ShapeUtil::HumanString(input_shape),
+      ShapeUtil::HumanString(output_shape));
+  ASSERT_OK_AND_ASSIGN(auto module,
+                       ParseAndReturnVerifiedModule(module_str, kNumReplicas));
+
+  ASSERT_OK_AND_ASSIGN(Literal expected, MakeFakeLiteral(output_shape));
+  const int64_t rank = output_shape.dimensions().size();
+  std::vector<int64_t> start_r0(rank, 0);
+  std::vector<int64_t> limit_r0(tc.input_dims.begin(), tc.input_dims.end());
+  std::vector<int64_t> start_r1(rank, 0);
+  start_r1[0] = tc.input_dims[0];
+  std::vector<int64_t> limit_r1(output_dims.begin(), output_dims.end());
+  Literal in_r0 = expected.Slice(start_r0, limit_r0);
+  Literal in_r1 = expected.Slice(start_r1, limit_r1);
+
+  std::vector<std::vector<Literal*>> args = {{&in_r0}, {&in_r1}};
+  ASSERT_OK_AND_ASSIGN(ExecutionResult result,
+                       ExecuteReplicated(std::move(module), args));
+  VerifyAllGatherStrategy(result.optimized_module, tc.expected_strategy);
+  EXPECT_TRUE(EqualOnAllReplicas(expected, result.results, kNumReplicas));
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    AllGatherAutoStrategy, AllGatherAutoStrategyTest,
+    ::testing::Values(
+        // 32.03 MiB in (32 MiB, 128 MiB] -> kTwoShot.
+        AutoStrategyTestCase{
+            "TwoShotAbove32MB",
+            S32,
+            {4096, 1025},
+            gpu::CollectiveBackendConfig::KERNEL_STRATEGY_TRITON_TWO_SHOT},
+        // 128 MiB == kMaxAllGatherSizeBytes -> kTwoShot.
+        AutoStrategyTestCase{
+            "TwoShotAt128MB",
+            S32,
+            {16 * 1024 * 1024},
+            gpu::CollectiveBackendConfig::KERNEL_STRATEGY_TRITON_TWO_SHOT},
+        // 128 MiB U8 -> 1,048,576 elements/CTA == kMaxTensorNumElements ->
+        // kTwoShot.
+        AutoStrategyTestCase{
+            "TwoShotU8MaxTileAt128MB",
+            U8,
+            {64 * 1024 * 1024},
+            gpu::CollectiveBackendConfig::KERNEL_STRATEGY_TRITON_TWO_SHOT},
+        // 36.56 MiB, but padded tile [1,2,16,65536] = 2,097,152 > 1,048,576
+        // -> falls back to NCCL.
+        AutoStrategyTestCase{
+            "OversizedTileFallback",
+            U8,
+            {1, 65, 9, 32769},
+            gpu::CollectiveBackendConfig::KERNEL_STRATEGY_DEFAULT}),
+    [](const ::testing::TestParamInfo<AutoStrategyTestCase>& info) {
+      return info.param.name;
     });
 
 class AllGatherTypesTest : public AllGatherTest,

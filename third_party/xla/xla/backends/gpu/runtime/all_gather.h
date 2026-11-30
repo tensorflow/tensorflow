@@ -45,7 +45,7 @@ std::vector<PrimitiveType> SupportedAllGatherTypes(
 inline constexpr int64_t kAllGatherMaxBlocksPerGrid = 128;
 
 // Maximum gathered output size in bytes for Triton all-gather.
-inline constexpr int64_t kMaxAllGatherSizeBytes = 32 * 1024 * 1024;  // 32 MB
+inline constexpr int64_t kMaxAllGatherSizeBytes = 128 * 1024 * 1024;  // 128 MB
 
 // Synchronization strategy for the Triton all-gather kernel.
 enum class AllGatherStrategy {

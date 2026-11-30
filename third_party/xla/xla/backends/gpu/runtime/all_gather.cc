@@ -139,8 +139,10 @@ absl::Status IsAllGatherKernelSupported(
   const int64_t output_byte_size =
       num_output_elements * primitive_util::ByteWidth(element_type);
   if (output_byte_size > kMaxAllGatherSizeBytes) {
-    return absl::UnimplementedError(
-        "Custom all-gather strategy is only supported for small outputs.");
+    return absl::UnimplementedError(absl::StrFormat(
+        "Custom all-gather strategy is only supported for outputs up to %d "
+        "MiB.",
+        kMaxAllGatherSizeBytes / (1024 * 1024)));
   }
 
   return absl::OkStatus();
@@ -252,8 +254,9 @@ absl::StatusOr<AllGatherInfo> BuildAllGatherInfo(
                                   : AllGatherStrategy::kOneShot;
   if (strategy == AllGatherStrategy::kOneShot &&
       max_output_byte_size > kMaxOneShotAllGatherSizeBytes) {
-    return absl::UnimplementedError(
-        "One-shot all-gather strategy is only supported up to 32 MB.");
+    return absl::UnimplementedError(absl::StrFormat(
+        "One-shot all-gather strategy is only supported up to %d MiB.",
+        kMaxOneShotAllGatherSizeBytes / (1024 * 1024)));
   }
   return AllGatherInfo{
       /*.num_devices =*/num_devices,

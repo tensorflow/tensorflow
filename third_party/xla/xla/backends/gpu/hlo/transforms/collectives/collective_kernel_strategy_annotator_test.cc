@@ -234,20 +234,32 @@ INSTANTIATE_TEST_SUITE_P(
         {"EligibleAllGatherIsAnnotatedOneShot", "f32[4096]", "f32[32768]",
          "0,1,2,3,4,5,6,7", 8,
          CollectiveBackendConfig::KERNEL_STRATEGY_TRITON_ONE_SHOT},
+        // 2 * 1024 * 1024 F32 elements per replica (8 MB) with 8 replicas →
+        // output 64 MB (32 MB < 64 MB ≤ 128 MB) → kTwoShot →
+        // KERNEL_STRATEGY_TRITON_TWO_SHOT.
+        {"MediumAllGatherIsAnnotatedTwoShot", "f32[2097152]", "f32[16777216]",
+         "0,1,2,3,4,5,6,7", 8,
+         CollectiveBackendConfig::KERNEL_STRATEGY_TRITON_TWO_SHOT},
         // 3 F32 elements per replica: per-rank gather dim size 3 is not a power
         // of 2 → ineligible → KERNEL_STRATEGY_DEFAULT (falls back to NCCL).
         {"IneligibleAllGatherKeepsDefaultStrategy", "f32[3]", "f32[24]",
          "0,1,2,3,4,5,6,7", 8,
          CollectiveBackendConfig::KERNEL_STRATEGY_DEFAULT},
-        // 2 * 1024 * 1024 F32 elements per replica * 8 replicas = 64 MB > 32 MB
-        // limit → ineligible → KERNEL_STRATEGY_DEFAULT (falls back to NCCL).
-        {"LargeAllGatherKeepsDefaultStrategy", "f32[2097152]", "f32[16777216]",
+        // 8 * 1024 * 1024 F32 elements per replica * 8 replicas = 256 MB > 128
+        // MB limit → ineligible → KERNEL_STRATEGY_DEFAULT (falls back to NCCL).
+        {"LargeAllGatherKeepsDefaultStrategy", "f32[8388608]", "f32[67108864]",
          "0,1,2,3,4,5,6,7", 8,
          CollectiveBackendConfig::KERNEL_STRATEGY_DEFAULT},
         // u8[1,17,5,5,8193] * 8 replicas = 26.57 MB ≤ 32 MB, but padded tile
         // [1,2,8,8,16384] = 2,097,152 > 1,048,576 → KERNEL_STRATEGY_DEFAULT.
         {"OversizedPaddedTileKeepsDefaultStrategy", "u8[1,17,5,5,8193]",
          "u8[8,17,5,5,8193]", "0,1,2,3,4,5,6,7", 8,
+         CollectiveBackendConfig::KERNEL_STRATEGY_DEFAULT},
+        // u8[2,129,131073] * 2 replicas = 64.5 MB in (32 MB, 128 MB], but
+        // padded tile [1,8,262144] = 2,097,152 > 1,048,576 →
+        // KERNEL_STRATEGY_DEFAULT.
+        {"OversizedTwoShotPaddedTileKeepsDefaultStrategy", "u8[2,129,131073]",
+         "u8[4,129,131073]", "0,1", 2,
          CollectiveBackendConfig::KERNEL_STRATEGY_DEFAULT},
     }),
     [](const ::testing::TestParamInfo<AllGatherStrategyCase>& info) {

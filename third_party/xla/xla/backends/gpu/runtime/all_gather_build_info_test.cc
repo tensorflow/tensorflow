@@ -245,16 +245,43 @@ TEST_F(BuildAllGatherInfoTest, FailsWithoutNvlink) {
 }
 
 TEST_F(BuildAllGatherInfoTest, FailsForLargeOutputs) {
-  // 8 * 1024 * 1024 F32 elements * 2 devices = 64 MB > 32 MB limit ->
+  // 32 * 1024 * 1024 F32 elements * 2 devices = 256 MiB > 128 MiB limit ->
   // unimplemented.
-  EXPECT_THAT(BuildInfo(F32, /*num_elements=*/8 * 1024 * 1024,
+  EXPECT_THAT(BuildInfo(F32, /*num_elements=*/32 * 1024 * 1024,
                         /*replica_groups=*/{0, 1}),
               StatusIs(absl::StatusCode::kUnimplemented,
-                       HasSubstr("only supported for small outputs")));
+                       HasSubstr("only supported for outputs up to 128 MiB")));
+  // 2 * (16 * 1024 * 1024 + 1) S32 elements = 128 MiB + 8 B > 128 MiB limit ->
+  // unimplemented.
+  EXPECT_THAT(BuildInfo(S32, /*input_dims=*/{1, 16 * 1024 * 1024 + 1},
+                        /*replica_groups=*/{0, 1}),
+              StatusIs(absl::StatusCode::kUnimplemented,
+                       HasSubstr("only supported for outputs up to 128 MiB")));
+}
+
+TEST_F(BuildAllGatherInfoTest, SucceedsFor128MBOutput) {
+  // 16 * 1024 * 1024 F32 elements * 2 devices = 128 MB == 128 MB limit -> ok.
+  EXPECT_THAT(BuildInfo(F32, /*num_elements=*/16 * 1024 * 1024,
+                        /*replica_groups=*/{0, 1}),
+              IsOkAndHolds(AllOf(
+                  Field(&AllGatherInfo::num_devices, 2),
+                  Field(&AllGatherInfo::max_output_elements, 32 * 1024 * 1024),
+                  Field(&AllGatherInfo::all_gather_strategy,
+                        AllGatherStrategy::kTwoShot))));
+  // 64 * 1024 * 1024 U8 elements * 2 devices = 128 MB (1,048,576 elements per
+  // block == kMaxTensorNumElements) -> ok.
+  EXPECT_THAT(BuildInfo(U8, /*num_elements=*/64 * 1024 * 1024,
+                        /*replica_groups=*/{0, 1}),
+              IsOkAndHolds(AllOf(
+                  Field(&AllGatherInfo::num_devices, 2),
+                  Field(&AllGatherInfo::max_output_elements, 128 * 1024 * 1024),
+                  Field(&AllGatherInfo::all_gather_strategy,
+                        AllGatherStrategy::kTwoShot))));
 }
 
 TEST_F(BuildAllGatherInfoTest, SucceedsFor32MBOutput) {
-  // 4 * 1024 * 1024 F32 elements * 2 devices = 32 MB == 32 MB limit -> ok.
+  // 4 * 1024 * 1024 F32 elements * 2 devices = 32 MB == 32 MB one-shot limit ->
+  // ok.
   EXPECT_THAT(
       BuildInfo(F32, /*num_elements=*/4 * 1024 * 1024,
                 /*replica_groups=*/{0, 1}),
@@ -267,11 +294,80 @@ TEST_F(BuildAllGatherInfoTest, SucceedsFor32MBOutput) {
                 AllGatherStrategy::kOneShot))));
 }
 
+TEST_F(BuildAllGatherInfoTest, SelectsTwoShotAbove32MB) {
+  // 8 * 1024 * 1024 F32 elements * 2 devices = 64 MB > 32 MB -> kTwoShot.
+  EXPECT_THAT(BuildInfo(F32, /*num_elements=*/8 * 1024 * 1024,
+                        /*replica_groups=*/{0, 1}),
+              IsOkAndHolds(Field(&AllGatherInfo::all_gather_strategy,
+                                 AllGatherStrategy::kTwoShot)));
+}
+
+TEST_F(BuildAllGatherInfoTest, NonLsaTopologyRejectsOutputsAbove32MB) {
+  se::DeviceDescription device_info = TestGpuDeviceInfo::AMDMI300DeviceInfo();
+  stream_executor::GpuTargetConfigProto target_config_proto;
+  *target_config_proto.mutable_gpu_device_info() = device_info.ToProto();
+  target_config_proto.mutable_gpu_device_info()
+      ->mutable_device_interconnect_info()
+      ->set_active_links(7);
+  target_config_proto.set_platform_name("ROCM");
+  ASSERT_OK_AND_ASSIGN(gpu::GpuTargetConfig target_config,
+                       gpu::GpuTargetConfig::FromProto(target_config_proto));
+  GpuTopology gpu_topology("platform_version", /*num_partitions=*/1,
+                           /*num_hosts_per_partition=*/1,
+                           /*num_devices_per_host=*/2, target_config);
+
+  auto build_rocm_info =
+      [&](int64_t num_elements) -> absl::StatusOr<AllGatherInfo> {
+    const std::string module_str = absl::StrFormat(
+        R"(
+    HloModule test
+    ENTRY test_computation {
+      param_0 = f32[%1$d] parameter(0)
+      ROOT all-gather = f32[%2$d] all-gather(param_0),
+          dimensions={0}, replica_groups={{0,1}}
+    }
+    )",
+        num_elements, num_elements * 2);
+    ABSL_ASSIGN_OR_RETURN(std::unique_ptr<HloModule> module,
+                     ParseAndReturnVerifiedModule(module_str, 2));
+    const HloInstruction* hlo_instr =
+        HloHardwareIndependentTestBase::FindInstruction(module.get(),
+                                                        HloOpcode::kAllGather);
+    return BuildAllGatherInfo(gpu_topology,
+                              Cast<HloAllGatherInstruction>(hlo_instr),
+                              /*device_assignment=*/nullptr);
+  };
+
+  // 4 * 1024 * 1024 F32 elements * 2 devices = 32 MB -> kOneShot.
+  EXPECT_THAT(build_rocm_info(4 * 1024 * 1024),
+              IsOkAndHolds(Field(&AllGatherInfo::all_gather_strategy,
+                                 AllGatherStrategy::kOneShot)));
+  // 8 * 1024 * 1024 F32 elements * 2 devices = 64 MiB > 32 MiB ->
+  // unimplemented.
+  EXPECT_THAT(build_rocm_info(8 * 1024 * 1024),
+              StatusIs(absl::StatusCode::kUnimplemented,
+                       HasSubstr("only supported up to 32 MiB")));
+}
+
 TEST_F(BuildAllGatherInfoTest, FailsWhenPaddedTileExceedsMaxTritonElements) {
   // 8-GPU u8[1,17,5,5,8193] -> u8[8,17,5,5,8193] (26.57 MiB <= 32 MiB):
   // blocks_per_rank = 16, GreedyPowerOfTwoTiles produces [1, 2, 8, 8, 16384]
   // = 2,097,152 > kMaxTensorNumElements (1,048,576).
   EXPECT_THAT(BuildInfo(U8, /*input_dims=*/{1, 17, 5, 5, 8193},
+                        /*replica_groups=*/{0, 1, 2, 3, 4, 5, 6, 7}),
+              StatusIs(absl::StatusCode::kUnimplemented,
+                       HasSubstr("exceeds Triton's 1048576-element limit")));
+  // 2-GPU u8[2,129,131073] -> u8[4,129,131073] (64.5 MiB in (32 MiB, 128 MiB]):
+  // blocks_per_rank = 64, GreedyPowerOfTwoTiles produces [1, 8, 262144] =
+  // 2,097,152 > kMaxTensorNumElements (1,048,576).
+  EXPECT_THAT(BuildInfo(U8, /*input_dims=*/{2, 129, 131073},
+                        /*replica_groups=*/{0, 1}),
+              StatusIs(absl::StatusCode::kUnimplemented,
+                       HasSubstr("exceeds Triton's 1048576-element limit")));
+  // 8-GPU bf16[1,17,3,131073] -> bf16[8,17,3,131073] (102 MiB <= 128 MiB):
+  // blocks_per_rank = 16, GreedyPowerOfTwoTiles produces [1, 2, 4, 262144] =
+  // 2,097,152 > kMaxTensorNumElements (1,048,576).
+  EXPECT_THAT(BuildInfo(BF16, /*input_dims=*/{1, 17, 3, 131073},
                         /*replica_groups=*/{0, 1, 2, 3, 4, 5, 6, 7}),
               StatusIs(absl::StatusCode::kUnimplemented,
                        HasSubstr("exceeds Triton's 1048576-element limit")));
