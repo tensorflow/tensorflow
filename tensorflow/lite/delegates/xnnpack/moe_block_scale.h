@@ -19,6 +19,8 @@ limitations under the License.
 #include <cstddef>
 #include <cstdint>
 
+#include "fp16.h"  // from @FP16
+
 // Hint for the float-reduction loops in the dot products below. Clang only
 // vectorizes them when a loop hint lets it reorder the additions. Sanitizer
 // instrumentation (e.g. the UBSan checks that --config=ubsan enables, and that
@@ -89,15 +91,25 @@ inline size_t BlockScaleIndex(const BlockScaleLayout& layout, size_t in) {
   return std::min(in / layout.group_size, layout.groups_per_row - 1);
 }
 
+// Reads a scale value as FP32 from either an FP32 or IEEE binary16 scale array.
+inline float LoadMoeScale(const float* scales, size_t index) {
+  return scales[index];
+}
+
+inline float LoadMoeScale(const uint16_t* scales, size_t index) {
+  return fp16_ieee_to_fp32_value(scales[index]);
+}
+
 // Dequantizes a single int8 row `src_row` (`[input_channels]`) using
 // `row_scales` (`[layout.groups_per_row]`) into `dst_row`.
+template <typename ScaleT>
 inline void CopyAndDequantizeExpertWeightRowInt8(const int8_t* src_row,
-                                                 const float* row_scales,
+                                                 const ScaleT* row_scales,
                                                  const BlockScaleLayout& layout,
                                                  size_t input_channels,
                                                  float* dst_row) {
   if (layout.groups_per_row <= 1 || layout.group_size == 0) {
-    const float scale_val = row_scales[0];
+    const float scale_val = LoadMoeScale(row_scales, 0);
     for (size_t in = 0; in < input_channels; ++in) {
       dst_row[in] = static_cast<float>(src_row[in]) * scale_val;
     }
@@ -107,13 +119,13 @@ inline void CopyAndDequantizeExpertWeightRowInt8(const int8_t* src_row,
   const size_t group_size = layout.group_size;
   size_t in = 0;
   for (size_t g = 0; g + 1 < num_groups && in < input_channels; ++g) {
-    const float scale_val = row_scales[g];
+    const float scale_val = LoadMoeScale(row_scales, g);
     const size_t block_end = std::min(in + group_size, input_channels);
     for (; in < block_end; ++in) {
       dst_row[in] = static_cast<float>(src_row[in]) * scale_val;
     }
   }
-  const float last_scale_val = row_scales[num_groups - 1];
+  const float last_scale_val = LoadMoeScale(row_scales, num_groups - 1);
   for (; in < input_channels; ++in) {
     dst_row[in] = static_cast<float>(src_row[in]) * last_scale_val;
   }
@@ -121,8 +133,9 @@ inline void CopyAndDequantizeExpertWeightRowInt8(const int8_t* src_row,
 
 // Dequantizes output channel range `[out_begin, out_end)` belonging to `expert`
 // into `dst` (`[output_channels, input_channels]`).
+template <typename ScaleT>
 inline void CopyAndDequantizeExpertWeightRowsInt8Range(
-    const int8_t* weight_i8, const float* scale, size_t scale_elements,
+    const int8_t* weight_i8, const ScaleT* scale, size_t scale_elements,
     size_t num_experts, size_t expert, size_t output_channels, size_t out_begin,
     size_t out_end, size_t input_channels, float* dst) {
   const size_t num_rows = output_channels * num_experts;
@@ -133,7 +146,7 @@ inline void CopyAndDequantizeExpertWeightRowsInt8Range(
     const size_t row_idx = out * num_experts + expert;
     const int8_t* src_row = weight_i8 + row_idx * input_channels;
     float* dst_row = dst + out * input_channels;
-    const float* row_scales = scale + row_idx * layout.groups_per_row;
+    const ScaleT* row_scales = scale + row_idx * layout.groups_per_row;
     CopyAndDequantizeExpertWeightRowInt8(src_row, row_scales, layout,
                                          input_channels, dst_row);
   }
@@ -141,8 +154,9 @@ inline void CopyAndDequantizeExpertWeightRowsInt8Range(
 
 // Dequantizes the rows belonging to `expert` into `dst`, which is a dense
 // `[output_channels, input_channels]` buffer.
+template <typename ScaleT>
 inline void CopyAndDequantizeExpertWeightRowsInt8(
-    const int8_t* weight_i8, const float* scale, size_t scale_elements,
+    const int8_t* weight_i8, const ScaleT* scale, size_t scale_elements,
     size_t num_experts, size_t expert, size_t output_channels,
     size_t input_channels, float* dst) {
   CopyAndDequantizeExpertWeightRowsInt8Range(
@@ -182,14 +196,15 @@ inline void DequantizeInt4Span(const int8_t* src_row_packed, size_t in_begin,
 }
 
 // Dequantizes a single packed int4 row `src_row_packed` into `dst_row`.
+template <typename ScaleT>
 inline void CopyAndDequantizeExpertWeightRowInt4(const int8_t* src_row_packed,
-                                                 const float* row_scales,
+                                                 const ScaleT* row_scales,
                                                  const BlockScaleLayout& layout,
                                                  size_t input_channels,
                                                  float* dst_row) {
   if (layout.groups_per_row <= 1 || layout.group_size == 0) {
-    DequantizeInt4Span(src_row_packed, 0, input_channels, row_scales[0],
-                       dst_row);
+    DequantizeInt4Span(src_row_packed, 0, input_channels,
+                       LoadMoeScale(row_scales, 0), dst_row);
     return;
   }
   const size_t num_groups = layout.groups_per_row;
@@ -197,20 +212,22 @@ inline void CopyAndDequantizeExpertWeightRowInt4(const int8_t* src_row_packed,
   size_t in = 0;
   for (size_t g = 0; g + 1 < num_groups && in < input_channels; ++g) {
     const size_t block_end = std::min(in + group_size, input_channels);
-    DequantizeInt4Span(src_row_packed, in, block_end, row_scales[g], dst_row);
+    DequantizeInt4Span(src_row_packed, in, block_end,
+                       LoadMoeScale(row_scales, g), dst_row);
     in = block_end;
   }
   if (in < input_channels) {
     DequantizeInt4Span(src_row_packed, in, input_channels,
-                       row_scales[num_groups - 1], dst_row);
+                       LoadMoeScale(row_scales, num_groups - 1), dst_row);
   }
 }
 
 // Dequantizes output channel range `[out_begin, out_end)` of packed int4
 // weights belonging to `expert` into `dst` (`[output_channels,
 // input_channels]`).
+template <typename ScaleT>
 inline void CopyAndDequantizeExpertWeightRowsInt4Range(
-    const int8_t* weight_i4_packed, const float* scale, size_t scale_elements,
+    const int8_t* weight_i4_packed, const ScaleT* scale, size_t scale_elements,
     size_t num_experts, size_t expert, size_t output_channels, size_t out_begin,
     size_t out_end, size_t input_channels, float* dst) {
   const size_t num_rows = output_channels * num_experts;
@@ -222,15 +239,16 @@ inline void CopyAndDequantizeExpertWeightRowsInt4Range(
     const int8_t* src_row_packed =
         weight_i4_packed + (row_idx * input_channels) / 2;
     float* dst_row = dst + out * input_channels;
-    const float* row_scales = scale + row_idx * layout.groups_per_row;
+    const ScaleT* row_scales = scale + row_idx * layout.groups_per_row;
     CopyAndDequantizeExpertWeightRowInt4(src_row_packed, row_scales, layout,
                                          input_channels, dst_row);
   }
 }
 
 // As above, for int4 weights packed two nibbles per byte, low nibble first.
+template <typename ScaleT>
 inline void CopyAndDequantizeExpertWeightRowsInt4(
-    const int8_t* weight_i4_packed, const float* scale, size_t scale_elements,
+    const int8_t* weight_i4_packed, const ScaleT* scale, size_t scale_elements,
     size_t num_experts, size_t expert, size_t output_channels,
     size_t input_channels, float* dst) {
   CopyAndDequantizeExpertWeightRowsInt4Range(
@@ -241,8 +259,9 @@ inline void CopyAndDequantizeExpertWeightRowsInt4(
 
 // Computes the dot product of a single int8 weight row with `input`
 // (`[input_channels]`) without materializing a dequantized FP32 row buffer.
+template <typename ScaleT>
 inline float DotDequantizeExpertWeightRowInt8(const int8_t* src_row,
-                                              const float* row_scales,
+                                              const ScaleT* row_scales,
                                               const BlockScaleLayout& layout,
                                               size_t input_channels,
                                               const float* input) {
@@ -252,7 +271,7 @@ inline float DotDequantizeExpertWeightRowInt8(const int8_t* src_row,
     for (size_t in = 0; in < input_channels; ++in) {
       sum += static_cast<float>(src_row[in]) * input[in];
     }
-    return sum * row_scales[0];
+    return sum * LoadMoeScale(row_scales, 0);
   }
   const size_t num_groups = layout.groups_per_row;
   const size_t group_size = layout.group_size;
@@ -265,7 +284,7 @@ inline float DotDequantizeExpertWeightRowInt8(const int8_t* src_row,
     for (size_t i = in; i < block_end; ++i) {
       block_sum += static_cast<float>(src_row[i]) * input[i];
     }
-    total += block_sum * row_scales[g];
+    total += block_sum * LoadMoeScale(row_scales, g);
     in = block_end;
   }
   if (in < input_channels) {
@@ -274,7 +293,7 @@ inline float DotDequantizeExpertWeightRowInt8(const int8_t* src_row,
     for (size_t i = in; i < input_channels; ++i) {
       block_sum += static_cast<float>(src_row[i]) * input[i];
     }
-    total += block_sum * row_scales[num_groups - 1];
+    total += block_sum * LoadMoeScale(row_scales, num_groups - 1);
   }
   return total;
 }
@@ -316,14 +335,15 @@ inline float DotInt4Span(const int8_t* src_row_packed, size_t in_begin,
 
 // Computes the dot product of a single packed int4 weight row with `input`
 // (`[input_channels]`) without materializing a dequantized FP32 row buffer.
+template <typename ScaleT>
 inline float DotDequantizeExpertWeightRowInt4(const int8_t* src_row_packed,
-                                              const float* row_scales,
+                                              const ScaleT* row_scales,
                                               const BlockScaleLayout& layout,
                                               size_t input_channels,
                                               const float* input) {
   if (layout.groups_per_row <= 1 || layout.group_size == 0) {
     return DotInt4Span(src_row_packed, 0, input_channels, input) *
-           row_scales[0];
+           LoadMoeScale(row_scales, 0);
   }
   const size_t num_groups = layout.groups_per_row;
   const size_t group_size = layout.group_size;
@@ -331,12 +351,13 @@ inline float DotDequantizeExpertWeightRowInt4(const int8_t* src_row_packed,
   size_t in = 0;
   for (size_t g = 0; g + 1 < num_groups && in < input_channels; ++g) {
     const size_t block_end = std::min(in + group_size, input_channels);
-    total += DotInt4Span(src_row_packed, in, block_end, input) * row_scales[g];
+    total += DotInt4Span(src_row_packed, in, block_end, input) *
+             LoadMoeScale(row_scales, g);
     in = block_end;
   }
   if (in < input_channels) {
     total += DotInt4Span(src_row_packed, in, input_channels, input) *
-             row_scales[num_groups - 1];
+             LoadMoeScale(row_scales, num_groups - 1);
   }
   return total;
 }

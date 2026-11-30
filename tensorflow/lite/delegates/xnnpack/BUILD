@@ -1329,6 +1329,9 @@ cc_library(
     hdrs = ["moe_block_scale.h"],
     compatible_with = get_compatible_with_portable(),
     copts = tflite_copts(),
+    deps = [
+        "@FP16",
+    ],
 )
 
 # moe_block_scale.h asks clang to vectorize its dot-product loops. Clang reports
@@ -1352,6 +1355,7 @@ cc_test(
     deps = [
         ":moe_block_scale",
         ":test_main",
+        "@FP16",
         "@com_google_googletest//:gtest",
     ],
 )
@@ -1370,6 +1374,8 @@ cc_library(
         "//tensorflow/lite/kernels:kernel_util",
         "//tensorflow/lite/kernels/internal:tensor_ctypes",
         "@XNNPACK",
+        "@com_google_absl//absl/base:core_headers",
+        "@com_google_absl//absl/synchronization",
         "@flatbuffers//:runtime_cc",
         "@pthreadpool",
     ],
@@ -1427,6 +1433,7 @@ cc_test(
         "//tensorflow/lite:framework",
         "//tensorflow/lite/core:framework",
         "//tensorflow/lite/core/c:common",
+        "@FP16",
         "@XNNPACK",
         "@com_google_absl//absl/algorithm:container",
         "@com_google_googletest//:gtest",

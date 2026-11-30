@@ -26,6 +26,7 @@ limitations under the License.
 #include <vector>
 
 #include <gtest/gtest.h>
+#include "fp16.h"  // from @FP16
 #include "xnnpack.h"  // from @XNNPACK
 #include "absl/algorithm/container.h"
 #include "flatbuffers/flexbuffers.h"  // from @flatbuffers
@@ -114,6 +115,36 @@ class MoeNodeBuilder {
         next_tensor_, kTfLiteFloat32, "", shape,
         {kTfLiteNoQuantization, nullptr}, buffers_.back().data(),
         buffers_.back().size());
+    inputs_.push_back(next_tensor_++);
+  }
+
+  void AddConstFp16Input(const std::vector<int>& shape,
+                         const std::vector<float>& values) {
+    std::vector<uint16_t> fp16_values;
+    fp16_values.reserve(values.size());
+    for (float v : values) {
+      fp16_values.push_back(fp16_ieee_from_fp32_value(v));
+    }
+    buffers_.emplace_back(fp16_values.size() * sizeof(uint16_t));
+    std::memcpy(buffers_.back().data(), fp16_values.data(),
+                fp16_values.size() * sizeof(uint16_t));
+    interpreter_->AddTensors(1);
+    interpreter_->SetTensorParametersReadOnly(
+        next_tensor_, kTfLiteFloat16, "", shape,
+        {kTfLiteNoQuantization, nullptr}, buffers_.back().data(),
+        buffers_.back().size());
+    inputs_.push_back(next_tensor_++);
+  }
+
+  void AddConstInt8Input(TfLiteType type, const std::vector<int>& shape,
+                         const std::vector<int8_t>& values) {
+    buffers_.emplace_back(values.size() * sizeof(int8_t));
+    std::memcpy(buffers_.back().data(), values.data(),
+                values.size() * sizeof(int8_t));
+    interpreter_->AddTensors(1);
+    interpreter_->SetTensorParametersReadOnly(
+        next_tensor_, type, "", shape, {kTfLiteNoQuantization, nullptr},
+        buffers_.back().data(), buffers_.back().size());
     inputs_.push_back(next_tensor_++);
   }
 
@@ -209,25 +240,32 @@ class MoeNodeBuilder {
 void BuildInt8Moe(MoeNodeBuilder& builder, int gate_scales, int ff1_scales,
                   int linear_scales,
                   const std::string& activation = "gelu_tanh",
-                  float gate_softcap = 0.0f, float up_softcap = 0.0f) {
+                  float gate_softcap = 0.0f, float up_softcap = 0.0f,
+                  TfLiteType scale_type = kTfLiteFloat32,
+                  TfLiteType per_expert_scale_type = kTfLiteFloat32) {
+  const size_t scale_elem_bytes =
+      scale_type == kTfLiteFloat16 ? sizeof(uint16_t) : sizeof(float);
+  const size_t per_expert_scale_bytes = per_expert_scale_type == kTfLiteFloat16
+                                            ? sizeof(uint16_t)
+                                            : sizeof(float);
   builder.AddInput(kTfLiteFloat32, {1, 1, kNumTokens, kModelDim});
   builder.AddInput(kTfLiteFloat32, {1, 1, kNumTokens, kNumActiveExperts});
   builder.AddInput(kTfLiteInt32, {1, 1, kNumTokens, kNumActiveExperts});
 
   builder.AddConstInput(kTfLiteInt8, {kHiddenDim, kNumExperts, 1, kModelDim},
                         kGateFf1Rows * kModelDim * sizeof(int8_t));
-  builder.AddConstInput(kTfLiteFloat32, {gate_scales},
-                        gate_scales * sizeof(float));
+  builder.AddConstInput(scale_type, {gate_scales},
+                        gate_scales * scale_elem_bytes);
   builder.AddConstInput(kTfLiteInt8, {kHiddenDim, kNumExperts, 1, kModelDim},
                         kGateFf1Rows * kModelDim * sizeof(int8_t));
-  builder.AddConstInput(kTfLiteFloat32, {ff1_scales},
-                        ff1_scales * sizeof(float));
+  builder.AddConstInput(scale_type, {ff1_scales},
+                        ff1_scales * scale_elem_bytes);
   builder.AddConstInput(kTfLiteInt8, {kModelDim, kNumExperts, 1, kHiddenDim},
                         kLinearRows * kHiddenDim * sizeof(int8_t));
-  builder.AddConstInput(kTfLiteFloat32, {linear_scales},
-                        linear_scales * sizeof(float));
-  builder.AddConstInput(kTfLiteFloat32, {kNumExperts},
-                        kNumExperts * sizeof(float));
+  builder.AddConstInput(scale_type, {linear_scales},
+                        linear_scales * scale_elem_bytes);
+  builder.AddConstInput(per_expert_scale_type, {kNumExperts},
+                        kNumExperts * per_expert_scale_bytes);
 
   builder.AddOutput(kTfLiteFloat32, {1, 1, kNumTokens, kModelDim});
   builder.SetCustomData(
@@ -323,6 +361,30 @@ TEST(MoeDelegateKernelIsSupportedTest, RejectsSoftcapWithNonSiluActivation) {
                /*activation=*/"gelu", /*gate_softcap=*/0.0f,
                /*up_softcap=*/25.0f);
   EXPECT_EQ(gelu_up_cap.IsSupported(), kTfLiteError);
+}
+
+TEST(MoeDelegateKernelIsSupportedTest, AcceptsFp16Scales) {
+  MoeNodeBuilder per_channel_builder;
+  BuildInt8Moe(per_channel_builder, kGateFf1Rows, kGateFf1Rows, kLinearRows,
+               /*activation=*/"silu", /*gate_softcap=*/0.0f,
+               /*up_softcap=*/0.0f, /*scale_type=*/kTfLiteFloat16,
+               /*per_expert_scale_type=*/kTfLiteFloat16);
+  EXPECT_EQ(per_channel_builder.IsSupported(), kTfLiteOk);
+
+  MoeNodeBuilder blockwise_builder;
+  BuildInt8Moe(blockwise_builder, kGateFf1Rows * 4, kGateFf1Rows * 4,
+               kLinearRows * 2, /*activation=*/"silu", /*gate_softcap=*/0.0f,
+               /*up_softcap=*/0.0f, /*scale_type=*/kTfLiteFloat16,
+               /*per_expert_scale_type=*/kTfLiteFloat32);
+  EXPECT_EQ(blockwise_builder.IsSupported(), kTfLiteOk);
+}
+
+TEST(MoeDelegateKernelIsSupportedTest, RejectsNonFloatScaleType) {
+  MoeNodeBuilder builder;
+  BuildInt8Moe(builder, kGateFf1Rows, kGateFf1Rows, kLinearRows,
+               /*activation=*/"silu", /*gate_softcap=*/0.0f,
+               /*up_softcap=*/0.0f, /*scale_type=*/kTfLiteInt32);
+  EXPECT_EQ(builder.IsSupported(), kTfLiteError);
 }
 
 struct Fp32MoeInvokeConfig {
@@ -646,6 +708,114 @@ TEST(MoeDelegateKernelInvokeTest, GateIsFf1BatchedTokens) {
 // One token per expert takes the single-token path.
 TEST(MoeDelegateKernelInvokeTest, GateIsFf1SingleTokens) {
   ExpectGateIsFf1MatchesSeparateGate({1, 0});
+}
+
+TEST(MoeDelegateKernelInvokeTest, ExecutesInt4WithFp16BlockwiseScales) {
+  ASSERT_EQ(xnn_initialize(nullptr), xnn_status_success);
+
+  // Exercises both single-token (token 0 -> expert 0) and multi-token
+  // (tokens 1, 2 -> expert 1) paths with packed INT4 weights and FP16
+  // blockwise scales (2 blocks along model_dim=8, per-channel along
+  // hidden_dim=4) and FP16 per_expert_scale.
+  constexpr int kTokens = 3;
+  constexpr int kGateBlocks = 2;
+  MoeNodeBuilder builder;
+  builder.AddInput(kTfLiteFloat32, {1, 1, kTokens, kModelDim});
+  builder.AddInput(kTfLiteFloat32, {1, 1, kTokens, kNumActiveExperts});
+  builder.AddInput(kTfLiteInt32, {1, 1, kTokens, kNumActiveExperts});
+
+  std::vector<int8_t> gate_w((kGateFf1Rows * kModelDim) / 2, 0);
+  std::vector<int8_t> ff1_w((kGateFf1Rows * kModelDim) / 2, 0);
+  std::vector<int8_t> linear_w((kLinearRows * kHiddenDim) / 2, 0);
+  std::vector<float> gate_s(kGateFf1Rows * kGateBlocks, 1.0f);
+  std::vector<float> ff1_s(kGateFf1Rows * kGateBlocks, 1.0f);
+  std::vector<float> linear_s(kLinearRows, 1.0f);
+
+  // For out=0, expert=e (row_idx = e):
+  // gate: col 0 = +2 (low nibble of byte 0), col 4 = +1 (low nibble of byte 2)
+  //       block 0 scale = 0.5 -> eff col 0 = 1.0;
+  //       block 1 scale = 0.25 -> eff col 4 = 0.25.
+  // ff1:  col 0 = +4 (low nibble of byte 0), block 0 scale = 0.5 -> eff 2.0.
+  // linear: col 0 = +2 (low nibble of byte 0), scale = 0.5 -> eff 1.0.
+  for (int e = 0; e < kNumExperts; ++e) {
+    gate_w[(e * kModelDim) / 2 + 0] = 0x02;
+    gate_w[(e * kModelDim) / 2 + 2] = 0x01;
+    gate_s[e * kGateBlocks + 0] = 0.5f;
+    gate_s[e * kGateBlocks + 1] = 0.25f;
+
+    ff1_w[(e * kModelDim) / 2 + 0] = 0x04;
+    ff1_s[e * kGateBlocks + 0] = 0.5f;
+    ff1_s[e * kGateBlocks + 1] = 0.5f;
+
+    linear_w[(e * kHiddenDim) / 2 + 0] = 0x02;
+    linear_s[e] = 0.5f;
+  }
+
+  builder.AddConstInt8Input(kTfLiteInt4,
+                            {kHiddenDim, kNumExperts, 1, kModelDim}, gate_w);
+  builder.AddConstFp16Input({kHiddenDim, kNumExperts, 1, kGateBlocks}, gate_s);
+  builder.AddConstInt8Input(kTfLiteInt4,
+                            {kHiddenDim, kNumExperts, 1, kModelDim}, ff1_w);
+  builder.AddConstFp16Input({kHiddenDim, kNumExperts, 1, kGateBlocks}, ff1_s);
+  builder.AddConstInt8Input(kTfLiteInt4,
+                            {kModelDim, kNumExperts, 1, kHiddenDim}, linear_w);
+  builder.AddConstFp16Input({kModelDim, kNumExperts, 1, 1}, linear_s);
+  builder.AddConstFp16Input({kNumExperts}, {1.0f, 1.5f});
+
+  builder.AddOutput(kTfLiteFloat32, {1, 1, kTokens, kModelDim});
+  builder.SetCustomData(MoeCustomData("int4", "silu"));
+  builder.Finish();
+
+  Interpreter* interp = builder.interpreter();
+  ASSERT_EQ(interp->AllocateTensors(), kTfLiteOk);
+
+  float* src = interp->typed_input_tensor<float>(0);
+  std::fill(src, src + kTokens * kModelDim, 0.0f);
+  src[0 * kModelDim + 0] = 1.0f;
+  // gate_val = 1.0*1.0 + 0.25*4.0 = 2.0, ff1_val = 2.0
+  src[0 * kModelDim + 4] = 4.0f;
+  src[1 * kModelDim + 0] = -1.0f;
+  src[1 * kModelDim + 4] = 0.0f;  // gate_val = -1.0, ff1_val = -2.0
+  src[2 * kModelDim + 0] = 2.0f;
+  src[2 * kModelDim + 4] = -4.0f;  // gate_val = 2.0 - 1.0 = 1.0, ff1_val = 4.0
+
+  float* top_weights = interp->typed_input_tensor<float>(1);
+  top_weights[0] = 1.0f;
+  top_weights[1] = 0.5f;
+  top_weights[2] = 2.0f;
+
+  int32_t* top_indices = interp->typed_input_tensor<int32_t>(2);
+  top_indices[0] = 0;
+  top_indices[1] = 1;
+  top_indices[2] = 1;
+
+  TfLiteIntArray* nodes = TfLiteIntArrayCreate(1);
+  nodes->data[0] = 0;
+  TfLiteDelegateParams params{};
+  params.nodes_to_replace = nodes;
+
+  TfLiteContext* ctx = interp->primary_subgraph().context();
+  ctx->GetNodeAndRegistration = [](struct TfLiteContext* context,
+                                   int node_index, TfLiteNode** node,
+                                   TfLiteRegistration** registration) {
+    auto* subgraph = static_cast<Subgraph*>(context->impl_);
+    const auto* pair = subgraph->node_and_registration(node_index);
+    *node = const_cast<TfLiteNode*>(&pair->first);
+    *registration = const_cast<TfLiteRegistration*>(&pair->second);
+    return kTfLiteOk;
+  };
+  auto kernel = MoeExpertsDelegateKernel::Create(ctx, &params, nullptr);
+  TfLiteIntArrayFree(nodes);
+  ASSERT_NE(kernel, nullptr);
+  ASSERT_EQ(kernel->Prepare(ctx), kTfLiteOk);
+  ASSERT_EQ(kernel->Invoke(ctx), kTfLiteOk);
+
+  auto silu = [](float x) { return x / (1.0f + std::exp(-x)); };
+  const float* out = interp->typed_output_tensor<float>(0);
+  EXPECT_NEAR(out[0 * kModelDim + 0], silu(2.0f) * 2.0f * 1.0f * 1.0f, 1e-4f);
+  EXPECT_NEAR(out[1 * kModelDim + 0], silu(-1.0f) * (-2.0f) * 1.5f * 0.5f,
+              1e-4f);
+  EXPECT_NEAR(out[2 * kModelDim + 0], silu(1.0f) * 4.0f * 1.5f * 2.0f, 1e-4f);
 }
 
 }  // namespace
