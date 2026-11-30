@@ -101,9 +101,7 @@ struct Term {
   friend H AbslHashValue(H h, const Term& t) {
     return H::combine(std::move(h), t.var, t.type, t.divisor);
   }
-  bool operator==(const Term& other) const {
-    return var == other.var && type == other.type && divisor == other.divisor;
-  }
+  bool operator==(const Term& other) const = default;
 };
 
 // Adds `scale` times `expr` to `coefficients`, one per piece. False if `expr`

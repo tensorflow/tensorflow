@@ -16,10 +16,10 @@ limitations under the License.
 #ifndef XLA_BACKENDS_GPU_RUNTIME_COLLECTIVE_CLIQUE_REQUESTS_H_
 #define XLA_BACKENDS_GPU_RUNTIME_COLLECTIVE_CLIQUE_REQUESTS_H_
 
+#include <compare>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
-#include <tuple>
 #include <vector>
 
 #include "absl/container/btree_set.h"
@@ -53,16 +53,8 @@ class CollectiveCliqueRequests {
                    reqs.use_cross_device_barrier, reqs.use_barrier_semaphores);
     }
 
-    bool operator==(const BarrierRequirements& other) const {
-      return other.use_cross_device_barrier == use_cross_device_barrier &&
-             other.use_barrier_semaphores == use_barrier_semaphores;
-    }
-
-    bool operator<(const BarrierRequirements& other) const {
-      return std::tie(use_cross_device_barrier, use_barrier_semaphores) <
-             std::tie(other.use_cross_device_barrier,
-                      other.use_barrier_semaphores);
-    }
+    std::strong_ordering operator<=>(const BarrierRequirements& other) const =
+        default;
 
     bool use_cross_device_barrier = false;
     bool use_barrier_semaphores = false;

@@ -42,10 +42,7 @@ struct AtomicWriteInstruction {
   triton::MemSyncScope scope;
   bool has_mask;
 
-  bool operator==(const AtomicWriteInstruction& other) const {
-    return semantic == other.semantic && scope == other.scope &&
-           has_mask == other.has_mask;
-  }
+  bool operator==(const AtomicWriteInstruction& other) const = default;
 };
 
 // Represents an atomic spin-wait operation
@@ -57,17 +54,14 @@ struct AtomicSpinWaitInstruction {
   Comparator comparator;
   bool has_mask;
 
-  bool operator==(const AtomicSpinWaitInstruction& other) const {
-    return semantic == other.semantic && scope == other.scope &&
-           comparator == other.comparator && has_mask == other.has_mask;
-  }
+  bool operator==(const AtomicSpinWaitInstruction& other) const = default;
 };
 
 // Represents a get thread ID operation
 struct GetThreadIdInstruction {
   static constexpr llvm::StringRef kName = "getthreadid";
   static constexpr int kNumArgs = 0;
-  bool operator==(const GetThreadIdInstruction&) const { return true; }
+  bool operator==(const GetThreadIdInstruction&) const = default;
 };
 
 // Variant type that can hold any of the supported instruction types

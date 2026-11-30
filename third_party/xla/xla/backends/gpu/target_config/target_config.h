@@ -64,7 +64,7 @@ struct GpuTargetConfig {
 
   stream_executor::GpuTargetConfigProto ToProto() const;
 
-  bool operator==(const GpuTargetConfig& other) const;
+  bool operator==(const GpuTargetConfig& other) const = default;
 
   std::string ToString() { return ToProto().DebugString(); }
 

@@ -43,13 +43,7 @@ struct LookupKey {
                       key.key_type_size, key.value_type_size, key.is_segmented);
   }
 
-  friend bool operator==(const LookupKey& lhs, const LookupKey& rhs) {
-    return lhs.cub_version == rhs.cub_version &&
-           lhs.device_name == rhs.device_name &&
-           lhs.key_type_size == rhs.key_type_size &&
-           lhs.value_type_size == rhs.value_type_size &&
-           lhs.is_segmented == rhs.is_segmented;
-  }
+  friend bool operator==(const LookupKey& lhs, const LookupKey& rhs) = default;
 };
 
 struct ScratchSizeRecord {

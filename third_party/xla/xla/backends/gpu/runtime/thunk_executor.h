@@ -169,10 +169,7 @@ class ThunkExecutor::ProgressTracker {
     Thunk::Kind kind;
     std::string name;
 
-    bool operator==(const NestedThunk& other) const {
-      return thunk_idx == other.thunk_idx && kind == other.kind &&
-             name == other.name;
-    }
+    bool operator==(const NestedThunk& other) const = default;
   };
 
   // Owning snapshot of a thunk's static metadata captured at

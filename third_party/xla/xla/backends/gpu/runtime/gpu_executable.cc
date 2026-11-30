@@ -1189,11 +1189,10 @@ struct InitializationKey {
   friend H AbslHashValue(H h, const InitializationKey& key) {
     return H::combine(std::move(h), key.run_id);
   }
-};
 
-bool operator==(const InitializationKey& a, const InitializationKey& b) {
-  return a.run_id == b.run_id;
-}
+  friend bool operator==(const InitializationKey& a,
+                         const InitializationKey& b) = default;
+};
 
 struct ExecutionCompletionKey {
   RunId run_id;
@@ -1204,9 +1203,7 @@ struct ExecutionCompletionKey {
   }
 
   friend bool operator==(const ExecutionCompletionKey& a,
-                         const ExecutionCompletionKey& b) {
-    return a.run_id == b.run_id;
-  }
+                         const ExecutionCompletionKey& b) = default;
 };
 
 absl::StatusOr<int64_t> GetNumLocalParticipants(

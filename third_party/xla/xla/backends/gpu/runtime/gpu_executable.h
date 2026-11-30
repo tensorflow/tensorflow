@@ -21,7 +21,6 @@ limitations under the License.
 #include <memory>
 #include <optional>
 #include <string>
-#include <tuple>
 #include <variant>
 #include <vector>
 
@@ -109,15 +108,8 @@ class GpuExecutable : public Executable {
     static absl::StatusOr<OutputInfo> FromProto(
         const GpuExecutableProto::OutputInfoProto& proto);
 
-    friend bool operator==(const OutputInfo& lhs, const OutputInfo& rhs) {
-      return std::tie(lhs.allocation_index, lhs.passthrough,
-                      lhs.alias_config) ==
-             std::tie(rhs.allocation_index, rhs.passthrough, rhs.alias_config);
-    }
-
-    friend bool operator!=(const OutputInfo& lhs, const OutputInfo& rhs) {
-      return !(lhs == rhs);
-    }
+    friend bool operator==(const OutputInfo& lhs,
+                           const OutputInfo& rhs) = default;
   };
 
   struct Params {

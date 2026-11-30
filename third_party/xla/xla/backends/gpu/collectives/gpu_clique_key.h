@@ -105,7 +105,6 @@ class GpuCliqueKey : public CliqueKey {
   // GPU clique keys have a total order on which we rely on for acquiring
   // cliques in the same order across all participating devices.
   friend bool operator==(const GpuCliqueKey& a, const GpuCliqueKey& b);
-  friend bool operator!=(const GpuCliqueKey& a, const GpuCliqueKey& b);
   friend bool operator<(const GpuCliqueKey& a, const GpuCliqueKey& b);
   friend bool operator>(const GpuCliqueKey& a, const GpuCliqueKey& b);
 

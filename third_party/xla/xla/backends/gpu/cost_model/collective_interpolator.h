@@ -50,10 +50,7 @@ class CollectiveInterpolator {
       return H::combine(std::move(h), key.opcode, key.communication_type);
     }
 
-    bool operator==(const FallbackInterpolatorKey& other) const {
-      return opcode == other.opcode &&
-             communication_type == other.communication_type;
-    }
+    bool operator==(const FallbackInterpolatorKey& other) const = default;
   };
 
   struct ExactInterpolatorKey {

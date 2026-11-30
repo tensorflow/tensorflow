@@ -40,9 +40,7 @@ class DeviceFingerprint {
 
   const std::string& value() const { return value_; }
 
-  bool operator==(const DeviceFingerprint& other) const {
-    return value_ == other.value_;
-  }
+  bool operator==(const DeviceFingerprint& other) const = default;
 
   template <typename H>
   friend H AbslHashValue(H h, const DeviceFingerprint& f) {
@@ -57,9 +55,7 @@ class DeviceFingerprint {
 struct ComputationFingerprint {
   std::string value;
 
-  bool operator==(const ComputationFingerprint& other) const {
-    return value == other.value;
-  }
+  bool operator==(const ComputationFingerprint& other) const = default;
 
   template <typename H>
   friend H AbslHashValue(H h, const ComputationFingerprint& f) {
@@ -96,9 +92,7 @@ struct CompiledCudnnGraphCacheKey {
   }
 
  public:
-  bool operator==(const CompiledCudnnGraphCacheKey& other) const {
-    return Tie() == other.Tie();
-  }
+  bool operator==(const CompiledCudnnGraphCacheKey& other) const = default;
 
   template <typename H>
   friend H AbslHashValue(H h, const CompiledCudnnGraphCacheKey& key) {

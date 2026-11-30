@@ -129,10 +129,6 @@ bool operator==(const GpuCliqueKey& a, const GpuCliqueKey& b) {
          a.incarnations_ == b.incarnations_;
 }
 
-bool operator!=(const GpuCliqueKey& a, const GpuCliqueKey& b) {
-  return !(a == b);
-}
-
 // Constructs a tuple from the clique key for comparison purposes.
 static auto CmpKey(const GpuCliqueKey& key) {
   return std::make_tuple(key.devices().size(), key.devices(),

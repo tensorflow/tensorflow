@@ -17,7 +17,6 @@ limitations under the License.
 #define XLA_BACKENDS_GPU_COST_MODEL_MATMUL_INTERPOLATOR_UTILS_H_
 
 #include <string>
-#include <tuple>
 
 #include "absl/strings/string_view.h"
 #include "xla/xla_data.pb.h"
@@ -38,10 +37,7 @@ class MatmulDTypeKey {
   MatmulDTypeKey(PrimitiveType lhs_dtype, PrimitiveType rhs_dtype,
                  PrimitiveType out_dtype);
 
-  bool operator==(const MatmulDTypeKey& other) const {
-    return std::tie(lhs_dtype_, rhs_dtype_, out_dtype_) ==
-           std::tie(other.lhs_dtype_, other.rhs_dtype_, other.out_dtype_);
-  }
+  bool operator==(const MatmulDTypeKey& other) const = default;
 
   template <typename H>
   friend H AbslHashValue(H h, const MatmulDTypeKey& key) {

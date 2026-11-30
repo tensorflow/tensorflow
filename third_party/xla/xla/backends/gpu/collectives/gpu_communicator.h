@@ -16,6 +16,7 @@ limitations under the License.
 #ifndef XLA_BACKENDS_GPU_COLLECTIVES_GPU_COMMUNICATOR_H_
 #define XLA_BACKENDS_GPU_COLLECTIVES_GPU_COMMUNICATOR_H_
 
+#include <compare>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -111,37 +112,7 @@ class GpuDeviceCommunicator {
                    reqs.cft_barrier_count);
     }
 
-    bool operator==(const Requirements& other) const {
-      return other.barrier_count == barrier_count &&
-             other.lsa_barrier_count == lsa_barrier_count &&
-             other.rail_gin_barrier_count == rail_gin_barrier_count &&
-             other.gin_signal_count == gin_signal_count &&
-             other.gin_connection_full == gin_connection_full &&
-             other.cft_caps == cft_caps &&
-             other.cft_barrier_count == cft_barrier_count;
-    }
-
-    bool operator<(const Requirements& other) const {
-      if (barrier_count != other.barrier_count) {
-        return barrier_count < other.barrier_count;
-      }
-      if (lsa_barrier_count != other.lsa_barrier_count) {
-        return lsa_barrier_count < other.lsa_barrier_count;
-      }
-      if (rail_gin_barrier_count != other.rail_gin_barrier_count) {
-        return rail_gin_barrier_count < other.rail_gin_barrier_count;
-      }
-      if (gin_signal_count != other.gin_signal_count) {
-        return gin_signal_count < other.gin_signal_count;
-      }
-      if (gin_connection_full != other.gin_connection_full) {
-        return gin_connection_full < other.gin_connection_full;
-      }
-      if (cft_caps != other.cft_caps) {
-        return cft_caps < other.cft_caps;
-      }
-      return cft_barrier_count < other.cft_barrier_count;
-    }
+    std::strong_ordering operator<=>(const Requirements& other) const = default;
 
     int32_t barrier_count = 0;
     // The number of barriers to allocate for load/store accessible

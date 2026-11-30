@@ -84,11 +84,6 @@ class DeviceToDeviceCopyThunk : public Command {
            std::tie(rhs.source_buffer_, rhs.destination_buffer_);
   }
 
-  friend bool operator!=(const DeviceToDeviceCopyThunk& lhs,
-                         const DeviceToDeviceCopyThunk& rhs) {
-    return !(lhs == rhs);
-  }
-
  private:
   // Resolves device addresses for both buffers from the given allocations.
   // Used by both ExecuteOnStream and Record to avoid duplicating address

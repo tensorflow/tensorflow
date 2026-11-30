@@ -179,12 +179,6 @@ GpuTargetConfig::GpuTargetConfig(se::StreamExecutor* s)
       platform_name(s->GetPlatform()->Name()),
       device_description_str(s->GetDeviceDescription().name()) {}
 
-bool GpuTargetConfig::operator==(const GpuTargetConfig& other) const {
-  return platform_name == other.platform_name &&
-         device_description_str == other.device_description_str &&
-         device_description == other.device_description;
-}
-
 absl::StatusOr<GpuTargetConfig> GpuTargetConfig::FromProto(
     const se::GpuTargetConfigProto& proto) {
   GpuTargetConfig target_config;

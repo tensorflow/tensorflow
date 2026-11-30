@@ -204,9 +204,7 @@ namespace {
 struct RendezvousKey {
   GpuCliqueKey clique_key;
 
-  bool operator==(const RendezvousKey& other) const {
-    return clique_key == other.clique_key;
-  }
+  bool operator==(const RendezvousKey& other) const = default;
 
   template <typename H>
   friend H AbslHashValue(H h, const RendezvousKey& key) {

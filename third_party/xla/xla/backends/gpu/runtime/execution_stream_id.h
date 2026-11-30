@@ -124,14 +124,7 @@ class ExecutionStreamId {
   }
 
   friend bool operator==(const ExecutionStreamId& a,
-                         const ExecutionStreamId& b) {
-    return a.id_ == b.id_;
-  }
-
-  friend bool operator!=(const ExecutionStreamId& a,
-                         const ExecutionStreamId& b) {
-    return !(a == b);
-  }
+                         const ExecutionStreamId& b) = default;
 
   template <typename H>
   friend H AbslHashValue(H h, const ExecutionStreamId& id) {

@@ -51,10 +51,7 @@ class AutotuneCacheKey {
     return H::combine(std::move(h), w.model_str_, w.hlo_canonical_, w.version_);
   }
 
-  bool operator==(const AutotuneCacheKey& w) const {
-    return model_str_ == w.model_str_ && hlo_canonical_ == w.hlo_canonical_ &&
-           version_ == w.version_;
-  }
+  bool operator==(const AutotuneCacheKey& w) const = default;
 
   std::string ToString() const {
     return absl::StrFormat("<key model='%s', hlo='%s', version=%d>", model_str_,

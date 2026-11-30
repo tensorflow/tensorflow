@@ -81,9 +81,7 @@ struct FirstCallRendezvousKey {
     return H::combine(std::move(h), key.clique_key);
   }
   friend bool operator==(const FirstCallRendezvousKey& a,
-                         const FirstCallRendezvousKey& b) {
-    return a.clique_key == b.clique_key;
-  }
+                         const FirstCallRendezvousKey& b) = default;
 };
 
 //===----------------------------------------------------------------------===//

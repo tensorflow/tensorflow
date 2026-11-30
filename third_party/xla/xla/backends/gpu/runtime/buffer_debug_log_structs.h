@@ -18,7 +18,6 @@ limitations under the License.
 
 #include <cstddef>
 #include <cstdint>
-#include <tuple>
 
 #include "absl/strings/str_format.h"
 #include "xla/backends/gpu/runtime/buffer_debug_log.pb.h"
@@ -39,13 +38,7 @@ struct BufferDebugLogEntry {
                  entry.value);
   }
 
-  bool operator==(const BufferDebugLogEntry& other) const {
-    return std::tie(entry_id, value) == std::tie(other.entry_id, other.value);
-  }
-
-  bool operator!=(const BufferDebugLogEntry& other) const {
-    return !(*this == other);
-  }
+  bool operator==(const BufferDebugLogEntry& other) const = default;
 };
 
 // The struct layout must match on both host and device.
