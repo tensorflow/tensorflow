@@ -424,6 +424,29 @@ class MathTest(test.TestCase, parameterized.TestCase):
         self.match(
             np_math_ops.argmin(arr, axis=axis), np.argmin(arr, axis=axis))
 
+  def testArgMaxArgMinKeepdims(self):
+    data = [
+        [[1, 2, 3]],
+        [[4, 6], [7, 8]],
+        [[[4, 6], [9, 10]], [[7, 8], [12, 34]]],
+    ]
+    for fn, d in itertools.product(self.array_transforms, data):
+      arr = fn(d)
+      self.match(
+          np_math_ops.argmax(arr, keepdims=True),
+          np.argmax(arr, keepdims=True))
+      self.match(
+          np_math_ops.argmin(arr, keepdims=True),
+          np.argmin(arr, keepdims=True))
+      ndims = np_array_ops.array(arr, copy=False).ndim
+      for axis in range(-ndims, ndims):
+        self.match(
+            np_math_ops.argmax(arr, axis=axis, keepdims=True),
+            np.argmax(arr, axis=axis, keepdims=True))
+        self.match(
+            np_math_ops.argmin(arr, axis=axis, keepdims=True),
+            np.argmin(arr, axis=axis, keepdims=True))
+
   def testArgMaxArgMinOutOfBoundsAxis(self):
     a = np_array_ops.array([[1, 2, 3], [4, 5, 6]])
     with self.assertRaisesRegex(ValueError, 'out of bounds'):

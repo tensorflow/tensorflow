@@ -1894,7 +1894,7 @@ def sort(a, axis=-1, kind='quicksort', order=None):  # pylint: disable=missing-d
     return sort_ops.sort(a, axis)
 
 
-def _argminmax(fn, a, axis=None):
+def _argminmax(fn, a, axis=None, keepdims=False):
   a = np_array_ops.array(a)
   if axis is None:
     # When axis is None numpy flattens the array.
@@ -1915,19 +1915,32 @@ def _argminmax(fn, a, axis=None):
             f'Argument `axis` (received axis={axis}) is out of bounds '
             f'for input of rank {maybe_rank}.'
         )
-  return fn(input=a_t, axis=axis)
+  result = fn(input=a_t, axis=axis)
+  if keepdims:
+    if axis is None:
+      # NumPy returns an array with every dimension of `a` set to 1.
+      ndims = a.shape.rank
+      if ndims is not None:
+        result = array_ops.reshape(result, [1] * ndims)
+      else:
+        result = array_ops.reshape(
+            result, array_ops.ones_like(array_ops.shape(a))
+        )
+    else:
+      result = array_ops.expand_dims(result, axis)
+  return result
 
 
 @tf_export.tf_export('experimental.numpy.argmax', v1=[])
 @np_utils.np_doc('argmax')
-def argmax(a, axis=None):
-  return _argminmax(math_ops.argmax, a, axis)
+def argmax(a, axis=None, *, keepdims=False):
+  return _argminmax(math_ops.argmax, a, axis, keepdims)
 
 
 @tf_export.tf_export('experimental.numpy.argmin', v1=[])
 @np_utils.np_doc('argmin')
-def argmin(a, axis=None):
-  return _argminmax(math_ops.argmin, a, axis)
+def argmin(a, axis=None, *, keepdims=False):
+  return _argminmax(math_ops.argmin, a, axis, keepdims)
 
 
 @tf_export.tf_export('experimental.numpy.append', v1=[])

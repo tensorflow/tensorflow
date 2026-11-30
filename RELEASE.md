@@ -76,6 +76,9 @@
     symbolic `axis` tensors instead of raising shape errors or
     `OperatorNotAllowedInGraphError`.
 
+*   `tf.experimental.numpy.argmax` and `tf.experimental.numpy.argmin`: added
+    the `keepdims` argument, matching NumPy.
+
 ## Thanks to our Contributors
 
 This release contains contributions from many people at Google, as well as:
