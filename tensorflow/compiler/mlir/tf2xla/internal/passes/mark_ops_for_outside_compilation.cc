@@ -24,6 +24,7 @@ limitations under the License.
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/ADT/StringSet.h"
 #include "llvm/Support/Casting.h"
 #include "llvm/Support/FormatVariadic.h"
 #include "mlir/IR/Block.h"  // from @llvm-project
@@ -40,16 +41,18 @@ limitations under the License.
 #include "mlir/Rewrite/PatternApplicator.h"  // from @llvm-project
 #include "mlir/Support/LLVM.h"  // from @llvm-project
 #include "mlir/Support/LogicalResult.h"  // from @llvm-project
+#include "mlir/Support/TypeID.h"  // from @llvm-project
 #include "mlir/Transforms/RegionUtils.h"  // from @llvm-project
 #include "tensorflow/compiler/mlir/tensorflow/ir/tf_device.h"
 #include "tensorflow/compiler/mlir/tensorflow/ir/tf_ops.h"
 #include "tensorflow/compiler/mlir/tensorflow/ir/tf_ops_a_m.h"
 #include "tensorflow/compiler/mlir/tensorflow/ir/tf_types.h"
+#include "tensorflow/compiler/mlir/tensorflow/ir/tpu_embedding_ops_registry.h"
 #include "tensorflow/compiler/mlir/tensorflow/transforms/lower_tf.h"
 #include "tensorflow/compiler/mlir/tensorflow/utils/attribute_utils.h"
 #include "tensorflow/compiler/mlir/tensorflow/utils/string_util.h"
-#include "tensorflow/compiler/mlir/tf2xla/transforms/legalization_op_config.h"
 #include "tensorflow/compiler/mlir/tf2xla/transforms/passes.h"
+#include "tensorflow/compiler/tf2xla/xla_op_registry.h"
 #include "tensorflow/core/lib/monitoring/gauge.h"
 
 namespace tensorflow {
@@ -275,6 +278,8 @@ bool MatchesPattern(Operation& op,
 // in `tf_dialect` are considered supported.
 bool IsSupportedOp(Operation& op,
                    const llvm::DenseSet<OperationName>& supported_ops,
+                   const llvm::StringSet<>& supported_tpu_kernel_ops,
+                   const llvm::DenseSet<mlir::TypeID>& embedding_ops,
                    const Dialect* tf_dialect) {
   if (op.getDialect() != tf_dialect) return true;
   // Assert has a legalization that later removes it so we don't want to outside
@@ -287,7 +292,8 @@ bool IsSupportedOp(Operation& op,
 
   auto abstractOp = op.getRegisteredInfo();
   if (!abstractOp) return false;
-  return mlir::hlo::HasTf2XlaFallback(abstractOp->getTypeID());
+  if (embedding_ops.contains(abstractOp->getTypeID())) return true;
+  return supported_tpu_kernel_ops.contains(op.getName().stripDialect());
 }
 
 bool IsVariant(Value value) {
@@ -354,7 +360,9 @@ void MarkVariantInputsOutputs(mlir::tf_device::ClusterOp tpu_cluster) {
 // Marks uncompilable ops that are in `tf_dialect` for outside compilation.
 LogicalResult MarkUncompilableOps(
     const Dialect* tf_dialect, Block* block,
-    llvm::DenseSet<OperationName>& supported_ops) {
+    llvm::DenseSet<OperationName>& supported_ops,
+    const llvm::StringSet<>& supported_tpu_kernel_ops,
+    const llvm::DenseSet<mlir::TypeID>& embedding_ops) {
   // Automatically marked ops for outside compilation have
   // `_xla_outside_compilation` attribute value of "auto" plus
   // an increasing counter.  Manually marked ops for outside compilation only
@@ -364,7 +372,8 @@ LogicalResult MarkUncompilableOps(
   // marking ops.
   int outside_compiled_cluster_counter = 0;
   block->walk([&](Operation* op) {
-    if (!IsSupportedOp(*op, supported_ops, tf_dialect)) {
+    if (!IsSupportedOp(*op, supported_ops, supported_tpu_kernel_ops,
+                       embedding_ops, tf_dialect)) {
       VLOG(3) << "Cloud TPU: Op " << op->getName().getStringRef().str()
               << " isn't compilable, adding outside_compilation attr. "
                  "This op will automatically be placed on CPU.";
@@ -384,8 +393,11 @@ LogicalResult MarkUncompilableOps(
 
 // Check for uncompilable ops that are in `tf_dialect` and are not already
 // marked for outside compilation.
-bool ContainsUncompilableOps(const Dialect* tf_dialect, Block* block,
-                             llvm::DenseSet<OperationName>& supported_ops) {
+bool ContainsUncompilableOps(
+    const Dialect* tf_dialect, Block* block,
+    llvm::DenseSet<OperationName>& supported_ops,
+    const llvm::StringSet<>& supported_tpu_kernel_ops,
+    const llvm::DenseSet<mlir::TypeID>& embedding_ops) {
   int uncompilable_op_count = 0;
   // Check if op or any parent is already marked for outside compilation.
   block->walk([&](Operation* op) {
@@ -397,7 +409,8 @@ bool ContainsUncompilableOps(const Dialect* tf_dialect, Block* block,
       iter_op = iter_op->getParentOp();
     }
 
-    if (!IsSupportedOp(*op, supported_ops, tf_dialect)) {
+    if (!IsSupportedOp(*op, supported_ops, supported_tpu_kernel_ops,
+                       embedding_ops, tf_dialect)) {
       op->emitOpError() << "isn't compilable for TPU device. enable "
                            "soft_device_placement option to run on CPU";
       ++uncompilable_op_count;
@@ -486,6 +499,20 @@ void MarkOpsForOutsideCompilation::runOnOperation() {
   AddRewrittenEmbeddingOps(module.getContext(), &supported_ops);
   AddRewrittenCompositeOps(module.getContext(), &supported_ops);
 
+  tensorflow::XlaOpRegistry::RegisterCompilationKernels();
+  llvm::StringSet<> supported_tpu_kernel_ops;
+  if (tensorflow::XlaOpRegistry::IsBackendRegistered("XLA_TPU_JIT")) {
+    for (const tensorflow::KernelDef* kernel_def :
+         tensorflow::XlaOpRegistry::DeviceKernels(
+             "XLA_TPU_JIT", /*include_compilation_only_kernels=*/true)) {
+      supported_tpu_kernel_ops.insert(kernel_def->op());
+    }
+  }
+  const auto& embedding_ops_small =
+      mlir::TF::TPUEmbeddingOpsRegistry::Global().GetOpsTypeIds();
+  llvm::DenseSet<mlir::TypeID> embedding_ops(embedding_ops_small.begin(),
+                                             embedding_ops_small.end());
+
   auto result = module.walk([&](mlir::tf_device::ClusterOp cluster) {
     // Only if `allow_soft_placement` attribute is true should we mark ops
     // for outside compilation.
@@ -493,11 +520,12 @@ void MarkOpsForOutsideCompilation::runOnOperation() {
         cluster->getAttrOfType<BoolAttr>(mlir::TF::kAllowSoftPlacementAttr);
     if ((soft_placement_attr && soft_placement_attr.getValue())) {
       if (failed(MarkUncompilableOps(tf_dialect, &cluster.GetBody(),
-                                     supported_ops)))
+                                     supported_ops, supported_tpu_kernel_ops,
+                                     embedding_ops)))
         return WalkResult::interrupt();
     } else {
-      if (ContainsUncompilableOps(tf_dialect, &cluster.GetBody(),
-                                  supported_ops))
+      if (ContainsUncompilableOps(tf_dialect, &cluster.GetBody(), supported_ops,
+                                  supported_tpu_kernel_ops, embedding_ops))
         return WalkResult::interrupt();
     }
     MarkVariantInputsOutputs(cluster);
