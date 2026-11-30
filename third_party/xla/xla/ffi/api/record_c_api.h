@@ -42,7 +42,7 @@ extern "C" {
 //==============================================================================
 #define XLA_FFI_Extension_Record 128
 #define XLA_FFI_Extension_Record_MajorVersion 0
-#define XLA_FFI_Extension_Record_MinorVersion 5
+#define XLA_FFI_Extension_Record_MinorVersion 6
 
 //===----------------------------------------------------------------------===//
 // Command Buffer Recording API (FFI Record)
@@ -172,6 +172,31 @@ typedef struct XLA_FFI_RecordApi {
   XLA_FFI_Error* (*create_empty_command)(
       XLA_FFI_RecordContext* ctx, const XLA_FFI_Command* const* dependencies,
       uint32_t num_dependencies, const XLA_FFI_Command** out_command);
+
+  // Creates a memset command filling `size_in_bytes` bytes at `dst` with the
+  // low `element_size_in_bytes` bytes of `bit_pattern`. `dst` must be non-null
+  // and aligned to `element_size_in_bytes`, `element_size_in_bytes` must be 1,
+  // 2, or 4, and `size_in_bytes` must be > 0 and a multiple of
+  // `element_size_in_bytes`.
+  XLA_FFI_Error* (*create_memset)(XLA_FFI_RecordContext* ctx, void* dst,
+                                  uint32_t bit_pattern,
+                                  uint32_t element_size_in_bytes,
+                                  int64_t size_in_bytes,
+                                  const XLA_FFI_Command* const* dependencies,
+                                  uint32_t num_dependencies,
+                                  const XLA_FFI_Command** out_command);
+
+  // Updates a memset command in place using the low `element_size_in_bytes`
+  // bytes of `bit_pattern`. `dst` must be non-null and aligned to
+  // `element_size_in_bytes`, `element_size_in_bytes` must be 1, 2, or 4, and
+  // `size_in_bytes` must be > 0 and a multiple of `element_size_in_bytes`
+  // (zero-length updates are unsupported on some backends). Backends may reject
+  // changing `element_size_in_bytes` or `size_in_bytes` in place.
+  XLA_FFI_Error* (*update_memset)(XLA_FFI_RecordContext* ctx,
+                                  const XLA_FFI_Command* command, void* dst,
+                                  uint32_t bit_pattern,
+                                  uint32_t element_size_in_bytes,
+                                  int64_t size_in_bytes);
 } XLA_FFI_RecordApi;
 
 // A record frame struct that wraps all record related data for the record

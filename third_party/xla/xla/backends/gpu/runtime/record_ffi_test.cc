@@ -20,11 +20,13 @@ limitations under the License.
 #include <memory>
 #include <optional>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include "absl/base/casts.h"
 #include "absl/base/no_destructor.h"
 #include "absl/log/check.h"
 #include "absl/status/status.h"
@@ -47,6 +49,7 @@ limitations under the License.
 #include "xla/ffi/invoke.h"
 #include "xla/ffi/record_ffi.h"
 #include "xla/status_macros.h"
+#include "xla/stream_executor/bit_pattern.h"
 #include "xla/stream_executor/command_buffer.h"
 #include "xla/stream_executor/device_address.h"
 #include "xla/stream_executor/gpu/gpu_init.h"
@@ -80,6 +83,27 @@ using ::testing::InSequence;
 using ::testing::Matcher;
 using ::testing::Ref;
 using ::testing::Return;
+
+struct GpuTestDevice {
+  se::Platform* platform = nullptr;
+  se::StreamExecutor* executor = nullptr;
+};
+
+absl::StatusOr<GpuTestDevice> GetGpuTestDevice() {
+  ABSL_ASSIGN_OR_RETURN(se::Platform * platform,
+                   stream_executor::PlatformManager::PlatformWithName(
+                       stream_executor::GpuPlatformName()));
+  ABSL_ASSIGN_OR_RETURN(se::StreamExecutor * executor,
+                   platform->ExecutorForDevice(0));
+  return GpuTestDevice{platform, executor};
+}
+
+bool IsPreAmpereCuda(se::StreamExecutor* executor) {
+  const auto* cuda_cc = executor->GetDeviceDescription()
+                            .gpu_compute_capability()
+                            .cuda_compute_capability();
+  return cuda_cc != nullptr && !cuda_cc->IsAtLeastAmpere();
+}
 
 struct KernelBinary {
   absl::Span<const uint8_t> bytes;
@@ -256,20 +280,14 @@ std::unique_ptr<ffi::Ffi> MakeAddI32RecordHandler(
 }
 
 TEST(RecordFfiTest, KernelLaunchWithCuFunc) {
-  ASSERT_OK_AND_ASSIGN(auto platform,
-                       stream_executor::PlatformManager::PlatformWithName(
-                           stream_executor::GpuPlatformName()));
-  ASSERT_OK_AND_ASSIGN(auto* executor, platform->ExecutorForDevice(0));
-  const auto* cuda_cc = executor->GetDeviceDescription()
-                            .gpu_compute_capability()
-                            .cuda_compute_capability();
-  if (cuda_cc && !cuda_cc->IsAtLeastAmpere()) {
+  ASSERT_OK_AND_ASSIGN(GpuTestDevice device, GetGpuTestDevice());
+  if (IsPreAmpereCuda(device.executor)) {
     GTEST_SKIP() << "Skipping test for compute capability less than Ampere.";
   }
 
   ASSERT_OK_AND_ASSIGN(KernelBinary binary, GetKernelSpec());
   absl::StatusOr<void*> func_ptr =
-      LoadNativeFunctionPtr(executor, binary.bytes, "AddI32");
+      LoadNativeFunctionPtr(device.executor, binary.bytes, "AddI32");
   if (absl::IsUnimplemented(func_ptr.status())) {
     GTEST_SKIP() << func_ptr.status().message();
   }
@@ -286,26 +304,20 @@ TEST(RecordFfiTest, KernelLaunchWithCuFunc) {
                           /*dependencies=*/{memcpy_d2d})
             .status();
       });
-  RunRecordFfiTest(executor, *handler);
+  RunRecordFfiTest(device.executor, *handler);
 }
 
 TEST(RecordFfiTest, KernelLaunchWithRegisteredKernel) {
-  ASSERT_OK_AND_ASSIGN(auto platform,
-                       stream_executor::PlatformManager::PlatformWithName(
-                           stream_executor::GpuPlatformName()));
-  ASSERT_OK_AND_ASSIGN(auto* executor, platform->ExecutorForDevice(0));
-  const auto* cuda_cc = executor->GetDeviceDescription()
-                            .gpu_compute_capability()
-                            .cuda_compute_capability();
-  if (cuda_cc && !cuda_cc->IsAtLeastAmpere()) {
+  ASSERT_OK_AND_ASSIGN(GpuTestDevice device, GetGpuTestDevice());
+  if (IsPreAmpereCuda(device.executor)) {
     GTEST_SKIP() << "Skipping test for compute capability less than Ampere.";
   }
 
   ASSERT_OK_AND_ASSIGN(KernelBinary binary, GetKernelSpec());
-  FfiKernelRegistry registry(platform->VisibleDeviceCount());
+  FfiKernelRegistry registry(device.platform->VisibleDeviceCount());
   ASSERT_OK_AND_ASSIGN(
       FfiKernelRegistry::RegisterResult registered,
-      registry.Register(executor, "AddI32", binary.data(), binary.size(),
+      registry.Register(device.executor, "AddI32", binary.data(), binary.size(),
                         XLA_FFI_SourceFormat_CUBIN, /*use_pdl=*/false,
                         /*required_features=*/0));
   const XLA_FFI_Kernel* kernel = registered.kernel;
@@ -321,7 +333,7 @@ TEST(RecordFfiTest, KernelLaunchWithRegisteredKernel) {
                           /*dependencies=*/{memcpy_d2d})
             .status();
       });
-  RunRecordFfiTest(executor, *handler);
+  RunRecordFfiTest(device.executor, *handler);
 }
 
 class FakeSymmetricMemory : public xla::SymmetricMemory {
@@ -334,10 +346,8 @@ class FakeSymmetricMemory : public xla::SymmetricMemory {
 };
 
 TEST(RecordFfiTest, RecordMultiGpuBarrierWithNccl) {
-  ASSERT_OK_AND_ASSIGN(auto platform,
-                       stream_executor::PlatformManager::PlatformWithName(
-                           stream_executor::GpuPlatformName()));
-  ASSERT_OK_AND_ASSIGN(auto* executor, platform->ExecutorForDevice(0));
+  ASSERT_OK_AND_ASSIGN(GpuTestDevice device, GetGpuTestDevice());
+  se::StreamExecutor* executor = device.executor;
   if (!executor->GetDeviceDescription()
            .gpu_compute_capability()
            .cuda_compute_capability()) {
@@ -418,10 +428,8 @@ TEST(RecordFfiTest, RecordMultiGpuBarrierWithNccl) {
 }
 
 TEST(RecordFfiTest, KernelLaunchRejectsInvalidRecordKernel) {
-  ASSERT_OK_AND_ASSIGN(auto platform,
-                       stream_executor::PlatformManager::PlatformWithName(
-                           stream_executor::GpuPlatformName()));
-  ASSERT_OK_AND_ASSIGN(auto* executor, platform->ExecutorForDevice(0));
+  ASSERT_OK_AND_ASSIGN(GpuTestDevice device, GetGpuTestDevice());
+  se::StreamExecutor* executor = device.executor;
   ASSERT_OK_AND_ASSIGN(auto cmd_buffer,
                        executor->CreateCommandBuffer(
                            stream_executor::CommandBuffer::Mode::kPrimary));
@@ -647,6 +655,326 @@ TEST(RecordFfiTest, MemcpyD2DAndEmptyCommandRejectInvalidArguments) {
                   &record_ctx, &null_dep, 1, &out_cmd)),
               StatusIs(absl::StatusCode::kInvalidArgument,
                        HasSubstr("dependency command must not be null")));
+}
+
+TEST(RecordFfiTest, MemsetResolvesDependencies) {
+  se::MockStreamExecutor mock_executor;
+  se::MockCommandBuffer mock_cmd_buffer;
+  FakeCommand ext_dep, root_cmd, chained_cmd;
+
+  XLA_FFI_RecordContext record_ctx_c = {
+      &mock_cmd_buffer, &mock_executor, {&ext_dep}, false};
+  const XLA_FFI_Command* commands_storage[4] = {};
+  int64_t num_commands = 0;
+  XLA_FFI_RecordFrame record_frame = {
+      &record_ctx_c,    GetXlaFfiRecordApi(), XLA_FFI_RecordAction_Create,
+      commands_storage, &num_commands,        4};
+  ffi::RecordContext record_ctx(ffi::GetXlaFfiApi(), &record_frame);
+
+  void* dummy_dst = reinterpret_cast<void*>(0x1000);
+  {
+    InSequence seq;
+    EXPECT_CALL(mock_cmd_buffer, CreateMemset(_, se::BitPattern(uint8_t{0xAB}),
+                                              5, ElementsAre(&ext_dep)))
+        .WillOnce(Return(&root_cmd));
+    EXPECT_CALL(mock_cmd_buffer,
+                CreateMemset(_, se::BitPattern(uint16_t{0x1234}), 4,
+                             ElementsAre(&root_cmd)))
+        .WillOnce(Return(&chained_cmd));
+    EXPECT_CALL(
+        mock_cmd_buffer,
+        UpdateMemset(&root_cmd, _, se::BitPattern(uint32_t{0xBF800000u}), 2))
+        .WillOnce(Return(absl::OkStatus()));
+  }
+
+  // Verify upper bits are silently truncated for 1- and 2-byte patterns.
+  ASSERT_OK_AND_ASSIGN(const XLA_FFI_Command* cmd0,
+                       record_ctx.CreateMemset(dummy_dst, 0x123456ABu, 1, 5));
+  EXPECT_THAT(record_ctx.CreateMemset(dummy_dst, 0xABCD1234u, 2, 8, {cmd0}),
+              IsOk());
+  EXPECT_OK(record_ctx.UpdateMemset(cmd0, dummy_dst, 0xBF800000u, 4, 8));
+}
+
+TEST(RecordFfiTest, MemsetRejectsInvalidArguments) {
+  se::MockStreamExecutor mock_executor;
+  se::MockCommandBuffer mock_cmd_buffer;
+  FakeCommand dummy_se_cmd;
+  const auto* dummy_cmd =
+      reinterpret_cast<const XLA_FFI_Command*>(&dummy_se_cmd);
+  XLA_FFI_RecordContext record_ctx = {
+      &mock_cmd_buffer, &mock_executor, {}, false};
+  const XLA_FFI_RecordApi* ffi_api = GetXlaFfiRecordApi();
+
+  void* aligned_dst = reinterpret_cast<void*>(0x1000);
+  void* unaligned_dst = reinterpret_cast<void*>(0x1001);
+  const XLA_FFI_Command* out_cmd = nullptr;
+  const XLA_FFI_Command* null_dep = nullptr;
+
+  auto expect_create_invalid =
+      [&](XLA_FFI_RecordContext* ctx, void* dst, uint32_t elem_size,
+          int64_t size, const XLA_FFI_Command* const* deps, uint32_t num_deps,
+          const XLA_FFI_Command** out, absl::string_view expected_substr) {
+        EXPECT_THAT(ffi::TakeError(ffi_api->create_memset(
+                        ctx, dst, 0, elem_size, size, deps, num_deps, out)),
+                    StatusIs(absl::StatusCode::kInvalidArgument,
+                             HasSubstr(expected_substr)));
+      };
+  auto expect_update_invalid =
+      [&](XLA_FFI_RecordContext* ctx, const XLA_FFI_Command* cmd, void* dst,
+          uint32_t elem_size, int64_t size, absl::string_view expected_substr) {
+        EXPECT_THAT(ffi::TakeError(ffi_api->update_memset(ctx, cmd, dst, 0,
+                                                          elem_size, size)),
+                    StatusIs(absl::StatusCode::kInvalidArgument,
+                             HasSubstr(expected_substr)));
+      };
+
+  expect_create_invalid(nullptr, aligned_dst, 1, 4, nullptr, 0, &out_cmd,
+                        "ctx and out_command");
+  expect_create_invalid(&record_ctx, aligned_dst, 1, 4, nullptr, 0, nullptr,
+                        "ctx and out_command");
+  expect_create_invalid(&record_ctx, nullptr, 1, 4, nullptr, 0, &out_cmd,
+                        "dst");
+  expect_create_invalid(&record_ctx, aligned_dst, 0, 4, nullptr, 0, &out_cmd,
+                        "element_size_in_bytes");
+  expect_create_invalid(&record_ctx, aligned_dst, 3, 6, nullptr, 0, &out_cmd,
+                        "element_size_in_bytes");
+  expect_create_invalid(&record_ctx, aligned_dst, 8, 8, nullptr, 0, &out_cmd,
+                        "element_size_in_bytes");
+  expect_create_invalid(&record_ctx, unaligned_dst, 2, 4, nullptr, 0, &out_cmd,
+                        "aligned");
+  expect_create_invalid(&record_ctx, unaligned_dst, 4, 4, nullptr, 0, &out_cmd,
+                        "aligned");
+  expect_create_invalid(&record_ctx, aligned_dst, 1, 0, nullptr, 0, &out_cmd,
+                        "size_in_bytes");
+  expect_create_invalid(&record_ctx, aligned_dst, 1, -1, nullptr, 0, &out_cmd,
+                        "size_in_bytes");
+  expect_create_invalid(&record_ctx, aligned_dst, 4, 6, nullptr, 0, &out_cmd,
+                        "multiple");
+  expect_create_invalid(&record_ctx, aligned_dst, 1, 4, nullptr, 1, &out_cmd,
+                        "dependencies must not be null");
+  expect_create_invalid(&record_ctx, aligned_dst, 1, 4, &null_dep, 1, &out_cmd,
+                        "dependency command must not be null");
+
+  expect_update_invalid(nullptr, dummy_cmd, aligned_dst, 1, 4,
+                        "ctx and command");
+  expect_update_invalid(&record_ctx, nullptr, aligned_dst, 1, 4,
+                        "ctx and command");
+  expect_update_invalid(&record_ctx, dummy_cmd, nullptr, 1, 4, "dst");
+  expect_update_invalid(&record_ctx, dummy_cmd, aligned_dst, 3, 6,
+                        "element_size_in_bytes");
+  expect_update_invalid(&record_ctx, dummy_cmd, unaligned_dst, 4, 4, "aligned");
+  expect_update_invalid(&record_ctx, dummy_cmd, aligned_dst, 1, 0,
+                        "size_in_bytes");
+  expect_update_invalid(&record_ctx, dummy_cmd, aligned_dst, 1, -1,
+                        "size_in_bytes");
+  expect_update_invalid(&record_ctx, dummy_cmd, aligned_dst, 4, 6, "multiple");
+}
+
+TEST(RecordFfiTest, CreateAndUpdateMemsetOnDevice) {
+  ASSERT_OK_AND_ASSIGN(GpuTestDevice device, GetGpuTestDevice());
+  se::StreamExecutor* executor = device.executor;
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<se::Stream> stream,
+                       executor->CreateStream());
+
+  constexpr size_t kNumBytes = 8;
+  constexpr uint32_t kSentinelWord = 0x55555555u;
+  const float kSentinelFloat = absl::bit_cast<float>(kSentinelWord);
+
+  se::DeviceAddress<uint8_t> buf_u8 =
+      executor->AllocateArray<uint8_t>(kNumBytes);
+  se::DeviceAddress<uint8_t> buf_u16 =
+      executor->AllocateArray<uint8_t>(kNumBytes);
+  se::DeviceAddress<uint8_t> buf_f32 =
+      executor->AllocateArray<uint8_t>(kNumBytes);
+  se::DeviceAddress<uint8_t> buf_u8_updated =
+      executor->AllocateArray<uint8_t>(kNumBytes);
+  se::DeviceAddress<uint8_t> buf_f32_updated =
+      executor->AllocateArray<uint8_t>(kNumBytes);
+  for (auto* buf :
+       {&buf_u8, &buf_u16, &buf_f32, &buf_u8_updated, &buf_f32_updated}) {
+    ASSERT_OK(stream->Memset32(buf, kSentinelWord, kNumBytes));
+  }
+  ASSERT_OK(stream->BlockHostUntilDone());
+
+  auto expect_values = [&](se::DeviceAddressBase buf, const auto& expected) {
+    using T = typename std::decay_t<decltype(expected)>::value_type;
+    std::vector<T> host(expected.size());
+    ASSERT_OK(stream->Memcpy(host.data(), buf, host.size() * sizeof(T)));
+    ASSERT_OK(stream->BlockHostUntilDone());
+    EXPECT_EQ(host, expected);
+  };
+
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<se::CommandBuffer> cmd_buffer,
+      executor->CreateCommandBuffer(se::CommandBuffer::Mode::kPrimary));
+  const XLA_FFI_Command* storage[3] = {};
+  int64_t num_commands = 0;
+  XLA_FFI_RecordContext record_ctx_c = {cmd_buffer.get(), executor, {}, false};
+  XLA_FFI_RecordFrame frame = {
+      &record_ctx_c, GetXlaFfiRecordApi(), XLA_FFI_RecordAction_Create,
+      storage,       &num_commands,        3};
+  ffi::RecordContext ctx(ffi::GetXlaFfiApi(), &frame);
+
+  ASSERT_OK_AND_ASSIGN(const XLA_FFI_Command* cmd_u8,
+                       ctx.CreateMemset(buf_u8.opaque(), 0x12, 1, 5));
+  ASSERT_OK(ctx.CreateMemset(buf_u16.opaque(), 0x1234, 2, 6).status());
+  ASSERT_OK_AND_ASSIGN(const XLA_FFI_Command* cmd_f32,
+                       ctx.CreateMemset(buf_f32.opaque(),
+                                        absl::bit_cast<uint32_t>(-1.0f), 4, 4));
+  ASSERT_OK(cmd_buffer->Finalize());
+  ASSERT_OK(cmd_buffer->Submit(stream.get()));
+
+  expect_values(buf_u8, std::vector<uint8_t>{0x12, 0x12, 0x12, 0x12, 0x12, 0x55,
+                                             0x55, 0x55});
+  expect_values(buf_u16, std::vector<uint16_t>{0x1234, 0x1234, 0x1234, 0x5555});
+  expect_values(buf_f32, std::vector<float>{-1.0f, kSentinelFloat});
+
+  ASSERT_OK(cmd_buffer->Update());
+  ASSERT_OK(ctx.UpdateMemset(cmd_u8, buf_u8_updated.opaque(), 0xAB, 1, 5));
+  ASSERT_OK(ctx.UpdateMemset(cmd_f32, buf_f32_updated.opaque(),
+                             absl::bit_cast<uint32_t>(2.0f), 4, 4));
+  ASSERT_OK(cmd_buffer->Finalize());
+  ASSERT_OK(cmd_buffer->Submit(stream.get()));
+
+  expect_values(buf_u8_updated, std::vector<uint8_t>{0xAB, 0xAB, 0xAB, 0xAB,
+                                                     0xAB, 0x55, 0x55, 0x55});
+  expect_values(buf_f32_updated, std::vector<float>{2.0f, kSentinelFloat});
+}
+
+TEST(RecordFfiTest, MemsetDependencyChainingWithLaunchAndMemcpy) {
+  ASSERT_OK_AND_ASSIGN(GpuTestDevice device, GetGpuTestDevice());
+  se::StreamExecutor* executor = device.executor;
+  if (IsPreAmpereCuda(executor)) {
+    GTEST_SKIP() << "Skipping test for compute capability less than Ampere.";
+  }
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<se::Stream> stream,
+                       executor->CreateStream());
+
+  ASSERT_OK_AND_ASSIGN(KernelBinary binary, GetKernelSpec());
+  FfiKernelRegistry registry(device.platform->VisibleDeviceCount());
+  ASSERT_OK_AND_ASSIGN(
+      FfiKernelRegistry::RegisterResult registered,
+      registry.Register(executor, "AddI32", binary.data(), binary.size(),
+                        XLA_FFI_SourceFormat_CUBIN, /*use_pdl=*/false,
+                        /*required_features=*/0));
+  const XLA_FFI_Kernel* kernel = registered.kernel;
+
+  constexpr size_t kLength = 8;
+  constexpr size_t kByteSize = kLength * sizeof(int32_t);
+  uint32_t value_a = 10;
+  uint32_t value_b = 20;
+
+  auto handler =
+      ffi::Ffi::BindRecord()
+          .Ctx<ffi::Extension<ffi::RecordExtension>>()
+          .Arg<ffi::AnyBuffer>()
+          .Arg<ffi::AnyBuffer>()
+          .Arg<ffi::AnyBuffer>()
+          .Arg<ffi::AnyBuffer>()
+          .To([kernel, &value_a, &value_b](
+                  ffi::RecordContext ctx, ffi::AnyBuffer buf_a,
+                  ffi::AnyBuffer buf_b, ffi::AnyBuffer buf_scratch,
+                  ffi::AnyBuffer buf_out) -> absl::Status {
+            void* a = buf_a.untyped_data();
+            void* b = buf_b.untyped_data();
+            void* scratch = buf_scratch.untyped_data();
+            void* out = buf_out.untyped_data();
+            std::vector<ffi::KernelArg> args = {ffi::DevicePointer{a},
+                                                ffi::DevicePointer{b},
+                                                ffi::DevicePointer{scratch}};
+
+            if (ctx.action() == ffi::RecordAction::kCreate) {
+              ABSL_ASSIGN_OR_RETURN(const XLA_FFI_Command* memset_a,
+                               ctx.CreateMemset(a, value_a, 4, kByteSize));
+              ABSL_ASSIGN_OR_RETURN(const XLA_FFI_Command* memset_b,
+                               ctx.CreateMemset(b, value_b, 4, kByteSize));
+              ABSL_ASSIGN_OR_RETURN(
+                  const XLA_FFI_Command* launch,
+                  ctx.CreateLaunch(kernel,
+                                   /*launch_dims=*/{{1, 1, 1}, {kLength, 1, 1}},
+                                   /*shared_mem_bytes=*/0, args,
+                                   /*dependencies=*/{memset_a, memset_b}));
+              ABSL_ASSIGN_OR_RETURN(
+                  const XLA_FFI_Command* memcpy_out,
+                  ctx.CreateMemcpyD2D(out, scratch, kByteSize, {launch}));
+              ABSL_ASSIGN_OR_RETURN(const XLA_FFI_Command* zero_a,
+                               ctx.CreateMemset(a, 0, 1, kByteSize, {launch}));
+              return ctx.CreateEmptyCommand({memcpy_out, zero_a}).status();
+            }
+
+            ffi::BoundedCommandVector cmds = ctx.commands();
+            TF_RET_CHECK(cmds.size() == 6);
+            ABSL_RETURN_IF_ERROR(
+                ctx.UpdateMemset(cmds[0], a, value_a, 4, kByteSize));
+            ABSL_RETURN_IF_ERROR(
+                ctx.UpdateMemset(cmds[1], b, value_b, 4, kByteSize));
+            ABSL_RETURN_IF_ERROR(ctx.UpdateLaunch(cmds[2], args));
+            ABSL_RETURN_IF_ERROR(
+                ctx.UpdateMemcpyD2D(cmds[3], out, scratch, kByteSize));
+            return ctx.UpdateMemset(cmds[4], a, 0, 1, kByteSize);
+          });
+
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<se::CommandBuffer> cmd_buffer,
+      executor->CreateCommandBuffer(se::CommandBuffer::Mode::kPrimary));
+  ASSERT_OK_AND_ASSIGN(const se::CommandBuffer::Command* ext_dep,
+                       cmd_buffer->CreateEmptyCmd({}));
+
+  const XLA_FFI_RecordApi* ffi_api = GetXlaFfiRecordApi();
+  int64_t num_commands = 0;
+  const XLA_FFI_Command* commands_storage[6] = {};
+  XLA_FFI_RecordContext record_ctx_c = {
+      cmd_buffer.get(), executor, {ext_dep}, false};
+  XLA_FFI_RecordFrame record_frame = {
+      &record_ctx_c,    ffi_api,       XLA_FFI_RecordAction_Create,
+      commands_storage, &num_commands, 6};
+  ffi::RecordExtension::CExtension record_extension =
+      ffi::BuildRecordCExtension(&record_frame);
+  ffi::InvokeContext invoke_context;
+  invoke_context.extension_start = &record_extension.extension_base;
+
+  auto run_phase = [&](DeviceMemoryBundle& mem, ffi::CallFrame& call_frame,
+                       std::vector<int32_t>& host_out,
+                       std::vector<int32_t>& host_a) -> absl::Status {
+    for (auto* ptr : {&mem.a, &mem.b, &mem.scratch, &mem.c}) {
+      ABSL_RETURN_IF_ERROR(stream->Memset32(ptr, 0x77777777u, kByteSize));
+    }
+    ABSL_RETURN_IF_ERROR(stream->BlockHostUntilDone());
+    if (record_frame.action == XLA_FFI_RecordAction_Update) {
+      ABSL_RETURN_IF_ERROR(call_frame.UpdateWithBuffers(
+          {mem.a, mem.b, mem.scratch, mem.c}, /*rets=*/{}));
+      ABSL_RETURN_IF_ERROR(cmd_buffer->Update());
+    }
+    ABSL_RETURN_IF_ERROR(ffi::Invoke(ffi::GetXlaFfiApi(), *handler, call_frame,
+                                invoke_context, ffi::ExecutionStage::kRecord));
+    ABSL_RETURN_IF_ERROR(cmd_buffer->Finalize());
+    ABSL_RETURN_IF_ERROR(cmd_buffer->Submit(stream.get()));
+
+    host_out.assign(kLength, 0);
+    host_a.assign(kLength, -1);
+    ABSL_RETURN_IF_ERROR(stream->Memcpy(host_out.data(), mem.c, kByteSize));
+    ABSL_RETURN_IF_ERROR(stream->Memcpy(host_a.data(), mem.a, kByteSize));
+    return stream->BlockHostUntilDone();
+  };
+
+  DeviceMemoryBundle mem_create;
+  mem_create.Allocate(executor, kLength);
+  ffi::CallFrameBuilder builder(/*num_args=*/4, /*num_rets=*/0);
+  mem_create.AddAsBuffers(builder);
+  ffi::CallFrame call_frame = builder.Build();
+  std::vector<int32_t> host_out, host_a;
+  ASSERT_OK(run_phase(mem_create, call_frame, host_out, host_a));
+  EXPECT_EQ(host_out, std::vector<int32_t>(kLength, 30));
+  EXPECT_EQ(host_a, std::vector<int32_t>(kLength, 0));
+
+  value_a = 100;
+  value_b = 200;
+  record_frame.action = XLA_FFI_RecordAction_Update;
+  DeviceMemoryBundle mem_update;
+  mem_update.Allocate(executor, kLength);
+  ASSERT_OK(run_phase(mem_update, call_frame, host_out, host_a));
+  EXPECT_EQ(host_out, std::vector<int32_t>(kLength, 300));
+  EXPECT_EQ(host_a, std::vector<int32_t>(kLength, 0));
 }
 
 }  // namespace

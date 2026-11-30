@@ -15,6 +15,7 @@ limitations under the License.
 
 #include "xla/backends/gpu/runtime/record_ffi.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -36,6 +37,7 @@ limitations under the License.
 #include "xla/ffi/ffi.h"
 #include "xla/ffi/ffi_interop.h"
 #include "xla/service/gpu/launch_dimensions.h"
+#include "xla/stream_executor/bit_pattern.h"
 #include "xla/stream_executor/command_buffer.h"
 #include "xla/stream_executor/device_address.h"
 #include "xla/stream_executor/kernel.h"
@@ -405,6 +407,110 @@ XLA_FFI_Error* FfiCreateEmptyCommand(XLA_FFI_RecordContext* ctx,
   return nullptr;
 }
 
+struct MemsetParams {
+  se::DeviceAddressBase dst;
+  se::BitPattern bit_pattern;
+  size_t num_elements;
+};
+
+absl::StatusOr<MemsetParams> ValidateAndBuildMemsetParams(
+    void* dst, uint32_t bit_pattern, uint32_t element_size_in_bytes,
+    int64_t size_in_bytes) {
+  if (dst == nullptr) {
+    return absl::InvalidArgumentError("dst must not be null");
+  }
+  se::BitPattern pattern;
+  switch (element_size_in_bytes) {
+    case 1:
+      pattern = static_cast<uint8_t>(bit_pattern);
+      break;
+    case 2:
+      pattern = static_cast<uint16_t>(bit_pattern);
+      break;
+    case 4:
+      pattern = bit_pattern;
+      break;
+    default:
+      return absl::InvalidArgumentError(
+          absl::StrFormat("element_size_in_bytes must be 1, 2, or 4, got %u",
+                          element_size_in_bytes));
+  }
+  if (reinterpret_cast<uintptr_t>(dst) % element_size_in_bytes != 0) {
+    return absl::InvalidArgumentError(absl::StrFormat(
+        "dst (%p) must be %u-byte aligned", dst, element_size_in_bytes));
+  }
+  if (size_in_bytes <= 0) {
+    return absl::InvalidArgumentError("size_in_bytes must be greater than 0");
+  }
+  if (size_in_bytes % element_size_in_bytes != 0) {
+    return absl::InvalidArgumentError(absl::StrFormat(
+        "size_in_bytes (%d) must be a multiple of element_size_in_bytes (%u)",
+        size_in_bytes, element_size_in_bytes));
+  }
+  return MemsetParams{
+      se::DeviceAddressBase(dst, size_in_bytes),
+      pattern,
+      static_cast<size_t>(size_in_bytes / element_size_in_bytes),
+  };
+}
+
+XLA_FFI_Error* FfiCreateMemset(XLA_FFI_RecordContext* ctx, void* dst,
+                               uint32_t bit_pattern,
+                               uint32_t element_size_in_bytes,
+                               int64_t size_in_bytes,
+                               const XLA_FFI_Command* const* dependencies,
+                               uint32_t num_dependencies,
+                               const XLA_FFI_Command** out_command) {
+  if (ctx == nullptr || out_command == nullptr) {
+    return xla::ffi::CreateError(
+        absl::InvalidArgumentError("ctx and out_command must not be null"));
+  }
+  absl::StatusOr<MemsetParams> params = ValidateAndBuildMemsetParams(
+      dst, bit_pattern, element_size_in_bytes, size_in_bytes);
+  if (!params.ok()) {
+    return xla::ffi::CreateError(params.status());
+  }
+  absl::StatusOr<std::vector<const se::CommandBuffer::Command*>> deps =
+      ResolveDependencies(ctx, dependencies, num_dependencies);
+  if (!deps.ok()) {
+    return xla::ffi::CreateError(deps.status());
+  }
+
+  absl::StatusOr<const se::CommandBuffer::Command*> cmd =
+      ctx->command_buffer->CreateMemset(&params->dst, params->bit_pattern,
+                                        params->num_elements, *deps);
+  if (!cmd.ok()) {
+    return xla::ffi::CreateError(cmd.status());
+  }
+
+  *out_command = AsXlaFfiCommand(*cmd);
+  return nullptr;
+}
+
+XLA_FFI_Error* FfiUpdateMemset(XLA_FFI_RecordContext* ctx,
+                               const XLA_FFI_Command* command, void* dst,
+                               uint32_t bit_pattern,
+                               uint32_t element_size_in_bytes,
+                               int64_t size_in_bytes) {
+  if (ctx == nullptr || command == nullptr) {
+    return xla::ffi::CreateError(
+        absl::InvalidArgumentError("ctx and command must not be null"));
+  }
+  absl::StatusOr<MemsetParams> params = ValidateAndBuildMemsetParams(
+      dst, bit_pattern, element_size_in_bytes, size_in_bytes);
+  if (!params.ok()) {
+    return xla::ffi::CreateError(params.status());
+  }
+
+  absl::Status status = ctx->command_buffer->UpdateMemset(
+      AsStreamExecutorCommand(command), &params->dst, params->bit_pattern,
+      params->num_elements);
+  if (!status.ok()) {
+    return xla::ffi::CreateError(status);
+  }
+  return nullptr;
+}
+
 }  // namespace
 
 const XLA_FFI_RecordApi* GetXlaFfiRecordApi() {
@@ -415,6 +521,8 @@ const XLA_FFI_RecordApi* GetXlaFfiRecordApi() {
       /*.update_memcpy_d2d =*/FfiUpdateMemcpyD2D,
       /*.request_stream_capture =*/FfiRequestStreamCapture,
       /*.create_empty_command =*/FfiCreateEmptyCommand,
+      /*.create_memset =*/FfiCreateMemset,
+      /*.update_memset =*/FfiUpdateMemset,
   };
   return &ffi_record_api;
 }
