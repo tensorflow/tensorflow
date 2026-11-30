@@ -18,6 +18,7 @@ limitations under the License.
 #include <functional>
 #include <utility>
 
+#include "absl/status/statusor.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/Casting.h"
@@ -32,6 +33,7 @@ limitations under the License.
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/Support/LLVM.h"
 #include "xla/mlir/tools/mlir_bisect/bisect_lib.h"
+#include "xla/mlir/tools/mlir_interpreter/framework/interpreter_value.h"
 #include "xla/mlir/tools/mlir_replay/public/execution_trace_utils.h"
 
 namespace mlir {
@@ -93,9 +95,13 @@ llvm::SmallVector<std::function<OwningOpRef<ModuleOp>()>> ReplaceOpWithConstant(
       OpBuilder b(op_clone);
       for (int64_t i = 0; i < op->getNumResults(); ++i) {
         auto type = op->getResultTypes()[i];
-        auto value = *interpreter::TracedValueToValue(
-            execution->results(static_cast<int>(i)));
-        auto attribute = interpreter::ValueToAttribute(value, type);
+        absl::StatusOr<interpreter::InterpreterValue> value =
+            interpreter::TracedValueToValue(
+                execution->results(static_cast<int>(i)));
+        if (!value.ok()) {
+          return nullptr;
+        }
+        auto attribute = interpreter::ValueToAttribute(*value, type);
         // We don't currently support tuples.
         if (attribute.size() != 1) {
           return nullptr;
@@ -126,9 +132,13 @@ ReplaceOperandWithConstant(BisectState& state, Operation* op) {
       }
       result.push_back([execution, i, op]() -> OwningOpRef<ModuleOp> {
         auto type = op->getOperandTypes()[i];
-        auto value = *interpreter::TracedValueToValue(
-            execution->args(static_cast<int>(i)));
-        auto attribute = interpreter::ValueToAttribute(value, type);
+        absl::StatusOr<interpreter::InterpreterValue> value =
+            interpreter::TracedValueToValue(
+                execution->args(static_cast<int>(i)));
+        if (!value.ok()) {
+          return nullptr;
+        }
+        auto attribute = interpreter::ValueToAttribute(*value, type);
         if (attribute.size() != 1) {
           return nullptr;
         }

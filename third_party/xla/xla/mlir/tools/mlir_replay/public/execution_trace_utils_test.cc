@@ -22,18 +22,30 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include "absl/status/status.h"
+#include "absl/status/status_matchers.h"
 #include "llvm/ADT/STLExtras.h"
+#include "mlir/IR/BuiltinAttributes.h"
+#include "mlir/IR/BuiltinTypes.h"
+#include "mlir/IR/MLIRContext.h"
+#include "mlir/IR/Types.h"
 #include "mlir/Support/LLVM.h"
 #include "xla/literal.h"
 #include "xla/literal_util.h"
 #include "xla/mlir/tools/mlir_interpreter/framework/interpreter_value.h"
 #include "xla/mlir/tools/mlir_interpreter/framework/tensor_or_memref.h"
+#include "xla/mlir/tools/mlir_replay/public/execution_trace.pb.h"
 #include "xla/tsl/platform/statusor.h"
 
 namespace mlir {
 namespace interpreter {
 namespace {
+
+using ::testing::ElementsAre;
+using ::testing::HasSubstr;
+using ::testing::IsEmpty;
 
 class TracedValueRoundTripTest
     : public ::testing::TestWithParam<InterpreterValue> {};
@@ -134,6 +146,46 @@ MakeInputs() {
 
 INSTANTIATE_TEST_SUITE_P(Test, FromLiteralTest,
                          ::testing::ValuesIn(MakeInputs()));
+
+TEST(ExecutionTraceUtilsTest, OpaqueHandle) {
+  InterpreterValue handle{OpaqueHandle{42}};
+  TracedValue traced = ValueToTracedValue(handle);
+  EXPECT_TRUE(traced.has_element_type());
+  EXPECT_EQ(traced.element_type(), TracedValue::UNKNOWN);
+  EXPECT_THAT(TracedValueToValue(traced),
+              absl_testing::StatusIs(absl::StatusCode::kInvalidArgument,
+                                     HasSubstr("unexpected type")));
+  EXPECT_THAT(ValueToAttribute(handle, mlir::Type{}), IsEmpty());
+
+  mlir::MLIRContext ctx;
+  mlir::Type i32_ty = mlir::IntegerType::get(&ctx, 32);
+  EXPECT_THAT(ValueToAttribute(InterpreterValue{int32_t{7}}, i32_ty),
+              ElementsAre(mlir::IntegerAttr::get(i32_ty, 7)));
+
+  auto tuple_ty =
+      mlir::TupleType::get(&ctx, {i32_ty, mlir::NoneType::get(&ctx)});
+  InterpreterValue tuple_val{
+      Tuple{SmallVector<std::shared_ptr<InterpreterValue>>{
+          WrapShared(InterpreterValue{int32_t{7}}), WrapShared(handle)}}};
+  TracedValue traced_tuple = ValueToTracedValue(tuple_val);
+  EXPECT_EQ(traced_tuple.element_type(), TracedValue::TUPLE);
+  ASSERT_EQ(traced_tuple.tuple_elements_size(), 2);
+  EXPECT_TRUE(traced_tuple.tuple_elements(1).has_element_type());
+  EXPECT_EQ(traced_tuple.tuple_elements(1).element_type(),
+            TracedValue::UNKNOWN);
+  EXPECT_THAT(TracedValueToValue(traced_tuple),
+              absl_testing::StatusIs(absl::StatusCode::kInvalidArgument,
+                                     HasSubstr("unexpected type")));
+  mlir::TupleType valid_tuple_ty = mlir::TupleType::get(&ctx, {i32_ty, i32_ty});
+  InterpreterValue valid_tuple{
+      Tuple{SmallVector<std::shared_ptr<InterpreterValue>>{
+          WrapShared(InterpreterValue{int32_t{7}}),
+          WrapShared(InterpreterValue{int32_t{8}})}}};
+  EXPECT_THAT(ValueToAttribute(valid_tuple, valid_tuple_ty),
+              ElementsAre(mlir::IntegerAttr::get(i32_ty, 7),
+                          mlir::IntegerAttr::get(i32_ty, 8)));
+  EXPECT_THAT(ValueToAttribute(tuple_val, tuple_ty), IsEmpty());
+}
 
 }  // namespace
 }  // namespace interpreter

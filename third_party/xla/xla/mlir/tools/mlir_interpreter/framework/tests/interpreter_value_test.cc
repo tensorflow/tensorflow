@@ -24,6 +24,7 @@ limitations under the License.
 #include <gtest/gtest.h>
 #include "llvm/ADT/ArrayRef.h"
 #include "xla/mlir/tools/mlir_interpreter/framework/tensor_or_memref.h"
+#include "tsl/platform/platform.h"
 
 namespace mlir {
 namespace interpreter {
@@ -232,6 +233,46 @@ TEST(CastTest, CastToUnsigned) {
   InterpreterValue value{int8_t{-1}};
   ASSERT_EQ(InterpreterValueCast<uint8_t>(value), 255);
   ASSERT_EQ(InterpreterValueCast<uint16_t>(value), 65535);
+}
+
+TEST(InterpreterValueTest, OpaqueHandle) {
+  InterpreterValue h1{OpaqueHandle{1}};
+  InterpreterValue h1_copy{OpaqueHandle{1}};
+  InterpreterValue h2{OpaqueHandle{2}};
+
+  EXPECT_FALSE(h1.IsTensor());
+  EXPECT_TRUE(h1.IsOpaqueHandle());
+  EXPECT_FALSE(InterpreterValue{uint64_t{1}}.IsOpaqueHandle());
+  EXPECT_FALSE(
+      InterpreterValue{TensorOrMemref<uint64_t>::Empty({})}.IsOpaqueHandle());
+  EXPECT_FALSE(InterpreterValue{Tuple{}}.IsOpaqueHandle());
+
+  EXPECT_EQ(h1, h1_copy);
+  EXPECT_NE(h1, h2);
+  EXPECT_NE(h1, InterpreterValue{uint64_t{1}});
+  EXPECT_EQ(h1.ToString(), "OpaqueHandle<1>");
+  EXPECT_EQ(InterpreterValueDynCast<OpaqueHandle>(h1), OpaqueHandle{1});
+  EXPECT_EQ(
+      InterpreterValueDynCast<OpaqueHandle>(InterpreterValue{uint64_t{1}}),
+      std::nullopt);
+  EXPECT_EQ(InterpreterValueDynCast<int64_t>(h1), std::nullopt);
+  EXPECT_EQ(InterpreterValueDynCast<uint64_t>(h1), std::nullopt);
+}
+
+TEST(InterpreterValueDeathTest, OpaqueHandleUnsupportedOps) {
+  if constexpr (tsl::kIsDebugBuild) {
+    InterpreterValue h{OpaqueHandle{1}};
+    EXPECT_DEATH((void)h.ExtractElement({}), "opaque handles is unsupported");
+    EXPECT_DEATH(h.InsertElement({}, InterpreterValue{OpaqueHandle{2}}),
+                 "opaque handles is unsupported");
+    EXPECT_DEATH(
+        h.Fill([](llvm::ArrayRef<int64_t>) { return InterpreterValue{1}; }),
+        "opaque handles is unsupported");
+    EXPECT_DEATH((void)h.Clone(), "opaque handles is unsupported");
+    EXPECT_DEATH((void)h.TypedAlike({1}), "opaque handles is unsupported");
+  } else {
+    GTEST_SKIP() << "llvm_unreachable only aborts in debug builds.";
+  }
 }
 
 }  // namespace

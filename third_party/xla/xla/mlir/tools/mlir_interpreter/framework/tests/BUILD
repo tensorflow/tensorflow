@@ -37,5 +37,6 @@ xla_cc_test(
         "//xla/mlir/tools/mlir_interpreter/framework",
         "@com_google_googletest//:gtest_main",
         "@llvm-project//llvm:Support",
+        "@tsl//tsl/platform",
     ],
 )

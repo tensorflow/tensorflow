@@ -13,6 +13,7 @@
 # limitations under the License.
 # ==============================================================================
 
+load("//xla:xla.default.bzl", "xla_cc_test")
 load("//xla/tsl/platform:rules_cc.bzl", "cc_library")
 
 # copybara:uncomment package(default_applicable_licenses = ["//tensorflow:license"])
@@ -27,7 +28,9 @@ cc_library(
     visibility = ["//visibility:public"],
     deps = [
         "//xla/mlir/tools/mlir_bisect:bisect_lib",
+        "//xla/mlir/tools/mlir_interpreter/framework",
         "//xla/mlir/tools/mlir_replay/public:execution_trace_utils",
+        "@com_google_absl//absl/status:statusor",
         "@llvm-project//llvm:Support",
         "@llvm-project//mlir:ArithDialect",
         "@llvm-project//mlir:FuncDialect",
@@ -37,4 +40,22 @@ cc_library(
         "@llvm-project//mlir:Support",
     ],
     alwayslink = 1,
+)
+
+xla_cc_test(
+    name = "general_test",
+    srcs = ["general_test.cc"],
+    deps = [
+        ":rewrites",
+        "//xla/mlir/tools/mlir_bisect:bisect_lib",
+        "//xla/mlir/tools/mlir_interpreter/framework",
+        "//xla/mlir/tools/mlir_replay/public:execution_trace_proto_cc",
+        "//xla/mlir/tools/mlir_replay/public:execution_trace_utils",
+        "@com_google_googletest//:gtest_main",
+        "@llvm-project//mlir:ArithDialect",
+        "@llvm-project//mlir:FuncDialect",
+        "@llvm-project//mlir:IR",
+        "@llvm-project//mlir:Parser",
+        "@llvm-project//mlir:Support",
+    ],
 )

@@ -45,7 +45,6 @@ limitations under the License.
 #include "xla/mlir/tools/mlir_interpreter/framework/tensor_or_memref.h"
 #include "xla/mlir/tools/mlir_replay/public/execution_trace.pb.h"
 #include "xla/primitive_util.h"
-#include "xla/tsl/platform/statusor.h"
 #include "xla/xla_data.pb.h"
 
 namespace mlir {
@@ -75,6 +74,10 @@ struct TraceInterpreterValueVisitor {
   void Add(uint16_t v) { out.add_uints(v); }
   void Add(uint8_t v) { out.add_uints(v); }
   void Add(bool v) { out.add_ints(static_cast<int64_t>(v)); }
+
+  void operator()(const OpaqueHandle&) {
+    out.set_element_type(TracedValue::UNKNOWN);
+  }
 
   template <typename T>
   void operator()(T v) {
@@ -183,6 +186,9 @@ llvm::SmallVector<mlir::Attribute> ValueToAttribute(
     llvm::SmallVector<mlir::Attribute> attrs;
     for (const auto& [v, ty] : llvm::zip(t.values, types)) {
       auto attr = ValueToAttribute(*v, ty);
+      if (attr.empty()) {
+        return {};
+      }
       assert(attr.size() == 1 && "nested tuples not supported");
       attrs.push_back(attr.front());
     }
@@ -190,6 +196,9 @@ llvm::SmallVector<mlir::Attribute> ValueToAttribute(
   }
 
   if (!value.IsTensor()) {
+    if (value.IsOpaqueHandle()) {
+      return {};
+    }
     return {cast<DenseElementsAttr>(
                 ValueToAttribute(value.AsUnitTensor(),
                                  mlir::RankedTensorType::get({}, type))
@@ -424,7 +433,9 @@ llvm::SmallVector<const InstructionTrace*> FindOpExecutionsInTrace(
     }
 
     int64_t index = 0;
-    while ((op = op->getPrevNode()) != nullptr) ++index;
+    while ((op = op->getPrevNode()) != nullptr) {
+      ++index;
+    }
     op_indices.push_back(index);
   };
   get_op_path(op);

@@ -60,10 +60,13 @@ absl::StatusOr<InterpreterValue> LiteralToValue(
 // Deserializes the given literal.
 absl::StatusOr<InterpreterValue> LiteralToValue(const xla::Literal& literal);
 
-// Serializes the given interpreter value.
+// Serializes the given interpreter value. `OpaqueHandle` values do not
+// round-trip: they serialize as `TracedValue::UNKNOWN`, for which
+// `TracedValueToValue` returns `InvalidArgumentError`.
 TracedValue ValueToTracedValue(const InterpreterValue& value);
 
-// Deserializes the given traced value.
+// Deserializes the given traced value. Returns `InvalidArgumentError` for
+// `TracedValue::UNKNOWN` (including serialized `OpaqueHandle` values).
 absl::StatusOr<InterpreterValue> TracedValueToValue(
     const TracedValue& traced_value);
 
