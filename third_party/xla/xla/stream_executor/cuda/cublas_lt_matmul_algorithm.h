@@ -17,7 +17,6 @@ limitations under the License.
 #define XLA_STREAM_EXECUTOR_CUDA_CUBLAS_LT_MATMUL_ALGORITHM_H_
 
 #include <cstdint>
-#include <tuple>
 
 #include "absl/status/statusor.h"
 #include "xla/stream_executor/cuda/cublas_lt_matmul_algorithm.pb.h"
@@ -39,18 +38,8 @@ struct CublasLtMatmulAlgorithm {
   uint16_t cluster_shape_id = 0;
   uint64_t numerical_impl_flags = 0;
 
-  bool operator==(const CublasLtMatmulAlgorithm& other) const {
-    return std::tie(algo_id, tile_id, split_k, reduction_scheme, cta_swizzling,
-                    custom_option, stages_id, inner_shape_id, cluster_shape_id,
-                    numerical_impl_flags) ==
-           std::tie(other.algo_id, other.tile_id, other.split_k,
-                    other.reduction_scheme, other.cta_swizzling,
-                    other.custom_option, other.stages_id, other.inner_shape_id,
-                    other.cluster_shape_id, other.numerical_impl_flags);
-  }
-  bool operator!=(const CublasLtMatmulAlgorithm& other) const {
-    return !(*this == other);
-  }
+  friend bool operator==(const CublasLtMatmulAlgorithm&,
+                         const CublasLtMatmulAlgorithm&) = default;
 
   static absl::StatusOr<CublasLtMatmulAlgorithm> FromProto(
       const CublasLtMatmulAlgorithmProto& proto);

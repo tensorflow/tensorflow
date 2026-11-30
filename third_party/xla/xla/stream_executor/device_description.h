@@ -54,13 +54,7 @@ class ExecutionUnitDescription {
     // need to multiply this number by 2 in their calculations.
     int32_t ops_per_clock = 0;
 
-    bool operator==(const RateInfo& rhs) const {
-      return units_per_core == rhs.units_per_core &&
-             clock_rate_ghz == rhs.clock_rate_ghz &&
-             ops_per_clock == rhs.ops_per_clock;
-    }
-
-    bool operator!=(const RateInfo& rhs) const { return !(*this == rhs); }
+    friend bool operator==(const RateInfo&, const RateInfo&) = default;
   };
 
   // Sets or overwrites the `RateInfo` for a specific `dtype`.
@@ -83,13 +77,8 @@ class ExecutionUnitDescription {
   static absl::StatusOr<ExecutionUnitDescription> FromProto(
       const ExecutionUnitDescriptionProto& proto);
 
-  bool operator==(const ExecutionUnitDescription& other) const {
-    return rate_infos_ == other.rate_infos_;
-  }
-
-  bool operator!=(const ExecutionUnitDescription& other) const {
-    return !(*this == other);
-  }
+  friend bool operator==(const ExecutionUnitDescription&,
+                         const ExecutionUnitDescription&) = default;
 
  private:
   absl::flat_hash_map<xla::PrimitiveType, RateInfo> rate_infos_;
@@ -163,15 +152,8 @@ class GpuComputeCapability {
   static absl::StatusOr<GpuComputeCapability> FromProto(
       const GpuComputeCapabilityProto& proto);
 
-  friend bool operator==(const GpuComputeCapability& lhs,
-                         const GpuComputeCapability& rhs) {
-    return lhs.compute_capability_ == rhs.compute_capability_;
-  }
-
-  friend bool operator!=(const GpuComputeCapability& lhs,
-                         const GpuComputeCapability& rhs) {
-    return !(lhs == rhs);
-  }
+  friend bool operator==(const GpuComputeCapability&,
+                         const GpuComputeCapability&) = default;
 
  private:
   std::variant<CudaComputeCapability, RocmComputeCapability,
@@ -193,13 +175,8 @@ struct DeviceInterconnectInfo {
            cluster_uuid != "00000000-0000-0000-0000-000000000000";
   }
 
-  bool operator==(const DeviceInterconnectInfo& other) const {
-    return active_links == other.active_links &&
-           cluster_uuid == other.cluster_uuid && clique_id == other.clique_id;
-  }
-  bool operator!=(const DeviceInterconnectInfo& other) const {
-    return !(*this == other);
-  }
+  friend bool operator==(const DeviceInterconnectInfo&,
+                         const DeviceInterconnectInfo&) = default;
 
   DeviceInterconnectInfoProto ToProto() const {
     DeviceInterconnectInfoProto proto;
@@ -489,9 +466,6 @@ class DeviceDescription {
       const GpuDeviceInfoProto& proto);
 
   bool operator==(const DeviceDescription& other) const;
-  bool operator!=(const DeviceDescription& other) const {
-    return !(*this == other);
-  }
 
   // For string values that are not available via the underlying platform, this
   // value will be provided.

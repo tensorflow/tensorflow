@@ -135,13 +135,8 @@ class OneAPIComputeCapability {
 
   // For known architectures the generation is implied by the architecture, so
   // it only distinguishes devices whose architecture is unknown.
-  bool operator==(const OneAPIComputeCapability& other) const {
-    return arch_ == other.arch_ && generation_ == other.generation_;
-  }
-
-  bool operator!=(const OneAPIComputeCapability& other) const {
-    return !this->operator==(other);
-  }
+  friend constexpr bool operator==(const OneAPIComputeCapability&,
+                                   const OneAPIComputeCapability&) = default;
 
  private:
   // Name and generation of one Xe architecture (e.g. XeLP, XeHPC).

@@ -45,12 +45,7 @@ struct BdfComponents {
 struct SmiDeviceHandle {
   uintptr_t value = 0;
 
-  friend bool operator==(SmiDeviceHandle lhs, SmiDeviceHandle rhs) {
-    return lhs.value == rhs.value;
-  }
-  friend bool operator!=(SmiDeviceHandle lhs, SmiDeviceHandle rhs) {
-    return !(lhs == rhs);
-  }
+  friend bool operator==(SmiDeviceHandle, SmiDeviceHandle) = default;
 };
 
 // Current PCIe link state of a device.

@@ -46,12 +46,7 @@ class ModuleHandle {
   friend H AbslHashValue(H h, const ModuleHandle& handle) {
     return H::combine(std::move(h), handle.id_);
   }
-  friend bool operator==(const ModuleHandle& lhs, const ModuleHandle& rhs) {
-    return lhs.id_ == rhs.id_;
-  }
-  friend bool operator!=(const ModuleHandle& lhs, const ModuleHandle& rhs) {
-    return lhs.id_ != rhs.id_;
-  }
+  friend bool operator==(const ModuleHandle&, const ModuleHandle&) = default;
   template <typename Sink>
   friend void AbslStringify(Sink& sink, const ModuleHandle& handle) {
     sink.Append(absl::StrFormat("ModuleHandle(id=%p)", handle.id_));

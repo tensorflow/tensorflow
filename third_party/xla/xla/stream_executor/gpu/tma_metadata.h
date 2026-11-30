@@ -174,20 +174,7 @@ class TmaDescriptor {
   // out-of-bound elements.
   TmaFloatOobFill float_oob_fill_;
 
-  friend bool operator==(const TmaDescriptor& lhs, const TmaDescriptor& rhs) {
-    return lhs.element_size_ == rhs.element_size_ &&
-           lhs.global_dims_ == rhs.global_dims_ &&
-           lhs.global_strides_ == rhs.global_strides_ &&
-           lhs.box_dims_ == rhs.box_dims_ &&
-           lhs.element_strides_ == rhs.element_strides_ &&
-           lhs.interleave_ == rhs.interleave_ && lhs.swizzle_ == rhs.swizzle_ &&
-           lhs.l2_promotion_ == rhs.l2_promotion_ &&
-           lhs.float_oob_fill_ == rhs.float_oob_fill_;
-  }
-
-  friend bool operator!=(const TmaDescriptor& lhs, const TmaDescriptor& rhs) {
-    return !(lhs == rhs);
-  }
+  friend bool operator==(const TmaDescriptor&, const TmaDescriptor&) = default;
 };
 
 struct TmaMetadata {
@@ -198,13 +185,7 @@ struct TmaMetadata {
   TmaMetadataProto ToProto() const;
   static absl::StatusOr<TmaMetadata> FromProto(const TmaMetadataProto& proto);
 
-  friend bool operator==(const TmaMetadata& lhs, const TmaMetadata& rhs) {
-    return lhs.arg_index_to_tma_info == rhs.arg_index_to_tma_info;
-  }
-
-  friend bool operator!=(const TmaMetadata& lhs, const TmaMetadata& rhs) {
-    return !(lhs == rhs);
-  }
+  friend bool operator==(const TmaMetadata&, const TmaMetadata&) = default;
 };
 
 // Returns true if the device supports TMA.

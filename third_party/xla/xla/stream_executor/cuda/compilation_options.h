@@ -52,21 +52,8 @@ struct CompilationOptions {
   // Additional flags to pass to ptxas.
   std::vector<std::string> additional_ptxas_flags;
 
-  friend bool operator==(const CompilationOptions& lhs,
-                         const CompilationOptions& rhs) {
-    return lhs.disable_optimizations == rhs.disable_optimizations &&
-           lhs.cancel_if_reg_spill == rhs.cancel_if_reg_spill &&
-           lhs.generate_line_info == rhs.generate_line_info &&
-           lhs.generate_debug_info == rhs.generate_debug_info &&
-           lhs.dump_compilation_log == rhs.dump_compilation_log &&
-           lhs.additional_ptxas_flags == rhs.additional_ptxas_flags &&
-           lhs.compileiq_db == rhs.compileiq_db;
-  }
-
-  friend bool operator!=(const CompilationOptions& lhs,
-                         const CompilationOptions& rhs) {
-    return !(lhs == rhs);
-  }
+  friend bool operator==(const CompilationOptions&,
+                         const CompilationOptions&) = default;
 
   template <typename H>
   friend H AbslHashValue(H h, const CompilationOptions& options) {

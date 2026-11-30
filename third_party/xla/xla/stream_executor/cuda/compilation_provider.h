@@ -78,13 +78,7 @@ struct Assembly {
 struct Ptx {
   std::string ptx;
 
-  friend bool operator==(const Ptx& lhs, const Ptx& rhs) {
-    return lhs.ptx == rhs.ptx;
-  }
-
-  friend bool operator!=(const Ptx& lhs, const Ptx& rhs) {
-    return lhs.ptx != rhs.ptx;
-  }
+  friend bool operator==(const Ptx&, const Ptx&) = default;
 };
 
 // Provides PTX compilation and linking facilities

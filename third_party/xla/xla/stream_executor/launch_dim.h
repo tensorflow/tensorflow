@@ -28,13 +28,7 @@ namespace stream_executor {
 struct Dim3D {
   uint64_t x, y, z;
 
-  constexpr bool operator==(const Dim3D& other) const {
-    return x == other.x && y == other.y && z == other.z;
-  }
-
-  constexpr bool operator!=(const Dim3D& other) const {
-    return !(*this == other);
-  }
+  friend constexpr bool operator==(const Dim3D&, const Dim3D&) = default;
 
   Dim3DProto ToProto() const;
   static absl::StatusOr<Dim3D> FromProto(const Dim3DProto& proto);

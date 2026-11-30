@@ -232,16 +232,8 @@ struct CudaComputeCapability {
   // not guaranteed to follow any standard and should only be used for logging.
   std::string ToString() const;
 
-  friend bool operator==(const CudaComputeCapability& lhs,
-                         const CudaComputeCapability& rhs) {
-    return std::tie(lhs.major, lhs.minor, lhs.feature_extension) ==
-           std::tie(rhs.major, rhs.minor, rhs.feature_extension);
-  }
-
-  friend bool operator!=(const CudaComputeCapability& lhs,
-                         const CudaComputeCapability& rhs) {
-    return !(lhs == rhs);
-  }
+  friend constexpr bool operator==(const CudaComputeCapability&,
+                                   const CudaComputeCapability&) = default;
 
   CudaComputeCapabilityProto ToProto() const;
 

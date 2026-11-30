@@ -17,9 +17,9 @@ limitations under the License.
 #define XLA_STREAM_EXECUTOR_SEMANTIC_VERSION_H_
 
 #include <array>
+#include <compare>
 #include <iosfwd>
 #include <string>
-#include <tuple>
 
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
@@ -54,32 +54,8 @@ class SemanticVersion {
   bool IsValid() const { return major_ != 0 || minor_ != 0 || patch_ != 0; }
   std::string ToString() const;
 
-  friend bool operator==(const SemanticVersion& lhs,
-                         const SemanticVersion& rhs) {
-    return std::tie(lhs.major_, lhs.minor_, lhs.patch_) ==
-           std::tie(rhs.major_, rhs.minor_, rhs.patch_);
-  }
-  friend bool operator<(const SemanticVersion& lhs,
-                        const SemanticVersion& rhs) {
-    return std::tie(lhs.major_, lhs.minor_, lhs.patch_) <
-           std::tie(rhs.major_, rhs.minor_, rhs.patch_);
-  }
-  friend bool operator!=(const SemanticVersion& lhs,
-                         const SemanticVersion& rhs) {
-    return !(lhs == rhs);
-  }
-  friend bool operator>(const SemanticVersion& lhs,
-                        const SemanticVersion& rhs) {
-    return rhs < lhs;
-  }
-  friend bool operator>=(const SemanticVersion& lhs,
-                         const SemanticVersion& rhs) {
-    return !(lhs < rhs);
-  }
-  friend bool operator<=(const SemanticVersion& lhs,
-                         const SemanticVersion& rhs) {
-    return !(lhs > rhs);
-  }
+  constexpr std::strong_ordering operator<=>(const SemanticVersion&) const =
+      default;
 
   template <typename Sink>
   friend void AbslStringify(Sink& sink, const SemanticVersion& version) {

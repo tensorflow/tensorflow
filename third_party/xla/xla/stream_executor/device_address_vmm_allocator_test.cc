@@ -1009,12 +1009,7 @@ TEST_F(DeviceAddressVmmAllocatorTest,
     size_t num_bytes;
     int active_mapping_count;
 
-    bool operator==(const FreeEvent& other) const {
-      return visitor_id == other.visitor_id && ptr == other.ptr &&
-             device_ordinal == other.device_ordinal &&
-             num_bytes == other.num_bytes &&
-             active_mapping_count == other.active_mapping_count;
-    }
+    bool operator==(const FreeEvent&) const = default;
   };
 
   std::vector<FreeEvent> events;

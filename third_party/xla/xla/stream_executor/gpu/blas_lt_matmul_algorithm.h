@@ -18,7 +18,6 @@ limitations under the License.
 
 #include <cstdint>
 #include <optional>
-#include <tuple>
 #include <variant>
 
 #include "absl/status/statusor.h"
@@ -36,13 +35,8 @@ struct BlasLtMatmulAlgorithm {
   int64_t library_version = 0;
   Algorithm algorithm;
 
-  bool operator==(const BlasLtMatmulAlgorithm& other) const {
-    return std::tie(library_version, algorithm) ==
-           std::tie(other.library_version, other.algorithm);
-  }
-  bool operator!=(const BlasLtMatmulAlgorithm& other) const {
-    return !(*this == other);
-  }
+  friend bool operator==(const BlasLtMatmulAlgorithm&,
+                         const BlasLtMatmulAlgorithm&) = default;
 
   // Returns std::nullopt if `proto` holds no algorithm this build knows: none
   // is set, or it is a kind added by a newer XLA. Callers then use the

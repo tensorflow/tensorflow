@@ -185,12 +185,8 @@ class AlgorithmConfig {
   explicit AlgorithmConfig(AlgorithmType algorithm) : algorithm_(algorithm) {}
   AlgorithmType algorithm() const { return algorithm_; }
   void set_algorithm(AlgorithmType val) { algorithm_ = val; }
-  bool operator==(const AlgorithmConfig &other) const {
-    return this->algorithm_ == other.algorithm_;
-  }
-  bool operator!=(const AlgorithmConfig &other) const {
-    return !(*this == other);
-  }
+  friend bool operator==(const AlgorithmConfig&,
+                         const AlgorithmConfig&) = default;
   std::string ToString() const;
 
  private:

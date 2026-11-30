@@ -190,7 +190,6 @@ class ScopedDeviceAddress {
 
   bool is_null() const { return wrapped_.is_null(); }
   bool operator==(std::nullptr_t other) const { return is_null(); }
-  bool operator!=(std::nullptr_t other) const { return !is_null(); }
 
   // Analogous to std::unique_ptr::release, releases ownership of the held
   // device address and transfers it to the caller.

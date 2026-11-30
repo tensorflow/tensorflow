@@ -66,13 +66,8 @@ class RocmComputeCapability {
     return RocmComputeCapability{proto.gcn_arch_name()};
   }
 
-  bool operator==(const RocmComputeCapability& other) const {
-    return gcn_arch_name_ == other.gcn_arch_name_;
-  }
-
-  bool operator!=(const RocmComputeCapability& other) const {
-    return !this->operator==(other);
-  }
+  friend bool operator==(const RocmComputeCapability&,
+                         const RocmComputeCapability&) = default;
 
   std::string gfx_version() const {
     //  std::strchr() is faster for the case than std::string::find()

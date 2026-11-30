@@ -141,9 +141,7 @@ class CudaGraphAnnotationRegistry {
     uint32_t graph_id = 0;
     KeySpace space = KeySpace::kTemplateGraph;
 
-    friend bool operator==(const GraphRef& a, const GraphRef& b) {
-      return a.graph_id == b.graph_id && a.space == b.space;
-    }
+    friend bool operator==(const GraphRef&, const GraphRef&) = default;
   };
 
   // Starts tracking `graph_id` in `space` with `num_owners = 1` unless it has

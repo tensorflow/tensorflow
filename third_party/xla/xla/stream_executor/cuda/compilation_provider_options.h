@@ -66,11 +66,6 @@ class CompilationProviderOptions {
            lhs.cuda_data_dir_ == rhs.cuda_data_dir_;
   }
 
-  friend bool operator!=(const CompilationProviderOptions& lhs,
-                         const CompilationProviderOptions& rhs) {
-    return !(lhs == rhs);
-  }
-
   std::string ToString() const;
 
   template <typename Sink>

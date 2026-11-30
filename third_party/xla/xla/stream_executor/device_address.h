@@ -60,7 +60,6 @@ class DeviceAddressBase {
   explicit operator bool() const { return !is_null(); }
 
   bool operator==(std::nullptr_t other) const { return is_null(); }
-  bool operator!=(std::nullptr_t other) const { return !is_null(); }
 
   bool operator==(const DeviceAddressBase& other) const {
     return opaque_ == other.opaque_ && size_ == other.size_;
