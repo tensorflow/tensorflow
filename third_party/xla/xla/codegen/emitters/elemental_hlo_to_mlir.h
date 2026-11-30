@@ -38,7 +38,6 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/utils/hlo_traversal.h"
-#include "xla/stream_executor/device_description.h"
 #include "xla/xla.pb.h"
 
 namespace xla {
@@ -117,7 +116,7 @@ mlir::ValueRange EmitLoopNest(
         create_body,
     bool vectorize = false);
 
-// Same as EmitLoopNest, but uses xla_gpu.loop.
+// Same as EmitLoopNest, but uses xla.loop.
 mlir::ValueRange EmitXlaLoopOp(
     mlir::ImplicitLocOpBuilder& b, mlir::ValueRange dim_values,
     mlir::ValueRange iter_args_inits, const IndexingMap& indexing_map,
