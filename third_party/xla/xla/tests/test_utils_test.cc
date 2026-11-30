@@ -1423,5 +1423,44 @@ ENTRY entry {
   EXPECT_EQ(cached_engine, uncached_engine);
 }
 
+TEST_F(TestUtilsTest,
+       FakeArgumentsGeneratorMatchesMakeFakeArgumentsAcrossCalls) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(R"hlo(
+HloModule DataflowModule
+
+ENTRY entry {
+  data = f32[200,100] parameter(0)
+  idx = s32[10] parameter(1)
+  ROOT gather = f32[10,100] gather(data, idx),
+      offset_dims={1}, collapsed_slice_dims={0}, start_index_map={0},
+      index_vector_dim=1, slice_sizes={1,100}
+}
+)hlo"));
+
+  std::minstd_rand0 default_engine(55);
+  FakeArgumentsOptions default_options;
+  default_options.engine = &default_engine;
+  ASSERT_OK_AND_ASSIGN(std::vector<Literal> default_first,
+                       MakeFakeArguments(module.get(), default_options));
+  ASSERT_OK_AND_ASSIGN(std::vector<Literal> default_second,
+                       MakeFakeArguments(module.get(), default_options));
+
+  ASSERT_OK_AND_ASSIGN(FakeArgumentsGenerator generator,
+                       FakeArgumentsGenerator::Create(*module));
+  FakeArgumentsGenerator moved_generator = std::move(generator);
+  std::minstd_rand0 generator_engine(55);
+  FakeArgumentsOptions generator_options;
+  generator_options.engine = &generator_engine;
+  ASSERT_OK_AND_ASSIGN(std::vector<Literal> reused_first,
+                       moved_generator.MakeArguments(generator_options));
+  ASSERT_OK_AND_ASSIGN(std::vector<Literal> reused_second,
+                       moved_generator.MakeArguments(generator_options));
+
+  EXPECT_EQ(reused_first, default_first);
+  EXPECT_EQ(reused_second, default_second);
+  EXPECT_EQ(generator_engine, default_engine);
+}
+
 }  // namespace
 }  // namespace xla
