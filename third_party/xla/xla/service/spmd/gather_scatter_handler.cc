@@ -2240,6 +2240,26 @@ std::vector<decltype(PartitionScatter)*> ScatterPartitionMethodsOrderedByCost(
   return ordered_partition_methods;
 }
 
+// Clears `indices_are_sorted` when uneven padding on unsigned scatter indices
+// injects maximal unsigned sentinels ahead of valid local indices.
+bool IndicesStaySorted(const HloScatterInstruction* s, const Shape& sh) {
+  const Shape& orig = s->scatter_indices()->shape();
+  for (int64_t i = 0; i < orig.dimensions().size(); ++i) {
+    if (sh.dimensions(i) > 0 && orig.dimensions(i) % sh.dimensions(i) != 0) {
+      const HloInstruction* op = s->scatter_operands()[0];
+      const auto& d = s->scatter_dimension_numbers();
+      return s->indices_are_sorted() &&
+             (ShapeUtil::ElementIsSigned(orig) ||
+              (sh.element_type() == S64 &&
+               IndicesNeedWidenToS64(
+                   orig.element_type(), op->shape(),
+                   op->sharding_or_default(HloSharding::Replicate()),
+                   d.scatter_dims_to_operand_dims())));
+    }
+  }
+  return s->indices_are_sorted();
+}
+
 absl::StatusOr<HloInstruction*> PartitionScatter(
     const HloScatterInstruction* scatter, std::vector<PartitionedHlo> operands,
     PartitionedHlo indices, std::vector<PartitionedHlo> updates,
@@ -2271,7 +2291,8 @@ absl::StatusOr<HloInstruction*> PartitionScatter(
           indices.Replicate().hlo(), update_hlos,
           operands[0].state().module->AddEmbeddedComputation(
               scatter->to_apply()->Clone()),
-          scatter->scatter_dimension_numbers(), scatter->indices_are_sorted(),
+          scatter->scatter_dimension_numbers(),
+          IndicesStaySorted(scatter, indices.base_shape()),
           scatter->unique_indices()));
   new_scatter->set_frontend_attributes(scatter->frontend_attributes());
   new_scatter->set_sharding(
@@ -2401,7 +2422,7 @@ absl::Status SpmdPartitioningVisitor::HandleScatterWithoutConflicts(
       update_hlos,
       operands[0].state().module->AddEmbeddedComputation(
           scatter->to_apply()->Clone()),
-      scatter->scatter_dimension_numbers(), scatter->indices_are_sorted(),
+      dnums, IndicesStaySorted(scatter, indices.hlo()->shape()),
       scatter->unique_indices()));
   pscatter->set_frontend_attributes(scatter->frontend_attributes());
   pscatter->set_sharding(HloSharding::Single(

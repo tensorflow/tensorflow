@@ -19845,6 +19845,111 @@ ENTRY entry {
 }
 
 TEST_P(SpmdPartitioningTest,
+       ScatterUnevenUnsignedIndicesClearsIndicesAreSorted) {
+  static constexpr std::tuple<absl::string_view, absl::string_view, bool,
+                              PrimitiveType>
+      kCases[] = {
+          {"u32_uneven", R"hlo(HloModule sorted_scatter_u32_uneven
+add { %a = f32[] parameter(0)  %b = f32[] parameter(1)  ROOT %s = f32[] add(%a, %b) }  ENTRY e { %op = f32[12,2] parameter(0), sharding={replicated}  %idx = u32[2,3,1] parameter(1), sharding={devices=[1,2,1]<=[2]}  %upd = f32[2,3,2] parameter(2), sharding={devices=[1,2,1]<=[2]}  ROOT %r = f32[12,2] scatter(%op, %idx, %upd), update_window_dims={2}, inserted_window_dims={0}, scatter_dims_to_operand_dims={0}, index_vector_dim=2, indices_are_sorted=true, to_apply=add, sharding={replicated} })hlo",
+           false, U32},
+          {"u16_uneven", R"hlo(HloModule sorted_scatter_u16_uneven
+add { %a = bf16[] parameter(0)  %b = bf16[] parameter(1)  ROOT %s = bf16[] add(%a, %b) }  ENTRY e { %op = bf16[12,2] parameter(0), sharding={replicated}  %idx = u16[2,3,1] parameter(1), sharding={devices=[1,2,1]<=[2]}  %upd = bf16[2,3,2] parameter(2), sharding={devices=[1,2,1]<=[2]}  ROOT %r = bf16[12,2] scatter(%op, %idx, %upd), update_window_dims={2}, inserted_window_dims={0}, scatter_dims_to_operand_dims={0}, index_vector_dim=2, indices_are_sorted=true, to_apply=add, sharding={replicated} })hlo",
+           false, U16},
+          {"u8_uneven", R"hlo(HloModule sorted_scatter_u8_uneven
+add { %a = s32[] parameter(0)  %b = s32[] parameter(1)  ROOT %s = s32[] add(%a, %b) }  ENTRY e { %op = s32[12,2] parameter(0), sharding={replicated}  %idx = u8[2,3,1] parameter(1), sharding={devices=[1,2,1]<=[2]}  %upd = s32[2,3,2] parameter(2), sharding={devices=[1,2,1]<=[2]}  ROOT %r = s32[12,2] scatter(%op, %idx, %upd), update_window_dims={2}, inserted_window_dims={0}, scatter_dims_to_operand_dims={0}, index_vector_dim=2, indices_are_sorted=true, to_apply=add, sharding={replicated} })hlo",
+           false, U8},
+          {"u32_even", R"hlo(HloModule sorted_scatter_u32_even
+add { %a = f32[] parameter(0)  %b = f32[] parameter(1)  ROOT %s = f32[] add(%a, %b) }  ENTRY e { %op = f32[12,2] parameter(0), sharding={replicated}  %idx = u32[2,4,1] parameter(1), sharding={devices=[1,2,1]<=[2]}  %upd = f32[2,4,2] parameter(2), sharding={devices=[1,2,1]<=[2]}  ROOT %r = f32[12,2] scatter(%op, %idx, %upd), update_window_dims={2}, inserted_window_dims={0}, scatter_dims_to_operand_dims={0}, index_vector_dim=2, indices_are_sorted=true, to_apply=add, sharding={replicated} })hlo",
+           true, U32},
+          {"s32_uneven", R"hlo(HloModule sorted_scatter_s32_uneven
+add { %a = f32[] parameter(0)  %b = f32[] parameter(1)  ROOT %s = f32[] add(%a, %b) }  ENTRY e { %op = f32[12,2] parameter(0), sharding={replicated}  %idx = s32[2,3,1] parameter(1), sharding={devices=[1,2,1]<=[2]}  %upd = f32[2,3,2] parameter(2), sharding={devices=[1,2,1]<=[2]}  ROOT %r = f32[12,2] scatter(%op, %idx, %upd), update_window_dims={2}, inserted_window_dims={0}, scatter_dims_to_operand_dims={0}, index_vector_dim=2, indices_are_sorted=true, to_apply=add, sharding={replicated} })hlo",
+           true, S32},
+          {"u8_widened_s64", R"hlo(HloModule sorted_scatter_u8_widened_s64
+add { %a = f32[] parameter(0)  %b = f32[] parameter(1)  ROOT %s = f32[] add(%a, %b) }  ENTRY e { %op = f32[300,2] parameter(0), sharding={replicated}  %idx = u8[2,3,1] parameter(1), sharding={devices=[1,2,1]<=[2]}  %upd = f32[2,3,2] parameter(2), sharding={devices=[1,2,1]<=[2]}  ROOT %r = f32[300,2] scatter(%op, %idx, %upd), update_window_dims={2}, inserted_window_dims={0}, scatter_dims_to_operand_dims={0}, index_vector_dim=2, indices_are_sorted=true, to_apply=add, sharding={replicated} })hlo",
+           true, S64},
+      };
+  for (const auto& [name, hlo, expected_sorted, expected_type] : kCases) {
+    for (bool resolve_conflicts : {false, true}) {
+      SCOPED_TRACE(absl::StrCat(name, "_", resolve_conflicts));
+      SpmdPartitionerOptions options;
+      options.need_resolve_conflicts = resolve_conflicts;
+      ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                           PartitionComputation(hlo, 2, options));
+      HloInstruction* sc = FindInstruction(module.get(), HloOpcode::kScatter);
+      ASSERT_NE(sc, nullptr);
+      const auto* scatter = Cast<HloScatterInstruction>(sc);
+      EXPECT_EQ(scatter->indices_are_sorted(), expected_sorted);
+      EXPECT_EQ(scatter->scatter_indices()->shape().element_type(),
+                expected_type);
+    }
+  }
+
+  constexpr absl::string_view kPropHlo = R"hlo(HloModule sorted_scatter_prop_u32
+add { %a = f32[] parameter(0)  %b = f32[] parameter(1)  ROOT %s = f32[] add(%a, %b) }  ENTRY e { %op = f32[8,2] parameter(0), sharding={replicated}  %idx = u32[2,3,1] constant({{{0}, {1}, {2}}, {{4}, {5}, {6}}}), sharding={replicated}  %upd = f32[2,3,2] parameter(1), sharding={devices=[1,2,1]<=[2]}  ROOT %r = f32[8,2] scatter(%op, %idx, %upd), update_window_dims={2}, inserted_window_dims={0}, scatter_dims_to_operand_dims={0}, index_vector_dim=2, indices_are_sorted=true, to_apply=add, sharding={replicated} })hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> ref_mod,
+                       ParseAndReturnVerifiedModule(kPropHlo));
+  Literal op_full = LiteralUtil::CreateR2<float>({{5, 6},
+                                                  {7, 8},
+                                                  {9, 10},
+                                                  {11, 12},
+                                                  {13, 14},
+                                                  {15, 16},
+                                                  {17, 18},
+                                                  {19, 20}});
+  Literal upd_full = LiteralUtil::CreateR3<float>(
+      {{{10, 20}, {30, 40}, {50, 60}}, {{70, 80}, {90, 100}, {110, 120}}});
+  ASSERT_OK_AND_ASSIGN(Literal expected, HloEvaluator().Evaluate(
+                                             *ref_mod, {&op_full, &upd_full}));
+  SpmdPartitionerOptions options;
+  options.need_resolve_conflicts = true;
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       PartitionComputation(kPropHlo, 2, options));
+  HloInstruction* sc = FindInstruction(module.get(), HloOpcode::kScatter);
+  ASSERT_NE(sc, nullptr);
+  EXPECT_FALSE(Cast<HloScatterInstruction>(sc)->indices_are_sorted());
+  Literal upd_shards[2] = {
+      upd_full.Slice({0, 0, 0}, {2, 2, 2}),
+      LiteralUtil::CreateR3<float>(
+          {{{50, 60}, {42, 42}}, {{110, 120}, {42, 42}}}),
+  };
+  Literal pre_ar[2];
+  for (int64_t dev = 0; dev < 2; ++dev) {
+    std::unique_ptr<HloModule> dev_mod = module->Clone();
+    HloComputation* entry = dev_mod->entry_computation();
+    HloInstruction* old_root = entry->root_instruction();
+    entry->set_root_instruction(old_root->mutable_operand(0));
+    ASSERT_OK(entry->RemoveInstruction(old_root));
+    for (HloInstruction* inst : entry->MakeInstructionPostOrder()) {
+      if (inst->opcode() == HloOpcode::kPartitionId) {
+        ASSERT_OK(entry->ReplaceWithNewInstruction(
+            inst, HloInstruction::CreateConstant(
+                      LiteralUtil::CreateR0<uint32_t>(dev))));
+      }
+    }
+    HloInstruction* dev_sc =
+        FindInstruction(dev_mod.get(), HloOpcode::kScatter);
+    ASSERT_NE(dev_sc, nullptr);
+    ASSERT_OK_AND_ASSIGN(
+        Literal idx_lit,
+        HloEvaluator().Evaluate(
+            Cast<HloScatterInstruction>(dev_sc)->scatter_indices(), {}, true,
+            {{entry->parameter_instruction(0), &op_full},
+             {entry->parameter_instruction(1), &upd_shards[dev]}}));
+    if (dev == 1) {
+      EXPECT_FALSE(absl::c_is_sorted(idx_lit.data<uint32_t>()));
+    }
+    ASSERT_OK_AND_ASSIGN(
+        pre_ar[dev],
+        HloEvaluator().Evaluate(*dev_mod, {&op_full, &upd_shards[dev]}));
+  }
+  Literal reduced = pre_ar[0].Clone();
+  for (int64_t i = 0; i < reduced.element_count(); ++i) {
+    reduced.data<float>()[i] += pre_ar[1].data<float>()[i];
+  }
+  EXPECT_EQ(reduced, expected);
+}
+
+TEST_P(SpmdPartitioningTest,
        ReduceWindowRank2LargeDimensionWithHaloAndDilation) {
   absl::string_view hlo_string = R"(
 HloModule module
