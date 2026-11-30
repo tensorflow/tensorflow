@@ -580,10 +580,6 @@ absl::StatusOr<llvm::SmallVector<mlir::Type>> GetFnArgTypes(
     const CollectiveEntrySpec& collective_spec,
     const std::optional<stream_executor::GpuComputeCapability>& gpu_cc);
 
-// Function to check if the operands of a concatenation are valid for tiling.
-absl::Status CheckConcatenateOperands(
-    const HloConcatenateInstruction& hlo_concat, int64_t concat_dim_tile_size);
-
 absl::StatusOr<TensorValue> EmitTiledReshape(mlir::ImplicitLocOpBuilder& b,
                                              llvm::ArrayRef<int64_t> tile_sizes,
                                              TensorValue input);

@@ -209,6 +209,12 @@ class TilingSpace {
     return llvm::to_vector(dimensions_);
   }
 
+  // Returns the list of runtime variable info for the tiling space in the order
+  // they were appended - in increasing order of runtime variable IDs.
+  llvm::SmallVector<RTVarInfo, 4> rt_vars() const {
+    return llvm::to_vector(rt_vars_);
+  }
+
   void AddDivisibilityConstraint(SymbolicExpr expr, SymbolicExpr tile_size) {
     divisibility_constraints_.push_back({expr, tile_size});
   }

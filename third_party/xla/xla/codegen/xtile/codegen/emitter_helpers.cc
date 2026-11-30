@@ -1243,34 +1243,6 @@ absl::StatusOr<SmallVector<Type>> GetFnArgTypes(
   return fn_arg_types;
 }
 
-absl::Status CheckConcatenateOperands(
-    const HloConcatenateInstruction& hlo_concat, int64_t concat_dim_tile_size) {
-  if (concat_dim_tile_size <= 0) {
-    return absl::InternalError(absl::StrCat(
-        "Invalid tile size for concatenate dimension: ", concat_dim_tile_size));
-  }
-  int64_t concatenate_dimension = hlo_concat.concatenate_dimension();
-  int64_t num_operands = hlo_concat.operands().size();
-  for (const auto [index, operand] : llvm::enumerate(hlo_concat.operands())) {
-    int64_t operand_concat_dim_size =
-        operand->shape().dimensions(concatenate_dimension);
-    // The last operand does not have to be a multiple of the tile size, since
-    // we can pad it.
-    if (index != num_operands - 1 &&
-        operand_concat_dim_size % concat_dim_tile_size != 0) {
-      // Sanity check: concatenation dimension should be divisible by the tile
-      // size for each but last operand. This is not a fundamental limitation,
-      // but this lowering will emit incorrect code if this does not hold---so
-      // we gate against it explicitly.
-      return absl::FailedPreconditionError(absl::StrCat(
-          "Expected the tile size of the concatenation dimension of operand ",
-          operand->ToString(), "to divide the dimension size exactly, but got",
-          operand_concat_dim_size, " % ", concat_dim_tile_size, " != 0"));
-    }
-  }
-  return absl::OkStatus();
-}
-
 absl::StatusOr<TensorValue> EmitTiledReshape(mlir::ImplicitLocOpBuilder& b,
                                              ArrayRef<int64_t> tile_sizes,
                                              TensorValue input) {

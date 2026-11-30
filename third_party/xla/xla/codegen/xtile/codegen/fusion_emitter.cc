@@ -469,11 +469,12 @@ absl::StatusOr<TensorValue> EmitConcatenate(
 
   ABSL_ASSIGN_OR_RETURN(SmallVector<int64_t> tile_sizes,
                    tiled_concat.tile().GetStaticTileSizes());
-  int64_t concat_dim_tile_size = tile_sizes[concatenate_dimension];
+  TF_RET_CHECK(tile_sizes[concatenate_dimension] > 0)
+      << "Invalid tile size for concatenate dimension: "
+      << tile_sizes[concatenate_dimension];
 
   ABSL_ASSIGN_OR_RETURN(TileInfo tile_info,
                    TileInfo::Construct(emitter_ctx, tiled_concat));
-  ABSL_RETURN_IF_ERROR(CheckConcatenateOperands(*hlo_concat, concat_dim_tile_size));
   ABSL_ASSIGN_OR_RETURN(
       auto element_type,
       xtile::PrimitiveTypeToMlirType(b, hlo_concat->shape().element_type()));

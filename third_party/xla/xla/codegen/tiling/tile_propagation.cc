@@ -19,6 +19,7 @@ limitations under the License.
 #include <cstdint>
 #include <cstdlib>
 #include <iterator>
+#include <limits>
 #include <numeric>
 #include <optional>
 #include <sstream>
@@ -47,6 +48,7 @@ limitations under the License.
 #include "xla/codegen/tiling/tile.h"
 #include "xla/codegen/tiling/tiling_space.h"
 #include "xla/hlo/analysis/indexing_analysis.h"
+#include "xla/hlo/analysis/indexing_map.h"
 #include "xla/hlo/analysis/interval.h"
 #include "xla/hlo/analysis/symbolic_expr.h"
 #include "xla/hlo/analysis/symbolic_map.h"
@@ -99,6 +101,50 @@ std::optional<int64_t> TryGetConstantValue(const SymbolicExpr& expr) {
     return canonical.GetValue();
   }
   return std::nullopt;
+}
+
+// Computes the interval of values `expr` can take over the concrete
+// `tiling_space`. Returns an infeasible interval if the domain under
+// `constraints` is known to be empty. Requires `!tiling_space.IsSymbolic()`.
+Interval ComputeExpressionRange(
+    const TilingSpace& tiling_space, SymbolicExpr expr,
+    ArrayRef<std::pair<SymbolicExpr, Interval>> constraints) {
+  CHECK(!tiling_space.IsSymbolic())
+      << "Tile sizes must be assigned before computing expression ranges.";
+  const bool has_per_output_tiles = tiling_space.HasPerOutputTiles();
+  SmallVector<TilingSpace::DimensionInfo, 4> dims = tiling_space.dimensions();
+  std::vector<IndexingMap::Variable> dim_vars;
+  std::vector<IndexingMap::Variable> range_vars;
+  dim_vars.reserve(dims.size());
+  range_vars.reserve(dims.size());
+  for (const TilingSpace::DimensionInfo& dim_info : dims) {
+    int64_t tile_size = dim_info.tile_size.value();
+    const bool is_variadic_peer_buffer_dim =
+        has_per_output_tiles && dim_info.peer_dim.has_value() &&
+        dim_info.peer_dim->mode == TilingSpace::PeerIndexing::kPerPeerBuffer;
+    int64_t upper_bound = is_variadic_peer_buffer_dim
+                              ? std::numeric_limits<int32_t>::max()
+                              : tiling_space.GetNumTiles(dim_info);
+    dim_vars.push_back(IndexingMap::Variable{0, upper_bound - 1});
+    range_vars.push_back(IndexingMap::Variable{tile_size, tile_size});
+  }
+  SmallVector<TilingSpace::RTVarInfo, 4> rt_var_infos = tiling_space.rt_vars();
+  std::vector<IndexingMap::Variable> rt_vars;
+  rt_vars.reserve(rt_var_infos.size());
+  for (const TilingSpace::RTVarInfo& rt_var : rt_var_infos) {
+    rt_vars.push_back(IndexingMap::Variable{rt_var.bounds});
+  }
+  SymbolicMap map = SymbolicMap::Get(tiling_space.mlir_context(), dims.size(),
+                                     dims.size() + rt_vars.size(), {expr});
+  IndexingMap indexing_map(
+      map, std::move(dim_vars), std::move(range_vars), std::move(rt_vars),
+      absl::MakeConstSpan(constraints.data(), constraints.size()));
+  indexing_map.Simplify();
+  if (indexing_map.IsKnownEmpty()) {
+    return Interval{0, -1};
+  }
+  return indexing_map.GetRangeEvaluator().ComputeExpressionRange(
+      indexing_map.GetSymbolicMap().GetResult(0));
 }
 
 // Returns true if the symbolic expression simplifies to the given constant.
@@ -338,6 +384,35 @@ absl::Status VerifyConcatenateAlignment(
         "operands."));
   }
 
+  // When the variable step can be negative (e.g. from a reverse below the
+  // concatenate), tiles step downward from base_offset into earlier operands.
+  // Every internal operand boundary below base_offset must lie on the tile
+  // grid anchored at base_offset. Operand 0's start (0) is an outer boundary
+  // handled by left-masking, symmetric to the last operand's right-masking.
+  Interval variable_step_range = ComputeExpressionRange(
+      tiling_space, variable_step, output_tile.constraints());
+  if (variable_step_range.IsFeasible() && variable_step_range.lower < 0) {
+    if (base_operand_idx > 0 &&
+        (base_offset - accumulated_offset) % tile_size != 0) {
+      return absl::FailedPreconditionError(absl::StrCat(
+          "Tiling propagation rejected for ", concatenate.ToString(),
+          ": The offset ", base_offset - accumulated_offset,
+          " within concatenate operand ", base_operand_idx,
+          " is not divisible by the selected tile size ", tile_size, "."));
+    }
+    for (int i = 1; i < base_operand_idx; ++i) {
+      int64_t op_size = concatenate.operand(i)->shape().dimensions(concat_dim);
+      if (op_size % tile_size != 0) {
+        return absl::FailedPreconditionError(absl::StrCat(
+            "Tiling propagation rejected for ", concatenate.ToString(),
+            ": The operand dimension size ", op_size,
+            " in the concatenate dimension must be a multiple of the tile "
+            "size ",
+            tile_size));
+      }
+    }
+  }
+
   if (base_operand_idx < num_operands - 1) {
     if (remaining_size % tile_size != 0) {
       return absl::FailedPreconditionError(absl::StrCat(
@@ -381,15 +456,34 @@ absl::StatusOr<Tiles> PropagateTileToInputForConcatenateOp(
     dim_tiles[concat_dim].upper_bound =
         (upper_bound - offset).min(operand_dim_size).max(0);
     Tile op_tile = output_tile.CloneWithNewDims(std::move(dim_tiles));
-    // TODO(b/491092362): This constraint is only sound at the moment as
-    // VerifyConcatenateAlignment rejects non-negative tiles overlapping the
-    // start start before the operand.
+    // Operand 0 can receive left-masked tiles starting at negative offsets
+    // overlapping `[0, operand_dim_size)` (e.g. from a reverse below the
+    // concatenate). All subsequent operand boundaries are tile-aligned, so
+    // their active tiles always start at `offset >= 0`.
+    int64_t min_offset = 0;
+    if (offset == 0 && !tiling_space.IsSymbolic()) {
+      Interval offset_range = ComputeExpressionRange(
+          tiling_space, op_tile.dim_tiles()[concat_dim].offset,
+          output_tile.constraints());
+      if (offset_range.IsFeasible() && offset_range.lower < 0) {
+        std::optional<int64_t> tile_size =
+            TryGetConstantValue(op_tile.dim_tiles()[concat_dim].size);
+        std::optional<int64_t> stride =
+            TryGetConstantValue(op_tile.dim_tiles()[concat_dim].stride);
+        if (tile_size.has_value() && *tile_size >= 1 && stride.has_value() &&
+            *stride > 0) {
+          min_offset = -(*tile_size - 1) * *stride;
+        } else {
+          min_offset = offset_range.lower;
+        }
+      }
+    }
     // TODO(b/565301234): constraints should be added symmetrically
     // independent of direction of traverse: i.e.
     // PropagateTileToOutputForConcatenateOp should give us the same
     // constraints. Or maybe they should be added in a third place altogether.
     op_tile.AddConstraint(op_tile.dim_tiles()[concat_dim].offset,
-                          Interval{0, operand_dim_size - 1});
+                          Interval{min_offset, operand_dim_size - 1});
     tiles.push_back(op_tile);
     offset += operand_dim_size;
   }
@@ -1686,6 +1780,18 @@ absl::Status PropagateTileThroughMinimalReshape(
         return absl::OkStatus();
       }
 
+      for (int i = 1; i < static_cast<int>(source_info.tiles.size()); ++i) {
+        Interval offset_range =
+            ComputeExpressionRange(tiling_space, source_info.tiles[i].offset,
+                                   source_tile.constraints());
+        if (offset_range.IsFeasible() && offset_range.lower < 0) {
+          return absl::UnimplementedError(absl::StrCat(
+              "Negative inner source tile offset is not supported in collapse "
+              "reshape: ",
+              source_info.tiles[i].offset.ToString()));
+        }
+      }
+
       target_dim_tiles[target_id].Simplify(tiling_space);
       return VerifyReshapeContiguity(
           source_info.dims, source_info.tiles, target_info.dims,
@@ -1693,6 +1799,16 @@ absl::Status PropagateTileThroughMinimalReshape(
     }
     case MinimalReshapeCategory::kExpandShape: {
       const DimTile& source_dt = source_info.tiles[0];
+      if (!tiling_space.IsSymbolic()) {
+        Interval offset_range = ComputeExpressionRange(
+            tiling_space, source_dt.offset, source_tile.constraints());
+        if (offset_range.IsFeasible() && offset_range.lower < 0) {
+          return absl::UnimplementedError(absl::StrCat(
+              "Negative source tile offset is not supported in expand "
+              "reshape: ",
+              source_dt.offset.ToString()));
+        }
+      }
       llvm::SmallVector<SymbolicExpr> offsets =
           DelinearizeIndex(target_info.dims, source_dt.offset, mlir_context);
       llvm::SmallVector<SymbolicExpr> upper_bounds_inclusive = DelinearizeIndex(

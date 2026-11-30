@@ -3216,5 +3216,331 @@ TEST_F(TilePropagationTest, CanPropagateToOutputsOfReverseOp) {
   )")));
 }
 
+TEST_F(TilePropagationTest, ReverseOfConcatenateRejectsMisalignedInteriorOp) {
+  HloInstruction* fusion = ParseAndGetRoot(R"(
+    HloModule m
+    f {
+      p0 = f32[5] parameter(0)
+      p1 = f32[7] parameter(1)
+      p2 = f32[8] parameter(2)
+      cat = f32[20] concatenate(p0, p1, p2), dimensions={0}
+      ROOT rev = f32[20] reverse(cat), dimensions={0}
+    }
+    ENTRY e {
+      p0 = f32[5] parameter(0)
+      p1 = f32[7] parameter(1)
+      p2 = f32[8] parameter(2)
+      ROOT fusion = f32[20] fusion(p0, p1, p2), kind=kCustom, calls=f
+    }
+  )");
+  const HloComputation* fused = fusion->fused_instructions_computation();
+  const HloInstruction* rev = fused->root_instruction();
+  const HloInstruction* cat = rev->operand(0);
+  auto fusion_adaptor = HloFusionAdaptor::ForInstruction(fusion);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<TilingSpace> tiling_space,
+                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK(tiling_space->AssignTileSizes({8}));
+  ASSERT_OK_AND_ASSIGN(Tiles rev_operands,
+                       PropagateTileToInput(*tiling_space, *rev,
+                                            tiling_space->tiled_roots()[0], 0));
+  EXPECT_THAT(PropagateTileToInput(*tiling_space, *cat, rev_operands[0], 0),
+              StatusIs(absl::StatusCode::kFailedPrecondition,
+                       HasSubstr("must be a multiple of the tile size 8")));
+}
+
+TEST_F(TilePropagationTest, ReverseOfConcatenateRejectsMisalignedBaseOperand) {
+  HloInstruction* fusion = ParseAndGetRoot(R"(
+    HloModule m
+    f {
+      p0 = f32[5] parameter(0)
+      p1 = f32[10] parameter(1)
+      cat = f32[15] concatenate(p0, p1), dimensions={0}
+      ROOT rev = f32[15] reverse(cat), dimensions={0}
+    }
+    ENTRY e {
+      p0 = f32[5] parameter(0)
+      p1 = f32[10] parameter(1)
+      ROOT fusion = f32[15] fusion(p0, p1), kind=kCustom, calls=f
+    }
+  )");
+  const HloComputation* fused = fusion->fused_instructions_computation();
+  const HloInstruction* rev = fused->root_instruction();
+  const HloInstruction* cat = rev->operand(0);
+  auto fusion_adaptor = HloFusionAdaptor::ForInstruction(fusion);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<TilingSpace> tiling_space,
+                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK(tiling_space->AssignTileSizes({8}));
+  ASSERT_OK_AND_ASSIGN(Tiles rev_operands,
+                       PropagateTileToInput(*tiling_space, *rev,
+                                            tiling_space->tiled_roots()[0], 0));
+  EXPECT_THAT(PropagateTileToInput(*tiling_space, *cat, rev_operands[0], 0),
+              StatusIs(absl::StatusCode::kFailedPrecondition,
+                       HasSubstr("not divisible by the selected tile size 8")));
+}
+
+TEST_F(TilePropagationTest,
+       ReverseOfConcatenateAcceptsNonDivisibleFirstOperand) {
+  HloInstruction* fusion = ParseAndGetRoot(R"(
+    HloModule m
+    f {
+      p0 = f32[5] parameter(0)
+      p1 = f32[8] parameter(1)
+      cat = f32[13] concatenate(p0, p1), dimensions={0}
+      ROOT rev = f32[13] reverse(cat), dimensions={0}
+    }
+    ENTRY e {
+      p0 = f32[5] parameter(0)
+      p1 = f32[8] parameter(1)
+      ROOT fusion = f32[13] fusion(p0, p1), kind=kCustom, calls=f
+    }
+  )");
+  const HloComputation* fused = fusion->fused_instructions_computation();
+  const HloInstruction* rev = fused->root_instruction();
+  const HloInstruction* cat = rev->operand(0);
+  auto fusion_adaptor = HloFusionAdaptor::ForInstruction(fusion);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<TilingSpace> tiling_space,
+                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK(tiling_space->AssignTileSizes({8}));
+  ASSERT_OK_AND_ASSIGN(Tiles rev_operands,
+                       PropagateTileToInput(*tiling_space, *rev,
+                                            tiling_space->tiled_roots()[0], 0));
+  ASSERT_OK_AND_ASSIGN(
+      Tiles cat_operands,
+      PropagateTileToInput(*tiling_space, *cat, rev_operands[0], 0));
+  for (Tile& tile : cat_operands) {
+    tile.Simplify();
+  }
+  EXPECT_THAT(cat_operands, MatchToString(R"(
+    0) (tid_0)
+      -> offsets [-3]
+         sizes [8]
+         strides [1]
+         upper bounds [5]
+         constraints {tid_0 * -8 + 5 in [-7, 4]}
+    1) (tid_0)
+      -> offsets [0]
+         sizes [8]
+         strides [1]
+         upper bounds [8]
+         constraints {tid_0 * -8 + 5 - 5 in [0, 7]}
+  )"));
+}
+
+TEST_F(TilePropagationTest,
+       StridedSliceOfReverseOfConcatenateAllowsStridedNegativeOffset) {
+  HloInstruction* fusion = ParseAndGetRoot(R"(
+    HloModule m
+    f {
+      p0 = f32[6] parameter(0)
+      p1 = f32[16] parameter(1)
+      cat = f32[22] concatenate(p0, p1), dimensions={0}
+      rev = f32[22] reverse(cat), dimensions={0}
+      ROOT s = f32[10] slice(rev), slice={[1:21:2]}
+    }
+    ENTRY e {
+      p0 = f32[6] parameter(0)
+      p1 = f32[16] parameter(1)
+      ROOT fusion = f32[10] fusion(p0, p1), kind=kCustom, calls=f
+    }
+  )");
+  const HloComputation* fused = fusion->fused_instructions_computation();
+  const HloInstruction* slice = fused->root_instruction();
+  const HloInstruction* rev = slice->operand(0);
+  const HloInstruction* cat = rev->operand(0);
+  auto fusion_adaptor = HloFusionAdaptor::ForInstruction(fusion);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<TilingSpace> tiling_space,
+                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK(tiling_space->AssignTileSizes({8}));
+  ASSERT_OK_AND_ASSIGN(Tiles slice_operands,
+                       PropagateTileToInput(*tiling_space, *slice,
+                                            tiling_space->tiled_roots()[0], 0));
+  ASSERT_OK_AND_ASSIGN(
+      Tiles rev_operands,
+      PropagateTileToInput(*tiling_space, *rev, slice_operands[0], 0));
+  ASSERT_OK_AND_ASSIGN(
+      Tiles cat_operands,
+      PropagateTileToInput(*tiling_space, *cat, rev_operands[0], 0));
+  for (Tile& tile : cat_operands) {
+    tile.Simplify();
+  }
+  EXPECT_THAT(cat_operands, MatchToString(R"(
+    0) (tid_0)
+      -> offsets [-10]
+         sizes [8]
+         strides [2]
+         upper bounds [6]
+         constraints {tid_0 * -16 + 6 in [-14, 5]}
+    1) (tid_0)
+      -> offsets [0]
+         sizes [8]
+         strides [2]
+         upper bounds [16]
+         constraints {tid_0 * -16 + 6 - 6 in [0, 15]}
+  )"));
+}
+
+TEST_F(TilePropagationTest, ReverseOfReshapeRejectsNegativeOffset) {
+  HloInstruction* fusion = ParseAndGetRoot(R"(
+    HloModule m
+    f {
+      p0 = f32[3,5] parameter(0)
+      r = f32[15] reshape(p0)
+      ROOT rev = f32[15] reverse(r), dimensions={0}
+    }
+    ENTRY e {
+      p0 = f32[3,5] parameter(0)
+      ROOT fusion = f32[15] fusion(p0), kind=kCustom, calls=f
+    }
+  )");
+  const HloComputation* fused = fusion->fused_instructions_computation();
+  const HloInstruction* rev = fused->root_instruction();
+  const HloInstruction* reshape = rev->operand(0);
+  auto fusion_adaptor = HloFusionAdaptor::ForInstruction(fusion);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<TilingSpace> tiling_space,
+                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK(tiling_space->AssignTileSizes({8}));
+  ASSERT_OK_AND_ASSIGN(Tiles rev_operands,
+                       PropagateTileToInput(*tiling_space, *rev,
+                                            tiling_space->tiled_roots()[0], 0));
+  EXPECT_THAT(PropagateTileToInput(*tiling_space, *reshape, rev_operands[0], 0),
+              StatusIs(absl::StatusCode::kUnimplemented,
+                       HasSubstr("Negative source tile")));
+}
+
+TEST_F(TilePropagationTest,
+       ReverseOfCollapseReshapeRejectsNegativeInnerOffset) {
+  HloInstruction* fusion = ParseAndGetRoot(R"(
+    HloModule m
+    f {
+      p0 = f32[15] parameter(0)
+      r = f32[3,5] reshape(p0)
+      ROOT rev = f32[3,5] reverse(r), dimensions={1}
+    }
+    ENTRY e {
+      p0 = f32[15] parameter(0)
+      ROOT fusion = f32[3,5] fusion(p0), kind=kCustom, calls=f
+    }
+  )");
+  const HloComputation* fused = fusion->fused_instructions_computation();
+  const HloInstruction* rev = fused->root_instruction();
+  const HloInstruction* reshape = rev->operand(0);
+  auto fusion_adaptor = HloFusionAdaptor::ForInstruction(fusion);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<TilingSpace> tiling_space,
+                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK(tiling_space->AssignTileSizes({1, 8}));
+  ASSERT_OK_AND_ASSIGN(Tiles rev_operands,
+                       PropagateTileToInput(*tiling_space, *rev,
+                                            tiling_space->tiled_roots()[0], 0));
+  EXPECT_THAT(PropagateTileToInput(*tiling_space, *reshape, rev_operands[0], 0),
+              StatusIs(absl::StatusCode::kUnimplemented,
+                       HasSubstr("Negative inner source tile offset")));
+}
+
+TEST_F(TilePropagationTest, DynamicSliceOfReverseOfReshapeUsesRtVarBounds) {
+  HloInstruction* fusion = ParseAndGetRoot(R"(
+    HloModule m
+    f {
+      p0 = f32[4,8] parameter(0)
+      off = s32[] parameter(1)
+      r = f32[32] reshape(p0)
+      rev = f32[32] reverse(r), dimensions={0}
+      ROOT ds = f32[16] dynamic-slice(rev, off), dynamic_slice_sizes={16}
+    }
+    ENTRY e {
+      p0 = f32[4,8] parameter(0)
+      off = s32[] parameter(1)
+      ROOT fusion = f32[16] fusion(p0, off), kind=kCustom, calls=f
+    }
+  )");
+  const HloComputation* fused = fusion->fused_instructions_computation();
+  const HloInstruction* ds = fused->root_instruction();
+  const HloInstruction* rev = ds->operand(0);
+  const HloInstruction* reshape = rev->operand(0);
+  auto fusion_adaptor = HloFusionAdaptor::ForInstruction(fusion);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<TilingSpace> tiling_space,
+                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK(tiling_space->AssignTileSizes({1}));
+  ASSERT_OK_AND_ASSIGN(Tiles ds_operands,
+                       PropagateTileToInput(*tiling_space, *ds,
+                                            tiling_space->tiled_roots()[0], 0));
+  ASSERT_OK_AND_ASSIGN(
+      Tiles rev_operands,
+      PropagateTileToInput(*tiling_space, *rev, ds_operands[0], 0));
+  EXPECT_OK(PropagateTileToInput(*tiling_space, *reshape, rev_operands[0], 0));
+}
+
+TEST_F(TilePropagationTest,
+       ConcatenateOfReverseOfReshapeSimplifiesConstraints) {
+  HloInstruction* fusion = ParseAndGetRoot(R"(
+    HloModule m
+    f {
+      p0 = f32[2,8] parameter(0)
+      p1 = f32[8] parameter(1)
+      r = f32[16] reshape(p0)
+      rev = f32[16] reverse(r), dimensions={0}
+      ROOT cat = f32[24] concatenate(rev, p1), dimensions={0}
+    }
+    ENTRY e {
+      p0 = f32[2,8] parameter(0)
+      p1 = f32[8] parameter(1)
+      ROOT fusion = f32[24] fusion(p0, p1), kind=kCustom, calls=f
+    }
+  )");
+  const HloComputation* fused = fusion->fused_instructions_computation();
+  const HloInstruction* cat = fused->root_instruction();
+  const HloInstruction* rev = cat->operand(0);
+  const HloInstruction* reshape = rev->operand(0);
+  auto fusion_adaptor = HloFusionAdaptor::ForInstruction(fusion);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<TilingSpace> tiling_space,
+                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK(tiling_space->AssignTileSizes({8}));
+  ASSERT_OK_AND_ASSIGN(Tiles cat_operands,
+                       PropagateTileToInput(*tiling_space, *cat,
+                                            tiling_space->tiled_roots()[0], 0));
+  ASSERT_OK_AND_ASSIGN(
+      Tiles rev_operands,
+      PropagateTileToInput(*tiling_space, *rev, cat_operands[0], 0));
+  EXPECT_OK(PropagateTileToInput(*tiling_space, *reshape, rev_operands[0], 0));
+}
+
+TEST_F(TilePropagationTest,
+       SliceOfConcatenateOfReverseOfReshapeHandlesEmptyDomain) {
+  HloInstruction* fusion = ParseAndGetRoot(R"(
+    HloModule m
+    f {
+      p0 = f32[2,8] parameter(0)
+      p1 = f32[8] parameter(1)
+      r = f32[16] reshape(p0)
+      rev = f32[16] reverse(r), dimensions={0}
+      cat = f32[24] concatenate(rev, p1), dimensions={0}
+      ROOT s = f32[8] slice(cat), slice={[16:24:1]}
+    }
+    ENTRY e {
+      p0 = f32[2,8] parameter(0)
+      p1 = f32[8] parameter(1)
+      ROOT fusion = f32[8] fusion(p0, p1), kind=kCustom, calls=f
+    }
+  )");
+  const HloComputation* fused = fusion->fused_instructions_computation();
+  const HloInstruction* slice = fused->root_instruction();
+  const HloInstruction* cat = slice->operand(0);
+  const HloInstruction* rev = cat->operand(0);
+  const HloInstruction* reshape = rev->operand(0);
+  auto fusion_adaptor = HloFusionAdaptor::ForInstruction(fusion);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<TilingSpace> tiling_space,
+                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK(tiling_space->AssignTileSizes({8}));
+  ASSERT_OK_AND_ASSIGN(Tiles slice_operands,
+                       PropagateTileToInput(*tiling_space, *slice,
+                                            tiling_space->tiled_roots()[0], 0));
+  ASSERT_OK_AND_ASSIGN(
+      Tiles cat_operands,
+      PropagateTileToInput(*tiling_space, *cat, slice_operands[0], 0));
+  ASSERT_OK_AND_ASSIGN(
+      Tiles rev_operands,
+      PropagateTileToInput(*tiling_space, *rev, cat_operands[0], 0));
+  EXPECT_OK(PropagateTileToInput(*tiling_space, *reshape, rev_operands[0], 0));
+}
+
 }  // namespace
 }  // namespace xla::gpu
