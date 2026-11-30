@@ -796,9 +796,13 @@ bool FindContractionWithBias(const RemapperContext& ctx, int node_index,
     const auto& inputs =
         ctx.graph_properties.GetInputProperties(contraction_node_def->name());
     if (inputs.size() == 2) {
-      const auto& attrs = contraction_node_def->attr();
-      const int lhs_k = attrs.at("transpose_a").b() ? 0 : 1;
-      const int rhs_k = attrs.at("transpose_b").b() ? 1 : 0;
+      bool transpose_a, transpose_b;
+      if (!GetNodeAttr(*contraction_node_def, "transpose_a", &transpose_a).ok() ||
+          !GetNodeAttr(*contraction_node_def, "transpose_b", &transpose_b).ok()) {
+        return false;
+      }
+      const int lhs_k = transpose_a ? 0 : 1;
+      const int rhs_k = transpose_b ? 1 : 0;
       const auto& lhs = inputs[0].shape();
       const auto& rhs = inputs[1].shape();
       if ((Rank(lhs) == 2 && lhs.dim(lhs_k).size() == 0) ||
