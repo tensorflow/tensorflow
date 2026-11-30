@@ -76,6 +76,9 @@
     symbolic `axis` tensors instead of raising shape errors or
     `OperatorNotAllowedInGraphError`.
 
+*   `tf.experimental.numpy.std`: added the `dtype`, `out` and `ddof` arguments,
+    matching NumPy and `tf.experimental.numpy.var`.
+
 ## Thanks to our Contributors
 
 This release contains contributions from many people at Google, as well as:

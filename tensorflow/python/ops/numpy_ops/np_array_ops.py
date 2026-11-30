@@ -911,14 +911,14 @@ def var(a, axis=None, dtype=None, out=None, ddof=0, keepdims=None):  # pylint: d
 
 @tf_export.tf_export('experimental.numpy.std', v1=[])
 @np_utils.np_doc('std')
-def std(a, axis=None, keepdims=None):  # pylint: disable=missing-function-docstring
-  return _reduce(
-      math_ops.reduce_std,
-      a,
-      axis=axis,
-      dtype=None,
-      keepdims=keepdims,
-      promote_int=_TO_FLOAT,
+def std(a, axis=None, dtype=None, out=None, ddof=0, keepdims=None):  # pylint: disable=missing-function-docstring
+  if dtype is not None and dtypes.as_dtype(dtype).is_integer:
+    # `sqrt` isn't defined for integers: do the computation in floating point
+    # and cast the result, which truncates like NumPy.
+    result = var(a, axis=axis, out=out, ddof=ddof, keepdims=keepdims)
+    return math_ops.cast(math_ops.sqrt(result), dtype)
+  return math_ops.sqrt(
+      var(a, axis=axis, dtype=dtype, out=out, ddof=ddof, keepdims=keepdims)
   )
 
 
