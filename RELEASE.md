@@ -26,6 +26,9 @@
     documented definition of the op and the behavior of the XLA lowering used by
     `tf.function(jit_compile=True)`.
 
+*   `tf.experimental.numpy.argmax` and `tf.experimental.numpy.argmin`: added
+    the `keepdims` argument, matching NumPy.
+
 ## Thanks to our Contributors
 
 This release contains contributions from many people at Google, as well as:
