@@ -26,7 +26,7 @@ limitations under the License.
 #include "absl/strings/substitute.h"
 #include "mlir/IR/MLIRContext.h"
 #include "xla/backends/core/autotuner/profiler.h"
-#include "xla/backends/gpu/autotuner/gpu_profiler.h"
+#include "xla/backends/gpu/core/autotuner/gpu_profiler.h"
 #include "xla/backends/gpu/hlo/analysis/alias_info.h"
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/ir/hlo_module.h"

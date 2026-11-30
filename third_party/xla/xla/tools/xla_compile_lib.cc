@@ -42,7 +42,7 @@ limitations under the License.
 #include "google/protobuf/text_format.h"
 #include "xla/backends/cpu/export_hlo.h"
 #include "xla/backends/cpu/target_machine_options.h"
-#include "xla/backends/gpu/autotuner/autotuner_cache.h"
+#include "xla/backends/gpu/core/autotuner/autotuner_cache.h"
 #include "xla/backends/gpu/export_hlo.h"
 #include "xla/debug_options_flags.h"
 #include "xla/hlo/builder/xla_computation.h"
