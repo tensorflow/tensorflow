@@ -36,11 +36,11 @@ limitations under the License.
 #include "xla/core/collectives/reduction_kind.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
-#include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/primitive_util.h"
 #include "xla/service/collective_ops_utils.h"
 #include "xla/service/device_assignment.h"
+#include "xla/service/gpu/backend_configs.pb.h"
 #include "xla/service/gpu/launch_dimensions.h"
 #include "xla/service/gpu_topology.h"
 #include "xla/shape_util.h"
@@ -58,6 +58,7 @@ static constexpr int64_t kKB = 1024;
 static constexpr int64_t kMB = kKB * 1024;
 static constexpr int64_t kMaxOneShotAllReduceSizeBytes = 2 * kMB;
 static constexpr int64_t kMaxTwoShotAllReduceSizeBytes = 32 * kMB;
+static constexpr int64_t kMaxAllReduceScratchSizeBytes = 128 * kMB;
 
 bool IsElementReductionSupported(PrimitiveType element_type,
                                  ReductionKind reduction_kind) {
@@ -65,6 +66,25 @@ bool IsElementReductionSupported(PrimitiveType element_type,
       SupportedReductionOps(element_type);
   HloOpcode opcode = ReductionKindToOpcode(reduction_kind, element_type);
   return absl::c_linear_search(supported_ops, opcode);
+}
+
+// Returns the strategy set in the backend config of `all_reduce`, or
+// `heuristic` if none is set.
+AllReduceStrategy ResolveAllReduceStrategy(
+    const HloAllReduceInstruction& all_reduce, AllReduceStrategy heuristic) {
+  absl::StatusOr<GpuBackendConfig> gpu_config =
+      all_reduce.backend_config<GpuBackendConfig>();
+  if (!gpu_config.ok()) {
+    return heuristic;
+  }
+  switch (gpu_config->collective_backend_config().kernel_strategy()) {
+    case CollectiveBackendConfig::KERNEL_STRATEGY_TRITON_ONE_SHOT:
+      return AllReduceStrategy::kOneShot;
+    case CollectiveBackendConfig::KERNEL_STRATEGY_TRITON_TWO_SHOT:
+      return AllReduceStrategy::kTwoShot;
+    default:
+      return heuristic;
+  }
 }
 
 }  // namespace
@@ -90,6 +110,14 @@ AllReduceStrategy GetAllReduceStrategy(int64_t input_size_bytes,
   }
   if (is_multimem_enabled) {
     return AllReduceStrategy::kMultimem;
+  }
+  // One-shot pushes into one aligned slot per rank, and the remote buffer is
+  // double buffered.
+  const int64_t one_shot_scratch_size_bytes =
+      2 * world_size *
+      xla::RoundUpTo<uint64_t>(input_size_bytes, kXlaAllocatedBufferAlignBytes);
+  if (one_shot_scratch_size_bytes > kMaxAllReduceScratchSizeBytes) {
+    return AllReduceStrategy::kTwoShot;
   }
   return AllReduceStrategy::kOneShot;
 }
@@ -224,8 +252,6 @@ absl::StatusOr<AllReduceInfo> BuildAllReduceInfo(
   const int32_t num_operands = all_reduce->operand_count();
   const int64_t byte_size =
       num_elements * primitive_util::ByteWidth(element_type);
-  const AllReduceStrategy strategy =
-      GetAllReduceStrategy(byte_size, num_devices, is_multimem_enabled);
   ABSL_ASSIGN_OR_RETURN(
       const bool is_local,
       AreAllReplicasOnSameSlice(gpu_topology, *all_reduce, device_assignment));
@@ -244,6 +270,11 @@ absl::StatusOr<AllReduceInfo> BuildAllReduceInfo(
                                              is_multimem_enabled,          //
                                              all_reduce->replica_groups()  //
                                              ));
+  // The support check above uses the size heuristic; an explicit strategy in
+  // the backend config only selects the kernel variant.
+  const AllReduceStrategy strategy = ResolveAllReduceStrategy(
+      *all_reduce,
+      GetAllReduceStrategy(byte_size, num_devices, is_multimem_enabled));
   return AllReduceInfo{
       /*.reduction_kind=*/*reduction_kind,
       /*.num_devices =*/num_devices,
@@ -262,6 +293,7 @@ absl::StatusOr<CollectiveKernelSpec> CreateAllReduceKernelSpec(
       const AllReduceInfo all_reduce_info,
       BuildAllReduceInfo(/*is_multimem_enabled=*/false, gpu_topology,
                          all_reduce, device_assignment));
+  const AllReduceStrategy strategy = all_reduce_info.all_reduce_strategy;
   const int64_t input_size_bytes =
       all_reduce_info.num_elements *
       primitive_util::ByteWidth(all_reduce_info.element_type);
@@ -269,7 +301,12 @@ absl::StatusOr<CollectiveKernelSpec> CreateAllReduceKernelSpec(
       all_reduce_info.num_devices * launch_dimensions.num_blocks();
   const int64_t signal_size = xla::RoundUpTo<uint64_t>(
       num_signal_flags * sizeof(int32_t), kXlaAllocatedBufferAlignBytes);
+  // One-shot pushes into one aligned slot per sender rank; two-shot stages one
+  // local copy per rank.
+  const int64_t num_slots =
+      strategy == AllReduceStrategy::kOneShot ? all_reduce_info.num_devices : 1;
   const int64_t remote_size =
+      num_slots *
       xla::RoundUpTo<uint64_t>(input_size_bytes, kXlaAllocatedBufferAlignBytes);
 
   CollectiveKernelSpec kernel_spec = {
@@ -287,8 +324,7 @@ absl::StatusOr<CollectiveKernelSpec> CreateAllReduceKernelSpec(
            {KernelArgType::kScratchBuffer, /*index=*/1},  // scratch buffers
            {KernelArgType::kScratchBuffer, /*index=*/0},  // signal buffers
            {KernelArgType::kRuntimeRank}},
-          /* .sync_count_increment = */ 1 +
-              static_cast<uint32_t>(all_reduce_info.all_reduce_strategy)},
+          /* .sync_count_increment = */ 1 + static_cast<uint32_t>(strategy)},
       /* .scratch_buffers= */
       {{signal_size, /*requires_multimem=*/false,  // Signal buffers
         symmetric_memory_type,

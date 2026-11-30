@@ -19,6 +19,7 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include "absl/algorithm/container.h"
 #include "absl/log/check.h"
@@ -31,6 +32,7 @@ limitations under the License.
 #include "absl/strings/str_join.h"
 #include "absl/strings/string_view.h"
 #include "xla/backends/gpu/runtime/all_reduce.h"
+#include "xla/backends/gpu/runtime/collective_params.h"
 #include "xla/backends/gpu/runtime/gpu_constants.h"
 #include "xla/backends/gpu/target_config/target_config.h"
 #include "xla/core/collectives/reduction_kind.h"
@@ -40,6 +42,7 @@ limitations under the License.
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
 #include "xla/primitive_util.h"
 #include "xla/service/gpu/gpu_device_info_for_tests.h"
+#include "xla/service/gpu/launch_dimensions.h"
 #include "xla/service/gpu_topology.h"
 #include "xla/stream_executor/device_description.h"
 #include "xla/stream_executor/device_description.pb.h"
@@ -55,7 +58,9 @@ namespace {
 using ::absl_testing::IsOkAndHolds;
 using ::absl_testing::StatusIs;
 using ::stream_executor::gpu::AllReduceStrategy;
+using ::testing::_;
 using ::testing::AllOf;
+using ::testing::ElementsAre;
 using ::testing::Field;
 using ::testing::HasSubstr;
 
@@ -80,7 +85,8 @@ class BuildAllReduceInfoTest : public HloHardwareIndependentTestBase {
   absl::StatusOr<AllReduceInfo> BuildInfoWithGroups(
       MultimemEnabled multimem_enabled, PrimitiveType element_type,
       std::vector<int64_t> shape, HloOpcode hlo_opcode,
-      std::vector<std::vector<int64_t>> replica_groups) {
+      std::vector<std::vector<int64_t>> replica_groups,
+      absl::string_view backend_config = "") {
     constexpr absl::string_view kModuleStr = R"(
     HloModule test
      apply_op {
@@ -91,7 +97,7 @@ class BuildAllReduceInfoTest : public HloHardwareIndependentTestBase {
      ENTRY test_computation {
        param_0 = %1$s[%2$s] parameter(0)
        ROOT all-reduce = %1$s[%2$s] all-reduce(param_0), to_apply=apply_op,
-           replica_groups={%4$s}
+           replica_groups={%4$s}%5$s
      }
     )";
     se::DeviceDescription device_info = TestGpuDeviceInfo::H100SXMDeviceInfo();
@@ -117,7 +123,7 @@ class BuildAllReduceInfoTest : public HloHardwareIndependentTestBase {
     const std::string module_str = absl::StrFormat(
         kModuleStr, primitive_util::LowercasePrimitiveTypeName(element_type),
         absl::StrJoin(shape, ","), HloOpcodeString(hlo_opcode),
-        absl::StrJoin(group_strs, ","));
+        absl::StrJoin(group_strs, ","), backend_config);
 
     SCOPED_TRACE(testing::Message() << "module_str: " << module_str);
 
@@ -133,17 +139,17 @@ class BuildAllReduceInfoTest : public HloHardwareIndependentTestBase {
   }
 
   // Single-group convenience wrapper.
-  absl::StatusOr<AllReduceInfo> BuildInfo(MultimemEnabled multimem_enabled,
-                                          PrimitiveType element_type,
-                                          std::vector<int64_t> shape,
-                                          HloOpcode hlo_opcode,
-                                          std::vector<int32_t> replica_groups) {
+  absl::StatusOr<AllReduceInfo> BuildInfo(
+      MultimemEnabled multimem_enabled, PrimitiveType element_type,
+      std::vector<int64_t> shape, HloOpcode hlo_opcode,
+      std::vector<int32_t> replica_groups,
+      absl::string_view backend_config = "") {
     std::vector<std::vector<int64_t>> groups;
     if (!replica_groups.empty()) {
       groups.emplace_back(replica_groups.begin(), replica_groups.end());
     }
     return BuildInfoWithGroups(multimem_enabled, element_type, std::move(shape),
-                               hlo_opcode, std::move(groups));
+                               hlo_opcode, std::move(groups), backend_config);
   }
 };
 
@@ -177,6 +183,24 @@ TEST_F(BuildAllReduceInfoTest, StrategyDependsOnReadSizeBytes) {
                         HloOpcode::kAdd, {0, 1, 2, 3, 4, 5, 6, 7}),
               IsOkAndHolds(Field(&AllReduceInfo::all_reduce_strategy,
                                  AllReduceStrategy::kTwoShot)));
+}
+
+TEST_F(BuildAllReduceInfoTest, BackendConfigStrategyOverridesHeuristic) {
+  // 512 KB F32 on 8 devices is two-shot by the size heuristic.
+  EXPECT_THAT(
+      BuildInfo(
+          MultimemEnabled(false), F32, {128, 1024}, HloOpcode::kAdd,
+          {0, 1, 2, 3, 4, 5, 6, 7},
+          R"(, backend_config={"collective_backend_config":{"kernel_strategy":"KERNEL_STRATEGY_TRITON_ONE_SHOT"}})"),
+      IsOkAndHolds(Field(&AllReduceInfo::all_reduce_strategy,
+                         AllReduceStrategy::kOneShot)));
+  // 4 KB S32 on 2 devices is one-shot by the size heuristic.
+  EXPECT_THAT(
+      BuildInfo(
+          MultimemEnabled(false), S32, {1024}, HloOpcode::kAdd, {0, 1},
+          R"(, backend_config={"collective_backend_config":{"kernel_strategy":"KERNEL_STRATEGY_TRITON_TWO_SHOT"}})"),
+      IsOkAndHolds(Field(&AllReduceInfo::all_reduce_strategy,
+                         AllReduceStrategy::kTwoShot)));
 }
 
 TEST_F(BuildAllReduceInfoTest, ReturnsMultimemStrategy) {
@@ -252,6 +276,80 @@ TEST_F(BuildAllReduceInfoTest, SupportsUniformMultiGroup) {
                                   HloOpcode::kAdd, {{0, 1}, {2, 3}}),
               IsOkAndHolds(Field(&AllReduceInfo::all_reduce_strategy,
                                  AllReduceStrategy::kOneShot)));
+}
+
+TEST_F(BuildAllReduceInfoTest, CreateAllReduceKernelSpecScratchSizes) {
+  ASSERT_OK_AND_ASSIGN(GpuTopology topology,
+                       GetGpuTopologyForPlatform("nvidia_h100", 1, 1, 8));
+  auto create_spec = [&](absl::string_view type, absl::string_view shape,
+                         absl::string_view backend_config =
+                             "") -> absl::StatusOr<CollectiveKernelSpec> {
+    constexpr absl::string_view kModuleStr = R"(
+    HloModule test
+    apply_op {
+      x = %1$s[] parameter(0)
+      y = %1$s[] parameter(1)
+      ROOT apply_op = %1$s[] add(x, y)
+    }
+    ENTRY test_computation {
+      param_0 = %1$s[%2$s] parameter(0)
+      ROOT all-reduce = %1$s[%2$s] all-reduce(param_0), to_apply=apply_op,
+          replica_groups={{0,1,2,3,4,5,6,7}}%3$s
+    })";
+    ABSL_ASSIGN_OR_RETURN(
+        std::unique_ptr<HloModule> module,
+        ParseAndReturnVerifiedModule(
+            absl::StrFormat(kModuleStr, type, shape, backend_config), 8));
+    const auto* ar = Cast<HloAllReduceInstruction>(
+        FindInstruction(module.get(), HloOpcode::kAllReduce));
+    return CreateAllReduceKernelSpec(topology, ar, LaunchDimensions(64, 512),
+                                     SymmetricMemoryType::kLoadStoreAccessible,
+                                     /*device_assignment=*/nullptr);
+  };
+  auto has_remote_buffer = [](int64_t size_bytes, uint32_t sync_increment) {
+    return IsOkAndHolds(AllOf(
+        Field(&CollectiveKernelSpec::codegen_config,
+              Field(&CollectiveCodegenConfig::sync_count_increment,
+                    sync_increment)),
+        Field(&CollectiveKernelSpec::scratch_buffers,
+              ElementsAre(
+                  _, AllOf(Field(&ScratchBufferSpec::size_bytes, size_bytes),
+                           Field(&ScratchBufferSpec::should_double_buffer,
+                                 true))))));
+  };
+  // One-shot (unaligned): 4 B F32 across 8 devices -> 8 aligned 256 B slots.
+  EXPECT_THAT(create_spec("f32", "1"),
+              has_remote_buffer(8 * kXlaAllocatedBufferAlignBytes, 1));
+  // One-shot: 256 KiB BF16 across 8 devices -> 8 aligned slots = 2 MiB.
+  EXPECT_THAT(create_spec("bf16", "131072"),
+              has_remote_buffer(2 * 1024 * 1024, 1));
+  // Two-shot: 512 KiB F32 across 8 devices -> 1 aligned slot = 512 KiB.
+  EXPECT_THAT(create_spec("f32", "131072"), has_remote_buffer(512 * 1024, 2));
+  // Explicit backend_config strategy overrides size heuristic.
+  EXPECT_THAT(
+      create_spec(
+          "f32", "131072",
+          R"(, backend_config={"collective_backend_config":{"kernel_strategy":"KERNEL_STRATEGY_TRITON_ONE_SHOT"}})"),
+      has_remote_buffer(4 * 1024 * 1024, 1));
+  EXPECT_THAT(
+      create_spec(
+          "bf16", "131072",
+          R"(, backend_config={"collective_backend_config":{"kernel_strategy":"KERNEL_STRATEGY_TRITON_TWO_SHOT"}})"),
+      has_remote_buffer(256 * 1024, 2));
+}
+
+TEST(GetAllReduceStrategyTest, FallsBackToTwoShotWhenOneShotScratchIsTooLarge) {
+  // 1-byte inputs stay far below the one-shot read limit, but one-shot needs
+  // one 256 B aligned slot per rank, double buffered: 2^18 ranks need exactly
+  // 128 MiB (allowed), 2^19 ranks need 256 MiB (too large).
+  EXPECT_EQ(GetAllReduceStrategy(/*input_size_bytes=*/1,
+                                 /*world_size=*/1 << 18,
+                                 /*is_multimem_enabled=*/false),
+            AllReduceStrategy::kOneShot);
+  EXPECT_EQ(GetAllReduceStrategy(/*input_size_bytes=*/1,
+                                 /*world_size=*/1 << 19,
+                                 /*is_multimem_enabled=*/false),
+            AllReduceStrategy::kTwoShot);
 }
 
 }  // namespace
