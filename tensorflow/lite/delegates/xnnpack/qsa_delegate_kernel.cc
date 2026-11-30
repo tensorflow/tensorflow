@@ -65,6 +65,7 @@ constexpr int kMinBlocksPerChunk = 128;
 
 inline float ToFloat(float v) { return v; }
 inline float ToFloat(uint16_t v) { return fp16_ieee_to_fp32_value(v); }
+inline float ToFloat(int8_t v) { return static_cast<float>(v); }
 
 template <typename T>
 inline T FromFloat(float v);
@@ -105,6 +106,12 @@ class Fp16Converter {
   void Convert(const float* src, float* dst, int n) {
     if (n > 0) {
       std::memcpy(dst, src, static_cast<size_t>(n) * sizeof(float));
+    }
+  }
+
+  void Convert(const int8_t* src, float* dst, int n) {
+    for (int i = 0; i < n; ++i) {
+      dst[i] = static_cast<float>(src[i]);
     }
   }
 
@@ -186,6 +193,35 @@ inline float Dot(const float* a, const float* b, int n) {
 
 inline bool IsFloatType(TfLiteType type) {
   return type == kTfLiteFloat32 || type == kTfLiteFloat16;
+}
+
+// Extracts the scale of a symmetric per-tensor INT8 tensor (`scale > 0`,
+// `zero_point == 0`). Returns false if `t` is not symmetrically quantized
+// per-tensor.
+bool GetSymmetricPerTensorInt8Scale(const TfLiteTensor& t, float* out_scale) {
+  if (t.type != kTfLiteInt8 ||
+      t.quantization.type != kTfLiteAffineQuantization ||
+      t.quantization.params == nullptr) {
+    return false;
+  }
+  const auto* qp =
+      static_cast<const TfLiteAffineQuantization*>(t.quantization.params);
+  if (qp->scale == nullptr || qp->scale->size != 1) {
+    return false;
+  }
+  const float scale = qp->scale->data[0];
+  if (!std::isfinite(scale) || scale <= 0.0f) {
+    return false;
+  }
+  if (qp->zero_point != nullptr && qp->zero_point->size > 0) {
+    if (qp->zero_point->size != 1 || qp->zero_point->data[0] != 0) {
+      return false;
+    }
+  }
+  if (out_scale != nullptr) {
+    *out_scale = scale;
+  }
+  return true;
 }
 
 inline bool IsMaskType(TfLiteType type) {
@@ -538,8 +574,11 @@ class SparseSdpaKernel : public QsaDelegateKernel::Impl {
         NumDimensions(&mask) != 4) {
       return false;
     }
+    const bool kv_is_float = IsFloatType(k.type) && k.type == v.type;
+    const bool kv_is_int8 = GetSymmetricPerTensorInt8Scale(k, nullptr) &&
+                            GetSymmetricPerTensorInt8Scale(v, nullptr);
     if (!IsFloatType(q.type) || !IsFloatType(out.type) ||
-        !IsFloatType(k.type) || k.type != v.type || topk.type != kTfLiteInt32) {
+        (!kv_is_float && !kv_is_int8) || topk.type != kTfLiteInt32) {
       return false;
     }
     const int batch = SizeOfDimension(&q, 0);
@@ -595,10 +634,22 @@ class SparseSdpaKernel : public QsaDelegateKernel::Impl {
 
   TfLiteStatus Invoke(TfLiteContext* context) override {
     const TfLiteTensor& k = context->tensors[key_id_];
-    if (k.type == kTfLiteFloat16) {
-      return InvokeTyped<uint16_t>(context);
+    const TfLiteTensor& v = context->tensors[value_id_];
+    if (k.type == kTfLiteInt8) {
+      float k_scale = 1.0f;
+      float v_scale = 1.0f;
+      if (!GetSymmetricPerTensorInt8Scale(k, &k_scale) ||
+          !GetSymmetricPerTensorInt8Scale(v, &v_scale)) {
+        TF_LITE_KERNEL_LOG(context, "%s invalid int8 KV quantization",
+                           kSparseSdpaName);
+        return kTfLiteError;
+      }
+      return InvokeTyped<int8_t>(context, k_scale, v_scale);
     }
-    return InvokeTyped<float>(context);
+    if (k.type == kTfLiteFloat16) {
+      return InvokeTyped<uint16_t>(context, /*k_scale=*/1.0f, /*v_scale=*/1.0f);
+    }
+    return InvokeTyped<float>(context, /*k_scale=*/1.0f, /*v_scale=*/1.0f);
   }
 
  private:
@@ -692,9 +743,9 @@ class SparseSdpaKernel : public QsaDelegateKernel::Impl {
   }
 
   // Loads the [G, D] query block of (b, s, kv_head) into `scratch->q`,
-  // pre-multiplied by the attention scale.
+  // pre-multiplied by `query_scale` (attention scale * k_scale).
   void LoadQuery(const Geometry& g, const TfLiteTensor& q, int b, int s,
-                 int kv_head, SdpaScratch* scratch) const {
+                 int kv_head, float query_scale, SdpaScratch* scratch) const {
     float* dst = scratch->q.data();
     if (g.seq_len == 1) {
       const size_t offset =
@@ -712,7 +763,7 @@ class SparseSdpaKernel : public QsaDelegateKernel::Impl {
       }
     }
     for (int i = 0; i < g.groups * g.head_dim; ++i) {
-      dst[i] *= attr_.scale;
+      dst[i] *= query_scale;
     }
   }
 
@@ -841,23 +892,23 @@ class SparseSdpaKernel : public QsaDelegateKernel::Impl {
   }
 
   void WriteOutput(const Geometry& g, TfLiteTensor& out, int b, int s,
-                   int kv_head, const SoftmaxState& st) const {
+                   int kv_head, float v_scale, const SoftmaxState& st) const {
     for (int gi = 0; gi < g.groups; ++gi) {
       const int h = kv_head * g.groups + gi;
       const size_t offset =
           ((static_cast<size_t>(b) * g.seq_len + s) * g.num_q_heads + h) *
           g.head_dim;
-      const float inv_l = st.l[gi] > 0.0f ? 1.0f / st.l[gi] : 0.0f;
+      const float out_scale = st.l[gi] > 0.0f ? v_scale / st.l[gi] : 0.0f;
       const float* acc = st.acc + gi * g.head_dim;
       if (out.type == kTfLiteFloat16) {
         uint16_t* dst = GetTensorData<uint16_t>(&out) + offset;
         for (int d = 0; d < g.head_dim; ++d) {
-          dst[d] = fp16_ieee_from_fp32_value(acc[d] * inv_l);
+          dst[d] = fp16_ieee_from_fp32_value(acc[d] * out_scale);
         }
       } else {
         float* dst = GetTensorData<float>(&out) + offset;
         for (int d = 0; d < g.head_dim; ++d) {
-          dst[d] = acc[d] * inv_l;
+          dst[d] = acc[d] * out_scale;
         }
       }
     }
@@ -868,7 +919,8 @@ class SparseSdpaKernel : public QsaDelegateKernel::Impl {
   }
 
   template <typename KV>
-  TfLiteStatus InvokeTyped(TfLiteContext* context) {
+  TfLiteStatus InvokeTyped(TfLiteContext* context, float k_scale,
+                           float v_scale) {
     const TfLiteTensor& q = context->tensors[query_id_];
     const TfLiteTensor& k = context->tensors[key_id_];
     const TfLiteTensor& v = context->tensors[value_id_];
@@ -909,6 +961,7 @@ class SparseSdpaKernel : public QsaDelegateKernel::Impl {
       return base + (static_cast<size_t>(b) * g.num_kv_heads + h) * head_stride;
     };
 
+    const float query_scale = attr_.scale * k_scale;
     const size_t num_threads = NumThreads(threadpool_);
     const size_t num_rows = static_cast<size_t>(g.batch) * g.seq_len;
     // Scratch buffers persist across Invoke() calls and only grow.
@@ -931,11 +984,11 @@ class SparseSdpaKernel : public QsaDelegateKernel::Impl {
             BuildSegments(g, mask, topk, b, sq, &s);
             SoftmaxState st = StateView(g, s.state.data());
             for (int h = 0; h < g.num_kv_heads; ++h) {
-              LoadQuery(g, q, b, sq, h, &s);
+              LoadQuery(g, q, b, sq, h, query_scale, &s);
               ResetState(g, &st);
               Attend(g, head_ptr(k_data, b, h), head_ptr(v_data, b, h),
                      s.segments.data(), s.segments.size(), &s, &st);
-              WriteOutput(g, out, b, sq, h, st);
+              WriteOutput(g, out, b, sq, h, v_scale, st);
             }
           });
       return kTfLiteOk;
@@ -992,7 +1045,7 @@ class SparseSdpaKernel : public QsaDelegateKernel::Impl {
             SdpaScratch& s = scratch[thread];
             const int h = static_cast<int>(item / chunks);
             const size_t c = item % chunks;
-            LoadQuery(g, q, b, sq, h, &s);
+            LoadQuery(g, q, b, sq, h, query_scale, &s);
             SoftmaxState st = StateView(g, partials.data() + item * state_size);
             ResetState(g, &st);
             const size_t seg_count = chunk_offsets[c + 1] - chunk_offsets[c];
@@ -1025,7 +1078,7 @@ class SparseSdpaKernel : public QsaDelegateKernel::Impl {
             merged.m[gi] = m;
           }
         }
-        WriteOutput(g, out, b, sq, h, merged);
+        WriteOutput(g, out, b, sq, h, v_scale, merged);
       }
     }
     return kTfLiteOk;

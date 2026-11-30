@@ -25,6 +25,7 @@ limitations under the License.
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <numeric>
 #include <random>
@@ -139,6 +140,30 @@ class CompositeModel {
     return id;
   }
 
+  int AddQuantizedInput(TfLiteType type, const std::vector<int>& shape,
+                        const std::vector<float>& scales,
+                        const std::vector<int>& zero_points,
+                        int quantized_dimension = 0) {
+    TfLiteQuantization quant{};
+    quant.type = kTfLiteAffineQuantization;
+    auto* affine = static_cast<TfLiteAffineQuantization*>(
+        std::malloc(sizeof(TfLiteAffineQuantization)));
+    affine->scale = TfLiteFloatArrayCreate(static_cast<int>(scales.size()));
+    for (size_t i = 0; i < scales.size(); ++i) {
+      affine->scale->data[i] = scales[i];
+    }
+    affine->zero_point =
+        TfLiteIntArrayCreate(static_cast<int>(zero_points.size()));
+    for (size_t i = 0; i < zero_points.size(); ++i) {
+      affine->zero_point->data[i] = zero_points[i];
+    }
+    affine->quantized_dimension = quantized_dimension;
+    quant.params = affine;
+    const int id = AddTensor(type, shape, quant);
+    inputs_.push_back(id);
+    return id;
+  }
+
   int AddOutput(TfLiteType type, const std::vector<int>& shape) {
     const int id = AddTensor(type, shape);
     outputs_.push_back(id);
@@ -237,6 +262,13 @@ class CompositeModel {
     std::memcpy(t->data.raw, values.data(), values.size() * sizeof(int32_t));
   }
 
+  void SetInt8(int id, const std::vector<int8_t>& values) {
+    TfLiteTensor* t = interpreter_->tensor(id);
+    ASSERT_EQ(t->type, kTfLiteInt8);
+    ASSERT_EQ(values.size(), Product(Shape(id)));
+    std::memcpy(t->data.raw, values.data(), values.size() * sizeof(int8_t));
+  }
+
   std::vector<float> GetFloat(int id) {
     const TfLiteTensor* t = interpreter_->tensor(id);
     const size_t n = Product(Shape(id));
@@ -260,12 +292,13 @@ class CompositeModel {
   }
 
  private:
-  int AddTensor(TfLiteType type, const std::vector<int>& shape) {
+  int AddTensor(TfLiteType type, const std::vector<int>& shape,
+                TfLiteQuantization quant = TfLiteQuantization{}) {
     int id = -1;
     EXPECT_EQ(interpreter_->AddTensors(1, &id), kTfLiteOk);
-    EXPECT_EQ(interpreter_->SetTensorParametersReadWrite(id, type, "", shape,
-                                                         TfLiteQuantization{}),
-              kTfLiteOk);
+    EXPECT_EQ(
+        interpreter_->SetTensorParametersReadWrite(id, type, "", shape, quant),
+        kTfLiteOk);
     return id;
   }
 
@@ -561,6 +594,150 @@ TEST(QsaSparseSdpaTest, Fp16MaskAndMaxBlocksSmallerThanTopk) {
   c.block_topk = 8;
   c.pos0 = 13;
   RunSparseSdpaTest(c);
+}
+
+void RunSparseSdpaInt8KvTest(const SdpaConfig& c, float k_scale, float v_scale,
+                             int valid_rows = -1) {
+  if (valid_rows < 0) valid_rows = c.seq_len;
+  std::mt19937 rng(5678 + c.seq_len * 11 + c.kv_len);
+  const int T = c.kv_len, D = c.head_dim, S = c.seq_len;
+  const int max_blocks = T / c.ratio;
+  const float scale = 1.0f / std::sqrt(static_cast<float>(D));
+  const int B = c.batch;
+  const std::vector<int> k_shape =
+      c.k_ts_idx == 2 ? std::vector<int>{B, c.num_kv_heads, T, D}
+                      : std::vector<int>{B, c.num_kv_heads, D, T};
+  const std::vector<int> v_shape =
+      c.v_ts_idx == 3 ? std::vector<int>{B, c.num_kv_heads, D, T}
+                      : std::vector<int>{B, c.num_kv_heads, T, D};
+
+  CompositeModel model;
+  const int q_id = model.AddInput(c.type, {B, c.num_q_heads, S, D});
+  const int k_id =
+      model.AddQuantizedInput(kTfLiteInt8, k_shape, {k_scale}, {0});
+  const int v_id =
+      model.AddQuantizedInput(kTfLiteInt8, v_shape, {v_scale}, {0});
+  const int topk_id = model.AddInput(kTfLiteInt32, {B, S, c.block_topk});
+  const int mask_id = model.AddInput(c.mask_type, {1, 1, S, T});
+  const int out_id = model.AddOutput(c.type, {B, S, c.num_q_heads, D});
+  model.Build("odml.sparse_sdpa_transposed", SdpaAttributes(c, scale));
+  model.Delegate(c.num_threads);
+  model.Allocate();
+
+  const std::vector<float> q =
+      RandomValues(rng, Product({B, c.num_q_heads, S, D}), c.type, -2.0f, 2.0f);
+  std::uniform_int_distribution<int> i8_dist(-128, 127);
+  std::vector<int8_t> k_i8(Product(k_shape));
+  std::vector<float> k_dequant(k_i8.size());
+  for (size_t i = 0; i < k_i8.size(); ++i) {
+    k_i8[i] = static_cast<int8_t>(i8_dist(rng));
+    k_dequant[i] = static_cast<float>(k_i8[i]) * k_scale;
+  }
+  std::vector<int8_t> v_i8(Product(v_shape));
+  std::vector<float> v_dequant(v_i8.size());
+  for (size_t i = 0; i < v_i8.size(); ++i) {
+    v_i8[i] = static_cast<int8_t>(i8_dist(rng));
+    v_dequant[i] = static_cast<float>(v_i8[i]) * v_scale;
+  }
+  const std::vector<bool> vis = CausalMask(S, T, c.pos0, valid_rows);
+  std::vector<int32_t> topk(static_cast<size_t>(B) * S * c.block_topk, -1);
+  for (int row = 0; row < B * S; ++row) {
+    const int s = row % S;
+    std::vector<int> complete;
+    for (int j = 0; j < max_blocks; ++j) {
+      bool all = true;
+      for (int r = 0; r < c.ratio; ++r) {
+        all = all && vis[static_cast<size_t>(s) * T + j * c.ratio + r];
+      }
+      if (all) complete.push_back(j);
+    }
+    std::shuffle(complete.begin(), complete.end(), rng);
+    const int n = std::min<int>(complete.size(), c.block_topk - 2);
+    for (int i = 0; i < n; ++i) {
+      topk[static_cast<size_t>(row) * c.block_topk + i] = complete[i];
+    }
+    if (s % 2 == 1) {
+      topk[static_cast<size_t>(row) * c.block_topk + n] = max_blocks - 1;
+    }
+  }
+  std::vector<float> mask_f(vis.size());
+  for (size_t i = 0; i < vis.size(); ++i) mask_f[i] = vis[i] ? 0.0f : kMaskFill;
+
+  model.SetFloat(q_id, q);
+  model.SetInt8(k_id, k_i8);
+  model.SetInt8(v_id, v_i8);
+  model.SetInt32(topk_id, topk);
+  if (c.mask_type == kTfLiteBool) {
+    model.SetBool(mask_id, vis);
+  } else {
+    model.SetFloat(mask_id, mask_f);
+  }
+  model.Invoke();
+
+  auto slice = [](const auto& v, int b, int num_batches) {
+    const size_t n = v.size() / num_batches;
+    return std::vector<typename std::decay_t<decltype(v)>::value_type>(
+        v.begin() + b * n, v.begin() + (b + 1) * n);
+  };
+  std::vector<float> expected;
+  for (int b = 0; b < B; ++b) {
+    const std::vector<float> out_b =
+        ReferenceSparseSdpa(c, scale, slice(q, b, B), slice(k_dequant, b, B),
+                            slice(v_dequant, b, B), slice(topk, b, B), vis);
+    expected.insert(expected.end(), out_b.begin(), out_b.end());
+  }
+  const std::vector<float> actual = model.GetFloat(out_id);
+  ASSERT_EQ(actual.size(), expected.size());
+  const float tol = c.type == kTfLiteFloat16 ? 2e-3f : 1e-5f;
+  for (size_t i = 0; i < expected.size(); ++i) {
+    EXPECT_NEAR(actual[i], expected[i],
+                tol * std::max(1.0f, std::fabs(expected[i])))
+        << "at " << i;
+  }
+}
+
+TEST(QsaSparseSdpaTest, DecodeInt8KvFp16) {
+  SdpaConfig c;
+  RunSparseSdpaInt8KvTest(c, /*k_scale=*/0.0311f, /*v_scale=*/0.0217f);
+}
+
+TEST(QsaSparseSdpaTest, DecodeInt8KvLongContextSplitsRows) {
+  SdpaConfig c;
+  c.type = kTfLiteFloat32;
+  c.kv_len = 4096 + 2;
+  c.head_dim = 64;
+  c.block_topk = 128;
+  c.pos0 = 3000;
+  RunSparseSdpaInt8KvTest(c, /*k_scale=*/0.0195f, /*v_scale=*/0.0413f);
+}
+
+TEST(QsaSparseSdpaTest, PrefillInt8KvFp32FloatMask) {
+  SdpaConfig c;
+  c.batch = 2;
+  c.type = kTfLiteFloat32;
+  c.mask_type = kTfLiteFloat32;
+  c.seq_len = 5;
+  c.pos0 = 70;
+  RunSparseSdpaInt8KvTest(c, /*k_scale=*/0.025f, /*v_scale=*/0.015f);
+}
+
+TEST(QsaSparseSdpaTest, PrefillInt8KvTransposedLayouts) {
+  SdpaConfig c;
+  c.type = kTfLiteFloat16;
+  c.mask_type = kTfLiteFloat16;
+  c.seq_len = 5;
+  c.pos0 = 60;
+  c.k_ts_idx = 3;
+  c.v_ts_idx = 2;
+  RunSparseSdpaInt8KvTest(c, /*k_scale=*/0.03f, /*v_scale=*/0.02f,
+                          /*valid_rows=*/4);
+}
+
+TEST(QsaSparseSdpaTest, Int8KvEmptyRowProducesZeros) {
+  SdpaConfig c;
+  c.seq_len = 2;
+  c.pos0 = -1;
+  RunSparseSdpaInt8KvTest(c, /*k_scale=*/0.02f, /*v_scale=*/0.05f);
 }
 
 // ---------------------------------------------------------------------------
@@ -933,6 +1110,78 @@ TEST(QsaDelegateKernelTest, InvalidAttributesAreNotDelegated) {
     model.AddOutput(c.type, {1, 1, c.num_q_heads, c.head_dim});
     model.Build("odml.sparse_sdpa_transposed", SdpaAttributes(c, 0.25f));
     EXPECT_FALSE(model.TryDelegate(/*num_threads=*/1));
+  }
+}
+
+TEST(QsaDelegateKernelTest, InvalidInt8KvQuantizationIsNotDelegated) {
+  const SdpaConfig c;
+  const std::vector<int> q_shape = {1, c.num_q_heads, 1, c.head_dim};
+  const std::vector<int> k_shape = {1, c.num_kv_heads, c.kv_len, c.head_dim};
+  const std::vector<int> v_shape = {1, c.num_kv_heads, c.head_dim, c.kv_len};
+  const std::vector<uint8_t> attrs = SdpaAttributes(c, 0.25f);
+
+  auto finish_and_expect_rejected = [&](CompositeModel& model) {
+    model.AddInput(kTfLiteInt32, {1, 1, c.block_topk});
+    model.AddInput(kTfLiteBool, {1, 1, 1, c.kv_len});
+    model.AddOutput(c.type, {1, 1, c.num_q_heads, c.head_dim});
+    model.Build("odml.sparse_sdpa_transposed", attrs);
+    EXPECT_FALSE(model.TryDelegate(/*num_threads=*/1));
+  };
+
+  // Mismatched K/V dtypes (int8 K + fp16 V, and fp16 K + int8 V).
+  {
+    CompositeModel model;
+    model.AddInput(c.type, q_shape);
+    model.AddQuantizedInput(kTfLiteInt8, k_shape, {0.02f}, {0});
+    model.AddInput(c.type, v_shape);
+    finish_and_expect_rejected(model);
+  }
+  {
+    CompositeModel model;
+    model.AddInput(c.type, q_shape);
+    model.AddInput(c.type, k_shape);
+    model.AddQuantizedInput(kTfLiteInt8, v_shape, {0.02f}, {0});
+    finish_and_expect_rejected(model);
+  }
+
+  // Non-zero zero_point.
+  for (const int zp : {1, -5}) {
+    CompositeModel model;
+    model.AddInput(c.type, q_shape);
+    model.AddQuantizedInput(kTfLiteInt8, k_shape, {0.02f}, {zp});
+    model.AddQuantizedInput(kTfLiteInt8, v_shape, {0.02f}, {0});
+    finish_and_expect_rejected(model);
+  }
+
+  // Non-positive or non-finite scale.
+  for (const float bad_scale :
+       {0.0f, -0.05f, std::numeric_limits<float>::quiet_NaN(),
+        std::numeric_limits<float>::infinity()}) {
+    CompositeModel model;
+    model.AddInput(c.type, q_shape);
+    model.AddQuantizedInput(kTfLiteInt8, k_shape, {0.02f}, {0});
+    model.AddQuantizedInput(kTfLiteInt8, v_shape, {bad_scale}, {0});
+    finish_and_expect_rejected(model);
+  }
+
+  // Per-channel quantization (multiple scales).
+  {
+    CompositeModel model;
+    model.AddInput(c.type, q_shape);
+    model.AddQuantizedInput(kTfLiteInt8, k_shape, {0.02f, 0.03f}, {0, 0},
+                            /*quantized_dimension=*/1);
+    model.AddQuantizedInput(kTfLiteInt8, v_shape, {0.02f, 0.03f}, {0, 0},
+                            /*quantized_dimension=*/1);
+    finish_and_expect_rejected(model);
+  }
+
+  // Missing quantization parameters on INT8 tensors.
+  {
+    CompositeModel model;
+    model.AddInput(c.type, q_shape);
+    model.AddInput(kTfLiteInt8, k_shape);
+    model.AddInput(kTfLiteInt8, v_shape);
+    finish_and_expect_rejected(model);
   }
 }
 
