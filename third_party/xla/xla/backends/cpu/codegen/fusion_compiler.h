@@ -53,6 +53,7 @@ class FusionCompiler {
     // Target CPU codegen capabilities (such as native 16 byte aligned 128 bit
     // atomics) derived from the target machine compiling the resulting module.
     CpuDeviceSpec cpu_device_spec;
+    bool enable_msan = false;
   };
 
   FusionCompiler(mlir::MLIRContext* context, Options options,

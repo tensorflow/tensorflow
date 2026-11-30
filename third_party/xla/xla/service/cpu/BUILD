@@ -930,10 +930,13 @@ cc_library(
     hdrs = ["parallel_task_assignment.h"],
     deps = [
         ":backend_config_proto_cc",
+        ":cpu_options",
         ":ir_emission_utils",
         "//xla:shape_util",
         "//xla:util",
+        "//xla:xla_data_proto_cc",
         "//xla/backends/cpu/codegen:target_machine_features",
+        "//xla/backends/cpu/codegen/tiled:tiled_fusion_emitter",
         "//xla/hlo/ir:hlo",
         "//xla/hlo/pass:hlo_pass",
         "//xla/service:hlo_cost_analysis",
@@ -945,6 +948,7 @@ cc_library(
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
+        "@tsl//tsl/platform",
         "@tsl//tsl/platform:platform_port",
     ],
 )
@@ -955,6 +959,7 @@ xla_cc_test(
     deps = [
         ":backend_config_proto_cc",
         ":cpu_executable",
+        ":cpu_options",
         ":parallel_task_assignment",
         ":target_machine_features_stub",
         "//xla/backends/cpu/codegen:target_machine_features",

@@ -19,6 +19,7 @@ limitations under the License.
 #include <cmath>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -30,18 +31,23 @@ limitations under the License.
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
 #include "xla/backends/cpu/codegen/target_machine_features.h"
+#include "xla/backends/cpu/codegen/tiled/tiled_fusion_emitter.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/service/cpu/backend_config.pb.h"
+#include "xla/service/cpu/cpu_options.h"
 #include "xla/service/cpu/ir_emission_utils.h"
 #include "xla/service/hlo_cost_analysis.h"
 #include "xla/shape.h"
 #include "xla/shape_partition.h"
+#include "xla/shape_util.h"
 #include "xla/util.h"
+#include "xla/xla_data.pb.h"
 #include "tsl/platform/cpu_info.h"
+#include "tsl/platform/platform.h"
 
 namespace xla::cpu {
 namespace {
@@ -65,6 +71,81 @@ bool MayBeImplementedAsInPlaceDynamicUpdateSlice(const HloInstruction* instr) {
   }
 
   return false;
+}
+
+// Returns the parallel task count for a wrapped single-dot tiled GEMV or GEMM
+// `kLoop` fusion (`FusionWrapper`), matching `DotOpEmitter`'s task heuristics:
+//  - Inner GEMV: at least `kFmaPerTask` FMAs per task, capped at 8 tasks.
+//  - Inner GEMM: 1 task per inner GEMM.
+//  - Batched dots: parallelize across batch dimensions only when an inner
+//    operand exceeds `kParallelBatchThreshold` elements.
+// Returns `std::nullopt` for non-dot fusions and dots lowered via the naive
+// loop emitter so they continue using the cost model.
+std::optional<int64_t> GetTiledDotParallelTaskCount(
+    const HloInstruction& instruction, int64_t max_parallelism) {
+  static constexpr int64_t kParallelBatchThreshold = 32768;
+  static constexpr int64_t kMaxGemvTasks = 8;
+  static constexpr int64_t kFmaPerTask = [] {
+    if constexpr (tsl::kIsDebugBuild) {
+      return int64_t{1} << 12;  // 4096 FMA/task
+    } else {
+      return int64_t{1} << 17;  // 128K FMA/task (~512KB of f32)
+    }
+  }();
+
+  if (!instruction.IsLoopFusion()) {
+    return std::nullopt;
+  }
+  if (instruction.GetModule() != nullptr &&
+      !options::EnableTiledEmitter(instruction.GetModule()->config())) {
+    return std::nullopt;
+  }
+
+  const HloInstruction* dot = nullptr;
+  for (const HloInstruction* instr : instruction.fused_instructions()) {
+    if (instr->opcode() == HloOpcode::kParameter) {
+      continue;
+    }
+    if (instr->opcode() != HloOpcode::kDot || dot != nullptr) {
+      return std::nullopt;
+    }
+    dot = instr;
+  }
+  if (dot == nullptr || !IsSupportedTiledDot(*dot)) {
+    return std::nullopt;
+  }
+
+  const Shape& lhs_shape = dot->operand(0)->shape();
+  const Shape& rhs_shape = dot->operand(1)->shape();
+  const DotDimensionNumbers& dnums = dot->dot_dimension_numbers();
+
+  int64_t batch_size = 1;
+  for (int64_t dim : dnums.lhs_batch_dimensions()) {
+    batch_size *= lhs_shape.dimensions(dim);
+  }
+  int64_t k = lhs_shape.dimensions(dnums.lhs_contracting_dimensions(0));
+  int64_t inner_lhs_elements = ShapeUtil::ElementsIn(lhs_shape) / batch_size;
+  int64_t inner_rhs_elements = ShapeUtil::ElementsIn(rhs_shape) / batch_size;
+  int64_t lhs_free_size = inner_lhs_elements / k;
+  int64_t rhs_free_size = inner_rhs_elements / k;
+
+  int64_t inner_tasks = 1;
+  if (lhs_free_size == 1 || rhs_free_size == 1) {
+    int64_t m = std::max(lhs_free_size, rhs_free_size);
+    int64_t m_per_task = CeilOfRatio(kFmaPerTask, k);
+    inner_tasks = std::min(CeilOfRatio(m, m_per_task), kMaxGemvTasks);
+  }
+
+  max_parallelism = std::max<int64_t>(1, max_parallelism);
+  int64_t capped_inner = std::min(inner_tasks, max_parallelism);
+  if (batch_size > 1 && (inner_lhs_elements > kParallelBatchThreshold ||
+                         inner_rhs_elements > kParallelBatchThreshold)) {
+    if (batch_size >= CeilOfRatio(max_parallelism, capped_inner)) {
+      return max_parallelism;
+    }
+    return batch_size * capped_inner;
+  }
+  return capped_inner;
 }
 
 }  // namespace
@@ -152,7 +233,8 @@ ParallelTaskAssignment::ParallelTaskAssignment(
     const int64_t max_parallelism,
     const HloCostAnalysis::ShapeSizeFunction& shape_size, HloModule* module,
     const TargetMachineFeatures* target_machine_features)
-    : target_machine_features_(*target_machine_features) {
+    : max_parallelism_(max_parallelism),
+      target_machine_features_(*target_machine_features) {
   VLOG(1) << "ParallelTaskAssignment max_parallelism: " << max_parallelism;
   // Run cost analysis on 'module'.
   auto cost_analysis = std::make_unique<HloCostAnalysis>(shape_size);
@@ -204,6 +286,11 @@ int64_t ParallelTaskAssignment::GetTargetParallelTaskCount(
 
   if (instruction->shape().IsTuple() && !instruction->IsLoopFusion()) {
     return 1;
+  }
+
+  if (std::optional<int64_t> dot_tasks =
+          GetTiledDotParallelTaskCount(*instruction, max_parallelism_)) {
+    return *dot_tasks;
   }
 
   // Only allow instructions that can be trivially parallelized (where all

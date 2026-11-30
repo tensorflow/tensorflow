@@ -1,0 +1,26 @@
+// RUN: fusion_to_xtile %s --xla_cpu_prefer_vector_width=256 \
+// RUN:   | fusion_compiler_opt --xtile-cpu-xtile-to-vector --xla-simplify-arith \
+// RUN:   | FileCheck %s --check-prefix=CHECK-VECTOR
+// RUN: fusion_to_xtile %s --xla_cpu_prefer_vector_width=256 \
+// RUN:   | fusion_compiler_opt --xtile-cpu-xtile-to-vector --xtile-cpu-vector-to-llvm \
+// RUN:   | FileCheck %s --check-prefix=CHECK-LLVM
+// RUN: test_correctness %s --abs_error_bound=1e-4 --rel_error_bound=1e-6
+
+fusion {
+  p0 = f32[29,67] parameter(0)
+  p1 = f32[67,93] parameter(1)
+  ROOT dot = f32[29,93] dot(p0, p1),
+    lhs_contracting_dims={1}, rhs_contracting_dims={0}
+}
+
+// CHECK-VECTOR-LABEL: @wrapped_fusion
+// CHECK-VECTOR: vector.contract {indexing_maps = [{{.*}}], iterator_types = ["reduction", "parallel", "parallel"], kind = #vector.kind<add>} %{{.*}}, %{{.*}}, %{{.*}} : vector<8x8xf32>, vector<8x8xf32> into vector<8x8xf32>
+
+ENTRY main {
+  p0 = f32[29,67] parameter(0)
+  p1 = f32[67,93] parameter(1)
+  ROOT fusion = f32[29,93] fusion(p0, p1), kind=kLoop, calls=fusion
+}
+
+// CHECK-LLVM-LABEL: llvm.func internal @wrapped_fusion_impl
+// CHECK-LLVM-NOT: llvm.alloc

@@ -28,6 +28,7 @@ limitations under the License.
 #include "xla/hlo/testlib/test.h"
 #include "xla/service/cpu/backend_config.pb.h"
 #include "xla/service/cpu/cpu_executable.h"
+#include "xla/service/cpu/cpu_options.h"
 #include "xla/service/cpu/target_machine_features_stub.h"
 #include "xla/service/hlo_cost_analysis.h"
 
@@ -325,6 +326,249 @@ TEST_F(ParallelTaskAssignmentTest, SkipsScatterLoopFusion) {
                        ParseAndReturnVerifiedModule(kHlo));
   ASSERT_OK_AND_ASSIGN(bool changed, RunParallelTaskAssigner(m.get()));
   EXPECT_FALSE(changed);
+}
+
+TEST_F(ParallelTaskAssignmentTest, WrappedSmallGemmFusionsNotParallelized) {
+  static constexpr absl::string_view kSmallGemmCases[] = {
+      R"hlo(
+      HloModule m
+      wrapped_dot {
+        lhs = f32[32,128] parameter(0)
+        rhs = f32[128,128] parameter(1)
+        ROOT dot = f32[32,128] dot(lhs, rhs),
+          lhs_contracting_dims={1}, rhs_contracting_dims={0}
+      }
+      ENTRY main {
+        p0 = f32[32,128] parameter(0)
+        p1 = f32[128,128] parameter(1)
+        ROOT fusion = f32[32,128] fusion(p0, p1), kind=kLoop, calls=wrapped_dot
+      }
+      )hlo",
+      R"hlo(
+      HloModule m
+      wrapped_dot {
+        lhs = f32[4,32,32] parameter(0)
+        rhs = f32[4,32,32] parameter(1)
+        ROOT dot = f32[4,32,32] dot(lhs, rhs),
+          lhs_batch_dims={0}, rhs_batch_dims={0},
+          lhs_contracting_dims={2}, rhs_contracting_dims={1}
+      }
+      ENTRY main {
+        p0 = f32[4,32,32] parameter(0)
+        p1 = f32[4,32,32] parameter(1)
+        ROOT fusion = f32[4,32,32] fusion(p0, p1), kind=kLoop, calls=wrapped_dot
+      }
+      )hlo",
+  };
+  for (absl::string_view hlo_string : kSmallGemmCases) {
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> m,
+                         ParseAndReturnVerifiedModule(hlo_string));
+    ASSERT_OK_AND_ASSIGN(bool changed, RunParallelTaskAssigner(m.get()));
+    EXPECT_FALSE(changed) << hlo_string;
+  }
+}
+
+TEST_F(ParallelTaskAssignmentTest,
+       WrappedLargeBatchedGemmFusionParallelizedAcrossBatch) {
+  constexpr absl::string_view hlo_string = R"hlo(
+    HloModule m
+    wrapped_dot {
+      lhs = f32[4,256,256] parameter(0)
+      rhs = f32[4,256,256] parameter(1)
+      ROOT dot = f32[4,256,256] dot(lhs, rhs),
+        lhs_batch_dims={0}, rhs_batch_dims={0},
+        lhs_contracting_dims={2}, rhs_contracting_dims={1}
+    }
+    ENTRY main {
+      p0 = f32[4,256,256] parameter(0)
+      p1 = f32[4,256,256] parameter(1)
+      ROOT fusion = f32[4,256,256] fusion(p0, p1), kind=kLoop, calls=wrapped_dot
+    }
+  )hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> m,
+                       ParseAndReturnVerifiedModule(hlo_string));
+  ASSERT_OK_AND_ASSIGN(bool changed, RunParallelTaskAssigner(m.get()));
+  EXPECT_TRUE(changed);
+  HloInstruction* fusion = m->entry_computation()->root_instruction();
+  ASSERT_OK_AND_ASSIGN(auto backend_config,
+                       fusion->backend_config<cpu::BackendConfig>());
+  ASSERT_EQ(backend_config.outer_dimension_partitions_size(), 1);
+  EXPECT_EQ(backend_config.outer_dimension_partitions(0), 4);
+}
+
+TEST_F(ParallelTaskAssignmentTest, WrappedSmallGemvFusionNotParallelized) {
+  constexpr absl::string_view hlo_string = R"hlo(
+    HloModule m
+    wrapped_dot {
+      lhs = f32[64,32] parameter(0)
+      rhs = f32[32] parameter(1)
+      ROOT dot = f32[64] dot(lhs, rhs),
+        lhs_contracting_dims={1}, rhs_contracting_dims={0}
+    }
+    ENTRY main {
+      p0 = f32[64,32] parameter(0)
+      p1 = f32[32] parameter(1)
+      ROOT fusion = f32[64] fusion(p0, p1), kind=kLoop, calls=wrapped_dot
+    }
+  )hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> m,
+                       ParseAndReturnVerifiedModule(hlo_string));
+  ASSERT_OK_AND_ASSIGN(bool changed, RunParallelTaskAssigner(m.get()));
+  EXPECT_FALSE(changed);
+}
+
+TEST_F(ParallelTaskAssignmentTest, WrappedLargeGemvFusionCappedAtEightTasks) {
+  constexpr absl::string_view hlo_string = R"hlo(
+    HloModule m
+    wrapped_dot {
+      lhs = f32[1,64] parameter(0)
+      rhs = f32[64,262144] parameter(1)
+      ROOT dot = f32[1,262144] dot(lhs, rhs),
+        lhs_contracting_dims={1}, rhs_contracting_dims={0}
+    }
+    ENTRY main {
+      p0 = f32[1,64] parameter(0)
+      p1 = f32[64,262144] parameter(1)
+      ROOT fusion = f32[1,262144] fusion(p0, p1), kind=kLoop, calls=wrapped_dot
+    }
+  )hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> m,
+                       ParseAndReturnVerifiedModule(hlo_string));
+  ASSERT_OK_AND_ASSIGN(bool changed, RunParallelTaskAssigner(m.get()));
+  EXPECT_TRUE(changed);
+  HloInstruction* fusion = m->entry_computation()->root_instruction();
+  ASSERT_OK_AND_ASSIGN(auto backend_config,
+                       fusion->backend_config<cpu::BackendConfig>());
+  ASSERT_EQ(backend_config.outer_dimension_partitions_size(), 2);
+  EXPECT_EQ(backend_config.outer_dimension_partitions(0), 1);
+  EXPECT_EQ(backend_config.outer_dimension_partitions(1), 8);
+}
+
+TEST_F(ParallelTaskAssignmentTest, WrappedMediumGemvFusionParallelized) {
+  constexpr absl::string_view hlo_string = R"hlo(
+    HloModule m
+    wrapped_dot {
+      lhs = f32[3616,192] parameter(0)
+      rhs = f32[192,1] parameter(1)
+      ROOT dot = f32[3616,1] dot(lhs, rhs),
+        lhs_contracting_dims={1}, rhs_contracting_dims={0}
+    }
+    ENTRY main {
+      p0 = f32[3616,192] parameter(0)
+      p1 = f32[192,1] parameter(1)
+      ROOT fusion = f32[3616,1] fusion(p0, p1), kind=kLoop, calls=wrapped_dot
+    }
+  )hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> m,
+                       ParseAndReturnVerifiedModule(hlo_string));
+  ASSERT_OK_AND_ASSIGN(bool changed, RunParallelTaskAssigner(m.get()));
+  EXPECT_TRUE(changed);
+  HloInstruction* fusion = m->entry_computation()->root_instruction();
+  ASSERT_OK_AND_ASSIGN(auto backend_config,
+                       fusion->backend_config<cpu::BackendConfig>());
+  ASSERT_EQ(backend_config.outer_dimension_partitions_size(), 1);
+  EXPECT_GE(backend_config.outer_dimension_partitions(0), 6);
+  EXPECT_LE(backend_config.outer_dimension_partitions(0), 8);
+}
+
+TEST_F(ParallelTaskAssignmentTest,
+       WrappedBatchedLargeGemvParallelizedAcrossBatchAndInner) {
+  constexpr absl::string_view hlo_string = R"hlo(
+    HloModule m
+    wrapped_dot {
+      lhs = f32[2,262144,64] parameter(0)
+      rhs = f32[2,64] parameter(1)
+      ROOT dot = f32[2,262144] dot(lhs, rhs),
+        lhs_batch_dims={0}, rhs_batch_dims={0},
+        lhs_contracting_dims={2}, rhs_contracting_dims={1}
+    }
+    ENTRY main {
+      p0 = f32[2,262144,64] parameter(0)
+      p1 = f32[2,64] parameter(1)
+      ROOT fusion = f32[2,262144] fusion(p0, p1), kind=kLoop, calls=wrapped_dot
+    }
+  )hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> m,
+                       ParseAndReturnVerifiedModule(hlo_string));
+  ASSERT_OK_AND_ASSIGN(bool changed, RunParallelTaskAssigner(m.get()));
+  EXPECT_TRUE(changed);
+  HloInstruction* fusion = m->entry_computation()->root_instruction();
+  ASSERT_OK_AND_ASSIGN(auto backend_config,
+                       fusion->backend_config<cpu::BackendConfig>());
+  ASSERT_EQ(backend_config.outer_dimension_partitions_size(), 2);
+  EXPECT_EQ(backend_config.outer_dimension_partitions(0) *
+                backend_config.outer_dimension_partitions(1),
+            max_parallelism_);
+}
+
+TEST_F(ParallelTaskAssignmentTest, WrappedLargeNonTiledGemmStillUsesCostModel) {
+  constexpr absl::string_view hlo_string = R"hlo(
+    HloModule m
+    wrapped_dot {
+      lhs = s8[512,512] parameter(0)
+      rhs = s8[512,512] parameter(1)
+      ROOT dot = s8[512,512] dot(lhs, rhs),
+        lhs_contracting_dims={1}, rhs_contracting_dims={0}
+    }
+    ENTRY main {
+      p0 = s8[512,512] parameter(0)
+      p1 = s8[512,512] parameter(1)
+      ROOT fusion = s8[512,512] fusion(p0, p1), kind=kLoop, calls=wrapped_dot
+    }
+  )hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> m,
+                       ParseAndReturnVerifiedModule(hlo_string));
+  ASSERT_OK_AND_ASSIGN(bool changed, RunParallelTaskAssigner(m.get()));
+  EXPECT_TRUE(changed);
+}
+
+TEST_F(ParallelTaskAssignmentTest,
+       WrappedDotUsesCostModelWhenTiledEmitterDisabled) {
+  constexpr absl::string_view hlo_string = R"hlo(
+    HloModule m
+    wrapped_dot {
+      lhs = f32[32,128] parameter(0)
+      rhs = f32[128,128] parameter(1)
+      ROOT dot = f32[32,128] dot(lhs, rhs),
+        lhs_contracting_dims={1}, rhs_contracting_dims={0}
+    }
+    ENTRY main {
+      p0 = f32[32,128] parameter(0)
+      p1 = f32[128,128] parameter(1)
+      ROOT fusion = f32[32,128] fusion(p0, p1), kind=kLoop, calls=wrapped_dot
+    }
+  )hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> m,
+                       ParseAndReturnVerifiedModule(hlo_string));
+  m->mutable_config()
+      .mutable_debug_options()
+      .mutable_xla_backend_extra_options()
+      ->emplace(std::string(cpu::options::kDisableTiledEmitter), "");
+  ASSERT_OK_AND_ASSIGN(bool changed, RunParallelTaskAssigner(m.get()));
+  EXPECT_TRUE(changed);
+}
+
+TEST_F(ParallelTaskAssignmentTest,
+       WrappedDotWithNonDefaultPrecisionUsesCostModel) {
+  constexpr absl::string_view hlo_string = R"hlo(
+    HloModule m
+    wrapped_dot {
+      lhs = f32[32,128] parameter(0)
+      rhs = f32[128,128] parameter(1)
+      ROOT dot = f32[32,128] dot(lhs, rhs),
+        lhs_contracting_dims={1}, rhs_contracting_dims={0},
+        operand_precision={high,high}
+    }
+    ENTRY main {
+      p0 = f32[32,128] parameter(0)
+      p1 = f32[128,128] parameter(1)
+      ROOT fusion = f32[32,128] fusion(p0, p1), kind=kLoop, calls=wrapped_dot
+    }
+  )hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> m,
+                       ParseAndReturnVerifiedModule(hlo_string));
+  ASSERT_OK_AND_ASSIGN(bool changed, RunParallelTaskAssigner(m.get()));
+  EXPECT_TRUE(changed);
 }
 
 }  // namespace

@@ -58,6 +58,7 @@ class ParallelTaskAssignment {
   int64_t GetTargetParallelTaskCount(HloInstruction* instruction);
 
  private:
+  int64_t max_parallelism_;
   std::unique_ptr<ParallelCostModel> cost_model_;
   const TargetMachineFeatures& target_machine_features_;
 };

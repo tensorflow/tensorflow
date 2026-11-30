@@ -25,6 +25,7 @@ limitations under the License.
 #include "xla/codegen/kernel_definition.h"
 #include "xla/codegen/mlir_kernel_source.h"
 #include "xla/codegen/xtile/block_level_parameters.h"
+#include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/service/buffer_assignment.h"
 #include "xla/xla_data.pb.h"
@@ -32,6 +33,10 @@ limitations under the License.
 namespace xla::cpu {
 
 bool IsSupportedTilingType(PrimitiveType type);
+
+// Returns true if `dot` is a GEMV or GEMM dot supported by the tiled CPU
+// emitter.
+bool IsSupportedTiledDot(const HloInstruction& dot);
 
 struct TiledEmissionResult {
   absl::StatusOr<KernelDefinition<MlirKernelSource>> kernel;

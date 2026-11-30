@@ -83,6 +83,7 @@ cc_library(
         "//xla/service:algorithm_util",
         "//xla/service:decision",
         "//xla/service:hlo_module_config",
+        "//xla/service/cpu:cpu_options",
         "//xla/service/cpu:dot_op_emitter",
         "//xla/service/cpu:ir_emission_utils",
         "@com_google_absl//absl/log",
