@@ -17,7 +17,7 @@
 // RUN: | FileCheck %s --check-prefixes=CHECK,CHECK-GPU
 
 // RUN: emitters_opt %s --allow-unregistered-dialect -split-input-file \
-// RUN: -xla-cpu-lower-tensors \
+// RUN: -xla-cpu-lower-tensors="max_atomic_store_bit_width=64 max_atomic_rmw_bit_width=64" \
 // RUN: | FileCheck %s --check-prefixes=CHECK,CHECK-CPU
 
 // RUN: emitters_opt %s --allow-unregistered-dialect -split-input-file \

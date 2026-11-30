@@ -46,12 +46,12 @@ def LowerTensorsPass : Pass<"xla-cpu-lower-tensors", "mlir::ModuleOp"> {
   }];
 
   let options = [
-    Option<"has_atomic_cmpxchg_128_", "has_atomic_cmpxchg_128",
-           "bool", "false",
-           "Whether the target CPU supports native 16 byte aligned 128 bit atomic cmpxchg.">,
-    Option<"has_atomic_load_store_128_", "has_atomic_load_store_128",
-           "bool", "false",
-           "Whether the target CPU supports native 16 byte aligned 128 bit monotonic atomic load and store.">,
+    Option<"max_atomic_store_bit_width_", "max_atomic_store_bit_width",
+           "int64_t", "0",
+           "Maximum bit width (0, 32, 64, or 128) for inline direct monotonic atomic stores.">,
+    Option<"max_atomic_rmw_bit_width_", "max_atomic_rmw_bit_width",
+           "int64_t", "0",
+           "Maximum bit width (0, 32, 64, or 128) for inline atomicrmw and cmpxchg operations.">,
   ];
 
   let dependentDialects = [

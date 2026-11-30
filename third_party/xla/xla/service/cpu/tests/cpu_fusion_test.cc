@@ -14,18 +14,43 @@ limitations under the License.
 ==============================================================================*/
 
 #include <cstdint>
+#include <limits>
 #include <memory>
+#include <string>
 #include <utility>
+#include <vector>
 
+#include <gmock/gmock.h>
+#include "absl/base/casts.h"
+#include "absl/status/status.h"
+#include "absl/status/status_macros.h"
+#include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
+#include "absl/strings/substitute.h"
+#include "absl/types/span.h"
+#include "llvm/Support/CodeGen.h"
+#include "llvm/Target/TargetMachine.h"
+#include "llvm/Target/TargetOptions.h"
+#include "xla/backends/cpu/codegen/ir_compiler.h"
+#include "xla/backends/cpu/codegen/target_machine_features.h"
+#include "xla/backends/cpu/runtime/kernel_thunk.h"
+#include "xla/backends/cpu/runtime/thunk.h"
+#include "xla/backends/cpu/target_machine_options.h"
+#include "xla/codegen/device_spec.h"
+#include "xla/debug_options_flags.h"
 #include "xla/error_spec.h"
 #include "xla/hlo/analysis/alias_info.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
+#include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/literal.h"
 #include "xla/literal_util.h"
+#include "xla/primitive_util.h"
+#include "xla/service/cpu/cpu_compiler.h"
+#include "xla/service/cpu/cpu_executable.h"
 #include "xla/service/cpu/cpu_instruction_fusion.h"
+#include "xla/service/executable.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
 #include "xla/tests/hlo_pjrt_test_base.h"
@@ -771,6 +796,527 @@ TEST_F(CpuFusionTest, ScatterFusionMixedWidthVariadic) {
             {9.5, 0}},
            {{1, 0}, {2, 0}, {3, 0}, {4, 0}, {5, 0}, {6, 0}, {7, 0}, {8, 0}},
            {{1, 0}, {2, 0}, {3, 0}, {4, 0}, {5, 0}, {6, 0}, {7, 0}, {8, 0}}}));
+}
+
+struct KernelThunkInfo {
+  std::string kernel_name;
+  uint64_t num_workgroups_x = 0;
+};
+
+class CpuScatterMultiWorkgroupTest : public HloPjRtTestBase {
+ protected:
+  static std::string Build1DScatterHlo(
+      absl::string_view type, int64_t num_bins, int64_t num_updates,
+      int64_t partitions, bool unique, absl::string_view reducer_body,
+      absl::string_view index_type = "s32",
+      absl::string_view layout_suffix = "",
+      absl::string_view idx_layout_suffix = "") {
+    return absl::Substitute(
+        R"hlo(
+      HloModule scatter
+      reducer {
+        lhs = $0[] parameter(0)
+        rhs = $0[] parameter(1)
+        $5
+      }
+      scatter_computation {
+        operand = $0[$1]{0$7} parameter(0)
+        indices = $6[$2,1]{1,0$8} parameter(1)
+        updates = $0[$2,1]{1,0$7} parameter(2)
+        ROOT scatter = $0[$1]{0$7} scatter(operand, indices, updates),
+          update_window_dims={1}, inserted_window_dims={},
+          scatter_dims_to_operand_dims={0}, index_vector_dim=1,
+          unique_indices=$4, to_apply=reducer
+      }
+      ENTRY main {
+        p0 = $0[$1]{0$7} parameter(0)
+        c0 = $0[$1]{0$7} copy(p0)
+        p1 = $6[$2,1]{1,0$8} parameter(1)
+        p2 = $0[$2,1]{1,0$7} parameter(2)
+        ROOT f = $0[$1]{0$7} fusion(c0, p1, p2),
+          kind=kLoop, calls=scatter_computation,
+          backend_config={"outer_dimension_partitions":["$3"]}
+      }
+    )hlo",
+        type, num_bins, num_updates, partitions, unique ? "true" : "false",
+        reducer_body, index_type, layout_suffix, idx_layout_suffix);
+  }
+
+  absl::StatusOr<std::vector<KernelThunkInfo>> CompileKernelThunks(
+      absl::string_view hlo) {
+    ABSL_ASSIGN_OR_RETURN(std::unique_ptr<HloModule> module,
+                     ParseAndReturnVerifiedModule(hlo));
+    CpuCompiler compiler;
+    ABSL_ASSIGN_OR_RETURN(
+        std::unique_ptr<Executable> executable,
+        compiler.RunBackend(std::move(module), /*stream_exec=*/nullptr,
+                            /*options=*/{}));
+    std::vector<KernelThunkInfo> infos;
+    absl::down_cast<CpuExecutable*>(executable.get())
+        ->thunks()
+        .thunk_sequence()
+        .ForEach([&](const Thunk& thunk) {
+          if (thunk.kind() == Thunk::Kind::kKernel) {
+            const auto& kt = absl::down_cast<const KernelThunkBase&>(thunk);
+            infos.push_back(
+                {std::string(kt.kernel_name()), kt.num_workgroups().x});
+          }
+        });
+    return infos;
+  }
+
+  absl::StatusOr<CpuDeviceSpec> HostCpuDeviceSpec() const {
+    ABSL_ASSIGN_OR_RETURN(std::unique_ptr<llvm::TargetMachine> tm,
+                     IrCompiler::InferTargetMachine(
+                         llvm::TargetOptions(), llvm::CodeGenOptLevel::Default,
+                         TargetMachineOptions(GetDebugOptionsFromFlags())));
+    return CpuDeviceSpecFromTargetMachine(*tm);
+  }
+
+  absl::StatusOr<Literal> ExecuteWithExpectedWorkGroups(
+      absl::string_view hlo, absl::Span<const Literal* const> args,
+      uint64_t expected_workgroups) {
+    ABSL_ASSIGN_OR_RETURN(std::vector<KernelThunkInfo> infos,
+                     CompileKernelThunks(hlo));
+    if (infos.size() != 1 || infos[0].num_workgroups_x != expected_workgroups) {
+      return absl::InternalError(absl::Substitute(
+          "expected 1 kernel thunk with $0 workgroups, got $1 thunk(s) "
+          "(first=$2)",
+          expected_workgroups, infos.size(),
+          infos.empty() ? 0 : infos[0].num_workgroups_x));
+    }
+    ABSL_ASSIGN_OR_RETURN(std::unique_ptr<HloModule> module,
+                     ParseAndReturnVerifiedModule(hlo));
+    return Execute(std::move(module), args, /*run_hlo_passes=*/false);
+  }
+
+  static Literal MakeCollidingIndices(int64_t n, int32_t bins) {
+    Literal lit(ShapeUtil::MakeShape(S32, {n, 1}));
+    for (int64_t i = 0; i < n; ++i) {
+      int32_t v = static_cast<int32_t>((i * 7 + 3) % bins);
+      if (i % 29 == 0) {
+        v = -5;
+      } else if (i % 31 == 0) {
+        v = bins + 9;
+      } else if (i == n - 1) {
+        v = std::numeric_limits<int32_t>::max();
+      } else if (i == n - 2) {
+        v = std::numeric_limits<int32_t>::min();
+      }
+      lit.Set<int32_t>({i, 0}, v);
+    }
+    return lit;
+  }
+
+  static Literal MakeUniqueIndices(int64_t n, int32_t bins) {
+    Literal lit(ShapeUtil::MakeShape(S32, {n, 1}));
+    for (int64_t i = 0; i < n; ++i) {
+      // Stride 5 is coprime with power of two `bins`.
+      int32_t v = (i % 23 == 0) ? -1 : static_cast<int32_t>((i * 5 + 1) % bins);
+      lit.Set<int32_t>({i, 0}, v);
+    }
+    return lit;
+  }
+
+  template <typename T>
+  static Literal MakeIntLiteral(PrimitiveType type,
+                                absl::Span<const int64_t> dims, int64_t seed) {
+    Literal lit(ShapeUtil::MakeShape(type, dims));
+    int64_t k = 0;
+    for (T& cell : lit.data<T>()) {
+      ++k;
+      const int64_t raw = ((k * 13 + seed) % 11) - 5;
+      cell = static_cast<T>(
+          primitive_util::IsUnsignedIntegralType(type) ? (raw + 7) : raw);
+    }
+    return lit;
+  }
+
+  static uint64_t ExpectedAtomicWorkGroups(const CpuDeviceSpec& host_spec,
+                                           PrimitiveType type,
+                                           bool is_overwrite,
+                                           uint64_t requested) {
+    const int64_t max_bits = is_overwrite ? host_spec.max_atomic_store_bit_width
+                                          : host_spec.max_atomic_rmw_bit_width;
+    return primitive_util::ByteWidth(type) * 8 <= max_bits ? requested : 1;
+  }
+
+  template <typename T>
+  void CheckOrderIndependentInt(PrimitiveType type, absl::string_view op,
+                                const CpuDeviceSpec& host_spec) {
+    const std::string ty = primitive_util::LowercasePrimitiveTypeName(type);
+    const std::string body =
+        absl::Substitute("ROOT r = $0[] $1(lhs, rhs)", ty, op);
+    const uint64_t rmw_wg =
+        ExpectedAtomicWorkGroups(host_spec, type, /*is_overwrite=*/false, 8);
+    constexpr int64_t kBins = 17;
+    constexpr int64_t kUpdates = 517;
+    const Literal init = MakeIntLiteral<T>(type, {kBins}, 3);
+    const Literal idx = MakeCollidingIndices(kUpdates, kBins);
+    const Literal upd = MakeIntLiteral<T>(type, {kUpdates, 1}, 9);
+    ASSERT_OK_AND_ASSIGN(
+        Literal expected,
+        ExecuteWithExpectedWorkGroups(
+            Build1DScatterHlo(ty, kBins, kUpdates, 1, false, body),
+            {&init, &idx, &upd}, /*expected_workgroups=*/1));
+    ASSERT_OK_AND_ASSIGN(
+        Literal actual,
+        ExecuteWithExpectedWorkGroups(
+            Build1DScatterHlo(ty, kBins, kUpdates, 8, false, body),
+            {&init, &idx, &upd}, rmw_wg));
+    EXPECT_EQ(actual, expected) << ty << " " << op;
+  }
+};
+
+TEST_F(CpuScatterMultiWorkgroupTest, IntegerAndPredAtomics) {
+  ASSERT_OK_AND_ASSIGN(const CpuDeviceSpec host_spec, HostCpuDeviceSpec());
+  // Cover direct integer atomicrmw (signed and unsigned, widths 8..64, add,
+  // subtract, min, max, bitwise) plus multiply (cmpxchg fallback).
+  CheckOrderIndependentInt<int8_t>(S8, "add", host_spec);
+  CheckOrderIndependentInt<uint8_t>(U8, "maximum", host_spec);
+  CheckOrderIndependentInt<int16_t>(S16, "minimum", host_spec);
+  CheckOrderIndependentInt<uint16_t>(U16, "xor", host_spec);
+  for (absl::string_view op :
+       {"add", "subtract", "multiply", "minimum", "maximum", "and", "or"}) {
+    CheckOrderIndependentInt<int32_t>(S32, op, host_spec);
+  }
+  CheckOrderIndependentInt<uint32_t>(U32, "minimum", host_spec);
+  CheckOrderIndependentInt<int64_t>(S64, "add", host_spec);
+  CheckOrderIndependentInt<uint64_t>(U64, "multiply", host_spec);
+
+  // Pred RMW (cmpxchg i8) and direct byte atomic store (no cmpxchg).
+  constexpr int64_t kN = 64;
+  Literal pred_init(ShapeUtil::MakeShape(PRED, {kN}));
+  Literal pred_upd(ShapeUtil::MakeShape(PRED, {kN, 1}));
+  for (int64_t i = 0; i < kN; ++i) {
+    pred_init.Set<bool>({i}, (i % 3) == 0);
+    pred_upd.Set<bool>({i, 0}, (i % 2) == 1);
+  }
+  const Literal col_idx = MakeCollidingIndices(kN, 13);
+  const uint64_t pred_rmw_wg =
+      ExpectedAtomicWorkGroups(host_spec, PRED, /*is_overwrite=*/false, 8);
+  const uint64_t pred_ovw_wg =
+      ExpectedAtomicWorkGroups(host_spec, PRED, /*is_overwrite=*/true, 8);
+  ASSERT_OK_AND_ASSIGN(Literal pred_xor_want,
+                       ExecuteWithExpectedWorkGroups(
+                           Build1DScatterHlo("pred", kN, kN, 1, false,
+                                             "ROOT r = pred[] xor(lhs, rhs)"),
+                           {&pred_init, &col_idx, &pred_upd}, 1));
+  ASSERT_OK_AND_ASSIGN(Literal pred_xor_got,
+                       ExecuteWithExpectedWorkGroups(
+                           Build1DScatterHlo("pred", kN, kN, 8, false,
+                                             "ROOT r = pred[] xor(lhs, rhs)"),
+                           {&pred_init, &col_idx, &pred_upd}, pred_rmw_wg));
+  EXPECT_EQ(pred_xor_got, pred_xor_want);
+
+  const Literal uniq_idx = MakeUniqueIndices(kN, kN);
+  ASSERT_OK_AND_ASSIGN(Literal pred_ovw_want,
+                       ExecuteWithExpectedWorkGroups(
+                           Build1DScatterHlo("pred", kN, kN, 1, false,
+                                             "ROOT r = pred[] copy(rhs)"),
+                           {&pred_init, &uniq_idx, &pred_upd}, 1));
+  ASSERT_OK_AND_ASSIGN(Literal pred_ovw_got,
+                       ExecuteWithExpectedWorkGroups(
+                           Build1DScatterHlo("pred", kN, kN, 8, false,
+                                             "ROOT r = pred[] copy(rhs)"),
+                           {&pred_init, &uniq_idx, &pred_upd}, pred_ovw_wg));
+  EXPECT_EQ(pred_ovw_got, pred_ovw_want);
+
+  // Unsigned index type treats values with high bit set as out of bounds.
+  const Literal s32_init = MakeIntLiteral<int32_t>(S32, {16}, 1);
+  const Literal s32_upd = MakeIntLiteral<int32_t>(S32, {kN, 1}, 5);
+  Literal u32_idx(ShapeUtil::MakeShape(U32, {kN, 1}));
+  for (int64_t i = 0; i < kN; ++i) {
+    u32_idx.Set<uint32_t>(
+        {i, 0}, (i % 7 == 0) ? 0xfffffff0u : static_cast<uint32_t>(i % 16));
+  }
+  ASSERT_OK_AND_ASSIGN(
+      Literal u32_want,
+      ExecuteWithExpectedWorkGroups(
+          Build1DScatterHlo("s32", 16, kN, 1, false,
+                            "ROOT r = s32[] add(lhs, rhs)", "u32"),
+          {&s32_init, &u32_idx, &s32_upd}, 1));
+  ASSERT_OK_AND_ASSIGN(
+      Literal u32_got,
+      ExecuteWithExpectedWorkGroups(
+          Build1DScatterHlo("s32", 16, kN, 8, false,
+                            "ROOT r = s32[] add(lhs, rhs)", "u32"),
+          {&s32_init, &u32_idx, &s32_upd},
+          ExpectedAtomicWorkGroups(host_spec, S32, /*is_overwrite=*/false, 8)));
+  EXPECT_EQ(u32_got, u32_want);
+}
+
+TEST_F(CpuScatterMultiWorkgroupTest, FloatAndComplexAtomics) {
+  ASSERT_OK_AND_ASSIGN(const CpuDeviceSpec host_spec, HostCpuDeviceSpec());
+  constexpr int64_t kBins = 16;
+  constexpr int64_t kUpdates = 257;
+  const Literal col_idx = MakeCollidingIndices(kUpdates, kBins);
+  const Literal uniq_idx = MakeUniqueIndices(64, 64);
+
+  // Keep every reachable partial sum an exact dyadic fraction (multiples of
+  // 0.25 within [-2, 2] for 2 bit mantissa f8e5m2, and small half integers for
+  // bf16/f32/f64) so concurrent CAS addition matches sequential execution.
+  auto check_real = [&](PrimitiveType type, auto sample_type) {
+    using T = decltype(sample_type);
+    const std::string ty = primitive_util::LowercasePrimitiveTypeName(type);
+    Literal init(ShapeUtil::MakeShape(type, {kBins}));
+    Literal upd(ShapeUtil::MakeShape(type, {kUpdates, 1}));
+    for (int64_t i = 0; i < kBins; ++i) {
+      const float val = type == F8E5M2 ? static_cast<float>((i % 5) - 2) * 0.25f
+                                       : static_cast<float>(i - 4) * 0.5f;
+      init.Set<T>({i}, static_cast<T>(val));
+    }
+    for (int64_t i = 0; i < kUpdates; ++i) {
+      const float val =
+          type == F8E5M2
+              ? ((i % 5 == 0) ? static_cast<float>(((i / 5) % 3) - 1) * 0.25f
+                              : 0.0f)
+              : static_cast<float>((i % 3) - 1) * 0.5f;
+      upd.Set<T>({i, 0}, static_cast<T>(val));
+    }
+    const std::string add_body =
+        type == F8E5M2 ? "a = f32[] convert(lhs)\nb = f32[] convert(rhs)\n"
+                         "s = f32[] add(a, b)\nROOT r = f8e5m2[] convert(s)"
+                       : absl::Substitute("ROOT r = $0[] add(lhs, rhs)", ty);
+    ASSERT_OK_AND_ASSIGN(
+        Literal want,
+        ExecuteWithExpectedWorkGroups(
+            Build1DScatterHlo(ty, kBins, kUpdates, 1, false, add_body),
+            {&init, &col_idx, &upd}, 1));
+    ASSERT_OK_AND_ASSIGN(
+        Literal got,
+        ExecuteWithExpectedWorkGroups(
+            Build1DScatterHlo(ty, kBins, kUpdates, 8, false, add_body),
+            {&init, &col_idx, &upd},
+            ExpectedAtomicWorkGroups(host_spec, type, /*is_overwrite=*/false,
+                                     8)));
+    EXPECT_EQ(got, want) << ty;
+
+    Literal ovw_init(ShapeUtil::MakeShape(type, {64}));
+    Literal ovw_upd(ShapeUtil::MakeShape(type, {64, 1}));
+    for (int64_t i = 0; i < 64; ++i) {
+      ovw_init.Set<T>({i}, static_cast<T>(-2.0f));
+      ovw_upd.Set<T>({i, 0}, static_cast<T>(static_cast<float>(i % 8) * 0.5f));
+    }
+    const std::string ovw_body =
+        absl::Substitute("ROOT r = $0[] copy(rhs)", ty);
+    ASSERT_OK_AND_ASSIGN(Literal ovw_want,
+                         ExecuteWithExpectedWorkGroups(
+                             Build1DScatterHlo(ty, 64, 64, 1, false, ovw_body),
+                             {&ovw_init, &uniq_idx, &ovw_upd}, 1));
+    ASSERT_OK_AND_ASSIGN(Literal ovw_got,
+                         ExecuteWithExpectedWorkGroups(
+                             Build1DScatterHlo(ty, 64, 64, 8, false, ovw_body),
+                             {&ovw_init, &uniq_idx, &ovw_upd},
+                             ExpectedAtomicWorkGroups(
+                                 host_spec, type, /*is_overwrite=*/true, 8)));
+    EXPECT_EQ(ovw_got, ovw_want) << ty << " overwrite";
+  };
+
+  check_real(F8E5M2, tsl::float8_e5m2{});
+  check_real(BF16, bfloat16{});
+  check_real(F32, float{});
+  check_real(F64, double{});
+
+  auto check_complex = [&](PrimitiveType type, auto sample_type) {
+    using T = decltype(sample_type);
+    using R = typename T::value_type;
+    const std::string ty = primitive_util::LowercasePrimitiveTypeName(type);
+    const uint64_t add_wg =
+        ExpectedAtomicWorkGroups(host_spec, type, /*is_overwrite=*/false, 8);
+    const uint64_t ovw_wg =
+        ExpectedAtomicWorkGroups(host_spec, type, /*is_overwrite=*/true, 8);
+    Literal init(ShapeUtil::MakeShape(type, {kBins}));
+    Literal upd(ShapeUtil::MakeShape(type, {kUpdates, 1}));
+    for (int64_t i = 0; i < kBins; ++i) {
+      init.Set<T>({i}, T(static_cast<R>(i), static_cast<R>(-i)));
+    }
+    for (int64_t i = 0; i < kUpdates; ++i) {
+      upd.Set<T>({i, 0},
+                 T(static_cast<R>((i % 5) - 2), static_cast<R>((i % 3) - 1)));
+    }
+    const std::string add_body =
+        absl::Substitute("ROOT r = $0[] add(lhs, rhs)", ty);
+    ASSERT_OK_AND_ASSIGN(
+        Literal want,
+        ExecuteWithExpectedWorkGroups(
+            Build1DScatterHlo(ty, kBins, kUpdates, 1, false, add_body),
+            {&init, &col_idx, &upd}, 1));
+    ASSERT_OK_AND_ASSIGN(Literal got, ExecuteWithExpectedWorkGroups(
+                                          Build1DScatterHlo(ty, kBins, kUpdates,
+                                                            8, false, add_body),
+                                          {&init, &col_idx, &upd}, add_wg));
+    EXPECT_EQ(got, want) << ty << " add";
+
+    // Colliding atomic overwrite must never tear real and imaginary halves.
+    Literal ovw_upd(ShapeUtil::MakeShape(type, {kUpdates, 1}));
+    for (int64_t i = 0; i < kUpdates; ++i) {
+      const R re = static_cast<R>(i + 100);
+      ovw_upd.Set<T>({i, 0}, T(re, -re - static_cast<R>(0.5)));
+    }
+    const std::string ovw_body =
+        absl::Substitute("ROOT r = $0[] copy(rhs)", ty);
+    ASSERT_OK_AND_ASSIGN(
+        Literal ovw_got,
+        ExecuteWithExpectedWorkGroups(
+            Build1DScatterHlo(ty, kBins, kUpdates, 8, false, ovw_body),
+            {&init, &col_idx, &ovw_upd}, ovw_wg));
+    for (int64_t b = 0; b < kBins; ++b) {
+      const T v = ovw_got.Get<T>({b});
+      if (v != init.Get<T>({b})) {
+        EXPECT_GE(v.real(), static_cast<R>(100)) << ty;
+        EXPECT_LT(v.real(), static_cast<R>(100 + kUpdates)) << ty;
+        EXPECT_EQ(v.imag(), -v.real() - static_cast<R>(0.5)) << ty;
+      }
+    }
+  };
+  check_complex(C64, complex64{});
+  check_complex(C128, complex128{});
+}
+
+TEST_F(CpuScatterMultiWorkgroupTest, VariadicSlicesSubByteClampAndKernelCache) {
+  // Unique variadic (s8, c128) slice runs across 4 workgroups; non unique
+  // variadic clamps to 1 workgroup.
+  auto make_variadic = [](bool unique) {
+    return absl::Substitute(
+        R"hlo(
+      HloModule variadic_window
+      red {
+        a0 = s8[] parameter(0)
+        a1 = c128[] parameter(1)
+        b0 = s8[] parameter(2)
+        b1 = c128[] parameter(3)
+        sum0 = s8[] add(a0, b0)
+        sum1 = c128[] add(a1, b1)
+        ROOT t = (s8[], c128[]) tuple(sum0, sum1)
+      }
+      sc {
+        op0 = s8[16,4]{1,0} parameter(0)
+        op1 = c128[16,4]{1,0} parameter(1)
+        idx = s32[12,1]{1,0} parameter(2)
+        upd0 = s8[12,1,4]{2,1,0} parameter(3)
+        upd1 = c128[12,1,4]{2,1,0} parameter(4)
+        ROOT r = (s8[16,4]{1,0}, c128[16,4]{1,0})
+          scatter(op0, op1, idx, upd0, upd1),
+          update_window_dims={1,2}, inserted_window_dims={},
+          scatter_dims_to_operand_dims={0}, index_vector_dim=1,
+          unique_indices=$0, to_apply=red
+      }
+      ENTRY main {
+        p0 = s8[16,4]{1,0} parameter(0)
+        p1 = c128[16,4]{1,0} parameter(1)
+        c0 = s8[16,4]{1,0} copy(p0)
+        c1 = c128[16,4]{1,0} copy(p1)
+        p2 = s32[12,1]{1,0} parameter(2)
+        p3 = s8[12,1,4]{2,1,0} parameter(3)
+        p4 = c128[12,1,4]{2,1,0} parameter(4)
+        ROOT f = (s8[16,4]{1,0}, c128[16,4]{1,0}) fusion(c0, c1, p2, p3, p4),
+          kind=kLoop, calls=sc,
+          backend_config={"outer_dimension_partitions":["4"]}
+      })hlo",
+        unique ? "true" : "false");
+  };
+  const Literal v_op0 = MakeIntLiteral<int8_t>(S8, {16, 4}, 1);
+  Literal v_op1(ShapeUtil::MakeShape(C128, {16, 4}));
+  v_op1.PopulateWithValue(complex128(1.0, -2.0));
+  const Literal v_idx = MakeUniqueIndices(12, 16);
+  const Literal v_u0 = MakeIntLiteral<int8_t>(S8, {12, 1, 4}, 4);
+  Literal v_u1(ShapeUtil::MakeShape(C128, {12, 1, 4}));
+  v_u1.PopulateWithValue(complex128(0.5, 1.5));
+  ASSERT_OK_AND_ASSIGN(
+      Literal v_seq,
+      ExecuteWithExpectedWorkGroups(make_variadic(false),
+                                    {&v_op0, &v_op1, &v_idx, &v_u0, &v_u1}, 1));
+  ASSERT_OK_AND_ASSIGN(
+      Literal v_par,
+      ExecuteWithExpectedWorkGroups(make_variadic(true),
+                                    {&v_op0, &v_op1, &v_idx, &v_u0, &v_u1}, 4));
+  EXPECT_EQ(v_par, v_seq);
+
+  // Packed sub byte s4 scatter clamps to 1 workgroup even with unique indices.
+  Literal s4_init(ShapeUtil::MakeShape(S4, {16}));
+  Literal s4_upd(ShapeUtil::MakeShape(S4, {12, 1}));
+  s4_init.PopulateWithValue(s4(1));
+  s4_upd.PopulateWithValue(s4(-2));
+  ASSERT_OK_AND_ASSIGN(
+      Literal s4_res,
+      ExecuteWithExpectedWorkGroups(
+          Build1DScatterHlo("s4", 16, 12, 4, /*unique=*/true,
+                            "ROOT r = s4[] copy(rhs)", "s32", ":E(4)"),
+          {&s4_init, &v_idx, &s4_upd}, /*expected_workgroups=*/1));
+  EXPECT_EQ(s4_res.Get<s4>({6}), s4(-2));
+
+  // ThunkEmitter's kernel cache separates ["1"] and ["8"] scatter fusions and
+  // reuses identical ["8"] scatter fusions.
+  constexpr absl::string_view kCacheHlo = R"hlo(
+    HloModule scatter_kernel_cache
+    add_s32 {
+      lhs = s32[] parameter(0)
+      rhs = s32[] parameter(1)
+      ROOT r = s32[] add(lhs, rhs)
+    }
+    sc_1 {
+      op = s32[64]{0} parameter(0)
+      idx = s32[64,1]{1,0} parameter(1)
+      upd = s32[64,1]{1,0} parameter(2)
+      ROOT r = s32[64]{0} scatter(op, idx, upd),
+        update_window_dims={1}, inserted_window_dims={},
+        scatter_dims_to_operand_dims={0}, index_vector_dim=1, to_apply=add_s32
+    }
+    sc_8a {
+      op = s32[64]{0} parameter(0)
+      idx = s32[64,1]{1,0} parameter(1)
+      upd = s32[64,1]{1,0} parameter(2)
+      ROOT r = s32[64]{0} scatter(op, idx, upd),
+        update_window_dims={1}, inserted_window_dims={},
+        scatter_dims_to_operand_dims={0}, index_vector_dim=1, to_apply=add_s32
+    }
+    sc_8b {
+      op = s32[64]{0} parameter(0)
+      idx = s32[64,1]{1,0} parameter(1)
+      upd = s32[64,1]{1,0} parameter(2)
+      ROOT r = s32[64]{0} scatter(op, idx, upd),
+        update_window_dims={1}, inserted_window_dims={},
+        scatter_dims_to_operand_dims={0}, index_vector_dim=1, to_apply=add_s32
+    }
+    ENTRY main {
+      p0 = s32[64]{0} parameter(0)
+      idx = s32[64,1]{1,0} parameter(1)
+      upd = s32[64,1]{1,0} parameter(2)
+      c1 = s32[64]{0} copy(p0)
+      f1 = s32[64]{0} fusion(c1, idx, upd), kind=kLoop, calls=sc_1,
+        backend_config={"outer_dimension_partitions":["1"]}
+      c8a = s32[64]{0} copy(p0)
+      f8a = s32[64]{0} fusion(c8a, idx, upd), kind=kLoop, calls=sc_8a,
+        backend_config={"outer_dimension_partitions":["8"]}
+      c8b = s32[64]{0} copy(p0)
+      f8b = s32[64]{0} fusion(c8b, idx, upd), kind=kLoop, calls=sc_8b,
+        backend_config={"outer_dimension_partitions":["8"]}
+      ROOT out = (s32[64]{0}, s32[64]{0}, s32[64]{0}) tuple(f1, f8a, f8b)
+    }
+  )hlo";
+  ASSERT_OK_AND_ASSIGN(const CpuDeviceSpec host_spec, HostCpuDeviceSpec());
+  const uint64_t s32_rmw_wg =
+      ExpectedAtomicWorkGroups(host_spec, S32, /*is_overwrite=*/false, 8);
+  ASSERT_OK_AND_ASSIGN(std::vector<KernelThunkInfo> thunks,
+                       CompileKernelThunks(kCacheHlo));
+  ASSERT_EQ(thunks.size(), 3);
+  EXPECT_EQ(thunks[0].num_workgroups_x, 1u);
+  EXPECT_EQ(thunks[1].num_workgroups_x, s32_rmw_wg);
+  EXPECT_EQ(thunks[2].num_workgroups_x, s32_rmw_wg);
+  EXPECT_NE(thunks[0].kernel_name, thunks[1].kernel_name);
+  EXPECT_EQ(thunks[1].kernel_name, thunks[2].kernel_name);
+
+  const Literal init = MakeIntLiteral<int32_t>(S32, {64}, 1);
+  const Literal idx = MakeCollidingIndices(64, 8);
+  const Literal upd = MakeIntLiteral<int32_t>(S32, {64, 1}, 7);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> cache_module,
+                       ParseAndReturnVerifiedModule(kCacheHlo));
+  ASSERT_OK_AND_ASSIGN(Literal cache_res,
+                       Execute(std::move(cache_module), {&init, &idx, &upd},
+                               /*run_hlo_passes=*/false));
+  EXPECT_EQ(LiteralSlice(cache_res, {1}), LiteralSlice(cache_res, {0}));
+  EXPECT_EQ(LiteralSlice(cache_res, {2}), LiteralSlice(cache_res, {0}));
 }
 
 }  // namespace

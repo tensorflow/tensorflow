@@ -182,6 +182,7 @@ tsl_pybind_extension(
         "//xla/backends/cpu/codegen/dot:dot_kernel_emitter",
         "//xla/backends/cpu/codegen/emitters:cpu_fusion_emitters",
         "//xla/backends/cpu/transforms:fusion_wrapper",
+        "//xla/codegen:device_spec",
         "//xla/codegen:kernel_definition",
         "//xla/codegen:kernel_emitter",
         "//xla/codegen:llvm_kernel_source",

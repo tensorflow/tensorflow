@@ -20,6 +20,7 @@ limitations under the License.
 #include <utility>
 
 #include "absl/log/check.h"
+#include "absl/numeric/bits.h"
 #include "absl/status/statusor.h"
 #include "llvm/ADT/APFloat.h"
 #include "llvm/ADT/DenseMap.h"
@@ -61,6 +62,7 @@ limitations under the License.
 #include "mlir/IR/Types.h"
 #include "mlir/IR/Value.h"
 #include "mlir/IR/ValueRange.h"
+#include "mlir/Interfaces/DataLayoutInterfaces.h"
 #include "mlir/Pass/Pass.h"
 #include "mlir/Support/LLVM.h"
 #include "mlir/Transforms/WalkPatternRewriteDriver.h"
@@ -162,26 +164,23 @@ struct RewriteAllocateShared : OpRewritePattern<AllocateSharedOp> {
     ml::GlobalOp global = emitters::CreateGlobalOp(
         mlir::Attribute{}, "shared_", shaped_ty, module,
         /*is_constant=*/false, kGPUSharedMemoryAddrSpace, b);
-    // Shared memory exists only on GPU, where an atomic update of an element
-    // narrower than 32 bits (every insert of an element narrower than a byte,
-    // and any narrow AtomicRMWOp) becomes a 32 bit CAS on the containing word,
-    // found with ptrmask. The masked pointer must stay inside this object, so
-    // the allocation is word aligned and padded to a whole number of words.
-    // This also keeps the CAS from touching bytes of a neighboring allocation.
-    // Wider types keep their natural alignment.
-    Type element_type = shaped_ty.getElementType();
-    if (element_type.isIntOrFloat() &&
-        element_type.getIntOrFloatBitWidth() < 32) {
-      auto array_ty = mlir::cast<ml::LLVMArrayType>(global.getGlobalType());
-      int64_t elem_bytes = CeilOfRatio<int64_t>(
-          array_ty.getElementType().getIntOrFloatBitWidth(), 8);
-      int64_t padded =
-          RoundUpTo<int64_t>(array_ty.getNumElements() * elem_bytes, 4) /
-          elem_bytes;
+    // Narrow GPU atomics (including packed sub byte inserts) use a 32 bit CAS
+    // on the containing `ptrmask`ed word, so pad and align narrow allocations
+    // to 4 bytes; align wider elements (including complex and 128 bit types) to
+    // their full power of two element size.
+    auto array_ty = mlir::cast<ml::LLVMArrayType>(global.getGlobalType());
+    const uint64_t elem_bytes = mlir::DataLayout::closest(op).getTypeAllocSize(
+        array_ty.getElementType());
+    const uint64_t align_bytes =
+        std::max<uint64_t>(4, absl::bit_ceil(elem_bytes));
+    if (elem_bytes > 0 && elem_bytes < align_bytes) {
+      const uint64_t padded = CeilOfRatio(
+          RoundUpTo(array_ty.getNumElements() * elem_bytes, align_bytes),
+          elem_bytes);
       global.setGlobalTypeAttr(mlir::TypeAttr::get(
           ml::LLVMArrayType::get(array_ty.getElementType(), padded)));
-      global.setAlignment(4);
     }
+    global.setAlignment(align_bytes);
 
     rewriter.setInsertionPoint(op);
     auto addr = ml::AddressOfOp::create(rewriter, op.getLoc(), global);
@@ -244,79 +243,6 @@ bool IsGpuAtomicIntegral(Type element_type) {
   return bit_width == 32 || bit_width == 64;
 }
 
-class RewriteGpuDirectAtomicStore : public OpRewritePattern<AtomicStoreOp> {
- public:
-  RewriteGpuDirectAtomicStore(mlir::MLIRContext* context,
-                              const se::GpuComputeCapability& gpu_cc)
-      : OpRewritePattern<AtomicStoreOp>(context, /*benefit=*/2),
-        gpu_cc_(gpu_cc) {}
-
-  LogicalResult matchAndRewrite(
-      AtomicStoreOp op, mlir::PatternRewriter& rewriter) const override {
-    if (op.getIndices().size() > 1 || op.getDest() == op.getResult()) {
-      return rewriter.notifyMatchFailure(
-          op, "only acyclic 0D and 1D tensors are supported");
-    }
-    if (!emitters::TraceDestinationBuffer(op.getDest())) {
-      return rewriter.notifyMatchFailure(op,
-                                         "cannot trace the destination buffer");
-    }
-
-    Location loc = op.getLoc();
-    Value value = op.getValue();
-    Type element_type = value.getType();
-    llvm::StringRef sync_scope = GetAtomicSyncScope(gpu_cc_);
-    ml::AtomicOrdering direct_ordering = GetAtomicLoadStoreOrdering(gpu_cc_);
-
-    if (auto complex_ty = mlir::dyn_cast<mlir::ComplexType>(element_type)) {
-      // The 64 bit store needs 8 byte alignment, but complex<f32> only has the
-      // 4 byte ABI alignment of f32.
-      if (complex_ty.getElementType().isF32() &&
-          emitters::GetGuaranteedByteAlignment(op.getDest(), op.getIndices(),
-                                               op) >= 8) {
-        mlir::ImplicitLocOpBuilder b(loc, rewriter);
-        Value addr =
-            emitters::CreateAtomicGep(op.getDest(), op.getIndices(), b);
-        Value store_value = emitters::CreateBitcast(b, value, b.getI64Type());
-        ml::StoreOp::create(rewriter, loc, store_value, addr,
-                            /*alignment=*/8,
-                            /*isVolatile=*/false, /*isNonTemporal=*/false,
-                            /*isInvariantGroup=*/false, direct_ordering,
-                            sync_scope);
-        rewriter.replaceOp(op, op.getDest());
-        return success();
-      }
-      return rewriter.notifyMatchFailure(
-          op, "complex atomic_store requires CAS fallback");
-    }
-
-    if (element_type.isF32() || element_type.isF64() ||
-        IsGpuAtomicIntegral(element_type)) {
-      mlir::ImplicitLocOpBuilder b(loc, rewriter);
-      Value addr = emitters::CreateAtomicGep(op.getDest(), op.getIndices(), b);
-      Value store_value = value;
-      // LLVM's SPIRV backend only declares Int64Atomics on OpAtomicStore for
-      // 64 bit integer operands, not 64 bit floats.
-      if (gpu_cc_.IsOneAPI() && element_type.isF64()) {
-        store_value = arith::BitcastOp::create(b, b.getI64Type(), store_value);
-      }
-      ml::StoreOp::create(
-          rewriter, loc, store_value, addr,
-          /*alignment=*/element_type.getIntOrFloatBitWidth() / 8,
-          /*isVolatile=*/false, /*isNonTemporal=*/false,
-          /*isInvariantGroup=*/false, direct_ordering, sync_scope);
-      rewriter.replaceOp(op, op.getDest());
-      return success();
-    }
-
-    return rewriter.notifyMatchFailure(
-        op, "element type requires shared atomicCAS fallback");
-  }
-
- private:
-  se::GpuComputeCapability gpu_cc_;
-};
-
 // Certain computations, such as float addition and integer maximization, can
 // be implemented directly with an LLVM atomic instruction.
 class RewriteGpuDirectAtomicRMW : public OpRewritePattern<AtomicRMWOp> {
@@ -360,6 +286,21 @@ class RewriteGpuDirectAtomicRMW : public OpRewritePattern<AtomicRMWOp> {
       const emitters::AtomicModifierParameters& modifier_parameters,
       mlir::PatternRewriter& rewriter) const {
     Type element_type = op.getCurrentValue().getType();
+    if (auto vector_type = mlir::dyn_cast<mlir::VectorType>(element_type)) {
+      if (vector_type.isScalable() ||
+          !vector_type.getElementType().isIntOrFloat()) {
+        return failure();
+      }
+      const int64_t vector_bytes = CeilOfRatio<int64_t>(
+          vector_type.getNumElements() *
+              vector_type.getElementType().getIntOrFloatBitWidth(),
+          8);
+      if (emitters::GetGuaranteedByteAlignment(op.getInput(), op.getIndices(),
+                                               op) < vector_bytes) {
+        return failure();
+      }
+    }
+
     Location loc = op.getLoc();
     llvm::StringRef sync_scope = GetAtomicSyncScope(gpu_cc_);
     mlir::ImplicitLocOpBuilder b(loc, rewriter);
@@ -525,9 +466,7 @@ class RewriteGpuDirectAtomicRMW : public OpRewritePattern<AtomicRMWOp> {
           rocm_compute_capability.has_packed_bf16_atomics_support();
       if (vector_type.getNumElements() != 2 ||
           (!supported_v2f16 && !supported_v2bf16) ||
-          IsSharedMemoryBuffer(op.getInput()) ||
-          emitters::GetGuaranteedByteAlignment(op.getInput(), op.getIndices(),
-                                               op) < 4) {
+          IsSharedMemoryBuffer(op.getInput())) {
         return failure();
       }
     } else if (!element_type.isF32() && !element_type.isF16() &&
@@ -1058,6 +997,8 @@ class LowerTensorsPass : public impl::LowerTensorsPassBase<LowerTensorsPass> {
     config.min_atomic_bit_width = 32;
     config.max_cas_bit_width =
         (cuda_cc != nullptr && cuda_cc->IsAtLeastHopper()) ? 128 : 64;
+    config.max_direct_atomic_store_bit_width = 64;
+    config.bitcast_fp64_atomic_store = gpu_cc_.IsOneAPI();
     config.atomic_sync_scope = std::string(GetAtomicSyncScope(gpu_cc_));
     config.atomic_load_store_ordering = GetAtomicLoadStoreOrdering(gpu_cc_);
 
@@ -1065,8 +1006,8 @@ class LowerTensorsPass : public impl::LowerTensorsPassBase<LowerTensorsPass> {
             getOperation(), config, [&](mlir::RewritePatternSet& patterns) {
               patterns.add<RewriteSyncThreads>(context);
               patterns
-                  .add<RewriteGpuDirectAtomicRMW, RewriteGpuDirectAtomicStore,
-                       RewriteGpuSetDynamicDimSize>(context, gpu_cc_);
+                  .add<RewriteGpuDirectAtomicRMW, RewriteGpuSetDynamicDimSize>(
+                      context, gpu_cc_);
             }))) {
       signalPassFailure();
       return;

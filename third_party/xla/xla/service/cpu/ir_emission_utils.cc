@@ -15,13 +15,26 @@ limitations under the License.
 
 #include "xla/service/cpu/ir_emission_utils.h"
 
+#include <algorithm>
 #include <cstdint>
+#include <limits>
 
 #include "absl/log/check.h"
+#include "absl/status/statusor.h"
+#include "xla/backends/cpu/alignment.h"
+#include "xla/codegen/device_spec.h"
+#include "xla/hlo/ir/hlo_casting_utils.h"
+#include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
+#include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/ir/hlo_opcode.h"
+#include "xla/hlo/transforms/expanders/scatter_simplifier.h"
 #include "xla/layout_util.h"
+#include "xla/primitive_util.h"
+#include "xla/service/cpu/backend_config.pb.h"
+#include "xla/shape.h"
 #include "xla/shape_util.h"
+#include "xla/util.h"
 #include "xla/window_util.h"
 #include "xla/xla_data.pb.h"
 
@@ -150,6 +163,81 @@ bool EmitsNoThunks(const HloInstruction& hlo) {
     default:
       return false;
   }
+}
+
+namespace {
+
+int64_t GetCpuScatterRequestedWorkGroups(const HloFusionInstruction& fusion) {
+  absl::StatusOr<BackendConfig> backend_config =
+      fusion.backend_config<BackendConfig>();
+  if (!backend_config.ok()) {
+    return 1;
+  }
+  int64_t requested = 1;
+  for (int64_t dim_partitions : backend_config->outer_dimension_partitions()) {
+    if (dim_partitions <= 0) {
+      return 1;
+    }
+    if (dim_partitions == 1) {
+      continue;
+    }
+    if (requested > std::numeric_limits<int64_t>::max() / dim_partitions) {
+      requested = std::numeric_limits<int64_t>::max();
+      continue;
+    }
+    requested *= dim_partitions;
+  }
+  return requested;
+}
+
+}  // namespace
+
+int64_t GetCpuScatterEffectiveWorkGroups(const HloFusionInstruction& fusion,
+                                         const CpuDeviceSpec& cpu_device_spec) {
+  const int64_t requested_workgroups = GetCpuScatterRequestedWorkGroups(fusion);
+  if (requested_workgroups <= 1) {
+    return 1;
+  }
+  const auto* scatter =
+      DynCast<HloScatterInstruction>(fusion.fused_expression_root());
+  if (scatter == nullptr || !ScatterSimplifier::IsSimplifiedScatter(scatter) ||
+      !scatter->scatter_dimension_numbers().input_batching_dims().empty()) {
+    return 1;
+  }
+  for (const HloInstruction* operand : scatter->scatter_operands()) {
+    if (primitive_util::IsSubByteNonPredType(operand->shape().element_type())) {
+      return 1;
+    }
+  }
+  const Shape& update_shape = scatter->scatter_updates().front()->shape();
+  if (ShapeUtil::IsZeroElementArray(update_shape) ||
+      update_shape.dimensions(0) <= 1) {
+    return 1;
+  }
+  if (!scatter->unique_indices()) {
+    if (scatter->scatter_operand_count() > 1) {
+      return 1;
+    }
+    const PrimitiveType type =
+        scatter->scatter_operands().front()->shape().element_type();
+    const int64_t byte_width = primitive_util::ByteWidth(type);
+    const bool is_overwrite =
+        scatter->to_apply()->parameter_instruction(0)->IsDead();
+    // Overwrites require a direct atomic store so they never fall back to a
+    // cmpxchg loop that reads potentially uninitialized memory; unpacked 6 bit
+    // float stores still lower via 8 bit CAS.
+    const int64_t max_bits = (is_overwrite && !primitive_util::IsF6Type(type))
+                                 ? cpu_device_spec.max_atomic_store_bit_width
+                                 : cpu_device_spec.max_atomic_rmw_bit_width;
+    if (byte_width > static_cast<int64_t>(MinAlign()) ||
+        byte_width * 8 > max_bits) {
+      return 1;
+    }
+  }
+  const int64_t num_updates = update_shape.dimensions(0);
+  const int64_t updates_per_workgroup =
+      CeilOfRatio(num_updates, std::min(requested_workgroups, num_updates));
+  return CeilOfRatio(num_updates, updates_per_workgroup);
 }
 
 }  // namespace cpu

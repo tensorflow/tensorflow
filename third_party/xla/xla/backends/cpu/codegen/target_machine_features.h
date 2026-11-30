@@ -27,10 +27,8 @@ limitations under the License.
 
 namespace xla::cpu {
 
-// Derives CPU codegen capabilities (including native 16 byte aligned 128 bit
-// atomic instructions) from `target_machine`'s triple and subtarget info so
-// features implied by the target CPU model are visible. Returns a default
-// conservatively disabled spec when `target_machine` lacks support.
+// Derives inline CPU atomic bit widths from `target_machine`'s triple and
+// subtarget info (including features implied by the target CPU model).
 CpuDeviceSpec CpuDeviceSpecFromTargetMachine(
     const llvm::TargetMachine& target_machine);
 

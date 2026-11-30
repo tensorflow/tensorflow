@@ -8,7 +8,7 @@ compare {
   ROOT lt = pred[] compare(p.0.lhs, p.0.rhs), direction=LT
 }
 
-// CHECK:         @shared_0 = private addrspace(3) global [64 x float] undef{{$}}
+// CHECK:         @shared_0 = private addrspace(3) global [64 x float] undef, align 4{{$}}
 // CHECK-LABEL: @sort(
 // CHECK-NOT:     alloca
 // CHECK-PTX:     %[[TID:.*]] = call i32 @llvm.nvvm.read.ptx.sreg.tid.x()
@@ -50,8 +50,8 @@ compare {
   ROOT lt = pred[] compare(p.1.lhs, p.1.rhs), direction=LT
 }
 
-// CHECK:         @[[$SHARED_F32:shared_[0-9]+]] = private addrspace(3) global [64 x float] undef{{$}}
-// CHECK:         @[[$SHARED_I32:shared_[0-9]+]] = private addrspace(3) global [64 x i32] undef{{$}}
+// CHECK:         @[[$SHARED_F32:shared_[0-9]+]] = private addrspace(3) global [64 x float] undef, align 4{{$}}
+// CHECK:         @[[$SHARED_I32:shared_[0-9]+]] = private addrspace(3) global [64 x i32] undef, align 4{{$}}
 // CHECK-LABEL: @sort(
 // CHECK-NOT:     alloca
 // CHECK-PTX:     call i32 @llvm.nvvm.read.ptx.sreg.tid.x()
@@ -102,14 +102,14 @@ ENTRY main {
 }
 // The tile size is bounded by shared memory per block: 49152 bytes on the CUDA
 // specs gives 1024 elements per operand, 65536 bytes or more on ROCm gives 2048.
-// CHECK-PTX-DAG: @shared_0 = private addrspace(3) global [1024 x double] undef{{$}}
-// CHECK-PTX-DAG: @shared_1 = private addrspace(3) global [1024 x double] undef{{$}}
-// CHECK-PTX-DAG: @shared_2 = private addrspace(3) global [1024 x double] undef{{$}}
-// CHECK-PTX-DAG: @shared_3 = private addrspace(3) global [1024 x double] undef{{$}}
-// CHECK-GCN-DAG: @shared_0 = private addrspace(3) global [2048 x double] undef{{$}}
-// CHECK-GCN-DAG: @shared_1 = private addrspace(3) global [2048 x double] undef{{$}}
-// CHECK-GCN-DAG: @shared_2 = private addrspace(3) global [2048 x double] undef{{$}}
-// CHECK-GCN-DAG: @shared_3 = private addrspace(3) global [2048 x double] undef{{$}}
+// CHECK-PTX-DAG: @shared_0 = private addrspace(3) global [1024 x double] undef, align 8{{$}}
+// CHECK-PTX-DAG: @shared_1 = private addrspace(3) global [1024 x double] undef, align 8{{$}}
+// CHECK-PTX-DAG: @shared_2 = private addrspace(3) global [1024 x double] undef, align 8{{$}}
+// CHECK-PTX-DAG: @shared_3 = private addrspace(3) global [1024 x double] undef, align 8{{$}}
+// CHECK-GCN-DAG: @shared_0 = private addrspace(3) global [2048 x double] undef, align 8{{$}}
+// CHECK-GCN-DAG: @shared_1 = private addrspace(3) global [2048 x double] undef, align 8{{$}}
+// CHECK-GCN-DAG: @shared_2 = private addrspace(3) global [2048 x double] undef, align 8{{$}}
+// CHECK-GCN-DAG: @shared_3 = private addrspace(3) global [2048 x double] undef, align 8{{$}}
 // CHECK-LABEL: @sort(
 
 // -----

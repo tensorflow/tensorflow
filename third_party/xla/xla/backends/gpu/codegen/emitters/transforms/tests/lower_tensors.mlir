@@ -72,7 +72,7 @@ func.func @transpose_shared(%in: tensor<1024xf32>,
   return %written_tile : tensor<1024xf32>
 }
 // CHECK:      llvm.mlir.global private @[[SHARED:shared_.*]]()
-// CHECK-SAME:     {addr_space = 3 : i32} : !llvm.array<1024 x f32>
+// CHECK-SAME:     {addr_space = 3 : i32, alignment = 4 : i64} : !llvm.array<1024 x f32>
 // CHECK:      @transpose_shared
 // CHECK:        %[[ADDR:.*]] = llvm.mlir.addressof @[[SHARED]] : !llvm.ptr<3>
 // CHECK:        %[[CAST:.*]] = llvm.addrspacecast %[[ADDR]]
@@ -91,7 +91,7 @@ func.func @shared_complex() -> tensor<10xcomplex<f32>> {
   %shared = xla_gpu.allocate_shared : tensor<10xcomplex<f32>>
   return %shared : tensor<10xcomplex<f32>>
 }
-// CHECK: llvm.mlir.global private @{{.*}}() {addr_space = 3 : i32} : !llvm.array<10 x struct<(f32, f32)>>
+// CHECK: llvm.mlir.global private @{{.*}}() {addr_space = 3 : i32, alignment = 8 : i64} : !llvm.array<10 x struct<(f32, f32)>>
 // CHECK-LABEL: @shared_complex
 
 // -----
@@ -195,7 +195,7 @@ func.func @shared_f64() -> tensor<16xf64> {
   return %shared : tensor<16xf64>
 }
 // Wide element types keep their natural alignment.
-// CHECK: llvm.mlir.global private @{{.*}}() {addr_space = 3 : i32} : !llvm.array<16 x f64>
+// CHECK: llvm.mlir.global private @{{.*}}() {addr_space = 3 : i32, alignment = 8 : i64} : !llvm.array<16 x f64>
 // CHECK-LABEL: @shared_f64
 
 // -----
@@ -1091,7 +1091,8 @@ func.func @transfer_alignment_subbyte_shared_and_global(
 
 // -----
 
-func.func @vector_atomic_rmw(%arg0: tensor<4xf32>) -> tensor<4xf32> {
+func.func @vector_atomic_rmw(
+    %arg0: tensor<4xf32> {llvm.align = 16 : index}) -> tensor<4xf32> {
   %c0 = arith.constant 0 : index
   %cst = arith.constant 4.200000e+01 : f32
   %cst_42 = arith.constant dense<42.000000e+00> : vector<4xf32>
@@ -1110,7 +1111,8 @@ func.func @vector_atomic_rmw(%arg0: tensor<4xf32>) -> tensor<4xf32> {
 
 // -----
 
-func.func @vector_atomic_rmw_sub(%arg0: tensor<4xf32>,
+func.func @vector_atomic_rmw_sub(
+    %arg0: tensor<4xf32> {llvm.align = 16 : index},
     %x: vector<4xf32>) -> tensor<4xf32> {
   %c0 = arith.constant 0 : index
   %atomic_rmw = xla.atomic_rmw %arg0[%c0] : tensor<4xf32> {
@@ -1155,3 +1157,25 @@ func.func @non_entry_block_arg_no_align_spoof_or_oob(
 // CHECK-GFX942-MI300-COUNT-4: llvm.atomicrmw ignore_denormal_mode fadd {{.*}} : !llvm.ptr<1>, vector<2xbf16>
 // CHECK-GFX942-MI300-NOT: : !llvm.ptr, vector<2xbf16>
 // CHECK-GFX942-MI300: return
+
+// -----
+
+func.func @atomic_store_and_rmw_c64_shared(
+    %out: tensor<4xcomplex<f32>>, %val: complex<f32>, %i: index)
+    -> tensor<4xcomplex<f32>> {
+  %shared = xla_gpu.allocate_shared : tensor<4xcomplex<f32>>
+  %stored = xla.atomic_store %val into %shared[%i] : tensor<4xcomplex<f32>>
+  %rmw = xla.atomic_rmw %stored[%i] : tensor<4xcomplex<f32>> {
+    ^bb0(%current : complex<f32>):
+      %a = complex.add %current, %val : complex<f32>
+      xla.yield %a : complex<f32>
+  }
+  %synced = xla_gpu.sync_threads %rmw : tensor<4xcomplex<f32>>
+  %v = tensor.extract %synced[%i] : tensor<4xcomplex<f32>>
+  %res = tensor.insert %v into %out[%i] : tensor<4xcomplex<f32>>
+  return %res : tensor<4xcomplex<f32>>
+}
+// CHECK: llvm.mlir.global private @{{.*}}() {addr_space = 3 : i32, alignment = 8 : i64} : !llvm.array<4 x struct<(f32, f32)>>
+// CHECK-LABEL: @atomic_store_and_rmw_c64_shared
+// CHECK:         llvm.store %{{.*}}, %{{.*}} atomic unordered <alignment = 8> : i64, !llvm.ptr
+// CHECK:         llvm.cmpxchg %{{.*}}, %{{.*}}, %{{.*}} monotonic monotonic : !llvm.ptr, i64

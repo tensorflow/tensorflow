@@ -22,6 +22,7 @@ limitations under the License.
 #include "llvm/Support/raw_ostream.h"
 #include "xla/backends/cpu/codegen/fusion_compiler.h"
 #include "xla/backends/cpu/codegen/fusion_emitter.h"
+#include "xla/codegen/device_spec.h"
 #include "xla/codegen/kernel_definition.h"
 #include "xla/codegen/tools/test_lib.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
@@ -42,9 +43,9 @@ absl::Status Run(const std::string& filename) {
   }
   auto fusion = DynCast<HloFusionInstruction>(inst);
   fusion->SetAndSanitizeName("main");
-  ABSL_ASSIGN_OR_RETURN(
-      KernelDefinition kernel_definition,
-      EmitFusionKernel(*mlir_context, *fusion, nullptr, false, false));
+  ABSL_ASSIGN_OR_RETURN(KernelDefinition kernel_definition,
+                   EmitFusionKernel(*mlir_context, *fusion, nullptr, false,
+                                    false, CpuDeviceSpec{}));
   llvm::outs() << kernel_definition.source().ToString();
   return absl::OkStatus();
 }

@@ -44,6 +44,7 @@ limitations under the License.
 #include "xla/backends/cpu/alignment.h"
 #include "xla/backends/cpu/codegen/fusion_compiler.h"
 #include "xla/backends/cpu/codegen/fusion_emitter.h"
+#include "xla/codegen/device_spec.h"
 #include "xla/codegen/kernel_definition.h"
 #include "xla/codegen/mlir_kernel_source.h"
 #include "xla/hlo/analysis/alias_info.h"
@@ -129,12 +130,12 @@ TEST_F(CpuNoAliasTest, InlinedKernelsDoNotFoldLoadsAcrossWrites) {
       KernelDefinition<MlirKernelSource> cond_def,
       EmitFusionKernel(*mlir_context, *cond_instr, buffer_assn.get(),
                        /*use_unique_c_name=*/false,
-                       /*enable_tiled_emitter=*/false));
+                       /*enable_tiled_emitter=*/false, CpuDeviceSpec{}));
   ASSERT_OK_AND_ASSIGN(
       KernelDefinition<MlirKernelSource> body_def,
       EmitFusionKernel(*mlir_context, *body_instr, buffer_assn.get(),
                        /*use_unique_c_name=*/false,
-                       /*enable_tiled_emitter=*/false));
+                       /*enable_tiled_emitter=*/false, CpuDeviceSpec{}));
 
   llvm::LLVMContext context;
   FusionCompiler fusion_compiler(

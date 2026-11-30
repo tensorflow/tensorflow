@@ -40,6 +40,7 @@ limitations under the License.
 #include "xla/backends/cpu/testlib/llvm_ir_kernel_emitter.h"
 #include "xla/backends/cpu/testlib/mlir_kernel_emitter.h"
 #include "xla/backends/cpu/transforms/fusion_wrapper.h"
+#include "xla/codegen/device_spec.h"
 #include "xla/codegen/kernel_definition.h"
 #include "xla/codegen/kernel_emitter.h"
 #include "xla/codegen/llvm_kernel_source.h"
@@ -157,8 +158,8 @@ NB_MODULE(_extension, kernel_runner_module) {
           [](CpuScatterFusion* self, const HloFusionInstruction* instruction,
              const BufferAssignment* buffer_assignment,
              mlir::MLIRContext* mlir_context) {
-            new (self)
-                CpuScatterFusion(*buffer_assignment, instruction, mlir_context);
+            new (self) CpuScatterFusion(*buffer_assignment, instruction,
+                                        mlir_context, CpuDeviceSpec{});
           },
           nb::keep_alive<1, 2>(), nb::keep_alive<1, 3>(),
           nb::keep_alive<1, 4>());
@@ -169,7 +170,7 @@ NB_MODULE(_extension, kernel_runner_module) {
          const BufferAssignment* buffer_assignment, bool enable_tiled_emitter) {
         auto kernel_definition =
             EmitFusionKernel(mlir_context, fusion, buffer_assignment, false,
-                             enable_tiled_emitter);
+                             enable_tiled_emitter, CpuDeviceSpec{});
         if (!kernel_definition.ok()) {
           throw std::runtime_error(kernel_definition.status().ToString());
         }

@@ -151,7 +151,7 @@ TEST(KernelRunnerTest, MlirAtomic128C128StoreAndAdd) {
                        KernelRunner::CreateJitCompiler(HloModuleConfig()));
   CpuDeviceSpec host_spec =
       CpuDeviceSpecFromTargetMachine(*compiler.target_machine());
-  if (!host_spec.has_atomic_cmpxchg_128) {
+  if (host_spec.max_atomic_rmw_bit_width < 128) {
     GTEST_SKIP() << "Host CPU does not support native 128 bit atomic CAS.";
   }
 

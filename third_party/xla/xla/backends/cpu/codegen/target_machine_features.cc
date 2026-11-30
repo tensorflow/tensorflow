@@ -39,34 +39,28 @@ CpuDeviceSpec CpuDeviceSpecFromTargetMachine(
   const llvm::Triple& triple = target_machine.getTargetTriple();
   const llvm::MCSubtargetInfo& subtarget = target_machine.getMCSubtargetInfo();
 
-  if (triple.isX86_64() && triple.getEnvironment() != llvm::Triple::GNUX32) {
-    // X86 sets MaxAtomicSizeInBitsSupported to 128 only on 64 bit targets with
-    // +cx16 (lock cmpxchg16b); without +cx16, LLVM emits __atomic_*_16 libcalls
-    // that the XLA:CPU JIT does not provide. With both +cx16 and +avx (and
-    // without soft float), LLVM lowers 16 byte aligned monotonic 128 bit atomic
-    // loads and stores directly to single vector moves (vmovdqa).
-    if (!subtarget.checkFeatures("+64bit-mode,+cx16")) {
-      return {};
-    }
+  if (triple.isX86_64()) {
+    // 128 bit atomics require +cx16 (otherwise LLVM emits __atomic_*_16
+    // libcalls not provided by the JIT), plus +avx without soft float for
+    // single instruction vmovdqa stores.
+    const bool has_cx16 = subtarget.checkFeatures("+cx16");
+    const bool has_direct_128 =
+        has_cx16 && subtarget.checkFeatures("+avx,-soft-float");
     return CpuDeviceSpec{
-        /*has_atomic_cmpxchg_128=*/true,
-        /*has_atomic_load_store_128=*/
-        subtarget.checkFeatures("+avx,-soft-float"),
+        /*max_atomic_store_bit_width=*/has_direct_128 ? 128 : 64,
+        /*max_atomic_rmw_bit_width=*/has_cx16 ? 128 : 64,
     };
   }
 
-  if (triple.getArch() == llvm::Triple::aarch64 &&
-      triple.isAArch64(/*PointerWidth=*/64)) {
-    // AArch64 lowers 128 bit cmpxchg natively via casp when +lse is enabled or
-    // via ldxp/stxp when +outline-atomics is disabled. When +outline-atomics is
-    // enabled without +lse, LLVM emits __aarch64_cas16_* calls that the XLA:CPU
-    // JIT does not resolve. With +lse2, 16 byte aligned monotonic 128 bit
-    // atomic loads and stores lower directly to single copy atomic ldp/stp.
-    const bool has_lse = subtarget.checkFeatures("+lse");
-    const bool outline_atomics = subtarget.checkFeatures("+outline-atomics");
+  if (triple.isAArch64()) {
+    // +lse2 enables single copy atomic 128 bit stp; +outline-atomics without
+    // +lse emits __aarch64_cas*/ld* calls that the JIT does not resolve.
+    const bool has_inline_rmw = subtarget.checkFeatures("+lse") ||
+                                !subtarget.checkFeatures("+outline-atomics");
     return CpuDeviceSpec{
-        /*has_atomic_cmpxchg_128=*/has_lse || !outline_atomics,
-        /*has_atomic_load_store_128=*/subtarget.checkFeatures("+lse2"),
+        /*max_atomic_store_bit_width=*/subtarget.checkFeatures("+lse2") ? 128
+                                                                        : 64,
+        /*max_atomic_rmw_bit_width=*/has_inline_rmw ? 128 : 0,
     };
   }
 

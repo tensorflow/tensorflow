@@ -49,6 +49,7 @@ limitations under the License.
 #include "mlir/IR/ValueRange.h"
 #include "xla/backends/cpu/codegen/emitters/cpu_fusion_emitter.h"
 #include "xla/backends/cpu/codegen/kernel_api_ir_builder.h"
+#include "xla/codegen/device_spec.h"
 #include "xla/codegen/emitters/computation_partitioner.h"
 #include "xla/codegen/emitters/elemental_hlo_to_mlir.h"
 #include "xla/codegen/emitters/ir/xla_attrs.h.inc"
@@ -71,6 +72,7 @@ limitations under the License.
 #include "xla/runtime/work_dimensions.h"
 #include "xla/runtime/work_group.h"
 #include "xla/service/buffer_assignment.h"
+#include "xla/service/cpu/ir_emission_utils.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
 #include "xla/status_macros.h"
@@ -97,8 +99,7 @@ SmallVector<Value> EmitScatterComputation(
     mlir::ImplicitLocOpBuilder& b) {
   mlir::func::FuncOp reducer =
       call_targets(scatter->called_computations()[0]->root_instruction());
-  if (scatter->unique_indices() || num_threads == 1 ||
-      scatter->scatter_operand_count() > 1) {
+  if (num_threads == 1 || scatter->unique_indices()) {
     SmallVector<Value> computation_args;
     computation_args.reserve(output_tensors.size() + update_elems.size());
     for (Value output_tensor : output_tensors) {
@@ -117,7 +118,6 @@ SmallVector<Value> EmitScatterComputation(
     }
     return ret;
   }
-  // Multi workgroup CPU scatter path (active when num_threads > 1).
   CHECK_EQ(output_tensors.size(), 1);
   CHECK_EQ(update_elems.size(), 1);
   return {emitters::EmitScatterAtomicUpdate(
@@ -152,11 +152,12 @@ std::vector<emitters::EpilogueSpecification> CpuScatterFusion::GetEpilogues(
 
 CpuScatterFusion::CpuScatterFusion(const BufferAssignment& buffer_assignment,
                                    const HloFusionInstruction* fusion,
-                                   MLIRContext* mlir_context)
+                                   MLIRContext* mlir_context,
+                                   const CpuDeviceSpec& cpu_device_spec)
     : buffer_assignment_(buffer_assignment),
       fusion_(fusion),
       mlir_context_(mlir_context),
-      num_threads_(1) {
+      num_threads_(GetCpuScatterEffectiveWorkGroups(*fusion, cpu_device_spec)) {
   if (VLOG_IS_ON(5)) {
     llvm::errs() << "\nnum_threads_: " << num_threads_ << "\n\n";
   }

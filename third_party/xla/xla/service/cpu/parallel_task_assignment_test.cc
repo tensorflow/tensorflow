@@ -296,5 +296,36 @@ ENTRY main (lhs: f32[1000,1000], rhs: f32[1000,1000]) -> ((f32[1000,1000], f32[1
   EXPECT_TRUE(changed);
 }
 
+TEST_F(ParallelTaskAssignmentTest, SkipsScatterLoopFusion) {
+  constexpr absl::string_view kHlo = R"hlo(
+    HloModule scatter_fusion
+    add {
+      lhs = f32[] parameter(0)
+      rhs = f32[] parameter(1)
+      ROOT sum = f32[] add(lhs, rhs)
+    }
+    scatter_comp {
+      operand = f32[1048576]{0} parameter(0)
+      indices = s32[262144,1]{1,0} parameter(1)
+      updates = f32[262144,1]{1,0} parameter(2)
+      ROOT res = f32[1048576]{0} scatter(operand, indices, updates),
+        update_window_dims={1}, inserted_window_dims={},
+        scatter_dims_to_operand_dims={0}, index_vector_dim=1, to_apply=add
+    }
+    ENTRY main {
+      p0 = f32[1048576]{0} parameter(0)
+      p1 = s32[262144,1]{1,0} parameter(1)
+      p2 = f32[262144,1]{1,0} parameter(2)
+      ROOT wrapped_scatter = f32[1048576]{0} fusion(p0, p1, p2),
+        kind=kLoop, calls=scatter_comp
+    }
+  )hlo";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> m,
+                       ParseAndReturnVerifiedModule(kHlo));
+  ASSERT_OK_AND_ASSIGN(bool changed, RunParallelTaskAssigner(m.get()));
+  EXPECT_FALSE(changed);
+}
+
 }  // namespace
 }  // namespace xla

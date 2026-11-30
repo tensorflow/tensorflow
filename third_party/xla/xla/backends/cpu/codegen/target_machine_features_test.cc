@@ -15,6 +15,7 @@ limitations under the License.
 
 #include "xla/backends/cpu/codegen/target_machine_features.h"
 
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <vector>
@@ -111,114 +112,93 @@ INSTANTIATE_TEST_SUITE_P(AmxFp16Fp8Suite, AmxFp16Fp8Test,
                          ::testing::ValuesIn(GetAmxFp16Fp8TestSpecs()),
                          AmxFp16Fp8Test::Name);
 
-TEST(CpuAtomic128NullTest, DefaultAndNullTargetMachineAreDisabled) {
+TEST(CpuAtomicSupportNullTest, DefaultAndNullTargetMachineAreDisabled) {
   CpuDeviceSpec default_spec;
-  EXPECT_FALSE(default_spec.has_atomic_cmpxchg_128);
-  EXPECT_FALSE(default_spec.has_atomic_load_store_128);
+  EXPECT_EQ(default_spec.max_atomic_store_bit_width, 0);
+  EXPECT_EQ(default_spec.max_atomic_rmw_bit_width, 0);
 
   TargetMachineFeatures null_features(/*target_machine=*/nullptr);
-  EXPECT_FALSE(null_features.cpu_device_spec().has_atomic_cmpxchg_128);
-  EXPECT_FALSE(null_features.cpu_device_spec().has_atomic_load_store_128);
+  EXPECT_EQ(null_features.cpu_device_spec().max_atomic_store_bit_width, 0);
+  EXPECT_EQ(null_features.cpu_device_spec().max_atomic_rmw_bit_width, 0);
 }
 
-struct CpuAtomic128TestSpec {
+struct CpuAtomicTestSpec {
   std::string name;
   std::string triple;
   std::string cpu_name;
   std::string features;
-  bool has_cmpxchg_128;
-  bool has_load_store_128;
+  int64_t max_store_bits;
+  int64_t max_rmw_bits;
 };
 
-class CpuAtomic128SupportTest
+class CpuAtomicSupportTest
     : public TargetMachineTestBase,
-      public ::testing::WithParamInterface<CpuAtomic128TestSpec> {
+      public ::testing::WithParamInterface<CpuAtomicTestSpec> {
  public:
   static std::string Name(
-      const ::testing::TestParamInfo<CpuAtomic128TestSpec>& info) {
+      const ::testing::TestParamInfo<CpuAtomicTestSpec>& info) {
     return info.param.name;
   }
 };
 
-TEST_P(CpuAtomic128SupportTest, DetectsNative128BitAtomicCapabilities) {
-  const CpuAtomic128TestSpec& spec = GetParam();
+TEST_P(CpuAtomicSupportTest, DetectsNativeAtomicCapabilities) {
+  const CpuAtomicTestSpec& spec = GetParam();
   std::unique_ptr<TargetMachineFeatures> features =
       CreateTargetMachineFeatures(spec.triple, spec.cpu_name, spec.features);
   ASSERT_NE(features->target_machine(), nullptr);
   CpuDeviceSpec cpu_spec = features->cpu_device_spec();
-  EXPECT_EQ(cpu_spec.has_atomic_cmpxchg_128, spec.has_cmpxchg_128);
-  EXPECT_EQ(cpu_spec.has_atomic_load_store_128, spec.has_load_store_128);
+  EXPECT_EQ(cpu_spec.max_atomic_store_bit_width, spec.max_store_bits);
+  EXPECT_EQ(cpu_spec.max_atomic_rmw_bit_width, spec.max_rmw_bits);
 }
 
 INSTANTIATE_TEST_SUITE_P(
-    CpuAtomic128SupportSuite, CpuAtomic128SupportTest,
+    CpuAtomicSupportSuite, CpuAtomicSupportTest,
     ::testing::Values(
-        CpuAtomic128TestSpec{"X86_64Base", "x86_64-unknown-linux-gnu", "x86-64",
-                             "", false, false},
-        CpuAtomic128TestSpec{"X86_64NoCx16", "x86_64-unknown-linux-gnu",
-                             "x86-64", "-cx16", false, false},
-        CpuAtomic128TestSpec{"X86_64AvxWithoutCx16", "x86_64-unknown-linux-gnu",
-                             "x86-64", "+avx,-cx16", false, false},
-        CpuAtomic128TestSpec{"X86_64Cx16Only", "x86_64-unknown-linux-gnu",
-                             "x86-64", "+cx16", true, false},
-        CpuAtomic128TestSpec{"X86_64Cx16Avx", "x86_64-unknown-linux-gnu",
-                             "x86-64", "+cx16,+avx", true, true},
-        CpuAtomic128TestSpec{"X86_64Cx16AvxSoftFloat",
-                             "x86_64-unknown-linux-gnu", "x86-64",
-                             "+cx16,+avx,+soft-float", true, false},
-        CpuAtomic128TestSpec{"X86_64V2ImpliedCx16", "x86_64-unknown-linux-gnu",
-                             "x86-64-v2", "", true, false},
-        CpuAtomic128TestSpec{"X86_64HaswellImpliedCx16Avx",
-                             "x86_64-unknown-linux-gnu", "haswell", "", true,
-                             true},
-        CpuAtomic128TestSpec{"X86_64HaswellNoAvx", "x86_64-unknown-linux-gnu",
-                             "haswell", "-avx", true, false},
-        CpuAtomic128TestSpec{"X86_64HaswellNoCx16", "x86_64-unknown-linux-gnu",
-                             "haswell", "-cx16", false, false},
-        CpuAtomic128TestSpec{"X86_64X32Ilp32", "x86_64-unknown-linux-gnux32",
-                             "haswell", "+cx16,+avx", false, false},
-        CpuAtomic128TestSpec{"X86_32WithCx16Avx", "i686-unknown-linux-gnu",
-                             "haswell", "+cx16,+avx", false, false},
-        CpuAtomic128TestSpec{"AArch64Base", "aarch64-unknown-linux-gnu",
-                             "generic", "", true, false},
-        CpuAtomic128TestSpec{"AArch64Lse", "aarch64-unknown-linux-gnu",
-                             "generic", "+lse", true, false},
-        CpuAtomic128TestSpec{"AArch64LseLse2", "aarch64-unknown-linux-gnu",
-                             "generic", "+lse,+lse2", true, true},
-        CpuAtomic128TestSpec{"AArch64OutlineAtomics",
-                             "aarch64-unknown-linux-gnu", "generic",
-                             "+outline-atomics", false, false},
-        CpuAtomic128TestSpec{"AArch64LseWithOutlineAtomics",
-                             "aarch64-unknown-linux-gnu", "generic",
-                             "+lse,+outline-atomics", true, false},
-        CpuAtomic128TestSpec{"AArch64LseLse2WithOutlineAtomics",
-                             "aarch64-unknown-linux-gnu", "generic",
-                             "+lse,+lse2,+outline-atomics", true, true},
-        CpuAtomic128TestSpec{"AArch64Lse2WithOutlineAtomicsNoLse",
-                             "aarch64-unknown-linux-gnu", "generic",
-                             "+lse2,+outline-atomics", false, true},
-        CpuAtomic128TestSpec{"AArch64NeoverseN1ImpliedLse",
-                             "aarch64-unknown-linux-gnu", "neoverse-n1", "",
-                             true, false},
-        CpuAtomic128TestSpec{"AArch64NeoverseN1NoLseOutlineAtomics",
-                             "aarch64-unknown-linux-gnu", "neoverse-n1",
-                             "-lse,+outline-atomics", false, false},
-        CpuAtomic128TestSpec{"AArch64NeoverseV2ImpliedLseLse2",
-                             "aarch64-unknown-linux-gnu", "neoverse-v2", "",
-                             true, true},
-        CpuAtomic128TestSpec{"AArch64AppleM1ImpliedLseLse2",
-                             "arm64-apple-darwin", "apple-m1", "", true, true},
-        CpuAtomic128TestSpec{"AArch64BigEndianDisabled",
-                             "aarch64_be-unknown-linux-gnu", "neoverse-v2", "",
-                             false, false},
-        CpuAtomic128TestSpec{"AArch64Ilp32Disabled",
-                             "aarch64-unknown-linux-gnu_ilp32", "neoverse-v2",
-                             "", false, false},
-        CpuAtomic128TestSpec{"AArch64_32Disabled", "aarch64_32-apple-watchos",
-                             "generic", "+lse,+lse2", false, false},
-        CpuAtomic128TestSpec{"Arm32Disabled", "armv7-unknown-linux-gnueabihf",
-                             "generic", "", false, false}),
-    CpuAtomic128SupportTest::Name);
+        CpuAtomicTestSpec{"X86_64Base", "x86_64-unknown-linux-gnu", "x86-64",
+                          "", 64, 64},
+        CpuAtomicTestSpec{"X86_64AvxWithoutCx16", "x86_64-unknown-linux-gnu",
+                          "x86-64", "+avx,-cx16", 64, 64},
+        CpuAtomicTestSpec{"X86_64Cx16Only", "x86_64-unknown-linux-gnu",
+                          "x86-64", "+cx16", 64, 128},
+        CpuAtomicTestSpec{"X86_64Cx16Avx", "x86_64-unknown-linux-gnu", "x86-64",
+                          "+cx16,+avx", 128, 128},
+        CpuAtomicTestSpec{"X86_64Cx16AvxSoftFloat", "x86_64-unknown-linux-gnu",
+                          "x86-64", "+cx16,+avx,+soft-float", 64, 128},
+        CpuAtomicTestSpec{"X86_64V2ImpliedCx16", "x86_64-unknown-linux-gnu",
+                          "x86-64-v2", "", 64, 128},
+        CpuAtomicTestSpec{"X86_64Haswell", "x86_64-unknown-linux-gnu",
+                          "haswell", "", 128, 128},
+        CpuAtomicTestSpec{"X86_64HaswellNoAvx", "x86_64-unknown-linux-gnu",
+                          "haswell", "-avx", 64, 128},
+        CpuAtomicTestSpec{"X86_64HaswellNoCx16", "x86_64-unknown-linux-gnu",
+                          "haswell", "-cx16", 64, 64},
+        CpuAtomicTestSpec{"X86_32Disabled", "i686-unknown-linux-gnu", "haswell",
+                          "+cx16,+avx", 0, 0},
+        CpuAtomicTestSpec{"AArch64Base", "aarch64-unknown-linux-gnu", "generic",
+                          "", 64, 128},
+        CpuAtomicTestSpec{"AArch64OutlineAtomics", "aarch64-unknown-linux-gnu",
+                          "generic", "+outline-atomics", 64, 0},
+        CpuAtomicTestSpec{"AArch64LseOutlineAtomics",
+                          "aarch64-unknown-linux-gnu", "generic",
+                          "+lse,+outline-atomics", 64, 128},
+        CpuAtomicTestSpec{"AArch64Lse2OutlineAtomicsNoLse",
+                          "aarch64-unknown-linux-gnu", "generic",
+                          "+lse2,+outline-atomics", 128, 0},
+        CpuAtomicTestSpec{"AArch64LseLse2OutlineAtomics",
+                          "aarch64-unknown-linux-gnu", "generic",
+                          "+lse,+lse2,+outline-atomics", 128, 128},
+        CpuAtomicTestSpec{"AArch64NeoverseN1", "aarch64-unknown-linux-gnu",
+                          "neoverse-n1", "", 64, 128},
+        CpuAtomicTestSpec{"AArch64NeoverseN1NoLseOutlineAtomics",
+                          "aarch64-unknown-linux-gnu", "neoverse-n1",
+                          "-lse,+outline-atomics", 64, 0},
+        CpuAtomicTestSpec{"AArch64NeoverseV2", "aarch64-unknown-linux-gnu",
+                          "neoverse-v2", "", 128, 128},
+        CpuAtomicTestSpec{"AArch64AppleM1", "arm64-apple-darwin", "apple-m1",
+                          "", 128, 128},
+        CpuAtomicTestSpec{"Arm32Disabled", "armv7-unknown-linux-gnueabihf",
+                          "generic", "", 0, 0}),
+    CpuAtomicSupportTest::Name);
 
 }  // namespace
 }  // namespace xla::cpu

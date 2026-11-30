@@ -151,7 +151,8 @@ absl::StatusOr<std::string> GetFusionFingerprint(
                                                    buffer_alignment, &fusion));
 
   return emitters::GetComputationFingerprint(
-      fusion.fused_instructions_computation(), args.args());
+      fusion.fused_instructions_computation(), args.args(),
+      fusion.raw_backend_config_string());
 }
 
 }  // namespace

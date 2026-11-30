@@ -1438,6 +1438,8 @@ std::optional<ml::AtomicBinOp> GetIntegralAtomicBinOp(AtomicRMWKind kind) {
   llvm_unreachable("unhandled AtomicRMWKind");
 }
 
+namespace {
+
 Value CreateBitcast(mlir::ImplicitLocOpBuilder& b, Value value, Type ty) {
   Type src_ty = value.getType();
   if (src_ty == ty) {
@@ -1490,13 +1492,16 @@ Value CreateBitcast(mlir::ImplicitLocOpBuilder& b, Value value, Type ty) {
   return ml::BitcastOp::create(b, ty, value);
 }
 
-namespace {
-
 int64_t GetAtomicTypeBitWidth(Type ty) {
   if (auto complex_ty = mlir::dyn_cast<mlir::ComplexType>(ty)) {
-    return static_cast<int64_t>(
-               complex_ty.getElementType().getIntOrFloatBitWidth()) *
-           2;
+    const int64_t component_bits =
+        complex_ty.getElementType().getIntOrFloatBitWidth();
+    // Sub byte fields are byte padded in `!llvm.struct<(T, T)>`, so only byte
+    // aligned power of two components pack contiguously into an atomic word.
+    if (component_bits < 8 || !llvm::isPowerOf2_64(component_bits)) {
+      return 0;
+    }
+    return component_bits * 2;
   }
   if (auto vec_ty = mlir::dyn_cast<mlir::VectorType>(ty)) {
     return vec_ty.getNumElements() *
@@ -1629,29 +1634,18 @@ AtomicWordAccess PrepareAtomicWordAccess(
                           addr,      shift,       mask};
 }
 
-bool CanLowerScalarOrComplexAsAtomicCAS(Operation* op,
-                                        TypedValue<mlir::RankedTensorType> dest,
-                                        ValueRange indices, Type result_ty,
+bool CanLowerScalarOrComplexAsAtomicCAS(Type result_ty,
                                         const LowerTensorsConfig& config) {
   if (mlir::isa<mlir::VectorType>(result_ty)) {
     return false;
   }
   int64_t result_size = GetAtomicTypeBitWidth(result_ty);
-  if (result_size <= 0 ||
+  if (result_size <= 0 || result_size > 128 ||
       (result_size != 6 && !llvm::isPowerOf2_64(result_size))) {
     return false;
   }
-  if (result_size <= 64) {
-    // A complex element only has the ABI alignment of its component type, but
-    // the atomic word that holds it must be aligned to the size of the word.
-    return !mlir::isa<mlir::ComplexType>(result_ty) ||
-           GetGuaranteedByteAlignment(dest, indices, op) >= result_size / 8;
-  }
-  if (result_size == 128) {
-    return config.max_cas_bit_width >= 128 &&
-           GetGuaranteedByteAlignment(dest, indices, op) >= 16;
-  }
-  return false;
+  return std::max(result_size, config.min_atomic_bit_width) <=
+         config.max_cas_bit_width;
 }
 
 class RewriteAtomicStore : public OpRewritePattern<AtomicStoreOp> {
@@ -1674,54 +1668,37 @@ class RewriteAtomicStore : public OpRewritePattern<AtomicStoreOp> {
     Value value = op.getValue();
     Type element_type = value.getType();
 
-    if (config_.direct_scalar_atomics) {
-      if (auto complex_ty = mlir::dyn_cast<mlir::ComplexType>(element_type)) {
-        // The 64-bit store needs 8-byte alignment, but complex<f32> only has
-        // the 4-byte ABI alignment of f32.
-        if (complex_ty.getElementType().isF32() &&
-            GetGuaranteedByteAlignment(op.getDest(), op.getIndices(), op) >=
-                8) {
-          mlir::ImplicitLocOpBuilder b(loc, rewriter);
-          Value addr = CreateAtomicGep(op.getDest(), op.getIndices(), b);
-          Value store_value = CreateBitcast(b, value, b.getI64Type());
-          ml::StoreOp::create(rewriter, loc, store_value, addr,
-                              /*alignment=*/8,
-                              /*isVolatile=*/false, /*isNonTemporal=*/false,
-                              /*isInvariantGroup=*/false,
-                              config_.atomic_load_store_ordering,
-                              config_.atomic_sync_scope);
-          rewriter.replaceOp(op, op.getDest());
-          return success();
-        }
-      } else if (element_type.isIntOrFloat()) {
-        unsigned bit_width = element_type.getIntOrFloatBitWidth();
-        if (bit_width == 8 || bit_width == 16 || bit_width == 32 ||
-            bit_width == 64) {
-          mlir::ImplicitLocOpBuilder b(loc, rewriter);
-          Value addr = CreateAtomicGep(op.getDest(), op.getIndices(), b);
-          Value store_value = value;
-          bool is_llvm_atomic_type =
-              element_type.isSignlessInteger(bit_width) ||
-              element_type.isF16() || element_type.isBF16() ||
-              element_type.isF32() || element_type.isF64();
-          if (!is_llvm_atomic_type) {
-            store_value = arith::BitcastOp::create(
-                b, b.getIntegerType(bit_width), store_value);
-          }
-          ml::StoreOp::create(rewriter, loc, store_value, addr,
-                              /*alignment=*/bit_width / 8,
-                              /*isVolatile=*/false, /*isNonTemporal=*/false,
-                              /*isInvariantGroup=*/false,
-                              config_.atomic_load_store_ordering,
-                              config_.atomic_sync_scope);
-          rewriter.replaceOp(op, op.getDest());
-          return success();
+    const int64_t bit_width = GetAtomicTypeBitWidth(element_type);
+    const int64_t store_bits = bit_width == 1 ? 8 : bit_width;
+    if (store_bits >= config_.min_atomic_bit_width &&
+        store_bits <= config_.max_direct_atomic_store_bit_width &&
+        llvm::isPowerOf2_64(store_bits)) {
+      mlir::ImplicitLocOpBuilder b(loc, rewriter);
+      Value addr = CreateAtomicGep(op.getDest(), op.getIndices(), b);
+      Value store_value = value;
+      if (bit_width == 1) {
+        store_value = arith::ExtUIOp::create(b, b.getI8Type(), value);
+      } else {
+        const bool is_llvm_atomic_type =
+            element_type.isSignlessInteger(store_bits) ||
+            element_type.isF16() || element_type.isBF16() ||
+            element_type.isF32() ||
+            (element_type.isF64() && !config_.bitcast_fp64_atomic_store);
+        if (!is_llvm_atomic_type) {
+          store_value = CreateBitcast(b, value, b.getIntegerType(store_bits));
         }
       }
+      ml::StoreOp::create(rewriter, loc, store_value, addr,
+                          /*alignment=*/static_cast<unsigned>(store_bits / 8),
+                          /*isVolatile=*/false, /*isNonTemporal=*/false,
+                          /*isInvariantGroup=*/false,
+                          config_.atomic_load_store_ordering,
+                          config_.atomic_sync_scope);
+      rewriter.replaceOp(op, op.getDest());
+      return success();
     }
 
-    if (!CanLowerScalarOrComplexAsAtomicCAS(op, op.getDest(), op.getIndices(),
-                                            element_type, config_)) {
+    if (!CanLowerScalarOrComplexAsAtomicCAS(element_type, config_)) {
       return rewriter.notifyMatchFailure(
           op, "unsupported atomic word size for target atomicCAS");
     }
@@ -1796,8 +1773,9 @@ bool CanLowerVectorAsAtomicCAS(AtomicRMWOp op, mlir::VectorType vector_type,
   }
   int64_t total_bits = vector_type.getNumElements() * elem_bits;
   bool valid_word_size =
-      total_bits == 32 || total_bits == 64 ||
-      (config.min_atomic_bit_width <= 16 && total_bits == 16);
+      total_bits <= config.max_cas_bit_width &&
+      (total_bits == 32 || total_bits == 64 ||
+       (config.min_atomic_bit_width <= 16 && total_bits == 16));
   if (!valid_word_size) {
     return false;
   }
@@ -1842,7 +1820,6 @@ class RewriteAtomicRMW : public OpRewritePattern<AtomicRMWOp> {
             op, "cannot lower cross lane vector atomic_rmw via atomicCAS");
       }
     } else if (!CanLowerScalarOrComplexAsAtomicCAS(
-                   op, op.getInput(), op.getIndices(),
                    op.getCurrentValue().getType(), config_)) {
       return rewriter.notifyMatchFailure(
           op, "unsupported atomic word size for target atomicCAS");
@@ -1991,7 +1968,7 @@ class RewriteAtomicRMW : public OpRewritePattern<AtomicRMWOp> {
   LogicalResult rewriteAsDirectIntAtomicRMW(
       AtomicRMWOp op, const AtomicModifierParameters& modifier_parameters,
       mlir::PatternRewriter& rewriter) const {
-    if (!config_.direct_scalar_atomics) {
+    if (config_.max_direct_atomic_rmw_bit_width < 8) {
       return failure();
     }
     Type element_type = op.getCurrentValue().getType();
@@ -1999,8 +1976,10 @@ class RewriteAtomicRMW : public OpRewritePattern<AtomicRMWOp> {
       return failure();
     }
     unsigned bit_width = element_type.getIntOrFloatBitWidth();
-    if (bit_width != 8 && bit_width != 16 && bit_width != 32 &&
-        bit_width != 64) {
+    if ((bit_width != 8 && bit_width != 16 && bit_width != 32 &&
+         bit_width != 64) ||
+        static_cast<int64_t>(bit_width) >
+            config_.max_direct_atomic_rmw_bit_width) {
       return failure();
     }
     std::optional<ml::AtomicBinOp> atomic_bin_op =

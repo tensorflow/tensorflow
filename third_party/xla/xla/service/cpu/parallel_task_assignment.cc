@@ -191,11 +191,13 @@ int64_t ParallelTaskAssignment::GetTargetParallelTaskCount(
     return 1;
   }
 
-  // Skip custom fusions.
+  // Skip custom fusions and scatter fusions (CpuScatterFusion partitions along
+  // update count rather than output shape dimensions).
   if (opcode == HloOpcode::kFusion) {
     const HloFusionInstruction* fusion =
         Cast<HloFusionInstruction>(instruction);
-    if (fusion->fusion_kind() == HloInstruction::FusionKind::kCustom) {
+    if (fusion->fusion_kind() == HloInstruction::FusionKind::kCustom ||
+        fusion->fused_expression_root()->opcode() == HloOpcode::kScatter) {
       return 1;
     }
   }

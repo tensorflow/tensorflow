@@ -24,6 +24,7 @@ limitations under the License.
 #include "absl/types/span.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/MLIRContext.h"
+#include "xla/codegen/device_spec.h"
 #include "xla/codegen/emitters/computation_partitioner.h"
 #include "xla/codegen/kernel_emitter.h"
 #include "xla/codegen/mlir_kernel_source.h"
@@ -45,7 +46,8 @@ class CpuScatterFusion final : public KernelEmitter<MlirKernelSource> {
  public:
   CpuScatterFusion(const BufferAssignment& buffer_assignment,
                    const HloFusionInstruction* fusion,
-                   mlir::MLIRContext* mlir_context);
+                   mlir::MLIRContext* mlir_context,
+                   const CpuDeviceSpec& cpu_device_spec);
 
   absl::string_view name() const final { return "cpu_scatter_fusion"; }
   absl::StatusOr<KernelDefinition> EmitKernelDefinition() final;

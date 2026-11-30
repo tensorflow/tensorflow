@@ -12,21 +12,20 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 // ==============================================================================
-// RUN: emitters_opt %s -split-input-file --verify-diagnostics \
-// RUN: -xla-cpu-lower-tensors="has_atomic_cmpxchg_128=true" \
+// RUN: emitters_opt %s -split-input-file \
+// RUN: -xla-cpu-lower-tensors="max_atomic_store_bit_width=64 max_atomic_rmw_bit_width=128" \
 // RUN: | FileCheck %s --check-prefixes=CHECK,CHECK-CAS-STORE
 
-// RUN: emitters_opt %s -split-input-file --verify-diagnostics \
-// RUN: -xla-cpu-lower-tensors="has_atomic_cmpxchg_128=true has_atomic_load_store_128=true" \
+// RUN: emitters_opt %s -split-input-file \
+// RUN: -xla-cpu-lower-tensors="max_atomic_store_bit_width=128 max_atomic_rmw_bit_width=128" \
 // RUN: | FileCheck %s --check-prefixes=CHECK,CHECK-DIRECT-STORE
 
-// Qualifying 64 bit CPUs support 128 bit atomics on 16 byte aligned addresses.
-// Targets with native 128 bit monotonic atomic stores emit llvm.store directly;
-// cmpxchg only targets fall back to a cmpxchg loop.
+// Qualifying 64 bit CPUs support 128 bit atomics on 16 byte aligned XLA
+// buffers. Targets with native 128 bit monotonic atomic stores emit llvm.store
+// directly; cmpxchg only targets fall back to a cmpxchg loop.
 
 func.func @atomic_rmw_i128(
-    %in: tensor<8xi128> {llvm.align = 16 : index}, %val: i128, %i: index)
-    -> tensor<8xi128> {
+    %in: tensor<8xi128>, %val: i128, %i: index) -> tensor<8xi128> {
   %ret = xla.atomic_rmw %in[%i] : tensor<8xi128> {
     ^bb0(%current : i128):
       %m = arith.muli %current, %val : i128
@@ -44,7 +43,7 @@ func.func @atomic_rmw_i128(
 // -----
 
 func.func @atomic_rmw_add_i128(
-    %in: tensor<8xi128> {llvm.align = 16 : index}, %val: i128, %i: index)
+    %in: tensor<8xi128>, %val: i128, %i: index)
     -> tensor<8xi128> {
   %ret = xla.atomic_rmw %in[%i] : tensor<8xi128> {
     ^bb0(%current : i128):
@@ -64,7 +63,7 @@ func.func @atomic_rmw_add_i128(
 // -----
 
 func.func @atomic_store_i128(
-    %in: tensor<8xi128> {llvm.align = 16 : index}, %val: i128, %i: index)
+    %in: tensor<8xi128>, %val: i128, %i: index)
     -> tensor<8xi128> {
   %ret = xla.atomic_store %val into %in[%i] : tensor<8xi128>
   return %ret : tensor<8xi128>
@@ -81,7 +80,7 @@ func.func @atomic_store_i128(
 // -----
 
 func.func @atomic_store_c128(
-    %in: tensor<8xcomplex<f64>> {llvm.align = 16 : index}, %val: complex<f64>,
+    %in: tensor<8xcomplex<f64>>, %val: complex<f64>,
     %i: index) -> tensor<8xcomplex<f64>> {
   %ret = xla.atomic_store %val into %in[%i] : tensor<8xcomplex<f64>>
   return %ret : tensor<8xcomplex<f64>>
@@ -99,28 +98,8 @@ func.func @atomic_store_c128(
 
 // -----
 
-func.func @atomic_store_c128_overaligned(
-    %in: tensor<8xcomplex<f64>> {llvm.align = 64 : index},
-    %val: complex<f64>) -> tensor<8xcomplex<f64>> {
-  %c4 = arith.constant 4 : index
-  %ret = xla.atomic_store %val into %in[%c4] : tensor<8xcomplex<f64>>
-  return %ret : tensor<8xcomplex<f64>>
-}
-// CHECK-LABEL:            @atomic_store_c128_overaligned
-// CHECK:                    %[[ADDR:.*]] = llvm.getelementptr inbounds
-// CHECK:                    %[[VEC:.*]] = vector.from_elements %{{.*}}, %{{.*}} : vector<2xf64>
-// CHECK:                    %[[NEW:.*]] = llvm.bitcast %[[VEC]] : vector<2xf64> to i128
-// CHECK-CAS-STORE:          %[[INIT:.*]] = llvm.load %[[ADDR]] atomic monotonic <alignment = 16> : !llvm.ptr -> i128
-// CHECK-CAS-STORE:          scf.while (%[[OLD:.*]] = %[[INIT]]) : (i128) -> i128
-// CHECK-CAS-STORE:            llvm.cmpxchg %[[ADDR]], %[[OLD]], %[[NEW]] monotonic monotonic : !llvm.ptr, i128
-// CHECK-DIRECT-STORE-NOT:   llvm.cmpxchg
-// CHECK-DIRECT-STORE:       llvm.store %[[NEW]], %[[ADDR]] atomic monotonic <alignment = 64> : i128, !llvm.ptr
-// CHECK-DIRECT-STORE-NOT:   llvm.cmpxchg
-
-// -----
-
 func.func @atomic_store_f128(
-    %in: tensor<8xf128> {llvm.align = 16 : index}, %val: f128, %i: index)
+    %in: tensor<8xf128>, %val: f128, %i: index)
     -> tensor<8xf128> {
   %ret = xla.atomic_store %val into %in[%i] : tensor<8xf128>
   return %ret : tensor<8xf128>
@@ -138,7 +117,7 @@ func.func @atomic_store_f128(
 // -----
 
 func.func @atomic_rmw_c128(
-    %in: tensor<8xcomplex<f64>> {llvm.align = 16 : index}, %i: index)
+    %in: tensor<8xcomplex<f64>>, %i: index)
     -> tensor<8xcomplex<f64>> {
   %ret = xla.atomic_rmw %in[%i] : tensor<8xcomplex<f64>> {
     ^bb0(%current : complex<f64>):
@@ -159,7 +138,7 @@ func.func @atomic_rmw_c128(
 // -----
 
 func.func @atomic_rmw_overwrite_c128(
-    %in: tensor<8xcomplex<f64>> {llvm.align = 16 : index}, %val: complex<f64>,
+    %in: tensor<8xcomplex<f64>>, %val: complex<f64>,
     %i: index) -> tensor<8xcomplex<f64>> {
   %ret = xla.atomic_rmw %in[%i] : tensor<8xcomplex<f64>> {
     ^bb0(%current : complex<f64>):
@@ -175,36 +154,3 @@ func.func @atomic_rmw_overwrite_c128(
 // CHECK-DIRECT-STORE-NOT:   llvm.cmpxchg
 // CHECK-DIRECT-STORE:       llvm.store %{{.*}}, %[[ADDR]] atomic monotonic <alignment = 16> : i128, !llvm.ptr
 // CHECK-DIRECT-STORE-NOT:   llvm.cmpxchg
-
-// -----
-
-func.func @atomic_store_c128_abi_aligned(
-    %in: tensor<8xcomplex<f64>> {llvm.align = 8 : index}, %val: complex<f64>,
-    %i: index) -> tensor<8xcomplex<f64>> {
-  // expected-error @+1 {{failed to lower to LLVM atomic operation}}
-  %ret = xla.atomic_store %val into %in[%i] : tensor<8xcomplex<f64>>
-  return %ret : tensor<8xcomplex<f64>>
-}
-
-// -----
-
-func.func @atomic_rmw_c128_abi_aligned(
-    %in: tensor<8xcomplex<f64>> {llvm.align = 8 : index}, %i: index)
-    -> tensor<8xcomplex<f64>> {
-  // expected-error @+1 {{failed to lower to LLVM atomic operation}}
-  %ret = xla.atomic_rmw %in[%i] : tensor<8xcomplex<f64>> {
-    ^bb0(%current : complex<f64>):
-      %a = complex.add %current, %current : complex<f64>
-      xla.yield %a : complex<f64>
-  }
-  return %ret : tensor<8xcomplex<f64>>
-}
-
-// -----
-
-func.func @atomic_store_i128_unknown_alignment(
-    %in: tensor<8xi128>, %val: i128, %i: index) -> tensor<8xi128> {
-  // expected-error @+1 {{failed to lower to LLVM atomic operation}}
-  %ret = xla.atomic_store %val into %in[%i] : tensor<8xi128>
-  return %ret : tensor<8xi128>
-}
