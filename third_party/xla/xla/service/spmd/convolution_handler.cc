@@ -797,8 +797,11 @@ absl::StatusOr<HloInstruction*> PartitionConvolutionTiledOutput(
     return nullptr;
   }
 
+  // With batch_group_count > 1, input_batch packs (batch_group, output_batch),
+  // so sharding output_batch cannot transpose directly onto input_batch.
   if (original_hlo->batch_group_count() > 1 &&
-      (ShardCountAtDim(lhs.sharding(), dnums.input_batch_dimension()) > 1 ||
+      (ShardCountAtDim(output_sharding, dnums.output_batch_dimension()) > 1 ||
+       ShardCountAtDim(lhs.sharding(), dnums.input_batch_dimension()) > 1 ||
        ShardCountAtDim(rhs.sharding(),
                        dnums.kernel_output_feature_dimension()) > 1)) {
     return nullptr;

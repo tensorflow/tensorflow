@@ -4309,7 +4309,12 @@ absl::StatusOr<HloInstruction*> PartitionDot(
     }
   }
 
-  if (dims_mapping.conv_spatial_dims.empty()) {
+  // Grouped convolutions cannot treat input_batch/output_batch or
+  // input_feature/output_feature as plain dot non-contracting dims.
+  if (dims_mapping.conv_spatial_dims.empty() &&
+      (original_hlo->opcode() != HloOpcode::kConvolution ||
+       (original_hlo->feature_group_count() == 1 &&
+        original_hlo->batch_group_count() == 1))) {
     return ReshardLHSRHSToMatchOutputSharding(lhs, rhs, output_sharding,
                                               dims_mapping, create_sharded_dot,
                                               conv_window, b);
