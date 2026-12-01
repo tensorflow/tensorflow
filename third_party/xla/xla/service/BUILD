@@ -1220,8 +1220,14 @@ cc_library(
     srcs = ["hlo_module_executable.cc"],
     hdrs = ["hlo_module_executable.h"],
     deps = [
+        ":computation_layout",
         ":executable",
+        ":hlo_module_config",
+        "//xla:shape_util",
         "//xla/hlo/ir:hlo",
+        "//xla/stream_executor:kernel_stats",
+        "@com_google_absl//absl/base:nullability",
+        "@com_google_absl//absl/strings:string_view",
     ],
 )
 

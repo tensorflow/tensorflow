@@ -18,23 +18,58 @@ limitations under the License.
 
 #include <memory>
 
+#include "absl/base/nullability.h"
+#include "absl/strings/string_view.h"
+#include "xla/hlo/ir/hlo_input_output_alias_config.h"
 #include "xla/hlo/ir/hlo_module.h"
+#include "xla/service/computation_layout.h"
 #include "xla/service/executable.h"
+#include "xla/service/hlo_module_config.h"
+#include "xla/shape.h"
+#include "xla/stream_executor/kernel_stats.h"
 
 namespace xla {
 
 // Base class for executables that keep the HloModule they were compiled from
 // and answer metadata queries (name, module config, entry computation layout,
 // input/output alias config, ...) from it.
-//
-// For now this only forwards to `Executable`. In a follow-up the HloModule
-// related members of `Executable` move here, and `Executable` becomes an
-// abstract interface without data members.
 class HloModuleExecutable : public Executable {
  public:
   // The hlo_module parameter may be nullptr, if the given executable type
-  // doesn't need it for execution.
-  explicit HloModuleExecutable(std::shared_ptr<HloModule> hlo_module);
+  // doesn't need it for execution. The metadata accessors below CHECK-fail
+  // then, except for `name()`.
+  explicit HloModuleExecutable(
+      std::shared_ptr<HloModule> absl_nullable hlo_module);
+
+  std::shared_ptr<HloModule> absl_nullable shared_module() const override {
+    return hlo_module_;
+  }
+  const HloModuleConfig& module_config() const override;
+  Shape result_shape() const override;
+  ComputationLayout compute_computation_layout() const override;
+  absl::string_view name() const override;
+  const HloInputOutputAliasConfig& input_output_alias_config() const override;
+  const HloBufferDonorConfig& buffer_donor_config() const override;
+
+  const ModuleStats& module_stats() const override { return module_stats_; }
+
+  // Sets a module_stats map of kernel name to relevant kernel stats.
+  void set_module_stats(ModuleStats module_stats);
+
+ protected:
+  HloModule* module_ptr() const override { return hlo_module_.get(); }
+
+ private:
+  // HloModule this was compiled from. BufferAssignment keeps pointers to
+  // HloInstructions owned by the HloModule so we need to keep the HloModule
+  // around if we keep the BufferAssignment around.
+  //
+  // This member may be nullptr, if the given executable type doesn't need it
+  // for execution.
+  std::shared_ptr<HloModule> hlo_module_;
+
+  // A map from kernel name to relevant kernel stats.
+  ModuleStats module_stats_;
 };
 
 }  // namespace xla
