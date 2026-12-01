@@ -365,6 +365,53 @@ def BarrierOp : XTile_Op<"barrier"> {
   let hasVerifier = 1;
 }
 
+def PhaseOp : XTile_Op<"phase", [
+    HasParent<"EntryFuncOp">, NoTerminator, RecursiveMemoryEffects,
+    SingleBlock]> {
+  let summary = "One phase of a kernel that runs in stages.";
+  let description = [{
+    Holds the ops of one phase of a staged kernel. Phases pass data to each
+    other only through memory. An `xtile.barrier` goes between two phases when
+    the later one reads what the earlier one wrote on a peer GPU; it orders
+    memory only between the programs synced by its `barrier_mode`.
+
+    Only programs with a pid in `[pid_offset, pid_offset + num_pids)` run the
+    body. The block argument is the phase-local pid, `pid - pid_offset`. For
+    example, with `pid_offset = 8` and `num_pids = 4`, pids in `[8, 12)` run
+    with local pids in `[0, 4)` (e.g., pid `10` gets local pid `2`), while
+    pids in `[0, 8)` and `[12, grid_size)` skip it.
+
+    The body may use values defined above it (buffers, rank, epoch), but it
+    should use the block argument instead of the entry function's pid. Phases
+    sit directly in the entry function, so they never nest. Lowering always
+    inlines the body.
+
+    `output_tiles` (one tile per root) and `num_tiles_per_pid` (tiles per pid
+    in this phase) record the tiling of a tiled phase; both are omitted on
+    barrier phases.
+
+    Example:
+
+    ```mlir
+    xtile.phase <pid_offset = 0, num_pids = 4, output_tiles = [array<i64: 16>], num_tiles_per_pid = 2> {
+    ^bb0(%local_pid: index):
+      ...
+    }
+    ```
+  }];
+  let arguments = (ins
+    ConfinedAttr<I64Attr, [IntNonNegative]>:$pid_offset,
+    ConfinedAttr<I64Attr, [IntPositive]>:$num_pids,
+    OptionalAttr<TypedArrayAttrBase<DenseI64ArrayAttr,
+        "list of tile sizes, one per root">>:$output_tiles,
+    OptionalAttr<ConfinedAttr<I64Attr, [IntPositive]>>:$num_tiles_per_pid
+  );
+  let results = (outs);
+  let regions = (region SizedRegion<1>:$region);
+  let assemblyFormat = "prop-dict $region attr-dict";
+  let hasVerifier = 1;
+}
+
 def MemRefBitcastOp : XTile_Op<"memref_bitcast",
                                [Pure, SameOperandsAndResultShape]> {
   let summary = "Reinterprets the element type of a memref.";

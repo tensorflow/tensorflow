@@ -18,6 +18,7 @@ limitations under the License.
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <string>
 
@@ -27,6 +28,7 @@ limitations under the License.
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
 #include "mlir/IR/Attributes.h"
+#include "mlir/IR/Block.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinTypes.h"
@@ -332,10 +334,27 @@ mlir::LogicalResult BarrierOp::verify() {
     return mode == BarrierMode::kPairwiseSymmetric ||
            mode == BarrierMode::kConsumerSymmetric;
   };
+  auto valid_end = [](PhaseOp phase) -> std::optional<int64_t> {
+    if (!phase || phase.getPidOffset() < 0 || phase.getNumPids() <= 0 ||
+        phase.getNumPids() >
+            std::numeric_limits<int64_t>::max() - phase.getPidOffset()) {
+      return std::nullopt;
+    }
+    return phase.getPidOffset() + phase.getNumPids();
+  };
+  PhaseOp my_phase = (*this)->getParentOfType<PhaseOp>();
+  std::optional<int64_t> my_end = valid_end(my_phase);
   mlir::LogicalResult conflict = mlir::success();
   entry.walk([&](BarrierOp other) {
     if (other == *this) {
       return mlir::WalkResult::interrupt();
+    }
+    PhaseOp other_phase = other->getParentOfType<PhaseOp>();
+    if (std::optional<int64_t> other_end = valid_end(other_phase);
+        my_end && other_end &&
+        (*my_end <= other_phase.getPidOffset() ||
+         *other_end <= my_phase.getPidOffset())) {
+      return mlir::WalkResult::advance();
     }
     if ((is_exclusive(getBarrierMode()) ||
          is_exclusive(other.getBarrierMode())) &&
@@ -348,6 +367,39 @@ mlir::LogicalResult BarrierOp::verify() {
     return mlir::WalkResult::advance();
   });
   return conflict;
+}
+
+mlir::LogicalResult PhaseOp::verify() {
+  // HasParent<"EntryFuncOp"> already rejects nested phases and phases outside
+  // an entry function.
+  if (getNumPids() > std::numeric_limits<int64_t>::max() - getPidOffset()) {
+    return emitOpError("pid_offset + num_pids overflows int64_t");
+  }
+  mlir::Block* body = getBody();
+  if (body->getNumArguments() != 1 ||
+      !body->getArgument(0).getType().isIndex()) {
+    return emitOpError(
+        "expects the body to have one index argument, the phase-local pid");
+  }
+  std::optional<mlir::ArrayAttr> output_tiles = getOutputTiles();
+  if (output_tiles.has_value() != getNumTilesPerPid().has_value()) {
+    return emitOpError(
+        "output_tiles and num_tiles_per_pid must be set together");
+  }
+  if (output_tiles.has_value()) {
+    if (output_tiles->empty()) {
+      return emitOpError("output_tiles must not be empty");
+    }
+    for (mlir::Attribute tile_attr : *output_tiles) {
+      for (int64_t size :
+           mlir::cast<mlir::DenseI64ArrayAttr>(tile_attr).asArrayRef()) {
+        if (size <= 0) {
+          return emitOpError("output_tiles sizes must be positive");
+        }
+      }
+    }
+  }
+  return mlir::success();
 }
 
 mlir::LogicalResult MemRefBitcastOp::verify() {
