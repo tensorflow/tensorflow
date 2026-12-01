@@ -436,7 +436,7 @@ TEST_F(FusionWrapperTest, MatrixVectorDotWrapped) {
   }
 }
 
-TEST_F(FusionWrapperTest, TiledGemvDotDisabledByFlagNotWrapped) {
+TEST_F(FusionWrapperTest, TiledGemvDotWrappedEvenWhenTiledEmitterDisabled) {
   static constexpr absl::string_view hlo_string = R"hlo(
   HloModule m
     ENTRY e {
@@ -453,13 +453,13 @@ TEST_F(FusionWrapperTest, TiledGemvDotDisabledByFlagNotWrapped) {
       .mutable_xla_backend_extra_options()
       ->insert({"xla_cpu_disable_tiled_emitter", ""});
   FusionWrapper wrapper(&target_machine_features_);
-  EXPECT_FALSE(
+  EXPECT_TRUE(
       wrapper.MustWrapInstruction(*m->entry_computation()->root_instruction()));
 }
 
-TEST_F(FusionWrapperTest, TiledGemvDotUnsupportedCasesNotWrapped) {
-  static constexpr absl::string_view kUnsupportedCases[] = {
-      // Unsupported dot algorithm.
+TEST_F(FusionWrapperTest, TiledGemvDotFallbackCasesWrapped) {
+  static constexpr absl::string_view kFallbackCases[] = {
+      // Unsupported dot algorithm for tiled emitter (falls back to loop).
       R"hlo(
       HloModule m
         ENTRY e {
@@ -470,7 +470,7 @@ TEST_F(FusionWrapperTest, TiledGemvDotUnsupportedCasesNotWrapped) {
             algorithm=dot_tf32_tf32_f32
         }
       )hlo",
-      // Unsupported F8 element type for tiled emitter.
+      // Unsupported F8 element type for tiled emitter (falls back to loop).
       R"hlo(
       HloModule m
         ENTRY e {
@@ -481,11 +481,11 @@ TEST_F(FusionWrapperTest, TiledGemvDotUnsupportedCasesNotWrapped) {
         }
       )hlo",
   };
-  for (absl::string_view hlo_string : kUnsupportedCases) {
+  for (absl::string_view hlo_string : kFallbackCases) {
     ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> m,
                          ParseAndReturnVerifiedModule(hlo_string));
     FusionWrapper wrapper(&target_machine_features_);
-    EXPECT_FALSE(wrapper.MustWrapInstruction(
+    EXPECT_TRUE(wrapper.MustWrapInstruction(
         *m->entry_computation()->root_instruction()))
         << hlo_string;
   }
@@ -613,7 +613,7 @@ TEST_F(FusionWrapperTest, TiledGemmDotWrapped) {
       wrapper.MustWrapInstruction(*m->entry_computation()->root_instruction()));
 }
 
-TEST_F(FusionWrapperTest, TiledGemmDotDisabledByFlagNotWrapped) {
+TEST_F(FusionWrapperTest, TiledGemmDotWrappedEvenWhenTiledEmitterDisabled) {
   static constexpr absl::string_view hlo_string = R"hlo(
   HloModule m
     ENTRY e {
@@ -630,13 +630,13 @@ TEST_F(FusionWrapperTest, TiledGemmDotDisabledByFlagNotWrapped) {
   debug_options.mutable_xla_backend_extra_options()->insert(
       {"xla_cpu_disable_tiled_emitter", ""});
   FusionWrapper wrapper(&target_machine_features_);
-  EXPECT_FALSE(
+  EXPECT_TRUE(
       wrapper.MustWrapInstruction(*m->entry_computation()->root_instruction()));
 }
 
-TEST_F(FusionWrapperTest, TiledGemmDotUnsupportedCasesNotWrapped) {
-  static constexpr absl::string_view kUnsupportedCases[] = {
-      // Unsupported dot algorithm.
+TEST_F(FusionWrapperTest, TiledGemmDotFallbackCasesWrapped) {
+  static constexpr absl::string_view kFallbackCases[] = {
+      // Unsupported dot algorithm for tiled emitter.
       R"hlo(
       HloModule m
         ENTRY e {
@@ -670,19 +670,19 @@ TEST_F(FusionWrapperTest, TiledGemmDotUnsupportedCasesNotWrapped) {
         }
       )hlo",
   };
-  for (absl::string_view hlo_string : kUnsupportedCases) {
+  for (absl::string_view hlo_string : kFallbackCases) {
     ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> m,
                          ParseAndReturnVerifiedModule(hlo_string));
     m->mutable_config().mutable_debug_options().set_xla_cpu_multi_thread_eigen(
         false);
     FusionWrapper wrapper(&target_machine_features_);
-    EXPECT_FALSE(wrapper.MustWrapInstruction(
+    EXPECT_TRUE(wrapper.MustWrapInstruction(
         *m->entry_computation()->root_instruction()))
         << hlo_string;
   }
 }
 
-TEST_F(FusionWrapperTest, NaiveDotWithUnsupportedAlgorithmNotWrapped) {
+TEST_F(FusionWrapperTest, NaiveDotWithUnsupportedAlgorithmWrapped) {
   static constexpr absl::string_view hlo_string = R"hlo(
   HloModule m
     ENTRY e {
@@ -696,8 +696,39 @@ TEST_F(FusionWrapperTest, NaiveDotWithUnsupportedAlgorithmNotWrapped) {
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> m,
                        ParseAndReturnVerifiedModule(hlo_string));
   FusionWrapper wrapper(&target_machine_features_);
-  EXPECT_FALSE(
+  EXPECT_TRUE(
       wrapper.MustWrapInstruction(*m->entry_computation()->root_instruction()));
+}
+
+TEST_F(FusionWrapperTest, MixedPrecisionNaiveDotWrapped) {
+  static constexpr absl::string_view kCases[] = {
+      R"hlo(
+      HloModule m
+        ENTRY e {
+          p0 = s8[64,32] parameter(0)
+          p1 = s8[32] parameter(1)
+          ROOT dot = s32[64] dot(p0, p1),
+            lhs_contracting_dims={1}, rhs_contracting_dims={0}
+        }
+      )hlo",
+      R"hlo(
+      HloModule m
+        ENTRY e {
+          p0 = s8[2,2] parameter(0)
+          p1 = s8[2,2] parameter(1)
+          ROOT dot = s32[2,2] dot(p0, p1),
+            lhs_contracting_dims={1}, rhs_contracting_dims={0}
+        }
+      )hlo",
+  };
+  for (absl::string_view hlo_string : kCases) {
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> m,
+                         ParseAndReturnVerifiedModule(hlo_string));
+    FusionWrapper wrapper(&target_machine_features_);
+    EXPECT_TRUE(wrapper.MustWrapInstruction(
+        *m->entry_computation()->root_instruction()))
+        << hlo_string;
+  }
 }
 
 }  // namespace

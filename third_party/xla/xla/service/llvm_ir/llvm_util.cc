@@ -64,13 +64,11 @@ limitations under the License.
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/Location.h"
 #include "mlir/IR/OwningOpRef.h"
-#include "xla/layout_util.h"
+#include "xla/hlo/ir/hlo_module.h"
 #include "xla/primitive_util.h"
-#include "xla/service/cpu/cpu_options.h"
 #include "xla/service/dump.h"
 #include "xla/service/hlo_module_config.h"
 #include "xla/service/llvm_ir/llvm_type_conversion_util.h"
-#include "xla/shape.h"
 #include "xla/tsl/platform/logging.h"
 #include "xla/util.h"
 #include "xla/xla_data.pb.h"
@@ -296,22 +294,6 @@ PrimitiveType PrimitiveTypeFromIrType(llvm::Type* type,
   return PRIMITIVE_TYPE_INVALID;
 }
 
-llvm::Type* ShapeToIrType(const Shape& shape, llvm::LLVMContext& context) {
-  llvm::Type* result_type =
-      PrimitiveTypeToIrType(shape.element_type(), context);
-  if (shape.IsTuple()) {
-    // A tuple buffer is an array of pointers.
-    result_type =
-        llvm::ArrayType::get(result_type, shape.tuple_shapes().size());
-  } else if (shape.IsArray()) {
-    for (int64_t dimension : LayoutUtil::MinorToMajor(shape)) {
-      result_type =
-          llvm::ArrayType::get(result_type, shape.dimensions(dimension));
-    }
-  }
-  return result_type;
-}
-
 absl::StatusOr<std::unique_ptr<llvm::Module>> CloneModuleToContext(
     const llvm::Module& module, llvm::LLVMContext& context,
     absl::string_view module_id) {
@@ -332,14 +314,6 @@ llvm::AllocaInst* EmitAllocaAtFunctionEntry(llvm::Type* type,
                                             absl::string_view name,
                                             llvm::IRBuilderBase* b,
                                             int alignment) {
-  return EmitAllocaAtFunctionEntryWithCount(type, nullptr, name, b, alignment);
-}
-
-llvm::AllocaInst* EmitAllocaAtFunctionEntryWithCount(llvm::Type* type,
-                                                     llvm::Value* element_count,
-                                                     absl::string_view name,
-                                                     llvm::IRBuilderBase* b,
-                                                     int alignment) {
   llvm::IRBuilderBase::InsertPointGuard guard(*b);
   llvm::Function* function = b->GetInsertBlock()->getParent();
   b->SetInsertPoint(&function->getEntryBlock(),
@@ -349,64 +323,11 @@ llvm::AllocaInst* EmitAllocaAtFunctionEntryWithCount(llvm::Type* type,
   llvm::Triple target(module->getTargetTriple());
   int addrspace = target.isSPIR() || target.isAMDGPU() ? 5 : 0;
   llvm::AllocaInst* alloca =
-      b->CreateAlloca(type, addrspace, element_count, AsStringRef(name));
+      b->CreateAlloca(type, addrspace, nullptr, AsStringRef(name));
   if (alignment != 0) {
     alloca->setAlignment(llvm::Align(alignment));
   }
   return alloca;
-}
-
-llvm::BasicBlock* CreateBasicBlock(llvm::BasicBlock* insert_before,
-                                   absl::string_view name,
-                                   llvm::IRBuilderBase* b) {
-  return llvm::BasicBlock::Create(
-      /*Context=*/b->getContext(),
-      /*Name=*/AsStringRef(name),
-      /*Parent=*/b->GetInsertBlock()->getParent(),
-      /*InsertBefore*/ insert_before);
-}
-
-LlvmIfData EmitIfThenElse(llvm::Value* condition, absl::string_view name,
-                          llvm::IRBuilderBase* b, bool emit_else) {
-  llvm_ir::LlvmIfData if_data;
-  if_data.if_block = b->GetInsertBlock();
-  if_data.true_block =
-      CreateBasicBlock(nullptr, absl::StrCat(name, "-true"), b);
-  if_data.false_block =
-      emit_else ? CreateBasicBlock(nullptr, absl::StrCat(name, "-false"), b)
-                : nullptr;
-
-  // Add a terminator to the if block, if necessary.
-  if (!if_data.if_block->hasTerminator()) {
-    b->SetInsertPoint(if_data.if_block);
-    if_data.after_block =
-        CreateBasicBlock(nullptr, absl::StrCat(name, "-after"), b);
-    b->CreateBr(if_data.after_block);
-  } else {
-    if_data.after_block = if_data.if_block->splitBasicBlock(
-        b->GetInsertPoint(), absl::StrCat(name, "-after"));
-  }
-
-  // Our basic block should now end with an unconditional branch.  Remove it;
-  // we're going to replace it with a conditional branch.
-  if_data.if_block->getTerminator()->eraseFromParent();
-
-  b->SetInsertPoint(if_data.if_block);
-  b->CreateCondBr(condition, if_data.true_block,
-                  emit_else ? if_data.false_block : if_data.after_block);
-
-  b->SetInsertPoint(if_data.true_block);
-  b->CreateBr(if_data.after_block);
-
-  if (emit_else) {
-    b->SetInsertPoint(if_data.false_block);
-    b->CreateBr(if_data.after_block);
-  }
-
-  b->SetInsertPoint(if_data.after_block,
-                    if_data.after_block->getFirstInsertionPt());
-
-  return if_data;
 }
 
 void SetAlignmentMetadataForLoad(llvm::LoadInst* load, uint64_t alignment) {
@@ -456,23 +377,6 @@ llvm::Instruction* AddRangeMetadata(int32_t lower, int32_t upper,
   return inst;
 }
 
-std::string IrName(absl::string_view a) {
-  std::string s(a);
-  std::erase(s, '%');
-  return s;
-}
-
-std::string IrName(absl::string_view a, absl::string_view b) {
-  if (!a.empty() && !b.empty()) {
-    return IrName(absl::StrCat(a, ".", b));
-  }
-  return IrName(absl::StrCat(a, b));
-}
-
-std::string IrName(const HloInstruction* a, absl::string_view b) {
-  return IrName(a->name(), b);
-}
-
 mlir::OwningOpRef<mlir::ModuleOp> CreateMlirModuleOp(
     mlir::Location loc, std::optional<llvm::StringRef> name) {
   return mlir::OwningOpRef<mlir::ModuleOp>(
@@ -512,19 +416,6 @@ std::string SanitizeFunctionName(std::string function_name) {
   }
 
   return function_name;
-}
-
-void SetToFirstInsertPoint(llvm::BasicBlock* blk,
-                           llvm::IRBuilderBase* builder) {
-  builder->SetInsertPoint(blk, blk->getFirstInsertionPt());
-}
-
-void SetToLastInsertPoint(llvm::BasicBlock* blk, llvm::IRBuilderBase* builder) {
-  if (llvm::Instruction* terminator = blk->getTerminatorOrNull()) {
-    builder->SetInsertPoint(terminator);
-  } else {
-    builder->SetInsertPoint(blk);
-  }
 }
 
 llvm::FastMathFlags GetCpuFastMathFlags(const HloModuleConfig& module_config) {
@@ -603,36 +494,6 @@ void DumpIrIfEnabled(const HloModule& hlo_module,
                    optimized ? "with" : "no", "-opt");
   DumpToFileInDirOrStdout(hlo_module, "", absl::StrCat(suffix, ".ll"),
                           DumpToString(&llvm_module));
-}
-
-llvm::Function* CreateCpuFunction(llvm::FunctionType* function_type,
-                                  llvm::GlobalValue::LinkageTypes linkage,
-                                  const HloModuleConfig& module_config,
-                                  absl::string_view name,
-                                  llvm::Module* module) {
-  llvm::Function* function =
-      llvm::Function::Create(function_type, linkage, AsStringRef(name), module);
-  function->setCallingConv(llvm::CallingConv::C);
-  function->addFnAttr("no-frame-pointer-elim", "false");
-
-  // Generate unwind information so that GDB can crawl through the stack frames
-  // created by the JIT compiled code.
-  function->setUWTableKind(llvm::UWTableKind::Default);
-
-  // Optionally flush denormals to zero. This allows vectorization using ARM's
-  // NEON instruction set. Controlled by the xla_cpu_ftz flag.
-  if (module_config.debug_options().xla_cpu_ftz()) {
-    function->addFnAttr("denormal-fp-math", "preserve-sign");
-  }
-
-  // Add the optimize attribute to the function if optimizing for size. This
-  // controls internal behavior of some optimization passes (e.g. loop
-  // unrolling).
-  if (cpu::options::OptimizeForSizeRequested(module_config)) {
-    function->addFnAttr(llvm::Attribute::OptimizeForSize);
-  }
-
-  return function;
 }
 
 absl::StatusOr<llvm::Value*> EmitReducePrecisionIR(

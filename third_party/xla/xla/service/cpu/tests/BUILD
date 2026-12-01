@@ -400,28 +400,6 @@ onednn_cc_test(
 )
 
 onednn_cc_test(
-    name = "onednn_memory_util_test",
-    srcs = ["onednn_memory_util_test.cc"],
-    copts = tsl_copts(),
-    deps = [
-        "//xla:shape_util",
-        "//xla/hlo/testlib:filecheck",
-        "//xla/service:cpu_plugin",
-        "//xla/service/cpu:onednn_memory_util",
-        "//xla/service/llvm_ir:ir_array",
-        "//xla/service/llvm_ir:llvm_util",
-        "//xla/tests:xla_internal_test_main",
-        "//xla/tsl/lib/core:status_test_util",
-        "//xla/tsl/platform:test",
-        "@com_google_absl//absl/algorithm:container",
-        "@com_google_absl//absl/status:statusor",
-        "@com_google_absl//absl/strings",
-        "@llvm-project//llvm:Support",
-        "@llvm-project//llvm:ir_headers",
-    ],
-)
-
-onednn_cc_test(
     name = "onednn_verbose_test",
     srcs = ["onednn_verbose_test.cc"],
     copts = tsl_copts(),

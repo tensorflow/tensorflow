@@ -296,7 +296,8 @@ static WorkDimensions GetDynamicUpdateSliceEmitterWorkDims(
 
 static HloFusionSpec GetLoopFusionSpec(const HloFusionInstruction& fusion) {
   // Crash OK, this is checked in the caller.
-  CHECK(fusion.fusion_kind() == HloFusionInstruction::FusionKind::kLoop);
+  CHECK(fusion.fusion_kind() == HloFusionInstruction::FusionKind::kLoop ||
+        fusion.fusion_kind() == HloFusionInstruction::FusionKind::kOutput);
 
   std::unique_ptr<HloFusionAdaptor> fusion_adaptor =
       HloFusionAdaptor::ForInstruction(&fusion);
@@ -438,7 +439,10 @@ absl::StatusOr<KernelDefinition<MlirKernelSource>> EmitFusionKernel(
     return kernel_emitter.EmitKernelDefinition();
   }
 
-  if (fusion.fusion_kind() == HloFusionInstruction::FusionKind::kLoop) {
+  // Output fusions (add(dot, addend)) are emitted like loop fusions if the
+  // tiled emitter doesn't support them.
+  if (fusion.fusion_kind() == HloFusionInstruction::FusionKind::kLoop ||
+      fusion.fusion_kind() == HloFusionInstruction::FusionKind::kOutput) {
     const HloInstruction& hero =
         FindNonTrivialHero(*fusion.fused_expression_root());
     if (hero.opcode() == HloOpcode::kConcatenate) {

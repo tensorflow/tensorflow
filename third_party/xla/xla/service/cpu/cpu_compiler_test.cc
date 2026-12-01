@@ -348,6 +348,31 @@ TEST_F(CpuCompilerTest, CompilesElementalOpsWithFusionWrapperPassDisabled) {
   EXPECT_TRUE(Run(std::move(module), /*run_hlo_passes=*/true));
 }
 
+TEST_F(CpuCompilerTest, CompilesSmallDotsWithCpuSupportedAlgorithms) {
+  constexpr absl::string_view kHloTemplate = R"(
+    HloModule test
+    ENTRY main {
+      p0 = DTYPE[3,4] parameter(0)
+      p1 = DTYPE[4,3] parameter(1)
+      ROOT dot = DTYPE[3,3] dot(p0, p1),
+        lhs_contracting_dims={1}, rhs_contracting_dims={0},
+        algorithm=ALGORITHM
+    }
+  )";
+  const std::pair<absl::string_view, absl::string_view> kCases[] = {
+      {"f16", "dot_f16_f16_f16"},      {"f16", "dot_f16_f16_f32"},
+      {"f32", "dot_f32_f32_f32"},      {"f64", "dot_f64_f64_f64"},
+      {"bf16", "dot_bf16_bf16_f32"},   {"f32", "dot_bf16_bf16_f32_x3"},
+      {"f32", "dot_bf16_bf16_f32_x6"},
+  };
+  for (const auto& [dtype, algorithm] : kCases) {
+    std::string hlo = absl::StrReplaceAll(
+        kHloTemplate, {{"DTYPE", dtype}, {"ALGORITHM", algorithm}});
+    EXPECT_TRUE(Run(hlo, /*run_hlo_passes=*/true))
+        << "Failed for dtype=" << dtype << ", algorithm=" << algorithm;
+  }
+}
+
 }  // namespace
 }  // namespace cpu
 }  // namespace xla
