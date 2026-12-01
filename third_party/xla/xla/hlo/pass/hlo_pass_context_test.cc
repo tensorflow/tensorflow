@@ -45,19 +45,16 @@ struct Base {
 };
 struct Derived : Base {};
 
-template <typename T, typename Arg, typename = void>
-constexpr bool kCanSet = false;
 template <typename T, typename Arg>
-constexpr bool
-    kCanSet<T, Arg,
-            std::void_t<decltype(std::declval<HloPassContext&>().Set<T>(
-                std::declval<Arg>()))>> = true;
+concept CanSet = requires(HloPassContext& ctx, Arg&& arg) {
+  ctx.Set<T>(std::forward<Arg>(arg));
+};
 
 // Temporaries would dangle, so Set() must not accept them.
-static_assert(kCanSet<Foo, Foo&>);
-static_assert(kCanSet<const Foo, const Foo&>);
-static_assert(!kCanSet<Foo, Foo&&>);
-static_assert(!kCanSet<const Foo, Foo&&>);
+static_assert(CanSet<Foo, Foo&>);
+static_assert(CanSet<const Foo, const Foo&>);
+static_assert(!CanSet<Foo, Foo&&>);
+static_assert(!CanSet<const Foo, Foo&&>);
 
 TEST(HloPassContextTest, GetsRegisteredObject) {
   Foo foo;

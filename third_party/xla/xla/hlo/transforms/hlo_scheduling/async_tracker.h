@@ -82,7 +82,8 @@ enum class ResourceHazardType {
   kInOrder = 5,
 };
 
-template <typename T, typename = typename std::enable_if_t<std::is_enum_v<T>>>
+template <typename T>
+  requires std::is_enum_v<T>
 constexpr int64_t ResourceTypeToIndex(T resource_type) {
   return static_cast<int64_t>(resource_type);
 }

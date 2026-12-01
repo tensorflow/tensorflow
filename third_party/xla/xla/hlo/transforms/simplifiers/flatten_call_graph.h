@@ -18,6 +18,7 @@ limitations under the License.
 #ifndef XLA_HLO_TRANSFORMS_SIMPLIFIERS_FLATTEN_CALL_GRAPH_H_
 #define XLA_HLO_TRANSFORMS_SIMPLIFIERS_FLATTEN_CALL_GRAPH_H_
 
+#include <concepts>
 #include <type_traits>
 #include <utility>
 
@@ -38,7 +39,8 @@ class FlattenCallGraph : public HloModulePass {
   FlattenCallGraph()
       : skip_cloning_handler_([](const HloComputation&) { return false; }),
         flatten_non_inlineable_calls_(false) {}
-  template <typename T, typename = std::enable_if_t<std::is_same_v<T, bool>>>
+  template <typename T>
+    requires std::same_as<T, bool>
   explicit FlattenCallGraph(T flatten_non_inlineable_calls)
       : skip_cloning_handler_([](const HloComputation&) { return false; }),
         flatten_non_inlineable_calls_(flatten_non_inlineable_calls) {}

@@ -37,9 +37,9 @@ limitations under the License.
 
 namespace xla {
 
+// Satisfied if `T` is a protobuf message type.
 template <typename T>
-using EnableIfProto = typename std::enable_if_t<
-    std::is_base_of<tsl::protobuf::Message, T>::value>;
+concept IsProtoMessage = std::is_base_of_v<tsl::protobuf::Message, T>;
 
 // Returns a string representation of a proto in the format used by
 // HloInstruction::raw_backend_config_string.
@@ -102,22 +102,13 @@ class BackendConfigWrapper {
   }
   absl::Status GetProto(tsl::protobuf::Message* output_proto) const;
 
-  // Type trait to check if a type has the mutable_custom_call_metadata method.
-  template <typename T, typename = void>
-  struct has_mutable_custom_call_metadata : std::false_type {};
-
-  template <typename T>
-  struct has_mutable_custom_call_metadata<
-      T,
-      std::void_t<decltype(std::declval<T>().mutable_custom_call_metadata())>>
-      : std::true_type {};
-
   // Applies a function `fn` to the underlying proto. The function receives a
   // mutable pointer to a proto of type `ConfigProto`.
   //
   // If there is no proto initialized, will try to initialize from the
   // raw_string_. If raw_string_ is also empty, will return an error.
-  template <typename ConfigProto, EnableIfProto<ConfigProto>* = nullptr>
+  template <typename ConfigProto>
+    requires IsProtoMessage<ConfigProto>
   absl::Status ApplyFnOnProto(
       const std::function<absl::Status(ConfigProto*)>& fn) {
     absl::WriterMutexLock lock{mutex_};
@@ -133,7 +124,9 @@ class BackendConfigWrapper {
         // If the proto is unparsable, move the raw string to the custom call
         // metadata field. This preserves the original string for lowering
         // emitters that might depend on it.
-        if constexpr (has_mutable_custom_call_metadata<ConfigProto>::value) {
+        if constexpr (requires(ConfigProto* config) {
+                        config->mutable_custom_call_metadata();
+                      }) {
           auto* custom_call_metadata = proto->mutable_custom_call_metadata();
           custom_call_metadata->set_metadata(raw_string_);
           VLOG(1) << "Moving the unparsable backend config " << raw_string_

@@ -72,8 +72,8 @@ std::vector<Future<T>> Dispatch(ForwardIt begin, ForwardIt end, Action& action,
 // run can deadlock in all the standard ways. Specifically, if the action locks
 // a set of shared resources make sure that all locks are acquired in the same
 // order.
-template <typename T, typename ForwardIt,
-          std::enable_if_t<!std::is_void_v<T>>* = nullptr>
+template <typename T, typename ForwardIt>
+  requires(!std::is_void_v<T>)
 absl::StatusOr<std::vector<T>> ForEach(
     ForwardIt begin, ForwardIt end,
     absl::AnyInvocable<absl::StatusOr<T>(std::iter_value_t<ForwardIt> arg)>
