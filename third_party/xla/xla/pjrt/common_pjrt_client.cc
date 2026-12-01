@@ -24,6 +24,7 @@ limitations under the License.
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -725,9 +726,68 @@ absl::Status CommonPjRtClient::Linearize(
     absl::Span<uint8_t> dest, const void* data,
     absl::Span<const int64_t> byte_strides, const Shape& device_shape,
     absl::Span<const uint32_t> dynamic_sizes, PjRtMemorySpace* memory_space) {
-  if (tiled_linearizer_options_.has_value() && IsTpuId(platform_id()) &&
+  PjRtDynamicShapeKind layout_kind =
+      memory_space != nullptr ? GetDynamicShapeKind(memory_space->kind_id())
+                              : GetPjRtDynamicShapeKind(device_shape);
+  auto requirements =
+      PjRtShapeAndMetadataTransferRequirements::Get(device_shape, layout_kind);
+
+  const bool use_tiled_linearizer =
+      tiled_linearizer_options_.has_value() && IsTpuId(platform_id()) &&
       (memory_space == nullptr ||
-       memory_space->kind_id() != UnpinnedHostMemorySpace::kKindId)) {
+       memory_space->kind_id() != UnpinnedHostMemorySpace::kKindId);
+
+  absl::Span<const int64_t> dims = device_shape.dimensions();
+  // TiledLinearizer treats an empty `dynamic_sizes` with no `memory_space`
+  // (e.g. `ToDeviceLayout`) as array-only linearization without prefix bytes.
+  const bool expect_metadata =
+      requirements.metadata_size > 0 &&
+      !(use_tiled_linearizer && memory_space == nullptr &&
+        dynamic_sizes.empty());
+
+  if (expect_metadata) {
+    if (dynamic_sizes.size() != dims.size()) {
+      return absl::InvalidArgumentError(
+          absl::StrFormat("dynamic_sizes size (%d) must match device_shape "
+                          "dimensions size (%d) "
+                          "when metadata is required",
+                          dynamic_sizes.size(), dims.size()));
+    }
+    if (static_cast<size_t>(requirements.metadata_size) <
+        dynamic_sizes.size() * sizeof(int32_t)) {
+      return absl::InvalidArgumentError(absl::StrFormat(
+          "Metadata size (%d) is too small for %d dynamic dimension sizes",
+          requirements.metadata_size, dynamic_sizes.size()));
+    }
+    for (int i = 0; i < dims.size(); ++i) {
+      if (!device_shape.is_dynamic_dimension(i)) {
+        if (dynamic_sizes[i] != dims[i]) {
+          return absl::InvalidArgumentError(absl::StrFormat(
+              "Dynamic size %u of static dimension %d does not match its "
+              "dimension size %d",
+              dynamic_sizes[i], i, dims[i]));
+        }
+      } else if (dynamic_sizes[i] > dims[i]) {
+        // A size above the bound would make the transpose below write out of
+        // bounds of the array region.
+        return absl::InvalidArgumentError(
+            absl::StrFormat("Dynamic size %u of dimension %d exceeds its "
+                            "bound %d",
+                            dynamic_sizes[i], i, dims[i]));
+      }
+      if (dynamic_sizes[i] >
+          static_cast<uint32_t>(std::numeric_limits<int32_t>::max())) {
+        return absl::InvalidArgumentError(
+            absl::StrFormat("Dynamic size %u of dimension %d exceeds INT32_MAX",
+                            dynamic_sizes[i], i));
+      }
+    }
+  } else if (!dynamic_sizes.empty()) {
+    return absl::InvalidArgumentError(
+        "dynamic_sizes must be empty when metadata is not required");
+  }
+
+  if (use_tiled_linearizer) {
     tsl::profiler::TraceMe traceme("XlaLinearize");
     Shape host_shape = ShapeUtil::MakeShape(device_shape.element_type(),
                                             device_shape.dimensions());
@@ -746,12 +806,6 @@ absl::Status CommonPjRtClient::Linearize(
     return absl::OkStatus();
   }
 
-  PjRtDynamicShapeKind layout_kind =
-      memory_space != nullptr ? GetDynamicShapeKind(memory_space->kind_id())
-                              : GetPjRtDynamicShapeKind(device_shape);
-  auto requirements =
-      PjRtShapeAndMetadataTransferRequirements::Get(device_shape, layout_kind);
-
   if (dest.size() < requirements.size) {
     return absl::InvalidArgumentError(
         absl::StrFormat("Destination buffer size (%d) is too small for "
@@ -760,16 +814,7 @@ absl::Status CommonPjRtClient::Linearize(
   }
 
   absl::InlinedVector<int64_t, 4> converted_dynamic_sizes;
-  absl::Span<const int64_t> dims = device_shape.dimensions();
-
   if (requirements.metadata_size > 0) {
-    if (dynamic_sizes.size() != dims.size()) {
-      return absl::InvalidArgumentError(
-          absl::StrFormat("dynamic_sizes size (%d) must match device_shape "
-                          "dimensions size (%d) "
-                          "when metadata is required",
-                          dynamic_sizes.size(), dims.size()));
-    }
     converted_dynamic_sizes.assign(dynamic_sizes.begin(), dynamic_sizes.end());
     dims = converted_dynamic_sizes;
 
@@ -778,11 +823,6 @@ absl::Status CommonPjRtClient::Linearize(
       int32_t dynamic_size = static_cast<int32_t>(dynamic_sizes[i]);
       std::memcpy(metadata_dest + i * sizeof(int32_t), &dynamic_size,
                   sizeof(dynamic_size));
-    }
-  } else {
-    if (!dynamic_sizes.empty()) {
-      return absl::InvalidArgumentError(
-          "dynamic_sizes must be empty when metadata is not required");
     }
   }
 
