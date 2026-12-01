@@ -515,7 +515,7 @@ std::string VariantDeviceDebugString(VariantDevice device) {
 const AbstractOpAttrs* EagerOperation::GetOpAttrs() const { return &attrs_; }
 
 void EagerOperation::AddAttrs(const AbstractOpAttrs* op_attrs) {
-  attrs_.CopyAttributes(*(down_cast<const AttrBuilder*>(op_attrs)));
+  attrs_.CopyAttributes(*(absl::down_cast<const AttrBuilder*>(op_attrs)));
 }
 
 std::string EagerOperation::DebugString() const {
