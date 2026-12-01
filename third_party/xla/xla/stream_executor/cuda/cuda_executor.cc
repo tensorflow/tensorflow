@@ -1582,9 +1582,6 @@ absl::Status CudaExecutor::UpdateMaxDynamicSharedMemoryBytes(
                            CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
                            shared_memory_bytes),
         "Failed to set CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES"));
-    ABSL_RETURN_IF_ERROR(cuda::ToStatus(
-        cuFuncSetCacheConfig(gpu_function, CU_FUNC_CACHE_PREFER_SHARED),
-        "Failed to set CU_FUNC_CACHE_PREFER_SHARED"));
     *current_max_bytes = shared_memory_bytes;
   }
   return absl::OkStatus();
