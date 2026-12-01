@@ -33,7 +33,6 @@ limitations under the License.
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_join.h"
 #include "absl/strings/string_view.h"
-#include "absl/types/span.h"
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
@@ -43,6 +42,7 @@ limitations under the License.
 #include "mlir/IR/MLIRContext.h"
 #include "mlir/IR/OwningOpRef.h"
 #include "xla/backends/cpu/codegen/kernel_api_ir_builder.h"
+#include "xla/backends/cpu/codegen/tiled/tiled_fusion_support.h"
 #include "xla/backends/cpu/target_machine_options.h"
 #include "xla/codegen/emitters/ir/xla_ops.h"
 #include "xla/codegen/emitters/kernel_api_builder.h"
@@ -81,7 +81,6 @@ using ::xla::xtile::BlockLevelParameters;
 namespace ge = ::xla::gpu;
 
 constexpr int64_t kCacheLineSize = 64;
-constexpr int kMaxRank = 8;
 
 // Super simple cost model that calculates the total number of cache line hits
 // for the tiled computation. This doesn't take into account cache re-use
@@ -177,160 +176,6 @@ int64_t EvaluateSymbolicCost(
     }
   }
   return per_tile_cost * num_output_tiles;
-}
-
-bool IsSupportedShape(const Shape& shape) {
-  bool is_supported = true;
-  ShapeUtil::ForEachSubshape(
-      shape, [&](const Shape& subshape, const ShapeIndex& index) {
-        if (subshape.IsArray()) {
-          if (!IsSupportedTilingType(subshape.element_type())) {
-            is_supported = false;
-          }
-        }
-      });
-
-  return is_supported;
-}
-
-bool HasComplexType(const HloInstruction& inst) {
-  if (primitive_util::IsComplexType(inst.shape().element_type())) {
-    return true;
-  }
-  for (const HloInstruction* operand : inst.operands()) {
-    if (primitive_util::IsComplexType(operand->shape().element_type())) {
-      return true;
-    }
-  }
-  return false;
-}
-
-bool IsSupportedInstruction(const HloInstruction& inst) {
-  HloOpcode opcode = inst.opcode();
-  switch (opcode) {
-    case HloOpcode::kConvert: {
-      PrimitiveType operand_type = inst.operand(0)->shape().element_type();
-      PrimitiveType result_type = inst.shape().element_type();
-      // TODO(b/480995909): Remove this once JAX does not rely on convert from
-      // PRED to U8 not clamping the value to the [0, 1] range. This lowering
-      // would actually do (correct) clamping, but JAX has a test that
-      // essentially checks that PRED storage is 8 bit, and it uses (broken)
-      // Convert semantics instead of BitcastConvert, because BitcastConvert
-      // with PRED types (assuming 8 bit storage for PRED) is not completely
-      // supported on all backends yet.
-      if (operand_type == PRED && result_type == U8) {
-        return false;
-      }
-      return true;
-    }
-    case HloOpcode::kBitcast: {
-      if (ShapeUtil::ElementsIn(inst.operand(0)->shape()) !=
-          ShapeUtil::ElementsIn(inst.shape())) {
-        return false;
-      }
-      PrimitiveType operand_type = inst.operand(0)->shape().element_type();
-      PrimitiveType result_type = inst.shape().element_type();
-      // TiledFusionEmitter uses i1 type for PRED, whereas the BitcastConvert
-      // semantics for PRED types require 8 bit storage.
-      if (result_type != operand_type &&
-          (result_type == PRED || operand_type == PRED)) {
-        return false;
-      }
-      return true;
-    }
-    case HloOpcode::kIota:
-    case HloOpcode::kReshape:
-    case HloOpcode::kTranspose:
-    case HloOpcode::kParameter:
-      return true;
-    case HloOpcode::kConstant:
-      return ShapeUtil::IsEffectiveScalar(inst.shape());
-    case HloOpcode::kDot:
-      return IsSupportedTiledDot(inst);
-    case HloOpcode::kBroadcast:
-    case HloOpcode::kReduce:
-    case HloOpcode::kBitcastConvert:
-    case HloOpcode::kMap:
-    case HloOpcode::kPopulationCount:
-    case HloOpcode::kSign:
-    case HloOpcode::kRoundNearestAfz:
-    case HloOpcode::kRoundNearestEven:
-    case HloOpcode::kShiftLeft:
-    case HloOpcode::kShiftRightArithmetic:
-    case HloOpcode::kShiftRightLogical:
-    case HloOpcode::kClz:
-    case HloOpcode::kMulhi:
-      return false;
-      break;
-    default:
-      if (inst.IsElementwise()) {
-        if (HasComplexType(inst)) {
-          switch (opcode) {
-            case HloOpcode::kAdd:
-            case HloOpcode::kComplex:
-            case HloOpcode::kImag:
-            case HloOpcode::kReal:
-            case HloOpcode::kSubtract:
-            case HloOpcode::kMultiply:
-            case HloOpcode::kDivide:
-            case HloOpcode::kPower:
-            case HloOpcode::kAbs:
-            case HloOpcode::kNegate:
-            case HloOpcode::kSelect:
-            case HloOpcode::kCompare:
-              return true;
-            default:
-              return false;
-          }
-        }
-        return true;
-      }
-      return false;
-  }
-}
-
-absl::Status VerifyTensorRanks(const HloFusionInstruction& fusion) {
-  for (const xla::HloInstruction* instruction : fusion.fused_instructions()) {
-    if (instruction->shape().dimensions().size() > kMaxRank) {
-      return Internal(
-          "Unsupported fusion in EmitGeneric: tensor rank too large");
-    }
-    for (const xla::HloInstruction* operand : instruction->operands()) {
-      if (operand->shape().dimensions().size() > kMaxRank) {
-        return Internal(
-            "Unsupported fusion in EmitGeneric: tensor rank too large");
-      }
-    }
-  }
-  return absl::OkStatus();
-}
-
-absl::Status IsSupportedTiledFusion(const HloFusionInstruction& fusion) {
-  // TODO(willfroom): Support multi-output fusions.
-  if (!fusion.shape().IsArray()) {
-    return Internal(
-        "Multi-output fusions are not supported by the tiled CPU emitter.");
-  }
-  for (const HloInstruction* operand : fusion.operands()) {
-    if (!operand->shape().IsArray()) {
-      return Internal(
-          "Non-array operands are not supported by the tiled CPU emitter.");
-    }
-  }
-  for (const HloInstruction* inst : fusion.fused_instructions()) {
-    if (!IsSupportedShape(inst->shape())) {
-      return Internal(
-          "Instruction %s has a type, which is not supported by the "
-          "tiled CPU emitter.",
-          inst->ToString());
-    }
-    if (!IsSupportedInstruction(*inst)) {
-      return Internal(
-          "Instruction %s is not supported by the tiled CPU emitter.",
-          inst->ToString());
-    }
-  }
-  return absl::OkStatus();
 }
 
 absl::StatusOr<KernelDefinition<MlirKernelSource>> CreateTiledKernelDefinition(
@@ -616,111 +461,6 @@ absl::StatusOr<KernelDefinition<MlirKernelSource>> EmitTiledFusionKernelImpl(
 
 }  // namespace
 
-// We don't currently support sub-byte types in the tiled CPU emitter.
-bool IsSupportedTilingType(PrimitiveType type) {
-  if (type == PRED) {
-    return true;
-  }
-
-  if (primitive_util::BitWidth(type) < 8) {
-    return false;
-  }
-
-  // Some f8 types are not supported by the emitter, just don't support any of
-  // them for now.
-  if (primitive_util::IsF8Type(type) || primitive_util::IsF6Type(type) ||
-      primitive_util::IsMXType(type)) {
-    return false;
-  }
-  return true;
-}
-
-bool IsSupportedTiledDot(const HloInstruction& dot) {
-  if (dot.opcode() != HloOpcode::kDot) {
-    return false;
-  }
-  const Shape& out_shape = dot.shape();
-  const Shape& lhs_shape = dot.operand(0)->shape();
-  const Shape& rhs_shape = dot.operand(1)->shape();
-
-  if (ShapeUtil::IsZeroElementArray(out_shape) ||
-      ShapeUtil::IsZeroElementArray(lhs_shape) ||
-      ShapeUtil::IsZeroElementArray(rhs_shape)) {
-    return false;
-  }
-
-  if (out_shape.dimensions().size() > kMaxRank ||
-      lhs_shape.dimensions().size() > kMaxRank ||
-      rhs_shape.dimensions().size() > kMaxRank) {
-    return false;
-  }
-
-  PrimitiveType dtype = out_shape.element_type();
-  if (lhs_shape.element_type() != dtype || rhs_shape.element_type() != dtype ||
-      dtype == PRED || primitive_util::IsComplexType(dtype) ||
-      !IsSupportedTilingType(dtype)) {
-    return false;
-  }
-
-  const DotDimensionNumbers& dnums = dot.dot_dimension_numbers();
-  if (dnums.lhs_contracting_dimensions_size() != 1 ||
-      dnums.rhs_contracting_dimensions_size() != 1) {
-    return false;
-  }
-
-  int64_t num_batch = dnums.lhs_batch_dimensions_size();
-  if (dnums.rhs_batch_dimensions_size() != num_batch) {
-    return false;
-  }
-  int64_t lhs_free_count = lhs_shape.dimensions().size() - num_batch - 1;
-  int64_t rhs_free_count = rhs_shape.dimensions().size() - num_batch - 1;
-  if (lhs_free_count > 1 || rhs_free_count > 1) {
-    return false;
-  }
-
-  int64_t lhs_free_size =
-      ComputeFreeDimSize(lhs_shape, dnums.lhs_batch_dimensions(),
-                         dnums.lhs_contracting_dimensions());
-  int64_t rhs_free_size =
-      ComputeFreeDimSize(rhs_shape, dnums.rhs_batch_dimensions(),
-                         dnums.rhs_contracting_dimensions());
-  if (lhs_free_size != 1 && rhs_free_size != 1) {
-    // Only accept GEMMs that match `kTiledLlvmIrGemm` (and exclude small or
-    // non-canonical 2D dots that `DotOpEmitter` routes to `kNaiveLlvmIr`).
-    if (lhs_free_count != 1 || rhs_free_count != 1) {
-      return false;
-    }
-    if (dtype != BF16 && dtype != F32 && dtype != F64 && dtype != S32) {
-      return false;
-    }
-    for (int64_t i = 0; i < num_batch; ++i) {
-      if (dnums.lhs_batch_dimensions(i) != i ||
-          dnums.rhs_batch_dimensions(i) != i) {
-        return false;
-      }
-    }
-    if (dnums.lhs_contracting_dimensions(0) != num_batch + 1 ||
-        dnums.rhs_contracting_dimensions(0) != num_batch) {
-      return false;
-    }
-    int64_t k = lhs_shape.dimensions(dnums.lhs_contracting_dimensions(0));
-    if ((lhs_free_size <= 3 || k <= 3) && (rhs_free_size <= 3 || k <= 3)) {
-      return false;
-    }
-  }
-
-  for (int operand_precision : dot.precision_config().operand_precision()) {
-    if (operand_precision != PrecisionConfig::DEFAULT) {
-      return false;
-    }
-  }
-
-  PrecisionConfig::Algorithm alg = dot.precision_config().algorithm();
-  return alg == PrecisionConfig::ALG_UNSET ||
-         (alg == PrecisionConfig::ALG_DOT_F32_F32_F32 && dtype == F32) ||
-         (alg == PrecisionConfig::ALG_DOT_F64_F64_F64 && dtype == F64);
-}
-
 TiledEmissionResult EmitTiledFusionKernel(
     mlir::MLIRContext& context, const HloFusionInstruction& fusion,
     const BufferAssignment* buffer_assignment, absl::string_view name,
@@ -730,8 +470,8 @@ TiledEmissionResult EmitTiledFusionKernel(
   // If the block level params are set, we assume that the caller has already
   // verified that the fusion is supported by the tiled emitter.
   if (!block_level_parameters.has_value()) {
-    auto supported_status = IsSupportedTiledFusion(fusion);
-    VLOG(2) << "  IsSupportedTiledFusion: " << supported_status;
+    absl::Status supported_status = CheckTiledFusionSupported(fusion);
+    VLOG(2) << "  CheckTiledFusionSupported: " << supported_status;
     if (!supported_status.ok()) {
       return {absl::UnimplementedError(
                   "Fusion is not supported by the tiled CPU emitter."),

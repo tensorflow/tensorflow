@@ -17,7 +17,7 @@ limitations under the License.
 
 #include "absl/log/log.h"
 #include "xla/backends/cpu/codegen/target_machine_features.h"
-#include "xla/backends/cpu/codegen/tiled/tiled_fusion_emitter.h"
+#include "xla/backends/cpu/codegen/tiled/tiled_fusion_support.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_opcode.h"

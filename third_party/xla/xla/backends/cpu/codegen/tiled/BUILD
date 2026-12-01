@@ -25,9 +25,9 @@ py_test(
 )
 
 cc_library(
-    name = "tiled_fusion_emitter",
-    srcs = ["tiled_fusion_emitter.cc"],
-    hdrs = ["tiled_fusion_emitter.h"],
+    name = "tiled_fusion_support",
+    srcs = ["tiled_fusion_support.cc"],
+    hdrs = ["tiled_fusion_support.h"],
     visibility = [
         "//xla/backends/cpu/codegen:__pkg__",
         "//xla/backends/cpu/codegen/tiled/tools:__pkg__",
@@ -35,6 +35,43 @@ cc_library(
         "//xla/service/cpu:__pkg__",
     ],
     deps = [
+        "//xla:shape_util",
+        "//xla:util",
+        "//xla:xla_data_proto_cc",
+        "//xla/hlo/ir:hlo",
+        "@com_google_absl//absl/log:check",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/types:span",
+    ],
+)
+
+xla_cc_test(
+    name = "tiled_fusion_support_test",
+    srcs = ["tiled_fusion_support_test.cc"],
+    deps = [
+        ":tiled_fusion_support",
+        "//xla:xla_data_proto_cc",
+        "//xla/hlo/ir:hlo",
+        "//xla/hlo/testlib:hlo_hardware_independent_test_base",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+cc_library(
+    name = "tiled_fusion_emitter",
+    srcs = ["tiled_fusion_emitter.cc"],
+    hdrs = ["tiled_fusion_emitter.h"],
+    visibility = [
+        "//xla/backends/cpu/codegen:__pkg__",
+        "//xla/backends/cpu/codegen/tiled/tools:__pkg__",
+    ],
+    deps = [
+        ":tiled_fusion_support",
         "//xla:shape_util",
         "//xla:util",
         "//xla:xla_data_proto_cc",
@@ -66,7 +103,6 @@ cc_library(
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:string_view",
-        "@com_google_absl//absl/types:span",
         "@llvm-project//llvm:Support",
         "@llvm-project//mlir:IR",
     ],
