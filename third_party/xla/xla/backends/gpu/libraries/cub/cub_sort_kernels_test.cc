@@ -26,15 +26,19 @@ limitations under the License.
 #include <random>
 #include <type_traits>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include "absl/algorithm/container.h"
 #include "absl/base/casts.h"
 #include "absl/status/status.h"
 #include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/string_view.h"
 #include "absl/types/span.h"
+#include "xla/backends/gpu/libraries/cub/cub_sort_planner.h"
 #include "xla/backends/gpu/libraries/cub/cub_sort_policy.h"
 #include "xla/backends/gpu/libraries/cub/cub_sort_types.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
@@ -306,6 +310,201 @@ class CubSortKernelsTest : public ::testing::Test {
     EXPECT_EQ(h_vals_out, expected_vals);
   }
 
+  template <typename Key, typename Value = void>
+  void RunOnesweep(
+      PrimitiveType key_type, std::optional<PrimitiveType> val_type,
+      const std::vector<Key>& keys_in, bool descending,
+      std::optional<int32_t> portion_size_override = std::nullopt) {
+    constexpr bool kHasValues = !std::is_void_v<Value>;
+    using SafeValue = std::conditional_t<kHasValues, Value, uint8_t>;
+    ASSERT_EQ(val_type.has_value(), kHasValues);
+
+    const int64_t num_items = keys_in.size();
+    ASSERT_OK_AND_ASSIGN(
+        CubSortExecutionPlan plan,
+        PlanCubSortExecution(cc_, key_type, val_type, num_items,
+                             /*batch_size=*/1,
+                             CubSortPlanOptions{portion_size_override}));
+    const auto* onesweep_plan =
+        std::get_if<CubSortOnesweepPlan>(&plan.mode_plan);
+    ASSERT_NE(onesweep_plan, nullptr);
+
+    ASSERT_OK_AND_ASSIGN(
+        CubSortOnesweepKernelSpecs specs,
+        GetCubSortOnesweepKernelSpecs(key_type, val_type, descending, cc_));
+    const std::optional<se::CudaCubinInMemory> cubin =
+        specs.histogram.cuda_cubin_in_memory();
+    ASSERT_TRUE(cubin.has_value());
+    if (se::cuda::IsCudaElf(cubin->cubin_bytes)) {
+      ASSERT_TRUE(specs.histogram_attrs.has_value());
+      EXPECT_GT(specs.histogram_attrs->num_regs, 0);
+      EXPECT_GT(specs.histogram_attrs->static_shared_size_bytes, 0);
+    }
+
+    using HistogramFactory =
+        se::TypedKernelFactory<se::DeviceAddressBase, se::DeviceAddressBase,
+                               CubGlobalOffset, int32_t, int32_t>;
+    using ExclusiveSumFactory =
+        se::TypedKernelFactory<se::DeviceAddressBase, se::DeviceAddressBase,
+                               se::DeviceAddressBase, int32_t>;
+    using OnesweepKeysFactory =
+        se::TypedKernelFactory<se::DeviceAddressBase, se::DeviceAddressBase,
+                               se::DeviceAddressBase, se::DeviceAddressBase,
+                               se::DeviceAddressBase, se::DeviceAddressBase,
+                               int64_t, int32_t, int32_t, int32_t>;
+    using OnesweepPairsFactory =
+        se::TypedKernelFactory<se::DeviceAddressBase, se::DeviceAddressBase,
+                               se::DeviceAddressBase, se::DeviceAddressBase,
+                               se::DeviceAddressBase, se::DeviceAddressBase,
+                               se::DeviceAddressBase, se::DeviceAddressBase,
+                               int64_t, int32_t, int32_t, int32_t>;
+    using OnesweepFactory = std::conditional_t<kHasValues, OnesweepPairsFactory,
+                                               OnesweepKeysFactory>;
+
+    ASSERT_OK_AND_ASSIGN(auto histogram_kernel,
+                         HistogramFactory::Create(executor_, specs.histogram));
+    ASSERT_OK_AND_ASSIGN(
+        auto exclusive_sum_kernel,
+        ExclusiveSumFactory::Create(executor_, specs.exclusive_sum));
+    ASSERT_OK_AND_ASSIGN(auto onesweep_kernel,
+                         OnesweepFactory::Create(executor_, specs.onesweep));
+
+    const int64_t key_bytes = num_items * sizeof(Key);
+    ASSERT_OK_AND_ASSIGN(se::ScopedDeviceAddress<uint8_t> keys_in_buffer,
+                         Allocate(key_bytes));
+    ASSERT_OK_AND_ASSIGN(se::ScopedDeviceAddress<uint8_t> keys_out_buffer,
+                         Allocate(key_bytes));
+    ASSERT_OK_AND_ASSIGN(se::ScopedDeviceAddress<uint8_t> scratch_buffer,
+                         Allocate(plan.scratch_bytes));
+    ASSERT_OK(stream_->Memcpy(keys_in_buffer.ptr(), keys_in.data(), key_bytes));
+
+    std::vector<SafeValue> values_in;
+    std::optional<se::ScopedDeviceAddress<uint8_t>> values_in_buffer;
+    std::optional<se::ScopedDeviceAddress<uint8_t>> values_out_buffer;
+    if constexpr (kHasValues) {
+      values_in.resize(num_items);
+      for (int64_t i = 0; i < num_items; ++i) {
+        values_in[i] = static_cast<SafeValue>(i);
+      }
+      const int64_t val_bytes = num_items * sizeof(SafeValue);
+      ASSERT_OK_AND_ASSIGN(values_in_buffer, Allocate(val_bytes));
+      ASSERT_OK_AND_ASSIGN(values_out_buffer, Allocate(val_bytes));
+      ASSERT_OK(stream_->Memcpy(values_in_buffer->ptr(), values_in.data(),
+                                val_bytes));
+    }
+
+    auto slice = [&](CubSortScratchRange r) {
+      return r.size == 0
+                 ? se::DeviceAddressBase(nullptr, 0)
+                 : se::DeviceAddressBase(
+                       static_cast<char*>(scratch_buffer->opaque()) + r.offset,
+                       r.size);
+    };
+    auto resolve = [&](CubSortBufferRole role, se::DeviceAddressBase in,
+                       se::DeviceAddressBase out, CubSortScratchRange tmp) {
+      switch (role) {
+        case CubSortBufferRole::kIn:
+          return in;
+        case CubSortBufferRole::kOut:
+          return out;
+        case CubSortBufferRole::kTmp:
+          return slice(tmp);
+      }
+    };
+
+    se::DeviceAddressBase bins_raw = slice(onesweep_plan->bins_raw);
+    se::DeviceAddressBase bins_portion0 = slice(onesweep_plan->bins_portion0);
+    se::DeviceAddressBase ctrs_all = slice(onesweep_plan->ctrs_all);
+    ASSERT_OK(stream_->MemZero(&bins_raw, onesweep_plan->bins_raw.size));
+    // Poison ctrs_all with non-zero bytes to verify ExclusiveSum zeroes all
+    // counter slots.
+    ASSERT_OK(stream_->Memset32(&ctrs_all, 0x5a5a5a5au,
+                                onesweep_plan->ctrs_all.size));
+
+    const int64_t histogram_grid =
+        std::min<int64_t>(executor_->GetDeviceDescription().core_count() * 2,
+                          (num_items + plan.policy.histogram.tile_items() - 1) /
+                              plan.policy.histogram.tile_items());
+    ASSERT_OK(histogram_kernel.Launch(
+        se::ThreadDim(plan.policy.histogram.block_threads),
+        se::BlockDim(histogram_grid), /*shmem_bytes=*/0, stream_.get(),
+        bins_raw, *keys_in_buffer, static_cast<CubGlobalOffset>(num_items),
+        int32_t{0}, static_cast<int32_t>(sizeof(Key) * 8)));
+    ASSERT_OK(exclusive_sum_kernel.Launch(
+        se::ThreadDim(plan.policy.exclusive_sum.block_threads),
+        se::BlockDim(onesweep_plan->num_passes), /*shmem_bytes=*/0,
+        stream_.get(), bins_raw, bins_portion0, ctrs_all,
+        static_cast<int32_t>(onesweep_plan->num_portions)));
+
+    for (const CubSortOnesweepPassLaunch& step : onesweep_plan->launches) {
+      se::DeviceAddressBase lookback = slice(step.lookback);
+      ASSERT_OK(stream_->MemZero(&lookback, step.lookback.size));
+      se::DeviceAddressBase bins_out = step.bins_out.has_value()
+                                           ? slice(*step.bins_out)
+                                           : se::DeviceAddressBase(nullptr, 0);
+      se::DeviceAddressBase keys_src =
+          resolve(step.src_role, *keys_in_buffer, *keys_out_buffer,
+                  onesweep_plan->keys_tmp);
+      se::DeviceAddressBase keys_dst =
+          resolve(step.dst_role, *keys_in_buffer, *keys_out_buffer,
+                  onesweep_plan->keys_tmp);
+      if constexpr (kHasValues) {
+        se::DeviceAddressBase vals_src =
+            resolve(step.src_role, **values_in_buffer, **values_out_buffer,
+                    onesweep_plan->vals_tmp);
+        se::DeviceAddressBase vals_dst =
+            resolve(step.dst_role, **values_in_buffer, **values_out_buffer,
+                    onesweep_plan->vals_tmp);
+        ASSERT_OK(onesweep_kernel.Launch(
+            se::ThreadDim(plan.policy.onesweep.block_threads),
+            se::BlockDim(step.grid_x), /*shmem_bytes=*/0, stream_.get(),
+            lookback, slice(step.ctr), bins_out, slice(step.bins_in), keys_dst,
+            keys_src, vals_dst, vals_src, step.portion_item_offset,
+            step.portion_num_items, step.current_bit, step.num_bits));
+      } else {
+        ASSERT_OK(onesweep_kernel.Launch(
+            se::ThreadDim(plan.policy.onesweep.block_threads),
+            se::BlockDim(step.grid_x), /*shmem_bytes=*/0, stream_.get(),
+            lookback, slice(step.ctr), bins_out, slice(step.bins_in), keys_dst,
+            keys_src, step.portion_item_offset, step.portion_num_items,
+            step.current_bit, step.num_bits));
+      }
+    }
+
+    std::vector<Key> keys_out(num_items);
+    ASSERT_OK(stream_->Memcpy(keys_out.data(), *keys_out_buffer, key_bytes));
+    if constexpr (kHasValues) {
+      std::vector<SafeValue> values_out(num_items);
+      ASSERT_OK(stream_->Memcpy(values_out.data(), **values_out_buffer,
+                                num_items * sizeof(SafeValue)));
+      ASSERT_OK(stream_->BlockHostUntilDone());
+
+      std::vector<std::pair<Key, SafeValue>> pairs(num_items);
+      for (int64_t i = 0; i < num_items; ++i) {
+        pairs[i] = {keys_in[i], values_in[i]};
+      }
+      absl::c_stable_sort(pairs, [descending](const auto& a, const auto& b) {
+        return KeyLessThan(a.first, b.first, descending);
+      });
+      std::vector<Key> expected_keys(num_items);
+      std::vector<SafeValue> expected_values(num_items);
+      for (int64_t i = 0; i < num_items; ++i) {
+        expected_keys[i] = pairs[i].first;
+        expected_values[i] = pairs[i].second;
+      }
+      ExpectKeysBitEqual(keys_out, expected_keys);
+      EXPECT_EQ(values_out, expected_values);
+    } else {
+      ASSERT_OK(stream_->BlockHostUntilDone());
+
+      std::vector<Key> expected = keys_in;
+      absl::c_stable_sort(expected, [descending](Key a, Key b) {
+        return KeyLessThan(a, b, descending);
+      });
+      ExpectKeysBitEqual(keys_out, expected);
+    }
+  }
+
   se::StreamExecutor* executor_ = nullptr;
   std::unique_ptr<se::Stream> stream_;
   std::unique_ptr<se::StreamExecutorAddressAllocator> allocator_;
@@ -373,6 +572,187 @@ TEST_F(CubSortKernelsTest, SingleTilePairsAllTypes) {
                                         512, 2, descending);
     RunSingleTilePairs<float, uint64_t>(F32, U64, GenerateKeys<float>(300, 18),
                                         300, 1, descending);
+  }
+}
+
+TEST_F(CubSortKernelsTest, OnesweepKeysAndPairsBoundarySizes) {
+  const CubRadixSortPolicySpec f32_policy =
+      GetCubRadixSortPolicySpec(sm_version_, 4, 0, /*is_float32_key=*/true);
+  const int32_t tile = f32_policy.onesweep.tile_items();
+  for (int32_t n : {f32_policy.single_tile.tile_items() + 1, tile - 1, tile,
+                    tile + 1, 2 * tile + 17}) {
+    RunOnesweep<float>(F32, std::nullopt, GenerateKeys<float>(n, n),
+                       /*descending=*/false);
+    RunOnesweep<float>(F32, std::nullopt, GenerateKeys<float>(n, n + 1),
+                       /*descending=*/true);
+  }
+
+  // Exercise all 12 keys-only and all 18 key-value pair Onesweep shards.
+  for (bool descending : {false, true}) {
+    RunOnesweep<uint8_t>(U8, std::nullopt, GenerateKeys<uint8_t>(10000, 101),
+                         descending);
+    RunOnesweep<int8_t>(S8, std::nullopt, GenerateKeys<int8_t>(10000, 102),
+                        descending);
+    RunOnesweep<bfloat16>(BF16, std::nullopt,
+                          GenerateKeys<bfloat16>(10000, 103), descending);
+    RunOnesweep<half>(F16, std::nullopt, GenerateKeys<half>(10000, 104),
+                      descending);
+    RunOnesweep<int16_t>(S16, std::nullopt, GenerateKeys<int16_t>(10000, 107),
+                         descending);
+    RunOnesweep<uint16_t>(U16, std::nullopt, GenerateKeys<uint16_t>(10000, 108),
+                          descending);
+    RunOnesweep<int32_t>(S32, std::nullopt, GenerateKeys<int32_t>(16384, 105),
+                         descending);
+    RunOnesweep<uint32_t>(U32, std::nullopt, GenerateKeys<uint32_t>(16384, 109),
+                          descending);
+    RunOnesweep<int64_t>(S64, std::nullopt, GenerateKeys<int64_t>(10000, 110),
+                         descending);
+    RunOnesweep<uint64_t>(U64, std::nullopt, GenerateKeys<uint64_t>(10000, 111),
+                          descending);
+    RunOnesweep<double>(F64, std::nullopt, GenerateKeys<double>(10000, 106),
+                        descending);
+
+    RunOnesweep<uint8_t, uint16_t>(U8, U16, GenerateKeys<uint8_t>(10000, 200),
+                                   descending);
+    RunOnesweep<uint8_t, uint32_t>(U8, U32, GenerateKeys<uint8_t>(10000, 201),
+                                   descending);
+    RunOnesweep<uint8_t, uint64_t>(U8, U64, GenerateKeys<uint8_t>(10000, 206),
+                                   descending);
+
+    RunOnesweep<uint16_t, uint16_t>(
+        U16, U16, GenerateKeys<uint16_t>(10000, 207), descending);
+    RunOnesweep<uint16_t, uint32_t>(
+        U16, U32, GenerateKeys<uint16_t>(10000, 208), descending);
+    RunOnesweep<uint16_t, uint64_t>(
+        U16, U64, GenerateKeys<uint16_t>(10000, 202), descending);
+
+    RunOnesweep<int32_t, uint16_t>(S32, U16, GenerateKeys<int32_t>(10000, 209),
+                                   descending);
+    RunOnesweep<int32_t, uint32_t>(S32, U32, GenerateKeys<int32_t>(16384, 203),
+                                   descending);
+    RunOnesweep<int32_t, uint64_t>(S32, U64, GenerateKeys<int32_t>(10000, 210),
+                                   descending);
+
+    RunOnesweep<uint32_t, uint16_t>(
+        U32, U16, GenerateKeys<uint32_t>(10000, 211), descending);
+    RunOnesweep<uint32_t, uint32_t>(
+        U32, U32, GenerateKeys<uint32_t>(10000, 212), descending);
+    RunOnesweep<uint32_t, uint64_t>(
+        U32, U64, GenerateKeys<uint32_t>(10000, 213), descending);
+
+    RunOnesweep<uint64_t, uint16_t>(
+        U64, U16, GenerateKeys<uint64_t>(10000, 214), descending);
+    RunOnesweep<uint64_t, uint32_t>(
+        U64, U32, GenerateKeys<uint64_t>(10000, 215), descending);
+    RunOnesweep<uint64_t, uint64_t>(
+        U64, U64, GenerateKeys<uint64_t>(10000, 205), descending);
+
+    RunOnesweep<float, uint16_t>(F32, U16, GenerateKeys<float>(10000, 216),
+                                 descending);
+    RunOnesweep<float, uint32_t>(F32, U32, GenerateKeys<float>(16384, 204),
+                                 descending);
+    RunOnesweep<float, uint64_t>(F32, U64, GenerateKeys<float>(10000, 217),
+                                 descending);
+  }
+}
+
+TEST_F(CubSortKernelsTest, OnesweepMultiPortionChaining) {
+  // CUB's Onesweep requires every non-final portion size to be an exact
+  // multiple of that configuration's Onesweep tile size (only the final
+  // portion, where d_bins_out == nullptr, may contain a partial tail tile).
+  const CubRadixSortPolicySpec s32_keys_policy =
+      GetCubRadixSortPolicySpec(sm_version_, 4, 0, /*is_float32_key=*/false);
+  const int32_t s32_portion = 2 * s32_keys_policy.onesweep.tile_items();
+  const int32_t s32_num_items = 2 * s32_portion + 137;
+
+  const CubRadixSortPolicySpec f32_pair_policy =
+      GetCubRadixSortPolicySpec(sm_version_, 4, 4, /*is_float32_key=*/true);
+  const int32_t f32_portion = 2 * f32_pair_policy.onesweep.tile_items();
+  const int32_t f32_num_items = 2 * f32_portion + 137;
+
+  for (bool descending : {false, true}) {
+    RunOnesweep<int32_t>(S32, std::nullopt,
+                         GenerateKeys<int32_t>(s32_num_items, 301), descending,
+                         /*portion_size_override=*/s32_portion);
+    RunOnesweep<float, uint32_t>(
+        F32, U32, GenerateKeys<float>(f32_num_items, 302), descending,
+        /*portion_size_override=*/f32_portion);
+    // All-equal keys exercise AgentRadixSortOnesweep::ShortCircuitCopy +
+    // UpdateBinsGlobal across portions.
+    RunOnesweep<int32_t>(S32, std::nullopt,
+                         std::vector<int32_t>(s32_num_items, 42), descending,
+                         /*portion_size_override=*/s32_portion);
+    RunOnesweep<float, uint32_t>(
+        F32, U32, std::vector<float>(f32_num_items, -3.5f), descending,
+        /*portion_size_override=*/f32_portion);
+  }
+}
+
+TEST_F(CubSortKernelsTest, ExclusiveSumMultiIterationAnd64BitBins) {
+  ASSERT_OK_AND_ASSIGN(CubSortOnesweepKernelSpecs specs,
+                       GetCubSortOnesweepKernelSpecs(
+                           U64, std::nullopt, /*descending=*/false, cc_));
+  using ExclusiveSumFactory =
+      se::TypedKernelFactory<se::DeviceAddressBase, se::DeviceAddressBase,
+                             se::DeviceAddressBase, int32_t>;
+  ASSERT_OK_AND_ASSIGN(
+      auto exclusive_sum_kernel,
+      ExclusiveSumFactory::Create(executor_, specs.exclusive_sum));
+
+  constexpr int kNumPasses = 8;
+  constexpr int32_t kNumPortions = 300;  // > 256 exercises loop stride.
+  constexpr int64_t kTotalBins = kNumPasses * kCubSortOnesweepRadixDigits;
+  constexpr int64_t kBinsBytes = kTotalBins * sizeof(CubGlobalOffset);
+  constexpr int64_t kCountersBytes = static_cast<int64_t>(kNumPasses) *
+                                     kNumPortions *
+                                     kCubSortScratchAlignmentBytes;
+
+  std::vector<CubGlobalOffset> bins_in(kTotalBins);
+  std::vector<CubGlobalOffset> expected_bins_out(kTotalBins);
+  for (int pass = 0; pass < kNumPasses; ++pass) {
+    CubGlobalOffset running = 0;
+    for (int bin = 0; bin < kCubSortOnesweepRadixDigits; ++bin) {
+      const int idx = pass * kCubSortOnesweepRadixDigits + bin;
+      // Values exceed UINT32_MAX to verify 64-bit BlockScan accumulation.
+      bins_in[idx] = (CubGlobalOffset{1} << 32) +
+                     static_cast<CubGlobalOffset>(pass * 1000 + bin);
+      expected_bins_out[idx] = running;
+      running += bins_in[idx];
+    }
+  }
+
+  ASSERT_OK_AND_ASSIGN(se::ScopedDeviceAddress<uint8_t> bins_in_buffer,
+                       Allocate(kBinsBytes));
+  ASSERT_OK_AND_ASSIGN(se::ScopedDeviceAddress<uint8_t> bins_out_buffer,
+                       Allocate(kBinsBytes));
+  ASSERT_OK_AND_ASSIGN(se::ScopedDeviceAddress<uint8_t> counters_out_buffer,
+                       Allocate(kCountersBytes));
+  ASSERT_OK(stream_->Memcpy(bins_in_buffer.ptr(), bins_in.data(), kBinsBytes));
+  ASSERT_OK(stream_->MemZero(bins_out_buffer.ptr(), kBinsBytes));
+  ASSERT_OK(stream_->Memset32(counters_out_buffer.ptr(), 0x5a5a5a5au,
+                              kCountersBytes));
+
+  ASSERT_OK(exclusive_sum_kernel.Launch(
+      se::ThreadDim(kCubSortExclusiveSumBlockThreads), se::BlockDim(kNumPasses),
+      /*shmem_bytes=*/0, stream_.get(), *bins_in_buffer, *bins_out_buffer,
+      *counters_out_buffer, kNumPortions));
+
+  std::vector<CubGlobalOffset> bins_out(kTotalBins);
+  std::vector<int32_t> counters_out(kCountersBytes / sizeof(int32_t));
+  ASSERT_OK(stream_->Memcpy(bins_out.data(), *bins_out_buffer, kBinsBytes));
+  ASSERT_OK(stream_->Memcpy(counters_out.data(), *counters_out_buffer,
+                            kCountersBytes));
+  ASSERT_OK(stream_->BlockHostUntilDone());
+
+  EXPECT_EQ(bins_out, expected_bins_out);
+  constexpr int64_t kCounterStrideInt32 =
+      kCubSortScratchAlignmentBytes / static_cast<int64_t>(sizeof(int32_t));
+  for (int32_t p = 0; p < kNumPortions; ++p) {
+    for (int pass = 0; pass < kNumPasses; ++pass) {
+      const int64_t slot = static_cast<int64_t>(p) * kNumPasses + pass;
+      ASSERT_EQ(counters_out[slot * kCounterStrideInt32], 0)
+          << "portion=" << p << " pass=" << pass;
+    }
   }
 }
 
@@ -460,6 +840,20 @@ TEST_F(CubSortKernelsTest, FloatEdgeCasesAndNegativeZeroStability) {
     RunSingleTileKeysWithInput<double>(F64, f64_edge, f64_edge.size(), 1,
                                        descending);
   }
+
+  // Onesweep stability (repeat pattern past SingleTile threshold).
+  std::vector<float> large;
+  large.reserve(8192);
+  while (large.size() < 8192) {
+    for (float v : base) {
+      if (large.size() < 8192) {
+        large.push_back(v);
+      }
+    }
+  }
+  for (bool descending : {false, true}) {
+    RunOnesweep<float, uint32_t>(F32, U32, large, descending);
+  }
 }
 
 TEST_F(CubSortKernelsTest, SingleTileBoundarySizesAndValueDispatch) {
@@ -510,6 +904,10 @@ TEST_F(CubSortKernelsTest, SingleArchCubinExtractionAndUnsupportedArchError) {
   EXPECT_THAT(
       GetCubSortSingleTileKernelSpec(F32, std::nullopt, /*descending=*/false,
                                      se::CudaComputeCapability(5, 0)),
+      StatusIs(absl::StatusCode::kFailedPrecondition));
+  EXPECT_THAT(
+      GetCubSortOnesweepKernelSpecs(F32, std::nullopt, /*descending=*/false,
+                                    se::CudaComputeCapability(3, 0)),
       StatusIs(absl::StatusCode::kFailedPrecondition));
 }
 
@@ -638,19 +1036,25 @@ TEST_F(CubSortKernelsTest, KernelSpecSupportMatchesCubSortTypesAcrossAllTypes) {
                           std::optional<PrimitiveType> val_type) {
     const bool supported = IsCubSortSupported(key_type, val_type);
     for (bool descending : {false, true}) {
-      const auto single_tile =
-          GetCubSortSingleTileKernelSpec(key_type, val_type, descending, cc_);
-      if (supported) {
-        EXPECT_THAT(single_tile, IsOk())
-            << PrimitiveType_Name(key_type) << ", "
-            << (val_type ? PrimitiveType_Name(*val_type) : "keys-only")
-            << ", descending=" << descending;
-      } else {
-        EXPECT_THAT(single_tile, StatusIs(absl::StatusCode::kInvalidArgument))
-            << PrimitiveType_Name(key_type) << ", "
-            << (val_type ? PrimitiveType_Name(*val_type) : "keys-only")
-            << ", descending=" << descending;
-      }
+      auto check_support = [&](const auto& result, absl::string_view kind) {
+        if (supported) {
+          EXPECT_THAT(result, IsOk())
+              << kind << ": " << PrimitiveType_Name(key_type) << ", "
+              << (val_type ? PrimitiveType_Name(*val_type) : "keys-only")
+              << ", descending=" << descending;
+        } else {
+          EXPECT_THAT(result, StatusIs(absl::StatusCode::kInvalidArgument))
+              << kind << ": " << PrimitiveType_Name(key_type) << ", "
+              << (val_type ? PrimitiveType_Name(*val_type) : "keys-only")
+              << ", descending=" << descending;
+        }
+      };
+      check_support(
+          GetCubSortSingleTileKernelSpec(key_type, val_type, descending, cc_),
+          "single_tile");
+      check_support(
+          GetCubSortOnesweepKernelSpecs(key_type, val_type, descending, cc_),
+          "onesweep");
     }
   };
 

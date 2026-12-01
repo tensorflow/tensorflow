@@ -292,6 +292,25 @@ xla_cc_test(
     ],
 )
 
+embeddable_cuda_library(
+    name = "cub_sort_kernels_exclusive_sum",
+    srcs = [
+        "cub_sort_kernels_exclusive_sum.cu.cc",
+        "cub_sort_kernels_impl.h",
+    ],
+    # copybara:uncomment compatible_with = ["//buildenv/target:non_prod"],
+    register_with_cudart = False,
+    tags = [
+        "cuda-only",
+        "gpu",
+    ],
+    deps = [
+        ":cub_sort_policy",
+        "//xla:xla_data_proto_cc",
+        "@local_config_cuda//cuda:cub_headers",
+    ],
+)
+
 [embeddable_cuda_library(
     name = "cub_sort_kernels_type_{}".format(typename),
     srcs = [
@@ -327,6 +346,7 @@ cc_library(
     ],
     visibility = ["//xla:internal"],
     deps = [
+        ":cub_sort_kernels_exclusive_sum",  # buildcleaner: keep
         ":cub_sort_policy",
         "//xla:shape_util",
         "//xla:xla_data_proto_cc",
@@ -352,6 +372,7 @@ xla_test(
     tags = ["cuda-only"],
     deps = [
         ":cub_sort_kernels",
+        ":cub_sort_planner",
         ":cub_sort_policy",
         ":cub_sort_types",
         "//xla:types",
@@ -372,10 +393,12 @@ xla_test(
         "//xla/stream_executor/cuda:cuda_elf_utils",
         "//xla/stream_executor/cuda:cuda_fatbin",
         "//xla/stream_executor/cuda:cuda_platform",
+        "@com_google_absl//absl/algorithm:container",
         "@com_google_absl//absl/base",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_matchers",
         "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings:string_view",
         "@com_google_absl//absl/types:span",
         "@com_google_googletest//:gtest_main",
     ],
