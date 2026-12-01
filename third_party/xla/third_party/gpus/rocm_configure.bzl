@@ -60,7 +60,7 @@ _DEFAULT_TF_ROCM_RBE_SINGLE_GPU_POOL = "linux_x64_gpu"
 _DEFAULT_TF_ROCM_RBE_MULTI_GPU_POOL = "linux_x64_multigpu"
 
 # rocm/tensorflow-build:latest-jammy-python3.11-rocm7.0.2
-_DEFAULT_TF_ROCM_RBE_DOCKER_IMAGE = "rocm/tensorflow-build@sha256:a2672ff2510b369b4a5f034272a518dc93c2e492894e3befaeef19649632ccaa"
+_DEFAULT_TF_ROCM_RBE_DOCKER_IMAGE = "ghcr.io/rocm/jax-build-ubu24.rocmless@sha256:68854ed30b800d3e8c390f6e651721e2bead58830da1c59e1b828354eb8f077f"
 
 def auto_configure_fail(msg):
     """Output failure message when rocm configuration fails."""
