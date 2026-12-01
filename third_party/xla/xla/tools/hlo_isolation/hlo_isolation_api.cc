@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <algorithm>
 #include <cmath>
+#include <compare>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -27,7 +28,6 @@ limitations under the License.
 #include <queue>
 #include <sstream>
 #include <string>
-#include <tuple>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -668,19 +668,14 @@ class BitPreservingAnalyzer {
     friend H AbslHashValue(H h, const Key& k) {
       return H::combine(std::move(h), k.instr, k.shape_index);
     }
-    bool operator==(const Key& other) const {
-      return instr == other.instr && shape_index == other.shape_index;
-    }
+    bool operator==(const Key& other) const = default;
   };
 
   struct ParamDep {
     int64_t param_number;
     std::vector<int64_t> shape_index;
 
-    bool operator<(const ParamDep& other) const {
-      return std::tie(param_number, shape_index) <
-             std::tie(other.param_number, other.shape_index);
-    }
+    std::strong_ordering operator<=>(const ParamDep& other) const = default;
   };
 
   using ParamDepSet = absl::btree_set<ParamDep>;

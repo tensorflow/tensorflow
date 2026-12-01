@@ -66,9 +66,7 @@ struct DimSplitSpec {
   // The number of blocks along the dimension.
   int64_t block_count;
 
-  bool operator==(const DimSplitSpec& other) const {
-    return dim_index == other.dim_index && block_count == other.block_count;
-  }
+  bool operator==(const DimSplitSpec& other) const = default;
 };
 
 template <typename T>

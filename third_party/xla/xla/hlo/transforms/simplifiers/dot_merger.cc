@@ -101,15 +101,7 @@ struct EquivalenceKey {
                       k.precision_config_bytes, k.frontend_attributes);
   }
 
-  bool operator==(const EquivalenceKey& other) const {
-    return source == other.source && dim_categories == other.dim_categories &&
-           queue_id == other.queue_id &&
-           shared_op_type == other.shared_op_type &&
-           concat_op_type == other.concat_op_type &&
-           dot_type == other.dot_type &&
-           precision_config_bytes == other.precision_config_bytes &&
-           frontend_attributes == other.frontend_attributes;
-  }
+  bool operator==(const EquivalenceKey& other) const = default;
 
   bool operator<(const EquivalenceKey& other) const {
     int64_t id1 = source->unique_id();

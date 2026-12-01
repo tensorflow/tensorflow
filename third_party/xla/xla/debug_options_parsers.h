@@ -73,9 +73,7 @@ struct RepeatedFlagModifier {
   Op op;
   std::string value;
 
-  bool operator==(const RepeatedFlagModifier& other) const {
-    return op == other.op && value == other.value;
-  }
+  bool operator==(const RepeatedFlagModifier& other) const = default;
 
   friend std::ostream& operator<<(std::ostream& os,
                                   const RepeatedFlagModifier& modifier) {

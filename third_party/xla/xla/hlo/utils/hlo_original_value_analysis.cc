@@ -56,10 +56,7 @@ struct State {
   std::string current_instruction;
   size_t matched_scopes;
 
-  bool operator==(const State& other) const {
-    return current_instruction == other.current_instruction &&
-           matched_scopes == other.matched_scopes;
-  }
+  bool operator==(const State& other) const = default;
 
   template <typename H>
   friend H AbslHashValue(H h, const State& s) {

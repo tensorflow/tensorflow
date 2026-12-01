@@ -323,10 +323,8 @@ class MultiplyAddDivideOffsetCalculation {
   OffsetCalculation operator+(
       const MultiplyAddDivideOffsetCalculation& other) const;
 
-  bool operator==(const MultiplyAddDivideOffsetCalculation& other) const {
-    return multiplier_ == other.multiplier_ && offset_ == other.offset_ &&
-           divisor_ == other.divisor_;
-  }
+  bool operator==(const MultiplyAddDivideOffsetCalculation& other) const =
+      default;
 
   bool IsConstant() const { return multiplier_ == 0; }
   void Simplify();

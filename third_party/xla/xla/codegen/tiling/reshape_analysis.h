@@ -49,9 +49,7 @@ struct DimensionRange {
       : start(ids.empty() ? 0 : ids.front()),
         count(static_cast<int64_t>(ids.size())) {}
 
-  bool operator==(const DimensionRange& other) const {
-    return start == other.start && count == other.count;
-  }
+  bool operator==(const DimensionRange& other) const = default;
 
   int64_t end() const { return start + count - 1; }
 
@@ -70,10 +68,7 @@ struct MinimalReshape {
   DimensionRange output_dim_ids;
   MinimalReshapeCategory category;
 
-  bool operator==(const MinimalReshape& other) const {
-    return input_dim_ids == other.input_dim_ids &&
-           output_dim_ids == other.output_dim_ids && category == other.category;
-  }
+  bool operator==(const MinimalReshape& other) const = default;
 
   std::string ToString() const;
 

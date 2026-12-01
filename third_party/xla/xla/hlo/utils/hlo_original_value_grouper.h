@@ -112,10 +112,7 @@ class HloOriginalValueGrouper {
     std::vector<ScopeInstruction> scope_instructions;
     int64_t callback_id;
 
-    bool operator==(const GroupKey& other) const {
-      return scope_instructions == other.scope_instructions &&
-             callback_id == other.callback_id;
-    }
+    bool operator==(const GroupKey& other) const = default;
 
     template <typename H>
     friend H AbslHashValue(H h, const GroupKey& key) {

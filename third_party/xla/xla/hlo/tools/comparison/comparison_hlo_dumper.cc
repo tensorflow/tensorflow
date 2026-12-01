@@ -190,21 +190,7 @@ struct InstructionInstance {
   std::string name;
   std::vector<ScopeInstruction> scope;
 
-  bool operator==(const InstructionInstance& other) const {
-    if (name != other.name) {
-      return false;
-    }
-    if (scope.size() != other.scope.size()) {
-      return false;
-    }
-    for (size_t i = 0; i < scope.size(); ++i) {
-      if (scope[i].instruction_name != other.scope[i].instruction_name ||
-          scope[i].iteration_index != other.scope[i].iteration_index) {
-        return false;
-      }
-    }
-    return true;
-  }
+  bool operator==(const InstructionInstance& other) const = default;
 
   template <typename H>
   friend H AbslHashValue(H h, const InstructionInstance& n) {
@@ -224,9 +210,7 @@ struct CallInfo {
   std::string name;
   std::vector<ScopeInstruction> enclosing_scope;
 
-  bool operator==(const CallInfo& other) const {
-    return name == other.name && enclosing_scope == other.enclosing_scope;
-  }
+  bool operator==(const CallInfo& other) const = default;
   template <typename H>
   friend H AbslHashValue(H h, const CallInfo& c) {
     for (const auto& s : c.enclosing_scope) {
@@ -1575,21 +1559,7 @@ struct ExecutionDagNode {
     return h;
   }
 
-  bool operator==(const ExecutionDagNode& other) const {
-    if (!(node == other.node)) {
-      return false;
-    }
-    if (scope.size() != other.scope.size()) {
-      return false;
-    }
-    for (size_t i = 0; i < scope.size(); ++i) {
-      if (scope[i].instruction_name != other.scope[i].instruction_name ||
-          scope[i].iteration_index != other.scope[i].iteration_index) {
-        return false;
-      }
-    }
-    return true;
-  }
+  bool operator==(const ExecutionDagNode& other) const = default;
 };
 
 }  // namespace

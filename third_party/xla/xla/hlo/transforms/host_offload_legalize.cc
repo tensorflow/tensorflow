@@ -110,9 +110,7 @@ struct InstructionAndIndex {
   int index;
   InstructionAndIndex(HloInstruction* instruction, int index)
       : instruction(instruction), index(index) {}
-  bool operator==(const InstructionAndIndex& other) const {
-    return instruction == other.instruction && index == other.index;
-  }
+  bool operator==(const InstructionAndIndex& other) const = default;
 };
 
 // Walk up in the chain of memory offloaded instructions. absl::Status not-ok

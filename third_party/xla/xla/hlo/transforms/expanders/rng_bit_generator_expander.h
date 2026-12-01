@@ -52,10 +52,7 @@ class RngBitGeneratorExpander : public OpExpanderPass {
                         c.module);
     }
 
-    bool operator==(const RngGeneratorKey& o) const {
-      return data_shape == o.data_shape && state_shape == o.state_shape &&
-             algorithm == o.algorithm && module == o.module;
-    }
+    bool operator==(const RngGeneratorKey& o) const = default;
   };
 
   bool InstructionMatchesPattern(HloInstruction* instruction) override;

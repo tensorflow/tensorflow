@@ -16,6 +16,7 @@ limitations under the License.
 #ifndef XLA_HLO_UTILS_HLO_ORIGINAL_VALUE_ANALYZER_UTILS_H_
 #define XLA_HLO_UTILS_HLO_ORIGINAL_VALUE_ANALYZER_UTILS_H_
 
+#include <compare>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -111,20 +112,8 @@ struct ScopeInstruction {
 
   static ScopeInstruction FromString(absl::string_view scope_str);
 
-  bool operator==(const ScopeInstruction& other) const {
-    return instruction_name == other.instruction_name &&
-           iteration_index == other.iteration_index;
-  }
-
-  bool operator<(const ScopeInstruction& other) const {
-    if (instruction_name < other.instruction_name) {
-      return true;
-    }
-    if (other.instruction_name < instruction_name) {
-      return false;
-    }
-    return iteration_index < other.iteration_index;
-  }
+  std::strong_ordering operator<=>(const ScopeInstruction& other) const =
+      default;
 
   template <typename H>
   friend H AbslHashValue(H h, const ScopeInstruction& scope_instr) {
@@ -144,10 +133,7 @@ struct TensorKey {
     return {std::string(instruction_name), shape_index};
   }
 
-  bool operator==(const TensorKey& other) const {
-    return instruction_name == other.instruction_name &&
-           shape_index == other.shape_index;
-  }
+  bool operator==(const TensorKey& other) const = default;
 
   bool operator<(const TensorKey& other) const {
     if (instruction_name < other.instruction_name) {
@@ -175,10 +161,7 @@ struct ScopedTensorKey {
   TensorKey tensor_key;
   std::vector<ScopeInstruction> scope_instructions;
 
-  bool operator==(const ScopedTensorKey& other) const {
-    return tensor_key == other.tensor_key &&
-           scope_instructions == other.scope_instructions;
-  }
+  bool operator==(const ScopedTensorKey& other) const = default;
 
   bool operator<(const ScopedTensorKey& other) const {
     if (tensor_key < other.tensor_key) {

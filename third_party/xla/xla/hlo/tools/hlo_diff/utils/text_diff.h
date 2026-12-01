@@ -34,9 +34,7 @@ struct TextDiffChunk {
   TextDiffType type;
   std::string text;
   // Equality operator for testing.
-  bool operator==(const TextDiffChunk& other) const {
-    return type == other.type && text == other.text;
-  }
+  bool operator==(const TextDiffChunk& other) const = default;
 };
 
 // Computes the line-based text differences between two strings.

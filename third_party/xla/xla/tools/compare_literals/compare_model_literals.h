@@ -16,6 +16,7 @@ limitations under the License.
 #ifndef XLA_TOOLS_COMPARE_LITERALS_COMPARE_MODEL_LITERALS_H_
 #define XLA_TOOLS_COMPARE_LITERALS_COMPARE_MODEL_LITERALS_H_
 
+#include <compare>
 #include <cstdint>
 #include <map>
 #include <optional>
@@ -34,15 +35,7 @@ struct LiteralKey {
   int64_t literal_id = 0;
   int64_t device_id = 0;
 
-  bool operator<(const LiteralKey& o) const {
-    if (literal_id != o.literal_id) {
-      return literal_id < o.literal_id;
-    }
-    return device_id < o.device_id;
-  }
-  bool operator==(const LiteralKey& o) const {
-    return literal_id == o.literal_id && device_id == o.device_id;
-  }
+  std::strong_ordering operator<=>(const LiteralKey& o) const = default;
 };
 
 // Level 1: Numerical comparison and error statistics between two literals.

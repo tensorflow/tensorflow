@@ -91,10 +91,7 @@ struct HloRematItemUse {
   HloRematItemUse(HloRematItem* user, int64_t op_num,
                   std::optional<int64_t> index)
       : user(user), operand_number(op_num), index(index) {}
-  bool operator==(const HloRematItemUse& other) const {
-    return user == other.user && operand_number == other.operand_number &&
-           index == other.index;
-  }
+  bool operator==(const HloRematItemUse& other) const = default;
 };
 
 using ItemList = absl::InlinedVector<HloRematItem*, 3>;

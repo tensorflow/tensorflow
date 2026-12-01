@@ -67,10 +67,7 @@ struct ReductionDimensions {
             dimensions[kColMinorKeptDimension]};
   }
 
-  bool operator==(const ReductionDimensions& other) const {
-    return is_row_reduction == other.is_row_reduction &&
-           dimensions == other.dimensions;
-  }
+  bool operator==(const ReductionDimensions& other) const = default;
 };
 
 std::ostream& operator<<(std::ostream& os,

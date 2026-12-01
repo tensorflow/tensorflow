@@ -54,9 +54,7 @@ struct HloHtmlTensorKey {
     return H::combine(std::move(h), k.name, k.shape_index);
   }
 
-  bool operator==(const HloHtmlTensorKey& other) const {
-    return name == other.name && shape_index == other.shape_index;
-  }
+  bool operator==(const HloHtmlTensorKey& other) const = default;
 };
 
 struct TensorAnnotation {
@@ -104,11 +102,7 @@ struct LocalGraphNode {
   int operand_index = -1;
   std::vector<int64_t> shape_index;
 
-  bool operator==(const LocalGraphNode& other) const {
-    return instruction_name == other.instruction_name &&
-           operand_index == other.operand_index &&
-           shape_index == other.shape_index;
-  }
+  bool operator==(const LocalGraphNode& other) const = default;
 
   template <typename H>
   friend H AbslHashValue(H h, const LocalGraphNode& n) {

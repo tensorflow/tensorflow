@@ -33,7 +33,7 @@ namespace xla::codegen::intrinsics {
 struct Scalar {
   PrimitiveType type;
 
-  bool operator==(const Scalar& other) const { return type == other.type; }
+  bool operator==(const Scalar& other) const = default;
 };
 
 // A vector argument or result.
@@ -41,9 +41,7 @@ struct Vec {
   PrimitiveType type;
   size_t width;
 
-  bool operator==(const Vec& other) const {
-    return type == other.type && width == other.width;
-  }
+  bool operator==(const Vec& other) const = default;
 };
 
 class Type : public std::variant<Scalar, Vec> {
