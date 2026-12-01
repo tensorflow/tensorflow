@@ -549,7 +549,7 @@ cc_library(
     deps = [
         "//xla/backends/cpu/codegen:target_machine_features",
         "//xla/codegen:device_spec",
-        "@llvm-project//llvm:Core",
+        "@llvm-project//llvm:Target",
         "@tsl//tsl/platform:logging",
     ],
 )
@@ -969,7 +969,6 @@ xla_cc_test(
         ":cpu_transfer_manager",
         ":test_header_helper",
         "//xla:util",
-        "//xla/backends/cpu/codegen:target_machine_features",
         "//xla/hlo/ir:hlo",
         "//xla/hlo/testlib:hlo_hardware_independent_test_base",
         "//xla/hlo/testlib:test",
@@ -979,6 +978,7 @@ xla_cc_test(
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings:string_view",
         "@com_google_googletest//:gtest",
+        "@llvm-project//llvm:Analysis",
         "@llvm-project//llvm:Core",
         "@llvm-project//llvm:MC",
         "@llvm-project//llvm:Target",

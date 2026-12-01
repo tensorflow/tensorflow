@@ -33,16 +33,15 @@ limitations under the License.
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Intrinsics.h"
+#include "llvm/IR/Type.h"
 #include "llvm/IR/Value.h"
 #include "llvm/IR/Verifier.h"
 #include "llvm/Support/Casting.h"
 #include "llvm/Support/TypeSize.h"
 #include "llvm/Transforms/Utils/Cloning.h"
-#include "xla/backends/cpu/codegen/vector_ir_builder.h"
 #include "xla/codegen/intrinsic/string_interner.h"
 #include "xla/codegen/intrinsic/vec_name_mangler.h"
 #include "xla/tsl/platform/logging.h"
-#include "xla/xla_data.pb.h"
 
 namespace xla::cpu {
 namespace {
@@ -172,28 +171,46 @@ void RewriteCalls(llvm::Module* module, absl::string_view fn_name,
 
 llvm::Value* GenerateVF32Exp(llvm::IRBuilderBase* b, llvm::Value* input,
                              int32_t vector_width) {
-  VectorIrBuilder vb(F32, vector_width, b, "exp_f32");
+  llvm::Type* vec_ty =
+      llvm::VectorType::get(b->getFloatTy(), vector_width, /*Scalable=*/false);
+  auto splat_f32 = [&](float v) -> llvm::Value* {
+    return llvm::ConstantFP::get(vec_ty, llvm::APFloat(v));
+  };
+  auto fadd = [&](llvm::Value* lhs, llvm::Value* rhs) {
+    return b->CreateFAdd(lhs, rhs, "exp_f32");
+  };
+  auto fmul = [&](llvm::Value* lhs, llvm::Value* rhs) {
+    return b->CreateFMul(lhs, rhs, "exp_f32");
+  };
+  auto mul_add = [&](llvm::Value* a, llvm::Value* m, llvm::Value* c) {
+    return fadd(c, fmul(a, m));
+  };
+  auto clamp = [&](llvm::Value* a, float low, float high) {
+    llvm::Value* low_val = splat_f32(low);
+    llvm::Value* high_val = splat_f32(high);
+    a = b->CreateSelect(b->CreateFCmpUGE(a, low_val), a, low_val);
+    return b->CreateSelect(b->CreateFCmpULE(a, high_val), a, high_val);
+  };
 
   // This implements the same polynomial approximation as implemented in Cephes.
-  const llvm::APFloat half = GetIeeeF32(0.5);
-  const llvm::APFloat one = GetIeeeF32(1);
+  llvm::Value* half = splat_f32(0.5f);
+  llvm::Value* one = splat_f32(1.0f);
 
   // The constant 1/log(2),
-  const llvm::APFloat cephes_LOG2EF = GetIeeeF32(1.44269504088896341);
+  llvm::Value* cephes_LOG2EF = splat_f32(1.44269504088896341f);
 
   // Cody-Waite split of ln(2) into a 16-bit high part (so that n * ln2_hi is
   // exact in float32 for |n| <= 128) and a low part ln2_lo = fl(ln(2) -
   // ln2_hi).
-  const llvm::APFloat ln2_hi = GetIeeeF32(0.693145751953125);  // 0x1.62e4p-1
-  const llvm::APFloat ln2_lo =
-      GetIeeeF32(1.4286067653301877e-6);  // 0x1.7f7d1cp-20
+  llvm::Value* ln2_hi = splat_f32(0.693145751953125f);      // 0x1.62e4p-1
+  llvm::Value* ln2_lo = splat_f32(1.4286067653301877e-6f);  // 0x1.7f7d1cp-20
 
-  const llvm::APFloat cephes_exp_p0 = GetIeeeF32(1.9875691500E-4);
-  const llvm::APFloat cephes_exp_p1 = GetIeeeF32(1.3981999507E-3);
-  const llvm::APFloat cephes_exp_p2 = GetIeeeF32(8.3334519073E-3);
-  const llvm::APFloat cephes_exp_p3 = GetIeeeF32(4.1665795894E-2);
-  const llvm::APFloat cephes_exp_p4 = GetIeeeF32(1.6666665459E-1);
-  const llvm::APFloat cephes_exp_p5 = GetIeeeF32(5.0000001201E-1);
+  llvm::Value* cephes_exp_p0 = splat_f32(1.9875691500E-4f);
+  llvm::Value* cephes_exp_p1 = splat_f32(1.3981999507E-3f);
+  llvm::Value* cephes_exp_p2 = splat_f32(8.3334519073E-3f);
+  llvm::Value* cephes_exp_p3 = splat_f32(4.1665795894E-2f);
+  llvm::Value* cephes_exp_p4 = splat_f32(1.6666665459E-1f);
+  llvm::Value* cephes_exp_p5 = splat_f32(5.0000001201E-1f);
 
   // To compute e^x, we reexpress it as
   //
@@ -218,12 +235,13 @@ llvm::Value* GenerateVF32Exp(llvm::IRBuilderBase* b, llvm::Value* input,
   //
   //   log(F32_MAX) = 88.723...
   //   log(2^-126) = -87.337...
-  input = vb.Clamp(input, GetIeeeF32(-87.8), GetIeeeF32(88.8));
+  input = clamp(input, -87.8f, 88.8f);
 
   llvm::Value* x = input;
 
   // Calculates n = floor(input / log(2) + 0.5) = round(input / log(2))
-  llvm::Value* n = vb.Floor(vb.MulAdd(input, cephes_LOG2EF, half));
+  llvm::Value* n = b->CreateUnaryIntrinsic(llvm::Intrinsic::floor,
+                                           mul_add(input, cephes_LOG2EF, half));
 
   // Clamp n to [-127, 128]. Let n' be the clamped value of n.
   //
@@ -250,20 +268,20 @@ llvm::Value* GenerateVF32Exp(llvm::IRBuilderBase* b, llvm::Value* input,
   // Since 2^-126 is the smallest normal floating point and we flush denormals,
   // we simply return 0. This happens branchlessly because the biased exponent
   // n' + 127 is 0 when n' = -127, producing 0.0f for 2^n'.
-  n = vb.Clamp(n, GetIeeeF32(-127), GetIeeeF32(128));
+  n = clamp(n, -127.0f, 128.0f);
 
   // Computes x = x - n' * log(2), the value for `a`
-  x = vb.Sub(x, vb.Mul(ln2_hi, n));
-  x = vb.Sub(x, vb.Mul(ln2_lo, n));
+  x = b->CreateFSub(x, fmul(ln2_hi, n));
+  x = b->CreateFSub(x, fmul(ln2_lo, n));
 
   // Polynomial to compute z = e^a, accurate for a in (-0.5, 0.5).
-  llvm::Value* z = vb.MulAdd(x, cephes_exp_p0, cephes_exp_p1);
-  z = vb.MulAdd(z, x, cephes_exp_p2);
-  z = vb.MulAdd(z, x, cephes_exp_p3);
-  z = vb.MulAdd(z, x, cephes_exp_p4);
-  z = vb.MulAdd(z, x, cephes_exp_p5);
-  z = vb.MulAdd(z, vb.Mul(x, x), x);
-  z = vb.Add(one, z);
+  llvm::Value* z = mul_add(x, cephes_exp_p0, cephes_exp_p1);
+  z = mul_add(z, x, cephes_exp_p2);
+  z = mul_add(z, x, cephes_exp_p3);
+  z = mul_add(z, x, cephes_exp_p4);
+  z = mul_add(z, x, cephes_exp_p5);
+  z = mul_add(z, fmul(x, x), x);
+  z = fadd(one, z);
 
   // Convert n' to an i32.  This is safe because we clamped it above.
   // FPToSI(NaN) yields poison in LLVM IR; freeze it so smin/sub do not
@@ -293,11 +311,11 @@ llvm::Value* GenerateVF32Exp(llvm::IRBuilderBase* b, llvm::Value* input,
   llvm::Value* rem_bits = b->CreateSub(biased_shl, pow2_bits);
   llvm::Value* z_scaled = b->CreateBitCast(
       b->CreateAdd(b->CreateBitCast(z, biased_shl->getType()), rem_bits),
-      vb.vector_type());
-  llvm::Value* pow2 = b->CreateBitCast(pow2_bits, vb.vector_type());
+      vec_ty);
+  llvm::Value* pow2 = b->CreateBitCast(pow2_bits, vec_ty);
 
   // Return z * 2^n' if -126 <= n' <= 128 and 0 if n' = -127.
-  return vb.Mul(z_scaled, pow2);
+  return fmul(z_scaled, pow2);
 }
 
 // Generates an IR for computing output value via upcasting to F32:

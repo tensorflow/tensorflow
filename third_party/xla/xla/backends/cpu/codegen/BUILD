@@ -444,8 +444,6 @@ cc_library(
     srcs = ["polynomial_approximations.cc"],
     hdrs = ["polynomial_approximations.h"],
     deps = [
-        ":vector_ir_builder",
-        "//xla:xla_data_proto_cc",
         "//xla/codegen/intrinsic:string_interner",
         "//xla/codegen/intrinsic:vec_name_mangler",
         "//xla/service/llvm_ir:llvm_util",
@@ -463,19 +461,13 @@ cc_library(
     srcs = ["target_machine_features.cc"],
     hdrs = ["target_machine_features.h"],
     deps = [
-        "//xla:shape_util",
-        "//xla:xla_data_proto_cc",
         "//xla/backends/cpu:alignment",
         "//xla/codegen:device_spec",
-        "@com_google_absl//absl/container:flat_hash_map",
-        "@com_google_absl//absl/log:check",
         "@com_google_absl//absl/strings",
-        "@llvm-project//llvm:Analysis",
         "@llvm-project//llvm:MC",
         "@llvm-project//llvm:Support",
         "@llvm-project//llvm:Target",
         "@llvm-project//llvm:TargetParser",
-        "@llvm-project//llvm:ir_headers",
     ],
 )
 
@@ -507,24 +499,6 @@ xla_cc_test(
         ":target_machine_test_base",
         "//xla/codegen:device_spec",
         "@com_google_googletest//:gtest_main",
-    ],
-)
-
-cc_library(
-    name = "vector_ir_builder",
-    srcs = ["vector_ir_builder.cc"],
-    hdrs = ["vector_ir_builder.h"],
-    deps = [
-        ":target_machine_features",
-        "//xla:shape_util",
-        "//xla:xla_data_proto_cc",
-        "//xla/service/llvm_ir:llvm_util",
-        "@com_google_absl//absl/algorithm:container",
-        "@com_google_absl//absl/log",
-        "@com_google_absl//absl/log:check",
-        "@com_google_absl//absl/types:span",
-        "@llvm-project//llvm:Core",
-        "@llvm-project//llvm:Support",
     ],
 )
 

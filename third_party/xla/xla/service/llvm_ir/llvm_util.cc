@@ -33,18 +33,13 @@ limitations under the License.
 #include "absl/types/span.h"
 #include "llvm/ADT/APFloat.h"
 #include "llvm/ADT/APInt.h"
-#include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/FloatingPointMode.h"
 #include "llvm/ADT/SmallString.h"
-#include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/Bitcode/BitcodeReader.h"
 #include "llvm/Bitcode/BitcodeWriter.h"
-#include "llvm/IR/Attributes.h"
-#include "llvm/IR/CallingConv.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DerivedTypes.h"
-#include "llvm/IR/GlobalValue.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/InstIterator.h"
 #include "llvm/IR/InstrTypes.h"
@@ -54,7 +49,6 @@ limitations under the License.
 #include "llvm/IR/MDBuilder.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/Type.h"
-#include "llvm/Support/Alignment.h"
 #include "llvm/Support/Casting.h"
 #include "llvm/Support/Error.h"
 #include "llvm/Support/MemoryBufferRef.h"
@@ -69,7 +63,6 @@ limitations under the License.
 #include "xla/service/dump.h"
 #include "xla/service/hlo_module_config.h"
 #include "xla/service/llvm_ir/llvm_type_conversion_util.h"
-#include "xla/tsl/platform/logging.h"
 #include "xla/util.h"
 #include "xla/xla_data.pb.h"
 #include "tsl/profiler/lib/scoped_annotation.h"
@@ -309,26 +302,6 @@ absl::StatusOr<std::unique_ptr<llvm::Module>> CloneModuleToContext(
                     llvm::toString(clone.takeError()));
   }
   return std::move(*clone);
-}
-
-llvm::AllocaInst* EmitAllocaAtFunctionEntry(llvm::Type* type,
-                                            absl::string_view name,
-                                            llvm::IRBuilderBase* b,
-                                            int alignment) {
-  llvm::IRBuilderBase::InsertPointGuard guard(*b);
-  llvm::Function* function = b->GetInsertBlock()->getParent();
-  b->SetInsertPoint(&function->getEntryBlock(),
-                    function->getEntryBlock().getFirstInsertionPt());
-  llvm::Module* module = b->GetInsertBlock()->getModule();
-  // Explicitly set local addrspace for SPIR backend.
-  llvm::Triple target(module->getTargetTriple());
-  int addrspace = target.isSPIR() || target.isAMDGPU() ? 5 : 0;
-  llvm::AllocaInst* alloca =
-      b->CreateAlloca(type, addrspace, nullptr, AsStringRef(name));
-  if (alignment != 0) {
-    alloca->setAlignment(llvm::Align(alignment));
-  }
-  return alloca;
 }
 
 void SetAlignmentMetadataForLoad(llvm::LoadInst* load, uint64_t alignment) {

@@ -23,13 +23,13 @@ limitations under the License.
 #include "absl/memory/memory.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
+#include "llvm/Analysis/TargetTransformInfo.h"
 #include "llvm/IR/DerivedTypes.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/LLVMContext.h"
 #include "llvm/MC/TargetRegistry.h"
 #include "llvm/Target/TargetMachine.h"
 #include "llvm/TargetParser/Triple.h"
-#include "xla/backends/cpu/codegen/target_machine_features.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
 #include "xla/hlo/testlib/test.h"
@@ -67,8 +67,11 @@ absl::StatusOr<unsigned int> GetTargetVectorRegisterByteSize(
           /*TT=*/target_triple, /*CPU=*/"", /*Features=*/"",
           llvm::TargetOptions{},
           /*RM=*/std::nullopt));
-  cpu::TargetMachineFeatures target_machine_features(target_machine.get());
-  return target_machine_features.vector_register_byte_size(*function);
+  llvm::TargetTransformInfo tti =
+      target_machine->getTargetTransformInfo(*function);
+  return tti.getRegisterBitWidth(
+             llvm::TargetTransformInfo::RGK_FixedWidthVector) /
+         8;
 }
 
 TEST_F(CodegenReduceOnArchWithNoVectorRegisters, Test) {

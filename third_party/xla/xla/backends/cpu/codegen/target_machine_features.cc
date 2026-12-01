@@ -19,18 +19,13 @@ limitations under the License.
 #include <cstdint>
 #include <string>
 
-#include "absl/log/check.h"
 #include "absl/strings/match.h"
-#include "llvm/Analysis/TargetTransformInfo.h"
-#include "llvm/IR/Function.h"
 #include "llvm/MC/MCSubtargetInfo.h"
 #include "llvm/Support/MathExtras.h"
 #include "llvm/Target/TargetMachine.h"
 #include "llvm/TargetParser/Triple.h"
 #include "xla/backends/cpu/alignment.h"
 #include "xla/codegen/device_spec.h"
-#include "xla/primitive_util.h"
-#include "xla/xla_data.pb.h"
 
 namespace xla::cpu {
 
@@ -85,46 +80,6 @@ TargetMachineFeatures::TargetMachineFeatures(
 
 const llvm::TargetMachine* TargetMachineFeatures::target_machine() const {
   return target_machine_;
-}
-
-int32_t TargetMachineFeatures::vectorization_factor_in_bytes() const {
-  // Ideally this should be a function of the cache line size (which we can
-  // get from llvm::TargetTransformInfo::getCacheLineSize) of the target
-  // machine.  Guess a value of 128 bytes for now.
-  return 128;
-}
-
-int32_t TargetMachineFeatures::vector_register_byte_size(
-    const llvm::Function& fn) const {
-  llvm::TargetTransformInfo* tti = GetTargetTransformInfoFor(fn);
-  return tti->getRegisterBitWidth(
-             llvm::TargetTransformInfo::RGK_FixedWidthVector) /
-         8;
-}
-
-int32_t TargetMachineFeatures::vector_register_num_elements(
-    const llvm::Function& fn, PrimitiveType type) const {
-  return vector_register_byte_size(fn) / (primitive_util::BitWidth(type) / 8);
-}
-
-int32_t TargetMachineFeatures::vector_register_count(
-    const llvm::Function& fn) const {
-  llvm::TargetTransformInfo* tti = GetTargetTransformInfoFor(fn);
-  return static_cast<int32_t>(
-      tti->getNumberOfRegisters(tti->getRegisterClassForType(/*Vector=*/true)));
-}
-
-llvm::TargetTransformInfo* TargetMachineFeatures::GetTargetTransformInfoFor(
-    const llvm::Function& fn) const {
-  auto it = target_transform_info_.find(&fn);
-  if (it == target_transform_info_.end()) {
-    auto emplace_result = target_transform_info_.emplace(
-        &fn, target_machine_->getTargetTransformInfo(fn));
-    CHECK(emplace_result.second);
-    it = emplace_result.first;
-  }
-
-  return &it->second;
 }
 
 int64_t TargetMachineFeatures::minimum_alignment_for_allocation(

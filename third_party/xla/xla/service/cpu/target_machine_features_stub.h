@@ -21,7 +21,7 @@ limitations under the License.
 #include <string>
 #include <utility>
 
-#include "llvm/IR/Function.h"
+#include "llvm/Target/TargetMachine.h"
 #include "xla/backends/cpu/codegen/target_machine_features.h"
 #include "xla/codegen/device_spec.h"
 #include "tsl/platform/logging.h"
@@ -36,23 +36,6 @@ class TargetMachineFeaturesStub : public TargetMachineFeatures {
       std::function<int64_t(int64_t)> min_alignment)
       : TargetMachineFeatures(/*target_machine=*/nullptr),
         min_alignment_(std::move(min_alignment)) {}
-
-  int vectorization_factor_in_bytes() const final {
-    LOG(FATAL) << "Unexpected call to " << __func__;
-  }
-
-  int vector_register_byte_size(const llvm::Function& function) const final {
-    LOG(FATAL) << "Unexpected call to " << __func__;
-  }
-
-  int vector_register_num_elements(const llvm::Function& function,
-                                   PrimitiveType type) const final {
-    LOG(FATAL) << "Unexpected call to " << __func__;
-  }
-
-  int vector_register_count(const llvm::Function& function) const final {
-    LOG(FATAL) << "Unexpected call to " << __func__;
-  }
 
   int64_t minimum_alignment_for_allocation(int64_t size_bytes) const final {
     return min_alignment_(size_bytes);
