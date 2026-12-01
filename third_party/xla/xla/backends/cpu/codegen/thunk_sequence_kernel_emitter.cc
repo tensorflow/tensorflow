@@ -621,8 +621,7 @@ ThunkSequenceKernelEmitter::EmitKernelDefinition() {
   std::unique_ptr<llvm::Module> module = KernelApiIrBuilder::CreateModule(
       absl::StrCat(kernel_name_, "_module"), *context, target_machine_);
 
-  KernelApiIrBuilder api(*context, options_,
-                         KernelApiIrBuilder::BufferValidation::kDisjoint);
+  KernelApiIrBuilder api(*context, options_);
   ABSL_ASSIGN_OR_RETURN(
       KernelApiIrBuilder::KernelPrototype prototype,
       api.EmitKernelPrototype(*module, kernel_name_, ToParameters(arguments_),

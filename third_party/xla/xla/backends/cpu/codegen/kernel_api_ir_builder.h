@@ -22,7 +22,6 @@ limitations under the License.
 #include <vector>
 
 #include "absl/container/flat_hash_set.h"
-#include "absl/container/inlined_vector.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
@@ -59,26 +58,6 @@ class KernelApiIrBuilder {
     static Options FromHloModuleConfig(const HloModuleConfig& config);
   };
 
-  enum class BufferValidation {
-    kNone,      // No validation is performed.
-    kDisjoint,  // Check that all buffers are disjoint (and any overlap between
-                // arguments and results is the same buffer)
-  };
-
-  // Number of the kernel invocation work groups.
-  struct NumWorkGroups {
-    llvm::Value* x;
-    llvm::Value* y;
-    llvm::Value* z;
-  };
-
-  // Work group id of the kernel invocation.
-  struct WorkGroupId {
-    llvm::Value* x;
-    llvm::Value* y;
-    llvm::Value* z;
-  };
-
   // Kernel parameter (argument or result buffer) passed to a kernel function.
   // We rely on buffer allocation slice information to infer buffer aliasing
   // scopes for LLVM codegen.
@@ -93,10 +72,6 @@ class KernelApiIrBuilder {
     llvm::Function* function;
     llvm::BasicBlock* return_block;
 
-    // LLVM values identifying kernel invocation workgroup parameters.
-    NumWorkGroups num_workgroups;
-    WorkGroupId workgroup_id;
-
     // LLVM pointer values corresponding to the kernel arguments and results
     // buffers. All tuples are flattened as we do not have any tuples at run
     // time and only read and write data from/to leaf arrays.
@@ -106,25 +81,13 @@ class KernelApiIrBuilder {
     // Set containing all invariant (read-only) buffers indices. A buffer is
     // read-only if it is not aliased with any result.
     absl::flat_hash_set<int64_t> invariant_arguments;
-
-    // The set of buffers used by this kernel, can be empty if buffer assignment
-    // was not provided.
-    absl::InlinedVector<KernelParameter, 4> argument_buffers;
-    absl::InlinedVector<KernelParameter, 4> result_buffers;
   };
 
-  KernelApiIrBuilder(
-      llvm::LLVMContext& context, Options options,
-      BufferValidation buffer_validation = BufferValidation::kDisjoint);
+  KernelApiIrBuilder(llvm::LLVMContext& context, Options options);
 
-  // Emits a kernel prototype for the given HLO instruction.
-  // buffer_assignment may be null, in which case we will not compute alias
-  // metadata.
-  absl::StatusOr<KernelPrototype> EmitKernelPrototype(
-      llvm::Module& module, const HloInstruction* instr,
-      const BufferAssignment* buffer_assignment,
-      absl::string_view generating_emitter_name, absl::string_view suffix = "");
-
+  // Emits a kernel prototype for the given arguments and results, validating
+  // that buffers are disjoint (except when a result is identical to an argument
+  // for an in-place kernel).
   absl::StatusOr<KernelPrototype> EmitKernelPrototype(
       llvm::Module& module, absl::string_view name,
       absl::Span<const KernelParameter> arguments,
@@ -144,16 +107,6 @@ class KernelApiIrBuilder {
       absl::string_view name, llvm::LLVMContext& context,
       const TargetMachineFeatures* target_machine_features);
 
-  static absl::StatusOr<std::vector<KernelParameter>>
-  GetKernelArgumentsParameters(const HloInstruction* instruction,
-                               const BufferAssignment* buffer_assignment);
-
-  static absl::StatusOr<std::vector<KernelParameter>>
-  GetKernelResultsParameters(const HloInstruction* instruction,
-                             const BufferAssignment* buffer_assignment);
-
-  void SetKernelFunctionAttributes(llvm::Function* function);
-
   // LLVM types of the XLA:CPU Kernel C API (see kernel_c_api.h).
   llvm::StructType* num_workgroups_type() const { return num_workgroups_ty_; }
   llvm::StructType* workgroup_id_type() const { return workgroup_id_ty_; }
@@ -164,12 +117,6 @@ class KernelApiIrBuilder {
   }
 
  private:
-  NumWorkGroups EmitKernelNumWorkGroups(llvm::IRBuilderBase& builder,
-                                        llvm::Value* call_frame);
-
-  WorkGroupId EmitKernelWorkGroupId(llvm::IRBuilderBase& builder,
-                                    llvm::Value* call_frame);
-
   llvm::Value* EmitKernelArgument(llvm::IRBuilderBase& builder,
                                   llvm::Value* call_frame, int64_t index,
                                   const Shape& shape);
@@ -177,12 +124,11 @@ class KernelApiIrBuilder {
   llvm::Function* EmitKernelFunction(llvm::Module& module,
                                      absl::string_view name);
 
- private:
+  void SetKernelFunctionAttributes(llvm::Function* function);
+
   llvm::LLVMContext& context_;
 
   Options options_;
-
-  BufferValidation buffer_validation_;
 
   llvm::StructType* num_workgroups_ty_;
   llvm::StructType* workgroup_id_ty_;
@@ -190,17 +136,6 @@ class KernelApiIrBuilder {
   llvm::StructType* call_frame_ty_;
   llvm::FunctionType* kernel_function_ty_;
 };
-
-inline bool operator==(const KernelApiIrBuilder::KernelParameter& lhs,
-                       const KernelApiIrBuilder::KernelParameter& rhs) {
-  return lhs.shape == rhs.shape && lhs.slice == rhs.slice;
-}
-
-template <typename Hash>
-Hash AbslHashValue(Hash hash,
-                   const KernelApiIrBuilder::KernelParameter& param) {
-  return Hash::combine(std::move(hash), param.shape, param.slice);
-}
 
 }  // namespace xla::cpu
 
