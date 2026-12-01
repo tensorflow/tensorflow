@@ -1864,12 +1864,16 @@ absl::Status GpuCompiler::OptimizeHloModule(
     return absl::OkStatus();
   }
 
-  ABSL_RETURN_IF_ERROR(RunLayoutNormalizationPasses(
-      hlo_module,
-      GetAlgebraicSimplifierOptions(
-          AlgebraicSimplifierMode::kLayoutNormalization,
-          hlo_module->config().debug_options(), gpu_version.IsCuda()),
-      gpu_version, compilation_stats));
+  if (!hlo_module->config()
+           .debug_options()
+           .xla_gpu_disable_layout_normalization()) {
+    ABSL_RETURN_IF_ERROR(RunLayoutNormalizationPasses(
+        hlo_module,
+        GetAlgebraicSimplifierOptions(
+            AlgebraicSimplifierMode::kLayoutNormalization,
+            hlo_module->config().debug_options(), gpu_version.IsCuda()),
+        gpu_version, compilation_stats));
+  }
 
   // Run target-specific HLO optimization passes after layout assignment.
   ABSL_RETURN_IF_ERROR(OptimizeHloPostLayoutAssignment(
@@ -2140,20 +2144,22 @@ absl::Status GpuCompiler::OptimizeHloPostLayoutAssignment(
     // Rewrite GEMMs with broadcasted inputs as strided GEMMs.
     pipeline.AddPass<GemmBroadcastFoldingRewriter>();
 
-    // GemmRewriter pins "__cublas$lt$matmul" output layouts to {n-1,...,1,0},
-    // which can leave a downstream reshape no longer bitcast-compatible.
-    // Decompose any such reshape so LayoutNormalization's ReshapeIsBitcast
-    // precondition holds.
-    pipeline.AddPass<ReshapeDecomposer>();
-    pipeline.AddPass<LayoutNormalization>();
-    // Remove any redundant operations (such as bitcasts) introduced by layout
-    // normalization.
-    pipeline.AddPass<HloPassFix<GpuAlgebraicSimplifier>>(simplifier_options,
-                                                         gpu_version);
-    // Layout normalization will create scatters that are not simplified and
-    // also have unsorted update_window_dims.
-    pipeline.AddPass<ScatterSimplifier>(
-        /*reorder_operand_dims_for_coalescing=*/true);
+    if (!debug_options.xla_gpu_disable_layout_normalization()) {
+      // GemmRewriter pins "__cublas$lt$matmul" output layouts to
+      // {n-1,...,1,0}, which can leave a downstream reshape no longer
+      // bitcast-compatible. Decompose any such reshape so LayoutNormalization's
+      // ReshapeIsBitcast precondition holds.
+      pipeline.AddPass<ReshapeDecomposer>();
+      pipeline.AddPass<LayoutNormalization>();
+      // Remove any redundant operations (such as bitcasts) introduced by
+      // layout normalization.
+      pipeline.AddPass<HloPassFix<GpuAlgebraicSimplifier>>(simplifier_options,
+                                                           gpu_version);
+      // Layout normalization will create scatters that are not simplified and
+      // also have unsorted update_window_dims.
+      pipeline.AddPass<ScatterSimplifier>(
+          /*reorder_operand_dims_for_coalescing=*/true);
+    }
     pipeline.AddPass<BroadcastCanonicalizer>();
     pipeline.AddPass<ReductionDegenerateDimRemover>();
     pipeline.AddPass<ReductionLayoutNormalizer>();
@@ -2238,17 +2244,19 @@ absl::Status GpuCompiler::OptimizeHloPostLayoutAssignment(
   // Rewrite GEMMs with broadcasted inputs as strided GEMMs.
   pipeline.AddPass<GemmBroadcastFoldingRewriter>();
 
-  // GemmRewriter pins "__cublas$lt$matmul" output layouts to {n-1,...,1,0},
-  // which can leave a downstream reshape no longer bitcast-compatible.
-  // Decompose any such reshape so LayoutNormalization's ReshapeIsBitcast
-  // precondition holds.
-  pipeline.AddPass<ReshapeDecomposer>();
-  pipeline.AddPass<LayoutNormalization>();
+  if (!debug_options.xla_gpu_disable_layout_normalization()) {
+    // GemmRewriter pins "__cublas$lt$matmul" output layouts to {n-1,...,1,0},
+    // which can leave a downstream reshape no longer bitcast-compatible.
+    // Decompose any such reshape so LayoutNormalization's ReshapeIsBitcast
+    // precondition holds.
+    pipeline.AddPass<ReshapeDecomposer>();
+    pipeline.AddPass<LayoutNormalization>();
 
-  // Layout normalization will create scatters that are not simplified and
-  // also have unsorted update_window_dims.
-  pipeline.AddPass<ScatterSimplifier>(
-      /*reorder_operand_dims_for_coalescing=*/true);
+    // Layout normalization will create scatters that are not simplified and
+    // also have unsorted update_window_dims.
+    pipeline.AddPass<ScatterSimplifier>(
+        /*reorder_operand_dims_for_coalescing=*/true);
+  }
 
   // Verify the host memory space before the host offloader pass
   auto verifier_metadata = std::make_unique<CpuGpuVerifierMetadata>(

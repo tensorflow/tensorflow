@@ -797,6 +797,10 @@ message DebugOptions {
   // If set to true XLA:GPU invokes `ptxas` with -O0 (default is -O3).
   optional bool xla_gpu_disable_gpuasm_optimizations = 103;
 
+  // Layout normalization is being removed from XLA:GPU. This flag is for
+  // development only: XLA may fail or produce suboptimal code when it is set.
+  optional bool xla_gpu_disable_layout_normalization = 592;
+
   // DotMerger pass threshold size to be used in MB.
   // This pass merges dots that are too small to achieve good occupancy with
   // other dots. Dots are considered for merging when the size of their
@@ -2118,7 +2122,7 @@ message DebugOptions {
   // (MI350). Default false.
   optional bool xla_gpu_enable_nontemporal_hints = 591;
 
-  // Next id: 592
+  // Next id: 593
 
   // Extra options to pass to the compilation backend (e.g. LLVM); specific
   // interpretation of these values is left to the backend.
