@@ -26,6 +26,8 @@ limitations under the License.
 #endif
 
 #include "cub/agent/agent_radix_sort_downsweep.cuh"
+#include "cub/agent/agent_radix_sort_histogram.cuh"
+#include "cub/agent/agent_radix_sort_onesweep.cuh"
 #include "cub/block/block_load.cuh"
 #include "cub/block/block_radix_sort.cuh"
 #include "cub/util_device.cuh"
@@ -60,11 +62,48 @@ struct XlaCubRadixSortPolicy {
       cub::RADIX_RANK_MEMOIZE, cub::BLOCK_SCAN_WARP_SCANS,
       kSpec.single_tile.radix_bits>;
 
+  using HistogramPolicy = cub::AgentRadixSortHistogramPolicy<
+      kSpec.histogram.block_threads, kSpec.histogram.items_per_thread,
+      kSpec.histogram_nominal_4b_num_parts, Key, kSpec.histogram.radix_bits>;
+
+  using OnesweepPolicy = cub::AgentRadixSortOnesweepPolicy<
+      kSpec.onesweep.nominal_threads, kSpec.onesweep.nominal_items,
+      DominantType, kSpec.onesweep_rank_num_parts,
+      cub::RADIX_RANK_MATCH_EARLY_COUNTS_ANY,
+      kSpec.onesweep_use_raking_memoize ? cub::BLOCK_SCAN_RAKING_MEMOIZE
+                                        : cub::BLOCK_SCAN_WARP_SCANS,
+      cub::RADIX_SORT_STORE_DIRECT, kSpec.onesweep.radix_bits>;
+
   static_assert(SingleTilePolicy::BLOCK_THREADS ==
                 kSpec.single_tile.block_threads);
   static_assert(SingleTilePolicy::ITEMS_PER_THREAD ==
                 kSpec.single_tile.items_per_thread);
   static_assert(SingleTilePolicy::RADIX_BITS == kSpec.single_tile.radix_bits);
+
+  static_assert(HistogramPolicy::BLOCK_THREADS ==
+                kSpec.histogram.block_threads);
+  static_assert(HistogramPolicy::ITEMS_PER_THREAD ==
+                kSpec.histogram.items_per_thread);
+  static_assert(HistogramPolicy::RADIX_BITS == kSpec.histogram.radix_bits);
+  // Pair shards reuse the keys-only shard's histogram kernel; lock the
+  // value-independence invariant at compile time.
+  static constexpr CubRadixSortPolicySpec kKeysOnlySpec =
+      GetCubRadixSortPolicySpec(kSmVersion, static_cast<int>(sizeof(Key)),
+                                /*value_byte_size=*/0,
+                                std::is_same_v<Key, float>);
+  static_assert(kSpec.histogram.block_threads ==
+                kKeysOnlySpec.histogram.block_threads);
+  static_assert(kSpec.histogram.items_per_thread ==
+                kKeysOnlySpec.histogram.items_per_thread);
+  static_assert(kSpec.histogram.radix_bits ==
+                kKeysOnlySpec.histogram.radix_bits);
+  static_assert(kSpec.histogram_nominal_4b_num_parts ==
+                kKeysOnlySpec.histogram_nominal_4b_num_parts);
+
+  static_assert(OnesweepPolicy::BLOCK_THREADS == kSpec.onesweep.block_threads);
+  static_assert(OnesweepPolicy::ITEMS_PER_THREAD ==
+                kSpec.onesweep.items_per_thread);
+  static_assert(OnesweepPolicy::RADIX_BITS == kSpec.onesweep.radix_bits);
 };
 
 // Major-SM policy chain (500..1000) so minor-SM CUBIN fallbacks (e.g., sm_100
@@ -224,17 +263,89 @@ __launch_bounds__(ChainedPolicy::ActivePolicy::SingleTilePolicy::BLOCK_THREADS)
       keys_in, keys_out, values_in, values_out, segment_size);
 }
 
+//===----------------------------------------------------------------------===//
+// 2. Onesweep Histogram (keys-only shards, reused by pair shards) & Scatter
+//===----------------------------------------------------------------------===//
+
+template <typename ChainedPolicy, SortDirection kDirection, typename Key>
+__launch_bounds__(ChainedPolicy::ActivePolicy::HistogramPolicy::BLOCK_THREADS)
+    __global__
+    void CubRadixSortHistogramKernel(CubGlobalOffset* __restrict__ d_bins_out,
+                                     const Key* __restrict__ d_keys_in,
+                                     CubGlobalOffset num_items,
+                                     int32_t begin_bit, int32_t end_bit) {
+  using HistogramPolicy = typename ChainedPolicy::ActivePolicy::HistogramPolicy;
+  using Agent = cub::detail::radix_sort::AgentRadixSortHistogram<
+      HistogramPolicy, kDirection == SortDirection::kDescending, Key,
+      CubGlobalOffset>;
+  __shared__ typename Agent::TempStorage temp_storage;
+  Agent agent(temp_storage, d_bins_out, d_keys_in, num_items, begin_bit,
+              end_bit);
+  agent.Process();
+}
+
+template <typename ChainedPolicy, SortDirection kDirection, typename Key>
+__launch_bounds__(ChainedPolicy::ActivePolicy::OnesweepPolicy::BLOCK_THREADS)
+    __global__ void CubRadixSortOnesweepKeysKernel(
+        int32_t* __restrict__ d_lookback, int32_t* __restrict__ d_ctrs,
+        CubGlobalOffset* __restrict__ d_bins_out,
+        const CubGlobalOffset* __restrict__ d_bins_in,
+        Key* __restrict__ d_keys_out, const Key* __restrict__ d_keys_in,
+        int64_t portion_item_offset, int32_t portion_num_items,
+        int32_t current_bit, int32_t num_bits) {
+  using OnesweepPolicy = typename ChainedPolicy::ActivePolicy::OnesweepPolicy;
+  using Agent = cub::detail::radix_sort::AgentRadixSortOnesweep<
+      OnesweepPolicy, kDirection == SortDirection::kDescending, Key,
+      cub::NullType, CubGlobalOffset, int32_t>;
+  __shared__ typename Agent::TempStorage temp_storage;
+  Agent agent(temp_storage, d_lookback, d_ctrs, d_bins_out, d_bins_in,
+              d_keys_out, d_keys_in + portion_item_offset,
+              /*d_values_out=*/nullptr, /*d_values_in=*/nullptr,
+              portion_num_items, current_bit, num_bits);
+  agent.Process();
+}
+
+template <typename ChainedPolicy, SortDirection kDirection, typename Key,
+          typename Value>
+__launch_bounds__(ChainedPolicy::ActivePolicy::OnesweepPolicy::BLOCK_THREADS)
+    __global__ void CubRadixSortOnesweepPairsKernel(
+        int32_t* __restrict__ d_lookback, int32_t* __restrict__ d_ctrs,
+        CubGlobalOffset* __restrict__ d_bins_out,
+        const CubGlobalOffset* __restrict__ d_bins_in,
+        Key* __restrict__ d_keys_out, const Key* __restrict__ d_keys_in,
+        Value* __restrict__ d_values_out, const Value* __restrict__ d_values_in,
+        int64_t portion_item_offset, int32_t portion_num_items,
+        int32_t current_bit, int32_t num_bits) {
+  using OnesweepPolicy = typename ChainedPolicy::ActivePolicy::OnesweepPolicy;
+  using Agent = cub::detail::radix_sort::AgentRadixSortOnesweep<
+      OnesweepPolicy, kDirection == SortDirection::kDescending, Key, Value,
+      CubGlobalOffset, int32_t>;
+  __shared__ typename Agent::TempStorage temp_storage;
+  Agent agent(temp_storage, d_lookback, d_ctrs, d_bins_out, d_bins_in,
+              d_keys_out, d_keys_in + portion_item_offset, d_values_out,
+              d_values_in + portion_item_offset, portion_num_items, current_bit,
+              num_bits);
+  agent.Process();
+}
+
 template <typename Return, typename... Args>
 KernelHostRef MakeKernelHostRef(Return (*fn)(Args...)) {
   return {reinterpret_cast<const void*>(fn), sizeof...(Args)};
 }
 
 template <SortDirection kDirection, typename Key>
-CubSortTypeKernelRefs MakeKeysRefs() {
+CubSortKeysKernelRefs MakeKeysRefs() {
   using Policy = typename XlaChainedPolicy<Key, cub::NullType>::MaxPolicy;
   return {
-      /*single_tile=*/MakeKernelHostRef(
-          &CubRadixSortSingleTileKeysKernel<Policy, kDirection, Key>),
+      /*sort=*/{
+          /*single_tile=*/MakeKernelHostRef(
+              &CubRadixSortSingleTileKeysKernel<Policy, kDirection, Key>),
+          /*onesweep=*/
+          MakeKernelHostRef(
+              &CubRadixSortOnesweepKeysKernel<Policy, kDirection, Key>),
+      },
+      /*histogram=*/
+      MakeKernelHostRef(&CubRadixSortHistogramKernel<Policy, kDirection, Key>),
   };
 }
 
@@ -244,6 +355,9 @@ CubSortTypeKernelRefs MakePairsRefs() {
   return {
       /*single_tile=*/MakeKernelHostRef(
           &CubRadixSortSingleTilePairsKernel<Policy, kDirection, Key, Value>),
+      /*onesweep=*/
+      MakeKernelHostRef(
+          &CubRadixSortOnesweepPairsKernel<Policy, kDirection, Key, Value>),
   };
 }
 
@@ -316,7 +430,7 @@ struct CudaValueType<64> {
 }  // namespace
 
 template <PrimitiveType kKeyType>
-CubSortTypeKernelRefs GetCubSortKeysRefs(SortDirection direction) {
+CubSortKeysKernelRefs GetCubSortKeysRefs(SortDirection direction) {
   using Key = typename CudaKeyType<kKeyType>::type;
   return direction == SortDirection::kDescending
              ? MakeKeysRefs<SortDirection::kDescending, Key>()
@@ -334,44 +448,44 @@ CubSortTypeKernelRefs GetCubSortPairsRefs(SortDirection direction) {
 
 // Floating point keys.
 #ifdef CUB_TYPE_BF16
-template CubSortTypeKernelRefs GetCubSortKeysRefs<BF16>(SortDirection);
+template CubSortKeysKernelRefs GetCubSortKeysRefs<BF16>(SortDirection);
 #endif
 #ifdef CUB_TYPE_F16
-template CubSortTypeKernelRefs GetCubSortKeysRefs<F16>(SortDirection);
+template CubSortKeysKernelRefs GetCubSortKeysRefs<F16>(SortDirection);
 #endif
 #ifdef CUB_TYPE_F32
-template CubSortTypeKernelRefs GetCubSortKeysRefs<F32>(SortDirection);
+template CubSortKeysKernelRefs GetCubSortKeysRefs<F32>(SortDirection);
 #endif
 #ifdef CUB_TYPE_F64
-template CubSortTypeKernelRefs GetCubSortKeysRefs<F64>(SortDirection);
+template CubSortKeysKernelRefs GetCubSortKeysRefs<F64>(SortDirection);
 #endif
 
 // Signed integer keys.
 #ifdef CUB_TYPE_S8
-template CubSortTypeKernelRefs GetCubSortKeysRefs<S8>(SortDirection);
+template CubSortKeysKernelRefs GetCubSortKeysRefs<S8>(SortDirection);
 #endif
 #ifdef CUB_TYPE_S16
-template CubSortTypeKernelRefs GetCubSortKeysRefs<S16>(SortDirection);
+template CubSortKeysKernelRefs GetCubSortKeysRefs<S16>(SortDirection);
 #endif
 #ifdef CUB_TYPE_S32
-template CubSortTypeKernelRefs GetCubSortKeysRefs<S32>(SortDirection);
+template CubSortKeysKernelRefs GetCubSortKeysRefs<S32>(SortDirection);
 #endif
 #ifdef CUB_TYPE_S64
-template CubSortTypeKernelRefs GetCubSortKeysRefs<S64>(SortDirection);
+template CubSortKeysKernelRefs GetCubSortKeysRefs<S64>(SortDirection);
 #endif
 
 // Unsigned integer keys.
 #ifdef CUB_TYPE_U8
-template CubSortTypeKernelRefs GetCubSortKeysRefs<U8>(SortDirection);
+template CubSortKeysKernelRefs GetCubSortKeysRefs<U8>(SortDirection);
 #endif
 #ifdef CUB_TYPE_U16
-template CubSortTypeKernelRefs GetCubSortKeysRefs<U16>(SortDirection);
+template CubSortKeysKernelRefs GetCubSortKeysRefs<U16>(SortDirection);
 #endif
 #ifdef CUB_TYPE_U32
-template CubSortTypeKernelRefs GetCubSortKeysRefs<U32>(SortDirection);
+template CubSortKeysKernelRefs GetCubSortKeysRefs<U32>(SortDirection);
 #endif
 #ifdef CUB_TYPE_U64
-template CubSortTypeKernelRefs GetCubSortKeysRefs<U64>(SortDirection);
+template CubSortKeysKernelRefs GetCubSortKeysRefs<U64>(SortDirection);
 #endif
 
 // Pairs with 8-bit key.

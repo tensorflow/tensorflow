@@ -19,6 +19,7 @@ limitations under the License.
 #include <optional>
 #include <string>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 #include "absl/status/status.h"
@@ -39,7 +40,7 @@ limitations under the License.
 namespace xla::gpu {
 namespace {
 
-absl::StatusOr<internal::CubSortTypeKernelRefs> GetKeysHostRefs(
+absl::StatusOr<internal::CubSortKeysKernelRefs> GetKeysHostRefs(
     PrimitiveType key_type, internal::SortDirection direction) {
   switch (key_type) {
     case BF16:
@@ -116,7 +117,9 @@ absl::StatusOr<internal::CubSortTypeKernelRefs> GetTypeKernelRefs(
     PrimitiveType key_type, std::optional<PrimitiveType> value_type,
     internal::SortDirection direction) {
   if (!value_type.has_value()) {
-    return GetKeysHostRefs(key_type, direction);
+    ABSL_ASSIGN_OR_RETURN(internal::CubSortKeysKernelRefs key_refs,
+                     GetKeysHostRefs(key_type, direction));
+    return key_refs.sort;
   }
   if (!primitive_util::IsArrayType(*value_type)) {
     return absl::InvalidArgumentError(
@@ -150,6 +153,36 @@ absl::StatusOr<stream_executor::KernelLoaderSpec> LoadCubinSpec(
                                                         compute_capability));
   return stream_executor::KernelLoaderSpec::CreateCudaCubinInMemorySpec(
       fatbin_kernel.cubin, std::string(fatbin_kernel.name), ref.arity);
+}
+
+absl::StatusOr<std::optional<stream_executor::cuda::CudaKernelFuncAttributes>>
+LoadFuncAttributes(
+    internal::KernelHostRef ref,
+    const stream_executor::CudaComputeCapability& compute_capability) {
+  absl::StatusOr<stream_executor::cuda::CudaKernelFuncAttributes> attrs =
+      stream_executor::cuda::FindCudaRuntimeKernelFuncAttributes(
+          ref.host_fun, compute_capability);
+  if (!absl::IsNotFound(attrs.status())) {
+    ABSL_RETURN_IF_ERROR(attrs.status());
+    return *attrs;
+  }
+  // Fall back to the minor-0 accelerated CUBIN of the same major architecture
+  // (e.g. sm_100a for sm_103a / sm_107) for occupancy attributes.
+  const stream_executor::CudaComputeCapability base_accel(
+      compute_capability.major, 0,
+      stream_executor::CudaComputeCapability::FeatureExtension::
+          kAcceleratedFeatures);
+  if (compute_capability != base_accel) {
+    attrs = stream_executor::cuda::FindCudaRuntimeKernelFuncAttributes(
+        ref.host_fun, base_accel);
+    if (!absl::IsNotFound(attrs.status())) {
+      ABSL_RETURN_IF_ERROR(attrs.status());
+      return *attrs;
+    }
+  }
+  // No matching CUBIN ELF in fatbinary; return nullopt so callers use their
+  // conservative occupancy fallback.
+  return std::nullopt;
 }
 
 }  // namespace
@@ -230,6 +263,49 @@ GetCubSortSingleTileKernelSpec(
   ABSL_ASSIGN_OR_RETURN(internal::CubSortTypeKernelRefs refs,
                    GetTypeKernelRefs(key_type, value_type, direction));
   return LoadCubinSpec(refs.single_tile, compute_capability);
+}
+
+absl::StatusOr<CubSortOnesweepKernelSpecs> GetCubSortOnesweepKernelSpecs(
+    PrimitiveType key_type, std::optional<PrimitiveType> value_type,
+    bool descending,
+    const stream_executor::CudaComputeCapability& compute_capability) {
+  const internal::SortDirection direction =
+      descending ? internal::SortDirection::kDescending
+                 : internal::SortDirection::kAscending;
+  internal::KernelHostRef onesweep_ref;
+  internal::KernelHostRef histo_ref;
+  if (value_type.has_value()) {
+    ABSL_ASSIGN_OR_RETURN(internal::CubSortTypeKernelRefs pair_refs,
+                     GetTypeKernelRefs(key_type, value_type, direction));
+    ABSL_ASSIGN_OR_RETURN(internal::CubSortKeysKernelRefs key_refs,
+                     GetKeysHostRefs(key_type, direction));
+    onesweep_ref = pair_refs.onesweep;
+    histo_ref = key_refs.histogram;
+  } else {
+    ABSL_ASSIGN_OR_RETURN(internal::CubSortKeysKernelRefs key_refs,
+                     GetKeysHostRefs(key_type, direction));
+    onesweep_ref = key_refs.sort.onesweep;
+    histo_ref = key_refs.histogram;
+  }
+
+  ABSL_ASSIGN_OR_RETURN(stream_executor::KernelLoaderSpec histogram,
+                   LoadCubinSpec(histo_ref, compute_capability));
+  ABSL_ASSIGN_OR_RETURN(
+      std::optional<stream_executor::cuda::CudaKernelFuncAttributes>
+          histo_attrs,
+      LoadFuncAttributes(histo_ref, compute_capability));
+  ABSL_ASSIGN_OR_RETURN(
+      stream_executor::KernelLoaderSpec exclusive_sum,
+      LoadCubinSpec(internal::GetCubSortExclusiveSumRef(), compute_capability));
+  ABSL_ASSIGN_OR_RETURN(stream_executor::KernelLoaderSpec onesweep,
+                   LoadCubinSpec(onesweep_ref, compute_capability));
+
+  return CubSortOnesweepKernelSpecs{
+      /*histogram=*/std::move(histogram),
+      /*histogram_attrs=*/histo_attrs,
+      /*exclusive_sum=*/std::move(exclusive_sum),
+      /*onesweep=*/std::move(onesweep),
+  };
 }
 
 }  // namespace xla::gpu
