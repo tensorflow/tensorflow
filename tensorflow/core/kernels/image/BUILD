@@ -448,6 +448,7 @@ tf_cc_tests(
         ":image",
         ":mirror_pad_op",
         ":sampling_kernels",
+        "@eigen_archive//:eigen3",
     ] + IMAGE_TEST_DEPS,
 )
 
