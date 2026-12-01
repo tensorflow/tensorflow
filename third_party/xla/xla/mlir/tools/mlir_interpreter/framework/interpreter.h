@@ -25,6 +25,8 @@ limitations under the License.
 #include <utility>
 
 #include "absl/status/statusor.h"
+#include "llvm/ADT/ArrayRef.h"
+#include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/Support/raw_ostream.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -40,6 +42,16 @@ namespace mlir {
 namespace interpreter {
 
 class InterpreterScope;
+class InterpreterState;
+
+// The generic signature for interpreter functions. Typically the type-checked
+// form in registration.h should be used instead.
+using InterpreterFunction = std::function<SmallVector<InterpreterValue>(
+    MutableArrayRef<InterpreterValue>, mlir::Operation*, InterpreterState&)>;
+
+// Per-instance op lookup callback. When set on InterpreterOptions, replaces
+// global op registry lookup.
+using OpLookupFn = std::function<InterpreterFunction(llvm::StringRef)>;
 
 class InterpreterListener {
  public:
@@ -71,6 +83,10 @@ struct InterpreterOptions {
         llvm::errs() << "Interpreter failure: " << failure << "\n";
       };
   InterpreterStats* stats = nullptr;
+  // If non-null, replaces global op registry lookup completely; returning
+  // nullptr treats the op as unsupported with no fallback to the global
+  // registry.
+  OpLookupFn op_lookup = nullptr;
 };
 
 class InterpreterState {

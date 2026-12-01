@@ -47,8 +47,7 @@ namespace detail {
 
 // The generic signature for interpreter functions. Typically the type-checked
 // form should be used instead.
-using InterpreterFunction = std::function<SmallVector<InterpreterValue>(
-    MutableArrayRef<InterpreterValue>, mlir::Operation*, InterpreterState&)>;
+using ::mlir::interpreter::InterpreterFunction;
 
 // Returns the given registered function, or nullptr if not found.
 InterpreterFunction GetFunction(llvm::StringRef name);

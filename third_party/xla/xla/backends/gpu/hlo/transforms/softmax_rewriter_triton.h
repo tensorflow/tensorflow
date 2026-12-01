@@ -104,7 +104,7 @@ class SoftmaxRewriterTriton : public HloModulePass {
   // increase the amount of memory read/written by the fusion, and that are
   // compatible with any chosen tiling.
   //
-  // We also assume that the reduction is done on the last axis of the producer
+  // We also assume that the reduction is done on a single axis of the producer
   // array.
   DiamondMatchingDecision MatchesTritonCompatibleClosedReductionDiamond(
       HloInstruction* instr) const;

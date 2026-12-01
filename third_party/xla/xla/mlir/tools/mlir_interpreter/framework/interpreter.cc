@@ -23,6 +23,8 @@ limitations under the License.
 
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/str_cat.h"
+#include "absl/strings/string_view.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringRef.h"
@@ -42,12 +44,15 @@ namespace interpreter {
 
 SmallVector<InterpreterValue> Interpret(InterpreterState& state,
                                         Operation& op) {
-  auto fn = detail::GetFunction(op.getName().getStringRef());
+  llvm::StringRef op_name = op.getName().getStringRef();
+  auto fn = state.GetOptions().op_lookup ? state.GetOptions().op_lookup(op_name)
+                                         : detail::GetFunction(op_name);
   if (!fn) {
-    llvm::errs() << "Unsupported op: " << op.getName().getStringRef() << "\n";
+    llvm::errs() << "Unsupported op: " << op_name << "\n";
     op.print(llvm::errs());
     llvm::errs() << "\n";
-    state.AddFailure("unsupported op");
+    state.AddFailure(absl::StrCat(
+        "unsupported op: ", absl::string_view(op_name.data(), op_name.size())));
     return {};
   }
   SmallVector<InterpreterValue> operands;
@@ -112,7 +117,7 @@ SmallVector<InterpreterValue> Interpret(InterpreterState& state, Region& region,
 
 InterpreterState::InterpreterState(const mlir::SymbolTable& symbols,
                                    InterpreterOptions options)
-    : symbols_(symbols), options_(options) {
+    : symbols_(symbols), options_(std::move(options)) {
   if (!options_.listener) {
     static auto& no_op_listener = *new InterpreterListener();
     this->options_.listener = &no_op_listener;

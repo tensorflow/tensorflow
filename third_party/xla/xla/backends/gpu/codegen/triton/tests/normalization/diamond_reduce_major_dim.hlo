@@ -1,0 +1,29 @@
+// RUN: triton_test_correctness %s
+
+max_computation {
+  x = f32[] parameter(0)
+  y = f32[] parameter(1)
+  ROOT _ = f32[] maximum(x, y)
+}
+
+fusion {
+  parameter_0 = f32[8,12,64] parameter(0)
+  c = f32[] constant(-inf)
+  reduce_0 = f32[8,64] reduce(parameter_0, c), dimensions={1}, to_apply=max_computation
+  broadcast_0 = f32[8,12,64] broadcast(reduce_0), dimensions={0,2}
+  ROOT _ = f32[8,12,64] subtract(parameter_0, broadcast_0)
+}
+
+ENTRY main {
+  parameter_0 = f32[8,12,64] parameter(0)
+  ROOT _ = f32[8,12,64] fusion(parameter_0), kind=kCustom,
+    calls=fusion,
+    backend_config={
+      "fusion_backend_config":{
+      "kind":"__triton",
+      "block_level_fusion_config":{
+        "output_tiles":[{"sizes":["1","8","16"]}],
+        "num_warps":"1",
+        "num_ctas":"1",
+        "num_stages":"1"}}}
+}
