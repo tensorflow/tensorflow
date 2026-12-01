@@ -16,6 +16,7 @@ limitations under the License.
 #ifndef XLA_STATUS_MACROS_H_
 #define XLA_STATUS_MACROS_H_
 
+#include <concepts>
 #include <cstddef>
 #include <memory>
 #include <ostream>  // NOLINT
@@ -45,15 +46,10 @@ namespace internal {
 // Detects if type `T` supports streaming to `std::ostream`s with `operator<<`.
 // TODO: b/415071252 - Remove this once a new version of absl is available in
 // OpenXLA.
-template <typename T, typename = void>
-struct HasOstreamOperator : std::false_type {};
-
 template <typename T>
-struct HasOstreamOperator<
-    T, std::enable_if_t<std::is_same<
-           std::ostream&, decltype(std::declval<std::ostream&>()
-                                   << std::declval<const T&>())>::value>>
-    : std::true_type {};
+concept HasOstreamOperator = requires(std::ostream& os, const T& value) {
+  { os << value } -> std::same_as<std::ostream&>;
+};
 
 // This is an empty class not intended to be used. It exists so that
 // `HasAbslStringify` can reference a universal class rather than needing to be
@@ -77,15 +73,10 @@ class UnimplementedSink {
 // `AbslStringify` customization point (for example, `int`).
 // TODO: b/415071252 - Remove this once a new version of absl is available in
 // OpenXLA.
-template <typename T, typename = void>
-struct HasAbslStringify : std::false_type {};
-
 template <typename T>
-struct HasAbslStringify<
-    T,
-    std::enable_if_t<std::is_void<decltype(AbslStringify(
-        std::declval<UnimplementedSink&>(), std::declval<const T&>()))>::value>>
-    : std::true_type {};
+concept HasAbslStringify = requires(UnimplementedSink& sink, const T& value) {
+  { AbslStringify(sink, value) } -> std::same_as<void>;
+};
 
 // Formats a value for a failing `TF_RET_CHECK` statement. Excepting a few
 // special-case overloads below, behavior attempts to mimic ABSL logging.
@@ -93,10 +84,10 @@ struct HasAbslStringify<
 // is checked.
 template <typename T>
 inline void PrintToStream(const T& v, std::ostream* os) {
-  if constexpr (HasOstreamOperator<T>::value) {
+  if constexpr (HasOstreamOperator<T>) {
     (*os) << v;
   } else {
-    static_assert(HasAbslStringify<T>::value,
+    static_assert(HasAbslStringify<T>,
                   "Type must support the stream operator or absl::Stringify");
     absl::Format(os, "%v", v);
   }

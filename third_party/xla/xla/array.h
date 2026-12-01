@@ -18,6 +18,7 @@ limitations under the License.
 
 #include <algorithm>
 #include <array>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -46,14 +47,10 @@ namespace xla {
 
 namespace array_impl {
 
+// True if `T` is a floating-point type and `T2` is `float`.
 template <typename T, typename T2>
-using overload_for_float = std::enable_if_t<
-    is_specialized_floating_point_v<T> && std::is_same<T2, float>::value, bool>;
-
-// A type trait that is valid when all elements in a parameter pack are of
-// integral type. Not using an alias template to work around MSVC 14.00 bug.
-template <typename... Ts>
-struct pack_is_integral : std::conjunction<std::is_integral<Ts>...> {};
+concept OverloadForFloat =
+    is_specialized_floating_point_v<T> && std::same_as<T2, float>;
 
 // Compares three same-sized vectors elementwise. For each item in `values`,
 // returns false if any of values[i] is outside the half-open range [starts[i],
@@ -134,7 +131,8 @@ class Array {
 
   // Creates a 1D array of a floating-point type (half, bfloat16, float,
   // or double) from an initializer list of float values.
-  template <typename T2, array_impl::overload_for_float<T, T2> = true>
+  template <typename T2>
+    requires array_impl::OverloadForFloat<T, T2>
   Array(std::initializer_list<T2> values)
       : Array(ToInt64Array(values), no_default_init_t{}) {
     int64_t idx = 0;
@@ -147,7 +145,8 @@ class Array {
 
   // Creates a 2D array of a floating-point type (float8, half, bfloat16, float,
   // or double) from an initializer list of float values.
-  template <typename T2, array_impl::overload_for_float<T, T2> = true>
+  template <typename T2>
+    requires array_impl::OverloadForFloat<T, T2>
   Array(std::initializer_list<std::initializer_list<T2>> values)
       : Array(ToInt64Array(values), no_default_init_t{}) {
     int64_t idx = 0;
@@ -178,7 +177,8 @@ class Array {
 
   // Creates a 3D array of a floating-point type (half, bfloat16, float,
   // or double) from an initializer list of float values.
-  template <typename T2, array_impl::overload_for_float<T, T2> = true>
+  template <typename T2>
+    requires array_impl::OverloadForFloat<T, T2>
   Array(std::initializer_list<std::initializer_list<std::initializer_list<T2>>>
             values)
       : Array(ToInt64Array(values), no_default_init_t{}) {
@@ -214,7 +214,8 @@ class Array {
 
   // Creates a 4D array of a floating-point type (half, bfloat16, float,
   // or double) from an initializer list of float values.
-  template <typename T2, array_impl::overload_for_float<T, T2> = true>
+  template <typename T2>
+    requires array_impl::OverloadForFloat<T, T2>
   Array(std::initializer_list<
         std::initializer_list<std::initializer_list<std::initializer_list<T2>>>>
             values)
@@ -394,9 +395,8 @@ class Array {
   // eagerly; a parameter pack can take zero or more elements, so we must
   // restrict this to only parameter packs that are all of integral type.
   template <typename... Dims>
-  typename std::enable_if<array_impl::pack_is_integral<Dims...>::value,
-                          const T&>::type
-  operator()(Dims... dims) const {
+    requires(std::integral<Dims> && ...)
+  const T& operator()(Dims... dims) const {
     DCHECK_EQ(sizeof...(dims), num_dimensions());
     // Check each index is within the bounds of the array.
     int64_t i = 0;
@@ -411,9 +411,8 @@ class Array {
   // Returns the value at the cell specified by the indexes. The number of
   // arguments have to match with the number of dimensions for the array.
   template <typename... Dims>
-  typename std::enable_if<array_impl::pack_is_integral<Dims...>::value,
-                          T&>::type
-  operator()(Dims... dims) {
+    requires(std::integral<Dims> && ...)
+  T& operator()(Dims... dims) {
     return const_cast<T&>(const_cast<const Array*>(this)->operator()(
         std::forward<Dims>(dims)...));
   }
@@ -568,8 +567,8 @@ class Array {
   void TransposeDimensions(std::initializer_list<int> permutation) {
     return TransposeDimensionsImpl<int>(permutation);
   }
-  template <typename IntT,
-            std::enable_if_t<std::is_integral_v<IntT>>* = nullptr>
+  template <typename IntT>
+    requires std::integral<IntT>
   void TransposeDimensionsImpl(absl::Span<const IntT> permutation) {
     CHECK_EQ(sizes_.size, permutation.size());
     if (IsIdentityPermutation(permutation)) {
@@ -762,8 +761,8 @@ class Array {
     return false;
   }
 
-  template <typename IntT,
-            std::enable_if_t<std::is_integral_v<IntT>>* = nullptr>
+  template <typename IntT>
+    requires std::integral<IntT>
   void TransposeDimensionsImpl2D(absl::Span<const IntT> permutation,
                                  Array<T>& permuted) {
     DCHECK_EQ(permutation[0], 1);
@@ -783,8 +782,8 @@ class Array {
     }
   }
 
-  template <typename IntT,
-            std::enable_if_t<std::is_integral_v<IntT>>* = nullptr>
+  template <typename IntT>
+    requires std::integral<IntT>
   void TransposeDimensionsImpl3DOrMore(absl::Span<const IntT> permutation,
                                        Array<T>& permuted) {
     const size_t num_array_elements = num_elements();

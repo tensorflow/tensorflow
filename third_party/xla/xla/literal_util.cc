@@ -144,18 +144,11 @@ struct OneProvider {
 };
 
 template <typename T>
-struct IsReal {
-  static constexpr bool value = std::numeric_limits<T>::is_specialized;
-};
-
-template <typename T>
-struct IsValidScalarType {
-  static constexpr bool value = IsReal<T>::value || is_complex_v<T>;
-};
+concept IsReal = std::numeric_limits<T>::is_specialized;
 
 template <typename NativeT>
 NativeT GetMaxImpl() {
-  if constexpr (IsReal<NativeT>::value) {
+  if constexpr (IsReal<NativeT>) {
     if constexpr (std::numeric_limits<NativeT>::has_infinity) {
       return std::numeric_limits<NativeT>::infinity();
     }
@@ -166,7 +159,7 @@ NativeT GetMaxImpl() {
 
 template <typename NativeT>
 NativeT GetMaxFiniteImpl() {
-  if constexpr (IsReal<NativeT>::value) {
+  if constexpr (IsReal<NativeT>) {
     return std::numeric_limits<NativeT>::max();
   }
   LOG(FATAL) << "No finite max value for given type.";
@@ -174,7 +167,7 @@ NativeT GetMaxFiniteImpl() {
 
 template <typename NativeT>
 NativeT GetMinImpl() {
-  if constexpr (IsReal<NativeT>::value) {
+  if constexpr (IsReal<NativeT>) {
     if constexpr (std::numeric_limits<NativeT>::has_infinity) {
       return -std::numeric_limits<NativeT>::infinity();
     }
@@ -201,15 +194,15 @@ struct MinProvider {
 };
 
 template <typename NativeT>
-std::enable_if_t<IsReal<NativeT>::value, NativeT> GetMaxElementImpl(
-    const LiteralBase& literal) {
+  requires IsReal<NativeT>
+NativeT GetMaxElementImpl(const LiteralBase& literal) {
   auto view = literal.data<NativeT>();
   return *absl::c_max_element(view);
 }
 
 template <typename NativeT>
-std::enable_if_t<!IsReal<NativeT>::value, NativeT> GetMaxElementImpl(
-    const LiteralBase& literal) {
+  requires(!IsReal<NativeT>)
+NativeT GetMaxElementImpl(const LiteralBase& literal) {
   LOG(FATAL) << "Unsupported type.";
 }
 

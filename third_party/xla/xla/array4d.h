@@ -82,7 +82,8 @@ class Array4D : public Array<T> {
 
   // Creates an array of a floating-point type (half, bfloat16, float,
   // or double) from the given nested initializer list of float values.
-  template <typename T2, array_impl::overload_for_float<T, T2> = true>
+  template <typename T2>
+    requires array_impl::OverloadForFloat<T, T2>
   Array4D(std::initializer_list<std::initializer_list<
               std::initializer_list<std::initializer_list<T2>>>>
               values)

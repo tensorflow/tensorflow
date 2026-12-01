@@ -95,8 +95,8 @@ inline constexpr bool is_intN_v = is_intN<T>::value;
 // Extend ml_dtypes to allow absl::String functions.
 namespace ml_dtypes {
 
-template <typename Sink, typename T,
-          std::enable_if_t<xla::is_intN_v<T>, int> = 0>
+template <typename Sink, typename T>
+  requires xla::is_intN_v<T>
 void AbslStringify(Sink& sink, const T& i) {
   static_assert(xla::is_specialized_integral_v<T>);
   if constexpr (std::numeric_limits<T>::is_signed) {
@@ -114,13 +114,14 @@ namespace se = ::stream_executor;  // NOLINT(misc-unused-alias-decls)
 
 // std::make_signed_t is “behavior undefined” for custom types, so provide a
 // general util to make signed/unsigned for both primitive and custom types.
-template <typename T, typename = void>
+template <typename T>
 struct make_specialized_unsigned {
   using type = std::make_unsigned_t<T>;
 };
 
 template <typename T>
-struct make_specialized_unsigned<T, typename std::enable_if_t<is_intN_v<T>>> {
+  requires is_intN_v<T>
+struct make_specialized_unsigned<T> {
   static_assert(std::is_integral_v<typename T::underlying_type>);
   using type =
       ::ml_dtypes::intN<T::bits,
@@ -135,7 +136,7 @@ struct make_specialized_unsigned<absl::int128> {
 template <typename T>
 using make_specialized_unsigned_t = typename make_specialized_unsigned<T>::type;
 
-template <typename T, typename = void>
+template <typename T>
 struct make_specialized_signed {
   using type = std::make_signed_t<T>;
 };
@@ -146,7 +147,8 @@ struct make_specialized_signed<absl::uint128> {
 };
 
 template <typename T>
-struct make_specialized_signed<T, typename std::enable_if_t<is_intN_v<T>>> {
+  requires is_intN_v<T>
+struct make_specialized_signed<T> {
   static_assert(std::is_integral_v<typename T::underlying_type>);
   using type =
       ::ml_dtypes::intN<T::bits,

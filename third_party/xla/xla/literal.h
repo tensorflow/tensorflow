@@ -19,6 +19,7 @@ limitations under the License.
 #include <algorithm>
 #include <climits>
 #include <complex>
+#include <concepts>
 #include <cstdint>
 #include <cstring>
 #include <initializer_list>
@@ -253,8 +254,8 @@ class LiteralBase {
   //
   // Precondition: must be an array.
   template <typename T>
-  typename std::enable_if<std::numeric_limits<T>::is_specialized, bool>::type
-  IsEqualAt(absl::Span<const int64_t> multi_index, T value) const {
+    requires std::numeric_limits<T>::is_specialized
+  bool IsEqualAt(absl::Span<const int64_t> multi_index, T value) const {
     if (auto as_s64 = GetIntegralAsS64(multi_index)) {
       return *as_s64 == value;
     }
@@ -1419,56 +1420,22 @@ class MutableLiteralBase : public LiteralBase {
   template <typename NativeT>
   void PopulateR4FromArray4D(const Array4D<NativeT>& values);
 
-  // Collection of type aliases for static type checking Literal::Populate(.*)
-  // functions defined below. We rely on templates to be able to inline
-  // generator and populator functions into the call sites.
-
-  template <typename NativeT, typename Generator>
-  using IsGenerator = std::enable_if_t<std::is_convertible_v<
-      NativeT, std::invoke_result_t<Generator, absl::Span<const int64_t>>>>;
-
-  template <typename NativeT, typename Generator>
-  using IsParallelGenerator = std::enable_if_t<std::is_convertible_v<
-      NativeT,
-      std::invoke_result_t<Generator, absl::Span<const int64_t>, int>>>;
-
-  template <typename Populator>
-  using IsPopulator = std::enable_if_t<
-      std::is_invocable_v<Populator, void*, absl::Span<const int64_t>>>;
-
-  template <typename Populator>
-  using IsParallelPopulator = std::enable_if_t<
-      std::is_invocable_v<Populator, void*, absl::Span<const int64_t>, int>>;
-
-  template <typename NativeT, typename Generator>
-  using IsLinearGenerator = std::enable_if_t<
-      std::is_convertible_v<NativeT, std::invoke_result_t<Generator, int64_t>>>;
-
-  template <typename NativeT, typename Generator>
-  using IsLinearParallelGenerator = std::enable_if_t<std::is_convertible_v<
-      NativeT, std::invoke_result_t<Generator, int64_t, int>>>;
-
-  template <typename Populator>
-  using IsLinearPopulator =
-      std::enable_if_t<std::is_invocable_v<Populator, void*, int64_t>>;
-
-  template <typename Populator>
-  using IsLinearParallelPopulator =
-      std::enable_if_t<std::is_invocable_v<Populator, void*, int64_t, int>>;
-
   // Populates literal values by calling the generator function for every cell
   // in this literal object.
   //
   // This literal must have a dense layout.
-  template <typename NativeT, typename Generator,
-            IsGenerator<NativeT, Generator>* = nullptr>
+  template <typename NativeT, typename Generator>
+    requires std::is_convertible_v<
+        NativeT, std::invoke_result_t<Generator, absl::Span<const int64_t>>>
   absl::Status Populate(Generator&& generator);
 
   // A parallel version of Populate(). This can be used if the generator is
   // thread-safe and the values for the shape's different elements are
   // independent.
-  template <typename NativeT, typename Generator,
-            IsParallelGenerator<NativeT, Generator>* = nullptr>
+  template <typename NativeT, typename Generator>
+    requires std::is_convertible_v<
+        NativeT,
+        std::invoke_result_t<Generator, absl::Span<const int64_t>, int>>
   absl::Status PopulateParallel(Generator&& generator);
 
   // Similar to Populate() but takes a populator function that allows caller
@@ -1478,31 +1445,37 @@ class MutableLiteralBase : public LiteralBase {
   // that we can avoid templatizing the method for better code size.
   //
   // This literal must have a dense layout.
-  template <typename Populator, IsPopulator<Populator>* = nullptr>
+  template <typename Populator>
+    requires std::invocable<Populator, void*, absl::Span<const int64_t>>
   absl::Status PopulateInplace(Populator&& populator);
 
   // A parallel version of PopulateInplace(). This can be used if the generator
   // is thread-safe and the values for the shape's different elements are
   // independent.
-  template <typename Populator, IsParallelPopulator<Populator>* = nullptr>
+  template <typename Populator>
+    requires std::invocable<Populator, void*, absl::Span<const int64_t>, int>
   absl::Status PopulateInplaceParallel(Populator&& populator);
 
   // Overload of Populate() that takes a linear index generator.
-  template <typename NativeT, typename Generator,
-            IsLinearGenerator<NativeT, Generator>* = nullptr>
+  template <typename NativeT, typename Generator>
+    requires std::is_convertible_v<NativeT,
+                                   std::invoke_result_t<Generator, int64_t>>
   absl::Status PopulateLinear(Generator&& generator);
 
   // Overload of PopulateParallel() that takes a linear index generator.
-  template <typename NativeT, typename Generator,
-            IsLinearParallelGenerator<NativeT, Generator>* = nullptr>
+  template <typename NativeT, typename Generator>
+    requires std::is_convertible_v<
+        NativeT, std::invoke_result_t<Generator, int64_t, int>>
   absl::Status PopulateLinearParallel(Generator&& generator);
 
   // Overload of PopulateInplace() that takes a linear index generator.
-  template <typename Populator, IsLinearPopulator<Populator>* = nullptr>
+  template <typename Populator>
+    requires std::invocable<Populator, void*, int64_t>
   absl::Status PopulateLinearInplace(Populator&& populator);
 
   // Overload of PopulateInplaceParallel() that takes a linear index generator.
-  template <typename Populator, IsLinearParallelPopulator<Populator>* = nullptr>
+  template <typename Populator>
+    requires std::invocable<Populator, void*, int64_t, int>
   absl::Status PopulateLinearInplaceParallel(Populator&& populator);
 
   // Fills this literal with the given value.
@@ -2203,8 +2176,9 @@ absl::Status MutableLiteralBase::PopulateInternal(Generator&& generator,
       parallel, primitive_util::NativeToPrimitiveType<NativeT>());
 }
 
-template <typename NativeT, typename Generator,
-          MutableLiteralBase::IsGenerator<NativeT, Generator>*>
+template <typename NativeT, typename Generator>
+  requires std::is_convertible_v<
+      NativeT, std::invoke_result_t<Generator, absl::Span<const int64_t>>>
 absl::Status MutableLiteralBase::Populate(Generator&& generator) {
   return PopulateInternal<NativeT>(
       [&](absl::Span<const int64_t> indexes, int /*thread_id*/) {
@@ -2212,8 +2186,9 @@ absl::Status MutableLiteralBase::Populate(Generator&& generator) {
       },
       /*parallel=*/false);
 }
-template <typename NativeT, typename Generator,
-          MutableLiteralBase::IsParallelGenerator<NativeT, Generator>*>
+template <typename NativeT, typename Generator>
+  requires std::is_convertible_v<
+      NativeT, std::invoke_result_t<Generator, absl::Span<const int64_t>, int>>
 absl::Status MutableLiteralBase::PopulateParallel(Generator&& generator) {
   return PopulateInternal<NativeT>(std::forward<Generator>(generator),
                                    /*parallel=*/true);
@@ -2229,8 +2204,9 @@ absl::Status MutableLiteralBase::PopulateLinearInternal(Generator&& generator,
       parallel, primitive_util::NativeToPrimitiveType<NativeT>());
 }
 
-template <typename NativeT, typename Generator,
-          MutableLiteralBase::IsLinearGenerator<NativeT, Generator>*>
+template <typename NativeT, typename Generator>
+  requires std::is_convertible_v<NativeT,
+                                 std::invoke_result_t<Generator, int64_t>>
 absl::Status MutableLiteralBase::PopulateLinear(Generator&& generator) {
   return PopulateLinearInternal<NativeT>(
       [&](int64_t linear_index, int /*thread_id*/) {
@@ -2238,14 +2214,16 @@ absl::Status MutableLiteralBase::PopulateLinear(Generator&& generator) {
       },
       /*parallel=*/false);
 }
-template <typename NativeT, typename Generator,
-          MutableLiteralBase::IsLinearParallelGenerator<NativeT, Generator>*>
+template <typename NativeT, typename Generator>
+  requires std::is_convertible_v<NativeT,
+                                 std::invoke_result_t<Generator, int64_t, int>>
 absl::Status MutableLiteralBase::PopulateLinearParallel(Generator&& generator) {
   return PopulateLinearInternal<NativeT>(std::forward<Generator>(generator),
                                          /*parallel=*/true);
 }
 
-template <typename Populator, MutableLiteralBase::IsPopulator<Populator>*>
+template <typename Populator>
+  requires std::invocable<Populator, void*, absl::Span<const int64_t>>
 absl::Status MutableLiteralBase::PopulateInplace(Populator&& populator) {
   return PopulateInplaceInternal(
       [&](void* dest, absl::Span<const int64_t> indexes, int /*thread_id*/) {
@@ -2254,15 +2232,16 @@ absl::Status MutableLiteralBase::PopulateInplace(Populator&& populator) {
       /*parallel=*/false);
 }
 
-template <typename Populator,
-          MutableLiteralBase::IsParallelPopulator<Populator>*>
+template <typename Populator>
+  requires std::invocable<Populator, void*, absl::Span<const int64_t>, int>
 absl::Status MutableLiteralBase::PopulateInplaceParallel(
     Populator&& populator) {
   return PopulateInplaceInternal(std::forward<Populator>(populator),
                                  /*parallel=*/true);
 }
 
-template <typename Populator, MutableLiteralBase::IsLinearPopulator<Populator>*>
+template <typename Populator>
+  requires std::invocable<Populator, void*, int64_t>
 absl::Status MutableLiteralBase::PopulateLinearInplace(Populator&& populator) {
   return PopulateLinearInplaceInternal(
       [&](void* dest, int64_t linear_index, int /*thread_id*/) {
@@ -2271,8 +2250,8 @@ absl::Status MutableLiteralBase::PopulateLinearInplace(Populator&& populator) {
       /*parallel=*/false);
 }
 
-template <typename Populator,
-          MutableLiteralBase::IsLinearParallelPopulator<Populator>*>
+template <typename Populator>
+  requires std::invocable<Populator, void*, int64_t, int>
 absl::Status MutableLiteralBase::PopulateLinearInplaceParallel(
     Populator&& populator) {
   return PopulateLinearInplaceInternal(std::forward<Populator>(populator),
