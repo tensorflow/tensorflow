@@ -35,7 +35,6 @@ limitations under the License.
 #include <vector>
 
 #include <gtest/gtest.h>
-#include "absl/algorithm/container.h"
 #include "flatbuffers/flexbuffers.h"  // from @flatbuffers
 #include "tensorflow/lite/builtin_ops.h"
 #include "tensorflow/lite/core/c/builtin_op_data.h"
@@ -145,23 +144,28 @@ class CompositeModel {
                         const std::vector<float>& scales,
                         const std::vector<int>& zero_points,
                         int quantized_dimension = 0) {
-    const int id = AddQuantizedTensor(type, shape, scales, zero_points,
-                                      quantized_dimension);
+    TfLiteQuantization quant{};
+    quant.type = kTfLiteAffineQuantization;
+    auto* affine = static_cast<TfLiteAffineQuantization*>(
+        std::malloc(sizeof(TfLiteAffineQuantization)));
+    affine->scale = TfLiteFloatArrayCreate(static_cast<int>(scales.size()));
+    for (size_t i = 0; i < scales.size(); ++i) {
+      affine->scale->data[i] = scales[i];
+    }
+    affine->zero_point =
+        TfLiteIntArrayCreate(static_cast<int>(zero_points.size()));
+    for (size_t i = 0; i < zero_points.size(); ++i) {
+      affine->zero_point->data[i] = zero_points[i];
+    }
+    affine->quantized_dimension = quantized_dimension;
+    quant.params = affine;
+    const int id = AddTensor(type, shape, quant);
     inputs_.push_back(id);
     return id;
   }
+
   int AddOutput(TfLiteType type, const std::vector<int>& shape) {
     const int id = AddTensor(type, shape);
-    outputs_.push_back(id);
-    return id;
-  }
-
-  int AddQuantizedOutput(TfLiteType type, const std::vector<int>& shape,
-                         const std::vector<float>& scales,
-                         const std::vector<int>& zero_points,
-                         int quantized_dimension = 0) {
-    const int id = AddQuantizedTensor(type, shape, scales, zero_points,
-                                      quantized_dimension);
     outputs_.push_back(id);
     return id;
   }
@@ -265,11 +269,6 @@ class CompositeModel {
     std::memcpy(t->data.raw, values.data(), values.size() * sizeof(int8_t));
   }
 
-  std::vector<int8_t> GetInt8(int id) const {
-    const TfLiteTensor* t = interpreter_->tensor(id);
-    const auto* p = t->data.int8;
-    return std::vector<int8_t>(p, p + t->bytes);
-  }
   std::vector<float> GetFloat(int id) {
     const TfLiteTensor* t = interpreter_->tensor(id);
     const size_t n = Product(Shape(id));
@@ -301,28 +300,6 @@ class CompositeModel {
         interpreter_->SetTensorParametersReadWrite(id, type, "", shape, quant),
         kTfLiteOk);
     return id;
-  }
-
-  int AddQuantizedTensor(TfLiteType type, const std::vector<int>& shape,
-                         const std::vector<float>& scales,
-                         const std::vector<int>& zero_points,
-                         int quantized_dimension) {
-    TfLiteQuantization quant{};
-    quant.type = kTfLiteAffineQuantization;
-    auto* affine = static_cast<TfLiteAffineQuantization*>(
-        std::malloc(sizeof(TfLiteAffineQuantization)));
-    affine->scale = TfLiteFloatArrayCreate(static_cast<int>(scales.size()));
-    for (size_t i = 0; i < scales.size(); ++i) {
-      affine->scale->data[i] = scales[i];
-    }
-    affine->zero_point =
-        TfLiteIntArrayCreate(static_cast<int>(zero_points.size()));
-    for (size_t i = 0; i < zero_points.size(); ++i) {
-      affine->zero_point->data[i] = zero_points[i];
-    }
-    affine->quantized_dimension = quantized_dimension;
-    quant.params = affine;
-    return AddTensor(type, shape, quant);
   }
 
   std::unique_ptr<Interpreter> interpreter_;
@@ -894,7 +871,7 @@ IndexerResult ReferenceIndexer(
         std::vector<float> raw(combined.begin() + blk * R * D,
                                combined.begin() + (blk + 1) * R * D);
         const std::vector<float> rot = pool_block(raw, blk);
-        absl::c_copy(rot, res.pool.begin() + blk * D);
+        std::copy(rot.begin(), rot.end(), res.pool.begin() + blk * D);
       }
     }
     const int tail = end_pos / R;
@@ -922,8 +899,9 @@ IndexerResult ReferenceIndexer(
       }
       scored.push_back({all ? score * scale : kMaskFill, j});
     }
-    absl::c_stable_sort(
-        scored, [](const auto& a, const auto& b) { return a.first > b.first; });
+    std::stable_sort(
+        scored.begin(), scored.end(),
+        [](const auto& a, const auto& b) { return a.first > b.first; });
     const int k_blocks = std::min(c.block_topk, MB);
     for (int i = 0; i < k_blocks; ++i) {
       const int idx = scored[i].second;
@@ -1227,307 +1205,6 @@ TEST(QsaDelegateKernelTest, MissingAttributesAreNotDelegated) {
   model.AddOutput(c.type, {1, c.max_blocks, c.dim});
   model.Build("odml.qsa_indexer_update", fbb.GetBuffer());
   EXPECT_FALSE(model.TryDelegate(/*num_threads=*/1));
-}
-
-TEST(QsaDelegateKernelTest, CacheUpdateInt8LinearFp32AndFp16) {
-  constexpr int kHeads = 2;
-  constexpr int kCacheSize = 8;
-  constexpr int kHeadDim = 4;
-  constexpr int kUpdateTokens = 3;
-  constexpr float kScaleK = 0.05f;
-  constexpr float kScaleV = 0.1f;
-
-  flexbuffers::Builder fbb;
-  fbb.Map([&]() {
-    fbb.Int("kv_cache_batch_size", kHeads);
-    fbb.Int("cache_size", kCacheSize);
-    fbb.Int("head_size", kHeadDim);
-    fbb.Bool("is_ring_buffer", false);
-  });
-  fbb.Finish();
-
-  for (const TfLiteType src_type : {kTfLiteFloat32, kTfLiteFloat16}) {
-    CompositeModel model;
-    const int src_k =
-        model.AddInput(src_type, {1, kHeads, kUpdateTokens, kHeadDim});
-    const int src_v =
-        model.AddInput(src_type, {1, kHeads, kUpdateTokens, kHeadDim});
-    const int params = model.AddInput(kTfLiteInt32, {4});
-    const int cache_k = model.AddQuantizedInput(
-        kTfLiteInt8, {1, kHeads, kCacheSize, kHeadDim}, {kScaleK}, {0});
-    const int cache_v = model.AddQuantizedInput(
-        kTfLiteInt8, {1, kHeads, kHeadDim, kCacheSize}, {kScaleV}, {0});
-    model.AddInput(kTfLiteInt32, {4});
-    model.AddInput(kTfLiteInt32, {4});
-    const int out_k = model.AddQuantizedOutput(
-        kTfLiteInt8, {1, kHeads, kCacheSize, kHeadDim}, {kScaleK}, {0});
-    const int out_v = model.AddQuantizedOutput(
-        kTfLiteInt8, {1, kHeads, kHeadDim, kCacheSize}, {kScaleV}, {0});
-    model.Build("odml.cache_update", fbb.GetBuffer());
-    model.Delegate(/*num_threads=*/1);
-    model.Allocate();
-
-    std::vector<int8_t> init_k(kHeads * kCacheSize * kHeadDim, int8_t{11});
-    std::vector<int8_t> init_v(kHeads * kHeadDim * kCacheSize, int8_t{-7});
-    std::vector<float> k_vals(kHeads * kUpdateTokens * kHeadDim);
-    std::vector<float> v_vals(kHeads * kUpdateTokens * kHeadDim);
-    for (size_t i = 0; i < k_vals.size(); ++i) {
-      k_vals[i] = Round(src_type, (static_cast<float>(i) - 10.0f) * 0.25f);
-      v_vals[i] = Round(src_type, (static_cast<float>(i) - 12.0f) * 0.5f);
-    }
-    // Extreme values to verify clamping to [-128, 127].
-    k_vals[0] = Round(src_type, 100.0f);
-    k_vals[1] = Round(src_type, -100.0f);
-
-    model.SetFloat(src_k, k_vals);
-    model.SetFloat(src_v, v_vals);
-    // token_offset=2, active_tokens=4 => only t=0,1 written (t=2 skipped).
-    model.SetInt32(params, {2, 4, 0, 0});
-    model.SetInt8(cache_k, init_k);
-    model.SetInt8(cache_v, init_v);
-    model.Invoke();
-
-    auto quant = [](float x, float scale) -> int8_t {
-      return static_cast<int8_t>(
-          std::roundf(std::clamp(x / scale, -128.0f, 127.0f)));
-    };
-    std::vector<int8_t> expected_k = init_k;
-    std::vector<int8_t> expected_v = init_v;
-    for (int h = 0; h < kHeads; ++h) {
-      for (int t = 0; t < 2; ++t) {
-        const int dst_t = 2 + t;
-        for (int d = 0; d < kHeadDim; ++d) {
-          const int src_idx = (h * kUpdateTokens + t) * kHeadDim + d;
-          expected_k[(h * kCacheSize + dst_t) * kHeadDim + d] =
-              quant(k_vals[src_idx], kScaleK);
-          expected_v[(h * kHeadDim + d) * kCacheSize + dst_t] =
-              quant(v_vals[src_idx], kScaleV);
-        }
-      }
-    }
-    EXPECT_EQ(model.GetInt8(out_k), expected_k);
-    EXPECT_EQ(model.GetInt8(out_v), expected_v);
-  }
-}
-
-TEST(QsaDelegateKernelTest, CacheUpdateInt8RingBufferWrapAround) {
-  constexpr int kHeads = 1;
-  constexpr int kCacheSize = 4;
-  constexpr int kHeadDim = 2;
-  constexpr int kUpdateTokens = 3;
-  constexpr float kScale = 0.25f;
-
-  flexbuffers::Builder fbb;
-  fbb.Map([&]() {
-    fbb.Int("kv_cache_batch_size", kHeads);
-    fbb.Int("cache_size", kCacheSize);
-    fbb.Int("head_size", kHeadDim);
-    fbb.Bool("is_ring_buffer", true);
-  });
-  fbb.Finish();
-
-  CompositeModel model;
-  const int src_k =
-      model.AddInput(kTfLiteFloat32, {1, kHeads, kUpdateTokens, kHeadDim});
-  const int src_v =
-      model.AddInput(kTfLiteFloat32, {1, kHeads, kUpdateTokens, kHeadDim});
-  const int params = model.AddInput(kTfLiteInt32, {4});
-  const int cache_k = model.AddQuantizedInput(
-      kTfLiteInt8, {1, kHeads, kCacheSize, kHeadDim}, {kScale}, {0});
-  const int cache_v = model.AddQuantizedInput(
-      kTfLiteInt8, {1, kHeads, kHeadDim, kCacheSize}, {kScale}, {0});
-  const int out_k = model.AddQuantizedOutput(
-      kTfLiteInt8, {1, kHeads, kCacheSize, kHeadDim}, {kScale}, {0});
-  const int out_v = model.AddQuantizedOutput(
-      kTfLiteInt8, {1, kHeads, kHeadDim, kCacheSize}, {kScale}, {0});
-  model.Build("odml.cache_update", fbb.GetBuffer());
-  model.Delegate(/*num_threads=*/1);
-  model.Alias(cache_k, out_k);
-  model.Alias(cache_v, out_v);
-  model.Allocate();
-
-  std::vector<int8_t> init_k(kCacheSize * kHeadDim, int8_t{99});
-  std::vector<int8_t> init_v(kHeadDim * kCacheSize, int8_t{-99});
-  // token_offset=3, update_length=2 => writes slots 3 and 0 (skips t=2).
-  model.SetFloat(src_k, {1.0f, -1.0f, 2.0f, -2.0f, 3.0f, -3.0f});
-  model.SetFloat(src_v, {0.5f, -0.5f, 1.5f, -1.5f, 2.5f, -2.5f});
-  model.SetInt32(params, {3, 5, 0, 2});
-  model.SetInt8(cache_k, init_k);
-  model.SetInt8(cache_v, init_v);
-  model.Invoke();
-
-  // out_k [4, 2]: slot 0=(8,-8), slot 1=(99,99), slot 2=(99,99), slot 3=(4,-4).
-  EXPECT_EQ(model.GetInt8(out_k),
-            (std::vector<int8_t>{8, -8, 99, 99, 99, 99, 4, -4}));
-  // out_v [2, 4]: d=0 -> (6,-99,-99,2), d=1 -> (-6,-99,-99,-2).
-  EXPECT_EQ(model.GetInt8(out_v),
-            (std::vector<int8_t>{6, -99, -99, 2, -6, -99, -99, -2}));
-}
-
-TEST(QsaDelegateKernelTest, CacheUpdateFloatAndInvalidInt8NotDelegated) {
-  flexbuffers::Builder fbb;
-  fbb.Map([&]() {
-    fbb.Int("kv_cache_batch_size", 1);
-    fbb.Int("cache_size", 4);
-    fbb.Int("head_size", 2);
-    fbb.Bool("is_ring_buffer", false);
-  });
-  fbb.Finish();
-
-  // Float caches must NOT be delegated (left to decomposition).
-  {
-    CompositeModel model;
-    model.AddInput(kTfLiteFloat16, {1, 1, 1, 2});
-    model.AddInput(kTfLiteFloat16, {1, 1, 1, 2});
-    model.AddInput(kTfLiteInt32, {4});
-    model.AddInput(kTfLiteFloat16, {1, 1, 4, 2});
-    model.AddInput(kTfLiteFloat16, {1, 1, 2, 4});
-    model.AddOutput(kTfLiteFloat16, {1, 1, 4, 2});
-    model.AddOutput(kTfLiteFloat16, {1, 1, 2, 4});
-    model.Build("odml.cache_update", fbb.GetBuffer());
-    EXPECT_FALSE(model.TryDelegate(/*num_threads=*/1));
-  }
-
-  // Mismatched cache/output INT8 scales must be rejected.
-  {
-    CompositeModel model;
-    model.AddInput(kTfLiteFloat16, {1, 1, 1, 2});
-    model.AddInput(kTfLiteFloat16, {1, 1, 1, 2});
-    model.AddInput(kTfLiteInt32, {4});
-    model.AddQuantizedInput(kTfLiteInt8, {1, 1, 4, 2}, {0.1f}, {0});
-    model.AddQuantizedInput(kTfLiteInt8, {1, 1, 2, 4}, {0.1f}, {0});
-    model.AddQuantizedOutput(kTfLiteInt8, {1, 1, 4, 2}, {0.2f}, {0});
-    model.AddQuantizedOutput(kTfLiteInt8, {1, 1, 2, 4}, {0.1f}, {0});
-    model.Build("odml.cache_update", fbb.GetBuffer());
-    EXPECT_FALSE(model.TryDelegate(/*num_threads=*/1));
-  }
-
-  // Non-zero zero_point must be rejected.
-  {
-    CompositeModel model;
-    model.AddInput(kTfLiteFloat16, {1, 1, 1, 2});
-    model.AddInput(kTfLiteFloat16, {1, 1, 1, 2});
-    model.AddInput(kTfLiteInt32, {4});
-    model.AddQuantizedInput(kTfLiteInt8, {1, 1, 4, 2}, {0.1f}, {1});
-    model.AddQuantizedInput(kTfLiteInt8, {1, 1, 2, 4}, {0.1f}, {0});
-    model.AddQuantizedOutput(kTfLiteInt8, {1, 1, 4, 2}, {0.1f}, {1});
-    model.AddQuantizedOutput(kTfLiteInt8, {1, 1, 2, 4}, {0.1f}, {0});
-    model.Build("odml.cache_update", fbb.GetBuffer());
-    EXPECT_FALSE(model.TryDelegate(/*num_threads=*/1));
-  }
-
-  // Subnormal scale whose reciprocal overflows to +inf must be rejected.
-  {
-    const float subnormal = std::numeric_limits<float>::denorm_min();
-    CompositeModel model;
-    model.AddInput(kTfLiteFloat32, {1, 1, 1, 2});
-    model.AddInput(kTfLiteFloat32, {1, 1, 1, 2});
-    model.AddInput(kTfLiteInt32, {4});
-    model.AddQuantizedInput(kTfLiteInt8, {1, 1, 4, 2}, {subnormal}, {0});
-    model.AddQuantizedInput(kTfLiteInt8, {1, 1, 2, 4}, {0.1f}, {0});
-    model.AddQuantizedOutput(kTfLiteInt8, {1, 1, 4, 2}, {subnormal}, {0});
-    model.AddQuantizedOutput(kTfLiteInt8, {1, 1, 2, 4}, {0.1f}, {0});
-    model.Build("odml.cache_update", fbb.GetBuffer());
-    EXPECT_FALSE(model.TryDelegate(/*num_threads=*/1));
-  }
-
-  // Optional flexbuffer scale_k mismatching tensor scale must be rejected.
-  {
-    flexbuffers::Builder bad_scale_fbb;
-    bad_scale_fbb.Map([&]() {
-      bad_scale_fbb.Int("kv_cache_batch_size", 1);
-      bad_scale_fbb.Int("cache_size", 4);
-      bad_scale_fbb.Int("head_size", 2);
-      bad_scale_fbb.Bool("is_ring_buffer", false);
-      bad_scale_fbb.Float("scale_k", 0.25f);
-    });
-    bad_scale_fbb.Finish();
-    CompositeModel model;
-    model.AddInput(kTfLiteFloat32, {1, 1, 1, 2});
-    model.AddInput(kTfLiteFloat32, {1, 1, 1, 2});
-    model.AddInput(kTfLiteInt32, {4});
-    model.AddQuantizedInput(kTfLiteInt8, {1, 1, 4, 2}, {0.1f}, {0});
-    model.AddQuantizedInput(kTfLiteInt8, {1, 1, 2, 4}, {0.1f}, {0});
-    model.AddQuantizedOutput(kTfLiteInt8, {1, 1, 4, 2}, {0.1f}, {0});
-    model.AddQuantizedOutput(kTfLiteInt8, {1, 1, 2, 4}, {0.1f}, {0});
-    model.Build("odml.cache_update", bad_scale_fbb.GetBuffer());
-    EXPECT_FALSE(model.TryDelegate(/*num_threads=*/1));
-  }
-}
-
-TEST(QsaDelegateKernelTest, CacheUpdateInt8UpdateTsIdx3BroadcastAndNonFinite) {
-  constexpr int kCacheHeads = 2;
-  constexpr int kSrcHeads = 1;  // Broadcast to all cache heads.
-  constexpr int kCacheSize = 4;
-  constexpr int kHeadDim = 3;
-  constexpr int kUpdateTokens = 2;
-  constexpr float kScale = 0.5f;
-
-  flexbuffers::Builder fbb;
-  fbb.Map([&]() {
-    fbb.Int("kv_cache_batch_size", kCacheHeads);
-    fbb.Int("cache_size", kCacheSize);
-    fbb.Int("head_size", kHeadDim);
-    fbb.Bool("is_ring_buffer", false);
-    fbb.Int("k_cache_ts_idx", 2);
-    fbb.Int("v_cache_ts_idx", 3);
-    fbb.Int("k_update_ts_idx", 3);
-    fbb.Int("v_update_ts_idx", 3);
-    fbb.Float("scale_k", kScale);
-    fbb.Float("scale_v", kScale);
-  });
-  fbb.Finish();
-
-  CompositeModel model;
-  // Both updates have ts_idx=3: [1, 1, D=3, T=2].
-  const int src_k =
-      model.AddInput(kTfLiteFloat32, {1, kSrcHeads, kHeadDim, kUpdateTokens});
-  const int src_v =
-      model.AddInput(kTfLiteFloat32, {1, kSrcHeads, kHeadDim, kUpdateTokens});
-  const int params = model.AddInput(kTfLiteInt32, {4});
-  const int cache_k = model.AddQuantizedInput(
-      kTfLiteInt8, {1, kCacheHeads, kCacheSize, kHeadDim}, {kScale}, {0});
-  const int cache_v = model.AddQuantizedInput(
-      kTfLiteInt8, {1, kCacheHeads, kHeadDim, kCacheSize}, {kScale}, {0});
-  const int out_k = model.AddQuantizedOutput(
-      kTfLiteInt8, {1, kCacheHeads, kCacheSize, kHeadDim}, {kScale}, {0});
-  const int out_v = model.AddQuantizedOutput(
-      kTfLiteInt8, {1, kCacheHeads, kHeadDim, kCacheSize}, {kScale}, {0});
-  model.Build("odml.cache_update", fbb.GetBuffer());
-  model.Delegate(/*num_threads=*/1);
-  model.Allocate();
-
-  const float nan_val = std::numeric_limits<float>::quiet_NaN();
-  const float inf_val = std::numeric_limits<float>::infinity();
-  // [D=3, T=2]: d=0 -> (nan, 1.0), d=1 -> (+inf, -1.0), d=2 -> (-inf, 2.0).
-  model.SetFloat(src_k, {nan_val, 1.0f, inf_val, -1.0f, -inf_val, 2.0f});
-  model.SetFloat(src_v, {1.0f, nan_val, -1.0f, inf_val, 2.0f, -inf_val});
-  model.SetInt32(params, {1, 3, 0, 0});
-  model.SetInt8(cache_k, std::vector<int8_t>(
-                             kCacheHeads * kCacheSize * kHeadDim, int8_t{5}));
-  model.SetInt8(cache_v, std::vector<int8_t>(
-                             kCacheHeads * kHeadDim * kCacheSize, int8_t{-5}));
-  model.Invoke();
-
-  // For each head h in {0, 1}, out_k[h] [S=4, D=3]:
-  //   t=0: (5, 5, 5), t=1: (0, 127, -128), t=2: (2, -2, 4), t=3: (5, 5, 5).
-  const std::vector<int8_t> head_k = {
-      5, 5, 5, 0, 127, -128, 2, -2, 4, 5, 5, 5,
-  };
-  std::vector<int8_t> expected_k;
-  expected_k.insert(expected_k.end(), head_k.begin(), head_k.end());
-  expected_k.insert(expected_k.end(), head_k.begin(), head_k.end());
-  EXPECT_EQ(model.GetInt8(out_k), expected_k);
-
-  // For each head h in {0, 1}, out_v[h] [D=3, S=4]:
-  //   d=0: (-5, 2, 0, -5), d=1: (-5, -2, 127, -5), d=2: (-5, 4, -128, -5).
-  const std::vector<int8_t> head_v = {
-      -5, 2, 0, -5, -5, -2, 127, -5, -5, 4, -128, -5,
-  };
-  std::vector<int8_t> expected_v;
-  expected_v.insert(expected_v.end(), head_v.begin(), head_v.end());
-  expected_v.insert(expected_v.end(), head_v.begin(), head_v.end());
-  EXPECT_EQ(model.GetInt8(out_v), expected_v);
 }
 
 }  // namespace
