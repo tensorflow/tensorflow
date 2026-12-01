@@ -202,8 +202,8 @@ class ExecutionGraph {
   static void RegisterRenderer(std::unique_ptr<Renderer> renderer);
 
   // Constructs an execution graph from a sequence of operations.
-  template <typename Op,
-            std::enable_if_t<std::is_base_of_v<Operation, Op>>* = nullptr>
+  template <typename Op>
+    requires std::is_base_of_v<Operation, Op>
   static absl::StatusOr<ExecutionGraph> Create(absl::Span<const Op> ops) {
     absl::InlinedVector<const Operation*, 32> ptrs(ops.size());
     for (size_t i = 0; i < ops.size(); ++i) {

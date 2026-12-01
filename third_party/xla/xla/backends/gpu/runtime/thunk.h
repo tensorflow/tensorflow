@@ -668,15 +668,15 @@ class ThunkSequence : public std::vector<std::unique_ptr<Thunk>> {
 
   // Constructs a new thunk in place, appends it to this sequence and returns a
   // pointer to it.
-  template <typename T, typename... Args,
-            std::enable_if_t<std::is_base_of_v<Thunk, T>>* = nullptr>
+  template <typename T, typename... Args>
+    requires std::is_base_of_v<Thunk, T>
   Thunk* Emplace(Args&&... args) {
     return Append(std::make_unique<T>(std::forward<Args>(args)...));
   }
 
   // Creates a thunk sequence by constructing a single thunk of type `T`.
-  template <typename T, typename... Args,
-            std::enable_if_t<std::is_base_of_v<Thunk, T>>* = nullptr>
+  template <typename T, typename... Args>
+    requires std::is_base_of_v<Thunk, T>
   static ThunkSequence Of(Args&&... args) {
     return ThunkSequence::Of(std::make_unique<T>(std::forward<Args>(args)...));
   }

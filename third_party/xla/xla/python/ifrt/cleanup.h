@@ -16,6 +16,7 @@ limitations under the License.
 #ifndef XLA_PYTHON_IFRT_CLEANUP_H_
 #define XLA_PYTHON_IFRT_CLEANUP_H_
 
+#include <concepts>
 #include <cstddef>
 #include <memory>
 #include <type_traits>
@@ -26,20 +27,15 @@ namespace ifrt {
 
 namespace internal {
 
-template <typename F, typename = void>
-struct IsNullComparable : std::false_type {};
-
 template <typename F>
-struct IsNullComparable<
-    F, std::void_t<decltype(std::declval<const F&>() == nullptr)>>
-    : std::true_type {};
+concept IsNullComparable = requires(const F& f) { f == nullptr; };
 
 template <typename F>
 struct SharedCleanup {
   F cleanup;
 
-  template <typename G, typename = std::enable_if_t<
-                            !std::is_same_v<std::decay_t<G>, SharedCleanup>>>
+  template <typename G>
+    requires(!std::same_as<std::decay_t<G>, SharedCleanup>)
   explicit SharedCleanup(G&& cleanup) : cleanup(std::forward<G>(cleanup)) {}
 
   SharedCleanup(const SharedCleanup&) = delete;
@@ -58,11 +54,11 @@ inline std::shared_ptr<const void> MakeSharedCleanup(std::nullptr_t) noexcept {
   return nullptr;
 }
 
-template <typename F, typename = std::enable_if_t<
-                          !std::is_same_v<std::decay_t<F>, std::nullptr_t> &&
-                          std::is_invocable_r_v<void, F>>>
+template <typename F>
+  requires(!std::same_as<std::decay_t<F>, std::nullptr_t> &&
+           std::is_invocable_r_v<void, F>)
 std::shared_ptr<const void> MakeSharedCleanup(F&& cleanup) {
-  if constexpr (internal::IsNullComparable<std::decay_t<F>>::value) {
+  if constexpr (internal::IsNullComparable<std::decay_t<F>>) {
     if (cleanup == nullptr) {
       return nullptr;
     }

@@ -97,8 +97,8 @@ class Kernel {
   void SetArity(unsigned arity) { arity_ = arity; };
   unsigned Arity() const { return arity_; };
 
-  template <typename T,
-            std::enable_if_t<std::is_base_of_v<KernelFunction, T>>* = nullptr>
+  template <typename T>
+    requires std::is_base_of_v<KernelFunction, T>
   void SetKernelFunction(std::unique_ptr<T> function) {
     function_ = std::move(function);
     kernel_ = function_->kernel();

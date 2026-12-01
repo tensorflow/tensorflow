@@ -17,6 +17,7 @@ limitations under the License.
 #define XLA_BACKENDS_CPU_RUNTIME_THUNK_TESTLIB_H_
 
 #include <array>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <initializer_list>
@@ -43,10 +44,8 @@ namespace xla::cpu {
 BufferAllocation CreateBufferAllocation(size_t index, const Literal& literal);
 
 // Creates an array of BufferAllocations from a variadic pack of literals.
-template <
-    typename... Literals,
-    std::enable_if_t<std::conjunction_v<std::is_same<Literals, Literal>...>>* =
-        nullptr>
+template <typename... Literals>
+  requires(std::same_as<Literals, Literal> && ...)
 std::array<BufferAllocation, sizeof...(Literals)> CreateBufferAllocation(
     Literals&... literals) {
   size_t index = 0;
@@ -63,9 +62,8 @@ BufferAllocation::Slice CreateBufferAllocationSlice(
 
 // Creates an array of BufferAllocation::Slice from a pack of allocations. Each
 // slice covers the entire corresponding allocation.
-template <typename... BufferAllocations,
-          std::enable_if_t<std::conjunction_v<
-              std::is_same<BufferAllocations, BufferAllocation>...>>* = nullptr>
+template <typename... BufferAllocations>
+  requires(std::same_as<BufferAllocations, BufferAllocation> && ...)
 std::array<BufferAllocation::Slice, sizeof...(BufferAllocations)>
 CreateBufferAllocationSlice(const BufferAllocations&... allocations) {
   return {CreateBufferAllocationSlice(allocations)...};
@@ -75,10 +73,8 @@ CreateBufferAllocationSlice(const BufferAllocations&... allocations) {
 BufferAllocations CreateBufferAllocations(absl::Span<Literal*> literals);
 
 // Creates a BufferAllocations from a variadic pack of literals.
-template <
-    typename... Literals,
-    std::enable_if_t<std::conjunction_v<std::is_same<Literals, Literal>...>>* =
-        nullptr>
+template <typename... Literals>
+  requires(std::same_as<Literals, Literal> && ...)
 BufferAllocations CreateBufferAllocations(Literals&... literals) {
   std::vector<Literal*> literals_ptrs = {&literals...};
   return CreateBufferAllocations(absl::MakeSpan(literals_ptrs));

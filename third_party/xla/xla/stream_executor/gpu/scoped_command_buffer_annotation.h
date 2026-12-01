@@ -16,6 +16,7 @@ limitations under the License.
 #ifndef XLA_STREAM_EXECUTOR_GPU_SCOPED_COMMAND_BUFFER_ANNOTATION_H_
 #define XLA_STREAM_EXECUTOR_GPU_SCOPED_COMMAND_BUFFER_ANNOTATION_H_
 
+#include <concepts>
 #include <type_traits>
 
 #include "absl/strings/string_view.h"
@@ -60,8 +61,8 @@ class ScopedCommandBufferAnnotation {
   // Like the above, but calls `generator` (returning anything convertible to
   // `absl::string_view`, e.g. `std::string` or `absl::string_view`) only while
   // recording is on, so producers do no work when it is off.
-  template <typename Generator,
-            std::enable_if_t<std::is_invocable_v<Generator&>, int> = 0>
+  template <typename Generator>
+    requires std::invocable<Generator&>
   explicit ScopedCommandBufferAnnotation(Generator&& generator) {
     if (IsActive()) {
       // Bound to a reference so that a returned `std::string` outlives the
