@@ -179,6 +179,12 @@ Ubuntu, do:
 sudo apt-get install -y clang-format
 ```
 
+On openSUSE, it is part of the `clang` package:
+
+```bash
+sudo zypper install -y clang
+```
+
 You can check a C/C++ file by doing:
 
 

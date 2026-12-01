@@ -11,6 +11,12 @@ command.
 sudo apt-get install cmake
 ```
 
+On openSUSE, run:
+
+```sh
+sudo zypper install cmake
+```
+
 Or you can follow
 [the official cmake installation guide](https://cmake.org/install/)
 
