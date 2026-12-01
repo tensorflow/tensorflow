@@ -388,6 +388,7 @@ def converted_call(f, args, kwargs, caller_fn_scope=None, options=None):
   if not options.internal_convert_user_code:
     return _call_unconverted(f, args, kwargs, options)
 
+  target_entity = f
   try:
     if inspect.ismethod(f) or inspect.isfunction(f):
       target_entity = f
