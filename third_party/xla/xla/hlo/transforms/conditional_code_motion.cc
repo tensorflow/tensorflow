@@ -51,7 +51,6 @@ limitations under the License.
 #include "xla/hlo/pass/hlo_pass_pipeline.h"
 #include "xla/hlo/transforms/simplifiers/hlo_dce.h"
 #include "xla/hlo/transforms/simplifiers/tuple_simplifier.h"
-#include "xla/map_util.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
 #include "xla/status_macros.h"
@@ -281,7 +280,7 @@ class BoundaryVisitor {
     worklist_.pop_front();
     // if b is already visited, it must have multiple users and is already in
     // new boundaries. Skip it.
-    while (!worklist_.empty() && ContainsKey(visited_, b)) {
+    while (!worklist_.empty() && visited_.contains(b)) {
       b = worklist_.front();
       worklist_.pop_front();
     }
@@ -296,7 +295,7 @@ class BoundaryVisitor {
   bool HasNextBoundary() {
     while (!worklist_.empty()) {
       Boundary b = worklist_.front();
-      if (!ContainsKey(visited_, b)) {
+      if (!visited_.contains(b)) {
         break;
       }
       worklist_.pop_front();
@@ -982,7 +981,7 @@ absl::StatusOr<bool> ConditionalCodeMotion::MoveInstructionOut(
       CHECK(root->operands().size() > index);
       old_user_boundary.push_back(root->operands()[index]);
     }
-    CHECK(ContainsKey(hoisted_boundaries, old_user_boundary));
+    CHECK(hoisted_boundaries.contains(old_user_boundary));
     HloInstruction* new_opd = hoisted_boundaries[old_user_boundary][0];
     CHECK(new_opd != nullptr);
     VLOG(2) << "Try replace all uses of :" << old_user_boundary.ToString()
@@ -1602,7 +1601,7 @@ class GroupConnectedBoundaries {
   // to flip a zero. The msg parameter is only used for debugging purpposes.
   int64_t FlipMutation(int64_t* loc, const int64_t non_zero,
                        const std::string& msg) {
-    if (search_config_ == 0 || ContainsKey(flipped_, loc)) {
+    if (search_config_ == 0 || flipped_.contains(loc)) {
       VLOG(2) << "Configured not to search or loc is already flipped.";
       return *loc;
     }
@@ -1849,7 +1848,7 @@ class GroupConnectedBoundaries {
       // The operand must be an instruction that is not going to be moved (if
       // user is inside the conditional); otherwise it must be the conditional
       // itself and its user must be outside of the conditional.
-      if (!ContainsKey(visited_count_, op) && op != conditional_) {
+      if (!visited_count_.contains(op) && op != conditional_) {
         continue;
       }
       if (auto tuple_gte = DynCast<HloGetTupleElementInstruction>(user)) {
@@ -1976,7 +1975,7 @@ class GroupConnectedBoundaries {
             }
           }
         }
-      } else if (ContainsKey(visited_count_, op)) {
+      } else if (visited_count_.contains(op)) {
         reuses += ReusesCarriedBy(user, op);
       }
       VLOG(2) << "reuses after instruction " << user->ToString() << ":"
@@ -2115,7 +2114,7 @@ class GroupConnectedBoundaries {
       // If boundary has only a single or no dependent, safe to move.
       return true;
     }
-    if (!ContainsKey(visited_count_, next_boundary[0])) {
+    if (!visited_count_.contains(next_boundary[0])) {
       VLOG(1) << "Skip next boundary " << next_boundary.ToString() << "\n"
               << " because it has multiple dependents: " << next_boundary_count
               << "\n";
@@ -2477,7 +2476,7 @@ absl::StatusOr<bool> ConditionalCodeMotion::RunImpl(
         int branch_count = instr->branch_count();
         for (int i = 0; i < branch_count; ++i) {
           HloComputation* branch_i = instr->branch_computation(i);
-          if (ContainsKey(conditional_computations, branch_i)) {
+          if (conditional_computations.contains(branch_i)) {
             conditional_computations[branch_i]++;
           } else {
             conditional_computations[branch_i] = 0;

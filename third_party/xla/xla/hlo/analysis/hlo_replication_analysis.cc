@@ -43,7 +43,6 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/ir/hlo_sharding.h"
-#include "xla/map_util.h"
 #include "xla/shape_tree.h"
 #include "xla/shape_util.h"
 #include "xla/tuple_tree.h"
@@ -515,7 +514,7 @@ bool HloReplicationAnalysis::ComputeHloReplicationOnComputation(
             inst->while_condition(), mark_everything_not_replicated);
         // Compute the body. If the condition is not replicated, the while body
         // should be different across replicas.
-        if (!ContainsKey(loops_known_with_same_iterations_, inst) &&
+        if (!loops_known_with_same_iterations_.contains(inst) &&
             !GetReplication(inst->while_condition()->root_instruction())
                  .element({})
                  .IsReplicatedOnAllDevices()) {

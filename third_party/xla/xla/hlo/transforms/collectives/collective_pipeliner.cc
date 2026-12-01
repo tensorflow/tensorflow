@@ -60,7 +60,6 @@ limitations under the License.
 #include "xla/layout_util.h"
 #include "xla/literal.h"
 #include "xla/literal_util.h"
-#include "xla/map_util.h"
 #include "xla/primitive_util.h"
 #include "xla/service/collective_ops_utils.h"
 #include "xla/service/constant_value.h"
@@ -1955,7 +1954,7 @@ absl::StatusOr<HloInstruction*> TransformLoopForward(
     if (instr == loop_parameter) {
       continue;
     }
-    if (ContainsKey(to_skip_set, instr)) {
+    if (to_skip_set.contains(instr)) {
       auto it = while_body_to_peeled.find(instr->operand(0));
       CHECK(it != while_body_to_peeled.end());
       HloInstruction* passthrough_operand = it->second;

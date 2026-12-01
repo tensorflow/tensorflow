@@ -63,7 +63,6 @@ limitations under the License.
 #include "xla/hlo/utils/hlo_sharding_util.h"
 #include "xla/layout.h"
 #include "xla/layout_util.h"
-#include "xla/map_util.h"
 #include "xla/service/computation_layout.h"
 #include "xla/service/dump.h"
 #include "xla/service/hlo.pb.h"
@@ -115,7 +114,7 @@ absl::Status createFromProtoAndReplaceComputations(
     CHECK_NE(computation.get(), nullptr);
     const int64_t computationId = computationProto.id();
     CHECK_NE(computationId, -1);
-    CHECK(!ContainsKey(idToComputation, computationId));
+    CHECK(!idToComputation.contains(computationId));
     idToComputation[computationId] = computation.get();
     if (computationId == proto.entry_computation_id()) {
       CHECK_EQ(entryComputation, nullptr);

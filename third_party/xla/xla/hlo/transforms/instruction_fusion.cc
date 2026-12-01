@@ -486,7 +486,7 @@ class ReversePostOrderFusionQueue : public FusionQueue {
       // the other instruction will get a new get-tuple-element as its
       // operand, which is not in the queue.
       // TODO(tjoerg): Look into fusing past these multi-output fuse points.
-      if (!ContainsKey(post_order_index_, instruction->mutable_operand(i))) {
+      if (!post_order_index_.contains(instruction->mutable_operand(i))) {
         continue;
       }
       sorted_operand_numbers.push_back(i);

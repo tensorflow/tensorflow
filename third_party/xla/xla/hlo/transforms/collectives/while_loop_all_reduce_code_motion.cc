@@ -49,7 +49,6 @@ limitations under the License.
 #include "xla/hlo/utils/hlo_query.h"
 #include "xla/literal.h"
 #include "xla/literal_util.h"
-#include "xla/map_util.h"
 #include "xla/service/call_graph.h"
 #include "xla/service/collective_ops_utils.h"
 #include "xla/service/gpu/dynamic_slicing_utils.h"
@@ -1203,7 +1202,7 @@ absl::flat_hash_map<int, HloInstruction*> CreateSinkedAllReduces(
             while_parent->AddInstruction(HloInstruction::CreateConvert(
                 accumulation_buffer_shape, all_reduced_delta));
       }
-      CHECK(ContainsKey(tuple_index_to_old_buffer, tuple_index));
+      CHECK(tuple_index_to_old_buffer.contains(tuple_index));
       HloInstruction* old_buffer = tuple_index_to_old_buffer.at(tuple_index);
       CHECK(Shape::Equal().IgnoreLayout()(old_buffer->shape(),
                                           all_reduced_delta->shape()));

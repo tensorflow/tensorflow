@@ -417,7 +417,7 @@ void BFloat16Propagation::DetermineCalledComputationsPrecision(
     HloInstruction* call) {
   CHECK_EQ(call->opcode(), HloOpcode::kCall);
   HloComputation* callee = call->to_apply();
-  if (ContainsKey(computations_visited_in_backward_pass_, callee)) {
+  if (computations_visited_in_backward_pass_.contains(callee)) {
     return;
   }
 
@@ -485,7 +485,7 @@ bool BFloat16Propagation::AllUsersConsumeBF16Impl(
       &execution_threads_);
   const HloValueSet& value_set = dataflow_->GetValueSet(&hlo, index);
   for (const HloValue* value : value_set.values()) {
-    if (ContainsKey(values_that_must_be_kept_as_f32_, value)) {
+    if (values_that_must_be_kept_as_f32_.contains(value)) {
       return false;
     }
     // Check the uses against the value's original type. Using the type
@@ -504,8 +504,7 @@ bool BFloat16Propagation::AllUsersConsumeBF16Impl(
       }
     }
     for (const HloUse& use : value->GetUses()) {
-      if (!ContainsKey(instructions_visited_in_backward_pass_,
-                       use.instruction)) {
+      if (!instructions_visited_in_backward_pass_.contains(use.instruction)) {
         // We don't know yet whether use.instruction will consume BF16 since it
         // hasn't been visited. Although we visit instructions in reverse
         // topological order, this is still possible because there may be
@@ -547,7 +546,7 @@ bool BFloat16Propagation::AllUsersConsumeBF16Impl(
               }
               return;
             }
-            if (!ContainsKey(instructions_visited_in_backward_pass_, param)) {
+            if (!instructions_visited_in_backward_pass_.contains(param)) {
               // A kCall callee may be deferred until its last caller; for any
               // other op, an unvisited parameter was skipped and stays F32.
               if (use.instruction->opcode() != HloOpcode::kCall) {
@@ -729,7 +728,7 @@ void BFloat16Propagation::DetermineInstructionPrecision(HloInstruction* hlo,
     return;
   }
 
-  if (!ContainsKey(consider_using_bfloat16_, hlo)) {
+  if (!consider_using_bfloat16_.contains(hlo)) {
     return;
   }
 
@@ -815,13 +814,13 @@ bool BFloat16Propagation::InstructionIsCandidateForBF16Output(
         // An operand without an F32 leaf (one that is BF16 already) cannot pin
         // the op to F32, whether or not its producer is a candidate.
         if (ShapeUtil::HasPrimitiveType(operand_shape, F32) &&
-            !ContainsKey(consider_using_bfloat16_, operand)) {
+            !consider_using_bfloat16_.contains(operand)) {
           return false;
         }
       } else {
         if (!bfloat16_support_->EffectiveOperandPrecisionIsOutputPrecision(*hlo,
                                                                            i) ||
-            !ContainsKey(consider_using_bfloat16_, operand)) {
+            !consider_using_bfloat16_.contains(operand)) {
           return false;
         }
       }
@@ -1023,7 +1022,7 @@ void BFloat16Propagation::AddValueSeedsAndUseEdges(const HloValue* value) {
 
 void BFloat16Propagation::AddEdgesForUse(const HloValue* value,
                                          const HloUse& use) {
-  if (!ContainsKey(instructions_visited_in_backward_pass_, use.instruction)) {
+  if (!instructions_visited_in_backward_pass_.contains(use.instruction)) {
     return;  // AllUsersConsumeBF16 skips unvisited users.
   }
   if (use.instruction->HasSideEffectNoRecurse()) {
@@ -1738,7 +1737,7 @@ absl::StatusOr<bool> BFloat16Propagation::RunImpl(
   // propagation in reverse topological order.
   for (auto comp_it = computations_topological_order.rbegin();
        comp_it != computations_topological_order.rend(); ++comp_it) {
-    if (ContainsKey(computations_visited_in_backward_pass_, *comp_it)) {
+    if (computations_visited_in_backward_pass_.contains(*comp_it)) {
       continue;
     }
     auto insts = (*comp_it)->MakeInstructionPostOrder();
@@ -1773,9 +1772,8 @@ absl::StatusOr<bool> BFloat16Propagation::RunImpl(
           inst->parent()->DeepCopyInstructionWithCustomCopier(
               inst, [&](HloInstruction* leaf, const ShapeIndex& leaf_index,
                         HloComputation* comp) {
-                if (!ContainsKey(change.second,
-                                 ShapeUtil::GetMutableSubshape(
-                                     inst->mutable_shape(), leaf_index))) {
+                if (!change.second.contains(ShapeUtil::GetMutableSubshape(
+                        inst->mutable_shape(), leaf_index))) {
                   return leaf;
                 }
                 auto converted_shape =
@@ -1893,7 +1891,7 @@ PrimitiveType BFloat16Propagation::OutputTypeAfterChange(
   if (it == changes_to_bf16_.end()) {
     return type_on_hlo;
   }
-  return ContainsKey(it->second, subshape) ? BF16 : F32;
+  return it->second.contains(subshape) ? BF16 : F32;
 }
 
 void BFloat16Propagation::AddToOrRemoveFromBF16ChangeSet(

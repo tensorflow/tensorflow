@@ -274,8 +274,7 @@ absl::Status HandleControlDependencies(
     for (HloInstruction* old_input : input_consumer->users()) {
       if (old_to_new_map.find(old_input) != old_to_new_map.end()) {
         HloInstruction* new_input = old_to_new_map.at(old_input);
-        if (skip_control_dep_injection.find(old_input) ==
-                skip_control_dep_injection.end() &&
+        if (!skip_control_dep_injection.contains(old_input) &&
             !IsCollective(old_input)) {
           for (HloInstruction* old_root : *old_loop_roots) {
             ABSL_RETURN_IF_ERROR(old_root->AddControlDependencyTo(new_input));
@@ -411,7 +410,7 @@ absl::Status PeelInstructionsForOddTripCount(HloModule* module,
   std::vector<HloInstruction*> old_instructions =
       while_body->MakeInstructionPostOrder();
   for (HloInstruction* old_instr : old_instructions) {
-    if (old_to_new_map.find(old_instr) != old_to_new_map.end()) {
+    if (old_to_new_map.contains(old_instr)) {
       continue;
     }
     VLOG(2) << "Peeling instruction " << old_instr->ToString();
@@ -503,7 +502,7 @@ absl::StatusOr<bool> DoubleBufferingUnroll(HloInstruction* while_instr,
   std::vector<HloInstruction*> old_instructions =
       while_body->MakeInstructionPostOrder();
   for (HloInstruction* old_instr : old_instructions) {
-    if (old_to_new_map.find(old_instr) != old_to_new_map.end()) {
+    if (old_to_new_map.contains(old_instr)) {
       continue;
     }
     VLOG(2) << "Cloning instruction " << old_instr->ToString();

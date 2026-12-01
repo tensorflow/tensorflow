@@ -36,7 +36,6 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_opcode.h"
-#include "xla/map_util.h"
 #include "xla/tsl/platform/errors.h"
 #include "xla/tsl/platform/statusor.h"
 #include "xla/util.h"
@@ -75,7 +74,7 @@ absl::string_view CallGraphNode::ToString() const {
 void CallGraphNode::AddCallerCallSite(const CallSite& caller_callsite) {
   caller_callsites_.push_back(caller_callsite);
   HloComputation* caller = caller_callsite.instruction()->parent();
-  if (!ContainsKey(caller_set_, caller)) {
+  if (!caller_set_.contains(caller)) {
     callers_.push_back(caller);
     caller_set_.insert(caller);
   }
@@ -97,7 +96,7 @@ void CallGraphNode::AddCallSiteForInstruction(
     for (auto* callee : callsites_.back().called_computations()) {
       if (HloInstruction::IsThreadIncluded(callee->execution_thread(),
                                            execution_threads) &&
-          !ContainsKey(callee_set_, callee)) {
+          !callee_set_.contains(callee)) {
         callees_.push_back(callee);
         callee_set_.insert(callee);
       }
@@ -124,7 +123,7 @@ CallGraphNode& CallGraph::GetNode(const HloComputation* computation) {
 bool CallGraph::DominatesHelper(
     const HloComputation* a, const HloComputation* b,
     absl::flat_hash_set<const HloComputation*>* visited) const {
-  if (a == b || ContainsKey(*visited, b)) {
+  if (a == b || visited->contains(b)) {
     // The call graph is guaranteed to be acyclic so any previously visited node
     // we encounter was already determined to be dominated.
     return true;
