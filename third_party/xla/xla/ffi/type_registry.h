@@ -96,11 +96,7 @@ class TypeRegistry {
     using Deserializer =
         absl::StatusOr<std::unique_ptr<void, Deleter>> (*)(absl::string_view);
 
-    bool operator==(const TypeInfo& other) const {
-      return deleter == other.deleter && serializer == other.serializer &&
-             deserializer == other.deserializer;
-    }
-    bool operator!=(const TypeInfo& other) const { return !(*this == other); }
+    bool operator==(const TypeInfo& other) const = default;
 
     Deleter deleter = nullptr;
     Serializer serializer = nullptr;

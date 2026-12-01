@@ -55,13 +55,7 @@ class TiledDimId {
     absl::Format(&sink, "%v", id.value());
   }
 
-  friend constexpr bool operator==(TiledDimId lhs, TiledDimId rhs) {
-    return lhs.value() == rhs.value();
-  }
-
-  friend constexpr bool operator!=(TiledDimId lhs, TiledDimId rhs) {
-    return lhs.value() != rhs.value();
-  }
+  friend constexpr bool operator==(TiledDimId lhs, TiledDimId rhs) = default;
 
  private:
   int64_t value_;

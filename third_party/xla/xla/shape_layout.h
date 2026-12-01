@@ -105,7 +105,6 @@ class ShapeLayout {
 
   // Tests for equality of both shape and layout (ShapeUtil::Equal).
   bool operator==(const ShapeLayout& other) const;
-  bool operator!=(const ShapeLayout& other) const;
 
  private:
   Shape shape_;

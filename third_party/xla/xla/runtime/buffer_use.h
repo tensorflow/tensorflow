@@ -133,8 +133,6 @@ class BufferUse {
            std::tie(other.slice_, other.access_, other.content_validity_);
   }
 
-  bool operator!=(const BufferUse& other) const { return !(*this == other); }
-
   const BufferAllocation::Slice& slice() const { return slice_; }
   MemoryAccess access() const { return access_; }
   ContentValidity content_validity() const { return content_validity_; }

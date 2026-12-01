@@ -129,8 +129,4 @@ bool ShapeLayout::operator==(const ShapeLayout& other) const {
   return Shape::Equal().IgnoreDynamicDimension()(shape_, other.shape_);
 }
 
-bool ShapeLayout::operator!=(const ShapeLayout& other) const {
-  return !Shape::Equal().IgnoreDynamicDimension()(shape_, other.shape_);
-}
-
 }  // namespace xla

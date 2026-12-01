@@ -83,14 +83,7 @@ class UnwrappingIterator {
   }
 
   friend bool operator==(const UnwrappingIterator& a,
-                         const UnwrappingIterator& b) {
-    return a.iter_ == b.iter_;
-  }
-
-  friend bool operator!=(const UnwrappingIterator& a,
-                         const UnwrappingIterator& b) {
-    return !(a == b);
-  }
+                         const UnwrappingIterator& b) = default;
 
   NestedIter underlying_iterator() const { return iter_; }
 
@@ -140,11 +133,6 @@ class FilteringIterator {
   friend bool operator==(const FilteringIterator& a,
                          const FilteringIterator& b) {
     return a.iter_ == b.iter_;
-  }
-
-  friend bool operator!=(const FilteringIterator& a,
-                         const FilteringIterator& b) {
-    return !(a == b);
   }
 
   NestedIter underlying_iterator() const { return iter_; }
@@ -226,7 +214,6 @@ class WithIndex {
       return *this;
     }
     bool operator==(const iterator& other) const { return it_ == other.it_; }
-    bool operator!=(const iterator& other) const { return it_ != other.it_; }
     reference operator*() { return *new (&elem_[0]) value_type(index_, *it_); }
     pointer operator->() { return new (&elem_[0]) value_type(index_, *it_); }
 

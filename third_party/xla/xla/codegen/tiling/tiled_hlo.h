@@ -156,11 +156,6 @@ inline bool operator==(const TiledHloInstruction& lhs,
          lhs.operands() == rhs.operands();
 }
 
-inline bool operator!=(const TiledHloInstruction& lhs,
-                       const TiledHloInstruction& rhs) {
-  return !(lhs == rhs);
-}
-
 template <typename H>
 H AbslHashValue(H h, const TiledHloInstruction& tiled_hlo_instruction) {
   h = H::combine(std::move(h), *tiled_hlo_instruction.hlo(),

@@ -255,7 +255,6 @@ cc_library(
     name = "work_tile_size",
     hdrs = ["work_tile_size.h"],
     deps = [
-        "@com_google_absl//absl/algorithm:container",
         "@com_google_absl//absl/container:inlined_vector",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:str_format",

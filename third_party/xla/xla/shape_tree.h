@@ -298,7 +298,6 @@ class ShapeTree {
   bool operator==(const ShapeTree<T>& other) const {
     return tuple_tree_ == other.tuple_tree_;
   }
-  bool operator!=(const ShapeTree<T>& other) const { return !(*this == other); }
 
  private:
   explicit ShapeTree(std::shared_ptr<Shape> shape) : ShapeTree(shape.get()) {

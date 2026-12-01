@@ -18,7 +18,6 @@ limitations under the License.
 
 #include <cstdint>
 
-#include "absl/algorithm/container.h"
 #include "absl/container/inlined_vector.h"
 #include "absl/strings/str_format.h"
 #include "absl/strings/str_join.h"
@@ -30,9 +29,7 @@ namespace xla {
 // The tile size may be empty and in such cases it will be treated as a single
 // element.
 struct WorkTileSize {
-  bool operator==(const WorkTileSize& other) const {
-    return absl::c_equal(dimensions, other.dimensions);
-  }
+  bool operator==(const WorkTileSize& other) const = default;
 
   template <typename Sink>
   friend void AbslStringify(Sink& sink, const WorkTileSize& d) {

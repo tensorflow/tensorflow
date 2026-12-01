@@ -29,8 +29,6 @@ namespace xla {
   return RunId(counter.fetch_add(1));
 }
 
-bool operator==(const RunId& a, const RunId& b) { return a.data_ == b.data_; }
-
 std::string RunId::ToString() const {
   return "RunId: " + std::to_string(data_);
 }

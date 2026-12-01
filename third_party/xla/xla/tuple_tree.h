@@ -242,7 +242,6 @@ class TupleTree {
     bool operator==(const Node& other) const {
       return value_ == other.value_ && children_ == other.children_;
     }
-    bool operator!=(const Node& other) const { return !(*this == other); }
 
    private:
     // Primary constructors
@@ -573,7 +572,6 @@ class TupleTree {
     // The order in nodes_ is deterministic (pre-order).
     return nodes_ == other.nodes_;
   }
-  bool operator!=(const TupleTree<T>& other) const { return !(*this == other); }
 
   // Returns a range to iterate over all nodes in pre-order.
   tsl::gtl::iterator_range<iterator> nodes() {
@@ -765,7 +763,6 @@ class TupleTree<T>::LeafIterator {
   }
 
   bool operator==(const LeafIterator& other) const { return it_ == other.it_; }
-  bool operator!=(const LeafIterator& other) const { return !(*this == other); }
   ValueType& operator*() const { return *it_; }
   ValueType* operator->() const { return &*it_; }
 

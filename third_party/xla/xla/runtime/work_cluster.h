@@ -28,13 +28,7 @@ namespace xla {
 // set of physical cores (currently it's not used in XLA:CPU).
 
 struct NumWorkClusters {
-  bool operator==(const NumWorkClusters& other) const {
-    return x == other.x && y == other.y && z == other.z;
-  }
-
-  bool operator!=(const NumWorkClusters& other) const {
-    return !(*this == other);
-  }
+  bool operator==(const NumWorkClusters& other) const = default;
 
   template <typename Sink>
   friend void AbslStringify(Sink& sink, const NumWorkClusters& d) {
@@ -47,9 +41,7 @@ struct NumWorkClusters {
 };
 
 struct WorkClusterId {
-  bool operator==(const WorkClusterId& other) const {
-    return x == other.x && y == other.y && z == other.z;
-  }
+  bool operator==(const WorkClusterId& other) const = default;
 
   template <typename Sink>
   friend void AbslStringify(Sink& sink, const WorkClusterId& d) {

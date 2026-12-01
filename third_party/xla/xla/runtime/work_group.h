@@ -27,9 +27,7 @@ namespace xla {
 // roughly corresponds to a task that runs on a thread pool.
 
 struct NumWorkGroups {
-  bool operator==(const NumWorkGroups& other) const {
-    return x == other.x && y == other.y && z == other.z;
-  }
+  bool operator==(const NumWorkGroups& other) const = default;
 
   template <typename Sink>
   friend void AbslStringify(Sink& sink, const NumWorkGroups& d) {
@@ -42,9 +40,7 @@ struct NumWorkGroups {
 };
 
 struct WorkGroupId {
-  bool operator==(const WorkGroupId& other) const {
-    return x == other.x && y == other.y && z == other.z;
-  }
+  bool operator==(const WorkGroupId& other) const = default;
 
   template <typename Sink>
   friend void AbslStringify(Sink& sink, const WorkGroupId& d) {

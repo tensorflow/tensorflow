@@ -266,10 +266,6 @@ inline bool operator==(const Comparison& a, const Comparison& b) {
          a.GetOrder() == b.GetOrder();
 }
 
-inline bool operator!=(const Comparison& a, const Comparison& b) {
-  return !(a == b);
-}
-
 }  // namespace xla
 
 #endif  // XLA_COMPARISON_UTIL_H_

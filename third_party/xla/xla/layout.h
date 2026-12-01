@@ -66,10 +66,7 @@ class Tile {
   // Returns a TileProto representation of the Tile.
   TileProto ToProto() const;
 
-  bool operator==(const Tile& other) const {
-    return dimensions() == other.dimensions();
-  }
-  bool operator!=(const Tile& other) const { return !(*this == other); }
+  bool operator==(const Tile& other) const = default;
 
   // Prints the Tile in the following format:
   // (dimension_1,dimension_2,...).
@@ -147,11 +144,7 @@ class SplitConfig {
   // Returns a SplitConfigProto representation of the SplitConfig.
   SplitConfigProto ToProto() const;
 
-  bool operator==(const SplitConfig& other) const {
-    return dimension() == other.dimension() &&
-           split_indices() == other.split_indices();
-  }
-  bool operator!=(const SplitConfig& other) const { return !(*this == other); }
+  bool operator==(const SplitConfig& other) const = default;
 
   // Formats this SplitConfig as "(dimension:split_indices)".
   // For example, (0:512,1024) means that dimension 0 is split into three
@@ -336,7 +329,6 @@ class Layout {
   };
 
   bool operator==(const Layout& other) const;
-  bool operator!=(const Layout& other) const { return !(*this == other); }
 
   // Methods for accessing the minor-to-major array.
   ABSL_DEPRECATE_AND_INLINE()

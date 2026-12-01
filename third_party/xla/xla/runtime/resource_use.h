@@ -129,11 +129,7 @@ class ResourceUse {
     absl::flat_hash_set<std::shared_ptr<Resource>> write_;
   };
 
-  bool operator==(const ResourceUse& other) const {
-    return resource_ == other.resource_ && access_ == other.access_;
-  }
-
-  bool operator!=(const ResourceUse& other) const { return !(*this == other); }
+  bool operator==(const ResourceUse& other) const = default;
 
   template <typename H>
   friend H AbslHashValue(H h, const ResourceUse& use) {

@@ -96,10 +96,6 @@ class CodedStreamInputIterator {
            (end_of_stream_ || input_stream_ == other.input_stream_);
   }
 
-  bool operator!=(const CodedStreamInputIterator& other) const {
-    return !(*this == other);
-  }
-
  private:
   void ReadNext() {
     if (end_of_stream_) {

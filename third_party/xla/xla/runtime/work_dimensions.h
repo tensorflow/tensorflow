@@ -27,12 +27,7 @@ namespace xla {
 // WorkDimensions defines all levels of the parallel execution hierarchy needed
 // to launch a kernel.
 struct WorkDimensions {
-  bool operator==(const WorkDimensions& other) const {
-    return num_work_clusters == other.num_work_clusters &&
-           num_work_groups == other.num_work_groups &&
-           num_work_items == other.num_work_items &&
-           work_tile_size == other.work_tile_size;
-  }
+  bool operator==(const WorkDimensions& other) const = default;
 
   template <typename Sink>
   friend void AbslStringify(Sink& sink, const WorkDimensions& d) {

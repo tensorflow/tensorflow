@@ -526,7 +526,6 @@ class Shape {
 
   // Test that all fields of the shape are the same, equivalent to Equal().
   bool operator==(const Shape& other) const { return Equal()(*this, other); }
-  bool operator!=(const Shape& other) const { return !(*this == other); }
 
   template <typename H, bool kIsLayoutSensitive = true>
   static H Hash(H h, const Shape& s) {

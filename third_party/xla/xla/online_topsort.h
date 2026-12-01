@@ -135,9 +135,6 @@ class TopologicalSortForwardIterator {
   bool operator==(const TopologicalSortForwardIterator& other) const {
     return current_ == other.current_;
   }
-  bool operator!=(const TopologicalSortForwardIterator& other) const {
-    return current_ != other.current_;
-  }
 
   TopologicalSortForwardIterator& operator++() {
     current_ = (*nodes_)[current_].next;
@@ -178,9 +175,6 @@ class TopologicalSortReverseIterator {
 
   bool operator==(const TopologicalSortReverseIterator& other) const {
     return current_ == other.current_;
-  }
-  bool operator!=(const TopologicalSortReverseIterator& other) const {
-    return current_ != other.current_;
   }
 
   TopologicalSortReverseIterator& operator++() {

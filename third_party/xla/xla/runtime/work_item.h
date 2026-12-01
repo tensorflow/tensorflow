@@ -26,9 +26,7 @@ namespace xla {
 // XLA. In XLA:GPU it corresponds to a SIMT thread. In XLA:CPU it roughly
 // corresponds to one iteration of the kernel loop nest.
 struct NumWorkItems {
-  bool operator==(const NumWorkItems& other) const {
-    return x == other.x && y == other.y && z == other.z;
-  }
+  bool operator==(const NumWorkItems& other) const = default;
 
   template <typename Sink>
   friend void AbslStringify(Sink& sink, const NumWorkItems& d) {
@@ -41,9 +39,7 @@ struct NumWorkItems {
 };
 
 struct WorkItemId {
-  bool operator==(const WorkItemId& other) const {
-    return x == other.x && y == other.y && z == other.z;
-  }
+  bool operator==(const WorkItemId& other) const = default;
 
   template <typename Sink>
   friend void AbslStringify(Sink& sink, const WorkItemId& d) {
