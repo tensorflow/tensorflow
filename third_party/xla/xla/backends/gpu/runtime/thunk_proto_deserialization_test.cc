@@ -28,10 +28,13 @@ limitations under the License.
 #include "absl/status/status_macros.h"
 #include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
 #include "xla/backends/gpu/runtime/async_thunk.h"
 #include "xla/backends/gpu/runtime/collective_kernel_thunk.h"
+#include "xla/backends/gpu/runtime/collective_kernel_thunk.pb.h"
+#include "xla/backends/gpu/runtime/collective_thunk.pb.h"
 #include "xla/backends/gpu/runtime/conditional_thunk.h"
 #include "xla/backends/gpu/runtime/copy_thunk.h"
 #include "xla/backends/gpu/runtime/custom_call_thunk.h"
@@ -1735,6 +1738,103 @@ TEST(ThunkProtoDeserializationTest, CollectiveKernelThunk) {
   ASSERT_NE(kernel_thunk, nullptr);
   ASSERT_OK_AND_ASSIGN(ThunkProto round_trip_proto, kernel_thunk->ToProto());
   EXPECT_THAT(round_trip_proto, EqualsProto(proto));
+}
+
+// Returns a legacy `CollectiveKernelThunkProto` without a `kernel_spec` for an
+// S32 all-reduce of `input_size_bytes` across `num_devices` replicas.
+ThunkProto LegacyCollectiveKernelThunkProto(int64_t input_size_bytes,
+                                            int64_t num_devices) {
+  ThunkProto proto = ParseTextProtoOrDie<ThunkProto>(
+      R"pb(
+        thunk_info { profile_annotation: "profile_annotation" }
+        collective_kernel_thunk {
+          collective_config {
+            operand_element_type: S32
+            replica_groups {}
+            group_mode: COLLECTIVE_OP_GROUP_MODE_CROSS_REPLICA
+          }
+          buffers {
+            source_buffer {
+              slice { offset: 0 buffer_allocation_index: 0 }
+              shape {
+                element_type: S32
+                layout { minor_to_major: 0 }
+              }
+            }
+            destination_buffer {
+              slice { offset: 0 buffer_allocation_index: 1 }
+              shape {
+                element_type: S32
+                layout { minor_to_major: 0 }
+              }
+            }
+          }
+          collective_kernel_enabled: true
+          kernel_name: "my_kernel"
+          launch_dimensions {
+            block_counts { coordinates { x: 1 y: 1 z: 1 } }
+            thread_counts_per_block { coordinates { x: 1 y: 1 z: 1 } }
+          }
+          cubin: "my_cubin"
+        }
+      )pb");
+  CollectiveKernelThunkProto* thunk_proto =
+      proto.mutable_collective_kernel_thunk();
+  for (int64_t i = 0; i < num_devices; ++i) {
+    thunk_proto->mutable_collective_config()
+        ->mutable_replica_groups(0)
+        ->add_replica_ids(i);
+  }
+  const int64_t num_elements = input_size_bytes / sizeof(int32_t);
+  CollectiveBufferProto* buffer = thunk_proto->mutable_buffers(0);
+  buffer->set_element_count(num_elements);
+  for (auto* operand : {buffer->mutable_source_buffer(),
+                        buffer->mutable_destination_buffer()}) {
+    operand->mutable_slice()->set_size(input_size_bytes);
+    operand->mutable_shape()->add_dimensions(num_elements);
+    operand->mutable_shape()->add_is_dynamic_dimension(false);
+  }
+  return proto;
+}
+
+TEST(ThunkProtoDeserializationTest,
+     LegacyCollectiveKernelThunkUsesLegacyAllReduceStrategy) {
+  constexpr int64_t kKiB = 1024;
+  constexpr uint32_t kOneShotIncrement = 1;
+  constexpr uint32_t kTwoShotIncrement = 2;
+  struct TestCase {
+    int64_t input_size_bytes;
+    int64_t num_devices;
+    uint32_t expected_increment;
+  };
+  // Legacy kernels were compiled as one-shot iff the input is at most 256 KiB,
+  // independent of the number of devices.
+  for (const TestCase& test_case : {
+           TestCase{256 * kKiB, 2, kOneShotIncrement},
+           TestCase{256 * kKiB, 8, kOneShotIncrement},
+           TestCase{512 * kKiB, 2, kTwoShotIncrement},
+           TestCase{512 * kKiB, 8, kTwoShotIncrement},
+       }) {
+    SCOPED_TRACE(absl::StrCat("input_size_bytes=", test_case.input_size_bytes,
+                              ", num_devices=", test_case.num_devices));
+    ThunkProto proto = LegacyCollectiveKernelThunkProto(
+        test_case.input_size_bytes, test_case.num_devices);
+    std::vector<BufferAllocation> buffer_allocations = {
+        BufferAllocation(/*index=*/0, /*size=*/test_case.input_size_bytes,
+                         /*color=*/0),
+        BufferAllocation(/*index=*/1, /*size=*/test_case.input_size_bytes,
+                         /*color=*/0)};
+
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<Thunk> thunk,
+        DeserializeThunkProto(proto, buffer_allocations, /*hlo_module=*/nullptr,
+                              kTestPlatformName, se::GpuComputeCapability()));
+    ASSERT_OK_AND_ASSIGN(ThunkProto round_trip_proto, thunk->ToProto());
+    EXPECT_EQ(round_trip_proto.collective_kernel_thunk()
+                  .kernel_spec()
+                  .invocation_count_increment(),
+              test_case.expected_increment);
+  }
 }
 
 TEST(ThunkProtoDeserializationTest, ConcurrentRegionIdPreserved) {

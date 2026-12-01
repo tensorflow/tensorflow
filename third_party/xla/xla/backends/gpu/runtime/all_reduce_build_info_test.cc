@@ -172,14 +172,20 @@ TEST_F(BuildAllReduceInfoTest, ReturnsTwoShotStrategyForLargerF32) {
 }
 
 TEST_F(BuildAllReduceInfoTest, StrategyDependsOnReadSizeBytes) {
-  // 512 KB input (128K F32 elements):
-  // - On 2 devices: read_size_bytes = 1 MB <= 2 MB -> kOneShot.
-  // - On 8 devices: read_size_bytes = 4 MB > 2 MB -> kTwoShot.
+  // 512 KiB input (128K F32 elements) on 8 devices:
+  // read_size_bytes = 4 MiB <= 4 MiB -> kOneShot.
   EXPECT_THAT(BuildInfo(MultimemEnabled(false), F32, {128, 1024},
+                        HloOpcode::kAdd, {0, 1, 2, 3, 4, 5, 6, 7}),
+              IsOkAndHolds(Field(&AllReduceInfo::all_reduce_strategy,
+                                 AllReduceStrategy::kOneShot)));
+  // 1 MiB input (256K F32 elements):
+  // - On 2 devices: read_size_bytes = 2 MiB <= 4 MiB -> kOneShot.
+  // - On 8 devices: read_size_bytes = 8 MiB > 4 MiB -> kTwoShot.
+  EXPECT_THAT(BuildInfo(MultimemEnabled(false), F32, {256, 1024},
                         HloOpcode::kAdd, {0, 1}),
               IsOkAndHolds(Field(&AllReduceInfo::all_reduce_strategy,
                                  AllReduceStrategy::kOneShot)));
-  EXPECT_THAT(BuildInfo(MultimemEnabled(false), F32, {128, 1024},
+  EXPECT_THAT(BuildInfo(MultimemEnabled(false), F32, {256, 1024},
                         HloOpcode::kAdd, {0, 1, 2, 3, 4, 5, 6, 7}),
               IsOkAndHolds(Field(&AllReduceInfo::all_reduce_strategy,
                                  AllReduceStrategy::kTwoShot)));
@@ -323,14 +329,17 @@ TEST_F(BuildAllReduceInfoTest, CreateAllReduceKernelSpecScratchSizes) {
   // One-shot: 256 KiB BF16 across 8 devices -> 8 aligned slots = 2 MiB.
   EXPECT_THAT(create_spec("bf16", "131072"),
               has_remote_buffer(2 * 1024 * 1024, 1));
-  // Two-shot: 512 KiB F32 across 8 devices -> 1 aligned slot = 512 KiB.
-  EXPECT_THAT(create_spec("f32", "131072"), has_remote_buffer(512 * 1024, 2));
+  // One-shot: 512 KiB F32 across 8 devices -> 8 aligned slots = 4 MiB.
+  EXPECT_THAT(create_spec("f32", "131072"),
+              has_remote_buffer(4 * 1024 * 1024, 1));
+  // Two-shot: 1 MiB F32 across 8 devices -> 1 aligned slot = 1 MiB.
+  EXPECT_THAT(create_spec("f32", "262144"), has_remote_buffer(1024 * 1024, 2));
   // Explicit backend_config strategy overrides size heuristic.
   EXPECT_THAT(
       create_spec(
-          "f32", "131072",
+          "f32", "262144",
           R"(, backend_config={"collective_backend_config":{"kernel_strategy":"KERNEL_STRATEGY_TRITON_ONE_SHOT"}})"),
-      has_remote_buffer(4 * 1024 * 1024, 1));
+      has_remote_buffer(8 * 1024 * 1024, 1));
   EXPECT_THAT(
       create_spec(
           "bf16", "131072",

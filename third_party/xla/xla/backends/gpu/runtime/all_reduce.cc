@@ -56,7 +56,7 @@ namespace {
 using se::gpu::AllReduceStrategy;
 static constexpr int64_t kKB = 1024;
 static constexpr int64_t kMB = kKB * 1024;
-static constexpr int64_t kMaxOneShotAllReduceSizeBytes = 2 * kMB;
+static constexpr int64_t kMaxOneShotAllReduceSizeBytes = 4 * kMB;
 static constexpr int64_t kMaxTwoShotAllReduceSizeBytes = 32 * kMB;
 static constexpr int64_t kMaxAllReduceScratchSizeBytes = 128 * kMB;
 

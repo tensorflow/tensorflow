@@ -314,7 +314,7 @@ absl::StatusOr<absl::Duration> SolGPUCostModel::IntraNodeAllReduceLatency(
       active_nvlink_links * xla_flag_config_.nvlink_bw_per_lane_gbps * 1e9;
 
   // Derive the strategy from the total read bytes, mirroring
-  // GetAllReduceStrategy() in all_reduce.cc (thresholds: 2 MB for one-shot,
+  // GetAllReduceStrategy() in all_reduce.cc (thresholds: 4 MB for one-shot,
   // 32 MB for two-shot).
   using stream_executor::gpu::AllReduceStrategy;
   const AllReduceStrategy strategy =

@@ -41,7 +41,6 @@ limitations under the License.*/
 #include "xla/backends/gpu/collectives/gpu_clique_key.h"
 #include "xla/backends/gpu/collectives/gpu_clique_rendezvous.h"
 #include "xla/backends/gpu/collectives/gpu_communicator.h"
-#include "xla/backends/gpu/runtime/all_reduce.h"
 #include "xla/backends/gpu/runtime/annotation.h"
 #include "xla/backends/gpu/runtime/buffer_allocations.h"
 #include "xla/backends/gpu/runtime/collective_cliques.h"
@@ -71,6 +70,7 @@ limitations under the License.*/
 #include "xla/stream_executor/command_buffer.h"
 #include "xla/stream_executor/device_address.h"
 #include "xla/stream_executor/device_address_handle.h"
+#include "xla/stream_executor/gpu/all_reduce_kernel.h"
 #include "xla/stream_executor/gpu/collective_kernel_metadata.h"
 #include "xla/stream_executor/kernel.h"
 #include "xla/stream_executor/kernel_args.h"
@@ -1122,9 +1122,16 @@ CollectiveKernelThunk::FromProto(
         {KernelArgType::kInvocationCount},
         {KernelArgType::kScratchBuffer, /*index=*/0},
         {KernelArgType::kScratchBuffer, /*index=*/1}};
+    // Use the strategy that the compiler picked for legacy AOT-compiled
+    // kernels: one-shot iff the input is at most 256 KiB.
+    // Can be removed in February 2027, together with this legacy fallback.
+    constexpr int64_t kLegacyMaxOneShotInputSizeBytes = 256 * 1024;
+    const se::gpu::AllReduceStrategy strategy =
+        input_size_bytes > kLegacyMaxOneShotInputSizeBytes
+            ? se::gpu::AllReduceStrategy::kTwoShot
+            : se::gpu::AllReduceStrategy::kOneShot;
     kernel_spec.codegen_config.sync_count_increment =
-        1 + static_cast<uint32_t>(GetAllReduceStrategy(
-                input_size_bytes, group_size, /*is_multimem_enabled=*/false));
+        1 + static_cast<uint32_t>(strategy);
     // Legacy kernels read the host-provided invocation count.
     kernel_spec.codegen_config.device_sync_count = false;
   }
