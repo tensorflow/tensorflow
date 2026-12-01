@@ -391,6 +391,27 @@ class MathTest(test.TestCase, parameterized.TestCase):
     self.assertAllEqual(
         np_math_ops.count_nonzero(a, axis=0), np.count_nonzero(a, axis=0)
     )
+    self.assertAllEqual(
+        np_math_ops.count_nonzero(a, keepdims=True),
+        np.count_nonzero(a, keepdims=True),
+    )
+    self.assertAllEqual(
+        np_math_ops.count_nonzero(a, axis=0, keepdims=True),
+        np.count_nonzero(a, axis=0, keepdims=True),
+    )
+    self.assertAllEqual(
+        np_math_ops.count_nonzero(a, axis=(0, 1), keepdims=True),
+        np.count_nonzero(a, axis=(0, 1), keepdims=True),
+    )
+    scalar = np_array_ops.array(5)
+    self.assertAllEqual(
+        np_math_ops.count_nonzero(scalar, axis=0),
+        np.count_nonzero(5, axis=0),
+    )
+    self.assertAllEqual(
+        np_math_ops.count_nonzero(scalar, axis=-1, keepdims=True),
+        np.count_nonzero(5, axis=-1, keepdims=True),
+    )
     with self.assertRaisesRegex(ValueError, 'out of bounds'):
       np_math_ops.count_nonzero(a, axis=2)
     with self.assertRaisesRegex(ValueError, 'out of bounds'):

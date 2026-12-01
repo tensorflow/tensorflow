@@ -51,6 +51,9 @@
     dimensions instead of raising an `InvalidArgumentError`. This matches the
     documented definition of the op and the behavior of the XLA lowering used by
     `tf.function(jit_compile=True)`.
+
+*   `tf.experimental.numpy.count_nonzero`: added the `keepdims` argument,
+    matching NumPy, and fixed `axis` on 0-d inputs.
 *   `tf.image.resize_with_pad`: the resized size and padding are now computed
     exactly instead of in float32. For some sizes the image used to be scaled
     one pixel short of the target and padded with a row or column of zeros

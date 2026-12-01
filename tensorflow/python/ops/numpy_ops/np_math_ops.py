@@ -1795,7 +1795,7 @@ def tile(a, reps):  # pylint: disable=missing-function-docstring
 
 @tf_export.tf_export('experimental.numpy.count_nonzero', v1=[])
 @np_utils.np_doc('count_nonzero')
-def count_nonzero(a, axis=None):
+def count_nonzero(a, axis=None, *, keepdims=False):
   a = np_array_ops.array(a)
   maybe_rank = a.shape.rank
   if axis is not None and maybe_rank is not None:
@@ -1809,7 +1809,12 @@ def count_nonzero(a, axis=None):
             f'Argument `axis` (received axis={ax}) is out of bounds '
             f'for input {a} of rank {maybe_rank}.'
         )
-  return math_ops.count_nonzero(a, axis)
+  if axis is not None and maybe_rank == 0:
+    # NumPy treats a 0-d input as 1-d when an axis is given, and returns a
+    # scalar even with `keepdims=True`.
+    a = array_ops.reshape(a, [1])
+    keepdims = False
+  return math_ops.count_nonzero(a, axis, keepdims=keepdims)
 
 
 @tf_export.tf_export('experimental.numpy.argsort', v1=[])
