@@ -325,6 +325,7 @@ cc_library(
     hdrs = ["gpu_asm_opts.h"],
     visibility = internal_visibility([
         "//third_party/py/jax/jaxlib/cuda:__subpackages__",
+        "//tensorflow/compiler/mlir/tools/kernel_gen:__subpackages__",
         "//xla/service/gpu:__subpackages__",
         "//xla/stream_executor:__subpackages__",
         "//tensorflow/core/kernels:__subpackages__",
