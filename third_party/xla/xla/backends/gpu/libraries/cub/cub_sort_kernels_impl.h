@@ -38,6 +38,8 @@ struct KernelHostRef {
 struct CubSortTypeKernelRefs {
   KernelHostRef single_tile;
   KernelHostRef onesweep;
+  KernelHostRef segmented_primary;
+  KernelHostRef segmented_alt;
 };
 
 // Keys-only shards also define the value-independent Onesweep histogram kernel,

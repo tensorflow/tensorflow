@@ -28,8 +28,10 @@ limitations under the License.
 #include "cub/agent/agent_radix_sort_downsweep.cuh"
 #include "cub/agent/agent_radix_sort_histogram.cuh"
 #include "cub/agent/agent_radix_sort_onesweep.cuh"
+#include "cub/agent/agent_radix_sort_upsweep.cuh"
 #include "cub/block/block_load.cuh"
 #include "cub/block/block_radix_sort.cuh"
+#include "cub/block/block_scan.cuh"
 #include "cub/util_device.cuh"
 #include "cub/util_ptx.cuh"
 #include "cub/util_type.cuh"
@@ -74,6 +76,22 @@ struct XlaCubRadixSortPolicy {
                                         : cub::BLOCK_SCAN_WARP_SCANS,
       cub::RADIX_SORT_STORE_DIRECT, kSpec.onesweep.radix_bits>;
 
+  using SegmentedPolicy = cub::AgentRadixSortDownsweepPolicy<
+      kSpec.segmented.nominal_threads, kSpec.segmented.nominal_items,
+      DominantType,
+      kSpec.segmented_use_warp_transpose ? cub::BLOCK_LOAD_WARP_TRANSPOSE
+                                         : cub::BLOCK_LOAD_TRANSPOSE,
+      cub::LOAD_DEFAULT, cub::RADIX_RANK_MEMOIZE, cub::BLOCK_SCAN_WARP_SCANS,
+      kSpec.segmented.radix_bits>;
+
+  using AltSegmentedPolicy = cub::AgentRadixSortDownsweepPolicy<
+      kSpec.alt_segmented.nominal_threads, kSpec.alt_segmented.nominal_items,
+      DominantType,
+      kSpec.segmented_use_warp_transpose ? cub::BLOCK_LOAD_WARP_TRANSPOSE
+                                         : cub::BLOCK_LOAD_TRANSPOSE,
+      cub::LOAD_DEFAULT, cub::RADIX_RANK_MEMOIZE, cub::BLOCK_SCAN_WARP_SCANS,
+      kSpec.alt_segmented.radix_bits>;
+
   static_assert(SingleTilePolicy::BLOCK_THREADS ==
                 kSpec.single_tile.block_threads);
   static_assert(SingleTilePolicy::ITEMS_PER_THREAD ==
@@ -104,6 +122,19 @@ struct XlaCubRadixSortPolicy {
   static_assert(OnesweepPolicy::ITEMS_PER_THREAD ==
                 kSpec.onesweep.items_per_thread);
   static_assert(OnesweepPolicy::RADIX_BITS == kSpec.onesweep.radix_bits);
+
+  static_assert(SegmentedPolicy::BLOCK_THREADS ==
+                kSpec.segmented.block_threads);
+  static_assert(SegmentedPolicy::ITEMS_PER_THREAD ==
+                kSpec.segmented.items_per_thread);
+  static_assert(SegmentedPolicy::RADIX_BITS == kSpec.segmented.radix_bits);
+
+  static_assert(AltSegmentedPolicy::BLOCK_THREADS ==
+                kSpec.alt_segmented.block_threads);
+  static_assert(AltSegmentedPolicy::ITEMS_PER_THREAD ==
+                kSpec.alt_segmented.items_per_thread);
+  static_assert(AltSegmentedPolicy::RADIX_BITS ==
+                kSpec.alt_segmented.radix_bits);
 };
 
 // Major-SM policy chain (500..1000) so minor-SM CUBIN fallbacks (e.g., sm_100
@@ -328,6 +359,161 @@ __launch_bounds__(ChainedPolicy::ActivePolicy::OnesweepPolicy::BLOCK_THREADS)
   agent.Process();
 }
 
+//===----------------------------------------------------------------------===//
+// 3. Uniform-segment multi-pass batched radix sort kernels (no H2D offsets)
+//===----------------------------------------------------------------------===//
+
+template <typename SegmentedPolicy, SortDirection kDirection, typename Key,
+          typename Value>
+__device__ __forceinline__ void RunUniformSegmentedPass(
+    const Key* __restrict__ keys_in, Key* __restrict__ keys_out,
+    const Value* __restrict__ values_in, Value* __restrict__ values_out,
+    int32_t segment_size, int32_t current_bit, int32_t pass_bits) {
+  constexpr int kBlockThreads = SegmentedPolicy::BLOCK_THREADS;
+  constexpr int kRadixBits = SegmentedPolicy::RADIX_BITS;
+  constexpr int kRadixDigits = 1 << kRadixBits;
+  static_assert(kBlockThreads >= kRadixDigits);
+
+  using BlockUpsweep =
+      cub::detail::radix_sort::AgentRadixSortUpsweep<SegmentedPolicy, Key,
+                                                     int32_t>;
+  using DigitScan = cub::BlockScan<int32_t, kBlockThreads>;
+  using BlockDownsweep = cub::detail::radix_sort::AgentRadixSortDownsweep<
+      SegmentedPolicy, kDirection == SortDirection::kDescending, Key, Value,
+      int32_t>;
+  constexpr int kBinsTrackedPerThread = BlockDownsweep::BINS_TRACKED_PER_THREAD;
+
+  __shared__ union {
+    typename BlockUpsweep::TempStorage upsweep;
+    typename BlockDownsweep::TempStorage downsweep;
+    struct {
+      volatile int32_t reverse_counts_in[kRadixDigits];
+      volatile int32_t reverse_counts_out[kRadixDigits];
+      typename DigitScan::TempStorage scan;
+    };
+  } temp_storage;
+
+  if (segment_size <= 0) {
+    return;
+  }
+
+  // Recompute base_offset before upsweep and again before downsweep (matching
+  // CUB's DeviceSegmentedRadixSortKernel) so segment pointers are not kept live
+  // in registers across upsweep + BlockScan, reducing register pressure in
+  // AltSegmented.
+  int32_t bin_count[kBinsTrackedPerThread] = {};
+  {
+    const int64_t upsweep_offset =
+        static_cast<int64_t>(blockIdx.x) * static_cast<int64_t>(segment_size);
+    BlockUpsweep upsweep(temp_storage.upsweep, keys_in + upsweep_offset,
+                         current_bit, pass_bits);
+    upsweep.ProcessRegion(int32_t{0}, segment_size);
+    __syncthreads();
+
+    upsweep.ExtractCounts(bin_count);
+    __syncthreads();
+  }
+
+  if constexpr (kDirection == SortDirection::kDescending) {
+#pragma unroll
+    for (int track = 0; track < kBinsTrackedPerThread; ++track) {
+      const int bin_idx =
+          static_cast<int>(threadIdx.x) * kBinsTrackedPerThread + track;
+      if ((kBlockThreads == kRadixDigits) || (bin_idx < kRadixDigits)) {
+        temp_storage.reverse_counts_in[bin_idx] = bin_count[track];
+      }
+    }
+    __syncthreads();
+#pragma unroll
+    for (int track = 0; track < kBinsTrackedPerThread; ++track) {
+      const int bin_idx =
+          static_cast<int>(threadIdx.x) * kBinsTrackedPerThread + track;
+      if ((kBlockThreads == kRadixDigits) || (bin_idx < kRadixDigits)) {
+        bin_count[track] =
+            temp_storage.reverse_counts_in[kRadixDigits - bin_idx - 1];
+      }
+    }
+  }
+
+  int32_t bin_offset[kBinsTrackedPerThread];
+  DigitScan(temp_storage.scan).ExclusiveSum(bin_count, bin_offset);
+
+  if constexpr (kDirection == SortDirection::kDescending) {
+#pragma unroll
+    for (int track = 0; track < kBinsTrackedPerThread; ++track) {
+      const int bin_idx =
+          static_cast<int>(threadIdx.x) * kBinsTrackedPerThread + track;
+      if ((kBlockThreads == kRadixDigits) || (bin_idx < kRadixDigits)) {
+        temp_storage.reverse_counts_out[bin_idx] = bin_offset[track];
+      }
+    }
+    __syncthreads();
+#pragma unroll
+    for (int track = 0; track < kBinsTrackedPerThread; ++track) {
+      const int bin_idx =
+          static_cast<int>(threadIdx.x) * kBinsTrackedPerThread + track;
+      if ((kBlockThreads == kRadixDigits) || (bin_idx < kRadixDigits)) {
+        bin_offset[track] =
+            temp_storage.reverse_counts_out[kRadixDigits - bin_idx - 1];
+      }
+    }
+  }
+
+  __syncthreads();
+
+  const int64_t downsweep_offset =
+      static_cast<int64_t>(blockIdx.x) * static_cast<int64_t>(segment_size);
+  const Value* segment_values_in = std::is_same_v<Value, cub::NullType>
+                                       ? nullptr
+                                       : values_in + downsweep_offset;
+  Value* segment_values_out = std::is_same_v<Value, cub::NullType>
+                                  ? nullptr
+                                  : values_out + downsweep_offset;
+  BlockDownsweep downsweep(temp_storage.downsweep, bin_offset, segment_size,
+                           keys_in + downsweep_offset,
+                           keys_out + downsweep_offset, segment_values_in,
+                           segment_values_out, current_bit, pass_bits);
+  downsweep.ProcessRegion(int32_t{0}, segment_size);
+}
+
+template <typename ChainedPolicy, bool kAltDigitBits, SortDirection kDirection,
+          typename Key>
+__launch_bounds__(
+    kAltDigitBits
+        ? ChainedPolicy::ActivePolicy::AltSegmentedPolicy::BLOCK_THREADS
+        : ChainedPolicy::ActivePolicy::SegmentedPolicy::BLOCK_THREADS)
+    __global__
+    void CubUniformSegmentedRadixSortKeysKernel(const Key* __restrict__ keys_in,
+                                                Key* __restrict__ keys_out,
+                                                int32_t segment_size,
+                                                int32_t current_bit,
+                                                int32_t pass_bits) {
+  using SegmentedPolicy = std::conditional_t<
+      kAltDigitBits, typename ChainedPolicy::ActivePolicy::AltSegmentedPolicy,
+      typename ChainedPolicy::ActivePolicy::SegmentedPolicy>;
+  RunUniformSegmentedPass<SegmentedPolicy, kDirection, Key, cub::NullType>(
+      keys_in, keys_out, /*values_in=*/nullptr, /*values_out=*/nullptr,
+      segment_size, current_bit, pass_bits);
+}
+
+template <typename ChainedPolicy, bool kAltDigitBits, SortDirection kDirection,
+          typename Key, typename Value>
+__launch_bounds__(
+    kAltDigitBits
+        ? ChainedPolicy::ActivePolicy::AltSegmentedPolicy::BLOCK_THREADS
+        : ChainedPolicy::ActivePolicy::SegmentedPolicy::BLOCK_THREADS)
+    __global__ void CubUniformSegmentedRadixSortPairsKernel(
+        const Key* __restrict__ keys_in, Key* __restrict__ keys_out,
+        const Value* __restrict__ values_in, Value* __restrict__ values_out,
+        int32_t segment_size, int32_t current_bit, int32_t pass_bits) {
+  using SegmentedPolicy = std::conditional_t<
+      kAltDigitBits, typename ChainedPolicy::ActivePolicy::AltSegmentedPolicy,
+      typename ChainedPolicy::ActivePolicy::SegmentedPolicy>;
+  RunUniformSegmentedPass<SegmentedPolicy, kDirection, Key, Value>(
+      keys_in, keys_out, values_in, values_out, segment_size, current_bit,
+      pass_bits);
+}
+
 template <typename Return, typename... Args>
 KernelHostRef MakeKernelHostRef(Return (*fn)(Args...)) {
   return {reinterpret_cast<const void*>(fn), sizeof...(Args)};
@@ -343,6 +529,12 @@ CubSortKeysKernelRefs MakeKeysRefs() {
           /*onesweep=*/
           MakeKernelHostRef(
               &CubRadixSortOnesweepKeysKernel<Policy, kDirection, Key>),
+          /*segmented_primary=*/
+          MakeKernelHostRef(&CubUniformSegmentedRadixSortKeysKernel<
+                            Policy, false, kDirection, Key>),
+          /*segmented_alt=*/
+          MakeKernelHostRef(&CubUniformSegmentedRadixSortKeysKernel<
+                            Policy, true, kDirection, Key>),
       },
       /*histogram=*/
       MakeKernelHostRef(&CubRadixSortHistogramKernel<Policy, kDirection, Key>),
@@ -358,6 +550,14 @@ CubSortTypeKernelRefs MakePairsRefs() {
       /*onesweep=*/
       MakeKernelHostRef(
           &CubRadixSortOnesweepPairsKernel<Policy, kDirection, Key, Value>),
+      /*segmented_primary=*/
+      MakeKernelHostRef(
+          &CubUniformSegmentedRadixSortPairsKernel<Policy, false, kDirection,
+                                                   Key, Value>),
+      /*segmented_alt=*/
+      MakeKernelHostRef(
+          &CubUniformSegmentedRadixSortPairsKernel<Policy, true, kDirection,
+                                                   Key, Value>),
   };
 }
 

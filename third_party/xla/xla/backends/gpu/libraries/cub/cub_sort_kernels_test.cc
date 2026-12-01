@@ -505,6 +505,251 @@ class CubSortKernelsTest : public ::testing::Test {
     }
   }
 
+  template <typename Key>
+  void RunSegmentedMultiPassKeys(PrimitiveType key_type,
+                                 const std::vector<Key>& keys_in,
+                                 int32_t segment_size, int64_t batch_size,
+                                 bool descending) {
+    ASSERT_OK_AND_ASSIGN(CubSortSegmentedKernelSpecs specs,
+                         GetCubSortSegmentedKernelSpecs(key_type, std::nullopt,
+                                                        descending, cc_));
+
+    using SegmentedSortFactory =
+        se::TypedKernelFactory<se::DeviceAddressBase, se::DeviceAddressBase,
+                               int32_t, int32_t, int32_t>;
+    ASSERT_OK_AND_ASSIGN(auto primary_kernel, SegmentedSortFactory::Create(
+                                                  executor_, specs.primary));
+    ASSERT_OK_AND_ASSIGN(auto alt_kernel,
+                         SegmentedSortFactory::Create(executor_, specs.alt));
+
+    const CubRadixSortPolicySpec policy = GetCubRadixSortPolicySpec(
+        sm_version_, sizeof(Key), /*value_byte_size=*/0,
+        std::is_same_v<Key, float>);
+    const int total_bits = static_cast<int>(sizeof(Key) * 8);
+    const int primary_bits = policy.segmented.radix_bits;
+    const int alt_bits = policy.alt_segmented.radix_bits;
+    const int num_passes = (total_bits + primary_bits - 1) / primary_bits;
+    const int max_alt_passes = num_passes * primary_bits - total_bits;
+    const int alt_end_bit = std::min(total_bits, max_alt_passes * alt_bits);
+
+    const int64_t total_items = batch_size * segment_size;
+    ASSERT_EQ(keys_in.size(), total_items);
+    const int64_t key_bytes = total_items * sizeof(Key);
+    ASSERT_OK_AND_ASSIGN(se::ScopedDeviceAddress<uint8_t> keys_in_buffer,
+                         Allocate(key_bytes));
+    ASSERT_OK_AND_ASSIGN(se::ScopedDeviceAddress<uint8_t> keys_out_buffer,
+                         Allocate(key_bytes));
+    ASSERT_OK_AND_ASSIGN(se::ScopedDeviceAddress<uint8_t> keys_tmp_buffer,
+                         Allocate(key_bytes));
+    ASSERT_OK(stream_->Memcpy(keys_in_buffer.ptr(), keys_in.data(), key_bytes));
+    ASSERT_OK(stream_->MemZero(keys_out_buffer.ptr(), key_bytes));
+    ASSERT_OK(stream_->MemZero(keys_tmp_buffer.ptr(), key_bytes));
+
+    int current_bit = 0;
+    for (int pass = 0; pass < num_passes; ++pass) {
+      const bool use_alt = current_bit < alt_end_bit;
+      const int radix_bits = use_alt ? alt_bits : primary_bits;
+      const int pass_bits = std::min(radix_bits, total_bits - current_bit);
+      const int block_threads = use_alt ? policy.alt_segmented.block_threads
+                                        : policy.segmented.block_threads;
+      auto& kernel = use_alt ? alt_kernel : primary_kernel;
+
+      const int remaining_passes = num_passes - 1 - pass;
+      se::DeviceAddressBase keys_dst =
+          (remaining_passes % 2 == 0) ? *keys_out_buffer : *keys_tmp_buffer;
+      se::DeviceAddressBase keys_src =
+          (pass == 0) ? *keys_in_buffer
+                      : ((remaining_passes % 2 == 0) ? *keys_tmp_buffer
+                                                     : *keys_out_buffer);
+
+      const int64_t first_chunk = std::max<int64_t>(1, batch_size / 2);
+      ASSERT_OK(kernel.Launch(se::ThreadDim(block_threads),
+                              se::BlockDim(first_chunk), /*shmem_bytes=*/0,
+                              stream_.get(), keys_src, keys_dst, segment_size,
+                              current_bit, pass_bits));
+      if (batch_size > first_chunk) {
+        const int64_t key_offset = first_chunk * segment_size * sizeof(Key);
+        se::DeviceAddressBase keys_src_second(
+            static_cast<char*>(keys_src.opaque()) + key_offset,
+            key_bytes - key_offset);
+        se::DeviceAddressBase keys_dst_second(
+            static_cast<char*>(keys_dst.opaque()) + key_offset,
+            key_bytes - key_offset);
+        ASSERT_OK(kernel.Launch(se::ThreadDim(block_threads),
+                                se::BlockDim(batch_size - first_chunk),
+                                /*shmem_bytes=*/0, stream_.get(),
+                                keys_src_second, keys_dst_second, segment_size,
+                                current_bit, pass_bits));
+      }
+      current_bit += pass_bits;
+    }
+
+    std::vector<Key> keys_out(total_items);
+    std::vector<Key> keys_in_after(total_items);
+    ASSERT_OK(stream_->Memcpy(keys_out.data(), *keys_out_buffer, key_bytes));
+    ASSERT_OK(
+        stream_->Memcpy(keys_in_after.data(), *keys_in_buffer, key_bytes));
+    ASSERT_OK(stream_->BlockHostUntilDone());
+
+    // Verify input buffer was not mutated.
+    ExpectKeysBitEqual(keys_in_after, keys_in);
+
+    std::vector<Key> expected_keys = keys_in;
+    for (int64_t b = 0; b < batch_size; ++b) {
+      auto begin = expected_keys.begin() + b * segment_size;
+      std::stable_sort(begin, begin + segment_size, [descending](Key a, Key b) {
+        return KeyLessThan(a, b, descending);
+      });
+    }
+    ExpectKeysBitEqual(keys_out, expected_keys);
+  }
+
+  template <typename Key, typename Value>
+  void RunSegmentedMultiPassPairs(PrimitiveType key_type,
+                                  PrimitiveType val_type,
+                                  const std::vector<Key>& keys_in,
+                                  int32_t segment_size, int64_t batch_size,
+                                  bool descending) {
+    ASSERT_OK_AND_ASSIGN(
+        CubSortSegmentedKernelSpecs specs,
+        GetCubSortSegmentedKernelSpecs(key_type, val_type, descending, cc_));
+
+    using SegmentedSortFactory =
+        se::TypedKernelFactory<se::DeviceAddressBase, se::DeviceAddressBase,
+                               se::DeviceAddressBase, se::DeviceAddressBase,
+                               int32_t, int32_t, int32_t>;
+    ASSERT_OK_AND_ASSIGN(auto primary_kernel, SegmentedSortFactory::Create(
+                                                  executor_, specs.primary));
+    ASSERT_OK_AND_ASSIGN(auto alt_kernel,
+                         SegmentedSortFactory::Create(executor_, specs.alt));
+
+    const CubRadixSortPolicySpec policy = GetCubRadixSortPolicySpec(
+        sm_version_, sizeof(Key), sizeof(Value), std::is_same_v<Key, float>);
+    const int total_bits = static_cast<int>(sizeof(Key) * 8);
+    const int primary_bits = policy.segmented.radix_bits;
+    const int alt_bits = policy.alt_segmented.radix_bits;
+    const int num_passes = (total_bits + primary_bits - 1) / primary_bits;
+    const int max_alt_passes = num_passes * primary_bits - total_bits;
+    const int alt_end_bit = std::min(total_bits, max_alt_passes * alt_bits);
+
+    const int64_t total_items = batch_size * segment_size;
+    ASSERT_EQ(keys_in.size(), total_items);
+    std::vector<Value> values_in(total_items);
+    for (int64_t i = 0; i < total_items; ++i) {
+      values_in[i] = static_cast<Value>(i);
+    }
+
+    const int64_t key_bytes = total_items * sizeof(Key);
+    const int64_t val_bytes = total_items * sizeof(Value);
+    ASSERT_OK_AND_ASSIGN(se::ScopedDeviceAddress<uint8_t> keys_in_buffer,
+                         Allocate(key_bytes));
+    ASSERT_OK_AND_ASSIGN(se::ScopedDeviceAddress<uint8_t> keys_out_buffer,
+                         Allocate(key_bytes));
+    ASSERT_OK_AND_ASSIGN(se::ScopedDeviceAddress<uint8_t> keys_tmp_buffer,
+                         Allocate(key_bytes));
+    ASSERT_OK_AND_ASSIGN(se::ScopedDeviceAddress<uint8_t> values_in_buffer,
+                         Allocate(val_bytes));
+    ASSERT_OK_AND_ASSIGN(se::ScopedDeviceAddress<uint8_t> values_out_buffer,
+                         Allocate(val_bytes));
+    ASSERT_OK_AND_ASSIGN(se::ScopedDeviceAddress<uint8_t> values_tmp_buffer,
+                         Allocate(val_bytes));
+    ASSERT_OK(stream_->Memcpy(keys_in_buffer.ptr(), keys_in.data(), key_bytes));
+    ASSERT_OK(
+        stream_->Memcpy(values_in_buffer.ptr(), values_in.data(), val_bytes));
+    ASSERT_OK(stream_->MemZero(keys_out_buffer.ptr(), key_bytes));
+    ASSERT_OK(stream_->MemZero(values_out_buffer.ptr(), val_bytes));
+
+    int current_bit = 0;
+    for (int pass = 0; pass < num_passes; ++pass) {
+      const bool use_alt = current_bit < alt_end_bit;
+      const int radix_bits = use_alt ? alt_bits : primary_bits;
+      const int pass_bits = std::min(radix_bits, total_bits - current_bit);
+      const int block_threads = use_alt ? policy.alt_segmented.block_threads
+                                        : policy.segmented.block_threads;
+      auto& kernel = use_alt ? alt_kernel : primary_kernel;
+
+      const int remaining_passes = num_passes - 1 - pass;
+      se::DeviceAddressBase keys_dst =
+          (remaining_passes % 2 == 0) ? *keys_out_buffer : *keys_tmp_buffer;
+      se::DeviceAddressBase keys_src =
+          (pass == 0) ? *keys_in_buffer
+                      : ((remaining_passes % 2 == 0) ? *keys_tmp_buffer
+                                                     : *keys_out_buffer);
+      se::DeviceAddressBase values_dst =
+          (remaining_passes % 2 == 0) ? *values_out_buffer : *values_tmp_buffer;
+      se::DeviceAddressBase values_src =
+          (pass == 0) ? *values_in_buffer
+                      : ((remaining_passes % 2 == 0) ? *values_tmp_buffer
+                                                     : *values_out_buffer);
+
+      // Exercise chunked grid launching with host-offset slices.
+      const int64_t first_chunk = std::max<int64_t>(1, batch_size / 2);
+      ASSERT_OK(kernel.Launch(
+          se::ThreadDim(block_threads), se::BlockDim(first_chunk),
+          /*shmem_bytes=*/0, stream_.get(), keys_src, keys_dst, values_src,
+          values_dst, segment_size, current_bit, pass_bits));
+      if (batch_size > first_chunk) {
+        const int64_t key_offset = first_chunk * segment_size * sizeof(Key);
+        const int64_t val_offset = first_chunk * segment_size * sizeof(Value);
+        se::DeviceAddressBase keys_src_second(
+            static_cast<char*>(keys_src.opaque()) + key_offset,
+            key_bytes - key_offset);
+        se::DeviceAddressBase keys_dst_second(
+            static_cast<char*>(keys_dst.opaque()) + key_offset,
+            key_bytes - key_offset);
+        se::DeviceAddressBase values_src_second(
+            static_cast<char*>(values_src.opaque()) + val_offset,
+            val_bytes - val_offset);
+        se::DeviceAddressBase values_dst_second(
+            static_cast<char*>(values_dst.opaque()) + val_offset,
+            val_bytes - val_offset);
+        ASSERT_OK(kernel.Launch(
+            se::ThreadDim(block_threads),
+            se::BlockDim(batch_size - first_chunk), /*shmem_bytes=*/0,
+            stream_.get(), keys_src_second, keys_dst_second, values_src_second,
+            values_dst_second, segment_size, current_bit, pass_bits));
+      }
+      current_bit += pass_bits;
+    }
+
+    std::vector<Key> keys_out(total_items);
+    std::vector<Value> values_out(total_items);
+    std::vector<Key> keys_in_after(total_items);
+    std::vector<Value> values_in_after(total_items);
+    ASSERT_OK(stream_->Memcpy(keys_out.data(), *keys_out_buffer, key_bytes));
+    ASSERT_OK(
+        stream_->Memcpy(values_out.data(), *values_out_buffer, val_bytes));
+    ASSERT_OK(
+        stream_->Memcpy(keys_in_after.data(), *keys_in_buffer, key_bytes));
+    ASSERT_OK(
+        stream_->Memcpy(values_in_after.data(), *values_in_buffer, val_bytes));
+    ASSERT_OK(stream_->BlockHostUntilDone());
+
+    // Verify input buffers were not mutated across odd or even pass counts.
+    ExpectKeysBitEqual(keys_in_after, keys_in);
+    EXPECT_EQ(values_in_after, values_in);
+
+    std::vector<std::pair<Key, Value>> pairs(total_items);
+    for (int64_t i = 0; i < total_items; ++i) {
+      pairs[i] = {keys_in[i], values_in[i]};
+    }
+    for (int64_t b = 0; b < batch_size; ++b) {
+      auto begin = pairs.begin() + b * segment_size;
+      std::stable_sort(begin, begin + segment_size,
+                       [descending](const auto& a, const auto& b) {
+                         return KeyLessThan(a.first, b.first, descending);
+                       });
+    }
+    std::vector<Key> expected_keys(total_items);
+    std::vector<Value> expected_values(total_items);
+    for (int64_t i = 0; i < total_items; ++i) {
+      expected_keys[i] = pairs[i].first;
+      expected_values[i] = pairs[i].second;
+    }
+    ExpectKeysBitEqual(keys_out, expected_keys);
+    EXPECT_EQ(values_out, expected_values);
+  }
+
   se::StreamExecutor* executor_ = nullptr;
   std::unique_ptr<se::Stream> stream_;
   std::unique_ptr<se::StreamExecutorAddressAllocator> allocator_;
@@ -854,6 +1099,138 @@ TEST_F(CubSortKernelsTest, FloatEdgeCasesAndNegativeZeroStability) {
   for (bool descending : {false, true}) {
     RunOnesweep<float, uint32_t>(F32, U32, large, descending);
   }
+
+  // SegmentedMultiPass stability (2 segments of 8000 floats each, exceeding
+  // SegmentedPolicy::tile_items() = 7488 so primary passes span multiple
+  // tiles).
+  std::vector<float> segmented;
+  segmented.reserve(16000);
+  while (segmented.size() < 16000) {
+    for (float v : base) {
+      if (segmented.size() < 16000) {
+        segmented.push_back(v);
+      }
+    }
+  }
+  for (bool descending : {false, true}) {
+    RunSegmentedMultiPassPairs<float, uint32_t>(F32, U32, segmented, 8000, 2,
+                                                descending);
+  }
+}
+
+TEST_F(CubSortKernelsTest, SegmentedMultiPassKeysAllTypes) {
+  for (bool descending : {false, true}) {
+    RunSegmentedMultiPassKeys<bfloat16>(
+        BF16, GenerateKeys<bfloat16>(3 * 8000, 411), 8000, 3, descending);
+    RunSegmentedMultiPassKeys<half>(F16, GenerateKeys<half>(3 * 8000, 412),
+                                    8000, 3, descending);
+    RunSegmentedMultiPassKeys<float>(F32, GenerateKeys<float>(3 * 8000, 413),
+                                     8000, 3, descending);
+    RunSegmentedMultiPassKeys<double>(F64, GenerateKeys<double>(3 * 4000, 414),
+                                      4000, 3, descending);
+    RunSegmentedMultiPassKeys<int8_t>(S8, GenerateKeys<int8_t>(3 * 5200, 415),
+                                      5200, 3, descending);
+    RunSegmentedMultiPassKeys<int16_t>(
+        S16, GenerateKeys<int16_t>(3 * 8000, 416), 8000, 3, descending);
+    RunSegmentedMultiPassKeys<int32_t>(
+        S32, GenerateKeys<int32_t>(3 * 8000, 417), 8000, 3, descending);
+    RunSegmentedMultiPassKeys<int64_t>(
+        S64, GenerateKeys<int64_t>(3 * 4000, 418), 4000, 3, descending);
+    RunSegmentedMultiPassKeys<uint8_t>(U8, GenerateKeys<uint8_t>(3 * 5200, 419),
+                                       5200, 3, descending);
+    RunSegmentedMultiPassKeys<uint16_t>(
+        U16, GenerateKeys<uint16_t>(3 * 8000, 420), 8000, 3, descending);
+    RunSegmentedMultiPassKeys<uint32_t>(
+        U32, GenerateKeys<uint32_t>(3 * 8000, 421), 8000, 3, descending);
+    RunSegmentedMultiPassKeys<uint64_t>(
+        U64, GenerateKeys<uint64_t>(3 * 4000, 422), 4000, 3, descending);
+  }
+}
+
+TEST_F(CubSortKernelsTest, SegmentedMultiPassPairsAndTileBoundaries) {
+  const CubRadixSortPolicySpec f32_u32_policy =
+      GetCubRadixSortPolicySpec(sm_version_, 4, 4, /*is_float32_key=*/true);
+  const int32_t tile_4b = f32_u32_policy.segmented.tile_items();
+  const int32_t alt_tile_4b = f32_u32_policy.alt_segmented.tile_items();
+  const CubRadixSortPolicySpec f32_u64_policy =
+      GetCubRadixSortPolicySpec(sm_version_, 4, 8, /*is_float32_key=*/true);
+  const int32_t tile_8b = f32_u64_policy.segmented.tile_items();
+  const int32_t alt_tile_8b = f32_u64_policy.alt_segmented.tile_items();
+
+  // Exercise exact full-tile and multi-tile boundaries (ProcessFullTile +
+  // bin_offset carry-over) for both primary and alt policies across 4B and 8B
+  // dominant types.
+  for (int32_t seg :
+       {tile_4b - 1, tile_4b, tile_4b + 1, 2 * tile_4b + 17, alt_tile_4b - 1,
+        alt_tile_4b, alt_tile_4b + 1, 2 * alt_tile_4b + 17}) {
+    RunSegmentedMultiPassKeys<int32_t>(
+        S32, GenerateKeys<int32_t>(2 * seg, 430 + seg), seg, 2,
+        /*descending=*/false);
+    RunSegmentedMultiPassPairs<float, uint32_t>(
+        F32, U32, GenerateKeys<float>(2 * seg, 440 + seg), seg, 2,
+        /*descending=*/true);
+  }
+  for (int32_t seg :
+       {tile_8b - 1, tile_8b, tile_8b + 1, 2 * tile_8b + 17, alt_tile_8b - 1,
+        alt_tile_8b, alt_tile_8b + 1, 2 * alt_tile_8b + 17}) {
+    RunSegmentedMultiPassPairs<float, uint64_t>(
+        F32, U64, GenerateKeys<float>(2 * seg, 450 + seg), seg, 2,
+        /*descending=*/false);
+  }
+
+  // Exercise AgentRadixSortUpsweep's UNROLLED_ELEMENTS counter-flush loop
+  // (6 * 7488 = 44,928 on SM60..SM100), AgentRadixSortDownsweep::Copy
+  // short-circuit path (all-equal keys), and all 18 key-value pair shards.
+  for (bool descending : {false, true}) {
+    RunSegmentedMultiPassPairs<float, uint32_t>(
+        F32, U32, GenerateKeys<float>(2 * 50000, 460), 50000, 2, descending);
+    RunSegmentedMultiPassKeys<int32_t>(S32, std::vector<int32_t>(2 * 8000, 77),
+                                       8000, 2, descending);
+    RunSegmentedMultiPassPairs<float, uint32_t>(
+        F32, U32, std::vector<float>(2 * 8000, 1.25f), 8000, 2, descending);
+
+    RunSegmentedMultiPassPairs<uint8_t, uint16_t>(
+        U8, U16, GenerateKeys<uint8_t>(4 * 5200, 400), 5200, 4, descending);
+    RunSegmentedMultiPassPairs<uint8_t, uint32_t>(
+        U8, U32, GenerateKeys<uint8_t>(5 * 8000, 401), 8000, 5, descending);
+    RunSegmentedMultiPassPairs<uint8_t, uint64_t>(
+        U8, U64, GenerateKeys<uint8_t>(3 * 4000, 407), 4000, 3, descending);
+
+    RunSegmentedMultiPassPairs<uint16_t, uint16_t>(
+        U16, U16, GenerateKeys<uint16_t>(4 * 8000, 402), 8000, 4, descending);
+    RunSegmentedMultiPassPairs<uint16_t, uint32_t>(
+        U16, U32, GenerateKeys<uint16_t>(3 * 8000, 408), 8000, 3, descending);
+    RunSegmentedMultiPassPairs<uint16_t, uint64_t>(
+        U16, U64, GenerateKeys<uint16_t>(3 * 4000, 409), 4000, 3, descending);
+
+    RunSegmentedMultiPassPairs<int32_t, uint16_t>(
+        S32, U16, GenerateKeys<int32_t>(3 * 8000, 410), 8000, 3, descending);
+    RunSegmentedMultiPassPairs<int32_t, uint32_t>(
+        S32, U32, GenerateKeys<int32_t>(3 * 8000, 403), 8000, 3, descending);
+    RunSegmentedMultiPassPairs<int32_t, uint64_t>(
+        S32, U64, GenerateKeys<int32_t>(3 * 4000, 423), 4000, 3, descending);
+
+    RunSegmentedMultiPassPairs<uint32_t, uint16_t>(
+        U32, U16, GenerateKeys<uint32_t>(3 * 8000, 424), 8000, 3, descending);
+    RunSegmentedMultiPassPairs<uint32_t, uint32_t>(
+        U32, U32, GenerateKeys<uint32_t>(3 * 8000, 406), 8000, 3, descending);
+    RunSegmentedMultiPassPairs<uint32_t, uint64_t>(
+        U32, U64, GenerateKeys<uint32_t>(3 * 4000, 425), 4000, 3, descending);
+
+    RunSegmentedMultiPassPairs<uint64_t, uint16_t>(
+        U64, U16, GenerateKeys<uint64_t>(3 * 4000, 426), 4000, 3, descending);
+    RunSegmentedMultiPassPairs<uint64_t, uint32_t>(
+        U64, U32, GenerateKeys<uint64_t>(3 * 4000, 405), 4000, 3, descending);
+    RunSegmentedMultiPassPairs<uint64_t, uint64_t>(
+        U64, U64, GenerateKeys<uint64_t>(3 * 4000, 427), 4000, 3, descending);
+
+    RunSegmentedMultiPassPairs<float, uint16_t>(
+        F32, U16, GenerateKeys<float>(3 * 8000, 428), 8000, 3, descending);
+    RunSegmentedMultiPassPairs<float, uint32_t>(
+        F32, U32, GenerateKeys<float>(3 * 8000, 429), 8000, 3, descending);
+    RunSegmentedMultiPassPairs<float, uint64_t>(
+        F32, U64, GenerateKeys<float>(3 * 4000, 404), 4000, 3, descending);
+  }
 }
 
 TEST_F(CubSortKernelsTest, SingleTileBoundarySizesAndValueDispatch) {
@@ -908,6 +1285,10 @@ TEST_F(CubSortKernelsTest, SingleArchCubinExtractionAndUnsupportedArchError) {
   EXPECT_THAT(
       GetCubSortOnesweepKernelSpecs(F32, std::nullopt, /*descending=*/false,
                                     se::CudaComputeCapability(3, 0)),
+      StatusIs(absl::StatusCode::kFailedPrecondition));
+  EXPECT_THAT(
+      GetCubSortSegmentedKernelSpecs(F32, std::nullopt, /*descending=*/false,
+                                     se::CudaComputeCapability(3, 0)),
       StatusIs(absl::StatusCode::kFailedPrecondition));
 }
 
@@ -1055,6 +1436,9 @@ TEST_F(CubSortKernelsTest, KernelSpecSupportMatchesCubSortTypesAcrossAllTypes) {
       check_support(
           GetCubSortOnesweepKernelSpecs(key_type, val_type, descending, cc_),
           "onesweep");
+      check_support(
+          GetCubSortSegmentedKernelSpecs(key_type, val_type, descending, cc_),
+          "segmented");
     }
   };
 

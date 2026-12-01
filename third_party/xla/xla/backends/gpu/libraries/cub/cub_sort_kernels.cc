@@ -308,4 +308,25 @@ absl::StatusOr<CubSortOnesweepKernelSpecs> GetCubSortOnesweepKernelSpecs(
   };
 }
 
+absl::StatusOr<CubSortSegmentedKernelSpecs> GetCubSortSegmentedKernelSpecs(
+    PrimitiveType key_type, std::optional<PrimitiveType> value_type,
+    bool descending,
+    const stream_executor::CudaComputeCapability& compute_capability) {
+  const internal::SortDirection direction =
+      descending ? internal::SortDirection::kDescending
+                 : internal::SortDirection::kAscending;
+  ABSL_ASSIGN_OR_RETURN(internal::CubSortTypeKernelRefs refs,
+                   GetTypeKernelRefs(key_type, value_type, direction));
+
+  ABSL_ASSIGN_OR_RETURN(stream_executor::KernelLoaderSpec primary,
+                   LoadCubinSpec(refs.segmented_primary, compute_capability));
+  ABSL_ASSIGN_OR_RETURN(stream_executor::KernelLoaderSpec alt,
+                   LoadCubinSpec(refs.segmented_alt, compute_capability));
+
+  return CubSortSegmentedKernelSpecs{
+      /*primary=*/std::move(primary),
+      /*alt=*/std::move(alt),
+  };
+}
+
 }  // namespace xla::gpu

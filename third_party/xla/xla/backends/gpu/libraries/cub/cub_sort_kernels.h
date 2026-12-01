@@ -42,6 +42,13 @@ struct CubSortOnesweepKernelSpecs {
   stream_executor::KernelLoaderSpec onesweep;
 };
 
+// Embedded KernelLoaderSpecs required to emit a multi-pass uniform segmented
+// radix sort (primary and alternate radix bit widths).
+struct CubSortSegmentedKernelSpecs {
+  stream_executor::KernelLoaderSpec primary;
+  stream_executor::KernelLoaderSpec alt;
+};
+
 // Returns the embedded KernelLoaderSpec for the unified SingleTile radix sort
 // kernel (handling both unbatched and batched segments whose segment size fits
 // within `CubRadixSortPolicySpec::single_tile.tile_items()`).
@@ -114,6 +121,39 @@ GetCubSortSingleTileKernelSpec(
 //   of each pass; every non-final `portion_num_items` must be an exact multiple
 //   of `policy.onesweep.tile_items()`.
 absl::StatusOr<CubSortOnesweepKernelSpecs> GetCubSortOnesweepKernelSpecs(
+    PrimitiveType key_type, std::optional<PrimitiveType> value_type,
+    bool descending,
+    const stream_executor::CudaComputeCapability& compute_capability);
+
+// Returns the embedded KernelLoaderSpecs (`primary` and `alt` radix bit-width
+// policies) for a multi-pass uniform-segment batched radix sort.
+//
+// Prefers the single-architecture CUBIN ELF matching `compute_capability`,
+// falling back to the fatbinary under the same PTX policy-tier validation as
+// `GetCubSortSingleTileKernelSpec`.
+//
+// Kernel ABI (shared by `primary` and `alt`):
+// - Keys-only (arity 5): `(const Key* __restrict__ keys_in,
+//                          Key* __restrict__ keys_out,
+//                          int32_t segment_size,
+//                          int32_t current_bit,
+//                          int32_t pass_bits)`
+// - Pairs (arity 7):     `(const Key* __restrict__ keys_in,
+//                          Key* __restrict__ keys_out,
+//                          const Value* __restrict__ values_in,
+//                          Value* __restrict__ values_out,
+//                          int32_t segment_size,
+//                          int32_t current_bit,
+//                          int32_t pass_bits)`
+// Launch geometry per pass: `BlockDim(num_segments)`,
+// `ThreadDim(policy.segmented.block_threads)` for `primary`
+// (`1 <= pass_bits <= policy.segmented.radix_bits`) or
+// `ThreadDim(policy.alt_segmented.block_threads)` for `alt`
+// (`1 <= pass_bits <= policy.alt_segmented.radix_bits`). Each thread block
+// sorts segment `blockIdx.x` at element offset `blockIdx.x * segment_size`
+// (with `segment_size <= MaxCudaCubSortSegmentedSegmentSize(...)`). Input and
+// output buffers must be non-aliasing (`__restrict__`).
+absl::StatusOr<CubSortSegmentedKernelSpecs> GetCubSortSegmentedKernelSpecs(
     PrimitiveType key_type, std::optional<PrimitiveType> value_type,
     bool descending,
     const stream_executor::CudaComputeCapability& compute_capability);
