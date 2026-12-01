@@ -1,0 +1,30 @@
+// RUN: fusion_to_triton %s | FileCheck %s
+// RUN: triton_test_correctness %s
+
+fusion {
+  lhs = u32[8]{0} parameter(0)
+  rhs = u32[8]{0} parameter(1)
+  ROOT result = u32[8]{0} shift-right-logical(lhs, rhs)
+}
+// CHECK-DAG: %[[BW:.*]] = arith.constant dense<32> : tensor<8xi32>
+// CHECK-DAG: %[[ZERO:.*]] = arith.constant dense<0> : tensor<8xi32>
+// CHECK: %[[LHS:.*]] = xtile.extract %arg0[{{.*}}] [8] [1] : memref<8xi32> -> tensor<8xi32>
+// CHECK: %[[RHS:.*]] = xtile.extract %arg1[{{.*}}] [8] [1] : memref<8xi32> -> tensor<8xi32>
+// CHECK-DAG: %[[CMP:.*]] = arith.cmpi ult, %[[RHS]], %[[BW]] : tensor<8xi32>
+// CHECK-DAG: %[[SHR:.*]] = arith.shrui %[[LHS]], %[[RHS]] : tensor<8xi32>
+// CHECK: arith.select %[[CMP]], %[[SHR]], %[[ZERO]] : tensor<8xi1>, tensor<8xi32>
+
+ENTRY main {
+  lhs = u32[8]{0} constant({2147483649, 2147483647, 2147483648, 1, 2147483649, 2147483647, 2147483649, 4294967295})
+  rhs = u32[8]{0} constant({0, 1, 31, 31, 32, 32, 64, 4294967295})
+  ROOT fusion = u32[8]{0} fusion(lhs, rhs), kind=kCustom, calls=fusion,
+    backend_config={
+      "fusion_backend_config":{
+        "kind":"__triton",
+        "block_level_fusion_config":{
+          "output_tiles":[{"sizes":["8"]}],
+          "num_warps":"1",
+          "num_ctas":"1",
+          "num_stages":"1",
+          "is_tma_allowed":false}}}
+}
