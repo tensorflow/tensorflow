@@ -132,8 +132,8 @@ class ExhaustiveOpTestBase : public ClientLibraryTestRunnerMixin<
   // absolute, relative, and distance errors. In addition, in an effort to
   // reduce output log size, this will trigger an ASSERT failure to early
   // return from a test at the first failure.
-  template <typename Callable,
-            std::enable_if_t<std::is_invocable_r_v<void, Callable>, int> = 0>
+  template <typename Callable>
+    requires std::is_invocable_r_v<void, Callable>
   void EnableDebugLoggingForScope(Callable&& work) {
     should_emit_debug_logging_ = true;
     work();
