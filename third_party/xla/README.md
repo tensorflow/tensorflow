@@ -47,3 +47,38 @@ If you'd like to contribute to XLA, review
 While under TensorFlow governance, all community spaces for SIG OpenXLA are
 subject to the
 [TensorFlow Code of Conduct](https://github.com/tensorflow/tensorflow/blob/master/CODE_OF_CONDUCT.md).
+
+## CI Checks
+
+Status of GitHub Actions checks evaluated on pull requests and internal
+submissions. Any GitHub Actions check not listed below (such as nightly,
+postsubmit, multi-device, ASAN, or formatting checks) is non-blocking for
+submission.
+
+<!-- BEGIN_CI_STATUS_TABLE -->
+| Check | Status |
+| --- | --- |
+| `XLA Linux ARM64 CPU` | Blocking |
+| `XLA Linux X86 GPU ONEAPI` | Non-blocking |
+| `XLA Linux x86 AMD Instinct GPU` | Blocking |
+| `XLA Linux x86 CPU` | Blocking |
+| `XLA Linux x86 CPU WORKSPACE` | Blocking |
+| `XLA Linux x86 GPU Hermetic ROCm` | Blocking |
+| `XLA Linux x86 GPU T4` | Blocking |
+| `XLA Windows x86 CPU` | Blocking |
+| `JAX Linux x86 AMD Instinct GPU` | Blocking |
+| `JAX Linux x86 CPU Bzlmod` | Blocking |
+| `JAX Linux x86 GPU T4` | Blocking |
+| `JAX Windows x86 CPU` | Blocking |
+| `GitHub Actions Security Analysis` | Blocking |
+| `actionlint` | Blocking |
+| `bazel-query` | Blocking |
+| `bazel-tags` | Blocking |
+| `buildifier-lint` | Blocking |
+| `clang-tidy-cuda` | Non-blocking |
+| `dwyu` | Non-blocking |
+| `license-check` | Non-blocking |
+| `no-cuda-only-targets-in-rocm-build` | Blocking |
+| `no-gpu-targets-in-cpu-build` | Blocking |
+| `no-rocm-only-targets-in-cuda-build` | Blocking |
+<!-- END_CI_STATUS_TABLE -->
