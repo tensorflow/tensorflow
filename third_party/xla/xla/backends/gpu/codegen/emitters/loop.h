@@ -37,11 +37,9 @@ namespace gpu {
 // Generic loop fusion.
 class LoopFusion final : public MlirKernelEmitter {
  public:
-  explicit LoopFusion(const HloFusionAnalysis& analysis,
-                      bool unroll_small_inputs = false)
+  explicit LoopFusion(const HloFusionAnalysis& analysis)
       : analysis_(analysis),
-        unroll_factor_(ComputeLoopFusionConfig(analysis, unroll_small_inputs)) {
-  }
+        unroll_factor_(ComputeLoopFusionConfig(analysis)) {}
   LaunchDimensions launch_dimensions() const override;
   int unroll_factor() const override { return unroll_factor_; }
   bool WritesOutputsContiguously() const override { return true; }

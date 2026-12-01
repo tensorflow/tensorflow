@@ -64,8 +64,6 @@ class ThreadBlockSpecializedFusion : public KernelFusionInterface {
     Kind kind = Kind::kLeaf;
     const HloFusionInstruction* fusion = nullptr;
     LaunchDimensions launch_dims;
-    // Whether small leaf fusions should be unrolled/vectorized.
-    bool unroll_small_fusions = false;
     std::vector<int64_t> input_arg_indices;
     std::vector<int64_t> output_arg_indices;
     std::vector<NestedKernelSpec> children;
@@ -74,7 +72,7 @@ class ThreadBlockSpecializedFusion : public KernelFusionInterface {
   explicit ThreadBlockSpecializedFusion(const HloFusionAnalysis& analysis);
 
   static std::unique_ptr<MlirKernelEmitter> CreateNativeNestedEmitter(
-      const HloFusionAnalysis& nested_analysis, bool unroll_small_fusions);
+      const HloFusionAnalysis& nested_analysis);
 
   LaunchDimensions launch_dimensions() const override {
     return root_spec_.launch_dims;
