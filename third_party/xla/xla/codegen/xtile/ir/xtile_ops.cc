@@ -38,7 +38,10 @@ limitations under the License.
 #include "mlir/IR/Value.h"
 #include "mlir/Interfaces/CallInterfaces.h"
 #include "mlir/Interfaces/FunctionImplementation.h"
+#include "mlir/Interfaces/LoopLikeInterface.h"
 #include "mlir/Support/LLVM.h"
+#include "mlir/Support/WalkResult.h"
+#include "xla/codegen/xtile/ir/xtile_attrs.h"
 
 #define GET_OP_CLASSES
 #include "xla/codegen/xtile/ir/xtile_interface_ops.cc.inc"
@@ -290,6 +293,61 @@ mlir::LogicalResult KernelEpochOp::verify() {
         "at most one xtile.kernel_epoch is allowed per entry function");
   }
   return mlir::success();
+}
+
+mlir::LogicalResult BarrierOp::verify() {
+  // Barriers may sit in nested regions, so search all ancestors.
+  auto entry = (*this)->getParentOfType<EntryFuncOp>();
+  if (!entry || !entry.getHasSignalBuffer() || !entry.getHasRank()) {
+    return emitOpError(
+        "requires an enclosing entry function with a signal buffer and rank");
+  }
+  if (getSignalBuffers() != entry.getSignalBuffer()) {
+    return emitOpError(
+        "expected the signal buffer of the parent entry function");
+  }
+  if (getRank() != entry.getRank()) {
+    return emitOpError("expected the rank of the parent entry function");
+  }
+  if (!getEpoch().getDefiningOp<KernelEpochOp>()) {
+    return emitOpError("expected epoch to be produced by xtile.kernel_epoch");
+  }
+  if ((*this)->getParentOfType<mlir::LoopLikeOpInterface>()) {
+    return emitOpError("cannot be nested inside a loop");
+  }
+  if (getBarrierMode() == BarrierMode::kSymmetric) {
+    if (getSignalSlot() || getSignalStride() != 0) {
+      return emitOpError(
+          "symmetric barrier_mode requires signal_slot to be omitted and "
+          "signal_stride to be 0");
+    }
+  } else if (getSignalStride() == 0 || !getSignalSlot()) {
+    return emitOpError(
+        "asymmetric barrier_mode requires a positive signal_stride and a "
+        "signal_slot");
+  }
+  // Pairwise and consumer_symmetric write target_block slots that alias with
+  // other modes or strides on the same program.
+  auto is_exclusive = [](BarrierMode mode) {
+    return mode == BarrierMode::kPairwiseSymmetric ||
+           mode == BarrierMode::kConsumerSymmetric;
+  };
+  mlir::LogicalResult conflict = mlir::success();
+  entry.walk([&](BarrierOp other) {
+    if (other == *this) {
+      return mlir::WalkResult::interrupt();
+    }
+    if ((is_exclusive(getBarrierMode()) ||
+         is_exclusive(other.getBarrierMode())) &&
+        (getBarrierMode() != other.getBarrierMode() ||
+         getSignalStride() != other.getSignalStride())) {
+      conflict = emitOpError(
+          "incompatible barrier mode or signal_stride in entry function");
+      return mlir::WalkResult::interrupt();
+    }
+    return mlir::WalkResult::advance();
+  });
+  return conflict;
 }
 
 mlir::LogicalResult MemRefBitcastOp::verify() {

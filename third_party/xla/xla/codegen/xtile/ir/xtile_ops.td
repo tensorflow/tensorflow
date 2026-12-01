@@ -316,6 +316,55 @@ def KernelEpochOp : XTile_Op<"kernel_epoch", [
   let hasVerifier = 1;
 }
 
+def BarrierOp : XTile_Op<"barrier"> {
+  let summary = "Syncs this program with the matching programs on peer GPUs.";
+  let description = [{
+    Signals matching programs on peer GPUs and waits for their signals so
+    earlier writes are visible to peers after the barrier. Mirrors
+    `triton_xla.block_barrier`; `world_size` is the size of `signal_buffers`.
+
+    The signal value is `epoch + barrier_index`, where `epoch` comes from
+    `xtile.kernel_epoch` and each barrier takes the next index (0, 1, ...).
+
+    `barrier_mode` picks the peers (full rules on `triton_xla.block_barrier`):
+    - `symmetric`: `pid` syncs with `pid` on every GPU (`signal_slot` omitted,
+      `signal_stride = 0`).
+    - `consumer_symmetric`, `producer_symmetric`, `pairwise_symmetric`:
+      programs `signal_stride` apart share a tile, identified by `signal_slot`
+      in `[0, world_size)` (`signal_stride > 0` and `signal_slot` required).
+
+    May sit in nested regions (not inside loops, since `barrier_index` is
+    static) and must use the entry function's signal buffer and rank. Barriers
+    on the same program cannot mix `pairwise_symmetric` or `consumer_symmetric`
+    with another mode or a different `signal_stride`. Declares no memory
+    effects (MLIR assumes unknown effects).
+
+    Example (2 GPUs):
+
+    ```mlir
+    xtile.barrier %signal, %rank, %epoch, %slot <barrier_mode =
+        pairwise_symmetric, signal_stride = 8, barrier_index = 0>
+        : memref<2xi64>
+    ```
+  }];
+  let arguments = (ins
+    MemRefRankOf<[I64], [1]>:$signal_buffers,
+    Index:$rank,
+    Index:$epoch,
+    Optional<Index>:$signal_slot,
+    XTile_BarrierModeAttr:$barrier_mode,
+    DefaultValuedOptionalAttr<ConfinedAttr<I64Attr, [IntNonNegative]>, "0">:
+        $signal_stride,
+    ConfinedAttr<I64Attr, [IntNonNegative]>:$barrier_index
+  );
+  let results = (outs);
+  let assemblyFormat = [{
+    $signal_buffers `,` $rank `,` $epoch (`,` $signal_slot^)? prop-dict
+    attr-dict `:` type($signal_buffers)
+  }];
+  let hasVerifier = 1;
+}
+
 def MemRefBitcastOp : XTile_Op<"memref_bitcast",
                                [Pure, SameOperandsAndResultShape]> {
   let summary = "Reinterprets the element type of a memref.";

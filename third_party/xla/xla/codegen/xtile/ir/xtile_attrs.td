@@ -54,4 +54,22 @@ def XTile_CollectiveStrategyAttr :
   let assemblyFormat = "`<` $value `>`";
 }
 
+def XTile_BarrierMode : I32EnumAttr<
+    "BarrierMode",
+    "Which programs a barrier syncs with (see triton_xla.block_barrier).",
+    [
+      I32EnumAttrCase<"kSymmetric", 0, "symmetric">,
+      I32EnumAttrCase<"kConsumerSymmetric", 1, "consumer_symmetric">,
+      I32EnumAttrCase<"kProducerSymmetric", 2, "producer_symmetric">,
+      I32EnumAttrCase<"kPairwiseSymmetric", 3, "pairwise_symmetric">,
+    ]> {
+  let genSpecializedAttr = 0;
+  let cppNamespace = "::xla::xtile";
+}
+
+def XTile_BarrierModeAttr :
+    EnumAttr<XTileDialect, XTile_BarrierMode, "barrier_mode"> {
+  let assemblyFormat = "`<` $value `>`";
+}
+
 #endif // XLA_CODEGEN_XTILE_IR_XTILE_ATTRS
