@@ -29,6 +29,7 @@ limitations under the License.
 #include "absl/status/status.h"
 #include "absl/strings/str_format.h"
 #include "absl/strings/str_join.h"
+#include "xla/pjrt/proto/strided_gather.pb.h"
 #include "xla/pjrt/transpose.h"
 #include "xla/util.h"
 
@@ -138,6 +139,16 @@ class StridedGather {
   // Validates that all accessed byte ranges in the gather lie within
   // [0, buffer_size).
   absl::Status ValidateBounds(int64_t buffer_size) const;
+
+  // Serializes this gather's canonical `Spec` into a new `StridedGatherProto`.
+  StridedGatherProto ToProto() const;
+
+  // Serializes this gather's canonical `Spec` into `proto`, clearing any
+  // existing fields.
+  void ToProto(StridedGatherProto* proto) const;
+
+  // Constructs a `StridedGather` from `proto`, canonicalizing its fields.
+  static StridedGather FromProto(const StridedGatherProto& proto);
 
   // Returns a range view over the contiguous byte chunks of the source buffer.
   ChunkRange chunks() const ABSL_ATTRIBUTE_LIFETIME_BOUND;

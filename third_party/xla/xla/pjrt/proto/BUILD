@@ -95,6 +95,12 @@ tf_proto_library(
 )
 
 tf_proto_library(
+    name = "strided_gather_proto",
+    srcs = ["strided_gather.proto"],
+    visibility = ["//visibility:public"],
+)
+
+tf_proto_library(
     name = "topology_description_proto",
     srcs = ["topology_description.proto"],
     compatible_with = (get_compatible_with_libtpu_portable() + get_compatible_with_portable()),

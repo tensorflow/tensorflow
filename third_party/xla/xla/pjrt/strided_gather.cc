@@ -144,6 +144,36 @@ absl::Status StridedGather::ValidateBounds(int64_t buffer_size) const {
   return absl::OkStatus();
 }
 
+StridedGatherProto StridedGather::ToProto() const {
+  StridedGatherProto proto;
+  ToProto(&proto);
+  return proto;
+}
+
+void StridedGather::ToProto(StridedGatherProto* proto) const {
+  proto->Clear();
+  proto->set_element_size(spec_.element_size);
+  proto->set_src_byte_offset(spec_.src_byte_offset);
+  proto->set_src_byte_size(spec_.src_byte_size);
+  if (spec_.element_size > 0) {
+    proto->mutable_counts()->Assign(spec_.counts.begin(), spec_.counts.end());
+    proto->mutable_src_byte_strides()->Assign(spec_.src_byte_strides.begin(),
+                                              spec_.src_byte_strides.end());
+  }
+}
+
+StridedGather StridedGather::FromProto(const StridedGatherProto& proto) {
+  return StridedGather(Spec{
+      /*element_size=*/proto.element_size(),
+      /*counts=*/DimensionVector(proto.counts().begin(), proto.counts().end()),
+      /*src_byte_offset=*/proto.src_byte_offset(),
+      /*src_byte_size=*/proto.src_byte_size(),
+      /*src_byte_strides=*/
+      std::vector<int64_t>(proto.src_byte_strides().begin(),
+                           proto.src_byte_strides().end()),
+  });
+}
+
 void StridedGather::CreateTransposePlan(
     absl::FunctionRef<void(const TransposePlan::Options&)> create_fn) const {
   // `xla::TransposePlan` only supports power-of-two `elem_size_in_bytes` up to
