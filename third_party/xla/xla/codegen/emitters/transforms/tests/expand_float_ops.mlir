@@ -264,3 +264,49 @@ module {
 // CHECK-LABEL: @minimumf_f8
 // CHECK-NOT: arith.minimumf {{.*}}f8E4M3FN
 // CHECK: arith.minimumf {{.*}} : f32
+
+// -----
+
+module {
+  func.func @e5m3fnu_abs(%arg0: f8E5M3FNU) -> f8E5M3FNU {
+    %ret = math.absf %arg0 : f8E5M3FNU
+    return %ret : f8E5M3FNU
+  }
+}
+
+// CHECK-LABEL: @e5m3fnu_abs
+// CHECK-NOT: math.absf
+// CHECK: return %arg0
+
+// -----
+
+module {
+  func.func @e5m3fnu_cmpf_zero(%arg0: f8E5M3FNU) -> i1 {
+    %zero = arith.constant 0.0 : f8E5M3FNU
+    %ret = arith.cmpf une, %arg0, %zero : f8E5M3FNU
+    return %ret : i1
+  }
+}
+
+// CHECK-LABEL: @e5m3fnu_cmpf_zero
+// CHECK-NOT: arith.cmpf
+// CHECK-NOT: arith.andi
+// CHECK-DAG: %[[C0:.*]] = arith.constant 0 : i8
+// CHECK-DAG: %[[BITS:.*]] = arith.bitcast %arg0 : f8E5M3FNU to i8
+// CHECK: %[[RES:.*]] = arith.cmpi ne, %[[BITS]], %[[C0]] : i8
+// CHECK: return %[[RES]]
+
+// -----
+
+module {
+  func.func @e5m3fnu_trunc_ext(%arg0: f32) -> f32 {
+    %f8 = arith.truncf %arg0 : f32 to f8E5M3FNU
+    %f32 = arith.extf %f8 : f8E5M3FNU to f32
+    return %f32 : f32
+  }
+}
+
+// CHECK-LABEL: @e5m3fnu_trunc_ext
+// CHECK-NOT: arith.truncf
+// CHECK-NOT: arith.extf
+// CHECK: return %{{.*}} : f32

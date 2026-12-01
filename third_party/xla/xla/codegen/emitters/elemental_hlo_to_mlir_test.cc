@@ -1408,6 +1408,44 @@ TEST_F(ElementalHloToMlirTest, ConvertToUnsigned) {
   )"));
 }
 
+TEST_F(ElementalHloToMlirTest, ConvertF8E5M3FNUToSigned) {
+  EXPECT_OK(Run(R"(
+    ENTRY main {
+      p0 = f8e5m3fnu[4] parameter(0)
+      ROOT convert = s32[4] convert(p0)
+    })",
+                R"(
+    // CHECK:      @main_convert(
+    // CHECK:        arith.fptosi %{{.*}} : f8E5M3FNU to i32
+    // CHECK-NOT:    arith.cmpf ole
+    // CHECK:        arith.cmpf uno
+  )"));
+  EXPECT_OK(Run(R"(
+    ENTRY main {
+      p0 = f8e5m3fnu[4] parameter(0)
+      ROOT convert = s8[4] convert(p0)
+    })",
+                R"(
+    // CHECK:      @main_convert(
+    // CHECK:        arith.fptosi %{{.*}} : f8E5M3FNU to i8
+    // CHECK-NOT:    arith.cmpf ole
+    // CHECK:        arith.cmpf oge
+  )"));
+}
+
+TEST_F(ElementalHloToMlirTest, ConvertF8E5M3FNUToF8E8M0FNU) {
+  EXPECT_OK(Run(R"(
+    ENTRY main {
+      p0 = f8e5m3fnu[4] parameter(0)
+      ROOT convert = f8e8m0fnu[4] convert(p0)
+    })",
+                R"(
+    // CHECK:      @main_convert(
+    // CHECK:        %[[F32:.*]] = arith.extf %{{.*}} : f8E5M3FNU to f32
+    // CHECK:        arith.truncf %[[F32]] : f32 to f8E8M0FNU
+  )"));
+}
+
 TEST_F(ElementalHloToMlirTest, ConvertS8ToPred) {
   // Both s8 and pred are represented as i8, but a conversion is still needed.
   EXPECT_OK(Run(R"(

@@ -773,8 +773,8 @@ inline Value mapConvertOpToStdScalarOp(Location loc, ArrayRef<Type> targetTypes,
     auto dst = mlir::cast<FloatType>(targetType);
     if (sourceType.getIntOrFloatBitWidth() == dst.getWidth()) {
       // There are no ops for conversions between floats of equal width, so we
-      // go through the next-larger standard type.
-      sourceType = dst.getWidth() == 8 ? b->getF16Type() : b->getF32Type();
+      // go through f32 (f16 is too narrow for e.g. f8E5M3FNU and f8E8M0FNU).
+      sourceType = b->getF32Type();
       mlir::Type extType = sourceType;
       if (mlir::ShapedType shapedType =
               mlir::dyn_cast<mlir::ShapedType>(src.getType())) {

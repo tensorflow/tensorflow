@@ -182,8 +182,8 @@ absl::StatusOr<HloInstruction*> ComparisonExpander::ExpandInstruction(
     return new_compare;
   }
 
-  if (compare_type != F8E8M0FNU) {
-    int64_t bit_width = primitive_util::BitWidth(lhs->shape().element_type());
+  int64_t bit_width = primitive_util::BitWidth(compare_type);
+  if (primitive_util::IsSigned(compare_type)) {
     PrimitiveType signed_type =
         primitive_util::SignedIntegralTypeForBitWidth(bit_width);
     auto signed_shape = ShapeUtil::ChangeElementType(lhs->shape(), signed_type);
@@ -208,11 +208,14 @@ absl::StatusOr<HloInstruction*> ComparisonExpander::ExpandInstruction(
     rhs = BitcastConvertFloatingPointToIntegral(computation, rhs, zero_value,
                                                 min_value, max_value);
   } else {
-    auto int8_shape = ShapeUtil::ChangeElementType(lhs->shape(), U8);
+    PrimitiveType unsigned_type =
+        primitive_util::UnsignedIntegralTypeForBitWidth(bit_width);
+    auto unsigned_shape =
+        ShapeUtil::ChangeElementType(lhs->shape(), unsigned_type);
     lhs = computation->AddInstruction(
-        HloInstruction::CreateBitcastConvert(int8_shape, lhs));
+        HloInstruction::CreateBitcastConvert(unsigned_shape, lhs));
     rhs = computation->AddInstruction(
-        HloInstruction::CreateBitcastConvert(int8_shape, rhs));
+        HloInstruction::CreateBitcastConvert(unsigned_shape, rhs));
   }
 
   auto new_compare = computation->AddInstruction(HloInstruction::CreateCompare(
