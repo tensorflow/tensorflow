@@ -3861,15 +3861,6 @@ xla_cc_test(
 )
 
 cc_library(
-    name = "layout_normalization",
-    hdrs = ["layout_normalization.h"],
-    tags = if_google(["avoid_dep"]),
-    deps = [
-        "//xla/hlo/transforms/simplifiers:layout_normalization",
-    ],
-)
-
-cc_library(
     name = "gather_scatter_utils",
     srcs = ["gather_scatter_utils.cc"],
     hdrs = ["gather_scatter_utils.h"],

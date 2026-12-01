@@ -1276,18 +1276,6 @@ xla_test(
     ],
 )
 
-xla_test(
-    name = "conv_layout_normalization_test",
-    srcs = ["conv_layout_normalization_test.cc"],
-    backends = GPU_DEFAULT_BACKENDS,
-    deps = [
-        "//xla/backends/gpu/tests:hlo_pjrt_gpu_test_base",
-        "//xla/stream_executor:device_description",
-        "//xla/stream_executor/cuda:cuda_compute_capability",
-        "@com_google_googletest//:gtest_main",
-    ],
-)
-
 xla_cc_test(
     name = "gpu_float_support_test",
     srcs = ["gpu_float_support_test.cc"],
@@ -1359,25 +1347,6 @@ xla_cc_test(
         "//xla/tests:xla_internal_test_main",
         "@com_google_absl//absl/log:check",
         "@com_google_googletest//:gtest",
-    ],
-)
-
-cc_library(
-    name = "conv_layout_normalization",
-    srcs = ["conv_layout_normalization.cc"],
-    hdrs = ["conv_layout_normalization.h"],
-    deps = [
-        ":cublas_cudnn",
-        "//xla:shape_util",
-        "//xla:status_macros",
-        "//xla:util",
-        "//xla:xla_data_proto_cc",
-        "//xla/hlo/ir:hlo",
-        "//xla/service:hlo_creation_utils",
-        "@com_google_absl//absl/status:status_macros",
-        "@com_google_absl//absl/status:statusor",
-        "@tsl//tsl/platform:protobuf",
-        "@tsl//tsl/platform:statusor",
     ],
 )
 
