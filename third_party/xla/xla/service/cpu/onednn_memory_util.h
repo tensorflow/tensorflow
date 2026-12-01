@@ -24,11 +24,7 @@ limitations under the License.
 #include "absl/status/statusor.h"
 #include "oneapi/dnnl/dnnl.hpp"
 #include "oneapi/dnnl/dnnl_common_types.h"
-#include "llvm/IR/IRBuilder.h"
-#include "llvm/IR/Instructions.h"
-#include "llvm/IR/Value.h"
 #include "xla/literal.h"
-#include "xla/service/llvm_ir/ir_array.h"
 #include "xla/shape.h"
 #include "xla/xla_data.pb.h"
 
@@ -37,12 +33,6 @@ namespace cpu {
 
 static const int kOneDnnMaxNDims = DNNL_MAX_NDIMS;
 
-struct StackAlloca {
-  llvm::IRBuilderBase* builder;
-  llvm::Value* value;
-  void EmitLifetimeEnd() { builder->CreateLifetimeEnd(value); }
-};
-
 // Declare as opaque to put structure definition together with dependant code.
 struct MemrefInfoPOD;
 using MemrefInfoHandler = std::shared_ptr<MemrefInfoPOD>;
@@ -50,9 +40,6 @@ using MemrefInfoHandler = std::shared_ptr<MemrefInfoPOD>;
 MemrefInfoHandler CreateMemrefInfoFromLiteral(const Literal* literal);
 
 MemrefInfoHandler CreateMemrefFromShape(const Shape& shape, const void* buf);
-
-StackAlloca GetAllocaAndEmitMemrefInfo(llvm::IRBuilderBase& builder,
-                                       const llvm_ir::IrArray& ir_array);
 
 inline dnnl::memory::data_type ToOneDnnDataType(PrimitiveType ptype) {
   using dt = dnnl::memory::data_type;

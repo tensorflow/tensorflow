@@ -312,49 +312,6 @@ TEST_F(LLVMSPIRVTest, AddRangeMetadataTest) {
   EXPECT_TRUE(GetMetadataValue(metadata_tuple, 1)->getType()->isIntegerTy(64));
 }
 
-// Tests for CreateCpuFunction and the xla_cpu_ftz flag.
-class CreateCpuFunctionTest : public ::testing::Test {};
-
-TEST_F(CreateCpuFunctionTest, FtzEnabledAddsDenormalAttribute) {
-  llvm::LLVMContext context;
-  llvm::Module module("test", context);
-
-  HloModuleConfig config;
-  auto debug_options = config.debug_options();
-  debug_options.set_xla_cpu_ftz(true);
-  config.set_debug_options(debug_options);
-
-  llvm::FunctionType* fn_type =
-      llvm::FunctionType::get(llvm::Type::getVoidTy(context), false);
-
-  llvm::Function* fn = CreateCpuFunction(
-      fn_type, llvm::GlobalValue::ExternalLinkage, config, "test_fn", &module);
-
-  ASSERT_NE(fn, nullptr);
-  EXPECT_TRUE(fn->hasFnAttribute("denormal-fp-math"));
-  EXPECT_EQ(fn->getFnAttribute("denormal-fp-math").getValueAsString(),
-            "preserve-sign");
-}
-
-TEST_F(CreateCpuFunctionTest, FtzDisabledOmitsDenormalAttribute) {
-  llvm::LLVMContext context;
-  llvm::Module module("test", context);
-
-  HloModuleConfig config;
-  auto debug_options = config.debug_options();
-  debug_options.set_xla_cpu_ftz(false);
-  config.set_debug_options(debug_options);
-
-  llvm::FunctionType* fn_type =
-      llvm::FunctionType::get(llvm::Type::getVoidTy(context), false);
-
-  llvm::Function* fn = CreateCpuFunction(
-      fn_type, llvm::GlobalValue::ExternalLinkage, config, "test_fn", &module);
-
-  ASSERT_NE(fn, nullptr);
-  EXPECT_FALSE(fn->hasFnAttribute("denormal-fp-math"));
-}
-
 }  // namespace
 
 }  // namespace xla::llvm_ir

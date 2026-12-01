@@ -715,6 +715,50 @@ TEST_F(ElementalHloToMlirTest, DotWithBF16Type) {
   )"));
 }
 
+TEST_F(ElementalHloToMlirTest, DotWithF16TypeAndF32AccumulatorAlgorithm) {
+  EXPECT_OK(Run(R"(
+    ENTRY main {
+      p0 = f16[3, 4] parameter(0)
+      p1 = f16[4, 5] parameter(1)
+      ROOT dot = f16[3, 5] dot(p0, p1), lhs_contracting_dims={1},
+        rhs_contracting_dims={0}, algorithm=dot_f16_f16_f32
+    })",
+                R"(
+    // CHECK:      @main_dot(
+    // CHECK-SAME: %[[A:.*]]: tensor<3x4xf16>, %[[B:.*]]: tensor<4x5xf16>,
+    // CHECK-SAME: %[[I:.*]]: index {xla.range = [0 : index, 2 : index]},
+    // CHECK-SAME: %[[J:.*]]: index {xla.range = [0 : index, 4 : index]})
+    // CHECK-SAME: -> f16
+    // CHECK-DAG:    %[[ACCUM_INIT:.*]] = arith.constant 0.000000e+00 : f32
+    // CHECK:        %[[FOR0:.*]] = scf.for %[[K:.*]] = {{.*}} iter_args(%[[ACCUM:.*]] = %[[ACCUM_INIT]]) -> (f32) {
+    // CHECK:          %[[MULF0:.*]] = arith.mulf %{{.*}}, %{{.*}} : f16
+    // CHECK:          %[[MULF_EXT:.*]] = arith.extf %[[MULF0]] : f16 to f32
+    // CHECK:          %[[ADDF0:.*]] = arith.addf %[[ACCUM]], %[[MULF_EXT]] : f32
+    // CHECK:        %[[FOR0_F16:.*]] = arith.truncf %[[FOR0]] : f32 to f16
+    // CHECK:        return %[[FOR0_F16]] : f16
+  )"));
+}
+
+TEST_F(ElementalHloToMlirTest, DotWithF64Algorithm) {
+  EXPECT_OK(Run(R"(
+    ENTRY main {
+      p0 = f64[3, 4] parameter(0)
+      p1 = f64[4, 5] parameter(1)
+      ROOT dot = f64[3, 5] dot(p0, p1), lhs_contracting_dims={1},
+        rhs_contracting_dims={0}, algorithm=dot_f64_f64_f64
+    })",
+                R"(
+    // CHECK:      @main_dot(
+    // CHECK-SAME: %[[A:.*]]: tensor<3x4xf64>, %[[B:.*]]: tensor<4x5xf64>,
+    // CHECK-SAME: -> f64
+    // CHECK-DAG:    %[[ACCUM_INIT:.*]] = arith.constant 0.000000e+00 : f64
+    // CHECK:        %[[FOR0:.*]] = scf.for %[[K:.*]] = {{.*}} iter_args(%[[ACCUM:.*]] = %[[ACCUM_INIT]]) -> (f64) {
+    // CHECK:          %[[MULF0:.*]] = arith.mulf %{{.*}}, %{{.*}} : f64
+    // CHECK:          %[[ADDF0:.*]] = arith.addf %[[ACCUM]], %[[MULF0]] : f64
+    // CHECK:        return %[[FOR0]] : f64
+  )"));
+}
+
 TEST_F(ElementalHloToMlirTest, DotWithS32Type) {
   EXPECT_OK(Run(R"(
     ENTRY main {
