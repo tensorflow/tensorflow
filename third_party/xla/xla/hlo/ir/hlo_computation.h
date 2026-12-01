@@ -637,9 +637,6 @@ class HloComputation {
   bool operator==(const HloComputation& other) const {
     return Equal(other, true);
   }
-  bool operator!=(const HloComputation& other) const {
-    return !(*this == other);
-  }
 
   // Replaces old instruction with newly created instruction. Removes old
   // instruction from computation. Updates uses and root instruction.
@@ -1168,9 +1165,6 @@ class HloComputation {
     }
     bool operator==(const NeighborIterator& other) const {
       return it_ == other.it_;
-    }
-    bool operator!=(const NeighborIterator& other) const {
-      return it_ != other.it_;
     }
 
    private:

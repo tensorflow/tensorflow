@@ -599,8 +599,6 @@ class HloSharding {
     return *this == V3ToV2Sharding(*other.named_sharding_);
   }
 
-  bool operator!=(const HloSharding& other) const { return !(*this == other); }
-
   template <typename H>
   friend H AbslHashValue(H h, const HloSharding& sharding) {
     if (sharding.tuple_) {
@@ -827,10 +825,7 @@ class HloSharding {
           shard_as(shard_as),
           shard_like(shard_like) {}
 
-    bool operator==(const ShardGroup& rhs) const {
-      return shard_group_id == rhs.shard_group_id && shard_as == rhs.shard_as &&
-             shard_like == rhs.shard_like;
-    }
+    bool operator==(const ShardGroup& rhs) const = default;
 
     std::string ToString() const {
       std::ostringstream result;

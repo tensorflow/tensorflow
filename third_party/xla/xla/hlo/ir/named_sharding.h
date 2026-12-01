@@ -45,13 +45,7 @@ class NamedSharding {
  public:
   class DimensionSharding {
    public:
-    bool operator==(const DimensionSharding& other) const {
-      return axes_ == other.axes_ && is_closed_ == other.is_closed_;
-    }
-
-    bool operator!=(const DimensionSharding& other) const {
-      return !(*this == other);
-    }
+    bool operator==(const DimensionSharding& other) const = default;
 
     std::string ToString(const Mesh* mesh = nullptr) const;
 
@@ -114,10 +108,6 @@ class NamedSharding {
     // implicitly does not matter for the logical equivalence of the
     // sharding. This also matches the behavior in v2 sharding where
     // there is no concept of explicitly replicated axis.
-  }
-
-  bool operator!=(const NamedSharding& other) const {
-    return !(*this == other);
   }
 
   std::string ToString(bool include_metadata = false) const;

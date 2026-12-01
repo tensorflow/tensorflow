@@ -89,12 +89,7 @@ class Mesh {
     return axes_names_.empty() && device_assignment_.num_elements() == 1;
   }
 
-  bool operator==(const Mesh& other) const {
-    return device_assignment_ == other.device_assignment_ &&
-           axes_names_ == other.axes_names_;
-  }
-
-  bool operator!=(const Mesh& other) const { return !(*this == other); }
+  bool operator==(const Mesh& other) const = default;
 
   bool DeviceAssignmentEquals(const Mesh& other) const {
     return device_assignment_ == other.device_assignment_;
@@ -144,6 +139,8 @@ class AxisRef {
     int64_t size;
     int64_t next_pre_size() const { return pre_size * size; }
 
+    bool operator==(const SubAxis& other) const = default;
+
     template <typename H>
     friend H AbslHashValue(H h, const SubAxis& s) {
       return H::combine(std::move(h), s.pre_size, s.size);
@@ -164,21 +161,7 @@ class AxisRef {
     return sub_axis_info_.has_value() ? sub_axis_info_->pre_size : 1;
   }
 
-  bool operator==(const xla::AxisRef& other) const {
-    if (mesh_axis_index_ != other.mesh_axis_index_) {
-      return false;
-    }
-    if (sub_axis_info_.has_value() != other.sub_axis_info_.has_value()) {
-      return false;
-    }
-    if (sub_axis_info_.has_value()) {
-      return sub_axis_info_->pre_size == other.sub_axis_info_->pre_size &&
-             sub_axis_info_->size == other.sub_axis_info_->size;
-    }
-    return true;
-  }
-
-  bool operator!=(const xla::AxisRef& other) const { return !(*this == other); }
+  bool operator==(const xla::AxisRef& other) const = default;
 
   bool operator<(const AxisRef& other) const {
     if (mesh_axis_index_ != other.mesh_axis_index_) {

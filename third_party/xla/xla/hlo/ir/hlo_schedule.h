@@ -51,14 +51,7 @@ class HloInstructionSequence {
     }
   }
 
-  bool operator==(const HloInstructionSequence& other) const {
-    return instruction_sequence_ == other.instruction_sequence_ &&
-           id_sequence_ == other.id_sequence_;
-  }
-
-  bool operator!=(const HloInstructionSequence& other) const {
-    return !(*this == other);
-  }
+  bool operator==(const HloInstructionSequence& other) const = default;
 
   // Adds the instruction to the end of the sequence.
   void push_back(HloInstruction* instruction) {

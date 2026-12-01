@@ -46,8 +46,8 @@ struct OriginalArray {
   static OriginalArray FromProto(
       const xla::OriginalArrayProto& original_array_proto);
 
-  friend bool operator==(const OriginalArray& lhs, const OriginalArray& rhs);
-  friend bool operator!=(const OriginalArray& lhs, const OriginalArray& rhs);
+  friend bool operator==(const OriginalArray& lhs,
+                         const OriginalArray& rhs) = default;
   // Used for sorting OriginalArrays in canonical order.
   friend bool operator<(const OriginalArray& lhs, const OriginalArray& rhs) {
     if (lhs.instruction_name != rhs.instruction_name) {
@@ -127,10 +127,6 @@ class OriginalValue {
   bool IsTuple() const { return tree().IsTuple(); }
 
   bool operator==(const OriginalValue& other) const;
-
-  bool operator!=(const OriginalValue& other) const {
-    return !(*this == other);
-  }
 
   // Gets the call hierarchy string of the original call instructions
   // that this OriginalValue is associated with. Returns std::nullopt if this

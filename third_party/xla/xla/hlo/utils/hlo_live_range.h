@@ -107,9 +107,6 @@ class HloLiveRange {
     bool friend operator==(const LiveRangeBounds& a, const LiveRangeBounds& b) {
       return a.start == b.start && a.end == b.end;
     }
-    bool friend operator!=(const LiveRangeBounds& a, const LiveRangeBounds& b) {
-      return !(a == b);
-    }
   };
 
   std::string ToString() const;

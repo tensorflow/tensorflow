@@ -159,11 +159,6 @@ class HloInstructionIteratorBase {
     return a.current_ == b.current_;
   }
 
-  friend bool operator!=(const HloInstructionIteratorBase& a,
-                         const HloInstructionIteratorBase& b) {
-    return !(a == b);
-  }
-
  private:
   UnderlyingList* list_;
   int current_;
@@ -197,14 +192,8 @@ class HloInstructionUnwrappingIteratorBase {
   }
 
   friend bool operator==(const HloInstructionUnwrappingIteratorBase& a,
-                         const HloInstructionUnwrappingIteratorBase& b) {
-    return a.iter_ == b.iter_;
-  }
-
-  friend bool operator!=(const HloInstructionUnwrappingIteratorBase& a,
-                         const HloInstructionUnwrappingIteratorBase& b) {
-    return !(a == b);
-  }
+                         const HloInstructionUnwrappingIteratorBase& b) =
+      default;
 
  private:
   WrappedIter iter_;

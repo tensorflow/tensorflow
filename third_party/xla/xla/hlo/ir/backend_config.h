@@ -85,9 +85,6 @@ class BackendConfigWrapper {
 
   BackendConfigWrapper& operator=(BackendConfigWrapper&& other);
   bool operator==(const BackendConfigWrapper& other) const;
-  bool operator!=(const BackendConfigWrapper& other) const {
-    return !(*this == other);
-  }
 
   // Returns a reference to the raw string that corresponds to this backend
   // config.

@@ -61,15 +61,6 @@ OriginalArray OriginalArray::FromProto(
           ShapeIndex(original_array_proto.shape_index())};
 }
 
-bool operator==(const OriginalArray& lhs, const OriginalArray& rhs) {
-  return lhs.instruction_name == rhs.instruction_name &&
-         lhs.shape_index == rhs.shape_index;
-}
-
-bool operator!=(const OriginalArray& lhs, const OriginalArray& rhs) {
-  return !(lhs == rhs);
-}
-
 namespace {
 using Node = TupleTree<std::optional<OriginalArray>>::Node;
 
