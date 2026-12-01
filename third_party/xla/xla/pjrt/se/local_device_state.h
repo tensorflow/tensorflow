@@ -26,6 +26,7 @@ limitations under the License.
 #include <vector>
 
 #include "absl/base/thread_annotations.h"
+#include "absl/container/btree_map.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/functional/any_invocable.h"
 #include "absl/status/status.h"
@@ -102,7 +103,17 @@ class LocalDeviceState {
 
   // Options for stream creations.
   struct StreamOptions {
-    int priority = 0;
+    // Priorities of the compute streams of the device, in the platform's
+    // convention. The device creates one compute stream per distinct value.
+    // If empty, it creates one compute stream at the platform's default
+    // priority.
+    //
+    // `compute_stream()` is the compute stream with the numerically largest
+    // value, which is the lowest priority on CUDA and ROCm. The device creates
+    // its other streams, except the device-to-device streams, at the same
+    // priority. `AllocationModel` and the compute stream sync points only
+    // cover `compute_stream()`.
+    std::vector<int> compute_stream_priorities;
     int num_device_to_host_streams = 1;
     int num_device_to_device_streams = 1;
   };
@@ -138,10 +149,25 @@ class LocalDeviceState {
 
   EventPool& event_pool() { return event_pool_; }
 
-  se::Stream* compute_stream() const { return compute_stream_.get(); }
+  // The compute stream of the device. If the device has several compute
+  // streams, this is the one with the lowest priority: see
+  // `StreamOptions::compute_stream_priorities`.
+  se::Stream* compute_stream() const {
+    return compute_streams_.rbegin()->second.get();
+  }
   se::Stream* host_to_device_stream() const {
     return host_to_device_stream_.get();
   }
+
+  // Number of compute streams of this device.
+  int num_compute_streams() const {
+    return static_cast<int>(compute_streams_.size());
+  }
+
+  // Returns the compute stream that was created at the priority closest to
+  // `priority`. If two streams are equally close, returns the one with the
+  // smaller priority value, which is the higher priority on CUDA and ROCm.
+  se::Stream* ComputeStreamForPriority(int priority) const;
 
   // Returns a device to host stream. Allocates streams in a round-robin fashion
   // amongst the available streams.
@@ -268,7 +294,11 @@ class LocalDeviceState {
   LocalChipId local_hardware_id_;
   se::StreamExecutor* const executor_;
   LocalClient* const client_;
-  std::unique_ptr<se::Stream> compute_stream_;
+  // The compute streams, keyed by the priority value they were created at and
+  // ordered from the smallest value to the largest one. The last entry with
+  // the lowest priority (largest value) is the `compute_stream()`. The only
+  // stream of a device which doesn't set StreamOptions is keyed by 0.
+  absl::btree_map<int, std::unique_ptr<se::Stream>> compute_streams_;
   std::unique_ptr<se::Stream> host_to_device_stream_;
   std::vector<std::unique_ptr<se::Stream>> device_to_host_streams_;
   std::vector<std::unique_ptr<se::Stream>> device_to_device_streams_;
