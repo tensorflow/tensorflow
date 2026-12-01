@@ -2544,6 +2544,7 @@ tf_kernel_library(
         "transpose_functor_gpu.cu.cc",
         "transpose_functor.h",
     ],
+    local_defines = ["TF_TRANSPOSE_USE_HIGHWAY"],
     visibility = [":friends"],
     deps = [
         ":conv_2d",
@@ -2553,6 +2554,7 @@ tf_kernel_library(
         "//tensorflow/core:protos_all_cc",
         "@com_google_absl//absl/log",
         "@eigen_archive//:eigen3",
+        "@highway//:hwy",
     ],
     alwayslink = 1,
 )
@@ -2564,10 +2566,17 @@ tf_cc_test(
     deps = [
         ":transpose_functor",
         "//tensorflow/core:framework",
+        "//tensorflow/core:framework_internal_headers_lib",
         "//tensorflow/core:test",
         "//tensorflow/core:test_main",
         "//tensorflow/core/framework:tensor_testutil",
+        "//tensorflow/core/framework:types_proto_cc",
+        "//tensorflow/core/lib/core:threadpool",
+        "@com_google_absl//absl/container:inlined_vector",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/strings",
         "@com_google_absl//absl/types:span",
+        "@eigen_archive//:eigen3",
     ],
 )
 
