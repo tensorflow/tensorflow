@@ -27,6 +27,7 @@ limitations under the License.
 #include <vector>
 
 #include "absl/algorithm/container.h"
+#include "absl/base/attributes.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/container/inlined_vector.h"
@@ -507,6 +508,11 @@ struct SchedulerCostSources {
     Sources sources;
   };
 
+  absl::string_view SourceOf(Query query) const ABSL_ATTRIBUTE_LIFETIME_BOUND {
+    auto it = answers.find(query);
+    return it == answers.end() ? outermost : it->second;
+  }
+
   // The kName of the outermost estimator of the chain.
   absl::string_view outermost;
   // The number of queries being answered: the scheduler's, and those that
@@ -518,11 +524,6 @@ struct SchedulerCostSources {
   std::vector<Answer> delegated;
   // The sources of the answers given to the scheduler, joined by '+'.
   absl::flat_hash_map<Query, std::string> answers;
-
-  absl::string_view SourceOf(Query query) const {
-    auto it = answers.find(query);
-    return it == answers.end() ? outermost : it->second;
-  }
 };
 
 // Returns the sources of the answer that the estimator `source` gave to
