@@ -120,10 +120,8 @@ std::optional<LaunchDimensions> GetLaunchDimensions(
     }
     launch_dims = launch_config->launch_dimensions;
   } else if (std::unique_ptr<MlirKernelEmitter> emitter =
-                 // TODO(b/480040242): Consider unrolling small fusions in
-                 // grid-bound horizontal fusions as well.
-             ThreadBlockSpecializedFusion::CreateNativeNestedEmitter(
-                 analysis, /*unroll_small_fusions=*/false)) {
+                 ThreadBlockSpecializedFusion::CreateNativeNestedEmitter(
+                     analysis)) {
     launch_dims = emitter->launch_dimensions();
   } else {
     return std::nullopt;

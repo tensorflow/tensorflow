@@ -308,13 +308,18 @@ absl::StatusOr<Value> EmitSingleTileDot(mlir::ImplicitLocOpBuilder& b,
                                         const HloInstruction& instr,
                                         const DotDimensionNumbers& dim_nums,
                                         DotOperands dot_operands, bool is_cpu) {
-  PrecisionConfig::Algorithm algorithm = instr.precision_config().algorithm();
+  const PrecisionConfig& precision_config = instr.precision_config();
+  PrecisionConfig::Algorithm algorithm = precision_config.algorithm();
+  // An empty `operand_precision` is valid HLO and means DEFAULT precision for
+  // both operands.
+  auto operand_precision = [&](int operand) -> PrecisionConfig::Precision {
+    return operand < precision_config.operand_precision_size()
+               ? precision_config.operand_precision(operand)
+               : PrecisionConfig::DEFAULT;
+  };
   PrecisionSpec precision_spec{
-      algorithm,
-      XlaPrecisionToStableHloPrecision(
-          instr.precision_config().operand_precision(0)),
-      XlaPrecisionToStableHloPrecision(
-          instr.precision_config().operand_precision(1))};
+      algorithm, XlaPrecisionToStableHloPrecision(operand_precision(0)),
+      XlaPrecisionToStableHloPrecision(operand_precision(1))};
 
   ABSL_ASSIGN_OR_RETURN(std::optional<Type> force_operands_type,
                    GetForceOperandsType(b, instr, dot_operands));

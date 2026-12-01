@@ -28,16 +28,9 @@ limitations under the License.
 #include "absl/status/statusor.h"
 #include "absl/types/span.h"
 #include "oneapi/dnnl/dnnl.hpp"
-#include "llvm/IR/Constants.h"
-#include "llvm/IR/DerivedTypes.h"
-#include "llvm/IR/IRBuilder.h"
-#include "llvm/IR/Instructions.h"
-#include "llvm/IR/Intrinsics.h"
-#include "llvm/IR/Value.h"
 #include "xla/literal.h"
-#include "xla/service/llvm_ir/ir_array.h"
-#include "xla/service/llvm_ir/llvm_util.h"
 #include "xla/shape.h"
+#include "xla/shape_util.h"
 
 namespace xla {
 namespace cpu {
@@ -95,55 +88,6 @@ std::pair<std::vector<int64_t>, std::vector<int64_t>> GetDimsStrides(
     }
   }
   return std::make_pair(dims, strides);
-}
-
-StackAlloca GetAllocaAndEmitMemrefInfo(llvm::IRBuilderBase& builder,
-                                       const llvm_ir::IrArray& ir_array) {
-  const Shape& shape = ir_array.GetShape();
-  // oneDNN handles scalar as a vector of size 1.
-  int64_t rank = shape.dimensions().empty() ? 1 : shape.dimensions().size();
-  auto [dims, strides] = GetDimsStrides(shape);
-
-  // Type of struct
-  llvm::Type* i64_type = builder.getInt64Ty();
-  llvm::Type* ptr_type = builder.getPtrTy();
-  llvm::ArrayType* i64_array_type =
-      llvm::ArrayType::get(builder.getInt64Ty(), kOneDnnMaxNDims);
-  llvm::StructType* memref_info_type = llvm::StructType::get(
-      builder.getContext(),
-      {i64_type, i64_type, ptr_type, i64_type, i64_array_type, i64_array_type});
-
-  // Prepare array dims and strides.
-  llvm::Value* dims_val = llvm::UndefValue::get(i64_array_type);
-  llvm::Value* strides_val = llvm::UndefValue::get(i64_array_type);
-  for (unsigned i = 0; i < rank; ++i) {
-    llvm::Value* dim_val = builder.getInt64(dims[i]);
-    llvm::Value* stride_val = builder.getInt64(strides[i]);
-    dims_val = builder.CreateInsertValue(dims_val, dim_val, i);
-    strides_val = builder.CreateInsertValue(strides_val, stride_val, i);
-  }
-
-  // Prepare values for struct MemrefInfo with padding to align to system
-  // cacheline
-  llvm::Value* dtype_val = builder.getInt64(shape.element_type());
-  llvm::Value* rank_val = builder.getInt64(rank);
-  llvm::Value* pad_val = builder.getInt64(0xff);
-  llvm::Value* data_ptr = ir_array.GetBasePointer();
-  llvm::Value* memref_info_val = llvm::UndefValue::get(memref_info_type);
-  memref_info_val = builder.CreateInsertValue(memref_info_val, dtype_val, 0);
-  memref_info_val = builder.CreateInsertValue(memref_info_val, rank_val, 1);
-  memref_info_val = builder.CreateInsertValue(memref_info_val, data_ptr, 2);
-  memref_info_val = builder.CreateInsertValue(memref_info_val, pad_val, 3);
-  memref_info_val = builder.CreateInsertValue(memref_info_val, dims_val, 4);
-  memref_info_val = builder.CreateInsertValue(memref_info_val, strides_val, 5);
-
-  // Allocate MemrefInfo on the stack
-  llvm::Value* memref_info_ptr = llvm_ir::EmitAllocaAtFunctionEntry(
-      memref_info_type, "memref.info", &builder);
-  builder.CreateLifetimeStart(memref_info_ptr);
-  builder.CreateStore(memref_info_val, memref_info_ptr);
-
-  return {&builder, memref_info_ptr};
 }
 
 MemrefInfo::MemrefInfo(void* pod_data)

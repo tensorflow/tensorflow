@@ -13,7 +13,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "xla/hlo/transforms/simplifiers/layout_normalization.h"
+#include "xla/backends/gpu/hlo/transforms/layout_normalization.h"
 
 #include <functional>
 #include <optional>
@@ -22,13 +22,11 @@ limitations under the License.
 #include <gtest/gtest.h>
 #include "absl/log/check.h"
 #include "absl/strings/string_view.h"
-#include "xla/hlo/ir/hlo_instruction.h"
-#include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
 #include "xla/hlo/transforms/expanders/scatter_simplifier.h"
 
-namespace xla {
+namespace xla::gpu {
 namespace {
 
 class LayoutNormalizationTest : public HloHardwareIndependentTestBase {
@@ -986,34 +984,6 @@ ENTRY main {
 )");
 }
 
-TEST_F(LayoutNormalizationTest,
-       CustomCallTransformerModifiesInPlaceAndReturnsNullopt) {
-  const char* hlo = R"(
-HloModule module
-
-ENTRY main {
-  p0 = f32[2,2]{1,0} parameter(0)
-  ROOT custom-call = (f32[2,2]{1,0}) custom-call(p0), custom_call_target="foo"
-}
-)";
-  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo));
-
-  CustomCallTransformer transformer = [](HloCustomCallInstruction* instruction)
-      -> absl::StatusOr<std::optional<HloInstruction*>> {
-    instruction->set_custom_call_target("bar");
-    return std::nullopt;
-  };
-
-  LayoutNormalization layout_normalization(transformer);
-  ASSERT_OK_AND_ASSIGN(bool changed, layout_normalization.Run(module.get()));
-
-  EXPECT_TRUE(changed);
-
-  // Verify the change actually happened
-  HloInstruction* root = module->entry_computation()->root_instruction();
-  EXPECT_EQ(root->custom_call_target(), "bar");
-}
-
 TEST_F(LayoutNormalizationTest, GetTupleElementDoesNotTriggerChange) {
   const char* hlo = R"(
 HloModule module
@@ -1204,5 +1174,183 @@ ENTRY main {
 )");
 }
 
+TEST_F(LayoutNormalizationTest, CudnnConvForward) {
+  const char* hlo = R"(
+HloModule TestModule
+
+ENTRY TestComputation {
+  param_0 = f32[2,128,1,378]{3,2,1,0} parameter(0)
+  param_1 = f32[1,5,128,128]{1,0,2,3} parameter(1)
+  ROOT custom-call.1 = (f32[2,128,1,378]{3,2,1,0}, u8[0]{0}) custom-call(param_0, param_1), window={size=1x5 pad=0_0x2_2}, dim_labels=bf01_01io->bf01, custom_call_target="__cudnn$convForward", backend_config={"cudnn_conv_backend_config":{"conv_result_scale":1}}
+}
+)";
+  CheckLayoutNormalization(hlo, R"(
+// CHECK: %[[P0:.*]] = f32[2,128,1,378]{3,2,1,0} parameter(0)
+// CHECK: %[[BC0:.*]] = f32[2,128,1,378]{3,2,1,0} bitcast(%[[P0]])
+// CHECK: %[[P1:.*]] = f32[1,5,128,128]{1,0,2,3} parameter(1)
+// CHECK: %[[BC1:.*]] = f32[128,128,1,5]{3,2,1,0} bitcast({{.*}})
+// CHECK: %[[CONV:.*]] = (f32[2,128,1,378]{3,2,1,0}, u8[0]{0}) custom-call(%[[BC0]], {{.*}}), window={size=1x5 pad=0_0x2_2}, dim_labels=bf01_oi01->bf01, custom_call_target="__cudnn$convForward", backend_config={"cudnn_conv_backend_config":{"conv_result_scale":1}}
+// CHECK: %[[GTE0:.*]] = f32[2,128,1,378]{3,2,1,0} get-tuple-element(%[[CONV]]), index=0
+// CHECK: %[[OUT0:.*]] = f32[2,128,1,378]{3,2,1,0} bitcast(%[[GTE0]])
+// CHECK: %[[GTE1:.*]] = u8[0]{0} get-tuple-element(%[[CONV]]), index=1
+// CHECK: %[[OUT1:.*]] = u8[0]{0} bitcast(%[[GTE1]])
+// CHECK: ROOT {{.*}} = (f32[2,128,1,378]{3,2,1,0}, u8[0]{0}) tuple(%[[OUT0]], %[[OUT1]])
+)");
+}
+
+TEST_F(LayoutNormalizationTest, CudnnConvBackwardInput) {
+  const char* hlo = R"(
+HloModule TestModule
+
+ENTRY TestComputation {
+  param_0 = f32[1,20,257]{1,2,0} parameter(0)
+  param_1 = f32[31,257,136]{0,2,1} parameter(1)
+  ROOT custom-call.1 = (f32[1,23,136]{1,2,0}, u8[0]{0}) custom-call(param_0, param_1), window={size=31 stride=2 pad=23_23}, dim_labels=b0f_0oi->b0f, custom_call_target="__cudnn$convBackwardInput", backend_config={"cudnn_conv_backend_config":{"conv_result_scale":1}}
+}
+)";
+  CheckLayoutNormalization(hlo, R"(
+// CHECK: %[[P0:.*]] = f32[1,20,257]{1,2,0} parameter(0)
+// CHECK: %[[BC0:.*]] = f32[1,257,20]{2,1,0} bitcast(%[[P0]])
+// CHECK: %[[P1:.*]] = f32[31,257,136]{0,2,1} parameter(1)
+// CHECK: %[[BC1:.*]] = f32[257,136,31]{2,1,0} bitcast(%[[P1]])
+// CHECK: %[[CONV:.*]] = (f32[1,136,23]{2,1,0}, u8[0]{0}) custom-call({{.*}}, {{.*}}), window={size=31 stride=2 pad=23_23}, dim_labels=bf0_oi0->bf0, custom_call_target="__cudnn$convBackwardInput"
+// CHECK: %[[GTE0:.*]] = f32[1,136,23]{2,1,0} get-tuple-element(%[[CONV]]), index=0
+// CHECK: %[[OUT0:.*]] = f32[1,23,136]{1,2,0} bitcast(%[[GTE0]])
+// CHECK: %[[GTE1:.*]] = u8[0]{0} get-tuple-element(%[[CONV]]), index=1
+// CHECK: %[[OUT1:.*]] = u8[0]{0} bitcast(%[[GTE1]])
+// CHECK: ROOT {{.*}} = (f32[1,23,136]{1,2,0}, u8[0]{0}) tuple(%[[OUT0]], %[[OUT1]])
+)");
+}
+
+TEST_F(LayoutNormalizationTest, CudnnConvBackwardFilter) {
+  const char* hlo = R"(
+HloModule TestModule
+
+ENTRY TestComputation {
+  param_0 = f32[2,5,7,16]{1,2,3,0} parameter(0)
+  param_1 = f32[2,5,7,32]{1,2,3,0} parameter(1)
+  ROOT custom-call.1 = (f32[3,3,16,32]{1,0,2,3}, u8[0]{0}) custom-call(param_0, param_1), window={size=3x3 pad=1_1x1_1}, dim_labels=b01f_01io->b01f, custom_call_target="__cudnn$convBackwardFilter", backend_config={"cudnn_conv_backend_config":{"conv_result_scale":1}}
+}
+)";
+  CheckLayoutNormalization(hlo, R"(
+// CHECK: %[[P0:.*]] = f32[2,5,7,16]{1,2,3,0} parameter(0)
+// CHECK: %[[BC0:.*]] = f32[2,16,7,5]{3,2,1,0} bitcast(%[[P0]])
+// CHECK: %[[P1:.*]] = f32[2,5,7,32]{1,2,3,0} parameter(1)
+// CHECK: %[[BC1:.*]] = f32[2,32,7,5]{3,2,1,0} bitcast(%[[P1]])
+// CHECK: %[[CONV:.*]] = (f32[32,16,3,3]{3,2,1,0}, u8[0]{0}) custom-call({{.*}}, {{.*}}), window={size=3x3 pad=1_1x1_1}, dim_labels=bf10_oi01->bf10, custom_call_target="__cudnn$convBackwardFilter"
+// CHECK: %[[GTE0:.*]] = f32[32,16,3,3]{3,2,1,0} get-tuple-element(%[[CONV]]), index=0
+// CHECK: %[[OUT0:.*]] = f32[3,3,16,32]{1,0,2,3} bitcast(%[[GTE0]])
+// CHECK: %[[GTE1:.*]] = u8[0]{0} get-tuple-element(%[[CONV]]), index=1
+// CHECK: %[[OUT1:.*]] = u8[0]{0} bitcast(%[[GTE1]])
+// CHECK: ROOT {{.*}} = (f32[3,3,16,32]{1,0,2,3}, u8[0]{0}) tuple(%[[OUT0]], %[[OUT1]])
+)");
+}
+
+TEST_F(LayoutNormalizationTest, CudnnConvBiasActivationForward3D) {
+  const char* hlo = R"(
+HloModule TestModule
+
+ENTRY TestComputation {
+  p0 = f32[8,4,5,5,1]{3,2,1,4,0} parameter(0)
+  p1 = f32[3,3,3,1,32]{2,1,0,3,4} parameter(1)
+  bias = f32[32]{0} parameter(2)
+  ROOT conv = (f32[8,4,5,5,32]{3,2,1,4,0}, u8[0]{0}) custom-call(p0, p1, bias), window={size=3x3x3 pad=1_1x1_1x1_1}, dim_labels=b012f_012io->b012f, custom_call_target="__cudnn$convBiasActivationForward", backend_config={"cudnn_conv_backend_config":{"activation_mode":"kRelu","conv_result_scale":1}}
+}
+)";
+  CheckLayoutNormalization(hlo, R"(
+// CHECK: %[[P0:.*]] = f32[8,4,5,5,1]{3,2,1,4,0} parameter(0)
+// CHECK: %[[BC0:.*]] = f32[8,1,4,5,5]{4,3,2,1,0} bitcast(%[[P0]])
+// CHECK: %[[P1:.*]] = f32[3,3,3,1,32]{2,1,0,3,4} parameter(1)
+// CHECK: %[[BC1:.*]] = f32[32,1,3,3,3]{4,3,2,1,0} bitcast(%[[P1]])
+// CHECK: %[[BIAS:.*]] = f32[32]{0} parameter(2)
+// CHECK: %[[BC2:.*]] = f32[32]{0} bitcast(%[[BIAS]])
+// CHECK: %[[CONV:.*]] = (f32[8,32,4,5,5]{4,3,2,1,0}, u8[0]{0}) custom-call({{.*}}, {{.*}}, %[[BC2]]), window={size=3x3x3 pad=1_1x1_1x1_1}, dim_labels=bf012_oi012->bf012, custom_call_target="__cudnn$convBiasActivationForward", backend_config={"cudnn_conv_backend_config":{"activation_mode":"kRelu","conv_result_scale":1}}
+// CHECK: %[[GTE0:.*]] = f32[8,32,4,5,5]{4,3,2,1,0} get-tuple-element(%[[CONV]]), index=0
+// CHECK: %[[OUT0:.*]] = f32[8,4,5,5,32]{3,2,1,4,0} bitcast(%[[GTE0]])
+// CHECK: %[[GTE1:.*]] = u8[0]{0} get-tuple-element(%[[CONV]]), index=1
+// CHECK: %[[OUT1:.*]] = u8[0]{0} bitcast(%[[GTE1]])
+// CHECK: ROOT {{.*}} = (f32[8,4,5,5,32]{3,2,1,4,0}, u8[0]{0}) tuple(%[[OUT0]], %[[OUT1]])
+)");
+}
+
+TEST_F(LayoutNormalizationTest, CudnnConvForwardGraphFp8) {
+  const char* hlo = R"(
+HloModule Test
+
+ENTRY Test {
+  input.1 = f8e4m3fn[2,1,378,128]{3,2,1,0} parameter(0)
+  filter.1 = f8e4m3fn[128,1,5,128]{1,0,2,3} parameter(1)
+  input_scale.1 = f32[] parameter(2)
+  filter_scale.1 = f32[] parameter(3)
+  z_scale.1 = f32[] parameter(4)
+  ROOT cudnn-conv = (f8e4m3fn[2,1,378,128]{3,2,1,0}, f32[], u8[0]{0}) custom-call(input.1, filter.1, input_scale.1, filter_scale.1, z_scale.1), window={size=1x5 pad=0_0x2_2}, dim_labels=b01f_o01i->b01f, custom_call_target="__cudnn$convForwardGraph", backend_config={"cudnn_conv_backend_config":{"conv_result_scale":1,"serialized_graph":"28:[f32]conv();30:[f32]scale(28);32:[f32]scale(30);16:[f8e4m3fn]scale(32);25:[f32]amax(32);"}}
+}
+)";
+  CheckLayoutNormalization(hlo, R"(
+// CHECK: %[[FILTER:.*]] = f8e4m3fn[128,1,5,128]{1,0,2,3} parameter(1)
+// CHECK: %[[BC_FILTER:.*]] = f8e4m3fn[128,5,128,1]{3,2,1,0} bitcast(%[[FILTER]])
+// CHECK: %[[CONV:.*]] = (f8e4m3fn[2,1,378,128]{3,2,1,0}, f32[], u8[0]{0}) custom-call({{.*}}, {{.*}}, {{.*}}, {{.*}}, {{.*}}), window={size=1x5 pad=0_0x2_2}, dim_labels=b01f_i1o0->b01f, custom_call_target="__cudnn$convForwardGraph"
+// CHECK: %[[GTE0:.*]] = f8e4m3fn[2,1,378,128]{3,2,1,0} get-tuple-element(%[[CONV]]), index=0
+// CHECK: %[[OUT0:.*]] = f8e4m3fn[2,1,378,128]{3,2,1,0} bitcast(%[[GTE0]])
+// CHECK: %[[GTE1:.*]] = f32[] get-tuple-element(%[[CONV]]), index=1
+// CHECK: %[[OUT1:.*]] = f32[] bitcast(%[[GTE1]])
+// CHECK: %[[GTE2:.*]] = u8[0]{0} get-tuple-element(%[[CONV]]), index=2
+// CHECK: %[[OUT2:.*]] = u8[0]{0} bitcast(%[[GTE2]])
+// CHECK: ROOT {{.*}} = (f8e4m3fn[2,1,378,128]{3,2,1,0}, f32[], u8[0]{0}) tuple(%[[OUT0]], %[[OUT1]], %[[OUT2]])
+)");
+}
+
+TEST_F(LayoutNormalizationTest, CudnnConvNonTupleOutput) {
+  const char* hlo = R"(
+HloModule TestModule
+
+ENTRY TestComputation {
+  p0 = f32[2,3,3,1]{1,2,3,0} parameter(0)
+  p1 = f32[1,1,1,32]{3,2,1,0} parameter(1)
+  ROOT conv = f32[2,3,3,32]{1,2,3,0} custom-call(p0, p1), window={size=1x1}, dim_labels=b01f_01io->b01f, custom_call_target="__cudnn$convForward"
+}
+)";
+  CheckLayoutNormalization(hlo, R"(
+// CHECK: %[[P0:.*]] = f32[2,3,3,1]{1,2,3,0} parameter(0)
+// CHECK: %[[BC0:.*]] = f32[2,1,3,3]{3,2,1,0} bitcast(%[[P0]])
+// CHECK: %[[P1:.*]] = f32[1,1,1,32]{3,2,1,0} parameter(1)
+// CHECK: %[[BC1:.*]] = f32[1,1,1,32]{3,2,1,0} bitcast(%[[P1]])
+// CHECK: %[[CONV:.*]] = f32[2,32,3,3]{3,2,1,0} custom-call({{.*}}, %[[BC1]]), window={size=1x1}, dim_labels=bf10_01io->bf10, custom_call_target="__cudnn$convForward"
+// CHECK: ROOT {{.*}} = f32[2,3,3,32]{1,2,3,0} bitcast(%[[CONV]])
+)");
+}
+
+TEST_F(LayoutNormalizationTest, CudnnConvAlreadyNormalized) {
+  const char* hlo = R"(
+HloModule TestModule
+
+ENTRY TestComputation {
+  param_0 = f32[2,128,1,378]{3,2,1,0} parameter(0)
+  param_1 = f32[128,128,1,5]{3,2,1,0} parameter(1)
+  ROOT custom-call.1 = (f32[2,128,1,378]{3,2,1,0}, u8[0]{0}) custom-call(param_0, param_1), window={size=1x5 pad=0_0x2_2}, dim_labels=bf01_oi01->bf01, custom_call_target="__cudnn$convForward", backend_config={"cudnn_conv_backend_config":{"conv_result_scale":1}}
+}
+)";
+  CheckLayoutNormalization(hlo, std::nullopt);
+}
+
+TEST_F(LayoutNormalizationTest, NonCudnnCustomCallFallsBackToDefault) {
+  const char* hlo = R"(
+HloModule TestModule
+
+ENTRY TestComputation {
+  p0 = f32[5,4]{0,1} parameter(0)
+  cc = f32[5,4]{0,1} custom-call(p0), custom_call_target="foo"
+  ROOT o = f32[5,4]{0,1} abs(cc)
+}
+)";
+  CheckLayoutNormalization(hlo, R"(
+// CHECK: %[[P0:.*]] = f32[5,4]{0,1} parameter(0)
+// CHECK: %[[CC:.*]] = f32[5,4]{0,1} custom-call({{.*}}), custom_call_target="foo"
+// CHECK: %[[BC:.*]] = f32[4,5]{1,0} bitcast(%[[CC]])
+// CHECK: %[[ABS:.*]] = f32[4,5]{1,0} abs(%[[BC]])
+// CHECK: ROOT {{.*}} = f32[5,4]{0,1} bitcast(%[[ABS]])
+)");
+}
+
 }  // namespace
-}  // namespace xla
+}  // namespace xla::gpu

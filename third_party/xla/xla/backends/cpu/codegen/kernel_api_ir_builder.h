@@ -34,7 +34,6 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/service/buffer_assignment.h"
 #include "xla/service/hlo_module_config.h"
-#include "xla/service/llvm_ir/ir_array.h"
 #include "xla/shape.h"
 
 namespace xla::cpu {
@@ -98,11 +97,11 @@ class KernelApiIrBuilder {
     NumWorkGroups num_workgroups;
     WorkGroupId workgroup_id;
 
-    // LLVM values corresponding to the kernel arguments and results arrays. All
-    // tuples are flattened as we do not have any tuples at run time and only
-    // read and write data from/to leaf arrays.
-    std::vector<llvm_ir::IrArray> arguments;
-    std::vector<llvm_ir::IrArray> results;
+    // LLVM pointer values corresponding to the kernel arguments and results
+    // buffers. All tuples are flattened as we do not have any tuples at run
+    // time and only read and write data from/to leaf arrays.
+    std::vector<llvm::Value*> arguments;
+    std::vector<llvm::Value*> results;
 
     // Set containing all invariant (read-only) buffers indices. A buffer is
     // read-only if it is not aliased with any result.
@@ -171,9 +170,9 @@ class KernelApiIrBuilder {
   WorkGroupId EmitKernelWorkGroupId(llvm::IRBuilderBase& builder,
                                     llvm::Value* call_frame);
 
-  llvm_ir::IrArray EmitKernelArgument(llvm::IRBuilderBase& builder,
-                                      llvm::Value* call_frame, int64_t index,
-                                      const Shape& shape);
+  llvm::Value* EmitKernelArgument(llvm::IRBuilderBase& builder,
+                                  llvm::Value* call_frame, int64_t index,
+                                  const Shape& shape);
 
   llvm::Function* EmitKernelFunction(llvm::Module& module,
                                      absl::string_view name);

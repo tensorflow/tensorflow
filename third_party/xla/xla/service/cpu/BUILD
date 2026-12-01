@@ -585,7 +585,6 @@ cc_library(
         "//xla/backends/cpu/codegen:symbol_name_util",
         "//xla/backends/cpu/codegen:target_machine_features",
         "//xla/backends/cpu/codegen:thunk_sequence_kernel_emitter",
-        "//xla/backends/cpu/codegen/dot:dot_kernel_emitter",
         "//xla/backends/cpu/codegen/emitters:pad_to_static_kernel_emitter",
         "//xla/backends/cpu/codegen/emitters:slice_to_dynamic_kernel_emitter",
         "//xla/backends/cpu/runtime:all_gather_thunk",
@@ -663,61 +662,21 @@ cc_library(
 )
 
 cc_library(
-    name = "tiled_dot_emitter",
-    srcs = ["tiled_dot_emitter.cc"],
-    hdrs = ["tiled_dot_emitter.h"],
-    deps = [
-        "//xla:util",
-        "//xla:xla_data_proto_cc",
-        "//xla/backends/cpu/codegen:vector_ir_builder",
-        "//xla/service:hlo_module_config",
-        "//xla/service/llvm_ir:kernel_support_library",
-        "//xla/tsl/lib/math:math_util",
-        "@com_google_absl//absl/algorithm:container",
-        "@com_google_absl//absl/log:check",
-        "@com_google_absl//absl/numeric:bits",
-        "@com_google_absl//absl/strings",
-        "@com_google_absl//absl/types:span",
-        "@llvm-project//llvm:Core",
-    ],
-)
-
-cc_library(
     name = "dot_op_emitter",
     srcs = ["dot_op_emitter.cc"],
     hdrs = [
         "dot_op_emitter.h",
     ],
     deps = [
-        ":backend_config_proto_cc",
         ":cpu_options",
-        ":tiled_dot_emitter",
         "//xla:shape_util",
-        "//xla:status_macros",
-        "//xla:util",
         "//xla:xla_data_proto_cc",
         "//xla:xla_proto_cc",
         "//xla/backends/cpu/codegen:target_machine_features",
         "//xla/hlo/ir:hlo",
         "//xla/service:hlo_module_config",
-        "//xla/service/llvm_ir:ir_array",
-        "//xla/service/llvm_ir:kernel_support_library",
-        "//xla/service/llvm_ir:llvm_loop",
-        "//xla/service/llvm_ir:llvm_util",
-        "//xla/tsl/lib/math:math_util",
-        "//xla/tsl/platform:errors",
-        "//xla/tsl/platform:statusor",
         "@com_google_absl//absl/algorithm:container",
-        "@com_google_absl//absl/log",
         "@com_google_absl//absl/log:check",
-        "@com_google_absl//absl/status",
-        "@com_google_absl//absl/status:status_macros",
-        "@com_google_absl//absl/status:statusor",
-        "@com_google_absl//absl/strings:string_view",
-        "@com_google_absl//absl/types:span",
-        "@llvm-project//llvm:Core",
-        "@llvm-project//llvm:Support",
-        "@tsl//tsl/platform",
     ],
 )
 
@@ -980,7 +939,6 @@ cc_library(
     hdrs = ["cpu_options.h"],
     deps = [
         "//xla/service:hlo_module_config",
-        "@com_google_absl//absl/log:check",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
@@ -1077,8 +1035,6 @@ onednn_cc_library(
         "//xla:literal",
         "//xla:shape_util",
         "//xla:xla_data_proto_cc",
-        "//xla/service/llvm_ir:ir_array",
-        "//xla/service/llvm_ir:llvm_util",
         "//xla/tsl/mkl:onednn",
         "@com_google_absl//absl/algorithm:container",
         "@com_google_absl//absl/log",
@@ -1086,7 +1042,6 @@ onednn_cc_library(
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/types:span",
-        "@llvm-project//llvm:Core",
     ],
 )
 

@@ -17,8 +17,6 @@ limitations under the License.
 #define XLA_SERVICE_CPU_CPU_OPTIONS_H_
 
 #include <cstdint>
-#include <optional>
-#include <tuple>
 
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
@@ -30,12 +28,8 @@ namespace xla::cpu::options {
 
 inline constexpr absl::string_view kXlaOptimizeForSizeCpuOption =
     "xla_cpu_optimize_for_size";
-inline constexpr absl::string_view kLlvmIrDotTilingFactor =
-    "xla_llvm_dot_tiling_factor";
 inline constexpr absl::string_view kXlaForceEnableExperimentalLlvmIrGemm =
     "xla_force_enable_experimental_llvm_ir_gemm";
-inline constexpr absl::string_view kLlvmIrGemmTileSize =
-    "xla_llvm_ir_gemm_tile_size";
 inline constexpr absl::string_view kDisableSlpVectorizer =
     "xla_cpu_disable_slp_vectorizer";
 inline constexpr absl::string_view kDisableLoopUnrolling =
@@ -68,9 +62,6 @@ bool DisableLoopUnrolling(const HloModuleConfig& config);
 bool DisablePlatformDependentMath(const HloModuleConfig& config);
 bool FoldAllConstants(const HloModuleConfig& config);
 bool ForceEnableExperimentalLlvmIrGemm(const HloModuleConfig& config);
-std::optional<int64_t> LlvmIrGemvTilingFactor(const HloModuleConfig& config);
-std::optional<std::tuple<int64_t, int64_t, int64_t>> LlvmIrGemmTileSize(
-    const HloModuleConfig& config);
 absl::StatusOr<int64_t> SmallWhileLoopByteThreshold(
     const HloModuleConfig& config);
 bool FlattenAfterFusion(const HloModuleConfig& config);

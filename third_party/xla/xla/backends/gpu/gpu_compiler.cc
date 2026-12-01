@@ -134,6 +134,7 @@ limitations under the License.
 #include "xla/backends/gpu/hlo/transforms/hlo_scheduling/gpu_hlo_schedule.h"
 #include "xla/backends/gpu/hlo/transforms/hlo_scheduling/gpu_latency_hiding_scheduler.h"
 #include "xla/backends/gpu/hlo/transforms/layout_assignment.h"
+#include "xla/backends/gpu/hlo/transforms/layout_normalization.h"
 #include "xla/backends/gpu/hlo/transforms/matmul_ptable_stats_collection.h"
 #include "xla/backends/gpu/hlo/transforms/move_copy_to_users.h"
 #include "xla/backends/gpu/hlo/transforms/pdl_launch_annotation.h"
@@ -265,7 +266,6 @@ limitations under the License.
 #include "xla/hlo/transforms/simplifiers/hlo_dce.h"
 #include "xla/hlo/transforms/simplifiers/hlo_rematerialization.h"
 #include "xla/hlo/transforms/simplifiers/host_memory_transfer_asyncifier.h"
-#include "xla/hlo/transforms/simplifiers/layout_normalization.h"
 #include "xla/hlo/transforms/simplifiers/optimize_input_output_buffer_alias.h"
 #include "xla/hlo/transforms/simplifiers/reduce_window_resizer.h"
 #include "xla/hlo/transforms/simplifiers/reduce_window_rewriter.h"
@@ -300,7 +300,6 @@ limitations under the License.
 #include "xla/service/executable.h"
 #include "xla/service/float_support.h"
 #include "xla/service/gpu/backend_configs.pb.h"
-#include "xla/service/gpu/conv_layout_normalization.h"
 #include "xla/service/gpu/cublas_cudnn.h"
 #include "xla/service/gpu/cudnn_support_utils.h"
 #include "xla/service/gpu/dense_data_intermediate.h"
@@ -1668,8 +1667,7 @@ absl::Status RunLayoutNormalizationPasses(
                                                 compilation_stats);
   layout_normalization_pipeline.AddPass<ReshapeDecomposer>();
   layout_normalization_pipeline.AddPass<HloPassFix<MoveCopyToUsers>>();
-  layout_normalization_pipeline.AddPass<LayoutNormalization>(
-      &NormalizeLayoutForGpuCustomCalls);
+  layout_normalization_pipeline.AddPass<LayoutNormalization>();
   // The LayoutAssignment pass may leave behind kCopy instructions which are
   // duplicate or NOPs, so remove them with algebraic simplification and CSE.
   layout_normalization_pipeline.AddPass<HloPassFix<GpuAlgebraicSimplifier>>(
@@ -2147,7 +2145,7 @@ absl::Status GpuCompiler::OptimizeHloPostLayoutAssignment(
     // Decompose any such reshape so LayoutNormalization's ReshapeIsBitcast
     // precondition holds.
     pipeline.AddPass<ReshapeDecomposer>();
-    pipeline.AddPass<LayoutNormalization>(&NormalizeLayoutForGpuCustomCalls);
+    pipeline.AddPass<LayoutNormalization>();
     // Remove any redundant operations (such as bitcasts) introduced by layout
     // normalization.
     pipeline.AddPass<HloPassFix<GpuAlgebraicSimplifier>>(simplifier_options,
@@ -2245,7 +2243,7 @@ absl::Status GpuCompiler::OptimizeHloPostLayoutAssignment(
   // Decompose any such reshape so LayoutNormalization's ReshapeIsBitcast
   // precondition holds.
   pipeline.AddPass<ReshapeDecomposer>();
-  pipeline.AddPass<LayoutNormalization>(&NormalizeLayoutForGpuCustomCalls);
+  pipeline.AddPass<LayoutNormalization>();
 
   // Layout normalization will create scatters that are not simplified and
   // also have unsorted update_window_dims.

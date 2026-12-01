@@ -99,6 +99,7 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/ir/hlo_schedule.h"
 #include "xla/hlo/pass/hlo_pass_fix.h"
+#include "xla/hlo/pass/hlo_pass_interface.h"
 #include "xla/hlo/pass/hlo_pass_pipeline.h"
 #include "xla/hlo/transforms/call_inliner.h"
 #include "xla/hlo/transforms/change_op_data_type.h"
@@ -457,6 +458,44 @@ auto LibrarySupportsDot(HloModule* module,
   };
 }
 
+// Rewrites BF16-emulated F32 dot algorithms to standard F32 dots on CPU, where
+// native F32 arithmetic is at least as accurate and supported by all CPU
+// emitters.
+class CpuDotAlgorithmRewriter : public HloModulePass {
+ public:
+  absl::string_view name() const override {
+    return "cpu-dot-algorithm-rewriter";
+  }
+
+ protected:
+  absl::StatusOr<bool> RunImpl(HloModule* module,
+                               const absl::flat_hash_set<absl::string_view>&
+                                   execution_threads) override {
+    bool changed = false;
+    for (HloComputation* computation :
+         module->computations(execution_threads)) {
+      for (HloInstruction* instr : computation->instructions()) {
+        if (instr->opcode() != HloOpcode::kDot) {
+          continue;
+        }
+        auto* dot = Cast<HloDotInstruction>(instr);
+        switch (dot->precision_config().algorithm()) {
+          case PrecisionConfig::ALG_DOT_BF16_BF16_F32_X3:
+          case PrecisionConfig::ALG_DOT_BF16_BF16_F32_X6:
+          case PrecisionConfig::ALG_DOT_BF16_BF16_F32_X9:
+            dot->mutable_precision_config()->set_algorithm(
+                PrecisionConfig::ALG_UNSET);
+            changed = true;
+            break;
+          default:
+            break;
+        }
+      }
+    }
+    return changed;
+  }
+};
+
 }  // namespace
 
 absl::Status CpuCompiler::RunHloPassesThroughLayoutAssn(
@@ -605,6 +644,7 @@ absl::Status CpuCompiler::RunHloPassesThroughLayoutAssn(
   // xla::cpu::GetDotImplementationStrategy (used by
   // call_library_for_instruction) relies on the canonical form of dots.
   pipeline.AddPass<DotDecomposer>();
+  pipeline.AddPass<CpuDotAlgorithmRewriter>();
   pipeline.AddPass<OperandUpcaster>(upcaster_filter);
 
   // Expand random number generation.

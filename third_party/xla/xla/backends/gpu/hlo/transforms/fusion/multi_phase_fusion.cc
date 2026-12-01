@@ -50,7 +50,6 @@ limitations under the License.
 #include "xla/service/gpu/launch_dimensions.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
-#include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/stream_executor/device_description.h"
 
 namespace xla::gpu {
@@ -122,11 +121,8 @@ bool IsEligibleStage(const HloInstruction* instr, FusionWrapper& fusion_wrapper,
     return false;
   }
 
-  bool unroll_small_fusions =
-      device_info.cuda_compute_capability().IsAtLeastHopper();
   std::unique_ptr<MlirKernelEmitter> emitter =
-      ThreadBlockSpecializedFusion::CreateNativeNestedEmitter(
-          analysis, /*unroll_small_fusions=*/unroll_small_fusions);
+      ThreadBlockSpecializedFusion::CreateNativeNestedEmitter(analysis);
   if (emitter == nullptr) {
     return false;
   }

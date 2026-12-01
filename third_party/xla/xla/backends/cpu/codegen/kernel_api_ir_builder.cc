@@ -22,7 +22,6 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
-#include "absl/container/btree_map.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
@@ -30,10 +29,8 @@ limitations under the License.
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
-#include "absl/strings/str_format.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
-#include "llvm/ADT/SmallVector.h"
 #include "llvm/IR/Attributes.h"
 #include "llvm/IR/CallingConv.h"
 #include "llvm/IR/Constants.h"
@@ -42,7 +39,6 @@ limitations under the License.
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/LLVMContext.h"
-#include "llvm/IR/MDBuilder.h"
 #include "llvm/IR/Metadata.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/Type.h"
@@ -53,7 +49,6 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/service/buffer_assignment.h"
 #include "xla/service/hlo_module_config.h"
-#include "xla/service/llvm_ir/ir_array.h"
 #include "xla/service/llvm_ir/llvm_util.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
@@ -65,64 +60,16 @@ namespace xla::cpu {
 
 namespace {
 
-class MemoryDependencyAnalyzer {
- public:
-  MemoryDependencyAnalyzer(
-      llvm::LLVMContext& context, absl::string_view name,
-      absl::Span<const KernelApiIrBuilder::KernelParameter> results)
-      : context_(context), mb_(context) {
-    // Create an alias domain for the host kernel function.
-    llvm::MDNode* domain = mb_.createAliasScopeDomain(
-        absl::StrFormat("XLA host kernel %s AA domain", name));
-
-    result_slices_.reserve(results.size());
-    for (const KernelApiIrBuilder::KernelParameter& result : results) {
-      result_slices_.insert(result.slice);
-
-      // Skip result buffers that are aliased with entry parameters as we don't
-      // know if they can alias with any other buffers.
-      if (result.slice.allocation()->is_parameter_aliased_with_output()) {
-        continue;
-      }
-      alias_scopes_[result.slice] = mb_.createAliasScope(
-          absl::StrFormat("result slice: %s", result.slice.ToString()), domain);
+bool ResultsOverlapWithSlice(
+    absl::Span<const KernelApiIrBuilder::KernelParameter> results,
+    BufferAllocation::Slice slice) {
+  for (const KernelApiIrBuilder::KernelParameter& result : results) {
+    if (result.slice.OverlapsWith(slice)) {
+      return true;
     }
   }
-
-  // Returns alias scope for the given buffer slice.
-  llvm::MDNode* GetAliasScope(BufferAllocation::Slice slice) {
-    auto it = alias_scopes_.find(slice);
-    return it == alias_scopes_.end() ? nullptr
-                                     : llvm::MDNode::get(context_, it->second);
-  };
-
-  // Construct !noalias metadata for buffer slice.
-  llvm::MDNode* GetNoAlias(BufferAllocation::Slice slice) {
-    llvm::SmallVector<llvm::Metadata*> scopes;
-    for (const auto& [alias_slice, alias_scope] : alias_scopes_) {
-      if (!slice.OverlapsWith(alias_slice)) {
-        scopes.push_back(alias_scope);
-      }
-    }
-    return scopes.empty() ? nullptr : llvm::MDNode::get(context_, scopes);
-  };
-
-  bool ResultsOverlapWithSlice(BufferAllocation::Slice slice) {
-    for (const BufferAllocation::Slice& result_slice : result_slices_) {
-      if (result_slice.OverlapsWith(slice)) {
-        return true;
-      }
-    }
-    return false;
-  }
-
- private:
-  llvm::LLVMContext& context_;
-  llvm::MDBuilder mb_;
-
-  absl::btree_map<BufferAllocation::Slice, llvm::MDNode*> alias_scopes_;
-  absl::flat_hash_set<BufferAllocation::Slice> result_slices_;
-};
+  return false;
+}
 
 // Following struct types correspond to XLA:CPU Kernel C API.
 // See: xla/backends/cpu/runtime/kernel_c_api.h
@@ -369,8 +316,6 @@ auto KernelApiIrBuilder::EmitKernelPrototype(
     ABSL_RETURN_IF_ERROR(VerifyKernelParameters(arguments, results));
   }
 
-  MemoryDependencyAnalyzer memory_dependency_analyzer(context_, name, results);
-
   llvm::IRBuilder<> b(context_);
 
   // Create a kernel function with HostKernel API.
@@ -389,41 +334,33 @@ auto KernelApiIrBuilder::EmitKernelPrototype(
 
   int64_t idx = 0;
 
-  // A set of invariant (read-only) buffer indices, feeded in the loop array in
-  // the next section.
+  // A set of invariant (read-only) buffer indices.
   absl::flat_hash_set<int64_t> invariant_arguments;
 
-  // IrArrays for the parameters.
-  std::vector<llvm_ir::IrArray> ir_arguments;
+  // Buffer pointers for the parameters.
+  std::vector<llvm::Value*> ir_arguments;
+  ir_arguments.reserve(arguments.size());
   for (int64_t i = 0; i < arguments.size(); ++i) {
     const KernelParameter& argument = arguments[i];
-    auto ir_argument = EmitKernelArgument(b, call_frame, idx++, argument.shape);
-    if (auto* noalias = memory_dependency_analyzer.GetNoAlias(argument.slice)) {
-      ir_argument.AddNoaliasMetadata(noalias);
-    }
+    llvm::Value* ir_argument =
+        EmitKernelArgument(b, call_frame, idx++, argument.shape);
 
     // A buffer slice that is not part of the result set is read only while
     // the kernel runs. Other kernels may write it, so its loads are not
     // invariant over the whole program.
-    if (!memory_dependency_analyzer.ResultsOverlapWithSlice(argument.slice)) {
+    if (!ResultsOverlapWithSlice(results, argument.slice)) {
       invariant_arguments.insert(i);
     }
 
-    ir_arguments.push_back(std::move(ir_argument));
+    ir_arguments.push_back(ir_argument);
   }
 
-  // IrArrays for the results.
-  std::vector<llvm_ir::IrArray> ir_results;
+  // Buffer pointers for the results.
+  std::vector<llvm::Value*> ir_results;
+  ir_results.reserve(results.size());
   for (const KernelParameter& result : results) {
-    auto ir_result = EmitKernelArgument(b, call_frame, idx++, result.shape);
-    if (auto* noalias = memory_dependency_analyzer.GetNoAlias(result.slice)) {
-      ir_result.AddNoaliasMetadata(noalias);
-    }
-    if (auto* alias_scope =
-            memory_dependency_analyzer.GetAliasScope(result.slice)) {
-      ir_result.AddAliasScopeMetadata(alias_scope);
-    }
-    ir_results.push_back(std::move(ir_result));
+    ir_results.push_back(
+        EmitKernelArgument(b, call_frame, idx++, result.shape));
   }
 
   // Return null pointer to signal success as we do not support error handling
@@ -509,7 +446,7 @@ auto KernelApiIrBuilder::EmitKernelWorkGroupId(llvm::IRBuilderBase& builder,
           builder.CreateLoad(builder.getInt64Ty(), z_gep, "workgroup_id_z")};
 }
 
-llvm_ir::IrArray KernelApiIrBuilder::EmitKernelArgument(
+llvm::Value* KernelApiIrBuilder::EmitKernelArgument(
     llvm::IRBuilderBase& builder, llvm::Value* call_frame, int64_t index,
     const Shape& shape) {
   llvm::LLVMContext& ctx = builder.getContext();
@@ -536,7 +473,7 @@ llvm_ir::IrArray KernelApiIrBuilder::EmitKernelArgument(
   int64_t byte_size = ShapeUtil::ByteSizeOf(shape, pointer_size);
   llvm_ir::SetDereferenceableMetadataForLoad(data, byte_size);
 
-  return llvm_ir::IrArray(data, llvm_ir::ShapeToIrType(shape, ctx), shape);
+  return data;
 }
 
 llvm::Function* KernelApiIrBuilder::EmitKernelFunction(llvm::Module& module,

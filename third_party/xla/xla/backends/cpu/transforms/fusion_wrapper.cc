@@ -22,8 +22,6 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/primitive_util.h"
-#include "xla/service/algorithm_util.h"
-#include "xla/service/cpu/cpu_options.h"
 #include "xla/service/cpu/dot_op_emitter.h"
 #include "xla/service/cpu/ir_emission_utils.h"
 #include "xla/service/decision.h"
@@ -34,20 +32,14 @@ namespace xla {
 namespace cpu {
 namespace {
 
-// Wraps dots that would otherwise be lowered to a naive LLVM IR loop nest
-// (`DotImplementationStrategy::kNaiveLlvmIr`) for the loop emitter, or to a
-// tiled LLVM IR GEMV/GEMM (`DotImplementationStrategy::kTiledLlvmIrGemv` or
-// `DotImplementationStrategy::kTiledLlvmIrGemm`) for the tiled emitter when
-// supported.
+// Wraps code-generated dots (`kNaiveLlvmIr`, `kTiledLlvmIrGemv`,
+// `kTiledLlvmIrGemm`) into `kLoop` fusions so they are emitted by the fusion
+// emitters (tiled when supported and enabled, falling back to loop). Eigen
+// dots are left unwrapped for `DotThunk`.
 Decision ShouldWrapDot(const HloInstruction& dot,
                        const TargetMachineFeatures* target_machine_features) {
   if (target_machine_features == nullptr) {
     return Decision::Forbid("target machine features are not available");
-  }
-  if (dot.operand(0)->shape().element_type() != dot.shape().element_type() ||
-      dot.operand(1)->shape().element_type() != dot.shape().element_type()) {
-    return Decision::Forbid(
-        "mixed-precision dots are not supported by the wrapped dot emitters");
   }
 
   // `GetDotImplementationStrategy` relies on the canonical form established by
@@ -64,25 +56,11 @@ Decision ShouldWrapDot(const HloInstruction& dot,
       config, dot, *target_machine_features, /*allow_runtime_calls=*/true);
   switch (strategy) {
     case DotImplementationStrategy::kNaiveLlvmIr:
-      if (!algorithm_util::IsSupportedByElementalDotEmitter(
-              dot.precision_config().algorithm())) {
-        return Decision::Forbid(
-            "dot algorithm is not supported by the elemental dot emitter");
-      }
-      return Decision::Allow();
     case DotImplementationStrategy::kTiledLlvmIrGemv:
     case DotImplementationStrategy::kTiledLlvmIrGemm:
-      if (!options::EnableTiledEmitter(config)) {
-        return Decision::Forbid("tiled emitter is disabled");
-      }
-      if (!IsSupportedTiledDot(dot)) {
-        return Decision::Forbid(
-            "tiled dot is not supported by the tiled emitter");
-      }
       return Decision::Allow();
-    default:
-      return Decision::Forbid(
-          "dot is not lowered to a naive loop nest or tiled GEMV/GEMM");
+    case DotImplementationStrategy::kEigen:
+      return Decision::Forbid("dot is lowered to an Eigen library call");
   }
 }
 

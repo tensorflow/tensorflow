@@ -31,6 +31,7 @@ limitations under the License.
 #include <array>
 #include <cfloat>
 #include <cmath>
+#include <concepts>
 #include <cstdint>
 #include <functional>
 #include <limits>
@@ -260,21 +261,19 @@ class ReduceTest : public ClientLibraryTestRunnerMixin<
   }
 
   template <typename NativeT>
-  void ComputeAndCompareGeneric(
-      typename std::enable_if<std::is_floating_point<NativeT>::value,
-                              XlaBuilder>::type* builder,
-      absl::Span<const NativeT> expected,
-      absl::Span<GlobalData* const> arguments) {
+    requires std::floating_point<NativeT>
+  void ComputeAndCompareGeneric(XlaBuilder* builder,
+                                absl::Span<const NativeT> expected,
+                                absl::Span<GlobalData* const> arguments) {
     ComputeAndCompareR1<NativeT>(builder, expected, arguments,
                                  ErrorSpec(0.01, 1e-4));
   }
 
   template <typename NativeT>
-  void ComputeAndCompareGeneric(
-      typename std::enable_if<std::is_integral<NativeT>::value,
-                              XlaBuilder>::type* builder,
-      absl::Span<const NativeT> expected,
-      absl::Span<GlobalData* const> arguments) {
+    requires std::integral<NativeT>
+  void ComputeAndCompareGeneric(XlaBuilder* builder,
+                                absl::Span<const NativeT> expected,
+                                absl::Span<GlobalData* const> arguments) {
     ComputeAndCompareR1<NativeT>(builder, expected, arguments);
   }
 

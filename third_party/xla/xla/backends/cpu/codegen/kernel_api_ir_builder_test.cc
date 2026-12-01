@@ -25,10 +25,8 @@ limitations under the License.
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
-#include "llvm/IR/Constants.h"
 #include "llvm/IR/DerivedTypes.h"
 #include "llvm/IR/GlobalValue.h"
-#include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/Metadata.h"
 #include "llvm/IR/Type.h"
@@ -44,7 +42,6 @@ limitations under the License.
 #include "xla/service/buffer_value.h"
 #include "xla/service/cpu/cpu_executable.h"
 #include "xla/service/hlo_module_config.h"
-#include "xla/service/llvm_ir/ir_array.h"
 #include "xla/service/llvm_ir/llvm_util.h"
 #include "xla/service/logical_buffer.h"
 #include "xla/shape_util.h"
@@ -62,8 +59,6 @@ class KernelApiIrBuilderTestBase : public HloHardwareIndependentTestBase {
             context_, KernelApiIrBuilder::Options{256},
             ValidateBuffers ? KernelApiIrBuilder::BufferValidation::kDisjoint
                             : KernelApiIrBuilder::BufferValidation::kNone) {}
-
-  llvm::IRBuilder<> getBuilder() { return llvm::IRBuilder<>(context_); }
 
   auto EmitKernelPrototype(
       const HloInstruction* instr, const BufferAssignment* buffer_assignment,
@@ -132,21 +127,8 @@ TEST_F(KernelApiIrBuilderTest, BuildKernelPrototype) {
 
   TF_ASSERT_OK_AND_ASSIGN(auto prototype,
                           EmitKernelPrototype("test", arguments, results));
-  llvm::IRBuilder<> builder = getBuilder();
-  builder.SetInsertPoint(prototype.function->getEntryBlock().getTerminator());
-
-  auto* zero = llvm::ConstantInt::get(llvm::Type::getInt32Ty(context()), 0);
-  llvm_ir::IrArray::Index index(zero, shape, &builder);
-
-  // Emit loads from arguments and results buffers to test alias scope metadata.
-  EXPECT_NE(prototype.arguments[0].EmitReadArrayElement(index, &builder),
-            nullptr);
-  EXPECT_NE(prototype.arguments[1].EmitReadArrayElement(index, &builder),
-            nullptr);
-  EXPECT_NE(prototype.results[0].EmitReadArrayElement(index, &builder),
-            nullptr);
-  EXPECT_NE(prototype.results[1].EmitReadArrayElement(index, &builder),
-            nullptr);
+  ASSERT_EQ(prototype.arguments.size(), 2);
+  ASSERT_EQ(prototype.results.size(), 2);
 
   // clang-format off
   ASSERT_TRUE(*RunFileCheck(DumpToString(),
@@ -191,33 +173,11 @@ TEST_F(KernelApiIrBuilderTest, BuildKernelPrototype) {
     CHECK:      getelementptr i8, ptr %{{.+}}, i64 48
     CHECK:      %[[ARG3:.+]] = load ptr, {{.*}}, !dereferenceable ![[DEREF_BYTES]], !align ![[ALIGNMENT]]
 
-    CHECK-NEXT: %[[ARG0_PTR:.+]] = getelementptr inbounds i8, ptr %[[ARG0]], i64 0
-    CHECK-NEXT: load float, ptr %[[ARG0_PTR]], align 4,
-    CHECK-SAME:                            !noalias ![[SCOPE1:.+]]
-
-    CHECK-NEXT: %[[ARG1_PTR:.+]] = getelementptr inbounds i8, ptr %[[ARG1]], i64 0
-    CHECK-NEXT: load float, ptr %[[ARG1_PTR]], align 4,
-    CHECK-SAME:                            !noalias ![[SCOPE1]]
-
-    CHECK-NEXT: %[[ARG2_PTR:.+]] = getelementptr inbounds i8, ptr %[[ARG2]], i64 0
-    CHECK-NEXT: load float, ptr %[[ARG2_PTR]], align 4, !alias.scope ![[SCOPE2:.+]],
-    CHECK:                                          !noalias ![[SCOPE3:.+]]
-
-    CHECK-NEXT: %[[ARG3_PTR:.+]] = getelementptr inbounds i8, ptr %[[ARG3]], i64 0
-    CHECK-NEXT: load float, ptr %[[ARG3_PTR]], align 4, !alias.scope ![[SCOPE3]],
-    CHECK:                                          !noalias ![[SCOPE2]]
-
     CHECK:      ret ptr null
     CHECK: }
 
     #0 = { uwtable "frame-pointer"="all" "prefer-vector-width"="256" }
     CHECK-DAG: ![[ALIGNMENT]] = !{i64 )", MinAlign(), R"(}
-    CHECK-DAG: ![[SCOPE1]] = !{![[RES0:.+]], ![[RES1:.+]]}
-    CHECK-DAG: ![[SCOPE2]] = !{![[RES0]]}
-    CHECK-DAG: ![[SCOPE3]] = !{![[RES1]]}
-    CHECK-DAG: ![[RES0]] = !{!"{{.*}}, offset:512, {{.*}}", ![[DOMAIN:.+]]}
-    CHECK-DAG: ![[RES1]] = !{!"{{.*}}, offset:768, {{.*}}", ![[DOMAIN]]}
-    CHECK-DAG: ![[DOMAIN]] = !{!"XLA host kernel test AA domain", i1 false}
   )")));
   // clang-format on
 
@@ -345,23 +305,9 @@ TEST_F(KernelApiIrBuilderTestNoBufferValidation, PartialOverlap) {
 
   TF_ASSERT_OK_AND_ASSIGN(auto prototype,
                           EmitKernelPrototype("test", arguments, results));
-  llvm::IRBuilder<> builder = getBuilder();
-  builder.SetInsertPoint(prototype.function->getEntryBlock().getTerminator());
-
-  auto* zero = llvm::ConstantInt::get(llvm::Type::getInt32Ty(context()), 0);
-  llvm_ir::IrArray::Index index(zero, shape, &builder);
-
-  // Emit loads from arguments and results buffers to test alias scope metadata.
-  EXPECT_NE(prototype.arguments[0].EmitReadArrayElement(index, &builder),
-            nullptr);
-  EXPECT_NE(prototype.arguments[1].EmitReadArrayElement(index, &builder),
-            nullptr);
-  EXPECT_NE(prototype.results[0].EmitReadArrayElement(index, &builder),
-            nullptr);
-  EXPECT_NE(prototype.results[1].EmitReadArrayElement(index, &builder),
-            nullptr);
-  EXPECT_NE(prototype.results[2].EmitReadArrayElement(index, &builder),
-            nullptr);
+  ASSERT_EQ(prototype.arguments.size(), 2);
+  ASSERT_EQ(prototype.results.size(), 3);
+  EXPECT_THAT(prototype.invariant_arguments, ::testing::ElementsAre(0));
 
   // clang-format off
   ASSERT_TRUE(*RunFileCheck(DumpToString(),
@@ -411,41 +357,11 @@ TEST_F(KernelApiIrBuilderTestNoBufferValidation, PartialOverlap) {
     CHECK:      getelementptr i8, ptr %{{.+}}, i64 64
     CHECK:      %[[ARG4:.+]] = load ptr, {{.*}}, !dereferenceable ![[DEREF_BYTES]], !align ![[ALIGNMENT]]
 
-    CHECK-NEXT: %[[ARG0_PTR:.+]] = getelementptr inbounds i8, ptr %[[ARG0]], i64 0
-    CHECK-NEXT: load float, ptr %[[ARG0_PTR]], align 4,
-    CHECK-SAME:                            !noalias ![[ARG0_NOALIAS:.+]]
-
-    CHECK-NEXT: %[[ARG1_PTR:.+]] = getelementptr inbounds i8, ptr %[[ARG1]], i64 0
-    CHECK-NEXT: load float, ptr %[[ARG1_PTR]], align 4,
-    CHECK-SAME:                            !noalias ![[ARG1_NOALIAS:.+]]
-
-    CHECK-NEXT: %[[ARG2_PTR:.+]] = getelementptr inbounds i8, ptr %[[ARG2]], i64 0
-    CHECK-NEXT: load float, ptr %[[ARG2_PTR]], align 4, !alias.scope ![[ARG2_SCOPE:.+]],
-    CHECK:                                          !noalias ![[ARG4_SCOPE:.+]]
-
-    CHECK-NEXT: %[[ARG3_PTR:.+]] = getelementptr inbounds i8, ptr %[[ARG3]], i64 0
-    CHECK-NEXT: load float, ptr %[[ARG3_PTR]], align 4, !alias.scope ![[ARG3_SCOPE:.+]],
-    CHECK:                                          !noalias ![[ARG4_SCOPE]]
-
-    CHECK-NEXT: %[[ARG4_PTR:.+]] = getelementptr inbounds i8, ptr %[[ARG4]], i64 0
-    CHECK-NEXT: load float, ptr %[[ARG4_PTR]], align 4, !alias.scope ![[ARG4_SCOPE]],
-    CHECK:                                          !noalias ![[ARG4_NOALIAS:.+]]
-
     CHECK:      ret ptr null
     CHECK: }
 
     #0 = { uwtable "frame-pointer"="all" "prefer-vector-width"="256" }
     CHECK-DAG: ![[ALIGNMENT]] = !{i64 )", MinAlign(), R"(}
-    CHECK-DAG: ![[DOMAIN:.+]] = !{!"XLA host kernel test AA domain", i1 false}
-    CHECK-DAG: ![[RES0:.+]] = !{!"{{.*}}, offset:288, size:512}", ![[DOMAIN]]}
-    CHECK-DAG: ![[RES1:.+]] = !{!"{{.*}}, offset:768, size:256}", ![[DOMAIN]]}
-    CHECK-DAG: ![[RES2:.+]] = !{!"{{.*}}, offset:1024, size:256}", ![[DOMAIN]]}
-    CHECK-DAG: ![[ARG2_SCOPE]] = !{![[RES0]]}
-    CHECK-DAG: ![[ARG3_SCOPE]] = !{![[RES1]]}
-    CHECK-DAG: ![[ARG4_SCOPE]] = !{![[RES2]]}
-    CHECK-DAG: ![[ARG0_NOALIAS]] = !{![[RES0]], ![[RES1]], ![[RES2]]}
-    CHECK-DAG: ![[ARG1_NOALIAS]] = !{![[RES1]], ![[RES2]]}
-    CHECK-DAG: ![[ARG4_NOALIAS]] = !{![[RES0]], ![[RES1]]}
   )")));
   // clang-format on
 

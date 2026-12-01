@@ -668,11 +668,11 @@ ThunkSequenceKernelEmitter::EmitKernelDefinition() {
   };
   int64_t param_idx = 0;
   for (int64_t i = 0; i < arguments_.size(); ++i) {
-    add_region(param_idx++, arguments_[i],
-               prototype.arguments[i].GetBasePointer(), /*is_readonly=*/true);
+    add_region(param_idx++, arguments_[i], prototype.arguments[i],
+               /*is_readonly=*/true);
   }
   for (int64_t i = 0; i < results_.size(); ++i) {
-    add_region(param_idx++, results_[i], prototype.results[i].GetBasePointer(),
+    add_region(param_idx++, results_[i], prototype.results[i],
                /*is_readonly=*/false);
   }
   for (auto& [index, alloc_regions] : regions) {

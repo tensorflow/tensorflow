@@ -13,17 +13,15 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "xla/hlo/transforms/simplifiers/layout_normalization.h"
+#include "xla/backends/gpu/hlo/transforms/layout_normalization.h"
 
 #include <cstdint>
 #include <optional>
-#include <string>
 #include <utility>
 #include <vector>
 
 #include "absl/algorithm/container.h"
 #include "absl/container/flat_hash_set.h"
-#include "absl/container/inlined_vector.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
@@ -41,18 +39,159 @@ limitations under the License.
 #include "xla/layout_util.h"
 #include "xla/literal.h"
 #include "xla/permutation_util.h"
+#include "xla/service/gpu/cublas_cudnn.h"
 #include "xla/service/hlo_creation_utils.h"
 #include "xla/service/shape_inference.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
 #include "xla/status_macros.h"
-#include "xla/tsl/platform/errors.h"
-#include "xla/tsl/platform/statusor.h"
 #include "xla/util.h"
 #include "xla/xla_data.pb.h"
+#include "tsl/platform/protobuf.h"  // IWYU pragma: keep
 
-namespace xla {
+namespace xla::gpu {
 namespace {
+
+absl::StatusOr<std::optional<HloInstruction*>> UpdateLayoutForCudnnConvolution(
+    HloCustomCallInstruction* hlo) {
+  HloInstruction* lhs = hlo->mutable_operand(0);
+  HloInstruction* rhs = hlo->mutable_operand(1);
+  const ConvolutionDimensionNumbers& dim_numbers =
+      hlo->convolution_dimension_numbers();
+
+  auto transpose_dim = [&](int64_t dim, const Shape& unnormalized_shape) {
+    return unnormalized_shape.dimensions().size() -
+           FindIndex(unnormalized_shape.layout().minor_to_major(), dim) - 1;
+  };
+
+  auto transpose_dims = [&](tsl::protobuf::RepeatedField<int64_t>& dims,
+                            const Shape& unnormalized_shape) {
+    for (int64_t& dim : dims) {
+      dim = transpose_dim(dim, unnormalized_shape);
+    }
+  };
+
+  const Shape& conv_output_shape =
+      hlo->shape().IsTuple() ? hlo->shape().tuple_shapes(0) : hlo->shape();
+
+  Shape input_shape, filter_shape, output_shape;
+  ABSL_ASSIGN_OR_RETURN(CudnnConvKind conv_kind, GetCudnnConvKind(hlo));
+  switch (conv_kind) {
+    case CudnnConvKind::kForward:
+    case CudnnConvKind::kForwardActivation:
+    case CudnnConvKind::kForwardGraph: {
+      input_shape = lhs->shape();
+      filter_shape = rhs->shape();
+      output_shape = conv_output_shape;
+      break;
+    }
+    case CudnnConvKind::kBackwardInput: {
+      filter_shape = rhs->shape();
+      output_shape = lhs->shape();
+      input_shape = conv_output_shape;
+      break;
+    }
+    case CudnnConvKind::kBackwardFilter: {
+      input_shape = lhs->shape();
+      output_shape = rhs->shape();
+      filter_shape = conv_output_shape;
+      break;
+    }
+  }
+
+  ConvolutionDimensionNumbers new_dim_numbers = dim_numbers;
+  new_dim_numbers.set_input_batch_dimension(
+      transpose_dim(dim_numbers.input_batch_dimension(), input_shape));
+  new_dim_numbers.set_input_feature_dimension(
+      transpose_dim(dim_numbers.input_feature_dimension(), input_shape));
+  transpose_dims(*new_dim_numbers.mutable_input_spatial_dimensions(),
+                 input_shape);
+
+  new_dim_numbers.set_kernel_input_feature_dimension(transpose_dim(
+      dim_numbers.kernel_input_feature_dimension(), filter_shape));
+  new_dim_numbers.set_kernel_output_feature_dimension(transpose_dim(
+      dim_numbers.kernel_output_feature_dimension(), filter_shape));
+  transpose_dims(*new_dim_numbers.mutable_kernel_spatial_dimensions(),
+                 filter_shape);
+
+  new_dim_numbers.set_output_batch_dimension(
+      transpose_dim(dim_numbers.output_batch_dimension(), output_shape));
+  new_dim_numbers.set_output_feature_dimension(
+      transpose_dim(dim_numbers.output_feature_dimension(), output_shape));
+  transpose_dims(*new_dim_numbers.mutable_output_spatial_dimensions(),
+                 output_shape);
+
+  Shape normalized_shape;
+  if (hlo->shape().IsTuple()) {
+    TF_RET_CHECK(hlo->shape().tuple_shapes().back().dimensions().size() == 1)
+        << "The last element in the tuple returned by a convolution Custom "
+           "Call is expected to be an allocator of rank one";
+    std::vector<Shape> new_tuple_shape;
+    new_tuple_shape.reserve(hlo->shape().tuple_shapes().size());
+    for (const Shape& tuple_shape : hlo->shape().tuple_shapes()) {
+      new_tuple_shape.emplace_back(
+          ShapeUtil::MakeShapeWithDescendingLayoutAndSamePhysicalLayout(
+              tuple_shape));
+    }
+    normalized_shape = ShapeUtil::MakeTupleShape(new_tuple_shape);
+  } else {
+    normalized_shape =
+        ShapeUtil::MakeShapeWithDescendingLayoutAndSamePhysicalLayout(
+            hlo->shape());
+  }
+
+  // Avoid replacing the Custom Call with an identical copy.
+  if (ShapeUtil::Equal(normalized_shape, hlo->shape()) &&
+      ConvolutionDimensionNumbersToString(new_dim_numbers) ==
+          ConvolutionDimensionNumbersToString(dim_numbers)) {
+    return std::nullopt;
+  }
+
+  // We need to restore degenerate dimensions, since those might be used in
+  // either batch dimension, or contracting dimensions.
+  std::vector<HloInstruction*> normalized_operands;
+  normalized_operands.reserve(hlo->operand_count());
+  for (int idx = 0; idx < hlo->operand_count(); ++idx) {
+    HloInstruction* op = hlo->mutable_operand(idx);
+    const Shape& s = op->shape();
+    Shape s_reordered =
+        ShapeUtil::MakeShapeWithDescendingLayoutAndSamePhysicalLayout(s);
+    normalized_operands.emplace_back(MakeBitcastHlo(op, s_reordered));
+  }
+
+  HloInstruction* normalized_conv = hlo->parent()->AddInstruction(
+      HloInstruction::CreateCustomCall(normalized_shape, normalized_operands,
+                                       hlo->custom_call_target()),
+      &hlo->metadata());
+
+  normalized_conv->set_window(hlo->window());
+  normalized_conv->set_convolution_dimension_numbers(new_dim_numbers);
+  normalized_conv->set_feature_group_count(hlo->feature_group_count());
+  normalized_conv->set_raw_backend_config_string(
+      hlo->raw_backend_config_string());
+  *normalized_conv->mutable_precision_config() = hlo->precision_config();
+  normalized_conv->parent()->parent()->SetAndUniquifyInstrName(normalized_conv,
+                                                               hlo->name());
+
+  // We are hoping that AlgebraicSimplifier will simplify the extraneous
+  // tuples built this way.
+  HloInstruction* bc_to_orig;
+  if (normalized_conv->shape().IsTuple()) {
+    std::vector<HloInstruction*> tuple_elements(
+        normalized_conv->shape().tuple_shapes().size());
+
+    for (int i = 0; i < normalized_conv->shape().tuple_shapes().size(); ++i) {
+      ABSL_ASSIGN_OR_RETURN(HloInstruction * normalized_out,
+                       MakeGetTupleElementHlo(normalized_conv, i));
+      tuple_elements[i] =
+          MakeBitcastHlo(normalized_out, hlo->shape().tuple_shapes(i));
+    }
+    bc_to_orig = MaybeMakeTuple(tuple_elements);
+  } else {
+    bc_to_orig = MakeBitcastHlo(normalized_conv, hlo->shape());
+  }
+  return bc_to_orig;
+}
 
 // Layout normalization visitor. Aims to achieve the global postcondition that
 // every layout is strictly descending (the layout permutation is effectively
@@ -72,11 +211,8 @@ namespace {
 // unnested reductions only.
 class LayoutNormalizationVisitor : public DfsHloRewriteVisitor {
  public:
-  explicit LayoutNormalizationVisitor(
-      LayoutNormalization* normalization,
-      const CustomCallTransformer& custom_call_transformer = nullptr)
-      : normalization_(normalization),
-        custom_call_transformer_(custom_call_transformer) {}
+  explicit LayoutNormalizationVisitor(LayoutNormalization* normalization)
+      : normalization_(normalization) {}
   bool ShouldProcessNode(HloInstruction* hlo) override {
     // Skip `hlo` if it already has a default layout and the operands have a
     // default layout as well.
@@ -693,24 +829,14 @@ class LayoutNormalizationVisitor : public DfsHloRewriteVisitor {
   }
 
   absl::Status HandleCustomCall(HloInstruction* hlo) override {
-    if (custom_call_transformer_) {
-      auto* custom_call = Cast<HloCustomCallInstruction>(hlo);
-      const std::string original_target = custom_call->custom_call_target();
-      const std::string original_backend_config =
-          custom_call->raw_backend_config_string();
-      absl::InlinedVector<HloInstruction*, 4> original_operands(
-          custom_call->operands().begin(), custom_call->operands().end());
+    auto* custom_call = Cast<HloCustomCallInstruction>(hlo);
+    if (IsCustomCallToDnnConvolution(*custom_call)) {
       ABSL_ASSIGN_OR_RETURN(std::optional<HloInstruction*> transformed_custom_call,
-                       custom_call_transformer_(custom_call));
+                       UpdateLayoutForCudnnConvolution(custom_call));
       if (transformed_custom_call) {
         SetVisited(*(*transformed_custom_call)->operand(0));
         ABSL_RETURN_IF_ERROR(ReplaceInstruction(hlo, *transformed_custom_call));
         return absl::OkStatus();
-      }
-      if (custom_call->custom_call_target() != original_target ||
-          custom_call->raw_backend_config_string() != original_backend_config ||
-          !absl::c_equal(custom_call->operands(), original_operands)) {
-        MarkAsChanged();
       }
     }
     return DefaultAction(hlo);
@@ -944,15 +1070,14 @@ class LayoutNormalizationVisitor : public DfsHloRewriteVisitor {
   }
 
   LayoutNormalization* normalization_;
-  CustomCallTransformer custom_call_transformer_;
 };
 
-}  // end namespace
+}  // namespace
 
 absl::StatusOr<bool> LayoutNormalization::RunImpl(
     HloModule* module,
     const absl::flat_hash_set<absl::string_view>& execution_threads) {
-  LayoutNormalizationVisitor visitor(this, custom_call_transformer_);
+  LayoutNormalizationVisitor visitor(this);
   for (HloComputation* computation :
        module->MakeNonfusionComputations(execution_threads)) {
     // Skip restricted async computations to avoid inserting bitcasts into them.
@@ -964,4 +1089,4 @@ absl::StatusOr<bool> LayoutNormalization::RunImpl(
   return visitor.changed();
 }
 
-}  // end namespace xla
+}  // namespace xla::gpu

@@ -18,7 +18,6 @@ from xla.backends.cpu.testlib import _extension
 
 # Classes.
 # go/keep-sorted start
-DotKernelEmitter = _extension.DotKernelEmitter
 HloCompiler = _extension.HloCompiler
 JitCompiler = _extension.JitCompiler
 KernelRunner = _extension.KernelRunner

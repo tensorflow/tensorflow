@@ -523,6 +523,18 @@ absl::StatusOr<Value> EmitMulAdd(Value lhs, Value rhs, Value accumulator,
                                arith::MulIOp::create(b, lhs, rhs));
 }
 
+mlir::Type GetAccumulatorType(const HloInstruction* instr,
+                              mlir::Type result_element_type,
+                              ImplicitLocOpBuilder& b) {
+  if (result_element_type.isBF16() ||
+      (result_element_type.isF16() &&
+       instr->precision_config().algorithm() ==
+           PrecisionConfig::ALG_DOT_F16_F16_F32)) {
+    return b.getF32Type();
+  }
+  return result_element_type;
+}
+
 absl::StatusOr<SmallVector<Value, 1>> EmitDotLoop(
     const HloInstruction* instr, ValueRange indices,
     const OperandProvider& operand_provider, ImplicitLocOpBuilder& b,
@@ -537,7 +549,7 @@ absl::StatusOr<SmallVector<Value, 1>> EmitDotLoop(
       indexing.indexing_maps.at(1).begin()->map();
 
   const mlir::Type accumulator_type =
-      result_element_type.isBF16() ? b.getF32Type() : result_element_type;
+      GetAccumulatorType(instr, result_element_type, b);
   Value accum_init_value;
   if (auto complex_ty = mlir::dyn_cast<mlir::ComplexType>(accumulator_type)) {
     // For complex, build real-zero and imag-zero separately:
@@ -592,8 +604,8 @@ absl::StatusOr<SmallVector<Value, 1>> EmitDotLoop(
                    EmitLoopNestWithStatus(b, indices, {accum_init_value},
                                           lhs_indexing_map, body));
   TF_RET_CHECK(results.size() == 1);
-  if (result_element_type.isBF16()) {
-    return {{arith::TruncFOp::create(b, b.getBF16Type(), results.front())}};
+  if (accumulator_type != result_element_type) {
+    return {{EmitFloatCast(results.front(), result_element_type, b)}};
   }
   return {{results.front()}};
 }

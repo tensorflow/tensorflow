@@ -311,10 +311,9 @@ void EmitNode(mlir::ImplicitLocOpBuilder& b, const NestedKernelSpec& spec,
   }
 }
 
-NestedKernelSpec BuildNestedKernelSpec(const HloFusionAnalysis& analysis,
-                                       std::vector<int64_t> input_arg_indices,
-                                       std::vector<int64_t> output_arg_indices,
-                                       bool unroll_small_fusions) {
+NestedKernelSpec BuildNestedKernelSpec(
+    const HloFusionAnalysis& analysis, std::vector<int64_t> input_arg_indices,
+    std::vector<int64_t> output_arg_indices) {
   NestedKernelSpec spec;
   spec.input_arg_indices = std::move(input_arg_indices);
   spec.output_arg_indices = std::move(output_arg_indices);
@@ -332,11 +331,9 @@ NestedKernelSpec BuildNestedKernelSpec(const HloFusionAnalysis& analysis,
   }
 
   if (std::unique_ptr<MlirKernelEmitter> emitter =
-          ThreadBlockSpecializedFusion::CreateNativeNestedEmitter(
-              analysis, /*unroll_small_fusions=*/unroll_small_fusions)) {
+          ThreadBlockSpecializedFusion::CreateNativeNestedEmitter(analysis)) {
     spec.kind = NestedKernelSpec::Kind::kLeaf;
     spec.launch_dims = emitter->launch_dimensions();
-    spec.unroll_small_fusions = unroll_small_fusions;
     return spec;
   }
 
@@ -424,16 +421,9 @@ NestedKernelSpec BuildNestedKernelSpec(const HloFusionAnalysis& analysis,
     }
     HloFusionAnalysis child_analysis =
         HloFusionAnalysis::Create(*child_fusion, analysis.device_info());
-    // TODO(b/480040242): Consider unrolling small, grid-bound fusions inside
-    // kHorizontal fusions as well.
-    bool child_unroll_small_fusions =
-        unroll_small_fusions ||
-        (spec.kind == NestedKernelSpec::Kind::kPhased &&
-         analysis.device_info().cuda_compute_capability().IsAtLeastHopper());
     NestedKernelSpec child = BuildNestedKernelSpec(
         child_analysis, std::move(child_input_arg_indices),
-        std::move(child_output_arg_indices),
-        /*unroll_small_fusions=*/child_unroll_small_fusions);
+        std::move(child_output_arg_indices));
     child.fusion = child_fusion;
     spec.children.push_back(std::move(child));
   }
@@ -541,11 +531,10 @@ std::string GetSpecCacheDiscriminator(const NestedKernelSpec& root) {
 /*static*/
 std::unique_ptr<MlirKernelEmitter>
 ThreadBlockSpecializedFusion::CreateNativeNestedEmitter(
-    const HloFusionAnalysis& nested_analysis, bool unroll_small_fusions) {
+    const HloFusionAnalysis& nested_analysis) {
   switch (nested_analysis.emitter_fusion_kind()) {
     case HloFusionAnalysis::EmitterFusionKind::kLoop:
-      return std::make_unique<LoopFusion>(nested_analysis,
-                                          unroll_small_fusions);
+      return std::make_unique<LoopFusion>(nested_analysis);
     case HloFusionAnalysis::EmitterFusionKind::kReduction:
       return CreateReductionFusion(nested_analysis);
     case HloFusionAnalysis::EmitterFusionKind::kTranspose:
@@ -568,8 +557,7 @@ ThreadBlockSpecializedFusion::ThreadBlockSpecializedFusion(
   absl::c_iota(output_arg_indices, num_inputs);
 
   root_spec_ = BuildNestedKernelSpec(analysis, std::move(input_arg_indices),
-                                     std::move(output_arg_indices),
-                                     /*unroll_small_fusions=*/false);
+                                     std::move(output_arg_indices));
 }
 
 absl::Status ThreadBlockSpecializedFusion::EmitLauncherBody(
@@ -681,9 +669,7 @@ ThreadBlockSpecializedFusion::CreateAndLowerMLIRModule(
       nested_module = std::move(triton_source).TakeModule();
     } else {
       std::unique_ptr<MlirKernelEmitter> nested_emitter =
-          CreateNativeNestedEmitter(
-              nested_analysis,
-              /*unroll_small_fusions=*/leaf_spec.unroll_small_fusions);
+          CreateNativeNestedEmitter(nested_analysis);
       TF_RET_CHECK(nested_emitter != nullptr);
       ABSL_ASSIGN_OR_RETURN(
           MlirKernelSource nested_source,

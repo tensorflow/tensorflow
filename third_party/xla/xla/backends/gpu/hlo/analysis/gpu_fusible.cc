@@ -48,7 +48,6 @@ limitations under the License.
 #include "xla/primitive_util.h"
 #include "xla/service/gpu/backend_configs.pb.h"
 #include "xla/service/gpu/ir_emission_utils.h"
-#include "xla/service/gpu/launch_dimensions.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
 #include "xla/side_effect_util.h"
@@ -1098,43 +1097,24 @@ std::vector<HloComputation*> GetFusibleComputations(
   return result;
 }
 
-int ComputeLoopFusionConfig(const HloFusionAnalysis& analysis,
-                            bool unroll_small_inputs) {
-  return ComputeLoopFusionConfig(analysis, analysis.first_result_shape(),
-                                 unroll_small_inputs);
+int ComputeLoopFusionConfig(const HloFusionAnalysis& analysis) {
+  return ComputeLoopFusionConfig(analysis, analysis.first_result_shape());
 }
 
 int ComputeLoopFusionConfig(const HloFusionAnalysis& analysis,
-                            const Shape& element_shape,
-                            bool unroll_small_inputs) {
+                            const Shape& element_shape) {
   int unroll_factor = 1;
   // Unrolling is good to read large inputs with small elements
   // due to vector loads, but increases the register pressure when one
-  // thread has to produce multiple output elements.
-  // Fusions are called 'small' here when they use fewer threads than the GPU
-  // has (i.e. number of SMs * threads per SM):
-  // * If `unroll_small_inputs` is false, small fusions use one thread per
-  //   output element (i.e. no unroll).
-  // * If `unroll_small_inputs` is true, small fusions are unrolled. This allows
-  //   thread block specialized kernels to fit more work into a thread block (or
-  //   thread block cluster). However, once a fusion fits into a single GPU
-  //   thread block, it is not unrolled any further. Doing so would increase
-  //   register pressure for no additional gains.
+  // thread has to produce multiple output elements. Fusions using fewer threads
+  // than the GPU has (i.e. number of SMs * threads per SM) are considered small
+  // and use one thread per output element (i.e. no unroll).
   int64_t num_elements = ShapeUtil::ElementsIn(element_shape);
   int64_t n_threads_max = analysis.device_info().threads_per_core_limit() *
                           analysis.device_info().core_count();
   if (!MayCausePerformanceDropIfUnrolled(analysis.fusion())) {
     if (num_elements >= n_threads_max) {
       unroll_factor = std::gcd(num_elements, MaxUnrollFactor(&analysis));
-    } else if (unroll_small_inputs) {
-      uint64_t num_blocks =
-          CalculateLaunchDimensions(element_shape, analysis.device_info())
-              .num_blocks();
-      if (num_blocks > 1) {
-        int64_t max_unroll = std::min<int64_t>(MaxUnrollFactor(&analysis),
-                                               absl::bit_ceil(num_blocks));
-        unroll_factor = std::gcd(num_elements, max_unroll);
-      }
     } else {
       int64_t max_reduce_input_elements =
           GetMaxReduceInputElements(analysis.fusion()).value_or(0);

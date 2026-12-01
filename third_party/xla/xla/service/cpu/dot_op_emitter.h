@@ -19,14 +19,11 @@ limitations under the License.
 #include <cstdint>
 #include <optional>
 
-#include "absl/status/statusor.h"
-#include "llvm/IR/IRBuilder.h"
-#include "llvm/IR/Value.h"
+#include "absl/log/check.h"
 #include "xla/backends/cpu/codegen/target_machine_features.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/service/hlo_module_config.h"
-#include "xla/service/llvm_ir/ir_array.h"
 #include "xla/shape.h"
 #include "xla/xla_data.pb.h"
 
@@ -114,41 +111,6 @@ bool DotImplementationCanHandleTranspose(
 // or a fusion containing a dot.
 std::optional<int64_t> ProfitableToMakeDotOperandColumnMajor(
     const HloInstruction& hlo);
-
-// We can choose to parallelize the dot operation using at most two dimensions:
-//
-//   1. Use one dimensions to parallelize the non-batched matmul.
-//   2. Use two dimensions to parallelize batched matmul along the batch
-//      dimensions, and also paralellize the inner marix multiplication.
-struct DotOpWorkGroupId {
-  llvm::Value* x = nullptr;
-  llvm::Value* y = nullptr;
-};
-
-struct DotOpWorkGroupDim {
-  uint64_t x = 1;
-  uint64_t y = 1;
-};
-
-// Emit LLVM IR to perform the dot operation on lhs_array and rhs_array and
-// place the result in target_array. IR is emitted at current insert point of
-// the builder. Upon completion of the method, the insert point is set to the
-// end of all instructions emitted for this operation.
-//
-// If `addend_array` is not nullptr then it must be an array of the same
-// dimensions as the result, and the result is computed as `addend_array` +
-// dot(`lhs_array`, `rhs_array`).  A non-null `addend_array` is only supported
-// for Matrix-vector products.
-//
-// Returns the number of workgroups along the X dimension that can be used to
-// parallelize the dot operation.
-absl::StatusOr<DotOpWorkGroupDim> EmitDotOperation(
-    const HloInstruction& dot, const llvm_ir::IrArray& target_array,
-    const llvm_ir::IrArray& lhs_array, const llvm_ir::IrArray& rhs_array,
-    const llvm_ir::IrArray* addend_array, DotOpWorkGroupId work_group_id,
-    llvm::IRBuilderBase* b, const HloModuleConfig& hlo_module_config,
-    const TargetMachineFeatures& target_machine_features,
-    bool allow_parallelism = true);
 
 }  // namespace xla::cpu
 
