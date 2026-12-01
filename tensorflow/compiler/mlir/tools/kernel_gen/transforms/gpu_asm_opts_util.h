@@ -13,20 +13,22 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#ifndef XLA_SERVICE_GPU_GPU_ASM_OPTS_UTIL_H_
-#define XLA_SERVICE_GPU_GPU_ASM_OPTS_UTIL_H_
+#ifndef TENSORFLOW_COMPILER_MLIR_TOOLS_KERNEL_GEN_TRANSFORMS_GPU_ASM_OPTS_UTIL_H_
+#define TENSORFLOW_COMPILER_MLIR_TOOLS_KERNEL_GEN_TRANSFORMS_GPU_ASM_OPTS_UTIL_H_
 
 #include "xla/stream_executor/gpu/gpu_asm_opts.h"
 #include "xla/xla.pb.h"
 
-namespace xla {
-namespace gpu {
+namespace mlir {
+namespace kernel_gen {
+namespace transforms {
 
 // Create GpuAsmOpts out of DebugOptions.
 stream_executor::GpuAsmOpts PtxOptsFromDebugOptions(
-    const DebugOptions& debug_options);
+    const xla::DebugOptions& debug_options);
 
-}  // namespace gpu
-}  // namespace xla
+}  // namespace transforms
+}  // namespace kernel_gen
+}  // namespace mlir
 
-#endif  // XLA_SERVICE_GPU_GPU_ASM_OPTS_UTIL_H_
+#endif  // TENSORFLOW_COMPILER_MLIR_TOOLS_KERNEL_GEN_TRANSFORMS_GPU_ASM_OPTS_UTIL_H_

@@ -1212,29 +1212,6 @@ xla_cc_test(
 )
 
 cc_library(
-    name = "gpu_asm_opts_util",
-    srcs = ["gpu_asm_opts_util.cc"],
-    hdrs = ["gpu_asm_opts_util.h"],
-    compatible_with = get_compatible_with_portable(),
-    deps = [
-        "//xla:xla_proto_cc",
-        "//xla/stream_executor/gpu:gpu_asm_opts",
-    ],
-)
-
-xla_cc_test(
-    name = "gpu_asm_opts_util_test",
-    srcs = ["gpu_asm_opts_util_test.cc"],
-    deps = [
-        ":gpu_asm_opts_util",
-        "//xla:xla_proto_cc",
-        "//xla/tests:xla_internal_test_main",
-        "@com_google_googletest//:gtest",
-        "@tsl//tsl/platform:test",
-    ],
-)
-
-cc_library(
     name = "hlo_fusion_analysis",
     hdrs = ["hlo_fusion_analysis.h"],
     compatible_with = get_compatible_with_portable(),

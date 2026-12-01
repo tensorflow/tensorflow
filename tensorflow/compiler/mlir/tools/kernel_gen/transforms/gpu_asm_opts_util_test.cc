@@ -13,14 +13,13 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "xla/service/gpu/gpu_asm_opts_util.h"
+#include "tensorflow/compiler/mlir/tools/kernel_gen/transforms/gpu_asm_opts_util.h"
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include "xla/xla.pb.h"
-#include "tsl/platform/test.h"
 
-namespace xla::gpu {
+namespace mlir::kernel_gen::transforms {
 namespace {
 using ::testing::Contains;
 
@@ -49,4 +48,4 @@ TEST(PtxOptsFromDebugOptionsTest, ExtraFlags) {
 }
 
 }  // namespace
-}  // namespace xla::gpu
+}  // namespace mlir::kernel_gen::transforms

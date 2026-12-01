@@ -23,6 +23,7 @@ load(
     "@xla//xla/tsl/platform/default:cuda_build_defs.bzl",
     "if_cuda_is_configured",
 )
+load("//tensorflow:tensorflow.bzl", "tf_cc_test")
 load("//tensorflow:tensorflow.default.bzl", "get_compatible_with_portable")
 
 package(
@@ -111,6 +112,27 @@ gentbl_cc_library(
 )
 
 cc_library(
+    name = "gpu_asm_opts_util",
+    srcs = ["gpu_asm_opts_util.cc"],
+    hdrs = ["gpu_asm_opts_util.h"],
+    compatible_with = get_compatible_with_portable(),
+    deps = [
+        "@xla//xla:xla_proto_cc",
+        "@xla//xla/stream_executor/gpu:gpu_asm_opts",
+    ],
+)
+
+tf_cc_test(
+    name = "gpu_asm_opts_util_test",
+    srcs = ["gpu_asm_opts_util_test.cc"],
+    deps = [
+        ":gpu_asm_opts_util",
+        "@com_google_googletest//:gtest_main",
+        "@xla//xla:xla_proto_cc",
+    ],
+)
+
+cc_library(
     name = "gpu_passes",
     srcs = [
         "gpu_kernel_to_blob_pass.cc",
@@ -120,6 +142,7 @@ cc_library(
     copts = if_cuda_is_configured(["-DGOOGLE_CUDA=1"]) + if_rocm_is_configured(["-DTENSORFLOW_USE_ROCM=1"]),
     deps = [
         ":embed_tf_framework",
+        ":gpu_asm_opts_util",
         ":kernel_gen_passes_inc_gen",
         "//tensorflow/compiler/mlir/tools/kernel_gen/ir:tf_framework_ops",
         "//tensorflow/core:lib",
@@ -156,7 +179,6 @@ cc_library(
         "@xla//xla:debug_options_flags",
         "@xla//xla:xla_proto_cc",
         "@xla//xla/mlir_hlo",
-        "@xla//xla/service/gpu:gpu_asm_opts_util",
         "@xla//xla/service/gpu:target_constants",
         "@xla//xla/stream_executor:device_description",
     ] + if_cuda_is_configured([

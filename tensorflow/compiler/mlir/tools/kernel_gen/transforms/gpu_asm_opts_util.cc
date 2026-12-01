@@ -13,7 +13,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "xla/service/gpu/gpu_asm_opts_util.h"
+#include "tensorflow/compiler/mlir/tools/kernel_gen/transforms/gpu_asm_opts_util.h"
 
 #include <string>
 #include <utility>
@@ -22,11 +22,12 @@ limitations under the License.
 #include "xla/stream_executor/gpu/gpu_asm_opts.h"
 #include "xla/xla.pb.h"
 
-namespace xla {
-namespace gpu {
+namespace mlir {
+namespace kernel_gen {
+namespace transforms {
 
 stream_executor::GpuAsmOpts PtxOptsFromDebugOptions(
-    const DebugOptions& debug_options) {
+    const xla::DebugOptions& debug_options) {
   std::vector<std::string> extra_flags;
   if (debug_options.xla_gpu_generate_line_info()) {
     extra_flags.emplace_back("--generate-line-info");
@@ -42,5 +43,6 @@ stream_executor::GpuAsmOpts PtxOptsFromDebugOptions(
       debug_options.xla_gpu_cuda_data_dir(), std::move(extra_flags));
 }
 
-}  // namespace gpu
-}  // namespace xla
+}  // namespace transforms
+}  // namespace kernel_gen
+}  // namespace mlir
