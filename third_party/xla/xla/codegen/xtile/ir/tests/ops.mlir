@@ -491,3 +491,87 @@ func.func @select_buffer_nonzero_result_offset(%src: memref<4xi64>, %r: index) -
   %0 = xtile.select_buffer %src[%r] : memref<4xi64> -> memref<128xf32, strided<[1], offset: 4>>
   return %0 : memref<128xf32, strided<[1], offset: 4>>
 }
+
+// -----
+
+xtile.entry_func @kernel_epoch(%signal: memref<2xi64>, %rank: index, %tile_id: index)
+    attributes {has_rank, has_signal_buffer} {
+  %epoch = xtile.kernel_epoch %signal, %rank, %tile_id : memref<2xi64>
+  xtile.return
+}
+
+// -----
+
+func.func @kernel_epoch_outside_entry_func(%signal: memref<2xi64>, %rank: index) -> index {
+  // expected-error@+1 {{expects parent op 'xtile.entry_func'}}
+  %epoch = xtile.kernel_epoch %signal, %rank, %rank : memref<2xi64>
+  return %epoch : index
+}
+
+// -----
+
+xtile.entry_func @kernel_epoch_without_signal_buffer(%buffer: memref<2xi64>, %tile_id: index) {
+  // expected-error@+1 {{requires the parent entry function to have a signal buffer and rank}}
+  %epoch = xtile.kernel_epoch %buffer, %tile_id, %tile_id : memref<2xi64>
+  xtile.return
+}
+
+// -----
+
+xtile.entry_func @kernel_epoch_wrong_signal_buffer(%output: memref<2xi64>,
+    %signal: memref<2xi64>, %rank: index, %tile_id: index)
+    attributes {has_rank, has_signal_buffer} {
+  // expected-error@+1 {{expected the signal buffer of the parent entry function}}
+  %epoch = xtile.kernel_epoch %output, %rank, %tile_id : memref<2xi64>
+  xtile.return
+}
+
+// -----
+
+xtile.entry_func @kernel_epoch_wrong_rank(%signal: memref<2xi64>, %rank: index, %tile_id: index)
+    attributes {has_rank, has_signal_buffer} {
+  // expected-error@+1 {{expected the rank of the parent entry function}}
+  %epoch = xtile.kernel_epoch %signal, %tile_id, %tile_id : memref<2xi64>
+  xtile.return
+}
+
+// -----
+
+xtile.entry_func @kernel_epoch_wrong_pid(%signal: memref<2xi64>, %rank: index, %tile_id: index)
+    attributes {has_rank, has_signal_buffer} {
+  // expected-error@+1 {{expected the program id of the parent entry function}}
+  %epoch = xtile.kernel_epoch %signal, %rank, %rank : memref<2xi64>
+  xtile.return
+}
+
+// -----
+
+xtile.entry_func @kernel_epoch_non_i64_buffer(%input: memref<2xf32>,
+    %signal: memref<2xi64>, %rank: index, %tile_id: index)
+    attributes {has_rank, has_signal_buffer} {
+  // expected-error@+1 {{operand #0 must be 1D memref of 64-bit signless integer values}}
+  %epoch = xtile.kernel_epoch %input, %rank, %tile_id : memref<2xf32>
+  xtile.return
+}
+
+// -----
+
+xtile.entry_func @kernel_epoch_inside_scf_if(%signal: memref<2xi64>,
+    %rank: index, %tile_id: index) attributes {has_rank, has_signal_buffer} {
+  %cond = arith.cmpi eq, %tile_id, %rank : index
+  scf.if %cond {
+    // expected-error@+1 {{expects parent op 'xtile.entry_func'}}
+    %epoch = xtile.kernel_epoch %signal, %rank, %tile_id : memref<2xi64>
+  }
+  xtile.return
+}
+
+// -----
+
+xtile.entry_func @duplicate_kernel_epoch(%signal: memref<2xi64>,
+    %rank: index, %tile_id: index) attributes {has_rank, has_signal_buffer} {
+  %epoch0 = xtile.kernel_epoch %signal, %rank, %tile_id : memref<2xi64>
+  // expected-error@+1 {{at most one xtile.kernel_epoch is allowed per entry function}}
+  %epoch1 = xtile.kernel_epoch %signal, %rank, %tile_id : memref<2xi64>
+  xtile.return
+}

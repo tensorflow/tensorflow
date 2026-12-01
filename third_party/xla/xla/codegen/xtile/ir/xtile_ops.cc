@@ -268,6 +268,30 @@ mlir::LogicalResult SelectBufferOp::verify() {
   return mlir::success();
 }
 
+mlir::LogicalResult KernelEpochOp::verify() {
+  // HasParent<"EntryFuncOp"> is checked before this runs.
+  auto entry = mlir::cast<EntryFuncOp>((*this)->getParentOp());
+  if (!entry.getHasSignalBuffer() || !entry.getHasRank()) {
+    return emitOpError(
+        "requires the parent entry function to have a signal buffer and rank");
+  }
+  if (getSignalBuffers() != entry.getSignalBuffer()) {
+    return emitOpError(
+        "expected the signal buffer of the parent entry function");
+  }
+  if (getRank() != entry.getRank()) {
+    return emitOpError("expected the rank of the parent entry function");
+  }
+  if (getPid() != entry.getProgramId()) {
+    return emitOpError("expected the program id of the parent entry function");
+  }
+  if (*entry.getBody().getOps<KernelEpochOp>().begin() != *this) {
+    return emitOpError(
+        "at most one xtile.kernel_epoch is allowed per entry function");
+  }
+  return mlir::success();
+}
+
 mlir::LogicalResult MemRefBitcastOp::verify() {
   mlir::MemRefType source_type = getSource().getType();
   mlir::MemRefType result_type = getResult().getType();

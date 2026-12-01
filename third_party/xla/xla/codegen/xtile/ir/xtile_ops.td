@@ -279,6 +279,43 @@ def SelectBufferOp : XTile_Op<"select_buffer", [Pure]> {
   let hasVerifier = 1;
 }
 
+def KernelEpochOp : XTile_Op<"kernel_epoch", [
+    HasParent<"EntryFuncOp">, MemoryEffects<[MemRead, MemWrite]>]> {
+  let summary = "Returns the launch epoch of this program (starts at 1).";
+  let description = [{
+    Reads this program's local epoch counter, advances it for the next launch,
+    and returns the first signal value for this launch (`counter + 1`).
+
+    The counter lives in a dedicated tail slot of this rank's signal buffer at
+    `signal_buffers[rank][num_blocks * world_size + pid]`, after the
+    `num_blocks * world_size` barrier slots, so peer GPU barriers never
+    overwrite it. Each launch sees larger values starting from 1.
+
+    Emitted once in the kernel prologue, so it must sit directly in the
+    entry function and use that function's signal buffer, rank, and pid.
+
+    It loads a pointer from `signal_buffers` and reads/updates the counter it
+    points to, so both read and write effects are put on the op rather than
+    on the operand.
+
+    Example (2 GPUs):
+
+    ```mlir
+    %epoch = xtile.kernel_epoch %signal, %rank, %pid : memref<2xi64>
+    ```
+  }];
+  let arguments = (ins
+    MemRefRankOf<[I64], [1]>:$signal_buffers,
+    Index:$rank,
+    Index:$pid
+  );
+  let results = (outs Index:$epoch);
+  let assemblyFormat = [{
+    $signal_buffers `,` $rank `,` $pid attr-dict `:` type($signal_buffers)
+  }];
+  let hasVerifier = 1;
+}
+
 def MemRefBitcastOp : XTile_Op<"memref_bitcast",
                                [Pure, SameOperandsAndResultShape]> {
   let summary = "Reinterprets the element type of a memref.";
