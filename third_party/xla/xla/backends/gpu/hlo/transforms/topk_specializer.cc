@@ -550,13 +550,9 @@ absl::StatusOr<HloInstruction*> RewriteStableTopKToUint64(
       static_cast<uint32_t>(data_shape.dimensions(has_batch ? 1 : 0));
   const uint32_t k = static_cast<uint32_t>(
       topk->shape().tuple_shapes(0).dimensions(has_batch ? 1 : 0));
-  // TODO(b/409009349): Switch to RaftScratchPhaseMode::kMaxAcrossPhases
-  // after 2026-11-24 once the 14-day GPU AOT forward-compatibility window
-  // for FixedBufferDeviceMemoryResource phase reclamation has elapsed.
   ABSL_ASSIGN_OR_RETURN(
       const int64_t scratch_bytes,
-      EstimateRaftSelectKScratchBytesUInt64(
-          batch, n, k, sm_count, RaftScratchPhaseMode::kSumAcrossPhases));
+      EstimateRaftSelectKScratchBytesUInt64(batch, n, k, sm_count));
   Shape k_shape =
       ShapeUtil::ChangeElementType(topk->shape().tuple_shapes(0), U64);
   Shape idx_shape = topk->shape().tuple_shapes(1);
@@ -670,21 +666,16 @@ absl::StatusOr<HloInstruction*> SmallBufferOptimization(
           k);
     }
     int64_t scratch_bytes = 0;
-    // TODO(b/409009349): Switch to RaftScratchPhaseMode::kMaxAcrossPhases
-    // after 2026-11-24 once the 14-day GPU AOT forward-compatibility window
-    // for FixedBufferDeviceMemoryResource phase reclamation has elapsed.
     if (dtype == F32) {
-      ABSL_ASSIGN_OR_RETURN(scratch_bytes,
-                       EstimateRaftSelectKScratchBytesFloat(
-                           static_cast<uint32_t>(batch),
-                           static_cast<uint32_t>(n), static_cast<uint32_t>(k),
-                           sm_count, RaftScratchPhaseMode::kSumAcrossPhases));
+      ABSL_ASSIGN_OR_RETURN(scratch_bytes, EstimateRaftSelectKScratchBytesFloat(
+                                          static_cast<uint32_t>(batch),
+                                          static_cast<uint32_t>(n),
+                                          static_cast<uint32_t>(k), sm_count));
     } else if (dtype == BF16) {
-      ABSL_ASSIGN_OR_RETURN(scratch_bytes,
-                       EstimateRaftSelectKScratchBytesBFloat16(
-                           static_cast<uint32_t>(batch),
-                           static_cast<uint32_t>(n), static_cast<uint32_t>(k),
-                           sm_count, RaftScratchPhaseMode::kSumAcrossPhases));
+      ABSL_ASSIGN_OR_RETURN(scratch_bytes, EstimateRaftSelectKScratchBytesBFloat16(
+                                          static_cast<uint32_t>(batch),
+                                          static_cast<uint32_t>(n),
+                                          static_cast<uint32_t>(k), sm_count));
     } else {
       return InvalidArgument("Invalid Dtype: %s",
                              primitive_util::LowercasePrimitiveTypeName(dtype));

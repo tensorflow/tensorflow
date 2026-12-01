@@ -36,6 +36,7 @@ using ::testing::Eq;
 using ::testing::Ge;
 using ::testing::Gt;
 using ::testing::HasSubstr;
+using ::testing::Lt;
 using CudaCC = ::stream_executor::CudaComputeCapability;
 
 int64_t WithExpectedSafetyMargin(int64_t base_bytes) {
@@ -805,6 +806,60 @@ TEST(RaftSelectKUtilsTest, EstimateScratchBytesUInt32WarpSortAndRadixShapes) {
                   2, 16779263, 512, /*sm_count=*/148,
                   RaftScratchPhaseMode::kSumAcrossPhases),
               IsOkAndHolds(Eq(WithExpectedSafetyMargin(16782592 + 16896))));
+}
+
+TEST(RaftSelectKUtilsTest, DefaultPhaseModeUsesMaxAcrossPhases) {
+  struct TestCase {
+    const char* name;
+    absl::StatusOr<int64_t> default_bytes;
+    absl::StatusOr<int64_t> max_bytes;
+    absl::StatusOr<int64_t> sum_bytes;
+  };
+  const TestCase cases[] = {
+      {"F32",
+       EstimateRaftSelectKScratchBytesFloat(256, 16384, 512, /*sm_count=*/18),
+       EstimateRaftSelectKScratchBytesFloat(
+           256, 16384, 512, /*sm_count=*/18,
+           RaftScratchPhaseMode::kMaxAcrossPhases),
+       EstimateRaftSelectKScratchBytesFloat(
+           256, 16384, 512, /*sm_count=*/18,
+           RaftScratchPhaseMode::kSumAcrossPhases)},
+      {"BF16",
+       EstimateRaftSelectKScratchBytesBFloat16(512, 16384, 256,
+                                               /*sm_count=*/18),
+       EstimateRaftSelectKScratchBytesBFloat16(
+           512, 16384, 256, /*sm_count=*/18,
+           RaftScratchPhaseMode::kMaxAcrossPhases),
+       EstimateRaftSelectKScratchBytesBFloat16(
+           512, 16384, 256, /*sm_count=*/18,
+           RaftScratchPhaseMode::kSumAcrossPhases)},
+      {"U64",
+       EstimateRaftSelectKScratchBytesUInt64(512, 16384, 512, /*sm_count=*/18),
+       EstimateRaftSelectKScratchBytesUInt64(
+           512, 16384, 512, /*sm_count=*/18,
+           RaftScratchPhaseMode::kMaxAcrossPhases),
+       EstimateRaftSelectKScratchBytesUInt64(
+           512, 16384, 512, /*sm_count=*/18,
+           RaftScratchPhaseMode::kSumAcrossPhases)},
+      {"U32",
+       EstimateRaftSelectKScratchBytesUInt32(512, 16384, 512, /*sm_count=*/18),
+       EstimateRaftSelectKScratchBytesUInt32(
+           512, 16384, 512, /*sm_count=*/18,
+           RaftScratchPhaseMode::kMaxAcrossPhases),
+       EstimateRaftSelectKScratchBytesUInt32(
+           512, 16384, 512, /*sm_count=*/18,
+           RaftScratchPhaseMode::kSumAcrossPhases)},
+  };
+
+  for (const TestCase& test_case : cases) {
+    SCOPED_TRACE(test_case.name);
+    ASSERT_THAT(test_case.max_bytes, IsOkAndHolds(Gt(0)));
+    ASSERT_THAT(test_case.sum_bytes, IsOkAndHolds(Gt(*test_case.max_bytes)));
+    EXPECT_THAT(test_case.default_bytes,
+                IsOkAndHolds(Eq(*test_case.max_bytes)));
+    EXPECT_THAT(test_case.default_bytes,
+                IsOkAndHolds(Lt(*test_case.sum_bytes)));
+  }
 }
 
 TEST(RaftSelectKUtilsTest, NonPositiveSmCountUsesConservativeDefault) {
