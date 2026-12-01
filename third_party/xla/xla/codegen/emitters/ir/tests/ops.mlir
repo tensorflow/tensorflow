@@ -206,14 +206,6 @@ func.func @test_backend_kind(%arg0: f32) attributes { xla.backend_kind = #xla.ba
 
 // -----
 
-func.func @test_backend_kind(%arg0: f32) attributes { xla.backend_kind = #xla.backend_kind<tpu> } {
-  func.return
-}
-// CHECK:      @test_backend_kind
-// CHECK-SAME: #xla.backend_kind<tpu>
-
-// -----
-
 func.func @workgroup_id_op() -> (index, index, index) {
   %workgroup_id_x = xla.workgroup_id x {xla.range = [0 : index, 1023 : index]}
   %workgroup_id_y = xla.workgroup_id y

@@ -91,7 +91,6 @@ limitations under the License.
 #include "xla/backends/gpu/target_lowering/gpu_backend_lib.h"
 #include "xla/backends/gpu/target_lowering/load_ir_module.h"
 #include "xla/service/llvm_ir/llvm_command_line_options.h"
-#include "xla/service/llvm_ir/llvm_type_conversion_util.h"
 #include "xla/stream_executor/device_description.h"
 #include "xla/stream_executor/kernel_stats.h"
 #include "xla/tsl/platform/env.h"

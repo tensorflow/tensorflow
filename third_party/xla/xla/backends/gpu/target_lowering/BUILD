@@ -182,7 +182,6 @@ cc_library(
         "//xla:util",
         "//xla:xla_proto_cc",
         "//xla/service/llvm_ir:llvm_command_line_options",
-        "//xla/service/llvm_ir:llvm_type_conversion_util",
         "//xla/stream_executor:device_description",
         "//xla/stream_executor:kernel_stats",
         "//xla/tsl/platform:env",
