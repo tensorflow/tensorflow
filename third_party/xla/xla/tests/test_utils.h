@@ -183,6 +183,28 @@ class FakeArgumentsGenerator {
   absl::StatusOr<std::vector<Literal>> MakeArguments(
       const FakeArgumentsOptions& options = {});
 
+  // Like `MakeArguments`, but returns shared pointers to immutable literals so
+  // default-memory-space cached array arguments can be reused without copying
+  // into transient host RAM. Parameters with non-default layout memory spaces
+  // (such as `Layout::kHostMemorySpace` / `S(5)`) and non-flattened tuples fall
+  // back to cloning into owned literals.
+  // Note: `parameter_ranges` in `options` is not supported and returns an
+  // Unimplemented error if provided.
+  absl::StatusOr<std::vector<std::shared_ptr<const Literal>>>
+  MakeSharedArguments(const FakeArgumentsOptions& options = {});
+
+  // Like `MakeSharedArguments`, but requires `module` to have a single tuple
+  // entry parameter and returns its top-level elements directly without
+  // constructing an owned wrapper tuple literal (returning `InvalidArgument`
+  // otherwise). Default-memory-space cached array leaves are reused without
+  // copying; leaves with non-default layout memory spaces (such as
+  // `Layout::kHostMemorySpace`) or nested tuples fall back to cloning into
+  // owned literals.
+  // Note: `parameter_ranges` in `options` is not supported and returns an
+  // Unimplemented error if provided.
+  absl::StatusOr<std::vector<std::shared_ptr<const Literal>>>
+  MakeFlattenedSharedArguments(const FakeArgumentsOptions& options = {});
+
  private:
   FakeArgumentsGenerator(
       const HloModule* module,
