@@ -15,6 +15,8 @@ limitations under the License.
 #include <stdint.h>
 
 #include <algorithm>
+#include <cstddef>
+#include <cstring>
 #include <initializer_list>
 #include <string>
 #include <unordered_map>
@@ -96,12 +98,32 @@ class DynamicUpdateSliceOpModel : public SingleOpModel {
   }
   std::vector<int> GetOutputShape() { return GetTensorShape(output_); }
 
+  void Populate4bit(int index, std::initializer_list<int8_t> data) {
+    TfLiteTensor* t = interpreter_->tensor(index);
+    ASSERT_NE(t, nullptr);
+    ASSERT_NE(t->data.data, nullptr);
+    const size_t packed_bytes = (data.size() + 1) / 2;
+    ASSERT_GE(t->bytes, packed_bytes);
+    std::vector<uint8_t> packed(packed_bytes, 0);
+    size_t i = 0;
+    for (int8_t val : data) {
+      const uint8_t nibble = static_cast<uint8_t>(val) & 0x0F;
+      if (i % 2 == 0) {
+        packed[i / 2] |= nibble;
+      } else {
+        packed[i / 2] |= static_cast<uint8_t>(nibble << 4);
+      }
+      ++i;
+    }
+    std::memcpy(t->data.data, packed.data(), packed_bytes);
+  }
+
   void SetInput4bit(std::initializer_list<int8_t> data) {
-    PopulateTensor4bit(input_, 0, data.begin(), data.end());
+    Populate4bit(input_, data);
   }
 
   void SetUpdate4bit(std::initializer_list<int8_t> data) {
-    PopulateTensor4bit(update_, 0, data.begin(), data.end());
+    Populate4bit(update_, data);
   }
 
   std::vector<int8_t> GetOutput4bit() {
@@ -120,6 +142,24 @@ class DynamicUpdateSliceOpModel : public SingleOpModel {
       } else {
         output[i] = (raw[i / 2] >> 4) & 0x0F;
         if (output[i] & 0x08) output[i] |= 0xF0;
+      }
+    }
+    return output;
+  }
+
+  std::vector<uint8_t> GetOutputUint4() {
+    TfLiteTensor* t = interpreter_->tensor(output_);
+    int num_elements = 1;
+    for (int i = 0; i < t->dims->size; ++i) {
+      num_elements *= t->dims->data[i];
+    }
+    std::vector<uint8_t> output(num_elements);
+    const uint8_t* raw = static_cast<const uint8_t*>(t->data.data);
+    for (int i = 0; i < num_elements; ++i) {
+      if (i % 2 == 0) {
+        output[i] = raw[i / 2] & 0x0F;
+      } else {
+        output[i] = (raw[i / 2] >> 4) & 0x0F;
       }
     }
     return output;
@@ -262,6 +302,22 @@ TEST(DynamicUpdateSliceOpTest, SimpleTestInt4) {
   EXPECT_THAT(m.GetOutput4bit(), ElementsAreArray({1, 2, 3,    //
                                                    4, -1, -2,  //
                                                    7, 0, 1}));
+}
+
+TEST(DynamicUpdateSliceOpTest, SimpleTestUInt4) {
+  DynamicUpdateSliceOpModel m({TensorType_UINT4, {3, 3}},
+                              {TensorType_UINT4, {1, 2}},
+                              {TensorType_INT32, {2}});
+  // Values cover the full unsigned 4-bit [0, 15] range.
+  m.SetInput4bit({0, 1, 2,   //
+                  8, 9, 10,  //
+                  13, 14, 15});
+  m.SetUpdate4bit({11, 12});
+  m.SetStartIndices<int32_t>({1, 1});
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  EXPECT_THAT(m.GetOutputUint4(), ElementsAreArray({0, 1, 2,    //
+                                                    8, 11, 12,  //
+                                                    13, 14, 15}));
 }
 
 TEST(DynamicUpdateSliceOpTest, SimpleTestI16) {
