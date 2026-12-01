@@ -159,7 +159,7 @@ void Diagnostician::LogDiagnosticInformation() {
   if (visible_devices_env != nullptr) {
     LOG(INFO) << "env: CUDA_VISIBLE_DEVICES=\"" << visible_devices_env << "\"";
     std::set<std::string> common_disable_gpu_values = {"", "-1", "none"};
-    if (common_disable_gpu_values.count(visible_devices_env)) {
+    if (common_disable_gpu_values.contains(visible_devices_env)) {
       LOG(INFO) << "CUDA_VISIBLE_DEVICES is set to "
                 << (std::string{} == visible_devices_env ? "an empty string"
                                                          : visible_devices_env)

@@ -146,7 +146,7 @@ absl::StatusOr<bool> RemoveMultiOutputFusionsUnusedOutputs(
   // Any side effecting outputs to be kept.
   HloInstruction* root = computation->root_instruction();
   for (int64_t i = 0; i < root->operand_count(); ++i) {
-    if (used_tuple_elements.count(i) > 0) {
+    if (used_tuple_elements.contains(i)) {
       continue;
     }
     if (root->operand(i)->HasSideEffect()) {

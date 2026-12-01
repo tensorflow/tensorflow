@@ -84,7 +84,7 @@ absl::Status MorphModuleWithInstructions(
     return instruction->opcode() != HloOpcode::kParameter &&
            !absl::c_any_of(instruction->users(),
                            [&](const HloInstruction* user) {
-                             return in_range_instructions.count(user) != 0;
+                             return in_range_instructions.contains(user);
                            });
   };
 

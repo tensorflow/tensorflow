@@ -355,7 +355,7 @@ class CachedFusionPlans {
   // Is the Fusion plan corresponding to this hash unsupported
   static bool IsUnsupportedFusionPlan(uint64_t hash) {
     absl::MutexLock lock{cached_plans_mutex};
-    return unsupported_plans.count(hash) > 0;
+    return unsupported_plans.contains(hash);
   }
 
   // Mark the given hash value as corresponding to an unsupported fusion plan

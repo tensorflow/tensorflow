@@ -517,7 +517,7 @@ bool ExistsPathFromTo(const HloInstruction* from, const HloInstruction* to) {
     to_visit.pop_back();
     visited.insert(n);
     for (auto* user : n->users()) {
-      if (!visited.count(user)) {
+      if (!visited.contains(user)) {
         to_visit.push_back(user);
       }
     }

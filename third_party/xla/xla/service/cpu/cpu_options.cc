@@ -35,7 +35,7 @@ namespace xla::cpu::options {
 bool OptimizeForSizeRequested(const HloModuleConfig& config) {
   const auto& extra_options_map =
       config.debug_options().xla_backend_extra_options();
-  return extra_options_map.count(kXlaOptimizeForSizeCpuOption) > 0;
+  return extra_options_map.contains(kXlaOptimizeForSizeCpuOption);
 }
 
 bool IsMsanEnabled(const HloModuleConfig& config) {
@@ -55,25 +55,25 @@ bool IsMsanEnabled(const HloModuleConfig& config) {
 bool VectorizedReduceDisabled(const HloModuleConfig& config) {
   const auto& extra_options_map =
       config.debug_options().xla_backend_extra_options();
-  return extra_options_map.count(kXlaOptimizeForSizeCpuOption) > 0;
+  return extra_options_map.contains(kXlaOptimizeForSizeCpuOption);
 }
 
 bool SlpVectorizerDisabled(const HloModuleConfig& config) {
   const auto& extra_options_map =
       config.debug_options().xla_backend_extra_options();
-  return extra_options_map.count(kDisableSlpVectorizer) > 0;
+  return extra_options_map.contains(kDisableSlpVectorizer);
 }
 
 bool DisableLoopUnrolling(const HloModuleConfig& config) {
   const auto& extra_options_map =
       config.debug_options().xla_backend_extra_options();
-  return extra_options_map.count(kDisableLoopUnrolling) > 0;
+  return extra_options_map.contains(kDisableLoopUnrolling);
 }
 
 bool FoldAllConstants(const HloModuleConfig& config) {
   const auto& extra_options_map =
       config.debug_options().xla_backend_extra_options();
-  return extra_options_map.count(kFoldAllConstants) > 0;
+  return extra_options_map.contains(kFoldAllConstants);
 }
 
 bool DisablePlatformDependentMath(const HloModuleConfig& config) {
@@ -116,7 +116,7 @@ absl::StatusOr<int64_t> SmallWhileLoopByteThreshold(
 bool ForceEnableExperimentalLlvmIrGemm(const HloModuleConfig& config) {
   const auto& extra_options_map =
       config.debug_options().xla_backend_extra_options();
-  return extra_options_map.count(kXlaForceEnableExperimentalLlvmIrGemm) > 0;
+  return extra_options_map.contains(kXlaForceEnableExperimentalLlvmIrGemm);
 }
 
 static absl::string_view RemoveSuffix(absl::string_view str,
@@ -158,13 +158,13 @@ std::optional<std::tuple<int64_t, int64_t, int64_t>> LlvmIrGemmTileSize(
 bool FlattenAfterFusion(const HloModuleConfig& config) {
   const auto& extra_options_map =
       config.debug_options().xla_backend_extra_options();
-  return extra_options_map.count(kFlattenAfterFusion) > 0;
+  return extra_options_map.contains(kFlattenAfterFusion);
 }
 
 bool UseMultiOutputFusion(const HloModuleConfig& config) {
   const auto& extra_options_map =
       config.debug_options().xla_backend_extra_options();
-  return extra_options_map.count(kUseMultiOutputFusion) > 0;
+  return extra_options_map.contains(kUseMultiOutputFusion);
 }
 
 absl::StatusOr<int64_t> MaxFusionOperands(const HloModuleConfig& config) {
@@ -185,7 +185,7 @@ absl::StatusOr<int64_t> MaxFusionOperands(const HloModuleConfig& config) {
 bool EnableTiledEmitter(const HloModuleConfig& config) {
   const auto& extra_options_map =
       config.debug_options().xla_backend_extra_options();
-  return extra_options_map.count(kDisableTiledEmitter) == 0;
+  return !extra_options_map.contains(kDisableTiledEmitter);
 }
 
 bool EnableExperimentalTiling(const HloModuleConfig& config) {

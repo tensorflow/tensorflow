@@ -300,7 +300,7 @@ bool InstructionFusion::CanFuseOnAllPaths(
     if (!reachability.IsReachable(producer, consumer_operand)) {
       continue;
     }
-    if (do_not_fuse.count(consumer_operand) > 0 || !ShouldFuse(consumer, i)) {
+    if (do_not_fuse.contains(consumer_operand) || !ShouldFuse(consumer, i)) {
       result = false;
       break;
     }
@@ -566,7 +566,7 @@ bool MultiOutputFusionCreatesCycle(HloInstruction* producer,
   while (!worklist.empty()) {
     const HloInstruction* user = worklist.back();
     worklist.pop_back();
-    if (operands.count(user->unique_id()) != 0) {
+    if (operands.contains(user->unique_id())) {
       return true;
     }
     if (visits.count(user->unique_id()) == 0) {
@@ -679,7 +679,7 @@ absl::StatusOr<bool> InstructionFusion::RunImpl(
         // unless this creates a cycle.
         FusionDecision use_regular_fusion(
             !FusionWouldDuplicate(*operand, *instruction) ||
-                do_not_duplicate.count(operand) == 0,
+                !do_not_duplicate.contains(operand),
             "operand can not be duplicated");
         if (use_regular_fusion) {
           use_regular_fusion =

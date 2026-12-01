@@ -1934,7 +1934,7 @@ NodeFilter MakeNodeFromToFilter(const HloInstruction* from,
         if (it != path.end()) {
           *hit_limit = true;
         }
-      } else if (!visited.count(user)) {
+      } else if (!visited.contains(user)) {
         auto new_path = path;
         new_path.push_back(user);
         queue.push_back(std::move(new_path));
@@ -1946,7 +1946,7 @@ NodeFilter MakeNodeFromToFilter(const HloInstruction* from,
     if (instr == from || instr == to) {
       return kHighlightNode;
     }
-    return to_display.count(instr) ? kNormalNode : kHideNode;
+    return to_display.contains(instr) ? kNormalNode : kHideNode;
   });
 }
 

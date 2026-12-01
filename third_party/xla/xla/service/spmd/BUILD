@@ -51,7 +51,6 @@ cc_library(
         "spmd_partitioner_util_internal.h",
     ],
     deps = [
-        ":spmd_partitioner_util_internal",
         "//xla:array",
         "//xla:comparison_util",
         "//xla:literal",

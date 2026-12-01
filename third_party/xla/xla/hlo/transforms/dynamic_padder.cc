@@ -883,7 +883,7 @@ absl::StatusOr<bool> RewriteReverse(
   Shape pad_shape = reverse_shape;
   for (int i = 0; i < reverse_shape.dimensions().size(); ++i) {
     auto dimension = padding.add_dimensions();
-    if (dynamic_reverse_dims.count(i) > 0) {
+    if (dynamic_reverse_dims.contains(i)) {
       dimension->set_edge_padding_low(0);
       dimension->set_edge_padding_high(reverse_shape.dimensions(i));
       dimension->set_interior_padding(0);
@@ -898,7 +898,7 @@ absl::StatusOr<bool> RewriteReverse(
   std::vector<HloInstruction*> start_indices;
   start_indices.reserve(reverse_shape.dimensions().size());
   for (int i = 0; i < reverse_shape.dimensions().size(); ++i) {
-    if (dynamic_reverse_dims.count(i) > 0) {
+    if (dynamic_reverse_dims.contains(i)) {
       // Start at bound_size - dynamic_size.
       HloInstruction* bound_size =
           reverse->AddInstruction(HloInstruction::CreateConstant(

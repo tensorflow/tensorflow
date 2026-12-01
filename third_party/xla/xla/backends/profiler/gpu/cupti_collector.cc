@@ -440,8 +440,9 @@ class PerDeviceCollector {
     std::string line_name = absl::StrCat("Stream #", stream_id);
     event_types.erase(CuptiTracerEventType::Unsupported);
     if (event_types.empty()) return line_name;
-    if (event_types.count(CuptiTracerEventType::Overhead))
+    if (event_types.contains(CuptiTracerEventType::Overhead)) {
       return "CUPTI overhead";
+    }
     std::vector<const char*> type_names;
     for (const auto event_type : event_types) {
       type_names.emplace_back(GetTraceEventTypeName(event_type));

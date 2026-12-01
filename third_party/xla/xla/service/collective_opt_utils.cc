@@ -1212,7 +1212,7 @@ std::optional<ReduceScatterSpec> MatchWithDynamicSlice(
 
     bool all_split_dims_unmodified =
         absl::c_all_of(split_dims, [&](int64_t out_dim) {
-          return unmodified_output_to_input_map.count(out_dim) != 0;
+          return unmodified_output_to_input_map.contains(out_dim);
         });
     if (!all_split_dims_unmodified) {
       VLOG(2) << "MatchWithDynamicSlice fails, Split dimensions are modified "

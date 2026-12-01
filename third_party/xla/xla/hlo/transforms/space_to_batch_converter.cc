@@ -924,7 +924,7 @@ absl::StatusOr<bool> ConvolutionVisitor::Run() {
               << " because it feeds an unpropagatable op";
       convs_to_visit_.erase(conv);
     }
-    if (convs_to_visit_.count(conv) > 0) {
+    if (convs_to_visit_.contains(conv)) {
       CHECK_OK(PerformSpaceToBatchOnConvolution(conv));
       changed_ = true;
     }
@@ -960,7 +960,7 @@ absl::StatusOr<bool> ConvolutionVisitor::Run() {
     VLOG(1) << "Could not eventually propagate through " << instr->ToString();
     absl::flat_hash_map<int64_t, HloInstruction*> operand_map;
     for (int64_t i = 0; i < instr->operand_count(); ++i) {
-      if (old_to_new_instrs_.count(instr->mutable_operand(i))) {
+      if (old_to_new_instrs_.contains(instr->mutable_operand(i))) {
         ABSL_ASSIGN_OR_RETURN(operand_map[i],
                          BatchToSpace(instr->mutable_operand(i)));
       }
@@ -2880,7 +2880,7 @@ absl::Status ConvolutionVisitor::PropagateOnUsers(HloInstruction* old_conv) {
     propagation_worklist.pop();
 
     // Don't work on the same node again.
-    if (old_to_new_instrs_.count(node) > 0 && iteration_count != 0) {
+    if (old_to_new_instrs_.contains(node) && iteration_count != 0) {
       continue;
     }
 

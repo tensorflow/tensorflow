@@ -4494,7 +4494,7 @@ FindInputNodesIfOnlyDependOnSmallOperands(HloInstruction* hlo) {
   while (!worklist.empty()) {
     auto inst = worklist.back();
     worklist.pop_back();
-    if (nodes_found.count(inst) > 0) {
+    if (nodes_found.contains(inst)) {
       continue;
     }
     if (inst->opcode() == HloOpcode::kBroadcast ||
@@ -4619,9 +4619,9 @@ absl::Status SinkInputNodesIntoWindowedDotGeneralLoopOnContractingDimensions(
   absl::flat_hash_map<const HloInstruction*, HloInstruction*> outside_to_inside;
   auto add_users_if_available = [&](HloInstruction* inst) {
     for (auto u : inst->users()) {
-      if (outside_to_inside.count(u) == 0 && to_sink.count(u) > 0 &&
+      if (!outside_to_inside.contains(u) && to_sink.contains(u) &&
           absl::c_all_of(u->operands(), [&](const HloInstruction* o) {
-            return outside_to_inside.count(o) > 0;
+            return outside_to_inside.contains(o);
           })) {
         worklist.push_back(u);
       }
@@ -4664,7 +4664,7 @@ absl::Status SinkInputNodesIntoWindowedDotGeneralLoopOnContractingDimensions(
         inst->CloneWithNewOperands(inst->shape(), inst_new_operands));
     add_users_if_available(inst);
   }
-  TF_RET_CHECK(outside_to_inside.count(old_operand) > 0);
+  TF_RET_CHECK(outside_to_inside.contains(old_operand));
 
   ABSL_RETURN_IF_ERROR(ReplaceAndAppendTupleElements(body->root_instruction(),
                                                 non_windowed_operand_index,
@@ -4752,7 +4752,7 @@ absl::Status MoveUsersIntoWindowedDotGeneralLoopOnNonContractingDimensions(
   while (!worklist.empty()) {
     auto* inst = worklist.back();
     worklist.pop_back();
-    if (to_move.count(inst) > 0) {
+    if (to_move.contains(inst)) {
       continue;
     }
     // We only support reduces with simple reduction function, since we may
@@ -4780,7 +4780,7 @@ absl::Status MoveUsersIntoWindowedDotGeneralLoopOnNonContractingDimensions(
       // nodes already in to_move and nodes with small operands.
       bool can_include = true;
       for (auto* operand : inst->operands()) {
-        if (to_move.count(operand) > 0) {
+        if (to_move.contains(operand)) {
           continue;
         }
         auto find_result = FindInputNodesIfOnlyDependOnSmallOperands(operand);
@@ -4916,10 +4916,10 @@ absl::Status MoveUsersIntoWindowedDotGeneralLoopOnNonContractingDimensions(
   worklist.clear();
   auto add_users_if_available = [&](HloInstruction* inst) {
     for (auto* u : inst->users()) {
-      if (base_motion_cluster.outside_to_inside.count(u) == 0 &&
-          to_move.count(u) > 0 &&
+      if (!base_motion_cluster.outside_to_inside.contains(u) &&
+          to_move.contains(u) &&
           absl::c_all_of(u->operands(), [&](const HloInstruction* o) {
-            return base_motion_cluster.outside_to_inside.count(o) > 0;
+            return base_motion_cluster.outside_to_inside.contains(o);
           })) {
         worklist.push_back(u);
       }
@@ -5008,10 +5008,10 @@ absl::Status MoveUsersIntoWindowedDotGeneralLoopOnNonContractingDimensions(
   while (!worklist.empty()) {
     auto* inst = worklist.back();
     worklist.pop_back();
-    if (absl::c_all_of(
-            motion_clusters, [inst](const MotionCluster& motion_cluster) {
-              return motion_cluster.outside_to_inside.count(inst) > 0;
-            })) {
+    if (absl::c_all_of(motion_clusters,
+                       [inst](const MotionCluster& motion_cluster) {
+                         return motion_cluster.outside_to_inside.contains(inst);
+                       })) {
       continue;
     }
     if (inst->opcode() == HloOpcode::kBroadcast) {

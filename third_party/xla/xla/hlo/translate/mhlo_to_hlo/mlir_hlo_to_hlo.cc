@@ -5859,7 +5859,7 @@ LogicalResult ConvertToHloModule::LowerFunctionCall(
 }
 
 LogicalResult ConvertToHloModule::RunOnFunction(mlir::func::FuncOp f) {
-  if (lowered_computation_.count(f)) {
+  if (lowered_computation_.contains(f)) {
     return success();
   }
   if (!llvm::hasSingleElement(f)) {
