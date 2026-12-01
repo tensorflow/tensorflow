@@ -1019,17 +1019,33 @@ PartitionedHlo::ReshardAsWindowedInput(const Window& window,
       raw_target.UseNamedShardingLeaf()
           ? HloSharding::V3ToV2Sharding(raw_target.named_sharding())
           : raw_target;
+  // Instructions added during windowed resharding inherit frontend_attributes
+  // from visiting_hlo() (except kXlaComputeTypeAttr), and callers may return
+  // sharded_input directly.
+  absl::flat_hash_map<std::string, std::string> frontend_attributes;
+  if (const HloInstruction* visiting =
+          state_.b != nullptr ? state_.b->visiting_hlo() : nullptr;
+      visiting != nullptr && visiting->has_frontend_attributes()) {
+    // NOLINTNEXTLINE(*-custom-deterministic-iteration-order)
+    for (const auto& [key, value] : visiting->frontend_attributes().map()) {
+      if (key != kXlaComputeTypeAttr) {
+        frontend_attributes.emplace(key, value);
+      }
+    }
+  }
   for (auto& entry : cache) {
     if (entry.mask_invalid_region == mask_invalid_region &&
         entry.force_mask_in_compact == force_mask_in_compact &&
         entry.sharding == target && entry.pad_value->Identical(*pad_value) &&
+        entry.frontend_attributes == frontend_attributes &&
         protobuf_util::HaveSameSerialization(entry.window, window)) {
       return entry.result;
     }
   }
   auto update_cache = [&](WindowedInputShardReturnValue result) {
     cache.push_back({target, window, pad_value, mask_invalid_region,
-                     force_mask_in_compact, std::move(result)});
+                     force_mask_in_compact, std::move(frontend_attributes),
+                     std::move(result)});
     return cache.back().result;
   };
   VLOG(2) << "ReshardAsWindowedInput()\n"

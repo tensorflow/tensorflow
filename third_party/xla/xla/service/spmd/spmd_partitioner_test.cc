@@ -4223,6 +4223,100 @@ ENTRY entry {
 }
 
 TEST_P(SpmdPartitioningTest,
+       DifferentFrontendAttributesDoNotShareWindowReshardCache) {
+  struct TestCase {
+    absl::string_view name;
+    absl::string_view attr_key;
+    std::optional<absl::string_view> first_val;
+    std::optional<absl::string_view> second_val;
+    bool expect_shared;
+    absl::string_view hlo;
+  };
+  static constexpr TestCase kCases[] = {
+      {"halo_unannotated_then_annotated", "allow_excess_precision",
+       std::nullopt, "false", false, R"hlo(
+HloModule module
+ENTRY entry {
+  %p = bf16[15,128] parameter(0), sharding={devices=[2,1]<=[2]}
+  %z = bf16[] constant(0)
+  %pad0 = bf16[16,128] pad(%p, %z), padding=1_0x0_0, sharding={devices=[2,1]<=[2]}
+  %pad1 = bf16[16,128] pad(%p, %z), padding=1_0x0_0, sharding={devices=[2,1]<=[2]},
+    frontend_attributes={allow_excess_precision="false"}
+  ROOT %t = (bf16[16,128], bf16[16,128]) tuple(%pad0, %pad1),
+    sharding={{devices=[2,1]<=[2]}, {devices=[2,1]<=[2]}}
+})hlo"},
+      {"halo_annotated_then_unannotated", "allow_excess_precision", "false",
+       std::nullopt, false, R"hlo(
+HloModule module
+ENTRY entry {
+  %p = bf16[15,128] parameter(0), sharding={devices=[2,1]<=[2]}
+  %z = bf16[] constant(0)
+  %pad0 = bf16[16,128] pad(%p, %z), padding=1_0x0_0, sharding={devices=[2,1]<=[2]},
+    frontend_attributes={allow_excess_precision="false"}
+  %pad1 = bf16[16,128] pad(%p, %z), padding=1_0x0_0, sharding={devices=[2,1]<=[2]}
+  ROOT %t = (bf16[16,128], bf16[16,128]) tuple(%pad0, %pad1),
+    sharding={{devices=[2,1]<=[2]}, {devices=[2,1]<=[2]}}
+})hlo"},
+      {"uneven_must_fuse_not_shared", "MUST_FUSE", std::nullopt, "true", false,
+       R"hlo(
+HloModule module
+ENTRY entry {
+  %p = bf16[15,128] parameter(0), sharding={devices=[2,1]<=[2]}
+  %z = bf16[] constant(0)
+  %pad0 = bf16[16,128] pad(%p, %z), padding=0_1x0_0, sharding={devices=[2,1]<=[2]}
+  %pad1 = bf16[16,128] pad(%p, %z), padding=0_1x0_0, sharding={devices=[2,1]<=[2]},
+    frontend_attributes={MUST_FUSE="true"}
+  ROOT %t = (bf16[16,128], bf16[16,128]) tuple(%pad0, %pad1),
+    sharding={{devices=[2,1]<=[2]}, {devices=[2,1]<=[2]}}
+})hlo"},
+      {"uneven_all_padding_consumer_preserves_precision_attr",
+       "allow_excess_precision", std::nullopt, "false", false, R"hlo(
+HloModule module
+ENTRY entry {
+  %p = bf16[15,128] parameter(0), sharding={devices=[2,1]<=[2]}
+  %z = bf16[] constant(0)
+  %pad0 = bf16[16,128] pad(%p, %z), padding=0_1x0_0, sharding={devices=[2,1]<=[2]}
+  %shift = bf16[8,128] pad(%pad0, %z), padding=16_-24x0_0,
+    sharding={devices=[2,1]<=[2]}
+  %pad1 = bf16[16,128] pad(%p, %z), padding=0_1x0_0, sharding={devices=[2,1]<=[2]},
+    frontend_attributes={allow_excess_precision="false"}
+  ROOT %t = (bf16[8,128], bf16[16,128]) tuple(%shift, %pad1),
+    sharding={{devices=[2,1]<=[2]}, {devices=[2,1]<=[2]}}
+})hlo"},
+      {"halo_matching_attributes_reuse_cache", "allow_excess_precision",
+       "false", "false", true, R"hlo(
+HloModule module
+ENTRY entry {
+  %p = bf16[15,128] parameter(0), sharding={devices=[2,1]<=[2]}
+  %z = bf16[] constant(0)
+  %pad0 = bf16[16,128] pad(%p, %z), padding=1_0x0_0, sharding={devices=[2,1]<=[2]},
+    frontend_attributes={allow_excess_precision="false",_xla_compute_type="host"}
+  %pad1 = bf16[16,128] pad(%p, %z), padding=1_0x0_0, sharding={devices=[2,1]<=[2]},
+    frontend_attributes={allow_excess_precision="false"}
+  ROOT %t = (bf16[16,128], bf16[16,128]) tuple(%pad0, %pad1),
+    sharding={{devices=[2,1]<=[2]}, {devices=[2,1]<=[2]}}
+})hlo"},
+  };
+  for (const TestCase& tc : kCases) {
+    SCOPED_TRACE(tc.name);
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         PartitionComputation(tc.hlo, /*num_devices=*/2));
+    const HloInstruction* root =
+        module->entry_computation()->root_instruction();
+    ASSERT_EQ(root->opcode(), HloOpcode::kTuple);
+    const HloInstruction* out0 = root->operand(0);
+    const HloInstruction* out1 = root->operand(1);
+    EXPECT_EQ(out0 == out1, tc.expect_shared);
+    EXPECT_EQ(out0->get_frontend_attribute(tc.attr_key),
+              tc.first_val ? std::optional<std::string>(*tc.first_val)
+                           : std::nullopt);
+    EXPECT_EQ(out1->get_frontend_attribute(tc.attr_key),
+              tc.second_val ? std::optional<std::string>(*tc.second_val)
+                            : std::nullopt);
+  }
+}
+
+TEST_P(SpmdPartitioningTest,
        DifferentMaskInvalidRegionDoNotShareWindowReshardCache) {
   absl::string_view hlo_string = R"(
 HloModule module
