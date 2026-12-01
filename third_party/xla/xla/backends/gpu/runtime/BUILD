@@ -4039,15 +4039,6 @@ xla_test(
     ],
 )
 
-cc_library(
-    name = "shaped_slice",
-    hdrs = ["shaped_slice.h"],
-    # copybara:uncomment compatible_with = ["//buildenv/target:non_prod"],
-    deps = [
-        "//xla/service:shaped_slice",
-    ],
-)
-
 xla_cc_test(
     name = "thunk_walk_test",
     srcs = ["thunk_walk_test.cc"],

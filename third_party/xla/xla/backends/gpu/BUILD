@@ -60,14 +60,6 @@ cc_library(
 )
 
 cc_library(
-    name = "ffi_collectives",
-    hdrs = ["ffi_collectives.h"],
-    tags = if_google(["avoid_dep"]),
-    visibility = ["//visibility:public"],
-    deps = ["//xla/backends/gpu/ffi:ffi_collectives"],
-)
-
-cc_library(
     name = "gpu_compiler",
     srcs = ["gpu_compiler.cc"],
     hdrs = ["gpu_compiler.h"],
