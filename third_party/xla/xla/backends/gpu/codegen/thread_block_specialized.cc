@@ -156,9 +156,6 @@ void EmitLeaf(mlir::ImplicitLocOpBuilder& b, const NestedKernelSpec& spec,
               absl::Span<const mlir::Value> arg_ptrs,
               const LeafDecls& leaf_decls) {
   EmitUpperBoundGuard(b, rel_bid, spec.launch_dims.num_blocks());
-  // TODO(b/480040242): Utilize all threads in the outer CTA (e.g. `tid >= 128`)
-  // in `LoopFusion` sub-kernels when a sibling stage expands the block size,
-  // instead of masking extra threads off here.
   EmitUpperBoundGuard(b, tid, spec.launch_dims.num_threads_per_block());
 
   llvm::SmallVector<mlir::Value> call_args;
@@ -311,7 +308,128 @@ void EmitNode(mlir::ImplicitLocOpBuilder& b, const NestedKernelSpec& spec,
   }
 }
 
-NestedKernelSpec BuildNestedKernelSpec(
+void FinalizePhasedSpec(NestedKernelSpec& spec) {
+  uint64_t max_blocks = 0;
+  uint64_t max_threads = 0;
+  bool child_uses_cluster = false;
+  for (const NestedKernelSpec& child : spec.children) {
+    CHECK_LE(child.launch_dims.num_blocks(),
+             ThreadBlockSpecializedFusion::kMaxBlocksPerCluster);
+    max_blocks = std::max(max_blocks, child.launch_dims.num_blocks());
+    max_threads =
+        std::max(max_threads, child.launch_dims.num_threads_per_block());
+    child_uses_cluster |= child.launch_dims.cluster_dims().has_value();
+  }
+  // Cluster barriers only synchronize blocks within one cluster, so allocate
+  // a portable cluster of power-of-2 size in {2, 4, 8} when multiple blocks
+  // are needed, or a single block without a cluster when `max_blocks <= 1`.
+  uint64_t cluster_blocks = absl::bit_ceil(std::min<uint64_t>(
+      max_blocks, ThreadBlockSpecializedFusion::kMaxBlocksPerCluster));
+  std::optional<se::ClusterDim> cluster_dims;
+  if (cluster_blocks > 1 || child_uses_cluster) {
+    cluster_dims = se::ClusterDim(cluster_blocks, 1, 1);
+  }
+  spec.launch_dims =
+      LaunchDimensions(se::BlockDim(cluster_blocks, 1, 1),
+                       se::ThreadDim(max_threads, 1, 1), cluster_dims);
+}
+
+void FinalizeHorizontalSpec(NestedKernelSpec& spec) {
+  // Place clustered children first so each starts on a cluster boundary and
+  // occupies a multiple of `cluster_x` CTAs, while non-clustered children pack
+  // contiguously afterward without per-child padding.
+  absl::c_stable_partition(spec.children, [](const NestedKernelSpec& child) {
+    return child.launch_dims.cluster_dims().has_value();
+  });
+
+  uint64_t max_threads = 0;
+  std::optional<uint64_t> cluster_x;
+  for (const NestedKernelSpec& child : spec.children) {
+    max_threads =
+        std::max(max_threads, child.launch_dims.num_threads_per_block());
+    if (child.launch_dims.cluster_dims().has_value()) {
+      cluster_x =
+          std::max(cluster_x.value_or(1), child.launch_dims.cluster_dims()->x);
+    }
+  }
+
+  uint64_t total_blocks = 0;
+  for (const NestedKernelSpec& child : spec.children) {
+    if (child.launch_dims.cluster_dims().has_value()) {
+      total_blocks +=
+          RoundUpTo<uint64_t>(child.launch_dims.num_blocks(), *cluster_x);
+    } else {
+      total_blocks += child.launch_dims.num_blocks();
+    }
+  }
+  total_blocks = RoundUpTo<uint64_t>(total_blocks, cluster_x.value_or(1));
+  std::optional<se::ClusterDim> cluster_dims;
+  if (cluster_x.has_value()) {
+    cluster_dims = se::ClusterDim(*cluster_x, 1, 1);
+  }
+  spec.launch_dims =
+      LaunchDimensions(se::BlockDim(total_blocks, 1, 1),
+                       se::ThreadDim(max_threads, 1, 1), cluster_dims);
+}
+
+void FinalizeCompositeSpec(NestedKernelSpec& spec) {
+  switch (spec.kind) {
+    case NestedKernelSpec::Kind::kPhased:
+      FinalizePhasedSpec(spec);
+      return;
+    case NestedKernelSpec::Kind::kHorizontal:
+      FinalizeHorizontalSpec(spec);
+      return;
+    case NestedKernelSpec::Kind::kLeaf:
+      LOG(FATAL) << "Unexpected leaf spec in FinalizeCompositeSpec.";
+  }
+}
+
+// Re-sizes leaf `LoopFusion` sub-kernels to use up to `outer_max_threads`
+// threads per block and recomputes enclosing launch dimensions when any child's
+// dimensions change.
+bool RefineLoopSpecsForMaxThreads(NestedKernelSpec& spec,
+                                  uint64_t outer_max_threads,
+                                  const se::DeviceDescription& device_info) {
+  bool changed = false;
+  switch (spec.kind) {
+    case NestedKernelSpec::Kind::kLeaf: {
+      if (spec.fusion == nullptr ||
+          spec.launch_dims.num_threads_per_block() >= outer_max_threads) {
+        return false;
+      }
+      HloFusionAnalysis nested_analysis =
+          HloFusionAnalysis::Create(*spec.fusion, device_info);
+      if (nested_analysis.emitter_fusion_kind() !=
+          HloFusionAnalysis::EmitterFusionKind::kLoop) {
+        return false;
+      }
+      int64_t max_threads = static_cast<int64_t>(outer_max_threads);
+      LoopFusion emitter(nested_analysis, max_threads);
+      LaunchDimensions new_dims = emitter.launch_dimensions();
+      if (new_dims != spec.launch_dims) {
+        spec.max_threads_per_block = max_threads;
+        spec.launch_dims = new_dims;
+        changed = true;
+      }
+      break;
+    }
+    case NestedKernelSpec::Kind::kPhased:
+    case NestedKernelSpec::Kind::kHorizontal: {
+      for (NestedKernelSpec& child : spec.children) {
+        changed |=
+            RefineLoopSpecsForMaxThreads(child, outer_max_threads, device_info);
+      }
+      if (changed) {
+        FinalizeCompositeSpec(spec);
+      }
+      break;
+    }
+  }
+  return changed;
+}
+
+NestedKernelSpec BuildNestedKernelSpecImpl(
     const HloFusionAnalysis& analysis, std::vector<int64_t> input_arg_indices,
     std::vector<int64_t> output_arg_indices) {
   NestedKernelSpec spec;
@@ -421,75 +539,34 @@ NestedKernelSpec BuildNestedKernelSpec(
     }
     HloFusionAnalysis child_analysis =
         HloFusionAnalysis::Create(*child_fusion, analysis.device_info());
-    NestedKernelSpec child = BuildNestedKernelSpec(
+    NestedKernelSpec child = BuildNestedKernelSpecImpl(
         child_analysis, std::move(child_input_arg_indices),
         std::move(child_output_arg_indices));
     child.fusion = child_fusion;
     spec.children.push_back(std::move(child));
   }
 
-  if (spec.kind == NestedKernelSpec::Kind::kPhased) {
-    uint64_t max_blocks = 0;
-    uint64_t max_threads = 0;
-    bool child_uses_cluster = false;
-    for (const NestedKernelSpec& child : spec.children) {
-      CHECK_LE(child.launch_dims.num_blocks(),
-               ThreadBlockSpecializedFusion::kMaxBlocksPerCluster);
-      max_blocks = std::max(max_blocks, child.launch_dims.num_blocks());
-      max_threads =
-          std::max(max_threads, child.launch_dims.num_threads_per_block());
-      child_uses_cluster |= child.launch_dims.cluster_dims().has_value();
-    }
-    // Cluster barriers only synchronize blocks within one cluster, so allocate
-    // a portable cluster of power-of-2 size in {2, 4, 8} when multiple blocks
-    // are needed, or a single block without a cluster when `max_blocks <= 1`.
-    uint64_t cluster_blocks = absl::bit_ceil(std::min<uint64_t>(
-        max_blocks, ThreadBlockSpecializedFusion::kMaxBlocksPerCluster));
-    std::optional<se::ClusterDim> cluster_dims;
-    if (cluster_blocks > 1 || child_uses_cluster) {
-      cluster_dims = se::ClusterDim(cluster_blocks, 1, 1);
-    }
-    spec.launch_dims =
-        LaunchDimensions(se::BlockDim(cluster_blocks, 1, 1),
-                         se::ThreadDim(max_threads, 1, 1), cluster_dims);
-    return spec;
-  }
+  FinalizeCompositeSpec(spec);
+  return spec;
+}
 
-  // Place clustered children first so each starts on a cluster boundary and
-  // occupies a multiple of `cluster_x` CTAs, while non-clustered children pack
-  // contiguously afterward without per-child padding.
-  absl::c_stable_partition(spec.children, [](const NestedKernelSpec& child) {
-    return child.launch_dims.cluster_dims().has_value();
-  });
+NestedKernelSpec BuildNestedKernelSpec(const HloFusionAnalysis& analysis) {
+  int64_t num_inputs = analysis.fusion().GetParameters().size();
+  int64_t num_outputs = analysis.fusion_root_count();
+  std::vector<int64_t> input_arg_indices(num_inputs);
+  absl::c_iota(input_arg_indices, 0);
+  std::vector<int64_t> output_arg_indices(num_outputs);
+  absl::c_iota(output_arg_indices, num_inputs);
 
-  uint64_t max_threads = 0;
-  std::optional<uint64_t> cluster_x;
-  for (const NestedKernelSpec& child : spec.children) {
-    max_threads =
-        std::max(max_threads, child.launch_dims.num_threads_per_block());
-    if (child.launch_dims.cluster_dims().has_value()) {
-      cluster_x =
-          std::max(cluster_x.value_or(1), child.launch_dims.cluster_dims()->x);
-    }
-  }
-
-  uint64_t total_blocks = 0;
-  for (const NestedKernelSpec& child : spec.children) {
-    if (child.launch_dims.cluster_dims().has_value()) {
-      total_blocks +=
-          RoundUpTo<uint64_t>(child.launch_dims.num_blocks(), *cluster_x);
-    } else {
-      total_blocks += child.launch_dims.num_blocks();
-    }
-  }
-  total_blocks = RoundUpTo<uint64_t>(total_blocks, cluster_x.value_or(1));
-  std::optional<se::ClusterDim> cluster_dims;
-  if (cluster_x.has_value()) {
-    cluster_dims = se::ClusterDim(*cluster_x, 1, 1);
-  }
-  spec.launch_dims =
-      LaunchDimensions(se::BlockDim(total_blocks, 1, 1),
-                       se::ThreadDim(max_threads, 1, 1), cluster_dims);
+  NestedKernelSpec spec = BuildNestedKernelSpecImpl(
+      analysis, std::move(input_arg_indices), std::move(output_arg_indices));
+  // Run a second pass over the spec to propagate the outer CTA's
+  // `max_threads_per_block` to nested `LoopFusion` sub-kernels and update
+  // launch dimensions accordingly, so they utilize all threads in the outer CTA
+  // when a sibling stage expands the block size instead of masking extra
+  // threads off.
+  RefineLoopSpecsForMaxThreads(spec, spec.launch_dims.num_threads_per_block(),
+                               analysis.device_info());
   return spec;
 }
 
@@ -531,10 +608,12 @@ std::string GetSpecCacheDiscriminator(const NestedKernelSpec& root) {
 /*static*/
 std::unique_ptr<MlirKernelEmitter>
 ThreadBlockSpecializedFusion::CreateNativeNestedEmitter(
-    const HloFusionAnalysis& nested_analysis) {
+    const HloFusionAnalysis& nested_analysis,
+    std::optional<int64_t> max_threads_per_block) {
   switch (nested_analysis.emitter_fusion_kind()) {
     case HloFusionAnalysis::EmitterFusionKind::kLoop:
-      return std::make_unique<LoopFusion>(nested_analysis);
+      return std::make_unique<LoopFusion>(nested_analysis,
+                                          max_threads_per_block);
     case HloFusionAnalysis::EmitterFusionKind::kReduction:
       return CreateReductionFusion(nested_analysis);
     case HloFusionAnalysis::EmitterFusionKind::kTranspose:
@@ -548,17 +627,8 @@ ThreadBlockSpecializedFusion::CreateNativeNestedEmitter(
 
 ThreadBlockSpecializedFusion::ThreadBlockSpecializedFusion(
     const HloFusionAnalysis& analysis)
-    : device_info_(analysis.device_info()) {
-  int64_t num_inputs = analysis.fusion().GetParameters().size();
-  int64_t num_outputs = analysis.fusion_root_count();
-  std::vector<int64_t> input_arg_indices(num_inputs);
-  absl::c_iota(input_arg_indices, 0);
-  std::vector<int64_t> output_arg_indices(num_outputs);
-  absl::c_iota(output_arg_indices, num_inputs);
-
-  root_spec_ = BuildNestedKernelSpec(analysis, std::move(input_arg_indices),
-                                     std::move(output_arg_indices));
-}
+    : device_info_(analysis.device_info()),
+      root_spec_(BuildNestedKernelSpec(analysis)) {}
 
 absl::Status ThreadBlockSpecializedFusion::EmitLauncherBody(
     mlir::ModuleOp launcher_module, mlir::func::FuncOp entry_function,
@@ -669,7 +739,8 @@ ThreadBlockSpecializedFusion::CreateAndLowerMLIRModule(
       nested_module = std::move(triton_source).TakeModule();
     } else {
       std::unique_ptr<MlirKernelEmitter> nested_emitter =
-          CreateNativeNestedEmitter(nested_analysis);
+          CreateNativeNestedEmitter(nested_analysis,
+                                    leaf_spec.max_threads_per_block);
       TF_RET_CHECK(nested_emitter != nullptr);
       ABSL_ASSIGN_OR_RETURN(
           MlirKernelSource nested_source,

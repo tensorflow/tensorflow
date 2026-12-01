@@ -655,12 +655,13 @@ ENTRY main {
       module->entry_computation()->root_instruction());
   HloFusionAnalysis analysis = HloFusionAnalysis::Create(*fusion, device_info_);
   ThreadBlockSpecializedFusion fusion_emitter(analysis);
-  // cluster_0 uses 8 blocks x 128 threads; nested_reduce uses 3 blocks x 256
-  // threads. Total blocks = RoundUpTo(8 + 3, 8) = 16.
-  EXPECT_EQ(fusion_emitter.launch_dimensions().num_blocks(), 16);
+  // cluster_0 expands its loop phases to 4 blocks x 256 threads to match
+  // nested_reduce (3 blocks x 256 threads), shrinking cluster_dim from 8 to 4.
+  // Total blocks = RoundUpTo(4 + 3, 4) = 8.
+  EXPECT_EQ(fusion_emitter.launch_dimensions().num_blocks(), 8);
   EXPECT_EQ(fusion_emitter.launch_dimensions().num_threads_per_block(), 256);
   EXPECT_THAT(fusion_emitter.launch_dimensions().cluster_dims(),
-              Optional(se::ClusterDim(8, 1, 1)));
+              Optional(se::ClusterDim(4, 1, 1)));
 
   ASSERT_OK_AND_ASSIGN(
       mlir::OwningOpRef<mlir::ModuleOp> mlir_module,
@@ -673,31 +674,30 @@ ENTRY main {
 
   ASSERT_OK_AND_ASSIGN(bool mlir_check, RunFileCheck(mlir_str, R"(
     // CHECK-LABEL: llvm.func @fusion(
-    // CHECK-SAME:    nvvm.cluster_dim = array<i32: 8, 1, 1>
-    // CHECK-DAG:     %[[CN8:.*]] = llvm.mlir.constant(-8 : i32) : i32
-    // CHECK-DAG:     %[[C8:.*]] = llvm.mlir.constant(8 : i32) : i32
-    // CHECK-DAG:     %[[C11:.*]] = llvm.mlir.constant(11 : i32) : i32
-    // CHECK-DAG:     %[[C128:.*]] = llvm.mlir.constant(128 : i32) : i32
+    // CHECK-SAME:    nvvm.cluster_dim = array<i32: 4, 1, 1>
+    // CHECK-DAG:     %[[CN4:.*]] = llvm.mlir.constant(-4 : i32) : i32
+    // CHECK-DAG:     %[[C4:.*]] = llvm.mlir.constant(4 : i32) : i32
+    // CHECK-DAG:     %[[C7:.*]] = llvm.mlir.constant(7 : i32) : i32
     // CHECK-DAG:     %[[BID:.*]] = nvvm.read.ptx.sreg.ctaid.x : i32
-    // CHECK-DAG:     %[[TID:.*]] = nvvm.read.ptx.sreg.tid.x : i32
-    // CHECK:         %[[IN_0:.*]] = llvm.icmp "ult" %[[BID]], %[[C8]] : i32
+    // CHECK-NOT:     nvvm.read.ptx.sreg.tid.x
+    // CHECK:         %[[IN_0:.*]] = llvm.icmp "ult" %[[BID]], %[[C4]] : i32
     // CHECK:         llvm.cond_br %[[IN_0]], ^[[THEN0:bb[0-9]+]], ^[[ELSE0:bb[0-9]+]]
     // CHECK:       ^[[THEN0]]:
-    // CHECK:         llvm.icmp "ult" %[[TID]], %[[C128]] : i32
+    // CHECK-NOT:     llvm.icmp "ult"
     // CHECK:         llvm.call @fusion_nested_0(
     // CHECK:         nvvm.cluster.arrive aligned
     // CHECK:         nvvm.cluster.wait aligned
-    // CHECK:         llvm.icmp "ult" %[[TID]], %[[C128]] : i32
+    // CHECK-NOT:     llvm.icmp "ult"
     // CHECK:         llvm.call @fusion_nested_1(
     // CHECK:       ^[[ELSE0]]:
-    // CHECK:         %[[IN_1:.*]] = llvm.icmp "ult" %[[BID]], %[[C11]] : i32
+    // CHECK:         %[[IN_1:.*]] = llvm.icmp "ult" %[[BID]], %[[C7]] : i32
     // CHECK:         llvm.cond_br %[[IN_1]], ^[[THEN1:bb[0-9]+]], ^[[ELSE1:bb[0-9]+]]
     // CHECK:       ^[[THEN1]]:
-    // CHECK:         %[[REL_BID:.*]] = llvm.add %[[BID]], %[[CN8]] : i32
+    // CHECK:         %[[REL_BID:.*]] = llvm.add %[[BID]], %[[CN4]] : i32
     // CHECK-NOT:     llvm.icmp "ult" %[[REL_BID]]
     // CHECK:         llvm.call @fusion_nested_2({{.*}}, %[[REL_BID]])
   )"));
-  EXPECT_TRUE(mlir_check);
+  EXPECT_TRUE(mlir_check) << mlir_str;
 
   if (HasHopperClusterSupport()) {
     EXPECT_TRUE(RunAndCompareNoHloPasses(kHlo, ErrorSpec{1e-4, 1e-4}));
@@ -2193,6 +2193,102 @@ ENTRY main {
 )hlo";
 
   EXPECT_TRUE(RunAndCompareNoHloPasses(kHlo, ErrorSpec{1e-5, 1e-5}));
+}
+
+TEST_F(ThreadBlockSpecializedFusionTest, PhasedLoopUsesOuterBlockSize) {
+  // `phase_0` (`1 block x 1024 threads`) widens the outer CTA to 1024 threads.
+  // `phase_1` (`f32[296]`) expands from 3 blocks x 128 threads to 1 block x
+  // 296 threads (guarded by `tid < 296`), and `phase_2` (`f32[1024]`) expands
+  // from 8 blocks x 128 threads to 1 block x 1024 threads (no `tid` guard),
+  // collapsing the entire phased fusion into a single block without a cluster.
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule m
+
+add_f32 {
+  ROOT sum = f32[] add(f32[] parameter(0), f32[] parameter(1))
+}
+
+phase_0_comp {
+  ROOT r0 = f32[64]{0} reduce(f32[32,64]{1,0} parameter(0), f32[] constant(0)),
+    dimensions={0}, to_apply=add_f32
+}
+
+phase_1_comp {
+  p0 = f32[64]{0} parameter(0)
+  p1 = f32[296]{0} parameter(1)
+  s = f32[1]{0} slice(p0), slice={[0:1]}
+  b = f32[296]{0} broadcast(f32[] bitcast(s)), dimensions={}
+  ROOT add = f32[296]{0} add(p1, b)
+}
+
+phase_2_comp {
+  p0 = f32[296]{0} parameter(0)
+  p1 = f32[1024]{0} parameter(1)
+  s = f32[1]{0} slice(p0), slice={[0:1]}
+  b = f32[1024]{0} broadcast(f32[] bitcast(s)), dimensions={}
+  ROOT add = f32[1024]{0} add(p1, b)
+}
+
+phased_comp {
+  p0 = f32[32,64]{1,0} parameter(0)
+  p1 = f32[296]{0} parameter(1)
+  p2 = f32[1024]{0} parameter(2)
+  phase_0 = f32[64]{0} fusion(p0), kind=kInput, calls=phase_0_comp
+  phase_1 = f32[296]{0} fusion(phase_0, p1), kind=kLoop, calls=phase_1_comp
+  phase_2 = f32[1024]{0} fusion(phase_1, p2), kind=kLoop, calls=phase_2_comp
+  ROOT t = (f32[64]{0}, f32[296]{0}, f32[1024]{0}) tuple(phase_0, phase_1, phase_2)
+}
+
+ENTRY main {
+  ROOT fusion = (f32[64]{0}, f32[296]{0}, f32[1024]{0}) fusion(
+    f32[32,64]{1,0} parameter(0), f32[296]{0} parameter(1),
+    f32[1024]{0} parameter(2)),
+    kind=kCustom, calls=phased_comp,
+    backend_config={"fusion_backend_config":{"kind":"__phased_block_cluster"}}
+}
+)hlo";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  const auto* fusion = Cast<HloFusionInstruction>(
+      module->entry_computation()->root_instruction());
+  se::DeviceDescription b200 = TestGpuDeviceInfo::B200SXMDeviceInfo();
+  ThreadBlockSpecializedFusion emitter(
+      HloFusionAnalysis::Create(*fusion, b200));
+
+  EXPECT_EQ(emitter.launch_dimensions().num_blocks(), 1);
+  EXPECT_EQ(emitter.launch_dimensions().num_threads_per_block(), 1024);
+  EXPECT_EQ(emitter.launch_dimensions().cluster_dims(), std::nullopt);
+
+  ASSERT_OK_AND_ASSIGN(
+      mlir::OwningOpRef<mlir::ModuleOp> mlir_module,
+      emitter.CreateAndLowerMLIRModule(*mlir_context_, *fusion, "fusion",
+                                       /*buffer_assignment=*/nullptr));
+  std::string mlir_str;
+  llvm::raw_string_ostream mlir_os(mlir_str);
+  mlir_os << *mlir_module;
+
+  ASSERT_OK_AND_ASSIGN(bool mlir_check, RunFileCheck(mlir_str, R"(
+    // CHECK-LABEL: llvm.func @fusion(
+    // CHECK-NOT:     nvvm.cluster_dim
+    // CHECK-DAG:     %[[C296:.*]] = llvm.mlir.constant(296 : i32) : i32
+    // CHECK-DAG:     %[[TID:.*]] = nvvm.read.ptx.sreg.tid.x : i32
+    // CHECK:         llvm.call @fusion_nested_0(
+    // CHECK:         nvvm.barrier
+    // CHECK:         %[[IN_1:.*]] = llvm.icmp "ult" %[[TID]], %[[C296]] : i32
+    // CHECK:         llvm.cond_br %[[IN_1]], ^[[P1:bb[0-9]+]], ^[[BAR2:bb[0-9]+]]
+    // CHECK:       ^[[P1]]:
+    // CHECK:         llvm.call @fusion_nested_1(
+    // CHECK:       ^[[BAR2]]:
+    // CHECK:         nvvm.barrier
+    // CHECK-NOT:     llvm.icmp "ult"
+    // CHECK:         llvm.call @fusion_nested_2(
+  )"));
+  EXPECT_TRUE(mlir_check) << mlir_str;
+
+  if (HasHopperClusterSupport()) {
+    EXPECT_TRUE(RunAndCompareNoHloPasses(kHlo, ErrorSpec{1e-4, 1e-4}));
+  }
 }
 
 }  // namespace

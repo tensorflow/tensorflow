@@ -23,8 +23,11 @@ limitations under the License.
 #include "google/protobuf/text_format.h"
 #include "xla/runtime/work_cluster.h"
 #include "xla/service/gpu/launch_dimensions.pb.h"
+#include "xla/shape_util.h"
+#include "xla/stream_executor/device_description.h"
 #include "xla/stream_executor/launch_dim.h"
 #include "xla/tsl/util/proto/proto_matchers.h"
+#include "xla/xla_data.pb.h"
 
 namespace xla::gpu {
 namespace {
@@ -121,6 +124,31 @@ TEST(LaunchDimensionsTest, ToAndFromProtoWithClusterDims) {
               )pb"));
   EXPECT_THAT(LaunchDimensions::FromProto(proto),
               absl_testing::IsOkAndHolds(dimensions));
+}
+
+TEST(LaunchDimensionsTest, CalculateLaunchDimensionsWithMaxThreadsPerBlock) {
+  se::DeviceDescription device;
+  device.set_threads_per_warp(32);
+  device.set_block_dim_limit(se::BlockDim(2147483647, 65535, 65535));
+
+  EXPECT_EQ(
+      CalculateLaunchDimensions(ShapeUtil::MakeShape(S32, {296}), device),
+      LaunchDimensions(/*block_x_count=*/3, /*thread_x_count_per_block=*/128));
+  EXPECT_EQ(CalculateLaunchDimensions(ShapeUtil::MakeShape(S32, {296}), device,
+                                      /*unroll_factor=*/1,
+                                      /*max_threads_per_block=*/1024),
+            LaunchDimensions(/*block_x_count=*/1,
+                             /*thread_x_count_per_block=*/296));
+  EXPECT_EQ(CalculateLaunchDimensions(ShapeUtil::MakeShape(S32, {2048}), device,
+                                      /*unroll_factor=*/1,
+                                      /*max_threads_per_block=*/1024),
+            LaunchDimensions(/*block_x_count=*/2,
+                             /*thread_x_count_per_block=*/1024));
+  EXPECT_EQ(CalculateLaunchDimensions(ShapeUtil::MakeShape(S32, {2048}), device,
+                                      /*unroll_factor=*/2,
+                                      /*max_threads_per_block=*/1024),
+            LaunchDimensions(/*block_x_count=*/1,
+                             /*thread_x_count_per_block=*/1024));
 }
 
 }  // namespace

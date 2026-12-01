@@ -184,7 +184,10 @@ xla_cc_test(
     deps = [
         ":launch_dimensions",
         ":launch_dimensions_proto_cc",
+        "//xla:shape_util",
+        "//xla:xla_data_proto_cc",
         "//xla/runtime:work_cluster",
+        "//xla/stream_executor:device_description",
         "//xla/stream_executor:launch_dim",
         "//xla/tsl/util/proto:proto_matchers",
         "@com_google_absl//absl/status:status_matchers",

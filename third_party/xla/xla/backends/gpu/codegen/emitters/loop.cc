@@ -99,7 +99,7 @@ LaunchDimensions LoopFusion::launch_dimensions() const {
   Shape indexing_shape = emitters::LoopFusionKernelEmitter::GetIndexingShape(
       analysis_.fusion_spec());
   auto dims = CalculateLaunchDimensions(indexing_shape, analysis_.device_info(),
-                                        unroll_factor_);
+                                        unroll_factor_, max_threads_per_block_);
   const auto& blocks = dims.block_counts();
   auto split_x = MaybeSplitGridDimensionX(dims.thread_counts_per_block().x,
                                           blocks.x, analysis_.device_info());
