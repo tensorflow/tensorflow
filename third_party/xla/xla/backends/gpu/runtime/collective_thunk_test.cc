@@ -17,8 +17,11 @@ limitations under the License.
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include "absl/status/status.h"
+#include "absl/status/status_matchers.h"
 #include "xla/backends/gpu/runtime/thunk.h"
 #include "xla/backends/gpu/runtime/thunk.pb.h"
+#include "xla/shape_util.h"
 #include "xla/tsl/platform/statusor.h"
 #include "xla/tsl/util/proto/parse_text_proto.h"
 #include "xla/tsl/util/proto/proto_matchers.h"
@@ -27,6 +30,8 @@ limitations under the License.
 namespace xla::gpu {
 namespace {
 
+using ::absl_testing::IsOk;
+using ::absl_testing::StatusIs;
 using ::testing::ElementsAre;
 using ::tsl::proto_testing::EqualsProto;
 using ::tsl::proto_testing::ParseTextProtoOrDie;
@@ -75,6 +80,16 @@ TEST(CollectiveConfigTest, FromProto) {
   EXPECT_EQ(config.group_mode,
             CollectiveOpGroupMode::COLLECTIVE_OP_GROUP_MODE_CROSS_PARTITION);
   EXPECT_TRUE(config.use_symmetric_buffer);
+}
+
+TEST(CollectiveThunkTest, IsValidOperandF8E5M3FNU) {
+  Shape shape = ShapeUtil::MakeShape(F8E5M3FNU, {16});
+  EXPECT_THAT(IsValidOperand(shape, Thunk::kAllGather), IsOk());
+  EXPECT_THAT(IsValidOperand(shape, Thunk::kCollectivePermute), IsOk());
+  EXPECT_THAT(IsValidOperand(shape, Thunk::kAllReduce),
+              StatusIs(absl::StatusCode::kAborted));
+  EXPECT_THAT(IsValidOperand(shape, Thunk::kReduceScatter),
+              StatusIs(absl::StatusCode::kAborted));
 }
 
 }  // namespace
