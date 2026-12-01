@@ -20,7 +20,6 @@ limitations under the License.
 #include "absl/status/status.h"
 #include "absl/strings/str_cat.h"
 #include "oneapi/dnnl/dnnl_graph.hpp"
-#include "xla/tsl/platform/logging.h"
 
 namespace xla::cpu {
 
@@ -30,14 +29,6 @@ namespace xla::cpu {
     if (!s.ok()) {                               \
       return s;                                  \
     }                                            \
-  } while (0)
-
-#define ONEDNN_LOG_IF_ERROR(expr)                   \
-  do {                                              \
-    absl::Status s = OneDnnStatusToStatus(expr);    \
-    if (!s.ok()) {                                  \
-      LOG(ERROR) << "DNNL operation failed: " << s; \
-    }                                               \
   } while (0)
 
 // Converts oneDNN status to absl::Status.

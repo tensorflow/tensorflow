@@ -19,19 +19,12 @@ limitations under the License.
 #include "xla/service/cpu/backend_config.pb.h"
 #include "xla/service/cpu/onednn_memory_util.h"
 #include "xla/service/cpu/onednn_util.h"
-#include "xla/shape.h"
 
 namespace xla {
 namespace cpu {
 
 constexpr auto kOnednnMatmulConfig =
     BackendConfigOneofCase::kOnednnMatmulConfig;
-
-Shape OneDnnMatMulOptWeightsShape(const Shape& input_shape,
-                                  const Shape& weights_shape,
-                                  const Shape& bias_shape,
-                                  const Shape& output_shape,
-                                  const OneDnnMatMulConfig* matmul_config);
 
 void ExecuteOneDnnMatMul(OneDnnMatMulConfig matmul_config,
                          const dnnl::engine& cpu_engine,

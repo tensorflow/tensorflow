@@ -62,19 +62,6 @@ memory::dims GetPrimitiveParameter(
   return param_field;
 }
 
-dnnl::memory::format_tag GetFormatTag(const int dims) {
-  switch (dims) {
-    case 3:
-      return dnnl::memory::format_tag::nwc;
-    case 4:
-      return dnnl::memory::format_tag::nhwc;
-    case 5:
-      return dnnl::memory::format_tag::ndhwc;
-    default:
-      return dnnl::memory::format_tag::undef;
-  }
-}
-
 // Expands the memory descriptor to include the feature group dimension for
 // grouped convolutions
 void ExpandDescriptorWithGroups(uint64_t groups, dnnl::memory::desc& mem_desc) {
@@ -84,30 +71,6 @@ void ExpandDescriptorWithGroups(uint64_t groups, dnnl::memory::desc& mem_desc) {
     corr_dims[1] = corr_dims[1] / groups;
     mem_desc = mem_desc.reshape(corr_dims);
   }
-}
-
-dnnl::memory::desc OneDnnConvolutionOptWeightsDesc(
-    const dnnl::engine& engine, const dnnl::memory::desc& input_md,
-    const dnnl::memory::desc& weights_md, const dnnl::memory::desc& bias_md,
-    const dnnl::memory::desc& output_md, const memory::dims& strides_dims,
-    const memory::dims& dilations, const memory::dims& padding_dims_l,
-    const memory::dims& padding_dims_r) {
-  memory::desc weights_any_md =
-      memory::desc(weights_md.get_dims(), weights_md.get_data_type(),
-                   dnnl::memory::format_tag::any);
-  memory::desc any_inp_md =
-      memory::desc(input_md.get_dims(), input_md.get_data_type(),
-                   GetFormatTag(input_md.get_ndims()));
-  memory::desc any_res_md =
-      memory::desc(output_md.get_dims(), output_md.get_data_type(),
-                   GetFormatTag(output_md.get_ndims()));
-
-  return convolution_forward::primitive_desc(
-             engine, prop_kind::forward_inference,
-             algorithm::convolution_direct, any_inp_md, weights_any_md, bias_md,
-             any_res_md, strides_dims, dilations, padding_dims_l,
-             padding_dims_r)
-      .weights_desc();
 }
 
 std::vector<int> ComputePermutation(
@@ -147,40 +110,6 @@ dnnl::memory ReorderMemory(const dnnl::engine& engine,
   auto dest_mem = memory(dest_md, engine);
   dnnl::reorder(src_mem, dest_mem).execute(onednn_stream, src_mem, dest_mem);
   return dest_mem;
-}
-
-dnnl::memory::desc OneDnnConvolutionOptWeightsDesc(
-    const dnnl::engine& engine, const Shape& input_shape,
-    const Shape& weights_shape, const Shape& bias_shape,
-    const Shape& output_shape, const OneDnnConvolutionConfig* conv_config) {
-  memory::desc input_md = ShapeToMemDesc(input_shape);
-  memory::desc weights_md = ShapeToMemDesc(weights_shape);
-  memory::desc bias_md =
-      absl::c_count(conv_config->fusions().ops(), OneDnnFusionConfig::BIAS) > 0
-          ? ShapeToMemDesc(bias_shape)
-          : dnnl::memory::desc{};
-  memory::desc output_md = ShapeToMemDesc(output_shape);
-
-  memory::dims strides = GetPrimitiveParameter(conv_config->window().strides());
-  memory::dims pad_left =
-      GetPrimitiveParameter(conv_config->window().pad_left());
-  memory::dims pad_right =
-      GetPrimitiveParameter(conv_config->window().pad_right());
-  memory::dims rhs_dilations =
-      GetPrimitiveParameter(conv_config->window().window_dilations(), 1);
-
-  uint64_t groups = conv_config->feature_groups();
-  auto permutations = ComputePermutations(conv_config);
-
-  memory::desc new_inp_md = input_md.permute_axes(std::get<0>(permutations));
-  memory::desc new_ker_md = weights_md.permute_axes(std::get<1>(permutations));
-  memory::desc new_res_md = output_md.permute_axes(std::get<2>(permutations));
-
-  ExpandDescriptorWithGroups(groups, new_ker_md);
-
-  return OneDnnConvolutionOptWeightsDesc(engine, new_inp_md, new_ker_md,
-                                         bias_md, new_res_md, strides,
-                                         rhs_dilations, pad_left, pad_right);
 }
 
 }  // namespace

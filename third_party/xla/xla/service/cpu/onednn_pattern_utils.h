@@ -39,15 +39,6 @@ auto OptionalBroadcast(Pattern pattern) {
 // Type conversion from and to any of BF16 and FP32.
 // TODO(intel-tf): Support more types when enabled.
 template <typename Pattern>
-inline auto SupportedConvert(Pattern pattern) {
-  auto supported_convert = [](const HloInstruction* instr) -> bool {
-    return IsSupportedType(instr->shape().element_type()) &&
-           IsSupportedType(instr->operand(0)->shape().element_type());
-  };
-  return m::Convert(pattern).WithPredicate(supported_convert);
-}
-
-template <typename Pattern>
 inline auto SupportedConvert(HloInstruction** convert, Pattern pattern) {
   auto supported_convert = [](const HloInstruction* instr) -> bool {
     return IsSupportedType(instr->shape().element_type()) &&

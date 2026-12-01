@@ -74,64 +74,7 @@ void TransposeIfNecessary(
   TRANSPOSE_LAST_TWO_DIMS_IF(transpose_last_2_dims, mem_desc);
 }
 
-dnnl::memory::desc OneDnnMatMulOptWeightsDesc(
-    const dnnl::engine& engine, const dnnl::memory::desc& input_md,
-    const dnnl::memory::desc& weights_md, const dnnl::memory::desc& bias_md,
-    const dnnl::memory::desc& output_md) {
-  auto weights_any_md =
-      memory::desc(weights_md.get_dims(), weights_md.get_data_type(),
-                   dnnl::memory::format_tag::any);
-
-  auto matmul_pd = matmul::primitive_desc(engine, input_md, weights_any_md,
-                                          bias_md, output_md);
-
-  return matmul_pd.weights_desc();
-}
-
-dnnl::memory::desc OneDnnMatMulOptWeightsDesc(
-    const dnnl::engine& engine, const Shape& input_shape,
-    const Shape& weights_shape, const Shape& bias_shape,
-    const Shape& output_shape, const OneDnnMatMulConfig* matmul_config) {
-  auto input_md = ShapeToMemDesc(input_shape);
-  auto weights_md = ShapeToMemDesc(weights_shape);
-  TransposeIfNecessary(matmul_config->lhs().tensor().dimensions(),
-                       matmul_config->transpose_a(), input_md);
-  TransposeIfNecessary(matmul_config->rhs().tensor().dimensions(),
-                       matmul_config->transpose_b(), weights_md);
-  auto bias_md = absl::c_count(matmul_config->fusions().ops(),
-                               OneDnnFusionConfig::BIAS) > 0
-                     ? ShapeToMemDesc(bias_shape)
-                     : dnnl::memory::desc{};
-  auto output_md = ShapeToMemDesc(output_shape);
-  TransposeIfNecessary(matmul_config->result().tensor().dimensions(), false,
-                       output_md);
-
-  // extend bias rank to match result rank
-  auto missed_rank = output_md.get_ndims() - bias_md.get_ndims();
-  CHECK_GE(missed_rank, 0);
-  if (!bias_md.is_zero() && missed_rank > 0) {
-    auto bias_dims = bias_md.get_dims();
-    bias_dims.insert(bias_dims.begin(), missed_rank, 1);
-    bias_md = bias_md.reshape(bias_dims);
-  }
-
-  return OneDnnMatMulOptWeightsDesc(engine, input_md, weights_md, bias_md,
-                                    output_md);
-}
-
 }  // namespace
-
-Shape OneDnnMatMulOptWeightsShape(const Shape& input_shape,
-                                  const Shape& weights_shape,
-                                  const Shape& bias_shape,
-                                  const Shape& output_shape,
-                                  const OneDnnMatMulConfig* matmul_config) {
-  engine cpu_engine(engine::kind::cpu, 0);
-  auto optimized_weights_md =
-      OneDnnMatMulOptWeightsDesc(cpu_engine, input_shape, weights_shape,
-                                 bias_shape, output_shape, matmul_config);
-  return MemDescToXlaShapeFlattened(optimized_weights_md);
-}
 
 std::unique_ptr<matmul::primitive_desc> CreateMatMulPrimDesc(
     const engine& cpu_engine, const memory::desc& input_md,

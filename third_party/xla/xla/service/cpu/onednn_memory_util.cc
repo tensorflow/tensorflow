@@ -18,7 +18,6 @@ limitations under the License.
 #include <algorithm>
 #include <cstdint>
 #include <initializer_list>
-#include <iostream>
 #include <utility>
 #include <vector>
 
@@ -28,7 +27,6 @@ limitations under the License.
 #include "absl/status/statusor.h"
 #include "absl/types/span.h"
 #include "oneapi/dnnl/dnnl.hpp"
-#include "xla/literal.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
 
@@ -61,11 +59,6 @@ MemrefInfoHandler CreateMemrefFromShape(const Shape& shape, const void* buf) {
   }
   result->data = buf;
   return result;
-}
-
-MemrefInfoHandler CreateMemrefInfoFromLiteral(const Literal* literal) {
-  const auto& shape = literal->shape();
-  return CreateMemrefFromShape(shape, literal->untyped_data());
 }
 
 std::pair<std::vector<int64_t>, std::vector<int64_t>> GetDimsStrides(
@@ -118,26 +111,6 @@ void* MemrefInfo::Data() {
   // NOLINTNEXTLINE: For dnnl::memory constructor.
   return const_cast<void*>(pod_->data);
 }
-
-void MemrefInfo::Print() {
-  std::cout << "Data type: " << pod_->dtype << "\t";
-  std::cout << "Rank: " << pod_->rank << "\t";
-  std::cout << "Dims: [ ";
-  for (int i = 0; i < pod_->rank; ++i) {
-    std::cout << pod_->dims[i] << " ";
-  }
-  std::cout << "]\t";
-
-  std::cout << "Strides: [ ";
-  for (int i = 0; i < pod_->rank; ++i) {
-    std::cout << pod_->strides[i] << " ";
-  }
-  std::cout << "]\n";
-}
-
-int64_t MemrefInfo::GetChannels() const { return pod_->dims[pod_->rank - 1]; }
-
-int64_t MemrefInfo::GetRank() const { return pod_->rank; }
 
 absl::StatusOr<dnnl::memory::desc> TransposeLastTwoDims(
     const dnnl::memory::desc& md) {
