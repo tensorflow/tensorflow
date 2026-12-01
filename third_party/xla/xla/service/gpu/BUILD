@@ -1568,29 +1568,3 @@ cc_library(
         "//xla/backends/gpu/hlo/analysis:gpu_hlo_ordering",
     ],
 )
-
-cc_library(
-    name = "mlir_context_pool",
-    srcs = ["mlir_context_pool.cc"],
-    hdrs = ["mlir_context_pool.h"],
-    deps = [
-        "//xla/runtime:object_pool",
-        "@com_google_absl//absl/base:nullability",
-        "@com_google_absl//absl/status:status_macros",
-        "@com_google_absl//absl/status:statusor",
-        "@llvm-project//mlir:IR",
-    ],
-)
-
-xla_cc_test(
-    name = "mlir_context_pool_test",
-    srcs = ["mlir_context_pool_test.cc"],
-    deps = [
-        ":mlir_context_pool",
-        "@com_google_absl//absl/status",
-        "@com_google_absl//absl/status:status_matchers",
-        "@com_google_absl//absl/status:statusor",
-        "@com_google_googletest//:gtest_main",
-        "@llvm-project//mlir:IR",
-    ],
-)

@@ -30,12 +30,12 @@ limitations under the License.
 #include "absl/time/time.h"
 #include "xla/backends/core/autotuner/backends.pb.h"
 #include "xla/backends/core/autotuner/codegen_backend.h"
+#include "xla/backends/core/mlir_context_pool.h"
 #include "xla/backends/gpu/core/autotuner/gpu_codegen_backend.h"
 #include "xla/hlo/analysis/alias_info.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/pass/hlo_pass_pipeline.h"
 #include "xla/service/compiler.h"
-#include "xla/service/gpu/mlir_context_pool.h"
 #include "xla/stream_executor/stream_executor.h"
 #include "xla/xla.pb.h"
 

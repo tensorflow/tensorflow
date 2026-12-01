@@ -13,7 +13,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "xla/service/gpu/mlir_context_pool.h"
+#include "xla/backends/core/mlir_context_pool.h"
 
 #include <utility>
 
@@ -22,7 +22,7 @@ limitations under the License.
 #include "absl/status/statusor.h"
 #include "mlir/IR/MLIRContext.h"
 
-namespace xla::gpu {
+namespace xla {
 
 absl::StatusOr<PooledOrFallbackMlirContext> BorrowMlirContextOr(
     MlirContextPool* absl_nullable pool,
@@ -35,4 +35,4 @@ absl::StatusOr<PooledOrFallbackMlirContext> BorrowMlirContextOr(
   return PooledOrFallbackMlirContext(std::move(borrowed));
 }
 
-}  // namespace xla::gpu
+}  // namespace xla

@@ -13,8 +13,8 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#ifndef XLA_SERVICE_GPU_MLIR_CONTEXT_POOL_H_
-#define XLA_SERVICE_GPU_MLIR_CONTEXT_POOL_H_
+#ifndef XLA_BACKENDS_CORE_MLIR_CONTEXT_POOL_H_
+#define XLA_BACKENDS_CORE_MLIR_CONTEXT_POOL_H_
 
 #include <memory>
 #include <utility>
@@ -24,7 +24,7 @@ limitations under the License.
 #include "mlir/IR/MLIRContext.h"
 #include "xla/runtime/object_pool.h"
 
-namespace xla::gpu {
+namespace xla {
 
 // A pool of MLIR contexts. Contexts borrowed from the pool are owned by a
 // single thread at a time, which allows them to be single-threaded (i.e. to
@@ -68,6 +68,6 @@ class PooledOrFallbackMlirContext {
   mlir::MLIRContext* absl_nullable fallback_ = nullptr;
 };
 
-}  // namespace xla::gpu
+}  // namespace xla
 
-#endif  // XLA_SERVICE_GPU_MLIR_CONTEXT_POOL_H_
+#endif  // XLA_BACKENDS_CORE_MLIR_CONTEXT_POOL_H_

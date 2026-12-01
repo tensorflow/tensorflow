@@ -13,7 +13,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "xla/service/gpu/mlir_context_pool.h"
+#include "xla/backends/core/mlir_context_pool.h"
 
 #include <memory>
 #include <utility>
@@ -25,7 +25,7 @@ limitations under the License.
 #include "absl/status/statusor.h"
 #include "mlir/IR/MLIRContext.h"
 
-namespace xla::gpu {
+namespace xla {
 namespace {
 
 using ::absl_testing::StatusIs;
@@ -77,4 +77,4 @@ TEST(MlirContextPoolTest, PropagatesBuilderError) {
 }
 
 }  // namespace
-}  // namespace xla::gpu
+}  // namespace xla
