@@ -747,6 +747,226 @@ TEST_P(RemapPlanTest, Hash) {
   EXPECT_TRUE(absl::VerifyTypeImplementsAbslHashCorrectly(plans));
 }
 
+TEST_P(RemapPlanTest, ValidateArraySpecsSharedShardings) {
+  DeviceListRef in_devices0 = GetDevices({0});
+  DeviceListRef in_devices1 = GetDevices({1});
+  DeviceListRef out_devices = GetDevices({0, 1});
+  ShardingRef in_sharding0 = ConcreteEvenSharding::Create(
+      in_devices0, MemoryKind(), /*shape=*/Shape({2, 3}),
+      /*shard_shape=*/Shape({2, 3}));
+  ShardingRef in_sharding1 = ConcreteEvenSharding::Create(
+      in_devices1, MemoryKind(), /*shape=*/Shape({2, 3}),
+      /*shard_shape=*/Shape({2, 3}));
+  ShardingRef out_sharding = ConcreteEvenSharding::Create(
+      out_devices, MemoryKind(), /*shape=*/Shape({4, 3}),
+      /*shard_shape=*/Shape({2, 3}));
+
+  // Multiple inputs and outputs share the same `(sharding, shape)` pairs.
+  std::vector<ArraySpec> input_specs = {
+      ArraySpec{/*dtype=*/DType(DType::kF32), /*shape=*/Shape({2, 3}),
+                /*sharding=*/in_sharding0},
+      ArraySpec{/*dtype=*/DType(DType::kF32), /*shape=*/Shape({2, 3}),
+                /*sharding=*/in_sharding1},
+      ArraySpec{/*dtype=*/DType(DType::kF32), /*shape=*/Shape({2, 3}),
+                /*sharding=*/in_sharding0},
+      ArraySpec{/*dtype=*/DType(DType::kF32), /*shape=*/Shape({2, 3}),
+                /*sharding=*/in_sharding1},
+  };
+  std::vector<ArraySpec> output_specs = {
+      ArraySpec{/*dtype=*/DType(DType::kF32), /*shape=*/Shape({4, 3}),
+                /*sharding=*/out_sharding},
+      ArraySpec{/*dtype=*/DType(DType::kF32), /*shape=*/Shape({4, 3}),
+                /*sharding=*/out_sharding},
+  };
+  absl::flat_hash_map<int, std::vector<RemapPlan::InputDeviceRange>> map;
+  map.insert({0, {{0, in_devices0}, {1, in_devices1}}});
+  map.insert({1, {{2, in_devices0}, {3, in_devices1}}});
+
+  RemapPlan valid_plan(input_specs, output_specs, map);
+  EXPECT_OK(valid_plan.ValidateArraySpecs());
+
+  // A shard-shape mismatch on a later input still fails validation.
+  ShardingRef bad_sharding = ConcreteEvenSharding::Create(
+      in_devices1, MemoryKind(), /*shape=*/Shape({2, 3}),
+      /*shard_shape=*/Shape({1, 3}));
+  input_specs[3].sharding = bad_sharding;
+  RemapPlan bad_plan(std::move(input_specs), std::move(output_specs),
+                     std::move(map));
+  EXPECT_THAT(
+      bad_plan.ValidateArraySpecs(),
+      absl_testing::StatusIs(absl::StatusCode::kInvalidArgument,
+                             HasSubstr("must have the same shard shape")));
+}
+
+TEST_P(RemapPlanTest, ValidateArraySpecsDistinctShapesSharingSharding) {
+  DeviceListRef in_devices0 = GetDevices({0});
+  ShardingRef single_sharding = SingleDeviceSharding::Create(
+      in_devices0->devices().front(), MemoryKind());
+  std::vector<ArraySpec> input_specs = {
+      ArraySpec{/*dtype=*/DType(DType::kF32), /*shape=*/Shape({2, 3}),
+                /*sharding=*/single_sharding},
+      ArraySpec{/*dtype=*/DType(DType::kF32), /*shape=*/Shape({4, 3}),
+                /*sharding=*/single_sharding},
+  };
+  std::vector<ArraySpec> output_specs = {
+      ArraySpec{/*dtype=*/DType(DType::kF32), /*shape=*/Shape({2, 3}),
+                /*sharding=*/single_sharding},
+      ArraySpec{/*dtype=*/DType(DType::kF32), /*shape=*/Shape({4, 3}),
+                /*sharding=*/single_sharding},
+  };
+
+  absl::flat_hash_map<int, std::vector<RemapPlan::InputDeviceRange>> valid_map;
+  valid_map.insert({0, {{0, in_devices0}}});
+  valid_map.insert({1, {{1, in_devices0}}});
+  RemapPlan valid_plan(input_specs, output_specs, std::move(valid_map));
+  EXPECT_OK(valid_plan.ValidateArraySpecs());
+
+  absl::flat_hash_map<int, std::vector<RemapPlan::InputDeviceRange>>
+      mismatch_map;
+  mismatch_map.insert({0, {{0, in_devices0}}});
+  mismatch_map.insert({1, {{0, in_devices0}}});
+  RemapPlan mismatch_plan(std::move(input_specs), std::move(output_specs),
+                          std::move(mismatch_map));
+  EXPECT_THAT(
+      mismatch_plan.ValidateArraySpecs(),
+      absl_testing::StatusIs(absl::StatusCode::kInvalidArgument,
+                             HasSubstr("must have the same shard shape")));
+}
+
+TEST_P(RemapPlanTest, ValidateArraySpecsDuplicateInputArrayRanges) {
+  DeviceListRef in_devices0 = GetDevices({0});
+  DeviceListRef in_devices1 = GetDevices({1});
+  DeviceListRef out_devices = GetDevices({0, 1});
+  ShardingRef out_sharding = ConcreteEvenSharding::Create(
+      out_devices, MemoryKind(), /*shape=*/Shape({4, 3}),
+      /*shard_shape=*/Shape({2, 3}));
+  ShardingRef bad_sharding = ConcreteEvenSharding::Create(
+      out_devices, MemoryKind(), /*shape=*/Shape({2, 3}),
+      /*shard_shape=*/Shape({1, 3}));
+
+  absl::flat_hash_map<int, std::vector<RemapPlan::InputDeviceRange>> map;
+  map.insert({0, {{0, in_devices0}, {0, in_devices1}}});
+
+  RemapPlan valid_plan(
+      {ArraySpec{/*dtype=*/DType(DType::kF32), /*shape=*/Shape({4, 3}),
+                 /*sharding=*/out_sharding}},
+      {ArraySpec{/*dtype=*/DType(DType::kF32), /*shape=*/Shape({4, 3}),
+                 /*sharding=*/out_sharding}},
+      map);
+  EXPECT_OK(valid_plan.ValidateArraySpecs());
+
+  RemapPlan mismatch_plan(
+      {ArraySpec{/*dtype=*/DType(DType::kF32), /*shape=*/Shape({4, 3}),
+                 /*sharding=*/out_sharding}},
+      {ArraySpec{/*dtype=*/DType(DType::kF32), /*shape=*/Shape({2, 3}),
+                 /*sharding=*/bad_sharding}},
+      std::move(map));
+  EXPECT_THAT(
+      mismatch_plan.ValidateArraySpecs(),
+      absl_testing::StatusIs(absl::StatusCode::kInvalidArgument,
+                             HasSubstr("must have the same shard shape")));
+}
+
+TEST_P(RemapPlanTest, ValidateArraySpecsSharedInputAcrossMultiInputOutputs) {
+  DeviceListRef in_devices0 = GetDevices({0});
+  DeviceListRef in_devices1 = GetDevices({1});
+  DeviceListRef out_devices = GetDevices({0, 1});
+  ShardingRef in_sharding0 = ConcreteEvenSharding::Create(
+      in_devices0, MemoryKind(), /*shape=*/Shape({2, 3}),
+      /*shard_shape=*/Shape({2, 3}));
+  ShardingRef in_sharding1 = ConcreteEvenSharding::Create(
+      in_devices1, MemoryKind(), /*shape=*/Shape({2, 3}),
+      /*shard_shape=*/Shape({2, 3}));
+  ShardingRef in_sharding2 = ConcreteEvenSharding::Create(
+      in_devices1, MemoryKind(), /*shape=*/Shape({1, 3}),
+      /*shard_shape=*/Shape({1, 3}));
+  ShardingRef out_sharding_2x3 = ConcreteEvenSharding::Create(
+      out_devices, MemoryKind(), /*shape=*/Shape({4, 3}),
+      /*shard_shape=*/Shape({2, 3}));
+  ShardingRef out_sharding_1x3 = ConcreteEvenSharding::Create(
+      out_devices, MemoryKind(), /*shape=*/Shape({2, 3}),
+      /*shard_shape=*/Shape({1, 3}));
+
+  std::vector<ArraySpec> input_specs = {
+      ArraySpec{/*dtype=*/DType(DType::kF32), /*shape=*/Shape({2, 3}),
+                /*sharding=*/in_sharding0},
+      ArraySpec{/*dtype=*/DType(DType::kF32), /*shape=*/Shape({2, 3}),
+                /*sharding=*/in_sharding1},
+      ArraySpec{/*dtype=*/DType(DType::kF32), /*shape=*/Shape({1, 3}),
+                /*sharding=*/in_sharding2},
+  };
+  ArraySpec out_spec_2x3{/*dtype=*/DType(DType::kF32),
+                         /*shape=*/Shape({4, 3}),
+                         /*sharding=*/out_sharding_2x3};
+  ArraySpec out_spec_1x3{/*dtype=*/DType(DType::kF32),
+                         /*shape=*/Shape({2, 3}),
+                         /*sharding=*/out_sharding_1x3};
+
+  // Two multi-input outputs sharing `in_array` 0 both pass when consistent.
+  absl::flat_hash_map<int, std::vector<RemapPlan::InputDeviceRange>> valid_map;
+  valid_map.insert({0, {{0, in_devices0}, {1, in_devices1}}});
+  valid_map.insert({1, {{0, in_devices0}, {1, in_devices1}}});
+  RemapPlan valid_plan(input_specs, {out_spec_2x3, out_spec_2x3},
+                       std::move(valid_map));
+  EXPECT_OK(valid_plan.ValidateArraySpecs());
+
+  // Output 0 matches `{0, 1}` while output 1 mismatches on shared `in_array` 0
+  // (`{0, 2}`), exercising per-output deduplication tracking across outputs.
+  absl::flat_hash_map<int, std::vector<RemapPlan::InputDeviceRange>>
+      cross_out_mismatch_map;
+  cross_out_mismatch_map.insert({0, {{0, in_devices0}, {1, in_devices1}}});
+  cross_out_mismatch_map.insert({1, {{0, in_devices0}, {2, in_devices1}}});
+  RemapPlan cross_out_mismatch_plan(input_specs, {out_spec_2x3, out_spec_1x3},
+                                    std::move(cross_out_mismatch_map));
+  EXPECT_THAT(
+      cross_out_mismatch_plan.ValidateArraySpecs(),
+      absl_testing::StatusIs(absl::StatusCode::kInvalidArgument,
+                             HasSubstr("must have the same shard shape")));
+
+  // Single multi-input output `out_array == 0` where `in_array == 0` mismatches
+  // and `in_array == 2` matches deterministically exercises the `-1` sentinel
+  // regardless of hash-map iteration order.
+  absl::flat_hash_map<int, std::vector<RemapPlan::InputDeviceRange>>
+      out0_mismatch_map;
+  out0_mismatch_map.insert({0, {{0, in_devices0}, {2, in_devices1}}});
+  RemapPlan out0_mismatch_plan(std::move(input_specs), {out_spec_1x3},
+                               std::move(out0_mismatch_map));
+  EXPECT_THAT(
+      out0_mismatch_plan.ValidateArraySpecs(),
+      absl_testing::StatusIs(absl::StatusCode::kInvalidArgument,
+                             HasSubstr("must have the same shard shape")));
+}
+
+TEST_P(RemapPlanTest, ValidateArraySpecsGetShardShapeErrorPropagation) {
+  DeviceListRef in_devices0 = GetDevices({0});
+  ShardingRef in_sharding0 = ConcreteEvenSharding::Create(
+      in_devices0, MemoryKind(), /*shape=*/Shape({2, 3}),
+      /*shard_shape=*/Shape({2, 3}));
+  ShardingRef opaque_in = OpaqueSharding::Create(in_devices0, MemoryKind());
+  ShardingRef opaque_out = OpaqueSharding::Create(in_devices0, MemoryKind());
+
+  absl::flat_hash_map<int, std::vector<RemapPlan::InputDeviceRange>> map;
+  map.insert({0, {{0, in_devices0}}});
+
+  RemapPlan opaque_in_plan(
+      {ArraySpec{/*dtype=*/DType(DType::kF32), /*shape=*/Shape({2, 3}),
+                 /*sharding=*/opaque_in}},
+      {ArraySpec{/*dtype=*/DType(DType::kF32), /*shape=*/Shape({2, 3}),
+                 /*sharding=*/in_sharding0}},
+      map);
+  EXPECT_THAT(opaque_in_plan.ValidateArraySpecs(),
+              absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
+
+  RemapPlan opaque_out_plan(
+      {ArraySpec{/*dtype=*/DType(DType::kF32), /*shape=*/Shape({2, 3}),
+                 /*sharding=*/in_sharding0}},
+      {ArraySpec{/*dtype=*/DType(DType::kF32), /*shape=*/Shape({2, 3}),
+                 /*sharding=*/opaque_out}},
+      std::move(map));
+  EXPECT_THAT(opaque_out_plan.ValidateArraySpecs(),
+              absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
 INSTANTIATE_TEST_SUITE_P(NumDevices, RemapPlanTest,
                          testing::Values(test_util::DeviceTestParam{
                              /*num_devices=*/4,

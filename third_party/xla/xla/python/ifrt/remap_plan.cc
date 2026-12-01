@@ -20,6 +20,7 @@ limitations under the License.
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -416,11 +417,47 @@ bool CheckOneInputForOneOutput(const xla::ifrt::RemapPlan& plan) {
   return true;
 }
 
+// Cache key for `(spec.sharding, spec.shape)`. Both pointees must outlive
+// the cache (guaranteed for `rep_->input_specs` and `rep_->output_specs` in
+// `RemapPlan::ValidateArraySpecsUncached`). Pointer identity on `sharding`
+// is intentional: value-hashing fresh `Sharding` instances is
+// `O(num_devices)`/`O(num_shards)`, whereas `GetShardShape()` is
+// `O(number of dimensions)`.
+struct ShardShapeCacheKey {
+  const Sharding* sharding;
+  const Shape* shape;
+
+  bool operator==(const ShardShapeCacheKey& other) const {
+    return sharding == other.sharding &&
+           (shape == other.shape || *shape == *other.shape);
+  }
+
+  template <typename H>
+  friend H AbslHashValue(H h, const ShardShapeCacheKey& key) {
+    return H::combine(std::move(h), key.sharding, *key.shape);
+  }
+};
+
+// Computes or retrieves the cached shard shape for `(spec.sharding,
+// spec.shape)`.
+absl::StatusOr<Shape> GetCachedShardShape(
+    const ArraySpec& spec,
+    absl::flat_hash_map<ShardShapeCacheKey, std::optional<Shape>>& cache) {
+  std::optional<Shape>& cached =
+      cache[ShardShapeCacheKey{spec.sharding.get(), &spec.shape}];
+  if (!cached.has_value()) {
+    ABSL_ASSIGN_OR_RETURN(cached, spec.sharding->GetShardShape(spec.shape));
+  }
+  return *cached;
+}
+
 // Validates array-level consistency between an input array spec and an output
 // array spec.
-absl::Status CheckArraySpecConsistency(int in_array, const ArraySpec& in_spec,
-                                       int out_array,
-                                       const ArraySpec& out_spec) {
+absl::Status CheckArraySpecConsistency(
+    int in_array, const ArraySpec& in_spec, int out_array,
+    const ArraySpec& out_spec, std::optional<Shape>& out_shard_shape,
+    absl::flat_hash_map<ShardShapeCacheKey, std::optional<Shape>>&
+        shard_shape_cache) {
   if (in_spec.dtype != out_spec.dtype) {
     return absl::InvalidArgumentError(absl::StrFormat(
         "Input and output must have the same dtype: %v (input %d) vs. %v "
@@ -438,14 +475,16 @@ absl::Status CheckArraySpecConsistency(int in_array, const ArraySpec& in_spec,
   }
 
   ABSL_ASSIGN_OR_RETURN(const Shape in_shard_shape,
-                   in_spec.sharding->GetShardShape(in_spec.shape));
-  ABSL_ASSIGN_OR_RETURN(const Shape out_shard_shape,
-                   out_spec.sharding->GetShardShape(out_spec.shape));
-  if (in_shard_shape != out_shard_shape) {
+                   GetCachedShardShape(in_spec, shard_shape_cache));
+  if (!out_shard_shape.has_value()) {
+    ABSL_ASSIGN_OR_RETURN(out_shard_shape,
+                     GetCachedShardShape(out_spec, shard_shape_cache));
+  }
+  if (in_shard_shape != *out_shard_shape) {
     return absl::InvalidArgumentError(absl::StrFormat(
         "Input and output must have the same shard shape: %v (input %d) vs. %v "
         "(output %d)",
-        in_shard_shape, in_array, out_shard_shape, out_array));
+        in_shard_shape, in_array, *out_shard_shape, out_array));
   }
 
   if (in_spec.sharding->memory_kind() != out_spec.sharding->memory_kind()) {
@@ -503,7 +542,12 @@ absl::Status RemapPlan::ValidateArraySpecsUncached() const {
         "Must have at least one mapping in `input_devices_for_output_map`");
   }
 
-  absl::flat_hash_set<std::pair<int, int>> checked_pairs;
+  absl::flat_hash_map<ShardShapeCacheKey, std::optional<Shape>>
+      shard_shape_cache;
+  // Maps each `in_array` to the last `out_array` for which it was validated on
+  // a multi-input output; initialized lazily with sentinel `-1` because valid
+  // output indices are non-negative.
+  std::vector<int> last_checked_out_array;
   // NOLINTNEXTLINE(*-custom-deterministic-iteration-order)
   for (const auto& [out_array, inputs] : rep_->input_devices_for_output_map) {
     if (out_array < 0 || out_array >= num_outputs) {
@@ -511,6 +555,11 @@ absl::Status RemapPlan::ValidateArraySpecsUncached() const {
           "Output buffer index %d in `input_devices_for_output_map` is out "
           "of range [0, %d]",
           out_array, num_outputs - 1));
+    }
+    const ArraySpec& out_spec = rep_->output_specs[out_array];
+    std::optional<Shape> out_shard_shape;
+    if (inputs.size() > 1 && last_checked_out_array.empty()) {
+      last_checked_out_array.assign(num_inputs, -1);
     }
     for (const InputDeviceRange& range : inputs) {
       if (range.in_array < 0 || range.in_array >= num_inputs) {
@@ -525,10 +574,12 @@ absl::Status RemapPlan::ValidateArraySpecsUncached() const {
             "null input_devices for input array %d",
             out_array, range.in_array));
       }
-      if (checked_pairs.insert({range.in_array, out_array}).second) {
+      if (inputs.size() == 1 ||
+          std::exchange(last_checked_out_array[range.in_array], out_array) !=
+              out_array) {
         ABSL_RETURN_IF_ERROR(CheckArraySpecConsistency(
             range.in_array, rep_->input_specs[range.in_array], out_array,
-            rep_->output_specs[out_array]));
+            out_spec, out_shard_shape, shard_shape_cache));
       }
     }
   }
