@@ -17,6 +17,7 @@ limitations under the License.
 #define XLA_SERVICE_SPMD_SPMD_PARTITIONER_UTIL_H_
 
 #include <algorithm>
+#include <concepts>
 #include <cstdint>
 #include <initializer_list>
 #include <limits>
@@ -71,10 +72,9 @@ ConvolutionDimensionNumbers GenNewConvDNums(
     const Shape& new_dot_shape);
 
 template <typename T>
-using IsCompOrCompBuilder =
-    typename std::enable_if_t<std::is_same<HloComputation, T>::value ||
-                              std::is_same<HloComputation::Builder, T>::value ||
-                              std::is_same<SpmdBuilder, T>::value>;
+concept IsCompOrCompBuilder =
+    std::same_as<HloComputation, T> ||
+    std::same_as<HloComputation::Builder, T> || std::same_as<SpmdBuilder, T>;
 
 struct GatherScatterParallelDimSharding {
   HloSharding indices_sharding;
@@ -85,7 +85,8 @@ struct GatherScatterParallelDimSharding {
 bool HasReplicatedSharding(const HloSharding& sharding);
 
 // Base for creating constants.
-template <typename T, typename = IsCompOrCompBuilder<T>>
+template <typename T>
+  requires IsCompOrCompBuilder<T>
 HloInstruction* CreateConstantBase(const Shape& shape, Literal value, T* b,
                                    Literal (*literal_creator)(Literal,
                                                               PrimitiveType)) {
@@ -113,7 +114,8 @@ HloInstruction* CreateConstantBase(const Shape& shape, Literal value, T* b,
 
 // Creates constant value instructions of the given shape. The literal must be a
 // scalar shape and is broadcast to the given shape.
-template <typename T, typename = IsCompOrCompBuilder<T>>
+template <typename T>
+  requires IsCompOrCompBuilder<T>
 HloInstruction* CreateConstant(const Shape& shape, Literal value, T* b) {
   auto identity = [](Literal value, PrimitiveType primitive_type) {
     CHECK(ShapeUtil::IsScalarWithElementType(value.shape(), primitive_type));
@@ -123,7 +125,8 @@ HloInstruction* CreateConstant(const Shape& shape, Literal value, T* b) {
 }
 
 // Creates zero value instructions of the given shape.
-template <typename T, typename = IsCompOrCompBuilder<T>>
+template <typename T>
+  requires IsCompOrCompBuilder<T>
 HloInstruction* CreateZero(const Shape& shape, T* b) {
   auto zero = [](Literal /*unused*/, PrimitiveType primitive_type) {
     return LiteralUtil::Zero(primitive_type);
@@ -132,7 +135,8 @@ HloInstruction* CreateZero(const Shape& shape, T* b) {
 }
 
 // Creates one value instructions of the given shape.
-template <typename T, typename = IsCompOrCompBuilder<T>>
+template <typename T>
+  requires IsCompOrCompBuilder<T>
 HloInstruction* CreateOne(const Shape& shape, T* b) {
   auto one = [](Literal /*unused*/, PrimitiveType primitive_type) {
     return LiteralUtil::One(primitive_type);
@@ -140,7 +144,8 @@ HloInstruction* CreateOne(const Shape& shape, T* b) {
   return CreateConstantBase(shape, /*unused*/ Literal(), b, one);
 }
 
-template <typename NativeT, typename T, typename = IsCompOrCompBuilder<T>>
+template <typename NativeT, typename T>
+  requires IsCompOrCompBuilder<T>
 HloInstruction* CreateR0WithType(PrimitiveType type, NativeT value, T* b) {
   auto literal = LiteralUtil::CreateR0(value)
                      .ConvertToShape(ShapeUtil::MakeShape(type, {}))
@@ -148,7 +153,8 @@ HloInstruction* CreateR0WithType(PrimitiveType type, NativeT value, T* b) {
   return b->AddInstruction(HloInstruction::CreateConstant(std::move(literal)));
 }
 
-template <typename T, typename = IsCompOrCompBuilder<T>>
+template <typename T>
+  requires IsCompOrCompBuilder<T>
 inline HloInstruction* CreateFirstWithType(PrimitiveType type, T* b) {
   if (type == F32) {
     auto float_pad_value = std::numeric_limits<float>::quiet_NaN();
@@ -158,7 +164,8 @@ inline HloInstruction* CreateFirstWithType(PrimitiveType type, T* b) {
   return b->AddInstruction(HloInstruction::CreateConstant(std::move(literal)));
 }
 
-template <typename T, typename = IsCompOrCompBuilder<T>>
+template <typename T>
+  requires IsCompOrCompBuilder<T>
 inline HloInstruction* CreateLastWithType(PrimitiveType type, T* b) {
   if (type == F32) {
     auto float_pad_value = std::numeric_limits<float>::quiet_NaN();
@@ -247,7 +254,8 @@ std::vector<HloInstruction*> MakeTiledPartitionOrdinals(
 
 // Pads hlo to the desired shape using high padding. Either a builder or a
 // computation needs to be supplied, but not both.
-template <typename T, typename = IsCompOrCompBuilder<T>>
+template <typename T>
+  requires IsCompOrCompBuilder<T>
 HloInstruction* PadToShape(HloInstruction* hlo, const Shape& padded_shape, T* b,
                            std::optional<Literal> value = std::nullopt) {
   if (ShapeUtil::Compatible(hlo->shape(), padded_shape)) {
@@ -281,7 +289,8 @@ inline PrimitiveType GetOffsetType(const Shape& shape,
 
 // Pads the HLO (with base shape) for uneven tiled partition to make it evenly
 // partitionable.
-template <typename T, typename = IsCompOrCompBuilder<T>>
+template <typename T>
+  requires IsCompOrCompBuilder<T>
 HloInstruction* PadBaseShapeBeforeUnevenTiledSharding(
     HloInstruction* hlo, const HloSharding& sharding, T* b,
     std::optional<Literal> value = std::nullopt) {
@@ -664,129 +673,44 @@ MeshAxesReplicaGroupList ExpandPartitionGroupListAcrossReplicas(
 namespace detail {
 
 // Check if a type is SpmdPartitioningVisitor* type.
-template <typename T, typename = void>
-struct IsSpmdPartitioningVisitorPointerType : std::false_type {};
-
 template <typename T>
-struct IsSpmdPartitioningVisitorPointerType<
-    T, std::enable_if_t<std::is_same_v<std::remove_reference_t<T>,
-                                       SpmdPartitioningVisitor*>>>
-    : std::true_type {};
-
-template <typename T>
-inline constexpr bool IsSpmdPartitioningVisitorPointerType_v =
-    IsSpmdPartitioningVisitorPointerType<T>::value;
-
-template <typename T>
-using IsSpmdPartitioningVisitorPointer =
-    std::enable_if_t<IsSpmdPartitioningVisitorPointerType_v<T>, int>;
-
-template <typename T>
-using IsNotSpmdPartitioningVisitorPointer =
-    std::enable_if_t<!IsSpmdPartitioningVisitorPointerType_v<T>, int>;
+concept IsSpmdPartitioningVisitorPointer =
+    std::same_as<std::remove_reference_t<T>, SpmdPartitioningVisitor*>;
 
 // Check if a type is SpmdBuilder* type.
-template <typename T, typename = void>
-struct IsSpmdBuilderPointerType : std::false_type {};
-
 template <typename T>
-struct IsSpmdBuilderPointerType<
-    T,
-    std::enable_if_t<std::is_same_v<std::remove_reference_t<T>, SpmdBuilder*>>>
-    : std::true_type {};
-
-template <typename T>
-inline constexpr bool IsSpmdBuilderPointerType_v =
-    IsSpmdBuilderPointerType<T>::value;
-
-template <typename T>
-using IsSpmdBuilderPointer =
-    std::enable_if_t<IsSpmdBuilderPointerType_v<T>, int>;
-
-template <typename T>
-using IsNotSpmdBuilderPointer =
-    std::enable_if_t<!IsSpmdBuilderPointerType_v<T>, int>;
+concept IsSpmdBuilderPointer =
+    std::same_as<std::remove_reference_t<T>, SpmdBuilder*>;
 
 // Check if a type is HloModule* type.
-template <typename T, typename = void>
-struct IsHloModulePointerType : std::false_type {};
-
 template <typename T>
-struct IsHloModulePointerType<
-    T, std::enable_if_t<std::is_same_v<std::remove_reference_t<T>, HloModule*>>>
-    : std::true_type {};
-
-template <typename T>
-inline constexpr bool IsHloModulePointerType_v =
-    IsHloModulePointerType<T>::value;
-
-template <typename T>
-using IsHloModulePointer = std::enable_if_t<IsHloModulePointerType_v<T>, int>;
-
-template <typename T>
-using IsNotHloModulePointer =
-    std::enable_if_t<!IsHloModulePointerType_v<T>, int>;
+concept IsHloModulePointer =
+    std::same_as<std::remove_reference_t<T>, HloModule*>;
 
 // Check if a type is PartitionedHlo type.
-template <typename T, typename = void>
-struct IsPartitionedHloType : std::false_type {};
-
 template <typename T>
-struct IsPartitionedHloType<
-    T, std::enable_if_t<std::is_same_v<std::decay_t<T>, PartitionedHlo>>>
-    : std::true_type {};
-
-template <typename T>
-inline constexpr bool IsPartitionedHloType_v = IsPartitionedHloType<T>::value;
-
-template <typename T>
-using IsPartitionedHlo = std::enable_if_t<IsPartitionedHloType_v<T>, int>;
-
-template <typename T>
-using IsNotPartitionedHlo = std::enable_if_t<!IsPartitionedHloType_v<T>, int>;
+concept IsPartitionedHlo = std::same_as<std::decay_t<T>, PartitionedHlo>;
 
 // Check if a type is iterable type.
-template <typename T, typename = void>
-struct is_iterable : std::false_type {};
-
 template <typename T>
-struct is_iterable<T, std::void_t<decltype(std::declval<T>().begin()),
-                                  decltype(std::declval<T>().end())>>
-    : std::true_type {};
-
-template <typename T>
-inline constexpr bool is_iterable_v = is_iterable<T>::value;
+concept IsIterable = requires {
+  std::declval<T>().begin();
+  std::declval<T>().end();
+};
 
 template <typename T>
 using iterable_element_type =
     std::decay_t<decltype(*std::declval<T>().begin())>;
 
 // Check if a type is iterable container type of PartitionedHlo.
-template <typename T, typename = void>
-struct IsIterablePartitionedHloContainerType : std::false_type {};
-
 template <typename T>
-struct IsIterablePartitionedHloContainerType<
-    T,
-    std::enable_if_t<is_iterable_v<T> &&
-                     std::is_same_v<iterable_element_type<T>, PartitionedHlo>>>
-    : std::true_type {};
-
-template <typename T>
-inline constexpr bool IsIterablePartitionedHloContainerType_v =
-    IsIterablePartitionedHloContainerType<T>::value;
-
-template <typename T>
-using IsIterablePartitionedHloContainer =
-    std::enable_if_t<IsIterablePartitionedHloContainerType_v<T>, int>;
-
-template <typename T>
-using IsNotIterablePartitionedHloContainer =
-    std::enable_if_t<!IsIterablePartitionedHloContainerType_v<T>, int>;
+concept IsIterablePartitionedHloContainer =
+    IsIterable<T> && std::same_as<iterable_element_type<T>, PartitionedHlo>;
 
 // Create a fake PartitionedHlo object in a fake builder/module as a new
 // parameter.
-template <typename Arg, IsPartitionedHlo<Arg> = 0>
+template <typename Arg>
+  requires IsPartitionedHlo<Arg>
 std::decay_t<Arg> FakePartitionedHlo(Arg&& phlo, HloModule* module,
                                      int* parameter_count,
                                      SpmdPartitioningVisitor* fake_visitor) {
@@ -807,7 +731,8 @@ std::decay_t<Arg> FakePartitionedHlo(Arg&& phlo, HloModule* module,
 
 // Create a fake PartitionedHlo container object in a fake builder/module as a
 // number new parameters.
-template <typename Arg, IsIterablePartitionedHloContainer<Arg> = 0>
+template <typename Arg>
+  requires IsIterablePartitionedHloContainer<Arg>
 std::decay_t<Arg> FakeIterablePartitionedHloContainer(
     Arg&& phlo_container, HloModule* module, int* parameter_count,
     SpmdPartitioningVisitor* fake_visitor) {
@@ -825,26 +750,30 @@ std::decay_t<Arg> FakeIterablePartitionedHloContainer(
 }
 
 // Create a fake SpmdPartitioningVisitor*.
-template <typename Arg, IsSpmdPartitioningVisitorPointer<Arg> = 0>
+template <typename Arg>
+  requires IsSpmdPartitioningVisitorPointer<Arg>
 std::decay_t<Arg> FakeSpmdPartitioningVisitor(
     Arg&& visitor, SpmdPartitioningVisitor* fake_visitor) {
   return fake_visitor;
 }
 
 // Create a fake SpmdBuilder*.
-template <typename Arg, IsSpmdBuilderPointer<Arg> = 0>
+template <typename Arg>
+  requires IsSpmdBuilderPointer<Arg>
 std::decay_t<Arg> FakeSpmdBuilder(Arg&& builder,
                                   SpmdPartitioningVisitor* fake_visitor) {
   return fake_visitor->builder();
 }
 // Create a fake HloModule*.
-template <typename Arg, IsHloModulePointer<Arg> = 0>
+template <typename Arg>
+  requires IsHloModulePointer<Arg>
 std::decay_t<Arg> FakeHloModule(Arg&& module, HloModule* fake_module) {
   return fake_module;
 }
 
 // Modifies SpmdPartitioningVisitor* type objects.
-template <typename Arg, IsSpmdPartitioningVisitorPointer<Arg> = 0>
+template <typename Arg>
+  requires IsSpmdPartitioningVisitorPointer<Arg>
 std::decay_t<Arg> ArgModifier(Arg&& arg, HloModule* module,
                               int* parameter_count,
                               SpmdPartitioningVisitor* fake_visitor) {
@@ -853,7 +782,8 @@ std::decay_t<Arg> ArgModifier(Arg&& arg, HloModule* module,
 }
 
 // Modifies SpmdBuilder* type objects.
-template <typename Arg, IsSpmdBuilderPointer<Arg> = 0>
+template <typename Arg>
+  requires IsSpmdBuilderPointer<Arg>
 std::decay_t<Arg> ArgModifier(Arg&& arg, HloModule* module,
                               int* parameter_count,
                               SpmdPartitioningVisitor* fake_visitor) {
@@ -862,7 +792,8 @@ std::decay_t<Arg> ArgModifier(Arg&& arg, HloModule* module,
 }
 
 // Modifies SpmdPartitioningVisitor* type objects.
-template <typename Arg, IsHloModulePointer<Arg> = 0>
+template <typename Arg>
+  requires IsHloModulePointer<Arg>
 std::decay_t<Arg> ArgModifier(Arg&& arg, HloModule* module,
                               int* parameter_count,
                               SpmdPartitioningVisitor* fake_visitor) {
@@ -871,7 +802,8 @@ std::decay_t<Arg> ArgModifier(Arg&& arg, HloModule* module,
 }
 
 // Modifies PartitionedHlo type objects.
-template <typename Arg, IsPartitionedHlo<Arg> = 0>
+template <typename Arg>
+  requires IsPartitionedHlo<Arg>
 std::decay_t<Arg> ArgModifier(Arg&& arg, HloModule* module,
                               int* parameter_count,
                               SpmdPartitioningVisitor* fake_visitor) {
@@ -881,7 +813,8 @@ std::decay_t<Arg> ArgModifier(Arg&& arg, HloModule* module,
 }
 
 // Modifies PartitionedHlo container type objects.
-template <typename Arg, IsIterablePartitionedHloContainer<Arg> = 0>
+template <typename Arg>
+  requires IsIterablePartitionedHloContainer<Arg>
 std::decay_t<Arg> ArgModifier(Arg&& arg, HloModule* module,
                               int* parameter_count,
                               SpmdPartitioningVisitor* fake_visitor) {
@@ -891,10 +824,10 @@ std::decay_t<Arg> ArgModifier(Arg&& arg, HloModule* module,
 }
 
 // Modifies nothing, equivalent to no-op.
-template <typename Arg, IsNotSpmdPartitioningVisitorPointer<Arg> = 0,
-          IsNotSpmdBuilderPointer<Arg> = 0, IsNotHloModulePointer<Arg> = 0,
-          IsNotIterablePartitionedHloContainer<Arg> = 0,
-          IsNotPartitionedHlo<Arg> = 0>
+template <typename Arg>
+  requires(!IsSpmdPartitioningVisitorPointer<Arg> &&
+           !IsSpmdBuilderPointer<Arg> && !IsHloModulePointer<Arg> &&
+           !IsIterablePartitionedHloContainer<Arg> && !IsPartitionedHlo<Arg>)
 std::decay_t<Arg> ArgModifier(Arg&& arg, HloModule* module,
                               int* parameter_count,
                               SpmdPartitioningVisitor* fake_visitor) {
@@ -903,21 +836,22 @@ std::decay_t<Arg> ArgModifier(Arg&& arg, HloModule* module,
 }
 
 // Finds SpmdPartitioningVisitor* object in an arg list.
-template <typename Arg, IsSpmdPartitioningVisitorPointer<Arg> = 0>
+template <typename Arg>
+  requires IsSpmdPartitioningVisitorPointer<Arg>
 absl::StatusOr<SpmdPartitioningVisitor*> FindSpmdPartitioningVisitor(
     Arg&& arg) {
   return arg;
 }
 
-template <typename Arg, typename... Args,
-          IsSpmdPartitioningVisitorPointer<Arg> = 0>
+template <typename Arg, typename... Args>
+  requires IsSpmdPartitioningVisitorPointer<Arg>
 absl::StatusOr<SpmdPartitioningVisitor*> FindSpmdPartitioningVisitor(
     Arg&& arg, Args&&... args) {
   return arg;
 }
 
-template <typename Arg, typename... Args,
-          IsNotSpmdPartitioningVisitorPointer<Arg> = 0>
+template <typename Arg, typename... Args>
+  requires(!IsSpmdPartitioningVisitorPointer<Arg>)
 absl::StatusOr<SpmdPartitioningVisitor*> FindSpmdPartitioningVisitor(
     Arg&& arg, Args&&... args) {
   return FindSpmdPartitioningVisitor(std::forward<Args>(args)...);

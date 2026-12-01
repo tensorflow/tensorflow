@@ -385,15 +385,8 @@ inline void Indent(std::ostream* os, int64_t indent) {
 //    "a shape compatible with f32[1,2]"
 // rather than
 //    "a shape AND compatible with f32[1,2]"
-template <typename T, typename Dummy = void>
-struct IsTrivialMatcher {
-  static constexpr bool value = false;
-};
 template <typename T>
-struct IsTrivialMatcher<T,
-                        typename std::enable_if<T::kIsTrivialMatcher>::type> {
-  static constexpr bool value = true;
-};
+concept IsTrivialMatcher = T::kIsTrivialMatcher;
 
 template <typename Item, typename... Patterns>
 class AllOfPattern {
@@ -464,9 +457,8 @@ class AllOfPattern {
   template <size_t index>
   void DescribeToImpl(std::ostream* os, std::integral_constant<size_t, index>,
                       int64_t indent) const {
-    constexpr bool first_is_trivial =
-        IsTrivialMatcher<typename std::remove_reference<decltype(std::get<0>(
-            patterns_))>::type>::value;
+    constexpr bool first_is_trivial = IsTrivialMatcher<
+        std::remove_reference_t<decltype(std::get<0>(patterns_))>>;
     constexpr bool is_last = index == sizeof...(Patterns) - 1;
     const auto& submatcher = std::get<index>(patterns_);
 
@@ -3011,13 +3003,10 @@ auto CustomCall(HloInstructionType** matched_inst) {
   return Op(matched_inst).WithOpcode(HloOpcode::kCustomCall);
 }
 
-template <
-    typename Arg0, typename... Args,
-    typename std::enable_if<
-        !std::is_convertible<Arg0, absl::string_view>::value &&
-        !std::is_convertible<Arg0, HloInstruction**>::value &&
-        !std::is_convertible<Arg0, const HloInstruction**>::value>::type* =
-        nullptr>
+template <typename Arg0, typename... Args>
+  requires(!std::is_convertible_v<Arg0, absl::string_view> &&
+           !std::is_convertible_v<Arg0, HloInstruction**> &&
+           !std::is_convertible_v<Arg0, const HloInstruction**>)
 auto CustomCall(Arg0&& arg0, Args&&... args) {
   return detail::WithOperands(CustomCall().WithNumOperands(sizeof...(Args) + 1),
                               /*operand_num=*/0, std::forward<Arg0>(arg0),
@@ -3031,9 +3020,8 @@ auto CustomCall(absl::Span<const absl::string_view> custom_call_targets,
       .WithCustomCallTarget(custom_call_targets);
 }
 
-template <typename HloInstructionType, typename Arg0, typename... Args,
-          typename std::enable_if<!std::is_convertible<
-              Arg0, absl::string_view>::value>::type* = nullptr>
+template <typename HloInstructionType, typename Arg0, typename... Args>
+  requires(!std::is_convertible_v<Arg0, absl::string_view>)
 auto CustomCall(HloInstructionType** matched_inst, Arg0&& arg0,
                 Args&&... args) {
   return detail::WithOperands(
