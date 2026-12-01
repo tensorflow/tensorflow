@@ -14,6 +14,10 @@
 # ==============================================================================
 
 load(
+    "//xla:xla.default.bzl",
+    "xla_cc_test",
+)
+load(
     "//xla/tests:build_defs.bzl",
     "GPU_BACKENDS",
     "GPU_DEFAULT_BACKENDS",
@@ -52,6 +56,25 @@ cc_library(
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings:string_view",
         "@com_google_absl//absl/types:span",
+    ],
+)
+
+xla_cc_test(
+    name = "pjrt_c_api_cross_host_transfers_extension_test",
+    srcs = ["pjrt_c_api_cross_host_transfers_extension_test.cc"],
+    deps = [
+        ":pjrt_c_api_cross_host_transfer_extension",
+        "//xla:future",
+        "//xla:literal_util",
+        "//xla/pjrt:pjrt_client",
+        "//xla/pjrt/c:pjrt_c_api_hdrs",
+        "//xla/pjrt/c:pjrt_c_api_wrapper_impl",
+        "//xla/pjrt/plugin/xla_cpu:cpu_client_options",
+        "//xla/pjrt/plugin/xla_cpu:xla_cpu_pjrt_client",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/synchronization",
+        "@com_google_absl//absl/time",
+        "@com_google_googletest//:gtest_main",
     ],
 )
 
