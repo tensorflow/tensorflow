@@ -624,6 +624,20 @@ class Subgraph {
   // be skipped by the interpreter.
   void MarkAsDelegationSkippable() { is_delegation_skippable_ = true; }
 
+  // Allows `SetTensorParametersReadWrite` to defer `size_t` byte-size overflow
+  // errors on non-variable, non-external intermediate tensors. Used by
+  // `InterpreterBuilder` for `STABLEHLO_COMPOSITE`-only decomposition
+  // subgraphs whose intermediate tensors may exceed 32-bit `size_t` even
+  // though a delegate fuses the composite and never materializes them.
+  void SetAllowDeferredBytesOverflow(bool value) {
+    allow_deferred_bytes_overflow_ = value;
+  }
+
+  // Returns true if this subgraph has at least one tensor whose required byte
+  // size overflowed `size_t` during construction. Such subgraphs cannot be
+  // allocated, prepared, inlined, or delegated.
+  bool HasBytesOverflowTensor() const { return has_bytes_overflow_tensor_; }
+
   // Loads metadata of a TF Lite node's custom initialization data.
   // Specifically:
   // * Loads into the supplied 'fd' the file descriptor of the file that stores
@@ -1264,6 +1278,10 @@ class Subgraph {
   // therefore, TfLiteInterpreter can skip invoking `ModifyGraphWithDelegate` on
   // this subgraph.
   bool is_delegation_skippable_ = false;
+
+  // See `SetAllowDeferredBytesOverflow` and `HasBytesOverflowTensor`.
+  bool allow_deferred_bytes_overflow_ = false;
+  bool has_bytes_overflow_tensor_ = false;
 
   // Count how many times the context has been switched to the delegate context.
   // Incremented during Acquire(), and decremented during Release().

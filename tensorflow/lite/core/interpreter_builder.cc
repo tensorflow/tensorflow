@@ -88,6 +88,150 @@ ErrorReporter* ValidateErrorReporter(ErrorReporter* e) {
   return e ? e : DefaultErrorReporter();
 }
 
+// Identifies subgraphs that are exclusively referenced as `STABLEHLO_COMPOSITE`
+// decomposition subgraphs (not subgraph 0, not a SignatureDef root, not a
+// specialization source, and not referenced by any non-composite op).
+std::vector<bool> FindCompositeOnlyDecompositionSubgraphs(
+    const ::tflite::Model* model,
+    const std::vector<impl::InterpreterBuilder::SubgraphSpecialization>&
+        specializations) {
+  const auto* subgraphs = model->subgraphs();
+  const size_t num_subgraphs = subgraphs ? subgraphs->size() : 0;
+  std::vector<bool> referenced_by_composite(num_subgraphs, false);
+  std::vector<bool> referenced_by_non_composite(num_subgraphs, false);
+  if (num_subgraphs == 0) {
+    return referenced_by_composite;
+  }
+
+  auto mark_non_composite = [&](int64_t idx) {
+    if (idx >= 0 && static_cast<size_t>(idx) < num_subgraphs) {
+      referenced_by_non_composite[idx] = true;
+    }
+  };
+  auto mark_composite = [&](int64_t idx) {
+    if (idx >= 0 && static_cast<size_t>(idx) < num_subgraphs) {
+      referenced_by_composite[idx] = true;
+    }
+  };
+
+  referenced_by_non_composite[0] = true;
+  if (const auto* signature_defs = model->signature_defs()) {
+    for (const auto* sig : *signature_defs) {
+      if (sig != nullptr) {
+        mark_non_composite(sig->subgraph_index());
+      }
+    }
+  }
+  for (const auto& spec : specializations) {
+    mark_non_composite(spec.source_subgraph_index);
+  }
+
+  for (const auto* subgraph : *subgraphs) {
+    if (subgraph == nullptr || subgraph->operators() == nullptr) {
+      continue;
+    }
+    for (const auto* op : *subgraph->operators()) {
+      if (op == nullptr) {
+        continue;
+      }
+      switch (op->builtin_options_type()) {
+        case BuiltinOptions_CallOptions:
+          if (const auto* opts = op->builtin_options_as_CallOptions()) {
+            mark_non_composite(opts->subgraph());
+          }
+          break;
+        case BuiltinOptions_IfOptions:
+          if (const auto* opts = op->builtin_options_as_IfOptions()) {
+            mark_non_composite(opts->then_subgraph_index());
+            mark_non_composite(opts->else_subgraph_index());
+          }
+          break;
+        case BuiltinOptions_WhileOptions:
+          if (const auto* opts = op->builtin_options_as_WhileOptions()) {
+            mark_non_composite(opts->cond_subgraph_index());
+            mark_non_composite(opts->body_subgraph_index());
+          }
+          break;
+        case BuiltinOptions_CallOnceOptions:
+          if (const auto* opts = op->builtin_options_as_CallOnceOptions()) {
+            mark_non_composite(opts->init_subgraph_index());
+          }
+          break;
+        default:
+          break;
+      }
+      switch (op->builtin_options_2_type()) {
+        case BuiltinOptions2_StableHLOCompositeOptions:
+          if (const auto* opts =
+                  op->builtin_options_2_as_StableHLOCompositeOptions()) {
+            mark_composite(opts->decomposition_subgraph_index());
+          }
+          break;
+        case BuiltinOptions2_StablehloReduceOptions:
+          if (const auto* opts =
+                  op->builtin_options_2_as_StablehloReduceOptions()) {
+            mark_non_composite(opts->body_subgraph_index());
+          }
+          break;
+        case BuiltinOptions2_StablehloReduceWindowOptions:
+          if (const auto* opts =
+                  op->builtin_options_2_as_StablehloReduceWindowOptions()) {
+            mark_non_composite(opts->body_subgraph_index());
+          }
+          break;
+        case BuiltinOptions2_StablehloScatterOptions:
+          if (const auto* opts =
+                  op->builtin_options_2_as_StablehloScatterOptions()) {
+            mark_non_composite(opts->update_computation_subgraph_index());
+          }
+          break;
+        case BuiltinOptions2_StablehloSortOptions:
+          if (const auto* opts =
+                  op->builtin_options_2_as_StablehloSortOptions()) {
+            mark_non_composite(opts->comparator_subgraph_index());
+          }
+          break;
+        case BuiltinOptions2_StablehloCustomCallOptions:
+          if (const auto* opts =
+                  op->builtin_options_2_as_StablehloCustomCallOptions()) {
+            if (const auto* callees = opts->called_computations()) {
+              for (int32_t idx : *callees) {
+                mark_non_composite(idx);
+              }
+            }
+          }
+          break;
+        case BuiltinOptions2_StablehloWhileOptions:
+          if (const auto* opts =
+                  op->builtin_options_2_as_StablehloWhileOptions()) {
+            mark_non_composite(opts->cond_subgraph_index());
+            mark_non_composite(opts->body_subgraph_index());
+          }
+          break;
+        case BuiltinOptions2_StablehloCaseOptions:
+          if (const auto* opts =
+                  op->builtin_options_2_as_StablehloCaseOptions()) {
+            if (const auto* branches = opts->branch_subgraph_indices()) {
+              for (int32_t idx : *branches) {
+                mark_non_composite(idx);
+              }
+            }
+          }
+          break;
+        default:
+          break;
+      }
+    }
+  }
+
+  std::vector<bool> composite_only(num_subgraphs, false);
+  for (size_t i = 0; i < num_subgraphs; ++i) {
+    composite_only[i] =
+        referenced_by_composite[i] && !referenced_by_non_composite[i];
+  }
+  return composite_only;
+}
+
 template <typename T>
 TfLiteStatus Copy(const T* data_ptr, TfLiteIntArray** arr) {
   if (data_ptr->values() == nullptr) {
@@ -1011,15 +1155,29 @@ TfLiteStatus InterpreterBuilder::operator()(
     telemetry_settings->subgraph_infos.resize(subgraphs->size());
   }
 
+  const std::vector<bool> composite_only_subgraphs =
+      FindCompositeOnlyDecompositionSubgraphs(model_,
+                                              subgraph_specializations_);
+
   for (int subgraph_index = 0; subgraph_index < subgraphs->size();
        ++subgraph_index) {
     auto* subgraph_info =
         telemetry_registered
             ? &telemetry_settings->subgraph_infos[subgraph_index]
             : nullptr;
-    if (BuildSubgraph((*subgraphs)[subgraph_index], buffers,
-                      tmp_interpreter->subgraph(subgraph_index), subgraph_info,
-                      subgraph_index) != kTfLiteOk) {
+    Subgraph* target_subgraph = tmp_interpreter->subgraph(subgraph_index);
+    const bool allow_deferred_overflow =
+        composite_only_subgraphs[subgraph_index];
+    if (allow_deferred_overflow) {
+      target_subgraph->SetAllowDeferredBytesOverflow(true);
+    }
+    const TfLiteStatus build_status =
+        BuildSubgraph((*subgraphs)[subgraph_index], buffers, target_subgraph,
+                      subgraph_info, subgraph_index);
+    if (allow_deferred_overflow) {
+      target_subgraph->SetAllowDeferredBytesOverflow(false);
+    }
+    if (build_status != kTfLiteOk) {
       return kTfLiteError;
     }
   }

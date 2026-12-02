@@ -438,7 +438,8 @@ TfLiteStatus Interpreter::ModifyGraphWithDelegateImpl(
     }
     auto& subgraph = subgraphs_[subgraph_index];
     if (IsValidationSubgraph(subgraph->GetName().c_str()) ||
-        subgraph->IsDelegationSkippable()) {
+        subgraph->IsDelegationSkippable() ||
+        subgraph->HasBytesOverflowTensor()) {
       TFLITE_LOG(TFLITE_LOG_INFO,
                  "Skipping calling ModifyGraphWithDelegate on Subgraph %i: %s",
                  subgraph->GetSubgraphIndex(), subgraph->GetName().c_str());

@@ -71,6 +71,44 @@ namespace {
 constexpr size_t kExtraNodeCapacity = 10;
 constexpr float kTensorCapacityInc = 1.1f;
 
+// Computes `required_bytes` for a read-write tensor, or sets `*overflowed` to
+// true (returning kTfLiteOk with `*required_bytes = 0`) when all dimensions are
+// non-negative and `type` is valid, yet the element count or byte size
+// overflows `size_t`. Invalid negative dimensions or unknown types still fail
+// immediately via `BytesRequired`.
+TfLiteStatus ComputeBytesOrDetectOverflow(TfLiteContext* context,
+                                          TfLiteType type, const int* dims,
+                                          size_t ndims, size_t* required_bytes,
+                                          bool* overflowed) {
+  *overflowed = false;
+  if (ndims > 0 && dims == nullptr) {
+    return BytesRequired(type, dims, ndims, required_bytes, context);
+  }
+  for (size_t d = 0; d < ndims; ++d) {
+    if (dims[d] < 0) {
+      return BytesRequired(type, dims, ndims, required_bytes, context);
+    }
+  }
+  size_t type_size = 0;
+  TF_LITE_ENSURE_OK(context, GetSizeOfType(context, type, &type_size));
+  size_t count = 1;
+  for (size_t d = 0; d < ndims; ++d) {
+    if (MultiplyAndCheckOverflow(count, static_cast<size_t>(dims[d]), &count) !=
+        kTfLiteOk) {
+      *overflowed = true;
+      *required_bytes = 0;
+      return kTfLiteOk;
+    }
+  }
+  size_t bytes = 0;
+  if (MultiplyAndCheckOverflow(type_size, count, &bytes) != kTfLiteOk) {
+    *overflowed = true;
+    *required_bytes = 0;
+    return kTfLiteOk;
+  }
+  return BytesRequired(type, dims, ndims, required_bytes, context);
+}
+
 size_t GetTypeAlignment(TfLiteType type) {
   switch (type) {
     case kTfLiteInt64:
@@ -1052,6 +1090,13 @@ TfLiteStatus Subgraph::AllocateTensors() {
 
 TfLiteStatus Subgraph::AllocateTensors(InliningStrategy auto_inline) {
   tflite::internal::ScopedTfLiteAllocator scoped_allocator(allocator_);
+  if (has_bytes_overflow_tensor_) {
+    ReportError(
+        "Cannot allocate subgraph %d: a tensor's required byte size exceeds "
+        "size_t.",
+        subgraph_index_);
+    return kTfLiteError;
+  }
   if (!consistent_) {
     ReportError("AllocateTensors() called on inconsistent model.");
     return kTfLiteError;
@@ -1589,6 +1634,13 @@ TfLiteStatus Subgraph::MayAllocateOpOutput(TfLiteNode* node) {
 TfLiteStatus Subgraph::PrepareOpsStartingAt(
     int first_execution_plan_index, const std::vector<int>& execution_plan,
     int* last_execution_plan_index_prepared) {
+  if (has_bytes_overflow_tensor_) {
+    ReportError(
+        "Cannot prepare subgraph %d: a tensor's required byte size exceeds "
+        "size_t.",
+        subgraph_index_);
+    return kTfLiteError;
+  }
   if (first_execution_plan_index == 0) {
     // Forwarding inputs without modification won't be not evaluated in the
     // operators. So, it needs to look up the subgraph's output tensors at the
@@ -2110,9 +2162,21 @@ TfLiteStatus Subgraph::SetTensorParametersReadWrite(
     // many bytes we will need based on the dimensions. String tensors are
     // allocated dynamically and we can't know ahead of time how much space
     // they will require.
-    TF_LITE_ENSURE_OK(
-        &context_,
-        tflite::BytesRequired(type, dims, ndims, &required_bytes, &context_));
+    if (allow_deferred_bytes_overflow_ && !is_variable &&
+        (external_buffer_id == 0 ||
+         external_buffer_id == kTfLiteNoBufferIdentifier)) {
+      bool overflowed = false;
+      TF_LITE_ENSURE_OK(&context_, ComputeBytesOrDetectOverflow(
+                                       &context_, type, dims, ndims,
+                                       &required_bytes, &overflowed));
+      if (overflowed) {
+        has_bytes_overflow_tensor_ = true;
+      }
+    } else {
+      TF_LITE_ENSURE_OK(
+          &context_,
+          tflite::BytesRequired(type, dims, ndims, &required_bytes, &context_));
+    }
   }
 
   TfLiteAllocationType allocation_type = kTfLiteArenaRw;
@@ -2378,6 +2442,11 @@ TfLiteStatus Subgraph::RedoAllDelegates() {
 }
 
 TfLiteStatus Subgraph::RemoveAllDelegates() {
+  if (has_bytes_overflow_tensor_) {
+    delegates_applied_.clear();
+    delegates_undone_ = false;
+    return kTfLiteOk;
+  }
   TF_LITE_ENSURE_STATUS(UndoAllDelegates());
   delegates_applied_.clear();
   delegates_undone_ = false;
@@ -2393,6 +2462,13 @@ TfLiteStatus Subgraph::ReplaceNodeWithSubgraph(
 
   Subgraph* subgraph = (*subgraphs)[subgraph_index].get();
   TF_LITE_ENSURE(context(), subgraph != nullptr);
+  if (subgraph->has_bytes_overflow_tensor_) {
+    ReportError(
+        "Cannot inline subgraph %d: a tensor's required byte size exceeds "
+        "size_t.",
+        subgraph_index);
+    return kTfLiteError;
+  }
 
   // Create maps of the input/outputs of the inserted subgraph to the
   // inputs/outputs of the node.
@@ -2598,6 +2674,13 @@ TfLiteStatus Subgraph::ModifyGraphWithDelegateImpl(TfLiteDelegate* delegate) {
   if (delegate == nullptr) {
     ReportError("Null delegate.");
     return kTfLiteDelegateError;
+  }
+  if (has_bytes_overflow_tensor_) {
+    ReportError(
+        "Cannot delegate subgraph %d: a tensor's required byte size exceeds "
+        "size_t.",
+        subgraph_index_);
+    return kTfLiteError;
   }
 
   // Resets delegation & leaves graph in consistent state if delegate status is
