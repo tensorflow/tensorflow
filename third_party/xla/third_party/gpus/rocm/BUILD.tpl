@@ -648,6 +648,9 @@ filegroup(
 # that link a sysdeps library directly (see :drm, :drm_amdgpu, :numa). As with
 # /opt/rocm/lib in :rocm_rpath, the /opt/rocm entry lets binaries run outside
 # runfiles against a local TheRock install; it is skipped on classic ROCm.
+# Also rocm_path_type=multiple is not rooted at /opt/rocm, so that flag embeds the
+# host directories from TF_ROCM_MULTIPLE_PATHS and TF_ROCM_SYSDEPS_PATHS
+# instead of /opt/rocm/lib/rocm_sysdeps/lib.
 cc_library(
     name = "system_libs",
     data = [":system_libs_data"],
@@ -656,6 +659,9 @@ cc_library(
         ":build_hermetic": [
             "-Wl,-rpath,{}/lib/rocm_sysdeps/lib".format(_ROCM.rocm_runfiles_path),
         ],
+        ":multiple_rocm_paths": [
+            "-Wl,-rpath,{}/lib/rocm_sysdeps/lib".format(_ROCM.rocm_runfiles_path),
+        ] + _ROCM_HOST_LIB_RPATHS,
         "//conditions:default": [
             "-Wl,-rpath,{}/lib/rocm_sysdeps/lib".format(_ROCM.rocm_runfiles_path),
             "-Wl,-rpath,/opt/rocm/lib/rocm_sysdeps/lib",
@@ -668,20 +674,28 @@ cc_library(
 )
 
 # System libraries needed by consumers like MORI's libhsakmt.a (drm/numa
-# symbols), exposed as real link targets (not just runtime data). On TheRock
-# 7.10+ they resolve to the copies bundled under lib/rocm_sysdeps/lib. Classic
-# ROCm 7.2.x does not ship rocm_sysdeps, so those installs also pass -ldrm etc.
-# to the host linker.
-_USE_HOST_SYSDEPS = _ROCM.rocm_version < 71000
+# symbols), exposed as real link targets (not just runtime data). Link the
+# copy under lib/rocm_sysdeps/lib when the glob finds it (TheRock 7.10+, or
+# any older tree staged from TF_ROCM_SYSDEPS_PATHS). When that glob is empty,
+# pass -ldrm / -ldrm_amdgpu / -lnuma through to the host linker.
+_DRM_LIBS = glob(
+    [rocm_path("lib/rocm_sysdeps/lib/libdrm.so")],
+    allow_empty = True,
+)
+_DRM_AMDGPU_LIBS = glob(
+    [rocm_path("lib/rocm_sysdeps/lib/libdrm_amdgpu.so")],
+    allow_empty = True,
+)
+_NUMA_LIBS = glob(
+    [rocm_path("lib/rocm_sysdeps/lib/libnuma.so")],
+    allow_empty = True,
+)
 
 cc_library(
     name = "drm",
-    srcs = glob(
-        [rocm_path("lib/rocm_sysdeps/lib/libdrm.so")],
-        allow_empty = True,
-    ),
+    srcs = _DRM_LIBS,
     data = [":system_libs_data"],
-    linkopts = ["-ldrm"] if _USE_HOST_SYSDEPS else [],
+    linkopts = ["-ldrm"] if not _DRM_LIBS else [],
     visibility = ["//visibility:public"],
     deps = [":system_libs"],
     tags = [
@@ -692,12 +706,9 @@ cc_library(
 
 cc_library(
     name = "drm_amdgpu",
-    srcs = glob(
-        [rocm_path("lib/rocm_sysdeps/lib/libdrm_amdgpu.so")],
-        allow_empty = True,
-    ),
+    srcs = _DRM_AMDGPU_LIBS,
     data = [":system_libs_data"],
-    linkopts = ["-ldrm_amdgpu"] if _USE_HOST_SYSDEPS else [],
+    linkopts = ["-ldrm_amdgpu"] if not _DRM_AMDGPU_LIBS else [],
     visibility = ["//visibility:public"],
     deps = [":system_libs"],
     tags = [
@@ -708,12 +719,9 @@ cc_library(
 
 cc_library(
     name = "numa",
-    srcs = glob(
-        [rocm_path("lib/rocm_sysdeps/lib/libnuma.so")],
-        allow_empty = True,
-    ),
+    srcs = _NUMA_LIBS,
     data = [":system_libs_data"],
-    linkopts = ["-lnuma"] if _USE_HOST_SYSDEPS else [],
+    linkopts = ["-lnuma"] if not _NUMA_LIBS else [],
     visibility = ["//visibility:public"],
     deps = [":system_libs"],
     tags = [
