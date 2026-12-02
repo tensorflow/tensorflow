@@ -1512,9 +1512,7 @@ class SubgraphConverter {
         emit_source_locations_(IsLineInfoEnabled(
             computation.computation().parent()->config().debug_options())),
         provide_operand_fn_(
-            std::bind(std::mem_fn(&SubgraphConverter::ProvideOperand), this,
-                      std::placeholders::_1, std::placeholders::_2,
-                      std::placeholders::_3)) {}
+            std::bind_front(&SubgraphConverter::ProvideOperand, this)) {}
 
   absl::StatusOr<SmallVector<Value>> Convert();
   absl::StatusOr<SmallVector<Value>> ProvideOperand(const HloInstruction* instr,

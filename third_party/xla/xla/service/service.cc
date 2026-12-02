@@ -281,8 +281,8 @@ Service::BuildExecutables(const HloModuleProto* module_proto,
   module->set_layout_canonicalization_callback(
       options.layout_canonicalization_callback);
   UpdateEntryComputationLayout(
-      module.get(), std::bind(&Compiler::DefaultDeviceShapeRepresentation,
-                              backend->compiler(), std::placeholders::_1));
+      module.get(), std::bind_front(&Compiler::DefaultDeviceShapeRepresentation,
+                                    backend->compiler()));
   DumpHloModuleIfEnabled(*module, kBeforeOptimizationsDumpName);
 
   std::vector<std::unique_ptr<Executable>> executables;
@@ -611,8 +611,8 @@ absl::StatusOr<std::unique_ptr<Executable>> Service::BuildExecutable(
       std::unique_ptr<HloModule> module,
       CreateModuleFromProto(module_proto, *module_config, run_backend_only));
   UpdateEntryComputationLayout(
-      module.get(), std::bind(&Compiler::DefaultDeviceShapeRepresentation,
-                              backend->compiler(), std::placeholders::_1));
+      module.get(), std::bind_front(&Compiler::DefaultDeviceShapeRepresentation,
+                                    backend->compiler()));
   DumpHloModuleIfEnabled(*module, kBeforeOptimizationsDumpName);
 
   std::unique_ptr<HloProto> hlo_proto_before_opt;
