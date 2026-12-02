@@ -19,6 +19,7 @@ limitations under the License.
 #include <cstdint>
 #include <vector>
 
+#include "absl/algorithm/container.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/log/log.h"
@@ -32,6 +33,7 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
+#include "xla/side_effect_util.h"
 #include "xla/tsl/platform/errors.h"
 #include "xla/tsl/platform/statusor.h"
 
@@ -52,11 +54,36 @@ bool IsAddingOnlyDegenerateDimensions(const HloInstruction* inst) {
              in_shape.dimensions().size();
 }
 
+bool IsNonSemanticFrontendAttr(absl::string_view key) {
+  return key == kXlaCseSafeZeroOperandAttr || key == kCollectiveGroupKeyAttr ||
+         key == kSpmdGeneratedAttr;
+}
+
+bool HasSemanticFrontendAttrs(const HloInstruction* inst) {
+  return absl::c_any_of(inst->frontend_attributes().map(), [](const auto& kv) {
+    return !IsNonSemanticFrontendAttr(kv.first);
+  });
+}
+
+// Compares frontend attributes that affect semantics, lowering, or scheduling,
+// ignoring CSE, grouping, and SPMD provenance markers.
+bool SameSemanticFrontendAttrs(const HloInstruction* a,
+                               const HloInstruction* b) {
+  const auto subsumes = [](const HloInstruction* x, const HloInstruction* y) {
+    return absl::c_all_of(x->frontend_attributes().map(), [y](const auto& kv) {
+      return IsNonSemanticFrontendAttr(kv.first) ||
+             y->get_frontend_attribute(kv.first) == kv.second;
+    });
+  };
+  return subsumes(a, b) && subsumes(b, a);
+}
+
 // Passthrough reshapes or bitcasts adding only degenerate hdimensions to some
 // shape.
 const HloInstruction* PassthroughDegenerateAddingReshapes(
     const HloInstruction* inst) {
-  while (IsAddingOnlyDegenerateDimensions(inst)) {
+  while (IsAddingOnlyDegenerateDimensions(inst) &&
+         !HasSemanticFrontendAttrs(inst)) {
     inst = inst->operand(0);
   }
   return inst;
@@ -139,7 +166,8 @@ absl::StatusOr<bool> RunOnComputation(HloComputation* comp, bool for_replicas,
     bool found = false;
     int64_t coll_height = height[coll];
     for (HloInstruction*& earlier_coll : earlier_colls) {
-      if (!ShapeUtil::Equal(earlier_coll->shape(), coll->shape())) {
+      if (!ShapeUtil::Equal(earlier_coll->shape(), coll->shape()) ||
+          !SameSemanticFrontendAttrs(earlier_coll, coll)) {
         continue;
       }
       HloInstruction* coll_operand = coll->mutable_operand(0);
