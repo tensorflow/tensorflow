@@ -2291,5 +2291,133 @@ ENTRY main {
   }
 }
 
+TEST_F(ThreadBlockSpecializedFusionTest,
+       PhasedColumnReductionPreservesVectorLoadAlignment) {
+  constexpr absl::string_view kHlo = R"hlo(
+add_f32 {
+  lhs = f32[] parameter(0)
+  rhs = f32[] parameter(1)
+  ROOT add = f32[] add(lhs, rhs)
+}
+
+phase_0 {
+  p0 = f32[4096,64]{1,0} parameter(0)
+  c0 = f32[] constant(0)
+  ROOT r = f32[64]{0} reduce(p0, c0), dimensions={0}, to_apply=add_f32
+}
+
+phase_1 {
+  p0 = f32[64]{0} parameter(0)
+  sq = f32[64]{0} multiply(p0, p0)
+  c0 = f32[] constant(0)
+  ROOT r = f32[] reduce(sq, c0), dimensions={0}, to_apply=add_f32
+}
+
+phased_comp {
+  p0 = f32[4096,64]{1,0} parameter(0)
+  f0 = f32[64]{0} fusion(p0), kind=kInput, calls=phase_0
+  f1 = f32[] fusion(f0), kind=kInput, calls=phase_1
+  ROOT t = (f32[64]{0}, f32[]) tuple(f0, f1)
+}
+
+ENTRY main {
+  p0 = f32[4096,64]{1,0} parameter(0)
+  ROOT fusion = (f32[64]{0}, f32[]) fusion(p0), kind=kCustom,
+    calls=phased_comp,
+    backend_config={"fusion_backend_config":{"kind":"__phased_block_cluster"}}
+}
+)hlo";
+
+  // Entry parameter `p0` receives `kEntryParameterAlignBytes` (16), while
+  // XLA-allocated output buffers (`f0`, `f1`) receive
+  // `kXlaAllocatedBufferAlignBytes` (256). Propagating `align 16` onto
+  // `fusion_nested_0`'s input lets `LowerTensorsPass` keep 8-byte alignment on
+  // `<2 x float>` vector loads (instead of falling back to scalar `align 4`).
+  EXPECT_OK(CompileAndVerifyIr(kHlo,
+                               R"(
+        ; CHECK-LABEL: define internal void @fusion_nested_0(
+        ; CHECK-SAME:    ptr align 16 %0, ptr align 256 %1, i32 %2)
+        ; CHECK-NOT:     load <2 x float>, {{.*}}, align 4
+        ; CHECK:         load <2 x float>, ptr {{.*}}, align 8
+        ; CHECK-NOT:     load <2 x float>, {{.*}}, align 4
+        ; CHECK-LABEL: define internal void @fusion_nested_1(
+        ; CHECK-SAME:    ptr align 256 %0, ptr align 256 %1, i32 %2)
+      )",
+                               /*match_optimized_ir=*/false,
+                               /*run_optimization_passes=*/false));
+  EXPECT_OK(CompileAndVerifyIr(kHlo,
+                               R"(
+        ; CHECK-LABEL: define {{.*}} void @fusion(
+        ; CHECK-NOT:     load <2 x float>, {{.*}}, align 4
+        ; CHECK:         load <2 x float>, ptr {{.*}}, align 8
+        ; CHECK-NOT:     load <2 x float>, {{.*}}, align 4
+      )",
+                               /*match_optimized_ir=*/true,
+                               /*run_optimization_passes=*/false));
+  EXPECT_TRUE(RunAndCompareNoHloPasses(kHlo, ErrorSpec{1e-4, 1e-4}));
+}
+
+TEST_F(ThreadBlockSpecializedFusionTest,
+       HorizontalColumnReductionPreservesVectorLoadAlignment) {
+  constexpr absl::string_view kHlo = R"hlo(
+add_f32 {
+  lhs = f32[] parameter(0)
+  rhs = f32[] parameter(1)
+  ROOT add = f32[] add(lhs, rhs)
+}
+
+nested_0 {
+  p0 = f32[4096,384]{1,0} parameter(0)
+  c0 = f32[] constant(0)
+  ROOT r = f32[384]{0} reduce(p0, c0), dimensions={0}, to_apply=add_f32
+}
+
+nested_1 {
+  p0 = f32[128]{0} parameter(0)
+  ROOT neg = f32[128]{0} negate(p0)
+}
+
+horizontal_comp {
+  p0 = f32[4096,384]{1,0} parameter(0)
+  p1 = f32[128]{0} parameter(1)
+  f0 = f32[384]{0} fusion(p0), kind=kInput, calls=nested_0
+  f1 = f32[128]{0} fusion(p1), kind=kLoop, calls=nested_1
+  ROOT t = (f32[384]{0}, f32[128]{0}) tuple(f0, f1)
+}
+
+ENTRY main {
+  p0 = f32[4096,384]{1,0} parameter(0)
+  p1 = f32[128]{0} parameter(1)
+  ROOT fusion = (f32[384]{0}, f32[128]{0}) fusion(p0, p1), kind=kCustom,
+    calls=horizontal_comp,
+    backend_config={"fusion_backend_config":{"kind":"__thread_block_specialized"}}
+}
+)hlo";
+
+  // Entry parameter `p0` has `kEntryParameterAlignBytes` (16) and the
+  // XLA-allocated output buffer `f0` has `kXlaAllocatedBufferAlignBytes` (256),
+  // preserving `align 8` on `<2 x float>` vector loads.
+  EXPECT_OK(CompileAndVerifyIr(kHlo,
+                               R"(
+        ; CHECK-LABEL: define internal void @fusion_nested_0(
+        ; CHECK-SAME:    ptr align 16 %0, ptr align 256 %1, i32 %2)
+        ; CHECK-NOT:     load <2 x float>, {{.*}}, align 4
+        ; CHECK:         load <2 x float>, ptr {{.*}}, align 8
+        ; CHECK-NOT:     load <2 x float>, {{.*}}, align 4
+      )",
+                               /*match_optimized_ir=*/false,
+                               /*run_optimization_passes=*/false));
+  EXPECT_OK(CompileAndVerifyIr(kHlo,
+                               R"(
+        ; CHECK-LABEL: define {{.*}} void @fusion(
+        ; CHECK-NOT:     load <2 x float>, {{.*}}, align 4
+        ; CHECK:         load <2 x float>, ptr {{.*}}, align 8
+        ; CHECK-NOT:     load <2 x float>, {{.*}}, align 4
+      )",
+                               /*match_optimized_ir=*/true,
+                               /*run_optimization_passes=*/false));
+  EXPECT_TRUE(RunAndCompareNoHloPasses(kHlo, ErrorSpec{1e-4, 1e-4}));
+}
+
 }  // namespace
 }  // namespace xla::gpu

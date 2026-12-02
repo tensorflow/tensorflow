@@ -603,6 +603,51 @@ std::string GetSpecCacheDiscriminator(const NestedKernelSpec& root) {
   return out;
 }
 
+// Copies `llvm.align` from the outer fusion's `KernelArguments` onto the
+// nested MLIR entry function before `CompileMlirToLlvmDialect`. Nested native
+// emitters run with `buffer_assignment = nullptr`, which omits `llvm.align`;
+// without it, `LowerTensorsPass` stamps scalar element alignment onto
+// vectorized loads/stores (e.g. `align 4` on `load <2 x float>`), causing the
+// backend to scalarize them.
+absl::Status PropagateOuterBufferAlignments(
+    mlir::ModuleOp nested_module, absl::string_view nested_fn_name,
+    const NestedKernelSpec& leaf_spec,
+    const emitters::KernelArguments& outer_args) {
+  auto entry_func =
+      nested_module.lookupSymbol<mlir::func::FuncOp>(nested_fn_name);
+  TF_RET_CHECK(entry_func != nullptr)
+      << "Nested kernel entry function " << nested_fn_name << " not found.";
+  const size_t num_inputs = leaf_spec.input_arg_indices.size();
+  const size_t num_outputs = leaf_spec.output_arg_indices.size();
+  TF_RET_CHECK(entry_func.getNumArguments() == num_inputs + num_outputs)
+      << "Expected " << (num_inputs + num_outputs) << " arguments on "
+      << nested_fn_name << ", got " << entry_func.getNumArguments();
+
+  mlir::OpBuilder builder(nested_module.getContext());
+  auto set_alignment = [&](size_t nested_arg_idx,
+                           int64_t outer_arg_idx) -> absl::Status {
+    TF_RET_CHECK(outer_arg_idx >= 0 &&
+                 static_cast<size_t>(outer_arg_idx) < outer_args.args().size());
+    const emitters::KernelArgument& outer_arg =
+        outer_args.args()[outer_arg_idx];
+    if (outer_arg.alignment() > 0) {
+      entry_func.setArgAttr(nested_arg_idx,
+                            mlir::LLVM::LLVMDialect::getAlignAttrName(),
+                            builder.getIndexAttr(outer_arg.alignment()));
+    }
+    return absl::OkStatus();
+  };
+
+  for (size_t i = 0; i < num_inputs; ++i) {
+    ABSL_RETURN_IF_ERROR(set_alignment(i, leaf_spec.input_arg_indices[i]));
+  }
+  for (size_t i = 0; i < num_outputs; ++i) {
+    ABSL_RETURN_IF_ERROR(
+        set_alignment(num_inputs + i, leaf_spec.output_arg_indices[i]));
+  }
+  return absl::OkStatus();
+}
+
 }  // namespace
 
 /*static*/
@@ -705,6 +750,13 @@ ThreadBlockSpecializedFusion::CreateAndLowerMLIRModule(
   std::vector<const NestedKernelSpec*> leaf_specs =
       CollectLeafSpecs(root_spec_);
 
+  std::optional<emitters::KernelArguments> outer_args;
+  if (buffer_assignment != nullptr) {
+    ABSL_ASSIGN_OR_RETURN(outer_args, emitters::KernelArguments::Create(
+                                     *buffer_assignment,
+                                     GetDefaultBufferAlignment(), &fusion));
+  }
+
   int64_t max_shmem_bytes = 0;
   int64_t warp_size = device_info_.threads_per_warp();
   std::vector<mlir::OwningOpRef<mlir::ModuleOp>> nested_modules;
@@ -746,6 +798,10 @@ ThreadBlockSpecializedFusion::CreateAndLowerMLIRModule(
           MlirKernelSource nested_source,
           nested_emitter->Emit(&mlir_context, *leaf_spec.fusion, nested_fn_name,
                                /*buffer_assignment=*/nullptr));
+      if (outer_args.has_value()) {
+        ABSL_RETURN_IF_ERROR(PropagateOuterBufferAlignments(
+            nested_source.module(), nested_fn_name, leaf_spec, *outer_args));
+      }
       ABSL_ASSIGN_OR_RETURN(nested_source,
                        CompileMlirToLlvmDialect(
                            device_info_, *fusion.GetModule(), nested_fn_name,
