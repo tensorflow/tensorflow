@@ -318,6 +318,16 @@ absl::Status AOTInterceptionPjrtClient::CompareGPUExecutables(
               "cubin"),
           gpu::CollectiveKernelThunkProto::descriptor()->FindFieldByName(
               "shmem_bytes"),
+          // Per-kernel launch and scratch-buffer settings chosen by the
+          // compiler. Older runtimes already handle any value for these fields,
+          // while mode switches and any newly added kernel_spec fields stay
+          // compared.
+          gpu::CollectiveKernelThunkProto::descriptor()->FindFieldByName(
+              "launch_dimensions"),
+          gpu::ScratchBufferSpecProto::descriptor()->FindFieldByName(
+              "size_bytes"),
+          gpu::CollectiveKernelSpecProto::descriptor()->FindFieldByName(
+              "invocation_count_increment"),
           stream_executor::ExecutableAbiVersionProto::CudaPlatformVersion::
               descriptor()
                   ->FindFieldByName("cuda_toolkit_version"),

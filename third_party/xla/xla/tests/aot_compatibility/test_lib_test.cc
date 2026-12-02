@@ -345,6 +345,63 @@ TEST(TestLibTest,
               StatusIs(absl::StatusCode::kInternal, HasSubstr("kernel_name")));
 }
 
+TEST(TestLibTest, CompareGPUExecutables_IgnoresCollectiveKernelCodegenParams) {
+  constexpr absl::string_view kGolden = R"pb(
+    gpu_executable {
+      thunks {
+        collective_kernel_thunk {
+          kernel_name: "collective_kernel"
+          launch_dimensions { block_counts { coordinates { x: 32 y: 1 z: 1 } } }
+          use_pdl: false
+          kernel_spec {
+            scratch_buffers {
+              size_bytes: 256
+              symmetric_memory_type: SYMMETRIC_MEMORY_TYPE_LOAD_STORE_ACCESSIBLE
+              should_memzero: true
+              should_double_buffer: true
+            }
+            argument_descriptors { type: KERNEL_ARG_TYPE_RUNTIME_RANK }
+            invocation_count_increment: 2
+            device_sync_count: false
+          }
+        }
+      }
+    }
+  )pb";
+  const auto golden = ParseTextProtoOrDie<HumanReadableAotExecutable>(kGolden);
+  auto compare_with = [&](absl::string_view from, absl::string_view to) {
+    return AOTInterceptionPjrtClient::CompareGPUExecutables(
+        ParseTextProtoOrDie<HumanReadableAotExecutable>(
+            absl::StrReplaceAll(kGolden, {{from, to}})),
+        golden);
+  };
+  EXPECT_OK(compare_with("x: 32", "x: 128"));
+  EXPECT_OK(compare_with("size_bytes: 256", "size_bytes: 1536"));
+  EXPECT_OK(compare_with("invocation_count_increment: 2",
+                         "invocation_count_increment: 1"));
+
+  // Runtime mode switches and non-ignored kernel_spec fields stay compared.
+  auto fails_on = [](absl::string_view field) {
+    return StatusIs(absl::StatusCode::kInternal, HasSubstr(field));
+  };
+  EXPECT_THAT(compare_with("use_pdl: false", "use_pdl: true"),
+              fails_on("use_pdl"));
+  EXPECT_THAT(compare_with("should_memzero: true", "should_memzero: false"),
+              fails_on("should_memzero"));
+  EXPECT_THAT(
+      compare_with("should_double_buffer: true", "should_double_buffer: false"),
+      fails_on("should_double_buffer"));
+  EXPECT_THAT(
+      compare_with("device_sync_count: false", "device_sync_count: true"),
+      fails_on("device_sync_count"));
+  EXPECT_THAT(compare_with("KERNEL_ARG_TYPE_RUNTIME_RANK",
+                           "KERNEL_ARG_TYPE_INVOCATION_COUNT"),
+              fails_on("argument_descriptors"));
+  EXPECT_THAT(compare_with("SYMMETRIC_MEMORY_TYPE_LOAD_STORE_ACCESSIBLE",
+                           "SYMMETRIC_MEMORY_TYPE_XLA_RENDEZVOUS"),
+              fails_on("symmetric_memory_type"));
+}
+
 TEST(TestLibTest, CompareGPUExecutables_IgnoresHostSpecificHostExecuteFields) {
   constexpr absl::string_view kGolden = R"pb(
     gpu_executable {
