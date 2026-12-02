@@ -3719,6 +3719,7 @@ cuda_py_strict_test(
         ":nn_impl",
         ":nn_ops_gen",
         ":variables",
+        "//tensorflow/python/eager:backprop",
         "//tensorflow/python/eager:context",
         "//tensorflow/python/eager:def_function",
         "//tensorflow/python/framework:constant_op",

@@ -1764,25 +1764,15 @@ def batch_normalization(x,
     inv = math_ops.rsqrt(variance + variance_epsilon)
     if scale is not None:
       inv *= scale
-    if not ops.executing_eagerly_outside_functions():
-      # Graphs built outside eager/tf.function keep this exact expression,
-      # including its cancellation of `offset`, because graph rewrites and
-      # tests match its ops and names (for example
-      # tools/graph_transforms/fold_batch_norms.cc and
-      # python/grappler/layout_optimizer_test.py).
-      return x * math_ops.cast(inv, x.dtype) + math_ops.cast(
-          offset - mean * inv if offset is not None else -mean * inv, x.dtype
-      )
-    # Center first: `x * inv + (offset - mean * inv)` cancels `offset`
-    # against `mean * inv` once |mean * inv| >> |offset|. Stay in the input
-    # dtype so the batch tensor is not copied into a wider type.
-    x_dtype = dtypes.as_dtype(x.dtype).base_dtype
-    inv = math_ops.cast(inv, x_dtype)
-    centered = x - math_ops.cast(mean, x_dtype)
-    normalized = centered * inv
-    if offset is not None:
-      normalized += math_ops.cast(offset, x_dtype)
-    return normalized
+    # Note: graph rewrites and tests match the exact op order below (for
+    # example tools/graph_transforms/fold_batch_norms.cc,
+    # python/grappler/layout_optimizer_test.py, and internally
+    # contrib/quantize/python/fold_batch_norms.py). Keeping `x` as the direct
+    # `Mul` input also avoids retaining an extra full-size centered activation
+    # tensor (`x - mean`) for the backward pass.
+    return x * math_ops.cast(inv, x.dtype) + math_ops.cast(
+        offset - mean * inv if offset is not None else -mean * inv, x.dtype
+    )
 
 
 @tf_export(v1=["nn.fused_batch_norm"])
