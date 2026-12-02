@@ -27,6 +27,7 @@ limitations under the License.
 #include <cstdlib>
 #include <functional>
 #include <iterator>
+#include <limits>
 #include <numeric>
 #include <optional>
 #include <utility>
@@ -3772,6 +3773,70 @@ struct FullyConnectedSwapOperandsWhenLHSIsConst
   }
 };
 
+// Replaces a non-constant shape operand of `tfl.reshape` with a constant shape
+// tensor when both the input and output tensor types are ranked with exactly
+// one dynamic dimension (e.g., `tensor<?x64x64x32xf32>` ->
+// `tensor<?x64x32x64xf32>` gets shape `dense<[-1, 64, 32, 64]>`).
+//
+// This eliminates redundant dynamic shape computation chains such as
+// `tfl.shape -> tfl.strided_slice -> tfl.pack` (commonly emitted by
+// `tf.keras.layers.Reshape` when the batch dimension is dynamic) while
+// preserving dynamic batching in the exported TFLite model.
+struct ReplaceDynamicReshapeShapeWithConst
+    : public OpRewritePattern<TFL::ReshapeOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(TFL::ReshapeOp reshape_op,
+                                PatternRewriter& rewriter) const override {
+    Value shape = reshape_op.getShape();
+    // Skip constants and block arguments (e.g., explicit runtime shape inputs).
+    if (!shape.getDefiningOp() || matchPattern(shape, m_Constant())) {
+      return failure();
+    }
+
+    // Skip constant inputs (e.g., `tfl.pseudo_const` with a dynamic result
+    // type) so `ReshapeOp::fold()` is not invoked on a dynamic `result_type`.
+    if (matchPattern(reshape_op.getInput(), m_Constant())) {
+      return failure();
+    }
+
+    auto input_type =
+        mlir::dyn_cast<RankedTensorType>(reshape_op.getInput().getType());
+    auto output_type = mlir::dyn_cast<RankedTensorType>(reshape_op.getType());
+    if (!input_type || !output_type || input_type.getNumDynamicDims() != 1 ||
+        output_type.getNumDynamicDims() != 1) {
+      return failure();
+    }
+
+    // All static output dimensions must be > 0 so `-1` inference is
+    // well-defined, and their product must not overflow `int64_t` (checked by
+    // `GetReshapeOutputType()` during verification).
+    int64_t static_output_elems = 1;
+    SmallVector<int32_t, 4> new_shape;
+    new_shape.reserve(output_type.getRank());
+    for (int64_t dim : output_type.getShape()) {
+      if (ShapedType::isDynamic(dim)) {
+        new_shape.push_back(-1);
+      } else {
+        if (dim <= 0 || dim > std::numeric_limits<int32_t>::max() ||
+            dim > std::numeric_limits<int64_t>::max() / static_output_elems) {
+          return failure();
+        }
+        static_output_elems *= dim;
+        new_shape.push_back(static_cast<int32_t>(dim));
+      }
+    }
+
+    auto shape_const =
+        arith::ConstantOp::create(rewriter, reshape_op.getLoc(),
+                                  GetI32ElementsAttr(new_shape, &rewriter));
+    rewriter.modifyOpInPlace(reshape_op, [&]() {
+      reshape_op.getShapeMutable().assign(shape_const);
+    });
+    return success();
+  }
+};
+
 // Adds canonicalization patterns to the list of patterns.
 void AddCanonicalizationPatterns(MLIRContext* context,
                                  RewritePatternSet* patterns) {
@@ -3847,6 +3912,12 @@ void OptimizePass::runOnOperation() {
     phase_2_patterns.add<EliminateQDQPairs>(ctx);
   }
   (void)applyPatternsGreedily(func, std::move(phase_2_patterns));
+}
+
+void SimplifyDynamicReshapePass::runOnOperation() {
+  RewritePatternSet patterns(&getContext());
+  patterns.add<ReplaceDynamicReshapeShapeWithConst>(&getContext());
+  (void)applyPatternsGreedily(getOperation(), std::move(patterns));
 }
 
 }  // namespace mlir::TFL

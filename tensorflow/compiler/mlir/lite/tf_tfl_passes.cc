@@ -629,6 +629,8 @@ void AddPostVariableFreezingTFToTFLConversionPasses(
         AddDynamicRangeQuantizationPasses(pass_config, *pass_manager);
       }
     }
+    pass_manager->addNestedPass<mlir::func::FuncOp>(
+        mlir::TFL::CreateSimplifyDynamicReshapePass());
     pass_manager->addPass(mlir::createCanonicalizerPass());
 
     if (pass_config.reduce_type_precision ||
