@@ -93,6 +93,11 @@ class MklMaxPoolingOp : public MklPoolingForwardOpBase<T> {
 
       constexpr bool int8_forward_inference =
           std::is_same_v<T, qint8> || std::is_same_v<T, quint8>;
+      // Reject non-scalar quantization ranges before allocating output 0.
+      if (int8_forward_inference) {
+        ValidateQuantizedMinMaxInputs(context);
+        if (!context->status().ok()) return;
+      }
       const bool is_output_empty = std::any_of(
           output_dims_mkl_order.begin(), output_dims_mkl_order.end(),
           [](memory::dim d) { return d == 0; });
@@ -100,6 +105,7 @@ class MklMaxPoolingOp : public MklPoolingForwardOpBase<T> {
         const int kOutputIndex = 0;
         this->AllocateEmptyOutputTensor(context, kOutputIndex, &pool_params,
                                         output_dims_mkl_order, &output_tensor);
+        if (!context->status().ok()) return;
 
         // Allocate an empty workspace tensor if not Quantized MaxPooling
         // Because Quantized MaxPooling does not have backward pass
@@ -212,8 +218,7 @@ class MklMaxPoolingOp : public MklPoolingForwardOpBase<T> {
   const int kOutputTensorIndexWorkspace = 1;
   engine cpu_engine_ = engine(engine::kind::cpu, 0);
 
-  // Copy quantized range scalars from inputs 1/2 to outputs 1/2.
-  void AllocateQuantizedMinMaxOutputs(OpKernelContext* context) {
+  void ValidateQuantizedMinMaxInputs(OpKernelContext* context) {
     const Tensor& min_input_t = MklGetInput(context, 1);
     const Tensor& max_input_t = MklGetInput(context, 2);
     OP_REQUIRES(context, TensorShapeUtils::IsScalar(min_input_t.shape()),
@@ -226,6 +231,14 @@ class MklMaxPoolingOp : public MklPoolingForwardOpBase<T> {
                     "max_input shape must be rank 0 but is rank ",
                     max_input_t.dims(), ", received shape: ",
                     max_input_t.shape().DebugString())));
+  }
+
+  // Copy quantized range scalars from inputs 1/2 to outputs 1/2.
+  void AllocateQuantizedMinMaxOutputs(OpKernelContext* context) {
+    ValidateQuantizedMinMaxInputs(context);
+    if (!context->status().ok()) return;
+    const Tensor& min_input_t = MklGetInput(context, 1);
+    const Tensor& max_input_t = MklGetInput(context, 2);
     const float min_input = min_input_t.scalar<float>()();
     const float max_input = max_input_t.scalar<float>()();
 
@@ -236,9 +249,11 @@ class MklMaxPoolingOp : public MklPoolingForwardOpBase<T> {
     output_max_mkl_shape.SetMklTensor(false);
     AllocateOutputSetMklShape(context, 1, &output_min, {}, output_min_mkl_shape,
                               this->native_format_);
+    OP_REQUIRES_OK(context, context->status());
+    output_min->scalar<float>()() = min_input;
     AllocateOutputSetMklShape(context, 2, &output_max, {}, output_max_mkl_shape,
                               this->native_format_);
-    output_min->scalar<float>()() = min_input;
+    OP_REQUIRES_OK(context, context->status());
     output_max->scalar<float>()() = max_input;
   }
 
@@ -301,7 +316,12 @@ class MklMaxPoolingGradOp : public MklPoolingBackwardOpBase<T> {
         Tensor* output = nullptr;
         OP_REQUIRES_OK(context,
                        context->allocate_output(0, orig_input_shape, &output));
-        output->flat<T>().setZero();
+        if (!context->status().ok()) return;
+        // Empty pooled output from a non-empty input must still produce a
+        // zero-filled input gradient of orig_input_shape.
+        if (orig_input_shape.num_elements() > 0) {
+          output->flat<T>().setZero();
+        }
         return;
       }
       bool is_pool2d = (this->ksize_.size() == 4);
