@@ -239,6 +239,19 @@ class SharedBatchScheduler
     // 1) All `output_tasks` should be non-empty tasks.
     // 2) Sizes of `output_tasks` add up to size of `input_task`.
     //
+    // ON FAILURE:
+    // The function should leave `input_task` and `output_tasks` as they are,
+    // as BatchResourceBase::SplitInputTask() does. What happens next depends
+    // on when the queue splits the task:
+    // - When the task is scheduled: Schedule() returns the error, and the
+    //   caller keeps the task.
+    // - When a batch is formed (if `enable_priority_aware_batch_scheduler` is
+    //   true, or when a low priority task is merged into the open batch with
+    //   the kPriorityMerge policy): the queue fails the task, i.e. finishes it
+    //   with the error. If the function took the task nevertheless, the queue
+    //   finishes the subtasks that the function left in `output_tasks`
+    //   instead (entries may be null), which must complete the task.
+    //
     // NOTE:
     // Instantiations of `TaskType` may vary, so it's up to caller to define
     // how (e.g., which members to access) to split input tasks.
@@ -420,6 +433,27 @@ class SharedBatchScheduler
 // Implementation details follow. API users need not read.
 
 namespace internal {
+// Fails a task that `split_input_task_func` failed to split with `status`. If
+// the function left the task in `task`, finishes it with the error. Otherwise
+// the function took the task: finishes the subtasks that it made, in
+// `output_tasks`, for the task to complete with the error.
+template <typename TaskType>
+void FinishTaskOfFailedSplit(
+    const absl::Status& status, const std::unique_ptr<TaskType>& task,
+    const std::vector<std::unique_ptr<TaskType>>& output_tasks) {
+  if constexpr (std::is_base_of_v<BatchTask, TaskType>) {
+    if (task != nullptr) {
+      task->FinishTask(status);
+      return;
+    }
+    for (const std::unique_ptr<TaskType>& output_task : output_tasks) {
+      if (output_task != nullptr) {
+        output_task->FinishTask(status);
+      }
+    }
+  }
+}
+
 // A priority queue of tasks, designed to be used with
 // SharedBatchScheduler when `enable_priority_aware_batch_scheduler` is true.
 // Tasks are stored in a priority queue ordered by criticality, latency
@@ -625,10 +659,13 @@ class PriorityTaskQueue {
                                    max_execution_batch_size_, &output_tasks);
 
         if (!status.ok()) {
-          LOG(ERROR) << "Failed to split task: " << status;
-          highest_priority_entry.task = std::move(highest_priority_task_ptr);
-          AddEntryInternal(std::move(highest_priority_entry));
-          break;
+          LOG_EVERY_N_SEC(ERROR, 60) << "Failed to split task: " << status;
+          // Fail the task. It is not put back in the queue: its split would
+          // be tried again for every batch, ahead of the tasks behind it.
+          FinishTaskOfFailedSplit(status, highest_priority_task_ptr,
+                                  output_tasks);
+          // Fill the batch from the tasks behind it, as for a cancelled task.
+          continue;
         }
 
         // First task fits.
@@ -1715,7 +1752,10 @@ void Queue<TaskType>::PadOpenBatchWithLowPriorityTasks() {
     } else {
       absl::Status status = SplitInputBatchIntoSubtasks(&task, &output_tasks);
       if (!status.ok()) {
-        LOG(ERROR) << "Failed to split low priority task: " << status;
+        LOG_EVERY_N_SEC(ERROR, 60)
+            << "Failed to split low priority task: " << status;
+        // Fail the task rather than drop it, for its request to complete.
+        FinishTaskOfFailedSplit(status, task, output_tasks);
         continue;
       }
     }
@@ -2036,8 +2076,8 @@ Queue<TaskType>::ScheduleBatch() {
       // There is no batch that can be scheduled,
       // mark the condition false and return the nullptr.
       schedulable_batch_ = false;
-      // The queue may have become empty without a batch (for example, its last
-      // tasks were lazily cancelled).
+      // The queue may have become empty without a batch: its last tasks were
+      // cancelled or failed to split.
       NotifyIfEmpty();
       return batch_to_schedule;
     }

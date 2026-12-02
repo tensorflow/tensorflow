@@ -926,6 +926,151 @@ TEST_F(SplitInputTaskTest, EvictedResplitSubtasksDoNotCrash) {
   EXPECT_EQ(context_->mutable_output(0), nullptr);
 }
 
+// When the priority-aware scheduler cannot split a task while forming a batch,
+// the request must fail with the split error instead of crashing the scheduler.
+TEST_F(SplitInputTaskTest, PriorityAwareSplitFailureFailsRequest) {
+  SharedBatchScheduler<BatchResourceBase::BatchTask>::Options batcher_options;
+  batcher_options.num_batch_threads = 1;
+  std::shared_ptr<SharedBatchScheduler<BatchResourceBase::BatchTask>> batcher;
+  TF_ASSERT_OK(SharedBatchScheduler<BatchResourceBase::BatchTask>::Create(
+      batcher_options, &batcher));
+  std::vector<int32_t> allowed_batch_sizes = {4};
+  BatchResourceBase::BatcherT::QueueOptions queue_options =
+      TestBatchResourceBase::GetBatcherQueueOptions(
+          /*num_batch_threads=*/1, /*max_batch_size=*/12,
+          /*batch_timeout_micros=*/50 * 1000,
+          /*max_enqueued_batches=*/3, allowed_batch_sizes,
+          /*enable_large_batch_splitting=*/true,
+          /*disable_padding=*/false, kPadUpPolicy,
+          /*low_priority_max_batch_size=*/0,
+          /*low_priority_batch_timeout_micros=*/0,
+          /*low_priority_max_enqueued_batches=*/0,
+          /*low_priority_allowed_batch_sizes=*/{},
+          /*mixed_priority_batching_policy=*/
+          MixedPriorityBatchingPolicy::kLowPriorityPaddingWithMaxBatchSize,
+          /*enable_priority_aware_batch_scheduler=*/true,
+          /*enable_priority_aware_batch_scheduler_resplit=*/false,
+          /*enable_batching_task_lazy_cancellation=*/false,
+          /*per_criticality_batch_timeout_micros=*/{});
+  tsl::core::RefCountPtr<BatchResourceBase> batch_resource(
+      new TestBatchResourceBase(true, batcher, queue_options,
+                                allowed_batch_sizes));
+
+  // The request has 9 rows, more than the only allowed batch size (4), so it
+  // has to be split when a batch is formed. The split fails because
+  // concat_split_util::Split() does not support quantized types.
+  Tensor input_tensor(DataType::DT_QINT8, TensorShape({9, 4}));
+  std::vector<TensorValue> input_tensor_values = {TensorValue(&input_tensor)};
+  OpKernelContext::Params params;
+  params.device = device_.get();
+  params.op_kernel = batch_kernel_.get();
+  params.inputs = input_tensor_values;
+  OpKernelContext context(&params);
+
+  absl::Notification done;
+  auto create_batch_task_fn =
+      []() -> absl::StatusOr<std::unique_ptr<BatchResourceBase::BatchTask>> {
+    return std::make_unique<BatchResourceBase::BatchTask>();
+  };
+  TF_ASSERT_OK(batch_resource->RegisterInput(
+      /*guid=*/0, &context,
+      /*batcher_queue_name=*/"batcher_queue_name",
+      /*create_batch_task_fn=*/create_batch_task_fn,
+      /*done_callback=*/[&done]() { done.Notify(); },
+      /*forced_warmup_batch_size=*/0));
+
+  ASSERT_TRUE(done.WaitForNotificationWithTimeout(absl::Seconds(10)));
+  EXPECT_EQ(context.status().code(), absl::StatusCode::kInternal);
+  EXPECT_THAT(context.status().message(),
+              ::testing::HasSubstr("Tensor split operation failed"));
+}
+
+TEST_F(SplitInputTaskTest, SplitInputTaskFailureLeavesInputTaskIntact) {
+  auto task = std::make_unique<BatchResourceBase::BatchTask>();
+  // First tensor splits cleanly; second tensor (DT_QINT8) fails Split(),
+  // exercising partial-progress rollback across multiple input tensors.
+  task->inputs.push_back(Tensor(DataType::DT_INT64, TensorShape({6, 4})));
+  task->inputs.push_back(Tensor(DataType::DT_QINT8, TensorShape({6, 4})));
+  task->context = context_.get();
+  task->output = std::make_shared<BatchResourceBase::TensorMatrix>();
+  task->status = std::make_shared<ThreadSafeStatus>();
+  task->guid = 0;
+  task->start_time = 0;
+
+  auto shared_status = task->status;
+  absl::Notification done;
+  task->set_done_callback([&done]() { done.Notify(); });
+
+  std::vector<std::unique_ptr<BatchResourceBase::BatchTask>> output_tasks;
+  absl::Status status =
+      BatchResourceBase::SplitInputTask(&task, /*open_batch_remaining_slot=*/2,
+                                        /*max_batch_size=*/4, &output_tasks);
+  EXPECT_EQ(status.code(), absl::StatusCode::kInternal);
+  EXPECT_THAT(status.message(),
+              ::testing::HasSubstr("Tensor split operation failed"));
+
+  ASSERT_NE(task, nullptr);
+  EXPECT_EQ(task->inputs.size(), 2);
+  EXPECT_TRUE(task->output->empty());
+  EXPECT_TRUE(output_tasks.empty());
+  EXPECT_FALSE(done.HasBeenNotified());
+  TF_EXPECT_OK(shared_status->status());
+}
+
+TEST_F(SplitInputTaskTest, EagerSplitFailureReturnsErrorWithoutLeaking) {
+  SharedBatchScheduler<BatchResourceBase::BatchTask>::Options batcher_options;
+  batcher_options.num_batch_threads = 1;
+  std::shared_ptr<SharedBatchScheduler<BatchResourceBase::BatchTask>> batcher;
+  TF_ASSERT_OK(SharedBatchScheduler<BatchResourceBase::BatchTask>::Create(
+      batcher_options, &batcher));
+  std::vector<int32_t> allowed_batch_sizes = {4};
+  BatchResourceBase::BatcherT::QueueOptions queue_options =
+      TestBatchResourceBase::GetBatcherQueueOptions(
+          /*num_batch_threads=*/1, /*max_batch_size=*/12,
+          /*batch_timeout_micros=*/50 * 1000,
+          /*max_enqueued_batches=*/3, allowed_batch_sizes,
+          /*enable_large_batch_splitting=*/true,
+          /*disable_padding=*/false, kPadUpPolicy,
+          /*low_priority_max_batch_size=*/0,
+          /*low_priority_batch_timeout_micros=*/0,
+          /*low_priority_max_enqueued_batches=*/0,
+          /*low_priority_allowed_batch_sizes=*/{},
+          /*mixed_priority_batching_policy=*/
+          MixedPriorityBatchingPolicy::kLowPriorityPaddingWithMaxBatchSize,
+          /*enable_priority_aware_batch_scheduler=*/false,
+          /*enable_priority_aware_batch_scheduler_resplit=*/false,
+          /*enable_batching_task_lazy_cancellation=*/false,
+          /*per_criticality_batch_timeout_micros=*/{});
+  tsl::core::RefCountPtr<BatchResourceBase> batch_resource(
+      new TestBatchResourceBase(true, batcher, queue_options,
+                                allowed_batch_sizes));
+
+  Tensor input_tensor(DataType::DT_QINT8, TensorShape({9, 4}));
+  std::vector<TensorValue> input_tensor_values = {TensorValue(&input_tensor)};
+  OpKernelContext::Params params;
+  params.device = device_.get();
+  params.op_kernel = batch_kernel_.get();
+  params.inputs = input_tensor_values;
+  OpKernelContext context(&params);
+
+  absl::Notification done;
+  auto create_batch_task_fn =
+      []() -> absl::StatusOr<std::unique_ptr<BatchResourceBase::BatchTask>> {
+    return std::make_unique<BatchResourceBase::BatchTask>();
+  };
+  absl::Status status = batch_resource->RegisterInput(
+      /*guid=*/0, &context,
+      /*batcher_queue_name=*/"batcher_queue_name",
+      /*create_batch_task_fn=*/create_batch_task_fn,
+      /*done_callback=*/[&done]() { done.Notify(); },
+      /*forced_warmup_batch_size=*/0);
+
+  EXPECT_EQ(status.code(), absl::StatusCode::kInternal);
+  EXPECT_THAT(status.message(),
+              ::testing::HasSubstr("Tensor split operation failed"));
+  EXPECT_FALSE(done.HasBeenNotified());
+}
+
 TEST_F(SplitInputTaskTest, EvictedSiblingTaskAllowsResplit) {
   auto task = std::make_unique<BatchResourceBase::BatchTask>();
   task->inputs.push_back(Tensor(DataType::DT_INT64, TensorShape({12, 4})));
