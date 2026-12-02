@@ -21,6 +21,7 @@ limitations under the License.
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/Support/MathExtras.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"  // from @llvm-project
+#include "mlir/Dialect/Quant/IR/QuantTypes.h"  // from @llvm-project
 #include "mlir/IR/BuiltinAttributeInterfaces.h"  // from @llvm-project
 #include "mlir/IR/BuiltinAttributes.h"  // from @llvm-project
 #include "mlir/IR/BuiltinTypeInterfaces.h"  // from @llvm-project
@@ -91,7 +92,7 @@ ElementsAttr SqueezeConstantAttr(ElementsAttr attr,
 
 // Helper to squeeze a Nx2 constant (paddings) given squeezed indices.
 // Returns nullptr if any squeezed dimension has non-zero padding.
-ElementsAttr SqueezePaddingsAttr(ElementsAttr attr,
+ElementsAttr SqueezePaddingsAttr(DenseIntElementsAttr attr,
                                  ArrayRef<int> squeezed_indices) {
   if (!attr || squeezed_indices.empty()) return attr;
   auto type = dyn_cast<RankedTensorType>(attr.getType());
@@ -144,24 +145,45 @@ DenseIntElementsAttr getIterativeConstantValue(Value v) {
   return nullptr;
 }
 
+bool IsPerAxisOrSubChannelQuantized(Type type) {
+  auto shaped = dyn_cast<ShapedType>(type);
+  return shaped &&
+         isa<quant::UniformQuantizedPerAxisType,
+             quant::UniformQuantizedSubChannelType>(shaped.getElementType());
+}
+
+bool HasPerAxisOrSubChannelQuantizedType(mlir::Operation* op) {
+  return llvm::any_of(op->getOperandTypes(), IsPerAxisOrSubChannelQuantized) ||
+         llvm::any_of(op->getResultTypes(), IsPerAxisOrSubChannelQuantized);
+}
+
 // The rewrites below read every dimension of the tensors they touch and write
 // shapes back as reshape constants, so they are only meaningful for a function
 // whose tensors are all ranked with static shapes. The pass also assumes the
 // model runs with the batch size it was exported with, which a dynamic
-// dimension contradicts. Such functions are left alone as a whole.
+// dimension contradicts, and does not remap quantized dimensions on rank > 4
+// per-axis or sub-channel quantized tensors (rank <= 4 ones, such as 4-D
+// Conv2D weights, are permitted here and guarded in the individual rewrites).
+// Functions failing either check are left alone as a whole.
 bool HasOnlyStaticShapes(func::FuncOp func) {
   // Unranked tensors fail `hasStaticShape()` too; non-shaped types (`none`,
   // `!tfl.control`) are no concern of the rewrites.
-  auto is_static = [](Type type) {
+  auto is_supported = [](Type type) {
     auto shaped = dyn_cast<ShapedType>(type);
-    return !shaped || shaped.hasStaticShape();
+    if (!shaped) return true;
+    if (!shaped.hasStaticShape()) return false;
+    // Squeezing an axis of a per-axis (or sub-channel) quantized tensor would
+    // leave its quantized dimension pointing at the wrong axis. Such tensors
+    // are rare above rank 4; leave the function alone when there is one the
+    // pass could touch.
+    return shaped.getRank() <= 4 || !IsPerAxisOrSubChannelQuantized(shaped);
   };
   // The pattern driver visits nested regions (e.g. a `tfl.while` body) as
   // well, so look at every op's operands and not only at its results: that
   // also covers block arguments, of the function and of nested regions.
   return !func.walk([&](mlir::Operation* op) {
-                if (llvm::all_of(op->getOperandTypes(), is_static) &&
-                    llvm::all_of(op->getResultTypes(), is_static)) {
+                if (llvm::all_of(op->getOperandTypes(), is_supported) &&
+                    llvm::all_of(op->getResultTypes(), is_supported)) {
                   return mlir::WalkResult::advance();
                 }
                 return mlir::WalkResult::interrupt();
@@ -221,7 +243,10 @@ struct SinkReshapeThroughUnaryElementwise : public OpRewritePattern<OpType> {
                                 PatternRewriter& rewriter) const override {
     auto reshape_op =
         unary_op->getOperand(0).template getDefiningOp<ReshapeOp>();
-    if (!reshape_op) return failure();
+    if (!reshape_op || HasPerAxisOrSubChannelQuantizedType(reshape_op) ||
+        HasPerAxisOrSubChannelQuantizedType(unary_op)) {
+      return failure();
+    }
     auto input_ty = cast<RankedTensorType>(reshape_op.getInput().getType());
     auto output_ty = cast<RankedTensorType>(reshape_op.getType());
     // Only sink if it's a rank-expanding reshape (adds unit dimensions).
@@ -254,7 +279,9 @@ struct LiftReshapeThroughUnaryElementwise : public OpRewritePattern<ReshapeOp> {
                                 PatternRewriter& rewriter) const override {
     auto unary_op = reshape_op.getInput().getDefiningOp<OpType>();
     if (!unary_op || unary_op->getNumResults() != 1 ||
-        unary_op->getNumOperands() != 1) {
+        unary_op->getNumOperands() != 1 ||
+        HasPerAxisOrSubChannelQuantizedType(unary_op) ||
+        HasPerAxisOrSubChannelQuantizedType(reshape_op)) {
       return failure();
     }
     auto input_ty = cast<RankedTensorType>(reshape_op.getInput().getType());
@@ -294,12 +321,22 @@ struct LiftReshapeThroughConcatenation : public OpRewritePattern<ReshapeOp> {
                                 PatternRewriter& rewriter) const override {
     auto concat_op = dyn_cast_or_null<ConcatenationOp>(
         reshape_op.getInput().getDefiningOp());
-    if (!concat_op) return failure();
+    if (!concat_op || HasPerAxisOrSubChannelQuantizedType(concat_op) ||
+        HasPerAxisOrSubChannelQuantizedType(reshape_op)) {
+      return failure();
+    }
     auto input_ty = cast<RankedTensorType>(reshape_op.getInput().getType());
     auto output_ty = cast<RankedTensorType>(reshape_op.getType());
 
+    // Lifting exists to lower the concatenation's rank. Never lift a reshape
+    // that would raise the concatenation above rank 4; otherwise this pattern
+    // undoes ReduceConcatenationRank and the two ping-pong forever.
+    if (output_ty.getRank() > 4 && output_ty.getRank() > input_ty.getRank())
+      return failure();
+
     int axis = concat_op.getAxis();
     if (axis < 0) axis += input_ty.getRank();
+    if (axis < 0 || axis >= input_ty.getRank()) return failure();
 
     // Calculate concatenation factor. Assuming all operands have same shape for
     // now.
@@ -390,6 +427,7 @@ struct ReduceBatchMatMulRank : public OpRewritePattern<BatchMatMulOp> {
 
   LogicalResult matchAndRewrite(BatchMatMulOp bmm_op,
                                 PatternRewriter& rewriter) const override {
+    if (HasPerAxisOrSubChannelQuantizedType(bmm_op)) return failure();
     auto lhs_ty = cast<RankedTensorType>(bmm_op.getX().getType());
     auto rhs_ty = cast<RankedTensorType>(bmm_op.getY().getType());
     auto out_ty = cast<RankedTensorType>(bmm_op.getType());
@@ -489,7 +527,9 @@ struct ReduceFullyConnectedRank : public OpRewritePattern<FullyConnectedOp> {
     auto filter_ty = dyn_cast<RankedTensorType>(fc_op.getFilter().getType());
     auto out_ty = dyn_cast<RankedTensorType>(fc_op.getResult(0).getType());
     if (!input_ty || !filter_ty || !out_ty || !input_ty.hasStaticShape() ||
-        !filter_ty.hasStaticShape() || !out_ty.hasStaticShape()) {
+        !filter_ty.hasStaticShape() || !out_ty.hasStaticShape() ||
+        IsPerAxisOrSubChannelQuantized(input_ty) ||
+        IsPerAxisOrSubChannelQuantized(out_ty)) {
       return failure();
     }
     if (input_ty.getRank() <= kMaxGpuRank || filter_ty.getRank() != 2) {
@@ -556,16 +596,20 @@ struct ReduceUnaryRank : public OpRewritePattern<OpType> {
 
   LogicalResult matchAndRewrite(OpType op,
                                 PatternRewriter& rewriter) const override {
+    if (HasPerAxisOrSubChannelQuantizedType(op)) return failure();
     auto input_ty = cast<RankedTensorType>(op->getOperand(0).getType());
     auto out_ty = cast<RankedTensorType>(op.getType());
 
     int rank = out_ty.getRank();
     if (rank < 5) return failure();
 
-    // Identify unit dimensions we can squeeze.
+    // Identify unit dimensions we can squeeze. Softmax normalizes over the
+    // trailing axis, so that axis must stay where it is even when it is 1.
+    constexpr bool kKeepTrailingAxis = std::is_same_v<OpType, SoftmaxOp>;
     int target_rank = 4;
     SmallVector<int, 4> squeezed_indices;
     for (int i = 0; i < rank; ++i) {
+      if (kKeepTrailingAxis && i == rank - 1) break;
       if (out_ty.getDimSize(i) == 1 && input_ty.getDimSize(i) == 1) {
         squeezed_indices.push_back(i);
         if (rank - squeezed_indices.size() <= target_rank) break;
@@ -613,6 +657,7 @@ struct ReduceBinaryRank : public OpRewritePattern<OpType> {
 
   LogicalResult matchAndRewrite(OpType op,
                                 PatternRewriter& rewriter) const override {
+    if (HasPerAxisOrSubChannelQuantizedType(op)) return failure();
     auto lhs_ty = cast<RankedTensorType>(op.getLhs().getType());
     auto rhs_ty = cast<RankedTensorType>(op.getRhs().getType());
     auto out_ty = cast<RankedTensorType>(op.getType());
@@ -706,6 +751,7 @@ struct ReduceSelectV2Rank : public OpRewritePattern<SelectV2Op> {
 
   LogicalResult matchAndRewrite(SelectV2Op op,
                                 PatternRewriter& rewriter) const override {
+    if (HasPerAxisOrSubChannelQuantizedType(op)) return failure();
     auto mask_ty = dyn_cast<RankedTensorType>(op.getCondition().getType());
     auto on_true_ty = dyn_cast<RankedTensorType>(op.getX().getType());
     auto on_false_ty = dyn_cast<RankedTensorType>(op.getY().getType());
@@ -786,13 +832,16 @@ struct ReducePadRank : public OpRewritePattern<PadOpTy> {
 
   LogicalResult matchAndRewrite(PadOpTy pad_op,
                                 PatternRewriter& rewriter) const override {
+    if (HasPerAxisOrSubChannelQuantizedType(pad_op)) return failure();
     auto input_ty = cast<RankedTensorType>(pad_op.getInput().getType());
     auto out_ty = cast<RankedTensorType>(pad_op.getType());
 
     int rank = out_ty.getRank();
     if (rank <= 4) return failure();
 
-    ElementsAttr paddings_attr;
+    // Dense integer paddings only: the values are read element by element,
+    // which a resource-backed attribute does not support.
+    DenseIntElementsAttr paddings_attr;
     if (!matchPattern(pad_op.getPadding(), m_Constant(&paddings_attr)))
       return failure();
 
@@ -864,6 +913,7 @@ struct ReduceReductionRank : public OpRewritePattern<OpType> {
 
   LogicalResult matchAndRewrite(OpType op,
                                 PatternRewriter& rewriter) const override {
+    if (HasPerAxisOrSubChannelQuantizedType(op)) return failure();
     auto input_ty = dyn_cast<RankedTensorType>(op.getInput().getType());
     auto out_ty = dyn_cast<RankedTensorType>(op.getType());
     if (!input_ty || !out_ty || !input_ty.hasStaticShape() ||
@@ -929,6 +979,29 @@ struct ReduceReductionRank : public OpRewritePattern<OpType> {
       new_axes_vec.push_back(new_a);
     }
 
+    // With keep_dims, reducing only unit axes is the identity: once they are
+    // all squeezed away there is nothing left to reduce over, and an empty
+    // axes tensor is rejected by some kernels. Reshape instead. A reshape
+    // cannot requantize, so leave the op alone when the reduction changes the
+    // element type (e.g. quantized mean/sum with different input and output
+    // scales).
+    if (new_axes_vec.empty()) {
+      if (input_ty.getElementType() != out_ty.getElementType()) {
+        return failure();
+      }
+      SmallVector<int32_t, 4> out_shape_v32;
+      for (auto d : out_ty.getShape())
+        out_shape_v32.push_back(static_cast<int32_t>(d));
+      auto out_shape_const_ty = RankedTensorType::get(
+          {static_cast<int64_t>(out_shape_v32.size())}, rewriter.getI32Type());
+      auto out_shape_const = rewriter.create<ConstOp>(
+          op.getLoc(), out_shape_const_ty,
+          DenseIntElementsAttr::get(out_shape_const_ty, out_shape_v32));
+      rewriter.replaceOpWithNewOp<ReshapeOp>(op, out_ty, op.getInput(),
+                                             out_shape_const);
+      return success();
+    }
+
     Value new_input =
         SqueezeTensor(op.getInput(), squeezed_indices, rewriter, op.getLoc());
 
@@ -976,6 +1049,7 @@ struct ReduceCumsumRank : public OpRewritePattern<CumsumOp> {
 
   LogicalResult matchAndRewrite(CumsumOp op,
                                 PatternRewriter& rewriter) const override {
+    if (HasPerAxisOrSubChannelQuantizedType(op)) return failure();
     auto input_ty = cast<RankedTensorType>(op.getInput().getType());
     auto out_ty = cast<RankedTensorType>(op.getType());
 
@@ -1049,6 +1123,7 @@ struct ReduceSliceRank : public OpRewritePattern<SliceOp> {
 
   LogicalResult matchAndRewrite(SliceOp op,
                                 PatternRewriter& rewriter) const override {
+    if (HasPerAxisOrSubChannelQuantizedType(op)) return failure();
     auto input_ty = cast<RankedTensorType>(op.getInput().getType());
     auto out_ty = cast<RankedTensorType>(op.getType());
 
@@ -1125,14 +1200,20 @@ struct ReduceConcatenationRank : public OpRewritePattern<ConcatenationOp> {
 
   LogicalResult matchAndRewrite(ConcatenationOp op,
                                 PatternRewriter& rewriter) const override {
+    if (HasPerAxisOrSubChannelQuantizedType(op)) return failure();
     auto out_ty = cast<RankedTensorType>(op.getType());
     int rank = out_ty.getRank();
     if (rank <= 4) return failure();
 
+    int base_axis = op.getAxis();
+    if (base_axis < 0) base_axis += rank;
+    if (base_axis < 0 || base_axis >= rank) return failure();
+
     int target_rank = 4;
     SmallVector<int, 4> squeezed_indices;
     for (int i = 0; i < rank; ++i) {
-      if (out_ty.getDimSize(i) != 1) continue;
+      // The concatenation axis stays, even when a single operand makes it 1.
+      if (i == base_axis || out_ty.getDimSize(i) != 1) continue;
 
       bool can_squeeze = true;
       for (auto val : op.getValues()) {
@@ -1150,8 +1231,6 @@ struct ReduceConcatenationRank : public OpRewritePattern<ConcatenationOp> {
 
     if (squeezed_indices.empty()) return failure();
 
-    int base_axis = op.getAxis();
-    if (base_axis < 0) base_axis += rank;
     int new_axis = base_axis;
     for (int s : squeezed_indices) {
       if (s < base_axis) new_axis--;
@@ -1197,6 +1276,7 @@ struct ReduceBroadcastToRank : public OpRewritePattern<BroadcastToOp> {
 
   LogicalResult matchAndRewrite(BroadcastToOp op,
                                 PatternRewriter& rewriter) const override {
+    if (HasPerAxisOrSubChannelQuantizedType(op)) return failure();
     auto input_ty = cast<RankedTensorType>(op.getInput().getType());
     auto out_ty = cast<RankedTensorType>(op.getType());
 
@@ -1207,6 +1287,7 @@ struct ReduceBroadcastToRank : public OpRewritePattern<BroadcastToOp> {
     DenseIntElementsAttr target_shape_attr;
     if (!matchPattern(op.getShape(), m_Constant(&target_shape_attr)))
       return failure();
+    if (target_shape_attr.getNumElements() != rank) return failure();
 
     // Identify unit dimensions we can squeeze.
     int target_rank = 4;
@@ -1308,7 +1389,10 @@ struct FuseConsecutiveReshapes : public OpRewritePattern<ReshapeOp> {
   LogicalResult matchAndRewrite(ReshapeOp reshape_op,
                                 PatternRewriter& rewriter) const override {
     auto src_reshape = reshape_op.getInput().getDefiningOp<ReshapeOp>();
-    if (!src_reshape) return failure();
+    if (!src_reshape || HasPerAxisOrSubChannelQuantizedType(src_reshape) ||
+        HasPerAxisOrSubChannelQuantizedType(reshape_op)) {
+      return failure();
+    }
 
     rewriter.replaceOpWithNewOp<ReshapeOp>(reshape_op, reshape_op.getType(),
                                            src_reshape.getInput(),
@@ -1325,6 +1409,7 @@ struct ReduceTransposeRank : public OpRewritePattern<TransposeOp> {
 
   LogicalResult matchAndRewrite(TransposeOp transpose_op,
                                 PatternRewriter& rewriter) const override {
+    if (HasPerAxisOrSubChannelQuantizedType(transpose_op)) return failure();
     auto input_ty = cast<RankedTensorType>(transpose_op.getInput().getType());
     if (input_ty.getRank() < 5) return failure();
 
@@ -1338,9 +1423,14 @@ struct ReduceTransposeRank : public OpRewritePattern<TransposeOp> {
     if (!matchPattern(transpose_op.getPerm(), m_Constant(&perm_attr)))
       return failure();
 
+    if (perm_attr.getNumElements() != input_ty.getRank()) return failure();
     SmallVector<int64_t, 4> perm;
-    for (auto val : perm_attr.template getValues<int32_t>())
-      perm.push_back(val);
+    for (auto val : perm_attr.template getValues<int32_t>()) {
+      int64_t p = val;
+      if (p < 0) p += input_ty.getRank();
+      if (p < 0 || p >= input_ty.getRank()) return failure();
+      perm.push_back(p);
+    }
 
     SmallVector<int, 4> input_idx_remap(input_ty.getRank(), -1);
     SmallVector<int64_t, 4> squeezed_shape;

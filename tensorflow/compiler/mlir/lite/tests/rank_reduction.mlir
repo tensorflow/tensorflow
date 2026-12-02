@@ -480,4 +480,160 @@ module {
     }) : (tensor<1x1x2x3x4xf32>) -> tensor<1x1x2x3x4xf32>
     func.return %0 : tensor<1x1x2x3x4xf32>
   }
+
+  // Softmax normalizes over the trailing axis: a trailing unit axis is not
+  // squeezed (the result would be normalized over a different axis).
+  // CHECK-LABEL: func.func @softmax_keeps_trailing_unit_axis
+  func.func @softmax_keeps_trailing_unit_axis(%arg0: tensor<1x2x3x4x5x1xf32>) -> tensor<1x2x3x4x5x1xf32> {
+    // CHECK: %[[R_IN:.*]] = "tfl.reshape"(%arg0, {{.*}}) : (tensor<1x2x3x4x5x1xf32>, tensor<5xi32>) -> tensor<2x3x4x5x1xf32>
+    // CHECK: %[[SM:.*]] = "tfl.softmax"(%[[R_IN]]) <{beta = 1.000000e+00 : f32}> : (tensor<2x3x4x5x1xf32>) -> tensor<2x3x4x5x1xf32>
+    // CHECK: %[[OUT:.*]] = "tfl.reshape"(%[[SM]], {{.*}}) : (tensor<2x3x4x5x1xf32>, tensor<6xi32>) -> tensor<1x2x3x4x5x1xf32>
+    // CHECK: return %[[OUT]]
+    %0 = "tfl.softmax"(%arg0) <{beta = 1.0 : f32}> : (tensor<1x2x3x4x5x1xf32>) -> tensor<1x2x3x4x5x1xf32>
+    func.return %0 : tensor<1x2x3x4x5x1xf32>
+  }
+
+  // CHECK-LABEL: func.func @softmax_only_trailing_unit_axis_no_rewrite
+  func.func @softmax_only_trailing_unit_axis_no_rewrite(%arg0: tensor<2x3x4x5x1xf32>) -> tensor<2x3x4x5x1xf32> {
+    // CHECK: %[[SM:.*]] = "tfl.softmax"(%arg0) <{beta = 1.000000e+00 : f32}> : (tensor<2x3x4x5x1xf32>) -> tensor<2x3x4x5x1xf32>
+    // CHECK-NEXT: return %[[SM]]
+    %0 = "tfl.softmax"(%arg0) <{beta = 1.0 : f32}> : (tensor<2x3x4x5x1xf32>) -> tensor<2x3x4x5x1xf32>
+    func.return %0 : tensor<2x3x4x5x1xf32>
+  }
+
+  // A negative permutation entry is normalized rather than used as an index.
+  // CHECK-LABEL: func.func @transpose_negative_perm
+  func.func @transpose_negative_perm(%arg0: tensor<1x2x3x4x5xf32>) -> tensor<1x5x2x3x4xf32> {
+    // CHECK: %[[R_IN:.*]] = "tfl.reshape"(%arg0, {{.*}}) : (tensor<1x2x3x4x5xf32>, tensor<4xi32>) -> tensor<2x3x4x5xf32>
+    // CHECK: %[[T:.*]] = "tfl.transpose"(%[[R_IN]], {{.*}}) : (tensor<2x3x4x5xf32>, tensor<4xi32>) -> tensor<5x2x3x4xf32>
+    // CHECK: %[[OUT:.*]] = "tfl.reshape"(%[[T]], {{.*}}) : (tensor<5x2x3x4xf32>, tensor<5xi32>) -> tensor<1x5x2x3x4xf32>
+    // CHECK: return %[[OUT]]
+    %perm = arith.constant dense<[0, -1, 1, 2, 3]> : tensor<5xi32>
+    %0 = "tfl.transpose"(%arg0, %perm) : (tensor<1x2x3x4x5xf32>, tensor<5xi32>) -> tensor<1x5x2x3x4xf32>
+    func.return %0 : tensor<1x5x2x3x4xf32>
+  }
+
+  // The concatenation axis is never squeezed, even when a single operand
+  // leaves it at size 1.
+  // CHECK-LABEL: func.func @concat_single_operand_unit_axis
+  func.func @concat_single_operand_unit_axis(%arg0: tensor<1x2x3x4x1xf32>) -> tensor<1x2x3x4x1xf32> {
+    // CHECK: %[[R_IN:.*]] = "tfl.reshape"(%arg0, {{.*}}) : (tensor<1x2x3x4x1xf32>, tensor<4xi32>) -> tensor<2x3x4x1xf32>
+    // CHECK: %[[C:.*]] = "tfl.concatenation"(%[[R_IN]]) <{axis = 3 : i32, fused_activation_function = "NONE"}> : (tensor<2x3x4x1xf32>) -> tensor<2x3x4x1xf32>
+    // CHECK: %[[OUT:.*]] = "tfl.reshape"(%[[C]], {{.*}}) : (tensor<2x3x4x1xf32>, tensor<5xi32>) -> tensor<1x2x3x4x1xf32>
+    // CHECK: return %[[OUT]]
+    %0 = "tfl.concatenation"(%arg0) {axis = 4 : i32, fused_activation_function = "NONE"} : (tensor<1x2x3x4x1xf32>) -> tensor<1x2x3x4x1xf32>
+    func.return %0 : tensor<1x2x3x4x1xf32>
+  }
+
+  // A rank-5 concatenation that is returned directly (no consumer reshape to
+  // fuse with) must converge: the trailing reshape it leaves behind is not
+  // lifted back through the concatenation.
+  // CHECK-LABEL: func.func @concat_without_consumer_reshape_converges
+  func.func @concat_without_consumer_reshape_converges(%arg0: tensor<1x2x3x4x1xf32>, %arg1: tensor<1x2x3x4x1xf32>) -> tensor<1x2x3x4x2xf32> {
+    // CHECK: %[[C:.*]] = "tfl.concatenation"(%{{.*}}, %{{.*}}) <{axis = 3 : i32, fused_activation_function = "NONE"}> : (tensor<2x3x4x1xf32>, tensor<2x3x4x1xf32>) -> tensor<2x3x4x2xf32>
+    // CHECK: %[[OUT:.*]] = "tfl.reshape"(%[[C]], {{.*}}) : (tensor<2x3x4x2xf32>, tensor<5xi32>) -> tensor<1x2x3x4x2xf32>
+    // CHECK: return %[[OUT]]
+    %0 = "tfl.concatenation"(%arg0, %arg1) {axis = 4 : i32, fused_activation_function = "NONE"} : (tensor<1x2x3x4x1xf32>, tensor<1x2x3x4x1xf32>) -> tensor<1x2x3x4x2xf32>
+    func.return %0 : tensor<1x2x3x4x2xf32>
+  }
+
+  // A broadcast_to whose shape constant does not match the output rank is
+  // left alone instead of being read out of bounds.
+  // CHECK-LABEL: func.func @broadcast_to_short_shape_no_rewrite
+  func.func @broadcast_to_short_shape_no_rewrite(%arg0: tensor<1x1x3x1x5xf32>) -> tensor<1x2x3x4x5xf32> {
+    // CHECK: %[[B:.*]] = "tfl.broadcast_to"(%arg0, %{{.*}}) : (tensor<1x1x3x1x5xf32>, tensor<3xi32>) -> tensor<1x2x3x4x5xf32>
+    // CHECK-NEXT: return %[[B]]
+    %shape = arith.constant dense<[2, 3, 4]> : tensor<3xi32>
+    %0 = "tfl.broadcast_to"(%arg0, %shape) : (tensor<1x1x3x1x5xf32>, tensor<3xi32>) -> tensor<1x2x3x4x5xf32>
+    func.return %0 : tensor<1x2x3x4x5xf32>
+  }
+
+  // With keep_dims, a reduction over unit axes only is the identity: once
+  // they are squeezed, no reduction axis is left, and the op becomes a
+  // reshape (folded away here) rather than a reduction with an empty axes
+  // tensor.
+  // CHECK-LABEL: func.func @mean_over_unit_axes_only_becomes_reshape
+  func.func @mean_over_unit_axes_only_becomes_reshape(%arg0: tensor<1x2x3x4x5xf32>) -> tensor<1x2x3x4x5xf32> {
+    // CHECK-NOT: tfl.mean
+    // CHECK: return %arg0
+    %axes = arith.constant dense<[0]> : tensor<1xi32>
+    %0 = "tfl.mean"(%arg0, %axes) {keep_dims = true} : (tensor<1x2x3x4x5xf32>, tensor<1xi32>) -> tensor<1x2x3x4x5xf32>
+    func.return %0 : tensor<1x2x3x4x5xf32>
+  }
+
+  // A reshape cannot requantize: a quantized mean over unit axes whose output
+  // scale differs from its input scale is left as is.
+  // CHECK-LABEL: func.func @quantized_mean_over_unit_axes_requantizes_no_rewrite
+  func.func @quantized_mean_over_unit_axes_requantizes_no_rewrite(%arg0: tensor<1x2x3x4x5x!quant.uniform<i8:f32, 0.5>>) -> tensor<1x2x3x4x5x!quant.uniform<i8:f32, 0.25>> {
+    // CHECK: %[[M:.*]] = "tfl.mean"(%arg0, %{{.*}}) <{keep_dims = true}> : (tensor<1x2x3x4x5x!quant.uniform<i8:f32, 5.000000e-01>>, tensor<1xi32>) -> tensor<1x2x3x4x5x!quant.uniform<i8:f32, 2.500000e-01>>
+    // CHECK-NOT: tfl.reshape
+    // CHECK: return %[[M]]
+    %axes = arith.constant dense<[0]> : tensor<1xi32>
+    %0 = "tfl.mean"(%arg0, %axes) {keep_dims = true} : (tensor<1x2x3x4x5x!quant.uniform<i8:f32, 0.5>>, tensor<1xi32>) -> tensor<1x2x3x4x5x!quant.uniform<i8:f32, 0.25>>
+    func.return %0 : tensor<1x2x3x4x5x!quant.uniform<i8:f32, 0.25>>
+  }
+
+  // Padding constants are read element by element; a resource-backed one is
+  // not touched.
+  // CHECK-LABEL: func.func @pad_resource_paddings_no_rewrite
+  func.func @pad_resource_paddings_no_rewrite(%arg0: tensor<1x8x2x12x13xf32>) -> tensor<1x8x2x12x25xf32> {
+    // CHECK: %[[P:.*]] = "tfl.pad"(%arg0, %{{.*}}) : (tensor<1x8x2x12x13xf32>, tensor<5x2xi32>) -> tensor<1x8x2x12x25xf32>
+    // CHECK-NEXT: return %[[P]]
+    %paddings = "tfl.pseudo_const"() <{value = dense_resource<paddings> : tensor<5x2xi32>}> : () -> tensor<5x2xi32>
+    %0 = "tfl.pad"(%arg0, %paddings) : (tensor<1x8x2x12x13xf32>, tensor<5x2xi32>) -> tensor<1x8x2x12x25xf32>
+    func.return %0 : tensor<1x8x2x12x25xf32>
+  }
+
+  // A per-axis quantized tensor above rank 4 keeps the whole function out of
+  // the pass: squeezing would move its quantized dimension.
+  // CHECK-LABEL: func.func @per_axis_quantized_function_no_rewrite
+  func.func @per_axis_quantized_function_no_rewrite(%arg0: tensor<1x2x3x4x5x!quant.uniform<i8:f32:1, {1.0, 2.0}>>) -> tensor<1x2x3x4x5x!quant.uniform<i8:f32:1, {1.0, 2.0}>> {
+    // CHECK: %[[A:.*]] = "tfl.abs"(%arg0)
+    // CHECK-NEXT: return %[[A]]
+    %0 = "tfl.abs"(%arg0) : (tensor<1x2x3x4x5x!quant.uniform<i8:f32:1, {1.0, 2.0}>>) -> tensor<1x2x3x4x5x!quant.uniform<i8:f32:1, {1.0, 2.0}>>
+    func.return %0 : tensor<1x2x3x4x5x!quant.uniform<i8:f32:1, {1.0, 2.0}>>
+  }
+
+  // Rank-4 per-axis quantized tensors (such as 4-D Conv2D weights or batched
+  // matmul RHS) do not disable the pass on other ops in the function, while
+  // patterns that touch rank <= 4 ops leave per-axis quantized ops alone.
+  // CHECK-LABEL: func.func @per_axis_quantized_rank4_bmm_guarded_but_func_rewritten
+  func.func @per_axis_quantized_rank4_bmm_guarded_but_func_rewritten(
+      %x: tensor<1x2x3x4x!quant.uniform<i8:f32, 0.5>>,
+      %y: tensor<1x2x4x2x!quant.uniform<i8:f32:3, {1.0, 2.0}>>,
+      %z: tensor<1x1x2x3x4xf32>)
+      -> (tensor<1x2x3x2x!quant.uniform<i8:f32, 0.5>>, tensor<1x1x2x3x4xf32>) {
+    // CHECK: %[[BMM:.*]] = "tfl.batch_matmul"(%arg0, %arg1) <{adj_x = false, adj_y = false, asymmetric_quantize_inputs = false}> : (tensor<1x2x3x4x!quant.uniform<i8:f32, 5.000000e-01>>, tensor<1x2x4x2x!quant.uniform<i8:f32:3, {1.000000e+00,2.000000e+00}>>) -> tensor<1x2x3x2x!quant.uniform<i8:f32, 5.000000e-01>>
+    // CHECK: %[[R_IN:.*]] = "tfl.reshape"(%arg2, {{.*}}) : (tensor<1x1x2x3x4xf32>, tensor<4xi32>) -> tensor<1x2x3x4xf32>
+    // CHECK: %[[ABS:.*]] = "tfl.abs"(%[[R_IN]]) : (tensor<1x2x3x4xf32>) -> tensor<1x2x3x4xf32>
+    // CHECK: %[[R_OUT:.*]] = "tfl.reshape"(%[[ABS]], {{.*}}) : (tensor<1x2x3x4xf32>, tensor<5xi32>) -> tensor<1x1x2x3x4xf32>
+    // CHECK: return %[[BMM]], %[[R_OUT]]
+    %0 = "tfl.batch_matmul"(%x, %y) {adj_x = false, adj_y = false, asymmetric_quantize_inputs = false} : (tensor<1x2x3x4x!quant.uniform<i8:f32, 0.5>>, tensor<1x2x4x2x!quant.uniform<i8:f32:3, {1.0, 2.0}>>) -> tensor<1x2x3x2x!quant.uniform<i8:f32, 0.5>>
+    %1 = "tfl.abs"(%z) : (tensor<1x1x2x3x4xf32>) -> tensor<1x1x2x3x4xf32>
+    func.return %0, %1 : tensor<1x2x3x2x!quant.uniform<i8:f32, 0.5>>, tensor<1x1x2x3x4xf32>
+  }
+
+  // Lifting a rank-collapsing reshape through a rank-4 per-axis concatenation
+  // is skipped so the quantized dimension is not invalidated.
+  // CHECK-LABEL: func.func @per_axis_quantized_rank4_concat_reshape_no_rewrite
+  func.func @per_axis_quantized_rank4_concat_reshape_no_rewrite(
+      %a: tensor<1x1x2x2x!quant.uniform<i8:f32:3, {1.0, 2.0}>>,
+      %b: tensor<1x1x2x2x!quant.uniform<i8:f32:3, {1.0, 2.0}>>)
+      -> tensor<1x4x2x!quant.uniform<i8:f32:2, {1.0, 2.0}>> {
+    // CHECK: %[[CONCAT:.*]] = "tfl.concatenation"(%arg0, %arg1) <{axis = 2 : i32, fused_activation_function = "NONE"}>
+    // CHECK-NEXT: %[[RESHAPE:.*]] = "tfl.reshape"(%[[CONCAT]], %{{.*}}) : (tensor<1x1x4x2x!quant.uniform<i8:f32:3, {1.000000e+00,2.000000e+00}>>, tensor<3xi32>) -> tensor<1x4x2x!quant.uniform<i8:f32:2, {1.000000e+00,2.000000e+00}>>
+    // CHECK-NEXT: return %[[RESHAPE]]
+    %shape = "tfl.pseudo_const"() {value = dense<[1, 4, 2]> : tensor<3xi32>} : () -> tensor<3xi32>
+    %0 = "tfl.concatenation"(%a, %b) {axis = 2 : i32, fused_activation_function = "NONE"} : (tensor<1x1x2x2x!quant.uniform<i8:f32:3, {1.0, 2.0}>>, tensor<1x1x2x2x!quant.uniform<i8:f32:3, {1.0, 2.0}>>) -> tensor<1x1x4x2x!quant.uniform<i8:f32:3, {1.0, 2.0}>>
+    %1 = "tfl.reshape"(%0, %shape) : (tensor<1x1x4x2x!quant.uniform<i8:f32:3, {1.0, 2.0}>>, tensor<3xi32>) -> tensor<1x4x2x!quant.uniform<i8:f32:2, {1.0, 2.0}>>
+    func.return %1 : tensor<1x4x2x!quant.uniform<i8:f32:2, {1.0, 2.0}>>
+  }
 }
+
+{-#
+  dialect_resources: {
+    builtin: {
+      paddings: "0x08000000000000000000000000000000000000000000000000000000000000000C000000"
+    }
+  }
+#-}
