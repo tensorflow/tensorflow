@@ -84,7 +84,7 @@ class ContextMap {
   GpuContext GetAnyContext(void* ptr) {
     absl::ReaderMutexLock lock(mutex_);
     int device_ordinal = find_device_ordinal_(ptr);
-    CHECK_EQ(ordinal_to_type_map_.count(device_ordinal), 1);
+    CHECK(ordinal_to_type_map_.contains(device_ordinal));
     CHECK(!ordinal_to_type_map_.at(device_ordinal).empty())
         << "Need at least one context.";
     return ordinal_to_type_map_.at(device_ordinal)[0];

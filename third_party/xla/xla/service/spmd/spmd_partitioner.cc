@@ -8716,7 +8716,7 @@ absl::StatusOr<bool> SpmdPartitioner::PreprocessCallSites(
 
 void SpmdPartitioningVisitor::SetPartitionedHlo(
     const HloInstruction* hlo, PartitionedHlo&& partitioned_hlo) {
-  CHECK_EQ(partitioned_instructions_.count(hlo), 0);
+  CHECK(!partitioned_instructions_.contains(hlo));
   const HloSharding& sharding = partitioned_hlo.sharding();
   if (sharding.IsManual()) {
     // Skip manual sharding because our toolings currently don't support it.

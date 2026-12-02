@@ -3027,7 +3027,7 @@ Future<ThunkSequence> ThunkEmitter::EmitHloComputation(
           .debug_options()
           .xla_gpu_command_buffer_scheduling_mode() ==
       DebugOptions::CONCURRENT_REGIONS) {
-    if (concurrent_regions_ordering_.count(hlo_module) == 0) {
+    if (!concurrent_regions_ordering_.contains(hlo_module)) {
       concurrent_regions_ordering_[hlo_module] =
           std::make_unique<ConcurrentRegionsHloOrdering>(schedule);
     }
@@ -3055,7 +3055,7 @@ Future<ThunkSequence> ThunkEmitter::EmitHloComputation(
             instr_to_thunk[instr] = thunks.back().get();
           }
           // Set the concurrent region id for the thunks, if it exists.
-          if (concurrent_regions_ordering.count(hlo_module)) {
+          if (concurrent_regions_ordering.contains(hlo_module)) {
             auto concurrent_region_id =
                 concurrent_regions_ordering.at(hlo_module)
                     ->GetConcurrentRegionId(instr);

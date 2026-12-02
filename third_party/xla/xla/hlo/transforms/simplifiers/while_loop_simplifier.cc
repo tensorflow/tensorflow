@@ -1635,7 +1635,7 @@ static absl::StatusOr<HloInstruction*> TryMergeInductionVariables(
     std::vector<HloInstruction*> tuple_elems;
     for (int i = 0; i < while_shape.tuple_shapes().size(); ++i) {
       const auto& elem_shape = while_shape.tuple_shapes(i);
-      if (!induction_vars.count(i)) {
+      if (!induction_vars.contains(i)) {
         tuple_elems.push_back(add_gte(instr, i));
         continue;
       }

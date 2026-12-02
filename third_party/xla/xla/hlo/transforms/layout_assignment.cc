@@ -1028,7 +1028,7 @@ absl::Status LayoutAssignment::AddSubcomputationLayoutConstraints(
 
 absl::Status LayoutAssignment::AddComputationResultLayoutConstraints(
     LayoutConstraints* constraints) {
-  if (conditional_mismatch_.count(constraints->computation()) > 0) {
+  if (conditional_mismatch_.contains(constraints->computation())) {
     VLOG(5) << "Setting mismatching conditional result:"
             << constraints->computation()->name() << "\n";
     ABSL_RETURN_IF_ERROR(constraints->SetResultLayout(

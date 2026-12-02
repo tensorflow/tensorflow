@@ -441,7 +441,7 @@ absl::StatusOr<bool> ReshapeMover::TryReshapeMoveOnCandidates(
     removed = false;
     for (auto operand : rearrange_operands) {
       if (absl::c_any_of(operand->users(), [&](HloInstruction* user) {
-            return !candidates->count(user);
+            return !candidates->contains(user);
           })) {
         for (auto* user : operand->users()) {
           removed |= candidates->erase(user) > 0;

@@ -631,7 +631,7 @@ TokenAnnotationMapping GetTokenAnnotationMapping(
     }
     std::replace(name.begin(), name.end(), '#', '_');
 
-    if (annotations_by_name.count(name) &&
+    if (annotations_by_name.contains(name) &&
         (tok.kind == TokKind::kNameVariable || tok.kind == TokKind::kName)) {
       size_t j = SkipSpaces(tokens, i + 1);
       if (j < tokens.size() && tokens[j].value == "=") {
@@ -743,7 +743,7 @@ std::string GenerateHloHtmlContent(
   };
 
   for (size_t i = 0; i < tokens.size(); ++i) {
-    if (mapping.tokens_to_skip.count(i)) {
+    if (mapping.tokens_to_skip.contains(i)) {
       continue;
     }
 
@@ -772,7 +772,7 @@ std::string GenerateHloHtmlContent(
 
     open_block_if_needed();
 
-    if (mapping.span_starts.count(i)) {
+    if (mapping.span_starts.contains(i)) {
       for (const auto* ann : mapping.span_starts.at(i)) {
         std::string id_attr;
         if (ann->anchor_id) {
@@ -796,29 +796,29 @@ std::string GenerateHloHtmlContent(
       }
     }
     std::string anchor_attr;
-    if (mapping.token_anchors.count(i)) {
+    if (mapping.token_anchors.contains(i)) {
       anchor_attr = absl::StrCat(" id=\"", mapping.token_anchors.at(i), "\"");
     }
 
     std::string sfid_attr;
-    if (mapping.token_stack_frame_ids.count(i)) {
+    if (mapping.token_stack_frame_ids.contains(i)) {
       sfid_attr = absl::StrCat(" data-stack-frame-id=\"",
                                mapping.token_stack_frame_ids.at(i), "\"");
     }
 
     std::string op_name_attr;
-    if (mapping.token_op_names.count(i)) {
+    if (mapping.token_op_names.contains(i)) {
       op_name_attr =
           absl::StrCat(" data-op-name=\"", mapping.token_op_names.at(i), "\"");
     }
 
     std::string extra_attrs = absl::StrCat(sfid_attr, op_name_attr);
 
-    if (mapping.token_links.count(i)) {
+    if (mapping.token_links.contains(i)) {
       absl::StrAppend(&parts, "<a href=\"#", mapping.token_links.at(i), "\">");
     }
 
-    if (mapping.token_to_annotation.count(i)) {
+    if (mapping.token_to_annotation.contains(i)) {
       const TensorAnnotation* ann = mapping.token_to_annotation.at(i);
       std::string bg_class;
       if (ann->background_color) {
@@ -841,7 +841,7 @@ std::string GenerateHloHtmlContent(
                       HtmlEscape(tokens[i].value), "</span>");
     } else {
       bool needs_span = !anchor_attr.empty() || !extra_attrs.empty() ||
-                        mapping.token_links.count(i) > 0;
+                        mapping.token_links.contains(i);
       if (!needs_span) {
         TokKind kind = tokens[i].kind;
         if (kind == TokKind::kComment || kind == TokKind::kCommentSpecial ||
@@ -861,11 +861,11 @@ std::string GenerateHloHtmlContent(
       }
     }
 
-    if (mapping.token_links.count(i)) {
+    if (mapping.token_links.contains(i)) {
       parts += "</a>";
     }
 
-    if (mapping.span_ends.count(i)) {
+    if (mapping.span_ends.contains(i)) {
       for (size_t k = 0; k < mapping.span_ends.at(i).size(); ++k) {
         absl::StrAppend(&parts, "</span>");
       }

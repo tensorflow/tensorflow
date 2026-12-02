@@ -1886,7 +1886,7 @@ bool ConvolutionVisitor::SupportedOpForPropagation(HloInstruction* consumer,
       consumer->opcode() == HloOpcode::kSelectAndScatter) {
     auto first_operand = consumer->mutable_operand(0);
     auto window = consumer->window();
-    if (instr_to_dim_map_.count(first_operand) <= 0) {
+    if (!instr_to_dim_map_.contains(first_operand)) {
       VLOG(1) << "Dim map not found on windowed operand. Window dim count "
               << window.dimensions().size();
       return false;
@@ -1923,7 +1923,7 @@ bool ConvolutionVisitor::SupportedOpForPropagation(HloInstruction* consumer,
     }
 
     // Operand 0 must have been propagated through
-    if (old_to_new_instrs_.count(first_operand) <= 0) {
+    if (!old_to_new_instrs_.contains(first_operand)) {
       return false;
     }
 
@@ -2782,7 +2782,7 @@ absl::StatusOr<HloInstruction*> ConvolutionVisitor::SelectValidPortion(
 
 absl::StatusOr<HloInstruction*> ConvolutionVisitor::BatchToSpace(
     HloInstruction* old_instr) {
-  if (batch_to_space_map_.count(old_instr)) {
+  if (batch_to_space_map_.contains(old_instr)) {
     CHECK_NE(batch_to_space_map_[old_instr], nullptr);
     return batch_to_space_map_[old_instr];
   }
@@ -4325,7 +4325,7 @@ absl::Status ConvolutionVisitor::PerformSpaceToBatchOnConvolution(
   instr_to_dim_map_[original_conv] = dim_map;
 
   instr_to_dim_permute_map_[new_conv] = std::vector<int64_t>(transpose_dims);
-  if (non_propagatable_instrs_.count(convolution) > 0) {
+  if (non_propagatable_instrs_.contains(convolution)) {
     non_propagatable_instrs_.erase(convolution);
   }
   CHECK_OK(PropagateOnUsers(original_conv));

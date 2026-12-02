@@ -48,7 +48,7 @@ ExecutionHandle CompilationCache::Insert(
 
   CacheKey key = GetUniqueId();
   VLOG(2) << "inserting cache key: " << key;
-  CHECK_EQ(cache_.count(key), 0);
+  CHECK(!cache_.contains(key));
   cache_.emplace(key, std::move(executable));
 
   ExecutionHandle handle;
@@ -62,7 +62,7 @@ absl::StatusOr<std::shared_ptr<Executable>> CompilationCache::LookUp(
 
   CacheKey key = handle.handle();
   VLOG(2) << "looking up cache key: " << key;
-  if (cache_.count(key) == 0) {
+  if (!cache_.contains(key)) {
     VLOG(2) << "cache key not found: " << key;
     return InvalidArgumentStrCat("can not find executable with handle ", key);
   }

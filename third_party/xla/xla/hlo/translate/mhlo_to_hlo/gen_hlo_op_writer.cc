@@ -75,7 +75,7 @@ static StringRef GetClientBuilder(const Operator& op) {
 
   // Default case where the client builder method names closely follow the op
   // names in the dialect. For e.g., AddOp -> xla::Add method.
-  if (!kOpToXLABuilderMap->count(op_name)) {
+  if (!kOpToXLABuilderMap->contains(op_name)) {
     return op_name.drop_back(2);
   }
 
@@ -195,7 +195,7 @@ static bool OperatorWritersMain(raw_ostream& os, const RecordKeeper& records) {
         continue;
       }
 
-      if (custom_convert_op_names.count(def->getName().str()) > 0) {
+      if (custom_convert_op_names.contains(def->getName().str())) {
         continue;
       }
 
@@ -242,7 +242,7 @@ static bool OperatorWritersMain(raw_ostream& os, const RecordKeeper& records) {
          << "::" << op.getCppClassName() << ">(op)) {\n";
       os << "    return ";
 
-      if (custom_convert_op_names.count(def->getName().str()) > 0) {
+      if (custom_convert_op_names.contains(def->getName().str())) {
         os << op.getCppNamespace() << "::";
       }
 

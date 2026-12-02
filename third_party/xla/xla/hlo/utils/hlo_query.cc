@@ -242,7 +242,7 @@ HloInstruction* GetFirstInstructionWithOpcode(
 bool ContainsInstrWithOpcode(const HloComputation* comp,
                              const absl::flat_hash_set<HloOpcode>& opcodes) {
   for (const auto* instr : comp->instructions()) {
-    if (opcodes.count(instr->opcode())) {
+    if (opcodes.contains(instr->opcode())) {
       return true;
     }
     for (const HloComputation* subcomp : instr->called_computations()) {

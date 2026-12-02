@@ -803,7 +803,7 @@ class SpmdPartitioningVisitor : public DfsHloVisitorWithDefault {
 
   // Returns the PartitionedHlo that corresponds to the original hlo.
   PartitionedHlo& GetPartitionedHlo(const HloInstruction* hlo) {
-    CHECK_EQ(partitioned_instructions_.count(hlo), 1);
+    CHECK(partitioned_instructions_.contains(hlo));
     return partitioned_instructions_.find(hlo)->second;
   }
 

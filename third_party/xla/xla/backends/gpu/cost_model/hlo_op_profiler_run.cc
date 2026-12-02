@@ -111,8 +111,8 @@ int RunProfiler(int argc, char** argv) {
 
   for (const PrimitiveType data_type : HloOpProfiler::AllSupportedDtypes()) {
     for (const HloOpcode op : HloOpProfiler::AllSupportedOps()) {
-      if (HloOpProfiler::TooFastToMeasure().count(op) ||
-          HloOpProfiler::Unsupported().count(op)) {
+      if (HloOpProfiler::TooFastToMeasure().contains(op) ||
+          HloOpProfiler::Unsupported().contains(op)) {
         continue;
       }
       auto result = profiler.MeasureClockCyclesPerOp(op, data_type);
