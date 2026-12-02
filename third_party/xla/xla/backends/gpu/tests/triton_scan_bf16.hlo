@@ -1,7 +1,7 @@
-// RUN: %if !IS_ROCM %{ hlo-opt %s --platform=gpu --stage=hlo --xla_gpu_target_config_filename=%S/../target_config/specs/a100_pcie_80.txtpb --xla_gpu_experimental_enable_triton_scan=true | FileCheck %s --check-prefix=CHECK-HLO %}
-// RUN: %if !IS_ROCM %{ hlo-opt %s --platform=gpu --stage=ptx --xla_gpu_target_config_filename=%S/../target_config/specs/%{GPU}.txtpb --xla_gpu_experimental_enable_triton_scan=true | FileCheck %s %}
-// RUN: %if IS_ROCM %{ hlo-opt %s --platform=gpu --stage=hlo --xla_gpu_target_config_filename=%S/../target_config/specs/%{GPU}.txtpb --xla_gpu_experimental_enable_triton_scan=true | FileCheck %s --check-prefix=CHECK-HLO %}
-// RUN: %if IS_ROCM %{ hlo-opt %s --platform=gpu --stage=llvm --xla_gpu_target_config_filename=%S/../target_config/specs/%{GPU}.txtpb --xla_gpu_experimental_enable_triton_scan=true | FileCheck %s --check-prefix=CHECK-GCN %}
+// RUN: %if !IS_ROCM %{ hlo-opt %s --platform=gpu --stage=hlo --xla_gpu_target_config_filename=%S/../target_config/specs/a100_pcie_80.txtpb | FileCheck %s --check-prefix=CHECK-HLO %}
+// RUN: %if !IS_ROCM %{ hlo-opt %s --platform=gpu --stage=ptx --xla_gpu_target_config_filename=%S/../target_config/specs/%{GPU}.txtpb | FileCheck %s %}
+// RUN: %if IS_ROCM %{ hlo-opt %s --platform=gpu --stage=hlo --xla_gpu_target_config_filename=%S/../target_config/specs/%{GPU}.txtpb | FileCheck %s --check-prefix=CHECK-HLO %}
+// RUN: %if IS_ROCM %{ hlo-opt %s --platform=gpu --stage=llvm --xla_gpu_target_config_filename=%S/../target_config/specs/%{GPU}.txtpb | FileCheck %s --check-prefix=CHECK-GCN %}
 
 // Checks that a bf16 cumulative sum compiles to a Triton scan kernel. Before
 // Hopper and on ROCm, FloatNormalization wraps the bf16 add of the combiner in

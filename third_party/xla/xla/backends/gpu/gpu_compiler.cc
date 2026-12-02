@@ -2177,11 +2177,9 @@ absl::Status GpuCompiler::OptimizeHloPostLayoutAssignment(
           gpu_target_config.device_description, ShapeSizeBytesFunction(),
           alias_info, mlir_context,
           /*only_fuse_if_profitable=*/true, thread_pool, &mlir_context_pool_);
-      if (debug_options.xla_gpu_experimental_enable_triton_scan()) {
-        pipeline.AddPass<ScanRewriterTriton>(
-            gpu_target_config.device_description, ShapeSizeBytesFunction(),
-            mlir_context);
-      }
+      pipeline.AddPass<ScanRewriterTriton>(gpu_target_config.device_description,
+                                           ShapeSizeBytesFunction(),
+                                           mlir_context);
     }
 
     int64_t rw_length = debug_options.xla_reduce_window_rewrite_base_length();

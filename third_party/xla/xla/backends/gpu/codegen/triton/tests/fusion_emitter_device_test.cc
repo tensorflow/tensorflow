@@ -2460,12 +2460,6 @@ TEST_F(TritonEmitterTest, RocmWavesPerEuZeroOmitsAttribute) {
 
 class ScanTritonEmitterTest : public TritonEmitterTest {
  protected:
-  DebugOptions GetDebugOptionsForTest() const override {
-    DebugOptions debug_options = TritonEmitterTest::GetDebugOptionsForTest();
-    debug_options.set_xla_gpu_experimental_enable_triton_scan(true);
-    return debug_options;
-  }
-
   // Returns arguments for the entry computation of `module` filled with small
   // integers. All intermediate scan results are then exactly representable in
   // the parameter type, so that the results match the interpreter reference

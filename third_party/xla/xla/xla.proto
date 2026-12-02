@@ -2028,7 +2028,9 @@ message DebugOptions {
 
   // Lowers eligible associative kScan instructions to Triton fusions
   // (ScanRewriterTriton).
-  optional bool xla_gpu_experimental_enable_triton_scan = 562;
+  // TODO(b/469020791): Remove this flag.
+  optional bool xla_gpu_experimental_enable_triton_scan = 562
+      [deprecated = true];
 
   // If true, enables experimental thread-block specialized horizontal fusion of
   // independent small-grid GPU kernels.
