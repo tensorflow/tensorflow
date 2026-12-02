@@ -239,6 +239,19 @@ class SharedBatchScheduler
     // 1) All `output_tasks` should be non-empty tasks.
     // 2) Sizes of `output_tasks` add up to size of `input_task`.
     //
+    // ON FAILURE:
+    // The function should leave `input_task` and `output_tasks` as they are,
+    // as BatchResourceBase::SplitInputTask() does. What happens next depends
+    // on when the queue splits the task:
+    // - When the task is scheduled: Schedule() returns the error, and the
+    //   caller keeps the task.
+    // - When a batch is formed (if `enable_priority_aware_batch_scheduler` is
+    //   true, or when a low priority task is merged into the open batch with
+    //   the kPriorityMerge policy): the queue fails the task, i.e. finishes it
+    //   with the error. If the function took the task nevertheless, the queue
+    //   finishes the subtasks that the function left in `output_tasks`
+    //   instead (entries may be null), which must complete the task.
+    //
     // NOTE:
     // Instantiations of `TaskType` may vary, so it's up to caller to define
     // how (e.g., which members to access) to split input tasks.
@@ -420,6 +433,27 @@ class SharedBatchScheduler
 // Implementation details follow. API users need not read.
 
 namespace internal {
+// Fails a task that `split_input_task_func` failed to split with `status`. If
+// the function left the task in `task`, finishes it with the error. Otherwise
+// the function took the task: finishes the subtasks that it made, in
+// `output_tasks`, for the task to complete with the error.
+template <typename TaskType>
+void FinishTaskOfFailedSplit(
+    const absl::Status& status, const std::unique_ptr<TaskType>& task,
+    const std::vector<std::unique_ptr<TaskType>>& output_tasks) {
+  if constexpr (std::is_base_of_v<BatchTask, TaskType>) {
+    if (task != nullptr) {
+      task->FinishTask(status);
+      return;
+    }
+    for (const std::unique_ptr<TaskType>& output_task : output_tasks) {
+      if (output_task != nullptr) {
+        output_task->FinishTask(status);
+      }
+    }
+  }
+}
+
 // A priority queue of tasks, designed to be used with
 // SharedBatchScheduler when `enable_priority_aware_batch_scheduler` is true.
 // Tasks are stored in a priority queue ordered by criticality and arrival time.
@@ -569,8 +603,14 @@ class PriorityTaskQueue {
 
         if (!status.ok()) {
           LOG(ERROR) << "Failed to split task: " << status;
-          highest_priority_entry.task = std::move(highest_priority_task_ptr);
-          AddEntryInternal(std::move(highest_priority_entry));
+          // Fail the task. It is not put back in the queue: its split would
+          // be tried again for every batch, ahead of the tasks behind it.
+          FinishTaskOfFailedSplit(status, highest_priority_task_ptr,
+                                  output_tasks);
+          // Stop adding tasks to this batch: without the failed task, the
+          // tasks behind it may not make up a batch that is ready. If no task
+          // was taken before it, ScheduleBatch() either retries once with its
+          // fallback size or schedules nothing until it is called again.
           break;
         }
 
@@ -939,6 +979,10 @@ class Queue {
   // Same as IsEmpty(), but assumes the caller already holds a lock on 'mu_'.
   bool IsEmptyInternal() const TF_EXCLUSIVE_LOCKS_REQUIRED(mu_);
 
+  // Wakes up CloseAndWaitUntilEmpty(), if it is waiting, once the queue is
+  // empty.
+  void NotifyIfEmpty() TF_EXCLUSIVE_LOCKS_REQUIRED(mu_);
+
   // Returns true iff the task is a low priority task based on the queue option.
   bool IsLowPriorityTask(std::unique_ptr<TaskType>* task);
 
@@ -1091,9 +1135,7 @@ class Queue {
 
   // Used by CloseAndWaitUntilEmpty() to wait until the queue is empty, for
   // the case in which the queue is not empty when CloseAndWaitUntilEmpty()
-  // starts. When ProcessBatch() dequeues the last batch and makes the queue
-  // empty, if 'empty_notification_' is non-null it calls
-  // 'empty_notification_->Notify()'.
+  // starts. NotifyIfEmpty() notifies and resets it once the queue is empty.
   absl::Notification* empty_notification_ TF_GUARDED_BY(mu_) = nullptr;
 
   Queue(const Queue&) = delete;
@@ -1646,6 +1688,8 @@ void Queue<TaskType>::PadOpenBatchWithLowPriorityTasks() {
       absl::Status status = SplitInputBatchIntoSubtasks(&task, &output_tasks);
       if (!status.ok()) {
         LOG(ERROR) << "Failed to split low priority task: " << status;
+        // Fail the task rather than drop it, for its request to complete.
+        FinishTaskOfFailedSplit(status, task, output_tasks);
         continue;
       }
     }
@@ -1966,6 +2010,9 @@ Queue<TaskType>::ScheduleBatch() {
       // There is no batch that can be scheduled,
       // mark the condition false and return the nullptr.
       schedulable_batch_ = false;
+      // The queue may have become empty without a batch: its last tasks were
+      // cancelled or failed to split.
+      NotifyIfEmpty();
       return batch_to_schedule;
     }
 
@@ -2039,9 +2086,7 @@ void Queue<TaskType>::ProcessBatch(
   {
     mutex_lock l(mu_);
     --num_batches_being_processed_;
-    if (empty_notification_ != nullptr && IsEmptyInternal()) {
-      empty_notification_->Notify();
-    }
+    NotifyIfEmpty();
   }
 }
 
@@ -2060,7 +2105,7 @@ void Queue<TaskType>::CloseAndWaitUntilEmpty() {
     if (IsEmptyInternal()) {
       empty.Notify();
     } else {
-      // Arrange for ProcessBatch() to notify when the queue becomes empty.
+      // Arrange for NotifyIfEmpty() to notify when the queue becomes empty.
       empty_notification_ = &empty;
     }
   }
@@ -2077,6 +2122,15 @@ bool Queue<TaskType>::IsEmptyInternal() const {
   return num_batches_being_processed_ == 0 && batches.size() == 1 &&
          batches.back()->empty() && low_priority_tasks_.empty() &&
          warmup_tasks_.empty();
+}
+
+template <typename TaskType>
+void Queue<TaskType>::NotifyIfEmpty() {
+  if (empty_notification_ != nullptr && IsEmptyInternal()) {
+    // Reset: CloseAndWaitUntilEmpty() destroys the notification once it is
+    // notified.
+    std::exchange(empty_notification_, nullptr)->Notify();
+  }
 }
 
 template <typename TaskType>
