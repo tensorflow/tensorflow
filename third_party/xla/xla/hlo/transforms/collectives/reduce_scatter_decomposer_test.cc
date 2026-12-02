@@ -38,6 +38,11 @@ namespace xla {
 namespace {
 
 namespace op = xla::testing::opcode_matchers;
+using ::testing::_;
+using ::testing::ElementsAre;
+using ::testing::IsEmpty;
+using ::testing::Pair;
+using ::testing::UnorderedElementsAre;
 
 class ReduceScatterDecomposerTest : public HloHardwareIndependentTestBase {
  public:
@@ -357,6 +362,62 @@ ENTRY main {
 }
 )";
   RunPass(hlo_string, PassAction::kNoChange);
+}
+
+TEST_F(ReduceScatterDecomposerTest,
+       PreservesMetadataFrontendAttributesAndOriginalValue) {
+  absl::string_view hlo_string = R"(
+HloModule m
+
+sum {
+  a = f32[] parameter(0)
+  b = f32[] parameter(1)
+  ROOT add.2 = f32[] add(a, b)
+}
+
+ENTRY main {
+  p0 = f32[8] parameter(0)
+  before = f32[8] negate(p0)
+  rs = f32[4] reduce-scatter(p0), replica_groups={{0,1}}, dimensions={0},
+    to_apply=sum, control-predecessors={before},
+    frontend_attributes={_xla_compute_type="sparse", _scheduling_group_id="1"},
+    metadata={op_name="jit(f)/shard_map/MARKER!!!/reduce_scatter" source_file="test.py" source_line=42},
+    origin={{"rs"}}
+  after = f32[8] negate(p0), control-predecessors={rs}
+  ROOT result = (f32[4], f32[8]) tuple(rs, after)
+}
+)";
+  ASSERT_OK_AND_ASSIGN(
+      auto module, ParseAndReturnVerifiedModule(hlo_string, /*replica_count=*/2,
+                                                /*num_partitions=*/1));
+  ASSERT_OK_AND_ASSIGN(bool changed,
+                       ReduceScatterDecomposer().Run(module.get()));
+  ASSERT_TRUE(changed);
+
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  const HloInstruction* ds = root->operand(0);
+  ASSERT_THAT(ds, op::DynamicSlice(op::AllReduce(op::Parameter(0)), _));
+  EXPECT_EQ(ds->metadata().op_name(),
+            "jit(f)/shard_map/MARKER!!!/reduce_scatter");
+  EXPECT_EQ(ds->metadata().source_file(), "test.py");
+  EXPECT_EQ(ds->metadata().source_line(), 42);
+  EXPECT_THAT(ds->frontend_attributes().map(), IsEmpty());
+  ASSERT_NE(ds->original_value(), nullptr);
+  EXPECT_EQ(ds->original_value()->ToString(), R"({"rs"})");
+
+  const HloInstruction* ar = ds->operand(0);
+  EXPECT_EQ(ar->metadata().op_name(),
+            "jit(f)/shard_map/MARKER!!!/reduce_scatter");
+  EXPECT_EQ(ar->metadata().source_file(), "test.py");
+  EXPECT_EQ(ar->metadata().source_line(), 42);
+  EXPECT_THAT(ar->frontend_attributes().map(),
+              UnorderedElementsAre(Pair("_xla_compute_type", "sparse"),
+                                   Pair("_scheduling_group_id", "1")));
+  EXPECT_EQ(ar->original_value(), nullptr);
+  EXPECT_THAT(ar->control_predecessors(),
+              ElementsAre(FindInstruction(module.get(), "before")));
+  EXPECT_THAT(FindInstruction(module.get(), "after")->control_predecessors(),
+              ElementsAre(ds));
 }
 
 }  // namespace

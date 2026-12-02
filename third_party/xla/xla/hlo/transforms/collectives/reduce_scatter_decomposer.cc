@@ -69,12 +69,12 @@ absl::StatusOr<bool> ReduceScatterDecomposer::RunImpl(
       // Create an all-reduce
       HloComputation* apply_clone = module->AddComputationAndUnifyNamesAndIds(
           rs->to_apply()->Clone(), /*is_entry=*/false);
-      HloInstruction* ar =
-          computation->AddInstruction(HloInstruction::CreateAllReduce(
+      HloInstruction* ar = computation->AddInstruction(
+          HloInstruction::CreateAllReduce(
               rs->operand(0)->shape(), rs->operands(), apply_clone,
               rs->device_list(), rs->constrain_layout(), channel_id,
-              rs->use_global_device_ids()));
-      ar->set_frontend_attributes(rs->frontend_attributes());
+              rs->use_global_device_ids()),
+          &rs->metadata(), &rs->frontend_attributes());
 
       // Create start indices for a dynamic slice to decompose the all-reduce
       // results.
@@ -87,12 +87,20 @@ absl::StatusOr<bool> ReduceScatterDecomposer::RunImpl(
               group_mode, rs->replica_groups(), rs->shape(),
               rs->scatter_dimension(), computation, update_layout_));
 
-      HloInstruction* ds =
-          computation->AddInstruction(HloInstruction::CreateDynamicSlice(
-              rs->shape(), ar, start_indices, rs->shape().dimensions()));
+      HloInstruction* ds = computation->AddInstruction(
+          HloInstruction::CreateDynamicSlice(rs->shape(), ar, start_indices,
+                                             rs->shape().dimensions()),
+          &rs->metadata());
 
-      ABSL_RETURN_IF_ERROR(rs->ReplaceAllUsesWith(ds));
-      ABSL_RETURN_IF_ERROR(computation->RemoveInstruction(rs));
+      ABSL_RETURN_IF_ERROR(rs->CopyAllControlDepsTo(ar, ds));
+      ABSL_RETURN_IF_ERROR(rs->DropAllControlDeps());
+      ABSL_RETURN_IF_ERROR(
+          computation
+              ->ReplaceInstruction(rs, ds, /*preserve_sharding=*/false,
+                                   /*relay_control_dependency=*/false,
+                                   /*remove_unused_operands=*/false,
+                                   /*preserve_frontend_attributes=*/false)
+              .status());
       changed = true;
     }
   }
