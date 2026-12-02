@@ -1025,15 +1025,16 @@ xla_test(
 xla_test(
     name = "gpu_cub_sort_deviceless_test",
     # This test may break when the CUB deviceless data is out of date, and we don't want to break
-    # XLA when that happens. So we mark it as enormous so that the XLA TAP skips it, but the
+    # XLA when that happens. So we tag it ondemand so that the XLA TAP skips it, but the
     # xla_gpu_deviceless_cub TAP project still runs it.
-    size = "enormous",
+    size = "medium",
     srcs = ["gpu_cub_sort_test.cc"],
     backends = GPU_DEFAULT_BACKENDS,
     local_defines = ["XLA_CUB_TEST_DEVICELESS_ONLY"],
     shard_count = 15,
     tags = [
         "nodebug",
+        "ondemand",
     ],
     deps = [
         ":hlo_pjrt_gpu_test_base",

@@ -48,6 +48,10 @@ _TAGS_TO_DOCUMENTATION_MAP = {
     ),
     # Various disable tags (currently *unrecognized* by OpenXLA CI)
     "notap": "Internal tag which disables the test. Not used on OpenXLA CI.",
+    "ondemand": (
+        "Internal tag. Excluded from general internal XLA CI. Not used on"
+        " OpenXLA CI."
+    ),
     "nosan": "Disabled under all sanitizers. Not used on OpenXLA CI.",
     "noasan": "Disabled under asan. Not used on OpenXLA CI.",
     "nomsan": "Disabled under msan. Not used on OpenXLA CI.",
