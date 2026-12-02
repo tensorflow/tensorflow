@@ -35,6 +35,7 @@ limitations under the License.
 #include "tensorflow/lite/delegates/ynnpack/copy.h"
 #include "tensorflow/lite/delegates/ynnpack/dot.h"
 #include "tensorflow/lite/delegates/ynnpack/elementwise.h"
+#include "tensorflow/lite/delegates/ynnpack/gated_delta.h"
 #include "tensorflow/lite/delegates/ynnpack/moe.h"
 #include "tensorflow/lite/delegates/ynnpack/pooling.h"
 #include "tensorflow/lite/delegates/ynnpack/reduction.h"
@@ -279,6 +280,10 @@ class YNNPackDelegateKernel {
         TF_LITE_ENSURE_STATUS(DefineMoeNode(context, subgraph_,
                                             tensor_to_value_id_,
                                             next_external_id, dispatch, node));
+      } else if (node.composite_op_type == CompositeOpType::kGatedDeltaBlock ||
+                 node.composite_op_type == CompositeOpType::kGatedDeltaUpdate) {
+        TF_LITE_ENSURE_STATUS(DefineGatedDeltaNode(context, subgraph_,
+                                                   tensor_to_value_id_, node));
       } else {
         TF_LITE_ENSURE_MSG(context, false, "Unsupported op: %d",
                            node.builtin_code);
@@ -342,6 +347,8 @@ class YNNPackDelegateKernel {
         node_info.composite_op_type = CompositeOpType::kSdpa;
       } else if (IsMoe(reg, node)) {
         node_info.composite_op_type = CompositeOpType::kMoe;
+      } else {
+        node_info.composite_op_type = ClassifyGatedDeltaOp(reg, node);
       }
       nodes_info_.push_back(node_info);
     }
@@ -592,6 +599,9 @@ class YNNPackDelegate {
              kTfLiteOk;
     } else if (IsMoe(registration, node)) {
       return IsMoeSupported(registration, node, context, options_) == kTfLiteOk;
+    } else if (ClassifyGatedDeltaOp(registration, node) !=
+               CompositeOpType::kNone) {
+      return IsGatedDeltaSupported(registration, node, context) == kTfLiteOk;
     }
     return false;
   }
@@ -625,6 +635,10 @@ class YNNPackDelegate {
                                                    thread_pool_.get());
   }
 
+  std::unique_ptr<GatedDeltaDelegateKernel> CreateGatedDeltaKernel() {
+    return CreateGatedDeltaDelegateKernel(options_, thread_pool_.get());
+  }
+
  private:
   const TfLiteYNNPackDelegateOptions options_;
   std::unique_ptr<slinky::thread_pool_impl> thread_pool_;
@@ -632,13 +646,17 @@ class YNNPackDelegate {
 
 namespace {
 
-TfLiteRegistration GetDelegateKernelRegistration(YNNPackDelegate* delegate) {
+// Builds a delegate kernel registration whose `init` creates a `KernelT` via
+// `(delegate->*kCreate)()`.
+template <typename KernelT,
+          std::unique_ptr<KernelT> (YNNPackDelegate::*kCreate)()>
+TfLiteRegistration MakeKernelRegistration(YNNPackDelegate* delegate) {
   TfLiteRegistration reg{};
   reg.builtin_code = kTfLiteBuiltinDelegate;
   reg.custom_name = delegate->Name();
   reg.version = 1;
   reg.free = [](TfLiteContext* context, void* buffer) {
-    delete reinterpret_cast<YNNPackDelegateKernel*>(buffer);
+    delete reinterpret_cast<KernelT*>(buffer);
   };
   reg.init = [](TfLiteContext* context, const char* buffer,
                 size_t length) -> void* {
@@ -647,8 +665,7 @@ TfLiteRegistration GetDelegateKernelRegistration(YNNPackDelegate* delegate) {
       return TfLiteKernelInitFailed();
     }
     auto* ynnpack = reinterpret_cast<YNNPackDelegate*>(params->delegate->data_);
-    std::unique_ptr<YNNPackDelegateKernel> kernel =
-        ynnpack->CreateDelegateKernel();
+    std::unique_ptr<KernelT> kernel = (ynnpack->*kCreate)();
     if (kernel->Init(context, params) != kTfLiteOk) {
       return TfLiteKernelInitFailed();
     }
@@ -658,12 +675,10 @@ TfLiteRegistration GetDelegateKernelRegistration(YNNPackDelegate* delegate) {
     if (node->user_data == nullptr) {
       return kTfLiteError;
     }
-    return reinterpret_cast<YNNPackDelegateKernel*>(node->user_data)
-        ->Prepare(context, node);
+    return reinterpret_cast<KernelT*>(node->user_data)->Prepare(context, node);
   };
   reg.invoke = [](TfLiteContext* context, TfLiteNode* node) -> TfLiteStatus {
-    return reinterpret_cast<YNNPackDelegateKernel*>(node->user_data)
-        ->Eval(context, node);
+    return reinterpret_cast<KernelT*>(node->user_data)->Eval(context, node);
   };
   return reg;
 }
@@ -677,9 +692,10 @@ TfLiteStatus DelegatePrepare(TfLiteContext* context,
   TF_LITE_ENSURE_STATUS(context->GetExecutionPlan(context, &execution_plan));
   TF_LITE_ENSURE(context, execution_plan != nullptr);
 
-  std::vector<int> non_moe_nodes;
+  std::vector<int> grouped_nodes;
   std::vector<int> moe_nodes;
-  non_moe_nodes.reserve(execution_plan->size);
+  std::vector<int> gated_delta_nodes;
+  grouped_nodes.reserve(execution_plan->size);
   for (int i = 0; i < execution_plan->size; ++i) {
     const int node_id = execution_plan->data[i];
     TfLiteNode* node = nullptr;
@@ -691,32 +707,60 @@ TfLiteStatus DelegatePrepare(TfLiteContext* context,
     }
     // Delegate each MoE op in its own partition so TFLite allocates and
     // populates `expert_indices` before `SetupMoeDispatch` reads it on the
-    // host.
+    // host. Isolate gated delta nodes with `T > 1` or a dynamic sequence
+    // (`dims_signature[seq_axis] == -1`) into dedicated
+    // `GatedDeltaDelegateKernel` partitions for parallel compilation and
+    // host-looped windowed prefill.
     if (IsMoe(reg, node)) {
       moe_nodes.push_back(node_id);
+    } else if (ShouldIsolateGatedDeltaPartition(reg, node, context)) {
+      gated_delta_nodes.push_back(node_id);
     } else {
-      non_moe_nodes.push_back(node_id);
+      grouped_nodes.push_back(node_id);
     }
   }
 
-  TfLiteRegistration kernel_reg = GetDelegateKernelRegistration(delegate);
-  if (!non_moe_nodes.empty()) {
+  auto replace_singletons = [&](const std::vector<int>& node_ids,
+                                const TfLiteRegistration& reg) -> TfLiteStatus {
+    for (int node_id : node_ids) {
+      std::unique_ptr<TfLiteIntArray, void (*)(TfLiteIntArray*)> singleton(
+          TfLiteIntArrayCreate(1), TfLiteIntArrayFree);
+      TF_LITE_ENSURE(context, singleton != nullptr);
+      singleton->data[0] = node_id;
+      TF_LITE_ENSURE_STATUS(context->ReplaceNodeSubsetsWithDelegateKernels(
+          context, reg, singleton.get(), base_delegate));
+    }
+    return kTfLiteOk;
+  };
+
+  TfLiteRegistration kernel_reg =
+      MakeKernelRegistration<YNNPackDelegateKernel,
+                             &YNNPackDelegate::CreateDelegateKernel>(delegate);
+  if (!grouped_nodes.empty()) {
     std::unique_ptr<TfLiteIntArray, void (*)(TfLiteIntArray*)> nodes(
-        TfLiteIntArrayCreate(non_moe_nodes.size()), TfLiteIntArrayFree);
+        TfLiteIntArrayCreate(grouped_nodes.size()), TfLiteIntArrayFree);
     TF_LITE_ENSURE(context, nodes != nullptr);
-    for (size_t i = 0; i < non_moe_nodes.size(); ++i) {
-      nodes->data[i] = non_moe_nodes[i];
+    for (size_t i = 0; i < grouped_nodes.size(); ++i) {
+      nodes->data[i] = grouped_nodes[i];
     }
     TF_LITE_ENSURE_STATUS(context->ReplaceNodeSubsetsWithDelegateKernels(
         context, kernel_reg, nodes.get(), base_delegate));
   }
-  for (int node_id : moe_nodes) {
-    std::unique_ptr<TfLiteIntArray, void (*)(TfLiteIntArray*)> singleton(
-        TfLiteIntArrayCreate(1), TfLiteIntArrayFree);
-    TF_LITE_ENSURE(context, singleton != nullptr);
-    singleton->data[0] = node_id;
-    TF_LITE_ENSURE_STATUS(context->ReplaceNodeSubsetsWithDelegateKernels(
-        context, kernel_reg, singleton.get(), base_delegate));
+  TF_LITE_ENSURE_STATUS(replace_singletons(moe_nodes, kernel_reg));
+  // Isolated gated delta nodes get their own kernel type. A
+  // `YNNPackDelegateKernel` compiles a partition into one YNNPACK runtime and
+  // runs it with a single invoke over the whole sequence. A long Gated DeltaNet
+  // prefill instead compiles a runtime for a fixed `T_win`-token window and
+  // invokes it in a host loop over the sequence: it slides input/output views,
+  // ping-pongs the recurrent state buffer, and skips all-padded windows.
+  // `GatedDeltaDelegateKernel` owns that loop and its buffer-binding
+  // lifecycle, keeping it out of the shared `YNNPackDelegateKernel`.
+  if (!gated_delta_nodes.empty()) {
+    TF_LITE_ENSURE_STATUS(replace_singletons(
+        gated_delta_nodes,
+        MakeKernelRegistration<GatedDeltaDelegateKernel,
+                               &YNNPackDelegate::CreateGatedDeltaKernel>(
+            delegate)));
   }
   return kTfLiteOk;
 }
