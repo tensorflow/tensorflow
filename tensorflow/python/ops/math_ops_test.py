@@ -256,26 +256,52 @@ class LogSumExpTest(test_util.TensorFlowTestCase):
         y_np = np.log(np.sum(np.exp(x_np)))
         self.assertAllClose(y_tf_np, y_np)
 
-
-  def testFloat16LargeReductionAndGradient(self):
+  def testFloat16LargeReduction(self):
     n = 65536
+    x = constant_op.constant(np.zeros(n, dtype=np.float16))
+    result = math_ops.reduce_logsumexp(x)
+
+    self.assertEqual(result.dtype, dtypes.float16)
+    self.assertAllClose(self.evaluate(result), np.log(n), atol=0.01)
+
+  def testFloat16ReductionGradient(self):
+    n = 16384
     x = constant_op.constant(np.zeros(n, dtype=np.float16))
 
     if context.executing_eagerly():
       with backprop.GradientTape() as tape:
         tape.watch(x)
-        loss = math_ops.reduce_logsumexp(x) - x[0]
-      grad = tape.gradient(loss, x)
+        result = math_ops.reduce_logsumexp(x)
+      grad = tape.gradient(result, x)
     else:
-      loss = math_ops.reduce_logsumexp(x) - x[0]
-      grad = gradients.gradients(loss, x)[0]
+      result = math_ops.reduce_logsumexp(x)
+      grad = gradients.gradients(result, x)[0]
 
-    self.assertEqual(loss.dtype, dtypes.float16)
-    self.assertAllClose(self.evaluate(loss), np.log(n), atol=0.01)
+    self.assertEqual(grad.dtype, dtypes.float16)
+    expected = np.full(n, 1.0 / n, dtype=np.float16)
+    self.assertAllClose(self.evaluate(grad), expected,
+                        rtol=1e-3, atol=1e-7)
 
-    expected = np.full(n, np.float16(1.0 / n), dtype=np.float16)
-    expected[0] = np.float16(1.0 / n - 1.0)
-    self.assertAllClose(self.evaluate(grad), expected, atol=2e-5)
+  def testFloat16LargeReductionScaledGradient(self):
+    n = 65536
+    scale = 16.0
+    x = constant_op.constant(np.zeros(n, dtype=np.float16))
+
+    # Scale the gradient so it is normal in float16 even for
+    # reductions large enough to overflow the unpromoted sum.
+    if context.executing_eagerly():
+      with backprop.GradientTape() as tape:
+        tape.watch(x)
+        result = scale * math_ops.reduce_logsumexp(x)
+      grad = tape.gradient(result, x)
+    else:
+      result = scale * math_ops.reduce_logsumexp(x)
+      grad = gradients.gradients(result, x)[0]
+
+    self.assertEqual(grad.dtype, dtypes.float16)
+    expected = np.full(n, scale / n, dtype=np.float16)
+    self.assertAllClose(self.evaluate(grad), expected,
+                        rtol=1e-3, atol=1e-7)
 
   def testReductionIndices(self):
     for dtype in [np.float16, np.float32, np.double]:
