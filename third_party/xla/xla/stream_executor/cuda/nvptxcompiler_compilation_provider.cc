@@ -84,7 +84,9 @@ absl::StatusOr<Assembly> CompileHelper(const CudaComputeCapability& cc,
     if (auto it = db.control_files().find(kernel_fingerprint);
         it != db.control_files().end()) {
       for (const xla::gpu::AdvancedControlFile& acf : it->second.files()) {
-        if (version.ToString() != acf.cuda_version()) {
+        if (absl::StrCat(version.major_version(), ".",
+                         version.minor_version()) != acf.cuda_version()) {
+          // Difference in patch version is allowed.
           continue;
         }
         if (cc.GetPtxAsTargetName() != acf.gpu_arch()) {

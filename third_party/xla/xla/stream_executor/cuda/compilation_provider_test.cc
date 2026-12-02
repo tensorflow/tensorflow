@@ -887,12 +887,12 @@ TEST_P(CompilationProviderTest, AppliesCompileIqDb) {
                             files {
                               content: "invalid_acf_content"
                               gpu_arch: "sm_80"
-                              cuda_version: "%s"
+                              cuda_version: "%d.%d"
                             }
                           }
                         }
                       )pb",
-                      version.ToString())));
+                      version.major_version(), version.minor_version())));
   CompilationOptions options;
   options.compileiq_db = db_path;
   if (version < SemanticVersion{13, 5, 0}) {
@@ -912,6 +912,46 @@ TEST_P(CompilationProviderTest, AppliesCompileIqDb) {
                                       "matching_fp", options),
       absl_testing::StatusIs(absl::StatusCode::kInternal,
                              HasSubstr("Invalid compiler controls file")));
+}
+
+TEST_P(CompilationProviderTest, AppliesCompileIqDbCudaVersionMismatch) {
+  if (GetParam() != kNvptxcompilerCompilationProviderName &&
+      GetParam() !=
+          kCompositeNvptxCompilerAndNvJitLinkCompilationProviderName) {
+    GTEST_SKIP() << "CompileIQ DB is only supported by nvptxcompiler.";
+  }
+  ASSERT_OK_AND_ASSIGN(SemanticVersion version, GetLibNvPtxCompilerVersion());
+  std::string db_path =
+      tsl::io::JoinPath(testing::TempDir(), "compileiq_db.txtpb");
+  ASSERT_OK(tsl::WriteStringToFile(
+      tsl::Env::Default(), db_path,
+      absl::StrFormat(R"pb(
+                        control_files {
+                          key: "matching_fp"
+                          value {
+                            files {
+                              content: "invalid_acf_content"
+                              gpu_arch: "sm_80"
+                              cuda_version: "%d.%d"
+                            }
+                          }
+                        }
+                      )pb",
+                      version.major_version(), version.minor_version() + 1)));
+  CompilationOptions options;
+  options.compileiq_db = db_path;
+  if (version < SemanticVersion{13, 5, 0}) {
+    EXPECT_THAT(
+        compilation_provider()->Compile(kDefaultComputeCapability,
+                                        kStandalonePtx, "matching_fp", options),
+        absl_testing::StatusIs(absl::StatusCode::kUnimplemented,
+                               HasSubstr("does not support ACF")));
+    return;
+  }
+  EXPECT_THAT(
+      compilation_provider()->Compile(kDefaultComputeCapability, kStandalonePtx,
+                                      "matching_fp", options),
+      absl_testing::IsOk());
 }
 
 GTEST_ALLOW_UNINSTANTIATED_PARAMETERIZED_TEST(CompilationProviderTest);
