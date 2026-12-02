@@ -301,18 +301,37 @@ std::vector<llvm::VecDesc> IntrinsicFunctionLib::VectorizationsImpl(
           vector_width * max_bit_width > options_.prefer_vector_width) {
         continue;
       }
-      llvm::VecDesc vec_desc = {
-          target_name,
-          vec_name,
-          llvm::ElementCount::getFixed(vector_width),
-          false,
-          intrinsic::StringInterner::Get().Intern(
-              math_func->GenerateMangledSimdPrefix(vector_types)),
-          std::nullopt};
-      vec_descs.push_back(vec_desc);
+      absl::string_view prefix = intrinsic::StringInterner::Get().Intern(
+          math_func->GenerateMangledSimdPrefix(vector_types));
+      CHECK_LE(target_name.size() + vec_name.size() + prefix.size(),
+               kMaxVecDescStringsLen);
+      llvm::EnumStringDef<llvm::VecDescData, 3> defs[1] = {
+          {{target_name, vec_name, prefix},
+           {llvm::ElementCount::getFixed(vector_width), false, std::nullopt}},
+      };
+      vec_desc_storage_.push_back(std::make_unique<VecDescStorage>(defs));
+      vec_descs.emplace_back((*vec_desc_storage_.back())[0]);
     }
   }
   return vec_descs;
+}
+
+void IntrinsicFunctionLib::AddVectorizableFunctions(
+    llvm::TargetLibraryInfoImpl& tli) {
+  size_t start_idx = vec_desc_storage_.size();
+  Vectorizations();
+  for (size_t i = start_idx; i < vec_desc_storage_.size(); ++i) {
+    tli.addVectorizableFunctions(*vec_desc_storage_[i]);
+  }
+}
+
+void IntrinsicFunctionLib::AddVectorizableFunctions(
+    llvm::TargetLibraryInfoImpl& tli, const llvm::Module& module) {
+  size_t start_idx = vec_desc_storage_.size();
+  Vectorizations(module);
+  for (size_t i = start_idx; i < vec_desc_storage_.size(); ++i) {
+    tli.addVectorizableFunctions(*vec_desc_storage_[i]);
+  }
 }
 
 void CreateDefinitionAndReplaceDeclaration(llvm::Module& module,

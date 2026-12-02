@@ -343,38 +343,41 @@ static constexpr absl::string_view kExpV16F32Sym = "__xla_cpu_ExpV16F32";
 static constexpr absl::string_view kExpV8F16Sym = "__xla_cpu_ExpV8F16";
 static constexpr absl::string_view kExpV16F16Sym = "__xla_cpu_ExpV16F16";
 
-std::vector<llvm::VecDesc> ExpVectorization() {
-  return {
-      {"expf", kExpV4F32Sym, llvm::ElementCount::getFixed(4), false,
-       GetVfabiPrefix(4), std::nullopt},
-      {"llvm.exp.f32", kExpV4F32Sym, llvm::ElementCount::getFixed(4), false,
-       GetVfabiPrefix(4), std::nullopt},
+llvm::EnumStrings<llvm::VecDescData, 3> ExpVectorization() {
+  static const llvm::EnumStringsStorage<llvm::VecDescData, 3, 10, 512>
+      kExpVecFuncs({
+          {{"expf", kExpV4F32Sym, GetVfabiPrefix(4)},
+           {llvm::ElementCount::getFixed(4), false, std::nullopt}},
+          {{"llvm.exp.f32", kExpV4F32Sym, GetVfabiPrefix(4)},
+           {llvm::ElementCount::getFixed(4), false, std::nullopt}},
 
-      {"expf", kExpV8F32Sym, llvm::ElementCount::getFixed(8), false,
-       GetVfabiPrefix(8), std::nullopt},
-      {"llvm.exp.f32", kExpV8F32Sym, llvm::ElementCount::getFixed(8), false,
-       GetVfabiPrefix(8), std::nullopt},
+          {{"expf", kExpV8F32Sym, GetVfabiPrefix(8)},
+           {llvm::ElementCount::getFixed(8), false, std::nullopt}},
+          {{"llvm.exp.f32", kExpV8F32Sym, GetVfabiPrefix(8)},
+           {llvm::ElementCount::getFixed(8), false, std::nullopt}},
 
-      {"expf", kExpV16F32Sym, llvm::ElementCount::getFixed(16), false,
-       GetVfabiPrefix(16), std::nullopt},
-      {"llvm.exp.f32", kExpV16F32Sym, llvm::ElementCount::getFixed(16), false,
-       GetVfabiPrefix(16), std::nullopt},
+          {{"expf", kExpV16F32Sym, GetVfabiPrefix(16)},
+           {llvm::ElementCount::getFixed(16), false, std::nullopt}},
+          {{"llvm.exp.f32", kExpV16F32Sym, GetVfabiPrefix(16)},
+           {llvm::ElementCount::getFixed(16), false, std::nullopt}},
 
-      {"expf", kExpV8F16Sym, llvm::ElementCount::getFixed(8), false,
-       GetVfabiPrefix(8), std::nullopt},
-      {"llvm.exp.f16", kExpV8F16Sym, llvm::ElementCount::getFixed(8), false,
-       GetVfabiPrefix(8), std::nullopt},
+          {{"expf", kExpV8F16Sym, GetVfabiPrefix(8)},
+           {llvm::ElementCount::getFixed(8), false, std::nullopt}},
+          {{"llvm.exp.f16", kExpV8F16Sym, GetVfabiPrefix(8)},
+           {llvm::ElementCount::getFixed(8), false, std::nullopt}},
 
-      {"expf", kExpV16F16Sym, llvm::ElementCount::getFixed(16), false,
-       GetVfabiPrefix(16), std::nullopt},
-      {"llvm.exp.f16", kExpV16F16Sym, llvm::ElementCount::getFixed(16), false,
-       GetVfabiPrefix(16), std::nullopt},
-  };
+          {{"expf", kExpV16F16Sym, GetVfabiPrefix(16)},
+           {llvm::ElementCount::getFixed(16), false, std::nullopt}},
+          {{"llvm.exp.f16", kExpV16F16Sym, GetVfabiPrefix(16)},
+           {llvm::ElementCount::getFixed(16), false, std::nullopt}},
+      });
+  return kExpVecFuncs;
 }
 
 }  // namespace
 
-std::vector<llvm::VecDesc> PolynomialApproximationsVectorization() {
+llvm::EnumStrings<llvm::VecDescData, 3>
+PolynomialApproximationsVectorization() {
   return ExpVectorization();
 }
 
