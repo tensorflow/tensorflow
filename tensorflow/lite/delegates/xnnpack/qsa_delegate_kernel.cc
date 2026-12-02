@@ -1724,7 +1724,6 @@ struct CacheUpdateAttributes {
   int k_update_ts_idx = 2;
   int v_update_ts_idx = 2;
   int token_index_offset_param_idx = 0;
-  int active_tokens_param_idx = 1;
   bool has_scale_k = false;
   float scale_k = 0.0f;
   bool has_scale_v = false;
@@ -1812,30 +1811,39 @@ bool ReadCacheUpdateAttributes(TfLiteContext* context,
          read_ts_idx("v_update_ts_idx", &attr->v_update_ts_idx) &&
          read_nonneg_int("token_index_offset_param_idx",
                          &attr->token_index_offset_param_idx) &&
-         read_nonneg_int("active_tokens_param_idx",
-                         &attr->active_tokens_param_idx) &&
          read_optional_scale("scale_k", &attr->has_scale_k, &attr->scale_k) &&
          read_optional_scale("scale_v", &attr->has_scale_v, &attr->scale_v);
 }
 
-inline int8_t QuantizeSymmetricInt8(float value, float inv_scale) {
+inline int8_t QuantizeSymmetricInt8(float value, float scale) {
   if (!std::isfinite(value)) {
     if (std::isnan(value)) {
       return 0;
     }
     return value > 0.0f ? int8_t{127} : int8_t{-128};
   }
-  const float scaled = std::clamp(value * inv_scale, -128.0f, 127.0f);
+  // Divide (rather than multiply by the reciprocal) to match the TFLite
+  // `QUANTIZE` kernel and the composite's decomposition bit for bit.
+  const float scaled = std::clamp(value / scale, -128.0f, 127.0f);
   return static_cast<int8_t>(std::roundf(scaled));
 }
 
+// Writes `update_tokens` quantized tokens into the cache.
+//
+// Ring-buffer mode writes token `t < update_length` into slot
+// `(token_offset + t) % cache_size`. Linear mode writes every update token `t`
+// into slot `token_offset + t` that is inside the cache, like the composite's
+// `DYNAMIC_UPDATE_SLICE` decomposition (including padded tokens past the valid
+// end position, which attention masks out). Unlike `DYNAMIC_UPDATE_SLICE`, the
+// start is never clamped, so a chunk running past the end of the cache cannot
+// shift onto (and overwrite) earlier valid slots, as in the GPU kernel.
 template <typename SrcT>
 void WriteQuantizedCacheSlice(const SrcT* src, int8_t* dst, int num_cache_heads,
                               int num_src_heads, int cache_size, int head_dim,
                               int update_tokens, int cache_ts_idx,
                               int update_ts_idx, bool is_ring_buffer,
-                              int token_offset, int active_tokens,
-                              int update_length, float inv_scale) {
+                              int token_offset, int update_length,
+                              float scale) {
   const int effective_tokens =
       is_ring_buffer ? std::min(update_tokens, std::max(0, update_length))
                      : update_tokens;
@@ -1854,36 +1862,34 @@ void WriteQuantizedCacheSlice(const SrcT* src, int8_t* dst, int num_cache_heads,
         if (dst_t < 0) {
           dst_t += cache_size;
         }
-      } else {
-        if (dst_t < 0 || dst_t >= cache_size || dst_t >= active_tokens) {
-          continue;
-        }
+      } else if (dst_t < 0 || dst_t >= cache_size) {
+        continue;
       }
       if (cache_ts_idx == 2 && update_ts_idx == 2) {
         const SrcT* s = src_head + static_cast<size_t>(t) * head_dim;
         int8_t* d = dst_head + static_cast<size_t>(dst_t) * head_dim;
         for (int i = 0; i < head_dim; ++i) {
-          d[i] = QuantizeSymmetricInt8(ToFloat(s[i]), inv_scale);
+          d[i] = QuantizeSymmetricInt8(ToFloat(s[i]), scale);
         }
       } else if (cache_ts_idx == 3 && update_ts_idx == 2) {
         const SrcT* s = src_head + static_cast<size_t>(t) * head_dim;
         for (int i = 0; i < head_dim; ++i) {
           dst_head[static_cast<size_t>(i) * cache_size + dst_t] =
-              QuantizeSymmetricInt8(ToFloat(s[i]), inv_scale);
+              QuantizeSymmetricInt8(ToFloat(s[i]), scale);
         }
       } else if (cache_ts_idx == 2 && update_ts_idx == 3) {
         int8_t* d = dst_head + static_cast<size_t>(dst_t) * head_dim;
         for (int i = 0; i < head_dim; ++i) {
           d[i] = QuantizeSymmetricInt8(
               ToFloat(src_head[static_cast<size_t>(i) * update_tokens + t]),
-              inv_scale);
+              scale);
         }
       } else {
         for (int i = 0; i < head_dim; ++i) {
           dst_head[static_cast<size_t>(i) * cache_size + dst_t] =
               QuantizeSymmetricInt8(
                   ToFloat(src_head[static_cast<size_t>(i) * update_tokens + t]),
-                  inv_scale);
+                  scale);
         }
       }
     }
@@ -1928,9 +1934,7 @@ class CacheUpdateKernel : public QsaDelegateKernel::Impl {
       return false;
     }
     const int min_params = std::max(attr.is_ring_buffer ? 4 : 0,
-                                    std::max(attr.token_index_offset_param_idx,
-                                             attr.active_tokens_param_idx) +
-                                        1);
+                                    attr.token_index_offset_param_idx + 1);
     if (NumElements(&params) < min_params) {
       return false;
     }
@@ -2062,7 +2066,6 @@ class CacheUpdateKernel : public QsaDelegateKernel::Impl {
 
     const int32_t* param_data = GetTensorData<int32_t>(&params);
     const int token_offset = param_data[attr_.token_index_offset_param_idx];
-    const int active_tokens = param_data[attr_.active_tokens_param_idx];
     const int update_length = attr_.is_ring_buffer ? param_data[3] : 0;
 
     auto dispatch = [&](const TfLiteTensor& src, const TfLiteTensor& cache,
@@ -2074,20 +2077,17 @@ class CacheUpdateKernel : public QsaDelegateKernel::Impl {
       const int cache_size = SizeOfDimension(&cache, cache_ts_idx);
       const int head_dim = SizeOfDimension(&cache, 5 - cache_ts_idx);
       const int update_tokens = SizeOfDimension(&src, update_ts_idx);
-      const float inv_scale = 1.0f / scale;
       int8_t* dst = GetTensorData<int8_t>(&out);
       if (src.type == kTfLiteFloat32) {
-        WriteQuantizedCacheSlice(GetTensorData<float>(&src), dst, cache_heads,
-                                 src_heads, cache_size, head_dim, update_tokens,
-                                 cache_ts_idx, update_ts_idx,
-                                 attr_.is_ring_buffer, token_offset,
-                                 active_tokens, update_length, inv_scale);
+        WriteQuantizedCacheSlice(
+            GetTensorData<float>(&src), dst, cache_heads, src_heads, cache_size,
+            head_dim, update_tokens, cache_ts_idx, update_ts_idx,
+            attr_.is_ring_buffer, token_offset, update_length, scale);
       } else {
-        WriteQuantizedCacheSlice(GetTensorData<uint16_t>(&src), dst,
-                                 cache_heads, src_heads, cache_size, head_dim,
-                                 update_tokens, cache_ts_idx, update_ts_idx,
-                                 attr_.is_ring_buffer, token_offset,
-                                 active_tokens, update_length, inv_scale);
+        WriteQuantizedCacheSlice(
+            GetTensorData<uint16_t>(&src), dst, cache_heads, src_heads,
+            cache_size, head_dim, update_tokens, cache_ts_idx, update_ts_idx,
+            attr_.is_ring_buffer, token_offset, update_length, scale);
       }
     };
 
