@@ -457,6 +457,8 @@ class PriorityTaskQueue {
         env_(env) {}
 
   // If queue has capacity, adds task to queue and returns OK.
+  // If task is larger than max_queue_depth_, returns InvalidArgumentError
+  // without evicting any task.
   // If queue doesn't have capacity:
   // - If task has higher criticality than lowest criticality task in queue,
   //   evicts lowest criticality tasks until there is capacity, adds task to
@@ -466,11 +468,20 @@ class PriorityTaskQueue {
   // supported.
   absl::Status AddTask(std::unique_ptr<TaskType>* task,
                        uint64_t start_time_micros) {
+    // A task larger than the whole queue can never be admitted, so reject it
+    // with a permanent error before evicting lower-priority tasks on its
+    // behalf.
+    if ((*task)->size() > max_queue_depth_) {
+      return absl::InvalidArgumentError(absl::StrFormat(
+          "Task size %zu is larger than the max queue depth %zu.",
+          (*task)->size(), max_queue_depth_));
+    }
+
     QueueEntry new_task_entry;
     new_task_entry.criticality = GetCriticality(**task);
     new_task_entry.start_time_micros = start_time_micros;
 
-    while (current_queue_size_ + (*task)->size() > max_queue_depth_ &&
+    while ((*task)->size() > max_queue_depth_ - current_queue_size_ &&
            !tasks_.empty()) {
       // Evict if necessary
       auto it = std::prev(tasks_.end());
@@ -497,13 +508,10 @@ class PriorityTaskQueue {
       }
     }
 
-    if (current_queue_size_ + (*task)->size() > max_queue_depth_) {
-      return absl::UnavailableError(absl::StrFormat(
-          "The priority queue to which this task was submitted is full; "
-          "task size %zu is larger than the max queue depth %zu.",
-          (*task)->size(), max_queue_depth_));
-    }
-
+    // The task fits at this point: the loop only exits without returning when
+    // there is room for the task or the queue is empty, and an empty queue has
+    // room for any task that passed the size check above.
+    DCHECK_LE((*task)->size(), max_queue_depth_ - current_queue_size_);
     new_task_entry.task = std::move(*task);
     AddEntryInternal(std::move(new_task_entry));
     return absl::OkStatus();
