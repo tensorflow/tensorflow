@@ -840,12 +840,10 @@ absl::StatusOr<std::unique_ptr<PjRtCpuExecutable>> PjRtCpuRawClient::Compile(
                          std::move(options), topology, process_index);
 }
 
-absl::StatusOr<std::unique_ptr<PjRtExecutable>>
-PjRtCpuRawClient::CompileAheadOfTime(const XlaComputation& computation,
-                                     CompileOptions options,
-                                     const CpuTopologyDescription& topology,
-                                     int process_index,
-                                     const AotCompilationOptions& aot_options) {
+absl::StatusOr<PjRtExecutableRef> PjRtCpuRawClient::CompileAheadOfTime(
+    const XlaComputation& computation, CompileOptions options,
+    const CpuTopologyDescription& topology, int process_index,
+    const AotCompilationOptions& aot_options) {
   std::vector<const Shape*> argument_layout_pointers;
   ABSL_RETURN_IF_ERROR(ResolveXlaComputationLayouts(computation, options,
                                                argument_layout_pointers));

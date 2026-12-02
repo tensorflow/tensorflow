@@ -59,9 +59,6 @@ using KernelArg = std::variant<DeviceAddressBase, TensorMap, int64_t>;
 // A virtual base class for passing kernel arguments to a stream executor APIs.
 class KernelArgs {
  public:
-  template <typename T>
-  using IsKernelArgs = std::enable_if_t<std::is_base_of<KernelArgs, T>::value>;
-
   enum class Kind {
     // A list of type-erased DeviceAddressBase pointers to on-device memory.
     // This type of kernel arguments used only when the kernel has to do its own
@@ -274,7 +271,8 @@ class KernelArgsPackedArrayBase : public KernelArgs {
 // Kernel arguments LLVM-style RTTI library
 //===----------------------------------------------------------------------===//
 
-template <class T, KernelArgs::IsKernelArgs<T>* = nullptr>
+template <class T>
+  requires std::is_base_of_v<KernelArgs, T>
 T* Cast(KernelArgs* args) {
   CHECK(T::classof(args)) << "Invalid arguments casting to a destination type: "
                           << typeid(T).name();
@@ -282,7 +280,8 @@ T* Cast(KernelArgs* args) {
   return static_cast<const T*>(args);
 }
 
-template <class T, KernelArgs::IsKernelArgs<T>* = nullptr>
+template <class T>
+  requires std::is_base_of_v<KernelArgs, T>
 const T* Cast(const KernelArgs* args) {
   CHECK(T::classof(args)) << "Invalid arguments casting to a destination type: "
                           << typeid(T).name();
@@ -290,13 +289,15 @@ const T* Cast(const KernelArgs* args) {
   return static_cast<const T*>(args);
 }
 
-template <class T, KernelArgs::IsKernelArgs<T>* = nullptr>
+template <class T>
+  requires std::is_base_of_v<KernelArgs, T>
 const T* DynCast(const KernelArgs* args) {
   CHECK(args != nullptr) << "Casted arguments must be not null";
   return T::classof(args) ? static_cast<const T*>(args) : nullptr;
 }
 
-template <class T, KernelArgs::IsKernelArgs<T>* = nullptr>
+template <class T>
+  requires std::is_base_of_v<KernelArgs, T>
 const T* DynCastOrNull(const KernelArgs* args) {
   return args && T::classof(args) ? static_cast<const T*>(args) : nullptr;
 }

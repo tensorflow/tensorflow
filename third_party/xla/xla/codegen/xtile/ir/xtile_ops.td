@@ -316,6 +316,102 @@ def KernelEpochOp : XTile_Op<"kernel_epoch", [
   let hasVerifier = 1;
 }
 
+def BarrierOp : XTile_Op<"barrier"> {
+  let summary = "Syncs this program with the matching programs on peer GPUs.";
+  let description = [{
+    Signals matching programs on peer GPUs and waits for their signals so
+    earlier writes are visible to peers after the barrier. Mirrors
+    `triton_xla.block_barrier`; `world_size` is the size of `signal_buffers`.
+
+    The signal value is `epoch + barrier_index`, where `epoch` comes from
+    `xtile.kernel_epoch` and each barrier takes the next index (0, 1, ...).
+
+    `barrier_mode` picks the peers (full rules on `triton_xla.block_barrier`):
+    - `symmetric`: `pid` syncs with `pid` on every GPU (`signal_slot` omitted,
+      `signal_stride = 0`).
+    - `consumer_symmetric`, `producer_symmetric`, `pairwise_symmetric`:
+      programs `signal_stride` apart share a tile, identified by `signal_slot`
+      in `[0, world_size)` (`signal_stride > 0` and `signal_slot` required).
+
+    May sit in nested regions (not inside loops, since `barrier_index` is
+    static) and must use the entry function's signal buffer and rank. Barriers
+    on the same program cannot mix `pairwise_symmetric` or `consumer_symmetric`
+    with another mode or a different `signal_stride`. Declares no memory
+    effects (MLIR assumes unknown effects).
+
+    Example (2 GPUs):
+
+    ```mlir
+    xtile.barrier %signal, %rank, %epoch, %slot <barrier_mode =
+        pairwise_symmetric, signal_stride = 8, barrier_index = 0>
+        : memref<2xi64>
+    ```
+  }];
+  let arguments = (ins
+    MemRefRankOf<[I64], [1]>:$signal_buffers,
+    Index:$rank,
+    Index:$epoch,
+    Optional<Index>:$signal_slot,
+    XTile_BarrierModeAttr:$barrier_mode,
+    DefaultValuedOptionalAttr<ConfinedAttr<I64Attr, [IntNonNegative]>, "0">:
+        $signal_stride,
+    ConfinedAttr<I64Attr, [IntNonNegative]>:$barrier_index
+  );
+  let results = (outs);
+  let assemblyFormat = [{
+    $signal_buffers `,` $rank `,` $epoch (`,` $signal_slot^)? prop-dict
+    attr-dict `:` type($signal_buffers)
+  }];
+  let hasVerifier = 1;
+}
+
+def PhaseOp : XTile_Op<"phase", [
+    HasParent<"EntryFuncOp">, NoTerminator, RecursiveMemoryEffects,
+    SingleBlock]> {
+  let summary = "One phase of a kernel that runs in stages.";
+  let description = [{
+    Holds the ops of one phase of a staged kernel. Phases pass data to each
+    other only through memory. An `xtile.barrier` goes between two phases when
+    the later one reads what the earlier one wrote on a peer GPU; it orders
+    memory only between the programs synced by its `barrier_mode`.
+
+    Only programs with a pid in `[pid_offset, pid_offset + num_pids)` run the
+    body. The block argument is the phase-local pid, `pid - pid_offset`. For
+    example, with `pid_offset = 8` and `num_pids = 4`, pids in `[8, 12)` run
+    with local pids in `[0, 4)` (e.g., pid `10` gets local pid `2`), while
+    pids in `[0, 8)` and `[12, grid_size)` skip it.
+
+    The body may use values defined above it (buffers, rank, epoch), but it
+    should use the block argument instead of the entry function's pid. Phases
+    sit directly in the entry function, so they never nest. Lowering always
+    inlines the body.
+
+    `output_tiles` (one tile per root) and `num_tiles_per_pid` (tiles per pid
+    in this phase) record the tiling of a tiled phase; both are omitted on
+    barrier phases.
+
+    Example:
+
+    ```mlir
+    xtile.phase <pid_offset = 0, num_pids = 4, output_tiles = [array<i64: 16>], num_tiles_per_pid = 2> {
+    ^bb0(%local_pid: index):
+      ...
+    }
+    ```
+  }];
+  let arguments = (ins
+    ConfinedAttr<I64Attr, [IntNonNegative]>:$pid_offset,
+    ConfinedAttr<I64Attr, [IntPositive]>:$num_pids,
+    OptionalAttr<TypedArrayAttrBase<DenseI64ArrayAttr,
+        "list of tile sizes, one per root">>:$output_tiles,
+    OptionalAttr<ConfinedAttr<I64Attr, [IntPositive]>>:$num_tiles_per_pid
+  );
+  let results = (outs);
+  let regions = (region SizedRegion<1>:$region);
+  let assemblyFormat = "prop-dict $region attr-dict";
+  let hasVerifier = 1;
+}
+
 def MemRefBitcastOp : XTile_Op<"memref_bitcast",
                                [Pure, SameOperandsAndResultShape]> {
   let summary = "Reinterprets the element type of a memref.";

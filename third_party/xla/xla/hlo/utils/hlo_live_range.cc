@@ -350,133 +350,195 @@ HloLiveRange::LogicalTime HloLiveRange::GetLastUsageTime(
   return end_time;
 }
 
-void HloLiveRange::CalculateBufferStartEndMap() {
-  for (const auto& entry : instruction_schedule_) {
-    const HloInstruction& instruction = *entry.first;
-    const HloComputation* computation = instruction.parent();
+namespace {
 
-    // Parameters are defined at the beginning of the computation. This prevents
-    // any instruction that's scheduled before the parameter clobbers the
-    // parameter's buffer.
-    LogicalTime start_time = (instruction.opcode() == HloOpcode::kParameter)
-                                 ? computation_span_times_[computation].start
-                                 : entry.second;
+// Returns true if `position` is an output subshape `{1, ...}` on an
+// async-start or async-update instruction.
+bool IsAsyncOutputPosition(const HloPosition& position) {
+  const HloOpcode opcode = position.instruction->opcode();
+  return (opcode == HloOpcode::kAsyncStart ||
+          opcode == HloOpcode::kAsyncUpdate) &&
+         !position.index.empty() && position.index.front() == 1;
+}
 
-    // If an instruction lives out, the live range of the instruction should be
-    // extended to the end of the computation.
-    LogicalTime definition_end_time =
-        instruction.IsRoot() ? computation_span_times_[computation].end
-                             : entry.second;
+}  // namespace
 
-    // If the instruction is in an asynchronous context, adjust its live range
-    // to cover the async window precisely:
-    //   - end_time is extended to the async-done instruction so the buffer
-    //     remains live for the full async duration.
-    //   - start_time is tightened to the first-fully-bound instruction
-    //     (async-start for standard chains, async-update for late-binding
-    //     chains), because FlattenSchedule inlines the async computation
-    //     immediately before that instruction and the inner buffer is not live
-    //     before it fires.
-    auto async_context_it = computations_in_async_context_.find(computation);
-    if (async_context_it != computations_in_async_context_.end()) {
-      const HloComputation* async_context = async_context_it->second;
-      // Only the async-wrapped computation itself (not computations reached
-      // transitively through a nested kCall/kConditional/kWhile inside it)
-      // gets its start_time tightened to the first-fully-bound caller below.
-      // computations_in_async_context_ maps every computation in the async
-      // subtree to the same async_context, so without this check a value
-      // defined deep inside a nested call (e.g. reachable via kCall from the
-      // async-wrapped computation) would have its start_time forced all the
-      // way to the outer async-start/async-update's schedule time, which can
-      // land after other instructions in that same nested computation have
-      // already used the value, producing an inconsistent (too-late) start.
-      const bool is_async_wrapped_computation = computation == async_context;
-      // async_context can have multiple callers when the same async-wrapped
-      // computation is shared by several async-start/update instructions
-      // (e.g. one outside and one inside a while loop). FlattenSchedule only
-      // ever inlines the computation once, at whichever caller the schedule
-      // walk reaches first, so we take the minimum schedule time across all
-      // first-fully-bound callers below. This is deterministic (unlike
-      // picking an arbitrary caller from caller_instructions(), which is
-      // returned in no particular order) and never overshoots the schedule
-      // position the instructions were actually flattened at, which would
-      // otherwise push start_time past definition_end_time.
-      std::optional<LogicalTime> tightened_start_time;
-      for (const HloInstruction* caller :
-           async_context->caller_instructions()) {
-        if (caller->IsAsynchronous()) {
-          const HloInstruction* async_done = nullptr;
-          if (caller->opcode() == HloOpcode::kAsyncStart ||
-              caller->opcode() == HloOpcode::kAsyncUpdate) {
-            async_done = caller->async_chain_done();
-          } else if (caller->opcode() == HloOpcode::kAsyncDone) {
-            async_done = caller;
-          }
-          if (async_done != nullptr) {
-            auto async_done_it = instruction_schedule_.find(async_done);
-            if (async_done_it != instruction_schedule_.end()) {
-              definition_end_time =
-                  std::max(definition_end_time, async_done_it->second);
-            } else {
-              definition_end_time =
-                  std::max(definition_end_time,
-                           computation_span_times_[computation].end);
-            }
-          } else {
-            definition_end_time = std::max(
-                definition_end_time, computation_span_times_[computation].end);
-          }
-          // Track the earliest first-fully-bound caller's schedule time.
-          // FlattenSchedule inlines the async computation's instructions
-          // immediately before the first-fully-bound instruction (async-start
-          // for standard chains, async-update for late-binding chains) that
-          // actually triggers the flattening. The inner buffer is not live
-          // before that point.
-          absl::StatusOr<bool> is_first_fully_bound =
-              hlo_instruction_utils::async::IsFirstFullyBound(caller);
-          if (is_first_fully_bound.ok() && *is_first_fully_bound) {
-            auto first_bound_it = instruction_schedule_.find(caller);
-            if (first_bound_it != instruction_schedule_.end()) {
-              tightened_start_time = std::min(
-                  first_bound_it->second,
-                  tightened_start_time.value_or(first_bound_it->second));
-            }
-          }
+absl::flat_hash_map<const HloComputation*, HloLiveRange::AsyncComputationBounds>
+HloLiveRange::BuildAsyncComputationBounds() const {
+  // Computes a conservative `[earliest_first_fully_bound, latest_async_done]`
+  // window across all async callers of `async_context`. When an async-wrapped
+  // computation is shared by multiple callers, FlattenSchedule inlines it once
+  // at the earliest caller and shares one HloValue per inner instruction;
+  // spanning [min_start, max_end] keeps inner buffers safely live across all
+  // launches (even across gaps between launches) until FlattenCallGraph clones
+  // callees for tighter per-callsite lifetimes. Cached per unique
+  // `async_context` because nested callees share the same entry.
+  auto compute_context_bounds =
+      [this](const HloComputation* async_context) -> AsyncComputationBounds {
+    AsyncComputationBounds ctx;
+    for (const HloInstruction* caller : async_context->caller_instructions()) {
+      if (!caller->IsAsynchronous()) {
+        continue;
+      }
+      // Extend the async window to `async-done` (if present and scheduled) so
+      // inner buffers stay live for the full async execution duration.
+      if (const HloInstruction* async_done = caller->async_chain_done();
+          async_done != nullptr) {
+        if (auto done_it = instruction_schedule_.find(async_done);
+            done_it != instruction_schedule_.end()) {
+          ctx.end_time =
+              std::max(done_it->second, ctx.end_time.value_or(done_it->second));
         }
       }
-      if (is_async_wrapped_computation && tightened_start_time.has_value()) {
-        // Cap by definition_end_time (computed above) so that a late-binding
-        // caller's schedule time (e.g. an async-update) never lands past
-        // this instruction's own (already-correct) end, which would
-        // otherwise push start past end.
-        start_time = std::min(*tightened_start_time, definition_end_time);
+      // FlattenSchedule inlines the async computation once, right before the
+      // earliest first-fully-bound caller; take the minimum across callers so
+      // shared callees stay deterministic.
+      absl::StatusOr<bool> is_first_fully_bound =
+          hlo_instruction_utils::async::IsFirstFullyBound(caller);
+      if (!is_first_fully_bound.ok() || !*is_first_fully_bound) {
+        continue;
       }
-      VLOG(2) << "Setting the definition end time for op in async context: "
-              << definition_end_time;
-      VLOG(2) << "Setting the definition start time for op in async context: "
-              << start_time;
+      if (auto caller_it = instruction_schedule_.find(caller);
+          caller_it != instruction_schedule_.end()) {
+        ctx.start_time = std::min(caller_it->second,
+                                  ctx.start_time.value_or(caller_it->second));
+      }
+    }
+    return ctx;
+  };
+
+  absl::flat_hash_map<const HloComputation*, AsyncComputationBounds>
+      context_bounds;
+  absl::flat_hash_map<const HloComputation*, AsyncComputationBounds> bounds;
+  bounds.reserve(computations_in_async_context_.size());
+  std::vector<std::pair<const HloComputation*, const HloComputation*>>
+      async_computations(computations_in_async_context_.begin(),
+                         computations_in_async_context_.end());
+  absl::c_sort(async_computations, [](const auto& lhs, const auto& rhs) {
+    return lhs.first->unique_id() < rhs.first->unique_id();
+  });
+  for (const auto& [computation, async_context] : async_computations) {
+    auto [ctx_it, inserted] = context_bounds.try_emplace(async_context);
+    if (inserted) {
+      ctx_it->second = compute_context_bounds(async_context);
+    }
+    const AsyncComputationBounds& ctx = ctx_it->second;
+    const LogicalTime computation_end =
+        computation_span_times_.at(computation).end;
+    const LogicalTime end_time = ctx.end_time.has_value()
+                                     ? std::max(computation_end, *ctx.end_time)
+                                     : computation_end;
+    // Only the async-wrapped computation itself (not computations reached
+    // transitively through a nested kCall/kConditional/kWhile inside it)
+    // tightens its start_time to the first-fully-bound caller. Cap by end_time
+    // so a late-binding caller without a scheduled async-done never pushes
+    // start past end.
+    const std::optional<LogicalTime> start_time =
+        computation == async_context && ctx.start_time.has_value()
+            ? std::optional<LogicalTime>(std::min(*ctx.start_time, end_time))
+            : std::nullopt;
+    bounds.emplace(computation, AsyncComputationBounds{start_time, end_time});
+  }
+  return bounds;
+}
+
+HloLiveRange::LogicalTime HloLiveRange::ComputeValueStartTime(
+    const HloValue& value,
+    const absl::flat_hash_map<const HloComputation*, AsyncComputationBounds>&
+        async_bounds) const {
+  // Anchor `start_time` at `defining_position()` rather than taking the
+  // minimum over all `value.positions()`: non-defining `kParameter` positions
+  // in shared or nested callees can be flattened earlier than the argument's
+  // actual definition. Parameters start at the computation's beginning so
+  // instructions scheduled before the parameter cannot clobber its buffer.
+  const HloPosition& defining_pos = value.defining_position();
+  const HloComputation* def_comp = defining_pos.instruction->parent();
+  LogicalTime start_time =
+      defining_pos.instruction->opcode() == HloOpcode::kParameter
+          ? computation_span_times_.at(def_comp).start
+          : instruction_schedule_.at(defining_pos.instruction);
+
+  auto async_it = async_bounds.find(def_comp);
+  if (async_it == async_bounds.end()) {
+    return start_time;
+  }
+  if (async_it->second.start_time.has_value()) {
+    start_time = *async_it->second.start_time;
+  }
+
+  // An early-bound async output already occupies subshape {1, ...}
+  // on kAsyncStart (or an earlier kAsyncUpdate) even when FlattenSchedule
+  // defers inlining the async body until a later first-fully-bound
+  // kAsyncUpdate.  Without clamping, BufferAssigner treats the output buffer
+  // as dead during [async-start, async-update) and can alias it with ops
+  // in between.
+  for (const HloPosition& position :
+       absl::Span<const HloPosition>(value.positions()).subspan(1)) {
+    if (!IsAsyncOutputPosition(position)) {
+      continue;
+    }
+    if (auto pos_it = instruction_schedule_.find(position.instruction);
+        pos_it != instruction_schedule_.end()) {
+      start_time = std::min(start_time, pos_it->second);
+    }
+  }
+  return start_time;
+}
+
+std::pair<HloLiveRange::LogicalTime, HloPosition>
+HloLiveRange::ComputeValueEndTimeAndPosition(
+    const HloInstruction& instruction, const HloValue& value,
+    LogicalTime definition_end_time) const {
+  auto [end_time, end_position] =
+      ComputeValueLiveRangeEnd(value, definition_end_time);
+  const HloComputation* computation = instruction.parent();
+  const HloModule& module = *computation->parent();
+  // Readonly entry parameters (parameters that don't alias) live across the
+  // whole computation.
+  if (instruction.opcode() == HloOpcode::kParameter &&
+      computation == module.entry_computation() &&
+      !module.input_output_alias_config().ParameterHasAlias(
+          instruction.parameter_number(), value.index())) {
+    end_time = schedule_end_time();
+  } else {
+    end_time = std::max(end_time, GetLastUsageTime(value));
+  }
+  return {end_time, end_position};
+}
+
+void HloLiveRange::CalculateBufferStartEndMap() {
+  const absl::flat_hash_map<const HloComputation*, AsyncComputationBounds>
+      async_bounds = BuildAsyncComputationBounds();
+  for (LogicalTime schedule_time = 0;
+       schedule_time < flattened_instruction_sequence_.size();
+       ++schedule_time) {
+    const HloInstruction& instruction =
+        *flattened_instruction_sequence_.instructions()[schedule_time];
+    const HloComputation* computation = instruction.parent();
+
+    // Root instructions live out to the end of their computation; instructions
+    // inside an async context stay live at least through `async-done`.
+    LogicalTime definition_end_time =
+        instruction.IsRoot() ? computation_span_times_.at(computation).end
+                             : schedule_time;
+    if (auto async_it = async_bounds.find(computation);
+        async_it != async_bounds.end() &&
+        async_it->second.end_time.has_value()) {
+      definition_end_time =
+          std::max(definition_end_time, *async_it->second.end_time);
     }
 
     for (const HloValue* value :
          GetValuesDefined(&instruction, alias_analysis_.dataflow_analysis())) {
-      auto [end_time, end_position] =
-          ComputeValueLiveRangeEnd(*value, definition_end_time);
-      LiveRangeBounds live_range{start_time, end_time, end_position};
-
-      // Readonly entry parameters (parameters that don't alias) live across
-      // whole computation.
-      const HloModule& module = *computation->parent();
-      if (instruction.opcode() == HloOpcode::kParameter &&
-          computation == module.entry_computation() &&
-          !module.input_output_alias_config().ParameterHasAlias(
-              instruction.parameter_number(), value->index())) {
-        live_range.end = schedule_end_time();
-      } else {
-        live_range.end = std::max(live_range.end, GetLastUsageTime(*value));
-      }
-
-      CHECK_LE(live_range.start, live_range.end) << instruction.ToString();
-      CHECK(buffer_live_ranges_.insert({value, live_range}).second);
+      const LogicalTime start_time =
+          ComputeValueStartTime(*value, async_bounds);
+      auto [end_time, end_position] = ComputeValueEndTimeAndPosition(
+          instruction, *value, definition_end_time);
+      CHECK_LE(start_time, end_time) << instruction.ToString();
+      CHECK(buffer_live_ranges_
+                .insert({value,
+                         LiveRangeBounds{start_time, end_time, end_position}})
+                .second);
     }
   }
 }

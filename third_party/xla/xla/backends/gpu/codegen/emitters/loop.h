@@ -37,9 +37,12 @@ namespace gpu {
 // Generic loop fusion.
 class LoopFusion final : public MlirKernelEmitter {
  public:
-  explicit LoopFusion(const HloFusionAnalysis& analysis)
+  explicit LoopFusion(
+      const HloFusionAnalysis& analysis,
+      std::optional<int64_t> max_threads_per_block = std::nullopt)
       : analysis_(analysis),
-        unroll_factor_(ComputeLoopFusionConfig(analysis)) {}
+        unroll_factor_(ComputeLoopFusionConfig(analysis)),
+        max_threads_per_block_(max_threads_per_block) {}
   LaunchDimensions launch_dimensions() const override;
   int unroll_factor() const override { return unroll_factor_; }
   bool WritesOutputsContiguously() const override { return true; }
@@ -70,6 +73,7 @@ class LoopFusion final : public MlirKernelEmitter {
  private:
   const HloFusionAnalysis& analysis_;
   int unroll_factor_;
+  std::optional<int64_t> max_threads_per_block_;
 };
 
 }  // namespace gpu

@@ -17,6 +17,7 @@ the License.
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -175,6 +176,34 @@ class HloLiveRange {
   // Returns the time of the last use of a value.
   LogicalTime GetLastUsageTime(const HloValue& value) const;
 
+  // Per-computation live-range adjustments for computations executing inside an
+  // async context.
+  struct AsyncComputationBounds {
+    // Earliest first-fully-bound caller time (set only for the async-wrapped
+    // computation itself, not nested callees).
+    std::optional<LogicalTime> start_time;
+    // Latest async-done (or computation end) time across all async callers.
+    std::optional<LogicalTime> end_time;
+  };
+
+  // Precomputes async live-range bounds for each computation in
+  // `computations_in_async_context_`.
+  absl::flat_hash_map<const HloComputation*, AsyncComputationBounds>
+  BuildAsyncComputationBounds() const;
+
+  // Computes the earliest time `value` becomes live across all its
+  // `HloPosition`s.
+  LogicalTime ComputeValueStartTime(
+      const HloValue& value,
+      const absl::flat_hash_map<const HloComputation*, AsyncComputationBounds>&
+          async_bounds) const;
+
+  // Computes the latest time `value` remains live and the position where its
+  // live range ends.
+  std::pair<LogicalTime, HloPosition> ComputeValueEndTimeAndPosition(
+      const HloInstruction& instruction, const HloValue& value,
+      LogicalTime definition_end_time) const;
+
   // Based on the flattened schedule, calculate the start and end of each
   // buffer.
   void CalculateBufferStartEndMap();
@@ -270,6 +299,10 @@ class HloLiveRange {
   absl::flat_hash_map<const HloComputation*, LiveRangeBounds>
       computation_span_times_;
   absl::flat_hash_map<const HloValue*, LiveRangeBounds> buffer_live_ranges_;
+
+  // Maps each computation inside an async call tree to its enclosing
+  // async-wrapped computation. Computations not in an async context are absent
+  // from the map.
   absl::flat_hash_map<const HloComputation*, const HloComputation*>
       computations_in_async_context_;
   absl::flat_hash_set<absl::string_view> execution_threads_;

@@ -114,7 +114,7 @@ class PjRtCApiPhaseCompiler : public PjRtPhaseCompiler {
 
   // Compiles the 'computation' and returns a 'PjRtExecutable'. The returned
   // PjRtExecutable must be loaded by a compatible client before execution.
-  absl::StatusOr<std::unique_ptr<PjRtExecutable>> Compile(
+  absl::StatusOr<PjRtExecutableRef> Compile(
       CompileOptions options, const XlaComputation& computation,
       const PjRtTopologyDescription& topology, PjRtClient* client) override {
     return absl::UnimplementedError(
@@ -122,7 +122,7 @@ class PjRtCApiPhaseCompiler : public PjRtPhaseCompiler {
   }
 
   // Variant of `Compile` that accepts an MLIR module.
-  absl::StatusOr<std::unique_ptr<PjRtExecutable>> Compile(
+  absl::StatusOr<PjRtExecutableRef> Compile(
       CompileOptions options, MaybeOwningMlirModule module,
       const PjRtTopologyDescription& topology, PjRtClient* client) override {
     return absl::UnimplementedError(
@@ -148,7 +148,7 @@ class PjRtCApiPhaseCompiler : public PjRtPhaseCompiler {
   // execution. The entrypoint relocatable must have been compiled with
   // is_entrypoint set to true, while dependencies must have been compiled with
   // is_entrypoint set to false.
-  absl::StatusOr<std::unique_ptr<PjRtExecutable>> LinkRelocatables(
+  absl::StatusOr<PjRtExecutableRef> LinkRelocatables(
       CompileOptions options, const PjRtTopologyDescription& topology,
       std::shared_ptr<const PjRtRelocatable> entrypoint,
       std::vector<std::shared_ptr<const PjRtRelocatable>> dependencies)

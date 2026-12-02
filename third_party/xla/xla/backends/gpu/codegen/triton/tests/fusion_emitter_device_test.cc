@@ -112,12 +112,8 @@ class TritonEmitterTest
       public XTileTestBase {
  public:
   DebugOptions GetDebugOptionsForTest() const override {
-    // TODO: b/509502550 - remove the flag and disable tests that use
-    // multi-output fusions when removing the feature.
     DebugOptions debug_options = HloInterpreterReferenceMixin<
         GpuPjRtCodegenTest>::GetDebugOptionsForTest();
-    debug_options.set_xla_gpu_unsupported_enable_triton_multi_output_fusion(
-        true);
     debug_options.set_xla_gpu_experimental_disable_binary_libraries(true);
     return debug_options;
   }
@@ -2460,12 +2456,6 @@ TEST_F(TritonEmitterTest, RocmWavesPerEuZeroOmitsAttribute) {
 
 class ScanTritonEmitterTest : public TritonEmitterTest {
  protected:
-  DebugOptions GetDebugOptionsForTest() const override {
-    DebugOptions debug_options = TritonEmitterTest::GetDebugOptionsForTest();
-    debug_options.set_xla_gpu_experimental_enable_triton_scan(true);
-    return debug_options;
-  }
-
   // Returns arguments for the entry computation of `module` filled with small
   // integers. All intermediate scan results are then exactly representable in
   // the parameter type, so that the results match the interpreter reference

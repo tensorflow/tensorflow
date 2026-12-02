@@ -1336,7 +1336,8 @@ TEST(CubSortThunkEmitterDevicelessTest, InvalidParamsReturnErrors) {
                 StatusIs(absl::StatusCode::kInvalidArgument,
                          HasSubstr("scratch buffer")));
   }
-  // Overlapping keys.in / keys.out (violates __restrict__).
+  // Overlapping keys.in / keys.out (out-of-place kernels require non-aliasing
+  // buffers).
   {
     TestCubSortCallSpec p = base_keys_params();
     p.keys.out.slice = p.keys.in.slice;

@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <vector>
 
 #include "absl/status/status.h"
@@ -64,6 +65,9 @@ class ThreadBlockSpecializedFusion : public KernelFusionInterface {
     Kind kind = Kind::kLeaf;
     const HloFusionInstruction* fusion = nullptr;
     LaunchDimensions launch_dims;
+    // Upper bound on threads per block for leaf `LoopFusion` sub-kernels,
+    // propagated from the outer CTA width.
+    std::optional<int64_t> max_threads_per_block;
     std::vector<int64_t> input_arg_indices;
     std::vector<int64_t> output_arg_indices;
     std::vector<NestedKernelSpec> children;
@@ -72,7 +76,8 @@ class ThreadBlockSpecializedFusion : public KernelFusionInterface {
   explicit ThreadBlockSpecializedFusion(const HloFusionAnalysis& analysis);
 
   static std::unique_ptr<MlirKernelEmitter> CreateNativeNestedEmitter(
-      const HloFusionAnalysis& nested_analysis);
+      const HloFusionAnalysis& nested_analysis,
+      std::optional<int64_t> max_threads_per_block = std::nullopt);
 
   LaunchDimensions launch_dimensions() const override {
     return root_spec_.launch_dims;

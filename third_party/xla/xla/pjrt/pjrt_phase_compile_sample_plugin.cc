@@ -391,21 +391,17 @@ absl::Status SamplePhaseCompiler::RegisterAllPhases() {
   return RegisterPhase(std::string(kPhaseName), std::move(phase_functions));
 }
 
-absl::StatusOr<std::unique_ptr<xla::PjRtExecutable>>
-SamplePhaseCompiler::Compile(xla::CompileOptions options,
-                             const xla::XlaComputation& computation,
-                             const xla::PjRtTopologyDescription& topology,
-                             xla::PjRtClient* client) {
+absl::StatusOr<xla::PjRtExecutableRef> SamplePhaseCompiler::Compile(
+    xla::CompileOptions options, const xla::XlaComputation& computation,
+    const xla::PjRtTopologyDescription& topology, xla::PjRtClient* client) {
   return absl::UnimplementedError(
       "Compile with XlaComputation is not implemented for sample phase "
       "compiler.");
 }
 
-absl::StatusOr<std::unique_ptr<xla::PjRtExecutable>>
-SamplePhaseCompiler::Compile(xla::CompileOptions options,
-                             xla::MaybeOwningMlirModule module,
-                             const xla::PjRtTopologyDescription& topology,
-                             xla::PjRtClient* client) {
+absl::StatusOr<xla::PjRtExecutableRef> SamplePhaseCompiler::Compile(
+    xla::CompileOptions options, xla::MaybeOwningMlirModule module,
+    const xla::PjRtTopologyDescription& topology, xla::PjRtClient* client) {
   return absl::UnimplementedError(
       "Compile with MLIR module is not implemented for sample phase "
       "compiler.");

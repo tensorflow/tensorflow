@@ -575,3 +575,177 @@ xtile.entry_func @duplicate_kernel_epoch(%signal: memref<2xi64>,
   %epoch1 = xtile.kernel_epoch %signal, %rank, %tile_id : memref<2xi64>
   xtile.return
 }
+
+// -----
+
+xtile.entry_func @barrier_symmetric_and_producer(%s: memref<2xi64>, %r: index, %p: index) attributes {has_rank, has_signal_buffer} {
+  %e = xtile.kernel_epoch %s, %r, %p : memref<2xi64>
+  xtile.barrier %s, %r, %e <barrier_mode = symmetric, barrier_index = 0> : memref<2xi64>
+  xtile.barrier %s, %r, %e, %p <barrier_mode = producer_symmetric, signal_stride = 8, barrier_index = 1> : memref<2xi64>
+  xtile.return }
+xtile.entry_func @barrier_pairwise(%s: memref<2xi64>, %r: index, %p: index) attributes {has_rank, has_signal_buffer} {
+  %e = xtile.kernel_epoch %s, %r, %p : memref<2xi64>
+  %cond = arith.cmpi eq, %p, %r : index
+  scf.if %cond { xtile.barrier %s, %r, %e, %p <barrier_mode = pairwise_symmetric, signal_stride = 8, barrier_index = 0> : memref<2xi64> }
+  xtile.return }
+xtile.entry_func @barrier_consumer(%s: memref<2xi64>, %r: index, %p: index) attributes {has_rank, has_signal_buffer} {
+  %e = xtile.kernel_epoch %s, %r, %p : memref<2xi64>
+  xtile.barrier %s, %r, %e, %p <barrier_mode = consumer_symmetric, signal_stride = 8, barrier_index = 0> : memref<2xi64>
+  xtile.return }
+
+// -----
+func.func @barrier_outside_entry_func(%s: memref<2xi64>, %r: index) {
+  xtile.barrier %s, %r, %r <barrier_mode = symmetric, barrier_index = 0> : memref<2xi64> // expected-error {{requires an enclosing entry function with a signal buffer and rank}}
+  return }
+xtile.entry_func @barrier_missing_attrs(%s: memref<2xi64>, %p: index) {
+  xtile.barrier %s, %p, %p <barrier_mode = symmetric, barrier_index = 0> : memref<2xi64> // expected-error {{requires an enclosing entry function with a signal buffer and rank}}
+  xtile.return }
+xtile.entry_func @barrier_wrong_signal(%o: memref<2xi64>, %s: memref<2xi64>, %r: index, %p: index) attributes {has_rank, has_signal_buffer} {
+  %e = xtile.kernel_epoch %s, %r, %p : memref<2xi64>
+  xtile.barrier %o, %r, %e <barrier_mode = symmetric, barrier_index = 0> : memref<2xi64> // expected-error {{expected the signal buffer of the parent entry function}}
+  xtile.return }
+xtile.entry_func @barrier_wrong_rank(%s: memref<2xi64>, %r: index, %p: index) attributes {has_rank, has_signal_buffer} {
+  %e = xtile.kernel_epoch %s, %r, %p : memref<2xi64>
+  xtile.barrier %s, %p, %e <barrier_mode = symmetric, barrier_index = 0> : memref<2xi64> // expected-error {{expected the rank of the parent entry function}}
+  xtile.return }
+xtile.entry_func @barrier_bad_epoch(%s: memref<2xi64>, %r: index, %p: index) attributes {has_rank, has_signal_buffer} {
+  xtile.barrier %s, %r, %p <barrier_mode = symmetric, barrier_index = 0> : memref<2xi64> // expected-error {{expected epoch to be produced by xtile.kernel_epoch}}
+  xtile.return }
+xtile.entry_func @barrier_sym_with_stride(%s: memref<2xi64>, %r: index, %p: index) attributes {has_rank, has_signal_buffer} {
+  %e = xtile.kernel_epoch %s, %r, %p : memref<2xi64>
+  xtile.barrier %s, %r, %e <barrier_mode = symmetric, signal_stride = 8, barrier_index = 0> : memref<2xi64> // expected-error {{symmetric barrier_mode requires signal_slot to be omitted and signal_stride to be 0}}
+  xtile.return }
+xtile.entry_func @barrier_sym_with_slot(%s: memref<2xi64>, %r: index, %p: index) attributes {has_rank, has_signal_buffer} {
+  %e = xtile.kernel_epoch %s, %r, %p : memref<2xi64>
+  xtile.barrier %s, %r, %e, %p <barrier_mode = symmetric, barrier_index = 0> : memref<2xi64> // expected-error {{symmetric barrier_mode requires signal_slot to be omitted and signal_stride to be 0}}
+  xtile.return }
+xtile.entry_func @barrier_asym_no_stride(%s: memref<2xi64>, %r: index, %p: index) attributes {has_rank, has_signal_buffer} {
+  %e = xtile.kernel_epoch %s, %r, %p : memref<2xi64>
+  xtile.barrier %s, %r, %e, %p <barrier_mode = consumer_symmetric, barrier_index = 0> : memref<2xi64> // expected-error {{asymmetric barrier_mode requires a positive signal_stride and a signal_slot}}
+  xtile.return }
+xtile.entry_func @barrier_asym_no_slot(%s: memref<2xi64>, %r: index, %p: index) attributes {has_rank, has_signal_buffer} {
+  %e = xtile.kernel_epoch %s, %r, %p : memref<2xi64>
+  xtile.barrier %s, %r, %e <barrier_mode = pairwise_symmetric, signal_stride = 8, barrier_index = 0> : memref<2xi64> // expected-error {{asymmetric barrier_mode requires a positive signal_stride and a signal_slot}}
+  xtile.return }
+xtile.entry_func @barrier_neg_index(%s: memref<2xi64>, %r: index, %p: index) attributes {has_rank, has_signal_buffer} {
+  %e = xtile.kernel_epoch %s, %r, %p : memref<2xi64>
+  xtile.barrier %s, %r, %e <barrier_mode = symmetric, barrier_index = -1> : memref<2xi64> // expected-error {{failed to satisfy constraint: 64-bit signless integer attribute whose value is non-negative}}
+  xtile.return }
+xtile.entry_func @barrier_neg_stride(%s: memref<2xi64>, %r: index, %p: index) attributes {has_rank, has_signal_buffer} {
+  %e = xtile.kernel_epoch %s, %r, %p : memref<2xi64>
+  xtile.barrier %s, %r, %e, %p <barrier_mode = pairwise_symmetric, signal_stride = -1, barrier_index = 0> : memref<2xi64> // expected-error {{failed to satisfy constraint: 64-bit signless integer attribute whose value is non-negative}}
+  xtile.return }
+xtile.entry_func @barrier_in_loop(%s: memref<2xi64>, %r: index, %p: index) attributes {has_rank, has_signal_buffer} {
+  %e = xtile.kernel_epoch %s, %r, %p : memref<2xi64>
+  scf.for %i = %p to %r step %r { xtile.barrier %s, %r, %e <barrier_mode = symmetric, barrier_index = 0> : memref<2xi64> } // expected-error {{cannot be nested inside a loop}}
+  xtile.return }
+xtile.entry_func @barrier_mixed_modes(%s: memref<2xi64>, %r: index, %p: index) attributes {has_rank, has_signal_buffer} {
+  %e = xtile.kernel_epoch %s, %r, %p : memref<2xi64>
+  xtile.barrier %s, %r, %e <barrier_mode = symmetric, barrier_index = 0> : memref<2xi64>
+  xtile.barrier %s, %r, %e, %p <barrier_mode = pairwise_symmetric, signal_stride = 8, barrier_index = 1> : memref<2xi64> // expected-error {{incompatible barrier mode or signal_stride in entry function}}
+  xtile.return }
+xtile.entry_func @barrier_mismatched_stride(%s: memref<2xi64>, %r: index, %p: index) attributes {has_rank, has_signal_buffer} {
+  %e = xtile.kernel_epoch %s, %r, %p : memref<2xi64>
+  xtile.barrier %s, %r, %e, %p <barrier_mode = pairwise_symmetric, signal_stride = 8, barrier_index = 0> : memref<2xi64>
+  xtile.barrier %s, %r, %e, %p <barrier_mode = pairwise_symmetric, signal_stride = 4, barrier_index = 1> : memref<2xi64> // expected-error {{incompatible barrier mode or signal_stride in entry function}}
+  xtile.return }
+
+// -----
+
+xtile.entry_func @phase(%input: memref<64xf32>, %output: memref<64xf32>,
+    %signal: memref<2xi64>, %rank: index, %tile_id: index)
+    attributes {has_rank, has_signal_buffer} {
+  %epoch = xtile.kernel_epoch %signal, %rank, %tile_id : memref<2xi64>
+  xtile.phase <pid_offset = 0, num_pids = 4, output_tiles = [array<i64: 16>], num_tiles_per_pid = 1> {
+  ^bb0(%local_pid: index):
+    %tile = xtile.extract %input[%local_pid][16][1] : memref<64xf32> -> tensor<16xf32>
+    xtile.insert %tile into %output[%local_pid][16][1] : tensor<16xf32> -> memref<64xf32>
+  }
+  xtile.barrier %signal, %rank, %epoch <barrier_mode = symmetric, barrier_index = 0> : memref<2xi64>
+  xtile.phase <pid_offset = 0, num_pids = 4> {
+  ^bb0(%local_pid: index):
+    %tile = xtile.extract %output[%local_pid][16][1] : memref<64xf32> -> tensor<16xf32>
+    xtile.insert %tile into %input[%local_pid][16][1] : tensor<16xf32> -> memref<64xf32>
+  }
+  xtile.return }
+xtile.entry_func @phase_disjoint_barriers(%s: memref<2xi64>, %r: index, %p: index)
+    attributes {has_rank, has_signal_buffer} {
+  %e = xtile.kernel_epoch %s, %r, %p : memref<2xi64>
+  xtile.phase <pid_offset = 0, num_pids = 8> {
+  ^bb0(%lp: index):
+    xtile.barrier %s, %r, %e, %lp <barrier_mode = pairwise_symmetric, signal_stride = 4, barrier_index = 0> : memref<2xi64>
+  }
+  xtile.phase <pid_offset = 8, num_pids = 4> {
+  ^bb0(%lp: index):
+    xtile.barrier %s, %r, %e, %lp <barrier_mode = pairwise_symmetric, signal_stride = 2, barrier_index = 1> : memref<2xi64>
+  }
+  xtile.return }
+
+// -----
+
+xtile.entry_func @phase_zero_pids(%p: index) {
+  xtile.phase <pid_offset = 0, num_pids = 0> { // expected-error {{failed to satisfy constraint: 64-bit signless integer attribute whose value is positive}}
+  ^bb0(%lp: index): }
+  xtile.return }
+xtile.entry_func @phase_neg_offset(%p: index) {
+  xtile.phase <pid_offset = -1, num_pids = 1> { // expected-error {{failed to satisfy constraint: 64-bit signless integer attribute whose value is non-negative}}
+  ^bb0(%lp: index): }
+  xtile.return }
+xtile.entry_func @phase_pid_end_overflow(%p: index) {
+  xtile.phase <pid_offset = 9223372036854775807, num_pids = 1> { // expected-error {{pid_offset + num_pids overflows int64_t}}
+  ^bb0(%lp: index): }
+  xtile.return }
+xtile.entry_func @nested_phase(%p: index) {
+  xtile.phase <pid_offset = 0, num_pids = 2> {
+  ^bb0(%lp: index):
+    xtile.phase <pid_offset = 0, num_pids = 1> { // expected-error {{expects parent op 'xtile.entry_func'}}
+    ^bb0(%ip: index): }
+  }
+  xtile.return }
+func.func @phase_outside_entry_func() {
+  xtile.phase <pid_offset = 0, num_pids = 1> { // expected-error {{expects parent op 'xtile.entry_func'}}
+  ^bb0(%lp: index): }
+  return }
+xtile.entry_func @phase_non_index_pid(%p: index) {
+  xtile.phase <pid_offset = 0, num_pids = 1> { // expected-error {{expects the body to have one index argument, the phase-local pid}}
+  ^bb0(%lp: i32): }
+  xtile.return }
+xtile.entry_func @phase_missing_pid_arg(%p: index) {
+  xtile.phase <pid_offset = 0, num_pids = 1> {} // expected-error {{expects the body to have one index argument, the phase-local pid}}
+  xtile.return }
+xtile.entry_func @phase_two_pid_args(%p: index) {
+  xtile.phase <pid_offset = 0, num_pids = 1> { // expected-error {{expects the body to have one index argument, the phase-local pid}}
+  ^bb0(%a: index, %b: index): }
+  xtile.return }
+xtile.entry_func @phase_empty_region(%p: index) {
+  "xtile.phase"() <{num_pids = 1 : i64, pid_offset = 0 : i64}> ({}) : () -> () // expected-error {{failed to verify constraint: region with 1 blocks}}
+  xtile.return }
+xtile.entry_func @phase_unpaired_num_tiles(%p: index) {
+  xtile.phase <pid_offset = 0, num_pids = 1, num_tiles_per_pid = 2> { // expected-error {{output_tiles and num_tiles_per_pid must be set together}}
+  ^bb0(%lp: index): }
+  xtile.return }
+xtile.entry_func @phase_unpaired_output_tiles(%p: index) {
+  xtile.phase <pid_offset = 0, num_pids = 1, output_tiles = [array<i64: 16>]> { // expected-error {{output_tiles and num_tiles_per_pid must be set together}}
+  ^bb0(%lp: index): }
+  xtile.return }
+xtile.entry_func @phase_zero_tiles_per_pid(%p: index) {
+  xtile.phase <pid_offset = 0, num_pids = 1, output_tiles = [array<i64: 16>], num_tiles_per_pid = 0> { // expected-error {{failed to satisfy constraint: 64-bit signless integer attribute whose value is positive}}
+  ^bb0(%lp: index): }
+  xtile.return }
+xtile.entry_func @phase_empty_output_tiles(%p: index) {
+  xtile.phase <pid_offset = 0, num_pids = 1, output_tiles = [], num_tiles_per_pid = 1> { // expected-error {{output_tiles must not be empty}}
+  ^bb0(%lp: index): }
+  xtile.return }
+xtile.entry_func @phase_non_positive_tile(%p: index) {
+  xtile.phase <pid_offset = 0, num_pids = 1, output_tiles = [array<i64: 0>], num_tiles_per_pid = 1> { // expected-error {{output_tiles sizes must be positive}}
+  ^bb0(%lp: index): }
+  xtile.return }
+xtile.entry_func @phase_overlapping_barriers(%s: memref<2xi64>, %r: index, %p: index) attributes {has_rank, has_signal_buffer} {
+  %e = xtile.kernel_epoch %s, %r, %p : memref<2xi64>
+  xtile.phase <pid_offset = 0, num_pids = 8> {
+  ^bb0(%lp: index):
+    xtile.barrier %s, %r, %e, %lp <barrier_mode = pairwise_symmetric, signal_stride = 4, barrier_index = 0> : memref<2xi64> }
+  xtile.phase <pid_offset = 4, num_pids = 4> {
+  ^bb0(%lp: index):
+    xtile.barrier %s, %r, %e, %lp <barrier_mode = pairwise_symmetric, signal_stride = 2, barrier_index = 1> : memref<2xi64> } // expected-error {{incompatible barrier mode or signal_stride in entry function}}
+  xtile.return }

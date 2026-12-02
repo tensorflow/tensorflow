@@ -118,12 +118,14 @@ class GpuExecutableVaRemapAllocator::VaRemapExecutionScope
 
   bool va_remap_enabled() const override { return true; }
 
-  // In the SKIP_PROFILED profiling phase this observes allocation addresses
-  // and passes std::nullopt as the persistent allocation indices. Otherwise it
-  // builds an execution-only address table, maps selected input/output buffers
-  // into their stable reservation addresses, and passes the persistent
-  // allocation indices to `execute`. The owning address table remains
-  // unchanged for result handling and TearDown.
+  // In SKIP_TEMP mode the owning address table already holds the execution
+  // addresses, so it is passed to `execute` directly with the persistent
+  // allocation indices. In the SKIP_PROFILED profiling phase this observes
+  // allocation addresses and passes std::nullopt as the persistent allocation
+  // indices. Otherwise it builds an execution-only address table, maps
+  // selected input/output buffers into their stable reservation addresses, and
+  // passes the persistent allocation indices to `execute`. The owning address
+  // table remains unchanged for result handling and TearDown.
   absl::Status ExecuteWithBufferAllocations(
       const BufferAllocations& owning_buffer_allocations,
       absl::FunctionRef<
@@ -497,35 +499,38 @@ absl::Status GpuExecutableVaRemapAllocator::VaRemapExecutionScope::
             std::optional<absl::Span<const BufferAllocation::Index>>
                 persistent_alloc_indices)>
             execute) {
-  const bool profiled_mode =
-      owner_->update_mode_ == DebugOptions::SKIP_PROFILED;
-  if (profiled_mode) {
-    if (remapping_->phase == Remapping::ProfilePhase::kProfiling) {
-      // Profiling executions must pass std::nullopt: the persistent
-      // allocation indices may transition from absent to present only once,
-      // and the profiled set is not known yet.
-      ABSL_RETURN_IF_ERROR(execute(owning_buffer_allocations, std::nullopt));
-      ObserveAllocationAddresses(owning_buffer_allocations);
-      ++remapping_->profiled_steps;
-      XLA_VLOG_DEVICE(3, device_ordinal()) << absl::StreamFormat(
-          "VA remapping: module %s profiling execution %d of %d",
-          owner_->module_name(), remapping_->profiled_steps,
-          kProfileStepsLimit);
-      return absl::OkStatus();
-    }
-
-    DCHECK(remapping_->phase == Remapping::ProfilePhase::kActive);
-    XLA_VLOG_DEVICE(3, device_ordinal()) << absl::StreamFormat(
-        "VA remapping: module %s executing with %d selected command buffer "
-        "allocation(s)",
-        owner_->module_name(),
-        remapping_->profiled_va_remapped_alloc_indices.size());
-  } else {
+  if (owner_->update_mode_ == DebugOptions::SKIP_TEMP) {
     XLA_VLOG_DEVICE(3, device_ordinal()) << absl::StreamFormat(
         "VA remapping: module %s executing with %d command buffer "
         "allocation(s)",
         owner_->module_name(), owner_->va_remapped_alloc_indices_.size());
+    // SKIP_TEMP remaps only preallocated temporaries, which are allocated
+    // directly at their reservation addresses, so the owning table already
+    // holds the execution addresses.
+    return execute(owning_buffer_allocations,
+                   absl::MakeConstSpan(owner_->persistent_alloc_indices()));
   }
+
+  // SKIP_PROFILED from here on.
+  if (remapping_->phase == Remapping::ProfilePhase::kProfiling) {
+    // Profiling executions must pass std::nullopt: the persistent allocation
+    // indices may transition from absent to present only once, and the
+    // profiled set is not known yet.
+    ABSL_RETURN_IF_ERROR(execute(owning_buffer_allocations, std::nullopt));
+    ObserveAllocationAddresses(owning_buffer_allocations);
+    ++remapping_->profiled_steps;
+    XLA_VLOG_DEVICE(3, device_ordinal()) << absl::StreamFormat(
+        "VA remapping: module %s profiling execution %d of %d",
+        owner_->module_name(), remapping_->profiled_steps, kProfileStepsLimit);
+    return absl::OkStatus();
+  }
+
+  DCHECK(remapping_->phase == Remapping::ProfilePhase::kActive);
+  XLA_VLOG_DEVICE(3, device_ordinal()) << absl::StreamFormat(
+      "VA remapping: module %s executing with %d selected command buffer "
+      "allocation(s)",
+      owner_->module_name(),
+      remapping_->profiled_va_remapped_alloc_indices.size());
 
   absl::StatusOr<BufferAllocations> execution_allocations =
       GetRemappedBufferAllocations(owning_buffer_allocations);
@@ -540,9 +545,7 @@ absl::Status GpuExecutableVaRemapAllocator::VaRemapExecutionScope::
   }
 
   absl::Span<const BufferAllocation::Index> persistent_alloc_indices =
-      profiled_mode
-          ? absl::MakeConstSpan(remapping_->profiled_persistent_alloc_indices)
-          : absl::MakeConstSpan(owner_->persistent_alloc_indices());
+      absl::MakeConstSpan(remapping_->profiled_persistent_alloc_indices);
   absl::Status execute_status =
       execute(*execution_allocations, persistent_alloc_indices);
   // Release per-execution aliases even when execution failed. The owning
@@ -617,6 +620,11 @@ GpuExecutableVaRemapAllocator::GpuExecutableVaRemapAllocator(
 
 void GpuExecutableVaRemapAllocator::AddVaRemappedAllocationForTesting(
     BufferAllocation::Index index) {
+  CHECK_GE(index, 0);
+  CHECK_LT(static_cast<size_t>(index), allocations().size());
+  CHECK(allocations()[index]->IsPreallocatedTempBuffer())
+      << "Only preallocated temp buffers are VA-remapped; test input/output "
+         "remapping through SKIP_PROFILED profile candidates.";
   va_remapped_alloc_indices_.insert(index);
   AllocationIndexSet persistent(fixed_alloc_indices().begin(),
                                 fixed_alloc_indices().end());

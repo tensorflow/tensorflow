@@ -198,10 +198,33 @@ absl::Status FloatNormalizationVisitor::ChangeOutputTypeThenInsertConvertBack(
   }
 
   bool is_root = computation->root_instruction() == hlo;
+  // xla_allow_excess_precision applies to floating point conversions and to
+  // value preserving integer operations whose from or to operands all satisfy
+  // EffectiveOperandPrecisionIsOutputPrecision (requiring at least one such
+  // operand to exclude generators like kIota, and excluding kAbs, kReduce, and
+  // kReduceWindow because signed kAbs can overflow on minimum values like s4
+  // -8 and called reduction computations can produce out of range values).
+  bool can_elide_convert = primitive_util::IsFloatingPointType(from) &&
+                           primitive_util::IsFloatingPointType(to);
+  if (!can_elide_convert && hlo->opcode() != HloOpcode::kAbs &&
+      hlo->opcode() != HloOpcode::kReduce &&
+      hlo->opcode() != HloOpcode::kReduceWindow) {
+    for (int64_t i = 0; i < hlo->operand_count(); ++i) {
+      PrimitiveType operand_type = hlo->operand(i)->shape().element_type();
+      if (operand_type == from || operand_type == to) {
+        can_elide_convert =
+            float_support_->EffectiveOperandPrecisionIsOutputPrecision(*hlo, i);
+        if (!can_elide_convert) {
+          break;
+        }
+      }
+    }
+  }
   bool allow_excess_precision = computation->parent()
                                     ->config()
                                     .debug_options()
-                                    .xla_allow_excess_precision();
+                                    .xla_allow_excess_precision() &&
+                                can_elide_convert;
 
   ShapeUtil::ForEachMutableSubshape(
       hlo->mutable_shape(), [&](Shape* subshape, const xla::ShapeIndex& index) {

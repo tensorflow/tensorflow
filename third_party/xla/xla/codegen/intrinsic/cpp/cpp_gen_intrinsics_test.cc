@@ -31,6 +31,7 @@ limitations under the License.
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "absl/strings/substitute.h"
+#include "llvm/Bitcode/BitcodeWriter.h"
 #include "llvm/IR/Attributes.h"
 #include "llvm/IR/DerivedTypes.h"
 #include "llvm/IR/Function.h"
@@ -44,6 +45,7 @@ limitations under the License.
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/TargetParser/Triple.h"
 #include "xla/codegen/intrinsic/cpp/atan_ll.h"
+#include "xla/codegen/intrinsic/cpp/custom_cpp_intrinsics_ll.h"
 #include "xla/codegen/intrinsic/intrinsic_compiler_lib.h"
 #include "xla/codegen/intrinsic/simple_jit_runner.h"
 #include "xla/codegen/intrinsic/test_matchers.h"
@@ -392,7 +394,7 @@ TEST(CppGenIntrinsicsTest, ByvalAtanV4F64InlinesIntoCaller) {
   auto context = std::make_unique<llvm::LLVMContext>();
   std::unique_ptr<llvm::Module> module =
       ParseEmbeddedBitcode(*context, std::string(kKernel));
-  CppGenIntrinsicLibrary(std::string(kLib), "lib").LinkIntoModule(*module);
+  CppGenIntrinsicLibrary(kLib, "lib").LinkIntoModule(*module);
   EXPECT_FALSE(llvm::verifyModule(*module, &llvm::errs()));
 
   llvm::Function* adapter = module->getFunction("xla.atan.v4f64");
@@ -467,7 +469,7 @@ TEST(CppGenIntrinsicsTest, LinkedFunctionsAreNotContractedAfterInlining) {
   llvm::LLVMContext context;
   std::unique_ptr<llvm::Module> module =
       ParseEmbeddedBitcode(context, std::string(kKernel));
-  CppGenIntrinsicLibrary(std::string(kLib), "lib").LinkIntoModule(*module);
+  CppGenIntrinsicLibrary(kLib, "lib").LinkIntoModule(*module);
   EXPECT_FALSE(llvm::verifyModule(*module, &llvm::errs()));
 
   llvm::Function* linked = module->getFunction("xla.two_prod.v4f32");
@@ -542,7 +544,7 @@ TEST(CppGenIntrinsicsTest,
   llvm::LLVMContext context;
   std::unique_ptr<llvm::Module> module =
       ParseEmbeddedBitcode(context, std::string(kKernel));
-  CppGenIntrinsicLibrary(std::string(kLib), "lib").LinkIntoModule(*module);
+  CppGenIntrinsicLibrary(kLib, "lib").LinkIntoModule(*module);
   EXPECT_FALSE(llvm::verifyModule(*module, &llvm::errs()));
 
   llvm::Function* dst_helper = module->getFunction("helper");
@@ -638,6 +640,147 @@ TEST(CppGenIntrinsicsTest, GetCppGenFunctionTagsReachableInternalCallees) {
       }
     }
   }
+}
+
+TEST(CppGenIntrinsicsTest, LinkFunctionsIntoModuleLinksOnlyRequestedFunctions) {
+  if (!AreCppGenIntrinsicsAvailable()) {
+    GTEST_SKIP();
+  }
+  llvm::LLVMContext context;
+  llvm::Module dst("dst", context);
+
+  CppGenIntrinsicLibrary(::llvm_ir::kAtanLlIr, "atan")
+      .LinkFunctionsIntoModule(dst, {"xla.atan.v8f32"});
+
+  EXPECT_FALSE(llvm::verifyModule(dst, &llvm::errs()));
+  llvm::Function* atan_v8 = dst.getFunction("xla.atan.v8f32");
+  ASSERT_NE(atan_v8, nullptr);
+  EXPECT_FALSE(atan_v8->isDeclaration());
+  EXPECT_TRUE(atan_v8->hasInternalLinkage());
+  EXPECT_TRUE(atan_v8->hasFnAttribute(llvm::Attribute::AlwaysInline));
+  EXPECT_TRUE(atan_v8->hasFnAttribute(xla::llvm_ir::kNoFpContractAttr));
+  for (absl::string_view sibling :
+       {"xla.atan.f32", "xla.atan.v4f32", "xla.atan.v16f32", "xla.atan.f64",
+        "xla.atan.v2f64", "xla.atan.v4f64", "xla.atan.v8f64"}) {
+    EXPECT_EQ(dst.getFunction(llvm::StringRef(sibling.data(), sibling.size())),
+              nullptr)
+        << sibling;
+  }
+}
+
+TEST(CppGenIntrinsicsTest,
+     LinkFunctionsIntoModulePullsTransitiveHelpersAndExecutes) {
+  if (!AreCppGenIntrinsicsAvailable()) {
+    GTEST_SKIP();
+  }
+  constexpr absl::string_view kKernel = R"(
+    declare <4 x float> @xla.sin.v4f32(<4 x float>)
+    define <4 x float> @kernel(<4 x float> %x) {
+      %r = call <4 x float> @xla.sin.v4f32(<4 x float> %x)
+      ret <4 x float> %r
+    }
+  )";
+  auto context = std::make_unique<llvm::LLVMContext>();
+  std::unique_ptr<llvm::Module> module =
+      ParseEmbeddedBitcode(*context, kKernel);
+
+  CppGenIntrinsicLibrary(::llvm_ir::kCustomCppIntrinsicsLlIr, "custom")
+      .LinkFunctionsIntoModule(*module, {"xla.sin.v4f32"});
+
+  EXPECT_FALSE(llvm::verifyModule(*module, &llvm::errs()));
+  EXPECT_NE(module->getFunction("xla.sin.v4f32"), nullptr);
+  EXPECT_EQ(module->getFunction("xla.cos.v4f32"), nullptr);
+  EXPECT_EQ(module->getFunction("xla.sin.v8f32"), nullptr);
+  EXPECT_EQ(module->getFunction("xla.sin.f64"), nullptr);
+  for (const llvm::Function& fn : *module) {
+    if (!fn.isDeclaration() && fn.getName() != "kernel") {
+      EXPECT_TRUE(fn.hasFnAttribute(xla::llvm_ir::kNoFpContractAttr))
+          << fn.getName().str();
+    }
+  }
+
+  intrinsic::RunInlineAndOptPasses(*module);
+  EXPECT_FALSE(llvm::verifyModule(*module, &llvm::errs()));
+
+  JitRunner jit(std::move(module), std::move(context));
+  auto sin_fn = jit.GetVectorizedFn<4, float, float>("kernel");
+  // Covers small (< 2^12), medium ([2^12, 2^28)), and Payne-Hanek (>= 2^28).
+  std::array<float, 4> x = {0.5f, -1.25f, 1e5f, 1e10f};
+  std::array<float, 4> y = sin_fn(x);
+  for (int i = 0; i < 4; ++i) {
+    EXPECT_THAT(y[i], NearUlps(static_cast<float>(std::sin(double{x[i]})), 1))
+        << "lane " << i << " x=" << x[i];
+  }
+}
+
+TEST(CppGenIntrinsicsTest,
+     LinkFunctionsIntoModuleAdaptsSignatureAndPreservesHelperIsolation) {
+  constexpr absl::string_view kLib = R"(
+    define internal <4 x float> @helper(<4 x float> %a, <4 x float> %b) noinline {
+      %lib_mul = fmul <4 x float> %a, %b
+      ret <4 x float> %lib_mul
+    }
+
+    define void @xla.adapted.v4f32(ptr sret(<4 x float>) align 16 %out, ptr %p) {
+      %x = load <4 x float>, ptr %p, align 16
+      %h = call <4 x float> @helper(<4 x float> %x, <4 x float> %x)
+      store <4 x float> %h, ptr %out, align 16
+      ret void
+    }
+
+    define <4 x float> @xla.unused.v4f32(<4 x float> %x) {
+      ret <4 x float> %x
+    }
+  )";
+  constexpr absl::string_view kKernel = R"(
+    declare <4 x float> @xla.adapted.v4f32(<4 x float>)
+
+    define internal <4 x float> @helper(<4 x float> %a, <4 x float> %b) noinline {
+      %dst_add = fadd <4 x float> %a, %b
+      ret <4 x float> %dst_add
+    }
+
+    define <4 x float> @kernel(<4 x float> %a, <4 x float> %b) {
+      %h = call <4 x float> @helper(<4 x float> %a, <4 x float> %b)
+      %r = call <4 x float> @xla.adapted.v4f32(<4 x float> %h)
+      ret <4 x float> %r
+    }
+  )";
+
+  // Serialize `kLib` to bitcode with a Mach-O "\01" prefix on the entrypoint
+  // so `LinkFunctionsIntoModule` exercises `getLazyBitcodeModule`, prefix
+  // stripping, signature adaptation, and internal helper isolation together.
+  std::string lib_bitcode;
+  {
+    llvm::LLVMContext lib_context;
+    std::unique_ptr<llvm::Module> lib_module =
+        ParseEmbeddedBitcode(lib_context, kLib);
+    lib_module->getFunction("xla.adapted.v4f32")
+        ->setName("\01xla.adapted.v4f32");
+    llvm::raw_string_ostream os(lib_bitcode);
+    llvm::WriteBitcodeToFile(*lib_module, os);
+  }
+
+  llvm::LLVMContext context;
+  std::unique_ptr<llvm::Module> module = ParseEmbeddedBitcode(context, kKernel);
+  CppGenIntrinsicLibrary(lib_bitcode, "lib")
+      .LinkFunctionsIntoModule(*module, {"xla.adapted.v4f32"});
+
+  EXPECT_FALSE(llvm::verifyModule(*module, &llvm::errs()));
+  EXPECT_EQ(module->getFunction("xla.unused.v4f32"), nullptr);
+  ASSERT_NE(module->getFunction("xla.adapted.v4f32"), nullptr);
+  ASSERT_NE(module->getFunction("xla.adapted.v4f32.body"), nullptr);
+  EXPECT_FALSE(module->getFunction("helper")->hasFnAttribute(
+      xla::llvm_ir::kNoFpContractAttr));
+  llvm::Function* lib_helper = nullptr;
+  for (llvm::Function& fn : *module) {
+    if (fn.getName().starts_with("helper.")) {
+      lib_helper = &fn;
+      break;
+    }
+  }
+  ASSERT_NE(lib_helper, nullptr);
+  EXPECT_TRUE(lib_helper->hasFnAttribute(xla::llvm_ir::kNoFpContractAttr));
 }
 
 }  // namespace

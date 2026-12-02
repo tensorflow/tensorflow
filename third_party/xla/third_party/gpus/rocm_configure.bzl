@@ -7,6 +7,7 @@
   * `TF_ROCM_AMDGPU_TARGETS`: The AMDGPU targets.
   * `TF_ROCM_MULTIPLE_PATHS`: Colon-separated list of ROCm installation paths to merge.
   * `LLVM_PATH`: Path to LLVM installation (used with TF_ROCM_MULTIPLE_PATHS).
+  * `TF_ROCM_SYSDEPS_PATHS`: Colon-separated prefixes merged under `lib/rocm_sysdeps` (used with TF_ROCM_MULTIPLE_PATHS).
   * `TF_ROCM_RBE_DOCKER_IMAGE`: Docker image to be used in rbe worker to execute the action
   * `TF_ROCM_RBE_SINGLE_GPU_POOL`: The name of the rbe pool used to execute single gpu tests
   * `TF_ROCM_RBE_MULTI_GPU_POOL`: The name of the rbe pool used to execute multi gpu tests
@@ -22,7 +23,6 @@ load(
     "config_repo_label",
     "err_out",
     "execute",
-    "files_exist",
     "get_bash_bin",
     "get_cpu_value",
     "get_host_environ",
@@ -41,6 +41,7 @@ _TF_ROCM_AMDGPU_TARGETS = "TF_ROCM_AMDGPU_TARGETS"
 _TF_ROCM_CONFIG_REPO = "TF_ROCM_CONFIG_REPO"
 _TF_ROCM_MULTIPLE_PATHS = "TF_ROCM_MULTIPLE_PATHS"
 _LLVM_PATH = "LLVM_PATH"
+_TF_ROCM_SYSDEPS_PATHS = "TF_ROCM_SYSDEPS_PATHS"
 _DISTRIBUTION_PATH = "rocm/rocm_dist"
 _ROCM_DISTRO_VERSION = "ROCM_DISTRO_VERSION"
 _ROCM_DISTRO_URL = "ROCM_DISTRO_URL"
@@ -312,17 +313,67 @@ def _rocm_lib_paths(repository_ctx):
 
     The directories of TF_ROCM_MULTIPLE_PATHS are merged into a single tree of
     symlinks, so binaries need an rpath pointing back at the original installs.
-    Returns an empty string if TF_ROCM_MULTIPLE_PATHS is not set.
+    When TF_ROCM_MULTIPLE_PATHS is set, library directories from
+    TF_ROCM_SYSDEPS_PATHS are included alongside them: each prefix is merged
+    under lib/rocm_sysdeps with its shared libraries in lib/. Returns an empty
+    string if TF_ROCM_MULTIPLE_PATHS is not set.
     """
+    lib_paths = []
     multiple_paths = repository_ctx.os.environ.get(_TF_ROCM_MULTIPLE_PATHS)
-    if not multiple_paths:
-        return ""
-    return ":".join([path + "/lib" for path in multiple_paths.split(":")])
+    if multiple_paths:
+        lib_paths.extend([
+            path.rstrip("/") + "/lib"
+            for path in multiple_paths.split(":")
+            if path.strip()
+        ])
+        sysdeps_paths = repository_ctx.os.environ.get(_TF_ROCM_SYSDEPS_PATHS)
+        if sysdeps_paths:
+            lib_paths.extend([
+                path.rstrip("/") + "/lib"
+                for path in sysdeps_paths.split(":")
+                if path.strip()
+            ])
+    return ":".join(lib_paths)
 
 def _remove_root_dir(path, root_dir):
     if path.startswith(root_dir + "/"):
         return path[len(root_dir) + 1:]
     return path
+
+def _merge_prefix(repository_ctx, prefix, dest_subdir, created_symlinks):
+    """Symlinks every regular file under prefix into the ROCm distribution.
+
+    Args:
+      repository_ctx: the repository_ctx object.
+      prefix: host directory whose files are merged. Must not end with "/".
+      dest_subdir: directory under _DISTRIBUTION_PATH to merge into, e.g. ""
+        or "/lib/rocm_sysdeps". Must start with "/" or be empty.
+      created_symlinks: dict of destination paths already symlinked, shared
+        across prefixes so collisions are reported.
+    """
+    if not prefix:
+        return
+
+    # Follow symlinks and list files only. Empty output is ok.
+    result = execute(
+        repository_ctx,
+        ["find", "-L", prefix, "-type", "f"],
+        allow_failure = True,
+    )
+    if result.return_code != 0:
+        fail("Failed to list {}: {}".format(prefix, result.stderr.strip()))
+    result_files = result.stdout.strip().split("\n") if result.stdout.strip() else []
+    for file_path in result_files:
+        relative_path = file_path[len(prefix):]
+
+        # Skip hidden files and directories, e.g. Spack's .spack/ metadata.
+        if any([p.startswith(".") for p in relative_path.split("/")]):
+            continue
+        symlink_path = _DISTRIBUTION_PATH + dest_subdir + relative_path
+        if symlink_path in created_symlinks:
+            fail("File already present: " + relative_path)
+        repository_ctx.symlink(file_path, symlink_path)
+        created_symlinks[symlink_path] = True
 
 def _setup_rocm_distro_dir(repository_ctx):
     """Sets up the rocm hermetic installation directory to be used in hermetic build"""
@@ -342,23 +393,35 @@ def _setup_rocm_distro_dir(repository_ctx):
     multiple_paths = repository_ctx.os.environ.get(_TF_ROCM_MULTIPLE_PATHS)
     if multiple_paths:
         repository_ctx.file("rocm/.index")
-        paths_list = multiple_paths.split(":")
+
+        # Destination paths already symlinked. Shared by both prefix merges.
+        created_symlinks = {}
+
+        # Colon-separated prefixes, with empties dropped and trailing slashes stripped.
+        paths_list = [
+            p.rstrip("/")
+            for p in multiple_paths.split(":")
+            if p.strip()
+        ]
         for rocm_custom_path in paths_list:
-            cmd = "find " + rocm_custom_path + "/* \\( -type f -o -type l \\)"
-            result = execute(repository_ctx, [bash_bin, "-c", cmd])
-            result_files = result.stdout.strip().split("\n") if result.stdout.strip() else []
-            for file_path in result_files:
-                relative_path = file_path[len(rocm_custom_path):]
-                symlink_path = _DISTRIBUTION_PATH + relative_path
-                if files_exist(repository_ctx, [symlink_path], bash_bin)[0]:
-                    fail("File already present: " + relative_path)
-                else:
-                    repository_ctx.symlink(file_path, symlink_path)
+            _merge_prefix(repository_ctx, rocm_custom_path, "", created_symlinks)
         llvm_path = repository_ctx.os.environ.get(_LLVM_PATH)
         if llvm_path:
             repository_ctx.symlink(llvm_path, _DISTRIBUTION_PATH + "/llvm")
             repository_ctx.symlink(llvm_path, _DISTRIBUTION_PATH + "/lib/llvm")
             repository_ctx.symlink(llvm_path + "/amdgcn", _DISTRIBUTION_PATH + "/amdgcn")
+
+        # TheRock lays system libraries out under lib/rocm_sysdeps. Classic and
+        # Spack ROCm keep them in separate prefixes, listed in TF_ROCM_SYSDEPS_PATHS.
+        sysdeps_paths = repository_ctx.os.environ.get(_TF_ROCM_SYSDEPS_PATHS)
+        if sysdeps_paths:
+            sysdeps_path_list = [
+                p.rstrip("/")
+                for p in sysdeps_paths.split(":")
+                if p.strip()
+            ]
+            for sysdeps_path in sysdeps_path_list:
+                _merge_prefix(repository_ctx, sysdeps_path, "/lib/rocm_sysdeps", created_symlinks)
         repository_ctx.report_progress("Using ROCm from multiple paths: {}".format(multiple_paths))
         return _get_rocm_config(repository_ctx, bash_bin, _DISTRIBUTION_PATH, _DISTRIBUTION_PATH)
 
@@ -546,6 +609,7 @@ _ENVIRONS = [
     _TF_ROCM_AMDGPU_TARGETS,
     _TF_ROCM_MULTIPLE_PATHS,
     _LLVM_PATH,
+    _TF_ROCM_SYSDEPS_PATHS,
     _TF_ROCM_RBE_DOCKER_IMAGE,
     _TF_ROCM_RBE_POOL,
     _TF_ROCM_RBE_SINGLE_GPU_POOL,

@@ -461,7 +461,7 @@ TEST(PjRtCApiClientTpuTest, CompileMlirModule) {
                           ParseMlirModuleString(kProgram, *context));
   CompileOptions options;
   TF_ASSERT_OK_AND_ASSIGN(
-      std::unique_ptr<PjRtExecutable> executable,
+      PjRtExecutableRef executable,
       client->Compile(
           xla::MaybeOwningMlirModule(std::move(context), std::move(module)),
           options));
@@ -477,7 +477,7 @@ TEST(PjRtCApiClientTpuTest, LoadExecutable) {
                           ParseMlirModuleString(kProgram, *context));
   CompileOptions options;
   TF_ASSERT_OK_AND_ASSIGN(
-      std::unique_ptr<PjRtExecutable> executable,
+      PjRtExecutableRef executable,
       client->Compile(
           xla::MaybeOwningMlirModule(std::move(context), std::move(module)),
           options));
@@ -642,7 +642,7 @@ TEST(PjRtCApiClientTpuTest, LoadSerializedExecutableWithComputationOrigin) {
                           ParseMlirModuleString(kProgram, *context));
   CompileOptions options;
   TF_ASSERT_OK_AND_ASSIGN(
-      std::unique_ptr<PjRtExecutable> executable,
+      PjRtExecutableRef executable,
       client->Compile(
           xla::MaybeOwningMlirModule(std::move(context), std::move(module)),
           options));

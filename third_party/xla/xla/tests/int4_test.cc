@@ -23,6 +23,7 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/testlib/test.h"
 #include "xla/primitive_util.h"
+#include "xla/service/hlo_runner_interface.h"
 #include "xla/tests/hlo_pjrt_interpreter_reference_mixin.h"
 #include "xla/tests/hlo_pjrt_test_base.h"
 
@@ -221,6 +222,38 @@ TEST_F(Int4Test, HorizontalLoopFusion) {
   }
 )";
   EXPECT_TRUE(RunAndCompare(hlo_text, std::nullopt));
+}
+
+TEST_F(Int4Test, SubByteIntWraparoundBeforeWidenConvert) {
+  constexpr char kHlo[] =
+      "HloModule m\nENTRY main {\nua = u4[4] parameter(0)\n"
+      "ub = u4[4] parameter(1)\nsa = s4[4] parameter(2)\n"
+      "sb = s4[4] parameter(3)\nv0 = u4[4] add(ua, ub)\n"
+      "v1 = u4[4] subtract(ua, ub)\nv2 = u4[4] multiply(ua, ub)\n"
+      "v3 = u4[4] not(ua)\nv4 = u4[20] iota(), iota_dimension=0\n"
+      "v5 = s4[4] add(sa, sb)\nv6 = s4[4] negate(sa)\nv7 = s4[4] abs(sa)\n"
+      "v8 = s4[16] iota(), iota_dimension=0\nw0 = u8[4] convert(v0)\n"
+      "w1 = u8[4] convert(v1)\nw2 = u8[4] convert(v2)\nw3 = u8[4] convert(v3)\n"
+      "w4 = u8[20] convert(v4)\nw5 = s8[4] convert(v5)\n"
+      "w6 = s8[4] convert(v6)\nw7 = s8[4] convert(v7)\n"
+      "w8 = s8[16] convert(v8)\nROOT r = (u8[4], u8[4], u8[4], u8[4], u8[20],"
+      " s8[4], s8[4], s8[4], s8[16]) tuple(w0, w1, w2, w3, w4, w5, w6, w7,"
+      " w8)\n}\n";
+  EXPECT_TRUE(RunAndCompare(kHlo, std::nullopt));
+}
+
+TEST_F(Int4Test, DequantTransposeDotFoldsTranspose) {
+  constexpr char kHlo[] =
+      "HloModule m\nENTRY main {\nx = s8[4,8] parameter(0)\n"
+      "w = s4[4,8] parameter(1)\nwt = s4[8,4] transpose(w), dimensions={1,0}\n"
+      "wt_s8 = s8[8,4] convert(wt)\nROOT d = s32[4,4] dot(x, wt_s8),"
+      " lhs_contracting_dims={1}, rhs_contracting_dims={0}\n}\n";
+  if (test_runner().HasProperty(HloRunnerPropertyTag::kCpu)) {
+    MatchOptimizedHlo(kHlo,
+                      "// CHECK-NOT: transpose\n// CHECK: dot({{.*}}),"
+                      " lhs_contracting_dims={1}, rhs_contracting_dims={1}\n");
+  }
+  EXPECT_TRUE(RunAndCompare(kHlo, std::nullopt));
 }
 
 TEST_F(Int4Test, ReduceMultipleDimensions) {

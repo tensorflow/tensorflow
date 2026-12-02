@@ -211,6 +211,7 @@ class TransposePlan {
   int Parallelism() const { return chunk_ops_.size(); }
 
   bool inner_kernel_is_memcpy() const { return inner_kernel_is_memcpy_; }
+  bool use_fallback_pack() const { return use_fallback_pack_; }
 
  private:
   TransposePlan() = default;

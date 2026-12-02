@@ -135,8 +135,6 @@ struct BufferView {
         return view_indices_ == other.view_indices_;
       }
 
-      bool operator!=(const Iterator& other) const { return !(*this == other); }
-
      private:
       friend class LogicalIndexView;
 

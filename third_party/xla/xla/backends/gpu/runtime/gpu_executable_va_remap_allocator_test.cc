@@ -70,6 +70,7 @@ namespace {
 using ::absl_testing::IsOk;
 using ::absl_testing::StatusIs;
 using ::testing::ElementsAre;
+using ::testing::HasSubstr;
 using ::testing::IsEmpty;
 using ::testing::NiceMock;
 using ::testing::Optional;
@@ -430,354 +431,6 @@ class GpuExecutableVaRemapAllocatorTest : public ::testing::Test {
   ThunkExecutor empty_thunk_executor_{ThunkSequence{}};
 };
 
-TEST_F(GpuExecutableVaRemapAllocatorTest,
-       RemapsParameterBufferToStableReservationAddress) {
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<TestVmmAllocator> vmm_allocator,
-                       CreateAllocator());
-
-  constexpr int64_t kBufferSize = 1024;
-  BufferAllocation param_alloc(/*index=*/0, kBufferSize, /*color=*/0);
-  param_alloc.set_entry_computation_parameter(
-      /*parameter_number=*/0, /*param_shape_index=*/{},
-      /*parameter_aliased_with_output=*/false);
-  std::vector<const BufferAllocation*> allocations = {&param_alloc};
-
-  ThunkExecutor thunk_executor{ThunkSequence{}};
-  DebugOptions debug_options;
-  debug_options.set_xla_gpu_command_buffer_update_mode(DebugOptions::SKIP_TEMP);
-  GpuExecutableVaRemapAllocator allocator(
-      "test", allocations, ShapeUtil::MakeShape(F32, {256}), &debug_options,
-      &thunk_executor, /*num_devices=*/1);
-  allocator.AddVaRemappedAllocationForTesting(0);
-  EXPECT_EQ(allocator.command_buffer_allocation_count(), 1);
-
-  // Caller-owned parameter buffer. It must be an exact allocator address so
-  // it can be aliased into the reservation with Map().
-  ASSERT_OK_AND_ASSIGN(
-      se::ScopedDeviceAddress<uint8_t> param_buffer,
-      vmm_allocator->Allocate(/*device_ordinal=*/0, kBufferSize,
-                              /*retry_on_failure=*/true, /*memory_space=*/0));
-  const void* param_allocation_address =
-      vmm_allocator->last_created_allocation_address();
-  ASSERT_OK_AND_ASSIGN(
-      se::ScopedDeviceAddress<uint8_t> replacement_buffer,
-      vmm_allocator->Allocate(/*device_ordinal=*/0, kBufferSize,
-                              /*retry_on_failure=*/true, /*memory_space=*/0));
-  const void* replacement_allocation_address =
-      vmm_allocator->last_created_allocation_address();
-
-  auto get_parameter_buffer = [&](const BufferAllocation& allocation)
-      -> absl::StatusOr<GpuExecutableBufferAllocator::ParameterBuffer> {
-    return GpuExecutableBufferAllocator::ParameterBuffer{
-        param_buffer.cref(), allocation.parameter_number()};
-  };
-  GpuExecutableBufferAllocator::BufferAllocToDeviceMemoryMap globals;
-
-  const void* reservation_address = nullptr;
-  for (int run = 0; run < 2; ++run) {
-    ASSERT_OK_AND_ASSIGN(
-        std::unique_ptr<GpuExecutableBufferAllocator::ExecutionScope> scope,
-        allocator.CreateExecutionScope(&service_run_options_,
-                                       vmm_allocator.get(),
-                                       /*device_ordinal=*/0));
-    EXPECT_TRUE(scope->va_remap_enabled());
-
-    ASSERT_OK_AND_ASSIGN(BufferAllocations buffer_allocations,
-                         scope->GenerateBufferAllocations(
-                             &service_run_options_, get_parameter_buffer,
-                             &globals, vmm_allocator.get()));
-
-    // GenerateBufferAllocations and any output handling before execution keep
-    // the owning table at external, deallocatable addresses. The second run
-    // simulates copy protection replacing the parameter entry with an output
-    // buffer after allocation generation.
-    se::DeviceAddressBase external_address = param_buffer.cref();
-    const void* external_allocation_address = param_allocation_address;
-    EXPECT_EQ(buffer_allocations.GetDeviceAddress(0).opaque(),
-              external_address.opaque());
-    if (run == 1) {
-      external_address = replacement_buffer.cref();
-      external_allocation_address = replacement_allocation_address;
-      buffer_allocations.GetMutableDeviceAddress(0) = external_address;
-    }
-    ASSERT_NE(vmm_allocator->last_reservation(), nullptr);
-
-    bool executed = false;
-    absl::Status execute_status = scope->ExecuteWithBufferAllocations(
-        buffer_allocations,
-        [&](const BufferAllocations& execution_buffers,
-            std::optional<absl::Span<const BufferAllocation::Index>>
-                persistent_alloc_indices) {
-          executed = true;
-          se::DeviceAddressBase mapped = execution_buffers.GetDeviceAddress(0);
-          EXPECT_NE(mapped.opaque(), external_address.opaque());
-          if (run == 0) {
-            reservation_address = mapped.opaque();
-          }
-          EXPECT_EQ(mapped.opaque(), reservation_address);
-          EXPECT_EQ(mapped.opaque(),
-                    vmm_allocator->last_reservation()->address().opaque());
-          EXPECT_EQ(vmm_allocator->last_reservation()
-                        ->last_mapped_allocation_address(),
-                    external_allocation_address);
-          EXPECT_TRUE(persistent_alloc_indices.has_value());
-          EXPECT_THAT(*persistent_alloc_indices, ElementsAre(0));
-          return run == 0 ? absl::OkStatus()
-                          : absl::InternalError("execution failed");
-        });
-    EXPECT_TRUE(executed);
-    EXPECT_EQ(execute_status.ok(), run == 0);
-
-    // The owning table is never rewritten, including when execution fails.
-    EXPECT_EQ(buffer_allocations.GetDeviceAddress(0).opaque(),
-              external_address.opaque());
-  }
-
-  // All reservation-address aliases are released once deferred operations
-  // complete.
-  ASSERT_OK(vmm_allocator->SynchronizePendingOperations(/*device_ordinal=*/0));
-  EXPECT_EQ(vmm_allocator->last_reservation()->active_mapping_count(), 0);
-}
-
-TEST_F(GpuExecutableVaRemapAllocatorTest,
-       MappingFailureReleasesPreviouslyInstalledAliases) {
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<TestVmmAllocator> vmm_allocator,
-                       CreateAllocator());
-
-  constexpr int64_t kBufferSize = 1024;
-  BufferAllocation valid_param_alloc(/*index=*/0, kBufferSize, /*color=*/0);
-  valid_param_alloc.set_entry_computation_parameter(
-      /*parameter_number=*/0, /*param_shape_index=*/{},
-      /*parameter_aliased_with_output=*/false);
-  BufferAllocation null_param_alloc(/*index=*/1, kBufferSize, /*color=*/0);
-  null_param_alloc.set_entry_computation_parameter(
-      /*parameter_number=*/1, /*param_shape_index=*/{},
-      /*parameter_aliased_with_output=*/false);
-  std::vector<const BufferAllocation*> allocations = {&valid_param_alloc,
-                                                      &null_param_alloc};
-
-  ThunkExecutor thunk_executor{ThunkSequence{}};
-  DebugOptions debug_options;
-  debug_options.set_xla_gpu_command_buffer_update_mode(DebugOptions::SKIP_TEMP);
-  GpuExecutableVaRemapAllocator allocator(
-      "test", allocations, ShapeUtil::MakeShape(F32, {256}), &debug_options,
-      &thunk_executor, /*num_devices=*/1);
-  allocator.AddVaRemappedAllocationForTesting(0);
-  allocator.AddVaRemappedAllocationForTesting(1);
-
-  ASSERT_OK_AND_ASSIGN(
-      se::ScopedDeviceAddress<uint8_t> valid_param_buffer,
-      vmm_allocator->Allocate(/*device_ordinal=*/0, kBufferSize,
-                              /*retry_on_failure=*/true, /*memory_space=*/0));
-  const void* valid_param_allocation_address =
-      vmm_allocator->last_created_allocation_address();
-
-  auto get_parameter_buffer = [&](const BufferAllocation& allocation)
-      -> absl::StatusOr<GpuExecutableBufferAllocator::ParameterBuffer> {
-    if (allocation.parameter_number() == 0) {
-      return GpuExecutableBufferAllocator::ParameterBuffer{
-          valid_param_buffer.cref(), allocation.parameter_number()};
-    }
-    return GpuExecutableBufferAllocator::ParameterBuffer{
-        se::DeviceAddressBase(), allocation.parameter_number(),
-        /*allow_null_buffer=*/true};
-  };
-  GpuExecutableBufferAllocator::BufferAllocToDeviceMemoryMap globals;
-
-  ASSERT_OK_AND_ASSIGN(
-      std::unique_ptr<GpuExecutableBufferAllocator::ExecutionScope> scope,
-      allocator.CreateExecutionScope(&service_run_options_, vmm_allocator.get(),
-                                     /*device_ordinal=*/0));
-  ASSERT_OK_AND_ASSIGN(BufferAllocations buffer_allocations,
-                       scope->GenerateBufferAllocations(
-                           &service_run_options_, get_parameter_buffer,
-                           &globals, vmm_allocator.get()));
-  EXPECT_EQ(buffer_allocations.GetDeviceAddress(0).opaque(),
-            valid_param_buffer.cref().opaque());
-  EXPECT_TRUE(buffer_allocations.GetDeviceAddress(1).is_null());
-
-  bool executed = false;
-  absl::Status status = scope->ExecuteWithBufferAllocations(
-      buffer_allocations,
-      [&](const BufferAllocations&,
-          std::optional<absl::Span<const BufferAllocation::Index>>) {
-        executed = true;
-        return absl::OkStatus();
-      });
-  EXPECT_FALSE(status.ok());
-  EXPECT_FALSE(executed);
-
-  // The first alias was installed before mapping the null parameter failed;
-  // it must still be released before ExecuteWithBufferAllocations returns.
-  ASSERT_NE(vmm_allocator->last_reservation(), nullptr);
-  EXPECT_EQ(vmm_allocator->last_reservation()->last_mapped_allocation_address(),
-            valid_param_allocation_address);
-  EXPECT_EQ(vmm_allocator->last_reservation()->active_mapping_count(), 1);
-  ASSERT_OK(vmm_allocator->SynchronizePendingOperations(/*device_ordinal=*/0));
-  EXPECT_EQ(vmm_allocator->last_reservation()->active_mapping_count(), 0);
-}
-
-TEST_F(GpuExecutableVaRemapAllocatorTest,
-       ExecutionScopeAliasReleaseRetriesFailedBatchFlush) {
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<TestVmmAllocator> vmm_allocator,
-                       CreateAllocator());
-
-  constexpr int64_t kBufferSize = 1024;
-  BufferAllocation param_alloc(/*index=*/0, kBufferSize, /*color=*/0);
-  param_alloc.set_entry_computation_parameter(
-      /*parameter_number=*/0, /*param_shape_index=*/{},
-      /*parameter_aliased_with_output=*/false);
-  std::vector<const BufferAllocation*> allocations = {&param_alloc};
-
-  ThunkExecutor thunk_executor{ThunkSequence{}};
-  DebugOptions debug_options;
-  debug_options.set_xla_gpu_command_buffer_update_mode(DebugOptions::SKIP_TEMP);
-  GpuExecutableVaRemapAllocator allocator(
-      "test", allocations, ShapeUtil::MakeShape(F32, {256}), &debug_options,
-      &thunk_executor, /*num_devices=*/1);
-  allocator.AddVaRemappedAllocationForTesting(0);
-
-  ASSERT_OK_AND_ASSIGN(
-      se::ScopedDeviceAddress<uint8_t> param_buffer,
-      vmm_allocator->Allocate(/*device_ordinal=*/0, kBufferSize,
-                              /*retry_on_failure=*/true, /*memory_space=*/0));
-  auto get_parameter_buffer = [&](const BufferAllocation& allocation)
-      -> absl::StatusOr<GpuExecutableBufferAllocator::ParameterBuffer> {
-    return GpuExecutableBufferAllocator::ParameterBuffer{
-        param_buffer.cref(), allocation.parameter_number()};
-  };
-  GpuExecutableBufferAllocator::BufferAllocToDeviceMemoryMap globals;
-
-  ASSERT_OK_AND_ASSIGN(
-      std::unique_ptr<GpuExecutableBufferAllocator::ExecutionScope> scope,
-      allocator.CreateExecutionScope(&service_run_options_, vmm_allocator.get(),
-                                     /*device_ordinal=*/0));
-  ASSERT_OK_AND_ASSIGN(BufferAllocations buffer_allocations,
-                       scope->GenerateBufferAllocations(
-                           &service_run_options_, get_parameter_buffer,
-                           &globals, vmm_allocator.get()));
-
-  vmm_allocator->FailNextDeferredDeallocation();
-  absl::Status status = scope->ExecuteWithBufferAllocations(
-      buffer_allocations,
-      [](const BufferAllocations&,
-         std::optional<absl::Span<const BufferAllocation::Index>>) {
-        return absl::OkStatus();
-      });
-  // Deferred teardown is batched, so the alias release only queues the unmap
-  // and does not enqueue a timeline write. The injected failure is therefore
-  // not consumed here and the release itself succeeds.
-  EXPECT_TRUE(status.ok()) << status;
-  ASSERT_NE(vmm_allocator->last_reservation(), nullptr);
-  // The mapping stays alive as stale state until the pending unmap completes.
-  EXPECT_EQ(vmm_allocator->last_reservation()->active_mapping_count(), 1);
-  EXPECT_EQ(buffer_allocations.GetDeviceAddress(0).opaque(),
-            param_buffer.cref().opaque());
-
-  scope.reset();
-  // The first flush is what enqueues the batch marker, so this is where the
-  // one-shot injected failure surfaces. A failed flush leaves the batch open
-  // with its entries still pending rather than dropping them.
-  EXPECT_FALSE(
-      vmm_allocator->SynchronizePendingOperations(/*device_ordinal=*/0).ok());
-  // Retrying flushes the same batch and drains it.
-  ASSERT_OK(vmm_allocator->SynchronizePendingOperations(/*device_ordinal=*/0));
-  EXPECT_EQ(vmm_allocator->last_reservation()->active_mapping_count(), 0);
-}
-
-TEST_F(GpuExecutableVaRemapAllocatorTest,
-       RemapsOutputBufferUsingExecutionOnlyAllocationTable) {
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<TestVmmAllocator> vmm_allocator,
-                       CreateAllocator());
-
-  // Exercise a logical allocation size that is not VMM-granularity aligned.
-  constexpr int64_t kBufferSize = 1000;
-  BufferAllocation output_alloc(/*index=*/0, kBufferSize, /*color=*/0);
-  output_alloc.set_maybe_live_out(true);
-  std::vector<const BufferAllocation*> allocations = {&output_alloc};
-
-  ThunkExecutor thunk_executor{ThunkSequence{}};
-  DebugOptions debug_options;
-  debug_options.set_xla_gpu_command_buffer_update_mode(DebugOptions::SKIP_TEMP);
-  GpuExecutableVaRemapAllocator allocator(
-      "test", allocations, ShapeUtil::MakeShape(F32, {250}), &debug_options,
-      &thunk_executor, /*num_devices=*/1);
-  allocator.AddVaRemappedAllocationForTesting(0);
-
-  auto get_parameter_buffer = [&](const BufferAllocation& allocation)
-      -> absl::StatusOr<GpuExecutableBufferAllocator::ParameterBuffer> {
-    return absl::InternalError("no parameters in this test");
-  };
-  GpuExecutableBufferAllocator::BufferAllocToDeviceMemoryMap globals;
-
-  const void* reservation_address = nullptr;
-  TestMemoryReservation* va_reservation = nullptr;
-  for (int run = 0; run < 2; ++run) {
-    ASSERT_OK_AND_ASSIGN(
-        std::unique_ptr<GpuExecutableBufferAllocator::ExecutionScope> scope,
-        allocator.CreateExecutionScope(&service_run_options_,
-                                       vmm_allocator.get(),
-                                       /*device_ordinal=*/0));
-    ASSERT_OK_AND_ASSIGN(BufferAllocations buffer_allocations,
-                         scope->GenerateBufferAllocations(
-                             &service_run_options_, get_parameter_buffer,
-                             &globals, vmm_allocator.get()));
-
-    // GenerateBufferAllocations leaves an allocator-owned address in the
-    // owning table, so callers can expose and eventually deallocate it.
-    const se::DeviceAddressBase external =
-        buffer_allocations.GetDeviceAddress(0);
-    EXPECT_EQ(external.size(), kBufferSize);
-    se::MemoryAllocation* raw_allocation =
-        vmm_allocator->GetRawAllocation(/*device_ordinal=*/0, external);
-    ASSERT_NE(raw_allocation, nullptr);
-
-    bool executed = false;
-    ASSERT_OK(scope->ExecuteWithBufferAllocations(
-        buffer_allocations,
-        [&](const BufferAllocations& execution_buffers,
-            std::optional<absl::Span<const BufferAllocation::Index>>
-                persistent_alloc_indices) {
-          executed = true;
-          const se::DeviceAddressBase mapped =
-              execution_buffers.GetDeviceAddress(0);
-          EXPECT_NE(mapped.opaque(), external.opaque());
-          if (run == 0) {
-            reservation_address = mapped.opaque();
-            va_reservation =
-                vmm_allocator->FindReservationContaining(mapped.opaque());
-            if (va_reservation == nullptr) {
-              return absl::InternalError(
-                  "execution address is outside the VA reservation");
-            }
-            EXPECT_EQ(mapped.opaque(), va_reservation->address().opaque());
-          }
-          EXPECT_EQ(mapped.opaque(), reservation_address);
-          EXPECT_EQ(va_reservation->last_mapped_allocation_address(),
-                    raw_allocation->address().opaque());
-          EXPECT_TRUE(persistent_alloc_indices.has_value());
-          EXPECT_THAT(*persistent_alloc_indices, ElementsAre(0));
-          return absl::OkStatus();
-        }));
-    EXPECT_TRUE(executed);
-
-    // ExecuteWithBufferAllocations remaps only its local copy.
-    EXPECT_EQ(buffer_allocations.GetDeviceAddress(0).opaque(),
-              external.opaque());
-    EXPECT_EQ(buffer_allocations.GetDeviceAddress(0).size(), kBufferSize);
-
-    // The external buffer escapes to the caller; release it like a result
-    // consumer would.
-    ASSERT_OK(vmm_allocator->Deallocate(/*device_ordinal=*/0, external));
-  }
-
-  // All reservation-address aliases are released once deferred operations
-  // complete.
-  ASSERT_OK(vmm_allocator->SynchronizePendingOperations(/*device_ordinal=*/0));
-  ASSERT_NE(va_reservation, nullptr);
-  EXPECT_EQ(va_reservation->active_mapping_count(), 0);
-}
-
 BufferAllocation MakeParameterAllocation(BufferAllocation::Index index,
                                          int64_t size,
                                          int64_t parameter_number) {
@@ -850,6 +503,246 @@ TEST_F(GpuExecutableVaRemapAllocatorTest,
       vmm_allocator->FindReservationContaining(reservation_address);
   ASSERT_NE(va_reservation, nullptr);
   EXPECT_EQ(va_reservation->active_mapping_count(), 0);
+}
+
+TEST_F(GpuExecutableVaRemapAllocatorTest,
+       SkipProfiledExecuteFailureAfterAliasInstallReleasesAlias) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<TestVmmAllocator> vmm_allocator,
+                       CreateAllocator());
+
+  constexpr int64_t kBufferSize = 1024;
+  BufferAllocation param_alloc =
+      MakeParameterAllocation(/*index=*/0, kBufferSize, /*parameter_number=*/0);
+  std::vector<const BufferAllocation*> allocations = {&param_alloc};
+
+  ThunkExecutor thunk_executor{ThunkSequence{}};
+  DebugOptions debug_options;
+  debug_options.set_xla_gpu_command_buffer_update_mode(
+      DebugOptions::SKIP_PROFILED);
+  GpuExecutableVaRemapAllocator allocator(
+      "test", allocations, ShapeUtil::MakeShape(F32, {256}), &debug_options,
+      &thunk_executor, /*num_devices=*/1);
+  allocator.AddProfileCandidateAllocationForTesting(0);
+
+  ASSERT_OK_AND_ASSIGN(
+      se::ScopedDeviceAddress<uint8_t> param_buffer,
+      vmm_allocator->Allocate(/*device_ordinal=*/0, kBufferSize,
+                              /*retry_on_failure=*/true, /*memory_space=*/0));
+  auto get_parameter_buffer = [&](const BufferAllocation& allocation)
+      -> absl::StatusOr<GpuExecutableBufferAllocator::ParameterBuffer> {
+    return GpuExecutableBufferAllocator::ParameterBuffer{
+        param_buffer.cref(), allocation.parameter_number()};
+  };
+
+  // Complete profiling so that the next execution installs an alias.
+  for (int run = 0; run < 3; ++run) {
+    ASSERT_OK_AND_ASSIGN(
+        ExecutionResult result,
+        RunExecution(allocator, vmm_allocator.get(), get_parameter_buffer));
+    EXPECT_FALSE(result.persistent.has_value()) << "run " << run;
+  }
+
+  GpuExecutableBufferAllocator::BufferAllocToDeviceMemoryMap globals;
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<GpuExecutableBufferAllocator::ExecutionScope> scope,
+      allocator.CreateExecutionScope(&service_run_options_, vmm_allocator.get(),
+                                     /*device_ordinal=*/0));
+  ASSERT_OK_AND_ASSIGN(BufferAllocations buffer_allocations,
+                       scope->GenerateBufferAllocations(
+                           &service_run_options_, get_parameter_buffer,
+                           &globals, vmm_allocator.get()));
+  const void* reservation_address = nullptr;
+  absl::Status status = scope->ExecuteWithBufferAllocations(
+      buffer_allocations,
+      [&](const BufferAllocations& execution_buffers,
+          std::optional<absl::Span<const BufferAllocation::Index>>
+              persistent_alloc_indices) {
+        // The alias is installed by the time `execute` runs.
+        EXPECT_THAT(persistent_alloc_indices, Optional(ElementsAre(0)));
+        reservation_address = execution_buffers.GetDeviceAddress(0).opaque();
+        EXPECT_NE(reservation_address, param_buffer.cref().opaque());
+        return absl::InternalError("execution failed");
+      });
+  EXPECT_THAT(status, StatusIs(absl::StatusCode::kInternal,
+                               HasSubstr("execution failed")));
+  // The owning table is unchanged by the failed execution.
+  EXPECT_EQ(buffer_allocations.GetDeviceAddress(0).opaque(),
+            param_buffer.cref().opaque());
+  scope.reset();
+
+  ASSERT_NE(reservation_address, nullptr);
+  ASSERT_OK(vmm_allocator->SynchronizePendingOperations(/*device_ordinal=*/0));
+  TestMemoryReservation* va_reservation =
+      vmm_allocator->FindReservationContaining(reservation_address);
+  ASSERT_NE(va_reservation, nullptr);
+  EXPECT_EQ(va_reservation->active_mapping_count(), 0);
+}
+
+TEST_F(GpuExecutableVaRemapAllocatorTest,
+       SkipProfiledMappingFailureReleasesPreviouslyInstalledAliases) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<TestVmmAllocator> vmm_allocator,
+                       CreateAllocator());
+
+  constexpr int64_t kBufferSize = 1024;
+  BufferAllocation valid_param_alloc =
+      MakeParameterAllocation(/*index=*/0, kBufferSize, /*parameter_number=*/0);
+  BufferAllocation null_param_alloc =
+      MakeParameterAllocation(/*index=*/1, kBufferSize, /*parameter_number=*/1);
+  std::vector<const BufferAllocation*> allocations = {&valid_param_alloc,
+                                                      &null_param_alloc};
+
+  ThunkExecutor thunk_executor{ThunkSequence{}};
+  DebugOptions debug_options;
+  debug_options.set_xla_gpu_command_buffer_update_mode(
+      DebugOptions::SKIP_PROFILED);
+  GpuExecutableVaRemapAllocator allocator(
+      "test", allocations, ShapeUtil::MakeShape(F32, {256}), &debug_options,
+      &thunk_executor, /*num_devices=*/1);
+  allocator.AddProfileCandidateAllocationForTesting(0);
+  allocator.AddProfileCandidateAllocationForTesting(1);
+
+  ASSERT_OK_AND_ASSIGN(
+      se::ScopedDeviceAddress<uint8_t> valid_param_buffer,
+      vmm_allocator->Allocate(/*device_ordinal=*/0, kBufferSize,
+                              /*retry_on_failure=*/true, /*memory_space=*/0));
+  const void* valid_param_allocation_address =
+      vmm_allocator->last_created_allocation_address();
+  ASSERT_OK_AND_ASSIGN(
+      se::ScopedDeviceAddress<uint8_t> second_param_buffer,
+      vmm_allocator->Allocate(/*device_ordinal=*/0, kBufferSize,
+                              /*retry_on_failure=*/true, /*memory_space=*/0));
+
+  // Both parameters keep stable VMM-backed addresses while profiling, so the
+  // profile selects both. After the transition the second parameter is null.
+  bool second_parameter_null = false;
+  auto get_parameter_buffer = [&](const BufferAllocation& allocation)
+      -> absl::StatusOr<GpuExecutableBufferAllocator::ParameterBuffer> {
+    if (allocation.parameter_number() == 0) {
+      return GpuExecutableBufferAllocator::ParameterBuffer{
+          valid_param_buffer.cref(), allocation.parameter_number()};
+    }
+    if (second_parameter_null) {
+      return GpuExecutableBufferAllocator::ParameterBuffer{
+          se::DeviceAddressBase(), allocation.parameter_number(),
+          /*allow_null_buffer=*/true};
+    }
+    return GpuExecutableBufferAllocator::ParameterBuffer{
+        second_param_buffer.cref(), allocation.parameter_number()};
+  };
+  for (int run = 0; run < 3; ++run) {
+    ASSERT_OK_AND_ASSIGN(
+        ExecutionResult result,
+        RunExecution(allocator, vmm_allocator.get(), get_parameter_buffer));
+    EXPECT_FALSE(result.persistent.has_value()) << "run " << run;
+  }
+
+  second_parameter_null = true;
+  GpuExecutableBufferAllocator::BufferAllocToDeviceMemoryMap globals;
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<GpuExecutableBufferAllocator::ExecutionScope> scope,
+      allocator.CreateExecutionScope(&service_run_options_, vmm_allocator.get(),
+                                     /*device_ordinal=*/0));
+  ASSERT_OK_AND_ASSIGN(BufferAllocations buffer_allocations,
+                       scope->GenerateBufferAllocations(
+                           &service_run_options_, get_parameter_buffer,
+                           &globals, vmm_allocator.get()));
+  EXPECT_EQ(buffer_allocations.GetDeviceAddress(0).opaque(),
+            valid_param_buffer.cref().opaque());
+  EXPECT_TRUE(buffer_allocations.GetDeviceAddress(1).is_null());
+
+  bool executed = false;
+  absl::Status status = scope->ExecuteWithBufferAllocations(
+      buffer_allocations,
+      [&](const BufferAllocations&,
+          std::optional<absl::Span<const BufferAllocation::Index>>) {
+        executed = true;
+        return absl::OkStatus();
+      });
+  EXPECT_THAT(status, StatusIs(absl::StatusCode::kInternal,
+                               HasSubstr("buffer is null")));
+  EXPECT_FALSE(executed);
+
+  // The first alias was installed before mapping the null parameter failed;
+  // it must still be released before ExecuteWithBufferAllocations returns.
+  ASSERT_NE(vmm_allocator->last_reservation(), nullptr);
+  EXPECT_EQ(vmm_allocator->last_reservation()->last_mapped_allocation_address(),
+            valid_param_allocation_address);
+  EXPECT_EQ(vmm_allocator->last_reservation()->active_mapping_count(), 1);
+  ASSERT_OK(vmm_allocator->SynchronizePendingOperations(/*device_ordinal=*/0));
+  EXPECT_EQ(vmm_allocator->last_reservation()->active_mapping_count(), 0);
+}
+
+TEST_F(GpuExecutableVaRemapAllocatorTest,
+       SkipProfiledAliasReleaseRetriesFailedBatchFlush) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<TestVmmAllocator> vmm_allocator,
+                       CreateAllocator());
+
+  constexpr int64_t kBufferSize = 1024;
+  BufferAllocation param_alloc =
+      MakeParameterAllocation(/*index=*/0, kBufferSize, /*parameter_number=*/0);
+  std::vector<const BufferAllocation*> allocations = {&param_alloc};
+
+  ThunkExecutor thunk_executor{ThunkSequence{}};
+  DebugOptions debug_options;
+  debug_options.set_xla_gpu_command_buffer_update_mode(
+      DebugOptions::SKIP_PROFILED);
+  GpuExecutableVaRemapAllocator allocator(
+      "test", allocations, ShapeUtil::MakeShape(F32, {256}), &debug_options,
+      &thunk_executor, /*num_devices=*/1);
+  allocator.AddProfileCandidateAllocationForTesting(0);
+
+  ASSERT_OK_AND_ASSIGN(
+      se::ScopedDeviceAddress<uint8_t> param_buffer,
+      vmm_allocator->Allocate(/*device_ordinal=*/0, kBufferSize,
+                              /*retry_on_failure=*/true, /*memory_space=*/0));
+  auto get_parameter_buffer = [&](const BufferAllocation& allocation)
+      -> absl::StatusOr<GpuExecutableBufferAllocator::ParameterBuffer> {
+    return GpuExecutableBufferAllocator::ParameterBuffer{
+        param_buffer.cref(), allocation.parameter_number()};
+  };
+  for (int run = 0; run < 3; ++run) {
+    ASSERT_OK_AND_ASSIGN(
+        ExecutionResult result,
+        RunExecution(allocator, vmm_allocator.get(), get_parameter_buffer));
+    EXPECT_FALSE(result.persistent.has_value()) << "run " << run;
+  }
+
+  GpuExecutableBufferAllocator::BufferAllocToDeviceMemoryMap globals;
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<GpuExecutableBufferAllocator::ExecutionScope> scope,
+      allocator.CreateExecutionScope(&service_run_options_, vmm_allocator.get(),
+                                     /*device_ordinal=*/0));
+  ASSERT_OK_AND_ASSIGN(BufferAllocations buffer_allocations,
+                       scope->GenerateBufferAllocations(
+                           &service_run_options_, get_parameter_buffer,
+                           &globals, vmm_allocator.get()));
+
+  vmm_allocator->FailNextDeferredDeallocation();
+  absl::Status status = scope->ExecuteWithBufferAllocations(
+      buffer_allocations,
+      [](const BufferAllocations&,
+         std::optional<absl::Span<const BufferAllocation::Index>>) {
+        return absl::OkStatus();
+      });
+  // Deferred teardown is batched, so the alias release only queues the unmap
+  // and does not enqueue a timeline write. The injected failure is therefore
+  // not consumed here and the release itself succeeds.
+  EXPECT_THAT(status, IsOk());
+  ASSERT_NE(vmm_allocator->last_reservation(), nullptr);
+  // The mapping stays alive as stale state until the pending unmap completes.
+  EXPECT_EQ(vmm_allocator->last_reservation()->active_mapping_count(), 1);
+  EXPECT_EQ(buffer_allocations.GetDeviceAddress(0).opaque(),
+            param_buffer.cref().opaque());
+
+  scope.reset();
+  // The first flush is what enqueues the batch marker, so this is where the
+  // one-shot injected failure surfaces. A failed flush leaves the batch open
+  // with its entries still pending rather than dropping them.
+  EXPECT_THAT(vmm_allocator->SynchronizePendingOperations(/*device_ordinal=*/0),
+              StatusIs(absl::StatusCode::kInternal));
+  // Retrying flushes the same batch and drains it.
+  ASSERT_OK(vmm_allocator->SynchronizePendingOperations(/*device_ordinal=*/0));
+  EXPECT_EQ(vmm_allocator->last_reservation()->active_mapping_count(), 0);
 }
 
 TEST_F(GpuExecutableVaRemapAllocatorTest,
@@ -1613,6 +1506,73 @@ TEST_F(GpuExecutableVaRemapAllocatorTest,
       "test", allocations, ShapeUtil::MakeShape(F32, {256}), &debug_options,
       &thunk_executor, /*num_devices=*/1);
   EXPECT_EQ(allocator.command_buffer_allocation_count(), 1);
+}
+
+TEST_F(GpuExecutableVaRemapAllocatorTest,
+       SkipTempUsesOwningTableAndReleasesTempsAfterExecution) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<TestVmmAllocator> vmm_allocator,
+                       CreateAllocator());
+
+  constexpr int64_t kBufferSize = 1024;
+  BufferAllocation temp_alloc(/*index=*/0, kBufferSize, /*color=*/0);
+  ASSERT_TRUE(temp_alloc.IsPreallocatedTempBuffer());
+  std::vector<const BufferAllocation*> allocations = {&temp_alloc};
+  ASSERT_OK_AND_ASSIGN(ThunkExecutor thunk_executor,
+                       MakeCommandBufferThunkExecutor(allocations));
+  DebugOptions debug_options;
+  debug_options.set_xla_gpu_command_buffer_update_mode(DebugOptions::SKIP_TEMP);
+  GpuExecutableVaRemapAllocator allocator(
+      "test", allocations, ShapeUtil::MakeShape(F32, {256}), &debug_options,
+      &thunk_executor, /*num_devices=*/1);
+
+  const void* reservation_address = nullptr;
+  for (bool fail_execution : std::array{false, true}) {
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<GpuExecutableBufferAllocator::ExecutionScope> scope,
+        allocator.CreateExecutionScope(&service_run_options_,
+                                       vmm_allocator.get(),
+                                       /*device_ordinal=*/0));
+    GpuExecutableBufferAllocator::BufferAllocToDeviceMemoryMap globals;
+    ASSERT_OK_AND_ASSIGN(BufferAllocations buffer_allocations,
+                         scope->GenerateBufferAllocations(
+                             &service_run_options_, NoParameterBuffer, &globals,
+                             vmm_allocator.get()));
+    TestMemoryReservation* reservation = vmm_allocator->last_reservation();
+    ASSERT_NE(reservation, nullptr);
+    const void* temp_address = buffer_allocations.GetDeviceAddress(0).opaque();
+    EXPECT_TRUE(reservation->Contains(temp_address));
+    if (reservation_address == nullptr) {
+      reservation_address = temp_address;
+    }
+    EXPECT_EQ(temp_address, reservation_address);
+
+    bool executed = false;
+    absl::Status execute_status = scope->ExecuteWithBufferAllocations(
+        buffer_allocations,
+        [&](const BufferAllocations& execution_buffers,
+            std::optional<absl::Span<const BufferAllocation::Index>>
+                persistent_alloc_indices) {
+          executed = true;
+          EXPECT_EQ(&execution_buffers, &buffer_allocations);
+          EXPECT_EQ(execution_buffers.GetDeviceAddress(0).opaque(),
+                    reservation_address);
+          EXPECT_THAT(persistent_alloc_indices, Optional(ElementsAre(0)));
+          return fail_execution ? absl::InternalError("execution failed")
+                                : absl::OkStatus();
+        });
+    EXPECT_TRUE(executed);
+    if (fail_execution) {
+      EXPECT_THAT(execute_status,
+                  StatusIs(absl::StatusCode::kInternal, "execution failed"));
+    } else {
+      EXPECT_THAT(execute_status, IsOk());
+    }
+
+    ASSERT_OK(scope->TearDown(/*live_addresses=*/{}, buffer_allocations));
+    ASSERT_OK(
+        vmm_allocator->SynchronizePendingOperations(/*device_ordinal=*/0));
+    EXPECT_EQ(reservation->active_mapping_count(), 0);
+  }
 }
 
 TEST_F(GpuExecutableVaRemapAllocatorTest,

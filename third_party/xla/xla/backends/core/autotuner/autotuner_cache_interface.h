@@ -80,7 +80,6 @@ class AutotuneCacheContext {
   std::string GetId() const;
 
   bool operator==(const AutotuneCacheContext& other) const;
-  bool operator!=(const AutotuneCacheContext& other) const;
 
   const std::string& device() const { return device_; }
   const std::string& explicit_version() const { return explicit_version_; }
@@ -145,14 +144,7 @@ class AutotunerCacheInterface {
     // per-reason counter in step.
     void RecordMiss(MissReason reason);
 
-    bool operator==(const CacheStats& other) const {
-      return hits == other.hits && misses == other.misses &&
-             strict_hits == other.strict_hits &&
-             in_memory_hits == other.in_memory_hits &&
-             miss_not_found == other.miss_not_found &&
-             miss_version_mismatch == other.miss_version_mismatch &&
-             miss_read_error == other.miss_read_error;
-    }
+    bool operator==(const CacheStats& other) const = default;
 
     std::string ToString() const;
   };

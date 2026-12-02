@@ -18,7 +18,6 @@ limitations under the License.
 #include <memory>
 #include <string>
 
-#include "absl/base/attributes.h"
 #include "absl/base/log_severity.h"
 #include "absl/base/optimization.h"
 #include "absl/log/check.h"
@@ -32,7 +31,7 @@ limitations under the License.
 namespace xla {
 namespace status_macros {
 
-ABSL_CONST_INIT const char kPossibleAutoJitAlternative[] =
+constinit const char kPossibleAutoJitAlternative[] =
     "This error might be occurring with the use of xla.compile. If it is not "
     "necessary that every Op be compiled with XLA, an alternative is to use "
     "auto_jit with OptimizerOptions.global_jit_level = ON_2 or the environment "

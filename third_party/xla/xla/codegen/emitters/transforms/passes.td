@@ -107,7 +107,7 @@ def LowerXlaToScfPass :
   let dependentDialects = [
     "mlir::LLVM::LLVMDialect", "mlir::scf::SCFDialect",
     "mlir::tensor::TensorDialect",
-    "xla::XlaDialect", "mlir::vector::VectorDialect",
+    "xla::XlaDialect",
   ];
 
   let options = [

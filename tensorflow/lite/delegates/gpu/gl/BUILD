@@ -281,6 +281,7 @@ cc_library(
     deps = [
         ":gl_errors",
         "//tensorflow/lite/delegates/gpu/common:status",
+        "@com_google_absl//absl/base:core_headers",
     ],
 )
 

@@ -187,21 +187,31 @@ class CommandExecutorUpdateTest : public ::testing::Test {
       std::optional<std::vector<BufferAllocation::Index>> updated_allocs,
       std::vector<BufferAllocation::Index> persistent_alloc_indices,
       bool is_initialization, bool requires_update_on_initialize,
-      bool requires_update_on_execute, int expected_update_count) {
-    BufferAllocation allocation(/*index=*/0, /*size=*/1024, /*color=*/0);
+      bool requires_update_on_execute, int expected_update_count,
+      std::vector<BufferAllocation::Index> command_alloc_indices = {0}) {
     Shape shape = ShapeUtil::MakeShape(U8, {100});
-    BufferAllocation::Slice slice(&allocation, /*offset=*/0, /*size=*/100);
+    std::vector<BufferAllocation> command_allocations;
+    command_allocations.reserve(command_alloc_indices.size());
+    Command::BufferUses uses;
+    for (BufferAllocation::Index index : command_alloc_indices) {
+      command_allocations.emplace_back(index, /*size=*/1024, /*color=*/0);
+      uses.push_back(BufferUse::Read(
+          BufferAllocation::Slice(&command_allocations.back(), /*offset=*/0,
+                                  /*size=*/100),
+          shape));
+    }
 
     int update_count = 0;
     CommandSequence commands;
-    commands.Emplace<FakeCmd>(
-        Command::BufferUses{BufferUse::Read(slice, shape)}, &update_count,
-        requires_update_on_initialize, requires_update_on_execute);
+    commands.Emplace<FakeCmd>(std::move(uses), &update_count,
+                              requires_update_on_initialize,
+                              requires_update_on_execute);
     ASSERT_OK_AND_ASSIGN(
         CommandExecutor executor,
         CommandExecutor::Create(std::move(commands), kSerialize));
 
-    std::vector<se::DeviceAddressBase> buffers(2);
+    std::vector<se::DeviceAddressBase> buffers(
+        command_alloc_indices.empty() ? 2 : command_alloc_indices.back() + 2);
     BufferAllocations allocations(buffers, /*device_ordinal=*/0,
                                   /*memory_allocator=*/nullptr);
     TestThunkParams thunk_params;
@@ -281,6 +291,39 @@ TEST_F(CommandExecutorUpdateTest, UpdatedAllocationIntersectionControlsUpdate) {
                     /*requires_update_on_initialize=*/false,
                     /*requires_update_on_execute=*/false,
                     /*expected_update_count=*/0);
+}
+
+TEST_F(CommandExecutorUpdateTest,
+       MultipleAllocationIntersectionControlsUpdate) {
+  using Index = BufferAllocation::Index;
+  const std::vector<std::pair<std::vector<Index>, int>> cases = {
+      {{1, 3, 5, 7, 9}, 0},  // Interleaved, disjoint lists.
+      {{0}, 1},              // First referenced allocation.
+      {{4}, 1},              // Middle referenced allocation.
+      {{8}, 1},              // Last referenced allocation.
+      {{0, 2, 4, 6, 8}, 1},  // Multiple shared allocations.
+      {{1, 8, 9}, 1},        // Shared allocation after a nonmatch.
+      {{8, 8, 9}, 1},        // Duplicate updated allocation indices.
+  };
+  int case_index = 0;
+  for (const auto& [updated_allocs, expected_count] : cases) {
+    SCOPED_TRACE(case_index++);
+    ExpectUpdateCount(updated_allocs, /*persistent_alloc_indices=*/{9},
+                      /*is_initialization=*/false,
+                      /*requires_update_on_initialize=*/false,
+                      /*requires_update_on_execute=*/false, expected_count,
+                      /*command_alloc_indices=*/{0, 2, 4, 6, 8});
+  }
+}
+
+TEST_F(CommandExecutorUpdateTest, NoBufferUsesSkipRegularCommand) {
+  ExpectUpdateCount(/*updated_allocs=*/std::vector<BufferAllocation::Index>{0},
+                    /*persistent_alloc_indices=*/{1},
+                    /*is_initialization=*/false,
+                    /*requires_update_on_initialize=*/false,
+                    /*requires_update_on_execute=*/false,
+                    /*expected_update_count=*/0,
+                    /*command_alloc_indices=*/{});
 }
 
 TEST_F(CommandExecutorUpdateTest,
@@ -409,7 +452,8 @@ class AnnotationProbeCmd : public Command {
       if (std::holds_alternative<RecordCreate>(action)) {
         ABSL_RETURN_IF_ERROR(nested_
                             ->RecordCreate(execute_params, record_params,
-                                           command_buffer, /*dependencies=*/{})
+                                           command_buffer,
+                                           /*dependencies=*/{})
                             .status());
       } else {
         ABSL_RETURN_IF_ERROR(nested_->RecordUpdate(execute_params, record_params,

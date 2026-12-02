@@ -18,7 +18,6 @@ limitations under the License.
 #include <cassert>
 #include <cstddef>
 #include <tuple>
-#include <type_traits>
 #include <utility>
 
 #include "llvm/Support/Error.h"
@@ -80,10 +79,10 @@ class RecoverExp2Pattern : public mlir::OpRewritePattern<mlir::math::ExpOp> {
   using WidestNarrowType = std::tuple_element_t<0, SupportedNarrowTypes>;
 
   template <typename TupleT, std::size_t Idx = 0>
-      static std::enable_if_t <
-      Idx<std::tuple_size_v<TupleT>> prefillLogs2From(
-          const llvm::APFloat& main_log2,
-          std::array<float, 3 * std::tuple_size_v<TupleT>>& logs2) {
+    requires(Idx < std::tuple_size_v<TupleT>)
+  static void prefillLogs2From(
+      const llvm::APFloat& main_log2,
+      std::array<float, 3 * std::tuple_size_v<TupleT>>& logs2) {
     using FloatT = std::tuple_element_t<Idx, TupleT>;
 
     auto f_obj = FloatT{};

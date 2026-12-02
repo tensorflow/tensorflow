@@ -147,12 +147,12 @@ class SamplePhaseCompiler : public xla::PjRtPhaseCompiler {
  public:
   absl::Status RegisterAllPhases() final;
 
-  absl::StatusOr<std::unique_ptr<xla::PjRtExecutable>> Compile(
+  absl::StatusOr<xla::PjRtExecutableRef> Compile(
       xla::CompileOptions options, const xla::XlaComputation& computation,
       const xla::PjRtTopologyDescription& topology,
       xla::PjRtClient* client) override;
 
-  absl::StatusOr<std::unique_ptr<xla::PjRtExecutable>> Compile(
+  absl::StatusOr<xla::PjRtExecutableRef> Compile(
       xla::CompileOptions options, xla::MaybeOwningMlirModule module,
       const xla::PjRtTopologyDescription& topology,
       xla::PjRtClient* client) override;

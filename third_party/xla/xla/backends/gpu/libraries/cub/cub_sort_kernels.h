@@ -59,18 +59,18 @@ struct CubSortSegmentedKernelSpecs {
 // canonical policy tier as `CanonicalCubSortPolicySmVersion(cc.major)`.
 //
 // Kernel ABI:
-// - Keys-only (arity 3): `(const Key* __restrict__ keys_in,
-//                          Key* __restrict__ keys_out,
+// - Keys-only (arity 3): `(const Key* keys_in,
+//                          Key* keys_out,
 //                          int32_t segment_size)`
-// - Pairs (arity 5):     `(const Key* __restrict__ keys_in,
-//                          Key* __restrict__ keys_out,
-//                          const Value* __restrict__ values_in,
-//                          Value* __restrict__ values_out,
+// - Pairs (arity 5):     `(const Key* keys_in,
+//                          Key* keys_out,
+//                          const Value* values_in,
+//                          Value* values_out,
 //                          int32_t segment_size)`
 // Launch geometry: `BlockDim(num_segments)`,
 // `ThreadDim(policy.single_tile.block_threads)`, with
 // `0 <= segment_size <= policy.single_tile.tile_items()`. Input and output
-// buffers must be non-aliasing (`__restrict__`).
+// buffers must be non-aliasing.
 absl::StatusOr<stream_executor::KernelLoaderSpec>
 GetCubSortSingleTileKernelSpec(
     PrimitiveType key_type, std::optional<PrimitiveType> value_type,
@@ -85,7 +85,7 @@ GetCubSortSingleTileKernelSpec(
 // falling back to the fatbinary under the same PTX policy-tier validation as
 // `GetCubSortSingleTileKernelSpec`.
 //
-// Kernel ABIs (all pointer arguments must be non-aliasing, `__restrict__`):
+// Kernel ABIs (all pointer arguments must be non-aliasing):
 // - `histogram` (arity 5):
 //     `(CubGlobalOffset* d_bins_out, const Key* d_keys_in,
 //       CubGlobalOffset num_items, int32_t begin_bit, int32_t end_bit)`
@@ -133,15 +133,15 @@ absl::StatusOr<CubSortOnesweepKernelSpecs> GetCubSortOnesweepKernelSpecs(
 // `GetCubSortSingleTileKernelSpec`.
 //
 // Kernel ABI (shared by `primary` and `alt`):
-// - Keys-only (arity 5): `(const Key* __restrict__ keys_in,
-//                          Key* __restrict__ keys_out,
+// - Keys-only (arity 5): `(const Key* keys_in,
+//                          Key* keys_out,
 //                          int32_t segment_size,
 //                          int32_t current_bit,
 //                          int32_t pass_bits)`
-// - Pairs (arity 7):     `(const Key* __restrict__ keys_in,
-//                          Key* __restrict__ keys_out,
-//                          const Value* __restrict__ values_in,
-//                          Value* __restrict__ values_out,
+// - Pairs (arity 7):     `(const Key* keys_in,
+//                          Key* keys_out,
+//                          const Value* values_in,
+//                          Value* values_out,
 //                          int32_t segment_size,
 //                          int32_t current_bit,
 //                          int32_t pass_bits)`
@@ -152,7 +152,7 @@ absl::StatusOr<CubSortOnesweepKernelSpecs> GetCubSortOnesweepKernelSpecs(
 // (`1 <= pass_bits <= policy.alt_segmented.radix_bits`). Each thread block
 // sorts segment `blockIdx.x` at element offset `blockIdx.x * segment_size`
 // (with `segment_size <= MaxCudaCubSortSegmentedSegmentSize(...)`). Input and
-// output buffers must be non-aliasing (`__restrict__`).
+// output buffers must be non-aliasing.
 absl::StatusOr<CubSortSegmentedKernelSpecs> GetCubSortSegmentedKernelSpecs(
     PrimitiveType key_type, std::optional<PrimitiveType> value_type,
     bool descending,

@@ -31,12 +31,13 @@ namespace {
 // the per-(portion, pass) dynamic tile counters (strided by 256 bytes so each
 // Onesweep launch owns a disjoint slice). Out-of-place I/O keeps
 // CustomKernelThunk::buffer_uses() strictly pure-Read / pure-Write and avoids
-// separate per-pass MemZero launches for `d_ctrs`.
+// separate per-pass MemZero launches for `d_ctrs`. Pointer parameters omit
+// `__restrict__` to match upstream CUB and `cub_sort_kernels_impl.cu.cc`.
 __launch_bounds__(kCubSortExclusiveSumBlockThreads) __global__
-    void CubRadixSortExclusiveSumKernel(
-        const CubGlobalOffset* __restrict__ d_bins_in,
-        CubGlobalOffset* __restrict__ d_bins_out,
-        int32_t* __restrict__ d_ctrs_out, int32_t num_portions) {
+    void CubRadixSortExclusiveSumKernel(const CubGlobalOffset* d_bins_in,
+                                        CubGlobalOffset* d_bins_out,
+                                        int32_t* d_ctrs_out,
+                                        int32_t num_portions) {
   static_assert(kCubSortOnesweepRadixDigits ==
                 kCubSortExclusiveSumBlockThreads);
   using BlockScan =

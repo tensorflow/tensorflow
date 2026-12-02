@@ -17,7 +17,6 @@ limitations under the License.
 #define XLA_SERVICE_LLVM_IR_LLVM_TYPE_CONVERSION_UTIL_H_
 
 #include <string>
-#include <vector>
 
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
@@ -37,11 +36,6 @@ inline llvm::StringRef AsStringRef(absl::string_view str) {
 
 inline absl::string_view AsStringView(llvm::StringRef str) {
   return absl::string_view(str.data(), str.size());
-}
-
-template <typename T>
-llvm::ArrayRef<T> AsArrayRef(const std::vector<T>& vec) {
-  return llvm::ArrayRef<T>(vec.data(), vec.size());
 }
 
 template <typename T>

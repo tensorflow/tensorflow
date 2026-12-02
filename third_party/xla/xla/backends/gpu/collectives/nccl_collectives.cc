@@ -17,7 +17,6 @@ limitations under the License.
 
 #include <cstdint>
 #include <cstdlib>
-#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -460,8 +459,9 @@ NcclCollectives::CreateCommunicatorsWithCancel(
   for (size_t i = 0; i < ranks.size(); ++i) {
     futures[i] = MakeFutureOn(*pool.AsExecutor(), [&, i] {
       absl::StatusOr<std::unique_ptr<NcclCommunicator>> comm =
-          NcclCommunicator::Create(stream_executors[i], std::bind(make_comm, i),
-                                   cancel, gpu_config.async_execution);
+          NcclCommunicator::Create(
+              stream_executors[i], [&make_comm, i] { return make_comm(i); },
+              cancel, gpu_config.async_execution);
       if (!comm.ok()) {
         LOG(ERROR) << absl::StreamFormat(
             "[%d] [rank=%v] Failed to create NCCL communicator: %v",
@@ -559,8 +559,9 @@ NcclCollectives::SplitCommunicatorsWithCancel(
       // Split waits for the parent to publish a valid child handle. Create
       // must still poll that child, whose initialization may be in progress.
       absl::StatusOr<std::unique_ptr<NcclCommunicator>> comm =
-          NcclCommunicator::Create(stream_executors[i], std::bind(make_comm, i),
-                                   cancel, gpu_config.async_execution);
+          NcclCommunicator::Create(
+              stream_executors[i], [&make_comm, i] { return make_comm(i); },
+              cancel, gpu_config.async_execution);
       if (!comm.ok()) {
         LOG(ERROR) << absl::StreamFormat(
             "[%d] [rank=%v] Failed to split NCCL communicator: %v",

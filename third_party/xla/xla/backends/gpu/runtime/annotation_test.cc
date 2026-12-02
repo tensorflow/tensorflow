@@ -15,15 +15,20 @@ limitations under the License.
 
 #include "xla/backends/gpu/runtime/annotation.h"
 
+#include <optional>
+
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include "absl/cleanup/cleanup.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/parser/hlo_parser.h"
+#include "xla/tsl/profiler/backends/cpu/annotation_stack.h"
 #include "tsl/profiler/lib/nvtx_utils.h"
+#include "tsl/profiler/lib/scoped_annotation.h"
 
 namespace xla::gpu {
 namespace {
@@ -291,6 +296,22 @@ TEST(AnnotationTest, GetInstructionAnnotationStringUsesModuleAnnotations) {
   // The fallback for a name that isn't an instruction of the module.
   EXPECT_EQ(GetInstructionAnnotationString("unknown"),
             "Thunk:#hlo_op=unknown#");
+}
+
+TEST(AnnotationTest, GetInstructionAnnotationRequiresActiveProfiler) {
+  if (tsl::profiler::DefaultProfilerDomain() == nullptr) {
+    EXPECT_EQ(GetInstructionAnnotation("op"), std::nullopt);
+  }
+
+  tsl::profiler::AnnotationStack::Enable(true);
+  absl::Cleanup disable_annotation_stack = [] {
+    tsl::profiler::AnnotationStack::Enable(false);
+  };
+
+  std::optional<tsl::profiler::ScopedAnnotation> annotation =
+      GetInstructionAnnotation("op");
+  EXPECT_TRUE(annotation.has_value());
+  EXPECT_EQ(tsl::profiler::AnnotationStack::Get(), "Thunk:#hlo_op=op#");
 }
 
 }  // namespace

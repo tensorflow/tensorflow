@@ -204,10 +204,10 @@ TEST_F(TopkTest, RewriteStableTopKF32ToUint64) {
   ASSERT_NE(cuda_cc, nullptr);
   const int expected_sm_count =
       GetRaftSelectKMaxSmCount(*cuda_cc, device_description().core_count());
-  ASSERT_OK_AND_ASSIGN(const int64_t expected_scratch_bytes,
-                       EstimateRaftSelectKScratchBytesUInt64(
-                           /*batch=*/8, /*n=*/1024, /*k=*/32, expected_sm_count,
-                           RaftScratchPhaseMode::kSumAcrossPhases));
+  ASSERT_OK_AND_ASSIGN(
+      const int64_t expected_scratch_bytes,
+      EstimateRaftSelectKScratchBytesUInt64(
+          /*batch=*/8, /*n=*/1024, /*k=*/32, expected_sm_count));
 
   const std::string check_pattern = absl::Substitute(
       R"(
@@ -295,8 +295,7 @@ TEST_F(TopkTest, RewriteStableTopKBF16ToUint64) {
   ASSERT_OK_AND_ASSIGN(
       const int64_t expected_scratch_bytes,
       EstimateRaftSelectKScratchBytesUInt64(
-          /*batch=*/8, /*n=*/65540, /*k=*/32, expected_sm_count,
-          RaftScratchPhaseMode::kSumAcrossPhases));
+          /*batch=*/8, /*n=*/65540, /*k=*/32, expected_sm_count));
 
   const std::string check_pattern = absl::Substitute(
       R"(
@@ -461,10 +460,10 @@ TEST_F(TopkTest, RewriteStablePartialOrderTopKF32ToUint64) {
   ASSERT_NE(cuda_cc, nullptr);
   const int expected_sm_count =
       GetRaftSelectKMaxSmCount(*cuda_cc, device_description().core_count());
-  ASSERT_OK_AND_ASSIGN(const int64_t expected_scratch_bytes,
-                       EstimateRaftSelectKScratchBytesUInt64(
-                           /*batch=*/8, /*n=*/1024, /*k=*/32, expected_sm_count,
-                           RaftScratchPhaseMode::kSumAcrossPhases));
+  ASSERT_OK_AND_ASSIGN(
+      const int64_t expected_scratch_bytes,
+      EstimateRaftSelectKScratchBytesUInt64(
+          /*batch=*/8, /*n=*/1024, /*k=*/32, expected_sm_count));
 
   const std::string check_pattern = absl::Substitute(
       R"(
@@ -561,8 +560,7 @@ TEST_F(TopkTest, RewriteStablePartialOrderTopKBF16ToUint64) {
   ASSERT_OK_AND_ASSIGN(
       const int64_t expected_scratch_bytes,
       EstimateRaftSelectKScratchBytesUInt64(
-          /*batch=*/8, /*n=*/65540, /*k=*/32, expected_sm_count,
-          RaftScratchPhaseMode::kSumAcrossPhases));
+          /*batch=*/8, /*n=*/65540, /*k=*/32, expected_sm_count));
 
   const std::string check_pattern = absl::Substitute(
       R"(
@@ -773,8 +771,7 @@ TEST_F(TopkTest, UnstableFloatTopKUsesEstimatedScratchSize) {
         GetRaftSelectKMaxSmCount(*cuda_cc, device_description().core_count());
     ASSERT_OK_AND_ASSIGN(int64_t expected_scratch_bytes,
                          EstimateRaftSelectKScratchBytesFloat(
-                             tc.batch, tc.n, tc.k, expected_sm_count,
-                             RaftScratchPhaseMode::kSumAcrossPhases));
+                             tc.batch, tc.n, tc.k, expected_sm_count));
 
     const HloInstruction* root =
         topk_module->entry_computation()->root_instruction();
@@ -847,8 +844,7 @@ TEST_F(TopkTest, UnstableBFloat16TopKUsesEstimatedScratchSize) {
         GetRaftSelectKMaxSmCount(*cuda_cc, device_description().core_count());
     ASSERT_OK_AND_ASSIGN(int64_t expected_scratch_bytes,
                          EstimateRaftSelectKScratchBytesBFloat16(
-                             tc.batch, tc.n, tc.k, expected_sm_count,
-                             RaftScratchPhaseMode::kSumAcrossPhases));
+                             tc.batch, tc.n, tc.k, expected_sm_count));
 
     const HloInstruction* root =
         topk_module->entry_computation()->root_instruction();
@@ -930,8 +926,7 @@ TEST_F(TopkTest, StableTopKViaUint64UsesEstimatedScratchSize) {
         GetRaftSelectKMaxSmCount(*cuda_cc, device_description().core_count());
     ASSERT_OK_AND_ASSIGN(int64_t expected_scratch_bytes,
                          EstimateRaftSelectKScratchBytesUInt64(
-                             tc.batch, tc.n, tc.k, expected_sm_count,
-                             RaftScratchPhaseMode::kSumAcrossPhases));
+                             tc.batch, tc.n, tc.k, expected_sm_count));
 
     const HloInstruction* root =
         topk_module->entry_computation()->root_instruction();
@@ -1028,16 +1023,14 @@ TEST_F(TopkTest, CrossSkuAndMigCompileExecutesSafelyOnFullGpu) {
       TopkSpecializer(mig_device_description).Run(topk_module.get()));
   ASSERT_TRUE(changed);
 
-  ASSERT_OK_AND_ASSIGN(int64_t unsafe_mig_scratch_bytes,
-                       EstimateRaftSelectKScratchBytesFloat(
-                           1, 1048576, 64, /*sm_count=*/18,
-                           RaftScratchPhaseMode::kSumAcrossPhases));
+  ASSERT_OK_AND_ASSIGN(
+      int64_t unsafe_mig_scratch_bytes,
+      EstimateRaftSelectKScratchBytesFloat(1, 1048576, 64, /*sm_count=*/18));
   ASSERT_OK_AND_ASSIGN(
       int64_t expected_full_die_scratch_bytes,
       EstimateRaftSelectKScratchBytesFloat(
           1, 1048576, 64,
-          GetRaftSelectKMaxSmCount(*cuda_cc, /*reported_sm_count=*/18),
-          RaftScratchPhaseMode::kSumAcrossPhases));
+          GetRaftSelectKMaxSmCount(*cuda_cc, /*reported_sm_count=*/18)));
   if (device_description().core_count() > 18) {
     EXPECT_GT(expected_full_die_scratch_bytes, unsafe_mig_scratch_bytes);
   }

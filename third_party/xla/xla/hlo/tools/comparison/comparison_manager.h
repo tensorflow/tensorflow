@@ -189,14 +189,7 @@ class ComparisonManager {
     absl::InlinedVector<int64_t, 1> shape_index;
     int64_t iteration_index;
 
-    bool operator==(const TensorPositionStruct& other) const {
-      return instruction_name == other.instruction_name &&
-             shape_index == other.shape_index &&
-             iteration_index == other.iteration_index;
-    }
-    bool operator!=(const TensorPositionStruct& other) const {
-      return !(*this == other);
-    }
+    bool operator==(const TensorPositionStruct& other) const = default;
     template <typename H>
     friend H AbslHashValue(H h, const TensorPositionStruct& pos) {
       return H::combine(std::move(h), pos.instruction_name, pos.shape_index,
@@ -245,12 +238,7 @@ class ComparisonManager {
     ComparisonOptions::ComparisonVariant variant;
     absl::InlinedVector<TensorPositionStruct, 2> positions;
 
-    bool operator==(const TensorComparisonKey& other) const {
-      return variant == other.variant && positions == other.positions;
-    }
-    bool operator!=(const TensorComparisonKey& other) const {
-      return !(*this == other);
-    }
+    bool operator==(const TensorComparisonKey& other) const = default;
     template <typename H>
     friend H AbslHashValue(H h, const TensorComparisonKey& key) {
       return H::combine(std::move(h), key.variant, key.positions);
@@ -285,11 +273,7 @@ class ComparisonManager {
     uint64_t run_id;
     ComparisonOptions::ComparisonVariant variant;
 
-    bool operator==(const HloRun& other) const {
-      return logical_device_id == other.logical_device_id &&
-             run_id == other.run_id && variant == other.variant;
-    }
-    bool operator!=(const HloRun& other) const { return !(*this == other); }
+    bool operator==(const HloRun& other) const = default;
     template <typename H>
     friend H AbslHashValue(H h, const HloRun& run) {
       return H::combine(std::move(h), run.logical_device_id, run.run_id,

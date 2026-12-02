@@ -296,23 +296,30 @@ void CreateDefinitionAndReplaceDeclaration(llvm::Module& module,
 
 absl::flat_hash_set<absl::string_view>
 IntrinsicFunctionLib::DefineIntrinsicFunctions(llvm::Module& module) {
-  bool ir_libraries_linked = false;
   // Find each called target function, generate the definition and insert it
   // into the module.
   absl::flat_hash_set<absl::string_view> replaced_functions;
   auto called_functions = GetCalledApproximatableFunctions(module, targets_);
 
+  if (!called_functions.empty()) {
+    for (const auto& lib : ir_libraries_) {
+      std::vector<absl::string_view> needed_signatures;
+      for (const auto& [function_name, signatures] : called_functions) {
+        if (lib.HandlesFunction(function_name)) {
+          needed_signatures.insert(needed_signatures.end(), signatures.begin(),
+                                   signatures.end());
+        }
+      }
+      if (!needed_signatures.empty()) {
+        lib.LinkFunctionsIntoModule(module, needed_signatures);
+      }
+    }
+  }
+
   for (const auto& [function_name, signatures] : called_functions) {
     for (const auto& math_func : intrinsic_functions_) {
       if (math_func->FunctionName() == function_name) {
         for (const auto& signature : signatures) {
-          if (!ir_libraries_linked) {
-            for (const auto& lib : ir_libraries_) {
-              lib.LinkIntoModule(module);
-            }
-            ir_libraries_linked = true;
-          }
-
           CreateDefinitionAndReplaceDeclaration(module, signature, options_,
                                                 *math_func);
           replaced_functions.insert(signature);

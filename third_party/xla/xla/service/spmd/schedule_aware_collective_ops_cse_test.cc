@@ -183,6 +183,108 @@ ENTRY entry {
   EXPECT_EQ(tuple->operand(0), tuple->operand(1));
 }
 
+TEST_F(CollectiveOpsCseTest, PreservesFrontendAttributesAcrossCollectives) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule module
+
+ENTRY entry {
+  p0 = bf16[1,8]{1,0} parameter(0)
+  p1 = bf16[2,8]{1,0} parameter(1)
+  ag_plain = bf16[2,8]{1,0} all-gather(p0), replica_groups={{0,1}},
+    dimensions={0}, channel_id=0, use_global_device_ids=true,
+    frontend_attributes={is_spmd_generated="true"}
+  ag_strict_0 = bf16[2,8]{1,0} all-gather(p0), replica_groups={{0,1}},
+    dimensions={0}, channel_id=1, use_global_device_ids=true,
+    frontend_attributes={allow_excess_precision="false",k="v"}
+  ag_strict_1 = bf16[2,8]{1,0} all-gather(p0), replica_groups={{0,1}},
+    dimensions={0}, channel_id=2, use_global_device_ids=true,
+    frontend_attributes={k="v",allow_excess_precision="false",is_spmd_generated="true"}
+  ag_true = bf16[2,8]{1,0} all-gather(p0), replica_groups={{0,1}},
+    dimensions={0}, channel_id=3, use_global_device_ids=true,
+    frontend_attributes={allow_excess_precision="true",k="v"}
+  cp_strict = bf16[2,8]{1,0} collective-permute(p1),
+    source_target_pairs={{0,1},{1,0}}, channel_id=4,
+    frontend_attributes={_xla_compute_type="host"}
+  cp_plain = bf16[2,8]{1,0} collective-permute(p1),
+    source_target_pairs={{0,1},{1,0}}, channel_id=5
+  a2a_g0 = bf16[2,8]{1,0} all-to-all(p1), replica_groups={{0,1}},
+    dimensions={0}, channel_id=6,
+    frontend_attributes={collective_group_key="g0",_xla_cse_safe_zero_operand="true"}
+  a2a_g1 = bf16[2,8]{1,0} all-to-all(p1), replica_groups={{0,1}},
+    dimensions={0}, channel_id=7,
+    frontend_attributes={collective_group_key="g1"}
+  ROOT out = (bf16[2,8]{1,0}, bf16[2,8]{1,0}, bf16[2,8]{1,0}, bf16[2,8]{1,0},
+              bf16[2,8]{1,0}, bf16[2,8]{1,0}, bf16[2,8]{1,0}, bf16[2,8]{1,0})
+    tuple(ag_plain, ag_strict_0, ag_strict_1, ag_true,
+          cp_strict, cp_plain, a2a_g0, a2a_g1)
+})hlo";
+  absl::StatusOr<std::unique_ptr<HloModule>> module_status = RunPass(kHlo);
+  ASSERT_TRUE(module_status.ok());
+  std::unique_ptr<HloModule> module = std::move(module_status).value();
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  ASSERT_EQ(root->operand_count(), 8);
+  EXPECT_NE(root->operand(0), root->operand(1));
+  EXPECT_EQ(root->operand(1), root->operand(2));
+  EXPECT_EQ(root->operand(1)->get_frontend_attribute("allow_excess_precision"),
+            "false");
+  EXPECT_NE(root->operand(0), root->operand(3));
+  EXPECT_NE(root->operand(1), root->operand(3));
+  EXPECT_NE(root->operand(4), root->operand(5));
+  EXPECT_FALSE(root->operand(5)->has_frontend_attributes());
+  EXPECT_EQ(root->operand(6), root->operand(7));
+}
+
+TEST_F(CollectiveOpsCseTest, PreservesFrontendAttributesOnBypassedReshapes) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule module
+
+ENTRY entry {
+  p0 = bf16[8]{0} parameter(0)
+  rshp_spmd = bf16[1,8]{1,0} reshape(p0),
+    frontend_attributes={is_spmd_generated="true"}
+  rshp_plain = bf16[1,8]{1,0} reshape(p0)
+  rshp_strict = bf16[1,8]{1,0} reshape(p0),
+    frontend_attributes={allow_excess_precision="false"}
+  ag_spmd = bf16[2,8]{1,0} all-gather(rshp_spmd), replica_groups={{0,1}},
+    dimensions={0}, channel_id=0, use_global_device_ids=true
+  ag_plain = bf16[2,8]{1,0} all-gather(rshp_plain), replica_groups={{0,1}},
+    dimensions={0}, channel_id=1, use_global_device_ids=true
+  ag_strict = bf16[2,8]{1,0} all-gather(rshp_strict), replica_groups={{0,1}},
+    dimensions={0}, channel_id=2, use_global_device_ids=true
+  rshp_chain_plain = bf16[1,1,8]{2,1,0} reshape(rshp_plain)
+  rshp_chain_strict_0 = bf16[1,1,8]{2,1,0} reshape(rshp_strict)
+  rshp_chain_strict_1 = bf16[1,1,8]{2,1,0} reshape(rshp_strict)
+  ag_chain_plain = bf16[2,1,8]{2,1,0} all-gather(rshp_chain_plain),
+    replica_groups={{0,1}}, dimensions={0}, channel_id=3,
+    use_global_device_ids=true
+  ag_chain_strict_0 = bf16[2,1,8]{2,1,0} all-gather(rshp_chain_strict_0),
+    replica_groups={{0,1}}, dimensions={0}, channel_id=4,
+    use_global_device_ids=true
+  ag_chain_strict_1 = bf16[2,1,8]{2,1,0} all-gather(rshp_chain_strict_1),
+    replica_groups={{0,1}}, dimensions={0}, channel_id=5,
+    use_global_device_ids=true
+  ROOT out = (bf16[2,8]{1,0}, bf16[2,8]{1,0}, bf16[2,8]{1,0},
+              bf16[2,1,8]{2,1,0}, bf16[2,1,8]{2,1,0}, bf16[2,1,8]{2,1,0})
+    tuple(ag_spmd, ag_plain, ag_strict,
+          ag_chain_plain, ag_chain_strict_0, ag_chain_strict_1)
+})hlo";
+  absl::StatusOr<std::unique_ptr<HloModule>> module_status = RunPass(kHlo);
+  ASSERT_TRUE(module_status.ok());
+  std::unique_ptr<HloModule> module = std::move(module_status).value();
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  ASSERT_EQ(root->operand_count(), 6);
+  EXPECT_EQ(root->operand(0), root->operand(1));
+  EXPECT_NE(root->operand(0), root->operand(2));
+  EXPECT_EQ(root->operand(2)->operand(0)->get_frontend_attribute(
+                "allow_excess_precision"),
+            "false");
+  EXPECT_NE(root->operand(3), root->operand(4));
+  EXPECT_EQ(root->operand(4), root->operand(5));
+  EXPECT_EQ(root->operand(4)->operand(0)->operand(0)->get_frontend_attribute(
+                "allow_excess_precision"),
+            "false");
+}
+
 TEST_F(CollectiveOpsCseTest, SimpleNoCseInvalidReshapes) {
   absl::string_view hlo_string = R"(
 HloModule module

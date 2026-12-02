@@ -17,6 +17,7 @@ limitations under the License.
 #define XLA_PJRT_COMMON_PJRT_CLIENT_H_
 
 #include <array>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -424,7 +425,8 @@ class CommonPjRtClient : public PjRtClient {
       PjRtMemorySpace* memory_space, const char* callee_type,
       const char* callee_method, absl::string_view debug_info);
 
-  template <typename T, std::enable_if_t<std::is_invocable_v<T>, bool> = true>
+  template <typename T>
+    requires std::invocable<T>
   absl::StatusOr<std::pair<PjRtDeviceEventPromiseRef, PjRtDeviceEventRef>>
   CreateLinkedEventPromise(PjRtMemorySpace* memory_space, T&& debug_info_cb) {
     if (event_tracking_enabled()) {
@@ -699,19 +701,19 @@ class CommonPjRtClient : public PjRtClient {
       std::optional<absl::Span<const std::optional<Layout>>> device_layouts,
       PjRtMemorySpace* memory_space) override;
 
-  absl::StatusOr<std::unique_ptr<PjRtExecutable>> Compile(
-      const XlaComputation& computation, CompileOptions options) override;
+  absl::StatusOr<PjRtExecutableRef> Compile(const XlaComputation& computation,
+                                            CompileOptions options) override;
   absl::StatusOr<std::unique_ptr<PjRtLoadedExecutable>> CompileAndLoad(
       const XlaComputation& computation, CompileOptions options) override;
-  absl::StatusOr<std::unique_ptr<PjRtExecutable>> Compile(
-      MaybeOwningMlirModule mlir_module, CompileOptions options) override;
+  absl::StatusOr<PjRtExecutableRef> Compile(MaybeOwningMlirModule mlir_module,
+                                            CompileOptions options) override;
   absl::StatusOr<std::unique_ptr<PjRtLoadedExecutable>> CompileAndLoad(
       MaybeOwningMlirModule mlir_module, CompileOptions options) override;
 
-  absl::StatusOr<std::unique_ptr<PjRtExecutable>> DeserializeExecutable(
+  absl::StatusOr<PjRtExecutableRef> DeserializeExecutable(
       absl::string_view serialized,
       std::optional<CompileOptions> options) override;
-  absl::StatusOr<std::unique_ptr<PjRtExecutable>> DeserializeExecutable(
+  absl::StatusOr<PjRtExecutableRef> DeserializeExecutable(
       const absl::Cord& serialized,
       std::optional<CompileOptions> options) override;
 
@@ -768,7 +770,7 @@ class CommonPjRtClient : public PjRtClient {
 
  private:
   // Applies compiler_metadata_on_load() only if `for_load`.
-  absl::StatusOr<std::unique_ptr<PjRtExecutable>> DeserializeExecutableInternal(
+  absl::StatusOr<PjRtExecutableRef> DeserializeExecutableInternal(
       riegeli::Any<riegeli::Reader*> reader,
       std::optional<CompileOptions> options, bool for_load);
 

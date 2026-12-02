@@ -21,14 +21,13 @@ limitations under the License.
 #include <string>
 #include <utility>
 
-#include "llvm/IR/Function.h"
+#include "absl/log/log.h"
 #include "xla/backends/cpu/codegen/target_machine_features.h"
 #include "xla/codegen/device_spec.h"
-#include "tsl/platform/logging.h"
 
 namespace xla::cpu {
 
-// Delegates calls to minimum_alignment_for_allocation to a user provided
+// Delegates calls to minimum_alignment_for_allocation to a user-provided
 // std::function, crashes on all other methods.
 class TargetMachineFeaturesStub : public TargetMachineFeatures {
  public:
@@ -37,20 +36,8 @@ class TargetMachineFeaturesStub : public TargetMachineFeatures {
       : TargetMachineFeatures(/*target_machine=*/nullptr),
         min_alignment_(std::move(min_alignment)) {}
 
-  int vectorization_factor_in_bytes() const final {
-    LOG(FATAL) << "Unexpected call to " << __func__;
-  }
-
-  int vector_register_byte_size(const llvm::Function& function) const final {
-    LOG(FATAL) << "Unexpected call to " << __func__;
-  }
-
-  int vector_register_num_elements(const llvm::Function& function,
-                                   PrimitiveType type) const final {
-    LOG(FATAL) << "Unexpected call to " << __func__;
-  }
-
-  int vector_register_count(const llvm::Function& function) const final {
+  int32_t effective_vector_register_byte_size(
+      int32_t prefer_vector_width_bits) const final {
     LOG(FATAL) << "Unexpected call to " << __func__;
   }
 
@@ -62,10 +49,13 @@ class TargetMachineFeaturesStub : public TargetMachineFeatures {
     LOG(FATAL) << "Unexpected call to " << __func__;
   }
 
-  CpuDeviceSpec cpu_device_spec() const final {
+  std::string get_enabled_target_features() const final {
     LOG(FATAL) << "Unexpected call to " << __func__;
   }
 
+  CpuDeviceSpec cpu_device_spec() const final {
+    LOG(FATAL) << "Unexpected call to " << __func__;
+  }
   const llvm::TargetMachine* target_machine() const final {
     LOG(FATAL) << "Unexpected call to " << __func__;
   }

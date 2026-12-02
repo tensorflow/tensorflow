@@ -3424,7 +3424,7 @@ PJRT_Error* PJRT_Compile(PJRT_Compile_Args* args) {
 
   PJRT_ASSIGN_OR_RETURN(auto module_or_hlo, ParsePjrtProgram(args->program));
   PJRT_ASSIGN_OR_RETURN(
-      std::unique_ptr<xla::PjRtExecutable> executable,
+      xla::PjRtExecutableRef executable,
       std::visit(absl::Overload{
                      [&](xla::MaybeOwningMlirModule module) {
                        return PjRtCompile(options, std::move(module),

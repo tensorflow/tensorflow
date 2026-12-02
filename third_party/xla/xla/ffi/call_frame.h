@@ -16,6 +16,7 @@ limitations under the License.
 #ifndef XLA_FFI_CALL_FRAME_H_
 #define XLA_FFI_CALL_FRAME_H_
 
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -77,7 +78,8 @@ class CallFrameBuilder {
     // overload would also capture other integral types through the standard
     // integral-to-bool conversion, which outranks the user-defined
     // conversion to `Attribute`.
-    template <typename T, typename = std::enable_if_t<std::is_same_v<T, bool>>>
+    template <typename T>
+      requires std::same_as<T, bool>
     void Insert(std::string name, T attr) {
       Insert(std::move(name), Attribute{Scalar{attr}});
     }

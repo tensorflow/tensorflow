@@ -32,7 +32,6 @@ limitations under the License.
 #include "tensorflow/lite/core/c/builtin_op_data.h"
 #include "tensorflow/lite/core/c/common.h"
 #include "tensorflow/lite/core/subgraph.h"
-#include "tensorflow/lite/delegates/utils/simple_delegate.h"
 #include "tensorflow/lite/delegates/ynnpack/attention.h"
 #include "tensorflow/lite/delegates/ynnpack/copy.h"
 #include "tensorflow/lite/delegates/ynnpack/dot.h"
@@ -108,7 +107,7 @@ void MarkDeadSubgraphTreeSkippable(
 
 }  // namespace
 
-class YNNPackDelegateKernel : public SimpleDelegateKernelInterface {
+class YNNPackDelegateKernel {
  public:
   explicit YNNPackDelegateKernel(const TfLiteYNNPackDelegateOptions& options,
                                  slinky::thread_pool* thread_pool)
@@ -117,7 +116,10 @@ class YNNPackDelegateKernel : public SimpleDelegateKernelInterface {
         subgraph_(nullptr),
         runtime_(nullptr) {}
 
-  ~YNNPackDelegateKernel() override {
+  YNNPackDelegateKernel(const YNNPackDelegateKernel&) = delete;
+  YNNPackDelegateKernel& operator=(const YNNPackDelegateKernel&) = delete;
+
+  ~YNNPackDelegateKernel() {
     if (init_task_) {
       thread_pool_->wait_for(&*init_task_);
     }
@@ -133,8 +135,6 @@ class YNNPackDelegateKernel : public SimpleDelegateKernelInterface {
     // The constants folded by the previous runtime (e.g. the packed weights)
     // are only reused by the new subgraph's constant folding while that
     // runtime is alive, so keep it until the new subgraph is optimized.
-    // Rebuilds happen at runtime, e.g. when an MoE node switches between
-    // bucketing tokens on the host and gathering weights.
     std::unique_ptr<ynn_runtime, decltype(&ynn_delete_runtime)> old_runtime(
         runtime_, ynn_delete_runtime);
     runtime_ = nullptr;
@@ -156,9 +156,7 @@ class YNNPackDelegateKernel : public SimpleDelegateKernelInterface {
         num_extra_external_inputs += 2;
       } else if (node.composite_op_type == CompositeOpType::kSdpa) {
         num_extra_external_inputs += 4;
-      } else if (node.composite_op_type == CompositeOpType::kMoe &&
-                 ShouldDispatchMoeOnHost(context, node, input_tensor_indices_,
-                                         options_)) {
+      } else if (node.composite_op_type == CompositeOpType::kMoe) {
         num_extra_external_inputs += kNumMoeDispatchExternalValues;
       }
     }
@@ -338,11 +336,8 @@ class YNNPackDelegateKernel : public SimpleDelegateKernelInterface {
         TF_LITE_ENSURE_STATUS(DefineDequantizeNode(context, subgraph_,
                                                    tensor_to_value_id_, node));
       } else if (node.composite_op_type == CompositeOpType::kMoe) {
-        MoeDispatch* dispatch = nullptr;
-        if (ShouldDispatchMoeOnHost(context, node, input_tensor_indices_,
-                                    options_)) {
-          dispatch = &moe_dispatches_.emplace_back();
-        }
+        TF_LITE_ENSURE(context, node.inputs.size() >= 3);
+        MoeDispatch& dispatch = moe_dispatches_.emplace_back();
         TF_LITE_ENSURE_STATUS(DefineMoeNode(context, subgraph_,
                                             tensor_to_value_id_,
                                             next_external_id, dispatch, node));
@@ -374,7 +369,7 @@ class YNNPackDelegateKernel : public SimpleDelegateKernelInterface {
   }
 
   TfLiteStatus Init(TfLiteContext* context,
-                    const TfLiteDelegateParams* params) override {
+                    const TfLiteDelegateParams* params) {
     input_tensor_indices_.assign(
         params->input_tensors->data,
         params->input_tensors->data + params->input_tensors->size);
@@ -416,7 +411,7 @@ class YNNPackDelegateKernel : public SimpleDelegateKernelInterface {
     return BuildSubgraphAndRuntime(context);
   }
 
-  TfLiteStatus Prepare(TfLiteContext* context, TfLiteNode* node) override {
+  TfLiteStatus Prepare(TfLiteContext* context, TfLiteNode* node) {
     bool rebuild_required = false;
     for (size_t i = 0; i < input_tensor_indices_.size(); ++i) {
       const TfLiteTensor& tensor = context->tensors[input_tensor_indices_[i]];
@@ -433,26 +428,6 @@ class YNNPackDelegateKernel : public SimpleDelegateKernelInterface {
           rebuild_required = true;
           break;
         }
-      }
-    }
-
-    if (!rebuild_required && !options_.static_shape) {
-      // Whether an MoE node buckets its tokens by expert depends on the
-      // number of tokens, so a resize can change the lowering a node should
-      // use. Not rebuilding would still be correct (both lowerings compute
-      // the same result); the rebuild is for performance. Only the number of
-      // bucketing nodes is compared, so one node switching on while another
-      // switches off is not detected.
-      size_t num_moe_dispatches = 0;
-      for (const auto& node_info : nodes_info_) {
-        if (node_info.composite_op_type == CompositeOpType::kMoe &&
-            ShouldDispatchMoeOnHost(context, node_info, input_tensor_indices_,
-                                    options_)) {
-          ++num_moe_dispatches;
-        }
-      }
-      if (num_moe_dispatches != moe_dispatches_.size()) {
-        rebuild_required = true;
       }
     }
 
@@ -480,7 +455,7 @@ class YNNPackDelegateKernel : public SimpleDelegateKernelInterface {
           runtime_, dummy.dummy_val_id, dummy.rank, dummy.full_dims));
     }
 
-    for (const MoeDispatch& dispatch : moe_dispatches_) {
+    for (MoeDispatch& dispatch : moe_dispatches_) {
       TF_LITE_ENSURE_STATUS(SetMoeDispatchShapes(context, runtime_, dispatch));
     }
 
@@ -507,13 +482,7 @@ class YNNPackDelegateKernel : public SimpleDelegateKernelInterface {
     return kTfLiteOk;
   }
 
-  TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) override {
-    bool reshape_required = false;
-    for (MoeDispatch& dispatch : moe_dispatches_) {
-      TF_LITE_ENSURE_STATUS(
-          SetupMoeDispatch(context, runtime_, dispatch, &reshape_required));
-    }
-
+  TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
     if (!dummy_inputs_.empty()) {
       // Set shape for dummy inputs based on param_tensor data at each
       // invocation.
@@ -547,14 +516,7 @@ class YNNPackDelegateKernel : public SimpleDelegateKernelInterface {
         TF_LITE_ENSURE_YNN_STATUS(ynn_set_external_value_shape(
             runtime_, dummy.dummy_val_id, dummy.rank, dims));
       }
-      reshape_required = true;
-    }
-    if (reshape_required) {
       TF_LITE_ENSURE_YNN_STATUS(ynn_reshape_runtime(runtime_));
-    }
-
-    for (MoeDispatch& dispatch : moe_dispatches_) {
-      TF_LITE_ENSURE_STATUS(SetMoeDispatchData(context, runtime_, dispatch));
     }
 
     // Set input buffers.
@@ -562,6 +524,10 @@ class YNNPackDelegateKernel : public SimpleDelegateKernelInterface {
       TfLiteTensor& tensor = context->tensors[input.tensor_index];
       TF_LITE_ENSURE_YNN_STATUS(
           ynn_set_external_value_data(runtime_, input.val_id, tensor.data.raw));
+    }
+
+    for (MoeDispatch& dispatch : moe_dispatches_) {
+      TF_LITE_ENSURE_STATUS(SetupMoeDispatch(context, runtime_, dispatch));
     }
 
     // Set output buffers.
@@ -599,7 +565,7 @@ class YNNPackDelegateKernel : public SimpleDelegateKernelInterface {
   std::vector<MoeDispatch> moe_dispatches_;
 };
 
-class YNNPackDelegate : public SimpleDelegateInterface {
+class YNNPackDelegate {
  public:
   explicit YNNPackDelegate(const TfLiteYNNPackDelegateOptions& options)
       : options_(options) {
@@ -609,9 +575,12 @@ class YNNPackDelegate : public SimpleDelegateInterface {
     }
   }
 
+  YNNPackDelegate(const YNNPackDelegate&) = delete;
+  YNNPackDelegate& operator=(const YNNPackDelegate&) = delete;
+
   bool IsNodeSupportedByDelegate(const TfLiteRegistration* registration,
                                  const TfLiteNode* node,
-                                 TfLiteContext* context) const override {
+                                 TfLiteContext* context) const {
     int builtin_code = registration->builtin_code;
     if (IsUnaryOp(builtin_code)) {
       return IsUnaryOpSupported(registration, node, context, options_) ==
@@ -684,7 +653,7 @@ class YNNPackDelegate : public SimpleDelegateInterface {
       return IsSdpaSupported(registration, node, context, options_) ==
              kTfLiteOk;
     } else if (IsMoe(registration, node)) {
-      return IsMoeSupported(registration, node, context) == kTfLiteOk;
+      return IsMoeSupported(registration, node, context, options_) == kTfLiteOk;
     }
     return false;
   }
@@ -696,7 +665,7 @@ class YNNPackDelegate : public SimpleDelegateInterface {
   // this, we need to inline all the composite ops we don't support first.
   // TODO: b/541012735 - This might break other delegates that would have
   // supported the composite op without inlining.
-  TfLiteStatus Initialize(TfLiteContext* context) override {
+  TfLiteStatus Initialize(TfLiteContext* context) {
     auto* subgraph = reinterpret_cast<tflite::Subgraph*>(context->impl_);
     if (subgraph == nullptr) {
       return kTfLiteOk;
@@ -749,25 +718,113 @@ class YNNPackDelegate : public SimpleDelegateInterface {
     return kTfLiteOk;
   }
 
-  const char* Name() const override {
+  const char* Name() const {
     static constexpr char kName[] = "YNNPackDelegate";
     return kName;
   }
 
-  std::unique_ptr<SimpleDelegateKernelInterface> CreateDelegateKernelInterface()
-      override {
+  std::unique_ptr<YNNPackDelegateKernel> CreateDelegateKernel() {
     return std::make_unique<YNNPackDelegateKernel>(options_,
                                                    thread_pool_.get());
-  }
-
-  SimpleDelegateInterface::Options DelegateOptions() const override {
-    return SimpleDelegateInterface::Options();
   }
 
  private:
   const TfLiteYNNPackDelegateOptions options_;
   std::unique_ptr<slinky::thread_pool_impl> thread_pool_;
 };
+
+namespace {
+
+TfLiteRegistration GetDelegateKernelRegistration(YNNPackDelegate* delegate) {
+  TfLiteRegistration reg{};
+  reg.builtin_code = kTfLiteBuiltinDelegate;
+  reg.custom_name = delegate->Name();
+  reg.version = 1;
+  reg.free = [](TfLiteContext* context, void* buffer) {
+    delete reinterpret_cast<YNNPackDelegateKernel*>(buffer);
+  };
+  reg.init = [](TfLiteContext* context, const char* buffer,
+                size_t length) -> void* {
+    const auto* params = reinterpret_cast<const TfLiteDelegateParams*>(buffer);
+    if (params == nullptr) {
+      return TfLiteKernelInitFailed();
+    }
+    auto* ynnpack = reinterpret_cast<YNNPackDelegate*>(params->delegate->data_);
+    std::unique_ptr<YNNPackDelegateKernel> kernel =
+        ynnpack->CreateDelegateKernel();
+    if (kernel->Init(context, params) != kTfLiteOk) {
+      return TfLiteKernelInitFailed();
+    }
+    return kernel.release();
+  };
+  reg.prepare = [](TfLiteContext* context, TfLiteNode* node) -> TfLiteStatus {
+    if (node->user_data == nullptr) {
+      return kTfLiteError;
+    }
+    return reinterpret_cast<YNNPackDelegateKernel*>(node->user_data)
+        ->Prepare(context, node);
+  };
+  reg.invoke = [](TfLiteContext* context, TfLiteNode* node) -> TfLiteStatus {
+    return reinterpret_cast<YNNPackDelegateKernel*>(node->user_data)
+        ->Eval(context, node);
+  };
+  return reg;
+}
+
+TfLiteStatus DelegatePrepare(TfLiteContext* context,
+                             TfLiteDelegate* base_delegate) {
+  auto* delegate = reinterpret_cast<YNNPackDelegate*>(base_delegate->data_);
+  TF_LITE_ENSURE_STATUS(delegate->Initialize(context));
+
+  TfLiteIntArray* execution_plan = nullptr;
+  TF_LITE_ENSURE_STATUS(context->GetExecutionPlan(context, &execution_plan));
+  TF_LITE_ENSURE(context, execution_plan != nullptr);
+
+  std::vector<int> non_moe_nodes;
+  std::vector<int> moe_nodes;
+  non_moe_nodes.reserve(execution_plan->size);
+  for (int i = 0; i < execution_plan->size; ++i) {
+    const int node_id = execution_plan->data[i];
+    TfLiteNode* node = nullptr;
+    TfLiteRegistration* reg = nullptr;
+    TF_LITE_ENSURE_STATUS(
+        context->GetNodeAndRegistration(context, node_id, &node, &reg));
+    if (!delegate->IsNodeSupportedByDelegate(reg, node, context)) {
+      continue;
+    }
+    // Delegate each MoE op in its own partition so TFLite allocates and
+    // populates `expert_indices` before `SetupMoeDispatch` reads it on the
+    // host.
+    if (IsMoe(reg, node)) {
+      moe_nodes.push_back(node_id);
+    } else {
+      non_moe_nodes.push_back(node_id);
+    }
+  }
+
+  TfLiteRegistration kernel_reg = GetDelegateKernelRegistration(delegate);
+  if (!non_moe_nodes.empty()) {
+    std::unique_ptr<TfLiteIntArray, void (*)(TfLiteIntArray*)> nodes(
+        TfLiteIntArrayCreate(non_moe_nodes.size()), TfLiteIntArrayFree);
+    TF_LITE_ENSURE(context, nodes != nullptr);
+    for (size_t i = 0; i < non_moe_nodes.size(); ++i) {
+      nodes->data[i] = non_moe_nodes[i];
+    }
+    TF_LITE_ENSURE_STATUS(context->ReplaceNodeSubsetsWithDelegateKernels(
+        context, kernel_reg, nodes.get(), base_delegate));
+  }
+  for (int node_id : moe_nodes) {
+    std::unique_ptr<TfLiteIntArray, void (*)(TfLiteIntArray*)> singleton(
+        TfLiteIntArrayCreate(1), TfLiteIntArrayFree);
+    TF_LITE_ENSURE(context, singleton != nullptr);
+    singleton->data[0] = node_id;
+    TF_LITE_ENSURE_STATUS(context->ReplaceNodeSubsetsWithDelegateKernels(
+        context, kernel_reg, singleton.get(), base_delegate));
+  }
+  return kTfLiteOk;
+}
+
+}  // namespace
 
 }  // namespace ynnpack
 }  // namespace tflite
@@ -780,20 +837,23 @@ TfLiteYNNPackDelegateOptions TfLiteYNNPackDelegateOptionsDefault() {
   options.consistent_arithmetic = false;
   options.no_excess_precision = false;
   options.enable_blockwise_quantization = false;
-  options.dispatch_moe_on_host = false;
   options.sdpa_dot_type = kTfLiteNoType;
   return options;
 }
 
 TfLiteDelegate* TfLiteYNNPackDelegateCreate(
     const TfLiteYNNPackDelegateOptions* options) {
-  std::unique_ptr<tflite::ynnpack::YNNPackDelegate> ynnpack(
-      new tflite::ynnpack::YNNPackDelegate(
-          options ? *options : TfLiteYNNPackDelegateOptionsDefault()));
-  return tflite::TfLiteDelegateFactory::CreateSimpleDelegate(
-      std::move(ynnpack), kTfLiteDelegateFlagsAllowDynamicTensors);
+  auto ynnpack = std::make_unique<tflite::ynnpack::YNNPackDelegate>(
+      options ? *options : TfLiteYNNPackDelegateOptionsDefault());
+  auto* delegate = new TfLiteDelegate{};
+  delegate->Prepare = &tflite::ynnpack::DelegatePrepare;
+  delegate->flags = kTfLiteDelegateFlagsAllowDynamicTensors;
+  delegate->data_ = ynnpack.release();
+  return delegate;
 }
 
 void TfLiteYNNPackDelegateDelete(TfLiteDelegate* delegate) {
-  tflite::TfLiteDelegateFactory::DeleteSimpleDelegate(delegate);
+  if (!delegate) return;
+  delete reinterpret_cast<tflite::ynnpack::YNNPackDelegate*>(delegate->data_);
+  delete delegate;
 }

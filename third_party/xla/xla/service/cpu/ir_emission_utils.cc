@@ -17,11 +17,10 @@ limitations under the License.
 
 #include <algorithm>
 #include <cstdint>
-#include <limits>
 
 #include "absl/log/check.h"
-#include "absl/status/statusor.h"
 #include "xla/backends/cpu/alignment.h"
+#include "xla/backends/cpu/codegen/work_dimensions_util.h"
 #include "xla/codegen/device_spec.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_computation.h"
@@ -31,7 +30,6 @@ limitations under the License.
 #include "xla/hlo/transforms/expanders/scatter_simplifier.h"
 #include "xla/layout_util.h"
 #include "xla/primitive_util.h"
-#include "xla/service/cpu/backend_config.pb.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
 #include "xla/util.h"
@@ -165,36 +163,9 @@ bool EmitsNoThunks(const HloInstruction& hlo) {
   }
 }
 
-namespace {
-
-int64_t GetCpuScatterRequestedWorkGroups(const HloFusionInstruction& fusion) {
-  absl::StatusOr<BackendConfig> backend_config =
-      fusion.backend_config<BackendConfig>();
-  if (!backend_config.ok()) {
-    return 1;
-  }
-  int64_t requested = 1;
-  for (int64_t dim_partitions : backend_config->outer_dimension_partitions()) {
-    if (dim_partitions <= 0) {
-      return 1;
-    }
-    if (dim_partitions == 1) {
-      continue;
-    }
-    if (requested > std::numeric_limits<int64_t>::max() / dim_partitions) {
-      requested = std::numeric_limits<int64_t>::max();
-      continue;
-    }
-    requested *= dim_partitions;
-  }
-  return requested;
-}
-
-}  // namespace
-
 int64_t GetCpuScatterEffectiveWorkGroups(const HloFusionInstruction& fusion,
                                          const CpuDeviceSpec& cpu_device_spec) {
-  const int64_t requested_workgroups = GetCpuScatterRequestedWorkGroups(fusion);
+  const int64_t requested_workgroups = GetCpuFusionWorkGroupCount(fusion);
   if (requested_workgroups <= 1) {
     return 1;
   }

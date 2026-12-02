@@ -155,13 +155,7 @@ class OriginalTensorSummaryComparator {
     std::vector<std::string> scope_instruction_names;
     TensorKey tensor_key;
 
-    bool operator==(const IndexlessScopedTensorKey& other) const {
-      return scope_instruction_names == other.scope_instruction_names &&
-             tensor_key == other.tensor_key;
-    }
-    bool operator!=(const IndexlessScopedTensorKey& other) const {
-      return !(*this == other);
-    }
+    bool operator==(const IndexlessScopedTensorKey& other) const = default;
     template <typename H>
     friend H AbslHashValue(H h, const IndexlessScopedTensorKey& key) {
       return H::combine(std::move(h), key.scope_instruction_names,

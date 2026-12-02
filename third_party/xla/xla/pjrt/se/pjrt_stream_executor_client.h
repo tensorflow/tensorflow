@@ -397,7 +397,7 @@ class PjRtStreamExecutorRawClient : public PjRtRawClient {
       int process_index, const PjRtTopologyDescription& topology,
       CompileOptions* options, bool lookup_addressable_devices);
 
-  absl::StatusOr<std::unique_ptr<PjRtExecutable>> CompileInternal(
+  absl::StatusOr<PjRtExecutableRef> CompileInternal(
       const XlaComputation& computation,
       const std::vector<const Shape*>& argument_layout_pointers,
       LayoutCanonicalizationCallback layout_canonicalization_callback,
@@ -419,7 +419,7 @@ class PjRtStreamExecutorRawClient : public PjRtRawClient {
   //   space) come from `target_topology`.
   // - Local device ordinals are only looked up when
   //   `topology == &target_topology`.
-  absl::StatusOr<std::unique_ptr<PjRtExecutable>> CrossCompile(
+  absl::StatusOr<PjRtExecutableRef> CrossCompile(
       const XlaComputation& computation, CompileOptions options,
       int process_index,
       std::optional<std::shared_ptr<KeyValueStoreInterface>> key_value_store,
@@ -427,7 +427,7 @@ class PjRtStreamExecutorRawClient : public PjRtRawClient {
       const PjRtTopologyDescription& target_topology);
 
   // Same as above, but compiles `mlir_module`.
-  absl::StatusOr<std::unique_ptr<PjRtExecutable>> CrossCompile(
+  absl::StatusOr<PjRtExecutableRef> CrossCompile(
       MaybeOwningMlirModule mlir_module, CompileOptions options,
       int process_index,
       std::optional<std::shared_ptr<KeyValueStoreInterface>> key_value_store,

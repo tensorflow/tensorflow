@@ -58,43 +58,48 @@ enum class InnerKernelKind {
   kDeinterleave,
 };
 
+// Valid and allocated element counts for one loop group.
+//
+// An independent (evenly-divided) loop gets its own single-loop group with
+// `valid == alloc == extent` and `unit_size = 1`. Multiple loops share a group
+// when their bounds depend on each other: a tiled dimension with a remainder
+// (`dim_size % t0 != 0`) or a `CacheBlockLoops` split.
+//
+// Invariant: `0 <= valid <= alloc`. Indices in `[0, valid)` are logical data
+// elements; indices in `[valid, alloc)` are trailing layout-tile padding slots
+// allocated on the tiled side.
+struct GroupBounds {
+  int64_t valid = 0;
+  int64_t alloc = 0;
+
+  bool is_partial() const { return valid < alloc; }
+  bool operator==(const GroupBounds& other) const = default;
+};
+
 // Represents one loop level in the planner's loop nest.
 //
+// Loops that decompose the same axis share a `group_id` indexing a parallel
+// `std::vector<GroupBounds>` and have strictly decreasing `unit_size` from
+// outermost to innermost.
+//
 // For example, a dimension of size 13 with 2-level tiling `[8, 2]` turns into
-// three nested loops:
-//   - Level 0 (outer 8-element tiles):
-//       `unit_size = 8`, `full_extent = 2` (`ceil(13 / 8)`), `dim_size = 13`.
-//   - Level 1 (2-element sub-tiles inside an 8-element tile):
-//       `unit_size = 2`, `full_extent = 4` (`8 / 2`), `dim_size = 13`.
-//   - Level 2 (elements inside a 2-element sub-tile):
-//       `unit_size = 1`, `full_extent = 2` (`2 / 1`), `dim_size = 13`.
-// An untiled dimension of size 13 is a single level-0 loop with
-// `unit_size = 1`, `full_extent = 13`, `dim_size = 13`.
+// three nested loops sharing `GroupBounds{valid=13, alloc=16}`:
+//   - Outer 8-element tiles: `unit_size = 8` (extent `ceil(16 / 8) = 2`).
+//   - 2-element sub-tiles inside an 8-element tile: `unit_size = 2`
+//     (extent `ceil(8 / 2) = 4`).
+//   - Elements inside a 2-element sub-tile: `unit_size = 1`
+//     (extent `ceil(2 / 1) = 2`).
+// An untiled dimension of size 13 is a single loop with `unit_size = 1` and
+// `GroupBounds{valid=13, alloc=13}` (extent `13`).
 struct Loop {
-  // Dimension number in A from which this loop originated. This is mostly
-  // for debugging the plan.
-  int dim_in_a = 0;
+  // Opaque index into the parallel `GroupBounds` table grouping nested loops
+  // whose bounds depend on each other.
+  int group_id = 0;
 
-  // Tiling depth: 0 for outer tiles (or an untiled dimension), 1..L for
-  // nested levels inside a tile from outermost to innermost.
-  int tile_level = 0;
-
-  // Unpadded logical element count of this dimension. Needed alongside
-  // `full_extent` because `full_extent` is the padded trip count (e.g. a
-  // size-13 and size-16 dimension with tiling `[8, 2]` have the same
-  // `unit_size` and `full_extent` at every level, and differ only in
-  // `dim_size`). For non-partial loops (including coalesced loops), equals
-  // `full_extent * unit_size`.
-  int64_t dim_size = 0;
-
-  // Number of elements along this dimension covered by a single iteration of
-  // this loop (the tile size at this level, or 1 at the innermost/untiled
-  // level).
+  // Number of elements along this group covered by a single iteration of this
+  // loop (strictly decreasing from outermost to innermost within a group; 1 at
+  // the innermost / untiled level).
   int64_t unit_size = 1;
-
-  // Padded trip count of this loop within one full enclosing tile (or across
-  // the whole dimension at level 0, i.e. `ceil(dim_size / unit_size)`).
-  int64_t full_extent = 0;
 
   int64_t lda = 0;  // Stride in A for this loop.
   int64_t ldb = 0;  // Stride in B for this loop.
@@ -112,15 +117,6 @@ struct Loop {
   // transpose kernel, it is the kernel size.
   int64_t inc = 1;
 
-  // Iteration bounds for this chunk. Initially [0, full_iterations).
-  // After chunk splitting, each chunk's loops have narrowed bounds.
-  int64_t start = 0;  // Inclusive start of iteration range
-  int64_t end = 0;    // Exclusive end of iteration range
-
-  // Is this loop over a tiled dimension where the iteration space touches
-  // the partial tile at the end?
-  bool has_partial_tile = false;
-
   // Is this loop which should remain contiguous to ensure the requested
   // chunk contiguity?
   // 0 = not contiguous
@@ -128,14 +124,7 @@ struct Loop {
   // 2 = deep inner loop
   int contiguity = 0;
 
-  // True if this loop's padded span (`full_extent * unit_size`) does not evenly
-  // divide `dim_size`, meaning the last tile along this dimension is partial.
-  bool is_partial() const {
-    const int64_t span = full_extent * unit_size;
-    return span > 0 && dim_size % span != 0;
-  }
-
-  bool operator==(const Loop& other) const;
+  bool operator==(const Loop& other) const = default;
   std::string ToString() const;
 };
 
@@ -210,11 +199,25 @@ struct FlattenedPlan {
 };
 
 // Exposed for testing.
-void RemoveTrivialLoops(std::vector<Loop>& loops);
-void CoalesceLoops(std::vector<Loop>& loops);
+// Returns the padded trip count `ceil(enclosing_span / loop.unit_size)` where
+// `enclosing_span` is the smallest `other.unit_size > loop.unit_size` in the
+// same group, or `bounds[loop.group_id].alloc` if `loop` is outermost in its
+// group.
+int64_t LoopExtent(const Loop& loop, absl::Span<const Loop> loops,
+                   absl::Span<const GroupBounds> bounds);
+void RemoveTrivialLoops(std::vector<Loop>& loops,
+                        absl::Span<const GroupBounds> bounds);
+void CoalesceLoops(std::vector<Loop>& loops, std::vector<GroupBounds>& bounds);
 void ChooseLoopOrder(std::vector<Loop>& loop_order, bool is_memcpy,
                      ChunkContiguity chunk_contiguity = ChunkContiguity::kNone,
                      bool is_identity_permutation = false,
+                     int output_elements_per_byte = 1);
+// Splits any loop whose per-step working set can be blocked to fit inside ~256
+// KiB (half of a typical L2 cache) into an outer/inner pair sharing the same
+// `group_id`. Works uniformly for both outer loops and loops inside a layout
+// tile. Returns true if any loop was split.
+bool CacheBlockLoops(std::vector<Loop>& loops,
+                     absl::Span<const GroupBounds> bounds, bool is_memcpy,
                      int output_elements_per_byte = 1);
 
 // Builds a flattened transpose plan from `options`.

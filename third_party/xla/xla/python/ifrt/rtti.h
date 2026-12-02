@@ -17,6 +17,7 @@ limitations under the License.
 #define XLA_PYTHON_IFRT_RTTI_H_
 
 #include <array>
+#include <concepts>
 #include <cstddef>
 #include <memory>
 #include <type_traits>
@@ -123,11 +124,9 @@ class RTTIExtends : public ParentT {
     this->rtti_type_info_ = &kTypeInfo;
   }
 
-  template <
-      typename FirstArg, typename... RestArgs,
-      std::enable_if_t<!std::is_same_v<std::decay_t<FirstArg>, RTTIExtends> ||
-                           (sizeof...(RestArgs) > 0),
-                       int> = 0>
+  template <typename FirstArg, typename... RestArgs>
+    requires(!std::same_as<std::decay_t<FirstArg>, RTTIExtends> ||
+             (sizeof...(RestArgs) > 0))
   explicit RTTIExtends(FirstArg&& first_arg, RestArgs&&... rest_args)
       : ParentT(std::forward<FirstArg>(first_arg),
                 std::forward<RestArgs>(rest_args)...) {
@@ -161,7 +160,8 @@ bool isa(const T* absl_nonnull ptr) {
 
 // Returns true if reference `ref` is of runtime type `TargetT` or a subclass.
 template <typename TargetT, int&... ExplicitParameterBarrier, typename T>
-std::enable_if_t<std::is_base_of_v<RTTIRoot, T>, bool> isa(const T& ref) {
+  requires std::is_base_of_v<RTTIRoot, T>
+bool isa(const T& ref) {
   return isa<TargetT>(&ref);
 }
 
@@ -195,7 +195,8 @@ bool isa(const T* absl_nonnull ptr) {
 
 template <typename First, typename Second, typename... Rest,
           int&... ExplicitParameterBarrier, typename T>
-std::enable_if_t<std::is_base_of_v<RTTIRoot, T>, bool> isa(const T& ref) {
+  requires std::is_base_of_v<RTTIRoot, T>
+bool isa(const T& ref) {
   return isa<First, Second, Rest...>(&ref);
 }
 
@@ -302,14 +303,15 @@ const TargetT* cast(const T* absl_nonnull ptr) {
 
 // Unconditionally casts reference `ref` to `TargetT&`.
 template <typename TargetT, int&... ExplicitParameterBarrier, typename T>
-std::enable_if_t<std::is_base_of_v<RTTIRoot, T>, TargetT&> cast(T& ref) {
+  requires std::is_base_of_v<RTTIRoot, T>
+TargetT& cast(T& ref) {
   CHECK(isa<TargetT>(ref)) << "cast<> failed: type mismatch";
   return static_cast<TargetT&>(ref);
 }
 
 template <typename TargetT, int&... ExplicitParameterBarrier, typename T>
-std::enable_if_t<std::is_base_of_v<RTTIRoot, T>, const TargetT&> cast(
-    const T& ref) {
+  requires std::is_base_of_v<RTTIRoot, T>
+const TargetT& cast(const T& ref) {
   CHECK(isa<TargetT>(ref)) << "cast<> failed: type mismatch";
   return static_cast<const TargetT&>(ref);
 }

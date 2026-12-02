@@ -17,7 +17,6 @@ limitations under the License.
 
 #include <cstdint>
 #include <cstdlib>
-#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -278,8 +277,8 @@ RcclCollectives::CreateCommunicatorsWithCancel(
     for (size_t i = 0; i < ranks.size(); ++i) {
       pool.Schedule([&, i]() {
         absl::StatusOr<std::unique_ptr<RcclCommunicator>> comm =
-            RcclCommunicator::Create(std::bind(make_comm, i), cancel,
-                                     gpu_config.async_execution);
+            RcclCommunicator::Create([&make_comm, i] { return make_comm(i); },
+                                     cancel, gpu_config.async_execution);
         if (!comm.ok()) {
           absl::call_once(once, [&] { status = comm.status(); });
           return;
@@ -339,8 +338,8 @@ RcclCollectives::SplitCommunicatorsWithCancel(
     for (size_t i = 0; i < comms.size(); ++i) {
       pool.Schedule([&, i]() {
         absl::StatusOr<std::unique_ptr<RcclCommunicator>> comm =
-            RcclCommunicator::Create(std::bind(make_comm, i), cancel,
-                                     gpu_config.async_execution);
+            RcclCommunicator::Create([&make_comm, i] { return make_comm(i); },
+                                     cancel, gpu_config.async_execution);
         if (!comm.ok()) {
           absl::call_once(once, [&] { status = comm.status(); });
           return;

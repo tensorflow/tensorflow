@@ -51,7 +51,7 @@ limitations under the License.
 #include "xla/codegen/emitters/kernel_api_builder.h"
 #include "xla/codegen/emitters/kernel_arguments.h"
 #include "xla/codegen/hlo_fusion_spec.h"
-#include "xla/codegen/ir_emission_utils.h"
+#include "xla/codegen/hlo_fusion_utils.h"
 #include "xla/codegen/kernel_spec.h"
 #include "xla/codegen/mlir_kernel_source.h"
 #include "xla/hlo/analysis/indexing_analysis.h"
@@ -137,9 +137,7 @@ IndexingMap DynamicUpdateSliceKernelEmitter::ComputeWorkItemIdToInputIndexing(
 
 Shape DynamicUpdateSliceKernelEmitter::GetIndexingShape(
     const HloFusionSpec& fusion_spec) {
-  auto dus_ops =
-      GetOutputDefiningDynamicUpdateSlices(fusion_spec.fusion_roots());
-  return dus_ops.front().GetOperand(kDUSUpdateIndex).shape();
+  return GetDynamicUpdateSliceIndexingShape(fusion_spec);
 }
 
 IndexingMap DynamicUpdateSliceKernelEmitter::ComputeWorkItemIdToOutputIndexing(

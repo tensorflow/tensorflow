@@ -1824,6 +1824,7 @@ xla_test(
         "//xla:comparison_util",
         "//xla/hlo/ir:hlo",
         "//xla/hlo/testlib:test",
+        "//xla/service:hlo_runner_interface",
         "@com_google_absl//absl/strings",
     ],
 )

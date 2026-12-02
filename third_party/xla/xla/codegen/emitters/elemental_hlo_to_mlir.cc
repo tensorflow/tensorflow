@@ -122,6 +122,39 @@ namespace arith = ::mlir::arith;
 namespace mhlo = ::mlir::mhlo;
 namespace scf = ::mlir::scf;
 
+using OperandProvider = std::function<absl::StatusOr<SmallVector<Value, 1>>(
+    const HloInstruction* instr, int index, ValueRange indices)>;
+
+// Same as EmitLoopNest, but the body building function can return an error
+// which gets returned from EmitLoopNestWithStatus.
+absl::StatusOr<ValueRange> EmitLoopNestWithStatus(
+    ImplicitLocOpBuilder& b, ValueRange dim_values, ValueRange iter_args_inits,
+    const IndexingMap& indexing_map,
+    mlir::function_ref<absl::StatusOr<SmallVector<Value>>(
+        ValueRange /*iter_args*/, ValueRange /*dim_values*/,
+        ValueRange /*symbol_values*/)>
+        create_body) {
+  absl::Status status = absl::OkStatus();
+
+  auto result = EmitLoopNest(
+      b, dim_values, iter_args_inits, indexing_map,
+      [&](ValueRange iter_args, ValueRange dim_values,
+          ValueRange symbol_values) -> SmallVector<Value> {
+        auto body_result = create_body(iter_args, dim_values, symbol_values);
+        if (!body_result.ok()) {
+          status = std::move(body_result.status());
+          return ValueRange{};
+        }
+
+        return std::move(body_result.value());
+      });
+
+  if (!status.ok()) {
+    return status;
+  }
+  return result;
+}
+
 // HLO opcodes that we never support.
 static auto& kUnsupportedOps =
     *new llvm::DenseSet<HloOpcode>{HloOpcode::kAddDependency,
@@ -1479,9 +1512,7 @@ class SubgraphConverter {
         emit_source_locations_(IsLineInfoEnabled(
             computation.computation().parent()->config().debug_options())),
         provide_operand_fn_(
-            std::bind(std::mem_fn(&SubgraphConverter::ProvideOperand), this,
-                      std::placeholders::_1, std::placeholders::_2,
-                      std::placeholders::_3)) {}
+            std::bind_front(&SubgraphConverter::ProvideOperand, this)) {}
 
   absl::StatusOr<SmallVector<Value>> Convert();
   absl::StatusOr<SmallVector<Value>> ProvideOperand(const HloInstruction* instr,
@@ -1921,34 +1952,6 @@ ValueRange EmitLoopNest(ImplicitLocOpBuilder& b, ValueRange dim_values,
   }
   return EmitLoopNestImpl(b, dim_values, iter_args_inits, indexing_map,
                           create_body, vectorize);
-}
-
-absl::StatusOr<ValueRange> EmitLoopNestWithStatus(
-    ImplicitLocOpBuilder& b, ValueRange dim_values, ValueRange iter_args_inits,
-    const IndexingMap& indexing_map,
-    mlir::function_ref<absl::StatusOr<SmallVector<Value>>(
-        ValueRange /*iter_args*/, ValueRange /*dim_values*/,
-        ValueRange /*symbol_values*/)>
-        create_body) {
-  absl::Status status = absl::OkStatus();
-
-  auto result = EmitLoopNest(
-      b, dim_values, iter_args_inits, indexing_map,
-      [&](ValueRange iter_args, ValueRange dim_values,
-          ValueRange symbol_values) -> SmallVector<Value> {
-        auto body_result = create_body(iter_args, dim_values, symbol_values);
-        if (!body_result.ok()) {
-          status = std::move(body_result.status());
-          return ValueRange{};
-        }
-
-        return std::move(body_result.value());
-      });
-
-  if (!status.ok()) {
-    return status;
-  }
-  return result;
 }
 
 Value ClampIndex(Value index, bool is_unsigned, int64_t high,

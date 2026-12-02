@@ -656,7 +656,7 @@ class PjRtClient {
   }
 
   // Compile `computation` with given `options`.
-  virtual absl::StatusOr<std::unique_ptr<PjRtExecutable>> Compile(
+  virtual absl::StatusOr<PjRtExecutableRef> Compile(
       const XlaComputation& computation, CompileOptions options) {
     return absl::UnimplementedError(
         "Compile with XlaComputation is not supported.");
@@ -668,7 +668,7 @@ class PjRtClient {
   }
 
   // Variant of `Compile` that accepts an MLIR module.
-  virtual absl::StatusOr<std::unique_ptr<PjRtExecutable>> Compile(
+  virtual absl::StatusOr<PjRtExecutableRef> Compile(
       MaybeOwningMlirModule module, CompileOptions options) {
     return absl::UnimplementedError(
         "Compile with MLIR Module is not supported.");
@@ -686,14 +686,14 @@ class PjRtClient {
   // Pending completion of b/237720161, `options` is a mandatory argument in
   // most implementations of this interface. They _are_ optional for
   // implementations related to the PJRT C API.
-  virtual absl::StatusOr<std::unique_ptr<PjRtExecutable>> DeserializeExecutable(
+  virtual absl::StatusOr<PjRtExecutableRef> DeserializeExecutable(
       absl::string_view serialized, std::optional<CompileOptions> options) {
     return absl::UnimplementedError(
         "Deserializing serialized executable not supported.");
   }
 
   // A variant of `DeserializeExecutable` that accepts a Cord.
-  virtual absl::StatusOr<std::unique_ptr<PjRtExecutable>> DeserializeExecutable(
+  virtual absl::StatusOr<PjRtExecutableRef> DeserializeExecutable(
       const absl::Cord& serialized, std::optional<CompileOptions> options) {
     return DeserializeExecutable(absl::Cord(serialized).Flatten(),
                                  std::move(options));

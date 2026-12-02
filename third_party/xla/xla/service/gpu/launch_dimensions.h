@@ -116,7 +116,8 @@ int64_t ThreadsPerBlockRowVectorized(
 // Calculates the launch dimensions used to invoke `hlo`.
 LaunchDimensions CalculateLaunchDimensions(
     const Shape& shape, const se::DeviceDescription& gpu_device_info,
-    int unroll_factor = 1);
+    int unroll_factor = 1,
+    std::optional<int64_t> max_threads_per_block = std::nullopt);
 
 }  // namespace gpu
 }  // namespace xla

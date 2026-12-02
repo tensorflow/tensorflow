@@ -21,7 +21,6 @@ limitations under the License.
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
-#include "absl/algorithm/container.h"
 #include "absl/log/check.h"
 #include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
@@ -385,12 +384,8 @@ TEST_F(TritonBlockLevelFusionEmitterBackendTest,
   ASSERT_OK_AND_ASSIGN(auto configs,
                        backend_.GetSupportedConfigs(
                            *module->entry_computation()->root_instruction()));
-  // TMA variants of some configs may be added, depending on the GPU.
-  EXPECT_EQ(absl::c_count_if(configs,
-                             [](const std::unique_ptr<BackendConfig>& config) {
-                               return !config->block_level().is_tma_allowed();
-                             }),
-            4);
+  EXPECT_EQ(configs.size(), 4);
+  EXPECT_FALSE(AnyTmaAllowed(configs));
 }
 
 TEST_F(TritonBlockLevelFusionEmitterBackendTest,

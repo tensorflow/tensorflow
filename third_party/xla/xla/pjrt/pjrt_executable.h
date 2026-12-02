@@ -378,6 +378,9 @@ struct ExecuteOptions {
   }
 };
 
+class PjRtExecutable;
+using PjRtExecutableRef = std::unique_ptr<PjRtExecutable>;
+
 class PjRtExecutable {
  public:
   virtual ~PjRtExecutable() = default;

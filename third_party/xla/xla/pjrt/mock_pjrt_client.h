@@ -42,7 +42,7 @@ class MockPjRtClient : public PjRtClient {
   MOCK_METHOD(PjRtPlatformId, platform_id, (), (const, override));
   MOCK_METHOD(absl::string_view, platform_name, (), (const, override));
   MOCK_METHOD(absl::string_view, platform_version, (), (const, override));
-  MOCK_METHOD(absl::StatusOr<std::unique_ptr<PjRtExecutable>>, Compile,
+  MOCK_METHOD(absl::StatusOr<PjRtExecutableRef>, Compile,
               (const XlaComputation& computation, CompileOptions options),
               (override));
   MOCK_METHOD(absl::StatusOr<std::unique_ptr<PjRtLoadedExecutable>>,

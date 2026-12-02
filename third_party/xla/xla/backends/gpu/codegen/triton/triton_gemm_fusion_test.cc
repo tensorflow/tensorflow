@@ -573,11 +573,13 @@ ENTRY e {
       instr,
       GmockMatch(
           // Root should be a reduction fusion (from splitk) of a GEMM fusion.
-          m::Fusion(
-              m::Fusion()
-                  // Check shape to confirm it didn't merge batch dimensions.
-                  .WithShape(match::Shape().WithRank(4))
-                  .WithFusionKind(HloInstruction::FusionKind::kCustom))
+          m::Fusion(m::Bitcast(m::Fusion()
+                                   // Check shape to confirm it didn't merge
+                                   // batch dimensions.
+                                   .WithShape(match::Shape().WithRank(4))
+                                   .WithFusionKind(
+                                       HloInstruction::FusionKind::kCustom))
+                        .WithShape(match::Shape().WithRank(4)))
               .WithFusionKind(HloInstruction::FusionKind::kLoop)));
 
   EXPECT_TRUE(RunAndCompareNoHloPasses(
@@ -1772,8 +1774,9 @@ ENTRY e {
   EXPECT_THAT(
       root,
       GmockMatch(
-          m::Fusion(m::Fusion(m::Parameter(), m::Parameter())
-                        .WithFusionKind(HloInstruction::FusionKind::kCustom))
+          m::Fusion(m::Bitcast(m::Fusion(m::Parameter(), m::Parameter())
+                                   .WithFusionKind(
+                                       HloInstruction::FusionKind::kCustom)))
               .WithFusionKind(HloInstruction::FusionKind::kInput)));
 
   const HloFusionInstruction* root_fusion = Cast<HloFusionInstruction>(root);

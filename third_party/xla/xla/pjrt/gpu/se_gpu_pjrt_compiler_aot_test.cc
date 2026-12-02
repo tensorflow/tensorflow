@@ -187,7 +187,7 @@ TEST(StreamExecutorGpuCompilerTest, SuccessAotCompileXlaAndLoad) {
   opts.gpu_target_config = gpu_target_config;
 
   TF_ASSERT_OK_AND_ASSIGN(
-      std::unique_ptr<PjRtExecutable> executable,
+      PjRtExecutableRef executable,
       compiler.Compile(opts, computation, *topology, /*client=*/nullptr));
   EXPECT_THAT(executable->GetHloModules(), IsOkAndHolds(SizeIs(1)));
   TF_ASSERT_OK_AND_ASSIGN(
@@ -213,7 +213,7 @@ TEST(StreamExecutorGpuCompilerTest, SuccessLoadFromSerializedExecutable) {
   TF_ASSERT_OK_AND_ASSIGN(const PjRtTopologyDescription* topology,
                           client->GetTopologyDescription());
   TF_ASSERT_OK_AND_ASSIGN(
-      std::unique_ptr<PjRtExecutable> executable,
+      PjRtExecutableRef executable,
       compiler.Compile(opts, computation, *topology, /*client=*/nullptr));
   EXPECT_THAT(executable->GetHloModules(), IsOkAndHolds(SizeIs(1)));
 
@@ -250,7 +250,7 @@ TEST(StreamExecutorGpuCompilerTest, SuccessSerializeDeserialize) {
   TF_ASSERT_OK_AND_ASSIGN(const PjRtTopologyDescription* topology,
                           client->GetTopologyDescription());
   TF_ASSERT_OK_AND_ASSIGN(
-      std::unique_ptr<PjRtExecutable> executable,
+      PjRtExecutableRef executable,
       compiler.Compile(opts, computation, *topology, /*client=*/nullptr));
   EXPECT_THAT(executable->GetHloModules(), IsOkAndHolds(SizeIs(1)));
   TF_ASSERT_OK_AND_ASSIGN(
@@ -300,7 +300,7 @@ TEST(StreamExecutorGpuCompilerTest, UnloadedExecutableMemoryStats) {
   TF_ASSERT_OK_AND_ASSIGN(const PjRtTopologyDescription* topology,
                           client->GetTopologyDescription());
   TF_ASSERT_OK_AND_ASSIGN(
-      std::unique_ptr<PjRtExecutable> executable,
+      PjRtExecutableRef executable,
       compiler.Compile(options, computation, *topology, /*client=*/nullptr));
   EXPECT_THAT(executable->GetHloModules(), IsOkAndHolds(SizeIs(1)));
 

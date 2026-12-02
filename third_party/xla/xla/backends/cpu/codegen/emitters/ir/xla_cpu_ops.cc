@@ -18,6 +18,7 @@ limitations under the License.
 #include "llvm/ADT/SmallVector.h"
 #include "mlir/IR/Builders.h"  // IWYU pragma: keep
 #include "mlir/Interfaces/SideEffectInterfaces.h"
+#include "xla/backends/cpu/codegen/emitters/ir/xla_cpu_dialect.h"  // IWYU pragma: keep
 
 namespace xla::cpu {
 

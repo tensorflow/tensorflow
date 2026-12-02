@@ -28,33 +28,25 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/pass/hlo_pass_interface.h"
+#include "xla/service/cpu/parallel_cost_model.h"  // IWYU pragma: export
 #include "xla/service/hlo_cost_analysis.h"
-#include "xla/util.h"
 
-namespace xla {
-namespace cpu {
+namespace xla::cpu {
 
-// Simple interface for different parallel cost model implementations.
-class ParallelCostModel {
- public:
-  virtual ~ParallelCostModel() = default;
-  virtual int64_t GetParallelTaskCount(HloInstruction* instruction) = 0;
-};
-
-// ParallelTaskAssignment computes parallel task counts for HLOs in 'module'.
+// Computes target intra op parallel task counts for eligible HLO instructions
+// in a post layout assignment `HloModule`.
 class ParallelTaskAssignment {
  public:
-  // 'max_parallelism': the maximum parallel task count per instruction.
-  // 'shape_size': shape size function used by HloCostAnalysis during parallel
-  //               task assignment.
-  // 'module': the containing HloModule.
+  // `max_parallelism`: maximum parallel task count per instruction.
+  // `shape_size`: target shape byte size function used by the cost model.
+  // `module`: the containing post layout assignment HloModule.
   ParallelTaskAssignment(int64_t max_parallelism,
                          const HloCostAnalysis::ShapeSizeFunction& shape_size,
                          HloModule* module,
                          const TargetMachineFeatures* target_machine_features);
-  ~ParallelTaskAssignment() {}
+  ~ParallelTaskAssignment() = default;
 
-  // Computes and returns the target parallel task count for 'instruction'.
+  // Computes and returns the target parallel task count for `instruction`.
   int64_t GetTargetParallelTaskCount(HloInstruction* instruction);
 
  private:
@@ -63,26 +55,21 @@ class ParallelTaskAssignment {
   const TargetMachineFeatures& target_machine_features_;
 };
 
-// ParallelTaskAssigner computes target parallel task counts for all HLOs
-// in the module, then assigns parallel task counts to HLOs in the entry
-// computation, or to HLOs in embedded computations invoked by (potentially
-// nested) kWhile or kCall instructions.
-// Each HLO which is assigned parallel task counts is outlined into its
-// own embedded computation, which is compiled as a parallel compute function,
-// and which is invoked from a kCall instruction that is lowered in codegen to
-// a runtime parallel fork/join call.
+// Assigns intra op parallel dimension partitions (`outer_dimension_partitions`
+// in `BackendConfig`) to eligible post layout assignment HLO instructions in
+// the entry computation and in computations reachable through `kWhile`,
+// `kConditional`, and `kCall` control flow.
 class ParallelTaskAssigner : public HloModulePass {
  public:
-  // 'max_parallelism': the maximum parallel task count per instruction.
-  // 'shape_size': shape size function used by HloCostAnalysis during parallel
-  //               task assignment.
-  ParallelTaskAssigner(const int64_t max_parallelism,
+  // `max_parallelism`: maximum parallel task count per instruction.
+  // `shape_size`: target shape byte size function used by the cost model.
+  ParallelTaskAssigner(int64_t max_parallelism,
                        const HloCostAnalysis::ShapeSizeFunction& shape_size,
                        const TargetMachineFeatures* target_machine_features)
       : max_parallelism_(max_parallelism),
         shape_size_function_(shape_size),
         target_machine_features_(*target_machine_features) {}
-  ~ParallelTaskAssigner() override {}
+  ~ParallelTaskAssigner() override = default;
 
   absl::string_view name() const override {
     return "cpu-parallel-task-assigner";
@@ -97,17 +84,16 @@ class ParallelTaskAssigner : public HloModulePass {
   using HloToParallelTasks =
       absl::flat_hash_map<const HloInstruction*, int64_t>;
 
-  // Assigns target parallel tasks from 'hlo_to_parallel_tasks' to HLOs in
-  // 'module'.
-  // Returns true if the computation was changed, false otherwise.
+  // Writes `outer_dimension_partitions` from `hlo_to_parallel_tasks` onto
+  // reachable HLOs in `module`. Returns true if any instruction was modified.
   bool AssignParallelTasks(HloModule* module,
                            const HloToParallelTasks& hlo_to_parallel_tasks);
   bool AssignParallelTasksHelper(
       HloModule* module, HloComputation* computation,
       const HloToParallelTasks& hlo_to_parallel_tasks);
 
-  // Computes target parallel task counts (returned in 'parallel_task_counts')
-  // for parallelizable instructions in 'module'.
+  // Populates `hlo_to_parallel_tasks` for parallelizable instructions in
+  // `module`.
   void ComputeTargetParallelTasks(HloModule* module,
                                   HloToParallelTasks* hlo_to_parallel_tasks);
 
@@ -116,7 +102,6 @@ class ParallelTaskAssigner : public HloModulePass {
   const TargetMachineFeatures& target_machine_features_;
 };
 
-}  // namespace cpu
-}  // namespace xla
+}  // namespace xla::cpu
 
 #endif  // XLA_SERVICE_CPU_PARALLEL_TASK_ASSIGNMENT_H_

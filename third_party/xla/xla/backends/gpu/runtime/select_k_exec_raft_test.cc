@@ -136,17 +136,13 @@ template <typename T>
 absl::StatusOr<int64_t> EstimateScratchBytes(uint32_t batch, uint32_t n,
                                              uint32_t k, int sm_count) {
   if constexpr (std::is_same_v<T, float>) {
-    return EstimateRaftSelectKScratchBytesFloat(
-        batch, n, k, sm_count, RaftScratchPhaseMode::kMaxAcrossPhases);
+    return EstimateRaftSelectKScratchBytesFloat(batch, n, k, sm_count);
   } else if constexpr (std::is_same_v<T, ::xla::bfloat16>) {
-    return EstimateRaftSelectKScratchBytesBFloat16(
-        batch, n, k, sm_count, RaftScratchPhaseMode::kMaxAcrossPhases);
+    return EstimateRaftSelectKScratchBytesBFloat16(batch, n, k, sm_count);
   } else if constexpr (std::is_same_v<T, uint64_t>) {
-    return EstimateRaftSelectKScratchBytesUInt64(
-        batch, n, k, sm_count, RaftScratchPhaseMode::kMaxAcrossPhases);
+    return EstimateRaftSelectKScratchBytesUInt64(batch, n, k, sm_count);
   } else if constexpr (std::is_same_v<T, uint32_t>) {
-    return EstimateRaftSelectKScratchBytesUInt32(
-        batch, n, k, sm_count, RaftScratchPhaseMode::kMaxAcrossPhases);
+    return EstimateRaftSelectKScratchBytesUInt32(batch, n, k, sm_count);
   } else {
     static_assert(!std::is_same_v<T, T>,
                   "Unsupported type for EstimateScratchBytes");

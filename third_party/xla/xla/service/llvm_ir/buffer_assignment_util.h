@@ -18,9 +18,7 @@ limitations under the License.
 
 #include <string>
 
-#include "absl/strings/string_view.h"
 #include "xla/hlo/ir/hlo_instruction.h"
-#include "xla/literal.h"
 #include "xla/service/buffer_assignment.h"
 
 namespace xla {
@@ -29,15 +27,9 @@ namespace llvm_ir {
 // name of the corresponding constant buffer. In particular, it replaces . and
 // - with _.
 std::string SanitizeConstantName(const HloInstruction& instr);
-std::string SanitizeConstantName(absl::string_view name);
 
 std::string ConstantHloToGlobalName(const HloInstruction& instr);
-std::string ConstantNameToGlobalName(absl::string_view name);
 
-// Returns the Literal corresponding to `allocation`, which must be a constant
-// allocation.
-const Literal& LiteralForConstantAllocation(const BufferAssignment& assignment,
-                                            const BufferAllocation& allocation);
 // Returns the constant HloInstruction corresponding to `allocation`, which must
 // be a constant allocation.
 const HloInstruction& InstrForConstantBufferAllocation(

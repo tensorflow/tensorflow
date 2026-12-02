@@ -1967,8 +1967,7 @@ PjRtStreamExecutorRawClient::UpdateCompileOptions(
   return device_assignment;
 }
 
-absl::StatusOr<std::unique_ptr<PjRtExecutable>>
-PjRtStreamExecutorRawClient::CompileInternal(
+absl::StatusOr<PjRtExecutableRef> PjRtStreamExecutorRawClient::CompileInternal(
     const XlaComputation& computation,
     const std::vector<const Shape*>& argument_layout_pointers,
     LayoutCanonicalizationCallback layout_canonicalization_callback,
@@ -2040,8 +2039,7 @@ PjRtStreamExecutorRawClient::CompileInternal(
       name, fingerprint, default_memory_space);
 }
 
-absl::StatusOr<std::unique_ptr<PjRtExecutable>>
-PjRtStreamExecutorRawClient::CrossCompile(
+absl::StatusOr<PjRtExecutableRef> PjRtStreamExecutorRawClient::CrossCompile(
     const XlaComputation& computation, CompileOptions options,
     int process_index,
     std::optional<std::shared_ptr<KeyValueStoreInterface>> key_value_store,
@@ -2072,8 +2070,7 @@ PjRtStreamExecutorRawClient::CrossCompile(
                          target_topology, options);
 }
 
-absl::StatusOr<std::unique_ptr<PjRtExecutable>>
-PjRtStreamExecutorRawClient::CrossCompile(
+absl::StatusOr<PjRtExecutableRef> PjRtStreamExecutorRawClient::CrossCompile(
     MaybeOwningMlirModule module, CompileOptions options, int process_index,
     std::optional<std::shared_ptr<KeyValueStoreInterface>> key_value_store,
     const PjRtTopologyDescription* topology,

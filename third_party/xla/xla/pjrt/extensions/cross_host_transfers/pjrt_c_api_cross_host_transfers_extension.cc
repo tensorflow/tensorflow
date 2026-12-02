@@ -454,8 +454,9 @@ void PJRT_Transfers_PJRT_Buffer_CopyToRemoteDevice(
       DestroyDescriptor::Call(destructor, descriptor, size);
     });
 
-    future.GetReadyFuture().OnReady([event = args->event](absl::Status status) {
-      CHECK_OK(status);
+    // The descriptor may be an error, which cancels the transfer (see
+    // `PjRtBuffer::CopyToRemoteDevice`), so the event is destroyed either way.
+    future.GetReadyFuture().OnReady([event = args->event](absl::Status) {
       PJRT_Event_Destroy_Args destroy_args;
       destroy_args.struct_size = PJRT_Event_Destroy_Args_STRUCT_SIZE;
       destroy_args.extension_start = nullptr;

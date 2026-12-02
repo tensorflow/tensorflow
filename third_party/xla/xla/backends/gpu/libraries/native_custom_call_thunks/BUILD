@@ -39,7 +39,7 @@ package_group(
     ],
     packages = [
         # Embedded CUDA CUB radix sort native custom-call handler.
-        "//xla/backends/gpu/libraries/cub:__pkg__",
+        "//xla/backends/gpu/libraries/cub",
         # Demonstrator / test-only handler.
         "//xla/backends/gpu/libraries/native_custom_call_thunks/...",
     ],

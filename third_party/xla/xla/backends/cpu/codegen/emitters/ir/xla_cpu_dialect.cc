@@ -15,8 +15,8 @@ limitations under the License.
 
 #include "xla/backends/cpu/codegen/emitters/ir/xla_cpu_dialect.h"
 
-#include "xla/backends/cpu/codegen/emitters/ir/xla_cpu_ops.h"  // IWYU pragma: keep
 #include "xla/backends/cpu/codegen/emitters/ir/xla_cpu_types.h"  // IWYU pragma: keep
+#include "xla/codegen/emitters/ir/xla_dialect.h"  // IWYU pragma: keep
 
 // Include the auto-generated implementation file.
 #include "xla/backends/cpu/codegen/emitters/ir/xla_cpu_dialect.cc.inc"
@@ -24,10 +24,6 @@ limitations under the License.
 namespace xla::cpu {
 
 void XlaCpuDialect::initialize() {
-  addOperations<
-#define GET_OP_LIST
-#include "xla/backends/cpu/codegen/emitters/ir/xla_cpu_ops.cc.inc"
-      >();
   addTypes<
 #define GET_TYPEDEF_LIST
 #include "xla/backends/cpu/codegen/emitters/ir/xla_cpu_types.cc.inc"

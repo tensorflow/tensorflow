@@ -17,7 +17,6 @@ limitations under the License.
 
 #include <cstddef>
 #include <cstdint>
-#include <iterator>
 #include <memory>
 #include <optional>
 #include <string>
@@ -482,9 +481,7 @@ absl::Status CommandExecutor::RecordUpdate(
   }
 
   // Check if command `id` has to be updated based on the buffer allocations
-  // that changed since the last call to `Record`. We keep intersection vector
-  // outside of a lambda to avoid repeated heap allocations on every call.
-  std::vector<BufferAllocation::Index> alloc_intersection;
+  // that changed since the last call to `Record`.
   auto skip_command_update = [&](CommandId id) {
     // If we don't know what allocations changed since the last call to
     // `Record` we must always update the command.
@@ -518,11 +515,13 @@ absl::Status CommandExecutor::RecordUpdate(
           << "Command allocs must be sorted: "
           << absl::StrJoin(cmd_allocs_indices_[id], ", ");
 
-      alloc_intersection.clear();
-      absl::c_set_intersection(cmd_allocs_indices_[id],
-                               *record_params.updated_allocs,
-                               std::back_inserter(alloc_intersection));
-      if (alloc_intersection.empty()) {
+      // Stop at the first updated allocation instead of materializing the
+      // complete intersection. Both allocation lists are sorted.
+      if (absl::c_none_of(cmd_allocs_indices_[id],
+                          [&](BufferAllocation::Index index) {
+                            return absl::c_binary_search(
+                                *record_params.updated_allocs, index);
+                          })) {
         return true;
       }
     }

@@ -18,7 +18,6 @@ limitations under the License.
 #include <memory>
 #include <utility>
 
-#include "absl/base/attributes.h"
 #include "absl/base/const_init.h"
 #include "absl/base/no_destructor.h"
 #include "absl/base/thread_annotations.h"
@@ -28,7 +27,7 @@ limitations under the License.
 
 namespace {
 
-ABSL_CONST_INIT absl::Mutex host_stream_factory_lock(absl::kConstInit);
+constinit absl::Mutex host_stream_factory_lock(absl::kConstInit);
 
 struct FactoryItem {
   std::shared_ptr<stream_executor::host::HostStreamFactory> factory

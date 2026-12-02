@@ -57,6 +57,7 @@ limitations under the License.
 #include "xla/codegen/emitters/kernel_arguments.h"
 #include "xla/codegen/emitters/utils.h"
 #include "xla/codegen/hlo_fusion_spec.h"
+#include "xla/codegen/hlo_fusion_utils.h"
 #include "xla/codegen/kernel_spec.h"
 #include "xla/codegen/mlir_kernel_source.h"
 #include "xla/hlo/analysis/indexing_analysis.h"
@@ -65,10 +66,8 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
-#include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/utils/hlo_traversal.h"
 #include "xla/layout_util.h"
-#include "xla/primitive_util.h"
 #include "xla/runtime/work_cluster.h"
 #include "xla/runtime/work_dimensions.h"
 #include "xla/runtime/work_group.h"
@@ -142,13 +141,7 @@ ConcatenateFusionKernelEmitter::EmitKernelDefinition() {
 
 const Shape& ConcatenateFusionKernelEmitter::GetIndexingShape(
     const HloFusionSpec& fusion_spec) {
-  const HloInstruction& concat = fusion_spec.fusion_hero(0).instruction();
-  int64_t dim = concat.concatenate_dimension();
-  auto less = [&](const HloInstruction* lhs, const HloInstruction* rhs) {
-    return lhs->shape().dimensions(dim) < rhs->shape().dimensions(dim);
-  };
-  HloInstruction* operand = *absl::c_max_element(concat.operands(), less);
-  return operand->shape();
+  return GetConcatenateIndexingShape(fusion_spec);
 }
 
 int ConcatenateFusionKernelEmitter::GetValidUnrollFactor(
@@ -167,34 +160,8 @@ int ConcatenateFusionKernelEmitter::GetValidUnrollFactor(
 
 bool ConcatenateFusionKernelEmitter::CanEmitFastCpuCopy(
     const HloFusionSpec& fusion_spec, BackendKind backend_kind) {
-  if (backend_kind != BackendKind::kCpu) {
-    return false;
-  }
-  if (fusion_spec.fusion_root_count() != 1) {
-    return false;
-  }
-  const HloInstruction& root = fusion_spec.fusion_root(0).instruction();
-  if (root.opcode() != HloOpcode::kConcatenate) {
-    return false;
-  }
-  const Shape& output_shape = root.shape();
-  if (!output_shape.has_layout()) {
-    return false;
-  }
-  int bit_width = primitive_util::StorageBitWidth(output_shape.element_type());
-  if (bit_width < 8 || bit_width % 8 != 0) {
-    return false;
-  }
-  for (const HloInstruction* operand : root.operands()) {
-    if (operand->opcode() != HloOpcode::kParameter) {
-      return false;
-    }
-    if (!operand->shape().has_layout() ||
-        !LayoutUtil::Equal(operand->shape().layout(), output_shape.layout())) {
-      return false;
-    }
-  }
-  return true;
+  return backend_kind == BackendKind::kCpu &&
+         CanEmitFastCpuConcatenateCopy(fusion_spec);
 }
 
 bool ConcatenateFusionKernelEmitter::ShouldEmitFastCpuCopy() const {
@@ -212,11 +179,8 @@ bool ConcatenateFusionKernelEmitter::ShouldEmitFastCpuCopy() const {
     return false;
   }
   const HloInstruction& concat = fusion_spec_.fusion_root(0).instruction();
-  const Shape& output_shape = concat.shape();
-  auto min2maj = LayoutUtil::MinorToMajor(output_shape.layout());
-  auto concat_dim_it = absl::c_find(min2maj, concat.concatenate_dimension());
-  bool has_outer_dims = std::next(concat_dim_it) != min2maj.end();
-  return has_outer_dims || work_dimensions_.num_work_groups.x == 1;
+  return GetFastCpuConcatenateOuterDimSize(concat).has_value() ||
+         work_dimensions_.num_work_groups.x == 1;
 }
 
 absl::Status ConcatenateFusionKernelEmitter::EmitFastCpuEntryFunction(

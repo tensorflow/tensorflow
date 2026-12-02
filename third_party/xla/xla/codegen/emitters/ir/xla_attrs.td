@@ -38,16 +38,6 @@ def XLA_ConstraintsParameter :
                       "ContraintsArray"> {
 }
 
-def XLA_SymbolicMapAttr : XLA_Attr<"SymbolicMap"> {
-  let summary = "An Attribute representing a symbolic map.";
-  let mnemonic = "symbolic_map";
-  let description = [{A symbolic map generalizes AffineMap to support more
-    operations. It contains dimensions, symbols, and a list of result
-    expressions.}];
-  let parameters = (ins XLA_SymbolicMapParameter:$map);
-  let hasCustomAssemblyFormat = 1;
-}
-
 def XLA_IndexingMapAttr : XLA_Attr<"IndexingMap"> {
   let summary = "An Attribute representing an indexing map.";
   let mnemonic = "indexing_map";
@@ -76,8 +66,7 @@ def XLA_IndexingMapAttr : XLA_Attr<"IndexingMap"> {
 // xla::Backend and xla::BackendType types.
 def XLA_BackendKind : I32EnumAttr<"BackendKind", "XLA Backend kind (or type)", [
     I32EnumAttrCase<"kCpu", 0, "cpu">,
-    I32EnumAttrCase<"kGpu", 1, "gpu">,
-    I32EnumAttrCase<"kTpu", 2, "tpu">
+    I32EnumAttrCase<"kGpu", 1, "gpu">
   ]> {
   let genSpecializedAttr = 0;
   let cppNamespace = "::xla";

@@ -28,6 +28,7 @@ limitations under the License.
 #include "absl/base/casts.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
+#include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "xla/stream_executor/device_address.h"
@@ -59,26 +60,43 @@ template <dft::precision P>
 using RealScalar =
     std::conditional_t<P == dft::precision::DOUBLE, double, float>;
 
+// The oneMKL routine that computes a transform.
+//
+// oneMKL only instantiates compute_forward() for the real -> complex direction
+// of a real transform and compute_backward() for its complex -> real
+// direction, so for those the routine follows from the element types and has
+// to be picked at compile time. A complex-to-complex transform in contrast
+// uses the same element types and the same descriptor for both directions, so
+// there the routine is only known once the plan is created.
+enum class Direction { kForward, kBackward, kFromPlan };
+
 // Maps the element types of a DoFft() call onto the oneMKL descriptor that has
-// to back the plan.
+// to back the plan, and onto the routine the transform is computed with.
 template <typename InputT, typename OutputT>
 struct OneMklFftTraits;
 
 #define STREAM_EXECUTOR_SYCL_FFT_TRAITS(__input, __output, __precision,       \
-                                        __domain)                             \
+                                        __domain, __direction)                \
   template <>                                                                 \
   struct OneMklFftTraits<__input, __output> {                                 \
     static constexpr dft::precision kPrecision = dft::precision::__precision; \
     static constexpr dft::domain kDomain = dft::domain::__domain;             \
+    static constexpr Direction kDirection = Direction::__direction;           \
   }
 
-// input type, output type, precision, domain:
+// input type, output type, precision, domain, direction:
 STREAM_EXECUTOR_SYCL_FFT_TRAITS(std::complex<float>, std::complex<float>,
-                                SINGLE, COMPLEX);
+                                SINGLE, COMPLEX, kFromPlan);
 STREAM_EXECUTOR_SYCL_FFT_TRAITS(std::complex<double>, std::complex<double>,
-                                DOUBLE, COMPLEX);
-STREAM_EXECUTOR_SYCL_FFT_TRAITS(float, std::complex<float>, SINGLE, REAL);
-STREAM_EXECUTOR_SYCL_FFT_TRAITS(double, std::complex<double>, DOUBLE, REAL);
+                                DOUBLE, COMPLEX, kFromPlan);
+STREAM_EXECUTOR_SYCL_FFT_TRAITS(float, std::complex<float>, SINGLE, REAL,
+                                kForward);
+STREAM_EXECUTOR_SYCL_FFT_TRAITS(double, std::complex<double>, DOUBLE, REAL,
+                                kForward);
+STREAM_EXECUTOR_SYCL_FFT_TRAITS(std::complex<float>, float, SINGLE, REAL,
+                                kBackward);
+STREAM_EXECUTOR_SYCL_FFT_TRAITS(std::complex<double>, double, DOUBLE, REAL,
+                                kBackward);
 
 #undef STREAM_EXECUTOR_SYCL_FFT_TRAITS
 
@@ -98,7 +116,15 @@ bool IsForward(fft::Type type) {
 // Returns true if the transform's backward domain holds the conjugate-even
 // (i.e. only n/2+1 elements along the last axis) representation of the signal.
 bool IsRealTransform(fft::Type type) {
-  return type == fft::Type::kR2C || type == fft::Type::kD2Z;
+  switch (type) {
+    case fft::Type::kR2C:
+    case fft::Type::kD2Z:
+    case fft::Type::kC2R:
+    case fft::Type::kZ2D:
+      return true;
+    default:
+      return false;
+  }
 }
 
 // Returns the layout of one of the transform's domains, expressed as the oneMKL
@@ -139,6 +165,115 @@ std::vector<std::int64_t> DomainStrides(int rank, const std::uint64_t* embed,
 ::sycl::queue* SyclQueue(Stream* stream) {
   return absl::bit_cast<::sycl::queue*>(
       stream->platform_specific_handle().stream);
+}
+
+// Memory layout of the input of a complex -> real transform.
+struct ConjugateEvenLayout {
+  int rank = 0;
+  // Logical length and element stride of every transformed axis.
+  std::int64_t lengths[3] = {1, 1, 1};
+  std::int64_t strides[3] = {0, 0, 0};
+  // Elements between two consecutive transforms of the batch.
+  std::int64_t distance = 0;
+  int batch_count = 1;
+  // Elements stored along the last transformed axis, n / 2 + 1 when the data is
+  // densely packed.
+  std::int64_t last_extent = 0;
+};
+
+// oneMKL expects the input of a complex -> real transform to be conjugate-even,
+// i.e. X[-j] == conj(X[j]). XLA does not require this. Like NumPy, it ignores
+// the imaginary parts of the DC element (index 0) and the Nyquist element
+// (index N/2, when N is even) of the last axis, and jnp.fft.hfft() depends on
+// that. oneMKL uses them, so for example [0, 0, i] gives -1 everywhere instead
+// of all zeros.
+//
+// This sanitizes the input to match XLA: on the DC and Nyquist slices of the
+// last axis, it replaces X[j] with (X[j] + conj(X[-j])) / 2. A valid input is
+// not changed. For rank 1 this just sets the two imaginary parts to zero.
+template <typename ComplexT>
+absl::Status ProjectConjugateEvenHyperplanes(
+    ::sycl::queue* queue, ComplexT* data, const ConjugateEvenLayout& layout) {
+  using RealT = typename ComplexT::value_type;
+
+  const int rank = layout.rank;
+  if (rank < 1 || rank > 3) {
+    return absl::InternalError(absl::StrCat(
+        "The plan of a complex -> real oneMKL DFT recorded no conjugate-even "
+        "domain of rank 1, 2 or 3, but one of rank ",
+        rank, "."));
+  }
+  // The rank is at most 3, so there are at most two leading axes.
+  const std::int64_t n0 = rank > 1 ? layout.lengths[0] : 1;
+  const std::int64_t n1 = rank > 2 ? layout.lengths[1] : 1;
+  const std::int64_t stride0 = rank > 1 ? layout.strides[0] : 0;
+  const std::int64_t stride1 = rank > 2 ? layout.strides[1] : 0;
+  const std::int64_t last_length = layout.lengths[rank - 1];
+  const std::int64_t last_stride = layout.strides[rank - 1];
+  const std::int64_t distance = layout.distance;
+  const std::int64_t hyperplane_size = n0 * n1;
+  const std::int64_t element_count = layout.batch_count * hyperplane_size;
+  if (element_count <= 0 || layout.last_extent < 1) {
+    return absl::OkStatus();
+  }
+
+  // An odd length has no Nyquist element. Also skip it if the input does not
+  // store index N/2.
+  const std::int64_t hyperplanes[2] = {0, last_length / 2};
+  const int hyperplane_count =
+      last_length % 2 == 0 && last_length / 2 < layout.last_extent ? 2 : 1;
+
+  // Access the real and imaginary parts directly. std::complex<T> has the same
+  // layout as T[2].
+  auto* elements = reinterpret_cast<RealT*>(data);
+
+  return ExecMklFunc([&] {
+    for (int i = 0; i < hyperplane_count; ++i) {
+      const std::int64_t hyperplane_offset = hyperplanes[i] * last_stride;
+      queue->parallel_for(
+          ::sycl::range<1>(element_count), [=](::sycl::id<1> id) {
+            const std::int64_t index = static_cast<std::int64_t>(id[0]);
+            const std::int64_t j1 = index % n1;
+            const std::int64_t j0 = (index / n1) % n0;
+            const std::int64_t batch = index / hyperplane_size;
+            const std::int64_t mirror0 = j0 == 0 ? 0 : n0 - j0;
+            const std::int64_t mirror1 = j1 == 0 ? 0 : n1 - j1;
+            // An element and its mirror depend on each other, so only one work
+            // item of each pair updates both.
+            if (mirror0 * n1 + mirror1 < j0 * n1 + j1) {
+              return;
+            }
+            const std::int64_t base = batch * distance + hyperplane_offset;
+            const std::int64_t self = 2 * (base + j0 * stride0 + j1 * stride1);
+            const std::int64_t mirror =
+                2 * (base + mirror0 * stride0 + mirror1 * stride1);
+            const RealT real = (elements[self] + elements[mirror]) / 2;
+            const RealT imag = (elements[self + 1] - elements[mirror + 1]) / 2;
+            elements[self] = real;
+            elements[self + 1] = imag;
+            elements[mirror] = real;
+            elements[mirror + 1] = -imag;
+          });
+    }
+  });
+}
+
+template <typename InputT>
+absl::StatusOr<DeviceAddress<InputT>> ConjugateEvenInput(
+    Stream* stream, const DeviceAddress<InputT>& input,
+    ScratchAllocator* scratch_allocator, const ConjugateEvenLayout& layout) {
+  if (scratch_allocator == nullptr) {
+    return absl::InternalError(
+        "No scratch allocator to copy the input of a complex -> real oneMKL "
+        "DFT with.");
+  }
+  ABSL_ASSIGN_OR_RETURN(DeviceAddress<std::uint8_t> scratch,
+                   scratch_allocator->AllocateBytes(input.size()));
+  DeviceAddress<InputT> input_copy(scratch);
+  ABSL_RETURN_IF_ERROR(stream->Memcpy(&input_copy, input, input.size()));
+  ABSL_RETURN_IF_ERROR(ProjectConjugateEvenHyperplanes(
+      SyclQueue(stream), GpuMemoryMutable(&input_copy), layout));
+  return input_copy;
 }
 
 // An FFT plan holding a committed oneMKL DFT descriptor. The descriptor type
@@ -183,6 +318,21 @@ class SyclFftPlan : public fft::Plan {
   // safe because each plan owns exactly one descriptor.
   absl::Status CommitOn(::sycl::queue* queue);
 
+  bool is_forward() const { return is_forward_; }
+
+  // Input layout of a complex -> real transform. rank is 0 for other
+  // transforms.
+  const ConjugateEvenLayout& conjugate_even_layout() const {
+    return conjugate_even_layout_;
+  }
+
+  // Allocator for the input copy of a complex -> real transform, or null.
+  // fft_thunk.cc sets it before each execution.
+  ScratchAllocator* scratch_allocator() const { return scratch_allocator_; }
+  void set_scratch_allocator(ScratchAllocator* scratch_allocator) {
+    scratch_allocator_ = scratch_allocator;
+  }
+
  private:
   // Sets up the descriptor for the given precision and domain: applies the
   // configuration below to a fresh descriptor, stores it in `descriptor_` along
@@ -212,6 +362,12 @@ class SyclFftPlan : public fft::Plan {
   // against the descriptor it belongs to; it says nothing about the descriptors
   // of other plans that may run on the same queue.
   ::sycl::queue* committed_queue_ = nullptr;
+
+  bool is_forward_ = false;
+
+  ConjugateEvenLayout conjugate_even_layout_;
+
+  ScratchAllocator* scratch_allocator_ = nullptr;
 };
 
 template <dft::precision P, dft::domain D>
@@ -243,8 +399,11 @@ absl::Status SyclFftPlan::ConfigureDescriptor(
     desc.set_value(dft::config_param::BWD_STRIDES, bwd_strides);
     desc.set_value(dft::config_param::FWD_DISTANCE, fwd_distance);
     desc.set_value(dft::config_param::BWD_DISTANCE, bwd_distance);
-    // XLA expects unnormalized transforms.
+    // XLA expects unnormalized transforms in both directions; the 1/n
+    // scaling of inverse transforms is applied by the caller (see
+    // fft_thunk.cc).
     desc.set_value(dft::config_param::FORWARD_SCALE, RealScalar<P>{1});
+    desc.set_value(dft::config_param::BACKWARD_SCALE, RealScalar<P>{1});
   });
   if (!status.ok()) {
     return absl::InternalError(absl::StrCat(
@@ -293,10 +452,7 @@ absl::Status SyclFftPlan::Initialize(
   if (!std::holds_alternative<std::monostate>(descriptor_)) {
     return absl::InternalError("oneMKL DFT plan should be uninitialized.");
   }
-  if (!IsForward(type)) {
-    return absl::UnimplementedError(
-        "Inverse FFT is not implemented for the SYCL platform.");
-  }
+  is_forward_ = IsForward(type);
   const bool conjugate_even = IsRealTransform(type);
 
   std::vector<std::int64_t> lengths(rank);
@@ -304,30 +460,62 @@ absl::Status SyclFftPlan::Initialize(
     lengths[i] = static_cast<std::int64_t>(fft_length[i]);
   }
 
-  // The forward domain holds the (real or complex) signal, which is the input,
-  // and the backward domain its spectrum, which is the output.
-  const std::int64_t fwd_distance = static_cast<std::int64_t>(input_distance);
-  const std::int64_t bwd_distance = static_cast<std::int64_t>(output_distance);
+  // The forward domain holds the (real or complex) signal, the backward domain
+  // its spectrum. Which one of them is the input depends on the direction.
+  const bool input_is_forward_domain = is_forward_;
+  const std::uint64_t* fwd_embed =
+      input_is_forward_domain ? input_embed : output_embed;
+  const std::uint64_t* bwd_embed =
+      input_is_forward_domain ? output_embed : input_embed;
+  const std::uint64_t fwd_elem_stride =
+      input_is_forward_domain ? input_stride : output_stride;
+  const std::uint64_t bwd_elem_stride =
+      input_is_forward_domain ? output_stride : input_stride;
+  const std::int64_t fwd_distance = static_cast<std::int64_t>(
+      input_is_forward_domain ? input_distance : output_distance);
+  const std::int64_t bwd_distance = static_cast<std::int64_t>(
+      input_is_forward_domain ? output_distance : input_distance);
+
   const std::vector<std::int64_t> fwd_strides = DomainStrides(
-      rank, input_embed, input_stride, fft_length, /*conjugate_even=*/false);
+      rank, fwd_embed, fwd_elem_stride, fft_length, /*conjugate_even=*/false);
   const std::vector<std::int64_t> bwd_strides =
-      DomainStrides(rank, output_embed, output_stride, fft_length,
+      DomainStrides(rank, bwd_embed, bwd_elem_stride, fft_length,
                     /*conjugate_even=*/conjugate_even);
+
+  // Save the input layout of a complex -> real transform for
+  // ProjectConjugateEvenHyperplanes(). This must happen before the switch below
+  // moves `lengths` into the descriptor.
+  if (conjugate_even && !is_forward_) {
+    conjugate_even_layout_.rank = rank;
+    for (int i = 0; i < rank; ++i) {
+      conjugate_even_layout_.lengths[i] = lengths[i];
+      conjugate_even_layout_.strides[i] = bwd_strides[i + 1];
+    }
+    conjugate_even_layout_.distance = bwd_distance;
+    conjugate_even_layout_.batch_count = batch_count;
+    conjugate_even_layout_.last_extent =
+        bwd_embed != nullptr ? static_cast<std::int64_t>(bwd_embed[rank - 1])
+                             : lengths[rank - 1] / 2 + 1;
+  }
 
   switch (type) {
     case fft::Type::kC2CForward:
+    case fft::Type::kC2CInverse:
       return ConfigureDescriptor<dft::precision::SINGLE, dft::domain::COMPLEX>(
           stream, std::move(lengths), fwd_strides, bwd_strides, fwd_distance,
           bwd_distance, batch_count);
     case fft::Type::kZ2ZForward:
+    case fft::Type::kZ2ZInverse:
       return ConfigureDescriptor<dft::precision::DOUBLE, dft::domain::COMPLEX>(
           stream, std::move(lengths), fwd_strides, bwd_strides, fwd_distance,
           bwd_distance, batch_count);
     case fft::Type::kR2C:
+    case fft::Type::kC2R:
       return ConfigureDescriptor<dft::precision::SINGLE, dft::domain::REAL>(
           stream, std::move(lengths), fwd_strides, bwd_strides, fwd_distance,
           bwd_distance, batch_count);
     case fft::Type::kD2Z:
+    case fft::Type::kZ2D:
       return ConfigureDescriptor<dft::precision::DOUBLE, dft::domain::REAL>(
           stream, std::move(lengths), fwd_strides, bwd_strides, fwd_distance,
           bwd_distance, batch_count);
@@ -345,8 +533,9 @@ std::unique_ptr<fft::Plan> SyclFft::CreateBatchedPlanWithScratchAllocator(
     std::uint64_t output_stride, std::uint64_t output_distance, fft::Type type,
     bool in_place_fft, int batch_count, ScratchAllocator* scratch_allocator) {
   auto fft_plan = std::make_unique<SyclFftPlan>();
-  // oneMKL manages the work area of a descriptor itself, so the scratch
-  // allocator is not used.
+  // oneMKL manages the work area of a descriptor itself, so the allocator is
+  // only used for the input copy of a complex -> real transform.
+  fft_plan->set_scratch_allocator(scratch_allocator);
   absl::Status status =
       fft_plan->Initialize(stream, rank, elem_count, input_embed, input_stride,
                            input_distance, output_embed, output_stride,
@@ -367,8 +556,16 @@ std::unique_ptr<fft::Plan> SyclFft::CreateBatchedPlanWithScratchAllocator(
 
 void SyclFft::UpdatePlanWithScratchAllocator(
     Stream* stream, fft::Plan* plan, ScratchAllocator* scratch_allocator) {
-  // Currently, oneMKL allocates the workspace of a descriptor itself.
+  // Currently, oneMKL allocates the workspace of a descriptor itself, so the
+  // allocator is only used to copy the input of a complex -> real transform.
   // TODO(intel-tf): Implement and evaluate allocation with scratch_allocator.
+
+  SyclFftPlan* sycl_fft_plan = dynamic_cast<SyclFftPlan*>(plan);
+  if (sycl_fft_plan == nullptr) {
+    LOG(ERROR) << "The passed-in plan is not a SyclFftPlan object.";
+    return;
+  }
+  sycl_fft_plan->set_scratch_allocator(scratch_allocator);
 }
 
 template <typename InputT, typename OutputT>
@@ -396,18 +593,65 @@ bool SyclFft::DoFftInternal(Stream* stream, fft::Plan* plan,
     return false;
   }
 
+  constexpr Direction kDirection = Traits::kDirection;
+  if constexpr (kDirection != Direction::kFromPlan) {
+    if (sycl_fft_plan->is_forward() != (kDirection == Direction::kForward)) {
+      LOG(ERROR) << "The oneMKL DFT plan was created for the direction "
+                    "opposite to the one the element types of the transform "
+                    "imply.";
+      return false;
+    }
+  }
+
+  // A complex -> real transform runs on a preprocessed copy of the input, so
+  // the result matches the other XLA backends.
+  DeviceAddress<InputT> transform_input = input;
+  if constexpr (kDirection == Direction::kBackward) {
+    absl::StatusOr<DeviceAddress<InputT>> input_copy =
+        ConjugateEvenInput(stream, input, sycl_fft_plan->scratch_allocator(),
+                           sycl_fft_plan->conjugate_even_layout());
+    if (!input_copy.ok()) {
+      LOG(ERROR) << "Failed to preprocess the input of a complex -> real "
+                    "oneMKL DFT: "
+                 << input_copy.status().message();
+      return false;
+    }
+    transform_input = *input_copy;
+  }
+
   // The queues created by SyclStream are in-order, so the transform is ordered
   // against the rest of the stream without tracking events explicitly.
-  auto* in = const_cast<InputT*>(GpuMemory(input));
+  auto* in = const_cast<InputT*>(GpuMemory(transform_input));
   auto* out = GpuMemoryMutable(output);
-  absl::StatusOr<::sycl::event> event =
-      ExecMklFunc([&] { return dft::compute_forward(*descriptor, in, out); });
-  if (!event.ok()) {
-    LOG(ERROR) << "Failed to run the oneMKL DFT routine: "
-               << event.status().message();
-    return false;
+  auto compute = [&](auto&& mkl_func) {
+    absl::StatusOr<::sycl::event> event =
+        ExecMklFunc([&] { return mkl_func(*descriptor, in, out); });
+    if (!event.ok()) {
+      LOG(ERROR) << "Failed to run the oneMKL DFT routine: "
+                 << event.status().message();
+      return false;
+    }
+    return true;
+  };
+
+  // Generic lambdas, so only the routine for the direction taken below is
+  // instantiated. oneMKL has no complex -> real compute_forward() or
+  // real -> complex compute_backward(), and referencing either fails to link.
+  auto forward = [](auto&&... args) {
+    return dft::compute_forward(std::forward<decltype(args)>(args)...);
+  };
+  auto backward = [](auto&&... args) {
+    return dft::compute_backward(std::forward<decltype(args)>(args)...);
+  };
+
+  if constexpr (kDirection == Direction::kForward) {
+    return compute(forward);
+  } else if constexpr (kDirection == Direction::kBackward) {
+    return compute(backward);
+  } else {
+    static_assert(kDirection == Direction::kFromPlan);
+    return sycl_fft_plan->is_forward() ? compute(forward) : compute(backward);
   }
-  return true;
 }
 
 #define STREAM_EXECUTOR_SYCL_DEFINE_FFT(__type)                         \
@@ -424,9 +668,7 @@ bool SyclFft::DoFftInternal(Stream* stream, fft::Plan* plan,
   bool SyclFft::DoFft(Stream* stream, fft::Plan* plan,                  \
                       const DeviceAddress<std::complex<__type>>& input, \
                       DeviceAddress<__type>* output) {                  \
-    LOG(ERROR) << "Inverse real FFT is not implemented for the SYCL "   \
-                  "platform.";                                          \
-    return false;                                                       \
+    return DoFftInternal(stream, plan, input, output);                  \
   }
 
 STREAM_EXECUTOR_SYCL_DEFINE_FFT(float)

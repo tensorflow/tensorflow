@@ -18,6 +18,7 @@ limitations under the License.
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <string>
 
@@ -27,6 +28,7 @@ limitations under the License.
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
 #include "mlir/IR/Attributes.h"
+#include "mlir/IR/Block.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinTypes.h"
@@ -38,7 +40,10 @@ limitations under the License.
 #include "mlir/IR/Value.h"
 #include "mlir/Interfaces/CallInterfaces.h"
 #include "mlir/Interfaces/FunctionImplementation.h"
+#include "mlir/Interfaces/LoopLikeInterface.h"
 #include "mlir/Support/LLVM.h"
+#include "mlir/Support/WalkResult.h"
+#include "xla/codegen/xtile/ir/xtile_attrs.h"
 
 #define GET_OP_CLASSES
 #include "xla/codegen/xtile/ir/xtile_interface_ops.cc.inc"
@@ -288,6 +293,111 @@ mlir::LogicalResult KernelEpochOp::verify() {
   if (*entry.getBody().getOps<KernelEpochOp>().begin() != *this) {
     return emitOpError(
         "at most one xtile.kernel_epoch is allowed per entry function");
+  }
+  return mlir::success();
+}
+
+mlir::LogicalResult BarrierOp::verify() {
+  // Barriers may sit in nested regions, so search all ancestors.
+  auto entry = (*this)->getParentOfType<EntryFuncOp>();
+  if (!entry || !entry.getHasSignalBuffer() || !entry.getHasRank()) {
+    return emitOpError(
+        "requires an enclosing entry function with a signal buffer and rank");
+  }
+  if (getSignalBuffers() != entry.getSignalBuffer()) {
+    return emitOpError(
+        "expected the signal buffer of the parent entry function");
+  }
+  if (getRank() != entry.getRank()) {
+    return emitOpError("expected the rank of the parent entry function");
+  }
+  if (!getEpoch().getDefiningOp<KernelEpochOp>()) {
+    return emitOpError("expected epoch to be produced by xtile.kernel_epoch");
+  }
+  if ((*this)->getParentOfType<mlir::LoopLikeOpInterface>()) {
+    return emitOpError("cannot be nested inside a loop");
+  }
+  if (getBarrierMode() == BarrierMode::kSymmetric) {
+    if (getSignalSlot() || getSignalStride() != 0) {
+      return emitOpError(
+          "symmetric barrier_mode requires signal_slot to be omitted and "
+          "signal_stride to be 0");
+    }
+  } else if (getSignalStride() == 0 || !getSignalSlot()) {
+    return emitOpError(
+        "asymmetric barrier_mode requires a positive signal_stride and a "
+        "signal_slot");
+  }
+  // Pairwise and consumer_symmetric write target_block slots that alias with
+  // other modes or strides on the same program.
+  auto is_exclusive = [](BarrierMode mode) {
+    return mode == BarrierMode::kPairwiseSymmetric ||
+           mode == BarrierMode::kConsumerSymmetric;
+  };
+  auto valid_end = [](PhaseOp phase) -> std::optional<int64_t> {
+    if (!phase || phase.getPidOffset() < 0 || phase.getNumPids() <= 0 ||
+        phase.getNumPids() >
+            std::numeric_limits<int64_t>::max() - phase.getPidOffset()) {
+      return std::nullopt;
+    }
+    return phase.getPidOffset() + phase.getNumPids();
+  };
+  PhaseOp my_phase = (*this)->getParentOfType<PhaseOp>();
+  std::optional<int64_t> my_end = valid_end(my_phase);
+  mlir::LogicalResult conflict = mlir::success();
+  entry.walk([&](BarrierOp other) {
+    if (other == *this) {
+      return mlir::WalkResult::interrupt();
+    }
+    PhaseOp other_phase = other->getParentOfType<PhaseOp>();
+    if (std::optional<int64_t> other_end = valid_end(other_phase);
+        my_end && other_end &&
+        (*my_end <= other_phase.getPidOffset() ||
+         *other_end <= my_phase.getPidOffset())) {
+      return mlir::WalkResult::advance();
+    }
+    if ((is_exclusive(getBarrierMode()) ||
+         is_exclusive(other.getBarrierMode())) &&
+        (getBarrierMode() != other.getBarrierMode() ||
+         getSignalStride() != other.getSignalStride())) {
+      conflict = emitOpError(
+          "incompatible barrier mode or signal_stride in entry function");
+      return mlir::WalkResult::interrupt();
+    }
+    return mlir::WalkResult::advance();
+  });
+  return conflict;
+}
+
+mlir::LogicalResult PhaseOp::verify() {
+  // HasParent<"EntryFuncOp"> already rejects nested phases and phases outside
+  // an entry function.
+  if (getNumPids() > std::numeric_limits<int64_t>::max() - getPidOffset()) {
+    return emitOpError("pid_offset + num_pids overflows int64_t");
+  }
+  mlir::Block* body = getBody();
+  if (body->getNumArguments() != 1 ||
+      !body->getArgument(0).getType().isIndex()) {
+    return emitOpError(
+        "expects the body to have one index argument, the phase-local pid");
+  }
+  std::optional<mlir::ArrayAttr> output_tiles = getOutputTiles();
+  if (output_tiles.has_value() != getNumTilesPerPid().has_value()) {
+    return emitOpError(
+        "output_tiles and num_tiles_per_pid must be set together");
+  }
+  if (output_tiles.has_value()) {
+    if (output_tiles->empty()) {
+      return emitOpError("output_tiles must not be empty");
+    }
+    for (mlir::Attribute tile_attr : *output_tiles) {
+      for (int64_t size :
+           mlir::cast<mlir::DenseI64ArrayAttr>(tile_attr).asArrayRef()) {
+        if (size <= 0) {
+          return emitOpError("output_tiles sizes must be positive");
+        }
+      }
+    }
   }
   return mlir::success();
 }

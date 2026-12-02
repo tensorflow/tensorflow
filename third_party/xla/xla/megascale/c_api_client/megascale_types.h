@@ -48,9 +48,6 @@ class MultiSliceDeviceId {
   bool operator==(const MultiSliceDeviceId& rhs) const {
     return megascale_id_ == rhs.megascale_id_;
   }
-  bool operator!=(const MultiSliceDeviceId& rhs) const {
-    return megascale_id_ != rhs.megascale_id_;
-  }
   template <typename H>
   friend H AbslHashValue(H h, const MultiSliceDeviceId& m) {
     return H::combine(std::move(h), m.megascale_id_);

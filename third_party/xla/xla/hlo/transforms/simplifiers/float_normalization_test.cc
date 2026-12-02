@@ -619,6 +619,64 @@ m {
   EXPECT_FALSE(Normalize(module.get(), S4));
 }
 
+TEST_P(FloatNormalizationExcessPrecisionTest,
+       SubByteIntWraparoundPreservesNarrowingConvert) {
+  for (absl::string_view op_line :
+       {"res = s4[16] multiply(p0, p0)", "res = s4[16] abs(p0)",
+        "res = s4[16] iota(), iota_dimension=0"}) {
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<HloModule> s4_mod,
+        ParseAndReturnVerifiedModule(absl::Substitute(
+            "HloModule m\nENTRY main {\np0 = s4[16] parameter(0)\n$0\n"
+            "ROOT c = s8[16] convert(res)\n}\n",
+            op_line)));
+    EXPECT_TRUE(Normalize(s4_mod.get(), S4, S8));
+    EXPECT_THAT(s4_mod->entry_computation()->root_instruction(),
+                GmockMatch(m::Convert(m::Convert(m::Op().WithShape(S8, {16}))
+                                          .WithShape(S4, {16}))
+                               .WithShape(S8, {16})));
+  }
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<HloModule> u4_mod,
+      ParseAndReturnVerifiedModule(
+          "HloModule m\nENTRY main {\np0 = u4[4] parameter(0)\n"
+          "inv = u4[4] not(p0)\nROOT out = (u8[4], u4[4]) tuple(u8[4]"
+          " convert(inv), inv)\n}\n"));
+  EXPECT_TRUE(Normalize(u4_mod.get(), U4, U8));
+  EXPECT_THAT(
+      u4_mod->entry_computation()->root_instruction(),
+      GmockMatch(m::Tuple(
+          m::Convert(m::Convert(m::Not().WithShape(U8, {4})).WithShape(U4, {4}))
+              .WithShape(U8, {4}),
+          m::Convert(m::Not().WithShape(U8, {4})).WithShape(U4, {4}))));
+}
+
+TEST_P(FloatNormalizationExcessPrecisionTest,
+       SubByteIntDataMovementElidesNarrowingConvert) {
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<HloModule> module,
+      ParseAndReturnVerifiedModule(
+          "HloModule m\nENTRY main {\nx = s8[4,8] parameter(0)\n"
+          "w = s4[4,8] parameter(1)\nwt = s4[8,4] transpose(w),"
+          " dimensions={1,0}\nwt_s8 = s8[8,4] convert(wt)\n"
+          "ROOT d = s8[4,4] dot(x, wt_s8), lhs_contracting_dims={1},"
+          " rhs_contracting_dims={0}\n}\n"));
+  EXPECT_TRUE(Normalize(module.get(), S4, S8));
+  auto expected_rhs =
+      m::Transpose(m::Convert(m::Parameter(1)).WithShape(S8, {4, 8}))
+          .WithShape(S8, {8, 4});
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  if (GetParam()) {
+    EXPECT_THAT(root, GmockMatch(m::Dot(m::Parameter(0), expected_rhs)));
+  } else {
+    EXPECT_THAT(root,
+                GmockMatch(m::Dot(
+                    m::Parameter(0),
+                    m::Convert(m::Convert(expected_rhs).WithShape(S4, {8, 4}))
+                        .WithShape(S8, {8, 4}))));
+  }
+}
+
 TEST_P(FloatNormalizationF8Test, ResolveIfUnsupportedF8) {
   PrimitiveType f8_type = GetParam();
   constexpr absl::string_view kHlo = R"(

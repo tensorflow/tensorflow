@@ -28,23 +28,61 @@ func.func @extf_fp8_to_f32(%arg0: tensor<32xf8E4M3FN>) -> tensor<32xf32> {
   return %0 : tensor<32xf32>
 }
 
+// Triton saturates values that are too large for f8E5M2, so they are replaced
+// by infinity: from 61440 on when rounding to nearest.
 // CHECK-LABEL: @truncf_bf16_to_fp8e5m2_round_to_nearest_even
+// CHECK-SAME: (%[[ARG:.*]]: tensor<16xbf16>)
 func.func @truncf_bf16_to_fp8e5m2_round_to_nearest_even(%arg0: tensor<16xbf16>) -> tensor<16xf8E5M2> {
-  // CHECK: tt.fp_to_fp %{{.*}}, rounding = rtne
+  // CHECK: %[[CONVERTED:.*]] = tt.fp_to_fp %[[ARG]], rounding = rtne
+  // CHECK: %[[MAGNITUDE:.*]] = math.absf %[[ARG]]
+  // CHECK: %[[THRESHOLD:.*]] = arith.constant dense<6.144000e+04> : tensor<16xbf16>
+  // CHECK: %[[OVERFLOWS:.*]] = arith.cmpf oge, %[[MAGNITUDE]], %[[THRESHOLD]]
+  // CHECK: %[[IS_NEGATIVE:.*]] = arith.cmpf olt, %[[ARG]], %{{.*}}
+  // CHECK: %[[INFINITY:.*]] = arith.select %[[IS_NEGATIVE]], %{{.*}}, %{{.*}} : tensor<16xi1>, tensor<16xf8E5M2>
+  // CHECK: %[[RESULT:.*]] = arith.select %[[OVERFLOWS]], %[[INFINITY]], %[[CONVERTED]]
+  // CHECK: return %[[RESULT]]
   %0 = arith.truncf %arg0 to_nearest_even : tensor<16xbf16> to tensor<16xf8E5M2>
   return %0 : tensor<16xf8E5M2>
 }
 
+// When rounding toward zero, only infinite inputs give infinity.
+// CHECK-LABEL: @truncf_f32_to_fp8e5m2_round_to_zero
+func.func @truncf_f32_to_fp8e5m2_round_to_zero(%arg0: tensor<32xf32>) -> tensor<32xf8E5M2> {
+  // CHECK: %[[CONVERTED:.*]] = tt.fp_to_fp %{{.*}}, rounding = rtz
+  // CHECK: %[[THRESHOLD:.*]] = arith.constant dense<0x7F800000> : tensor<32xf32>
+  // CHECK: %[[OVERFLOWS:.*]] = arith.cmpf oge, %{{.*}}, %[[THRESHOLD]]
+  // CHECK: %[[RESULT:.*]] = arith.select %[[OVERFLOWS]], %{{.*}}, %[[CONVERTED]]
+  // CHECK: return %[[RESULT]]
+  %0 = arith.truncf %arg0 toward_zero : tensor<32xf32> to tensor<32xf8E5M2>
+  return %0 : tensor<32xf8E5M2>
+}
+
+// CHECK-LABEL: @truncf_f32_to_fp8e5m2_scalar
+// CHECK-SAME: (%[[ARG:.*]]: f32)
+func.func @truncf_f32_to_fp8e5m2_scalar(%arg0: f32) -> f8E5M2 {
+  // CHECK: %[[CONVERTED:.*]] = tt.fp_to_fp %[[ARG]], rounding = rtne
+  // CHECK: %[[THRESHOLD:.*]] = arith.constant 6.144000e+04 : f32
+  // CHECK: %[[OVERFLOWS:.*]] = arith.cmpf oge, %{{.*}}, %[[THRESHOLD]]
+  // CHECK: %[[RESULT:.*]] = arith.select %[[OVERFLOWS]], %{{.*}}, %[[CONVERTED]] : f8E5M2
+  // CHECK: return %[[RESULT]]
+  %0 = arith.truncf %arg0 to_nearest_even : f32 to f8E5M2
+  return %0 : f8E5M2
+}
+
 // CHECK-LABEL: @truncf_f32_to_fp8e4m3fn_round_to_zero
 func.func @truncf_f32_to_fp8e4m3fn_round_to_zero(%arg0: tensor<32xf32>) -> tensor<32xf8E4M3FN> {
-  // CHECK: tt.fp_to_fp %{{.*}}, rounding = rtz
+  // CHECK: %[[CONVERTED:.*]] = tt.fp_to_fp %{{.*}}, rounding = rtz
+  // CHECK-NOT: arith.select
+  // CHECK: return %[[CONVERTED]]
   %0 = arith.truncf %arg0 toward_zero : tensor<32xf32> to tensor<32xf8E4M3FN>
   return %0 : tensor<32xf8E4M3FN>
 }
 
 // CHECK-LABEL: @truncf_f32_to_fp8e4m3fn_no_rounding_mode_uses_nearest_even
 func.func @truncf_f32_to_fp8e4m3fn_no_rounding_mode_uses_nearest_even(%arg0: tensor<32xf32>) -> tensor<32xf8E4M3FN> {
-  // CHECK: tt.fp_to_fp %{{.*}}, rounding = rtne
+  // CHECK: %[[CONVERTED:.*]] = tt.fp_to_fp %{{.*}}, rounding = rtne
+  // CHECK-NOT: arith.select
+  // CHECK: return %[[CONVERTED]]
   %0 = arith.truncf %arg0 : tensor<32xf32> to tensor<32xf8E4M3FN>
   return %0 : tensor<32xf8E4M3FN>
 }

@@ -80,7 +80,7 @@ TEST_F(SortingTest, TopKFullSort) {
   const int kSize = 16;
   std::mt19937 eng;
   std::uniform_real_distribution<float> u_dist(0.0, 100.0);
-  auto gen = std::bind(u_dist, eng);
+  auto gen = [&] { return u_dist(eng); };
   std::vector<float> inputs(kSize);
   std::generate(inputs.begin(), inputs.end(), gen);
   auto x = ConstantR1<float>(&builder, inputs);

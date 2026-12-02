@@ -17,7 +17,6 @@ limitations under the License.
 
 #include <cstdint>
 #include <cstdlib>
-#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -119,7 +118,7 @@ OnecclCollectives::CreateCommunicators(
     for (size_t i = 0; i < ranks.size(); ++i) {
       pool.Schedule([&, i]() {
         absl::StatusOr<std::unique_ptr<OnecclCommunicator>> comm =
-            OnecclCommunicator::Create(std::bind(make_comm, i),
+            OnecclCommunicator::Create([&make_comm, i] { return make_comm(i); },
                                        gpu_config.async_execution);
 
         if (!comm.ok()) {

@@ -174,7 +174,7 @@ class PjRtCpuRawClient : public PjRtRawClient {
   // TODO(b/403584258): PJRT wants to have just one simple Compile API. When the
   // CPU runtime stops supporting the legacy runtime we will unify our compile
   // paths better and this will be redundant.
-  absl::StatusOr<std::unique_ptr<PjRtExecutable>> CompileAheadOfTime(
+  absl::StatusOr<PjRtExecutableRef> CompileAheadOfTime(
       const XlaComputation& computation, CompileOptions options,
       const CpuTopologyDescription& topology, int process_index,
       const AotCompilationOptions& aot_options);

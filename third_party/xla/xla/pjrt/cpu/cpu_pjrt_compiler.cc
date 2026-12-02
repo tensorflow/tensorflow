@@ -60,7 +60,7 @@ PjRtCpuRawClient* GetRawClient(PjRtClient* client) {
 
 }  // namespace
 
-absl::StatusOr<std::unique_ptr<PjRtExecutable>> CpuPjRtCompiler::Compile(
+absl::StatusOr<PjRtExecutableRef> CpuPjRtCompiler::Compile(
     CompileOptions options, const XlaComputation& computation,
     const PjRtTopologyDescription& topology, PjRtClient* client) {
   ABSL_ASSIGN_OR_RETURN(const CpuTopologyDescription* cpu_topology,
@@ -73,10 +73,10 @@ absl::StatusOr<std::unique_ptr<PjRtExecutable>> CpuPjRtCompiler::Compile(
   ABSL_ASSIGN_OR_RETURN(
       auto executable,
       CompileCpuExecutable(computation, std::move(options), *cpu_topology));
-  return std::unique_ptr<PjRtExecutable>(std::move(executable));
+  return PjRtExecutableRef(std::move(executable));
 }
 
-absl::StatusOr<std::unique_ptr<PjRtExecutable>> CpuPjRtCompiler::Compile(
+absl::StatusOr<PjRtExecutableRef> CpuPjRtCompiler::Compile(
     CompileOptions options, MaybeOwningMlirModule module,
     const PjRtTopologyDescription& topology, PjRtClient* client) {
   ABSL_ASSIGN_OR_RETURN(const CpuTopologyDescription* cpu_topology,
@@ -89,7 +89,7 @@ absl::StatusOr<std::unique_ptr<PjRtExecutable>> CpuPjRtCompiler::Compile(
   ABSL_ASSIGN_OR_RETURN(auto executable,
                    CompileCpuExecutable(std::move(module), std::move(options),
                                         *cpu_topology));
-  return std::unique_ptr<PjRtExecutable>(std::move(executable));
+  return PjRtExecutableRef(std::move(executable));
 }
 
 absl::StatusOr<std::unique_ptr<PjRtTopologyDescription>>
@@ -103,8 +103,7 @@ CpuPjRtCompiler::DeserializePjRtTopologyDescription(
   return CpuTopologyDescription::FromProto(proto);
 }
 
-absl::StatusOr<std::unique_ptr<PjRtExecutable>>
-CpuPjRtCompiler::DeserializeExecutable(
+absl::StatusOr<PjRtExecutableRef> CpuPjRtCompiler::DeserializeExecutable(
     const PjRtTopologyDescription& topology,
     riegeli::Any<riegeli::Reader*> reader,
     std::optional<CompileOptions>&& options,

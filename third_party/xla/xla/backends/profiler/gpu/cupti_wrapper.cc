@@ -74,18 +74,13 @@ constexpr size_t kCuptiSubscriberParamsStructSize =
 // The multi-subscriber path requires
 // CUpti_SubscriberParams::allowMultipleSubscribers. Detect the field so older
 // CUPTI headers fall back to the V1 path.
-template <typename Params, typename = void>
-struct HasAllowMultipleSubscribers : std::false_type {};
-
 template <typename Params>
-struct HasAllowMultipleSubscribers<
-    Params,
-    std::void_t<decltype(std::declval<Params&>().allowMultipleSubscribers)>>
-    : std::true_type {};
+concept HasAllowMultipleSubscribers =
+    requires(Params& params) { params.allowMultipleSubscribers; };
 
 template <typename Params>
 bool SetAllowMultipleSubscribersIfSupported(Params* params) {
-  if constexpr (HasAllowMultipleSubscribers<Params>::value) {
+  if constexpr (HasAllowMultipleSubscribers<Params>) {
     params->allowMultipleSubscribers = 1;
     return true;
   }

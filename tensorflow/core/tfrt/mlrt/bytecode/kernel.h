@@ -80,6 +80,8 @@ class Kernel {
   }
   Vector<uint8_t> last_uses() const { return StorageType::read_last_uses(p_); }
 
+  const char* data() const { return p_; }
+
  private:
   const char* p_;
 };

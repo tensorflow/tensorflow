@@ -68,7 +68,7 @@ WorkDimensions LaunchDimensions::AsWorkDimensions() const {
 
 LaunchDimensions CalculateLaunchDimensions(
     const Shape& shape, const se::DeviceDescription& gpu_device_info,
-    int unroll_factor) {
+    int unroll_factor, std::optional<int64_t> max_threads_per_block) {
   int64_t num_elements = ShapeUtil::ElementsIn(shape);
   if (num_elements <= 1) {
     return LaunchDimensions();
@@ -76,8 +76,10 @@ LaunchDimensions CalculateLaunchDimensions(
   num_elements = CeilOfRatio(num_elements, int64_t{unroll_factor});
   const int kWarpSchedulers = 4;
 
-  int64_t threads_per_block = std::min<int64_t>(
-      gpu_device_info.threads_per_warp() * kWarpSchedulers, num_elements);
+  const int64_t max_threads = max_threads_per_block.value_or(
+      gpu_device_info.threads_per_warp() * kWarpSchedulers);
+  CHECK_GT(max_threads, 0) << "max_threads_per_block must be positive";
+  int64_t threads_per_block = std::min<int64_t>(max_threads, num_elements);
 
   int64_t num_blocks_total = CeilOfRatio(num_elements, threads_per_block);
   int64_t num_blocks_y = CeilOfRatio<uint64_t>(

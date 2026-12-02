@@ -118,18 +118,6 @@ absl::StatusOr<std::unique_ptr<llvm::Module>> CloneModuleToContext(
     const llvm::Module& module, llvm::LLVMContext& context,
     absl::string_view module_id);
 
-// Inserts an allocate of the requested type at the entry point of the
-// function that the builder is currently building. The insert point
-// of the builder is set to the same place after calling this function
-// as before.
-//
-// This can be useful to avoid e.g. executing an alloca every time
-// through a loop.
-llvm::AllocaInst* EmitAllocaAtFunctionEntry(llvm::Type* type,
-                                            absl::string_view name,
-                                            llvm::IRBuilderBase* b,
-                                            int alignment = 0);
-
 // Adds alignment metadata to a load instruction using the given alignment.
 // The alignment refers to the result of the load, not the load itself.
 void SetAlignmentMetadataForLoad(llvm::LoadInst* load, uint64_t alignment);

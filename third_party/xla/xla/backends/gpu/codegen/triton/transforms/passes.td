@@ -253,6 +253,7 @@ def ArithFP8ConversionToTritonPass
   let summary =
     "Converts arith extf and truncf operations to their Triton equivalent.";
   let dependentDialects = [
+    "::mlir::math::MathDialect",
     "::mlir::triton::TritonDialect",
   ];
 }
