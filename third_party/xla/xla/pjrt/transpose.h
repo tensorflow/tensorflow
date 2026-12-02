@@ -97,9 +97,6 @@ class TransposePlan {
     // Convert doubles into the ef57 extended precision pair-of-floats
     // representation used on TPU.
     kF64ToEf57 = 1,
-
-    // Pack 8-bit integers into sub-byte packed representation.
-    kPackSubbyte = 2,
   };
 
   // Requested contiguity of chunks.
@@ -211,18 +208,9 @@ class TransposePlan {
   int Parallelism() const { return chunk_ops_.size(); }
 
   bool inner_kernel_is_memcpy() const { return inner_kernel_is_memcpy_; }
-  bool use_fallback_pack() const { return use_fallback_pack_; }
 
  private:
   TransposePlan() = default;
-
-  void ExecuteChunkInternal(int chunk_id, const void* a, void* b,
-                            bool input_is_global, bool output_is_global) const;
-
-  void ExecuteInternal(
-      const void* a, void* b,
-      std::optional<absl::FunctionRef<void(std::function<void()>)>>
-          schedule_work) const;
 
   // Size of each element in bytes.
   int64_t elem_size_in_bytes_ = 0;
@@ -268,14 +256,7 @@ class TransposePlan {
   // no scratch buffer is required.
   int64_t scratch_size_ = 0;
 
-  int bits_per_element_ = 0;
-  // If the inner dim is not divisible by the packing ratio, we cannot
-  // pack into the destination in parallel, so we fallback to transposing
-  // into a temporary buffer and then packing into the destination.
-  bool use_fallback_pack_ = false;
   bool inner_kernel_is_memcpy_ = false;
-
-  std::optional<uint8_t> tile_padding_;
 };
 
 struct TransposePlanCacheKey {

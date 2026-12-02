@@ -1307,8 +1307,7 @@ void ExecuteTestWithT(
     std::memset(output_ptr, init_byte, output_size_bytes);
   }
 
-  // Unaligned sub-byte packing falls back to whole-array `Execute()`.
-  if (use_execute_chunk && !plan->use_fallback_pack()) {
+  if (use_execute_chunk) {
     int num_chunks = plan->Parallelism();
     int64_t input_total = input_size * static_cast<int64_t>(sizeof(T));
     int64_t output_total = output_size_bytes;
@@ -1655,11 +1654,11 @@ static void BM_Eigen_float(const TransposeTestCase& bm, int parallelism,
   BM_Eigen<float>(bm, parallelism, state);
 }
 
-template <typename T>
 void BM_Transpose(const TransposeTestCase& bm, int parallelism,
-                  ::testing::benchmark::State& state) {
+                  ::testing::benchmark::State& state, int elem_size_in_bytes,
+                  std::optional<int> dest_bits_per_element = std::nullopt) {
   TransposePlan::Options options;
-  options.elem_size_in_bytes = sizeof(T);
+  options.elem_size_in_bytes = elem_size_in_bytes;
   options.dims = bm.dims;
   options.permutation = bm.permutation;
   for (const auto& t : bm.input_tilings) {
@@ -1669,16 +1668,19 @@ void BM_Transpose(const TransposeTestCase& bm, int parallelism,
     options.output_tiling.push_back(TransposePlan::Tiling{t});
   }
   options.tile_padding = bm.tile_padding;
+  options.dest_bits_per_element = dest_bits_per_element;
   options.transformation = TransposePlan::Transformation::kNone;
-
   options.num_threads = parallelism;
 
   TF_ASSERT_OK_AND_ASSIGN(auto plan, TransposePlan::Create(options));
-  std::vector<T> input(plan->InputNumElems());
-  for (size_t i = 0; i < input.size(); ++i) {
-    input[i] = static_cast<T>(i);
-  }
-  std::vector<T> output(plan->OutputNumElems());
+  const int64_t input_bytes = plan->InputNumElems() * elem_size_in_bytes;
+  const int64_t output_bytes =
+      dest_bits_per_element.has_value()
+          ? CeilOfRatio<int64_t>(plan->OutputNumElems(),
+                                 8 / *dest_bits_per_element)
+          : plan->OutputNumElems() * elem_size_in_bytes;
+  std::vector<char> input(input_bytes, 0x5a);
+  std::vector<char> output(output_bytes);
   tsl::thread::ThreadPool threadpool(tsl::Env::Default(), "Transpose",
                                      parallelism);
   for (auto s : state) {
@@ -1690,54 +1692,16 @@ void BM_Transpose(const TransposeTestCase& bm, int parallelism,
 }
 static void BM_Transpose_uint8(const TransposeTestCase& bm, int parallelism,
                                ::testing::benchmark::State& state) {
-  BM_Transpose<uint8_t>(bm, parallelism, state);
+  BM_Transpose(bm, parallelism, state, sizeof(uint8_t));
 }
 static void BM_Transpose_float(const TransposeTestCase& bm, int parallelism,
                                ::testing::benchmark::State& state) {
-  BM_Transpose<float>(bm, parallelism, state);
+  BM_Transpose(bm, parallelism, state, sizeof(float));
 }
-
-template <int bits_per_element>
-void BM_TransposePack(const TransposeTestCase& bm, int parallelism,
-                      ::testing::benchmark::State& state) {
-  TransposePlan::Options options;
-  options.elem_size_in_bytes = 1;
-  options.dims = bm.dims;
-  options.permutation = bm.permutation;
-  for (const auto& t : bm.output_tilings) {
-    options.output_tiling.push_back(TransposePlan::Tiling{t});
-  }
-  options.tile_padding = bm.tile_padding;
-  options.dest_bits_per_element = bits_per_element;
-  options.num_threads = parallelism;
-
-  TF_ASSERT_OK_AND_ASSIGN(auto plan, TransposePlan::Create(options));
-  int64_t num_elems = plan->InputNumElems();
-  std::vector<int8_t> input(num_elems);
-  absl::BitGen bitgen;
-  int max_val = (1 << bits_per_element) - 1;
-  for (int64_t i = 0; i < num_elems; ++i) {
-    input[i] = absl::Uniform<int>(bitgen, 0, max_val + 1);
-  }
-
-  int elements_per_byte = 8 / bits_per_element;
-  int64_t packed_size =
-      CeilOfRatio<int64_t>(plan->OutputNumElems(), elements_per_byte);
-  std::vector<char> output(packed_size);
-
-  tsl::thread::ThreadPool threadpool(tsl::Env::Default(), "Transpose",
-                                     parallelism);
-  for (auto s : state) {
-    plan->Execute(
-        reinterpret_cast<const char*>(input.data()), output.data(),
-        [&](std::function<void()> fn) { threadpool.Schedule(std::move(fn)); });
-    tsl::testing::DoNotOptimize(output);
-  }
-}
-
 static void BM_Transpose_Pack4(const TransposeTestCase& bm, int parallelism,
                                ::testing::benchmark::State& state) {
-  BM_TransposePack<4>(bm, parallelism, state);
+  BM_Transpose(bm, parallelism, state, /*elem_size_in_bytes=*/1,
+               /*dest_bits_per_element=*/4);
 }
 
 static void* benchmarks = []() {
@@ -1821,12 +1785,8 @@ static void* benchmarks = []() {
 
 // Sweeps the size K of a small stride-1 dimension on either side.
 static void* small_dim_benchmarks = []() {
-  using BenchmarkFn =
-      void (*)(const TransposeTestCase&, int, testing::benchmark::State&);
-  const std::vector<std::pair<std::string, BenchmarkFn>> variants = {
-      {"u8", BM_Transpose<uint8_t>},         {"u16", BM_Transpose<uint16_t>},
-      {"u32", BM_Transpose<uint32_t>},       {"u64", BM_Transpose<uint64_t>},
-      {"u128", BM_Transpose<absl::uint128>},
+  const std::pair<const char*, int> variants[] = {
+      {"u8", 1}, {"u16", 2}, {"u32", 4}, {"u64", 8}, {"u128", 16},
   };
   std::vector<std::pair<std::string, TransposeTestCase>> cases;
   for (int64_t k = 2; k <= 16; ++k) {
@@ -1864,14 +1824,15 @@ static void* small_dim_benchmarks = []() {
   cases.push_back({"Short_4096x24x4_deinterleave",
                    TransposeTestCase(/*dims=*/{4096, 24, 4},
                                      /*permutation=*/{0, 2, 1})});
-  for (const auto& [type_name, fn] : variants) {
+  for (const auto& [type_name, elem_size] : variants) {
     for (const auto& [suffix, testcase] : cases) {
       const std::string name =
           absl::StrCat("BM_TransposeSmallDim_", type_name, "_", suffix);
-      benchmark::RegisterBenchmark(name.c_str(), [fn = fn, testcase = testcase](
-                                                     benchmark::State& state) {
-        fn(testcase, /*parallelism=*/1, state);
-      });
+      benchmark::RegisterBenchmark(
+          name.c_str(), [elem_size = elem_size,
+                         testcase = testcase](benchmark::State& state) {
+            BM_Transpose(testcase, /*parallelism=*/1, state, elem_size);
+          });
     }
   }
   return nullptr;

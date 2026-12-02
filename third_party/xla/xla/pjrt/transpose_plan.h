@@ -33,6 +33,8 @@ namespace transpose_internal {
 enum class Transformation {
   kNone = 0,
   kF64ToEf57 = 1,
+  // Internal-only transformation inferred from `dest_bits_per_element`
+  // (not part of the public `TransposePlan::Transformation` enum).
   kPackSubbyte = 2,
 };
 
@@ -184,14 +186,7 @@ struct FlattenedPlan {
   // no scratch buffer is required.
   int64_t scratch_size = 0;
 
-  int bits_per_element = 0;
-  // If the inner dim is not divisible by the packing ratio, we cannot
-  // pack into the destination in parallel, so we fallback to transposing
-  // into a temporary buffer and then packing into the destination.
-  bool use_fallback_pack = false;
   bool inner_kernel_is_memcpy = false;
-
-  std::optional<uint8_t> tile_padding;
 
   // Exposed for unit tests verifying inner kernel selection.
   InnerKernelKind inner_kernel_kind = InnerKernelKind::kDefault;

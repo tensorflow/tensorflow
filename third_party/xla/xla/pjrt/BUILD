@@ -1375,7 +1375,6 @@ cc_library(
         ":transpose_kernels",
         ":transpose_plan",
         "//xla:permutation_util",
-        "//xla:util",
         "@com_google_absl//absl/algorithm:container",
         "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/container:inlined_vector",

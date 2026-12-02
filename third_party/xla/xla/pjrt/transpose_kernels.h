@@ -138,11 +138,11 @@ constexpr bool DeinterleaveKernelIsFaster(size_t elem_size, int64_t k) {
 }
 
 // Returns the interleave / deinterleave function for `k` rows of
-// `elem_size`-byte elements (matching `InterleaveKernelIsFaster` and
+// `elem_bits`-bit elements (matching `InterleaveKernelIsFaster` and
 // `DeinterleaveKernelIsFaster`), or nullptr if unsupported. Defined in
 // transpose_kernels_interleave.cc.
-TransposeOp::Fn GetInterleaveOp(size_t elem_size, int64_t k);
-TransposeOp::Fn GetDeinterleaveOp(size_t elem_size, int64_t k);
+TransposeOp::Fn GetInterleaveOp(size_t elem_bits, int64_t k);
+TransposeOp::Fn GetDeinterleaveOp(size_t elem_bits, int64_t k);
 template <typename T, int bs>
 void TransposeMacroKernelDispatch(const char* a, int64_t lda, int outer_bs_a,
                                   char* b, int64_t ldb, int outer_bs_b) {

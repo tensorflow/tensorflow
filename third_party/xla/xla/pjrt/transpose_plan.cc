@@ -113,17 +113,17 @@ struct Plan {
   // apart) element by element into one contiguous run of `k * a_elems` elements
   // in `b`, i.e., `b[k * i + j] = a[j][i]`.
   struct Interleave {
-    int elem_size;
+    int elem_bits;
     int k;
     int a_elems;
     int64_t lda;
   };
 
-  // Splits one contiguous run of `k * b_elems` `elem_size`-byte elements in `a`
+  // Splits one contiguous run of `k * b_elems` `elem_bits`-bit elements in `a`
   // into `k` rows of `b_elems` elements in `b` (`ldb` bytes apart), i.e.,
   // `b[j][i] = a[k * i + j]`.
   struct Deinterleave {
-    int elem_size;
+    int elem_bits;
     int k;
     int b_elems;
     int64_t ldb;
@@ -174,8 +174,8 @@ struct Plan {
   // carries its resolved block size and maps 1-to-1 to a single `TransposeOp`.
   static Plan MakeTranspose2D(int elem_size, int inner_block_elems, int a_elems,
                               int b_elems, int64_t lda, int64_t ldb);
-  static Plan MakeInterleave(int elem_size, int k, int a_elems, int64_t lda);
-  static Plan MakeDeinterleave(int elem_size, int k, int b_elems, int64_t ldb);
+  static Plan MakeInterleave(int elem_bits, int k, int a_elems, int64_t lda);
+  static Plan MakeDeinterleave(int elem_bits, int k, int b_elems, int64_t ldb);
   static Plan MakeCopy1D(int64_t bytes);
   static Plan MakeFill1D(int64_t bytes, uint8_t value);
   static Plan MakePackSubbyte(int bits_per_element, int64_t elems);
@@ -331,18 +331,18 @@ Plan Plan::MakeTranspose2D(int elem_size, int inner_block_elems, int a_elems,
                           lda, ldb}};
 }
 
-Plan Plan::MakeInterleave(int elem_size, int k, int a_elems, int64_t lda) {
+Plan Plan::MakeInterleave(int elem_bits, int k, int a_elems, int64_t lda) {
   if (a_elems <= 0 || k <= 0) {
     return MakeNoop();
   }
-  return Plan{Interleave{elem_size, k, a_elems, lda}};
+  return Plan{Interleave{elem_bits, k, a_elems, lda}};
 }
 
-Plan Plan::MakeDeinterleave(int elem_size, int k, int b_elems, int64_t ldb) {
+Plan Plan::MakeDeinterleave(int elem_bits, int k, int b_elems, int64_t ldb) {
   if (b_elems <= 0 || k <= 0) {
     return MakeNoop();
   }
-  return Plan{Deinterleave{elem_size, k, b_elems, ldb}};
+  return Plan{Deinterleave{elem_bits, k, b_elems, ldb}};
 }
 
 Plan Plan::MakeCopy1D(int64_t bytes) {
@@ -427,13 +427,13 @@ void Plan::Format(int indent, std::string* out) const {
         } else if constexpr (std::is_same_v<NodeT, Plan::Interleave>) {
           pad(indent);
           absl::StrAppendFormat(
-              out, "Interleave<elem_size=%d,K=%d>(a_elems=%d, lda=%d)",
-              node.elem_size, node.k, node.a_elems, node.lda);
+              out, "Interleave<elem_bits=%d,K=%d>(a_elems=%d, lda=%d)",
+              node.elem_bits, node.k, node.a_elems, node.lda);
         } else if constexpr (std::is_same_v<NodeT, Plan::Deinterleave>) {
           pad(indent);
           absl::StrAppendFormat(
-              out, "Deinterleave<elem_size=%d,K=%d>(b_elems=%d, ldb=%d)",
-              node.elem_size, node.k, node.b_elems, node.ldb);
+              out, "Deinterleave<elem_bits=%d,K=%d>(b_elems=%d, ldb=%d)",
+              node.elem_bits, node.k, node.b_elems, node.ldb);
         } else {
           static_assert(std::is_same_v<NodeT, Plan::Transpose2D>);
           pad(indent);
@@ -594,9 +594,9 @@ struct PlanFlattener {
           } else if constexpr (std::is_same_v<NodeT, Plan::Interleave>) {
             DCHECK_LE(node.a_elems, std::numeric_limits<uint16_t>::max());
             DCHECK_LE(node.k, std::numeric_limits<uint16_t>::max());
-            TransposeOp::Fn fn = GetInterleaveOp(node.elem_size, node.k);
+            TransposeOp::Fn fn = GetInterleaveOp(node.elem_bits, node.k);
             CHECK(fn != nullptr)
-                << "Unsupported interleave kernel: elem_size=" << node.elem_size
+                << "Unsupported interleave kernel: elem_bits=" << node.elem_bits
                 << " k=" << node.k;
             TransposeOp op;
             op.fn = fn;
@@ -604,7 +604,7 @@ struct PlanFlattener {
             op.da = da;
             op.db = db;
             op.lda = node.lda;
-            op.ldb = int64_t{node.k} * node.elem_size;
+            op.ldb = int64_t{node.k} * node.elem_bits / 8;
             op.a_elems = static_cast<uint16_t>(node.a_elems);
             op.b_elems = static_cast<uint16_t>(node.k);
             ops.push_back(op);
@@ -612,16 +612,16 @@ struct PlanFlattener {
           } else if constexpr (std::is_same_v<NodeT, Plan::Deinterleave>) {
             DCHECK_LE(node.k, std::numeric_limits<uint16_t>::max());
             DCHECK_LE(node.b_elems, std::numeric_limits<uint16_t>::max());
-            TransposeOp::Fn fn = GetDeinterleaveOp(node.elem_size, node.k);
+            TransposeOp::Fn fn = GetDeinterleaveOp(node.elem_bits, node.k);
             CHECK(fn != nullptr)
-                << "Unsupported deinterleave kernel: elem_size="
-                << node.elem_size << " k=" << node.k;
+                << "Unsupported deinterleave kernel: elem_bits="
+                << node.elem_bits << " k=" << node.k;
             TransposeOp op;
             op.fn = fn;
             op.count = count;
             op.da = da;
             op.db = db;
-            op.lda = int64_t{node.k} * node.elem_size;
+            op.lda = int64_t{node.k} * node.elem_bits / 8;
             op.ldb = node.ldb;
             op.a_elems = static_cast<uint16_t>(node.k);
             op.b_elems = static_cast<uint16_t>(node.b_elems);
@@ -880,10 +880,6 @@ struct Planner {
   // (b) it allows us to support non-trivial striding.
   Transformation transformation = Transformation::kNone;
   int bits_per_element = 0;
-  // If the inner dim is not divisible by the packing ratio, we cannot
-  // pack into the destination in parallel, so we fallback to transposing
-  // into a temporary buffer and then packing into the destination.
-  bool use_fallback_pack = false;
 
   ChunkContiguity chunk_contiguity = ChunkContiguity::kNone;
   std::optional<uint8_t> tile_padding;
@@ -1299,8 +1295,9 @@ struct ChunkPlanBuilder {
                            int64_t ldb) const {
     const int k = plan.interleave_size;
     const int elem_size = static_cast<int>(plan.elem_size_in_bytes);
+    const int elem_bits = elem_size * 8;
     if (b_elems == k) {
-      return Plan::MakeInterleave(elem_size, k, a_elems, lda);
+      return Plan::MakeInterleave(elem_bits, k, a_elems, lda);
     }
     DCHECK_LT(b_elems, k);
     DCHECK(plan.b_is_tiled);
@@ -1322,7 +1319,7 @@ struct ChunkPlanBuilder {
                   0, int64_t{b_elems} * row_bytes,
                   Plan::MakeFill1D(int64_t{k - b_elems} * row_bytes,
                                    pad_byte)));
-          Plan step2 = Plan::MakeInterleave(elem_size, k, cols, row_bytes);
+          Plan step2 = Plan::MakeInterleave(elem_bits, k, cols, row_bytes);
           return Plan::MakePipe(int64_t{k} * row_bytes, std::move(step1),
                                 std::move(step2));
         });
@@ -1335,8 +1332,9 @@ struct ChunkPlanBuilder {
   Plan BuildDeinterleaveLeaf(int a_elems, int b_elems, int64_t ldb) const {
     const int k = plan.interleave_size;
     const int elem_size = static_cast<int>(plan.elem_size_in_bytes);
+    const int elem_bits = elem_size * 8;
     if (a_elems == k) {
-      return Plan::MakeDeinterleave(elem_size, k, b_elems, ldb);
+      return Plan::MakeDeinterleave(elem_bits, k, b_elems, ldb);
     }
     DCHECK_LT(a_elems, k);
     DCHECK(plan.a_is_tiled);
@@ -1346,7 +1344,7 @@ struct ChunkPlanBuilder {
         b_elems, max_cols, int64_t{k} * elem_size, elem_size,
         [&](int cols) -> Plan {
           const int64_t row_bytes = int64_t{cols} * elem_size;
-          Plan step1 = Plan::MakeDeinterleave(elem_size, k, cols, row_bytes);
+          Plan step1 = Plan::MakeDeinterleave(elem_bits, k, cols, row_bytes);
           Plan step2 = Plan::MakeLoop(a_elems, row_bytes, ldb,
                                       Plan::MakeCopy1D(row_bytes));
           return Plan::MakePipe(int64_t{k} * row_bytes, std::move(step1),
@@ -1681,10 +1679,7 @@ FlattenedPlan Planner::ToFlattenedPlan() {
   out.max_output_chunk_size_bytes = max_output_chunk_size_bytes;
   out.chunk_ops = std::move(chunk_ops);
   out.scratch_size = scratch_size;
-  out.bits_per_element = bits_per_element;
-  out.use_fallback_pack = use_fallback_pack;
   out.inner_kernel_is_memcpy = inner_kernel_is_memcpy();
-  out.tile_padding = tile_padding;
   out.inner_kernel_kind = inner_kernel_kind;
   out.interleave_size = interleave_size;
   return out;
@@ -2098,8 +2093,11 @@ absl::Status Planner::Initialize() {
           ? loop_b_idx
           : find_stride1_loop(&Loop::lda);
 
-  // Fallback to whole-array PackIntN when sub-byte output strides or extents
-  // are not byte-aligned.
+  // When sub-byte output rows start mid-byte, plan the transpose as a single
+  // plain 1-byte chunk into a temporary buffer, then wrap it in a flat
+  // `PackSubbyte` pass via `Plan::Pipe` below.
+  bool stage_unaligned_pack = false;
+  const bool had_tile_padding = tile_padding.has_value();
   if (transformation == Transformation::kPackSubbyte) {
     const int elements_per_byte = 8 / bits_per_element;
     const Loop& inner = loop_order[loop_b_idx];
@@ -2116,8 +2114,14 @@ absl::Status Planner::Initialize() {
       }
     }
     if (!aligned) {
+      stage_unaligned_pack = true;
       transformation = Transformation::kNone;
-      use_fallback_pack = true;
+      num_chunks_requested = 1;
+      // Zero-fill any partial output tiles in the temporary buffer so the
+      // flat pack pass does not read uninitialized bytes.
+      if (!tile_padding.has_value()) {
+        tile_padding = 0;
+      }
     }
   }
 
@@ -2291,6 +2295,25 @@ absl::Status Planner::Initialize() {
   }
   for (int chunk_id = 0; chunk_id < num_chunks; ++chunk_id) {
     Plan chunk_plan = BuildChunkPlan(chunk_id);
+    if (stage_unaligned_pack && !chunk_plan.IsNoop()) {
+      DCHECK_EQ(num_chunks, 1);
+      const int elements_per_byte = 8 / bits_per_element;
+      const int64_t unpacked_elems = OutputNumElems();
+      const int64_t pack_elems =
+          had_tile_padding
+              ? RoundUpTo<int64_t>(unpacked_elems, elements_per_byte)
+              : unpacked_elems;
+      if (pack_elems > unpacked_elems) {
+        chunk_plan = Plan::MakeSeq(
+            std::move(chunk_plan),
+            Plan::MakeOffset(
+                0, unpacked_elems,
+                Plan::MakeFill1D(pack_elems - unpacked_elems, *tile_padding)));
+      }
+      chunk_plan =
+          Plan::MakePipe(pack_elems, std::move(chunk_plan),
+                         Plan::MakePackSubbyte(bits_per_element, pack_elems));
+    }
     if (vlog_plan) {
       std::string s = "thread:\n";
       chunk_plan.Format(/*indent=*/4, &s);
@@ -2298,6 +2321,17 @@ absl::Status Planner::Initialize() {
     }
     const int64_t chunk_scratch = FlattenPlan(chunk_plan, chunk_ops[chunk_id]);
     scratch_size = std::max(scratch_size, chunk_scratch);
+  }
+  if (stage_unaligned_pack) {
+    DCHECK_EQ(num_chunks, 1);
+    const int elements_per_byte = 8 / bits_per_element;
+    DCHECK_EQ(output_chunk_offset_bytes[0] % elements_per_byte, 0);
+    DCHECK_EQ(output_chunk_iteration_offsets[0] % elements_per_byte, 0);
+    output_chunk_offset_bytes[0] /= elements_per_byte;
+    output_chunk_iteration_offsets[0] /= elements_per_byte;
+    output_chunk_size_bytes[0] =
+        CeilOfRatio<int64_t>(output_chunk_size_bytes[0], elements_per_byte);
+    max_output_chunk_size_bytes = output_chunk_size_bytes[0];
   }
 
   if (vlog_plan) {

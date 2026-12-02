@@ -224,8 +224,8 @@ TEST(TransposeMacroKernelTest, InitializesHighwayTargetEagerly) {
   expect_eager_init(
       [] { return GetTransposeMacroKernelOp(sizeof(uint16_t), 8); });
   expect_eager_init([] { return GetPackSubbyteOp<4>(); });
-  expect_eager_init([] { return GetDeinterleaveOp(sizeof(uint32_t), 2); });
-  expect_eager_init([] { return GetInterleaveOp(sizeof(uint32_t), 2); });
+  expect_eager_init([] { return GetDeinterleaveOp(sizeof(uint32_t) * 8, 2); });
+  expect_eager_init([] { return GetInterleaveOp(sizeof(uint32_t) * 8, 2); });
 }
 
 TEST(TransposeKernelsTest, MacroKernelUnsupportedReturnsNull) {
@@ -329,7 +329,7 @@ TEST_P(DeinterleaveKernelTest, MatchesReference) {
   if (p.target != 0) {
     hwy::SetSupportedTargetsForTest(p.target);
   }
-  TransposeOp::Fn fn = GetDeinterleaveOp(p.elem_size, p.k);
+  TransposeOp::Fn fn = GetDeinterleaveOp(p.elem_size * 8, p.k);
   ASSERT_NE(fn, nullptr);
 
   const int64_t elem_size = static_cast<int64_t>(p.elem_size);
@@ -356,11 +356,11 @@ INSTANTIATE_TEST_SUITE_P(Deinterleave, DeinterleaveKernelTest,
                          ParamName);
 
 TEST(TransposeKernelsTest, DeinterleaveUnsupportedReturnsNull) {
-  EXPECT_EQ(GetDeinterleaveOp(1, 1), nullptr);
-  EXPECT_EQ(GetDeinterleaveOp(1, 8), nullptr);
-  EXPECT_EQ(GetDeinterleaveOp(4, 6), nullptr);
-  EXPECT_EQ(GetDeinterleaveOp(8, 5), nullptr);
-  EXPECT_EQ(GetDeinterleaveOp(16, 2), nullptr);
+  EXPECT_EQ(GetDeinterleaveOp(8, 1), nullptr);
+  EXPECT_EQ(GetDeinterleaveOp(8, 8), nullptr);
+  EXPECT_EQ(GetDeinterleaveOp(32, 6), nullptr);
+  EXPECT_EQ(GetDeinterleaveOp(64, 5), nullptr);
+  EXPECT_EQ(GetDeinterleaveOp(128, 2), nullptr);
 }
 
 struct InterleaveParam {
@@ -447,7 +447,7 @@ TEST_P(InterleaveKernelTest, MatchesReference) {
   if (p.target != 0) {
     hwy::SetSupportedTargetsForTest(p.target);
   }
-  TransposeOp::Fn fn = GetInterleaveOp(p.elem_size, p.k);
+  TransposeOp::Fn fn = GetInterleaveOp(p.elem_size * 8, p.k);
   ASSERT_NE(fn, nullptr);
 
   const int64_t elem_size = static_cast<int64_t>(p.elem_size);
@@ -480,10 +480,10 @@ INSTANTIATE_TEST_SUITE_P(Interleave, InterleaveKernelTest,
                          InterleaveParamName);
 
 TEST(TransposeKernelsTest, InterleaveUnsupportedReturnsNull) {
-  EXPECT_EQ(GetInterleaveOp(1, 1), nullptr);
-  EXPECT_EQ(GetInterleaveOp(1, 8), nullptr);
-  EXPECT_EQ(GetInterleaveOp(16, 4), nullptr);
-  EXPECT_EQ(GetInterleaveOp(32, 2), nullptr);
+  EXPECT_EQ(GetInterleaveOp(8, 1), nullptr);
+  EXPECT_EQ(GetInterleaveOp(8, 8), nullptr);
+  EXPECT_EQ(GetInterleaveOp(128, 4), nullptr);
+  EXPECT_EQ(GetInterleaveOp(256, 2), nullptr);
 }
 
 }  // namespace

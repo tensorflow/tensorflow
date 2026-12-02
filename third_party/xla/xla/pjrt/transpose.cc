@@ -72,7 +72,6 @@ limitations under the License.
 
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
 #include <functional>
 #include <memory>
 #include <new>
@@ -91,7 +90,6 @@ limitations under the License.
 #include "xla/permutation_util.h"
 #include "xla/pjrt/transpose_kernels.h"
 #include "xla/pjrt/transpose_plan.h"
-#include "xla/util.h"
 #include "tsl/platform/mem.h"
 #include "tsl/profiler/lib/traceme.h"
 
@@ -103,9 +101,6 @@ static_assert(static_cast<int>(TransposePlan::Transformation::kNone) ==
               static_cast<int>(transpose_internal::Transformation::kNone));
 static_assert(static_cast<int>(TransposePlan::Transformation::kF64ToEf57) ==
               static_cast<int>(transpose_internal::Transformation::kF64ToEf57));
-static_assert(
-    static_cast<int>(TransposePlan::Transformation::kPackSubbyte) ==
-    static_cast<int>(transpose_internal::Transformation::kPackSubbyte));
 
 static_assert(static_cast<int>(TransposePlan::ChunkContiguity::kNone) ==
               static_cast<int>(transpose_internal::ChunkContiguity::kNone));
@@ -137,16 +132,6 @@ ABSL_ATTRIBUTE_FUNC_ALIGN(64)
 void TransposePlan::ExecuteChunk(int chunk_id, const void* a, void* b,
                                  bool input_is_global,
                                  bool output_is_global) const {
-  CHECK(!use_fallback_pack_)
-      << "ExecuteChunk does not support unaligned sub-byte packing; use "
-         "Execute().";
-  ExecuteChunkInternal(chunk_id, a, b, input_is_global, output_is_global);
-}
-
-ABSL_ATTRIBUTE_FUNC_ALIGN(64)
-void TransposePlan::ExecuteChunkInternal(int chunk_id, const void* a, void* b,
-                                         bool input_is_global,
-                                         bool output_is_global) const {
   if (num_elems_ == 0) {
     return;
   }
@@ -179,30 +164,6 @@ void TransposePlan::ExecuteChunkInternal(int chunk_id, const void* a, void* b,
   ExecuteRootWithScratch(root, ac, bc, scratch_size_);
 }
 
-void TransposePlan::ExecuteInternal(
-    const void* a, void* b,
-    std::optional<absl::FunctionRef<void(std::function<void()>)>> schedule_work)
-    const {
-  if (!schedule_work || Parallelism() <= 1) {
-    for (int i = 0; i < Parallelism(); ++i) {
-      ExecuteChunkInternal(i, a, b, /*input_is_global=*/true,
-                           /*output_is_global=*/true);
-    }
-  } else {
-    absl::BlockingCounter counter(Parallelism() - 1);
-    for (size_t i = 1; i < chunk_ops_.size(); ++i) {
-      (*schedule_work)([&, i]() {
-        ExecuteChunkInternal(i, a, b, /*input_is_global=*/true,
-                             /*output_is_global=*/true);
-        counter.DecrementCount();
-      });
-    }
-    ExecuteChunkInternal(0, a, b, /*input_is_global=*/true,
-                         /*output_is_global=*/true);
-    counter.Wait();
-  }
-}
-
 ABSL_ATTRIBUTE_FUNC_ALIGN(64)
 void TransposePlan::Execute(
     const void* a, void* b,
@@ -211,29 +172,23 @@ void TransposePlan::Execute(
   if (num_elems_ == 0) {
     return;
   }
-  if (use_fallback_pack_) {
-    tsl::profiler::TraceMe traceme("Transpose::ExecuteAndSubbytePack",
-                                   /*level=*/2);
-    const int64_t output_num_elems = OutputNumElems();
-    const int elements_per_byte = 8 / bits_per_element_;
-    const int64_t buf_elems =
-        tile_padding_ ? RoundUpTo<int64_t>(output_num_elems, elements_per_byte)
-                      : output_num_elems;
-    std::unique_ptr<char[]> temp_buf =
-        tile_padding_ ? std::unique_ptr<char[]>(new char[buf_elems])
-                      : std::make_unique<char[]>(buf_elems);
-    if (tile_padding_ && buf_elems > output_num_elems) {
-      std::memset(temp_buf.get() + output_num_elems, *tile_padding_,
-                  buf_elems - output_num_elems);
+  tsl::profiler::TraceMe traceme("Transpose::Execute", /*level=*/2);
+  if (!schedule_work || Parallelism() <= 1) {
+    for (int i = 0; i < Parallelism(); ++i) {
+      ExecuteChunk(i, a, b, /*input_is_global=*/true,
+                   /*output_is_global=*/true);
     }
-    ExecuteInternal(a, temp_buf.get(), schedule_work);
-    PackIntN(bits_per_element_, absl::MakeConstSpan(temp_buf.get(), buf_elems),
-             absl::MakeSpan(
-                 static_cast<char*>(b),
-                 CeilOfRatio<int64_t>(output_num_elems, elements_per_byte)));
   } else {
-    tsl::profiler::TraceMe traceme("Transpose::Execute", /*level=*/2);
-    ExecuteInternal(a, b, schedule_work);
+    absl::BlockingCounter counter(Parallelism() - 1);
+    for (size_t i = 1; i < chunk_ops_.size(); ++i) {
+      (*schedule_work)([&, i]() {
+        ExecuteChunk(i, a, b, /*input_is_global=*/true,
+                     /*output_is_global=*/true);
+        counter.DecrementCount();
+      });
+    }
+    ExecuteChunk(0, a, b, /*input_is_global=*/true, /*output_is_global=*/true);
+    counter.Wait();
   }
 }
 
@@ -290,10 +245,7 @@ absl::StatusOr<std::unique_ptr<TransposePlan>> TransposePlan::Create(
   plan->max_output_chunk_size_bytes_ = flattened.max_output_chunk_size_bytes;
   plan->chunk_ops_ = std::move(flattened.chunk_ops);
   plan->scratch_size_ = flattened.scratch_size;
-  plan->bits_per_element_ = flattened.bits_per_element;
-  plan->use_fallback_pack_ = flattened.use_fallback_pack;
   plan->inner_kernel_is_memcpy_ = flattened.inner_kernel_is_memcpy;
-  plan->tile_padding_ = flattened.tile_padding;
   return plan;
 }
 
@@ -344,12 +296,7 @@ absl::StatusOr<std::shared_ptr<TransposePlan>> TransposePlanCache::GetOrCreate(
   for (const auto& t : o.output_tiling) {
     key.output_tiling.emplace_back(t.tiling.begin(), t.tiling.end());
   }
-  TransposePlan::Transformation transformation = o.transformation;
-  if (o.dest_bits_per_element.has_value() &&
-      transformation == TransposePlan::Transformation::kNone) {
-    transformation = TransposePlan::Transformation::kPackSubbyte;
-  }
-  key.transformation = transformation;
+  key.transformation = o.transformation;
   key.dest_bits_per_element = o.dest_bits_per_element;
   key.num_threads = o.num_threads;
   key.chunk_contiguity = o.chunk_contiguity;

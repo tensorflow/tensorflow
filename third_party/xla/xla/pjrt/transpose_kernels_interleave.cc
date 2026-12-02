@@ -770,7 +770,7 @@ TransposeOp::Fn PickDeinterleaveOp() {
 
 }  // namespace
 
-TransposeOp::Fn GetDeinterleaveOp(size_t elem_size, int64_t k) {
+TransposeOp::Fn GetDeinterleaveOp(size_t elem_bits, int64_t k) {
   auto dispatch_k = [&](auto elem_tag) -> TransposeOp::Fn {
     constexpr size_t kSize = decltype(elem_tag)::value;
     switch (k) {
@@ -790,21 +790,21 @@ TransposeOp::Fn GetDeinterleaveOp(size_t elem_size, int64_t k) {
         return nullptr;
     }
   };
-  switch (elem_size) {
-    case 1:
-      return dispatch_k(std::integral_constant<size_t, 1>{});
-    case 2:
-      return dispatch_k(std::integral_constant<size_t, 2>{});
-    case 4:
-      return dispatch_k(std::integral_constant<size_t, 4>{});
+  switch (elem_bits) {
     case 8:
+      return dispatch_k(std::integral_constant<size_t, 1>{});
+    case 16:
+      return dispatch_k(std::integral_constant<size_t, 2>{});
+    case 32:
+      return dispatch_k(std::integral_constant<size_t, 4>{});
+    case 64:
       return dispatch_k(std::integral_constant<size_t, 8>{});
     default:
       return nullptr;
   }
 }
 
-TransposeOp::Fn GetInterleaveOp(size_t elem_size, int64_t k) {
+TransposeOp::Fn GetInterleaveOp(size_t elem_bits, int64_t k) {
   auto dispatch_k = [&](auto elem_tag) -> TransposeOp::Fn {
     constexpr size_t kSize = decltype(elem_tag)::value;
     switch (k) {
@@ -824,16 +824,16 @@ TransposeOp::Fn GetInterleaveOp(size_t elem_size, int64_t k) {
         return nullptr;
     }
   };
-  switch (elem_size) {
-    case 1:
-      return dispatch_k(std::integral_constant<size_t, 1>{});
-    case 2:
-      return dispatch_k(std::integral_constant<size_t, 2>{});
-    case 4:
-      return dispatch_k(std::integral_constant<size_t, 4>{});
+  switch (elem_bits) {
     case 8:
-      return dispatch_k(std::integral_constant<size_t, 8>{});
+      return dispatch_k(std::integral_constant<size_t, 1>{});
     case 16:
+      return dispatch_k(std::integral_constant<size_t, 2>{});
+    case 32:
+      return dispatch_k(std::integral_constant<size_t, 4>{});
+    case 64:
+      return dispatch_k(std::integral_constant<size_t, 8>{});
+    case 128:
       return dispatch_k(std::integral_constant<size_t, 16>{});
     default:
       return nullptr;
