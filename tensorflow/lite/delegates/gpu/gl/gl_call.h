@@ -19,6 +19,7 @@ limitations under the License.
 #include <string>
 #include <type_traits>
 
+#include "absl/base/attributes.h"
 #include "tensorflow/lite/delegates/gpu/common/status.h"
 #include "tensorflow/lite/delegates/gpu/gl/gl_errors.h"
 
@@ -53,8 +54,9 @@ namespace gl_call_internal {
 template <typename T>
 struct Caller {
   template <typename F, typename ErrorF, typename... Params>
-  absl::Status operator()(const std::string& context, F func, ErrorF error_func,
-                          T* result, Params&&... params) {
+  ABSL_ATTRIBUTE_NO_SANITIZE_CFI absl::Status operator()(
+      const std::string& context, F func, ErrorF error_func, T* result,
+      Params&&... params) {
     *result = func(std::forward<Params>(params)...);
     const auto status = error_func();
     if (status.ok()) return absl::OkStatus();
@@ -67,8 +69,9 @@ struct Caller {
 template<>
 struct Caller<void> {
   template <typename F, typename ErrorF, typename... Params>
-  absl::Status operator()(const std::string& context, F func, ErrorF error_func,
-                          Params&&... params) {
+  ABSL_ATTRIBUTE_NO_SANITIZE_CFI absl::Status operator()(
+      const std::string& context, F func, ErrorF error_func,
+      Params&&... params) {
     func(std::forward<Params>(params)...);
     const auto status = error_func();
     if (status.ok()) return absl::OkStatus();

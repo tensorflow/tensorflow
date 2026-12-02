@@ -889,7 +889,11 @@ const ModuleAnnotations* GetCurrentModuleAnnotations() {
 std::optional<ScopedAnnotation> GetInstructionAnnotation(
     absl::string_view profile_annotation) {
   if (profile_annotation.empty()) {
-    return {};
+    return std::nullopt;
+  }
+  if (!ScopedAnnotation::IsEnabled() &&
+      tsl::profiler::DefaultProfilerDomain() == nullptr) {
+    return std::nullopt;
   }
   if (const InstructionAnnotation* instruction =
           FindInstructionAnnotation(profile_annotation)) {
