@@ -130,6 +130,17 @@ class KernelArguments {
 
     // Minimum alignment for constant buffers.
     int64_t constant_buffer_align_bytes;
+
+    // Returns the minimum alignment in bytes for `alloc`.
+    int64_t ForAllocation(const BufferAllocation& alloc) const {
+      if (alloc.is_entry_computation_parameter()) {
+        return entry_parameter_align_bytes;
+      }
+      if (alloc.is_constant()) {
+        return constant_buffer_align_bytes;
+      }
+      return xla_allocated_buffer_align_bytes;
+    }
   };
 
   // Resolves the buffer slice backing the subshape of `instruction` at

@@ -17,6 +17,7 @@ limitations under the License.
 #define XLA_BACKENDS_GPU_THUNK_EMITTER_THUNK_EMITTER_CONTEXT_H_
 
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -66,7 +67,8 @@ class ThunkEmitterContext {
       mlir::MLIRContext* mlir_context, llvm::Triple target_triple,
       std::string data_layout, KernelCompiler* compiler,
       xla::cpu::TargetMachineOptions cpu_target_machine_options,
-      MlirContextPool* pool)
+      MlirContextPool* pool,
+      std::optional<BufferAllocation::Slice> rng_state_slice = std::nullopt)
       : hlo_module_(hlo_module),
         buffer_assignment_(buffer_assignment),
         execution_stream_assignment_(execution_stream_assignment),
@@ -77,7 +79,8 @@ class ThunkEmitterContext {
         target_triple_(std::move(target_triple)),
         compiler_(compiler),
         cpu_target_machine_options_(std::move(cpu_target_machine_options)),
-        mlir_context_pool_(pool) {
+        mlir_context_pool_(pool),
+        rng_state_slice_(rng_state_slice) {
     CHECK(gpu_topology_.has_gpu_target_config())
         << "GpuTopology must have a valid GpuTargetConfig when used for IR "
            "emission.";
@@ -157,6 +160,10 @@ class ThunkEmitterContext {
 
   KernelCompiler* kernel_compiler() { return compiler_; }
 
+  std::optional<BufferAllocation::Slice> rng_state_slice() const {
+    return rng_state_slice_;
+  }
+
   BorrowedMlirContext BorrowMlirContext() {
     auto context = mlir_context_pool_->GetOrCreate();
     // Due to generator, always ok.
@@ -186,6 +193,7 @@ class ThunkEmitterContext {
   KernelCompiler* compiler_;
   const xla::cpu::TargetMachineOptions cpu_target_machine_options_;
   MlirContextPool* mlir_context_pool_;
+  std::optional<BufferAllocation::Slice> rng_state_slice_;
 };
 
 }  // namespace xla::gpu

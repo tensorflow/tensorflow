@@ -876,5 +876,29 @@ TEST_F(KernelArgumentsTest,
               StatusIs(absl::StatusCode::kInvalidArgument));
 }
 
+TEST(BufferAlignmentTest, ForAllocationSelectsAlignmentByAllocationKind) {
+  constexpr KernelArguments::BufferAlignment kAlignment{
+      /*entry_parameter_align_bytes=*/16,
+      /*xla_allocated_buffer_align_bytes=*/256,
+      /*constant_buffer_align_bytes=*/64,
+  };
+
+  BufferAllocation entry_param(/*index=*/0, /*size=*/16, /*color=*/0);
+  entry_param.set_entry_computation_parameter(
+      /*parameter_number=*/0, /*param_shape_index=*/{},
+      /*parameter_aliased_with_output=*/false);
+  EXPECT_EQ(kAlignment.ForAllocation(entry_param), 16);
+
+  BufferAllocation constant(/*index=*/1, /*size=*/16, /*color=*/0);
+  constant.set_constant(true);
+  EXPECT_EQ(kAlignment.ForAllocation(constant), 64);
+
+  BufferAllocation persistent(/*index=*/2, /*size=*/16, /*color=*/0);
+  persistent.set_persistent(true);
+  EXPECT_EQ(kAlignment.ForAllocation(persistent), 256);
+
+  BufferAllocation temporary(/*index=*/3, /*size=*/16, /*color=*/0);
+  EXPECT_EQ(kAlignment.ForAllocation(temporary), 256);
+}
 }  // namespace
 }  // namespace xla::emitters
