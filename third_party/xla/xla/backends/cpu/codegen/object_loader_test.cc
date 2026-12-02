@@ -204,7 +204,6 @@ class ExternalDefinitionGenerator : public llvm::orc::DefinitionGenerator {
                             const llvm::orc::SymbolLookupSet& names) final {
     llvm::orc::SymbolMap new_defs;
     for (auto& [name, flags] : names) {
-      std::string to_print((*name).begin(), (*name).end());
       if ((*name).contains("external_fn")) {
         new_defs[name] = llvm::orc::ExecutorSymbolDef{
             llvm::orc::ExecutorAddr(reinterpret_cast<uint64_t>(&AddInplace)),

@@ -767,7 +767,6 @@ TEST_F(FunctionalHloRunnerTest, ShardedAutotuningWorks) {
   TF_ASSERT_OK_AND_ASSIGN(
       tsl::testing::TemporaryDirectory temp_dir,
       tsl::testing::TemporaryDirectory::CreateForCurrentTestcase());
-  std::string cache_dir = temp_dir.path();
 
   tsl::setenv("TF_CPP_VMODULE", "autotuner_pass=2,autotuner=2",
               /*overwrite=*/true);
@@ -3024,7 +3023,7 @@ int main(int argc, char* argv[]) {
                 "Coordination service port for ShardedAutotuningWorks test."),
   };
   xla::AppendDebugOptionsFlags(&flag_list);
-  std::string usage = tsl::Flags::Usage(argv[0], flag_list);
+  [[maybe_unused]] std::string usage = tsl::Flags::Usage(argv[0], flag_list);
   tsl::Flags::Parse(&argc, argv, flag_list);
   testing::InitGoogleTest(&argc, argv);
   if (node_id >= 0) {

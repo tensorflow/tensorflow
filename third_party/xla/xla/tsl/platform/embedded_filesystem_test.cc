@@ -152,7 +152,6 @@ TEST_F(EmbedFileSystemTest, FileSizeSuccess) {
 
 TEST_F(EmbedFileSystemTest, FileSizeFailure) {
   std::string filename = "embed://goodbye";
-  std::string contents = "bar";
 
   uint64_t file_size;
   ASSERT_THAT(Env::Default()->GetFileSize(filename, &file_size),

@@ -1513,7 +1513,6 @@ bc::Buffer CreateNestedAsyncExecutable() {
 
   testing::AttributeTable attributes(executable_ctor.construct_attributes(2));
 
-  std::string constant_str(sizeof(uint32_t), '\0');
 
   attributes.Add("async_callee_index", 1);
 

@@ -209,7 +209,6 @@ TEST_P(SortManyInputsTest, SortManyInputs) {
   for (int i = 0; i < num_inputs * 2; ++i) {
     compare_decls += absl::StrFormat("p%d = f32[] parameter(%d)\n", i, i);
   }
-  std::string compare_params = absl::StrJoin(param_names, ", ");
 
   // Finalize HLO text.
   std::string hlo_text_module = absl::StrReplaceAll(

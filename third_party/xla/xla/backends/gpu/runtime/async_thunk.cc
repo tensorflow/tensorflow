@@ -87,7 +87,6 @@ AsyncStartThunk::AsyncStartThunk(
       async_execution_(std::move(async_execution)) {}
 
 std::string AsyncStartThunk::ToString(int indent) const {
-  std::string indent_str(indent * 2, ' ');
   std::string result;
   absl::StrAppendFormat(&result, "stream=%v, async_id=%v\n",
                         execution_stream_id_, async_execution_id());

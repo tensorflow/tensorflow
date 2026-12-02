@@ -342,7 +342,6 @@ absl::string_view StripTrailingNumbersAndUnderscores(absl::string_view name) {
 }
 
 absl::string_view GetThunkName(const ThunkProto& thunk) {
-  std::string name;
   switch (thunk.impl_case()) {
     case ThunkProto::kCustomCallThunk:
       return StripTrailingNumbersAndUnderscores(

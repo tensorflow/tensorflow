@@ -174,7 +174,6 @@ static OwningOpRef<mlir::ModuleOp> FlatBufferFileToMlirTrans(
     bool experimental_prune_unreachable_nodes_unconditionally) {
   const llvm::MemoryBuffer* input =
       source_mgr->getMemoryBuffer(source_mgr->getMainFileID());
-  std::string error;
   auto loc =
       mlir::FileLineColLoc::get(context, input->getBufferIdentifier(), 0, 0);
 

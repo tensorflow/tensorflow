@@ -150,7 +150,6 @@ mlrt::bc::Buffer CreateExecutableForIfrtRestoreVariableOp(
 
   std::string restore_dtypes = EncodeRestoreDtypesInt32(num_variables);
   attributes.Add("restore_dtypes", restore_dtypes);
-  std::vector<bool> truncate_in_cast(num_variables, false);
   attributes.Add("truncate_in_cast", EncodeTruncateInCast(num_variables));
   attributes.Add("returned_tensor_names", EncodeReturnedTensorNames());
 

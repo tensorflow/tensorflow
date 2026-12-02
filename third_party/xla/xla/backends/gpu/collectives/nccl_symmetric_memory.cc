@@ -54,7 +54,6 @@ void LogInterconnectStatus(stream_executor::StreamExecutor* stream_executor) {
     return;
   }
 
-  std::string interconnect_status = "Unknown (Failed to get status)";
   absl::StatusOr<std::string> interconnect_status_or =
       stream_executor->GetInterconnectStatus();
   if (!interconnect_status_or.ok()) {

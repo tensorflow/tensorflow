@@ -2413,7 +2413,7 @@ TEST_F(VirtualSchedulerTest, SummaryCostTest) {
   // Run matmul test.
   CreateGrapplerItemWithMatmulChain();
   InitScheduler();
-  auto ops_executed = RunScheduler("");
+  [[maybe_unused]] auto ops_executed = RunScheduler("");
   Costs c = scheduler_->Summary();
 
   // RandomUniform - 5 * 1s
@@ -2432,7 +2432,7 @@ TEST_F(VirtualSchedulerTest, SummaryCostStepStatsTest) {
   // Run matmul test.
   CreateGrapplerItemWithMatmulChain();
   InitScheduler();
-  auto ops_executed = RunScheduler("");
+  [[maybe_unused]] auto ops_executed = RunScheduler("");
   RunMetadata metadata;
   Costs c = scheduler_->Summary(&metadata);
   StepStats stepstats = metadata.step_stats();
@@ -2578,7 +2578,7 @@ TEST_F(VirtualSchedulerTest, MemoryUsageForStreamingOps) {
   InitScheduler();
 
   // Run the scheduler.
-  auto ops_executed = RunScheduler("");
+  [[maybe_unused]] auto ops_executed = RunScheduler("");
 
   const auto* device_states = scheduler_->GetDeviceStates();
   const auto& cpu_state_0 = device_states->at(kCPU0);
@@ -2609,7 +2609,7 @@ TEST_F(VirtualSchedulerTest, MemoryUsageWithExecutionCount) {
   InitScheduler();
 
   // Run the scheduler.
-  auto ops_executed = RunScheduler("");
+  [[maybe_unused]] auto ops_executed = RunScheduler("");
 
   const auto* device_states = scheduler_->GetDeviceStates();
   const auto& cpu_state_0 = device_states->at(kCPU0);

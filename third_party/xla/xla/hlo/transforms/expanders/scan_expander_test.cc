@@ -94,7 +94,6 @@ TEST_F(ScanExpanderTest, ExpandsScanComplex) {
   ASSERT_OK_AND_ASSIGN(bool changed, expander.Run(module.get()));
   ASSERT_TRUE(changed);
 
-  auto hlo_string = module->ToString();
   RunAndFilecheckHloRewrite(kModuleStr, ScanExpander(), R"(
     // CHECK-LABEL: %scan_body
     // CHECK: [[ITER:%.*]] = s64[] get-tuple-element({{.*}}), index=0

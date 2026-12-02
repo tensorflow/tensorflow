@@ -109,7 +109,6 @@ static void MakeTTGIR(mlir::OpPassManager* pm,
   pm->addPass(mlir::createCanonicalizerPass());
 
   // TODO(ROCm) Modify when corresponding run time flags are introduced.
-  std::string schedule_hint = "none";
 
   bool use_async_copy = is_async_copy_enabled(rocm_cc);
   bool use_block_pingpong =

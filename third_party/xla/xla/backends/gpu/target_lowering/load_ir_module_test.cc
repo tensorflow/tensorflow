@@ -34,7 +34,7 @@ std::string SaxpyIRFile() {
 
 TEST(LoadIrModuleTest, TestLoadIRModule) {
   llvm::LLVMContext llvm_context;
-  std::string test_srcdir = tsl::testing::TensorFlowSrcRoot();
+  [[maybe_unused]] std::string test_srcdir = tsl::testing::TensorFlowSrcRoot();
   std::unique_ptr<llvm::Module> module =
       LoadIRModule(SaxpyIRFile(), &llvm_context);
   // Sanity check that the module was loaded properly.
