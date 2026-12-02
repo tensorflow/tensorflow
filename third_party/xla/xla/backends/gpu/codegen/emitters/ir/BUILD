@@ -72,10 +72,7 @@ gentbl_cc_library(
 
 cc_library(
     name = "xla_gpu",
-    srcs = [
-        "xla_gpu_dialect.cc",
-        "xla_gpu_ops.cc",
-    ],
+    srcs = ["xla_gpu_ops.cc"],
     hdrs = ["xla_gpu_ops.h"],
     deps = [
         ":xla_gpu_dialect_inc_gen",

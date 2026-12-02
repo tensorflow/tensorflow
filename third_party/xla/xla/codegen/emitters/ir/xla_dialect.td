@@ -25,6 +25,8 @@ def XlaDialect : Dialect {
   }];
   let cppNamespace = "::xla";
   let useDefaultAttributePrinterParser = 1;
+  let useDefaultOperationRegistration = 1;
+  let hasInitializer = 1;
   let hasConstantMaterializer = 1;
   let dependentDialects = [
     "::mlir::arith::ArithDialect"
