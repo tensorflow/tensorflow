@@ -98,7 +98,7 @@ This release contains contributions from many people at Google, as well as:
 * **Intel oneDNN v3.14.1:** Upgraded Intel oneDNN to v3.14.1 with optimized convolution and transpose kernels.
 * **Stable Keras Dependency:** Pinned stable `keras >= 3.12.0` (replacing `keras-nightly`).
 * `tf.lite`:
-  * Adds support for QUI4 (Quantized Unsigned 4-bit) in the `Dequantize` operator.
+  * Adds support for `QUINT4` (Quantized Unsigned 4-bit) in the `Dequantize` operator.
   * Adds support for FP16 and BF16 in the `Unpack` operator.
   * Adds support for FP16 in the `Transpose` and `DynamicUpdateSlice` operators.
   * `Transpose` now supports up to 8D tensors.
