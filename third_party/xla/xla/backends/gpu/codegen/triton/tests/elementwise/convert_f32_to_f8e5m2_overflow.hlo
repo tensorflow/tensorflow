@@ -1,0 +1,27 @@
+// RUN: fusion_to_triton %s | FileCheck %s
+// RUN: triton_test_correctness %s --abs_error_bound=0 --rel_error_bound=0
+
+// Values that are too large for f8e5m2 convert to infinity, not to 57344, the
+// largest finite f8e5m2 value. 61440 is halfway between 57344 and 65536 and
+// rounds up to infinity; 61439 rounds down to 57344.
+
+fusion {
+  p0 = f32[8] parameter(0)
+  ROOT convert = f8e5m2[8] convert(p0)
+}
+
+ENTRY main {
+  c = f32[8] constant({inf, -inf, 61440, -61440, 61439, 1e+06, 57344, 3})
+  ROOT fusion = f8e5m2[8] fusion(c), kind=kCustom, calls=fusion,
+    backend_config={
+      "fusion_backend_config":{
+        "kind":"__triton",
+        "block_level_fusion_config":{
+          "output_tiles":[{"sizes":["8"]}],
+          "num_warps":"1",
+          "num_ctas":"1",
+          "num_stages":"1"}}}
+}
+
+// CHECK: %[[CONVERTED:.*]] = tt.fp_to_fp
+// CHECK: arith.select %{{.*}}, %{{.*}}, %[[CONVERTED]]
