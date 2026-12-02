@@ -441,7 +441,9 @@ ENTRY %main {
 }
 
 TEST_F(TritonBlockLevelFusionEmitterBackendTest,
-       IsSupportedUnalignedConcatenateRejected) {
+       GetSupportedConfigsKeepsTilesWithinConcatenateOperands) {
+  // The operands have odd sizes (7 and 9) along the concatenate dimension (1),
+  // so only a tile size of 1 along it keeps every tile inside one operand.
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
                        ParseAndReturnVerifiedModule(R"(
 HloModule m
@@ -458,8 +460,13 @@ ENTRY %main {
   calls=%wrapped_concat_computation
 }
 )"));
-  const HloInstruction* instr = module->entry_computation()->root_instruction();
-  EXPECT_FALSE(backend_.IsSupported(*instr));
+  ASSERT_OK_AND_ASSIGN(std::vector<std::unique_ptr<BackendConfig>> configs,
+                       backend_.GetSupportedConfigs(
+                           *module->entry_computation()->root_instruction()));
+  ASSERT_FALSE(configs.empty());
+  for (const std::unique_ptr<BackendConfig>& config : configs) {
+    EXPECT_EQ(config->block_level().output_tiles(0).sizes(1), 1);
+  }
 }
 
 TEST_F(TritonBlockLevelFusionEmitterBackendTest,

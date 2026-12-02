@@ -889,16 +889,6 @@ CodegenDecision IsTritonSupportedConcatenate(
   if (concat.shape().element_type() == S4) {
     return CodegenDecision::Forbid("S4 is not supported.");
   }
-  // Triton emitter requires concatenate operands to be aligned to the tile size
-  // to avoid tiles straddling operand boundaries. Since we don't know the
-  // concrete tile size yet, we enforce divisibility by a minimum reasonable
-  // tile size (8 for block-level fusions; GemmFusion and PriorityFusion enforce
-  // 64).
-  constexpr int64_t kMinConcatFragmentSize = 8;
-  if (!IsConcatenateAligned(concat, kMinConcatFragmentSize)) {
-    return CodegenDecision::Forbid(
-        "Concatenate operand is not aligned for tiling.");
-  }
   return CodegenDecision::Allow();
 }
 
