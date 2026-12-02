@@ -233,10 +233,6 @@ Registry CreateRegistry() {
   registry[kMsanEmutlsGetAddressBridgeSymbolName] =
       SymbolAddress(__xla_cpu_runtime_emutls_get_address);
 
-#ifdef MEMORY_SANITIZER
-  registry["__msan_unpoison"] = SymbolAddress(__msan_unpoison);
-#endif
-
   return registry;
 }
 
