@@ -19,6 +19,7 @@ limitations under the License.
 #include <cstdint>
 #include <memory>
 #include <utility>
+#include <vector>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
@@ -36,6 +37,7 @@ limitations under the License.
 #include "xla/stream_executor/launch_dim.h"
 #include "xla/stream_executor/platform.h"
 #include "xla/stream_executor/platform_manager.h"
+#include "xla/stream_executor/semantic_version.h"
 #include "xla/stream_executor/stream.h"
 #include "xla/stream_executor/stream_executor.h"
 
@@ -83,13 +85,10 @@ TEST_F(LocalityDomainTest, CreateLocalityDomainsMatchesCountAndIds) {
     GTEST_SKIP() << count_or.status();
   }
   ASSERT_OK_AND_ASSIGN(int count, std::move(count_or));
-  if (count <= 1) {
-    GTEST_SKIP() << "Requires a multi-die GPU with more than one locality "
-                    "domain";
-  }
 
   std::unique_ptr<ActivateContext> activation = executor_->Activate();
-  ASSERT_OK_AND_ASSIGN(auto domains, CreateLocalityDomains(device));
+  ASSERT_OK_AND_ASSIGN(std::vector<std::unique_ptr<LocalityDomain>> domains,
+                       CreateLocalityDomains(device));
   ASSERT_EQ(static_cast<int>(domains.size()), count);
   for (int i = 0; i < count; ++i) {
     EXPECT_EQ(domains[i]->locality_domain_id(), i);
@@ -98,8 +97,8 @@ TEST_F(LocalityDomainTest, CreateLocalityDomainsMatchesCountAndIds) {
 }
 
 // The domains partition the device's SMs: each has a positive SM count, their
-// sum does not exceed the device total, and the domain's SM count agrees with
-// its backing green context.
+// sum equals the device total on CUDA 13.5+ (and does not exceed it on CUDA
+// 13.4), and each domain's SM count agrees with its backing green context.
 TEST_F(LocalityDomainTest, LocalityDomainSmPartition) {
   CUdevice device;
   ASSERT_EQ(cuDeviceGet(&device, 0), CUDA_SUCCESS);
@@ -108,23 +107,28 @@ TEST_F(LocalityDomainTest, LocalityDomainSmPartition) {
     GTEST_SKIP() << count_or.status();
   }
   ASSERT_OK_AND_ASSIGN(int count, std::move(count_or));
-  if (count <= 1) {
-    GTEST_SKIP() << "Requires a multi-die GPU with more than one locality "
-                    "domain";
-  }
+  ASSERT_GE(count, 1);
 
   std::unique_ptr<ActivateContext> activation = executor_->Activate();
-  ASSERT_OK_AND_ASSIGN(auto domains, CreateLocalityDomains(device));
-  const int total_sms = executor_->GetDeviceDescription().core_count();
+  ASSERT_OK_AND_ASSIGN(std::vector<std::unique_ptr<LocalityDomain>> domains,
+                       CreateLocalityDomains(device));
+  ASSERT_EQ(static_cast<int>(domains.size()), count);
+  const DeviceDescription& desc = executor_->GetDeviceDescription();
+  const int total_sms = desc.core_count();
   ASSERT_GT(total_sms, 0);
 
   int sm_sum = 0;
-  for (const auto& domain : domains) {
+  for (const std::unique_ptr<LocalityDomain>& domain : domains) {
     EXPECT_GT(domain->sm_count(), 0);
     EXPECT_EQ(domain->green_context().sm_count(), domain->sm_count());
     sm_sum += domain->sm_count();
   }
-  EXPECT_LE(sm_sum, total_sms);
+  if (desc.driver_version() >= SemanticVersion{13, 5, 0} &&
+      desc.compile_time_toolkit_version() >= SemanticVersion{13, 5, 0}) {
+    EXPECT_EQ(sm_sum, total_sms);
+  } else {
+    EXPECT_LE(sm_sum, total_sms);
+  }
 }
 
 // A locality domain can create a stream onto its SM partition.
@@ -135,14 +139,11 @@ TEST_F(LocalityDomainTest, LocalityDomainCreateStream) {
   if (absl::IsUnimplemented(count_or.status())) {
     GTEST_SKIP() << count_or.status();
   }
-  ASSERT_OK_AND_ASSIGN(int count, std::move(count_or));
-  if (count <= 1) {
-    GTEST_SKIP() << "Requires a multi-die GPU with more than one locality "
-                    "domain";
-  }
+  ASSERT_THAT(count_or, IsOk());
 
   std::unique_ptr<ActivateContext> activation = executor_->Activate();
-  ASSERT_OK_AND_ASSIGN(auto domains, CreateLocalityDomains(device));
+  ASSERT_OK_AND_ASSIGN(std::vector<std::unique_ptr<LocalityDomain>> domains,
+                       CreateLocalityDomains(device));
   ASSERT_FALSE(domains.empty());
 
   ASSERT_OK_AND_ASSIGN(CUstream stream,
@@ -161,7 +162,7 @@ TEST_F(LocalityDomainTest, PerDomainKernelLaunch) {
   if (absl::IsUnimplemented(count_or.status())) {
     GTEST_SKIP() << count_or.status();
   }
-  ASSERT_TRUE(count_or.ok()) << count_or.status();
+  ASSERT_THAT(count_or, IsOk());
 
   ASSERT_OK_AND_ASSIGN(
       absl::Span<const std::unique_ptr<LocalityDomain>> domains,

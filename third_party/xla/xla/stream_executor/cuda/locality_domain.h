@@ -63,6 +63,9 @@ absl::StatusOr<int> GetLocalityDomainCount(CUdevice device);
 
 // Splits the device's SMs by locality domain and creates one LocalityDomain
 // (each backed by a GreenContext) per domain, returned in domain-id order.
+// On CUDA 13.5+, each domain receives all physical SMs belonging to that
+// locality domain (so sm_count() may vary across domains on asymmetrically
+// harvested GPUs); on CUDA 13.4, SMs are split evenly with backfill.
 // The device's primary CUDA context must be current on the calling thread.
 // Returns an unimplemented error when the CUDA toolkit or driver is older
 // than 13.4.
