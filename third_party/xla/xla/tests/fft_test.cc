@@ -48,6 +48,17 @@ TEST_F(FftTextTest, FftNonPowerOfTwoLength) {
   EXPECT_TRUE(RunAndCompare(hlo_string, ErrorSpec{1e-4, 1e-4}));
 }
 
+TEST_F(FftTextTest, Ifft) {
+  absl::string_view hlo_string = R"(
+  HloModule ifft
+
+  ENTRY main {
+    input = c64[3,20]{1,0} parameter(0)
+    ROOT fft = c64[3,20]{1,0} fft(input), fft_type=IFFT, fft_length={20}
+  })";
+  EXPECT_TRUE(RunAndCompare(hlo_string, ErrorSpec{1e-4, 1e-4}));
+}
+
 TEST_F(FftTextTest, Rfft) {
   absl::string_view hlo_string = R"(
   HloModule rfft

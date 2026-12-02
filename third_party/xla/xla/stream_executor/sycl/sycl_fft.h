@@ -41,11 +41,14 @@ class SyclFft : public fft::FftSupport {
   TENSORFLOW_STREAM_EXECUTOR_GPU_FFT_SUPPORT_OVERRIDES
 
  private:
-  // Shared implementation of the forward DoFft() overloads: transforms the
-  // input buffer into the output buffer using the descriptor held by the plan.
+  // Shared implementation of all the DoFft() overloads: transforms the input
+  // buffer into the output buffer using the descriptor held by the plan.
   //
   // The element types select that descriptor: float or double picks the
-  // precision, and whether the input is real or complex picks the domain.
+  // precision, and whether the buffers are real or complex picks the domain.
+  // They also constrain the direction, because a real input can only be
+  // transformed forward and a real output only backward. Complex-to-complex
+  // transforms can go either way, so those take their direction from the plan.
   template <typename InputT, typename OutputT>
   bool DoFftInternal(Stream* stream, fft::Plan* plan,
                      const DeviceAddress<InputT>& input,
