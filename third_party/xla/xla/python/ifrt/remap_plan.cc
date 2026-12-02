@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <algorithm>
 #include <atomic>
+#include <compare>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -236,12 +237,7 @@ struct ShardPair {
   int64_t in_shard;
   int64_t out_shard;
 
-  bool operator<(const ShardPair& other) const {
-    if (in_shard != other.in_shard) {
-      return in_shard < other.in_shard;
-    }
-    return out_shard < other.out_shard;
-  }
+  std::strong_ordering operator<=>(const ShardPair& other) const = default;
 };
 
 struct ShardInterval {

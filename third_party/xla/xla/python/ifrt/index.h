@@ -82,12 +82,7 @@ class Index {
 
   absl::Span<const int64_t> elements() const { return elements_; }
 
-  bool operator==(const Index& other) const {
-    return elements_ == other.elements_;
-  }
-  bool operator!=(const Index& other) const {
-    return elements_ != other.elements_;
-  }
+  bool operator==(const Index& other) const = default;
 
   template <typename H>
   friend H AbslHashValue(H h, const Index& index);

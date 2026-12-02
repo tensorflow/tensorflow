@@ -80,9 +80,7 @@ class Version {
   bool operator<(const Version& other) const {
     return major_minor_patch_ < other.major_minor_patch_;
   }
-  bool operator==(const Version& other) const {
-    return major_minor_patch_ == other.major_minor_patch_;
-  }
+  bool operator==(const Version& other) const = default;
   bool operator<=(const Version& other) const {
     return major_minor_patch_ <= other.major_minor_patch_;
   }

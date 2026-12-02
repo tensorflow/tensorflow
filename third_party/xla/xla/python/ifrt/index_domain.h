@@ -77,12 +77,7 @@ class IndexDomain {
   const Index& origin() const { return origin_; }
   const Shape& shape() const { return shape_; }
 
-  bool operator==(const IndexDomain& other) const {
-    return origin_ == other.origin_ && shape_ == other.shape_;
-  }
-  bool operator!=(const IndexDomain& other) const {
-    return origin_ != other.origin_ || shape_ != other.shape_;
-  }
+  bool operator==(const IndexDomain& other) const = default;
 
   template <typename H>
   friend H AbslHashValue(H h, const IndexDomain& index_domain);

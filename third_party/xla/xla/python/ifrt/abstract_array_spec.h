@@ -64,9 +64,6 @@ class AbstractArraySpec {
   }
 
   bool operator==(const AbstractArraySpec& other) const;
-  bool operator!=(const AbstractArraySpec& other) const {
-    return !(*this == other);
-  }
 
   template <typename H>
   friend H AbslHashValue(H h, const AbstractArraySpec& value) {

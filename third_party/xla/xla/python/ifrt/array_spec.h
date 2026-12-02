@@ -59,8 +59,6 @@ struct ArraySpec {
            are_pointees_equal(layout.get(), other.layout.get());
   }
 
-  bool operator!=(const ArraySpec& other) const { return !(*this == other); }
-
   template <typename H>
   friend H AbslHashValue(H h, const ArraySpec& value) {
     h = H::combine(std::move(h), value.dtype, value.shape);

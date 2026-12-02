@@ -117,8 +117,7 @@ class DType {
 
   Kind kind() const { return kind_; }
 
-  bool operator==(const DType& other) const { return kind_ == other.kind_; }
-  bool operator!=(const DType& other) const { return kind_ != other.kind_; }
+  bool operator==(const DType& other) const = default;
 
   template <typename H>
   friend H AbslHashValue(H h, const DType& value) {

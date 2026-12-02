@@ -58,12 +58,7 @@ class SerDesVersion {
 
   SerDesVersionNumber version_number() const { return version_number_; }
 
-  bool operator==(const SerDesVersion& other) const {
-    return version_number_ == other.version_number_;
-  }
-  bool operator!=(const SerDesVersion& other) const {
-    return version_number_ != other.version_number_;
-  }
+  bool operator==(const SerDesVersion& other) const = default;
 
  private:
   // Private constructor to restrict using old versions. Old versions are
