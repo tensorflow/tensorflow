@@ -43,6 +43,11 @@
     * `tfl.logistic` now accepts FLOAT16 inputs and outputs (the LOGISTIC kernel already supports them at version 1), and the converter fuses float16 sigmoids into it, including the overflow-free `select(x >= 0, 1, exp(-|x|)) / (1 + exp(-|x|))` form that JAX lowers `jax.nn.sigmoid` to.
 * `tf.function` / `PolymorphicFunction`:
     * Added `clear_cache()` method to `PolymorphicFunction` to explicitly clear compiled concrete functions and dispatch tables, freeing retained graph memory.
+* `tf.distribute.experimental`
+    * Introduces `tf.distribute.experimental.auto_strategy`, a dynamic factory API that automatically detects available hardware (TPUs, multiple GPUs, or multi-worker clusters via `TF_CONFIG`) and resolves the optimal distribution strategy, safely falling back to single device execution.
+*   `tf.experimental.fold`: Adds support for folding/reconstructing image
+    tensors from extracted spatial patches as an inverse operation to
+    `tf.image.extract_patches`.
 
 ### Bug Fixes and Other Changes
 
@@ -75,6 +80,11 @@
     indices and loop-invariant params now handles negative `batch_dims` and
     symbolic `axis` tensors instead of raising shape errors or
     `OperatorNotAllowedInGraphError`.
+*   `tf.nn.elu`: Fixes the second derivative computed by automatic
+    differentiation for small negative inputs. There `elu(x)` rounds to `0.0`,
+    which made the backward pass of the gradient take the positive branch and
+    return `0` instead of a value close to `1`. Fixes
+    [#124830](https://github.com/tensorflow/tensorflow/issues/124830).
 
 ## Thanks to our Contributors
 
@@ -98,7 +108,7 @@ This release contains contributions from many people at Google, as well as:
 * **Intel oneDNN v3.14.1:** Upgraded Intel oneDNN to v3.14.1 with optimized convolution and transpose kernels.
 * **Stable Keras Dependency:** Pinned stable `keras >= 3.12.0` (replacing `keras-nightly`).
 * `tf.lite`:
-  * Adds support for `QUINT4` (Quantized Unsigned 4-bit) in the `Dequantize` operator.
+  * Adds support for `QUI4` (Quantized Unsigned 4-bit) in the `Dequantize` operator.
   * Adds support for FP16 and BF16 in the `Unpack` operator.
   * Adds support for FP16 in the `Transpose` and `DynamicUpdateSlice` operators.
   * `Transpose` now supports up to 8D tensors.
@@ -116,7 +126,7 @@ This release contains contributions from many people at Google, as well as:
 * **`tf.image.adjust_contrast`:** Registers the missing Python gradient for `AdjustContrastv2` so it can be differentiated with `GradientTape`. Fixes [#126083](https://github.com/tensorflow/tensorflow/issues/126083).
 * **`tf.nn.softsign`:** Fixes second-order gradients of `tf.nn.softsign`.
 * **`tf.math.reciprocal`:** Constrains XLA registration of `Reciprocal` and `Inv` to device-supported types so `jit_compile=True` no longer silently accepts integer inputs. Fixes [#126414](https://github.com/tensorflow/tensorflow/issues/126414).
-* **`tf.experimental.numpy`:** `isclose` and `allclose` now apply `rtol`/`atol` to integer inputs, matching NumPy.
+* **`tf.experimental.numpy`:** `isclose` and `allclose` now apply `rtol` and `atol` to integer inputs, matching NumPy, instead of comparing with pure equality. The comparison stays in integer arithmetic; combining integer inputs with floating-point tolerances (including the defaults) now raises an error unless automatic type promotion is enabled, which keeps the cost of promotion opt-in.
 * **`tf.image.non_max_suppression`:** Fixes a segmentation fault under `jit_compile=True` when `boxes` and `scores` are empty. Fixes [#117245](https://github.com/tensorflow/tensorflow/issues/117245).
 
 ## Thanks to our Contributors
