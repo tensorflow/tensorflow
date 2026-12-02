@@ -21,8 +21,6 @@ limitations under the License.
 #include "absl/status/statusor.h"
 #include "llvm/ADT/ArrayRef.h"
 #include "xla/backends/gpu/codegen/triton/ir/triton_xla_ops.h"
-#include "xla/codegen/xtile/xtile_config.pb.h"
-#include "xla/service/gpu/backend_configs.pb.h"
 #include "xla/service/gpu/matmul_utils.h"
 #include "xla/stream_executor/gpu/tma_metadata.h"
 
@@ -37,11 +35,7 @@ absl::StatusOr<stream_executor::gpu::TmaDescriptor> CreateTmaDescriptor(
 // Recommends whether to attempt using TMA for a given configuration. This helps
 // prune the search space and avoid compile-time regressions from trying out all
 // configurations.
-//
-// // The new autotuner uses BlockLevelFusionConfig instead of TritonGemmConfig,
-// hence the two functions.
 bool IsTmaRecommended(const TritonGemmConfig& config);
-bool IsTmaRecommended(const xtile::BlockLevelFusionConfig& config);
 }  // namespace xla::gpu
 
 #endif  // XLA_BACKENDS_GPU_CODEGEN_TRITON_TMA_UTILS_H_
