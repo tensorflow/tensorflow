@@ -2619,9 +2619,14 @@ HloInstruction* PerGroupSliceFromReplicated(
     for (int i = 0; i < perm_dims.size(); ++i) {
       perm_dim_map[perm_dims[i]] = i;
     }
-    absl::InlinedVector<int, 6> transpose_perm(group_dims.size());
+    // Map each sorted tensor dimension index back to its position in
+    // group_dims so IotaTileAssignment transposes group_dim_sizes into
+    // ascending tensor dimension order.
+    absl::InlinedVector<int, 6> transpose_perm(group_dims.size(), -1);
     for (int i = 0; i < group_dims.size(); ++i) {
-      transpose_perm[i] = perm_dim_map[group_dims[i]];
+      transpose_perm[perm_dim_map[group_dims[i]]] = i;
+    }
+    for (int i = 0; i < group_dims.size(); ++i) {
       CHECK_NE(transpose_perm[i], -1);
     }
     return TileAssignment(group_level_tile_dims, group_dim_sizes,

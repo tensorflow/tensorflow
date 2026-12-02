@@ -14100,6 +14100,129 @@ ENTRY entry {
                           op::Dot(resharded_lhs, rhs_slice)));
 }
 
+TEST_P(SpmdPartitioningTest, DotBatchPerGroupSlice3CyclePerm) {
+  struct TestCase {
+    absl::string_view name;
+    int64_t num_devices;
+    bool lhs_is_replicated;
+    absl::string_view expected_slice_shape;
+    absl::string_view expected_root_shape;
+    absl::string_view hlo;
+  };
+  static constexpr TestCase kCases[] = {
+      {"forward_3_cycle_2_0_1_lhs_replicated_f32", 16, true, "f32[1,2,3,2,2]",
+       "f32[3,1,2,2,1]", R"hlo(
+HloModule module
+ENTRY entry {
+  %lhs = f32[2,4,6,2,2] parameter(0), sharding={replicated}
+  %rhs = f32[6,2,4,2,2] parameter(1), sharding={devices=[2,2,2,1,2]<=[16]}
+  ROOT %dot = f32[6,2,4,2,2] dot(%lhs, %rhs),
+    lhs_batch_dims={2,0,1}, rhs_batch_dims={0,1,2},
+    lhs_contracting_dims={4}, rhs_contracting_dims={3},
+    sharding={devices=[2,2,2,1,2]<=[16]}
+})hlo"},
+      {"inverse_3_cycle_1_2_0_rhs_replicated_bf16", 24, false,
+       "bf16[2,1,2,2,2]", "bf16[1,2,2,1,2]", R"hlo(
+HloModule module
+ENTRY entry {
+  %lhs = bf16[2,6,4,2,2] parameter(0), sharding={devices=[2,3,2,2,1]<=[24]}
+  %rhs = bf16[4,2,6,2,2] parameter(1), sharding={replicated}
+  ROOT %dot = bf16[2,6,4,2,2] dot(%lhs, %rhs),
+    lhs_batch_dims={0,1,2}, rhs_batch_dims={1,2,0},
+    lhs_contracting_dims={4}, rhs_contracting_dims={3},
+    sharding={devices=[2,3,2,2,1]<=[24]}
+})hlo"},
+      {"non_contiguous_batch_3_cycle_3_0_2_f32", 8, true, "f32[2,2,2,3,2]",
+       "f32[3,2,2,2,1]", R"hlo(
+HloModule module
+ENTRY entry {
+  %lhs = f32[4,2,2,6,2] parameter(0), sharding={replicated}
+  %rhs = f32[6,4,2,2,2] parameter(1), sharding={devices=[2,2,1,1,2]<=[8]}
+  ROOT %dot = f32[6,4,2,2,2] dot(%lhs, %rhs),
+    lhs_batch_dims={3,0,2}, rhs_batch_dims={0,1,2},
+    lhs_contracting_dims={4}, rhs_contracting_dims={3},
+    sharding={devices=[2,2,1,1,2]<=[8]}
+})hlo"},
+  };
+
+  auto make_input = [](const Shape& shape,
+                       int64_t modulus) -> absl::StatusOr<Literal> {
+    Shape f32_shape = ShapeUtil::ChangeElementType(shape, F32);
+    ABSL_ASSIGN_OR_RETURN(Literal f32_lit, Literal::Make(f32_shape));
+    absl::Span<float> data = f32_lit.data<float>();
+    for (int64_t i = 0; i < static_cast<int64_t>(data.size()); ++i) {
+      data[i] = static_cast<float>((i % modulus) + 1);
+    }
+    return shape.element_type() == F32 ? std::move(f32_lit)
+                                       : f32_lit.Convert(shape.element_type());
+  };
+
+  for (const TestCase& tc : kCases) {
+    SCOPED_TRACE(tc.name);
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> ref_module,
+                         ParseAndReturnVerifiedModule(tc.hlo));
+    const HloComputation* ref_entry = ref_module->entry_computation();
+    const HloInstruction* p0_inst = ref_entry->parameter_instruction(0);
+    const HloInstruction* p1_inst = ref_entry->parameter_instruction(1);
+    ASSERT_OK_AND_ASSIGN(Literal p0_full, make_input(p0_inst->shape(), 7));
+    ASSERT_OK_AND_ASSIGN(Literal p1_full, make_input(p1_inst->shape(), 11));
+    ASSERT_OK_AND_ASSIGN(
+        Literal expected_full,
+        HloEvaluator().Evaluate(*ref_module, {&p0_full, &p1_full}));
+
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         PartitionComputation(tc.hlo, tc.num_devices));
+    VerifyNoCollectives(module.get());
+    const HloInstruction* root =
+        module->entry_computation()->root_instruction();
+    auto rep_slice =
+        AllOf(op::Shape(tc.expected_slice_shape),
+              op::DynamicSlice(op::Parameter(tc.lhs_is_replicated ? 0 : 1), _,
+                               _, _, _, _));
+    EXPECT_THAT(root, AllOf(op::Shape(tc.expected_root_shape),
+                            tc.lhs_is_replicated
+                                ? op::Dot(rep_slice, op::Parameter(1))
+                                : op::Dot(op::Parameter(0), rep_slice)));
+
+    auto slice_shards = [&](const Literal& full, const HloSharding& s,
+                            std::vector<Literal>& out) -> absl::Status {
+      out.resize(tc.num_devices);
+      if (s.IsReplicated()) return absl::OkStatus();
+      return s.EachTile(full.shape().dimensions(),
+                        [&](int64_t dev, absl::Span<const int64_t> offset,
+                            absl::Span<const int64_t> limit) {
+                          out[dev] = full.Slice(offset, limit);
+                        });
+    };
+    std::vector<Literal> p0_shards, p1_shards, expected_shards;
+    ASSERT_OK(slice_shards(p0_full, p0_inst->sharding(), p0_shards));
+    ASSERT_OK(slice_shards(p1_full, p1_inst->sharding(), p1_shards));
+    ASSERT_OK(slice_shards(expected_full,
+                           ref_entry->root_instruction()->sharding(),
+                           expected_shards));
+
+    for (int64_t dev = 0; dev < tc.num_devices; ++dev) {
+      SCOPED_TRACE(dev);
+      std::unique_ptr<HloModule> dev_module = module->Clone();
+      HloComputation* dev_entry = dev_module->entry_computation();
+      for (HloInstruction* inst : dev_entry->MakeInstructionPostOrder()) {
+        if (inst->opcode() == HloOpcode::kPartitionId) {
+          ASSERT_OK(dev_entry->ReplaceWithNewInstruction(
+              inst, HloInstruction::CreateConstant(
+                        LiteralUtil::CreateR0(static_cast<uint32_t>(dev)))));
+        }
+      }
+      const Literal* arg0 =
+          p0_inst->sharding().IsReplicated() ? &p0_full : &p0_shards[dev];
+      const Literal* arg1 =
+          p1_inst->sharding().IsReplicated() ? &p1_full : &p1_shards[dev];
+      ASSERT_OK_AND_ASSIGN(Literal actual_shard,
+                           HloEvaluator().Evaluate(*dev_module, {arg0, arg1}));
+      EXPECT_EQ(actual_shard, expected_shards[dev]);
+    }
+  }
+}
+
 TEST_P(SpmdPartitioningTest,
        Dot2DPartitionedBatchNonContractingAndContracting) {
   absl::string_view hlo_string = R"(
