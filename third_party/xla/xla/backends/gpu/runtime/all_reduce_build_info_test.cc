@@ -58,7 +58,6 @@ namespace {
 using ::absl_testing::IsOkAndHolds;
 using ::absl_testing::StatusIs;
 using ::stream_executor::gpu::AllReduceStrategy;
-using ::testing::_;
 using ::testing::AllOf;
 using ::testing::ElementsAre;
 using ::testing::Field;
@@ -317,11 +316,14 @@ TEST_F(BuildAllReduceInfoTest, CreateAllReduceKernelSpecScratchSizes) {
         Field(&CollectiveKernelSpec::codegen_config,
               Field(&CollectiveCodegenConfig::sync_count_increment,
                     sync_increment)),
-        Field(&CollectiveKernelSpec::scratch_buffers,
-              ElementsAre(
-                  _, AllOf(Field(&ScratchBufferSpec::size_bytes, size_bytes),
-                           Field(&ScratchBufferSpec::should_double_buffer,
-                                 true))))));
+        Field(
+            &CollectiveKernelSpec::scratch_buffers,
+            ElementsAre(
+                // 8 ranks + 1 per-block epoch slot, across 64 blocks.
+                Field(&ScratchBufferSpec::size_bytes, 9 * 64 * sizeof(int32_t)),
+                AllOf(
+                    Field(&ScratchBufferSpec::size_bytes, size_bytes),
+                    Field(&ScratchBufferSpec::should_double_buffer, true))))));
   };
   // One-shot (unaligned): 4 B F32 across 8 devices -> 8 aligned 256 B slots.
   EXPECT_THAT(create_spec("f32", "1"),

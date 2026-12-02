@@ -495,7 +495,7 @@ TEST_F(BuildReduceScatterInfoTest, CreateReduceScatterKernelSpec) {
       module.get(), HloOpcode::kReduceScatter);
   ASSERT_OK_AND_ASSIGN(
       CollectiveKernelSpec spec,
-      CreateReduceScatterKernelSpec(instr, LaunchDimensions(4, 128),
+      CreateReduceScatterKernelSpec(instr, LaunchDimensions(64, 128),
                                     SymmetricMemoryType::kXlaRendezvous));
   EXPECT_FALSE(spec.codegen_config.copy_input_to_scratch);
   EXPECT_EQ(spec.codegen_config.sync_count_increment, 1u);
@@ -548,7 +548,7 @@ TEST_F(BuildReduceScatterInfoTest, CreateReduceScatterKernelSpecVariadic) {
       module.get(), HloOpcode::kReduceScatter);
   ASSERT_OK_AND_ASSIGN(
       CollectiveKernelSpec spec,
-      CreateReduceScatterKernelSpec(instr, LaunchDimensions(4, 128),
+      CreateReduceScatterKernelSpec(instr, LaunchDimensions(64, 128),
                                     SymmetricMemoryType::kXlaRendezvous));
   ASSERT_EQ(spec.codegen_config.input_buffer_specs.size(), 2);
   ASSERT_EQ(spec.codegen_config.output_buffer_specs.size(), 2);
@@ -577,6 +577,8 @@ TEST_F(BuildReduceScatterInfoTest, CreateReduceScatterKernelSpecVariadic) {
   EXPECT_EQ(spec.codegen_config.argument_descriptors[7].type,
             KernelArgType::kRuntimeRank);
   ASSERT_EQ(spec.scratch_buffers.size(), 3);
+  // 2 ranks + 1 per-block epoch slot, across 64 blocks.
+  EXPECT_EQ(spec.scratch_buffers[0].size_bytes, 3 * 64 * sizeof(int32_t));
   EXPECT_EQ(spec.scratch_buffers[1].size_bytes, 1024 * sizeof(float));
   EXPECT_EQ(spec.scratch_buffers[2].size_bytes, 8192 * sizeof(float));
 }

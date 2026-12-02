@@ -550,7 +550,9 @@ TEST_F(BuildAllGatherInfoTest,
               Field(&KernelArgDescriptor::type, KernelArgType::kScratchBuffer),
               Field(&KernelArgDescriptor::index, 0)),
           Field(&KernelArgDescriptor::type, KernelArgType::kRuntimeRank)));
-  EXPECT_EQ(spec.scratch_buffers.size(), 1);
+  ASSERT_EQ(spec.scratch_buffers.size(), 1);
+  // 2 ranks + 1 per-block epoch slot, across 64 blocks.
+  EXPECT_EQ(spec.scratch_buffers[0].size_bytes, 3 * 64 * sizeof(int32_t));
 
   EXPECT_THAT(CreateAllGatherKernelSpec(instr, LaunchDimensions(64, 512),
                                         SymmetricMemoryType::kXlaRendezvous),

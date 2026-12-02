@@ -297,8 +297,10 @@ absl::StatusOr<CollectiveKernelSpec> CreateAllReduceKernelSpec(
   const int64_t input_size_bytes =
       all_reduce_info.num_elements *
       primitive_util::ByteWidth(all_reduce_info.element_type);
+  // Reserve `world_size` barrier slots per block plus 1 trailing counter slot
+  // per block for the local launch epoch (`num_blocks * world_size + pid`).
   const int64_t num_signal_flags =
-      all_reduce_info.num_devices * launch_dimensions.num_blocks();
+      (all_reduce_info.num_devices + 1) * launch_dimensions.num_blocks();
   const int64_t signal_size = xla::RoundUpTo<uint64_t>(
       num_signal_flags * sizeof(int32_t), kXlaAllocatedBufferAlignBytes);
   // One-shot pushes into one aligned slot per sender rank; two-shot stages one
