@@ -21,7 +21,6 @@ limitations under the License.
 #include "absl/algorithm/container.h"
 #include "absl/container/inlined_vector.h"
 #include "absl/status/statusor.h"
-#include "llvm/Support/MathExtras.h"
 #include "xla/backends/core/autotuner/backends.pb.h"
 #include "xla/backends/gpu/hlo/analysis/gpu_fusible.h"
 #include "xla/codegen/tiling/tiling_util.h"
@@ -78,23 +77,7 @@ bool IsSlowLoopTransposeFusion(const HloFusionInstruction& fusion) {
     return false;
   }
 
-  // Because of Triton's power-of-two restriction, we're only guaranteed to
-  // handle the bitcast case when the bitcast's minor dimension is a power of
-  // two. This ensures that we can tile it reasonably even if the bitcast's
-  // input has that dimension collapsed. (See comments in `symbolic_tile.cc`
-  // around destructuring summations to understand why this is important.)
-  auto can_bitcast_input_be_tiled_efficiently =
-      [](const HloInstruction* bitcast) {
-        return llvm::isPowerOf2_64(bitcast->shape().dimensions_minor(0));
-      };
-
-  bool is_pure_transpose = Match(root, m::Transpose(m::Parameter()));
-  bool is_bitcasted_transpose_with_power_of_two_minor_dim = Match(
-      root,
-      m::Transpose(m::Bitcast(m::Parameter())
-                       .WithPredicate(can_bitcast_input_be_tiled_efficiently)));
-  return is_pure_transpose ||
-         is_bitcasted_transpose_with_power_of_two_minor_dim;
+  return Match(root, m::Transpose(m::Parameter()));
 }
 
 // Pattern matches reduction fusions that can likely be handled better by
