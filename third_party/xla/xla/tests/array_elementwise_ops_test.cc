@@ -20,6 +20,7 @@ limitations under the License.
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <initializer_list>
 #include <limits>
 #include <numeric>
 #include <string>
@@ -832,6 +833,40 @@ TEST_F(ArrayElementwiseOpTest, RemF64s) {
   ComputeAndCompareR1<double>(
       &builder, {-2.5, 0.0, 0.25, 0.0, -0.0, 1.0, 1.0, -1.0, -0.0}, {},
       strict_error_spec_);
+}
+
+TEST_F(ArrayElementwiseOpTest, SubByteIntWraparoundBeforeWidenConvert) {
+  auto make_u8 = [](std::initializer_list<uint8_t> v) {
+    return LiteralUtil::CreateR1<uint8_t>(v);
+  };
+  auto make_s8 = [](std::initializer_list<int8_t> v) {
+    return LiteralUtil::CreateR1<int8_t>(v);
+  };
+  const auto a_u4 = LiteralUtil::CreateR1<u4>({u4(10), u4(15), u4(5), u4(0)});
+  const auto b_u4 = LiteralUtil::CreateR1<u4>({u4(10), u4(15), u4(12), u4(1)});
+  const auto sh_u4 = LiteralUtil::CreateR1<u4>({u4(4), u4(3), u4(2), u4(1)});
+  const auto a_s4 = LiteralUtil::CreateR1<s4>({s4(5), s4(-8), s4(-5), s4(7)});
+  const auto b_s4 = LiteralUtil::CreateR1<s4>({s4(5), s4(-1), s4(-5), s4(7)});
+  XlaBuilder b(TestName());
+  XlaOp ua = Parameter(&b, 0, a_u4.shape(), "u_a");
+  XlaOp ub = Parameter(&b, 1, b_u4.shape(), "u_b");
+  XlaOp sh = Parameter(&b, 2, sh_u4.shape(), "u_sh");
+  XlaOp sa = Parameter(&b, 3, a_s4.shape(), "s_a");
+  XlaOp sb = Parameter(&b, 4, b_s4.shape(), "s_b");
+  Tuple(
+      &b,
+      {ConvertElementType(Add(ua, ub), U8), ConvertElementType(Sub(ua, ub), U8),
+       ConvertElementType(Mul(ua, ub), U8), ConvertElementType(Not(ua), U8),
+       ConvertElementType(ShiftLeft(ua, sh), U8),
+       ConvertElementType(Add(sa, sb), S8), ConvertElementType(Neg(sa), S8),
+       ConvertElementType(Abs(sa), S8), ConvertElementType(Div(sa, sb), S8),
+       ConvertElementType(Iota(&b, S4, 16), S8)});
+  const Literal expected = LiteralUtil::MakeTupleOwned(
+      make_u8({4, 14, 1, 1}), make_u8({0, 0, 9, 15}), make_u8({4, 1, 12, 0}),
+      make_u8({5, 0, 10, 15}), make_u8({0, 8, 4, 0}), make_s8({-6, 7, 6, -2}),
+      make_s8({-5, -8, 5, -7}), make_s8({5, -8, 5, 7}), make_s8({1, -8, 1, 1}),
+      make_s8({0, 1, 2, 3, 4, 5, 6, 7, -8, -7, -6, -5, -4, -3, -2, -1}));
+  ComputeAndCompareLiteral(&b, expected, {&a_u4, &b_u4, &sh_u4, &a_s4, &b_s4});
 }
 
 TEST_F(ArrayElementwiseOpTest, MulTwoConstantF32s) {

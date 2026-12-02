@@ -2081,7 +2081,7 @@ void MakeDebugOptionsFlags(std::vector<tsl::Flag>* flag_list,
         "xla_allow_excess_precision",
         bool_setter_for(&DebugOptions::set_xla_allow_excess_precision),
         debug_options->xla_allow_excess_precision(),
-        "Allow xla to increase the output precision of an instruction."));
+        "Allow xla to increase output precision for floating point only."));
     flag_list->push_back(
         tsl::Flag("xla_gpu_force_conv_nchw",
                   bool_setter_for(&DebugOptions::set_xla_gpu_force_conv_nchw),
