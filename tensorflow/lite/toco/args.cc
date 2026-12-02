@@ -147,7 +147,6 @@ bool Arg<toco::StringMapList>::Parse(std::string text) {
     if (outer_member.empty()) {
       continue;
     }
-    std::string outer_member_copy = outer_member;
     absl::StripAsciiWhitespace(&outer_member);
     if (!TryStripPrefixString(outer_member, "{", &outer_member)) return false;
     if (!TryStripSuffixString(outer_member, "}", &outer_member)) return false;

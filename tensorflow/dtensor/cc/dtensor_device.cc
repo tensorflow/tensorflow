@@ -139,7 +139,6 @@ class DTensorDevice {
  public:
   static StatusOr<DTensorDevice*> Create(absl::string_view name, bool is_async,
                                          int in_flight_nodes_limit) {
-    std::string use_parallel_executor;
     auto eager_executor = std::make_unique<EagerExecutor>(
         is_async, /*enable_streaming_enqueue=*/true, in_flight_nodes_limit);
     return new DTensorDevice(name, /*parallel_executor=*/nullptr,
