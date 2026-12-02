@@ -981,6 +981,11 @@ HloInstruction* PartitionedHlo::PadWithValueHlo(
     return hlo_;
   }
 
+  if (pad_value->shape().element_type() != shape.element_type()) {
+    pad_value = state_.b->AddInstruction(HloInstruction::CreateConvert(
+        ShapeUtil::ChangeElementType(pad_value->shape(), shape.element_type()),
+        pad_value));
+  }
   auto broadcast_pad_value = state_.b->AddInstruction(
       HloInstruction::CreateBroadcast(shape, pad_value, {}));
   return state_.b->AddInstruction(HloInstruction::CreateTernary(
@@ -1202,6 +1207,13 @@ PartitionedHlo::ReshardAsWindowedInput(const Window& window,
       int64_t middle_empty_shards =
           (-explicit_left_padding[i]) / input_shard_size - window_count;
       if (middle_empty_shards > 0) {
+        if (input_shard_size * shard_count > base_shape_.dimensions(i) &&
+            wd.padding_high() > 0 &&
+            !absl::c_linear_search(dims_needs_pre_masking, i)) {
+          // Overwriting halo_exchange_base_shape hides uneven tail padding in
+          // the last active shard, so mask it before halo exchange.
+          dims_needs_pre_masking.push_back(i);
+        }
         shard_count -= middle_empty_shards;
         CHECK_GT(shard_count, 1);
         trimmed_target_sharding_middle_range[i].first = window_count;
@@ -1219,9 +1231,11 @@ PartitionedHlo::ReshardAsWindowedInput(const Window& window,
             state_.b->AddInstruction(HloInstruction::CreateCompare(
                 ShapeUtil::ChangeElementType(ordinal->shape(), PRED), ordinal,
                 left_count, ComparisonDirection::kLt));
+        HloInstruction* middle_count = CreateR0WithType<int32_t>(
+            ordinal->shape().element_type(), middle_empty_shards, state_.b);
         HloInstruction* right_ordinal =
             state_.b->AddInstruction(HloInstruction::CreateBinary(
-                ordinal->shape(), HloOpcode::kSubtract, ordinal, left_count));
+                ordinal->shape(), HloOpcode::kSubtract, ordinal, middle_count));
         partition_ordinals[i] =
             state_.b->AddInstruction(HloInstruction::CreateTernary(
                 partition_ordinals[i]->shape(), HloOpcode::kSelect, on_left,

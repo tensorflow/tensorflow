@@ -4379,6 +4379,117 @@ ENTRY entry {
                                    op::Broadcast(zero))));
 }
 
+TEST_P(SpmdPartitioningTest, WindowedMiddleTrimUnevenInputAndRightOrdinal) {
+  struct TestCase {
+    absl::string_view name;
+    int64_t num_devices;
+    bool expect_pre_mask;
+    int32_t expected_left_count;
+    int32_t expected_middle_count;
+    absl::string_view hlo;
+  };
+  static constexpr TestCase kCases[] = {
+      {"pad_uneven_compact_in_shard_trim", 4, true, 2, 1, R"hlo(
+HloModule module
+ENTRY entry {
+  %param0 = f32[14,4] parameter(0), sharding={devices=[4,1]<=[4]}
+  %pad_val = f32[] constant(42)
+  ROOT %pad = f32[2,4] pad(%param0, %pad_val), padding=-13_1x0_0,
+    sharding={devices=[4,1]<=[4]}
+})hlo"},
+      {"reduce_window_bf16_8way_no_in_shard_trim", 8, true, 2, 4, R"hlo(
+HloModule module
+add {
+  lhs = bf16[] parameter(0)
+  rhs = bf16[] parameter(1)
+  ROOT sum = bf16[] add(lhs, rhs)
+}
+ENTRY entry {
+  %param0 = bf16[29] parameter(0), sharding={devices=[8]<=[8]}
+  %init = bf16[] constant(0)
+  ROOT %rw = bf16[2] reduce-window(%param0, %init),
+    window={size=2 stride=2 pad=-25_1}, to_apply=add,
+    sharding={devices=[8]<=[8]}
+})hlo"},
+      {"conv_standard_halo_stride2", 4, true, 1, 2, R"hlo(
+HloModule module
+ENTRY entry {
+  %lhs = f32[1,11,2] parameter(0), sharding={devices=[1,4,1]<=[4]}
+  %rhs = f32[2,2,2] parameter(1), sharding={replicated}
+  ROOT %conv = f32[1,1,2] convolution(%lhs, %rhs),
+    window={size=2 stride=2 pad=-9_1}, dim_labels=b0f_0io->b0f,
+    sharding={devices=[1,4,1]<=[4]}
+})hlo"},
+      {"conv_mixed_precision_bf16_to_f32", 4, true, 1, 2, R"hlo(
+HloModule module
+ENTRY entry {
+  %lhs = bf16[1,11,2] parameter(0), sharding={devices=[1,4,1]<=[4]}
+  %rhs = bf16[2,2,2] parameter(1), sharding={replicated}
+  ROOT %conv = f32[1,1,2] convolution(%lhs, %rhs),
+    window={size=2 stride=2 pad=-9_1}, dim_labels=b0f_0io->b0f,
+    sharding={devices=[1,4,1]<=[4]}
+})hlo"},
+      {"reduce_window_combined_right_and_middle_trim", 8, true, 3, 2, R"hlo(
+HloModule module
+add {
+  lhs = bf16[] parameter(0)
+  rhs = bf16[] parameter(1)
+  ROOT sum = bf16[] add(lhs, rhs)
+}
+ENTRY entry {
+  %param0 = bf16[26] parameter(0), sharding={devices=[8]<=[8]}
+  %init = bf16[] constant(0)
+  ROOT %rw = bf16[3] reduce-window(%param0, %init),
+    window={size=2 stride=2 pad=-20_1}, to_apply=add,
+    sharding={devices=[8]<=[8]}
+})hlo"},
+      {"pad_zero_high_pad_no_premask", 4, false, 2, 1, R"hlo(
+HloModule module
+ENTRY entry {
+  %param0 = f32[14,4] parameter(0), sharding={devices=[4,1]<=[4]}
+  %pad_val = f32[] constant(42)
+  ROOT %pad = f32[2,4] pad(%param0, %pad_val), padding=-12_0x0_0,
+    sharding={devices=[4,1]<=[4]}
+})hlo"},
+  };
+
+  for (const TestCase& tc : kCases) {
+    SCOPED_TRACE(tc.name);
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         PartitionComputation(tc.hlo, tc.num_devices));
+    const HloComputation* entry = module->entry_computation();
+    const HloInstruction* param0 = entry->parameter_instruction(0);
+
+    int64_t param0_pre_mask_count = 0;
+    bool found_ordinal_remap = false;
+    for (const HloInstruction* inst : entry->instructions()) {
+      if (inst->opcode() == HloOpcode::kSelect && inst->operand(1) == param0 &&
+          inst->operand(2)->opcode() == HloOpcode::kBroadcast) {
+        ++param0_pre_mask_count;
+      }
+      if (inst->opcode() == HloOpcode::kSelect &&
+          inst->shape().dimensions().empty() &&
+          inst->shape().element_type() == S32 &&
+          ::testing::Value(inst->operand(0), op::Lt()) &&
+          inst->operand(2)->opcode() == HloOpcode::kSubtract &&
+          inst->operand(0)->operand(0) == inst->operand(1) &&
+          inst->operand(2)->operand(0) == inst->operand(1)) {
+        const HloInstruction* lhs_bound = inst->operand(0)->operand(1);
+        const HloInstruction* sub_rhs = inst->operand(2)->operand(1);
+        if (lhs_bound->IsConstant() && sub_rhs->IsConstant() &&
+            lhs_bound->literal().GetFirstElement<int32_t>() ==
+                tc.expected_left_count &&
+            sub_rhs->literal().GetFirstElement<int32_t>() ==
+                tc.expected_middle_count) {
+          found_ordinal_remap = true;
+        }
+      }
+    }
+    EXPECT_EQ(param0_pre_mask_count, tc.expect_pre_mask ? 1 : 0);
+    EXPECT_TRUE(found_ordinal_remap);
+  }
+}
+
 TEST_P(SpmdPartitioningTest, SliceAlongNonPartitionedDimension) {
   absl::string_view hlo_string = R"(
 HloModule module
