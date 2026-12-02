@@ -34,17 +34,17 @@ class CpuPjRtCompiler : public PjRtCompiler {
  public:
   // Compiles the 'computation' and returns a 'PjRtExecutable'. The returned
   // PjRtExecutable must be loaded by a compatible client before execution.
-  absl::StatusOr<std::unique_ptr<PjRtExecutable>> Compile(
+  absl::StatusOr<PjRtExecutableRef> Compile(
       CompileOptions options, const XlaComputation& computation,
       const PjRtTopologyDescription& topology, PjRtClient* client) override;
 
   // Variant of `Compile` that accepts an MLIR module.
-  absl::StatusOr<std::unique_ptr<PjRtExecutable>> Compile(
+  absl::StatusOr<PjRtExecutableRef> Compile(
       CompileOptions options, MaybeOwningMlirModule module,
       const PjRtTopologyDescription& topology, PjRtClient* client) override;
 
   // Deserializes a serialized executable.
-  absl::StatusOr<std::unique_ptr<PjRtExecutable>> DeserializeExecutable(
+  absl::StatusOr<PjRtExecutableRef> DeserializeExecutable(
       const PjRtTopologyDescription& topology,
       riegeli::Any<riegeli::Reader*> reader,
       std::optional<CompileOptions>&& options,

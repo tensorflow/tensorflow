@@ -449,14 +449,14 @@ absl::StatusOr<Layout> InterpreterClient::GetDefaultLayout(
   return topology_->GetDefaultLayout(element_type, dims);
 }
 
-absl::StatusOr<std::unique_ptr<PjRtExecutable>> InterpreterClient::Compile(
+absl::StatusOr<PjRtExecutableRef> InterpreterClient::Compile(
     const XlaComputation& computation, CompileOptions options) {
   ABSL_ASSIGN_OR_RETURN(const PjRtTopologyDescription* topology,
                    GetTopologyDescription());
   return PjRtCompile(options, computation, *topology, this);
 }
 
-absl::StatusOr<std::unique_ptr<PjRtExecutable>> InterpreterClient::Compile(
+absl::StatusOr<PjRtExecutableRef> InterpreterClient::Compile(
     MaybeOwningMlirModule module, CompileOptions options) {
   ABSL_ASSIGN_OR_RETURN(const PjRtTopologyDescription* topology,
                    GetTopologyDescription());
@@ -468,7 +468,7 @@ InterpreterClient::CompileAndLoad(const XlaComputation& computation,
                                   CompileOptions options) {
   ABSL_ASSIGN_OR_RETURN(const PjRtTopologyDescription* topology,
                    GetTopologyDescription());
-  ABSL_ASSIGN_OR_RETURN(std::unique_ptr<PjRtExecutable> executable,
+  ABSL_ASSIGN_OR_RETURN(PjRtExecutableRef executable,
                    PjRtCompile(options, computation, *topology, this));
   return Load(std::move(executable), LoadOptions());
 }
@@ -478,7 +478,7 @@ InterpreterClient::CompileAndLoad(MaybeOwningMlirModule module,
                                   CompileOptions options) {
   ABSL_ASSIGN_OR_RETURN(const PjRtTopologyDescription* topology,
                    GetTopologyDescription());
-  ABSL_ASSIGN_OR_RETURN(std::unique_ptr<PjRtExecutable> executable,
+  ABSL_ASSIGN_OR_RETURN(PjRtExecutableRef executable,
                    PjRtCompile(options, std::move(module), *topology, this));
   return Load(std::move(executable), LoadOptions());
 }
@@ -534,8 +534,7 @@ absl::StatusOr<std::unique_ptr<PjRtLoadedExecutable>> InterpreterClient::Load(
       std::move(device_assignment), std::move(addressable_devices));
 }
 
-absl::StatusOr<std::unique_ptr<PjRtExecutable>>
-InterpreterClient::DeserializeExecutable(
+absl::StatusOr<PjRtExecutableRef> InterpreterClient::DeserializeExecutable(
     absl::string_view serialized, std::optional<CompileOptions> options) {
   return InterpreterExecutable::Deserialize(serialized, *topology_,
                                             std::move(options));

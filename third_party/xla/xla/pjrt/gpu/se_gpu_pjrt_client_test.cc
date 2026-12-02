@@ -3157,7 +3157,7 @@ TEST(StreamExecutorGpuClientTest, DeserializeEarlyExitExecutableFails) {
   compile_options.executable_build_options.mutable_debug_options()
       ->set_xla_early_exit_with_layouts(true);
   ASSERT_OK_AND_ASSIGN(
-      std::unique_ptr<PjRtExecutable> executable,
+      PjRtExecutableRef executable,
       client->Compile(XlaComputation(module->ToProto()), compile_options));
   ASSERT_OK_AND_ASSIGN(std::string serialized,
                        executable->SerializeExecutable());

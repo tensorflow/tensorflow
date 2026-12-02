@@ -717,7 +717,7 @@ TEST(PjRtClientTest, CompilerCompileWithoutClientUsesStableHloVersion) {
   ASSERT_OK_AND_ASSIGN(mlir::OwningOpRef<mlir::ModuleOp> module,
                        ParseMlirModuleString(kProgram, *context));
   ASSERT_OK_AND_ASSIGN(
-      std::unique_ptr<PjRtExecutable> executable,
+      PjRtExecutableRef executable,
       compiler.Compile(
           CompileOptions(),
           MaybeOwningMlirModule(std::move(context), std::move(module)),
@@ -753,7 +753,7 @@ TEST(PjRtClientTest, CompileMlirModule) {
   ASSERT_OK_AND_ASSIGN(mlir::OwningOpRef<mlir::ModuleOp> module,
                        ParseMlirModuleString(kProgram, *context));
   CompileOptions options;
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtExecutable> executable,
+  ASSERT_OK_AND_ASSIGN(PjRtExecutableRef executable,
                        client->Compile(MaybeOwningMlirModule(std::move(context),
                                                              std::move(module)),
                                        options));
@@ -772,7 +772,7 @@ TEST(PjRtClientTest, CompileXlaComputation) {
   ASSERT_OK_AND_ASSIGN(XlaComputation computation, builder.Build(add));
 
   CompileOptions options;
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtExecutable> executable,
+  ASSERT_OK_AND_ASSIGN(PjRtExecutableRef executable,
                        client->Compile(computation, options));
   EXPECT_NE(executable.get(), nullptr);
 }
@@ -786,7 +786,7 @@ TEST(PjRtCApiClientTest, LoadExecutable) {
   ASSERT_OK_AND_ASSIGN(mlir::OwningOpRef<mlir::ModuleOp> module,
                        ParseMlirModuleString(kProgram, *context));
   CompileOptions options;
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtExecutable> executable,
+  ASSERT_OK_AND_ASSIGN(PjRtExecutableRef executable,
                        client->Compile(MaybeOwningMlirModule(std::move(context),
                                                              std::move(module)),
                                        options));

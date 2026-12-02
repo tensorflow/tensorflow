@@ -771,11 +771,9 @@ namespace {
 // Initializes `PJRT_Compile_Args`, which will be used to call
 // API PJRT_Compile().
 ABSL_ATTRIBUTE_NO_SANITIZE_CFI
-static absl::StatusOr<std::unique_ptr<PjRtExecutable>>
-InitializeArgsAndCompileAot(const PJRT_Api* c_api, PjRtClient* client,
-                            ProgramVariant module,
-                            const CompileOptions& options,
-                            const PjRtTopologyDescription& topology) {
+static absl::StatusOr<PjRtExecutableRef> InitializeArgsAndCompileAot(
+    const PJRT_Api* c_api, PjRtClient* client, ProgramVariant module,
+    const CompileOptions& options, const PjRtTopologyDescription& topology) {
   PJRT_Compile_Args args;
   args.struct_size = PJRT_Compile_Args_STRUCT_SIZE;
   args.extension_start = nullptr;
@@ -815,14 +813,14 @@ InitializeArgsAndCompileAot(const PJRT_Api* c_api, PjRtClient* client,
   args.program = &program;
 
   RETURN_STATUS_IF_PJRT_ERROR(c_api->PJRT_Compile(&args), c_api);
-  std::unique_ptr<PjRtExecutable> ret =
+  PjRtExecutableRef ret =
       std::make_unique<PjRtCApiExecutable>(c_api, args.executable);
   return ret;
 }
 
 }  // namespace
 
-absl::StatusOr<std::unique_ptr<PjRtExecutable>> PjRtCApiClient::Compile(
+absl::StatusOr<PjRtExecutableRef> PjRtCApiClient::Compile(
     const XlaComputation& computation, CompileOptions options) {
   tsl::profiler::TraceMe traceme("PjRtCApiClient::Compile(XlaComputation)");
   ABSL_ASSIGN_OR_RETURN(const PjRtTopologyDescription* const topology,
@@ -831,7 +829,7 @@ absl::StatusOr<std::unique_ptr<PjRtExecutable>> PjRtCApiClient::Compile(
                                      *topology);
 }
 
-absl::StatusOr<std::unique_ptr<PjRtExecutable>> PjRtCApiClient::Compile(
+absl::StatusOr<PjRtExecutableRef> PjRtCApiClient::Compile(
     MaybeOwningMlirModule module, CompileOptions options) {
   tsl::profiler::TraceMe traceme([&module]() {
     return absl::StrCat("PjRtCApiClient::CompileAndLoad(",
@@ -5204,14 +5202,14 @@ PjRtCApiTopologyDescription::ProcessBounds() const {
       absl::MakeSpan(bounds.data(), args.process_bounds_num_dims));
 }
 
-absl::StatusOr<std::unique_ptr<PjRtExecutable>> PjRtCApiCompiler::Compile(
+absl::StatusOr<PjRtExecutableRef> PjRtCApiCompiler::Compile(
     CompileOptions options, const XlaComputation& computation,
     const PjRtTopologyDescription& topology, PjRtClient* client) {
   return InitializeArgsAndCompileAot(c_api_, client, &computation, options,
                                      topology);
 }
 
-absl::StatusOr<std::unique_ptr<PjRtExecutable>> PjRtCApiCompiler::Compile(
+absl::StatusOr<PjRtExecutableRef> PjRtCApiCompiler::Compile(
     CompileOptions options, MaybeOwningMlirModule module,
     const PjRtTopologyDescription& topology, PjRtClient* client) {
   auto traceme_context_id = pjrt::GetTracemeContextId(c_api_);

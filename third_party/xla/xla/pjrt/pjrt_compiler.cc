@@ -267,14 +267,14 @@ absl::StatusOr<PjRtCompiler*> GetPjRtCompiler(
   return GetPjRtCompiler(platform_name, compiler_variant);
 }
 
-absl::StatusOr<std::unique_ptr<PjRtExecutable>> PjRtCompile(
+absl::StatusOr<PjRtExecutableRef> PjRtCompile(
     CompileOptions options, const XlaComputation& computation,
     const PjRtTopologyDescription& topology, PjRtClient* client) {
   ABSL_ASSIGN_OR_RETURN(PjRtCompiler * compiler, GetPjRtCompiler(topology));
   return compiler->Compile(std::move(options), computation, topology, client);
 }
 
-absl::StatusOr<std::unique_ptr<PjRtExecutable>> PjRtCompile(
+absl::StatusOr<PjRtExecutableRef> PjRtCompile(
     CompileOptions options, MaybeOwningMlirModule module,
     const PjRtTopologyDescription& topology, PjRtClient* client) {
   ABSL_ASSIGN_OR_RETURN(PjRtCompiler * compiler, GetPjRtCompiler(topology));
@@ -282,7 +282,7 @@ absl::StatusOr<std::unique_ptr<PjRtExecutable>> PjRtCompile(
                            client);
 }
 
-absl::StatusOr<std::unique_ptr<PjRtExecutable>> PjRtCompile(
+absl::StatusOr<PjRtExecutableRef> PjRtCompile(
     CompileOptions options, const XlaComputation& computation,
     const PjRtTopologyDescription& topology, PjRtCompilerVariant variant,
     PjRtClient* client) {
@@ -290,7 +290,7 @@ absl::StatusOr<std::unique_ptr<PjRtExecutable>> PjRtCompile(
   return compiler->Compile(std::move(options), computation, topology, client);
 }
 
-absl::StatusOr<std::unique_ptr<PjRtExecutable>> PjRtCompile(
+absl::StatusOr<PjRtExecutableRef> PjRtCompile(
     CompileOptions options, MaybeOwningMlirModule module,
     const PjRtTopologyDescription& topology, PjRtCompilerVariant variant,
     PjRtClient* client) {
@@ -299,7 +299,7 @@ absl::StatusOr<std::unique_ptr<PjRtExecutable>> PjRtCompile(
                            client);
 }
 
-absl::StatusOr<std::unique_ptr<PjRtExecutable>> PjRtDeserializeExecutable(
+absl::StatusOr<PjRtExecutableRef> PjRtDeserializeExecutable(
     const PjRtTopologyDescription& topology,
     riegeli::Any<riegeli::Reader*> reader,
     std::optional<CompileOptions> options,

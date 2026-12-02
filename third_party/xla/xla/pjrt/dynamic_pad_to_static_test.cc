@@ -1892,8 +1892,8 @@ absl::StatusOr<PjRtLoadedExecutableDispatchInfo> RunSingleCpuInferDispatchInfo(
 
 // Parses `mlir_source` and compiles it on XLA:CPU with explicit
 // `CompileOptions::argument_layouts` set for a single `s32[4]{0}` parameter.
-absl::StatusOr<std::unique_ptr<PjRtExecutable>>
-CompileSingleCpuWithArgumentLayouts(absl::string_view mlir_source) {
+absl::StatusOr<PjRtExecutableRef> CompileSingleCpuWithArgumentLayouts(
+    absl::string_view mlir_source) {
   ABSL_ASSIGN_OR_RETURN(std::unique_ptr<PjRtClient> client,
                    GetXlaPjrtCpuClient(CpuClientOptions()));
   auto context = std::make_unique<mlir::MLIRContext>();

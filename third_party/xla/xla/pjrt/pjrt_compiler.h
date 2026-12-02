@@ -604,12 +604,12 @@ class PjRtCompiler {
 
   // Compiles the 'computation' and returns a 'PjRtExecutable'. The returned
   // PjRtExecutable must be loaded by a compatible client before execution.
-  virtual absl::StatusOr<std::unique_ptr<PjRtExecutable>> Compile(
+  virtual absl::StatusOr<PjRtExecutableRef> Compile(
       CompileOptions options, const XlaComputation& computation,
       const PjRtTopologyDescription& topology, PjRtClient* client) = 0;
 
   // Variant of `Compile` that accepts an MLIR module.
-  virtual absl::StatusOr<std::unique_ptr<PjRtExecutable>> Compile(
+  virtual absl::StatusOr<PjRtExecutableRef> Compile(
       CompileOptions options, MaybeOwningMlirModule module,
       const PjRtTopologyDescription& topology, PjRtClient* client) = 0;
 
@@ -630,7 +630,7 @@ class PjRtCompiler {
   // Deserializes a serialized executable as produced by
   // PjRtExecutable::SerializeExecutable(). `serialized` must have been
   // produced by a compiler of the same platform and version as this one.
-  virtual absl::StatusOr<std::unique_ptr<PjRtExecutable>> DeserializeExecutable(
+  virtual absl::StatusOr<PjRtExecutableRef> DeserializeExecutable(
       const PjRtTopologyDescription& topology,
       riegeli::Any<riegeli::Reader*> reader,
       std::optional<CompileOptions>&& options,
@@ -669,23 +669,23 @@ absl::StatusOr<PjRtCompiler*> GetPjRtCompiler(
 // Returns error::NotFound if a compiler has not been registered for the
 // platform. Forwards errors returned from the registered compiler in case of a
 // compilation failure.
-absl::StatusOr<std::unique_ptr<PjRtExecutable>> PjRtCompile(
+absl::StatusOr<PjRtExecutableRef> PjRtCompile(
     CompileOptions options, const XlaComputation& computation,
     const PjRtTopologyDescription& topology, PjRtClient* client = nullptr);
 
 // Variant of `PjRtCompile` that accepts an MLIR module.
-absl::StatusOr<std::unique_ptr<PjRtExecutable>> PjRtCompile(
+absl::StatusOr<PjRtExecutableRef> PjRtCompile(
     CompileOptions options, MaybeOwningMlirModule module,
     const PjRtTopologyDescription& topology, PjRtClient* client = nullptr);
 
 // Variant of `PjRtCompile` that accepts a compiler variant.
-absl::StatusOr<std::unique_ptr<PjRtExecutable>> PjRtCompile(
+absl::StatusOr<PjRtExecutableRef> PjRtCompile(
     CompileOptions options, const XlaComputation& computation,
     const PjRtTopologyDescription& topology, PjRtCompilerVariant variant,
     PjRtClient* client = nullptr);
 
 // Variant of `PjRtCompile` that accepts a compiler variant.
-absl::StatusOr<std::unique_ptr<PjRtExecutable>> PjRtCompile(
+absl::StatusOr<PjRtExecutableRef> PjRtCompile(
     CompileOptions options, MaybeOwningMlirModule module,
     const PjRtTopologyDescription& topology, PjRtCompilerVariant variant,
     PjRtClient* client = nullptr);
@@ -693,7 +693,7 @@ absl::StatusOr<std::unique_ptr<PjRtExecutable>> PjRtCompile(
 // Deserializes a serialized executable as produced by
 // PjRtExecutable::SerializeExecutable(). `serialized` must have been
 // produced by a compiler of the same platform and version as this one.
-absl::StatusOr<std::unique_ptr<PjRtExecutable>> PjRtDeserializeExecutable(
+absl::StatusOr<PjRtExecutableRef> PjRtDeserializeExecutable(
     const PjRtTopologyDescription& topology,
     riegeli::Any<riegeli::Reader*> reader,
     std::optional<CompileOptions> options = std::nullopt,
@@ -809,7 +809,7 @@ class PjRtPhaseCompiler : public PjRtCompiler {
   // Implementations of `PjRtPhaseCompiler` are not required to implement
   // this method, but is grouped here because a phased compiler is a
   // prerequisite for having a link phase at all.
-  virtual absl::StatusOr<std::unique_ptr<PjRtExecutable>> LinkRelocatables(
+  virtual absl::StatusOr<PjRtExecutableRef> LinkRelocatables(
       CompileOptions options, const PjRtTopologyDescription& topology,
       std::shared_ptr<const PjRtRelocatable> entrypoint,
       std::vector<std::shared_ptr<const PjRtRelocatable>> dependencies) {

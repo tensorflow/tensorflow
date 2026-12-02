@@ -335,7 +335,7 @@ PjRtCApiPhaseCompiler::DeserializeRelocatable(
                                                args.relocatable);
 }
 
-ABSL_ATTRIBUTE_NO_SANITIZE_CFI absl::StatusOr<std::unique_ptr<PjRtExecutable>>
+ABSL_ATTRIBUTE_NO_SANITIZE_CFI absl::StatusOr<PjRtExecutableRef>
 PjRtCApiPhaseCompiler::LinkRelocatables(
     CompileOptions options, const PjRtTopologyDescription& topology,
     std::shared_ptr<const PjRtRelocatable> entrypoint,
