@@ -1,0 +1,35 @@
+--- a/third_party/amd/lib/TritonAMDGPUToLLVM/AsyncUtility.cpp
++++ b/third_party/amd/lib/TritonAMDGPUToLLVM/AsyncUtility.cpp
+@@ -86,7 +86,7 @@
+ LLVM::AliasScopeDomainAttr getLoadScopeDomain(MLIRContext *ctx) {
+   Builder b(ctx);
+   return b.getAttr<LLVM::AliasScopeDomainAttr>(
+-      b.getStringAttr("amdg.AsyncOps"),
++      b.getStringAttr("amdg.AsyncOps"), /*disjointScopes=*/false,
+       b.getStringAttr(
+           "Domain to hold alias scopes to specify aliasing information between "
+           "AsyncCopyGlobalToLocal, BufferLoadToLocal and LocalLoad ops"));
+
+--- a/third_party/nvidia/lib/TritonNVIDIAGPUToLLVM/TMAToLLVM.cpp
++++ b/third_party/nvidia/lib/TritonNVIDIAGPUToLLVM/TMAToLLVM.cpp
+@@ -58,7 +58,8 @@
+     newVal = b.ptrtoint(IntegerType::get(ctx, 64), newVal);
+   NVVM::TensormapReplaceOp::create(
+       rewriter, loc, NVVM::TensormapFieldAttr::get(ctx, field), descPtr, newVal,
+-      ord ? rewriter.getI32IntegerAttr(*ord) : IntegerAttr(), Attribute());
++      ord ? rewriter.getI32IntegerAttr(*ord) : IntegerAttr(), Attribute(),
++      NVVM::TensormapAllocClassAttr());
+ }
+ 
+ template <typename Attr>
+@@ -71,7 +72,8 @@
+     return;
+   NVVM::TensormapReplaceOp::create(rewriter, loc,
+                                    NVVM::TensormapFieldAttr::get(ctx, field),
+-                                   descPtr, Value(), IntegerAttr(), newVal);
++                                   descPtr, Value(), IntegerAttr(), newVal,
++                                   NVVM::TensormapAllocClassAttr());
+ }
+ 
+ struct TensormapFenceproxyAcquireOpConversion
+
