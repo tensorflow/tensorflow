@@ -157,11 +157,6 @@ absl::StatusOr<bool> ApplyXlaTransforms::RunImpl(
   return changed;
 }
 
-absl::Status UpdateHloModuleFromProto(HloModule* module,
-                                      const HloModuleProto& transformed_proto) {
-  return module->UpdateFromProto(transformed_proto);
-}
-
 absl::StatusOr<xla::HloModuleMetadataProto> GetHloPassPipelineTrace(
     const xla::HloModuleProto& proto) {
   xla::DebugOptions debug_options = xla::GetDebugOptionsFromFlags();
