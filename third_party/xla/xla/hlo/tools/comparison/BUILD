@@ -742,6 +742,7 @@ cc_library(
         ":tensor_summary_util",
         "//xla/hlo/ir:hlo",
         "//xla/runtime:device_id",
+        "//xla/runtime:logical_device_id",
         "//xla/service:device_assignment",
         "//xla/tsl/platform:env",
         "@com_google_absl//absl/log",

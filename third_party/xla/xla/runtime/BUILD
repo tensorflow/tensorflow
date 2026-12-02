@@ -29,6 +29,8 @@ package_group(
     ],
 )
 
+exports_files(["logical_device_id.h"])
+
 cc_library(
     name = "buffer_use",
     srcs = ["buffer_use.cc"],
@@ -215,6 +217,12 @@ cc_library(
         "@com_google_absl//absl/strings:string_view",
         "@com_google_absl//absl/types:span",
     ],
+)
+
+cc_library(
+    name = "logical_device_id",
+    hdrs = ["logical_device_id.h"],
+    visibility = ["//visibility:public"],
 )
 
 cc_library(

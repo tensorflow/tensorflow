@@ -77,6 +77,7 @@ limitations under the License.
 #include "xla/pjrt/proto/compile_options.pb.h"
 #include "xla/runtime/device_id.h"
 #include "xla/runtime/hang_watchdog.h"
+#include "xla/runtime/logical_device_id.h"
 #include "xla/service/buffer_assignment.h"
 #include "xla/service/buffer_value.h"
 #include "xla/service/device_assignment.h"
@@ -126,6 +127,7 @@ namespace {
 using ::testing::ElementsAre;
 using ::testing::ElementsAreArray;
 using ::testing::Field;
+using ::testing::FieldsAre;
 using ::testing::Optional;
 using ::testing::Pair;
 using ::testing::Pointee;
@@ -2032,11 +2034,13 @@ class RecordCollectiveParamsThunk : public Thunk {
   RecordCollectiveParamsThunk(
       ThunkInfo thunk_info, std::optional<LocalDeviceId>* local_device_id,
       std::optional<GlobalDeviceId>* global_device_id,
-      std::optional<bool>* cache_nccl_window_in_communicator = nullptr)
+      std::optional<bool>* cache_nccl_window_in_communicator = nullptr,
+      std::optional<DevicePlacement::Coordinates>* coordinates = nullptr)
       : Thunk(Kind::kKernel, std::move(thunk_info)),
         local_device_id_(local_device_id),
         global_device_id_(global_device_id),
-        cache_nccl_window_in_communicator_(cache_nccl_window_in_communicator) {}
+        cache_nccl_window_in_communicator_(cache_nccl_window_in_communicator),
+        coordinates_(coordinates) {}
 
   absl::Status ExecuteOnStream(const ExecuteParams& params) override {
     if (local_device_id_ != nullptr) {
@@ -2044,6 +2048,13 @@ class RecordCollectiveParamsThunk : public Thunk {
     }
     if (global_device_id_ != nullptr) {
       *global_device_id_ = params.collective_params->global_device_id;
+    }
+    if (coordinates_ != nullptr) {
+      const auto& placement = params.collective_params->device_placement;
+      if (!placement.has_value()) {
+        return absl::FailedPreconditionError("Missing device placement");
+      }
+      ABSL_ASSIGN_OR_RETURN(*coordinates_, placement->GetCoordinates());
     }
     if (cache_nccl_window_in_communicator_ != nullptr) {
       *cache_nccl_window_in_communicator_ =
@@ -2060,6 +2071,7 @@ class RecordCollectiveParamsThunk : public Thunk {
   std::optional<LocalDeviceId>* local_device_id_;
   std::optional<GlobalDeviceId>* global_device_id_;
   std::optional<bool>* cache_nccl_window_in_communicator_;
+  std::optional<DevicePlacement::Coordinates>* coordinates_;
 };
 
 // Sets up `executor` and `stream` mocks so that a `GpuExecutable` with
@@ -2096,11 +2108,12 @@ TEST_F(GpuExecutableTest, CollectiveParamsUsesRunOptionsDeviceOrdinal) {
 
   std::optional<LocalDeviceId> recorded_local_device_id;
   std::optional<GlobalDeviceId> recorded_global_device_id;
+  std::optional<DevicePlacement::Coordinates> recorded_coordinates;
 
   ThunkSequence thunks;
   thunks.push_back(std::make_unique<RecordCollectiveParamsThunk>(
-      ThunkInfoWithId(1), &recorded_local_device_id,
-      &recorded_global_device_id));
+      ThunkInfoWithId(1), &recorded_local_device_id, &recorded_global_device_id,
+      /*cache_nccl_window_in_communicator=*/nullptr, &recorded_coordinates));
 
   GpuExecutable::Params params;
   params.module_name = "collective_params_device_ordinal_test";
@@ -2116,8 +2129,9 @@ TEST_F(GpuExecutableTest, CollectiveParamsUsesRunOptionsDeviceOrdinal) {
   SetUpMockStream(platform, device_description().gpu_compute_capability(),
                   executor, stream);
 
-  DeviceAssignment device_assn(/*replica_count=*/1, /*computation_count=*/1);
-  device_assn(0, 0) = 42;
+  DeviceAssignment device_assn(/*replica_count=*/2, /*computation_count=*/3);
+  device_assn.FillIota(0);
+  device_assn(1, 2) = 42;
   LoopbackCollectives loopback_collectives;
   GpuExecutableRunOptions gpu_opts;
   gpu_opts.set_collectives(&loopback_collectives);
@@ -2133,16 +2147,26 @@ TEST_F(GpuExecutableTest, CollectiveParamsUsesRunOptionsDeviceOrdinal) {
     ExecutableRunOptions exec_run_options;
     exec_run_options.set_stream(&stream);
     exec_run_options.set_allocator(&allocator);
-    exec_run_options.set_device_assignment(&device_assn);
     exec_run_options.set_gpu_executable_run_options(&gpu_opts);
     exec_run_options.set_run_id(RunId(1));
     exec_run_options.set_device_ordinal(3);
     exec_run_options.set_physical_device_ordinal(0);
+    exec_run_options.set_device_assignment(&device_assn, LogicalDeviceId{1, 2});
+    // The supplied hint still names the old coordinates for global device 42.
+    std::swap(device_assn(1, 2), device_assn(0, 1));
     ServiceExecutableRunOptions run_opts(exec_run_options);
     ASSERT_OK(
         exec->ExecuteAsyncOnStream(&run_opts, std::vector<ExecutionInput>{}));
     EXPECT_THAT(recorded_local_device_id, Optional(LocalDeviceId(3)));
     EXPECT_THAT(recorded_global_device_id, Optional(GlobalDeviceId(42)));
+    EXPECT_THAT(recorded_coordinates, Optional(FieldsAre(0, 1, 2, 3)));
+
+    // Both entries now contain device 42. A scan would reject the duplicate.
+    device_assn(1, 2) = 42;
+    run_opts.mutable_run_options()->set_run_id(RunId(2));
+    ASSERT_OK(
+        exec->ExecuteAsyncOnStream(&run_opts, std::vector<ExecutionInput>{}));
+    EXPECT_THAT(recorded_coordinates, Optional(FieldsAre(1, 2, 2, 3)));
   }
 
   // When `run_options.device_ordinal()` is unset (-1), `CollectiveParams`
@@ -2150,18 +2174,20 @@ TEST_F(GpuExecutableTest, CollectiveParamsUsesRunOptionsDeviceOrdinal) {
   {
     recorded_local_device_id.reset();
     recorded_global_device_id.reset();
-    device_assn(0, 0) = 7;
+    recorded_coordinates.reset();
+    device_assn(0, 1) = 7;
     ExecutableRunOptions exec_run_options;
     exec_run_options.set_stream(&stream);
     exec_run_options.set_allocator(&allocator);
     exec_run_options.set_device_assignment(&device_assn);
     exec_run_options.set_gpu_executable_run_options(&gpu_opts);
-    exec_run_options.set_run_id(RunId(2));
+    exec_run_options.set_run_id(RunId(3));
     ServiceExecutableRunOptions run_opts(exec_run_options);
     ASSERT_OK(
         exec->ExecuteAsyncOnStream(&run_opts, std::vector<ExecutionInput>{}));
     EXPECT_THAT(recorded_local_device_id, Optional(LocalDeviceId(0)));
     EXPECT_THAT(recorded_global_device_id, Optional(GlobalDeviceId(7)));
+    EXPECT_THAT(recorded_coordinates, Optional(FieldsAre(0, 1, 2, 3)));
   }
 }
 

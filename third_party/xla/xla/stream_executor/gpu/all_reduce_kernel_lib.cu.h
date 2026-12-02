@@ -46,16 +46,14 @@ union alignas(4) Vec<uint8_t> {
 };
 
 template <typename T, xla::ReductionKind ReductionKindT>
-__device__ __forceinline__
-    typename std::enable_if<ReductionKindT == xla::ReductionKind::SUM, T>::type
-    ApplyBinaryOp(T a, T b) {
+  requires(ReductionKindT == xla::ReductionKind::SUM)
+__device__ __forceinline__ T ApplyBinaryOp(T a, T b) {
   return a + b;
 }
 
 template <typename T, xla::ReductionKind ReductionKindT>
-__device__ __forceinline__
-    typename std::enable_if<ReductionKindT == xla::ReductionKind::MAX, T>::type
-    ApplyBinaryOp(T a, T b) {
+  requires(ReductionKindT == xla::ReductionKind::MAX)
+__device__ __forceinline__ T ApplyBinaryOp(T a, T b) {
   return max(a, b);
 }
 

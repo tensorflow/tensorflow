@@ -231,6 +231,7 @@ cc_library(
         "//xla/pjrt/proto:topology_description_proto_cc",
         "//xla/runtime:chip_id",
         "//xla/runtime:device_id",
+        "//xla/runtime:logical_device_id",
         "//xla/service:buffer_assignment",
         "//xla/service:compiled_module",
         "//xla/service:compiler",
