@@ -1,0 +1,79 @@
+// RUN: fusion_to_triton %s | FileCheck %s
+// RUN: fusion_to_triton %s | FileCheck %s --check-prefix=NEGATIVE
+// RUN: triton_test_correctness %s
+
+// NEGATIVE-NOT: arith.maxui
+// NEGATIVE-NOT: arith.maxsi
+// NEGATIVE-NOT: arith.minsi
+// NEGATIVE-NOT: arith.extsi
+
+fusion {
+  p_200 = f32[200,16]{1,0} parameter(0)
+  p_32 = f32[32,16]{1,0} parameter(1)
+  off_u8_192 = u8[] parameter(2)
+  off_u32_hi = u32[] parameter(3)
+  off_u64_max = u64[] parameter(4)
+
+  c0_u8 = u8[] constant(0)
+  c0_u32 = u32[] constant(0)
+  c0_u64 = u64[] constant(0)
+
+  // u8=192 with upper=192 (fits in u8 but overflows signed i8): requires
+  // zero-extension to i64 before signed arith.index_cast.
+  ds_u8_192 = f32[8,16]{1,0} dynamic-slice(p_200, off_u8_192, c0_u8),
+    dynamic_slice_sizes={8,16}
+  // u32=3000000000 (> INT32_MAX) with upper=24: clamps to 24 in i32 without
+  // extui.
+  ds_u32_hi = f32[8,16]{1,0} dynamic-slice(p_32, off_u32_hi, c0_u32),
+    dynamic_slice_sizes={8,16}
+  // u64=9223372036854775807 (INT64_MAX; HloEvaluator::GetS64Indices wraps >= 2^63)
+  // with upper=24: clamps to 24 via minui.
+  ds_u64_max = f32[8,16]{1,0} dynamic-slice(p_32, off_u64_max, c0_u64),
+    dynamic_slice_sizes={8,16}
+
+  ROOT result = f32[24,16]{1,0} concatenate(
+    ds_u8_192, ds_u32_hi, ds_u64_max), dimensions={0}
+}
+// CHECK-LABEL: xtile.entry_func @triton_fn(
+// CHECK-SAME:    %[[ARG0:.*]]: memref<200x16xf32>,
+// CHECK-SAME:    %[[ARG1:.*]]: memref<32x16xf32>,
+// CHECK-SAME:    %[[ARG2:.*]]: memref<i8>,
+// CHECK-SAME:    %[[ARG3:.*]]: memref<i32>,
+// CHECK-SAME:    %[[ARG4:.*]]: memref<i64>,
+// CHECK-DAG:     %[[C24_I64:.*]] = arith.constant 24 : i64
+// CHECK-DAG:     %[[C24_I32:.*]] = arith.constant 24 : i32
+// CHECK-DAG:     %[[C192_I64:.*]] = arith.constant 192 : i64
+// CHECK:         %[[EXT_U8:.*]] = xtile.extract %[[ARG2]][] [] [] : memref<i8> -> tensor<i8>
+// CHECK:         %[[VAL_U8:.*]] = tensor.extract %[[EXT_U8]][] : tensor<i8>
+// CHECK:         %[[ZEXT_U8:.*]] = arith.extui %[[VAL_U8]] : i8 to i64
+// CHECK:         %[[MIN_U8:.*]] = arith.minui %[[ZEXT_U8]], %[[C192_I64]] : i64
+// CHECK:         %[[IDX_U8:.*]] = arith.index_cast %[[MIN_U8]] {xla.range = [0 : index, 192 : index]} : i64 to index
+// CHECK:         %[[EXT_U32:.*]] = xtile.extract %[[ARG3]][] [] [] : memref<i32> -> tensor<i32>
+// CHECK:         %[[VAL_U32:.*]] = tensor.extract %[[EXT_U32]][] : tensor<i32>
+// CHECK:         %[[MIN_U32:.*]] = arith.minui %[[VAL_U32]], %[[C24_I32]] : i32
+// CHECK:         %[[IDX_U32:.*]] = arith.index_cast %[[MIN_U32]] {xla.range = [0 : index, 24 : index]} : i32 to index
+// CHECK:         %[[EXT_U64:.*]] = xtile.extract %[[ARG4]][] [] [] : memref<i64> -> tensor<i64>
+// CHECK:         %[[VAL_U64:.*]] = tensor.extract %[[EXT_U64]][] : tensor<i64>
+// CHECK:         %[[MIN_U64:.*]] = arith.minui %[[VAL_U64]], %[[C24_I64]] : i64
+// CHECK:         %[[IDX_U64:.*]] = arith.index_cast %[[MIN_U64]] {xla.range = [0 : index, 24 : index]} : i64 to index
+// CHECK:         xtile.return
+
+ENTRY main {
+  p_200 = f32[200,16]{1,0} parameter(0)
+  p_32 = f32[32,16]{1,0} parameter(1)
+  off_u8_192 = u8[] constant(192)
+  off_u32_hi = u32[] constant(3000000000)
+  off_u64_max = u64[] constant(9223372036854775807)
+  ROOT fusion = f32[24,16]{1,0} fusion(
+    p_200, p_32, off_u8_192, off_u32_hi, off_u64_max),
+    kind=kCustom, calls=fusion,
+    backend_config={
+      "fusion_backend_config":{
+        "kind":"__triton",
+        "block_level_fusion_config":{
+          "output_tiles":[{"sizes":["8","16"]}],
+          "num_warps":"1",
+          "num_ctas":"1",
+          "num_stages":"1",
+          "is_tma_allowed":false}}}
+}
