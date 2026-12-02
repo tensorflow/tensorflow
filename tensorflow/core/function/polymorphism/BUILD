@@ -14,7 +14,7 @@
 # ==============================================================================
 
 load("@rules_python//python:proto.bzl", "py_proto_library")
-load("//tensorflow:pytype.default.bzl", "pytype_strict_library")
+load("@xla//third_party/rules_python/python:py_library.bzl", "py_library")
 load("//tensorflow:tensorflow.bzl", "py_test")
 load(
     "//tensorflow/core/platform:build_config.bzl",
@@ -26,11 +26,12 @@ package(
     licenses = ["notice"],
 )
 
-pytype_strict_library(
+py_library(
     name = "type_dispatch",
     srcs = [
         "type_dispatch.py",
     ],
+    type_checking = True,
     visibility = ["//visibility:private"],
     deps = [
         ":function_type",
@@ -50,9 +51,10 @@ py_test(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "function_cache",
     srcs = ["function_cache.py"],
+    type_checking = True,
     visibility = [
         "//tensorflow/python/eager:__subpackages__",
     ],
@@ -81,11 +83,12 @@ py_test(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "function_type",
     srcs = [
         "function_type.py",
     ],
+    type_checking = True,
     visibility = ["//tensorflow:internal"],
     deps = [
         "//tensorflow/core/function/polymorphism:function_type_proto_py",

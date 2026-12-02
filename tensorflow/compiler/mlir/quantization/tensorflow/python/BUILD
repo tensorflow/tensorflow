@@ -14,8 +14,8 @@
 # ==============================================================================
 
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
+load("@xla//third_party/rules_python/python:py_library.bzl", "py_library")
 load("@xla//xla/tsl/platform:build_config_root.bzl", "if_pywrap")
-load("//tensorflow:pytype.default.bzl", "pytype_strict_library")
 load(
     "//tensorflow:tensorflow.default.bzl",
     "get_compatible_with_portable",
@@ -115,9 +115,10 @@ cc_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "py_function_lib_py",
     srcs = ["py_function_lib.py"],
+    type_checking = True,
     visibility = ["//visibility:public"],
     deps = [
         ":pywrap_function_lib",
@@ -283,11 +284,12 @@ tf_py_strict_test(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "save_model",
     srcs = [
         "save_model.py",
     ],
+    type_checking = True,
     deps = [
         "//tensorflow/core:protos_all_py",
         "//tensorflow/python/client:session",
@@ -303,11 +305,12 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "quantize_model",
     srcs = [
         "quantize_model.py",
     ],
+    type_checking = True,
     visibility = ["//visibility:public"],
     deps = [
         ":py_function_lib_py",
@@ -378,11 +381,12 @@ tf_py_strict_test(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "quantize_model_test_base",
     testonly = 1,
     srcs = ["integration_test/quantize_model_test_base.py"],
     tags = ["no_pip"],
+    type_checking = True,
     deps = [
         ":representative_dataset",
         "//tensorflow:tensorflow_py",
@@ -439,11 +443,12 @@ tf_py_strict_test(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "representative_dataset",
     srcs = [
         "representative_dataset.py",
     ],
+    type_checking = True,
     visibility = ["//visibility:public"],
     deps = [
         "//tensorflow/compiler/mlir/quantization/tensorflow:quantization_options_proto_py",

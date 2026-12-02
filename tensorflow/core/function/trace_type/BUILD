@@ -14,7 +14,7 @@
 # ==============================================================================
 
 load("@rules_python//python:proto.bzl", "py_proto_library")
-load("//tensorflow:pytype.default.bzl", "pytype_strict_library")
+load("@xla//third_party/rules_python/python:py_library.bzl", "py_library")
 load("//tensorflow:tensorflow.bzl", "py_test")
 load(
     "//tensorflow/core/platform:build_config.bzl",
@@ -26,12 +26,13 @@ package(
     licenses = ["notice"],
 )
 
-pytype_strict_library(
+py_library(
     name = "trace_type",
     srcs = [
         "__init__.py",
         "trace_type_builder.py",
     ],
+    type_checking = True,
     visibility = ["//tensorflow:internal"],
     deps = [
         ":custom_nest_trace_type",
@@ -43,11 +44,12 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "util",
     srcs = [
         "util.py",
     ],
+    type_checking = True,
     visibility = ["//tensorflow:internal"],
     deps = [
         "//third_party/py/numpy",
@@ -85,11 +87,12 @@ py_test(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "default_types",
     srcs = [
         "default_types.py",
     ],
+    type_checking = True,
     visibility = ["//tensorflow:internal"],
     deps = [
         ":serialization",
@@ -115,11 +118,12 @@ py_test(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "custom_nest_trace_type",
     srcs = [
         "custom_nest_trace_type.py",
     ],
+    type_checking = True,
     visibility = ["//tensorflow:internal"],
     deps = [
         ":util",
@@ -142,11 +146,12 @@ py_test(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "serialization",
     srcs = [
         "serialization.py",
     ],
+    type_checking = True,
     visibility = ["//tensorflow:internal"],
     deps = ["//tensorflow/core/function/trace_type:serialization_proto_py"],
 )
