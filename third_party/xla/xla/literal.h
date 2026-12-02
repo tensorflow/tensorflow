@@ -87,7 +87,6 @@ class LiteralBase {
   bool operator==(const LiteralBase& other) const {
     return Equal(other, false);
   }
-  bool operator!=(const LiteralBase& other) const { return !(*this == other); }
 
   // Compares two literals with optional layout sensitivity. If you use
   // literals in a hash map, together with AbslHashValue or Hash defined below,

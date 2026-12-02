@@ -132,11 +132,6 @@ struct AttributesDictionary {
 
   friend bool operator==(const AttributesDictionary& lhs,
                          const AttributesDictionary& rhs);
-
-  friend bool operator!=(const AttributesDictionary& lhs,
-                         const AttributesDictionary& rhs) {
-    return !(lhs == rhs);
-  }
 };
 
 using AttributeBase =

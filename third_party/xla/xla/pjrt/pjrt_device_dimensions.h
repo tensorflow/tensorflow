@@ -58,14 +58,7 @@ class PjRtDeviceDimensions {
   size_t size() const { return dimensions_.size(); }
 
   friend bool operator==(const PjRtDeviceDimensions& a,
-                         const PjRtDeviceDimensions& b) {
-    return a.dimensions_ == b.dimensions_;
-  }
-
-  friend bool operator!=(const PjRtDeviceDimensions& a,
-                         const PjRtDeviceDimensions& b) {
-    return !(a == b);
-  }
+                         const PjRtDeviceDimensions& b) = default;
 
   friend bool operator<(const PjRtDeviceDimensions& a,
                         const PjRtDeviceDimensions& b) {

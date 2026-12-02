@@ -18,6 +18,7 @@ limitations under the License.
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <compare>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -421,20 +422,9 @@ class ZipIterator {
   friend bool operator==(const ZipIterator& a, const ZipIterator& b) {
     return a.key_ptr_ == b.key_ptr_;
   }
-  friend bool operator!=(const ZipIterator& a, const ZipIterator& b) {
-    return a.key_ptr_ != b.key_ptr_;
-  }
-  friend bool operator<(const ZipIterator& a, const ZipIterator& b) {
-    return a.key_ptr_ < b.key_ptr_;
-  }
-  friend bool operator>(const ZipIterator& a, const ZipIterator& b) {
-    return a.key_ptr_ > b.key_ptr_;
-  }
-  friend bool operator<=(const ZipIterator& a, const ZipIterator& b) {
-    return a.key_ptr_ <= b.key_ptr_;
-  }
-  friend bool operator>=(const ZipIterator& a, const ZipIterator& b) {
-    return a.key_ptr_ >= b.key_ptr_;
+  friend std::strong_ordering operator<=>(const ZipIterator& a,
+                                          const ZipIterator& b) {
+    return a.key_ptr_ <=> b.key_ptr_;
   }
 
   Key* key_ptr() const { return key_ptr_; }

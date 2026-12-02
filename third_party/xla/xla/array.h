@@ -475,8 +475,6 @@ class Array {
     return true;
   }
 
-  bool operator!=(const Array<T>& other) const { return !(*this == other); }
-
   // Performs the equivalent of a slice operation on this array.
   // When `out_of_bounds_value` is specified, the out of bounds accesses are ok
   // and the slice is initialized to the given value.
