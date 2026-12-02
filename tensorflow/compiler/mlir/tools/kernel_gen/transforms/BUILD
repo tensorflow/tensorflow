@@ -191,7 +191,6 @@ cc_library(
     ]) + if_rocm_is_configured([
         "@xla//xla/backends/gpu/target_lowering:amdgpu_backend",
         "@xla//xla/stream_executor/gpu:asm_compiler",
-        "//tensorflow/core/platform:rocm_rocdl_path",
     ]),
 )
 

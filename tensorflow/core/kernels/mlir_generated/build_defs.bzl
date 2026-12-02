@@ -19,7 +19,9 @@ load("@bazel_tools//tools/cpp:toolchain_utils.bzl", "find_cpp_toolchain", "use_c
 load("@local_config_cuda//cuda:build_defs.bzl", "cuda_gpu_architectures")
 load(
     "@local_config_rocm//rocm:build_defs.bzl",
+    "is_rocm_configured",
     "rocm_gpu_architectures",
+    "rocm_info",
 )
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
 load("@rules_cc//cc/common:cc_common.bzl", "cc_common")
@@ -36,6 +38,8 @@ def _lookup_file(filegroup, path):
         if file.path.endswith(path) or file.path.endswith(path + ".exe"):
             return file
     return None
+
+_ROCM_BUNDLER = "llvm/bin/clang-offload-bundler"
 
 GpuBinaryInfo = provider(
     "GPU binaries in either cubin format or hsaco format",
@@ -170,9 +174,20 @@ def _gen_kernel_bin_impl(ctx):
         cmd_args.append("--unroll_factors=%s" % ctx.attr.unroll_factors)
     gpu_bin = ctx.outputs.kernel
 
+    # hlo_to_kernel bundles multi-arch HSACO with $ROCM_PATH/llvm/bin/
+    # clang-offload-bundler. The toolkit ships it in lib/llvm/bin, so point
+    # ROCM_PATH at the directory containing llvm/ rather than the toolkit root.
+    inputs = [ctx.file.mlir_op]
+    env = {}
+    if ctx.attr._rocm_toolchain:
+        bundler = _lookup_file(ctx.attr._rocm_toolchain, _ROCM_BUNDLER)
+        if bundler:
+            inputs = depset(inputs, transitive = [ctx.attr._rocm_toolchain.files])
+            env["ROCM_PATH"] = bundler.path[:-len("/" + _ROCM_BUNDLER)]
+
     # cc_binary seems not to bring its dependencies with it, so do that explicitly here.
     ctx.actions.run(
-        inputs = [ctx.file.mlir_op],
+        inputs = inputs,
         outputs = [gpu_bin],
         executable = ctx.executable._tool,
         arguments = cmd_args + [
@@ -185,6 +200,7 @@ def _gen_kernel_bin_impl(ctx):
             "--jit_i64_indexed_for_large_tensors=%s" % ("true" if ctx.attr.jit_i64_indexed_for_large_tensors else "false"),
             "--jit=%s" % ("true" if ctx.attr.jit else "false"),
         ],
+        env = env,
         use_default_shell_env = True,
         mnemonic = "compile",
         progress_message = "Generating kernel '%{label}'",
@@ -223,6 +239,10 @@ _gen_kernel_bin_rule = rule(
             cfg = "exec",
         ),
         "_cc_toolchain": attr.label(default = "@bazel_tools//tools/cpp:current_cc_toolchain"),
+        "_rocm_toolchain": attr.label(
+            default = Label("@local_config_rocm//rocm:toolchain_data") if is_rocm_configured() else None,
+            cfg = "exec",
+        ),
     },
     fragments = ["cpp"],
     outputs = {"kernel": "%{name}_kernel.o"},
@@ -432,7 +452,9 @@ def _gen_kernel_library(
                         output_type = output_type,
                     ),
                     "//tensorflow/compiler/mlir/tools/kernel_gen:hlo_to_kernel",
-                ],
+                ] + (["@local_config_rocm//rocm:toolchain_data"] if is_rocm_configured() else []),
+                # Same ROCM_PATH as in _gen_kernel_bin_impl, relative to the runfiles.
+                env = {"ROCM_PATH": rocm_info().rocm_runfiles_path + "/lib"} if is_rocm_configured() else {},
             )
 
     kernel_deps = [

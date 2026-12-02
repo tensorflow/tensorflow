@@ -14,6 +14,7 @@ limitations under the License.
 ==============================================================================*/
 
 #include <algorithm>
+#include <cstdlib>
 #include <iterator>
 #include <memory>
 #include <optional>
@@ -49,7 +50,6 @@ limitations under the License.
 #elif TENSORFLOW_USE_ROCM
 #include "xla/backends/gpu/target_lowering/amdgpu_backend.h"
 #include "xla/stream_executor/gpu/asm_compiler.h"
-#include "tensorflow/core/platform/rocm_rocdl_path.h"
 #endif
 
 namespace mlir {
@@ -132,7 +132,11 @@ class GpuKernelToBlobPass
     // TODO(b/169870789): Revisit the use of fatbins.
     // Bundle HSACO images into a single fatbin.
     if (images.size() == 1) return images.front().bytes;
-    return tensorflow::se::BundleGpuAsm(images, tensorflow::RocmRoot());
+    // clang-offload-bundler is looked up under $ROCM_PATH. The kernel_gen
+    // build rules set it to the ROCm toolkit they pass in as an input.
+    const char* rocm_path = std::getenv("ROCM_PATH");
+    return tensorflow::se::BundleGpuAsm(images,
+                                        rocm_path ? rocm_path : "/opt/rocm");
 
 #elif GOOGLE_CUDA
     xla::DebugOptions options = xla::GetDebugOptionsFromFlags();

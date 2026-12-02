@@ -35,7 +35,6 @@ load(
 load(
     "//tensorflow:tensorflow.bzl",
     "if_google",
-    "if_not_android",
     "if_not_fuchsia",
     "if_windows",
     "py_test",
@@ -48,7 +47,6 @@ load(
     "//tensorflow:tensorflow.default.bzl",
     "filegroup",
     "get_compatible_with_portable",
-    "tf_cuda_cc_test",
 )
 load(
     "//tensorflow/core/platform:build_config.bzl",
@@ -63,7 +61,6 @@ load(
 load(
     "//tensorflow/core/platform:build_config_root.bzl",
     "if_static",
-    "tf_gpu_tests_tags",
 )
 load(
     "//tensorflow/core/platform:rules_cc.bzl",
@@ -122,8 +119,6 @@ exports_files(
     ],
     visibility = ["//tensorflow:__subpackages__"],
 )
-
-exports_files(["rocm_rocdl_path.h"])
 
 cc_library(
     name = "abi",
@@ -681,14 +676,6 @@ cc_library(
 )
 
 cc_library(
-    name = "rocm_rocdl_path",
-    textual_hdrs = ["rocm_rocdl_path.h"],
-    deps = [
-        "@xla//xla/tsl/platform:rocm_rocdl_path",
-    ],
-)
-
-cc_library(
     name = "rocm",
     hdrs = if_rocm_is_configured(["rocm.h"]),
     deps = if_rocm_is_configured([
@@ -1052,7 +1039,7 @@ cc_binary(
         ":tstring",
         ":types",
         "@tsl//tsl/platform:build_test",
-    ] + if_not_android([":rocm_rocdl_path"]),
+    ],
 )
 
 cc_library(
@@ -1313,21 +1300,6 @@ tf_cc_test(
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:string_view",
     ],
-)
-
-tf_cuda_cc_test(
-    name = "rocm_rocdl_path_test",
-    size = "small",
-    srcs = ["rocm_rocdl_path_test.cc"],
-    tags = tf_gpu_tests_tags(),
-    deps = [
-        ":rocm_rocdl_path",
-        "//tensorflow/core:lib",
-        "//tensorflow/core:test",
-        "//tensorflow/core:test_main",
-    ] + if_rocm_is_configured([
-        "@local_config_rocm//rocm:rocm_headers",
-    ]),
 )
 
 # --------------------------------------------------------------------------
