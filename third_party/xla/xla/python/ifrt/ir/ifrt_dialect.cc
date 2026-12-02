@@ -93,10 +93,6 @@ void IfrtDialect::initialize() {
 #define GET_ATTRDEF_LIST
 #include "xla/python/ifrt/ir/ifrt_attrs.cc.inc"
       >();
-  addOperations<
-#define GET_OP_LIST
-#include "xla/python/ifrt/ir/ifrt_ops.cc.inc"
-      >();
   addInterfaces<IfrtAsmDialectInterface>();
 }
 

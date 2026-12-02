@@ -353,10 +353,7 @@ VifrtDialect::VifrtDialect(mlir::MLIRContext* context)
 #define GET_TYPEDEF_LIST
 #include "xla/python/ifrt/ir/export/vifrt_types.cc.inc"
       >();
-  addOperations<
-#define GET_OP_LIST
-#include "xla/python/ifrt/ir/export/vifrt_ops.cc.inc"
-      >();
+  registerVifrtDialectOperations(this);
 }
 
 mlir::Type VifrtDialect::parseType(mlir::DialectAsmParser& parser) const {

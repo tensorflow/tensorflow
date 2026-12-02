@@ -34,6 +34,8 @@ def Ifrt_Dialect : Dialect {
   let hasOperationAttrVerify = 1;
   let hasRegionArgAttrVerify = 1;
   let hasRegionResultAttrVerify = 1;
+  let useDefaultOperationRegistration = 1;
+  let hasInitializer = 1;
 }
 
 //===---------------------------------------------------------------------------
