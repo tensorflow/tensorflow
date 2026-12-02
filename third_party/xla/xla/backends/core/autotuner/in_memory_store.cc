@@ -15,6 +15,7 @@ limitations under the License.
 
 #include "xla/backends/core/autotuner/in_memory_store.h"
 
+#include <compare>
 #include <string>
 #include <vector>
 
@@ -41,23 +42,7 @@ struct TargetKey {
   std::string explicit_version;
   std::string hlo_fingerprint;
 
-  bool operator==(const TargetKey& other) const {
-    return device == other.device &&
-           explicit_version == other.explicit_version &&
-           hlo_fingerprint == other.hlo_fingerprint;
-  }
-
-  bool operator!=(const TargetKey& other) const { return !(*this == other); }
-
-  bool operator<(const TargetKey& other) const {
-    if (device != other.device) {
-      return device < other.device;
-    }
-    if (explicit_version != other.explicit_version) {
-      return explicit_version < other.explicit_version;
-    }
-    return hlo_fingerprint < other.hlo_fingerprint;
-  }
+  std::strong_ordering operator<=>(const TargetKey& other) const = default;
 
   template <typename H>
   friend H AbslHashValue(H h, const TargetKey& k) {

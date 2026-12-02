@@ -235,8 +235,6 @@ inline bool operator==(const Reshape& a, const Reshape& b) {
   return a.EqualsWithoutContinuation(b) && continuation_equal;
 }
 
-inline bool operator!=(const Reshape& a, const Reshape& b) { return !(a == b); }
-
 inline bool operator==(const Unshard& a, const Unshard& b) {
   bool continuation_equal;
   if (a.continuation == nullptr && b.continuation == nullptr) {
@@ -249,8 +247,6 @@ inline bool operator==(const Unshard& a, const Unshard& b) {
   return a.EqualsWithoutContinuation(b) && continuation_equal;
 }
 
-inline bool operator!=(const Unshard& a, const Unshard& b) { return !(a == b); }
-
 inline bool operator==(const Broadcast& a, const Broadcast& b) {
   bool continuation_equal;
   if (a.continuation == nullptr && b.continuation == nullptr) {
@@ -261,10 +257,6 @@ inline bool operator==(const Broadcast& a, const Broadcast& b) {
     continuation_equal = false;
   }
   return a.EqualsWithoutContinuation(b) && continuation_equal;
-}
-
-inline bool operator!=(const Broadcast& a, const Broadcast& b) {
-  return !(a == b);
 }
 
 inline bool operator==(const TensorTransformation& a,
@@ -285,11 +277,6 @@ inline bool operator==(const TensorTransformation& a,
     return std::get<Unshard>(a) == std::get<Unshard>(b);
   }
   return false;
-}
-
-inline bool operator!=(const TensorTransformation& a,
-                       const TensorTransformation& b) {
-  return !(a == b);
 }
 
 // Forward declarations due to recursion.

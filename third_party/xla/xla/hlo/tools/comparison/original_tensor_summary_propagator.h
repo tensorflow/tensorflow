@@ -104,10 +104,7 @@ class OriginalTensorSummaryPropagator {
     int64_t arg_number;
     ShapeIndex shape_index;
 
-    bool operator==(const CallArgKey& other) const {
-      return arg_number == other.arg_number && shape_index == other.shape_index;
-    }
-    bool operator!=(const CallArgKey& other) const { return !(*this == other); }
+    bool operator==(const CallArgKey& other) const = default;
     template <typename H>
     friend H AbslHashValue(H h, const CallArgKey& key) {
       return H::combine(std::move(h), key.arg_number, key.shape_index);

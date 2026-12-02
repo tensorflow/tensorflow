@@ -48,10 +48,6 @@ struct SubprocessInfo {
     return pid == other.pid;
   }
 
-  bool operator!=(const SubprocessInfo& other) const {
-    return !(*this == other);
-  }
-
   std::string DebugString() const;
 };
 

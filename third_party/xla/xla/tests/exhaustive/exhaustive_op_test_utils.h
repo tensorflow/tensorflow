@@ -385,12 +385,7 @@ class BitChunks {
       return retval;
     }
 
-    bool operator==(iterator other) const {
-      return bit_chunks_ == other.bit_chunks_ &&
-             next_bit_chunk_ == other.next_bit_chunk_;
-    }
-
-    bool operator!=(iterator other) const { return !(*this == other); }
+    bool operator==(const iterator& other) const = default;
 
     iterator MoveToEnd() {
       MoveNextBitChunkToOnePassEnd();
@@ -506,16 +501,14 @@ class FpValues {
       return retval;
     }
 
-    bool operator==(iterator other) const {
+    bool operator==(const iterator& other) const {
       for (int i = 0; i < FpValues::kTotalBitChunks; ++i) {
-        if (iters_[i] != other.GetBitChunksIter(i)) {
+        if (iters_[i] != other.iters_[i]) {
           return false;
         }
       }
       return true;
     }
-
-    bool operator!=(iterator other) const { return !(*this == other); }
 
     iterator MoveToEnd() {
       for (int i = 0; i < FpValues::kTotalBitChunks; ++i) {

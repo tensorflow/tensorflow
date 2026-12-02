@@ -68,12 +68,8 @@ class BidirectionalMap {
       return tmp;
     }
 
-    friend bool operator==(const const_iterator& a, const const_iterator& b) {
-      return a.it_ == b.it_;
-    }
-    friend bool operator!=(const const_iterator& a, const const_iterator& b) {
-      return a.it_ != b.it_;
-    }
+    friend bool operator==(const const_iterator& a,
+                           const const_iterator& b) = default;
 
    private:
     friend class BidirectionalMap;

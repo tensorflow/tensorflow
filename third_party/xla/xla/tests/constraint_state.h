@@ -115,10 +115,6 @@ struct ConstraintInterval {
            exclude_zero == other.exclude_zero;
   }
 
-  bool operator!=(const ConstraintInterval& other) const {
-    return !(*this == other);
-  }
-
   // Returns the intersection of two intervals.
   // If the intersection is empty, returns an ConstraintInterval where IsEmpty()
   // is true.
@@ -159,16 +155,7 @@ struct StructuralConstraints {
     }
   }
 
-  bool operator==(const StructuralConstraints& other) const {
-    return no_duplicates == other.no_duplicates &&
-           needs_sorted_indices == other.needs_sorted_indices &&
-           alignment == other.alignment &&
-           known_zeroes_mask == other.known_zeroes_mask;
-  }
-
-  bool operator!=(const StructuralConstraints& other) const {
-    return !(*this == other);
-  }
+  bool operator==(const StructuralConstraints& other) const = default;
 
   std::string ToString() const {
     if (no_duplicates == false && needs_sorted_indices == false &&
@@ -212,13 +199,7 @@ class ConstraintState {
 
   StructuralConstraints GetStructuralConstraints() const { return structure_; }
 
-  bool operator==(const ConstraintState& other) const {
-    return interval_ == other.interval_ && structure_ == other.structure_;
-  }
-
-  bool operator!=(const ConstraintState& other) const {
-    return !(*this == other);
-  }
+  bool operator==(const ConstraintState& other) const = default;
 
   std::string ToString() const {
     return absl::StrCat("ConstraintInterval: ", interval_.ToString(),

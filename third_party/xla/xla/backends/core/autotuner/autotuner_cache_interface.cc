@@ -131,10 +131,6 @@ bool AutotuneCacheContext::operator==(const AutotuneCacheContext& other) const {
   return GetId() == other.GetId();
 }
 
-bool AutotuneCacheContext::operator!=(const AutotuneCacheContext& other) const {
-  return !(*this == other);
-}
-
 void AutotunerCacheInterface::CacheStats::RecordMiss(MissReason reason) {
   misses++;
   switch (reason) {

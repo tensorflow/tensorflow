@@ -106,12 +106,7 @@ struct TensorKey {
   std::string instruction_name;
   xla::ShapeIndex shape_index;
 
-  bool operator==(const TensorKey& other) const {
-    return instruction_name == other.instruction_name &&
-           shape_index == other.shape_index;
-  }
-
-  bool operator!=(const TensorKey& other) const { return !(*this == other); }
+  bool operator==(const TensorKey& other) const = default;
 
   bool operator<(const TensorKey& other) const {
     if (instruction_name != other.instruction_name) {

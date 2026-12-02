@@ -67,10 +67,6 @@ class VisitorIterator
     return pos_ == rhs.pos_ && values_ == rhs.values_;
   }
 
-  bool operator!=(const VisitorIterator& rhs) const {
-    return pos_ != rhs.pos_ || values_ != rhs.values_;
-  }
-
   OutputType operator*() { return make_visitor_((*values_)[pos_]); }
 
  private:
