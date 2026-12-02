@@ -418,7 +418,7 @@ absl::Status HeapSimulator::RunComputation(
       VLOG(1) << "Start buffer: " << value->ToShortString();
       const HloBuffer* hlo_buffer =
           &alias_analysis.GetBufferContainingValue(*value);
-      if (first_allocated_value.count(hlo_buffer) != 0) {
+      if (first_allocated_value.contains(hlo_buffer)) {
         // We've already assigned an address for another value in this HloBuffer
         // (HloBuffer holds several aliased HloValues). All values in a buffer
         // should be assigned the same address. Find the one that's already
@@ -480,10 +480,7 @@ absl::Status HeapSimulator::RunComputation(
               // Remove the operand buffer right before sharing (allocating) a
               // new one.
               Free(operand_value, operand_value->instruction());
-              buffers_freed[i].erase(
-                  std::remove(buffers_freed[i].begin(), buffers_freed[i].end(),
-                              operand_value),
-                  buffers_freed[i].end());
+              std::erase(buffers_freed[i], operand_value);
               ShareBuffer(value, operand_value, value->instruction());
               // The live range of the operand buffer is now extended to the end
               // of the current instruction.
@@ -790,7 +787,7 @@ void GlobalDecreasingSizeBestFitHeap<BufferType>::ShareWith(
     result_.chunk_map.emplace(buffer, Chunk::FromOffsetSize(0, 0));
     return;
   }
-  CHECK_NE(buffer_intervals_.count(share_with), 0);
+  CHECK(buffer_intervals_.contains(share_with));
   buffer_intervals_[share_with].colocations.push_back(buffer);
   auto emplace_result = buffer_intervals_.emplace(
       buffer, BufferInterval{buffer, size, current_time_, -1, {}, false});
