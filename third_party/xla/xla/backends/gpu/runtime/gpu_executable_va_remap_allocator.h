@@ -86,9 +86,10 @@ class GpuExecutableVaRemapAllocator : public GpuExecutableBufferAllocator {
       int device_ordinal) override;
 
   // Test-only: adds `index` to the VA-remapped allocation set (and the
-  // persistent set), as if it had been selected at construction time. Lets
-  // unit tests exercise remapping of allocation kinds that no production
-  // update mode selects yet.
+  // persistent set), as if it had been selected at construction time. `index`
+  // must refer to a preallocated temp buffer, the only kind that production
+  // update modes VA-remap at construction time. Input/output remapping is
+  // tested through SKIP_PROFILED profile candidates instead.
   void AddVaRemappedAllocationForTesting(BufferAllocation::Index index);
 
   // Test-only: adds `index` to the SKIP_PROFILED profile candidate set, as if
