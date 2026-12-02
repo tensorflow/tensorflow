@@ -39,7 +39,6 @@ limitations under the License.
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/inlined_vector.h"
 #include "absl/functional/any_invocable.h"
-#include "absl/functional/bind_front.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
@@ -1143,8 +1142,7 @@ StreamExecutorGpuRawClient::CrossHostReceiveBuffersInto(
             notifier(PjRtCrossHostRecvState{
                 /*descriptors=*/std::move(serialized_descriptors),
                 /*cancel_notifier=*/
-                absl::bind_front(&CrossHostRecvState::NotifyCancellation,
-                                 state),
+                std::bind_front(&CrossHostRecvState::NotifyCancellation, state),
             });
 
             return state->futures();

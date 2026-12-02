@@ -41,7 +41,6 @@ limitations under the License.
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/functional/any_invocable.h"
-#include "absl/functional/bind_front.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/memory/memory.h"
@@ -2990,15 +2989,15 @@ absl::Status BufferAssigner::AssignBuffersForGlobalComputations(
 
   using Comparator = absl::AnyInvocable<std::optional<bool>(
       const HloBuffer* a, const HloBuffer* b)>;
-  auto size_of = absl::bind_front(&BufferAssignment::HloBufferSize, assignment);
-  Comparator compare_size = absl::bind_front(CompareSize, size_of);
-  Comparator compare_live_out = absl::bind_front(CompareLiveOut, assignment);
+  auto size_of = std::bind_front(&BufferAssignment::HloBufferSize, assignment);
+  Comparator compare_size = std::bind_front(CompareSize, size_of);
+  Comparator compare_live_out = std::bind_front(CompareLiveOut, assignment);
   Comparator compare_position =
-      absl::bind_front(ComparePosition, &post_order_position);
+      std::bind_front(ComparePosition, &post_order_position);
   std::vector<int64_t> min_start_cache(assignment->num_buffer_ids(),
                                        kUninitializedStartTime);
   Comparator compare_live_range_start =
-      absl::bind_front(CompareLiveRangeStart, assignment, &min_start_cache);
+      std::bind_front(CompareLiveRangeStart, assignment, &min_start_cache);
   BufferOrder buffer_order = opts_.buffer_order;
   if (algorithm ==
       buffer_assignment::

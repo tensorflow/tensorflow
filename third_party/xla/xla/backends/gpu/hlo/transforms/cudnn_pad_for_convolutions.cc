@@ -24,7 +24,6 @@ limitations under the License.
 #include <vector>
 
 #include "absl/container/flat_hash_set.h"
-#include "absl/functional/bind_front.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
@@ -510,14 +509,14 @@ absl::StatusOr<bool> CudnnPadForConvolutions::RunImpl(
       if (compute_capability_.IsAtLeast(7, 5)) {
         ABSL_ASSIGN_OR_RETURN(
             local_changed,
-            ResolveAndPad(conv, absl::bind_front(
+            ResolveAndPad(conv, std::bind_front(
                                     TryResolvePaddedShapesForIntegerConvolution,
                                     32, compute_capability_)));
       }
       if (!local_changed) {
         ABSL_ASSIGN_OR_RETURN(
             local_changed,
-            ResolveAndPad(conv, absl::bind_front(
+            ResolveAndPad(conv, std::bind_front(
                                     TryResolvePaddedShapesForIntegerConvolution,
                                     4, compute_capability_)));
       }

@@ -18,6 +18,7 @@ limitations under the License.
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <utility>
@@ -26,7 +27,6 @@ limitations under the License.
 #include "absl/container/chunked_queue.h"
 #include "absl/container/inlined_vector.h"
 #include "absl/functional/any_invocable.h"
-#include "absl/functional/bind_front.h"
 #include "absl/functional/function_ref.h"
 #include "absl/log/check.h"
 #include "absl/status/status.h"
@@ -97,7 +97,7 @@ class LinearizeThrottler::Throttler {
     if (bytes == 0) {
       if constexpr (kForceThreadHop) {
         async_runner_->Execute(tsl::WithCurrentContext(
-            absl::bind_front(std::move(task), Credit())));
+            std::bind_front(std::move(task), Credit())));
       } else {
         std::move(task)(Credit());
       }
@@ -112,7 +112,7 @@ class LinearizeThrottler::Throttler {
       lock.Release();
       if constexpr (kForceThreadHop) {
         async_runner_->Execute(tsl::WithCurrentContext(
-            absl::bind_front(std::move(task), std::move(credit))));
+            std::bind_front(std::move(task), std::move(credit))));
       } else {
         std::move(task)(std::move(credit));
       }
@@ -148,7 +148,7 @@ class LinearizeThrottler::Throttler {
           break;
         }
         ready_tasks.emplace_back(
-            absl::bind_front(std::move(next.task), std::move(credit)));
+            std::bind_front(std::move(next.task), std::move(credit)));
         throttled_.pop_front();
       }
     }

@@ -16,6 +16,7 @@ limitations under the License.
 #include "xla/service/cpu/parallel_fusion_emitter.h"
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <stack>
 #include <utility>
@@ -23,7 +24,6 @@ limitations under the License.
 
 #include "absl/algorithm/container.h"
 #include "absl/base/thread_annotations.h"
-#include "absl/functional/bind_front.h"
 #include "absl/functional/function_ref.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
@@ -110,7 +110,7 @@ auto ParallelFusionEmitter::FusionCompilerPool::CreateSharedInstance(
   outstanding_instances_++;
   return std::shared_ptr<CompilerInstance>(
       new CompilerInstance(std::move(instance)),
-      absl::bind_front(&FusionCompilerPool::RecycleCompilerInstance, this));
+      std::bind_front(&FusionCompilerPool::RecycleCompilerInstance, this));
 }
 
 void ParallelFusionEmitter::FusionCompilerPool::RecycleCompilerInstance(
@@ -161,9 +161,9 @@ absl::StatusOr<KernelSpec> ParallelFusionEmitter::AddFusion(
   auto shared_source = std::make_shared<KernelDefinition<MlirKernelSource>>(
       std::move(mlir_kernel_definition));
 
-  thread_pool_.Schedule(absl::bind_front(&ParallelFusionEmitter::CompileFusion,
-                                         this, std::move(shared_source),
-                                         std::move(compiler_instance)));
+  thread_pool_.Schedule(std::bind_front(&ParallelFusionEmitter::CompileFusion,
+                                        this, std::move(shared_source),
+                                        std::move(compiler_instance)));
 
   return spec;
 }
