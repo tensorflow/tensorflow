@@ -51,7 +51,6 @@ limitations under the License.
 #include "llvm/IR/PassManager.h"
 #include "llvm/IR/Verifier.h"
 #include "llvm/MC/MCContext.h"
-#include "llvm/MC/MCSubtargetInfo.h"
 #include "llvm/Object/ObjectFile.h"
 #include "llvm/Passes/OptimizationLevel.h"
 #include "llvm/Passes/PassBuilder.h"
@@ -72,6 +71,7 @@ limitations under the License.
 #include "xla/backends/cpu/codegen/kernel_api_ir_builder.h"
 #include "xla/backends/cpu/codegen/object_buffer_identifier.h"
 #include "xla/backends/cpu/codegen/polynomial_approximations.h"
+#include "xla/backends/cpu/codegen/target_machine_features.h"
 #include "xla/backends/cpu/target_machine_options.h"
 #include "xla/codegen/intrinsic/intrinsic.h"
 #include "xla/codegen/intrinsic/intrinsic_compiler_lib.h"
@@ -395,11 +395,7 @@ llvm::Error IrCompiler::RunIrPasses(llvm::Module& module,
   }
 
   // The explicit feature string lacks features implied by the target CPU.
-  std::string features = absl::StrJoin(
-      target_machine->getMCSubtargetInfo().getEnabledProcessorFeatures(), ",",
-      [](std::string* out, const llvm::SubtargetFeatureKV* feature) {
-        absl::StrAppend(out, "+", feature->key());
-      });
+  std::string features = GetEnabledTargetFeatures(*target_machine);
 
   xla::codegen::intrinsics::DeviceType device_type;
   if (target_triple.isX86()) {

@@ -24,6 +24,10 @@ limitations under the License.
 
 namespace xla::cpu {
 
+// Returns comma separated "+feature" entries for all enabled processor features
+// of `target_machine`, including features implied by the target CPU model.
+std::string GetEnabledTargetFeatures(const llvm::TargetMachine& target_machine);
+
 // Derives inline CPU atomic bit widths from `target_machine`'s triple and
 // subtarget info (including features implied by the target CPU model).
 CpuDeviceSpec CpuDeviceSpecFromTargetMachine(
@@ -44,13 +48,22 @@ class TargetMachineFeatures {
 
   virtual const llvm::TargetMachine* target_machine() const;
 
+  // Returns the effective fixed width vector register size in bytes when kernel
+  // functions use `prefer_vector_width_bits` (or the subtarget's default
+  // preferred vector width when nonpositive), or 0 if unavailable.
+  virtual int32_t effective_vector_register_byte_size(
+      int32_t prefer_vector_width_bits) const;
+
   // Returns the minimum alignment for a buffer of size size_bytes.
   virtual int64_t minimum_alignment_for_allocation(int64_t size_bytes) const;
 
   virtual std::string get_target_feature_string() const;
 
-  virtual CpuDeviceSpec cpu_device_spec() const { return cpu_device_spec_; }
+  // Returns comma separated "+feature" entries for all enabled processor
+  // features, including those implied by the target CPU model.
+  virtual std::string get_enabled_target_features() const;
 
+  virtual CpuDeviceSpec cpu_device_spec() const { return cpu_device_spec_; }
   virtual bool has_avx512bf16() const { return has_avx512bf16_; }
   virtual bool has_avx512fp16() const { return has_avx512fp16_; }
   virtual bool has_amx_fp16() const { return has_amx_fp16_; }

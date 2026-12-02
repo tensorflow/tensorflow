@@ -16,61 +16,58 @@ limitations under the License.
 #include "xla/service/cpu/parallel_task_assignment.h"
 
 #include <algorithm>
-#include <cmath>
 #include <cstdint>
-#include <memory>
 #include <optional>
-#include <utility>
 #include <vector>
 
-#include "absl/algorithm/container.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
-#include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
 #include "xla/backends/cpu/codegen/target_machine_features.h"
 #include "xla/backends/cpu/codegen/tiled/tiled_fusion_support.h"
+#include "xla/backends/cpu/codegen/work_dimensions_util.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
+#include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/service/cpu/backend_config.pb.h"
 #include "xla/service/cpu/cpu_options.h"
 #include "xla/service/cpu/ir_emission_utils.h"
+#include "xla/service/cpu/parallel_cost_model.h"
 #include "xla/service/hlo_cost_analysis.h"
 #include "xla/shape.h"
 #include "xla/shape_partition.h"
 #include "xla/shape_util.h"
 #include "xla/util.h"
 #include "xla/xla_data.pb.h"
-#include "tsl/platform/cpu_info.h"
 #include "tsl/platform/platform.h"
 
 namespace xla::cpu {
 namespace {
 
-bool MayBeImplementedAsInPlaceDynamicUpdateSlice(const HloInstruction* instr) {
-  auto cpu_backend_config_or = instr->backend_config<xla::cpu::BackendConfig>();
-  if (cpu_backend_config_or.ok() &&
-      !cpu_backend_config_or->outer_dimension_partitions().empty()) {
+bool MayBeImplementedAsInPlaceDynamicUpdateSlice(const HloInstruction& instr) {
+  absl::StatusOr<BackendConfig> backend_config =
+      instr.backend_config<BackendConfig>();
+  if (backend_config.ok() &&
+      !backend_config->outer_dimension_partitions().empty()) {
     return false;
   }
-
-  if (instr->opcode() == HloOpcode::kDynamicUpdateSlice) {
+  if (instr.opcode() == HloOpcode::kDynamicUpdateSlice) {
     return true;
   }
+  return instr.opcode() == HloOpcode::kFusion &&
+         IsCpuDynamicUpdateSliceFusion(*Cast<HloFusionInstruction>(&instr));
+}
 
-  if (instr->IsLoopFusion()) {
-    const HloInstruction* fused_root = instr->fused_expression_root();
-    return fused_root->opcode() == HloOpcode::kDynamicUpdateSlice &&
-           fused_root->operand(0)->LatestNonGteAncestor()->opcode() ==
-               HloOpcode::kParameter;
-  }
-
-  return false;
+// CpuScatterFusion always emits a single workgroup, so attaching
+// outer_dimension_partitions to scatter fusions has no runtime effect and
+// misleads downstream passes about whether the fusion runs in parallel.
+bool IsSingleThreadedScatterFusion(const HloFusionInstruction& fusion) {
+  return fusion.fused_expression_root()->opcode() == HloOpcode::kScatter;
 }
 
 // Returns the parallel task count for a wrapped single-dot tiled GEMV or GEMM
@@ -150,136 +147,34 @@ std::optional<int64_t> GetTiledDotParallelTaskCount(
 
 }  // namespace
 
-class SimpleCostModel : public ParallelCostModel {
- public:
-  SimpleCostModel(const int64_t max_parallelism,
-                  const HloCostAnalysis::ShapeSizeFunction& shape_size)
-      : max_parallelism_(max_parallelism), shape_size_(shape_size) {}
-  ~SimpleCostModel() override {}
-
-  int64_t GetParallelTaskCount(HloInstruction* instruction) override {
-    // Simple cost model based on hlo size and typical L2 cache size.
-    const int64_t instruction_cost = shape_size_(instruction->shape());
-    const int64_t min_cost_per_thread = 256LL << 10;  // 256KB L2 Cache size.
-    // Return target parallel task count in [1, max_parallelism_].
-    return std::min(
-        max_parallelism_,
-        std::max(int64_t{1}, instruction_cost / min_cost_per_thread));
-  }
-
- private:
-  const int64_t max_parallelism_;
-  const HloCostAnalysis::ShapeSizeFunction shape_size_;
-};
-
-class DefaultCostModel : public ParallelCostModel {
- public:
-  DefaultCostModel(const int64_t max_parallelism,
-                   const HloCostAnalysis::ShapeSizeFunction& shape_size,
-                   std::unique_ptr<HloCostAnalysis> cost_analysis)
-      : max_parallelism_(max_parallelism),
-        shape_size_(shape_size),
-        cost_analysis_(std::move(cost_analysis)) {}
-  ~DefaultCostModel() override {}
-
-  int64_t GetParallelTaskCount(HloInstruction* instruction) override {
-    // Parameters for parallel task count computation.
-    int64_t instruction_cost;
-    int64_t min_cost_per_thread;
-    int64_t max_parallelism;
-    // Calculate flops-to-bytes-ratio for 'instruction'.
-    const int64_t bytes_accessed =
-        std::max(int64_t{1}, cost_analysis_->bytes_accessed(*instruction));
-    const float flops_to_bytes_ratio =
-        cost_analysis_->flop_count(*instruction) /
-        static_cast<float>(bytes_accessed);
-    // Check for I/O bound instructions.
-    if (flops_to_bytes_ratio <= 1.0) {
-      // Limit max parallelism for I/O bound instructions by assuming a
-      // sub-linear scaling function (fit based on empirical benchmark results).
-      // TODO(b/29630486) Develop system bandwidth model.
-      max_parallelism = std::min<int64_t>(
-          max_parallelism_, std::ceil(std::sqrt(tsl::port::MaxParallelism())));
-      // Use bytes accessed cost and L2 cache size min per-thread cost.
-      instruction_cost = bytes_accessed;
-      min_cost_per_thread = 256LL << 10;  // 256KB L2 Cache size.
-    } else {
-      // Use max parallelism for compute bound instructions.
-      max_parallelism = max_parallelism_;
-      // Calculate the instruction cost in cycles.
-      // TODO(b/29630486) Improve on this linear cost model.
-      // Consider making 'min_cost_per_thread' be a function of the target
-      // bandwidth limit for instructions with low arithmetic complexity.
-      instruction_cost =
-          1 * cost_analysis_->flop_count(*instruction) +
-          2 * cost_analysis_->transcendental_count(*instruction) +
-          10 * cost_analysis_->bytes_accessed(*instruction);
-      // Minimum per-thread cost is 100us of work on a 2GHz core.
-      min_cost_per_thread = 100000;
-    }
-    // Return target parallel task count in [1, max_parallelism_].
-    return std::min(
-        max_parallelism,
-        std::max(int64_t{1}, instruction_cost / min_cost_per_thread));
-  }
-
- private:
-  const int64_t max_parallelism_;
-  const HloCostAnalysis::ShapeSizeFunction shape_size_;
-  const std::unique_ptr<HloCostAnalysis> cost_analysis_;
-};
-
 ParallelTaskAssignment::ParallelTaskAssignment(
-    const int64_t max_parallelism,
+    int64_t max_parallelism,
     const HloCostAnalysis::ShapeSizeFunction& shape_size, HloModule* module,
     const TargetMachineFeatures* target_machine_features)
     : max_parallelism_(max_parallelism),
+      cost_model_(CreateDefaultParallelCostModel(
+          max_parallelism, shape_size, *module, *target_machine_features)),
       target_machine_features_(*target_machine_features) {
   VLOG(1) << "ParallelTaskAssignment max_parallelism: " << max_parallelism;
-  // Run cost analysis on 'module'.
-  auto cost_analysis = std::make_unique<HloCostAnalysis>(shape_size);
-  HloComputation* computation = module->entry_computation();
-  absl::Status status =
-      computation->root_instruction()->Accept(cost_analysis.get());
-  if (status.ok()) {
-    // Set default cost model based on 'cost_analysis'.
-    cost_model_ = std::make_unique<DefaultCostModel>(
-        max_parallelism, shape_size, std::move(cost_analysis));
-  } else {
-    // Fall back to a simple cost model based on hlo size and L2 cache size.
-    // Note that HloCostAnalysis can returns an error status (likely because
-    // HLOs like CustomCall are not yet implemented in the HloCostAnalysis).
-    cost_model_ =
-        std::make_unique<SimpleCostModel>(max_parallelism, shape_size);
-  }
 }
 
 int64_t ParallelTaskAssignment::GetTargetParallelTaskCount(
     HloInstruction* instruction) {
-  // Currently, we do not assign parallel tasks to instructions with at least
-  // one of the following properties:
-  // *) Internal threading (library calls to kConv, kDot, kFft, kCustomCall).
-  // *) Emit custom loops (kSelectAndScatter).
-  // *) Operations that are not thread safe (like infeed and rng).
-  // *) Tuple-shaped.
-  // *) Operations that might be implemented as an in-place
-  //    dynamic-update-slice, because we can't know how many output elements
-  //    they will write (out-of-place will touch the whole output buffer, while
-  //    in-place will only touch the updated elements).
-  // TODO(b/27458679) Parallelize instructions which are skipped here.
-  auto opcode = instruction->opcode();
-  if (MayBeImplementedAsInPlaceDynamicUpdateSlice(instruction) ||
+  // Skip instructions with internal library threading (kDot, Eigen kConv, kFft,
+  // kCustomCall), non thread safe state (kRng, infeed/outfeed), tuple outputs
+  // outside multi output loop fusions, many operand narrow concatenates, and
+  // fusions emitted by DynamicUpdateSliceKernelEmitter or CpuScatterFusion.
+  const HloOpcode opcode = instruction->opcode();
+  if (MayBeImplementedAsInPlaceDynamicUpdateSlice(*instruction) ||
+      IsManyOperandNarrowConcatenate(*instruction) ||
       opcode == HloOpcode::kRng || opcode == HloOpcode::kConstant) {
     return 1;
   }
 
-  // Skip custom fusions and scatter fusions (CpuScatterFusion partitions along
-  // update count rather than output shape dimensions).
   if (opcode == HloOpcode::kFusion) {
-    const HloFusionInstruction* fusion =
-        Cast<HloFusionInstruction>(instruction);
+    const auto* fusion = Cast<HloFusionInstruction>(instruction);
     if (fusion->fusion_kind() == HloInstruction::FusionKind::kCustom ||
-        fusion->fused_expression_root()->opcode() == HloOpcode::kScatter) {
+        IsSingleThreadedScatterFusion(*fusion)) {
       return 1;
     }
   }
@@ -293,8 +188,6 @@ int64_t ParallelTaskAssignment::GetTargetParallelTaskCount(
     return *dot_tasks;
   }
 
-  // Only allow instructions that can be trivially parallelized (where all
-  // outputs can be computed independently of each other).
   if (instruction->IsElementwise() || instruction->IsLoopFusion() ||
       opcode == HloOpcode::kBroadcast || opcode == HloOpcode::kConcatenate ||
       opcode == HloOpcode::kDynamicSlice ||
@@ -307,7 +200,6 @@ int64_t ParallelTaskAssignment::GetTargetParallelTaskCount(
       (opcode == HloOpcode::kConvolution &&
        !PotentiallyImplementedAsEigenConvolution(*instruction,
                                                  target_machine_features_))) {
-    // Consult 'cost_model_' to compute target parallel task count.
     return cost_model_->GetParallelTaskCount(instruction);
   }
 
@@ -316,15 +208,12 @@ int64_t ParallelTaskAssignment::GetTargetParallelTaskCount(
 
 absl::StatusOr<bool> ParallelTaskAssigner::RunImpl(
     HloModule* module,
-    const absl::flat_hash_set<absl::string_view>& execution_threads) {
+    const absl::flat_hash_set<absl::string_view>& /*execution_threads*/) {
   XLA_VLOG_LINES(2, "ParallelTaskAssigner ENTRY");
   XLA_VLOG_LINES(3, module->ToString());
-  // Compute target parallel task counts for all instructions in 'module'.
+
   HloToParallelTasks hlo_to_parallel_tasks;
   ComputeTargetParallelTasks(module, &hlo_to_parallel_tasks);
-
-  // Assign parallel tasks to target specific instructions in 'module'.
-  // TODO(b/27458679) Support inter-op parallelism.
   bool changed = AssignParallelTasks(module, hlo_to_parallel_tasks);
 
   XLA_VLOG_LINES(2, "ParallelTaskAssigner EXIT");
@@ -342,70 +231,43 @@ bool ParallelTaskAssigner::AssignParallelTasksHelper(
     HloModule* module, HloComputation* computation,
     const HloToParallelTasks& hlo_to_parallel_tasks) {
   bool changed = false;
-  // Snapshot set of instructions because outlining modifies the set below.
-  std::vector<HloInstruction*> instructions(computation->instructions().begin(),
-                                            computation->instructions().end());
-  for (auto* instruction : instructions) {
-    // Assign parallel tasks to sub-computations for While, Conditional and Call
-    // HLOs.
-    // TODO(b/27458679) Evaluate alternative intra-op parallelism placement,
-    // and support other callable computations like reduce.
-    bool control_flow_hlo = false;
-
+  for (HloInstruction* instruction : computation->instructions()) {
     if (instruction->opcode() == HloOpcode::kWhile) {
-      control_flow_hlo = true;
       changed |= AssignParallelTasksHelper(module, instruction->while_body(),
                                            hlo_to_parallel_tasks);
-
-    } else if (instruction->opcode() == HloOpcode::kConditional) {
-      control_flow_hlo = true;
+      continue;
+    }
+    if (instruction->opcode() == HloOpcode::kConditional) {
       for (HloComputation* branch : instruction->branch_computations()) {
         changed |=
             AssignParallelTasksHelper(module, branch, hlo_to_parallel_tasks);
       }
-
-    } else if (instruction->opcode() == HloOpcode::kCall) {
-      control_flow_hlo = true;
+      continue;
+    }
+    if (instruction->opcode() == HloOpcode::kCall) {
       changed |= AssignParallelTasksHelper(module, instruction->to_apply(),
                                            hlo_to_parallel_tasks);
-    }
-
-    // Continue to the next instruction if we handled control flow above.
-    if (control_flow_hlo) {
       continue;
     }
 
-    // Skip if no parallel tasks were computed in first pass.
-    auto it = hlo_to_parallel_tasks.find(instruction);
+    const auto it = hlo_to_parallel_tasks.find(instruction);
     if (it == hlo_to_parallel_tasks.end()) {
       continue;
     }
-    // Get target parallel task count computed for 'instruction'.
-    const int64_t target_parallel_task_count = (*it).second;
-    const Shape& root_0_shape = instruction->shape().IsTuple()
-                                    ? instruction->shape().tuple_shapes(0)
-                                    : instruction->shape();
+    const int64_t target_parallel_task_count = it->second;
     const Shape& indexing_shape =
-        root_0_shape.IsTuple() ? root_0_shape.tuple_shapes(0) : root_0_shape;
-
-    if (!indexing_shape.IsArray()) {
-      continue;
-    }
-
-    // Assign feasible dimension partitions (based on actual dimension sizes).
-    auto dim_partition_counts =
+        CpuWorkPartitioner::ForInstruction(*instruction).indexing_shape();
+    const std::vector<int64_t> dim_partition_counts =
         ShapePartitionAssigner(indexing_shape).Run(target_parallel_task_count);
     const int64_t total_partition_count =
         ShapePartitionAssigner::GetTotalPartitionCount(dim_partition_counts);
     if (total_partition_count <= 1) {
-      // Feasible partition calculation resulting in no partitioning, so skip.
       continue;
     }
 
     BackendConfig backend_config;
-    absl::c_copy(dim_partition_counts,
-                 tsl::protobuf::RepeatedFieldBackInserter(
-                     backend_config.mutable_outer_dimension_partitions()));
+    backend_config.mutable_outer_dimension_partitions()->Assign(
+        dim_partition_counts.begin(), dim_partition_counts.end());
     CHECK_OK(instruction->set_backend_config(backend_config));
 
     VLOG(2) << "Assigned parallel task count: " << total_partition_count
@@ -421,15 +283,12 @@ void ParallelTaskAssigner::ComputeTargetParallelTasks(
                                                   shape_size_function_, module,
                                                   &target_machine_features_);
 
-  // Compute parallel task counts for all instructions in 'module'.
-  for (auto* computation : module->MakeNonfusionComputations()) {
-    for (auto* instruction : computation->instructions()) {
-      // Query ParallelTaskAssignment for target parallel task count.
+  for (HloComputation* computation : module->MakeNonfusionComputations()) {
+    for (HloInstruction* instruction : computation->instructions()) {
       const int64_t target_parallel_task_count =
           parallel_task_assignment.GetTargetParallelTaskCount(instruction);
       if (target_parallel_task_count > 1) {
-        hlo_to_parallel_tasks->insert(
-            {instruction, target_parallel_task_count});
+        hlo_to_parallel_tasks->emplace(instruction, target_parallel_task_count);
       }
     }
   }

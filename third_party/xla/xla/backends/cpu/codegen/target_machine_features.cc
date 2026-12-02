@@ -16,18 +16,32 @@ limitations under the License.
 #include "xla/backends/cpu/codegen/target_machine_features.h"
 
 #include <algorithm>
+#include <climits>
 #include <cstdint>
 #include <string>
 
 #include "absl/strings/match.h"
+#include "absl/strings/str_cat.h"
+#include "absl/strings/str_join.h"
 #include "llvm/MC/MCSubtargetInfo.h"
 #include "llvm/Support/MathExtras.h"
 #include "llvm/Target/TargetMachine.h"
+#include "llvm/TargetParser/SubtargetFeature.h"
 #include "llvm/TargetParser/Triple.h"
 #include "xla/backends/cpu/alignment.h"
 #include "xla/codegen/device_spec.h"
+#include "xla/service/llvm_ir/llvm_type_conversion_util.h"
 
 namespace xla::cpu {
+
+std::string GetEnabledTargetFeatures(
+    const llvm::TargetMachine& target_machine) {
+  return absl::StrJoin(
+      target_machine.getMCSubtargetInfo().getEnabledProcessorFeatures(), ",",
+      [](std::string* out, const llvm::SubtargetFeatureKV* feature) {
+        absl::StrAppend(out, "+", llvm_ir::AsStringView(feature->key()));
+      });
+}
 
 CpuDeviceSpec CpuDeviceSpecFromTargetMachine(
     const llvm::TargetMachine& target_machine) {
@@ -82,6 +96,53 @@ const llvm::TargetMachine* TargetMachineFeatures::target_machine() const {
   return target_machine_;
 }
 
+int32_t TargetMachineFeatures::effective_vector_register_byte_size(
+    int32_t prefer_vector_width_bits) const {
+  if (target_machine_ == nullptr) {
+    return 0;
+  }
+  const llvm::Triple& triple = target_machine_->getTargetTriple();
+  const llvm::MCSubtargetInfo& sti = target_machine_->getMCSubtargetInfo();
+  if (triple.isX86()) {
+    int32_t prefer_bits = prefer_vector_width_bits;
+    if (prefer_bits <= 0) {
+      if (sti.checkFeatures("+prefer-128-bit")) {
+        prefer_bits = 128;
+      } else if (sti.checkFeatures("+prefer-256-bit")) {
+        prefer_bits = 256;
+      } else {
+        prefer_bits = 512;
+      }
+    }
+    if (sti.checkFeatures("+avx512f") && prefer_bits >= 512) {
+      return 64;
+    }
+    if (sti.checkFeatures("+avx") && prefer_bits >= 256) {
+      return 32;
+    }
+    if (sti.checkFeatures("+sse") && prefer_bits >= 128) {
+      return 16;
+    }
+    return 0;
+  }
+
+  int32_t reg_bits = 0;
+  if (triple.isAArch64()) {
+    reg_bits = sti.checkFeatures("+neon") ? 128 : 0;
+  } else if (triple.isARM()) {
+    reg_bits =
+        (sti.checkFeatures("+neon") || sti.checkFeatures("+mve")) ? 128 : 0;
+  } else if (triple.isPPC()) {
+    reg_bits = sti.checkFeatures("+altivec") ? 128 : 0;
+  } else if (triple.isSystemZ()) {
+    reg_bits = sti.checkFeatures("+vector") ? 128 : 0;
+  }
+  if (prefer_vector_width_bits > 0) {
+    reg_bits = std::min(reg_bits, prefer_vector_width_bits);
+  }
+  return reg_bits / CHAR_BIT;
+}
+
 int64_t TargetMachineFeatures::minimum_alignment_for_allocation(
     int64_t size_bytes) const {
   // Assume that all pointers are aligned to at least
@@ -100,6 +161,12 @@ std::string TargetMachineFeatures::get_target_feature_string() const {
   return target_machine_ == nullptr
              ? ""
              : target_machine_->getTargetFeatureString().str();
+}
+
+std::string TargetMachineFeatures::get_enabled_target_features() const {
+  return target_machine_ == nullptr
+             ? ""
+             : GetEnabledTargetFeatures(*target_machine_);
 }
 
 }  // namespace xla::cpu

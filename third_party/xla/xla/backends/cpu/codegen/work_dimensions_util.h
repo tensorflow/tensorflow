@@ -29,8 +29,8 @@ limitations under the License.
 namespace xla::cpu {
 
 // Resolves the CPU fusion hero for `instr`, returning the unique `kConcatenate`
-// hero when reachable through supported elementwise or bitcast intermediates,
-// or `instr` itself for standard loop emission.
+// hero when reachable through supported elementwise/bitcast intermediates, or
+// `instr` itself for standard loop emission.
 HloInstructionAdaptor FindCpuNonTrivialHero(const HloInstructionAdaptor& instr);
 const HloInstruction& FindCpuNonTrivialHero(const HloInstruction& instr);
 
@@ -50,6 +50,10 @@ HloFusionSpec GetCpuLoopFusionSpec(const HloFusionInstruction& fusion);
 absl::StatusOr<bool> CanEmitCpuDynamicUpdateSliceFusion(
     const HloFusionSpec& fusion_spec);
 
+// Returns true if `fusion` is a `kLoop` or `kOutput` fusion emitted by
+// `DynamicUpdateSliceKernelEmitter` on CPU.
+bool IsCpuDynamicUpdateSliceFusion(const HloFusionInstruction& fusion);
+
 // Returns the requested workgroup count (the saturating product of
 // `outer_dimension_partitions` in `fusion`'s backend config, or 1 if unset or
 // if any entry is nonpositive).
@@ -60,13 +64,77 @@ int64_t GetCpuFusionWorkGroupCount(const HloFusionInstruction& fusion);
 // 4 for 2 bit types, or 1 when no packed sub byte array is present).
 int64_t GetMaxSubByteElementsPerByte(const Shape& shape);
 
-// Controls how `GetCpuWorkDimensions` handles packed sub byte outputs.
+// Controls how `GetCpuWorkDimensions` and `CpuWorkPartitioner` handle packed
+// sub byte outputs.
 enum class SubByteWorkGroupPolicy {
   // Round the split tile size up to the byte packing factor so distinct
   // workgroups never share a storage byte.
   kAlignTileToByte,
   // Clamp execution to a single workgroup when packed sub byte outputs exist.
   kForceSingleWorkGroup,
+};
+
+// Summary of how a requested workgroup count partitions an instruction's
+// iteration space on CPU.
+struct CpuWorkPartition {
+  // Effective workgroup count launched by the emitter (>= 1).
+  int64_t num_work_groups = 1;
+  // Extent of the partitioned (possibly folded) leading dimension, or 0 when
+  // running in a single workgroup.
+  int64_t partitioned_dim_size = 0;
+  // Elements of `partitioned_dim_size` assigned to each full workgroup
+  // (including packed sub byte rounding when applicable), or 0 when running in
+  // a single workgroup.
+  int64_t split_tile_size = 0;
+  // True when `split_tile_size * num_work_groups != partitioned_dim_size` on a
+  // folded loop partition, so emission carries a partial tail workgroup.
+  bool has_in_bounds_guard = false;
+};
+
+// Lightweight precomputed descriptor of how CPU kernel emission partitions an
+// instruction's iteration space across candidate workgroup counts without
+// allocating `WorkTileSize` vectors or rebuilding `HloFusionAdaptor`.
+class CpuWorkPartitioner {
+ public:
+  // Builds the partitioner matching CPU emission for `instruction` (covering
+  // fast copy concatenate, concatenate hero, dynamic update slice, and loop or
+  // output fusions, as well as standalone instructions).
+  static CpuWorkPartitioner ForInstruction(const HloInstruction& instruction);
+
+  // Builds a partitioner for `indexing_shape` folded along leading physical
+  // dimensions with sub byte alignment derived from `output_shape`.
+  static CpuWorkPartitioner ForLoopShape(
+      const Shape& indexing_shape, const Shape& output_shape,
+      SubByteWorkGroupPolicy sub_byte_policy =
+          SubByteWorkGroupPolicy::kAlignTileToByte);
+
+  // Builds a partitioner for a fast copy `kConcatenate` instruction
+  // partitioning its single most major physical dimension.
+  static CpuWorkPartitioner ForFastConcatenate(
+      const HloInstruction& concatenate);
+
+  // Shape whose iteration space is partitioned across workgroups.
+  const Shape& indexing_shape() const { return *indexing_shape_; }
+
+  // Upper bound on useful workgroup counts (1 when multi workgroup emission is
+  // disabled or the iteration space has at most 1 partitionable element).
+  int64_t max_work_groups() const { return max_work_groups_; }
+
+  bool is_fast_concatenate() const { return kind_ == Kind::kFastConcatenate; }
+
+  CpuWorkPartition Partition(int64_t requested_work_groups) const;
+
+ private:
+  enum class Kind {
+    kSingleWorkGroup,
+    kFastConcatenate,
+    kFoldedPhysicalDims,
+  };
+
+  Kind kind_ = Kind::kSingleWorkGroup;
+  const Shape* indexing_shape_ = nullptr;
+  int64_t max_work_groups_ = 1;
+  int64_t sub_byte_alignment_ = 1;
 };
 
 // Partitions `indexing_shape` across `requested_work_groups` along leading

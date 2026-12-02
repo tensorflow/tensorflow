@@ -184,6 +184,7 @@ cc_library(
         ":kernel_api_ir_builder",
         ":object_buffer_identifier",
         ":polynomial_approximations",
+        ":target_machine_features",
         "//xla:util",
         "//xla:xla_proto_cc",
         "//xla/backends/cpu:target_machine_options",
@@ -463,6 +464,7 @@ cc_library(
     deps = [
         "//xla/backends/cpu:alignment",
         "//xla/codegen:device_spec",
+        "//xla/service/llvm_ir:llvm_type_conversion_util",
         "@com_google_absl//absl/strings",
         "@llvm-project//llvm:MC",
         "@llvm-project//llvm:Support",
@@ -498,7 +500,9 @@ xla_cc_test(
         ":target_machine_features",
         ":target_machine_test_base",
         "//xla/codegen:device_spec",
+        "@com_google_absl//absl/strings:string_view",
         "@com_google_googletest//:gtest_main",
+        "@llvm-project//llvm:Target",
     ],
 )
 
@@ -865,6 +869,7 @@ cc_library(
         "//xla/runtime:work_item",
         "//xla/runtime:work_tile_size",
         "//xla/service/cpu:backend_config_proto_cc",
+        "@com_google_absl//absl/algorithm:container",
         "@com_google_absl//absl/container:inlined_vector",
         "@com_google_absl//absl/log:check",
         "@com_google_absl//absl/numeric:bits",
