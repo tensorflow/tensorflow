@@ -516,7 +516,7 @@ llvm::Error IrCompiler::RunIrPasses(llvm::Module& module,
        /*disable_platform_dependent_math=*/
        options_.disable_platform_dependent_math, prefer_vector_width});
   target_library_info_impl->addVectorizableFunctions(
-      intrinsic_lib.Vectorizations());
+      intrinsic_lib.Vectorizations(module));
 
   fam.registerPass(
       [&] { return llvm::TargetLibraryAnalysis(*target_library_info_impl); });

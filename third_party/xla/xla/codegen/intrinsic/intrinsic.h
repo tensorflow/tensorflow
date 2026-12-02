@@ -166,6 +166,20 @@ class Intrinsic {
         module->getOrInsertFunction(Name(types), function_type).getCallee());
   }
 
+  // Creates or gets the LLVM declaration for this intrinsic and marks it as
+  // pure (`readnone`, `nounwind`, `willreturn`).
+  static llvm::Function* CreateFunction(llvm::Module* module,
+                                        llvm::ArrayRef<Type> types) {
+    llvm::Function* func = GetOrInsertDeclaration(module, types);
+    if (func->arg_size() == 1) {
+      func->getArg(0)->setName("arg");
+    }
+    func->setDoesNotAccessMemory();
+    func->setDoesNotThrow();
+    func->setWillReturn();
+    return func;
+  }
+
   static bool IsSupported(absl::string_view features,
                           llvm::ArrayRef<Type> types) {
     for (const auto& supported_args : Derived::SupportedVectorTypes(features)) {

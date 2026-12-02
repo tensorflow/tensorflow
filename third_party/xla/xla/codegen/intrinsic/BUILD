@@ -70,6 +70,43 @@ xla_cc_test(
 )
 
 cc_library(
+    name = "fpext",
+    srcs = ["fpext.cc"],
+    hdrs = ["fpext.h"],
+    deps = [
+        ":intrinsic",
+        ":type",
+        "//xla:shape_util",
+        "//xla:util",
+        "//xla:xla_data_proto_cc",
+        "@com_google_absl//absl/log:check",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings:string_view",
+        "@llvm-project//llvm:Support",
+        "@llvm-project//llvm:ir_headers",
+    ],
+)
+
+xla_cc_test(
+    name = "fpext_test",
+    srcs = ["fpext_test.cc"],
+    deps = [
+        ":fpext",
+        ":simple_jit_runner",
+        ":type",
+        "//xla:types",
+        "//xla:xla_data_proto_cc",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_googletest//:gtest_main",
+        "@llvm-project//llvm:ir_headers",
+    ],
+)
+
+cc_library(
     name = "fptrunc",
     srcs = ["fptrunc.cc"],
     hdrs = ["fptrunc.h"],
@@ -79,10 +116,6 @@ cc_library(
         "//xla:shape_util",
         "//xla:util",
         "//xla:xla_data_proto_cc",
-        "//xla/service/llvm_ir:llvm_util",
-        "//xla/tsl/platform:errors",
-        "//xla/tsl/platform:statusor",
-        "@com_google_absl//absl/log",
         "@com_google_absl//absl/log:check",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_macros",
@@ -98,12 +131,17 @@ xla_cc_test(
     srcs = ["fptrunc_test.cc"],
     deps = [
         ":fptrunc",
+        ":intrinsic_compiler_lib",
         ":simple_jit_runner",
         ":type",
+        "//xla:types",
         "//xla:xla_data_proto_cc",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
         "@com_google_googletest//:gtest_main",
         "@llvm-project//llvm:Support",
-        "@llvm-project//llvm:Target",
         "@llvm-project//llvm:ir_headers",
     ],
 )
@@ -227,7 +265,10 @@ xla_cc_test(
 cc_library(
     name = "string_interner",
     hdrs = ["string_interner.h"],
-    deps = ["@com_google_absl//absl/strings:string_view"],
+    deps = [
+        "@com_google_absl//absl/container:node_hash_set",
+        "@com_google_absl//absl/strings:string_view",
+    ],
 )
 
 cc_library(

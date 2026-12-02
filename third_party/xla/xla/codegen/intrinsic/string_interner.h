@@ -16,8 +16,8 @@ limitations under the License.
 #define XLA_CODEGEN_INTRINSIC_STRING_INTERNER_H_
 
 #include <string>
-#include <unordered_set>
 
+#include "absl/container/node_hash_set.h"
 #include "absl/strings/string_view.h"
 
 namespace xla::codegen::intrinsic {
@@ -32,13 +32,16 @@ class StringInterner {
     return instance;
   }
   absl::string_view Intern(absl::string_view str) {
-    auto [it, inserted] = pool_.insert(std::string(str));
+    if (auto it = pool_.find(str); it != pool_.end()) {
+      return *it;
+    }
+    auto [it, inserted] = pool_.emplace(str);
     return *it;
   }
 
  private:
   StringInterner() = default;
-  std::unordered_set<std::string> pool_;
+  absl::node_hash_set<std::string> pool_;
 };
 
 }  // namespace xla::codegen::intrinsic

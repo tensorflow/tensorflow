@@ -18,6 +18,7 @@ limitations under the License.
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstddef>
 #include <memory>
 #include <string>
 #include <utility>
@@ -475,6 +476,88 @@ TEST(IntrinsicLibTest, DefineIntrinsicFunctionsLinksCppGenOnDemand) {
   EXPECT_THAT(tested,
               IsSupersetOf({"xla.atan.f32", "xla.exp2.f32", "xla.expm1.f32",
                             "xla.sin.f32", "xla.sinh.f32", "xla.log.f32"}));
+}
+
+TEST(IntrinsicLibTest, FpTruncAndFpExtVectorizationsRespectMaxBitWidth) {
+  struct Case {
+    int prefer_vector_width;
+    absl::string_view scalar_name;
+    std::vector<size_t> expected_widths;
+  };
+  const Case kCases[] = {
+      {256, "xla.fpext.f8e4m3fn.to.f32", {2, 4, 8}},
+      {256, "xla.fpext.f8e4m3fn.to.f64", {2, 4}},
+      {256, "xla.fpext.f8e4m3fn.to.f16", {2, 4, 8, 16}},
+      {256, "xla.fptrunc.f32.to.f8e4m3fn", {2, 4, 8}},
+      {256, "xla.fptrunc.bf16.to.f8e8m0fnu", {2, 4, 8, 16}},
+      {512, "xla.fpext.f8e4m3fn.to.f32", {2, 4, 8, 16}},
+      {512, "xla.fpext.f8e4m3fn.to.f64", {2, 4, 8}},
+  };
+  for (const Case& c : kCases) {
+    IntrinsicOptions options;
+    options.prefer_vector_width = c.prefer_vector_width;
+    IntrinsicFunctionLib lib(options);
+    std::vector<size_t> widths;
+    for (const llvm::VecDesc& vec_desc : lib.Vectorizations()) {
+      if (vec_desc.getScalarFnName().str() == c.scalar_name) {
+        widths.push_back(vec_desc.getVectorizationFactor().getKnownMinValue());
+      }
+    }
+    EXPECT_THAT(widths, UnorderedElementsAreArray(c.expected_widths))
+        << "width=" << c.prefer_vector_width << " fn=" << c.scalar_name;
+  }
+}
+
+TEST(IntrinsicLibTest, VectorizationsFilteredByModule) {
+  llvm::LLVMContext context;
+  IntrinsicOptions options;
+  options.prefer_vector_width = 256;
+
+  // Empty module registers no VecDescs.
+  {
+    llvm::Module empty_module("empty", context);
+    IntrinsicFunctionLib lib(options);
+    EXPECT_THAT(lib.Vectorizations(empty_module), testing::IsEmpty());
+    EXPECT_THAT(lib.DefineIntrinsicFunctions(empty_module), testing::IsEmpty());
+  }
+
+  // Scalar declaration registers only VecDescs for that scalar function.
+  {
+    std::unique_ptr<llvm::Module> module = ParseEmbeddedBitcode(context, R"(
+      declare float @xla.fpext.f8e4m3fn.to.f32(i8)
+      define float @kernel(i8 %x) {
+        %r = call float @xla.fpext.f8e4m3fn.to.f32(i8 %x)
+        ret float %r
+      }
+    )");
+    IntrinsicFunctionLib lib(options);
+    std::vector<std::string> descs;
+    for (const llvm::VecDesc& d : lib.Vectorizations(*module)) {
+      descs.push_back(ToString(d));
+    }
+    EXPECT_THAT(descs,
+                UnorderedElementsAre("xla.fpext.f8e4m3fn.to.f32:xla.fpext."
+                                     "v2f8e4m3fn.to.v2f32:2:_ZGV_LLVM_N2v",
+                                     "xla.fpext.f8e4m3fn.to.f32:xla.fpext."
+                                     "v4f8e4m3fn.to.v4f32:4:_ZGV_LLVM_N4v",
+                                     "xla.fpext.f8e4m3fn.to.f32:xla.fpext."
+                                     "v8f8e4m3fn.to.v8f32:8:_ZGV_LLVM_N8v"));
+  }
+
+  // Pre-vectorized declaration emits no VecDescs but still defines the symbol.
+  {
+    std::unique_ptr<llvm::Module> module = ParseEmbeddedBitcode(context, R"(
+      declare <8 x i8> @xla.fptrunc.v8f32.to.v8f8e4m3fn(<8 x float>)
+      define <8 x i8> @kernel(<8 x float> %x) {
+        %r = call <8 x i8> @xla.fptrunc.v8f32.to.v8f8e4m3fn(<8 x float> %x)
+        ret <8 x i8> %r
+      }
+    )");
+    IntrinsicFunctionLib lib(options);
+    EXPECT_THAT(lib.Vectorizations(*module), testing::IsEmpty());
+    EXPECT_THAT(lib.DefineIntrinsicFunctions(*module),
+                UnorderedElementsAre("xla.fptrunc.v8f32.to.v8f8e4m3fn"));
+  }
 }
 
 }  // namespace

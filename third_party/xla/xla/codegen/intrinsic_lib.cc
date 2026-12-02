@@ -15,6 +15,7 @@ limitations under the License.
 
 #include "xla/codegen/intrinsic_lib.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <functional>
 #include <memory>
@@ -27,6 +28,7 @@ limitations under the License.
 #include "absl/container/btree_set.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
+#include "absl/container/inlined_vector.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/strings/string_view.h"
@@ -45,6 +47,7 @@ limitations under the License.
 #include "xla/codegen/intrinsic/cpp/intrinsic_declarations.h"
 #include "xla/codegen/intrinsic/erf.h"
 #include "xla/codegen/intrinsic/exp.h"
+#include "xla/codegen/intrinsic/fpext.h"
 #include "xla/codegen/intrinsic/fptrunc.h"
 #include "xla/codegen/intrinsic/intrinsic.h"
 #include "xla/codegen/intrinsic/ldexp.h"
@@ -147,6 +150,8 @@ IntrinsicFunctionLib::IntrinsicFunctionLib(const IntrinsicOptions& options)
   intrinsic_functions_.push_back(
       std::make_unique<IntrinsicAdapter<intrinsics::Expm1>>());
   intrinsic_functions_.push_back(
+      std::make_unique<IntrinsicAdapter<intrinsics::FpExt>>());
+  intrinsic_functions_.push_back(
       std::make_unique<IntrinsicAdapter<intrinsics::FpTrunc>>());
   intrinsic_functions_.push_back(
       std::make_unique<IntrinsicAdapter<intrinsics::Erf>>());
@@ -206,63 +211,105 @@ GetCalledApproximatableFunctions(
   return called_targets;
 }
 
-bool ElementTypesMatch(const std::vector<Type>& types1,
-                       const std::vector<Type>& types2) {
-  if (types1.size() != types2.size()) {
-    return false;
+absl::InlinedVector<PrimitiveType, 2> ExtractElementTypes(
+    const std::vector<Type>& types) {
+  absl::InlinedVector<PrimitiveType, 2> elems;
+  elems.reserve(types.size());
+  for (const Type& t : types) {
+    elems.push_back(t.element_type());
   }
-  for (int i = 0; i < types1.size(); ++i) {
-    if (types1[i].element_type() != types2[i].element_type()) {
-      return false;
-    }
-  }
-  return true;
+  return elems;
 }
 
 }  // anonymous namespace
 
 std::vector<llvm::VecDesc> IntrinsicFunctionLib::Vectorizations() {
+  return VectorizationsImpl(/*module=*/nullptr);
+}
+
+std::vector<llvm::VecDesc> IntrinsicFunctionLib::Vectorizations(
+    const llvm::Module& module) {
+  return VectorizationsImpl(&module);
+}
+
+std::vector<llvm::VecDesc> IntrinsicFunctionLib::VectorizationsImpl(
+    const llvm::Module* module) {
   std::vector<llvm::VecDesc> vec_descs;
+  absl::flat_hash_set<absl::string_view> declared_xla_funcs;
+  absl::flat_hash_set<absl::string_view> declared_families;
+  if (module != nullptr) {
+    for (const llvm::Function& f : *module) {
+      absl::string_view name = f.getName();
+      if (!name.starts_with("xla.")) {
+        continue;
+      }
+      declared_xla_funcs.insert(name);
+      absl::string_view rest = name.substr(4);
+      if (size_t dot = rest.find('.'); dot != absl::string_view::npos) {
+        declared_families.insert(rest.substr(0, dot));
+      }
+    }
+    if (declared_xla_funcs.empty()) {
+      return vec_descs;
+    }
+  }
+
   for (const auto& math_func : intrinsic_functions_) {
-    // For each floating point type supported, we add all vector widths to every
-    // other vector width as a possible vectorization.
+    absl::string_view fn_name = math_func->FunctionName();
+    if (module != nullptr && !declared_families.contains(fn_name)) {
+      continue;
+    }
     std::vector<std::vector<Type>> supported_types =
         math_func->SupportedVectorTypes(options_.features);
-    for (int i = 0; i < supported_types.size(); ++i) {
-      const std::vector<Type>& target_types = supported_types[i];
-      for (int j = 0; j < supported_types.size(); ++j) {
-        const std::vector<Type>& vector_types = supported_types[j];
-        if (!ElementTypesMatch(target_types, vector_types) ||
-            target_types.front().is_vector()) {
-          continue;
-        }
-        absl::string_view target_name = intrinsic::StringInterner::Get().Intern(
-            math_func->GenerateVectorizedFunctionName(target_types));
-        absl::string_view vec_name = intrinsic::StringInterner::Get().Intern(
-            math_func->GenerateVectorizedFunctionName(vector_types));
-        CHECK(!targets_.contains(vec_name))
-            << "Duplicate implementations for " << vec_name;
-        targets_[vec_name] = math_func->FunctionName();
-        if (target_name == vec_name) {
-          continue;
-        }
-        size_t vector_width = vector_types.front().vector_width().value_or(1);
-        if (options_.prefer_vector_width > 0 &&
-            vector_width * primitive_util::BitWidth(
-                               target_types.front().element_type()) >
-                options_.prefer_vector_width) {
-          continue;
-        }
-        llvm::VecDesc vec_desc = {
-            target_name,
-            vec_name,
-            llvm::ElementCount::getFixed(vector_width),
-            false,
-            intrinsic::StringInterner::Get().Intern(
-                math_func->GenerateMangledSimdPrefix(vector_types)),
-            std::nullopt};
-        vec_descs.push_back(vec_desc);
+    absl::flat_hash_map<absl::InlinedVector<PrimitiveType, 2>,
+                        absl::string_view>
+        scalar_names;
+    for (const std::vector<Type>& target_types : supported_types) {
+      if (target_types.front().is_vector()) {
+        continue;
       }
+      absl::string_view target_name = intrinsic::StringInterner::Get().Intern(
+          math_func->GenerateVectorizedFunctionName(target_types));
+      CHECK(targets_.try_emplace(target_name, fn_name).second)
+          << "Duplicate implementations for " << target_name;
+      scalar_names[ExtractElementTypes(target_types)] = target_name;
+    }
+    for (const std::vector<Type>& vector_types : supported_types) {
+      if (!vector_types.front().is_vector()) {
+        continue;
+      }
+      auto it = scalar_names.find(ExtractElementTypes(vector_types));
+      if (it == scalar_names.end()) {
+        continue;
+      }
+      absl::string_view target_name = it->second;
+      absl::string_view vec_name = intrinsic::StringInterner::Get().Intern(
+          math_func->GenerateVectorizedFunctionName(vector_types));
+      CHECK(targets_.try_emplace(vec_name, fn_name).second)
+          << "Duplicate implementations for " << vec_name;
+      if (module != nullptr && !declared_xla_funcs.contains(target_name)) {
+        continue;
+      }
+      size_t vector_width = vector_types.front().vector_width().value_or(1);
+      size_t max_bit_width = 0;
+      for (const Type& t : vector_types) {
+        max_bit_width = std::max(
+            max_bit_width,
+            static_cast<size_t>(primitive_util::BitWidth(t.element_type())));
+      }
+      if (options_.prefer_vector_width > 0 &&
+          vector_width * max_bit_width > options_.prefer_vector_width) {
+        continue;
+      }
+      llvm::VecDesc vec_desc = {
+          target_name,
+          vec_name,
+          llvm::ElementCount::getFixed(vector_width),
+          false,
+          intrinsic::StringInterner::Get().Intern(
+              math_func->GenerateMangledSimdPrefix(vector_types)),
+          std::nullopt};
+      vec_descs.push_back(vec_desc);
     }
   }
   return vec_descs;
@@ -296,6 +343,9 @@ void CreateDefinitionAndReplaceDeclaration(llvm::Module& module,
 
 absl::flat_hash_set<absl::string_view>
 IntrinsicFunctionLib::DefineIntrinsicFunctions(llvm::Module& module) {
+  if (targets_.empty()) {
+    return {};
+  }
   // Find each called target function, generate the definition and insert it
   // into the module.
   absl::flat_hash_set<absl::string_view> replaced_functions;

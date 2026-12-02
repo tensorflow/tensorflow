@@ -16,6 +16,7 @@ limitations under the License.
 #include <array>
 #include <cassert>
 #include <cstdint>
+#include <type_traits>
 #include <utility>
 
 #include "llvm/ADT/APFloat.h"
@@ -40,6 +41,10 @@ limitations under the License.
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 #include "xla/codegen/emitters/implicit_arith_op_builder.h"
 #include "xla/codegen/emitters/transforms/passes.h"
+#include "xla/codegen/intrinsic/fpext.h"
+#include "xla/codegen/intrinsic/fptrunc.h"
+#include "xla/codegen/intrinsic/type.h"
+#include "xla/mlir/utils/type_util.h"
 #include "xla/mlir_hlo/mhlo/IR/hlo_ops.h"
 #include "xla/mlir_hlo/mhlo/transforms/map_mhlo_to_scalar_op.h"
 #include "xla/xla_data.pb.h"
@@ -532,12 +537,20 @@ Value EmitFloatConversion(Value value, mlir::FloatType to_ty,
   return result;
 }
 
-struct RewriteTruncFPattern : public mlir::OpRewritePattern<ma::TruncFOp> {
-  using OpRewritePattern::OpRewritePattern;
+template <typename Op>
+class RewriteFloatCastPattern : public mlir::OpRewritePattern<Op> {
+ public:
+  RewriteFloatCastPattern(mlir::MLIRContext* context,
+                          bool expand_f8_conversions)
+      : mlir::OpRewritePattern<Op>(context),
+        expand_f8_conversions_(expand_f8_conversions) {}
 
   mlir::LogicalResult matchAndRewrite(
-      ma::TruncFOp op, mlir::PatternRewriter& rewriter) const override {
+      Op op, mlir::PatternRewriter& rewriter) const override {
     using FloatValue = mlir::TypedValue<mlir::FloatType>;
+    using Intrinsic = std::conditional_t<std::is_same_v<Op, ma::TruncFOp>,
+                                         codegen::intrinsics::FpTrunc,
+                                         codegen::intrinsics::FpExt>;
 
     if (!op.getType().isFloat()) {
       return rewriter.notifyMatchFailure(op, "not a scalar float");
@@ -545,37 +558,28 @@ struct RewriteTruncFPattern : public mlir::OpRewritePattern<ma::TruncFOp> {
 
     auto src = mlir::cast<FloatValue>(op.getOperand());
     auto dst_ty = mlir::cast<mlir::FloatType>(op.getType());
-    if (dst_ty.getWidth() > 8) {
-      return rewriter.notifyMatchFailure(op, "not an 8 bit (or less) truncf");
+    mlir::FloatType narrow_ty =
+        std::is_same_v<Op, ma::TruncFOp> ? dst_ty : src.getType();
+    if (narrow_ty.getWidth() > 8) {
+      return rewriter.notifyMatchFailure(op, "not an 8 bit (or less) float");
+    }
+    if (!expand_f8_conversions_) {
+      codegen::intrinsics::Type from_type = codegen::intrinsics::Type::S(
+          ConvertMlirTypeToPrimitiveType(src.getType()));
+      codegen::intrinsics::Type to_type =
+          codegen::intrinsics::Type::S(ConvertMlirTypeToPrimitiveType(dst_ty));
+      if (Intrinsic::IsSupported("", {from_type, to_type})) {
+        return rewriter.notifyMatchFailure(op, "deferred to intrinsic");
+      }
     }
 
     mlir::ImplicitLocOpBuilder b(op.getLoc(), rewriter);
     rewriter.replaceOp(op, EmitFloatConversion(src, dst_ty, b));
     return mlir::success();
   }
-};
 
-struct RewriteExtFPattern : public mlir::OpRewritePattern<ma::ExtFOp> {
-  using OpRewritePattern::OpRewritePattern;
-
-  mlir::LogicalResult matchAndRewrite(
-      ma::ExtFOp op, mlir::PatternRewriter& rewriter) const override {
-    using FloatValue = mlir::TypedValue<mlir::FloatType>;
-
-    if (!op.getType().isFloat()) {
-      return rewriter.notifyMatchFailure(op, "not a scalar float");
-    }
-
-    auto src = mlir::cast<FloatValue>(op.getOperand());
-    auto dst_ty = mlir::cast<mlir::FloatType>(op.getType());
-    if (src.getType().getWidth() > 8) {
-      return rewriter.notifyMatchFailure(op, "not an 8 bit (or less) extf");
-    }
-
-    mlir::ImplicitLocOpBuilder b(op.getLoc(), rewriter);
-    rewriter.replaceOp(op, EmitFloatConversion(src, dst_ty, b));
-    return mlir::success();
-  }
+ private:
+  bool expand_f8_conversions_;
 };
 
 // Lowering for cmpf : f8 for float to pred conversions.
@@ -710,10 +714,10 @@ struct RewriteMinMaxFPattern : public mlir::OpRewritePattern<Op> {
       return rewriter.notifyMatchFailure(op, "not an 8 bit (or less) float");
     }
     mlir::ImplicitLocOpBuilder b(op.getLoc(), rewriter);
-    auto lhs_f32 = EmitFloatConversion(lhs, b.getF32Type(), b);
-    auto rhs_f32 = EmitFloatConversion(rhs, b.getF32Type(), b);
+    auto lhs_f32 = ma::ExtFOp::create(b, b.getF32Type(), lhs);
+    auto rhs_f32 = ma::ExtFOp::create(b, b.getF32Type(), rhs);
     auto max_f32 = Op::create(b, lhs_f32, rhs_f32, op.getFastmathAttr());
-    rewriter.replaceOp(op, EmitFloatConversion(max_f32, lhs.getType(), b));
+    rewriter.replaceOpWithNewOp<ma::TruncFOp>(op, lhs.getType(), max_f32);
     return mlir::success();
   }
 };
@@ -724,15 +728,17 @@ class ExpandFloatOpsPass
   using ExpandFloatOpsPassBase::ExpandFloatOpsPassBase;
   void runOnOperation() override {
     mlir::RewritePatternSet patterns(&getContext());
-    patterns.add<RewriteTruncFPattern, RewriteExtFPattern, RewriteAbsFPattern,
-                 RewriteF8Cst, RewriteIToFpPattern<ma::SIToFPOp>,
-                 RewriteIToFpPattern<ma::UIToFPOp>,
-                 RewriteFpToIPattern<ma::FPToSIOp>,
-                 RewriteFpToIPattern<ma::FPToUIOp>,
-                 RewriteMinMaxFPattern<ma::MaximumFOp>,
-                 RewriteMinMaxFPattern<ma::MinimumFOp>,
-                 RewriteMinMaxFPattern<ma::MaxNumFOp>,
-                 RewriteMinMaxFPattern<ma::MinNumFOp>>(&getContext());
+    patterns.add<RewriteFloatCastPattern<ma::TruncFOp>,
+                 RewriteFloatCastPattern<ma::ExtFOp>>(&getContext(),
+                                                      expand_f8_conversions_);
+    patterns.add<
+        RewriteMinMaxFPattern<ma::MaximumFOp>,
+        RewriteMinMaxFPattern<ma::MinimumFOp>,
+        RewriteMinMaxFPattern<ma::MaxNumFOp>,
+        RewriteMinMaxFPattern<ma::MinNumFOp>, RewriteAbsFPattern, RewriteF8Cst,
+        RewriteIToFpPattern<ma::SIToFPOp>, RewriteIToFpPattern<ma::UIToFPOp>,
+        RewriteFpToIPattern<ma::FPToSIOp>, RewriteFpToIPattern<ma::FPToUIOp>>(
+        &getContext());
     if (approximate_tanh_) {
       mlir::populatePolynomialApproximateTanhPattern(patterns);
     }
