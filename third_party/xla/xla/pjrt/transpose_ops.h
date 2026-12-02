@@ -74,12 +74,6 @@ void OpCopy2D(const TransposeOp* __restrict op, const char* __restrict a,
 void OpFill(const TransposeOp* __restrict op, const char* __restrict a,
             char* __restrict b, char* __restrict scratch);
 
-// Converts `op->count` rows of `op->lda` contiguous `double` values at
-// `a + i*op->da` into `2 * op->lda` contiguous `float` values in TPU ef57
-// format at `b + i*op->db`.
-void OpConvertEf57(const TransposeOp* __restrict op, const char* __restrict a,
-                   char* __restrict b, char* __restrict scratch);
-
 }  // namespace transpose_internal
 }  // namespace xla
 

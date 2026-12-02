@@ -71,18 +71,6 @@ class TiledLinearizer {
       const Layout& device_layout, MutableLiteralBase* literal,
       const ParallelismOptions& parallelism_options);
 
-  // Converts two literals to a X64 literal, where the low and high 32-bit
-  // components are pulled from respective input literals.
-  static absl::Status X64FromTuple(const LiteralSlice& low,
-                                   const LiteralSlice& high,
-                                   MutableBorrowingLiteral literal);
-
-  // Converts two literals to a X128 literal, where the low and high 64-bit
-  // components are pulled from respective input literals.
-  static absl::Status X128FromTuple(const LiteralSlice& low,
-                                    const LiteralSlice& high,
-                                    MutableBorrowingLiteral literal);
-
  private:
   // Converts `device_layout.tiles()` into `TransposePlan::Tiling` spans in
   // `tilings`, replacing any `Tile::kMatchDimension` (`*`, a single tile

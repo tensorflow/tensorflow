@@ -74,7 +74,7 @@ struct TransposeOp {
   // temporary buffer size in bytes (rounded up to a multiple of 64) for
   // `OpPipe`, or per-iteration element/byte count for 1D/2D leaf operations
   // (`OpCopy`, `OpCopy2D` payload, `OpFill`, `OpPackSubbyteHwy`,
-  // `OpUnpackSubbyte`, `OpConvertEf57`).
+  // `OpUnpackSubbyte`, `OpConvertF64ToEf57Hwy`, `OpConvertEf57ToF64Hwy`).
   int64_t lda = 0;
   // Inner row stride `ldb` in bytes for 2D transpose/deinterleave operations,
   // or trailing copy byte count (`0` when absent) for `OpCopy2D`'s payload.
@@ -106,6 +106,14 @@ template <int kBits>
 TransposeOp::Fn GetPackSubbyteOp();
 template <int kBits>
 TransposeOp::Fn GetUnpackSubbyteOp();
+
+// Returns the Highway-dispatched 1D TPU ef57 conversion ops (defined in
+// transpose_kernels_ef57.cc). Each op processes `op->count` rows spaced by
+// `op->da` / `op->db` bytes: `GetConvertF64ToEf57Op()` converts `op->lda`
+// `double`s into `2 * op->lda` ef57 `float`s, and `GetConvertEf57ToF64Op()`
+// reconstructs `op->lda` `double`s from `2 * op->lda` ef57 `float`s.
+TransposeOp::Fn GetConvertF64ToEf57Op();
+TransposeOp::Fn GetConvertEf57ToF64Op();
 
 // Returns the maximum vectorized inner block row size in bytes (16, 32, or 64)
 // for `elem_size_in_bytes` on the active Highway target.

@@ -97,6 +97,10 @@ class TransposePlan {
     // Convert doubles into the ef57 extended precision pair-of-floats
     // representation used on TPU.
     kF64ToEf57 = 1,
+
+    // Convert pairs of floats in TPU ef57 format back into doubles
+    // (`double{hi} + double{lo}`), the inverse of `kF64ToEf57`.
+    kEf57ToF64 = 2,
   };
 
   // Requested contiguity of chunks.

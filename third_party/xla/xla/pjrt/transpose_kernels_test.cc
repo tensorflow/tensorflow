@@ -17,10 +17,13 @@ limitations under the License.
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <iterator>
+#include <limits>
 #include <ostream>
 #include <string>
 #include <vector>
@@ -29,6 +32,7 @@ limitations under the License.
 #include "absl/strings/str_format.h"
 #include "absl/types/span.h"
 #include "hwy/targets.h"
+#include "xla/ef57.h"
 #include "xla/hlo/testlib/test.h"
 #include "xla/pjrt/transpose_kernels_internal.h"
 
@@ -229,6 +233,8 @@ TEST(TransposeMacroKernelTest, InitializesHighwayTargetEagerly) {
   expect_eager_init([] { return GetInterleaveOp(4, 8); });
   expect_eager_init([] { return GetDeinterleaveOp(4, 8); });
   expect_eager_init([] { return GetUnpackSubbyteOp<4>(); });
+  expect_eager_init([] { return GetConvertF64ToEf57Op(); });
+  expect_eager_init([] { return GetConvertEf57ToF64Op(); });
 }
 
 TEST(TransposeKernelsTest, MacroKernelUnsupportedReturnsNull) {
@@ -607,6 +613,135 @@ TEST(TransposeKernelsTest, Subbyte) {
     VerifySubbyteKernels<4>();
     VerifySubbyteKernels<2>();
     VerifySubbyteKernels<1>();
+  }
+}
+
+TEST(TransposeKernelsTest, ConvertEf57) {
+  static constexpr double kSpecials[] = {
+      0.0,
+      -0.0,
+      1.0,
+      -1.0,
+      2.0 - 0x1p-52,
+      0x1.ffffffp+127,
+      3.14159265358979323846,
+      -1e20,
+      1e-20,
+      std::numeric_limits<double>::denorm_min(),
+      -std::numeric_limits<double>::denorm_min(),
+      std::numeric_limits<double>::max(),
+      -std::numeric_limits<double>::max(),
+      std::numeric_limits<double>::infinity(),
+      -std::numeric_limits<double>::infinity(),
+      std::numeric_limits<double>::quiet_NaN(),
+  };
+  const absl::Cleanup reset_targets = [] {
+    hwy::SetSupportedTargetsForTest(0);
+  };
+  for (int64_t target : hwy::SupportedAndGeneratedTargets()) {
+    hwy::SetSupportedTargetsForTest(target);
+    SCOPED_TRACE(hwy::TargetName(target));
+    TransposeOp::Fn to_ef57 = GetConvertF64ToEf57Op();
+    TransposeOp::Fn to_f64 = GetConvertEf57ToF64Op();
+    for (size_t n = 0; n <= 33; ++n) {
+      // Test single-row contiguous, strided aligned multi-row, and
+      // 4-byte-unaligned multi-row execution.
+      for (int64_t count : {1, 3}) {
+        for (size_t byte_offset : {size_t{0}, size_t{4}}) {
+          const size_t row_bytes = n * sizeof(double);
+          const int64_t da = count > 1
+                                 ? static_cast<int64_t>(
+                                       row_bytes + (byte_offset == 0 ? 16 : 12))
+                                 : 0;
+          const int64_t db = count > 1
+                                 ? static_cast<int64_t>(
+                                       row_bytes + (byte_offset == 0 ? 24 : 20))
+                                 : 0;
+          const size_t in_bytes =
+              byte_offset + (count > 0 ? (count - 1) * da + row_bytes : 0);
+          const size_t out_bytes =
+              byte_offset + (count > 0 ? (count - 1) * db + row_bytes : 0);
+          std::vector<char> in_buf(in_bytes, 0x33);
+          std::vector<char> ef57_buf(out_bytes, 0x55);
+          for (int64_t r = 0; r < count; ++r) {
+            for (size_t i = 0; i < n; ++i) {
+              const size_t idx = static_cast<size_t>(r) * 7 + i;
+              const double val =
+                  idx < std::size(kSpecials)
+                      ? kSpecials[idx]
+                      : (static_cast<double>(idx) * 1.23456789012345 - 100.0);
+              std::memcpy(
+                  in_buf.data() + byte_offset + r * da + i * sizeof(double),
+                  &val, sizeof(double));
+            }
+          }
+          TransposeOp op;
+          op.count = count;
+          op.da = da;
+          op.db = db;
+          op.lda = static_cast<int64_t>(n);
+          to_ef57(&op, in_buf.data() + byte_offset,
+                  ef57_buf.data() + byte_offset, /*scratch=*/nullptr);
+          for (int64_t r = 0; r < count; ++r) {
+            for (size_t i = 0; i < n; ++i) {
+              double x;
+              std::memcpy(
+                  &x, in_buf.data() + byte_offset + r * da + i * sizeof(double),
+                  sizeof(double));
+              auto [hi, lo] = SplitF64ToF32(x);
+              float got_hi;
+              float got_lo;
+              std::memcpy(&got_hi,
+                          ef57_buf.data() + byte_offset + r * db +
+                              2 * i * sizeof(float),
+                          sizeof(float));
+              std::memcpy(&got_lo,
+                          ef57_buf.data() + byte_offset + r * db +
+                              (2 * i + 1) * sizeof(float),
+                          sizeof(float));
+              if (std::isnan(hi)) {
+                EXPECT_TRUE(std::isnan(got_hi));
+                EXPECT_EQ(std::memcmp(&got_lo, &lo, sizeof(float)), 0);
+              } else {
+                EXPECT_EQ(std::memcmp(&got_hi, &hi, sizeof(float)), 0);
+                EXPECT_EQ(std::memcmp(&got_lo, &lo, sizeof(float)), 0);
+              }
+            }
+          }
+          std::vector<char> f64_buf(in_bytes, 0x77);
+          op.da = db;
+          op.db = da;
+          to_f64(&op, ef57_buf.data() + byte_offset,
+                 f64_buf.data() + byte_offset, /*scratch=*/nullptr);
+          for (int64_t r = 0; r < count; ++r) {
+            for (size_t i = 0; i < n; ++i) {
+              float hi;
+              float lo;
+              std::memcpy(&hi,
+                          ef57_buf.data() + byte_offset + r * db +
+                              2 * i * sizeof(float),
+                          sizeof(float));
+              std::memcpy(&lo,
+                          ef57_buf.data() + byte_offset + r * db +
+                              (2 * i + 1) * sizeof(float),
+                          sizeof(float));
+              const double want =
+                  static_cast<double>(hi) + static_cast<double>(lo);
+              double got;
+              std::memcpy(
+                  &got,
+                  f64_buf.data() + byte_offset + r * da + i * sizeof(double),
+                  sizeof(double));
+              if (std::isnan(want)) {
+                EXPECT_TRUE(std::isnan(got));
+              } else {
+                EXPECT_EQ(std::memcmp(&got, &want, sizeof(double)), 0);
+              }
+            }
+          }
+        }
+      }
+    }
   }
 }
 

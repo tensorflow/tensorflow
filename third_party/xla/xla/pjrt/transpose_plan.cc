@@ -65,7 +65,7 @@ int64_t ToBytes(int64_t bits) {
 // A chunk's `Plan` goes through three stages:
 //   1. `BuildChunkPlan` emits nested `Loop`, `Offset`, and `Seq` nodes around
 //      single-element leaves (`Copy1D`, `PackSubbyte`, `UnpackSubbyte`,
-//      `ConvertEf57Elem`, plus `Fill1D` for partial-tile padding). `MakeLoop`
+//      `ConvertEf57`, plus `Fill1D` for partial-tile padding). `MakeLoop`
 //      hoists `Offset`s out of `Loop`s and collapses contiguous 1D runs (for
 //      example `Loop(n, da=8*w, db=8*w, Copy1D(w)) -> Copy1D(n * w)`).
 //   2. `OptimizePlan` replaces innermost two-loop transposes with vectorized
@@ -188,20 +188,19 @@ struct Plan {
     int64_t elems;
   };
 
-  // Single-float ef57 placeholder leaf emitted before `OptimizePlan`;
-  // `OptimizePlan` pairs every two iterations along the contiguous input loop
-  // into one `double` and lowers all occurrences to `ConvertEf57`.
-  struct ConvertEf57Elem {};
-
-  // Converts `doubles` contiguous `double` values at `a` into `2 * doubles`
-  // contiguous `float` values in TPU ef57 format at `b` (`doubles >= 1`).
+  // Converts between `floats / 2` contiguous `double` values and `floats`
+  // contiguous TPU ef57 `float` values (`double -> ef57` when `!to_f64`,
+  // `ef57 -> double` when `to_f64`). `BuildChunkPlan` emits `floats = 1`
+  // (one half of a float pair, mirroring `PackSubbyte` / `UnpackSubbyte`);
+  // `OptimizePlan` pairs iterations so `floats` is even before `FlattenPlan`.
   struct ConvertEf57 {
-    int64_t doubles;
+    int64_t floats;
+    bool to_f64;
   };
 
   std::variant<Noop, Seq, Offset, Loop, Pipe, Transpose2D, Interleave,
                Deinterleave, Copy1D, Fill1D, PackSubbyte, UnpackSubbyte,
-               ConvertEf57Elem, ConvertEf57>
+               ConvertEf57>
       node;
 
   bool IsNoop() const { return std::holds_alternative<Noop>(node); }
@@ -230,7 +229,7 @@ struct Plan {
   static Plan MakeFill1D(int64_t bits, uint8_t value);
   static Plan MakePackSubbyte(int bits_per_element, int64_t elems);
   static Plan MakeUnpackSubbyte(int bits_per_element, int64_t elems);
-  static Plan MakeConvertEf57(int64_t doubles);
+  static Plan MakeConvertEf57(int64_t floats, bool to_f64);
 };
 
 Plan Plan::MakeNoop() {
@@ -344,9 +343,9 @@ Plan Plan::MakeLoop(int64_t count, int64_t da_bits, int64_t db_bits, Plan body,
       return MakeUnpackSubbyte(u->bits_per_element, count * u->elems);
     }
     if (const auto* e = std::get_if<ConvertEf57>(&body.node);
-        e != nullptr && da_bits == e->doubles * 64 &&
-        db_bits == e->doubles * 64) {
-      return MakeConvertEf57(count * e->doubles);
+        e != nullptr && da_bits == e->floats * 32 &&
+        db_bits == e->floats * 32 && (count * e->floats) % 2 == 0) {
+      return MakeConvertEf57(count * e->floats, e->to_f64);
     }
   }
   return Plan{Loop{count, padded, da_bits, db_bits,
@@ -451,11 +450,11 @@ Plan Plan::MakeUnpackSubbyte(int bits_per_element, int64_t elems) {
   return Plan{UnpackSubbyte{bits_per_element, elems}};
 }
 
-Plan Plan::MakeConvertEf57(int64_t doubles) {
-  if (doubles <= 0) {
+Plan Plan::MakeConvertEf57(int64_t floats, bool to_f64) {
+  if (floats <= 0) {
     return MakeNoop();
   }
-  return Plan{ConvertEf57{doubles}};
+  return Plan{ConvertEf57{floats, to_f64}};
 }
 
 void Plan::Format(int indent, std::string* out) const {
@@ -520,12 +519,12 @@ void Plan::Format(int indent, std::string* out) const {
           pad(indent);
           absl::StrAppendFormat(out, "UnpackSubbyte<%d>(elems=%d)",
                                 node.bits_per_element, node.elems);
-        } else if constexpr (std::is_same_v<NodeT, Plan::ConvertEf57Elem>) {
-          pad(indent);
-          absl::StrAppend(out, "ConvertEf57Elem()");
         } else if constexpr (std::is_same_v<NodeT, Plan::ConvertEf57>) {
           pad(indent);
-          absl::StrAppendFormat(out, "ConvertEf57(doubles=%d)", node.doubles);
+          absl::StrAppendFormat(
+              out, "%s(floats=%d)",
+              node.to_f64 ? "ConvertEf57ToF64" : "ConvertF64ToEf57",
+              node.floats);
         } else if constexpr (std::is_same_v<NodeT, Plan::Interleave>) {
           pad(indent);
           absl::StrAppendFormat(
@@ -766,16 +765,16 @@ struct PlanFlattener {
             op.lda = node.elems;
             ops.push_back(op);
             return 0;
-          } else if constexpr (std::is_same_v<NodeT, Plan::ConvertEf57Elem>) {
-            LOG(FATAL) << "Unlowered ConvertEf57Elem reached FlattenPlan";
           } else if constexpr (std::is_same_v<NodeT, Plan::ConvertEf57>) {
-            CHECK_GT(node.doubles, 0);
+            CHECK_GT(node.floats, 0);
+            CHECK_EQ(node.floats % 2, 0);
             TransposeOp op;
-            op.fn = &OpConvertEf57;
+            op.fn =
+                node.to_f64 ? GetConvertEf57ToF64Op() : GetConvertF64ToEf57Op();
             op.count = count;
             op.da = da;
             op.db = db;
-            op.lda = node.doubles;
+            op.lda = node.floats / 2;
             ops.push_back(op);
             return 0;
           } else if constexpr (std::is_same_v<NodeT, Plan::Pipe>) {
@@ -846,6 +845,29 @@ struct PlanFlattener {
         plan.node);
   }
 };
+
+// Returns true if `plan` contains any `ConvertEf57` leaf with an odd float
+// count.
+bool HasUnpairedEf57(const Plan& plan) {
+  return std::visit(
+      [&](const auto& node) -> bool {
+        using NodeT = std::decay_t<decltype(node)>;
+        if constexpr (std::is_same_v<NodeT, Plan::ConvertEf57>) {
+          return node.floats % 2 != 0;
+        } else if constexpr (std::is_same_v<NodeT, Plan::Loop>) {
+          return HasUnpairedEf57(*node.body);
+        } else if constexpr (std::is_same_v<NodeT, Plan::Offset>) {
+          return HasUnpairedEf57(*node.body);
+        } else if constexpr (std::is_same_v<NodeT, Plan::Seq>) {
+          return absl::c_any_of(node.parts, HasUnpairedEf57);
+        } else if constexpr (std::is_same_v<NodeT, Plan::Pipe>) {
+          return HasUnpairedEf57(*node.step1) || HasUnpairedEf57(*node.step2);
+        } else {
+          return false;
+        }
+      },
+      plan.node);
+}
 
 // Appends a flattened depth-first encoding of `plan` into `ops`, binding each
 // leaf node to its concrete execution function (fusing immediately enclosing
@@ -1112,14 +1134,17 @@ std::optional<Plan> TryEmitDeinterleave(int elem_bits, int elem_size,
 
 // Three-loop two-stage interleave/deinterleave `Loop(c, Loop(a, Loop(b, ...)))`
 // (or with `a` and `b` swapped) when one side ends with a small `k`-element
-// axis (`k` in {2, 4} forming <= 8-byte words, or `32 / bits` for sub-byte)
-// preceded by a third axis `c` (`c.count >= 8`) rather than the other side's
-// stride-1 axis:
+// axis (`k` in {2, 4} forming <= 8-byte words, up to 16-byte words for ef57,
+// or `32 / bits` for sub-byte) preceded by a third axis `c` (`c.count >= 8`)
+// rather than the other side's stride-1 axis:
 //
 // 1. `[k, C, A] -> [A, C, k]` (`c.db_bits == k * out_bits`, `a.count >= 8`):
 //    interleave `k` rows into `[c_elems, a_elems]` scratch words, then
 //    `Transpose2D` those words into B (and symmetrically `Transpose2D` +
-//    `Deinterleave` for `[B, C, k] -> [k, C, B]` when `b.count >= 8`):
+//    `Deinterleave` for `[B, C, k] -> [k, C, B]` when `b.count >= 8`). For
+//    ef57, `kEf57ToF64` runs `ConvertEf57` on the interleaved scratch words
+//    before `Transpose2D`, and `kF64ToEf57` runs `ConvertEf57` on the
+//    transposed scratch words before `Deinterleave`:
 //      // bf16[2, 16, 16] -> [16, 16, 2]:
 //      Loop(16, da=256b, db=32b,
 //        Loop(16, da=16b, db=512b, Loop(2, da=4096b, db=16b, Copy1D(2))))
@@ -1134,18 +1159,23 @@ std::optional<Plan> TryEmitDeinterleave(int elem_bits, int elem_size,
 //        Loop(3, da=8b, db=2048b, Loop(4, da=1536b, db=8b, Copy1D(1))))
 //      -> Pipe(768, Loop(4, da=1536b, db=512b, Deinterleave<8, 3>(64, 256)),
 //                   Loop(3, da=2048b, db=2048b, Interleave<8, 4>(64, 64)))
-std::optional<Plan> TryEmitStaged3D(int in_bits, int out_bits,
-                                    const LoopSpec& c, const LoopSpec& a,
-                                    const LoopSpec& b, bool a_is_tiled,
-                                    bool b_is_tiled,
-                                    std::optional<uint8_t> tile_padding) {
+std::optional<Plan> TryEmitStaged3D(
+    int in_bits, int out_bits, const LoopSpec& c, const LoopSpec& a,
+    const LoopSpec& b, bool a_is_tiled, bool b_is_tiled,
+    std::optional<uint8_t> tile_padding,
+    Transformation xform = Transformation::kNone) {
   const int elem_bytes = std::max(in_bits, out_bits) / 8;
-  auto match_k = [](bool deint, int bits, int64_t c_stride, const LoopSpec& kl,
-                    const LoopSpec& ml, int64_t m_stride, bool k_tiled) {
+  const bool ef57_in = (xform == Transformation::kF64ToEf57);
+  const bool ef57_out = (xform == Transformation::kEf57ToF64);
+  const int max_word_bits = (ef57_in || ef57_out) ? 128 : 64;
+  auto match_k = [max_word_bits](bool deint, int bits, int64_t c_stride,
+                                 const LoopSpec& kl, const LoopSpec& ml,
+                                 int64_t m_stride, bool k_tiled) {
     const int64_t k =
         (c_stride > 0 && c_stride % bits == 0) ? c_stride / bits : 0;
-    const bool valid_k = bits < 8 ? (k * bits == kSubbyteWordBits)
-                                  : ((k == 2 || k == 4) && k * bits <= 64);
+    const bool valid_k =
+        bits < 8 ? (k * bits == kSubbyteWordBits)
+                 : ((k == 2 || k == 4) && k * bits <= max_word_bits);
     return (valid_k &&
             (kl.count == k ||
              (k_tiled && kl.count < k && kl.padded_count == k)) &&
@@ -1155,14 +1185,16 @@ std::optional<Plan> TryEmitStaged3D(int in_bits, int out_bits,
                ? static_cast<int>(k)
                : 0;
   };
-  int bk = in_bits >= 8 ? match_k(false, out_bits, c.db_bits, b, a, a.db_bits,
-                                  b_is_tiled)
-                        : 0;
+  int bk = (in_bits >= 8 && !ef57_in)
+               ? match_k(false, out_bits, c.db_bits, b, a, a.db_bits,
+                         b_is_tiled && !ef57_out)
+               : 0;
   if (bk > 0 && b.count < bk && out_bits >= 8 && !tile_padding.has_value()) {
     bk = 0;
   }
-  int ak = out_bits >= 8
-               ? match_k(true, in_bits, c.da_bits, a, b, b.da_bits, a_is_tiled)
+  int ak = (out_bits >= 8 && !ef57_out)
+               ? match_k(true, in_bits, c.da_bits, a, b, b.da_bits,
+                         a_is_tiled && !ef57_in)
                : 0;
   const int ae = static_cast<int>(a.count);
   const int be = static_cast<int>(b.count);
@@ -1185,11 +1217,17 @@ std::optional<Plan> TryEmitStaged3D(int in_bits, int out_bits,
            (an == 1 || a.db_bits == int64_t{cn} * c.db_bits))
               ? int64_t{an} * cn * c.db_bits
               : 0;
-      return Plan::MakePipe(
-          int64_t{cn} * tmp,
+      Plan stage1 =
           Plan::MakeLoop(cn, c.da_bits, tmp * 8,
                          MakeInterleaveStrip(out_bits, elem_bytes, bk, an, be,
-                                             b.da_bits, tile_padding)),
+                                             b.da_bits, tile_padding));
+      if (ef57_out) {
+        stage1 = Plan::MakePipe(
+            int64_t{cn} * tmp, std::move(stage1),
+            Plan::MakeConvertEf57(int64_t{cn} * an * bk, /*to_f64=*/true));
+      }
+      return Plan::MakePipe(
+          int64_t{cn} * tmp, std::move(stage1),
           Plan::MakeTranspose2D(w, bs, an, cn, tmp, ToBytes(a.db_bits)),
           padded_b);
     });
@@ -1197,13 +1235,23 @@ std::optional<Plan> TryEmitStaged3D(int in_bits, int out_bits,
   if (ak > 0 && b.count >= 8) {
     const int w = static_cast<int>(c.da_bits / 8);
     return tile_2d(b, w, [&](int cn, int bn, int64_t tmp, int bs) {
+      Plan stage2 = Plan::MakeLoop(
+          cn, tmp * 8, c.db_bits,
+          MakeDeinterleaveStrip(in_bits, elem_bytes, ak, ae, bn, a.db_bits));
+      if (ef57_in) {
+        stage2 = Plan::MakePipe(
+            int64_t{cn} * tmp,
+            Plan::MakeConvertEf57(int64_t{cn} * bn * ak, /*to_f64=*/false),
+            std::move(stage2));
+      }
       return Plan::MakePipe(
           int64_t{cn} * tmp,
           Plan::MakeTranspose2D(w, bs, cn, bn, ToBytes(b.da_bits), tmp),
-          Plan::MakeLoop(cn, tmp * 8, c.db_bits,
-                         MakeDeinterleaveStrip(in_bits, elem_bytes, ak, ae, bn,
-                                               a.db_bits)));
+          std::move(stage2));
     });
+  }
+  if (ef57_in || ef57_out) {
+    return std::nullopt;
   }
   if (bk > 0 && c.da_bits == a.count * in_bits &&
       DeinterleaveKernelIsFaster(elem_bytes, a.count)) {
@@ -1356,23 +1404,56 @@ Plan EmitUnpackTranspose(const TransposeAxes& axes, int bits, int64_t elems,
       });
 }
 
-// Emits a 2D transpose that first converts `a_elems / 2` input `double`s per
-// row into `a_elems` ef57 `float`s in scratch, then transposes into `b`.
-Plan EmitEf57Transpose(const TransposeAxes& axes) {
-  constexpr int kF32 = sizeof(float);
-  const int64_t ldb = ToBytes(axes.a.db_bits);
-  return TileTranspose(
-      kF32, axes, /*a_align=*/2, /*b_align=*/1,
-      [&](int bs, int a_elems, int b_elems) {
-        DCHECK_EQ(a_elems % 2, 0);
-        const int64_t scratch_lda = int64_t{a_elems} * kF32;
-        return Plan::MakePipe(
-            int64_t{b_elems} * scratch_lda,
-            Plan::MakeLoop(b_elems, axes.b.da_bits, scratch_lda * 8,
-                           Plan::MakeConvertEf57(a_elems / 2)),
-            Plan::MakeTranspose2D(kF32, bs, a_elems, b_elems, scratch_lda,
-                                  ldb));
-      });
+// Emits a 2D transpose paired with ef57 conversion (`floats` in {1, 2, 4}):
+// `!to_f64` converts input `double` rows into ef57 `float` scratch and runs
+// `Deinterleave` or `Transpose2D`; `to_f64` runs `Interleave` or `Transpose2D`
+// into scratch and converts ef57 `float` pairs to `double`.
+Plan EmitEf57Transpose(const TransposeAxes& axes, int64_t floats, bool to_f64) {
+  const int w = static_cast<int>(floats * sizeof(float));
+  if (floats <= 2) {
+    const LoopSpec& kl = to_f64 ? axes.b : axes.a;
+    const LoopSpec& ml = to_f64 ? axes.a : axes.b;
+    const int64_t m_stride = to_f64 ? axes.a.db_bits : axes.b.da_bits;
+    const int64_t k = kl.count;
+    if (k <= 4 && m_stride == k * w * 8 &&
+        CanUseInterleaveKernel(/*is_deinterleave=*/!to_f64, w * 8, k, ml.count,
+                               ml.padded_count)) {
+      const int64_t strip =
+          std::min(ml.count, kMaxPartialStripScratchBytes / (k * w));
+      return Tile1D(
+          ml.count, strip, strip * ml.da_bits, strip * ml.db_bits, [&](int n) {
+            const int64_t scratch = int64_t{n} * k * w;
+            Plan conv = Plan::MakeConvertEf57(int64_t{n} * k * floats, to_f64);
+            return to_f64 ? Plan::MakePipe(scratch,
+                                           Plan::MakeInterleave(
+                                               w * 8, static_cast<int>(k), n,
+                                               ToBytes(axes.b.da_bits)),
+                                           std::move(conv))
+                          : Plan::MakePipe(scratch, std::move(conv),
+                                           Plan::MakeDeinterleave(
+                                               w * 8, static_cast<int>(k), n,
+                                               ToBytes(axes.a.db_bits)));
+          });
+    }
+  }
+  const int a_align = (floats == 1 && !to_f64) ? 2 : 1;
+  const int b_align = (floats == 1 && to_f64) ? 2 : 1;
+  return TileTranspose(w, axes, a_align, b_align, [&](int bs, int a, int b) {
+    if (!to_f64) {
+      const int64_t row = int64_t{a} * w;
+      return Plan::MakePipe(
+          int64_t{b} * row,
+          Plan::MakeLoop(b, axes.b.da_bits, row * 8,
+                         Plan::MakeConvertEf57(a * floats, /*to_f64=*/false)),
+          Plan::MakeTranspose2D(w, bs, a, b, row, ToBytes(axes.a.db_bits)));
+    }
+    const int64_t row = int64_t{b} * w;
+    return Plan::MakePipe(
+        int64_t{a} * row,
+        Plan::MakeTranspose2D(w, bs, a, b, ToBytes(axes.b.da_bits), row),
+        Plan::MakeLoop(a, row * 8, axes.a.db_bits,
+                       Plan::MakeConvertEf57(b * floats, /*to_f64=*/true)));
+  });
 }
 
 // Rewrites a 1D `PackSubbyte` that ends mid-byte so the unused high bits of its
@@ -1564,7 +1645,7 @@ void DropRedundantFills(std::vector<Plan>& parts, uint8_t pad_byte) {
 //      with a vectorized kernel (`TryLowerTranspose`):
 //        - `Copy1D(1|2|4|8|16)` -> `Interleave`, `Deinterleave`, or tiled
 //          `Transpose2D`.
-//        - `PackSubbyte` / `UnpackSubbyte` / `ConvertEf57Elem` -> sub-byte
+//        - `PackSubbyte` / `UnpackSubbyte` / `ConvertEf57` -> sub-byte
 //          `Interleave`/`Deinterleave` when the pack width is 32 bits, or a
 //          `Pipe` through an L1 scratch tile pairing row-wise conversion with
 //          `Transpose2D` (and three-loop `Loop(c, Loop(x, Loop(y, leaf)))` ->
@@ -1660,17 +1741,19 @@ struct PlanOptimizer {
   std::optional<TransposeAxes> MatchAxes(const LoopSpec& x,
                                          std::optional<LoopSpec> y,
                                          int64_t a_bits, int64_t b_bits,
-                                         int a_align = 1) const {
+                                         int a_align = 1,
+                                         int b_align = 1) const {
     auto is_a = [&](const LoopSpec& s) {
       return s.da_bits == a_bits && s.count % a_align == 0 &&
              (s.count > 1 || a_is_tiled);
     };
     auto is_b = [&](const LoopSpec& s) {
-      return s.db_bits == b_bits && (s.count > 1 || b_is_tiled);
+      return s.db_bits == b_bits && s.count % b_align == 0 &&
+             (s.count > 1 || b_is_tiled);
     };
     if (!y.has_value()) {
       constexpr LoopSpec kSingle{1, 1, 0, 0};
-      if (is_a(x) && b_bits % 8 == 0) {
+      if (is_a(x) && b_bits % 8 == 0 && b_align == 1) {
         return TransposeAxes{x, kSingle, /*a_outer=*/true};
       }
       if (is_b(x) && a_bits % 8 == 0 && a_align == 1) {
@@ -1727,10 +1810,15 @@ struct PlanOptimizer {
       }
       return std::nullopt;
     }
-    if (std::holds_alternative<Plan::ConvertEf57Elem>(leaf.node)) {
-      if (auto axes = MatchAxes(x, y, /*a_bits=*/32, /*b_bits=*/32,
-                                /*a_align=*/2)) {
-        return EmitEf57Transpose(*axes);
+    if (const auto* ef57 = std::get_if<Plan::ConvertEf57>(&leaf.node);
+        ef57 != nullptr && ef57->floats <= 4 &&
+        std::has_single_bit(static_cast<uint64_t>(ef57->floats)) &&
+        (y.has_value() || ef57->floats == 1)) {
+      const int64_t bits = ef57->floats * 32;
+      const int a_align = (ef57->floats == 1 && !ef57->to_f64) ? 2 : 1;
+      const int b_align = (ef57->floats == 1 && ef57->to_f64) ? 2 : 1;
+      if (auto axes = MatchAxes(x, y, bits, bits, a_align, b_align)) {
+        return EmitEf57Transpose(*axes, ef57->floats, ef57->to_f64);
       }
     }
     return std::nullopt;
@@ -1741,6 +1829,7 @@ struct PlanOptimizer {
                                      const Plan& leaf) const {
     int in_bits = 0;
     int out_bits = 0;
+    Transformation xform = Transformation::kNone;
     if (const auto* copy = std::get_if<Plan::Copy1D>(&leaf.node);
         copy != nullptr && copy->bytes <= 4 &&
         std::has_single_bit(static_cast<uint64_t>(copy->bytes))) {
@@ -1753,13 +1842,20 @@ struct PlanOptimizer {
                u != nullptr && u->elems == 1) {
       in_bits = u->bits_per_element;
       out_bits = 8;
+    } else if (const auto* e = std::get_if<Plan::ConvertEf57>(&leaf.node);
+               e != nullptr && e->floats == 1) {
+      in_bits = out_bits = 32;
+      xform =
+          e->to_f64 ? Transformation::kEf57ToF64 : Transformation::kF64ToEf57;
     } else {
       return std::nullopt;
     }
+    const int a_align = (xform == Transformation::kF64ToEf57) ? 2 : 1;
+    const int b_align = (xform == Transformation::kEf57ToF64) ? 2 : 1;
     if (std::optional<TransposeAxes> axes =
-            MatchAxes(x, y, in_bits, out_bits)) {
+            MatchAxes(x, y, in_bits, out_bits, a_align, b_align)) {
       return TryEmitStaged3D(in_bits, out_bits, c, axes->a, axes->b, a_is_tiled,
-                             b_is_tiled, tile_padding);
+                             b_is_tiled, tile_padding, xform);
     }
     return std::nullopt;
   }
@@ -1950,13 +2046,10 @@ struct Planner {
   // no scratch buffer is required.
   int64_t scratch_size = 0;
 
-  // Transformations to apply to the input before transposition.
-  // Currently the only supported transformation is EF57 conversion, which is
-  // a pair-of-floats extended precision representation used on TPU. We
-  // support fusing transformations with the transpose for two reasons:
-  // (a) it makes sense to fuse cheap computations with a memory-bandwidth
-  //     bound transformation, and
-  // (b) it allows us to support non-trivial striding.
+  // Element transformation fused with the transpose: `kF64ToEf57` converts
+  // input `double`s to ef57 `float` pairs before transposing, `kEf57ToF64`
+  // converts ef57 `float` pairs back to `double` after transposing, and
+  // internal `kPackSubbyte` / `kUnpackSubbyte` pack or unpack sub-byte data.
   Transformation transformation = Transformation::kNone;
   int bits_per_element = 0;
 
@@ -2356,7 +2449,9 @@ struct ChunkPlanBuilder {
         case Transformation::kNone:
           return Plan::MakeCopy1D(plan.elem_size_in_bytes);
         case Transformation::kF64ToEf57:
-          return Plan{Plan::ConvertEf57Elem{}};
+          return Plan::MakeConvertEf57(1, /*to_f64=*/false);
+        case Transformation::kEf57ToF64:
+          return Plan::MakeConvertEf57(1, /*to_f64=*/true);
         case Transformation::kPackSubbyte:
           return Plan::MakePackSubbyte(plan.bits_per_element, 1);
         case Transformation::kUnpackSubbyte:
@@ -2781,6 +2876,7 @@ absl::StatusOr<FlattenedPlan> BuildTransposePlan(const PlanOptions& o) {
     case Transformation::kNone:
       break;
     case Transformation::kF64ToEf57:
+    case Transformation::kEf57ToF64: {
       if (o.dest_bits_per_element.has_value() ||
           o.src_bits_per_element.has_value()) {
         return InvalidArgument(
@@ -2791,15 +2887,53 @@ absl::StatusOr<FlattenedPlan> BuildTransposePlan(const PlanOptions& o) {
             "EF57 conversion requires a element size of %d bytes, got %d",
             sizeof(float), o.elem_size_in_bytes);
       }
-      if (plan.a_dims.empty() || plan.a_dims.back() % 2 != 0 ||
-          InnermostStride(ndim - 1, plan.lda, plan.a_tilings) !=
-              sizeof(float)) {
-        return InvalidArgument(
-            "EF57 conversion requires a stride-%d dimension whose size is a "
-            "multiple of 2",
-            sizeof(float));
+      const bool to_f64 = (plan.transformation == Transformation::kEf57ToF64);
+      auto make_ef57_dim_error = [to_f64]() {
+        return to_f64
+                   ? InvalidArgument(
+                         "EF57-to-F64 conversion requires a stride-%d "
+                         "innermost output dimension whose size is a multiple "
+                         "of 2",
+                         sizeof(float))
+                   : InvalidArgument(
+                         "F64-to-EF57 conversion requires a stride-%d input "
+                         "dimension whose size is a multiple of 2",
+                         sizeof(float));
+      };
+      if (plan.a_dims.empty()) {
+        return make_ef57_dim_error();
+      }
+      const int paired_dim = to_f64 ? plan.permutation.back() : (ndim - 1);
+      const int b_paired_dim = to_f64 ? (ndim - 1)
+                                      : static_cast<int>(InversePermutation(
+                                            plan.permutation)[paired_dim]);
+      int64_t paired_stride = 0;
+      if (!to_f64) {
+        paired_stride = InnermostStride(paired_dim, plan.lda, plan.a_tilings);
+      } else {
+        std::vector<int64_t> b_dims = Permute(plan.a_dims, plan.permutation);
+        absl::InlinedVector<absl::InlinedVector<int64_t, 4>, 3> temp_ldb;
+        ComputeStrides(plan.elem_size_in_bytes, b_dims, plan.b_tilings,
+                       temp_ldb);
+        paired_stride = InnermostStride(b_paired_dim, temp_ldb, plan.b_tilings);
+      }
+      if (plan.a_dims[paired_dim] % 2 != 0 || paired_stride != sizeof(float)) {
+        return make_ef57_dim_error();
+      }
+      for (const auto& t : plan.a_tilings) {
+        if (t[paired_dim] > 1 && t[paired_dim] % 2 != 0) {
+          return InvalidArgument(
+              "EF57 conversion requires even tiling on the paired dimension");
+        }
+      }
+      for (const auto& t : plan.b_tilings) {
+        if (t[b_paired_dim] > 1 && t[b_paired_dim] % 2 != 0) {
+          return InvalidArgument(
+              "EF57 conversion requires even tiling on the paired dimension");
+        }
       }
       break;
+    }
     case Transformation::kPackSubbyte:
       ABSL_RETURN_IF_ERROR(validate_subbyte(
           "Pack", "dest_bits_per_element", o.dest_bits_per_element,
@@ -3005,29 +3139,40 @@ absl::Status Planner::Initialize() {
   // `elem_size_in_bytes` (for example, `bf16[1, 768]` with `(2, 128)(2, 1)`),
   // so vectorized interleave/deinterleave runs across the 768 elements instead
   // of 768 1-element `memcpy` calls.
-  auto find_stride1_loop = [&](int64_t Loop::* stride) {
+  auto find_stride1_loop = [&](int64_t Loop::* stride, int required_align) {
     int fallback = -1;
+    int any = -1;
     for (int i = static_cast<int>(loop_order.size()) - 1; i >= 0; --i) {
       if (loop_order[i].unit_size == 1 &&
           loop_order[i].*stride == elem_size_in_bytes) {
-        if (MaxValidTripCount(loop_order[i], loop_order, group_bounds) > 1) {
+        const int64_t trip =
+            MaxValidTripCount(loop_order[i], loop_order, group_bounds);
+        if (trip > 1 && trip % required_align == 0) {
           return i;
         }
-        if (fallback < 0) {
+        if (fallback < 0 && trip % required_align == 0) {
           fallback = i;
+        }
+        if (any < 0) {
+          any = i;
         }
       }
     }
-    return fallback;
+    return fallback >= 0 ? fallback : any;
   };
-  int loop_b_idx = find_stride1_loop(&Loop::ldb);
+  const int b_req_align =
+      (transformation == Transformation::kEf57ToF64) ? 2 : 1;
+  const int a_req_align =
+      (transformation == Transformation::kF64ToEf57) ? 2 : 1;
+  int loop_b_idx = find_stride1_loop(&Loop::ldb, b_req_align);
   CHECK_GE(loop_b_idx, 0);
 
-  int loop_a_idx =
-      (loop_order[loop_b_idx].lda == elem_size_in_bytes &&
-       MaxValidTripCount(loop_order[loop_b_idx], loop_order, group_bounds) > 1)
-          ? loop_b_idx
-          : find_stride1_loop(&Loop::lda);
+  const int64_t b_trip =
+      MaxValidTripCount(loop_order[loop_b_idx], loop_order, group_bounds);
+  int loop_a_idx = (loop_order[loop_b_idx].lda == elem_size_in_bytes &&
+                    b_trip > 1 && b_trip % a_req_align == 0)
+                       ? loop_b_idx
+                       : find_stride1_loop(&Loop::lda, a_req_align);
 
   // Returns true if every row/tile of the sub-byte buffer starts on a whole
   // byte boundary, so the inner transpose loops can pack or unpack in place.
@@ -3089,13 +3234,22 @@ absl::Status Planner::Initialize() {
   const int output_elements_per_byte =
       (transformation == Transformation::kPackSubbyte) ? (8 / bits_per_element)
                                                        : 1;
-  if (loop_a_idx == loop_b_idx) {
-    if (transformation == Transformation::kF64ToEf57) {
-      return InvalidArgument(
-          "Memcpy-based plans cannot be used with transformations.");
+  auto element_alignment = [&](bool for_output) -> int {
+    if (for_output) {
+      if (transformation == Transformation::kEf57ToF64) {
+        return 2;
+      }
+      return output_elements_per_byte;
     }
-    loop_order[loop_a_idx].inc =
-        std::max(input_elements_per_byte, output_elements_per_byte);
+    if (transformation == Transformation::kF64ToEf57) {
+      return 2;
+    }
+    return input_elements_per_byte;
+  };
+  const int input_align = element_alignment(/*for_output=*/false);
+  const int output_align = element_alignment(/*for_output=*/true);
+  if (loop_a_idx == loop_b_idx) {
+    loop_order[loop_a_idx].inc = std::max(input_align, output_align);
   } else {
     const int64_t cacheline_elems =
         std::max<int64_t>(1, kMaxOuterBlockSizeBytes / elem_size_in_bytes);
@@ -3103,12 +3257,9 @@ absl::Status Planner::Initialize() {
       const int64_t trip = MaxValidTripCount(l, loop_order, group_bounds);
       l.inc = RoundUpTo<int64_t>(std::min(trip, cacheline_elems), align);
     };
-    align_axis(loop_order[loop_b_idx], output_elements_per_byte);
+    align_axis(loop_order[loop_b_idx], output_align);
     if (loop_a_idx >= 0) {
-      const int64_t a_align = (transformation == Transformation::kF64ToEf57)
-                                  ? 2
-                                  : input_elements_per_byte;
-      align_axis(loop_order[loop_a_idx], a_align);
+      align_axis(loop_order[loop_a_idx], input_align);
     }
   }
 
@@ -3175,6 +3326,11 @@ absl::Status Planner::Initialize() {
       std::string s = "thread:\n";
       chunk_plan.Format(/*indent=*/4, &s);
       vlog_plans.push_back(std::move(s));
+    }
+    if (HasUnpairedEf57(chunk_plan)) {
+      return InvalidArgument(
+          "EF57 conversion could not pair float elements for the requested "
+          "layout");
     }
     const int64_t chunk_scratch = FlattenPlan(chunk_plan, chunk_ops[chunk_id]);
     scratch_size = std::max(scratch_size, chunk_scratch);
@@ -3730,6 +3886,9 @@ std::string Planner::ToString(
       break;
     case Transformation::kF64ToEf57:
       transformation_str = "ef57";
+      break;
+    case Transformation::kEf57ToF64:
+      transformation_str = "ef57_to_f64";
       break;
     case Transformation::kPackSubbyte:
       transformation_str = absl::StrCat("pack(", bits_per_element, ")");
