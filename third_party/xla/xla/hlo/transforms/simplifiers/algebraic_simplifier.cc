@@ -5566,7 +5566,10 @@ absl::Status AlgebraicSimplifierVisitor::HandleLog(HloInstruction* log) {
                                            non_zero_b));
   }
 
-  if (Match(log, m::Log(m::Sqrt(m::Op(&a))))) {
+  // Skip rewriting log of sqrt or rsqrt when the operand carries
+  // result_accuracy, as folding out sqrt or rsqrt would drop that attribute.
+  if (!log->operand(0)->has_result_accuracy() &&
+      Match(log, m::Log(m::Sqrt(m::Op(&a))))) {
     auto new_log = log->AddInstruction(
         HloInstruction::CreateUnary(log->shape(), HloOpcode::kLog, a));
     return ReplaceWithNewInstruction(
@@ -5574,7 +5577,8 @@ absl::Status AlgebraicSimplifierVisitor::HandleLog(HloInstruction* log) {
                                           new_log, MakeScalarLike(log, 0.5)));
   }
 
-  if (Match(log, m::Log(m::Rsqrt(m::Op(&a))))) {
+  if (!log->operand(0)->has_result_accuracy() &&
+      Match(log, m::Log(m::Rsqrt(m::Op(&a))))) {
     auto new_log = log->AddInstruction(
         HloInstruction::CreateUnary(log->shape(), HloOpcode::kLog, a));
     return ReplaceWithNewInstruction(
