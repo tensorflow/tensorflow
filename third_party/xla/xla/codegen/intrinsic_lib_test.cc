@@ -15,6 +15,7 @@ limitations under the License.
 
 #include "xla/codegen/intrinsic_lib.h"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <memory>
@@ -24,11 +25,14 @@ limitations under the License.
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include "absl/container/flat_hash_set.h"
+#include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_join.h"
 #include "absl/strings/string_view.h"
 #include "absl/strings/substitute.h"
 #include "llvm/Analysis/TargetLibraryInfo.h"
+#include "llvm/IR/Function.h"
 #include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/Verifier.h"
@@ -388,6 +392,89 @@ TEST(IntrinsicLibTest, CppGenIntrinsicLibraryPreservesNoInline) {
   // A linked module containing noinline functions must remain valid after
   // LinkIntoModule and not have alwaysinline attached to them.
   EXPECT_FALSE(llvm::verifyModule(dst_module, &llvm::errs()));
+}
+
+TEST(IntrinsicLibTest, DefineIntrinsicFunctionsLinksCppGenOnDemand) {
+  if (!AreCppGenIntrinsicsAvailable()) {
+    GTEST_SKIP();
+  }
+  IntrinsicOptions options;
+  options.device_type = DeviceType::kIntelCpu;
+  auto define_single_call = [&](absl::string_view ir) {
+    llvm::LLVMContext context;
+    std::unique_ptr<llvm::Module> module = ParseEmbeddedBitcode(context, ir);
+    IntrinsicFunctionLib lib(options);
+    lib.Vectorizations();
+    lib.DefineIntrinsicFunctions(*module);
+    EXPECT_FALSE(llvm::verifyModule(*module, &llvm::errs()));
+    std::vector<std::string> defined_names;
+    for (const llvm::Function& fn : *module) {
+      if (!fn.isDeclaration()) {
+        defined_names.push_back(fn.getName().str());
+      }
+    }
+    return defined_names;
+  };
+
+  // Non-CppGen intrinsic (`exp`, which uses `ldexp`) must not pull in any
+  // CppGen functions.
+  EXPECT_THAT(
+      define_single_call(R"(
+    declare <4 x double> @xla.exp.v4f64(<4 x double>)
+    define <4 x double> @kernel(<4 x double> %x) {
+      %r = call <4 x double> @xla.exp.v4f64(<4 x double> %x)
+      ret <4 x double> %r
+    }
+  )"),
+      UnorderedElementsAre("kernel", "xla.exp.v4f64", "xla.ldexp.v4f64.v4i32"));
+
+  // Every unary intrinsic exposed by `Vectorizations()` must be defined on
+  // demand without pulling in sibling widths or unrelated `xla.*` intrinsics
+  // (catches drift between `intrinsic_declarations.h` and
+  // `GetCppGenLibraries`).
+  IntrinsicFunctionLib lib(options);
+  absl::flat_hash_set<std::string> tested;
+  for (const llvm::VecDesc& desc : lib.Vectorizations()) {
+    std::string name = desc.getScalarFnName().str();
+    if (!tested.insert(name).second ||
+        std::count(name.begin(), name.end(), '.') != 2) {
+      continue;
+    }
+    absl::string_view ir_type;
+    if (absl::EndsWith(name, ".f32")) {
+      ir_type = "float";
+    } else if (absl::EndsWith(name, ".f64")) {
+      ir_type = "double";
+    } else {
+      continue;
+    }
+    SCOPED_TRACE(name);
+    std::string ir = absl::Substitute(
+        R"(
+          declare $0 @$1($0)
+          define $0 @kernel($0 %x) {
+            %r = call $0 @$1($0 %x)
+            ret $0 %r
+          }
+        )",
+        ir_type, name);
+    std::vector<std::string> defined = define_single_call(ir);
+    EXPECT_THAT(defined, Contains(name));
+    for (const std::string& fn_name : defined) {
+      if (fn_name == "kernel" || fn_name == name) {
+        continue;
+      }
+      if (absl::StartsWith(fn_name, "xla.")) {
+        EXPECT_TRUE(absl::StartsWith(name, "xla.exp.") &&
+                    absl::StartsWith(fn_name, "xla.ldexp."))
+            << "unexpected extra intrinsic " << fn_name << " pulled in by "
+            << name;
+      }
+    }
+  }
+  EXPECT_THAT(tested,
+              IsSupersetOf({"xla.atan.f32", "xla.exp2.f32", "xla.expm1.f32",
+                            "xla.sin.f32", "xla.sinh.f32", "xla.log.f32"}));
 }
 
 }  // namespace

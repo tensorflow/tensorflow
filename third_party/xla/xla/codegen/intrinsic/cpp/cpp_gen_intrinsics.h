@@ -17,10 +17,11 @@ limitations under the License.
 #define XLA_CODEGEN_INTRINSIC_CPP_CPP_GEN_INTRINSICS_H_
 
 #include <memory>
-#include <string>
 #include <vector>
 
+#include "absl/algorithm/container.h"
 #include "absl/strings/string_view.h"
+#include "absl/types/span.h"
 #include "llvm/IR/Attributes.h"
 #include "llvm/IR/DerivedTypes.h"
 #include "llvm/IR/Function.h"
@@ -37,7 +38,7 @@ namespace xla::codegen {
 // Helper to parse embedded bitcode into a module.
 // Wraps llvm::parseIR and handles initialization of MemoryBuffer.
 std::unique_ptr<llvm::Module> ParseEmbeddedBitcode(
-    llvm::LLVMContext& context, const std::string& bitcode,
+    llvm::LLVMContext& context, absl::string_view bitcode,
     absl::string_view source_name = "embedded_module");
 
 // Returns true if the C++ bitcode intrinsics were compiled and are available.
@@ -58,19 +59,32 @@ llvm::Function* GetCppGenFunction(llvm::Module* module, absl::string_view name,
 
 class CppGenIntrinsicLibrary {
  public:
-  explicit CppGenIntrinsicLibrary(const std::string& ir_text,
-                                  absl::string_view source_name)
-      : ir_text_(ir_text), source_name_(source_name) {}
+  // `ir_text`, `source_name`, and `handled_functions` must outlive this object.
+  explicit CppGenIntrinsicLibrary(
+      absl::string_view ir_text, absl::string_view source_name,
+      absl::Span<const absl::string_view> handled_functions = {})
+      : ir_text_(ir_text),
+        source_name_(source_name),
+        handled_functions_(handled_functions) {}
 
-  // Links the CppGen library into the given module. This will insert all
-  // of the function definitions in the ir_text into the dst_module and set
-  // internal linkage and the alwaysinline attribute on each of them so they
-  // can be inlined and removed later.
+  bool HandlesFunction(absl::string_view function_name) const {
+    return absl::c_linear_search(handled_functions_, function_name);
+  }
+
+  // Links all function definitions in `ir_text_` into `dst_module` and sets
+  // internal linkage and the alwaysinline attribute on each of them.
   void LinkIntoModule(llvm::Module& dst_module) const;
 
+  // Lazily materializes and links only `function_names` (plus their transitive
+  // internal callees and globals) from `ir_text_` into `dst_module`.
+  void LinkFunctionsIntoModule(
+      llvm::Module& dst_module,
+      absl::Span<const absl::string_view> function_names) const;
+
  private:
-  std::string ir_text_;
-  std::string source_name_;
+  absl::string_view ir_text_;
+  absl::string_view source_name_;
+  absl::Span<const absl::string_view> handled_functions_;
 };
 
 }  // namespace xla::codegen
