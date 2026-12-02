@@ -14,7 +14,7 @@
 * **Intel oneDNN v3.14.1:** Upgraded Intel oneDNN to v3.14.1 with optimized convolution and transpose kernels.
 * **Stable Keras Dependency:** Pinned stable `keras >= 3.12.0` (replacing `keras-nightly`).
 * `tf.lite`:
-  * Adds support for QUI4 (Quantized Unsigned 4-bit) in the `Dequantize` operator.
+  * Adds support for `QUI4` (Quantized Unsigned 4-bit) in the `Dequantize` operator.
   * Adds support for FP16 and BF16 in the `Unpack` operator.
   * Adds support for FP16 in the `Transpose` and `DynamicUpdateSlice` operators.
   * `Transpose` now supports up to 8D tensors.
@@ -32,7 +32,7 @@
 * **`tf.image.adjust_contrast`:** Registers the missing Python gradient for `AdjustContrastv2` so it can be differentiated with `GradientTape`. Fixes [#126083](https://github.com/tensorflow/tensorflow/issues/126083).
 * **`tf.nn.softsign`:** Fixes second-order gradients of `tf.nn.softsign`.
 * **`tf.math.reciprocal`:** Constrains XLA registration of `Reciprocal` and `Inv` to device-supported types so `jit_compile=True` no longer silently accepts integer inputs. Fixes [#126414](https://github.com/tensorflow/tensorflow/issues/126414).
-* **`tf.experimental.numpy`:** `isclose` and `allclose` now apply `rtol`/`atol` to integer inputs, matching NumPy.
+* **`tf.experimental.numpy`:** `isclose` and `allclose` now apply `rtol` and `atol` to integer inputs, matching NumPy, instead of comparing with pure equality. The comparison stays in integer arithmetic; combining integer inputs with floating-point tolerances (including the defaults) now raises an error unless automatic type promotion is enabled, which keeps the cost of promotion opt-in.
 * **`tf.image.non_max_suppression`:** Fixes a segmentation fault under `jit_compile=True` when `boxes` and `scores` are empty. Fixes [#117245](https://github.com/tensorflow/tensorflow/issues/117245).
 
 ## Thanks to our Contributors
