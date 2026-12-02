@@ -2936,12 +2936,10 @@ absl::StatusOr<HloInstruction*> PartitionDotGroupOnContractingImpl(
           [&](const PartitionedHloMaybeMX& l, const PartitionedHloMaybeMX& r,
               SpmdBuilder* b,
               const Window& conv_window) -> absl::StatusOr<HloInstruction*> {
-    // inner_creator will become create_sharded_dot's operator() target. Call
-    // create_sharded_dot's original CreateSharded function here by setting
-    // call_custom_create_sharded to false.
-    ABSL_ASSIGN_OR_RETURN(auto inner_dot,
-                     create_sharded_dot(l, r, b, conv_window,
-                                        /*call_custom_create_sharded=*/false));
+    // Invoke create_sharded_dot with custom creation enabled so nested
+    // contracting groups chain any outer custom creator instead of dropping it.
+    ABSL_ASSIGN_OR_RETURN(HloInstruction * inner_dot,
+                     create_sharded_dot(l, r, b, conv_window));
     HloInstruction* result = inner_dot;
     if (!output_slice_dims.empty()) {
       // Create an AllReduce along slice dims first to allow a reduce-scatter.
@@ -3010,9 +3008,10 @@ absl::StatusOr<HloInstruction*> PartitionDotGroupOnContractingImpl(
   }
   int new_num_windowed_loops = windowed_dot_general_loops->size();
 
-  // create_sharded_dot's operator() will call inner_creator instead of
-  // its CreateSharded function.
-  create_sharded_dot.SetCustomCreateSharded(std::move(inner_creator));
+  // Pass a copy with inner_creator installed so recursive PartitionDot calls
+  // neither overwrite create_sharded_dot in place nor leak on null fallbacks.
+  CreateShardedFunctor next_create_sharded_dot = create_sharded_dot;
+  next_create_sharded_dot.SetCustomCreateSharded(std::move(inner_creator));
 
   ABSL_ASSIGN_OR_RETURN(
       auto inner_dot,
@@ -3023,7 +3022,7 @@ absl::StatusOr<HloInstruction*> PartitionDotGroupOnContractingImpl(
                        rhs, GetPerGroupBaseShape(rhs_grouped, rhs.base_shape()),
                        inner_state),
                    inner_output_base_shape, inner_output_sharding, dims_mapping,
-                   num_partitions / group_count, create_sharded_dot,
+                   num_partitions / group_count, next_create_sharded_dot,
                    conv_window, module, original_hlo, options, b,
                    windowed_dot_general_loops, visitor));
 

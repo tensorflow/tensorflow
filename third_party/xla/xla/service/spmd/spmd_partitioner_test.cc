@@ -20,6 +20,7 @@ limitations under the License.
 #include <iostream>
 #include <limits>
 #include <memory>
+#include <numeric>
 #include <optional>
 #include <string>
 #include <tuple>
@@ -14467,6 +14468,126 @@ ENTRY entry {
                                       op::DynamicSlice(rhs, _, _, _))));
   const auto root = module->entry_computation()->root_instruction();
   EXPECT_THAT(root, op::AllReduce(op::AllReduce(dot)));
+}
+
+TEST_P(SpmdPartitioningTest, DotNestedContractingGroupsPreserveOuterReduction) {
+  auto verify = [&](absl::string_view hlo, bool fast_windowed) {
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> ref,
+                         ParseAndReturnVerifiedModule(hlo));
+    const HloComputation* ref_entry = ref->entry_computation();
+    Literal p0_full(ref_entry->parameter_instruction(0)->shape());
+    Literal p1_full(ref_entry->parameter_instruction(1)->shape());
+    std::iota(p0_full.data<float>().begin(), p0_full.data<float>().end(), 1.0f);
+    std::iota(p1_full.data<float>().begin(), p1_full.data<float>().end(), 2.0f);
+    HloEvaluator evaluator;
+    ASSERT_OK_AND_ASSIGN(Literal expected_full,
+                         evaluator.Evaluate(*ref, {&p0_full, &p1_full}));
+    SpmdPartitionerOptions opts;
+    opts.choose_faster_windowed_einsum_over_mem = fast_windowed;
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> mod,
+                         PartitionComputation(hlo, 16, opts));
+    EXPECT_EQ(
+        NumOfInstructions(mod->entry_computation(), HloOpcode::kAllReduce), 2);
+    auto slice_shards = [&](const HloInstruction* inst, const Literal& full) {
+      std::vector<Literal> shards(16);
+      EXPECT_OK(inst->sharding().EachTile(
+          full.shape().dimensions(),
+          [&](int64_t dev, auto offsets, auto limits) {
+            shards[dev] = full.Slice(offsets, limits);
+          }));
+      return shards;
+    };
+    auto p0_shards = slice_shards(ref_entry->parameter_instruction(0), p0_full);
+    auto p1_shards = slice_shards(ref_entry->parameter_instruction(1), p1_full);
+    auto expected_shards =
+        slice_shards(ref_entry->root_instruction(), expected_full);
+    std::vector<std::unique_ptr<HloModule>> devs(16);
+    std::vector<HloComputation*> entries(16);
+    for (int64_t dev = 0; dev < 16; ++dev) {
+      entries[dev] = (devs[dev] = mod->Clone())->entry_computation();
+      for (HloInstruction* inst : entries[dev]->MakeInstructionPostOrder()) {
+        if (inst->opcode() == HloOpcode::kPartitionId) {
+          ASSERT_OK(entries[dev]->ReplaceWithNewInstruction(
+              inst, HloInstruction::CreateConstant(
+                        LiteralUtil::CreateR0<uint32_t>(dev))));
+        }
+      }
+    }
+    while (true) {
+      auto post0 = entries[0]->MakeInstructionPostOrder();
+      auto it = absl::c_find_if(
+          post0,
+          HloPredicateIsOp<HloOpcode::kCollectivePermute, HloOpcode::kAllGather,
+                           HloOpcode::kAllReduce>);
+      if (it == post0.end()) {
+        break;
+      }
+      const HloInstruction* op = *it;
+      const int64_t idx = it - post0.begin();
+      std::vector<Literal> src(16);
+      for (int64_t dev = 0; dev < 16; ++dev) {
+        HloComputation* entry = entries[dev];
+        ASSERT_OK_AND_ASSIGN(
+            src[dev],
+            evaluator.Evaluate(
+                entry->MakeInstructionPostOrder()[idx]->mutable_operand(0), {},
+                true,
+                {{entry->parameter_instruction(0), &p0_shards[dev]},
+                 {entry->parameter_instruction(1), &p1_shards[dev]}}));
+      }
+      auto replace_with_constant = [&](int64_t dev, Literal val) {
+        ASSERT_OK(entries[dev]->ReplaceWithNewInstruction(
+            entries[dev]->MakeInstructionPostOrder()[idx],
+            HloInstruction::CreateConstant(std::move(val))));
+      };
+      if (op->opcode() == HloOpcode::kCollectivePermute) {
+        for (const auto& [src_id, dst_id] : op->source_target_pairs()) {
+          replace_with_constant(dst_id, src[src_id].Clone());
+        }
+        continue;
+      }
+      for (const auto& group : op->device_list()->flattened_replica_groups()) {
+        Literal result(op->shape());
+        ASSERT_OK(result.Populate<float>([&](absl::Span<const int64_t> index) {
+          if (op->opcode() == HloOpcode::kAllGather) {
+            int64_t ag_dim = op->dimensions(0);
+            int64_t shard_size = src[group[0]].shape().dimensions(ag_dim);
+            DimensionVector slice_idx(index.begin(), index.end());
+            slice_idx[ag_dim] %= shard_size;
+            return src[group[index[ag_dim] / shard_size]].Get<float>(slice_idx);
+          }
+          return absl::c_accumulate(
+              group, 0.0f, [&](float sum, int64_t member) {
+                return sum + src[member].Get<float>(index);
+              });
+        }));
+        for (int64_t member : group) {
+          replace_with_constant(member, result.Clone());
+        }
+      }
+    }
+    for (int64_t dev = 0; dev < 16; ++dev) {
+      ASSERT_OK_AND_ASSIGN(
+          Literal out,
+          evaluator.Evaluate(*devs[dev], {&p0_shards[dev], &p1_shards[dev]}));
+      EXPECT_EQ(out, expected_shards[dev]) << "device " << dev;
+    }
+  };
+  for (absl::string_view hlo : {R"hlo(HloModule m
+ENTRY e {
+  %l = f32[2,2,2] parameter(0), sharding={devices=[2,2,2,2]<=[2,2,2,2]T(1,0,3,2) last_tile_dim_replicate}
+  %r = f32[2,2,8] parameter(1), sharding={devices=[2,1,8]<=[16]}
+  ROOT %d = f32[2,8] dot(%l, %r), lhs_contracting_dims={1,2}, rhs_contracting_dims={0,1}, sharding={devices=[2,1,8]<=[2,2,2,2]T(2,0,1,3) last_tile_dim_replicate}
+})hlo",
+                                R"hlo(HloModule m
+ENTRY e {
+  %l = f32[2,4,2] parameter(0), sharding={devices=[2,4,2]<=[4,2,2]T(1,0,2)}
+  %r = f32[4,2,8] parameter(1), sharding={devices=[4,1,4]<=[16]}
+  ROOT %d = f32[2,8] dot(%l, %r), lhs_contracting_dims={1,2}, rhs_contracting_dims={0,1}, sharding={devices=[2,4,2]<=[4,2,2]T(1,0,2) last_tile_dim_replicate}
+})hlo"}) {
+    verify(hlo, /*fast_windowed=*/false);
+    verify(hlo, /*fast_windowed=*/true);
+  }
 }
 
 TEST_P(SpmdPartitioningTest, DotNonContractingPartialMatchContractingMatch) {
