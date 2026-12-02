@@ -17,14 +17,18 @@ limitations under the License.
 
 #include <cstdint>
 #include <functional>
+#include <initializer_list>
 #include <memory>
 #include <string>
+#include <utility>
 
 #include "absl/algorithm/container.h"
 #include "absl/status/status_macros.h"
+#include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
+#include "absl/strings/substitute.h"
 #include "xla/backends/cpu/codegen/target_machine_features.h"
 #include "xla/backends/cpu/codegen/target_machine_test_base.h"
 #include "xla/hlo/ir/hlo_instruction.h"
@@ -1522,6 +1526,426 @@ TEST_F(ParallelTaskAssignmentTest,
                        ParseAndReturnVerifiedModule(hlo_string));
   ASSERT_OK_AND_ASSIGN(bool changed, RunParallelTaskAssigner(m.get()));
   EXPECT_TRUE(changed);
+}
+
+std::string MakeR1ScatterFusionHlo(absl::string_view type, int64_t num_bins,
+                                   int64_t num_updates,
+                                   absl::string_view reducer_op, bool unique,
+                                   absl::string_view layout_suffix = "") {
+  std::string body;
+  if (reducer_op == "overwrite") {
+    body = absl::Substitute("ROOT r = $0[] copy(rhs)", type);
+  } else if (reducer_op == "swapped_subtract") {
+    body = absl::Substitute("ROOT r = $0[] subtract(rhs, lhs)", type);
+  } else if (reducer_op == "rhs_plus_rhs") {
+    body = absl::Substitute("ROOT r = $0[] add(rhs, rhs)", type);
+  } else {
+    body = absl::Substitute("ROOT r = $0[] $1(lhs, rhs)", type, reducer_op);
+  }
+  return absl::Substitute(
+      R"hlo(
+    HloModule scatter
+    reducer {
+      lhs = $0[] parameter(0)
+      rhs = $0[] parameter(1)
+      $4
+    }
+    wrapped_scatter {
+      op = $0[$1]{0$5} parameter(0)
+      idx = s32[$2,1]{1,0} parameter(1)
+      upd = $0[$2,1]{1,0$5} parameter(2)
+      ROOT s = $0[$1]{0$5} scatter(op, idx, upd),
+        update_window_dims={1}, inserted_window_dims={},
+        scatter_dims_to_operand_dims={0}, index_vector_dim=1,
+        unique_indices=$3, to_apply=reducer
+    }
+    ENTRY main {
+      p0 = $0[$1]{0$5} parameter(0)
+      p1 = s32[$2,1]{1,0} parameter(1)
+      p2 = $0[$2,1]{1,0$5} parameter(2)
+      ROOT f = $0[$1]{0$5} fusion(p0, p1, p2),
+        kind=kLoop, calls=wrapped_scatter
+    }
+  )hlo",
+      type, num_bins, num_updates, unique ? "true" : "false", body,
+      layout_suffix);
+}
+
+TEST_F(ParallelTaskAssignmentTest,
+       ScatterDefaultPolicyPreservesDeterminismAndCapsCpuCost) {
+  auto tasks_for = [&](absl::string_view hlo, int64_t max_parallelism = 64,
+                       const cpu::TargetMachineFeatures* tmf =
+                           nullptr) -> absl::StatusOr<int64_t> {
+    ABSL_ASSIGN_OR_RETURN(std::unique_ptr<HloModule> module,
+                     ParseAndReturnVerifiedModule(hlo));
+    ABSL_ASSIGN_OR_RETURN(
+        bool changed,
+        RunParallelTaskAssigner(
+            module.get(), max_parallelism,
+            tmf != nullptr ? tmf : target_machine_features_.get()));
+    if (!changed) {
+      return int64_t{1};
+    }
+    return GetAssignedPartitions(
+        module->entry_computation()->root_instruction());
+  };
+
+  // All non unique floating point, complex, and overwrite scatters stay at 1
+  // workgroup by default so CPU execution remains reproducible across runs.
+  for (absl::string_view fp_or_complex :
+       {"bf16", "f16", "f32", "f64", "c64", "c128"}) {
+    EXPECT_THAT(tasks_for(MakeR1ScatterFusionHlo(fp_or_complex, 65536, 1048576,
+                                                 "add", /*unique=*/false)),
+                absl_testing::IsOkAndHolds(1))
+        << fp_or_complex;
+    EXPECT_THAT(tasks_for(MakeR1ScatterFusionHlo(fp_or_complex, 8388608, 524288,
+                                                 "add", /*unique=*/false)),
+                absl_testing::IsOkAndHolds(1))
+        << fp_or_complex;
+  }
+  for (absl::string_view ovw_type : {"pred", "s32", "f32", "c128"}) {
+    EXPECT_THAT(tasks_for(MakeR1ScatterFusionHlo(
+                    ovw_type, 2097152, 524288, "overwrite", /*unique=*/false)),
+                absl_testing::IsOkAndHolds(1))
+        << ovw_type;
+  }
+
+  // Unique index scatters: tiny scatters, packed sub byte types, and dense
+  // cache resident sub cache line read modify write scatters (false sharing)
+  // stay single threaded, whereas unique overwrites and sparse or DRAM
+  // resident unique read modify write scatters parallelize within the memory
+  // bandwidth task cap on a 64 core host.
+  for (auto [bins, updates] :
+       std::initializer_list<std::pair<int64_t, int64_t>>{{65536, 4096},
+                                                          {65536, 32768},
+                                                          {262144, 262144},
+                                                          {2097152, 2097152}}) {
+    EXPECT_THAT(tasks_for(MakeR1ScatterFusionHlo("f32", bins, updates, "add",
+                                                 /*unique=*/true)),
+                absl_testing::IsOkAndHolds(1))
+        << bins << "/" << updates;
+  }
+  ASSERT_OK_AND_ASSIGN(
+      int64_t unique_f32_ovw,
+      tasks_for(MakeR1ScatterFusionHlo("f32", 2097152, 2097152, "overwrite",
+                                       /*unique=*/true)));
+  EXPECT_GE(unique_f32_ovw, 4);
+  EXPECT_LE(unique_f32_ovw, 12);
+
+  ASSERT_OK_AND_ASSIGN(int64_t unique_f32_sparse_add,
+                       tasks_for(MakeR1ScatterFusionHlo(
+                           "f32", 4194304, 262144, "add", /*unique=*/true)));
+  EXPECT_GE(unique_f32_sparse_add, 4);
+  EXPECT_LE(unique_f32_sparse_add, 12);
+
+  ASSERT_OK_AND_ASSIGN(
+      int64_t unique_f32_dram_add,
+      tasks_for(MakeR1ScatterFusionHlo("f32", 33554432, 33554432, "add",
+                                       /*unique=*/true)));
+  EXPECT_GE(unique_f32_dram_add, 4);
+  EXPECT_LE(unique_f32_dram_add, 12);
+
+  ASSERT_OK_AND_ASSIGN(
+      int64_t unique_c128_ovw,
+      tasks_for(MakeR1ScatterFusionHlo("c128", 524288, 524288, "overwrite",
+                                       /*unique=*/true)));
+  EXPECT_GE(unique_c128_ovw, 4);
+  EXPECT_LE(unique_c128_ovw, 12);
+
+  EXPECT_THAT(
+      tasks_for(MakeR1ScatterFusionHlo("s4", 2097152, 2097152, "overwrite",
+                                       /*unique=*/true, ":E(4)")),
+      absl_testing::IsOkAndHolds(1));
+
+  // Non unique exact integer histograms: contended and L3 resident histograms
+  // remain single threaded, whereas DRAM resident histograms parallelize within
+  // the memory bandwidth cap without spinning up all 64 cores.
+  for (int64_t cache_bins : {1, 64, 1024, 8192, 49152, 1048576, 8388608}) {
+    EXPECT_THAT(tasks_for(MakeR1ScatterFusionHlo("s32", cache_bins, 524288,
+                                                 "add", /*unique=*/false)),
+                absl_testing::IsOkAndHolds(1))
+        << cache_bins;
+  }
+  ASSERT_OK_AND_ASSIGN(int64_t dram_s32_add, tasks_for(MakeR1ScatterFusionHlo(
+                                                 "s32", 33554432, 524288, "add",
+                                                 /*unique=*/false)));
+  EXPECT_GE(dram_s32_add, 4);
+  EXPECT_LE(dram_s32_add, 12);
+
+  ASSERT_OK_AND_ASSIGN(
+      int64_t dram_u64_max,
+      tasks_for(MakeR1ScatterFusionHlo("u64", 16777216, 524288, "maximum",
+                                       /*unique=*/false)));
+  EXPECT_GE(dram_u64_max, 4);
+  EXPECT_LE(dram_u64_max, 12);
+
+  ASSERT_OK_AND_ASSIGN(
+      int64_t dram_s32_mul,
+      tasks_for(MakeR1ScatterFusionHlo("s32", 33554432, 524288, "multiply",
+                                       /*unique=*/false)));
+  EXPECT_GE(dram_s32_mul, 4);
+  EXPECT_LE(dram_s32_mul, 12);
+
+  // Integer `acc - update` and `and` parallelize; `update - acc`,
+  // `add(rhs, rhs)`, complex `maximum`, and non unique float `maximum` (even
+  // with `xla_cpu_enable_fast_min_max=false`) stay at 1.
+  EXPECT_THAT(tasks_for(MakeR1ScatterFusionHlo("s32", 33554432, 524288,
+                                               "subtract", /*unique=*/false)),
+              absl_testing::IsOkAndHolds(dram_s32_add));
+  EXPECT_THAT(tasks_for(MakeR1ScatterFusionHlo("s32", 33554432, 524288, "and",
+                                               /*unique=*/false)),
+              absl_testing::IsOkAndHolds(dram_s32_add));
+  EXPECT_THAT(
+      tasks_for(MakeR1ScatterFusionHlo("s32", 33554432, 524288,
+                                       "swapped_subtract", /*unique=*/false)),
+      absl_testing::IsOkAndHolds(1));
+  EXPECT_THAT(
+      tasks_for(MakeR1ScatterFusionHlo("s32", 33554432, 524288, "rhs_plus_rhs",
+                                       /*unique=*/false)),
+      absl_testing::IsOkAndHolds(1));
+  EXPECT_THAT(tasks_for(MakeR1ScatterFusionHlo("c64", 16777216, 524288,
+                                               "maximum", /*unique=*/false)),
+              absl_testing::IsOkAndHolds(1));
+  const std::string dram_f32_max_hlo = MakeR1ScatterFusionHlo(
+      "f32", 33554432, 524288, "maximum", /*unique=*/false);
+  EXPECT_THAT(tasks_for(dram_f32_max_hlo), absl_testing::IsOkAndHolds(1));
+  HloModuleConfig strict_minmax_cfg = GetModuleConfigForTest();
+  strict_minmax_cfg.mutable_debug_options().set_xla_cpu_enable_fast_min_max(
+      false);
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<HloModule> strict_minmax_mod,
+      ParseAndReturnVerifiedModule(dram_f32_max_hlo, strict_minmax_cfg));
+  EXPECT_THAT(
+      RunParallelTaskAssigner(strict_minmax_mod.get(), /*max_parallelism=*/64,
+                              target_machine_features_.get()),
+      absl_testing::IsOkAndHolds(false));
+
+  // AArch64 with -lse,+outline-atomics disables non unique integer RMW while
+  // still parallelizing unique scatters.
+  std::unique_ptr<cpu::TargetMachineFeatures> arm_outline =
+      CreateTargetMachineFeatures("aarch64-unknown-linux-gnu", "generic",
+                                  "+outline-atomics");
+  EXPECT_THAT(tasks_for(MakeR1ScatterFusionHlo("s32", 33554432, 524288, "add",
+                                               /*unique=*/false),
+                        /*max_parallelism=*/32, arm_outline.get()),
+              absl_testing::IsOkAndHolds(1));
+  ASSERT_OK_AND_ASSIGN(
+      int64_t arm_unique,
+      tasks_for(MakeR1ScatterFusionHlo("f32", 2097152, 2097152, "overwrite",
+                                       /*unique=*/true),
+                /*max_parallelism=*/32, arm_outline.get()));
+  EXPECT_GT(arm_unique, 1);
+}
+
+TEST_F(ParallelTaskAssignmentTest,
+       ScatterSlicesVariadicFusedComputeAndWhileBody) {
+  auto tasks_for = [&](absl::string_view hlo) -> absl::StatusOr<int64_t> {
+    ABSL_ASSIGN_OR_RETURN(std::unique_ptr<HloModule> module,
+                     ParseAndReturnVerifiedModule(hlo));
+    ABSL_ASSIGN_OR_RETURN(bool changed,
+                     RunParallelTaskAssigner(module.get(),
+                                             /*max_parallelism=*/64,
+                                             target_machine_features_.get()));
+    if (!changed) {
+      return int64_t{1};
+    }
+    return GetAssignedPartitions(
+        module->entry_computation()->root_instruction());
+  };
+
+  // Contiguous slice add: non unique stays at 1 workgroup (vectorized add beats
+  // per element scalar atomics), whereas unique slice add parallelizes.
+  auto make_slice = [](bool unique) {
+    return absl::Substitute(
+        R"hlo(
+      HloModule slice_scatter
+      add {
+        a = s32[] parameter(0)
+        b = s32[] parameter(1)
+        ROOT r = s32[] add(a, b)
+      }
+      sc {
+        op = s32[16384,128]{1,0} parameter(0)
+        idx = s32[16384,1]{1,0} parameter(1)
+        upd = s32[16384,1,128]{2,1,0} parameter(2)
+        ROOT r = s32[16384,128]{1,0} scatter(op, idx, upd),
+          update_window_dims={1,2}, inserted_window_dims={},
+          scatter_dims_to_operand_dims={0}, index_vector_dim=1,
+          unique_indices=$0, to_apply=add
+      }
+      ENTRY main {
+        p0 = s32[16384,128]{1,0} parameter(0)
+        p1 = s32[16384,1]{1,0} parameter(1)
+        p2 = s32[16384,1,128]{2,1,0} parameter(2)
+        ROOT f = s32[16384,128]{1,0} fusion(p0, p1, p2), kind=kLoop, calls=sc
+      })hlo",
+        unique ? "true" : "false");
+  };
+  EXPECT_THAT(tasks_for(make_slice(/*unique=*/false)),
+              absl_testing::IsOkAndHolds(1));
+  ASSERT_OK_AND_ASSIGN(int64_t unique_slice,
+                       tasks_for(make_slice(/*unique=*/true)));
+  EXPECT_GE(unique_slice, 4);
+  EXPECT_LE(unique_slice, 12);
+
+  // Variadic scatter parallelizes only when unique_indices=true.
+  auto make_variadic = [](bool unique) {
+    return absl::Substitute(
+        R"hlo(
+      HloModule variadic_scatter
+      red {
+        a0 = f32[] parameter(0)
+        a1 = c128[] parameter(1)
+        b0 = f32[] parameter(2)
+        b1 = c128[] parameter(3)
+        ROOT t = (f32[], c128[]) tuple(b0, b1)
+      }
+      sc {
+        op0 = f32[262144]{0} parameter(0)
+        op1 = c128[262144]{0} parameter(1)
+        idx = s32[262144,1]{1,0} parameter(2)
+        upd0 = f32[262144,1]{1,0} parameter(3)
+        upd1 = c128[262144,1]{1,0} parameter(4)
+        ROOT r = (f32[262144]{0}, c128[262144]{0})
+          scatter(op0, op1, idx, upd0, upd1),
+          update_window_dims={1}, inserted_window_dims={},
+          scatter_dims_to_operand_dims={0}, index_vector_dim=1,
+          unique_indices=$0, to_apply=red
+      }
+      ENTRY main {
+        p0 = f32[262144]{0} parameter(0)
+        p1 = c128[262144]{0} parameter(1)
+        p2 = s32[262144,1]{1,0} parameter(2)
+        p3 = f32[262144,1]{1,0} parameter(3)
+        p4 = c128[262144,1]{1,0} parameter(4)
+        ROOT f = (f32[262144]{0}, c128[262144]{0})
+          fusion(p0, p1, p2, p3, p4), kind=kLoop, calls=sc
+      })hlo",
+        unique ? "true" : "false");
+  };
+  EXPECT_THAT(tasks_for(make_variadic(/*unique=*/false)),
+              absl_testing::IsOkAndHolds(1));
+  ASSERT_OK_AND_ASSIGN(int64_t unique_variadic,
+                       tasks_for(make_variadic(/*unique=*/true)));
+  EXPECT_GE(unique_variadic, 4);
+
+  // Heavy fused compute unlocks parallelism on a 49,152 bin s32 histogram,
+  // while single bin contention still blocks it.
+  auto make_fused_acos = [](int64_t bins) {
+    return absl::Substitute(
+        R"hlo(
+      HloModule fused_acos_scatter
+      add {
+        a = s32[] parameter(0)
+        b = s32[] parameter(1)
+        ROOT r = s32[] add(a, b)
+      }
+      sc {
+        op = s32[$0]{0} parameter(0)
+        x = f32[524288,1]{1,0} parameter(1)
+        upd = s32[524288,1]{1,0} parameter(2)
+        ang = f32[524288,1]{1,0} cbrt(x)
+        idx = s32[524288,1]{1,0} convert(ang)
+        ROOT r = s32[$0]{0} scatter(op, idx, upd),
+          update_window_dims={1}, inserted_window_dims={},
+          scatter_dims_to_operand_dims={0}, index_vector_dim=1, to_apply=add
+      }
+      ENTRY main {
+        p0 = s32[$0]{0} parameter(0)
+        p1 = f32[524288,1]{1,0} parameter(1)
+        p2 = s32[524288,1]{1,0} parameter(2)
+        ROOT f = s32[$0]{0} fusion(p0, p1, p2), kind=kLoop, calls=sc
+      })hlo",
+        bins);
+  };
+  ASSERT_OK_AND_ASSIGN(int64_t fused_wide, tasks_for(make_fused_acos(49152)));
+  EXPECT_GT(fused_wide, 4);
+  EXPECT_THAT(tasks_for(make_fused_acos(1)), absl_testing::IsOkAndHolds(1));
+
+  // Intra fusion sharing of a destination operand parameter with updates or
+  // another variadic destination operand (or explicit output to operand
+  // aliasing) stays single workgroup.
+  EXPECT_THAT(tasks_for(R"hlo(
+    HloModule scatter_shared_operand_update_param
+    ov {
+      lhs = f32[] parameter(0)
+      rhs = f32[] parameter(1)
+      ROOT r = f32[] copy(rhs)
+    }
+    wrapped_scatter {
+      op = f32[2097152]{0} parameter(0)
+      idx = s32[2097152,1]{1,0} parameter(1)
+      upd = f32[2097152,1]{1,0} reshape(op)
+      ROOT s = f32[2097152]{0} scatter(op, idx, upd),
+        update_window_dims={1}, inserted_window_dims={},
+        scatter_dims_to_operand_dims={0}, index_vector_dim=1,
+        unique_indices=true, to_apply=ov
+    }
+    ENTRY main {
+      p0 = f32[2097152]{0} parameter(0)
+      p1 = s32[2097152,1]{1,0} parameter(1)
+      ROOT f = f32[2097152]{0} fusion(p0, p1),
+        kind=kLoop, calls=wrapped_scatter
+    }
+  )hlo"),
+              absl_testing::IsOkAndHolds(1));
+  EXPECT_THAT(tasks_for(R"hlo(
+    HloModule scatter_shared_variadic_operand_param
+    ov {
+      l0 = f32[] parameter(0)
+      l1 = f32[] parameter(1)
+      r0 = f32[] parameter(2)
+      r1 = f32[] parameter(3)
+      ROOT t = (f32[], f32[]) tuple(r0, r1)
+    }
+    wrapped_scatter {
+      op = f32[2097152]{0} parameter(0)
+      idx = s32[2097152,1]{1,0} parameter(1)
+      upd0 = f32[2097152,1]{1,0} parameter(2)
+      upd1 = f32[2097152,1]{1,0} parameter(3)
+      ROOT s = (f32[2097152]{0}, f32[2097152]{0})
+        scatter(op, op, idx, upd0, upd1),
+        update_window_dims={1}, inserted_window_dims={},
+        scatter_dims_to_operand_dims={0}, index_vector_dim=1,
+        unique_indices=true, to_apply=ov
+    }
+    ENTRY main {
+      p0 = f32[2097152]{0} parameter(0)
+      p1 = s32[2097152,1]{1,0} parameter(1)
+      p2 = f32[2097152,1]{1,0} parameter(2)
+      p3 = f32[2097152,1]{1,0} parameter(3)
+      ROOT f = (f32[2097152]{0}, f32[2097152]{0}) fusion(p0, p1, p2, p3),
+        kind=kLoop, calls=wrapped_scatter
+    }
+  )hlo"),
+              absl_testing::IsOkAndHolds(1));
+  EXPECT_THAT(tasks_for(R"hlo(
+    HloModule scatter_explicit_output_aliasing
+    ov {
+      lhs = f32[] parameter(0)
+      rhs = f32[] parameter(1)
+      ROOT r = f32[] copy(rhs)
+    }
+    wrapped_scatter {
+      op = f32[2097152]{0} parameter(0)
+      idx = s32[2097152,1]{1,0} parameter(1)
+      upd_in = f32[2097152]{0} parameter(2)
+      upd = f32[2097152,1]{1,0} reshape(upd_in)
+      ROOT s = f32[2097152]{0} scatter(op, idx, upd),
+        update_window_dims={1}, inserted_window_dims={},
+        scatter_dims_to_operand_dims={0}, index_vector_dim=1,
+        unique_indices=true, to_apply=ov
+    }
+    ENTRY main {
+      p0 = f32[2097152]{0} parameter(0)
+      p1 = s32[2097152,1]{1,0} parameter(1)
+      p2 = f32[2097152]{0} parameter(2)
+      ROOT f = f32[2097152]{0} fusion(p0, p1, p2),
+        kind=kLoop, calls=wrapped_scatter,
+        output_to_operand_aliasing={{}: (2, {})}
+    }
+  )hlo"),
+              absl_testing::IsOkAndHolds(1));
 }
 
 }  // namespace

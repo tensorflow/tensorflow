@@ -774,6 +774,7 @@ cc_library(
         "//xla/codegen:device_spec",
         "//xla/hlo/ir:hlo",
         "//xla/hlo/transforms/expanders:scatter_simplifier",
+        "//xla/hlo/transforms/expanders:scatter_utils",
         "@com_google_absl//absl/log:check",
     ],
 )
@@ -891,6 +892,7 @@ cc_library(
     hdrs = ["parallel_cost_model.h"],
     deps = [
         ":cpu_options",
+        ":ir_emission_utils",
         "//xla:literal",
         "//xla:shape_util",
         "//xla:util",
@@ -898,6 +900,7 @@ cc_library(
         "//xla/backends/cpu/codegen:target_machine_features",
         "//xla/backends/cpu/codegen:work_dimensions_util",
         "//xla/backends/cpu/codegen/tiled:tiled_fusion_support",
+        "//xla/codegen:device_spec",
         "//xla/codegen:intrinsic_lib",
         "//xla/codegen/intrinsic",
         "//xla/hlo/ir:hlo",
@@ -958,6 +961,7 @@ xla_cc_test(
         "//xla/tests:xla_internal_test_main",
         "@com_google_absl//absl/algorithm:container",
         "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:status_matchers",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:string_view",

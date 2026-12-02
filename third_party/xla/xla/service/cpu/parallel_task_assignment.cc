@@ -63,13 +63,6 @@ bool MayBeImplementedAsInPlaceDynamicUpdateSlice(const HloInstruction& instr) {
          IsCpuDynamicUpdateSliceFusion(*Cast<HloFusionInstruction>(&instr));
 }
 
-// CpuScatterFusion always emits a single workgroup, so attaching
-// outer_dimension_partitions to scatter fusions has no runtime effect and
-// misleads downstream passes about whether the fusion runs in parallel.
-bool IsSingleThreadedScatterFusion(const HloFusionInstruction& fusion) {
-  return fusion.fused_expression_root()->opcode() == HloOpcode::kScatter;
-}
-
 // Returns the parallel task count for a wrapped single-dot tiled GEMV or GEMM
 // `kLoop` fusion (`FusionWrapper`), matching `DotOpEmitter`'s task heuristics:
 //  - Inner GEMV: at least `kFmaPerTask` FMAs per task, capped at 8 tasks.
@@ -162,8 +155,8 @@ int64_t ParallelTaskAssignment::GetTargetParallelTaskCount(
     HloInstruction* instruction) {
   // Skip instructions with internal library threading (kDot, Eigen kConv, kFft,
   // kCustomCall), non thread safe state (kRng, infeed/outfeed), tuple outputs
-  // outside multi output loop fusions, many operand narrow concatenates, and
-  // fusions emitted by DynamicUpdateSliceKernelEmitter or CpuScatterFusion.
+  // outside multi output loop and scatter fusions, many operand narrow
+  // concatenates, and fusions emitted by DynamicUpdateSliceKernelEmitter.
   const HloOpcode opcode = instruction->opcode();
   if (MayBeImplementedAsInPlaceDynamicUpdateSlice(*instruction) ||
       IsManyOperandNarrowConcatenate(*instruction) ||
@@ -171,11 +164,14 @@ int64_t ParallelTaskAssignment::GetTargetParallelTaskCount(
     return 1;
   }
 
+  // Skip custom fusions; evaluate eligible scatter fusions directly via their
+  // update dimension and contention aware scatter cost model.
   if (opcode == HloOpcode::kFusion) {
-    const auto* fusion = Cast<HloFusionInstruction>(instruction);
-    if (fusion->fusion_kind() == HloInstruction::FusionKind::kCustom ||
-        IsSingleThreadedScatterFusion(*fusion)) {
+    if (instruction->fusion_kind() == HloInstruction::FusionKind::kCustom) {
       return 1;
+    }
+    if (IsCpuScatterFusion(*instruction)) {
+      return cost_model_->GetParallelTaskCount(instruction);
     }
   }
 
@@ -255,12 +251,25 @@ bool ParallelTaskAssigner::AssignParallelTasksHelper(
       continue;
     }
     const int64_t target_parallel_task_count = it->second;
-    const Shape& indexing_shape =
-        CpuWorkPartitioner::ForInstruction(*instruction).indexing_shape();
-    const std::vector<int64_t> dim_partition_counts =
-        ShapePartitionAssigner(indexing_shape).Run(target_parallel_task_count);
-    const int64_t total_partition_count =
-        ShapePartitionAssigner::GetTotalPartitionCount(dim_partition_counts);
+    std::vector<int64_t> dim_partition_counts;
+    int64_t total_partition_count = 1;
+    if (IsCpuScatterFusion(*instruction)) {
+      // Partition scatter fusions along num_updates rather than the destination
+      // shape so rank 0 destinations, variadic tuples, and narrow histograms
+      // with many updates partition cleanly while scatters with few updates
+      // never create idle tasks.
+      total_partition_count = GetCpuScatterMaxWorkGroups(
+          *Cast<HloFusionInstruction>(instruction), target_parallel_task_count,
+          target_machine_features_.cpu_device_spec());
+      dim_partition_counts = {total_partition_count};
+    } else {
+      const Shape& indexing_shape =
+          CpuWorkPartitioner::ForInstruction(*instruction).indexing_shape();
+      dim_partition_counts = ShapePartitionAssigner(indexing_shape)
+                                 .Run(target_parallel_task_count);
+      total_partition_count =
+          ShapePartitionAssigner::GetTotalPartitionCount(dim_partition_counts);
+    }
     if (total_partition_count <= 1) {
       continue;
     }

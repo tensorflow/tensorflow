@@ -20,9 +20,14 @@ limitations under the License.
 #include <vector>
 
 #include <gmock/gmock.h>
+#include "absl/status/status_macros.h"
+#include "absl/status/status_matchers.h"
+#include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
+#include "absl/strings/substitute.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
+#include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/testlib/filecheck.h"
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
@@ -439,6 +444,57 @@ TEST_F(ScatterExpanderTest, DoNotEliminateScatterWithAssociativeFp32Combiner) {
   ASSERT_OK_AND_ASSIGN(bool result,
                        RunHloPass(&scatter_expander, module.get()));
   EXPECT_FALSE(result);
+}
+
+TEST_F(ScatterExpanderTest,
+       IndeterministicScatterChecksCombinerOperandsBitwisePredAndSubtract) {
+  auto eliminates = [&](absl::string_view type,
+                        absl::string_view root_expr) -> absl::StatusOr<bool> {
+    const std::string hlo = absl::Substitute(
+        R"hlo(
+      HloModule scatter_expander
+      combiner {
+        p0 = $0[] parameter(0)
+        p1 = $0[] parameter(1)
+        ROOT r = $0[] $1
+      }
+      ENTRY main {
+        op = $0[8] parameter(0)
+        idx = s32[4,1] parameter(1)
+        upd = $0[4] parameter(2)
+        ROOT s = $0[8] scatter(op, idx, upd),
+          update_window_dims={}, inserted_window_dims={0},
+          scatter_dims_to_operand_dims={0}, index_vector_dim=1,
+          to_apply=combiner
+      })hlo",
+        type, root_expr);
+    ABSL_ASSIGN_OR_RETURN(std::unique_ptr<HloModule> module,
+                     ParseAndReturnVerifiedModule(hlo));
+    ScatterExpander expander(
+        ScatterExpander::kEliminateIndeterministicScatters);
+    return RunHloPass(&expander, module.get());
+  };
+
+  // Overwrite `add(p1, p1)`, swapped `subtract(p1, p0)`, and complex
+  // `minimum`/`maximum` are order dependent.
+  EXPECT_THAT(eliminates("s32", "add(p1, p1)"),
+              absl_testing::IsOkAndHolds(true));
+  EXPECT_THAT(eliminates("s32", "subtract(p1, p0)"),
+              absl_testing::IsOkAndHolds(true));
+  EXPECT_THAT(eliminates("c64", "maximum(p0, p1)"),
+              absl_testing::IsOkAndHolds(true));
+  EXPECT_THAT(eliminates("c128", "minimum(p0, p1)"),
+              absl_testing::IsOkAndHolds(true));
+  // Integer `and`, integer `subtract(p0, p1)`, and `pred` bitwise ops are
+  // deterministic (including commuted operands on commutative ops).
+  EXPECT_THAT(eliminates("s32", "and(p1, p0)"),
+              absl_testing::IsOkAndHolds(false));
+  EXPECT_THAT(eliminates("s32", "subtract(p0, p1)"),
+              absl_testing::IsOkAndHolds(false));
+  for (absl::string_view op : {"and(p0, p1)", "or(p1, p0)", "xor(p0, p1)"}) {
+    EXPECT_THAT(eliminates("pred", op), absl_testing::IsOkAndHolds(false))
+        << op;
+  }
 }
 
 TEST_F(ScatterExpanderTest, ExtraFilterRestrictsExpansion) {
