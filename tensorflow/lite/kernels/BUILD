@@ -1679,6 +1679,7 @@ cc_test(
     srcs = ["dequantize_blockwise_test.cc"],
     deps = [
         ":kernel_util",
+        ":test_delegate_providers_lib",
         ":test_main",
         ":test_util",
         "//tensorflow/lite/core:framework_stable",
