@@ -965,6 +965,38 @@ HWY_FLATTEN
   }
 }
 
+// Contiguous (1D) pack and unpack for 1-, 2-, and 4-bit values (`kBits` in
+// {1, 2, 4}): packs/unpacks adjacent elements along a single contiguous row
+// with no transpose. Used for:
+//   - 1D / SparseCore TPU layouts (e.g., `s4[1000000]{0}:T(1024)E(4)`),
+//   - CPU/GPU untiled sub-byte layouts (e.g., `s4[512, 512]{1,0}:E(4)`), and
+//   - transposed 2D TPU layouts (e.g., `s4[512, 512]{1,0}` <->
+//     `{0,1}:T(8,128)(8,1)E(4)`), where the 8 values of each 32-bit word are
+//     adjacent along the host row and are packed before/after a 2D transpose.
+// See `InterleaveSubbyteImpl` in `transpose_kernels_interleave.cc` for
+// same-order 2D TPU layouts where packing runs vertically across rows.
+//
+// `OpPackSubbyteHwy` packs `n` bytes from `a` into `ceil(n * kBits / 8)` bytes
+// in `b`, putting earlier elements in the lower bits of each output byte:
+//   - `kBits == 4` (2 values per byte): `LoadInterleaved2` splits even input
+//     bytes (`v0`, bits 0..3) from odd input bytes (`v1`, shifted into bits
+//     4..7) and ORs them into `lanes` output bytes.
+//   - `kBits == 2` (4 values per byte): `LoadInterleaved4` splits groups of
+//     4 input bytes into `v0..v3`, shifts them to bits 0, 2, 4, and 6, and ORs
+//     them into `lanes` output bytes.
+//   - `kBits == 1` (8 values per byte): `TestBit` reads bit 0 of each input
+//     byte into a vector mask, and `StoreMaskBits` writes those mask bits out
+//     as `lanes / 8` bytes.
+// Any remaining elements (including an incomplete final byte) are packed one by
+// one at the end, leaving any unused top bits set to 0.
+//
+// `UnpackSubbyteImpl` does the reverse:
+//   - `kBits == 4`: splits each byte into `v & 0x0F` and `v >> 4`, then zips
+//     them back into order with `StoreInterleaved2`.
+//   - `kBits == 2`: shifts and masks each byte into four 2-bit values
+//     `b0..b3`, then zips them back into order with `StoreInterleaved4`.
+//   - `kBits == 1`: `LoadMaskBits` reads `lanes / 8` bytes into a vector mask,
+//     and `IfThenElseZero` turns each bit into a `0x01` or `0x00` byte.
 template <int kBits, class D>
 HWY_INLINE void PackSubbyteLoop(D d8, const uint8_t* HWY_RESTRICT in,
                                 uint8_t* HWY_RESTRICT out, int64_t& i,
@@ -1060,6 +1092,93 @@ int MaxTransposeInnerBlockSizeBytes(int elem_size_in_bytes) {
   return std::clamp(HWY_MIN_BYTES, 16, 64);
 }
 
+template <int kBits, class D>
+HWY_INLINE void UnpackSubbyteLoop(D d8, const uint8_t* HWY_RESTRICT in,
+                                  uint8_t* HWY_RESTRICT out, int64_t& i,
+                                  int64_t n) {
+  const int64_t lanes = static_cast<int64_t>(hn::Lanes(d8));
+  if constexpr (kBits == 4) {
+    const auto mask = hn::Set(d8, 0x0F);
+    const int64_t stride = 2 * lanes;
+    for (; i + stride <= n; i += stride) {
+      auto packed = hn::LoadU(d8, in + i / 2);
+      auto low = hn::And(packed, mask);
+      auto high = hn::ShiftRight<4>(packed);
+      hn::StoreInterleaved2(low, high, d8, out + i);
+    }
+  } else if constexpr (kBits == 2) {
+    const auto mask = hn::Set(d8, 0x03);
+    const int64_t stride = 4 * lanes;
+    for (; i + stride <= n; i += stride) {
+      auto packed = hn::LoadU(d8, in + i / 4);
+      auto b0 = hn::And(packed, mask);
+      auto b1 = hn::And(hn::ShiftRight<2>(packed), mask);
+      auto b2 = hn::And(hn::ShiftRight<4>(packed), mask);
+      auto b3 = hn::ShiftRight<6>(packed);
+      hn::StoreInterleaved4(b0, b1, b2, b3, d8, out + i);
+    }
+  } else {
+    static_assert(kBits == 1);
+    if (lanes >= 8 && lanes % 8 == 0) {
+      const auto one = hn::Set(d8, 0x01);
+      // `hn::LoadMaskBits` requires at least 8 readable bytes (64 bits).
+      const int64_t min_readable = std::max<int64_t>(lanes, 64);
+      for (; i + min_readable <= n; i += lanes) {
+        auto m = hn::LoadMaskBits(d8, in + i / 8);
+        hn::StoreU(hn::IfThenElseZero(m, one), d8, out + i);
+      }
+    }
+  }
+}
+
+template <int kBits>
+HWY_FLATTEN void UnpackSubbyteImpl(const char* HWY_RESTRICT a,
+                                   char* HWY_RESTRICT b, int64_t n) {
+  const auto* in = reinterpret_cast<const uint8_t*>(a);
+  auto* out = reinterpret_cast<uint8_t*>(b);
+  int64_t i = 0;
+  UnpackSubbyteLoop<kBits>(hn::ScalableTag<uint8_t>(), in, out, i, n);
+#if HWY_MIN_BYTES > 32
+  UnpackSubbyteLoop<kBits>(hn::FixedTag<uint8_t, 32>(), in, out, i, n);
+#endif
+#if HWY_MIN_BYTES > 16 || HWY_HAVE_SCALABLE
+  // On scalable targets (e.g. >= 256-bit SVE), `LoadMaskBits` can read a full
+  // `svbool_t` regardless of `d`, so skip the narrow 128-bit tail for 1-bit.
+  if constexpr (kBits != 1 || !HWY_HAVE_SCALABLE) {
+    UnpackSubbyteLoop<kBits>(hn::Full128<uint8_t>(), in, out, i, n);
+  }
+#endif
+  constexpr int kElemsPerByte = 8 / kBits;
+  constexpr uint8_t kMask = (1u << kBits) - 1u;
+  const int64_t full_bytes = n / kElemsPerByte;
+  for (int64_t byte_i = i / kElemsPerByte; byte_i < full_bytes; ++byte_i) {
+    const uint8_t byte = in[byte_i];
+    for (int j = 0; j < kElemsPerByte; ++j) {
+      out[byte_i * kElemsPerByte + j] = (byte >> (j * kBits)) & kMask;
+    }
+  }
+  if (const int64_t rem = n % kElemsPerByte; rem != 0) {
+    const uint8_t byte = in[full_bytes];
+    for (int64_t j = 0; j < rem; ++j) {
+      out[full_bytes * kElemsPerByte + j] = (byte >> (j * kBits)) & kMask;
+    }
+  }
+}
+
+template <int kBits>
+ABSL_ATTRIBUTE_FUNC_ALIGN(64)
+HWY_FLATTEN
+    void OpUnpackSubbyteHwy(const TransposeOp* HWY_RESTRICT op,
+                            const char* HWY_RESTRICT a, char* HWY_RESTRICT b,
+                            char* HWY_RESTRICT /*scratch*/) {
+  const int64_t count = op->count;
+  const int64_t da = op->da;
+  const int64_t db = op->db;
+  const int64_t elems = op->lda;
+  for (int64_t i = 0; i < count; ++i) {
+    UnpackSubbyteImpl<kBits>(a + i * da, b + i * db, elems);
+  }
+}
 }  // namespace HWY_NAMESPACE
 }  // namespace xla
 HWY_AFTER_NAMESPACE();
@@ -1126,5 +1245,15 @@ int GetMaxTransposeInnerBlockSizeBytes(int elem_size_in_bytes) {
       elem_size_in_bytes);
 }
 
+template <int kBits>
+TransposeOp::Fn GetUnpackSubbyteOp() {
+  EnsureHighwayTargetInitialized();
+  HWY_EXPORT_T(Table, OpUnpackSubbyteHwy<kBits>);
+  return HWY_DYNAMIC_POINTER_T(Table);
+}
+
+template TransposeOp::Fn GetUnpackSubbyteOp<1>();
+template TransposeOp::Fn GetUnpackSubbyteOp<2>();
+template TransposeOp::Fn GetUnpackSubbyteOp<4>();
 }  // namespace xla
 #endif

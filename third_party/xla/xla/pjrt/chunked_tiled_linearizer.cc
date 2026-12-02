@@ -98,29 +98,27 @@ TiledLinearizer::CreateChunkedTransposePlan(
     return nullptr;
   }
   const int64_t elem_bits = ShapeUtil::ElementSizeInBits(device_shape);
+  const int64_t host_bits =
+      primitive_util::ByteWidth(device_shape.element_type()) * 8;
   // Rejects:
-  // - Sub-byte types (`elem_bits < 8`, e.g., `S4`/`U4`): `kPackSubbyte` in
-  //   `TransposePlan` is currently scalar (`PackIntNStridedDst`) and slower
-  //   than unchunked H2D linearization, and sub-byte unpacking on D2H is not
-  //   yet implemented.
-  //   TODO(b/575488723): Vectorize sub-byte packing (`kPackSubbyte`) for H2D
-  //   and support sub-byte unpacking for D2H in `TransposePlan`.
-  // - On-device element bit widths that differ from the primitive storage width
-  //   (`elem_bits != primitive_util::StorageBitWidth(...)`, e.g., `E(16)` or
-  //   `E(32)` padding on 8/16-bit types, or sub-byte types with `E(0)`).
+  // - On-device element bit widths that match neither the primitive storage
+  //   width nor the unpacked host byte width (e.g., `E(16)` or `E(32)` padding
+  //   on 8/16-bit types).
   // - `> 32`-bit types (`elem_bits > 32`): TPU splits 64-bit elements into
   //   separate high/low 32-bit words across tiles.
-  // - Non-byte-multiple widths or non-32-bit packed words.
-  if (elem_bits < 8 || elem_bits > 32 || elem_bits % 8 != 0 ||
-      elem_bits !=
-          primitive_util::StorageBitWidth(device_shape.element_type()) ||
+  // - Any bit width where `packing_factor` elements do not make a 32-bit word.
+  if ((elem_bits != 1 && elem_bits != 2 && elem_bits != 4 && elem_bits != 8 &&
+       elem_bits != 16 && elem_bits != 32) ||
+      (elem_bits !=
+           primitive_util::StorageBitWidth(device_shape.element_type()) &&
+       elem_bits != host_bits) ||
       elem_bits * packing_factor != 32) {
     return nullptr;
   }
 
   constexpr int64_t kMaxChunks = 1024;
   TransposePlan::Options options;
-  options.elem_size_in_bytes = elem_bits / 8;
+  options.elem_size_in_bytes = std::max<int64_t>(1, elem_bits / 8);
   options.num_threads = static_cast<int>(
       std::min(kMaxChunks,
                CeilOfRatio<int64_t>(total_device_bytes, target_chunk_bytes)));
@@ -164,6 +162,9 @@ TiledLinearizer::CreateChunkedTransposePlan(
     permutation.assign(minor_to_major.rbegin(), minor_to_major.rend());
     options.input_striding = TransposePlan::Striding{input_strides};
     options.output_tiling = std::move(device_tilings);
+    if (elem_bits < 8) {
+      options.dest_bits_per_element = static_cast<int>(elem_bits);
+    }
     options.chunk_contiguity = TransposePlan::ChunkContiguity::kOutput;
     options.tile_padding = uint8_t{0};
   } else {
@@ -187,6 +188,9 @@ TiledLinearizer::CreateChunkedTransposePlan(
       permutation.push_back(logical_to_phys[*it]);
     }
     options.input_tiling = std::move(device_tilings);
+    if (elem_bits < 8) {
+      options.src_bits_per_element = static_cast<int>(elem_bits);
+    }
     options.chunk_contiguity = TransposePlan::ChunkContiguity::kInput;
   }
   options.dims = plan_dims;

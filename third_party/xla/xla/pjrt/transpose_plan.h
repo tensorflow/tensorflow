@@ -33,9 +33,11 @@ namespace transpose_internal {
 enum class Transformation {
   kNone = 0,
   kF64ToEf57 = 1,
-  // Internal-only transformation inferred from `dest_bits_per_element`
-  // (not part of the public `TransposePlan::Transformation` enum).
+  // Internal-only transformations inferred from `dest_bits_per_element` /
+  // `src_bits_per_element` (not part of the public
+  // `TransposePlan::Transformation` enum).
   kPackSubbyte = 2,
+  kUnpackSubbyte = 3,
 };
 
 enum class ChunkContiguity {
@@ -138,6 +140,7 @@ struct PlanOptions {
   std::optional<absl::Span<int64_t const>> input_striding;
   std::vector<absl::Span<int64_t const>> output_tiling;
   Transformation transformation = Transformation::kNone;
+  std::optional<int> src_bits_per_element;
   std::optional<int> dest_bits_per_element;
   int num_threads = 1;
   ChunkContiguity chunk_contiguity = ChunkContiguity::kNone;
@@ -206,6 +209,7 @@ void CoalesceLoops(std::vector<Loop>& loops, std::vector<GroupBounds>& bounds);
 void ChooseLoopOrder(std::vector<Loop>& loop_order, bool is_memcpy,
                      ChunkContiguity chunk_contiguity = ChunkContiguity::kNone,
                      bool is_identity_permutation = false,
+                     int input_elements_per_byte = 1,
                      int output_elements_per_byte = 1);
 // Splits any loop whose per-step working set can be blocked to fit inside ~256
 // KiB (half of a typical L2 cache) into an outer/inner pair sharing the same
@@ -213,6 +217,7 @@ void ChooseLoopOrder(std::vector<Loop>& loop_order, bool is_memcpy,
 // tile. Returns true if any loop was split.
 bool CacheBlockLoops(std::vector<Loop>& loops,
                      absl::Span<const GroupBounds> bounds, bool is_memcpy,
+                     int input_elements_per_byte = 1,
                      int output_elements_per_byte = 1);
 
 // Builds a flattened transpose plan from `options`.

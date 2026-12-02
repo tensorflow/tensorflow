@@ -488,12 +488,12 @@ absl::InlinedVector<int64_t, 2> GetResolvedTopLevelTiling(
 // part of the transpose itself, avoiding a second pass over the whole buffer
 // (`RepackToHardwareLayout` / `RepackToHostLayout`).
 //
-// Currently restricted to 8- and 16-bit packed types (`bf16`, `s8`, `u8`,
-// `pred`, etc.) whose minormost host dimension matches the device lane axis,
-// where `TransposePlan` uses its direct 2D interleave/deinterleave kernels.
-// TODO(phawkins): Lift the 8/16-bit and same-minormost-dimension restrictions
-// once `TransposePlan` adds vectorized kernels for sub-byte, transposed, and
-// 3D-rotated packed layouts.
+// Currently restricted to layouts whose minormost host dimension matches the
+// device lane axis, where `TransposePlan` uses its direct 2D
+// interleave/deinterleave kernels.
+// TODO(phawkins): Lift the same-minormost-dimension restriction once
+// `TransposePlan` adds vectorized kernels for transposed and 3D-rotated packed
+// layouts.
 bool CanFuseSubtilePacking(const Shape& device_shape,
                            absl::Span<const int64_t> top_level_tiling,
                            int64_t byte_width, int bits_per_pack,
@@ -523,7 +523,9 @@ bool CanFuseSubtilePacking(const Shape& device_shape,
       return false;
     }
   }
-  return bits_per_pack == byte_width * 8 && byte_width * packing_factor == 4;
+  return bits_per_pack * packing_factor == 32 &&
+         (bits_per_pack == byte_width * 8 ||
+          (byte_width == 1 && bits_per_pack < 8));
 }
 
 }  // namespace
@@ -654,10 +656,10 @@ bool CanFuseSubtilePacking(const Shape& device_shape,
   } else if (!output_tiling_vec.empty()) {
     options.output_tiling = {TransposePlan::Tiling{output_tiling_vec}};
   }
-  options.transformation = transformation;
-  if (!has_subtile_packing && bits_per_pack < 8) {
+  if ((fuse_subtile_packing || !has_subtile_packing) && bits_per_pack < 8) {
     options.dest_bits_per_element = bits_per_pack;
   }
+  options.transformation = transformation;
   options.num_threads = parallelism_options.max_parallelism;
   options.tile_padding = pad_byte;
   std::shared_ptr<TransposePlan> plan;
@@ -666,11 +668,10 @@ bool CanFuseSubtilePacking(const Shape& device_shape,
     ABSL_ASSIGN_OR_RETURN(plan, linearizer_cache->cache.GetOrCreate(options));
   }
 
+  const bool need_repack_scratch =
+      has_subtile_packing && !fuse_subtile_packing && bits_per_pack < 8;
   size_t elements_in_the_packed_data = size_in_bytes / sizeof(uint32_t);
-  // The `data` from host memory has 1 int4 in 1 byte, then we need double size
-  // for `scratch` to support the transpose Execute below. It is then shrunk
-  // when repacking into `dest`.
-  if (has_subtile_packing && bits_per_pack < 8) {
+  if (need_repack_scratch) {
     elements_in_the_packed_data *= 8 / bits_per_pack;
   }
 
@@ -680,7 +681,7 @@ bool CanFuseSubtilePacking(const Shape& device_shape,
 
   std::optional<Buffer> scratch;
   absl::Span<uint8_t> dst;
-  if (has_subtile_packing && bits_per_pack < 8) {
+  if (need_repack_scratch) {
     scratch.emplace(elements_in_the_packed_data, /*value=*/std::nullopt,
                     &tensorflow::tpu::DefaultAllocator);
     dst = scratch->mutable_data<uint8_t>();
@@ -994,6 +995,13 @@ absl::Status DelinearizeUsingTranspose(
   const bool fuse_subtile_packing = CanFuseSubtilePacking(
       device_shape, input_tiling_vec, byte_width, bits_per_pack,
       TransposePlan::Transformation::kNone, same_minormost_dim);
+  // Large 1D arrays of 1-, 2-, or 4-bit values without 2D row packing (such as
+  // 1D SparseCore layouts) are stored sequentially in packed bytes; setting
+  // `src_bits_per_element` lets `TransposePlan` unpack them directly in
+  // parallel without allocating `unpacked_values` below.
+  const bool fuse_1d_subbyte =
+      !has_subtile_packing && byte_width == 1 &&
+      (bits_per_pack == 1 || bits_per_pack == 2 || bits_per_pack == 4);
   const int64_t subtile_dims[2] = {packing_factor, 1};
 
   TransposePlan::Options options;
@@ -1005,6 +1013,9 @@ absl::Status DelinearizeUsingTranspose(
                             TransposePlan::Tiling{subtile_dims}};
   } else if (!input_tiling_vec.empty()) {
     options.input_tiling = {TransposePlan::Tiling{input_tiling_vec}};
+  }
+  if ((fuse_subtile_packing || fuse_1d_subbyte) && bits_per_pack < 8) {
+    options.src_bits_per_element = bits_per_pack;
   }
   options.transformation = TransposePlan::Transformation::kNone;
   options.num_threads = parallelism_options.max_parallelism;
@@ -1039,7 +1050,7 @@ absl::Status DelinearizeUsingTranspose(
               packing_factor);
         },
         lane_tile_dims.back()));
-  } else if (const int bits_per_pack = 32 / packing_factor; bits_per_pack < 8) {
+  } else if (!has_subtile_packing && !fuse_1d_subbyte && bits_per_pack < 8) {
     ElementPackingFactorSwitch<void>(
         [&](auto kPackingFactor) {
           if constexpr (kPackingFactor > 4) {

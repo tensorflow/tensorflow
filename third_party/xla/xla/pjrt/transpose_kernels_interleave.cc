@@ -692,6 +692,200 @@ HWY_FLATTEN void OpInterleaveHwy(const TransposeOp* HWY_RESTRICT op,
 #endif
   InterleaveRows<k>(main_d, count, da, db, lda, a_elems, a, b);
 }
+
+// Sub-byte row interleave and deinterleave for `kBits` in `{1, 2, 4}`.
+//
+// Used for same-order 2D TPU sublane-packed layouts such as
+// `s4[512, 512]{1,0}` <-> `{1,0}:T(8,128)(8,1)E(4)` (or `u2` with
+// `T(16,128)(16,1)E(2)`, `u1` with `T(32,128)(32,1)E(1)`), where each of the
+// 128 lanes holds a 32-bit word containing `K = 32 / kBits` consecutive rows.
+//
+// Unlike the contiguous 1D pack/unpack in `transpose_kernels.cc` (which packs
+// horizontally along a row), `InterleaveSubbyteImpl` packs vertically down
+// each column of `K` strided rows (`n` elements per row, `lda` bytes apart):
+// `row[0][i], row[1][i], ..., row[K-1][i]` becomes 32-bit word `i` (with row 0
+// in the lowest bits). Each vector step packs `8 / kBits` rows into one byte
+// vector (`x0..x3`), then zips `x0..x3` into 4-byte words with
+// `FastStoreInterleaved4`.
+//
+// `DeinterleaveSubbyteImpl` does the reverse: `FastLoadInterleaved4` unzips
+// `n` 32-bit words into `x0..x3`, then unpacks each byte into `8 / kBits`
+// zero-extended output rows spaced by `ldb` bytes.
+
+template <int kBits, class D>
+HWY_INLINE void InterleaveSubbyteLoop(D d8, const char* HWY_RESTRICT a,
+                                      int64_t lda, char* HWY_RESTRICT b,
+                                      int64_t& i, int64_t n) {
+  using V8 = hn::Vec<D>;
+  const int64_t lanes = static_cast<int64_t>(hn::Lanes(d8));
+  constexpr uint8_t kLowMask = (1u << kBits) - 1u;
+  const V8 mask = hn::Set(d8, kLowMask);
+  for (; i + lanes <= n; i += lanes) {
+    auto load_row = [&](int row) HWY_ATTR -> V8 {
+      return hn::LoadU(d8, reinterpret_cast<const uint8_t*>(a + row * lda + i));
+    };
+    auto make_byte = [&](int base_row) HWY_ATTR -> V8 {
+      if constexpr (kBits == 4) {
+        V8 v0 = hn::And(load_row(base_row + 0), mask);
+        V8 v1 = hn::ShiftLeft<4>(load_row(base_row + 1));
+        return hn::Or(v0, v1);
+      } else if constexpr (kBits == 2) {
+        V8 v0 = hn::And(load_row(base_row + 0), mask);
+        V8 v1 = hn::ShiftLeft<2>(hn::And(load_row(base_row + 1), mask));
+        V8 v2 = hn::ShiftLeft<4>(hn::And(load_row(base_row + 2), mask));
+        V8 v3 = hn::ShiftLeft<6>(load_row(base_row + 3));
+        return hn::Or(hn::Or(v0, v1), hn::Or(v2, v3));
+      } else {
+        static_assert(kBits == 1);
+        V8 v0 = hn::And(load_row(base_row + 0), mask);
+        V8 v1 = hn::ShiftLeft<1>(hn::And(load_row(base_row + 1), mask));
+        V8 v2 = hn::ShiftLeft<2>(hn::And(load_row(base_row + 2), mask));
+        V8 v3 = hn::ShiftLeft<3>(hn::And(load_row(base_row + 3), mask));
+        V8 v0123 = hn::Or3(hn::Or(v0, v1), v2, v3);
+        V8 v4 = hn::ShiftLeft<4>(hn::And(load_row(base_row + 4), mask));
+        V8 v5 = hn::ShiftLeft<5>(hn::And(load_row(base_row + 5), mask));
+        V8 v6 = hn::ShiftLeft<6>(hn::And(load_row(base_row + 6), mask));
+        V8 v7 = hn::ShiftLeft<7>(load_row(base_row + 7));
+        V8 v4567 = hn::Or3(hn::Or(v4, v5), v6, v7);
+        return hn::Or(v0123, v4567);
+      }
+    };
+    constexpr int kElemsPerByte = 8 / kBits;
+    const V8 x0 = make_byte(0 * kElemsPerByte);
+    const V8 x1 = make_byte(1 * kElemsPerByte);
+    const V8 x2 = make_byte(2 * kElemsPerByte);
+    const V8 x3 = make_byte(3 * kElemsPerByte);
+    FastStoreInterleaved4(x0, x1, x2, x3, d8,
+                          reinterpret_cast<uint8_t*>(b + i * 4));
+  }
+}
+
+template <int kBits>
+HWY_FLATTEN void InterleaveSubbyteImpl(const char* HWY_RESTRICT a, int64_t lda,
+                                       char* HWY_RESTRICT b, int64_t n) {
+  int64_t i = 0;
+  InterleaveSubbyteLoop<kBits>(hn::ScalableTag<uint8_t>(), a, lda, b, i, n);
+#if HWY_MIN_BYTES > 32
+  InterleaveSubbyteLoop<kBits>(hn::FixedTag<uint8_t, 32>(), a, lda, b, i, n);
+#endif
+#if HWY_MIN_BYTES > 16 || HWY_HAVE_SCALABLE
+  InterleaveSubbyteLoop<kBits>(hn::Full128<uint8_t>(), a, lda, b, i, n);
+#endif
+  constexpr int kElemsPerByte = 8 / kBits;
+  constexpr uint8_t kMask = (1u << kBits) - 1u;
+  for (; i < n; ++i) {
+    for (int byte_idx = 0; byte_idx < 4; ++byte_idx) {
+      uint8_t out_byte = 0;
+      for (int j = 0; j < kElemsPerByte; ++j) {
+        const int row = byte_idx * kElemsPerByte + j;
+        const uint8_t val = static_cast<uint8_t>(a[row * lda + i]) & kMask;
+        out_byte |= static_cast<uint8_t>(val << (j * kBits));
+      }
+      b[i * 4 + byte_idx] = static_cast<char>(out_byte);
+    }
+  }
+}
+
+template <int kBits, class D>
+HWY_INLINE void DeinterleaveSubbyteLoop(D d8, const char* HWY_RESTRICT a,
+                                        char* HWY_RESTRICT b, int64_t ldb,
+                                        int64_t& i, int64_t n) {
+  using V8 = hn::Vec<D>;
+  const int64_t lanes = static_cast<int64_t>(hn::Lanes(d8));
+  constexpr uint8_t kLowMask = (1u << kBits) - 1u;
+  const V8 mask = hn::Set(d8, kLowMask);
+  for (; i + lanes <= n; i += lanes) {
+    V8 x0, x1, x2, x3;
+    FastLoadInterleaved4(d8, reinterpret_cast<const uint8_t*>(a + i * 4), x0,
+                         x1, x2, x3);
+    auto store_row = [&](int row, V8 v) HWY_ATTR {
+      hn::StoreU(v, d8, reinterpret_cast<uint8_t*>(b + row * ldb + i));
+    };
+    auto unpack_byte = [&](V8 v, int base_row) HWY_ATTR {
+      if constexpr (kBits == 4) {
+        store_row(base_row + 0, hn::And(v, mask));
+        store_row(base_row + 1, hn::ShiftRight<4>(v));
+      } else if constexpr (kBits == 2) {
+        store_row(base_row + 0, hn::And(v, mask));
+        store_row(base_row + 1, hn::And(hn::ShiftRight<2>(v), mask));
+        store_row(base_row + 2, hn::And(hn::ShiftRight<4>(v), mask));
+        store_row(base_row + 3, hn::ShiftRight<6>(v));
+      } else {
+        static_assert(kBits == 1);
+        store_row(base_row + 0, hn::And(v, mask));
+        store_row(base_row + 1, hn::And(hn::ShiftRight<1>(v), mask));
+        store_row(base_row + 2, hn::And(hn::ShiftRight<2>(v), mask));
+        store_row(base_row + 3, hn::And(hn::ShiftRight<3>(v), mask));
+        store_row(base_row + 4, hn::And(hn::ShiftRight<4>(v), mask));
+        store_row(base_row + 5, hn::And(hn::ShiftRight<5>(v), mask));
+        store_row(base_row + 6, hn::And(hn::ShiftRight<6>(v), mask));
+        store_row(base_row + 7, hn::ShiftRight<7>(v));
+      }
+    };
+    constexpr int kElemsPerByte = 8 / kBits;
+    unpack_byte(x0, 0 * kElemsPerByte);
+    unpack_byte(x1, 1 * kElemsPerByte);
+    unpack_byte(x2, 2 * kElemsPerByte);
+    unpack_byte(x3, 3 * kElemsPerByte);
+  }
+}
+
+template <int kBits>
+HWY_FLATTEN void DeinterleaveSubbyteImpl(const char* HWY_RESTRICT a,
+                                         char* HWY_RESTRICT b, int64_t ldb,
+                                         int64_t n) {
+  int64_t i = 0;
+  DeinterleaveSubbyteLoop<kBits>(hn::ScalableTag<uint8_t>(), a, b, ldb, i, n);
+#if HWY_MIN_BYTES > 32
+  DeinterleaveSubbyteLoop<kBits>(hn::FixedTag<uint8_t, 32>(), a, b, ldb, i, n);
+#endif
+#if HWY_MIN_BYTES > 16 || HWY_HAVE_SCALABLE
+  DeinterleaveSubbyteLoop<kBits>(hn::Full128<uint8_t>(), a, b, ldb, i, n);
+#endif
+  constexpr int kElemsPerByte = 8 / kBits;
+  constexpr uint8_t kMask = (1u << kBits) - 1u;
+  for (; i < n; ++i) {
+    for (int byte_idx = 0; byte_idx < 4; ++byte_idx) {
+      const uint8_t in_byte = static_cast<uint8_t>(a[i * 4 + byte_idx]);
+      for (int j = 0; j < kElemsPerByte; ++j) {
+        const int row = byte_idx * kElemsPerByte + j;
+        b[row * ldb + i] = static_cast<char>((in_byte >> (j * kBits)) & kMask);
+      }
+    }
+  }
+}
+
+template <int kBits>
+ABSL_ATTRIBUTE_FUNC_ALIGN(64)
+HWY_FLATTEN void OpInterleaveSubbyteHwy(const TransposeOp* HWY_RESTRICT op,
+                                        const char* HWY_RESTRICT a,
+                                        char* HWY_RESTRICT b,
+                                        char* HWY_RESTRICT /*scratch*/) {
+  const int64_t count = op->count;
+  const int64_t da = op->da;
+  const int64_t db = op->db;
+  const int64_t lda = op->lda;
+  const int a_elems = op->a_elems;
+  for (int64_t i = 0; i < count; ++i) {
+    InterleaveSubbyteImpl<kBits>(a + i * da, lda, b + i * db, a_elems);
+  }
+}
+
+template <int kBits>
+ABSL_ATTRIBUTE_FUNC_ALIGN(64)
+HWY_FLATTEN void OpDeinterleaveSubbyteHwy(const TransposeOp* HWY_RESTRICT op,
+                                          const char* HWY_RESTRICT a,
+                                          char* HWY_RESTRICT b,
+                                          char* HWY_RESTRICT /*scratch*/) {
+  const int64_t count = op->count;
+  const int64_t da = op->da;
+  const int64_t db = op->db;
+  const int64_t ldb = op->ldb;
+  const int b_elems = op->b_elems;
+  for (int64_t i = 0; i < count; ++i) {
+    DeinterleaveSubbyteImpl<kBits>(a + i * da, b + i * db, ldb, b_elems);
+  }
+}
 }  // namespace HWY_NAMESPACE
 }  // namespace xla
 HWY_AFTER_NAMESPACE();
@@ -768,6 +962,20 @@ TransposeOp::Fn PickDeinterleaveOp() {
   return nullptr;
 }
 
+template <int kBits>
+TransposeOp::Fn GetInterleaveSubbyteHwyOp() {
+  EnsureHighwayTargetInitialized();
+  HWY_EXPORT_T(Table, OpInterleaveSubbyteHwy<kBits>);
+  return HWY_DYNAMIC_POINTER_T(Table);
+}
+
+template <int kBits>
+TransposeOp::Fn GetDeinterleaveSubbyteHwyOp() {
+  EnsureHighwayTargetInitialized();
+  HWY_EXPORT_T(Table, OpDeinterleaveSubbyteHwy<kBits>);
+  return HWY_DYNAMIC_POINTER_T(Table);
+}
+
 }  // namespace
 
 TransposeOp::Fn GetDeinterleaveOp(size_t elem_bits, int64_t k) {
@@ -791,6 +999,12 @@ TransposeOp::Fn GetDeinterleaveOp(size_t elem_bits, int64_t k) {
     }
   };
   switch (elem_bits) {
+    case 1:
+      return k == 32 ? GetDeinterleaveSubbyteHwyOp<1>() : nullptr;
+    case 2:
+      return k == 16 ? GetDeinterleaveSubbyteHwyOp<2>() : nullptr;
+    case 4:
+      return k == 8 ? GetDeinterleaveSubbyteHwyOp<4>() : nullptr;
     case 8:
       return dispatch_k(std::integral_constant<size_t, 1>{});
     case 16:
@@ -825,6 +1039,12 @@ TransposeOp::Fn GetInterleaveOp(size_t elem_bits, int64_t k) {
     }
   };
   switch (elem_bits) {
+    case 1:
+      return k == 32 ? GetInterleaveSubbyteHwyOp<1>() : nullptr;
+    case 2:
+      return k == 16 ? GetInterleaveSubbyteHwyOp<2>() : nullptr;
+    case 4:
+      return k == 8 ? GetInterleaveSubbyteHwyOp<4>() : nullptr;
     case 8:
       return dispatch_k(std::integral_constant<size_t, 1>{});
     case 16:

@@ -123,6 +123,10 @@ class TransposePlan {
     std::optional<Striding> input_striding = std::nullopt;
     std::vector<Tiling> output_tiling;
     Transformation transformation = Transformation::kNone;
+    // If set, unpacks sub-byte packed input elements into 1-byte output
+    // elements (zero-extended). Only 1, 2, 4 are supported. Mutually exclusive
+    // with dest_bits_per_element and input_striding.
+    std::optional<int> src_bits_per_element = std::nullopt;
     // If set, controls the subbyte packing ratio. Only 1, 2, 4 is supported.
     // nullopt is equivalent to 8 (no subbyte packing). Packing happens after
     // transpose is complete and packs 8 / dest_bits_per_element adjacent
@@ -270,6 +274,7 @@ struct TransposePlanCacheKey {
   std::optional<absl::InlinedVector<int64_t, 4>> input_striding;
   absl::InlinedVector<absl::InlinedVector<int64_t, 4>, 2> output_tiling;
   TransposePlan::Transformation transformation;
+  std::optional<int> src_bits_per_element;
   std::optional<int> dest_bits_per_element;
   int num_threads;
   TransposePlan::ChunkContiguity chunk_contiguity;

@@ -226,6 +226,9 @@ TEST(TransposeMacroKernelTest, InitializesHighwayTargetEagerly) {
   expect_eager_init([] { return GetPackSubbyteOp<4>(); });
   expect_eager_init([] { return GetDeinterleaveOp(sizeof(uint32_t) * 8, 2); });
   expect_eager_init([] { return GetInterleaveOp(sizeof(uint32_t) * 8, 2); });
+  expect_eager_init([] { return GetInterleaveOp(4, 8); });
+  expect_eager_init([] { return GetDeinterleaveOp(4, 8); });
+  expect_eager_init([] { return GetUnpackSubbyteOp<4>(); });
 }
 
 TEST(TransposeKernelsTest, MacroKernelUnsupportedReturnsNull) {
@@ -356,6 +359,7 @@ INSTANTIATE_TEST_SUITE_P(Deinterleave, DeinterleaveKernelTest,
                          ParamName);
 
 TEST(TransposeKernelsTest, DeinterleaveUnsupportedReturnsNull) {
+  EXPECT_EQ(GetDeinterleaveOp(4, 4), nullptr);
   EXPECT_EQ(GetDeinterleaveOp(8, 1), nullptr);
   EXPECT_EQ(GetDeinterleaveOp(8, 8), nullptr);
   EXPECT_EQ(GetDeinterleaveOp(32, 6), nullptr);
@@ -480,10 +484,130 @@ INSTANTIATE_TEST_SUITE_P(Interleave, InterleaveKernelTest,
                          InterleaveParamName);
 
 TEST(TransposeKernelsTest, InterleaveUnsupportedReturnsNull) {
+  EXPECT_EQ(GetInterleaveOp(4, 4), nullptr);
   EXPECT_EQ(GetInterleaveOp(8, 1), nullptr);
   EXPECT_EQ(GetInterleaveOp(8, 8), nullptr);
   EXPECT_EQ(GetInterleaveOp(128, 4), nullptr);
   EXPECT_EQ(GetInterleaveOp(256, 2), nullptr);
+}
+
+template <int kBits>
+void VerifySubbyteKernels() {
+  constexpr int kEpb = 8 / kBits;
+  constexpr int kPf = 32 / kBits;
+  constexpr uint8_t kMask = (1u << kBits) - 1u;
+  auto fill_bytes = [](std::vector<uint8_t>& buf, size_t seed) {
+    for (size_t i = 0; i < buf.size(); ++i) {
+      buf[i] = static_cast<uint8_t>(((i + seed) * 251 + 17 + (i >> 5)) & 0xff);
+    }
+  };
+
+  // 1D PackSubbyte & UnpackSubbyte
+  for (int64_t n : kTestRowWidths) {
+    // Include high garbage bits in src to verify PackSubbyte masks low kBits.
+    std::vector<uint8_t> src(std::max<int64_t>(1, n));
+    fill_bytes(src, static_cast<size_t>(n + kBits * 13));
+    const int64_t packed_bytes = (n + kEpb - 1) / kEpb;
+    std::vector<uint8_t> expected_packed(std::max<int64_t>(1, packed_bytes), 0);
+    for (int64_t i = 0; i < n; ++i) {
+      expected_packed[i / kEpb] |=
+          static_cast<uint8_t>((src[i] & kMask) << ((i % kEpb) * kBits));
+    }
+    std::vector<uint8_t> actual_packed(std::max<int64_t>(1, packed_bytes),
+                                       0xaa);
+    TransposeOp op;
+    op.count = 1;
+    op.lda = n;
+    GetPackSubbyteOp<kBits>()(&op, reinterpret_cast<const char*>(src.data()),
+                              reinterpret_cast<char*>(actual_packed.data()),
+                              /*scratch=*/nullptr);
+    ASSERT_EQ(absl::MakeConstSpan(actual_packed).first(packed_bytes),
+              absl::MakeConstSpan(expected_packed).first(packed_bytes))
+        << "PackSubbyte kBits=" << kBits << " n=" << n;
+
+    std::vector<uint8_t> unpacked(std::max<int64_t>(1, n), 0xcd);
+    GetUnpackSubbyteOp<kBits>()(
+        &op, reinterpret_cast<const char*>(actual_packed.data()),
+        reinterpret_cast<char*>(unpacked.data()), /*scratch=*/nullptr);
+    for (int64_t i = 0; i < n; ++i) {
+      ASSERT_EQ(unpacked[i], src[i] & kMask)
+          << "UnpackSubbyte kBits=" << kBits << " n=" << n << " i=" << i;
+    }
+  }
+
+  // 2D InterleaveSubbyte & DeinterleaveSubbyte
+  for (int64_t n : kTestRowWidths) {
+    const int64_t row_elems = std::max<int64_t>(n + 5, 1);
+    for (int stride_sign : {1, 0, -1}) {
+      std::vector<uint8_t> rows(row_elems * kPf);
+      fill_bytes(rows, static_cast<size_t>(n + stride_sign * 7 + kBits * 29));
+      const int64_t lda = stride_sign * row_elems;
+      const char* a_base =
+          reinterpret_cast<const char*>(rows.data()) + StridedStart(kPf, lda);
+
+      std::vector<uint32_t> expected_words(std::max<int64_t>(1, n), 0);
+      for (int64_t i = 0; i < n; ++i) {
+        uint32_t w = 0;
+        for (int k = 0; k < kPf; ++k) {
+          uint32_t val = static_cast<uint8_t>(*(a_base + k * lda + i)) & kMask;
+          w |= (val << (k * kBits));
+        }
+        expected_words[i] = w;
+      }
+      std::vector<uint32_t> actual_words(std::max<int64_t>(1, n), 0xdeadbeefu);
+      TransposeOp interleave_op;
+      interleave_op.count = 1;
+      interleave_op.lda = lda;
+      interleave_op.a_elems = static_cast<uint16_t>(n);
+      GetInterleaveOp(kBits, kPf)(&interleave_op, a_base,
+                                  reinterpret_cast<char*>(actual_words.data()),
+                                  /*scratch=*/nullptr);
+      ASSERT_EQ(absl::MakeConstSpan(actual_words).first(n),
+                absl::MakeConstSpan(expected_words).first(n))
+          << "InterleaveSubbyte kBits=" << kBits << " n=" << n
+          << " stride_sign=" << stride_sign;
+
+      if (stride_sign == 0) {
+        continue;
+      }
+      std::vector<uint8_t> actual_out(row_elems * kPf, 0x77);
+      std::vector<uint8_t> expected_out = actual_out;
+      const int64_t b_start = StridedStart(kPf, lda);
+      char* b_actual = reinterpret_cast<char*>(actual_out.data()) + b_start;
+      uint8_t* b_expected = expected_out.data() + b_start;
+      for (int64_t i = 0; i < n; ++i) {
+        uint32_t w = expected_words[i];
+        for (int k = 0; k < kPf; ++k) {
+          *(b_expected + k * lda + i) =
+              static_cast<uint8_t>((w >> (k * kBits)) & kMask);
+        }
+      }
+      TransposeOp deinterleave_op;
+      deinterleave_op.count = 1;
+      deinterleave_op.ldb = lda;
+      deinterleave_op.b_elems = static_cast<uint16_t>(n);
+      GetDeinterleaveOp(kBits, kPf)(
+          &deinterleave_op,
+          reinterpret_cast<const char*>(expected_words.data()), b_actual,
+          /*scratch=*/nullptr);
+      ASSERT_EQ(actual_out, expected_out)
+          << "DeinterleaveSubbyte kBits=" << kBits << " n=" << n
+          << " stride_sign=" << stride_sign;
+    }
+  }
+}
+
+TEST(TransposeKernelsTest, Subbyte) {
+  const absl::Cleanup reset_targets = [] {
+    hwy::SetSupportedTargetsForTest(0);
+  };
+  for (int64_t target : hwy::SupportedAndGeneratedTargets()) {
+    SCOPED_TRACE(hwy::TargetName(target));
+    hwy::SetSupportedTargetsForTest(target);
+    VerifySubbyteKernels<4>();
+    VerifySubbyteKernels<2>();
+    VerifySubbyteKernels<1>();
+  }
 }
 
 }  // namespace

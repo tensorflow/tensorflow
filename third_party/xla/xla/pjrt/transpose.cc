@@ -211,6 +211,7 @@ absl::StatusOr<std::unique_ptr<TransposePlan>> TransposePlan::Create(
   }
   plan_options.transformation =
       static_cast<transpose_internal::Transformation>(o.transformation);
+  plan_options.src_bits_per_element = o.src_bits_per_element;
   plan_options.dest_bits_per_element = o.dest_bits_per_element;
   plan_options.num_threads = o.num_threads;
   plan_options.chunk_contiguity =
@@ -257,6 +258,7 @@ bool TransposePlanCacheKey::operator==(
          input_striding == other.input_striding &&
          output_tiling == other.output_tiling &&
          transformation == other.transformation &&
+         src_bits_per_element == other.src_bits_per_element &&
          dest_bits_per_element == other.dest_bits_per_element &&
          num_threads == other.num_threads &&
          chunk_contiguity == other.chunk_contiguity &&
@@ -267,8 +269,9 @@ template <typename H>
 H AbslHashValue(H h, const TransposePlanCacheKey& key) {
   return H::combine(std::move(h), key.elem_size_in_bytes, key.num_threads,
                     key.chunk_contiguity, key.tile_padding, key.transformation,
-                    key.dest_bits_per_element, key.dims, key.permutation,
-                    key.input_tiling, key.input_striding, key.output_tiling);
+                    key.src_bits_per_element, key.dest_bits_per_element,
+                    key.dims, key.permutation, key.input_tiling,
+                    key.input_striding, key.output_tiling);
 }
 
 TransposePlanCache::TransposePlanCache(int capacity)
@@ -297,6 +300,7 @@ absl::StatusOr<std::shared_ptr<TransposePlan>> TransposePlanCache::GetOrCreate(
     key.output_tiling.emplace_back(t.tiling.begin(), t.tiling.end());
   }
   key.transformation = o.transformation;
+  key.src_bits_per_element = o.src_bits_per_element;
   key.dest_bits_per_element = o.dest_bits_per_element;
   key.num_threads = o.num_threads;
   key.chunk_contiguity = o.chunk_contiguity;

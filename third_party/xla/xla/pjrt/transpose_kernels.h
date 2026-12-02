@@ -74,7 +74,7 @@ struct TransposeOp {
   // temporary buffer size in bytes (rounded up to a multiple of 64) for
   // `OpPipe`, or per-iteration element/byte count for 1D/2D leaf operations
   // (`OpCopy`, `OpCopy2D` payload, `OpFill`, `OpPackSubbyteHwy`,
-  // `OpConvertEf57`).
+  // `OpUnpackSubbyte`, `OpConvertEf57`).
   int64_t lda = 0;
   // Inner row stride `ldb` in bytes for 2D transpose/deinterleave operations,
   // or trailing copy byte count (`0` when absent) for `OpCopy2D`'s payload.
@@ -96,8 +96,16 @@ static_assert(sizeof(TransposeOp) == 56);
 // `elem_size_in_bytes` and `bs`.
 TransposeOp::Fn GetTransposeMacroKernelOp(int elem_size_in_bytes, int bs);
 
+// Returns the 1D sub-byte pack / unpack function for `kBits` in `{1, 2, 4}`
+// (defined in transpose_kernels.cc). Each op processes `op->count` slices
+// spaced by `op->da` / `op->db` bytes, packing `op->lda` 1-byte elements (low
+// `kBits` bits, earlier elements in lower bits) into
+// `ceil(op->lda * kBits / 8)` bytes (unused top bits zeroed) or unpacking the
+// reverse into zero-extended bytes.
 template <int kBits>
 TransposeOp::Fn GetPackSubbyteOp();
+template <int kBits>
+TransposeOp::Fn GetUnpackSubbyteOp();
 
 // Returns the maximum vectorized inner block row size in bytes (16, 32, or 64)
 // for `elem_size_in_bytes` on the active Highway target.
@@ -138,11 +146,13 @@ constexpr bool DeinterleaveKernelIsFaster(size_t elem_size, int64_t k) {
 }
 
 // Returns the interleave / deinterleave function for `k` rows of
-// `elem_bits`-bit elements (matching `InterleaveKernelIsFaster` and
-// `DeinterleaveKernelIsFaster`), or nullptr if unsupported. Defined in
-// transpose_kernels_interleave.cc.
+// `elem_bits`-bit elements: sub-byte (`1`, `2`, `4` with `k = 32 / elem_bits`)
+// or byte-sized (`8`, `16`, `32`, `64`, `128`, matching
+// `InterleaveKernelIsFaster` and `DeinterleaveKernelIsFaster`), or nullptr if
+// unsupported. Defined in transpose_kernels_interleave.cc.
 TransposeOp::Fn GetInterleaveOp(size_t elem_bits, int64_t k);
 TransposeOp::Fn GetDeinterleaveOp(size_t elem_bits, int64_t k);
+
 template <typename T, int bs>
 void TransposeMacroKernelDispatch(const char* a, int64_t lda, int outer_bs_a,
                                   char* b, int64_t ldb, int outer_bs_b) {
@@ -162,7 +172,6 @@ void TransposeMicroKernelDispatch(const char* a, int64_t lda, char* b,
   TransposeMacroKernelDispatch<T, bs>(a, lda, /*outer_bs_a=*/1, b, ldb,
                                       /*outer_bs_b=*/1);
 }
-
 }  // namespace xla
 
 #endif  // XLA_PJRT_TRANSPOSE_KERNELS_H_
