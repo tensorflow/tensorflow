@@ -126,9 +126,7 @@ class SwapRawBuffer : public CommonPjRtRawBufferImpl {
 
   void* GetHostPointer() const override { return nullptr; }
 
-  void* OpaqueDeviceMemoryDataPointer() const override {
-    return storage_.GetAsyncValue();
-  }
+  void* OpaqueDeviceMemoryDataPointer() const override { return nullptr; }
 
   size_t GetOnDeviceSizeInBytes() const override { return byte_size_; }
 

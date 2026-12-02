@@ -17,25 +17,36 @@ limitations under the License.
 
 #include <algorithm>
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <functional>
 #include <memory>
+#include <numeric>
 #include <optional>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include "absl/algorithm/container.h"
 #include "absl/base/thread_annotations.h"
 #include "absl/cleanup/cleanup.h"
 #include "absl/log/check.h"
 #include "absl/status/status.h"
+#include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/blocking_counter.h"
 #include "absl/synchronization/mutex.h"
+#include "absl/synchronization/notification.h"
 #include "absl/types/span.h"
+#include "mlir/Dialect/Func/IR/FuncDialect.h"
+#include "mlir/IR/BuiltinOps.h"
+#include "mlir/IR/MLIRContext.h"
+#include "mlir/IR/OwningOpRef.h"
+#include "mlir/Parser/Parser.h"
 #include "xla/backends/cpu/alignment.h"
+#include "xla/future.h"
 #include "xla/hlo/builder/xla_builder.h"
 #include "xla/hlo/builder/xla_computation.h"
 #include "xla/hlo/parser/hlo_parser.h"
@@ -44,12 +55,20 @@ limitations under the License.
 #include "xla/layout_util.h"
 #include "xla/literal.h"
 #include "xla/literal_util.h"
+#include "xla/mlir_hlo/mhlo/IR/hlo_ops.h"
 #include "xla/pjrt/async_work_runner.h"
 #include "xla/pjrt/c/pjrt_c_api.h"
 #include "xla/pjrt/common_pjrt_client.h"
+#include "xla/pjrt/host_memory_spaces.h"
+#include "xla/pjrt/maybe_owning_mlir_module.h"
 #include "xla/pjrt/pjrt_client.h"
 #include "xla/pjrt/pjrt_compiler.h"
+#include "xla/pjrt/pjrt_device_description.h"
+#include "xla/pjrt/pjrt_executable.h"
+#include "xla/pjrt/strided_gather.h"
 #include "xla/pjrt/transpose.h"
+#include "xla/runtime/device_id.h"
+#include "xla/service/device_assignment.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
 #include "xla/tests/literal_test_util.h"
@@ -1588,6 +1607,366 @@ TEST(PjRtClientTest, MemorySpaceFfiContext) {
     done.Wait();
   }
   UnsetFfiContext(memory_space, &kKeyB, ctx2.get());
+}
+
+absl::StatusOr<MaybeOwningMlirModule> ParseSwapTestMlirModule(
+    absl::string_view mlir_src) {
+  auto context = std::make_unique<mlir::MLIRContext>();
+  context->loadDialect<mlir::func::FuncDialect, mlir::mhlo::MhloDialect>();
+  mlir::OwningOpRef<mlir::ModuleOp> mlir_module =
+      mlir::parseSourceString<mlir::ModuleOp>(mlir_src, context.get());
+  if (!mlir_module) {
+    return absl::InvalidArgumentError("Failed to parse MLIR module.");
+  }
+  return MaybeOwningMlirModule(std::move(context), std::move(mlir_module));
+}
+
+TEST(PjRtClientTest, SwapMemorySpacePropertiesAndDeviceDescription) {
+  using ::testing::Contains;
+  using ::testing::ElementsAre;
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client, GetClient());
+  ASSERT_FALSE(client->addressable_devices().empty());
+  PjRtDevice* device = client->addressable_devices()[0];
+  absl::StatusOr<PjRtMemorySpace*> swap_space =
+      device->memory_space_by_kind(SwapMemorySpace::kKind);
+  if (!swap_space.ok()) {
+    GTEST_SKIP() << "Client does not support swap memory space.";
+  }
+  EXPECT_EQ((*swap_space)->kind(), SwapMemorySpace::kKind);
+  EXPECT_EQ((*swap_space)->kind_id(), SwapMemorySpace::kKindId);
+  EXPECT_THAT((*swap_space)->devices(), ElementsAre(device));
+
+  Shape shape = ShapeUtil::MakeShape(S32, {4});
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> swap_buf,
+                       client->CreateUninitializedBuffer(shape, *swap_space));
+  EXPECT_FALSE(swap_buf->IsOnCpu());
+
+  absl::Span<const PjRtMemorySpaceDescription* const> descs =
+      device->description().memory_spaces();
+  if (!descs.empty()) {
+    auto desc_it =
+        absl::c_find_if(descs, [](const PjRtMemorySpaceDescription* d) {
+          return d->kind() == SwapMemorySpace::kKind;
+        });
+    ASSERT_NE(desc_it, descs.end());
+    EXPECT_EQ((*desc_it)->kind_id(), SwapMemorySpace::kKindId);
+  }
+
+  absl::StatusOr<const PjRtTopologyDescription*> topology =
+      client->GetTopologyDescription();
+  if (topology.ok()) {
+    EXPECT_THAT((*topology)->GetMemorySpaceKindIds(),
+                Contains(SwapMemorySpace::kKindId));
+    EXPECT_FALSE((*topology)->IsMemorySpaceOnCpu(SwapMemorySpace::kKindId));
+  }
+}
+
+TEST(PjRtClientTest, SwapMemorySpaceTransfersAcrossMemorySpacesAndDevices) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client, GetClient());
+  ASSERT_FALSE(client->addressable_devices().empty());
+  PjRtDevice* device0 = client->addressable_devices()[0];
+  absl::StatusOr<PjRtMemorySpace*> swap0 =
+      device0->memory_space_by_kind(SwapMemorySpace::kKind);
+  if (!swap0.ok()) {
+    GTEST_SKIP() << "Client does not support swap memory space.";
+  }
+  ASSERT_OK_AND_ASSIGN(PjRtMemorySpace * dev0_space,
+                       device0->default_memory_space());
+
+  // Multi-chunk (> 16 MiB) round-trip across device, swap, pinned_host, and
+  // unpinned_host, including donated destination CopyToMemorySpace.
+  const int64_t num_elements = (16 * 1024 * 1024 + 8192) / sizeof(int32_t);
+  std::vector<int32_t> data(num_elements);
+  std::iota(data.begin(), data.end(), 100);
+  Literal expected = LiteralUtil::CreateR1<int32_t>(data);
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> dev_buf,
+                       client->BufferFromHostLiteral(expected, dev0_space));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> swap_buf,
+                       dev_buf->CopyToMemorySpace(*swap0));
+  EXPECT_EQ(swap_buf->memory_space(), *swap0);
+  EXPECT_TRUE(
+      Layout::Equal().IgnoreMemorySpace()(swap_buf->on_device_shape().layout(),
+                                          dev_buf->on_device_shape().layout()));
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> swap_copy,
+                       swap_buf->CopyToMemorySpace(*swap0));
+  PjRtBuffer* current = swap_copy.get();
+  std::unique_ptr<PjRtBuffer> pinned_buf;
+  std::unique_ptr<PjRtBuffer> swap_from_pinned;
+  if (absl::StatusOr<PjRtMemorySpace*> pinned_space =
+          device0->memory_space_by_kind(PinnedHostMemorySpace::kKind);
+      pinned_space.ok()) {
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> pinned_dst,
+                         client->CreateUninitializedBuffer(
+                             swap_copy->on_device_shape(), *pinned_space));
+    ASSERT_OK_AND_ASSIGN(pinned_buf,
+                         swap_copy->CopyToMemorySpace(pinned_dst.get()));
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> swap_dst,
+                         client->CreateUninitializedBuffer(
+                             pinned_buf->on_device_shape(), *swap0));
+    ASSERT_OK_AND_ASSIGN(swap_from_pinned,
+                         pinned_buf->CopyToMemorySpace(swap_dst.get()));
+    current = swap_from_pinned.get();
+  }
+
+  if (absl::StatusOr<PjRtMemorySpace*> unpinned_space =
+          device0->memory_space_by_kind(UnpinnedHostMemorySpace::kKind);
+      unpinned_space.ok()) {
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> unpinned_buf,
+                         current->CopyToMemorySpace(*unpinned_space));
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> swap_from_unpinned,
+                         unpinned_buf->CopyToMemorySpace(*swap0));
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<Literal> unpinned_lit,
+                         swap_from_unpinned->ToLiteral().Await());
+    EXPECT_EQ(*unpinned_lit, expected);
+  }
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> roundtrip_dev,
+                       current->CopyToMemorySpace(dev0_space));
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<Literal> actual,
+                       roundtrip_dev->ToLiteral().Await());
+  EXPECT_EQ(*actual, expected);
+
+  // Zero-element buffer round-trip on swap.
+  Literal empty_lit = LiteralUtil::CreateR1<int32_t>({});
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> empty_swap,
+                       client->BufferFromHostLiteral(empty_lit, *swap0));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> empty_dev,
+                       empty_swap->CopyToMemorySpace(dev0_space));
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<Literal> empty_actual,
+                       empty_dev->ToLiteral().Await());
+  EXPECT_EQ(*empty_actual, empty_lit);
+
+  // Cross-device swap <-> device and swap <-> swap transfers when >= 2 devices
+  // are addressable.
+  if (client->addressable_devices().size() >= 2) {
+    PjRtDevice* device1 = client->addressable_devices()[1];
+    ASSERT_OK_AND_ASSIGN(PjRtMemorySpace * dev1_space,
+                         device1->default_memory_space());
+    ASSERT_OK_AND_ASSIGN(PjRtMemorySpace * swap1,
+                         device1->memory_space_by_kind(SwapMemorySpace::kKind));
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> dev1_from_swap0,
+                         swap_buf->CopyToMemorySpace(dev1_space));
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> swap1_from_dev1,
+                         dev1_from_swap0->CopyToMemorySpace(swap1));
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<Literal> cross_actual,
+                         swap1_from_dev1->ToLiteral().Await());
+    EXPECT_EQ(*cross_actual, expected);
+  }
+}
+
+TEST(PjRtClientTest, SwapMemorySpaceSupportsHostTransfersAndBufferApis) {
+  using ::absl_testing::StatusIs;
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client, GetClient());
+  ASSERT_FALSE(client->addressable_devices().empty());
+  PjRtDevice* device = client->addressable_devices()[0];
+  absl::StatusOr<PjRtMemorySpace*> swap_space =
+      device->memory_space_by_kind(SwapMemorySpace::kKind);
+  if (!swap_space.ok()) {
+    GTEST_SKIP() << "Client does not support swap memory space.";
+  }
+
+  // Verify `kImmutableZeroCopy` does not alias caller memory (copies into
+  // chunked SwapRawBuffer storage even on CPU).
+  alignas(64) std::array<int32_t, 4> zero_copy_src = {10, 20, 30, 40};
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> from_zero_copy,
+      client->BufferFromHostBuffer(
+          zero_copy_src.data(), S32, {4}, /*byte_strides=*/std::nullopt,
+          PjRtClient::HostBufferSemantics::kImmutableZeroCopy,
+          /*on_done_with_host_buffer=*/nullptr, *swap_space,
+          /*device_layout=*/nullptr));
+  EXPECT_OK(from_zero_copy->GetReadyFuture().Await());
+  zero_copy_src[0] = 9999;
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<Literal> zero_copy_lit,
+                       from_zero_copy->ToLiteral().Await());
+  EXPECT_EQ(zero_copy_lit->data<int32_t>(),
+            absl::MakeConstSpan({10, 20, 30, 40}));
+
+  // Multi-chunk (> 8 MiB) `kImmutableUntilTransferCompletes` and
+  // `CopyRawToHost`.
+  const int64_t large_elems = (8 * 1024 * 1024 + 4096) / sizeof(int32_t);
+  std::vector<int32_t> large_host(large_elems);
+  std::iota(large_host.begin(), large_host.end(), 7);
+  absl::Notification host_done;
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> large_swap,
+      client->BufferFromHostBuffer(
+          large_host.data(), S32, {large_elems}, /*byte_strides=*/std::nullopt,
+          PjRtClient::HostBufferSemantics::kImmutableUntilTransferCompletes,
+          [&host_done]() { host_done.Notify(); }, *swap_space,
+          /*device_layout=*/nullptr));
+  host_done.WaitForNotification();
+  ASSERT_OK_AND_ASSIGN(int64_t on_device_bytes,
+                       large_swap->GetOnDeviceSizeInBytes());
+  std::vector<uint8_t> raw_bytes(on_device_bytes, 0);
+  EXPECT_OK(
+      large_swap->CopyRawToHost(raw_bytes.data(), /*offset=*/0, on_device_bytes)
+          .Await());
+
+  Shape small_shape = ShapeUtil::MakeShape(S32, {4});
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtClient::AsyncHostToDeviceTransferManager> txm,
+      client->CreateBuffersForAsyncHostToDevice({small_shape}, *swap_space));
+  std::unique_ptr<PjRtBuffer> async_buf = txm->RetrieveBuffer(0);
+  Literal async_lit = LiteralUtil::CreateR1<int32_t>({5, 6, 7, 8});
+  EXPECT_OK(txm->TransferLiteralToBuffer(0, async_lit, []() {}));
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<Literal> async_actual,
+                       async_buf->ToLiteral().Await());
+  EXPECT_EQ(*async_actual, async_lit);
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> err_buf,
+                       client->CreateErrorBuffer(absl::InternalError("boom"),
+                                                 small_shape, *swap_space));
+  EXPECT_THAT(err_buf->GetReadyFuture().Await(),
+              StatusIs(absl::StatusCode::kInternal));
+
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> bitcasted,
+      from_zero_copy->Bitcast(U32, {4}, /*device_layout=*/nullptr));
+  EXPECT_EQ(bitcasted->memory_space(), *swap_space);
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<Literal> bitcast_lit,
+                       bitcasted->ToLiteral().Await());
+  EXPECT_EQ(bitcast_lit->data<uint32_t>(),
+            absl::MakeConstSpan({10u, 20u, 30u, 40u}));
+
+  Shape bitcast_shape = bitcasted->on_device_shape();
+  EXPECT_THAT(client->CreateAliasBuffer(bitcast_shape, *swap_space),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+
+  auto [dep_promise, dep_future] = MakePromise();
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> controlled,
+      async_buf->DonateWithControlDependency(std::move(dep_future)));
+  EXPECT_TRUE(async_buf->IsDeleted());
+  EXPECT_FALSE(controlled->GetReadyFuture().IsReady());
+  dep_promise.Set();
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<Literal> controlled_lit,
+                       controlled->ToLiteral().Await());
+  EXPECT_EQ(*controlled_lit, async_lit);
+}
+
+TEST(PjRtClientTest, SwapMemorySpaceRejectsCompilationAndExecution) {
+  using ::absl_testing::StatusIs;
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client, GetClient());
+  ASSERT_FALSE(client->addressable_devices().empty());
+  PjRtDevice* device = client->addressable_devices()[0];
+  if (!device->memory_space_by_kind(SwapMemorySpace::kKind).ok()) {
+    GTEST_SKIP() << "Client does not support swap memory space.";
+  }
+
+  static constexpr char kMlirArgSwap[] = R"(
+    module {
+      func.func public @main(%arg0: tensor<4xi32> {mhlo.memory_kind = "swap"})
+          -> tensor<4xi32> {
+        return %arg0 : tensor<4xi32>
+      }
+    })";
+  ASSERT_OK_AND_ASSIGN(MaybeOwningMlirModule arg_mod,
+                       ParseSwapTestMlirModule(kMlirArgSwap));
+  EXPECT_THAT(client->Compile(std::move(arg_mod), CompileOptions()),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+
+  static constexpr char kMlirOutSwap[] = R"(
+    module {
+      func.func public @main(%arg0: tensor<4xi32>)
+          -> (tensor<4xi32> {mhlo.memory_kind = "swap"}) {
+        return %arg0 : tensor<4xi32>
+      }
+    })";
+  ASSERT_OK_AND_ASSIGN(MaybeOwningMlirModule out_mod,
+                       ParseSwapTestMlirModule(kMlirOutSwap));
+  EXPECT_THAT(client->CompileAndLoad(std::move(out_mod), CompileOptions()),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+
+  XlaBuilder builder("identity");
+  Parameter(&builder, 0, ShapeUtil::MakeShape(S32, {4}), "x");
+  ASSERT_OK_AND_ASSIGN(XlaComputation computation, builder.Build());
+  CompileOptions exec_compile_opts;
+  exec_compile_opts.executable_build_options.set_num_replicas(1);
+  exec_compile_opts.executable_build_options.set_num_partitions(1);
+  ASSERT_OK_AND_ASSIGN(DeviceAssignment device_assignment,
+                       client->GetDefaultDeviceAssignment(1, 1));
+  exec_compile_opts.executable_build_options.set_device_assignment(
+      device_assignment);
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtLoadedExecutable> executable,
+      client->CompileAndLoad(computation, std::move(exec_compile_opts)));
+
+  PjRtDevice* assigned_device = executable->addressable_devices()[0];
+  ASSERT_OK_AND_ASSIGN(
+      PjRtMemorySpace * assigned_swap,
+      assigned_device->memory_space_by_kind(SwapMemorySpace::kKind));
+  Literal lit = LiteralUtil::CreateR1<int32_t>({1, 2, 3, 4});
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> swap_arg,
+                       client->BufferFromHostLiteral(lit, assigned_swap));
+  EXPECT_THAT(executable->Execute({{swap_arg.get()}}, ExecuteOptions()),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(executable->ExecuteSharded({swap_arg.get()}, assigned_device,
+                                         ExecuteOptions()),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(executable->ExecutePortable({swap_arg.get()}, assigned_device,
+                                          ExecuteOptions()),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
+TEST(PjRtClientTest, SwapMemorySpaceRejectsUnsupportedApis) {
+  using ::absl_testing::StatusIs;
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client, GetClient());
+  ASSERT_FALSE(client->addressable_devices().empty());
+  PjRtDevice* device = client->addressable_devices()[0];
+  absl::StatusOr<PjRtMemorySpace*> swap_space =
+      device->memory_space_by_kind(SwapMemorySpace::kKind);
+  if (!swap_space.ok()) {
+    GTEST_SKIP() << "Client does not support swap memory space.";
+  }
+
+  Shape shape = ShapeUtil::MakeShape(S32, {4});
+  alignas(4096) std::array<int32_t, 4> external_data = {1, 2, 3, 4};
+  EXPECT_THAT(client->CreateViewOfDeviceBuffer(external_data.data(), shape,
+                                               *swap_space, []() {}),
+              StatusIs(absl::StatusCode::kUnimplemented));
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> swap_buf,
+                       client->CreateUninitializedBuffer(shape, *swap_space));
+  EXPECT_THAT(client->UnsafeBufferPointer(swap_buf.get()),
+              StatusIs(absl::StatusCode::kUnimplemented));
+  EXPECT_THAT(swap_buf->AcquireExternalReference(),
+              StatusIs(absl::StatusCode::kUnimplemented));
+  EXPECT_THAT(swap_buf->ReleaseDeviceMemoryOwnership(
+                  /*wait_for_operations_to_complete=*/true),
+              StatusIs(absl::StatusCode::kUnimplemented));
+
+  StridedGather gather(StridedGather::Spec{
+      .element_size = 8,
+      .counts = {},
+      .src_byte_offset = 0,
+      .src_byte_size = 16,
+      .src_byte_strides = {},
+  });
+  Shape slice_shape = ShapeUtil::MakeShape(S32, {2});
+  EXPECT_THAT(swap_buf->CopySlice(gather, slice_shape),
+              StatusIs(absl::StatusCode::kUnimplemented));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> swap_slice,
+      client->CreateUninitializedBuffer(slice_shape, *swap_space));
+  EXPECT_THAT(swap_buf->UpdateSlice(gather, swap_slice.get()),
+              StatusIs(absl::StatusCode::kUnimplemented));
+
+  absl::Status remote_status;
+  swap_buf->CopyToRemoteDevice(
+      Future<std::string>("desc"),
+      [&](absl::Status status, bool sends_were_enqueued) {
+        remote_status = std::move(status);
+        EXPECT_FALSE(sends_were_enqueued);
+      });
+  EXPECT_THAT(remote_status, StatusIs(absl::StatusCode::kUnimplemented));
+
+  EXPECT_THAT(
+      client->CrossHostSendBuffers({swap_buf.get()}, {GlobalDeviceId(1)},
+                                   {CrossHostTransferKey(0)}),
+      StatusIs(absl::StatusCode::kUnimplemented));
 }
 
 }  // namespace

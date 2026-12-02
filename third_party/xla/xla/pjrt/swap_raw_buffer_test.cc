@@ -319,9 +319,7 @@ TEST(SwapRawBufferTest, CopyRawAndSliceSpanMultipleChunks) {
                               LocalDeviceId(0),
                               common_client->async_work_runner()));
   EXPECT_EQ(buffer->GetHostPointer(), nullptr);
-  EXPECT_NE(buffer->OpaqueDeviceMemoryDataPointer(), nullptr);
-  EXPECT_EQ(buffer->OpaqueDeviceMemoryDataPointer(),
-            buffer->GetRawBufferAsyncValue().async_value());
+  EXPECT_EQ(buffer->OpaqueDeviceMemoryDataPointer(), nullptr);
   EXPECT_THAT(
       buffer->storage().chunks(),
       ElementsAre(ChunkWithSize(kSwapChunkSizeBytes),
@@ -348,8 +346,7 @@ TEST(SwapRawBufferTest, CopyRawAndSliceSpanMultipleChunks) {
   const int64_t first_slice_offset = kSwapChunkSizeBytes - 64;
   ASSERT_OK_AND_ASSIGN(PjRtRawBufferRef first_slice,
                        buffer->Slice(first_slice_offset, slice_size));
-  EXPECT_EQ(first_slice->OpaqueDeviceMemoryDataPointer(),
-            buffer->OpaqueDeviceMemoryDataPointer());
+  EXPECT_EQ(first_slice->OpaqueDeviceMemoryDataPointer(), nullptr);
   std::vector<uint8_t> first_patch(slice_size, 211);
   ASSERT_OK_AND_ASSIGN(PjRtDeviceEventRef first_patch_event,
                        first_slice->CopyRawHostToDeviceAndReturnEvent(
@@ -411,8 +408,6 @@ TEST(SwapRawBufferTest, ScheduleCopyToCopiesBetweenSwapBuffers) {
                               alloc.host_allocator.get(), /*numa_node=*/0,
                               LocalDeviceId(0),
                               common_client->async_work_runner()));
-  EXPECT_NE(src->OpaqueDeviceMemoryDataPointer(),
-            dst->OpaqueDeviceMemoryDataPointer());
 
   std::vector<uint8_t> expected(total_bytes);
   std::iota(expected.begin(), expected.end(), uint8_t{3});
