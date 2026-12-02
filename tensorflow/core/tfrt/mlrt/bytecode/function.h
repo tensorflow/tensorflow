@@ -98,6 +98,8 @@ class Function {
   }
   Vector<Kernel> kernels() const { return StorageType::read_kernels(p_); }
 
+  const char* data() const { return p_; }
+
   explicit operator bool() const { return p_ != nullptr; }
 
  private:

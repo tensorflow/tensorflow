@@ -1014,6 +1014,8 @@ absl::Status GraphExecutor::RunWithSyncInterpreter(
       &loaded_client_graph.resource_array(),
       /*user_intra_op_threadpool=*/nullptr, /*model_metadata=*/std::nullopt,
       &loaded_client_graph.process_function_library_runtime());
+  kernel_fallback_state.set_client_graph_resource_context(
+      &executable_context->resource_context);
 
   auto tf_context = std::make_unique<tensorflow::tf_mlrt::Context>(
       &kernel_fallback_state, resource_context_.get());

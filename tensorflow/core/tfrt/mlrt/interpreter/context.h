@@ -78,10 +78,35 @@ class KernelRegistry {
   absl::flat_hash_map<std::string, KernelImplementation> map_;
 };
 
+// Process-unique identifier for a kernel call site within a LoadedExecutable.
+struct KernelLocation {
+  uint64_t executable_id = 0;
+  uint32_t function_index = 0;
+  uint32_t kernel_index = 0;
+
+  friend bool operator==(const KernelLocation& lhs, const KernelLocation& rhs) {
+    return lhs.executable_id == rhs.executable_id &&
+           lhs.function_index == rhs.function_index &&
+           lhs.kernel_index == rhs.kernel_index;
+  }
+
+  friend bool operator!=(const KernelLocation& lhs, const KernelLocation& rhs) {
+    return !(lhs == rhs);
+  }
+
+  template <typename H>
+  friend H AbslHashValue(H h, const KernelLocation& loc) {
+    return H::combine(std::move(h), loc.executable_id, loc.function_index,
+                      loc.kernel_index);
+  }
+};
+
 class LoadedExecutable {
  public:
   LoadedExecutable(bc::Executable executable,
                    const KernelRegistry& kernel_registry);
+
+  uint64_t id() const { return id_; }
 
   absl::Span<const KernelImplementation> kernels() const { return kernels_; }
 
@@ -96,6 +121,7 @@ class LoadedExecutable {
   bc::Executable executable() const { return executable_; }
 
  private:
+  uint64_t id_ = 0;
   bc::Executable executable_;
 
   absl::flat_hash_map<std::string, bc::Function> functions_;
@@ -302,6 +328,9 @@ class ExecutionContext {
 
   size_t function_stack_size() const { return function_stack_.size(); }
   FunctionContext& function_context() { return function_stack_.back(); }
+  const FunctionContext& function_context() const {
+    return function_stack_.back();
+  }
 
   // Enqueues the current execution to the wait list of the `future`. Once the
   // `future` is ready, the execution will be resumed. And the value will be
@@ -571,6 +600,10 @@ class KernelFrame {
   const ExecutionContext& execution_context() const {
     return *state_->execution_context;
   }
+
+  // Returns a process-unique identifier for the currently executing kernel call
+  // site (executable ID, caller function index, and kernel index).
+  KernelLocation location() const;
 
   void set_kernel(bc::Kernel kernel) { this->kernel() = kernel; }
 

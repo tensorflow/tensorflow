@@ -3192,6 +3192,89 @@ void BM_SequentialAdd(::testing::benchmark::State& state) {
 }
 BENCHMARK(BM_SequentialAdd);
 
+struct RecordedLocationsContext : UserContext<RecordedLocationsContext> {
+  std::vector<KernelLocation> locations;
+};
+
+void RecordLocationKernel(KernelFrame frame) {
+  frame.execution_context()
+      .GetUserContext<RecordedLocationsContext>()
+      .locations.push_back(frame.location());
+}
+
+TEST(InterpreterTest, KernelLocationIdentifiesCallSiteAndExecutable) {
+  bc::Buffer buffer;
+  bc::Allocator allocator(&buffer);
+  auto executable_ctor = bc::New<bc::Executable>(&allocator);
+
+  std::vector<std::string> kernel_names = {"record", "call", "return"};
+  executable_ctor.construct_kernel_names(kernel_names.size())
+      .Assign(kernel_names);
+  testing::SymbolTable kernels;
+  kernels.Def(kernel_names);
+
+  testing::AttributeTable attributes(executable_ctor.construct_attributes(1));
+  attributes.Add("helper_fn", static_cast<uint32_t>(1));
+
+  auto functions_ctor = executable_ctor.construct_functions(2);
+  {
+    auto main_fn = functions_ctor.ConstructAt(0);
+    main_fn.construct_name("main");
+    main_fn.set_num_regs(0);
+    auto ks = main_fn.construct_kernels(4);
+    ks.ConstructAt(0).set_code(kernels.Use("record"));
+    {
+      auto call_ctor = ks.ConstructAt(1);
+      call_ctor.set_code(kernels.Use("call"));
+      call_ctor.construct_attributes(1).Assign(
+          {attributes.GetHandle("helper_fn")});
+    }
+    ks.ConstructAt(2).set_code(kernels.Use("record"));
+    ks.ConstructAt(3).set_code(kernels.Use("return"));
+  }
+  {
+    auto helper_fn = functions_ctor.ConstructAt(1);
+    helper_fn.construct_name("helper");
+    helper_fn.set_num_regs(0);
+    auto ks = helper_fn.construct_kernels(2);
+    ks.ConstructAt(0).set_code(kernels.Use("record"));
+    ks.ConstructAt(1).set_code(kernels.Use("return"));
+  }
+
+  bc::Executable executable(buffer.data());
+  KernelRegistry kernel_registry;
+  RegisterBuiltinKernels(kernel_registry);
+  kernel_registry.Register("record", &RecordLocationKernel);
+
+  LoadedExecutable loaded_a(executable, kernel_registry);
+  LoadedExecutable loaded_b(executable, kernel_registry);
+  EXPECT_GT(loaded_a.id(), 0u);
+  EXPECT_NE(loaded_a.id(), loaded_b.id());
+
+  auto run = [&](const LoadedExecutable& loaded) {
+    ExecutionContext ctx(&loaded);
+    auto recorded = std::make_unique<RecordedLocationsContext>();
+    auto* recorded_ptr = recorded.get();
+    ctx.AddUserContext(std::move(recorded));
+    absl::Notification done;
+    ctx.set_exit_handler([&]() { done.Notify(); });
+    ctx.Call(loaded.GetFunction("main"), bc::Span<uint8_t>(),
+             absl::Span<Value>(), absl::Span<Value>());
+    Execute(ctx);
+    done.WaitForNotification();
+    return recorded_ptr->locations;
+  };
+
+  EXPECT_THAT(run(loaded_a),
+              ::testing::ElementsAre(KernelLocation{loaded_a.id(), 0, 0},
+                                     KernelLocation{loaded_a.id(), 1, 0},
+                                     KernelLocation{loaded_a.id(), 0, 2}));
+  EXPECT_THAT(run(loaded_b),
+              ::testing::ElementsAre(KernelLocation{loaded_b.id(), 0, 0},
+                                     KernelLocation{loaded_b.id(), 1, 0},
+                                     KernelLocation{loaded_b.id(), 0, 2}));
+}
+
 void BM_SequentialAddAttributes(::testing::benchmark::State& state) {
   auto buffer = CreateSequentialAddAttributesExecutable(99);
 

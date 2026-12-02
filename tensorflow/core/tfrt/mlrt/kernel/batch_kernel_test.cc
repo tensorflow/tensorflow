@@ -14,8 +14,11 @@ limitations under the License.
 ==============================================================================*/
 #include "tensorflow/core/tfrt/mlrt/kernel/batch_kernel.h"
 
+#include <algorithm>
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -25,6 +28,9 @@ limitations under the License.
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include "absl/status/status.h"
+#include "absl/strings/str_replace.h"
+#include "absl/strings/string_view.h"
 #include "absl/synchronization/notification.h"
 #include "absl/types/span.h"
 #include "xla/tsl/lib/core/status_test_util.h"
@@ -315,6 +321,640 @@ TEST(KernelTest, BatchFunctionOp) {
   expected.flat<int32_t>()(0) = 200;
 
   ExpectEqual(result.Get<tfrt_stub::FallbackTensor>().tensor(), expected);
+}
+
+mlrt::bc::Buffer CreateExecutableWithTwoBatchCallsToSameFunction() {
+  mlrt::bc::Buffer buffer;
+  mlrt::bc::Allocator allocator(&buffer);
+
+  auto executable_ctor = mlrt::bc::New<mlrt::bc::Executable>(&allocator);
+  mlrt::testing::SymbolTable kernels;
+  std::vector<std::string> kernel_names = {"tf_mlrt.batch_function",
+                                           "tf_mlrt.await", "return"};
+  executable_ctor.construct_kernel_names(kernel_names.size())
+      .Assign(kernel_names);
+  kernels.Def(kernel_names);
+
+  mlrt::testing::AttributeTable attributes(
+      executable_ctor.construct_attributes(5));
+  PopulateBatchTestAttributesHelper(attributes);
+
+  auto functions_ctor = executable_ctor.construct_functions(2);
+
+  {
+    auto function_ctor = functions_ctor.ConstructAt(0);
+    function_ctor.construct_name("main");
+
+    mlrt::testing::SymbolTable regs;
+    function_ctor.construct_input_regs(1).Assign({regs.Def("input")});
+
+    auto kernels_ctor = function_ctor.construct_kernels(5);
+    // First call passes 2 args; caches OpKernelRunner with num_inputs = 2 under
+    // `loc.data = frame.f()`.
+    {
+      auto kernel_ctor = kernels_ctor.ConstructAt(0);
+      kernel_ctor.set_code(kernels.Use("tf_mlrt.batch_function"));
+      kernel_ctor.construct_arguments(2).Assign(regs.Use({"input", "input"}));
+      kernel_ctor.construct_results(1).Assign({regs.Def("future_0")});
+      kernel_ctor.construct_attributes(3).Assign(
+          {attributes.GetHandle("device"), attributes.GetHandle("func_idx"),
+           attributes.GetHandle("batch_node_def_str")});
+      kernel_ctor.construct_last_uses(2).Assign({0, 0});
+    }
+    {
+      auto kernel_ctor = kernels_ctor.ConstructAt(1);
+      kernel_ctor.set_code(kernels.Use("tf_mlrt.await"));
+      kernel_ctor.construct_arguments(1).Assign({regs.Use("future_0")});
+      kernel_ctor.construct_last_uses(1).Assign({true});
+      kernel_ctor.construct_results(1).Assign({regs.Def("result_0")});
+    }
+    // Second call targets the same `func_idx` with only 1 arg; must miss the
+    // cached 2-input runner from the first call site and fail cleanly with
+    // `InvalidArgument` rather than aborting inside `OpKernelContext::input`.
+    {
+      auto kernel_ctor = kernels_ctor.ConstructAt(2);
+      kernel_ctor.set_code(kernels.Use("tf_mlrt.batch_function"));
+      kernel_ctor.construct_arguments(1).Assign(regs.Use({"input"}));
+      kernel_ctor.construct_results(1).Assign({regs.Def("future_1")});
+      kernel_ctor.construct_attributes(3).Assign(
+          {attributes.GetHandle("device"), attributes.GetHandle("func_idx"),
+           attributes.GetHandle("batch_node_def_str")});
+      kernel_ctor.construct_last_uses(1).Assign({0});
+    }
+    {
+      auto kernel_ctor = kernels_ctor.ConstructAt(3);
+      kernel_ctor.set_code(kernels.Use("tf_mlrt.await"));
+      kernel_ctor.construct_arguments(1).Assign({regs.Use("future_1")});
+      kernel_ctor.construct_last_uses(1).Assign({true});
+      kernel_ctor.construct_results(1).Assign({regs.Def("result_1")});
+    }
+    {
+      auto kernel_ctor = kernels_ctor.ConstructAt(4);
+      kernel_ctor.set_code(kernels.Use("return"));
+      kernel_ctor.construct_arguments(1).Assign({regs.Use("result_0")});
+    }
+
+    function_ctor.set_num_regs(regs.size());
+    function_ctor.construct_output_regs(1).Assign({regs.Use("result_0")});
+  }
+
+  {
+    auto function_ctor = functions_ctor.ConstructAt(1);
+    function_ctor.construct_name("batch_function");
+
+    mlrt::testing::SymbolTable regs;
+    function_ctor.construct_input_regs(2).Assign(
+        regs.Def(absl::Span<const std::string>{"input_0", "input_1"}));
+
+    auto kernels_ctor = function_ctor.construct_kernels(1);
+    {
+      auto kernel_ctor = kernels_ctor.ConstructAt(0);
+      kernel_ctor.set_code(kernels.Use("return"));
+      kernel_ctor.construct_arguments(1).Assign({regs.Use("input_0")});
+    }
+
+    function_ctor.set_num_regs(regs.size());
+    function_ctor.construct_output_regs(1).Assign({regs.Use("input_0")});
+  }
+
+  return buffer;
+}
+
+TEST(KernelTest, BatchFunctionSameCalleeWithFewerArgsReturnsError) {
+  auto buffer = CreateExecutableWithTwoBatchCallsToSameFunction();
+  mlrt::bc::Executable executable(buffer.data());
+
+  mlrt::KernelRegistry registry;
+  RegisterTfMlrtKernels(registry);
+  RegisterTfMlrtBatchKernels(registry);
+  mlrt::LoadedExecutable loaded_executable(executable, registry);
+
+  auto work_queue = tfrt::CreateMultiThreadedWorkQueue(
+      /*num_threads=*/2, /*num_blocking_threads=*/2);
+
+  tensorflow::SessionOptions session_options;
+  tensorflow::FunctionDefLibrary fdef_lib;
+  TF_ASSERT_OK_AND_ASSIGN(auto fallback_state, tfrt_stub::FallbackState::Create(
+                                                   session_options, fdef_lib));
+
+  std::function<void(std::function<void()>)> runner =
+      [](const std::function<void()>& f) { f(); };
+  tfrt_stub::OpKernelRunnerTable runner_table;
+  tfd::FallbackResourceArray resource_array;
+  tfd::KernelFallbackCompatRequestState fallback_request_state(
+      &runner, &fallback_state->device_manager(), /*step_id=*/0, &runner_table,
+      &resource_array, /*user_intra_op_threadpool=*/nullptr,
+      /*model_metadata=*/std::nullopt,
+      &fallback_state->process_function_library_runtime());
+
+  tfrt::ResourceContext resource_context;
+  mlrt::ExecutionContext execution_context(&loaded_executable);
+  execution_context.set_work_queue(work_queue.get());
+  execution_context.AddUserContext(
+      std::make_unique<Context>(&fallback_request_state, &resource_context));
+
+  tensorflow::Tensor input_tensor(tensorflow::DT_INT32, {1});
+  input_tensor.flat<int32_t>()(0) = 100;
+  mlrt::Value arg(tfrt_stub::FallbackTensor(std::move(input_tensor)));
+  mlrt::Value result;
+
+  absl::Notification notification;
+  execution_context.set_exit_handler(
+      [&notification]() { notification.Notify(); });
+
+  std::vector<uint8_t> last_uses = {true};
+  execution_context.Call(executable.functions()[0], last_uses,
+                         absl::MakeSpan(&arg, 1), absl::MakeSpan(&result, 1));
+  mlrt::Execute(execution_context);
+  notification.WaitForNotification();
+
+  EXPECT_EQ(execution_context.status().code(),
+            absl::StatusCode::kInvalidArgument);
+}
+
+mlrt::bc::Buffer CreateExecutableWithSharedCalleeDifferentCapturedCounts() {
+  mlrt::bc::Buffer buffer;
+  mlrt::bc::Allocator allocator(&buffer);
+
+  auto executable_ctor = mlrt::bc::New<mlrt::bc::Executable>(&allocator);
+  mlrt::testing::SymbolTable kernels;
+  std::vector<std::string> kernel_names = {
+      "tf_mlrt.createop", "tf_mlrt.executeop", "tf_mlrt.batch_function",
+      "tf_mlrt.await", "return"};
+  executable_ctor.construct_kernel_names(kernel_names.size())
+      .Assign(kernel_names);
+  kernels.Def(kernel_names);
+
+  mlrt::testing::AttributeTable attributes(
+      executable_ctor.construct_attributes(6));
+  attributes.Add("node_def_str",
+                 R"pb(name: "AddV2"
+                      op: "AddV2"
+                      input: "dummy_arg"
+                      input: "dummy_arg"
+                      device: "/job:localhost/replica:0/task:0/device:CPU:0"
+                      attr {
+                        key: "T"
+                        value { type: DT_INT32 }
+                      })pb");
+  attributes.Add("op_key", 0);
+  attributes.Add("func_idx", 1);
+  attributes.Add("device", "/device:CPU:0");
+
+  constexpr char kBatchNodeDefTemplate[] = R"pb(
+    name: "$NAME$"
+    op: "MlrtBatchFunction"
+    input: "dummy_arg"
+    input: "dummy_arg"
+    device: "/job:localhost/replica:0/task:0/device:CPU:0"
+    attr {
+      key: "num_batch_threads"
+      value: { i: 4 }
+    }
+    attr {
+      key: "max_batch_size"
+      value: { i: 1 }
+    }
+    attr {
+      key: "allowed_batch_sizes"
+      value: { list { i: 1 } }
+    }
+    attr {
+      key: "batch_timeout_micros"
+      value: { i: 0 }
+    }
+    attr {
+      key: "container"
+      value: { s: "container" }
+    }
+    attr {
+      key: "shared_name"
+      value: { s: "$SHARED$" }
+    }
+    attr {
+      key: "batching_queue"
+      value: { s: "batching_queue" }
+    }
+    attr {
+      key: "Tin"
+      value: { list { $TIN$ } }
+    }
+    attr {
+      key: "Tcaptured"
+      value: { list { $TCAPTURED$ } }
+    }
+    attr {
+      key: "Tout"
+      value: { list { type: DT_INT32 } }
+    })pb";
+
+  attributes.Add(
+      "batch_all_in",
+      absl::StrReplaceAll(kBatchNodeDefTemplate,
+                          {{"$NAME$", "BatchFunctionAllIn"},
+                           {"$SHARED$", "shared_all_in"},
+                           {"$TIN$", "type: DT_INT32 type: DT_INT32"},
+                           {"$TCAPTURED$", ""}}));
+  attributes.Add("batch_with_captured",
+                 absl::StrReplaceAll(kBatchNodeDefTemplate,
+                                     {{"$NAME$", "BatchFunctionWithCaptured"},
+                                      {"$SHARED$", "shared_with_captured"},
+                                      {"$TIN$", "type: DT_INT32"},
+                                      {"$TCAPTURED$", "type: DT_INT32"}}));
+
+  auto functions_ctor = executable_ctor.construct_functions(2);
+  {
+    auto function_ctor = functions_ctor.ConstructAt(0);
+    function_ctor.construct_name("main");
+
+    mlrt::testing::SymbolTable regs;
+    function_ctor.construct_input_regs(3).Assign(
+        regs.Def(absl::Span<const std::string>{"batched_0", "batched_1",
+                                               "captured_scalar"}));
+
+    auto kernels_ctor = function_ctor.construct_kernels(6);
+    {
+      auto kernel_ctor = kernels_ctor.ConstructAt(0);
+      kernel_ctor.set_code(kernels.Use("tf_mlrt.createop"));
+      kernel_ctor.construct_attributes(2).Assign(
+          {attributes.GetHandle("node_def_str"),
+           attributes.GetHandle("op_key")});
+    }
+    // Call 0: Tin = [int32, int32], Tcaptured = [].
+    {
+      auto kernel_ctor = kernels_ctor.ConstructAt(1);
+      kernel_ctor.set_code(kernels.Use("tf_mlrt.batch_function"));
+      kernel_ctor.construct_arguments(2).Assign(
+          regs.Use({"batched_0", "batched_1"}));
+      kernel_ctor.construct_results(1).Assign({regs.Def("future_0")});
+      kernel_ctor.construct_attributes(3).Assign(
+          {attributes.GetHandle("device"), attributes.GetHandle("func_idx"),
+           attributes.GetHandle("batch_all_in")});
+      kernel_ctor.construct_last_uses(2).Assign({0, 0});
+    }
+    {
+      auto kernel_ctor = kernels_ctor.ConstructAt(2);
+      kernel_ctor.set_code(kernels.Use("tf_mlrt.await"));
+      kernel_ctor.construct_arguments(1).Assign({regs.Use("future_0")});
+      kernel_ctor.construct_last_uses(1).Assign({true});
+      kernel_ctor.construct_results(1).Assign({regs.Def("res_0")});
+    }
+    // Call 1: same callee `func_idx = 1`, Tin = [int32], Tcaptured = [int32].
+    {
+      auto kernel_ctor = kernels_ctor.ConstructAt(3);
+      kernel_ctor.set_code(kernels.Use("tf_mlrt.batch_function"));
+      kernel_ctor.construct_arguments(2).Assign(
+          regs.Use({"batched_0", "captured_scalar"}));
+      kernel_ctor.construct_results(1).Assign({regs.Def("future_1")});
+      kernel_ctor.construct_attributes(3).Assign(
+          {attributes.GetHandle("device"), attributes.GetHandle("func_idx"),
+           attributes.GetHandle("batch_with_captured")});
+      kernel_ctor.construct_last_uses(2).Assign({0, 0});
+    }
+    {
+      auto kernel_ctor = kernels_ctor.ConstructAt(4);
+      kernel_ctor.set_code(kernels.Use("tf_mlrt.await"));
+      kernel_ctor.construct_arguments(1).Assign({regs.Use("future_1")});
+      kernel_ctor.construct_last_uses(1).Assign({true});
+      kernel_ctor.construct_results(1).Assign({regs.Def("res_1")});
+    }
+    {
+      auto kernel_ctor = kernels_ctor.ConstructAt(5);
+      kernel_ctor.set_code(kernels.Use("return"));
+      kernel_ctor.construct_arguments(2).Assign(regs.Use({"res_0", "res_1"}));
+    }
+
+    function_ctor.set_num_regs(regs.size());
+    function_ctor.construct_output_regs(2).Assign(regs.Use({"res_0", "res_1"}));
+  }
+  {
+    auto function_ctor = functions_ctor.ConstructAt(1);
+    function_ctor.construct_name("batch_function");
+
+    mlrt::testing::SymbolTable regs;
+    function_ctor.construct_input_regs(2).Assign(
+        regs.Def(absl::Span<const std::string>{"input_0", "input_1"}));
+
+    auto kernels_ctor = function_ctor.construct_kernels(2);
+    {
+      auto kernel_ctor = kernels_ctor.ConstructAt(0);
+      kernel_ctor.set_code(kernels.Use("tf_mlrt.executeop"));
+      kernel_ctor.construct_arguments(2).Assign(
+          regs.Use({"input_0", "input_1"}));
+      kernel_ctor.construct_attributes(2).Assign(
+          {attributes.GetHandle("node_def_str"),
+           attributes.GetHandle("op_key")});
+      kernel_ctor.construct_results(1).Assign({regs.Def("result")});
+      kernel_ctor.construct_last_uses(2).Assign({0, 0});
+    }
+    {
+      auto kernel_ctor = kernels_ctor.ConstructAt(1);
+      kernel_ctor.set_code(kernels.Use("return"));
+      kernel_ctor.construct_arguments(1).Assign({regs.Use("result")});
+    }
+
+    function_ctor.set_num_regs(regs.size());
+    function_ctor.construct_output_regs(1).Assign({regs.Use("result")});
+  }
+
+  return buffer;
+}
+
+TEST(KernelTest, BatchFunctionSameCalleeWithDifferentCapturedCounts) {
+  auto buffer = CreateExecutableWithSharedCalleeDifferentCapturedCounts();
+  mlrt::bc::Executable executable(buffer.data());
+
+  mlrt::KernelRegistry registry;
+  RegisterTfMlrtKernels(registry);
+  RegisterTfMlrtBatchKernels(registry);
+  mlrt::LoadedExecutable loaded_executable(executable, registry);
+
+  auto work_queue = tfrt::CreateMultiThreadedWorkQueue(
+      /*num_threads=*/2, /*num_blocking_threads=*/2);
+
+  tensorflow::SessionOptions session_options;
+  tensorflow::FunctionDefLibrary fdef_lib;
+  TF_ASSERT_OK_AND_ASSIGN(auto fallback_state, tfrt_stub::FallbackState::Create(
+                                                   session_options, fdef_lib));
+
+  std::function<void(std::function<void()>)> runner =
+      [](const std::function<void()>& f) { f(); };
+  tfrt_stub::OpKernelRunnerTable runner_table;
+  tfd::FallbackResourceArray resource_array;
+  tfd::KernelFallbackCompatRequestState fallback_request_state(
+      &runner, &fallback_state->device_manager(), /*step_id=*/0, &runner_table,
+      &resource_array, /*user_intra_op_threadpool=*/nullptr,
+      /*model_metadata=*/std::nullopt,
+      &fallback_state->process_function_library_runtime());
+
+  tfrt::ResourceContext resource_context;
+  tfrt::ResourceContext client_graph_resource_context;
+  fallback_request_state.set_client_graph_resource_context(
+      &client_graph_resource_context);
+
+  mlrt::ExecutionContext execution_context(&loaded_executable);
+  execution_context.set_work_queue(work_queue.get());
+  execution_context.AddUserContext(
+      std::make_unique<Context>(&fallback_request_state, &resource_context));
+
+  tensorflow::Tensor batched_0(tensorflow::DT_INT32, {1});
+  batched_0.flat<int32_t>()(0) = 10;
+  tensorflow::Tensor batched_1(tensorflow::DT_INT32, {1});
+  batched_1.flat<int32_t>()(0) = 20;
+  // Rank-0 scalar captured input: fails validation if misclassified as a
+  // batched `in_tensor`.
+  tensorflow::Tensor captured_scalar(tensorflow::DT_INT32, {});
+  captured_scalar.scalar<int32_t>()() = 5;
+
+  std::vector<mlrt::Value> args;
+  args.emplace_back(tfrt_stub::FallbackTensor(std::move(batched_0)));
+  args.emplace_back(tfrt_stub::FallbackTensor(std::move(batched_1)));
+  args.emplace_back(tfrt_stub::FallbackTensor(std::move(captured_scalar)));
+  std::vector<mlrt::Value> results(2);
+
+  absl::Notification notification;
+  execution_context.set_exit_handler(
+      [&notification]() { notification.Notify(); });
+
+  std::vector<uint8_t> last_uses = {true, true, true};
+  execution_context.Call(executable.functions()[0], last_uses,
+                         absl::MakeSpan(args), absl::MakeSpan(results));
+  mlrt::Execute(execution_context);
+  notification.WaitForNotification();
+
+  TF_ASSERT_OK(execution_context.status());
+
+  tensorflow::Tensor expected_0(tensorflow::DT_INT32, {1});
+  expected_0.flat<int32_t>()(0) = 30;
+  tensorflow::Tensor expected_1(tensorflow::DT_INT32, {1});
+  expected_1.flat<int32_t>()(0) = 15;
+  ExpectEqual(results[0].Get<tfrt_stub::FallbackTensor>().tensor(), expected_0);
+  ExpectEqual(results[1].Get<tfrt_stub::FallbackTensor>().tensor(), expected_1);
+}
+
+mlrt::bc::Buffer CreateSimpleBatchExecutable(int num_args,
+                                             absl::string_view shared_name) {
+  mlrt::bc::Buffer buffer;
+  mlrt::bc::Allocator allocator(&buffer);
+
+  auto executable_ctor = mlrt::bc::New<mlrt::bc::Executable>(&allocator);
+  mlrt::testing::SymbolTable kernels;
+  std::vector<std::string> kernel_names = {"tf_mlrt.batch_function",
+                                           "tf_mlrt.await", "return"};
+  executable_ctor.construct_kernel_names(kernel_names.size())
+      .Assign(kernel_names);
+  kernels.Def(kernel_names);
+
+  const std::string tin =
+      num_args == 2 ? "type: DT_INT32 type: DT_INT32" : "type: DT_INT32";
+  std::string inputs;
+  for (int i = 0; i < num_args; ++i) {
+    inputs += "input: \"dummy_arg\"\n";
+  }
+
+  std::string batch_node_def_str = absl::StrReplaceAll(
+      R"pb(
+        name: "BatchFunction"
+        op: "MlrtBatchFunction" $INPUTS$
+        device: "/job:localhost/replica:0/task:0/device:CPU:0"
+        attr {
+          key: "num_batch_threads"
+          value: { i: 4 }
+        }
+        attr {
+          key: "max_batch_size"
+          value: { i: 1 }
+        }
+        attr {
+          key: "allowed_batch_sizes"
+          value: { list { i: 1 } }
+        }
+        attr {
+          key: "batch_timeout_micros"
+          value: { i: 0 }
+        }
+        attr {
+          key: "container"
+          value: { s: "container" }
+        }
+        attr {
+          key: "shared_name"
+          value: { s: "$SHARED$" }
+        }
+        attr {
+          key: "batching_queue"
+          value: { s: "batching_queue" }
+        }
+        attr {
+          key: "Tin"
+          value: { list { $TIN$ } }
+        }
+        attr {
+          key: "Tcaptured"
+          value: { list {} }
+        }
+        attr {
+          key: "Tout"
+          value: { list { type: DT_INT32 } }
+        })pb",
+      {{"$INPUTS$", inputs}, {"$SHARED$", shared_name}, {"$TIN$", tin}});
+  // Pad to a fixed size so `functions()[1]` lands at the exact same bytecode
+  // offset regardless of `num_args`.
+  constexpr size_t kPaddedNodeDefSize = 2048;
+  EXPECT_LE(batch_node_def_str.size(), kPaddedNodeDefSize);
+  batch_node_def_str.resize(kPaddedNodeDefSize, ' ');
+
+  mlrt::testing::AttributeTable attributes(
+      executable_ctor.construct_attributes(3));
+  attributes.Add("device", "/device:CPU:0");
+  attributes.Add("func_idx", 1);
+  attributes.Add("batch_node_def_str", batch_node_def_str);
+
+  auto functions_ctor = executable_ctor.construct_functions(2);
+  {
+    auto function_ctor = functions_ctor.ConstructAt(0);
+    function_ctor.construct_name("main");
+
+    mlrt::testing::SymbolTable regs;
+    function_ctor.construct_input_regs(1).Assign({regs.Def("input")});
+
+    auto kernels_ctor = function_ctor.construct_kernels(3);
+    {
+      auto kernel_ctor = kernels_ctor.ConstructAt(0);
+      kernel_ctor.set_code(kernels.Use("tf_mlrt.batch_function"));
+      if (num_args == 2) {
+        kernel_ctor.construct_arguments(2).Assign(regs.Use({"input", "input"}));
+        kernel_ctor.construct_last_uses(2).Assign({0, 0});
+      } else {
+        kernel_ctor.construct_arguments(1).Assign(regs.Use({"input"}));
+        kernel_ctor.construct_last_uses(1).Assign({0});
+      }
+      kernel_ctor.construct_results(1).Assign({regs.Def("future")});
+      kernel_ctor.construct_attributes(3).Assign(
+          {attributes.GetHandle("device"), attributes.GetHandle("func_idx"),
+           attributes.GetHandle("batch_node_def_str")});
+    }
+    {
+      auto kernel_ctor = kernels_ctor.ConstructAt(1);
+      kernel_ctor.set_code(kernels.Use("tf_mlrt.await"));
+      kernel_ctor.construct_arguments(1).Assign({regs.Use("future")});
+      kernel_ctor.construct_last_uses(1).Assign({true});
+      kernel_ctor.construct_results(1).Assign({regs.Def("result")});
+    }
+    {
+      auto kernel_ctor = kernels_ctor.ConstructAt(2);
+      kernel_ctor.set_code(kernels.Use("return"));
+      kernel_ctor.construct_arguments(1).Assign({regs.Use("result")});
+    }
+    function_ctor.set_num_regs(regs.size());
+    function_ctor.construct_output_regs(1).Assign({regs.Use("result")});
+  }
+  {
+    auto function_ctor = functions_ctor.ConstructAt(1);
+    function_ctor.construct_name("batch_function");
+
+    mlrt::testing::SymbolTable regs;
+    if (num_args == 2) {
+      function_ctor.construct_input_regs(2).Assign(
+          regs.Def(absl::Span<const std::string>{"input_0", "input_1"}));
+    } else {
+      function_ctor.construct_input_regs(1).Assign({regs.Def("input_0")});
+    }
+
+    auto kernels_ctor = function_ctor.construct_kernels(1);
+    {
+      auto kernel_ctor = kernels_ctor.ConstructAt(0);
+      kernel_ctor.set_code(kernels.Use("return"));
+      kernel_ctor.construct_arguments(1).Assign({regs.Use("input_0")});
+    }
+    function_ctor.set_num_regs(regs.size());
+    function_ctor.construct_output_regs(1).Assign({regs.Use("input_0")});
+  }
+
+  return buffer;
+}
+
+TEST(KernelTest, BatchFunctionReusedBytecodeAddressDoesNotCollide) {
+  auto buf_2_args = CreateSimpleBatchExecutable(/*num_args=*/2, "shared_a");
+  auto buf_1_arg = CreateSimpleBatchExecutable(/*num_args=*/1, "shared_b");
+
+  // Reuse the exact same aligned backing buffer so the second executable's
+  // `bc::Function` shares virtual-address offsets with the first.
+  const size_t max_size = std::max(buf_2_args.size(), buf_1_arg.size());
+  std::vector<std::max_align_t> storage(
+      (max_size + sizeof(std::max_align_t) - 1) / sizeof(std::max_align_t));
+  char* raw_storage = reinterpret_cast<char*>(storage.data());
+
+  mlrt::KernelRegistry registry;
+  RegisterTfMlrtKernels(registry);
+  RegisterTfMlrtBatchKernels(registry);
+
+  auto work_queue = tfrt::CreateMultiThreadedWorkQueue(
+      /*num_threads=*/2, /*num_blocking_threads=*/2);
+
+  tensorflow::SessionOptions session_options;
+  tensorflow::FunctionDefLibrary fdef_lib;
+  TF_ASSERT_OK_AND_ASSIGN(auto fallback_state, tfrt_stub::FallbackState::Create(
+                                                   session_options, fdef_lib));
+  std::function<void(std::function<void()>)> runner =
+      [](const std::function<void()>& f) { f(); };
+
+  // Deliberately share one ResourceContext with null
+  // `client_graph_resource_context` to verify monotonic `executable_id`
+  // isolation even on the fallback path.
+  tfrt::ResourceContext shared_resource_context;
+
+  auto run_in_reused_buffer = [&](const mlrt::bc::Buffer& src, int32_t value,
+                                  const char** out_batch_fn_ptr) {
+    std::memset(raw_storage, 0, max_size);
+    std::memcpy(raw_storage, src.data(), src.size());
+    mlrt::bc::Executable executable(raw_storage);
+    *out_batch_fn_ptr = executable.functions()[1].data();
+    mlrt::LoadedExecutable loaded_executable(executable, registry);
+
+    tfrt_stub::OpKernelRunnerTable runner_table;
+    tfd::FallbackResourceArray resource_array;
+    tfd::KernelFallbackCompatRequestState fallback_request_state(
+        &runner, &fallback_state->device_manager(), /*step_id=*/0,
+        &runner_table, &resource_array, /*user_intra_op_threadpool=*/nullptr,
+        /*model_metadata=*/std::nullopt,
+        &fallback_state->process_function_library_runtime());
+
+    mlrt::ExecutionContext execution_context(&loaded_executable);
+    execution_context.set_work_queue(work_queue.get());
+    execution_context.AddUserContext(std::make_unique<Context>(
+        &fallback_request_state, &shared_resource_context));
+
+    tensorflow::Tensor input_tensor(tensorflow::DT_INT32, {1});
+    input_tensor.flat<int32_t>()(0) = value;
+    mlrt::Value arg(tfrt_stub::FallbackTensor(std::move(input_tensor)));
+    mlrt::Value result;
+
+    absl::Notification notification;
+    execution_context.set_exit_handler(
+        [&notification]() { notification.Notify(); });
+
+    std::vector<uint8_t> last_uses = {true};
+    execution_context.Call(executable.functions()[0], last_uses,
+                           absl::MakeSpan(&arg, 1), absl::MakeSpan(&result, 1));
+    mlrt::Execute(execution_context);
+    notification.WaitForNotification();
+    TF_ASSERT_OK(execution_context.status());
+
+    tensorflow::Tensor expected(tensorflow::DT_INT32, {1});
+    expected.flat<int32_t>()(0) = value;
+    ExpectEqual(result.Get<tfrt_stub::FallbackTensor>().tensor(), expected);
+  };
+
+  const char* first_batch_fn_ptr = nullptr;
+  const char* second_batch_fn_ptr = nullptr;
+  run_in_reused_buffer(buf_2_args, 100, &first_batch_fn_ptr);
+  // Drop the prior batch resource from the reused buffer before overwriting it
+  // so no worker thread can read freed bytecode during teardown.
+  shared_resource_context.DeleteResource("shared_a");
+  run_in_reused_buffer(buf_1_arg, 42, &second_batch_fn_ptr);
+  EXPECT_EQ(first_batch_fn_ptr, second_batch_fn_ptr);
+  shared_resource_context.DeleteResource("shared_b");
 }
 
 mlrt::bc::Buffer CreateExecutableForBatchFunctionWithDeviceOp() {
