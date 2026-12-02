@@ -262,3 +262,41 @@ xtile.entry_func @negative_constant_offset(
 // CHECK-SAME:      as memref<25xf32, #xtile.layout<[0]>> [%[[NEG7]]] [32] [1] : tensor<32xf32>
 // CHECK:         return
 // CHECK:       }
+
+// -----
+
+!memref_type = memref<32xf64, #nvvm.memory_space<global>>
+// CHECK-LABEL: func.func @kernel_epoch_lowers_to_volatile_counter_load(
+// CHECK-SAME: %[[INPUT:.*]]: !tt.ptr<f64>, %{{.*}}: !tt.ptr<f64>, %[[SIG:.*]]: !tt.ptr<i64>, %[[RANK:.*]]: i32) {
+xtile.entry_func @kernel_epoch_lowers_to_volatile_counter_load(
+    %input: !memref_type,
+    %output: !memref_type,
+    %signal_buffers: memref<2xi64>,
+    %rank: index,
+    %tile_id: index) attributes {has_rank, has_signal_buffer} {
+  // CHECK-DAG: %[[C0:.*]] = arith.constant 0 : i32
+  // CHECK-DAG: %[[C1:.*]] = arith.constant 1 : i32
+  // CHECK-DAG: %[[C2:.*]] = arith.constant 2 : i32
+  // CHECK-DAG: %[[PID:.*]] = tt.get_program_id x : i32
+  // CHECK: %[[TABLE_SLOT:.*]] = tt.addptr %[[SIG]], %[[RANK]] : !tt.ptr<i64>, i32
+  // CHECK: %[[LOCAL_ADDR:.*]] = tt.load %[[TABLE_SLOT]] : !tt.ptr<i64>
+  // CHECK: %[[LOCAL_PTR:.*]] = tt.int_to_ptr %[[LOCAL_ADDR]] : i64 -> !tt.ptr<i32>
+  // CHECK: %[[NUM_BLOCKS:.*]] = tt.get_num_programs x : i32
+  // CHECK: %[[MUL:.*]] = arith.muli %[[NUM_BLOCKS]], %[[C2]] : i32
+  // CHECK: %[[IDX:.*]] = arith.addi %[[MUL]], %[[PID]] : i32
+  // CHECK: %[[COUNTER_PTR:.*]] = tt.addptr %[[LOCAL_PTR]], %[[IDX]] : !tt.ptr<i32>, i32
+  // CHECK: %[[COUNTER:.*]] = tt.load %[[COUNTER_PTR]] {isVolatile = true} : !tt.ptr<i32>
+  // CHECK: ttg.barrier global_read
+  // CHECK: %[[TID:.*]] = triton_xla.get_tid : () -> i32
+  // CHECK: %[[IS_TID0:.*]] = arith.cmpi eq, %[[TID]], %[[C0]] : i32
+  // CHECK: %[[EPOCH_I32:.*]] = arith.addi %[[COUNTER]], %[[C1]] : i32
+  // CHECK: scf.if %[[IS_TID0]] {
+  // CHECK:   triton_xla.atomic_write gpu, relaxed, %[[COUNTER_PTR]], %[[EPOCH_I32]] : (!tt.ptr<i32>, i32) -> ()
+  // CHECK: }
+  // CHECK: %[[EPOCH:.*]] = arith.index_cast %[[EPOCH_I32]] : i32 to index
+  %epoch = xtile.kernel_epoch %signal_buffers, %rank, %tile_id : memref<2xi64>
+  // CHECK: triton_xla.extract from %[[INPUT]] as memref<32xf64, #xtile.layout<[0]>> [%[[EPOCH]]] [1] [1] : tensor<1xf64>
+  %tile = xtile.extract %input[%epoch][1][1] : !memref_type -> tensor<1xf64>
+  xtile.insert %tile into %output[%tile_id][1][1] : tensor<1xf64> -> !memref_type
+  xtile.return
+}

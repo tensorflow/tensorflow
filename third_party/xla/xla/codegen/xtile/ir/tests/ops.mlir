@@ -107,6 +107,16 @@ xtile.entry_func @invalid_signal_buffer_type(
 
 // -----
 
+// The GPU count must fit in i32.
+// expected-error@+1 {{signal buffer must be a static contiguous 1D i64 memref}}
+xtile.entry_func @signal_buffer_world_size_overflows_i32(
+  %signal: memref<4294967296xi64>, %rank: index, %tile_id: index)
+  attributes {has_rank, has_signal_buffer} {
+  xtile.return
+}
+
+// -----
+
 // expected-error@+1 {{scratch buffer must be a static contiguous 1D i64 memref matching signal buffer size}}
 xtile.entry_func @scratch_signal_world_size_mismatch(
   %input: memref<1024xf32>, %scratch: memref<4xi64>, %signal: memref<2xi64>,

@@ -96,11 +96,13 @@ static mlir::LogicalResult VerifyBufferOp(TiledBufferInterface op) {
 }
 
 // Returns true if `type` is a flat 1D array of 64-bit buffer addresses
-// (for example, `memref<8xi64>` holding one pointer per GPU).
+// (for example, `memref<8xi64>` holding one pointer per GPU). Kernels index
+// GPUs with 32-bit integers, so the GPU count must fit in i32.
 static bool IsPeerTableMemRef(mlir::Type type) {
   auto memref_type = mlir::dyn_cast<mlir::MemRefType>(type);
   return memref_type && memref_type.getRank() == 1 &&
          memref_type.getDimSize(0) > 0 &&
+         memref_type.getDimSize(0) <= std::numeric_limits<int32_t>::max() &&
          memref_type.getElementType().isInteger(64) &&
          memref_type.getLayout().isIdentity();
 }

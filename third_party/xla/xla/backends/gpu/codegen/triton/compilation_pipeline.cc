@@ -38,10 +38,10 @@ void CreateTritonXlaPipeline(
     bool enable_pdl) {
   pm->addPass(mlir::triton::xla::createTritonXLASqueezeDimsPass());
   pm->addPass(mlir::triton::xla::createTritonXLAFoldTransposePass());
+  pm->addPass(mlir::triton::xla::createTritonXLALowerXTilePass());
   pm->addPass(mlir::triton::xla::createTritonXLALowerBlockBarrierPass());
   pm->addPass(mlir::triton::xla::createTritonXLALowerAtomicsPass());
   pm->addPass(mlir::triton::xla::createTritonXLALowerGetTidPass());
-  pm->addPass(mlir::triton::xla::createTritonXLALowerXTilePass());
   mlir::triton::xla::StableHLOLowerToTritonPassOptions stablehlo_raw_options;
   stablehlo_raw_options.warp_specialization_allowed_ =
       warp_specialization_allowed;
