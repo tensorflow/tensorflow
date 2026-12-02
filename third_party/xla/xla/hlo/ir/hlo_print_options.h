@@ -25,7 +25,6 @@ limitations under the License.
 #include <cstdint>
 #include <string>
 
-#include "absl/base/attributes.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
@@ -91,7 +90,7 @@ class HloPrintOptions {
   // Static reference to a default construction HloPrintOptions, to avoid
   // constructing a new one each time default is needed.
   static const HloPrintOptions& Default() {
-    ABSL_CONST_INIT static const HloPrintOptions options;
+    static constinit const HloPrintOptions options;
     return options;
   }
 

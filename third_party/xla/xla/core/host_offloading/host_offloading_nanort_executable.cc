@@ -22,7 +22,6 @@ limitations under the License.
 #include <string>
 #include <utility>
 
-#include "absl/base/attributes.h"
 #include "absl/base/const_init.h"
 #include "absl/base/no_destructor.h"
 #include "absl/base/optimization.h"
@@ -121,7 +120,7 @@ using ::tsl::profiler::TraceMe;
 using ::tsl::profiler::TraceMeEncode;
 
 // A mutex for a global NANORT CPU client initialization.
-ABSL_CONST_INIT absl::Mutex host_offloading_client_mutex(absl::kConstInit);
+constinit absl::Mutex host_offloading_client_mutex(absl::kConstInit);
 
 // Returns a global NANORT CPU client for host offloading computations.
 absl::StatusOr<xla::cpu::NanoRtClient*> GetHostOffloadingNanoRtClient() {

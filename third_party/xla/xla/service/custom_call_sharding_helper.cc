@@ -20,7 +20,6 @@ limitations under the License.
 #include <string>
 #include <utility>
 
-#include "absl/base/attributes.h"
 #include "absl/base/const_init.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/log/log.h"
@@ -84,7 +83,7 @@ GetPartitioners() {
   return *out;
 }
 
-ABSL_CONST_INIT absl::Mutex partitioners_mutex(absl::kConstInit);
+constinit absl::Mutex partitioners_mutex(absl::kConstInit);
 }  // namespace
 
 const CustomCallPartitioner* GetCustomCallPartitioner(
