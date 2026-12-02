@@ -382,11 +382,9 @@ absl::StatusOr<std::unique_ptr<HloInstruction>> HloInstruction::CreateFromProto(
                                     CalculateLocalId(id));
                               }))
       << proto.name() << " instruction contains invalid operand id(s)";
-  TF_RET_CHECK(absl::c_all_of(proto.called_computation_ids(),
-                              [&](int64_t id) {
-                                return computation_map.contains(
-                                    CalculateLocalId(id));
-                              }))
+  TF_RET_CHECK(
+      absl::c_all_of(proto.called_computation_ids(),
+                     [&](int64_t id) { return computation_map.contains(id); }))
       << proto.name() << " instruction references invalid computation id(s)";
 
   ABSL_ASSIGN_OR_RETURN(Shape shape, Shape::FromProto(proto.shape()));
@@ -443,6 +441,9 @@ absl::StatusOr<std::unique_ptr<HloInstruction>> HloInstruction::CreateFromProto(
     case HloOpcode::kAsyncUpdate: {
       TF_RET_CHECK(proto.operand_ids_size() >= 1)
           << "Async update requires at least one operand";
+      TF_RET_CHECK(proto.called_computation_ids_size() <= 1)
+          << "Async update can have at most one called computation, got "
+          << proto.called_computation_ids_size();
       HloInstruction* prev_op = operands(0);
       HloInstruction* async_op = prev_op->IsAsynchronous()
                                      ? prev_op
@@ -457,20 +458,28 @@ absl::StatusOr<std::unique_ptr<HloInstruction>> HloInstruction::CreateFromProto(
               << proto.async_execution_thread();
         }
         if (!proto.called_computation_ids().empty()) {
-          TF_RET_CHECK(computations(0) == async_op->async_wrapped_computation())
+          HloComputation* expected_comp = async_op->async_wrapped_computation();
+          TF_RET_CHECK(computations(0) == expected_comp)
               << "Async update should have "
-              << async_op->async_wrapped_computation()->name()
+              << (expected_comp != nullptr ? expected_comp->name() : "nullptr")
               << " async_wrapped_computation, but sees "
               << computations(0)->name();
         }
       }
-      instruction = CreateAsyncUpdate(shape, all_operands());
+      HloComputation* async_computation =
+          proto.called_computation_ids().empty() ? nullptr : computations(0);
+      instruction = CreateAsyncUpdate(shape, all_operands(),
+                                      /*async_wrapped_opcode=*/std::nullopt,
+                                      async_computation);
       instruction->set_output_to_operand_aliasing(output_to_operand_aliasing());
       break;
     }
     case HloOpcode::kAsyncDone: {
       TF_RET_CHECK(proto.operand_ids_size() == 1)
           << "Async done requires one singular operand";
+      TF_RET_CHECK(proto.called_computation_ids_size() <= 1)
+          << "Async done can have at most one called computation, got "
+          << proto.called_computation_ids_size();
       HloInstruction* prev_op = operands(0);
       HloInstruction* async_op = prev_op->IsAsynchronous()
                                      ? prev_op
@@ -484,14 +493,19 @@ absl::StatusOr<std::unique_ptr<HloInstruction>> HloInstruction::CreateFromProto(
               << proto.async_execution_thread();
         }
         if (!proto.called_computation_ids().empty()) {
-          TF_RET_CHECK(computations(0) == async_op->async_wrapped_computation())
+          HloComputation* expected_comp = async_op->async_wrapped_computation();
+          TF_RET_CHECK(computations(0) == expected_comp)
               << "Async done should have "
-              << async_op->async_wrapped_computation()->name()
+              << (expected_comp != nullptr ? expected_comp->name() : "nullptr")
               << " async_wrapped_computation, but sees "
               << computations(0)->name();
         }
       }
-      instruction = CreateAsyncDone(shape, prev_op);
+      HloComputation* async_computation =
+          proto.called_computation_ids().empty() ? nullptr : computations(0);
+      instruction = CreateAsyncDone(shape, prev_op,
+                                    /*async_wrapped_opcode=*/std::nullopt,
+                                    async_computation);
       break;
     }
     case HloOpcode::kCopyStart: {

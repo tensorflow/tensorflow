@@ -1621,6 +1621,183 @@ ENTRY %main (p0: f32[10]) -> f32[10] {
             async_update->output_operand_aliasing());
 }
 
+TEST_F(HloInstructionTest,
+       CreateFromProtoPreservesCalledComputationForAsyncUpdateAndDone) {
+  constexpr absl::string_view kHloString = R"hlo(
+HloModule CrossBoundaryAsyncRoundTrip
+
+%async_computation (param_0: f32[10]) -> f32[10] {
+  %param_0 = f32[10] parameter(0)
+  ROOT %neg = f32[10] negate(%param_0)
+}, execution_thread="custom_thread"
+
+ENTRY %main (ctx0: ((f32[10]), f32[10], u32[]), ctx1: ((f32[10]), f32[10], u32[]), p: f32[10]) -> (((f32[10]), f32[10], u32[]), f32[10], f32[10]) {
+  %ctx0 = ((f32[10]), f32[10], u32[]) parameter(0)
+  %ctx1 = ((f32[10]), f32[10], u32[]) parameter(1)
+  %p = f32[10] parameter(2)
+  %cross_update = ((f32[10]), f32[10], u32[]) async-update(%ctx0), calls=%async_computation
+  %cross_done = f32[10] async-done(%ctx1), calls=%async_computation
+  %same_start = ((f32[10]), f32[10], u32[]) async-start(%p), calls=%async_computation, async_execution_thread="custom_thread"
+  %same_update = ((f32[10]), f32[10], u32[]) async-update(%same_start)
+  %same_done = f32[10] async-done(%same_update)
+  ROOT %out = (((f32[10]), f32[10], u32[]), f32[10], f32[10]) tuple(%cross_update, %cross_done, %same_done)
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnUnverifiedModule(kHloString));
+
+  HloModuleProto proto = module->ToProto();
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> roundtrip_module,
+                       HloModule::CreateFromProto(proto, module->config()));
+
+  const HloComputation* rt_async_comp =
+      roundtrip_module->GetComputationWithName("async_computation");
+  ASSERT_NE(rt_async_comp, nullptr);
+
+  const HloInstruction* rt_cross_update =
+      FindInstruction(roundtrip_module.get(), "cross_update");
+  ASSERT_NE(rt_cross_update, nullptr);
+  EXPECT_THAT(rt_cross_update->called_computations(),
+              ElementsAre(rt_async_comp));
+  EXPECT_EQ(rt_cross_update->async_wrapped_computation(), rt_async_comp);
+  EXPECT_EQ(rt_cross_update->async_wrapped_opcode(), HloOpcode::kNegate);
+  EXPECT_EQ(rt_cross_update->async_execution_thread(), "custom_thread");
+
+  const HloInstruction* rt_cross_done =
+      FindInstruction(roundtrip_module.get(), "cross_done");
+  ASSERT_NE(rt_cross_done, nullptr);
+  EXPECT_THAT(rt_cross_done->called_computations(), ElementsAre(rt_async_comp));
+  EXPECT_EQ(rt_cross_done->async_wrapped_computation(), rt_async_comp);
+  EXPECT_EQ(rt_cross_done->async_wrapped_opcode(), HloOpcode::kNegate);
+  EXPECT_EQ(rt_cross_done->async_execution_thread(), "custom_thread");
+
+  const HloInstruction* rt_same_update =
+      FindInstruction(roundtrip_module.get(), "same_update");
+  ASSERT_NE(rt_same_update, nullptr);
+  EXPECT_THAT(rt_same_update->called_computations(), IsEmpty());
+  EXPECT_EQ(rt_same_update->async_wrapped_computation(), rt_async_comp);
+
+  const HloInstruction* rt_same_done =
+      FindInstruction(roundtrip_module.get(), "same_done");
+  ASSERT_NE(rt_same_done, nullptr);
+  EXPECT_THAT(rt_same_done->called_computations(), IsEmpty());
+  EXPECT_EQ(rt_same_done->async_wrapped_computation(), rt_async_comp);
+}
+
+TEST_F(HloInstructionTest,
+       CreateFromProtoRejectsMultipleCalledComputationsForAsyncUpdateAndDone) {
+  constexpr absl::string_view kHloString = R"hlo(
+HloModule InvalidAsyncCalledComputations
+
+%async_computation (param_0: f32[10]) -> f32[10] {
+  %param_0 = f32[10] parameter(0)
+  ROOT %neg = f32[10] negate(%param_0)
+}
+
+ENTRY %main (ctx0: ((f32[10]), f32[10], u32[]), ctx1: ((f32[10]), f32[10], u32[])) -> (((f32[10]), f32[10], u32[]), f32[10]) {
+  %ctx0 = ((f32[10]), f32[10], u32[]) parameter(0)
+  %ctx1 = ((f32[10]), f32[10], u32[]) parameter(1)
+  %cross_update = ((f32[10]), f32[10], u32[]) async-update(%ctx0), calls=%async_computation
+  %cross_done = f32[10] async-done(%ctx1), calls=%async_computation
+  ROOT %out = (((f32[10]), f32[10], u32[]), f32[10]) tuple(%cross_update, %cross_done)
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnUnverifiedModule(kHloString));
+
+  for (absl::string_view target_name : {"cross_update", "cross_done"}) {
+    HloModuleProto proto = module->ToProto();
+    bool mutated = false;
+    for (auto& comp : *proto.mutable_computations()) {
+      for (auto& inst : *comp.mutable_instructions()) {
+        if (inst.name() == target_name) {
+          ASSERT_EQ(inst.called_computation_ids_size(), 1);
+          inst.add_called_computation_ids(inst.called_computation_ids(0));
+          mutated = true;
+        }
+      }
+    }
+    ASSERT_TRUE(mutated);
+    EXPECT_THAT(HloModule::CreateFromProto(proto, module->config()),
+                StatusIs(absl::StatusCode::kInternal,
+                         HasSubstr("at most one called computation")));
+  }
+}
+
+TEST_F(HloInstructionTest,
+       CreateFromProtoRejectsMalformedAsyncCalledComputationsWithoutCrashing) {
+  constexpr absl::string_view kHloString = R"hlo(
+HloModule MalformedAsyncCalledComputations
+
+%async_computation (param_0: f32[10]) -> f32[10] {
+  %param_0 = f32[10] parameter(0)
+  ROOT %neg = f32[10] negate(%param_0)
+}
+
+ENTRY %main (ctx0: ((f32[10]), f32[10], u32[])) -> f32[10] {
+  %ctx0 = ((f32[10]), f32[10], u32[]) parameter(0)
+  %update0 = ((f32[10]), f32[10], u32[]) async-update(%ctx0), calls=%async_computation
+  %update1 = ((f32[10]), f32[10], u32[]) async-update(%update0)
+  ROOT %done = f32[10] async-done(%update1)
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnUnverifiedModule(kHloString));
+
+  // Case 1: Upstream async-update has no wrapped computation, while a
+  // downstream async-update or async-done explicitly attaches one.
+  for (absl::string_view downstream_name : {"update1", "done"}) {
+    HloModuleProto proto = module->ToProto();
+    int64_t async_comp_id = -1;
+    bool cleared_update0 = false;
+    bool set_downstream = false;
+    for (auto& comp : *proto.mutable_computations()) {
+      for (auto& inst : *comp.mutable_instructions()) {
+        if (inst.name() == "update0") {
+          ASSERT_EQ(inst.called_computation_ids_size(), 1);
+          async_comp_id = inst.called_computation_ids(0);
+          inst.clear_called_computation_ids();
+          cleared_update0 = true;
+        }
+      }
+    }
+    ASSERT_TRUE(cleared_update0);
+    for (auto& comp : *proto.mutable_computations()) {
+      for (auto& inst : *comp.mutable_instructions()) {
+        if (inst.name() == downstream_name) {
+          inst.add_called_computation_ids(async_comp_id);
+          set_downstream = true;
+        }
+      }
+    }
+    ASSERT_TRUE(set_downstream);
+    EXPECT_THAT(HloModule::CreateFromProto(proto, module->config()),
+                StatusIs(absl::StatusCode::kInternal,
+                         HasSubstr("should have nullptr")));
+  }
+
+  // Case 2: 64-bit called_computation_id whose lower 32 bits match an existing
+  // computation ID must be rejected cleanly instead of throwing out_of_range.
+  {
+    HloModuleProto proto = module->ToProto();
+    bool mutated = false;
+    for (auto& comp : *proto.mutable_computations()) {
+      for (auto& inst : *comp.mutable_instructions()) {
+        if (inst.name() == "update0") {
+          ASSERT_EQ(inst.called_computation_ids_size(), 1);
+          int64_t valid_id = inst.called_computation_ids(0);
+          inst.set_called_computation_ids(0, valid_id | (int64_t{1} << 32));
+          mutated = true;
+        }
+      }
+    }
+    ASSERT_TRUE(mutated);
+    EXPECT_THAT(HloModule::CreateFromProto(proto, module->config()),
+                StatusIs(absl::StatusCode::kInternal,
+                         HasSubstr("references invalid computation id")));
+  }
+}
+
 TEST_F(HloInstructionTest, DefuseRelaysControlDependencies) {
   constexpr absl::string_view kHloString = R"(
 HloModule DefuseControlDeps
