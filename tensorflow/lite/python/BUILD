@@ -17,7 +17,6 @@ load("@flatbuffers//:build_defs.bzl", "flatbuffer_py_library")
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
 load("@xla//third_party/rules_python/python:py_binary.bzl", "py_binary")
 load("@xla//third_party/rules_python/python:py_library.bzl", "py_library")
-load("//tensorflow:pytype.default.bzl", "pytype_strict_contrib_test", "pytype_strict_library")
 load("//tensorflow:tensorflow.bzl", "py_test")
 load("//tensorflow:tensorflow.default.bzl", "get_compatible_with_portable", "pywrap_binaries", "pywrap_library")
 load("//tensorflow/core/platform:build_config_root.bzl", "if_pywrap")
@@ -495,9 +494,10 @@ py_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "convert",
     srcs = ["convert.py"],
+    type_checking = True,
     visibility = ["//visibility:public"],
     deps = [
         ":convert_phase",
@@ -540,12 +540,13 @@ py_library(
     ],
 )
 
-pytype_strict_contrib_test(
+py_test(
     name = "convert_test",
     srcs = ["convert_test.py"],
     data = [
         "//tensorflow/compiler/mlir/lite:flatbuffer_translate",
     ],
+    type_checking = True,
     deps = [
         ":convert",
         ":interpreter",

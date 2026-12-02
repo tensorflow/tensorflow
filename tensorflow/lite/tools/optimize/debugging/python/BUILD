@@ -1,5 +1,5 @@
 # QuantizationDebugger for TFLite accuracy tooling.
-load("//tensorflow:pytype.default.bzl", "pytype_strict_library")
+load("@xla//third_party/rules_python/python:py_library.bzl", "py_library")
 load("//tensorflow:tensorflow.bzl", "py_test")
 
 package(
@@ -7,9 +7,10 @@ package(
     licenses = ["notice"],
 )
 
-pytype_strict_library(
+py_library(
     name = "debugger",
     srcs = ["debugger.py"],
+    type_checking = True,
     visibility = ["//visibility:public"],
     deps = [
         "//tensorflow/lite/python:convert",
