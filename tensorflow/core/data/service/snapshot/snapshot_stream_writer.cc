@@ -446,7 +446,8 @@ absl::Status SnapshotStreamWriter::SyncCheckpointWithChunks(
 }
 
 absl::StatusOr<int64_t> SnapshotStreamWriter::LastCommittedChunkIndex() {
-  std::string committed_chunks_directory = params_.CommittedChunksDirectory();
+  [[maybe_unused]] std::string committed_chunks_directory =
+      params_.CommittedChunksDirectory();
   TF_ASSIGN_OR_RETURN(
       std::vector<std::string> committed_chunks,
       GetChildren(params_.CommittedChunksDirectory(), params_.env));

@@ -288,7 +288,6 @@ TEST(ParallelTFRecordWriterTest, WriteNoRecord) {
 
 TEST(ParallelTFRecordWriterTest, CannotWriteFinalizedWriter) {
   TF_ASSERT_OK_AND_ASSIGN(std::string test_dir, TestDir());
-  std::string file_prefix = "file";
   ParallelTFRecordWriter parallel_tfrecord_writer(
       test_dir, tsl::io::compression::kNone, tsl::Env::Default());
 
