@@ -148,6 +148,17 @@ class SliceTest(xla_test.XLATestCase):
             [30.0, 40.0, 50.0], sess.run(out, {m: [[1, 1]], w: [1, 1]})
         )
 
+  def testSliceDoesNotRecompileWithChangingBegin(self):
+    @def_function.function(jit_compile=True)
+    def slice_fn(n):
+      x = constant_op.constant([0, 1, 2, 3, 4, 5, 6, 7, 8, 9])
+      return array_ops.slice(x, [n], [4])
+
+    with self.test_scope():
+      self.assertAllEqual([0, 1, 2, 3], slice_fn(constant_op.constant(0)))
+      self.assertAllEqual([5, 6, 7, 8], slice_fn(constant_op.constant(5)))
+      self.assertEqual(1, slice_fn.experimental_get_tracing_count())
+
   def test3D(self):
     for dtype in self.numeric_types:
       with self.session():

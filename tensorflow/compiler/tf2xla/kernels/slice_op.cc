@@ -264,10 +264,7 @@ class SliceOp : public XlaOpKernel {
   }
 };
 
-REGISTER_XLA_OP(Name("Slice")
-                    .CompileTimeConstantInput("begin")
-                    .CompileTimeConstantInput("size"),
-                SliceOp);
+REGISTER_XLA_OP(Name("Slice").CompileTimeConstantInput("size"), SliceOp);
 
 }  // namespace
 }  // namespace tensorflow
