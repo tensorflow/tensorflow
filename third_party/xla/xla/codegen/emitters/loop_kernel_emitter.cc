@@ -50,6 +50,7 @@ limitations under the License.
 #include "xla/codegen/emitters/kernel_api_builder.h"
 #include "xla/codegen/emitters/kernel_arguments.h"
 #include "xla/codegen/hlo_fusion_spec.h"
+#include "xla/codegen/hlo_fusion_utils.h"
 #include "xla/codegen/kernel_spec.h"
 #include "xla/codegen/mlir_kernel_source.h"
 #include "xla/hlo/analysis/indexing_analysis.h"
@@ -133,12 +134,7 @@ IndexingMap LoopFusionKernelEmitter::ComputeWorkItemIdToOutputIndexing(
 
 Shape LoopFusionKernelEmitter::GetIndexingShape(
     const HloFusionSpec& fusion_spec) {
-  // Use the first root shape as the indexing shape.
-  const Shape& root_0_shape = fusion_spec.fusion_root(0).shape();
-  // Use the first shape of the first root if it's a tuple.
-  // TODO(willfroom): Should we add some validation to ensure all shapes are
-  // bitcastable?
-  return root_0_shape.IsTuple() ? root_0_shape.tuple_shapes(0) : root_0_shape;
+  return GetLoopFusionIndexingShape(fusion_spec);
 }
 
 absl::Status LoopFusionKernelEmitter::EmitEntryFunction(

@@ -17,52 +17,20 @@ limitations under the License.
 #define XLA_CODEGEN_IR_EMISSION_UTILS_H_
 
 #include <functional>
-#include <optional>
 #include <string>
-#include <vector>
 
-#include "absl/functional/any_invocable.h"
 #include "absl/status/statusor.h"
-#include "absl/types/span.h"
 #include "llvm/Support/raw_ostream.h"
 #include "mlir/IR/Attributes.h"
 #include "mlir/IR/Types.h"
 #include "mlir/IR/Value.h"
-#include "xla/codegen/hlo_fusion_spec.h"
+#include "xla/codegen/hlo_fusion_utils.h"  // IWYU pragma: export
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/utils/hlo_traversal.h"
 #include "xla/service/buffer_assignment.h"
 #include "xla/shape_util.h"
-#include "xla/xla_data.pb.h"
 
 namespace xla {
-
-// Checks if the instruction is elementwise.
-bool IsIntermediate(const HloInstruction* instr, int allowed_operand_count = 1);
-
-// Checks if the node is not a tuple, parameter or intermediate op.
-bool IsNonTrivialHeroUser(const HloInstructionAdaptor& node);
-
-// Find the first hero that satisfies the given predicate.
-std::optional<HloInstructionAdaptor> FindHero(
-    const HloInstructionAdaptor& root,
-    absl::AnyInvocable<bool(const HloInstruction&)> predicate);
-
-// Should the given fusion be emitted using the DUS emitter.
-bool IsDynamicUpdateSliceFusion(const HloFusionSpec& fusion_spec);
-
-// Returns the dynamic-update-slice instructions defining the results of a
-// fusion node. A dynamic slice update is said to be "defining" of a result if
-// that result is the output of a dynamic slice update, or if that result is the
-// output of a bitcast of a dynamic slice update---since such bitcast may be
-// handled as a no-op.
-std::vector<HloInstructionAdaptor> GetOutputDefiningDynamicUpdateSlices(
-    absl::Span<HloInstructionAdaptor const> roots);
-
-// Returns whether the fusion represented by 'fusion_adaptor' can be emitted
-// with the dynamic update slice emitter.
-absl::StatusOr<bool> CanEmitFusedDynamicUpdateSlice(
-    const HloFusionAdaptor& fusion_adaptor);
 
 // Returns whether the fusion represented by 'fusion_adaptor' can be emitted
 // with the dynamic update slice in-place emitter. If 'fusion_adaptor'
