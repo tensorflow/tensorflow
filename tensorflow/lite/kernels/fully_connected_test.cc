@@ -38,6 +38,7 @@ limitations under the License.
 #include "tensorflow/lite/kernels/test_util.h"
 #include "tensorflow/lite/schema/schema_generated.h"
 #include "tensorflow/lite/string_type.h"
+#include "tensorflow/lite/types/half.h"
 
 namespace tflite {
 namespace ops {
@@ -4085,6 +4086,474 @@ TEST(FullyConnectedSecurityTest,
   ASSERT_EQ(m.AllocateTensors(), kTfLiteOk);
   EXPECT_THAT(m.GetOutputShape(), ElementsAre(0, 4));
   EXPECT_EQ(m.Invoke(), kTfLiteOk);
+}
+
+// Reference implementation for int8 SRQ input -> float32/float16 output:
+// y[b, c] = act(sx * sw[c] * sum_k (xq[b, k] - zx) * (wq[c, k] - zw) + bias[c])
+std::vector<float> ReferenceInt8ToFloatFullyConnected(
+    const std::vector<int8_t>& input_q, float input_scale,
+    int32_t input_zero_point, const std::vector<int8_t>& weights_q,
+    const std::vector<float>& filter_scales, int32_t filter_zero_point,
+    const std::vector<float>& bias, int batches, int units, int depth,
+    ActivationFunctionType activation, bool round_to_half) {
+  std::vector<float> out(batches * units);
+  const bool per_channel = filter_scales.size() > 1;
+  for (int b = 0; b < batches; ++b) {
+    for (int c = 0; c < units; ++c) {
+      int64_t acc = 0;
+      for (int k = 0; k < depth; ++k) {
+        const int32_t x =
+            static_cast<int32_t>(input_q[b * depth + k]) - input_zero_point;
+        const int32_t w =
+            static_cast<int32_t>(weights_q[c * depth + k]) - filter_zero_point;
+        acc += static_cast<int64_t>(x) * w;
+      }
+      const double sw = static_cast<double>(per_channel ? filter_scales[c]
+                                                        : filter_scales[0]);
+      double val =
+          static_cast<double>(acc) * static_cast<double>(input_scale) * sw;
+      if (!bias.empty()) {
+        val += static_cast<double>(bias[c]);
+      }
+      float res = static_cast<float>(val);
+      switch (activation) {
+        case ActivationFunctionType_RELU:
+          res = std::max(0.0f, res);
+          break;
+        case ActivationFunctionType_RELU6:
+          res = std::clamp(res, 0.0f, 6.0f);
+          break;
+        case ActivationFunctionType_RELU_N1_TO_1:
+          res = std::clamp(res, -1.0f, 1.0f);
+          break;
+        default:
+          break;
+      }
+      if (round_to_half) {
+        res = static_cast<float>(half(res));
+      }
+      out[b * units + c] = res;
+    }
+  }
+  return out;
+}
+
+class Int8ToFloatFullyConnectedOpModel : public SingleOpModel {
+ public:
+  Int8ToFloatFullyConnectedOpModel(
+      TfLiteRegistration* registration, const TensorData& input,
+      const TensorData& weights, const TensorData& output,
+      std::optional<TensorType> bias_type,
+      ActivationFunctionType activation = ActivationFunctionType_NONE,
+      bool keep_num_dims = false, bool allocate = true) {
+    input_ = AddInput(input);
+    weights_ = AddInput(weights);
+    if (bias_type.has_value()) {
+      const int units = weights.shape[0];
+      if (*bias_type == TensorType_INT32) {
+        bias_ = AddInput({TensorType_INT32, {units}, 0, 0, 0.01f, 0});
+      } else {
+        bias_ = AddInput({*bias_type, {units}});
+      }
+    } else {
+      bias_ = AddNullInput();
+    }
+    output_ = AddOutput(output);
+    SetBuiltinOp(
+        BuiltinOperator_FULLY_CONNECTED, BuiltinOptions_FullyConnectedOptions,
+        CreateFullyConnectedOptions(builder_, activation,
+                                    FullyConnectedOptionsWeightsFormat_DEFAULT,
+                                    keep_num_dims)
+            .Union());
+    resolver_ = std::make_unique<SingleOpResolver>(
+        BuiltinOperator_FULLY_CONNECTED, registration);
+    BuildInterpreter({GetShape(input_), GetShape(weights_)}, /*num_threads=*/-1,
+                     /*allow_fp32_relax_to_fp16=*/false,
+                     /*apply_delegate=*/false,
+                     /*allocate_and_delegate=*/allocate);
+  }
+
+  void SetInt8Input(const std::vector<int8_t>& data) {
+    PopulateTensor(input_, data);
+  }
+
+  void SetInt8Weights(const std::vector<int8_t>& data) {
+    PopulateTensor(weights_, data);
+  }
+
+  void SetInt4Weights(const std::vector<int8_t>& data) {
+    PopulateTensor4bit(weights_, /*offset=*/0, data.data(),
+                       data.data() + data.size());
+  }
+
+  void SetInt2Weights(const std::vector<int8_t>& data) {
+    PopulateTensor2bit(weights_, /*offset=*/0, data.data(),
+                       data.data() + data.size());
+  }
+
+  void SetFloat32Bias(const std::vector<float>& data) {
+    PopulateTensor(bias_, data);
+  }
+
+  void SetFloat16Bias(const std::vector<float>& data) {
+    std::vector<half> halves;
+    halves.reserve(data.size());
+    for (float v : data) halves.push_back(half(v));
+    PopulateTensor(bias_, halves);
+  }
+
+  std::vector<float> GetFloat32Output() {
+    return ExtractVector<float>(output_);
+  }
+
+  std::vector<float> GetFloat16OutputAsFloat() {
+    std::vector<half> halves = ExtractVector<half>(output_);
+    std::vector<float> out;
+    out.reserve(halves.size());
+    for (half h : halves) out.push_back(static_cast<float>(h));
+    return out;
+  }
+
+  std::vector<int> GetOutputShape() { return GetTensorShape(output_); }
+
+ private:
+  int input_;
+  int weights_;
+  int bias_;
+  int output_;
+};
+
+TEST_P(QuantizedFullyConnectedOpTest, Int8ToFloat32PerTensorWithFilterZp) {
+  constexpr int kBatches = 2;
+  constexpr int kDepth = 4;
+  constexpr int kUnits = 3;
+  constexpr float kInputScale = 0.25f;
+  constexpr int32_t kInputZp = -13;
+  constexpr float kFilterScale = 0.5f;
+  constexpr int32_t kFilterZp = 5;
+
+  const std::vector<int8_t> input_q = {-20, -13, 0, 15, 10, -5, 25, -30};
+  const std::vector<int8_t> weights_q = {
+      1,   5, 10, -3,  // unit 0
+      8,   2, -4, 7,   // unit 1
+      -10, 5, 12, 0,   // unit 2
+  };
+  const std::vector<float> bias = {0.75f, -1.5f, 2.25f};
+
+  for (bool with_bias : {false, true}) {
+    for (ActivationFunctionType act :
+         {ActivationFunctionType_NONE, ActivationFunctionType_RELU,
+          ActivationFunctionType_RELU6, ActivationFunctionType_RELU_N1_TO_1}) {
+      Int8ToFloatFullyConnectedOpModel m(
+          GetRegistration(),
+          /*input=*/
+          {TensorType_INT8, {kBatches, kDepth}, 0, 0, kInputScale, kInputZp},
+          /*weights=*/
+          {TensorType_INT8, {kUnits, kDepth}, 0, 0, kFilterScale, kFilterZp},
+          /*output=*/{TensorType_FLOAT32},
+          with_bias ? std::optional<TensorType>(TensorType_FLOAT32)
+                    : std::nullopt,
+          act);
+      m.SetInt8Input(input_q);
+      m.SetInt8Weights(weights_q);
+      if (with_bias) m.SetFloat32Bias(bias);
+      ASSERT_EQ(m.Invoke(), kTfLiteOk);
+
+      const std::vector<float> expected = ReferenceInt8ToFloatFullyConnected(
+          input_q, kInputScale, kInputZp, weights_q, {kFilterScale}, kFilterZp,
+          with_bias ? bias : std::vector<float>{}, kBatches, kUnits, kDepth,
+          act, /*round_to_half=*/false);
+      EXPECT_THAT(m.GetOutputShape(), ElementsAre(kBatches, kUnits));
+      EXPECT_THAT(m.GetFloat32Output(),
+                  ::testing::Pointwise(::testing::FloatNear(1e-5f), expected));
+    }
+  }
+}
+
+TEST_P(QuantizedFullyConnectedOpTest, Int8ToFloatPerChannelInt8Int4Int2) {
+  constexpr int kBatches = 2;
+  constexpr int kDepth = 8;
+  constexpr int kUnits = 3;
+  constexpr float kInputScale = 0.125f;
+  constexpr int32_t kInputZp = 17;
+  const std::vector<float> filter_scales = {0.25f, 0.5f, 0.125f};
+  const std::vector<int64_t> filter_zps(kUnits, 0);
+  const std::vector<int8_t> input_q = {
+      10,  20, -5, 30, 17, 0, -12, 40,   // batch 0
+      -30, 17, 5,  -1, 22, 8, 15,  -20,  // batch 1
+  };
+  const std::vector<float> bias = {0.5f, -1.25f, 2.0f};
+
+  struct Case {
+    TensorType filter_type;
+    std::vector<int8_t> weights_q;
+  };
+  const std::vector<Case> cases = {
+      {TensorType_INT8, {12, -7,  3, 0, -15, 8,  4,  -2, -9, 11, 5,  -6,
+                         2,  -14, 7, 1, 6,   -3, 10, -8, 4,  9,  -5, 13}},
+      {TensorType_INT4, {7, -8, 3, 0, -5, 4,  2, -1, -7, 6, 5,  -4,
+                         1, -6, 3, 2, 4,  -3, 7, -8, 2,  5, -2, 6}},
+      {TensorType_INT2, {1,  -2, 0, -1, 1, 1, -2, 0, -1, 0, 1, -2,
+                         -1, 1,  0, -2, 0, 1, -1, 1, -2, 0, 1, -1}},
+  };
+
+  for (const auto& tc : cases) {
+    for (TensorType out_type : {TensorType_FLOAT32, TensorType_FLOAT16}) {
+      const bool is_half = out_type == TensorType_FLOAT16;
+      std::vector<float> used_bias = bias;
+      if (is_half) {
+        for (float& v : used_bias) v = static_cast<float>(half(v));
+      }
+      TensorData weights_td = {tc.filter_type,
+                               {kUnits, kDepth},
+                               /*min=*/0,
+                               /*max=*/0,
+                               /*scale=*/0,
+                               /*zero_point=*/0,
+                               /*per_channel_quantization=*/true,
+                               filter_scales,
+                               filter_zps,
+                               /*channel_index=*/0};
+      Int8ToFloatFullyConnectedOpModel m(
+          GetRegistration(),
+          /*input=*/
+          {TensorType_INT8, {kBatches, kDepth}, 0, 0, kInputScale, kInputZp},
+          weights_td,
+          /*output=*/{out_type},
+          /*bias_type=*/out_type, ActivationFunctionType_RELU6);
+      m.SetInt8Input(input_q);
+      if (tc.filter_type == TensorType_INT8) {
+        m.SetInt8Weights(tc.weights_q);
+      } else if (tc.filter_type == TensorType_INT4) {
+        m.SetInt4Weights(tc.weights_q);
+      } else {
+        m.SetInt2Weights(tc.weights_q);
+      }
+      if (is_half) {
+        m.SetFloat16Bias(used_bias);
+      } else {
+        m.SetFloat32Bias(used_bias);
+      }
+      ASSERT_EQ(m.Invoke(), kTfLiteOk);
+
+      const std::vector<float> expected = ReferenceInt8ToFloatFullyConnected(
+          input_q, kInputScale, kInputZp, tc.weights_q, filter_scales,
+          /*filter_zero_point=*/0, used_bias, kBatches, kUnits, kDepth,
+          ActivationFunctionType_RELU6, is_half);
+      EXPECT_THAT(m.GetOutputShape(), ElementsAre(kBatches, kUnits));
+      if (is_half) {
+        EXPECT_THAT(m.GetFloat16OutputAsFloat(),
+                    ::testing::Pointwise(::testing::FloatEq(), expected));
+      } else {
+        EXPECT_THAT(
+            m.GetFloat32Output(),
+            ::testing::Pointwise(::testing::FloatNear(1e-5f), expected));
+      }
+    }
+  }
+}
+
+TEST_P(QuantizedFullyConnectedOpTest, Int8ToFloat16KeepNumDimsAndFloat32Bias) {
+  constexpr float kInputScale = 0.25f;
+  constexpr int32_t kInputZp = -7;
+  constexpr float kFilterScale = 0.5f;
+  constexpr int32_t kFilterZp = 3;
+  const std::vector<int8_t> input_q = {-10, 0, 5,  12, -3, 7,  1, -8,
+                                       4,   9, -2, 6,  11, -5, 2, 0};
+  const std::vector<int8_t> weights_q = {2, -4, 6, 1, -3, 5, 0, 4};
+  const std::vector<float> bias = {0.5f, -0.75f};
+
+  Int8ToFloatFullyConnectedOpModel m(
+      GetRegistration(),
+      /*input=*/{TensorType_INT8, {2, 2, 4}, 0, 0, kInputScale, kInputZp},
+      /*weights=*/{TensorType_INT8, {2, 4}, 0, 0, kFilterScale, kFilterZp},
+      /*output=*/{TensorType_FLOAT16},
+      /*bias_type=*/TensorType_FLOAT32, ActivationFunctionType_NONE,
+      /*keep_num_dims=*/true);
+  m.SetInt8Input(input_q);
+  m.SetInt8Weights(weights_q);
+  m.SetFloat32Bias(bias);
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+
+  const std::vector<float> expected = ReferenceInt8ToFloatFullyConnected(
+      input_q, kInputScale, kInputZp, weights_q, {kFilterScale}, kFilterZp,
+      bias, /*batches=*/4, /*units=*/2, /*depth=*/4,
+      ActivationFunctionType_NONE, /*round_to_half=*/true);
+  EXPECT_THAT(m.GetOutputShape(), ElementsAre(2, 2, 2));
+  EXPECT_THAT(m.GetFloat16OutputAsFloat(),
+              ::testing::Pointwise(::testing::FloatEq(), expected));
+}
+
+TEST_P(QuantizedFullyConnectedOpTest, Int8ToFloatRejectsInt32Bias) {
+  Int8ToFloatFullyConnectedOpModel m(
+      GetRegistration(),
+      /*input=*/{TensorType_INT8, {1, 4}, 0, 0, 0.5f, 0},
+      /*weights=*/{TensorType_INT8, {2, 4}, 0, 0, 0.5f, 0},
+      /*output=*/{TensorType_FLOAT32},
+      /*bias_type=*/TensorType_INT32, ActivationFunctionType_NONE,
+      /*keep_num_dims=*/false, /*allocate=*/false);
+  EXPECT_EQ(m.AllocateTensors(), kTfLiteError);
+}
+
+TEST_P(QuantizedFullyConnectedOpTest, Int8ToFloat32RejectsFloat16Bias) {
+  Int8ToFloatFullyConnectedOpModel m(
+      GetRegistration(),
+      /*input=*/{TensorType_INT8, {1, 4}, 0, 0, 0.5f, 0},
+      /*weights=*/{TensorType_INT8, {2, 4}, 0, 0, 0.5f, 0},
+      /*output=*/{TensorType_FLOAT32},
+      /*bias_type=*/TensorType_FLOAT16, ActivationFunctionType_NONE,
+      /*keep_num_dims=*/false, /*allocate=*/false);
+  EXPECT_EQ(m.AllocateTensors(), kTfLiteError);
+}
+
+TEST_P(QuantizedFullyConnectedOpTest,
+       Int8ToFloatRejectsMalformedQuantizationParams) {
+  const TensorData valid_input = {TensorType_INT8, {1, 4}, 0, 0, 0.5f, 0};
+  const TensorData valid_weights = {TensorType_INT8, {2, 4}, 0, 0, 0.5f, 0};
+
+  // Empty filter scale array (must fail Prepare cleanly with no OOB read).
+  {
+    SCOPED_TRACE("empty_filter_scale");
+    Int8ToFloatFullyConnectedOpModel m(
+        GetRegistration(), valid_input, valid_weights,
+        /*output=*/{TensorType_FLOAT32}, /*bias_type=*/std::nullopt,
+        ActivationFunctionType_NONE, /*keep_num_dims=*/false,
+        /*allocate=*/false);
+    TfLiteTensor* filter = m.GetInputTensor(1);
+    ASSERT_NE(filter, nullptr);
+    ASSERT_EQ(filter->quantization.type, kTfLiteAffineQuantization);
+    auto* affine = reinterpret_cast<TfLiteAffineQuantization*>(
+        filter->quantization.params);
+    ASSERT_NE(affine, nullptr);
+    TfLiteFloatArrayFree(affine->scale);
+    affine->scale = TfLiteFloatArrayCreate(0);
+    EXPECT_EQ(m.AllocateTensors(), kTfLiteError);
+  }
+
+  // Zero, negative, and non-finite filter scales (per-tensor and per-channel).
+  const std::vector<float> bad_scales = {
+      0.0f,
+      -0.5f,
+      std::numeric_limits<float>::infinity(),
+      -std::numeric_limits<float>::infinity(),
+      std::numeric_limits<float>::quiet_NaN(),
+  };
+  for (float bad_scale : bad_scales) {
+    {
+      SCOPED_TRACE(::testing::Message()
+                   << "per_tensor_bad_filter_scale=" << bad_scale);
+      TensorData weights_td = {TensorType_INT8,
+                               {2, 4},
+                               /*min=*/0,
+                               /*max=*/0,
+                               /*scale=*/0,
+                               /*zero_point=*/0,
+                               /*per_channel_quantization=*/true,
+                               /*per_channel_quantization_scales=*/{bad_scale},
+                               /*per_channel_quantization_offsets=*/{0},
+                               /*channel_index=*/0};
+      Int8ToFloatFullyConnectedOpModel m(
+          GetRegistration(), valid_input, weights_td,
+          /*output=*/{TensorType_FLOAT32}, /*bias_type=*/std::nullopt,
+          ActivationFunctionType_NONE, /*keep_num_dims=*/false,
+          /*allocate=*/false);
+      EXPECT_EQ(m.AllocateTensors(), kTfLiteError);
+    }
+    {
+      SCOPED_TRACE(::testing::Message()
+                   << "per_channel_bad_filter_scale=" << bad_scale);
+      TensorData weights_td = {
+          TensorType_INT8,
+          {2, 4},
+          /*min=*/0,
+          /*max=*/0,
+          /*scale=*/0,
+          /*zero_point=*/0,
+          /*per_channel_quantization=*/true,
+          /*per_channel_quantization_scales=*/{0.5f, bad_scale},
+          /*per_channel_quantization_offsets=*/{0, 0},
+          /*channel_index=*/0};
+      Int8ToFloatFullyConnectedOpModel m(
+          GetRegistration(), valid_input, weights_td,
+          /*output=*/{TensorType_FLOAT32}, /*bias_type=*/std::nullopt,
+          ActivationFunctionType_NONE, /*keep_num_dims=*/false,
+          /*allocate=*/false);
+      EXPECT_EQ(m.AllocateTensors(), kTfLiteError);
+    }
+  }
+
+  // Per-tensor filter zero_point array with >1 entries.
+  {
+    SCOPED_TRACE("per_tensor_filter_extra_zero_points");
+    Int8ToFloatFullyConnectedOpModel m(
+        GetRegistration(), valid_input, valid_weights,
+        /*output=*/{TensorType_FLOAT32}, /*bias_type=*/std::nullopt,
+        ActivationFunctionType_NONE, /*keep_num_dims=*/false,
+        /*allocate=*/false);
+    TfLiteTensor* filter = m.GetInputTensor(1);
+    ASSERT_NE(filter, nullptr);
+    ASSERT_EQ(filter->quantization.type, kTfLiteAffineQuantization);
+    auto* affine = reinterpret_cast<TfLiteAffineQuantization*>(
+        filter->quantization.params);
+    ASSERT_NE(affine, nullptr);
+    TfLiteIntArrayFree(affine->zero_point);
+    affine->zero_point = TfLiteIntArrayCreate(2);
+    affine->zero_point->data[0] = 0;
+    affine->zero_point->data[1] = 0;
+    EXPECT_EQ(m.AllocateTensors(), kTfLiteError);
+  }
+
+  // Input zero_point array with >1 entries.
+  {
+    SCOPED_TRACE("input_extra_zero_points");
+    Int8ToFloatFullyConnectedOpModel m(
+        GetRegistration(), valid_input, valid_weights,
+        /*output=*/{TensorType_FLOAT32}, /*bias_type=*/std::nullopt,
+        ActivationFunctionType_NONE, /*keep_num_dims=*/false,
+        /*allocate=*/false);
+    TfLiteTensor* input = m.GetInputTensor(0);
+    ASSERT_NE(input, nullptr);
+    ASSERT_EQ(input->quantization.type, kTfLiteAffineQuantization);
+    auto* affine =
+        reinterpret_cast<TfLiteAffineQuantization*>(input->quantization.params);
+    ASSERT_NE(affine, nullptr);
+    TfLiteIntArrayFree(affine->zero_point);
+    affine->zero_point = TfLiteIntArrayCreate(2);
+    affine->zero_point->data[0] = 0;
+    affine->zero_point->data[1] = 0;
+    EXPECT_EQ(m.AllocateTensors(), kTfLiteError);
+  }
+}
+
+TEST_P(QuantizedFullyConnectedOpTest, Int8ToFloatActivationValidation) {
+  for (TensorType out_type : {TensorType_FLOAT32, TensorType_FLOAT16}) {
+    for (ActivationFunctionType act :
+         {ActivationFunctionType_NONE, ActivationFunctionType_RELU,
+          ActivationFunctionType_RELU_N1_TO_1, ActivationFunctionType_RELU6}) {
+      SCOPED_TRACE(::testing::Message()
+                   << "supported_act=" << act << " out_type=" << out_type);
+      Int8ToFloatFullyConnectedOpModel m(
+          GetRegistration(),
+          /*input=*/{TensorType_INT8, {1, 4}, 0, 0, 0.5f, 0},
+          /*weights=*/{TensorType_INT8, {2, 4}, 0, 0, 0.5f, 0},
+          /*output=*/{out_type}, /*bias_type=*/std::nullopt, act,
+          /*keep_num_dims=*/false, /*allocate=*/false);
+      EXPECT_EQ(m.AllocateTensors(), kTfLiteOk);
+    }
+
+    for (ActivationFunctionType act :
+         {ActivationFunctionType_TANH, ActivationFunctionType_SIGN_BIT}) {
+      SCOPED_TRACE(::testing::Message()
+                   << "unsupported_act=" << act << " out_type=" << out_type);
+      Int8ToFloatFullyConnectedOpModel m(
+          GetRegistration(),
+          /*input=*/{TensorType_INT8, {1, 4}, 0, 0, 0.5f, 0},
+          /*weights=*/{TensorType_INT8, {2, 4}, 0, 0, 0.5f, 0},
+          /*output=*/{out_type}, /*bias_type=*/std::nullopt, act,
+          /*keep_num_dims=*/false, /*allocate=*/false);
+      EXPECT_EQ(m.AllocateTensors(), kTfLiteError);
+    }
+  }
 }
 
 }  // namespace

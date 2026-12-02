@@ -800,7 +800,19 @@ TEST_F(BatchMatrixMultiplyTest, DeclinesInt8InputsWithFloat32Output) {
   std::vector<char> buffer = CreateSingleBatchMatMulModel(
       TensorType_INT8, {1, 2, 3}, {{0.5f}, {0}}, TensorType_INT8, {1, 3, 4},
       {{0.5f}, {0}}, {}, TensorType_FLOAT32, {1, 2, 4}, {});
-  ExpectXnnpackDeclinesAndCpuRejects(buffer, xnnpack_delegate.get());
+  const Model* model = GetModel(buffer.data());
+  std::unique_ptr<Interpreter> interpreter;
+  ASSERT_EQ(
+      InterpreterBuilder(
+          model,
+          ::tflite::ops::builtin::BuiltinOpResolverWithoutDefaultDelegates())(
+          &interpreter),
+      kTfLiteOk);
+  ASSERT_TRUE(interpreter);
+  ASSERT_EQ(interpreter->AllocateTensors(), kTfLiteOk);
+  EXPECT_EQ(interpreter->ModifyGraphWithDelegate(xnnpack_delegate.get()),
+            kTfLiteDelegateError);
+  EXPECT_FALSE(interpreter->primary_subgraph().IsFullyDelegated());
 }
 
 TEST_F(BatchMatrixMultiplyTest, DeclinesFloat32InputsWithInt8Output) {

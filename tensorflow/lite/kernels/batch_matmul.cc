@@ -27,6 +27,7 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include "Eigen/Core"  // from @eigen_archive
 #include "tensorflow/lite/core/c/builtin_op_data.h"
 #include "tensorflow/lite/core/c/common.h"
 #include "tensorflow/lite/kernels/dequantize.h"
@@ -338,7 +339,9 @@ TfLiteStatus Prepare(TfLiteContext* context, TfLiteNode* node) {
       dequantize::GetBlockwiseQuantizationV2(rhs_data);
   if (rhs_blockwise != nullptr) {
     TF_LITE_ENSURE_EQ(context, lhs_data->type, kTfLiteInt8);
-    TF_LITE_ENSURE_EQ(context, output->type, kTfLiteInt8);
+    TF_LITE_ENSURE(context, output->type == kTfLiteInt8 ||
+                                output->type == kTfLiteFloat32 ||
+                                output->type == kTfLiteFloat16);
     TF_LITE_ENSURE(
         context,
         rhs_data->type == kTfLiteInt2 || rhs_data->type == kTfLiteInt4 ||
@@ -346,8 +349,10 @@ TfLiteStatus Prepare(TfLiteContext* context, TfLiteNode* node) {
             rhs_data->type == kTfLiteUInt8 || rhs_data->type == kTfLiteInt16);
     TF_LITE_ENSURE(context, lhs_data->params.scale > 0.0f &&
                                 std::isfinite(lhs_data->params.scale));
-    TF_LITE_ENSURE(context, output->params.scale > 0.0f &&
-                                std::isfinite(output->params.scale));
+    if (output->type == kTfLiteInt8) {
+      TF_LITE_ENSURE(context, output->params.scale > 0.0f &&
+                                  std::isfinite(output->params.scale));
+    }
     TF_LITE_ENSURE_OK(context, dequantize::ValidateBlockwiseQuantizationV2(
                                    context, rhs_data, rhs_blockwise));
     op_data->output_activation_min = std::numeric_limits<int8_t>::min();
@@ -372,7 +377,8 @@ TfLiteStatus Prepare(TfLiteContext* context, TfLiteNode* node) {
       valid_output_type = output->type == kTfLiteFloat32;
     } else if (lhs_data->type == kTfLiteInt8) {
       valid_output_type =
-          output->type == kTfLiteInt8 || output->type == kTfLiteInt32;
+          output->type == kTfLiteInt8 || output->type == kTfLiteInt32 ||
+          output->type == kTfLiteFloat32 || output->type == kTfLiteFloat16;
     } else if (lhs_data->type == kTfLiteInt16) {
       valid_output_type = output->type == kTfLiteInt16;
     }
@@ -433,8 +439,28 @@ TfLiteStatus Prepare(TfLiteContext* context, TfLiteNode* node) {
     }
     // Note that quantized inference requires that all tensors have their
     // parameters set. This is usually done during quantized training.
-    if ((lhs_data->type == kTfLiteInt8 || lhs_data->type == kTfLiteInt16) &&
-        output->type != kTfLiteInt32) {
+    const bool is_int8_to_float =
+        lhs_data->type == kTfLiteInt8 && rhs_data->type == kTfLiteInt8 &&
+        (output->type == kTfLiteFloat32 || output->type == kTfLiteFloat16);
+    if (is_int8_to_float) {
+      for (const TfLiteTensor* tensor : {lhs_data, rhs_data}) {
+        TF_LITE_ENSURE(context, tensor->params.scale > 0.0f &&
+                                    std::isfinite(tensor->params.scale));
+        if (tensor->quantization.type == kTfLiteAffineQuantization) {
+          const auto* affine =
+              reinterpret_cast<const TfLiteAffineQuantization*>(
+                  tensor->quantization.params);
+          TF_LITE_ENSURE(context,
+                         affine != nullptr && affine->scale != nullptr);
+          TF_LITE_ENSURE_EQ(context, affine->scale->size, 1);
+          if (affine->zero_point != nullptr) {
+            TF_LITE_ENSURE(context, affine->zero_point->size <= 1);
+          }
+        }
+      }
+    } else if ((lhs_data->type == kTfLiteInt8 ||
+                lhs_data->type == kTfLiteInt16) &&
+               output->type != kTfLiteInt32) {
       double real_multiplier = 0.0;
       TF_LITE_ENSURE_STATUS(GetQuantizedConvolutionMultipler(
           context, lhs_data, rhs_data, output, &real_multiplier));
@@ -690,6 +716,36 @@ TfLiteStatus EvalInt8Int32(TfLiteContext* context, const OpData* data,
   return kTfLiteOk;
 }
 
+TfLiteStatus EvalInt8Float(TfLiteContext* context, const OpData* data,
+                           const RuntimeShape& lhs_shape,
+                           const TfLiteTensor* lhs,
+                           const RuntimeShape& rhs_shape,
+                           const TfLiteTensor* rhs,
+                           const RuntimeShape& output_shape,
+                           TfLiteTensor* output) {
+  const int32_t input_offset = -lhs->params.zero_point;
+  const int32_t filter_offset = -rhs->params.zero_point;
+  const double combined_scale = static_cast<double>(lhs->params.scale) *
+                                static_cast<double>(rhs->params.scale);
+  if (output->type == kTfLiteFloat16) {
+    TfLiteFloat16* output_data = GetTensorData<TfLiteFloat16>(output);
+    reference_ops::BatchMatMulInt8ToFloat(
+        rhs_shape, GetTensorData<int8_t>(rhs), filter_offset, lhs_shape,
+        GetTensorData<int8_t>(lhs), input_offset, combined_scale, output_shape,
+        [output_data](size_t idx, float val) {
+          output_data[idx].data =
+              Eigen::numext::bit_cast<uint16_t>(Eigen::half(val));
+        });
+  } else {
+    float* output_data = GetTensorData<float>(output);
+    reference_ops::BatchMatMulInt8ToFloat(
+        rhs_shape, GetTensorData<int8_t>(rhs), filter_offset, lhs_shape,
+        GetTensorData<int8_t>(lhs), input_offset, combined_scale, output_shape,
+        [output_data](size_t idx, float val) { output_data[idx] = val; });
+  }
+  return kTfLiteOk;
+}
+
 TfLiteStatus EvalInt16(TfLiteContext* context, const OpData* data,
                        const RuntimeShape& lhs_shape, const TfLiteTensor* lhs,
                        const RuntimeShape& rhs_shape, const TfLiteTensor* rhs,
@@ -768,6 +824,10 @@ TfLiteStatus EvalQuantized(TfLiteContext* context, TfLiteNode* node,
     if (output->type == kTfLiteInt8) {
       return EvalInt8Int8(context, data, lhs_shape, lhs, rhs_shape, rhs,
                           GetTensorShape(output), output);
+    } else if (output->type == kTfLiteFloat32 ||
+               output->type == kTfLiteFloat16) {
+      return EvalInt8Float(context, data, lhs_shape, lhs, rhs_shape, rhs,
+                           GetTensorShape(output), output);
     } else if (output->type == kTfLiteInt32) {
       return EvalInt8Int32(context, data, lhs_shape, lhs, rhs_shape, rhs,
                            GetTensorShape(output), output);
@@ -806,7 +866,7 @@ TfLiteStatus EvalInt8BlockwiseRhs(
   if (output_shape.FlatSize() == 0) {
     return kTfLiteOk;
   }
-  TF_LITE_ENSURE(context, GetTensorData<int8_t>(output) != nullptr);
+  TF_LITE_ENSURE(context, output->data.raw != nullptr);
 
   const RuntimeShape orig_lhs_shape = GetTensorShape(lhs);
   const RuntimeShape orig_rhs_shape = GetTensorShape(rhs);
@@ -819,11 +879,18 @@ TfLiteStatus EvalInt8BlockwiseRhs(
   const int K = adj_x ? orig_lhs_shape.Dims(lhs_rank - 2)
                       : orig_lhs_shape.Dims(lhs_rank - 1);
   if (K == 0) {
-    const int32_t clamped_zero =
-        std::clamp(output->params.zero_point, data->output_activation_min,
-                   data->output_activation_max);
-    std::fill_n(GetTensorData<int8_t>(output), output_shape.FlatSize(),
-                static_cast<int8_t>(clamped_zero));
+    if (output->type == kTfLiteInt8) {
+      const int32_t clamped_zero =
+          std::clamp(output->params.zero_point, data->output_activation_min,
+                     data->output_activation_max);
+      std::fill_n(GetTensorData<int8_t>(output), output_shape.FlatSize(),
+                  static_cast<int8_t>(clamped_zero));
+    } else if (output->type == kTfLiteFloat16) {
+      std::fill_n(GetTensorData<TfLiteFloat16>(output), output_shape.FlatSize(),
+                  TfLiteFloat16{0});
+    } else {
+      std::fill_n(GetTensorData<float>(output), output_shape.FlatSize(), 0.0f);
+    }
     return kTfLiteOk;
   }
   TF_LITE_ENSURE(context, GetTensorData<int8_t>(lhs) != nullptr);
@@ -888,11 +955,23 @@ TfLiteStatus EvalInt8BlockwiseRhs(
   }
 
   const int8_t* lhs_data = GetTensorData<int8_t>(lhs);
-  int8_t* output_data = GetTensorData<int8_t>(output);
+  const bool is_int8_output = output->type == kTfLiteInt8;
+  const bool is_float16_output = output->type == kTfLiteFloat16;
+  const bool is_float32_output = output->type == kTfLiteFloat32;
+  TF_LITE_ENSURE(context,
+                 is_int8_output || is_float16_output || is_float32_output);
+  int8_t* output_int8 =
+      is_int8_output ? GetTensorData<int8_t>(output) : nullptr;
+  float* output_float =
+      is_float32_output ? GetTensorData<float>(output) : nullptr;
+  TfLiteFloat16* output_float16 =
+      is_float16_output ? GetTensorData<TfLiteFloat16>(output) : nullptr;
   const int32_t lhs_zp = lhs->params.zero_point;
-  const int32_t output_zp = output->params.zero_point;
-  const double lhs_to_out_scale = static_cast<double>(lhs->params.scale) /
-                                  static_cast<double>(output->params.scale);
+  const double lhs_scale = static_cast<double>(lhs->params.scale);
+  const int32_t output_zp = is_int8_output ? output->params.zero_point : 0;
+  const double lhs_to_out_scale =
+      is_int8_output ? (lhs_scale / static_cast<double>(output->params.scale))
+                     : 0.0;
 
   std::vector<int32_t> x_row(K);
   std::vector<int64_t> lhs_block_sums(num_k_blocks);
@@ -924,8 +1003,7 @@ TfLiteStatus EvalInt8BlockwiseRhs(
     }
 
     const int8_t* lhs_batch_ptr = lhs_data + lhs_batch_offset;
-    int8_t* out_batch_ptr =
-        output_data + batch_idx * (static_cast<int64_t>(M) * N);
+    const int64_t out_batch_offset = batch_idx * (static_cast<int64_t>(M) * N);
 
     for (int m = 0; m < M; ++m) {
       const int8_t* lhs_row_ptr = lhs_batch_ptr + m * m_stride_lhs;
@@ -942,7 +1020,8 @@ TfLiteStatus EvalInt8BlockwiseRhs(
         lhs_block_sums[kb] = sum_x;
       }
 
-      int8_t* out_row_ptr = out_batch_ptr + static_cast<int64_t>(m) * N;
+      const int64_t out_row_offset =
+          out_batch_offset + static_cast<int64_t>(m) * N;
       for (int n = 0; n < N; ++n) {
         const int64_t rhs_col_offset = rhs_batch_offset + n * n_stride_rhs;
         const int n_block = n / n_block_size;
@@ -984,15 +1063,27 @@ TfLiteStatus EvalInt8BlockwiseRhs(
                                static_cast<double>(lhs_block_sums[kb]));
         }
 
-        const double rounded = std::round(acc_unscaled * lhs_to_out_scale) +
-                               static_cast<double>(output_zp);
-        if (std::isnan(rounded)) {
-          out_row_ptr[n] = 0;
+        const int64_t out_index = out_row_offset + n;
+        if (output_int8 != nullptr) {
+          const double rounded = std::round(acc_unscaled * lhs_to_out_scale) +
+                                 static_cast<double>(output_zp);
+          if (std::isnan(rounded)) {
+            output_int8[out_index] = 0;
+          } else {
+            const double clamped = std::clamp(
+                rounded, static_cast<double>(data->output_activation_min),
+                static_cast<double>(data->output_activation_max));
+            output_int8[out_index] =
+                static_cast<int8_t>(static_cast<int32_t>(clamped));
+          }
         } else {
-          const double clamped = std::clamp(
-              rounded, static_cast<double>(data->output_activation_min),
-              static_cast<double>(data->output_activation_max));
-          out_row_ptr[n] = static_cast<int8_t>(static_cast<int32_t>(clamped));
+          const float value = static_cast<float>(acc_unscaled * lhs_scale);
+          if (output_float16 != nullptr) {
+            output_float16[out_index].data =
+                Eigen::numext::bit_cast<uint16_t>(Eigen::half(value));
+          } else if (output_float != nullptr) {
+            output_float[out_index] = value;
+          }
         }
       }
     }

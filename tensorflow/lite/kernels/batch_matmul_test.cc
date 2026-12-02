@@ -29,6 +29,7 @@ limitations under the License.
 #include "tensorflow/lite/kernels/test_util.h"
 #include "tensorflow/lite/schema/schema_generated.h"
 #include "tensorflow/lite/string_type.h"
+#include "tensorflow/lite/types/half.h"
 
 namespace tflite {
 
@@ -1095,6 +1096,9 @@ class QuantizedBatchMatMulOpModel : public SingleOpModel {
                          GetZeroPoint(output_id_));
   }
 
+  int lhs() const { return lhs_id_; }
+  int rhs() const { return rhs_id_; }
+
  protected:
   int lhs_id_;
   int rhs_id_;
@@ -1234,6 +1238,221 @@ TEST(QuantizedBatchMatMulOpTest, SimpleTestQuantizedInt16Int8WithScales) {
               ElementsAreArray(ArrayFloatNear({23, 23, 23, 57, 57, 57})));
 }
 
+TEST(QuantizedBatchMatMulOpTest, Int8ToFloat32WithAsymmetricZeroPoints) {
+  const float lhs_scale = 0.25f;
+  const int32_t lhs_zp = -3;
+  const float rhs_scale = 0.5f;
+  const int32_t rhs_zp = 2;
+
+  QuantizedBatchMatMulOpModel m(
+      /*lhs=*/{TensorType_INT8, {2, 3}, 0, 0, lhs_scale, lhs_zp},
+      /*rhs=*/{TensorType_INT8, {3, 4}, 0, 0, rhs_scale, rhs_zp},
+      /*output=*/{TensorType_FLOAT32});
+
+  const std::vector<int8_t> lhs_q = {1, -5, 7, -3, 0, 9};
+  const std::vector<int8_t> rhs_q = {2, -2, 6, 0, -4, 4, 2, -6, 10, 2, -2, 8};
+  m.PopulateTensor<int8_t>(m.lhs(), lhs_q);
+  m.PopulateTensor<int8_t>(m.rhs(), rhs_q);
+
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+
+  std::vector<float> expected;
+  for (int row = 0; row < 2; ++row) {
+    for (int col = 0; col < 4; ++col) {
+      double acc = 0.0;
+      for (int k = 0; k < 3; ++k) {
+        const double x =
+            lhs_scale * (static_cast<int32_t>(lhs_q[row * 3 + k]) - lhs_zp);
+        const double w =
+            rhs_scale * (static_cast<int32_t>(rhs_q[k * 4 + col]) - rhs_zp);
+        acc += x * w;
+      }
+      expected.push_back(static_cast<float>(acc));
+    }
+  }
+  EXPECT_THAT(m.GetOutput<float>(),
+              ElementsAreArray(ArrayFloatNear(expected, 1e-5f)));
+}
+
+TEST(QuantizedBatchMatMulOpTest, Int8ToFloat16WithAsymmetricZeroPoints) {
+  const float lhs_scale = 0.25f;
+  const int32_t lhs_zp = -3;
+  const float rhs_scale = 0.5f;
+  const int32_t rhs_zp = 2;
+
+  QuantizedBatchMatMulOpModel m(
+      /*lhs=*/{TensorType_INT8, {2, 3}, 0, 0, lhs_scale, lhs_zp},
+      /*rhs=*/{TensorType_INT8, {3, 4}, 0, 0, rhs_scale, rhs_zp},
+      /*output=*/{TensorType_FLOAT16});
+
+  const std::vector<int8_t> lhs_q = {1, -5, 7, -3, 0, 9};
+  const std::vector<int8_t> rhs_q = {2, -2, 6, 0, -4, 4, 2, -6, 10, 2, -2, 8};
+  m.PopulateTensor<int8_t>(m.lhs(), lhs_q);
+  m.PopulateTensor<int8_t>(m.rhs(), rhs_q);
+
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+
+  std::vector<float> expected;
+  for (int row = 0; row < 2; ++row) {
+    for (int col = 0; col < 4; ++col) {
+      double acc = 0.0;
+      for (int k = 0; k < 3; ++k) {
+        const double x =
+            lhs_scale * (static_cast<int32_t>(lhs_q[row * 3 + k]) - lhs_zp);
+        const double w =
+            rhs_scale * (static_cast<int32_t>(rhs_q[k * 4 + col]) - rhs_zp);
+        acc += x * w;
+      }
+      expected.push_back(static_cast<float>(half(static_cast<float>(acc))));
+    }
+  }
+  std::vector<float> actual;
+  for (half v : m.GetOutput<half>()) {
+    actual.push_back(static_cast<float>(v));
+  }
+  EXPECT_THAT(actual, ElementsAreArray(ArrayFloatNear(expected, 1e-3f)));
+}
+
+TEST(QuantizedBatchMatMulOpTest, Int8ToFloat32BroadcastBatchAndAdjoints) {
+  const float lhs_scale = 0.125f;
+  const int32_t lhs_zp = 5;
+  const float rhs_scale = 0.5f;
+  const int32_t rhs_zp = -4;
+
+  // LHS: [2, 1, K=3, M=2] with adj_x = true -> effective [2, 1, M=2, K=3]
+  // RHS: [3, N=2, K=3] with adj_y = true -> effective [1, 3, K=3, N=2]
+  // Output: [2, 3, 2, 2]
+  QuantizedBatchMatMulOpModel m(
+      /*lhs=*/{TensorType_INT8, {2, 1, 3, 2}, 0, 0, lhs_scale, lhs_zp},
+      /*rhs=*/{TensorType_INT8, {3, 2, 3}, 0, 0, rhs_scale, rhs_zp},
+      /*output=*/{TensorType_FLOAT32}, /*adj_x=*/true, /*adj_y=*/true);
+
+  const std::vector<int8_t> lhs_q = {
+      // b0=0 (K=3 x M=2):
+      6,
+      2,
+      9,
+      5,
+      1,
+      8,
+      // b0=1 (K=3 x M=2):
+      3,
+      7,
+      5,
+      1,
+      10,
+      4,
+  };
+  const std::vector<int8_t> rhs_q = {
+      // b1=0 (N=2 x K=3):
+      -2,
+      0,
+      -6,
+      4,
+      -4,
+      2,
+      // b1=1 (N=2 x K=3):
+      1,
+      -3,
+      -5,
+      -1,
+      3,
+      -7,
+      // b1=2 (N=2 x K=3):
+      -4,
+      2,
+      0,
+      6,
+      -2,
+      -8,
+  };
+  m.PopulateTensor<int8_t>(m.lhs(), lhs_q);
+  m.PopulateTensor<int8_t>(m.rhs(), rhs_q);
+
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+
+  std::vector<float> expected;
+  for (int b0 = 0; b0 < 2; ++b0) {
+    for (int b1 = 0; b1 < 3; ++b1) {
+      for (int row = 0; row < 2; ++row) {
+        for (int col = 0; col < 2; ++col) {
+          double acc = 0.0;
+          for (int k = 0; k < 3; ++k) {
+            const double x =
+                lhs_scale *
+                (static_cast<int32_t>(lhs_q[(b0 * 3 + k) * 2 + row]) - lhs_zp);
+            const double w =
+                rhs_scale *
+                (static_cast<int32_t>(rhs_q[(b1 * 2 + col) * 3 + k]) - rhs_zp);
+            acc += x * w;
+          }
+          expected.push_back(static_cast<float>(acc));
+        }
+      }
+    }
+  }
+  EXPECT_THAT(m.GetOutput<float>(),
+              ElementsAreArray(ArrayFloatNear(expected, 1e-5f)));
+}
+
+TEST(QuantizedBatchMatMulOpTest, Int8ToFloat32BroadcastRhsUnitBatch) {
+  // Exercises the !adj_x rhs-unit-batch compression path in Eval().
+  const float lhs_scale = 0.5f;
+  const int32_t lhs_zp = -1;
+  const float rhs_scale = 0.25f;
+  const int32_t rhs_zp = 3;
+
+  QuantizedBatchMatMulOpModel m(
+      /*lhs=*/{TensorType_INT8, {2, 2, 3}, 0, 0, lhs_scale, lhs_zp},
+      /*rhs=*/{TensorType_INT8, {1, 3, 2}, 0, 0, rhs_scale, rhs_zp},
+      /*output=*/{TensorType_FLOAT32});
+
+  const std::vector<int8_t> lhs_q = {1, -3, 5, 2, 0, -2, -4, 3, 1, 0, -1, 4};
+  const std::vector<int8_t> rhs_q = {5, 1, -1, 7, 3, -5};
+  m.PopulateTensor<int8_t>(m.lhs(), lhs_q);
+  m.PopulateTensor<int8_t>(m.rhs(), rhs_q);
+
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+
+  std::vector<float> expected;
+  for (int b = 0; b < 2; ++b) {
+    for (int row = 0; row < 2; ++row) {
+      for (int col = 0; col < 2; ++col) {
+        double acc = 0.0;
+        for (int k = 0; k < 3; ++k) {
+          const double x =
+              lhs_scale *
+              (static_cast<int32_t>(lhs_q[(b * 2 + row) * 3 + k]) - lhs_zp);
+          const double w =
+              rhs_scale * (static_cast<int32_t>(rhs_q[k * 2 + col]) - rhs_zp);
+          acc += x * w;
+        }
+        expected.push_back(static_cast<float>(acc));
+      }
+    }
+  }
+  EXPECT_THAT(m.GetOutput<float>(),
+              ElementsAreArray(ArrayFloatNear(expected, 1e-5f)));
+}
+
+TEST(QuantizedBatchMatMulOpTest, Int8ToInt32RawAccumulationUnchanged) {
+  // Regression test: int8 -> int32 output keeps raw EvalInt8Int32 semantics
+  // (ignoring input scales).
+  QuantizedBatchMatMulOpModel m(
+      /*lhs=*/{TensorType_INT8, {1, 2, 3}, 0, 0, 0.25f, 0},
+      /*rhs=*/{TensorType_INT8, {1, 3, 2}, 0, 0, 0.5f, 0},
+      /*output=*/{TensorType_INT32});
+
+  m.PopulateTensor<int8_t>(m.lhs(), {1, 2, 3, 4, 5, 6});
+  m.PopulateTensor<int8_t>(m.rhs(), {7, 8, 9, 10, 11, 12});
+
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  // Raw dot products:
+  // [1*7 + 2*9 + 3*11, 1*8 + 2*10 + 3*12] = [58, 64]
+  // [4*7 + 5*9 + 6*11, 4*8 + 5*10 + 6*12] = [139, 154]
+  EXPECT_THAT(m.GetOutput<int32_t>(), ElementsAre(58, 64, 139, 154));
+}
+
 class UnallocatedBatchMatMulOpModel : public SingleOpModel {
  public:
   UnallocatedBatchMatMulOpModel(const TensorData& lhs, const TensorData& rhs,
@@ -1304,14 +1523,6 @@ TEST(BatchMatMulOpTest, RejectsInt8InputsWithInt16Output) {
 }
 
 TEST(BatchMatMulOpTest, RejectsMismatchedOutputTypes) {
-  // INT8 x INT8 -> FLOAT32
-  {
-    UnallocatedBatchMatMulOpModel m(
-        /*lhs=*/{TensorType_INT8, {1, 2, 3}, 0, 0, 0.5f, 0},
-        /*rhs=*/{TensorType_INT8, {1, 3, 4}, 0, 0, 0.5f, 0},
-        /*output=*/{TensorType_FLOAT32});
-    EXPECT_EQ(m.AllocateTensors(), kTfLiteError);
-  }
   // FLOAT32 x FLOAT32 -> INT16 and INT8
   {
     UnallocatedBatchMatMulOpModel m(
@@ -1426,6 +1637,77 @@ TEST(BatchMatMulOpTest, Int8InputsInt32OutputAllowsZeroAffineZeroPoints) {
               ElementsAreArray({74, 80, 86, 92, 173, 188, 203, 218}));
 }
 
+TEST(QuantizedBatchMatMulOpTest, Int8ToFloat32RejectsPerChannelRhs) {
+  UnallocatedBatchMatMulOpModel m(
+      /*lhs=*/{TensorType_INT8, {1, 2, 3}, 0, 0, 0.25f, 0},
+      /*rhs=*/
+      {TensorType_INT8,
+       {1, 3, 2},
+       /*min=*/0.0f,
+       /*max=*/0.0f,
+       /*scale=*/0.0f,
+       /*zero_point=*/0,
+       /*per_channel_quantization=*/true,
+       /*per_channel_quantization_scales=*/{0.5f, 0.25f},
+       /*per_channel_quantization_offsets=*/{0, 0},
+       /*channel_index=*/2},
+      /*output=*/{TensorType_FLOAT32});
+  EXPECT_EQ(m.AllocateTensors(), kTfLiteError);
+}
+
+TEST(QuantizedBatchMatMulOpTest, Int8ToFloat32LargeAccumDepthNoInt32Overflow) {
+  // With asymmetric int8 zero points, each (x - zx) * (w - zw) product can
+  // reach 255 * 255 = 65025, so K = 40000 accumulates to +/-2,601,000,000,
+  // which exceeds signed int32_t range (+/-2,147,483,647).
+  constexpr int kAccumDepth = 40000;
+  constexpr float kLhsScale = 1.0f / 256.0f;
+  constexpr float kRhsScale = 1.0f / 256.0f;
+
+  struct Case {
+    int8_t lhs_val;
+    int32_t lhs_zp;
+    int8_t rhs_val;
+    int32_t rhs_zp;
+  };
+  const std::vector<Case> cases = {
+      // Positive overflow case: (127 - (-128)) * (127 - (-128)) = +65025.
+      {/*lhs_val=*/127, /*lhs_zp=*/-128, /*rhs_val=*/127, /*rhs_zp=*/-128},
+      // Negative overflow case: (-128 - 127) * (127 - (-128)) = -65025.
+      {/*lhs_val=*/-128, /*lhs_zp=*/127, /*rhs_val=*/127, /*rhs_zp=*/-128},
+  };
+
+  for (const Case& tc : cases) {
+    QuantizedBatchMatMulOpModel m(
+        /*lhs=*/{TensorType_INT8,
+                 {1, 1, kAccumDepth},
+                 0,
+                 0,
+                 kLhsScale,
+                 tc.lhs_zp},
+        /*rhs=*/
+        {TensorType_INT8, {1, kAccumDepth, 1}, 0, 0, kRhsScale, tc.rhs_zp},
+        /*output=*/{TensorType_FLOAT32});
+
+    const std::vector<int8_t> lhs_q(kAccumDepth, tc.lhs_val);
+    const std::vector<int8_t> rhs_q(kAccumDepth, tc.rhs_val);
+    m.PopulateTensor<int8_t>(m.lhs(), lhs_q);
+    m.PopulateTensor<int8_t>(m.rhs(), rhs_q);
+
+    ASSERT_EQ(m.Invoke(), kTfLiteOk);
+
+    int64_t expected_acc = 0;
+    for (int k = 0; k < kAccumDepth; ++k) {
+      expected_acc +=
+          static_cast<int64_t>(static_cast<int32_t>(lhs_q[k]) - tc.lhs_zp) *
+          (static_cast<int32_t>(rhs_q[k]) - tc.rhs_zp);
+    }
+    const float expected = static_cast<float>(
+        static_cast<double>(expected_acc) * static_cast<double>(kLhsScale) *
+        static_cast<double>(kRhsScale));
+    EXPECT_THAT(m.GetOutput<float>(),
+                ElementsAreArray(ArrayFloatNear({expected}, 1e-3f)));
+  }
+}
 class MultiAxisBatchMatMulOpModel : public SingleOpModel {
  public:
   MultiAxisBatchMatMulOpModel(int batch, int m, int k, int n, int block_size,
