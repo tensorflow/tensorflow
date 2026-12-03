@@ -40,3 +40,4 @@ llvm_cl1010430002.patch
 old_ptxas.patch
 allocator.patch
 llvm_cl1030911074.patch
+llvm_cl1033577816.patch
