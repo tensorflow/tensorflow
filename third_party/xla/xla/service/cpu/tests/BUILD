@@ -436,6 +436,12 @@ xla_test(
     name = "cpu_copy_test",
     srcs = ["cpu_copy_test.cc"],
     backends = ["cpu"],
+    tags = [
+        # TODO: Re-enable once https://github.com/openxla/xla/issues/52675
+        # (hang during static initialization with the hermetic toolchain) is
+        # fixed.
+        "no_oss",
+    ],
     deps = [
         "//xla:literal",
         "//xla/tests:hlo_test_base",
