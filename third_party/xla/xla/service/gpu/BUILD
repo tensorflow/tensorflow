@@ -12,7 +12,6 @@ load(
     "//xla/tests:build_defs.bzl",
     "AMD_GPU_ANY_BACKEND",
     "GPU_DEFAULT_BACKENDS",
-    "NVIDIA_GPU_DEFAULT_BACKENDS",
     "xla_test",
 )
 load(
@@ -721,55 +720,6 @@ xla_test(
 )
 
 xla_test(
-    name = "ptx_compilation_test",
-    srcs = [
-        "ptx_compilation_test.cc",
-    ],
-    backend_tags = {
-        # TODO(b/445172709): Re-enable once fixed.
-        "b200": ["broken"],
-        "gb200": ["broken"],  # TODO(b/505574653): re-enable when fixed.
-        "gb300": ["broken"],  # TODO(b/505574653): re-enable when fixed.
-    },
-    backends = NVIDIA_GPU_DEFAULT_BACKENDS,
-    tags = [
-        "cuda-only",
-        "nomsan",  # Pulls in precompiled NVIDIA libraries which cause false positives in msan.
-    ],
-    use_legacy_runtime = True,
-    deps = [
-        "//xla:xla_proto_cc",
-        "//xla/backends/gpu:nvptx_compiler_impl",
-        "//xla/backends/gpu/runtime:gpu_executable",
-        "//xla/hlo/ir:hlo",
-        "//xla/service:executable",
-        "//xla/service:hlo_module_config",
-        "//xla/stream_executor:device_description",
-        "//xla/stream_executor/cuda:cuda_compute_capability",
-        "//xla/stream_executor/cuda:nvjitlink_support",
-        "//xla/stream_executor/cuda:ptx_compilation_method",
-        "//xla/stream_executor/cuda:ptx_compiler_support",
-        "//xla/stream_executor/cuda:ptx_linking_method",
-        "//xla/tests:xla_internal_test_main",
-        "//xla/tests/restricted:hlo_test_base_legacy",
-        "//xla/tsl/platform:env",
-        "//xla/tsl/platform:statusor",
-        "@com_google_absl//absl/container:btree",
-        "@com_google_absl//absl/container:flat_hash_map",
-        "@com_google_absl//absl/status",
-        "@com_google_absl//absl/status:status_matchers",
-        "@com_google_absl//absl/status:statusor",
-        "@com_google_absl//absl/strings",
-        "@com_google_absl//absl/strings:str_format",
-        "@com_google_absl//absl/types:span",
-        "@com_google_googletest//:gtest",
-        "@llvm-project//llvm:Object",
-        "@llvm-project//llvm:Support",
-        "@tsl//tsl/platform:path",
-    ],
-)
-
-xla_test(
     name = "gpu_aot_compilation_test",
     srcs = [
         "gpu_aot_compilation_test.cc",
@@ -1163,28 +1113,6 @@ cc_library(
         "//xla:autotune_results_proto_cc",
         "//xla:xla_proto_cc",
         "//xla/service:symbol_repository",
-    ],
-)
-
-cc_library(
-    name = "ptx_compile_options_from_debug_options",
-    srcs = ["ptx_compile_options_from_debug_options.cc"],
-    hdrs = ["ptx_compile_options_from_debug_options.h"],
-    deps = [
-        "//xla:xla_proto_cc",
-        "//xla/stream_executor/cuda:compilation_options",
-    ],
-)
-
-xla_cc_test(
-    name = "ptx_compile_options_from_debug_options_test",
-    srcs = ["ptx_compile_options_from_debug_options_test.cc"],
-    deps = [
-        ":ptx_compile_options_from_debug_options",
-        "//xla:debug_options_flags",
-        "//xla:xla_proto_cc",
-        "//xla/stream_executor/cuda:compilation_options",
-        "@com_google_googletest//:gtest_main",
     ],
 )
 

@@ -13,7 +13,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "xla/service/gpu/ptx_compile_options_from_debug_options.h"
+#include "xla/backends/gpu/target_lowering/ptx_compile_options_from_debug_options.h"
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>

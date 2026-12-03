@@ -13,8 +13,8 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#ifndef XLA_SERVICE_GPU_PTX_COMPILE_OPTIONS_FROM_DEBUG_OPTIONS_H_
-#define XLA_SERVICE_GPU_PTX_COMPILE_OPTIONS_FROM_DEBUG_OPTIONS_H_
+#ifndef XLA_BACKENDS_GPU_TARGET_LOWERING_PTX_COMPILE_OPTIONS_FROM_DEBUG_OPTIONS_H_
+#define XLA_BACKENDS_GPU_TARGET_LOWERING_PTX_COMPILE_OPTIONS_FROM_DEBUG_OPTIONS_H_
 
 #include "xla/stream_executor/cuda/compilation_options.h"
 #include "xla/xla.pb.h"
@@ -27,4 +27,4 @@ stream_executor::cuda::CompilationOptions PtxCompileOptionsFromDebugOptions(
 
 }  // namespace xla::gpu
 
-#endif  // XLA_SERVICE_GPU_PTX_COMPILE_OPTIONS_FROM_DEBUG_OPTIONS_H_
+#endif  // XLA_BACKENDS_GPU_TARGET_LOWERING_PTX_COMPILE_OPTIONS_FROM_DEBUG_OPTIONS_H_
