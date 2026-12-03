@@ -91,7 +91,7 @@ namespace fe = cudnn_frontend;
 namespace graph = fe::graph;
 
 inline std::optional<fe::PointwiseMode_t> GetElementwiseMode(
-    const HloInstruction& instruction) {
+    const HloInstruction& instruction, bool is_conv) {
   const HloOpcode opcode = instruction.opcode();
   using m = fe::PointwiseMode_t;
   switch (opcode) {
@@ -119,10 +119,14 @@ inline std::optional<fe::PointwiseMode_t> GetElementwiseMode(
       break;
     case HloOpcode::kConvert: {
       // cuDNN saturates NaN to INT8_MIN (-128) when converting float → s8,
-      // but XLA expects 0. Skip so these fall back to the XLA implementation.
+      // but XLA expects 0. Skip so these fall back to the XLA implementation,
+      // except in convolution epilogues: quantized models end them in
+      // convert<s8>(clamp(...)), and writing int8 directly is what makes the
+      // fusion worthwhile. The legacy cuDNN convolution lowering converts the
+      // same way.
       const PrimitiveType from_type =
           instruction.operand(0)->shape().element_type();
-      if (primitive_util::IsFloatingPointType(from_type) &&
+      if (!is_conv && primitive_util::IsFloatingPointType(from_type) &&
           instruction.shape().element_type() == S8) {
         return std::nullopt;
       }
@@ -1033,7 +1037,7 @@ absl::StatusOr<se::gpu::CudnnGraph> HloFusionToCuDnnGraph(
                          HandleMaximumToCudnnGraph(*hlo, graph, hlo_to_cudnn,
                                                    compute_dtype.value()));
       } else {
-        const auto mode = GetElementwiseMode(*hlo);
+        const auto mode = GetElementwiseMode(*hlo, conv_adapter.has_value());
         if (!mode.has_value()) {
           return absl::UnimplementedError(absl::StrCat(
               "Unsupported elementwise operation: ", hlo->ToString()));
