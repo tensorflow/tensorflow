@@ -297,7 +297,11 @@ class FutureBase : public FutureMoveControl<is_move_only> {
 
   // Constructor for an already-available Future.
   template <int&... ExplicitParameterBarrier, typename U>
-    requires(std::is_constructible_v<T, U> || std::same_as<T, U>)
+  // Excluding futures works around Clang versions before 21, which evaluate
+  // this constraint when copying a future and reject `Future<std::any>` with
+  // "satisfaction of constraint depends on itself".
+    requires(!std::derived_from<std::remove_cvref_t<U>, FutureBase> &&
+             (std::is_constructible_v<T, U> || std::same_as<T, U>))
   explicit FutureBase(U&& value)
       : FutureBase(tsl::MakeAvailableAsyncValueRef<T>(std::forward<U>(value)),
                    /*on_block_callbacks=*/nullptr) {}
