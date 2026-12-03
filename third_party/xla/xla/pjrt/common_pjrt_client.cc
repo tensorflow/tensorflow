@@ -43,6 +43,7 @@ limitations under the License.
 #include "absl/container/flat_hash_set.h"
 #include "absl/container/inlined_vector.h"
 #include "absl/functional/any_invocable.h"
+#include "absl/functional/function_ref.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/log/vlog_is_on.h"
@@ -1953,6 +1954,79 @@ CommonPjRtClient::CreateUninitializedBuffer(const Shape& shape,
   ABSL_ASSIGN_OR_RETURN(auto output_buffer,
                    DefineBuffer(std::move(device_shape), memory_space,
                                 raw_buffer, {std::move(definition_event)}));
+  return output_buffer;
+}
+
+absl::StatusOr<std::unique_ptr<PjRtBuffer>>
+CommonPjRtClient::CreateBufferFromExternalWrite(
+    const Shape& shape, PjRtMemorySpace* memory_space,
+    absl::FunctionRef<Future<>(PjRtRawBufferRef raw)> cb,
+    const Layout* device_layout) {
+  if (!shape.IsArray()) {
+    return InvalidArgument(
+        "CommonPjRtClient::CreateBufferFromExternalWrite only supports array "
+        "shapes: %s",
+        shape.ToString());
+  }
+  if (memory_space == nullptr || memory_space->client() != this) {
+    return InvalidArgument(
+        "CreateBufferFromExternalWrite requires a memory space attached to "
+        "this client");
+  }
+  ABSL_ASSIGN_OR_RETURN(Shape device_shape, MakeDefaultShapeForMemorySpace(
+                                           memory_space, shape, device_layout));
+  if (RequiresRuntimeShapeMetadata(device_shape, memory_space)) {
+    return InvalidArgument(
+        "Dynamic shapes with runtime metadata are not supported in "
+        "CommonPjRtClient::CreateBufferFromExternalWrite: %s",
+        device_shape.ToString());
+  }
+  ABSL_ASSIGN_OR_RETURN(int64_t on_device_bytes_count,
+                   GetOnDeviceBytesCount(memory_space, device_shape));
+  ABSL_ASSIGN_OR_RETURN(PjRtRawBufferRef raw_buffer,
+                   AllocateRawBuffer(memory_space, on_device_bytes_count,
+                                     /*retry_on_oom=*/true,
+                                     /*allocate_after=*/{}));
+  ABSL_ASSIGN_OR_RETURN(PjRtDeviceEventRef allocation_event,
+                   raw_buffer->MakeAllocationReadyEvent());
+  PjRtDeviceEventPromiseRef definition_event_promise;
+  PjRtDeviceEventRef definition_event;
+  ABSL_ASSIGN_OR_RETURN(
+      std::tie(definition_event_promise, definition_event),
+      CreateLinkedEventPromise(memory_space, "CreateBufferFromExternalWrite"));
+  if (event_tracking_enabled()) {
+    AddEventDependencies(memory_space, definition_event_promise.event(),
+                         absl::MakeConstSpan(&allocation_event, 1));
+  }
+  ABSL_ASSIGN_OR_RETURN(std::unique_ptr<PjRtBuffer> output_buffer,
+                   DefineBuffer(std::move(device_shape), memory_space,
+                                raw_buffer, {std::move(definition_event)}));
+
+  Future<> write_done = cb(raw_buffer);
+  // Keep the memory alive until the external write has finished, even if the
+  // returned buffer is deleted first.
+  write_done.OnReady(
+      [raw_buffer = std::move(raw_buffer),
+       allocation_event = std::move(allocation_event),
+       definition_event_promise =
+           std::move(definition_event_promise)](absl::Status status) mutable {
+        if (!status.ok()) {
+          definition_event_promise.SetError(std::move(status));
+          return;
+        }
+        PjRtDeviceEventPtr alloc_ptr = allocation_event.ptr();
+        alloc_ptr.AndThen([raw_buffer = std::move(raw_buffer),
+                           allocation_event = std::move(allocation_event),
+                           definition_event_promise =
+                               std::move(definition_event_promise)]() mutable {
+          if (std::optional<absl::Status> error =
+                  allocation_event.GetErrorIfPresent()) {
+            definition_event_promise.SetError(*std::move(error));
+          } else {
+            definition_event_promise.SetReady();
+          }
+        });
+      });
   return output_buffer;
 }
 
@@ -5867,6 +5941,82 @@ Future<> CommonPjRtBufferImpl::CopyRawToHostFuture(Future<void*> dst,
   return absl::down_cast<CommonPjRtClient*>(memory_space()->client())
       ->MakeTrackedReadyFuture(usage_event.ptr(), memory_space(),
                                "CommonPjRtBuffer", "CopyRawToHostFuture");
+}
+
+namespace {
+
+// Holds the raw buffer, so the memory stays alive until the usage ends.
+class CommonRawBufferUsage final : public PjRtBuffer::RawBufferUsage {
+ public:
+  // `usage_event_promise` is only used if `raw_buffer` is not null.
+  CommonRawBufferUsage(PjRtRawBufferRef raw_buffer, Future<> defined,
+                       PjRtDeviceEventPromiseRef usage_event_promise)
+      : raw_buffer_(std::move(raw_buffer)),
+        defined_(std::move(defined)),
+        usage_event_promise_(std::move(usage_event_promise)) {}
+
+  ~CommonRawBufferUsage() override {
+    // The usage event only says that the usage is over, so it never carries an
+    // error.
+    if (raw_buffer_) {
+      usage_event_promise_.SetReady();
+    }
+  }
+
+  PjRtRawBufferRef raw_buffer() const override { return raw_buffer_; }
+  Future<> defined() const override { return defined_; }
+
+ private:
+  PjRtRawBufferRef raw_buffer_;
+  Future<> defined_;
+  PjRtDeviceEventPromiseRef usage_event_promise_;
+};
+
+}  // namespace
+
+absl::StatusOr<std::unique_ptr<PjRtBuffer::RawBufferUsage>>
+CommonPjRtBufferImpl::AcquireRawBufferUsage() {
+  if (!on_device_shape().IsArray()) {
+    return InvalidArgument(
+        "AcquireRawBufferUsage only supports array buffers: %s",
+        on_device_shape().ToString());
+  }
+  ScopedHold device_buffer = GetBufferWithHold(ScopedHold::kUsage);
+  if (!device_buffer.ok()) {
+    return InvalidArgument(
+        "AcquireRawBufferUsage called on deleted or donated buffer: %s",
+        device_buffer.status().ToString());
+  }
+  PjRtRawBufferRef raw_buffer = device_buffer.buffer()->raw_buffer();
+  Future<> defined = device_buffer.buffer()->GetReadyFuture(memory_space());
+  if (!raw_buffer) {
+    // A buffer without a raw buffer may be an error buffer whose error is not
+    // known yet, so `defined` reports that error if there is one. There is no
+    // memory to keep alive, so nothing happens when the usage ends.
+    return std::make_unique<CommonRawBufferUsage>(
+        /*raw_buffer=*/PjRtRawBufferRef(), defined.Map([]() -> absl::Status {
+          return InvalidArgument(
+              "AcquireRawBufferUsage called on a buffer without a raw buffer");
+        }),
+        PjRtDeviceEventPromiseRef());
+  }
+
+  CommonPjRtClient* buf_client = client();
+  PjRtDeviceEventPromiseRef usage_event_promise;
+  PjRtDeviceEventRef usage_event;
+  ABSL_ASSIGN_OR_RETURN(std::tie(usage_event_promise, usage_event),
+                   buf_client->CreateLinkedEventPromise(
+                       memory_space(), "AcquireRawBufferUsage"));
+  if (buf_client->event_tracking_enabled()) {
+    buf_client->AddEventDependencies(
+        memory_space(), usage_event_promise.event(),
+        device_buffer.buffer()->definition_events());
+  }
+  device_buffer.ConvertUsageHold(std::move(usage_event));
+
+  return std::make_unique<CommonRawBufferUsage>(std::move(raw_buffer),
+                                                std::move(defined),
+                                                std::move(usage_event_promise));
 }
 
 absl::StatusOr<Shape> CommonPjRtBufferImpl::logical_on_device_shape() {

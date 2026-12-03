@@ -32,6 +32,7 @@ limitations under the License.
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/inlined_vector.h"
 #include "absl/functional/any_invocable.h"
+#include "absl/functional/function_ref.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
@@ -62,6 +63,7 @@ limitations under the License.
 #include "xla/service/hlo_cost_analysis.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
+#include "xla/tsl/concurrency/ref_count.h"
 #include "xla/tsl/framework/allocator.h"
 #include "xla/tsl/lib/gtl/int_type.h"
 #include "xla/tsl/platform/errors.h"
@@ -81,7 +83,10 @@ class PjRtClient;
 class PjRtDevice;
 class PjRtLoadedExecutable;
 class PjRtExecutableForwarder;
+class PjRtRawBufferInterface;
 struct CompileOptions;
+
+using PjRtRawBufferRef = tsl::RCReference<PjRtRawBufferInterface>;
 
 typedef absl::AnyInvocable<absl::Status(absl::StatusOr<PjRtBuffer*>)>
     PjRtFulfillAliasBufferCallback;
@@ -742,6 +747,21 @@ class PjRtClient {
         "CreateUninitializedBuffer is not supported.");
   }
 
+  // Allocates a new buffer in `memory_space`, to be populated by an external
+  // write. A null `device_layout` selects the default layout, and any layout in
+  // `shape` is ignored.
+  //
+  // `cb` is called before this method returns and must not block. The future
+  // returned by `cb` defines the new buffer. The caller must fulfill that
+  // future with OK only after the full write completes, or with an error after
+  // the writer has stopped touching the memory. The memory stays alive until
+  // that future is ready, even if the new buffer is deleted first.
+  virtual absl::StatusOr<std::unique_ptr<PjRtBuffer>>
+  CreateBufferFromExternalWrite(
+      const Shape& shape, PjRtMemorySpace* memory_space,
+      absl::FunctionRef<Future<>(PjRtRawBufferRef raw)> cb,
+      const Layout* device_layout = nullptr);
+
   // Creates a buffer that is an alias of another buffer. The alias buffer
   // is initially uninitialized and must be fulfilled later.
   virtual absl::StatusOr<
@@ -1275,6 +1295,39 @@ class PjRtBuffer {
   // an UNIMPLEMENTED error.
   virtual Future<> CopyRawToHostFuture(Future<void*> dst, int64_t offset,
                                        int64_t transfer_size);
+
+  // One usage of this buffer from outside PJRT (e.g. a read by an external DMA
+  // engine). The usage starts when `AcquireRawBufferUsage()` returns and ends
+  // when this object is destroyed.
+  //
+  // While the usage is active, the memory stays allocated and is not
+  // overwritten. A `Delete()` or a donating `Execute()` on the buffer returns
+  // right away, but takes effect only after the usage ends.
+  //
+  // PJRT does not learn how the external access went, so a failed read does not
+  // change the state of the buffer. Destroy this object only after the external
+  // reader has stopped touching the memory.
+  class RawBufferUsage {
+   public:
+    // Ends the usage.
+    virtual ~RawBufferUsage() = default;
+
+    // The raw buffer behind this buffer. Null if the buffer has no device
+    // memory (e.g. an error buffer). `defined()` then always carries an error.
+    virtual PjRtRawBufferRef raw_buffer() const = 0;
+
+    // Becomes ready when the buffer's data is in the memory. Start the read
+    // only after that. `raw_buffer()` is usable before that, for example to
+    // acquire the external DMA access while the buffer is still being defined.
+    virtual Future<> defined() const = 0;
+  };
+
+  // TODO(b/590322624): Replace CommonPjRtBuffer::GetRawBufferForUsage().
+  // Starts a usage of this buffer from outside PJRT. Returns an error if the
+  // usage cannot start (e.g. the buffer is deleted or donated, is not an array,
+  // or the backend does not support raw-buffer access).
+  virtual absl::StatusOr<std::unique_ptr<RawBufferUsage>>
+  AcquireRawBufferUsage();
 
   // Drops the buffer's reference to its associated device memory, leaving the
   // buffer in an invalid state. The memory will be freed lazily when all async
