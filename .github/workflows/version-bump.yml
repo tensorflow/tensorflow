@@ -1,0 +1,86 @@
+# Copyright 2026 The TensorFlow Authors. All Rights Reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# ==============================================================================
+
+name: Bump Version
+
+on:
+  workflow_dispatch:
+    inputs:
+      bump_type:
+        description: Version bump type (creates a release version)
+        required: true
+        default: patch
+        type: choice
+        options:
+          - patch
+          - minor
+          - major
+
+permissions:
+  contents: read
+
+concurrency:
+  group: version-bump-${{ github.ref }}
+
+jobs:
+  bump:
+    if: github.repository == 'tensorflow/tensorflow' && github.ref_type == 'branch'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
+        with:
+          persist-credentials: false
+
+      - name: Update TensorFlow version
+        id: bump
+        env:
+          BUMP_TYPE: ${{ inputs.bump_type }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import runpy
+          import subprocess
+          import sys
+
+          updater = "tensorflow/tools/ci_build/update_version.py"
+          current = runpy.run_path(updater)["get_current_semver_version"]()
+          components = [int(current.major), int(current.minor), int(current.patch)]
+          bump_type = os.environ["BUMP_TYPE"]
+          positions = {"major": 0, "minor": 1, "patch": 2}
+          if bump_type not in positions:
+              sys.exit(f"Invalid bump type: {bump_type}")
+          position = positions[bump_type]
+          components[position] += 1
+          components[position + 1:] = [0] * (2 - position)
+          version = ".".join(map(str, components))
+
+          subprocess.run([sys.executable, updater, "--version", version], check=True)
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              print(f"version={version}", file=output)
+          PY
+
+      - name: Create version bump pull request
+        uses: peter-evans/create-pull-request@98357b18bf14b5342f975ff684046ec3b2a07725 # v8.0.0
+        with:
+          token: ${{ secrets.JENKINS_TOKEN }}
+          base: ${{ github.ref_name }}
+          branch: version-bump/${{ github.run_id }}
+          delete-branch: true
+          committer: TensorFlow Release Automation <jenkins@tensorflow.org>
+          author: TensorFlow Release Automation <jenkins@tensorflow.org>
+          commit-message: Bump TensorFlow version to ${{ steps.bump.outputs.version }}
+          title: Bump TensorFlow version to ${{ steps.bump.outputs.version }}
+          body: Bumps the TensorFlow release version using the ${{ inputs.bump_type }} increment.
