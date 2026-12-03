@@ -36,6 +36,7 @@
 #include "absl/synchronization/mutex.h"
 #include "absl/time/clock.h"
 #include "absl/time/time.h"
+#include "xla/python/ifrt/dtype.h"
 #include "xla/python/ifrt/user_context.h"
 #include "xla/python/ifrt/user_context_registry.h"
 #include "xla/python/ifrt/user_context_status_util.h"
@@ -44,6 +45,7 @@
 #include "xla/python/ifrt_proxy/common/prof_util.h"
 #include "xla/python/ifrt_proxy/common/test_utils.h"
 #include "xla/python/ifrt_proxy/common/types.h"
+#include "xla/python/ifrt_proxy/common/versions.h"
 #include "xla/tsl/concurrency/future.h"
 #include "xla/tsl/platform/env.h"
 #include "xla/tsl/platform/status_to_from_proto.h"
@@ -539,6 +541,17 @@ uint64_t RpcHelper::NextHandle() {
   uint64_t result = next_handle_.fetch_add(1, std::memory_order_relaxed);
   CHECK_LT(result, kServerGeneratedHandlesMinValue);
   return result;
+}
+
+absl::Status RpcHelper::CheckBytesDTypeVersion(DType dtype) const {
+  if (dtype.kind() == DType::kBytes &&
+      protocol_version() < protocol_version::kBytesDType) {
+    return absl::UnimplementedError(
+        absl::StrCat("DType::kBytes requires protocol version ",
+                     protocol_version::kBytesDType, ", but the server has ",
+                     protocol_version()));
+  }
+  return absl::OkStatus();
 }
 
 }  // namespace proxy

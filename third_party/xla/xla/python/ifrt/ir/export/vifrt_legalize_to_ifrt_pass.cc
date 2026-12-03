@@ -278,6 +278,9 @@ class VifrtToIfrtTypeConverter : public VifrtTypeConverterBuiltin {
       } else if (llvm::isa<VifrtStringV1Type>(shape.getElementType())) {
         shape = mlir::RankedTensorType::getChecked(
             loc, shape.getShape(), IfrtStringType::get(array.getContext()));
+      } else if (llvm::isa<VifrtBytesV1Type>(shape.getElementType())) {
+        shape = mlir::RankedTensorType::getChecked(
+            loc, shape.getShape(), IfrtBytesType::get(array.getContext()));
       }
       if (shape == nullptr) {
         return {};

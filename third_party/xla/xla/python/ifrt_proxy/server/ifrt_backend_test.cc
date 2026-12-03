@@ -59,6 +59,7 @@
 #include "xla/python/ifrt/dtype.h"
 #include "xla/python/ifrt/executable.h"
 #include "xla/python/ifrt/host_callback.h"
+#include "xla/python/ifrt/layout.h"
 #include "xla/python/ifrt/memory.h"
 #include "xla/python/ifrt/mock.h"
 #include "xla/python/ifrt/program.h"
@@ -831,6 +832,194 @@ TEST_P(IfrtBackendHandlerTest, CopyToHostSuccessWithStringArray) {
       DeserializeStringHostBufferFromString(*serialized_string_buffer_got));
 
   EXPECT_THAT(deserialized_string_buffer_got, ElementsAreArray(input_strings));
+}
+
+TEST_P(IfrtBackendHandlerTest, CopyToHostSuccessWithBytesArray) {
+  const std::vector<absl::Cord> input_bytes = {
+      absl::Cord(absl::string_view("\x00\xff\xfe\x80", 4)),
+      absl::Cord(absl::string_view("raw\0bytes", 9)),
+  };
+  TF_ASSERT_OK_AND_ASSIGN(auto serialized_bytes_buffer,
+                          SerializeStringHostBuffer(input_bytes));
+
+  const uint64_t kHostBufferHandle = 1235;
+  ASSERT_THAT(
+      host_buffer_store_->Store(kHostBufferHandle, *serialized_bytes_buffer),
+      absl_testing::IsOk());
+
+  auto ifrt_request = NewIfrtRequest(NewOpId());
+  auto* make_array =
+      ifrt_request->mutable_make_array_from_host_buffer_request();
+  ASSERT_TRUE(TextFormat::ParseFromString(R"pb(
+                                            dtype { kind: KIND_BYTES }
+                                            shape { dims: [ 2 ] }
+                                          )pb",
+                                          make_array));
+  make_array->set_host_buffer_handle(kHostBufferHandle);
+  TF_ASSERT_OK_AND_ASSIGN(auto* device,
+                          mock_client_->LookupDevice(DeviceId(1)));
+  TF_ASSERT_OK(
+      SingleDeviceSharding::Create(device, MemoryKind())
+          ->ToProto(*make_array->mutable_sharding(), ifrt_serdes_version()));
+
+  const DType expected_dtype = DType(DType::kBytes);
+  const Shape expected_shape({2});
+  const std::optional<absl::Span<const int64_t>> expected_byte_strides =
+      std::nullopt;
+
+  tsl::RCReference<xla::ifrt::MockArray> mock_array =
+      tsl::MakeRef<xla::ifrt::MockArray>();
+  ON_CALL(*mock_array, shape()).WillByDefault(ReturnRef(expected_shape));
+  ON_CALL(*mock_array, dtype()).WillByDefault(Return(expected_dtype));
+  ON_CALL(*mock_array, CopyToHostBuffer(_, _, _))
+      .WillByDefault(
+          [input_bytes](void* data,
+                        std::optional<absl::Span<const int64_t>> byte_strides,
+                        xla::ifrt::ArrayCopySemantics semantics) {
+            auto dst = static_cast<absl::Cord*>(data);
+            for (int i = 0; i < input_bytes.size(); ++i) {
+              dst[i] = input_bytes[i];
+            }
+            return tsl::Future<>(absl::OkStatus());
+          });
+
+  std::vector<absl::Cord> received_cords;
+  EXPECT_CALL(*mock_client_,
+              MakeArrayFromHostBuffer(_, expected_dtype, expected_shape,
+                                      expected_byte_strides, _, _, _, _))
+      .WillOnce([&received_cords, mock_array = std::move(mock_array)](
+                    const void* data, DType /*dtype*/, Shape shape,
+                    std::optional<absl::Span<const int64_t>> /*byte_strides*/,
+                    ShardingRef /*sharding*/, LayoutRef /*layout*/,
+                    Client::HostBufferSemantics /*semantics*/,
+                    std::shared_ptr<const void> /*hold*/) mutable {
+        const auto* cords = static_cast<const absl::Cord*>(data);
+        received_cords.assign(cords, cords + shape.num_elements());
+        return std::move(mock_array);
+      });
+
+  TF_ASSERT_OK_AND_ASSIGN(auto response, CallBackend(std::move(ifrt_request)));
+  EXPECT_THAT(received_cords, ElementsAreArray(input_bytes));
+  ASSERT_NE(response->make_array_from_host_buffer_response().array_handle(), 0);
+  auto array_handle =
+      response->make_array_from_host_buffer_response().array_handle();
+
+  ifrt_request = NewIfrtRequest(NewOpId());
+  auto* copy_to_host = ifrt_request->mutable_copy_to_host_buffer_request();
+  copy_to_host->set_array_handle(array_handle);
+  const uint64_t host_buffer_handle = NewHostBufferHandle();
+  copy_to_host->set_host_buffer_handle(host_buffer_handle);
+
+  ASSERT_THAT(CallBackend(std::move(ifrt_request)), absl_testing::IsOk());
+  TF_ASSERT_OK_AND_ASSIGN(auto serialized_bytes_buffer_got,
+                          host_buffer_store_->Lookup(host_buffer_handle));
+  TF_ASSERT_OK_AND_ASSIGN(
+      auto deserialized_bytes_buffer_got,
+      DeserializeStringHostBufferFromString(*serialized_bytes_buffer_got));
+  EXPECT_THAT(deserialized_bytes_buffer_got, ElementsAreArray(input_bytes));
+}
+
+TEST_P(IfrtBackendHandlerTest,
+       MakeArrayFromHostBufferForwardsLayoutForBytesAndString) {
+  const std::vector<absl::Cord> input_bytes = {
+      absl::Cord(absl::string_view("\x00\xff", 2)),
+  };
+  TF_ASSERT_OK_AND_ASSIGN(auto serialized_bytes_buffer,
+                          SerializeStringHostBuffer(input_bytes));
+
+  const uint64_t kHostBufferHandle = 1236;
+  ASSERT_THAT(
+      host_buffer_store_->Store(kHostBufferHandle, *serialized_bytes_buffer),
+      absl_testing::IsOk());
+
+  auto ifrt_request = NewIfrtRequest(NewOpId());
+  auto* make_array =
+      ifrt_request->mutable_make_array_from_host_buffer_request();
+  make_array->mutable_dtype()->set_kind(DTypeProto::KIND_BYTES);
+  make_array->mutable_shape()->add_dims(1);
+  make_array->set_host_buffer_handle(kHostBufferHandle);
+  TF_ASSERT_OK_AND_ASSIGN(auto* device,
+                          mock_client_->LookupDevice(DeviceId(1)));
+  TF_ASSERT_OK(
+      SingleDeviceSharding::Create(device, MemoryKind())
+          ->ToProto(*make_array->mutable_sharding(), ifrt_serdes_version()));
+  TF_ASSERT_OK_AND_ASSIGN(LayoutRef custom_layout, CompactLayout::Create({0}));
+  TF_ASSERT_OK(custom_layout->ToProto(*make_array->mutable_layout(),
+                                      ifrt_serdes_version()));
+
+  LayoutRef forwarded_layout;
+  EXPECT_CALL(*mock_client_, MakeArrayFromHostBuffer(_, DType(DType::kBytes),
+                                                     Shape({1}), _, _, _, _, _))
+      .WillOnce([&forwarded_layout](
+                    const void* /*data*/, DType /*dtype*/, Shape /*shape*/,
+                    std::optional<absl::Span<const int64_t>> /*byte_strides*/,
+                    ShardingRef /*sharding*/, LayoutRef layout,
+                    Client::HostBufferSemantics /*semantics*/,
+                    std::shared_ptr<const void> /*hold*/) {
+        forwarded_layout = std::move(layout);
+        return absl::InvalidArgumentError("custom layout rejected");
+      });
+
+  EXPECT_THAT(CallBackend(std::move(ifrt_request)),
+              absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
+  ASSERT_NE(forwarded_layout, nullptr);
+  EXPECT_EQ(absl::StrCat(*forwarded_layout), absl::StrCat(*custom_layout));
+}
+
+TEST_P(IfrtBackendHandlerTest, MakeArraysFromHostBufferShardsWithBytesArray) {
+  const std::vector<absl::Cord> input_bytes = {
+      absl::Cord(absl::string_view("\x00\xfe", 2)),
+      absl::Cord(absl::string_view("a\0b", 3)),
+  };
+  TF_ASSERT_OK_AND_ASSIGN(auto serialized_bytes_buffer,
+                          SerializeStringHostBuffer(input_bytes));
+  const uint64_t kHostBufferHandle = 1237;
+  ASSERT_THAT(
+      host_buffer_store_->Store(kHostBufferHandle, *serialized_bytes_buffer),
+      absl_testing::IsOk());
+
+  auto ifrt_request = NewIfrtRequest(NewOpId());
+  auto* req =
+      ifrt_request->mutable_make_arrays_from_host_buffer_shards_request();
+  req->add_array_handles(99);
+  auto* spec_proto = req->add_specs();
+  spec_proto->add_addressable_shard_indices()->add_indices(0);
+  auto* hb_proto = spec_proto->add_host_buffers();
+  hb_proto->mutable_dtype()->set_kind(DTypeProto::KIND_BYTES);
+  hb_proto->mutable_shape()->add_dims(2);
+  hb_proto->set_host_buffer_handle(kHostBufferHandle);
+
+  TF_ASSERT_OK_AND_ASSIGN(auto* device,
+                          mock_client_->LookupDevice(DeviceId(1)));
+  ArraySpec array_spec{DType(DType::kBytes), Shape({2}),
+                       SingleDeviceSharding::Create(device, MemoryKind())};
+  TF_ASSERT_OK(array_spec.ToProto(*spec_proto->mutable_array_spec(),
+                                  ifrt_serdes_version()));
+
+  tsl::RCReference<xla::ifrt::MockArray> mock_array =
+      tsl::MakeRef<xla::ifrt::MockArray>();
+  std::vector<absl::Cord> received_cords;
+  DType received_spec_dtype(DType::kInvalid);
+  EXPECT_CALL(*mock_client_, MakeArraysFromHostBufferShards(_, _))
+      .WillOnce(
+          [&received_cords, &received_spec_dtype,
+           mock_array = std::move(mock_array)](
+              absl::Span<Client::MakeArraysFromHostBufferShardsSpec> specs,
+              Client::HostBufferSemantics /*semantics*/) mutable {
+            CHECK_EQ(specs.size(), 1);
+            received_spec_dtype = specs[0].array_spec.dtype;
+            const auto& hb = specs[0].buffers[0].second;
+            const auto* cords = static_cast<const absl::Cord*>(hb.data);
+            received_cords.assign(cords, cords + hb.shape.num_elements());
+            return std::vector<ArrayRef>{std::move(mock_array)};
+          });
+
+  TF_ASSERT_OK_AND_ASSIGN(auto response, CallBackend(std::move(ifrt_request)));
+  EXPECT_THAT(
+      response->make_arrays_from_host_buffer_shards_response().array_handles(),
+      ElementsAre(99));
+  EXPECT_EQ(received_spec_dtype, DType(DType::kBytes));
+  EXPECT_THAT(received_cords, ElementsAreArray(input_bytes));
 }
 
 TEST_P(IfrtBackendHandlerTest, CopyToHostFailsWithNonExistentArrays) {

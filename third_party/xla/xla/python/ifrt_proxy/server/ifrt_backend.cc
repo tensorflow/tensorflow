@@ -103,7 +103,7 @@ using IfrtArrayRef = xla::ifrt::ArrayRef;
 absl::StatusOr<IfrtArrayRef> MakeStringArrayFromHostBuffer(
     Client* client, HostBufferStore::MemRegion host_buffer, DType dtype,
     Shape shape, std::optional<absl::Span<const int64_t>> byte_strides,
-    ShardingRef sharding) {
+    ShardingRef sharding, LayoutRef layout) {
   ABSL_ASSIGN_OR_RETURN(std::vector<absl::Cord> string_host_buffer,
                    DeserializeStringHostBufferFromString(*host_buffer));
   const int64_t num_elements = shape.num_elements();
@@ -116,7 +116,7 @@ absl::StatusOr<IfrtArrayRef> MakeStringArrayFromHostBuffer(
 
   return client->MakeArrayFromHostBuffer(
       data, dtype, std::move(shape), byte_strides, std::move(sharding),
-      /*layout=*/nullptr,
+      std::move(layout),
       xla::ifrt::Client::HostBufferSemantics::kImmutableUntilTransferCompletes,
       /*host_buffer_hold=*/
       MakeSharedCleanup(
@@ -161,7 +161,7 @@ ParseMakeArraysFromHostBufferShardsSpecHostBufferProto(
                                 /*timeout=*/absl::InfiniteDuration()));
   const void* data;
   std::shared_ptr<const void> host_buffer_hold;
-  if (dtype.kind() == DType::kString) {
+  if (dtype.kind() == DType::kString || dtype.kind() == DType::kBytes) {
     ABSL_ASSIGN_OR_RETURN(std::vector<absl::Cord> string_host_buffer,
                      DeserializeStringHostBufferFromString(*host_buffer));
     const int64_t num_elements = shape.num_elements();
@@ -920,11 +920,11 @@ IfrtBackend::HandleMakeArrayFromHostBufferRequest(
   std::move(cleanup).Invoke();
 
   IfrtArrayRef array;
-  if (dtype.kind() == DType::kString) {
-    ABSL_ASSIGN_OR_RETURN(array,
-                     MakeStringArrayFromHostBuffer(
-                         client_.get(), std::move(host_buffer), dtype, shape,
-                         std::move(byte_strides), std::move(sharding)));
+  if (dtype.kind() == DType::kString || dtype.kind() == DType::kBytes) {
+    ABSL_ASSIGN_OR_RETURN(array, MakeStringArrayFromHostBuffer(
+                                client_.get(), std::move(host_buffer), dtype,
+                                shape, std::move(byte_strides),
+                                std::move(sharding), std::move(layout)));
   } else {
     ABSL_ASSIGN_OR_RETURN(const auto mem_region,
                      ArrayMemRegion::FromMinimalMemRegion(*host_buffer, dtype,
@@ -1240,7 +1240,8 @@ IfrtBackend::HandleCopyToHostBufferRequest(
     return tsl::Future<Response>(array.status());
   }
 
-  if ((*array)->dtype().kind() == DType::kString) {
+  if ((*array)->dtype().kind() == DType::kString ||
+      (*array)->dtype().kind() == DType::kBytes) {
     return HandleCopyToStringHostBufferRequest(std::move(request));
   }
 

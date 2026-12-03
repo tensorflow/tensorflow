@@ -41,7 +41,8 @@ class Version {
     // v0.3.0 - 2026-05-07
     // v0.4.0 - 2026-05-21
     // v0.5.0 - 2026-07-24
-    return Version(0, 5, 0);
+    // v0.6.0 - 2026-12-01
+    return Version(0, 6, 0);
   }
 
   /// Returns a Version representing the minimum supported IFRT IR version.

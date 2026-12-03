@@ -274,4 +274,11 @@ def Ifrt_StringType : TypeDef<Ifrt_Dialect, "IfrtString"> {
   }];
 }
 
+def Ifrt_BytesType : TypeDef<Ifrt_Dialect, "IfrtBytes"> {
+  let mnemonic = "bytes";
+  let summary = [{
+    Represents an arbitrary-bytes element type.
+  }];
+}
+
 #endif  // XLA_PYTHON_IFRT_IR_IFRT_DIALECT_TD_

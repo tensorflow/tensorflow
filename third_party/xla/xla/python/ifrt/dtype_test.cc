@@ -91,7 +91,7 @@ TEST(DTypeTest, ByteSize) {
            {DType::kU64, 8},        {DType::kF64, 8},
            {DType::kC64, 8},        {DType::kC128, 16},
            {DType::kToken, -1},     {DType::kInvalid, -1},
-           {DType::kString, -1},
+           {DType::kString, -1},    {DType::kBytes, -1},
        })) {
     EXPECT_EQ(DType(kind).byte_size(),
               byte_size == -1 ? std::nullopt : std::make_optional(byte_size));
@@ -117,11 +117,16 @@ TEST(DTypeTest, BitSize) {
            {DType::kU64, 64},       {DType::kF64, 64},
            {DType::kC64, 64},       {DType::kC128, 128},
            {DType::kToken, -1},     {DType::kInvalid, -1},
-           {DType::kString, -1},
+           {DType::kString, -1},    {DType::kBytes, -1},
        })) {
     EXPECT_EQ(DType(kind).bit_size(),
               bit_size == -1 ? std::nullopt : std::make_optional(bit_size));
   }
+}
+
+TEST(DTypeTest, DebugString) {
+  EXPECT_EQ(absl::StrCat(DType(DType::kString)), "STRING");
+  EXPECT_EQ(absl::StrCat(DType(DType::kBytes)), "BYTES");
 }
 
 }  // namespace

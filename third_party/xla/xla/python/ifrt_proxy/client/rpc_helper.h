@@ -24,7 +24,9 @@
 
 #include "absl/base/thread_annotations.h"
 #include "absl/log/check.h"
+#include "absl/status/status.h"
 #include "absl/synchronization/mutex.h"
+#include "xla/python/ifrt/dtype.h"
 #include "xla/python/ifrt/serdes_any_version_accessor.h"
 #include "xla/python/ifrt/serdes_version.h"
 #include "xla/python/ifrt_proxy/client/client_session.h"
@@ -57,6 +59,10 @@ class RpcHelper {
 
   // IFRT Proxy version negotiated between the client and the server.
   int32_t protocol_version() const { return version_.protocol_version(); }
+
+  // Returns UnimplementedError if `dtype` is DType::kBytes and the negotiated
+  // protocol version predates protocol_version::kBytesDType.
+  absl::Status CheckBytesDTypeVersion(DType dtype) const;
 
   // IFRT SerDes version number negotiated between the client and the server.
   SerDesVersion ifrt_serdes_version() const {

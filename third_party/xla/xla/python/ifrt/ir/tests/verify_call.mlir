@@ -889,6 +889,8 @@ func.func private @callee(%arg0: tensor<2x2xi32>) -> tensor<2x2xi32> {
                         layout = "auto">
 !string_arr = !ifrt.array<tensor<2x!ifrt.string>,
                           #ifrt.sharding_param<1 to [0] on 2>, [0,1]>
+!bytes_arr = !ifrt.array<tensor<2x!ifrt.bytes>,
+                         #ifrt.sharding_param<1 to [0] on 2>, [0,1]>
 !arr_user = !ifrt.array<tensor<4x4xf32>,
                         #ifrt.sharding_param<1x1 to [0] on 2>, [0,1],
                         layout = "{1,0}">
@@ -933,6 +935,22 @@ func.func @io_aliases_rejects_string_with_user_layout(%arg0: !string_arr)
   return
 }
 
+func.func @io_aliases_rejects_bytes_to_bytes(%arg0: !bytes_arr)
+    attributes {ifrt.function} {
+  // expected-error@+1 {{'ifrt.Call' op can't alias input #0 to output #0: unsupported element type '!ifrt.bytes'}}
+  %0, %ctrl_0 = ifrt.Call @callee_bytes(%arg0) on devices [0,1]
+    <io_aliases=[array<i32: 0, 0>]> : (!bytes_arr) -> !bytes_arr
+  return
+}
+
+func.func @io_aliases_rejects_bytes_with_user_layout(%arg0: !bytes_arr)
+    attributes {ifrt.function} {
+  // expected-error@+1 {{'ifrt.Call' op can't alias input #0 to output #0: unsupported element type '!ifrt.bytes'}}
+  %0, %ctrl_0 = ifrt.Call @callee_bytes_f32(%arg0) on devices [0,1]
+    <io_aliases=[array<i32: 0, 0>]> : (!bytes_arr) -> !arr_user
+  return
+}
+
 func.func private @callee_tok(%arg0: !stablehlo.token) -> !stablehlo.token {
   return %arg0 : !stablehlo.token
 }
@@ -948,6 +966,13 @@ func.func private @callee_str(%arg0: tensor<2x!ifrt.string>) -> tensor<2x!ifrt.s
   return %arg0 : tensor<2x!ifrt.string>
 }
 func.func private @callee_str_f32(%arg0: tensor<2x!ifrt.string>) -> tensor<4x4xf32> {
+  %0 = builtin.unrealized_conversion_cast to tensor<4x4xf32>
+  return %0 : tensor<4x4xf32>
+}
+func.func private @callee_bytes(%arg0: tensor<2x!ifrt.bytes>) -> tensor<2x!ifrt.bytes> {
+  return %arg0 : tensor<2x!ifrt.bytes>
+}
+func.func private @callee_bytes_f32(%arg0: tensor<2x!ifrt.bytes>) -> tensor<4x4xf32> {
   %0 = builtin.unrealized_conversion_cast to tensor<4x4xf32>
   return %0 : tensor<4x4xf32>
 }

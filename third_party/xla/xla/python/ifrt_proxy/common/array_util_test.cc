@@ -43,10 +43,13 @@ constexpr DType::Kind kF64 = DType::Kind::kF64;
 constexpr DType::Kind kS32 = DType::Kind::kS32;
 constexpr DType::Kind kU8 = DType::Kind::kU8;
 constexpr DType::Kind kString = DType::Kind::kString;
+constexpr DType::Kind kBytes = DType::Kind::kBytes;
 using Strides = std::vector<int64_t>;
 
 TEST(DefaultByteStrides, ErrorsIfBadDtype) {
   EXPECT_THAT(DefaultByteStrides(DType(kString), Shape({1})),
+              Not(absl_testing::IsOk()));
+  EXPECT_THAT(DefaultByteStrides(DType(kBytes), Shape({1})),
               Not(absl_testing::IsOk()));
 }
 
@@ -135,6 +138,8 @@ INSTANTIATE_TEST_SUITE_P(
         // Will not be supported
         TC{"OneString", kString, {}, std::nullopt},
         TC{"ManyStrings", kString, {5}, std::nullopt},
+        TC{"OneBytes", kBytes, {}, std::nullopt},
+        TC{"ManyBytes", kBytes, {5}, std::nullopt},
         // Currently unimplemented
         TC{"NegativeByteStrides", kS32, {4, 3, 5}, Strides({-60, -20, -4})},
         TC{"ZeroByteStride", kS32, {5, 5}, Strides({0, 0})},

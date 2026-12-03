@@ -69,6 +69,7 @@ absl::StatusOr<xla::PrimitiveType> ToPrimitiveType(DType dtype) {
     CASE(DType::kOpaque, xla::PrimitiveType::OPAQUE_TYPE);
 #undef CASE
     case DType::kString:
+    case DType::kBytes:
       return absl::InvalidArgumentError(
           absl::StrCat("Not supported as XLA PrimitiveType: ",
                        static_cast<int>(dtype.kind())));

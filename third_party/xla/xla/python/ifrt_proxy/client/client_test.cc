@@ -624,6 +624,30 @@ TEST_P(ClientTest, HashValues) {
   EXPECT_THAT(hashes, ElementsAre(kHash0, kHash1));
 }
 
+TEST_P(ClientTest, BytesDTypeVersionGateOnClientRpcs) {
+  if (GetParam() >= protocol_version::kBytesDType) {
+    return;
+  }
+  EXPECT_CALL(*session_,
+              Enqueue(IfrtRequestOfType(IfrtRequest::kDestructArrayRequest)))
+      .WillRepeatedly(MockClientSessionReturnResponse(IfrtResponse()));
+  EXPECT_THAT(client_->GetDefaultPjRtLayout(DType(DType::kBytes), {1}, device_,
+                                            MemoryKind()),
+              absl_testing::StatusIs(absl::StatusCode::kUnimplemented));
+
+  ShardingRef sharding = SingleDeviceSharding::Create(device_, MemoryKind());
+  auto src_array = tsl::MakeRef<Array>(client_.get(), rpc_helper_,
+                                       DType(DType::kF32), Shape({1}), sharding,
+                                       ArrayHandle{1234}, /*layout=*/nullptr);
+  std::vector<ArrayRef> arrays = {src_array};
+  std::vector<ArraySpec> specs = {
+      ArraySpec{DType(DType::kBytes), Shape({1}), sharding}};
+  EXPECT_THAT(
+      client_->ReshardArrays(absl::MakeSpan(arrays), absl::MakeSpan(specs),
+                             ArrayCopySemantics::kAlwaysCopy),
+      absl_testing::StatusIs(absl::StatusCode::kUnimplemented));
+}
+
 INSTANTIATE_TEST_SUITE_P(
     ClientTestWithAllVersions, ClientTest,
     testing::Range(protocol_version::kClientMin,

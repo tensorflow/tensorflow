@@ -407,6 +407,8 @@ ifrt.LoadedExecutable @callee on devices [0,1] : (!array) -> !array
                      [0,1]>
 !string_arr = !ifrt.array<tensor<2x!ifrt.string>,
                           #ifrt.sharding_param<1 to [0] on 2>, [0,1]>
+!bytes_arr = !ifrt.array<tensor<2x!ifrt.bytes>,
+                         #ifrt.sharding_param<1 to [0] on 2>, [0,1]>
 
 func.func @io_aliases_rejects_different_devices(%arg0: !arr_d0)
     attributes {ifrt.function} {
@@ -440,10 +442,19 @@ func.func @io_aliases_rejects_string_to_string(%arg0: !string_arr)
   return
 }
 
+func.func @io_aliases_rejects_bytes_to_bytes(%arg0: !bytes_arr)
+    attributes {ifrt.function} {
+  // expected-error@+1 {{'ifrt.CallLoadedExecutable' op can't alias input #0 to output #0: unsupported element type '!ifrt.bytes'}}
+  %0, %ctrl_0 = ifrt.CallLoadedExecutable @callee_bytes(%arg0)
+    <io_aliases=[array<i32: 0, 0>]> : (!bytes_arr) -> !bytes_arr
+  return
+}
+
 ifrt.LoadedExecutable @callee_dev on devices [0,1] : (!arr_d0) -> !arr_d1
 ifrt.LoadedExecutable @callee_mem on devices [0,1] : (!arr_default) -> !arr_pinned
 ifrt.LoadedExecutable @callee_tok on devices [0,1] : (!token) -> !token
 ifrt.LoadedExecutable @callee_str on devices [0,1] : (!string_arr) -> !string_arr
+ifrt.LoadedExecutable @callee_bytes on devices [0,1] : (!bytes_arr) -> !bytes_arr
 
 // -----
 

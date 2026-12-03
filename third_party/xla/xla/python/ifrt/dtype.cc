@@ -75,6 +75,7 @@ std::optional<int> DType::byte_size() const {
     case kOpaque:
     case kInvalid:
     case kString:
+    case kBytes:
       return std::nullopt;
   }
 }
@@ -127,6 +128,7 @@ std::optional<int> DType::bit_size() const {
     case kOpaque:
     case kInvalid:
     case kString:
+    case kBytes:
       return std::nullopt;
   }
 }
@@ -184,6 +186,8 @@ absl::StatusOr<DType> DType::FromProto(const DTypeProto& dtype_proto) {
 #undef CASE
     case DTypeProto::KIND_STRING:
       return DType(DType::Kind::kString);
+    case DTypeProto::KIND_BYTES:
+      return DType(DType::Kind::kBytes);
     default:
       return DType(DType::Kind::kInvalid);
   }
@@ -247,6 +251,9 @@ void DType::ToProto(DTypeProto& dtype_proto, SerDesVersion version) const {
 #undef CASE
     case DType::Kind::kString:
       dtype_proto.set_kind(DTypeProto::KIND_STRING);
+      break;
+    case DType::Kind::kBytes:
+      dtype_proto.set_kind(DTypeProto::KIND_BYTES);
       break;
     default:
       dtype_proto.set_kind(DTypeProto::KIND_UNSPECIFIED);
@@ -328,6 +335,8 @@ std::string DType::DebugString() const {
       return "F8E8M0FNU";
     case kString:
       return "STRING";
+    case kBytes:
+      return "BYTES";
     default:
       return absl::StrCat("UNKNOWN(", static_cast<int>(kind_), ")");
   }

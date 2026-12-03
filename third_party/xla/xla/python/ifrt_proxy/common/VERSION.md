@@ -175,3 +175,9 @@
 *   Changes:
     *   Added support for `Compiler::DeserializeLoadedExecutable`.
 
+## Version kBytesDType
+
+*   Added date: 2026-12-01
+*   Changes:
+    *   Added support for `DType::kBytes` arrays.
+

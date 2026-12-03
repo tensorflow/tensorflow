@@ -85,9 +85,9 @@ mlir::LogicalResult VerifyIoAlias(mlir::Operation* op, IoAlias io_alias,
       GetArrayType(outputs[io_alias.output_index]);
   for (const IfrtArrayType array : {aliased_input, aliased_output}) {
     // `IfrtArrayType::verify` guarantees every element type is `!ifrt.token`,
-    // `!ifrt.string`, or an XLA array type.
+    // `!ifrt.string`, `!ifrt.bytes`, or an XLA array type.
     const mlir::Type element_type = array.getShape().getElementType();
-    if (llvm::isa<IfrtTokenType, IfrtStringType>(element_type)) {
+    if (llvm::isa<IfrtTokenType, IfrtStringType, IfrtBytesType>(element_type)) {
       return emit_alias_error() << ": unsupported element type " << element_type
                                 << " in " << array;
     }
