@@ -42,10 +42,6 @@ struct TritonXlaOpAsmDialectInterface : public mlir::OpAsmDialectInterface {
 };
 
 void XlaTritonDialect::initialize() {
-  addAttributes<
-#define GET_ATTRDEF_LIST
-#include "xla/backends/gpu/codegen/triton/ir/triton_xla_attrs.cc.inc"
-      >();
   addInterfaces<TritonXlaOpAsmDialectInterface>();
 }
 

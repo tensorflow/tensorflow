@@ -55,13 +55,6 @@ struct XTileInlinerInterface final : public mlir::DialectInlinerInterface {
 
 }  // namespace
 
-void XTileDialect::initialize() {
-  addAttributes<
-#define GET_ATTRDEF_LIST
-#include "xla/codegen/xtile/ir/xtile_attrs.cc.inc"
-      >();
-
-  addInterfaces<XTileInlinerInterface>();
-}
+void XTileDialect::initialize() { addInterfaces<XTileInlinerInterface>(); }
 
 }  // namespace xla::xtile
