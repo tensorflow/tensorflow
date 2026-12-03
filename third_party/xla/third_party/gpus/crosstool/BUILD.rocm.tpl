@@ -84,7 +84,7 @@ cc_toolchain_config(
     cxx_flags = ["-std=c++17"],
     dbg_compile_flags = ["-g"],
     host_compiler_path = "clang/bin/crosstool_wrapper_driver_is_not_gcc",
-    host_compiler_prefix = "/usr/bin",
+    host_compiler_prefix = "%{host_compiler_prefix}",
     host_system_name = "local",
     link_flags = [
         "-fuse-ld=lld",
