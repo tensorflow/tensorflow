@@ -215,6 +215,7 @@ message MegaScaleRuntimeError {
     HANG_DETECTED = 1;
     UNRECOVERABLE_ERROR = 2;
     CANCELLED = 3;
+    RETRYABLE_ERROR = 4;
   }
 
   // How the hang error is detected.
