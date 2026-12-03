@@ -17,8 +17,9 @@
 #   Base testing infrastructure for XLA.
 
 load("//xla/tsl:tsl.bzl", "internal_visibility")
-load("//xla/tsl:tsl.default.bzl", "filegroup")
+load("//xla/tsl:tsl.default.bzl", "filegroup", "get_compatible_with_portable")
 load("//xla/tsl/platform:rules_cc.bzl", "cc_library")
+load("//xla/tsl/util:cc_embed_data.bzl", "cc_embed_data")
 
 package(
     # copybara:uncomment default_applicable_licenses = ["//tensorflow:license"],
@@ -99,19 +100,39 @@ cc_library(
     ],
 )
 
+exports_files(["filecheck_viewer.html"])
+
+cc_embed_data(
+    name = "filecheck_viewer_html",
+    srcs = ["filecheck_viewer.html"],
+    outs = [
+        "filecheck_viewer_html.cc",
+        "filecheck_viewer_html.h",
+    ],
+    compatible_with = get_compatible_with_portable(),
+    embedopts = ["--namespace=xla"],
+)
+
 cc_library(
     name = "filecheck",
     testonly = True,
-    srcs = ["filecheck.cc"],
+    srcs = [
+        "filecheck.cc",
+        "filecheck_html_report.cc",
+        "filecheck_html_report.h",
+    ],
     hdrs = ["filecheck.h"],
     data = [
         "@llvm-project//llvm:FileCheck",
     ],
     deps = [
+        ":filecheck_viewer_html",
         "//xla/tsl/platform:env",
         "//xla/tsl/platform:errors",
         "//xla/tsl/platform:resource_loader",
         "//xla/tsl/platform:subprocess",
+        "//xla/tsl/platform:test",
+        "//xla/tsl/util:file_toc",
         "@com_google_absl//absl/log",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_macros",
@@ -119,6 +140,7 @@ cc_library(
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:string_view",
         "@com_google_absl//absl/types:span",
+        "@jsoncpp_git//:jsoncpp",
         "@tsl//tsl/platform",
         "@tsl//tsl/platform:path",
     ],
