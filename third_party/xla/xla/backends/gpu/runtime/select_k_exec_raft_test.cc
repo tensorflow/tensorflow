@@ -36,6 +36,8 @@ limitations under the License.
 #include "absl/status/statusor.h"
 #include "absl/strings/ascii.h"
 #include "absl/strings/str_cat.h"
+#include "absl/synchronization/blocking_counter.h"
+#include "absl/synchronization/notification.h"
 #include "absl/types/span.h"
 #include "xla/backends/gpu/runtime/buffer_allocations.h"
 #include "xla/backends/gpu/runtime/command.h"
@@ -61,6 +63,8 @@ limitations under the License.
 #include "xla/stream_executor/stream.h"
 #include "xla/stream_executor/stream_executor.h"
 #include "xla/stream_executor/stream_executor_address_allocator.h"
+#include "xla/tsl/platform/env.h"
+#include "xla/tsl/platform/threadpool.h"
 #include "xla/types.h"
 #include "xla/xla.pb.h"
 #include "xla/xla_data.pb.h"
@@ -189,7 +193,7 @@ struct SelectKTestCase {
 
 template <typename T>
 absl::StatusOr<SelectKTestCase<T>> CreateSelectKTestCase(
-    const SelectKShape& shape) {
+    const SelectKShape& shape, uint32_t seed = 42) {
   SelectKTestCase<T> test_case;
   test_case.shape = shape;
   test_case.stream_executor = GpuExecutor();
@@ -216,7 +220,7 @@ absl::StatusOr<SelectKTestCase<T>> CreateSelectKTestCase(
   append_unique_numbers<T>(shape.n, test_case.golden_topk);
 
   // Populate input matrix (batch x n) with shuffled unique values.
-  std::mt19937 gen(42);
+  std::mt19937 gen(seed);
   test_case.h_data_in.resize(static_cast<size_t>(shape.batch) * shape.n);
   for (uint32_t j = 0; j < shape.batch; ++j) {
     absl::c_shuffle(test_case.golden_topk, gen);
@@ -428,6 +432,77 @@ TEST(RaftSelectKExecTest, CommandBufferUint64) {
 
 TEST(RaftSelectKExecTest, CommandBufferUint32) {
   RunCommandBufferTest<uint32_t>();
+}
+
+TEST(RaftSelectKExecTest, ConcurrentExecOnSameStream) {
+  // Regression test for b/592730457: concurrent host threads dispatching
+  // select_k_exec onto the same se::Stream must not race on per-stream RAFT
+  // workspace state (RaftStreamResource::fixed_buffer_mr).
+  constexpr int kNumThreads = 4;
+  constexpr int kIterations = 100;
+
+  se::StreamExecutor* executor = GpuExecutor();
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<se::Stream> shared_stream,
+                       executor->CreateStream());
+
+  // Cover both WarpSort (kWarpDistributedShm) and multi-phase Radix
+  // (kRadix8bits), each allocating temporary scratch via
+  // FixedBufferDeviceMemoryResource.
+  const std::vector<SelectKShape> shapes = {
+      SelectKShape{/*batch=*/1024, /*n=*/2048, /*k=*/32},
+      SelectKShape{/*batch=*/64, /*n=*/16384, /*k=*/512},
+  };
+
+  for (const SelectKShape& shape : shapes) {
+    SCOPED_TRACE(absl::StrCat("shape=", shape));
+    std::vector<SelectKTestCase<float>> test_cases;
+    test_cases.reserve(kNumThreads);
+    for (int t = 0; t < kNumThreads; ++t) {
+      ASSERT_OK_AND_ASSIGN(
+          SelectKTestCase<float> tc,
+          CreateSelectKTestCase<float>(shape, /*seed=*/42 + t));
+      test_cases.push_back(std::move(tc));
+    }
+
+    std::vector<absl::Status> thread_statuses(kNumThreads, absl::OkStatus());
+    absl::BlockingCounter ready(kNumThreads);
+    absl::Notification go;
+    {
+      tsl::thread::ThreadPool pool(tsl::Env::Default(), "select_k_concurrent",
+                                   kNumThreads);
+      ASSERT_EQ(pool.NumThreads(), kNumThreads);
+
+      for (int t = 0; t < kNumThreads; ++t) {
+        pool.Schedule([&ready, &go, &test_case = test_cases[t],
+                       stream = shared_stream.get(),
+                       &status_out = thread_statuses[t], shape]() {
+          ready.DecrementCount();
+          go.WaitForNotification();
+          for (int iter = 0; iter < kIterations; ++iter) {
+            absl::Status status = select_k_exec<float>(
+                test_case.device_ordinal, test_case.allocator.get(), stream,
+                test_case.d_data_in(), test_case.d_data_out(),
+                test_case.d_indices_out(), shape.batch, shape.n, shape.k,
+                test_case.d_scratch.cref());
+            if (!status.ok()) {
+              status_out = status;
+              break;
+            }
+          }
+        });
+      }
+
+      ready.Wait();
+      go.Notify();
+    }
+    ASSERT_OK(shared_stream->BlockHostUntilDone());
+
+    for (int t = 0; t < kNumThreads; ++t) {
+      ASSERT_OK(thread_statuses[t]) << "thread=" << t;
+      ASSERT_NO_FATAL_FAILURE(VerifySelectKResults(test_cases[t]))
+          << "thread=" << t;
+    }
+  }
 }
 
 using ::absl_testing::IsOk;

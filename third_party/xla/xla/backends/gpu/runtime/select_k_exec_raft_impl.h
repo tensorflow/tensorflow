@@ -25,11 +25,13 @@ limitations under the License.
 #include <string>
 #include <type_traits>
 
+#include "absl/base/thread_annotations.h"
 #include "absl/cleanup/cleanup.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
+#include "absl/synchronization/mutex.h"
 #include "third_party/gpus/cuda/include/cuda_bf16.h"
 #include "raft/core/device_mdspan.hpp"
 #include "raft/core/mdspan_types.hpp"
@@ -170,31 +172,24 @@ class FixedBufferDeviceMemoryResource : public rmm::mr::device_memory_resource {
   absl::Status last_error_;
 };
 
-// RAII wrapper for RAFT resources bound to a CUDA stream
+// RAII wrapper for RAFT resources bound to a CUDA stream.
 struct RaftStreamResource : public se::Stream::Resource {
-  raft::resources res;
-  std::shared_ptr<FixedBufferDeviceMemoryResource> fixed_buffer_mr;
+  explicit RaftStreamResource(cudaStream_t cuda_stream)
+      : fixed_buffer_mr(std::make_shared<FixedBufferDeviceMemoryResource>()) {
+    raft::resource::set_workspace_resource(res, fixed_buffer_mr);
+    raft::resource::set_cuda_stream(res, rmm::cuda_stream_view{cuda_stream});
+    VLOG(3) << "RaftStreamResource: created for stream " << cuda_stream;
+  }
+
   ~RaftStreamResource() override = default;
 
-  // Factory to create a RaftStreamResource tied to a CUDA stream.
-  // Sets up `raft::resources` with FixedBufferDeviceMemoryResource
-  // and binds it to the provided stream.
-  //
-  // Args:
-  //   cuda_stream: CUDA stream to bind.
-  // Returns:
-  //   Unique pointer to an initialized RaftStreamResource.
-  static std::unique_ptr<RaftStreamResource> Create(cudaStream_t cuda_stream) {
-    auto handle = std::make_unique<RaftStreamResource>();
-    handle->fixed_buffer_mr =
-        std::make_shared<FixedBufferDeviceMemoryResource>();
-    raft::resource::set_workspace_resource(handle->res,
-                                           handle->fixed_buffer_mr);
-    raft::resource::set_cuda_stream(handle->res,
-                                    rmm::cuda_stream_view{cuda_stream});
-    VLOG(3) << "RaftStreamResource: created for stream " << cuda_stream;
-    return handle;
-  }
+  // Serializes concurrent host threads invoking select_k_exec on the same
+  // se::Stream so per-stream workspace state (fixed_buffer_mr) and multi-phase
+  // kernel launches do not race or interleave.
+  absl::Mutex mu;
+  raft::resources res ABSL_GUARDED_BY(mu);
+  std::shared_ptr<FixedBufferDeviceMemoryResource> fixed_buffer_mr
+      ABSL_GUARDED_BY(mu);
 };
 
 template <typename T>
@@ -292,10 +287,8 @@ absl::Status select_k_exec(int device_ordinal,
   TF_RET_CHECK(cuda_stream != nullptr)
       << "Failed to cast se::Stream to cudaStream_t.";
   raft_internal::RaftStreamResource* resContainer =
-      stream->GetOrCreateResource<raft_internal::RaftStreamResource>(
-          [cuda_stream] {
-            return raft_internal::RaftStreamResource::Create(cuda_stream);
-          });
+      stream->GetOrConstructResource<raft_internal::RaftStreamResource>(
+          cuda_stream);
   TF_RET_CHECK(resContainer != nullptr)
       << "Failed to create or retrieve RaftStreamResource";
 
@@ -305,10 +298,15 @@ absl::Status select_k_exec(int device_ordinal,
         "select_k_exec requires a valid non-empty scratch_buffer");
   }
 
-  resContainer->fixed_buffer_mr->Reset(scratch_buffer.opaque(),
-                                       scratch_buffer.size());
+  // Acquire the per-stream mutex before mutating fixed_buffer_mr and before
+  // registering reset_cleanup so C++ reverse destruction runs reset_cleanup
+  // while mu is still held.
+  absl::MutexLock lock(resContainer->mu);
+  raft_internal::FixedBufferDeviceMemoryResource* fixed_buffer_mr =
+      resContainer->fixed_buffer_mr.get();
+  fixed_buffer_mr->Reset(scratch_buffer.opaque(), scratch_buffer.size());
   auto reset_cleanup = absl::MakeCleanup(
-      [resContainer] { resContainer->fixed_buffer_mr->Reset(nullptr, 0); });
+      [fixed_buffer_mr] { fixed_buffer_mr->Reset(nullptr, 0); });
 
   try {
     // Wrap raw device pointers in RAFT matrix views
@@ -335,18 +333,18 @@ absl::Status select_k_exec(int device_ordinal,
 
     return absl::OkStatus();
   } catch (const rmm::bad_alloc& e) {
-    if (!resContainer->fixed_buffer_mr->last_error().ok()) {
-      return resContainer->fixed_buffer_mr->last_error();
+    if (!fixed_buffer_mr->last_error().ok()) {
+      return fixed_buffer_mr->last_error();
     }
     return absl::InternalError(absl::StrCat("select_k failed: ", e.what()));
   } catch (const std::exception& e) {
-    if (!resContainer->fixed_buffer_mr->last_error().ok()) {
-      return resContainer->fixed_buffer_mr->last_error();
+    if (!fixed_buffer_mr->last_error().ok()) {
+      return fixed_buffer_mr->last_error();
     }
     return absl::InternalError(absl::StrCat("select_k failed: ", e.what()));
   } catch (...) {
-    if (!resContainer->fixed_buffer_mr->last_error().ok()) {
-      return resContainer->fixed_buffer_mr->last_error();
+    if (!fixed_buffer_mr->last_error().ok()) {
+      return fixed_buffer_mr->last_error();
     }
     return absl::InternalError("select_k failed with unknown exception");
   }
