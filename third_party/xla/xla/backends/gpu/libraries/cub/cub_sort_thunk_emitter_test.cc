@@ -1452,8 +1452,9 @@ TEST(CubSortThunkEmitterDevicelessTest, InvalidParamsReturnErrors) {
 TEST(CubSortThunkEmitterDevicelessTest,
      NativeCustomCallHandlerRegisteredForKeysAndPairs) {
   // Sort keys with a bitcasted input (underlying buffer is s32, logical HLO
-  // operand shape is f32) to verify the handler pairs allocation slices with
-  // logical HLO shapes rather than the defining buffer's shape.
+  // operand shape is f32) and a 0-byte scratch leaf (`u8[0]`) to verify the
+  // handler pairs allocation slices with logical HLO shapes and handles
+  // zero-byte single-tile scratch buffers through BufferAssignment.
   {
     constexpr absl::string_view kKeysHlo = R"hlo(
       HloModule m
@@ -1461,7 +1462,7 @@ TEST(CubSortThunkEmitterDevicelessTest,
       ENTRY main {
         %raw = s32[1024]{0} parameter(0)
         %keys = f32[1024]{0} bitcast(%raw)
-        ROOT %sort = (f32[1024]{0}, u8[10240]{0}) custom-call(%keys),
+        ROOT %sort = (f32[1024]{0}, u8[0]{0}) custom-call(%keys),
             custom_call_target="xla.gpu.ext.cub_sort_keys",
             api_version=API_VERSION_TYPED_FFI,
             backend_config={descending = false, batch_size = 1 : i64}
