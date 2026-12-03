@@ -131,7 +131,7 @@ NativeRefT HostDigamma(NativeRefT x) {
       if (reflection > 0.5) {
         reflection = x - (floor + 1.0f);
       }
-      reflection = M_PI / std::tan(M_PI * reflection);
+      reflection = std::numbers::pi / std::tan(std::numbers::pi * reflection);
     }
     x = 1 - x;
   }

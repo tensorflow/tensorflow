@@ -22,6 +22,7 @@ limitations under the License.
 #include <functional>
 #include <initializer_list>
 #include <limits>
+#include <numbers>
 #include <numeric>
 #include <string>
 #include <tuple>
@@ -1840,8 +1841,9 @@ TEST_F(ArrayElementwiseOpTest, PowF32s) {
   auto eps = std::numeric_limits<float>::epsilon();
 
   const std::vector<float> kTestValues = {
-      0.1f, 1.0f / 3.0f, 2.0f / 3.0f, 0.5f,      1.0f + eps,
-      2.0f, 3.0f,        M_PI,        1e6 + 0.1, 1e2};
+      0.1f,       1.0f / 3.0f, 2.0f / 3.0f, 0.5f,
+      1.0f + eps, 2.0f,        3.0f,        std::numbers::pi_v<float>,
+      1e6 + 0.1,  1e2};
   std::vector<float> xs;
   std::vector<float> ys;
   std::tie(xs, ys) =
@@ -1902,8 +1904,16 @@ TEST_F(ArrayElementwiseOpTest, PowSpecialF32) {
   constexpr float kInf = std::numeric_limits<float>::infinity();
   constexpr float kQNaN = std::numeric_limits<float>::quiet_NaN();
   constexpr float kOneThird = 1.0f / 3.0f;
-  std::vector<float> values = {-0.0f, 0.0f,  1.0f,  2.0f, -M_PI,
-                               M_PI,  -4.0f, -kInf, kInf, kQNaN};
+  std::vector<float> values = {-0.0f,
+                               0.0f,
+                               1.0f,
+                               2.0f,
+                               -std::numbers::pi_v<float>,
+                               std::numbers::pi_v<float>,
+                               -4.0f,
+                               -kInf,
+                               kInf,
+                               kQNaN};
   std::vector<float> exponents = {-0.0f,
                                   0.0f,
                                   -0.25f,
@@ -2946,8 +2956,8 @@ TEST_F(ArrayElementwiseOpTest, Atan2F64s) {
   auto qnan = std::numeric_limits<double>::quiet_NaN();
   std::vector<double> ys;
   std::vector<double> xs;
-  std::tie(xs, ys) =
-      AllSignedPairs<double>({0.0, 0.1, 0.9, 1.0, 1.1, M_PI, 1e6, qnan, kInf});
+  std::tie(xs, ys) = AllSignedPairs<double>(
+      {0.0, 0.1, 0.9, 1.0, 1.1, std::numbers::pi, 1e6, qnan, kInf});
   auto y = ConstantR1<double>(&builder, ys);
   auto x = ConstantR1<double>(&builder, xs);
   Atan2(y, x);

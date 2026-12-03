@@ -14,10 +14,12 @@ limitations under the License.
 ==============================================================================*/
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <limits>
 #include <memory>
+#include <numbers>
 #include <optional>
 #include <type_traits>
 #include <vector>
@@ -411,7 +413,7 @@ auto GELUActivation(HloInstruction* instr, HloInstruction** src) {
 
     auto errf_apprx_pattern = OptionalConvertTo(
         m::Tanh(OptionalConvertTo(m::MultiplyAnyOrder(
-                    BcastConstScalarNear(sqrt(M_2_PI)),
+                    BcastConstScalarNear(std::sqrt(2.0 * std::numbers::inv_pi)),
                     m::AddAnyOrder(OptionalConvertTo(m::Op().Is(*src)),
                                    subexpr_pattern)
                         .WithOneUser())))

@@ -21,6 +21,7 @@ limitations under the License.
 #include <initializer_list>
 #include <limits>
 #include <memory>
+#include <numbers>
 #include <optional>
 #include <string>
 #include <utility>
@@ -670,19 +671,25 @@ TEST_F(HloEvaluatorTest, DoesNegateR2DifferentResultLayout) {
   TestUnaryOp(HloOpcode::kNegate, std::move(expected), std::move(operand));
 }
 TEST_P(HloEvaluatorBf16Test, DoesCosR2) {
-  auto operand = LiteralUtil::CreateR2<float>({{0, M_PI}, {-M_PI, 2 * M_PI}});
+  auto operand = LiteralUtil::CreateR2<float>(
+      {{0, std::numbers::pi_v<float>},
+       {-std::numbers::pi_v<float>, 2 * std::numbers::pi_v<float>}});
   auto expected = LiteralUtil::CreateR2<float>({{1, -1}, {-1, 1}});
   TestUnaryOp(HloOpcode::kCos, std::move(expected), std::move(operand),
               use_bfloat16_ ? 0.031250 : 9.5367431640625E-7);
 }
 TEST_P(HloEvaluatorBf16Test, DoesSinR2) {
-  auto operand = LiteralUtil::CreateR2<float>({{0, M_PI}, {-M_PI, 2 * M_PI}});
+  auto operand = LiteralUtil::CreateR2<float>(
+      {{0, std::numbers::pi_v<float>},
+       {-std::numbers::pi_v<float>, 2 * std::numbers::pi_v<float>}});
   auto expected = LiteralUtil::CreateR2<float>({{0, 0}, {0, 0}});
   TestUnaryOp(HloOpcode::kSin, std::move(expected), std::move(operand),
               use_bfloat16_ ? 0.031250 : 9.5367431640625E-7);
 }
 TEST_P(HloEvaluatorBf16Test, DoesTanR2) {
-  auto operand = LiteralUtil::CreateR2<float>({{0, M_PI}, {-M_PI, 2 * M_PI}});
+  auto operand = LiteralUtil::CreateR2<float>(
+      {{0, std::numbers::pi_v<float>},
+       {-std::numbers::pi_v<float>, 2 * std::numbers::pi_v<float>}});
   auto expected = LiteralUtil::CreateR2<float>({{0, 0}, {0, 0}});
   TestUnaryOp(HloOpcode::kTan, std::move(expected), std::move(operand),
               use_bfloat16_ ? 0.031250 : 9.5367431640625E-7);

@@ -21,6 +21,7 @@ limitations under the License.
 #include <cstdint>
 #include <functional>
 #include <limits>
+#include <numbers>
 #include <optional>
 #include <type_traits>
 #include <vector>
@@ -547,10 +548,10 @@ XlaOp Lgamma(XlaOp input) {
     XlaOp one_half = ScalarLike(input, 0.5);
     XlaOp one = ScalarLike(input, 1);
 
-    XlaOp pi = ScalarLike(input, M_PI);
-    XlaOp log_pi = ScalarLike(input, std::log(M_PI));
+    XlaOp pi = ScalarLike(input, std::numbers::pi);
+    XlaOp log_pi = ScalarLike(input, std::log(std::numbers::pi));
     XlaOp log_sqrt_two_pi =
-        ScalarLike(input, (std::log(2) + std::log(M_PI)) / 2);
+        ScalarLike(input, (std::log(2) + std::log(std::numbers::pi)) / 2);
 
     XlaOp lanczos_gamma_plus_one_half = ScalarLike(input, kLanczosGamma + 0.5);
     XlaOp log_lanczos_gamma_plus_one_half =
@@ -684,7 +685,7 @@ XlaOp Digamma(XlaOp input) {
     XlaOp one_half = ScalarLike(input, 0.5);
     XlaOp one = ScalarLike(input, 1);
 
-    XlaOp pi = ScalarLike(input, M_PI);
+    XlaOp pi = ScalarLike(input, std::numbers::pi);
 
     XlaOp lanczos_gamma = ScalarLike(input, kLanczosGamma);
     XlaOp lanczos_gamma_plus_one_half = ScalarLike(input, kLanczosGamma + 0.5);
@@ -1915,7 +1916,7 @@ XlaOp Polygamma(XlaOp n, XlaOp x) {
     // use reduced_x = x + |floor(x + 0.5)|, shifted into [-0.5, 0.5].  All
     // g_n formulas are periodic in x with period 1, so g_n(reduced_x) ==
     // g_n(x).
-    XlaOp pi = ScalarLike(x, M_PI);
+    XlaOp pi = ScalarLike(x, std::numbers::pi);
     XlaOp reduced_x = x + Abs(Floor(x + ScalarLike(x, 0.5)));
     XlaOp pix_r = pi * reduced_x;
     XlaOp s = Sin(pix_r);

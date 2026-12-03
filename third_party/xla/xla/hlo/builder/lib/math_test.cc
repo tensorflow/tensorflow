@@ -20,6 +20,7 @@ limitations under the License.
 #include <cstdint>
 #include <functional>
 #include <limits>
+#include <numbers>
 #include <string>
 #include <utility>
 #include <vector>
@@ -423,12 +424,16 @@ TEST_F(MathTest, Lgamma) {
       static_cast<float>(std::log(6)),
       static_cast<float>(std::log(24)),
       static_cast<float>(std::log(120)),
-      static_cast<float>(std::log(M_PI) / 2),
-      static_cast<float>(std::log(M_PI) / 2 - std::log(2)),
-      static_cast<float>(std::log(M_PI) / 2 - std::log(4) + std::log(3)),
-      static_cast<float>(std::log(M_PI) / 2 - std::log(3) + std::log(4)),
-      static_cast<float>(std::log(M_PI) / 2 - std::log(105) + std::log(16)),
-      static_cast<float>(std::log(M_PI) / 2 - std::log(10395) + std::log(64))};
+      static_cast<float>(std::log(std::numbers::pi) / 2),
+      static_cast<float>(std::log(std::numbers::pi) / 2 - std::log(2)),
+      static_cast<float>(std::log(std::numbers::pi) / 2 - std::log(4) +
+                         std::log(3)),
+      static_cast<float>(std::log(std::numbers::pi) / 2 - std::log(3) +
+                         std::log(4)),
+      static_cast<float>(std::log(std::numbers::pi) / 2 - std::log(105) +
+                         std::log(16)),
+      static_cast<float>(std::log(std::numbers::pi) / 2 - std::log(10395) +
+                         std::log(64))};
   ComputeAndCompareR1<float>(&builder, expected, {}, ErrorSpec{0.001});
 }
 
@@ -464,16 +469,18 @@ TEST_F(MathTest, Digamma) {
   std::vector<float> expected = {
       static_cast<float>(-euler_mascheroni),
       static_cast<float>(-2 * std::log(2) - euler_mascheroni),
-      static_cast<float>(-M_PI / 2 / std::sqrt(3) - 3 * std::log(3) / 2 -
-                         euler_mascheroni),
-      static_cast<float>(-M_PI / 2 - 3 * std::log(2) - euler_mascheroni),
-      static_cast<float>(-M_PI * std::sqrt(3) / 2 - 2 * std::log(2) -
+      static_cast<float>(-std::numbers::pi / 2 / std::sqrt(3) -
                          3 * std::log(3) / 2 - euler_mascheroni),
-      static_cast<float>(
-          -M_PI / 2 - 4 * std::log(2) -
-          (M_PI + std::log(2 + std::sqrt(2)) - std::log(2 - std::sqrt(2))) /
-              std::sqrt(2) -
-          euler_mascheroni),
+      static_cast<float>(-std::numbers::pi / 2 - 3 * std::log(2) -
+                         euler_mascheroni),
+      static_cast<float>(-std::numbers::pi * std::sqrt(3) / 2 -
+                         2 * std::log(2) - 3 * std::log(3) / 2 -
+                         euler_mascheroni),
+      static_cast<float>(-std::numbers::pi / 2 - 4 * std::log(2) -
+                         (std::numbers::pi + std::log(2 + std::sqrt(2)) -
+                          std::log(2 - std::sqrt(2))) /
+                             std::sqrt(2) -
+                         euler_mascheroni),
       static_cast<float>(1 - euler_mascheroni),
       static_cast<float>(1.5 - euler_mascheroni),
       static_cast<float>(11 / 6.0 - euler_mascheroni),

@@ -18,6 +18,7 @@ limitations under the License.
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <numbers>
 #include <optional>
 #include <utility>
 #include <vector>
@@ -186,9 +187,11 @@ HloInstruction* GetCorrectionFactor(HloInstruction* hlo, int64_t num_partitions,
     return b->AddInstruction(std::move(to_add));
   };
   int64_t per_replica_size = hlo->shape().dimensions().back();
-  auto constant_factor = CreateR0WithType(
-      hlo->shape().element_type(),
-      complex128(0, -2.0 * M_PI / (num_partitions * per_replica_size)), b);
+  auto constant_factor =
+      CreateR0WithType(hlo->shape().element_type(),
+                       complex128(0, -2.0 * std::numbers::pi /
+                                         (num_partitions * per_replica_size)),
+                       b);
   constant_factor = add_hlo(HloInstruction::CreateBroadcast(
       hlo->shape(), constant_factor, /*broadcast_dimensions=*/{}));
   auto converted_partition_id = add_hlo(HloInstruction::CreateConvert(
@@ -265,9 +268,9 @@ HloInstruction* GetFinalFftUsingCollectivePermute(
     num_partitions) dest_transform += factor * source_transform
     where dtype matches the FFT element type.
   */
-  auto constant_factor =
-      CreateR0WithType(hlo->shape().element_type(),
-                       complex128(0, -2.0 * M_PI / num_partitions), &body_b);
+  auto constant_factor = CreateR0WithType(
+      hlo->shape().element_type(),
+      complex128(0, -2.0 * std::numbers::pi / num_partitions), &body_b);
 
   constant_factor = body_b.AddInstruction(HloInstruction::CreateBinary(
       constant_factor->shape(), HloOpcode::kMultiply, constant_factor,

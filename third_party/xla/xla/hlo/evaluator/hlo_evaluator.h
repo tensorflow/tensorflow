@@ -16,8 +16,6 @@ limitations under the License.
 #ifndef XLA_HLO_EVALUATOR_HLO_EVALUATOR_H_
 #define XLA_HLO_EVALUATOR_HLO_EVALUATOR_H_
 
-#define _USE_MATH_DEFINES
-
 #include <cmath>
 #include <complex>
 #include <cstddef>

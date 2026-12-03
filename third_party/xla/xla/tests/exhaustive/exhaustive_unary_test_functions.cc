@@ -19,6 +19,7 @@ limitations under the License.
 #include <cmath>
 #include <cstddef>  // IWYU pragma: keep, exhaustive_unary_test_ops.inc
 #include <limits>
+#include <numbers>  // IWYU pragma: keep, exhaustive_unary_test_ops.inc
 #include <type_traits>
 
 #include "xla/hlo/builder/lib/constants.h"  // IWYU pragma: keep, exhaustive_unary_test_ops.inc

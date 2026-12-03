@@ -27,6 +27,7 @@ limitations under the License.
 #include <iterator>
 #include <limits>
 #include <memory>
+#include <numbers>
 #include <numeric>
 #include <optional>
 #include <random>
@@ -1881,7 +1882,8 @@ class FftTransform {
   // Returns (conjugated, if 'inverse' is true) k-th twiddle for the given
   // length.
   static inline ComplexType Twiddle(int64_t k, int64_t length, bool inverse) {
-    auto coeff = std::exp(ComplexType(0.0, -2.0 * M_PI * k / length));
+    auto coeff =
+        std::exp(ComplexType(0.0, -2.0 * std::numbers::pi * k / length));
     return inverse ? std::conj(coeff) : coeff;
   }
 

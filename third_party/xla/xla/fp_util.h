@@ -15,14 +15,12 @@ limitations under the License.
 #ifndef XLA_FP_UTIL_H_
 #define XLA_FP_UTIL_H_
 
-// This must preceed all other headers, otherwise during Windows cross
-// compilation, M_LN2 will not be defined.
-#define _USE_MATH_DEFINES
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <limits>
+#include <numbers>
 #include <optional>
 #include <utility>
 
@@ -266,7 +264,7 @@ constexpr DstT RoundToPrecision(
 // `kBitsToDrop` clear. Returns {high, low}.
 template <typename DstT>
 constexpr std::pair<DstT, DstT> Log2FloatPair(int num_high_trailing_zeros) {
-  return SplitToFpPair<DstT>(M_LN2, num_high_trailing_zeros);
+  return SplitToFpPair<DstT>(std::numbers::ln2, num_high_trailing_zeros);
 }
 
 // There are many different definitions of ulp(x) in the literature. Here, we

@@ -27,6 +27,7 @@ limitations under the License.
 #include <functional>
 #include <limits>
 #include <memory>
+#include <numbers>
 #include <optional>
 #include <random>
 #include <tuple>
@@ -306,7 +307,7 @@ class HloEvaluatorTypedVisitor : public ConstDfsHloVisitorWithDefault {
                   is_complex_v<ElementwiseT>) {
       return ElementWiseUnaryOp(exp2, [](ElementwiseT elem_operand) {
         if constexpr (is_complex_v<ReturnT>) {
-          return std::exp(elem_operand * ElementwiseT(M_LN2));
+          return std::exp(elem_operand * ElementwiseT(std::numbers::ln2));
         } else {
           return std::exp2(elem_operand);
         }
@@ -357,7 +358,7 @@ class HloEvaluatorTypedVisitor : public ConstDfsHloVisitorWithDefault {
                   is_complex_v<ElementwiseT>) {
       return ElementWiseUnaryOp(log2, [](ElementwiseT elem_operand) {
         if constexpr (is_complex_v<ReturnT>) {
-          return std::log(elem_operand) / ElementwiseT(M_LN2);
+          return std::log(elem_operand) / ElementwiseT(std::numbers::ln2);
         } else {
           return std::log2(elem_operand);
         }
