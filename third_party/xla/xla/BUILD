@@ -1508,6 +1508,12 @@ cc_library(
     srcs = ["side_effect_util.cc"],
     hdrs = ["side_effect_util.h"],
     visibility = internal_visibility([":friends"]),
+    deps = [
+        "@com_google_absl//absl/base:no_destructor",
+        "@com_google_absl//absl/container:flat_hash_set",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/types:span",
+    ],
 )
 
 cc_library(
