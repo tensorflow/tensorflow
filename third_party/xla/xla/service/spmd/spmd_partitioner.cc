@@ -4563,8 +4563,25 @@ absl::Status SpmdPartitioningVisitor::HandleIota(HloInstruction* hlo) {
 
   SetPartitionedHlo(hlo, [&] {
     int64_t dimension = Cast<HloIotaInstruction>(hlo)->iota_dimension();
-    HloInstruction* iota = b_.AddInstruction(HloInstruction::CreateIota(
-        MakePartitionedShape(hlo->shape(), sharding), dimension));
+    const Shape shard = MakePartitionedShape(hlo->shape(), sharding);
+    const PrimitiveType type = shard.element_type();
+    const PrimitiveType comp = ShapeUtil::ElementIsComplex(shard)
+                                   ? primitive_util::ComplexComponentType(type)
+                                   : type;
+    // Compute local iota and partition offset in an exact integer type before a
+    // single conversion when values exceed float significand precision or zero
+    // is unrepresentable.
+    const int64_t dim_size =
+        shard.dimensions(dimension) * sharding.dimension(dimension);
+    const Shape iota_shape =
+        (sharding.dimension(dimension) > 1 &&
+         primitive_util::IsFloatingPointType(comp) &&
+         (!primitive_util::HasPositiveZero(comp) ||
+          dim_size > (int64_t{1} << primitive_util::SignificandWidth(comp))))
+            ? ShapeUtil::ChangeElementType(shard, GetOffsetType({dim_size}))
+            : shard;
+    HloInstruction* iota =
+        b_.AddInstruction(HloInstruction::CreateIota(iota_shape, dimension));
 
     if (sharding.dimension(dimension) > 1) {
       const int64_t dims_for_offset[] = {dimension};
@@ -4573,8 +4590,11 @@ absl::Status SpmdPartitioningVisitor::HandleIota(HloInstruction* hlo) {
           iota->shape().element_type(), dims_for_offset)[dimension];
       HloInstruction* broadcast = b_.AddInstruction(
           HloInstruction::CreateBroadcast(iota->shape(), offset, {}));
-      return b_.AddInstruction(HloInstruction::CreateBinary(
+      HloInstruction* add = b_.AddInstruction(HloInstruction::CreateBinary(
           iota->shape(), HloOpcode::kAdd, iota, broadcast));
+      return iota_shape.element_type() == type
+                 ? add
+                 : b_.AddInstruction(HloInstruction::CreateConvert(shard, add));
     }
 
     return iota;

@@ -7658,6 +7658,137 @@ ENTRY entry {
           op::Shape("u64[2147483648]")));
 }
 
+TEST_P(SpmdPartitioningTest,
+       FloatingAndComplexIotaAlongTileDimensionUsesIntegerOffset) {
+  auto expect_converted_iota = [&](absl::string_view hlo_text,
+                                   int64_t num_devices,
+                                   absl::string_view expected_int_shape,
+                                   absl::string_view expected_out_shape,
+                                   auto expected_offsets_literal) {
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         PartitionComputation(hlo_text, num_devices));
+    const HloInstruction* root =
+        module->entry_computation()->root_instruction();
+    EXPECT_THAT(
+        root,
+        AllOf(op::Convert(AllOf(
+                  op::Shape(expected_int_shape),
+                  op::Add(AllOf(op::Iota(), op::Shape(expected_int_shape)),
+                          op::Broadcast(op::Reshape(op::DynamicSlice(
+                              op::Constant(std::move(expected_offsets_literal)),
+                              op::PartitionId())))))),
+              op::Shape(expected_out_shape)));
+  };
+
+  {
+    SCOPED_TRACE("bf16_exceeds_significand");
+    constexpr absl::string_view kHlo = R"hlo(
+HloModule module
+ENTRY entry {
+  ROOT %iota = bf16[1028] iota(), iota_dimension=0, sharding={devices=[4]<=[4]}
+})hlo";
+    expect_converted_iota(kHlo, /*num_devices=*/4, "s32[257]", "bf16[257]",
+                          LiteralUtil::CreateR1<int32_t>({0, 257, 514, 771}));
+  }
+  {
+    SCOPED_TRACE("f16_tail_near_max_finite");
+    constexpr absl::string_view kHlo = R"hlo(
+HloModule module
+ENTRY entry {
+  ROOT %iota = f16[65516] iota(), iota_dimension=0, sharding={devices=[4]<=[4]}
+})hlo";
+    expect_converted_iota(
+        kHlo, /*num_devices=*/4, "s32[16379]", "f16[16379]",
+        LiteralUtil::CreateR1<int32_t>({0, 16379, 32758, 49137}));
+  }
+  {
+    SCOPED_TRACE("c64_exceeds_f32_significand");
+    constexpr absl::string_view kHlo = R"hlo(
+HloModule module
+ENTRY entry {
+  ROOT %iota = c64[33554436] iota(), iota_dimension=0,
+    sharding={devices=[2]<=[2]}
+})hlo";
+    expect_converted_iota(kHlo, /*num_devices=*/2, "s32[16777218]",
+                          "c64[16777218]",
+                          LiteralUtil::CreateR1<int32_t>({0, 16777218}));
+  }
+  {
+    SCOPED_TRACE("f32_exceeds_int32_uses_s64");
+    constexpr absl::string_view kHlo = R"hlo(
+HloModule module
+ENTRY entry {
+  ROOT %iota = f32[4294967296] iota(), iota_dimension=0,
+    sharding={devices=[4]<=[4]}
+})hlo";
+    expect_converted_iota(kHlo, /*num_devices=*/4, "s64[1073741824]",
+                          "f32[1073741824]",
+                          LiteralUtil::CreateR1<int64_t>(
+                              {0, 1073741824LL, 2147483648LL, 3221225472LL}));
+  }
+  {
+    SCOPED_TRACE("f8e8m0fnu_lacks_positive_zero");
+    constexpr absl::string_view kHlo = R"hlo(
+HloModule module
+ENTRY entry {
+  ROOT %iota = f8e8m0fnu[2,2] iota(), iota_dimension=1,
+    sharding={devices=[1,2]<=[2]}
+})hlo";
+    expect_converted_iota(kHlo, /*num_devices=*/2, "s32[2,1]", "f8e8m0fnu[2,1]",
+                          LiteralUtil::CreateR1<int32_t>({0, 1}));
+  }
+  {
+    SCOPED_TRACE("bf16_uneven_padding_exceeds_significand");
+    constexpr absl::string_view kHlo = R"hlo(
+HloModule module
+ENTRY entry {
+  ROOT %iota = bf16[256] iota(), iota_dimension=0, sharding={devices=[3]<=[3]}
+})hlo";
+    expect_converted_iota(kHlo, /*num_devices=*/3, "s32[86]", "bf16[86]",
+                          LiteralUtil::CreateR1<int32_t>({0, 86, 172}));
+  }
+  {
+    SCOPED_TRACE("bf16_exact_boundary_and_c128_stay_direct");
+    constexpr absl::string_view kBf16ExactHlo = R"hlo(
+HloModule module
+ENTRY entry {
+  ROOT %iota = bf16[256] iota(), iota_dimension=0, sharding={devices=[4]<=[4]}
+})hlo";
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<HloModule> bf16_module,
+        PartitionComputation(kBf16ExactHlo, /*num_devices=*/4));
+    EXPECT_THAT(
+        bf16_module->entry_computation()->root_instruction(),
+        AllOf(op::Add(op::Iota(), op::Broadcast()), op::Shape("bf16[64]")));
+
+    constexpr absl::string_view kC128ExactHlo = R"hlo(
+HloModule module
+ENTRY entry {
+  ROOT %iota = c128[4294967296] iota(), iota_dimension=0,
+    sharding={devices=[4]<=[4]}
+})hlo";
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<HloModule> c128_module,
+        PartitionComputation(kC128ExactHlo, /*num_devices=*/4));
+    EXPECT_THAT(c128_module->entry_computation()->root_instruction(),
+                AllOf(op::Add(op::Iota(), op::Broadcast()),
+                      op::Shape("c128[1073741824]")));
+  }
+  {
+    SCOPED_TRACE("bf16_sharded_along_non_iota_dimension_stays_direct");
+    constexpr absl::string_view kHlo = R"hlo(
+HloModule module
+ENTRY entry {
+  ROOT %iota = bf16[2,1028] iota(), iota_dimension=1,
+    sharding={devices=[2,1]<=[2]}
+})hlo";
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         PartitionComputation(kHlo, /*num_devices=*/2));
+    EXPECT_THAT(module->entry_computation()->root_instruction(),
+                AllOf(op::Iota(), op::Shape("bf16[1,1028]")));
+  }
+}
+
 TEST_P(SpmdPartitioningTest, Conditional) {
   absl::string_view hlo_string = R"(
 HloModule module
