@@ -121,23 +121,16 @@ struct WeightValues {
 enum WeightKind { kGate = 0, kUp = 1, kDown = 2 };
 constexpr int kNumWeights = 3;
 
-// Whether the weight tensor `w` is supported. `scale_tensor_index` is the
-// explicit scale tensor of `w`, or -1 if the op does not carry one. With
-// explicit scales, the lowering ignores the quantization of `w`, which then
-// may also be a multi-axis quantization that restates the explicit scales, per
-// output channel and expert.
-bool IsWeightTensorSupported(TfLiteContext* context, const TfLiteTensor& w,
-                             int scale_tensor_index,
-                             const TfLiteYNNPackDelegateOptions& options) {
-  if (w.quantization.type == kTfLiteBlockwiseQuantization) {
-    return options.enable_blockwise_quantization &&
-           IsTensorSupported(w, /*allow_per_channel=*/true,
-                             /*allow_blockwise=*/true);
-  }
+// Whether the weight tensor `w` is supported when the op carries an explicit
+// per-expert weight scale tensor (`scale_tensor_index >= 0`). With explicit
+// scales, the lowering ignores the quantization of `w`, which then may also be
+// a multi-axis quantization that restates the explicit scales, per output
+// channel and expert.
+bool IsExplicitScaleWeightSupported(TfLiteContext* context,
+                                    const TfLiteTensor& w,
+                                    int scale_tensor_index) {
   if (w.quantization.type != kTfLiteMultiAxisQuantization) {
-    return IsTensorSupported(
-        w, /*allow_per_channel=*/true,
-        /*allow_blockwise=*/options.enable_blockwise_quantization);
+    return IsTensorSupported(w, /*allow_per_channel=*/true);
   }
   const auto* params =
       static_cast<const TfLiteMultiAxisQuantization*>(w.quantization.params);
@@ -156,10 +149,7 @@ bool IsWeightTensorSupported(TfLiteContext* context, const TfLiteTensor& w,
       resolved_zp_idx != -1) {
     return false;
   }
-  TfLiteTensor unquantized = w;
-  unquantized.quantization = {kTfLiteNoQuantization, nullptr};
-  unquantized.params = {};
-  return IsTensorSupported(unquantized);
+  return IsTensorTypeSupported(w);
 }
 
 }  // namespace
@@ -231,8 +221,7 @@ TfLiteStatus IsMoeSupported(const TfLiteRegistration* registration,
     const TfLiteTensor* w = weights[i];
     const int scale_tensor_index =
         has_weight_scales ? node->inputs->data[weight_scale_indices[i]] : -1;
-    TF_LITE_ENSURE(context, IsWeightTensorSupported(
-                                context, *w, scale_tensor_index, options));
+    TF_LITE_ENSURE(context, IsTensorTypeSupported(*w));
     TF_LITE_ENSURE(context, tflite::IsConstantTensor(w));
     TF_LITE_ENSURE(context,
                    IsFloatType(w->type) || IsQuantizedWeightType(w->type));
@@ -240,49 +229,36 @@ TfLiteStatus IsMoeSupported(const TfLiteRegistration* registration,
     TF_LITE_ENSURE(context, w->dims != nullptr && w->dims->size == 4);
     TF_LITE_ENSURE_EQ(context, w->dims->data[2], 1);
 
-    if (w->quantization.type == kTfLiteBlockwiseQuantization) {
-      TF_LITE_ENSURE(context, !has_weight_scales);
-      TF_LITE_ENSURE(context, options.enable_blockwise_quantization);
-      const auto* bq_params = static_cast<const TfLiteBlockwiseQuantization*>(
-          w->quantization.params);
-      TF_LITE_ENSURE(context, bq_params != nullptr);
-      TF_LITE_ENSURE(context, bq_params->blocksize > 0);
-      TF_LITE_ENSURE(context, w->dims->data[3] % bq_params->blocksize == 0);
-
-      int resolved_zp_idx = -1;
-      TF_LITE_ENSURE_STATUS(
-          ResolveZeroPointTensorIndex(context, *w, bq_params->scale,
-                                      bq_params->zero_point, &resolved_zp_idx));
-      const TfLiteTensor& scale_tensor = context->tensors[bq_params->scale];
-      TF_LITE_ENSURE_EQ(context, scale_tensor.dims->size, 4);
-      TF_LITE_ENSURE_EQ(context, scale_tensor.dims->data[0], w->dims->data[0]);
-      TF_LITE_ENSURE_EQ(context, scale_tensor.dims->data[1], w->dims->data[1]);
-      TF_LITE_ENSURE_EQ(context, scale_tensor.dims->data[2], 1);
-      TF_LITE_ENSURE_EQ(context, scale_tensor.dims->data[3],
-                        w->dims->data[3] / bq_params->blocksize);
-    } else if (!has_weight_scales &&
-               w->quantization.type == kTfLiteAffineQuantization) {
-      const auto* aq_params =
-          static_cast<const TfLiteAffineQuantization*>(w->quantization.params);
-      TF_LITE_ENSURE(context, aq_params != nullptr &&
-                                  aq_params->scale != nullptr &&
-                                  aq_params->scale->size >= 1);
-      if (aq_params->scale->size > 1) {
-        TF_LITE_ENSURE_EQ(context, aq_params->quantized_dimension, 0);
-        TF_LITE_ENSURE_EQ(context, aq_params->scale->size, w->dims->data[0]);
-        TF_LITE_ENSURE(context, aq_params->zero_point != nullptr &&
-                                    (aq_params->zero_point->size == 1 ||
-                                     aq_params->zero_point->size ==
-                                         aq_params->scale->size));
+    if (has_weight_scales) {
+      TF_LITE_ENSURE(context, IsExplicitScaleWeightSupported(
+                                  context, *w, scale_tensor_index));
+    } else if (IsQuantizedWeightType(w->type)) {
+      TF_LITE_ENSURE(context, IsQuantized(*w));
+      MatMulWeightQuantization weight_quant;
+      TF_LITE_ENSURE_STATUS(GetMatMulWeightQuantization(
+          context, *w, /*k_axis=*/3, /*n_axis=*/0,
+          options.enable_blockwise_quantization, &weight_quant));
+      if (weight_quant.scale_tensor_index >= 0 &&
+          !weight_quant.has_weight_layout) {
+        const TfLiteTensor& scale_tensor =
+            context->tensors[weight_quant.scale_tensor_index];
+        TF_LITE_ENSURE_EQ(context, scale_tensor.dims->size, 4);
+        TF_LITE_ENSURE(context,
+                       scale_tensor.dims->data[0] == 1 ||
+                           scale_tensor.dims->data[0] == w->dims->data[0]);
+        TF_LITE_ENSURE(context,
+                       scale_tensor.dims->data[1] == 1 ||
+                           scale_tensor.dims->data[1] == w->dims->data[1]);
+        TF_LITE_ENSURE_EQ(context, scale_tensor.dims->data[2], 1);
+        const int expected_k_blocks =
+            weight_quant.block_size > 0
+                ? w->dims->data[3] / weight_quant.block_size
+                : 1;
+        TF_LITE_ENSURE_EQ(context, scale_tensor.dims->data[3],
+                          expected_k_blocks);
       }
-      if (aq_params->zero_point != nullptr) {
-        for (int z = 0; z < aq_params->zero_point->size; ++z) {
-          TF_LITE_ENSURE_EQ(context, aq_params->zero_point->data[z], 0);
-        }
-      }
-    } else if (!has_weight_scales && IsQuantizedWeightType(w->type)) {
-      TF_LITE_ENSURE(context,
-                     w->params.scale != 0.0f && w->params.zero_point == 0);
+    } else {
+      TF_LITE_ENSURE(context, IsTensorSupported(*w));
     }
   }
 
@@ -425,40 +401,68 @@ TfLiteStatus DefineMoeNode(TfLiteContext* context, ynn_subgraph_t subgraph,
   if (is_quantized) {
     for (WeightValues& w : weights) {
       const TfLiteTensor& tensor = context->tensors[w.tensor_index];
-      if (tensor.quantization.type == kTfLiteBlockwiseQuantization) {
-        w.is_blockwise = true;
-        const auto* bq_params = static_cast<const TfLiteBlockwiseQuantization*>(
-            tensor.quantization.params);
-        w.block_size = bq_params->blocksize;
-        w.scale_tensor_index = bq_params->scale;
-        int resolved_zp_idx = -1;
-        TF_LITE_ENSURE_STATUS(ResolveZeroPointTensorIndex(
-            context, tensor, bq_params->scale, bq_params->zero_point,
-            &resolved_zp_idx));
-        // Drop the unit axis 2 from 4D [N, E, 1, K / block_size] (and insert
-        // leading broadcast dims if `zero_point` has lower rank).
-        const int32_t perm_scale[] = {-3, -4, -1};
-        if (resolved_zp_idx >= 0) {
-          const uint32_t raw_zp_val = GetOrCreateValueId(
-              context, subgraph, tensor_to_value_id, resolved_zp_idx);
-          TF_LITE_ENSURE_YNN_STATUS(ynn_define_static_transpose(
-              subgraph, 3, perm_scale, raw_zp_val, &w.zero_point_id, 0));
-        }
-
-        const uint32_t raw_scale_val = GetOrCreateValueId(
-            context, subgraph, tensor_to_value_id, w.scale_tensor_index);
-        TF_LITE_ENSURE_YNN_STATUS(ynn_define_static_transpose(
-            subgraph, 3, perm_scale, raw_scale_val, &w.scale_id, 0));
-      } else if (has_weight_scales) {
+      if (has_weight_scales) {
         const uint32_t weight_scale_val = GetOrCreateValueId(
             context, subgraph, tensor_to_value_id, w.scale_tensor_index);
         const int32_t perm_2d[] = {1, 0};
         TF_LITE_ENSURE_YNN_STATUS(ynn_define_static_transpose(
             subgraph, 2, perm_2d, weight_scale_val, &w.scale_id, 0));
       } else {
-        TF_LITE_ENSURE_STATUS(DefineQuantizationParams(
-            context, subgraph, tensor, &w.scale_id, &w.zero_point_id));
-        TF_LITE_ENSURE_EQ(context, w.zero_point_id, YNN_INVALID_VALUE_ID);
+        MatMulWeightQuantization weight_quant;
+        TF_LITE_ENSURE_STATUS(GetMatMulWeightQuantization(
+            context, tensor, /*k_axis=*/3, /*n_axis=*/0,
+            /*allow_blockwise=*/true, &weight_quant));
+        if (weight_quant.block_size > 0) {
+          w.is_blockwise = true;
+          w.block_size = weight_quant.block_size;
+          // Drop the unit axis 2 from 4D [N, E, 1, K / block_size] to
+          // [E, N, K / block_size] (and insert leading broadcast dims if
+          // `zero_point` has lower rank).
+          const int32_t perm_scale[] = {-3, -4, -1};
+          if (weight_quant.zp_tensor_index >= 0) {
+            const uint32_t raw_zp_val =
+                GetOrCreateValueId(context, subgraph, tensor_to_value_id,
+                                   weight_quant.zp_tensor_index);
+            TF_LITE_ENSURE_YNN_STATUS(ynn_define_static_transpose(
+                subgraph, 3, perm_scale, raw_zp_val, &w.zero_point_id, 0));
+          }
+
+          const uint32_t raw_scale_val =
+              GetOrCreateValueId(context, subgraph, tensor_to_value_id,
+                                 weight_quant.scale_tensor_index);
+          TF_LITE_ENSURE_YNN_STATUS(ynn_define_static_transpose(
+              subgraph, 3, perm_scale, raw_scale_val, &w.scale_id, 0));
+        } else if (weight_quant.scale_tensor_index >= 0) {
+          // Non-blockwise tensor-backed quantization (MultiAxis with
+          // blocksize == 0 or full-K BlockwiseV2): 4D [N|1, E|1, 1, 1] ->
+          // 2D [E|1, N|1].
+          const int32_t perm_2d[] = {-3, -4};
+          const uint32_t raw_scale_val =
+              GetOrCreateValueId(context, subgraph, tensor_to_value_id,
+                                 weight_quant.scale_tensor_index);
+          TF_LITE_ENSURE_YNN_STATUS(ynn_define_static_transpose(
+              subgraph, 2, perm_2d, raw_scale_val, &w.scale_id, 0));
+          if (weight_quant.zp_tensor_index >= 0) {
+            const uint32_t raw_zp_val =
+                GetOrCreateValueId(context, subgraph, tensor_to_value_id,
+                                   weight_quant.zp_tensor_index);
+            TF_LITE_ENSURE_YNN_STATUS(ynn_define_static_transpose(
+                subgraph, 2, perm_2d, raw_zp_val, &w.zero_point_id, 0));
+          }
+        } else {
+          TF_LITE_ENSURE_STATUS(DefineQuantizationParams(
+              context, subgraph, tensor, &w.scale_id, &w.zero_point_id));
+          if (weight_quant.has_weight_layout) {
+            const int32_t perm_1d[] = {0};
+            for (uint32_t* id : {&w.scale_id, &w.zero_point_id}) {
+              if (*id == YNN_INVALID_VALUE_ID) continue;
+              uint32_t transposed_id = YNN_INVALID_VALUE_ID;
+              TF_LITE_ENSURE_YNN_STATUS(ynn_define_static_transpose(
+                  subgraph, 1, perm_1d, *id, &transposed_id, 0));
+              *id = transposed_id;
+            }
+          }
+        }
       }
     }
   }
@@ -637,6 +641,38 @@ TfLiteStatus DefineMoeNode(TfLiteContext* context, ynn_subgraph_t subgraph,
         subgraph, /*num_k_dims=*/1, a_id, w.value_id, accum_init,
         dispatch.slot_expert_id, &dot_out, dot_flags));
 
+    const int32_t gather_expert_axis = -2;
+    if (w.zero_point_id != YNN_INVALID_VALUE_ID) {
+      int32_t reduce_axis_a_k = -1;
+      uint32_t sum_a = YNN_INVALID_VALUE_ID;
+      TF_LITE_ENSURE_YNN_STATUS(ynn_define_reduce(
+          subgraph, ynn_reduce_sum, 1, &reduce_axis_a_k, a_id,
+          YNN_INVALID_VALUE_ID, &sum_a, YNN_NODE_FLAG_KEEP_DIMS));
+      const int32_t k_dim = context->tensors[w.tensor_index].dims->data[3];
+      uint32_t k_id = YNN_INVALID_VALUE_ID;
+      TF_LITE_ENSURE_YNN_STATUS(
+          ynn_define_tensor(subgraph, ynn_type_int32, 0, nullptr, &k_dim,
+                            YNN_VALUE_FLAG_COPY_DATA, &k_id));
+      uint32_t a_zp_k = YNN_INVALID_VALUE_ID;
+      TF_LITE_ENSURE_YNN_STATUS(ynn_define_binary(subgraph, ynn_binary_multiply,
+                                                  a_zp_id, k_id, &a_zp_k, 0));
+      uint32_t sum_a_shifted = YNN_INVALID_VALUE_ID;
+      TF_LITE_ENSURE_YNN_STATUS(ynn_define_binary(
+          subgraph, ynn_binary_subtract, sum_a, a_zp_k, &sum_a_shifted, 0));
+      uint32_t w_zp_for_mul = YNN_INVALID_VALUE_ID;
+      TF_LITE_ENSURE_YNN_STATUS(ynn_define_gather(
+          subgraph, 1, &gather_expert_axis, 2, w.zero_point_id,
+          dispatch.slot_expert_id, &w_zp_for_mul, 0));
+      uint32_t b_zp_term = YNN_INVALID_VALUE_ID;
+      TF_LITE_ENSURE_YNN_STATUS(ynn_define_binary(subgraph, ynn_binary_multiply,
+                                                  sum_a_shifted, w_zp_for_mul,
+                                                  &b_zp_term, 0));
+      uint32_t adjusted_dot = YNN_INVALID_VALUE_ID;
+      TF_LITE_ENSURE_YNN_STATUS(ynn_define_binary(
+          subgraph, ynn_binary_subtract, dot_out, b_zp_term, &adjusted_dot, 0));
+      dot_out = adjusted_dot;
+    }
+
     uint32_t dot_fp32 = YNN_INVALID_VALUE_ID;
     TF_LITE_ENSURE_YNN_STATUS(
         ynn_define_convert(subgraph, dot_out, ynn_type_fp32, &dot_fp32, 0));
@@ -645,13 +681,10 @@ TfLiteStatus DefineMoeNode(TfLiteContext* context, ynn_subgraph_t subgraph,
     TF_LITE_ENSURE_YNN_STATUS(ynn_define_binary(
         subgraph, ynn_binary_multiply, dot_fp32, a_scale_id, &dot_scaled, 0));
 
-    uint32_t w_scale_for_mul = w.scale_id;
-    if (has_weight_scales) {
-      w_scale_for_mul = YNN_INVALID_VALUE_ID;
-      TF_LITE_ENSURE_YNN_STATUS(
-          ynn_define_gather(subgraph, 1, &gather_axis_0, 2, w.scale_id,
-                            dispatch.slot_expert_id, &w_scale_for_mul, 0));
-    }
+    uint32_t w_scale_for_mul = YNN_INVALID_VALUE_ID;
+    TF_LITE_ENSURE_YNN_STATUS(
+        ynn_define_gather(subgraph, 1, &gather_expert_axis, 2, w.scale_id,
+                          dispatch.slot_expert_id, &w_scale_for_mul, 0));
 
     TF_LITE_ENSURE_YNN_STATUS(ynn_define_binary(
         subgraph, ynn_binary_multiply, dot_scaled, w_scale_for_mul, out_id, 0));
