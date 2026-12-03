@@ -3514,7 +3514,8 @@ def reduce_logsumexp_v1(input_tensor,
   ```
 
   Args:
-    input_tensor: The tensor to reduce. Should have numeric type.
+    input_tensor: The tensor to reduce. Should have real floating-point type
+      (`bfloat16`, `float16`, `float32`, or `float64`).
     axis: The dimensions to reduce. If `None` (the default), reduces all
       dimensions. Must be in the range `[-rank(input_tensor),
       rank(input_tensor))`.
@@ -3563,7 +3564,8 @@ def reduce_logsumexp(input_tensor, axis=None, keepdims=False, name=None):
   ```
 
   Args:
-    input_tensor: The tensor to reduce. Should have numeric type.
+    input_tensor: The tensor to reduce. Should have real floating-point type
+      (`bfloat16`, `float16`, `float32`, or `float64`).
     axis: The dimensions to reduce. If `None` (the default), reduces all
       dimensions. Must be in the range `[-rank(input_tensor),
       rank(input_tensor))`.
