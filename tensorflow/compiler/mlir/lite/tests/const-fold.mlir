@@ -2053,6 +2053,53 @@ func.func @NotFoldSoftmaxRuntimeInput(%arg0: tensor<2x2xf32>) -> tensor<2x2xf32>
   // CHECK: "tfl.softmax"(%arg0)
 }
 
+// CHECK-LABEL: @ConstFoldGeluApproximate
+func.func @ConstFoldGeluApproximate() -> tensor<3xf32> {
+  %input = arith.constant dense<[-1.0, 0.0, 1.0]> : tensor<3xf32>
+  %0 = "tfl.gelu"(%input) {approximate = true} : (tensor<3xf32>) -> tensor<3xf32>
+  func.return %0 : tensor<3xf32>
+  // CHECK: %[[CST:.*]] = arith.constant dense<[-1.588080e-01, 0.000000e+00, 8.411920e-01]> : tensor<3xf32>
+  // CHECK-NOT: tfl.gelu
+  // CHECK: return %[[CST]]
+}
+
+// CHECK-LABEL: @ConstFoldGeluExact
+func.func @ConstFoldGeluExact() -> tensor<3xf32> {
+  %input = arith.constant dense<[-1.0, 0.0, 1.0]> : tensor<3xf32>
+  %0 = "tfl.gelu"(%input) {approximate = false} : (tensor<3xf32>) -> tensor<3xf32>
+  func.return %0 : tensor<3xf32>
+  // CHECK: %[[CST:.*]] = arith.constant dense<[-0.158655256, 0.000000e+00, 0.841344714]> : tensor<3xf32>
+  // CHECK-NOT: tfl.gelu
+  // CHECK: return %[[CST]]
+}
+
+// CHECK-LABEL: @ConstFoldGeluExactLargeNegativeSplat
+func.func @ConstFoldGeluExactLargeNegativeSplat() -> tensor<2xf32> {
+  // 1 + erf(x / sqrt(2)) cancels to 0 in f32 here; the kernel's erfc form does
+  // not, so the fold must use it too.
+  %input = arith.constant dense<-6.0> : tensor<2xf32>
+  %0 = "tfl.gelu"(%input) {approximate = false} : (tensor<2xf32>) -> tensor<2xf32>
+  func.return %0 : tensor<2xf32>
+  // CHECK: %[[CST:.*]] = arith.constant dense<-5.91953552E-9> : tensor<2xf32>
+  // CHECK-NOT: tfl.gelu
+  // CHECK: return %[[CST]]
+}
+
+// CHECK-LABEL: @NotFoldGeluF16
+func.func @NotFoldGeluF16() -> tensor<3xf16> {
+  %input = arith.constant dense<[-1.0, 0.0, 1.0]> : tensor<3xf16>
+  %0 = "tfl.gelu"(%input) {approximate = true} : (tensor<3xf16>) -> tensor<3xf16>
+  func.return %0 : tensor<3xf16>
+  // CHECK: "tfl.gelu"
+}
+
+// CHECK-LABEL: @NotFoldGeluRuntimeInput
+func.func @NotFoldGeluRuntimeInput(%arg0: tensor<3xf32>) -> tensor<3xf32> {
+  %0 = "tfl.gelu"(%arg0) {approximate = true} : (tensor<3xf32>) -> tensor<3xf32>
+  func.return %0 : tensor<3xf32>
+  // CHECK: "tfl.gelu"(%arg0)
+}
+
 // CHECK-LABEL: @ConstFoldSquaredDifferenceF32
 func.func @ConstFoldSquaredDifferenceF32() -> tensor<4xf32> {
   %lhs = arith.constant dense<[1.0, 2.0, 3.0, -4.0]> : tensor<4xf32>

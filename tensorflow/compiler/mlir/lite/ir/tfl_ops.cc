@@ -7314,6 +7314,37 @@ OpFoldResult SoftmaxOp::fold(FoldAdaptor adaptor) {
 }
 
 //===----------------------------------------------------------------------===//
+// GeluOp
+//===----------------------------------------------------------------------===//
+
+// Folds an f32 GELU of a constant, as the TFLite kernel computes it: the tanh
+// approximation when `approximate` is set, otherwise the erf form. A GELU on a
+// constant path (for example, a step-time embedding precomputed for a static
+// sampling schedule) otherwise stops the folding of everything after it.
+OpFoldResult GeluOp::fold(FoldAdaptor adaptor) {
+  if (!ShouldFoldOperation(this->getOperation())) return {};
+  Type result_type = getType();
+  if (!IsF32ShapedType(result_type)) return {};
+  const bool approximate = getApproximate();
+  auto compute = [approximate](APFloat value) -> APFloat {
+    const float x = value.convertToFloat();
+    float result;
+    if (approximate) {
+      constexpr float kSqrt2OverPi = 0.7978845608028654f;
+      result = 0.5f * x *
+               (1.0f + std::tanh(kSqrt2OverPi * (x + 0.044715f * x * x * x)));
+    } else {
+      // Same as 0.5 * x * (1 + erf(x / sqrt(2))), but erfc avoids catastrophic
+      // cancellation for large negative x, like the kernel.
+      constexpr float kInvSqrt2 = 0.7071067811865476f;
+      result = 0.5f * x * std::erfc(-x * kInvSqrt2);
+    }
+    return APFloat(result);
+  };
+  return ConstFoldUnaryOp(result_type, adaptor.getInput(), compute);
+}
+
+//===----------------------------------------------------------------------===//
 // TanhOp
 //===----------------------------------------------------------------------===//
 
