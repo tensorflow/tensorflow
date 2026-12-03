@@ -2704,5 +2704,120 @@ TEST(HloModuleTest, UpdateFromProtoPreservesAndClearsSchedule) {
   EXPECT_FALSE(module->has_schedule());
 }
 
+TEST(HloModuleTest, GetFingerprint128IgnoresChannelIdInComputationSorting) {
+  // Topology: 4-instruction ENTRY wrapping a 4-instruction callee (all-reduce
+  //           with channel_id=N), tying on instruction_count().
+  // Expected: With print_channel_id(false) and canonicalize_computations(true),
+  //           GetFingerprint128 is identical across all channel_id values.
+  auto make_module = [](int64_t channel_id) {
+    return ParseAndReturnUnverifiedModule(absl::StrCat(
+        R"hlo(
+    HloModule m
+    add_fn {
+      a = f32[] parameter(0)
+      b = f32[] parameter(1)
+      ROOT sum = f32[] add(a, b)
+    }
+    callee {
+      p0 = f32[4] parameter(0)
+      p1 = f32[4] parameter(1)
+      ar = f32[4] all-reduce(p0), channel_id=)hlo",
+        channel_id, R"hlo(, replica_groups={{0,1}}, to_apply=add_fn
+      ROOT out = f32[4] add(ar, p1)
+    }
+    ENTRY main {
+      p0 = f32[4] parameter(0)
+      p1 = f32[4] parameter(1)
+      call = f32[4] call(p0, p1), to_apply=callee
+      ROOT res = f32[4] negate(call)
+    })hlo"));
+  };
+
+  HloPrintOptions options = HloPrintOptions::ModuleFingerprint()
+                                .set_canonicalize_computations(true)
+                                .set_print_channel_id(false);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> base_module, make_module(1));
+  base_module->mutable_config().set_content_aware_computation_sorting(true);
+  const std::string base_fingerprint = base_module->GetFingerprint128(options);
+
+  for (int64_t channel_id = 2; channel_id <= 32; ++channel_id) {
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         make_module(channel_id));
+    module->mutable_config().set_content_aware_computation_sorting(true);
+    EXPECT_EQ(module->GetFingerprint128(options), base_fingerprint)
+        << "channel_id=" << channel_id;
+  }
+}
+
+TEST(HloModuleTest, MakeNonfusionComputationsSortedIgnoresChannelId) {
+  // Topology: ENTRY calls fusion(fused_comp) and two 4-instruction non-fusion
+  //           callees (comp_a, comp_b) with distinct channel_ids.
+  // Expected: MakeNonfusionComputationsSorted({}, /*print_channel_id=*/false)
+  //           excludes fused_comp and keeps computation order invariant to
+  //           channel_id values.
+  auto make_module = [](int64_t id_a, int64_t id_b) {
+    return ParseAndReturnUnverifiedModule(absl::StrCat(
+        R"hlo(
+    HloModule m
+    add_fn {
+      a = f32[] parameter(0)
+      b = f32[] parameter(1)
+      ROOT sum = f32[] add(a, b)
+    }
+    fused_comp {
+      fp = f32[4] parameter(0)
+      ROOT fneg = f32[4] negate(fp)
+    }
+    comp_a {
+      p0 = f32[4] parameter(0)
+      p1 = f32[4] parameter(1)
+      ar = f32[4] all-reduce(p0), channel_id=)hlo",
+        id_a, R"hlo(, replica_groups={{0,1}}, to_apply=add_fn
+      ROOT out = f32[4] add(ar, p1)
+    }
+    comp_b {
+      p0 = f32[4] parameter(0)
+      p1 = f32[4] parameter(1)
+      ar = f32[4] all-reduce(p0), channel_id=)hlo",
+        id_b, R"hlo(, replica_groups={{0,1}}, to_apply=add_fn
+      ROOT out = f32[4] add(ar, p1)
+    }
+    ENTRY main {
+      p0 = f32[4] parameter(0)
+      p1 = f32[4] parameter(1)
+      f = f32[4] fusion(p0), kind=kLoop, calls=fused_comp
+      ca = f32[4] call(f, p1), to_apply=comp_a
+      ROOT cb = f32[4] call(ca, p1), to_apply=comp_b
+    })hlo"));
+  };
+
+  auto sorted_names = [](const HloModule& module, bool print_channel_id) {
+    std::vector<std::string> names;
+    for (const HloComputation* comp : module.MakeNonfusionComputationsSorted(
+             /*execution_threads=*/{},
+             HloPrintOptions::ModuleFingerprint().set_print_channel_id(
+                 print_channel_id))) {
+      names.push_back(std::string(comp->name()));
+    }
+    return names;
+  };
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module, make_module(1, 2));
+  module->mutable_config().set_content_aware_computation_sorting(true);
+  const std::vector<std::string> base_names =
+      sorted_names(*module, /*print_channel_id=*/false);
+  EXPECT_THAT(base_names,
+              UnorderedElementsAre("add_fn", "comp_a", "comp_b", "main"));
+
+  HloInstruction* ar_a =
+      module->GetComputationWithName("comp_a")->GetInstructionWithName("ar");
+  ASSERT_NE(ar_a, nullptr);
+  for (int64_t channel_id = 3; channel_id <= 32; ++channel_id) {
+    ar_a->set_channel_id(channel_id);
+    EXPECT_EQ(sorted_names(*module, /*print_channel_id=*/false), base_names)
+        << "channel_id=" << channel_id;
+  }
+}
+
 }  // namespace
 }  // namespace xla
