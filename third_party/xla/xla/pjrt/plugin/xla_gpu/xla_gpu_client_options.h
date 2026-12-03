@@ -90,6 +90,9 @@ struct GpuClientOptions {
   std::optional<int> compute_stream_priority;
 
   bool verify_topology_fingerprint = true;
+
+  // Whether to create a "swap" memory space for each addressable device.
+  bool enable_swap_memory_space = false;
 };
 
 }  //  namespace xla

@@ -143,6 +143,7 @@ limitations under the License.
 #include "xla/pjrt/se/tracked_device_buffer.h"
 #include "xla/pjrt/semaphore.h"
 #include "xla/pjrt/staging_buffer.h"
+#include "xla/pjrt/swap_raw_buffer.h"
 #include "xla/pjrt/thread_pool_async_work_runner.h"
 #include "xla/pjrt/transpose.h"
 #include "xla/pjrt/utils.h"
@@ -387,6 +388,12 @@ absl::StatusOr<PjRtRawBufferRef> PjRtStreamExecutorRawClient::AllocateRawBuffer(
     PjRtDeviceEventRef allocate_after) {
   CHECK(!allocate_after)
       << "allocate_after is not supported for PjRtStreamExecutorClient.";
+  if (memory_space->memory_kind_id == SwapMemorySpace::kKindId) {
+    ABSL_RETURN_IF_ERROR(
+        GetLocalDeviceState(LocalDeviceId(memory_space->local_device_id))
+            .status());
+    return SwapRawBuffer::Allocate(this, memory_space, on_device_bytes_count);
+  }
   if (memory_space->memory_kind_id == UnpinnedHostMemorySpace::kKindId) {
     return xla::CpuRawBuffer::Allocate(memory_space, on_device_bytes_count,
                                        async_work_runner());
@@ -447,6 +454,10 @@ absl::StatusOr<PjRtRawBufferRef>
 PjRtStreamExecutorRawClient::AllocateRawBufferForExecute(
     PJRT_Memory* memory_space, size_t on_device_bytes_count,
     bool retry_on_oom) {
+  if (memory_space->memory_kind_id == SwapMemorySpace::kKindId) {
+    return absl::InvalidArgumentError(
+        "Cannot allocate swap memory space buffer for execution.");
+  }
   ABSL_ASSIGN_OR_RETURN(
       LocalDeviceState * local_device,
       GetLocalDeviceState(LocalDeviceId(memory_space->local_device_id)));
@@ -459,6 +470,10 @@ absl::StatusOr<
     std::pair<PjRtRawBufferRef, PjRtFulfillAliasRawBufferCallbackRef>>
 PjRtStreamExecutorRawClient::CreateRawBufferChannel(
     PJRT_Memory* memory_space, size_t on_device_bytes_count) {
+  if (memory_space->memory_kind_id == SwapMemorySpace::kKindId) {
+    return absl::InvalidArgumentError(
+        "CreateRawBufferChannel is not supported for swap memory space.");
+  }
   auto buffer_promise = tsl::MakeIndirectAsyncValue();
   ABSL_ASSIGN_OR_RETURN(
       LocalDeviceState * local_device,
@@ -532,13 +547,17 @@ void PjRtStreamExecutorRawClient::MaterializeAllocationEvent(
 
 bool PjRtStreamExecutorRawClient::IsOnCpu(const PJRT_Memory* memory_space) {
   return memory_space->memory_kind_id == PinnedHostMemorySpace::kKindId ||
-         memory_space->memory_kind_id == UnpinnedHostMemorySpace::kKindId;
+         memory_space->memory_kind_id == UnpinnedHostMemorySpace::kKindId ||
+         memory_space->memory_kind_id == SwapMemorySpace::kKindId;
 }
 
 absl::StatusOr<std::pair<PjRtDeviceEventPromiseRef, PjRtDeviceEventRef>>
 PjRtStreamExecutorRawClient::CreateLinkedEventPromise(
     LocalDeviceId local_device_id, int memory_kind_id,
     absl::string_view debug_info) {
+  if (memory_kind_id == SwapMemorySpace::kKindId) {
+    return CreateSwapLinkedEventPromise();
+  }
   if (memory_kind_id == UnpinnedHostMemorySpace::kKindId) {
     tsl::RCReference<tsl::IndirectAsyncValue> definition_event_promise =
         tsl::MakeIndirectAsyncValue();
@@ -571,6 +590,9 @@ absl::StatusOr<PjRtDeviceEventRef>
 PjRtStreamExecutorRawClient::CreateDeviceEvent(LocalDeviceId local_device_id,
                                                int memory_kind_id,
                                                Future<> dependency) {
+  if (memory_kind_id == SwapMemorySpace::kKindId) {
+    return ToSwapEvent(std::move(dependency));
+  }
   if (memory_kind_id == UnpinnedHostMemorySpace::kKindId) {
     return ToCpuEvent(std::move(dependency));
   }
@@ -635,6 +657,10 @@ absl::StatusOr<PjRtRawBufferRef>
 PjRtStreamExecutorRawClient::ImportForeignMemory(
     PJRT_Memory* memory_space, void* device_ptr, size_t size,
     PjRtOnceCallbackRef on_delete_callback, bool is_mutable) {
+  if (memory_space->memory_kind_id == SwapMemorySpace::kKindId) {
+    return absl::UnimplementedError(
+        "ImportForeignMemory is not supported for swap memory space.");
+  }
   if (memory_space->memory_kind_id == UnpinnedHostMemorySpace::kKindId) {
     return CpuRawBuffer::ImportForeignMemory(
         device_ptr, ToAnyInvocable(std::move(on_delete_callback)), size,

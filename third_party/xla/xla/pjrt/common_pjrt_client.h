@@ -1182,6 +1182,28 @@ class CommonPjRtRawBufferImpl : public PjRtRawBuffer {
   Future<> CopyRawDeviceToHost(void* dst, int64_t offset,
                                int64_t transfer_size) override;
 
+  // Copies sequential host `chunks` into this buffer starting at offset 0 after
+  // `dependencies` become ready, or returns `std::nullopt` if batched chunk
+  // copies are not supported. The caller must keep the memory referenced by
+  // `chunks` alive until the returned event completes.
+  virtual std::optional<absl::StatusOr<PjRtDeviceEventRef>>
+  CopyChunksFromHostToDeviceAndReturnEvent(
+      absl::Span<const absl::Span<const uint8_t>> chunks,
+      PjRtDeviceEventRefVector dependencies) {
+    return std::nullopt;
+  }
+
+  // Copies from this buffer starting at offset 0 into sequential host `chunks`
+  // after `dependencies` become ready, or returns `std::nullopt` if batched
+  // chunk copies are not supported. The caller must keep the memory referenced
+  // by `chunks` alive until the returned event completes.
+  virtual std::optional<absl::StatusOr<PjRtDeviceEventRef>>
+  CopyChunksFromDeviceToHostAndReturnEvent(
+      absl::Span<const absl::Span<uint8_t>> chunks,
+      PjRtDeviceEventRefVector dependencies) {
+    return std::nullopt;
+  }
+
   void ScheduleCopyTo(
       PjRtDeviceEventRefVector transfer_dependency_events,
       PjRtRawBufferRef dst_raw_buffer,

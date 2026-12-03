@@ -458,6 +458,7 @@ xla_test(
         ":se_gpu_pjrt_client",
         ":se_gpu_pjrt_client_test_lib",
         "//xla/pjrt:pjrt_client_test_common",
+        "//xla/pjrt/plugin/xla_gpu:xla_gpu_client_options",
         "//xla/tsl/platform:test_main",
     ],
 )
@@ -1166,6 +1167,7 @@ xla_cc_test(
         ":se_gpu_topology_description",
         "//xla:shape_util",
         "//xla:xla_data_proto_cc",
+        "//xla/pjrt:host_memory_spaces",
         "//xla/pjrt:pjrt_common",
         "//xla/pjrt:pjrt_compiler",
         "//xla/pjrt:pjrt_device_description",

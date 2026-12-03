@@ -2191,7 +2191,7 @@ std::unique_ptr<PjRtClient> MakeStreamExecutorGpuClient(
     std::unique_ptr<StreamExecutorGpuRawClient> raw_client,
     std::shared_ptr<KeyValueStoreInterface> kv_store,
     std::shared_ptr<xla::StreamExecutorGpuTopologyDescription> topology,
-    std::optional<int> num_processes) {
+    std::optional<int> num_processes, bool enable_swap_memory_space) {
   std::string platform_version =
       GpuPlatformVersionFromDevices(raw_client.get(), devices);
   PjRtPluginAttributes attrs;
@@ -2214,6 +2214,7 @@ std::unique_ptr<PjRtClient> MakeStreamExecutorGpuClient(
   std::vector<std::unique_ptr<PjRtMemorySpace>> memory_spaces;
   const int basePinnedId = devices.size();
   const int baseUnpinnedId = 2 * devices.size();
+  const int baseSwapId = 3 * devices.size();
   for (auto& device : devices) {
     device->SetClient(result.get());
     if (device->IsAddressable()) {
@@ -2232,6 +2233,12 @@ std::unique_ptr<PjRtClient> MakeStreamExecutorGpuClient(
           baseUnpinnedId + id, device.get());
       device->AttachMemorySpace(unpinned.get());
       memory_spaces.push_back(std::move(unpinned));
+      if (enable_swap_memory_space) {
+        auto swap =
+            std::make_unique<SwapMemorySpace>(baseSwapId + id, device.get());
+        device->AttachMemorySpace(swap.get());
+        memory_spaces.push_back(std::move(swap));
+      }
     }
     devices_copy.push_back(std::move(device));
   }
@@ -2461,7 +2468,8 @@ absl::StatusOr<std::unique_ptr<PjRtClient>> GetStreamExecutorGpuClient(
   return MakeStreamExecutorGpuClient(
       pjrt_platform_name, std::move(devices_and_topology.devices),
       options.node_id, std::move(raw_client), std::move(kv_store),
-      std::move(devices_and_topology.topology), options.num_nodes);
+      std::move(devices_and_topology.topology), options.num_nodes,
+      options.enable_swap_memory_space);
 }
 
 absl::StatusOr<std::unique_ptr<PjRtClient>> GetSharedStreamExecutorGpuClient(
@@ -2536,7 +2544,7 @@ absl::StatusOr<std::unique_ptr<PjRtClient>> GetSharedStreamExecutorGpuClient(
       /*process_index=*/options.node_id, std::move(raw_client),
       std::move(kv_store),
       /*topology=*/std::move(devices_and_topology.topology),
-      /*num_nodes=*/options.num_nodes);
+      /*num_processes=*/options.num_nodes, options.enable_swap_memory_space);
 }
 
 absl::Status ExchangeEmptyStreamExecutorGpuTopology(

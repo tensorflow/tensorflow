@@ -25,6 +25,7 @@ limitations under the License.
 #include <cstring>
 #include <memory>
 #include <new>
+#include <numeric>
 #include <optional>
 #include <string>
 #include <tuple>
@@ -361,6 +362,20 @@ TEST(StreamExecutorGpuClientTest, MemorySpace) {
     EXPECT_EQ(unpinned->kind_id(), UnpinnedHostMemorySpace::kKindId);
     EXPECT_THAT(device->memory_space_by_kind(UnpinnedHostMemorySpace::kKind),
                 absl_testing::IsOkAndHolds(unpinned));
+    EXPECT_THAT(device->memory_space_by_kind(SwapMemorySpace::kKind),
+                absl_testing::StatusIs(absl::StatusCode::kInternal));
+  }
+
+  GpuClientOptions swap_options = GetTestGpuClientOptions();
+  swap_options.enable_swap_memory_space = true;
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> swap_client,
+                       GetStreamExecutorGpuClient(swap_options));
+  for (PjRtDevice* device : swap_client->devices()) {
+    ASSERT_EQ(device->memory_spaces().size(), 4);
+    PjRtMemorySpace* swap = device->memory_spaces()[3];
+    EXPECT_EQ(swap->kind_id(), SwapMemorySpace::kKindId);
+    EXPECT_THAT(device->memory_space_by_kind(SwapMemorySpace::kKind),
+                absl_testing::IsOkAndHolds(swap));
   }
 }
 
@@ -5457,6 +5472,112 @@ TEST(StreamExecutorGpuClientTest,
 TEST(StreamExecutorGpuClientTest,
      AcquireExternalDmaAccessOnSliceWaitsForEarlierComputation) {
   WriteThroughExternalDmaAccessAfterEarlierComputation(/*use_slice=*/true);
+}
+
+TEST(StreamExecutorGpuClientTest,
+     SwapMemorySpacePreservesLayoutAndSubBytePackingAcrossDeviceAndPinnedHost) {
+  GpuClientOptions options = GetTestGpuClientOptions();
+  options.enable_swap_memory_space = true;
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client,
+                       GetStreamExecutorGpuClient(options));
+  PjRtDevice* device = client->addressable_devices()[0];
+  ASSERT_OK_AND_ASSIGN(PjRtMemorySpace * device_space,
+                       device->default_memory_space());
+  ASSERT_OK_AND_ASSIGN(
+      PjRtMemorySpace * pinned_space,
+      device->memory_space_by_kind(PinnedHostMemorySpace::kKind));
+  ASSERT_OK_AND_ASSIGN(PjRtMemorySpace * swap_space,
+                       device->memory_space_by_kind(SwapMemorySpace::kKind));
+
+  // Allocate > 16 MiB (2048 x 2300 x 4B = 18,841,600 bytes -> two 8 MiB chunks
+  // + one 2,064,384-byte remainder chunk) with a non-default column-major
+  // layout.
+  const int64_t rows = 2048;
+  const int64_t cols = 2300;
+  Literal expected = LiteralUtil::CreateFromDimensions(S32, {rows, cols});
+  absl::Span<int32_t> expected_span = expected.data<int32_t>();
+  std::iota(expected_span.begin(), expected_span.end(), 1);
+  Layout col_major = LayoutUtil::MakeLayout({0, 1});
+
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> dev_buf,
+      client->BufferFromHostLiteral(expected, device_space, &col_major));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> swap_buf,
+                       dev_buf->CopyToMemorySpace(swap_space));
+  EXPECT_TRUE(
+      Layout::Equal().IgnoreMemorySpace()(swap_buf->on_device_shape().layout(),
+                                          dev_buf->on_device_shape().layout()));
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> pinned_buf,
+                       swap_buf->CopyToMemorySpace(pinned_space));
+  EXPECT_EQ(pinned_buf->on_device_shape(), swap_buf->on_device_shape());
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> donated_swap,
+                       client->CreateUninitializedBuffer(
+                           swap_buf->on_device_shape(), swap_space));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> swap_from_pinned,
+                       pinned_buf->CopyToMemorySpace(donated_swap.get()));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> dev_roundtrip,
+                       swap_from_pinned->CopyToMemorySpace(device_space));
+  EXPECT_EQ(dev_roundtrip->on_device_shape(), dev_buf->on_device_shape());
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<Literal> actual,
+                       dev_roundtrip->ToLiteral().Await());
+  EXPECT_EQ(*actual, expected);
+
+  // Verify sub-byte S4 packing preservation as well.
+  Literal s4_expected = LiteralUtil::CreateR2<s4>(
+      {{s4(1), s4(-2), s4(3), s4(-4)}, {s4(5), s4(-6), s4(7), s4(-8)}});
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> s4_dev,
+      client->BufferFromHostLiteral(s4_expected, device_space, &col_major));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> s4_swap,
+                       s4_dev->CopyToMemorySpace(swap_space));
+  EXPECT_TRUE(Layout::Equal().IgnoreMemorySpace()(
+      s4_swap->on_device_shape().layout(), s4_dev->on_device_shape().layout()));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> s4_back,
+                       s4_swap->CopyToMemorySpace(device_space));
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<Literal> s4_actual,
+                       s4_back->ToLiteral().Await());
+  EXPECT_EQ(*s4_actual, s4_expected);
+}
+
+TEST(StreamExecutorGpuClientTest,
+     DeferredSwapCopyMaterializesAllocationEventWhenScheduled) {
+  GpuClientOptions options = GetTestGpuClientOptions();
+  options.enable_swap_memory_space = true;
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client,
+                       GetStreamExecutorGpuClient(options));
+  auto* raw_client = absl::down_cast<PjRtStreamExecutorRawClient*>(
+      absl::down_cast<CommonPjRtClient*>(client.get())->raw_client());
+  PjRtDevice* device = client->addressable_devices()[0];
+  ASSERT_OK_AND_ASSIGN(PjRtMemorySpace * device_space,
+                       device->default_memory_space());
+  ASSERT_OK_AND_ASSIGN(PjRtMemorySpace * swap_space,
+                       device->memory_space_by_kind(SwapMemorySpace::kKind));
+  ASSERT_OK_AND_ASSIGN(
+      LocalDeviceState * local_device_state,
+      raw_client->GetLocalDeviceState(device->local_device_id()));
+  ASSERT_EQ(local_device_state->allocation_model(),
+            LocalDeviceState::kComputeSynchronized);
+
+  Literal expected = LiteralUtil::CreateR1<int32_t>({10, 20, 30, 40});
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> base_swap,
+                       client->BufferFromHostLiteral(expected, swap_space));
+  auto [h2d_gate_promise, h2d_gate_future] = MakePromise();
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> pending_swap,
+      base_swap->DonateWithControlDependency(std::move(h2d_gate_future)));
+
+  size_t h2d_sync_point = local_device_state->GetNextComputeStreamSyncPoint();
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> dev_dst,
+                       pending_swap->CopyToMemorySpace(device_space));
+  EXPECT_EQ(local_device_state->GetNextComputeStreamSyncPoint(),
+            h2d_sync_point + 1);
+
+  h2d_gate_promise.Set();
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<Literal> h2d_actual,
+                       dev_dst->ToLiteral().Await());
+  EXPECT_EQ(*h2d_actual, expected);
 }
 
 }  // namespace
