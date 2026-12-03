@@ -89,7 +89,10 @@ absl::StatusOr<bool> AllGatherOptimizer::RunImpl(
        module->MakeNonfusionComputations(execution_threads)) {
     for (HloInstruction* instruction :
          computation->MakeInstructionPostOrder()) {
-      if (!HloOpcodeIsBinaryCommutative(instruction->opcode())) {
+      // Subtract is not commutative, but the rewrite below keeps the operand
+      // order, so it is equally valid.
+      if (!HloOpcodeIsBinaryCommutative(instruction->opcode()) &&
+          instruction->opcode() != HloOpcode::kSubtract) {
         continue;
       }
 

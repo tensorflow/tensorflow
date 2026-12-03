@@ -95,6 +95,31 @@ add.1 = bf16[8,128,1024]{2,1,0} add(all-gather.1, all-gather.2)
   EXPECT_EQ(CollectiveCount<HloOpcode::kReduceScatter>(module), 2);
 }
 
+TEST_F(GpuAllGatherOptimizerTest, SubtractOptimizedKeepingOperandOrder) {
+  constexpr absl::string_view kHloString = R"(
+HloModule SubtractAllGather
+
+ENTRY main {
+  x = f32[4] parameter(0)
+  y = f32[4] parameter(1)
+  ag_x = f32[8] all-gather(x), dimensions={0}, replica_groups={{0,1}}
+  ag_y = f32[8] all-gather(y), dimensions={0}, replica_groups={{0,1}}
+  ROOT result = f32[8] subtract(ag_x, ag_y)
+}
+)";
+
+  ASSERT_OK_AND_ASSIGN(auto module, RunPass(kHloString, /*num_replicas=*/1,
+                                            /*num_partitions=*/2,
+                                            /*expect_change=*/true));
+  // Expect all-gather(subtract(x, y)), not subtract(y, x).
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  ASSERT_EQ(root->opcode(), HloOpcode::kAllGather);
+  const HloInstruction* subtract = root->operand(0);
+  ASSERT_EQ(subtract->opcode(), HloOpcode::kSubtract);
+  EXPECT_EQ(subtract->operand(0)->parameter_number(), 0);
+  EXPECT_EQ(subtract->operand(1)->parameter_number(), 1);
+}
+
 TEST_F(GpuAllGatherOptimizerTest, DisbledSPMDPartitioningJAXBug) {
   absl::string_view hlo_string = R"(
 HloModule pjit_f, entry_computation_layout={(f32[4,8]{1,0}, f32[4,8]{1,0})->f32[8,8]{1,0}}

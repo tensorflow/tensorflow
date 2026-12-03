@@ -30,7 +30,8 @@ namespace gpu {
 // to
 //   allgather(binary_op(op1(a),op2(b)))
 //
-// Where binary_op is commutative and takes exactly two operands as input.
+// Where binary_op is a commutative binary operation or subtraction and takes
+// exactly two operands as input.
 //
 class AllGatherOptimizer : public HloModulePass {
  public:
