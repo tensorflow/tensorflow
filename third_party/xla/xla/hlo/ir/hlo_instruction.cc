@@ -3677,7 +3677,7 @@ absl::Status HloInstruction::ReplaceUseWithDifferentShape(
 
   RemoveUser(user);
 
-  TF_RET_CHECK(absl::c_count(user->operands_, this) >= 0);
+  TF_RET_CHECK(absl::c_count(user->operands_, this) > 0);
   absl::c_replace(user->operands_, this, new_producer);
   new_producer->AddUser(user);
   // Custom fusions may not be able to handle deduplicated operands.
