@@ -17931,6 +17931,91 @@ ENTRY entry {
 }
 
 TEST_P(SpmdPartitioningTest,
+       GatherPartitionedOnTrivialSliceDimsPerGroupFilterReshard) {
+  auto verify_pred_collectives_stay_in_group = [](const HloModule* module,
+                                                  auto group_of) -> int64_t {
+    int64_t pred_collectives = 0;
+    for (const HloComputation* computation : module->computations()) {
+      for (const HloInstruction* inst : computation->instructions()) {
+        if (inst->shape().element_type() != PRED) {
+          continue;
+        }
+        if (inst->opcode() == HloOpcode::kCollectivePermute) {
+          ++pred_collectives;
+          for (const auto& [src, dst] : inst->source_target_pairs()) {
+            EXPECT_EQ(group_of(src), group_of(dst)) << inst->ToString();
+          }
+        } else if (inst->opcode() == HloOpcode::kAllGather ||
+                   inst->opcode() == HloOpcode::kAllToAll ||
+                   inst->opcode() == HloOpcode::kAllReduce ||
+                   inst->opcode() == HloOpcode::kReduceScatter) {
+          ++pred_collectives;
+          for (const std::vector<int64_t>& group :
+               inst->device_list()->flattened_replica_groups()) {
+            for (int64_t dev : group) {
+              EXPECT_EQ(group_of(dev), group_of(group[0])) << inst->ToString();
+            }
+          }
+        }
+      }
+    }
+    return pred_collectives;
+  };
+
+  {
+    SCOPED_TRACE("3d_mesh_collective_permute_f32");
+    constexpr absl::string_view kHlo = R"hlo(
+HloModule module
+
+ENTRY entry {
+  %input = f32[8,8] parameter(0),
+    sharding={devices=[2,1,4]<=[2,2,2]T(1,0,2) last_tile_dim_replicate}
+  %indices = s32[4,1] parameter(1),
+    sharding={devices=[2,1,4]<=[2,2,2]T(2,0,1) last_tile_dim_replicate}
+  ROOT %gather = f32[4,8] gather(%input, %indices), offset_dims={1},
+    collapsed_slice_dims={0}, start_index_map={0}, index_vector_dim=1,
+    slice_sizes={1,8},
+    sharding={devices=[2,2,2]<=[2,2,2]T(2,0,1) last_tile_dim_replicate}
+})hlo";
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         PartitionComputation(kHlo, /*num_devices=*/8));
+    EXPECT_NE(FindInstruction(module.get(), HloOpcode::kGather), nullptr);
+    EXPECT_THAT(
+        module->entry_computation()->root_instruction(),
+        AllOf(op::AllReduce(op::Select(_, _, _)), op::Shape("f32[2,4]")));
+    EXPECT_GT(verify_pred_collectives_stay_in_group(
+                  module.get(), [](int64_t dev) { return (dev / 2) % 2; }),
+              0);
+  }
+
+  {
+    SCOPED_TRACE("2d_index_dim_swap_bf16");
+    constexpr absl::string_view kHlo = R"hlo(
+HloModule module
+
+ENTRY entry {
+  %input = bf16[64,8] parameter(0),
+    sharding={devices=[2,1,2]<=[4] last_tile_dim_replicate}
+  %indices = s32[4,4,1] parameter(1),
+    sharding={devices=[2,1,1,2]<=[2,2]T(1,0) last_tile_dim_replicate}
+  ROOT %gather = bf16[4,4,8] gather(%input, %indices), offset_dims={2},
+    collapsed_slice_dims={0}, start_index_map={0}, index_vector_dim=2,
+    slice_sizes={1,8},
+    sharding={devices=[1,2,1,2]<=[2,2]T(1,0) last_tile_dim_replicate}
+})hlo";
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         PartitionComputation(kHlo, /*num_devices=*/4));
+    EXPECT_NE(FindInstruction(module.get(), HloOpcode::kGather), nullptr);
+    EXPECT_THAT(
+        module->entry_computation()->root_instruction(),
+        AllOf(op::AllReduce(op::Select(_, _, _)), op::Shape("bf16[4,2,8]")));
+    EXPECT_GT(verify_pred_collectives_stay_in_group(
+                  module.get(), [](int64_t dev) { return dev / 2; }),
+              0);
+  }
+}
+
+TEST_P(SpmdPartitioningTest,
        GatherPartitionedOnTrivialSliceDimsForceIndexParallel) {
   absl::string_view hlo_string = R"(
 HloModule module

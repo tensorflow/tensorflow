@@ -801,14 +801,16 @@ absl::StatusOr<HloInstruction*> PartitionGatherTrivialSlicedOperandDimensions(
                                         indices_max, ComparisonDirection::kGt));
       filter = b->AddInstruction(HloInstruction::CreateBinary(
           filter_shape, HloOpcode::kOr, compare_lt, compare_gt));
-      filter->set_sharding(indices.hlo()->sharding());
-      // Make sure that filter is of the same shape on the index pass-through
-      // dimensions as the partitioned gather output, since we will need to
-      // filter the gather output later.
-      PartitionedHlo pfilter(filter, filter_base_shape, indices.state());
+      // `indices_min` and `indices_max` vary across operand trivial slice
+      // groups, so reshard `filter` to match `pgather` strictly within each
+      // group.
+      filter->set_sharding(indices_grouped.sharding);
+      PartitionedHlo pfilter(
+          filter, GetPerGroupBaseShape(indices_grouped, filter_base_shape),
+          per_group_new_indices.state());
       pfilter =
           pfilter.Reshard(hlo_sharding_util::GatherIndexShardingFromOutput(
-              hlo_sharding_util::UngroupSharding(output_grouped), gather));
+              output_grouped.sharding, gather));
       filter = pfilter.hlo();
 
       if (dnums.index_vector_dim() < indices.num_dimensions()) {
