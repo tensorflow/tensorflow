@@ -2185,7 +2185,7 @@ diff --git b/test/BUILD b/test/BUILD
 new file mode 100644
 --- /dev/null
 +++ b/test/BUILD
-@@ -0,0 +1,113 @@
+@@ -0,0 +1,112 @@
 +load("@rules_cc//cc:cc_library.bzl", "cc_library")
 +
 +# copybara:uncomment_begin
@@ -2215,7 +2215,6 @@ new file mode 100644
 +#     exclude = [
 +#         "Conversion/amd/dedup-by-constancy.mlir",  # AMD-specific, broken
 +#         "Conversion/amd/wmma-v2-shortcut.mlir",  # AMD-specific, broken on it's first integeration.
-+#         "TritonGPU/optimize_epilogue.mlir",  # TODO: b/346283526 - AMD-specific, triggering UBSAN
 +#     ],
 +#     size_override = {
 +#         # Runs two full consan pipelines over ~80 split-input cases; under ASAN this
