@@ -5168,8 +5168,8 @@ tf_kernel_library(
     name = "decode_compressed_op",
     prefix = "decode_compressed_op",
     deps = [
-        "//tensorflow/core:lib_internal",
         "@net_zstd//:zstd",
+        "@zlib",
     ] + PARSING_DEPS,
 )
 
@@ -5190,9 +5190,11 @@ tf_cc_test(
         "@com_google_absl//absl/container:inlined_vector",
         "@com_google_absl//absl/log:check",
         "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
         "@com_google_absl//absl/strings:str_format",
         "@com_google_absl//absl/strings:string_view",
         "@com_google_benchmark//:benchmark",
+        "@com_google_googletest//:gtest",
     ],
 )
 
