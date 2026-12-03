@@ -312,6 +312,10 @@ class RelativeLocationAnalysis {
                .empty())) {
         return {kUnordered, true};
       }
+      // CopyRemover::ValuesInterfere rejects merging ranges whenever a
+      // remaining instruction has a cross-range use and definition that cannot
+      // share a buffer, so any surviving use/definition pair at the same
+      // instruction can safely execute in place (use before definition).
       if (entry1.second.is_definition != entry2.second.is_definition) {
         order = entry1.second.is_definition ? kBeforeStart : kAfterEnd;
       }
@@ -951,8 +955,50 @@ void CopyRemover::SpliceAfter(ValueNode* head, ValueNode* insert_after) {
   head->prev = insert_after;
 }
 
+bool CopyRemover::HasUnshareableUseDef(const ValueNode* use_range,
+                                       const ValueNode* def_range,
+                                       const HloInstruction* copy) const {
+  absl::flat_hash_map<const HloInstruction*,
+                      absl::InlinedVector<const HloValue*, 1>>
+      defs_by_instr;
+  ForEachValueInRange(def_range, [&](const ValueNode* node) {
+    const HloInstruction* def_instr = node->value->defining_instruction();
+    if (def_instr != copy && def_instr->operand_count() > 0) {
+      defs_by_instr[def_instr].push_back(node->value);
+    }
+  });
+  if (defs_by_instr.empty()) {
+    return false;
+  }
+  const ValueNode* node = use_range;
+  do {
+    for (const HloUse* use : node->uses) {
+      auto it = defs_by_instr.find(use->instruction);
+      if (it == defs_by_instr.end()) {
+        continue;
+      }
+      HloInstruction* operand =
+          use->instruction->mutable_operand(use->operand_number);
+      if (absl::c_any_of(it->second, [&](const HloValue* def_value) {
+            return !dataflow_.CanShareOperandBufferWithUser(
+                operand, use->operand_index, def_value->defining_instruction(),
+                def_value->defining_index(), alias_info_);
+          })) {
+        return true;
+      }
+    }
+    node = node->next;
+  } while (node != use_range);
+  return false;
+}
+
 bool CopyRemover::ValuesInterfere(const ValueNode* src, const ValueNode* dest,
                                   bool dest_spliced_into_src) {
+  const HloInstruction* copy = dest->value->defining_instruction();
+  if (HasUnshareableUseDef(src, dest, copy) ||
+      HasUnshareableUseDef(dest, src, copy)) {
+    return true;
+  }
   auto build_regions = [this](const ValueNode* start) {
     LiveRangeRegions regions;
     auto find_or_add_comp =
