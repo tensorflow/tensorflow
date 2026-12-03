@@ -103,7 +103,22 @@ void ExpectDataMovementResults(std::vector<Literal> results) {
   LiteralTestUtil::ExpectR1Equal<uint32_t>({13, 14}, r1[5]);
 }
 
-class DataMovementCollectivesAotTest : public CollectiveAotTestBase {};
+class DataMovementCollectivesAotTest : public CollectiveAotTestBase {
+ protected:
+  // Keeps data-movement collectives on the default NCCL paths unless a test
+  // opts into memcpy or symmetric/peer memory.
+  DebugOptions GetDebugOptionsForTest() const override {
+    DebugOptions debug_options =
+        CollectiveAotTestBase::GetDebugOptionsForTest();
+    DisableCollectiveKernels(debug_options);
+    debug_options.set_xla_gpu_all_gather_mode(
+        DebugOptions::COLLECTIVES_PRIVATE_MEMORY);
+    // Despite its name, also selects GXL for AllGatherThunk.
+    debug_options.set_xla_gpu_enable_gxl_ragged_all_to_all(false);
+    debug_options.set_xla_gpu_use_memcpy_local_p2p(false);
+    return debug_options;
+  }
+};
 
 // Default (COLLECTIVES_PRIVATE_MEMORY, NCCL) lowering, kept asynchronous.
 TEST_P(DataMovementCollectivesAotTest, AllGatherAllToAllAndBroadcastAsync) {

@@ -85,7 +85,19 @@ void ExpectCollectivePermutes(const std::vector<Literal>& r0,
   LiteralTestUtil::ExpectR1Equal<uint32_t>({1, 1}, r1[3]);
 }
 
-class P2PCollectivesAotTest : public CollectiveAotTestBase {};
+class P2PCollectivesAotTest : public CollectiveAotTestBase {
+ protected:
+  // Defaults collective-permute to private memory without connected
+  // components.
+  DebugOptions GetDebugOptionsForTest() const override {
+    DebugOptions debug_options =
+        CollectiveAotTestBase::GetDebugOptionsForTest();
+    debug_options.set_xla_gpu_collective_permute_mode(
+        DebugOptions::COLLECTIVES_PRIVATE_MEMORY);
+    debug_options.set_xla_gpu_collective_permute_connected_components(false);
+    return debug_options;
+  }
+};
 
 // COLLECTIVES_PRIVATE_MEMORY with SourceTargetConnectedComponents, plus the
 // degenerate lowerings: empty pairs (MemzeroThunk) and identity pairs (copy).
