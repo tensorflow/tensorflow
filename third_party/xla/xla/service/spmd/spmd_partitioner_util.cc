@@ -1949,9 +1949,9 @@ std::optional<HloInstruction*> ExchangeHaloAndGetValidData(
 
   // Now we determine if we need extra padding after the concat.
   //
-  // The max of halo size or the first shard's explicit left padding.
+  // The max left halo size across all shards (including shard 0).
   int64_t max_left_halo_or_padding_size =
-      std::max(max_left_halo_size, explicit_left_padding_on_full_shape);
+      left_halo_size_function.MaxInRange(0, shard_count);
   // The calculation that returns the dynamic slice index for a shard on the
   // padded concat, which is the difference between
   // max_left_halo_or_padding_size and its left halo size.
@@ -1997,9 +1997,7 @@ std::optional<HloInstruction*> ExchangeHaloAndGetValidData(
     auto slice_shape = concat->shape();
     slice_shape.set_dimensions(dim, shard_size_with_halo);
 
-    if (left_halo_size_function.IsConstant() &&
-        left_halo_size_function.Calculate(0) ==
-            explicit_left_padding_on_full_shape) {
+    if (left_halo_size_function.IsConstant()) {
       std::vector<int64_t> start_indices(slice_shape.dimensions().size(), 0);
       std::vector<int64_t> strides(slice_shape.dimensions().size(), 1);
       valid_slice = b->AddInstruction(
@@ -2027,8 +2025,10 @@ std::optional<HloInstruction*> ExchangeHaloAndGetValidData(
   int64_t total_right_padding = padded_full_shape_size -
                                 base_shape.dimensions(dim) -
                                 explicit_left_padding_on_full_shape;
+  const bool has_left_padding = explicit_left_padding_on_full_shape > 0 ||
+                                left_halo_size_function.Calculate(0) > 0;
   // Mask off garbage data due to uneven partition or low/high padding.
-  if (explicit_left_padding_on_full_shape > 0 || total_right_padding > 0) {
+  if (has_left_padding || total_right_padding > 0) {
     PrimitiveType index_type = S32;
     if (base_shape.dimensions(dim) + explicit_left_padding_on_full_shape >=
             std::numeric_limits<int32_t>::max() ||
@@ -2051,7 +2051,7 @@ std::optional<HloInstruction*> ExchangeHaloAndGetValidData(
                                      broadcast_start_index_in_padded_shape));
     auto mask_shape = ShapeUtil::ChangeElementType(index_shape, PRED);
     std::vector<HloInstruction*> predicates;
-    if (explicit_left_padding_on_full_shape > 0) {
+    if (has_left_padding) {
       auto valid_index_start =
           b->AddInstruction(HloInstruction::CreateBroadcast(
               index_shape,

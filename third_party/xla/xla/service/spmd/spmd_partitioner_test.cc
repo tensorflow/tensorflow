@@ -24367,6 +24367,125 @@ ENTRY entry {
               op::AllReduce(op::Select()));
 }
 
+TEST_P(SpmdPartitioningTest, SelectAndScatterWithOverlapZeroPadding) {
+  absl::string_view hlo_string = R"(
+HloModule module
+
+ge {
+  a = f32[] parameter(0)
+  b = f32[] parameter(1)
+  ROOT compare = pred[] compare(a, b), direction=GE
+}
+
+sum {
+  c = f32[] parameter(0)
+  d = f32[] parameter(1)
+  ROOT add = f32[] add(c, d)
+}
+
+ENTRY entry {
+  %param = f32[8] parameter(0)
+  %param.copy = f32[8] copy(%param), sharding={devices=[2]<=[2]}
+  %source = f32[6] parameter(1)
+  %source.copy = f32[6] copy(%source), sharding={devices=[2]<=[2]}
+  %zero = f32[] constant(0), sharding={replicated}
+  ROOT %sas = f32[8] select-and-scatter(%param.copy, %source.copy, %zero),
+    window={size=3 stride=1 pad=0_0}, select=ge, scatter=sum,
+    sharding={devices=[2]<=[2]}
+})";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       PartitionComputation(hlo_string, /*num_devices=*/2));
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  // On both shards, data_left_halo_sizes is 2 (since first_window(0) = -2 and
+  // first_window(1) = 2), so the output dynamic slice must slice at offset 2 on
+  // all shards (not pad_low = 0 on shard 0), and both left (< 0) and right
+  // (>= 8) out-of-bounds data indices must be masked.
+  auto masked_data_with_halo =
+      AllOf(op::Shape("f32[8]{0}"),
+            op::Select(op::And(op::Compare(op::Add(op::Iota(), op::Broadcast()),
+                                           op::Broadcast(op::Constant())),
+                               op::Compare(op::Add(op::Iota(), op::Broadcast()),
+                                           op::Broadcast(op::Constant()))),
+                       op::Concatenate(), op::Broadcast(op::Constant())));
+  auto masked_source_with_halo = AllOf(
+      op::Shape("f32[6]{0}"),
+      op::Select(op::And(op::Compare(op::Add(op::Iota(), op::Broadcast()),
+                                     op::Broadcast(op::Constant())),
+                         op::Compare(op::Add(op::Iota(), op::Broadcast()),
+                                     op::Broadcast(op::Constant()))),
+                 op::DynamicSlice(op::Pad(op::Concatenate(), op::Constant()),
+                                  op::Reshape()),
+                 op::Broadcast(op::Constant())));
+  EXPECT_THAT(
+      root, AllOf(op::DynamicSlice(op::SelectAndScatter(masked_data_with_halo,
+                                                        masked_source_with_halo,
+                                                        op::Constant()),
+                                   op::Subtract()),
+                  op::Shape("f32[4]{0}")));
+}
+
+TEST_P(SpmdPartitioningTest, SelectAndScatterWithPaddingExceedingWindowSize) {
+  absl::string_view hlo_string = R"(
+HloModule module
+
+ge {
+  a = f32[] parameter(0)
+  b = f32[] parameter(1)
+  ROOT compare = pred[] compare(a, b), direction=GE
+}
+
+sum {
+  c = f32[] parameter(0)
+  d = f32[] parameter(1)
+  ROOT add = f32[] add(c, d)
+}
+
+ENTRY entry {
+  %param = f32[8] parameter(0)
+  %param.copy = f32[8] copy(%param), sharding={devices=[2]<=[2]}
+  %source = f32[10] parameter(1)
+  %source.copy = f32[10] copy(%source), sharding={devices=[2]<=[2]}
+  %zero = f32[] constant(0), sharding={replicated}
+  ROOT %sas = f32[8] select-and-scatter(%param.copy, %source.copy, %zero),
+    window={size=2 stride=1 pad=3_0}, select=ge, scatter=sum,
+    sharding={devices=[2]<=[2]}
+})";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       PartitionComputation(hlo_string, /*num_devices=*/2));
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  // With pad_low=3 >= window_size=2, first_window is [2, 6], so
+  // source_left_halo_sizes is [-2, -1]. ExchangeHalo strips 1 leading element
+  // from each source shard, so start_offset_on_padded_concat must be [1, 0]
+  // (i.e. shard_ordinal * -1 + 1) on the unpadded concat without clamping up
+  // to explicit_left_padding_on_full_shape = 0.
+  auto masked_data_with_halo =
+      AllOf(op::Shape("f32[6]{0}"),
+            op::Select(op::And(op::Compare(op::Add(op::Iota(), op::Broadcast()),
+                                           op::Broadcast(op::Constant())),
+                               op::Compare(op::Add(op::Iota(), op::Broadcast()),
+                                           op::Broadcast(op::Constant()))),
+                       op::Concatenate(), op::Broadcast(op::Constant())));
+  auto source_slice_offset =
+      op::Add(op::Multiply(op::Reshape(), op::Constant()), op::Constant());
+  auto masked_source_with_halo =
+      AllOf(op::Shape("f32[5]{0}"),
+            op::Select(op::Compare(op::Add(op::Iota(), op::Broadcast()),
+                                   op::Broadcast(op::Constant())),
+                       op::DynamicSlice(op::Concatenate(), source_slice_offset),
+                       op::Broadcast(op::Constant())));
+  EXPECT_THAT(
+      root, AllOf(op::DynamicSlice(op::SelectAndScatter(masked_data_with_halo,
+                                                        masked_source_with_halo,
+                                                        op::Constant()),
+                                   op::Subtract()),
+                  op::Shape("f32[4]{0}")));
+  const HloInstruction* source_slice = root->operand(0)->operand(1)->operand(1);
+  ASSERT_EQ(source_slice->opcode(), HloOpcode::kDynamicSlice);
+  const HloInstruction* offset_add = source_slice->operand(1);
+  ASSERT_EQ(offset_add->opcode(), HloOpcode::kAdd);
+  EXPECT_EQ(offset_add->operand(1)->literal().GetFirstInteger(), 1);
+}
+
 }  // namespace
 }  // namespace spmd
 }  // namespace xla

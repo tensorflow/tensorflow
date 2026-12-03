@@ -7156,12 +7156,14 @@ absl::Status SpmdPartitioningVisitor::HandleSelectAndScatter(
         (limit_window[i] - first_window[i]).MaxInRange(0, shard_count);
     auto first_window_hlo =
         first_window[i].Calculate(partition_ordinals[i], &b_);
+    int64_t padded_source_size =
+        std::max(limit_window[i].Calculate(shard_count - 1),
+                 first_window[i].MaxInRange(0, shard_count) + max_windows);
     // Padding on the source is filled with the init value so they do not change
     // the data on overlapping windows.
     auto resharded_source = ExchangeHaloAndGetValidData(
         source_shard_hlo, source.base_shape(), source_left_halo_sizes[i],
-        source_right_halo_sizes[i], 0,
-        limit_window[i].Calculate(shard_count - 1), max_windows, i,
+        source_right_halo_sizes[i], 0, padded_source_size, max_windows, i,
         hlo->sharding(), first_window_hlo, replicated_init.hlo(),
         partition_ordinals[i], collective_ops_creator_, next_channel_id_, &b_);
     if (!resharded_source) {
@@ -7172,10 +7174,12 @@ absl::Status SpmdPartitioningVisitor::HandleSelectAndScatter(
     auto offset_start_in_data =
         MultiplyAddDivideOffsetCalculation(wd.stride(), 0, 1)
             .Calculate(first_window_hlo, &b_);
-    int64_t padded_data_size =
-        (limit_window[i].Calculate(shard_count - 1) - 1) * wd.stride() +
-        wd.size();
     int64_t data_shard_size = (max_windows - 1) * wd.stride() + wd.size();
+    int64_t padded_data_size = std::max(
+        (limit_window[i].Calculate(shard_count - 1) - 1) * wd.stride() +
+            wd.size(),
+        first_window[i].MaxInRange(0, shard_count) * wd.stride() +
+            data_shard_size);
     auto resharded_data = ExchangeHaloAndGetValidData(
         data_shard_hlo, operand.base_shape(), data_left_halo_sizes[i],
         data_right_halo_sizes[i], wd.padding_low(), padded_data_size,
@@ -7230,7 +7234,6 @@ absl::Status SpmdPartitioningVisitor::HandleSelectAndScatter(
       if (hlo->sharding().dimension(i) == 1) {
         continue;
       }
-      int64_t pad_low = hlo->window().dimensions(i).padding_low();
       HloInstruction* shard_ordinal = partition_ordinals[i];
       if (shard_ordinal->shape().element_type() != index_type) {
         shard_ordinal = b_.AddInstruction(
@@ -7242,18 +7245,7 @@ absl::Status SpmdPartitioningVisitor::HandleSelectAndScatter(
         left_halo_size = b_.AddInstruction(
             HloInstruction::CreateConvert(scalar_index_shape, left_halo_size));
       }
-      if (data_left_halo_sizes[i].Calculate(0) == pad_low) {
-        slice_offsets[i] = left_halo_size;
-      } else {
-        auto is_shard0 = b_.AddInstruction(HloInstruction::CreateCompare(
-            ShapeUtil::MakeShape(PRED, {}), zero, shard_ordinal,
-            ComparisonDirection::kEq));
-        auto pad_low_hlo = b_.AddInstruction(HloInstruction::CreateConstant(
-            LiteralUtil::CreateR0(index_type, pad_low)));
-        slice_offsets[i] = b_.AddInstruction(HloInstruction::CreateTernary(
-            scalar_index_shape, HloOpcode::kSelect, is_shard0, pad_low_hlo,
-            left_halo_size));
-      }
+      slice_offsets[i] = left_halo_size;
     }
     return b_.AddInstruction(HloInstruction::CreateDynamicSlice(
         shard_shape, sharded_select_and_scatter, slice_offsets,
