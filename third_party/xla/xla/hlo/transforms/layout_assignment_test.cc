@@ -2969,6 +2969,48 @@ TEST_F(LayoutAssignmentTest, SharedBranchComputationMismatch) {
   EXPECT_IS_OK(layout_assignment.Run(m.get()).status());
 }
 
+TEST_F(LayoutAssignmentTest, VariadicReduceOutputFeedingConditional) {
+  const char* module_str = R"hlo(
+  HloModule test
+
+  %add (a0: f32[], a1: s32[], b0: f32[], b1: s32[]) -> (f32[], s32[]) {
+    %a0 = f32[] parameter(0)
+    %a1 = s32[] parameter(1)
+    %b0 = f32[] parameter(2)
+    %b1 = s32[] parameter(3)
+    %add0 = f32[] add(%a0, %b0)
+    %add1 = s32[] add(%a1, %b1)
+    ROOT %tuple = (f32[], s32[]) tuple(%add0, %add1)
+  }
+
+  %branch (param: s32[3,3]) -> s32[3,3] {
+    %param = s32[3,3] parameter(0)
+    ROOT %cc = s32[3,3]{0,1} custom-call(%param), custom_call_target="LayoutConstraint", operand_layout_constraints={s32[3,3]{0,1}}
+  }
+
+  ENTRY %main (p0: f32[3,3,3], p1: s32[3,3,3], index: s32[]) -> s32[3,3] {
+    %p0 = f32[3,3,3] parameter(0)
+    %p1 = s32[3,3,3] parameter(1)
+    %index = s32[] parameter(2)
+    %c0 = f32[] constant(0)
+    %c1 = s32[] constant(0)
+    %reduce = (f32[3,3], s32[3,3]) reduce(%p0, %p1, %c0, %c1), dimensions={0}, to_apply=%add
+    %gte = s32[3,3] get-tuple-element(%reduce), index=1
+    ROOT %conditional = s32[3,3] conditional(%index, %gte), branch_computations={%branch}
+  }
+  )hlo";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> m,
+                       ParseAndReturnVerifiedModule(module_str));
+  ComputationLayout* computation_layout = m->mutable_entry_computation_layout();
+  LayoutAssignment layout_assignment(computation_layout);
+  EXPECT_IS_OK(layout_assignment.Run(m.get()).status());
+
+  const Shape& shape = FindInstruction(m.get(), "reduce")->shape();
+  EXPECT_TRUE(LayoutUtil::Equal(shape.tuple_shapes(0).layout(),
+                                shape.tuple_shapes(1).layout()));
+}
+
 TEST_F(LayoutAssignmentTest, AsyncStartDoneMandatoryConstraints) {
   const char* module_str = R"hlo(
 HloModule AsyncStartDoneMandatoryConstraints, entry_computation_layout={(f32[4,8]{0,1})->f32[4,8]{0,1}}

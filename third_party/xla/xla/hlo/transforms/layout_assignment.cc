@@ -2424,7 +2424,9 @@ absl::Status LayoutAssignment::ConstrainOrOverrideBuffersAtIndex(
   const HloValueSet& value_set =
       dataflow_analysis_->GetValueSet(instruction, index);
   for (const HloValue* buffer : value_set.values()) {
-    if (!buffer->IsArray() || buffer->shape().dimensions().size() != rank) {
+    if (!buffer->IsArray() || buffer->shape().dimensions().size() != rank ||
+        (buffer->instruction()->opcode() == HloOpcode::kReduce &&
+         buffer->instruction()->shape().IsTuple())) {
       continue;
     }
     const BufferLayoutConstraint* existing = GetBufferLayoutConstraint(*buffer);
