@@ -28,7 +28,6 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/ir/hlo_sharding.h"
-#include "xla/hlo/ir/replica_group.h"
 #include "xla/hlo/utils/hlo_sharding_util.h"
 #include "xla/literal_util.h"
 #include "xla/service/dot_as_convolution_util.h"
@@ -39,7 +38,6 @@ limitations under the License.
 #include "xla/shape.h"
 #include "xla/shape_util.h"
 #include "xla/status_macros.h"
-#include "xla/tsl/platform/statusor.h"
 #include "xla/util.h"
 #include "xla/window_util.h"
 #include "xla/xla_data.pb.h"
@@ -92,16 +90,17 @@ absl::StatusOr<HloInstruction*> PartitionConvolutionWithBatchGroupCount(
     lhs_to_rhs_indices[rhs_to_lhs_indices[i]] = i;
   }
 
-  // Map LHS indices to output indices.
-  std::vector<int64_t> lhs_to_output_indices(
-      lhs.base_shape().dimensions().size(), -1);
-  lhs_to_output_indices[dnums.input_batch_dimension()] =
-      dnums.output_feature_dimension();
-  lhs_to_output_indices[dnums.input_feature_dimension()] =
-      dnums.output_batch_dimension();
+  // Map output indices to LHS indices (TransposeSharding expects target to
+  // source dimension mapping).
+  std::vector<int64_t> output_to_lhs_indices(
+      output_base_shape.dimensions().size());
+  output_to_lhs_indices[dnums.output_feature_dimension()] =
+      dnums.input_batch_dimension();
+  output_to_lhs_indices[dnums.output_batch_dimension()] =
+      dnums.input_feature_dimension();
   for (int64_t i = 0; i < dnums.input_spatial_dimensions_size(); ++i) {
-    lhs_to_output_indices[dnums.input_spatial_dimensions(i)] =
-        dnums.output_spatial_dimensions(i);
+    output_to_lhs_indices[dnums.output_spatial_dimensions(i)] =
+        dnums.input_spatial_dimensions(i);
   }
 
   // Align LHS or RHS to other operand if input batch dim or kernel output
@@ -130,7 +129,7 @@ absl::StatusOr<HloInstruction*> PartitionConvolutionWithBatchGroupCount(
   }
   // Align output sharding after LHS and RHS sharding are consistent.
   auto aligned_output_sharding = hlo_sharding_util::TransposeSharding(
-      lhs.sharding(), lhs_to_output_indices);
+      lhs.sharding(), output_to_lhs_indices);
 
   // Create partitioned convolution.
   ABSL_ASSIGN_OR_RETURN(auto sharded_conv,
@@ -183,16 +182,17 @@ absl::StatusOr<HloInstruction*> PartitionConvolutionWithFeatureGroupCount(
     lhs_to_rhs_indices[rhs_to_lhs_indices[i]] = i;
   }
 
-  // Align LHS indices to output.
-  std::vector<int64_t> lhs_to_output_indices(
+  // Map output indices to LHS indices (TransposeSharding expects target to
+  // source dimension mapping).
+  std::vector<int64_t> output_to_lhs_indices(
       output_base_shape.dimensions().size());
-  lhs_to_output_indices[dnums.input_feature_dimension()] =
-      dnums.output_feature_dimension();
-  lhs_to_output_indices[dnums.input_batch_dimension()] =
-      dnums.output_batch_dimension();
+  output_to_lhs_indices[dnums.output_feature_dimension()] =
+      dnums.input_feature_dimension();
+  output_to_lhs_indices[dnums.output_batch_dimension()] =
+      dnums.input_batch_dimension();
   for (int64_t i = 0; i < dnums.input_spatial_dimensions_size(); ++i) {
-    lhs_to_output_indices[dnums.input_spatial_dimensions(i)] =
-        dnums.output_spatial_dimensions(i);
+    output_to_lhs_indices[dnums.output_spatial_dimensions(i)] =
+        dnums.input_spatial_dimensions(i);
   }
 
   // Align LHS or RHS if input_feature_dim or kernel_output_feature_dim is
@@ -223,7 +223,7 @@ absl::StatusOr<HloInstruction*> PartitionConvolutionWithFeatureGroupCount(
 
   // Align output sharding after LHS and RHS sharding are consistent.
   auto aligned_output_sharding = hlo_sharding_util::TransposeSharding(
-      lhs.sharding(), lhs_to_output_indices);
+      lhs.sharding(), output_to_lhs_indices);
 
   ABSL_ASSIGN_OR_RETURN(auto sharded_conv,
                    create_sharded_conv(lhs, rhs, b, conv_window));

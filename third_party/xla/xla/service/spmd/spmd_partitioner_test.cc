@@ -16152,6 +16152,88 @@ ENTRY entry {
               AllOf(op::Convolution(lhs, rhs), op::Shape("f32[16,801,1,512]")));
 }
 
+TEST_P(SpmdPartitioningTest,
+       PartitionConvWithGroupCountNonInvolutionOutputLayout) {
+  {
+    SCOPED_TRACE("batch_group_count_output_aligned_with_lhs");
+    constexpr absl::string_view kHlo = R"hlo(
+HloModule module
+
+ENTRY entry {
+  %lhs = f32[4,4,4,2] parameter(0), sharding={devices=[4,1,1,1]<=[4]}
+  %rhs = f32[3,3,2,4] parameter(1), sharding={devices=[1,1,1,4]<=[4]}
+  ROOT %conv = f32[4,4,4,1] convolution(%lhs, %rhs),
+    window={size=3x3 pad=1_1x1_1}, dim_labels=b01f_01io->01fb,
+    batch_group_count=4, sharding={devices=[1,1,4,1]<=[4]}
+})hlo";
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         PartitionComputation(kHlo, /*num_devices=*/4));
+    EXPECT_THAT(module->entry_computation()->root_instruction(),
+                AllOf(op::Convolution(op::Parameter(0), op::Parameter(1)),
+                      op::Shape("f32[4,4,1,1]")));
+  }
+  {
+    SCOPED_TRACE("batch_group_count_replicated_output_with_lhs_reshard");
+    constexpr absl::string_view kHlo = R"hlo(
+HloModule module
+
+ENTRY entry {
+  %lhs = f32[4,4,2,4] parameter(0), sharding={devices=[1,4,1,1]<=[4]}
+  %rhs = f32[2,2,2,4] parameter(1), sharding={devices=[1,1,1,4]<=[4]}
+  ROOT %conv = f32[4,3,3,1] convolution(%lhs, %rhs),
+    window={size=2x2}, dim_labels=01fb_01io->f01b,
+    batch_group_count=4, sharding={replicated}
+})hlo";
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         PartitionComputation(kHlo, /*num_devices=*/4));
+    const HloInstruction* root =
+        module->entry_computation()->root_instruction();
+    ASSERT_THAT(root, AllOf(op::AllGather(op::Convolution(
+                                op::Shape("f32[4,4,2,1]"), op::Parameter(1))),
+                            op::Shape("f32[4,3,3,1]")));
+    EXPECT_THAT(root->dimensions(), ElementsAre(0));
+  }
+  {
+    SCOPED_TRACE("feature_group_count_output_aligned_with_lhs");
+    constexpr absl::string_view kHlo = R"hlo(
+HloModule module
+
+ENTRY entry {
+  %lhs = f32[2,4,4,4] parameter(0), sharding={devices=[1,1,1,4]<=[4]}
+  %rhs = f32[3,3,1,4] parameter(1), sharding={devices=[1,1,1,4]<=[4]}
+  ROOT %conv = f32[4,4,4,2] convolution(%lhs, %rhs),
+    window={size=3x3 pad=1_1x1_1}, dim_labels=b01f_01io->01fb,
+    feature_group_count=4, sharding={devices=[1,1,4,1]<=[4]}
+})hlo";
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         PartitionComputation(kHlo, /*num_devices=*/4));
+    EXPECT_THAT(module->entry_computation()->root_instruction(),
+                AllOf(op::Convolution(op::Parameter(0), op::Parameter(1)),
+                      op::Shape("f32[4,4,1,2]")));
+  }
+  {
+    SCOPED_TRACE("feature_group_count_replicated_output_with_rhs_reshard");
+    constexpr absl::string_view kHlo = R"hlo(
+HloModule module
+
+ENTRY entry {
+  %lhs = f32[2,4,4,4] parameter(0), sharding={devices=[1,1,1,4]<=[4]}
+  %rhs = f32[3,3,1,4] parameter(1), sharding={replicated}
+  ROOT %conv = f32[4,4,4,2] convolution(%lhs, %rhs),
+    window={size=3x3 pad=1_1x1_1}, dim_labels=b01f_01io->01fb,
+    feature_group_count=4, sharding={replicated}
+})hlo";
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         PartitionComputation(kHlo, /*num_devices=*/4));
+    const HloInstruction* root =
+        module->entry_computation()->root_instruction();
+    ASSERT_THAT(root, AllOf(op::AllGather(op::Convolution(
+                                op::Parameter(0), op::Shape("f32[3,3,1,1]"))),
+                            op::Shape("f32[4,4,4,2]")));
+    EXPECT_THAT(root->dimensions(), ElementsAre(2));
+  }
+}
+
 TEST_P(SpmdPartitioningTest, NoReshardOnBroadcastDims) {
   if (std::get<0>(GetParam()) == ShardingFormatPicker::ShardingType::kNamed) {
     GTEST_SKIP()
