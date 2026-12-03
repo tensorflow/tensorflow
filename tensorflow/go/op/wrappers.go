@@ -203,6 +203,7 @@ type AddManySparseToTensorsMapAttr func(optionalAttr)
 // AddManySparseToTensorsMapContainer sets the optional container attribute to value.
 //
 // value: The container name for the `SparseTensorsMap` created by this op.
+// A non-empty `container` name must start with `'.'`, a letter, or a digit, and may contain only `'-'`, `'.'`, `'/'`, letters, and digits.
 // If not specified, defaults to ""
 func AddManySparseToTensorsMapContainer(value string) AddManySparseToTensorsMapAttr {
 	return func(m optionalAttr) {
@@ -306,6 +307,7 @@ type AddSparseToTensorsMapAttr func(optionalAttr)
 // AddSparseToTensorsMapContainer sets the optional container attribute to value.
 //
 // value: The container name for the `SparseTensorsMap` created by this op.
+// A non-empty `container` name must start with `'.'`, a letter, or a digit, and may contain only `'-'`, `'.'`, `'/'`, letters, and digits.
 // If not specified, defaults to ""
 func AddSparseToTensorsMapContainer(value string) AddSparseToTensorsMapAttr {
 	return func(m optionalAttr) {
@@ -2072,6 +2074,7 @@ type AvgPoolAttr func(optionalAttr)
 //
 //	[batch, in_channels, in_height, in_width].
 //
+// Without oneDNN, CPU kernels support only "NHWC".
 // If not specified, defaults to "NHWC"
 func AvgPoolDataFormat(value string) AvgPoolAttr {
 	return func(m optionalAttr) {
@@ -2125,6 +2128,7 @@ type AvgPool3DAttr func(optionalAttr)
 //
 //	[batch, in_channels, in_depth, in_height, in_width].
 //
+// Without oneDNN, CPU kernels support only "NDHWC".
 // If not specified, defaults to "NDHWC"
 func AvgPool3DDataFormat(value string) AvgPool3DAttr {
 	return func(m optionalAttr) {
@@ -2184,6 +2188,7 @@ type AvgPool3DGradAttr func(optionalAttr)
 //
 //	[batch, in_channels, in_depth, in_height, in_width].
 //
+// Without oneDNN, CPU kernels support only "NDHWC".
 // If not specified, defaults to "NDHWC"
 func AvgPool3DGradDataFormat(value string) AvgPool3DGradAttr {
 	return func(m optionalAttr) {
@@ -2241,6 +2246,7 @@ type AvgPoolGradAttr func(optionalAttr)
 //
 //	[batch, in_channels, in_height, in_width].
 //
+// Without oneDNN, CPU kernels support only "NHWC".
 // If not specified, defaults to "NHWC"
 func AvgPoolGradDataFormat(value string) AvgPoolGradAttr {
 	return func(m optionalAttr) {
@@ -5536,7 +5542,7 @@ func Ceil(scope *Scope, x tf.Output) (y tf.Output) {
 //
 // ``` python
 // a = tf.Variable(1.0)
-// tf.debugging.check_numerics(a, message=”)
+// tf.debugging.check_numerics(a, message='')
 //
 // b = tf.Variable(np.nan)
 // try:
@@ -7294,8 +7300,9 @@ func ConvExplicitPaddings(value []int64) ConvAttr {
 
 // ConvDataFormat sets the optional data_format attribute to value.
 //
-// value: Used to set the data format. By default `CHANNELS_FIRST`, uses
-// `NHWC (2D) / NDHWC (3D)` or if `CHANNELS_LAST`, uses `NCHW (2D) / NCDHW (3D)`.
+// value: Used to set the data format. By default `CHANNELS_LAST`, uses
+// `NHWC (2D) / NDHWC (3D)` or if `CHANNELS_FIRST`, uses `NCHW (2D) / NCDHW (3D)`.
+// Without oneDNN, CPU kernels support only "CHANNELS_LAST".
 // If not specified, defaults to "CHANNELS_LAST"
 func ConvDataFormat(value string) ConvAttr {
 	return func(m optionalAttr) {
@@ -7424,6 +7431,7 @@ func Conv2DExplicitPaddings(value []int64) Conv2DAttr {
 //
 //	[batch, channels, height, width].
 //
+// Without oneDNN, CPU kernels support only "NHWC".
 // If not specified, defaults to "NHWC"
 func Conv2DDataFormat(value string) Conv2DAttr {
 	return func(m optionalAttr) {
@@ -7542,6 +7550,7 @@ func Conv2DBackpropFilterExplicitPaddings(value []int64) Conv2DBackpropFilterAtt
 //
 //	[batch, in_channels, in_height, in_width].
 //
+// Without oneDNN, CPU kernels support only "NHWC".
 // If not specified, defaults to "NHWC"
 func Conv2DBackpropFilterDataFormat(value string) Conv2DBackpropFilterAttr {
 	return func(m optionalAttr) {
@@ -7739,6 +7748,7 @@ func Conv2DBackpropInputExplicitPaddings(value []int64) Conv2DBackpropInputAttr 
 //
 //	[batch, in_channels, in_height, in_width].
 //
+// Without oneDNN, CPU kernels support only "NHWC".
 // If not specified, defaults to "NHWC"
 func Conv2DBackpropInputDataFormat(value string) Conv2DBackpropInputAttr {
 	return func(m optionalAttr) {
@@ -7918,6 +7928,7 @@ type Conv3DAttr func(optionalAttr)
 //
 //	[batch, in_channels, in_depth, in_height, in_width].
 //
+// Without oneDNN, CPU kernels support only "NDHWC".
 // If not specified, defaults to "NDHWC"
 func Conv3DDataFormat(value string) Conv3DAttr {
 	return func(m optionalAttr) {
@@ -7931,7 +7942,8 @@ func Conv3DDataFormat(value string) Conv3DAttr {
 // `input`. If set to k > 1, there will be k-1 skipped cells between each
 // filter element on that dimension. The dimension order is determined by the
 // value of `data_format`, see above for details. Dilations in the batch and
-// depth dimensions must be 1.
+// depth dimensions must be 1. Without oneDNN, CPU kernels do not support
+// dilation rates larger than 1.
 // If not specified, defaults to {i:1 i:1 i:1 i:1 i:1}
 func Conv3DDilations(value []int64) Conv3DAttr {
 	return func(m optionalAttr) {
@@ -8042,6 +8054,7 @@ type Conv3DBackpropFilterV2Attr func(optionalAttr)
 //
 //	[batch, in_channels, in_depth, in_height, in_width].
 //
+// Without oneDNN, CPU kernels support only "NDHWC".
 // If not specified, defaults to "NDHWC"
 func Conv3DBackpropFilterV2DataFormat(value string) Conv3DBackpropFilterV2Attr {
 	return func(m optionalAttr) {
@@ -8055,7 +8068,8 @@ func Conv3DBackpropFilterV2DataFormat(value string) Conv3DBackpropFilterV2Attr {
 // `input`. If set to k > 1, there will be k-1 skipped cells between each
 // filter element on that dimension. The dimension order is determined by the
 // value of `data_format`, see above for details. Dilations in the batch and
-// depth dimensions must be 1.
+// depth dimensions must be 1. Without oneDNN, CPU kernels do not support
+// dilation rates larger than 1.
 // If not specified, defaults to {i:1 i:1 i:1 i:1 i:1}
 func Conv3DBackpropFilterV2Dilations(value []int64) Conv3DBackpropFilterV2Attr {
 	return func(m optionalAttr) {
@@ -8166,6 +8180,7 @@ type Conv3DBackpropInputV2Attr func(optionalAttr)
 //
 //	[batch, in_channels, in_depth, in_height, in_width].
 //
+// Without oneDNN, CPU kernels support only "NDHWC".
 // If not specified, defaults to "NDHWC"
 func Conv3DBackpropInputV2DataFormat(value string) Conv3DBackpropInputV2Attr {
 	return func(m optionalAttr) {
@@ -8179,7 +8194,8 @@ func Conv3DBackpropInputV2DataFormat(value string) Conv3DBackpropInputV2Attr {
 // `input`. If set to k > 1, there will be k-1 skipped cells between each
 // filter element on that dimension. The dimension order is determined by the
 // value of `data_format`, see above for details. Dilations in the batch and
-// depth dimensions must be 1.
+// depth dimensions must be 1. Without oneDNN, CPU kernels do not support
+// dilation rates larger than 1.
 // If not specified, defaults to {i:1 i:1 i:1 i:1 i:1}
 func Conv3DBackpropInputV2Dilations(value []int64) Conv3DBackpropInputV2Attr {
 	return func(m optionalAttr) {
@@ -11901,8 +11917,8 @@ func DecodeImageDtype(value tf.DataType) DecodeImageAttr {
 // DecodeImageExpandAnimations sets the optional expand_animations attribute to value.
 //
 // value: Controls the output shape of the returned op. If True, the returned op
-// will produce a 3-D tensor for PNG, JPEG, and BMP files; and a 4-D
-// tensor for all GIFs and WebP images, whether animated or not. If,
+// will produce a 3-D tensor for PNG, JPEG, JPEG XL, and BMP files; and a
+// 4-D tensor for all GIFs and WebP images, whether animated or not. If,
 // False, the returned op will produce a 3-D tensor for all file types
 // and will truncate animated images to the first frame.
 // If not specified, defaults to true
@@ -11912,11 +11928,11 @@ func DecodeImageExpandAnimations(value bool) DecodeImageAttr {
 	}
 }
 
-// Function for decode_bmp, decode_gif, decode_jpeg, decode_webp, and decode_png.
+// Function for decode_bmp, decode_gif, decode_jpeg, decode_jxl, decode_webp, and decode_png.
 //
-// Detects whether an image is a BMP, GIF, JPEG, WebP, or PNG, and performs the
-// appropriate operation to convert the input bytes string into a Tensor of type
-// dtype.
+// Detects whether an image is a BMP, GIF, JPEG, JPEG XL, WebP, or PNG, and
+// performs the appropriate operation to convert the input bytes string into a
+// Tensor of type dtype.
 //
 // *NOTE*: decode_gif and decode_webp return a 4-D
 // array [num_frames, height, width, 3], as opposed to decode_bmp,
@@ -12097,6 +12113,67 @@ func DecodeJpeg(scope *Scope, contents tf.Output, optional ...DecodeJpegAttr) (i
 	}
 	opspec := tf.OpSpec{
 		Type: "DecodeJpeg",
+		Input: []tf.Input{
+			contents,
+		},
+		Attrs: attrs,
+	}
+	op := scope.AddOperation(opspec)
+	return op.Output(0)
+}
+
+// DecodeJxlAttr is an optional argument to DecodeJxl.
+type DecodeJxlAttr func(optionalAttr)
+
+// DecodeJxlChannels sets the optional channels attribute to value.
+//
+// value: Number of color channels for the decoded image.
+// If not specified, defaults to 0
+func DecodeJxlChannels(value int64) DecodeJxlAttr {
+	return func(m optionalAttr) {
+		m["channels"] = value
+	}
+}
+
+// DecodeJxlDtype sets the optional dtype attribute to value.
+//
+// value: The desired DType of the returned `Tensor`. uint8 or uint16.
+// If not specified, defaults to DT_UINT8
+func DecodeJxlDtype(value tf.DataType) DecodeJxlAttr {
+	return func(m optionalAttr) {
+		m["dtype"] = value
+	}
+}
+
+// Decode a JPEG XL encoded image to a uint8 or uint16 tensor.
+//
+// The attr `channels` indicates the desired number of color channels for the
+// decoded image.
+//
+// Accepted values are:
+//
+// *   0: Use the number of channels in the JPEG XL encoded image.
+// *   1: output a grayscale image.
+// *   3: output an RGB image.
+// *   4: output an RGBA image.
+//
+// The number of channels must match that of the underlying file.
+//
+// Arguments:
+//
+//	contents: 0-D.  The JPEG XL encoded image.
+//
+// Returns 3-D with shape `[height, width, channels]`.
+func DecodeJxl(scope *Scope, contents tf.Output, optional ...DecodeJxlAttr) (image tf.Output) {
+	if scope.Err() != nil {
+		return
+	}
+	attrs := map[string]interface{}{}
+	for _, a := range optional {
+		a(attrs)
+	}
+	opspec := tf.OpSpec{
+		Type: "DecodeJxl",
 		Input: []tf.Input{
 			contents,
 		},
@@ -13073,6 +13150,7 @@ func DepthwiseConv2dNativeExplicitPaddings(value []int64) DepthwiseConv2dNativeA
 //
 //	[batch, channels, height, width].
 //
+// Without oneDNN, CPU kernels support only "NHWC".
 // If not specified, defaults to "NHWC"
 func DepthwiseConv2dNativeDataFormat(value string) DepthwiseConv2dNativeAttr {
 	return func(m optionalAttr) {
@@ -13165,6 +13243,7 @@ func DepthwiseConv2dNativeBackpropFilterExplicitPaddings(value []int64) Depthwis
 //
 //	[batch, channels, height, width].
 //
+// Without oneDNN, CPU kernels support only "NHWC".
 // If not specified, defaults to "NHWC"
 func DepthwiseConv2dNativeBackpropFilterDataFormat(value string) DepthwiseConv2dNativeBackpropFilterAttr {
 	return func(m optionalAttr) {
@@ -13256,6 +13335,7 @@ func DepthwiseConv2dNativeBackpropInputExplicitPaddings(value []int64) Depthwise
 //
 //	[batch, channels, height, width].
 //
+// Without oneDNN, CPU kernels support only "NHWC".
 // If not specified, defaults to "NHWC"
 func DepthwiseConv2dNativeBackpropInputDataFormat(value string) DepthwiseConv2dNativeBackpropInputAttr {
 	return func(m optionalAttr) {
@@ -13345,6 +13425,13 @@ func DequantizeNarrowRange(value bool) DequantizeAttr {
 }
 
 // DequantizeAxis sets the optional axis attribute to value.
+//
+// value: The index of the input dimension along which the dequantization ranges
+// vary, for per-channel dequantization. When `axis` is -1 (the default),
+// dequantization is per-tensor and `min_range`/`max_range` must be scalars.
+// Otherwise `min_range` and `max_range` must be 1-D tensors with as many
+// elements as the input's `axis` dimension. Negative values other than -1
+// are invalid.
 // If not specified, defaults to -1
 func DequantizeAxis(value int64) DequantizeAttr {
 	return func(m optionalAttr) {
@@ -13950,6 +14037,11 @@ func DisableCopyOnRead(scope *Scope, resource tf.Output) (o *tf.Operation) {
 //
 // *NOTE*: `Div` supports broadcasting. More about broadcasting
 // [here](http://docs.scipy.org/doc/numpy/user/basics.broadcasting.html)
+//
+// For signed integer types, dividing the minimum representable value by `-1`
+// (e.g. `int_min / -1`) overflows the signed integer range and wraps around to
+// the minimum signed integer value in two's complement arithmetic rather than
+// raising an exception.
 func Div(scope *Scope, x tf.Output, y tf.Output) (z tf.Output) {
 	if scope.Err() != nil {
 		return
@@ -14886,7 +14978,7 @@ func EncodeJpegXmpMetadata(value string) EncodeJpegAttr {
 // The attr `format` can be used to override the color format of the encoded
 // output.  Values can be:
 //
-//   - `”`: Use a default format based on the number of channels in the image.
+//   - `''`: Use a default format based on the number of channels in the image.
 //   - `grayscale`: Output a grayscale JPEG image.  The `channels` dimension
 //     of `image` must be 1.
 //   - `rgb`: Output an RGB JPEG image. The `channels` dimension
@@ -14942,6 +15034,71 @@ func EncodeJpegVariableQuality(scope *Scope, images tf.Output, quality tf.Output
 		Input: []tf.Input{
 			images, quality,
 		},
+	}
+	op := scope.AddOperation(opspec)
+	return op.Output(0)
+}
+
+// EncodeJxlAttr is an optional argument to EncodeJxl.
+type EncodeJxlAttr func(optionalAttr)
+
+// EncodeJxlQuality sets the optional quality attribute to value.
+//
+// value: JPEG-style quality factor in [0.0, 100.0]. Defaults to 95.0 to match
+// `encode_jpeg`. 100.0 encodes losslessly, 90.0 is visually lossless, and lower
+// values compress more.
+// If not specified, defaults to 95
+func EncodeJxlQuality(value float32) EncodeJxlAttr {
+	return func(m optionalAttr) {
+		m["quality"] = value
+	}
+}
+
+// EncodeJxlEffort sets the optional effort attribute to value.
+//
+// value: Effort level from 1 (fastest) to 9 (slowest/best compression).
+// If not specified, defaults to 7
+func EncodeJxlEffort(value int64) EncodeJxlAttr {
+	return func(m optionalAttr) {
+		m["effort"] = value
+	}
+}
+
+// JPEG XL-encode an image.
+//
+// `image` is a rank-N uint8 or uint16 Tensor of shape `batch_dims + [height, width, channels]`
+// where `channels` is:
+//
+// *   1: for grayscale.
+// *   3: for RGB.
+// *   4: for RGBA.
+//
+// `quality` is mapped internally to a Butteraugli distance, using the same
+// mapping as `cjxl -q`: 100.0 maps to distance 0.0 (lossless modular encoding),
+// 95.0 maps to distance 0.5 (default lossy VarDCT encoding), 90.0 maps to
+// distance 1.0, and 0.0 maps to distance 25.0. Note that quality factors are not
+// comparable across codecs; a given `quality` will not produce the same file size
+// or visual quality as the same value passed to `tf.io.encode_jpeg`.
+//
+// Arguments:
+//
+//	image: Images to encode. Rank N >= 3 with shape `batch_dims + [height, width, channels]`.
+//
+// Returns 0-D or higher depending on input batch dimensions. JPEG XL-encoded image(s).
+func EncodeJxl(scope *Scope, image tf.Output, optional ...EncodeJxlAttr) (contents tf.Output) {
+	if scope.Err() != nil {
+		return
+	}
+	attrs := map[string]interface{}{}
+	for _, a := range optional {
+		a(attrs)
+	}
+	opspec := tf.OpSpec{
+		Type: "EncodeJxl",
+		Input: []tf.Input{
+			image,
+		},
+		Attrs: attrs,
 	}
 	op := scope.AddOperation(opspec)
 	return op.Output(0)
@@ -16502,8 +16659,7 @@ func ExperimentalThreadPoolHandleMaxIntraOpParallelism(value int64) Experimental
 
 // ExperimentalThreadPoolHandleContainer sets the optional container attribute to value.
 //
-// value: The name of `container` should start with `'.'` or `letter` or `digit`,
-// with ['-', '.', '/'] or `letter` or `digit` follows several times.
+// value: A non-empty `container` name must start with `'.'`, a letter, or a digit, and may contain only `'-'`, `'.'`, `'/'`, letters, and digits.
 // If not specified, defaults to ""
 func ExperimentalThreadPoolHandleContainer(value string) ExperimentalThreadPoolHandleAttr {
 	return func(m optionalAttr) {
@@ -17105,6 +17261,7 @@ func FIFOQueueV2Capacity(value int64) FIFOQueueV2Attr {
 //
 // value: If non-empty, this queue is placed in the given container.
 // Otherwise, a default container is used.
+// A non-empty `container` name must start with `'.'`, a letter, or a digit, and may contain only `'-'`, `'.'`, `'/'`, letters, and digits.
 // If not specified, defaults to ""
 func FIFOQueueV2Container(value string) FIFOQueueV2Attr {
 	return func(m optionalAttr) {
@@ -17991,6 +18148,7 @@ func FixedLengthRecordReaderV2HopBytes(value int64) FixedLengthRecordReaderV2Att
 //
 // value: If non-empty, this reader is placed in the given container.
 // Otherwise, a default container is used.
+// A non-empty `container` name must start with `'.'`, a letter, or a digit, and may contain only `'-'`, `'.'`, `'/'`, letters, and digits.
 // If not specified, defaults to ""
 func FixedLengthRecordReaderV2Container(value string) FixedLengthRecordReaderV2Attr {
 	return func(m optionalAttr) {
@@ -18236,6 +18394,11 @@ func Floor(scope *Scope, x tf.Output) (y tf.Output) {
 //
 // *NOTE*: `FloorDiv` supports broadcasting. More about broadcasting
 // [here](http://docs.scipy.org/doc/numpy/user/basics.broadcasting.html)
+//
+// For signed integer types, dividing the minimum representable value by `-1`
+// (e.g. `int_min / -1`) overflows the signed integer range and wraps around to
+// the minimum signed integer value in two's complement arithmetic rather than
+// raising an exception.
 func FloorDiv(scope *Scope, x tf.Output, y tf.Output) (z tf.Output) {
 	if scope.Err() != nil {
 		return
@@ -19731,7 +19894,8 @@ func GatherV2BatchDims(value int64) GatherV2Attr {
 //
 // Note that on CPU, if an out of bound index is found, an error is returned.
 // On GPU, if an out of bound index is found, a 0 is stored in the
-// corresponding output value.
+// corresponding output value. Under XLA compilation (e.g. `tf.function(jit_compile=True)`),
+// out of bound indices are not checked and result in implementation-defined behavior.
 //
 // Note that on TPU, if any dimension of `params` is of size 0 then the output will
 // be the expected shape filled with zeros. On CPU and GPU an error will be
@@ -20165,6 +20329,7 @@ type HashTableV2Attr func(optionalAttr)
 //
 // value: If non-empty, this table is placed in the given container.
 // Otherwise, a default container is used.
+// A non-empty `container` name must start with `'.'`, a letter, or a digit, and may contain only `'-'`, `'.'`, `'/'`, letters, and digits.
 // If not specified, defaults to ""
 func HashTableV2Container(value string) HashTableV2Attr {
 	return func(m optionalAttr) {
@@ -20761,6 +20926,7 @@ type IdentityReaderV2Attr func(optionalAttr)
 //
 // value: If non-empty, this reader is placed in the given container.
 // Otherwise, a default container is used.
+// A non-empty `container` name must start with `'.'`, a letter, or a digit, and may contain only `'-'`, `'.'`, `'/'`, letters, and digits.
 // If not specified, defaults to ""
 func IdentityReaderV2Container(value string) IdentityReaderV2Attr {
 	return func(m optionalAttr) {
@@ -24830,6 +24996,7 @@ func MapStageMemoryLimit(value int64) MapStageAttr {
 //
 // value: If non-empty, this queue is placed in the given container. Otherwise,
 // a default container is used.
+// A non-empty `container` name must start with `'.'`, a letter, or a digit, and may contain only `'-'`, `'.'`, `'/'`, letters, and digits.
 // If not specified, defaults to ""
 func MapStageContainer(value string) MapStageAttr {
 	return func(m optionalAttr) {
@@ -26388,6 +26555,12 @@ func MatrixSolveAdjoint(value bool) MatrixSolveAttr {
 // If `adjoint` is `True` then each output matrix satisfies
 // `adjoint(matrix[..., :, :]) * output[..., :, :] = rhs[..., :, :]`.
 //
+// If a matrix is not invertible there is no guarantee what the op does. It
+// may detect the condition and raise an exception or it may simply return a
+// garbage result. In particular, under XLA compilation (e.g.
+// `tf.function(jit_compile=True)`) the condition is not detected and the
+// result is implementation-defined.
+//
 // Arguments:
 //
 //	matrix: Shape is `[..., M, M]`.
@@ -26727,6 +26900,7 @@ func MaxPoolExplicitPaddings(value []int64) MaxPoolAttr {
 //
 //	[batch, in_channels, in_height, in_width].
 //
+// Without oneDNN, CPU kernels support only "NHWC".
 // If not specified, defaults to "NHWC"
 func MaxPoolDataFormat(value string) MaxPoolAttr {
 	return func(m optionalAttr) {
@@ -26780,6 +26954,7 @@ type MaxPool3DAttr func(optionalAttr)
 //
 //	[batch, in_channels, in_depth, in_height, in_width].
 //
+// Without oneDNN, CPU kernels support only "NDHWC".
 // If not specified, defaults to "NDHWC"
 func MaxPool3DDataFormat(value string) MaxPool3DAttr {
 	return func(m optionalAttr) {
@@ -26836,6 +27011,7 @@ type MaxPool3DGradAttr func(optionalAttr)
 //
 //	[batch, in_channels, in_depth, in_height, in_width].
 //
+// Without oneDNN, CPU kernels support only "NDHWC".
 // If not specified, defaults to "NDHWC"
 func MaxPool3DGradDataFormat(value string) MaxPool3DGradAttr {
 	return func(m optionalAttr) {
@@ -26892,6 +27068,7 @@ type MaxPool3DGradGradAttr func(optionalAttr)
 //
 //	[batch, in_channels, in_depth, in_height, in_width].
 //
+// Without oneDNN, CPU kernels support only "NDHWC".
 // If not specified, defaults to "NDHWC"
 func MaxPool3DGradGradDataFormat(value string) MaxPool3DGradGradAttr {
 	return func(m optionalAttr) {
@@ -26958,6 +27135,7 @@ func MaxPoolGradExplicitPaddings(value []int64) MaxPoolGradAttr {
 //
 //	[batch, in_channels, in_height, in_width].
 //
+// Without oneDNN, CPU kernels support only "NHWC".
 // If not specified, defaults to "NHWC"
 func MaxPoolGradDataFormat(value string) MaxPoolGradAttr {
 	return func(m optionalAttr) {
@@ -27013,6 +27191,7 @@ type MaxPoolGradGradAttr func(optionalAttr)
 //
 //	[batch, in_channels, in_height, in_width].
 //
+// Without oneDNN, CPU kernels support only "NHWC".
 // If not specified, defaults to "NHWC"
 func MaxPoolGradGradDataFormat(value string) MaxPoolGradGradAttr {
 	return func(m optionalAttr) {
@@ -27068,6 +27247,7 @@ type MaxPoolGradGradV2Attr func(optionalAttr)
 //
 //	[batch, in_channels, in_height, in_width].
 //
+// Without oneDNN, CPU kernels support only "NHWC".
 // If not specified, defaults to "NHWC"
 func MaxPoolGradGradV2DataFormat(value string) MaxPoolGradGradV2Attr {
 	return func(m optionalAttr) {
@@ -27173,6 +27353,7 @@ type MaxPoolGradV2Attr func(optionalAttr)
 //
 //	[batch, in_channels, in_height, in_width].
 //
+// Without oneDNN, CPU kernels support only "NHWC".
 // If not specified, defaults to "NHWC"
 func MaxPoolGradV2DataFormat(value string) MaxPoolGradV2Attr {
 	return func(m optionalAttr) {
@@ -27237,6 +27418,11 @@ func MaxPoolGradWithArgmaxIncludeBatchInIndex(value bool) MaxPoolGradWithArgmaxA
 // output of `max_pool`.
 //
 //	argmax: The indices of the maximum values chosen for each output of `max_pool`.
+//
+// Although the type constraint allows both int32 and int64, only int64 is
+// supported by the registered kernels. Passing an int32 argmax will fail
+// with a kernel-not-found error.
+//
 //	ksize: The size of the window for each dimension of the input tensor.
 //	strides: The stride of the sliding window for each dimension of the
 //
@@ -27278,6 +27464,7 @@ type MaxPoolV2Attr func(optionalAttr)
 //
 //	[batch, in_channels, in_height, in_width].
 //
+// Without oneDNN, CPU kernels do not support "NCHW".
 // If not specified, defaults to "NHWC"
 func MaxPoolV2DataFormat(value string) MaxPoolV2Attr {
 	return func(m optionalAttr) {
@@ -27895,14 +28082,14 @@ func MirrorPadGrad(scope *Scope, input tf.Output, paddings tf.Output, mode strin
 // import tensorflow as tf
 // from tensorflow.compiler.mlir.tensorflow.gen_mlir_passthrough_op import mlir_passthrough_op
 //
-// mlir_module = ”'python
+// mlir_module = '''python
 //
 //	func @main(%arg0 : tensor<10xf32>, %arg1 : tensor<10xf32>) -> tensor<10x10xf32> {
 //	   %add = "magic.op"(%arg0, %arg1) : (tensor<10xf32>, tensor<10xf32>) -> tensor<10x10xf32>
 //	   return %ret : tensor<10x10xf32>
 //	}
 //
-// ”'
+// '''
 //
 // @tf.function
 // def foo(x, y):
@@ -28058,6 +28245,7 @@ func MulNoNan(scope *Scope, x tf.Output, y tf.Output) (z tf.Output) {
 //	container: If non-empty, this resource is placed in the given container.
 //
 // Otherwise, a default container is used.
+// A non-empty `container` name must start with `'.'`, a letter, or a digit, and may contain only `'-'`, `'.'`, `'/'`, letters, and digits.
 //
 //	output_types: The type list for the return values.
 //	output_shapes: The list of shapes being produced.
@@ -28281,6 +28469,7 @@ type MutableDenseHashTableV2Attr func(optionalAttr)
 //
 // value: If non-empty, this table is placed in the given container.
 // Otherwise, a default container is used.
+// A non-empty `container` name must start with `'.'`, a letter, or a digit, and may contain only `'-'`, `'.'`, `'/'`, letters, and digits.
 // If not specified, defaults to ""
 func MutableDenseHashTableV2Container(value string) MutableDenseHashTableV2Attr {
 	return func(m optionalAttr) {
@@ -28383,6 +28572,7 @@ type MutableHashTableOfTensorsV2Attr func(optionalAttr)
 //
 // value: If non-empty, this table is placed in the given container.
 // Otherwise, a default container is used.
+// A non-empty `container` name must start with `'.'`, a letter, or a digit, and may contain only `'-'`, `'.'`, `'/'`, letters, and digits.
 // If not specified, defaults to ""
 func MutableHashTableOfTensorsV2Container(value string) MutableHashTableOfTensorsV2Attr {
 	return func(m optionalAttr) {
@@ -28453,6 +28643,7 @@ type MutableHashTableV2Attr func(optionalAttr)
 //
 // value: If non-empty, this table is placed in the given container.
 // Otherwise, a default container is used.
+// A non-empty `container` name must start with `'.'`, a letter, or a digit, and may contain only `'-'`, `'.'`, `'/'`, letters, and digits.
 // If not specified, defaults to ""
 func MutableHashTableV2Container(value string) MutableHashTableV2Attr {
 	return func(m optionalAttr) {
@@ -28583,6 +28774,7 @@ type MutexV2Attr func(optionalAttr)
 //
 // value: If non-empty, this variable is placed in the given container.
 // Otherwise, a default container is used.
+// A non-empty `container` name must start with `'.'`, a letter, or a digit, and may contain only `'-'`, `'.'`, `'/'`, letters, and digits.
 // If not specified, defaults to ""
 func MutexV2Container(value string) MutexV2Attr {
 	return func(m optionalAttr) {
@@ -29972,6 +30164,7 @@ func OrderedMapStageMemoryLimit(value int64) OrderedMapStageAttr {
 //
 // value: If non-empty, this queue is placed in the given container. Otherwise,
 // a default container is used.
+// A non-empty `container` name must start with `'.'`, a letter, or a digit, and may contain only `'-'`, `'.'`, `'/'`, letters, and digits.
 // If not specified, defaults to ""
 func OrderedMapStageContainer(value string) OrderedMapStageAttr {
 	return func(m optionalAttr) {
@@ -30658,6 +30851,7 @@ func PaddingFIFOQueueV2Capacity(value int64) PaddingFIFOQueueV2Attr {
 //
 // value: If non-empty, this queue is placed in the given container.
 // Otherwise, a default container is used.
+// A non-empty `container` name must start with `'.'`, a letter, or a digit, and may contain only `'-'`, `'.'`, `'/'`, letters, and digits.
 // If not specified, defaults to ""
 func PaddingFIFOQueueV2Container(value string) PaddingFIFOQueueV2Attr {
 	return func(m optionalAttr) {
@@ -32586,6 +32780,7 @@ func PriorityQueueV2Capacity(value int64) PriorityQueueV2Attr {
 //
 // value: If non-empty, this queue is placed in the given container.
 // Otherwise, a default container is used.
+// A non-empty `container` name must start with `'.'`, a letter, or a digit, and may contain only `'-'`, `'.'`, `'/'`, letters, and digits.
 // If not specified, defaults to ""
 func PriorityQueueV2Container(value string) PriorityQueueV2Attr {
 	return func(m optionalAttr) {
@@ -33290,6 +33485,13 @@ func QuantizeV2NarrowRange(value bool) QuantizeV2Attr {
 }
 
 // QuantizeV2Axis sets the optional axis attribute to value.
+//
+// value: The index of the input dimension along which the quantization ranges
+// vary, for per-channel quantization. When `axis` is -1 (the default),
+// quantization is per-tensor and `min_range`/`max_range` must be scalars.
+// Otherwise `min_range` and `max_range` must be 1-D tensors with as many
+// elements as the input's `axis` dimension. Negative values other than -1
+// are invalid.
 // If not specified, defaults to -1
 func QuantizeV2Axis(value int64) QuantizeV2Attr {
 	return func(m optionalAttr) {
@@ -36573,6 +36775,7 @@ func RandomShuffleQueueV2Seed2(value int64) RandomShuffleQueueV2Attr {
 //
 // value: If non-empty, this queue is placed in the given container.
 // Otherwise, a default container is used.
+// A non-empty `container` name must start with `'.'`, a letter, or a digit, and may contain only `'-'`, `'.'`, `'/'`, letters, and digits.
 // If not specified, defaults to ""
 func RandomShuffleQueueV2Container(value string) RandomShuffleQueueV2Attr {
 	return func(m optionalAttr) {
@@ -37339,6 +37542,9 @@ func RebatchDatasetV2(scope *Scope, input_dataset tf.Output, batch_sizes tf.Outp
 // Computes the reciprocal of x element-wise.
 //
 // I.e., \\(y = 1 / x\\).
+//
+// CPU kernels support only floating-point and complex types. GPU kernels also
+// support `int64`. There are no CPU or GPU kernels for `int8`, `int16`, or `int32`.
 func Reciprocal(scope *Scope, x tf.Output) (y tf.Output) {
 	if scope.Err() != nil {
 		return
@@ -39616,6 +39822,7 @@ type ResourceConditionalAccumulatorAttr func(optionalAttr)
 //
 // value: If non-empty, this accumulator is placed in the given container.
 // Otherwise, a default container is used.
+// A non-empty `container` name must start with `'.'`, a letter, or a digit, and may contain only `'-'`, `'.'`, `'/'`, letters, and digits.
 // If not specified, defaults to ""
 func ResourceConditionalAccumulatorContainer(value string) ResourceConditionalAccumulatorAttr {
 	return func(m optionalAttr) {
@@ -49174,6 +49381,7 @@ func StageMemoryLimit(value int64) StageAttr {
 //
 // value: If non-empty, this queue is placed in the given container. Otherwise,
 // a default container is used.
+// A non-empty `container` name must start with `'.'`, a letter, or a digit, and may contain only `'-'`, `'.'`, `'/'`, letters, and digits.
 // If not specified, defaults to ""
 func StageContainer(value string) StageAttr {
 	return func(m optionalAttr) {
@@ -50620,6 +50828,10 @@ func StaticRegexReplace(scope *Scope, input tf.Output, pattern string, rewrite s
 type StatsAggregatorHandleAttr func(optionalAttr)
 
 // StatsAggregatorHandleContainer sets the optional container attribute to value.
+//
+// value: The name of `container` specifies the container in which the resource is placed.
+// If empty, the default container is used.
+// A non-empty `container` name must start with `'.'`, a letter, or a digit, and may contain only `'-'`, `'.'`, `'/'`, letters, and digits.
 // If not specified, defaults to ""
 func StatsAggregatorHandleContainer(value string) StatsAggregatorHandleAttr {
 	return func(m optionalAttr) {
@@ -51227,8 +51439,8 @@ type StringLowerAttr func(optionalAttr)
 
 // StringLowerEncoding sets the optional encoding attribute to value.
 //
-// value: Character encoding of `input`. Allowed values are ” and 'utf-8'.
-// Value ” is interpreted as ASCII.
+// value: Character encoding of `input`. Allowed values are '' and 'utf-8'.
+// Value '' is interpreted as ASCII.
 // If not specified, defaults to ""
 func StringLowerEncoding(value string) StringLowerAttr {
 	return func(m optionalAttr) {
@@ -51636,8 +51848,8 @@ type StringUpperAttr func(optionalAttr)
 
 // StringUpperEncoding sets the optional encoding attribute to value.
 //
-// value: Character encoding of `input`. Allowed values are ” and 'utf-8'.
-// Value ” is interpreted as ASCII.
+// value: Character encoding of `input`. Allowed values are '' and 'utf-8'.
+// Value '' is interpreted as ASCII.
 // If not specified, defaults to ""
 func StringUpperEncoding(value string) StringUpperAttr {
 	return func(m optionalAttr) {
@@ -52103,6 +52315,7 @@ type TFRecordReaderV2Attr func(optionalAttr)
 //
 // value: If non-empty, this reader is placed in the given container.
 // Otherwise, a default container is used.
+// A non-empty `container` name must start with `'.'`, a letter, or a digit, and may contain only `'-'`, `'.'`, `'/'`, letters, and digits.
 // If not specified, defaults to ""
 func TFRecordReaderV2Container(value string) TFRecordReaderV2Attr {
 	return func(m optionalAttr) {
@@ -52834,6 +53047,7 @@ type TakeManySparseFromTensorsMapAttr func(optionalAttr)
 // TakeManySparseFromTensorsMapContainer sets the optional container attribute to value.
 //
 // value: The container name for the `SparseTensorsMap` read by this op.
+// A non-empty `container` name must start with `'.'`, a letter, or a digit, and may contain only `'-'`, `'.'`, `'/'`, letters, and digits.
 // If not specified, defaults to ""
 func TakeManySparseFromTensorsMapContainer(value string) TakeManySparseFromTensorsMapAttr {
 	return func(m optionalAttr) {
@@ -54929,6 +55143,7 @@ func TextLineReaderV2SkipHeaderLines(value int64) TextLineReaderV2Attr {
 //
 // value: If non-empty, this reader is placed in the given container.
 // Otherwise, a default container is used.
+// A non-empty `container` name must start with `'.'`, a letter, or a digit, and may contain only `'-'`, `'.'`, `'/'`, letters, and digits.
 // If not specified, defaults to ""
 func TextLineReaderV2Container(value string) TextLineReaderV2Attr {
 	return func(m optionalAttr) {
@@ -55004,8 +55219,7 @@ func ThreadPoolHandleMaxIntraOpParallelism(value int64) ThreadPoolHandleAttr {
 
 // ThreadPoolHandleContainer sets the optional container attribute to value.
 //
-// value: The name of `container` should start with `'.'` or `letter` or `digit`,
-// with ['-', '.', '/'] or `letter` or `digit` follows several times.
+// value: A non-empty `container` name must start with `'.'`, a letter, or a digit, and may contain only `'-'`, `'.'`, `'/'`, letters, and digits.
 // If not specified, defaults to ""
 func ThreadPoolHandleContainer(value string) ThreadPoolHandleAttr {
 	return func(m optionalAttr) {
@@ -55437,30 +55651,6 @@ func TopKWithUnique(scope *Scope, input tf.Output, k int64) (topk tf.Output, top
 	return op.Output(0), op.Output(1)
 }
 
-// Converts XRT's uid handles to TensorFlow-friendly input format.
-//
-// Converts a uid handle for a compiled program into a vector of proto keys.
-//
-// XRT compile ops return uids, and the TensorFlow execute op takes a proto
-// key. This op enables a client to compile on TPU using XRT and execute using the
-// standard TensorFlow execute op.
-//
-// 'uid' is the input handle.
-// 'proto_keys' is a vector of proto keys, one for each core program.
-func TpuHandleToProtoKey(scope *Scope, uid tf.Output) (proto_keys tf.Output) {
-	if scope.Err() != nil {
-		return
-	}
-	opspec := tf.OpSpec{
-		Type: "TpuHandleToProtoKey",
-		Input: []tf.Input{
-			uid,
-		},
-	}
-	op := scope.AddOperation(opspec)
-	return op.Output(0)
-}
-
 // Shuffle dimensions of x according to a permutation.
 //
 // The output `y` has the same rank as `x`. The shapes of `x` and `y` satisfy:
@@ -55590,6 +55780,11 @@ func TridiagonalSolve(scope *Scope, diagonals tf.Output, rhs tf.Output, optional
 //
 // *NOTE*: `TruncateDiv` supports broadcasting. More about broadcasting
 // [here](http://docs.scipy.org/doc/numpy/user/basics.broadcasting.html)
+//
+// For signed integer types, dividing the minimum representable value by `-1`
+// (e.g. `int_min / -1`) overflows the signed integer range and wraps around to
+// the minimum signed integer value in two's complement arithmetic rather than
+// raising an exception.
 func TruncateDiv(scope *Scope, x tf.Output, y tf.Output) (z tf.Output) {
 	if scope.Err() != nil {
 		return
@@ -58260,6 +58455,7 @@ type VarHandleOpAttr func(optionalAttr)
 // VarHandleOpContainer sets the optional container attribute to value.
 //
 // value: the container this variable is placed in.
+// A non-empty `container` name must start with `'.'`, a letter, or a digit, and may contain only `'-'`, `'.'`, `'/'`, letters, and digits.
 // If not specified, defaults to ""
 func VarHandleOpContainer(value string) VarHandleOpAttr {
 	return func(m optionalAttr) {
@@ -58473,6 +58669,7 @@ type WholeFileReaderV2Attr func(optionalAttr)
 //
 // value: If non-empty, this reader is placed in the given container.
 // Otherwise, a default container is used.
+// A non-empty `container` name must start with `'.'`, a letter, or a digit, and may contain only `'-'`, `'.'`, `'/'`, letters, and digits.
 // If not specified, defaults to ""
 func WholeFileReaderV2Container(value string) WholeFileReaderV2Attr {
 	return func(m optionalAttr) {
