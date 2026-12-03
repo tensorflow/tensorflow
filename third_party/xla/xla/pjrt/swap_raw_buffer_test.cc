@@ -15,6 +15,7 @@ limitations under the License.
 
 #include "xla/pjrt/swap_raw_buffer.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -40,6 +41,7 @@ limitations under the License.
 #include "xla/pjrt/plugin/xla_cpu/cpu_client_options.h"
 #include "xla/pjrt/plugin/xla_cpu/xla_cpu_pjrt_client.h"
 #include "xla/pjrt/raw_buffer.h"
+#include "xla/pjrt/strided_gather.h"
 #include "xla/runtime/device_id.h"
 #include "xla/tsl/concurrency/async_value.h"
 #include "xla/tsl/concurrency/ref_count.h"
@@ -596,6 +598,113 @@ TEST(SwapRawBufferTest, ScheduleCopyFromCopiesIntoSwapAndPropagatesError) {
   tsl::BlockUntilReady(err_use.second.async_value());
   EXPECT_THAT(err_def.second.async_value()->GetError(),
               StatusIs(absl::StatusCode::kAborted));
+}
+
+TEST(SwapRawBufferTest, ScheduleCopySliceToAndUpdateSliceSpanChunkBoundaries) {
+  ASSERT_OK_AND_ASSIGN(BoundedHostAllocator alloc,
+                       MakeBoundedHostAllocator(64 * 1024 * 1024));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> pjrt_client,
+                       GetXlaPjrtCpuClient(CpuClientOptions{}));
+  auto* common_client = absl::down_cast<CommonPjRtClient*>(pjrt_client.get());
+  SwapMemorySpace swap_space(/*id=*/100,
+                             common_client->addressable_devices()[0]);
+
+  const int64_t total_bytes = 2 * kSwapChunkSizeBytes + 512;
+  ASSERT_OK_AND_ASSIGN(
+      tsl::RCReference<SwapRawBuffer> src,
+      SwapRawBuffer::Allocate(swap_space.ToCApiPtr(), total_bytes,
+                              alloc.host_allocator.get(), /*numa_node=*/0,
+                              LocalDeviceId(0),
+                              common_client->async_work_runner()));
+  std::vector<uint8_t> src_bytes(total_bytes);
+  for (int64_t i = 0; i < total_bytes; ++i) {
+    src_bytes[i] = static_cast<uint8_t>(
+        (i * 131 + (i >> 8) * 17 + (i >> 16) * 53 + 1) & 0xff);
+  }
+  ASSERT_OK_AND_ASSIGN(
+      PjRtDeviceEventRef init_event,
+      src->CopyRawHostToDeviceAndReturnEvent(src_bytes.data(), /*offset=*/0,
+                                             total_bytes, /*dependencies=*/{}));
+
+  // Gather two 128-byte chunks positioned across the 8 MiB chunk boundaries.
+  const int64_t chunk_bytes = 128;
+  const int64_t first_offset = kSwapChunkSizeBytes - 64;
+  const int64_t stride = kSwapChunkSizeBytes;
+  StridedGather gather(StridedGather::Spec{
+      .element_size = chunk_bytes,
+      .counts = {2},
+      .src_byte_offset = first_offset,
+      .src_byte_size = total_bytes,
+      .src_byte_strides = {stride},
+  });
+
+  // Place the compact slice buffer at a non-zero `slice_offset()` that also
+  // spans the 8 MiB chunk boundary.
+  const int64_t slice_total_bytes = 2 * chunk_bytes;
+  ASSERT_OK_AND_ASSIGN(
+      tsl::RCReference<SwapRawBuffer> slice_backing,
+      SwapRawBuffer::Allocate(swap_space.ToCApiPtr(), kSwapChunkSizeBytes + 512,
+                              alloc.host_allocator.get(), /*numa_node=*/0,
+                              LocalDeviceId(0),
+                              common_client->async_work_runner()));
+  ASSERT_OK_AND_ASSIGN(PjRtRawBufferRef slice_buf,
+                       slice_backing->Slice(kSwapChunkSizeBytes - chunk_bytes,
+                                            slice_total_bytes));
+  ASSERT_OK_AND_ASSIGN(
+      auto copy_def, common_client->CreateLinkedEventPromise(&swap_space, "d"));
+  ASSERT_OK_AND_ASSIGN(
+      auto copy_use, common_client->CreateLinkedEventPromise(&swap_space, "u"));
+  src->ScheduleCopySliceTo({std::move(init_event)}, gather, slice_buf,
+                           std::move(copy_def.first), std::move(copy_use.first),
+                           /*allocation_event=*/{});
+  tsl::BlockUntilReady(copy_def.second.async_value());
+  tsl::BlockUntilReady(copy_use.second.async_value());
+  EXPECT_FALSE(copy_def.second.async_value()->IsError());
+
+  std::vector<uint8_t> gathered(slice_total_bytes, 0);
+  ASSERT_OK_AND_ASSIGN(PjRtDeviceEventRef read_slice_ev,
+                       slice_buf->CopyRawDeviceToHostAndReturnEvent(
+                           gathered.data(), /*offset=*/0, slice_total_bytes,
+                           /*dependencies=*/{}));
+  tsl::BlockUntilReady(read_slice_ev.async_value());
+  std::vector<uint8_t> expected_gathered(slice_total_bytes);
+  std::copy_n(src_bytes.begin() + first_offset, chunk_bytes,
+              expected_gathered.begin());
+  std::copy_n(src_bytes.begin() + first_offset + stride, chunk_bytes,
+              expected_gathered.begin() + chunk_bytes);
+  EXPECT_EQ(gathered, expected_gathered);
+
+  // Scatter updated bytes back across both 8 MiB chunk boundaries.
+  std::vector<uint8_t> patch(slice_total_bytes);
+  for (int64_t i = 0; i < slice_total_bytes; ++i) {
+    patch[i] = static_cast<uint8_t>((i * 97 + (i >> 8) * 29 + 7) & 0xff);
+  }
+  ASSERT_OK_AND_ASSIGN(
+      PjRtDeviceEventRef patch_ev,
+      slice_buf->CopyRawHostToDeviceAndReturnEvent(
+          patch.data(), /*offset=*/0, slice_total_bytes, /*dependencies=*/{}));
+  ASSERT_OK_AND_ASSIGN(
+      auto upd_def, common_client->CreateLinkedEventPromise(&swap_space, "ud"));
+  ASSERT_OK_AND_ASSIGN(
+      auto upd_use, common_client->CreateLinkedEventPromise(&swap_space, "uu"));
+  src->ScheduleUpdateSlice({std::move(patch_ev)}, gather, slice_buf,
+                           std::move(upd_def.first), std::move(upd_use.first));
+  tsl::BlockUntilReady(upd_def.second.async_value());
+  tsl::BlockUntilReady(upd_use.second.async_value());
+  EXPECT_FALSE(upd_def.second.async_value()->IsError());
+
+  std::vector<uint8_t> updated_src(total_bytes, 0);
+  ASSERT_OK_AND_ASSIGN(PjRtDeviceEventRef read_src_ev,
+                       src->CopyRawDeviceToHostAndReturnEvent(
+                           updated_src.data(), /*offset=*/0, total_bytes,
+                           /*dependencies=*/{}));
+  tsl::BlockUntilReady(read_src_ev.async_value());
+  std::vector<uint8_t> expected_updated = src_bytes;
+  std::copy_n(patch.begin(), chunk_bytes,
+              expected_updated.begin() + first_offset);
+  std::copy_n(patch.begin() + chunk_bytes, chunk_bytes,
+              expected_updated.begin() + first_offset + stride);
+  EXPECT_EQ(updated_src, expected_updated);
 }
 
 }  // namespace

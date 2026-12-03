@@ -1938,22 +1938,6 @@ TEST(PjRtClientTest, SwapMemorySpaceRejectsUnsupportedApis) {
                   /*wait_for_operations_to_complete=*/true),
               StatusIs(absl::StatusCode::kUnimplemented));
 
-  StridedGather gather(StridedGather::Spec{
-      .element_size = 8,
-      .counts = {},
-      .src_byte_offset = 0,
-      .src_byte_size = 16,
-      .src_byte_strides = {},
-  });
-  Shape slice_shape = ShapeUtil::MakeShape(S32, {2});
-  EXPECT_THAT(swap_buf->CopySlice(gather, slice_shape),
-              StatusIs(absl::StatusCode::kUnimplemented));
-  ASSERT_OK_AND_ASSIGN(
-      std::unique_ptr<PjRtBuffer> swap_slice,
-      client->CreateUninitializedBuffer(slice_shape, *swap_space));
-  EXPECT_THAT(swap_buf->UpdateSlice(gather, swap_slice.get()),
-              StatusIs(absl::StatusCode::kUnimplemented));
-
   absl::Status remote_status;
   swap_buf->CopyToRemoteDevice(
       Future<std::string>("desc"),
@@ -1967,6 +1951,71 @@ TEST(PjRtClientTest, SwapMemorySpaceRejectsUnsupportedApis) {
       client->CrossHostSendBuffers({swap_buf.get()}, {GlobalDeviceId(1)},
                                    {CrossHostTransferKey(0)}),
       StatusIs(absl::StatusCode::kUnimplemented));
+}
+
+TEST(PjRtClientTest, SwapMemorySpaceCopySliceAndUpdateSlice) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client, GetClient());
+  ASSERT_FALSE(client->addressable_devices().empty());
+  PjRtDevice* device = client->addressable_devices()[0];
+  absl::StatusOr<PjRtMemorySpace*> swap_space =
+      device->memory_space_by_kind(SwapMemorySpace::kKind);
+  if (!swap_space.ok()) {
+    GTEST_SKIP() << "Client does not support swap memory space.";
+  }
+
+  // Use 128-element chunks (granule multiples) so these 1D S32 shapes have
+  // unpadded physical byte layouts (T(512)/T(256) on TPU) matching CPU and GPU.
+  constexpr int64_t kTileElems = 128;
+  constexpr int64_t kTotalElems = 4 * kTileElems;
+  constexpr int64_t kSliceElems = 2 * kTileElems;
+  std::vector<int32_t> src_values(kTotalElems);
+  std::iota(src_values.begin(), src_values.end(), 0);
+  Literal src_literal = LiteralUtil::CreateR1<int32_t>(src_values);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> swap_buf,
+                       client->BufferFromHostLiteral(src_literal, *swap_space));
+
+  // Gather tiles 0 ([0..128)) and 2 ([256..384)) with a 2-tile stride.
+  constexpr int64_t kTileBytes = kTileElems * sizeof(int32_t);
+  constexpr int64_t kTotalBytes = kTotalElems * sizeof(int32_t);
+  StridedGather gather(StridedGather::Spec{
+      .element_size = kTileBytes,
+      .counts = {2},
+      .src_byte_offset = 0,
+      .src_byte_size = kTotalBytes,
+      .src_byte_strides = {2 * kTileBytes},
+  });
+  Shape slice_shape = ShapeUtil::MakeShape(S32, {kSliceElems});
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> copied_slice,
+                       swap_buf->CopySlice(gather, slice_shape));
+  EXPECT_EQ(copied_slice->memory_space(), *swap_space);
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<Literal> copied_literal,
+                       copied_slice->ToLiteral().Await());
+  std::vector<int32_t> expected_slice(kSliceElems);
+  std::copy_n(src_values.begin(), kTileElems, expected_slice.begin());
+  std::copy_n(src_values.begin() + 2 * kTileElems, kTileElems,
+              expected_slice.begin() + kTileElems);
+  EXPECT_EQ(copied_literal->data<int32_t>(), expected_slice);
+
+  // Scatter an updated 2-tile slice back into tiles 0 and 2 via `UpdateSlice`.
+  std::vector<int32_t> patch_values(kSliceElems);
+  std::iota(patch_values.begin(), patch_values.end(), 1000);
+  Literal patch_literal = LiteralUtil::CreateR1<int32_t>(patch_values);
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> patch_buf,
+      client->BufferFromHostLiteral(patch_literal, *swap_space));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> updated_buf,
+                       swap_buf->UpdateSlice(gather, patch_buf.get()));
+  EXPECT_TRUE(swap_buf->IsDeleted());
+  EXPECT_FALSE(patch_buf->IsDeleted());
+  EXPECT_EQ(updated_buf->memory_space(), *swap_space);
+
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<Literal> updated_literal,
+                       updated_buf->ToLiteral().Await());
+  std::vector<int32_t> expected_updated = src_values;
+  std::copy_n(patch_values.begin(), kTileElems, expected_updated.begin());
+  std::copy_n(patch_values.begin() + kTileElems, kTileElems,
+              expected_updated.begin() + 2 * kTileElems);
+  EXPECT_EQ(updated_literal->data<int32_t>(), expected_updated);
 }
 
 }  // namespace

@@ -1026,6 +1026,7 @@ xla_cc_test(
         ":host_memory_spaces",
         ":pjrt_client",
         ":raw_buffer",
+        ":strided_gather",
         "//xla:future",
         "//xla/pjrt/plugin/xla_cpu:cpu_client_options",
         "//xla/pjrt/plugin/xla_cpu:xla_cpu_pjrt_client",

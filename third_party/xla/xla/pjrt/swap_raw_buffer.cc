@@ -43,6 +43,7 @@ limitations under the License.
 #include "xla/pjrt/pjrt_client.h"
 #include "xla/pjrt/raw_buffer.h"
 #include "xla/pjrt/raw_pjrt_client.h"
+#include "xla/pjrt/strided_gather.h"
 #include "xla/runtime/device_id.h"
 #include "xla/tsl/concurrency/async_value.h"
 #include "xla/tsl/concurrency/async_value_ref.h"
@@ -253,6 +254,111 @@ absl::StatusOr<PjRtDeviceEventRef> CopyChunksWithEvents(
     offset += chunk.size();
   }
   return JoinChunkEvents(memory_space, std::move(chunk_events));
+}
+
+void NotifySliceCopyError(
+    PjRtDeviceEventPromiseRef& definition_event_promise,
+    PjRtDeviceEventPromiseRef& src_usage_event_promise,
+    absl::AnyInvocable<void(absl::Status) &&>& allocation_event,
+    const absl::Status& status) {
+  if (allocation_event) {
+    std::move(allocation_event)(status);
+  }
+  if (definition_event_promise) {
+    definition_event_promise.SetError(status);
+  }
+  if (src_usage_event_promise) {
+    src_usage_event_promise.SetError(status);
+  }
+}
+
+// Schedules a strided slice copy between `strided_buf` (indexed by `gather`)
+// and `compact_slice_raw_buffer` (a compact buffer of size
+// `gather.num_chunks() * gather.chunk_size()`), invoking `copy_chunk_fn` for
+// each gathered chunk once `transfer_dependency_events` are ready.
+template <typename CopyChunkFn>
+void ScheduleStridedSliceCopy(
+    PjRtDeviceEventRefVector transfer_dependency_events,
+    AsyncWorkRunner* async_work_runner,
+    tsl::RCReference<SwapRawBuffer> strided_buf,
+    PjRtRawBufferRef compact_slice_raw_buffer, const StridedGather& gather,
+    PjRtDeviceEventPromiseRef definition_event_promise,
+    PjRtDeviceEventPromiseRef src_usage_event_promise,
+    absl::AnyInvocable<void(absl::Status) &&> allocation_event,
+    CopyChunkFn copy_chunk_fn) {
+  if (compact_slice_raw_buffer == nullptr) {
+    NotifySliceCopyError(
+        definition_event_promise, src_usage_event_promise, allocation_event,
+        absl::InvalidArgumentError(
+            "Swap slice operation requires a non-null compact slice buffer."));
+    return;
+  }
+  if (compact_slice_raw_buffer->c_memory_space() !=
+      strided_buf->c_memory_space()) {
+    NotifySliceCopyError(
+        definition_event_promise, src_usage_event_promise, allocation_event,
+        absl::InvalidArgumentError(absl::StrFormat(
+            "Swap slice operation requires source and destination to be in the "
+            "same memory space (strided: %p, compact_slice: %p).",
+            strided_buf->c_memory_space(),
+            compact_slice_raw_buffer->c_memory_space())));
+    return;
+  }
+  if (absl::Status status =
+          gather.ValidateBounds(strided_buf->GetOnDeviceSizeInBytes());
+      !status.ok()) {
+    NotifySliceCopyError(definition_event_promise, src_usage_event_promise,
+                         allocation_event, status);
+    return;
+  }
+  const int64_t slice_size = gather.num_chunks() * gather.chunk_size();
+  if (compact_slice_raw_buffer->GetOnDeviceSizeInBytes() < slice_size) {
+    NotifySliceCopyError(
+        definition_event_promise, src_usage_event_promise, allocation_event,
+        absl::InvalidArgumentError(absl::StrFormat(
+            "Swap slice buffer is smaller than gather slice size "
+            "(buffer_bytes: %zu, slice_bytes: %d).",
+            compact_slice_raw_buffer->GetOnDeviceSizeInBytes(), slice_size)));
+    return;
+  }
+
+  auto* compact_slice_swap =
+      compact_slice_raw_buffer->down_cast<SwapRawBuffer>();
+  CHECK_NE(compact_slice_swap, nullptr);
+
+  PjRtDeviceEventSpan events_span(transfer_dependency_events);
+  ExecuteWhenReady(
+      events_span, async_work_runner,
+      [strided_buf = std::move(strided_buf),
+       compact_slice_buf = tsl::FormRef(compact_slice_swap), gather,
+       definition_event_promise = std::move(definition_event_promise),
+       src_usage_event_promise = std::move(src_usage_event_promise),
+       allocation_event = std::move(allocation_event),
+       transfer_dependency_events = std::move(transfer_dependency_events),
+       copy_chunk_fn = std::move(copy_chunk_fn)]() mutable {
+        if (absl::Status dep_status = GetErrors(transfer_dependency_events);
+            !dep_status.ok()) {
+          NotifySliceCopyError(definition_event_promise,
+                               src_usage_event_promise, allocation_event,
+                               dep_status);
+          return;
+        }
+        if (allocation_event) {
+          std::move(allocation_event)(absl::OkStatus());
+        }
+        int64_t compact_offset = 0;
+        for (const StridedGather::Chunk& chunk : gather.chunks()) {
+          copy_chunk_fn(*strided_buf, *compact_slice_buf, chunk,
+                        compact_offset);
+          compact_offset += chunk.size;
+        }
+        if (src_usage_event_promise) {
+          src_usage_event_promise.SetReady();
+        }
+        if (definition_event_promise) {
+          definition_event_promise.SetReady();
+        }
+      });
 }
 
 }  // namespace
@@ -617,6 +723,43 @@ void SwapRawBuffer::ScheduleCopyFrom(
               }
             });
         src_usage_event_promise.Set(*std::move(d2h_event));
+      });
+}
+
+void SwapRawBuffer::ScheduleCopySliceTo(
+    PjRtDeviceEventRefVector transfer_dependency_events,
+    const StridedGather& gather, PjRtRawBufferRef dst_raw_buffer,
+    PjRtDeviceEventPromiseRef definition_event_promise,
+    PjRtDeviceEventPromiseRef src_usage_event_promise,
+    absl::AnyInvocable<void(absl::Status) &&> allocation_event) {
+  ScheduleStridedSliceCopy(
+      std::move(transfer_dependency_events), async_work_runner_,
+      tsl::FormRef(this), std::move(dst_raw_buffer), gather,
+      std::move(definition_event_promise), std::move(src_usage_event_promise),
+      std::move(allocation_event),
+      [](const SwapRawBuffer& src, const SwapRawBuffer& dst,
+         const StridedGather::Chunk& chunk, int64_t compact_offset) {
+        CopyChunksToChunks(src.storage(), src.slice_offset() + chunk.offset,
+                           dst.storage(), dst.slice_offset() + compact_offset,
+                           chunk.size);
+      });
+}
+
+void SwapRawBuffer::ScheduleUpdateSlice(
+    PjRtDeviceEventRefVector transfer_dependency_events,
+    const StridedGather& gather, PjRtRawBufferRef src_raw_buffer,
+    PjRtDeviceEventPromiseRef definition_event_promise,
+    PjRtDeviceEventPromiseRef src_usage_event_promise) {
+  ScheduleStridedSliceCopy(
+      std::move(transfer_dependency_events), async_work_runner_,
+      tsl::FormRef(this), std::move(src_raw_buffer), gather,
+      std::move(definition_event_promise), std::move(src_usage_event_promise),
+      /*allocation_event=*/{},
+      [](const SwapRawBuffer& dst, const SwapRawBuffer& src,
+         const StridedGather::Chunk& chunk, int64_t compact_offset) {
+        CopyChunksToChunks(src.storage(), src.slice_offset() + compact_offset,
+                           dst.storage(), dst.slice_offset() + chunk.offset,
+                           chunk.size);
       });
 }
 
