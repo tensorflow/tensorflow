@@ -17,7 +17,6 @@ limitations under the License.
 
 #include <cstddef>
 #include <cstdint>
-#include <functional>
 #include <optional>
 #include <string>
 #include <vector>
@@ -384,10 +383,12 @@ PolynomialApproximationsVectorization() {
 void RewriteToPolynomialApproximations(llvm::Module* module,
                                        llvm::FastMathFlags fast_math_flags) {
   // Curry some params to RewriteCalls.
-  auto rewrite_calls =
-      std::bind(RewriteCalls, module, std::placeholders::_1,
-                std::placeholders::_2, std::placeholders::_3, fast_math_flags);
-
+  auto rewrite_calls = [module, fast_math_flags](absl::string_view fn_name,
+                                                 Generator fn_body_generator,
+                                                 int32_t vector_width) {
+    RewriteCalls(module, fn_name, fn_body_generator, vector_width,
+                 fast_math_flags);
+  };
 
   //===----------------------------------------------------------------===//
   // Exp
