@@ -1143,6 +1143,17 @@ TEST(OpVersionTest, VersioningSVDFOperatorTest) {
       .builtin_data = reinterpret_cast<void*>(&svdf_params),
   };
   EXPECT_EQ(GetBuiltinOperatorVersion(fake_op_sig), 3);
+
+  // Rank-3 sequence input requires version 5 regardless of quantization mode.
+  fake_op_sig.inputs[0].dims = {2, 5, 3};
+  EXPECT_EQ(GetBuiltinOperatorVersion(fake_op_sig), 5);
+  fake_op_sig.inputs[0].type = kTfLiteFloat32;
+  fake_op_sig.inputs[1].type = kTfLiteFloat32;
+  fake_op_sig.outputs[0].type = kTfLiteFloat32;
+  EXPECT_EQ(GetBuiltinOperatorVersion(fake_op_sig), 5);
+  fake_op_sig.inputs[1].type = kTfLiteInt8;
+  svdf_params.asymmetric_quantize_inputs = true;
+  EXPECT_EQ(GetBuiltinOperatorVersion(fake_op_sig), 5);
 }
 
 TEST(OpVersionTest, VersioningDepthwiseConv2DTest) {

@@ -94,17 +94,24 @@ TfLiteStatus Prepare(TfLiteContext* context, TfLiteNode* node) {
   TF_LITE_ENSURE(context,
                  input->type == kTfLiteFloat32 || input->type == kTfLiteInt8);
 
+  const int input_rank = NumDimensions(input);
+  TF_LITE_ENSURE(context, input_rank == 2 || input_rank == 3);
+  TF_LITE_ENSURE_EQ(context, NumDimensions(weights_feature), 2);
+  TF_LITE_ENSURE_EQ(context, NumDimensions(weights_time), 2);
+
   // Check all the parameters of tensor match within themselves and match the
   // input configuration.
   const int rank = params->rank;
   const int batch_size = input->dims->data[0];
+  const int time_steps = (input_rank == 3) ? input->dims->data[1] : 1;
+  const int input_size = input->dims->data[input_rank - 1];
+  TF_LITE_ENSURE(context, time_steps >= 0);
   const int num_filters = weights_feature->dims->data[0];
   TF_LITE_ENSURE(context, rank != 0);
   TF_LITE_ENSURE_EQ(context, num_filters % rank, 0);
   const int num_units = num_filters / rank;
   const int memory_size = weights_time->dims->data[1];
-  TF_LITE_ENSURE_EQ(context, input->dims->data[1],
-                    weights_feature->dims->data[1]);
+  TF_LITE_ENSURE_EQ(context, input_size, weights_feature->dims->data[1]);
   TF_LITE_ENSURE_EQ(context, weights_time->dims->data[0], num_filters);
 
   const TfLiteTensor* bias = GetOptionalInputTensor(context, node, kBiasTensor);
@@ -125,9 +132,12 @@ TfLiteStatus Prepare(TfLiteContext* context, TfLiteNode* node) {
                     memory_size * num_filters);
 
   // Resize output.
-  TfLiteIntArray* output_size_array = TfLiteIntArrayCreate(2);
+  TfLiteIntArray* output_size_array = TfLiteIntArrayCreate(input_rank);
   output_size_array->data[0] = batch_size;
-  output_size_array->data[1] = num_units;
+  if (input_rank == 3) {
+    output_size_array->data[1] = time_steps;
+  }
+  output_size_array->data[input_rank - 1] = num_units;
   TF_LITE_ENSURE_OK(context,
                     context->ResizeTensor(context, output, output_size_array));
 
@@ -175,8 +185,12 @@ TfLiteStatus Prepare(TfLiteContext* context, TfLiteNode* node) {
                                                 &input_quantized));
     input_quantized->type = weights_feature->type;
     input_quantized->allocation_type = kTfLiteArenaRw;
-    if (!TfLiteIntArrayEqual(input_quantized->dims, input->dims)) {
-      TfLiteIntArray* input_quantized_size = TfLiteIntArrayCopy(input->dims);
+    int input_quantized_dims[2] = {batch_size, input_size};
+    if (!TfLiteIntArrayEqualsArray(input_quantized->dims, 2,
+                                   input_quantized_dims)) {
+      TfLiteIntArray* input_quantized_size = TfLiteIntArrayCreate(2);
+      input_quantized_size->data[0] = batch_size;
+      input_quantized_size->data[1] = input_size;
       TF_LITE_ENSURE_OK(context, context->ResizeTensor(context, input_quantized,
                                                        input_quantized_size));
     }

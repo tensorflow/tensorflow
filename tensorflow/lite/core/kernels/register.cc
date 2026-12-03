@@ -64,7 +64,7 @@ void BuiltinOpResolver::RegisterBuiltinOps() {
              /* max_version = */ 7);
   AddBuiltin(BuiltinOperator_SVDF, Register_SVDF(),
              /* min_version = */ 1,
-             /* max_version = */ 4);
+             /* max_version = */ 5);
   AddBuiltin(BuiltinOperator_RNN, Register_RNN(),
              /* min_version = */ 1,
              /* max_version = */ 3);

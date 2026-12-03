@@ -21,6 +21,7 @@ limitations under the License.
 
 #include <gtest/gtest.h>
 #include "flatbuffers/flatbuffers.h"  // from @flatbuffers
+#include "tensorflow/lite/c/c_api_types.h"
 #include "tensorflow/lite/kernels/test_util.h"
 #include "tensorflow/lite/schema/schema_generated.h"
 
@@ -132,13 +133,16 @@ class BaseSVDFOpModel : public SingleOpModel {
                   int rank,
                   TensorType weights_feature_type = TensorType_FLOAT32,
                   TensorType weights_time_type = TensorType_FLOAT32,
-                  bool asymmetric_quantize_inputs = false)
+                  bool asymmetric_quantize_inputs = false, int time_steps = -1)
       : batches_(batches),
         units_(units),
         input_size_(input_size),
         memory_size_(memory_size),
         rank_(rank) {
-    input_ = AddInput(TensorType_FLOAT32);
+    const std::vector<int> input_shape =
+        time_steps >= 0 ? std::vector<int>{batches_, time_steps, input_size_}
+                        : std::vector<int>{batches_, input_size_};
+    input_ = AddInput({TensorType_FLOAT32, input_shape});
     weights_feature_ = AddInput(weights_feature_type);
     weights_time_ = AddInput(weights_time_type);
     bias_ = AddNullInput();
@@ -151,7 +155,7 @@ class BaseSVDFOpModel : public SingleOpModel {
                                    asymmetric_quantize_inputs)
                      .Union());
     BuildInterpreter({
-        {batches_, input_size_},              // input tensor
+        input_shape,                          // input tensor
         {units_ * rank, input_size_},         // weights_feature tensor
         {units_ * rank, memory_size_},        // weights_time tensor
         {units_},                             // bias tensor
@@ -176,6 +180,13 @@ class BaseSVDFOpModel : public SingleOpModel {
 
   // Extracts the output tensor from the SVDF op.
   std::vector<float> GetOutput() { return ExtractVector<float>(output_); }
+  std::vector<int> GetOutputShape() { return GetTensorShape(output_); }
+  std::vector<float> GetState() {
+    return ExtractVector<float>(activation_state_);
+  }
+  void SetState(const std::vector<float>& state) {
+    PopulateTensor(activation_state_, state);
+  }
 
   int input_size() { return input_size_; }
   int num_units() { return units_; }
@@ -205,9 +216,10 @@ class HybridSVDFOpModel : public BaseSVDFOpModel {
  public:
   HybridSVDFOpModel(int batches, int units, int input_size, int memory_size,
                     int rank, TensorType tensor_type,
-                    bool asymmetric_quantize_inputs)
+                    bool asymmetric_quantize_inputs, int time_steps = -1)
       : BaseSVDFOpModel(batches, units, input_size, memory_size, rank,
-                        tensor_type, tensor_type, asymmetric_quantize_inputs) {
+                        tensor_type, tensor_type, asymmetric_quantize_inputs,
+                        time_steps) {
     tensor_type_ = tensor_type;
   }
 
@@ -258,6 +270,40 @@ class SVDFOpTest : public ::testing::TestWithParam<bool> {
       std::vector<float> expected;
       expected.insert(expected.end(), golden_start, golden_end);
 
+      EXPECT_THAT(svdf->GetOutput(),
+                  ElementsAreArray(ArrayFloatNear(expected, tolerance)));
+    }
+  }
+
+  void VerifyGoldensRank3(float golden_input[], float golden_output[],
+                          int golden_size, int chunk_steps,
+                          BaseSVDFOpModel* svdf, float tolerance = 1e-5) {
+    const int batches = svdf->num_batches();
+    const int input_size = svdf->input_size();
+    const int units = svdf->num_units();
+    const int total_steps =
+        golden_size / sizeof(float) / (input_size * batches);
+    ASSERT_EQ(total_steps % chunk_steps, 0);
+    EXPECT_THAT(svdf->GetOutputShape(),
+                ElementsAreArray({batches, chunk_steps, units}));
+
+    std::vector<float> chunk_in(batches * chunk_steps * input_size);
+    std::vector<float> expected(batches * chunk_steps * units);
+    for (int t0 = 0; t0 < total_steps; t0 += chunk_steps) {
+      for (int b = 0; b < batches; ++b) {
+        for (int t = 0; t < chunk_steps; ++t) {
+          for (int k = 0; k < input_size; ++k) {
+            chunk_in[(b * chunk_steps + t) * input_size + k] =
+                golden_input[((t0 + t) * batches + b) * input_size + k];
+          }
+          for (int u = 0; u < units; ++u) {
+            expected[(b * chunk_steps + t) * units + u] =
+                golden_output[((t0 + t) * batches + b) * units + u];
+          }
+        }
+      }
+      svdf->SetInput(0, chunk_in.data(), chunk_in.data() + chunk_in.size());
+      ASSERT_EQ(svdf->Invoke(), kTfLiteOk);
       EXPECT_THAT(svdf->GetOutput(),
                   ElementsAreArray(ArrayFloatNear(expected, tolerance)));
     }
@@ -468,14 +514,20 @@ TEST_P(SVDFOpTest, BlackBoxTestHybridRank2Int8) {
 class IntegerSVDFOpModel : public SingleOpModel {
  public:
   IntegerSVDFOpModel(int batches, int units, int input_size, int memory_size,
-                     int rank)
+                     int rank, int time_steps = -1)
       : batches_(batches),
         units_(units),
         input_size_(input_size),
         memory_size_(memory_size),
         rank_(rank) {
     const int num_filters = units * rank;
-    input_ = AddInput({TensorType_INT8, {batches, input_size}, -1, 1});
+    const std::vector<int> input_shape =
+        time_steps >= 0 ? std::vector<int>{batches, time_steps, input_size}
+                        : std::vector<int>{batches, input_size};
+    const std::vector<int> output_shape =
+        time_steps >= 0 ? std::vector<int>{batches, time_steps, units}
+                        : std::vector<int>{batches, units};
+    input_ = AddInput({TensorType_INT8, input_shape, -1, 1});
     weights_feature_ =
         AddInput({TensorType_INT8, {num_filters, input_size}, -0.5, 0.5});
     weights_time_ =
@@ -483,12 +535,12 @@ class IntegerSVDFOpModel : public SingleOpModel {
     bias_ = AddInput({TensorType_INT32, {units}, -512, 512});
     activation_state_ = AddVariableInput(
         {TensorType_INT16, {batches, memory_size * num_filters}, -16, 16});
-    output_ = AddOutput({TensorType_INT8, {batches, units}, -0.5, 0.5});
+    output_ = AddOutput({TensorType_INT8, output_shape, -0.5, 0.5});
     SetBuiltinOp(
         BuiltinOperator_SVDF, BuiltinOptions_SVDFOptions,
         CreateSVDFOptions(builder_, rank, ActivationFunctionType_RELU).Union());
     BuildInterpreter({
-        {batches, input_size},                // input tensor
+        input_shape,                          // input tensor
         {num_filters, input_size},            // weights_feature tensor
         {num_filters, memory_size},           // weights_time tensor
         {units},                              // bias tensor
@@ -517,6 +569,13 @@ class IntegerSVDFOpModel : public SingleOpModel {
 
   // Extracts the output tensor from the SVDF op.
   std::vector<int8_t> GetOutput() { return ExtractVector<int8_t>(output_); }
+  std::vector<int> GetOutputShape() { return GetTensorShape(output_); }
+  std::vector<int16_t> GetState() {
+    return ExtractVector<int16_t>(activation_state_);
+  }
+  void SetState(const std::vector<int16_t>& state) {
+    PopulateTensor(activation_state_, state);
+  }
 
  protected:
   int input_;
@@ -597,6 +656,247 @@ TEST_F(SVDFOpTest, BlackBoxTestInteger) {
     ASSERT_EQ(svdf.Invoke(), kTfLiteOk);
     const std::vector<int8_t> res = svdf.GetOutput();
     EXPECT_THAT(res, ElementsAreArray(expected_output[sequence_index]));
+  }
+}
+
+TEST_F(SVDFOpTest, BlackBoxTestRank1Sequence) {
+  for (int chunk_steps : {10, 5}) {
+    SVDFOpModel svdf(/*batches=*/2, /*units=*/4, /*input_size=*/3,
+                     /*memory_size=*/10, /*rank=*/1, TensorType_FLOAT32,
+                     TensorType_FLOAT32, /*asymmetric_quantize_inputs=*/false,
+                     chunk_steps);
+    svdf.SetWeightsFeature({-0.31930989, -0.36118156, 0.0079667, 0.37613347,
+                            0.22197971, 0.12416199, 0.27901134, 0.27557442,
+                            0.3905206, -0.36137494, -0.06634006, -0.10640851});
+    svdf.SetWeightsTime(
+        {-0.31930989, 0.37613347,  0.27901134,  -0.36137494, -0.36118156,
+         0.22197971,  0.27557442,  -0.06634006, 0.0079667,   0.12416199,
+         0.3905206,   -0.10640851, -0.0976817,  0.15294972,  0.39635518,
+         -0.02702999, 0.39296314,  0.15785322,  0.21931258,  0.31053296,
+         -0.36916667, 0.38031587,  -0.21580373, 0.27072677,  0.23622236,
+         0.34936687,  0.18174365,  0.35907319,  -0.17493086, 0.324846,
+         -0.10781813, 0.27201805,  0.14324132,  -0.23681851, -0.27115166,
+         -0.01580888, -0.14943552, 0.15465137,  0.09784451,  -0.0337657});
+    VerifyGoldensRank3(svdf_input, svdf_golden_output_rank_1,
+                       sizeof(svdf_input), chunk_steps, &svdf);
+  }
+}
+
+TEST_F(SVDFOpTest, BlackBoxTestRank2Sequence) {
+  for (int chunk_steps : {10, 5}) {
+    SVDFOpModel svdf(/*batches=*/2, /*units=*/4, /*input_size=*/3,
+                     /*memory_size=*/10, /*rank=*/2, TensorType_FLOAT32,
+                     TensorType_FLOAT32, /*asymmetric_quantize_inputs=*/false,
+                     chunk_steps);
+    svdf.SetWeightsFeature({-0.31930989, 0.0079667,   0.39296314,  0.37613347,
+                            0.12416199,  0.15785322,  0.27901134,  0.3905206,
+                            0.21931258,  -0.36137494, -0.10640851, 0.31053296,
+                            -0.36118156, -0.0976817,  -0.36916667, 0.22197971,
+                            0.15294972,  0.38031587,  0.27557442,  0.39635518,
+                            -0.21580373, -0.06634006, -0.02702999, 0.27072677});
+    svdf.SetWeightsTime(
+        {-0.31930989, 0.37613347,  0.27901134,  -0.36137494, -0.36118156,
+         0.22197971,  0.27557442,  -0.06634006, 0.0079667,   0.12416199,
+         0.3905206,   -0.10640851, -0.0976817,  0.15294972,  0.39635518,
+         -0.02702999, 0.39296314,  0.15785322,  0.21931258,  0.31053296,
+         -0.36916667, 0.38031587,  -0.21580373, 0.27072677,  0.23622236,
+         0.34936687,  0.18174365,  0.35907319,  -0.17493086, 0.324846,
+         -0.10781813, 0.27201805,  0.14324132,  -0.23681851, -0.27115166,
+         -0.01580888, -0.14943552, 0.15465137,  0.09784451,  -0.0337657,
+         -0.14884081, 0.19931212,  -0.36002168, 0.34663299,  -0.11405486,
+         0.12672701,  0.39463779,  -0.07886535, -0.06384811, 0.08249187,
+         -0.26816407, -0.19905911, 0.29211238,  0.31264046,  -0.28664589,
+         0.05698794,  0.11613581,  0.14078894,  0.02187902,  -0.21781836,
+         -0.15567942, 0.08693647,  -0.38256618, 0.36580828,  -0.22922277,
+         -0.0226903,  0.12878349,  -0.28122205, -0.10850525, -0.11955214,
+         0.27179423,  -0.04710215, 0.31069002,  0.22672787,  0.09580326,
+         0.08682203,  0.1258215,   0.1851041,   0.29228821,  0.12366763});
+    VerifyGoldensRank3(svdf_input, svdf_golden_output_rank_2,
+                       sizeof(svdf_input), chunk_steps, &svdf);
+  }
+}
+
+TEST_P(SVDFOpTest, BlackBoxTestHybridRank2Sequence) {
+  for (TensorType weight_type : {TensorType_UINT8, TensorType_INT8}) {
+    HybridSVDFOpModel svdf(/*batches=*/2, /*units=*/4, /*input_size=*/3,
+                           /*memory_size=*/10, /*rank=*/2, weight_type,
+                           GetParam(), /*time_steps=*/5);
+    svdf.SetWeightsFeature({-0.31930989, 0.0079667,   0.39296314,  0.37613347,
+                            0.12416199,  0.15785322,  0.27901134,  0.3905206,
+                            0.21931258,  -0.36137494, -0.10640851, 0.31053296,
+                            -0.36118156, -0.0976817,  -0.36916667, 0.22197971,
+                            0.15294972,  0.38031587,  0.27557442,  0.39635518,
+                            -0.21580373, -0.06634006, -0.02702999, 0.27072677});
+    svdf.SetWeightsTime(
+        {-0.31930989, 0.37613347,  0.27901134,  -0.36137494, -0.36118156,
+         0.22197971,  0.27557442,  -0.06634006, 0.0079667,   0.12416199,
+         0.3905206,   -0.10640851, -0.0976817,  0.15294972,  0.39635518,
+         -0.02702999, 0.39296314,  0.15785322,  0.21931258,  0.31053296,
+         -0.36916667, 0.38031587,  -0.21580373, 0.27072677,  0.23622236,
+         0.34936687,  0.18174365,  0.35907319,  -0.17493086, 0.324846,
+         -0.10781813, 0.27201805,  0.14324132,  -0.23681851, -0.27115166,
+         -0.01580888, -0.14943552, 0.15465137,  0.09784451,  -0.0337657,
+         -0.14884081, 0.19931212,  -0.36002168, 0.34663299,  -0.11405486,
+         0.12672701,  0.39463779,  -0.07886535, -0.06384811, 0.08249187,
+         -0.26816407, -0.19905911, 0.29211238,  0.31264046,  -0.28664589,
+         0.05698794,  0.11613581,  0.14078894,  0.02187902,  -0.21781836,
+         -0.15567942, 0.08693647,  -0.38256618, 0.36580828,  -0.22922277,
+         -0.0226903,  0.12878349,  -0.28122205, -0.10850525, -0.11955214,
+         0.27179423,  -0.04710215, 0.31069002,  0.22672787,  0.09580326,
+         0.08682203,  0.1258215,   0.1851041,   0.29228821,  0.12366763});
+    VerifyGoldensRank3(svdf_input, svdf_golden_output_rank_2,
+                       sizeof(svdf_input), /*chunk_steps=*/5, &svdf,
+                       /*tolerance=*/0.007175);
+  }
+}
+
+TEST_F(SVDFOpTest, BlackBoxTestIntegerSequence) {
+  const std::vector<std::vector<float>> input_sequences = {
+      {0.49837467, 0.19278903, 0.26584083, 0.17660543, 0.52949083, -0.77931279},
+      {0.12609188, -0.46347019, -0.89598465, 0.35867718, 0.36897406,
+       0.73463392},
+      {0.14278367, -1.64410412, -0.75222826, -0.57290924, 0.12729003,
+       0.7567004},
+      {0.49837467, 0.19278903, 0.26584083, 0.17660543, 0.52949083, -0.77931279},
+      {0.12609188, -0.46347019, -0.89598465, 0.35867718, 0.36897406,
+       0.73463392},
+      {0.14278367, -1.64410412, -0.75222826, -0.57290924, 0.12729003,
+       0.7567004},
+      {0.49837467, 0.19278903, 0.26584083, 0.17660543, 0.52949083, -0.77931279},
+      {0.12609188, -0.46347019, -0.89598465, 0.35867718, 0.36897406,
+       0.73463392},
+      {0.14278367, -1.64410412, -0.75222826, -0.57290924, 0.12729003,
+       0.7567004},
+      {0.49837467, 0.19278903, 0.26584083, 0.17660543, 0.52949083, -0.77931279},
+      {0.12609188, -0.46347019, -0.89598465, 0.35867718, 0.36897406,
+       0.73463392},
+      {0.14278367, -1.64410412, -0.75222826, -0.57290924, 0.12729003,
+       0.7567004}};
+  const std::vector<std::vector<int8_t>> expected_output = {
+      {-9, 24, 31, 1, -10, 10, -3, 0},
+      {2, 4, -44, -7, -10, 32, 52, 1},
+      {12, -17, 9, -8, 7, 16, -11, -8},
+      {-26, 29, 28, 16, -23, 26, 30, -6},
+      {-8, -25, -86, -5, -44, 59, 81, 15},
+      {62, -16, -37, 3, 27, 14, 34, -10},
+      {1, 24, -25, 23, 31, 61, 67, 11},
+      {-64, -65, -128, -25, -53, 59, 127, 20},
+      {20, -29, -20, -15, -28, 0, 8, -27},
+      {54, 61, -67, 38, 38, 64, 115, 0},
+      {-44, -75, -128, -20, -19, 93, 101, 35},
+      {-5, -56, 30, -18, -40, -9, -8, -31},
+  };
+
+  constexpr int kBatches = 2;
+  constexpr int kUnits = 4;
+  constexpr int kInputSize = 3;
+  for (int chunk_steps : {12, 4}) {
+    IntegerSVDFOpModel svdf(kBatches, kUnits, kInputSize, /*memory_size=*/10,
+                            /*rank=*/1, chunk_steps);
+    svdf.SetWeightsFeature({-0.31930989, -0.36118156, 0.0079667, 0.37613347,
+                            0.22197971, 0.12416199, 0.27901134, 0.27557442,
+                            0.3905206, -0.36137494, -0.06634006, -0.10640851});
+    svdf.SetWeightsTime(
+        {-0.31930989, 0.37613347,  0.27901134,  -0.36137494, -0.36118156,
+         0.22197971,  0.27557442,  -0.06634006, 0.0079667,   0.12416199,
+         0.3905206,   -0.10640851, -0.0976817,  0.15294972,  0.39635518,
+         -0.02702999, 0.39296314,  0.15785322,  0.21931258,  0.31053296,
+         -0.36916667, 0.38031587,  -0.21580373, 0.27072677,  0.23622236,
+         0.34936687,  0.18174365,  0.35907319,  -0.17493086, 0.324846,
+         -0.10781813, 0.27201805,  0.14324132,  -0.23681851, -0.27115166,
+         -0.01580888, -0.14943552, 0.15465137,  0.09784451,  -0.0337657});
+    svdf.SetBias({-0.0976817, 0.15294972, 0.39635518, -0.02702999});
+    EXPECT_THAT(svdf.GetOutputShape(),
+                ElementsAreArray({kBatches, chunk_steps, kUnits}));
+
+    std::vector<float> chunk_in(kBatches * chunk_steps * kInputSize);
+    std::vector<int8_t> expected(kBatches * chunk_steps * kUnits);
+    for (int t0 = 0; t0 < 12; t0 += chunk_steps) {
+      for (int b = 0; b < kBatches; ++b) {
+        for (int t = 0; t < chunk_steps; ++t) {
+          for (int k = 0; k < kInputSize; ++k) {
+            chunk_in[(b * chunk_steps + t) * kInputSize + k] =
+                input_sequences[t0 + t][b * kInputSize + k];
+          }
+          for (int u = 0; u < kUnits; ++u) {
+            expected[(b * chunk_steps + t) * kUnits + u] =
+                expected_output[t0 + t][b * kUnits + u];
+          }
+        }
+      }
+      svdf.SetInput(chunk_in);
+      ASSERT_EQ(svdf.Invoke(), kTfLiteOk);
+      EXPECT_THAT(svdf.GetOutput(), ElementsAreArray(expected));
+    }
+  }
+}
+
+TEST_F(SVDFOpTest, ZeroTimeStepsPreservesState) {
+  std::vector<float> float_state(80);
+  for (int i = 0; i < 80; ++i) {
+    float_state[i] = static_cast<float>(i + 1) * 0.25f;
+  }
+
+  SVDFOpModel float_svdf(/*batches=*/2, /*units=*/4, /*input_size=*/3,
+                         /*memory_size=*/10, /*rank=*/1, TensorType_FLOAT32,
+                         TensorType_FLOAT32,
+                         /*asymmetric_quantize_inputs=*/false,
+                         /*time_steps=*/0);
+  float_svdf.SetState(float_state);
+  EXPECT_THAT(float_svdf.GetOutputShape(), ElementsAreArray({2, 0, 4}));
+  ASSERT_EQ(float_svdf.Invoke(), kTfLiteOk);
+  EXPECT_TRUE(float_svdf.GetOutput().empty());
+  EXPECT_THAT(float_svdf.GetState(), ElementsAreArray(float_state));
+
+  HybridSVDFOpModel hybrid_svdf(/*batches=*/2, /*units=*/4, /*input_size=*/3,
+                                /*memory_size=*/10, /*rank=*/1, TensorType_INT8,
+                                /*asymmetric_quantize_inputs=*/true,
+                                /*time_steps=*/0);
+  hybrid_svdf.SetState(float_state);
+  EXPECT_THAT(hybrid_svdf.GetOutputShape(), ElementsAreArray({2, 0, 4}));
+  ASSERT_EQ(hybrid_svdf.Invoke(), kTfLiteOk);
+  EXPECT_TRUE(hybrid_svdf.GetOutput().empty());
+  EXPECT_THAT(hybrid_svdf.GetState(), ElementsAreArray(float_state));
+
+  std::vector<int16_t> int_state(80);
+  for (int i = 0; i < 80; ++i) {
+    int_state[i] = static_cast<int16_t>(i - 40);
+  }
+  IntegerSVDFOpModel int_svdf(/*batches=*/2, /*units=*/4, /*input_size=*/3,
+                              /*memory_size=*/10, /*rank=*/1,
+                              /*time_steps=*/0);
+  int_svdf.SetState(int_state);
+  EXPECT_THAT(int_svdf.GetOutputShape(), ElementsAreArray({2, 0, 4}));
+  ASSERT_EQ(int_svdf.Invoke(), kTfLiteOk);
+  EXPECT_TRUE(int_svdf.GetOutput().empty());
+  EXPECT_THAT(int_svdf.GetState(), ElementsAreArray(int_state));
+}
+
+TEST_F(SVDFOpTest, InvalidInputRankFailsPrepare) {
+  class InvalidRankSVDFOpModel : public SingleOpModel {
+   public:
+    explicit InvalidRankSVDFOpModel(const std::vector<int>& input_shape) {
+      AddInput(TensorType_FLOAT32);
+      AddInput(TensorType_FLOAT32);
+      AddInput(TensorType_FLOAT32);
+      AddNullInput();
+      AddVariableInput(TensorData{TensorType_FLOAT32, {2, 40}});
+      AddOutput(TensorType_FLOAT32);
+      SetBuiltinOp(
+          BuiltinOperator_SVDF, BuiltinOptions_SVDFOptions,
+          CreateSVDFOptions(builder_, /*rank=*/1, ActivationFunctionType_NONE)
+              .Union());
+      BuildInterpreter({input_shape, {4, 3}, {4, 10}, {4}, {2, 40}},
+                       /*num_threads=*/-1,
+                       /*allow_fp32_relax_to_fp16=*/false,
+                       /*apply_delegate=*/false,
+                       /*allocate_and_delegate=*/false);
+    }
+  };
+  for (const std::vector<int>& bad_input_shape :
+       {std::vector<int>{6}, std::vector<int>{2, 2, 2, 3}}) {
+    InvalidRankSVDFOpModel m(bad_input_shape);
+    EXPECT_EQ(m.AllocateTensors(), kTfLiteError);
   }
 }
 

@@ -18,6 +18,7 @@ limitations under the License.
 #include <stdint.h>
 
 #include <algorithm>
+#include <cstddef>
 #include <limits>
 
 #include "tensorflow/lite/core/c/builtin_op_data.h"
@@ -73,6 +74,38 @@ inline void EvalIntegerSVDF(
     int32_t* scratch_data, int32_t* output_temp_data, int32_t scale_1_a,
     int scale_1_b, int32_t scale_2_a, int scale_2_b, int32_t input_zp,
     int32_t output_zp) {
+  if (input_shape.DimensionsCount() == 3) {
+    const int n_batch = input_shape.Dims(0);
+    const int n_time = input_shape.Dims(1);
+    if (n_batch == 0 || n_time == 0) {
+      return;
+    }
+    const int n_input = input_shape.Dims(2);
+    const int n_filter = weights_feature_shape.Dims(0);
+    const int n_unit = n_filter / params->rank;
+    const int n_memory = weights_time_shape.Dims(1);
+    const int32_t step_input_dims[2] = {1, n_input};
+    const int32_t step_output_dims[2] = {1, n_unit};
+    const RuntimeShape step_input_shape(2, step_input_dims);
+    const RuntimeShape step_output_shape(2, step_output_dims);
+    for (int b = 0; b < n_batch; ++b) {
+      int16_t* state_b =
+          state_data + static_cast<size_t>(b) * n_memory * n_filter;
+      for (int t = 0; t < n_time; ++t) {
+        EvalIntegerSVDF(
+            params, step_input_shape,
+            input_data + (static_cast<size_t>(b) * n_time + t) * n_input,
+            weights_feature_shape, weights_feature_data, weights_time_shape,
+            weights_time_data, bias_shape, bias_data, state_b,
+            step_output_shape,
+            output_data + (static_cast<size_t>(b) * n_time + t) * n_unit,
+            scratch_data, output_temp_data, scale_1_a, scale_1_b, scale_2_a,
+            scale_2_b, input_zp, output_zp);
+      }
+    }
+    return;
+  }
+
   const int n_rank = params->rank;
   const int n_batch = input_shape.Dims(0);
   const int n_input = input_shape.Dims(1);
@@ -156,6 +189,37 @@ inline void EvalFloatSVDF(
     const float* weights_time_data, const RuntimeShape& bias_shape,
     const float* bias_data, float* scratch_data, float* state_data,
     const RuntimeShape& output_shape, float* output_data) {
+  if (input_shape.DimensionsCount() == 3) {
+    const int batch_size = input_shape.Dims(0);
+    const int time_steps = input_shape.Dims(1);
+    if (batch_size == 0 || time_steps == 0) {
+      return;
+    }
+    const int input_size = input_shape.Dims(2);
+    const int num_filters = weights_feature_shape.Dims(0);
+    const int num_units = num_filters / params->rank;
+    const int memory_size = weights_time_shape.Dims(1);
+    const int32_t step_input_dims[2] = {1, input_size};
+    const int32_t step_output_dims[2] = {1, num_units};
+    const RuntimeShape step_input_shape(2, step_input_dims);
+    const RuntimeShape step_output_shape(2, step_output_dims);
+    for (int b = 0; b < batch_size; ++b) {
+      float* state_b =
+          state_data + static_cast<size_t>(b) * memory_size * num_filters;
+      for (int t = 0; t < time_steps; ++t) {
+        EvalFloatSVDF(
+            params, step_input_shape,
+            input_data + (static_cast<size_t>(b) * time_steps + t) * input_size,
+            weights_feature_shape, weights_feature_data, weights_time_shape,
+            weights_time_data, bias_shape, bias_data, scratch_data, state_b,
+            step_output_shape,
+            output_data +
+                (static_cast<size_t>(b) * time_steps + t) * num_units);
+      }
+    }
+    return;
+  }
+
   const int rank = params->rank;
   const int batch_size = input_shape.Dims(0);
   const int input_size = input_shape.Dims(1);
@@ -197,6 +261,38 @@ inline void EvalHybridSVDF(
     float* scaling_factors, int8_t* quantized_input, float* state,
     const RuntimeShape& output_shape, float* output_data, int32_t* zero_points,
     int32_t* row_sums, bool* compute_row_sums) {
+  if (input_shape.DimensionsCount() == 3) {
+    const int batch_size = input_shape.Dims(0);
+    const int time_steps = input_shape.Dims(1);
+    if (batch_size == 0 || time_steps == 0) {
+      return;
+    }
+    const int input_size = input_shape.Dims(2);
+    const int num_filters = weights_feature_shape.Dims(0);
+    const int num_units = num_filters / params->rank;
+    const int memory_size = weights_time_shape.Dims(1);
+    const int32_t step_input_dims[2] = {1, input_size};
+    const int32_t step_output_dims[2] = {1, num_units};
+    const RuntimeShape step_input_shape(2, step_input_dims);
+    const RuntimeShape step_output_shape(2, step_output_dims);
+    for (int b = 0; b < batch_size; ++b) {
+      float* state_b =
+          state + static_cast<size_t>(b) * memory_size * num_filters;
+      for (int t = 0; t < time_steps; ++t) {
+        EvalHybridSVDF(
+            params, step_input_shape,
+            input_data + (static_cast<size_t>(b) * time_steps + t) * input_size,
+            weights_feature_shape, weights_feature_data, weights_feature_scale,
+            weights_time_shape, weights_time_data, bias_shape, bias_data,
+            scratch, scaling_factors, quantized_input, state_b,
+            step_output_shape,
+            output_data + (static_cast<size_t>(b) * time_steps + t) * num_units,
+            zero_points, row_sums, compute_row_sums);
+      }
+    }
+    return;
+  }
+
   const int rank = params->rank;
   const int batch_size = input_shape.Dims(0);
   const int input_size = input_shape.Dims(1);
