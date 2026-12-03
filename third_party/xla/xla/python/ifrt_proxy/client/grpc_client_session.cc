@@ -23,7 +23,6 @@
 #include "absl/base/call_once.h"
 #include "absl/base/thread_annotations.h"
 #include "absl/container/flat_hash_map.h"
-#include "absl/functional/bind_front.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
@@ -119,8 +118,7 @@ GrpcClientSession::GrpcClientSession(
       stream_terminated_cb_(std::move(stream_terminated_cb)),
       user_futures_work_queue_(std::make_unique<tsl::UnboundedWorkQueue>(
           tsl::Env::Default(), "GrpcClientSessionUserFuturesWorkQueue")) {
-  reader_thread_->Schedule(
-      absl::bind_front(&GrpcClientSession::ReadLoop, this));
+  reader_thread_->Schedule(std::bind_front(&GrpcClientSession::ReadLoop, this));
 }
 
 tsl::Future<std::shared_ptr<IfrtResponse>> GrpcClientSession::Enqueue(

@@ -17,6 +17,7 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <utility>
@@ -26,7 +27,6 @@
 #include "absl/container/btree_map.h"
 #include "absl/container/btree_set.h"
 #include "absl/container/flat_hash_map.h"
-#include "absl/functional/bind_front.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
@@ -189,7 +189,7 @@ class RpcHelper::Batcher {
             std::make_shared<UserContextsReferencedByProxyServer>()) {
     thread_pool_.emplace(tsl::Env::Default(), "IfrtProxyRpcHelperBatcher",
                          /*num_threads=*/1);
-    thread_pool_->Schedule(absl::bind_front(&Batcher::PeriodicFlusher, this));
+    thread_pool_->Schedule(std::bind_front(&Batcher::PeriodicFlusher, this));
   }
 
   // Sends the given request immediately after sending any batched operations
@@ -270,7 +270,7 @@ class RpcHelper::Batcher {
       VLOG(3) << "Sending req: " << reqs.delete_req->ShortDebugString();
       session_->Enqueue(std::move(reqs.delete_req))
           .OnReady(
-              absl::bind_front(HandleBatchResponse, session_, x_flow_helper));
+              std::bind_front(HandleBatchResponse, session_, x_flow_helper));
     }
     if (reqs.destruct_req != nullptr) {
       XFlowHelper x_flow_helper("batch_destruct");
@@ -278,7 +278,7 @@ class RpcHelper::Batcher {
       VLOG(3) << "Sending req: " << reqs.destruct_req->ShortDebugString();
       session_->Enqueue(std::move(reqs.destruct_req))
           .OnReady(
-              absl::bind_front(HandleBatchResponse, session_, x_flow_helper));
+              std::bind_front(HandleBatchResponse, session_, x_flow_helper));
     }
   }
 
@@ -302,7 +302,7 @@ class RpcHelper::Batcher {
       VLOG(3) << "Sending req: " << ifrt_req->ShortDebugString();
       session->Enqueue(std::move(ifrt_req))
           .OnReady(
-              absl::bind_front(HandleBatchResponse, session, x_flow_helper));
+              std::bind_front(HandleBatchResponse, session, x_flow_helper));
     } else if (r.value()->has_destruct_array_response() ||
                r.value()->has_check_future_response()) {
       x_flow_helper.InstantActivity<XFlowHelper::kRecv>();

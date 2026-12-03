@@ -15,6 +15,7 @@
 #include "xla/python/ifrt_proxy/client/compiler.h"
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -23,7 +24,6 @@
 
 #include "absl/base/nullability.h"
 #include "absl/container/flat_hash_map.h"
-#include "absl/functional/bind_front.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
@@ -141,9 +141,9 @@ tsl::Future<xla::ifrt::LoadedExecutableRef> Compiler::CompileAndLoad(
       xla::ifrt::UserContextScope::current();
 
   return rpc_helper_->Compile(std::move(request))
-      .Map(absl::bind_front(&Compiler::CreateExecutableFromResponse, this,
-                            std::move(loaded_host_callbacks),
-                            std::move(user_context)));
+      .Map(std::bind_front(&Compiler::CreateExecutableFromResponse, this,
+                           std::move(loaded_host_callbacks),
+                           std::move(user_context)));
 }
 
 absl::StatusOr<xla::ifrt::LoadedExecutableRef>

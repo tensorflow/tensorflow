@@ -16,6 +16,7 @@
 
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -24,7 +25,6 @@
 #include <vector>
 
 #include "absl/base/thread_annotations.h"
-#include "absl/functional/bind_front.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
@@ -132,7 +132,7 @@ RemoteLoadedHostCallback::RemoteLoadedHostCallback(
             xla_host_callback->operands = std::move(operands);
             xla_host_callback->results = std::move(results);
             xla_host_callback->callback =
-                absl::bind_front(&RemoteLoadedHostCallback::Execute, this);
+                std::bind_front(&RemoteLoadedHostCallback::Execute, this);
             return xla_host_callback;
           }()),
       queue_(std::move(queue)) {}

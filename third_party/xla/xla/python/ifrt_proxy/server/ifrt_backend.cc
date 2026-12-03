@@ -29,7 +29,6 @@
 #include "absl/cleanup/cleanup.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
-#include "absl/functional/bind_front.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/memory/memory.h"
@@ -351,7 +350,7 @@ class IfrtBackend::InOrderRequestsProcessor {
       : parent_(parent),
         thread_(tsl::Env::Default()->StartThread(
             tsl::ThreadOptions(), "ifrt_backend_reqs_processor",
-            absl::bind_front(&InOrderRequestsProcessor::Loop, this))) {}
+            std::bind_front(&InOrderRequestsProcessor::Loop, this))) {}
 
   void Shutdown(std::string reason) {
     {

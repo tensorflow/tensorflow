@@ -16,13 +16,13 @@ limitations under the License.
 #include "xla/python/pjrt_ifrt/pjrt_compiler.h"
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <utility>
 #include <vector>
 
 #include "absl/base/nullability.h"
-#include "absl/functional/bind_front.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
@@ -207,7 +207,7 @@ tsl::Future<LoadedExecutableRef> PjRtCompiler::DeserializeLoadedExecutable(
       auto common_metadata_and_serialized_pjrt_executable,
       PjRtExecutable::CommonMetadata::Deserialize(
           serialized,
-          absl::bind_front(&PjRtCompiler::IsExecutableVersionCompatible, this),
+          std::bind_front(&PjRtCompiler::IsExecutableVersionCompatible, this),
           *xla_deserialize_options));
 
   ABSL_ASSIGN_OR_RETURN(auto pjrt_loaded_executable,
