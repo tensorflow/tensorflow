@@ -29,7 +29,6 @@ limitations under the License.
 #include "slinky/base/thread_pool.h"  // from @slinky
 #include "slinky/base/thread_pool_impl.h"  // from @slinky
 #include "tensorflow/lite/builtin_ops.h"
-#include "tensorflow/lite/core/c/builtin_op_data.h"
 #include "tensorflow/lite/core/c/common.h"
 #include "tensorflow/lite/core/subgraph.h"
 #include "tensorflow/lite/delegates/ynnpack/attention.h"
@@ -45,67 +44,6 @@ limitations under the License.
 
 namespace tflite {
 namespace ynnpack {
-namespace {
-
-void MarkDeadSubgraphTreeSkippable(
-    const std::vector<std::unique_ptr<tflite::Subgraph>>& subgraphs,
-    int root_idx, std::vector<bool>& skippable_subgraphs) {
-  std::vector<bool> visited(skippable_subgraphs.size(), false);
-  std::vector<int> worklist = {root_idx};
-  while (!worklist.empty()) {
-    const int idx = worklist.back();
-    worklist.pop_back();
-    if (idx <= 0 || static_cast<size_t>(idx) >= skippable_subgraphs.size() ||
-        visited[idx]) {
-      continue;
-    }
-    visited[idx] = true;
-    skippable_subgraphs[idx] = true;
-    const tflite::Subgraph* dead_subgraph = subgraphs[idx].get();
-    if (dead_subgraph == nullptr) {
-      continue;
-    }
-    const auto& plan = dead_subgraph->pre_delegation_execution_plan().empty()
-                           ? dead_subgraph->execution_plan()
-                           : dead_subgraph->pre_delegation_execution_plan();
-    for (int node_index : plan) {
-      const auto* node_and_reg =
-          dead_subgraph->node_and_registration(node_index);
-      if (node_and_reg == nullptr ||
-          node_and_reg->first.builtin_data == nullptr) {
-        continue;
-      }
-      const TfLiteNode& node = node_and_reg->first;
-      switch (node_and_reg->second.builtin_code) {
-        case kTfLiteBuiltinStablehloComposite: {
-          const auto* params =
-              static_cast<const TfLiteStablehloCompositeParams*>(
-                  node.builtin_data);
-          worklist.push_back(params->subgraph_index);
-          break;
-        }
-        case kTfLiteBuiltinWhile: {
-          const auto* params =
-              static_cast<const TfLiteWhileParams*>(node.builtin_data);
-          worklist.push_back(params->cond_subgraph_index);
-          worklist.push_back(params->body_subgraph_index);
-          break;
-        }
-        case kTfLiteBuiltinIf: {
-          const auto* params =
-              static_cast<const TfLiteIfParams*>(node.builtin_data);
-          worklist.push_back(params->then_subgraph_index);
-          worklist.push_back(params->else_subgraph_index);
-          break;
-        }
-        default:
-          break;
-      }
-    }
-  }
-}
-
-}  // namespace
 
 class YNNPackDelegateKernel {
  public:
@@ -670,52 +608,11 @@ class YNNPackDelegate {
     if (subgraph == nullptr) {
       return kTfLiteOk;
     }
-    const auto* subgraphs = subgraph->GetSubgraphs();
-    const size_t num_subgraphs = subgraphs != nullptr ? subgraphs->size() : 0;
-    // Subgraph::InlineCompositeNodes calls UndoAllDelegates(), which resets
-    // is_delegation_skippable_ across all subgraphs in the interpreter.
-    // Preserve previously marked subgraphs and also mark composite
-    // decomposition subgraphs that are delegated or inlined here.
-    std::vector<bool> skippable_subgraphs(num_subgraphs, false);
-    for (size_t i = 1; i < num_subgraphs; ++i) {
-      if ((*subgraphs)[i] != nullptr &&
-          (*subgraphs)[i]->IsDelegationSkippable()) {
-        skippable_subgraphs[i] = true;
-      }
-    }
-    auto filter = [context, this, subgraphs, &skippable_subgraphs](
-                      const TfLiteNode* node,
-                      const TfLiteRegistration* reg) -> bool {
-      int decomp_idx = -1;
-      if (reg->builtin_code == kTfLiteBuiltinStablehloComposite &&
-          node->builtin_data != nullptr) {
-        decomp_idx = static_cast<const TfLiteStablehloCompositeParams*>(
-                         node->builtin_data)
-                         ->subgraph_index;
-      }
-      if (IsNodeSupportedByDelegate(reg, node, context)) {
-        // Don't inline this supported composite; its decomposition subgraph
-        // (and any nested callee subgraphs inside it) is dead.
-        if (subgraphs != nullptr && decomp_idx > 0) {
-          MarkDeadSubgraphTreeSkippable(*subgraphs, decomp_idx,
-                                        skippable_subgraphs);
-        }
-        return false;
-      }
-      if (decomp_idx > 0 &&
-          static_cast<size_t>(decomp_idx) < skippable_subgraphs.size()) {
-        skippable_subgraphs[decomp_idx] = true;
-      }
-      return true;
+    auto filter = [context, this](const TfLiteNode* node,
+                                  const TfLiteRegistration* reg) -> bool {
+      return !IsNodeSupportedByDelegate(reg, node, context);
     };
-    TF_LITE_ENSURE_STATUS(subgraph->InlineCompositeNodes(filter));
-    for (size_t i = 1; i < skippable_subgraphs.size(); ++i) {
-      if (skippable_subgraphs[i] && (*subgraphs)[i] != nullptr &&
-          !(*subgraphs)[i]->IsDelegationSkippable()) {
-        TF_LITE_ENSURE_STATUS(subgraph->MarkSubgraphAsDelegationSkippable(i));
-      }
-    }
-    return kTfLiteOk;
+    return subgraph->InlineCompositeNodes(filter);
   }
 
   const char* Name() const {

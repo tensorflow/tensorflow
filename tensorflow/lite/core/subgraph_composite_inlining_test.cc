@@ -13,6 +13,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 #include <cstddef>
+#include <cstdint>
 #include <cstdlib>
 #include <initializer_list>
 #include <memory>
@@ -31,6 +32,7 @@ limitations under the License.
 #include "tensorflow/lite/c/common.h"
 #include "tensorflow/lite/core/c/builtin_op_data.h"
 #include "tensorflow/lite/core/model_building.h"
+#include "tensorflow/lite/core/subgraph.h"
 #include "tensorflow/lite/interpreter.h"
 #include "tensorflow/lite/interpreter_options.h"
 #include "tensorflow/lite/kernels/internal/tensor_ctypes.h"
@@ -793,6 +795,307 @@ TEST_F(CompositeInliningTest, InliningNoDataNodeWorks) {
   ASSERT_EQ(interpreter_.AllocateTensors(), kTfLiteOk);
 
   EXPECT_THAT(GetOpRegistration(0), IsOp(BuiltinOperator_TRANSPOSE));
+}
+
+template <typename Params>
+Params* AllocParams(const Params& value) {
+  auto* ptr = static_cast<Params*>(std::calloc(1, sizeof(Params)));
+  *ptr = value;
+  return ptr;
+}
+
+TfLiteRegistration MakeNoOpRegistration(int32_t builtin_code) {
+  TfLiteRegistration reg = {};
+  reg.prepare = [](TfLiteContext*, TfLiteNode*) { return kTfLiteOk; };
+  reg.invoke = [](TfLiteContext*, TfLiteNode*) { return kTfLiteOk; };
+  reg.builtin_code = builtin_code;
+  return reg;
+}
+
+void AddNoOpOp(Subgraph* sg, int32_t builtin_code, void* builtin_data) {
+  TfLiteRegistration reg = MakeNoOpRegistration(builtin_code);
+  ASSERT_EQ(
+      sg->AddNodeWithParameters({0}, {1}, {}, nullptr, 0, builtin_data, &reg),
+      kTfLiteOk);
+}
+
+void AddCompositeOp(Subgraph* sg, const char* name, int subgraph_index) {
+  TfLiteStablehloCompositeParams params = {};
+  params.name = name;
+  params.subgraph_index = subgraph_index;
+  AddNoOpOp(sg, kTfLiteBuiltinStablehloComposite, AllocParams(params));
+}
+
+bool HasDelegateNode(const Subgraph& sg) {
+  for (int node_idx : sg.execution_plan()) {
+    const auto* pair = sg.node_and_registration(node_idx);
+    if (pair != nullptr &&
+        pair->second.builtin_code == BuiltinOperator_DELEGATE) {
+      return true;
+    }
+  }
+  return false;
+}
+
+TEST_F(CompositeInliningTest,
+       DelegatedCompositeMarksDeadSubgraphTreeSkippable) {
+  model_builder::ModelBuilder model_builder;
+  auto primary_graph = NewGraph(model_builder);
+  auto decomp_outer = NewGraph(model_builder);
+  auto decomp_inner = NewGraph(model_builder);
+
+  {
+    auto [in1, in2] = NewInputs<2>(decomp_inner, kTfLiteInt32);
+    MarkOutput(Mul(in1, in2));
+  }
+  {
+    auto [in1, in2] = NewInputs<2>(decomp_outer, kTfLiteInt32);
+    auto out = StableHLOComposite("inner", decomp_inner, {in1, in2});
+    MarkOutput(out[0]);
+  }
+  {
+    auto [in1, in2] = NewInputs<2>(primary_graph, kTfLiteInt32);
+    auto out = StableHLOComposite("outer", decomp_outer, {in1, in2});
+    MarkOutput(out[0]);
+  }
+
+  BuildInterpreter(model_builder);
+
+  auto delegate = CompositeDelegate::Build();
+  GetDelegate(*delegate).AddSupportedComposite({"outer"});
+  GetDelegate(*delegate).AddSupportedBuiltinOp({BuiltinOperator_MUL});
+  ASSERT_EQ(interpreter_.ModifyGraphWithDelegate(std::move(delegate)),
+            kTfLiteOk);
+
+  EXPECT_FALSE(interpreter_.subgraph(0)->IsDelegationSkippable());
+  EXPECT_TRUE(interpreter_.subgraph(1)->IsDelegationSkippable());
+  EXPECT_TRUE(interpreter_.subgraph(2)->IsDelegationSkippable());
+  EXPECT_TRUE(HasDelegateNode(*interpreter_.subgraph(0)));
+  EXPECT_FALSE(HasDelegateNode(*interpreter_.subgraph(2)));
+}
+
+TEST_F(CompositeInliningTest, SharedCompositeStaysDelegableUntilInlined) {
+  model_builder::ModelBuilder model_builder;
+  auto primary_graph = NewGraph(model_builder);
+  auto decomp_outer = NewGraph(model_builder);
+  auto decomp_inner = NewGraph(model_builder);
+
+  {
+    auto [in1, in2] = NewInputs<2>(decomp_inner, kTfLiteInt32);
+    MarkOutput(Mul(in1, in2));
+  }
+  {
+    auto [in1, in2] = NewInputs<2>(decomp_outer, kTfLiteInt32);
+    auto out = StableHLOComposite("inner", decomp_inner, {in1, in2});
+    MarkOutput(out[0]);
+  }
+  {
+    auto [in1, in2] = NewInputs<2>(primary_graph, kTfLiteInt32);
+    auto a = StableHLOComposite("supported", decomp_outer, {in1, in2});
+    auto b = StableHLOComposite("unsupported", decomp_outer, {in1, in2});
+    MarkOutput(Add(a[0], b[0]));
+  }
+
+  BuildInterpreter(model_builder);
+
+  auto delegate = CompositeDelegate::Build();
+  // Avoid pre-delegation Prepare() auto-inlining decomp_inner into
+  // decomp_outer.
+  delegate->flags |= kTfLiteDelegateFlagsAllowDynamicTensors;
+  GetDelegate(*delegate).AddSupportedComposite({"supported"});
+  GetDelegate(*delegate).AddSupportedBuiltinOp({BuiltinOperator_MUL});
+  ASSERT_EQ(interpreter_.ModifyGraphWithDelegate(std::move(delegate)),
+            kTfLiteOk);
+
+  // `unsupported` still calls decomp_outer -> decomp_inner.
+  EXPECT_FALSE(interpreter_.subgraph(1)->IsDelegationSkippable());
+  EXPECT_FALSE(interpreter_.subgraph(2)->IsDelegationSkippable());
+  EXPECT_TRUE(HasDelegateNode(*interpreter_.subgraph(2)));
+
+  // AllocateTensors inlines `unsupported` (and recursively `inner`), making
+  // both decomposition subgraphs dead and delegation-skippable.
+  ASSERT_EQ(interpreter_.AllocateTensors(), kTfLiteOk);
+  EXPECT_TRUE(interpreter_.subgraph(1)->IsDelegationSkippable());
+  EXPECT_TRUE(interpreter_.subgraph(2)->IsDelegationSkippable());
+}
+
+TEST_F(CompositeInliningTest,
+       InliningPreservesUnrelatedSkippableAndRevalidatesLiveCallers) {
+  model_builder::ModelBuilder model_builder;
+  auto sg0 = NewGraph(model_builder);
+  auto sg1_dead_by_sg0 = NewGraph(model_builder);
+  auto sg2_inlined_by_sg0 = NewGraph(model_builder);
+  auto sg3_other_entry = NewGraph(model_builder);
+  auto sg4_dead_by_sg3 = NewGraph(model_builder);
+  auto sg5_nested_in_sg2 = NewGraph(model_builder);
+
+  for (auto g : {sg1_dead_by_sg0, sg4_dead_by_sg3, sg5_nested_in_sg2}) {
+    auto [in1, in2] = NewInputs<2>(g, kTfLiteInt32);
+    MarkOutput(Mul(in1, in2));
+  }
+  {
+    auto [in1, in2] = NewInputs<2>(sg2_inlined_by_sg0, kTfLiteInt32);
+    auto out = StableHLOComposite("nested_kept", sg5_nested_in_sg2, {in1, in2});
+    MarkOutput(out[0]);
+  }
+  {
+    auto [in1, in2] = NewInputs<2>(sg0, kTfLiteInt32);
+    auto a = StableHLOComposite("supported", sg1_dead_by_sg0, {in1, in2});
+    auto b = StableHLOComposite("to_inline", sg2_inlined_by_sg0, {in1, in2});
+    MarkOutput(Add(a[0], b[0]));
+  }
+  {
+    auto [in1, in2] = NewInputs<2>(sg3_other_entry, kTfLiteInt32);
+    auto a = StableHLOComposite("supported", sg4_dead_by_sg3, {in1, in2});
+    MarkOutput(a[0]);
+  }
+
+  BuildInterpreter(model_builder);
+
+  auto delegate = CompositeDelegate::Build();
+  // Avoid pre-delegation Prepare() auto-inlining sg5 into sg2.
+  delegate->flags |= kTfLiteDelegateFlagsAllowDynamicTensors;
+  GetDelegate(*delegate).AddSupportedComposite({"supported"});
+  ASSERT_EQ(interpreter_.ModifyGraphWithDelegate(std::move(delegate)),
+            kTfLiteOk);
+
+  ASSERT_TRUE(interpreter_.subgraph(1)->IsDelegationSkippable());
+  ASSERT_FALSE(interpreter_.subgraph(2)->IsDelegationSkippable());
+  ASSERT_FALSE(interpreter_.subgraph(3)->IsDelegationSkippable());
+  ASSERT_TRUE(interpreter_.subgraph(4)->IsDelegationSkippable());
+  ASSERT_FALSE(interpreter_.subgraph(5)->IsDelegationSkippable());
+
+  // Selective filter inlines only `to_inline`, leaving `nested_kept` live in
+  // sg0; UndoAllDelegates() in sg0 resets is_delegation_skippable_ globally,
+  // and InlineCompositeNodes must restore sg4 (owned by sg3), mark sg2
+  // skippable, keep sg1 skippable, and keep sg5 non-skippable.
+  auto filter = [](const TfLiteNode* node,
+                   const TfLiteRegistration* reg) -> bool {
+    const auto* params =
+        static_cast<const TfLiteStablehloCompositeParams*>(node->builtin_data);
+    return std::string(params->name) == "to_inline";
+  };
+  ASSERT_EQ(interpreter_.subgraph(0)->InlineCompositeNodes(filter), kTfLiteOk);
+  EXPECT_TRUE(interpreter_.subgraph(1)->IsDelegationSkippable());
+  EXPECT_TRUE(interpreter_.subgraph(2)->IsDelegationSkippable());
+  EXPECT_FALSE(interpreter_.subgraph(3)->IsDelegationSkippable());
+  EXPECT_TRUE(interpreter_.subgraph(4)->IsDelegationSkippable());
+  EXPECT_FALSE(interpreter_.subgraph(5)->IsDelegationSkippable());
+
+  // Now inline the remaining `nested_kept`; sg5 becomes skippable too.
+  ASSERT_EQ(interpreter_.subgraph(0)->InlineCompositeNodes(), kTfLiteOk);
+  EXPECT_TRUE(interpreter_.subgraph(5)->IsDelegationSkippable());
+}
+
+TEST_F(CompositeInliningTest,
+       KeepsLeafSubgraphsReferencedByControlFlowOpsDelegable) {
+  model_builder::ModelBuilder model_builder;
+  // sg0: entry, sg1: dead decomposition referencing sg2..sg9, sg2..sg9: leaves.
+  std::vector<model_builder::Graph> graphs;
+  for (int i = 0; i < 10; ++i) {
+    auto g = NewGraph(model_builder);
+    auto in = NewInput(g, kTfLiteInt32);
+    if (i >= 2) {
+      MarkOutput(Abs(in));
+    } else {
+      auto out = Abs(in);
+      MarkOutput(out);
+    }
+    graphs.push_back(g);
+  }
+  BuildInterpreter(model_builder);
+
+  Subgraph* sg0 = interpreter_.subgraph(0);
+  AddCompositeOp(sg0, "supported", /*subgraph_index=*/1);
+  // Active control-flow ops keeping sg2..sg8 live (sg4 referenced twice to
+  // exercise duplicate live-set visit, plus sg0->sg0/negative edge values).
+  AddNoOpOp(sg0, kTfLiteBuiltinWhile,
+            AllocParams(TfLiteWhileParams{/*cond_subgraph_index=*/2,
+                                          /*body_subgraph_index=*/3}));
+  AddNoOpOp(sg0, kTfLiteBuiltinIf,
+            AllocParams(TfLiteIfParams{/*then_subgraph_index=*/4,
+                                       /*else_subgraph_index=*/4}));
+  AddNoOpOp(sg0, kTfLiteBuiltinCallOnce,
+            AllocParams(TfLiteCallOnceParams{/*init_subgraph_index=*/5}));
+  TfLiteStablehloCaseParams case_params = {};
+  case_params.branch_subgraph_indices[0] = 6;
+  case_params.num_branches = 1;
+  AddNoOpOp(sg0, kTfLiteBuiltinStablehloCase, AllocParams(case_params));
+  TfLiteStablehloReduceWindowParams rw_params = {};
+  rw_params.body_subgraph_index = 7;
+  AddNoOpOp(sg0, kTfLiteBuiltinStablehloReduceWindow, AllocParams(rw_params));
+  TfLiteStablehloScatterParams scatter_params = {};
+  scatter_params.update_computation_subgraph_index = 8;
+  AddNoOpOp(sg0, kTfLiteBuiltinStablehloScatter, AllocParams(scatter_params));
+  // Non-control-flow op with non-null builtin_data exercises default branch.
+  AddNoOpOp(sg0, kTfLiteBuiltinAdd, AllocParams(TfLiteAddParams{}));
+  // Control-flow op with null builtin_data exercises early null return.
+  AddNoOpOp(sg0, kTfLiteBuiltinIf, /*builtin_data=*/nullptr);
+
+  // sg1 references leaves sg2..sg9, with a duplicate reference to sg9 and a
+  // self-reference to sg1 to exercise visited/cycle checks.
+  Subgraph* sg1 = interpreter_.subgraph(1);
+  for (int leaf = 2; leaf <= 9; ++leaf) {
+    AddCompositeOp(sg1, "sub", leaf);
+  }
+  AddCompositeOp(sg1, "sub", 9);
+  AddCompositeOp(sg1, "sub", 1);
+
+  auto delegate = CompositeDelegate::Build();
+  GetDelegate(*delegate).AddSupportedComposite({"supported"});
+  GetDelegate(*delegate).AddSupportedBuiltinOp({BuiltinOperator_ABS});
+  ASSERT_EQ(interpreter_.ModifyGraphWithDelegate(std::move(delegate)),
+            kTfLiteOk);
+
+  EXPECT_TRUE(interpreter_.subgraph(1)->IsDelegationSkippable());
+  for (int leaf = 2; leaf <= 8; ++leaf) {
+    EXPECT_FALSE(interpreter_.subgraph(leaf)->IsDelegationSkippable())
+        << "leaf subgraph " << leaf << " should stay delegable";
+    EXPECT_TRUE(HasDelegateNode(*interpreter_.subgraph(leaf)))
+        << "leaf subgraph " << leaf << " should be delegated";
+  }
+  EXPECT_TRUE(interpreter_.subgraph(9)->IsDelegationSkippable());
+  EXPECT_FALSE(HasDelegateNode(*interpreter_.subgraph(9)));
+}
+
+TEST_F(CompositeInliningTest, HandlesSingleSubgraphAndPreDelegatedCallee) {
+  // Single-subgraph model with a delegated composite pointing out-of-range
+  // exercises the subgraphs->size() <= 1 early return.
+  {
+    model_builder::ModelBuilder mb;
+    auto g0 = NewGraph(mb);
+    auto in = NewInput(g0, kTfLiteInt32);
+    MarkOutput(Abs(in));
+    Interpreter interp;
+    mb.Build(interp);
+    AddCompositeOp(interp.subgraph(0), "supported", /*subgraph_index=*/1);
+    auto delegate = CompositeDelegate::Build();
+    GetDelegate(*delegate).AddSupportedComposite({"supported"});
+    ASSERT_EQ(interp.ModifyGraphWithDelegate(std::move(delegate)), kTfLiteOk);
+    EXPECT_FALSE(interp.subgraph(0)->IsDelegationSkippable());
+  }
+
+  // Reverse-ordered callee: sg1 is delegated before sg3, so delegating sg3's
+  // composite backed by sg1 traverses sg1's pre_delegation_execution_plan()
+  // and marks both sg1 and sg2 skippable.
+  {
+    model_builder::ModelBuilder mb;
+    for (int i = 0; i < 4; ++i) {
+      auto g = NewGraph(mb);
+      auto in = NewInput(g, kTfLiteInt32);
+      MarkOutput(Abs(in));
+    }
+    Interpreter interp;
+    mb.Build(interp);
+    AddCompositeOp(interp.subgraph(1), "supported", /*subgraph_index=*/2);
+    AddCompositeOp(interp.subgraph(3), "supported", /*subgraph_index=*/1);
+    auto delegate = CompositeDelegate::Build();
+    GetDelegate(*delegate).AddSupportedComposite({"supported"});
+    ASSERT_EQ(interp.ModifyGraphWithDelegate(std::move(delegate)), kTfLiteOk);
+    EXPECT_TRUE(interp.subgraph(1)->IsDelegationSkippable());
+    EXPECT_TRUE(interp.subgraph(2)->IsDelegationSkippable());
+    EXPECT_FALSE(interp.subgraph(3)->IsDelegationSkippable());
+  }
 }
 
 }  // namespace

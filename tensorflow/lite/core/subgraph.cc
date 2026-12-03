@@ -559,6 +559,146 @@ const char* GetDelegateKernalName(const TfLiteRegistration& registration) {
   return "unknown";
 }
 
+void CollectNodeCalleeSubgraphs(const TfLiteNode& node,
+                                const TfLiteRegistration& reg,
+                                std::vector<int>& callees) {
+  if (node.builtin_data == nullptr) {
+    return;
+  }
+  switch (reg.builtin_code) {
+    case kTfLiteBuiltinStablehloComposite: {
+      const auto* params =
+          static_cast<const TfLiteStablehloCompositeParams*>(node.builtin_data);
+      callees.push_back(params->subgraph_index);
+      break;
+    }
+    case kTfLiteBuiltinWhile: {
+      const auto* params =
+          static_cast<const TfLiteWhileParams*>(node.builtin_data);
+      callees.push_back(params->cond_subgraph_index);
+      callees.push_back(params->body_subgraph_index);
+      break;
+    }
+    case kTfLiteBuiltinIf: {
+      const auto* params =
+          static_cast<const TfLiteIfParams*>(node.builtin_data);
+      callees.push_back(params->then_subgraph_index);
+      callees.push_back(params->else_subgraph_index);
+      break;
+    }
+    case kTfLiteBuiltinCallOnce: {
+      const auto* params =
+          static_cast<const TfLiteCallOnceParams*>(node.builtin_data);
+      callees.push_back(params->init_subgraph_index);
+      break;
+    }
+    case kTfLiteBuiltinStablehloCase: {
+      const auto* params =
+          static_cast<const TfLiteStablehloCaseParams*>(node.builtin_data);
+      const uint32_t num_branches =
+          std::min<uint32_t>(params->num_branches,
+                             TFLITE_STABLEHLO_CASE_PARAMS_MAX_BRANCHES_COUNT);
+      for (uint32_t i = 0; i < num_branches; ++i) {
+        callees.push_back(params->branch_subgraph_indices[i]);
+      }
+      break;
+    }
+    case kTfLiteBuiltinStablehloReduceWindow: {
+      const auto* params =
+          static_cast<const TfLiteStablehloReduceWindowParams*>(
+              node.builtin_data);
+      callees.push_back(params->body_subgraph_index);
+      break;
+    }
+    case kTfLiteBuiltinStablehloScatter: {
+      const auto* params =
+          static_cast<const TfLiteStablehloScatterParams*>(node.builtin_data);
+      callees.push_back(params->update_computation_subgraph_index);
+      break;
+    }
+    default:
+      break;
+  }
+}
+
+void MarkDeadSubgraphsSkippable(Subgraph* this_subgraph,
+                                const std::vector<int>& dead_roots) {
+  if (dead_roots.empty()) {
+    return;
+  }
+  const auto* subgraphs = this_subgraph->GetSubgraphs();
+  if (subgraphs == nullptr || subgraphs->size() <= 1) {
+    return;
+  }
+  const size_t num_subgraphs = subgraphs->size();
+  const int this_idx = this_subgraph->GetSubgraphIndex();
+
+  auto collect_subgraph_callees = [&](int sg_idx, bool prefer_pre_delegation,
+                                      std::vector<int>& worklist) {
+    const Subgraph* sg = (*subgraphs)[sg_idx].get();
+    if (sg == nullptr) {
+      return;
+    }
+    const auto& plan =
+        (prefer_pre_delegation && !sg->pre_delegation_execution_plan().empty())
+            ? sg->pre_delegation_execution_plan()
+            : sg->execution_plan();
+    for (int node_index : plan) {
+      const auto* node_and_reg = sg->node_and_registration(node_index);
+      if (node_and_reg == nullptr) {
+        continue;
+      }
+      CollectNodeCalleeSubgraphs(node_and_reg->first, node_and_reg->second,
+                                 worklist);
+    }
+  };
+
+  std::vector<bool> candidates(num_subgraphs, false);
+  std::vector<int> worklist = dead_roots;
+  while (!worklist.empty()) {
+    const int idx = worklist.back();
+    worklist.pop_back();
+    if (idx <= 0 || idx == this_idx ||
+        static_cast<size_t>(idx) >= num_subgraphs || candidates[idx]) {
+      continue;
+    }
+    candidates[idx] = true;
+    collect_subgraph_callees(idx, /*prefer_pre_delegation=*/true, worklist);
+  }
+
+  // Keep any candidate subgraph still referenced by a non-candidate active
+  // subgraph (for example, a shared decomposition subgraph whose other caller
+  // was not replaced or inlined, or a nested callee shared with control flow).
+  std::vector<bool> live(num_subgraphs, false);
+  for (size_t i = 0; i < num_subgraphs; ++i) {
+    if (candidates[i] || (*subgraphs)[i] == nullptr ||
+        (*subgraphs)[i]->IsDelegationSkippable()) {
+      continue;
+    }
+    collect_subgraph_callees(static_cast<int>(i),
+                             /*prefer_pre_delegation=*/false, worklist);
+  }
+  while (!worklist.empty()) {
+    const int idx = worklist.back();
+    worklist.pop_back();
+    if (idx <= 0 || static_cast<size_t>(idx) >= num_subgraphs || live[idx]) {
+      continue;
+    }
+    live[idx] = true;
+    if (candidates[idx]) {
+      collect_subgraph_callees(idx, /*prefer_pre_delegation=*/false, worklist);
+    }
+  }
+
+  for (size_t i = 1; i < num_subgraphs; ++i) {
+    if (candidates[i] && !live[i] && (*subgraphs)[i] != nullptr &&
+        !(*subgraphs)[i]->IsDelegationSkippable()) {
+      (void)this_subgraph->MarkSubgraphAsDelegationSkippable(
+          static_cast<int>(i));
+    }
+  }
+}
+
 }  // namespace
 
 TfLiteStatus Subgraph::PartitionGraph(const TfLiteIntArray* nodes_to_replace,
@@ -640,6 +780,7 @@ TfLiteStatus Subgraph::ReplaceNodeSubsetsWithDelegateKernels(
 
   execution_plan_.clear();
 
+  std::vector<int> replaced_composite_roots;
   for (auto& node_subset : node_subsets) {
     // Subsets claimed by the delegate should have a "macro" op created, the
     // other node_subsets (kTfNonPartition) just have their nodes added back to
@@ -652,6 +793,19 @@ TfLiteStatus Subgraph::ReplaceNodeSubsetsWithDelegateKernels(
         }
         break;
       case NodeSubset::kTfPartition: {
+        for (int replaced_node_index : node_subset.nodes) {
+          const auto& [replaced_node, replaced_reg] =
+              nodes_and_registration_[replaced_node_index];
+          if (replaced_reg.builtin_code == kTfLiteBuiltinStablehloComposite &&
+              replaced_node.builtin_data != nullptr) {
+            const auto* params =
+                static_cast<const TfLiteStablehloCompositeParams*>(
+                    replaced_node.builtin_data);
+            if (params->subgraph_index > 0) {
+              replaced_composite_roots.push_back(params->subgraph_index);
+            }
+          }
+        }
         int node_index;
 
         void* delegate_params = nullptr;
@@ -685,6 +839,7 @@ TfLiteStatus Subgraph::ReplaceNodeSubsetsWithDelegateKernels(
         break;
     }
   }
+  MarkDeadSubgraphsSkippable(this, replaced_composite_roots);
   return kTfLiteOk;
 }
 
@@ -2525,6 +2680,18 @@ TfLiteStatus Subgraph::InlineCompositeNodes(CompositeFilter filter) {
   };
 
   while (UpdateRemainingStableHLOCompositeNodeSet()) {
+    // UndoAllDelegates() resets is_delegation_skippable_ across all subgraphs;
+    // collect previously skippable subgraphs alongside newly inlined ones so
+    // still-dead subgraphs stay skippable after RedoAllDelegates().
+    std::vector<int> dead_roots;
+    if (subgraphs_ != nullptr) {
+      for (size_t i = 1; i < subgraphs_->size(); ++i) {
+        if ((*subgraphs_)[i] != nullptr &&
+            (*subgraphs_)[i]->IsDelegationSkippable()) {
+          dead_roots.push_back(static_cast<int>(i));
+        }
+      }
+    }
     TF_LITE_ENSURE_STATUS(UndoAllDelegates());
 
     for (int execution_index = 0; execution_index < execution_plan_.size();
@@ -2543,12 +2710,17 @@ TfLiteStatus Subgraph::InlineCompositeNodes(CompositeFilter filter) {
       TFLITE_LOG(TFLITE_LOG_VERBOSE, "  subgraph index: %d",
                  params.subgraph_index);
 
+      const int inlined_subgraph_index = params.subgraph_index;
       TF_LITE_ENSURE_STATUS(ReplaceNodeWithSubgraph(
-          execution_index, node, params.subgraph_index,
+          execution_index, node, inlined_subgraph_index,
           /*last_inserted_execution_index=*/execution_index));
+      if (inlined_subgraph_index > 0) {
+        dead_roots.push_back(inlined_subgraph_index);
+      }
     }
 
     TF_LITE_ENSURE_STATUS(RedoAllDelegates());
+    MarkDeadSubgraphsSkippable(this, dead_roots);
   }
 
   return kTfLiteOk;
