@@ -47,6 +47,7 @@ limitations under the License.
 #include "xla/primitive_util.h"
 #include "xla/service/algorithm_util.h"
 #include "xla/shape_util.h"
+#include "xla/status_macros.h"
 #include "xla/tsl/platform/statusor.h"
 #include "xla/xla_data.pb.h"
 
@@ -327,8 +328,15 @@ absl::StatusOr<Value> EmitSingleTileDot(mlir::ImplicitLocOpBuilder& b,
 
   ABSL_ASSIGN_OR_RETURN(std::optional<Type> force_operands_type,
                    GetForceOperandsType(b, instr, dot_operands));
-  ABSL_ASSIGN_OR_RETURN(Type force_accumulator_type,
+  ABSL_ASSIGN_OR_RETURN(Type expected_accumulator_type,
                    GetDotAccumulatorType(b, instr, is_cpu));
+
+  if (ElementType(dot_operands.accumulator) != expected_accumulator_type) {
+    return absl::InternalError(
+        absl::StrCat("Expected dot accumulator element type to be ",
+                     expected_accumulator_type, ", but got ",
+                     ElementType(dot_operands.accumulator)));
+  }
 
   if (force_operands_type.has_value()) {
     if (ElementType(dot_operands.lhs) != *force_operands_type) {
@@ -340,11 +348,6 @@ absl::StatusOr<Value> EmitSingleTileDot(mlir::ImplicitLocOpBuilder& b,
     }
   }
 
-  if (ElementType(dot_operands.accumulator) != force_accumulator_type) {
-    dot_operands.accumulator =
-        Cast(b, dot_operands.accumulator, force_accumulator_type);
-  }
-
   mlir::stablehlo::DotDimensionNumbersAttr dot_dimension_numbers =
       xla::stablehlo::ConvertDotDimensionNumbers(dim_nums, &b);
 
@@ -352,13 +355,7 @@ absl::StatusOr<Value> EmitSingleTileDot(mlir::ImplicitLocOpBuilder& b,
                                      b, dot_operands.lhs, dot_operands.rhs,
                                      dot_operands.accumulator, precision_spec,
                                      dot_dimension_numbers));
-
-  // TODO(b/393299275): once we've moved on from the legacy emitter, we should
-  // make sure that this accumulator type is equal to the one derived here.
-  Type outer_accumulator_type = ElementType(dot_operands.accumulator);
-  if (ElementType(result) != outer_accumulator_type) {
-    result = Cast(b, result, outer_accumulator_type);
-  }
+  TF_RET_CHECK(ElementType(result) == expected_accumulator_type);
 
   return result;
 }

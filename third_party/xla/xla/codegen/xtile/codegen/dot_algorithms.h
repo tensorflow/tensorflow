@@ -65,7 +65,9 @@ absl::StatusOr<::mlir::Type> GetDotAccumulatorType(
 // Core single-tile dot emitter. Takes the instruction (for precision config and
 // operand type handling) and explicit dimension numbers (to support callers
 // like EmitRaggedDot that use custom-constructed inner dimension numbers).
-// Applies algorithm-specific operand/accumulator type casting automatically.
+// Applies algorithm-specific operand type casting automatically. The caller
+// must provide an accumulator whose element type matches
+// `GetDotAccumulatorType`.
 absl::StatusOr<::mlir::Value> EmitSingleTileDot(
     mlir::ImplicitLocOpBuilder& b, const HloInstruction& instr,
     const DotDimensionNumbers& dim_nums, DotOperands dot_operands,

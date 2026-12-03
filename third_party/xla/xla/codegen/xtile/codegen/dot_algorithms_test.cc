@@ -17,9 +17,15 @@ limitations under the License.
 
 #include <memory>
 #include <optional>
+#include <string>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include "absl/status/status.h"
+#include "absl/status/status_matchers.h"
+#include "absl/strings/str_cat.h"
+#include "absl/strings/string_view.h"
+#include "absl/strings/substitute.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinAttributes.h"
@@ -40,9 +46,13 @@ limitations under the License.
 #include "xla/service/llvm_ir/llvm_util.h"
 #include "xla/tsl/platform/statusor.h"
 #include "xla/xla.pb.h"
+#include "xla/xla_data.pb.h"
 
 namespace xla::xtile {
 namespace {
+
+using ::absl_testing::StatusIs;
+using ::testing::HasSubstr;
 
 class DotAlgorithmsTest : public HloHardwareIndependentTestBase {
  public:
@@ -254,6 +264,229 @@ TEST_F(DotAlgorithmsTest, UnsignedIntegerAccumulatorTypeDependsOnIsCpu) {
                        GetDotAccumulatorType(b_, *dot_instr, /*is_cpu=*/true));
   EXPECT_TRUE(cpu_acc_type.isSignlessInteger(32));
 }
+
+TEST_F(DotAlgorithmsTest, EmitSingleTileDotMismatchedAccumulatorReturnsError) {
+  constexpr absl::string_view kHloText = R"hlo(
+    HloModule test
+    ENTRY test {
+      p0 = bf16[32,32] parameter(0)
+      p1 = bf16[32,32] parameter(1)
+      ROOT dot = bf16[32,32] dot(p0, p1),
+        lhs_contracting_dims={1},
+        rhs_contracting_dims={0},
+        algorithm=dot_bf16_bf16_f32
+    }
+  )hlo";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHloText));
+  auto* dot_instr = xla::Cast<HloDotInstruction>(
+      module->entry_computation()->root_instruction());
+
+  DotOperands operands;
+  operands.lhs = CreateConst(b_, b_.getBF16Type(), 1.0f, {32, 32});
+  operands.rhs = CreateConst(b_, b_.getBF16Type(), 1.0f, {32, 32});
+  // Expected accumulator type is f32, not bf16.
+  operands.accumulator = CreateConst(b_, b_.getBF16Type(), 0.0f, {32, 32});
+
+  EXPECT_THAT(
+      EmitSingleTileDot(b_, *dot_instr, operands),
+      StatusIs(absl::StatusCode::kInternal,
+               HasSubstr("Expected dot accumulator element type to be f32, "
+                         "but got bf16")));
+}
+
+constexpr absl::string_view kS32DotHlo = R"hlo(
+  HloModule test
+  ENTRY test {
+    p0 = s32[32,32] parameter(0)
+    p1 = s32[32,32] parameter(1)
+    ROOT dot = s32[32,32] dot(p0, p1),
+      lhs_contracting_dims={1},
+      rhs_contracting_dims={0}
+  }
+)hlo";
+
+TEST_F(DotAlgorithmsTest, EmitSingleTileDotCpuIntegerUsesI32Accumulator) {
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kS32DotHlo));
+  auto* dot_instr = xla::Cast<HloDotInstruction>(
+      module->entry_computation()->root_instruction());
+
+  mlir::Value lhs = CreateConst(b_, b_.getI32Type(), 1, {32, 32});
+  mlir::Value rhs = CreateConst(b_, b_.getI32Type(), 1, {32, 32});
+  mlir::Value i32_acc = CreateConst(b_, b_.getI32Type(), 0, {32, 32});
+
+  ASSERT_OK_AND_ASSIGN(
+      mlir::Value result,
+      EmitSingleTileDot(b_, *dot_instr, DotOperands{lhs, rhs, i32_acc},
+                        /*is_cpu=*/true));
+  EXPECT_TRUE(mlir::isa<mlir::arith::AddIOp>(result.getDefiningOp()));
+  EXPECT_EQ(mlir::cast<mlir::ShapedType>(result.getType()).getElementType(),
+            b_.getI32Type());
+}
+
+TEST_F(DotAlgorithmsTest, EmitSingleTileDotCpuIntegerRejectsF32Accumulator) {
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kS32DotHlo));
+  auto* dot_instr = xla::Cast<HloDotInstruction>(
+      module->entry_computation()->root_instruction());
+
+  mlir::Value lhs = CreateConst(b_, b_.getI32Type(), 1, {32, 32});
+  mlir::Value rhs = CreateConst(b_, b_.getI32Type(), 1, {32, 32});
+  mlir::Value f32_acc = CreateConst(b_, b_.getF32Type(), 0.0f, {32, 32});
+
+  EXPECT_THAT(
+      EmitSingleTileDot(b_, *dot_instr, DotOperands{lhs, rhs, f32_acc},
+                        /*is_cpu=*/true),
+      StatusIs(absl::StatusCode::kInternal,
+               HasSubstr("Expected dot accumulator element type to be i32, "
+                         "but got f32")));
+}
+
+TEST_F(DotAlgorithmsTest, EmitSingleTileDotGpuIntegerUsesF32Accumulator) {
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kS32DotHlo));
+  auto* dot_instr = xla::Cast<HloDotInstruction>(
+      module->entry_computation()->root_instruction());
+
+  mlir::Value lhs = CreateConst(b_, b_.getI32Type(), 1, {32, 32});
+  mlir::Value rhs = CreateConst(b_, b_.getI32Type(), 1, {32, 32});
+  mlir::Value f32_acc = CreateConst(b_, b_.getF32Type(), 0.0f, {32, 32});
+
+  ASSERT_OK_AND_ASSIGN(
+      mlir::Value result,
+      EmitSingleTileDot(b_, *dot_instr, DotOperands{lhs, rhs, f32_acc},
+                        /*is_cpu=*/false));
+  EXPECT_TRUE(mlir::isa<mlir::arith::AddFOp>(result.getDefiningOp()));
+  EXPECT_EQ(mlir::cast<mlir::ShapedType>(result.getType()).getElementType(),
+            b_.getF32Type());
+}
+
+TEST_F(DotAlgorithmsTest, EmitSingleTileDotGpuIntegerRejectsI32Accumulator) {
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kS32DotHlo));
+  auto* dot_instr = xla::Cast<HloDotInstruction>(
+      module->entry_computation()->root_instruction());
+
+  mlir::Value lhs = CreateConst(b_, b_.getI32Type(), 1, {32, 32});
+  mlir::Value rhs = CreateConst(b_, b_.getI32Type(), 1, {32, 32});
+  mlir::Value i32_acc = CreateConst(b_, b_.getI32Type(), 0, {32, 32});
+
+  EXPECT_THAT(
+      EmitSingleTileDot(b_, *dot_instr, DotOperands{lhs, rhs, i32_acc},
+                        /*is_cpu=*/false),
+      StatusIs(absl::StatusCode::kInternal,
+               HasSubstr("Expected dot accumulator element type to be f32, "
+                         "but got i32")));
+}
+
+struct DotAccumulatorTestCase {
+  std::string name;
+  std::string lhs_type;
+  std::string rhs_type;
+  std::string out_type;
+  std::string algorithm_attr;
+  PrimitiveType expected_acc_type;
+};
+
+class DotAlgorithmsAccumulatorTest
+    : public DotAlgorithmsTest,
+      public testing::WithParamInterface<DotAccumulatorTestCase> {};
+
+TEST_P(DotAlgorithmsAccumulatorTest, ResultMatchesAccumulator) {
+  const DotAccumulatorTestCase& test_case = GetParam();
+  std::string hlo_text = absl::Substitute(
+      R"hlo(
+        HloModule test_$0
+        ENTRY test {
+          p0 = $1[32,32] parameter(0)
+          p1 = $2[32,32] parameter(1)
+          ROOT dot = $3[32,32] dot(p0, p1),
+            lhs_contracting_dims={1}, rhs_contracting_dims={0}$4
+        }
+      )hlo",
+      test_case.name, test_case.lhs_type, test_case.rhs_type,
+      test_case.out_type,
+      test_case.algorithm_attr.empty()
+          ? ""
+          : absl::StrCat(", algorithm=", test_case.algorithm_attr));
+
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_text));
+  auto* dot_instr = xla::Cast<HloDotInstruction>(
+      module->entry_computation()->root_instruction());
+
+  ASSERT_OK_AND_ASSIGN(
+      mlir::Type expected_acc_type,
+      PrimitiveTypeToMlirType(b_, test_case.expected_acc_type));
+  ASSERT_OK_AND_ASSIGN(mlir::Type acc_type,
+                       GetDotAccumulatorType(b_, *dot_instr));
+  ASSERT_EQ(acc_type, expected_acc_type);
+
+  ASSERT_OK_AND_ASSIGN(mlir::Type lhs_type,
+                       PrimitiveTypeToMlirType(
+                           b_, dot_instr->operand(0)->shape().element_type()));
+  ASSERT_OK_AND_ASSIGN(mlir::Type rhs_type,
+                       PrimitiveTypeToMlirType(
+                           b_, dot_instr->operand(1)->shape().element_type()));
+
+  DotOperands operands{
+      CreateConst(b_, lhs_type, 1, {32, 32}),
+      CreateConst(b_, rhs_type, 1, {32, 32}),
+      CreateConst(b_, acc_type, 0, {32, 32}),
+  };
+  ASSERT_OK_AND_ASSIGN(mlir::Value result,
+                       EmitSingleTileDot(b_, *dot_instr, operands));
+  EXPECT_EQ(mlir::cast<mlir::ShapedType>(result.getType()).getElementType(),
+            expected_acc_type);
+  if (mlir::isa<mlir::IntegerType>(expected_acc_type)) {
+    EXPECT_TRUE(mlir::isa<mlir::arith::AddIOp>(result.getDefiningOp()));
+  } else {
+    EXPECT_TRUE(mlir::isa<mlir::arith::AddFOp>(result.getDefiningOp()));
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    AcrossAlgorithms, DotAlgorithmsAccumulatorTest,
+    testing::ValuesIn<DotAccumulatorTestCase>({
+        {.name = "F16",
+         .lhs_type = "f16",
+         .rhs_type = "f16",
+         .out_type = "f16",
+         .algorithm_attr = "dot_f16_f16_f16",
+         .expected_acc_type = F16},
+        {.name = "BF16",
+         .lhs_type = "bf16",
+         .rhs_type = "bf16",
+         .out_type = "bf16",
+         .algorithm_attr = "dot_bf16_bf16_bf16",
+         .expected_acc_type = BF16},
+        {.name = "TF32",
+         .lhs_type = "f32",
+         .rhs_type = "f32",
+         .out_type = "f32",
+         .algorithm_attr = "dot_tf32_tf32_f32",
+         .expected_acc_type = F32},
+        {.name = "F64",
+         .lhs_type = "f64",
+         .rhs_type = "f64",
+         .out_type = "f64",
+         .algorithm_attr = "dot_f64_f64_f64",
+         .expected_acc_type = F64},
+        {.name = "BF16F32",
+         .lhs_type = "bf16",
+         .rhs_type = "bf16",
+         .out_type = "bf16",
+         .algorithm_attr = "dot_bf16_bf16_f32",
+         .expected_acc_type = F32},
+        {.name = "F8E4M3FN",
+         .lhs_type = "f8e4m3fn",
+         .rhs_type = "f8e4m3fn",
+         .out_type = "f32",
+         .expected_acc_type = F32},
+        {.name = "S8",
+         .lhs_type = "s8",
+         .rhs_type = "s8",
+         .out_type = "s32",
+         .expected_acc_type = S32},
+    }),
+    [](const testing::TestParamInfo<DotAccumulatorTestCase>& info) {
+      return info.param.name;
+    });
 
 }  // namespace
 }  // namespace xla::xtile
