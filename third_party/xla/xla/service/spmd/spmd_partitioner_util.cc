@@ -1963,9 +1963,13 @@ std::optional<HloInstruction*> ExchangeHaloAndGetValidData(
       left_halo_size_function;
 
   // See if we need to pad the concat before dynamic slice.
+  const int64_t max_left_halo_all =
+      left_halo_size_function.MaxInRange(0, shard_count);
+  const int64_t concat_left_halo =
+      max_left_halo_all < 0 ? max_left_halo_all
+                            : std::max(int64_t{0}, max_left_halo_size);
   int64_t extra_left_padding =
-      std::max(int64_t{0}, max_left_halo_or_padding_size -
-                               std::max(int64_t{0}, max_left_halo_size));
+      std::max(int64_t{0}, max_left_halo_or_padding_size - concat_left_halo);
   int64_t extra_right_padding =
       start_offset_on_padded_concat_calculation.MaxInRange(0, shard_count) +
       shard_size_with_halo - concat->shape().dimensions(dim) -
