@@ -71,11 +71,7 @@ class DynamicParameterBinding {
     }
 
     friend bool operator==(const DynamicDimension& lhs,
-                           const DynamicDimension& rhs) {
-      return lhs.parameter_num == rhs.parameter_num &&
-             lhs.parameter_index == rhs.parameter_index &&
-             lhs.dimension == rhs.dimension;
-    }
+                           const DynamicDimension& rhs) = default;
   };
 
   // Adds binding which indicates that the dimension indicated by

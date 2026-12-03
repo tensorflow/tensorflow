@@ -218,6 +218,10 @@ class Comparison {
   // Returns the expected Comparison::Order for each primitive type.
   static Comparison::Order DefaultOrdering(PrimitiveType type);
 
+  // Two comparisons are equivalent iff they have the same direction, precision,
+  // and ordering.
+  friend bool operator==(const Comparison& a, const Comparison& b) = default;
+
  private:
   // The direction of the Comparison, e.g., GT.
   const Direction dir_;
@@ -256,14 +260,6 @@ absl::StatusOr<Comparison::Order> ComparisonTypeToOrder(
 template <typename KeyFn>
 auto LessThanByKey(KeyFn&& key_fn) {
   return [=](const auto& a, const auto& b) { return key_fn(a) < key_fn(b); };
-}
-
-// Two comparisons are equivalent iff they have the same direction, precision,
-// and ordering.
-inline bool operator==(const Comparison& a, const Comparison& b) {
-  return a.GetDirection() == b.GetDirection() &&
-         a.GetPrimitiveType() == b.GetPrimitiveType() &&
-         a.GetOrder() == b.GetOrder();
 }
 
 }  // namespace xla

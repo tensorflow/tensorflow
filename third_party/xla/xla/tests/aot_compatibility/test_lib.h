@@ -34,10 +34,7 @@ struct AotTestParam {
   int32_t version;
   std::string target_name;
 
-  bool operator==(const AotTestParam& other) const {
-    return mode == other.mode && version == other.version &&
-           target_name == other.target_name;
-  }
+  bool operator==(const AotTestParam& other) const = default;
 
   // Without this gtest prints the raw object bytes on a failed match.
   template <typename Sink>

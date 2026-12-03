@@ -821,15 +821,10 @@ struct RepeatedWhileTupleIndicesKey {
   const HloInstruction* init_value;
   const HloInstruction* dynamic_update_slice_value;
   std::vector<const HloInstruction*> dynamic_update_slice_indices;
-};
 
-bool operator==(const RepeatedWhileTupleIndicesKey& lhs,
-                const RepeatedWhileTupleIndicesKey& rhs) {
-  return lhs.init_value == rhs.init_value &&
-         lhs.dynamic_update_slice_value == rhs.dynamic_update_slice_value &&
-         absl::c_equal(lhs.dynamic_update_slice_indices,
-                       rhs.dynamic_update_slice_indices);
-}
+  friend bool operator==(const RepeatedWhileTupleIndicesKey&,
+                         const RepeatedWhileTupleIndicesKey&) = default;
+};
 
 template <typename H>
 H AbslHashValue(H h, const RepeatedWhileTupleIndicesKey& key) {

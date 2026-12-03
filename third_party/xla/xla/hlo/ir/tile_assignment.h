@@ -224,9 +224,6 @@ class TileAssignment {
   TileAssignment& operator=(TileAssignment&& other);
 
   bool operator==(const TileAssignment& other) const;
-  bool operator!=(const TileAssignment& other) const {
-    return !operator==(other);
-  }
   // Methods that mirrors those of xla::Array<int64_t>.
   template <typename... Dims>
     requires(std::integral<Dims> && ...)

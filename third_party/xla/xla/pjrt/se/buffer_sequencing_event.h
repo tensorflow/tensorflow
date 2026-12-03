@@ -16,6 +16,7 @@ limitations under the License.
 #ifndef XLA_PJRT_SE_BUFFER_SEQUENCING_EVENT_H_
 #define XLA_PJRT_SE_BUFFER_SEQUENCING_EVENT_H_
 
+#include <compare>
 #include <cstdint>
 #include <string>
 #include <utility>
@@ -123,17 +124,8 @@ class BufferSequencingEvent : tsl::AsyncPayload::KeepOnError {
 
   // Compares the sequence numbers of two recorded events. It is illegal to call
   // the comparison operators unless both events have been recorded.
-  inline bool operator<(const BufferSequencingEvent& rhs) const {
-    return sequence_number() < rhs.sequence_number();
-  }
-  inline bool operator>(const BufferSequencingEvent& rhs) const {
-    return rhs < *this;
-  }
-  inline bool operator<=(const BufferSequencingEvent& rhs) const {
-    return !(*this > rhs);
-  }
-  inline bool operator>=(const BufferSequencingEvent& rhs) const {
-    return !(*this < rhs);
+  std::strong_ordering operator<=>(const BufferSequencingEvent& rhs) const {
+    return sequence_number() <=> rhs.sequence_number();
   }
 
   bool IsDefined() { return event_.IsAvailable(); }
