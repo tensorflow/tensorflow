@@ -1,4 +1,4 @@
-// RUN: hlo-opt %s --platform=gpu --stage=llvm-before-optimizations --xla_gpu_target_config_filename=%S/../target_config/specs/%{GPU}.txtpb --split-input-file | FileCheck --check-prefixes=CHECK,CHECK-%{PTX} %s
+// RUN: hlo-opt %s --platform=gpu --stage=llvm-before-optimizations --xla_gpu_target_config_filename=%S/../target_config/specs/%{GPU}.txtpb --split-input-file | FileCheck --check-prefixes=CHECK,CHECK-%{PTX},CHECK-%{GPU} --allow-unused-prefixes %s
 
 HloModule TestModule, is_scheduled=true
 
@@ -94,14 +94,16 @@ compare {
 }
 
 ENTRY main {
-  param0 = f64[2, 2048] parameter(0)
-  param1 = f64[2, 2048] parameter(1)
-  param2 = f64[2, 2048] parameter(2)
-  param3 = f64[2, 2048] parameter(3)
-  ROOT sort = (f64[2, 2048], f64[2, 2048], f64[2, 2048], f64[2, 2048]) sort(param0, param1, param2, param3), dimensions={1}, to_apply=compare
+  param0 = f64[80, 2048] parameter(0)
+  param1 = f64[80, 2048] parameter(1)
+  param2 = f64[80, 2048] parameter(2)
+  param3 = f64[80, 2048] parameter(3)
+  ROOT sort = (f64[80, 2048], f64[80, 2048], f64[80, 2048], f64[80, 2048]) sort(param0, param1, param2, param3), dimensions={1}, to_apply=compare
 }
 // The tile size is bounded by shared memory per block: 49152 bytes on the CUDA
 // specs gives 1024 elements per operand, 65536 bytes or more on ROCm gives 2048.
+// On Hopper+ (h100_sxm, b200), a cluster of 2 blocks sorts all 2048 elements in
+// a single kernel using DSMEM and cluster barriers.
 // CHECK-PTX-DAG: @shared_0 = private addrspace(3) global [1024 x double] undef, align 8{{$}}
 // CHECK-PTX-DAG: @shared_1 = private addrspace(3) global [1024 x double] undef, align 8{{$}}
 // CHECK-PTX-DAG: @shared_2 = private addrspace(3) global [1024 x double] undef, align 8{{$}}
@@ -110,7 +112,25 @@ ENTRY main {
 // CHECK-GCN-DAG: @shared_1 = private addrspace(3) global [2048 x double] undef, align 8{{$}}
 // CHECK-GCN-DAG: @shared_2 = private addrspace(3) global [2048 x double] undef, align 8{{$}}
 // CHECK-GCN-DAG: @shared_3 = private addrspace(3) global [2048 x double] undef, align 8{{$}}
+// CHECK-a100_pcie_80-LABEL: @sort__2(
+// CHECK-a100_pcie_80-LABEL: @sort__1(
+// CHECK-a6000-LABEL: @sort__2(
+// CHECK-a6000-LABEL: @sort__1(
+// CHECK-h100_sxm-NOT: @sort__1(
+// CHECK-b200-NOT: @sort__1(
 // CHECK-LABEL: @sort(
+// CHECK-a100_pcie_80-NOT: llvm.nvvm.mapa
+// CHECK-a6000-NOT: llvm.nvvm.mapa
+// CHECK-h100_sxm: call range(i32 0, 2) i32 @llvm.nvvm.read.ptx.sreg.cluster.ctaid.x()
+// CHECK-h100_sxm: call void @llvm.nvvm.barrier.cluster.arrive.aligned()
+// CHECK-h100_sxm: call void @llvm.nvvm.barrier.cluster.wait.aligned()
+// CHECK-h100_sxm: call ptr addrspace(7) @llvm.nvvm.mapa.shared.cluster(ptr addrspace(3) @shared_0, i32 %{{.*}})
+// CHECK-h100_sxm: "nvvm.cluster_dim"="2,1,1"
+// CHECK-b200: call range(i32 0, 2) i32 @llvm.nvvm.read.ptx.sreg.cluster.ctaid.x()
+// CHECK-b200: call void @llvm.nvvm.barrier.cluster.arrive.aligned()
+// CHECK-b200: call void @llvm.nvvm.barrier.cluster.wait.aligned()
+// CHECK-b200: call ptr addrspace(7) @llvm.nvvm.mapa.shared.cluster(ptr addrspace(3) @shared_0, i32 %{{.*}})
+// CHECK-b200: "nvvm.cluster_dim"="2,1,1"
 
 // -----
 
@@ -145,24 +165,51 @@ compare {
 }
 
 ENTRY main {
-  param0 = f32[16384] parameter(0)
-  ROOT sort = f32[16384] sort(param0), dimensions={0}, to_apply=compare
+  param0 = f32[40, 16384] parameter(0)
+  ROOT sort = f32[40, 16384] sort(param0), dimensions={1}, to_apply=compare
 }
 
-// 14 stages with tile_size 4096 launches 6 kernels (initial 12 intra-tile
-// stages, global step 8191, trailing 12 intra-tile steps, global step 16383,
-// global step 4096, and trailing 12 intra-tile steps). The second trailing
-// intra-tile kernel reuses @sort__2, leaving 5 unique kernels.
-// CHECK-NOT:      @sort__5(
-// CHECK-LABEL:    @sort__4(
-// CHECK-LABEL:    @sort__3(
-// CHECK-LABEL:    @sort__2(
-// CHECK-COUNT-24: call i8 @compare_lt
-// CHECK-LABEL:    @sort__1(
-// CHECK-LABEL:    @sort(
-// CHECK-COUNT-58: call i8 @compare_lt
-// CHECK-NOT:      call i8 @compare_lt
-// CHECK-NOT:      @sort__5(
+// 14 stages with tile_size 4096. Without clusters (a100, a6000, ROCm), launches
+// 5 unique kernels (@sort__4 .. @sort). On Hopper+ (h100_sxm, b200), a 2-block
+// cluster covers 13 stages (cluster_tile_size 8192), deduplicated to 3 unique
+// kernels (@sort__2, @sort__1, @sort).
+// CHECK-a100_pcie_80-LABEL:    @sort__4(
+// CHECK-a100_pcie_80-NOT:      llvm.nvvm.mapa
+// CHECK-a100_pcie_80-NOT:      nvvm.cluster_dim
+// CHECK-a6000-LABEL:           @sort__4(
+// CHECK-a6000-NOT:             llvm.nvvm.mapa
+// CHECK-a6000-NOT:             nvvm.cluster_dim
+// CHECK-GCN-LABEL:             @sort__4(
+// CHECK-h100_sxm-NOT:          @sort__3(
+// CHECK-h100_sxm-LABEL:        @sort__2(
+// CHECK-h100_sxm:              llvm.nvvm.barrier.cluster.arrive.aligned()
+// CHECK-h100_sxm-COUNT-2:      call i8 @compare_lt
+// CHECK-h100_sxm:              llvm.nvvm.barrier.cluster.arrive.aligned()
+// CHECK-h100_sxm-COUNT-24:     call i8 @compare_lt
+// CHECK-h100_sxm-NOT:          call i8 @compare_lt
+// CHECK-h100_sxm-LABEL:        @sort__1(
+// CHECK-h100_sxm-LABEL:        @sort(
+// CHECK-h100_sxm:              llvm.nvvm.read.ptx.sreg.cluster.ctaid.x()
+// CHECK-h100_sxm-COUNT-58:     call i8 @compare_lt
+// CHECK-h100_sxm:              llvm.nvvm.barrier.cluster.arrive.aligned()
+// CHECK-h100_sxm-COUNT-4:      call i8 @compare_lt
+// CHECK-h100_sxm-NOT:          call i8 @compare_lt
+// CHECK-h100_sxm:              "nvvm.cluster_dim"="2,1,1"
+// CHECK-b200-NOT:              @sort__3(
+// CHECK-b200-LABEL:            @sort__2(
+// CHECK-b200:                  llvm.nvvm.barrier.cluster.arrive.aligned()
+// CHECK-b200-COUNT-2:          call i8 @compare_lt
+// CHECK-b200:                  llvm.nvvm.barrier.cluster.arrive.aligned()
+// CHECK-b200-COUNT-24:         call i8 @compare_lt
+// CHECK-b200-NOT:              call i8 @compare_lt
+// CHECK-b200-LABEL:            @sort__1(
+// CHECK-b200-LABEL:            @sort(
+// CHECK-b200:                  llvm.nvvm.read.ptx.sreg.cluster.ctaid.x()
+// CHECK-b200-COUNT-58:         call i8 @compare_lt
+// CHECK-b200:                  llvm.nvvm.barrier.cluster.arrive.aligned()
+// CHECK-b200-COUNT-4:          call i8 @compare_lt
+// CHECK-b200-NOT:              call i8 @compare_lt
+// CHECK-b200:                  "nvvm.cluster_dim"="2,1,1"
 
 // -----
 
@@ -175,13 +222,90 @@ compare {
 }
 
 ENTRY main {
-  param0 = f32[12800] parameter(0)
-  ROOT sort = f32[12800] sort(param0), dimensions={0}, to_apply=compare
+  param0 = f32[40, 14848] parameter(0)
+  ROOT sort = f32[40, 14848] sort(param0), dimensions={1}, to_apply=compare
 }
 
-// Non-power-of-2 multi-tile sort splits once on is_last_tile: full tiles run
-// the unrolled fast path (24 calls in @sort__2, 58 calls in @sort) and roll the
-// trailing partial tile (2 calls in @sort__2, 4 calls in @sort).
+// Non-power-of-2 multi-tile sort splits per-tile so full tiles run the
+// unrolled fast path while the trailing partial tile stays rolled. On Hopper+
+// (h100_sxm, b200), 4 active tiles launch in 2-block clusters (3 unique
+// kernels) and keep the full-tile fast path on tiles 0..2.
+// CHECK-a100_pcie_80-LABEL:    @sort__4(
+// CHECK-a100_pcie_80-NOT:      llvm.nvvm.mapa
+// CHECK-a100_pcie_80-NOT:      nvvm.cluster_dim
+// CHECK-a6000-LABEL:           @sort__4(
+// CHECK-a6000-NOT:             llvm.nvvm.mapa
+// CHECK-a6000-NOT:             nvvm.cluster_dim
+// CHECK-GCN-LABEL:             @sort__4(
+// CHECK-h100_sxm-NOT:          @sort__3(
+// CHECK-h100_sxm-LABEL:        @sort__2(
+// CHECK-h100_sxm-COUNT-30:     call i8 @compare_lt
+// CHECK-h100_sxm-NOT:          call i8 @compare_lt
+// CHECK-h100_sxm-LABEL:        @sort__1(
+// CHECK-h100_sxm-LABEL:        @sort(
+// CHECK-h100_sxm-COUNT-70:     call i8 @compare_lt
+// CHECK-h100_sxm-NOT:          call i8 @compare_lt
+// CHECK-h100_sxm:              ret void
+// CHECK-h100_sxm:              "nvvm.cluster_dim"="2,1,1"
+// CHECK-b200-NOT:              @sort__3(
+// CHECK-b200-LABEL:            @sort__2(
+// CHECK-b200-COUNT-30:         call i8 @compare_lt
+// CHECK-b200-NOT:              call i8 @compare_lt
+// CHECK-b200-LABEL:            @sort__1(
+// CHECK-b200-LABEL:            @sort(
+// CHECK-b200-COUNT-70:         call i8 @compare_lt
+// CHECK-b200-NOT:              call i8 @compare_lt
+// CHECK-b200:                  ret void
+// CHECK-b200:                  "nvvm.cluster_dim"="2,1,1"
+
+// -----
+
+HloModule TestModule, is_scheduled=true
+
+compare {
+  p.0.lhs = f32[] parameter(0)
+  p.0.rhs = f32[] parameter(1)
+  ROOT lt = pred[] compare(p.0.lhs, p.0.rhs), direction=LT
+}
+
+ENTRY main {
+  param0 = f32[16384] parameter(0)
+  ROOT sort = f32[16384] sort(param0), dimensions={0}, to_apply=compare
+}
+
+// 4 unclustered tiles <= SM core_count (132 on H100, 148 on B200): clustering
+// is skipped, launching 5 unique kernels (initial 12 intra-tile stages, global
+// steps, and reused trailing intra-tile merge).
+// CHECK-NOT:      @sort__5(
+// CHECK-LABEL:    @sort__4(
+// CHECK-LABEL:    @sort__3(
+// CHECK-LABEL:    @sort__2(
+// CHECK-COUNT-24: call i8 @compare_lt
+// CHECK-LABEL:    @sort__1(
+// CHECK-LABEL:    @sort(
+// CHECK-COUNT-58: call i8 @compare_lt
+// CHECK-NOT:      call i8 @compare_lt
+// CHECK-NOT:      llvm.nvvm.mapa
+// CHECK-NOT:      nvvm.cluster_dim
+
+// -----
+
+HloModule TestModule, is_scheduled=true
+
+compare {
+  p.0.lhs = f32[] parameter(0)
+  p.0.rhs = f32[] parameter(1)
+  ROOT lt = pred[] compare(p.0.lhs, p.0.rhs), direction=LT
+}
+
+ENTRY main {
+  param0 = f32[40, 12800] parameter(0)
+  ROOT sort = f32[40, 12800] sort(param0), dimensions={1}, to_apply=compare
+}
+
+// 4 tiles x 40 = 160 blocks (> core_count) and even tile count, but 3584 / 16384
+// = 21.9% element-level out-of-bounds padding (> 12.5%): clustering is skipped
+// and non-power-of-2 tiles split into unrolled full tiles + rolled partial tile.
 // CHECK-LABEL:    @sort__4(
 // CHECK-LABEL:    @sort__3(
 // CHECK-LABEL:    @sort__2(
@@ -192,6 +316,8 @@ ENTRY main {
 // CHECK-COUNT-62: call i8 @compare_lt
 // CHECK-NOT:      call i8 @compare_lt
 // CHECK:          ret void
+// CHECK-NOT:      llvm.nvvm.mapa
+// CHECK-NOT:      nvvm.cluster_dim
 
 // -----
 

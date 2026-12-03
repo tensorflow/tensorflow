@@ -20,6 +20,9 @@ include "mlir/IR/OpBase.td"
 include "mlir/IR/OpAsmInterface.td"
 include "mlir/Interfaces/CallInterfaces.td"
 include "mlir/Interfaces/DestinationStyleOpInterface.td"
+// Needed for TypesMatchWith traits to synthesize InferTypeOpInterface and
+// result-type-inferred Op::create builders.
+include "mlir/Interfaces/InferTypeOpInterface.td"
 include "mlir/Interfaces/SideEffectInterfaces.td"
 include "xla/backends/gpu/codegen/emitters/ir/xla_gpu_dialect.td"
 
