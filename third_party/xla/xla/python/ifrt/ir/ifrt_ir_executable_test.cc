@@ -1702,6 +1702,95 @@ module @drain_inflight_atoms_module {
   }
 }
 
+TEST_F(IfrtIrExecutableTest,
+       TwoArgCompileProducesExecutableAndCompileAndLoadAtomProgramsLoadsAtoms) {
+  constexpr absl::string_view kSource = R"mlir(
+!array = !ifrt.array<tensor<2x2xi32>, #ifrt.sharding_param<2x1 to [0] on 2>,
+                     [0,1]>
+module @two_arg_compile_module {
+  func.func @main(%arg0: !array) -> (!array) attributes {ifrt.function} {
+    %0, %ctrl_0 = ifrt.Call @add_one(%arg0) on devices [0,1]
+        : (!array) -> !array
+    return %0 : !array
+  }
+
+  func.func private @add_one(%arg0: tensor<2x2xi32>) -> tensor<2x2xi32> {
+    return %arg0 : tensor<2x2xi32>
+  }
+}
+  )mlir";
+
+  // 1. 2-arg `IfrtIrProgramCompiler::Compile(program, options)` compiles
+  // without loading atoms.
+  {
+    ASSERT_OK_AND_ASSIGN(mlir::OwningOpRef<mlir::ModuleOp> module,
+                         LoadFromSource(kSource));
+    std::unique_ptr<StrictMock<MockAtomProgramCompiler>> atom_compiler =
+        MakeUniqueStrictAtomCompiler();
+    EXPECT_CALL(*atom_compiler, CompileXla).Times(1);
+    IfrtIrProgramCompiler compiler(
+        &client_,
+        [&](const IfrtIRCompileOptions& unused_opts)
+            -> absl::StatusOr<std::unique_ptr<AtomProgramCompiler>> {
+          return std::move(atom_compiler);
+        });
+
+    EXPECT_THAT(
+        compiler
+            .Compile(std::make_unique<WrongTypeProgram>(),
+                     std::make_unique<IfrtIRCompileOptions>(
+                         std::vector<DeviceId>{DeviceId(10), DeviceId(11)}))
+            .Await(),
+        StatusIs(absl::StatusCode::kInvalidArgument,
+                 HasSubstr("IFRT IR compiler requires an IFRT IR program")));
+
+    ASSERT_OK_AND_ASSIGN(
+        ExecutableRef executable,
+        compiler
+            .Compile(std::make_unique<IfrtIRProgram>(*module),
+                     std::make_unique<IfrtIRCompileOptions>(
+                         std::vector<DeviceId>{DeviceId(10), DeviceId(11)}))
+            .Await());
+    auto* ifrt_ir_executable =
+        xla::ifrt::cast<IfrtIrExecutable>(executable.get());
+    EXPECT_EQ(ifrt_ir_executable->name(), "two_arg_compile_module");
+    EXPECT_THAT(ifrt_ir_executable->compiled_atom_programs(), SizeIs(1));
+  }
+
+  // 2. `IfrtIrProgramCompiler::CompileAndLoadAtomPrograms(program, options)`
+  // compiles and loads outlined atoms into a `CompiledIfrtIrProgram`.
+  {
+    ASSERT_OK_AND_ASSIGN(mlir::OwningOpRef<mlir::ModuleOp> module,
+                         LoadFromSource(kSource));
+    auto atom_compiler =
+        std::make_unique<StrictMock<MockAtomProgramCompiler>>();
+    EXPECT_CALL(*atom_compiler, CompileAndLoadXla)
+        .WillOnce([this](std::unique_ptr<HloProgram>, xla::CompileOptions,
+                         std::vector<tsl::RCReference<LoadedHostCallback>>) {
+          return tsl::Future<LoadedExecutableRef>(
+              LoadedExecutableRef(MakeLoadedAtomExecutable("add_one")));
+        });
+    IfrtIrProgramCompiler compiler(
+        &client_,
+        [&](const IfrtIRCompileOptions& unused_opts)
+            -> absl::StatusOr<std::unique_ptr<AtomProgramCompiler>> {
+          return std::move(atom_compiler);
+        });
+
+    ASSERT_OK_AND_ASSIGN(
+        std::shared_ptr<CompiledIfrtIrProgram> compiled_program,
+        compiler
+            .CompileAndLoadAtomPrograms(
+                std::make_unique<IfrtIRProgram>(*module),
+                std::make_unique<IfrtIRCompileOptions>(
+                    std::vector<DeviceId>{DeviceId(10), DeviceId(11)}))
+            .Await());
+    ASSERT_NE(compiled_program, nullptr);
+    EXPECT_EQ(compiled_program->program_name, "two_arg_compile_module");
+    EXPECT_THAT(*compiled_program->atom_program_executables, SizeIs(1));
+  }
+}
+
 }  // namespace
 }  // namespace ifrt
 }  // namespace xla
