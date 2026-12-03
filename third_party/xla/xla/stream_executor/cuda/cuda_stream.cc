@@ -220,7 +220,8 @@ CudaStream::CaptureHandle::BeginCapture(CudaStream* stream, CUgraph graph,
   absl::call_once(stream->capture_stream_once_, [stream]() {
     auto* executor = static_cast<CudaExecutor*>(stream->parent());
     stream->capture_stream_ = executor->CreateStream(
-        stream->priority(), CudaStreamType::kCudaGraphCapture);
+        stream->priority(), CudaStreamType::kCudaGraphCapture,
+        stream->green_context_);
   });
   if (!stream->capture_stream_.ok()) {
     return stream->capture_stream_.status();

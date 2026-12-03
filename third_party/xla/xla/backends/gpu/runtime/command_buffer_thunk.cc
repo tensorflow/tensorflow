@@ -270,8 +270,8 @@ absl::Status CommandBufferThunk::Initialize(const InitializeParams& params) {
       /*recv_device_memory_function=*/nullptr, params.custom_options,
       params.ffi_execution_context,
       /*additional_compute_streams=*/{}, params.execution_scoped_state,
-      /*mock_collectives=*/false, /*execution_id=*/0,
-      /*rng_seed=*/0, params.persistent_alloc_indices);
+      /*mock_collectives=*/false, /*execution_id=*/0, /*rng_seed=*/0,
+      params.persistent_alloc_indices, params.locality_domain_streams);
 
   // If command buffer is in `kCreate` state it means that command buffer
   // sequence was never recorded into it. We initialize all command buffers

@@ -85,6 +85,22 @@ absl::Status ThunkExecutor::Initialize(const Thunk::InitializeParams& params) {
   return absl::OkStatus();
 }
 
+absl::Status ThunkExecutor::ExecuteOnStreamWithoutTracking(
+    const Thunk::ExecuteParams& params) {
+  struct RestoreTrackers {
+    ProgressTracker* progress = ScopedProgressTracker::installed;
+    ScopedDefinitionTracker::DefinitionTracker* definition =
+        ScopedDefinitionTracker::installed;
+    ~RestoreTrackers() {
+      ScopedProgressTracker::installed = progress;
+      ScopedDefinitionTracker::installed = definition;
+    }
+  } restore_trackers;
+  ScopedProgressTracker::installed = nullptr;
+  ScopedDefinitionTracker::installed = nullptr;
+  return ExecuteOnStream(params);
+}
+
 absl::Status ThunkExecutor::ExecuteOnStream(
     const Thunk::ExecuteParams& params) {
   auto* progress_tracker = ScopedProgressTracker::installed;

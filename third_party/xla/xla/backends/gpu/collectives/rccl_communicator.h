@@ -28,11 +28,12 @@ limitations under the License.
 #include "absl/log/log.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
+#include "absl/synchronization/mutex.h"
 #include "absl/types/span.h"
 #include "rocm/include/rccl/rccl.h"
-#include "rocm/rocm_config.h"  // IWYU pragma: keep
 #include "xla/backends/gpu/collectives/cancellation_token.h"
 #include "xla/backends/gpu/collectives/gpu_communicator.h"
+#include "xla/backends/gpu/collectives/rccl_types.h"
 #include "xla/core/collectives/communicator.h"
 #include "xla/core/collectives/rank_id.h"
 #include "xla/core/collectives/reduction_kind.h"
@@ -119,12 +120,16 @@ class RcclCommunicator : public GpuCommunicator {
       se::DeviceAddressBase addr) final;
 
   PlatformCommunicatorHandle platform_comm() const final {
-    return PlatformCommunicatorHandle{comm_};
+    absl::MutexLock lock(comm_->mutex);
+    return PlatformCommunicatorHandle{comm_->comm};
   }
 
   std::string ToString() const final;
 
-  ncclComm_t comm() const { return comm_; }
+  ncclComm_t comm() const {
+    absl::MutexLock lock(comm_->mutex);
+    return comm_->comm;
+  }
 
   bool IsBlocking() const { return executor_ == nullptr; }
 
@@ -135,9 +140,10 @@ class RcclCommunicator : public GpuCommunicator {
  private:
   class RcclRegisteredBufferHandle;
 
-  RcclCommunicator(ncclComm_t comm, std::unique_ptr<tsl::Executor> executor,
+  RcclCommunicator(std::shared_ptr<RcclCommState> comm,
+                   std::shared_ptr<tsl::Executor> executor,
                    std::shared_ptr<CancellationToken> cancel)
-      : comm_(comm),
+      : comm_(std::move(comm)),
         executor_(std::move(executor)),
         cancel_(std::move(cancel)) {
     VLOG(1) << "Created RCCL communicator" << *this;
@@ -211,8 +217,9 @@ class RcclCommunicator : public GpuCommunicator {
     return Execute<T>(std::move(f)).Await();
   }
 
-  // Underlying RCCL communicator.
-  ncclComm_t comm_;
+  // Underlying RCCL communicator, shared with the objects that must call into
+  // it while cleaning up (see RcclCommState).
+  std::shared_ptr<RcclCommState> comm_;
 
   // If not null, used to execute methods.
   //
@@ -229,7 +236,7 @@ class RcclCommunicator : public GpuCommunicator {
   // ncclComm_t is accessed from multiple threads. Empirically, the lack of
   // thread safety only manifests as buggy behavior when using non-blocking
   // communicators.
-  std::unique_ptr<tsl::Executor> executor_;
+  std::shared_ptr<tsl::Executor> executor_;
 
   // Should all pending collectives cancel?
   std::shared_ptr<CancellationToken> cancel_;
