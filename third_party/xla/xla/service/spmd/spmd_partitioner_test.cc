@@ -14823,6 +14823,116 @@ ENTRY entry {
   EXPECT_THAT(root, dot) << module->ToString();
 }
 
+TEST_P(SpmdPartitioningTest,
+       DotPartialNonContractingMismatchedPartialReplicateGroups) {
+  {
+    SCOPED_TRACE("rhs_other_mismatched_groups_reshards_before_all_gather");
+    constexpr absl::string_view kHlo = R"hlo(
+HloModule module
+
+ENTRY entry {
+  %lhs = f32[16,16] parameter(0),
+    sharding={devices=[4,2,2]<=[16] last_tile_dim_replicate}
+  %rhs = f32[16,16] parameter(1),
+    sharding={devices=[2,4,2]<=[16] last_tile_dim_replicate}
+  ROOT %dot = f32[16,16] dot(%lhs, %rhs),
+    lhs_contracting_dims={1}, rhs_contracting_dims={0},
+    sharding={devices=[4,1,4]<=[16] last_tile_dim_replicate}
+})hlo";
+
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         PartitionComputation(kHlo, /*num_devices=*/16));
+    const auto lhs = AllOf(op::Shape("f32[4,8]"), op::Parameter(0));
+    const auto rhs =
+        AllOf(op::Shape("f32[8,16]"),
+              op::AllGather(AllOf(op::Shape("f32[8,4]"),
+                                  op::CollectivePermute(op::Parameter(1)))));
+    EXPECT_THAT(module->entry_computation()->root_instruction(),
+                AllOf(op::Shape("f32[4,16]"), op::AllReduce(op::Dot(lhs, rhs))))
+        << module->ToString();
+  }
+  {
+    SCOPED_TRACE("lhs_other_mismatched_groups_reshards_before_all_gather");
+    constexpr absl::string_view kHlo = R"hlo(
+HloModule module
+
+ENTRY entry {
+  %lhs = bf16[16,16] parameter(0),
+    sharding={devices=[4,2,2]<=[2,2,2,2]T(1,2,0,3) last_tile_dim_replicate}
+  %rhs = bf16[16,16] parameter(1),
+    sharding={devices=[2,4,2]<=[2,2,2,2]T(2,0,1,3) last_tile_dim_replicate}
+  ROOT %dot = bf16[16,16] dot(%lhs, %rhs),
+    lhs_contracting_dims={1}, rhs_contracting_dims={0},
+    sharding={devices=[1,4,4]<=[16] last_tile_dim_replicate}
+})hlo";
+
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         PartitionComputation(kHlo, /*num_devices=*/16));
+    const auto lhs =
+        AllOf(op::Shape("bf16[16,8]"),
+              op::AllGather(AllOf(op::Shape("bf16[4,8]"),
+                                  op::CollectivePermute(op::Parameter(0)))));
+    const auto rhs = AllOf(op::Shape("bf16[8,4]"), op::Parameter(1));
+    EXPECT_THAT(
+        module->entry_computation()->root_instruction(),
+        AllOf(op::Shape("bf16[16,4]"), op::AllReduce(op::Dot(lhs, rhs))))
+        << module->ToString();
+  }
+  {
+    SCOPED_TRACE("non_uniform_within_group_order_reshards_before_all_gather");
+    constexpr absl::string_view kHlo = R"hlo(
+HloModule module
+
+ENTRY entry {
+  %lhs = f32[16,16] parameter(0),
+    sharding={devices=[4,2,2]<=[16] last_tile_dim_replicate}
+  %rhs = f32[16,16] parameter(1),
+    sharding={devices=[2,4,2]0,1,6,7,8,9,12,13,2,3,4,5,10,11,14,15 last_tile_dim_replicate}
+  ROOT %dot = f32[16,16] dot(%lhs, %rhs),
+    lhs_contracting_dims={1}, rhs_contracting_dims={0},
+    sharding={devices=[4,1,4]<=[16] last_tile_dim_replicate}
+})hlo";
+
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         PartitionComputation(kHlo, /*num_devices=*/16));
+    const auto lhs = AllOf(op::Shape("f32[4,8]"), op::Parameter(0));
+    const auto rhs =
+        AllOf(op::Shape("f32[8,16]"),
+              op::AllGather(AllOf(op::Shape("f32[8,4]"),
+                                  op::CollectivePermute(op::Parameter(1)))));
+    EXPECT_THAT(module->entry_computation()->root_instruction(),
+                AllOf(op::Shape("f32[4,16]"), op::AllReduce(op::Dot(lhs, rhs))))
+        << module->ToString();
+  }
+  {
+    SCOPED_TRACE("matching_post_replicate_groups_skips_pre_reshard");
+    constexpr absl::string_view kHlo = R"hlo(
+HloModule module
+
+ENTRY entry {
+  %lhs = f32[16,16] parameter(0),
+    sharding={devices=[4,2,2]<=[16] last_tile_dim_replicate}
+  %rhs = f32[16,16] parameter(1),
+    sharding={devices=[2,4,2]<=[2,2,2,2]T(2,1,0,3) last_tile_dim_replicate}
+  ROOT %dot = f32[16,16] dot(%lhs, %rhs),
+    lhs_contracting_dims={1}, rhs_contracting_dims={0},
+    sharding={devices=[4,1,4]<=[16] last_tile_dim_replicate}
+})hlo";
+
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         PartitionComputation(kHlo, /*num_devices=*/16));
+    EXPECT_EQ(NumOfInstructions(module->entry_computation(),
+                                HloOpcode::kCollectivePermute),
+              0);
+    const auto lhs = AllOf(op::Shape("f32[4,8]"), op::Parameter(0));
+    const auto rhs =
+        AllOf(op::Shape("f32[8,16]"), op::AllGather(op::Parameter(1)));
+    EXPECT_THAT(module->entry_computation()->root_instruction(),
+                AllOf(op::Shape("f32[4,16]"), op::AllReduce(op::Dot(lhs, rhs))))
+        << module->ToString();
+  }
+}
+
 TEST_P(SpmdPartitioningTest, ReshardLHSRHSToMatchDotSharding1) {
   absl::string_view hlo_string = R"(
 HloModule module
