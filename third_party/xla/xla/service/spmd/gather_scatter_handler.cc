@@ -1185,8 +1185,9 @@ absl::StatusOr<HloInstruction*> PartitionGather(
 absl::Status SpmdPartitioningVisitor::HandleGatherWithoutConflicts(
     HloInstruction* hlo) {
   auto gather = Cast<HloGatherInstruction>(hlo);
-  PartitionedHlo& operand = GetPartitionedHlo(gather->operand(0));
-  PartitionedHlo& indices = GetPartitionedHlo(gather->operand(1));
+  // Bind by value so local clamping or copying does not mutate cached operands.
+  PartitionedHlo operand = GetPartitionedHlo(gather->operand(0));
+  PartitionedHlo indices = GetPartitionedHlo(gather->operand(1));
   if (operand.hlo() == indices.hlo()) {
     indices = MakeACopyAndReturnItsPartitionedHlo(indices, builder());
   }

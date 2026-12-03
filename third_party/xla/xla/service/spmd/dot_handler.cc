@@ -199,8 +199,9 @@ absl::Status SpmdPartitioningVisitor::HandleDot(HloInstruction* hlo) {
 
 absl::Status SpmdPartitioningVisitor::HandleDotWithoutConflicts(
     HloInstruction* hlo) {
-  PartitionedHlo& lhs = GetPartitionedHlo(hlo->operand(0));
-  PartitionedHlo& rhs = GetPartitionedHlo(hlo->operand(1));
+  // Bind by value so local padding or copying does not mutate cached operands.
+  PartitionedHlo lhs = GetPartitionedHlo(hlo->operand(0));
+  PartitionedHlo rhs = GetPartitionedHlo(hlo->operand(1));
   if (lhs.hlo() == rhs.hlo()) {
     rhs = MakeACopyAndReturnItsPartitionedHlo(rhs, builder());
   }

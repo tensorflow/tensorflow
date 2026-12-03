@@ -7333,9 +7333,10 @@ absl::Status SpmdPartitioningVisitor::HandleRaggedDot(HloInstruction* hlo) {
   CHECK_EQ(ragged_dot_dnums.lhs_ragged_dimensions_size(), 1);
   int64_t lhs_ragged_dim = ragged_dot_dnums.lhs_ragged_dimensions(0);
 
-  PartitionedHlo& lhs = GetPartitionedHlo(hlo->operand(0));
-  PartitionedHlo& rhs = GetPartitionedHlo(hlo->operand(1));
-  PartitionedHlo& group_sizes = GetPartitionedHlo(hlo->operand(2));
+  // Bind by value so local padding or copying does not mutate cached operands.
+  PartitionedHlo lhs = GetPartitionedHlo(hlo->operand(0));
+  PartitionedHlo rhs = GetPartitionedHlo(hlo->operand(1));
+  const PartitionedHlo& group_sizes = GetPartitionedHlo(hlo->operand(2));
   if (lhs.hlo() == rhs.hlo()) {
     rhs = MakeACopyAndReturnItsPartitionedHlo(rhs, builder());
   }
