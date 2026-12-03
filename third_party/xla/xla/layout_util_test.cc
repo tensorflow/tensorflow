@@ -764,11 +764,21 @@ TEST_P(IsUntiledLayoutTest, IsUntiledLayout) {
             params.expected_result);
 }
 
-INSTANTIATE_TEST_SUITE_P(IsUntiledLayoutTests, IsUntiledLayoutTest,
-                         ::testing::ValuesIn<IsUntiledLayoutTestCase>(
-                             {{{24, 128}, {Tile({8, 128})}, true},
-                              {{4, 256}, {Tile({1, 128})}, true},
-                              {{2, 3, 4}, {Tile({8, 128})}, false}}));
+INSTANTIATE_TEST_SUITE_P(
+    IsUntiledLayoutTests, IsUntiledLayoutTest,
+    ::testing::ValuesIn<IsUntiledLayoutTestCase>({
+        {{24, 128}, {Tile({8, 128})}, true},
+        {{4, 256}, {Tile({1, 128})}, true},
+        {{2, 3, 4}, {Tile({8, 128})}, false},
+        {{5, 128}, {Tile({Tile::kMatchDimension, 128})}, true},
+        {{1, 256}, {Tile({Tile::kMatchDimension, 128})}, true},
+        {{5, 256}, {Tile({Tile::kMatchDimension, 128})}, false},
+        {{6, 128}, {Tile({Tile::kMatchDimension, 128}), Tile({2, 1})}, false},
+        {{0, 128}, {Tile({Tile::kMatchDimension, 128})}, false},
+        {{0, 256}, {Tile({Tile::kMatchDimension, 128})}, false},
+        {{Shape::kUnboundedSize, 128}, {Tile({8, 128})}, false},
+        {{2, 4, 128}, {Tile({Tile::kCombineDimension, 8, 128})}, false},
+    }));
 
 void BM_MakeDescendingLayout(::testing::benchmark::State& state) {
   const int64_t num_dims = state.range(0);
