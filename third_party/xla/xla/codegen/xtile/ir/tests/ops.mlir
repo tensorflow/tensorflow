@@ -702,15 +702,15 @@ xtile.entry_func @phase_disjoint_barriers(%s: memref<2xi64>, %r: index, %p: inde
 // -----
 
 xtile.entry_func @phase_zero_pids(%p: index) {
-  xtile.phase <pid_offset = 0, num_pids = 0> { // expected-error {{failed to satisfy constraint: 64-bit signless integer attribute whose value is positive}}
+  xtile.phase <pid_offset = 0, num_pids = 0> { // expected-error {{failed to satisfy constraint: 32-bit signless integer attribute whose value is positive}}
   ^bb0(%lp: index): }
   xtile.return }
 xtile.entry_func @phase_neg_offset(%p: index) {
-  xtile.phase <pid_offset = -1, num_pids = 1> { // expected-error {{failed to satisfy constraint: 64-bit signless integer attribute whose value is non-negative}}
+  xtile.phase <pid_offset = -1, num_pids = 1> { // expected-error {{failed to satisfy constraint: 32-bit signless integer attribute whose value is non-negative}}
   ^bb0(%lp: index): }
   xtile.return }
 xtile.entry_func @phase_pid_end_overflow(%p: index) {
-  xtile.phase <pid_offset = 9223372036854775807, num_pids = 1> { // expected-error {{pid_offset + num_pids overflows int64_t}}
+  xtile.phase <pid_offset = 2147483647, num_pids = 1> { // expected-error {{pid_offset + num_pids must fit in i32}}
   ^bb0(%lp: index): }
   xtile.return }
 xtile.entry_func @nested_phase(%p: index) {
@@ -736,7 +736,7 @@ xtile.entry_func @phase_two_pid_args(%p: index) {
   ^bb0(%a: index, %b: index): }
   xtile.return }
 xtile.entry_func @phase_empty_region(%p: index) {
-  "xtile.phase"() <{num_pids = 1 : i64, pid_offset = 0 : i64}> ({}) : () -> () // expected-error {{failed to verify constraint: region with 1 blocks}}
+  "xtile.phase"() <{num_pids = 1 : i32, pid_offset = 0 : i32}> ({}) : () -> () // expected-error {{failed to verify constraint: region with 1 blocks}}
   xtile.return }
 xtile.entry_func @phase_unpaired_num_tiles(%p: index) {
   xtile.phase <pid_offset = 0, num_pids = 1, num_tiles_per_pid = 2> { // expected-error {{output_tiles and num_tiles_per_pid must be set together}}

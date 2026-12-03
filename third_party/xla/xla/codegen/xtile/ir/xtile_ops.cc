@@ -342,13 +342,12 @@ mlir::LogicalResult BarrierOp::verify() {
     return mode == BarrierMode::kPairwiseSymmetric ||
            mode == BarrierMode::kConsumerSymmetric;
   };
+  // The PhaseOp verifier keeps pid_offset + num_pids within i32.
   auto valid_end = [](PhaseOp phase) -> std::optional<int64_t> {
-    if (!phase || phase.getPidOffset() < 0 || phase.getNumPids() <= 0 ||
-        phase.getNumPids() >
-            std::numeric_limits<int64_t>::max() - phase.getPidOffset()) {
+    if (!phase) {
       return std::nullopt;
     }
-    return phase.getPidOffset() + phase.getNumPids();
+    return int64_t{phase.getPidOffset()} + phase.getNumPids();
   };
   PhaseOp my_phase = (*this)->getParentOfType<PhaseOp>();
   std::optional<int64_t> my_end = valid_end(my_phase);
@@ -380,8 +379,10 @@ mlir::LogicalResult BarrierOp::verify() {
 mlir::LogicalResult PhaseOp::verify() {
   // HasParent<"EntryFuncOp"> already rejects nested phases and phases outside
   // an entry function.
-  if (getNumPids() > std::numeric_limits<int64_t>::max() - getPidOffset()) {
-    return emitOpError("pid_offset + num_pids overflows int64_t");
+  // Kernels number their programs with 32-bit integers.
+  if (int64_t{getPidOffset()} + getNumPids() >
+      std::numeric_limits<int32_t>::max()) {
+    return emitOpError("pid_offset + num_pids must fit in i32");
   }
   mlir::Block* body = getBody();
   if (body->getNumArguments() != 1 ||

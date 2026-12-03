@@ -520,6 +520,41 @@ class FoldIntoMemrefToPtr : public mlir::OpRewritePattern<MemrefToPtrOp> {
   }
 };
 
+// Rewrites a xtile.phase to an scf.if so only programs in the phase's pid range
+// run the body. The body is inlined with the phase-local pid. For example, with
+// pid_offset = 4 and num_pids = 2:
+//   scf.if (pid >= 4 && pid < 6) { <body with local_pid = pid - 4> }
+class XTilePhaseToScfIf : public mlir::OpRewritePattern<xtile::PhaseOp> {
+ public:
+  using OpRewritePattern::OpRewritePattern;
+
+  mlir::LogicalResult matchAndRewrite(
+      xtile::PhaseOp phase_op, mlir::PatternRewriter& rewriter) const override {
+    auto entry_op = phase_op->getParentOfType<xtile::EntryFuncOp>();
+    if (!entry_op) {
+      return rewriter.notifyMatchFailure(phase_op, "not in an entry function");
+    }
+    // The verifier keeps pid_offset + num_pids within i32.
+    const int32_t pid_offset = phase_op.getPidOffset();
+    const int32_t num_pids = phase_op.getNumPids();
+    mlir::ImplicitLocOpBuilder b(phase_op.getLoc(), rewriter);
+    mlir::Value pid = entry_op.getProgramId();
+    const int32_t pid_end = pid_offset + num_pids;
+    mlir::Value offset = ma::ConstantIndexOp::create(b, pid_offset);
+    mlir::Value in_range = ma::AndIOp::create(
+        b, ma::CmpIOp::create(b, ma::CmpIPredicate::sge, pid, offset),
+        ma::CmpIOp::create(b, ma::CmpIPredicate::slt, pid,
+                           ma::ConstantIndexOp::create(b, pid_end)));
+    auto if_op = mlir::scf::IfOp::create(b, in_range, /*withElseRegion=*/false);
+    b.setInsertionPoint(if_op.thenYield());
+    mlir::Value local_pid = ma::SubIOp::create(b, pid, offset);
+    rewriter.inlineBlockBefore(phase_op.getBody(), if_op.thenYield(),
+                               local_pid);
+    rewriter.eraseOp(phase_op);
+    return mlir::success();
+  }
+};
+
 // Runs one greedy rewrite over `module` with `Patterns`, each built from the
 // context and `args`.
 template <typename... Patterns, typename... Args>
@@ -558,8 +593,8 @@ class TritonXLALowerXTilePass
     if (mlir::failed(
             ApplyPatterns<XTileSelectBufferToTriton, XTileExtractToTriton,
                           XTileInsertToTriton, XTileMaskToTriton,
-                          XTileKernelEpochToTriton, FoldIntoMemrefToPtr>(
-                module)) ||
+                          XTileKernelEpochToTriton, XTilePhaseToScfIf,
+                          FoldIntoMemrefToPtr>(module)) ||
         mlir::failed(
             ApplyPatterns<XTileBarrierToTriton>(module, num_barriers)) ||
         mlir::failed(ApplyPatterns<XTileEntryToTriton>(module))) {

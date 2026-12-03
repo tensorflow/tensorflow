@@ -396,8 +396,8 @@ def PhaseOp : XTile_Op<"phase", [
     ```
   }];
   let arguments = (ins
-    ConfinedAttr<I64Attr, [IntNonNegative]>:$pid_offset,
-    ConfinedAttr<I64Attr, [IntPositive]>:$num_pids,
+    ConfinedAttr<I32Attr, [IntNonNegative]>:$pid_offset,
+    ConfinedAttr<I32Attr, [IntPositive]>:$num_pids,
     OptionalAttr<TypedArrayAttrBase<DenseI64ArrayAttr,
         "list of tile sizes, one per root">>:$output_tiles,
     OptionalAttr<ConfinedAttr<I64Attr, [IntPositive]>>:$num_tiles_per_pid
