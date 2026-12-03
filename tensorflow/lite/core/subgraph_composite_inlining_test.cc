@@ -13,6 +13,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 #include <cstddef>
+#include <cstdint>
 #include <cstdlib>
 #include <initializer_list>
 #include <memory>
@@ -25,20 +26,29 @@ limitations under the License.
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include "absl/types/span.h"
+#include "flatbuffers/buffer.h"  // from @flatbuffers
+#include "flatbuffers/flatbuffer_builder.h"  // from @flatbuffers
+#include "flatbuffers/vector.h"  // from @flatbuffers
 #include "tensorflow/lite/array.h"
 #include "tensorflow/lite/builtin_ops.h"
 #include "tensorflow/lite/c/c_api_types.h"
 #include "tensorflow/lite/c/common.h"
 #include "tensorflow/lite/core/c/builtin_op_data.h"
+#include "tensorflow/lite/core/interpreter_builder.h"
+#include "tensorflow/lite/core/kernels/register.h"
 #include "tensorflow/lite/core/model_building.h"
+#include "tensorflow/lite/core/subgraph.h"
 #include "tensorflow/lite/interpreter.h"
 #include "tensorflow/lite/interpreter_options.h"
 #include "tensorflow/lite/kernels/internal/tensor_ctypes.h"
 #include "tensorflow/lite/kernels/kernel_util.h"
 #include "tensorflow/lite/kernels/subgraph_test_util.h"
 #include "tensorflow/lite/kernels/test_util.h"
+#include "tensorflow/lite/model_builder.h"
 #include "tensorflow/lite/schema/schema_generated.h"
+#include "tensorflow/lite/testing/util.h"
 #include "tensorflow/lite/util.h"
+#include "tensorflow/lite/version.h"
 
 using testing::Contains;
 using testing::StrEq;
@@ -793,6 +803,174 @@ TEST_F(CompositeInliningTest, InliningNoDataNodeWorks) {
   ASSERT_EQ(interpreter_.AllocateTensors(), kTfLiteOk);
 
   EXPECT_THAT(GetOpRegistration(0), IsOp(BuiltinOperator_TRANSPOSE));
+}
+
+// Builds a 2-subgraph FlatBuffer model where subgraph 0 contains a
+// STABLEHLO_COMPOSITE("supported") pointing to subgraph 1, and subgraph 1
+// contains an intermediate FLOAT32 tensor with `intermediate_dims`.
+std::vector<uint8_t> BuildCompositeModelFlatBuffer(
+    const std::vector<int32_t>& intermediate_dims,
+    bool expose_decomp_as_signature = false) {
+  flatbuffers::FlatBufferBuilder fbb;
+  auto empty_buf = CreateBuffer(fbb);
+  auto buffers = fbb.CreateVector({empty_buf});
+
+  auto op_code_composite =
+      CreateOperatorCode(fbb, 0, 0, 1, BuiltinOperator_STABLEHLO_COMPOSITE);
+  auto op_code_abs = CreateOperatorCode(fbb, 0, 0, 1, BuiltinOperator_ABS);
+  auto op_codes = fbb.CreateVector({op_code_composite, op_code_abs});
+
+  // Subgraph 0: input [1, 4] -> STABLEHLO_COMPOSITE(decomp=1) -> output [1, 4].
+  auto sg0_t0 = CreateTensor(fbb, fbb.CreateVector<int32_t>({1, 4}),
+                             TensorType_FLOAT32, 0, fbb.CreateString("in"));
+  auto sg0_t1 = CreateTensor(fbb, fbb.CreateVector<int32_t>({1, 4}),
+                             TensorType_FLOAT32, 0, fbb.CreateString("out"));
+  auto sg0_inputs = fbb.CreateVector<int32_t>({0});
+  auto sg0_outputs = fbb.CreateVector<int32_t>({1});
+  auto comp_opts = CreateStableHLOCompositeOptions(
+      fbb, fbb.CreateString("supported"), /*decomposition_subgraph_index=*/1,
+      fbb.CreateVector<uint8_t>({}));
+  OperatorBuilder op_builder(fbb);
+  op_builder.add_opcode_index(0);
+  op_builder.add_inputs(sg0_inputs);
+  op_builder.add_outputs(sg0_outputs);
+  op_builder.add_builtin_options_2_type(
+      BuiltinOptions2_StableHLOCompositeOptions);
+  op_builder.add_builtin_options_2(comp_opts.Union());
+  auto sg0_op = op_builder.Finish();
+  auto sg0 = CreateSubGraph(
+      fbb, fbb.CreateVector({sg0_t0, sg0_t1}), fbb.CreateVector<int32_t>({0}),
+      fbb.CreateVector<int32_t>({1}), fbb.CreateVector({sg0_op}),
+      fbb.CreateString("main"));
+
+  // Subgraph 1: input [1, 4] -> ABS -> intermediate (`intermediate_dims`) ->
+  // ABS -> output [1, 4].
+  auto sg1_t0 = CreateTensor(fbb, fbb.CreateVector<int32_t>({1, 4}),
+                             TensorType_FLOAT32, 0, fbb.CreateString("d_in"));
+  auto sg1_t1 = CreateTensor(fbb, fbb.CreateVector<int32_t>(intermediate_dims),
+                             TensorType_FLOAT32, 0, fbb.CreateString("d_mid"));
+  auto sg1_t2 = CreateTensor(fbb, fbb.CreateVector<int32_t>({1, 4}),
+                             TensorType_FLOAT32, 0, fbb.CreateString("d_out"));
+  auto sg1_op0 =
+      CreateOperator(fbb, /*opcode_index=*/1, fbb.CreateVector<int32_t>({0}),
+                     fbb.CreateVector<int32_t>({1}));
+  auto sg1_op1 =
+      CreateOperator(fbb, /*opcode_index=*/1, fbb.CreateVector<int32_t>({1}),
+                     fbb.CreateVector<int32_t>({2}));
+  auto sg1 = CreateSubGraph(
+      fbb, fbb.CreateVector({sg1_t0, sg1_t1, sg1_t2}),
+      fbb.CreateVector<int32_t>({0}), fbb.CreateVector<int32_t>({2}),
+      fbb.CreateVector({sg1_op0, sg1_op1}), fbb.CreateString("decomp"));
+
+  flatbuffers::Offset<flatbuffers::Vector<flatbuffers::Offset<SignatureDef>>>
+      signatures = 0;
+  if (expose_decomp_as_signature) {
+    auto sig_in = CreateTensorMap(fbb, fbb.CreateString("x"), 0);
+    auto sig_out = CreateTensorMap(fbb, fbb.CreateString("y"), 2);
+    auto sig = CreateSignatureDef(fbb, fbb.CreateVector({sig_in}),
+                                  fbb.CreateVector({sig_out}),
+                                  fbb.CreateString("decomp_sig"),
+                                  /*subgraph_index=*/1);
+    signatures = fbb.CreateVector({sig});
+  }
+
+  auto model = CreateModel(fbb, TFLITE_SCHEMA_VERSION, op_codes,
+                           fbb.CreateVector({sg0, sg1}),
+                           fbb.CreateString("test"), buffers, 0, 0, signatures);
+  FinishModelBuffer(fbb, model);
+  return std::vector<uint8_t>(fbb.GetBufferPointer(),
+                              fbb.GetBufferPointer() + fbb.GetSize());
+}
+
+std::vector<int32_t> MakeOverflowingFloat32Dims() {
+  if (sizeof(size_t) == 8) {
+    return {1 << 30, 1 << 30, 4};
+  }
+  return {1 << 14, 1 << 14, 8};
+}
+
+TEST(CompositeBytesOverflowTest, AllowedWhenCompositeIsDelegated) {
+  const std::vector<uint8_t> fb =
+      BuildCompositeModelFlatBuffer(MakeOverflowingFloat32Dims());
+  auto model = FlatBufferModel::BuildFromBuffer(
+      reinterpret_cast<const char*>(fb.data()), fb.size());
+  ASSERT_NE(model, nullptr);
+
+  ops::builtin::BuiltinOpResolver resolver;
+  for (int64_t delegate_flags :
+       {kTfLiteDelegateFlagsAllowDynamicTensors,
+        kTfLiteDelegateFlagsHintFullyDelegatedToSingleDelegate}) {
+    InterpreterOptions options;
+    options.SetShloCompositeInlining(true);
+    std::unique_ptr<Interpreter> interpreter;
+    ASSERT_EQ(InterpreterBuilder(*model, resolver, &options)(&interpreter),
+              kTfLiteOk);
+    ASSERT_NE(interpreter, nullptr);
+    ASSERT_EQ(interpreter->subgraphs_size(), 2);
+
+    Subgraph* decomp = interpreter->subgraph(1);
+    EXPECT_TRUE(decomp->HasBytesOverflowTensor());
+    EXPECT_EQ(decomp->tensor(1)->bytes, 0);
+
+    auto delegate = CompositeDelegate::Build();
+    delegate->flags = delegate_flags;
+    reinterpret_cast<CompositeDelegate*>(delegate->data_)
+        ->AddSupportedComposite({"supported"});
+    // Interpreter-level delegation delegates subgraph 0 and skips subgraph 1.
+    ASSERT_EQ(interpreter->ModifyGraphWithDelegate(std::move(delegate)),
+              kTfLiteOk);
+    ASSERT_EQ(interpreter->AllocateTensors(), kTfLiteOk);
+    ASSERT_EQ(interpreter->Invoke(), kTfLiteOk);
+    // Direct allocation of the overflowing decomposition subgraph must fail.
+    EXPECT_EQ(decomp->AllocateTensors(), kTfLiteError);
+  }
+}
+
+TEST(CompositeBytesOverflowTest, FailsWhenInlinedOrExecutedDirectly) {
+  const std::vector<uint8_t> fb =
+      BuildCompositeModelFlatBuffer(MakeOverflowingFloat32Dims());
+  auto model = FlatBufferModel::BuildFromBuffer(
+      reinterpret_cast<const char*>(fb.data()), fb.size());
+  ASSERT_NE(model, nullptr);
+
+  ops::builtin::BuiltinOpResolver resolver;
+  for (bool enable_inlining : {true, false}) {
+    InterpreterOptions options;
+    options.SetShloCompositeInlining(enable_inlining);
+    std::unique_ptr<Interpreter> interpreter;
+    ASSERT_EQ(InterpreterBuilder(*model, resolver, &options)(&interpreter),
+              kTfLiteOk);
+    ASSERT_NE(interpreter, nullptr);
+    EXPECT_EQ(interpreter->AllocateTensors(), kTfLiteError);
+  }
+}
+
+TEST(CompositeBytesOverflowTest, NonCompositeAndNegativeDimsStillFailBuild) {
+  ops::builtin::BuiltinOpResolver resolver;
+  {
+    const std::vector<uint8_t> fb = BuildCompositeModelFlatBuffer(
+        MakeOverflowingFloat32Dims(), /*expose_decomp_as_signature=*/true);
+    TestErrorReporter reporter;
+    auto model = FlatBufferModel::BuildFromBuffer(
+        reinterpret_cast<const char*>(fb.data()), fb.size(), &reporter);
+    ASSERT_NE(model, nullptr);
+    std::unique_ptr<Interpreter> interpreter;
+    EXPECT_EQ(InterpreterBuilder(*model, resolver)(&interpreter), kTfLiteError);
+    EXPECT_THAT(reporter.error_messages(),
+                testing::HasSubstr("BytesRequired number of bytes overflowed"));
+  }
+  {
+    const std::vector<uint8_t> fb = BuildCompositeModelFlatBuffer({-1, 4});
+    TestErrorReporter reporter;
+    auto model = FlatBufferModel::BuildFromBuffer(
+        reinterpret_cast<const char*>(fb.data()), fb.size(), &reporter);
+    ASSERT_NE(model, nullptr);
+    std::unique_ptr<Interpreter> interpreter;
+    EXPECT_EQ(InterpreterBuilder(*model, resolver)(&interpreter), kTfLiteError);
+    EXPECT_THAT(
+        reporter.error_messages(),
+        testing::HasSubstr("BytesRequired number of elements overflowed"));
+  }
 }
 
 }  // namespace
