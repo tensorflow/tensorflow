@@ -1519,9 +1519,10 @@ HloInstruction* ExchangeHaloCompact(
   // represented as a pair (shard_ordinal, offset in halos[shard_ordinal]).
   std::vector<std::vector<std::pair<int64_t, int64_t>>> src_to_dst(shard_count);
   {
-    // At each offset, unless all shards have padding data, we limit the size of
-    // the paddings to input_shard_size so that they don't force to pad the
-    // non-padding buffers too much.
+    // At each offset, unless all shards only have trailing padding data left,
+    // we limit the size of the paddings to input_shard_size so that they don't
+    // force to pad the non-padding buffers too much or widen intermediate
+    // concat pieces ahead of subsequent halos on other shards.
     std::vector<std::vector<Halo>> halos2(shard_count);
     std::vector<int64_t> next_halo_idx(halos2.size(), 0);
     while (true) {
@@ -1531,7 +1532,8 @@ HloInstruction* ExchangeHaloCompact(
         if (next_halo_idx[i] >= halos[i].size()) {
           continue;
         }
-        if (halos[i][next_halo_idx[i]].cp_idx != kPaddingShard) {
+        if (halos[i][next_halo_idx[i]].cp_idx != kPaddingShard ||
+            next_halo_idx[i] + 1 < halos[i].size()) {
           all_padding = false;
         }
         empty = false;
