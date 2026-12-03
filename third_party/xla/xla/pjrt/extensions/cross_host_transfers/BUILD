@@ -81,6 +81,16 @@ xla_cc_test(
 xla_test(
     name = "pjrt_c_api_cross_host_transfers_extension_gpu_test",
     srcs = ["pjrt_c_api_cross_host_transfers_extension_gpu_test.cc"],
+    backend_env = {
+        gpu: {
+            # Due to b/590583645.
+            "XLA_FLAGS": "--xla_gpu_memory_fraction_policy=0.1",
+        }
+        for gpu in [
+            "gb300",
+            "vr_nvl72",
+        ]
+    },
     backend_tags = {gpu: [
         "multi_gpu",
         "no_oss",

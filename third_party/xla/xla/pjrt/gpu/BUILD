@@ -585,6 +585,16 @@ xla_test(
 xla_test(
     name = "se_gpu_pjrt_client_multi_gpu_test",
     srcs = ["se_gpu_pjrt_client_multi_gpu_test.cc"],
+    backend_env = {
+        gpu: {
+            # Due to b/590583645.
+            "XLA_FLAGS": "--xla_gpu_memory_fraction_policy=0.1",
+        }
+        for gpu in [
+            "gb300",
+            "vr_nvl72",
+        ]
+    },
     backends = GPU_DEFAULT_BACKENDS,
     shard_count = 3,
     tags = [
