@@ -308,8 +308,7 @@ absl::Status LinkAndOptimizeModule(
       auto target_library_info_impl =
           std::make_unique<llvm::TargetLibraryInfoImpl>(
               target_machine->getTargetTriple());
-      target_library_info_impl->addVectorizableFunctions(
-          intrinsic_lib.Vectorizations());
+      intrinsic_lib.AddVectorizableFunctions(*target_library_info_impl);
       fam.registerPass([&] {
         return llvm::TargetLibraryAnalysis(*target_library_info_impl);
       });

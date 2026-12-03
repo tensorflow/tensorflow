@@ -1,16 +1,1401 @@
 Auto generated patch. Do not edit or delete it, even if empty.
-diff -ruN --strip-trailing-cr a/llvm/test/ThinLTO/X86/devirt_speculative.ll b/llvm/test/ThinLTO/X86/devirt_speculative.ll
---- a/llvm/test/ThinLTO/X86/devirt_speculative.ll
-+++ b/llvm/test/ThinLTO/X86/devirt_speculative.ll
-@@ -47,7 +47,7 @@
- ; RUN:   | FileCheck %s --check-prefix=DIST
+diff -ruN --strip-trailing-cr a/libc/cmake/modules/LLVMLibCCompileOptionRules.cmake b/libc/cmake/modules/LLVMLibCCompileOptionRules.cmake
+--- a/libc/cmake/modules/LLVMLibCCompileOptionRules.cmake
++++ b/libc/cmake/modules/LLVMLibCCompileOptionRules.cmake
+@@ -126,6 +126,7 @@
  
- ; Index based WPD, legacy ThinLTOCodeGenerator
--; RUN: llvm-lto -thinlto-action=run -devirtualize-speculatively %t6.o --thinlto-save-temps=%t8. --pass-remarks=. --exported-symbol=test --exported-symbol=_ZN1A1fEv --exported-symbol=_ZTV1A 2>&1 | FileCheck %s --check-prefix=REMARK
-+; RUN: llvm-lto -thinlto-action=run -lto-discard-value-names=false -devirtualize-speculatively %t6.o --thinlto-save-temps=%t8. --pass-remarks=. --exported-symbol=test --exported-symbol=_ZN1A1fEv --exported-symbol=_ZTV1A 2>&1 | FileCheck %s --check-prefix=REMARK
- ; RUN: llvm-dis %t8.0.4.opt.bc -o - | FileCheck %s
+   libc_add_definition(config_options "LIBC_COPT_STRING_LENGTH_IMPL=${LIBC_CONF_STRING_LENGTH_IMPL}")
+   libc_add_definition(config_options "LIBC_COPT_FIND_FIRST_CHARACTER_IMPL=${LIBC_CONF_FIND_FIRST_CHARACTER_IMPL}")
++  libc_add_definition(config_options "LIBC_COPT_STRCMP_IMPL=${LIBC_CONF_STRCMP_IMPL}")
  
- ; INDEX: wpdRes: (kind: speculative, singleImplName: "_ZN1A1fEv")
+   if(LIBC_CONF_MEMSET_X86_USE_SOFTWARE_PREFETCHING)
+     libc_add_definition(config_options "LIBC_COPT_MEMSET_X86_USE_SOFTWARE_PREFETCHING")
+diff -ruN --strip-trailing-cr a/libc/config/config.json b/libc/config/config.json
+--- a/libc/config/config.json
++++ b/libc/config/config.json
+@@ -102,6 +102,10 @@
+       "value": "element",
+       "doc": "Selects the implementation for find-first-character-related functions: 'element', 'word', 'clang_vector', or 'arch_vector'."
+     },
++    "LIBC_CONF_STRCMP_IMPL": {
++      "value": "element",
++      "doc": "Selects the implementation for strcmp: 'element' or 'clang_vector'."
++    },
+     "LIBC_CONF_MEMSET_X86_USE_SOFTWARE_PREFETCHING": {
+       "value": false,
+       "doc": "Inserts prefetch for write instructions (PREFETCHW) for memset on x86 to recover performance when hardware prefetcher is disabled."
+diff -ruN --strip-trailing-cr a/libc/src/string/memory_utils/CMakeLists.txt b/libc/src/string/memory_utils/CMakeLists.txt
+--- a/libc/src/string/memory_utils/CMakeLists.txt
++++ b/libc/src/string/memory_utils/CMakeLists.txt
+@@ -90,6 +90,17 @@
+   inline_strcmp
+   HDRS
+     inline_strcmp.h
++    generic/inline_strcmp.h
++  DEPENDS
++    libc.hdr.stdint_proxy
++    libc.src.__support.common
++    libc.src.__support.CPP.algorithm
++    libc.src.__support.CPP.bit
++    libc.src.__support.CPP.optional
++    libc.src.__support.CPP.simd
++    libc.src.__support.macros.attributes
++    libc.src.__support.macros.config
++    libc.src.__support.macros.optimization
+ )
+ 
+ add_header_library(
+diff -ruN --strip-trailing-cr a/libc/src/string/memory_utils/generic/inline_strcmp.h b/libc/src/string/memory_utils/generic/inline_strcmp.h
+--- a/libc/src/string/memory_utils/generic/inline_strcmp.h
++++ b/libc/src/string/memory_utils/generic/inline_strcmp.h
+@@ -0,0 +1,213 @@
++//===----------------------------------------------------------------------===//
++//
++// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
++// See https://llvm.org/LICENSE.txt for license information.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++///
++/// \file
++/// fast clang_vector based strcmp implementation.
++///
++//===----------------------------------------------------------------------===//
++
++#ifndef LLVM_LIBC_SRC_STRING_MEMORY_UTILS_GENERIC_INLINE_STRCMP_H
++#define LLVM_LIBC_SRC_STRING_MEMORY_UTILS_GENERIC_INLINE_STRCMP_H
++
++#include "hdr/stdint_proxy.h"
++#include "src/__support/CPP/algorithm.h"
++#include "src/__support/CPP/bit.h"
++#include "src/__support/CPP/optional.h"
++#include "src/__support/CPP/simd.h"
++#include "src/__support/common.h"
++#include "src/__support/macros/attributes.h"
++#include "src/__support/macros/config.h"
++#include "src/__support/macros/optimization.h"
++
++#include <stddef.h>
++
++namespace LIBC_NAMESPACE_DECL {
++namespace clang_vector {
++
++using vec_ty = cpp::simd<unsigned char>;
++using mask_ty = cpp::simd_mask<unsigned char>;
++
++LIBC_INLINE_VAR constexpr size_t VEC_SIZE = sizeof(vec_ty);
++LIBC_INLINE_VAR constexpr size_t LOOP_UNROLL_FACTOR = 4;
++LIBC_INLINE_VAR constexpr size_t LOOP_BLOCK_SIZE =
++    LOOP_UNROLL_FACTOR * VEC_SIZE;
++
++LIBC_NO_SANITIZE_OOB_ACCESS LIBC_INLINE static mask_ty
++are_equal_and_nonzero(const unsigned char *lhs, const unsigned char *rhs) {
++  constexpr vec_ty zero = 0;
++  vec_ty a = cpp::load<vec_ty>(lhs, /*aligned=*/false);
++  vec_ty b = cpp::load<vec_ty>(rhs, /*aligned=*/false);
++  return (a == b) & ~(a == zero);
++}
++
++// Returns the comparison result for a single vector width, assuming
++// that at least one lane is zero/not equal.
++LIBC_INLINE static int cmp_return_diff(const unsigned char *lhs,
++                                       const unsigned char *rhs,
++                                       mask_ty eq_and_nonzero) {
++  using bitmask_t = cpp::simd_bitmask<unsigned char>;
++  uint64_t stop_bits = static_cast<uint64_t>(
++      static_cast<bitmask_t>(~cpp::to_bitmask(eq_and_nonzero)));
++  size_t idx = static_cast<size_t>(cpp::countr_zero(stop_bits));
++  return static_cast<int>(lhs[idx]) - static_cast<int>(rhs[idx]);
++}
++
++// Performs n bytes of comparison and returns an optional representing whether
++// there was a comparison, and if so, what the value of the comparison was. This
++// is used for aligning up to page boundaries.
++LIBC_INLINE static cpp::optional<int>
++cmp_scalar_n(const unsigned char *lhs, const unsigned char *rhs, size_t n) {
++  LIBC_LOOP_NOUNROLL
++  for (size_t i = 0; i < n; ++i) {
++    unsigned char lc = lhs[i];
++    unsigned char rc = rhs[i];
++    if (lc != rc || lc == 0)
++      return static_cast<int>(lc) - static_cast<int>(rc);
++  }
++  return cpp::nullopt;
++}
++
++// Compares LOOP_BLOCK_SIZE (4 * VEC_SIZE) bytes per iteration while at least
++// LOOP_BLOCK_SIZE bytes remain before either pointer's page boundary. Uses
++// unsigned min reduction to perform a single null check per 4-vector block.
++LIBC_NO_SANITIZE_OOB_ACCESS LIBC_ALWAYS_INLINE static cpp::optional<int>
++cmp_block_loop(const unsigned char *&lhs, const unsigned char *&rhs,
++               size_t &safe_bytes) {
++  LIBC_LOOP_NOUNROLL
++  while (safe_bytes >= LOOP_BLOCK_SIZE) {
++    vec_ty a0 = cpp::load<vec_ty>(lhs, /*aligned=*/false);
++    vec_ty b0 = cpp::load<vec_ty>(rhs, /*aligned=*/false);
++    vec_ty a1 = cpp::load<vec_ty>(lhs + VEC_SIZE, /*aligned=*/false);
++    vec_ty b1 = cpp::load<vec_ty>(rhs + VEC_SIZE, /*aligned=*/false);
++    vec_ty a2 = cpp::load<vec_ty>(lhs + 2 * VEC_SIZE, /*aligned=*/false);
++    vec_ty b2 = cpp::load<vec_ty>(rhs + 2 * VEC_SIZE, /*aligned=*/false);
++    vec_ty a3 = cpp::load<vec_ty>(lhs + 3 * VEC_SIZE, /*aligned=*/false);
++    vec_ty b3 = cpp::load<vec_ty>(rhs + 3 * VEC_SIZE, /*aligned=*/false);
++
++    auto eq = ((a0 == b0) & (a1 == b1)) & ((a2 == b2) & (a3 == b3));
++    vec_ty min_a = cpp::min(cpp::min(a0, a1), cpp::min(a2, a3));
++    constexpr vec_ty zero = 0;
++    mask_ty ok = eq & ~(min_a == zero);
++    if (LIBC_UNLIKELY(!cpp::all_of(ok))) {
++      LIBC_LOOP_UNROLL
++      for (size_t i = 0; i < LOOP_UNROLL_FACTOR; ++i) {
++        const unsigned char *l = lhs + i * VEC_SIZE;
++        const unsigned char *r = rhs + i * VEC_SIZE;
++        mask_ty m = are_equal_and_nonzero(l, r);
++        if (!cpp::all_of(m))
++          return cmp_return_diff(l, r, m);
++      }
++      __builtin_unreachable();
++    }
++    lhs += LOOP_BLOCK_SIZE;
++    rhs += LOOP_BLOCK_SIZE;
++    safe_bytes -= LOOP_BLOCK_SIZE;
++  }
++  return cpp::nullopt;
++}
++
++LIBC_NO_SANITIZE_OOB_ACCESS LIBC_ALWAYS_INLINE int strcmp(const char *left,
++                                                          const char *right) {
++  constexpr size_t min_page_size = 4096;
++  static_assert(cpp::has_single_bit(min_page_size) &&
++                    cpp::has_single_bit(LOOP_BLOCK_SIZE) &&
++                    min_page_size % LOOP_BLOCK_SIZE == 0,
++                "4x vector block must cleanly divide a page.");
++
++  const unsigned char *orig_lhs = reinterpret_cast<const unsigned char *>(left);
++  const unsigned char *lhs = orig_lhs;
++  const unsigned char *rhs = reinterpret_cast<const unsigned char *>(right);
++
++  constexpr uintptr_t page_mask = min_page_size - 1;
++  const uintptr_t page_offset_or =
++      (reinterpret_cast<uintptr_t>(lhs) | reinterpret_cast<uintptr_t>(rhs)) &
++      page_mask;
++
++  // Fast path for short-to-medium strings (up to 4 * VEC_SIZE bytes) with
++  // per-vector page headroom checks. We use the or of the two page offsets
++  // as it is a cheap way to guarantee that both sides fit into the page
++  // with rare (harmless) false negatives.
++  size_t step;
++  if (LIBC_LIKELY(page_offset_or <= min_page_size - VEC_SIZE)) {
++    size_t checked = 0;
++    LIBC_LOOP_UNROLL
++    for (size_t i = 0; i < LOOP_UNROLL_FACTOR; ++i) {
++      if (i > 0 &&
++          LIBC_UNLIKELY(page_offset_or > min_page_size - (i + 1) * VEC_SIZE))
++        break;
++      const unsigned char *l = lhs + i * VEC_SIZE;
++      const unsigned char *r = rhs + i * VEC_SIZE;
++      mask_ty eq_and_nonzero = are_equal_and_nonzero(l, r);
++      if (LIBC_LIKELY(!cpp::all_of(eq_and_nonzero)))
++        return cmp_return_diff(l, r, eq_and_nonzero);
++      checked += VEC_SIZE;
++    }
++    step = checked - (reinterpret_cast<uintptr_t>(lhs) & (VEC_SIZE - 1));
++  } else {
++    // Cold path: at least one pointer is within VEC_SIZE of a page boundary,
++    // run a scalar loop until we are aligned.
++    size_t lhs_rem =
++        min_page_size - (reinterpret_cast<uintptr_t>(lhs) & page_mask);
++    size_t rhs_rem =
++        min_page_size - (reinterpret_cast<uintptr_t>(rhs) & page_mask);
++    size_t n = cpp::min(cpp::min(lhs_rem, rhs_rem), VEC_SIZE);
++    if (auto diff = cmp_scalar_n(lhs, rhs, n))
++      return *diff;
++    step = n;
++  }
++
++  lhs += step;
++  rhs += step;
++
++  // Page-chunked 4x-unrolled main loop.
++  for (;;) {
++    size_t lhs_to_page =
++        min_page_size - (reinterpret_cast<uintptr_t>(lhs) & page_mask);
++    size_t rhs_to_page =
++        min_page_size - (reinterpret_cast<uintptr_t>(rhs) & page_mask);
++    size_t safe_bytes = cpp::min(lhs_to_page, rhs_to_page);
++
++    // Run the main loop until we run out of safe bytes and need to realign
++    // to a page boundary.
++    if (auto diff = cmp_block_loop(lhs, rhs, safe_bytes))
++      return *diff;
++
++    // While safe_bytes is less than the main loop stride but bigger than the
++    // vector size, we can do vector comparisons.
++    while (safe_bytes >= VEC_SIZE) {
++      mask_ty eq_and_nonzero = are_equal_and_nonzero(lhs, rhs);
++      if (LIBC_UNLIKELY(!cpp::all_of(eq_and_nonzero)))
++        return cmp_return_diff(lhs, rhs, eq_and_nonzero);
++      lhs += VEC_SIZE;
++      rhs += VEC_SIZE;
++      safe_bytes -= VEC_SIZE;
++    }
++
++    // Now we are guaranteed to have less safe bytes than a vector width. Use
++    // vectors that overlap with already checked regions when possible,
++    // otherwise fallback to scalar comparison until we are aligned again.
++    if (safe_bytes > 0) {
++      if (LIBC_LIKELY(static_cast<size_t>(lhs - orig_lhs) >= VEC_SIZE)) {
++        size_t back = VEC_SIZE - safe_bytes;
++        mask_ty eq_and_nonzero = are_equal_and_nonzero(lhs - back, rhs - back);
++        if (LIBC_UNLIKELY(!cpp::all_of(eq_and_nonzero)))
++          return cmp_return_diff(lhs - back, rhs - back, eq_and_nonzero);
++      } else {
++        if (auto diff = cmp_scalar_n(lhs, rhs, safe_bytes))
++          return *diff;
++      }
++      lhs += safe_bytes;
++      rhs += safe_bytes;
++    }
++  }
++}
++
++} // namespace clang_vector
++} // namespace LIBC_NAMESPACE_DECL
++
++#endif // LLVM_LIBC_SRC_STRING_MEMORY_UTILS_GENERIC_INLINE_STRCMP_H
+diff -ruN --strip-trailing-cr a/libc/src/string/memory_utils/generic/inline_strlen.h b/libc/src/string/memory_utils/generic/inline_strlen.h
+--- a/libc/src/string/memory_utils/generic/inline_strlen.h
++++ b/libc/src/string/memory_utils/generic/inline_strlen.h
+@@ -63,12 +63,14 @@
+ 
+ // A find_first_character implementation for inputs less than the loop block
+ // size. It loads VecN vectors with the end of the last vector aligning
+-// with the end of the buffer passed in.
++// with the end of the buffer passed in. The last vector load can start
++// before s, so the caller needs to guarantee that [s + n - VEC_SIZE, s)
++// is readable and does not contain c.
+ template <size_t VecN>
+ LIBC_NO_SANITIZE_OOB_ACCESS LIBC_ALWAYS_INLINE static const void *
+ find_first_character_small(const unsigned char *s, cpp::simd<char> c,
+                            size_t n) {
+-  static_assert(VecN >= 2 && VecN <= LOOP_UNROLL_FACTOR);
++  static_assert(VecN >= 1 && VecN <= LOOP_UNROLL_FACTOR - 1);
+ 
+   const unsigned char *ptrs[VecN];
+   cpp::simd_mask<char> masks[VecN];
+@@ -80,11 +82,11 @@
+   masks[VecN - 1] =
+       cpp::load<cpp::simd<char>>(ptrs[VecN - 1], /*aligned=*/false) == c;
+ 
+-  cpp::simd_mask<char> combined = masks[0] | masks[1];
+-  if constexpr (VecN == 3)
+-    combined = combined | masks[2];
+-  else if constexpr (VecN == 4)
+-    combined = combined | (masks[2] | masks[3]);
++  cpp::simd_mask<char> combined = masks[0];
++  if constexpr (VecN == 2)
++    combined = combined | masks[1];
++  else if constexpr (VecN == 3)
++    combined = (combined | masks[1]) | masks[2];
+ 
+   if (cpp::any_of(combined)) {
+     for (size_t i = 0; i < VecN - 1; ++i)
+@@ -145,61 +147,66 @@
+ 
+   cpp::simd<char> c_byte = c;
+ 
+-  if (n <= LOOP_BLOCK_SIZE) {
+-    const uintptr_t page_offset =
+-        reinterpret_cast<uintptr_t>(s) & (min_page_size - 1);
++  const uintptr_t page_offset =
++      reinterpret_cast<uintptr_t>(s) & (min_page_size - 1);
++  const cpp::simd<char> *aligned = nullptr;
++  if (LIBC_LIKELY(page_offset <= min_page_size - VEC_SIZE)) {
++    cpp::simd_mask<char> m0 =
++        cpp::load<cpp::simd<char>>(s, /*aligned=*/false) == c_byte;
++    if (cpp::any_of(m0))
++      return calculate_find_first_character_return(
++          reinterpret_cast<const char *>(s), m0, n);
++    if (n <= VEC_SIZE)
++      return nullptr;
+     if (LIBC_LIKELY(page_offset <= min_page_size - LOOP_BLOCK_SIZE)) {
+-      if (n <= VEC_SIZE) {
+-        cpp::simd_mask<char> m0 =
+-            cpp::load<cpp::simd<char>>(s, /*aligned=*/false) == c_byte;
+-        return cpp::any_of(m0) ? calculate_find_first_character_return(
+-                                     reinterpret_cast<const char *>(s), m0, n)
+-                               : nullptr;
++      if (n <= LOOP_BLOCK_SIZE) {
++        if (n <= 2 * VEC_SIZE)
++          return find_first_character_small<1>(s + VEC_SIZE, c_byte,
++                                               n - VEC_SIZE);
++        if (n <= 3 * VEC_SIZE)
++          return find_first_character_small<2>(s + VEC_SIZE, c_byte,
++                                               n - VEC_SIZE);
++        return find_first_character_small<3>(s + VEC_SIZE, c_byte,
++                                             n - VEC_SIZE);
+       }
+-      if (n <= 2 * VEC_SIZE)
+-        return find_first_character_small<2>(s, c_byte, n);
+-      if (n <= 3 * VEC_SIZE)
+-        return find_first_character_small<3>(s, c_byte, n);
+-      return find_first_character_small<4>(s, c_byte, n);
++
++      if (const void *res =
++              find_first_character_small<3>(s + VEC_SIZE, c_byte, 3 * VEC_SIZE))
++        return res;
++
++      aligned = reinterpret_cast<const cpp::simd<char> *>(
++          __builtin_align_down(s + LOOP_BLOCK_SIZE, LOOP_BLOCK_SIZE));
++      n -= static_cast<size_t>(
++          reinterpret_cast<const unsigned char *>(aligned) - s);
+     }
+   }
+ 
+-  const cpp::simd<char> *loop_aligned;
+-  if (LOOP_BLOCK_SIZE <= 64 && n > LOOP_BLOCK_SIZE) {
+-    // Align s down to LOOP_BLOCK_SIZE; all 4 vectors lie on the same page.
+-    const cpp::simd<char> *block = reinterpret_cast<const cpp::simd<char> *>(
+-        __builtin_align_down(s, LOOP_BLOCK_SIZE));
+-    size_t offset =
+-        static_cast<size_t>(s - reinterpret_cast<const unsigned char *>(block));
+-    uint64_t combined = 0;
+-    for (size_t i = 0; i < LOOP_UNROLL_FACTOR; ++i) {
+-      cpp::simd_mask<char> m =
+-          cpp::load<cpp::simd<char>>(block + i, /*aligned=*/true) == c_byte;
+-      combined |= static_cast<uint64_t>(cpp::to_bitmask(m)) << (i * VEC_SIZE);
+-    }
+-    combined >>= offset;
+-    if (LIBC_UNLIKELY(combined != 0))
+-      return s + cpp::countr_zero(combined);
+-    n -= LOOP_BLOCK_SIZE - offset;
+-    loop_aligned = block + LOOP_UNROLL_FACTOR;
+-  } else {
+-    // Fallback for page-crossing small inputs or wide vectors (LOOP_BLOCK_SIZE
+-    // > 64): step aligned vectors until done or LOOP_BLOCK_SIZE-aligned.
++  if (LIBC_UNLIKELY(aligned == nullptr)) {
+     size_t alignment = alignof(cpp::simd<char>);
+-    const cpp::simd<char> *aligned = reinterpret_cast<const cpp::simd<char> *>(
+-        __builtin_align_down(s, alignment));
+-    size_t offset = static_cast<size_t>(
+-        s - reinterpret_cast<const unsigned char *>(aligned));
+-    cpp::simd_mask<char> cmp_v = shift_mask<unsigned char>(
+-        cpp::load<cpp::simd<char>>(aligned, /*aligned=*/true) == c_byte,
+-        offset);
+-    if (cpp::any_of(cmp_v))
+-      return calculate_find_first_character_return(
+-          reinterpret_cast<const char *>(s), cmp_v, n);
+-    if (n <= VEC_SIZE - offset)
+-      return nullptr;
+-    n -= VEC_SIZE - offset;
+-    ++aligned;
++    if (page_offset <= min_page_size - VEC_SIZE) {
++      // Near a page boundary: [s, s + VEC_SIZE) has no match, so aligning down
++      // s + VEC_SIZE keeps [aligned, s + VEC_SIZE) match-free without shifting.
++      aligned = reinterpret_cast<const cpp::simd<char> *>(
++          __builtin_align_down(s + VEC_SIZE, alignment));
++      n -= static_cast<size_t>(
++          reinterpret_cast<const unsigned char *>(aligned) - s);
++    } else {
++      aligned = reinterpret_cast<const cpp::simd<char> *>(
++          __builtin_align_down(s, alignment));
++      size_t offset = static_cast<size_t>(
++          s - reinterpret_cast<const unsigned char *>(aligned));
++      cpp::simd_mask<char> cmp_v = shift_mask<unsigned char>(
++          cpp::load<cpp::simd<char>>(aligned, /*aligned=*/true) == c_byte,
++          offset);
++      if (cpp::any_of(cmp_v))
++        return calculate_find_first_character_return(
++            reinterpret_cast<const char *>(s), cmp_v, n);
++      size_t checked = VEC_SIZE - offset;
++      if (n <= checked)
++        return nullptr;
++      n -= checked;
++      ++aligned;
++    }
+ 
+     while ((reinterpret_cast<uintptr_t>(aligned) & (LOOP_BLOCK_SIZE - 1)) !=
+            0) {
+@@ -213,9 +220,9 @@
+       n -= VEC_SIZE;
+       ++aligned;
+     }
+-    loop_aligned = aligned;
+   }
+-  return find_first_aligned_loop(loop_aligned, c_byte, n);
++
++  return find_first_aligned_loop(aligned, c_byte, n);
+ }
+ 
+ } // namespace clang_vector
+diff -ruN --strip-trailing-cr a/libc/src/string/strcmp.cpp b/libc/src/string/strcmp.cpp
+--- a/libc/src/string/strcmp.cpp
++++ b/libc/src/string/strcmp.cpp
+@@ -12,13 +12,36 @@
+ #include "src/__support/macros/config.h"
+ #include "src/string/memory_utils/inline_strcmp.h"
+ 
++#if LIBC_HAS_VECTOR_TYPE
++#include "src/string/memory_utils/generic/inline_strcmp.h"
++#endif
++
++#ifndef LIBC_COPT_STRCMP_IMPL
++#define LIBC_COPT_STRCMP_IMPL element
++#endif
++
+ namespace LIBC_NAMESPACE_DECL {
++namespace internal {
+ 
+-LLVM_LIBC_FUNCTION(int, strcmp, (const char *left, const char *right)) {
++namespace element {
++LIBC_INLINE int strcmp(const char *left, const char *right) {
+   auto comp = [](char l, char r) -> int {
+     return static_cast<unsigned char>(l) - static_cast<unsigned char>(r);
+   };
+   return inline_strcmp(left, right, comp);
+ }
++} // namespace element
++
++#if !LIBC_HAS_VECTOR_TYPE
++namespace clang_vector = element;
++#endif
++
++static constexpr auto &strcmp_impl = LIBC_COPT_STRCMP_IMPL::strcmp;
++
++} // namespace internal
++
++LLVM_LIBC_FUNCTION(int, strcmp, (const char *left, const char *right)) {
++  return internal::strcmp_impl(left, right);
++}
+ 
+ } // namespace LIBC_NAMESPACE_DECL
+diff -ruN --strip-trailing-cr a/libc/test/src/strings/wide_read_memory_test.cpp b/libc/test/src/strings/wide_read_memory_test.cpp
+--- a/libc/test/src/strings/wide_read_memory_test.cpp
++++ b/libc/test/src/strings/wide_read_memory_test.cpp
+@@ -177,5 +177,30 @@
+     }
+   });
+ }
++
++TEST_F(LlvmLibcWideAccessMemoryTest, FindFirstCharStopsBeforePageBoundary) {
++  static constexpr const void *(*kImpls[])(const unsigned char *, unsigned char,
++                                           size_t) = {
++      internal::element::find_first_character,
++      internal::word::find_first_character,
++#if LIBC_HAS_VECTOR_TYPE
++      clang_vector::find_first_character,
++#endif
++#ifdef LIBC_TARGET_ARCH_IS_X86
++      internal::arch_vector::find_first_character,
++#endif
++  };
++  inline_memset(page1_, 'a', page_size);
++  auto *end = reinterpret_cast<unsigned char *>(page2_);
++  end[-1] = 'b';
++  const void *expected = end - 1;
++  for (size_t dist = 1; dist <= kLargestTestVectorSize; ++dist) {
++    unsigned char *s = end - dist;
++    for (auto find_first_character : kImpls) {
++      ASSERT_EQ(find_first_character(s, 'b', dist + 1), expected);
++      ASSERT_EQ(find_first_character(s, 'b', page_size), expected);
++    }
++  }
++}
+ 
+ } // namespace LIBC_NAMESPACE_DECL
+diff -ruN --strip-trailing-cr a/libcxx/include/__iterator/iterator_traits.h b/libcxx/include/__iterator/iterator_traits.h
+--- a/libcxx/include/__iterator/iterator_traits.h
++++ b/libcxx/include/__iterator/iterator_traits.h
+@@ -37,7 +37,6 @@
+ #include <__type_traits/remove_const.h>
+ #include <__type_traits/remove_cv.h>
+ #include <__type_traits/remove_cvref.h>
+-#include <__type_traits/type_identity.h>
+ #include <__type_traits/void_t.h>
+ #include <__utility/declval.h>
+ 
+@@ -124,12 +123,21 @@
+     };
+ } // namespace __iterator_traits_detail
+ 
++template <class _Ip>
++concept __has_member_reference = requires { typename _Ip::reference; };
++
++template <class _Ip>
++concept __has_member_pointer = requires { typename _Ip::pointer; };
++
++template <class _Ip>
++concept __has_member_iterator_category = requires { typename _Ip::iterator_category; };
++
+ template <class _Ip>
+ concept __specifies_members = requires {
+   typename _Ip::value_type;
+   typename _Ip::difference_type;
+-  typename _Ip::reference;
+-  typename _Ip::iterator_category;
++  requires __has_member_reference<_Ip>;
++  requires __has_member_iterator_category<_Ip>;
+ };
+ 
+ template <class _Tp>
+@@ -139,34 +147,92 @@
+ concept __cpp17_input_iterator_missing_members =
+     __cpp17_iterator_missing_members<_Tp> && __iterator_traits_detail::__cpp17_input_iterator<_Tp>;
+ 
++// Otherwise, `pointer` names `void`.
++template <class>
++struct __iterator_traits_member_pointer_or_arrow_or_void {
++  using type _LIBCPP_NODEBUG = void;
++};
++
+ // [iterator.traits]/3.2.1
+-template <class _Iter>
+-using __iterator_traits_member_pointer_or_arrow_or_void_t _LIBCPP_NODEBUG = decltype([]<class _Ip = _Iter> {
+-  // If the `qualified-id I::pointer` is valid and denotes a type, `pointer` names that type.
+-  if constexpr (requires { typename _Ip::pointer; })
+-    return type_identity<_Ip>();
+-  // Otherwise, if `decltype(declval<I&>().operator->())` is well-formed, then `pointer` names that type.
+-  else if constexpr (requires(_Ip& __iter) { __iter.operator->(); })
+-    return type_identity<decltype(std::declval<_Ip&>().operator->())>();
+-  // Otherwise, `pointer` names `void`.
+-  else
+-    return type_identity<void>();
+-}())::type;
++// If the qualified-id `I::pointer` is valid and denotes a type, `pointer` names that type.
++template <__has_member_pointer _Ip>
++struct __iterator_traits_member_pointer_or_arrow_or_void<_Ip> {
++  using type _LIBCPP_NODEBUG = typename _Ip::pointer;
++};
++
++// Otherwise, if `decltype(declval<I&>().operator->())` is well-formed, then `pointer` names that
++// type.
++template <class _Ip>
++  requires requires(_Ip& __i) { __i.operator->(); } && (!__has_member_pointer<_Ip>)
++struct __iterator_traits_member_pointer_or_arrow_or_void<_Ip> {
++  using type _LIBCPP_NODEBUG = decltype(std::declval<_Ip&>().operator->());
++};
++
++// Otherwise, `reference` names `iter-reference-t<I>`.
++template <class _Ip>
++struct __iterator_traits_member_reference {
++  using type _LIBCPP_NODEBUG = iter_reference_t<_Ip>;
++};
++
++// [iterator.traits]/3.2.2
++// If the qualified-id `I::reference` is valid and denotes a type, `reference` names that type.
++template <__has_member_reference _Ip>
++struct __iterator_traits_member_reference<_Ip> {
++  using type _LIBCPP_NODEBUG = typename _Ip::reference;
++};
++
++// [iterator.traits]/3.2.3.4
++// input_iterator_tag
++template <class _Ip>
++struct __deduce_iterator_category {
++  using type _LIBCPP_NODEBUG = input_iterator_tag;
++};
++
++// [iterator.traits]/3.2.3.1
++// `random_access_iterator_tag` if `I` satisfies `cpp17-random-access-iterator`, or otherwise
++template <__iterator_traits_detail::__cpp17_random_access_iterator _Ip>
++struct __deduce_iterator_category<_Ip> {
++  using type _LIBCPP_NODEBUG = random_access_iterator_tag;
++};
++
++// [iterator.traits]/3.2.3.2
++// `bidirectional_iterator_tag` if `I` satisfies `cpp17-bidirectional-iterator`, or otherwise
++template <__iterator_traits_detail::__cpp17_bidirectional_iterator _Ip>
++struct __deduce_iterator_category<_Ip> {
++  using type _LIBCPP_NODEBUG = bidirectional_iterator_tag;
++};
++
++// [iterator.traits]/3.2.3.3
++// `forward_iterator_tag` if `I` satisfies `cpp17-forward-iterator`, or otherwise
++template <__iterator_traits_detail::__cpp17_forward_iterator _Ip>
++struct __deduce_iterator_category<_Ip> {
++  using type _LIBCPP_NODEBUG = forward_iterator_tag;
++};
++
++template <class _Ip>
++struct __iterator_traits_iterator_category : __deduce_iterator_category<_Ip> {};
+ 
+ // [iterator.traits]/3.2.3
+-template <class _Iter>
+-using __iterator_traits_iterator_category_t _LIBCPP_NODEBUG = decltype([]<class _It = _Iter> {
+-  if constexpr (requires { typename _It::iterator_category; })
+-    return typename _It::iterator_category();
+-  else if constexpr (!__iterator_traits_detail::__cpp17_forward_iterator<_It>)
+-    return input_iterator_tag();
+-  else if constexpr (!__iterator_traits_detail::__cpp17_bidirectional_iterator<_It>)
+-    return forward_iterator_tag();
+-  else if constexpr (!__iterator_traits_detail::__cpp17_random_access_iterator<_It>)
+-    return bidirectional_iterator_tag();
+-  else
+-    return random_access_iterator_tag();
+-}());
++// If the qualified-id `I::iterator-category` is valid and denotes a type, `iterator-category` names
++// that type.
++template <__has_member_iterator_category _Ip>
++struct __iterator_traits_iterator_category<_Ip> {
++  using type _LIBCPP_NODEBUG = typename _Ip::iterator_category;
++};
++
++// otherwise, it names void.
++template <class>
++struct __iterator_traits_difference_type {
++  using type _LIBCPP_NODEBUG = void;
++};
++
++// If the qualified-id `incrementable_traits<I>::difference_type` is valid and denotes a type, then
++// `difference_type` names that type;
++template <class _Ip>
++  requires requires { typename incrementable_traits<_Ip>::difference_type; }
++struct __iterator_traits_difference_type<_Ip> {
++  using type _LIBCPP_NODEBUG = typename incrementable_traits<_Ip>::difference_type;
++};
+ 
+ // [iterator.traits]/3.4
+ // Otherwise, `iterator_traits<I>` has no members by any of the above names.
+@@ -176,9 +242,6 @@
+ template <class _Tp>
+ using __pointer_member _LIBCPP_NODEBUG = typename _Tp::pointer;
+ 
+-template <class _Tp>
+-using __difference_type_member _LIBCPP_NODEBUG = typename _Tp::difference_type;
+-
+ // [iterator.traits]/3.1
+ // If `I` has valid ([temp.deduct]) member types `difference-type`, `value-type`, `reference`, and
+ // `iterator-category`, then `iterator-traits<I>` has the following publicly accessible members:
+@@ -196,11 +259,11 @@
+ // `iterator-traits<I>` has the following publicly accessible members:
+ template <__cpp17_input_iterator_missing_members _Ip>
+ struct __iterator_traits<_Ip> {
+-  using iterator_category = __iterator_traits_iterator_category_t<_Ip>;
++  using iterator_category = typename __iterator_traits_iterator_category<_Ip>::type;
+   using value_type        = typename indirectly_readable_traits<_Ip>::value_type;
+   using difference_type   = typename incrementable_traits<_Ip>::difference_type;
+-  using pointer           = __iterator_traits_member_pointer_or_arrow_or_void_t<_Ip>;
+-  using reference         = iter_reference_t<_Ip>;
++  using pointer           = typename __iterator_traits_member_pointer_or_arrow_or_void<_Ip>::type;
++  using reference         = typename __iterator_traits_member_reference<_Ip>::type;
+ };
+ 
+ // Otherwise, if `I` satisfies the exposition-only concept `cpp17-iterator`, then
+@@ -209,7 +272,7 @@
+ struct __iterator_traits<_Ip> {
+   using iterator_category = output_iterator_tag;
+   using value_type        = void;
+-  using difference_type   = __detected_or_t<void, __difference_type_member, incrementable_traits<_Ip>>;
++  using difference_type   = typename __iterator_traits_difference_type<_Ip>::type;
+   using pointer           = void;
+   using reference         = void;
+ };
+diff -ruN --strip-trailing-cr a/llvm/docs/LangRef.md b/llvm/docs/LangRef.md
+--- a/llvm/docs/LangRef.md
++++ b/llvm/docs/LangRef.md
+@@ -1565,9 +1565,7 @@
+ 
+     Additionally, it is possible to specify that some components are only
+     captured in certain locations. Currently only the return value (`ret`)
+-    and other (default) locations are supported. Components that are captured
+-    only through the return value require the function's return type to be a
+-    pointer.
++    and other (default) locations are supported.
+ 
+     The {ref}`pointer capture section <pointercapture>` discusses these semantics
+     in more detail.
+diff -ruN --strip-trailing-cr a/llvm/include/llvm/Analysis/LazyValueInfo.h b/llvm/include/llvm/Analysis/LazyValueInfo.h
+--- a/llvm/include/llvm/Analysis/LazyValueInfo.h
++++ b/llvm/include/llvm/Analysis/LazyValueInfo.h
+@@ -104,10 +104,9 @@
+     /// possibly be undef.
+     /// \p AssumeFrozen: use select conditions that may be undef, the range then
+     /// only holds after the value is frozen and its uses replaced.
+-    LLVM_ABI ConstantRange getConstantRangeAtUse(
+-        const Use &U, bool UndefAllowed,
+-        SmallVectorImpl<DbgVariableRecord *> *DebugUsers = nullptr,
+-        bool AssumeFrozen = false);
++    LLVM_ABI ConstantRange getConstantRangeAtUse(const Use &U,
++                                                 bool UndefAllowed,
++                                                 bool AssumeFrozen = false);
+ 
+     /// Determine whether the specified value is known to be a
+     /// constant on the specified edge.  Return null if not.
+diff -ruN --strip-trailing-cr a/llvm/include/llvm/IR/Attributes.h b/llvm/include/llvm/IR/Attributes.h
+--- a/llvm/include/llvm/IR/Attributes.h
++++ b/llvm/include/llvm/IR/Attributes.h
+@@ -1515,12 +1515,6 @@
+ /// Update min-legal-vector-width if it is in Attribute and less than Width.
+ LLVM_ABI void updateMinLegalVectorWidthAttr(Function &Fn, uint64_t Width);
+ 
+-/// Adjust the parameter attributes \p ParamAttrs for a function or call site
+-/// whose return type becomes \p RetTy. If the new return type is no longer a
+-/// pointer, a function parameter cannot be captured through the return value
+-/// anymore. Thus, strip the return-only components from its captures attribute.
+-[[nodiscard]] LLVM_ABI AttributeSet dropRetOnlyCaptureComponents(
+-    LLVMContext &C, AttributeSet ParamAttrs, Type *RetTy);
+ } // end namespace AttributeFuncs
+ 
+ } // end namespace llvm
+diff -ruN --strip-trailing-cr a/llvm/lib/Analysis/LazyValueInfo.cpp b/llvm/lib/Analysis/LazyValueInfo.cpp
+--- a/llvm/lib/Analysis/LazyValueInfo.cpp
++++ b/llvm/lib/Analysis/LazyValueInfo.cpp
+@@ -29,7 +29,6 @@
+ #include "llvm/IR/ConstantRange.h"
+ #include "llvm/IR/Constants.h"
+ #include "llvm/IR/DataLayout.h"
+-#include "llvm/IR/DebugInfo.h"
+ #include "llvm/IR/Dominators.h"
+ #include "llvm/IR/InstrTypes.h"
+ #include "llvm/IR/Instructions.h"
+@@ -493,10 +492,7 @@
+                                      BasicBlock *ToBB,
+                                      Instruction *CtxI = nullptr);
+ 
+-  ValueLatticeElement
+-  getValueAtUse(const Use &U,
+-                SmallVectorImpl<DbgVariableRecord *> *DebugUsers = nullptr,
+-                bool AssumeFrozen = false);
++  ValueLatticeElement getValueAtUse(const Use &U, bool AssumeFrozen = false);
+ 
+   /// Complete flush all previously computed values
+   void clear() {
+@@ -1889,9 +1885,8 @@
+   return *Result;
+ }
+ 
+-ValueLatticeElement LazyValueInfoImpl::getValueAtUse(
+-    const Use &U, SmallVectorImpl<DbgVariableRecord *> *DebugUsers,
+-    bool AssumeFrozen) {
++ValueLatticeElement LazyValueInfoImpl::getValueAtUse(const Use &U,
++                                                     bool AssumeFrozen) {
+   Value *V = U.get();
+   auto *CtxI = cast<Instruction>(U.getUser());
+   ValueLatticeElement VL = getValueInBlock(V, CtxI->getParent(), CtxI);
+@@ -1905,10 +1900,6 @@
+     std::optional<ValueLatticeElement> CondVal;
+     auto *CurrI = cast<Instruction>(CurrU->getUser());
+ 
+-    // Collect debug users of this value that isn't the starting value
+-    if (DebugUsers && CurrU != &U)
+-      findDbgUsers(CurrU->get(), *DebugUsers);
+-
+     // All instructions on the one-use chain between the original use and CurrI
+     // are speculatable and have a single user each, so they could be sunk to
+     // CurrI. This means information that holds at CurrI also holds for the
+@@ -2096,11 +2087,10 @@
+   return Result.asConstantRange(V->getType(), UndefAllowed);
+ }
+ 
+-ConstantRange LazyValueInfo::getConstantRangeAtUse(
+-    const Use &U, bool UndefAllowed,
+-    SmallVectorImpl<DbgVariableRecord *> *DebugUsers, bool AssumeFrozen) {
+-  ValueLatticeElement Result =
+-      getOrCreateImpl().getValueAtUse(U, DebugUsers, AssumeFrozen);
++ConstantRange LazyValueInfo::getConstantRangeAtUse(const Use &U,
++                                                   bool UndefAllowed,
++                                                   bool AssumeFrozen) {
++  ValueLatticeElement Result = getOrCreateImpl().getValueAtUse(U, AssumeFrozen);
+   return Result.asConstantRange(U->getType(), UndefAllowed);
+ }
+ 
+diff -ruN --strip-trailing-cr a/llvm/lib/IR/Attributes.cpp b/llvm/lib/IR/Attributes.cpp
+--- a/llvm/lib/IR/Attributes.cpp
++++ b/llvm/lib/IR/Attributes.cpp
+@@ -2881,15 +2881,3 @@
+       Fn.addFnAttr("min-legal-vector-width", llvm::utostr(Width));
+   }
+ }
+-
+-AttributeSet AttributeFuncs::dropRetOnlyCaptureComponents(
+-    LLVMContext &C, AttributeSet ParamAttrs, Type *RetTy) {
+-  if (RetTy->isPointerTy())
+-    return ParamAttrs;
+-  CaptureInfo CI = ParamAttrs.getCaptureInfo();
+-  if (capturesNothing(CI.getRetComponents() & ~CI.getOtherComponents()))
+-    return ParamAttrs;
+-  AttrBuilder B(C, ParamAttrs);
+-  B.addCapturesAttr(CaptureInfo(CI.getOtherComponents()));
+-  return AttributeSet::get(C, B);
+-}
+diff -ruN --strip-trailing-cr a/llvm/lib/IR/Verifier.cpp b/llvm/lib/IR/Verifier.cpp
+--- a/llvm/lib/IR/Verifier.cpp
++++ b/llvm/lib/IR/Verifier.cpp
+@@ -2703,14 +2703,6 @@
+       Check(i == FT->getNumParams() - 1,
+             "inalloca isn't on the last parameter!", V);
+     }
+-
+-    if (ArgAttrs.hasAttribute(Attribute::Captures)) {
+-      CaptureInfo CI = ArgAttrs.getCaptureInfo();
+-      bool HasRetOnlyCC =
+-          capturesAnything(CI.getRetComponents() & ~CI.getOtherComponents());
+-      Check(!HasRetOnlyCC || FT->getReturnType()->isPointerTy(),
+-            "Attribute 'captures(ret: ...)' requires a pointer return type", V);
+-    }
+   }
+ 
+   if (!Attrs.hasFnAttrs())
+diff -ruN --strip-trailing-cr a/llvm/lib/Target/ARM/ARMLatencyMutations.cpp b/llvm/lib/Target/ARM/ARMLatencyMutations.cpp
+--- a/llvm/lib/Target/ARM/ARMLatencyMutations.cpp
++++ b/llvm/lib/Target/ARM/ARMLatencyMutations.cpp
+@@ -18,7 +18,6 @@
+ #include "llvm/CodeGen/ScheduleDAG.h"
+ #include "llvm/CodeGen/ScheduleDAGMutation.h"
+ #include "llvm/CodeGen/TargetInstrInfo.h"
+-#include "llvm/Support/ManagedStatic.h"
+ #include <algorithm>
+ #include <array>
+ #include <initializer_list>
+@@ -63,38 +62,36 @@
+ 
+ public:
+   // Always available information
+-  unsigned getAddressOpMask(unsigned Op) const {
+-    return Info[Op].AddressOpMask;
+-  }
+-  bool hasBRegAddr(unsigned Op) const { return Info[Op].HasBRegAddr; }
+-  bool hasBRegAddrShift(unsigned Op) const { return Info[Op].HasBRegAddrShift; }
+-  bool isDivide(unsigned Op) const { return Info[Op].IsDivide; }
+-  bool isInlineShiftALU(unsigned Op) const { return Info[Op].IsInlineShiftALU; }
+-  bool isMultiply(unsigned Op) const { return Info[Op].IsMultiply; }
+-  bool isMVEIntMAC(unsigned Op) const { return Info[Op].IsMVEIntMAC; }
+-  bool isNonSubwordLoad(unsigned Op) const { return Info[Op].IsNonSubwordLoad; }
+-  bool isRev(unsigned Op) const { return Info[Op].IsRev; }
+-  bool isShift(unsigned Op) const { return Info[Op].IsShift; }
++  unsigned getAddressOpMask(unsigned Op) { return Info[Op].AddressOpMask; }
++  bool hasBRegAddr(unsigned Op) { return Info[Op].HasBRegAddr; }
++  bool hasBRegAddrShift(unsigned Op) { return Info[Op].HasBRegAddrShift; }
++  bool isDivide(unsigned Op) { return Info[Op].IsDivide; }
++  bool isInlineShiftALU(unsigned Op) { return Info[Op].IsInlineShiftALU; }
++  bool isMultiply(unsigned Op) { return Info[Op].IsMultiply; }
++  bool isMVEIntMAC(unsigned Op) { return Info[Op].IsMVEIntMAC; }
++  bool isNonSubwordLoad(unsigned Op) { return Info[Op].IsNonSubwordLoad; }
++  bool isRev(unsigned Op) { return Info[Op].IsRev; }
++  bool isShift(unsigned Op) { return Info[Op].IsShift; }
+ 
+   // information available if markDPConsumers is called.
+-  bool producesQP(unsigned Op) const { return Info[Op].ProducesQP; }
+-  bool producesDP(unsigned Op) const { return Info[Op].ProducesDP; }
+-  bool producesSP(unsigned Op) const { return Info[Op].ProducesSP; }
+-  bool consumesQP(unsigned Op) const { return Info[Op].ConsumesQP; }
+-  bool consumesDP(unsigned Op) const { return Info[Op].ConsumesDP; }
+-  bool consumesSP(unsigned Op) const { return Info[Op].ConsumesSP; }
++  bool producesQP(unsigned Op) { return Info[Op].ProducesQP; }
++  bool producesDP(unsigned Op) { return Info[Op].ProducesDP; }
++  bool producesSP(unsigned Op) { return Info[Op].ProducesSP; }
++  bool consumesQP(unsigned Op) { return Info[Op].ConsumesQP; }
++  bool consumesDP(unsigned Op) { return Info[Op].ConsumesDP; }
++  bool consumesSP(unsigned Op) { return Info[Op].ConsumesSP; }
+ 
+-  bool isMVEIntMACMatched(unsigned SrcOp, unsigned DstOp) const {
++  bool isMVEIntMACMatched(unsigned SrcOp, unsigned DstOp) {
+     return SrcOp == DstOp || Info[DstOp].MVEIntMACMatched == SrcOp;
+   }
+ 
+-  InstructionInformation();
++  InstructionInformation(const ARMBaseInstrInfo *TII);
+ 
+ protected:
+-  void markDPProducersConsumers();
++  void markDPProducersConsumers(const ARMBaseInstrInfo *TII);
+ };
+ 
+-InstructionInformation::InstructionInformation() {
++InstructionInformation::InstructionInformation(const ARMBaseInstrInfo *TII) {
+   using namespace ARM;
+ 
+   std::initializer_list<unsigned> hasBRegAddrList = {
+@@ -426,11 +423,11 @@
+   }
+ }
+ 
+-void InstructionInformation::markDPProducersConsumers() {
+-  ArrayRef<MCInstrDesc> MCIDs = ARM_MC::getMCInstrDescs();
++void InstructionInformation::markDPProducersConsumers(
++    const ARMBaseInstrInfo *TII) {
+   // Learn about all instructions which have FP source/dest registers
+   for (unsigned MI = 0; MI < ARM::INSTRUCTION_LIST_END; ++MI) {
+-    const MCInstrDesc &MID = MCIDs[MI];
++    const MCInstrDesc &MID = TII->get(MI);
+     auto Operands = MID.operands();
+     for (unsigned OI = 0, OIE = MID.getNumOperands(); OI != OIE; ++OI) {
+       bool MarkQP = false, MarkDP = false, MarkSP = false;
+@@ -587,18 +584,20 @@
+ 
+ namespace {
+ 
++std::unique_ptr<InstructionInformation> II;
++
+ class CortexM7InstructionInformation : public InstructionInformation {
+ public:
+-  static ManagedStatic<CortexM7InstructionInformation> Instance;
++  CortexM7InstructionInformation(const ARMBaseInstrInfo *TII)
++      : InstructionInformation(TII) {}
+ };
+ 
+-ManagedStatic<CortexM7InstructionInformation>
+-    CortexM7InstructionInformation::Instance;
+-
+ class CortexM7Overrides : public ARMOverrideBypasses {
+ public:
+   CortexM7Overrides(const ARMBaseInstrInfo *TII, AAResults *AA)
+       : ARMOverrideBypasses(TII, AA) {
++    if (!II)
++      II.reset(new CortexM7InstructionInformation(TII));
+   }
+ 
+   void modifyBypasses(SUnit &) override;
+@@ -607,7 +606,6 @@
+ void CortexM7Overrides::modifyBypasses(SUnit &ISU) {
+   const MachineInstr *SrcMI = ISU.getInstr();
+   unsigned SrcOpcode = SrcMI->getOpcode();
+-  const auto *II = &*CortexM7InstructionInformation::Instance;
+   bool isNSWload = II->isNonSubwordLoad(SrcOpcode);
+ 
+   // Walk the successors looking for latency overrides that are needed
+@@ -700,17 +698,18 @@
+ 
+ class M85InstructionInformation : public InstructionInformation {
+ public:
+-  static ManagedStatic<M85InstructionInformation> Instance;
+-
+-  M85InstructionInformation() { markDPProducersConsumers(); }
++  M85InstructionInformation(const ARMBaseInstrInfo *t)
++      : InstructionInformation(t) {
++    markDPProducersConsumers(t);
++  }
+ };
+ 
+-ManagedStatic<M85InstructionInformation> M85InstructionInformation::Instance;
+-
+ class M85Overrides : public ARMOverrideBypasses {
+ public:
+   M85Overrides(const ARMBaseInstrInfo *t, AAResults *a)
+       : ARMOverrideBypasses(t, a) {
++    if (!II)
++      II.reset(new M85InstructionInformation(t));
+   }
+ 
+   void modifyBypasses(SUnit &) override;
+@@ -750,7 +749,6 @@
+                                         const MachineInstr *DstMI,
+                                         unsigned RegID,
+                                         const MCSchedClassDesc *SCD) {
+-  const auto *II = &*M85InstructionInformation::Instance;
+ 
+   if (!II->producesSP(SrcMI->getOpcode()) &&
+       !II->producesDP(SrcMI->getOpcode()) &&
+@@ -858,7 +856,6 @@
+ void M85Overrides::modifyBypasses(SUnit &ISU) {
+   const MachineInstr *SrcMI = ISU.getInstr();
+   unsigned SrcOpcode = SrcMI->getOpcode();
+-  const auto *II = &*M85InstructionInformation::Instance;
+   bool isNSWload = II->isNonSubwordLoad(SrcOpcode);
+ 
+   // Walk the successors looking for latency overrides that are needed
+diff -ruN --strip-trailing-cr a/llvm/lib/Target/ARM/MCTargetDesc/ARMMCTargetDesc.cpp b/llvm/lib/Target/ARM/MCTargetDesc/ARMMCTargetDesc.cpp
+--- a/llvm/lib/Target/ARM/MCTargetDesc/ARMMCTargetDesc.cpp
++++ b/llvm/lib/Target/ARM/MCTargetDesc/ARMMCTargetDesc.cpp
+@@ -140,8 +140,6 @@
+ 
+ #define GET_SUBTARGETINFO_MC_DESC
+ #include "ARMGenSubtargetInfo.inc"
+-
+-ArrayRef<MCInstrDesc> ARM_MC::getMCInstrDescs() { return ARMDescs.Insts; }
+ 
+ #define OPTIONS_STRUCT_DEFS
+ #include "ARMMCOptions.inc"
+diff -ruN --strip-trailing-cr a/llvm/lib/Target/ARM/MCTargetDesc/ARMMCTargetDesc.h b/llvm/lib/Target/ARM/MCTargetDesc/ARMMCTargetDesc.h
+--- a/llvm/lib/Target/ARM/MCTargetDesc/ARMMCTargetDesc.h
++++ b/llvm/lib/Target/ARM/MCTargetDesc/ARMMCTargetDesc.h
+@@ -38,7 +38,6 @@
+ class Triple;
+ 
+ namespace ARM_MC {
+-ArrayRef<MCInstrDesc> getMCInstrDescs();
+ std::string ParseARMTriple(const Triple &TT, StringRef CPU);
+ void initLLVMToCVRegMapping(MCRegisterInfo *MRI);
+ 
+diff -ruN --strip-trailing-cr a/llvm/lib/Transforms/IPO/DeadArgumentElimination.cpp b/llvm/lib/Transforms/IPO/DeadArgumentElimination.cpp
+--- a/llvm/lib/Transforms/IPO/DeadArgumentElimination.cpp
++++ b/llvm/lib/Transforms/IPO/DeadArgumentElimination.cpp
+@@ -716,7 +716,6 @@
+ 
+   // Start by computing a new prototype for the function, which is the same as
+   // the old function, but has fewer arguments and a different return type.
+-  LLVMContext &Ctx = F->getContext();
+   FunctionType *FTy = F->getFunctionType();
+   std::vector<Type *> Params;
+ 
+@@ -822,13 +821,13 @@
+       NRetTy = RetTypes.front();
+     else if (RetTypes.empty())
+       // No return types? Make it void, but only if we didn't use to return {}.
+-      NRetTy = Type::getVoidTy(Ctx);
++      NRetTy = Type::getVoidTy(F->getContext());
+   }
+ 
+   assert(NRetTy && "No new return type found?");
+ 
+   // The existing function return attributes.
+-  AttrBuilder RAttrs(Ctx, PAL.getRetAttrs());
++  AttrBuilder RAttrs(F->getContext(), PAL.getRetAttrs());
+ 
+   // Remove any incompatible attributes, but only if we removed all return
+   // values. Otherwise, ensure that we don't have any conflicting attributes
+@@ -841,19 +840,16 @@
+                AttributeFuncs::typeIncompatible(NRetTy, PAL.getRetAttrs())) &&
+            "Return attributes no longer compatible?");
+ 
+-  AttributeSet RetAttrs = AttributeSet::get(Ctx, RAttrs);
++  AttributeSet RetAttrs = AttributeSet::get(F->getContext(), RAttrs);
+ 
+   // Strip allocsize attributes. They might refer to the deleted arguments.
+   AttributeSet FnAttrs =
+-      PAL.getFnAttrs().removeAttribute(Ctx, Attribute::AllocSize);
+-
+-  // Strip ret-only captures attribute if the new return type is not a pointer.
+-  for (AttributeSet &Attrs : ArgAttrVec)
+-    Attrs = AttributeFuncs::dropRetOnlyCaptureComponents(Ctx, Attrs, NRetTy);
++      PAL.getFnAttrs().removeAttribute(F->getContext(), Attribute::AllocSize);
+ 
+   // Reconstruct the AttributesList based on the vector we constructed.
+   assert(ArgAttrVec.size() == Params.size());
+-  AttributeList NewPAL = AttributeList::get(Ctx, FnAttrs, RetAttrs, ArgAttrVec);
++  AttributeList NewPAL =
++      AttributeList::get(F->getContext(), FnAttrs, RetAttrs, ArgAttrVec);
+ 
+   // Create the new function type based on the recomputed parameters.
+   FunctionType *NFTy = FunctionType::get(NRetTy, Params, FTy->isVarArg());
+@@ -884,10 +880,10 @@
+ 
+     // Adjust the call return attributes in case the function was changed to
+     // return void.
+-    AttrBuilder RAttrs(Ctx, CallPAL.getRetAttrs());
++    AttrBuilder RAttrs(F->getContext(), CallPAL.getRetAttrs());
+     RAttrs.remove(
+         AttributeFuncs::typeIncompatible(NRetTy, CallPAL.getRetAttrs()));
+-    AttributeSet RetAttrs = AttributeSet::get(Ctx, RAttrs);
++    AttributeSet RetAttrs = AttributeSet::get(F->getContext(), RAttrs);
+ 
+     // Declare these outside of the loops, so we can reuse them for the second
+     // loop, which loops the varargs.
+@@ -907,8 +903,8 @@
+           // attributes on function declaration, but it's less clearly a win and
+           // this is not an expected case anyway
+           ArgAttrVec.push_back(AttributeSet::get(
+-              Ctx,
+-              AttrBuilder(Ctx, Attrs).removeAttribute(Attribute::Returned)));
++              F->getContext(), AttrBuilder(F->getContext(), Attrs)
++                                   .removeAttribute(Attribute::Returned)));
+         } else {
+           // Otherwise, use the original attributes.
+           ArgAttrVec.push_back(Attrs);
+@@ -920,20 +916,17 @@
+       Args.push_back(*I);
+       ArgAttrVec.push_back(CallPAL.getParamAttrs(Pi));
+     }
+-
+-    for (AttributeSet &Attrs : ArgAttrVec)
+-      Attrs = AttributeFuncs::dropRetOnlyCaptureComponents(Ctx, Attrs, NRetTy);
+ 
+     // Reconstruct the AttributesList based on the vector we constructed.
+     assert(ArgAttrVec.size() == Args.size());
+ 
+     // Again, be sure to remove any allocsize attributes, since their indices
+     // may now be incorrect.
+-    AttributeSet FnAttrs =
+-        CallPAL.getFnAttrs().removeAttribute(Ctx, Attribute::AllocSize);
++    AttributeSet FnAttrs = CallPAL.getFnAttrs().removeAttribute(
++        F->getContext(), Attribute::AllocSize);
+ 
+     AttributeList NewCallPAL =
+-        AttributeList::get(Ctx, FnAttrs, RetAttrs, ArgAttrVec);
++        AttributeList::get(F->getContext(), FnAttrs, RetAttrs, ArgAttrVec);
+ 
+     SmallVector<OperandBundleDef, 1> OpBundles;
+     CB.getOperandBundlesAsDefs(OpBundles);
+@@ -1065,7 +1058,8 @@
+         }
+         // Replace the return instruction with one returning the new return
+         // value (possibly 0 if we became void).
+-        auto *NewRet = ReturnInst::Create(Ctx, RetVal, RI->getIterator());
++        auto *NewRet =
++            ReturnInst::Create(F->getContext(), RetVal, RI->getIterator());
+         NewRet->setDebugLoc(RI->getDebugLoc());
+         RI->eraseFromParent();
+       }
+diff -ruN --strip-trailing-cr a/llvm/lib/Transforms/InstCombine/InstCombineCalls.cpp b/llvm/lib/Transforms/InstCombine/InstCombineCalls.cpp
+--- a/llvm/lib/Transforms/InstCombine/InstCombineCalls.cpp
++++ b/llvm/lib/Transforms/InstCombine/InstCombineCalls.cpp
+@@ -5661,10 +5661,8 @@
+     // type. Note that we made sure all incompatible ones are safe to drop.
+     AttributeMask IncompatibleAttrs = AttributeFuncs::typeIncompatible(
+         ParamTy, CallerPAL.getParamAttrs(i), AttributeFuncs::ASK_SAFE_TO_DROP);
+-    AttributeSet ParamAttrs =
+-        CallerPAL.getParamAttrs(i).removeAttributes(Ctx, IncompatibleAttrs);
+-    ArgAttrs.push_back(AttributeFuncs::dropRetOnlyCaptureComponents(
+-        Ctx, ParamAttrs, NewRetTy));
++    ArgAttrs.push_back(
++        CallerPAL.getParamAttrs(i).removeAttributes(Ctx, IncompatibleAttrs));
+   }
+ 
+   // If the function takes more arguments than the call was taking, add them
+diff -ruN --strip-trailing-cr a/llvm/lib/Transforms/Scalar/CorrelatedValuePropagation.cpp b/llvm/lib/Transforms/Scalar/CorrelatedValuePropagation.cpp
+--- a/llvm/lib/Transforms/Scalar/CorrelatedValuePropagation.cpp
++++ b/llvm/lib/Transforms/Scalar/CorrelatedValuePropagation.cpp
+@@ -26,7 +26,6 @@
+ #include "llvm/IR/Constant.h"
+ #include "llvm/IR/ConstantRange.h"
+ #include "llvm/IR/Constants.h"
+-#include "llvm/IR/DebugInfo.h"
+ #include "llvm/IR/DerivedTypes.h"
+ #include "llvm/IR/Function.h"
+ #include "llvm/IR/IRBuilder.h"
+@@ -366,13 +365,10 @@
+     return false;
+ 
+   bool Changed = false;
+-  SmallVector<DbgVariableRecord *, 2> DebugUsers;
+   ConstantRange CR1 = LVI->getConstantRangeAtUse(Cmp->getOperandUse(0),
+-                                                 /*UndefAllowed=*/false,
+-                                                 &DebugUsers),
++                                                 /*UndefAllowed=*/false),
+                 CR2 = LVI->getConstantRangeAtUse(Cmp->getOperandUse(1),
+-                                                 /*UndefAllowed=*/false,
+-                                                 &DebugUsers);
++                                                 /*UndefAllowed=*/false);
+   if (Cmp->isSigned()) {
+     ICmpInst::Predicate UnsignedPred =
+         ConstantRange::getEquivalentPredWithFlippedSignedness(
+@@ -381,11 +377,6 @@
+     if (UnsignedPred == ICmpInst::Predicate::BAD_ICMP_PREDICATE)
+       return false;
+ 
+-    // Since the instruction changed, all debug users of
+-    // this value must be poisoned
+-    for (auto *Record : DebugUsers)
+-      Record->setKillLocation();
+-
+     ++NumSICmps;
+     Cmp->setPredicate(UnsignedPred);
+     Changed = true;
+@@ -703,7 +694,7 @@
+                                const ConstantRange &OtherRange) {
+     ConstantRange FrozenRange = LVI->getConstantRangeAtUse(
+         MM->getOperandUse(OpIdx),
+-        /*UndefAllowed*/ false, /*DebugUsers*/ nullptr, /*AssumeFrozen*/ true);
++        /*UndefAllowed*/ false, /*AssumeFrozen*/ true);
+     if (!FrozenRange.icmp(Pred, OtherRange))
+       return false;
+     Value *Op = MM->getOperand(OpIdx);
+diff -ruN --strip-trailing-cr a/llvm/lib/Transforms/Utils/CallPromotionUtils.cpp b/llvm/lib/Transforms/Utils/CallPromotionUtils.cpp
+--- a/llvm/lib/Transforms/Utils/CallPromotionUtils.cpp
++++ b/llvm/lib/Transforms/Utils/CallPromotionUtils.cpp
+@@ -413,19 +413,6 @@
+         *FailureReason = "Return type mismatch";
+       return false;
+     }
+-
+-  // Capture components that are captured through only the return value require
+-  // a pointer return type.
+-  if (!FuncRetTy->isPointerTy()) {
+-    for (unsigned I = 0, E = CB.arg_size(); I != E; ++I) {
+-      CaptureInfo CI = CB.getParamAttributes(I).getCaptureInfo();
+-      if (capturesAnything(CI.getRetComponents() & ~CI.getOtherComponents())) {
+-        if (FailureReason)
+-          *FailureReason = "captures(ret: ...) with non-pointer return type";
+-        return false;
+-      }
+-    }
+-  }
+ 
+   // The number of formal arguments of the callee.
+   unsigned NumParams = Callee->getFunctionType()->getNumParams();
+diff -ruN --strip-trailing-cr a/llvm/test/Assembler/captures.ll b/llvm/test/Assembler/captures.ll
+--- a/llvm/test/Assembler/captures.ll
++++ b/llvm/test/Assembler/captures.ll
+@@ -42,20 +42,20 @@
+   ret void
+ }
+ 
+-define ptr @test_ret(ptr captures(ret: address, provenance) %p) {
+-; CHECK-LABEL: define ptr @test_ret(
++define void @test_ret(ptr captures(ret: address, provenance) %p) {
++; CHECK-LABEL: define void @test_ret(
+ ; CHECK-SAME: ptr captures(ret: address, provenance) [[P:%.*]]) {
+-; CHECK-NEXT:    ret ptr %p
++; CHECK-NEXT:    ret void
+ ;
+-  ret ptr %p
++  ret void
+ }
+ 
+-define ptr @test_address_is_null_and_ret(ptr captures(address_is_null, ret: address, provenance) %p) {
+-; CHECK-LABEL: define ptr @test_address_is_null_and_ret(
++define void @test_address_is_null_and_ret(ptr captures(address_is_null, ret: address, provenance) %p) {
++; CHECK-LABEL: define void @test_address_is_null_and_ret(
+ ; CHECK-SAME: ptr captures(address_is_null, ret: address, provenance) [[P:%.*]]) {
+-; CHECK-NEXT:    ret ptr %p
++; CHECK-NEXT:    ret void
+ ;
+-  ret ptr %p
++  ret void
+ }
+ 
+ define void @test_address_and_ret_none(ptr captures(address, ret: none) %p) {
+diff -ruN --strip-trailing-cr a/llvm/test/Transforms/CorrelatedValuePropagation/icmp-stou-predicate.ll b/llvm/test/Transforms/CorrelatedValuePropagation/icmp-stou-predicate.ll
+--- a/llvm/test/Transforms/CorrelatedValuePropagation/icmp-stou-predicate.ll
++++ b/llvm/test/Transforms/CorrelatedValuePropagation/icmp-stou-predicate.ll
+@@ -1,42 +0,0 @@
+-; RUN: opt < %s -passes=correlated-propagation -S | FileCheck %s
+-
+-; When converting an icmp predicate from signed to unsigned,
+-; any debug values down-chain of that change need to be poisoned
+-; since the value they are based on may have changed.
+-; See issue #218620
+-
+-; In this test, the slt becomes utl, changing the computed value
+-; of %cmp. This also changes the computed value of %conv, which
+-; relies on %cmp, and %conv is then used in a debug value. Since
+-; the value has changed, that debug value must now be poisoned
+-
+-define dso_local i32 @icmp_signed_to_unsigned(i32 noundef %x) #0 !dbg !9 {
+-; CHECK:      entry:
+-; CHECK-NEXT: %cmp = icmp samesign ult i32 %x, 10
+-; CHECK-NEXT: %conv = zext i1 %cmp to i32
+-; CHECK-NEXT: #dbg_value(i32 poison, [[META1:![0-9]+]], !DIExpression(), [[META2:![0-9]+]])
+-entry:
+-  %cmp = icmp slt i32 %x, 10
+-  %conv = zext i1 %cmp to i32
+-    #dbg_value(i32 %conv, !17, !DIExpression(), !15)
+-  %cmp1 = icmp sge i32 %x, 0
+-  %conv. = select i1 %cmp1, i32 %conv, i32 0
+-  ret i32 %conv.
+-}
+-
+-!llvm.dbg.cu = !{!0}
+-!llvm.module.flags = !{!3}
+-
+-!0 = distinct !DICompileUnit(language: DW_LANG_C11, file: !1, producer: "clang version 24.0.0", isOptimized: false, runtimeVersion: 0, emissionKind: FullDebug, splitDebugInlining: false, nameTableKind: None)
+-!1 = !DIFile(filename: "case.c", directory: "/")
+-!3 = !{i32 2, !"Debug Info Version", i32 3}
+-!9 = distinct !DISubprogram(name: "icmp_signed_to_unsigned", scope: !1, file: !1, line: 3, type: !10, scopeLine: 3, flags: DIFlagPrototyped, spFlags: DISPFlagDefinition, unit: !0, retainedNodes: !13)
+-!10 = !DISubroutineType(types: !11)
+-!11 = !{!12, !12}
+-!12 = !DIBasicType(name: "int", size: 32, encoding: DW_ATE_signed)
+-!13 = !{}
+-!15 = !DILocation(line: 0, scope: !9)
+-!17 = !DILocalVariable(name: "less", scope: !9, file: !1, line: 4, type: !12)
+-; CHECK: [[META3:![0-9]+]] = distinct !DISubprogram(name: "icmp_signed_to_unsigned"
+-; CHECK: [[META1]] = !DILocalVariable(name: "less", scope: [[META3]]
+-; CHECK: [[META2]] = !DILocation(line: 0, scope: [[META3]])
+diff -ruN --strip-trailing-cr a/llvm/test/Transforms/DeadArgElim/captures-ret.ll b/llvm/test/Transforms/DeadArgElim/captures-ret.ll
+--- a/llvm/test/Transforms/DeadArgElim/captures-ret.ll
++++ b/llvm/test/Transforms/DeadArgElim/captures-ret.ll
+@@ -1,38 +0,0 @@
+-; NOTE: Assertions have been autogenerated by utils/update_test_checks.py UTC_ARGS: --version 6
+-; RUN: opt -S -passes=deadargelim < %s | FileCheck %s
+-
+-; If a dead pointer return value is removed, arguments annotated with captures(ret: ...)
+-; cannot be captured through the return value any longer. Ensure such return-only components
+-; are dropped from the attribute as well.
+-
+-define internal ptr @capture_ret_only(ptr captures(ret: address, provenance) %p) {
+-; CHECK-LABEL: define internal void @capture_ret_only(
+-; CHECK-SAME: ptr captures(none) [[P:%.*]]) {
+-; CHECK-NEXT:    store i64 0, ptr [[P]], align 4
+-; CHECK-NEXT:    ret void
+-;
+-  store i64 0, ptr %p
+-  ret ptr %p
+-}
+-
+-define internal ptr @capture_ret_and_other(ptr captures(address_is_null, ret: address, provenance) %p) {
+-; CHECK-LABEL: define internal void @capture_ret_and_other(
+-; CHECK-SAME: ptr captures(address_is_null) [[P:%.*]]) {
+-; CHECK-NEXT:    store i64 0, ptr [[P]], align 4
+-; CHECK-NEXT:    ret void
+-;
+-  store i64 0, ptr %p
+-  ret ptr %p
+-}
+-
+-define void @caller(ptr %p) {
+-; CHECK-LABEL: define void @caller(
+-; CHECK-SAME: ptr [[P:%.*]]) {
+-; CHECK-NEXT:    call void @capture_ret_only(ptr captures(none) [[P]])
+-; CHECK-NEXT:    call void @capture_ret_and_other(ptr captures(address_is_null) [[P]])
+-; CHECK-NEXT:    ret void
+-;
+-  call ptr @capture_ret_only(ptr captures(ret: address, provenance) %p)
+-  call ptr @capture_ret_and_other(ptr captures(address_is_null, ret: address, provenance) %p)
+-  ret void
+-}
+diff -ruN --strip-trailing-cr a/llvm/test/Transforms/InstCombine/call-cast-captures-ret.ll b/llvm/test/Transforms/InstCombine/call-cast-captures-ret.ll
+--- a/llvm/test/Transforms/InstCombine/call-cast-captures-ret.ll
++++ b/llvm/test/Transforms/InstCombine/call-cast-captures-ret.ll
+@@ -1,20 +0,0 @@
+-; NOTE: Assertions have been autogenerated by utils/update_test_checks.py UTC_ARGS: --version 6
+-; RUN: opt < %s -passes=instcombine -S | FileCheck %s
+-
+-define void @callee_void(ptr %p) {
+-; CHECK-LABEL: define void @callee_void(
+-; CHECK-SAME: ptr [[P:%.*]]) {
+-; CHECK-NEXT:    ret void
+-;
+-  ret void
+-}
+-
+-define void @caller_void(ptr %p) {
+-; CHECK-LABEL: define void @caller_void(
+-; CHECK-SAME: ptr [[P:%.*]]) {
+-; CHECK-NEXT:    call void @callee_void(ptr captures(none) [[P]])
+-; CHECK-NEXT:    ret void
+-;
+-  %r = call ptr @callee_void(ptr captures(ret: address, provenance) %p)
+-  ret void
+-}
+diff -ruN --strip-trailing-cr a/llvm/test/Transforms/PGOProfile/indirect-call-promotion-captures-ret.ll b/llvm/test/Transforms/PGOProfile/indirect-call-promotion-captures-ret.ll
+--- a/llvm/test/Transforms/PGOProfile/indirect-call-promotion-captures-ret.ll
++++ b/llvm/test/Transforms/PGOProfile/indirect-call-promotion-captures-ret.ll
+@@ -1,14 +0,0 @@
+-; RUN: opt < %s -S -passes=pgo-icall-prom -pass-remarks-missed=pgo-icall-prom 2>&1 | FileCheck %s
+-
+-; CHECK: remark: <unknown>:0:0: Cannot promote indirect call to target (count=1600): captures(ret: ...) with non-pointer return type
+-
+-define i64 @target(ptr %p) {
+-  ret i64 0
+-}
+-
+-define ptr @caller(ptr %fp, ptr %p) {
+-  %r = call ptr %fp(ptr captures(ret: address, provenance) %p), !prof !0
+-  ret ptr %r
+-}
+-
+-!0 = !{!"VP", i32 0, i64 1600, i64 -2747246343000183230, i64 1600}
+diff -ruN --strip-trailing-cr a/llvm/test/Verifier/captures-ret.ll b/llvm/test/Verifier/captures-ret.ll
+--- a/llvm/test/Verifier/captures-ret.ll
++++ b/llvm/test/Verifier/captures-ret.ll
+@@ -1,18 +0,0 @@
+-; RUN: not opt -passes=verify < %s 2>&1 | FileCheck %s
+-
+-; Ensure that a pointer return type is required when capturing through the return value.
+-
+-; CHECK-NOT: ptr @valid_ret_ty
+-declare ptr @valid_ret_ty(ptr captures(ret: address, provenance))
+-
+-; CHECK: Attribute 'captures(ret: ...)' requires a pointer return type
+-; CHECK-NEXT: ptr @invalid_void
+-declare void @invalid_void(ptr captures(ret: address, provenance))
+-
+-; CHECK: Attribute 'captures(ret: ...)' requires a pointer return type
+-; CHECK-NEXT: ptr @invalid_struct
+-declare { ptr, i64 } @invalid_struct(ptr captures(ret: address))
+-
+-; CHECK: Attribute 'captures(ret: ...)' requires a pointer return type
+-; CHECK-NEXT: ptr @invalid_vector
+-declare <2 x ptr> @invalid_vector(ptr captures(address_is_null, ret: address, provenance))
 diff -ruN --strip-trailing-cr a/mlir/include/mlir/Transforms/LoopInvariantCodeMotionUtils.h b/mlir/include/mlir/Transforms/LoopInvariantCodeMotionUtils.h
 --- a/mlir/include/mlir/Transforms/LoopInvariantCodeMotionUtils.h
 +++ b/mlir/include/mlir/Transforms/LoopInvariantCodeMotionUtils.h
@@ -793,4 +2178,122 @@ diff -ruN --strip-trailing-cr a/mlir/test/Transforms/loop-invariant-code-motion.
 -}
  
  // -----
+ 
+diff -ruN --strip-trailing-cr a/utils/bazel/llvm-project-overlay/libc/src/string/memory_utils/BUILD.bazel b/utils/bazel/llvm-project-overlay/libc/src/string/memory_utils/BUILD.bazel
+--- a/utils/bazel/llvm-project-overlay/libc/src/string/memory_utils/BUILD.bazel
++++ b/utils/bazel/llvm-project-overlay/libc/src/string/memory_utils/BUILD.bazel
+@@ -37,6 +37,7 @@
+         "arm/inline_memset.h",
+         "generic/aligned_access.h",
+         "generic/byte_per_byte.h",
++        "generic/inline_strcmp.h",
+         "generic/inline_strlen.h",
+         "inline_bcmp.h",
+         "inline_bzero.h",
+@@ -62,9 +63,11 @@
+     deps = [
+         "//libc/hdr:stdint_proxy",
+         "//libc/src/__support:common",
++        "//libc/src/__support/CPP:algorithm",
+         "//libc/src/__support/CPP:array",
+         "//libc/src/__support/CPP:bit",
+         "//libc/src/__support/CPP:cstddef",
++        "//libc/src/__support/CPP:optional",
+         "//libc/src/__support/CPP:simd",
+         "//libc/src/__support/CPP:type_traits",
+         "//libc/src/__support/macros:attributes",
+diff -ruN --strip-trailing-cr a/utils/bazel/llvm-project-overlay/llvm/BUILD.bazel b/utils/bazel/llvm-project-overlay/llvm/BUILD.bazel
+--- a/utils/bazel/llvm-project-overlay/llvm/BUILD.bazel
++++ b/utils/bazel/llvm-project-overlay/llvm/BUILD.bazel
+@@ -1786,6 +1786,13 @@
+     ]),
+ )
+ 
++td_library(
++    name = "HexagonTargetTdFiles",
++    srcs = glob([
++        "lib/Target/Hexagon/**/*.td",
++    ]),
++)
++
+ gentbl_cc_library(
+     name = "RISCVTargetParserDefGen",
+     tbl_outs = {"include/llvm/TargetParser/RISCVTargetParserDef.inc": ["-gen-riscv-target-def"]},
+diff -ruN --strip-trailing-cr a/utils/bazel/llvm-project-overlay/mlir/BUILD.bazel b/utils/bazel/llvm-project-overlay/mlir/BUILD.bazel
+--- a/utils/bazel/llvm-project-overlay/mlir/BUILD.bazel
++++ b/utils/bazel/llvm-project-overlay/mlir/BUILD.bazel
+@@ -842,23 +842,65 @@
+     ],
+     hdrs = ["include/mlir-c/Dialect/GPU.h"],
+     capi_deps = [":CAPIIR"],
+-    header_deps = [
+-        ":GPUNVVMPassIncGen",
+-        ":GPUPassIncGen",
+-        ":GPUROCDLPassIncGen",
+-        ":GPUSPIRVPassIncGen",
+-        ":GPUXeVMPassIncGen",
+-    ],
++    header_deps = [":GPUPassIncGen"],
+     includes = ["include"],
+     deps = [
+         ":GPUDialect",
++        ":GPUTransforms",
++        ":Pass",
++        "//llvm:Support",
++    ],
++)
++
++mlir_c_api_cc_library(
++    name = "CAPIGPUNVVMPasses",
++    srcs = ["lib/CAPI/Dialect/GPUNVVMPasses.cpp"],
++    hdrs = ["include/mlir-c/Dialect/GPU/NVVMPasses.h"],
++    capi_deps = [":CAPIIR"],
++    header_deps = [":GPUNVVMPassIncGen"],
++    includes = ["include"],
++    deps = [
+         ":GPUNVVMTransforms",
++        ":Pass",
++    ],
++)
++
++mlir_c_api_cc_library(
++    name = "CAPIGPUROCDLPasses",
++    srcs = ["lib/CAPI/Dialect/GPUROCDLPasses.cpp"],
++    hdrs = ["include/mlir-c/Dialect/GPU/ROCDLPasses.h"],
++    capi_deps = [":CAPIIR"],
++    header_deps = [":GPUROCDLPassIncGen"],
++    includes = ["include"],
++    deps = [
+         ":GPUROCDLTransforms",
++        ":Pass",
++    ],
++)
++
++mlir_c_api_cc_library(
++    name = "CAPIGPUSPIRVPasses",
++    srcs = ["lib/CAPI/Dialect/GPUSPIRVPasses.cpp"],
++    hdrs = ["include/mlir-c/Dialect/GPU/SPIRVPasses.h"],
++    capi_deps = [":CAPIIR"],
++    header_deps = [":GPUSPIRVPassIncGen"],
++    includes = ["include"],
++    deps = [
+         ":GPUSPIRVTransforms",
+-        ":GPUTransforms",
++        ":Pass",
++    ],
++)
++
++mlir_c_api_cc_library(
++    name = "CAPIGPUXeVMPasses",
++    srcs = ["lib/CAPI/Dialect/GPUXeVMPasses.cpp"],
++    hdrs = ["include/mlir-c/Dialect/GPU/XeVMPasses.h"],
++    capi_deps = [":CAPIIR"],
++    header_deps = [":GPUXeVMPassIncGen"],
++    includes = ["include"],
++    deps = [
+         ":GPUXeVMTransforms",
+         ":Pass",
+-        "//llvm:Support",
+     ],
+ )
  

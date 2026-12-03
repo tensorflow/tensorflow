@@ -56,6 +56,14 @@ class IntrinsicFunctionLib {
   // modules that do not call `xla.*` intrinsics.
   std::vector<llvm::VecDesc> Vectorizations(const llvm::Module& module);
 
+  // Registers all vectorizable functions in this library with `tli`.
+  void AddVectorizableFunctions(llvm::TargetLibraryInfoImpl& tli);
+
+  // Like `AddVectorizableFunctions(tli)`, but only registers vectorizable
+  // functions for scalar `xla.*` intrinsics declared in `module`.
+  void AddVectorizableFunctions(llvm::TargetLibraryInfoImpl& tli,
+                                const llvm::Module& module);
+
   // Inserts xla.* intrinsic function definitions into the module.
   // Will insert definitions marked as always inline and then run LLVM inliner,
   // constant propagation and early CSE passes to remove dead code.
@@ -66,12 +74,17 @@ class IntrinsicFunctionLib {
   bool IsIntrinsicFunction(absl::string_view function_name) const;
 
  private:
+  static constexpr size_t kMaxVecDescStringsLen = 256;
+  using VecDescStorage =
+      llvm::EnumStringsStorage<llvm::VecDescData, 3, 1, kMaxVecDescStringsLen>;
+
   std::vector<llvm::VecDesc> VectorizationsImpl(const llvm::Module* module);
 
   std::vector<std::unique_ptr<IntrinsicFunction>> intrinsic_functions_;
   absl::flat_hash_map<absl::string_view, absl::string_view> targets_;
   const intrinsics::IntrinsicOptions options_;
   std::vector<CppGenIntrinsicLibrary> ir_libraries_;
+  std::vector<std::unique_ptr<VecDescStorage>> vec_desc_storage_;
 };
 
 }  // namespace xla::codegen

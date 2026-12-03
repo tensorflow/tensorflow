@@ -45,7 +45,7 @@ namespace xla::cpu {
 // vectorized polynomial approximations. This enables LLVM vectorization passes
 // to vectorize scalar math functions to custom function calls, that we later
 // rewrite into LLVM IR, so we don't have any function calls in compiled code.
-std::vector<llvm::VecDesc> PolynomialApproximationsVectorization();
+llvm::EnumStrings<llvm::VecDescData, 3> PolynomialApproximationsVectorization();
 
 // Rewrites supported math functions into LLVM IR polynomial approximations.
 //
