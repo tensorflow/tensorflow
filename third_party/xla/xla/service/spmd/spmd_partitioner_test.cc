@@ -21544,6 +21544,483 @@ add { %a = f32[] parameter(0)  %b = f32[] parameter(1)  ROOT %s = f32[] add(%a, 
   EXPECT_EQ(reduced, expected);
 }
 
+namespace {
+
+template <typename IndexT>
+void ExpectS32OrS64PadsWithMinusOne(const HloModule& module,
+                                    PrimitiveType expected_type) {
+  bool found_minus_one_pad = false;
+  Literal minus_one = LiteralUtil::CreateR0<IndexT>(-1);
+  for (const HloInstruction* inst :
+       module.entry_computation()->instructions()) {
+    if (inst->opcode() == HloOpcode::kConstant &&
+        inst->literal() == minus_one &&
+        absl::c_any_of(inst->users(), [&](const HloInstruction* user) {
+          return (user->opcode() == HloOpcode::kPad ||
+                  user->opcode() == HloOpcode::kBroadcast) &&
+                 user->shape().element_type() == expected_type;
+        })) {
+      found_minus_one_pad = true;
+    }
+    if (inst->opcode() == HloOpcode::kPad &&
+        inst->shape().element_type() == expected_type &&
+        inst->operand(1)->opcode() == HloOpcode::kConstant) {
+      EXPECT_EQ(inst->operand(1)->literal(), minus_one) << inst->ToString();
+    }
+  }
+  EXPECT_TRUE(found_minus_one_pad) << module.ToString();
+}
+
+}  // namespace
+
+TEST_P(SpmdPartitioningTest,
+       ScatterUnevenPartialReplicateIndicesPadsWithMinusOne) {
+  constexpr absl::string_view hlo_string = R"(
+HloModule module
+
+add {
+  lhs = f32[] parameter(0)
+  rhs = f32[] parameter(1)
+  ROOT add = f32[] add(lhs, rhs)
+}
+
+ENTRY entry {
+  %operand = f32[8,8] parameter(0), sharding={replicated}
+  %indices = s32[5,2] parameter(1),
+    sharding={devices=[1,2,2]0,2,1,3 last_tile_dim_replicate}
+  %updates = f32[5] parameter(2),
+    sharding={devices=[2,2]0,1,2,3 last_tile_dim_replicate}
+  ROOT %scatter = f32[8,8] scatter(%operand, %indices, %updates),
+      update_window_dims={},
+      inserted_window_dims={0,1},
+      scatter_dims_to_operand_dims={0,1},
+      index_vector_dim=1,
+      to_apply=add,
+      sharding={replicated}
+})";
+  ASSERT_OK_AND_ASSIGN(auto module,
+                       PartitionComputation(hlo_string, /*num_devices=*/4));
+  HloInstruction* sc = FindInstruction(module.get(), HloOpcode::kScatter);
+  ASSERT_NE(sc, nullptr);
+  EXPECT_THAT(Cast<HloScatterInstruction>(sc)->scatter_indices(),
+              op::AllGather(op::DynamicSlice(
+                  op::Pad(op::Parameter(1),
+                          op::Constant(LiteralUtil::CreateR0<int32_t>(-1))),
+                  _, _)));
+}
+
+TEST_P(SpmdPartitioningTest, ScatterBroadcastIndexUnevenPadsWithMinusOne) {
+  constexpr absl::string_view hlo_string = R"(
+HloModule module
+
+add {
+  lhs = f32[] parameter(0)
+  rhs = f32[] parameter(1)
+  ROOT add = f32[] add(lhs, rhs)
+}
+
+ENTRY entry {
+  %operand = f32[8,4] parameter(0), sharding={replicated}
+  %scalar_idx = s32[] parameter(1), sharding={replicated}
+  %indices = s32[5,1] broadcast(%scalar_idx), dimensions={},
+    sharding={replicated}
+  %updates = f32[5,4] parameter(2), sharding={devices=[4,1]0,1,2,3}
+  ROOT %scatter = f32[8,4] scatter(%operand, %indices, %updates),
+      update_window_dims={1},
+      inserted_window_dims={0},
+      scatter_dims_to_operand_dims={0},
+      index_vector_dim=1,
+      to_apply=add,
+      sharding={replicated}
+})";
+  ASSERT_OK_AND_ASSIGN(auto module,
+                       PartitionComputation(hlo_string, /*num_devices=*/4));
+  HloInstruction* sc = FindInstruction(module.get(), HloOpcode::kScatter);
+  ASSERT_NE(sc, nullptr);
+  EXPECT_THAT(
+      Cast<HloScatterInstruction>(sc)->scatter_indices(),
+      op::Select(
+          _, op::Broadcast(op::Parameter(1)),
+          op::Broadcast(op::Constant(LiteralUtil::CreateR0<int32_t>(-1)))));
+}
+
+TEST_P(SpmdPartitioningTest,
+       ScatterParallelDimPartialReplicateAllToAllWidensAndPadsWithMinusOne) {
+  constexpr absl::string_view hlo_string = R"(
+HloModule module
+
+add {
+  lhs = f32[] parameter(0)
+  rhs = f32[] parameter(1)
+  ROOT add = f32[] add(lhs, rhs)
+}
+
+ENTRY entry {
+  %operand = f32[5,300] parameter(0),
+    sharding={devices=[2,1,2]0,1,2,3 last_tile_dim_replicate}
+  %indices = u8[5,4,1] parameter(1),
+    sharding={devices=[1,2,1,2]0,1,2,3 last_tile_dim_replicate}
+  %updates = f32[5,4] parameter(2), sharding={devices=[2,2]0,1,2,3}
+  ROOT %scatter = f32[5,300] scatter(%operand, %indices, %updates),
+      update_window_dims={},
+      inserted_window_dims={1},
+      scatter_dims_to_operand_dims={1},
+      input_batching_dims={0},
+      scatter_indices_batching_dims={0},
+      index_vector_dim=2,
+      to_apply=add,
+      sharding={devices=[2,1,2]0,1,2,3 last_tile_dim_replicate}
+})";
+  ASSERT_OK_AND_ASSIGN(auto module,
+                       PartitionComputation(hlo_string, /*num_devices=*/4));
+  HloInstruction* sc = FindInstruction(module.get(), HloOpcode::kScatter);
+  ASSERT_NE(sc, nullptr);
+  EXPECT_EQ(Cast<HloScatterInstruction>(sc)
+                ->scatter_indices()
+                ->shape()
+                .element_type(),
+            S64);
+  ExpectS32OrS64PadsWithMinusOne<int64_t>(*module, S64);
+}
+
+TEST_P(SpmdPartitioningTest,
+       ScatterExplicitBatchDoesNotWidenU8ForLargeBatchDim) {
+  constexpr absl::string_view hlo_string = R"(
+HloModule module
+
+add {
+  lhs = f32[] parameter(0)
+  rhs = f32[] parameter(1)
+  ROOT add = f32[] add(lhs, rhs)
+}
+
+ENTRY entry {
+  %operand = f32[299,8] parameter(0),
+    sharding={devices=[2,1,2]0,1,2,3 last_tile_dim_replicate}
+  %indices = u8[299,4,1] parameter(1), sharding={replicated}
+  %updates = f32[299,4] parameter(2), sharding={devices=[2,2]0,1,2,3}
+  ROOT %scatter = f32[299,8] scatter(%operand, %indices, %updates),
+      update_window_dims={},
+      inserted_window_dims={1},
+      scatter_dims_to_operand_dims={1},
+      input_batching_dims={0},
+      scatter_indices_batching_dims={0},
+      index_vector_dim=2,
+      to_apply=add,
+      sharding={devices=[2,1,2]0,1,2,3 last_tile_dim_replicate}
+})";
+  ASSERT_OK_AND_ASSIGN(auto module,
+                       PartitionComputation(hlo_string, /*num_devices=*/4));
+  HloInstruction* sc = FindInstruction(module.get(), HloOpcode::kScatter);
+  ASSERT_NE(sc, nullptr);
+  EXPECT_EQ(Cast<HloScatterInstruction>(sc)
+                ->scatter_indices()
+                ->shape()
+                .element_type(),
+            U8);
+}
+
+TEST_P(SpmdPartitioningTest,
+       ScatterIndexParallelDimensionsUnevenPadsWithMinusOne) {
+  constexpr absl::string_view hlo_string = R"(
+HloModule module
+
+add {
+  lhs = f32[] parameter(0)
+  rhs = f32[] parameter(1)
+  ROOT add = f32[] add(lhs, rhs)
+}
+
+ENTRY entry {
+  %operand = f32[5,4,2,2] parameter(0),
+    sharding={devices=[4,1,1,1,2]<=[8] last_tile_dim_replicate}
+  %param_idx = s32[1,5,5] parameter(1), sharding={replicated}
+  %iota = s32[1,5,5] iota(), iota_dimension=1, sharding={replicated}
+  %indices = s32[2,5,5] concatenate(%param_idx, %iota), dimensions={0},
+    sharding={replicated}
+  %updates = f32[5,5,2,2] parameter(2), sharding={devices=[4,2,1,1]<=[8]}
+  ROOT %scatter = f32[5,4,2,2] scatter(%operand, %indices, %updates),
+      update_window_dims={2,3},
+      inserted_window_dims={0,1},
+      scatter_dims_to_operand_dims={1,0},
+      index_vector_dim=0,
+      to_apply=add,
+      sharding={devices=[4,1,1,1,2]<=[8] last_tile_dim_replicate}
+})";
+  SpmdPartitionerOptions options;
+  options.preferred_scatter_partition_methods = {
+      GatherScatterPartitioningMethod::kIndexParallel};
+  ASSERT_OK_AND_ASSIGN(
+      auto module,
+      PartitionComputation(hlo_string, /*num_devices=*/8, options));
+  ExpectS32OrS64PadsWithMinusOne<int32_t>(*module, S32);
+}
+
+TEST_P(SpmdPartitioningTest,
+       ScatterOperandPassthroughUnevenIndicesPadsWithMinusOne) {
+  constexpr absl::string_view hlo_string = R"(
+HloModule module
+
+add {
+  lhs = f32[] parameter(0)
+  rhs = f32[] parameter(1)
+  ROOT add = f32[] add(lhs, rhs)
+}
+
+ENTRY entry {
+  %operand = f32[8,4] parameter(0),
+    sharding={devices=[1,2,2]<=[4] last_tile_dim_replicate}
+  %indices = s32[5,1] parameter(1), sharding={devices=[4,1]<=[4]}
+  %updates = f32[5,4] parameter(2),
+    sharding={devices=[1,2,2]<=[4] last_tile_dim_replicate}
+  ROOT %scatter = f32[8,4] scatter(%operand, %indices, %updates),
+      update_window_dims={1},
+      inserted_window_dims={0},
+      scatter_dims_to_operand_dims={0},
+      index_vector_dim=1,
+      to_apply=add,
+      sharding={devices=[1,2,2]<=[4] last_tile_dim_replicate}
+})";
+  SpmdPartitionerOptions options;
+  options.preferred_scatter_partition_methods = {
+      GatherScatterPartitioningMethod::kOperandPassthrough};
+  ASSERT_OK_AND_ASSIGN(
+      auto module,
+      PartitionComputation(hlo_string, /*num_devices=*/4, options));
+  ExpectS32OrS64PadsWithMinusOne<int32_t>(*module, S32);
+}
+
+namespace {
+
+class FixedPadReshardPartitioner : public CustomCallPartitioner {
+ public:
+  explicit FixedPadReshardPartitioner(std::optional<int32_t> pad_value)
+      : pad_value_(pad_value) {}
+  bool IsCustomCallShardable(const HloInstruction* instruction) const override {
+    return true;
+  }
+  absl::Status Partition(spmd::SpmdPartitioningVisitor* partitioner,
+                         HloInstruction* hlo) const override {
+    spmd::PartitionedHlo operand =
+        partitioner->GetPartitionedHlo(hlo->mutable_operand(0));
+    std::optional<Literal> literal;
+    if (pad_value_.has_value()) {
+      literal = LiteralUtil::CreateR0<int32_t>(*pad_value_);
+    }
+    spmd::PartitionedHlo resharded =
+        operand.Reshard(hlo->sharding(), std::move(literal));
+    partitioner->SetPartitionedHlo(hlo, std::move(resharded));
+    return absl::OkStatus();
+  }
+
+ private:
+  std::optional<int32_t> pad_value_;
+};
+
+void RegisterPadTestCustomCallPartitioners() {
+  RegisterCustomCallPartitioner(
+      "ReshardWithMinusOneTest",
+      std::make_unique<FixedPadReshardPartitioner>(-1));
+  RegisterCustomCallPartitioner(
+      "ReshardWithDefaultTest",
+      std::make_unique<FixedPadReshardPartitioner>(std::nullopt));
+}
+
+}  // namespace
+
+TEST_P(SpmdPartitioningTest, ReshardWithPadValuePreservesMinusOneAcrossPaths) {
+  RegisterPadTestCustomCallPartitioners();
+
+  struct Case {
+    absl::string_view name;
+    absl::string_view hlo;
+    int64_t num_devices;
+  };
+  const std::vector<Case> kCases = {
+      {"broadcast_scalar", R"hlo(
+HloModule m
+ENTRY entry {
+  %s = s32[] parameter(0), sharding={replicated}
+  %b = s32[5,1] broadcast(%s), dimensions={}, sharding={replicated}
+  ROOT %cc = s32[5,1] custom-call(%b),
+    custom_call_target="ReshardWithMinusOneTest",
+    sharding={devices=[4,1]0,1,2,3}
+})hlo",
+       4},
+      {"pad_from_partial_replicate_halo_exchange", R"hlo(
+HloModule m
+ENTRY entry {
+  %p = s32[6,1] parameter(0),
+    sharding={devices=[2,1,2]0,1,2,3 last_tile_dim_replicate}
+  ROOT %cc = s32[6,1] custom-call(%p),
+    custom_call_target="ReshardWithMinusOneTest",
+    sharding={devices=[4,1]0,1,2,3}
+})hlo",
+       4},
+      {"tile_to_partial_replicate_halo_exchange", R"hlo(
+HloModule m
+ENTRY entry {
+  %p = s32[5,1] parameter(0), sharding={devices=[4,1]0,1,2,3}
+  ROOT %cc = s32[5,1] custom-call(%p),
+    custom_call_target="ReshardWithMinusOneTest",
+    sharding={devices=[2,1,2]0,1,2,3 last_tile_dim_replicate}
+})hlo",
+       4},
+      {"reshard_with_all_to_all", R"hlo(
+HloModule m
+ENTRY entry {
+  %p = s32[5,4] parameter(0), sharding={devices=[1,4]0,1,2,3}
+  ROOT %cc = s32[5,4] custom-call(%p),
+    custom_call_target="ReshardWithMinusOneTest",
+    sharding={devices=[4,1]0,1,2,3}
+})hlo",
+       4},
+      {"try_multiple_source_target_dims_mixed_even_uneven", R"hlo(
+HloModule m
+ENTRY entry {
+  %p = s32[4,4,4,4,4,5] parameter(0),
+    sharding={devices=[2,2,2,1,1,1]0,1,2,3,4,5,6,7}
+  ROOT %cc = s32[4,4,4,4,4,5] custom-call(%p),
+    custom_call_target="ReshardWithMinusOneTest",
+    sharding={devices=[1,1,1,2,2,2]0,1,2,3,4,5,6,7}
+})hlo",
+       8},
+      {"reshard_partial_replicate_with_all_to_all", R"hlo(
+HloModule m
+ENTRY entry {
+  %p = s32[5,4,1] parameter(0),
+    sharding={devices=[1,2,1,2]0,1,2,3 last_tile_dim_replicate}
+  ROOT %cc = s32[5,4,1] custom-call(%p),
+    custom_call_target="ReshardWithMinusOneTest",
+    sharding={devices=[2,2,1]0,1,2,3}
+})hlo",
+       4},
+      {"try_complex_reshard_handling", R"hlo(
+HloModule m
+ENTRY entry {
+  %p = s32[2,5,1] parameter(0),
+    sharding={devices=[2,1,1,2]0,1,2,3 last_tile_dim_replicate}
+  ROOT %cc = s32[2,5,1] custom-call(%p),
+    custom_call_target="ReshardWithMinusOneTest",
+    sharding={devices=[1,4,1]0,1,2,3}
+})hlo",
+       4},
+      {"manual_subgroup", R"hlo(
+HloModule m
+ENTRY entry {
+  %p = s32[5] parameter(0),
+    sharding={devices=[1,2,2]<=[4] last_tile_dims={replicated,manual}}
+  ROOT %cc = s32[5] custom-call(%p),
+    custom_call_target="ReshardWithMinusOneTest",
+    sharding={devices=[2,2]<=[4] last_tile_dims={manual}}
+})hlo",
+       4},
+      {"equal_dims_decomposition", R"hlo(
+HloModule m
+ENTRY entry {
+  %p = s32[4,5,3,3] parameter(0),
+    sharding={devices=[2,1,2,2]0,1,2,3,4,5,6,7}
+  ROOT %cc = s32[4,5,3,3] custom-call(%p),
+    custom_call_target="ReshardWithMinusOneTest",
+    sharding={devices=[2,2,2,1]0,2,3,1,4,6,7,5}
+})hlo",
+       8},
+      {"involuntary_full_rematerialization", R"hlo(
+HloModule m
+ENTRY entry {
+  %p = s32[5,3,3] parameter(0), sharding={devices=[1,2,2]0,1,2,3}
+  ROOT %cc = s32[5,3,3] custom-call(%p),
+    custom_call_target="ReshardWithMinusOneTest",
+    sharding={devices=[2,2,1]0,2,3,1}
+})hlo",
+       4},
+  };
+  for (const Case& c : kCases) {
+    SCOPED_TRACE(c.name);
+    ASSERT_OK_AND_ASSIGN(auto module,
+                         PartitionComputation(c.hlo, c.num_devices));
+    ExpectS32OrS64PadsWithMinusOne<int32_t>(*module, S32);
+  }
+}
+
+TEST_P(SpmdPartitioningTest,
+       ReshardBroadcastScalarWithPadValueToSingleDeviceDoesNotCrash) {
+  RegisterPadTestCustomCallPartitioners();
+  constexpr absl::string_view hlo_string = R"hlo(
+HloModule m
+ENTRY entry {
+  %s = s32[] parameter(0), sharding={replicated}
+  %b = s32[5,1] broadcast(%s), dimensions={}, sharding={replicated}
+  ROOT %cc = s32[5,1] custom-call(%b),
+    custom_call_target="ReshardWithMinusOneTest",
+    sharding={maximal device=0}
+})hlo";
+  ASSERT_OK_AND_ASSIGN(auto module,
+                       PartitionComputation(hlo_string, /*num_devices=*/4));
+  EXPECT_THAT(module->entry_computation()->root_instruction(),
+              op::Broadcast(op::Parameter(0)));
+}
+
+TEST_P(SpmdPartitioningTest,
+       ReshardWithPadValueDoesNotPoisonDefaultReshardCache) {
+  RegisterPadTestCustomCallPartitioners();
+
+  constexpr absl::string_view kMinusOneFirst = R"hlo(
+HloModule m
+ENTRY entry {
+  %p = s32[5,1] parameter(0), sharding={replicated}
+  %cc_m1 = s32[5,1] custom-call(%p),
+    custom_call_target="ReshardWithMinusOneTest",
+    sharding={devices=[4,1]0,1,2,3}
+  %cc_def = s32[5,1] custom-call(%p),
+    custom_call_target="ReshardWithDefaultTest",
+    sharding={devices=[4,1]0,1,2,3}
+  ROOT %t = (s32[5,1], s32[5,1]) tuple(%cc_m1, %cc_def),
+    sharding={{devices=[4,1]0,1,2,3}, {devices=[4,1]0,1,2,3}}
+})hlo";
+  ASSERT_OK_AND_ASSIGN(auto m1,
+                       PartitionComputation(kMinusOneFirst, /*num_devices=*/4));
+  const HloInstruction* root1 = m1->entry_computation()->root_instruction();
+  EXPECT_THAT(
+      root1,
+      op::Tuple(op::DynamicSlice(
+                    op::Pad(op::Parameter(0),
+                            op::Constant(LiteralUtil::CreateR0<int32_t>(-1))),
+                    _, _),
+                op::DynamicSlice(
+                    op::Pad(op::Parameter(0),
+                            op::Constant(LiteralUtil::CreateR0<int32_t>(0))),
+                    _, _)));
+
+  constexpr absl::string_view kDefaultFirstPartialReplicate = R"hlo(
+HloModule m
+ENTRY entry {
+  %p = s32[5,1] parameter(0),
+    sharding={devices=[1,2,2]0,1,2,3 last_tile_dim_replicate}
+  %cc_def = s32[5,1] custom-call(%p),
+    custom_call_target="ReshardWithDefaultTest",
+    sharding={devices=[4,1]0,1,2,3}
+  %cc_m1 = s32[5,1] custom-call(%p),
+    custom_call_target="ReshardWithMinusOneTest",
+    sharding={devices=[4,1]0,1,2,3}
+  ROOT %t = (s32[5,1], s32[5,1]) tuple(%cc_def, %cc_m1),
+    sharding={{devices=[4,1]0,1,2,3}, {devices=[4,1]0,1,2,3}}
+})hlo";
+  ASSERT_OK_AND_ASSIGN(
+      auto m2,
+      PartitionComputation(kDefaultFirstPartialReplicate, /*num_devices=*/4));
+  const HloInstruction* root2 = m2->entry_computation()->root_instruction();
+  EXPECT_THAT(
+      root2,
+      op::Tuple(
+          op::DynamicSlice(
+              op::Pad(_, op::Constant(LiteralUtil::CreateR0<int32_t>(0))), _,
+              _),
+          op::DynamicSlice(
+              op::Pad(_, op::Constant(LiteralUtil::CreateR0<int32_t>(-1))), _,
+              _)));
+}
+
 TEST_P(SpmdPartitioningTest,
        ReduceWindowRank2LargeDimensionWithHaloAndDilation) {
   absl::string_view hlo_string = R"(

@@ -894,7 +894,8 @@ std::optional<HloInstruction*> TileToPartialReplicateHaloExchange(
     const HloSharding& src_sharding, const HloSharding& dst_sharding,
     absl::Span<const int64_t> replicate_dims,
     const SPMDCollectiveOpsCreator& collective_ops_creator,
-    int64_t* next_channel_id, HloInstruction* partition_id, SpmdBuilder* b) {
+    int64_t* next_channel_id, HloInstruction* partition_id, SpmdBuilder* b,
+    const std::optional<Literal>& pad_value) {
   // Source is tile sharding.
   auto padded_src_shape =
       GetPaddedShapeForUnevenPartitioning(base_shape, src_sharding);
@@ -909,6 +910,7 @@ std::optional<HloInstruction*> TileToPartialReplicateHaloExchange(
       MakeTiledPartitionOrdinals(src_sharding, partition_id, b);
 
   auto result = hlo;
+  HloInstruction* pad_hlo = nullptr;
   for (auto dim : replicate_dims) {
     int64_t src_shard_count = src_sharding.dimension(dim);
     int64_t dst_shard_count = dst_sharding.dimension(dim);
@@ -950,8 +952,12 @@ std::optional<HloInstruction*> TileToPartialReplicateHaloExchange(
         left_halo_size_function;
 
     // 3. Halo exchange.
+    if (pad_value.has_value() && pad_hlo == nullptr) {
+      pad_hlo =
+          CreatePadValueOrZero(result->shape().element_type(), pad_value, b);
+    }
     result = ExchangeHaloCompact(result, base_shape, left_halo_size_function,
-                                 right_halo_size_function, nullptr, dim,
+                                 right_halo_size_function, pad_hlo, dim,
                                  src_sharding, partition_ordinals[dim],
                                  collective_ops_creator, next_channel_id, b);
   }
@@ -963,7 +969,8 @@ std::optional<HloInstruction*> PadFromPartialReplicateShape(
     const HloSharding& src_sharding, const HloSharding& dst_sharding,
     absl::Span<const int64_t> expand_tile_dims,
     const SPMDCollectiveOpsCreator& collective_ops_creator,
-    int64_t* next_channel_id, HloInstruction* partition_id, SpmdBuilder* b) {
+    int64_t* next_channel_id, HloInstruction* partition_id, SpmdBuilder* b,
+    const std::optional<Literal>& pad_value) {
   auto padded_src_shape =
       GetPaddedShapeForUnevenPartitioning(base_shape, src_sharding);
   auto padded_dst_shape =
@@ -976,8 +983,7 @@ std::optional<HloInstruction*> PadFromPartialReplicateShape(
       MakeTiledPartitionOrdinals(src_sharding, partition_id, b);
 
   HloInstruction* result = hlo;
-  auto zero = b->AddInstruction(HloInstruction::CreateConstant(
-      LiteralUtil::Zero(hlo->shape().element_type())));
+  HloInstruction* pad_hlo = nullptr;
   std::vector<int64_t> expand_dims_without_halo_exchange;
   // Pad the dimensions needs halo exchange and record the padded dims that
   // won't need halo exchange.
@@ -1020,8 +1026,12 @@ std::optional<HloInstruction*> PadFromPartialReplicateShape(
             dst_per_shard_size - src_per_shard_size,
             dst_per_shard_size - src_per_shard_size, 1));
     // 3. Halo exchange.
+    if (pad_value.has_value() && pad_hlo == nullptr) {
+      pad_hlo =
+          CreatePadValueOrZero(result->shape().element_type(), pad_value, b);
+    }
     result = ExchangeHaloCompact(result, base_shape, left_halo_size_function,
-                                 right_halo_size_function, nullptr, dim,
+                                 right_halo_size_function, pad_hlo, dim,
                                  src_sharding, partition_ordinals[dim],
                                  collective_ops_creator, next_channel_id, b);
   }
@@ -1040,8 +1050,12 @@ std::optional<HloInstruction*> PadFromPartialReplicateShape(
                                            padded_dst_shape.dimensions(dim) -
                                            padded_src_shape.dimensions(dim));
     }
+    if (pad_hlo == nullptr) {
+      pad_hlo =
+          CreatePadValueOrZero(result->shape().element_type(), pad_value, b);
+    }
     result = b->AddInstruction(
-        HloInstruction::CreatePad(padded_shape, result, zero, pad_config));
+        HloInstruction::CreatePad(padded_shape, result, pad_hlo, pad_config));
   }
 
   return result;

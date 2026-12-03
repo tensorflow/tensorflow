@@ -144,6 +144,18 @@ HloInstruction* CreateOne(const Shape& shape, T* b) {
   return CreateConstantBase(shape, /*unused*/ Literal(), b, one);
 }
 
+// Creates a scalar constant instruction with value if provided, or zero of
+// element_type otherwise.
+template <typename T>
+  requires IsCompOrCompBuilder<T>
+HloInstruction* CreatePadValueOrZero(PrimitiveType element_type,
+                                     const std::optional<Literal>& value,
+                                     T* b) {
+  const Shape padding_shape = ShapeUtil::MakeScalarShape(element_type);
+  return value.has_value() ? CreateConstant(padding_shape, value->Clone(), b)
+                           : CreateZero(padding_shape, b);
+}
+
 template <typename NativeT, typename T>
   requires IsCompOrCompBuilder<T>
 HloInstruction* CreateR0WithType(PrimitiveType type, NativeT value, T* b) {
@@ -269,11 +281,8 @@ HloInstruction* PadToShape(HloInstruction* hlo, const Shape& padded_shape, T* b,
     padding_config_dim->set_edge_padding_high(padded_shape.dimensions(i) -
                                               hlo->shape().dimensions(i));
   }
-  const Shape padding_shape =
-      ShapeUtil::MakeScalarShape(hlo->shape().element_type());
   HloInstruction* padding =
-      value.has_value() ? CreateConstant(padding_shape, std::move(*value), b)
-                        : CreateZero(padding_shape, b);
+      CreatePadValueOrZero(hlo->shape().element_type(), value, b);
   return b->AddInstruction(
       HloInstruction::CreatePad(padded_shape, hlo, padding, padding_config));
 }
@@ -545,7 +554,8 @@ std::optional<HloInstruction*> PadFromPartialReplicateShape(
     const HloSharding& src_sharding, const HloSharding& dst_sharding,
     absl::Span<const int64_t> expand_tile_dims,
     const SPMDCollectiveOpsCreator& collective_ops_creator,
-    int64_t* next_channel_id, HloInstruction* partition_id, SpmdBuilder* b);
+    int64_t* next_channel_id, HloInstruction* partition_id, SpmdBuilder* b,
+    const std::optional<Literal>& pad_value = std::nullopt);
 
 // Get the compatible sharding from a partial replicate sharding to a desired
 // target tiled sharding.
@@ -569,7 +579,8 @@ std::optional<HloInstruction*> TileToPartialReplicateHaloExchange(
     const HloSharding& src_sharding, const HloSharding& dst_sharding,
     absl::Span<const int64_t> replicate_dims,
     const SPMDCollectiveOpsCreator& collective_ops_creator,
-    int64_t* next_channel_id, HloInstruction* partition_id, SpmdBuilder* b);
+    int64_t* next_channel_id, HloInstruction* partition_id, SpmdBuilder* b,
+    const std::optional<Literal>& pad_value = std::nullopt);
 
 // Finds a list of dimensions that can be grouped on such that it will have the
 // specified device groups. Group order and dimension order are ignored.
