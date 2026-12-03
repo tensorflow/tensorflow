@@ -25,11 +25,11 @@ option java_multiple_files = true;
 option java_outer_classname = "CustomKernel";
 
 message CustomKernelProto {
-  string name = 1;
+  string name = 1 [deprecated = true];
   stream_executor.KernelLoaderSpecProto kernel_spec = 2;
-  stream_executor.BlockDimProto block_dims = 3;
-  stream_executor.ThreadDimProto thread_dims = 4;
-  optional stream_executor.ClusterDimProto cluster_dim = 5;
-  int64 shared_memory_bytes = 6;
+  stream_executor.BlockDimProto block_dims = 3 [deprecated = true];
+  stream_executor.ThreadDimProto thread_dims = 4 [deprecated = true];
+  optional stream_executor.ClusterDimProto cluster_dim = 5 [deprecated = true];
+  int64 shared_memory_bytes = 6 [deprecated = true];
   optional GpuKernelSpecProto spec = 7;
 }

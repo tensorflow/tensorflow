@@ -69,10 +69,6 @@ TEST(CustomKernelTest, ToProto) {
           kernel_arguments {}
           scratch_bytes: 7
         }
-        name: "kernel_name"
-        block_dims { coordinates { x: 1 y: 2 z: 3 } }
-        thread_dims { coordinates { x: 4 y: 5 z: 6 } }
-        shared_memory_bytes: 7
       )pb"));
 }
 
@@ -108,11 +104,6 @@ TEST(CustomKernelTest, ToProtoWithClusterDims) {
           kernel_arguments {}
           scratch_bytes: 10
         }
-        name: "kernel_name"
-        block_dims { coordinates { x: 1 y: 2 z: 3 } }
-        thread_dims { coordinates { x: 4 y: 5 z: 6 } }
-        cluster_dim { coordinates { x: 7 y: 8 z: 9 } }
-        shared_memory_bytes: 10
       )pb"));
 }
 

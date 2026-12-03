@@ -1253,10 +1253,6 @@ TEST(ThunkProtoDeserializationTest, CustomKernelThunkRoundTrip) {
               kernel_arguments {}
               scratch_bytes: 42
             }
-            name: "test_kernel"
-            block_dims { coordinates { x: 1, y: 1, z: 1 } }
-            thread_dims { coordinates { x: 1, y: 1, z: 1 } }
-            shared_memory_bytes: 42
           }
           args {
             slice { buffer_allocation_index: 0 }
