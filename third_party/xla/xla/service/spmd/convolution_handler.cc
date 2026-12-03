@@ -483,11 +483,11 @@ PartitionConvolutionWithSpatialDimensionHaloExchangeOnRHS(
         left_halo_size_functions[dim].Calculate(0);
     int64_t shard_size_with_halo = new_window.dimensions(i).size();
 
-    // offset_on_padded_shape and padded_full_shape_size are needed only if
-    // we want to mask out-of-range values in ExchangeHaloAndGetValidData().
-    // Since the default value for both the collective-permute is zero and
-    // also we call PadWithValue() on both operands at the beginning, we
-    // don't need to mask here.
+    // Non compact ExchangeHalo fills non destination collective permute cores
+    // with zero, and PadWithZero() already zeroed uneven shard padding, so
+    // mask_invalid_region is false. Compact halo exchange reuses live operand
+    // or collective permute slices for padding shards, so force_mask_in_compact
+    // must be true.
     //
     // TODO(hyoulkee): Consider removing one of the two PadWithValue() calls
     // if it's always safe.
@@ -507,7 +507,7 @@ PartitionConvolutionWithSpatialDimensionHaloExchangeOnRHS(
         offset_on_padded_shape.Calculate(partition_ordinals[dim], b), zero,
         partition_ordinals[dim], collective_ops_creator,
         lhs.state().next_channel_id, b,
-        /*mask_invalid_region=*/false);
+        /*mask_invalid_region=*/false, /*force_mask_in_compact=*/true);
     if (!concat) {
       return nullptr;
     }
@@ -728,11 +728,11 @@ PartitionConvolutionWithSpatialDimensionHaloExchangeOnLHS(
     new_window.mutable_dimensions(i)->set_padding_high(0);
     new_window.mutable_dimensions(i)->set_size(rhs_shard_size);
 
-    // offset_on_padded_shape and padded_full_shape_size are needed only if
-    // we want to mask out-of-range values in ExchangeHaloAndGetValidData().
-    // Since the default value for both the collective-permute is zero and
-    // also we call PadWithValue() on both operands at the beginning, we
-    // don't need to mask here.
+    // Non compact ExchangeHalo fills non destination collective permute cores
+    // with zero, and PadWithZero() already zeroed uneven shard padding, so
+    // mask_invalid_region is false. Compact halo exchange reuses live operand
+    // or collective permute slices for padding shards, so force_mask_in_compact
+    // must be true.
     //
     // TODO(hyoulkee): Consider removing one of the two PadWithValue() calls
     // if it's always safe.
@@ -749,7 +749,7 @@ PartitionConvolutionWithSpatialDimensionHaloExchangeOnLHS(
         offset_on_padded_shape.Calculate(partition_ordinals[dim], b), zero,
         partition_ordinals[dim], lhs.state().collective_ops_creator,
         lhs.state().next_channel_id, b,
-        /*mask_invalid_region=*/false);
+        /*mask_invalid_region=*/false, /*force_mask_in_compact=*/true);
     if (!concat) {
       return nullptr;
     }

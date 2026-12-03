@@ -3704,6 +3704,73 @@ ENTRY entry {
                   op::Shape("f32[3,3,512,512]")));
 }
 
+TEST_P(SpmdPartitioningTest,
+       ConvolutionLhsTiledRhsTiledCompactHaloMasksOutOfBounds) {
+  auto zero = op::Constant(LiteralUtil::CreateR0<float>(0));
+  auto shard_ordinal = op::Reshape(op::DynamicSlice(
+      op::Constant(LiteralUtil::CreateR1<int32_t>({0, 1, 2, 3})),
+      op::PartitionId()));
+  auto bound_lookup = [&](const std::vector<int32_t>& bounds) {
+    return op::Broadcast(op::Reshape(op::DynamicSlice(
+        op::Constant(LiteralUtil::CreateR1<int32_t>(bounds)), shard_ordinal)));
+  };
+  {
+    SCOPED_TRACE("halo_on_lhs");
+    constexpr absl::string_view kHloOnLhs = R"(
+HloModule module
+
+ENTRY entry {
+  %lhs = f32[1,1,24] parameter(0)
+  %lhs.copy = f32[1,1,24] copy(%lhs), sharding={devices=[1,1,4]<=[4]}
+  %rhs = f32[1,1,12] parameter(1)
+  %rhs.copy = f32[1,1,12] copy(%rhs), sharding={devices=[1,1,4]<=[4]}
+  ROOT %conv = f32[1,1,1] convolution(%lhs.copy, %rhs.copy),
+    window={size=12 pad=0_21 rhs_dilate=4}, dim_labels=bf0_oi0->bf0,
+    sharding={replicated}
+})";
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         PartitionComputation(kHloOnLhs, /*num_devices=*/4));
+    const HloInstruction* root =
+        module->entry_computation()->root_instruction();
+    auto mask = op::And(op::Lt(op::Iota(), bound_lookup({9, 9, 0, -12})),
+                        op::Ge(op::Iota(), bound_lookup({0, 0, 9, 9})));
+    EXPECT_THAT(root, AllOf(op::AllReduce(op::Convolution(
+                                AllOf(op::Select(mask, _, op::Broadcast(zero)),
+                                      op::Shape("f32[1,1,9]")),
+                                op::Shape("f32[1,1,3]"))),
+                            op::Shape("f32[1,1,1]")));
+  }
+  {
+    SCOPED_TRACE("halo_on_rhs");
+    constexpr absl::string_view kHloOnRhs = R"(
+HloModule module
+
+ENTRY entry {
+  %lhs = f32[1,1,8] parameter(0)
+  %lhs.copy = f32[1,1,8] copy(%lhs), sharding={devices=[1,1,4]<=[4]}
+  %rhs = f32[1,1,8] parameter(1)
+  %rhs.copy = f32[1,1,8] copy(%rhs), sharding={devices=[1,1,4]<=[4]}
+  ROOT %conv = f32[1,1,1] convolution(%lhs.copy, %rhs.copy),
+    window={size=8 stride=6 pad=5_0}, dim_labels=bf0_oi0->bf0,
+    sharding={replicated}
+})";
+    SpmdPartitionerOptions options;
+    options.conv_halo_exchange_always_on_lhs = false;
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<HloModule> module,
+        PartitionComputation(kHloOnRhs, /*num_devices=*/4, options));
+    const HloInstruction* root =
+        module->entry_computation()->root_instruction();
+    auto mask = op::And(op::Lt(op::Iota(), bound_lookup({2, 1, -1, -3})),
+                        op::Ge(op::Iota(), bound_lookup({0, 0, 2, 2})));
+    EXPECT_THAT(root, AllOf(op::AllReduce(op::Convolution(
+                                op::Shape("f32[1,1,2]"),
+                                AllOf(op::Select(mask, _, op::Broadcast(zero)),
+                                      op::Shape("f32[1,1,2]")))),
+                            op::Shape("f32[1,1,1]")));
+  }
+}
+
 TEST_P(SpmdPartitioningTest, ConcatenateAlongNonPartitionedDimension) {
   absl::string_view hlo_string = R"(
 HloModule module
