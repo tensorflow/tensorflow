@@ -13,54 +13,10 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-// This header declares classes for the infeed manager and the infeed
-// buffer that are used by the GPU runtime to transfer buffers into an
-// executing GPU computation, e.g., to feed data into a while loop.
-
 #ifndef XLA_SERVICE_GPU_INFEED_MANAGER_H_
 #define XLA_SERVICE_GPU_INFEED_MANAGER_H_
 
-#include <memory>
-
-#include "absl/status/status.h"
-#include "xla/literal.h"
-#include "xla/service/gpu/xfeed_queue.h"
-#include "xla/shape_tree.h"
-#include "xla/stream_executor/device_address_handle.h"
-#include "xla/stream_executor/stream_executor.h"
-
-namespace xla {
-namespace gpu {
-
-// TODO(b/30467474) Once GPU infeed implementation settles, consider
-// folding back the cpu and gpu infeed implementations into a generic
-// one if possible.
-//
-// Current limitations:
-// * Does not handle multiple devices/replicas.
-//
-// * Buffer space on GPU is allocated on every infeed enqueue request,
-// and it does not handle the case when it runs out of
-// memory. Potential solution is to pre-allocate a fixed amount of
-// memory and block when that memory is full.
-
-// Client-side class used to enqueue infeed buffers.
-class InfeedManager
-    : public BlockingXfeedQueue<ShapeTree<se::DeviceAddressHandle>> {
- public:
-  explicit InfeedManager(se::StreamExecutor* executor);
-
-  absl::Status TransferLiteralToInfeed(se::StreamExecutor* executor,
-                                       const LiteralSlice& literal);
-
- private:
-  se::Stream* stream() const { return stream_.get(); }
-
-  // Stream used to enqueue infeed device copies.
-  std::unique_ptr<se::Stream> stream_;
-};
-
-}  // namespace gpu
-}  // namespace xla
+// IWYU pragma: private, include "xla/backends/gpu/runtime/transfer_manager/infeed_manager.h"
+#include "xla/backends/gpu/runtime/transfer_manager/infeed_manager.h"  // IWYU pragma: export // INLINER_FORWARD_TO
 
 #endif  // XLA_SERVICE_GPU_INFEED_MANAGER_H_

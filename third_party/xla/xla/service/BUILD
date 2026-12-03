@@ -1073,7 +1073,7 @@ cc_library(
     ] + if_gpu_is_configured([
         ":service",
         "//xla/backends/gpu:gpu_compiler",
-        "//xla/service/gpu:gpu_transfer_manager",
+        "//xla/backends/gpu/runtime/transfer_manager:gpu_transfer_manager",
     ]) + if_cuda_is_configured([
         "//xla/backends/gpu:nvptx_compiler",
         "//xla/stream_executor/cuda:stream_executor_cuda",

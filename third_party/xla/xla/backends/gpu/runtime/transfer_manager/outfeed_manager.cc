@@ -13,7 +13,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "xla/service/gpu/outfeed_manager.h"
+#include "xla/backends/gpu/runtime/transfer_manager/outfeed_manager.h"
 
 #include <memory>
 

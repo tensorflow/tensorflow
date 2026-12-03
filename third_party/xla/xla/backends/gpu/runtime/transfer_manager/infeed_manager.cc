@@ -13,7 +13,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "xla/service/gpu/infeed_manager.h"
+#include "xla/backends/gpu/runtime/transfer_manager/infeed_manager.h"
 
 #include <cstdint>
 #include <limits>
@@ -25,8 +25,8 @@ limitations under the License.
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
+#include "xla/backends/gpu/runtime/transfer_manager/xfeed_queue.h"
 #include "xla/literal.h"
-#include "xla/service/gpu/xfeed_queue.h"
 #include "xla/shape.h"
 #include "xla/shape_tree.h"
 #include "xla/shape_util.h"
