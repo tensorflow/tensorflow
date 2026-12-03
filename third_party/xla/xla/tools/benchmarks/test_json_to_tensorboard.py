@@ -14,6 +14,8 @@
 # ============================================================================
 """Tests for json_to_tensorboard.py."""
 
+import contextlib
+import io
 import json
 import os
 import shutil
@@ -133,6 +135,33 @@ class TestJsonToTensorBoard(unittest.TestCase):
       self.assertAlmostEqual(
           events[0].value, self.cpu_data["metrics"][base_key]["value"]
       )
+
+  def test_skipped_metrics_not_counted_as_written(self):
+    """Verifies that skipped metrics are not included in the written count."""
+
+    mixed_data = {
+        "metrics": {
+            "latency": {"value": 2.5},
+            "missing": {},
+            "unit": {"value": "n/a"},
+        }
+    }
+
+    with open(self.gpu_json_path, "w") as f:
+      json.dump(mixed_data, f)
+
+    output = io.StringIO()
+
+    test_step = 30
+
+    with contextlib.redirect_stdout(output):
+      self.run_script(self.gpu_json_path, test_step)
+
+    actual_output = output.getvalue()
+
+    expected = "Successfully wrote 1 metrics to TensorBoard."
+
+    self.assertIn(expected, actual_output)
 
 
 if __name__ == "__main__":

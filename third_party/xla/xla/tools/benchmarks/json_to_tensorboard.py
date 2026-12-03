@@ -82,6 +82,8 @@ def main():
     wall_time = time.time()
     step = args.step
 
+    written_count = 0
+
     for metric_name, metric_data in metrics.items():
       val = metric_data.get("value")
 
@@ -100,8 +102,10 @@ def main():
       event = event_pb2.Event(wall_time=wall_time, step=step, summary=summary)
       writer.add_event(event)
 
+      written_count += 1
+
     writer.close()
-    print(f"Successfully wrote {len(metrics)} metrics to TensorBoard.")
+    print(f"Successfully wrote {written_count} metrics to TensorBoard.")
 
   except (IOError, OSError, ValueError) as e:
     print(f"::error::Failed to write TensorBoard events: {e}")
