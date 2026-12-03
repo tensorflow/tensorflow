@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <cstdint>
 #include <memory>
+#include <utility>
 #include <vector>
 
 #include <gmock/gmock.h>
@@ -636,6 +637,56 @@ TEST_F(HostOffloadUtilsTest,
   std::vector<InstructionAndShapeIndex> pred_cc =
       GetPredecessors(InstructionAndShapeIndex(cc, {}), *call_graph);
   EXPECT_THAT(pred_cc, ElementsAre(InstructionAndShapeIndex(host_param, {})));
+}
+
+TEST_F(HostOffloadUtilsTest, MultipleCallersGetPredecessorsDeterministicOrder) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule my_module
+
+callee {
+  x = f32[8] parameter(0)
+  ROOT r = f32[8] copy(x)
+}
+
+ENTRY main {
+  p0 = f32[8] parameter(0)
+  p1 = f32[8] parameter(1)
+  p2 = f32[8] parameter(2)
+  p3 = f32[8] parameter(3)
+  p4 = f32[8] parameter(4)
+  p5 = f32[8] parameter(5)
+  c0 = f32[8] call(p0), to_apply=callee
+  c1 = f32[8] call(p1), to_apply=callee
+  c2 = f32[8] call(p2), to_apply=callee
+  c3 = f32[8] call(p3), to_apply=callee
+  c4 = f32[8] call(p4), to_apply=callee
+  c5 = f32[8] call(p5), to_apply=callee
+  ROOT out = (f32[8], f32[8], f32[8], f32[8], f32[8], f32[8]) tuple(c0, c1, c2, c3, c4, c5)
+}
+)hlo";
+
+  std::vector<std::unique_ptr<HloModule>> modules;
+  constexpr int kNumRuns = 16;
+  modules.reserve(kNumRuns);
+  for (int i = 0; i < kNumRuns; ++i) {
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         ParseAndReturnVerifiedModule(kHlo));
+    std::unique_ptr<CallGraph> call_graph = CallGraph::Build(module.get());
+    HloInstruction* x = FindInstruction(module.get(), "x");
+    ASSERT_NE(x, nullptr);
+    std::vector<InstructionAndShapeIndex> preds =
+        GetPredecessors(InstructionAndShapeIndex(x, {}), *call_graph);
+    EXPECT_THAT(
+        preds,
+        ElementsAre(
+            InstructionAndShapeIndex(FindInstruction(module.get(), "p0"), {}),
+            InstructionAndShapeIndex(FindInstruction(module.get(), "p1"), {}),
+            InstructionAndShapeIndex(FindInstruction(module.get(), "p2"), {}),
+            InstructionAndShapeIndex(FindInstruction(module.get(), "p3"), {}),
+            InstructionAndShapeIndex(FindInstruction(module.get(), "p4"), {}),
+            InstructionAndShapeIndex(FindInstruction(module.get(), "p5"), {})));
+    modules.push_back(std::move(module));
+  }
 }
 
 }  // namespace
