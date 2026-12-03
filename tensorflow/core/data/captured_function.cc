@@ -47,6 +47,7 @@ limitations under the License.
 #include "tensorflow/core/framework/op_def.pb.h"
 #include "tensorflow/core/framework/op_kernel.h"
 #include "tensorflow/core/framework/stats_aggregator.h"
+#include "tensorflow/core/framework/types.h"
 #include "tensorflow/core/framework/types.pb.h"
 #include "tensorflow/core/lib/core/errors.h"
 #include "tensorflow/core/lib/random/random.h"
@@ -690,8 +691,12 @@ absl::Status CapturedFunction::Instantiate(
   DataTypeVector ret_types;
   TF_RETURN_IF_ERROR(lib->GetRetTypes(f_handle, &ret_types));
 
-  bool is_multi_device;
-  TF_RETURN_IF_ERROR(IsMultiDevice(lib, &is_multi_device));
+  bool is_multi_device = false;
+  // `InstantiatedCapturedFunction::ShouldCreateRendezvous()` ignores
+  // `is_multi_device_` on CPU devices, so skip the library scan on CPU.
+  if (lib->device()->device_type() != DEVICE_CPU) {
+    TF_RETURN_IF_ERROR(IsMultiDevice(lib, &is_multi_device));
+  }
   *instantiated_captured_function = absl::WrapUnique(
       new InstantiatedCapturedFunction(lib, f_handle, std::move(ret_types),
                                        *params.runner, this, is_multi_device));

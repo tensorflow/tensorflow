@@ -100,6 +100,32 @@ cc_library(
     ]),
 )
 
+tf_cc_test(
+    name = "captured_function_test",
+    size = "small",
+    srcs = ["captured_function_test.cc"],
+    # copybara:uncomment extra_copts = ["-Wthread-safety-analysis"],
+    deps = [
+        ":captured_function",
+        "//tensorflow/core:core_cpu_internal",
+        "//tensorflow/core:framework",
+        "//tensorflow/core:lib",
+        "//tensorflow/core:protos_all_cc",
+        "//tensorflow/core:session_options",
+        "//tensorflow/core:test_main",
+        "//tensorflow/core/kernels:function_ops",
+        "//tensorflow/core/ops",
+        "//tensorflow/core/platform:refcount",
+        "//tensorflow/core/public:version",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/types:span",
+        "@com_google_googletest//:gtest",
+        "@xla//xla/tsl/platform:errors",
+    ],
+)
+
 cc_library(
     name = "compression_utils",
     srcs = ["compression_utils.cc"],
