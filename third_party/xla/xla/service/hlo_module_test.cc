@@ -998,6 +998,130 @@ TEST_F(HloModuleTest, PrintOriginalValue) {
       module->ToString(HloPrintOptions().set_print_original_value(false)));
 }
 
+TEST_F(HloModuleTest, ReplaceComputationsDeterministicPostOrder) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule replace_deterministic
+
+old_0 {
+  p = f32[] parameter(0)
+  ROOT r = f32[] negate(p)
+}
+
+old_1 {
+  p = f32[] parameter(0)
+  ROOT r = f32[] abs(p)
+}
+
+old_2 {
+  p = f32[] parameter(0)
+  ROOT r = f32[] exponential(p)
+}
+
+old_3 {
+  p = f32[] parameter(0)
+  ROOT r = f32[] log(p)
+}
+
+old_4 {
+  p = f32[] parameter(0)
+  ROOT r = f32[] tanh(p)
+}
+
+old_5 {
+  p = f32[] parameter(0)
+  ROOT r = f32[] sine(p)
+}
+
+shared_old {
+  p = f32[] parameter(0)
+  ROOT r = f32[] cosine(p)
+}
+
+wrapper_0 {
+  p = f32[] parameter(0)
+  c0 = f32[] call(p), to_apply=old_0
+  c1 = f32[] call(c0), to_apply=old_1
+  c2 = f32[] call(c1), to_apply=old_2
+  c3 = f32[] call(c2), to_apply=old_3
+  c4 = f32[] call(c3), to_apply=old_4
+  c5 = f32[] call(c4), to_apply=old_5
+  ROOT s = f32[] call(c5), to_apply=shared_old
+}
+
+wrapper_1 {
+  p = f32[] parameter(0)
+  ROOT s = f32[] call(p), to_apply=shared_old
+}
+
+wrapper_2 {
+  p = f32[] parameter(0)
+  ROOT s = f32[] call(p), to_apply=shared_old
+}
+
+wrapper_3 {
+  p = f32[] parameter(0)
+  ROOT s = f32[] call(p), to_apply=shared_old
+}
+
+wrapper_4 {
+  p = f32[] parameter(0)
+  ROOT s = f32[] call(p), to_apply=shared_old
+}
+
+ENTRY main {
+  p = f32[] parameter(0)
+  w0 = f32[] call(p), to_apply=wrapper_0
+  w1 = f32[] call(w0), to_apply=wrapper_1
+  w2 = f32[] call(w1), to_apply=wrapper_2
+  w3 = f32[] call(w2), to_apply=wrapper_3
+  ROOT w4 = f32[] call(w3), to_apply=wrapper_4
+}
+)hlo";
+
+  // Keep modules alive across iterations so each run gets distinct computation
+  // and instruction pointer addresses.
+  std::vector<std::unique_ptr<VerifiedHloModule>> modules;
+  std::vector<std::string> expected_order;
+  constexpr int kNumRuns = 16;
+  modules.reserve(kNumRuns);
+  for (int run = 0; run < kNumRuns; ++run) {
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                         ParseAndReturnVerifiedModule(kHlo));
+    absl::flat_hash_map<HloComputation*, HloComputation*> replacements;
+    auto make_new_comp = [&](absl::string_view name) {
+      HloComputation::Builder b(name);
+      HloInstruction* p =
+          b.AddInstruction(HloInstruction::CreateParameter(0, r0f32_, "p"));
+      b.AddInstruction(
+          HloInstruction::CreateUnary(r0f32_, HloOpcode::kCopy, p));
+      return module->AddEmbeddedComputation(b.Build());
+    };
+    for (int i = 0; i < 6; ++i) {
+      HloComputation* old_comp =
+          module->GetComputationWithName(absl::StrCat("old_", i));
+      ASSERT_NE(old_comp, nullptr);
+      replacements[old_comp] = make_new_comp(absl::StrCat("new_", i));
+    }
+    HloComputation* shared_old = module->GetComputationWithName("shared_old");
+    ASSERT_NE(shared_old, nullptr);
+    replacements[shared_old] = make_new_comp("shared_new");
+
+    module->ReplaceComputations(replacements);
+
+    std::vector<std::string> actual_order;
+    for (const HloComputation* comp : module->MakeComputationPostOrder()) {
+      actual_order.emplace_back(comp->name());
+    }
+    if (run == 0) {
+      expected_order = actual_order;
+    } else {
+      EXPECT_EQ(actual_order, expected_order)
+          << "Nondeterministic computation post-order on run " << run;
+    }
+    modules.push_back(std::move(module));
+  }
+}
+
 }  // namespace
 
 }  // namespace xla
