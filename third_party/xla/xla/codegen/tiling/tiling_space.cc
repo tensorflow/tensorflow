@@ -512,13 +512,6 @@ std::string TilingSpace::ToString() const {
   if (!constraint_.IsAlwaysSatisfied()) {
     ss << "Constraints:\n" << constraint_.ToString() << "\n";
   }
-  if (!divisibility_constraints_.empty()) {
-    ss << "Divisibility constraints:\n";
-    for (const auto& c : divisibility_constraints_) {
-      ss << c.expr.ToString(dimensions_.size()) << " is multiple of "
-         << c.tile_size.ToString(dimensions_.size()) << "\n";
-    }
-  }
   return ss.str();
 }
 
@@ -583,24 +576,6 @@ absl::Status TilingSpace::AssignTileSizes(
     return absl::InvalidArgumentError(absl::StrFormat(
         "Tile sizes %s do not satisfy constraint %s",
         absl::StrJoin(tile_sizes, ","), constraint_.ToString()));
-  }
-
-  for (const auto& c : divisibility_constraints_) {
-    SymbolicExpr replaced_size = c.tile_size.Replace(replacement_map);
-    if (replaced_size.GetType() != SymbolicExprType::kConstant) {
-      return absl::InternalError(absl::StrFormat(
-          "Expected tile size symbol to evaluate to a constant after "
-          "replacement, but got %s.",
-          replaced_size.ToString(dimensions_.size())));
-    }
-    int64_t concrete_tile_size = replaced_size.GetValue();
-    SymbolicExpr replaced_expr = c.expr.Replace(replacement_map);
-    if (!replaced_expr.IsMultipleOf(concrete_tile_size)) {
-      return absl::InvalidArgumentError(absl::StrFormat(
-          "Divisibility constraint not satisfied: %s is not a clean multiple "
-          "of %d.",
-          replaced_expr.ToString(dimensions_.size()), concrete_tile_size));
-    }
   }
 
   InitSimplificationIndexing();
@@ -751,7 +726,7 @@ std::unique_ptr<TilingSpace> TilingSpace::Clone(
     // must be trivial.
     CHECK(is_symbolic_) << "Cloning into another MLIRContext is only "
                            "supported for a symbolic TilingSpace.";
-    CHECK(divisibility_constraints_.empty() && constraint_.IsAlwaysSatisfied())
+    CHECK(constraint_.IsAlwaysSatisfied())
         << "Cloning a TilingSpace with constraints into another MLIRContext is "
            "not supported.";
     RegisterSymbolicExprStorage(target_context);
@@ -761,7 +736,6 @@ std::unique_ptr<TilingSpace> TilingSpace::Clone(
   cloned->mlir_context_ = rebind ? target_context : mlir_context_;
   cloned->is_symbolic_ = is_symbolic_;
   cloned->constraint_ = constraint_;
-  cloned->divisibility_constraints_ = divisibility_constraints_;
 
   cloned->dimensions_ = dimensions_;
   cloned->hlo_to_dimension_.reserve(hlo_to_dimension_.size());
