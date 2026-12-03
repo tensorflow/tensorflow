@@ -1,507 +1,504 @@
 Auto generated patch. Do not edit or delete it, even if empty.
-diff -ruN --strip-trailing-cr a/libc/cmake/modules/LLVMLibCCompileOptionRules.cmake b/libc/cmake/modules/LLVMLibCCompileOptionRules.cmake
---- a/libc/cmake/modules/LLVMLibCCompileOptionRules.cmake
-+++ b/libc/cmake/modules/LLVMLibCCompileOptionRules.cmake
-@@ -126,6 +126,7 @@
+diff -ruN --strip-trailing-cr a/clang/docs/ReleaseNotes.md b/clang/docs/ReleaseNotes.md
+--- a/clang/docs/ReleaseNotes.md
++++ b/clang/docs/ReleaseNotes.md
+@@ -602,10 +602,6 @@
+   `fwrite_unlocked`, and `fgets_unlocked` when the requested size exceeds the
+   corresponding buffer (or is negative for `fgets_unlocked`).
  
-   libc_add_definition(config_options "LIBC_COPT_STRING_LENGTH_IMPL=${LIBC_CONF_STRING_LENGTH_IMPL}")
-   libc_add_definition(config_options "LIBC_COPT_FIND_FIRST_CHARACTER_IMPL=${LIBC_CONF_FIND_FIRST_CHARACTER_IMPL}")
-+  libc_add_definition(config_options "LIBC_COPT_STRCMP_IMPL=${LIBC_CONF_STRCMP_IMPL}")
+-- `-Wfortify-source` now diagnoses when `getlogin_r`, `ttyname_r`, `ptsname_r`,
+-  or `confstr` is called with a size argument larger than the destination
+-  buffer.
+-
+ - The `cannot overload a member function` diagnostic now describes the previous
+   declaration first, matching the order in which the declarations appear in the
+   source. (#GH219803)
+@@ -1064,12 +1060,6 @@
+ - Clang now diagnoses incompatible `weak` and `ifunc` attributes, including
+   weak linkage introduced through redeclarations or `#pragma weak`. (#GH220923)
  
-   if(LIBC_CONF_MEMSET_X86_USE_SOFTWARE_PREFETCHING)
-     libc_add_definition(config_options "LIBC_COPT_MEMSET_X86_USE_SOFTWARE_PREFETCHING")
-diff -ruN --strip-trailing-cr a/libc/config/config.json b/libc/config/config.json
---- a/libc/config/config.json
-+++ b/libc/config/config.json
-@@ -102,6 +102,10 @@
-       "value": "element",
-       "doc": "Selects the implementation for find-first-character-related functions: 'element', 'word', 'clang_vector', or 'arch_vector'."
-     },
-+    "LIBC_CONF_STRCMP_IMPL": {
-+      "value": "element",
-+      "doc": "Selects the implementation for strcmp: 'element' or 'clang_vector'."
-+    },
-     "LIBC_CONF_MEMSET_X86_USE_SOFTWARE_PREFETCHING": {
-       "value": false,
-       "doc": "Inserts prefetch for write instructions (PREFETCHW) for memset on x86 to recover performance when hardware prefetcher is disabled."
-diff -ruN --strip-trailing-cr a/libc/src/string/memory_utils/CMakeLists.txt b/libc/src/string/memory_utils/CMakeLists.txt
---- a/libc/src/string/memory_utils/CMakeLists.txt
-+++ b/libc/src/string/memory_utils/CMakeLists.txt
-@@ -90,6 +90,17 @@
-   inline_strcmp
-   HDRS
-     inline_strcmp.h
-+    generic/inline_strcmp.h
-+  DEPENDS
-+    libc.hdr.stdint_proxy
-+    libc.src.__support.common
-+    libc.src.__support.CPP.algorithm
-+    libc.src.__support.CPP.bit
-+    libc.src.__support.CPP.optional
-+    libc.src.__support.CPP.simd
-+    libc.src.__support.macros.attributes
-+    libc.src.__support.macros.config
-+    libc.src.__support.macros.optimization
- )
+-- `#pragma weak alias = target` no longer makes every later use of `alias`
+-  ambiguous when `alias` was already declared: the alias is now checked and
+-  merged as a redeclaration of the existing declaration, so conflicting types,
+-  internal linkage, or an existing definition of `alias` are diagnosed.
+-  (#GH35478), (#GH56760)
+-
+ - Fixed crash (assertion) when the `alloc_align` attribute was applied to a declaration whose type has a `FunctionProtoType` but which is not itself a `FunctionDecl`, such as a function-pointer variable. (#GH122058)
  
- add_header_library(
-diff -ruN --strip-trailing-cr a/libc/src/string/memory_utils/generic/inline_strcmp.h b/libc/src/string/memory_utils/generic/inline_strcmp.h
---- a/libc/src/string/memory_utils/generic/inline_strcmp.h
-+++ b/libc/src/string/memory_utils/generic/inline_strcmp.h
-@@ -0,0 +1,213 @@
-+//===----------------------------------------------------------------------===//
-+//
-+// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
-+// See https://llvm.org/LICENSE.txt for license information.
-+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
-+//
-+//===----------------------------------------------------------------------===//
-+///
-+/// \file
-+/// fast clang_vector based strcmp implementation.
-+///
-+//===----------------------------------------------------------------------===//
-+
-+#ifndef LLVM_LIBC_SRC_STRING_MEMORY_UTILS_GENERIC_INLINE_STRCMP_H
-+#define LLVM_LIBC_SRC_STRING_MEMORY_UTILS_GENERIC_INLINE_STRCMP_H
-+
-+#include "hdr/stdint_proxy.h"
-+#include "src/__support/CPP/algorithm.h"
-+#include "src/__support/CPP/bit.h"
-+#include "src/__support/CPP/optional.h"
-+#include "src/__support/CPP/simd.h"
-+#include "src/__support/common.h"
-+#include "src/__support/macros/attributes.h"
-+#include "src/__support/macros/config.h"
-+#include "src/__support/macros/optimization.h"
-+
-+#include <stddef.h>
-+
-+namespace LIBC_NAMESPACE_DECL {
-+namespace clang_vector {
-+
-+using vec_ty = cpp::simd<unsigned char>;
-+using mask_ty = cpp::simd_mask<unsigned char>;
-+
-+LIBC_INLINE_VAR constexpr size_t VEC_SIZE = sizeof(vec_ty);
-+LIBC_INLINE_VAR constexpr size_t LOOP_UNROLL_FACTOR = 4;
-+LIBC_INLINE_VAR constexpr size_t LOOP_BLOCK_SIZE =
-+    LOOP_UNROLL_FACTOR * VEC_SIZE;
-+
-+LIBC_NO_SANITIZE_OOB_ACCESS LIBC_INLINE static mask_ty
-+are_equal_and_nonzero(const unsigned char *lhs, const unsigned char *rhs) {
-+  constexpr vec_ty zero = 0;
-+  vec_ty a = cpp::load<vec_ty>(lhs, /*aligned=*/false);
-+  vec_ty b = cpp::load<vec_ty>(rhs, /*aligned=*/false);
-+  return (a == b) & ~(a == zero);
-+}
-+
-+// Returns the comparison result for a single vector width, assuming
-+// that at least one lane is zero/not equal.
-+LIBC_INLINE static int cmp_return_diff(const unsigned char *lhs,
-+                                       const unsigned char *rhs,
-+                                       mask_ty eq_and_nonzero) {
-+  using bitmask_t = cpp::simd_bitmask<unsigned char>;
-+  uint64_t stop_bits = static_cast<uint64_t>(
-+      static_cast<bitmask_t>(~cpp::to_bitmask(eq_and_nonzero)));
-+  size_t idx = static_cast<size_t>(cpp::countr_zero(stop_bits));
-+  return static_cast<int>(lhs[idx]) - static_cast<int>(rhs[idx]);
-+}
-+
-+// Performs n bytes of comparison and returns an optional representing whether
-+// there was a comparison, and if so, what the value of the comparison was. This
-+// is used for aligning up to page boundaries.
-+LIBC_INLINE static cpp::optional<int>
-+cmp_scalar_n(const unsigned char *lhs, const unsigned char *rhs, size_t n) {
-+  LIBC_LOOP_NOUNROLL
-+  for (size_t i = 0; i < n; ++i) {
-+    unsigned char lc = lhs[i];
-+    unsigned char rc = rhs[i];
-+    if (lc != rc || lc == 0)
-+      return static_cast<int>(lc) - static_cast<int>(rc);
-+  }
-+  return cpp::nullopt;
-+}
-+
-+// Compares LOOP_BLOCK_SIZE (4 * VEC_SIZE) bytes per iteration while at least
-+// LOOP_BLOCK_SIZE bytes remain before either pointer's page boundary. Uses
-+// unsigned min reduction to perform a single null check per 4-vector block.
-+LIBC_NO_SANITIZE_OOB_ACCESS LIBC_ALWAYS_INLINE static cpp::optional<int>
-+cmp_block_loop(const unsigned char *&lhs, const unsigned char *&rhs,
-+               size_t &safe_bytes) {
-+  LIBC_LOOP_NOUNROLL
-+  while (safe_bytes >= LOOP_BLOCK_SIZE) {
-+    vec_ty a0 = cpp::load<vec_ty>(lhs, /*aligned=*/false);
-+    vec_ty b0 = cpp::load<vec_ty>(rhs, /*aligned=*/false);
-+    vec_ty a1 = cpp::load<vec_ty>(lhs + VEC_SIZE, /*aligned=*/false);
-+    vec_ty b1 = cpp::load<vec_ty>(rhs + VEC_SIZE, /*aligned=*/false);
-+    vec_ty a2 = cpp::load<vec_ty>(lhs + 2 * VEC_SIZE, /*aligned=*/false);
-+    vec_ty b2 = cpp::load<vec_ty>(rhs + 2 * VEC_SIZE, /*aligned=*/false);
-+    vec_ty a3 = cpp::load<vec_ty>(lhs + 3 * VEC_SIZE, /*aligned=*/false);
-+    vec_ty b3 = cpp::load<vec_ty>(rhs + 3 * VEC_SIZE, /*aligned=*/false);
-+
-+    auto eq = ((a0 == b0) & (a1 == b1)) & ((a2 == b2) & (a3 == b3));
-+    vec_ty min_a = cpp::min(cpp::min(a0, a1), cpp::min(a2, a3));
-+    constexpr vec_ty zero = 0;
-+    mask_ty ok = eq & ~(min_a == zero);
-+    if (LIBC_UNLIKELY(!cpp::all_of(ok))) {
-+      LIBC_LOOP_UNROLL
-+      for (size_t i = 0; i < LOOP_UNROLL_FACTOR; ++i) {
-+        const unsigned char *l = lhs + i * VEC_SIZE;
-+        const unsigned char *r = rhs + i * VEC_SIZE;
-+        mask_ty m = are_equal_and_nonzero(l, r);
-+        if (!cpp::all_of(m))
-+          return cmp_return_diff(l, r, m);
-+      }
-+      __builtin_unreachable();
-+    }
-+    lhs += LOOP_BLOCK_SIZE;
-+    rhs += LOOP_BLOCK_SIZE;
-+    safe_bytes -= LOOP_BLOCK_SIZE;
-+  }
-+  return cpp::nullopt;
-+}
-+
-+LIBC_NO_SANITIZE_OOB_ACCESS LIBC_ALWAYS_INLINE int strcmp(const char *left,
-+                                                          const char *right) {
-+  constexpr size_t min_page_size = 4096;
-+  static_assert(cpp::has_single_bit(min_page_size) &&
-+                    cpp::has_single_bit(LOOP_BLOCK_SIZE) &&
-+                    min_page_size % LOOP_BLOCK_SIZE == 0,
-+                "4x vector block must cleanly divide a page.");
-+
-+  const unsigned char *orig_lhs = reinterpret_cast<const unsigned char *>(left);
-+  const unsigned char *lhs = orig_lhs;
-+  const unsigned char *rhs = reinterpret_cast<const unsigned char *>(right);
-+
-+  constexpr uintptr_t page_mask = min_page_size - 1;
-+  const uintptr_t page_offset_or =
-+      (reinterpret_cast<uintptr_t>(lhs) | reinterpret_cast<uintptr_t>(rhs)) &
-+      page_mask;
-+
-+  // Fast path for short-to-medium strings (up to 4 * VEC_SIZE bytes) with
-+  // per-vector page headroom checks. We use the or of the two page offsets
-+  // as it is a cheap way to guarantee that both sides fit into the page
-+  // with rare (harmless) false negatives.
-+  size_t step;
-+  if (LIBC_LIKELY(page_offset_or <= min_page_size - VEC_SIZE)) {
-+    size_t checked = 0;
-+    LIBC_LOOP_UNROLL
-+    for (size_t i = 0; i < LOOP_UNROLL_FACTOR; ++i) {
-+      if (i > 0 &&
-+          LIBC_UNLIKELY(page_offset_or > min_page_size - (i + 1) * VEC_SIZE))
-+        break;
-+      const unsigned char *l = lhs + i * VEC_SIZE;
-+      const unsigned char *r = rhs + i * VEC_SIZE;
-+      mask_ty eq_and_nonzero = are_equal_and_nonzero(l, r);
-+      if (LIBC_LIKELY(!cpp::all_of(eq_and_nonzero)))
-+        return cmp_return_diff(l, r, eq_and_nonzero);
-+      checked += VEC_SIZE;
-+    }
-+    step = checked - (reinterpret_cast<uintptr_t>(lhs) & (VEC_SIZE - 1));
-+  } else {
-+    // Cold path: at least one pointer is within VEC_SIZE of a page boundary,
-+    // run a scalar loop until we are aligned.
-+    size_t lhs_rem =
-+        min_page_size - (reinterpret_cast<uintptr_t>(lhs) & page_mask);
-+    size_t rhs_rem =
-+        min_page_size - (reinterpret_cast<uintptr_t>(rhs) & page_mask);
-+    size_t n = cpp::min(cpp::min(lhs_rem, rhs_rem), VEC_SIZE);
-+    if (auto diff = cmp_scalar_n(lhs, rhs, n))
-+      return *diff;
-+    step = n;
-+  }
-+
-+  lhs += step;
-+  rhs += step;
-+
-+  // Page-chunked 4x-unrolled main loop.
-+  for (;;) {
-+    size_t lhs_to_page =
-+        min_page_size - (reinterpret_cast<uintptr_t>(lhs) & page_mask);
-+    size_t rhs_to_page =
-+        min_page_size - (reinterpret_cast<uintptr_t>(rhs) & page_mask);
-+    size_t safe_bytes = cpp::min(lhs_to_page, rhs_to_page);
-+
-+    // Run the main loop until we run out of safe bytes and need to realign
-+    // to a page boundary.
-+    if (auto diff = cmp_block_loop(lhs, rhs, safe_bytes))
-+      return *diff;
-+
-+    // While safe_bytes is less than the main loop stride but bigger than the
-+    // vector size, we can do vector comparisons.
-+    while (safe_bytes >= VEC_SIZE) {
-+      mask_ty eq_and_nonzero = are_equal_and_nonzero(lhs, rhs);
-+      if (LIBC_UNLIKELY(!cpp::all_of(eq_and_nonzero)))
-+        return cmp_return_diff(lhs, rhs, eq_and_nonzero);
-+      lhs += VEC_SIZE;
-+      rhs += VEC_SIZE;
-+      safe_bytes -= VEC_SIZE;
-+    }
-+
-+    // Now we are guaranteed to have less safe bytes than a vector width. Use
-+    // vectors that overlap with already checked regions when possible,
-+    // otherwise fallback to scalar comparison until we are aligned again.
-+    if (safe_bytes > 0) {
-+      if (LIBC_LIKELY(static_cast<size_t>(lhs - orig_lhs) >= VEC_SIZE)) {
-+        size_t back = VEC_SIZE - safe_bytes;
-+        mask_ty eq_and_nonzero = are_equal_and_nonzero(lhs - back, rhs - back);
-+        if (LIBC_UNLIKELY(!cpp::all_of(eq_and_nonzero)))
-+          return cmp_return_diff(lhs - back, rhs - back, eq_and_nonzero);
-+      } else {
-+        if (auto diff = cmp_scalar_n(lhs, rhs, safe_bytes))
-+          return *diff;
-+      }
-+      lhs += safe_bytes;
-+      rhs += safe_bytes;
-+    }
-+  }
-+}
-+
-+} // namespace clang_vector
-+} // namespace LIBC_NAMESPACE_DECL
-+
-+#endif // LLVM_LIBC_SRC_STRING_MEMORY_UTILS_GENERIC_INLINE_STRCMP_H
-diff -ruN --strip-trailing-cr a/libc/src/string/memory_utils/generic/inline_strlen.h b/libc/src/string/memory_utils/generic/inline_strlen.h
---- a/libc/src/string/memory_utils/generic/inline_strlen.h
-+++ b/libc/src/string/memory_utils/generic/inline_strlen.h
-@@ -63,12 +63,14 @@
+ - Fixed a crash on `bool` vectors declared with `ext_vector_type` and more than
+diff -ruN --strip-trailing-cr a/clang/include/clang/Basic/Builtins.td b/clang/include/clang/Basic/Builtins.td
+--- a/clang/include/clang/Basic/Builtins.td
++++ b/clang/include/clang/Basic/Builtins.td
+@@ -3874,13 +3874,6 @@
+   let Prototype = "void*(size_t)";
+   let AddBuiltinPrefixedAlias = 1;
+ }
+-
+-// POSIX stdlib.h
+-
+-def PtsNameR : GNULibBuiltin<"stdlib.h"> {
+-  let Spellings = ["ptsname_r"];
+-  let Prototype = "int(int, char*, size_t)";
+-}
  
- // A find_first_character implementation for inputs less than the loop block
- // size. It loads VecN vectors with the end of the last vector aligning
--// with the end of the buffer passed in.
-+// with the end of the buffer passed in. The last vector load can start
-+// before s, so the caller needs to guarantee that [s + n - VEC_SIZE, s)
-+// is readable and does not contain c.
- template <size_t VecN>
- LIBC_NO_SANITIZE_OOB_ACCESS LIBC_ALWAYS_INLINE static const void *
- find_first_character_small(const unsigned char *s, cpp::simd<char> c,
-                            size_t n) {
--  static_assert(VecN >= 2 && VecN <= LOOP_UNROLL_FACTOR);
-+  static_assert(VecN >= 1 && VecN <= LOOP_UNROLL_FACTOR - 1);
+ // POSIX malloc.h
  
-   const unsigned char *ptrs[VecN];
-   cpp::simd_mask<char> masks[VecN];
-@@ -80,11 +82,11 @@
-   masks[VecN - 1] =
-       cpp::load<cpp::simd<char>>(ptrs[VecN - 1], /*aligned=*/false) == c;
+@@ -3985,30 +3978,12 @@
+   let AddBuiltinPrefixedAlias = 1;
+   let RequiresUndef = 1;
+ }
+-
+-// POSIX unistd.h
  
--  cpp::simd_mask<char> combined = masks[0] | masks[1];
--  if constexpr (VecN == 3)
--    combined = combined | masks[2];
--  else if constexpr (VecN == 4)
--    combined = combined | (masks[2] | masks[3]);
-+  cpp::simd_mask<char> combined = masks[0];
-+  if constexpr (VecN == 2)
-+    combined = combined | masks[1];
-+  else if constexpr (VecN == 3)
-+    combined = (combined | masks[1]) | masks[2];
+ def GNU_Exit : GNULibBuiltin<"unistd.h"> {
+   let Spellings = ["_exit"];
+   let Attributes = [NoReturn];
+   let Prototype = "void(int)";
+ }
+-
+-def GetLoginR : GNULibBuiltin<"unistd.h"> {
+-  let Spellings = ["getlogin_r"];
+-  let Prototype = "int(char*, size_t)";
+-}
+-
+-def TtyNameR : GNULibBuiltin<"unistd.h"> {
+-  let Spellings = ["ttyname_r"];
+-  let Prototype = "int(int, char*, size_t)";
+-}
+-
+-def ConfStr : GNULibBuiltin<"unistd.h"> {
+-  let Spellings = ["confstr"];
+-  let Attributes = [NoThrow];
+-  let Prototype = "size_t(int, char*, size_t)";
+-}
  
-   if (cpp::any_of(combined)) {
-     for (size_t i = 0; i < VecN - 1; ++i)
-@@ -145,61 +147,66 @@
+ def VFork : LibBuiltin<"unistd.h"> {
+   let Spellings = ["vfork"];
+diff -ruN --strip-trailing-cr a/clang/include/clang/Sema/Sema.h b/clang/include/clang/Sema/Sema.h
+--- a/clang/include/clang/Sema/Sema.h
++++ b/clang/include/clang/Sema/Sema.h
+@@ -5383,9 +5383,6 @@
+   NamedDecl *DeclClonePragmaWeak(NamedDecl *ND, const IdentifierInfo *II,
+                                  SourceLocation Loc);
  
-   cpp::simd<char> c_byte = c;
- 
--  if (n <= LOOP_BLOCK_SIZE) {
--    const uintptr_t page_offset =
--        reinterpret_cast<uintptr_t>(s) & (min_page_size - 1);
-+  const uintptr_t page_offset =
-+      reinterpret_cast<uintptr_t>(s) & (min_page_size - 1);
-+  const cpp::simd<char> *aligned = nullptr;
-+  if (LIBC_LIKELY(page_offset <= min_page_size - VEC_SIZE)) {
-+    cpp::simd_mask<char> m0 =
-+        cpp::load<cpp::simd<char>>(s, /*aligned=*/false) == c_byte;
-+    if (cpp::any_of(m0))
-+      return calculate_find_first_character_return(
-+          reinterpret_cast<const char *>(s), m0, n);
-+    if (n <= VEC_SIZE)
-+      return nullptr;
-     if (LIBC_LIKELY(page_offset <= min_page_size - LOOP_BLOCK_SIZE)) {
--      if (n <= VEC_SIZE) {
--        cpp::simd_mask<char> m0 =
--            cpp::load<cpp::simd<char>>(s, /*aligned=*/false) == c_byte;
--        return cpp::any_of(m0) ? calculate_find_first_character_return(
--                                     reinterpret_cast<const char *>(s), m0, n)
--                               : nullptr;
-+      if (n <= LOOP_BLOCK_SIZE) {
-+        if (n <= 2 * VEC_SIZE)
-+          return find_first_character_small<1>(s + VEC_SIZE, c_byte,
-+                                               n - VEC_SIZE);
-+        if (n <= 3 * VEC_SIZE)
-+          return find_first_character_small<2>(s + VEC_SIZE, c_byte,
-+                                               n - VEC_SIZE);
-+        return find_first_character_small<3>(s + VEC_SIZE, c_byte,
-+                                             n - VEC_SIZE);
-       }
--      if (n <= 2 * VEC_SIZE)
--        return find_first_character_small<2>(s, c_byte, n);
--      if (n <= 3 * VEC_SIZE)
--        return find_first_character_small<3>(s, c_byte, n);
--      return find_first_character_small<4>(s, c_byte, n);
-+
-+      if (const void *res =
-+              find_first_character_small<3>(s + VEC_SIZE, c_byte, 3 * VEC_SIZE))
-+        return res;
-+
-+      aligned = reinterpret_cast<const cpp::simd<char> *>(
-+          __builtin_align_down(s + LOOP_BLOCK_SIZE, LOOP_BLOCK_SIZE));
-+      n -= static_cast<size_t>(
-+          reinterpret_cast<const unsigned char *>(aligned) - s);
-     }
+-  void CheckPragmaWeakAliasRedeclaration(NamedDecl *NewD,
+-                                         LookupResult &Previous);
+-
+   /// DeclApplyPragmaWeak - A declaration (maybe definition) needs \#pragma weak
+   /// applied to it, possibly with an alias.
+   void DeclApplyPragmaWeak(Scope *S, NamedDecl *ND, const WeakInfo &W);
+diff -ruN --strip-trailing-cr a/clang/lib/Sema/SemaChecking.cpp b/clang/lib/Sema/SemaChecking.cpp
+--- a/clang/lib/Sema/SemaChecking.cpp
++++ b/clang/lib/Sema/SemaChecking.cpp
+@@ -1523,22 +1523,6 @@
+     BufferSize = Checker.ComputeSizeArgument(1);
+     break;
    }
+-
+-  case Builtin::BIgetlogin_r: {
+-    DiagID = diag::warn_fortify_source_size_mismatch;
+-    AccessSize = Checker.ComputeExplicitObjectSizeArgument(1);
+-    BufferSize = Checker.ComputeSizeArgument(0);
+-    break;
+-  }
+-
+-  case Builtin::BIttyname_r:
+-  case Builtin::BIptsname_r:
+-  case Builtin::BIconfstr: {
+-    DiagID = diag::warn_fortify_source_size_mismatch;
+-    AccessSize = Checker.ComputeExplicitObjectSizeArgument(2);
+-    BufferSize = Checker.ComputeSizeArgument(1);
+-    break;
+-  }
  
--  const cpp::simd<char> *loop_aligned;
--  if (LOOP_BLOCK_SIZE <= 64 && n > LOOP_BLOCK_SIZE) {
--    // Align s down to LOOP_BLOCK_SIZE; all 4 vectors lie on the same page.
--    const cpp::simd<char> *block = reinterpret_cast<const cpp::simd<char> *>(
--        __builtin_align_down(s, LOOP_BLOCK_SIZE));
--    size_t offset =
--        static_cast<size_t>(s - reinterpret_cast<const unsigned char *>(block));
--    uint64_t combined = 0;
--    for (size_t i = 0; i < LOOP_UNROLL_FACTOR; ++i) {
--      cpp::simd_mask<char> m =
--          cpp::load<cpp::simd<char>>(block + i, /*aligned=*/true) == c_byte;
--      combined |= static_cast<uint64_t>(cpp::to_bitmask(m)) << (i * VEC_SIZE);
+   case Builtin::BIpoll:
+   case Builtin::BIppoll:
+diff -ruN --strip-trailing-cr a/clang/lib/Sema/SemaDecl.cpp b/clang/lib/Sema/SemaDecl.cpp
+--- a/clang/lib/Sema/SemaDecl.cpp
++++ b/clang/lib/Sema/SemaDecl.cpp
+@@ -9415,19 +9415,6 @@
+   }
+   return false;
+ }
+-
+-void Sema::CheckPragmaWeakAliasRedeclaration(NamedDecl *NewD,
+-                                             LookupResult &Previous) {
+-  assert(CurContext->isTranslationUnit() &&
+-         "#pragma weak alias is declared at translation unit scope");
+-  if (auto *FD = dyn_cast<FunctionDecl>(NewD))
+-    CheckFunctionDeclaration(TUScope, FD, Previous,
+-                             /*IsMemberSpecialization=*/false,
+-                             /*DeclIsDefn=*/false);
+-  else
+-    CheckVariableDeclaration(cast<VarDecl>(NewD), Previous);
+-  checkAttributesAfterMerging(*this, *NewD);
+-}
+ 
+ bool Sema::AddOverriddenMethods(CXXRecordDecl *DC, CXXMethodDecl *MD) {
+   llvm::SmallPtrSet<const CXXMethodDecl*, 4> Overridden;
+diff -ruN --strip-trailing-cr a/clang/lib/Sema/SemaDeclAttr.cpp b/clang/lib/Sema/SemaDeclAttr.cpp
+--- a/clang/lib/Sema/SemaDeclAttr.cpp
++++ b/clang/lib/Sema/SemaDeclAttr.cpp
+@@ -8869,6 +8869,7 @@
+   NamedDecl *NewD = nullptr;
+   if (auto *FD = dyn_cast<FunctionDecl>(ND)) {
+     FunctionDecl *NewFD;
++    // FIXME: Missing call to CheckFunctionDeclaration().
+     // FIXME: Mangling?
+     // FIXME: Is the qualifier info correct?
+     // FIXME: Is the DeclContext correct?
+@@ -8909,43 +8910,19 @@
+ void Sema::DeclApplyPragmaWeak(Scope *S, NamedDecl *ND, const WeakInfo &W) {
+   if (W.getAlias()) { // clone decl, impersonate __attribute(weak,alias(...))
+     IdentifierInfo *NDId = ND->getIdentifier();
+-    // FIXME: "hideous" code from Sema::LazilyCreateBuiltin
+-    // to insert Decl at TU scope, sorry.
+-    DeclContext *SavedContext = CurContext;
+-    CurContext = Context.getTranslationUnitDecl();
+-
+-    LookupResult Previous(*this, W.getAlias(), W.getLocation(),
+-                          LookupOrdinaryName, forRedeclarationInCurContext());
+-    LookupName(Previous, TUScope);
+-    FilterLookupForScope(Previous, CurContext, TUScope,
+-                         /*ConsiderLinkage=*/true,
+-                         /*AllowInlineNamespace=*/false);
+-
+-    // An alias is a definition, so cloning another alias of a name that is
+-    // already an alias of this target, e.g. from a repeated #pragma weak or
+-    // __attribute__((alias)), would be diagnosed as a redefinition.
+-    if (llvm::any_of(Previous, [&](NamedDecl *Prev) {
+-          return llvm::any_of(Prev->getUnderlyingDecl()->redecls(),
+-                              [&](const Decl *D) {
+-                                const auto *A = D->getAttr<AliasAttr>();
+-                                return A && A->getAliasee() == NDId->getName();
+-                              });
+-        })) {
+-      CurContext = SavedContext;
+-      return;
 -    }
--    combined >>= offset;
--    if (LIBC_UNLIKELY(combined != 0))
--      return s + cpp::countr_zero(combined);
--    n -= LOOP_BLOCK_SIZE - offset;
--    loop_aligned = block + LOOP_UNROLL_FACTOR;
--  } else {
--    // Fallback for page-crossing small inputs or wide vectors (LOOP_BLOCK_SIZE
--    // > 64): step aligned vectors until done or LOOP_BLOCK_SIZE-aligned.
-+  if (LIBC_UNLIKELY(aligned == nullptr)) {
-     size_t alignment = alignof(cpp::simd<char>);
--    const cpp::simd<char> *aligned = reinterpret_cast<const cpp::simd<char> *>(
--        __builtin_align_down(s, alignment));
--    size_t offset = static_cast<size_t>(
--        s - reinterpret_cast<const unsigned char *>(aligned));
--    cpp::simd_mask<char> cmp_v = shift_mask<unsigned char>(
--        cpp::load<cpp::simd<char>>(aligned, /*aligned=*/true) == c_byte,
--        offset);
--    if (cpp::any_of(cmp_v))
--      return calculate_find_first_character_return(
--          reinterpret_cast<const char *>(s), cmp_v, n);
--    if (n <= VEC_SIZE - offset)
--      return nullptr;
--    n -= VEC_SIZE - offset;
--    ++aligned;
-+    if (page_offset <= min_page_size - VEC_SIZE) {
-+      // Near a page boundary: [s, s + VEC_SIZE) has no match, so aligning down
-+      // s + VEC_SIZE keeps [aligned, s + VEC_SIZE) match-free without shifting.
-+      aligned = reinterpret_cast<const cpp::simd<char> *>(
-+          __builtin_align_down(s + VEC_SIZE, alignment));
-+      n -= static_cast<size_t>(
-+          reinterpret_cast<const unsigned char *>(aligned) - s);
-+    } else {
-+      aligned = reinterpret_cast<const cpp::simd<char> *>(
-+          __builtin_align_down(s, alignment));
-+      size_t offset = static_cast<size_t>(
-+          s - reinterpret_cast<const unsigned char *>(aligned));
-+      cpp::simd_mask<char> cmp_v = shift_mask<unsigned char>(
-+          cpp::load<cpp::simd<char>>(aligned, /*aligned=*/true) == c_byte,
-+          offset);
-+      if (cpp::any_of(cmp_v))
-+        return calculate_find_first_character_return(
-+            reinterpret_cast<const char *>(s), cmp_v, n);
-+      size_t checked = VEC_SIZE - offset;
-+      if (n <= checked)
-+        return nullptr;
-+      n -= checked;
-+      ++aligned;
-+    }
- 
-     while ((reinterpret_cast<uintptr_t>(aligned) & (LOOP_BLOCK_SIZE - 1)) !=
-            0) {
-@@ -213,9 +220,9 @@
-       n -= VEC_SIZE;
-       ++aligned;
-     }
--    loop_aligned = aligned;
+-
+     NamedDecl *NewD = DeclClonePragmaWeak(ND, W.getAlias(), W.getLocation());
+     NewD->addAttr(
+         AliasAttr::CreateImplicit(Context, NDId->getName(), W.getLocation()));
+     NewD->addAttr(WeakAttr::CreateImplicit(Context, W.getLocation()));
++    addSynthesizedTopLevelDecl(NewD);
++    // FIXME: "hideous" code from Sema::LazilyCreateBuiltin
++    // to insert Decl at TU scope, sorry.
++    DeclContext *SavedContext = CurContext;
++    CurContext = Context.getTranslationUnitDecl();
+     NewD->setDeclContext(CurContext);
+     NewD->setLexicalDeclContext(CurContext);
+-    CheckPragmaWeakAliasRedeclaration(NewD, Previous);
+     PushOnScopeChains(NewD, S);
+     CurContext = SavedContext;
+-    if (!NewD->isInvalidDecl())
+-      addSynthesizedTopLevelDecl(NewD);
+   } else { // just add weak to existing
+     ND->addAttr(WeakAttr::CreateImplicit(Context, W.getLocation()));
    }
--  return find_first_aligned_loop(loop_aligned, c_byte, n);
-+
-+  return find_first_aligned_loop(aligned, c_byte, n);
+diff -ruN --strip-trailing-cr a/clang/test/CodeGen/pragma-weak.c b/clang/test/CodeGen/pragma-weak.c
+--- a/clang/test/CodeGen/pragma-weak.c
++++ b/clang/test/CodeGen/pragma-weak.c
+@@ -21,10 +21,6 @@
+ // CHECK-DAG: @undecfunc_alias2 = weak{{.*}} alias void (), ptr @undecfunc
+ // CHECK-DAG: @undecfunc_alias3 = weak{{.*}} alias void (), ptr @undecfunc
+ // CHECK-DAG: @undecfunc_alias4 = weak{{.*}} alias void (), ptr @undecfunc
+-// CHECK-DAG: @predecl_alias = weak{{.*}} alias i32 (i32), ptr @__predecl_alias
+-// CHECK-DAG: @predecl_noproto_alias = weak{{.*}} alias i32 (...), ptr @__predecl_noproto_alias
+-// CHECK-DAG: @predecl_alias2 = weak{{.*}} alias i32 (i32), ptr @__predecl_alias2
+-// CHECK-DAG: @predecl_var_alias = weak{{.*}} alias i32, ptr @__predecl_var_alias
+ 
+ 
+ 
+@@ -152,39 +148,6 @@
+ #pragma weak undecfunc_alias2 = undecfunc
+ void undecfunc_alias2(void);
+ void undecfunc(void) { }
+-
+-///////////// GH35478, GH56760: the weak name is declared before the pragma. The
+-// pragma must apply to that declaration rather than introduce a second one, so
+-// uses of the name stay unambiguous.
+-int predecl_alias(int), __predecl_alias(int);
+-#pragma weak predecl_alias = __predecl_alias
+-int __predecl_alias(int i) { return 0; }
+-int use_predecl_alias(void) { return predecl_alias(0); }
+-// CHECK-LABEL: define{{.*}} i32 @use_predecl_alias()
+-// CHECK: call i32 @predecl_alias(i32 noundef 0)
+-
+-// Same, without a prototype (GH35478).
+-extern int predecl_noproto_alias();
+-#pragma weak predecl_noproto_alias = __predecl_noproto_alias
+-int __predecl_noproto_alias() { return 0; }
+-int use_predecl_noproto_alias(void) { return predecl_noproto_alias(); }
+-// CHECK-LABEL: define{{.*}} i32 @use_predecl_noproto_alias()
+-// CHECK: call i32 (...) @predecl_noproto_alias()
+-
+-// Same, but with the pragma preceding both declarations.
+-#pragma weak predecl_alias2 = __predecl_alias2
+-int predecl_alias2(int), __predecl_alias2(int);
+-int __predecl_alias2(int i) { return 0; }
+-int use_predecl_alias2(void) { return predecl_alias2(0); }
+-// CHECK-LABEL: define{{.*}} i32 @use_predecl_alias2()
+-// CHECK: call i32 @predecl_alias2(i32 noundef 0)
+-
+-extern int predecl_var_alias;
+-int __predecl_var_alias = 3;
+-#pragma weak predecl_var_alias = __predecl_var_alias
+-int use_predecl_var_alias(void) { return predecl_var_alias; }
+-// CHECK-LABEL: define{{.*}} i32 @use_predecl_var_alias()
+-// CHECK: load i32, ptr @predecl_var_alias
+ 
+ ///////////// PR10878: Make sure we can call a weak alias
+ void SHA512Pad(void *context) {}
+diff -ruN --strip-trailing-cr a/clang/test/CodeGenCXX/pragma-weak.cpp b/clang/test/CodeGenCXX/pragma-weak.cpp
+--- a/clang/test/CodeGenCXX/pragma-weak.cpp
++++ b/clang/test/CodeGenCXX/pragma-weak.cpp
+@@ -6,7 +6,6 @@
+ // Different c++ ABIs may or may not mangle this, so we produce a strong
+ // symbol.
+ // CHECK: @zex = {{(dso_local )?}}global i32
+-// CHECK: @_Z2ovi = weak {{.*}}alias i32 (i32), ptr @__ov
+ 
+ #pragma weak foo
+ struct S {  void foo(); };
+@@ -30,14 +29,3 @@
+ // GCC produces a weak symbol for this one, but it doesn't look like a good
+ // idea to expose the mangling to the pragma unless we really have to.
+ // CHECK-LABEL: define {{.*}}void @_Z3baxv(
+-
+-// The alias redeclares the matching overload of an existing name, so calls to
+-// it are not ambiguous.
+-extern "C" int __ov(int);
+-int ov(int);
+-int ov(double);
+-#pragma weak ov = __ov
+-extern "C" int __ov(int i) { return i; }
+-int use_ov() { return ov(1); }
+-// CHECK-LABEL: define {{.*}}i32 @_Z6use_ovv(
+-// CHECK: call {{.*}}i32 @_Z2ovi(i32
+diff -ruN --strip-trailing-cr a/clang/test/Sema/attr-diagnose-as-builtin.c b/clang/test/Sema/attr-diagnose-as-builtin.c
+--- a/clang/test/Sema/attr-diagnose-as-builtin.c
++++ b/clang/test/Sema/attr-diagnose-as-builtin.c
+@@ -78,10 +78,6 @@
+ extern size_t fread_unlocked(void *ptr, size_t size, size_t nmemb, FILE *stream);
+ extern size_t fwrite_unlocked(const void *ptr, size_t size, size_t nmemb, FILE *stream);
+ extern char *fgets_unlocked(char *s, int size, FILE *stream);
+-extern int getlogin_r(char *name, size_t namesize);
+-extern int ttyname_r(int fd, char *buf, size_t buflen);
+-extern int ptsname_r(int fd, char *buf, size_t buflen);
+-extern size_t confstr(int name, char *buf, size_t len);
+ 
+ #ifdef __cplusplus
  }
- 
- } // namespace clang_vector
-diff -ruN --strip-trailing-cr a/libc/src/string/strcmp.cpp b/libc/src/string/strcmp.cpp
---- a/libc/src/string/strcmp.cpp
-+++ b/libc/src/string/strcmp.cpp
-@@ -12,13 +12,36 @@
- #include "src/__support/macros/config.h"
- #include "src/string/memory_utils/inline_strcmp.h"
- 
-+#if LIBC_HAS_VECTOR_TYPE
-+#include "src/string/memory_utils/generic/inline_strcmp.h"
-+#endif
-+
-+#ifndef LIBC_COPT_STRCMP_IMPL
-+#define LIBC_COPT_STRCMP_IMPL element
-+#endif
-+
- namespace LIBC_NAMESPACE_DECL {
-+namespace internal {
- 
--LLVM_LIBC_FUNCTION(int, strcmp, (const char *left, const char *right)) {
-+namespace element {
-+LIBC_INLINE int strcmp(const char *left, const char *right) {
-   auto comp = [](char l, char r) -> int {
-     return static_cast<unsigned char>(l) - static_cast<unsigned char>(r);
-   };
-   return inline_strcmp(left, right, comp);
+@@ -138,27 +134,6 @@
+   my_fgets_unlocked(0, buf, 5, fp); // expected-warning{{'fgets_unlocked' size argument is too large; destination buffer has size 4, but size argument is 5}}
+   my_fgets_unlocked(0, buf, -1, fp); // expected-warning{{'fgets_unlocked' size argument is negative}}
  }
-+} // namespace element
-+
-+#if !LIBC_HAS_VECTOR_TYPE
-+namespace clang_vector = element;
-+#endif
-+
-+static constexpr auto &strcmp_impl = LIBC_COPT_STRCMP_IMPL::strcmp;
-+
-+} // namespace internal
-+
-+LLVM_LIBC_FUNCTION(int, strcmp, (const char *left, const char *right)) {
-+  return internal::strcmp_impl(left, right);
-+}
+-
+-int my_getlogin_r(int extra, char *name, size_t namesize)
+-    __attribute__((diagnose_as_builtin(getlogin_r, 2, 3)));
+-int my_ttyname_r(int extra, int fd, char *buf, size_t buflen)
+-    __attribute__((diagnose_as_builtin(ttyname_r, 2, 3, 4)));
+-int my_ptsname_r(int extra, int fd, char *buf, size_t buflen)
+-    __attribute__((diagnose_as_builtin(ptsname_r, 2, 3, 4)));
+-size_t my_confstr(int extra, int name, char *buf, size_t len)
+-    __attribute__((diagnose_as_builtin(confstr, 2, 3, 4)));
+-
+-void warn_my_posix_getters(int fd, int name) {
+-  char buf[10];
+-  my_getlogin_r(0, buf, 10);
+-  my_getlogin_r(0, buf, 11); // expected-warning{{'getlogin_r' size argument is too large; destination buffer has size 10, but size argument is 11}}
+-  my_ttyname_r(0, fd, buf, 10);
+-  my_ttyname_r(0, fd, buf, 11); // expected-warning{{'ttyname_r' size argument is too large; destination buffer has size 10, but size argument is 11}}
+-  my_ptsname_r(0, fd, buf, 10);
+-  my_ptsname_r(0, fd, buf, 11); // expected-warning{{'ptsname_r' size argument is too large; destination buffer has size 10, but size argument is 11}}
+-  my_confstr(0, name, buf, 10);
+-  my_confstr(0, name, buf, 11); // expected-warning{{'confstr' size argument is too large; destination buffer has size 10, but size argument is 11}}
+-}
  
- } // namespace LIBC_NAMESPACE_DECL
-diff -ruN --strip-trailing-cr a/libc/test/src/strings/wide_read_memory_test.cpp b/libc/test/src/strings/wide_read_memory_test.cpp
---- a/libc/test/src/strings/wide_read_memory_test.cpp
-+++ b/libc/test/src/strings/wide_read_memory_test.cpp
-@@ -177,5 +177,30 @@
-     }
-   });
+ #ifdef __cplusplus
+ 
+diff -ruN --strip-trailing-cr a/clang/test/Sema/builtins-gnu-mode.c b/clang/test/Sema/builtins-gnu-mode.c
+--- a/clang/test/Sema/builtins-gnu-mode.c
++++ b/clang/test/Sema/builtins-gnu-mode.c
+@@ -21,7 +21,3 @@
+ int fread_unlocked;
+ int fwrite_unlocked;
+ int fgets_unlocked;
+-int getlogin_r;
+-int ttyname_r;
+-int ptsname_r;
+-int confstr;
+diff -ruN --strip-trailing-cr a/clang/test/Sema/pragma-weak.c b/clang/test/Sema/pragma-weak.c
+--- a/clang/test/Sema/pragma-weak.c
++++ b/clang/test/Sema/pragma-weak.c
+@@ -36,50 +36,3 @@
+ // A weak alias of an ifunc does not make the ifunc itself weak.
+ #pragma weak pragma_alias = ifunc_alias_target
+ void ifunc_alias_target(void) __attribute__((ifunc("resolver")));
+-
+-// The pragma redeclares an existing declaration of the weak name, so it gets
+-// the same checks as a weak alias attribute on a redeclaration would.
+-void __defined_fn(void);
+-void defined_fn(void) {} // expected-note 2 {{previous definition is here}}
+-#pragma weak defined_fn = __defined_fn // expected-error {{redefinition of 'defined_fn'}} \
+-                                       // expected-warning {{attribute declaration must precede definition}}
+-void __defined_fn(void) {}
+-
+-// The cloned variable takes the target's location, so diagnostics on it point
+-// at the target rather than at the pragma.
+-int __defined_var = 1; // expected-error {{alias definition of 'defined_var' after tentative definition}}
+-int defined_var; // expected-note {{previous definition is here}}
+-#pragma weak defined_var = __defined_var
+-
+-int conflicting(long); // expected-note {{previous declaration is here}}
+-int __conflicting(int);
+-#pragma weak conflicting = __conflicting // expected-error {{conflicting types for 'conflicting'}}
+-
+-static int internal(int);
+-int __internal(int);
+-#pragma weak internal = __internal // expected-error {{weak declaration cannot have internal linkage}}
+-
+-extern _Thread_local int tls; // expected-note {{previous declaration is here}}
+-int __tls; // expected-error {{non-thread-local declaration of 'tls' follows thread-local declaration}}
+-#pragma weak tls = __tls
+-
+-// GH35478, GH56760: a pre-existing declaration of the weak name must not make
+-// uses ambiguous.
+-int predecl(int), __predecl(int);
+-#pragma weak predecl = __predecl
+-int __predecl(int i) { return 0; }
+-int use_predecl(void) { return predecl(0); }
+-int predecl(int);
+-int use_predecl_redecl(void) { return predecl(0); }
+-
+-// Repeating an alias with the same target is fine; a different target is not.
+-void dup_target1(void) {}
+-void dup_target2(void) {}
+-#pragma weak dup_alias = dup_target1 // expected-note {{previous definition is here}}
+-#pragma weak dup_alias = dup_target1
+-#pragma weak dup_alias = dup_target2 // expected-error {{redefinition of 'dup_alias'}}
+-
+-#pragma weak fwd_dup_alias = fwd_dup_target1 // expected-note {{previous definition is here}}
+-#pragma weak fwd_dup_alias = fwd_dup_target2 // expected-error {{redefinition of 'fwd_dup_alias'}}
+-void fwd_dup_target1(void) {}
+-void fwd_dup_target2(void) {}
+diff -ruN --strip-trailing-cr a/clang/test/Sema/warn-fortify-source.c b/clang/test/Sema/warn-fortify-source.c
+--- a/clang/test/Sema/warn-fortify-source.c
++++ b/clang/test/Sema/warn-fortify-source.c
+@@ -58,10 +58,6 @@
+ size_t fread_unlocked(void *ptr, size_t size, size_t nmemb, FILE *stream);
+ size_t fwrite_unlocked(const void *ptr, size_t size, size_t nmemb, FILE *stream);
+ char *fgets_unlocked(char *s, int size, FILE *stream);
+-int getlogin_r(char *name, size_t namesize);
+-int ttyname_r(int fd, char *buf, size_t buflen);
+-int ptsname_r(int fd, char *buf, size_t buflen);
+-size_t confstr(int name, char *buf, size_t len);
+ 
+ #ifdef __cplusplus
  }
-+
-+TEST_F(LlvmLibcWideAccessMemoryTest, FindFirstCharStopsBeforePageBoundary) {
-+  static constexpr const void *(*kImpls[])(const unsigned char *, unsigned char,
-+                                           size_t) = {
-+      internal::element::find_first_character,
-+      internal::word::find_first_character,
-+#if LIBC_HAS_VECTOR_TYPE
-+      clang_vector::find_first_character,
-+#endif
-+#ifdef LIBC_TARGET_ARCH_IS_X86
-+      internal::arch_vector::find_first_character,
-+#endif
-+  };
-+  inline_memset(page1_, 'a', page_size);
-+  auto *end = reinterpret_cast<unsigned char *>(page2_);
-+  end[-1] = 'b';
-+  const void *expected = end - 1;
-+  for (size_t dist = 1; dist <= kLargestTestVectorSize; ++dist) {
-+    unsigned char *s = end - dist;
-+    for (auto find_first_character : kImpls) {
-+      ASSERT_EQ(find_first_character(s, 'b', dist + 1), expected);
-+      ASSERT_EQ(find_first_character(s, 'b', page_size), expected);
-+    }
-+  }
-+}
+@@ -194,35 +190,6 @@
+   explicit_bzero(dst, -1); // expected-warning {{'explicit_bzero' will always overflow; destination buffer has size 10, but size argument is 18446744073709551615}}
+   explicit_bzero(dst, runtime_n);
+ }
+-
+-void call_getlogin_ttyname_ptsname_confstr(int fd, int name, size_t runtime_n) {
+-  char buf[10];
+-
+-  getlogin_r(buf, 0);
+-  getlogin_r(buf, 10);
+-  getlogin_r(buf, 11); // expected-warning {{'getlogin_r' size argument is too large; destination buffer has size 10, but size argument is 11}}
+-  getlogin_r(buf, -1); // expected-warning {{'getlogin_r' size argument is too large; destination buffer has size 10, but size argument is 18446744073709551615}}
+-  getlogin_r(buf, runtime_n);
+-
+-  ttyname_r(fd, buf, 0);
+-  ttyname_r(fd, buf, 10);
+-  ttyname_r(fd, buf, 11); // expected-warning {{'ttyname_r' size argument is too large; destination buffer has size 10, but size argument is 11}}
+-  ttyname_r(fd, buf, -1); // expected-warning {{'ttyname_r' size argument is too large; destination buffer has size 10, but size argument is 18446744073709551615}}
+-  ttyname_r(fd, buf, runtime_n);
+-
+-  ptsname_r(fd, buf, 0);
+-  ptsname_r(fd, buf, 10);
+-  ptsname_r(fd, buf, 11); // expected-warning {{'ptsname_r' size argument is too large; destination buffer has size 10, but size argument is 11}}
+-  ptsname_r(fd, buf, -1); // expected-warning {{'ptsname_r' size argument is too large; destination buffer has size 10, but size argument is 18446744073709551615}}
+-  ptsname_r(fd, buf, runtime_n);
+-
+-  confstr(name, 0, 0);
+-  confstr(name, buf, 0);
+-  confstr(name, buf, 10);
+-  confstr(name, buf, 11); // expected-warning {{'confstr' size argument is too large; destination buffer has size 10, but size argument is 11}}
+-  confstr(name, buf, -1); // expected-warning {{'confstr' size argument is too large; destination buffer has size 10, but size argument is 18446744073709551615}}
+-  confstr(name, buf, runtime_n);
+-}
  
- } // namespace LIBC_NAMESPACE_DECL
+ void call_fread_fwrite_fgets(FILE *fp) {
+   char src[4];
+@@ -517,10 +484,6 @@
+ size_t fread_unlocked(void *ptr, size_t size, size_t nmemb, FILE *stream);
+ size_t fwrite_unlocked(const void *ptr, size_t size, size_t nmemb, FILE *stream);
+ char *fgets_unlocked(char *s, int size, FILE *stream);
+-int getlogin_r(char *name, size_t namesize);
+-int ttyname_r(int fd, char *buf, size_t buflen);
+-int ptsname_r(int fd, char *buf, size_t buflen);
+-size_t confstr(int name, char *buf, size_t len);
+ 
+ void call_non_builtins(FILE *fp) {
+   char src[20], dst[10];
+@@ -530,10 +493,6 @@
+   non_c_linkage::fread_unlocked(dst, 2, 10, fp);
+   non_c_linkage::fwrite_unlocked(dst, 2, 10, fp);
+   non_c_linkage::fgets_unlocked(dst, 20, fp);
+-  non_c_linkage::getlogin_r(dst, 20);
+-  non_c_linkage::ttyname_r(0, dst, 20);
+-  non_c_linkage::ptsname_r(0, dst, 20);
+-  non_c_linkage::confstr(0, dst, 20);
+ }
+ } // namespace non_c_linkage
+ #endif
+diff -ruN --strip-trailing-cr a/clang/test/SemaCXX/pragma-weak.cpp b/clang/test/SemaCXX/pragma-weak.cpp
+--- a/clang/test/SemaCXX/pragma-weak.cpp
++++ b/clang/test/SemaCXX/pragma-weak.cpp
+@@ -1,6 +1,6 @@
+-// RUN: %clang_cc1 -fsyntax-only -verify %s
++// RUN: %clang_cc1 %s
+ 
+-#pragma weak foo // expected-warning {{weak identifier 'foo' never declared}}
++#pragma weak foo
+ static void foo();
+ extern "C" {
+   void foo() {
+@@ -9,20 +9,3 @@
+ 
+ extern "C" int Test;
+ #pragma weak test = Test
+-
+-// The alias declares ::nd; it must not become a redeclaration of N::nd found
+-// through the using-directive.
+-namespace N { int nd(int); } // expected-note {{candidate function}}
+-using namespace N;
+-extern "C" int __nd(int);
+-#pragma weak nd = __nd // expected-note {{candidate function}}
+-extern "C" int __nd(int i) { return i; }
+-int use_nd() { return nd(1); } // expected-error {{call to 'nd' is ambiguous}}
+-
+-// The alias redeclares the matching overload.
+-int ov(int);
+-int ov(double);
+-extern "C" int __ov(int);
+-#pragma weak ov = __ov
+-extern "C" int __ov(int i) { return i; }
+-int use_ov() { return ov(1); }
+diff -ruN --strip-trailing-cr a/libcxx/include/CMakeLists.txt b/libcxx/include/CMakeLists.txt
+--- a/libcxx/include/CMakeLists.txt
++++ b/libcxx/include/CMakeLists.txt
+@@ -534,7 +534,6 @@
+   __iterator/projected.h
+   __iterator/ranges_iterator_traits.h
+   __iterator/readable_traits.h
+-  __iterator/repeat_iterator.h
+   __iterator/reverse_access.h
+   __iterator/reverse_iterator.h
+   __iterator/segmented_iterator.h
 diff -ruN --strip-trailing-cr a/libcxx/include/__iterator/iterator_traits.h b/libcxx/include/__iterator/iterator_traits.h
 --- a/libcxx/include/__iterator/iterator_traits.h
 +++ b/libcxx/include/__iterator/iterator_traits.h
@@ -689,6 +686,646 @@ diff -ruN --strip-trailing-cr a/libcxx/include/__iterator/iterator_traits.h b/li
    using pointer           = void;
    using reference         = void;
  };
+diff -ruN --strip-trailing-cr a/libcxx/include/__iterator/repeat_iterator.h b/libcxx/include/__iterator/repeat_iterator.h
+--- a/libcxx/include/__iterator/repeat_iterator.h
++++ b/libcxx/include/__iterator/repeat_iterator.h
+@@ -1,123 +0,0 @@
+-//===----------------------------------------------------------------------===//
+-//
+-// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+-// See https://llvm.org/LICENSE.txt for license information.
+-// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+-//
+-//===----------------------------------------------------------------------===//
+-
+-#ifndef _LIBCPP___ITERATOR_REPEAT_ITERATOR_H
+-#define _LIBCPP___ITERATOR_REPEAT_ITERATOR_H
+-
+-#include <__assert>
+-#include <__config>
+-#include <__cstddef/ptrdiff_t.h>
+-#include <__cstddef/size_t.h>
+-#include <__iterator/iterator_traits.h>
+-#include <__memory/addressof.h>
+-#include <__type_traits/remove_const.h>
+-
+-#if !defined(_LIBCPP_HAS_NO_PRAGMA_SYSTEM_HEADER)
+-#  pragma GCC system_header
+-#endif
+-
+-_LIBCPP_PUSH_MACROS
+-#include <__undef_macros>
+-
+-_LIBCPP_BEGIN_NAMESPACE_STD
+-
+-// This iterator repeats a given value N times. This is essentially repeat_view::iterator with a bound of type size_t,
+-// but available before C++20.
+-
+-template <class _Tp>
+-class __repeat_iterator {
+-  _Tp* __value_;
+-  size_t __count_;
+-
+-public:
+-  using value_type        = __remove_const_t<_Tp>;
+-  using difference_type   = ptrdiff_t;
+-  using pointer           = _Tp*;
+-  using reference         = _Tp&;
+-  using iterator_category = random_access_iterator_tag;
+-
+-  _LIBCPP_CONSTEXPR_SINCE_CXX14 __repeat_iterator(_Tp& __val, size_t __count)
+-      : __value_(std::addressof(__val)), __count_(__count) {}
+-
+-  [[__nodiscard__]] _LIBCPP_CONSTEXPR_SINCE_CXX14 _Tp& operator*() const _NOEXCEPT { return *__value_; }
+-
+-  _LIBCPP_CONSTEXPR_SINCE_CXX14 _Tp* operator->() const _NOEXCEPT { return __value_; }
+-
+-  _LIBCPP_CONSTEXPR_SINCE_CXX14 __repeat_iterator& operator++() {
+-    _LIBCPP_ASSERT_VALID_ELEMENT_ACCESS(__count_ > 0, "Iterator already at or past end.");
+-    --__count_;
+-    return *this;
+-  }
+-
+-  _LIBCPP_CONSTEXPR_SINCE_CXX14 __repeat_iterator operator++(int) {
+-    auto __tmp = *this;
+-    ++*this;
+-    return __tmp;
+-  }
+-
+-  _LIBCPP_CONSTEXPR_SINCE_CXX14 __repeat_iterator& operator--() {
+-    ++__count_;
+-    return *this;
+-  }
+-
+-  _LIBCPP_CONSTEXPR_SINCE_CXX14 __repeat_iterator operator--(int) {
+-    auto __tmp = *this;
+-    --*this;
+-    return __tmp;
+-  }
+-
+-  [[__nodiscard__]] _LIBCPP_CONSTEXPR_SINCE_CXX14 __repeat_iterator operator+(ptrdiff_t __n) const {
+-    return __repeat_iterator(*__value_, __count_ - __n);
+-  }
+-
+-  [[__nodiscard__]] friend _LIBCPP_CONSTEXPR_SINCE_CXX14 __repeat_iterator
+-  operator+(ptrdiff_t __n, const __repeat_iterator& __x) {
+-    return __x + __n;
+-  }
+-
+-  _LIBCPP_CONSTEXPR_SINCE_CXX14 __repeat_iterator& operator+=(ptrdiff_t __n) {
+-    _LIBCPP_ASSERT_VALID_ELEMENT_ACCESS(__n <= static_cast<ptrdiff_t>(__count_), "Cannot advance iterator past end.");
+-    __count_ -= __n;
+-    return *this;
+-  }
+-
+-  [[__nodiscard__]] _LIBCPP_CONSTEXPR_SINCE_CXX14 __repeat_iterator operator-(ptrdiff_t __n) const {
+-    return __repeat_iterator(*__value_, __count_ + __n);
+-  }
+-
+-  [[__nodiscard__]] friend _LIBCPP_CONSTEXPR_SINCE_CXX14 ptrdiff_t
+-  operator-(const __repeat_iterator& __lhs, const __repeat_iterator& __rhs) _NOEXCEPT {
+-    return __rhs.__count_ - __lhs.__count_;
+-  }
+-
+-  _LIBCPP_CONSTEXPR_SINCE_CXX14 __repeat_iterator& operator-=(ptrdiff_t __n) {
+-    __count_ += __n;
+-    return *this;
+-  }
+-
+-  [[__nodiscard__]] _LIBCPP_CONSTEXPR_SINCE_CXX14 _Tp& operator[]([[__maybe_unused__]] ptrdiff_t __n) const {
+-    _LIBCPP_ASSERT_VALID_ELEMENT_ACCESS(__n < __count_, "Subscript argument must be less than size.");
+-    return *__value_;
+-  }
+-
+-  friend _LIBCPP_CONSTEXPR_SINCE_CXX14 bool
+-  operator==(const __repeat_iterator& __lhs, const __repeat_iterator& __rhs) _NOEXCEPT {
+-    return __lhs.__count_ == __rhs.__count_;
+-  }
+-
+-  friend _LIBCPP_CONSTEXPR_SINCE_CXX14 bool
+-  operator!=(const __repeat_iterator& __lhs, const __repeat_iterator& __rhs) _NOEXCEPT {
+-    return !(__lhs == __rhs);
+-  }
+-};
+-
+-_LIBCPP_END_NAMESPACE_STD
+-
+-_LIBCPP_POP_MACROS
+-
+-#endif // _LIBCPP___ITERATOR_REPEAT_ITERATOR_H
+diff -ruN --strip-trailing-cr a/libcxx/include/__memory/uninitialized_algorithms.h b/libcxx/include/__memory/uninitialized_algorithms.h
+--- a/libcxx/include/__memory/uninitialized_algorithms.h
++++ b/libcxx/include/__memory/uninitialized_algorithms.h
+@@ -119,6 +119,18 @@
+ }
+ 
+ // uninitialized_fill_n
++
++template <class _Alloc, class _ForwardIterator, class _Size, class _Tp>
++_LIBCPP_HIDE_FROM_ABI _LIBCPP_CONSTEXPR_SINCE_CXX20 _ForwardIterator
++__uninitialized_allocator_fill_n(_Alloc& __alloc, _ForwardIterator __first, _Size __n, const _Tp& __x) {
++  _ForwardIterator __idx = __first;
++  auto __guard           = std::__make_exception_guard([&] { std::__destroy(__first, __idx); });
++  for (; __n > 0; ++__idx, (void)--__n)
++    allocator_traits<_Alloc>::construct(__alloc, std::__to_address(__idx), __x);
++  __guard.__complete();
++
++  return __idx;
++}
+ 
+ template <class _ValueType, class _ForwardIterator, class _Size, class _Tp>
+ inline _LIBCPP_CONSTEXPR_SINCE_CXX26 _ForwardIterator
+diff -ruN --strip-trailing-cr a/libcxx/include/__vector/vector.h b/libcxx/include/__vector/vector.h
+--- a/libcxx/include/__vector/vector.h
++++ b/libcxx/include/__vector/vector.h
+@@ -29,7 +29,6 @@
+ #include <__iterator/iterator_traits.h>
+ #include <__iterator/move_iterator.h>
+ #include <__iterator/next.h>
+-#include <__iterator/repeat_iterator.h>
+ #include <__iterator/reverse_iterator.h>
+ #include <__iterator/wrap_iter.h>
+ #include <__memory/addressof.h>
+@@ -172,7 +171,7 @@
+     auto __guard = std::__make_exception_guard(__destroy_vector(*this));
+     if (__n > 0) {
+       __vallocate(__n);
+-      __construct_at_end(__repeat_iterator<const value_type>(__x, __n), __n);
++      __construct_at_end(__n, __x);
+     }
+     __guard.__complete();
+   }
+@@ -183,7 +182,7 @@
+     auto __guard = std::__make_exception_guard(__destroy_vector(*this));
+     if (__n > 0) {
+       __vallocate(__n);
+-      __construct_at_end(__repeat_iterator<const value_type>(__x, __n), __n);
++      __construct_at_end(__n, __x);
+     }
+     __guard.__complete();
+   }
+@@ -355,9 +354,7 @@
+   }
+ #endif
+ 
+-  _LIBCPP_CONSTEXPR_SINCE_CXX20 void assign(size_type __n, const_reference __u) {
+-    assign(__repeat_iterator<const value_type>(__u, __n), __repeat_iterator<const value_type>(__u, 0));
+-  }
++  _LIBCPP_CONSTEXPR_SINCE_CXX20 void assign(size_type __n, const_reference __u);
+ 
+ #ifndef _LIBCPP_CXX03_LANG
+   _LIBCPP_CONSTEXPR_SINCE_CXX20 void assign(initializer_list<value_type> __il) { assign(__il.begin(), __il.end()); }
+@@ -521,11 +518,7 @@
+   template <class... _Args>
+   _LIBCPP_CONSTEXPR_SINCE_CXX20 iterator emplace(const_iterator __position, _Args&&... __args);
+ 
+-  _LIBCPP_CONSTEXPR_SINCE_CXX20 iterator insert(const_iterator __position, size_type __n, const_reference __x) {
+-    value_type __tmp(__x);
+-    return insert(
+-        __position, __repeat_iterator<const value_type>(__tmp, __n), __repeat_iterator<const value_type>(__tmp, 0));
+-  }
++  _LIBCPP_CONSTEXPR_SINCE_CXX20 iterator insert(const_iterator __position, size_type __n, const_reference __x);
+ 
+   template <class _InputIterator,
+             __enable_if_t<__has_exactly_input_iterator_category<_InputIterator>::value &&
+@@ -649,6 +642,7 @@
+   _LIBCPP_CONSTEXPR_SINCE_CXX20 void __vdeallocate() _NOEXCEPT;
+   _LIBCPP_CONSTEXPR_SINCE_CXX20 size_type __recommend(size_type __new_size) const;
+   _LIBCPP_CONSTEXPR_SINCE_CXX20 void __construct_at_end(size_type __n);
++  _LIBCPP_CONSTEXPR_SINCE_CXX20 void __construct_at_end(size_type __n, const_reference __x);
+ 
+   template <class _InputIterator>
+   _LIBCPP_CONSTEXPR_SINCE_CXX20 void __init_with_size(_InputIterator __first, size_type __n) {
+@@ -869,6 +863,19 @@
+   __tx.__pos_ = std::__uninitialized_allocator_value_construct_n(this->__layout_.__alloc(), __layout_.__end_ptr(), __n);
+ }
+ 
++//  Copy constructs __n objects starting at __layout_.__end_ptr() from __x
++//  throws if construction throws
++//  Precondition:  __n > 0
++//  Precondition:  size() + __n <= capacity()
++//  Postcondition:  size() == old size() + __n
++//  Postcondition:  [i] == __x for all i in [size() - __n, __n)
++template <class _Tp, class _Allocator>
++_LIBCPP_CONSTEXPR_SINCE_CXX20 inline void
++vector<_Tp, _Allocator>::__construct_at_end(size_type __n, const_reference __x) {
++  _ConstructTransaction __tx(*this, __n);
++  __tx.__pos_ = std::__uninitialized_allocator_fill_n(this->__layout_.__alloc(), __layout_.__end_ptr(), __n, __x);
++}
++
+ template <class _Tp, class _Allocator>
+ template <class _InputIterator>
+ _LIBCPP_CONSTEXPR_SINCE_CXX20 void vector<_Tp, _Allocator>::__construct_at_end(_InputIterator __first, size_type __n) {
+@@ -953,6 +960,22 @@
+     __construct_at_end(std::move(__first), __new_size);
+   }
+ }
++
++template <class _Tp, class _Allocator>
++_LIBCPP_CONSTEXPR_SINCE_CXX20 void vector<_Tp, _Allocator>::assign(size_type __n, const_reference __u) {
++  if (__n <= capacity()) {
++    size_type __s = size();
++    std::fill_n(this->__layout_.__begin_ptr(), std::min(__n, __s), __u);
++    if (__n > __s)
++      __construct_at_end(__n - __s, __u);
++    else
++      this->__destruct_at_end(this->__layout_.__begin_ptr() + __n);
++  } else {
++    __vdeallocate();
++    __vallocate(__recommend(static_cast<size_type>(__n)));
++    __construct_at_end(__n, __u);
++  }
++}
+ 
+ template <class _Tp, class _Allocator>
+ _LIBCPP_CONSTEXPR_SINCE_CXX20 void vector<_Tp, _Allocator>::reserve(size_type __n) {
+@@ -1078,6 +1101,36 @@
+   }
+   return __make_iter(__p);
+ }
++
++template <class _Tp, class _Allocator>
++_LIBCPP_CONSTEXPR_SINCE_CXX20 typename vector<_Tp, _Allocator>::iterator
++vector<_Tp, _Allocator>::insert(const_iterator __position, size_type __n, const_reference __x) {
++  pointer __p = this->__layout_.__begin_ptr() + (__position - begin());
++  if (__n > 0) {
++    if (__n <= __layout_.__remaining_capacity()) {
++      size_type __old_n  = __n;
++      pointer __end      = __layout_.__end_ptr();
++      pointer __old_last = __end;
++      if (__n > static_cast<size_type>(__end - __p)) {
++        size_type __cx = __n - (__end - __p);
++        __construct_at_end(__cx, __x);
++        __n -= __cx;
++      }
++      if (__n > 0) {
++        __move_range(__p, __old_last, __p + __old_n);
++        const_pointer __xr = pointer_traits<const_pointer>::pointer_to(__x);
++        if (std::__is_pointer_in_range(std::__to_address(__p), std::__to_address(__end), std::addressof(__x)))
++          __xr += __old_n;
++        std::fill_n(__p, __n, *__xr);
++      }
++    } else {
++      _SplitBuffer __v(__recommend(size() + __n), __p - this->__layout_.__begin_ptr(), this->__layout_.__alloc());
++      __v.__construct_at_end(__n, __x);
++      __p = __layout_.__relocate_with_pivot(__v, __p);
++    }
++  }
++  return __make_iter(__p);
++}
+ 
+ template <class _Tp, class _Allocator>
+ template <class _InputIterator, class _Sentinel>
+@@ -1178,10 +1231,9 @@
+ _LIBCPP_CONSTEXPR_SINCE_CXX20 void vector<_Tp, _Allocator>::resize(size_type __new_size, const_reference __x) {
+   size_type __current_size = size();
+   if (__current_size < __new_size) {
+-    if (__new_size <= capacity()) {
+-      auto __count = __new_size - __current_size;
+-      __construct_at_end(__repeat_iterator<const value_type>(__x, __count), __count);
+-    } else {
++    if (__new_size <= capacity())
++      __construct_at_end(__new_size - __current_size, __x);
++    else {
+       _SplitBuffer __v(__recommend(__new_size), __current_size, __layout_.__alloc());
+       __v.__construct_at_end(__new_size - __current_size, __x);
+       __layout_.__relocate(__v);
+diff -ruN --strip-trailing-cr a/libcxx/include/deque b/libcxx/include/deque
+--- a/libcxx/include/deque
++++ b/libcxx/include/deque
+@@ -204,7 +204,6 @@
+ #  include <__iterator/move_iterator.h>
+ #  include <__iterator/next.h>
+ #  include <__iterator/prev.h>
+-#  include <__iterator/repeat_iterator.h>
+ #  include <__iterator/reverse_iterator.h>
+ #  include <__iterator/segmented_iterator.h>
+ #  include <__memory/addressof.h>
+@@ -823,10 +822,7 @@
+   }
+ #  endif // _LIBCPP_CXX03_LANG
+   iterator insert(const_iterator __p, const value_type& __v) { return __emplace(__p, __v); }
+-  iterator insert(const_iterator __p, size_type __n, const value_type& __v) {
+-    value_type __tmp(__v);
+-    return insert(__p, __repeat_iterator<const value_type>(__tmp, __n), __repeat_iterator<const value_type>(__tmp, 0));
+-  }
++  iterator insert(const_iterator __p, size_type __n, const value_type& __v);
+   template <class _InputIter, __enable_if_t<__has_exactly_input_iterator_category<_InputIter>::value, int> = 0>
+   iterator insert(const_iterator __p, _InputIter __f, _InputIter __l);
+   template <class _ForwardIterator,
+@@ -1225,6 +1221,10 @@
+   void __add_front_capacity(size_type __n);
+   void __add_back_capacity();
+   void __add_back_capacity(size_type __n);
++  iterator __move_and_check(iterator __f, iterator __l, iterator __r, const_pointer& __vt);
++  iterator __move_backward_and_check(iterator __f, iterator __l, iterator __r, const_pointer& __vt);
++  void __move_construct_and_check(iterator __f, iterator __l, iterator __r, const_pointer& __vt);
++  void __move_construct_backward_and_check(iterator __f, iterator __l, iterator __r, const_pointer& __vt);
+ 
+   void __copy_assign_alloc(const deque& __c) {
+     __copy_assign_alloc(__c, integral_constant<bool, __alloc_traits::propagate_on_container_copy_assignment::value>());
+@@ -1685,6 +1685,58 @@
+   }
+   return begin() + __pos;
+ }
++
++template <class _Tp, class _Allocator>
++typename deque<_Tp, _Allocator>::iterator
++deque<_Tp, _Allocator>::insert(const_iterator __p, size_type __n, const value_type& __v) {
++  size_type __pos     = __p - begin();
++  size_type __to_end  = __size() - __pos;
++  allocator_type& __a = __alloc();
++  if (__pos < __to_end) { // insert by shifting things backward
++    if (__n > __front_spare())
++      __add_front_capacity(__n - __front_spare());
++    // __n <= __front_spare()
++    __annotate_increase_front(__n);
++    iterator __old_begin = begin();
++    iterator __i         = __old_begin;
++    if (__n > __pos) {
++      for (size_type __m = __n - __pos; __m; --__m, --__start_, ++__size())
++        __alloc_traits::construct(__a, std::addressof(*--__i), __v);
++      __n = __pos;
++    }
++    if (__n > 0) {
++      const_pointer __vt = pointer_traits<const_pointer>::pointer_to(__v);
++      iterator __obn     = __old_begin + __n;
++      __move_construct_backward_and_check(__old_begin, __obn, __i, __vt);
++      if (__n < __pos)
++        __old_begin = __move_and_check(__obn, __old_begin + __pos, __old_begin, __vt);
++      std::fill_n(__old_begin, __n, *__vt);
++    }
++  } else { // insert by shifting things forward
++    size_type __back_capacity = __back_spare();
++    if (__n > __back_capacity)
++      __add_back_capacity(__n - __back_capacity);
++    // __n <= __back_capacity
++    __annotate_increase_back(__n);
++    iterator __old_end = end();
++    iterator __i       = __old_end;
++    size_type __de     = size() - __pos;
++    if (__n > __de) {
++      for (size_type __m = __n - __de; __m; --__m, (void)++__i, ++__size())
++        __alloc_traits::construct(__a, std::addressof(*__i), __v);
++      __n = __de;
++    }
++    if (__n > 0) {
++      const_pointer __vt = pointer_traits<const_pointer>::pointer_to(__v);
++      iterator __oen     = __old_end - __n;
++      __move_construct_and_check(__oen, __old_end, __i, __vt);
++      if (__n < __de)
++        __old_end = __move_backward_and_check(__old_end - __de, __oen, __old_end, __vt);
++      std::fill_n(__old_end - __n, __n, *__vt);
++    }
++  }
++  return begin() + __pos;
++}
+ 
+ template <class _Tp, class _Allocator>
+ template <class _InputIter, __enable_if_t<__has_exactly_input_iterator_category<_InputIter>::value, int> >
+@@ -2118,6 +2170,120 @@
+   __annotate_shrink_back(__old_sz, __old_start);
+   __maybe_remove_back_spare();
+ }
++
++// move assign [__f, __l) to [__r, __r + (__l-__f)).
++// If __vt points into [__f, __l), then subtract (__f - __r) from __vt.
++template <class _Tp, class _Allocator>
++typename deque<_Tp, _Allocator>::iterator
++deque<_Tp, _Allocator>::__move_and_check(iterator __f, iterator __l, iterator __r, const_pointer& __vt) {
++  // as if
++  //   for (; __f != __l; ++__f, ++__r)
++  //       *__r = std::move(*__f);
++  difference_type __n = __l - __f;
++  while (__n > 0) {
++    pointer __fb         = __f.__ptr_;
++    pointer __fe         = *__f.__m_iter_ + __block_size;
++    difference_type __bs = __fe - __fb;
++    if (__bs > __n) {
++      __bs = __n;
++      __fe = __fb + __bs;
++    }
++    if (__fb <= __vt && __vt < __fe)
++      __vt = (const_iterator(__f.__m_iter_, __vt) -= __f - __r).__ptr_;
++    __r = std::move(__fb, __fe, __r);
++    __n -= __bs;
++    __f += __bs;
++  }
++  return __r;
++}
++
++// move assign [__f, __l) to [__r - (__l-__f), __r) backwards.
++// If __vt points into [__f, __l), then add (__r - __l) to __vt.
++template <class _Tp, class _Allocator>
++typename deque<_Tp, _Allocator>::iterator
++deque<_Tp, _Allocator>::__move_backward_and_check(iterator __f, iterator __l, iterator __r, const_pointer& __vt) {
++  // as if
++  //   while (__f != __l)
++  //       *--__r = std::move(*--__l);
++  difference_type __n = __l - __f;
++  while (__n > 0) {
++    --__l;
++    pointer __lb         = *__l.__m_iter_;
++    pointer __le         = __l.__ptr_ + 1;
++    difference_type __bs = __le - __lb;
++    if (__bs > __n) {
++      __bs = __n;
++      __lb = __le - __bs;
++    }
++    if (__lb <= __vt && __vt < __le)
++      __vt = (const_iterator(__l.__m_iter_, __vt) += __r - __l - 1).__ptr_;
++    __r = std::move_backward(__lb, __le, __r);
++    __n -= __bs;
++    __l -= __bs - 1;
++  }
++  return __r;
++}
++
++// move construct [__f, __l) to [__r, __r + (__l-__f)).
++// If __vt points into [__f, __l), then add (__r - __f) to __vt.
++template <class _Tp, class _Allocator>
++void deque<_Tp, _Allocator>::__move_construct_and_check(iterator __f, iterator __l, iterator __r, const_pointer& __vt) {
++  allocator_type& __a = __alloc();
++  // as if
++  //   for (; __f != __l; ++__r, ++__f, ++__size())
++  //       __alloc_traits::construct(__a, std::addressof(*__r), std::move(*__f));
++  difference_type __n = __l - __f;
++  while (__n > 0) {
++    pointer __fb         = __f.__ptr_;
++    pointer __fe         = *__f.__m_iter_ + __block_size;
++    difference_type __bs = __fe - __fb;
++    if (__bs > __n) {
++      __bs = __n;
++      __fe = __fb + __bs;
++    }
++    if (__fb <= __vt && __vt < __fe)
++      __vt = (const_iterator(__f.__m_iter_, __vt) += __r - __f).__ptr_;
++    for (; __fb != __fe; ++__fb, ++__r, ++__size())
++      __alloc_traits::construct(__a, std::addressof(*__r), std::move(*__fb));
++    __n -= __bs;
++    __f += __bs;
++  }
++}
++
++// move construct [__f, __l) to [__r - (__l-__f), __r) backwards.
++// If __vt points into [__f, __l), then subtract (__l - __r) from __vt.
++template <class _Tp, class _Allocator>
++void deque<_Tp, _Allocator>::__move_construct_backward_and_check(
++    iterator __f, iterator __l, iterator __r, const_pointer& __vt) {
++  allocator_type& __a = __alloc();
++  // as if
++  //   for (iterator __j = __l; __j != __f;)
++  //   {
++  //       __alloc_traitsconstruct(__a, std::addressof(*--__r), std::move(*--__j));
++  //       --__start_;
++  //       ++__size();
++  //   }
++  difference_type __n = __l - __f;
++  while (__n > 0) {
++    --__l;
++    pointer __lb         = *__l.__m_iter_;
++    pointer __le         = __l.__ptr_ + 1;
++    difference_type __bs = __le - __lb;
++    if (__bs > __n) {
++      __bs = __n;
++      __lb = __le - __bs;
++    }
++    if (__lb <= __vt && __vt < __le)
++      __vt = (const_iterator(__l.__m_iter_, __vt) -= __l - __r + 1).__ptr_;
++    while (__le != __lb) {
++      __alloc_traits::construct(__a, std::addressof(*--__r), std::move(*--__le));
++      --__start_;
++      ++__size();
++    }
++    __n -= __bs;
++    __l -= __bs - 1;
++  }
++}
+ 
+ template <class _Tp, class _Allocator>
+ typename deque<_Tp, _Allocator>::iterator deque<_Tp, _Allocator>::erase(const_iterator __f) {
+diff -ruN --strip-trailing-cr a/libcxx/include/list b/libcxx/include/list
+--- a/libcxx/include/list
++++ b/libcxx/include/list
+@@ -213,7 +213,6 @@
+ #  include <__iterator/move_iterator.h>
+ #  include <__iterator/next.h>
+ #  include <__iterator/prev.h>
+-#  include <__iterator/repeat_iterator.h>
+ #  include <__iterator/reverse_iterator.h>
+ #  include <__memory/addressof.h>
+ #  include <__memory/allocation_guard.h>
+@@ -853,9 +852,7 @@
+ #  endif
+ 
+   _LIBCPP_CONSTEXPR_SINCE_CXX26 iterator insert(const_iterator __p, const value_type& __x);
+-  _LIBCPP_CONSTEXPR_SINCE_CXX26 iterator insert(const_iterator __p, size_type __n, const value_type& __x) {
+-    return insert(__p, __repeat_iterator<const value_type>(__x, __n), __repeat_iterator<const value_type>(__x, 0));
+-  }
++  _LIBCPP_CONSTEXPR_SINCE_CXX26 iterator insert(const_iterator __p, size_type __n, const value_type& __x);
+ 
+   template <class _InpIter, __enable_if_t<__has_input_iterator_category<_InpIter>::value, int> = 0>
+   _LIBCPP_CONSTEXPR_SINCE_CXX26 iterator insert(const_iterator __p, _InpIter __f, _InpIter __l);
+@@ -1172,6 +1169,36 @@
+   ++this->__size_;
+   return iterator(__node->__as_link());
+ }
++
++template <class _Tp, class _Alloc>
++_LIBCPP_CONSTEXPR_SINCE_CXX26 typename list<_Tp, _Alloc>::iterator
++list<_Tp, _Alloc>::insert(const_iterator __p, size_type __n, const value_type& __x) {
++  iterator __r(__p.__ptr_);
++  if (__n > 0) {
++    size_type __ds        = 0;
++    __node_pointer __node = this->__create_node(/* prev = */ nullptr, /* next = */ nullptr, __x);
++    ++__ds;
++    __r          = iterator(__node->__as_link());
++    iterator __e = __r;
++    auto __guard = std::__make_exception_guard([&] {
++      while (true) {
++        __base_pointer __prev    = __e.__ptr_->__prev_;
++        __node_pointer __current = __e.__ptr_->__as_node();
++        this->__delete_node(__current);
++        if (__prev == 0)
++          break;
++        __e = iterator(__prev);
++      }
++    });
++    for (--__n; __n != 0; --__n, (void)++__e, ++__ds) {
++      __e.__ptr_->__next_ = this->__create_node(/* prev = */ __e.__ptr_, /* next = */ nullptr, __x)->__as_link();
++    }
++    __guard.__complete();
++    __link_nodes(__p.__ptr_, __r.__ptr_, __e.__ptr_);
++    this->__size_ += __ds;
++  }
++  return __r;
++}
+ 
+ template <class _Tp, class _Alloc>
+ template <class _InpIter, __enable_if_t<__has_input_iterator_category<_InpIter>::value, int> >
+diff -ruN --strip-trailing-cr a/libcxx/include/module.modulemap.in b/libcxx/include/module.modulemap.in
+--- a/libcxx/include/module.modulemap.in
++++ b/libcxx/include/module.modulemap.in
+@@ -1573,7 +1573,6 @@
+     module projected                  { header "__iterator/projected.h" }
+     module ranges_iterator_traits     { header "__iterator/ranges_iterator_traits.h" }
+     module readable_traits            { header "__iterator/readable_traits.h" }
+-    module repeat_iterator            { header "__iterator/repeat_iterator.h" }
+     module reverse_access {
+       header "__iterator/reverse_access.h"
+       export std.iterator.reverse_iterator
+diff -ruN --strip-trailing-cr a/libcxx/test/std/containers/sequences/list/list.modifiers/insert_iter_size_value.pass.cpp b/libcxx/test/std/containers/sequences/list/list.modifiers/insert_iter_size_value.pass.cpp
+--- a/libcxx/test/std/containers/sequences/list/list.modifiers/insert_iter_size_value.pass.cpp
++++ b/libcxx/test/std/containers/sequences/list/list.modifiers/insert_iter_size_value.pass.cpp
+@@ -41,18 +41,6 @@
+     assert(l1 == List(a2, a2 + 8));
+   }
+ #endif
+-
+-  { // Check that inserting from the same list works as expected
+-    std::list<int> v;
+-    v.push_back(1);
+-    v.push_back(2);
+-    v.push_back(3);
+-    v.push_back(4);
+-    v.insert(v.begin(), 2, v.back());
+-    assert(v.size() == 6);
+-    int expected[] = {4, 4, 1, 2, 3, 4};
+-    assert(std::equal(v.begin(), v.end(), expected));
+-  }
+ }
+ 
+ TEST_CONSTEXPR_CXX26 bool test() {
+diff -ruN --strip-trailing-cr a/libcxx/test/std/containers/sequences/vector/vector.modifiers/insert_iter_size_value.pass.cpp b/libcxx/test/std/containers/sequences/vector/vector.modifiers/insert_iter_size_value.pass.cpp
+--- a/libcxx/test/std/containers/sequences/vector/vector.modifiers/insert_iter_size_value.pass.cpp
++++ b/libcxx/test/std/containers/sequences/vector/vector.modifiers/insert_iter_size_value.pass.cpp
+@@ -19,7 +19,6 @@
+ #include "test_macros.h"
+ #include "test_allocator.h"
+ #include "min_allocator.h"
+-#include "MoveOnly.h"
+ #include "asan_testing.h"
+ #include "../common.h"
+ #include "count_new.h"
+@@ -72,18 +71,6 @@
+     for (++j; j < v.size(); ++j)
+       assert(v[j] == 0);
+   }
+-  { // Check that inserting from the same vector works as expected
+-    std::vector<int> v;
+-    v.push_back(1);
+-    v.push_back(2);
+-    v.push_back(3);
+-    v.push_back(4);
+-    v.reserve(6); // force no reallocation
+-    v.insert(v.begin(), 2, v.back());
+-    assert(v.size() == 6);
+-    int expected[] = {4, 4, 1, 2, 3, 4};
+-    assert(std::equal(v.begin(), v.end(), expected));
+-  }
+   {
+     std::vector<int, limited_allocator<int, 300> > v(100);
+     std::vector<int, limited_allocator<int, 300> >::iterator i = v.insert(v.cbegin() + 10, 5, 1);
 diff -ruN --strip-trailing-cr a/llvm/docs/LangRef.md b/llvm/docs/LangRef.md
 --- a/llvm/docs/LangRef.md
 +++ b/llvm/docs/LangRef.md
@@ -798,6 +1435,34 @@ diff -ruN --strip-trailing-cr a/llvm/lib/Analysis/LazyValueInfo.cpp b/llvm/lib/A
    return Result.asConstantRange(U->getType(), UndefAllowed);
  }
  
+diff -ruN --strip-trailing-cr a/llvm/lib/Analysis/ValueTracking.cpp b/llvm/lib/Analysis/ValueTracking.cpp
+--- a/llvm/lib/Analysis/ValueTracking.cpp
++++ b/llvm/lib/Analysis/ValueTracking.cpp
+@@ -6614,24 +6614,6 @@
+     if (isa<ConstantInt>(C) || isa<GlobalVariable>(C) || isa<ConstantFP>(C) ||
+         isa<ConstantPointerNull>(C) || isa<Function>(C) || isa<ConstantData>(C))
+       return true;
+-
+-    // Limit constexpr GEPs to just two operands for simplicity, since when the
+-    // GEP has a inbounds/nuw flags we need to ensure that every addition to the
+-    // underlying object will stay inbound and not wrap.
+-    const Value *BaseObj;
+-    const APInt *BaseOff;
+-    if (C && CtxI &&
+-        match(C, m_PtrAdd(CtxI->getDataLayout(), m_Value(BaseObj),
+-                          m_APInt(BaseOff)))) {
+-      const GlobalVariable *GV = dyn_cast<GlobalVariable>(BaseObj);
+-      // Exclude global variables with absolute symbol refs or external weak
+-      // linkage because these could be null.
+-      if (GV && !GV->isAbsoluteSymbolRef() && !GV->hasExternalWeakLinkage() &&
+-          BaseOff->sge(0) &&
+-          BaseOff->slt(GV->getGlobalSize(CtxI->getDataLayout()))) {
+-        return true;
+-      }
+-    }
+ 
+     if (C->getType()->isVectorTy() || C->getType()->isAggregateType()) {
+       if (isa<ConstantExpr>(C)) {
 diff -ruN --strip-trailing-cr a/llvm/lib/IR/Attributes.cpp b/llvm/lib/IR/Attributes.cpp
 --- a/llvm/lib/IR/Attributes.cpp
 +++ b/llvm/lib/IR/Attributes.cpp
@@ -1016,6 +1681,212 @@ diff -ruN --strip-trailing-cr a/llvm/lib/Target/ARM/MCTargetDesc/ARMMCTargetDesc
  std::string ParseARMTriple(const Triple &TT, StringRef CPU);
  void initLLVMToCVRegMapping(MCRegisterInfo *MRI);
  
+diff -ruN --strip-trailing-cr a/llvm/lib/Target/Hexagon/HexagonGlobalSchedulerV2.cpp b/llvm/lib/Target/Hexagon/HexagonGlobalSchedulerV2.cpp
+--- a/llvm/lib/Target/Hexagon/HexagonGlobalSchedulerV2.cpp
++++ b/llvm/lib/Target/Hexagon/HexagonGlobalSchedulerV2.cpp
+@@ -164,7 +164,7 @@
+ // Dependence within the same packet [SrcBeg, SrcEnd).
+ // int srcDependence(MIInstIterType SrcBeg, MIInstIterType SrcEnd,
+ //                   MIInstIterType RMII,
+-//                   SmallPtrSetImpl<MachineInstr *> *DepSet)
++//                   SmallSetVector<MachineInstr *, 4> *DepSet)
+ //                   const;
+ //
+ // This function checks for dependencies between a range of MIIs
+@@ -186,6 +186,7 @@
+ #include "HexagonSubtarget.h"
+ #include "HexagonTargetMachine.h"
+ #include "HexagonVLIWPacketizer.h"
++#include "llvm/ADT/SetVector.h"
+ #include "llvm/ADT/SmallVector.h"
+ #include "llvm/ADT/Statistic.h"
+ #include "llvm/Analysis/AliasAnalysis.h"
+@@ -211,7 +212,7 @@
+ STATISTIC(HexagonGSGlobalPullups, "Number of instructions pull-ups globally");
+ 
+ static cl::opt<bool>
+-    EnableGlobalSched("enable-global-sched", cl::Hidden, cl::init(true),
++    EnableGlobalSched("enable-global-sched", cl::Hidden, cl::init(false),
+                       cl::desc("Enable global scheduler optimizer"));
+ 
+ static cl::opt<bool> EnablePullupPred("enable-pullup-pred", cl::Hidden,
+@@ -651,14 +652,14 @@
+   SmallVector<MachineInstr *, 4> SpecPacketOpp;
+   // Set of bundles which have compound instructions. We need to generate
+   // compound because MCShuffler rejects bundles with five instructions.
+-  DenseSet<MachineInstr *> ToBeSqueezed;
++  SmallSetVector<MachineInstr *, 4> ToBeSqueezed;
+   // Ignore any post-sched opts on these MBBs.
+   SmallVector<MachineBasicBlock *, 1> IgnorePostSchedOpt;
+   // List of Speculated instructions inside each MBB (MBB is the destination)
+   PulledUpII SpeculatedIns;
+   // Global pull up from an MBB creates scope for local push-down.
+   // LocalMergePackCand keeps the list of MBBs from where MI was pulled-up.
+-  std::set<MachineBasicBlock *> LocalMergePackCand;
++  SetVector<MachineBasicBlock *> LocalMergePackCand;
+   // Single block loops for HVX local pullup pass.
+   std::unordered_map<MachineBasicBlock *, float> ProfitableHVXBlocks;
+   unsigned GlobalSpeculatedIns;
+@@ -856,7 +857,7 @@
+   // Dependence within the same packet [SrcBeg, SrcEnd).
+   int srcDependence(MIInstIterType SrcBeg, MIInstIterType SrcEnd,
+                     MIInstIterType RMII,
+-                    SmallPtrSetImpl<MachineInstr *> *DepSet = nullptr) const;
++                    SmallSetVector<MachineInstr *, 4> *DepSet = nullptr) const;
+   bool singleTrueDep(MICInstIterType SrcBeg, MICInstIterType SrcEnd,
+                      MICInstIterType MII, unsigned &Reg) const;
+   bool lastChanceGlobalPullup(MIInstIterType &BundleHead,
+@@ -1848,8 +1849,8 @@
+                SR.EdgeProb.dump(););
+   }
+   // Sort in the decreasing order of edge probabilities.
+-  std::sort(SchedulingRegions.begin(), SchedulingRegions.end(),
+-            std::greater<SchedulingRegions_t::value_type>());
++  llvm::stable_sort(SchedulingRegions,
++                    std::greater<SchedulingRegions_t::value_type>());
+ }
+ 
+ MachineBasicBlock::iterator
+@@ -2055,7 +2056,7 @@
+ }
+ 
+ void GlobalScheduler::generateCompoundsPostSched() {
+-  DenseSet<MachineInstr *>::iterator it = ToBeSqueezed.begin();
++  auto it = ToBeSqueezed.begin();
+   while (it != ToBeSqueezed.end()) {
+     auto MBB = (*it)->getParent();
+     MIInstIterType GA = MBB->instr_end(), GB = MBB->instr_end();
+@@ -2855,9 +2856,9 @@
+ // \p SrcBeg and \p SrcEnd are begin and end of the bundle respectively.
+ // \p DepSet, if non-null, collects the same-packet instructions that must
+ // move with RMII.
+-int GreedyPullup::srcDependence(MIInstIterType SrcBeg, MIInstIterType SrcEnd,
+-                                MIInstIterType RMII,
+-                                SmallPtrSetImpl<MachineInstr *> *DepSet) const {
++int GreedyPullup::srcDependence(
++    MIInstIterType SrcBeg, MIInstIterType SrcEnd, MIInstIterType RMII,
++    SmallSetVector<MachineInstr *, 4> *DepSet) const {
+   LLVM_DEBUG(dbgs() << "\t[SrcDependence]";);
+   bool PreventDuplex = PreventDuplexSep.getNumOccurrences()
+                            ? PreventDuplexSep
+@@ -3751,7 +3752,7 @@
+       }
+       MIInstIterType SrcBundleEnd = getBundleEnd(SrcBundle.getInstrIterator());
+ 
+-      SmallVector<SmallPtrSet<MachineInstr *, 4>, 4> SrcClusterMIs;
++      SmallVector<SmallSetVector<MachineInstr *, 4>, 4> SrcClusterMIs;
+       SmallPtrSet<MachineInstr *, 4> SrcVisitedSet;
+       // Find a suitable candidate for speculation to DestBundle and speculate.
+       for (++SrcMII; // Skip the bundle header.
+@@ -3766,11 +3767,11 @@
+         // (e.g., .tmp producer and .new consumer) that must be moved together.
+         // DepSet will contain all instructions in SrcBundle that SrcMI depends
+         // on.
+-        SmallPtrSet<MachineInstr *, 4> DepSet;
++        SmallSetVector<MachineInstr *, 4> DepSet;
+         int SrcDep =
+             srcDependence(SrcBundle.getInstrIterator(), SrcBundleEnd, SrcMII,
+                           AllowClusterPullup ? &DepSet : nullptr);
+-        SmallPtrSet<MachineInstr *, 4> SrcClusterSet;
++        SmallSetVector<MachineInstr *, 4> SrcClusterSet;
+         if (Dependency::hasOnly(SrcDep, Dependency::Independent)) {
+           SrcClusterSet.insert(SrcMI);
+           SrcClusterMIs.push_back(SrcClusterSet);
+@@ -3796,11 +3797,10 @@
+ 
+       // Sort the clusters by size in descending order
+       if (AllowClusterPullup) {
+-        std::sort(SrcClusterMIs.begin(), SrcClusterMIs.end(),
+-                  [](SmallPtrSet<MachineInstr *, 4> ClusterA,
+-                     SmallPtrSet<MachineInstr *, 4> ClusterB) {
+-                    return ClusterA.size() > ClusterB.size();
+-                  });
++        llvm::stable_sort(SrcClusterMIs,
++                          [](const auto &ClusterA, const auto &ClusterB) {
++                            return ClusterA.size() > ClusterB.size();
++                          });
+       }
+ 
+       // Track which instructions have been successfully pulled up to avoid
+diff -ruN --strip-trailing-cr a/llvm/lib/Target/Hexagon/HexagonInstrInfo.cpp b/llvm/lib/Target/Hexagon/HexagonInstrInfo.cpp
+--- a/llvm/lib/Target/Hexagon/HexagonInstrInfo.cpp
++++ b/llvm/lib/Target/Hexagon/HexagonInstrInfo.cpp
+@@ -5427,7 +5427,7 @@
+                                     MachineBasicBlock::instr_iterator SrcEnd,
+                                     MachineBasicBlock::instr_iterator RMII,
+                                     const MIUseDefMap &MIUseDefs,
+-                                    SmallPtrSetImpl<MachineInstr *> *DepSet,
++                                    SmallSetVector<MachineInstr *, 4> *DepSet,
+                                     bool PreventDuplexSep,
+                                     bool IsPullDown) const {
+   const HexagonRegisterInfo *TRI = Subtarget.getRegisterInfo();
+@@ -5509,19 +5509,19 @@
+       int DefIdx = SrcDef.getOperandNo();
+       int UseIdx = RMII->findRegisterUseOperandIdx(SrcDef.getReg(), TRI);
+       if (UseIdx >= 0 && isDotNewOperand(*RMII, UseIdx)) {
+-        if (DepSet && DepSet->insert(MI).second)
++        if (DepSet && DepSet->insert(MI))
+           Dep |= srcDependence(SrcBeg, SrcEnd, MII, MIUseDefs, DepSet,
+                                PreventDuplexSep, IsPullDown);
+         Dep |= Dependency::SamePacketRAW;
+       } else if (DefIdx >= 0 && (isDotTmpOperand(*MI, DefIdx) ||
+                                  isDotCurOperand(*MI, DefIdx))) {
+-        if (DepSet && DepSet->insert(MI).second)
++        if (DepSet && DepSet->insert(MI))
+           Dep |= srcDependence(SrcBeg, SrcEnd, MII, MIUseDefs, DepSet,
+                                PreventDuplexSep, IsPullDown);
+         Dep |= Dependency::SamePacketRAW;
+       } else if (DepSet && IsPullDown) {
+         // Pull-down: RMII's regular read of MI's def must move with MI.
+-        if (DepSet->insert(MI).second)
++        if (DepSet->insert(MI))
+           Dep |= srcDependence(SrcBeg, SrcEnd, MII, MIUseDefs, DepSet,
+                                PreventDuplexSep, IsPullDown);
+         Dep |= Dependency::SamePacketWAR;
+@@ -5536,20 +5536,20 @@
+         continue;
+       int DefIdx = RMII->findRegisterDefOperandIdx(SrcUse.getReg(), TRI);
+       if (isDotNewOperand(*MI, SrcUse.getOperandNo())) {
+-        if (DepSet && DepSet->insert(MI).second)
++        if (DepSet && DepSet->insert(MI))
+           Dep |= srcDependence(SrcBeg, SrcEnd, MII, MIUseDefs, DepSet,
+                                PreventDuplexSep, IsPullDown);
+         Dep |= Dependency::SamePacketRAW;
+       } else if (DefIdx >= 0 && (isDotTmpOperand(*RMII, DefIdx) ||
+                                  isDotCurOperand(*RMII, DefIdx))) {
+-        if (DepSet && DepSet->insert(MI).second)
++        if (DepSet && DepSet->insert(MI))
+           Dep |= srcDependence(SrcBeg, SrcEnd, MII, MIUseDefs, DepSet,
+                                PreventDuplexSep, IsPullDown);
+         Dep |= Dependency::SamePacketRAW;
+       } else if (DepSet) {
+         // Regular def of RMII aliases with regular use of MI.
+         // Pullup for RMII is legal only if MI is pulled up along with RMII.
+-        if (DepSet->insert(MI).second)
++        if (DepSet->insert(MI))
+           Dep |= srcDependence(SrcBeg, SrcEnd, MII, MIUseDefs, DepSet,
+                                PreventDuplexSep, IsPullDown);
+         Dep |= Dependency::SamePacketWAR;
+diff -ruN --strip-trailing-cr a/llvm/lib/Target/Hexagon/HexagonInstrInfo.h b/llvm/lib/Target/Hexagon/HexagonInstrInfo.h
+--- a/llvm/lib/Target/Hexagon/HexagonInstrInfo.h
++++ b/llvm/lib/Target/Hexagon/HexagonInstrInfo.h
+@@ -15,6 +15,7 @@
+ 
+ #include "MCTargetDesc/HexagonBaseInfo.h"
+ #include "llvm/ADT/ArrayRef.h"
++#include "llvm/ADT/SetVector.h"
+ #include "llvm/ADT/SmallVector.h"
+ #include "llvm/CodeGen/MachineBasicBlock.h"
+ #include "llvm/CodeGen/TargetInstrInfo.h"
+@@ -150,7 +151,7 @@
+                     MachineBasicBlock::instr_iterator SrcEnd,
+                     MachineBasicBlock::instr_iterator RMII,
+                     const MIUseDefMap &MIUseDefs,
+-                    SmallPtrSetImpl<MachineInstr *> *DepSet = nullptr,
++                    SmallSetVector<MachineInstr *, 4> *DepSet = nullptr,
+                     bool PreventDuplexSep = true,
+                     bool IsPullDown = false) const;
+ 
 diff -ruN --strip-trailing-cr a/llvm/lib/Transforms/IPO/DeadArgumentElimination.cpp b/llvm/lib/Transforms/IPO/DeadArgumentElimination.cpp
 --- a/llvm/lib/Transforms/IPO/DeadArgumentElimination.cpp
 +++ b/llvm/lib/Transforms/IPO/DeadArgumentElimination.cpp
@@ -1128,7 +1999,7 @@ diff -ruN --strip-trailing-cr a/llvm/lib/Transforms/IPO/DeadArgumentElimination.
 diff -ruN --strip-trailing-cr a/llvm/lib/Transforms/InstCombine/InstCombineCalls.cpp b/llvm/lib/Transforms/InstCombine/InstCombineCalls.cpp
 --- a/llvm/lib/Transforms/InstCombine/InstCombineCalls.cpp
 +++ b/llvm/lib/Transforms/InstCombine/InstCombineCalls.cpp
-@@ -5661,10 +5661,8 @@
+@@ -5663,10 +5663,8 @@
      // type. Note that we made sure all incompatible ones are safe to drop.
      AttributeMask IncompatibleAttrs = AttributeFuncs::typeIncompatible(
          ParamTy, CallerPAL.getParamAttrs(i), AttributeFuncs::ASK_SAFE_TO_DROP);
@@ -1244,6 +2115,1463 @@ diff -ruN --strip-trailing-cr a/llvm/test/Assembler/captures.ll b/llvm/test/Asse
  }
  
  define void @test_address_and_ret_none(ptr captures(address, ret: none) %p) {
+diff -ruN --strip-trailing-cr a/llvm/test/CodeGen/Hexagon/autohvx/cttz-elts-split.ll b/llvm/test/CodeGen/Hexagon/autohvx/cttz-elts-split.ll
+--- a/llvm/test/CodeGen/Hexagon/autohvx/cttz-elts-split.ll
++++ b/llvm/test/CodeGen/Hexagon/autohvx/cttz-elts-split.ll
+@@ -149,41 +149,40 @@
+ ; CHECK-NEXT:    {
+ ; CHECK-NEXT:     r17:16 = extractu(r9:8,#8,#16)
+ ; CHECK-NEXT:     r28 = extractu(r8,#3,#8)
+-; CHECK-NEXT:     r11 = mux(p0,#2,#0)
+ ; CHECK-NEXT:     p2 = cmp.gtu(r14,#0)
+ ; CHECK-NEXT:    }
+ ; CHECK-NEXT:    {
+-; CHECK-NEXT:     r14 = setbit(r11,#0)
+ ; CHECK-NEXT:     r17 = and(r8,r0)
++; CHECK-NEXT:     r11 = mux(p0,#2,#0)
+ ; CHECK-NEXT:     p0 = cmp.gtu(r13,#0)
+ ; CHECK-NEXT:     r16 = and(r16,#6)
+ ; CHECK-NEXT:    }
+ ; CHECK-NEXT:    {
+ ; CHECK-NEXT:     r28 = maxu(r17,r28)
+-; CHECK-NEXT:     if (!p2) r14 = add(r11,#0)
+-; CHECK-NEXT:     r15 = and(r15,#255)
++; CHECK-NEXT:     r14 = setbit(r11,#0)
+ ; CHECK-NEXT:     r10 = and(r10,#255)
+ ; CHECK-NEXT:    }
+ ; CHECK-NEXT:    {
+ ; CHECK-NEXT:     r28 = maxu(r28,r16)
+ ; CHECK-NEXT:     r13 = mux(p1,##128,#0)
+-; CHECK-NEXT:     r16 = mux(p0,#32,#0)
++; CHECK-NEXT:     r15 = and(r15,#255)
+ ; CHECK-NEXT:    }
+ ; CHECK-NEXT:    {
+-; CHECK-NEXT:     r15 = setbit(r16,#4)
+ ; CHECK-NEXT:     r10 = setbit(r13,#6)
+-; CHECK-NEXT:     p1 = cmp.gtu(r15,#0)
++; CHECK-NEXT:     r16 = mux(p0,#32,#0)
++; CHECK-NEXT:     if (!p2) r14 = add(r11,#0)
+ ; CHECK-NEXT:     p0 = cmp.gtu(r10,#0)
+ ; CHECK-NEXT:    }
+ ; CHECK-NEXT:    {
+-; CHECK-NEXT:     r1 = add(r29,#384)
+-; CHECK-NEXT:     if (!p1) r15 = add(r16,#0)
++; CHECK-NEXT:     r15 = setbit(r16,#4)
++; CHECK-NEXT:     p1 = cmp.gtu(r15,#0)
+ ; CHECK-NEXT:     r12 = or(r14,r12)
+ ; CHECK-NEXT:     if (!p0) r10 = add(r13,#0)
+ ; CHECK-NEXT:    }
+ ; CHECK-NEXT:    {
+ ; CHECK-NEXT:     r19:18 = extractu(r9:8,#8,#24)
+ ; CHECK-NEXT:     r21:20 = extractu(r9:8,#8,#32)
++; CHECK-NEXT:     if (!p1) r15 = add(r16,#0)
+ ; CHECK-NEXT:     v1 = vmem(r6+#0)
+ ; CHECK-NEXT:    }
+ ; CHECK-NEXT:    {
+@@ -204,6 +203,7 @@
+ ; CHECK-NEXT:    }
+ ; CHECK-NEXT:    {
+ ; CHECK-NEXT:     r19 = extractu(r9,#2,#8)
++; CHECK-NEXT:     r1 = add(r29,#384)
+ ; CHECK-NEXT:     r10 = and(r12,r0)
+ ; CHECK-NEXT:     v31 = vmem(r6+#0)
+ ; CHECK-NEXT:    }
+@@ -214,11 +214,11 @@
+ ; CHECK-NEXT:    {
+ ; CHECK-NEXT:     r20 = maxu(r28,r19)
+ ; CHECK-NEXT:     r19:18 = extractu(r13:12,#8,#16)
+-; CHECK-NEXT:     r21 = and(r16,#2)
+ ; CHECK-NEXT:     v0 = vrdelta(v0,v31)
+ ; CHECK-NEXT:    }
+ ; CHECK-NEXT:    {
+ ; CHECK-NEXT:     r15 = maxu(r10,r11)
++; CHECK-NEXT:     r21 = and(r16,#2)
+ ; CHECK-NEXT:     r10 = memw(r7+#0)
+ ; CHECK-NEXT:     r11 = memw(r7+#4)
+ ; CHECK-NEXT:    }
+diff -ruN --strip-trailing-cr a/llvm/test/CodeGen/Hexagon/autohvx/extract-element.ll b/llvm/test/CodeGen/Hexagon/autohvx/extract-element.ll
+--- a/llvm/test/CodeGen/Hexagon/autohvx/extract-element.ll
++++ b/llvm/test/CodeGen/Hexagon/autohvx/extract-element.ll
+@@ -1,4 +1,4 @@
+-; RUN: llc -mtriple=hexagon < %s | FileCheck %s
++; RUN: llc -enable-global-sched=true -mtriple=hexagon < %s | FileCheck %s
+ ; Check that extract-element is handled.
+ 
+ ; CHECK-LABEL: ext_00:
+diff -ruN --strip-trailing-cr a/llvm/test/CodeGen/Hexagon/autohvx/fp-to-int.ll b/llvm/test/CodeGen/Hexagon/autohvx/fp-to-int.ll
+--- a/llvm/test/CodeGen/Hexagon/autohvx/fp-to-int.ll
++++ b/llvm/test/CodeGen/Hexagon/autohvx/fp-to-int.ll
+@@ -23,7 +23,6 @@
+ ; CHECK-NEXT:    }
+ ; CHECK-NEXT:    {
+ ; CHECK-NEXT:     v4.h = vsplat(r4)
+-; CHECK-NEXT:     r3 = #16
+ ; CHECK-NEXT:     v8.h = vasl(v1.h,r2)
+ ; CHECK-NEXT:     v3.h = vsub(v3.h,v2.h)
+ ; CHECK-NEXT:    }
+@@ -33,24 +32,25 @@
+ ; CHECK-NEXT:     v8.h = vsub(v8.h,v2.h)
+ ; CHECK-NEXT:    }
+ ; CHECK-NEXT:    {
+-; CHECK-NEXT:     v6.h = vsplat(r3)
++; CHECK-NEXT:     r3 = #16
+ ; CHECK-NEXT:     v5.h = vasl(v0.h,r6)
+-; CHECK-NEXT:     q0 = vcmp.gt(v7.h,v0.h)
+ ; CHECK-NEXT:     q1 = vcmp.gt(v7.h,v1.h)
+ ; CHECK-NEXT:    }
+ ; CHECK-NEXT:    {
+-; CHECK-NEXT:     v9.h = vsplat(r4)
++; CHECK-NEXT:     v6.h = vsplat(r3)
+ ; CHECK-NEXT:     v28.h = vasr(v3.h,r5)
+ ; CHECK-NEXT:     v5 = vor(v5,v2)
++; CHECK-NEXT:     q0 = vcmp.gt(v7.h,v0.h)
+ ; CHECK-NEXT:    }
+ ; CHECK-NEXT:    {
++; CHECK-NEXT:     v9.h = vsplat(r4)
+ ; CHECK-NEXT:     v8.h = vasr(v8.h,r5)
+-; CHECK-NEXT:     v29 = vmux(q0,v2,v9)
+ ; CHECK-NEXT:    }
+ ; CHECK-NEXT:    {
+ ; CHECK-NEXT:     v27.h = vasl(v1.h,r6)
+ ; CHECK-NEXT:     v1.h = vsub(v4.h,v28.h)
+ ; CHECK-NEXT:     v4.h = vsub(v4.h,v8.h)
++; CHECK-NEXT:     v29 = vmux(q0,v2,v9)
+ ; CHECK-NEXT:    }
+ ; CHECK-NEXT:    {
+ ; CHECK-NEXT:     v1.h = vmin(v1.h,v6.h)
+@@ -306,13 +306,13 @@
+ ; CHECK-NEXT:    }
+ ; CHECK-NEXT:    {
+ ; CHECK-NEXT:     v0.h = vsplat(r2)
+-; CHECK-NEXT:     v25 = vxor(v25,v25)
+ ; CHECK-NEXT:     r4 = #32
+ ; CHECK-NEXT:     r5 = #8
+ ; CHECK-NEXT:    }
+ ; CHECK-NEXT:    {
+ ; CHECK-NEXT:     v7 = vsplat(r4)
+ ; CHECK-NEXT:     r2 = ##2147483647
++; CHECK-NEXT:     v25 = vxor(v25,v25)
+ ; CHECK-NEXT:    }
+ ; CHECK-NEXT:    {
+ ; CHECK-NEXT:     v28 = vsplat(r2)
+@@ -402,7 +402,6 @@
+ ; CHECK:         .cfi_startproc
+ ; CHECK-NEXT:  // %bb.0:
+ ; CHECK-NEXT:    {
+-; CHECK-NEXT:     r6 = #24
+ ; CHECK-NEXT:     r4 = #15360
+ ; CHECK-NEXT:     r7 = #-4
+ ; CHECK-NEXT:     v0 = vmem(r0+#0)
+@@ -415,6 +414,7 @@
+ ; CHECK-NEXT:    {
+ ; CHECK-NEXT:     v3 = vsplat(r2)
+ ; CHECK-NEXT:     r5:4 = combine(#8,#30)
++; CHECK-NEXT:     r6 = #24
+ ; CHECK-NEXT:    }
+ ; CHECK-NEXT:    {
+ ; CHECK-NEXT:     v4 = vsplat(r4)
+@@ -681,12 +681,12 @@
+ ; CHECK-NEXT:     v6 = vor(v6,v3)
+ ; CHECK-NEXT:    }
+ ; CHECK-NEXT:    {
+-; CHECK-NEXT:     r2 = #64
+ ; CHECK-NEXT:     v5.w = vmin(v5.w,v8.w)
+ ; CHECK-NEXT:     q1 = vcmp.gt(v4.w,v27.w)
+ ; CHECK-NEXT:     v0 = vmux(q2,v3,v28)
+ ; CHECK-NEXT:    }
+ ; CHECK-NEXT:    {
++; CHECK-NEXT:     r2 = #64
+ ; CHECK-NEXT:     v6.w = vlsr(v6.w,v4.w)
+ ; CHECK-NEXT:     q3 = vcmp.gt(v5.w,v27.w)
+ ; CHECK-NEXT:    }
+@@ -748,11 +748,11 @@
+ ; CHECK-NEXT:     v3.w = vsub(v3.w,v2.w)
+ ; CHECK-NEXT:    }
+ ; CHECK-NEXT:    {
+-; CHECK-NEXT:     q3 = vsetq(r6)
+ ; CHECK-NEXT:     v1 = vxor(v1,v1)
+ ; CHECK-NEXT:     v29 = vor(v6,v2)
+ ; CHECK-NEXT:    }
+ ; CHECK-NEXT:    {
++; CHECK-NEXT:     q3 = vsetq(r6)
+ ; CHECK-NEXT:     v3.w = vasr(v3.w,r4)
+ ; CHECK-NEXT:     q0 = vcmp.gt(v1.w,v0.w)
+ ; CHECK-NEXT:    }
+@@ -818,7 +818,6 @@
+ ; CHECK-NEXT:    }
+ ; CHECK-NEXT:    {
+ ; CHECK-NEXT:     v4 = vsplat(r4)
+-; CHECK-NEXT:     r3 = #32
+ ; CHECK-NEXT:     v8.w = vasl(v1.w,r2)
+ ; CHECK-NEXT:     v3.w = vsub(v3.w,v2.w)
+ ; CHECK-NEXT:    }
+@@ -828,24 +827,25 @@
+ ; CHECK-NEXT:     v8.w = vsub(v8.w,v2.w)
+ ; CHECK-NEXT:    }
+ ; CHECK-NEXT:    {
+-; CHECK-NEXT:     v6 = vsplat(r3)
++; CHECK-NEXT:     r3 = #32
+ ; CHECK-NEXT:     v5.w = vasl(v0.w,r6)
+-; CHECK-NEXT:     q0 = vcmp.gt(v7.w,v0.w)
+ ; CHECK-NEXT:     q1 = vcmp.gt(v7.w,v1.w)
+ ; CHECK-NEXT:    }
+ ; CHECK-NEXT:    {
+-; CHECK-NEXT:     v9 = vsplat(r4)
++; CHECK-NEXT:     v6 = vsplat(r3)
+ ; CHECK-NEXT:     v28.w = vasr(v3.w,r5)
+ ; CHECK-NEXT:     v5 = vor(v5,v2)
++; CHECK-NEXT:     q0 = vcmp.gt(v7.w,v0.w)
+ ; CHECK-NEXT:    }
+ ; CHECK-NEXT:    {
++; CHECK-NEXT:     v9 = vsplat(r4)
+ ; CHECK-NEXT:     v8.w = vasr(v8.w,r5)
+-; CHECK-NEXT:     v29 = vmux(q0,v2,v9)
+ ; CHECK-NEXT:    }
+ ; CHECK-NEXT:    {
+ ; CHECK-NEXT:     v27.w = vasl(v1.w,r6)
+ ; CHECK-NEXT:     v1.w = vsub(v4.w,v28.w)
+ ; CHECK-NEXT:     v4.w = vsub(v4.w,v8.w)
++; CHECK-NEXT:     v29 = vmux(q0,v2,v9)
+ ; CHECK-NEXT:    }
+ ; CHECK-NEXT:    {
+ ; CHECK-NEXT:     v1.w = vmin(v1.w,v6.w)
+@@ -1120,17 +1120,17 @@
+ ; CHECK-NEXT:    {
+ ; CHECK-NEXT:     r2 = #32767
+ ; CHECK-NEXT:     v3.h = vasr(v3.h,r7)
+-; CHECK-NEXT:     q2 = vcmp.gt(v28.h,v0.h)
+ ; CHECK-NEXT:     v5 = vor(v5,v2)
+ ; CHECK-NEXT:    }
+ ; CHECK-NEXT:    {
+ ; CHECK-NEXT:     v29.h = vsplat(r2)
+ ; CHECK-NEXT:     v4.h = vasr(v4.h,r7)
+-; CHECK-NEXT:     q3 = vcmp.gt(v28.h,v1.h)
++; CHECK-NEXT:     q2 = vcmp.gt(v28.h,v0.h)
+ ; CHECK-NEXT:     v3.h = vsub(v6.h,v3.h)
+ ; CHECK-NEXT:    }
+ ; CHECK-NEXT:    {
+ ; CHECK-NEXT:     v8.h = vasl(v1.h,r5)
++; CHECK-NEXT:     q3 = vcmp.gt(v28.h,v1.h)
+ ; CHECK-NEXT:     v4.h = vsub(v6.h,v4.h)
+ ; CHECK-NEXT:     v3.h = vmin(v3.h,v7.h)
+ ; CHECK-NEXT:    }
+@@ -1363,7 +1363,6 @@
+ ; CHECK-NEXT:    {
+ ; CHECK-NEXT:     r2 = #15360
+ ; CHECK-NEXT:     r7 = #-4
+-; CHECK-NEXT:     v26 = vxor(v26,v26)
+ ; CHECK-NEXT:     v0 = vmem(r0+#0)
+ ; CHECK-NEXT:    }
+ ; CHECK-NEXT:    {
+@@ -1378,12 +1377,15 @@
+ ; CHECK-NEXT:     r0 = #8
+ ; CHECK-NEXT:    }
+ ; CHECK-NEXT:    {
+-; CHECK-NEXT:     v7 = vsplat(r4)
+ ; CHECK-NEXT:     v6 = vsplat(r3)
++; CHECK-NEXT:     v26 = vxor(v26,v26)
+ ; CHECK-NEXT:    }
+ ; CHECK-NEXT:    {
+ ; CHECK-NEXT:     v1:0.qf32 = vmpy(v0.hf,v1.hf)
+ ; CHECK-NEXT:    }
++; CHECK-NEXT:    {
++; CHECK-NEXT:     v7 = vsplat(r4)
++; CHECK-NEXT:    }
+ ; CHECK-NEXT:    {
+ ; CHECK-NEXT:     v0.sf = v0.qf32
+ ; CHECK-NEXT:    }
+@@ -1458,7 +1460,6 @@
+ ; CHECK:         .cfi_startproc
+ ; CHECK-NEXT:  // %bb.0:
+ ; CHECK-NEXT:    {
+-; CHECK-NEXT:     r6 = #24
+ ; CHECK-NEXT:     r4 = #15360
+ ; CHECK-NEXT:     r7 = #-4
+ ; CHECK-NEXT:     v0 = vmem(r0+#0)
+@@ -1471,6 +1472,7 @@
+ ; CHECK-NEXT:    {
+ ; CHECK-NEXT:     v3 = vsplat(r2)
+ ; CHECK-NEXT:     r5:4 = combine(#8,#30)
++; CHECK-NEXT:     r6 = #24
+ ; CHECK-NEXT:    }
+ ; CHECK-NEXT:    {
+ ; CHECK-NEXT:     v4 = vsplat(r4)
+@@ -1723,11 +1725,11 @@
+ ; CHECK-NEXT:     v2 = vor(v8,v2)
+ ; CHECK-NEXT:    }
+ ; CHECK-NEXT:    {
+-; CHECK-NEXT:     q1 = vcmp.gt(v27.w,v4.w)
+ ; CHECK-NEXT:     q0 = vcmp.gt(v27.w,v3.w)
+ ; CHECK-NEXT:    }
+ ; CHECK-NEXT:    {
+ ; CHECK-NEXT:     v5.w = vlsr(v5.w,v3.w)
++; CHECK-NEXT:     q1 = vcmp.gt(v27.w,v4.w)
+ ; CHECK-NEXT:    }
+ ; CHECK-NEXT:    {
+ ; CHECK-NEXT:     v2.w = vlsr(v2.w,v4.w)
+diff -ruN --strip-trailing-cr a/llvm/test/CodeGen/Hexagon/autohvx/fp-to-int_2.ll b/llvm/test/CodeGen/Hexagon/autohvx/fp-to-int_2.ll
+--- a/llvm/test/CodeGen/Hexagon/autohvx/fp-to-int_2.ll
++++ b/llvm/test/CodeGen/Hexagon/autohvx/fp-to-int_2.ll
+@@ -107,11 +107,11 @@
+ ; CHECK-V68-NEXT:     v3.w = vsub(v3.w,v2.w)
+ ; CHECK-V68-NEXT:    }
+ ; CHECK-V68-NEXT:    {
+-; CHECK-V68-NEXT:     q3 = vsetq(r6)
+ ; CHECK-V68-NEXT:     v1 = vxor(v1,v1)
+ ; CHECK-V68-NEXT:     v29 = vor(v6,v2)
+ ; CHECK-V68-NEXT:    }
+ ; CHECK-V68-NEXT:    {
++; CHECK-V68-NEXT:     q3 = vsetq(r6)
+ ; CHECK-V68-NEXT:     v3.w = vasr(v3.w,r4)
+ ; CHECK-V68-NEXT:     q0 = vcmp.gt(v1.w,v0.w)
+ ; CHECK-V68-NEXT:    }
+@@ -157,10 +157,10 @@
+ ; CHECK-V81:         .cfi_startproc
+ ; CHECK-V81-NEXT:  // %bb.0:
+ ; CHECK-V81-NEXT:    {
+-; CHECK-V81-NEXT:     r2 = #32
+ ; CHECK-V81-NEXT:     v0 = vmem(r0+#0)
+ ; CHECK-V81-NEXT:    }
+ ; CHECK-V81-NEXT:    {
++; CHECK-V81-NEXT:     r2 = #32
+ ; CHECK-V81-NEXT:     v0.w = v0.sf
+ ; CHECK-V81-NEXT:    }
+ ; CHECK-V81-NEXT:    {
+@@ -287,11 +287,11 @@
+ ; CHECK-V68-NEXT:     v3.w = vsub(v3.w,v2.w)
+ ; CHECK-V68-NEXT:    }
+ ; CHECK-V68-NEXT:    {
+-; CHECK-V68-NEXT:     q3 = vsetq(r6)
+ ; CHECK-V68-NEXT:     v1 = vxor(v1,v1)
+ ; CHECK-V68-NEXT:     v29 = vor(v6,v2)
+ ; CHECK-V68-NEXT:    }
+ ; CHECK-V68-NEXT:    {
++; CHECK-V68-NEXT:     q3 = vsetq(r6)
+ ; CHECK-V68-NEXT:     v3.w = vasr(v3.w,r4)
+ ; CHECK-V68-NEXT:     q0 = vcmp.gt(v1.w,v0.w)
+ ; CHECK-V68-NEXT:    }
+@@ -337,10 +337,10 @@
+ ; CHECK-V81:         .cfi_startproc
+ ; CHECK-V81-NEXT:  // %bb.0:
+ ; CHECK-V81-NEXT:    {
+-; CHECK-V81-NEXT:     r2 = #32
+ ; CHECK-V81-NEXT:     v0 = vmem(r0+#0)
+ ; CHECK-V81-NEXT:    }
+ ; CHECK-V81-NEXT:    {
++; CHECK-V81-NEXT:     r2 = #32
+ ; CHECK-V81-NEXT:     v0.w = v0.sf
+ ; CHECK-V81-NEXT:    }
+ ; CHECK-V81-NEXT:    {
+diff -ruN --strip-trailing-cr a/llvm/test/CodeGen/Hexagon/autohvx/int-to-fp.ll b/llvm/test/CodeGen/Hexagon/autohvx/int-to-fp.ll
+--- a/llvm/test/CodeGen/Hexagon/autohvx/int-to-fp.ll
++++ b/llvm/test/CodeGen/Hexagon/autohvx/int-to-fp.ll
+@@ -11,34 +11,36 @@
+ ; CHECK:         .cfi_startproc
+ ; CHECK-NEXT:  // %bb.0:
+ ; CHECK-NEXT:    {
+-; CHECK-NEXT:     r4 = #10
+-; CHECK-NEXT:     r3:2 = combine(#31,#5)
+-; CHECK-NEXT:     v9 = vxor(v9,v9)
+ ; CHECK-NEXT:     v0 = vmem(r0+#0)
+ ; CHECK-NEXT:    }
+ ; CHECK-NEXT:    {
+-; CHECK-NEXT:     v7.h = vsplat(r3)
+ ; CHECK-NEXT:     r7 = #1
+ ; CHECK-NEXT:     r6 = #64
+ ; CHECK-NEXT:     v1:0.h = vunpack(v0.b)
+ ; CHECK-NEXT:    }
+ ; CHECK-NEXT:    {
+-; CHECK-NEXT:     v8.h = vsplat(r6)
+ ; CHECK-NEXT:     v3.h = vsplat(r7)
++; CHECK-NEXT:     r3:2 = combine(#31,#5)
+ ; CHECK-NEXT:     v4.h = vabs(v0.h)
+ ; CHECK-NEXT:     v5.h = vabs(v1.h)
+ ; CHECK-NEXT:    }
++; CHECK-NEXT:    {
++; CHECK-NEXT:     v8.h = vsplat(r6)
++; CHECK-NEXT:     v7.h = vsplat(r3)
++; CHECK-NEXT:     v9 = vxor(v9,v9)
++; CHECK-NEXT:    }
+ ; CHECK-NEXT:    {
+ ; CHECK-NEXT:     r5 = ##32768
+ ; CHECK-NEXT:     v2.uh = vcl0(v4.uh)
+-; CHECK-NEXT:     q0 = vcmp.gt(v9.h,v0.h)
+ ; CHECK-NEXT:    }
+ ; CHECK-NEXT:    {
+ ; CHECK-NEXT:     v10.h = vsplat(r5)
++; CHECK-NEXT:     r4 = #10
+ ; CHECK-NEXT:     v6.uh = vcl0(v5.uh)
+-; CHECK-NEXT:     v2.h = vadd(v2.h,v3.h)
++; CHECK-NEXT:     q0 = vcmp.gt(v9.h,v0.h)
+ ; CHECK-NEXT:    }
+ ; CHECK-NEXT:    {
++; CHECK-NEXT:     v2.h = vadd(v2.h,v3.h)
+ ; CHECK-NEXT:     v27 = vmux(q0,v10,v9)
+ ; CHECK-NEXT:     v6.h = vadd(v6.h,v3.h)
+ ; CHECK-NEXT:    }
+@@ -131,28 +133,28 @@
+ ; CHECK:         .cfi_startproc
+ ; CHECK-NEXT:  // %bb.0:
+ ; CHECK-NEXT:    {
+-; CHECK-NEXT:     r3:2 = combine(#64,#31)
+-; CHECK-NEXT:     r6 = #1
+ ; CHECK-NEXT:     v0 = vmem(r0+#0)
+ ; CHECK-NEXT:    }
+ ; CHECK-NEXT:    {
+-; CHECK-NEXT:     v4.h = vsplat(r2)
+-; CHECK-NEXT:     v3.h = vsplat(r6)
+-; CHECK-NEXT:     r2 = #10
++; CHECK-NEXT:     r6 = #1
++; CHECK-NEXT:     r3:2 = combine(#64,#31)
+ ; CHECK-NEXT:     v1:0.h = vunpack(v0.b)
+ ; CHECK-NEXT:    }
+ ; CHECK-NEXT:    {
+-; CHECK-NEXT:     v6.h = vsplat(r3)
++; CHECK-NEXT:     v3.h = vsplat(r6)
++; CHECK-NEXT:     v4.h = vsplat(r2)
+ ; CHECK-NEXT:     v2.h = vabs(v0.h)
+ ; CHECK-NEXT:     v1 = vxor(v1,v1)
+ ; CHECK-NEXT:    }
+ ; CHECK-NEXT:    {
++; CHECK-NEXT:     v6.h = vsplat(r3)
+ ; CHECK-NEXT:     r5:4 = combine(##32768,#5)
+-; CHECK-NEXT:     q3 = vcmp.eq(v0.h,v1.h)
++; CHECK-NEXT:     r2 = #10
+ ; CHECK-NEXT:    }
+ ; CHECK-NEXT:    {
+ ; CHECK-NEXT:     v8.h = vsplat(r5)
+ ; CHECK-NEXT:     v5.uh = vcl0(v2.uh)
++; CHECK-NEXT:     q3 = vcmp.eq(v0.h,v1.h)
+ ; CHECK-NEXT:    }
+ ; CHECK-NEXT:    {
+ ; CHECK-NEXT:     v5.h = vadd(v5.h,v3.h)
+@@ -217,7 +219,6 @@
+ ; CHECK:         .cfi_startproc
+ ; CHECK-NEXT:  // %bb.0:
+ ; CHECK-NEXT:    {
+-; CHECK-NEXT:     r4 = #23
+ ; CHECK-NEXT:     r7 = #64
+ ; CHECK-NEXT:     r0 = #1
+ ; CHECK-NEXT:     v0 = vmem(r0+#0)
+@@ -238,6 +239,7 @@
+ ; CHECK-NEXT:     r5 = #159
+ ; CHECK-NEXT:    }
+ ; CHECK-NEXT:    {
++; CHECK-NEXT:     r4 = #23
+ ; CHECK-NEXT:     v7:6.h = vunpack(v1.b)
+ ; CHECK-NEXT:    }
+ ; CHECK-NEXT:    {
+@@ -434,7 +436,6 @@
+ ; CHECK:         .cfi_startproc
+ ; CHECK-NEXT:  // %bb.0:
+ ; CHECK-NEXT:    {
+-; CHECK-NEXT:     r4 = #512
+ ; CHECK-NEXT:     r7 = #1
+ ; CHECK-NEXT:     v3:2.h = vunpack(v0.b)
+ ; CHECK-NEXT:     v0.cur = vmem(r0+#0)
+@@ -442,24 +443,27 @@
+ ; CHECK-NEXT:    {
+ ; CHECK-NEXT:     v1 = vsplat(r7)
+ ; CHECK-NEXT:     r3:2 = combine(##255,#8)
+-; CHECK-NEXT:     v21 = vxor(v21,v21)
++; CHECK-NEXT:     r4 = #512
+ ; CHECK-NEXT:    }
+ ; CHECK-NEXT:    {
+-; CHECK-NEXT:     v9 = vsplat(r4)
+ ; CHECK-NEXT:     v8 = vsplat(r3)
+-; CHECK-NEXT:     r4 = #23
+ ; CHECK-NEXT:     v3:2.w = vunpack(v2.h)
++; CHECK-NEXT:     v21 = vxor(v21,v21)
+ ; CHECK-NEXT:    }
+ ; CHECK-NEXT:    {
++; CHECK-NEXT:     v9 = vsplat(r4)
+ ; CHECK-NEXT:     r5 = #159
+ ; CHECK-NEXT:     r6 = ##-2147483648
+-; CHECK-NEXT:     v4.w = vabs(v2.w)
+ ; CHECK-NEXT:    }
+ ; CHECK-NEXT:    {
+ ; CHECK-NEXT:     v13 = vsplat(r5)
+ ; CHECK-NEXT:     v10 = vsplat(r6)
++; CHECK-NEXT:     v4.w = vabs(v2.w)
++; CHECK-NEXT:     v5.w = vabs(v3.w)
++; CHECK-NEXT:    }
++; CHECK-NEXT:    {
++; CHECK-NEXT:     r4 = #23
+ ; CHECK-NEXT:     q0 = vcmp.gt(v21.w,v2.w)
+-; CHECK-NEXT:     v5.w = vabs(v3.w)
+ ; CHECK-NEXT:    }
+ ; CHECK-NEXT:    {
+ ; CHECK-NEXT:     v6.uw = vcl0(v4.uw)
+@@ -561,13 +565,9 @@
+ ; CHECK:         .cfi_startproc
+ ; CHECK-NEXT:  // %bb.0:
+ ; CHECK-NEXT:    {
+-; CHECK-NEXT:     r4 = #159
+-; CHECK-NEXT:     r2 = #255
+-; CHECK-NEXT:     v3 = vxor(v3,v3)
+ ; CHECK-NEXT:     v0 = vmem(r0+#0)
+ ; CHECK-NEXT:    }
+ ; CHECK-NEXT:    {
+-; CHECK-NEXT:     v8 = vsplat(r4)
+ ; CHECK-NEXT:     r0 = #1
+ ; CHECK-NEXT:     r3 = #512
+ ; CHECK-NEXT:     v1:0.h = vunpack(v0.b)
+@@ -575,23 +575,27 @@
+ ; CHECK-NEXT:    {
+ ; CHECK-NEXT:     v2 = vsplat(r0)
+ ; CHECK-NEXT:     v4 = vsplat(r3)
++; CHECK-NEXT:     r2 = #255
++; CHECK-NEXT:     v3 = vxor(v3,v3)
+ ; CHECK-NEXT:    }
+ ; CHECK-NEXT:    {
+ ; CHECK-NEXT:     r7:6 = combine(##-2147483648,#8)
++; CHECK-NEXT:     r4 = #159
+ ; CHECK-NEXT:     v1:0.w = vunpack(v0.h)
+ ; CHECK-NEXT:    }
+ ; CHECK-NEXT:    {
+-; CHECK-NEXT:     v7 = vsplat(r7)
+ ; CHECK-NEXT:     v1 = vsplat(r2)
++; CHECK-NEXT:     v8 = vsplat(r4)
+ ; CHECK-NEXT:     v5.w = vabs(v0.w)
+ ; CHECK-NEXT:     q2 = vcmp.gt(v3.w,v0.w)
+ ; CHECK-NEXT:    }
+ ; CHECK-NEXT:    {
++; CHECK-NEXT:     v7 = vsplat(r7)
+ ; CHECK-NEXT:     r2 = #23
+-; CHECK-NEXT:     v30 = vmux(q2,v7,v3)
+ ; CHECK-NEXT:    }
+ ; CHECK-NEXT:    {
+ ; CHECK-NEXT:     v6.uw = vcl0(v5.uw)
++; CHECK-NEXT:     v30 = vmux(q2,v7,v3)
+ ; CHECK-NEXT:    }
+ ; CHECK-NEXT:    {
+ ; CHECK-NEXT:     v6.w = vadd(v6.w,v2.w)
+@@ -663,7 +667,6 @@
+ ; CHECK-NEXT:    {
+ ; CHECK-NEXT:     v3.h = vsplat(r6)
+ ; CHECK-NEXT:     v5.h = vsplat(r2)
+-; CHECK-NEXT:     r2 = #10
+ ; CHECK-NEXT:     v2 = vxor(v2,v2)
+ ; CHECK-NEXT:    }
+ ; CHECK-NEXT:    {
+@@ -673,6 +676,7 @@
+ ; CHECK-NEXT:    }
+ ; CHECK-NEXT:    {
+ ; CHECK-NEXT:     v8.h = vsplat(r5)
++; CHECK-NEXT:     r2 = #10
+ ; CHECK-NEXT:     v4.h = vadd(v4.h,v3.h)
+ ; CHECK-NEXT:     q3 = vcmp.eq(v0.h,v2.h)
+ ; CHECK-NEXT:    }
+@@ -821,38 +825,38 @@
+ ; CHECK:         .cfi_startproc
+ ; CHECK-NEXT:  // %bb.0:
+ ; CHECK-NEXT:    {
+-; CHECK-NEXT:     r5 = #159
+-; CHECK-NEXT:     r7 = #512
+-; CHECK-NEXT:     r0 = #1
+ ; CHECK-NEXT:     v0 = vmem(r0+#0)
+ ; CHECK-NEXT:    }
+ ; CHECK-NEXT:    {
+-; CHECK-NEXT:     r4 = #23
++; CHECK-NEXT:     r0 = #1
+ ; CHECK-NEXT:     r3:2 = combine(##255,#8)
+ ; CHECK-NEXT:     v1:0.w = vunpack(v0.h)
+ ; CHECK-NEXT:    }
+ ; CHECK-NEXT:    {
+-; CHECK-NEXT:     v5 = vsplat(r3)
+ ; CHECK-NEXT:     v3 = vsplat(r0)
++; CHECK-NEXT:     r7 = #512
+ ; CHECK-NEXT:     v4.w = vabs(v0.w)
+ ; CHECK-NEXT:     v6.w = vabs(v1.w)
+ ; CHECK-NEXT:    }
+ ; CHECK-NEXT:    {
+-; CHECK-NEXT:     v13 = vsplat(r5)
++; CHECK-NEXT:     v5 = vsplat(r3)
+ ; CHECK-NEXT:     v9 = vsplat(r7)
++; CHECK-NEXT:     r5 = #159
+ ; CHECK-NEXT:     v2 = vxor(v2,v2)
+ ; CHECK-NEXT:    }
+ ; CHECK-NEXT:    {
++; CHECK-NEXT:     v13 = vsplat(r5)
+ ; CHECK-NEXT:     r6 = ##-2147483648
+ ; CHECK-NEXT:     v7.uw = vcl0(v4.uw)
+-; CHECK-NEXT:     q0 = vcmp.gt(v2.w,v0.w)
+ ; CHECK-NEXT:    }
+ ; CHECK-NEXT:    {
+ ; CHECK-NEXT:     v10 = vsplat(r6)
+ ; CHECK-NEXT:     v8.uw = vcl0(v6.uw)
++; CHECK-NEXT:     q0 = vcmp.gt(v2.w,v0.w)
+ ; CHECK-NEXT:     v7.w = vadd(v7.w,v3.w)
+ ; CHECK-NEXT:    }
+ ; CHECK-NEXT:    {
++; CHECK-NEXT:     r4 = #23
+ ; CHECK-NEXT:     v8.w = vadd(v8.w,v3.w)
+ ; CHECK-NEXT:     v27 = vmux(q0,v10,v2)
+ ; CHECK-NEXT:    }
+@@ -947,12 +951,9 @@
+ ; CHECK:         .cfi_startproc
+ ; CHECK-NEXT:  // %bb.0:
+ ; CHECK-NEXT:    {
+-; CHECK-NEXT:     r4 = #159
+-; CHECK-NEXT:     r3 = #512
+ ; CHECK-NEXT:     v0 = vmem(r0+#0)
+ ; CHECK-NEXT:    }
+ ; CHECK-NEXT:    {
+-; CHECK-NEXT:     v6 = vsplat(r3)
+ ; CHECK-NEXT:     r0 = #1
+ ; CHECK-NEXT:     r2 = #255
+ ; CHECK-NEXT:     v1:0.w = vunpack(v0.h)
+@@ -960,22 +961,27 @@
+ ; CHECK-NEXT:    {
+ ; CHECK-NEXT:     v3 = vsplat(r0)
+ ; CHECK-NEXT:     v4 = vsplat(r2)
+-; CHECK-NEXT:     r2 = #23
++; CHECK-NEXT:     r3 = #512
+ ; CHECK-NEXT:     v2.w = vabs(v0.w)
+ ; CHECK-NEXT:    }
+ ; CHECK-NEXT:    {
+-; CHECK-NEXT:     v7 = vsplat(r4)
++; CHECK-NEXT:     v6 = vsplat(r3)
+ ; CHECK-NEXT:     r7:6 = combine(##-2147483648,#8)
+ ; CHECK-NEXT:     v1 = vxor(v1,v1)
+ ; CHECK-NEXT:    }
+ ; CHECK-NEXT:    {
+-; CHECK-NEXT:     v29 = vsplat(r7)
++; CHECK-NEXT:     r4 = #159
+ ; CHECK-NEXT:     v5.uw = vcl0(v2.uw)
+-; CHECK-NEXT:     q2 = vcmp.gt(v1.w,v0.w)
+ ; CHECK-NEXT:    }
+ ; CHECK-NEXT:    {
++; CHECK-NEXT:     v7 = vsplat(r4)
++; CHECK-NEXT:     v29 = vsplat(r7)
++; CHECK-NEXT:     q2 = vcmp.gt(v1.w,v0.w)
+ ; CHECK-NEXT:     v5.w = vadd(v5.w,v3.w)
+ ; CHECK-NEXT:    }
++; CHECK-NEXT:    {
++; CHECK-NEXT:     r2 = #23
++; CHECK-NEXT:    }
+ ; CHECK-NEXT:    {
+ ; CHECK-NEXT:     v2.w = vasl(v2.w,v5.w)
+ ; CHECK-NEXT:    }
+@@ -1054,19 +1060,19 @@
+ ; CHECK-NEXT:     v3.uw = vcl0(v4.uw)
+ ; CHECK-NEXT:    }
+ ; CHECK-NEXT:    {
+-; CHECK-NEXT:     v26 = vsplat(r4)
+ ; CHECK-NEXT:     v6.uw = vcl0(v5.uw)
+ ; CHECK-NEXT:     v7.w = vadd(v3.w,v2.w)
+ ; CHECK-NEXT:     v3 = vxor(v3,v3)
+ ; CHECK-NEXT:    }
+ ; CHECK-NEXT:    {
++; CHECK-NEXT:     v26 = vsplat(r4)
+ ; CHECK-NEXT:     r5 = ##-2147483648
+-; CHECK-NEXT:     q0 = vcmp.gt(v3.w,v1.w)
+ ; CHECK-NEXT:     v6.w = vadd(v6.w,v2.w)
+ ; CHECK-NEXT:    }
+ ; CHECK-NEXT:    {
+ ; CHECK-NEXT:     v13 = vsplat(r5)
+ ; CHECK-NEXT:     v4.w = vasl(v4.w,v7.w)
++; CHECK-NEXT:     q0 = vcmp.gt(v3.w,v1.w)
+ ; CHECK-NEXT:    }
+ ; CHECK-NEXT:    {
+ ; CHECK-NEXT:     v5.w = vasl(v5.w,v6.w)
+@@ -1167,7 +1173,6 @@
+ ; CHECK:         .cfi_startproc
+ ; CHECK-NEXT:  // %bb.0:
+ ; CHECK-NEXT:    {
+-; CHECK-NEXT:     r4 = #512
+ ; CHECK-NEXT:     r6 = #1
+ ; CHECK-NEXT:     v1.w = vabs(v0.w)
+ ; CHECK-NEXT:     v0.cur = vmem(r0+#0)
+@@ -1175,13 +1180,13 @@
+ ; CHECK-NEXT:    {
+ ; CHECK-NEXT:     v2 = vsplat(r6)
+ ; CHECK-NEXT:     r3:2 = combine(##255,#8)
+-; CHECK-NEXT:     v3 = vxor(v3,v3)
++; CHECK-NEXT:     r4 = #512
+ ; CHECK-NEXT:    }
+ ; CHECK-NEXT:    {
+ ; CHECK-NEXT:     v5 = vsplat(r3)
+ ; CHECK-NEXT:     v6 = vsplat(r4)
+-; CHECK-NEXT:     r3 = #23
+ ; CHECK-NEXT:     v4.uw = vcl0(v1.uw)
++; CHECK-NEXT:     v3 = vxor(v3,v3)
+ ; CHECK-NEXT:    }
+ ; CHECK-NEXT:    {
+ ; CHECK-NEXT:     r5 = #159
+@@ -1194,6 +1199,7 @@
+ ; CHECK-NEXT:     q3 = vcmp.gt(v3.w,v0.w)
+ ; CHECK-NEXT:    }
+ ; CHECK-NEXT:    {
++; CHECK-NEXT:     r3 = #23
+ ; CHECK-NEXT:     v1.w = vasl(v1.w,v4.w)
+ ; CHECK-NEXT:     v31 = vmux(q3,v29,v3)
+ ; CHECK-NEXT:    }
+@@ -1283,13 +1289,13 @@
+ ; CHECK-NEXT:     v4.uw = vcl0(v1.uw)
+ ; CHECK-NEXT:    }
+ ; CHECK-NEXT:    {
+-; CHECK-NEXT:     v29 = vsplat(r7)
+-; CHECK-NEXT:     r2 = #23
+ ; CHECK-NEXT:     r4 = #159
+ ; CHECK-NEXT:     v4.w = vadd(v4.w,v3.w)
+ ; CHECK-NEXT:    }
+ ; CHECK-NEXT:    {
+ ; CHECK-NEXT:     v7 = vsplat(r4)
++; CHECK-NEXT:     v29 = vsplat(r7)
++; CHECK-NEXT:     r2 = #23
+ ; CHECK-NEXT:     q2 = vcmp.gt(v2.w,v0.w)
+ ; CHECK-NEXT:    }
+ ; CHECK-NEXT:    {
+@@ -1367,17 +1373,17 @@
+ ; CHECK-NEXT:     v4.uw = vcl0(v1.uw)
+ ; CHECK-NEXT:    }
+ ; CHECK-NEXT:    {
+-; CHECK-NEXT:     r2 = #64
+-; CHECK-NEXT:     r3 = #23
+ ; CHECK-NEXT:     r4 = #159
+ ; CHECK-NEXT:     v4.w = vadd(v4.w,v2.w)
+ ; CHECK-NEXT:    }
+ ; CHECK-NEXT:    {
+ ; CHECK-NEXT:     v7 = vsplat(r4)
+ ; CHECK-NEXT:     v29 = vsplat(r7)
++; CHECK-NEXT:     r3 = #23
+ ; CHECK-NEXT:     q3 = vcmp.gt(v3.w,v0.w)
+ ; CHECK-NEXT:    }
+ ; CHECK-NEXT:    {
++; CHECK-NEXT:     r2 = #64
+ ; CHECK-NEXT:     v1.w = vasl(v1.w,v4.w)
+ ; CHECK-NEXT:    }
+ ; CHECK-NEXT:    {
+@@ -1440,22 +1446,22 @@
+ ; CHECK:         .cfi_startproc
+ ; CHECK-NEXT:  // %bb.0:
+ ; CHECK-NEXT:    {
+-; CHECK-NEXT:     r5 = #64
+-; CHECK-NEXT:     r3:2 = combine(#31,#5)
+-; CHECK-NEXT:     r6 = #1
+ ; CHECK-NEXT:     v0 = vmem(r0+#0)
+ ; CHECK-NEXT:    }
+ ; CHECK-NEXT:    {
+-; CHECK-NEXT:     v4.h = vsplat(r3)
+-; CHECK-NEXT:     v3.h = vsplat(r6)
+-; CHECK-NEXT:     r4 = #10
++; CHECK-NEXT:     r6 = #1
++; CHECK-NEXT:     r3:2 = combine(#31,#5)
+ ; CHECK-NEXT:     v1:0.uh = vunpack(v0.ub)
+ ; CHECK-NEXT:    }
+ ; CHECK-NEXT:    {
+-; CHECK-NEXT:     v7.h = vsplat(r5)
++; CHECK-NEXT:     v3.h = vsplat(r6)
++; CHECK-NEXT:     v4.h = vsplat(r3)
++; CHECK-NEXT:     r5 = #64
+ ; CHECK-NEXT:     v2 = vxor(v2,v2)
+ ; CHECK-NEXT:    }
+ ; CHECK-NEXT:    {
++; CHECK-NEXT:     v7.h = vsplat(r5)
++; CHECK-NEXT:     r4 = #10
+ ; CHECK-NEXT:     v5.uh = vcl0(v0.uh)
+ ; CHECK-NEXT:    }
+ ; CHECK-NEXT:    {
+@@ -1552,24 +1558,24 @@
+ ; CHECK:         .cfi_startproc
+ ; CHECK-NEXT:  // %bb.0:
+ ; CHECK-NEXT:    {
+-; CHECK-NEXT:     r5 = #5
+-; CHECK-NEXT:     r3:2 = combine(#64,#31)
+-; CHECK-NEXT:     r6 = #1
+ ; CHECK-NEXT:     v0 = vmem(r0+#0)
+ ; CHECK-NEXT:    }
+ ; CHECK-NEXT:    {
+-; CHECK-NEXT:     v4.h = vsplat(r2)
+-; CHECK-NEXT:     r4 = #10
++; CHECK-NEXT:     r6 = #1
++; CHECK-NEXT:     r3:2 = combine(#64,#31)
+ ; CHECK-NEXT:     v1:0.uh = vunpack(v0.ub)
+-; CHECK-NEXT:     v2 = vxor(v2,v2)
+ ; CHECK-NEXT:    }
+ ; CHECK-NEXT:    {
+-; CHECK-NEXT:     v5.h = vsplat(r3)
+ ; CHECK-NEXT:     v1.h = vsplat(r6)
+-; CHECK-NEXT:     q3 = vcmp.eq(v0.h,v2.h)
++; CHECK-NEXT:     v4.h = vsplat(r2)
++; CHECK-NEXT:     r5 = #5
++; CHECK-NEXT:     v2 = vxor(v2,v2)
+ ; CHECK-NEXT:    }
+ ; CHECK-NEXT:    {
++; CHECK-NEXT:     v5.h = vsplat(r3)
++; CHECK-NEXT:     r4 = #10
+ ; CHECK-NEXT:     v3.uh = vcl0(v0.uh)
++; CHECK-NEXT:     q3 = vcmp.eq(v0.h,v2.h)
+ ; CHECK-NEXT:    }
+ ; CHECK-NEXT:    {
+ ; CHECK-NEXT:     v3.h = vadd(v3.h,v1.h)
+@@ -1824,7 +1830,6 @@
+ ; CHECK:         .cfi_startproc
+ ; CHECK-NEXT:  // %bb.0:
+ ; CHECK-NEXT:    {
+-; CHECK-NEXT:     r6 = #512
+ ; CHECK-NEXT:     r7 = #1
+ ; CHECK-NEXT:     v3:2.uh = vunpack(v0.ub)
+ ; CHECK-NEXT:     v0.cur = vmem(r0+#0)
+@@ -1832,14 +1837,15 @@
+ ; CHECK-NEXT:    {
+ ; CHECK-NEXT:     v1 = vsplat(r7)
+ ; CHECK-NEXT:     r3:2 = combine(##255,#8)
+-; CHECK-NEXT:     v20 = vxor(v20,v20)
++; CHECK-NEXT:     r6 = #512
+ ; CHECK-NEXT:    }
+ ; CHECK-NEXT:    {
+-; CHECK-NEXT:     v8 = vsplat(r6)
+ ; CHECK-NEXT:     v6 = vsplat(r3)
+ ; CHECK-NEXT:     v3:2.uw = vunpack(v2.uh)
++; CHECK-NEXT:     v20 = vxor(v20,v20)
+ ; CHECK-NEXT:    }
+ ; CHECK-NEXT:    {
++; CHECK-NEXT:     v8 = vsplat(r6)
+ ; CHECK-NEXT:     r5 = #159
+ ; CHECK-NEXT:     r4 = #23
+ ; CHECK-NEXT:    }
+@@ -1941,8 +1947,6 @@
+ ; CHECK:         .cfi_startproc
+ ; CHECK-NEXT:  // %bb.0:
+ ; CHECK-NEXT:    {
+-; CHECK-NEXT:     r2 = #255
+-; CHECK-NEXT:     v3 = vxor(v3,v3)
+ ; CHECK-NEXT:     v0 = vmem(r0+#0)
+ ; CHECK-NEXT:    }
+ ; CHECK-NEXT:    {
+@@ -1953,6 +1957,8 @@
+ ; CHECK-NEXT:    {
+ ; CHECK-NEXT:     v2 = vsplat(r6)
+ ; CHECK-NEXT:     v4 = vsplat(r3)
++; CHECK-NEXT:     r2 = #255
++; CHECK-NEXT:     v3 = vxor(v3,v3)
+ ; CHECK-NEXT:    }
+ ; CHECK-NEXT:    {
+ ; CHECK-NEXT:     r5:4 = combine(##159,#8)
+@@ -2172,21 +2178,21 @@
+ ; CHECK:         .cfi_startproc
+ ; CHECK-NEXT:  // %bb.0:
+ ; CHECK-NEXT:    {
+-; CHECK-NEXT:     r6 = #512
+-; CHECK-NEXT:     r7 = #1
+-; CHECK-NEXT:     v2 = vxor(v2,v2)
+ ; CHECK-NEXT:     v0 = vmem(r0+#0)
+ ; CHECK-NEXT:    }
+ ; CHECK-NEXT:    {
+-; CHECK-NEXT:     v3 = vsplat(r7)
++; CHECK-NEXT:     r7 = #1
+ ; CHECK-NEXT:     r3:2 = combine(##255,#8)
+ ; CHECK-NEXT:     v1:0.uw = vunpack(v0.uh)
+ ; CHECK-NEXT:    }
+ ; CHECK-NEXT:    {
+-; CHECK-NEXT:     v8 = vsplat(r6)
++; CHECK-NEXT:     v3 = vsplat(r7)
+ ; CHECK-NEXT:     v6 = vsplat(r3)
++; CHECK-NEXT:     r6 = #512
++; CHECK-NEXT:     v2 = vxor(v2,v2)
+ ; CHECK-NEXT:    }
+ ; CHECK-NEXT:    {
++; CHECK-NEXT:     v8 = vsplat(r6)
+ ; CHECK-NEXT:     r5 = #159
+ ; CHECK-NEXT:     r4 = #23
+ ; CHECK-NEXT:     v4.uw = vcl0(v0.uw)
+@@ -2286,12 +2292,9 @@
+ ; CHECK:         .cfi_startproc
+ ; CHECK-NEXT:  // %bb.0:
+ ; CHECK-NEXT:    {
+-; CHECK-NEXT:     r3 = #512
+-; CHECK-NEXT:     v2 = vxor(v2,v2)
+ ; CHECK-NEXT:     v0 = vmem(r0+#0)
+ ; CHECK-NEXT:    }
+ ; CHECK-NEXT:    {
+-; CHECK-NEXT:     v5 = vsplat(r3)
+ ; CHECK-NEXT:     r6 = #1
+ ; CHECK-NEXT:     r2 = #255
+ ; CHECK-NEXT:     v1:0.uw = vunpack(v0.uh)
+@@ -2299,14 +2302,17 @@
+ ; CHECK-NEXT:    {
+ ; CHECK-NEXT:     v1 = vsplat(r6)
+ ; CHECK-NEXT:     v4 = vsplat(r2)
+-; CHECK-NEXT:     q3 = vcmp.eq(v0.w,v2.w)
++; CHECK-NEXT:     r3 = #512
++; CHECK-NEXT:     v2 = vxor(v2,v2)
+ ; CHECK-NEXT:    }
+ ; CHECK-NEXT:    {
++; CHECK-NEXT:     v5 = vsplat(r3)
+ ; CHECK-NEXT:     r5:4 = combine(##159,#8)
+ ; CHECK-NEXT:     v3.uw = vcl0(v0.uw)
+ ; CHECK-NEXT:    }
+ ; CHECK-NEXT:    {
+ ; CHECK-NEXT:     v7 = vsplat(r5)
++; CHECK-NEXT:     q3 = vcmp.eq(v0.w,v2.w)
+ ; CHECK-NEXT:     v3.w = vadd(v3.w,v1.w)
+ ; CHECK-NEXT:    }
+ ; CHECK-NEXT:    {
+diff -ruN --strip-trailing-cr a/llvm/test/CodeGen/Hexagon/autohvx/isel-build-vector-splat-word.ll b/llvm/test/CodeGen/Hexagon/autohvx/isel-build-vector-splat-word.ll
+--- a/llvm/test/CodeGen/Hexagon/autohvx/isel-build-vector-splat-word.ll
++++ b/llvm/test/CodeGen/Hexagon/autohvx/isel-build-vector-splat-word.ll
+@@ -18,16 +18,16 @@
+ ; CHECK-NEXT:    {
+ ; CHECK-NEXT:     r5:4 = bitsplit(r1,#16)
+ ; CHECK-NEXT:     r6 = insert(r2,#8,#0)
+-; CHECK-NEXT:     r8 = and(r1,#255)
+ ; CHECK-NEXT:     r7 = #64
+ ; CHECK-NEXT:    }
+ ; CHECK-NEXT:    {
+-; CHECK-NEXT:     r6 = combine(r5.l,r6.l)
+ ; CHECK-NEXT:     r3 = and(r5,##65280)
++; CHECK-NEXT:     r8 = and(r1,#255)
+ ; CHECK-NEXT:     v0 = valign(v1,v0,r7)
+ ; CHECK-NEXT:    }
+ ; CHECK-NEXT:    {
+ ; CHECK-NEXT:     r2 = r3
++; CHECK-NEXT:     r6 = combine(r5.l,r6.l)
+ ; CHECK-NEXT:     v1 = v0
+ ; CHECK-NEXT:    }
+ ; CHECK-NEXT:    {
+diff -ruN --strip-trailing-cr a/llvm/test/CodeGen/Hexagon/bfloat_vec.ll b/llvm/test/CodeGen/Hexagon/bfloat_vec.ll
+--- a/llvm/test/CodeGen/Hexagon/bfloat_vec.ll
++++ b/llvm/test/CodeGen/Hexagon/bfloat_vec.ll
+@@ -12,20 +12,20 @@
+ ; CHECK-NEXT:     allocframe(#0)
+ ; CHECK-NEXT:    }
+ ; CHECK-NEXT:    {
+-; CHECK-NEXT:     r4 = #16
+ ; CHECK-NEXT:     r5 = #32767
+ ; CHECK-NEXT:     v0 = vmemu(r2+#0)
+ ; CHECK-NEXT:    }
+ ; CHECK-NEXT:    {
+ ; CHECK-NEXT:     v26 = vsplat(r6)
+ ; CHECK-NEXT:     r2 = ##32768
+-; CHECK-NEXT:     v2 = vxor(v0,v0)
+ ; CHECK-NEXT:    }
+ ; CHECK-NEXT:    {
+ ; CHECK-NEXT:     v25 = vsplat(r2)
++; CHECK-NEXT:     v2 = vxor(v0,v0)
+ ; CHECK-NEXT:     v1 = vmemu(r1+#0)
+ ; CHECK-NEXT:    }
+ ; CHECK-NEXT:    {
++; CHECK-NEXT:     r4 = #16
+ ; CHECK-NEXT:     v5:4.h = vshuffoe(v0.h,v2.h)
+ ; CHECK-NEXT:     v3 = vxor(v1,v1)
+ ; CHECK-NEXT:    }
+diff -ruN --strip-trailing-cr a/llvm/test/CodeGen/Hexagon/branch_range_ppopt.ll b/llvm/test/CodeGen/Hexagon/branch_range_ppopt.ll
+--- a/llvm/test/CodeGen/Hexagon/branch_range_ppopt.ll
++++ b/llvm/test/CodeGen/Hexagon/branch_range_ppopt.ll
+@@ -1,9 +1,9 @@
+-; RUN: llc -march=hexagon -disable-machine-sink=true \
++; RUN: llc -enable-global-sched=true -march=hexagon -disable-machine-sink=true \
+ ; RUN:     -disable-block-placement=0 -prevent-duplex-sep-v2=false \
+ ; RUN:     -rdf-opt=0 -hexagon-initial-cfg-cleanup=0 \
+ ; RUN:     -hexagon-instsimplify=0 \
+ ; RUN:     < %s | FileCheck %s
+-; RUN: llc -march=hexagon -disable-machine-sink=true \
++; RUN: llc -enable-global-sched=true -march=hexagon -disable-machine-sink=true \
+ ; RUN:     -disable-block-placement=0 -rdf-opt=0 \
+ ; RUN:     -hexagon-initial-cfg-cleanup=0 -hexagon-instsimplify=0 \
+ ; RUN:     < %s | FileCheck --check-prefix=CHECK1 %s
+diff -ruN --strip-trailing-cr a/llvm/test/CodeGen/Hexagon/cse-speculative-pullup.ll b/llvm/test/CodeGen/Hexagon/cse-speculative-pullup.ll
+--- a/llvm/test/CodeGen/Hexagon/cse-speculative-pullup.ll
++++ b/llvm/test/CodeGen/Hexagon/cse-speculative-pullup.ll
+@@ -1,4 +1,4 @@
+-; RUN: llc -march=hexagon -mcpu=hexagonv73 -O3 -prevent-duplex-sep-v2=false \
++; RUN: llc -enable-global-sched=true -march=hexagon -mcpu=hexagonv73 -O3 -prevent-duplex-sep-v2=false \
+ ; RUN:   -hexagon-initial-cfg-cleanup=0 -disable-nvjump < %s | FileCheck %s
+ 
+ ; Disable new-value jumps so the compare keeps a predicate register that the
+diff -ruN --strip-trailing-cr a/llvm/test/CodeGen/Hexagon/dont-consider-debug.mir b/llvm/test/CodeGen/Hexagon/dont-consider-debug.mir
+--- a/llvm/test/CodeGen/Hexagon/dont-consider-debug.mir
++++ b/llvm/test/CodeGen/Hexagon/dont-consider-debug.mir
+@@ -1,7 +1,7 @@
+ # Reduced from a C function with debug info.
+ # This test case verifies that instructions are not merged into debug instructions.
+ 
+-# RUN: llc -march=hexagon -mcpu=hexagonv73 -run-pass=global-schedV2 -o - %s | FileCheck %s
++# RUN: llc -enable-global-sched=true -march=hexagon -mcpu=hexagonv73 -run-pass=global-schedV2 -o - %s | FileCheck %s
+ 
+ # CHECK: bb.1.if.then:
+ # CHECK: BUNDLE
+diff -ruN --strip-trailing-cr a/llvm/test/CodeGen/Hexagon/fast-math-libcalls.ll b/llvm/test/CodeGen/Hexagon/fast-math-libcalls.ll
+--- a/llvm/test/CodeGen/Hexagon/fast-math-libcalls.ll
++++ b/llvm/test/CodeGen/Hexagon/fast-math-libcalls.ll
+@@ -124,11 +124,11 @@
+ ; CHECK-NEXT:    {
+ ; CHECK-NEXT:     r1 = sffixupd(r0,r1)
+ ; CHECK-NEXT:     r6 = ##1065353216
+-; CHECK-NEXT:     r3 = r2
+ ; CHECK-NEXT:    }
+ ; CHECK-NEXT:    {
+ ; CHECK-NEXT:     r5 -= sfmpy(r1,r4):lib
+ ; CHECK-NEXT:     r0 = and(r2,##-2147483648)
++; CHECK-NEXT:     r3 = r2
+ ; CHECK-NEXT:    }
+ ; CHECK-NEXT:    {
+ ; CHECK-NEXT:     r4 += sfmpy(r5,r4):lib
+diff -ruN --strip-trailing-cr a/llvm/test/CodeGen/Hexagon/fptoi.sat.ll b/llvm/test/CodeGen/Hexagon/fptoi.sat.ll
+--- a/llvm/test/CodeGen/Hexagon/fptoi.sat.ll
++++ b/llvm/test/CodeGen/Hexagon/fptoi.sat.ll
+@@ -75,12 +75,12 @@
+ ; CHECK-NEXT:    }
+ ; CHECK-NEXT:    {
+ ; CHECK-NEXT:     p2 = dfcmp.uo(r1:0,r5:4)
+-; CHECK-NEXT:     r3 = mux(p0,r6,r9)
+-; CHECK-NEXT:     r2 = mux(p0,r6,r8)
+ ; CHECK-NEXT:     r1 = #-1
+ ; CHECK-NEXT:    }
+ ; CHECK-NEXT:    {
+ ; CHECK-NEXT:     p1 = and(p1,!p2)
++; CHECK-NEXT:     r2 = mux(p0,r6,r8)
++; CHECK-NEXT:     r3 = mux(p0,r6,r9)
+ ; CHECK-NEXT:    }
+ ; CHECK-NEXT:    {
+ ; CHECK-NEXT:     r0 = mux(p1,r1,r2)
+@@ -126,14 +126,14 @@
+ ; CHECK-NEXT:     p1 = sfcmp.gt(r2,r0)
+ ; CHECK-NEXT:    }
+ ; CHECK-NEXT:    {
+-; CHECK-NEXT:     p0 = sfcmp.uo(r0,r3)
+ ; CHECK-NEXT:     p2 = sfcmp.uo(r2,r0)
+ ; CHECK-NEXT:    }
+ ; CHECK-NEXT:    {
+ ; CHECK-NEXT:     p1 = or(p2,p1)
+-; CHECK-NEXT:     p2 = sfcmp.gt(r0,r3)
++; CHECK-NEXT:     p0 = sfcmp.uo(r0,r3)
+ ; CHECK-NEXT:    }
+ ; CHECK-NEXT:    {
++; CHECK-NEXT:     p2 = sfcmp.gt(r0,r3)
+ ; CHECK-NEXT:     p1 = sfcmp.uo(r0,r0)
+ ; CHECK-NEXT:     if (p1) r1 = ##-2147483648
+ ; CHECK-NEXT:    }
+diff -ruN --strip-trailing-cr a/llvm/test/CodeGen/Hexagon/global-sched-autoand-crash.mir b/llvm/test/CodeGen/Hexagon/global-sched-autoand-crash.mir
+--- a/llvm/test/CodeGen/Hexagon/global-sched-autoand-crash.mir
++++ b/llvm/test/CodeGen/Hexagon/global-sched-autoand-crash.mir
+@@ -1,6 +1,6 @@
+ # Should not crash with assertion `!NodePtr->isKnownSentinel()
+ 
+-# RUN: llc -mtriple=hexagon -run-pass global-schedV2 %s -o /dev/null
++# RUN: llc -enable-global-sched=true -mtriple=hexagon -run-pass global-schedV2 %s -o /dev/null
+ 
+ --- |
+   define i1 @_ZNK12_GLOBAL__N_115ScatterTestBaseIliE6verifyEv(i1 %ret.040, i32 %0) {
+diff -ruN --strip-trailing-cr a/llvm/test/CodeGen/Hexagon/global-sched-late-pred-dotnew.mir b/llvm/test/CodeGen/Hexagon/global-sched-late-pred-dotnew.mir
+--- a/llvm/test/CodeGen/Hexagon/global-sched-late-pred-dotnew.mir
++++ b/llvm/test/CodeGen/Hexagon/global-sched-late-pred-dotnew.mir
+@@ -1,4 +1,4 @@
+-# RUN: llc -mtriple=hexagon -run-pass global-schedV2 -o - %s | FileCheck %s
++# RUN: llc -enable-global-sched=true -mtriple=hexagon -run-pass global-schedV2 -o - %s | FileCheck %s
+ 
+ # global-sched must not hoist a load from a successor block and predicate it
+ # on p0.new when the predicate register is defined by a late-predicate
+diff -ruN --strip-trailing-cr a/llvm/test/CodeGen/Hexagon/hlx-masked-load-store.ll b/llvm/test/CodeGen/Hexagon/hlx-masked-load-store.ll
+--- a/llvm/test/CodeGen/Hexagon/hlx-masked-load-store.ll
++++ b/llvm/test/CodeGen/Hexagon/hlx-masked-load-store.ll
+@@ -20,10 +20,11 @@
+ ; CHECK-NEXT:    }
+ ; CHECK-NEXT:    {
+ ; CHECK-NEXT:     L0.h = mux(L0.h,L2.h,L1.h)
+-; CHECK-NEXT:     mem(r1) = L0.new
+ ; CHECK-NEXT:    }
+ ; CHECK-NEXT:    {
++; CHECK-NEXT:     L0.h = L0.h
+ ; CHECK-NEXT:     jumpr r31
++; CHECK-NEXT:     mem(r1) = L0.new
+ ; CHECK-NEXT:    }
+   %v = load <1024 x i16>, ptr %m, align 2048
+   %c = icmp slt <1024 x i16> %v, zeroinitializer
+@@ -46,13 +47,17 @@
+ ; CHECK-NEXT:     L2.h = L2.h
+ ; CHECK-NEXT:     L2.tmp = mem(r0)
+ ; CHECK-NEXT:    }
++; CHECK-NEXT:    {
++; CHECK-NEXT:     L15.h = L15.h
++; CHECK-NEXT:     L15.tmp = mem(r1)
++; CHECK-NEXT:    }
+ ; CHECK-NEXT:    {
+ ; CHECK-NEXT:     L2.h = mux(L2.h,L15.h,L0.h)
+-; CHECK-NEXT:     L15.tmp = mem(r1)
+-; CHECK-NEXT:     mem(r0) = L2.new
+ ; CHECK-NEXT:    }
+ ; CHECK-NEXT:    {
++; CHECK-NEXT:     L2.h = L2.h
+ ; CHECK-NEXT:     jumpr r31
++; CHECK-NEXT:     mem(r0) = L2.new
+ ; CHECK-NEXT:    }
+   %v = load <1024 x i16>, ptr %m, align 2048
+   %c = icmp slt <1024 x i16> %v, zeroinitializer
+diff -ruN --strip-trailing-cr a/llvm/test/CodeGen/Hexagon/hlx-mem-intrinsics.ll b/llvm/test/CodeGen/Hexagon/hlx-mem-intrinsics.ll
+--- a/llvm/test/CodeGen/Hexagon/hlx-mem-intrinsics.ll
++++ b/llvm/test/CodeGen/Hexagon/hlx-mem-intrinsics.ll
+@@ -1,5 +1,5 @@
+ ; RUN: llc -march=hexagon -mcpu=hexagonv85 -mattr=+hlx -enable-global-sched=false < %s | FileCheck %s
+-; RUN: llc -march=hexagon -mcpu=hexagonv85 -mattr=+hlx < %s | FileCheck %s --check-prefix=GS
++; RUN: llc -enable-global-sched=true -march=hexagon -mcpu=hexagonv85 -mattr=+hlx < %s | FileCheck %s --check-prefix=GS
+ 
+ ; Verify that the HLX load/store memory intrinsics select through the
+ ; LX_L16b_pseudo / LX_S16b_pseudo pseudos and are expanded (after
+diff -ruN --strip-trailing-cr a/llvm/test/CodeGen/Hexagon/ignore-postsched-on-compounds.ll b/llvm/test/CodeGen/Hexagon/ignore-postsched-on-compounds.ll
+--- a/llvm/test/CodeGen/Hexagon/ignore-postsched-on-compounds.ll
++++ b/llvm/test/CodeGen/Hexagon/ignore-postsched-on-compounds.ll
+@@ -1,4 +1,4 @@
+-; RUN: llc -march=hexagon -disable-block-placement=0 -prevent-duplex-sep-v2=false\
++; RUN: llc -enable-global-sched=true -march=hexagon -disable-block-placement=0 -prevent-duplex-sep-v2=false\
+ ; RUN: -hexagon-bit=0 -hexagon-initial-cfg-cleanup=0 -hexagon-instsimplify=0 \
+ ; RUN: -hoist-const-loads=false < %s | FileCheck %s
+ ; REQUIRES: asserts
+diff -ruN --strip-trailing-cr a/llvm/test/CodeGen/Hexagon/local-pullup.ll b/llvm/test/CodeGen/Hexagon/local-pullup.ll
+--- a/llvm/test/CodeGen/Hexagon/local-pullup.ll
++++ b/llvm/test/CodeGen/Hexagon/local-pullup.ll
+@@ -1,9 +1,9 @@
+ ; Combining the transfers into register pairs would leave nothing to pull up.
+-; RUN: llc -march=hexagon < %s -hexagon-expand-condsets=false -disable-merge-into-combines \
++; RUN: llc -enable-global-sched=true -march=hexagon < %s -hexagon-expand-condsets=false -disable-merge-into-combines \
+ ; RUN:     -prevent-duplex-sep-v2=false -mno-pairing -mno-compound -rdf-opt=0 \
+ ; RUN:     -hexagon-initial-cfg-cleanup=0 -hexagon-instsimplify=0 \
+ ; RUN:     | FileCheck %s
+-; RUN: llc -march=hexagon < %s -hexagon-expand-condsets=false -disable-merge-into-combines -mno-pairing \
++; RUN: llc -enable-global-sched=true -march=hexagon < %s -hexagon-expand-condsets=false -disable-merge-into-combines -mno-pairing \
+ ; RUN:     -mno-compound -rdf-opt=0 -hexagon-initial-cfg-cleanup=0 \
+ ; RUN:     -hexagon-instsimplify=0 \
+ ; RUN:     | FileCheck --check-prefix=CHECK1 %s
+diff -ruN --strip-trailing-cr a/llvm/test/CodeGen/Hexagon/misneedchainedge.ll b/llvm/test/CodeGen/Hexagon/misneedchainedge.ll
+--- a/llvm/test/CodeGen/Hexagon/misneedchainedge.ll
++++ b/llvm/test/CodeGen/Hexagon/misneedchainedge.ll
+@@ -1,4 +1,4 @@
+-; RUN: llc -march=hexagon -prevent-duplex-separation=false < %s | FileCheck %s
++; RUN: llc -enable-global-sched=true -march=hexagon -prevent-duplex-separation=false < %s | FileCheck %s
+ ; CHECK: [[ADDR:r[0-9]+]] = addasl([[BASE:r[0-9]+]],[[INDEX:r[0-9]+]],#3)
+ ; CHECK: [[REG:r[0-9]+]] = ##57005
+ ; CHECK: memw([[BASE]]+[[INDEX]]<<#3) = [[REG]]
+diff -ruN --strip-trailing-cr a/llvm/test/CodeGen/Hexagon/pr196966.ll b/llvm/test/CodeGen/Hexagon/pr196966.ll
+--- a/llvm/test/CodeGen/Hexagon/pr196966.ll
++++ b/llvm/test/CodeGen/Hexagon/pr196966.ll
+@@ -46,9 +46,11 @@
+ ; CHECK-NEXT:    {
+ ; CHECK-NEXT:     p0 = bitsclr(r0,#4)
+ ; CHECK-NEXT:     if (p0.new) jump:t .LBB0_3
+-; CHECK-NEXT:     if (!p0.new) r7:6 = memd(r29+#0)
+ ; CHECK-NEXT:    }
+ ; CHECK-NEXT:  // %bb.2: // %cond.store3
++; CHECK-NEXT:    {
++; CHECK-NEXT:     r7:6 = memd(r29+#0)
++; CHECK-NEXT:    }
+ ; CHECK-NEXT:    {
+ ; CHECK-NEXT:     r7:6 = extractu(r7:6,#16,#32)
+ ; CHECK-NEXT:    }
+diff -ruN --strip-trailing-cr a/llvm/test/CodeGen/Hexagon/pred-auto-and-implicit-autoand.mir b/llvm/test/CodeGen/Hexagon/pred-auto-and-implicit-autoand.mir
+--- a/llvm/test/CodeGen/Hexagon/pred-auto-and-implicit-autoand.mir
++++ b/llvm/test/CodeGen/Hexagon/pred-auto-and-implicit-autoand.mir
+@@ -3,7 +3,7 @@
+ # F2_sfinvsqrta, F2_sfrecipa) that write a predicate to operand 1.
+ # These opcodes must block the C2_and elimination.
+ 
+-# RUN: llc -march=hexagon -run-pass=global-schedV2 -verify-machineinstrs %s -o - | FileCheck %s
++# RUN: llc -enable-global-sched=true -march=hexagon -run-pass=global-schedV2 -verify-machineinstrs %s -o - | FileCheck %s
+ 
+ # CHECK-LABEL: name: test_sfinvsqrta
+ # CHECK: F2_sfinvsqrta
+diff -ruN --strip-trailing-cr a/llvm/test/CodeGen/Hexagon/pred-auto-and-new.mir b/llvm/test/CodeGen/Hexagon/pred-auto-and-new.mir
+--- a/llvm/test/CodeGen/Hexagon/pred-auto-and-new.mir
++++ b/llvm/test/CodeGen/Hexagon/pred-auto-and-new.mir
+@@ -1,7 +1,7 @@
+ # Check that auto AND predication is not applied when the result of AND
+ # instruction is used by .new in the same packet.
+ 
+-# RUN: llc -march=hexagon -run-pass=global-schedV2 -verify-machineinstrs %s -o - | FileCheck %s
++# RUN: llc -enable-global-sched=true -march=hexagon -run-pass=global-schedV2 -verify-machineinstrs %s -o - | FileCheck %s
+ 
+ # CHECK: renamable $p0 = C2_cmpgtu renamable $r0, killed renamable $r1
+ # CHECK: renamable $p1 = C2_cmpgtu killed renamable $r2, killed renamable $r3
+diff -ruN --strip-trailing-cr a/llvm/test/CodeGen/Hexagon/pred-auto-and1.mir b/llvm/test/CodeGen/Hexagon/pred-auto-and1.mir
+--- a/llvm/test/CodeGen/Hexagon/pred-auto-and1.mir
++++ b/llvm/test/CodeGen/Hexagon/pred-auto-and1.mir
+@@ -1,4 +1,4 @@
+-# RUN: llc -march=hexagon -run-pass=global-schedV2 -verify-machineinstrs %s -o - | FileCheck %s
++# RUN: llc -enable-global-sched=true -march=hexagon -run-pass=global-schedV2 -verify-machineinstrs %s -o - | FileCheck %s
+ 
+ # CHECK: renamable $p0 = C2_cmpeqi killed renamable $r0, 0
+ # CHECK-NEXT: $p0 = C4_cmpltei killed renamable $r2, -1
+diff -ruN --strip-trailing-cr a/llvm/test/CodeGen/Hexagon/pred-auto-and2.mir b/llvm/test/CodeGen/Hexagon/pred-auto-and2.mir
+--- a/llvm/test/CodeGen/Hexagon/pred-auto-and2.mir
++++ b/llvm/test/CodeGen/Hexagon/pred-auto-and2.mir
+@@ -1,4 +1,4 @@
+-# RUN: llc -march=hexagon -run-pass=global-schedV2 -verify-machineinstrs %s -o - | FileCheck %s
++# RUN: llc -enable-global-sched=true -march=hexagon -run-pass=global-schedV2 -verify-machineinstrs %s -o - | FileCheck %s
+ 
+ # CHECK: renamable $p0 = C4_cmplte renamable $r0, killed renamable $r2
+ # CHECK-NEXT: $p0 = C2_cmpeqi killed renamable $r0, 0
+diff -ruN --strip-trailing-cr a/llvm/test/CodeGen/Hexagon/pred-auto-and3.mir b/llvm/test/CodeGen/Hexagon/pred-auto-and3.mir
+--- a/llvm/test/CodeGen/Hexagon/pred-auto-and3.mir
++++ b/llvm/test/CodeGen/Hexagon/pred-auto-and3.mir
+@@ -1,4 +1,4 @@
+-# RUN: llc -march=hexagon -run-pass=global-schedV2 -verify-machineinstrs %s -o - | FileCheck %s
++# RUN: llc -enable-global-sched=true -march=hexagon -run-pass=global-schedV2 -verify-machineinstrs %s -o - | FileCheck %s
+ 
+ # CHECK: $p0 = C4_cmplte renamable $r0, killed renamable $r2
+ # CHECK-NEXT: $p0 = C4_cmpneqi killed renamable $r0, 0
+diff -ruN --strip-trailing-cr a/llvm/test/CodeGen/Hexagon/preservecompound.ll b/llvm/test/CodeGen/Hexagon/preservecompound.ll
+--- a/llvm/test/CodeGen/Hexagon/preservecompound.ll
++++ b/llvm/test/CodeGen/Hexagon/preservecompound.ll
+@@ -1,7 +1,7 @@
+ ; If conversion would turn the branch into a conditional return, leaving
+ ; nothing to pull the load into.
+-; RUN: llc -march=hexagon -prevent-duplex-sep-v2=false -ifcvt-limit=0 -mno-pairing -mno-compound < %s | FileCheck %s
+-; RUN: llc -march=hexagon -mno-pairing -mno-compound < %s | FileCheck --check-prefix=CHECK1 %s
++; RUN: llc -enable-global-sched=true -march=hexagon -prevent-duplex-sep-v2=false -ifcvt-limit=0 -mno-pairing -mno-compound < %s | FileCheck %s
++; RUN: llc -enable-global-sched=true -march=hexagon -mno-pairing -mno-compound < %s | FileCheck --check-prefix=CHECK1 %s
+ ;; This test checks whether duplex instructions are preserved.
+ ; CHECK: p{{[0-9]}} = cmp.eq(r{{[0-9]*}},#0)
+ ; CHECK: if (p{{[0-2]}}.new) jump{{.*}}
+diff -ruN --strip-trailing-cr a/llvm/test/CodeGen/Hexagon/pull-no-spec-r29.mir b/llvm/test/CodeGen/Hexagon/pull-no-spec-r29.mir
+--- a/llvm/test/CodeGen/Hexagon/pull-no-spec-r29.mir
++++ b/llvm/test/CodeGen/Hexagon/pull-no-spec-r29.mir
+@@ -1,4 +1,4 @@
+-# RUN: llc -march=hexagon -start-after if-converter -enable-pullup-pred=0 %s -o - | FileCheck %s
++# RUN: llc -enable-global-sched=true -march=hexagon -start-after if-converter -enable-pullup-pred=0 %s -o - | FileCheck %s
+ 
+ # Make sure that the stack pointer setup is not speculated across any branch.
+ # CHECK: r29 = add(r29,#-8)
+diff -ruN --strip-trailing-cr a/llvm/test/CodeGen/Hexagon/pullv2-bad-rename.mir b/llvm/test/CodeGen/Hexagon/pullv2-bad-rename.mir
+--- a/llvm/test/CodeGen/Hexagon/pullv2-bad-rename.mir
++++ b/llvm/test/CodeGen/Hexagon/pullv2-bad-rename.mir
+@@ -1,4 +1,4 @@
+-# RUN: llc -mtriple=hexagon -run-pass global-schedV2 %s -o - | FileCheck %s
++# RUN: llc -enable-global-sched=true -mtriple=hexagon -run-pass global-schedV2 %s -o - | FileCheck %s
+ 
+ # Test that the implicit return register is not renamed by the global
+ # scheduler v2.
+diff -ruN --strip-trailing-cr a/llvm/test/CodeGen/Hexagon/pullv2-compound.mir b/llvm/test/CodeGen/Hexagon/pullv2-compound.mir
+--- a/llvm/test/CodeGen/Hexagon/pullv2-compound.mir
++++ b/llvm/test/CodeGen/Hexagon/pullv2-compound.mir
+@@ -1,4 +1,4 @@
+-# RUN: llc -march=hexagon -run-pass global-schedV2 -predicate-all-inst -verify-machineinstrs %s -o - | FileCheck %s
++# RUN: llc -enable-global-sched=true -march=hexagon -run-pass global-schedV2 -predicate-all-inst -verify-machineinstrs %s -o - | FileCheck %s
+ 
+ # PullupV2 generated a wrong compound instruction from a compare with -1:
+ #   J4_cmpeqi_tp0_jump_nt killed $r22, -1, %bb.3
+diff -ruN --strip-trailing-cr a/llvm/test/CodeGen/Hexagon/pullv2-dbg-label-cost.mir b/llvm/test/CodeGen/Hexagon/pullv2-dbg-label-cost.mir
+--- a/llvm/test/CodeGen/Hexagon/pullv2-dbg-label-cost.mir
++++ b/llvm/test/CodeGen/Hexagon/pullv2-dbg-label-cost.mir
+@@ -1,4 +1,4 @@
+-# RUN: llc -run-pass global-schedV2 %s -o /dev/null
++# RUN: llc -enable-global-sched=true -run-pass global-schedV2 %s -o /dev/null
+ # REQUIRES: asserts
+ 
+ # Test that the global scheduler V2 doesn't assert because the DBG_LABEL
+diff -ruN --strip-trailing-cr a/llvm/test/CodeGen/Hexagon/pullv2-dbg-label-skip.mir b/llvm/test/CodeGen/Hexagon/pullv2-dbg-label-skip.mir
+--- a/llvm/test/CodeGen/Hexagon/pullv2-dbg-label-skip.mir
++++ b/llvm/test/CodeGen/Hexagon/pullv2-dbg-label-skip.mir
+@@ -1,4 +1,4 @@
+-# RUN: llc -mtriple=hexagon -run-pass global-schedV2 %s -o - | FileCheck %s
++# RUN: llc -enable-global-sched=true -mtriple=hexagon -run-pass global-schedV2 %s -o - | FileCheck %s
+ 
+ # Test that the Global Scheduler V2 does not assert due to a pull up of a
+ # DBG_LABEL instruction.
+diff -ruN --strip-trailing-cr a/llvm/test/CodeGen/Hexagon/pullv2-dbg-label.mir b/llvm/test/CodeGen/Hexagon/pullv2-dbg-label.mir
+--- a/llvm/test/CodeGen/Hexagon/pullv2-dbg-label.mir
++++ b/llvm/test/CodeGen/Hexagon/pullv2-dbg-label.mir
+@@ -1,4 +1,4 @@
+-# RUN: llc -march=hexagon -run-pass global-schedV2 %s -o - | FileCheck %s
++# RUN: llc -enable-global-sched=true -march=hexagon -run-pass global-schedV2 %s -o - | FileCheck %s
+ 
+ # Check for a lack of crashing.
+ # CHECK: PS_call_nr @f1, hexagoncsr, implicit-def $r29
+diff -ruN --strip-trailing-cr a/llvm/test/CodeGen/Hexagon/pullv2-endloop.mir b/llvm/test/CodeGen/Hexagon/pullv2-endloop.mir
+--- a/llvm/test/CodeGen/Hexagon/pullv2-endloop.mir
++++ b/llvm/test/CodeGen/Hexagon/pullv2-endloop.mir
+@@ -1,7 +1,7 @@
+ # Check that Global Scheduler V2 pulls up the unbundled endloop.
+ # This test requires sparse pullup to be enabled.
+ 
+-# RUN: llc -mtriple=hexagon -mattr=+hlx -run-pass global-schedV2 %s -o - | FileCheck %s
++# RUN: llc -enable-global-sched=true -mtriple=hexagon -mattr=+hlx -run-pass global-schedV2 %s -o - | FileCheck %s
+ 
+ # CHECK-LABEL: name: foo
+ # CHECK: BUNDLE
+diff -ruN --strip-trailing-cr a/llvm/test/CodeGen/Hexagon/pullv2-hlx-doublereg.mir b/llvm/test/CodeGen/Hexagon/pullv2-hlx-doublereg.mir
+--- a/llvm/test/CodeGen/Hexagon/pullv2-hlx-doublereg.mir
++++ b/llvm/test/CodeGen/Hexagon/pullv2-hlx-doublereg.mir
+@@ -1,7 +1,7 @@
+ # Check that double register use of HLX load is pulled up into load's packet
+ # Check that HLX store is pulled up into double register def's packet
+ 
+-# RUN: llc -mtriple=hexagon -mcpu=hexagonv85 -mattr=+hlx -run-pass global-schedV2 %s -o - | FileCheck %s
++# RUN: llc -enable-global-sched=true -mtriple=hexagon -mcpu=hexagonv85 -mattr=+hlx -run-pass global-schedV2 %s -o - | FileCheck %s
+ 
+ # CHECK: BUNDLE implicit-def $l1
+ # CHECK-NEXT: LX_L16b_tmp
+diff -ruN --strip-trailing-cr a/llvm/test/CodeGen/Hexagon/pullv2-hlx-iterator.mir b/llvm/test/CodeGen/Hexagon/pullv2-hlx-iterator.mir
+--- a/llvm/test/CodeGen/Hexagon/pullv2-hlx-iterator.mir
++++ b/llvm/test/CodeGen/Hexagon/pullv2-hlx-iterator.mir
+@@ -6,7 +6,7 @@
+ # This instruction is part of a two instruction bundle. Pullup will unbundle the remaining
+ # instruction in this bundle, leading to the iterator to the bundle being invalidated.
+ 
+-# RUN: llc -march=hexagon -mattr=+hlx -mcpu=hexagonv85 \
++# RUN: llc -enable-global-sched=true -march=hexagon -mattr=+hlx -mcpu=hexagonv85 \
+ # RUN: -run-pass=global-schedV2 -debug-only="global_schedV2" \
+ # RUN: -verify-machineinstrs %s -o - 2>&1 | FileCheck %s
+ 
+diff -ruN --strip-trailing-cr a/llvm/test/CodeGen/Hexagon/pullv2-hlx-load-restore.mir b/llvm/test/CodeGen/Hexagon/pullv2-hlx-load-restore.mir
+--- a/llvm/test/CodeGen/Hexagon/pullv2-hlx-load-restore.mir
++++ b/llvm/test/CodeGen/Hexagon/pullv2-hlx-load-restore.mir
+@@ -1,7 +1,7 @@
+ # Ensure that the HLX Copy (LX_assign) is restored when a call that is passing
+ # arguments through loaded register is present within the same bundle.
+ 
+-# RUN: llc -march=hexagon -mcpu=hexagonv85 -mattr=+hlx -run-pass global-schedV2 -verify-machineinstrs -o - %s | FileCheck %s
++# RUN: llc -enable-global-sched=true -march=hexagon -mcpu=hexagonv85 -mattr=+hlx -run-pass global-schedV2 -verify-machineinstrs -o - %s | FileCheck %s
+ 
+ # CHECK: $l6 = LX_L16b_tmp
+ # CHECK-NEXT: $l6 = LX_assign
+diff -ruN --strip-trailing-cr a/llvm/test/CodeGen/Hexagon/pullv2-hlx-load-store-copy.mir b/llvm/test/CodeGen/Hexagon/pullv2-hlx-load-store-copy.mir
+--- a/llvm/test/CodeGen/Hexagon/pullv2-hlx-load-store-copy.mir
++++ b/llvm/test/CodeGen/Hexagon/pullv2-hlx-load-store-copy.mir
+@@ -9,7 +9,7 @@
+ 
+ # REQUIRES: asserts
+ 
+-# RUN: llc -march=hexagon -mattr=+hlx -mcpu=hexagonv85 \
++# RUN: llc -enable-global-sched=true -march=hexagon -mattr=+hlx -mcpu=hexagonv85 \
+ # RUN: -run-pass=global-schedV2 -verify-machineinstrs %s -o - | FileCheck %s
+ 
+ # Check that LX_S16b_new is pulled up
+diff -ruN --strip-trailing-cr a/llvm/test/CodeGen/Hexagon/pullv2-hlx-store-def.mir b/llvm/test/CodeGen/Hexagon/pullv2-hlx-store-def.mir
+--- a/llvm/test/CodeGen/Hexagon/pullv2-hlx-store-def.mir
++++ b/llvm/test/CodeGen/Hexagon/pullv2-hlx-store-def.mir
+@@ -5,7 +5,7 @@
+ # incorrectly place the store operation.
+ # It checks that there is no store pullup to destination with no prior def.
+ #
+-# RUN: llc -mtriple=hexagon -mcpu=hexagonv85 -mattr=+hlx -run-pass global-schedV2 %s -o - | FileCheck %s
++# RUN: llc -enable-global-sched=true -mtriple=hexagon -mcpu=hexagonv85 -mattr=+hlx -run-pass global-schedV2 %s -o - | FileCheck %s
+ 
+ # CHECK: BUNDLE implicit-def $ll3, implicit-def $r2
+ # CHECK: $l2 = LX_assign killed $l2
+diff -ruN --strip-trailing-cr a/llvm/test/CodeGen/Hexagon/pullv2-hvx-cur-alias-flags.mir b/llvm/test/CodeGen/Hexagon/pullv2-hvx-cur-alias-flags.mir
+--- a/llvm/test/CodeGen/Hexagon/pullv2-hvx-cur-alias-flags.mir
++++ b/llvm/test/CodeGen/Hexagon/pullv2-hvx-cur-alias-flags.mir
+@@ -1,4 +1,4 @@
+-# RUN: llc -mtriple=hexagon -mattr=+hvx-length128b,+hvxv79,+v79 \
++# RUN: llc -enable-global-sched=true -mtriple=hexagon -mattr=+hvx-length128b,+hvxv79,+v79 \
+ # RUN:   -run-pass=global-schedV2 -enable-hvx-superblock-heuristic=false \
+ # RUN:   -verify-machineinstrs %s -o - | FileCheck %s
+ #
+diff -ruN --strip-trailing-cr a/llvm/test/CodeGen/Hexagon/pullv2-hvx-cur-load-else.mir b/llvm/test/CodeGen/Hexagon/pullv2-hvx-cur-load-else.mir
+--- a/llvm/test/CodeGen/Hexagon/pullv2-hvx-cur-load-else.mir
++++ b/llvm/test/CodeGen/Hexagon/pullv2-hvx-cur-load-else.mir
+@@ -1,4 +1,4 @@
+-# RUN: llc -march=hexagon -mcpu=hexagonv79 -mattr=+hvx-length128b,+hvxv79 -run-pass global-schedV2 \
++# RUN: llc -enable-global-sched=true -march=hexagon -mcpu=hexagonv79 -mattr=+hvx-length128b,+hvxv79 -run-pass global-schedV2 \
+ # RUN:   -disable-hvx-sched-superblock=false -enable-hvx-two-load-cur-bypass \
+ # RUN:   %s -o - | FileCheck %s
+ #
+diff -ruN --strip-trailing-cr a/llvm/test/CodeGen/Hexagon/pullv2-hvx-cur-load-second-def.mir b/llvm/test/CodeGen/Hexagon/pullv2-hvx-cur-load-second-def.mir
+--- a/llvm/test/CodeGen/Hexagon/pullv2-hvx-cur-load-second-def.mir
++++ b/llvm/test/CodeGen/Hexagon/pullv2-hvx-cur-load-second-def.mir
+@@ -1,4 +1,4 @@
+-# RUN: llc -march=hexagon -mcpu=hexagonv79 -mattr=+hvx-length128b,+hvxv79 -run-pass global-schedV2 \
++# RUN: llc -enable-global-sched=true -march=hexagon -mcpu=hexagonv79 -mattr=+hvx-length128b,+hvxv79 -run-pass global-schedV2 \
+ # RUN:   -disable-hvx-sched-superblock=false %s -o - \
+ # RUN:   | FileCheck %s --implicit-check-not=V6_vL32b_cur_pi
+ #
+diff -ruN --strip-trailing-cr a/llvm/test/CodeGen/Hexagon/pullv2-hvx-cur-load.mir b/llvm/test/CodeGen/Hexagon/pullv2-hvx-cur-load.mir
+--- a/llvm/test/CodeGen/Hexagon/pullv2-hvx-cur-load.mir
++++ b/llvm/test/CodeGen/Hexagon/pullv2-hvx-cur-load.mir
+@@ -1,10 +1,10 @@
+-# RUN: llc -march=hexagon -mcpu=hexagonv79 -mattr=+hvx-length128b,+hvxv79 -run-pass global-schedV2 \
++# RUN: llc -enable-global-sched=true -march=hexagon -mcpu=hexagonv79 -mattr=+hvx-length128b,+hvxv79 -run-pass global-schedV2 \
+ # RUN: -disable-hvx-sched-superblock=false %s -o - | FileCheck %s \
+ # RUN: --check-prefix=CHECK0
+-# RUN: llc -march=hexagon -mcpu=hexagonv79 -mattr=+hvx-length128b,+hvxv79 -run-pass global-schedV2 \
++# RUN: llc -enable-global-sched=true -march=hexagon -mcpu=hexagonv79 -mattr=+hvx-length128b,+hvxv79 -run-pass global-schedV2 \
+ # RUN: -disable-hvx-sched-superblock=true %s -o - | FileCheck %s \
+ # RUN: --check-prefix=CHECK1
+-# RUN: llc -march=hexagon -mcpu=hexagonv79 -mattr=+hvx-length128b,+hvxv79 -run-pass global-schedV2 %s -o - | FileCheck %s \
++# RUN: llc -enable-global-sched=true -march=hexagon -mcpu=hexagonv79 -mattr=+hvx-length128b,+hvxv79 -run-pass global-schedV2 %s -o - | FileCheck %s \
+ # RUN: --check-prefix=CHECK-DEFAULT
+ #
+ # With HVX scheduling for superblocks enabled (default), "$v0 = V6_vassign $v1"
+diff -ruN --strip-trailing-cr a/llvm/test/CodeGen/Hexagon/pullv2-hvx-two-load-cur.mir b/llvm/test/CodeGen/Hexagon/pullv2-hvx-two-load-cur.mir
+--- a/llvm/test/CodeGen/Hexagon/pullv2-hvx-two-load-cur.mir
++++ b/llvm/test/CodeGen/Hexagon/pullv2-hvx-two-load-cur.mir
+@@ -1,7 +1,7 @@
+-# RUN: llc -march=hexagon -mcpu=hexagonv79 -mattr=+hvx-length128b,+hvxv79 -run-pass global-schedV2 \
++# RUN: llc -enable-global-sched=true -march=hexagon -mcpu=hexagonv79 -mattr=+hvx-length128b,+hvxv79 -run-pass global-schedV2 \
+ # RUN:   -disable-hvx-sched-superblock=false -enable-hvx-two-load-cur-bypass \
+ # RUN:   -enable-lcgp-for-load-bypass-only=true %s -o - | FileCheck %s
+-# RUN: llc -march=hexagon -mcpu=hexagonv79 -mattr=+hvx-length128b,+hvxv79 -run-pass global-schedV2 \
++# RUN: llc -enable-global-sched=true -march=hexagon -mcpu=hexagonv79 -mattr=+hvx-length128b,+hvxv79 -run-pass global-schedV2 \
+ # RUN:   -disable-hvx-sched-superblock=false -enable-hvx-two-load-cur-bypass \
+ # RUN:   -enable-lcgp-for-load-bypass-only=false %s -o - | FileCheck %s
+ #
+diff -ruN --strip-trailing-cr a/llvm/test/CodeGen/Hexagon/pullv2-late-pred.mir b/llvm/test/CodeGen/Hexagon/pullv2-late-pred.mir
+--- a/llvm/test/CodeGen/Hexagon/pullv2-late-pred.mir
++++ b/llvm/test/CodeGen/Hexagon/pullv2-late-pred.mir
+@@ -1,4 +1,4 @@
+-# RUN: llc -march=hexagon -run-pass global-schedV2 -o - %s | FileCheck %s
++# RUN: llc -enable-global-sched=true -march=hexagon -run-pass global-schedV2 -o - %s | FileCheck %s
+ # CHECK-NOT: L2_ploadrdtnew_io
+ 
+ # Make sure that pullup v2 does not newify the load in the packet with A4_addp_c.
+diff -ruN --strip-trailing-cr a/llvm/test/CodeGen/Hexagon/pullv2-noalias-latency.mir b/llvm/test/CodeGen/Hexagon/pullv2-noalias-latency.mir
+--- a/llvm/test/CodeGen/Hexagon/pullv2-noalias-latency.mir
++++ b/llvm/test/CodeGen/Hexagon/pullv2-noalias-latency.mir
+@@ -3,7 +3,7 @@
+ # packet. Without the fix, shouldNotBeCrossed(store, asr) returns false (asr
+ # is not a memory op), allowing the pullup and causing a latency stall.
+ 
+-# RUN: llc -march=hexagon -mcpu=hexagonv73 \
++# RUN: llc -enable-global-sched=true -march=hexagon -mcpu=hexagonv73 \
+ # RUN: -run-pass=global-schedV2 -verify-machineinstrs %s -o - | FileCheck %s
+ 
+ # CHECK: bb.1.loop
+diff -ruN --strip-trailing-cr a/llvm/test/CodeGen/Hexagon/pullv2-removemi.mir b/llvm/test/CodeGen/Hexagon/pullv2-removemi.mir
+--- a/llvm/test/CodeGen/Hexagon/pullv2-removemi.mir
++++ b/llvm/test/CodeGen/Hexagon/pullv2-removemi.mir
+@@ -1,4 +1,4 @@
+-# RUN: llc -march=hexagon -run-pass global-schedV2 %s -o - | FileCheck %s
++# RUN: llc -enable-global-sched=true -march=hexagon -run-pass global-schedV2 %s -o - | FileCheck %s
+ 
+ # Check that this doesn't crash.
+ # CHECK: f0
+diff -ruN --strip-trailing-cr a/llvm/test/CodeGen/Hexagon/swp-change-deps.ll b/llvm/test/CodeGen/Hexagon/swp-change-deps.ll
+--- a/llvm/test/CodeGen/Hexagon/swp-change-deps.ll
++++ b/llvm/test/CodeGen/Hexagon/swp-change-deps.ll
+@@ -1,4 +1,4 @@
+-; RUN: llc -mtriple=hexagon -hexagon-initial-cfg-cleanup=0 < %s -pipeliner-experimental-cg=true | FileCheck %s
++; RUN: llc -enable-global-sched=true -mtriple=hexagon -hexagon-initial-cfg-cleanup=0 < %s -pipeliner-experimental-cg=true | FileCheck %s
+ 
+ ; Test that we generate the correct offsets for loads in the prolog
+ ; after removing dependences on a post-increment instructions of the
+diff -ruN --strip-trailing-cr a/llvm/test/CodeGen/Hexagon/vararg1.ll b/llvm/test/CodeGen/Hexagon/vararg1.ll
+--- a/llvm/test/CodeGen/Hexagon/vararg1.ll
++++ b/llvm/test/CodeGen/Hexagon/vararg1.ll
+@@ -1,4 +1,4 @@
+-; RUN: llc -march=hexagon -mcpu=hexagonv73 -mattr=+hvx,+hvx-length64b -disable-packetizer -enable-local-pullup=false < %s | FileCheck %s
++; RUN: llc -enable-global-sched=true -march=hexagon -mcpu=hexagonv73 -mattr=+hvx,+hvx-length64b -disable-packetizer -enable-local-pullup=false < %s | FileCheck %s
+ ; Disabling the packetizer and local pullup to make it easier to check instruction ordering
+ ; (argument setup before calls).
+ 
+diff -ruN --strip-trailing-cr a/llvm/test/CodeGen/Hexagon/vect/zext-v4i1.ll b/llvm/test/CodeGen/Hexagon/vect/zext-v4i1.ll
+--- a/llvm/test/CodeGen/Hexagon/vect/zext-v4i1.ll
++++ b/llvm/test/CodeGen/Hexagon/vect/zext-v4i1.ll
+@@ -11,10 +11,12 @@
+ ; CHECK:       // %bb.0: // %b0
+ ; CHECK-NEXT:    {
+ ; CHECK-NEXT:     p0 = cmp.eq(r1,#5); if (!p0.new) jump:t .LBB0_2
+-; CHECK-NEXT:     r3:2 = combine(#0,#0)
+-; CHECK-NEXT:     if (p0.new) r1:0 = memd(r0+#0)
+ ; CHECK-NEXT:    }
+ ; CHECK-NEXT:  // %bb.1: // %b2
++; CHECK-NEXT:    {
++; CHECK-NEXT:     r3:2 = combine(#0,#0)
++; CHECK-NEXT:     r1:0 = memd(r0+#0)
++; CHECK-NEXT:    }
+ ; CHECK-NEXT:    {
+ ; CHECK-NEXT:     p0 = vcmph.eq(r1:0,r3:2)
+ ; CHECK-NEXT:    }
 diff -ruN --strip-trailing-cr a/llvm/test/Transforms/CorrelatedValuePropagation/icmp-stou-predicate.ll b/llvm/test/Transforms/CorrelatedValuePropagation/icmp-stou-predicate.ll
 --- a/llvm/test/Transforms/CorrelatedValuePropagation/icmp-stou-predicate.ll
 +++ b/llvm/test/Transforms/CorrelatedValuePropagation/icmp-stou-predicate.ll
@@ -1354,6 +3682,139 @@ diff -ruN --strip-trailing-cr a/llvm/test/Transforms/InstCombine/call-cast-captu
 -; CHECK-NEXT:    ret void
 -;
 -  %r = call ptr @callee_void(ptr captures(ret: address, provenance) %p)
+-  ret void
+-}
+diff -ruN --strip-trailing-cr a/llvm/test/Transforms/InstCombine/freeze.ll b/llvm/test/Transforms/InstCombine/freeze.ll
+--- a/llvm/test/Transforms/InstCombine/freeze.ll
++++ b/llvm/test/Transforms/InstCombine/freeze.ll
+@@ -1930,77 +1930,6 @@
+   %r  = icmp eq i32 %p, 0
+   ret i1 %r
+ }
+-
+-@glob = dso_local local_unnamed_addr global [4 x i32] zeroinitializer, align 4
+-
+-define ptr @freeze_of_gep_global_off(i1 %cond) {
+-; CHECK-LABEL: define ptr @freeze_of_gep_global_off(
+-; CHECK-SAME: i1 [[COND:%.*]]) {
+-; CHECK-NEXT:    ret ptr getelementptr inbounds nuw (i8, ptr @glob, i64 4)
+-;
+-  %s = freeze ptr getelementptr inbounds nuw (i8, ptr @glob, i64 4)
+-  ret ptr %s
+-}
+-
+-%"my_struct" = type { [4 x i32] }
+-$glob2 = comdat any
+-@glob2 = linkonce_odr hidden global %"my_struct" zeroinitializer, comdat, align 4
+-
+-define ptr @freeze_of_gep_global2_off(i1 %cond) {
+-; CHECK-LABEL: define ptr @freeze_of_gep_global2_off(
+-; CHECK-SAME: i1 [[COND:%.*]]) {
+-; CHECK-NEXT:    ret ptr getelementptr inbounds nuw (i8, ptr @glob2, i64 4)
+-;
+-  %s = freeze ptr getelementptr inbounds nuw (i8, ptr @glob2, i64 4)
+-  ret ptr %s
+-}
+-
+-%"my_struct2" = type { [4 x i32], [4 x i32] }
+-@glob3 = dso_local local_unnamed_addr global %"my_struct2" zeroinitializer, align 4
+-
+-; A GEP with more than two operands, but gets simplified to just two.
+-define ptr @freeze_of_gep_global3_off(i1 %cond) {
+-; CHECK-LABEL: define ptr @freeze_of_gep_global3_off(
+-; CHECK-SAME: i1 [[COND:%.*]]) {
+-; CHECK-NEXT:    ret ptr getelementptr inbounds nuw (i8, ptr @glob3, i64 20)
+-;
+-  %s = freeze ptr getelementptr inbounds nuw (%"my_struct2", ptr @glob3, i64 0, i32 1, i64 1)
+-  ret ptr %s
+-}
+-
+-; Negative tests for globals we cannot safely handle
+-
+-@glob4 = extern_weak global [4 x i32], align 4
+-
+-define ptr @freeze_of_gep_global4_off(i1 %cond) {
+-; CHECK-LABEL: define ptr @freeze_of_gep_global4_off(
+-; CHECK-SAME: i1 [[COND:%.*]]) {
+-; CHECK-NEXT:    [[S:%.*]] = freeze ptr getelementptr inbounds nuw (i8, ptr @glob4, i64 4)
+-; CHECK-NEXT:    ret ptr [[S]]
+-;
+-  %s = freeze ptr getelementptr inbounds nuw (i8, ptr @glob4, i64 4)
+-  ret ptr %s
+-}
+-
+-define ptr @freeze_of_gep_global_off_bad1(i1 %cond) {
+-; CHECK-LABEL: define ptr @freeze_of_gep_global_off_bad1(
+-; CHECK-SAME: i1 [[COND:%.*]]) {
+-; CHECK-NEXT:    [[S:%.*]] = freeze ptr getelementptr inbounds nuw (i8, ptr @glob, i64 -1)
+-; CHECK-NEXT:    ret ptr [[S]]
+-;
+-  %s = freeze ptr getelementptr inbounds nuw (i8, ptr @glob, i64 -1)
+-  ret ptr %s
+-}
+-
+-define ptr @freeze_of_gep_global_off_bad2(i1 %cond) {
+-; CHECK-LABEL: define ptr @freeze_of_gep_global_off_bad2(
+-; CHECK-SAME: i1 [[COND:%.*]]) {
+-; CHECK-NEXT:    [[S:%.*]] = freeze ptr getelementptr inbounds nuw (i8, ptr @glob, i64 16)
+-; CHECK-NEXT:    ret ptr [[S]]
+-;
+-  %s = freeze ptr getelementptr inbounds nuw (i8, ptr @glob, i64 16)
+-  ret ptr %s
+-}
+ 
+ !0 = !{}
+ !1 = !{i64 4}
+diff -ruN --strip-trailing-cr a/llvm/test/Transforms/LoopVectorize/AArch64/speculate_load_global.ll b/llvm/test/Transforms/LoopVectorize/AArch64/speculate_load_global.ll
+--- a/llvm/test/Transforms/LoopVectorize/AArch64/speculate_load_global.ll
++++ b/llvm/test/Transforms/LoopVectorize/AArch64/speculate_load_global.ll
+@@ -1,48 +0,0 @@
+-; NOTE: Assertions have been autogenerated by utils/update_test_checks.py UTC_ARGS: --filter "masked.gather" --version 6
+-; RUN: opt -S -p loop-vectorize -mattr=+sve -force-vector-width=4 < %s | FileCheck %s
+-
+-target triple = "aarch64-unknown-linux-gnu"
+-
+-@glob = dso_local local_unnamed_addr global [4 x i32] zeroinitializer, align 4
+-
+-define void @foo(ptr noalias %dst, ptr noalias %src, ptr noalias %mask, i32 %n) vscale_range(1,16) {
+-; CHECK-LABEL: define void @foo(
+-; CHECK-SAME: ptr noalias [[DST:%.*]], ptr noalias [[SRC:%.*]], ptr noalias [[MASK:%.*]], i32 [[N:%.*]]) #[[ATTR0:[0-9]+]] {
+-; CHECK:    [[WIDE_MASKED_GATHER:%.*]] = call <4 x i32> @llvm.masked.gather.v4i32.v4p0(<4 x ptr> align 4 <ptr @glob, ptr @glob, ptr @glob, ptr @glob>, <4 x i1> splat (i1 true), <4 x i32> poison)
+-; CHECK:    [[TMP8:%.*]] = mul nsw <4 x i32> [[WIDE_MASKED_GATHER]], [[WIDE_MASKED_LOAD:%.*]]
+-; CHECK:    [[WIDE_MASKED_GATHER18:%.*]] = call <4 x i32> @llvm.masked.gather.v4i32.v4p0(<4 x ptr> align 4 <ptr getelementptr inbounds nuw (i8, ptr @glob, i64 4), ptr getelementptr inbounds nuw (i8, ptr @glob, i64 4), ptr getelementptr inbounds nuw (i8, ptr @glob, i64 4), ptr getelementptr inbounds nuw (i8, ptr @glob, i64 4)>, <4 x i1> splat (i1 true), <4 x i32> poison)
+-; CHECK:    [[TMP11:%.*]] = add nsw <4 x i32> [[WIDE_MASKED_GATHER18]], [[TMP10:%.*]]
+-;
+-entry:
+-  %widen = zext nneg i32 %n to i64
+-  br label %loop
+-
+-loop:
+-  %iv = phi i64 [ 0, %entry ], [ %iv.next, %loop.latch ]
+-  %arrayidx = getelementptr inbounds nuw [4 x i8], ptr %mask, i64 %iv
+-  %maskval = load i32, ptr %arrayidx, align 4
+-  %cond = icmp eq i32 %maskval, 0
+-  br i1 %cond, label %loop.latch, label %if.then
+-
+-if.then:
+-  %arrayidx2 = getelementptr inbounds nuw [4 x i8], ptr %src, i64 %iv
+-  %src_ld = load i32, ptr %arrayidx2, align 4
+-  %glob0 = load i32, ptr @glob, align 4
+-  %mul = mul nsw i32 %glob0, %src_ld
+-  %arrayidx4 = getelementptr inbounds nuw [4 x i8], ptr %dst, i64 %iv
+-  %dst_ld = load i32, ptr %arrayidx4, align 4
+-  %add = add nsw i32 %mul, %dst_ld
+-  store i32 %add, ptr %arrayidx4, align 4
+-  %glob1 = load i32, ptr getelementptr inbounds nuw (i8, ptr @glob, i64 4), align 4
+-  %add2 = add nsw i32 %glob1, %add
+-  store i32 %add2, ptr %arrayidx4, align 4
+-  br label %loop.latch
+-
+-loop.latch:
+-  %iv.next = add nuw nsw i64 %iv, 1
+-  %exitcond.not = icmp eq i64 %iv.next, %widen
+-  br i1 %exitcond.not, label %exit, label %loop
+-
+-exit:
 -  ret void
 -}
 diff -ruN --strip-trailing-cr a/llvm/test/Transforms/PGOProfile/indirect-call-promotion-captures-ret.ll b/llvm/test/Transforms/PGOProfile/indirect-call-promotion-captures-ret.ll
@@ -2179,121 +4640,15 @@ diff -ruN --strip-trailing-cr a/mlir/test/Transforms/loop-invariant-code-motion.
  
  // -----
  
-diff -ruN --strip-trailing-cr a/utils/bazel/llvm-project-overlay/libc/src/string/memory_utils/BUILD.bazel b/utils/bazel/llvm-project-overlay/libc/src/string/memory_utils/BUILD.bazel
---- a/utils/bazel/llvm-project-overlay/libc/src/string/memory_utils/BUILD.bazel
-+++ b/utils/bazel/llvm-project-overlay/libc/src/string/memory_utils/BUILD.bazel
-@@ -37,6 +37,7 @@
-         "arm/inline_memset.h",
-         "generic/aligned_access.h",
-         "generic/byte_per_byte.h",
-+        "generic/inline_strcmp.h",
-         "generic/inline_strlen.h",
-         "inline_bcmp.h",
-         "inline_bzero.h",
-@@ -62,9 +63,11 @@
-     deps = [
-         "//libc/hdr:stdint_proxy",
-         "//libc/src/__support:common",
-+        "//libc/src/__support/CPP:algorithm",
-         "//libc/src/__support/CPP:array",
-         "//libc/src/__support/CPP:bit",
-         "//libc/src/__support/CPP:cstddef",
-+        "//libc/src/__support/CPP:optional",
-         "//libc/src/__support/CPP:simd",
-         "//libc/src/__support/CPP:type_traits",
-         "//libc/src/__support/macros:attributes",
-diff -ruN --strip-trailing-cr a/utils/bazel/llvm-project-overlay/llvm/BUILD.bazel b/utils/bazel/llvm-project-overlay/llvm/BUILD.bazel
---- a/utils/bazel/llvm-project-overlay/llvm/BUILD.bazel
-+++ b/utils/bazel/llvm-project-overlay/llvm/BUILD.bazel
-@@ -1786,6 +1786,13 @@
-     ]),
- )
- 
-+td_library(
-+    name = "HexagonTargetTdFiles",
-+    srcs = glob([
-+        "lib/Target/Hexagon/**/*.td",
-+    ]),
-+)
-+
- gentbl_cc_library(
-     name = "RISCVTargetParserDefGen",
-     tbl_outs = {"include/llvm/TargetParser/RISCVTargetParserDef.inc": ["-gen-riscv-target-def"]},
-diff -ruN --strip-trailing-cr a/utils/bazel/llvm-project-overlay/mlir/BUILD.bazel b/utils/bazel/llvm-project-overlay/mlir/BUILD.bazel
---- a/utils/bazel/llvm-project-overlay/mlir/BUILD.bazel
-+++ b/utils/bazel/llvm-project-overlay/mlir/BUILD.bazel
-@@ -842,23 +842,65 @@
-     ],
-     hdrs = ["include/mlir-c/Dialect/GPU.h"],
-     capi_deps = [":CAPIIR"],
--    header_deps = [
--        ":GPUNVVMPassIncGen",
--        ":GPUPassIncGen",
--        ":GPUROCDLPassIncGen",
--        ":GPUSPIRVPassIncGen",
--        ":GPUXeVMPassIncGen",
--    ],
-+    header_deps = [":GPUPassIncGen"],
-     includes = ["include"],
-     deps = [
-         ":GPUDialect",
-+        ":GPUTransforms",
-+        ":Pass",
-+        "//llvm:Support",
-+    ],
-+)
-+
-+mlir_c_api_cc_library(
-+    name = "CAPIGPUNVVMPasses",
-+    srcs = ["lib/CAPI/Dialect/GPUNVVMPasses.cpp"],
-+    hdrs = ["include/mlir-c/Dialect/GPU/NVVMPasses.h"],
-+    capi_deps = [":CAPIIR"],
-+    header_deps = [":GPUNVVMPassIncGen"],
-+    includes = ["include"],
-+    deps = [
-         ":GPUNVVMTransforms",
-+        ":Pass",
-+    ],
-+)
-+
-+mlir_c_api_cc_library(
-+    name = "CAPIGPUROCDLPasses",
-+    srcs = ["lib/CAPI/Dialect/GPUROCDLPasses.cpp"],
-+    hdrs = ["include/mlir-c/Dialect/GPU/ROCDLPasses.h"],
-+    capi_deps = [":CAPIIR"],
-+    header_deps = [":GPUROCDLPassIncGen"],
-+    includes = ["include"],
-+    deps = [
-         ":GPUROCDLTransforms",
-+        ":Pass",
-+    ],
-+)
-+
-+mlir_c_api_cc_library(
-+    name = "CAPIGPUSPIRVPasses",
-+    srcs = ["lib/CAPI/Dialect/GPUSPIRVPasses.cpp"],
-+    hdrs = ["include/mlir-c/Dialect/GPU/SPIRVPasses.h"],
-+    capi_deps = [":CAPIIR"],
-+    header_deps = [":GPUSPIRVPassIncGen"],
-+    includes = ["include"],
-+    deps = [
-         ":GPUSPIRVTransforms",
--        ":GPUTransforms",
-+        ":Pass",
-+    ],
-+)
-+
-+mlir_c_api_cc_library(
-+    name = "CAPIGPUXeVMPasses",
-+    srcs = ["lib/CAPI/Dialect/GPUXeVMPasses.cpp"],
-+    hdrs = ["include/mlir-c/Dialect/GPU/XeVMPasses.h"],
-+    capi_deps = [":CAPIIR"],
-+    header_deps = [":GPUXeVMPassIncGen"],
-+    includes = ["include"],
-+    deps = [
-         ":GPUXeVMTransforms",
-         ":Pass",
--        "//llvm:Support",
-     ],
- )
- 
+diff -ruN --strip-trailing-cr a/utils/bazel/llvm-project-overlay/mlir/test/Transforms/BUILD.bazel b/utils/bazel/llvm-project-overlay/mlir/test/Transforms/BUILD.bazel
+--- a/utils/bazel/llvm-project-overlay/mlir/test/Transforms/BUILD.bazel
++++ b/utils/bazel/llvm-project-overlay/mlir/test/Transforms/BUILD.bazel
+@@ -11,7 +11,7 @@
+         data = [
+             "//mlir:mlir-opt",
+             "//mlir/test:lit_data",
+-        ],
++        ] + (["cse-overlapping-reads.mlir"] if src == "cse-effects-cache.mlir" else []),
+     )
+     for src in glob(["**/*.mlir"])
+ ]
