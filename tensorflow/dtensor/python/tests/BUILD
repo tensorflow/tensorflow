@@ -13,7 +13,7 @@
 # limitations under the License.
 # ==============================================================================
 
-load("//tensorflow:pytype.default.bzl", "pytype_strict_library")
+load("@xla//third_party/rules_python/python:py_library.bzl", "py_library")
 load("//tensorflow:tensorflow.bzl", "if_google", "py_test")
 load(
     "//tensorflow/dtensor:build_defs.bzl",
@@ -32,7 +32,7 @@ exports_files([
     "collective_test.py",
 ])
 
-pytype_strict_library(
+py_library(
     name = "test_util",
     testonly = if_google(
         True,
@@ -44,6 +44,7 @@ pytype_strict_library(
         "test_util.py",
         "test_util_ops.py",
     ],
+    type_checking = True,
     visibility = [
         "//tensorflow/dtensor:dtensor-internal",
         "//tensorflow/dtensor:dtensor-users",
@@ -500,13 +501,14 @@ dtensor_test(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "multi_client_test_util",
     testonly = if_google(
         True,
         oss_value = False,  # build_pip_package depends on this target.
     ),
     srcs = ["multi_client_test_util.py"],
+    type_checking = True,
     visibility = [
         "//tensorflow/dtensor:dtensor-internal",
         "//tensorflow/tools/pip_package:__subpackages__",
