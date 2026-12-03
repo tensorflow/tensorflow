@@ -22,7 +22,6 @@ limitations under the License.
 #include "absl/base/optimization.h"
 #include "absl/functional/function_ref.h"
 #include "absl/status/status.h"
-#include "xla/tsl/platform/logging.h"
 #include "xla/util.h"
 #include "xla/xla_data.pb.h"
 
@@ -38,14 +37,6 @@ namespace xla::cpu {
     if (!s.ok()) {                            \
       return s;                               \
     }                                         \
-  } while (0)
-
-#define YNN_LOG_IF_ERROR(expr)                         \
-  do {                                                 \
-    absl::Status s = YnnStatusToStatus(expr);          \
-    if (!s.ok()) {                                     \
-      LOG(ERROR) << "YNNPACK operation failed: " << s; \
-    }                                                  \
   } while (0)
 
 // Converts YNNPACK status to absl::Status.

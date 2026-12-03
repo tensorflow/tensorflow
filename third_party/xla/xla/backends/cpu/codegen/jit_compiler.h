@@ -78,11 +78,7 @@ class JitCompiler {
   absl::Status AddModule(llvm::orc::ThreadSafeModule module,
                          size_t dylib_index = 0);
 
-  // Adds an object file to the dynamic library at `dylib_index`.
-  absl::Status AddObjFile(std::unique_ptr<llvm::MemoryBuffer> obj_file,
-                          size_t dylib_index = 0);
-
-  // Compiles all added LLVM modules and object files into the FunctionLibrary
+  // Compiles all added LLVM modules into the FunctionLibrary
   // by resolving all symbols in `symbols`.
   //
   // After this method returns, the FunctionLibrary will contain compiled

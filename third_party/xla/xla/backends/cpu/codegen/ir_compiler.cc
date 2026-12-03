@@ -89,7 +89,6 @@ limitations under the License.
 #include "xla/codegen/intrinsic/intrinsic.h"
 #include "xla/codegen/intrinsic/intrinsic_compiler_lib.h"
 #include "xla/codegen/intrinsic_lib.h"
-#include "xla/service/cpu/backend_config.pb.h"
 #include "xla/service/cpu/cpu_options.h"
 #include "xla/service/hlo_module_config.h"
 #include "xla/service/llvm_ir/llvm_util.h"
@@ -141,28 +140,6 @@ static void InitializeTargets() {
 
 }  // namespace internal
 
-void SetXlaCpuBackendOptions(llvm::Module& llvm_module,
-                             const LlvmKernelOptions& options) {
-  std::vector<std::string> llvm_kernel_options;
-  if (options.optimize_for_size()) {
-    llvm_kernel_options.emplace_back(options::kXlaOptimizeForSizeCpuOption);
-  }
-  if (options.disable_loop_unrolling()) {
-    llvm_kernel_options.emplace_back(options::kDisableLoopUnrolling);
-  }
-  if (options.slp_vectorizer_disabled()) {
-    llvm_kernel_options.emplace_back(options::kDisableSlpVectorizer);
-  }
-  if (options.disable_platform_dependent_math()) {
-    llvm_kernel_options.emplace_back(options::kDisablePlatformDependentMath);
-  }
-
-  llvm::MDString* options_mdstring = llvm::MDString::get(
-      llvm_module.getContext(), absl::StrJoin(llvm_kernel_options, ","));
-  llvm_module.addModuleFlag(llvm::Module::Error, "xla_backend_extra_options",
-                            options_mdstring);
-}
-
 static llvm::OptimizationLevel GetOptimizationLevel(
     IrCompiler::Options options) {
   switch (options.opt_level) {
@@ -211,8 +188,7 @@ static absl_nullable std::unique_ptr<HloModuleConfig> GetXlaBackendExtraOptions(
 }
 
 static llvm::PipelineTuningOptions GetPipelineTuningOptions(
-    const llvm::Module& module, IrCompiler::Options options,
-    const llvm::TargetMachine* target_machine) {
+    const llvm::Module& module, IrCompiler::Options options) {
   auto pto_from_options = [&](const IrCompiler::Options opts) {
     llvm::PipelineTuningOptions pto;
     pto.LoopVectorization = !opts.optimize_for_size;
@@ -455,8 +431,7 @@ llvm::Error IrCompiler::RunIrPasses(llvm::Module& module,
     codegen::intrinsic::RunInlineAndOptPasses(module);
   }
 
-  llvm::PipelineTuningOptions pto =
-      GetPipelineTuningOptions(module, options_, target_machine);
+  llvm::PipelineTuningOptions pto = GetPipelineTuningOptions(module, options_);
   llvm::LoopAnalysisManager lam;
   llvm::FunctionAnalysisManager fam;
   llvm::CGSCCAnalysisManager cgam;

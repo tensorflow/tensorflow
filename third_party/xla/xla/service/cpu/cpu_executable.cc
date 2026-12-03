@@ -239,9 +239,6 @@ absl::Status CpuExecutable::ExecuteThunks(
     start_ns = tsl::Env::Default()->NowNanos();
   }
 
-  size_t profile_counters_size = 0;
-  int64_t* profile_counters = nullptr;
-
   BufferAllocations allocations(buffers);
 
   // StrJoin + StrFormat operands to operator<< allocate even when VLOG off.
@@ -256,9 +253,6 @@ absl::Status CpuExecutable::ExecuteThunks(
     };
     VLOG(3) << absl::StrFormat("  Buffer allocations: [%s]",
                                absl::StrJoin(buffers, ", ", mem_printer));
-    VLOG(3) << absl::StrFormat("  Number of profile counters: %u",
-                               profile_counters_size);
-    VLOG(3) << absl::StrFormat("  Profile counters: %p", profile_counters);
   }
 
   // Prepare for executing XLA program collectively.

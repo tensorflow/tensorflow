@@ -61,7 +61,7 @@ namespace xla::cpu {
 class ThunkEmitter {
  public:
   struct Options {
-    // Wheter the thunk emitter is used for AOT compilation. AOT compiled
+    // Whether the thunk emitter is used for AOT compilation. AOT compiled
     // kernels get linked together and might have to respect certain
     // restrictions, such as having the same module flags.
     bool is_aot_compilation = false;
@@ -208,9 +208,6 @@ class ThunkEmitter {
 
   absl::StatusOr<std::string> EmitSortComparator(
       const HloComputation* comparator);
-
-  absl::StatusOr<ThunkSequence> EmitXnnFusionThunk(
-      const HloInstruction* instruction);
 
   absl::StatusOr<ThunkSequence> EmitYnnFusionThunk(
       const HloInstruction* instruction);

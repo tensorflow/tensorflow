@@ -30,12 +30,14 @@ limitations under the License.
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
+#include "llvm/ADT/StringRef.h"
 #include "llvm/AsmParser/Parser.h"
 #include "llvm/IR/Attributes.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/InstIterator.h"
 #include "llvm/IR/Instruction.h"
 #include "llvm/IR/LLVMContext.h"
+#include "llvm/IR/Metadata.h"
 #include "llvm/IR/Module.h"
 #include "llvm/MC/MCSubtargetInfo.h"
 #include "llvm/MC/TargetRegistry.h"
@@ -52,7 +54,7 @@ limitations under the License.
 #include "xla/backends/cpu/target_machine_options.h"
 #include "xla/codegen/intrinsic/cpp/cpp_gen_intrinsics.h"
 #include "xla/debug_options_flags.h"
-#include "xla/service/cpu/backend_config.pb.h"
+#include "xla/service/cpu/cpu_options.h"
 #include "xla/service/cpu/test_target_triple_helper.h"
 #include "xla/service/llvm_ir/llvm_util.h"
 #include "xla/tsl/lib/core/status_test_util.h"
@@ -151,35 +153,27 @@ TEST(IrCompilerTest, OverrideIrCompilerCompileOptions) {
 
   auto add_module_with_options =
       [&](absl::string_view ir, absl::string_view name,
-          const LlvmKernelOptions& options) -> absl::Status {
+          absl::string_view extra_options) -> absl::Status {
     ABSL_ASSIGN_OR_RETURN(modules.emplace_back(), ParseModule(*context, ir, name));
 
-    auto llvm_module = modules.back().get();
-    SetXlaCpuBackendOptions(*llvm_module, options);
+    llvm::Module* llvm_module = modules.back().get();
+    llvm::MDString* options_mdstring =
+        llvm::MDString::get(*context, llvm::StringRef(extra_options));
+    llvm_module->addModuleFlag(llvm::Module::Error, "xla_backend_extra_options",
+                               options_mdstring);
 
     return absl::OkStatus();
   };
 
   constexpr absl::string_view kModuleName = "test_module";
-  {
-    LlvmKernelOptions override_options;
-    override_options.set_optimize_for_size(false);
+  ASSERT_OK(add_module_with_options(kUnoptimizedIr, kModuleName, ""));
+  ASSERT_OK(add_module_with_options(kUnoptimizedIr, kModuleName,
+                                    options::kXlaOptimizeForSizeCpuOption));
 
-    TF_ASSERT_OK(
-        add_module_with_options(kUnoptimizedIr, kModuleName, override_options));
-  }
+  ASSERT_EQ(modules.size(), 2);
 
-  {
-    LlvmKernelOptions override_options;
-    override_options.set_optimize_for_size(true);
-    TF_ASSERT_OK(
-        add_module_with_options(kUnoptimizedIr, kModuleName, override_options));
-  }
-
-  EXPECT_EQ(modules.size(), 2);
-
-  TF_ASSERT_OK_AND_ASSIGN(auto target_machine,
-                          ir_compiler->build_target_machine());
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<llvm::TargetMachine> target_machine,
+                       ir_compiler->build_target_machine());
 
   for (auto& llvm_module : modules) {
     llvm_module->setDataLayout(target_machine->createDataLayout());
@@ -187,21 +181,21 @@ TEST(IrCompilerTest, OverrideIrCompilerCompileOptions) {
     cantFail((*ir_compiler)(*llvm_module));
   }
 
-  auto vectorized_module_ir = llvm_ir::DumpToString(modules[0].get());
-  auto non_vectorized_module_ir = llvm_ir::DumpToString(modules[1].get());
+  std::string vectorized_module_ir = llvm_ir::DumpToString(modules[0].get());
+  std::string non_vectorized_module_ir =
+      llvm_ir::DumpToString(modules[1].get());
 
   // Check for presence/absence of vectorized instructions to ensure
   // vectorization happened/did not happen.
-  EXPECT_THAT(vectorized_module_ir, ::testing::HasSubstr("wide.load"));
-  EXPECT_THAT(non_vectorized_module_ir,
-              ::testing::Not(::testing::HasSubstr("wide.load")))
+  EXPECT_THAT(vectorized_module_ir, HasSubstr("wide.load"));
+  EXPECT_THAT(non_vectorized_module_ir, Not(HasSubstr("wide.load")))
       << non_vectorized_module_ir;
 
   EXPECT_THAT(vectorized_module_ir,
-              ::testing::ContainsRegex("fadd contract <[0-9]+ x float>"))
+              ContainsRegex("fadd contract <[0-9]+ x float>"))
       << vectorized_module_ir;
-  EXPECT_THAT(non_vectorized_module_ir, ::testing::Not(::testing::ContainsRegex(
-                                            "fadd contract <[0-9]+ x float>")))
+  EXPECT_THAT(non_vectorized_module_ir,
+              Not(ContainsRegex("fadd contract <[0-9]+ x float>")))
       << non_vectorized_module_ir;
 }
 

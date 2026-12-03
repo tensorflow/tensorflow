@@ -129,7 +129,6 @@ class CpuExecutable : public HloModuleExecutable {
   bool has_thunks() const { return thunks_.has_value(); }
   ThunkExecutor& thunks() { return *thunks_; }
 
-  bool has_xnn_fusions() const { return has_xnn_fusions_; }
   bool has_ynn_fusions() const { return has_ynn_fusions_; }
 
   const BufferAssignment& buffer_assignment() const { return *assignment_; }
@@ -236,17 +235,11 @@ class CpuExecutable : public HloModuleExecutable {
   // Vector indexed by BufferAllocation::Index for efficient access.
   std::vector<ConstantAllocation> constants_;
 
-  // Whether the thunk executor contains any XNN fusion thunks.
-  bool has_xnn_fusions_ = false;
-
   // Whether the thunk executor contains any YNN fusion thunks.
   bool has_ynn_fusions_ = false;
 
   TargetMachineOptions target_machine_options_;
   std::string data_layout_;
-
-  // Entry function name for the computation.
-  std::string entry_function_name_;
 
   CpuExecutable(std::unique_ptr<HloModule> hlo_module,
                 std::unique_ptr<BufferAssignment> assignment,

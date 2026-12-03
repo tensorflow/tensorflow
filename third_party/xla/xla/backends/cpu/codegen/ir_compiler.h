@@ -39,14 +39,10 @@ limitations under the License.
 #include "llvm/Target/TargetOptions.h"
 #include "llvm/TargetParser/Triple.h"
 #include "xla/backends/cpu/target_machine_options.h"
-#include "xla/service/cpu/backend_config.pb.h"
 #include "xla/service/cpu/executable.pb.h"
 #include "xla/service/hlo_module_config.h"
 
 namespace xla::cpu {
-
-void SetXlaCpuBackendOptions(llvm::Module& llvm_module,
-                             const LlvmKernelOptions& options);
 
 // IrCompiler compiles LLVM modules to object files using LLVM compilation
 // pipeline customized for XLA:CPU. Default LLVM compilation pipeline is
@@ -72,7 +68,6 @@ class IrCompiler : public llvm::orc::IRCompileLayer::IRCompiler {
 
     llvm::FastMathFlags fast_math_flags;
 
-    bool disable_expensive_passes = false;
     bool disable_slp_vectorizer = false;
 
     bool disable_loop_unrolling = false;
@@ -150,10 +145,6 @@ class IrCompiler : public llvm::orc::IRCompileLayer::IRCompiler {
   llvm::Error RunIrPasses(llvm::Module& module,
                           llvm::TargetMachine* target_machine) const;
 
-  // Emits machine code for the given module.
-  std::unique_ptr<llvm::MemoryBuffer> EmitMachineCode(
-      llvm::Module& module, llvm::TargetMachine* target_machine) const;
-
   static llvm::CodeGenOptLevel GetCodeGenOptLevel(
       const HloModuleConfig& module_config);
 
@@ -167,6 +158,10 @@ class IrCompiler : public llvm::orc::IRCompileLayer::IRCompiler {
   }
 
  private:
+  // Emits machine code for the given module.
+  std::unique_ptr<llvm::MemoryBuffer> EmitMachineCode(
+      llvm::Module& module, llvm::TargetMachine* target_machine) const;
+
   TargetMachineBuilder target_machine_builder_;
   Options options_;
 

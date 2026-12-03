@@ -48,15 +48,6 @@ package_group(
     ],
 )
 
-# Filegroup used to collect source files for dependency checking.
-filegroup(
-    name = "c_srcs",
-    data = glob([
-        "**/*.cc",
-        "**/*.h",
-    ]),
-)
-
 cc_library(
     name = "test_header_helper",
     testonly = True,
@@ -182,7 +173,6 @@ cc_library(
         "//xla/backends/cpu/codegen:jit_compiler",
         "//xla/backends/cpu/codegen:kernel_api_ir_builder",
         "//xla/backends/cpu/codegen:target_machine_features",
-        "//xla/backends/cpu/codegen/emitters:cpu_fusion_emitter_config",
         "//xla/backends/cpu/runtime:function_library",
         "//xla/backends/cpu/runtime:thunk",
         "//xla/backends/cpu/runtime:thunk_proto_cc",  # buildcleaner: keep (registers thunk serializers used by Export)
@@ -277,8 +267,6 @@ cc_library(
         "//xla/hlo/transforms/simplifiers:while_loop_constant_sinking",
         "//xla/hlo/transforms/simplifiers:while_loop_simplifier",
         "//xla/hlo/transforms/simplifiers:zero_sized_hlo_elimination",
-        "//xla/mlir_hlo:all_passes",
-        "//xla/mlir_hlo:transforms_passes",
         "//xla/service:buffer_assignment",
         "//xla/service:call_graph",
         "//xla/service:compiled_module",
@@ -289,9 +277,7 @@ cc_library(
         "//xla/service:executable",
         "//xla/service:float_support",
         "//xla/service:hlo_cost_analysis",
-        "//xla/service:hlo_execution_profile",
         "//xla/service:hlo_module_config",
-        "//xla/service:hlo_profile_printer_data_cc",
         "//xla/service:hlo_proto_cc",
         "//xla/service:hlo_verifier",
         "//xla/service:llvm_compiler",
@@ -405,7 +391,6 @@ cc_library(
         "cpu_compiler_pure",
         ":cpu_aot_compilation_result",
         ":executable_proto_cc",
-        ":thunk_emitter",
         "//xla:util",
         "//xla/backends/cpu/codegen:ir_compiler",
         "//xla/backends/cpu/codegen:target_machine_features",
@@ -415,7 +400,6 @@ cc_library(
         "//xla/service:compiler",
         "//xla/service:executable",
         "//xla/service:hlo_cost_analysis",
-        "//xla/service:hlo_profile_printer_data_cc",
         "//xla/service:hlo_proto_cc",
         "//xla/service:llvm_compiler",
         "//xla/stream_executor:platform",
@@ -1328,7 +1312,6 @@ cc_library(
     deps = [
         "//xla/tsl/lib/monitoring:counter",
         "@com_google_absl//absl/strings",
-        "@com_google_absl//absl/strings:string_view",
         "@tsl//tsl/platform",
         "@tsl//tsl/platform:stacktrace",
         "@tsl//tsl/profiler/lib:traceme",
@@ -1522,7 +1505,6 @@ xla_cc_test(
         ":cpu_options",
         ":thunk_emitter",
         "//xla:comparison_util",
-        "//xla/backends/cpu/codegen/emitters:cpu_fusion_emitter_config",
         "//xla/backends/cpu/runtime:collective_thunk",
         "//xla/backends/cpu/runtime:kernel_thunk",
         "//xla/backends/cpu/runtime:thunk",

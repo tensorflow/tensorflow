@@ -45,12 +45,6 @@ bool IsMsanEnabled(const HloModuleConfig& config) {
 #endif
 }
 
-bool VectorizedReduceDisabled(const HloModuleConfig& config) {
-  const auto& extra_options_map =
-      config.debug_options().xla_backend_extra_options();
-  return extra_options_map.contains(kXlaOptimizeForSizeCpuOption);
-}
-
 bool SlpVectorizerDisabled(const HloModuleConfig& config) {
   const auto& extra_options_map =
       config.debug_options().xla_backend_extra_options();
@@ -131,11 +125,6 @@ bool EnableTiledEmitter(const HloModuleConfig& config) {
   const auto& extra_options_map =
       config.debug_options().xla_backend_extra_options();
   return !extra_options_map.contains(kDisableTiledEmitter);
-}
-
-bool EnableExperimentalTiling(const HloModuleConfig& config) {
-  return config.debug_options()
-      .xla_cpu_experimental_enable_tiling_propagation();
 }
 
 }  // namespace xla::cpu::options

@@ -21,7 +21,6 @@ limitations under the License.
 #include <variant>
 #include <vector>
 
-#include "absl/base/macros.h"
 #include "absl/status/statusor.h"
 #include "absl/types/span.h"
 #include "xla/literal.h"
@@ -33,9 +32,6 @@ namespace xla::cpu {
 // A storage (or an alias) for constant allocations data.
 struct ConstantAllocation {
   se::DeviceAddressBase AsDeviceAddress() const;
-
-  ABSL_DEPRECATE_AND_INLINE()
-  se::DeviceAddressBase AsDeviceMemoryBase() const { return AsDeviceAddress(); }
 
   BufferAllocation::Index index = -1;
   std::variant<std::monostate, std::unique_ptr<Literal>,
