@@ -515,6 +515,93 @@ TEST_F(FusionWrapperTest, MatrixMatrixDotNotWrapped) {
   }
 }
 
+struct VerySmallGemmWrapTestCase {
+  absl::string_view name;
+  absl::string_view hlo;
+};
+
+class VerySmallGemmFusionWrapperTest
+    : public FusionWrapperTest,
+      public ::testing::WithParamInterface<VerySmallGemmWrapTestCase> {};
+
+TEST_P(VerySmallGemmFusionWrapperTest, WrappedWithMultiThreadedEigen) {
+  // Canonical GEMMs with max(m, k, n) < 8 are wrapped into fusions for the
+  // tiled emitter even with multi-threaded Eigen enabled by default.
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> m,
+                       ParseAndReturnVerifiedModule(GetParam().hlo));
+  FusionWrapper wrapper(&target_machine_features_);
+  EXPECT_TRUE(
+      wrapper.MustWrapInstruction(*m->entry_computation()->root_instruction()));
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    VerySmallGemmDot, VerySmallGemmFusionWrapperTest,
+    ::testing::Values(
+        VerySmallGemmWrapTestCase{
+            "F32_4x4x4",
+            R"hlo(
+            HloModule m
+              ENTRY e {
+                p0 = f32[4,4] parameter(0)
+                p1 = f32[4,4] parameter(1)
+                ROOT dot = f32[4,4] dot(p0, p1),
+                  lhs_contracting_dims={1}, rhs_contracting_dims={0}
+              }
+            )hlo",
+        },
+        VerySmallGemmWrapTestCase{
+            "F32_5x6x7",
+            R"hlo(
+            HloModule m
+              ENTRY e {
+                p0 = f32[5,6] parameter(0)
+                p1 = f32[6,7] parameter(1)
+                ROOT dot = f32[5,7] dot(p0, p1),
+                  lhs_contracting_dims={1}, rhs_contracting_dims={0}
+              }
+            )hlo",
+        },
+        VerySmallGemmWrapTestCase{
+            "F32_2x7x7",
+            R"hlo(
+            HloModule m
+              ENTRY e {
+                p0 = f32[2,7] parameter(0)
+                p1 = f32[7,7] parameter(1)
+                ROOT dot = f32[2,7] dot(p0, p1),
+                  lhs_contracting_dims={1}, rhs_contracting_dims={0}
+              }
+            )hlo",
+        },
+        VerySmallGemmWrapTestCase{
+            "BF16_6x6x6",
+            R"hlo(
+            HloModule m
+              ENTRY e {
+                p0 = bf16[6,6] parameter(0)
+                p1 = bf16[6,6] parameter(1)
+                ROOT dot = bf16[6,6] dot(p0, p1),
+                  lhs_contracting_dims={1}, rhs_contracting_dims={0}
+              }
+            )hlo",
+        },
+        VerySmallGemmWrapTestCase{
+            "BatchedF32_8x4x4x4",
+            R"hlo(
+            HloModule m
+              ENTRY e {
+                p0 = f32[8,4,4] parameter(0)
+                p1 = f32[8,4,4] parameter(1)
+                ROOT dot = f32[8,4,4] dot(p0, p1),
+                  lhs_batch_dims={0}, rhs_batch_dims={0},
+                  lhs_contracting_dims={2}, rhs_contracting_dims={1}
+              }
+            )hlo",
+        }),
+    [](const ::testing::TestParamInfo<VerySmallGemmWrapTestCase>& info) {
+      return std::string(info.param.name);
+    });
+
 TEST_F(FusionWrapperTest, TiledGemmDotWrapped) {
   static constexpr absl::string_view kGemmCases[] = {
       R"hlo(

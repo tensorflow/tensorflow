@@ -373,6 +373,31 @@ TEST_F(CpuCompilerTest, CompilesSmallDotsWithCpuSupportedAlgorithms) {
   }
 }
 
+TEST_F(CpuCompilerTest, VerySmallGemmCompiledAsLoopFusion) {
+  constexpr absl::string_view kHlo = R"hlo(
+    HloModule test
+    ENTRY main {
+      p0 = f32[5,6]{1,0} parameter(0)
+      p1 = f32[6,7]{1,0} parameter(1)
+      ROOT dot = f32[5,7]{1,0} dot(p0, p1),
+        lhs_contracting_dims={1}, rhs_contracting_dims={0}
+    }
+  )hlo";
+  HloModuleConfig config;
+  DebugOptions debug_options = GetDebugOptionsForTest();
+  debug_options.set_xla_cpu_multi_thread_eigen(true);
+  config.set_debug_options(debug_options);
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> optimized_module,
+                       GetOptimizedModule(kHlo, config));
+  const HloInstruction* root =
+      optimized_module->entry_computation()->root_instruction();
+  ASSERT_EQ(root->opcode(), HloOpcode::kFusion);
+  EXPECT_EQ(root->fusion_kind(), HloInstruction::FusionKind::kLoop);
+
+  EXPECT_TRUE(Run(kHlo, /*run_hlo_passes=*/true));
+}
+
 }  // namespace
 }  // namespace cpu
 }  // namespace xla
