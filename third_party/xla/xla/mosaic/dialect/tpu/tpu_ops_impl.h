@@ -2692,8 +2692,8 @@ struct OpVerifiers : private DialectBindings {
 
     auto pattern = op.getPattern();
     auto shape = result_ty.getShape();
-    if (shape.size() < 2 || shape.size() > 3) {
-      return op.emitOpError("Vreg rank should be 2 or 3");
+    if (shape.empty()) {
+      return op.emitOpError("Expected non-empty vreg shape");
     }
     auto sublane_count = shape[0];
 
