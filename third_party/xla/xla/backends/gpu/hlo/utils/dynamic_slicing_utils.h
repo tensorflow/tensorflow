@@ -13,8 +13,8 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#ifndef XLA_SERVICE_GPU_DYNAMIC_SLICING_UTILS_H_
-#define XLA_SERVICE_GPU_DYNAMIC_SLICING_UTILS_H_
+#ifndef XLA_BACKENDS_GPU_HLO_UTILS_DYNAMIC_SLICING_UTILS_H_
+#define XLA_BACKENDS_GPU_HLO_UTILS_DYNAMIC_SLICING_UTILS_H_
 
 #include "absl/container/inlined_vector.h"
 #include "xla/hlo/ir/hlo_instruction.h"
@@ -44,4 +44,4 @@ absl::InlinedVector<HloInstruction*, 8> GetSlicedOperandPaths(
 
 }  // namespace xla::gpu
 
-#endif  // XLA_SERVICE_GPU_DYNAMIC_SLICING_UTILS_H_
+#endif  // XLA_BACKENDS_GPU_HLO_UTILS_DYNAMIC_SLICING_UTILS_H_

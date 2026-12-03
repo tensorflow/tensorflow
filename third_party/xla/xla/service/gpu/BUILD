@@ -458,32 +458,6 @@ cc_library(
 )
 
 cc_library(
-    name = "dynamic_slicing_utils",
-    srcs = ["dynamic_slicing_utils.cc"],
-    hdrs = ["dynamic_slicing_utils.h"],
-    # copybara:uncomment compatible_with = ["//buildenv/target:non_prod"],
-    deps = [
-        ":ir_emission_utils",
-        "//xla:shape_util",
-        "//xla:util",
-        "//xla:xla_data_proto_cc",
-        "//xla/backends/gpu/runtime:gpu_constants",
-        "//xla/hlo/analysis:while_loop_analysis",
-        "//xla/hlo/ir:hlo",
-        "//xla/hlo/utils:hlo_query",
-        "//xla/hlo/utils:hlo_traversal",
-        "//xla/service:call_graph",
-        "@com_google_absl//absl/algorithm:container",
-        "@com_google_absl//absl/container:flat_hash_set",
-        "@com_google_absl//absl/container:inlined_vector",
-        "@com_google_absl//absl/log",
-        "@com_google_absl//absl/log:check",
-        "@com_google_absl//absl/strings",
-        "@com_google_absl//absl/types:span",
-    ],
-)
-
-cc_library(
     name = "matmul_utils",
     srcs = ["matmul_utils.cc"],
     hdrs = ["matmul_utils.h"],
@@ -956,43 +930,6 @@ cc_library(
         "//xla/tsl/lib/monitoring:counter",
         "//xla/tsl/lib/monitoring:gauge",
         "//xla/tsl/lib/monitoring:sampler",
-    ],
-)
-
-cc_library(
-    name = "conv_utils",
-    srcs = ["conv_utils.cc"],
-    hdrs = ["conv_utils.h"],
-    deps = [
-        ":backend_configs_cc",
-        "//xla:permutation_util",
-        "//xla:shape_util",
-        "//xla:util",
-        "//xla:window_util",
-        "//xla:xla_data_proto_cc",
-        "//xla/hlo/ir:hlo",
-        "//xla/service:hlo_proto_cc",
-        "//xla/stream_executor:device_description",
-        "@com_google_absl//absl/algorithm:container",
-        "@com_google_absl//absl/log",
-        "@com_google_absl//absl/log:check",
-    ],
-)
-
-xla_cc_test(
-    name = "conv_utils_test",
-    srcs = ["conv_utils_test.cc"],
-    deps = [
-        ":conv_utils",
-        "//xla:shape_util",
-        "//xla:xla_data_proto_cc",
-        "//xla/hlo/ir:hlo",
-        "//xla/hlo/testlib:hlo_hardware_independent_test_base",
-        "//xla/service:hlo_proto_cc",
-        "//xla/service:shape_inference",
-        "//xla/tests:xla_internal_test_main",
-        "@com_google_absl//absl/log:check",
-        "@com_google_googletest//:gtest",
     ],
 )
 

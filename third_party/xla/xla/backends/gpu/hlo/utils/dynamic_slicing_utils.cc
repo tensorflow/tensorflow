@@ -13,7 +13,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "xla/service/gpu/dynamic_slicing_utils.h"
+#include "xla/backends/gpu/hlo/utils/dynamic_slicing_utils.h"
 
 #include <cstdint>
 #include <optional>

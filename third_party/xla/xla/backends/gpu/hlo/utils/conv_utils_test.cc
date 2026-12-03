@@ -13,7 +13,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "xla/service/gpu/conv_utils.h"
+#include "xla/backends/gpu/hlo/utils/conv_utils.h"
 
 #include <optional>
 

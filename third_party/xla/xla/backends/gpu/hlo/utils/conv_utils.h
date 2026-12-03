@@ -13,14 +13,13 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#ifndef XLA_SERVICE_GPU_CONV_UTILS_H_
-#define XLA_SERVICE_GPU_CONV_UTILS_H_
+#ifndef XLA_BACKENDS_GPU_HLO_UTILS_CONV_UTILS_H_
+#define XLA_BACKENDS_GPU_HLO_UTILS_CONV_UTILS_H_
 
 #include <optional>
 
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
-#include "xla/service/gpu/backend_configs.pb.h"
 #include "xla/stream_executor/device_description.h"
 #include "xla/xla_data.pb.h"
 
@@ -56,4 +55,4 @@ ConvolutionDimensionNumbers RestoreDimNumber(
 }  // end namespace gpu
 }  // end namespace xla
 
-#endif  // XLA_SERVICE_GPU_CONV_UTILS_H_
+#endif  // XLA_BACKENDS_GPU_HLO_UTILS_CONV_UTILS_H_
