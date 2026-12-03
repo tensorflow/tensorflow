@@ -146,14 +146,6 @@ class TilingSpace {
     const HloInstruction* hlo;
   };
 
-  // Special constraint requiring that `expr` evaluated at concrete tile sizes
-  // is a multiple of `tile_size`.
-  // This allows verification using IsMultipleOf without heuristics for tid.
-  struct DivisibilityConstraint {
-    SymbolicExpr expr;
-    SymbolicExpr tile_size;
-  };
-
   static absl::StatusOr<std::unique_ptr<TilingSpace>> Create(
       const HloFusionAdaptor& fusion, mlir::MLIRContext* ctx);
 
@@ -213,13 +205,6 @@ class TilingSpace {
   // they were appended - in increasing order of runtime variable IDs.
   llvm::SmallVector<RTVarInfo, 4> rt_vars() const {
     return llvm::to_vector(rt_vars_);
-  }
-
-  void AddDivisibilityConstraint(SymbolicExpr expr, SymbolicExpr tile_size) {
-    divisibility_constraints_.push_back({expr, tile_size});
-  }
-  llvm::ArrayRef<DivisibilityConstraint> divisibility_constraints() const {
-    return divisibility_constraints_;
   }
 
   mlir::MLIRContext* mlir_context() const { return mlir_context_; }
@@ -341,9 +326,6 @@ class TilingSpace {
 
   // Constraint for tile sizes.
   ConstraintExpression constraint_;
-
-  // Special divisibility constraints.
-  llvm::SmallVector<DivisibilityConstraint, 2> divisibility_constraints_;
 
   mlir::MLIRContext* mlir_context_;
 

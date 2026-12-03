@@ -13,8 +13,8 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#ifndef XLA_SERVICE_GPU_GPU_PIPELINE_H_
-#define XLA_SERVICE_GPU_GPU_PIPELINE_H_
+#ifndef XLA_BACKENDS_GPU_HLO_GPU_PIPELINE_H_
+#define XLA_BACKENDS_GPU_HLO_GPU_PIPELINE_H_
 
 #include "absl/status/statusor.h"
 #include "xla/hlo/pass/hlo_pass_context.h"
@@ -47,4 +47,4 @@ absl::StatusOr<HloPipelineProto> GetDefaultCompilationPipeline(
 
 }  // namespace xla::gpu
 
-#endif  // XLA_SERVICE_GPU_GPU_PIPELINE_H_
+#endif  // XLA_BACKENDS_GPU_HLO_GPU_PIPELINE_H_
