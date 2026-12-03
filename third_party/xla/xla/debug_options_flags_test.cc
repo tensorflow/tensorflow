@@ -129,6 +129,57 @@ TEST(DebugOptions, CommandBufferUpdateModesParseFromFlags) {
   }
 }
 
+TEST(DebugOptions, TempBufferLiveOutModeDefaultsToTempCanLiveOut) {
+  EXPECT_EQ(DefaultDebugOptionsIgnoringFlags()
+                .xla_gpu_experimental_temp_buffer_mode(),
+            DebugOptions::TEMP_CAN_LIVE_OUT);
+}
+
+struct TempBufferLiveOutModeFlagTestParam {
+  std::string name;
+  std::string flag_value;
+  DebugOptions::TempBufferLiveOutMode expected;
+};
+
+class TempBufferLiveOutModeFlagTest
+    : public ::testing::TestWithParam<TempBufferLiveOutModeFlagTestParam> {};
+
+TEST_P(TempBufferLiveOutModeFlagTest, ParsesFromFlags) {
+  int* pargc;
+  std::vector<char*>* pargv;
+  ResetFlagsFromEnvForTesting("XLA_FLAGS", &pargc, &pargv);
+  std::string flag =
+      "--xla_gpu_experimental_temp_buffer_mode=" + GetParam().flag_value;
+  tsl::setenv("XLA_FLAGS", flag.c_str(), 1);
+
+  DebugOptions proto_options;
+  DebugOptions options = GetDebugOptionsFromProtoAndFlags(&proto_options);
+
+  EXPECT_EQ(options.xla_gpu_experimental_temp_buffer_mode(),
+            GetParam().expected);
+  tsl::unsetenv("XLA_FLAGS");
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    DebugOptions, TempBufferLiveOutModeFlagTest,
+    ::testing::Values(
+        TempBufferLiveOutModeFlagTestParam{"TempCanLiveOut",
+                                           "TEMP_CAN_LIVE_OUT",
+                                           DebugOptions::TEMP_CAN_LIVE_OUT},
+        TempBufferLiveOutModeFlagTestParam{
+            "AllTempsMustNotLiveOut", "ALL_TEMPS_MUST_NOT_LIVE_OUT",
+            DebugOptions::ALL_TEMPS_MUST_NOT_LIVE_OUT},
+        TempBufferLiveOutModeFlagTestParam{
+            "NonAliasedTempsMustNotLiveOut",
+            "NON_ALIASED_TEMPS_MUST_NOT_LIVE_OUT",
+            DebugOptions::NON_ALIASED_TEMPS_MUST_NOT_LIVE_OUT},
+        TempBufferLiveOutModeFlagTestParam{
+            "NonAliasedTempsMustNotLiveOutLowercase",
+            "non_aliased_temps_must_not_live_out",
+            DebugOptions::NON_ALIASED_TEMPS_MUST_NOT_LIVE_OUT}),
+    [](const ::testing::TestParamInfo<TempBufferLiveOutModeFlagTestParam>&
+           info) { return info.param.name; });
+
 TEST(DebugOptions, RemovedCommandBufferUpdateModesRejectedByTextProto) {
   for (const char* name : {"DYNAMIC_ALLOCATE", "VMM_PERSISTENT_TEMP",
                            "NEVER_UPDATE", "CAPTURE_CMD_NEVER_UPDATE"}) {

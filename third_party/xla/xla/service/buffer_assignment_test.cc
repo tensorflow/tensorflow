@@ -5511,6 +5511,87 @@ ENTRY Main {
             GetAllocation(*buffers, param0, {1, 1}));
 }
 
+TEST_F(BufferAssignmentTest, NonAliasedTempMustNotLiveOutPreventsTempSharing) {
+  constexpr absl::string_view kHlo = R"(
+HloModule NonAliasedTempMustNotLiveOut, is_scheduled=true
+
+ENTRY main {
+  p0 = f32[16] parameter(0)
+  temp = f32[16] negate(p0)
+  ROOT out = f32[16] exponential(temp)
+}
+)";
+  ASSERT_OK_AND_ASSIGN(auto m, ParseAndReturnVerifiedModule(kHlo));
+  const HloInstruction* temp = FindInstruction(m.get(), "temp");
+  const HloInstruction* out = FindInstruction(m.get(), "out");
+
+  auto assign = [&](bool non_aliased_temp_must_not_live_out, bool temp_first) {
+    BufferAssigner::Options opts;
+    opts.non_aliased_temp_must_not_live_out =
+        non_aliased_temp_must_not_live_out;
+    opts.buffer_order = temp_first ? BufferAssigner::BufferOrder::kTopological
+                                   : BufferAssigner::BufferOrder::kBiggestFirst;
+    std::unique_ptr<HloOrdering> ordering =
+        temp_first
+            ? std::unique_ptr<HloOrdering>(
+                  std::make_unique<DependencyHloOrdering>(m.get()))
+            : std::unique_ptr<HloOrdering>(
+                  std::make_unique<SequentialHloOrdering>(m->schedule()));
+    return BufferAssigner::Run(
+        m.get(), std::move(ordering), &BufferSizeBytes, &alias_info_,
+        [](LogicalBuffer::Color) { return 1; }, std::move(opts));
+  };
+
+  for (bool temp_first : {false, true}) {
+    SCOPED_TRACE(temp_first ? "temp_first" : "live_out_first");
+    ASSERT_OK_AND_ASSIGN(
+        auto shared,
+        assign(/*non_aliased_temp_must_not_live_out=*/false, temp_first));
+    EXPECT_EQ(GetAllocation(*shared, temp, {}),
+              GetAllocation(*shared, out, {}));
+
+    ASSERT_OK_AND_ASSIGN(
+        auto isolated,
+        assign(/*non_aliased_temp_must_not_live_out=*/true, temp_first));
+    const BufferAllocation& temp_alloc = GetAllocation(*isolated, temp, {});
+    const BufferAllocation& out_alloc = GetAllocation(*isolated, out, {});
+    EXPECT_FALSE(temp_alloc.maybe_live_out());
+    EXPECT_TRUE(out_alloc.maybe_live_out());
+    EXPECT_NE(temp_alloc, out_alloc);
+  }
+}
+
+TEST_F(BufferAssignmentTest,
+       NonAliasedTempMustNotLiveOutPreservesParameterOutputAlias) {
+  constexpr absl::string_view kAliasedHlo = R"(
+HloModule AliasedLiveOut, is_scheduled=true,
+  input_output_alias={ {}: (0, {}) }
+
+ENTRY main {
+  p0 = f32[16] parameter(0)
+  temp = f32[16] negate(p0)
+  ROOT out = f32[16] exponential(temp)
+}
+)";
+  ASSERT_OK_AND_ASSIGN(auto m, ParseAndReturnVerifiedModule(kAliasedHlo));
+  BufferAssigner::Options opts;
+  opts.non_aliased_temp_must_not_live_out = true;
+  ASSERT_OK_AND_ASSIGN(
+      auto buffers,
+      BufferAssigner::Run(
+          m.get(), std::make_unique<SequentialHloOrdering>(m->schedule()),
+          &BufferSizeBytes, &alias_info_,
+          [](LogicalBuffer::Color) { return 1; }, std::move(opts)));
+
+  const BufferAllocation& out_alloc =
+      GetAllocation(*buffers, FindInstruction(m.get(), "out"), {});
+  EXPECT_TRUE(out_alloc.is_parameter_aliased_with_output());
+  EXPECT_EQ(GetAllocation(*buffers, FindInstruction(m.get(), "p0"), {}),
+            out_alloc);
+  EXPECT_EQ(GetAllocation(*buffers, FindInstruction(m.get(), "temp"), {}),
+            out_alloc);
+}
+
 TEST_F(BufferAssignmentTest, AsyncCall) {
   const char* hlo_text = R"(
 HloModule AsyncCall, is_scheduled=true

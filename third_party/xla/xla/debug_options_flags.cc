@@ -366,6 +366,8 @@ DebugOptions DefaultDebugOptionsIgnoringFlags() {
 
   opts.set_xla_gpu_temp_buffer_use_separate_color(false);
   opts.set_xla_gpu_temp_buffer_use_collective_color(true);
+  opts.set_xla_gpu_experimental_temp_buffer_mode(
+      DebugOptions::TEMP_CAN_LIVE_OUT);
   opts.set_xla_gpu_require_exclusive_lock(false);
 
   opts.set_xla_gpu_redzone_padding_bytes(8 * 1024 * 1024);
@@ -1011,6 +1013,19 @@ void MakeDebugOptionsFlags(std::vector<tsl::Flag>* flag_list,
           return false;
         }
         debug_options->set_xla_gpu_command_buffer_update_mode(mode);
+        return true;
+      };
+
+  // Custom "sub-parser" lambda for `xla_gpu_experimental_temp_buffer_mode`.
+  auto setter_for_xla_gpu_experimental_temp_buffer_mode =
+      [debug_options](const std::string& value) {
+        DebugOptions::TempBufferLiveOutMode mode;
+        if (!DebugOptions::TempBufferLiveOutMode_Parse(
+                absl::AsciiStrToUpper(value), &mode) ||
+            mode == DebugOptions::TEMP_BUFFER_LIVE_OUT_MODE_UNSPECIFIED) {
+          return false;
+        }
+        debug_options->set_xla_gpu_experimental_temp_buffer_mode(mode);
         return true;
       };
 
@@ -3007,6 +3022,17 @@ void MakeDebugOptionsFlags(std::vector<tsl::Flag>* flag_list,
         "xla_gpu_enable_command_buffer and the update mode is SKIP_TEMP or "
         "SKIP_PROFILED, and disabled otherwise. An explicit value always "
         "takes priority in every configuration."));
+    flag_list->push_back(tsl::Flag(
+        "xla_gpu_experimental_temp_buffer_mode",
+        setter_for_xla_gpu_experimental_temp_buffer_mode,
+        DebugOptions::TempBufferLiveOutMode_Name(
+            debug_options->xla_gpu_experimental_temp_buffer_mode()),
+        "Controls whether temporary buffers may share maybe_live_out output "
+        "allocations: TEMP_CAN_LIVE_OUT, ALL_TEMPS_MUST_NOT_LIVE_OUT, or "
+        "NON_ALIASED_TEMPS_MUST_NOT_LIVE_OUT. Output buffers change addresses "
+        "across executions, so keeping temporaries in the temp heap avoids "
+        "unnecessary command buffer (CUDA graph) updates and child-graph "
+        "re-captures. May slightly increase peak device memory consumption."));
     flag_list->push_back(tsl::Flag("xla_gpu_copy_insertion_use_region_analysis",
                                    noop_flag_setter<bool>, false,
                                    "[Deprecated, do not use]."));

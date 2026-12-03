@@ -486,7 +486,16 @@ BufferAssigner::Options CreateBufferAssignerOptions(
     const DebugOptions& option) {
   BufferAssigner::Options opts;
   opts.colorer = CreateColorer(option);
-  opts.must_not_live_out = CreateMustNotLiveOut(option);
+  const DebugOptions::TempBufferLiveOutMode temp_mode =
+      option.xla_gpu_experimental_temp_buffer_mode();
+  if (temp_mode == DebugOptions::ALL_TEMPS_MUST_NOT_LIVE_OUT) {
+    opts.non_aliased_temp_must_not_live_out = true;
+    opts.allow_reusing_aliased_entry_params_for_temp = false;
+  } else {
+    opts.must_not_live_out = CreateMustNotLiveOut(option);
+    opts.non_aliased_temp_must_not_live_out =
+        temp_mode == DebugOptions::NON_ALIASED_TEMPS_MUST_NOT_LIVE_OUT;
+  }
 
   // Allow S(0) buffers to reuse S(1) temp allocations. S(1) allocations
   // satisfy stricter alignment and symmetric-offset requirements, so they are

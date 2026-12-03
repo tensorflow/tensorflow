@@ -2499,6 +2499,20 @@ absl::StatusOr<bool> BufferAssigner::MaybeAssignBuffer(
     return false;
   }
 
+  // Keep non-live-out buffers separate from non-parameter-aliased live-out
+  // allocations. Because every non-parameter-aliased allocation is then purely
+  // live-out or purely non-live-out, checking both flags covers both
+  // directions.
+  if (opts_.non_aliased_temp_must_not_live_out &&
+      !allocation->is_parameter_aliased_with_output() &&
+      buffer_lives_out != allocation->maybe_live_out()) {
+    VLOG(4) << "Can't assign: buffer " << hlo_buffer
+            << " (live_out=" << buffer_lives_out << ") into allocation #"
+            << allocation->index()
+            << " (maybe_live_out=" << allocation->maybe_live_out() << ")";
+    return false;
+  }
+
   if (opts_.must_not_live_out.has_value()) {
     if (allocation->maybe_live_out()) {
       // If a buffer maybe live out, the allocation cannot contain any node

@@ -1448,5 +1448,66 @@ TEST_F(GpuMemorySpaceAssignmentTest,
             alias_analysis->GetUniqueBufferAt(ag_fusion));
 }
 
+TEST_F(GpuMemorySpaceAssignmentTest, TempBufferLiveOutModes) {
+  constexpr absl::string_view kFreshHlo = R"(
+    HloModule fresh, is_scheduled=true
+
+    ENTRY main {
+      p0 = f32[1024] parameter(0)
+      temp = f32[1024] negate(p0)
+      ROOT out = f32[1024] exponential(temp)
+    }
+  )";
+  constexpr absl::string_view kAliasedHlo = R"(
+    HloModule aliased, is_scheduled=true,
+      input_output_alias={ {}: (0, {}) }
+
+    ENTRY main {
+      p0 = f32[1024] parameter(0)
+      temp = f32[1024] negate(p0)
+      ROOT out = f32[1024] exponential(temp)
+    }
+  )";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> fresh_module,
+                       ParseAndReturnVerifiedModule(kFreshHlo));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> aliased_module,
+                       ParseAndReturnVerifiedModule(kAliasedHlo));
+  DebugOptions options = fresh_module->config().debug_options();
+  EXPECT_EQ(options.xla_gpu_experimental_temp_buffer_mode(),
+            DebugOptions::TEMP_CAN_LIVE_OUT);
+
+  struct Case {
+    DebugOptions::TempBufferLiveOutMode mode;
+    bool fresh_temp_lives_out;
+    bool aliased_temp_lives_out;
+  };
+  for (const Case& c : {
+           Case{DebugOptions::TEMP_CAN_LIVE_OUT, true, true},
+           Case{DebugOptions::NON_ALIASED_TEMPS_MUST_NOT_LIVE_OUT, false, true},
+           Case{DebugOptions::ALL_TEMPS_MUST_NOT_LIVE_OUT, false, false},
+       }) {
+    SCOPED_TRACE(DebugOptions::TempBufferLiveOutMode_Name(c.mode));
+    options.set_xla_gpu_experimental_temp_buffer_mode(c.mode);
+
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<BufferAssignment> fresh,
+                         RunGpuBufferAssignment(fresh_module.get(), options));
+    EXPECT_THAT(IsInMaybeLiveOutAllocation(
+                    *fresh, FindInstruction(fresh_module.get(), "temp")),
+                IsOkAndHolds(c.fresh_temp_lives_out));
+    EXPECT_THAT(IsInMaybeLiveOutAllocation(
+                    *fresh, FindInstruction(fresh_module.get(), "out")),
+                IsOkAndHolds(true));
+
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<BufferAssignment> aliased,
+                         RunGpuBufferAssignment(aliased_module.get(), options));
+    EXPECT_THAT(IsInMaybeLiveOutAllocation(
+                    *aliased, FindInstruction(aliased_module.get(), "temp")),
+                IsOkAndHolds(c.aliased_temp_lives_out));
+    EXPECT_THAT(IsInMaybeLiveOutAllocation(
+                    *aliased, FindInstruction(aliased_module.get(), "out")),
+                IsOkAndHolds(true));
+  }
+}
+
 }  // namespace
 }  // namespace xla::gpu

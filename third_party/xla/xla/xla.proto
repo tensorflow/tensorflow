@@ -2124,7 +2124,27 @@ message DebugOptions {
   // (MI350). Default false.
   optional bool xla_gpu_enable_nontemporal_hints = 591;
 
-  // Next id: 593
+  // Controls whether temporary buffers may share `maybe_live_out` output
+  // allocations during GPU buffer assignment. Output buffers get new addresses
+  // across executions, so sharing them with temporaries forces command buffers
+  // (CUDA graphs) to update and re-capture unrelated ops on every step. Keeping
+  // temporaries in the temp heap avoids these updates at the cost of slightly
+  // higher peak device memory.
+  enum TempBufferLiveOutMode {
+    TEMP_BUFFER_LIVE_OUT_MODE_UNSPECIFIED = 0;
+    // Allow temporary buffers to share output allocations.
+    TEMP_CAN_LIVE_OUT = 1;
+    // Keep all temporary buffers out of all `maybe_live_out` allocations,
+    // including parameter-aliased (`input_output_alias`) outputs.
+    ALL_TEMPS_MUST_NOT_LIVE_OUT = 2;
+    // Keep temporary buffers out of non-parameter-aliased `maybe_live_out`
+    // allocations while preserving temp reuse in donated `input_output_alias`
+    // allocations.
+    NON_ALIASED_TEMPS_MUST_NOT_LIVE_OUT = 3;
+  }
+  optional TempBufferLiveOutMode xla_gpu_experimental_temp_buffer_mode = 593;
+
+  // Next id: 594
 
   // Extra options to pass to the compilation backend (e.g. LLVM); specific
   // interpretation of these values is left to the backend.
