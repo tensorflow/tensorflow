@@ -133,24 +133,15 @@ tf_cc_test(
 )
 
 cc_library(
-    name = "gpu_passes",
-    srcs = [
-        "gpu_kernel_to_blob_pass.cc",
-        "tf_kernel_to_llvm_pass.cc",
-    ],
+    name = "tf_kernel_to_llvm_pass",
+    srcs = ["tf_kernel_to_llvm_pass.cc"],
     hdrs = ["passes.h"],
-    copts = if_cuda_is_configured(["-DGOOGLE_CUDA=1"]) + if_rocm_is_configured(["-DTENSORFLOW_USE_ROCM=1"]),
+    compatible_with = get_compatible_with_portable(),
     deps = [
-        ":embed_tf_framework",
-        ":gpu_asm_opts_util",
         ":kernel_gen_passes_inc_gen",
+        ":tf_framework_legalize_to_llvm",
         "//tensorflow/compiler/mlir/tools/kernel_gen/ir:tf_framework_ops",
-        "//tensorflow/core:lib",
-        "//tensorflow/core/platform:errors",
-        "@com_google_absl//absl/status:statusor",
         "@llvm-project//llvm:Support",
-        "@llvm-project//llvm:TargetParser",
-        "@llvm-project//llvm:TransformUtils",
         "@llvm-project//mlir:ArithDialect",
         "@llvm-project//mlir:ArithToLLVM",
         "@llvm-project//mlir:ArithTransforms",
@@ -169,13 +160,39 @@ cc_library(
         "@llvm-project//mlir:MathToLibm",
         "@llvm-project//mlir:MemRefToLLVM",
         "@llvm-project//mlir:MemRefTransforms",
+        "@llvm-project//mlir:Pass",
+        "@llvm-project//mlir:ReconcileUnrealizedCasts",
+        "@llvm-project//mlir:TransformUtils",
+        "@llvm-project//mlir:VectorToLLVM",
+    ],
+)
+
+cc_library(
+    name = "gpu_passes",
+    srcs = [
+        "gpu_kernel_to_blob_pass.cc",
+    ],
+    hdrs = ["passes.h"],
+    copts = if_cuda_is_configured(["-DGOOGLE_CUDA=1"]) + if_rocm_is_configured(["-DTENSORFLOW_USE_ROCM=1"]),
+    deps = [
+        ":gpu_asm_opts_util",
+        ":kernel_gen_passes_inc_gen",
+        ":tf_kernel_to_llvm_pass",  # buildcleaner: keep (link scope for existing gpu_passes users)
+        "//tensorflow/core:lib",
+        "//tensorflow/core/platform:errors",
+        "@com_google_absl//absl/status:statusor",
+        "@llvm-project//llvm:Support",
+        "@llvm-project//llvm:TargetParser",
+        "@llvm-project//llvm:TransformUtils",
+        "@llvm-project//mlir:FuncDialect",
+        "@llvm-project//mlir:GPUDialect",
+        "@llvm-project//mlir:IR",
+        "@llvm-project//mlir:LLVMDialect",
         "@llvm-project//mlir:NVVMToLLVMIRTranslation",  # buildcleaner: keep
         "@llvm-project//mlir:Pass",
         "@llvm-project//mlir:ROCDLToLLVMIRTranslation",  # buildcleaner: keep
-        "@llvm-project//mlir:ReconcileUnrealizedCasts",
         "@llvm-project//mlir:ToLLVMIRTranslation",
         "@llvm-project//mlir:TransformUtils",
-        "@llvm-project//mlir:VectorToLLVM",
         "@xla//xla:debug_options_flags",
         "@xla//xla:xla_proto_cc",
         "@xla//xla/mlir_hlo",
