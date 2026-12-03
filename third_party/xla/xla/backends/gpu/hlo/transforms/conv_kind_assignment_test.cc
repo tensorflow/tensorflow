@@ -965,6 +965,124 @@ TEST_F(ConvKindAssignmentTest, Int8ConvolutionPreAmpere) {
   }
 }
 
+TEST_F(ConvKindAssignmentTest, FoldsInt8ConvertsIntoInt32Convolution) {
+  ASSERT_OK_AND_ASSIGN(auto m, ParseAndReturnVerifiedModule(R"(
+    HloModule Test
+
+    ENTRY Test {
+      input = s8[1,9,9,16] parameter(0)
+      filter = s8[3,3,16,32] parameter(1)
+      input_s32 = s32[1,9,9,16] convert(input)
+      filter_s32 = s32[3,3,16,32] convert(filter)
+      ROOT conv = s32[1,9,9,32] convolution(input_s32, filter_s32), window={size=3x3 pad=1_1x1_1}, dim_labels=b01f_01io->b01f
+    })"));
+  ASSERT_OK_AND_ASSIGN(
+      bool changed,
+      ConvKindAssignment(se::CudaComputeCapability::Ampere()).Run(m.get()));
+  EXPECT_TRUE(changed);
+  const HloInstruction* conv;
+  ASSERT_THAT(m->entry_computation()->root_instruction(),
+              GmockMatch(m::Convolution(&conv, m::Parameter(0), m::Parameter(1))
+                             .WithShape(S32, {1, 9, 9, 32})));
+  EXPECT_EQ(DynCast<HloConvolutionInstruction>(conv)->convolution_kind(),
+            CONVOLUTION_KIND_FPROP);
+}
+
+TEST_F(ConvKindAssignmentTest, FoldsSharedInt8Converts) {
+  ASSERT_OK_AND_ASSIGN(auto m, ParseAndReturnVerifiedModule(R"(
+    HloModule Test
+
+    ENTRY Test {
+      input = s8[1,9,9,16] parameter(0)
+      filter0 = s8[3,3,16,32] parameter(1)
+      filter1 = s8[1,1,16,32] parameter(2)
+      input_s32 = s32[1,9,9,16] convert(input)
+      filter0_s32 = s32[3,3,16,32] convert(filter0)
+      filter1_s32 = s32[1,1,16,32] convert(filter1)
+      conv0 = s32[1,9,9,32] convolution(input_s32, filter0_s32), window={size=3x3 pad=1_1x1_1}, dim_labels=b01f_01io->b01f
+      conv1 = s32[1,9,9,32] convolution(input_s32, filter1_s32), window={size=1x1}, dim_labels=b01f_01io->b01f
+      ROOT tuple = (s32[1,9,9,32], s32[1,9,9,32]) tuple(conv0, conv1)
+    })"));
+  ASSERT_OK_AND_ASSIGN(
+      bool changed,
+      ConvKindAssignment(se::CudaComputeCapability::Ampere()).Run(m.get()));
+  EXPECT_TRUE(changed);
+  EXPECT_THAT(
+      m->entry_computation()->root_instruction(),
+      GmockMatch(m::Tuple(
+          m::Convolution(m::Parameter(0), m::Parameter(1)).WithElementType(S32),
+          m::Convolution(m::Parameter(0), m::Parameter(2))
+              .WithElementType(S32))));
+}
+
+TEST_F(ConvKindAssignmentTest,
+       DoesNotAssignKindToIntegerConvWithoutInt8Source) {
+  for (absl::string_view module_str : {
+           // The input is not an 8-bit integer.
+           R"(
+    HloModule Test
+
+    ENTRY Test {
+      input = s32[1,9,9,16] parameter(0)
+      filter = s8[3,3,16,32] parameter(1)
+      filter_s32 = s32[3,3,16,32] convert(filter)
+      ROOT conv = s32[1,9,9,32] convolution(input, filter_s32), window={size=3x3 pad=1_1x1_1}, dim_labels=b01f_01io->b01f
+    })",
+           // Mixed s8 and u8 inputs.
+           R"(
+    HloModule Test
+
+    ENTRY Test {
+      input = s8[1,9,9,16] parameter(0)
+      filter = u8[3,3,16,32] parameter(1)
+      input_s32 = s32[1,9,9,16] convert(input)
+      filter_s32 = s32[3,3,16,32] convert(filter)
+      ROOT conv = s32[1,9,9,32] convolution(input_s32, filter_s32), window={size=3x3 pad=1_1x1_1}, dim_labels=b01f_01io->b01f
+    })",
+           // Signed-to-unsigned converts don't preserve values.
+           R"(
+    HloModule Test
+
+    ENTRY Test {
+      input = s8[1,9,9,16] parameter(0)
+      filter = s8[3,3,16,32] parameter(1)
+      input_u32 = u32[1,9,9,16] convert(input)
+      filter_u32 = u32[3,3,16,32] convert(filter)
+      ROOT conv = u32[1,9,9,32] convolution(input_u32, filter_u32), window={size=3x3 pad=1_1x1_1}, dim_labels=b01f_01io->b01f
+    })",
+       }) {
+    ASSERT_OK_AND_ASSIGN(auto m, ParseAndReturnVerifiedModule(module_str));
+    ASSERT_OK_AND_ASSIGN(
+        bool changed,
+        ConvKindAssignment(se::CudaComputeCapability::Ampere()).Run(m.get()));
+    EXPECT_FALSE(changed);
+    EXPECT_EQ(DynCast<HloConvolutionInstruction>(
+                  m->entry_computation()->root_instruction())
+                  ->convolution_kind(),
+              CONVOLUTION_KIND_UNSET);
+  }
+}
+
+TEST_F(ConvKindAssignmentTest, DoesNotFoldInt8ConvertsPreAmpere) {
+  ASSERT_OK_AND_ASSIGN(auto m, ParseAndReturnVerifiedModule(R"(
+    HloModule Test
+
+    ENTRY Test {
+      input = s8[1,9,9,16] parameter(0)
+      filter = s8[3,3,16,32] parameter(1)
+      input_s32 = s32[1,9,9,16] convert(input)
+      filter_s32 = s32[3,3,16,32] convert(filter)
+      ROOT conv = s32[1,9,9,32] convolution(input_s32, filter_s32), window={size=3x3 pad=1_1x1_1}, dim_labels=b01f_01io->b01f
+    })"));
+  ASSERT_OK_AND_ASSIGN(
+      bool changed,
+      ConvKindAssignment(se::CudaComputeCapability::Volta()).Run(m.get()));
+  EXPECT_FALSE(changed);
+  EXPECT_THAT(m->entry_computation()->root_instruction(),
+              GmockMatch(m::Convolution(m::Convert(m::Parameter(0)),
+                                        m::Convert(m::Parameter(1)))));
+}
+
 }  // anonymous namespace
 }  // namespace gpu
 }  // namespace xla
