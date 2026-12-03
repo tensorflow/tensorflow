@@ -29,6 +29,7 @@ single_version_override(
         "//third_party/py:rules_python_freethreaded.patch",
         "//third_party/py:rules_python_scope.patch",
         "//third_party/py:rules_python_windows_long_path.patch",
+        "//third_party/py:rules_python_s390x.patch",
     ],
     version = "2.4.5",
 )
@@ -328,6 +329,7 @@ pip = use_extension("@rules_python//python/extensions:pip.bzl", "pip")
     target_platforms = [
         "{os}_x86_64",
         "{os}_aarch64",
+        "linux_s390x",  # s390x is only supported on Linux
     ] + ([
         "{os}_x86_64_freethreaded",
         "{os}_aarch64_freethreaded",
