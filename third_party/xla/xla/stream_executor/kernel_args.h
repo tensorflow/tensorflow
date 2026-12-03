@@ -33,7 +33,6 @@ limitations under the License.
 #include "absl/functional/function_ref.h"
 #include "absl/functional/overload.h"
 #include "absl/log/check.h"
-#include "absl/meta/type_traits.h"
 #include "absl/status/statusor.h"
 #include "absl/types/span.h"
 #include "xla/stream_executor/device_address.h"
@@ -534,12 +533,12 @@ class KernelArgsPackedTuple : public KernelArgsPackedArrayBase {
   static constexpr size_t kSize = sizeof...(Args);
 
   template <typename Arg>
-  using Packed = typename KernelArgPacking<absl::remove_cvref_t<Arg>>::Type;
+  using Packed = typename KernelArgPacking<std::remove_cvref_t<Arg>>::Type;
   using Storage = std::tuple<internal::PackedArg<Packed<Args>>...>;
 
   explicit KernelArgsPackedTuple(Args... args, size_t shared_memory_bytes)
       : storage_(internal::PackedArg(
-            KernelArgPacking<absl::remove_cvref_t<Args>>::Pack(
+            KernelArgPacking<std::remove_cvref_t<Args>>::Pack(
                 std::forward<Args>(args)))...),
         shared_memory_bytes_(shared_memory_bytes) {
     InitializeArgumentAddresses(std::make_index_sequence<kSize>{});
@@ -567,8 +566,8 @@ class KernelArgsPackedTuple : public KernelArgsPackedArrayBase {
     static constexpr size_t kOtherSize = sizeof...(OtherArgs);
     static_assert(kSize == kOtherSize, "length of arguments packs must match");
 
-    using StrippedArgs = std::tuple<absl::remove_cvref_t<Args>...>;
-    using StrippedOtherArgs = std::tuple<absl::remove_cvref_t<OtherArgs>...>;
+    using StrippedArgs = std::tuple<std::remove_cvref_t<Args>...>;
+    using StrippedOtherArgs = std::tuple<std::remove_cvref_t<OtherArgs>...>;
     static_assert(std::is_same_v<StrippedArgs, StrippedOtherArgs>,
                   "arguments types do not match");
   }

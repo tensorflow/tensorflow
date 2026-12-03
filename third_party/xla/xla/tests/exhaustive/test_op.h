@@ -38,13 +38,12 @@ namespace exhaustive_op_test {
 // - EnqueueOp
 // - EvaluateOp
 template <PrimitiveType T, size_t N>
+  requires(N == 1 || N == 2)
 class TestOp {
  public:
   using Traits = ExhaustiveOpTestTraits<T, N>;
-  using Test = std::conditional_t<
-      N == 1, ExhaustiveUnaryTest<T>,
-      std::conditional_t<N == 2, ExhaustiveBinaryTest<T>,
-                         std::enable_if_t<N == 1 || N == 2, void>>>;
+  using Test = std::conditional_t<N == 1, ExhaustiveUnaryTest<T>,
+                                  ExhaustiveBinaryTest<T>>;
 
   explicit TestOp(Test* test) : test_(test) {}
 

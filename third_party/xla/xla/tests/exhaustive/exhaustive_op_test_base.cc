@@ -30,7 +30,6 @@ limitations under the License.
 
 #include "absl/log/check.h"
 #include "absl/log/log.h"
-#include "absl/meta/type_traits.h"
 #include "absl/status/status_macros.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
@@ -126,8 +125,8 @@ constexpr int kNonSubnormal = -1;
 constexpr int kInvalidCacheIndex = -1;
 
 template <typename T>
-struct is_complex_t : absl::disjunction<std::is_same<T, xla::complex64>,
-                                        std::is_same<T, xla::complex128>> {};
+struct is_complex_t : std::disjunction<std::is_same<T, xla::complex64>,
+                                       std::is_same<T, xla::complex128>> {};
 
 // When we are testing a value such that all of its components are subnormal,
 // we also need to test inputs made up of the Cartesian product of values

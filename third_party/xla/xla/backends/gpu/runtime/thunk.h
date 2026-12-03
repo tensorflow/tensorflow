@@ -568,10 +568,10 @@ class Thunk {
   // Return type for `Walk` callbacks. All callbacks must return `void` or all
   // must return `absl::Status`.
   template <typename Arg, typename... Fs>
-  using WalkResult = std::enable_if_t<
-      (std::is_void_v<std::invoke_result_t<Fs, Arg>> && ...) ||
-          (std::is_same_v<std::invoke_result_t<Fs, Arg>, absl::Status> && ...),
-      std::common_type_t<std::invoke_result_t<Fs, Arg>...>>;
+    requires((std::is_void_v<std::invoke_result_t<Fs, Arg>> && ...) ||
+             (std::is_same_v<std::invoke_result_t<Fs, Arg>, absl::Status> &&
+              ...))
+  using WalkResult = std::common_type_t<std::invoke_result_t<Fs, Arg>...>;
 
   // Recursively walks all the thunks nested inside *this one and calls the
   // user-provided callback on every thunk. Always starts traversal with *this,
