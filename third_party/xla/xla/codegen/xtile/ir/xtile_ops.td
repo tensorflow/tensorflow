@@ -313,8 +313,13 @@ def BarrierOp : XTile_Op<"barrier"> {
     earlier writes are visible to peers after the barrier. Mirrors
     `triton_xla.block_barrier`; `world_size` is the size of `signal_buffers`.
 
-    The signal value is `epoch + barrier_index`, where `epoch` comes from
-    `xtile.kernel_epoch` and each barrier takes the next index (0, 1, ...).
+    The signal value is `epoch * num_barriers + barrier_index`, where `epoch`
+    comes from `xtile.kernel_epoch`, each barrier takes the next index
+    (0, 1, ...), and `num_barriers` is the largest index in the entry function
+    plus 1. For example, with 2 barriers the first launch signals 2, 3 and the
+    second launch signals 4, 5. Signals are 32-bit, so `barrier_index` is below
+    INT32_MAX (so `num_barriers` fits in i32) and `signal_stride * world_size`
+    must fit in i32.
 
     `barrier_mode` picks the peers (full rules on `triton_xla.block_barrier`):
     - `symmetric`: `pid` syncs with `pid` on every GPU (`signal_slot` omitted,
@@ -343,9 +348,10 @@ def BarrierOp : XTile_Op<"barrier"> {
     Index:$epoch,
     Optional<Index>:$signal_slot,
     XTile_BarrierModeAttr:$barrier_mode,
-    DefaultValuedOptionalAttr<ConfinedAttr<I64Attr, [IntNonNegative]>, "0">:
+    DefaultValuedOptionalAttr<ConfinedAttr<I32Attr, [IntNonNegative]>, "0">:
         $signal_stride,
-    ConfinedAttr<I64Attr, [IntNonNegative]>:$barrier_index
+    ConfinedAttr<I32Attr, [IntNonNegative, IntMaxValue<2147483646>]>:
+        $barrier_index
   );
   let results = (outs);
   let assemblyFormat = [{

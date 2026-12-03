@@ -300,3 +300,62 @@ xtile.entry_func @kernel_epoch_lowers_to_volatile_counter_load(
   xtile.insert %tile into %output[%tile_id][1][1] : tensor<1xf64> -> !memref_type
   xtile.return
 }
+
+// -----
+
+// CHECK-LABEL: func.func @barrier_symmetric_and_producer(
+// CHECK-SAME:    %[[SIG:[^:]+]]: !tt.ptr<i64>, %[[RANK:[^:]+]]: i32) {
+xtile.entry_func @barrier_symmetric_and_producer(
+    %signal_buffers: memref<2xi64>, %rank: index, %tile_id: index)
+    attributes {has_rank, has_signal_buffer} {
+  // CHECK-DAG:  %[[C1:.*]] = arith.constant 1 : i32
+  // CHECK-DAG:  %[[C2:.*]] = arith.constant 2 : i32
+  // CHECK-DAG:  %[[C3:.*]] = arith.constant 3 : i32
+  // CHECK:      %[[COUNTER:.*]] = tt.load %{{.*}} {isVolatile = true} : !tt.ptr<i32>
+  // CHECK:      %[[EPOCH:.*]] = arith.addi %[[COUNTER]], %[[C1]] : i32
+  // CHECK:      scf.if %{{.*}} {
+  // CHECK:        triton_xla.atomic_write gpu, relaxed, %{{.*}}, %[[EPOCH]] : (!tt.ptr<i32>, i32) -> ()
+  // CHECK:      }
+  // The highest barrier_index is 2, so each launch uses 3 signal values.
+  // CHECK:      %[[SIGNAL0:.*]] = arith.muli %[[EPOCH]], %[[C3]] : i32
+  // CHECK-NEXT: ttg.barrier local|global_read|global_write
+  // CHECK-NEXT: triton_xla.block_barrier %[[SIG]], %[[RANK]], %[[SIGNAL0]] <world_size = 2> : (!tt.ptr<i64>, i32, i32) -> ()
+  // CHECK:      %[[SCALED:.*]] = arith.muli %[[EPOCH]], %[[C3]] : i32
+  // CHECK-NEXT: %[[SIGNAL2:.*]] = arith.addi %[[SCALED]], %[[C2]] : i32
+  // CHECK:      %[[SLOT:.*]] = arith.index_cast %{{.*}} : index to i32
+  // CHECK-NEXT: ttg.barrier local|global_read|global_write
+  // CHECK-NEXT: triton_xla.block_barrier %[[SIG]], %[[RANK]], %[[SIGNAL2]], %[[SLOT]] <world_size = 2, signal_stride = 4, barrier_mode = producer_symmetric> : (!tt.ptr<i64>, i32, i32, i32) -> ()
+  // CHECK-NOT:  xtile.barrier
+  %c4 = arith.constant 4 : index
+  %epoch = xtile.kernel_epoch %signal_buffers, %rank, %tile_id : memref<2xi64>
+  xtile.barrier %signal_buffers, %rank, %epoch <barrier_mode = symmetric, barrier_index = 0> : memref<2xi64>
+  %slot = arith.divui %tile_id, %c4 : index
+  xtile.barrier %signal_buffers, %rank, %epoch, %slot <barrier_mode = producer_symmetric, signal_stride = 4, barrier_index = 2> : memref<2xi64>
+  xtile.return
+}
+
+// -----
+
+// CHECK-LABEL: func.func @barrier_pairwise_and_consumer(
+// CHECK-SAME:    %[[SIG:[^:]+]]: !tt.ptr<i64>, %[[RANK:[^:]+]]: i32) {
+xtile.entry_func @barrier_pairwise_and_consumer(
+    %signal_buffers: memref<2xi64>, %rank: index, %tile_id: index)
+    attributes {has_rank, has_signal_buffer} {
+  // CHECK:      ttg.barrier local|global_read|global_write
+  // CHECK-NEXT: triton_xla.block_barrier %[[SIG]], %[[RANK]], %{{.*}}, %{{.*}} <world_size = 2, signal_stride = 4, barrier_mode = pairwise_symmetric> : (!tt.ptr<i64>, i32, i32, i32) -> ()
+  %epoch = xtile.kernel_epoch %signal_buffers, %rank, %tile_id : memref<2xi64>
+  xtile.barrier %signal_buffers, %rank, %epoch, %tile_id <barrier_mode = pairwise_symmetric, signal_stride = 4, barrier_index = 1> : memref<2xi64>
+  xtile.return
+}
+
+// CHECK-LABEL: func.func @barrier_consumer(
+// CHECK-SAME:    %[[SIG:[^:]+]]: !tt.ptr<i64>, %[[RANK:[^:]+]]: i32) {
+xtile.entry_func @barrier_consumer(
+    %signal_buffers: memref<2xi64>, %rank: index, %tile_id: index)
+    attributes {has_rank, has_signal_buffer} {
+  // CHECK:      ttg.barrier local|global_read|global_write
+  // CHECK-NEXT: triton_xla.block_barrier %[[SIG]], %[[RANK]], %{{.*}}, %{{.*}} <world_size = 2, signal_stride = 4, barrier_mode = consumer_symmetric> : (!tt.ptr<i64>, i32, i32, i32) -> ()
+  %epoch = xtile.kernel_epoch %signal_buffers, %rank, %tile_id : memref<2xi64>
+  xtile.barrier %signal_buffers, %rank, %epoch, %tile_id <barrier_mode = consumer_symmetric, signal_stride = 4, barrier_index = 0> : memref<2xi64>
+  xtile.return
+}

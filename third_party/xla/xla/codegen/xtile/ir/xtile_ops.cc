@@ -330,6 +330,12 @@ mlir::LogicalResult BarrierOp::verify() {
         "asymmetric barrier_mode requires a positive signal_stride and a "
         "signal_slot");
   }
+  // The lowering multiplies signal_stride by the GPU count in 32 bits.
+  const int64_t world_size = getSignalBuffers().getType().getDimSize(0);
+  if (int64_t{getSignalStride()} * world_size >
+      std::numeric_limits<int32_t>::max()) {
+    return emitOpError("signal_stride * world_size must fit in i32");
+  }
   // Pairwise and consumer_symmetric write target_block slots that alias with
   // other modes or strides on the same program.
   auto is_exclusive = [](BarrierMode mode) {

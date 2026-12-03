@@ -639,11 +639,19 @@ xtile.entry_func @barrier_asym_no_slot(%s: memref<2xi64>, %r: index, %p: index) 
   xtile.return }
 xtile.entry_func @barrier_neg_index(%s: memref<2xi64>, %r: index, %p: index) attributes {has_rank, has_signal_buffer} {
   %e = xtile.kernel_epoch %s, %r, %p : memref<2xi64>
-  xtile.barrier %s, %r, %e <barrier_mode = symmetric, barrier_index = -1> : memref<2xi64> // expected-error {{failed to satisfy constraint: 64-bit signless integer attribute whose value is non-negative}}
+  xtile.barrier %s, %r, %e <barrier_mode = symmetric, barrier_index = -1> : memref<2xi64> // expected-error {{failed to satisfy constraint: 32-bit signless integer attribute whose value is non-negative}}
   xtile.return }
 xtile.entry_func @barrier_neg_stride(%s: memref<2xi64>, %r: index, %p: index) attributes {has_rank, has_signal_buffer} {
   %e = xtile.kernel_epoch %s, %r, %p : memref<2xi64>
-  xtile.barrier %s, %r, %e, %p <barrier_mode = pairwise_symmetric, signal_stride = -1, barrier_index = 0> : memref<2xi64> // expected-error {{failed to satisfy constraint: 64-bit signless integer attribute whose value is non-negative}}
+  xtile.barrier %s, %r, %e, %p <barrier_mode = pairwise_symmetric, signal_stride = -1, barrier_index = 0> : memref<2xi64> // expected-error {{failed to satisfy constraint: 32-bit signless integer attribute whose value is non-negative}}
+  xtile.return }
+xtile.entry_func @barrier_index_too_large(%s: memref<2xi64>, %r: index, %p: index) attributes {has_rank, has_signal_buffer} {
+  %e = xtile.kernel_epoch %s, %r, %p : memref<2xi64>
+  xtile.barrier %s, %r, %e <barrier_mode = symmetric, barrier_index = 2147483647> : memref<2xi64> // expected-error {{whose maximum value is 2147483646}}
+  xtile.return }
+xtile.entry_func @barrier_stride_times_world_size_overflows_i32(%s: memref<2xi64>, %r: index, %p: index) attributes {has_rank, has_signal_buffer} {
+  %e = xtile.kernel_epoch %s, %r, %p : memref<2xi64>
+  xtile.barrier %s, %r, %e, %p <barrier_mode = pairwise_symmetric, signal_stride = 1073741824, barrier_index = 0> : memref<2xi64> // expected-error {{signal_stride * world_size must fit in i32}}
   xtile.return }
 xtile.entry_func @barrier_in_loop(%s: memref<2xi64>, %r: index, %p: index) attributes {has_rank, has_signal_buffer} {
   %e = xtile.kernel_epoch %s, %r, %p : memref<2xi64>

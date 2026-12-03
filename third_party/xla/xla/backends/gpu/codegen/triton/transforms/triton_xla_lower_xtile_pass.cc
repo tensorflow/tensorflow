@@ -13,13 +13,16 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
+#include <algorithm>
 #include <cstdint>
 #include <utility>
 
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/Casting.h"
+#include "llvm/Support/ErrorHandling.h"
 #include "mlir/Conversion/LLVMCommon/MemRefBuilder.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Arith/IR/ArithAttributes.h"
@@ -51,6 +54,7 @@ limitations under the License.
 #include "stablehlo/dialect/StablehloOps.h"
 #include "xla/backends/gpu/codegen/triton/ir/triton_xla_ops.h"
 #include "xla/codegen/xtile/codegen/emitter_helpers.h"
+#include "xla/codegen/xtile/ir/xtile_attrs.h"
 #include "xla/codegen/xtile/ir/xtile_dialect.h"
 #include "xla/codegen/xtile/ir/xtile_ops.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
@@ -411,6 +415,92 @@ class XTileMaskToTriton : public mlir::OpRewritePattern<xtile::MaskOp> {
   }
 };
 
+BarrierMode ToTritonBarrierMode(xtile::BarrierMode mode) {
+  switch (mode) {
+    case xtile::BarrierMode::kSymmetric:
+      return BarrierMode::kSymmetric;
+    case xtile::BarrierMode::kConsumerSymmetric:
+      return BarrierMode::kConsumerSymmetric;
+    case xtile::BarrierMode::kProducerSymmetric:
+      return BarrierMode::kProducerSymmetric;
+    case xtile::BarrierMode::kPairwiseSymmetric:
+      return BarrierMode::kPairwiseSymmetric;
+  }
+  llvm_unreachable("unknown xtile barrier mode");
+}
+
+// Returns max(barrier_index) + 1 over the module, or 0 if there are no
+// barriers. The Triton emitter puts one kernel (xtile.entry_func) in each
+// module, so this is the kernel's barrier count. Each launch bumps the epoch by
+// 1, so a kernel with N barriers signals epoch * N + barrier_index and values
+// never repeat across launches. For example, 2 barriers signal 2, 3 on launch 1
+// and 4, 5 on launch 2.
+int32_t GetNumBarriers(mlir::ModuleOp module) {
+  int32_t num_barriers = 0;
+  module.walk([&](xtile::BarrierOp barrier) {
+    // The verifier keeps barrier_index below INT32_MAX, so this fits in i32.
+    num_barriers =
+        std::max<int32_t>(num_barriers, barrier.getBarrierIndex() + 1);
+  });
+  return num_barriers;
+}
+
+// Rewrites a xtile.barrier to a CTA barrier (waiting for all local and global
+// memory ops from threads in this block) followed by a
+// triton_xla.block_barrier.
+class XTileBarrierToTriton : public mlir::OpRewritePattern<xtile::BarrierOp> {
+ public:
+  // `num_barriers` comes from GetNumBarriers.
+  XTileBarrierToTriton(mlir::MLIRContext* context, int32_t num_barriers)
+      : OpRewritePattern(context), num_barriers_(num_barriers) {}
+
+  mlir::LogicalResult matchAndRewrite(
+      xtile::BarrierOp op, mlir::PatternRewriter& rewriter) const override {
+    mlir::TypedValue<mlir::MemRefType> signal_buffers = op.getSignalBuffers();
+    // The verifiers keep world_size, signal_stride * world_size and
+    // barrier_index within i32.
+    const int32_t world_size = signal_buffers.getType().getDimSize(0);
+    const int32_t signal_stride = op.getSignalStride();
+    const int32_t barrier_index = op.getBarrierIndex();
+    mlir::ImplicitLocOpBuilder b(op.getLoc(), rewriter);
+    mlir::Type i32_type = b.getI32Type();
+    mlir::Value rank = ma::IndexCastOp::create(b, i32_type, op.getRank());
+    // Each barrier waits for a value that is unique across launches:
+    // epoch * num_barriers + index. For example, with 3 barriers and epoch 5
+    // the barriers signal 15, 16, 17.
+    mlir::Value scaled_epoch = ma::MulIOp::create(
+        b, ma::IndexCastOp::create(b, i32_type, op.getEpoch()),
+        ma::ConstantOp::create(b, b.getI32IntegerAttr(num_barriers_)));
+    mlir::Value signal_value = ma::AddIOp::create(
+        b, scaled_epoch,
+        ma::ConstantOp::create(b, i32_type,
+                               b.getI32IntegerAttr(barrier_index)));
+    mlir::Value signal_slot;
+    if (mlir::Value slot = op.getSignalSlot()) {
+      signal_slot = ma::IndexCastOp::create(b, i32_type, slot);
+    }
+    // Finish this block's earlier writes before any thread signals peers.
+    mlir::triton::gpu::BarrierOp::create(
+        b, mlir::triton::gpu::AddrSpace::Local |
+               mlir::triton::gpu::AddrSpace::GlobalRead |
+               mlir::triton::gpu::AddrSpace::GlobalWrite);
+    mlir::Value signal_buffers_ptr =
+        CreateMemrefToPtr(rewriter, signal_buffers);
+    BlockBarrierOp::create(
+        b, signal_buffers_ptr, rank, signal_value, signal_slot,
+        b.getI32IntegerAttr(world_size),
+        signal_stride > 0 ? b.getI32IntegerAttr(signal_stride)
+                          : mlir::IntegerAttr(),
+        BarrierModeAttr::get(b.getContext(),
+                             ToTritonBarrierMode(op.getBarrierMode())));
+    rewriter.eraseOp(op);
+    return mlir::success();
+  }
+
+ private:
+  const int32_t num_barriers_;
+};
+
 class FoldIntoMemrefToPtr : public mlir::OpRewritePattern<MemrefToPtrOp> {
  public:
   using OpRewritePattern::OpRewritePattern;
@@ -462,6 +552,7 @@ class TritonXLALowerXTilePass
       return;
     }
 
+    const int32_t num_barriers = GetNumBarriers(module);
     // Lower the ops inside the entry function first, since they read its
     // arguments (pid, rank, buffers). Then rewrite the entry function itself.
     if (mlir::failed(
@@ -469,6 +560,8 @@ class TritonXLALowerXTilePass
                           XTileInsertToTriton, XTileMaskToTriton,
                           XTileKernelEpochToTriton, FoldIntoMemrefToPtr>(
                 module)) ||
+        mlir::failed(
+            ApplyPatterns<XTileBarrierToTriton>(module, num_barriers)) ||
         mlir::failed(ApplyPatterns<XTileEntryToTriton>(module))) {
       signalPassFailure();
       return;
