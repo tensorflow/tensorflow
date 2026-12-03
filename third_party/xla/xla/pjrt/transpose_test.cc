@@ -90,7 +90,7 @@ TEST(TransposeTest, ChooseLoopOrderInterleaving) {
       Loop{/*group_id=*/1, /*unit_size=*/10, /*lda=*/500, /*ldb=*/500});
   loops.push_back(Loop{/*group_id=*/1, /*unit_size=*/1, /*lda=*/5, /*ldb=*/5});
 
-  transpose_internal::ChooseLoopOrder(loops, /*is_memcpy=*/false);
+  transpose_internal::ChooseLoopOrder(loops);
 
   // The test verifies that we order tile interiors after tile exteriors.
   ASSERT_EQ(loops.size(), 4);
@@ -115,14 +115,15 @@ TEST(TransposeTest, ChooseLoopOrderHardConstraints) {
       Loop{/*group_id=*/0, /*unit_size=*/1, /*lda=*/1000, /*ldb=*/1000});
 
   // Group 1: Memcpy inner dim (must be last)
-  loops.push_back(Loop{/*group_id=*/1, /*unit_size=*/1, /*lda=*/1, /*ldb=*/1,
-                       /*is_inner_dim_in_a=*/true});
+  loops.push_back(Loop{/*group_id=*/1, /*unit_size=*/1, /*lda=*/1, /*ldb=*/1});
 
   // Group 2: Regular loop
   loops.push_back(
       Loop{/*group_id=*/2, /*unit_size=*/1, /*lda=*/50, /*ldb=*/50});
 
-  transpose_internal::ChooseLoopOrder(loops, /*is_memcpy=*/true);
+  transpose_internal::ChooseLoopOrder(
+      loops, /*bounds=*/{}, transpose_internal::ChunkContiguity::kNone,
+      /*is_identity_permutation=*/false, /*elem_size_in_bytes=*/1);
 
   ASSERT_EQ(loops.size(), 4);
 
@@ -135,14 +136,12 @@ TEST(TransposeTest, ChooseLoopOrderHardConstraints) {
   EXPECT_EQ(loops[2].unit_size, 1);
 
   EXPECT_EQ(loops[3].group_id, 1);
-  EXPECT_EQ(loops[3].is_inner_dim_in_a, true);
 }
 
 TEST(TransposeTest, RemoveTrivialLoops) {
   using GroupBounds = transpose_internal::GroupBounds;
   using Loop = transpose_internal::Loop;
-  std::vector<GroupBounds> bounds = {
-      {1, 1}, {10, 10}, {10, 10}, {5, 8}, {1, 1}};
+  std::vector<GroupBounds> bounds = {{1, 1}, {10, 10}, {10, 10}, {5, 8}};
   std::vector<Loop> loops;
   // Exterior loop, trivial (size 1)
   loops.push_back(Loop{/*group_id=*/0, /*unit_size=*/1});
@@ -153,20 +152,14 @@ TEST(TransposeTest, RemoveTrivialLoops) {
   // Single partial tile: exterior dropped, interior kept.
   loops.push_back(Loop{/*group_id=*/3, /*unit_size=*/8});
   loops.push_back(Loop{/*group_id=*/3, /*unit_size=*/1});
-  // Trivial loop (size 1) but preserved because it is inner dim
-  loops.push_back(Loop{/*group_id=*/4, /*unit_size=*/1, /*lda=*/1, /*ldb=*/1,
-                       /*is_inner_dim_in_a=*/true,
-                       /*is_inner_dim_in_b=*/false});
 
   transpose_internal::RemoveTrivialLoops(loops, bounds);
 
-  ASSERT_EQ(loops.size(), 3);
+  ASSERT_EQ(loops.size(), 2);
   EXPECT_EQ(loops[0].group_id, 2);
   EXPECT_EQ(loops[0].unit_size, 2);
   EXPECT_EQ(loops[1].group_id, 3);
   EXPECT_EQ(loops[1].unit_size, 1);
-  EXPECT_EQ(loops[2].group_id, 4);
-  EXPECT_EQ(loops[2].is_inner_dim_in_a, true);
 }
 
 TEST(TransposeTest, CoalesceLoops) {
@@ -258,12 +251,10 @@ TEST(TransposeTest, CacheBlockLoops) {
       Loop{/*group_id=*/0, /*unit_size=*/1600, /*lda=*/819200, /*ldb=*/819200},
       Loop{/*group_id=*/0, /*unit_size=*/1, /*lda=*/512, /*ldb=*/512},
       // Contiguous memcpy leaf is never split.
-      Loop{/*group_id=*/1, /*unit_size=*/1, /*lda=*/4, /*ldb=*/4,
-           /*is_inner_dim_in_a=*/true,
-           /*is_inner_dim_in_b=*/true},
+      Loop{/*group_id=*/1, /*unit_size=*/1, /*lda=*/4, /*ldb=*/4},
   };
-  EXPECT_TRUE(
-      transpose_internal::CacheBlockLoops(loops, bounds, /*is_memcpy=*/true));
+  EXPECT_TRUE(transpose_internal::CacheBlockLoops(loops, bounds,
+                                                  /*elem_size_in_bytes=*/4));
   ASSERT_EQ(loops.size(), 4);
   // Outer tile loop unchanged.
   EXPECT_EQ(loops[0].group_id, 0);
@@ -291,24 +282,22 @@ TEST(TransposeTest, CacheBlockLoops) {
   std::vector<Loop> single_tile = {
       Loop{/*group_id=*/0, /*unit_size=*/128, /*lda=*/512, /*ldb=*/819200},
       Loop{/*group_id=*/1, /*unit_size=*/1, /*lda=*/512, /*ldb=*/512},
-      Loop{/*group_id=*/0, /*unit_size=*/1, /*lda=*/4, /*ldb=*/4,
-           /*is_inner_dim_in_a=*/true, /*is_inner_dim_in_b=*/true},
+      Loop{/*group_id=*/0, /*unit_size=*/1, /*lda=*/4, /*ldb=*/4},
   };
   EXPECT_FALSE(transpose_internal::CacheBlockLoops(single_tile, small_valid,
-                                                   /*is_memcpy=*/true));
+                                                   /*elem_size_in_bytes=*/4));
   EXPECT_TRUE(transpose_internal::CacheBlockLoops(single_tile, large_valid,
-                                                  /*is_memcpy=*/true));
+                                                  /*elem_size_in_bytes=*/4));
   EXPECT_EQ(single_tile.size(), 4);
 
   // A lone non-memcpy-leaf loop with nothing to interleave around is not split.
   const std::vector<GroupBounds> lone_bounds = {{1000, 1000}, {128, 128}};
   std::vector<Loop> lone = {
       Loop{/*group_id=*/0, /*unit_size=*/1, /*lda=*/512, /*ldb=*/512},
-      Loop{/*group_id=*/1, /*unit_size=*/1, /*lda=*/4, /*ldb=*/4,
-           /*is_inner_dim_in_a=*/true, /*is_inner_dim_in_b=*/true},
+      Loop{/*group_id=*/1, /*unit_size=*/1, /*lda=*/4, /*ldb=*/4},
   };
   EXPECT_FALSE(transpose_internal::CacheBlockLoops(lone, lone_bounds,
-                                                   /*is_memcpy=*/true));
+                                                   /*elem_size_in_bytes=*/4));
 }
 
 TEST(TransposeTest, InvalidTilings) {
@@ -1225,14 +1214,13 @@ std::vector<RandomTransposeTestCase> GetRandomTransposeTestCases() {
 }
 
 template <typename T>
-void ExecuteTestWithT(
-    const TransposeTestCase& test, int parallelism,
-    TransposePlan::Transformation transformation,
-    TransposePlan::ChunkContiguity chunk_contiguity, bool use_execute_chunk,
-    std::optional<int> src_bits_per_element = std::nullopt,
-    std::optional<int> dest_bits_per_element = std::nullopt,
-    std::optional<int> expected_parallelism = std::nullopt,
-    std::optional<bool> expected_inner_kernel_is_memcpy = std::nullopt) {
+void ExecuteTestWithT(const TransposeTestCase& test, int parallelism,
+                      TransposePlan::Transformation transformation,
+                      TransposePlan::ChunkContiguity chunk_contiguity,
+                      bool use_execute_chunk,
+                      std::optional<int> src_bits_per_element = std::nullopt,
+                      std::optional<int> dest_bits_per_element = std::nullopt,
+                      std::optional<int> expected_parallelism = std::nullopt) {
   const std::optional<int> dest_bits = dest_bits_per_element.has_value()
                                            ? dest_bits_per_element
                                            : test.dest_bits_per_element;
@@ -1269,9 +1257,6 @@ void ExecuteTestWithT(
   TF_ASSERT_OK_AND_ASSIGN(auto plan, TransposePlan::Create(options));
   if (expected_parallelism.has_value()) {
     EXPECT_EQ(plan->Parallelism(), *expected_parallelism);
-  }
-  if (expected_inner_kernel_is_memcpy.has_value()) {
-    EXPECT_EQ(plan->inner_kernel_is_memcpy(), *expected_inner_kernel_is_memcpy);
   }
 
   absl::Span<int64_t const> outer_input_tiling =
@@ -2243,7 +2228,6 @@ void TestPackIntN(
     TransposePlan::ChunkContiguity chunk_contiguity =
         TransposePlan::ChunkContiguity::kNone,
     std::optional<int> expected_parallelism = std::nullopt,
-    std::optional<bool> expected_inner_kernel_is_memcpy = std::nullopt,
     std::optional<uint8_t> tile_padding = std::nullopt) {
   TransposeTestCase tc(
       std::vector<int64_t>(dims.begin(), dims.end()),
@@ -2255,14 +2239,12 @@ void TestPackIntN(
   ExecuteTestWithT<int8_t>(
       tc, num_threads, TransposePlan::Transformation::kNone, chunk_contiguity,
       /*use_execute_chunk=*/false, /*src_bits_per_element=*/std::nullopt,
-      /*dest_bits_per_element=*/std::nullopt, expected_parallelism,
-      expected_inner_kernel_is_memcpy);
+      /*dest_bits_per_element=*/std::nullopt, expected_parallelism);
   if (chunk_contiguity == TransposePlan::ChunkContiguity::kOutput) {
     ExecuteTestWithT<int8_t>(
         tc, num_threads, TransposePlan::Transformation::kNone, chunk_contiguity,
         /*use_execute_chunk=*/true, /*src_bits_per_element=*/std::nullopt,
-        /*dest_bits_per_element=*/std::nullopt, expected_parallelism,
-        expected_inner_kernel_is_memcpy);
+        /*dest_bits_per_element=*/std::nullopt, expected_parallelism);
   }
 }
 
@@ -2276,29 +2258,27 @@ TEST(TransposeTest, PackInt4_2D) {
                /*input_tiling=*/{}, /*output_tiling=*/{4, 4},
                /*input_striding=*/{}, /*num_threads=*/2,
                TransposePlan::ChunkContiguity::kOutput,
-               /*expected_parallelism=*/2,
-               /*expected_inner_kernel_is_memcpy=*/true);
+               /*expected_parallelism=*/2);
   TestPackIntN(4, /*dims=*/{6, 8}, /*permutation=*/{1, 0},
                /*input_tiling=*/{}, /*output_tiling=*/{8, 4},
                /*input_striding=*/{}, /*num_threads=*/2,
                TransposePlan::ChunkContiguity::kOutput,
-               /*expected_parallelism=*/2,
-               /*expected_inner_kernel_is_memcpy=*/false);
+               /*expected_parallelism=*/2);
   TestPackIntN(4, /*dims=*/{5, 6}, /*permutation=*/{0, 1},
                /*input_tiling=*/{}, /*output_tiling=*/{8, 16},
                /*input_striding=*/{}, /*num_threads=*/4,
                TransposePlan::ChunkContiguity::kOutput, std::nullopt,
-               std::nullopt, /*tile_padding=*/uint8_t{0x00});
+               /*tile_padding=*/uint8_t{0x00});
   TestPackIntN(4, /*dims=*/{6, 8}, /*permutation=*/{1, 0},
                /*input_tiling=*/{}, /*output_tiling=*/{8, 4},
                /*input_striding=*/{}, /*num_threads=*/2,
                TransposePlan::ChunkContiguity::kOutput, std::nullopt,
-               std::nullopt, /*tile_padding=*/uint8_t{0xff});
+               /*tile_padding=*/uint8_t{0xff});
   TestPackIntN(4, /*dims=*/{6, 8}, /*permutation=*/{1, 0},
                /*input_tiling=*/{}, /*output_tiling=*/{8, 4},
                /*input_striding=*/{}, /*num_threads=*/2,
                TransposePlan::ChunkContiguity::kOutput, std::nullopt,
-               std::nullopt, /*tile_padding=*/uint8_t{0x0a});
+               /*tile_padding=*/uint8_t{0x0a});
   // Innermost output dimension splits only at byte boundaries (multiples of
   // loop.inc = elements_per_byte on the memcpy path, or macro-block size on the
   // microkernel path).
@@ -2306,14 +2286,12 @@ TEST(TransposeTest, PackInt4_2D) {
                /*input_tiling=*/{}, /*output_tiling=*/{},
                /*input_striding=*/{}, /*num_threads=*/6,
                TransposePlan::ChunkContiguity::kOutput,
-               /*expected_parallelism=*/3,
-               /*expected_inner_kernel_is_memcpy=*/true);
+               /*expected_parallelism=*/3);
   TestPackIntN(4, /*dims=*/{4 * kMaxOuterBlockSizeBytes, 1},
                /*permutation=*/{1, 0}, /*input_tiling=*/{},
                /*output_tiling=*/{}, /*input_striding=*/{2, 1},
                /*num_threads=*/8, TransposePlan::ChunkContiguity::kOutput,
-               /*expected_parallelism=*/4,
-               /*expected_inner_kernel_is_memcpy=*/false);
+               /*expected_parallelism=*/4);
 }
 
 TEST(TransposeTest, PackInt4_3D) {
@@ -2322,13 +2300,11 @@ TEST(TransposeTest, PackInt4_3D) {
   TestPackIntN(4, {4, 6, 8}, {1, 0, 2}, /*input_tiling=*/{},
                /*output_tiling=*/{}, /*input_striding=*/{}, /*num_threads=*/1,
                TransposePlan::ChunkContiguity::kNone,
-               /*expected_parallelism=*/1,
-               /*expected_inner_kernel_is_memcpy=*/true);
+               /*expected_parallelism=*/1);
   TestPackIntN(4, {5, 7, 8}, {1, 0, 2}, /*input_tiling=*/{},
                /*output_tiling=*/{3, 4, 8}, /*input_striding=*/{},
                /*num_threads=*/2, TransposePlan::ChunkContiguity::kOutput,
-               /*expected_parallelism=*/2,
-               /*expected_inner_kernel_is_memcpy=*/true);
+               /*expected_parallelism=*/2);
   // Tiled TPU layout s4[512, 128]{1,0:T(8,128)(8,1)E(4)} from row-major host
   // buffer: splitting sublane dim 0 by packing factor 8 yields dims = {64, 128,
   // 8} with input_striding = {8 * 128, 1, 128} (microkernel path).
@@ -2336,18 +2312,17 @@ TEST(TransposeTest, PackInt4_3D) {
                /*input_tiling=*/{}, /*output_tiling=*/{1, 128, 8},
                /*input_striding=*/{8 * 128, 1, 128}, /*num_threads=*/4,
                TransposePlan::ChunkContiguity::kOutput,
-               /*expected_parallelism=*/4,
-               /*expected_inner_kernel_is_memcpy=*/false);
+               /*expected_parallelism=*/4);
   // Tiled TPU transpose layout s4[1024, 512]{0,1:T(8,128)(8,1)E(4)} from
   // row-major host buffer: splitting minor-most sublane dim 1 by packing factor
   // 8 yields dims = {1024, 64, 8}, input_striding = {512, 8, 1}, permutation =
-  // {1, 0, 2}, output_tiling = {1, 128, 8} (stride-1 PackIntN path).
+  // {1, 0, 2}, output_tiling = {1, 128, 8} (Case 2 folds 8 s4s into uint32_t
+  // Transpose2D).
   TestPackIntN(4, /*dims=*/{1024, 64, 8}, /*permutation=*/{1, 0, 2},
                /*input_tiling=*/{}, /*output_tiling=*/{1, 128, 8},
                /*input_striding=*/{512, 8, 1}, /*num_threads=*/4,
                TransposePlan::ChunkContiguity::kOutput,
-               /*expected_parallelism=*/4,
-               /*expected_inner_kernel_is_memcpy=*/true);
+               /*expected_parallelism=*/4);
 }
 
 TEST(TransposeTest, PackInt2_2D) {
@@ -2384,8 +2359,7 @@ TEST(TransposeTest, PackInt4_Unaligned) {
   TestPackIntN(4, {2, 8}, {0, 1}, /*input_tiling=*/{}, /*output_tiling=*/{2, 2},
                /*input_striding=*/{16, 2}, /*num_threads=*/2,
                TransposePlan::ChunkContiguity::kOutput,
-               /*expected_parallelism=*/2,
-               /*expected_inner_kernel_is_memcpy=*/false);
+               /*expected_parallelism=*/2);
   // Negative input strides and unaligned 1D/2D/tiled outputs (staged as a
   // single chunk via Plan::Pipe).
   TestPackIntN(4, {4, 4}, {0, 1}, /*input_tiling=*/{}, /*output_tiling=*/{},
@@ -2406,13 +2380,13 @@ TEST(TransposeTest, PackInt4_Unaligned) {
   TestPackIntN(4, {5, 5}, {0, 1}, /*input_tiling=*/{},
                /*output_tiling=*/{8, 15}, /*input_striding=*/{},
                /*num_threads=*/4, TransposePlan::ChunkContiguity::kOutput,
-               std::nullopt, std::nullopt, /*tile_padding=*/uint8_t{0x0a});
+               std::nullopt, /*tile_padding=*/uint8_t{0x0a});
   // Coalesced identity layout: odd trailing dim, byte-aligned flattened run.
   TestPackIntN(4, /*dims=*/{2, 3}, /*permutation=*/{0, 1});
   TestPackIntN(4, {20, 5}, {0, 1}, /*input_tiling=*/{},
                /*output_tiling=*/{8, 15}, /*input_striding=*/{},
                /*num_threads=*/2, TransposePlan::ChunkContiguity::kOutput,
-               /*expected_parallelism=*/1, std::nullopt,
+               /*expected_parallelism=*/1,
                /*tile_padding=*/uint8_t{0x0a});
 }
 
@@ -2426,7 +2400,7 @@ TEST(TransposeTest, PackInt2_Unaligned) {
   TestPackIntN(2, {8, 5}, {1, 0}, /*input_tiling=*/{},
                /*output_tiling=*/{8, 16}, /*input_striding=*/{},
                /*num_threads=*/4, TransposePlan::ChunkContiguity::kOutput,
-               std::nullopt, std::nullopt, /*tile_padding=*/uint8_t{0x01});
+               std::nullopt, /*tile_padding=*/uint8_t{0x01});
   TestPackIntN(2, /*dims=*/{4, 3}, /*permutation=*/{0, 1});
 }
 
@@ -2440,7 +2414,7 @@ TEST(TransposeTest, PackInt1_Unaligned) {
   TestPackIntN(1, {3, 11}, {1, 0}, /*input_tiling=*/{},
                /*output_tiling=*/{8, 16}, /*input_striding=*/{},
                /*num_threads=*/4, TransposePlan::ChunkContiguity::kNone,
-               std::nullopt, std::nullopt, /*tile_padding=*/uint8_t{0xff});
+               std::nullopt, /*tile_padding=*/uint8_t{0xff});
   TestPackIntN(1, /*dims=*/{8, 3}, /*permutation=*/{0, 1});
 }
 
@@ -2514,9 +2488,9 @@ TEST(TransposeTest, Sub64MiBContiguousChunking) {
 }
 
 TEST(TransposeTest, MemcpyParallelizationThreshold) {
-  // Verify that inner_kernel_is_memcpy() plans use the 64 MiB (1 << 26)
-  // per-thread threshold when ChunkContiguity::kNone, while still honoring
-  // num_threads when contiguous chunking is requested.
+  // Verify that plans use the 64 MiB (1 << 26) per-thread threshold when
+  // ChunkContiguity::kNone, while still honoring num_threads when contiguous
+  // chunking is requested.
   const std::vector<int64_t> perm_1d = {0};
   {
     // 16 MiB 1-D contiguous copy: below the 64 MiB threshold -> 1 thread.
@@ -2529,7 +2503,6 @@ TEST(TransposeTest, MemcpyParallelizationThreshold) {
     options.chunk_contiguity = TransposePlan::ChunkContiguity::kNone;
     ASSERT_OK_AND_ASSIGN(std::unique_ptr<TransposePlan> plan,
                          TransposePlan::Create(options));
-    EXPECT_TRUE(plan->inner_kernel_is_memcpy());
     EXPECT_EQ(plan->Parallelism(), 1);
   }
   {
@@ -2543,7 +2516,6 @@ TEST(TransposeTest, MemcpyParallelizationThreshold) {
     options.chunk_contiguity = TransposePlan::ChunkContiguity::kNone;
     ASSERT_OK_AND_ASSIGN(std::unique_ptr<TransposePlan> plan,
                          TransposePlan::Create(options));
-    EXPECT_TRUE(plan->inner_kernel_is_memcpy());
     EXPECT_EQ(plan->Parallelism(), 1);
   }
   {
@@ -2557,7 +2529,6 @@ TEST(TransposeTest, MemcpyParallelizationThreshold) {
     options.chunk_contiguity = TransposePlan::ChunkContiguity::kNone;
     ASSERT_OK_AND_ASSIGN(std::unique_ptr<TransposePlan> plan,
                          TransposePlan::Create(options));
-    EXPECT_TRUE(plan->inner_kernel_is_memcpy());
     EXPECT_EQ(plan->Parallelism(), 2);
   }
   {
@@ -2575,19 +2546,59 @@ TEST(TransposeTest, MemcpyParallelizationThreshold) {
     options.chunk_contiguity = TransposePlan::ChunkContiguity::kNone;
     ASSERT_OK_AND_ASSIGN(std::unique_ptr<TransposePlan> unchunked_plan,
                          TransposePlan::Create(options));
-    EXPECT_TRUE(unchunked_plan->inner_kernel_is_memcpy());
     EXPECT_EQ(unchunked_plan->Parallelism(), 1);
 
     options.chunk_contiguity = TransposePlan::ChunkContiguity::kOutput;
     ASSERT_OK_AND_ASSIGN(std::unique_ptr<TransposePlan> chunked_plan,
                          TransposePlan::Create(options));
-    EXPECT_TRUE(chunked_plan->inner_kernel_is_memcpy());
     EXPECT_EQ(chunked_plan->Parallelism(), 8);
   }
 }
 
+bool PlanHasOp(const transpose_internal::FlattenedPlan& plan,
+               TransposeOp::Fn fn) {
+  CHECK(fn != nullptr);
+  for (const auto& ops : plan.chunk_ops) {
+    for (const auto& op : ops) {
+      if (op.fn == fn) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+bool PlanHasAnyInterleaveOp(const transpose_internal::FlattenedPlan& plan,
+                            int elem_bits) {
+  for (int k = 2; k <= 32; ++k) {
+    if (auto fn = GetInterleaveOp(elem_bits, k);
+        fn != nullptr && PlanHasOp(plan, fn)) {
+      return true;
+    }
+    if (auto fn = GetDeinterleaveOp(elem_bits, k);
+        fn != nullptr && PlanHasOp(plan, fn)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool PlanHasTranspose2DOp(const transpose_internal::FlattenedPlan& plan,
+                          int elem_size) {
+  if (PlanHasOp(plan, transpose_internal::GetScalarTranspose2DOp(elem_size))) {
+    return true;
+  }
+  for (int bs = 2; bs <= 64; bs *= 2) {
+    if (auto fn = GetTransposeMacroKernelOp(elem_size, bs);
+        fn != nullptr && PlanHasOp(plan, fn)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 TEST(TransposeTest, InterleaveAndDeinterleaveSelection) {
-  using Kind = transpose_internal::InnerKernelKind;
+  enum class Kind { kDefault, kInterleave, kDeinterleave };
   struct SelectionCase {
     std::vector<int64_t> dims;
     std::vector<int64_t> permutation;
@@ -2597,6 +2608,7 @@ TEST(TransposeTest, InterleaveAndDeinterleaveSelection) {
     std::vector<std::vector<int64_t>> output_tiling;
     Kind expected_kind;
     int expected_k = 0;
+    std::optional<uint8_t> tile_padding = std::nullopt;
   };
   const SelectionCase cases[] = {
       {{3, 8}, {1, 0}, 1, {}, {}, {}, Kind::kInterleave, 3},
@@ -2690,7 +2702,15 @@ TEST(TransposeTest, InterleaveAndDeinterleaveSelection) {
        2},
       // Single-row partial strip still picks interleave/deinterleave across
       // the 768-element axis instead of a 1-element `memcpy` loop.
-      {{1, 768}, {0, 1}, 2, {}, {}, {{2, 128}, {2, 1}}, Kind::kInterleave, 2},
+      {{1, 768},
+       {0, 1},
+       2,
+       {},
+       {},
+       {{2, 128}, {2, 1}},
+       Kind::kInterleave,
+       2,
+       uint8_t{0}},
       {{1, 768}, {1, 0}, 2, {}, {{2, 128}, {2, 1}}, {}, Kind::kDeinterleave, 2},
   };
   for (const auto& tc : cases) {
@@ -2707,11 +2727,22 @@ TEST(TransposeTest, InterleaveAndDeinterleaveSelection) {
     for (const auto& t : tc.output_tiling) {
       o.output_tiling.push_back(t);
     }
+    o.tile_padding = tc.tile_padding;
     ASSERT_OK_AND_ASSIGN(transpose_internal::FlattenedPlan plan,
                          transpose_internal::BuildTransposePlan(o));
-    EXPECT_EQ(plan.inner_kernel_kind, tc.expected_kind);
-    if (tc.expected_k != 0) {
-      EXPECT_EQ(plan.interleave_size, tc.expected_k);
+    const int elem_bits = static_cast<int>(tc.elem_size) * 8;
+    switch (tc.expected_kind) {
+      case Kind::kInterleave:
+        EXPECT_TRUE(PlanHasOp(plan, GetInterleaveOp(elem_bits, tc.expected_k)));
+        break;
+      case Kind::kDeinterleave:
+        EXPECT_TRUE(
+            PlanHasOp(plan, GetDeinterleaveOp(elem_bits, tc.expected_k)));
+        break;
+      case Kind::kDefault:
+        EXPECT_FALSE(PlanHasAnyInterleaveOp(plan, elem_bits));
+        EXPECT_TRUE(PlanHasTranspose2DOp(plan, tc.elem_size));
+        break;
     }
   }
 }
@@ -2812,7 +2843,6 @@ TEST(TransposeTest, PartialTilePaddingWithSplitInnerLoop) {
                /*output_tiling=*/{8, 128}, /*input_striding=*/{},
                /*num_threads=*/4, TransposePlan::ChunkContiguity::kInput,
                /*expected_parallelism=*/2,
-               /*expected_inner_kernel_is_memcpy=*/false,
                /*tile_padding=*/uint8_t{0xAB});
 
   // `ChunkContiguity::kNone` above the 64 MiB parallelization threshold where
@@ -3177,7 +3207,6 @@ TEST(TransposeTest, AllSupportedHighwayTargets) {
                  /*output_tiling=*/{}, /*input_striding=*/{},
                  /*num_threads=*/2, TransposePlan::ChunkContiguity::kNone,
                  /*expected_parallelism=*/1,
-                 /*expected_inner_kernel_is_memcpy=*/false,
                  /*tile_padding=*/std::nullopt);
 
     // Ef57 conversion followed by 64 byte float transpose with remainders.
@@ -3456,17 +3485,117 @@ TEST(TransposeTest, OuterStrideTieBreaking) {
   const int64_t perm[] = {0, 1};
   const int64_t t0[] = {8, 128};
   const int64_t t1[] = {2, 1};
-  TransposePlan::Options o;
+  transpose_internal::PlanOptions o;
   o.elem_size_in_bytes = 2;
   o.dims = dims;
   o.permutation = perm;
-  o.input_tiling = {TransposePlan::Tiling{t0}, TransposePlan::Tiling{t1}};
-  ASSERT_OK_AND_ASSIGN(auto plan, TransposePlan::Create(o));
-  EXPECT_FALSE(plan->inner_kernel_is_memcpy());
+  o.input_tiling = {t0, t1};
+  ASSERT_OK_AND_ASSIGN(auto plan, transpose_internal::BuildTransposePlan(o));
+  EXPECT_TRUE(PlanHasAnyInterleaveOp(plan, /*elem_bits=*/16));
   ExecuteTest(
       TransposeTestCase::MultiLevel({5, 7}, {0, 1}, {{8, 128}, {2, 1}}, {}),
       /*elem_size=*/2, /*parallelism=*/1, TransposePlan::Transformation::kNone,
       TransposePlan::ChunkContiguity::kNone, /*use_execute_chunk=*/false);
+}
+
+TEST(TransposeTest, PartialTileInterleaveDropsRedundantPadding) {
+  // Partial-tile `Interleave` already fills all `k` rows of a `(k, 1)` subtile
+  // via scratch, so `OptimizePlan` should not leave a second strided `OpFill`
+  // (`count >= 8`, `db = k * elem_size`) over those same slots, including when
+  // `row_mid` sits outside `col_ext` (e.g. `15 x 1024`, `35 x 640`) or on
+  // sub-byte `Pack4` `(8, 128)(8, 1)`.
+  auto has_strided_row_fill = [](const transpose_internal::FlattenedPlan& p) {
+    for (const auto& ops : p.chunk_ops) {
+      for (const TransposeOp& op : ops) {
+        if (op.fn == &transpose_internal::OpFill && op.count >= 8 &&
+            op.db <= 16) {
+          return true;
+        }
+      }
+    }
+    return false;
+  };
+  struct Case {
+    std::vector<int64_t> dims;
+    std::vector<std::vector<int64_t>> output_tiling;
+    int elem_size;
+    std::optional<int> dst_bits;
+  };
+  constexpr int64_t kIdentityPerm[] = {0, 1};
+  for (const Case& tc : std::vector<Case>{
+           {{1, 512}, {{2, 128}, {2, 1}}, 2, std::nullopt},
+           {{1, 512}, {{4, 128}, {2, 1}}, 2, std::nullopt},
+           {{15, 1024}, {{8, 128}, {2, 1}}, 2, std::nullopt},
+           {{35, 640}, {{8, 128}, {2, 1}}, 2, std::nullopt},
+           {{35, 641}, {{8, 128}, {2, 1}}, 2, std::nullopt},
+           {{3, 140}, {{8, 128}, {2, 1}}, 2, std::nullopt},
+           {{1, 129}, {{2, 128}, {2, 1}}, 2, std::nullopt},
+           {{1, 130}, {{2, 128}, {2, 1}}, 2, std::nullopt},
+           {{3, 512}, {{8, 128}, {8, 1}}, 1, 4},
+           {{3, 129}, {{8, 128}, {8, 1}}, 1, 4},
+       }) {
+    SCOPED_TRACE(absl::StrJoin(tc.dims, "x"));
+    transpose_internal::PlanOptions o;
+    o.elem_size_in_bytes = tc.elem_size;
+    o.dims = tc.dims;
+    o.permutation = kIdentityPerm;
+    for (const auto& t : tc.output_tiling) {
+      o.output_tiling.push_back(t);
+    }
+    o.dest_bits_per_element = tc.dst_bits;
+    o.tile_padding = uint8_t{0x5a};
+    ASSERT_OK_AND_ASSIGN(auto plan, transpose_internal::BuildTransposePlan(o));
+    EXPECT_FALSE(has_strided_row_fill(plan));
+    ExecuteTest(TransposeTestCase::MultiLevel(tc.dims, {0, 1}, {},
+                                              tc.output_tiling, {}, 0x5a),
+                tc.elem_size, /*parallelism=*/1,
+                TransposePlan::Transformation::kNone,
+                TransposePlan::ChunkContiguity::kNone,
+                /*use_execute_chunk=*/false,
+                /*src_bits_per_element=*/std::nullopt, tc.dst_bits);
+  }
+}
+
+TEST(TransposeTest, L1TransposeTileLoopOrdering) {
+  // On `float[256, 64, 64, 3]` perm `{1, 3, 2, 0}`, L1 blocking splits dim 0
+  // (256) into 16 x 16 and dim 3 (3) into 2 + 1 before `ChooseLoopOrder`,
+  // hoisting both outer split loops outside `dim2` (`count = 64, da = 12,
+  // db = 1024`), which fuses directly into `count = 64` on both
+  // `Transpose2D(2, 16)` and the `Transpose2D(1, 16)` tail.
+  {
+    const int64_t dims[] = {256, 64, 64, 3};
+    const int64_t perm[] = {1, 3, 2, 0};
+    transpose_internal::PlanOptions o;
+    o.elem_size_in_bytes = 4;
+    o.dims = dims;
+    o.permutation = perm;
+    ASSERT_OK_AND_ASSIGN(auto plan, transpose_internal::BuildTransposePlan(o));
+    const TransposeOp::Fn simd2_fn = GetTransposeMacroKernelOp(4, 2);
+    const TransposeOp::Fn scalar_fn =
+        transpose_internal::GetScalarTranspose2DOp(4);
+    ASSERT_NE(simd2_fn, nullptr);
+    bool found_simd = false;
+    bool found_tail = false;
+    for (const TransposeOp& op : plan.chunk_ops[0]) {
+      if (op.fn == simd2_fn) {
+        found_simd = true;
+        EXPECT_EQ(op.count, 64);
+        EXPECT_EQ(op.da, 12);
+        EXPECT_EQ(op.db, 1024);
+        EXPECT_EQ(op.a_elems, 2);
+        EXPECT_EQ(op.b_elems, 16);
+      } else if (op.fn == scalar_fn) {
+        found_tail = true;
+        EXPECT_EQ(op.count, 64);
+        EXPECT_EQ(op.da, 12);
+        EXPECT_EQ(op.db, 1024);
+        EXPECT_EQ(op.a_elems, 1);
+        EXPECT_EQ(op.b_elems, 16);
+      }
+    }
+    EXPECT_TRUE(found_simd);
+    EXPECT_TRUE(found_tail);
+  }
 }
 
 TEST(TransposeTest, MultiLevelValidationAndCacheKey) {

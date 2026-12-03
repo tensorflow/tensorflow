@@ -211,8 +211,6 @@ class TransposePlan {
   // Returns the number of items of parallel work in the plan.
   int Parallelism() const { return chunk_ops_.size(); }
 
-  bool inner_kernel_is_memcpy() const { return inner_kernel_is_memcpy_; }
-
  private:
   TransposePlan() = default;
 
@@ -259,8 +257,6 @@ class TransposePlan {
   // Maximum per-chunk scratch buffer size in bytes (64-byte aligned). 0 means
   // no scratch buffer is required.
   int64_t scratch_size_ = 0;
-
-  bool inner_kernel_is_memcpy_ = false;
 };
 
 struct TransposePlanCacheKey {

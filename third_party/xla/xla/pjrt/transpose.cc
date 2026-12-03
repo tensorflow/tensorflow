@@ -246,7 +246,6 @@ absl::StatusOr<std::unique_ptr<TransposePlan>> TransposePlan::Create(
   plan->max_output_chunk_size_bytes_ = flattened.max_output_chunk_size_bytes;
   plan->chunk_ops_ = std::move(flattened.chunk_ops);
   plan->scratch_size_ = flattened.scratch_size;
-  plan->inner_kernel_is_memcpy_ = flattened.inner_kernel_is_memcpy;
   return plan;
 }
 

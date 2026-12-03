@@ -46,22 +46,6 @@ enum class ChunkContiguity {
   kOutput,
 };
 
-// The kernel used for the innermost (stride-1) dimensions of the plan.
-enum class InnerKernelKind {
-  // Blocked transpose using TransposeMicroKernel.
-  kDefault,
-  // A and B have the same stride-1 dimension, so the inner loop is a memcpy.
-  kMemcpy,
-  // B's stride-1 dimension has a small size K and A's is large, each after
-  // being coalesced with any dimensions contiguous with it in both A and B:
-  // K rows of A, `lda` bytes apart, are merged element by element into one
-  // contiguous run of B, i.e. b[K * i + k] = a[k][i].
-  kInterleave,
-  // The reverse of kInterleave: one contiguous run of A is split into K rows
-  // of B, `ldb` bytes apart, i.e. b[k][i] = a[K * i + k].
-  kDeinterleave,
-};
-
 // Valid and allocated element counts for one loop group.
 //
 // An independent (evenly-divided) loop gets its own single-loop group with
@@ -108,17 +92,11 @@ struct Loop {
   int64_t lda = 0;  // Stride in A for this loop.
   int64_t ldb = 0;  // Stride in B for this loop.
 
-  // Is this the innermost (stride 1) dimension in A or B? These dimensions
-  // are special for the kernels.
-  bool is_inner_dim_in_a = false;
-  bool is_inner_dim_in_b = false;
-
   // Number of parallel threads to use for this loop.
   int64_t parallelism = -1;
 
-  // The unit of work for this loop. For loops that are not the innermost
-  // dimension in A or B, this is 1. For the innermost dimension of a
-  // transpose kernel, it is the kernel size.
+  // Chunk-partitioning alignment granularity for this loop (1 unless aligned
+  // to a cache line, ef57 float pair, or sub-byte byte boundary).
   int64_t inc = 1;
 
   // Is this loop which should remain contiguous to ensure the requested
@@ -188,12 +166,6 @@ struct FlattenedPlan {
   // Maximum per-chunk scratch buffer size in bytes (64-byte aligned). 0 means
   // no scratch buffer is required.
   int64_t scratch_size = 0;
-
-  bool inner_kernel_is_memcpy = false;
-
-  // Exposed for unit tests verifying inner kernel selection.
-  InnerKernelKind inner_kernel_kind = InnerKernelKind::kDefault;
-  int interleave_size = 0;
 };
 
 // Exposed for testing.
@@ -206,17 +178,20 @@ int64_t LoopExtent(const Loop& loop, absl::Span<const Loop> loops,
 void RemoveTrivialLoops(std::vector<Loop>& loops,
                         absl::Span<const GroupBounds> bounds);
 void CoalesceLoops(std::vector<Loop>& loops, std::vector<GroupBounds>& bounds);
-void ChooseLoopOrder(std::vector<Loop>& loop_order, bool is_memcpy,
+void ChooseLoopOrder(std::vector<Loop>& loop_order,
+                     absl::Span<const GroupBounds> bounds = {},
                      ChunkContiguity chunk_contiguity = ChunkContiguity::kNone,
                      bool is_identity_permutation = false,
+                     int64_t elem_size_in_bytes = 0,
                      int input_elements_per_byte = 1,
                      int output_elements_per_byte = 1);
-// Splits any loop whose per-step working set can be blocked to fit inside ~256
-// KiB (half of a typical L2 cache) into an outer/inner pair sharing the same
-// `group_id`. Works uniformly for both outer loops and loops inside a layout
-// tile. Returns true if any loop was split.
+// Splits loops for L2 (~256 KiB) and L1 (64-byte cache line) locality
+// into outer/inner pairs sharing the same `group_id` so `ChooseLoopOrder` can
+// order the outer block loops against sibling dimensions. Returns true if any
+// loop was split.
 bool CacheBlockLoops(std::vector<Loop>& loops,
-                     absl::Span<const GroupBounds> bounds, bool is_memcpy,
+                     absl::Span<const GroupBounds> bounds,
+                     int64_t elem_size_in_bytes,
                      int input_elements_per_byte = 1,
                      int output_elements_per_byte = 1);
 
