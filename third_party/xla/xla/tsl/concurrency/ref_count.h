@@ -18,6 +18,7 @@ limitations under the License.
 
 #include <atomic>
 #include <cassert>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <type_traits>
@@ -29,13 +30,9 @@ limitations under the License.
 namespace tsl {
 
 namespace internal {
-// TODO(ezhulenev): Replace with C++20 concept when available
-// (`std::derived_from<Derived, Base> && std::convertible_to<Derived*, Base*>`).
-// https://en.cppreference.com/w/cpp/concepts/derived_from
 template <typename Derived, typename Base>
-using DerivedFrom =
-    typename std::enable_if_t<std::is_base_of_v<Base, Derived> &&
-                              std::is_convertible_v<Derived*, Base*>>;
+concept DerivedFrom =
+    std::derived_from<Derived, Base> && std::convertible_to<Derived*, Base*>;
 }  // namespace internal
 
 inline std::atomic<size_t> total_reference_counted_objects;
@@ -169,11 +166,13 @@ class ABSL_NULLABILITY_COMPATIBLE RCReference {
   }
 
   // Support implicit conversion from RCReference<Derived> to RCReference<Base>.
-  template <typename Derived, internal::DerivedFrom<Derived, T>* = nullptr>
+  template <typename Derived>
+    requires internal::DerivedFrom<Derived, T>
   RCReference(RCReference<Derived>&& u) : pointer_(u.pointer_) {  // NOLINT
     u.pointer_ = nullptr;
   }
-  template <typename Derived, internal::DerivedFrom<Derived, T>* = nullptr>
+  template <typename Derived>
+    requires internal::DerivedFrom<Derived, T>
   RCReference(const RCReference<Derived>& u) : pointer_(u.pointer_) {  // NOLINT
     if (pointer_) {
       pointer_->AddRef();

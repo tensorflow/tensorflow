@@ -25,19 +25,11 @@ limitations under the License.
 namespace tsl {
 namespace {
 
-template <typename T, typename = void>
-struct HasAddRef : std::false_type {};
+template <typename T>
+concept HasAddRef = requires(T& t) { t.AddRef(); };
 
 template <typename T>
-struct HasAddRef<T, std::void_t<decltype(std::declval<T&>().AddRef())>>
-    : std::true_type {};
-
-template <typename T, typename = void>
-struct HasDropRef : std::false_type {};
-
-template <typename T>
-struct HasDropRef<T, std::void_t<decltype(std::declval<T&>().DropRef())>>
-    : std::true_type {};
+concept HasDropRef = requires(T& t) { t.DropRef(); };
 
 struct Value : public ReferenceCounted<Value> {
   explicit Value(int32_t value) : value(value) {}
@@ -90,15 +82,15 @@ class NonConstCustomDestroyValue
   bool* custom_destroyed_;
 };
 
-static_assert(HasAddRef<Value>::value);
-static_assert(HasAddRef<const Value>::value);
-static_assert(HasDropRef<Value>::value);
-static_assert(HasDropRef<const Value>::value);
+static_assert(HasAddRef<Value>);
+static_assert(HasAddRef<const Value>);
+static_assert(HasDropRef<Value>);
+static_assert(HasDropRef<const Value>);
 
-static_assert(HasAddRef<ConstValue>::value);
-static_assert(HasAddRef<const ConstValue>::value);
-static_assert(HasDropRef<ConstValue>::value);
-static_assert(HasDropRef<const ConstValue>::value);
+static_assert(HasAddRef<ConstValue>);
+static_assert(HasAddRef<const ConstValue>);
+static_assert(HasDropRef<ConstValue>);
+static_assert(HasDropRef<const ConstValue>);
 static_assert(std::is_convertible_v<RCReference<ConstValue>,
                                     RCReference<const ConstValue>>);
 static_assert(!std::is_convertible_v<RCReference<const ConstValue>,

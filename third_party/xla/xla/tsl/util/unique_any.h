@@ -16,6 +16,7 @@ limitations under the License.
 #ifndef XLA_TSL_UTIL_UNIQUE_ANY_H_
 #define XLA_TSL_UTIL_UNIQUE_ANY_H_
 
+#include <concepts>
 #include <cstddef>
 #include <type_traits>
 #include <utility>
@@ -34,8 +35,8 @@ class UniqueAny {
   constexpr UniqueAny() noexcept = default;
   ~UniqueAny() { reset(); }
 
-  template <typename T, typename Decayed = std::decay_t<T>,
-            std::enable_if_t<!std::is_same_v<Decayed, UniqueAny>>* = nullptr>
+  template <typename T, typename Decayed = std::decay_t<T>>
+    requires(!std::same_as<Decayed, UniqueAny>)
   UniqueAny(T&& value) {  // NOLINT(google-explicit-constructor)
     emplace<Decayed>(std::forward<T>(value));
   }
@@ -63,8 +64,8 @@ class UniqueAny {
     return *this;
   }
 
-  template <typename T, typename Decayed = std::decay_t<T>,
-            std::enable_if_t<!std::is_same_v<Decayed, UniqueAny>>* = nullptr>
+  template <typename T, typename Decayed = std::decay_t<T>>
+    requires(!std::same_as<Decayed, UniqueAny>)
   UniqueAny& operator=(T&& value) {
     reset();
     emplace<Decayed>(std::forward<T>(value));
