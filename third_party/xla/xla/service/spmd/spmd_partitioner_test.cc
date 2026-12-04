@@ -25027,6 +25027,80 @@ ENTRY entry {
       Each(*ParseSharding("{mesh['a'=2,'b'=2], [], unreduced=max{'a','b'}}")));
 }
 
+TEST_P(SpmdPartitioningTest,
+       ReshardCollectivesStripDisjointReadWriteRegionsAttr) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule spmd_propagate_metadata_disjoint_regions
+
+add_f32 {
+  lhs = f32[] parameter(0)
+  rhs = f32[] parameter(1)
+  ROOT sum = f32[] add(lhs, rhs)
+}
+
+ENTRY entry {
+  a = f32[256,256]{1,0} parameter(0), sharding={devices=[2,1]<=[2]}
+  upd = f32[256,64]{1,0} parameter(1), sharding={devices=[2,1]<=[2]}
+  idx = s32[] parameter(2), sharding={replicated}
+  zero_s32 = s32[] constant(0), sharding={replicated}
+  zero_f32 = f32[] constant(0), sharding={replicated}
+  one_f32 = f32[] constant(1), sharding={replicated}
+  ones = f32[256,256]{1,0} broadcast(one_f32), dimensions={},
+      sharding={devices=[2,1]<=[2]}
+  x = f32[256,256]{1,0} add(a, ones), sharding={devices=[2,1]<=[2]},
+      frontend_attributes={xla_disjoint_read_write_regions="true",
+                           xla.disjoint_read_write_regions="true",
+                           test_attr="keep"}
+  dus = f32[256,256]{1,0} dynamic-update-slice(x, upd, zero_s32, idx),
+      sharding={devices=[2,1]<=[2]},
+      frontend_attributes={xla_disjoint_read_write_regions="true"}
+  x_rep = f32[256,256]{1,0} copy(x), sharding={replicated}
+  x_a2a = f32[256,256]{1,0} copy(x), sharding={devices=[1,2]<=[2]},
+      frontend_attributes={xla_disjoint_read_write_regions="true",
+                           xla.disjoint_read_write_regions="true",
+                           test_attr="keep"}
+  x_rev = f32[256,256]{1,0} reverse(x), dimensions={0},
+      sharding={devices=[2,1]<=[2]},
+      frontend_attributes={xla_disjoint_read_write_regions="true",
+                           xla.disjoint_read_write_regions="true",
+                           test_attr="keep"}
+  x_red = f32[256]{0} reduce(x, zero_f32), dimensions={0}, to_apply=add_f32,
+      sharding={replicated},
+      frontend_attributes={xla_disjoint_read_write_regions="true",
+                           xla.disjoint_read_write_regions="true",
+                           test_attr="keep"}
+  ROOT out = (f32[256,256]{1,0}, f32[256,256]{1,0}, f32[256,256]{1,0},
+              f32[256,256]{1,0}, f32[256]{0})
+      tuple(dus, x_rep, x_a2a, x_rev, x_red),
+      sharding={{devices=[2,1]<=[2]}, {replicated}, {devices=[1,2]<=[2]},
+                {devices=[2,1]<=[2]}, {replicated}}
+}
+)hlo";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       PartitionComputation(kHlo, /*num_devices=*/2));
+  for (HloOpcode opcode :
+       {HloOpcode::kAllGather, HloOpcode::kAllToAll,
+        HloOpcode::kCollectivePermute, HloOpcode::kAllReduce}) {
+    const HloInstruction* collective = FindInstruction(module.get(), opcode);
+    ASSERT_NE(collective, nullptr);
+    EXPECT_EQ(collective->get_frontend_attribute(kSpmdGeneratedAttr), "true");
+    EXPECT_EQ(collective->get_frontend_attribute("test_attr"), "keep");
+    EXPECT_EQ(
+        collective->get_frontend_attribute("xla_disjoint_read_write_regions"),
+        std::nullopt);
+    EXPECT_EQ(
+        collective->get_frontend_attribute("xla.disjoint_read_write_regions"),
+        std::nullopt);
+  }
+  const HloInstruction* partitioned_dus =
+      FindInstruction(module.get(), HloOpcode::kDynamicUpdateSlice);
+  ASSERT_NE(partitioned_dus, nullptr);
+  EXPECT_EQ(partitioned_dus->get_frontend_attribute(
+                "xla_disjoint_read_write_regions"),
+            "true");
+}
+
 TEST_F(SpmdPartitioningV3Test, PassthroughGatherPrefixNamedSharding) {
   absl::string_view hlo_string = R"(
 HloModule module

@@ -564,6 +564,26 @@ TEST_F(HloInstructionTest, DisjointReadWriteRegionsAttributes) {
           << "Expected false for key: " << key << " and val: " << val;
     }
   }
+
+  frontend::EraseDisjointReadWriteRegionsAttr(nullptr);
+  HloConstantInstruction empty_instr(ShapeUtil::MakeShape(U32, {3, 2}));
+  frontend::EraseDisjointReadWriteRegionsAttr(&empty_instr);
+  EXPECT_FALSE(empty_instr.has_frontend_attributes());
+
+  HloConstantInstruction erase_instr(ShapeUtil::MakeShape(U32, {3, 2}));
+  erase_instr.set_frontend_attribute(frontend::kXlaDisjointReadWriteRegions,
+                                     "true");
+  erase_instr.set_frontend_attribute("xla.disjoint_read_write_regions", "true");
+  erase_instr.set_frontend_attribute("other_attr", "keep");
+  frontend::EraseDisjointReadWriteRegionsAttr(&erase_instr);
+  EXPECT_FALSE(frontend::HasDisjointReadWriteRegionsAttr(&erase_instr));
+  EXPECT_EQ(erase_instr.get_frontend_attribute(
+                frontend::kXlaDisjointReadWriteRegions),
+            std::nullopt);
+  EXPECT_EQ(
+      erase_instr.get_frontend_attribute("xla.disjoint_read_write_regions"),
+      std::nullopt);
+  EXPECT_EQ(erase_instr.get_frontend_attribute("other_attr"), "keep");
 }
 
 TEST_F(HloInstructionTest, CustomCallInstructionStorage) {

@@ -52,6 +52,7 @@ limitations under the License.
 #include "absl/types/span.h"
 #include "xla/array.h"
 #include "xla/comparison_util.h"
+#include "xla/frontend_attributes.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
@@ -7547,6 +7548,9 @@ static HloInstruction* PropagateMetadata(
     collective->set_frontend_attributes(MergeFrontendAttributes(operands));
     collective->set_metadata(MergeMetadata(operands));
   }
+  // Resharding collectives read the full local shard buffer and must not
+  // inherit disjoint region assertions from operands or the visited op.
+  frontend::EraseDisjointReadWriteRegionsAttr(collective);
   collective->set_frontend_attribute(kSpmdGeneratedAttr, "true");
   return collective;
 }

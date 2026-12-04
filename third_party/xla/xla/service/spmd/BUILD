@@ -53,6 +53,7 @@ cc_library(
     deps = [
         "//xla:array",
         "//xla:comparison_util",
+        "//xla:frontend_attributes",
         "//xla:literal",
         "//xla:literal_util",
         "//xla:protobuf_util",
