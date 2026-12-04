@@ -910,7 +910,9 @@ absl::StatusOr<std::vector<int64_t>> GetPowerOf2TileSizesInRange(
     return absl::InvalidArgumentError("Minimum tile size must be positive.");
   }
   if (dim_size == 0) {
-    return std::vector<int64_t>{0};
+    // We require positive tile sizes even for zero-sized dimensions. That
+    // matches `xtile::GetPaddedTileSizes`.
+    return std::vector<int64_t>{1};
   }
 
   std::vector<int64_t> result;

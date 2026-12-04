@@ -360,8 +360,8 @@ int64_t GetResultDimensionOffset(const HloInstruction& hlo,
 llvm::DenseMap<SymbolicExpr, SymbolicExpr> GetTileSizeReplacementMap(
     const TilingSpace& tiling_space);
 
-// Returns the power-of-two tile sizes in `[min_tile_size, dim_size)` that are
-// at most `max_tile_size`, plus `dim_size` itself.
+// Returns the power-of-two tile sizes in `[min_tile_size, dim_size)` that
+// are at most `max_tile_size`, plus `max(dim_size, 1)`.
 absl::StatusOr<std::vector<int64_t>> GetPowerOf2TileSizesInRange(
     int64_t dim_size, int64_t min_tile_size = 1,
     int64_t max_tile_size = std::numeric_limits<int64_t>::max());
