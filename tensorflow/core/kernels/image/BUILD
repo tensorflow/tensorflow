@@ -243,10 +243,10 @@ tf_kernel_library(
     name = "decode_image_op",
     prefix = "decode_image_op",
     deps = IMAGE_DEPS + [
+        "//tensorflow/core/lib/core:coding",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/strings",
         "@tsl//tsl/profiler/lib:traceme",
-        "@xla//xla/tsl/util:byte_swap_array",
     ],
 )
 
@@ -540,6 +540,19 @@ tf_cc_test(
     ] + IMAGE_TEST_DEPS,
 )
 
+tf_cc_test(
+    name = "decode_bmp_op_test",
+    size = "small",
+    srcs = ["decode_bmp_op_test.cc"],
+    deps = [
+        ":decode_image_op",
+        "//tensorflow/core/platform:tstring",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/strings",
+    ] + IMAGE_TEST_DEPS,
+)
+
 cc_library(
     name = "android_tensorflow_image_op",
     srcs = if_android(["decode_image_op.cc"]),
@@ -558,14 +571,13 @@ cc_library(
         "//tensorflow/core/framework:tensor_shape",
         "//tensorflow/core/framework:tensor_types",
         "//tensorflow/core/framework:types_proto_cc",
+        "//tensorflow/core/lib/core:coding",
         "//tensorflow/core/lib/jxl:jxl_io",
         "//tensorflow/core/lib/png:png_io",
         "//tensorflow/core/lib/webp:webp_io",
-        "//tensorflow/core/platform:byte_order",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/strings",
         "@tsl//tsl/profiler/lib:traceme",
-        "@xla//xla/tsl/util:byte_swap_array",
     ],
     alwayslink = 1,
 )

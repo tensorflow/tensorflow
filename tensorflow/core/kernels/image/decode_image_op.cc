@@ -29,8 +29,6 @@ limitations under the License.
 #include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
-#include "xla/tsl/util/byte_swap_array.h"
-#include "tensorflow/core/framework/bounds_check.h"
 #include "tensorflow/core/framework/op_kernel.h"
 #include "tensorflow/core/framework/op_requires.h"
 #include "tensorflow/core/framework/tensor.h"
@@ -38,13 +36,13 @@ limitations under the License.
 #include "tensorflow/core/framework/tensor_types.h"
 #include "tensorflow/core/framework/types.h"
 #include "tensorflow/core/framework/types.pb.h"
+#include "tensorflow/core/lib/core/coding.h"
 #include "tensorflow/core/lib/gif/gif_io.h"
 #include "tensorflow/core/lib/gtl/cleanup.h"
 #include "tensorflow/core/lib/jpeg/jpeg_mem.h"
 #include "tensorflow/core/lib/jxl/jxl_io.h"
 #include "tensorflow/core/lib/png/png_io.h"
 #include "tensorflow/core/lib/webp/webp_io.h"
-#include "tensorflow/core/platform/byte_order.h"
 #include "tensorflow/core/platform/logging.h"
 #include "tensorflow/core/platform/tstring.h"
 #include "tsl/profiler/lib/traceme.h"
@@ -216,24 +214,6 @@ class DecodeImageV2Op : public OpKernel {
               "`channels` must be 0, 1, 3 or 4 but got ", channels_)));
     } else {
       channels_ = 3;
-    }
-  }
-
-  // Helper for decoding BMP.
-  inline int32_t ByteSwapInt32ForBigEndian(int32_t x) {
-    if (!port::kLittleEndian) {
-      return BYTE_SWAP_32(x);
-    } else {
-      return x;
-    }
-  }
-
-  // Helper for decoding BMP.
-  inline int16_t ByteSwapInt16ForBigEndian(int16_t x) {
-    if (!port::kLittleEndian) {
-      return BYTE_SWAP_16(x);
-    } else {
-      return x;
     }
   }
 
@@ -645,18 +625,17 @@ class DecodeImageV2Op : public OpKernel {
                                  input.size(), " bytes")));
 
     const uint8_t* img_bytes = reinterpret_cast<const uint8_t*>(input.data());
-    int32_t header_size_ = internal::SubtleMustCopy(
-        *(reinterpret_cast<const int32_t*>(img_bytes + 10)));
-    const int32_t header_size = ByteSwapInt32ForBigEndian(header_size_);
-    int32_t width_ = internal::SubtleMustCopy(
-        *(reinterpret_cast<const int32_t*>(img_bytes + 18)));
-    const int32_t width = ByteSwapInt32ForBigEndian(width_);
-    int32_t height_ = internal::SubtleMustCopy(
-        *(reinterpret_cast<const int32_t*>(img_bytes + 22)));
-    const int32_t height = ByteSwapInt32ForBigEndian(height_);
-    int16_t bpp_ = internal::SubtleMustCopy(
-        *(reinterpret_cast<const int16_t*>(img_bytes + 28)));
-    const int16_t bpp = ByteSwapInt16ForBigEndian(bpp_);
+    // The header fields are little endian, and the int32 fields sit at offsets
+    // 10, 18 and 22, which no int32 pointer can be aligned to, so read the
+    // fields through DecodeFixed, which also takes care of the byte order.
+    const int32_t header_size =
+        static_cast<int32_t>(core::DecodeFixed32(input.data() + 10));
+    const int32_t width =
+        static_cast<int32_t>(core::DecodeFixed32(input.data() + 18));
+    const int32_t height =
+        static_cast<int32_t>(core::DecodeFixed32(input.data() + 22));
+    const int16_t bpp =
+        static_cast<int16_t>(core::DecodeFixed16(input.data() + 28));
 
     // `channels_` is desired number of channels. `img_channels` is number of
     // channels inherent in the image.
