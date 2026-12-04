@@ -130,7 +130,6 @@ cc_library(
         "//xla:xla_data_proto_cc",
         "//xla/service:hlo_proto_cc",
         "//xla/tools:debug_event_proto_cc",
-        "//xla/tsl/platform:byte_order",
         "//xla/tsl/platform:env",
         "@com_google_absl//absl/algorithm:container",
         "@com_google_absl//absl/base",

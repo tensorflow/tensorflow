@@ -16,6 +16,7 @@ limitations under the License.
 #include "xla/literal.h"
 
 #include <algorithm>
+#include <bit>
 #include <climits>
 #include <complex>
 #include <cstdint>
@@ -75,7 +76,7 @@ namespace {
 using absl::StrCat;
 using primitive_util::NativeTypeOf;
 
-constexpr bool kLittleEndian = __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__;
+constexpr bool kLittleEndian = std::endian::native == std::endian::little;
 
 // Converts between little and big endian.
 //

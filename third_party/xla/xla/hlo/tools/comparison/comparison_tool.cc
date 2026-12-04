@@ -16,6 +16,7 @@ limitations under the License.
 #include "xla/hlo/tools/comparison/comparison_tool.h"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -41,7 +42,6 @@ limitations under the License.
 #include "xla/service/hlo.pb.h"
 #include "xla/shape.h"
 #include "xla/tools/debug_event.pb.h"
-#include "xla/tsl/platform/byte_order.h"
 #include "xla/tsl/platform/env.h"
 #include "xla/tsl/platform/threadpool.h"
 #include "xla/xla_data.pb.h"
@@ -341,7 +341,10 @@ TensorSummary ComparisonTool::CreateTensorSummary(const LogData& log_record,
     summary.set_stddev(static_cast<float>(NAN));
   }
 
-  uint64_t be_hash = tsl::port::kLittleEndian ? absl::byteswap(hash) : hash;
+  uint64_t be_hash = hash;
+  if constexpr (std::endian::native == std::endian::little) {
+    be_hash = absl::byteswap(hash);
+  }
   summary.set_checksum(
       std::string(reinterpret_cast<const char*>(&be_hash), sizeof(be_hash)));
 

@@ -16,6 +16,7 @@ limitations under the License.
 #include "xla/pjrt/tiled_linearizer.h"
 
 #include <algorithm>
+#include <bit>
 #include <climits>
 #include <cstddef>
 #include <cstdint>
@@ -53,7 +54,6 @@ limitations under the License.
 #include "xla/shape_util.h"
 #include "xla/status_macros.h"
 #include "xla/tpu/noncopyable_buffer.h"
-#include "xla/tsl/platform/byte_order.h"
 #include "xla/tsl/util/safe_reinterpret_cast.h"
 #include "xla/types.h"
 #include "xla/util.h"
@@ -593,7 +593,7 @@ bool CanFuseSubtilePacking(const Shape& device_shape,
 
     // For 8-byte types, change the element size to 4 bytes, add a trailing
     // input dimension [..., 2], and transpose it to an output major dimension.
-    static_assert(tsl::port::kLittleEndian);
+    static_assert(std::endian::native == std::endian::little);
     TF_RET_CHECK(byte_width == 8) << byte_width;
     // Add a size-1 dimension for scalars, since it becomes a tiled dimension.
     if (ndim == 0) {
