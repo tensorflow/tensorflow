@@ -765,13 +765,18 @@ TfLiteStatus DefineFullyConnectedNode(TfLiteContext* context,
                                   ? YNN_INVALID_VALUE_ID
                                   : output_val_id;
 
+  // Legacy non-BlockwiseV2 converters often leave `asymmetric_quantize_inputs`
+  // false while relying on XNNPACK's always-asymmetric dynamic quantization.
+  const bool asymmetric_quantize_inputs =
+      params->asymmetric_quantize_inputs ||
+      weights_tensor.quantization.type != kTfLiteBlockwiseQuantizationV2;
+
   TF_LITE_ENSURE_STATUS(DefineMatMul(
       context, subgraph, tensor_to_value_id, rank_a, rank_b,
       reshaped_input_val_id, weights_val_id, bias_val_id,
       /*adj_x=*/false, /*adj_y=*/true,
-      /*mutual_broadcast=*/false, params->asymmetric_quantize_inputs,
-      input_tensor, weights_tensor, output_tensor, &matmul_output_id,
-      bias_tensor_index));
+      /*mutual_broadcast=*/false, asymmetric_quantize_inputs, input_tensor,
+      weights_tensor, output_tensor, &matmul_output_id, bias_tensor_index));
 
   if (params->activation != kTfLiteActNone) {
     TF_LITE_ENSURE_STATUS(ApplyActivation(
