@@ -3264,6 +3264,70 @@ ENTRY entry {
   EXPECT_EQ(all_gather->shape().element_type(), BF16);
 }
 
+TEST_F(CollectiveOpsTestE2E, AllGatherConvertWithAbsMaxReduction) {
+  // The output of the all-gather is converted to a narrower type and reduced
+  // to its maximum absolute value. The reduction is replaced with an
+  // all-reduce and the narrow type is gathered. The all-gather is large enough
+  // for its narrowing to make up for the all-reduce.
+  absl::string_view kModuleStr = R"(
+HloModule module
+max {
+  a = f32[] parameter(0)
+  b = f32[] parameter(1)
+  ROOT max = f32[] maximum(a, b)
+}
+
+ENTRY entry {
+  replica_id = u32[] replica-id()
+  replica_id_f32 = f32[] convert(replica_id)
+  replica_id_bcast = f32[2] broadcast(replica_id_f32), dimensions={}
+  base = f32[2] constant({1., -2.})
+  step = f32[2] constant({3., -6.})
+  offset = f32[2] multiply(step, replica_id_bcast)
+  row = f32[2] add(base, offset)
+  shard = f32[3145728,2] broadcast(row), dimensions={1}
+  all-gather = f32[6291456,2] all-gather(shard), dimensions={0}
+  convert = bf16[6291456,2] convert(all-gather)
+  rows = bf16[2,2] slice(convert), slice={[0:6291456:6291455], [0:2]}
+  abs = f32[6291456,2] abs(all-gather)
+  init = f32[] constant(-inf)
+  amax = f32[] reduce(abs, init), dimensions={0,1}, to_apply=max
+  ROOT tuple = (bf16[2,2], f32[]) tuple(rows, amax)
+}
+)";
+
+  const int64_t kNumReplicas = 2;
+  if (device_count() < kNumReplicas) {
+    GTEST_SKIP() << "Test requires at least " << kNumReplicas << " devices ("
+                 << device_count() << " available)";
+  }
+
+  ASSERT_OK_AND_ASSIGN(auto module,
+                       ParseAndReturnVerifiedModule(kModuleStr, kNumReplicas));
+  ASSERT_OK_AND_ASSIGN(ExecutionResult execution_result,
+                       ExecuteReplicated(std::move(module)));
+
+  const HloModule* hlo_module = execution_result.optimized_module;
+  const HloInstruction* all_gather =
+      FindInstruction(hlo_module, HloOpcode::kAllGather);
+  ASSERT_THAT(all_gather, NotNull());
+  EXPECT_EQ(all_gather->operand(0)->shape().element_type(), BF16);
+  EXPECT_THAT(FindInstruction(hlo_module, HloOpcode::kAllReduce), NotNull());
+
+  // The rows of the shards are {1, -2} and {4, -8}, so the maximum absolute
+  // value is 8. The first and the last row of the gathered rows are returned.
+  std::vector<Literal>& results = execution_result.results;
+  ASSERT_EQ(results.size(), kNumReplicas);
+  for (Literal& result : results) {
+    std::vector<Literal> tuple_results = result.DecomposeTuple();
+    LiteralTestUtil::ExpectR2Equal<bfloat16>(
+        {{static_cast<bfloat16>(1.), static_cast<bfloat16>(-2.)},
+         {static_cast<bfloat16>(4.), static_cast<bfloat16>(-8.)}},
+        tuple_results[0]);
+    LiteralTestUtil::ExpectR0Equal<float>(8., tuple_results[1]);
+  }
+}
+
 TEST_F(CollectiveOpsTestE2E, NoErrorOnDuplicateChannelId) {
   absl::string_view kModuleReplicatedStr = R"(
 HloModule pjit__unnamed_wrapped_function_, entry_computation_layout={(f32[4,32,128]{2,1,0})->(f32[4,32,128]{2,1,0}, f32[4,32,128]{2,1,0})}, num_partitions=4
