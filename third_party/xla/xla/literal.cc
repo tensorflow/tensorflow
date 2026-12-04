@@ -100,7 +100,8 @@ bool LiteralProtoHasValues(const LiteralProto& proto) {
          proto.s64s_size() || !proto.u1s().empty() || !proto.u2s().empty() ||
          !proto.u4s().empty() || !proto.u8s().empty() ||
          !proto.u16s().empty() || proto.u32s_size() || proto.u64s_size() ||
-         !proto.f4e2m1fns().empty() || !proto.f8e8m0fnus().empty() ||
+         !proto.f4e2m1fns().empty() || !proto.f6e3m2fns().empty() ||
+         !proto.f6e2m3fns().empty() || !proto.f8e8m0fnus().empty() ||
          !proto.f8e5m2s().empty() || !proto.f8e4m3s().empty() ||
          !proto.f8e4m3fns().empty() || !proto.f8e4m3b11fnuzs().empty() ||
          !proto.f8e5m2fnuzs().empty() || !proto.f8e4m3fnuzs().empty() ||
@@ -2705,6 +2706,18 @@ void LiteralBase::Piece::WriteToProto(LiteralProto* proto) const {
                           data<tsl::float4_e2m1fn>().data()),
                       size_bytes_dense());
       break;
+    case F6E3M2FN:
+      *proto->mutable_f6e3m2fns() =
+          std::string(tsl::safe_reinterpret_cast<const char*>(
+                          data<tsl::float6_e3m2fn>().data()),
+                      size_bytes_dense());
+      break;
+    case F6E2M3FN:
+      *proto->mutable_f6e2m3fns() =
+          std::string(tsl::safe_reinterpret_cast<const char*>(
+                          data<tsl::float6_e2m3fn>().data()),
+                      size_bytes_dense());
+      break;
     case F8E5M2:
       *proto->mutable_f8e5m2s() =
           std::string(tsl::safe_reinterpret_cast<const char*>(
@@ -2931,6 +2944,18 @@ absl::Status LiteralBase::Piece::CopyFromProto(const LiteralProto& proto) {
       TF_RET_CHECK(data<tsl::float4_e2m1fn>().size() *
                        sizeof(tsl::float4_e2m1fn) ==
                    s.size());
+      memcpy(untyped_data(), s.data(), s.size());
+      break;
+    }
+    case F6E3M2FN: {
+      const std::string& s(proto.f6e3m2fns());
+      TF_RET_CHECK(s.size() == size_bytes_dense());
+      memcpy(untyped_data(), s.data(), s.size());
+      break;
+    }
+    case F6E2M3FN: {
+      const std::string& s(proto.f6e2m3fns());
+      TF_RET_CHECK(s.size() == size_bytes_dense());
       memcpy(untyped_data(), s.data(), s.size());
       break;
     }
