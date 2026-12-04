@@ -35,6 +35,17 @@ namespace gif {
 
 // Decodes the GIF data in `srcdata` into RGB frames.
 //
+// `max_output_bytes` is the size of output the caller accepts, in bytes. The
+// output is as large as the number of frames returned times the size of the
+// largest frame, with three bytes per pixel. A frame that would bring the
+// output past `max_output_bytes` is refused as soon as its size is known,
+// before any of its pixel data is read, since giflib would otherwise allocate
+// and decode all of it: a file of a few kilobytes can declare frames of
+// gigabytes. Nothing is returned in that case, `error_string` says which
+// frame was refused, and `output_too_large` is set to true when it is not
+// null. `allocate_output` is never asked for more than `max_output_bytes`
+// bytes.
+//
 // `allocate_output` provides the buffer for the frames (frame major, then row,
 // then pixel) and receives the number of frames, the width and height of the
 // largest frame and the channel count (3). The buffer must have room for
@@ -50,11 +61,16 @@ namespace gif {
 // defective after at least one complete frame, for example a last frame that
 // is cut short or a missing trailer, the complete frames are still returned
 // and `error_string` describes the defect.
+//
+// With `expand_animations` false only the first frame is returned. The output
+// still has the size of the largest frame of the file, so the other frames
+// are read as well, one row of pixels at a time, and not kept.
 absl::Span<uint8_t> Decode(
-    absl::string_view srcdata,
+    absl::string_view srcdata, int64_t max_output_bytes,
     const std::function<absl::Span<uint8_t>(int, int, int, int)>&
         allocate_output,
-    std::string* error_string, bool expand_animations = true);
+    std::string* error_string, bool expand_animations = true,
+    bool* output_too_large = nullptr);
 
 }  // namespace gif
 }  // namespace tensorflow

@@ -16,6 +16,7 @@ limitations under the License.
 #include "tensorflow/core/lib/gif/gif_io.h"
 
 #include <algorithm>
+#include <limits>
 #include <memory>
 #include <vector>
 
@@ -206,6 +207,11 @@ std::string Frame(int frame) {
 
 const char kTrailer = '\x3b';
 
+// The output size that tf.io.decode_image accepts.
+constexpr int64_t kMaxOutputBytes = 1LL << 30;
+// For the tests that are not about the size of the output.
+constexpr int64_t kNoOutputLimit = std::numeric_limits<int64_t>::max();
+
 // The result of decoding a GIF, with the shape that was requested from the
 // allocator. `buffer` owns the storage of `frames`.
 struct DecodedGif {
@@ -216,12 +222,13 @@ struct DecodedGif {
   int height = 0;
   int channels = 0;
   std::string error_string;
+  bool output_too_large = false;
 };
 
 DecodedGif DecodeGif(const absl::string_view gif) {
   DecodedGif decoded;
   decoded.frames = gif::Decode(
-      gif,
+      gif, kNoOutputLimit,
       [&](int num_frames, int width, int height, int channels) {
         decoded.num_frames = num_frames;
         decoded.width = width;
@@ -232,7 +239,8 @@ DecodedGif DecodeGif(const absl::string_view gif) {
         decoded.buffer = std::make_unique<uint8_t[]>(size);
         return absl::Span<uint8_t>(decoded.buffer.get(), size);
       },
-      &decoded.error_string);
+      &decoded.error_string, /*expand_animations=*/true,
+      &decoded.output_too_large);
   return decoded;
 }
 
@@ -267,7 +275,7 @@ absl::Span<uint8_t> DecodeInMemory(const std::string& gif,
                                    std::string* error_string,
                                    std::unique_ptr<uint8_t[]>* holder) {
   return gif::Decode(
-      gif,
+      gif, kNoOutputLimit,
       [&](int frame_cnt, int width, int height, int channels) {
         const int64_t size =
             static_cast<int64_t>(frame_cnt) * height * width * channels;
@@ -342,7 +350,8 @@ TEST(GifTest, OutputBufferMustHoldTheFrames) {
   std::vector<uint8_t> buffer(2 * kFrameBytes - 1, kUntouched);
   std::string error_string;
   absl::Span<uint8_t> decoded = gif::Decode(
-      gif, [&](int, int, int, int) { return absl::MakeSpan(buffer); },
+      gif, kNoOutputLimit,
+      [&](int, int, int, int) { return absl::MakeSpan(buffer); },
       &error_string);
   EXPECT_TRUE(decoded.empty());
   EXPECT_NE(error_string.find("191 bytes"), std::string::npos) << error_string;
@@ -356,7 +365,8 @@ TEST(GifTest, OutputBufferMustHoldTheFrames) {
   buffer.assign(2 * kFrameBytes + 17, kUntouched);
   error_string.clear();
   decoded = gif::Decode(
-      gif, [&](int, int, int, int) { return absl::MakeSpan(buffer); },
+      gif, kNoOutputLimit,
+      [&](int, int, int, int) { return absl::MakeSpan(buffer); },
       &error_string);
   ASSERT_EQ(decoded.size(), 2 * kFrameBytes);
   EXPECT_EQ(error_string, "");
@@ -366,6 +376,207 @@ TEST(GifTest, OutputBufferMustHoldTheFrames) {
   for (size_t i = 2 * kFrameBytes; i < buffer.size(); ++i) {
     EXPECT_EQ(buffer[i], kUntouched);
   }
+}
+
+// An image record that declares `width`x`height` pixels but holds only `data`
+// as pixel data.
+std::string ImageRecordOfDeclaredSize(int width, int height,
+                                      const std::string& data) {
+  std::string record(1, '\x2c');
+  Put16(&record, 0);  // Left.
+  Put16(&record, 0);  // Top.
+  Put16(&record, width);
+  Put16(&record, height);
+  record.push_back('\x00');  // Not interlaced, no local color table.
+  record.push_back(static_cast<char>(kMinCodeSize));
+  record.append(DataSubBlocks(data));
+  return record;
+}
+
+// The result of gif::Decode() with a limit on the size of the output, decoded
+// into a buffer that holds exactly the requested shape. `buffer` owns the
+// storage of `frames`.
+struct LimitedDecode {
+  std::unique_ptr<uint8_t[]> buffer;
+  absl::Span<uint8_t> frames;
+  int num_frames = 0;
+  int width = 0;
+  int height = 0;
+  // The number of times the allocator was called.
+  int allocations = 0;
+  std::string error_string;
+  bool output_too_large = false;
+};
+
+LimitedDecode DecodeWithin(const std::string& gif, int64_t max_output_bytes,
+                           bool expand_animations = true) {
+  LimitedDecode decoded;
+  decoded.frames = gif::Decode(
+      gif, max_output_bytes,
+      [&](int num_frames, int width, int height, int channels) {
+        ++decoded.allocations;
+        decoded.num_frames = num_frames;
+        decoded.width = width;
+        decoded.height = height;
+        const int64_t size =
+            static_cast<int64_t>(num_frames) * height * width * channels;
+        decoded.buffer = std::make_unique<uint8_t[]>(size);
+        return absl::Span<uint8_t>(decoded.buffer.get(), size);
+      },
+      &decoded.error_string, expand_animations, &decoded.output_too_large);
+  return decoded;
+}
+
+// giflib allocates and decodes the pixel data of every frame of the file while
+// the file is read, before Decode() gets to the output, so the size of the
+// output that the caller accepts is enforced while the frames are read.
+
+TEST(GifTest, FrameBeyondTheOutputSizeIsRefusedBeforeItIsRead) {
+  // A 16384x21846 frame is 1073774592 bytes as RGB, just over 2^30, on the
+  // regular 8x4 logical screen. Its pixel data holds 32 pixels and the end
+  // code, so the frame would be dropped as defective if it was read. The
+  // refusal below names its size instead, so it was not read.
+  const std::string gif =
+      GifHeader() +
+      ImageRecordOfDeclaredSize(
+          16384, 21846,
+          EncodePixels(0, kRowOrder, kFrameWidth * kFrameHeight)) +
+      kTrailer;
+  const LimitedDecode decoded = DecodeWithin(gif, kMaxOutputBytes);
+  EXPECT_TRUE(decoded.frames.empty());
+  EXPECT_EQ(decoded.allocations, 0);
+  EXPECT_TRUE(decoded.output_too_large);
+  EXPECT_EQ(decoded.error_string,
+            "frame 0 is 16384x21846 pixels, which brings the output to "
+            "1073774592 bytes as RGB, more than the 1073741824 bytes "
+            "accepted");
+}
+
+TEST(GifTest, FramesBeyondTheOutputSizeRefuseTheFile) {
+  const std::string gif = GifHeader() + Frame(0) + Frame(1) + kTrailer;
+  constexpr int kFrameBytes = kFrameWidth * kFrameHeight * 3;  // 96.
+
+  // Two frames need 192 bytes. With 191 bytes accepted the second frame is
+  // refused, and the first one is not returned on its own: the file goes on
+  // beyond what the caller accepts.
+  LimitedDecode decoded = DecodeWithin(gif, 2 * kFrameBytes - 1);
+  EXPECT_TRUE(decoded.frames.empty());
+  EXPECT_EQ(decoded.allocations, 0);
+  EXPECT_TRUE(decoded.output_too_large);
+  EXPECT_EQ(decoded.error_string,
+            "frame 1 is 8x4 pixels, which brings the output to 192 bytes as "
+            "RGB, more than the 191 bytes accepted");
+
+  // With room for both frames nothing is refused.
+  decoded = DecodeWithin(gif, 2 * kFrameBytes);
+  ASSERT_EQ(decoded.frames.size(), 2 * kFrameBytes);
+  EXPECT_EQ(decoded.allocations, 1);
+  EXPECT_FALSE(decoded.output_too_large);
+  EXPECT_EQ(decoded.error_string, "");
+  const DecodedGif reference = DecodeGif(gif);
+  EXPECT_FALSE(reference.output_too_large);
+  EXPECT_TRUE(std::equal(decoded.frames.begin(), decoded.frames.end(),
+                         reference.frames.begin()));
+}
+
+TEST(GifTest, DefectOfTheDataIsNotReportedAsOutputTooLarge) {
+  // A last frame that ends after two of its rows leaves the first frame, with
+  // the defect in the error string and the flag unset, so that the caller can
+  // tell the two apart.
+  const std::string gif = GifHeader() + Frame(0) +
+                          ImageRecord(1, kRowOrder, 2 * kFrameWidth) + kTrailer;
+  const LimitedDecode decoded = DecodeWithin(gif, kMaxOutputBytes);
+  ASSERT_EQ(decoded.frames.size(), kFrameWidth * kFrameHeight * 3);
+  EXPECT_EQ(decoded.allocations, 1);
+  EXPECT_FALSE(decoded.output_too_large);
+  EXPECT_NE(decoded.error_string.find("failed to slurp"), std::string::npos);
+}
+
+// With expand_animations false only the first frame is returned, on a canvas
+// as large as the largest frame of the file.
+
+TEST(GifTest, FirstFrameWithoutAnimationsSitsOnTheCanvasOfTheFile) {
+  // The second frame is 12x6 pixels, larger than the first one. It is not
+  // returned, and the canvas is still 12x6, with zeros where the first frame
+  // has no pixels.
+  const std::vector<int> rows = {0, 1, 2, 3, 4, 5, 6, 7, 8};
+  const std::string second_frame =
+      ImageRecordOfDeclaredSize(12, 6, EncodePixels(1, rows, 12 * 6));
+  const LimitedDecode decoded =
+      DecodeWithin(GifHeader() + Frame(0) + second_frame + kTrailer,
+                   kMaxOutputBytes, /*expand_animations=*/false);
+  ASSERT_EQ(decoded.frames.size(), 12 * 6 * 3) << decoded.error_string;
+  EXPECT_EQ(decoded.num_frames, 1);
+  EXPECT_EQ(decoded.width, 12);
+  EXPECT_EQ(decoded.height, 6);
+  EXPECT_EQ(decoded.error_string, "");
+  EXPECT_FALSE(decoded.output_too_large);
+  const absl::Span<const uint8_t> palette = kPalette;
+  for (int y = 0; y < 6; ++y) {
+    for (int x = 0; x < 12; ++x) {
+      const absl::Span<const uint8_t> rgb =
+          decoded.frames.subspan((y * 12 + x) * 3, 3);
+      const bool inside = x < kFrameWidth && y < kFrameHeight;
+      const int color = 3 * FramePixel(0, x, y);
+      for (int c = 0; c < 3; ++c) {
+        EXPECT_EQ(rgb[c], inside ? palette[color + c] : 0)
+            << "x=" << x << " y=" << y;
+      }
+    }
+  }
+}
+
+TEST(GifTest, DefectiveFrameWithoutAnimationsIsDropped) {
+  // The second frame declares 12x6 pixels but holds the data of two rows of
+  // 8 pixels. Its data is read without being kept, the defect is found, and
+  // the frame is dropped as it is for an animation: the first frame is
+  // returned on a canvas of its own size.
+  const std::string second_frame =
+      ImageRecordOfDeclaredSize(12, 6, EncodePixels(1, kRowOrder, 16));
+  const LimitedDecode decoded =
+      DecodeWithin(GifHeader() + Frame(0) + second_frame + kTrailer,
+                   kMaxOutputBytes, /*expand_animations=*/false);
+  ASSERT_EQ(decoded.frames.size(), kFrameWidth * kFrameHeight * 3)
+      << decoded.error_string;
+  EXPECT_EQ(decoded.num_frames, 1);
+  EXPECT_EQ(decoded.width, kFrameWidth);
+  EXPECT_EQ(decoded.height, kFrameHeight);
+  EXPECT_FALSE(decoded.output_too_large);
+  EXPECT_NE(decoded.error_string.find("failed to slurp"), std::string::npos);
+}
+
+TEST(GifTest, InterlacedFrameWithoutAnimationsIsDropped) {
+  // The interlace flag changes the order of the rows of a frame in the file
+  // and nothing else for a frame that is not kept.
+  const std::string second_frame =
+      ImageRecord(1, kInterlacedRowOrder, kFrameWidth * kFrameHeight);
+  const LimitedDecode decoded =
+      DecodeWithin(GifHeader() + Frame(0) + second_frame + kTrailer,
+                   kMaxOutputBytes, /*expand_animations=*/false);
+  ASSERT_EQ(decoded.frames.size(), kFrameWidth * kFrameHeight * 3)
+      << decoded.error_string;
+  EXPECT_EQ(decoded.num_frames, 1);
+  EXPECT_EQ(decoded.error_string, "");
+  const DecodedGif reference = DecodeGif(GifHeader() + Frame(0) + kTrailer);
+  EXPECT_TRUE(std::equal(decoded.frames.begin(), decoded.frames.end(),
+                         reference.frames.begin()));
+}
+
+TEST(GifTest, FrameBeyondTheOutputSizeIsRefusedWithoutAnimations) {
+  // The output is one frame of the size of the largest frame, so a later
+  // frame beyond the output size is refused as well.
+  const std::string second_frame = ImageRecordOfDeclaredSize(
+      16384, 21846, EncodePixels(1, kRowOrder, kFrameWidth * kFrameHeight));
+  const LimitedDecode decoded =
+      DecodeWithin(GifHeader() + Frame(0) + second_frame + kTrailer,
+                   kMaxOutputBytes, /*expand_animations=*/false);
+  EXPECT_TRUE(decoded.frames.empty());
+  EXPECT_EQ(decoded.allocations, 0);
+  EXPECT_TRUE(decoded.output_too_large);
+  EXPECT_EQ(decoded.error_string,
+            "frame 1 is 16384x21846 pixels, which brings the output to "
+            "1073774592 bytes as RGB, more than the 1073741824 bytes "
+            "accepted");
 }
 
 // A frame is returned only if all of its pixel data could be read. giflib
@@ -513,19 +724,27 @@ TEST(GifTest, AnimatedGif) {
                         testdata_path + "pendulum_sm_frame2.png", 2);
 }
 
-void TestExpandAnimations(Env* env, const std::string& filepath) {
+// Decodes the animation with `expand_animations` false and checks that the
+// first frame alone is returned, on a canvas of `canvas_width`x`canvas_height`
+// pixels, the size of the largest frame of the file.
+void TestExpandAnimations(Env* env, const std::string& filepath,
+                          int canvas_width, int canvas_height) {
   std::string gif;
   ReadFileToStringOrDie(env, filepath, &gif);
 
   std::unique_ptr<uint8_t[]> holder;
   std::string error_string;
   int nframes = 0;
+  int width = 0;
+  int height = 0;
   // `expand_animations` is set to true by default. Set to false.
   bool expand_animations = false;
   gif::Decode(
-      gif,
-      [&](int frame_cnt, int width, int height, int channels) {
+      gif, kNoOutputLimit,
+      [&](int frame_cnt, int w, int h, int channels) {
         nframes = frame_cnt;
+        width = w;
+        height = h;
         const int64_t size =
             static_cast<int64_t>(frame_cnt) * height * width * channels;
         holder.reset(new uint8_t[size]);
@@ -535,16 +754,20 @@ void TestExpandAnimations(Env* env, const std::string& filepath) {
 
   // Check that only 1 frame is being decoded.
   ASSERT_EQ(nframes, 1);
+  EXPECT_EQ(width, canvas_width);
+  EXPECT_EQ(height, canvas_height);
+  EXPECT_EQ(error_string, "") << filepath;
 }
 
 TEST(GifTest, ExpandAnimations) {
   Env* env = Env::Default();
   const std::string testdata_path = kTestData;
 
-  // Test all animated gif test images.
-  TestExpandAnimations(env, testdata_path + "scan.gif");
-  TestExpandAnimations(env, testdata_path + "pendulum_sm.gif");
-  TestExpandAnimations(env, testdata_path + "squares.gif");
+  // Test all animated gif test images. The first frame of squares.gif is
+  // 10x10 pixels, so its canvas comes from the second frame.
+  TestExpandAnimations(env, testdata_path + "scan.gif", 20, 40);
+  TestExpandAnimations(env, testdata_path + "pendulum_sm.gif", 96, 72);
+  TestExpandAnimations(env, testdata_path + "squares.gif", 16, 16);
 }
 
 void TestInvalidGifFormat(const std::string& header_bytes) {
@@ -552,7 +775,7 @@ void TestInvalidGifFormat(const std::string& header_bytes) {
   std::string error_string;
   int nframes = 0;
   gif::Decode(
-      header_bytes,
+      header_bytes, kNoOutputLimit,
       [&](int frame_cnt, int width, int height, int channels) {
         nframes = frame_cnt;
         const int64_t size =
@@ -617,8 +840,8 @@ TEST(GifTest, TransparentIndexOutsideColorTable) {
   };
   const absl::string_view encoded_view(reinterpret_cast<const char*>(encoded),
                                        sizeof(encoded));
-  const absl::Span<uint8_t> decoded =
-      gif::Decode(encoded_view, allocate_image_data, &error_string);
+  const absl::Span<uint8_t> decoded = gif::Decode(
+      encoded_view, kNoOutputLimit, allocate_image_data, &error_string);
 
   // ...should be successful and treat the pixels with the transparent index as
   // transparent.
@@ -641,7 +864,7 @@ TEST(GifTest, TransparentIndexOutsideColorTable) {
 
   // ...decoding the image...
   error_string.clear();
-  gif::Decode(encoded_view, allocate_image_data, &error_string);
+  gif::Decode(encoded_view, kNoOutputLimit, allocate_image_data, &error_string);
 
   // ...should fail with an error about a color out of range.
   ASSERT_EQ(error_string, "found color index 3 outside of color map range 2");

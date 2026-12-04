@@ -129,6 +129,30 @@ std::string JpegWithoutItsLast(size_t drop) {
   return jpeg;
 }
 
+// A GIF with two frames on a logical screen of 1x1 pixels. The first frame is
+// the one of kGifWithColor1. The second frame declares 16384x21846 pixels,
+// which is 1073774592 bytes as RGB and so just over the 2^30 bytes that the
+// op accepts for its output. The pixel data of that frame holds one pixel.
+//
+// The second image descriptor, byte by byte:
+//   \054                     image descriptor
+//   \000 \000 \000 \000       of a frame at 0, 0
+//   \000 \100 \126 \125       of 16384x21846 pixels
+//   \000                     without a local color map, not interlaced
+//   \002 \002 \114 \001 \000   LZW minimum code size, one data sub-block
+//   \073                     trailer
+const char kGifWithHugeSecondFrame[] =
+    "GIF89a"
+    "\001\000\001\000\200\000\000"
+    "\000\000\000\377\000\000"
+    "\054\000\000\000\000\001\000\001\000\000"
+    "\002\002\114\001\000"
+    "\054\000\000\000\000\000\100\126\125\000"
+    "\002\002\114\001\000"
+    "\073";
+static_assert(sizeof(kGifWithHugeSecondFrame) == 51,
+              "50 bytes and the terminator");
+
 // A DecodeImage op of one dtype on the CPU. Every decode needs its own
 // object, since the inputs of OpsTestBase add up from one run to the next.
 class DecodeOp : public OpsTestBase {
@@ -244,6 +268,21 @@ TEST_F(DecodeImageJpegOpTest, DecodesToUint16) {
   ASSERT_EQ(GetOutput(0)->shape(), TensorShape({1, 1, 1}));
   ASSERT_EQ(pixels.size(), 1);
   EXPECT_EQ(pixels(0), 128 * 256);
+}
+
+// A frame that would bring the output past the limit of the op is refused
+// before its pixel data is read. The op fails, as for any file whose output
+// is too large, instead of returning the frames before that one.
+TEST_F(DecodeImageGifOpTest, FrameBeyondTheOutputSizeIsRefused) {
+  MakeOp(DT_UINT8);
+
+  absl::Status status = Decode(kGifWithHugeSecondFrame);
+
+  EXPECT_TRUE(absl::IsInvalidArgument(status));
+  EXPECT_TRUE(absl::StrContains(status.message(), "GIF image too large"));
+  EXPECT_TRUE(absl::StrContains(
+      status.message(),
+      "frame 1 is 16384x21846 pixels, which brings the output to "));
 }
 
 }  // namespace

@@ -535,19 +535,19 @@ class DecodeImageV2Op : public OpKernel {
     // Holds the decoded frames when the output tensor has another dtype.
     std::unique_ptr<uint8_t[]> buffer;
     std::string error_string;
+    // gif::Decode refuses a frame that would bring the output past this bound
+    // once its size is known, before reading the pixel data of that frame,
+    // and says so through output_too_large.
+    constexpr int64_t kMaxGifOutputBytes = 1LL << 30;
+    bool output_too_large = false;
     const absl::Span<uint8_t> decoded = gif::Decode(
-        input,
+        input, kMaxGifOutputBytes,
         [&](int num_frames, int width, int height,
             int channels) -> absl::Span<uint8_t> {
           const int64_t buffer_size =
               static_cast<int64_t>(num_frames) * height * width * channels;
 
-          // Post-decode bound on the *final* TF output tensor only. gif::Decode
-          // reads every frame before this callback, so giflib may already have
-          // allocated SavedImages/RasterBits; a logical-screen check that runs
-          // before the frames are read lives in gif_io.cc. Total-bytes matter
-          // for multi-frame output DoS.
-          if (buffer_size >= (1LL << 30)) {
+          if (buffer_size >= kMaxGifOutputBytes) {
             context->SetStatus(absl::InvalidArgumentError(absl::StrCat(
                 "GIF image too large: ", buffer_size, " bytes (", num_frames,
                 " frame(s) x ", height, "x", width, "x", channels,
@@ -593,8 +593,11 @@ class DecodeImageV2Op : public OpKernel {
           buffer.reset(new uint8_t[buffer_size]);
           return absl::Span<uint8_t>(buffer.get(), buffer_size);
         },
-        &error_string, expand_animations_);
+        &error_string, expand_animations_, &output_too_large);
 
+    OP_REQUIRES(context, !output_too_large,
+                absl::InvalidArgumentError(
+                    absl::StrCat("GIF image too large: ", error_string)));
     OP_REQUIRES(
         context, !decoded.empty(),
         absl::InvalidArgumentError(absl::StrCat(

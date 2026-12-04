@@ -21,6 +21,7 @@ limitations under the License.
 #include <array>
 #include <cstdlib>
 #include <limits>
+#include <vector>
 
 #include "absl/strings/str_cat.h"
 #include "absl/types/span.h"
@@ -104,13 +105,54 @@ void SetErrorIfNone(GifFileType* gif_file, int error) {
   }
 }
 
-// Reads the descriptor and the pixel data of the next frame, which
-// DGifGetImageDesc() counts in ImageCount as soon as it has parsed the
-// descriptor. Returns false if the frame could not be read completely, block
-// terminator included, in which case the frame is dropped again.
-bool ReadFrame(GifFileType* gif_file) {
+// The output of the frames read so far. Every frame is written into the size
+// of the largest one, so the output is that size times the number of frames
+// returned.
+struct OutputShape {
+  // The number of frames that will be returned.
+  int num_frames = 0;
+  // The largest width and height among the frames read so far.
+  int max_width = 0;
+  int max_height = 0;
+
+  // The size of the output in bytes, with three bytes per pixel.
+  int64_t bytes() const {
+    return static_cast<int64_t>(num_frames) * max_width * max_height * 3;
+  }
+};
+
+// What ReadFrame() made of a frame.
+enum class FrameRead {
+  // The frame was read completely, block terminator included.
+  kComplete,
+  // The frame would bring the output past `max_output_bytes`. None of its
+  // pixel data was read, and it is not counted.
+  kTooLarge,
+  // The frame could not be read completely, and is not counted.
+  kDefective,
+};
+
+// Reads the image record that follows, which becomes the frame that
+// DGifGetImageDesc() counted last.
+//
+// With `returned` false the pixel data is decoded and dropped again, one row
+// at a time. Such a frame is not part of the output, but its size still
+// counts, since the output has the size of the largest frame of the file, and
+// its data is read like the data of any other frame, so a defect in it is
+// seen.
+//
+// Every frame counts towards the output with the size of the largest one, as
+// in the output buffer. A frame that would bring the output past
+// `max_output_bytes` is refused as soon as its size is known, before any of
+// its pixel data is read: giflib allocates and decodes the whole frame
+// otherwise. `shape` is the output before this frame, and it is updated when
+// the frame was read completely. The frame is dropped in the other two cases,
+// and `error` says which frame was refused when its size was the reason.
+FrameRead ReadFrame(GifFileType* gif_file, bool returned,
+                    int64_t max_output_bytes, OutputShape* shape,
+                    std::string* error) {
   if (DGifGetImageDesc(gif_file) != GIF_OK) {
-    return false;
+    return FrameRead::kDefective;
   }
   SavedImage& frame = CountedFrames(gif_file).back();
   const int width = frame.ImageDesc.Width;
@@ -119,45 +161,71 @@ bool ReadFrame(GifFileType* gif_file) {
       width > std::numeric_limits<int>::max() / height) {
     gif_file->Error = D_GIF_ERR_IMAGE_DEFECT;
     DiscardLastFrame(gif_file);
-    return false;
+    return FrameRead::kDefective;
   }
-  const int image_size = width * height;
-  // DGifCloseFile() releases RasterBits with free(). The buffer is zeroed so
-  // that no pixel of a frame can hold stale heap contents whatever happens
-  // after this point.
-  frame.RasterBits = static_cast<unsigned char*>(std::calloc(image_size, 1));
-  if (frame.RasterBits == nullptr) {
-    gif_file->Error = D_GIF_ERR_NOT_ENOUGH_MEM;
+  OutputShape with_frame = *shape;
+  if (returned) {
+    ++with_frame.num_frames;
+  }
+  with_frame.max_width = std::max(with_frame.max_width, width);
+  with_frame.max_height = std::max(with_frame.max_height, height);
+  if (with_frame.bytes() > max_output_bytes) {
+    *error = absl::StrCat("frame ", gif_file->ImageCount - 1, " is ", width,
+                          "x", height, " pixels, which brings the output to ",
+                          with_frame.bytes(), " bytes as RGB, more than the ",
+                          max_output_bytes, " bytes accepted");
     DiscardLastFrame(gif_file);
-    return false;
+    return FrameRead::kTooLarge;
   }
-  const absl::Span<GifByteType> raster(frame.RasterBits, image_size);
 
   bool complete;
-  if (frame.ImageDesc.Interlace) {
-    // The rows arrive in four passes: every 8th starting at 0, every 8th
-    // starting at 4, every 4th starting at 2 and every 2nd starting at 1.
-    static constexpr std::array<int, 4> kRowOffset = {0, 4, 2, 1};
-    static constexpr std::array<int, 4> kRowStep = {8, 8, 4, 2};
-    complete = true;
-    for (int pass = 0; pass < 4 && complete; ++pass) {
-      for (int row = kRowOffset[pass]; row < height; row += kRowStep[pass]) {
-        if (DGifGetLine(
-                gif_file,
-                raster.subspan(static_cast<size_t>(row) * width, width).data(),
-                width) != GIF_OK) {
-          complete = false;
-          break;
+  if (returned) {
+    const int image_size = width * height;
+    // DGifCloseFile() releases RasterBits with free(). The buffer is zeroed so
+    // that no pixel of a frame can hold stale heap contents whatever happens
+    // after this point.
+    frame.RasterBits = static_cast<unsigned char*>(std::calloc(image_size, 1));
+    if (frame.RasterBits == nullptr) {
+      gif_file->Error = D_GIF_ERR_NOT_ENOUGH_MEM;
+      DiscardLastFrame(gif_file);
+      return FrameRead::kDefective;
+    }
+    const absl::Span<GifByteType> raster(frame.RasterBits, image_size);
+
+    if (frame.ImageDesc.Interlace) {
+      // The rows arrive in four passes: every 8th starting at 0, every 8th
+      // starting at 4, every 4th starting at 2 and every 2nd starting at 1.
+      static constexpr std::array<int, 4> kRowOffset = {0, 4, 2, 1};
+      static constexpr std::array<int, 4> kRowStep = {8, 8, 4, 2};
+      complete = true;
+      for (int pass = 0; pass < 4 && complete; ++pass) {
+        for (int row = kRowOffset[pass]; row < height; row += kRowStep[pass]) {
+          if (DGifGetLine(
+                  gif_file,
+                  raster.subspan(static_cast<size_t>(row) * width, width)
+                      .data(),
+                  width) != GIF_OK) {
+            complete = false;
+            break;
+          }
         }
       }
+    } else {
+      complete = DGifGetLine(gif_file, raster.data(), image_size) == GIF_OK;
     }
   } else {
-    complete = DGifGetLine(gif_file, raster.data(), image_size) == GIF_OK;
+    // One row of the frame is held at a time.
+    std::vector<GifByteType> row(width);
+    complete = true;
+    for (int i = 0; i < height && complete; ++i) {
+      complete = DGifGetLine(gif_file, row.data(), width) == GIF_OK;
+    }
   }
   if (!complete) {
     DiscardLastFrame(gif_file);
-    return false;
+    return FrameRead::kDefective;
   }
+  *shape = with_frame;
 
   // The extensions read since the previous frame, the graphic control
   // extension in particular, belong to this one.
@@ -167,7 +235,7 @@ bool ReadFrame(GifFileType* gif_file) {
     gif_file->ExtensionBlocks = nullptr;
     gif_file->ExtensionBlockCount = 0;
   }
-  return true;
+  return FrameRead::kComplete;
 }
 
 // Copies one data sub-block of an extension record into
@@ -211,9 +279,21 @@ bool ReadExtension(GifFileType* gif_file) {
   return true;
 }
 
+// The result of reading the records of a file.
+struct RecordRead {
+  // False when a record could not be read. The frames before that record
+  // were read completely and stay counted.
+  bool ok = true;
+  // True when the frame that stopped the reading would have brought the
+  // output past the size the caller accepts. Nothing of that frame was read
+  // beyond its descriptor.
+  bool output_too_large = false;
+};
+
 // Reads every record of |gif_file| into gif_file->SavedImages, which is what
-// giflib's DGifSlurp() does, except that a frame whose pixel data could not
-// be read completely is dropped instead of staying counted.
+// giflib's DGifSlurp() does, with two differences: a frame whose pixel data
+// could not be read completely is dropped instead of staying counted, and a
+// frame that would bring the output past `max_output_bytes` is not read.
 //
 // giflib counts a frame in ImageCount as soon as DGifGetImageDesc() has
 // parsed its descriptor. If the pixel data that follows is cut short, the
@@ -224,30 +304,51 @@ bool ReadExtension(GifFileType* gif_file) {
 // tells the two apart. Reading the records here keeps the frame accounting
 // the same for every giflib version.
 //
-// Returns GIF_ERROR when a record could not be read, as DGifSlurp() does.
-// Records after that point are not read, and ImageCount is the number of
-// frames that were decoded completely.
-int SlurpCompleteFrames(GifFileType* gif_file) {
+// With `all_frames` false only the first frame is returned, so only that one
+// keeps its pixel data. The other frames are read as well, since the output
+// has the size of the largest frame of the file.
+//
+// The records are read up to the first one that fails, as with DGifSlurp(),
+// and ImageCount is then the number of frames that were read completely
+// before it. The fields of the result tell the two kinds of failure apart:
+// `ok` is false in both, and `output_too_large` says that the size of the
+// output and not the data was the reason, in which case `error` names the
+// frame that was refused.
+RecordRead ReadRecords(GifFileType* gif_file, int64_t max_output_bytes,
+                       bool all_frames, std::string* error) {
   gif_file->ExtensionBlocks = nullptr;
   gif_file->ExtensionBlockCount = 0;
+
+  RecordRead read;
+  OutputShape shape;
 
   GifRecordType record_type;
   do {
     if (DGifGetRecordType(gif_file, &record_type) != GIF_OK) {
       SetErrorIfNone(gif_file, D_GIF_ERR_READ_FAILED);
-      return GIF_ERROR;
+      read.ok = false;
+      return read;
     }
     switch (record_type) {
-      case IMAGE_DESC_RECORD_TYPE:
-        if (!ReadFrame(gif_file)) {
-          SetErrorIfNone(gif_file, D_GIF_ERR_IMAGE_DEFECT);
-          return GIF_ERROR;
+      case IMAGE_DESC_RECORD_TYPE: {
+        const bool returned = all_frames || gif_file->ImageCount == 0;
+        const FrameRead frame_read =
+            ReadFrame(gif_file, returned, max_output_bytes, &shape, error);
+        if (frame_read != FrameRead::kComplete) {
+          if (frame_read == FrameRead::kDefective) {
+            SetErrorIfNone(gif_file, D_GIF_ERR_IMAGE_DEFECT);
+          }
+          read.ok = false;
+          read.output_too_large = frame_read == FrameRead::kTooLarge;
+          return read;
         }
         break;
+      }
       case EXTENSION_RECORD_TYPE:
         if (!ReadExtension(gif_file)) {
           SetErrorIfNone(gif_file, D_GIF_ERR_READ_FAILED);
-          return GIF_ERROR;
+          read.ok = false;
+          return read;
         }
         break;
       case TERMINATE_RECORD_TYPE:
@@ -259,18 +360,21 @@ int SlurpCompleteFrames(GifFileType* gif_file) {
 
   if (gif_file->ImageCount == 0) {
     gif_file->Error = D_GIF_ERR_NO_IMAG_DSCR;
-    return GIF_ERROR;
+    read.ok = false;
   }
-  return GIF_OK;
+  return read;
 }
 
 }  // namespace
 
 absl::Span<uint8_t> Decode(
-    absl::string_view srcdata,
+    absl::string_view srcdata, int64_t max_output_bytes,
     const std::function<absl::Span<uint8_t>(int, int, int, int)>&
         allocate_output,
-    std::string* error_string, bool expand_animations) {
+    std::string* error_string, bool expand_animations, bool* output_too_large) {
+  if (output_too_large != nullptr) {
+    *output_too_large = false;
+  }
   int error_code = D_GIF_SUCCEEDED;
   InputBufferInfo info = {absl::Span<const uint8_t>(
       reinterpret_cast<const uint8_t*>(srcdata.data()), srcdata.size())};
@@ -294,9 +398,10 @@ absl::Span<uint8_t> Decode(
   // Note that giflib allocates RasterBits per frame (from each frame's
   // ImageDesc), and the output tensor is sized from the frames, not from the
   // logical screen, so this is only a cheap early rejection of pathological
-  // headers; the op-level check on the total output size is the actual
-  // allocation bound. A 0x0 logical screen is valid (the output uses the
-  // frame sizes), so only the upper bound is enforced here.
+  // headers. The bound that holds while the frames are read is
+  // `max_output_bytes`, which ReadFrame() checks before the pixel data of a
+  // frame is read. A 0x0 logical screen is valid (the output uses the frame
+  // sizes), so only the upper bound is enforced here.
   {
     const int64_t screen_w = static_cast<int64_t>(gif_file->SWidth);
     const int64_t screen_h = static_cast<int64_t>(gif_file->SHeight);
@@ -309,11 +414,21 @@ absl::Span<uint8_t> Decode(
     }
   }
 
-  if (SlurpCompleteFrames(gif_file) != GIF_OK) {
-    *error_string = absl::StrCat("failed to slurp gif file: ",
-                                 GifErrorStringNonNull(gif_file->Error));
-    // The frames decoded before the error are complete and can still be used.
-    if (gif_file->ImageCount <= 0) {
+  std::string read_error;
+  const RecordRead read =
+      ReadRecords(gif_file, max_output_bytes, expand_animations, &read_error);
+  if (output_too_large != nullptr) {
+    *output_too_large = read.output_too_large;
+  }
+  if (!read.ok) {
+    *error_string = read.output_too_large
+                        ? read_error
+                        : absl::StrCat("failed to slurp gif file: ",
+                                       GifErrorStringNonNull(gif_file->Error));
+    // The frames before a defect of the data are complete and can still be
+    // used, as before. A frame beyond the output size is not a defect of the
+    // data, and the frames before it would be a truncated file.
+    if (read.output_too_large || gif_file->ImageCount <= 0) {
       return {};
     }
     LOG(ERROR) << *error_string;
