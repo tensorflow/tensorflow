@@ -983,10 +983,8 @@ TfLiteStatus InterpreterBuilder::operator()(
     return kTfLiteError;
   }
 
-  int num_add_specializations = 0;
-  for (const auto& spec : subgraph_specializations_) {
-    if (!spec.signature_key.empty()) ++num_add_specializations;
-  }
+  const int num_add_specializations =
+      subgraph_specializer_ ? subgraph_specializer_->CountAddSubgraphs() : 0;
 
   auto tmp_interpreter = std::make_unique<Interpreter>(error_reporter_);
   if (subgraphs->size() + num_add_specializations > 1) {
@@ -1029,9 +1027,9 @@ TfLiteStatus InterpreterBuilder::operator()(
     return kTfLiteError;
   }
 
-  if (!subgraph_specializations_.empty() &&
-      ApplySubgraphSpecializations(tmp_interpreter.get(), subgraphs->size()) !=
-          kTfLiteOk) {
+  if (subgraph_specializer_ &&
+      subgraph_specializer_->Apply(this, tmp_interpreter.get(),
+                                   subgraphs->size()) != kTfLiteOk) {
     return kTfLiteError;
   }
 
@@ -1133,15 +1131,51 @@ TfLiteStatus InterpreterBuilder::BuildSubgraph(
   return kTfLiteOk;
 }
 
+class InterpreterBuilder::SubgraphSpecializerImpl final
+    : public InterpreterBuilder::SubgraphSpecializer {
+ public:
+  explicit SubgraphSpecializerImpl(
+      std::vector<SubgraphSpecialization> specializations)
+      : specializations_(std::move(specializations)) {}
+
+  int CountAddSubgraphs() const override {
+    int count = 0;
+    for (const auto& spec : specializations_) {
+      if (!spec.signature_key.empty()) ++count;
+    }
+    return count;
+  }
+
+  TfLiteStatus Apply(InterpreterBuilder* builder, Interpreter* interpreter,
+                     int num_model_subgraphs) const override {
+    return builder->ApplySubgraphSpecializations(
+        interpreter, num_model_subgraphs, specializations_);
+  }
+
+ private:
+  std::vector<SubgraphSpecialization> specializations_;
+};
+
+void InterpreterBuilder::SetSubgraphSpecializations(
+    std::vector<SubgraphSpecialization> specializations) {
+  if (specializations.empty()) {
+    subgraph_specializer_.reset();
+    return;
+  }
+  subgraph_specializer_ =
+      std::make_unique<SubgraphSpecializerImpl>(std::move(specializations));
+}
+
 TfLiteStatus InterpreterBuilder::ApplySubgraphSpecializations(
-    Interpreter* interpreter, int num_model_subgraphs) {
+    Interpreter* interpreter, int num_model_subgraphs,
+    const std::vector<SubgraphSpecialization>& specializations) {
   auto* subgraphs = model_->subgraphs();
   auto* buffers = model_->buffers();
   int next_subgraph_index = num_model_subgraphs;
 
   // Keys must not collide with each other or with the model's own signatures.
-  for (size_t i = 0; i < subgraph_specializations_.size(); ++i) {
-    const auto& key = subgraph_specializations_[i].signature_key;
+  for (size_t i = 0; i < specializations.size(); ++i) {
+    const auto& key = specializations[i].signature_key;
     if (key.empty()) continue;
     for (const auto& existing : interpreter->signature_defs_) {
       if (existing.signature_key == key) {
@@ -1153,7 +1187,7 @@ TfLiteStatus InterpreterBuilder::ApplySubgraphSpecializations(
       }
     }
     for (size_t j = 0; j < i; ++j) {
-      if (subgraph_specializations_[j].signature_key == key) {
+      if (specializations[j].signature_key == key) {
         TF_LITE_REPORT_ERROR(error_reporter_,
                              "Subgraph specialization key '%s' is used more "
                              "than once.\n",
@@ -1163,7 +1197,7 @@ TfLiteStatus InterpreterBuilder::ApplySubgraphSpecializations(
     }
   }
 
-  for (const auto& spec : subgraph_specializations_) {
+  for (const auto& spec : specializations) {
     const int source_index = spec.source_subgraph_index;
     if (source_index < 0 || source_index >= num_model_subgraphs) {
       TF_LITE_REPORT_ERROR(error_reporter_,
