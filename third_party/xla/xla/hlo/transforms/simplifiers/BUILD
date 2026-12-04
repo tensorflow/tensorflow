@@ -2486,6 +2486,35 @@ xla_cc_test(
 )
 
 cc_library(
+    name = "copy_to_transpose_rewriter",
+    srcs = ["copy_to_transpose_rewriter.cc"],
+    hdrs = ["copy_to_transpose_rewriter.h"],
+    deps = [
+        "//xla:permutation_util",
+        "//xla:shape_util",
+        "//xla/hlo/ir:hlo",
+        "//xla/hlo/pass:hlo_pass",
+        "//xla/service:hlo_creation_utils",
+        "@com_google_absl//absl/container:flat_hash_set",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings:string_view",
+    ],
+)
+
+xla_cc_test(
+    name = "copy_to_transpose_rewriter_test",
+    srcs = ["copy_to_transpose_rewriter_test.cc"],
+    deps = [
+        ":copy_to_transpose_rewriter",
+        "//xla/hlo/testlib:hlo_hardware_independent_test_base",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+cc_library(
     name = "transpose_folding",
     srcs = ["transpose_folding.cc"],
     hdrs = ["transpose_folding.h"],

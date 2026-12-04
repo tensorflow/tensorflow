@@ -256,6 +256,7 @@ limitations under the License.
 #include "xla/hlo/transforms/simplifiers/conditional_canonicalizer.h"
 #include "xla/hlo/transforms/simplifiers/conditional_simplifier.h"
 #include "xla/hlo/transforms/simplifiers/convert_mover.h"
+#include "xla/hlo/transforms/simplifiers/copy_to_transpose_rewriter.h"
 #include "xla/hlo/transforms/simplifiers/degenerate_dimension_rewriter.h"
 #include "xla/hlo/transforms/simplifiers/dot_merger.h"
 #include "xla/hlo/transforms/simplifiers/dynamic_dimension_simplifier.h"
@@ -1878,6 +1879,12 @@ absl::Status GpuCompiler::OptimizeHloModule(
             AlgebraicSimplifierMode::kLayoutNormalization,
             hlo_module->config().debug_options(), gpu_version.IsCuda()),
         gpu_version, compilation_stats));
+  } else {
+    HloPassPipeline pipeline("copy-to-transpose", compilation_stats);
+    pipeline.AddPass<CopyToTransposeRewriter>();
+    ABSL_RETURN_IF_ERROR(
+        pipeline.Run(hlo_module, {HloInstruction::kMainExecutionThread})
+            .status());
   }
 
   // Run target-specific HLO optimization passes after layout assignment.
@@ -2149,7 +2156,9 @@ absl::Status GpuCompiler::OptimizeHloPostLayoutAssignment(
     // Rewrite GEMMs with broadcasted inputs as strided GEMMs.
     pipeline.AddPass<GemmBroadcastFoldingRewriter>();
 
-    if (!debug_options.xla_gpu_disable_layout_normalization()) {
+    if (debug_options.xla_gpu_disable_layout_normalization()) {
+      pipeline.AddPass<CopyToTransposeRewriter>();
+    } else {
       // GemmRewriter pins "__cublas$lt$matmul" output layouts to
       // {n-1,...,1,0}, which can leave a downstream reshape no longer
       // bitcast-compatible. Decompose any such reshape so LayoutNormalization's
@@ -2247,14 +2256,15 @@ absl::Status GpuCompiler::OptimizeHloPostLayoutAssignment(
   // Rewrite GEMMs with broadcasted inputs as strided GEMMs.
   pipeline.AddPass<GemmBroadcastFoldingRewriter>();
 
-  if (!debug_options.xla_gpu_disable_layout_normalization()) {
+  if (debug_options.xla_gpu_disable_layout_normalization()) {
+    pipeline.AddPass<CopyToTransposeRewriter>();
+  } else {
     // GemmRewriter pins "__cublas$lt$matmul" output layouts to {n-1,...,1,0},
     // which can leave a downstream reshape no longer bitcast-compatible.
     // Decompose any such reshape so LayoutNormalization's ReshapeIsBitcast
     // precondition holds.
     pipeline.AddPass<ReshapeDecomposer>();
     pipeline.AddPass<LayoutNormalization>();
-
     // Layout normalization will create scatters that are not simplified and
     // also have unsorted update_window_dims.
     pipeline.AddPass<ScatterSimplifier>(
