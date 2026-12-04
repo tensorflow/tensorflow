@@ -40,6 +40,7 @@ limitations under the License.
 #include "mlir/Support/LLVM.h"
 #include "xla/hlo/analysis/indexing_analysis.h"
 #include "xla/hlo/analysis/indexing_map.h"
+#include "xla/hlo/analysis/interval.h"
 #include "xla/hlo/analysis/symbolic_expr.h"
 #include "xla/hlo/analysis/symbolic_map.h"
 #include "xla/hlo/ir/hlo_instruction.h"
@@ -52,6 +53,16 @@ std::string FormatDimsAndSyms(absl::Span<int64_t const> dims,
                               absl::Span<int64_t const> syms) {
   return absl::StrCat("(", absl::StrJoin(dims, ", "), ")[",
                       absl::StrJoin(syms, ", "), "]");
+}
+
+std::optional<int64_t> SafeEvaluate(SymbolicExpr expr,
+                                    absl::Span<int64_t const> dims,
+                                    absl::Span<int64_t const> syms) {
+  absl::InlinedVector<int64_t, 8> variable_values;
+  variable_values.reserve(dims.size() + syms.size());
+  variable_values.insert(variable_values.end(), dims.begin(), dims.end());
+  variable_values.insert(variable_values.end(), syms.begin(), syms.end());
+  return expr.SafeEvaluate(variable_values);
 }
 
 }  // namespace
@@ -82,6 +93,7 @@ HloInstructionIndexing IndexingTestBase::GetOutputToInputIndexing(
         instr->operand(operand_id)->shape(), &mlir_context_);
 
     OperandIndexingSet operand_indexing_maps;
+    // NOLINTNEXTLINE(*-custom-deterministic-iteration-order)
     for (const OperandIndexing& indexing_map : indexing_maps) {
       auto normalized_indexing_map = indexing_map;
       if (!output_permutation.GetSymbolicMap().IsIdentity()) {
@@ -119,6 +131,7 @@ HloInstructionIndexing IndexingTestBase::GetInputToOutputIndexing(
             GetOutputShape(instr, output_id), &mlir_context_));
 
     OperandIndexingSet operand_indexing_maps;
+    // NOLINTNEXTLINE(*-custom-deterministic-iteration-order)
     for (const OperandIndexing& indexing_map : indexing_maps) {
       auto normalized_indexing_map = indexing_map;
       if (!input_permutation.map().GetSymbolicMap().IsIdentity()) {
@@ -244,11 +257,13 @@ absl::Status EnumerateDomain(
     }
 
     for (auto [expr, interval] : indexing_map.GetSymbolicConstraints()) {
-      auto constraint_value = SafeEvaluateSymbolicExpr(expr, dims, syms);
+      auto constraint_value = SafeEvaluate(expr, dims, syms);
       TF_RET_CHECK(constraint_value.has_value())
           << "Constraint evaluation triggered undefined behavior at "
           << FormatDimsAndSyms(dims, syms);
-      if (!interval.Contains(*constraint_value)) return absl::OkStatus();
+      if (!interval.Contains(*constraint_value)) {
+        return absl::OkStatus();
+      }
     }
 
     return callback(dims, syms);
@@ -270,7 +285,7 @@ absl::Status VerifyBijection(const IndexingMap& indexing_map,
           absl::Span<int64_t const> syms) -> absl::Status {
         absl::InlinedVector<int64_t, 4> codomain_point;
         for (auto result : symbolic_map.GetResults()) {
-          auto value = SafeEvaluateSymbolicExpr(result, dims, syms);
+          auto value = SafeEvaluate(result, dims, syms);
           TF_RET_CHECK(value.has_value())
               << "Indexing map evaluation triggered undefined behavior at "
               << FormatDimsAndSyms(dims, syms);
@@ -342,13 +357,13 @@ absl::Status VerifyExprsAreIdentical(
       map,
       [&](absl::Span<int64_t const> dims,
           absl::Span<int64_t const> syms) -> absl::Status {
-        auto reference_value = SafeEvaluateSymbolicExpr(reference, dims, syms);
+        auto reference_value = SafeEvaluate(reference, dims, syms);
         // If the reference value is undefined, there is no meaningful way to
         // compare it to the other value.
         if (!reference_value.has_value()) {
           return absl::OkStatus();
         }
-        auto other_value = SafeEvaluateSymbolicExpr(other, dims, syms);
+        auto other_value = SafeEvaluate(other, dims, syms);
         TF_RET_CHECK(other_value.has_value())
             << "Domain point " << FormatDimsAndSyms(dims, syms)
             << " triggers undefined behavior in `other`.";

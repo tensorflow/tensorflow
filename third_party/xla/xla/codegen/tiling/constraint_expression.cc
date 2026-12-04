@@ -88,9 +88,8 @@ bool IsConstraintSatisfied(const Constraint& constraint,
 
 bool IsConstraintSatisfied(const Constraint& constraint,
                            absl::Span<const int64_t> dim_values) {
-  return IsConstraintSatisfied(
-      constraint,
-      SafeEvaluateSymbolicExpr(constraint.expr, dim_values, /*syms=*/{}));
+  return IsConstraintSatisfied(constraint,
+                               constraint.expr.SafeEvaluate(dim_values));
 }
 
 bool IsConjunctionSatisfied(const ConjointConstraints& conjunction,
@@ -202,8 +201,7 @@ void ConstraintExpression::PrintUnsatisfiedConstraints(
     }
     out << "Unsatisfied conjunction: #" << i << "\n";
     for (const Constraint& constraint : conjunction) {
-      std::optional<int64_t> value =
-          SafeEvaluateSymbolicExpr(constraint.expr, dim_values, /*syms=*/{});
+      std::optional<int64_t> value = constraint.expr.SafeEvaluate(dim_values);
       if (!IsConstraintSatisfied(constraint, value)) {
         out << " -- " << constraint.expr << " in "
             << constraint.interval.ToString() << ". Value: "

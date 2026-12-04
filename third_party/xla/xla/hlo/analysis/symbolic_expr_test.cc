@@ -27,7 +27,6 @@ limitations under the License.
 #include "absl/container/flat_hash_set.h"
 #include "absl/strings/string_view.h"
 #include "llvm/ADT/DenseMap.h"
-#include "llvm/ADT/StringRef.h"
 #include "mlir/IR/AffineExpr.h"
 #include "mlir/IR/MLIRContext.h"
 #include "xla/hlo/analysis/indexing_test_utils.h"
@@ -111,17 +110,15 @@ TEST_F(SymbolicExprTest, SafeEvaluate) {
   SymbolicExpr expr = (((v0 + 42) * v1.min(2).max(0)) / 2).ceilDiv(2);
 
   // Normal execution.
-  EXPECT_EQ(SafeEvaluateSymbolicExpr(expr, {5}, {1}),
-            std::optional<int64_t>(12));
+  EXPECT_EQ(expr.SafeEvaluate({5, 1}), 12);
 
   // Division by zero.
   SymbolicExpr div_by_zero = v0 / 0;
-  EXPECT_EQ(SafeEvaluateSymbolicExpr(div_by_zero, {5}, {}), std::nullopt);
+  EXPECT_EQ(div_by_zero.SafeEvaluate({5}), std::nullopt);
 
   // Overflow in multiplication.
   SymbolicExpr overflow_mul = v0 * 2;
-  EXPECT_EQ(SafeEvaluateSymbolicExpr(overflow_mul,
-                                     {std::numeric_limits<int64_t>::max()}, {}),
+  EXPECT_EQ(overflow_mul.SafeEvaluate({std::numeric_limits<int64_t>::max()}),
             std::nullopt);
 }
 
@@ -130,6 +127,17 @@ TEST_F(SymbolicExprTest, Evaluate_Invalid) {
 
   EXPECT_DEATH(add.Evaluate({5}),
                "Evaluate has not provided a value for VariableID 1.");
+}
+
+using SymbolicExprDeathTest = SymbolicExprTest;
+
+TEST_F(SymbolicExprDeathTest, SafeEvaluateInvalid) {
+  SymbolicExpr add = v0 + v1;
+
+  EXPECT_DEATH(add.SafeEvaluate({5}),
+               "SafeEvaluate has not provided a value for VariableID 1.");
+  EXPECT_DEATH(CreateSymbolicVariable(-1, &ctx).SafeEvaluate({5}),
+               "SafeEvaluate has not provided a value for VariableID -1.");
 }
 
 class SymbolicExprEvaluateDivModTest
