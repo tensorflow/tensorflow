@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <cstdint>
 #include <functional>
+#include <iterator>
 #include <memory>
 #include <string>
 #include <utility>
@@ -30,12 +31,17 @@ limitations under the License.
 #include "xla/backends/gpu/runtime/async_execution.h"
 #include "xla/backends/gpu/runtime/collective_params.h"
 #include "xla/backends/gpu/runtime/command.h"
+#include "xla/backends/gpu/runtime/command_state.h"
 #include "xla/backends/gpu/runtime/execution_stream_id.h"
 #include "xla/backends/gpu/runtime/thunk.h"
 #include "xla/backends/gpu/runtime/thunk.pb.h"
 #include "xla/backends/gpu/runtime/thunk_executor.h"
+#include "xla/backends/gpu/runtime/traced_command_buffer.h"
+#include "xla/debug_options_flags.h"
 #include "xla/stream_executor/command_buffer.h"
+#include "xla/stream_executor/platform.h"
 #include "xla/stream_executor/stream.h"
+#include "xla/stream_executor/trace_command_buffer_factory.h"
 #include "xla/util.h"
 
 namespace xla::gpu {
@@ -72,7 +78,7 @@ bool IsCommunicationThunk(const Thunk* thunk) {
 AsyncStartThunk::AsyncStartThunk(ThunkInfo thunk_info,
                                  ExecutionStreamId execution_stream_id,
                                  ThunkSequence thunks, int devices_per_host)
-    : Thunk(Thunk::kAsyncStart, std::move(thunk_info)),
+    : Command(Thunk::kAsyncStart, std::move(thunk_info)),
       execution_stream_id_(execution_stream_id),
       executor_(std::move(thunks)),
       async_execution_(std::make_shared<AsyncExecution>(this->thunk_info(),
@@ -81,7 +87,7 @@ AsyncStartThunk::AsyncStartThunk(ThunkInfo thunk_info,
 AsyncStartThunk::AsyncStartThunk(
     ThunkInfo thunk_info, ExecutionStreamId execution_stream_id,
     ThunkSequence thunks, std::shared_ptr<AsyncExecution> async_execution)
-    : Thunk(Thunk::kAsyncStart, std::move(thunk_info)),
+    : Command(Thunk::kAsyncStart, std::move(thunk_info)),
       execution_stream_id_(execution_stream_id),
       executor_(std::move(thunks)),
       async_execution_(std::move(async_execution)) {}
@@ -172,7 +178,138 @@ absl::Status AsyncStartThunk::ExecuteOnStream(const ExecuteParams& params) {
   ABSL_ASSIGN_OR_RETURN(auto guard,
                    async_execution_->Start(params.execution_scoped_state,
                                            params.stream, async_stream));
-  return executor_.ExecuteOnStream(params.WithComputeStream(async_stream));
+  return ExecuteNestedOnStream(params, async_stream);
+}
+
+absl::Status AsyncStartThunk::ExecuteNestedOnStream(const ExecuteParams& params,
+                                                    se::Stream* stream,
+                                                    bool track_execution) {
+  if (stream == nullptr) {
+    return InvalidArgument("Async nested execution stream must not be null");
+  }
+  ExecuteParams nested_params = params.WithComputeStream(stream);
+  return track_execution
+             ? executor_.ExecuteOnStream(nested_params)
+             : executor_.ExecuteOnStreamWithoutTracking(nested_params);
+}
+
+Thunk::BufferUses AsyncStartThunk::buffer_uses() const {
+  if (!execution_stream_id_.is_locality_domain()) {
+    return {};
+  }
+  BufferUses uses;
+  for (const std::unique_ptr<Thunk>& thunk : executor_.thunks()) {
+    thunk->Walk([&](const Thunk* nested) {
+      BufferUses nested_uses = nested->buffer_uses();
+      uses.insert(uses.end(), std::make_move_iterator(nested_uses.begin()),
+                  std::make_move_iterator(nested_uses.end()));
+    });
+  }
+  return uses;
+}
+
+bool AsyncStartThunk::requires_update_on_execute() const {
+  if (!execution_stream_id_.is_locality_domain()) {
+    return false;
+  }
+  bool requires_update = false;
+  for (const std::unique_ptr<Thunk>& thunk : executor_.thunks()) {
+    thunk->Walk([&](const Thunk* nested) {
+      if (const auto* command = dynamic_cast<const Command*>(nested)) {
+        requires_update |= command->requires_update_on_execute();
+      }
+    });
+  }
+  return requires_update;
+}
+
+absl::Status AsyncStartThunk::WalkNestedCommands(CommandWalker callback) {
+  return executor_.thunks().WalkNested([&](Thunk* nested) -> absl::Status {
+    if (auto* command = dynamic_cast<Command*>(nested)) {
+      return callback(command);
+    }
+    return absl::OkStatus();
+  });
+}
+
+// TODO(keshavb): Support per-node green-context binding in CudaCommandBuffer
+// (via cuCtxFromGreenCtx) and lower locality-domain AsyncStartThunks via a
+// nested CommandExecutor so each wrapped thunk uses its own Record()
+// implementation instead of whole-region stream capture.
+absl::StatusOr<const se::CommandBuffer::Command*> AsyncStartThunk::Record(
+    const Thunk::ExecuteParams& execute_params,
+    const RecordParams& record_params, RecordAction record_action,
+    se::CommandBuffer* command_buffer) {
+  if (!execution_stream_id_.is_locality_domain()) {
+    return Unimplemented(
+        "AsyncStartThunk::Record is only supported for locality domains");
+  }
+  LocalityDomainStreamId locality_domain_id =
+      execution_stream_id_.locality_domain_id();
+  auto stream_it =
+      execute_params.locality_domain_streams.find(locality_domain_id);
+  if (stream_it == execute_params.locality_domain_streams.end()) {
+    return InvalidArgument(
+        "No command-buffer trace stream for locality domain %d",
+        locality_domain_id.value());
+  }
+  se::Stream* locality_stream = stream_it->second;
+  if (locality_stream == nullptr) {
+    return InvalidArgument(
+        "Null command-buffer trace stream for locality domain %d",
+        locality_domain_id.value());
+  }
+  if (execute_params.stream == nullptr ||
+      locality_stream->parent() != execute_params.stream->parent()) {
+    return FailedPrecondition(
+        "Locality-domain command buffer stream belongs to a different "
+        "executor for locality domain %d",
+        locality_domain_id.value());
+  }
+
+  auto trace = [&](se::Stream* capture_stream) {
+    return ExecuteNestedOnStream(execute_params, capture_stream,
+                                 /*track_execution=*/false);
+  };
+  se::CommandBuffer* child = nullptr;
+  if (requires_update_on_execute()) {
+    struct UncachedChildState : public CommandState {
+      std::unique_ptr<se::CommandBuffer> command_buffer;
+    };
+    auto* state = record_params.state.GetOrCreate<UncachedChildState>(
+        this, command_buffer);
+    ABSL_ASSIGN_OR_RETURN(state->command_buffer,
+                     se::TraceCommandBufferFactory::Create(
+                         locality_stream->parent(), locality_stream,
+                         std::move(trace), se::CommandBuffer::Mode::kNested));
+    if (priority() != se::StreamPriority::Default) {
+      ABSL_RETURN_IF_ERROR(state->command_buffer->SetPriority(priority()));
+    }
+    child = state->command_buffer.get();
+  } else {
+    TracedCommandBuffer* traced =
+        record_params.state.GetOrCreate<TracedCommandBuffer>(
+            this, command_buffer, [&] {
+              const auto& debug_options = xla::GetDebugOptionsFromFlags();
+              return std::make_unique<TracedCommandBuffer>(
+                  this, buffer_uses(),
+                  debug_options.xla_cmd_buffer_trace_cache_size());
+            });
+    ABSL_ASSIGN_OR_RETURN(
+        child, traced->GetOrTraceCommandBuffer(
+                   execute_params.buffer_allocations, locality_stream->parent(),
+                   locality_stream, trace, priority()));
+  }
+
+  if (auto* create = std::get_if<RecordCreate>(&record_action)) {
+    return command_buffer->CreateChildCommand(*child, create->dependencies);
+  }
+  if (auto* update = std::get_if<RecordUpdate>(&record_action)) {
+    ABSL_RETURN_IF_ERROR(
+        command_buffer->UpdateChildCommand(update->command, *child));
+    return update->command;
+  }
+  return Internal("Invalid locality-domain command record action");
 }
 
 absl::Status AsyncStartThunk::WalkNested(Walker pre_order, Walker post_order) {

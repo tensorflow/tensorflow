@@ -60,6 +60,7 @@ limitations under the License.
 #include "xla/backends/gpu/runtime/collective_params.h"
 #include "xla/backends/gpu/runtime/command_buffer_conversion_pass.h"
 #include "xla/backends/gpu/runtime/command_buffer_requests.h"
+#include "xla/backends/gpu/runtime/dynamic_slice_fusion_v2_thunk.h"
 #include "xla/backends/gpu/runtime/execution_stream_id.h"
 #include "xla/backends/gpu/runtime/gpu_executable_buffer_allocator.h"
 #include "xla/backends/gpu/runtime/gpu_executable_run_options.h"
@@ -297,22 +298,11 @@ ProvisionLocalityDomainStreams(
 using ::tsl::profiler::ScopedAnnotation;
 
 // Returns the number of additional streams to allocate for a `GpuExecutable`.
-static GpuExecutable::NumAdditionalStreams GetNumAdditionalStreams(
-    ThunkExecutor& executor, const DebugOptions& opts) {
-  // First initialize based on what was requested via the DebugOptions.
-  int compute = opts.xla_gpu_executable_num_compute_streams();
-  int comm = opts.xla_gpu_executable_num_communication_streams();
-
-  // Clamp explicitly requested stream counts to non-negative values.
-  compute = std::max(0, compute);
-  comm = std::max(0, comm);
-  bool need_d2h_stream = false;
-  bool need_h2d_stream = false;
-  absl::flat_hash_set<LocalityDomainStreamId> locality_domains;
-
-  // Then traverse all thunks to see if anyone requested more streams. This
-  // also sizes sparse collective-domain stream pools from their assigned IDs.
-  for (const auto& thunk : executor.thunks()) {
+static void CollectAdditionalStreams(
+    const ThunkSequence& thunks, int& compute, int& comm, bool& need_d2h_stream,
+    bool& need_h2d_stream,
+    absl::flat_hash_set<LocalityDomainStreamId>& locality_domains) {
+  for (const auto& thunk : thunks) {
     thunk->Walk([&](Thunk* nested) {
       if (auto* async_start = dynamic_cast<AsyncStartThunk*>(nested)) {
         ExecutionStreamId id = async_start->execution_stream_id();
@@ -329,9 +319,35 @@ static GpuExecutable::NumAdditionalStreams GetNumAdditionalStreams(
         } else if (id.is_locality_domain()) {
           locality_domains.insert(id.locality_domain_id());
         }
+      } else if (nested->kind() == Thunk::kDynamicSliceFusion) {
+        // DynamicSliceFusionV2Thunk hides embedded thunks from Thunk::Walk.
+        const auto& dynamic_slice =
+            static_cast<const DynamicSliceFusionV2Thunk&>(*nested);
+        CollectAdditionalStreams(dynamic_slice.thunks(), compute, comm,
+                                 need_d2h_stream, need_h2d_stream,
+                                 locality_domains);
       }
     });
   }
+}
+
+static GpuExecutable::NumAdditionalStreams GetNumAdditionalStreams(
+    ThunkExecutor& executor, const DebugOptions& opts) {
+  // First initialize based on what was requested via the DebugOptions.
+  int compute = opts.xla_gpu_executable_num_compute_streams();
+  int comm = opts.xla_gpu_executable_num_communication_streams();
+
+  // Clamp explicitly requested stream counts to non-negative values.
+  compute = std::max(0, compute);
+  comm = std::max(0, comm);
+  bool need_d2h_stream = false;
+  bool need_h2d_stream = false;
+  absl::flat_hash_set<LocalityDomainStreamId> locality_domains;
+
+  // Then traverse all thunks to see if anyone requested more streams. This
+  // also sizes sparse collective-domain stream pools from their assigned IDs.
+  CollectAdditionalStreams(executor.thunks(), compute, comm, need_d2h_stream,
+                           need_h2d_stream, locality_domains);
 
   std::vector<LocalityDomainStreamId> sorted_locality_domains(
       locality_domains.begin(), locality_domains.end());
@@ -1082,6 +1098,7 @@ absl::Status GpuExecutable::ExecuteThunksImpl(
         persistent_alloc_indices,
         &command_buffer_requests,
         &ffi_kernel_registry};
+    initialize_params.locality_domain_streams = locality_domain_streams;
 
     tsl::profiler::TraceMe trace_initialize("Thunks::Initialize");
     ABSL_RETURN_IF_ERROR(thunk_executor.Initialize(initialize_params));
