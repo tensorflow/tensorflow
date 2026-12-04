@@ -1450,15 +1450,19 @@ absl::StatusOr<Literal> MaterializeSparseOperand(
     const SparsityConfig::TensorSparsityConfig& config) {
   int64_t dim = config.dimension();
   int64_t block_size = config.block_size();
+  int64_t stride = config.stride();
   TF_RET_CHECK(config.num_non_zero() == 1)
       << "Only 1:N sparsity is currently supported.";
-  TF_RET_CHECK(config.stride() == 1)
-      << "Strided sparsity is not supported yet.";
   TF_RET_CHECK(dim >= 0 && dim < values.shape().dimensions().size())
       << "Invalid sparsity dimension: " << dim << ", must be in [0, "
       << values.shape().dimensions().size() << ")";
   TF_RET_CHECK(block_size > 0)
       << "block_size must be strictly positive in SparsityConfig.";
+  TF_RET_CHECK(stride > 0)
+      << "stride must be strictly positive in SparsityConfig.";
+  TF_RET_CHECK(values.shape().dimensions(dim) % stride == 0)
+      << "Sparse dimension size " << values.shape().dimensions(dim)
+      << " must be a multiple of stride " << stride;
   TF_RET_CHECK(ShapeUtil::SameDimensions(values.shape(), indices.shape()))
       << "Values shape " << ShapeUtil::HumanString(values.shape())
       << " must have the same dimensions as indices shape "
@@ -1503,7 +1507,10 @@ absl::StatusOr<Literal> MaterializeSparseOperand(
             }
             absl::InlinedVector<int64_t, 8> out_index(sparse_index.begin(),
                                                       sparse_index.end());
-            out_index[dim] = sparse_index[dim] * block_size + position_in_block;
+            const int64_t block = sparse_index[dim] / stride;
+            const int64_t offset_in_block = sparse_index[dim] % stride;
+            out_index[dim] = (block * block_size + position_in_block) * stride +
+                             offset_in_block;
             dense.Set<NativeT>(out_index, val);
           });
           if (!status.ok()) {

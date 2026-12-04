@@ -954,6 +954,60 @@ TEST_F(LiteralUtilTest, MaterializeSparseOperandInvalidConfigReturnsError) {
                    .ok());
 }
 
+TEST_F(LiteralUtilTest, MaterializeSparseOperandStridedReturnsDense) {
+  ASSERT_OK_AND_ASSIGN(
+      Literal dense,
+      MaterializeSparseOperand(
+          LiteralUtil::CreateR2<float>({{1.0f, 2.0f, 3.0f, 4.0f}}),
+          LiteralUtil::CreateR2<int32_t>({{0, 3, 1, 2}}),
+          tsl::proto_testing::ParseTextProtoOrDie<
+              SparsityConfig::TensorSparsityConfig>(R"pb(
+            dimension: 1
+            block_size: 4
+            num_non_zero: 1
+            stride: 2
+          )pb")));
+  Literal expected = LiteralUtil::CreateFromDimensions(F32, {1, 16});
+  expected.PopulateWithValue(0.0f);
+  expected.Set<float>({0, 0}, 1.0f);
+  expected.Set<float>({0, 7}, 2.0f);
+  expected.Set<float>({0, 10}, 3.0f);
+  expected.Set<float>({0, 13}, 4.0f);
+  EXPECT_EQ(dense, expected);
+}
+
+TEST_F(LiteralUtilTest, MaterializeSparseOperandInvalidStrideReturnsError) {
+  absl::StatusOr<Literal> non_divisible = MaterializeSparseOperand(
+      LiteralUtil::CreateR2<float>({{1.0f, 2.0f, 3.0f}}),
+      LiteralUtil::CreateR2<int32_t>({{0, 1, 2}}),
+      tsl::proto_testing::ParseTextProtoOrDie<
+          SparsityConfig::TensorSparsityConfig>(R"pb(
+        dimension: 1
+        block_size: 4
+        num_non_zero: 1
+        stride: 2
+      )pb"));
+  EXPECT_EQ(non_divisible.status().code(), absl::StatusCode::kInternal);
+  EXPECT_THAT(non_divisible.status().message(),
+              ::testing::HasSubstr("must be a multiple of stride"));
+
+  // Proto3 scalar `stride` defaults to 0 when unset; reject non positive
+  // strides explicitly to guard against division by zero.
+  absl::StatusOr<Literal> zero_stride =
+      MaterializeSparseOperand(LiteralUtil::CreateR2<float>({{1.0f, 2.0f}}),
+                               LiteralUtil::CreateR2<int32_t>({{0, 1}}),
+                               tsl::proto_testing::ParseTextProtoOrDie<
+                                   SparsityConfig::TensorSparsityConfig>(R"pb(
+                                 dimension: 1
+                                 block_size: 4
+                                 num_non_zero: 1
+                                 stride: 0
+                               )pb"));
+  EXPECT_EQ(zero_stride.status().code(), absl::StatusCode::kInternal);
+  EXPECT_THAT(zero_stride.status().message(),
+              ::testing::HasSubstr("stride must be strictly positive"));
+}
+
 TEST_F(LiteralUtilTest, IsAllFloat) {
   // IsAllFloat always returns false when the literal is not floating-point.
   EXPECT_FALSE(LiteralUtil::CreateR0<bool>(false).IsAllFloat(0));
