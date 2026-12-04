@@ -1261,8 +1261,6 @@ TEST(PjRtClientTest, ChunkedLinearizeAndDelinearizeRoundTrip) {
     device_shape.mutable_layout()->set_element_size_in_bits(0);
     SCOPED_TRACE(device_shape.ToString(true));
 
-    const int64_t test_packing =
-        tc.tiles.size() == 2 ? tc.tiles[1].dimension(0) : 1;
     std::shared_ptr<TransposePlan> lin_plan =
         common_client->CreateChunkedTransposePlan(
             /*is_h2d=*/true, host_shape, /*host_byte_strides=*/std::nullopt,
@@ -1310,30 +1308,20 @@ TEST(PjRtClientTest, ChunkedLinearizeAndDelinearizeRoundTrip) {
         common_client->CreateChunkedTransposePlan(
             /*is_h2d=*/false, host_shape, /*host_byte_strides=*/std::nullopt,
             device_shape);
-    const absl::Span<const int64_t> dev_m2m =
-        device_shape.layout().minor_to_major();
-    const int64_t host_minor = host_shape.layout().minor_to_major(0);
-    const bool supported_minor_dim =
-        host_minor == dev_m2m[0] ||
-        (dev_m2m.size() >= 2 && host_minor == dev_m2m[1]);
-    if (test_packing > 1 && !supported_minor_dim) {
-      EXPECT_EQ(delin_plan, nullptr);
-    } else {
-      ASSERT_NE(delin_plan, nullptr);
-      const int delin_chunks = delin_plan->Parallelism();
-      EXPECT_GT(delin_chunks, 1);
-      EXPECT_EQ(delin_plan->InputChunkOffsetBytes(delin_chunks - 1) +
-                    delin_plan->InputChunkSizeBytes(delin_chunks - 1),
-                array_bytes);
-      ASSERT_OK_AND_ASSIGN(Literal delin_literal, Literal::Make(host_shape));
-      for (int i = 0; i < delin_chunks; ++i) {
-        delin_plan->ExecuteChunk(
-            i, actual.data() + delin_plan->InputChunkOffsetBytes(i),
-            delin_literal.untyped_data(),
-            /*input_is_global=*/false, /*output_is_global=*/true);
-      }
-      EXPECT_TRUE(LiteralTestUtil::Equal(src_literal, delin_literal));
+    ASSERT_NE(delin_plan, nullptr);
+    const int delin_chunks = delin_plan->Parallelism();
+    EXPECT_GT(delin_chunks, 1);
+    EXPECT_EQ(delin_plan->InputChunkOffsetBytes(delin_chunks - 1) +
+                  delin_plan->InputChunkSizeBytes(delin_chunks - 1),
+              array_bytes);
+    ASSERT_OK_AND_ASSIGN(Literal delin_literal, Literal::Make(host_shape));
+    for (int i = 0; i < delin_chunks; ++i) {
+      delin_plan->ExecuteChunk(
+          i, actual.data() + delin_plan->InputChunkOffsetBytes(i),
+          delin_literal.untyped_data(),
+          /*input_is_global=*/false, /*output_is_global=*/true);
     }
+    EXPECT_TRUE(LiteralTestUtil::Equal(src_literal, delin_literal));
 
     if (tc.run_device_round_trip) {
       for (PjRtClient::HostBufferSemantics semantics :

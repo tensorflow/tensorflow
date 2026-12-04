@@ -178,12 +178,6 @@ TiledLinearizer::CreateChunkedTransposePlan(
       plan_dims.push_back(dims[*it]);
     }
     absl::Span<int64_t const> host_m2m = host_shape.layout().minor_to_major();
-    // TODO(phawkins): Lift this restriction once `TransposePlan` adds
-    // two-stage vectorized kernels for 3D-rotated packed layouts.
-    if (packing_factor > 1 && host_m2m[0] != minor_to_major[0] &&
-        host_m2m[0] != minor_to_major[1]) {
-      return nullptr;
-    }
     for (auto it = host_m2m.rbegin(); it != host_m2m.rend(); ++it) {
       permutation.push_back(logical_to_phys[*it]);
     }

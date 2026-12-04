@@ -988,6 +988,38 @@ constexpr bool CanUseInterleaveKernel(bool is_deinterleave, int elem_bits,
   return faster && padded >= 8 && elems * elem_bytes >= 8;
 }
 
+Plan MakeInterleaveStrip(int elem_bits, int elem_size, int k, int a_elems,
+                         int b_elems, int64_t b_da_bits,
+                         std::optional<uint8_t> tile_padding) {
+  if (b_elems == k) {
+    return Plan::MakeInterleave(elem_bits, k, a_elems, ToBytes(b_da_bits));
+  }
+  const int64_t row_bytes = int64_t{a_elems} * elem_size;
+  const int64_t row_bits = row_bytes * 8;
+  Plan gather = Plan::MakeSeq(
+      Plan::MakeLoop(b_elems, b_da_bits, row_bits, Plan::MakeCopy1D(row_bytes)),
+      Plan::MakeOffset(0, int64_t{b_elems} * row_bits,
+                       Plan::MakeFill1D(int64_t{k - b_elems} * row_bits,
+                                        tile_padding.value_or(0))));
+  return Plan::MakePipe(
+      int64_t{k} * row_bytes, std::move(gather),
+      Plan::MakeInterleave(elem_bits, k, a_elems, row_bytes),
+      tile_padding.has_value() ? int64_t{a_elems} * k * elem_bits : 0);
+}
+
+Plan MakeDeinterleaveStrip(int elem_bits, int elem_size, int k, int a_elems,
+                           int b_elems, int64_t a_db_bits) {
+  if (a_elems == k) {
+    return Plan::MakeDeinterleave(elem_bits, k, b_elems, ToBytes(a_db_bits));
+  }
+  const int64_t row_bytes = int64_t{b_elems} * elem_size;
+  return Plan::MakePipe(
+      int64_t{k} * row_bytes,
+      Plan::MakeDeinterleave(elem_bits, k, b_elems, row_bytes),
+      Plan::MakeLoop(a_elems, row_bytes * 8, a_db_bits,
+                     Plan::MakeCopy1D(row_bytes)));
+}
+
 // If `axes` is a `k`-way interleave where `Interleave<elem_bits, k>` beats
 // `Transpose2D` (`a` steps in B by `k` elements, `a.db_bits == k * dst_bits`,
 // and `b` supplies the `k` rows or `< k` valid rows of a `k`-row output tile),
@@ -1028,28 +1060,14 @@ std::optional<Plan> TryEmitInterleave(int elem_bits, int elem_size,
                                        a_elems, b_elems, lda,
                                        ToBytes(axes.a.db_bits));
         }
-        const uint8_t pad_byte = tile_padding.value_or(0);
         const int64_t max_cols = std::min<int64_t>(
             a_elems, kMaxPartialStripScratchBytes / (int64_t{k} * elem_size));
-        return Tile1D(
-            a_elems, max_cols, max_cols * elem_size * 8,
-            max_cols * axes.a.db_bits, [&](int cols) {
-              const int64_t row_bytes = int64_t{cols} * elem_size;
-              const int64_t row_bits = row_bytes * 8;
-              Plan gather_and_pad = Plan::MakeSeq(
-                  Plan::MakeLoop(b_elems, axes.b.da_bits, row_bits,
-                                 Plan::MakeCopy1D(row_bytes)),
-                  Plan::MakeOffset(
-                      0, int64_t{b_elems} * row_bits,
-                      Plan::MakeFill1D(int64_t{k - b_elems} * row_bits,
-                                       pad_byte)));
-              const int64_t padded_b_bits =
-                  tile_padding.has_value() ? int64_t{cols} * k * dst_bits : 0;
-              return Plan::MakePipe(
-                  int64_t{k} * row_bytes, std::move(gather_and_pad),
-                  Plan::MakeInterleave(elem_bits, k, cols, row_bytes),
-                  padded_b_bits);
-            });
+        return Tile1D(a_elems, max_cols, max_cols * elem_size * 8,
+                      max_cols * axes.a.db_bits, [&](int cols) {
+                        return MakeInterleaveStrip(
+                            elem_bits, elem_size, k, cols, b_elems,
+                            axes.b.da_bits, tile_padding);
+                      });
       });
 }
 
@@ -1085,16 +1103,147 @@ std::optional<Plan> TryEmitDeinterleave(int elem_bits, int elem_size,
         }
         const int64_t max_cols = std::min<int64_t>(
             b_elems, kMaxPartialStripScratchBytes / (int64_t{k} * elem_size));
-        return Tile1D(
-            b_elems, max_cols, max_cols * axes.b.da_bits,
-            max_cols * elem_size * 8, [&](int cols) {
-              const int64_t row_bytes = int64_t{cols} * elem_size;
-              return Plan::MakePipe(
-                  int64_t{k} * row_bytes,
-                  Plan::MakeDeinterleave(elem_bits, k, cols, row_bytes),
-                  Plan::MakeLoop(a_elems, row_bytes * 8, axes.a.db_bits,
-                                 Plan::MakeCopy1D(row_bytes)));
-            });
+        return Tile1D(b_elems, max_cols, max_cols * axes.b.da_bits,
+                      max_cols * elem_size * 8, [&](int cols) {
+                        return MakeDeinterleaveStrip(elem_bits, elem_size, k,
+                                                     a_elems, cols,
+                                                     axes.a.db_bits);
+                      });
+      });
+}
+
+// Three-loop two-stage interleave/deinterleave `Loop(c, Loop(a, Loop(b, ...)))`
+// (or with `a` and `b` swapped) when one side ends with a small `k`-element
+// axis (`k` in {2, 4} forming <= 8-byte words, or `32 / bits` for sub-byte)
+// preceded by a third axis `c` (`c.count >= 8`) rather than the other side's
+// stride-1 axis:
+//
+// 1. `[k, C, A] -> [A, C, k]` (`c.db_bits == k * out_bits`, `a.count >= 8`):
+//    interleave `k` rows into `[c_elems, a_elems]` scratch words, then
+//    `Transpose2D` those words into B (and symmetrically `Transpose2D` +
+//    `Deinterleave` for `[B, C, k] -> [k, C, B]` when `b.count >= 8`):
+//      // bf16[2, 16, 16] -> [16, 16, 2]:
+//      Loop(16, da=256b, db=32b,
+//        Loop(16, da=16b, db=512b, Loop(2, da=4096b, db=16b, Copy1D(2))))
+//      -> Pipe(1024, Loop(16, da=256b, db=512b, Interleave<16, 2>(16, 512)),
+//                    Transpose2D<4>(a_elems=16, b_elems=16, lda=64, ldb=64))
+//
+// 2. `[bk, C, ak] -> [ak, C, bk]` when the other inner axis is also small (e.g.
+//    RGB `3`) and immediately precedes `c`: `Deinterleave` + `Interleave` along
+//    `c` through `[ak, bk, c_elems]` scratch:
+//      // u8[4, 64, 3] -> [3, 64, 4]:
+//      Loop(64, da=24b, db=32b,
+//        Loop(3, da=8b, db=2048b, Loop(4, da=1536b, db=8b, Copy1D(1))))
+//      -> Pipe(768, Loop(4, da=1536b, db=512b, Deinterleave<8, 3>(64, 256)),
+//                   Loop(3, da=2048b, db=2048b, Interleave<8, 4>(64, 64)))
+std::optional<Plan> TryEmitStaged3D(int in_bits, int out_bits,
+                                    const LoopSpec& c, const LoopSpec& a,
+                                    const LoopSpec& b, bool a_is_tiled,
+                                    bool b_is_tiled,
+                                    std::optional<uint8_t> tile_padding) {
+  const int elem_bytes = std::max(in_bits, out_bits) / 8;
+  auto match_k = [](bool deint, int bits, int64_t c_stride, const LoopSpec& kl,
+                    const LoopSpec& ml, int64_t m_stride, bool k_tiled) {
+    const int64_t k =
+        (c_stride > 0 && c_stride % bits == 0) ? c_stride / bits : 0;
+    const bool valid_k = bits < 8 ? (k * bits == kSubbyteWordBits)
+                                  : ((k == 2 || k == 4) && k * bits <= 64);
+    return (valid_k &&
+            (kl.count == k ||
+             (k_tiled && kl.count < k && kl.padded_count == k)) &&
+            !(m_stride == c_stride &&
+              CanUseInterleaveKernel(deint, bits, k, ml.count,
+                                     ml.padded_count)))
+               ? static_cast<int>(k)
+               : 0;
+  };
+  int bk = in_bits >= 8 ? match_k(false, out_bits, c.db_bits, b, a, a.db_bits,
+                                  b_is_tiled)
+                        : 0;
+  if (bk > 0 && b.count < bk && out_bits >= 8 && !tile_padding.has_value()) {
+    bk = 0;
+  }
+  int ak = out_bits >= 8
+               ? match_k(true, in_bits, c.da_bits, a, b, b.da_bits, a_is_tiled)
+               : 0;
+  const int ae = static_cast<int>(a.count);
+  const int be = static_cast<int>(b.count);
+  auto tile_2d = [&](const LoopSpec& m, int w, auto emit) {
+    const int64_t blk = std::min(16, kMaxOuterBlockSizeBytes / w);
+    return Tile1D(c.count, blk, blk * c.da_bits, blk * c.db_bits, [&](int cn) {
+      return Tile1D(
+          m.count, blk, blk * m.da_bits, blk * m.db_bits, [&](int mn) {
+            const int bs =
+                std::get<0>(ChooseTransposeTileSizes(w, mn, cn, 1, 1));
+            return emit(cn, mn, int64_t{mn} * w, bs);
+          });
+    });
+  };
+  if (bk > 0 && a.count >= 8) {
+    const int w = static_cast<int>(c.db_bits / 8);
+    return tile_2d(a, w, [&](int cn, int an, int64_t tmp, int bs) {
+      const int64_t padded_b =
+          (be < bk && tile_padding.has_value() &&
+           (an == 1 || a.db_bits == int64_t{cn} * c.db_bits))
+              ? int64_t{an} * cn * c.db_bits
+              : 0;
+      return Plan::MakePipe(
+          int64_t{cn} * tmp,
+          Plan::MakeLoop(cn, c.da_bits, tmp * 8,
+                         MakeInterleaveStrip(out_bits, elem_bytes, bk, an, be,
+                                             b.da_bits, tile_padding)),
+          Plan::MakeTranspose2D(w, bs, an, cn, tmp, ToBytes(a.db_bits)),
+          padded_b);
+    });
+  }
+  if (ak > 0 && b.count >= 8) {
+    const int w = static_cast<int>(c.da_bits / 8);
+    return tile_2d(b, w, [&](int cn, int bn, int64_t tmp, int bs) {
+      return Plan::MakePipe(
+          int64_t{cn} * tmp,
+          Plan::MakeTranspose2D(w, bs, cn, bn, ToBytes(b.da_bits), tmp),
+          Plan::MakeLoop(cn, tmp * 8, c.db_bits,
+                         MakeDeinterleaveStrip(in_bits, elem_bytes, ak, ae, bn,
+                                               a.db_bits)));
+    });
+  }
+  if (bk > 0 && c.da_bits == a.count * in_bits &&
+      DeinterleaveKernelIsFaster(elem_bytes, a.count)) {
+    ak = ae;
+  } else if (ak > 0 && c.db_bits == b.count * out_bits &&
+             InterleaveKernelIsFaster(elem_bytes, b.count)) {
+    bk = be;
+  } else {
+    return std::nullopt;
+  }
+  const int64_t c_blk = std::min<int64_t>(
+      64, kMaxPartialStripScratchBytes / (int64_t{ak} * bk * elem_bytes));
+  return Tile1D(
+      c.count, c_blk, c_blk * c.da_bits, c_blk * c.db_bits, [&](int c_n) {
+        const int64_t row = int64_t{c_n} * elem_bytes;
+        const int64_t plane = int64_t{bk} * row;
+        Plan step1 =
+            Plan::MakeLoop(be, b.da_bits, row * 8,
+                           Plan::MakeDeinterleave(in_bits, ak, c_n, plane));
+        if (be < bk) {
+          step1 = Plan::MakeSeq(
+              std::move(step1),
+              Plan::MakeLoop(ae, 0, plane * 8,
+                             Plan::MakeOffset(
+                                 0, int64_t{be} * row * 8,
+                                 Plan::MakeFill1D(int64_t{bk - be} * row * 8,
+                                                  tile_padding.value_or(0)))));
+        }
+        const int64_t padded_b =
+            (be < bk && tile_padding.has_value() &&
+             (ae == 1 || a.db_bits == int64_t{c_n} * c.db_bits))
+                ? int64_t{ae} * c_n * c.db_bits
+                : 0;
+        return Plan::MakePipe(
+            int64_t{ak} * plane, std::move(step1),
+            Plan::MakeLoop(ae, plane * 8, a.db_bits,
+                           Plan::MakeInterleave(out_bits, bk, c_n, row)),
+            padded_b);
       });
 }
 
@@ -1420,7 +1569,9 @@ void DropRedundantFills(std::vector<Plan>& parts, uint8_t pad_byte) {
 //        - `PackSubbyte` / `UnpackSubbyte` / `ConvertEf57Elem` -> sub-byte
 //          `Interleave`/`Deinterleave` when the pack width is 32 bits, or a
 //          `Pipe` through an L1 scratch tile pairing row-wise conversion with
-//          `Transpose2D`.
+//          `Transpose2D` (and three-loop `Loop(c, Loop(x, Loop(y, leaf)))` ->
+//          two-stage `Pipe` via `TryEmitStaged3D` when `c` separates a small
+//          `k`-element packed axis from the other inner axis).
 //
 //      When a partial tile or fused tile padding puts an `Offset` or `Seq`
 //      between `x` and `y` (such as `Loop(x, Seq(Loop(y, leaf), tail))`),
@@ -1587,8 +1738,39 @@ struct PlanOptimizer {
     return std::nullopt;
   }
 
-  // Pass 1: bottom-up traversal matching `Loop(x, Loop(y, leaf))` (directly or
-  // through `SinkLoop` across an intervening `Offset`/`Seq`).
+  std::optional<Plan> TryLowerStaged(const LoopSpec& c, const LoopSpec& x,
+                                     const LoopSpec& y,
+                                     const Plan& leaf) const {
+    int in_bits = 0;
+    int out_bits = 0;
+    if (const auto* copy = std::get_if<Plan::Copy1D>(&leaf.node);
+        copy != nullptr && copy->bytes <= 4 &&
+        std::has_single_bit(static_cast<uint64_t>(copy->bytes))) {
+      in_bits = out_bits = static_cast<int>(copy->bytes * 8);
+    } else if (const auto* p = std::get_if<Plan::PackSubbyte>(&leaf.node);
+               p != nullptr && p->elems == 1) {
+      in_bits = 8;
+      out_bits = p->bits_per_element;
+    } else if (const auto* u = std::get_if<Plan::UnpackSubbyte>(&leaf.node);
+               u != nullptr && u->elems == 1) {
+      in_bits = u->bits_per_element;
+      out_bits = 8;
+    } else {
+      return std::nullopt;
+    }
+    if (std::optional<TransposeAxes> axes =
+            MatchAxes(x, y, in_bits, out_bits)) {
+      return TryEmitStaged3D(in_bits, out_bits, c, axes->a, axes->b, a_is_tiled,
+                             b_is_tiled, tile_padding);
+    }
+    return std::nullopt;
+  }
+
+  // Pass 1 (bottom-up): sinks transpose loops past intervening `Offset`/`Seq`
+  // nodes via `SinkLoop`, rewriting three-loop `Loop(c, Loop(x, Loop(y,
+  // leaf)))` nests into two-stage `Pipe`s (`TryLowerStaged`) and deferring
+  // surviving two-loop `Loop(x, Loop(y, leaf))` pairs to `LowerLeftovers` so an
+  // enclosing `c` loop can fuse with them first.
   Plan Optimize(Plan plan) const {
     if (auto* off = std::get_if<Plan::Offset>(&plan.node)) {
       return Plan::MakeOffset(off->da_bits, off->db_bits,
@@ -1603,9 +1785,19 @@ struct PlanOptimizer {
     if (auto* loop = std::get_if<Plan::Loop>(&plan.node)) {
       const LoopSpec x = SpecOf(*loop);
       Plan body = Optimize(std::move(*loop->body));
-      auto pair_with_x = [&](const Plan& sub) -> std::optional<Plan> {
+      auto pair_with_x = [&](Plan& sub) -> std::optional<Plan> {
         const auto* y = std::get_if<Plan::Loop>(&sub.node);
-        return y ? TryLowerTranspose(x, SpecOf(*y), *y->body) : std::nullopt;
+        if (y == nullptr) {
+          return std::nullopt;
+        }
+        if (const auto* z = std::get_if<Plan::Loop>(&y->body->node)) {
+          return x.count >= 8
+                     ? TryLowerStaged(x, SpecOf(*y), SpecOf(*z), *z->body)
+                     : std::nullopt;
+        }
+        return TryLowerTranspose(x, SpecOf(*y), *y->body)
+                   ? std::optional<Plan>(WrapLoop(x, std::move(sub)))
+                   : std::nullopt;
       };
       if (std::optional<Plan> lowered = SinkLoop(x, body, pair_with_x)) {
         return std::move(*lowered);
@@ -1615,8 +1807,8 @@ struct PlanOptimizer {
     return plan;
   }
 
-  // Pass 2: resolves four things `Optimize` leaves behind when no two-loop
-  // transpose applied:
+  // Pass 2: lowers every two-loop `Loop(x, Loop(y, leaf))` transpose not fused
+  // into a 3D staged `Pipe` in Pass 1, and resolves four remaining cases:
   //   1. `Loop` with `count == 1` (`padded_count > 1`): unwrap to `body`.
   //   2. Single-axis gather/scatter loop with no second transpose loop
   //      (`TryLowerTranspose` with `y = nullopt`): emit a `1 x N` / `N x 1`
@@ -1628,10 +1820,16 @@ struct PlanOptimizer {
   //      in the same `Seq` already padded (`DropRedundantFills`): remove it.
   Plan LowerLeftovers(Plan plan) const {
     if (auto* loop = std::get_if<Plan::Loop>(&plan.node)) {
+      const LoopSpec x = SpecOf(*loop);
+      if (const auto* y = std::get_if<Plan::Loop>(&loop->body->node)) {
+        if (std::optional<Plan> lowered =
+                TryLowerTranspose(x, SpecOf(*y), *y->body)) {
+          return std::move(*lowered);
+        }
+      }
       if (loop->count == 1) {
         return LowerLeftovers(std::move(*loop->body));
       }
-      const LoopSpec x = SpecOf(*loop);
       auto match_1d = [&](const Plan& sub) {
         return TryLowerTranspose(x, /*y=*/std::nullopt, sub);
       };
