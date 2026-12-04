@@ -1310,9 +1310,13 @@ TEST(PjRtClientTest, ChunkedLinearizeAndDelinearizeRoundTrip) {
         common_client->CreateChunkedTransposePlan(
             /*is_h2d=*/false, host_shape, /*host_byte_strides=*/std::nullopt,
             device_shape);
-    const bool same_minormost_dim = host_shape.layout().minor_to_major(0) ==
-                                    device_shape.layout().minor_to_major(0);
-    if (test_packing > 1 && !same_minormost_dim) {
+    const absl::Span<const int64_t> dev_m2m =
+        device_shape.layout().minor_to_major();
+    const int64_t host_minor = host_shape.layout().minor_to_major(0);
+    const bool supported_minor_dim =
+        host_minor == dev_m2m[0] ||
+        (dev_m2m.size() >= 2 && host_minor == dev_m2m[1]);
+    if (test_packing > 1 && !supported_minor_dim) {
       EXPECT_EQ(delin_plan, nullptr);
     } else {
       ASSERT_NE(delin_plan, nullptr);
@@ -1321,7 +1325,7 @@ TEST(PjRtClientTest, ChunkedLinearizeAndDelinearizeRoundTrip) {
       EXPECT_EQ(delin_plan->InputChunkOffsetBytes(delin_chunks - 1) +
                     delin_plan->InputChunkSizeBytes(delin_chunks - 1),
                 array_bytes);
-      Literal delin_literal(host_shape);
+      ASSERT_OK_AND_ASSIGN(Literal delin_literal, Literal::Make(host_shape));
       for (int i = 0; i < delin_chunks; ++i) {
         delin_plan->ExecuteChunk(
             i, actual.data() + delin_plan->InputChunkOffsetBytes(i),

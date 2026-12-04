@@ -1133,8 +1133,21 @@ Plan EmitCopyTranspose(const TransposeAxes& axes, int elem_bytes,
 //   Loop(16, da=8b, db=64b, Loop(16, da=128b, db=4b, PackSubbyte<4>(1)))
 //     -> Pipe(256, Transpose2D<1>(16, 16, 16, 16),
 //                  Loop(16, da=128b, db=64b, PackSubbyte<4>(16)))
-Plan EmitPackTranspose(const TransposeAxes& axes, int bits, bool b_is_tiled,
-                       std::optional<uint8_t> tile_padding) {
+// When `elems == 32 / bits` (a shared inner dim folded into a 4-byte packed
+// word), packs input rows into scratch first, then runs `Transpose2D<4>`.
+Plan EmitPackTranspose(const TransposeAxes& axes, int bits, int64_t elems,
+                       bool b_is_tiled, std::optional<uint8_t> tile_padding) {
+  if (elems > 1) {
+    DCHECK_EQ(elems * bits, kSubbyteWordBits);
+    return TileTranspose(4, axes, 1, 1, [&](int bs, int a, int b) {
+      return Plan::MakePipe(
+          int64_t{a} * b * 4,
+          Plan::MakeLoop(b, axes.b.da_bits, int64_t{a} * 32,
+                         Plan::MakePackSubbyte(bits, a * elems)),
+          Plan::MakeTranspose2D(4, bs, a, b, int64_t{a} * 4,
+                                ToBytes(axes.a.db_bits)));
+    });
+  }
   if (auto p = TryEmitInterleave(bits, /*elem_size=*/1, bits, axes, b_is_tiled,
                                  tile_padding)) {
     return std::move(*p);
@@ -1163,8 +1176,21 @@ Plan EmitPackTranspose(const TransposeAxes& axes, int bits, bool b_is_tiled,
 // Emits a 2D transpose that also unpacks `bits`-bit inputs into 1-byte outputs
 // (exact reverse of `EmitPackTranspose`): uses sub-byte `Deinterleave` when
 // `k * bits == 32`, otherwise unpacks byte-aligned input rows into scratch and
-// runs `Transpose2D<1>`.
-Plan EmitUnpackTranspose(const TransposeAxes& axes, int bits, bool a_is_tiled) {
+// runs `Transpose2D<1>` (or when `elems == 32 / bits`, runs `Transpose2D<4>`
+// into scratch and unpacks each scratch row into `b`).
+Plan EmitUnpackTranspose(const TransposeAxes& axes, int bits, int64_t elems,
+                         bool a_is_tiled) {
+  if (elems > 1) {
+    DCHECK_EQ(elems * bits, kSubbyteWordBits);
+    return TileTranspose(4, axes, 1, 1, [&](int bs, int a, int b) {
+      return Plan::MakePipe(
+          int64_t{a} * b * 4,
+          Plan::MakeTranspose2D(4, bs, a, b, ToBytes(axes.b.da_bits),
+                                int64_t{b} * 4),
+          Plan::MakeLoop(a, int64_t{b} * 32, axes.a.db_bits,
+                         Plan::MakeUnpackSubbyte(bits, b * elems)));
+    });
+  }
   if (auto p =
           TryEmitDeinterleave(bits, /*elem_size=*/1, bits, axes, a_is_tiled)) {
     return std::move(*p);
@@ -1389,7 +1415,7 @@ void DropRedundantFills(std::vector<Plan>& parts, uint8_t pad_byte) {
 //        // other steps by w_b in B (and lda in A)
 //
 //      with a vectorized kernel (`TryLowerTranspose`):
-//        - `Copy1D(elem_size)` -> `Interleave`, `Deinterleave`, or tiled
+//        - `Copy1D(1|2|4|8|16)` -> `Interleave`, `Deinterleave`, or tiled
 //          `Transpose2D`.
 //        - `PackSubbyte` / `UnpackSubbyte` / `ConvertEf57Elem` -> sub-byte
 //          `Interleave`/`Deinterleave` when the pack width is 32 bits, or a
@@ -1466,7 +1492,6 @@ std::optional<Plan> SinkLoop(const LoopSpec& x, Plan& plan,
 // Tree-rewriting driver (dispatches matched nodes to the `Emit*Transpose` and
 // `PadTrailingPackByte` kernel builders above).
 struct PlanOptimizer {
-  int64_t elem_size_in_bytes;
   bool a_is_tiled;
   bool b_is_tiled;
   std::optional<uint8_t> tile_padding;
@@ -1522,7 +1547,8 @@ struct PlanOptimizer {
                                         std::optional<LoopSpec> y,
                                         const Plan& leaf) const {
     if (const auto* copy = std::get_if<Plan::Copy1D>(&leaf.node);
-        copy != nullptr && copy->bytes == elem_size_in_bytes) {
+        copy != nullptr && copy->bytes <= 16 &&
+        std::has_single_bit(static_cast<uint64_t>(copy->bytes))) {
       const int64_t w = copy->bytes;
       if (auto axes = MatchAxes(x, y, w * 8, w * 8)) {
         return EmitCopyTranspose(*axes, static_cast<int>(w), a_is_tiled,
@@ -1531,18 +1557,24 @@ struct PlanOptimizer {
       return std::nullopt;
     }
     if (const auto* pack = std::get_if<Plan::PackSubbyte>(&leaf.node);
-        pack != nullptr && pack->elems == 1) {
+        pack != nullptr &&
+        (pack->elems == 1 ||
+         pack->elems * pack->bits_per_element == kSubbyteWordBits)) {
       const int bits = pack->bits_per_element;
-      if (auto axes = MatchAxes(x, y, /*a_bits=*/8, bits)) {
-        return EmitPackTranspose(*axes, bits, b_is_tiled, tile_padding);
+      if (auto axes = MatchAxes(x, y, pack->elems * 8, pack->elems * bits)) {
+        return EmitPackTranspose(*axes, bits, pack->elems, b_is_tiled,
+                                 tile_padding);
       }
       return std::nullopt;
     }
     if (const auto* unpack = std::get_if<Plan::UnpackSubbyte>(&leaf.node);
-        unpack != nullptr && unpack->elems == 1) {
+        unpack != nullptr &&
+        (unpack->elems == 1 ||
+         unpack->elems * unpack->bits_per_element == kSubbyteWordBits)) {
       const int bits = unpack->bits_per_element;
-      if (auto axes = MatchAxes(x, y, bits, /*b_bits=*/8)) {
-        return EmitUnpackTranspose(*axes, bits, a_is_tiled);
+      if (auto axes =
+              MatchAxes(x, y, unpack->elems * bits, unpack->elems * 8)) {
+        return EmitUnpackTranspose(*axes, bits, unpack->elems, a_is_tiled);
       }
       return std::nullopt;
     }
@@ -1630,10 +1662,10 @@ struct PlanOptimizer {
   }
 };
 
-Plan OptimizePlan(Plan plan, int64_t elem_size_in_bytes, bool a_is_tiled,
-                  bool b_is_tiled, std::optional<uint8_t> tile_padding) {
+Plan OptimizePlan(Plan plan, bool a_is_tiled, bool b_is_tiled,
+                  std::optional<uint8_t> tile_padding) {
   CHECK(!(a_is_tiled && b_is_tiled));
-  PlanOptimizer opt{elem_size_in_bytes, a_is_tiled, b_is_tiled, tile_padding};
+  PlanOptimizer opt{a_is_tiled, b_is_tiled, tile_padding};
   return opt.LowerLeftovers(opt.Optimize(std::move(plan)));
 }
 
@@ -2912,8 +2944,8 @@ absl::Status Planner::Initialize() {
     vlog_plans.reserve(num_chunks);
   }
   for (int chunk_id = 0; chunk_id < num_chunks; ++chunk_id) {
-    Plan chunk_plan = OptimizePlan(BuildChunkPlan(chunk_id), elem_size_in_bytes,
-                                   a_is_tiled, b_is_tiled, tile_padding);
+    Plan chunk_plan = OptimizePlan(BuildChunkPlan(chunk_id), a_is_tiled,
+                                   b_is_tiled, tile_padding);
     if (unaligned_subbyte != Transformation::kNone && !chunk_plan.IsNoop()) {
       DCHECK_EQ(num_chunks, 1);
       if (unaligned_subbyte == Transformation::kPackSubbyte) {

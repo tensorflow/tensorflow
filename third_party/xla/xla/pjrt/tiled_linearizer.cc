@@ -488,24 +488,23 @@ absl::InlinedVector<int64_t, 2> GetResolvedTopLevelTiling(
 // part of the transpose itself, avoiding a second pass over the whole buffer
 // (`RepackToHardwareLayout` / `RepackToHostLayout`).
 //
-// Currently restricted to layouts whose minormost host dimension matches the
-// device lane axis, where `TransposePlan` uses its direct 2D
-// interleave/deinterleave kernels.
-// TODO(phawkins): Lift the same-minormost-dimension restriction once
-// `TransposePlan` adds vectorized kernels for transposed and 3D-rotated packed
-// layouts.
+// Currently restricted to layouts whose minormost host dimension matches
+// either the device lane axis (direct 2D interleave/deinterleave) or the
+// device packed axis (folded 4-byte 2D transpose).
+// TODO(phawkins): Lift this restriction once `TransposePlan` adds two-stage
+// vectorized kernels for 3D-rotated packed layouts.
 bool CanFuseSubtilePacking(const Shape& device_shape,
                            absl::Span<const int64_t> top_level_tiling,
                            int64_t byte_width, int bits_per_pack,
                            TransposePlan::Transformation transformation,
-                           bool same_minormost_dim) {
+                           bool supported_minor_dim) {
   const auto tiles = device_shape.layout().tiles();
   const int packing_factor = 32 / bits_per_pack;
   const bool has_subtile_packing =
       packing_factor > 1 &&
       (tiles.size() > 1 ||
        (!tiles.empty() && tiles[0].dimensions().size() > 1));
-  if (!has_subtile_packing || !same_minormost_dim ||
+  if (!has_subtile_packing || !supported_minor_dim ||
       transformation != TransposePlan::Transformation::kNone) {
     return false;
   }
@@ -636,12 +635,14 @@ bool CanFuseSubtilePacking(const Shape& device_shape,
       packing_factor > 1 &&
       (tiles.size() > 1 ||
        (!tiles.empty() && tiles[0].dimensions().size() > 1));
-  const bool same_minormost_dim =
-      !permutation.empty() &&
-      input_strides[permutation.back()] == transpose_byte_width;
+  const bool supported_minor_dim =
+      permutation.size() >= 2 &&
+      (input_strides[permutation.back()] == transpose_byte_width ||
+       input_strides[permutation[permutation.size() - 2]] ==
+           transpose_byte_width);
   const bool fuse_subtile_packing = CanFuseSubtilePacking(
       device_shape, output_tiling_vec, transpose_byte_width, bits_per_pack,
-      transformation, same_minormost_dim);
+      transformation, supported_minor_dim);
   const uint8_t pad_byte = set_padding_to_nan ? kPadByte : uint8_t{0};
   const int64_t subtile_dims[2] = {packing_factor, 1};
 
@@ -989,12 +990,13 @@ absl::Status DelinearizeUsingTranspose(
       packing_factor > 1 &&
       (tiles.size() > 1 ||
        (!tiles.empty() && tiles[0].dimensions().size() > 1));
-  const bool same_minormost_dim =
-      !permutation.empty() &&
-      permutation.back() == static_cast<int64_t>(input_dims.size()) - 1;
+  const bool supported_minor_dim =
+      permutation.size() >= 2 &&
+      (permutation.back() == static_cast<int64_t>(input_dims.size()) - 1 ||
+       permutation.back() == static_cast<int64_t>(input_dims.size()) - 2);
   const bool fuse_subtile_packing = CanFuseSubtilePacking(
       device_shape, input_tiling_vec, byte_width, bits_per_pack,
-      TransposePlan::Transformation::kNone, same_minormost_dim);
+      TransposePlan::Transformation::kNone, supported_minor_dim);
   // Large 1D arrays of 1-, 2-, or 4-bit values without 2D row packing (such as
   // 1D SparseCore layouts) are stored sequentially in packed bytes; setting
   // `src_bits_per_element` lets `TransposePlan` unpack them directly in

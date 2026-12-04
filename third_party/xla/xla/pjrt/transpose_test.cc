@@ -953,7 +953,23 @@ std::vector<TransposeTestCase> GetTransposeTestCases() {
       TransposeTestCase::MultiLevel({3, 11, 130}, {1, 0, 2}, {},
                                     {{8, 128}, {8, 1}}, {}, uint8_t{0x0a}),
       TransposeTestCase::MultiLevel({3, 11, 130}, {1, 0, 2}, {{8, 128}, {8, 1}},
-                                    {})};
+                                    {}),
+      // Shared small inner dimensions and folded transposed multi-level tiles.
+      TransposeTestCase({64, 64, 2}, {1, 0, 2}),
+      TransposeTestCase({64, 64, 4}, {1, 0, 2}),
+      TransposeTestCase({3, 64, 2}, {1, 0, 2}),
+      TransposeTestCase({16, 2, 16, 4}, {2, 1, 0, 3}),
+      TransposeTestCase::MultiLevel({128, 5}, {1, 0}, {}, {{8, 128}, {2, 1}},
+                                    {}, uint8_t{0x7f}),
+      TransposeTestCase::MultiLevel({5, 128}, {1, 0}, {{8, 128}, {2, 1}}, {}),
+      TransposeTestCase::MultiLevel({512, 520}, {1, 0}, {}, {{8, 128}, {2, 1}},
+                                    {}, uint8_t{0x7f}),
+      TransposeTestCase::MultiLevel({520, 512}, {1, 0}, {{8, 128}, {2, 1}}, {}),
+      TransposeTestCase::MultiLevel({515, 513}, {1, 0}, {}, {{8, 128}, {2, 1}},
+                                    {}, uint8_t{0x3c}),
+      TransposeTestCase::MultiLevel({513, 515}, {1, 0}, {{8, 128}, {2, 1}}, {}),
+      TransposeTestCase::MultiLevel({2, 256, 512}, {2, 0, 1}, {},
+                                    {{8, 128}, {2, 1}}, {}, uint8_t{0x5a})};
   return cases;
 }
 
@@ -1758,6 +1774,23 @@ static std::vector<TransposeTestCase> BenchmarkCases() {
       TransposeTestCase::MultiLevel(
           /*dims=*/{513, 512}, /*permutation=*/{0, 1},
           /*input_tilings=*/{{8, 128}, {8, 1}}, /*output_tilings=*/{}),
+      // Shared small-inner-dim and transposed multi-level cases.
+      TransposeTestCase(/*dims=*/{512, 512, 2}, /*permutation=*/{1, 0, 2}),
+      TransposeTestCase::MultiLevel(
+          /*dims=*/{512, 513}, /*permutation=*/{1, 0}, /*input_tilings=*/{},
+          /*output_tilings=*/{{8, 128}, {4, 1}}, /*input_striding=*/{},
+          /*tile_padding=*/uint8_t{0}),
+      TransposeTestCase::MultiLevel(
+          /*dims=*/{513, 512}, /*permutation=*/{1, 0},
+          /*input_tilings=*/{{8, 128}, {4, 1}}, /*output_tilings=*/{}),
+      TransposeTestCase::MultiLevel(
+          /*dims=*/{512, 517}, /*permutation=*/{1, 0}, /*input_tilings=*/{},
+          /*output_tilings=*/{{8, 128}, {2, 1}}, /*input_striding=*/{},
+          /*tile_padding=*/uint8_t{0}),
+      TransposeTestCase::MultiLevel(
+          /*dims=*/{130, 65536}, /*permutation=*/{1, 0}, /*input_tilings=*/{},
+          /*output_tilings=*/{{128}}, /*input_striding=*/{},
+          /*tile_padding=*/uint8_t{0}),
   };
 }
 
@@ -2082,6 +2115,33 @@ BENCHMARK_TEMPLATE(BM_TransposeMicroKernel, float, 2);
 BENCHMARK_TEMPLATE(BM_TransposeMicroKernel, int8_t, 4);
 BENCHMARK_TEMPLATE(BM_TransposeMicroKernel, int16_t, 2);
 BENCHMARK_TEMPLATE(BM_TransposeMicroKernel, int8_t, 2);
+
+// Wide-stride 5-column slice transposed into a `(6, n)(2, 1)` tiling, where
+// each row has two folded 4-byte pairs plus one odd 2-byte trailing element.
+void BM_Transpose_StridedPartialSubtile(::testing::benchmark::State& state) {
+  const int64_t n = state.range(0);
+  const int64_t lda = 4096 + 64;
+  const int64_t dims[] = {n, 5};
+  const int64_t perm[] = {1, 0};
+  const int64_t strides[] = {lda, 2};
+  const int64_t tile[] = {6, n};
+  const int64_t subtile[] = {2, 1};
+  TransposePlan::Options options;
+  options.elem_size_in_bytes = 2;
+  options.dims = dims;
+  options.permutation = perm;
+  options.input_striding = TransposePlan::Striding{strides};
+  options.output_tiling = {TransposePlan::Tiling{tile},
+                           TransposePlan::Tiling{subtile}};
+  ASSERT_OK_AND_ASSIGN(auto plan, TransposePlan::Create(options));
+  std::vector<char> input(n * lda, 0x5a);
+  std::vector<char> output(plan->OutputNumElems() * 2, 0);
+  for (auto _ : state) {
+    plan->Execute(input.data(), output.data());
+    benchmark::DoNotOptimize(output.data());
+  }
+}
+BENCHMARK(BM_Transpose_StridedPartialSubtile)->Arg(2048)->Arg(12000);
 
 TEST(TransposeTest, F64ToEf57MemcpyRejection) {
   TransposePlan::Options options;
@@ -3443,6 +3503,56 @@ TEST(TransposeTest, MultiLevelNegativeAndZeroInputStrides) {
         /*src_bits_per_element=*/std::nullopt,
         /*dest_bits_per_element=*/4);
   }
+}
+
+TEST(TransposeTest, WidenedElementKernelSelection) {
+  using transpose_internal::FlattenedPlan;
+  auto build = [](int elem_size, absl::Span<const int64_t> dims,
+                  absl::Span<const int64_t> perm,
+                  std::vector<absl::Span<const int64_t>> in_tiling = {},
+                  std::vector<absl::Span<const int64_t>> out_tiling = {},
+                  std::optional<int> src_bits = std::nullopt,
+                  std::optional<int> dst_bits = std::nullopt) {
+    transpose_internal::PlanOptions o;
+    o.elem_size_in_bytes = elem_size;
+    o.dims = dims;
+    o.permutation = perm;
+    o.input_tiling = std::move(in_tiling);
+    o.output_tiling = std::move(out_tiling);
+    o.src_bits_per_element = src_bits;
+    o.dest_bits_per_element = dst_bits;
+    return transpose_internal::BuildTransposePlan(o);
+  };
+  ASSERT_OK_AND_ASSIGN(FlattenedPlan p2x2, build(2, {64, 64, 2}, {1, 0, 2}));
+  EXPECT_TRUE(PlanHasTranspose2DOp(p2x2, 4));
+  ASSERT_OK_AND_ASSIGN(FlattenedPlan p1x4, build(1, {64, 64, 4}, {1, 0, 2}));
+  EXPECT_TRUE(PlanHasTranspose2DOp(p1x4, 4));
+  ASSERT_OK_AND_ASSIGN(FlattenedPlan p4d,
+                       build(1, {16, 2, 16, 4}, {2, 1, 0, 3}));
+  EXPECT_TRUE(PlanHasTranspose2DOp(p4d, 4));
+  ASSERT_OK_AND_ASSIGN(FlattenedPlan p_int, build(2, {3, 64, 2}, {1, 0, 2}));
+  EXPECT_TRUE(PlanHasOp(p_int, GetInterleaveOp(/*elem_bits=*/32, /*k=*/3)));
+
+  // Folded transposed `s4[512, 512]` `(8, 128)(8, 1)` pack/unpack and
+  // `bf16[512, 512]` `(8, 128)(2, 1)` D2H select 4-byte SIMD `Transpose2D`
+  // (with contiguous `db = 16` on bf16 D2H via L1 lane-loop blocking).
+  const int64_t t0[] = {8, 128}, t1_s4[] = {8, 1}, t1_bf16[] = {2, 1};
+  for (bool pack : {true, false}) {
+    ASSERT_OK_AND_ASSIGN(
+        FlattenedPlan plan,
+        pack ? build(1, {512, 512}, {1, 0}, {}, {t0, t1_s4}, {}, 4)
+             : build(1, {512, 512}, {1, 0}, {t0, t1_s4}, {}, 4, {}));
+    EXPECT_TRUE(PlanHasTranspose2DOp(plan, 4)) << pack;
+    EXPECT_FALSE(PlanHasOp(plan, transpose_internal::GetScalarTranspose2DOp(4)))
+        << pack;
+    EXPECT_FALSE(PlanHasTranspose2DOp(plan, 1)) << pack;
+  }
+  ASSERT_OK_AND_ASSIGN(FlattenedPlan bf16_d2h,
+                       build(2, {512, 512}, {1, 0}, {t0, t1_bf16}));
+  const TransposeOp::Fn fn4 = GetTransposeMacroKernelOp(4, 4);
+  EXPECT_TRUE(absl::c_any_of(bf16_d2h.chunk_ops[0], [&](const TransposeOp& op) {
+    return op.fn == fn4 && op.db == 16 && op.a_elems == 16 && op.b_elems == 4;
+  }));
 }
 
 TEST(TransposeTest, SubbyteUnpack1DAndUnaligned) {
