@@ -395,7 +395,6 @@ TEST(ParsingOpsTest, ParseSequenceExampleV2_ShapeFn) {
                            bool add_extra_shape = false) {
     using NodeOutList = std::vector<NodeDefBuilder::NodeOut>;
     using DataTypeList = std::vector<DataType>;
-    std::string string_in("test");
     NodeDefBuilder::NodeOut node_in{"a", 0, DT_STRING};
     TF_ASSERT_OK(
         NodeDefBuilder("test", "ParseSequenceExampleV2")

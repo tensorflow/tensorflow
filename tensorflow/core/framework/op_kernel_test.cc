@@ -1169,7 +1169,7 @@ void BM_TraceString(::testing::benchmark::State& state) {
   auto ctx = std::make_unique<OpKernelContext>(&params);
 
   for (auto s : state) {
-    auto trace = op->TraceString(*ctx, verbose);
+    [[maybe_unused]] auto trace = op->TraceString(*ctx, verbose);
   }
 }
 

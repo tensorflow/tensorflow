@@ -574,7 +574,6 @@ void ExpectDifferent(const OpDef& o1, const OpDef& o2) {
 TEST(OpDefEqualityTest, EqualAndHash) {
   std::string a1 = "attr { name: 'a' type: 'string' } ";
   std::string a2 = "attr { name: 'b' type: 'string' } ";
-  std::string a3 = "attr { name: 'c' type: 'int32' } ";
   OpDef o1 = FromText(absl::StrCat("name: 'MatMul' ", a1));
   OpDef o2 = FromText(absl::StrCat("name: 'MatMul' ", a2));
   OpDef o3 = FromText(absl::StrCat("name: 'MatMul' ", a1, a2));

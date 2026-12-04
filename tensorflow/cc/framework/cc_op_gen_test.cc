@@ -91,7 +91,8 @@ void GenerateCcOpFiles(Env* env, const OpList& ops,
   const auto h_file_path = io::JoinPath(tmpdir, "test.h");
   const auto cc_file_path = io::JoinPath(tmpdir, "test.cc");
   const auto internal_h_file_path = io::JoinPath(tmpdir, "test_internal.h");
-  const auto internal_cc_file_path = io::JoinPath(tmpdir, "test_internal.cc");
+  [[maybe_unused]] const auto internal_cc_file_path =
+      io::JoinPath(tmpdir, "test_internal.cc");
 
   cc_op::WriteCCOps(ops, api_def_map, h_file_path, cc_file_path);
 
@@ -140,8 +141,8 @@ op {
   protobuf::TextFormat::ParseFromString(kBaseOpDef, &op_defs);  // NOLINT
 
   ApiDefMap api_def_map(op_defs);
-  std::string cc_file_text, h_file_text;
-  std::string internal_cc_file_text, internal_h_file_text;
+  std::string h_file_text;
+  std::string internal_h_file_text;
   // Without ApiDef
   GenerateCcOpFiles(env, op_defs, api_def_map, &h_file_text,
                     &internal_h_file_text);
@@ -171,8 +172,8 @@ op {
   protobuf::TextFormat::ParseFromString(kBaseOpDef, &op_defs);  // NOLINT
 
   ApiDefMap api_def_map(op_defs);
-  std::string cc_file_text, h_file_text;
-  std::string internal_cc_file_text, internal_h_file_text;
+  std::string h_file_text;
+  std::string internal_h_file_text;
   // Without ApiDef
   GenerateCcOpFiles(env, op_defs, api_def_map, &h_file_text,
                     &internal_h_file_text);

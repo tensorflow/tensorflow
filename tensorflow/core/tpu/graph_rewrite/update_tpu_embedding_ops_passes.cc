@@ -238,7 +238,6 @@ absl::Status UpdateTPUEmbeddingModePass::GetEnqueueOpsFromFunctionDef(
   std::map<std::string, bool> found_recv_op;
   std::map<std::string, bool> found_grad_send_op;
 
-  std::string cluster;
   for (int i = 0; i < function->node_def_size(); ++i) {
     const NodeDef& node = function->node_def(i);
     TF_RETURN_IF_ERROR(UpdateMapsForModeOverride(

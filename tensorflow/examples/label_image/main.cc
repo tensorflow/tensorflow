@@ -143,7 +143,6 @@ Status ReadTensorFromImageFile(const string& file_name, const int input_height,
   auto root = tensorflow::Scope::NewRootScope();
   using namespace ::tensorflow::ops;  // NOLINT(build/namespaces)
 
-  string input_name = "file_reader";
   string output_name = "normalized";
 
   // read file_name into a tensor named input
