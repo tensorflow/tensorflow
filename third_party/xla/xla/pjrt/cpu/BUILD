@@ -19,6 +19,7 @@ xla_cc_test(
     deps = [
         ":cpu_client",
         "//xla/pjrt:pjrt_client_test_common",
+        "//xla/pjrt/plugin/xla_cpu:cpu_client_options",
         "//xla/tsl/platform:test_main",
     ],
 )
@@ -191,6 +192,7 @@ cc_library(
         "//xla:util",
         "//xla:xla_data_proto_cc",
         "//xla:xla_proto_cc",
+        "//xla/backends/cpu:alignment",
         "//xla/backends/cpu:constant_allocation",
         "//xla/backends/cpu:target_machine_options",
         "//xla/backends/cpu/collectives:cpu_collectives",
@@ -209,6 +211,7 @@ cc_library(
         "//xla/pjrt:device_event",
         "//xla/pjrt:dynamic_shapes",
         "//xla/pjrt:host_callback",
+        "//xla/pjrt:host_memory_allocator",
         "//xla/pjrt:host_memory_spaces",
         "//xla/pjrt:infer_dispatch_info",
         "//xla/pjrt:layout_mode",
@@ -222,6 +225,7 @@ cc_library(
         "//xla/pjrt:semaphore",
         "//xla/pjrt:thread_pool_async_work_runner",
         "//xla/pjrt:utils",
+        "//xla/pjrt/c:pjrt_c_api_hdrs",
         "//xla/pjrt/dump",
         "//xla/pjrt/plugin/xla_cpu:cpu_client_options",
         "//xla/pjrt/plugin/xla_cpu:cpu_device_description",

@@ -17,6 +17,7 @@ limitations under the License.
 
 #include "xla/pjrt/cpu/cpu_client.h"
 #include "xla/pjrt/pjrt_client_test.h"
+#include "xla/pjrt/plugin/xla_cpu/cpu_client_options.h"
 
 namespace xla {
 namespace {
@@ -25,6 +26,7 @@ namespace {
 const bool kUnused = (RegisterTestClientFactory([]() {
                         CpuClientOptions options;
                         options.cpu_device_count = 4;
+                        options.enable_swap_memory_space = true;
                         return GetPjRtCpuClient(std::move(options));
                       }),
                       true);

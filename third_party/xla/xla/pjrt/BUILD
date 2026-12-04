@@ -316,6 +316,7 @@ xla_cc_test(
     srcs = ["common_pjrt_client_test.cc"],
     deps = [
         ":common_pjrt_client",
+        ":host_memory_spaces",
         ":pjrt_client",
         ":pjrt_executable",
         ":raw_buffer",

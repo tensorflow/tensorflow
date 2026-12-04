@@ -78,6 +78,9 @@ struct CpuClientOptions {
   // Intra-op thread pool device. Optional. If not provided, a default thread
   // pool will be created. Does not take ownership. Must outlive the client.
   const Eigen::ThreadPoolDevice* intra_op_device = nullptr;
+
+  // Whether to create a "swap" memory space for each addressable device.
+  bool enable_swap_memory_space = false;
 };
 
 }  // namespace xla

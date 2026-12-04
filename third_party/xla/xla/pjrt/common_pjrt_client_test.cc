@@ -46,6 +46,7 @@ limitations under the License.
 #include "xla/pjrt/c/pjrt_c_api.h"
 #include "xla/pjrt/c/pjrt_c_api_raw_client.h"
 #include "xla/pjrt/c/pjrt_c_api_status_utils.h"
+#include "xla/pjrt/host_memory_spaces.h"
 #include "xla/pjrt/pjrt_client.h"
 #include "xla/pjrt/pjrt_executable.h"
 #include "xla/pjrt/plugin/xla_cpu/cpu_client_options.h"
@@ -341,8 +342,10 @@ TEST(CommonPjRtClientDelinearizeTest,
 
 TEST(CommonPjRtClientDelinearizeTest,
      SubByteBufferFromHostLiteralToLiteralRoundTrip) {
+  CpuClientOptions options;
+  options.enable_swap_memory_space = true;
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client,
-                       GetXlaPjrtCpuClient(CpuClientOptions{}));
+                       GetXlaPjrtCpuClient(std::move(options)));
   const std::vector<s4> palette = {s4(-8), s4(-5), s4(-1), s4(0),
                                    s4(2),  s4(4),  s4(7)};
   Shape host_shape = ShapeUtil::MakeShape(S4, {3, 5});
@@ -869,6 +872,22 @@ TEST(PjRtFulfillAliasRawBufferCallbackTest, EmptyCallableProducesNullHandle) {
                 absl::AnyInvocable<absl::Status(
                     absl::StatusOr<PjRtRawBufferRef>) &&>{}),
             nullptr);
+}
+
+TEST(CommonPjRtClientTest, SwapMemorySpaceRejectsMakeUndonatable) {
+  CpuClientOptions options;
+  options.enable_swap_memory_space = true;
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client,
+                       GetXlaPjrtCpuClient(std::move(options)));
+  PjRtDevice* device = client->addressable_devices()[0];
+  ASSERT_OK_AND_ASSIGN(PjRtMemorySpace * swap_space,
+                       device->memory_space_by_kind(SwapMemorySpace::kKind));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> swap_buf,
+                       client->CreateUninitializedBuffer(
+                           ShapeUtil::MakeShape(S32, {4}), swap_space));
+  EXPECT_THAT(absl::down_cast<CommonPjRtClient*>(client.get())
+                  ->MakeUndonatable(std::move(swap_buf)),
+              StatusIs(absl::StatusCode::kUnimplemented));
 }
 
 }  // namespace

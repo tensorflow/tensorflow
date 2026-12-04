@@ -65,11 +65,13 @@ REGISTER_PJRT_TOPOLOGY_DESERIALIZER(
 
 CpuTopologyDescription::CpuTopologyDescription(
     PjRtPlatformId platform_id, absl::string_view platform_name,
-    absl::string_view platform_version, const CpuTopology& cpu_topology)
+    absl::string_view platform_version, const CpuTopology& cpu_topology,
+    bool enable_swap_memory_space)
     : platform_id_(platform_id),
       platform_name_(platform_name),
       platform_version_(platform_version),
-      cpu_topology_(cpu_topology) {}
+      cpu_topology_(cpu_topology),
+      enable_swap_memory_space_(enable_swap_memory_space) {}
 
 absl::StatusOr<Layout> CpuTopologyDescription::GetDefaultLayout(
     PrimitiveType element_type, absl::Span<const int64_t> dims) const {
@@ -113,15 +115,31 @@ absl::StatusOr<absl::string_view> CpuTopologyDescription::KindIdToKind(
   if (kind == CpuDeviceMemorySpace::kKindId) {
     return CpuDeviceMemorySpace::kKind;
   }
+  if (kind == SwapMemorySpace::kKindId) {
+    return SwapMemorySpace::kKind;
+  }
   return absl::InvalidArgumentError(
       absl::StrCat("Unknown memory kind ID: ", kind));
 }
 
 absl::Span<const int> CpuTopologyDescription::GetMemorySpaceKindIds() const {
+  if (enable_swap_memory_space_) {
+    static const int kCpuMemorySpaceKindIdsWithSwap[] = {
+        CpuDeviceMemorySpace::kKindId, PinnedHostMemorySpace::kKindId,
+        UnpinnedHostMemorySpace::kKindId, SwapMemorySpace::kKindId};
+    return absl::MakeConstSpan(kCpuMemorySpaceKindIdsWithSwap);
+  }
   static const int kCpuMemorySpaceKindIds[] = {
       CpuDeviceMemorySpace::kKindId, PinnedHostMemorySpace::kKindId,
       UnpinnedHostMemorySpace::kKindId};
   return absl::MakeConstSpan(kCpuMemorySpaceKindIds);
+}
+
+bool CpuTopologyDescription::IsMemorySpaceOnCpu(
+    int memory_space_kind_id) const {
+  // Swap buffers are transfer-only and do not expose a contiguous host pointer
+  // for `PjRtBuffer::IsOnCpu()` zero-copy / direct host-access paths.
+  return memory_space_kind_id != SwapMemorySpace::kKindId;
 }
 
 absl::StatusOr<xla::Shape>

@@ -44,7 +44,8 @@ class CpuTopologyDescription : public PjRtTopologyDescription {
   CpuTopologyDescription(PjRtPlatformId platform_id,
                          absl::string_view platform_name,
                          absl::string_view platform_version,
-                         const CpuTopology& cpu_topology);
+                         const CpuTopology& cpu_topology,
+                         bool enable_swap_memory_space = false);
 
   explicit CpuTopologyDescription(const CpuTopology& cpu_topology);
 
@@ -57,7 +58,8 @@ class CpuTopologyDescription : public PjRtTopologyDescription {
     return this->platform_id() == other.platform_id() &&
            this->platform_name() == other.platform_name() &&
            this->platform_version() == other.platform_version() &&
-           this->cpu_topology() == other.cpu_topology();
+           this->cpu_topology() == other.cpu_topology() &&
+           this->enable_swap_memory_space() == other.enable_swap_memory_space();
   }
 
   PjRtPlatformId platform_id() const override { return platform_id_; }
@@ -73,6 +75,8 @@ class CpuTopologyDescription : public PjRtTopologyDescription {
 
   const CpuTopology& cpu_topology() const { return cpu_topology_; }
   const CpuTopology* cpu_topology_ptr() const { return &cpu_topology_; }
+
+  bool enable_swap_memory_space() const { return enable_swap_memory_space_; }
 
   // No subslice is supported.
   bool is_subslice_topology() const override { return false; }
@@ -134,9 +138,7 @@ class CpuTopologyDescription : public PjRtTopologyDescription {
       std::optional<int> num_replicas_per_slice, int num_partitions,
       const MultiSliceConfig* multi_slice_config) const override;
 
-  bool IsMemorySpaceOnCpu(int memory_space_kind_id) const override {
-    return true;
-  }
+  bool IsMemorySpaceOnCpu(int memory_space_kind_id) const override;
 
  private:
   const PjRtPlatformId platform_id_;
@@ -144,6 +146,9 @@ class CpuTopologyDescription : public PjRtTopologyDescription {
   const std::string platform_version_;
   const CpuTopology cpu_topology_;
   absl::flat_hash_map<std::string, xla::PjRtDeviceAttribute> attributes_;
+
+  // Whether the "swap" memory space is enabled for this topology.
+  bool enable_swap_memory_space_;
 };
 
 absl::StatusOr<xla::Shape> MakeDefaultCpuBufferShape(xla::Shape shape,

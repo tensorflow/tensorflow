@@ -54,6 +54,7 @@ limitations under the License.
 #include "xla/pjrt/cpu/cpu_event.h"
 #include "xla/pjrt/cpu/execution_stream_event_map.h"
 #include "xla/pjrt/device_event.h"
+#include "xla/pjrt/host_memory_allocator.h"
 #include "xla/pjrt/maybe_owning_mlir_module.h"
 #include "xla/pjrt/pjrt_client.h"
 #include "xla/pjrt/pjrt_compiler.h"
@@ -115,6 +116,10 @@ class PjRtCpuRawClient : public PjRtRawClient {
   }
 
   CpuDeviceMemory::Allocator* allocator() const { return allocator_.get(); }
+
+  HostMemoryAllocator* GetHostMemoryAllocator() const override {
+    return host_memory_allocator_.get();
+  }
 
   ThreadPoolAsyncWorkRunner* async_work_runner() const override {
     return async_work_runner_.get();
@@ -264,6 +269,9 @@ class PjRtCpuRawClient : public PjRtRawClient {
   // A memory allocator used to allocate host memory for PjRtBuffers, and
   // temporary allocations passed to XLA:CPU executable.
   std::shared_ptr<CpuDeviceMemory::Allocator> allocator_;
+  // Adapter exposing `allocator_` through `HostMemoryAllocator` for swap
+  // memory space chunk allocations.
+  std::unique_ptr<HostMemoryAllocator> host_memory_allocator_;
 
   std::shared_ptr<cpu::CpuCollectives> collectives_;
 
