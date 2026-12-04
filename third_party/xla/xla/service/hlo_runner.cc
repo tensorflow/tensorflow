@@ -229,7 +229,7 @@ class HloRunnerExecutable : public OpaqueExecutable {
   // Construct an internal executable with a PjRt executable that requires
   // loading prior to execution.
   HloRunnerExecutable(const HloRunner* absl_nonnull creator,
-                      std::unique_ptr<PjRtExecutable> executable)
+                      PjRtExecutableRef executable)
       : OpaqueExecutable(creator), executable_(std::move(executable)) {}
   // Construct an internal executable with a pre-loaded PjRt executable. This
   // only exists to support PjRt clients that do not implement Compile() and
@@ -268,7 +268,7 @@ class HloRunnerExecutable : public OpaqueExecutable {
   // If the executable is loaded, executable_ is null and loaded_executable_ is
   // non-null. The executable is loaded if and only if required, and is cached
   // thereafter.
-  std::unique_ptr<PjRtExecutable> executable_;
+  PjRtExecutableRef executable_;
   std::unique_ptr<PjRtLoadedExecutable> loaded_executable_;
 };
 
@@ -501,7 +501,7 @@ absl::StatusOr<std::unique_ptr<OpaqueExecutable>> HloRunner::CreateExecutable(
 
   // Attempt to compile without loading. If that fails, fall back to compile +
   // load functionality instead.
-  absl::StatusOr<std::unique_ptr<PjRtExecutable>> pjrt_executable =
+  absl::StatusOr<PjRtExecutableRef> pjrt_executable =
       pjrt_client_->Compile(computation, compile_options);
   if (pjrt_executable.ok()) {
     return std::make_unique<HloRunnerExecutable>(this,
@@ -526,7 +526,7 @@ HloRunner::DeserializeExecutable(const absl::string_view serialized) const {
   // handling the default case where it is not present. The options are
   // serialized with the executable and we can read them from there.
   // Remove this comment once the bug is closed.
-  absl::StatusOr<std::unique_ptr<PjRtExecutable>> pjrt_executable =
+  absl::StatusOr<PjRtExecutableRef> pjrt_executable =
       pjrt_client_->DeserializeExecutable(serialized, /*options=*/std::nullopt);
   if (pjrt_executable.ok()) {
     return std::make_unique<HloRunnerExecutable>(this,

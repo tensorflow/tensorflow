@@ -2114,10 +2114,10 @@ namespace {
 // StableHLO mlir::Module or to XlaComputation and calls the compile_function
 // which should take either of these as input.
 template <typename R, typename T>
-absl::StatusOr<std::unique_ptr<R>> ConvertAndCallCompiler(
-    bool compile_as_stablehlo, HloModule* hlo_module, T&& compile_function) {
-  auto compile_and_log =
-      [&](auto&& module) -> absl::StatusOr<std::unique_ptr<R>> {
+absl::StatusOr<R> ConvertAndCallCompiler(bool compile_as_stablehlo,
+                                         HloModule* hlo_module,
+                                         T&& compile_function) {
+  auto compile_and_log = [&](auto&& module) -> absl::StatusOr<R> {
     VLOG(1) << "FunctionalHloRunner: compilation started.";
     ABSL_ASSIGN_OR_RETURN(auto result,
                      compile_function(std::forward<decltype(module)>(module)));
@@ -2156,7 +2156,7 @@ absl::StatusOr<std::unique_ptr<PjRtLoadedExecutable>> Compile(
 
   ABSL_ASSIGN_OR_RETURN(
       std::unique_ptr<PjRtLoadedExecutable> executable,
-      ConvertAndCallCompiler<PjRtLoadedExecutable>(
+      ConvertAndCallCompiler<std::unique_ptr<PjRtLoadedExecutable>>(
           preproc_options.compile_as_stablehlo, hlo_module, [&](auto&& module) {
             return client.CompileAndLoad(std::forward<decltype(module)>(module),
                                          modified_compile_options);
@@ -2166,7 +2166,7 @@ absl::StatusOr<std::unique_ptr<PjRtLoadedExecutable>> Compile(
   return executable;
 }
 
-absl::StatusOr<std::unique_ptr<PjRtExecutable>> Compile(
+absl::StatusOr<PjRtExecutableRef> Compile(
     PjRtClient& client, HloModule* hlo_module,
     const PreprocessingOptions& preproc_options,
     const CompileOptions& compile_options,
@@ -2181,7 +2181,7 @@ absl::StatusOr<std::unique_ptr<PjRtExecutable>> Compile(
       CompileOptions modified_compile_options,
       CompleteCompileOptions(*hlo_module, compile_options, preproc_options));
 
-  return ConvertAndCallCompiler<PjRtExecutable>(
+  return ConvertAndCallCompiler<PjRtExecutableRef>(
       preproc_options.compile_as_stablehlo, hlo_module, [&](auto&& module) {
         return PjRtCompile(modified_compile_options,
                            std::forward<decltype(module)>(module), topology,
