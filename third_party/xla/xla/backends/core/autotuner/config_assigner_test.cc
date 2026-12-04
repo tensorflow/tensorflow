@@ -656,7 +656,7 @@ class MockKeyValueStore : public KeyValueStoreInterface {
 AutotunerCacheInterface::Config GetCacheConfig(absl::string_view name) {
   AutotunerCacheInterface::Config config;
   config.codegen_backend = autotuner::Backend::UNSPECIFIED_BACKEND;
-  config.backend_config = *GetTestConfig(std::string(name));
+  config.backend_config = *GetTestConfig(name);
   return config;
 };
 
