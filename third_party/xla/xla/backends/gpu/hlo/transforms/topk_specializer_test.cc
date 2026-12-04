@@ -383,8 +383,40 @@ TEST_F(TopkTest, RewriteStableTopKDefaultAndDisableFlag) {
   EXPECT_FALSE(changed);
 }
 
-TEST_F(TopkTest, RewriteStableTopKU64RadixDefaultAndEnableFlag) {
-  const char* hlo = R"hlo(
+struct TopkShape {
+  int batch;
+  int n;
+  int k;
+
+  template <typename Sink>
+  friend void AbslStringify(Sink& sink, const TopkShape& shape) {
+    sink.Append(absl::Substitute("{batch=$0, n=$1, k=$2}", shape.batch, shape.n,
+                                 shape.k));
+  }
+};
+
+std::string TopkShapeTestName(const ::testing::TestParamInfo<TopkShape>& info) {
+  return absl::Substitute("b$0_n$1_k$2", info.param.batch, info.param.n,
+                          info.param.k);
+}
+
+class TopkShapeTestBase : public HloPjRtGpuTestBase,
+                          public ::testing::WithParamInterface<TopkShape> {
+ protected:
+  TopkShapeTestBase()
+      : HloPjRtGpuTestBase(
+            HloTestBaseOptions{.verifier_layout_sensitive = true}) {}
+};
+
+class TopkU64RadixDefaultTest : public TopkShapeTestBase {};
+
+TEST_P(TopkU64RadixDefaultTest, RewriteStableTopKU64RadixEnabledByDefault) {
+  if (!device_description().gpu_compute_capability().IsCuda()) {
+    GTEST_SKIP() << "RAFT is CUDA-only.";
+  }
+  const TopkShape& shape = GetParam();
+  const std::string hlo = absl::Substitute(
+      R"hlo(
     HloModule m
 
     %compare-gt.1 {
@@ -397,31 +429,25 @@ TEST_F(TopkTest, RewriteStableTopKU64RadixDefaultAndEnableFlag) {
     }
 
     ENTRY top_k {
-      arg = f32[64,32768] parameter(0)
-      ROOT result = (f32[64,256], s32[64,256]) custom-call(arg),
+      arg = f32[$0,$1] parameter(0)
+      ROOT result = (f32[$0,$2], s32[$0,$2]) custom-call(arg),
           custom_call_target="TopK", called_computations={%compare-gt.1},
           backend_config={is_stable = true, order = "TOTAL"}
     }
-  )hlo";
-  if (!device_description().gpu_compute_capability().IsCuda()) {
-    GTEST_SKIP() << "RAFT is CUDA-only.";
-  }
-  // Disabled by default during GPU AOT forward-compatibility rollout.
+  )hlo",
+      shape.batch, shape.n, shape.k);
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
                        ParseAndReturnVerifiedModule(hlo));
   ASSERT_OK_AND_ASSIGN(bool changed,
                        TopkSpecializer(device_description()).Run(module.get()));
-  EXPECT_FALSE(changed);
-  // Can be enabled via flag.
-  HloModuleConfig enabled_config = GetModuleConfigForTest();
-  enabled_config.mutable_debug_options()
-      .set_xla_gpu_experimental_enable_raft_u64_radix(true);
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> enabled_module,
-                       ParseAndReturnVerifiedModule(hlo, enabled_config));
-  ASSERT_OK_AND_ASSIGN(
-      changed, TopkSpecializer(device_description()).Run(enabled_module.get()));
   EXPECT_TRUE(changed);
 }
+
+INSTANTIATE_TEST_SUITE_P(TopkU64RadixDefaultTests, TopkU64RadixDefaultTest,
+                         Values(TopkShape{/*batch=*/64, /*n=*/32768, /*k=*/256},
+                                TopkShape{/*batch=*/64, /*n=*/16384,
+                                          /*k=*/512}),
+                         TopkShapeTestName);
 
 TEST_F(TopkTest, RewriteStablePartialOrderTopKF32ToUint64) {
   const char* hlo = R"(
@@ -866,87 +892,88 @@ TEST_F(TopkTest, UnstableBFloat16TopKUsesEstimatedScratchSize) {
   }
 }
 
-TEST_F(TopkTest, StableTopKViaUint64UsesEstimatedScratchSize) {
+class StableTopKU64ScratchTest : public TopkShapeTestBase {};
+
+TEST_P(StableTopKU64ScratchTest, StableTopKViaUint64UsesEstimatedScratchSize) {
   if (!device_description().gpu_compute_capability().IsCuda()) {
     GTEST_SKIP() << "RAFT is CUDA-only.";
   }
 
-  // Verify HLO scratch sizing and end-to-end GPU execution across
-  // WarpImmediate (f32[8,1024], k=32), WarpDistributedShm (f32[64,25600],
-  // k=128), Radix8bits (f32[64,16384], k=512), and Radix11bits
-  // (f32[64,32768], k=256).
-  struct TestCase {
-    int batch;
-    int n;
-    int k;
-  };
-  for (const TestCase& tc :
-       {TestCase{8, 1024, 32}, TestCase{64, 25600, 128},
-        TestCase{64, 16384, 512}, TestCase{64, 32768, 256}}) {
-    SCOPED_TRACE(
-        absl::Substitute("batch=$0, n=$1, k=$2", tc.batch, tc.n, tc.k));
-    const std::string hlo = absl::Substitute(
-        R"hlo(
-      HloModule m
+  const TopkShape& shape = GetParam();
+  const std::string hlo = absl::Substitute(
+      R"hlo(
+    HloModule m
 
-      %compare-gt.1 {
-        p.1.lhs = s32[] parameter(2)
-        p.1.rhs = s32[] parameter(3)
-        p.0.lhs = f32[] parameter(0)
-        p.0.rhs = f32[] parameter(1)
-        ROOT compare = pred[] compare(p.0.lhs, p.0.rhs), direction=GT, order=TOTAL
-      }
+    %compare-gt.1 {
+      p.1.lhs = s32[] parameter(2)
+      p.1.rhs = s32[] parameter(3)
+      p.0.lhs = f32[] parameter(0)
+      p.0.rhs = f32[] parameter(1)
+      ROOT compare = pred[] compare(p.0.lhs, p.0.rhs), direction=GT, order=TOTAL
+    }
 
-      ENTRY top_k {
-        arg = f32[$0,$1] parameter(0)
-        ROOT topk = (f32[$0,$2], s32[$0,$2]) custom-call(arg), custom_call_target="TopK", called_computations={%compare-gt.1}, backend_config={is_stable = true, order = "TOTAL"}
-      }
-    )hlo",
-        tc.batch, tc.n, tc.k);
+    ENTRY top_k {
+      arg = f32[$0,$1] parameter(0)
+      ROOT topk = (f32[$0,$2], s32[$0,$2]) custom-call(arg), custom_call_target="TopK", called_computations={%compare-gt.1}, backend_config={is_stable = true, order = "TOTAL"}
+    }
+  )hlo",
+      shape.batch, shape.n, shape.k);
 
-    HloModuleConfig config = GetModuleConfigForTest();
-    config.mutable_debug_options()
-        .set_xla_gpu_experimental_enable_raft_for_stable_topk(true);
-    config.mutable_debug_options()
-        .set_xla_gpu_experimental_enable_raft_u64_radix(true);
-    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> topk_module,
-                         ParseAndReturnVerifiedModule(hlo, config));
-    std::unique_ptr<HloModule> reference_module =
-        topk_module->Clone("reference");
+  HloModuleConfig config = GetModuleConfigForTest();
+  config.mutable_debug_options()
+      .set_xla_gpu_experimental_enable_raft_for_stable_topk(true);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> topk_module,
+                       ParseAndReturnVerifiedModule(hlo, config));
+  std::unique_ptr<HloModule> reference_module = topk_module->Clone("reference");
 
-    ASSERT_OK_AND_ASSIGN(
-        bool changed,
-        TopkSpecializer(device_description()).Run(topk_module.get()));
-    ASSERT_TRUE(changed);
+  ASSERT_OK_AND_ASSIGN(
+      bool changed,
+      TopkSpecializer(device_description()).Run(topk_module.get()));
+  ASSERT_TRUE(changed);
 
-    const se::CudaComputeCapability* cuda_cc =
-        device_description().gpu_compute_capability().cuda_compute_capability();
-    ASSERT_NE(cuda_cc, nullptr);
-    const int expected_sm_count =
-        GetRaftSelectKMaxSmCount(*cuda_cc, device_description().core_count());
-    ASSERT_OK_AND_ASSIGN(int64_t expected_scratch_bytes,
-                         EstimateRaftSelectKScratchBytesUInt64(
-                             tc.batch, tc.n, tc.k, expected_sm_count));
+  const se::CudaComputeCapability* cuda_cc =
+      device_description().gpu_compute_capability().cuda_compute_capability();
+  ASSERT_NE(cuda_cc, nullptr);
+  const int expected_sm_count =
+      GetRaftSelectKMaxSmCount(*cuda_cc, device_description().core_count());
+  ASSERT_OK_AND_ASSIGN(int64_t expected_scratch_bytes,
+                       EstimateRaftSelectKScratchBytesUInt64(
+                           shape.batch, shape.n, shape.k, expected_sm_count));
 
-    const HloInstruction* root =
-        topk_module->entry_computation()->root_instruction();
-    const HloInstruction* custom_call = root->operand(1)->operand(0);
-    EXPECT_EQ(custom_call->custom_call_target(), "__gpu$TopK");
-    ASSERT_EQ(custom_call->shape().tuple_shapes().size(), 3);
-    EXPECT_EQ(custom_call->shape().tuple_shapes(0).element_type(), U64);
-    EXPECT_EQ(custom_call->shape().tuple_shapes(2).dimensions(0),
-              expected_scratch_bytes);
+  const HloInstruction* root =
+      topk_module->entry_computation()->root_instruction();
+  const HloInstruction* custom_call = root->operand(1)->operand(0);
+  EXPECT_EQ(custom_call->custom_call_target(), "__gpu$TopK");
+  ASSERT_EQ(custom_call->shape().tuple_shapes().size(), 3);
+  EXPECT_EQ(custom_call->shape().tuple_shapes(0).element_type(), U64);
+  EXPECT_EQ(custom_call->shape().tuple_shapes(2).dimensions(0),
+            expected_scratch_bytes);
 
-    ASSERT_OK_AND_ASSIGN(changed, TopkDecomposer().Run(reference_module.get()));
-    ASSERT_TRUE(changed);
-    reference_module->mutable_config()
-        .mutable_debug_options()
-        .add_xla_disable_hlo_passes("topk-rewriter");
+  ASSERT_OK_AND_ASSIGN(changed, TopkDecomposer().Run(reference_module.get()));
+  ASSERT_TRUE(changed);
+  reference_module->mutable_config()
+      .mutable_debug_options()
+      .add_xla_disable_hlo_passes("topk-rewriter");
 
-    EXPECT_TRUE(RunAndCompareTwoModules(
-        std::move(topk_module), std::move(reference_module), std::nullopt));
-  }
+  EXPECT_TRUE(RunAndCompareTwoModules(
+      std::move(topk_module), std::move(reference_module), std::nullopt));
 }
+
+// Verify HLO scratch sizing and end-to-end GPU execution across WarpImmediate,
+// WarpDistributedShm, Radix8bits, Radix11bits, and Radix11bitsExtraPass.
+INSTANTIATE_TEST_SUITE_P(StableTopKU64ScratchTests, StableTopKU64ScratchTest,
+                         Values(
+                             // WarpImmediate
+                             TopkShape{/*batch=*/8, /*n=*/1024, /*k=*/32},
+                             // WarpDistributedShm
+                             TopkShape{/*batch=*/64, /*n=*/25600, /*k=*/128},
+                             // Radix8bits
+                             TopkShape{/*batch=*/64, /*n=*/16384, /*k=*/512},
+                             // Radix11bits
+                             TopkShape{/*batch=*/64, /*n=*/32768, /*k=*/256},
+                             // Radix11bitsExtraPass
+                             TopkShape{/*batch=*/1024, /*n=*/20480, /*k=*/512}),
+                         TopkShapeTestName);
 
 TEST_F(TopkTest, RejectsZeroBatchStableTopKForRaftU64) {
   const char* hlo = R"hlo(

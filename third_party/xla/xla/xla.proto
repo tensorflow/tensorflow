@@ -2114,9 +2114,9 @@ message DebugOptions {
   optional bool xla_fail_on_autotune_cache_miss = 583;
 
   // If true, enables RAFT select_k Radix paths for U64-packed stable TopK.
-  // TODO(b/409009349): Enable by default after 2026-11-28 once the 14-day GPU
-  // AOT forward-compatibility window for U64 segmented radix sort has elapsed.
-  optional bool xla_gpu_experimental_enable_raft_u64_radix = 584;
+  // TODO(b/409009349): Remove this flag.
+  optional bool xla_gpu_experimental_enable_raft_u64_radix = 584
+      [deprecated = true];
 
   optional string xla_gpu_compileiq_db_path = 588;
 

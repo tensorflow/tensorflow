@@ -617,7 +617,6 @@ DebugOptions DefaultDebugOptionsIgnoringFlags() {
   opts.set_xla_gpu_gxl_scratch_size_bytes(64 * 1024 * 1024);
   opts.set_xla_gpu_enable_persistent_symmetric_memory(false);
   opts.set_xla_gpu_experimental_enable_raft_for_stable_topk(true);
-  opts.set_xla_gpu_experimental_enable_raft_u64_radix(false);
   opts.set_xla_gpu_experimental_enable_tensor_ir(false);
   opts.set_xla_gpu_experimental_enable_reduction_dimension_tiling(true);
   opts.set_xla_gpu_experimental_multi_phase_fusion(true);
@@ -4071,13 +4070,9 @@ void MakeDebugOptionsFlags(std::vector<tsl::Flag>* flag_list,
                 set_xla_gpu_experimental_enable_raft_for_stable_topk),
         debug_options->xla_gpu_experimental_enable_raft_for_stable_topk(),
         "If true, enables RAFT for stable TopK."));
-    flag_list->push_back(tsl::Flag(
-        "xla_gpu_experimental_enable_raft_u64_radix",
-        bool_setter_for(
-            &DebugOptions::set_xla_gpu_experimental_enable_raft_u64_radix),
-        debug_options->xla_gpu_experimental_enable_raft_u64_radix(),
-        "If true, enables RAFT select_k Radix paths for U64-packed stable "
-        "TopK."));
+    flag_list->push_back(tsl::Flag("xla_gpu_experimental_enable_raft_u64_radix",
+                                   noop_flag_setter<bool>, true,
+                                   "Deprecated, do not use."));
     flag_list->push_back(tsl::Flag(
         "xla_gpu_experimental_enable_tensor_ir",
         bool_setter_for(
