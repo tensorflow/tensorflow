@@ -481,6 +481,7 @@ def lit_test(
         env = env,
         timeout = timeout,
         exec_properties = exec_properties,
+        tags = (kwargs.pop("tags", None) or []) + ["lit_test"],
         **kwargs
     )
 
