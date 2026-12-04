@@ -2128,21 +2128,23 @@ message DebugOptions {
   // allocations during GPU buffer assignment. Output buffers get new addresses
   // across executions, so sharing them with temporaries forces command buffers
   // (CUDA graphs) to update and re-capture unrelated ops on every step. Keeping
-  // temporaries in the temp heap avoids these updates at the cost of slightly
-  // higher peak device memory.
-  enum TempBufferLiveOutMode {
-    TEMP_BUFFER_LIVE_OUT_MODE_UNSPECIFIED = 0;
+  // temporaries in the temp heap avoids these updates. May increase peak device
+  // memory usage.
+  enum TempBufferMode {
+    TEMP_BUFFER_MODE_UNSPECIFIED = 0;
     // Allow temporary buffers to share output allocations.
-    TEMP_CAN_LIVE_OUT = 1;
-    // Keep all temporary buffers out of all `maybe_live_out` allocations,
-    // including parameter-aliased (`input_output_alias`) outputs.
-    ALL_TEMPS_MUST_NOT_LIVE_OUT = 2;
-    // Keep temporary buffers out of non-parameter-aliased `maybe_live_out`
-    // allocations while preserving temp reuse in donated `input_output_alias`
-    // allocations.
-    NON_ALIASED_TEMPS_MUST_NOT_LIVE_OUT = 3;
+    TEMPS_MAY_SHARE_OUTPUTS = 1;
+    // Keep temporary buffers out of all `maybe_live_out` allocations, including
+    // parameter-aliased (`input_output_alias`) outputs.
+    ISOLATE_TEMPS_FROM_ALL_OUTPUTS = 2;
+    // Keep temporary buffers out of non-donated `maybe_live_out` allocations
+    // while preserving temp reuse in donated (`input_output_alias`) outputs,
+    // whose addresses are assumed stable across steps. If a `kMayAlias`
+    // donation is declined at runtime, a fresh copy is allocated and temps
+    // sharing it will still trigger command-buffer updates.
+    ISOLATE_TEMPS_FROM_NON_DONATED_OUTPUTS = 3;
   }
-  optional TempBufferLiveOutMode xla_gpu_experimental_temp_buffer_mode = 593;
+  optional TempBufferMode xla_gpu_experimental_temp_buffer_mode = 593;
 
   // Next id: 594
 

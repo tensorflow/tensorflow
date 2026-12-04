@@ -5511,9 +5511,13 @@ ENTRY Main {
             GetAllocation(*buffers, param0, {1, 1}));
 }
 
-TEST_F(BufferAssignmentTest, NonAliasedTempMustNotLiveOutPreventsTempSharing) {
+class IsolateTempsFromNonDonatedOutputsOrderTest
+    : public BufferAssignmentTest,
+      public ::testing::WithParamInterface<bool> {};
+
+TEST_P(IsolateTempsFromNonDonatedOutputsOrderTest, PreventsTempSharing) {
   constexpr absl::string_view kHlo = R"(
-HloModule NonAliasedTempMustNotLiveOut, is_scheduled=true
+HloModule IsolateTempsFromNonDonatedOutputs, is_scheduled=true
 
 ENTRY main {
   p0 = f32[16] parameter(0)
@@ -5524,11 +5528,12 @@ ENTRY main {
   ASSERT_OK_AND_ASSIGN(auto m, ParseAndReturnVerifiedModule(kHlo));
   const HloInstruction* temp = FindInstruction(m.get(), "temp");
   const HloInstruction* out = FindInstruction(m.get(), "out");
+  const bool temp_first = GetParam();
 
-  auto assign = [&](bool non_aliased_temp_must_not_live_out, bool temp_first) {
+  auto assign = [&](bool isolate_temps_from_non_donated_outputs) {
     BufferAssigner::Options opts;
-    opts.non_aliased_temp_must_not_live_out =
-        non_aliased_temp_must_not_live_out;
+    opts.isolate_temps_from_non_donated_outputs =
+        isolate_temps_from_non_donated_outputs;
     opts.buffer_order = temp_first ? BufferAssigner::BufferOrder::kTopological
                                    : BufferAssigner::BufferOrder::kBiggestFirst;
     std::unique_ptr<HloOrdering> ordering =
@@ -5542,27 +5547,28 @@ ENTRY main {
         [](LogicalBuffer::Color) { return 1; }, std::move(opts));
   };
 
-  for (bool temp_first : {false, true}) {
-    SCOPED_TRACE(temp_first ? "temp_first" : "live_out_first");
-    ASSERT_OK_AND_ASSIGN(
-        auto shared,
-        assign(/*non_aliased_temp_must_not_live_out=*/false, temp_first));
-    EXPECT_EQ(GetAllocation(*shared, temp, {}),
-              GetAllocation(*shared, out, {}));
+  ASSERT_OK_AND_ASSIGN(
+      auto shared, assign(/*isolate_temps_from_non_donated_outputs=*/false));
+  EXPECT_EQ(GetAllocation(*shared, temp, {}), GetAllocation(*shared, out, {}));
 
-    ASSERT_OK_AND_ASSIGN(
-        auto isolated,
-        assign(/*non_aliased_temp_must_not_live_out=*/true, temp_first));
-    const BufferAllocation& temp_alloc = GetAllocation(*isolated, temp, {});
-    const BufferAllocation& out_alloc = GetAllocation(*isolated, out, {});
-    EXPECT_FALSE(temp_alloc.maybe_live_out());
-    EXPECT_TRUE(out_alloc.maybe_live_out());
-    EXPECT_NE(temp_alloc, out_alloc);
-  }
+  ASSERT_OK_AND_ASSIGN(auto isolated,
+                       assign(/*isolate_temps_from_non_donated_outputs=*/true));
+  const BufferAllocation& temp_alloc = GetAllocation(*isolated, temp, {});
+  const BufferAllocation& out_alloc = GetAllocation(*isolated, out, {});
+  EXPECT_FALSE(temp_alloc.maybe_live_out());
+  EXPECT_TRUE(out_alloc.maybe_live_out());
+  EXPECT_NE(temp_alloc, out_alloc);
 }
 
+INSTANTIATE_TEST_SUITE_P(BufferAssignmentTest,
+                         IsolateTempsFromNonDonatedOutputsOrderTest,
+                         ::testing::Bool(),
+                         [](const ::testing::TestParamInfo<bool>& info) {
+                           return info.param ? "TempFirst" : "LiveOutFirst";
+                         });
+
 TEST_F(BufferAssignmentTest,
-       NonAliasedTempMustNotLiveOutPreservesParameterOutputAlias) {
+       IsolateTempsFromNonDonatedOutputsPreservesParameterOutputAlias) {
   constexpr absl::string_view kAliasedHlo = R"(
 HloModule AliasedLiveOut, is_scheduled=true,
   input_output_alias={ {}: (0, {}) }
@@ -5575,7 +5581,7 @@ ENTRY main {
 )";
   ASSERT_OK_AND_ASSIGN(auto m, ParseAndReturnVerifiedModule(kAliasedHlo));
   BufferAssigner::Options opts;
-  opts.non_aliased_temp_must_not_live_out = true;
+  opts.isolate_temps_from_non_donated_outputs = true;
   ASSERT_OK_AND_ASSIGN(
       auto buffers,
       BufferAssigner::Run(

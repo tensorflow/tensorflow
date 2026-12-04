@@ -129,22 +129,22 @@ TEST(DebugOptions, CommandBufferUpdateModesParseFromFlags) {
   }
 }
 
-TEST(DebugOptions, TempBufferLiveOutModeDefaultsToTempCanLiveOut) {
+TEST(DebugOptions, TempBufferModeDefaultsToTempsMayShareOutputs) {
   EXPECT_EQ(DefaultDebugOptionsIgnoringFlags()
                 .xla_gpu_experimental_temp_buffer_mode(),
-            DebugOptions::TEMP_CAN_LIVE_OUT);
+            DebugOptions::TEMPS_MAY_SHARE_OUTPUTS);
 }
 
-struct TempBufferLiveOutModeFlagTestParam {
+struct TempBufferModeFlagTestParam {
   std::string name;
   std::string flag_value;
-  DebugOptions::TempBufferLiveOutMode expected;
+  DebugOptions::TempBufferMode expected;
 };
 
-class TempBufferLiveOutModeFlagTest
-    : public ::testing::TestWithParam<TempBufferLiveOutModeFlagTestParam> {};
+class TempBufferModeFlagTest
+    : public ::testing::TestWithParam<TempBufferModeFlagTestParam> {};
 
-TEST_P(TempBufferLiveOutModeFlagTest, ParsesFromFlags) {
+TEST_P(TempBufferModeFlagTest, ParsesFromFlags) {
   int* pargc;
   std::vector<char*>* pargv;
   ResetFlagsFromEnvForTesting("XLA_FLAGS", &pargc, &pargv);
@@ -161,24 +161,34 @@ TEST_P(TempBufferLiveOutModeFlagTest, ParsesFromFlags) {
 }
 
 INSTANTIATE_TEST_SUITE_P(
-    DebugOptions, TempBufferLiveOutModeFlagTest,
+    DebugOptions, TempBufferModeFlagTest,
     ::testing::Values(
-        TempBufferLiveOutModeFlagTestParam{"TempCanLiveOut",
-                                           "TEMP_CAN_LIVE_OUT",
-                                           DebugOptions::TEMP_CAN_LIVE_OUT},
-        TempBufferLiveOutModeFlagTestParam{
-            "AllTempsMustNotLiveOut", "ALL_TEMPS_MUST_NOT_LIVE_OUT",
-            DebugOptions::ALL_TEMPS_MUST_NOT_LIVE_OUT},
-        TempBufferLiveOutModeFlagTestParam{
-            "NonAliasedTempsMustNotLiveOut",
-            "NON_ALIASED_TEMPS_MUST_NOT_LIVE_OUT",
-            DebugOptions::NON_ALIASED_TEMPS_MUST_NOT_LIVE_OUT},
-        TempBufferLiveOutModeFlagTestParam{
-            "NonAliasedTempsMustNotLiveOutLowercase",
-            "non_aliased_temps_must_not_live_out",
-            DebugOptions::NON_ALIASED_TEMPS_MUST_NOT_LIVE_OUT}),
-    [](const ::testing::TestParamInfo<TempBufferLiveOutModeFlagTestParam>&
-           info) { return info.param.name; });
+        TempBufferModeFlagTestParam{"TempsMayShareOutputs",
+                                    "TEMPS_MAY_SHARE_OUTPUTS",
+                                    DebugOptions::TEMPS_MAY_SHARE_OUTPUTS},
+        TempBufferModeFlagTestParam{
+            "IsolateTempsFromAllOutputs", "ISOLATE_TEMPS_FROM_ALL_OUTPUTS",
+            DebugOptions::ISOLATE_TEMPS_FROM_ALL_OUTPUTS},
+        TempBufferModeFlagTestParam{
+            "IsolateTempsFromNonDonatedOutputs",
+            "ISOLATE_TEMPS_FROM_NON_DONATED_OUTPUTS",
+            DebugOptions::ISOLATE_TEMPS_FROM_NON_DONATED_OUTPUTS},
+        TempBufferModeFlagTestParam{
+            "IsolateTempsFromNonDonatedOutputsLowercase",
+            "isolate_temps_from_non_donated_outputs",
+            DebugOptions::ISOLATE_TEMPS_FROM_NON_DONATED_OUTPUTS}),
+    [](const ::testing::TestParamInfo<TempBufferModeFlagTestParam>& info) {
+      return info.param.name;
+    });
+
+TEST(DebugOptions, TempBufferModeUnspecifiedRejectedByFlags) {
+  DebugOptions opts = DefaultDebugOptionsIgnoringFlags();
+  std::vector<tsl::Flag> flags;
+  MakeDebugOptionsFlags(&flags, &opts);
+  std::vector<std::string> args = {
+      "--xla_gpu_experimental_temp_buffer_mode=TEMP_BUFFER_MODE_UNSPECIFIED"};
+  EXPECT_FALSE(tsl::Flags::Parse(args, flags));
+}
 
 TEST(DebugOptions, RemovedCommandBufferUpdateModesRejectedByTextProto) {
   for (const char* name : {"DYNAMIC_ALLOCATE", "VMM_PERSISTENT_TEMP",

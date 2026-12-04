@@ -1448,7 +1448,25 @@ TEST_F(GpuMemorySpaceAssignmentTest,
             alias_analysis->GetUniqueBufferAt(ag_fusion));
 }
 
-TEST_F(GpuMemorySpaceAssignmentTest, TempBufferLiveOutModes) {
+TEST_F(GpuMemorySpaceAssignmentTest,
+       TempBufferModeDefaultsToTempsMayShareOutputs) {
+  EXPECT_EQ(GetModuleConfigForTest()
+                .debug_options()
+                .xla_gpu_experimental_temp_buffer_mode(),
+            DebugOptions::TEMPS_MAY_SHARE_OUTPUTS);
+}
+
+struct TempBufferModeTestParam {
+  DebugOptions::TempBufferMode mode;
+  bool fresh_temp_shares_output;
+  bool donated_temp_shares_output;
+};
+
+class TempBufferModeTest
+    : public GpuMemorySpaceAssignmentTest,
+      public ::testing::WithParamInterface<TempBufferModeTestParam> {};
+
+TEST_P(TempBufferModeTest, FreshAndAliasedModules) {
   constexpr absl::string_view kFreshHlo = R"(
     HloModule fresh, is_scheduled=true
 
@@ -1473,40 +1491,96 @@ TEST_F(GpuMemorySpaceAssignmentTest, TempBufferLiveOutModes) {
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> aliased_module,
                        ParseAndReturnVerifiedModule(kAliasedHlo));
   DebugOptions options = fresh_module->config().debug_options();
-  EXPECT_EQ(options.xla_gpu_experimental_temp_buffer_mode(),
-            DebugOptions::TEMP_CAN_LIVE_OUT);
+  options.set_xla_gpu_experimental_temp_buffer_mode(GetParam().mode);
 
-  struct Case {
-    DebugOptions::TempBufferLiveOutMode mode;
-    bool fresh_temp_lives_out;
-    bool aliased_temp_lives_out;
-  };
-  for (const Case& c : {
-           Case{DebugOptions::TEMP_CAN_LIVE_OUT, true, true},
-           Case{DebugOptions::NON_ALIASED_TEMPS_MUST_NOT_LIVE_OUT, false, true},
-           Case{DebugOptions::ALL_TEMPS_MUST_NOT_LIVE_OUT, false, false},
-       }) {
-    SCOPED_TRACE(DebugOptions::TempBufferLiveOutMode_Name(c.mode));
-    options.set_xla_gpu_experimental_temp_buffer_mode(c.mode);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<BufferAssignment> fresh,
+                       RunGpuBufferAssignment(fresh_module.get(), options));
+  EXPECT_THAT(IsInMaybeLiveOutAllocation(
+                  *fresh, FindInstruction(fresh_module.get(), "temp")),
+              IsOkAndHolds(GetParam().fresh_temp_shares_output));
 
-    ASSERT_OK_AND_ASSIGN(std::unique_ptr<BufferAssignment> fresh,
-                         RunGpuBufferAssignment(fresh_module.get(), options));
-    EXPECT_THAT(IsInMaybeLiveOutAllocation(
-                    *fresh, FindInstruction(fresh_module.get(), "temp")),
-                IsOkAndHolds(c.fresh_temp_lives_out));
-    EXPECT_THAT(IsInMaybeLiveOutAllocation(
-                    *fresh, FindInstruction(fresh_module.get(), "out")),
-                IsOkAndHolds(true));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<BufferAssignment> aliased,
+                       RunGpuBufferAssignment(aliased_module.get(), options));
+  EXPECT_THAT(IsInMaybeLiveOutAllocation(
+                  *aliased, FindInstruction(aliased_module.get(), "temp")),
+              IsOkAndHolds(GetParam().donated_temp_shares_output));
+  ASSERT_OK_AND_ASSIGN(BufferAllocation::Slice p0_slice,
+                       aliased->GetUniqueTopLevelSlice(
+                           FindInstruction(aliased_module.get(), "p0")));
+  ASSERT_OK_AND_ASSIGN(BufferAllocation::Slice out_slice,
+                       aliased->GetUniqueTopLevelSlice(
+                           FindInstruction(aliased_module.get(), "out")));
+  EXPECT_EQ(out_slice.allocation(), p0_slice.allocation());
+  EXPECT_TRUE(out_slice.allocation()->is_parameter_aliased_with_output());
+}
 
-    ASSERT_OK_AND_ASSIGN(std::unique_ptr<BufferAssignment> aliased,
-                         RunGpuBufferAssignment(aliased_module.get(), options));
-    EXPECT_THAT(IsInMaybeLiveOutAllocation(
-                    *aliased, FindInstruction(aliased_module.get(), "temp")),
-                IsOkAndHolds(c.aliased_temp_lives_out));
-    EXPECT_THAT(IsInMaybeLiveOutAllocation(
-                    *aliased, FindInstruction(aliased_module.get(), "out")),
-                IsOkAndHolds(true));
-  }
+TEST_P(TempBufferModeTest, MixedDonatedAndNonDonatedOutputs) {
+  constexpr absl::string_view kMixedHlo = R"(
+    HloModule mixed, is_scheduled=true,
+      input_output_alias={ {0}: (0, {}) }
+
+    ENTRY main {
+      p0 = f32[1024] parameter(0)
+      p1 = f32[1024] parameter(1)
+      temp_donated = f32[1024] negate(p0)
+      out_donated = f32[1024] exponential(temp_donated)
+      temp_fresh = f32[1024] negate(p1)
+      out_fresh = f32[1024] exponential(temp_fresh)
+      ROOT root = (f32[1024], f32[1024]) tuple(out_donated, out_fresh)
+    }
+  )";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(kMixedHlo));
+  DebugOptions options = module->config().debug_options();
+  options.set_xla_gpu_experimental_temp_buffer_mode(GetParam().mode);
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<BufferAssignment> assignment,
+                       RunGpuBufferAssignment(module.get(), options));
+  ASSERT_OK_AND_ASSIGN(
+      BufferAllocation::Slice p0_slice,
+      assignment->GetUniqueTopLevelSlice(FindInstruction(module.get(), "p0")));
+  ASSERT_OK_AND_ASSIGN(BufferAllocation::Slice out_donated_slice,
+                       assignment->GetUniqueTopLevelSlice(
+                           FindInstruction(module.get(), "out_donated")));
+  EXPECT_EQ(out_donated_slice.allocation(), p0_slice.allocation());
+  EXPECT_TRUE(
+      out_donated_slice.allocation()->is_parameter_aliased_with_output());
+
+  EXPECT_THAT(IsInMaybeLiveOutAllocation(
+                  *assignment, FindInstruction(module.get(), "temp_fresh")),
+              IsOkAndHolds(GetParam().fresh_temp_shares_output));
+  EXPECT_THAT(IsInMaybeLiveOutAllocation(
+                  *assignment, FindInstruction(module.get(), "temp_donated")),
+              IsOkAndHolds(GetParam().donated_temp_shares_output));
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    GpuMemorySpaceAssignmentTest, TempBufferModeTest,
+    ::testing::Values(
+        TempBufferModeTestParam{DebugOptions::TEMP_BUFFER_MODE_UNSPECIFIED,
+                                true, true},
+        TempBufferModeTestParam{DebugOptions::TEMPS_MAY_SHARE_OUTPUTS, true,
+                                true},
+        TempBufferModeTestParam{
+            DebugOptions::ISOLATE_TEMPS_FROM_NON_DONATED_OUTPUTS, false, true},
+        TempBufferModeTestParam{DebugOptions::ISOLATE_TEMPS_FROM_ALL_OUTPUTS,
+                                false, false}),
+    [](const ::testing::TestParamInfo<TempBufferModeTestParam>& info) {
+      return DebugOptions::TempBufferMode_Name(info.param.mode);
+    });
+
+TEST_F(GpuMemorySpaceAssignmentTest,
+       CreateBufferAssignerOptionsPreservesKeepCollectivesOutOfOutputs) {
+  DebugOptions options = GetModuleConfigForTest().debug_options();
+  options.set_xla_gpu_experimental_temp_buffer_mode(
+      DebugOptions::ISOLATE_TEMPS_FROM_ALL_OUTPUTS);
+  options.set_xla_gpu_command_buffer_keep_collectives_out_of_outputs(true);
+  EXPECT_TRUE(
+      CreateBufferAssignerOptions(options).must_not_live_out.has_value());
+
+  options.set_xla_gpu_command_buffer_keep_collectives_out_of_outputs(false);
+  EXPECT_FALSE(
+      CreateBufferAssignerOptions(options).must_not_live_out.has_value());
 }
 
 }  // namespace

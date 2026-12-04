@@ -367,7 +367,7 @@ DebugOptions DefaultDebugOptionsIgnoringFlags() {
   opts.set_xla_gpu_temp_buffer_use_separate_color(false);
   opts.set_xla_gpu_temp_buffer_use_collective_color(true);
   opts.set_xla_gpu_experimental_temp_buffer_mode(
-      DebugOptions::TEMP_CAN_LIVE_OUT);
+      DebugOptions::TEMPS_MAY_SHARE_OUTPUTS);
   opts.set_xla_gpu_require_exclusive_lock(false);
 
   opts.set_xla_gpu_redzone_padding_bytes(8 * 1024 * 1024);
@@ -1018,10 +1018,10 @@ void MakeDebugOptionsFlags(std::vector<tsl::Flag>* flag_list,
   // Custom "sub-parser" lambda for `xla_gpu_experimental_temp_buffer_mode`.
   auto setter_for_xla_gpu_experimental_temp_buffer_mode =
       [debug_options](const std::string& value) {
-        DebugOptions::TempBufferLiveOutMode mode;
-        if (!DebugOptions::TempBufferLiveOutMode_Parse(
-                absl::AsciiStrToUpper(value), &mode) ||
-            mode == DebugOptions::TEMP_BUFFER_LIVE_OUT_MODE_UNSPECIFIED) {
+        DebugOptions::TempBufferMode mode;
+        if (!DebugOptions::TempBufferMode_Parse(absl::AsciiStrToUpper(value),
+                                                &mode) ||
+            mode == DebugOptions::TEMP_BUFFER_MODE_UNSPECIFIED) {
           return false;
         }
         debug_options->set_xla_gpu_experimental_temp_buffer_mode(mode);
@@ -3024,14 +3024,14 @@ void MakeDebugOptionsFlags(std::vector<tsl::Flag>* flag_list,
     flag_list->push_back(tsl::Flag(
         "xla_gpu_experimental_temp_buffer_mode",
         setter_for_xla_gpu_experimental_temp_buffer_mode,
-        DebugOptions::TempBufferLiveOutMode_Name(
+        DebugOptions::TempBufferMode_Name(
             debug_options->xla_gpu_experimental_temp_buffer_mode()),
         "Controls whether temporary buffers may share maybe_live_out output "
-        "allocations: TEMP_CAN_LIVE_OUT, ALL_TEMPS_MUST_NOT_LIVE_OUT, or "
-        "NON_ALIASED_TEMPS_MUST_NOT_LIVE_OUT. Output buffers change addresses "
-        "across executions, so keeping temporaries in the temp heap avoids "
-        "unnecessary command buffer (CUDA graph) updates and child-graph "
-        "re-captures. May slightly increase peak device memory consumption."));
+        "allocations: TEMPS_MAY_SHARE_OUTPUTS, ISOLATE_TEMPS_FROM_ALL_OUTPUTS, "
+        "or ISOLATE_TEMPS_FROM_NON_DONATED_OUTPUTS. Output buffers change "
+        "addresses across executions, so keeping temporaries in the temp heap "
+        "avoids unnecessary command buffer (CUDA graph) updates and "
+        "child-graph re-captures. May increase peak device memory usage."));
     flag_list->push_back(tsl::Flag("xla_gpu_copy_insertion_use_region_analysis",
                                    noop_flag_setter<bool>, false,
                                    "[Deprecated, do not use]."));

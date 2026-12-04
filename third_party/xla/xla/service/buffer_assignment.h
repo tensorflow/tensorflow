@@ -1146,7 +1146,7 @@ class BufferAssigner {
 
     // If true, keeps non-live-out buffers out of non-parameter-aliased
     // maybe_live_out allocations (and vice versa).
-    bool non_aliased_temp_must_not_live_out = false;
+    bool isolate_temps_from_non_donated_outputs = false;
 
     // Optional callbacks to override live-range interference analysis between
     // two buffer values (e.g. for target-specific concurrency or barriers).
