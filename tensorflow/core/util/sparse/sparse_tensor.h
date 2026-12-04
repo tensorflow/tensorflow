@@ -506,6 +506,24 @@ inline absl::Status SparseTensor::Split(const SparseTensor& input_tensor,
                                         const int split_dim,
                                         const int num_split,
                                         std::vector<SparseTensor>* result) {
+  // Both arguments are used before any of the work below: `split_dim` indexes
+  // the shape array, and `num_split` sizes the per-slice vectors and divides
+  // the size of the split dimension. Validate them up front so that an
+  // out-of-range `split_dim` or a non-positive `num_split` is reported instead
+  // of reading past the end of the shape array, requesting a negative
+  // allocation, or dividing by zero.
+  const int num_dim = input_tensor.shape().size();
+  if (!(split_dim >= 0 && split_dim < num_dim)) {
+    return absl::InvalidArgumentError(
+        absl::StrCat("num_dim must be in the interval [0, ", num_dim, ")"));
+  }
+  const int split_dim_size = input_tensor.shape()[split_dim];
+  if (!(num_split > 0 && num_split <= split_dim_size)) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "num_split must be in the interval (0, ", split_dim_size, "]"));
+  }
+  const int split_size = split_dim_size / num_split;
+
   std::vector<Tensor> output_indices;
   std::vector<Tensor> output_values;
   std::vector<TensorShape> output_shapes;
@@ -521,18 +539,6 @@ inline absl::Status SparseTensor::Split(const SparseTensor& input_tensor,
   auto input_indices_t = input_tensor.indices().matrix<int64_t>();
 
   std::vector<int> num_values(num_split, 0);
-  const int num_dim = input_tensor.shape().size();
-  const int split_dim_size = input_tensor.shape()[split_dim];
-  const int split_size = split_dim_size / num_split;
-
-  if (!(num_split > 0 && num_split <= split_dim_size)) {
-    return absl::InvalidArgumentError(absl::StrCat(
-        "num_split must be in the interval (0, ", split_dim_size, "]"));
-  }
-  if (!(split_dim >= 0 && split_dim < num_dim)) {
-    return absl::InvalidArgumentError(
-        absl::StrCat("num_dim must be in the interval [0, ", num_dim, ")"));
-  }
 
   const int residual = split_dim_size % num_split;
   for (int i = 0; i < input_tensor.indices().dim_size(0); ++i) {

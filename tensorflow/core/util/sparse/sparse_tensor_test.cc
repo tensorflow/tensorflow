@@ -669,6 +669,50 @@ TEST(SparseTensorTest, Split) {
   EXPECT_EQ(st_list[1].indices().matrix<int64_t>()(0, 1), 0);
 }
 
+TEST(SparseTensorTest, SplitRejectsOutOfRangeSplitDim) {
+  Tensor ids(DT_INT64, TensorShape({1, 2}));
+  ids.matrix<int64_t>()(0, 0) = 0;
+  ids.matrix<int64_t>()(0, 1) = 0;
+
+  Tensor vals(DT_INT64, TensorShape({1}));
+  vals.vec<int64_t>()(0) = 1;
+
+  SparseTensor st;
+  TF_ASSERT_OK(SparseTensor::Create(ids, vals, TensorShape({4, 3}), &st));
+
+  std::vector<SparseTensor> st_list;
+  EXPECT_EQ(SparseTensor::Split<int64_t>(st, /*split_dim=*/2, /*num_split=*/2,
+                                         &st_list)
+                .code(),
+            error::INVALID_ARGUMENT);
+  EXPECT_EQ(SparseTensor::Split<int64_t>(st, /*split_dim=*/-1, /*num_split=*/2,
+                                         &st_list)
+                .code(),
+            error::INVALID_ARGUMENT);
+}
+
+TEST(SparseTensorTest, SplitRejectsNonPositiveNumSplit) {
+  Tensor ids(DT_INT64, TensorShape({1, 2}));
+  ids.matrix<int64_t>()(0, 0) = 0;
+  ids.matrix<int64_t>()(0, 1) = 0;
+
+  Tensor vals(DT_INT64, TensorShape({1}));
+  vals.vec<int64_t>()(0) = 1;
+
+  SparseTensor st;
+  TF_ASSERT_OK(SparseTensor::Create(ids, vals, TensorShape({4, 3}), &st));
+
+  std::vector<SparseTensor> st_list;
+  EXPECT_EQ(SparseTensor::Split<int64_t>(st, /*split_dim=*/0, /*num_split=*/0,
+                                         &st_list)
+                .code(),
+            error::INVALID_ARGUMENT);
+  EXPECT_EQ(SparseTensor::Split<int64_t>(st, /*split_dim=*/0, /*num_split=*/-1,
+                                         &st_list)
+                .code(),
+            error::INVALID_ARGUMENT);
+}
+
 TEST(SparseTensorTest, Slice) {
   const int N = 4;
   const int DIM = 2;
