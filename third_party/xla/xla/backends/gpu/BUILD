@@ -905,6 +905,7 @@ cc_library(
         "//xla/backends/gpu/hlo/transforms:conv_rewriter",
         "//xla/backends/gpu/hlo/transforms:cudnn_fused_conv_rewriter",
         "//xla/backends/gpu/hlo/transforms:sycl_gemm_workspace_pass",
+        "//xla/backends/gpu/hlo/transforms:triangular_solve_rewriter",
         "//xla/backends/gpu/target_lowering:spirv_backend",
         "//xla/hlo/ir:hlo",
         "//xla/hlo/pass:hlo_pass",

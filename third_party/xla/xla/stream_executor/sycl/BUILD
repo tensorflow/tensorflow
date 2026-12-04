@@ -606,6 +606,7 @@ sycl_library(
         "@com_google_absl//absl/log",
         "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/status:statusor",
+        "@local_config_sycl//sycl:sycl_headers",
     ],
     alwayslink = True,
 )
@@ -660,7 +661,13 @@ sycl_library(
         "//xla/service/gpu:matmul_utils",
         "//xla/stream_executor:stream_executor_h",
         "//xla/stream_executor/gpu:gpu_blas_lt",
+        "@com_google_absl//absl/base",
+        "@com_google_absl//absl/log",
+        "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings:string_view",
+        "@local_config_sycl//sycl:sycl_headers",
     ],
 )
 

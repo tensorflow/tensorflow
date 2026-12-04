@@ -16,8 +16,18 @@ limitations under the License.
 #ifndef XLA_STREAM_EXECUTOR_SYCL_ONEMKL_BLAS_H_
 #define XLA_STREAM_EXECUTOR_SYCL_ONEMKL_BLAS_H_
 
+#include <algorithm>
+#include <cstdint>
+#include <limits>
+#include <utility>
+
 #include "oneapi/mkl.hpp"
+#include "absl/base/casts.h"
+#include "absl/log/log.h"
+#include "absl/status/status.h"
 #include "absl/status/status_macros.h"
+#include "absl/status/statusor.h"
+#include "absl/strings/string_view.h"
 #include "xla/service/gpu/matmul_utils.h"
 #include "xla/stream_executor/gpu/gpu_blas_lt.h"
 #include "xla/stream_executor/stream_executor.h"
@@ -26,6 +36,21 @@ limitations under the License.
 namespace stream_executor::sycl {
 
 // Helper functions transforming blas arguments into oneMKL arguments.
+inline oneapi::mkl::uplo ToMklUpperLower(blas::UpperLower uplo) {
+  return (uplo == blas::UpperLower::kUpper) ? oneapi::mkl::uplo::upper
+                                            : oneapi::mkl::uplo::lower;
+}
+
+inline oneapi::mkl::diag ToMklDiagonal(blas::Diagonal diag) {
+  return (diag == blas::Diagonal::kUnit) ? oneapi::mkl::diag::unit
+                                         : oneapi::mkl::diag::nonunit;
+}
+
+inline oneapi::mkl::side ToMklSide(blas::Side side) {
+  return (side == blas::Side::kLeft) ? oneapi::mkl::side::left
+                                     : oneapi::mkl::side::right;
+}
+
 inline oneapi::mkl::transpose ToMklTranspose(blas::Transpose trans) {
   if (trans == blas::Transpose::kTranspose)
     return oneapi::mkl::transpose::trans;
@@ -101,5 +126,78 @@ absl::Status ComplexMatmulImpl(const gpu::GemmConfig& config, Stream* stream,
                           });
   return status.status();
 }
+
+inline ::sycl::queue* GetValidatedTrsmQueue(Stream* stream, uint64_t m,
+                                            uint64_t n,
+                                            absl::string_view fn_name) {
+  if (stream == nullptr) {
+    LOG(ERROR) << fn_name << ": stream must not be null";
+    return nullptr;
+  }
+  if (m > static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) ||
+      n > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+    LOG(ERROR) << fn_name << ": matrix dimensions (" << m << ", " << n
+               << ") do not fit in int64_t";
+    return nullptr;
+  }
+  ::sycl::queue* stream_queue =
+      absl::bit_cast<::sycl::queue*>(stream->platform_specific_handle().stream);
+  if (stream_queue == nullptr) {
+    LOG(ERROR) << fn_name << ": stream has no SYCL queue";
+    return nullptr;
+  }
+  return stream_queue;
+}
+
+template <typename T>
+bool TrsmImpl(Stream* stream, blas::Side side, blas::UpperLower uplo,
+              blas::Transpose trans, blas::Diagonal diag, uint64_t m,
+              uint64_t n, T alpha, const T* a, int lda, T* b, int ldb) {
+  ::sycl::queue* stream_queue =
+      GetValidatedTrsmQueue(stream, m, n, "DoBlasTrsm");
+  if (stream_queue == nullptr) {
+    return false;
+  }
+  absl::StatusOr<::sycl::event> status = ExecMklFunc([&] {
+    return oneapi::mkl::blas::trsm(
+        *stream_queue, ToMklSide(side), ToMklUpperLower(uplo),
+        ToMklTranspose(trans), ToMklDiagonal(diag), static_cast<int64_t>(m),
+        static_cast<int64_t>(n), alpha, a, lda, b, ldb);
+  });
+  if (status.ok()) return true;
+  LOG(ERROR) << status.status();
+  return false;
+}
+
+template <typename T>
+bool TrsmBatchImpl(Stream* stream, blas::Side side, blas::UpperLower uplo,
+                   blas::Transpose trans, blas::Diagonal diag, uint64_t m,
+                   uint64_t n, T alpha, const T** a, int lda, T** b, int ldb,
+                   int batch_count) {
+  ::sycl::queue* stream_queue =
+      GetValidatedTrsmQueue(stream, m, n, "DoBlasTrsmBatched");
+  if (stream_queue == nullptr) {
+    return false;
+  }
+  oneapi::mkl::side mkl_side = ToMklSide(side);
+  oneapi::mkl::uplo mkl_uplo = ToMklUpperLower(uplo);
+  oneapi::mkl::transpose mkl_trans = ToMklTranspose(trans);
+  oneapi::mkl::diag mkl_diag = ToMklDiagonal(diag);
+  int64_t m_i64 = static_cast<int64_t>(m);
+  int64_t n_i64 = static_cast<int64_t>(n);
+  int64_t lda_i64 = lda;
+  int64_t ldb_i64 = ldb;
+  int64_t batch_size = batch_count;
+  // Use Trsm_batch Group API with group_count=1 and group_size=batch_size.
+  absl::StatusOr<::sycl::event> status = ExecMklFunc([&] {
+    return oneapi::mkl::blas::trsm_batch(
+        *stream_queue, &mkl_side, &mkl_uplo, &mkl_trans, &mkl_diag, &m_i64,
+        &n_i64, &alpha, a, &lda_i64, b, &ldb_i64, 1, &batch_size);
+  });
+  if (status.ok()) return true;
+  LOG(ERROR) << status.status();
+  return false;
+}
+
 }  // namespace stream_executor::sycl
 #endif  // XLA_STREAM_EXECUTOR_SYCL_ONEMKL_BLAS_H_

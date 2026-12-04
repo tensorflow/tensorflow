@@ -22,6 +22,7 @@ limitations under the License.
 #include "xla/backends/gpu/hlo/transforms/conv_rewriter.h"
 #include "xla/backends/gpu/hlo/transforms/cudnn_fused_conv_rewriter.h"
 #include "xla/backends/gpu/hlo/transforms/sycl_gemm_workspace_pass.h"
+#include "xla/backends/gpu/hlo/transforms/triangular_solve_rewriter.h"
 #include "xla/backends/gpu/target_lowering/spirv_backend.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/pass/hlo_pass_fix.h"
@@ -122,7 +123,12 @@ absl::Status IntelGpuCompiler::OptimizeHloPostLayoutAssignment(
   post_pipeline.AddPass<SyclGemmWorkspacePass>(
       gpu_topology.gpu_target_config()
           .device_description.gpu_compute_capability());
-  return post_pipeline.Run(hlo_module).status();
+  // Transform TriangularSolve ops into custom-calls.
+  post_pipeline.AddPass<TriangularSolveRewriter>();
+  ABSL_RETURN_IF_ERROR(
+      post_pipeline.Run(hlo_module, {HloInstruction::kMainExecutionThread})
+          .status());
+  return absl::OkStatus();
 }
 
 absl::Status IntelGpuCompiler::AddConfigAssignerPass(
