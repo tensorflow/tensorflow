@@ -29,6 +29,7 @@ limitations under the License.
 #include "absl/algorithm/container.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
+#include "absl/functional/function_ref.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
@@ -3201,22 +3202,22 @@ absl::Status EmitGeneric(ImplicitLocOpBuilder& b,
   return absl::OkStatus();
 }
 
-}  // namespace
-
 // TODO(b/447133106): Contrary to the name, this function still does a lot of
 // triton specific things. It should be migrated to use non-triton specific
 // utilities.
-absl::StatusOr<mlir::OwningOpRef<mlir::ModuleOp>> EmitXTileModule(
+//
+// Creates the module and its entry function, lets `emit_body` fill in the
+// function, and checks that only shared XTile ops were emitted.
+absl::StatusOr<mlir::OwningOpRef<mlir::ModuleOp>> EmitXTileModuleWithBody(
     absl::string_view fn_name, const HloFusionInstruction& fusion,
-    const ::xla::gpu::TiledHloComputation& tiled_computation,
     MLIRContext& mlir_context, const CollectiveEntrySpec& collective_spec,
-    const std::optional<GpuComputeCapability>& gpu_cc, int num_tiles_per_pid,
-    bool is_cpu) {
+    const std::optional<GpuComputeCapability>& gpu_cc,
+    absl::FunctionRef<absl::Status(ImplicitLocOpBuilder&, xtile::EntryFuncOp)>
+        emit_body) {
   const HloComputation* hlo_computation =
       fusion.fused_instructions_computation();
   VLOG(8) << "EmitXTileModule for  fusion " << fusion.ToString();
   VLOG(8) << "with computation " << hlo_computation->ToString();
-  VLOG(8) << "num_tiles_per_pid: " << num_tiles_per_pid;
 
   Location loc = mlir::NameLoc::get(
       mlir::StringAttr::get(&mlir_context, hlo_computation->name()));
@@ -3247,10 +3248,7 @@ absl::StatusOr<mlir::OwningOpRef<mlir::ModuleOp>> EmitXTileModule(
                   b.getIndexArrayAttr({0, collective_spec.world_size - 1}));
   }
 
-  ABSL_ASSIGN_OR_RETURN(auto schedule,
-                   GetSchedule(tiled_computation, num_tiles_per_pid));
-  ABSL_RETURN_IF_ERROR(EmitGeneric(b, fusion, tiled_computation, schedule, fn,
-                              &mlir_context, is_cpu));
+  ABSL_RETURN_IF_ERROR(emit_body(b, fn));
   if (VLOG_IS_ON(8)) {
     std::string s;
     llvm::raw_string_ostream os(s);
@@ -3267,6 +3265,25 @@ absl::StatusOr<mlir::OwningOpRef<mlir::ModuleOp>> EmitXTileModule(
     ABSL_RETURN_IF_ERROR(diagnostic_handler.consumeStatus(pm.run(*xtile_module)));
   }
   return xtile_module;
+}
+
+}  // namespace
+
+absl::StatusOr<mlir::OwningOpRef<mlir::ModuleOp>> EmitXTileModule(
+    absl::string_view fn_name, const HloFusionInstruction& fusion,
+    const ::xla::gpu::TiledHloComputation& tiled_computation,
+    MLIRContext& mlir_context, const CollectiveEntrySpec& collective_spec,
+    const std::optional<GpuComputeCapability>& gpu_cc, int num_tiles_per_pid,
+    bool is_cpu) {
+  VLOG(8) << "num_tiles_per_pid: " << num_tiles_per_pid;
+  return EmitXTileModuleWithBody(
+      fn_name, fusion, mlir_context, collective_spec, gpu_cc,
+      [&](ImplicitLocOpBuilder& b, xtile::EntryFuncOp fn) -> absl::Status {
+        ABSL_ASSIGN_OR_RETURN(auto schedule,
+                         GetSchedule(tiled_computation, num_tiles_per_pid));
+        return EmitGeneric(b, fusion, tiled_computation, schedule, fn,
+                           &mlir_context, is_cpu);
+      });
 }
 
 }  // namespace xla::xtile
