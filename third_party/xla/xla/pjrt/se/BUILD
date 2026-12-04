@@ -261,6 +261,7 @@ cc_library(
         "//xla/pjrt/proto:compile_options_proto_cc",
         "//xla/runtime:chip_id",
         "//xla/runtime:device_id",
+        "//xla/runtime:logical_device_id",
         "//xla/runtime:process_id",
         "//xla/service:buffer_assignment",
         "//xla/service:compiler",

@@ -18,9 +18,12 @@ limitations under the License.
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
+
+#include "xla/runtime/logical_device_id.h"
 
 namespace xla {
 
@@ -37,6 +40,9 @@ int64_t RunId::ToInt() const { return data_; }
 
 ExecutableRunOptions& ExecutableRunOptions::set_device_ordinal(
     int device_ordinal) {
+  if (device_ordinal != device_ordinal_) {
+    logical_device_id_.reset();
+  }
   device_ordinal_ = device_ordinal;
   return *this;
 }
@@ -116,13 +122,19 @@ ExecutionProfile* ExecutableRunOptions::execution_profile() const {
 }
 
 ExecutableRunOptions& ExecutableRunOptions::set_device_assignment(
-    const DeviceAssignment* device_assignment) {
+    const DeviceAssignment* device_assignment,
+    std::optional<LogicalDeviceId> logical_device_id) {
   device_assignment_ = device_assignment;
+  logical_device_id_ = logical_device_id;
   return *this;
 }
 
 const DeviceAssignment* ExecutableRunOptions::device_assignment() const {
   return device_assignment_;
+}
+
+std::optional<LogicalDeviceId> ExecutableRunOptions::logical_device_id() const {
+  return logical_device_id_;
 }
 
 ExecutableRunOptions& ExecutableRunOptions::set_gpu_executable_run_options(

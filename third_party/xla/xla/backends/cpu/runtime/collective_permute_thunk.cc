@@ -37,9 +37,10 @@ limitations under the License.
 #include "xla/core/collectives/communicator.h"
 #include "xla/core/collectives/rank_id.h"
 #include "xla/future.h"
+#include "xla/runtime/logical_device_id.h"
 #include "xla/service/buffer_assignment.h"
 #include "xla/service/collective_rendezvous.h"
-#include "xla/service/computation_placer.h"
+#include "xla/service/device_assignment.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
 #include "xla/status_macros.h"
@@ -75,7 +76,7 @@ CollectivePermuteThunk::Execute(const ExecuteParams& params) {
   Thunk::CollectiveExecuteParams* collective_params = params.collective_params;
   TF_RET_CHECK(collective_params) << "Collectives parameters are not set";
 
-  ABSL_ASSIGN_OR_RETURN(DeviceAssignment::LogicalID logical_id,
+  ABSL_ASSIGN_OR_RETURN(LogicalDeviceId logical_id,
                    collective_params->device_assignment->LogicalIdForDevice(
                        collective_params->global_device_id));
 

@@ -39,8 +39,9 @@ limitations under the License.
 #include "xla/hlo/ir/collective_op_group_mode.h"
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/runtime/device_id.h"
+#include "xla/runtime/logical_device_id.h"
 #include "xla/service/buffer_assignment.h"
-#include "xla/service/computation_placer.h"
+#include "xla/service/device_assignment.h"
 #include "xla/stream_executor/device_address.h"
 #include "xla/stream_executor/stream.h"
 #include "xla/util.h"
@@ -151,7 +152,7 @@ absl::Status RecvThunk::RunCollective(const ExecuteParams& params,
 
   GlobalDeviceId global_device_id = params.collective_params->global_device_id;
 
-  ABSL_ASSIGN_OR_RETURN(const DeviceAssignment::LogicalID current_logical_id,
+  ABSL_ASSIGN_OR_RETURN(const LogicalDeviceId current_logical_id,
                    params.collective_params->device_assn->LogicalIdForDevice(
                        global_device_id));
   const int64_t current_id =

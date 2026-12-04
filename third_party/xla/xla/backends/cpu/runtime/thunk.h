@@ -41,7 +41,9 @@ limitations under the License.
 #include "xla/ffi/execution_context.h"
 #include "xla/runtime/buffer_use.h"
 #include "xla/runtime/device_id.h"
+#include "xla/runtime/logical_device_id.h"
 #include "xla/runtime/resource_use.h"
+#include "xla/service/device_assignment.h"
 #include "xla/tsl/concurrency/async_value_ref.h"
 #include "xla/tsl/concurrency/chain.h"
 #include "xla/tsl/platform/logging.h"
@@ -229,11 +231,13 @@ class Thunk {
 
     const DeviceAssignment* device_assignment = nullptr;
     CpuCollectives* collectives = nullptr;
+    std::optional<DevicePlacement> device_placement;
 
     CollectiveExecuteParams(RunId run_id, int64_t local_device_ordinal,
                             GlobalDeviceId global_device_id,
                             const DeviceAssignment* device_assignment,
-                            CpuCollectives* collectives);
+                            CpuCollectives* collectives,
+                            std::optional<LogicalDeviceId> logical_id);
   };
 
   //===--------------------------------------------------------------------===//

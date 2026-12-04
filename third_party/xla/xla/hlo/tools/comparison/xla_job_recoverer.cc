@@ -40,6 +40,7 @@ limitations under the License.
 #include "xla/hlo/tools/comparison/original_tensor_summary_propagator.h"
 #include "xla/hlo/tools/comparison/original_tensor_summary_sequencer.h"
 #include "xla/hlo/tools/comparison/original_tensor_summary_utils.h"
+#include "xla/runtime/logical_device_id.h"
 #include "xla/service/device_assignment.h"
 #include "xla/tsl/platform/env.h"
 #include "tsl/platform/path.h"
@@ -47,7 +48,6 @@ limitations under the License.
 namespace xla::numerics::comparison {
 
 using DeviceTensorSummary = XlaJobRecoverer::DeviceTensorSummary;
-using LogicalID = xla::DeviceAssignment::LogicalID;
 using ShardTensorSummary = OriginalTensorSummaryCalculator::ShardTensorSummary;
 
 struct XlaJobRecovererData {
@@ -173,7 +173,7 @@ XlaJobRecoverer::Create(
 absl::Status XlaJobRecoverer::ProcessDeviceTensorSummary(
     const AbsoluteScopedTensorKey& optimized_tensor_position,
     DeviceTensorSummary shard_summary) {
-  ABSL_ASSIGN_OR_RETURN(LogicalID logical_id,
+  ABSL_ASSIGN_OR_RETURN(LogicalDeviceId logical_id,
                    data_->device_assignment->LogicalIdForDevice(
                        shard_summary.logical_device_id));
   CHECK_LT(logical_id.replica_id, data_->calculators.size());
