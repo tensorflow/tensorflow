@@ -949,7 +949,7 @@ CommonPjRtClient::CompileAndLoad(MaybeOwningMlirModule module,
   ABSL_RETURN_IF_ERROR(ResolveAddressableDevices(
       /*executable=*/nullptr, options, addressable_device_logical_ids,
       addressable_devices, device_assignment, load_options));
-  ABSL_ASSIGN_OR_RETURN(tsl::RCReference<PjRtExecutableLoadState> load_state,
+  ABSL_ASSIGN_OR_RETURN(PjRtExecutableLoadStateRef load_state,
                    raw_client()->MakeLoadState(load_options));
 
   ABSL_ASSIGN_OR_RETURN(auto info,
@@ -1204,7 +1204,7 @@ CommonPjRtClient::LoadInternal(
   ABSL_RETURN_IF_ERROR(ResolveAddressableDevices(
       executable.get(), compile_options, addressable_device_logical_ids,
       addressable_devices, device_assignment, load_options));
-  ABSL_ASSIGN_OR_RETURN(tsl::RCReference<PjRtExecutableLoadState> load_state,
+  ABSL_ASSIGN_OR_RETURN(PjRtExecutableLoadStateRef load_state,
                    raw_client()->MakeLoadState(load_options));
   ABSL_RETURN_IF_ERROR(load_state->Preload(executable.get()));
   const auto& ex_options = compile_options.executable_build_options;

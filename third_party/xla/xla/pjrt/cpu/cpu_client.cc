@@ -1397,8 +1397,8 @@ CreateBufferTable(const BufferAssignment& assignment,
   return std::move(buffer_table);
 }
 
-absl::StatusOr<tsl::RCReference<PjRtExecutableLoadState>>
-PjRtCpuRawClient::MakeLoadState(const LoadOptions& load_options) {
+absl::StatusOr<PjRtExecutableLoadStateRef> PjRtCpuRawClient::MakeLoadState(
+    const LoadOptions& load_options) {
   return tsl::MakeRef<CpuExecutableLoadState>(this);
 }
 

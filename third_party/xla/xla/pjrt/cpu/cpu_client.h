@@ -195,7 +195,7 @@ class PjRtCpuRawClient : public PjRtRawClient {
             PjRtFulfillAsyncExecutableCallback>
   CreateLinkedExecutablePromise() const override;
 
-  absl::StatusOr<tsl::RCReference<PjRtExecutableLoadState>> MakeLoadState(
+  absl::StatusOr<PjRtExecutableLoadStateRef> MakeLoadState(
       const LoadOptions& load_options) override;
 
   absl::StatusOr<bool> PoisonExecution(LocalDeviceId local_device_id,

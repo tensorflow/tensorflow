@@ -2180,7 +2180,7 @@ absl::Status PjRtStreamExecutorExecutableLoadState::Preload(
       .status();
 }
 
-absl::StatusOr<tsl::RCReference<PjRtExecutableLoadState>>
+absl::StatusOr<PjRtExecutableLoadStateRef>
 PjRtStreamExecutorRawClient::MakeLoadState(const LoadOptions& load_options) {
   return tsl::MakeRef<PjRtStreamExecutorExecutableLoadState>(this);
 }

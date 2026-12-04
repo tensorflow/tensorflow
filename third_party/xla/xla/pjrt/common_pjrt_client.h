@@ -255,7 +255,7 @@ class CommonPjRtClient : public PjRtClient {
   }
 
   bool ShouldRetryOnOom(int attempts, PjRtDevice* device,
-                        PjRtExecutableLoadState* load_state,
+                        PjRtExecutableLoadStateInterface* load_state,
                         absl::Status prepare_status) {
     return raw_client()->ShouldRetryOnOom(attempts, device->local_device_id(),
                                           load_state,
@@ -835,9 +835,10 @@ class CommonPjRtLoadedExecutable : public PjRtLoadedExecutable {
  public:
   using DispatchInfo = PjRtLoadedExecutableDispatchInfo;
 
-  CommonPjRtLoadedExecutable(
-      CommonPjRtClient* client, tsl::AsyncValueRef<PjRtExecutable> executable,
-      DispatchInfo info, tsl::RCReference<PjRtExecutableLoadState> load_state)
+  CommonPjRtLoadedExecutable(CommonPjRtClient* client,
+                             tsl::AsyncValueRef<PjRtExecutable> executable,
+                             DispatchInfo info,
+                             PjRtExecutableLoadStateRef load_state)
       : client_(client),
         parameter_device_shapes_(std::move(info.parameter_device_shapes)),
         parameters_that_may_be_donated_(
@@ -890,9 +891,7 @@ class CommonPjRtLoadedExecutable : public PjRtLoadedExecutable {
                                   : absl::OkStatus();
   }
 
-  const tsl::RCReference<PjRtExecutableLoadState>& load_state() const {
-    return load_state_;
-  }
+  const PjRtExecutableLoadStateRef& load_state() const { return load_state_; }
 
   const tsl::AsyncValueRef<PjRtExecutable>& executable() const {
     return executable_;
@@ -1177,7 +1176,7 @@ class CommonPjRtLoadedExecutable : public PjRtLoadedExecutable {
   std::unique_ptr<DispatchInfo::InputHloSnapshotBits> input_hlo_snapshot_bits_;
 
   tsl::AsyncValueRef<PjRtExecutable> executable_;
-  tsl::RCReference<PjRtExecutableLoadState> load_state_;
+  PjRtExecutableLoadStateRef load_state_;
 };
 
 class CommonPjRtRawBufferImpl : public PjRtRawBuffer {

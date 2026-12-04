@@ -38,6 +38,7 @@ limitations under the License.
 #include "xla/pjrt/c/pjrt_c_api.h"
 #include "xla/pjrt/c/pjrt_c_api_device_event.h"
 #include "xla/pjrt/c/pjrt_c_api_helpers.h"
+#include "xla/pjrt/c/pjrt_c_api_multi_slice_internal_types.h"
 #include "xla/pjrt/c/pjrt_c_api_raw_buffer_extension.h"
 #include "xla/pjrt/c/pjrt_c_api_raw_client.h"
 #include "xla/pjrt/c/pjrt_c_api_status_utils.h"
@@ -67,7 +68,96 @@ PjRtRawBufferRef RawBufferFromC(PJRT_RawBuffer* c_buffer) {
   return tsl::TakeRef(static_cast<PjRtRawBufferInterface*>(c_buffer));
 }
 
+PjRtExecutableLoadStateRef LoadStateFromC(
+    PJRT_ExecutableLoadState* c_load_state) {
+  if (c_load_state == nullptr) {
+    return PjRtExecutableLoadStateRef();
+  }
+  return tsl::TakeRef(
+      static_cast<PjRtExecutableLoadStateInterface*>(c_load_state));
+}
+
 }  // namespace
+
+const PJRT_ExecutableLoadState_FunctionTable
+    PjRtExecutableLoadState::kLoadStateVtable = {
+        /*struct_size=*/PJRT_ExecutableLoadState_FunctionTable_STRUCT_SIZE,
+        /*instance_size=*/PJRT_ExecutableLoadState_STRUCT_SIZE,
+        /*extension_start=*/nullptr,
+        /*inc_ref=*/
+        +[](PJRT_ExecutableLoadState* load_state) {
+          static_cast<PjRtExecutableLoadState*>(load_state)->AddRef();
+        },
+        /*dec_ref=*/
+        +[](PJRT_ExecutableLoadState* load_state) {
+          static_cast<PjRtExecutableLoadState*>(load_state)->DropRef();
+        },
+        /*delete_load_state=*/
+        +[](PJRT_ExecutableLoadState* load_state) {
+          static_cast<PjRtExecutableLoadState*>(load_state)->Delete();
+        },
+        /*is_deleted=*/
+        +[](const PJRT_ExecutableLoadState* load_state) -> bool {
+          return static_cast<const PjRtExecutableLoadState*>(load_state)
+              ->IsDeleted();
+        },
+        /*clear_execution_state=*/
+        +[](PJRT_ExecutableLoadState* load_state) -> PJRT_Error* {
+          return pjrt::StatusToPjRtError(
+              static_cast<PjRtExecutableLoadState*>(load_state)
+                  ->ClearExecutionState());
+        },
+    };
+
+PjRtExecutableLoadState::PjRtExecutableLoadState() {
+  vtable = &kLoadStateVtable;
+}
+
+void PjRtExecutableLoadStateInterface::AddRef() { vtable->inc_ref(this); }
+
+void PjRtExecutableLoadStateInterface::DropRef() { vtable->dec_ref(this); }
+
+void PjRtExecutableLoadStateInterface::Delete() {
+  vtable->delete_load_state(this);
+}
+
+bool PjRtExecutableLoadStateInterface::IsDeleted() const {
+  return vtable->is_deleted(this);
+}
+
+absl::Status PjRtExecutableLoadStateInterface::ClearExecutionState() {
+  return pjrt::PjrtErrorToStatus(vtable->clear_execution_state(this));
+}
+
+absl::Status PjRtExecutableLoadStateInterface::Preload(
+    PjRtExecutable* executable) {
+  if (auto* cpp = down_cast<PjRtExecutableLoadState>()) {
+    return cpp->Preload(executable);
+  }
+  return absl::UnimplementedError("Preload is not supported.");
+}
+
+absl::Status PjRtExecutableLoadStateInterface::SetupMultiSliceConfig(
+    PjRtExecutable* executable,
+    const MultiSliceConfig* multi_slice_config) const {
+  if (const auto* cpp = down_cast<PjRtExecutableLoadState>()) {
+    return cpp->SetupMultiSliceConfig(executable, multi_slice_config);
+  }
+  return absl::UnimplementedError("SetupMultiSliceConfig is not supported.");
+}
+
+absl::StatusOr<std::unique_ptr<PjRtRawLoadedExecutable>>
+PjRtExecutableLoadStateInterface::LoadRawExecutable(
+    tsl::AsyncValueRef<PjRtExecutable> executable,
+    const ExecuteOptions& options, size_t host_callback_idx, xla::RunId run_id,
+    DeviceAndAssignment device_and_assign, int attempt) {
+  if (auto* cpp = down_cast<PjRtExecutableLoadState>()) {
+    return cpp->LoadRawExecutable(std::move(executable), options,
+                                  host_callback_idx, run_id,
+                                  std::move(device_and_assign), attempt);
+  }
+  return absl::UnimplementedError("LoadRawExecutable is not supported.");
+}
 
 void PjRtOnceCallbackDeleter::operator()(PjRtOnceCallbackInterface* cb) const {
   if (cb != nullptr) {
@@ -463,6 +553,29 @@ const PJRT_RawClient_FunctionTable PjRtRawClient::kRawClientVtable = {
       *out_fulfill_callback = result->second.release();
       return nullptr;
     },
+    /*make_load_state=*/
+    +[](PJRT_RawClient* client, const PJRT_LoadOptions* c_options,
+        PJRT_ExecutableLoadState** out_load_state) -> PJRT_Error* {
+      LoadOptions load_options;
+      if (c_options != nullptr) {
+        if (c_options->computation_origin != nullptr) {
+          load_options.computation_origin = PjRtDeviceDimensions(
+              absl::MakeConstSpan(c_options->computation_origin,
+                                  c_options->computation_origin_size));
+        }
+        if (c_options->multi_slice_config != nullptr) {
+          load_options.multi_slice_config =
+              c_options->multi_slice_config->config.get();
+        }
+      }
+      auto result =
+          static_cast<PjRtRawClient*>(client)->MakeLoadState(load_options);
+      if (!result.ok()) {
+        return pjrt::StatusToPjRtError(result.status());
+      }
+      *out_load_state = std::move(*result).release();
+      return nullptr;
+    },
 };
 
 PjRtRawClient::PjRtRawClient() { vtable = &kRawClientVtable; }
@@ -686,7 +799,7 @@ void PjRtRawClientInterface::CallOomHandlers() const {
 
 bool PjRtRawClientInterface::ShouldRetryOnOom(
     int attempts, LocalDeviceId local_device_id,
-    PjRtExecutableLoadState* load_state, absl::Status prepare_status) {
+    PjRtExecutableLoadStateInterface* load_state, absl::Status prepare_status) {
   if (auto* cpp = down_cast<PjRtRawClient>()) {
     return cpp->ShouldRetryOnOom(attempts, local_device_id, load_state,
                                  std::move(prepare_status));
@@ -761,12 +874,26 @@ PjRtRawClientInterface::CreateLinkedExecutablePromise() const {
           [](absl::StatusOr<tsl::AsyncValueRef<PjRtExecutable>>) {}};
 }
 
-absl::StatusOr<tsl::RCReference<PjRtExecutableLoadState>>
+absl::StatusOr<PjRtExecutableLoadStateRef>
 PjRtRawClientInterface::MakeLoadState(const LoadOptions& load_options) {
-  if (auto* cpp = down_cast<PjRtRawClient>()) {
-    return cpp->MakeLoadState(load_options);
+  PJRT_LoadOptions c_options{};
+  c_options.struct_size = PJRT_LoadOptions_STRUCT_SIZE;
+  if (load_options.computation_origin.has_value()) {
+    c_options.computation_origin = load_options.computation_origin->data();
+    c_options.computation_origin_size = load_options.computation_origin->size();
   }
-  return absl::UnimplementedError("MakeLoadState is not supported.");
+  PJRT_MultiSlice_Config c_multi_slice_config;
+  if (load_options.multi_slice_config != nullptr) {
+    c_multi_slice_config.config = tsl::FormRef(load_options.multi_slice_config);
+    c_options.multi_slice_config = &c_multi_slice_config;
+  }
+  PJRT_ExecutableLoadState* out_load_state = nullptr;
+  PJRT_Error* error =
+      vtable->make_load_state(this, &c_options, &out_load_state);
+  if (error != nullptr) {
+    return pjrt::PjrtErrorToStatus(error);
+  }
+  return LoadStateFromC(out_load_state);
 }
 
 absl::StatusOr<GlobalDeviceId>
