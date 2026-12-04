@@ -914,5 +914,107 @@ module {
   EXPECT_THAT(ops, Contains(tflite::BuiltinOperator_DIV));
 }
 
+TEST_F(PreserveRegionPipelineTest,
+       BlockwiseDequantizeCustomCallPreservesResourceScales) {
+  // 2-operand symmetric `quant.blockwise_dequantize` with resource-backed fp16
+  // scales [1.0, 2.0, 3.0, 4.0] (little-endian: 0x3c00, 0x4000, 0x4200, 0x4400)
+  // must lower into a blockwise-quantized FULLY_CONNECTED filter whose scale
+  // resource blob survives `PruneDeadResourcesPass`.
+  llvm::SmallString<0> flatbuffer = Convert(R"mlir(
+module {
+  func.func @main(%x: tensor<1x64xf32>) -> tensor<1x2xf32> {
+    %w = stablehlo.constant dense<1> : tensor<2x64xi4>
+    %s = stablehlo.constant dense_resource<bw_scales> : tensor<2x2xf16>
+    %dq = stablehlo.custom_call @quant.blockwise_dequantize(%w, %s) {
+      block_shape = [1, 32],
+      symmetric = true
+    } : (tensor<2x64xi4>, tensor<2x2xf16>) -> tensor<2x64xf32>
+    %out = stablehlo.dot_general %x, %dq,
+        contracting_dims = [1] x [1]
+        : (tensor<1x64xf32>, tensor<2x64xf32>) -> tensor<1x2xf32>
+    return %out : tensor<1x2xf32>
+  }
+}
+{-#
+  dialect_resources: {
+    builtin: {
+      bw_scales: "0x02000000003c004000420044"
+    }
+  }
+#-}
+)mlir");
+  ASSERT_FALSE(flatbuffer.empty());
+  const tflite::Model* model = tflite::GetModel(flatbuffer.data());
+  EXPECT_THAT(Ops(model), ElementsAre(tflite::BuiltinOperator_DEQUANTIZE,
+                                      tflite::BuiltinOperator_FULLY_CONNECTED));
+
+  const tflite::Operator* dq =
+      FindOp(model, tflite::BuiltinOperator_DEQUANTIZE);
+  ASSERT_NE(dq, nullptr);
+  const tflite::Tensor* filter = Input(model, dq, 0);
+  EXPECT_EQ(filter->type(), tflite::TensorType_INT4);
+  ASSERT_NE(filter->quantization(), nullptr);
+  ASSERT_EQ(filter->quantization()->details_type(),
+            tflite::QuantizationDetails_BlockwiseQuantization);
+  const auto* bw = filter->quantization()->details_as_BlockwiseQuantization();
+  ASSERT_NE(bw, nullptr);
+  const tflite::Tensor* scales =
+      model->subgraphs()->Get(0)->tensors()->Get(bw->scales());
+  std::vector<uint8_t> scale_bytes = BufferData(flatbuffer, model, scales);
+  ASSERT_EQ(scale_bytes.size(), 4 * sizeof(uint16_t));
+  uint16_t fp16_bits[4];
+  std::memcpy(fp16_bits, scale_bytes.data(), sizeof(fp16_bits));
+  EXPECT_THAT(fp16_bits, ElementsAre(0x3c00, 0x4000, 0x4200, 0x4400));
+}
+
+TEST_F(PreserveRegionPipelineTest,
+       BlockwiseDequantizeCustomCallThreeOperandsWithZeroPoints) {
+  // 3-operand asymmetric `quant.blockwise_dequantize` with `DenseI64ArrayAttr`
+  // `block_shape` and fp32 zero points (-0.5, as used by centered int2) lowers
+  // cleanly into a blockwise-quantized INT2 filter carrying both scales and
+  // zero points.
+  llvm::SmallString<0> flatbuffer = Convert(R"mlir(
+module {
+  func.func @main(%x: tensor<1x64xf32>) -> tensor<1x2xf32> {
+    %w = stablehlo.constant dense<1> : tensor<2x64xi2>
+    %s = stablehlo.constant dense<0.5> : tensor<2x2xf16>
+    %zp = stablehlo.constant dense<-0.5> : tensor<2x2xf32>
+    %dq = stablehlo.custom_call @quant.blockwise_dequantize(%w, %s, %zp) {
+      block_shape = array<i64: 1, 32>,
+      symmetric = false
+    } : (tensor<2x64xi2>, tensor<2x2xf16>, tensor<2x2xf32>) -> tensor<2x64xf32>
+    %out = stablehlo.dot_general %x, %dq,
+        contracting_dims = [1] x [1]
+        : (tensor<1x64xf32>, tensor<2x64xf32>) -> tensor<1x2xf32>
+    return %out : tensor<1x2xf32>
+  }
+}
+)mlir");
+  ASSERT_FALSE(flatbuffer.empty());
+  const tflite::Model* model = tflite::GetModel(flatbuffer.data());
+  EXPECT_THAT(Ops(model), ElementsAre(tflite::BuiltinOperator_DEQUANTIZE,
+                                      tflite::BuiltinOperator_FULLY_CONNECTED));
+
+  const tflite::Operator* dq =
+      FindOp(model, tflite::BuiltinOperator_DEQUANTIZE);
+  ASSERT_NE(dq, nullptr);
+  const tflite::Tensor* filter = Input(model, dq, 0);
+  EXPECT_EQ(filter->type(), tflite::TensorType_INT2);
+  ASSERT_NE(filter->quantization(), nullptr);
+  ASSERT_EQ(filter->quantization()->details_type(),
+            tflite::QuantizationDetails_BlockwiseQuantization);
+  const auto* bw = filter->quantization()->details_as_BlockwiseQuantization();
+  ASSERT_NE(bw, nullptr);
+  EXPECT_GE(bw->scales(), 0);
+  ASSERT_GE(bw->zero_points(), 0);
+  const tflite::Tensor* zero_points =
+      model->subgraphs()->Get(0)->tensors()->Get(bw->zero_points());
+  std::vector<uint8_t> zp_bytes = BufferData(flatbuffer, model, zero_points);
+  ASSERT_EQ(zp_bytes.size(), 4 * sizeof(float));
+  float zp_vals[4];
+  std::memcpy(zp_vals, zp_bytes.data(), sizeof(zp_vals));
+  EXPECT_THAT(zp_vals, ElementsAre(-0.5f, -0.5f, -0.5f, -0.5f));
+}
+
 }  // namespace
 }  // namespace mlir::TFL
