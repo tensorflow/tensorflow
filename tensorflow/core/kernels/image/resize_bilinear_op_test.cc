@@ -466,6 +466,32 @@ TEST_P(ResizeBilinearOpTest, TestBilinear2x2To4x4) {
   test::ExpectClose(expected, *GetOutput(0));
 }
 
+// Regression test for a heap out-of-bounds read in the SSE 3-channel fast
+// path. That path loads 4 floats per pixel, and used to run every output
+// column but the last one vectorized. When the width is upscaled, interior
+// columns also sample the final input pixel, so the load reached one float
+// past the row, and past the images buffer on the last row of the last batch.
+// A single-row 3-channel image with the width upscaled puts at least one such
+// column in the vectorized range, so this reads past the input under ASan if
+// the bound is ever dropped again.
+TEST_P(ResizeBilinearOpTest, TestBilinear3ChannelsUpscaleWidthNoOverRead) {
+  for (const int in_width : {2, 3}) {
+    for (const int out_width : {4, 5, 8}) {
+      const Tensor* input =
+          SetRandomImageInput(TensorShape({1, 1, in_width, 3}));
+      AddInputFromArray<int32_t>(TensorShape({2}), {1, out_width});
+      TF_ASSERT_OK(RunOpKernel());
+
+      std::unique_ptr<Tensor> expected(
+          new Tensor(allocator(), DataTypeToEnum<float>::v(),
+                     TensorShape({1, 1, out_width, 3})));
+      ResizeBilinearBaseline(input->tensor<float, 4>(),
+                             expected->tensor<float, 4>());
+      test::ExpectClose(*expected, *GetOutput(0), /*atol=*/5e-5);
+    }
+  }
+}
+
 // similar_size case
 TEST_P(ResizeBilinearOpTest, Test1_1c) { TestResize(1, 183, 299, 1, 299, 299); }
 TEST_P(ResizeBilinearOpTest, Test1_3c) { TestResize(1, 183, 299, 3, 299, 299); }
