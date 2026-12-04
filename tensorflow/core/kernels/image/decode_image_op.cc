@@ -544,9 +544,10 @@ class DecodeImageV2Op : public OpKernel {
               static_cast<int64_t>(num_frames) * height * width * channels;
 
           // Post-decode bound on the *final* TF output tensor only. gif::Decode
-          // calls DGifSlurp before this callback, so giflib may already have
-          // allocated SavedImages/RasterBits; a pre-slurp logical-screen check
-          // lives in gif_io.cc. Total-bytes matter for multi-frame output DoS.
+          // reads every frame before this callback, so giflib may already have
+          // allocated SavedImages/RasterBits; a logical-screen check that runs
+          // before the frames are read lives in gif_io.cc. Total-bytes matter
+          // for multi-frame output DoS.
           if (buffer_size >= (1LL << 30)) {
             context->SetStatus(absl::InvalidArgumentError(absl::StrCat(
                 "GIF image too large: ", buffer_size, " bytes (", num_frames,
