@@ -66,6 +66,15 @@ cc_library(
     ],
 )
 
+cc_test(
+    name = "gpu_info_test",
+    srcs = ["gpu_info_test.cc"],
+    deps = [
+        ":gpu_info",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
 cc_library(
     name = "gpu_model",
     srcs = ["gpu_model.cc"],
