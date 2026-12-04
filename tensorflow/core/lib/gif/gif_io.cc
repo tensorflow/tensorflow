@@ -18,10 +18,12 @@ limitations under the License.
 #include "tensorflow/core/lib/gif/gif_io.h"
 
 #include <algorithm>
+#include <array>
 #include <cstdlib>
 #include <limits>
 
 #include "absl/strings/str_cat.h"
+#include "absl/types/span.h"
 #include "gif_lib.h"  // from @gif
 #include "tensorflow/core/lib/gtl/cleanup.h"
 #include "tensorflow/core/platform/gif.h"
@@ -29,23 +31,36 @@ limitations under the License.
 #include "tensorflow/core/platform/mem.h"
 #include "tensorflow/core/platform/types.h"
 
+// The code below is held to the Safe Buffers programming model: with the
+// unsafe buffer usage warning of clang enabled on the command line, the
+// pragma below makes pointer arithmetic on the encoded data or on the pixel
+// buffers an error here. The warning is not enabled on the target because
+// the headers included above are not free of unsafe pointer arithmetic yet,
+// and an include has to go above this point for the same reason. Clang runs
+// the analysis only when the warning is enabled on the command line, so a
+// build without it does not get this check.
+#if defined(__clang__)
+#pragma clang diagnostic push
+#pragma clang diagnostic error "-Wunsafe-buffer-usage"
+#endif
+
 namespace tensorflow {
 namespace gif {
 
 struct InputBufferInfo {
-  const uint8_t* buf;
-  int bytes_left;
+  // The encoded GIF, positioned at the first byte giflib has not read yet.
+  absl::Span<const uint8_t> data;
 };
 
 int input_callback(GifFileType* gif_file, GifByteType* buf, int size) {
   InputBufferInfo* const info =
       reinterpret_cast<InputBufferInfo*>(gif_file->UserData);
   if (info != nullptr) {
-    if (size > info->bytes_left) size = info->bytes_left;
-    memcpy(buf, info->buf, size);
-    info->buf += size;
-    info->bytes_left -= size;
-    return size;
+    const size_t bytes_to_copy =
+        std::min<size_t>(std::max(size, 0), info->data.size());
+    std::copy_n(info->data.begin(), bytes_to_copy, buf);
+    info->data = info->data.subspan(bytes_to_copy);
+    return static_cast<int>(bytes_to_copy);
   }
   return 0;
 }
@@ -60,6 +75,12 @@ static const char* GifErrorStringNonNull(int error_code) {
 
 namespace {
 
+// The frames giflib has counted so far, in file order.
+absl::Span<SavedImage> CountedFrames(const GifFileType* gif_file) {
+  return absl::Span<SavedImage>(gif_file->SavedImages,
+                                static_cast<size_t>(gif_file->ImageCount));
+}
+
 // Drops the frame that DGifGetImageDesc() counted last.
 //
 // DGifGetImageDesc() adds a frame to SavedImages and counts it in ImageCount
@@ -67,7 +88,7 @@ namespace {
 // the frame is released here because DGifCloseFile() only walks frames below
 // ImageCount.
 void DiscardLastFrame(GifFileType* gif_file) {
-  SavedImage& frame = gif_file->SavedImages[gif_file->ImageCount - 1];
+  SavedImage& frame = CountedFrames(gif_file).back();
   std::free(frame.RasterBits);
   frame.RasterBits = nullptr;
   GifFreeMapObject(frame.ImageDesc.ColorMap);
@@ -91,9 +112,9 @@ bool ReadFrame(GifFileType* gif_file) {
   if (DGifGetImageDesc(gif_file) != GIF_OK) {
     return false;
   }
-  SavedImage* const frame = &gif_file->SavedImages[gif_file->ImageCount - 1];
-  const int width = frame->ImageDesc.Width;
-  const int height = frame->ImageDesc.Height;
+  SavedImage& frame = CountedFrames(gif_file).back();
+  const int width = frame.ImageDesc.Width;
+  const int height = frame.ImageDesc.Height;
   if (width <= 0 || height <= 0 ||
       width > std::numeric_limits<int>::max() / height) {
     gif_file->Error = D_GIF_ERR_IMAGE_DEFECT;
@@ -104,31 +125,34 @@ bool ReadFrame(GifFileType* gif_file) {
   // DGifCloseFile() releases RasterBits with free(). The buffer is zeroed so
   // that no pixel of a frame can hold stale heap contents whatever happens
   // after this point.
-  frame->RasterBits = static_cast<unsigned char*>(std::calloc(image_size, 1));
-  if (frame->RasterBits == nullptr) {
+  frame.RasterBits = static_cast<unsigned char*>(std::calloc(image_size, 1));
+  if (frame.RasterBits == nullptr) {
     gif_file->Error = D_GIF_ERR_NOT_ENOUGH_MEM;
     DiscardLastFrame(gif_file);
     return false;
   }
+  const absl::Span<GifByteType> raster(frame.RasterBits, image_size);
 
   bool complete;
-  if (frame->ImageDesc.Interlace) {
+  if (frame.ImageDesc.Interlace) {
     // The rows arrive in four passes: every 8th starting at 0, every 8th
     // starting at 4, every 4th starting at 2 and every 2nd starting at 1.
-    static const int kRowOffset[] = {0, 4, 2, 1};
-    static const int kRowStep[] = {8, 8, 4, 2};
+    static constexpr std::array<int, 4> kRowOffset = {0, 4, 2, 1};
+    static constexpr std::array<int, 4> kRowStep = {8, 8, 4, 2};
     complete = true;
     for (int pass = 0; pass < 4 && complete; ++pass) {
       for (int row = kRowOffset[pass]; row < height; row += kRowStep[pass]) {
-        if (DGifGetLine(gif_file, frame->RasterBits + row * width, width) !=
-            GIF_OK) {
+        if (DGifGetLine(
+                gif_file,
+                raster.subspan(static_cast<size_t>(row) * width, width).data(),
+                width) != GIF_OK) {
           complete = false;
           break;
         }
       }
     }
   } else {
-    complete = DGifGetLine(gif_file, frame->RasterBits, image_size) == GIF_OK;
+    complete = DGifGetLine(gif_file, raster.data(), image_size) == GIF_OK;
   }
   if (!complete) {
     DiscardLastFrame(gif_file);
@@ -138,12 +162,25 @@ bool ReadFrame(GifFileType* gif_file) {
   // The extensions read since the previous frame, the graphic control
   // extension in particular, belong to this one.
   if (gif_file->ExtensionBlocks != nullptr) {
-    frame->ExtensionBlocks = gif_file->ExtensionBlocks;
-    frame->ExtensionBlockCount = gif_file->ExtensionBlockCount;
+    frame.ExtensionBlocks = gif_file->ExtensionBlocks;
+    frame.ExtensionBlockCount = gif_file->ExtensionBlockCount;
     gif_file->ExtensionBlocks = nullptr;
     gif_file->ExtensionBlockCount = 0;
   }
   return true;
+}
+
+// Copies one data sub-block of an extension record into
+// gif_file->ExtensionBlocks. giflib keeps the sub-block in a buffer of its
+// own, as its length byte followed by that many bytes. Returns false if the
+// block could not be added.
+bool AddExtensionData(GifFileType* gif_file, int function, GifByteType* data) {
+  // Reading one element through a plain pointer is safe under the warning.
+  const unsigned int length = *data;
+  const absl::Span<GifByteType> sub_block(data, 1 + length);
+  return GifAddExtensionBlock(&gif_file->ExtensionBlockCount,
+                              &gif_file->ExtensionBlocks, function, length,
+                              sub_block.subspan(1).data()) == GIF_OK;
 }
 
 // Reads one extension record into gif_file->ExtensionBlocks. Each data
@@ -154,10 +191,7 @@ bool ReadExtension(GifFileType* gif_file) {
   if (DGifGetExtension(gif_file, &function, &data) != GIF_OK) {
     return false;
   }
-  if (data != nullptr &&
-      GifAddExtensionBlock(&gif_file->ExtensionBlockCount,
-                           &gif_file->ExtensionBlocks, function, data[0],
-                           &data[1]) != GIF_OK) {
+  if (data != nullptr && !AddExtensionData(gif_file, function, data)) {
     SetErrorIfNone(gif_file, D_GIF_ERR_NOT_ENOUGH_MEM);
     return false;
   }
@@ -169,10 +203,7 @@ bool ReadExtension(GifFileType* gif_file) {
       return false;
     }
     if (data != nullptr &&
-        GifAddExtensionBlock(&gif_file->ExtensionBlockCount,
-                             &gif_file->ExtensionBlocks,
-                             CONTINUE_EXT_FUNC_CODE, data[0],
-                             &data[1]) != GIF_OK) {
+        !AddExtensionData(gif_file, CONTINUE_EXT_FUNC_CODE, data)) {
       SetErrorIfNone(gif_file, D_GIF_ERR_NOT_ENOUGH_MEM);
       return false;
     }
@@ -235,12 +266,14 @@ int SlurpCompleteFrames(GifFileType* gif_file) {
 
 }  // namespace
 
-uint8_t* Decode(
-    const void* srcdata, int datasize,
-    const std::function<uint8_t*(int, int, int, int)>& allocate_output,
+absl::Span<uint8_t> Decode(
+    absl::string_view srcdata,
+    const std::function<absl::Span<uint8_t>(int, int, int, int)>&
+        allocate_output,
     std::string* error_string, bool expand_animations) {
   int error_code = D_GIF_SUCCEEDED;
-  InputBufferInfo info = {reinterpret_cast<const uint8_t*>(srcdata), datasize};
+  InputBufferInfo info = {absl::Span<const uint8_t>(
+      reinterpret_cast<const uint8_t*>(srcdata.data()), srcdata.size())};
   /// NOTE: After this, gif file is mostly not initialized!
   GifFileType* gif_file =
       DGifOpen(static_cast<void*>(&info), &input_callback, &error_code);
@@ -254,7 +287,7 @@ uint8_t* Decode(
   if (error_code != D_GIF_SUCCEEDED) {
     *error_string = absl::StrCat("failed to open gif file: ",
                                  GifErrorStringNonNull(error_code));
-    return nullptr;
+    return {};
   }
 
   // Reject implausibly large logical-screen sizes before reading the frames.
@@ -272,7 +305,7 @@ uint8_t* Decode(
       *error_string = absl::StrCat(
           "GIF logical screen too large: ", gif_file->SWidth, "x",
           gif_file->SHeight, ". Canvas must be less than 2^30 bytes (RGB)");
-      return nullptr;
+      return {};
     }
   }
 
@@ -281,7 +314,7 @@ uint8_t* Decode(
                                  GifErrorStringNonNull(gif_file->Error));
     // The frames decoded before the error are complete and can still be used.
     if (gif_file->ImageCount <= 0) {
-      return nullptr;
+      return {};
     }
     LOG(ERROR) << *error_string;
   }
@@ -289,18 +322,18 @@ uint8_t* Decode(
 
   if (target_num_frames <= 0) {
     *error_string = "gif file does not contain any image";
-    return nullptr;
+    return {};
   }
+  const absl::Span<SavedImage> frames = CountedFrames(gif_file);
 
   // Don't request more memory than needed for each frame, preventing OOM
   int max_frame_width = 0;
   int max_frame_height = 0;
-  for (int k = 0; k < target_num_frames; k++) {
-    SavedImage* si = &gif_file->SavedImages[k];
-    if (max_frame_height < si->ImageDesc.Height)
-      max_frame_height = si->ImageDesc.Height;
-    if (max_frame_width < si->ImageDesc.Width)
-      max_frame_width = si->ImageDesc.Width;
+  for (const SavedImage& frame : frames) {
+    if (max_frame_height < frame.ImageDesc.Height)
+      max_frame_height = frame.ImageDesc.Height;
+    if (max_frame_width < frame.ImageDesc.Width)
+      max_frame_width = frame.ImageDesc.Width;
   }
 
   const int width = max_frame_width;
@@ -308,14 +341,25 @@ uint8_t* Decode(
   const int channel = 3;
   if (!expand_animations) target_num_frames = 1;
 
-  uint8_t* const dstdata =
-      allocate_output(target_num_frames, width, height, channel);
-  if (!dstdata) return nullptr;
-  for (int64_t k = 0; k < target_num_frames; k++) {
-    uint8_t* this_dst = dstdata + k * width * channel * height;
+  const int64_t frame_bytes = static_cast<int64_t>(width) * height * channel;
+  const int64_t output_bytes = frame_bytes * target_num_frames;
 
-    SavedImage* this_image = &gif_file->SavedImages[k];
-    GifImageDesc* img_desc = &this_image->ImageDesc;
+  absl::Span<uint8_t> dstdata =
+      allocate_output(target_num_frames, width, height, channel);
+  if (dstdata.empty()) return {};
+  if (static_cast<int64_t>(dstdata.size()) < output_bytes) {
+    *error_string = absl::StrCat(
+        "allocate_output provided ", dstdata.size(), " bytes for ",
+        target_num_frames, " frame(s) of ", width, "x", height, "x", channel,
+        " pixels, which need ", output_bytes, " bytes");
+    return {};
+  }
+  for (int64_t k = 0; k < target_num_frames; k++) {
+    const absl::Span<uint8_t> this_dst = dstdata.subspan(
+        static_cast<size_t>(k * frame_bytes), static_cast<size_t>(frame_bytes));
+
+    const SavedImage& this_image = frames[k];
+    const GifImageDesc* img_desc = &this_image.ImageDesc;
 
     // The Graphics Control Block tells us which index in the color map
     // correspond to "transparent color", i.e. no need to update the pixel
@@ -329,17 +373,12 @@ uint8_t* Decode(
     int imgRight = img_desc->Left + img_desc->Width;
     int imgBottom = img_desc->Top + img_desc->Height;
 
+    // Every frame starts as a copy of the one before it.
     if (k > 0) {
-      uint8_t* last_dst = dstdata + (k - 1) * width * channel * height;
-      for (int64_t i = 0; i < height; ++i) {
-        uint8_t* p_dst = this_dst + i * width * channel;
-        uint8_t* l_dst = last_dst + i * width * channel;
-        for (int64_t j = 0; j < width; ++j) {
-          p_dst[j * channel + 0] = l_dst[j * channel + 0];
-          p_dst[j * channel + 1] = l_dst[j * channel + 1];
-          p_dst[j * channel + 2] = l_dst[j * channel + 2];
-        }
-      }
+      const absl::Span<uint8_t> last_dst =
+          dstdata.subspan(static_cast<size_t>((k - 1) * frame_bytes),
+                          static_cast<size_t>(frame_bytes));
+      std::copy(last_dst.begin(), last_dst.end(), this_dst.begin());
     }
 
     if (img_desc->Left != 0 || img_desc->Top != 0 || img_desc->Width != width ||
@@ -347,14 +386,7 @@ uint8_t* Decode(
       // If the first frame does not fill the entire canvas then fill the
       // unoccupied canvas with zeros (black).
       if (k == 0) {
-        for (int64_t i = 0; i < height; ++i) {
-          uint8_t* p_dst = this_dst + i * width * channel;
-          for (int64_t j = 0; j < width; ++j) {
-            p_dst[j * channel + 0] = 0;
-            p_dst[j * channel + 1] = 0;
-            p_dst[j * channel + 2] = 0;
-          }
-        }
+        std::fill(this_dst.begin(), this_dst.end(), 0);
       }
 
       imgLeft = std::max(imgLeft, 0);
@@ -363,20 +395,27 @@ uint8_t* Decode(
       imgBottom = std::min(imgBottom, height);
     }
 
-    ColorMapObject* color_map = this_image->ImageDesc.ColorMap
-                                    ? this_image->ImageDesc.ColorMap
-                                    : gif_file->SColorMap;
+    const ColorMapObject* color_map = this_image.ImageDesc.ColorMap
+                                          ? this_image.ImageDesc.ColorMap
+                                          : gif_file->SColorMap;
     if (color_map == nullptr) {
       *error_string = absl::StrCat("missing color map for frame ", k);
-      return nullptr;
+      return {};
     }
+    const absl::Span<const GifColorType> colors(color_map->Colors,
+                                                color_map->ColorCount);
+    const absl::Span<const GifByteType> raster(
+        this_image.RasterBits,
+        static_cast<size_t>(img_desc->Width) * img_desc->Height);
+    const int64_t row_bytes = static_cast<int64_t>(width) * channel;
 
     for (int64_t i = imgTop; i < imgBottom; ++i) {
-      uint8_t* p_dst = this_dst + i * width * channel;
+      const absl::Span<uint8_t> p_dst = this_dst.subspan(
+          static_cast<size_t>(i * row_bytes), static_cast<size_t>(row_bytes));
       for (int64_t j = imgLeft; j < imgRight; ++j) {
-        GifByteType color_index =
-            this_image->RasterBits[(i - img_desc->Top) * (img_desc->Width) +
-                                   (j - img_desc->Left)];
+        const GifByteType color_index =
+            raster[(i - img_desc->Top) * (img_desc->Width) +
+                   (j - img_desc->Left)];
 
         if (color_index == gcb.TransparentColor) {
           // Use the pixel from the previous frame, or 0 if there was no
@@ -393,10 +432,10 @@ uint8_t* Decode(
           *error_string = absl::StrCat("found color index ", color_index,
                                        " outside of color map range ",
                                        color_map->ColorCount);
-          return nullptr;
+          return {};
         }
 
-        const GifColorType& gif_color = color_map->Colors[color_index];
+        const GifColorType& gif_color = colors[color_index];
         p_dst[j * channel + 0] = gif_color.Red;
         p_dst[j * channel + 1] = gif_color.Green;
         p_dst[j * channel + 2] = gif_color.Blue;
@@ -404,8 +443,12 @@ uint8_t* Decode(
     }
   }
 
-  return dstdata;
+  return dstdata.first(static_cast<size_t>(output_bytes));
 }
 
 }  // namespace gif
 }  // namespace tensorflow
+
+#if defined(__clang__)
+#pragma clang diagnostic pop
+#endif

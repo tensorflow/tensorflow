@@ -13,20 +13,10 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-// Functions to read and write images in GIF format.
+// Function to read images in GIF format.
 //
-// The advantage over image/codec/png{enc,dec}oder.h is that this library
-// supports both 8 and 16 bit images.
-//
-// The decoding routine accepts binary image data as a StringPiece.  These are
-// implicitly constructed from strings or char* so they're completely
-// transparent to the caller.  They're also very cheap to construct so this
-// doesn't introduce any additional overhead.
-//
-// The primary benefit of StringPieces being, in this case, that APIs already
-// returning StringPieces (e.g., Bigtable Scanner) or Cords (e.g., IOBuffer;
-// only when they're flat, though) or protocol buffer fields typed to either of
-// these can be decoded without copying the data into a C++ string.
+// The encoded image is passed as an absl::string_view and the pixel buffer as
+// an absl::Span, so that the length of a buffer travels with its pointer.
 
 #ifndef TENSORFLOW_CORE_LIB_GIF_GIF_IO_H_
 #define TENSORFLOW_CORE_LIB_GIF_GIF_IO_H_
@@ -36,28 +26,34 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
-#include "tensorflow/core/lib/core/stringpiece.h"
+#include "absl/strings/string_view.h"
+#include "absl/types/span.h"
 #include "tensorflow/core/platform/types.h"
 
 namespace tensorflow {
 namespace gif {
 
-// Decodes the GIF data at `srcdata` (`datasize` bytes) into RGB frames.
+// Decodes the GIF data in `srcdata` into RGB frames.
 //
 // `allocate_output` provides the buffer for the frames (frame major, then row,
 // then pixel) and receives the number of frames, the width and height of the
-// largest frame and the channel count (3). The buffer is returned on success
-// and nullptr on failure, with the reason in `error_string`, which stays
-// empty when `allocate_output` returned nullptr.
+// largest frame and the channel count (3). The buffer must have room for
+// num_frames * height * width * channels bytes. If it is shorter, decoding
+// fails with the reason in `error_string` instead of writing past its end. An
+// empty buffer means that the output could not be provided.
+//
+// Returns the frames, or an empty span on failure, with the reason in
+// `error_string`, which stays empty when `allocate_output` returned one.
 //
 // A frame is returned only if giflib could decode all of its pixels and the
 // data blocks that hold them end with the block terminator. If the data is
 // defective after at least one complete frame, for example a last frame that
 // is cut short or a missing trailer, the complete frames are still returned
 // and `error_string` describes the defect.
-uint8_t* Decode(
-    const void* srcdata, int datasize,
-    const std::function<uint8_t*(int, int, int, int)>& allocate_output,
+absl::Span<uint8_t> Decode(
+    absl::string_view srcdata,
+    const std::function<absl::Span<uint8_t>(int, int, int, int)>&
+        allocate_output,
     std::string* error_string, bool expand_animations = true);
 
 }  // namespace gif

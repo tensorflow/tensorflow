@@ -17,7 +17,9 @@ limitations under the License.
 
 #include <algorithm>
 #include <memory>
+#include <vector>
 
+#include "absl/types/span.h"
 #include "tensorflow/core/lib/png/png_io.h"
 #include "tensorflow/core/platform/env.h"
 #include "tensorflow/core/platform/test.h"
@@ -204,10 +206,11 @@ std::string Frame(int frame) {
 
 const char kTrailer = '\x3b';
 
-// The result of decoding a GIF, with the output buffer and the shape that was
-// requested from the allocator.
+// The result of decoding a GIF, with the shape that was requested from the
+// allocator. `buffer` owns the storage of `frames`.
 struct DecodedGif {
-  std::unique_ptr<uint8_t[]> data;
+  std::unique_ptr<uint8_t[]> buffer;
+  absl::Span<uint8_t> frames;
   int num_frames = 0;
   int width = 0;
   int height = 0;
@@ -215,27 +218,29 @@ struct DecodedGif {
   std::string error_string;
 };
 
-DecodedGif DecodeGif(const std::string& gif) {
+DecodedGif DecodeGif(const absl::string_view gif) {
   DecodedGif decoded;
-  decoded.data.reset(gif::Decode(
-      gif.data(), gif.size(),
-      [&](int num_frames, int width, int height, int channels) -> uint8_t* {
+  decoded.frames = gif::Decode(
+      gif,
+      [&](int num_frames, int width, int height, int channels) {
         decoded.num_frames = num_frames;
         decoded.width = width;
         decoded.height = height;
         decoded.channels = channels;
-        return new uint8_t[static_cast<int64_t>(num_frames) * height * width *
-                           channels];
+        const int64_t size =
+            static_cast<int64_t>(num_frames) * height * width * channels;
+        decoded.buffer = std::make_unique<uint8_t[]>(size);
+        return absl::Span<uint8_t>(decoded.buffer.get(), size);
       },
-      &decoded.error_string));
+      &decoded.error_string);
   return decoded;
 }
 
 // Checks that the output holds `num_frames` frames and that frame `frame` is
 // the test image drawn with `palette`.
 void ExpectFrame(const DecodedGif& decoded, int num_frames, int frame,
-                 const uint8_t* palette) {
-  ASSERT_NE(decoded.data, nullptr) << decoded.error_string;
+                 const absl::Span<const uint8_t> palette) {
+  ASSERT_FALSE(decoded.frames.empty()) << decoded.error_string;
   // The shape is checked with ASSERT: the loops below index the output with
   // it, and a wrong shape would read past the buffer.
   ASSERT_EQ(decoded.num_frames, num_frames);
@@ -244,9 +249,10 @@ void ExpectFrame(const DecodedGif& decoded, int num_frames, int frame,
   ASSERT_EQ(decoded.channels, 3);
   for (int y = 0; y < kFrameHeight; ++y) {
     for (int x = 0; x < kFrameWidth; ++x) {
-      const uint8_t* rgb = decoded.data.get() +
-                           (frame * kFrameHeight + y) * kFrameWidth * 3 + x * 3;
-      const uint8_t* expected = palette + 3 * FramePixel(frame, x, y);
+      const absl::Span<const uint8_t> rgb = decoded.frames.subspan(
+          (frame * kFrameHeight + y) * kFrameWidth * 3 + x * 3, 3);
+      const absl::Span<const uint8_t> expected =
+          palette.subspan(3 * FramePixel(frame, x, y), 3);
       EXPECT_EQ(rgb[0], expected[0]) << "x=" << x << " y=" << y;
       EXPECT_EQ(rgb[1], expected[1]) << "x=" << x << " y=" << y;
       EXPECT_EQ(rgb[2], expected[2]) << "x=" << x << " y=" << y;
@@ -254,17 +260,21 @@ void ExpectFrame(const DecodedGif& decoded, int num_frames, int frame,
   }
 }
 
-uint8_t* DecodeInMemory(const std::string& gif, std::string* error_string,
-                        std::unique_ptr<uint8_t[]>* holder) {
-  uint8_t* data = gif::Decode(
-      gif.data(), gif.size(),
-      [&](int frame_cnt, int width, int height, int channels) -> uint8_t* {
-        return new uint8_t[static_cast<int64_t>(frame_cnt) * height * width *
-                           channels];
+// Decodes `gif` into a buffer that holds exactly the requested shape and
+// returns the frames, which are empty when decoding failed. `holder` keeps
+// the buffer alive.
+absl::Span<uint8_t> DecodeInMemory(const std::string& gif,
+                                   std::string* error_string,
+                                   std::unique_ptr<uint8_t[]>* holder) {
+  return gif::Decode(
+      gif,
+      [&](int frame_cnt, int width, int height, int channels) {
+        const int64_t size =
+            static_cast<int64_t>(frame_cnt) * height * width * channels;
+        holder->reset(new uint8_t[size]);
+        return absl::Span<uint8_t>(holder->get(), size);
       },
       error_string);
-  holder->reset(data);
-  return data;
 }
 
 void ReadFileToStringOrDie(Env* env, const std::string& filename,
@@ -277,26 +287,13 @@ void TestDecodeGif(Env* env, DecodeGifTestCase testcase) {
   ReadFileToStringOrDie(env, testcase.filepath, &gif);
 
   // Decode gif image data.
-  std::unique_ptr<uint8_t[]> imgdata;
-  int nframes, w, h, c;
-  std::string error_string;
-  imgdata.reset(gif::Decode(
-      gif.data(), gif.size(),
-      [&](int frame_cnt, int width, int height, int channels) -> uint8_t* {
-        nframes = frame_cnt;
-        w = width;
-        h = height;
-        c = channels;
-        return new uint8_t[static_cast<int64_t>(frame_cnt) * height * width *
-                           channels];
-      },
-      &error_string));
-  ASSERT_NE(imgdata, nullptr);
+  DecodedGif decoded = DecodeGif(gif);
+  ASSERT_FALSE(decoded.frames.empty());
   // Make sure the decoded information matches the ground-truth image info.
-  ASSERT_EQ(nframes, testcase.num_frames);
-  ASSERT_EQ(w, testcase.width);
-  ASSERT_EQ(h, testcase.height);
-  ASSERT_EQ(c, testcase.channels);
+  ASSERT_EQ(decoded.num_frames, testcase.num_frames);
+  ASSERT_EQ(decoded.width, testcase.width);
+  ASSERT_EQ(decoded.height, testcase.height);
+  ASSERT_EQ(decoded.channels, testcase.channels);
 }
 
 TEST(GifTest, Gif) {
@@ -319,9 +316,9 @@ TEST(GifTest, Gif) {
 TEST(GifTest, HugeLogicalScreenRejectedBeforeSlurp) {
   std::string error_string;
   std::unique_ptr<uint8_t[]> holder;
-  EXPECT_EQ(DecodeInMemory(MakeGifWithLogicalScreen(32767, 32767),
-                           &error_string, &holder),
-            nullptr);
+  EXPECT_TRUE(DecodeInMemory(MakeGifWithLogicalScreen(32767, 32767),
+                             &error_string, &holder)
+                  .empty());
   EXPECT_NE(error_string.find("too large"), std::string::npos) << error_string;
 }
 
@@ -329,10 +326,46 @@ TEST(GifTest, ZeroLogicalScreenStillDecodes) {
   // A 0x0 logical screen is valid; the output is sized from the frames.
   std::string error_string;
   std::unique_ptr<uint8_t[]> holder;
-  EXPECT_NE(
-      DecodeInMemory(MakeGifWithLogicalScreen(0, 0), &error_string, &holder),
-      nullptr)
+  EXPECT_FALSE(
+      DecodeInMemory(MakeGifWithLogicalScreen(0, 0), &error_string, &holder)
+          .empty())
       << error_string;
+}
+
+TEST(GifTest, OutputBufferMustHoldTheFrames) {
+  const std::string gif = GifHeader() + Frame(0) + Frame(1) + kTrailer;
+  constexpr int kFrameBytes = kFrameWidth * kFrameHeight * 3;
+  constexpr uint8_t kUntouched = 0xee;
+
+  // A buffer that is one byte short of the two frames is refused before
+  // anything is written to it.
+  std::vector<uint8_t> buffer(2 * kFrameBytes - 1, kUntouched);
+  std::string error_string;
+  absl::Span<uint8_t> decoded = gif::Decode(
+      gif, [&](int, int, int, int) { return absl::MakeSpan(buffer); },
+      &error_string);
+  EXPECT_TRUE(decoded.empty());
+  EXPECT_NE(error_string.find("191 bytes"), std::string::npos) << error_string;
+  EXPECT_NE(error_string.find("192 bytes"), std::string::npos) << error_string;
+  for (uint8_t byte : buffer) {
+    EXPECT_EQ(byte, kUntouched);
+  }
+
+  // A buffer with room to spare takes the frames at its start, and they are
+  // returned with their own size.
+  buffer.assign(2 * kFrameBytes + 17, kUntouched);
+  error_string.clear();
+  decoded = gif::Decode(
+      gif, [&](int, int, int, int) { return absl::MakeSpan(buffer); },
+      &error_string);
+  ASSERT_EQ(decoded.size(), 2 * kFrameBytes);
+  EXPECT_EQ(error_string, "");
+  const DecodedGif reference = DecodeGif(gif);
+  EXPECT_TRUE(
+      std::equal(decoded.begin(), decoded.end(), reference.frames.begin()));
+  for (size_t i = 2 * kFrameBytes; i < buffer.size(); ++i) {
+    EXPECT_EQ(buffer[i], kUntouched);
+  }
 }
 
 // A frame is returned only if all of its pixel data could be read. giflib
@@ -344,10 +377,10 @@ TEST(GifTest, TruncatedFileIsRejected) {
   const std::string complete = GifHeader() + Frame(0) + Frame(1) + kTrailer;
   std::string error_string;
   std::unique_ptr<uint8_t[]> holder;
-  EXPECT_EQ(DecodeInMemory(
-                complete.substr(0, GifHeader().size() + Frame(0).size() / 2),
-                &error_string, &holder),
-            nullptr);
+  EXPECT_TRUE(DecodeInMemory(
+                  complete.substr(0, GifHeader().size() + Frame(0).size() / 2),
+                  &error_string, &holder)
+                  .empty());
   EXPECT_NE(error_string.find("failed to slurp"), std::string::npos)
       << error_string;
 }
@@ -362,7 +395,7 @@ TEST(GifTest, IncompleteFirstFrameIsRejected) {
                             kTrailer;
     std::string error_string;
     std::unique_ptr<uint8_t[]> holder;
-    EXPECT_EQ(DecodeInMemory(gif, &error_string, &holder), nullptr);
+    EXPECT_TRUE(DecodeInMemory(gif, &error_string, &holder).empty());
     EXPECT_NE(error_string.find("failed to slurp"), std::string::npos)
         << error_string;
   }
@@ -388,7 +421,7 @@ TEST(GifTest, IncompleteInterlacedFrameIsRejected) {
                           kTrailer;
   std::string error_string;
   std::unique_ptr<uint8_t[]> holder;
-  EXPECT_EQ(DecodeInMemory(gif, &error_string, &holder), nullptr);
+  EXPECT_TRUE(DecodeInMemory(gif, &error_string, &holder).empty());
   EXPECT_NE(error_string.find("failed to slurp"), std::string::npos)
       << error_string;
 }
@@ -399,7 +432,7 @@ TEST(GifTest, InterlacedFrameIsRestoredToRowOrder) {
       ImageRecord(0, kInterlacedRowOrder, kFrameWidth * kFrameHeight) +
       kTrailer;
   DecodedGif decoded = DecodeGif(gif);
-  ASSERT_NE(decoded.data, nullptr) << decoded.error_string;
+  ASSERT_FALSE(decoded.frames.empty()) << decoded.error_string;
   EXPECT_EQ(decoded.error_string, "");
   ExpectFrame(decoded, 1, 0, kPalette);
 }
@@ -411,7 +444,7 @@ TEST(GifTest, LocalColorTableIsUsed) {
       ImageRecord(1, kRowOrder, kFrameWidth * kFrameHeight, kLocalPalette) +
       kTrailer;
   DecodedGif decoded = DecodeGif(gif);
-  ASSERT_NE(decoded.data, nullptr) << decoded.error_string;
+  ASSERT_FALSE(decoded.frames.empty()) << decoded.error_string;
   EXPECT_EQ(decoded.error_string, "");
   ExpectFrame(decoded, 2, 0, kPalette);
   ExpectFrame(decoded, 2, 1, kLocalPalette);
@@ -437,7 +470,7 @@ TEST(GifTest, EmptyCommentExtensionIsSkipped) {
   ExpectFrame(decoded, 1, 0, kPalette);
 }
 
-void TestDecodeAnimatedGif(Env* env, const uint8_t* gif_data,
+void TestDecodeAnimatedGif(Env* env, const absl::Span<const uint8_t> gif_data,
                            const std::string& png_filepath, int frame_idx) {
   std::string png;  // ground-truth
   ReadFileToStringOrDie(env, png_filepath, &png);
@@ -451,11 +484,14 @@ void TestDecodeAnimatedGif(Env* env, const uint8_t* gif_data,
       new uint8_t[height * width * decode.channels]);
   png::CommonFinishDecode(reinterpret_cast<png_bytep>(png_imgdata.get()),
                           decode.channels * width * sizeof(uint8_t), &decode);
+  const absl::Span<const uint8_t> png_frame(png_imgdata.get(),
+                                            height * width * decode.channels);
 
-  int frame_len = width * height * decode.channels;
-  int gif_idx = frame_len * frame_idx;
+  const int frame_len = width * height * decode.channels;
+  const absl::Span<const uint8_t> gif_frame =
+      gif_data.subspan(frame_len * frame_idx, frame_len);
   for (int i = 0; i < frame_len; i++) {
-    ASSERT_EQ(gif_data[gif_idx + i], png_imgdata[i]);
+    ASSERT_EQ(gif_frame[i], png_frame[i]);
   }
 }
 
@@ -467,25 +503,13 @@ TEST(GifTest, AnimatedGif) {
   std::string gif;
   ReadFileToStringOrDie(env, testdata_path + "pendulum_sm.gif", &gif);
 
-  std::unique_ptr<uint8_t[]> gif_imgdata;
-  int nframes, w, h, c;
-  std::string error_string;
-  gif_imgdata.reset(gif::Decode(
-      gif.data(), gif.size(),
-      [&](int num_frames, int width, int height, int channels) -> uint8_t* {
-        nframes = num_frames;
-        w = width;
-        h = height;
-        c = channels;
-        return new uint8_t[num_frames * height * width * channels];
-      },
-      &error_string));
+  DecodedGif decoded = DecodeGif(gif);
 
-  TestDecodeAnimatedGif(env, gif_imgdata.get(),
+  TestDecodeAnimatedGif(env, decoded.frames,
                         testdata_path + "pendulum_sm_frame0.png", 0);
-  TestDecodeAnimatedGif(env, gif_imgdata.get(),
+  TestDecodeAnimatedGif(env, decoded.frames,
                         testdata_path + "pendulum_sm_frame1.png", 1);
-  TestDecodeAnimatedGif(env, gif_imgdata.get(),
+  TestDecodeAnimatedGif(env, decoded.frames,
                         testdata_path + "pendulum_sm_frame2.png", 2);
 }
 
@@ -493,18 +517,21 @@ void TestExpandAnimations(Env* env, const std::string& filepath) {
   std::string gif;
   ReadFileToStringOrDie(env, filepath, &gif);
 
-  std::unique_ptr<uint8_t[]> imgdata;
+  std::unique_ptr<uint8_t[]> holder;
   std::string error_string;
-  int nframes;
+  int nframes = 0;
   // `expand_animations` is set to true by default. Set to false.
   bool expand_animations = false;
-  imgdata.reset(gif::Decode(
-      gif.data(), gif.size(),
-      [&](int frame_cnt, int width, int height, int channels) -> uint8_t* {
+  gif::Decode(
+      gif,
+      [&](int frame_cnt, int width, int height, int channels) {
         nframes = frame_cnt;
-        return new uint8_t[frame_cnt * height * width * channels];
+        const int64_t size =
+            static_cast<int64_t>(frame_cnt) * height * width * channels;
+        holder.reset(new uint8_t[size]);
+        return absl::Span<uint8_t>(holder.get(), size);
       },
-      &error_string, expand_animations));
+      &error_string, expand_animations);
 
   // Check that only 1 frame is being decoded.
   ASSERT_EQ(nframes, 1);
@@ -521,16 +548,19 @@ TEST(GifTest, ExpandAnimations) {
 }
 
 void TestInvalidGifFormat(const std::string& header_bytes) {
-  std::unique_ptr<uint8_t[]> imgdata;
+  std::unique_ptr<uint8_t[]> holder;
   std::string error_string;
-  int nframes;
-  imgdata.reset(gif::Decode(
-      header_bytes.data(), header_bytes.size(),
-      [&](int frame_cnt, int width, int height, int channels) -> uint8_t* {
+  int nframes = 0;
+  gif::Decode(
+      header_bytes,
+      [&](int frame_cnt, int width, int height, int channels) {
         nframes = frame_cnt;
-        return new uint8_t[frame_cnt * height * width * channels];
+        const int64_t size =
+            static_cast<int64_t>(frame_cnt) * height * width * channels;
+        holder.reset(new uint8_t[size]);
+        return absl::Span<uint8_t>(holder.get(), size);
       },
-      &error_string));
+      &error_string);
 
   // Check that decoding image formats other than gif throws an error.
   std::string err_msg = "failed to open gif file";
@@ -576,28 +606,33 @@ TEST(GifTest, TransparentIndexOutsideColorTable) {
   std::string error_string;
   int nframes;
   auto allocate_image_data = [&](int frame_cnt, int width, int height,
-                                 int channels) -> uint8_t* {
+                                 int channels) {
     nframes = frame_cnt;
-    // Create the unique_ptr here, as gif::Decode does not return a pointer to
-    // the allocated array in the case of an error.
-    imgdata =
-        std::make_unique<uint8_t[]>(frame_cnt * height * width * channels);
-    return imgdata.get();
+    // Create the unique_ptr here, as gif::Decode does not return the buffer
+    // in the case of an error.
+    const int64_t size =
+        static_cast<int64_t>(frame_cnt) * height * width * channels;
+    imgdata = std::make_unique<uint8_t[]>(size);
+    return absl::Span<uint8_t>(imgdata.get(), size);
   };
-  gif::Decode(encoded, sizeof(encoded), allocate_image_data, &error_string);
+  const absl::string_view encoded_view(reinterpret_cast<const char*>(encoded),
+                                       sizeof(encoded));
+  const absl::Span<uint8_t> decoded =
+      gif::Decode(encoded_view, allocate_image_data, &error_string);
 
   // ...should be successful and treat the pixels with the transparent index as
   // transparent.
   ASSERT_EQ(nframes, 1);
   ASSERT_EQ(error_string, "");
-  uint8_t expected[9] = {
+  const std::vector<uint8_t> expected = {
       0x80, 0x00, 0x00,  // Red (palette entry 0).
       0xFF, 0xFF, 0xFF,  // White (palette entry 1).
       0x00, 0x00, 0x00,  // Transparent (not in palette, specified by Graphic
                          // Control Extension), defaults to black.
   };
-  for (int i = 0; i < 9; i++) {
-    ASSERT_EQ(imgdata[i], expected[i]) << "i=" << i;
+  ASSERT_EQ(decoded.size(), expected.size());
+  for (size_t i = 0; i < expected.size(); i++) {
+    ASSERT_EQ(decoded[i], expected[i]) << "i=" << i;
   }
 
   // However, if there is an out-of-palette pixel that is not the transparent
@@ -606,7 +641,7 @@ TEST(GifTest, TransparentIndexOutsideColorTable) {
 
   // ...decoding the image...
   error_string.clear();
-  gif::Decode(encoded, sizeof(encoded), allocate_image_data, &error_string);
+  gif::Decode(encoded_view, allocate_image_data, &error_string);
 
   // ...should fail with an error about a color out of range.
   ASSERT_EQ(error_string, "found color index 3 outside of color map range 2");

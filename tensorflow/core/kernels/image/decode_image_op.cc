@@ -29,6 +29,7 @@ limitations under the License.
 #include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
+#include "absl/types/span.h"
 #include "xla/tsl/util/byte_swap_array.h"
 #include "tensorflow/core/framework/bounds_check.h"
 #include "tensorflow/core/framework/op_kernel.h"
@@ -531,16 +532,14 @@ class DecodeImageV2Op : public OpKernel {
     // allocation til after dtype conversion is done. `gif`::Decode` supports
     // uint8 only.
     Tensor* output = nullptr;
-    int64_t buffer_size = 0;
+    // Holds the decoded frames when the output tensor has another dtype.
+    std::unique_ptr<uint8_t[]> buffer;
     std::string error_string;
-    // Owns the buffer allocated below for the other dtypes from the moment it
-    // is allocated. gif::Decode can still fail after that, on a color index
-    // outside the color map for example, and the buffer would then be lost.
-    std::unique_ptr<uint8_t[]> buffer_unique_ptr;
-    uint8_t* buffer = gif::Decode(
-        input.data(), input.size(),
-        [&](int num_frames, int width, int height, int channels) -> uint8_t* {
-          buffer_size =
+    const absl::Span<uint8_t> decoded = gif::Decode(
+        input,
+        [&](int num_frames, int width, int height,
+            int channels) -> absl::Span<uint8_t> {
+          const int64_t buffer_size =
               static_cast<int64_t>(num_frames) * height * width * channels;
 
           // Post-decode bound on the *final* TF output tensor only. gif::Decode
@@ -553,7 +552,7 @@ class DecodeImageV2Op : public OpKernel {
                 "GIF image too large: ", buffer_size, " bytes (", num_frames,
                 " frame(s) x ", height, "x", width, "x", channels,
                 "). Total allocation must be less than 2^30 bytes")));
-            return nullptr;
+            return absl::Span<uint8_t>();
           }
 
           absl::Status status;
@@ -584,20 +583,20 @@ class DecodeImageV2Op : public OpKernel {
           if (!status.ok()) {
             VLOG(1) << status;
             context->SetStatus(status);
-            return nullptr;
+            return absl::Span<uint8_t>();
           }
 
           if (data_type_ == DataType::DT_UINT8) {
-            return output->flat<uint8_t>().data();
-          } else {
-            buffer_unique_ptr.reset(new uint8_t[buffer_size]);
-            return buffer_unique_ptr.get();
+            return absl::Span<uint8_t>(output->flat<uint8_t>().data(),
+                                       output->NumElements());
           }
+          buffer.reset(new uint8_t[buffer_size]);
+          return absl::Span<uint8_t>(buffer.get(), buffer_size);
         },
         &error_string, expand_animations_);
 
     OP_REQUIRES(
-        context, buffer,
+        context, !decoded.empty(),
         absl::InvalidArgumentError(absl::StrCat(
             "Invalid GIF data (size ", input.size(), "), ", error_string)));
 
@@ -609,7 +608,8 @@ class DecodeImageV2Op : public OpKernel {
 
     // Convert the raw uint8 buffer to desired dtype.
     // Use eigen threadpooling to speed up the copy operation.
-    TTypes<uint8_t>::UnalignedConstFlat buffer_view(buffer, buffer_size);
+    TTypes<uint8_t>::UnalignedConstFlat buffer_view(decoded.data(),
+                                                    decoded.size());
     const auto& device = context->eigen_device<Eigen::ThreadPoolDevice>();
     if (data_type_ == DataType::DT_UINT16) {
       uint16_t scale = floor((std::numeric_limits<uint16_t>::max() + 1) /

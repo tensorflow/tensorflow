@@ -245,6 +245,7 @@ tf_kernel_library(
     deps = IMAGE_DEPS + [
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/types:span",
         "@tsl//tsl/profiler/lib:traceme",
         "@xla//xla/tsl/util:byte_swap_array",
     ],
@@ -577,6 +578,7 @@ cc_library(
         "//tensorflow/core/platform:byte_order",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/types:span",
         "@tsl//tsl/profiler/lib:traceme",
         "@xla//xla/tsl/util:byte_swap_array",
     ],
