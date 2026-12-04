@@ -20,7 +20,7 @@ load("//third_party:repo.bzl", "tf_http_archive", "tf_mirror_urls")
 def repo():
     tf_http_archive(
         name = "pthreadpool",
-        sha256 = "9b9fb1179b71021c0c048504eab636424c58e9c8374404754ece6d7cd90f26d4",
-        strip_prefix = "pthreadpool-15a6644ba1c45f1acc16ac1e883efc3e56c6bed2",
-        urls = tf_mirror_urls("https://github.com/google/pthreadpool/archive/15a6644ba1c45f1acc16ac1e883efc3e56c6bed2.zip"),
+        sha256 = "6b6b7b72541624fc11b063dd549ed4cd55af63ca0af4945315a9097891280172",
+        strip_prefix = "pthreadpool-29d52fac2d329118e0223a9348c5ca761bceda5e",
+        urls = tf_mirror_urls("https://github.com/google/pthreadpool/archive/29d52fac2d329118e0223a9348c5ca761bceda5e.zip"),
     )
