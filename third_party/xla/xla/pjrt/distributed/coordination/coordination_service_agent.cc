@@ -589,10 +589,10 @@ absl::StatusOr<int64_t> CoordinationServiceAgent::IncrementKeyValue(
             result =
                 Internal("Failed to parse increment key value: %s for key: %s",
                          response.kv().value(), key);
-            return;
+          } else {
+            result = result_value;
+            VLOG(3) << "IncrementKeyValueResponse: " << result.value();
           }
-          result = result_value;
-          VLOG(3) << "IncrementKeyValueResponse: " << result.value();
         } else {
           result = s;
           VLOG(3) << "IncrementKeyValueResponse: " << s;

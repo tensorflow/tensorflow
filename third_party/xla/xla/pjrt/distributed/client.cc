@@ -300,6 +300,11 @@ class DistributedKeyValueStore : public KeyValueStoreInterface {
     return client_->KeyValueSet(absl::StrCat(prefix_, key), value);
   }
 
+  absl::StatusOr<int64_t> Increment(absl::string_view key,
+                                    int64_t increment) override {
+    return client_->KeyValueIncrement(absl::StrCat(prefix_, key), increment);
+  }
+
   absl::Status Delete(absl::string_view key) override {
     return client_->KeyValueDelete(absl::StrCat(prefix_, key));
   }

@@ -15,6 +15,7 @@ limitations under the License.
 
 #include "xla/pjrt/distributed/coordination/key_value_store.h"
 
+#include <cstdint>
 #include <optional>
 #include <string>
 #include <utility>
@@ -227,6 +228,23 @@ TEST(KeyValueStore, IncrementByWithInvalidValueFails) {
   ASSERT_OK(store.Put("foo", "invalid", /*allow_overwrite=*/true));
   EXPECT_THAT(store.IncrementBy("foo", 2),
               StatusIs(absl::StatusCode::kFailedPrecondition));
+}
+
+TEST(KeyValueStore, IncrementByInt64Succeeds) {
+  KeyValueStore store;
+  EXPECT_THAT(store.IncrementBy("foo", int64_t{1} << 32),
+              IsOkAndHolds("4294967296"));
+  EXPECT_THAT(store.IncrementBy("foo", 1), IsOkAndHolds("4294967297"));
+}
+
+TEST(KeyValueStore, IncrementByOverflowFails) {
+  KeyValueStore store;
+  ASSERT_OK(store.Put("pos", "9223372036854775807", /*allow_overwrite=*/true));
+  EXPECT_THAT(store.IncrementBy("pos", 1),
+              StatusIs(absl::StatusCode::kOutOfRange));
+  ASSERT_OK(store.Put("neg", "-9223372036854775808", /*allow_overwrite=*/true));
+  EXPECT_THAT(store.IncrementBy("neg", -1),
+              StatusIs(absl::StatusCode::kOutOfRange));
 }
 
 TEST(KeyValueStore, NormalizeKey) {

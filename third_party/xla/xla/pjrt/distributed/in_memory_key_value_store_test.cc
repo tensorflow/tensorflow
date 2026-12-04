@@ -350,5 +350,20 @@ TEST(InMemoryKeyValueStoreTest, DeleteDirectoryDeletesPrefix) {
   EXPECT_THAT(store.TryGet("other_dir/key3"), IsOkAndHolds("val3"));
 }
 
+TEST(InMemoryKeyValueStoreTest, IncrementNewAndExistingKey) {
+  InMemoryKeyValueStore store;
+  EXPECT_THAT(store.Increment("counter", 1), IsOkAndHolds(1));
+  EXPECT_THAT(store.Increment("counter", 3), IsOkAndHolds(4));
+  EXPECT_THAT(store.Increment("counter", -2), IsOkAndHolds(2));
+  EXPECT_THAT(store.TryGet("counter"), IsOkAndHolds("2"));
+}
+
+TEST(InMemoryKeyValueStoreTest, IncrementInvalidValueFails) {
+  InMemoryKeyValueStore store;
+  TF_ASSERT_OK(store.Set("non_int", "abc"));
+  EXPECT_THAT(store.Increment("non_int", 1),
+              StatusIs(absl::StatusCode::kFailedPrecondition));
+}
+
 }  // namespace
 }  // namespace xla

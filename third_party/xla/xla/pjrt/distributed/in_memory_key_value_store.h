@@ -16,6 +16,7 @@ limitations under the License.
 #ifndef XLA_PJRT_DISTRIBUTED_IN_MEMORY_KEY_VALUE_STORE_H_
 #define XLA_PJRT_DISTRIBUTED_IN_MEMORY_KEY_VALUE_STORE_H_
 
+#include <cstdint>
 #include <memory>
 #include <string>
 
@@ -51,6 +52,9 @@ class InMemoryKeyValueStore : public KeyValueStoreInterface {
       tsl::CoordinationServiceAgent::StatusOrValueCallback done) override;
 
   absl::Status Set(absl::string_view key, absl::string_view value) override;
+
+  absl::StatusOr<int64_t> Increment(absl::string_view key,
+                                    int64_t increment) override;
 
   absl::Status Delete(absl::string_view key) override;
 
