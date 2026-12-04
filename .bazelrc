@@ -378,8 +378,8 @@ common:rocm --define=xnn_enable_avx512fp16=false
 common:rocm --repo_env TF_NEED_ROCM=1
 common:rocm --@rules_ml_toolchain//common:stdlib=libstdc++
 common:rocm --@rules_ml_toolchain//common:static_libcxx=False
-common:rocm --cxxopt=-std=c++17
-common:rocm --host_cxxopt=-std=c++17
+common:rocm --cxxopt=-std=c++20
+common:rocm --host_cxxopt=-std=c++20
 
 common:rocm_clang_official --config=rocm
 common:rocm_clang_official --action_env=CLANG_COMPILER_PATH="/usr/lib/llvm-18/bin/clang"
@@ -400,8 +400,8 @@ common:sycl --define=tensorflow_mkldnn_contraction_kernel=0
 common:sycl --repo_env TF_NEED_SYCL=1
 common:sycl --@rules_ml_toolchain//common:stdlib=libstdc++
 common:sycl --@rules_ml_toolchain//common:static_libcxx=False
-common:sycl --cxxopt=-std=c++17
-common:sycl --host_cxxopt=-std=c++17
+common:sycl --cxxopt=-std=c++20
+common:sycl --host_cxxopt=-std=c++20
 
 # Options to disable default on features
 common:nogcp --define=no_gcp_support=true
@@ -501,11 +501,11 @@ common:macos --define=PREFIX=/usr
 common:macos --define=PROTOBUF_INCLUDE_PATH=$(PREFIX)/include
 # TF_SYSTEM_LIBS do not work on windows.
 
-# Build TF in C++20 mode on desktop platforms; mobile remains on C++17.
-common:android --cxxopt=-std=c++17
-common:android --host_cxxopt=-std=c++17
-common:ios --cxxopt=-std=c++17
-common:ios --host_cxxopt=-std=c++17
+# Build TF in C++20 mode on all platforms.
+common:android --cxxopt=-std=c++20
+common:android --host_cxxopt=-std=c++20
+common:ios --cxxopt=-std=c++20
+common:ios --host_cxxopt=-std=c++20
 common:linux --cxxopt=-std=c++20
 common:linux --host_cxxopt=-std=c++20
 common:macos --cxxopt=-std=c++20

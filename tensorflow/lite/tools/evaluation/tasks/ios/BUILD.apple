@@ -23,7 +23,7 @@ package(
 )
 
 # Main target for the inference diff tool iOS framework.
-# bazel build --config=ios_arm64 -c opt --cxxopt=-std=c++17 //tensorflow/lite/tools/evaluation/tasks/ios:TensorFlowLiteInferenceDiffC_framework
+# bazel build --config=ios_arm64 -c opt --cxxopt=-std=c++20 //tensorflow/lite/tools/evaluation/tasks/ios:TensorFlowLiteInferenceDiffC_framework
 ios_static_framework(
     name = "TensorFlowLiteInferenceDiffC_framework",
     hdrs = [

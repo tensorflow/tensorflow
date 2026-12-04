@@ -88,7 +88,7 @@ function generate_tflite_aar {
 
   # Build the aar package.
   popd > /dev/null
-  bazel ${CACHE_DIR_FLAG} build -c opt --config=opt --cxxopt='--std=c++17' \
+  bazel ${CACHE_DIR_FLAG} build -c opt --config=opt --cxxopt='--std=c++20' \
         --fat_apk_cpu=${TARGET_ARCHS} \
         --define=android_dexmerger_tool=d8_dexmerger \
         --define=android_incremental_dexing_tool=d8_dexbuilder\
@@ -123,7 +123,7 @@ function generate_flex_aar {
   cp ${ROOT_DIR}/tensorflow/lite/java/proguard.flags .
   popd
 
-  bazel ${CACHE_DIR_FLAG} build -c opt --config=opt --cxxopt='--std=c++17' \
+  bazel ${CACHE_DIR_FLAG} build -c opt --config=opt --cxxopt='--std=c++20' \
       --fat_apk_cpu=${TARGET_ARCHS} \
       --define=android_dexmerger_tool=d8_dexmerger \
       --define=android_incremental_dexing_tool=d8_dexbuilder\
@@ -180,7 +180,7 @@ else
 fi
 
 if [ -z ${FLAG_MODELS} ]; then
-  bazel ${CACHE_DIR_FLAG} build -c opt --config=opt --cxxopt='--std=c++17' \
+  bazel ${CACHE_DIR_FLAG} build -c opt --config=opt --cxxopt='--std=c++20' \
     --config=monolithic \
     --fat_apk_cpu=${TARGET_ARCHS} \
     --define=android_dexmerger_tool=d8_dexmerger \
