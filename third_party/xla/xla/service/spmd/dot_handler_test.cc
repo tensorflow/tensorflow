@@ -37,6 +37,7 @@ limitations under the License.
 #include "xla/service/hlo_verifier.h"
 #include "xla/service/spmd/sharding_format_picker.h"
 #include "xla/service/spmd/spmd_partitioner.h"
+#include "xla/side_effect_util.h"
 #include "xla/xla.pb.h"
 #include "xla/xla_data.pb.h"
 
@@ -361,6 +362,69 @@ ENTRY main {
         CountInstructions(*module->entry_computation(), HloOpcode::kWhile), 0)
         << "Default should disable windowed einsum for 64 partitions (exceeds "
            "default limit)";
+  }
+}
+
+TEST_P(DotHandlerTest,
+       WindowedEinsumClearsStaleWindowBoundsOnLoopComputations) {
+  struct Case {
+    absl::string_view name;
+    int64_t num_partitions;
+    bool expect_cond;
+    bool expect_cfg;
+    absl::string_view hlo;
+  };
+  static constexpr Case kCases[] = {
+      {"ag_nested_conditional", 3, true, true, R"hlo(
+HloModule ag_windowed_dot
+ENTRY main {
+  lhs = f32[192,2]{1,0} parameter(0), sharding={devices=[3,1]<=[3]}
+  rhs = f32[2,384]{1,0} parameter(1), sharding={devices=[1,3]<=[3]}
+  ROOT dot = f32[192,384]{1,0} dot(lhs, rhs),
+    lhs_contracting_dims={1}, rhs_contracting_dims={0}, sharding={devices=[1,3]<=[3]},
+    frontend_attributes={output_window_bounds="24,3",kernel_window_bounds="1,3",allow_excess_precision="false"},
+    backend_config={"operation_queue_id":"1"}
+})hlo"},
+      {"rs_unrolled", 4, false, false, R"hlo(
+HloModule rs_windowed_dot
+ENTRY main {
+  lhs = bf16[128,256]{1,0} parameter(0), sharding={devices=[1,4]<=[4]}
+  rhs = bf16[256,512]{1,0} parameter(1), sharding={devices=[4,1]<=[4]}
+  ROOT dot = bf16[128,512]{1,0} dot(lhs, rhs),
+    lhs_contracting_dims={1}, rhs_contracting_dims={0}, sharding={devices=[1,4]<=[4]},
+    frontend_attributes={output_window_bounds="16,4",kernel_window_bounds="2,4",allow_excess_precision="false"}
+})hlo"},
+  };
+  for (const Case& tc : kCases) {
+    SCOPED_TRACE(tc.name);
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<HloModule> module,
+        PartitionComputation(tc.hlo, tc.num_partitions, 32, 0));
+    const HloInstruction* while_loop =
+        FindInstruction(module.get(), HloOpcode::kWhile);
+    ASSERT_NE(while_loop, nullptr);
+    EXPECT_EQ(
+        CountInstructions(*while_loop->while_body(), HloOpcode::kConditional),
+        tc.expect_cond ? 1 : 0);
+    int inner_dots = 0;
+    for (const HloComputation* comp : module->computations()) {
+      for (const HloInstruction* inst : comp->instructions()) {
+        EXPECT_FALSE(inst->has_any_frontend_attribute(
+            {kOutputWindowBoundsAttr, kKernelWindowBoundsAttr}))
+            << inst->ToString();
+        if (inst->opcode() == HloOpcode::kDot) {
+          ++inner_dots;
+          EXPECT_EQ(inst->get_frontend_attribute("allow_excess_precision"),
+                    "false");
+          EXPECT_EQ(inst->has_backend_config(), tc.expect_cfg);
+          if (tc.expect_cfg) {
+            EXPECT_THAT(inst->raw_backend_config_string(),
+                        ::testing::HasSubstr("operation_queue_id"));
+          }
+        }
+      }
+    }
+    EXPECT_GE(inner_dots, 1);
   }
 }
 

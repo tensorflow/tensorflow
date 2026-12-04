@@ -417,6 +417,18 @@ HloSharding GetShardingReplicatedOnWindowedDimension(
       sharding, dimensions_to_replicate);
 }
 
+bool ShouldStripWindowBoundsAttrs(const HloInstruction& hlo,
+                                  const HloInstruction& visiting_hlo) {
+  return hlo.opcode() != visiting_hlo.opcode() ||
+         !ShapeUtil::CompatibleIgnoringElementType(hlo.shape(),
+                                                   visiting_hlo.shape()) ||
+         !absl::c_equal(hlo.operands(), visiting_hlo.operands(),
+                        [](const HloInstruction* a, const HloInstruction* b) {
+                          return ShapeUtil::CompatibleIgnoringElementType(
+                              a->shape(), b->shape());
+                        });
+}
+
 }  // namespace
 
 HloInstruction* SpmdBuilder::AddInstruction(
@@ -432,6 +444,14 @@ HloInstruction* SpmdBuilder::AddInstruction(
     // instructions to have the attribute.
     if (visiting_hlo_->opcode() != hlo->opcode()) {
       hlo->erase_frontend_attribute(sdy::kHasUnreducedAxes);
+    }
+    // Strip shape coupled window bounds when partitioning changes opcode or
+    // output/operand dimensions.
+    if (hlo->has_any_frontend_attribute(
+            {kOutputWindowBoundsAttr, kKernelWindowBoundsAttr}) &&
+        ShouldStripWindowBoundsAttrs(*hlo, *visiting_hlo_)) {
+      hlo->erase_frontend_attribute(kOutputWindowBoundsAttr);
+      hlo->erase_frontend_attribute(kKernelWindowBoundsAttr);
     }
     if (prev_sharding != nullptr) {
       hlo->set_sharding(*prev_sharding);

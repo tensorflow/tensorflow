@@ -25006,6 +25006,55 @@ ENTRY entry {
   EXPECT_EQ(ag->get_frontend_attribute("test_attr"), "hello");
 }
 
+TEST_P(SpmdPartitioningTest,
+       WindowBoundsAttrsStrippedWhenShapeChangesAndPreservedWhenSame) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule spmd_window_bounds
+ENTRY entry {
+  lhs_s = f32[128,64]{1,0} parameter(0), sharding={devices=[2,1]<=[2]}
+  rhs_r = f32[64,128]{1,0} parameter(1), sharding={replicated}
+  lhs_c = f32[128,64]{1,0} parameter(2), sharding={devices=[1,2]<=[2]}
+  rhs_c = f32[64,128]{1,0} parameter(3), sharding={devices=[2,1]<=[2]}
+  lhs_r = f32[128,64]{1,0} parameter(4), sharding={replicated}
+  dot_out = f32[128,128]{1,0} dot(lhs_s, rhs_r), lhs_contracting_dims={1}, rhs_contracting_dims={0}, sharding={devices=[2,1]<=[2]},
+      frontend_attributes={output_window_bounds="8,1",kernel_window_bounds="1,1",allow_excess_precision="false"}
+  dot_ctr = f32[128,128]{1,0} dot(lhs_c, rhs_c), lhs_contracting_dims={1}, rhs_contracting_dims={0}, sharding={replicated},
+      frontend_attributes={output_window_bounds="16,1",kernel_window_bounds="1,1",allow_excess_precision="false"}
+  dot_rep = f32[128,128]{1,0} dot(lhs_r, rhs_r), lhs_contracting_dims={1}, rhs_contracting_dims={0}, sharding={replicated},
+      frontend_attributes={output_window_bounds="16,1",kernel_window_bounds="1,1"}
+  add_s = f32[128,128]{1,0} add(dot_out, dot_out), sharding={devices=[2,1]<=[2]}, frontend_attributes={output_window_bounds="8,1"}
+  add_r = f32[128,128]{1,0} add(dot_rep, dot_rep), sharding={replicated}, frontend_attributes={output_window_bounds="16,1"}
+  ROOT out = (f32[128,128]{1,0}, f32[128,128]{1,0}, f32[128,128]{1,0}, f32[128,128]{1,0}, f32[128,128]{1,0})
+      tuple(dot_out, dot_ctr, dot_rep, add_s, add_r),
+      sharding={{devices=[2,1]<=[2]}, {replicated}, {replicated}, {devices=[2,1]<=[2]}, {replicated}}
+})hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       PartitionComputation(kHlo, /*num_devices=*/2));
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  ASSERT_EQ(root->opcode(), HloOpcode::kTuple);
+  const HloInstruction* dot_out = root->operand(0);
+  EXPECT_EQ(dot_out->opcode(), HloOpcode::kDot);
+  EXPECT_FALSE(dot_out->has_any_frontend_attribute(
+      {kOutputWindowBoundsAttr, kKernelWindowBoundsAttr}));
+  EXPECT_EQ(dot_out->get_frontend_attribute("allow_excess_precision"), "false");
+  const HloInstruction* ctr_ar = root->operand(1);
+  EXPECT_EQ(ctr_ar->opcode(), HloOpcode::kAllReduce);
+  EXPECT_FALSE(ctr_ar->has_any_frontend_attribute(
+      {kOutputWindowBoundsAttr, kKernelWindowBoundsAttr}));
+  const HloInstruction* ctr_dot = ctr_ar->operand(0);
+  EXPECT_EQ(ctr_dot->opcode(), HloOpcode::kDot);
+  EXPECT_FALSE(ctr_dot->has_any_frontend_attribute(
+      {kOutputWindowBoundsAttr, kKernelWindowBoundsAttr}));
+  EXPECT_EQ(ctr_dot->get_frontend_attribute("allow_excess_precision"), "false");
+  const HloInstruction* dot_rep = root->operand(2);
+  EXPECT_EQ(dot_rep->get_frontend_attribute(kOutputWindowBoundsAttr), "16,1");
+  EXPECT_EQ(dot_rep->get_frontend_attribute(kKernelWindowBoundsAttr), "1,1");
+  EXPECT_FALSE(
+      root->operand(3)->has_frontend_attribute(kOutputWindowBoundsAttr));
+  EXPECT_EQ(root->operand(4)->get_frontend_attribute(kOutputWindowBoundsAttr),
+            "16,1");
+}
+
 TEST_F(SpmdPartitioningV3Test, NamedUnreducedParamGrouped) {
   absl::string_view hlo_string = R"(
 HloModule module

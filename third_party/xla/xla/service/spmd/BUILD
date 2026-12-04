@@ -434,6 +434,7 @@ xla_cc_test(
         ":sharding_format_picker",
         ":spmd_partitioner",
         "//xla:literal_util",
+        "//xla:side_effect_util",
         "//xla:xla_data_proto_cc",
         "//xla:xla_proto_cc",
         "//xla/hlo/ir:hlo",
