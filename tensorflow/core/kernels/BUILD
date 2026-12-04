@@ -3502,8 +3502,9 @@ tf_kernel_library(
     features = ["-layering_check"],
     deps = [
         "//tensorflow/core:framework",
-        "//tensorflow/core/platform:regexp",
+        "//tensorflow/core:lib",
         "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
     ],
 )
