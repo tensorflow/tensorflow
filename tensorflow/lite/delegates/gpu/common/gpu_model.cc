@@ -252,7 +252,9 @@ absl::Status ReserveGraphTensors(const CreateGpuModelInfo& create_info,
           tensor_desc.UpdateToSupportedStorageType(gpu_info, shape));
       if (gpu_info.IsApiMetal() &&
           storage_type == TensorStorageType::TEXTURE_2D) {
-        if (!(gpu_info.IsApple() && gpu_info.apple_info.IsFamilyApple1())) {
+        if (!(gpu_info.IsApple() && gpu_info.apple_info.IsFamilyApple1()) &&
+            !gpu_info.metal_info.is_simulator &&
+            !gpu_info.metal_info.is_paravirtual) {
           tensor_desc.SetUseBufferForWriteOnlyTexture2d(true);
         }
       }
