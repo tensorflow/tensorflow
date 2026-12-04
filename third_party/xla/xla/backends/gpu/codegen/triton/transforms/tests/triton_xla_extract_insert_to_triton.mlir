@@ -658,6 +658,54 @@ func.func @extract_with_transposing_layout(
 
 // -----
 
+func.func @extract_with_unit_dim_and_transposing_layout(
+    %arg0: !tt.ptr<bf16>, %arg1: !tt.ptr<bf16>) {
+  %extracted_tensor = triton_xla.extract from %arg0
+      as memref<16x4096x128xbf16, #xtile.layout<[1, 2, 0]>>
+      [0, 0, 0] [1, 64, 128] [1, 1, 1] : tensor<1x64x128xbf16>
+  triton_xla.insert %extracted_tensor into %arg1
+      as memref<1x64x128xbf16, #xtile.layout<[2, 1, 0]>>
+      [0, 0, 0] [1, 64, 128] [1, 1, 1] : tensor<1x64x128xbf16>
+  func.return
+}
+
+// CHECK-TMA-LABEL: tt.func @extract_with_unit_dim_and_transposing_layout
+// CHECK-TMA:         %[[LOAD:.*]] = tt.descriptor_load %arg0
+// CHECK-TMA-SAME:        -> tensor<1x128x64xbf16>
+// CHECK-TMA:         %[[SQUEEZE:.*]] = tt.reshape %[[LOAD]]
+// CHECK-TMA-SAME:        tensor<1x128x64xbf16> -> tensor<128x64xbf16>
+// CHECK-TMA:         %[[TRANS:.*]] = tt.trans %[[SQUEEZE]] {order = array<i32: 1, 0>}
+// CHECK-TMA-SAME:        tensor<128x64xbf16> -> tensor<64x128xbf16>
+// CHECK-TMA:         %[[RESHAPE:.*]] = tt.reshape %[[TRANS]]
+// CHECK-TMA-SAME:        tensor<64x128xbf16> -> tensor<1x64x128xbf16>
+// CHECK-TMA:         tt.descriptor_store %arg1[{{.*}}], %[[RESHAPE]]
+
+// -----
+
+func.func @extract_rank_reduced_4d_asymmetric_transpose(
+    %arg0: !tt.ptr<bf16>, %arg1: !tt.ptr<bf16>) {
+  %extracted_tensor = triton_xla.extract from %arg0
+      as memref<4x16x32x64xbf16, #xtile.layout<[1, 3, 2, 0]>>
+      [0, 0, 0, 0] [1, 16, 32, 64] [1, 1, 1, 1] : tensor<16x32x64xbf16>
+  triton_xla.insert %extracted_tensor into %arg1
+      as memref<16x32x64xbf16, #xtile.layout<[2, 1, 0]>>
+      [0, 0, 0] [16, 32, 64] [1, 1, 1] : tensor<16x32x64xbf16>
+  func.return
+}
+
+// CHECK-TMA-LABEL: tt.func @extract_rank_reduced_4d_asymmetric_transpose
+// CHECK-TMA-SAME:      %arg0: !tt.tensordesc<1x32x64x16xbf16>
+// CHECK-TMA:         %[[LOAD:.*]] = tt.descriptor_load %arg0
+// CHECK-TMA-SAME:        -> tensor<1x32x64x16xbf16>
+// CHECK-TMA:         %[[RESHAPE:.*]] = tt.reshape %[[LOAD]]
+// CHECK-TMA-SAME:        tensor<1x32x64x16xbf16> -> tensor<32x64x16xbf16>
+// CHECK-TMA:         %[[TRANS:.*]] = tt.trans %[[RESHAPE]] {order = array<i32: 2, 0, 1>}
+// CHECK-TMA-SAME:        tensor<32x64x16xbf16> -> tensor<16x32x64xbf16>
+// CHECK-TMA-NOT:     tt.reshape
+// CHECK-TMA:         tt.descriptor_store %arg1[{{.*}}], %[[TRANS]]
+
+// -----
+
 // A strided tile whose last element lies past the end of the dimension
 // (indices 0, 4, 8, 12 into a dimension of size 12) must be masked, even
 // though the offset is divisible by and in bounds for the tile size.

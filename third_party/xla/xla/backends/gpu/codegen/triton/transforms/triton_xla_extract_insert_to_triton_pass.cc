@@ -340,9 +340,9 @@ class RewriteExtract : public mlir::OpRewritePattern<ExtractOp> {
   // With TMA:
   // tt.descriptor_load.
   // Offsets are resolved in tt.descriptor_load.
-  // If the layout is not major-to-minor, we insert a transpose to ensure that
-  // the tile loaded in both TMA and non-TMA cases is the same:
-  // tt.descriptor_load + tt.transpose.
+  // To produce the same tile as the non-TMA case, we then drop the unit
+  // dimensions (tt.reshape), transpose the remaining ones if they are not in
+  // major-to-minor order (tt.trans), and reshape to the result type.
   mlir::LogicalResult matchAndRewrite(
       ExtractOp op, mlir::PatternRewriter& rewriter) const override {
     ImplicitLocOpBuilder builder(op.getLoc(), rewriter);
@@ -382,12 +382,39 @@ class RewriteExtract : public mlir::OpRewritePattern<ExtractOp> {
           xtriton::IndexCast(builder, builder.getI32Type(), ordered_offsets),
           /*cachePolicy=*/nullptr);
 
-      // Insert a transpose if the layout is not major-to-minor, unless it only
-      // moves unit dimensions. A reshape suffices then, and lets Triton feed
-      // the TMA-loaded shared memory directly to a dot.
-      if (!IsMajorToMinorIgnoringUnitDims(sizes, src_layout)) {
+      // If the non-unit dimensions are not in major-to-minor order, drop the
+      // unit dimensions and insert a transpose.
+      //
+      // Dropping unit dims matters for dot operand tiles: Triton keeps a
+      // TMA-loaded dot operand in shared memory only if its transpose is 2D,
+      // otherwise it copies each tile through registers. A unit dimension makes
+      // the transpose of a 2D tile 3D. See e.g. this check of the transpose
+      // order in FuseTransMMAV3Plus:
+      // https://github.com/triton-lang/triton/blob/1910cac5e0d11c099be7073645f32d69ab297425/lib/Dialect/TritonGPU/Transforms/OptimizeDotOperands.cpp#L99
+      SmallVector<int64_t> squeezed_shape;
+      SmallVector<int64_t> squeezed_layout;
+      for (int64_t dim : src_layout) {
+        if (sizes[dim] != 1) {
+          squeezed_layout.push_back(dim -
+                                    llvm::count(sizes.take_front(dim), 1));
+        }
+      }
+      for (int64_t size : sizes) {
+        if (size != 1) {
+          squeezed_shape.push_back(size);
+        }
+      }
+      if (!xtriton::IsMajorToMinorLayout(squeezed_layout)) {
+        if (squeezed_shape.size() != sizes.size()) {
+          result = ReshapeOp::create(
+              builder,
+              xtriton::GetMajorToMinorOrder(ArrayRef<int64_t>(squeezed_shape),
+                                            squeezed_layout),
+              result);
+        }
         result = TransOp::create(
-            builder, result, xtriton::GetInverseLayoutPermutation(src_layout));
+            builder, result,
+            xtriton::GetInverseLayoutPermutation(squeezed_layout));
       }
       // Insert a reshape if the result is rank-reduced or still in physical
       // order.
