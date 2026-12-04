@@ -252,6 +252,7 @@ cc_library(
         ":tiled_linearizer",
         ":transpose",
         ":utils",
+        "//xla:debug_options_flags",
         "//xla:executable_run_options",
         "//xla:future",
         "//xla:literal",

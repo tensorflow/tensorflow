@@ -138,6 +138,7 @@ limitations under the License.
 #include "xla/tsl/lib/core/status_test_util.h"
 #include "xla/tsl/platform/errors.h"
 #include "xla/tsl/platform/statusor.h"
+#include "xla/tsl/testing/temporary_directory.h"
 #include "xla/types.h"
 #include "xla/util.h"
 #include "xla/util/split_proto/split_executable_and_options_writer.h"
@@ -146,6 +147,7 @@ limitations under the License.
 #include "xla/xla_data.pb.h"
 #include "tsl/platform/mem.h"
 #include "tsl/platform/numa.h"
+#include "tsl/platform/path.h"
 #include "tsl/platform/platform.h"
 namespace xla {
 namespace {
@@ -496,6 +498,171 @@ ENTRY main.5 {
 }
 #endif  // defined(GOOGLE_CUDA) || defined(TENSORFLOW_USE_ROCM) ||
         // defined(TENSORFLOW_USE_SYCL)
+
+struct HloSnapshotExecutionResult {
+  HloSnapshot snapshot;
+  bool first_argument_deleted = false;
+};
+
+// Compiles `program` with `--xla_dump_hlo_snapshots`, executes it with two
+// `f32[3,2]` buffers (`{1..6}` and `{10..60}`), and returns the dumped
+// `HloSnapshot` along with whether the first argument buffer was deleted.
+absl::StatusOr<HloSnapshotExecutionResult> ExecuteAndReadHloSnapshot(
+    absl::string_view program, CompileOptions options = {}) {
+  ABSL_ASSIGN_OR_RETURN(std::unique_ptr<PjRtClient> client,
+                   GetStreamExecutorGpuClient(GetTestGpuClientOptions()));
+  ABSL_ASSIGN_OR_RETURN(
+      tsl::testing::TemporaryDirectory temp_dir,
+      tsl::testing::TemporaryDirectory::CreateForCurrentTestcase());
+  DebugOptions* debug_opts =
+      options.executable_build_options.mutable_debug_options();
+  debug_opts->set_xla_dump_to(temp_dir.path());
+  debug_opts->set_xla_dump_hlo_snapshots(true);
+  ABSL_ASSIGN_OR_RETURN(std::unique_ptr<PjRtLoadedExecutable> executable,
+                   CompileExecutable(program, *client, std::move(options)));
+
+  std::vector<float> arg0_values{1.0, 2.0, 3.0, 4.0, 5.0, 6.0};
+  std::vector<float> arg1_values{10.0, 20.0, 30.0, 40.0, 50.0, 60.0};
+  Shape shape = ShapeUtil::MakeShape(F32, {3, 2});
+  PjRtMemorySpace* memory_space =
+      client->addressable_devices()[0]->memory_spaces()[0];
+  ABSL_ASSIGN_OR_RETURN(
+      std::unique_ptr<PjRtBuffer> buffer0,
+      client->BufferFromHostBuffer(
+          arg0_values.data(), shape.element_type(), shape.dimensions(),
+          /*byte_strides=*/std::nullopt,
+          PjRtClient::HostBufferSemantics::kImmutableOnlyDuringCall,
+          /*on_done_with_host_buffer=*/nullptr, memory_space,
+          /*device_layout=*/nullptr));
+  ABSL_ASSIGN_OR_RETURN(
+      std::unique_ptr<PjRtBuffer> buffer1,
+      client->BufferFromHostBuffer(
+          arg1_values.data(), shape.element_type(), shape.dimensions(),
+          /*byte_strides=*/std::nullopt,
+          PjRtClient::HostBufferSemantics::kImmutableOnlyDuringCall,
+          /*on_done_with_host_buffer=*/nullptr, memory_space,
+          /*device_layout=*/nullptr));
+
+  ABSL_ASSIGN_OR_RETURN(
+      std::vector<std::vector<std::unique_ptr<PjRtBuffer>>> result,
+      executable->Execute({{buffer0.get(), buffer1.get()}}, /*options=*/{}));
+  bool first_argument_deleted = buffer0->IsDeleted();
+  if (result.size() != 1) {
+    return absl::InternalError(absl::StrFormat(
+        "Expected 1 replica/device result, got %d.", result.size()));
+  }
+  if (result[0].size() != 1) {
+    return absl::InternalError(
+        absl::StrFormat("Expected 1 output buffer, got %d.", result[0].size()));
+  }
+  ABSL_RETURN_IF_ERROR(result[0][0]->GetReadyFuture().Await());
+
+  std::vector<std::string> paths;
+  ABSL_RETURN_IF_ERROR(tsl::Env::Default()->GetMatchingPaths(
+      tsl::io::JoinPath(temp_dir.path(), "*.snapshot.*.pb"), &paths));
+  if (paths.size() != 1) {
+    return absl::InternalError(
+        absl::StrFormat("Expected 1 snapshot file in %s, got %d.",
+                        temp_dir.path(), paths.size()));
+  }
+
+  HloSnapshotExecutionResult output;
+  output.first_argument_deleted = first_argument_deleted;
+  ABSL_RETURN_IF_ERROR(
+      tsl::ReadBinaryProto(tsl::Env::Default(), paths[0], &output.snapshot));
+  return output;
+}
+
+TEST(StreamExecutorGpuClientTest, HloSnapshot) {
+  constexpr absl::string_view kProgram = R"(
+    HloModule add
+    ENTRY add {
+      x = f32[3,2] parameter(0)
+      y = f32[3,2] parameter(1)
+      ROOT add = f32[3,2] add(x, y)
+    })";
+
+  ASSERT_OK_AND_ASSIGN(HloSnapshotExecutionResult execution,
+                       ExecuteAndReadHloSnapshot(kProgram));
+  const HloSnapshot& snapshot = execution.snapshot;
+
+  ASSERT_THAT(snapshot.arguments(), SizeIs(2));
+  ASSERT_OK_AND_ASSIGN(Literal arg0,
+                       Literal::CreateFromProto(snapshot.arguments(0)));
+  EXPECT_EQ(arg0,
+            LiteralUtil::CreateR2<float>({{1.0, 2.0}, {3.0, 4.0}, {5.0, 6.0}}));
+  ASSERT_OK_AND_ASSIGN(Literal arg1,
+                       Literal::CreateFromProto(snapshot.arguments(1)));
+  EXPECT_EQ(arg1, LiteralUtil::CreateR2<float>(
+                      {{10.0, 20.0}, {30.0, 40.0}, {50.0, 60.0}}));
+  ASSERT_OK_AND_ASSIGN(Literal snapshot_result,
+                       Literal::CreateFromProto(snapshot.result()));
+  EXPECT_EQ(snapshot_result, LiteralUtil::CreateR2<float>(
+                                 {{11.0, 22.0}, {33.0, 44.0}, {55.0, 66.0}}));
+}
+
+TEST(StreamExecutorGpuClientTest,
+     HloSnapshotSingleElementTupleAndDonatedInput) {
+  constexpr absl::string_view kProgram = R"(
+    HloModule add_tuple_alias, input_output_alias={ {0}: (0, {}, may-alias) }
+    ENTRY add_tuple_alias {
+      x = f32[3,2] parameter(0)
+      y = f32[3,2] parameter(1)
+      add = f32[3,2] add(x, y)
+      ROOT out = (f32[3,2]) tuple(add)
+    })";
+
+  ASSERT_OK_AND_ASSIGN(HloSnapshotExecutionResult execution,
+                       ExecuteAndReadHloSnapshot(kProgram));
+  EXPECT_TRUE(execution.first_argument_deleted);
+  const HloSnapshot& snapshot = execution.snapshot;
+
+  ASSERT_THAT(snapshot.arguments(), SizeIs(2));
+  ASSERT_OK_AND_ASSIGN(Literal arg0,
+                       Literal::CreateFromProto(snapshot.arguments(0)));
+  EXPECT_EQ(arg0,
+            LiteralUtil::CreateR2<float>({{1.0, 2.0}, {3.0, 4.0}, {5.0, 6.0}}));
+  ASSERT_OK_AND_ASSIGN(Literal arg1,
+                       Literal::CreateFromProto(snapshot.arguments(1)));
+  EXPECT_EQ(arg1, LiteralUtil::CreateR2<float>(
+                      {{10.0, 20.0}, {30.0, 40.0}, {50.0, 60.0}}));
+  ASSERT_OK_AND_ASSIGN(Literal snapshot_result,
+                       Literal::CreateFromProto(snapshot.result()));
+  EXPECT_EQ(snapshot_result,
+            LiteralUtil::MakeTupleOwned(LiteralUtil::CreateR2<float>(
+                {{11.0, 22.0}, {33.0, 44.0}, {55.0, 66.0}})));
+}
+
+TEST(StreamExecutorGpuClientTest, HloSnapshotTupledArguments) {
+  constexpr absl::string_view kProgram = R"(
+    HloModule add_tupled_args
+    ENTRY add_tupled_args {
+      t = (f32[3,2], f32[3,2]) parameter(0)
+      x = f32[3,2] get-tuple-element(t), index=0
+      y = f32[3,2] get-tuple-element(t), index=1
+      ROOT add = f32[3,2] add(x, y)
+    })";
+
+  CompileOptions options;
+  options.parameter_is_tupled_arguments = true;
+  ASSERT_OK_AND_ASSIGN(HloSnapshotExecutionResult execution,
+                       ExecuteAndReadHloSnapshot(kProgram, std::move(options)));
+  const HloSnapshot& snapshot = execution.snapshot;
+
+  ASSERT_THAT(snapshot.arguments(), SizeIs(1));
+  ASSERT_OK_AND_ASSIGN(Literal arg_tuple,
+                       Literal::CreateFromProto(snapshot.arguments(0)));
+  EXPECT_EQ(
+      arg_tuple,
+      LiteralUtil::MakeTupleOwned(
+          LiteralUtil::CreateR2<float>({{1.0, 2.0}, {3.0, 4.0}, {5.0, 6.0}}),
+          LiteralUtil::CreateR2<float>(
+              {{10.0, 20.0}, {30.0, 40.0}, {50.0, 60.0}})));
+  ASSERT_OK_AND_ASSIGN(Literal snapshot_result,
+                       Literal::CreateFromProto(snapshot.result()));
+  EXPECT_EQ(snapshot_result, LiteralUtil::CreateR2<float>(
+                                 {{11.0, 22.0}, {33.0, 44.0}, {55.0, 66.0}}));
+}
 
 TEST(StreamExecutorGpuClientTest, CreateErrorBuffer) {
   TF_ASSERT_OK_AND_ASSIGN(

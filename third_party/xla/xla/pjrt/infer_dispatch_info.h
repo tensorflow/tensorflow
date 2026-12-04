@@ -72,6 +72,7 @@ struct PjRtLoadedExecutableDispatchInfo {
   };
   std::unique_ptr<InputHloSnapshotBits> input_hlo_snapshot_bits;
   std::unique_ptr<Extras> extras;
+  bool dump_hlo_snapshots = false;
 };
 
 // Helper for extracting parameter shapes from GetParameterShapes.

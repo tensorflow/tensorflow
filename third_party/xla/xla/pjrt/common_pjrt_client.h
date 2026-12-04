@@ -856,6 +856,7 @@ class CommonPjRtLoadedExecutable : public PjRtLoadedExecutable {
         device_assignment_(std::move(info.device_assignment)),
         extras_(std::move(info.extras)),
         input_hlo_snapshot_bits_(std::move(info.input_hlo_snapshot_bits)),
+        dump_hlo_snapshots_(info.dump_hlo_snapshots),
         executable_(std::move(executable)),
         load_state_(std::move(load_state)) {}
 
@@ -1174,6 +1175,7 @@ class CommonPjRtLoadedExecutable : public PjRtLoadedExecutable {
   std::function<void(PjRtDevice*)> execute_launch_hook_;
 
   std::unique_ptr<DispatchInfo::InputHloSnapshotBits> input_hlo_snapshot_bits_;
+  bool dump_hlo_snapshots_ = false;
 
   tsl::AsyncValueRef<PjRtExecutable> executable_;
   PjRtExecutableLoadStateRef load_state_;
