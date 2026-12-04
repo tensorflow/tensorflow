@@ -207,6 +207,17 @@ class TilingSpace {
     return llvm::to_vector(rt_vars_);
   }
 
+  // Adds a `constraint` into the tiling space's tile-size constraints.
+  // Variable IDs in `constraint` are 0-based tile-size variables matching
+  // `DimensionInfo::id` (i.e. `0 .. num_dimensions() - 1`).
+  void AddConstraint(const ConstraintExpression& constraint);
+  const ConstraintExpression& constraint() const { return constraint_; }
+
+  // Returns true if assigning `tile_sizes` (in the same order as
+  // `AssignTileSizes`, excluding `kReplica` dimensions) satisfies
+  // `constraint_`.
+  bool IsSatisfiedBy(absl::Span<const int64_t> tile_sizes) const;
+
   mlir::MLIRContext* mlir_context() const { return mlir_context_; }
 
   llvm::ArrayRef<Tile> tiled_roots() const { return tiled_roots_; }
@@ -261,14 +272,16 @@ class TilingSpace {
           const DimensionInfo&)>;
 
   // Returns the list of valid tilings for the tiling space, using
-  // `get_valid_tile_sizes_for_dim` to obtain the candidate tile sizes for each
-  // dimension.
+  // `get_tile_sizes_for_dim` to obtain the candidate tile sizes for each
+  // dimension. `get_tile_sizes_for_dim` does not need to return only valid
+  // tile sizes; candidates are filtered against the space's constraints.
   absl::StatusOr<std::vector<llvm::SmallVector<int64_t, 4>>> GetValidTilings(
-      TileSizesForDimFn get_valid_tile_sizes_for_dim);
+      TileSizesForDimFn get_tile_sizes_for_dim) const;
 
   // Overload of `GetValidTilings` that enumerates all power-of-two tile sizes
   // up to the dimension size for each dimension.
-  absl::StatusOr<std::vector<llvm::SmallVector<int64_t, 4>>> GetValidTilings();
+  absl::StatusOr<std::vector<llvm::SmallVector<int64_t, 4>>> GetValidTilings()
+      const;
 
  private:
   absl::Status InitializeDimensions(
@@ -324,7 +337,8 @@ class TilingSpace {
   // there will be only one symbolic tile.
   llvm::SmallVector<Tile, 2> tiled_roots_;
 
-  // Constraint for tile sizes.
+  // Constraint for tile sizes. Uses 0-based variable IDs matching
+  // `DimensionInfo::id` (`0 .. num_dimensions() - 1`).
   ConstraintExpression constraint_;
 
   mlir::MLIRContext* mlir_context_;

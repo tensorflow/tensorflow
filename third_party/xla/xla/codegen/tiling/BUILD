@@ -254,6 +254,7 @@ xla_cc_test(
     name = "tiling_space_test",
     srcs = ["tiling_space_test.cc"],
     deps = [
+        ":constraint_expression",
         ":tile",
         "//xla:xla_proto_cc",
         "//xla/hlo/analysis:indexing_test_utils",
@@ -267,6 +268,7 @@ xla_cc_test(
         "@com_google_absl//absl/log:check",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings:string_view",
         "@com_google_googletest//:gtest_main",
         "@llvm-project//llvm:Support",
