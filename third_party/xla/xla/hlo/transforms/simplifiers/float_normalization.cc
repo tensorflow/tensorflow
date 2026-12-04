@@ -273,18 +273,31 @@ absl::Status FloatNormalizationVisitor::ChangeOutputTypeThenInsertConvertBack(
     // So we should keep the 'Convert' and replace it after all of the other
     // users has been replaced.
     if (allow_excess_precision && user->opcode() == HloOpcode::kConvert &&
-        user->shape().element_type() == to && to == HighPrecisionType() &&
-        from == LowPrecisionType()) {
-      conversions_to_simplify.push_back(user);
-    } else {
-      ABSL_RETURN_IF_ERROR(hlo->ReplaceUseWithDifferentShape(user, new_hlo));
+        to == HighPrecisionType() && from == LowPrecisionType()) {
+      PrimitiveType user_type = user->shape().element_type();
+      if (user_type == to) {
+        conversions_to_simplify.push_back(user);
+        continue;
+      }
+      if (primitive_util::IsFloatingPointType(from) &&
+          primitive_util::IsFloatingPointType(to) &&
+          primitive_util::IsFloatingPointType(user_type) &&
+          primitive_util::BitWidth(user_type) > primitive_util::BitWidth(to)) {
+        // Keep `user` reading directly from `hlo` (now `to`) instead of
+        // inserting a narrowing `to -> from` convert before a widening convert.
+        continue;
+      }
     }
+    ABSL_RETURN_IF_ERROR(hlo->ReplaceUseWithDifferentShape(user, new_hlo));
   }
   for (auto* convert : conversions_to_simplify) {
     ABSL_RETURN_IF_ERROR(convert->ReplaceAllUsesWith(hlo));
   }
   if (is_root) {
     computation->set_root_instruction(new_hlo, /*accept_different_shape=*/true);
+  } else if (new_hlo != hlo && new_hlo->IsDead() &&
+             new_hlo->opcode() == HloOpcode::kConvert) {
+    ABSL_RETURN_IF_ERROR(computation->RemoveInstruction(new_hlo));
   }
   changed_ = true;
   return absl::OkStatus();
