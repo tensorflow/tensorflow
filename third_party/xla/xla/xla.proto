@@ -250,6 +250,10 @@ message DebugOptions {
   // XLA:CPU optimization preset.
   optional CpuOptPreset xla_cpu_opt_preset = 467;
 
+  // When true, XLA:CPU bundles all compiled kernels into a single shared
+  // object.
+  optional bool xla_cpu_aot_emit_shared_object = 594;
+
   // The number of seconds to wait before terminating a rendezvous call
   optional int32 xla_cpu_collective_call_terminate_timeout_seconds = 417;
 
@@ -2146,7 +2150,7 @@ message DebugOptions {
   }
   optional TempBufferMode xla_gpu_experimental_temp_buffer_mode = 593;
 
-  // Next id: 594
+  // Next id: 595
 
   // Extra options to pass to the compilation backend (e.g. LLVM); specific
   // interpretation of these values is left to the backend.
