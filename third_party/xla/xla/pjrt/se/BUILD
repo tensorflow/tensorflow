@@ -70,6 +70,7 @@ cc_library(
         "buffer_sequencing_event.h",
         "local_device_state.h",
     ],
+    visibility = internal_visibility(["//xla:friends"]),
     deps = [
         ":event_pool",
         "//xla:util",
@@ -123,6 +124,7 @@ cc_library(
     name = "stream_executor_executable",
     srcs = ["stream_executor_executable.cc"],
     hdrs = ["stream_executor_executable.h"],
+    visibility = internal_visibility(["//xla:friends"]),
     deps = [
         ":stream_executor_executable_proto_cc",
         ":stream_executor_pjrt_abi_version",

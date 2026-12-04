@@ -209,7 +209,7 @@ cc_library(
         ":coordination_service_agent",
         ":coordination_service_error_util",
         ":coordination_service_proto_cc",
-        "//xla/service:global_device_id",
+        "//xla/runtime:device_id",
         "//xla/tsl/platform:status",
         "@com_google_absl//absl/algorithm:container",
         "@com_google_absl//absl/status",

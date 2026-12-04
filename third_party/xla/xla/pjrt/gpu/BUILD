@@ -48,7 +48,7 @@ cc_library(
     name = "allocator_config",
     srcs = ["allocator_config.cc"],
     hdrs = ["allocator_config.h"],
-    visibility = internal_visibility([":legacy_gpu_client_users"]),
+    visibility = ["//visibility:public"],
     deps = [
         "//xla/tsl/framework:allocator",
         "@com_google_absl//absl/status",
@@ -478,6 +478,7 @@ xla_test(
     tags = ["nofixdeps"],
     use_legacy_runtime = True,
     deps = [
+        ":allocator_config",
         ":se_gpu_pjrt_client",
         ":se_gpu_pjrt_client_test_lib",
         ":se_gpu_topology_description",
@@ -513,7 +514,6 @@ xla_test(
         "//xla/pjrt:pjrt_executable",
         "//xla/pjrt:raw_buffer",
         "//xla/pjrt:strided_gather",
-        "//xla/pjrt/plugin/xla_gpu:xla_gpu_allocator_config",
         "//xla/pjrt/plugin/xla_gpu:xla_gpu_client_options",
         "//xla/pjrt/profiling:device_time_measurement",
         "//xla/pjrt/proto:compile_options_proto_cc",
@@ -812,6 +812,7 @@ xla_test(
         "//xla/tools:benchmarks/hlo/nv_maxtext_1n1g_jit_train_step_before_optimization.hlo",
     ],
     deps = [
+        ":allocator_config",
         ":se_gpu_pjrt_client",
         "//xla:literal",
         "//xla:shape_util",
@@ -824,7 +825,6 @@ xla_test(
         "//xla/pjrt:mlir_to_hlo",
         "//xla/pjrt:pjrt_client",
         "//xla/pjrt:pjrt_executable",
-        "//xla/pjrt/plugin/xla_gpu:xla_gpu_allocator_config",
         "//xla/pjrt/plugin/xla_gpu:xla_gpu_client_options",
         "//xla/pjrt/proto:compile_options_proto_cc",
         "//xla/pjrt/se:stream_executor_executable",
