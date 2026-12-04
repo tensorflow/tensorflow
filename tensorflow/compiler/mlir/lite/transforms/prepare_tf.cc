@@ -81,11 +81,7 @@ limitations under the License.
 #include "tensorflow/compiler/mlir/tensorflow/transforms/unroll_batch_matmul.h"
 #include "tensorflow/compiler/mlir/tensorflow/utils/dynamic_shape_utils.h"
 #include "tensorflow/compiler/mlir/tensorflow/utils/verification_utils.h"
-#include "tensorflow/compiler/mlir/tf2xla/transforms/legalize_tf_with_tf2xla_passes.h"
-#include "tensorflow/compiler/mlir/tf2xla/transforms/passes.h"
 #include "xla/mlir_hlo/mhlo/IR/hlo_ops.h"
-#include "xla/mlir_hlo/mhlo/transforms/rewriters.h"
-#include "xla/mlir_hlo/mhlo/utils/type_conversion.h"
 
 #define DEBUG_TYPE "tf-tfl-legalization"
 
@@ -1367,17 +1363,9 @@ LogicalResult ConvertTf2XlaOps(func::FuncOp func, MLIRContext *context) {
   target.addIllegalOp<TF::XlaGatherOp>();
 
   RewritePatternSet patterns(context);
-  mhlo::Tf2XlaTypeConverter converter;
-  mhlo::PopulateLegalizeTfWithTf2XlaPatterns("XLA_CPU_JIT", patterns, context,
-                                             converter);
-  hlo::PopulateLegalizeTfPatterns(context, &patterns);
+  odml::PopulateLegalizeTfPatterns(context, &patterns);
   mlir::odml::PopulateLegalizeHloToTfPatterns(&patterns, context);
   mhlo::GatherOp::getCanonicalizationPatterns(patterns, context);
-
-  // hlo::PopulateLegalizeTfPatterns emits StableHLO ops, until this pipeline
-  // handles StableHLO ops directly, we need to convert them to MHLO ops.
-  stablehlo::StablehloToHloTypeConverter hlo_converter;
-  stablehlo::populateStablehloToHloPatterns(&patterns, &hlo_converter, context);
 
   return applyPartialConversion(func, target, std::move(patterns));
 }
