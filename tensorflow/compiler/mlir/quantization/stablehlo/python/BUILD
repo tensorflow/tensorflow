@@ -14,8 +14,8 @@
 # ==============================================================================
 
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
+load("@xla//third_party/rules_python/python:py_library.bzl", "py_library")
 load("@xla//xla/tsl/platform:build_config_root.bzl", "if_pywrap")
-load("//tensorflow:pytype.default.bzl", "pytype_strict_library")
 load(
     "//tensorflow:tensorflow.default.bzl",
     "get_compatible_with_portable",
@@ -44,9 +44,10 @@ package(
     licenses = ["notice"],
 )
 
-pytype_strict_library(
+py_library(
     name = "quantization",
     srcs = ["quantization.py"],
+    type_checking = True,
     visibility = ["//visibility:public"],
     deps = [
         ":pywrap_quantization",
@@ -58,11 +59,12 @@ pytype_strict_library(
 )
 
 # copybara:uncomment_begin(google-only)
-# pytype_strict_library(
+# py_library(
 #     name = "quantize_model_test_base",
 #     testonly = 1,
 #     srcs = ["integration_test/quantize_model_test_base.py"],
 #     tags = ["no_pip"],
+#     type_checking = True,
 #     visibility = ["//visibility:private"],
 #     deps = [
 #         "//third_party/py/mlir:ir",
