@@ -13,6 +13,10 @@
 # limitations under the License.
 # ==============================================================================
 
+load(
+    "@local_config_rocm//rocm:build_defs.bzl",
+    "if_rocm_is_configured",
+)
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
 load("//xla:xla.default.bzl", "xla_cc_test", "xla_internal")
 load(
@@ -23,6 +27,10 @@ load(
 )
 load("//xla/tsl:tsl.bzl", "if_google")
 load("//xla/tsl:tsl.default.bzl", "get_compatible_with_portable")
+load(
+    "//xla/tsl/platform/default:cuda_build_defs.bzl",
+    "if_cuda_is_configured",
+)
 
 package(
     # copybara:uncomment default_applicable_licenses = ["//tensorflow:license"],
@@ -391,6 +399,75 @@ cc_library(
         "@tsl//tsl/profiler/lib:scoped_annotation",
         "@tsl//tsl/profiler/lib:traceme",
     ] + xla_internal(["//xla/backends/gpu/google:export_hlo"]),
+)
+
+xla_test(
+    name = "gpu_compiler_aot_test",
+    srcs = ["gpu_compiler_aot_test.cc"],
+    backends = GPU_DEFAULT_BACKENDS,
+    tags = [
+        "nomsan",  # Pulls in precompiled NVIDIA libraries which cause false positives in msan.
+    ],
+    deps = if_cuda_is_configured([
+        ":nvptx_compiler_impl",
+        "//xla/stream_executor:cuda_platform",
+    ]) + if_rocm_is_configured([
+        ":amdgpu_compiler_impl",
+    ]) + [
+        "//xla:literal",
+        "//xla:literal_util",
+        "//xla:xla_proto_cc",
+        "//xla/backends/gpu/codegen/triton:support",
+        "//xla/backends/gpu/runtime:gpu_executable",
+        "//xla/backends/gpu/runtime/transfer_manager:gpu_transfer_manager",
+        "//xla/backends/gpu/tests:hlo_pjrt_gpu_test_base",
+        "//xla/hlo/ir:hlo",
+        "//xla/pjrt/proto:compile_options_proto_cc",
+        "//xla/service:compiled_module",
+        "//xla/service:compiler",
+        "//xla/service:executable",
+        "//xla/service:gpu_topology",
+        "//xla/service:hlo_runner_interface",
+        "//xla/tests:literal_test_util",
+        "//xla/util/split_proto:split_executable_and_options_writer",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:str_format",
+        "@com_google_absl//absl/types:span",
+        "@com_google_googletest//:gtest",
+        "@com_google_googletest//:gtest_main",
+        "@llvm-project//llvm:Support",
+        "@llvm-project//mlir:IR",
+        "@riegeli//riegeli/bytes:string_writer",
+    ],
+)
+
+xla_test(
+    name = "gpu_compiler_cross_compilation_gb200_test",
+    srcs = ["gpu_compiler_cross_compilation_gb200_test.cc"],
+    backends = ["gb200"],
+    deps = [
+        "//xla:xla_proto_cc",
+        "//xla/backends/core/autotuner:in_memory_store",
+        "//xla/backends/gpu/core/autotuner:autotuner_cache",
+        "//xla/backends/gpu/target_config",
+        "//xla/hlo/ir:hlo",
+        "//xla/service:compiled_module",
+        "//xla/service:compiler",
+        "//xla/service:gpu_topology",
+        "//xla/service:platform_util",
+        "//xla/service/gpu:gpu_executable_proto_cc",
+        "//xla/stream_executor:device_description_proto_cc",
+        "//xla/stream_executor:platform",
+        "//xla/stream_executor:platform_manager",
+        "//xla/stream_executor:stream_executor_h",
+        "//xla/tests:hlo_pjrt_test_base",
+        "//xla/tests:xla_internal_test_main",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_googletest//:gtest",
+    ],
 )
 
 xla_test(

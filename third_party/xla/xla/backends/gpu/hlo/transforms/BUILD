@@ -215,7 +215,7 @@ xla_cc_test(
     ],
 )
 
-# End-to-end tested via //third_party/tensorflow/compiler/xla/service/gpu:dot_algorithm_support_test
+# End-to-end tested via //third_party/tensorflow/compiler/xla/backends/gpu/tests:dot_algorithm_support_test
 cc_library(
     name = "algorithm_checker",
     srcs = ["algorithm_checker.cc"],
@@ -4812,5 +4812,25 @@ xla_cc_test(
         "@com_google_googletest//:gtest_main",
         "@com_google_protobuf//:protobuf",
         "@tsl//tsl/platform:path",
+    ],
+)
+
+xla_cc_test(
+    name = "copy_insertion_test",
+    srcs = ["copy_insertion_test.cc"],
+    deps = [
+        "//xla/backends/gpu/hlo/analysis:alias_info",
+        "//xla/hlo/ir:hlo",
+        "//xla/hlo/testlib:hlo_hardware_independent_test_base",
+        "//xla/hlo/testlib:test",
+        "//xla/hlo/testlib:test_helpers",
+        "//xla/hlo/transforms:copy_insertion",
+        "//xla/service/gpu:gpu_device_info_for_tests",
+        "//xla/stream_executor:device_description",
+        "//xla/tests:xla_internal_test_main",
+        "//xla/tsl/platform:statusor",
+        "@com_google_absl//absl/log",
+        "@com_google_absl//absl/log:check",
+        "@com_google_absl//absl/strings:string_view",
     ],
 )
