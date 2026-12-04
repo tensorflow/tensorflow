@@ -529,5 +529,40 @@ ENTRY %main {
   EXPECT_FALSE(all_fusions_backend.IsSupported(fusion));
 }
 
+TEST_F(TritonBlockLevelFusionEmitterBackendTest,
+       IsSupportedReductionWithShiftOps) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(R"(
+HloModule m
+
+add_u32 {
+  lhs = u32[] parameter(0)
+  rhs = u32[] parameter(1)
+  ROOT add = u32[] add(lhs, rhs)
+}
+
+%reduce_shift_computation {
+  %p0 = u32[64,256]{1,0} parameter(0)
+  %p1 = u32[64,256]{1,0} parameter(1)
+  %shifted = u32[64,256]{1,0} shift-right-logical(%p0, %p1)
+  %zero = u32[] constant(0)
+  ROOT %reduce = u32[64]{0} reduce(%shifted, %zero), dimensions={1}, to_apply=add_u32
+}
+
+ENTRY %main {
+  %p0 = u32[64,256]{1,0} parameter(0)
+  %p1 = u32[64,256]{1,0} parameter(1)
+  ROOT %fusion = u32[64]{0} fusion(%p0, %p1), kind=kInput,
+    calls=%reduce_shift_computation
+}
+)"));
+  const HloInstruction& fusion =
+      *module->entry_computation()->root_instruction();
+  EXPECT_TRUE(backend_.IsSupported(fusion));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<BackendConfig> config,
+                       backend_.GetDefaultConfig(fusion));
+  EXPECT_TRUE(config->has_block_level());
+}
+
 }  // namespace gpu
 }  // namespace xla

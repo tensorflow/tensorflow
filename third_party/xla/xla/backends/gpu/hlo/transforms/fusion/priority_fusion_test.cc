@@ -39,6 +39,7 @@ limitations under the License.
 #include "xla/hlo/analysis/symbolic_expr.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
+#include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/ir/hlo_print_options.h"
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
 #include "xla/hlo/testlib/pattern_matcher_gmock.h"
@@ -2724,6 +2725,37 @@ ENTRY main {
 
   RunAndFilecheckHloRewrite(kHloText, std::move(priority_fusion_),
                             /*expected=*/std::nullopt);
+}
+
+// TODO(b/593322743): Remove this test once PriorityFusion can fuse shift ops
+// into Triton fusions without severely regressing compile time (verify
+// b/592705587).
+TEST_F(PriorityFusionTest, DoesNotFuseShiftOpsIntoTritonFusion) {
+  constexpr absl::string_view kHloText = R"hlo(
+HloModule test_module
+
+triton_computation {
+  p0 = u32[128,128]{1,0} parameter(0)
+  ROOT out = u32[128,128]{1,0} add(p0, p0)
+}
+
+ENTRY main {
+  p0 = u32[128,128]{1,0} parameter(0)
+  p1 = u32[128,128]{1,0} parameter(1)
+  shifted = u32[128,128]{1,0} shift-right-logical(p0, p1)
+  ROOT triton_fusion = u32[128,128]{1,0} fusion(shifted), kind=kCustom,
+    calls=triton_computation,
+    backend_config={"fusion_backend_config":{"kind":"__triton",
+      "block_level_fusion_config":{"output_tiles":[{"sizes":["1","128"]}],
+      "num_warps":"1"}}}
+})hlo";
+
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHloText));
+  EXPECT_THAT(priority_fusion_.Run(module.get()),
+              absl_testing::IsOkAndHolds(false));
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  ASSERT_TRUE(IsGenericTritonFusion(*root));
+  EXPECT_EQ(root->operand(0)->opcode(), HloOpcode::kShiftRightLogical);
 }
 }  // namespace gpu
 }  // namespace xla

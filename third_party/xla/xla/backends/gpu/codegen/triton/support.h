@@ -53,6 +53,16 @@ CodegenDecision IsTritonSupportedDataType(
 CodegenDecision IsTritonSupportedInstruction(
     const HloInstruction& instr, const se::GpuComputeCapability& gpu_version);
 
+// Same as `IsTritonSupportedInstruction`, except used during fusion decisions
+// to temporarily disallow instructions that cause compile-time regressions in
+// PriorityFusion while keeping them supported in ConfigAssigner / codegen.
+//
+// TODO(b/593322743): Remove this function and use
+// `IsTritonSupportedInstruction` directly once PriorityFusion handles expanded
+// Triton fusion support without severe compile-time regressions.
+CodegenDecision IsTritonSupportedInstructionForFusion(
+    const HloInstruction& instr, const se::GpuComputeCapability& gpu_version);
+
 // Returns `CodegenDecision`'s equivalent of `true` if all the instructions in
 // the parameter computation are supported by the Triton emitters for the given
 // compute capability.

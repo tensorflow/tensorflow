@@ -128,7 +128,8 @@ bool IsTriviallyFusible(HloInstruction* instr,
   }
 
   if (instr->IsElementwise() && instr->operand_count() == 1) {
-    return static_cast<bool>(IsTritonSupportedInstruction(*instr, gpu_version));
+    return static_cast<bool>(
+        IsTritonSupportedInstructionForFusion(*instr, gpu_version));
   }
 
   // Elementwise binary ops are trivially fusible if the operands are the same,
@@ -141,14 +142,14 @@ bool IsTriviallyFusible(HloInstruction* instr,
     // if the operand is triton supported.
     if (operand_0 == operand_1) {
       return static_cast<bool>(
-          IsTritonSupportedInstruction(*instr, gpu_version));
+          IsTritonSupportedInstructionForFusion(*instr, gpu_version));
     }
 
     // For simplicity we only fuse elementwise binary ops with splat operands
     // if they contain one non-splat operand.
     if (IsSplat(*operand_0) ^ IsSplat(*operand_1)) {
       return static_cast<bool>(
-          IsTritonSupportedInstruction(*instr, gpu_version));
+          IsTritonSupportedInstructionForFusion(*instr, gpu_version));
     }
   }
 
@@ -584,7 +585,7 @@ DiamondMatchingDecision MatchesTritonCompatibleClosedReductionDiamondImpl(
     return FusionDecision::Forbid("Root is not elementwise binary.");
   }
 
-  if (!IsTritonSupportedInstruction(*instr, cc)) {
+  if (!IsTritonSupportedInstructionForFusion(*instr, cc)) {
     return FusionDecision::Forbid(
         "Root is not supported for Triton instruction.");
   }

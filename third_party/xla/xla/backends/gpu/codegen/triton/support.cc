@@ -1144,6 +1144,22 @@ CodegenDecision IsTritonSupportedInstruction(
   return decision;
 }
 
+CodegenDecision IsTritonSupportedInstructionForFusion(
+    const HloInstruction& instr, const se::GpuComputeCapability& gpu_version) {
+  // TODO(b/593322743): Remove this filter once PriorityFusion compile-time
+  // scaling is improved. Verify b/592705587 (no compile-time/memory blowup on
+  // Threefry dropout + Triton softmax fusions) before removing. Shift ops
+  // remain supported by `IsTritonSupportedInstruction` so ConfigAssigner can
+  // still select the block-level backend for fusions containing shifts.
+  if (HloPredicateIsOp<HloOpcode::kShiftLeft, HloOpcode::kShiftRightArithmetic,
+                       HloOpcode::kShiftRightLogical>(&instr)) {
+    return CodegenDecision::Forbid(
+        "Shift ops are temporarily disallowed during Triton fusion due to "
+        "PriorityFusion compile-time regressions.");
+  }
+  return IsTritonSupportedInstruction(instr, gpu_version);
+}
+
 CodegenDecision IsTritonSupportedComputation(
     const HloComputation& computation,
     const se::GpuComputeCapability& gpu_compute_capability) {
