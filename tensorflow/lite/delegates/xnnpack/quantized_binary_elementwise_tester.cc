@@ -48,15 +48,15 @@ std::vector<int32_t> QuantizedBinaryElementwiseTester::OutputShape() const {
     output_shape.insert(
         output_shape.end(), input1_shape_.cbegin(),
         input1_shape_.cbegin() +
-            std::max(input1_shape_.size(), input2_shape_.size()) -
-            input2_shape_.size());
+            (std::max(input1_shape_.size(), input2_shape_.size()) -
+             input2_shape_.size()));
   }
   if (!input2_shape_.empty()) {
     output_shape.insert(
         output_shape.end(), input2_shape_.cbegin(),
         input2_shape_.cbegin() +
-            std::max(input2_shape_.size(), input1_shape_.size()) -
-            input1_shape_.size());
+            (std::max(input2_shape_.size(), input1_shape_.size()) -
+             input1_shape_.size()));
   }
   for (size_t i = std::min(input1_shape_.size(), input2_shape_.size()); i >= 1;
        i--) {
