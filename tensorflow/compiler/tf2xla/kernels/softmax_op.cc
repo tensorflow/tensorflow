@@ -17,11 +17,14 @@ limitations under the License.
 
 #include <cmath>
 #include <cstdint>
+#include <numeric>
 #include <tuple>
 #include <utility>
+#include <vector>
 
+#include "absl/status/status.h"
+#include "absl/strings/str_cat.h"
 #include "tensorflow/compiler/tf2xla/lib/broadcast.h"
-#include "tensorflow/compiler/tf2xla/mlir_xla_op_kernel.h"
 #include "tensorflow/compiler/tf2xla/xla_helpers.h"
 #include "tensorflow/compiler/tf2xla/xla_op_kernel.h"
 #include "tensorflow/compiler/tf2xla/xla_op_registry.h"
@@ -38,8 +41,48 @@ limitations under the License.
 namespace tensorflow {
 namespace {
 
-REGISTER_XLA_OP(Name("Softmax"), MlirXlaOpKernel);
-REGISTER_XLA_OP(Name("LogSoftmax"), MlirXlaOpKernel);
+template <bool kLog>
+class SoftmaxOp : public XlaOpKernel {
+ public:
+  explicit SoftmaxOp(OpKernelConstruction* ctx) : XlaOpKernel(ctx) {}
+
+  void Compile(XlaOpKernelContext* ctx) override {
+    const TensorShape logits_shape = ctx->InputShape(0);
+    OP_REQUIRES(ctx, TensorShapeUtils::IsVectorOrHigher(logits_shape),
+                absl::InvalidArgumentError(
+                    absl::StrCat("logits must have >= 1 dimension, got ",
+                                 logits_shape.DebugString())));
+
+    const DataType type = input_type(0);
+    const xla::PrimitiveType xla_type = ctx->input_xla_type(0);
+    xla::XlaBuilder* b = ctx->builder();
+    const int rank = logits_shape.dims();
+    const int last_dim = rank - 1;
+    std::vector<int64_t> broadcast_dims(rank - 1);
+    std::iota(broadcast_dims.begin(), broadcast_dims.end(), 0);
+
+    xla::XlaOp logits = ctx->Input(0);
+    xla::XlaOp logits_max = xla::Reduce(logits, xla::MinValue(b, xla_type),
+                                        *ctx->GetOrCreateMax(type), {last_dim});
+    xla::XlaOp shifted_logits = xla::Sub(logits, logits_max, broadcast_dims);
+
+    const DataType accumulation_type = XlaHelpers::SumAccumulationType(type);
+    xla::XlaOp shifted_acc =
+        XlaHelpers::ConvertElementType(shifted_logits, accumulation_type);
+    xla::XlaOp exp_shifted = xla::Exp(shifted_acc);
+    xla::XlaOp sum_exp =
+        xla::Reduce(exp_shifted, XlaHelpers::Zero(b, accumulation_type),
+                    *ctx->GetOrCreateAdd(accumulation_type), {last_dim});
+
+    xla::XlaOp result =
+        kLog ? xla::Sub(shifted_acc, xla::Log(sum_exp), broadcast_dims)
+             : xla::Div(exp_shifted, sum_exp, broadcast_dims);
+    ctx->SetOutput(0, XlaHelpers::ConvertElementType(result, type));
+  }
+};
+
+REGISTER_XLA_OP(Name("Softmax"), SoftmaxOp<false>);
+REGISTER_XLA_OP(Name("LogSoftmax"), SoftmaxOp<true>);
 
 std::pair<xla::XlaOp, xla::XlaOp> CrossEntropyWithLogits(
     XlaOpKernelContext* ctx, DataType type, xla::PrimitiveType xla_type,
