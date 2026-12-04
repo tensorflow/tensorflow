@@ -23,10 +23,36 @@ namespace tflite {
 namespace gpu {
 namespace metal {
 namespace {
+AppleInfo::Family GetAppleGpuFamily(id<MTLDevice> device, AppleInfo::Family default_family) {
+  if (@available(macOS 10.15, iOS 13.0, tvOS 13.0, *)) {
+    for (int family = static_cast<int>(AppleInfo::Family::kApple10);
+         family >= static_cast<int>(AppleInfo::Family::kApple1); --family) {
+      const MTLGPUFamily mtl_family =
+          static_cast<MTLGPUFamily>(static_cast<NSInteger>(MTLGPUFamilyApple1) + family - 1);
+      if ([device supportsFamily:mtl_family]) {
+        return static_cast<AppleInfo::Family>(family);
+      }
+    }
+    // None of Apple1..Apple10 are supported. Avoid <= kApple2 (legacy
+    // local-memory convs) and >= kApple7 (simdgroup_matrix shaders).
+    return AppleInfo::Family::kApple3;
+  }
+  return default_family;
+}
+
 GpuInfo CreateGpuInfoFromMetalDevice(id<MTLDevice> device) {
-  std::string device_name = std::string([[device name] UTF8String]);
   GpuInfo gpu_info;
+  if (device == nil) {
+    gpu_info.gpu_api = GpuApi::kMetal;
+    return gpu_info;
+  }
+  const char* utf8_name = [[device name] UTF8String];
+  const std::string device_name = utf8_name != nullptr ? utf8_name : "";
   GetGpuInfoFromDeviceDescription(device_name, GpuApi::kMetal, &gpu_info);
+
+  if (gpu_info.IsApple() && gpu_info.apple_info.gpu_type == AppleGpu::kUnknown) {
+    gpu_info.apple_info.gpu_family = GetAppleGpuFamily(device, gpu_info.apple_info.gpu_family);
+  }
 
   if (gpu_info.apple_info.gpu_type == AppleGpu::kA15) {
     struct utsname system_info;

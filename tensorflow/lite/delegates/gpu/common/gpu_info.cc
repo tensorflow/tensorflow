@@ -471,7 +471,10 @@ AppleInfo::Family AppleInfo::GetGpuFamily() const {
              gpu_type == AppleGpu::kA20Pro) {
     return AppleInfo::Family::kApple10;
   }
-  return AppleInfo::Family::kApple1;
+  // Default unrecognized Apple GPUs to kApple4 (BUFFER storage and FP16
+  // compute without assuming Apple7+ simdgroup_matrix). MetalDevice refines
+  // this at runtime via [MTLDevice supportsFamily:].
+  return AppleInfo::Family::kApple4;
 }
 
 bool AppleInfo::IsFamilyApple1() const {
