@@ -330,6 +330,61 @@ TEST(WavIO, ChunkSizeOverflow) {
       << decode_status.message();
 }
 
+TEST(WavIO, SkipsChunksBeforeAndAfterTheDataChunk) {
+  const float audio[] = {0.0f, 0.1f, 0.2f, 0.3f};
+  std::string wav_data;
+  TF_ASSERT_OK(EncodeAudioAsS16LEWav(audio, 44100, 1, 4, &wav_data));
+  std::vector<float> decoded_audio;
+  uint32_t decoded_sample_count;
+  uint16_t decoded_channel_count;
+  uint32_t decoded_sample_rate;
+  // The file is the RIFF header and the format chunk up to byte 36, then the
+  // data chunk.
+  std::string wav_data_with_chunk;
+  const auto decode = [&]() {
+    return DecodeLin16WaveAsFloatVector(
+        wav_data_with_chunk, &decoded_audio, &decoded_sample_count,
+        &decoded_channel_count, &decoded_sample_rate);
+  };
+  const auto expect_four_samples = [&]() {
+    TF_EXPECT_OK(decode());
+    EXPECT_EQ(4, decoded_sample_count);
+    EXPECT_EQ(44100, decoded_sample_rate);
+    ASSERT_EQ(4, decoded_audio.size());
+    for (int i = 0; i < 4; ++i) {
+      EXPECT_NEAR(audio[i], decoded_audio[i], 1e-4f) << "i=" << i;
+    }
+  };
+
+  // A padding chunk between the format chunk and the data chunk is skipped,
+  // and the data chunk behind it is decoded.
+  wav_data_with_chunk = wav_data.substr(0, 36);
+  wav_data_with_chunk.append("LIST\004\000\000\000abcd", 12);
+  wav_data_with_chunk.append(wav_data.substr(36));
+  expect_four_samples();
+
+  // A chunk header whose size is the largest value that passes the chunk size
+  // check of the decoder. Added to the offset of a chunk in a small file, it
+  // does not fit in an int. Before the data chunk it ends the scan, so no
+  // data chunk is found.
+  wav_data_with_chunk = wav_data.substr(0, 36);
+  wav_data_with_chunk.append("JUNK\377\377\377\177");
+  absl::Status decode_status = decode();
+  EXPECT_EQ(error::INVALID_ARGUMENT, decode_status.code());
+  EXPECT_EQ("No data chunk found in WAV", decode_status.message());
+
+  // After the data chunk the same header is skipped, and the samples read
+  // before it are kept.
+  wav_data_with_chunk = wav_data;
+  wav_data_with_chunk.append("JUNK\377\377\377\177");
+  expect_four_samples();
+
+  // A chunk after the data chunk that is cut short is skipped the same way.
+  wav_data_with_chunk = wav_data;
+  wav_data_with_chunk.append("LIST\350\003\000\000", 8);
+  expect_four_samples();
+}
+
 TEST(WavIO, IncrementOffset) {
   int new_offset = -1;
   TF_EXPECT_OK(IncrementOffset(0, 10, 20, &new_offset));
