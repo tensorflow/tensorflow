@@ -543,9 +543,9 @@ def build_conversion_flags(
     canonicalizing_inf_as_min_max_float=True,
     serialize_debug_metadata=False,
     unsafe_fuse_dynamic_shaped_broadcast=False,
-    rank_reduction=False,
+    rank_reduction=True,
     unsafe_gpu_compatibility=False,
-    unsafe_single_batch_rank_reduction=False,
+    unsafe_single_batch_rank_reduction=None,
     enable_debug=False,
     debug_dir=None,
     **_,
@@ -699,7 +699,7 @@ def build_conversion_flags(
       which rewrites ops the TFLite GPU delegates reject into forms they accept.
       Materializes broadcasts without a size bound; GPU-only.
     unsafe_single_batch_rank_reduction: Deprecated. Former name of the two flags
-      above, which it enabled together; setting it enables both.
+      above, which it set together; when given, it overrides both.
     enable_debug: When set to true, enable debug mode.
     debug_dir: Directory to save debug output.
     **_: Additional unused keyword arguments.
@@ -847,10 +847,9 @@ def build_conversion_flags(
   conversion_flags.unsafe_fuse_dynamic_shaped_broadcast = (
       unsafe_fuse_dynamic_shaped_broadcast
   )
-  rank_reduction = rank_reduction or unsafe_single_batch_rank_reduction
-  unsafe_gpu_compatibility = (
-      unsafe_gpu_compatibility or unsafe_single_batch_rank_reduction
-  )
+  if unsafe_single_batch_rank_reduction is not None:
+    rank_reduction = unsafe_single_batch_rank_reduction
+    unsafe_gpu_compatibility = unsafe_single_batch_rank_reduction
   if hasattr(conversion_flags, "rank_reduction"):
     conversion_flags.rank_reduction = rank_reduction
     if hasattr(conversion_flags, "unsafe_gpu_compatibility"):

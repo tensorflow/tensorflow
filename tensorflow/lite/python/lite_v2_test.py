@@ -261,15 +261,19 @@ class FromConcreteFunctionTest(lite_v2_test_util.ModelTest):
           **converter._get_base_converter_args()
       )
 
-    off = flags()
-    self.assertFalse(off.rank_reduction)
-    self.assertFalse(off.unsafe_gpu_compatibility)
+    # Rank reduction is on by default; GPU compatibility is not.
+    default = flags()
+    self.assertTrue(default.rank_reduction)
+    self.assertFalse(default.unsafe_gpu_compatibility)
 
-    rank_only = flags(_experimental_rank_reduction=True)
-    self.assertTrue(rank_only.rank_reduction)
-    self.assertFalse(rank_only.unsafe_gpu_compatibility)
+    no_rank = flags(_experimental_rank_reduction=False)
+    self.assertFalse(no_rank.rank_reduction)
+    self.assertFalse(no_rank.unsafe_gpu_compatibility)
 
-    gpu_only = flags(_experimental_unsafe_gpu_compatibility=True)
+    gpu_only = flags(
+        _experimental_rank_reduction=False,
+        _experimental_unsafe_gpu_compatibility=True,
+    )
     self.assertFalse(gpu_only.rank_reduction)
     self.assertTrue(gpu_only.unsafe_gpu_compatibility)
 
@@ -278,8 +282,29 @@ class FromConcreteFunctionTest(lite_v2_test_util.ModelTest):
     self.assertTrue(legacy.rank_reduction)
     self.assertTrue(legacy.unsafe_gpu_compatibility)
 
+    # Assigning False to the deprecated name turns both passes off, including
+    # the default-on rank reduction.
+    legacy_off = flags(_experimental_unsafe_single_batch_rank_reduction=False)
+    self.assertFalse(legacy_off.rank_reduction)
+    self.assertFalse(legacy_off.unsafe_gpu_compatibility)
+
+    # The deprecated name reads True only when both flags are set.
+    converter = lite.TFLiteConverterV2.from_concrete_functions(
+        [concrete_func], root
+    )
+    self.assertFalse(converter._experimental_unsafe_single_batch_rank_reduction)
+    converter._experimental_unsafe_gpu_compatibility = True
+    self.assertTrue(converter._experimental_unsafe_single_batch_rank_reduction)
+
   @parameterized.named_parameters(
-      ('NeitherFlag', {}, False, False),
+      # Rank reduction runs by default; GPU compatibility does not.
+      ('Defaults', {}, True, False),
+      (
+          'NeitherPass',
+          {'_experimental_rank_reduction': False},
+          False,
+          False,
+      ),
       (
           'RankReductionOnly',
           {'_experimental_rank_reduction': True},
@@ -288,7 +313,10 @@ class FromConcreteFunctionTest(lite_v2_test_util.ModelTest):
       ),
       (
           'GpuCompatibilityOnly',
-          {'_experimental_unsafe_gpu_compatibility': True},
+          {
+              '_experimental_rank_reduction': False,
+              '_experimental_unsafe_gpu_compatibility': True,
+          },
           False,
           True,
       ),
@@ -297,6 +325,12 @@ class FromConcreteFunctionTest(lite_v2_test_util.ModelTest):
           {'_experimental_unsafe_single_batch_rank_reduction': True},
           True,
           True,
+      ),
+      (
+          'DeprecatedAliasOff',
+          {'_experimental_unsafe_single_batch_rank_reduction': False},
+          False,
+          False,
       ),
   )
   @test_util.run_v2_only
