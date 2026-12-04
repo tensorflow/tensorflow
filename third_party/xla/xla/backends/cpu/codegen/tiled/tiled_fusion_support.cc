@@ -72,18 +72,6 @@ bool HasComplexType(const HloInstruction& inst) {
 bool IsSupportedInstruction(const HloInstruction& inst) {
   HloOpcode opcode = inst.opcode();
   switch (opcode) {
-    case HloOpcode::kConvert: {
-      PrimitiveType operand_type = inst.operand(0)->shape().element_type();
-      PrimitiveType result_type = inst.shape().element_type();
-      // TODO(b/480995909): Remove this once JAX does not rely on convert from
-      // PRED to U8 not clamping the value to the [0, 1] range. This lowering
-      // would actually do (correct) clamping, but JAX has a test that
-      // essentially checks that PRED storage is 8 bit, and it uses (broken)
-      // Convert semantics instead of BitcastConvert, because BitcastConvert
-      // with PRED types (assuming 8 bit storage for PRED) is not completely
-      // supported on all backends yet.
-      return !(operand_type == PRED && result_type == U8);
-    }
     case HloOpcode::kBitcast: {
       if (ShapeUtil::ElementsIn(inst.operand(0)->shape()) !=
           ShapeUtil::ElementsIn(inst.shape())) {
@@ -99,6 +87,7 @@ bool IsSupportedInstruction(const HloInstruction& inst) {
       }
       return true;
     }
+    case HloOpcode::kConvert:
     case HloOpcode::kIota:
     case HloOpcode::kReshape:
     case HloOpcode::kTranspose:

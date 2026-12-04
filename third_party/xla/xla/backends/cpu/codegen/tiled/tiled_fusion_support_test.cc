@@ -100,7 +100,7 @@ TEST_F(TiledFusionSupportTest, InstructionAndShapeConstraints) {
   )hlo"),
       StatusIs(absl::StatusCode::kInternal, HasSubstr("Non-array operands")));
 
-  // PRED -> U8 convert is rejected, while PRED -> F32 convert is supported.
+  // PRED -> U8 and PRED -> F32 converts are supported.
   EXPECT_THAT(CheckFusionSupported(R"hlo(
     HloModule pred_to_u8
     fused {
@@ -112,8 +112,7 @@ TEST_F(TiledFusionSupportTest, InstructionAndShapeConstraints) {
       ROOT f = u8[16] fusion(p0), kind=kLoop, calls=fused
     }
   )hlo"),
-              StatusIs(absl::StatusCode::kInternal,
-                       HasSubstr("not supported by the tiled CPU emitter")));
+              IsOk());
   EXPECT_THAT(CheckFusionSupported(R"hlo(
     HloModule pred_to_f32
     fused {

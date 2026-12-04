@@ -256,12 +256,6 @@ CodegenDecision IsTritonSupportedConversion(
     return error_message("Unsupported 4-bit integer output type.");
   }
 
-  // TODO(b/480995909): Remove this once JAX does not rely on convert from
-  // PRED to U8 not clamping the value to the [0, 1] range.
-  if (input == PRED && output == U8) {
-    return error_message("Unsupported PRED to U8 conversion.");
-  }
-
   // A no-op conversion only moves data around.
   if (input == output) {
     return IsTritonSupportedDataTypeForOpcode(input, HloOpcode::kCopy,
