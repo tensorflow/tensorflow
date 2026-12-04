@@ -1528,6 +1528,19 @@ def TPU_AllocaSemaphoreOp : TPU_Op<"sem_alloc"> {
   let assemblyFormat = [{ attr-dict `:` type($result) }];
 }
 
+// Allocates multiple aliasing groups of VMEM or SMEM references. `group_sizes`
+// specifies the segment lengths along which `results` are split into groups
+// (and so the sum must equal the number of results). References in each group
+// never alias, but they may alias across groups in arbitrary ways.
+def TPU_AllocaUnionOp : TPU_Op<"alloca_union", [
+    MemoryEffects<[MemAlloc<AutomaticAllocationScopeResource>]>
+  ]> {
+  let arguments = (ins DenseI32ArrayAttr:$group_sizes);
+  let results = (outs Variadic<AnyMemRef>:$results);
+  let assemblyFormat = [{ $group_sizes attr-dict `:` type($results) }];
+  let hasVerifier = 1;
+}
+
 def TPU_GetBarrierSemaphoreOp : TPU_Op<"sem_barrier"> {
   let arguments = (ins);
   let results = (outs MemRefOf<[TPU_SemaphoreType]>:$semaphore);
