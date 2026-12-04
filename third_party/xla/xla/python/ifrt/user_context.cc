@@ -19,7 +19,6 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
-#include "absl/base/attributes.h"
 #include "absl/base/no_destructor.h"
 #include "absl/base/nullability.h"
 #include "absl/log/check.h"
@@ -43,8 +42,8 @@ namespace {
 
 const auto kNullContext = absl::NoDestructor<UserContextRef>(UserContextRef());
 
-ABSL_CONST_INIT thread_local
-    absl_nullable const UserContextRef* current_context = nullptr;
+constinit thread_local absl_nullable const UserContextRef* current_context =
+    nullptr;
 
 }  // namespace
 

@@ -76,10 +76,9 @@ ABSL_ATTRIBUTE_NO_SANITIZE_CFI R NoCfiCall(R (*fn)(Params...), Args&&... args) {
 
 }  // namespace
 
-ABSL_CONST_INIT const absl::string_view kHloFormat = "hlo";
-ABSL_CONST_INIT const absl::string_view kMlirFormat = "mlir";
-ABSL_CONST_INIT const absl::string_view kHloWithConfigFormat =
-    "hlo_with_config";
+constinit const absl::string_view kHloFormat = "hlo";
+constinit const absl::string_view kMlirFormat = "mlir";
+constinit const absl::string_view kHloWithConfigFormat = "hlo_with_config";
 
 PJRT_ClientDeleter MakeClientDeleter(const PJRT_Api* api) {
   return [api](PJRT_Client* client) -> void {

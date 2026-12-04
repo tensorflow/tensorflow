@@ -23,7 +23,6 @@ limitations under the License.
 #include <string>
 #include <vector>
 
-#include "absl/base/attributes.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/functional/any_invocable.h"
 #include "absl/status/status.h"
@@ -47,9 +46,9 @@ limitations under the License.
 
 namespace pjrt {
 
-ABSL_CONST_INIT extern const absl::string_view kHloFormat;
-ABSL_CONST_INIT extern const absl::string_view kMlirFormat;
-ABSL_CONST_INIT extern const absl::string_view kHloWithConfigFormat;
+constinit extern const absl::string_view kHloFormat;
+constinit extern const absl::string_view kMlirFormat;
+constinit extern const absl::string_view kHloWithConfigFormat;
 
 using PJRT_ClientDeleter = std::function<void(PJRT_Client*)>;
 
