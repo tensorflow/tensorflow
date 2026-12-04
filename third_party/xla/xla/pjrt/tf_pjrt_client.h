@@ -115,15 +115,17 @@ class TfPjRtBuffer : public PjRtBuffer {
   Future<> GetReadyFuture() override { return wrapped_->GetReadyFuture(); }
   bool IsOnCpu() const override { return wrapped_->IsOnCpu(); }
 
-  // Not thread-safe. The caller should promises to have some external
-  // synchronization that ensures that all uses of the buffer have completed
-  // (and a thread synchronization has occurred that involves all the necessary
-  // memory barriers) before this method is called.
-  void DestroyWrappedBuffer() { wrapped_.reset(nullptr); }
+  // Destroys the wrapped PjRtBuffer and untracks this buffer from TfPjRtClient.
+  // Synchronizes with TfPjRtClient::DestroyWrappedBuffersAndClient() and
+  // ~TfPjRtBuffer(), but callers must still ensure no other uses of the buffer
+  // run concurrently.
+  void DestroyWrappedBuffer();
 
  private:
+  friend class TfPjRtClient;
   TfPjRtClient* client_;
   std::unique_ptr<PjRtBuffer> wrapped_;
+  int mutex_id_ = -1;
 };
 
 // Wrapper for PjRtLoadedExecutable that wraps and unwraps argument and result
@@ -359,14 +361,23 @@ class TfPjRtClient : public PjRtClient {
   absl::StatusOr<std::unique_ptr<PjRtLoadedExecutable>> WrapExecutable(
       absl::StatusOr<std::unique_ptr<PjRtLoadedExecutable>> to_wrap);
 
+  friend class TfPjRtBuffer;
+  void UntrackAndDestroyBuffer(TfPjRtBuffer* buffer);
+
   std::unique_ptr<PjRtClient> wrapped_;
 
   absl::flat_hash_map<GlobalDeviceId, int> mutex_id_from_device_id_;
 
+  absl::Mutex destroy_mu_;
+
   // Depending on `sizeof(absl::flat_hash_set<TfPjRtBuffer*>)`, might need to
   // add some padding to the struct.
   struct DeviceBuffers {
+    absl::Mutex track_mu;
+    bool track_closed ABSL_GUARDED_BY(track_mu) = false;
     absl::Mutex mu;
+    bool destroyed ABSL_GUARDED_BY(mu) = false;
+    int active_destroys ABSL_GUARDED_BY(mu) = 0;
     absl::flat_hash_set<TfPjRtBuffer*> alive_buffers ABSL_GUARDED_BY(mu);
   };
   std::vector<DeviceBuffers> alive_buffers_;
