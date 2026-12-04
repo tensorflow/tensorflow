@@ -26,7 +26,6 @@ limitations under the License.
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/types/span.h"
-#include "xla/future.h"
 #include "xla/pjrt/async_work_runner.h"
 #include "xla/pjrt/c/pjrt_c_api.h"
 #include "xla/pjrt/common_pjrt_client.h"
@@ -41,38 +40,6 @@ limitations under the License.
 #include "xla/tsl/concurrency/ref_count.h"
 
 namespace xla {
-
-// AsyncValue payload type representing completion of a host-side swap buffer
-// operation.
-struct SwapEvent {};
-
-// Device event promise backed by an `IndirectAsyncValue` typed on `SwapEvent`.
-class SwapDeviceEventPromise : public PjRtDeviceEventPromise {
- public:
-  explicit SwapDeviceEventPromise(tsl::RCReference<tsl::IndirectAsyncValue> av);
-
-  PjRtDeviceEventPtr event() const override {
-    return PjRtDeviceEventPtr(tsl::AsyncValuePtr<SwapEvent>(av_.get()));
-  }
-
-  void Set(PjRtDeviceEventRef event) override;
-
-  void SetError(absl::Status s) override { av_->SetError(std::move(s)); }
-
-  void SetReady() override;
-
- private:
-  // Underlying indirect async value fulfilled with a `SwapEvent` or error.
-  tsl::RCReference<tsl::IndirectAsyncValue> av_;
-};
-
-// Creates a linked `(PjRtDeviceEventPromiseRef, PjRtDeviceEventRef)` pair for
-// `SwapMemorySpace`.
-std::pair<PjRtDeviceEventPromiseRef, PjRtDeviceEventRef>
-CreateSwapLinkedEventPromise();
-
-// Bridges `future` into a `PjRtDeviceEventRef` backed by `SwapEvent`.
-PjRtDeviceEventRef ToSwapEvent(tsl::Future<> future);
 
 // Owns the sequence of power-of-two chunks (8 MiB full chunks followed by
 // decreasing power-of-two tail chunks down to 2 MiB, plus an exact-size final

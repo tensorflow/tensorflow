@@ -73,9 +73,9 @@ limitations under the License.
 #include "xla/pjrt/cpu/abstract_cpu_buffer.h"
 #include "xla/pjrt/cpu/cpu_async_execution_tracker.h"
 #include "xla/pjrt/cpu/cpu_device_memory.h"
-#include "xla/pjrt/cpu/cpu_event.h"
 #include "xla/pjrt/cpu/execution_stream_event_map.h"
 #include "xla/pjrt/cpu/raw_buffer.h"
+#include "xla/pjrt/cpu_event.h"
 #include "xla/pjrt/device_event.h"
 #include "xla/pjrt/device_event_utils.h"
 #include "xla/pjrt/dump/dump.h"
@@ -1118,9 +1118,6 @@ PjRtCpuRawClient::CompileInternal(
 absl::StatusOr<PjRtDeviceEventRef> PjRtCpuRawClient::CreateDeviceEvent(
     LocalDeviceId local_device_id, int memory_kind_id,
     Future<void> dependency) {
-  if (memory_kind_id == SwapMemorySpace::kKindId) {
-    return ToSwapEvent(std::move(dependency));
-  }
   return ToCpuEvent(std::move(dependency));
 }
 
@@ -1150,9 +1147,6 @@ absl::StatusOr<std::pair<PjRtDeviceEventPromiseRef, PjRtDeviceEventRef>>
 PjRtCpuRawClient::CreateLinkedEventPromise(LocalDeviceId local_device_id,
                                            int memory_kind_id,
                                            absl::string_view debug_info) {
-  if (memory_kind_id == SwapMemorySpace::kKindId) {
-    return CreateSwapLinkedEventPromise();
-  }
   auto definition_event_promise = tsl::MakeIndirectAsyncValue();
   auto definition_event = PjRtDeviceEventRef(
       tsl::AsyncValueRef<CpuEvent>(definition_event_promise));

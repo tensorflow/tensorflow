@@ -232,6 +232,7 @@ cc_library(
     ]),
     deps = [
         ":async_work_runner",
+        ":cpu_event",
         ":device_event",
         ":dynamic_pad_to_static",
         ":dynamic_shapes",
@@ -1678,6 +1679,12 @@ cc_library(
         "@com_google_absl//absl/status:statusor",
         "@tsl//tsl/platform:macros",
     ],
+)
+
+cc_library(
+    name = "cpu_event",
+    hdrs = ["cpu_event.h"],
+    visibility = internal_visibility([":friends"]),
 )
 
 cc_library(

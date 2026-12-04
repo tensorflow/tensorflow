@@ -33,10 +33,10 @@ limitations under the License.
 #include "absl/status/statusor.h"
 #include "absl/strings/str_format.h"
 #include "absl/types/span.h"
-#include "xla/future.h"
 #include "xla/pjrt/async_work_runner.h"
 #include "xla/pjrt/c/pjrt_c_api.h"
 #include "xla/pjrt/common_pjrt_client.h"
+#include "xla/pjrt/cpu_event.h"
 #include "xla/pjrt/device_event.h"
 #include "xla/pjrt/device_event_utils.h"
 #include "xla/pjrt/host_memory_allocator.h"
@@ -167,8 +167,8 @@ absl::StatusOr<PjRtDeviceEventRef> CopyRawAndReturnEvent(
     PjRtDeviceEventRefVector dependencies, AsyncWorkRunner* async_work_runner,
     CopyFn copy_fn) {
   ABSL_RETURN_IF_ERROR(self->ValidateSlice(offset, transfer_size));
-  tsl::AsyncValueRef<SwapEvent> event =
-      tsl::MakeUnconstructedAsyncValueRef<SwapEvent>();
+  tsl::AsyncValueRef<CpuEvent> event =
+      tsl::MakeUnconstructedAsyncValueRef<CpuEvent>();
   ExecuteWhenReady(PjRtDeviceEventSpan(dependencies), async_work_runner,
                    [self = std::move(self), offset, transfer_size,
                     dependencies = dependencies, event,
@@ -471,44 +471,6 @@ SwapChunkStorage::SwapChunkStorage(size_t total_bytes,
                                    std::vector<Chunk> chunks)
     : total_bytes_(total_bytes), chunks_(std::move(chunks)) {}
 
-SwapDeviceEventPromise::SwapDeviceEventPromise(
-    tsl::RCReference<tsl::IndirectAsyncValue> av)
-    : av_(std::move(av)) {}
-
-void SwapDeviceEventPromise::Set(PjRtDeviceEventRef event) {
-  tsl::AsyncValueRef<SwapEvent> swap_event =
-      std::move(event).down_cast<SwapEvent>();
-  CHECK(swap_event) << "SwapDeviceEventPromise::Set requires a SwapEvent.";
-  av_->ForwardTo(std::move(swap_event));
-}
-
-void SwapDeviceEventPromise::SetReady() {
-  av_->ForwardTo(tsl::MakeAvailableAsyncValueRef<SwapEvent>());
-}
-
-std::pair<PjRtDeviceEventPromiseRef, PjRtDeviceEventRef>
-CreateSwapLinkedEventPromise() {
-  tsl::RCReference<tsl::IndirectAsyncValue> av = tsl::MakeIndirectAsyncValue();
-  PjRtDeviceEventRef event =
-      PjRtDeviceEventRef(tsl::AsyncValueRef<SwapEvent>(av));
-  auto promise = tsl::MakeRef<SwapDeviceEventPromise>(std::move(av));
-  return std::make_pair(PjRtDeviceEventPromiseRef(std::move(promise)),
-                        std::move(event));
-}
-
-PjRtDeviceEventRef ToSwapEvent(tsl::Future<> future) {
-  tsl::AsyncValueRef<SwapEvent> event =
-      tsl::MakeUnconstructedAsyncValueRef<SwapEvent>();
-  std::move(future).OnReady([event](absl::Status status) mutable {
-    if (!status.ok()) {
-      event.SetError(std::move(status));
-    } else {
-      event.emplace();
-    }
-  });
-  return PjRtDeviceEventRef(std::move(event));
-}
-
 absl::StatusOr<PjRtRawBufferRef> SwapRawBuffer::Allocate(
     PjRtRawClient* raw_client, PJRT_Memory* memory_space,
     size_t on_device_bytes_count) {
@@ -593,7 +555,7 @@ SwapRawBuffer::CopyRawDeviceToHostAndReturnEvent(
 }
 
 absl::StatusOr<PjRtDeviceEventRef> SwapRawBuffer::MakeAllocationReadyEvent() {
-  return PjRtDeviceEventRef(tsl::MakeAvailableAsyncValueRef<SwapEvent>());
+  return PjRtDeviceEventRef(tsl::MakeAvailableAsyncValueRef<CpuEvent>());
 }
 
 void SwapRawBuffer::CopyTo(

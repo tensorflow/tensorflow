@@ -111,8 +111,8 @@ limitations under the License.
 #include "xla/literal.h"
 #include "xla/mlir_hlo/mhlo/transforms/passes.h"
 #include "xla/pjrt/common_pjrt_client.h"
-#include "xla/pjrt/cpu/cpu_event.h"
 #include "xla/pjrt/cpu/raw_buffer.h"
+#include "xla/pjrt/cpu_event.h"
 #include "xla/pjrt/device_event.h"
 #include "xla/pjrt/device_event_utils.h"
 #include "xla/pjrt/distributed/protocol.pb.h"
@@ -555,10 +555,8 @@ absl::StatusOr<std::pair<PjRtDeviceEventPromiseRef, PjRtDeviceEventRef>>
 PjRtStreamExecutorRawClient::CreateLinkedEventPromise(
     LocalDeviceId local_device_id, int memory_kind_id,
     absl::string_view debug_info) {
-  if (memory_kind_id == SwapMemorySpace::kKindId) {
-    return CreateSwapLinkedEventPromise();
-  }
-  if (memory_kind_id == UnpinnedHostMemorySpace::kKindId) {
+  if (memory_kind_id == UnpinnedHostMemorySpace::kKindId ||
+      memory_kind_id == SwapMemorySpace::kKindId) {
     tsl::RCReference<tsl::IndirectAsyncValue> definition_event_promise =
         tsl::MakeIndirectAsyncValue();
     PjRtDeviceEventRef definition_event = PjRtDeviceEventRef(
@@ -590,10 +588,8 @@ absl::StatusOr<PjRtDeviceEventRef>
 PjRtStreamExecutorRawClient::CreateDeviceEvent(LocalDeviceId local_device_id,
                                                int memory_kind_id,
                                                Future<> dependency) {
-  if (memory_kind_id == SwapMemorySpace::kKindId) {
-    return ToSwapEvent(std::move(dependency));
-  }
-  if (memory_kind_id == UnpinnedHostMemorySpace::kKindId) {
+  if (memory_kind_id == UnpinnedHostMemorySpace::kKindId ||
+      memory_kind_id == SwapMemorySpace::kKindId) {
     return ToCpuEvent(std::move(dependency));
   }
   auto definition_event = BufferSequencingEvent::Create(async_work_runner());

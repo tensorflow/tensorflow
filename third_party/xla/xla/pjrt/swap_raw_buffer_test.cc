@@ -21,6 +21,7 @@ limitations under the License.
 #include <memory>
 #include <new>
 #include <numeric>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -113,37 +114,6 @@ absl::StatusOr<BoundedHostAllocator> MakeBoundedHostAllocator(
       .host_allocator =
           std::make_unique<BasicHostMemoryAllocator>(std::move(bfc)),
   };
-}
-
-TEST(SwapRawBufferTest, SwapDeviceEventPromiseForwardsSwapEvents) {
-  auto [ready_promise, ready_event] = CreateSwapLinkedEventPromise();
-  EXPECT_FALSE(ready_event.async_value()->IsAvailable());
-  ready_promise.SetReady();
-  EXPECT_TRUE(ready_event.async_value()->IsConcrete());
-  EXPECT_TRUE(static_cast<bool>(ready_event.down_cast<SwapEvent>()));
-
-  auto [err_promise, err_event] = CreateSwapLinkedEventPromise();
-  err_promise.SetError(absl::InternalError("swap promise error"));
-  ASSERT_TRUE(err_event.async_value()->IsError());
-  EXPECT_THAT(err_event.async_value()->GetError(),
-              StatusIs(absl::StatusCode::kInternal));
-
-  auto [ok_future_promise, ok_future] = MakePromise();
-  PjRtDeviceEventRef forwarded_src = ToSwapEvent(std::move(ok_future));
-  auto [fwd_promise, fwd_event] = CreateSwapLinkedEventPromise();
-  fwd_promise.Set(std::move(forwarded_src));
-  EXPECT_FALSE(fwd_event.async_value()->IsAvailable());
-  ok_future_promise.Set();
-  tsl::BlockUntilReady(fwd_event.async_value());
-  EXPECT_TRUE(fwd_event.async_value()->IsConcrete());
-
-  auto [fail_future_promise, fail_future] = MakePromise();
-  PjRtDeviceEventRef failed_event = ToSwapEvent(std::move(fail_future));
-  fail_future_promise.Set(absl::UnavailableError("future failed"));
-  tsl::BlockUntilReady(failed_event.async_value());
-  ASSERT_TRUE(failed_event.async_value()->IsError());
-  EXPECT_THAT(failed_event.async_value()->GetError(),
-              StatusIs(absl::StatusCode::kUnavailable));
 }
 
 TEST(SwapRawBufferTest, RejectsInvalidAllocationInputs) {
@@ -511,8 +481,16 @@ TEST(SwapRawBufferTest, ScheduleCopyRejectsSizeMismatch) {
                               LocalDeviceId(0),
                               common_client->async_work_runner()));
 
-  auto [to_def_promise, to_def_event] = CreateSwapLinkedEventPromise();
-  auto [to_use_promise, to_use_event] = CreateSwapLinkedEventPromise();
+  PjRtDeviceEventPromiseRef to_def_promise;
+  PjRtDeviceEventRef to_def_event;
+  ASSERT_OK_AND_ASSIGN(
+      std::tie(to_def_promise, to_def_event),
+      common_client->CreateLinkedEventPromise(&swap_space, "to_def"));
+  PjRtDeviceEventPromiseRef to_use_promise;
+  PjRtDeviceEventRef to_use_event;
+  ASSERT_OK_AND_ASSIGN(
+      std::tie(to_use_promise, to_use_event),
+      common_client->CreateLinkedEventPromise(&swap_space, "to_use"));
   absl::Status to_alloc_status = absl::OkStatus();
   small_buf->ScheduleCopyTo(
       /*transfer_dependency_events=*/{}, large_buf, std::move(to_def_promise),
@@ -524,8 +502,16 @@ TEST(SwapRawBufferTest, ScheduleCopyRejectsSizeMismatch) {
   EXPECT_THAT(to_def_event.async_value()->GetError(),
               StatusIs(absl::StatusCode::kInvalidArgument));
 
-  auto [from_def_promise, from_def_event] = CreateSwapLinkedEventPromise();
-  auto [from_use_promise, from_use_event] = CreateSwapLinkedEventPromise();
+  PjRtDeviceEventPromiseRef from_def_promise;
+  PjRtDeviceEventRef from_def_event;
+  ASSERT_OK_AND_ASSIGN(
+      std::tie(from_def_promise, from_def_event),
+      common_client->CreateLinkedEventPromise(&swap_space, "from_def"));
+  PjRtDeviceEventPromiseRef from_use_promise;
+  PjRtDeviceEventRef from_use_event;
+  ASSERT_OK_AND_ASSIGN(
+      std::tie(from_use_promise, from_use_event),
+      common_client->CreateLinkedEventPromise(&swap_space, "from_use"));
   absl::Status from_alloc_status = absl::OkStatus();
   small_buf->ScheduleCopyFrom(
       /*transfer_dependency_events=*/{}, large_buf, std::move(from_def_promise),
