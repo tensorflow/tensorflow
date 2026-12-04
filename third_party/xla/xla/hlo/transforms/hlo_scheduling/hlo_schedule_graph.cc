@@ -42,7 +42,6 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/transforms/hlo_scheduling/async_tracker.h"
 #include "xla/hlo/transforms/hlo_scheduling/latency_estimator.h"
-#include "xla/map_util.h"
 #include "xla/service/hlo_buffer.h"
 #include "xla/service/hlo_value.h"
 #include "xla/side_effect_util.h"
@@ -432,7 +431,7 @@ HloScheduleGraph::HloScheduleGraph(
                 continue;
               }
               for (const HloUse& use : value->GetUses()) {
-                if (ContainsKey(nodes_, use.instruction)) {
+                if (nodes_.contains(use.instruction)) {
                   // The instruction itself and later ones might be
                   // identified as use.instruction. Add checks here to avoid
                   // adding dependencies for these instructions.

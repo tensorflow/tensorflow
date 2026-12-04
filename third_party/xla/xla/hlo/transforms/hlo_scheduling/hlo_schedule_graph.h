@@ -45,7 +45,6 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/transforms/hlo_scheduling/async_tracker.h"
 #include "xla/hlo/transforms/hlo_scheduling/latency_estimator.h"
-#include "xla/map_util.h"
 #include "xla/service/hlo_cost_analysis.h"
 #include "xla/side_effect_util.h"
 #include "xla/status_macros.h"
@@ -112,7 +111,7 @@ class AnnotationTracker {
  public:
   explicit AnnotationTracker(const HloModule* module);
   bool HasAnnotations(const HloComputation* comp) const {
-    return ContainsKey(comp_annotation_map_, comp);
+    return comp_annotation_map_.contains(comp);
   }
   std::vector<int64_t> GetAnnotations(const HloComputation* comp) const {
     return comp_annotation_map_.at(comp);

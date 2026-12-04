@@ -3917,7 +3917,7 @@ std::vector<const HloValue*> ComputePeakMemoryLogicalBuffers(
     if (delta > 0) {
       InsertOrDie(&live_values, value);
     } else if (delta < 0) {
-      CHECK(ContainsKey(live_values, value));
+      CHECK(live_values.contains(value));
       live_values.erase(value);
     }
     live_size += delta;

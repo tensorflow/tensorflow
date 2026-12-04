@@ -52,7 +52,6 @@ limitations under the License.
 #include "xla/hlo/transforms/hlo_scheduling/scheduler_config.h"  // IWYU pragma: export
 #include "xla/hlo/transforms/hlo_scheduling/scheduler_core.h"  // IWYU pragma: export
 #include "xla/layout.h"
-#include "xla/map_util.h"
 #include "xla/service/hlo_buffer.h"
 #include "xla/service/hlo_cost_analysis.h"
 #include "xla/service/hlo_value.h"
@@ -365,7 +364,7 @@ class ModulePressureState {
   // called to reset the memory pressure trackers after each scheduling attempt.
   void ResetPressureStates();
   bool ComputationIsMemoryTracked(const HloComputation* computation) const {
-    return ContainsKey(memory_pressure_states_, computation);
+    return memory_pressure_states_.contains(computation);
   }
   // Get memory pressure state for a certain computation stored in this class.
   const MemoryPressureState& GetPressureStateForComputation(

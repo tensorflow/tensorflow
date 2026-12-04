@@ -92,7 +92,6 @@ cc_library(
         ":latency_estimator",
         "//xla:side_effect_util",
         "//xla:status_macros",
-        "//xla:util",
         "//xla/hlo/analysis:alias_info",
         "//xla/hlo/analysis:hlo_alias_analysis",
         "//xla/hlo/analysis:hlo_reachability",

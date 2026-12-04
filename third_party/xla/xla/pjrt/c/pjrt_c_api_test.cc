@@ -571,9 +571,9 @@ TEST_F(PjrtCApiTest, PluginAttributes) {
     auto [_, did_not_exist_yet] = names.insert(args.attributes[i].name);
     EXPECT_TRUE(did_not_exist_yet);
   }
-  EXPECT_TRUE(names.find("xla_version") != names.end());
-  EXPECT_TRUE(names.find("stablehlo_current_version") != names.end());
-  EXPECT_TRUE(names.find("stablehlo_minimum_version") != names.end());
+  EXPECT_TRUE(names.contains("xla_version"));
+  EXPECT_TRUE(names.contains("stablehlo_current_version"));
+  EXPECT_TRUE(names.contains("stablehlo_minimum_version"));
 }
 
 // --------------------------------- Devices -----------------------------------

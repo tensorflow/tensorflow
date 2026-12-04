@@ -508,7 +508,7 @@ std::vector<HloInstruction*> CollectDependenciesToPipeline(
   std::vector<HloInstruction*> to_return;
   for (const HloInstruction* op : ops) {
     for (HloInstruction* operand : op->operands()) {
-      if (!formatting_set.count(operand)) {
+      if (!formatting_set.contains(operand)) {
         formatting_set.insert(operand);
         to_return.push_back(operand);
       }

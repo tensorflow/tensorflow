@@ -163,7 +163,7 @@ mlir::LogicalResult VerifyDevicePlacement(
 
   for (const IfrtArrayType input : inputs) {
     for (const int input_device : input.getDevices()) {
-      if (!device_set.count(input_device)) {
+      if (!device_set.contains(input_device)) {
         return op->emitOpError()
                << "requires all inputs placed on `devices` attr. The following "
                   "input is placed on device "
@@ -174,7 +174,7 @@ mlir::LogicalResult VerifyDevicePlacement(
 
   for (const IfrtArrayType output : outputs) {
     for (const int output_device : output.getDevices()) {
-      if (!device_set.count(output_device)) {
+      if (!device_set.contains(output_device)) {
         return op->emitOpError()
                << "requires all outputs placed on `devices` attr. The "
                   "following output is placed on device "

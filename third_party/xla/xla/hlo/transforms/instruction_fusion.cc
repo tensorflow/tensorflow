@@ -569,7 +569,7 @@ bool MultiOutputFusionCreatesCycle(HloInstruction* producer,
     if (operands.contains(user->unique_id())) {
       return true;
     }
-    if (visits.count(user->unique_id()) == 0) {
+    if (!visits.contains(user->unique_id())) {
       visits.insert(user->unique_id());
       worklist.insert(worklist.end(), user->users().begin(),
                       user->users().end());
