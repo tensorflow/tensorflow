@@ -20,7 +20,6 @@ limitations under the License.
 #include <memory>
 #include <optional>
 #include <string>
-#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -796,8 +795,8 @@ TEST(RecordFfiTest, CreateAndUpdateMemsetOnDevice) {
   }
   ASSERT_OK(stream->BlockHostUntilDone());
 
-  auto expect_values = [&](se::DeviceAddressBase buf, const auto& expected) {
-    using T = typename std::decay_t<decltype(expected)>::value_type;
+  auto expect_values = [&]<typename T>(se::DeviceAddressBase buf,
+                                       const std::vector<T>& expected) {
     std::vector<T> host(expected.size());
     ASSERT_OK(stream->Memcpy(host.data(), buf, host.size() * sizeof(T)));
     ASSERT_OK(stream->BlockHostUntilDone());

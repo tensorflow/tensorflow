@@ -519,8 +519,7 @@ absl::Status DoOneDnnConv(const OneDnnConvPrimitive& onednn_primitive) {
       }
     };
     std::visit(
-        [&](const auto& op) {
-          using T = std::decay_t<decltype(op)>;
+        [&]<typename T>(const T& op) {
           if constexpr (std::is_same_v<T, ConvFwd>) {
             execute_reorder(onednn_primitive.filter_reorder);
             // The `sum` post-op accumulates into dst in place, so stage the

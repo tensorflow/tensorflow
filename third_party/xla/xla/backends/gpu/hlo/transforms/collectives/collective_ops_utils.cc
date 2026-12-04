@@ -220,8 +220,7 @@ std::optional<CollectivePermuteProperty> GetCollectivePermuteProperty(
 template <typename DeviceRangeT>
 bool IsLocalReplicaGroup(int64_t num_devices_per_host,
                          const DeviceRangeT& devices) {
-  static constexpr auto get_id = [](const auto& device) {
-    using T = std::decay_t<decltype(device)>;
+  static constexpr auto get_id = []<typename T>(const T& device) {
     if constexpr (std::is_same_v<T, GlobalDeviceId>) {
       return device.value();
     } else {

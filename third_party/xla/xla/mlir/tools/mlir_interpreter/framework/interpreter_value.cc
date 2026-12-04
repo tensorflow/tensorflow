@@ -162,8 +162,7 @@ std::string InterpreterValue::ToString() const {
 InterpreterValue InterpreterValue::ExtractElement(
     llvm::ArrayRef<int64_t> indices) const {
   return std::visit(
-      [&](auto& it) -> InterpreterValue {
-        using T = std::decay_t<decltype(it)>;
+      [&]<typename T>(const T& it) -> InterpreterValue {
         if constexpr (is_tensor_or_memref_v<T>) {
           if (it.view.num_vector_dims) {
             return {it.VectorAt(indices)};
@@ -184,8 +183,7 @@ InterpreterValue InterpreterValue::ExtractElement(
 void InterpreterValue::InsertElement(llvm::ArrayRef<int64_t> indices,
                                      const InterpreterValue& value) {
   std::visit(
-      [&](auto& it) {
-        using T = std::decay_t<decltype(it)>;
+      [&]<typename T>(T& it) {
         if constexpr (is_tensor_or_memref_v<T>) {
           if (it.view.num_vector_dims) {
             auto subview = it.VectorAt(indices);
@@ -212,8 +210,7 @@ void InterpreterValue::InsertElement(llvm::ArrayRef<int64_t> indices,
 void InterpreterValue::Fill(
     const std::function<InterpreterValue(llvm::ArrayRef<int64_t> indices)>& f) {
   std::visit(
-      [&](auto& it) {
-        using T = std::decay_t<decltype(it)>;
+      [&]<typename T>(T& it) {
         if constexpr (is_tensor_or_memref_v<T>) {
           for (const auto& indices : it.view.Indices()) {
             if (it.view.num_vector_dims) {
@@ -239,8 +236,7 @@ void InterpreterValue::Fill(
 
 InterpreterValue InterpreterValue::Clone(ArrayRef<int64_t> layout) const {
   return std::visit(
-      [&](const auto& it) -> InterpreterValue {
-        using T = std::decay_t<decltype(it)>;
+      [&]<typename T>(const T& it) -> InterpreterValue {
         if constexpr (is_tensor_or_memref_v<T>) {
           return {it.Clone(layout)};
         } else if constexpr (std::is_same_v<T, Tuple> ||
@@ -265,8 +261,7 @@ InterpreterValue InterpreterValue::CoerceLayout(
 InterpreterValue InterpreterValue::TypedAlike(
     llvm::ArrayRef<int64_t> shape) const {
   return std::visit(
-      [&](const auto& it) -> InterpreterValue {
-        using T = std::decay_t<decltype(it)>;
+      [&]<typename T>(const T& it) -> InterpreterValue {
         if constexpr (is_tensor_or_memref_v<T>) {
           return {T::Empty(shape)};
         } else if constexpr (std::is_same_v<T, Tuple> ||
@@ -394,8 +389,7 @@ double InterpreterValue::AsDouble() const {
 
 int64_t InterpreterValue::GetByteSizeOfElement() const {
   return std::visit(
-      [](const auto& it) -> int64_t {
-        using T = std::decay_t<decltype(it)>;
+      []<typename T>(const T& it) -> int64_t {
         if constexpr (is_tensor_or_memref_v<T>) {
           return sizeof(typename T::element_type);
         } else {

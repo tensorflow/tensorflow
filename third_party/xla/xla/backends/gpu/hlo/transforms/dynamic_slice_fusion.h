@@ -381,8 +381,7 @@ template <typename Sink>
 void AbslStringify(Sink& sink, const DynamicSliceFusion::Offset::Expr& expr) {
   using Expr = DynamicSliceFusion::Offset::Expr;
   std::visit(
-      [&](const auto& e) {
-        using T = std::decay_t<decltype(e)>;
+      [&]<typename T>(const T& e) {
         if constexpr (std::is_same_v<T, Expr::Constant>) {
           absl::Format(&sink, "%d", e.value);
         } else if constexpr (std::is_same_v<T, Expr::Parameter>) {
