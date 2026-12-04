@@ -12,56 +12,40 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
+#include <optional>
 #include <string>
 #include <utility>
 
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
-#include "mlir/Dialect/Func/IR/FuncOps.h"  // from @llvm-project
+#include "llvm/ADT/StringSet.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"  // from @llvm-project
 #include "mlir/IR/Builders.h"  // from @llvm-project
 #include "mlir/IR/BuiltinOps.h"  // from @llvm-project
 #include "mlir/IR/BuiltinTypeInterfaces.h"  // from @llvm-project
 #include "mlir/IR/BuiltinTypes.h"  // from @llvm-project
-#include "mlir/IR/Diagnostics.h"  // from @llvm-project
 #include "mlir/IR/IRMapping.h"  // from @llvm-project
 #include "mlir/IR/Location.h"  // from @llvm-project
 #include "mlir/IR/Operation.h"  // from @llvm-project
+#include "mlir/IR/OperationSupport.h"  // from @llvm-project
+#include "mlir/IR/PatternMatch.h"  // from @llvm-project
+#include "mlir/IR/TypeUtilities.h"  // from @llvm-project
 #include "mlir/IR/Types.h"  // from @llvm-project
 #include "mlir/IR/Value.h"  // from @llvm-project
 #include "mlir/Support/LLVM.h"  // from @llvm-project
 #include "mlir/Support/LogicalResult.h"  // from @llvm-project
 #include "stablehlo/dialect/Base.h"  // from @stablehlo
-#include "tensorflow/compiler/mlir/op_or_arg_name_mapper.h"
+#include "tensorflow/compiler/mlir/tensorflow/ir/tf_dialect.h"
 #include "tensorflow/compiler/mlir/tensorflow/ir/tf_ops.h"
+#include "tensorflow/compiler/mlir/tensorflow/ir/tf_types.h"
 #include "tensorflow/compiler/mlir/tensorflow/ir/tpu_embedding_ops_registry.h"
-#include "tensorflow/compiler/mlir/tf2xla/transforms/legalization_op_config.h"
+#include "tensorflow/compiler/mlir/tensorflow/transforms/lower_tf.h"
 #include "tensorflow/compiler/mlir/tf2xla/transforms/legalize_tf_with_tf2xla_passes.h"
 #include "tensorflow/compiler/mlir/tf2xla/transforms/passes.h"
 #include "tensorflow/compiler/mlir/tf2xla/transforms/tf2xla_rewriter.h"
-#include "tensorflow/compiler/tf2xla/xla_compilation_device.h"
-#include "tensorflow/compiler/tf2xla/xla_context.h"
-#include "tensorflow/compiler/tf2xla/xla_expression.h"
-#include "tensorflow/compiler/tf2xla/xla_helpers.h"
 #include "tensorflow/compiler/tf2xla/xla_op_registry.h"
-#include "xla/tsl/platform/env.h"
-#include "xla/tsl/platform/status.h"
-#include "xla/tsl/platform/statusor.h"
-#include "tensorflow/core/common_runtime/device.h"
-#include "tensorflow/core/common_runtime/device_factory.h"
-#include "tensorflow/core/common_runtime/device_mgr.h"
-#include "tensorflow/core/common_runtime/process_function_library_runtime.h"
-#include "tensorflow/core/framework/allocator.h"
-#include "tensorflow/core/framework/function.h"
-#include "tensorflow/core/framework/function.pb.h"
-#include "tensorflow/core/framework/node_properties.h"
-#include "tensorflow/core/framework/op.h"
 #include "tensorflow/core/framework/op_kernel.h"
-#include "tensorflow/core/framework/resource_mgr.h"
-#include "tensorflow/core/framework/tensor.h"
-#include "tensorflow/core/framework/types.h"
-#include "tensorflow/core/framework/types.pb.h"
 
 namespace mlir {
 namespace mhlo {
@@ -102,18 +86,64 @@ bool HasSymbolRefAttr(Operation* op) {
   return false;
 }
 
+bool IsUnsupportedFallbackElementType(Type type) {
+  Type elem_type = getElementTypeOrSelf(type);
+  return mlir::isa<TF::ResourceType, TF::StringType>(elem_type);
+}
+
+bool IsVariantElementType(Type type) {
+  return mlir::isa<TF::VariantType>(getElementTypeOrSelf(type));
+}
+
+bool HasUnsupportedFallbackTypes(Operation* op) {
+  for (Type operand_type : op->getOperandTypes()) {
+    if (IsUnsupportedFallbackElementType(operand_type)) return true;
+  }
+  bool has_variant_operand =
+      llvm::any_of(op->getOperandTypes(), IsVariantElementType);
+  for (Type result_type : op->getResultTypes()) {
+    if (IsUnsupportedFallbackElementType(result_type)) return true;
+    if (!has_variant_operand && IsVariantElementType(result_type)) return true;
+  }
+  return false;
+}
+
 class Tf2XlaRewritePattern : public ConversionPattern {
  public:
   explicit Tf2XlaRewritePattern(MLIRContext* ctx, TypeConverter& converter,
-                                const std::string& device_type,
-                                bool prefer_tf2xla)
+                                const std::string& device_type)
       : ConversionPattern(converter, MatchAnyOpTypeTag(), /*benefit=*/1, ctx),
-        device_type_(device_type),
-        prefer_tf2xla_(prefer_tf2xla) {}
+        device_type_(device_type) {
+    RewritePatternSet native_patterns(ctx);
+    hlo::PopulateLegalizeTfPatterns(ctx, &native_patterns);
+    TF::PopulateTFLoweringBeforeHLOPatterns(ctx, &native_patterns);
+    for (const auto& pattern : native_patterns.getNativePatterns()) {
+      if (std::optional<OperationName> root_kind = pattern->getRootKind()) {
+        mlir_native_ops_.insert(*root_kind);
+      }
+    }
+
+    tensorflow::XlaOpRegistry::RegisterCompilationKernels();
+    is_backend_registered_ =
+        tensorflow::XlaOpRegistry::IsBackendRegistered(device_type_);
+    if (is_backend_registered_) {
+      for (const tensorflow::KernelDef* kernel_def :
+           tensorflow::XlaOpRegistry::DeviceKernels(
+               device_type_, /*include_compilation_only_kernels=*/true)) {
+        supported_kernel_ops_.insert(kernel_def->op());
+      }
+    }
+  }
 
   LogicalResult matchAndRewrite(
       Operation* op, ArrayRef<Value> operands,
       ConversionPatternRewriter& rewriter) const override {
+    if (!is_backend_registered_) return failure();
+    if (!op->getDialect() || op->getDialect()->getNamespace() !=
+                                 TF::TensorFlowDialect::getDialectNamespace()) {
+      return failure();
+    }
+
     // This pattern is a conversion pattern because we want to specify a type
     // converter. However, this pattern still uses the original op's operands
     // while creating the ops so make sure there aren't any type changes between
@@ -124,20 +154,24 @@ class Tf2XlaRewritePattern : public ConversionPattern {
 
     auto abstractOp = op->getRegisteredInfo();
     if (!abstractOp) return failure();
+    if (mlir_native_ops_.contains(op->getName())) return failure();
 
-    if (!(hlo::IsOpAllowedTf2xlaFallback(abstractOp->getTypeID()) ||
-          (prefer_tf2xla_ &&
-           hlo::IsOpAllowedTf2xlaPreferred(abstractOp->getTypeID())))) {
-      return failure();
-    }
+    bool is_supported =
+        supported_kernel_ops_.contains(op->getName().stripDialect()) ||
+        TF::TPUEmbeddingOpsRegistry::Global().GetOpsTypeIds().contains(
+            abstractOp->getTypeID());
+    if (!is_supported) return failure();
+
+    if (HasUnsupportedFallbackTypes(op)) return failure();
 
     return hlo::Tf2XlaRewriter::RewriteOp(op, rewriter, device_type_);
   }
 
  private:
   std::string device_type_;
-  bool prefer_tf2xla_;
-  bool use_tf2xla_hlo_importer_;
+  bool is_backend_registered_ = false;
+  llvm::DenseSet<OperationName> mlir_native_ops_;
+  llvm::StringSet<> supported_kernel_ops_;
 };
 
 bool ShouldRefineTypeTo(Type original_ty, Type updated_ty) {
@@ -229,11 +263,9 @@ Tf2XlaTypeConverter::Tf2XlaTypeConverter() {
 void PopulateLegalizeTfWithTf2XlaPatterns(llvm::StringRef device_type,
                                           RewritePatternSet& patterns,
                                           MLIRContext* ctx,
-                                          Tf2XlaTypeConverter& converter,
-                                          bool prefer_tf2xla) {
+                                          Tf2XlaTypeConverter& converter) {
   patterns.add<TypePropagator>(ctx);
-  patterns.add<Tf2XlaRewritePattern>(ctx, converter, device_type.str(),
-                                     prefer_tf2xla);
+  patterns.add<Tf2XlaRewritePattern>(ctx, converter, device_type.str());
 }
 
 }  // end namespace mhlo

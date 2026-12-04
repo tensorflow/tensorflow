@@ -34,6 +34,7 @@ limitations under the License.
 #include "mlir/Support/LogicalResult.h"  // from @llvm-project
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"  // from @llvm-project
 #include "tensorflow/compiler/mlir/op_or_arg_name_mapper.h"
+#include "tensorflow/compiler/mlir/tensorflow/ir/tf_executor.h"
 #include "tensorflow/compiler/mlir/tensorflow/ir/tf_ops.h"
 #include "tensorflow/compiler/mlir/tensorflow/ir/tf_remaining_ops.h"
 #include "tensorflow/compiler/mlir/tensorflow/utils/serialize_mlir_module_utils.h"
@@ -43,10 +44,10 @@ namespace mlir {
 namespace TF {
 namespace {
 
-// Returns true if the given op is TF/XLA communication op in the old bridge.
+// Returns true if the given op is a TF/XLA communication op.
 bool IsCommunicationOp(Operation* op) {
-  return isa<TF::XlaHostComputeOp, TF::XlaSendToHostOp, TF::XlaRecvFromHostOp>(
-      op);
+  return isa<TF::_XlaHostComputeMlirOp, TF::XlaHostComputeOp,
+             TF::XlaSendToHostOp, TF::XlaRecvFromHostOp>(op);
 }
 
 // Returns true if the given op is one of ops supported to have communication
@@ -74,9 +75,8 @@ class RewriteXlaHostComputeMlir
   LogicalResult matchAndRewrite(TF::_XlaHostComputeMlirOp op,
                                 PatternRewriter& rewriter) const override {
     if (op.getManualSharding()) {
-      // This rewrite does not support manual_sharding. It is expected that the
-      // _XlaHostComputeMlirOp registered as an MlirXlaOpKernel will handle this
-      // case later once the XlaBuilder graph reaches it.
+      // This rewrite does not support manual_sharding; the XLA op kernel
+      // handles it directly during compilation.
       return failure();
     }
 
@@ -221,11 +221,24 @@ LogicalResult SetTokenInputAttrs(ModuleOp module) {
     worklist.pop_back();
 
     Region* region = op->getParentRegion();
+    Operation* parent = region->getParentOp();
+    if (auto island = dyn_cast<tf_executor::IslandOp>(parent);
+        island && island.WrapsSingleOp()) {
+      if (ops_with_tokens.insert(island).second) {
+        worklist.push_back(island);
+      }
+      continue;
+    }
+
     regions_with_token.insert(region);
+
+    if (isa<tf_executor::GraphOp>(parent) &&
+        isa<func::FuncOp>(parent->getParentOp())) {
+      parent = parent->getParentOp();
+    }
 
     // If the parent is not a FuncOp, then add the parent op containing a region
     // to worklist.
-    Operation* parent = region->getParentOp();
     if (!isa<func::FuncOp>(parent)) {
       if (ops_with_tokens.insert(parent).second) {
         worklist.push_back(parent);
@@ -251,21 +264,28 @@ LogicalResult SetTokenInputAttrs(ModuleOp module) {
     // Initialize the token with the special argument token. This gets mapped to
     // input token in the parent op or a new token for the entry computation.
     auto token = StringAttr::get(ctx, tensorflow::kXlaTokenArgNodeName);
-    for (Operation& op : region->getOps()) {
+    for (Operation& raw_op : region->getOps()) {
       // Only communication related ops that needs to have token should have the
       // extra attribute.
-      if (!ops_with_tokens.contains(&op)) continue;
+      if (!ops_with_tokens.contains(&raw_op)) continue;
 
-      if (!IsCommunicationOp(&op) && !SupportsCommunicationComputation(&op)) {
-        return op.emitOpError(
+      Operation* op = &raw_op;
+      if (auto island = dyn_cast<tf_executor::IslandOp>(raw_op);
+          island && island.WrapsSingleOp()) {
+        op = &island.GetBody().front();
+      }
+
+      if (!IsCommunicationOp(op) && !SupportsCommunicationComputation(op)) {
+        return op->emitOpError(
             "does not support subcomputations with tf/xla communication ops");
       }
 
-      op.setAttr(tensorflow::kXlaTokenInputNodesAttrName,
-                 ArrayAttr::get(ctx, {token}));
+      op->setAttr(tensorflow::kXlaTokenInputNodesAttrName,
+                  ArrayAttr::get(ctx, {token}));
 
-      auto node_name = StringAttr::get(ctx, name_mapper.GetUniqueName(&op));
-      op.setAttr(tensorflow::kXlaOriginalOutsideCompilationNodeName, node_name);
+      auto node_name = StringAttr::get(ctx, name_mapper.GetUniqueName(op));
+      op->setAttr(tensorflow::kXlaOriginalOutsideCompilationNodeName,
+                  node_name);
       token = node_name;
     }
   }

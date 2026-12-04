@@ -12,8 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 // ==============================================================================
-// RUN: tf-opt %s --test-tf-lower-tf --xla-legalize-tf | \
-// RUN: mlir-hlo-opt \
+// RUN: mlir-hlo-opt %s --chlo-legalize-to-hlo \
 // RUN: --hlo-legalize-to-stablehlo=allow-xla-features \
 // RUN: --stablehlo-legalize-to-linalg \
 // RUN: --empty-tensor-to-alloc-tensor \
@@ -28,6 +27,6 @@
 // CHECK-LABEL: @isinf
 func.func @isinf(%arg0: tensor<?xf32>) -> tensor<?xi1> {
   // CHECK-NOT: shape
-  %0 = "tf.IsInf"(%arg0) : (tensor<?xf32>) -> tensor<?xi1>
+  %0 = chlo.is_inf %arg0 : tensor<?xf32> -> tensor<?xi1>
   func.return %0 : tensor<?xi1>
 }
