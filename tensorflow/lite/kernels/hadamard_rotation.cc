@@ -127,6 +127,13 @@ TfLiteStatus Prepare(TfLiteContext* context, TfLiteNode* node) {
     const uint8_t* buffer =
         reinterpret_cast<const uint8_t*>(node->custom_initial_data);
     const size_t length = node->custom_initial_data_size;
+    // The payload comes straight out of the model file, so it is untrusted.
+    TF_LITE_ENSURE_MSG(
+        context,
+        buffer != nullptr &&
+            flexbuffers::VerifyBuffer(buffer, length,
+                                      /*reuse_tracker=*/nullptr),
+        "HadamardRotation: invalid flexbuffer in custom_initial_data.");
     auto flexbuffer_map = flexbuffers::GetRoot(buffer, length).AsMap();
     int32_t hadamard_size = flexbuffer_map["hadamard_size"].AsInt32();
     std::vector<int> vec;

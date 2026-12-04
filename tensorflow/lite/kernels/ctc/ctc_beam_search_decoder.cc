@@ -43,6 +43,14 @@ typedef struct {
 
 void* Init(TfLiteContext* context, const char* buffer, size_t length) {
   TFLITE_CHECK(buffer != nullptr);
+  // The payload comes straight out of the model file, so it is untrusted.
+  if (!flexbuffers::VerifyBuffer(reinterpret_cast<const uint8_t*>(buffer),
+                                 length, /*reuse_tracker=*/nullptr)) {
+    TF_LITE_KERNEL_LOG(context,
+                       "CTCBeamSearchDecoder: invalid flexbuffer in "
+                       "custom_options.");
+    return TfLiteKernelInitFailed();
+  }
   const uint8_t* buffer_t = reinterpret_cast<const uint8_t*>(buffer);
   const flexbuffers::Map& m = flexbuffers::GetRoot(buffer_t, length).AsMap();
 

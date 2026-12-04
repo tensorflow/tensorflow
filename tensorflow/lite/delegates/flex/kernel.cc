@@ -240,6 +240,13 @@ class OpNode {
     }
     // The flexbuffer contains a vector where the first elements is the
     // op name and the second is a serialized NodeDef.
+    // The payload comes straight out of the model file, so it is untrusted.
+    if (!flexbuffers::VerifyBuffer(
+            reinterpret_cast<const uint8_t*>(custom_initial_data),
+            custom_initial_data_size, /*reuse_tracker=*/nullptr)) {
+      return absl::InternalError(
+          "Invalid flexbuffer in flex op custom data");
+    }
     const flexbuffers::Vector& v =
         flexbuffers::GetRoot(
             reinterpret_cast<const uint8_t*>(custom_initial_data),

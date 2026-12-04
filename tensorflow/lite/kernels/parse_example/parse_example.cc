@@ -713,6 +713,13 @@ template <Version version>
 TfLiteStatus PrepareParseExample(TfLiteContext* context, TfLiteNode* node) {
   OpData* data = reinterpret_cast<OpData*>(node->user_data);
   TF_LITE_ENSURE(context, node->custom_initial_data);
+  // The payload comes straight out of the model file, so it is untrusted.
+  TF_LITE_ENSURE_MSG(
+      context,
+      flexbuffers::VerifyBuffer(
+          reinterpret_cast<const uint8_t*>(node->custom_initial_data),
+          node->custom_initial_data_size, /*reuse_tracker=*/nullptr),
+      "ParseExample: invalid flexbuffer in custom_initial_data.");
   data->config.dense.clear();
   data->config.sparse.clear();
   data->got.dense_values.clear();

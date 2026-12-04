@@ -85,6 +85,13 @@ TfLiteStatus KVCachePrepare(TfLiteContext* context, TfLiteNode* node) {
     const uint8_t* buffer =
         reinterpret_cast<const uint8_t*>(node->custom_initial_data);
     const size_t length = node->custom_initial_data_size;
+    // The payload comes straight out of the model file, so it is untrusted.
+    TF_LITE_ENSURE_MSG(
+        context,
+        buffer != nullptr &&
+            flexbuffers::VerifyBuffer(buffer, length,
+                                      /*reuse_tracker=*/nullptr),
+        "KVCache: invalid flexbuffer in custom_initial_data.");
     auto flexbuffer_map = flexbuffers::GetRoot(buffer, length).AsMap();
     int32_t max_num_entries = flexbuffer_map["kv_cache_max"].AsInt32();
     int32_t num_layers = flexbuffer_map["num_layers"].AsInt32();
