@@ -20,8 +20,10 @@ limitations under the License.
 
 #include "absl/base/nullability.h"
 #include "absl/status/status.h"
+#include "absl/status/statusor.h"
 #include "absl/strings/cord.h"
 #include "absl/strings/string_view.h"
+#include "xla/pjrt/pjrt_relocatable.h"
 #include "xla/python/ifrt/compiler.h"
 #include "xla/python/ifrt/device_list.h"
 #include "xla/python/ifrt/executable.h"
@@ -65,6 +67,19 @@ class PjRtCompiler final : public RTTIExtends<PjRtCompiler, Compiler> {
       const absl::Cord& serialized,
       absl_nullable std::unique_ptr<DeserializeExecutableOptions> options)
       override;
+
+  // PjRt-specific methods.
+
+  // Compiles program to a PjRtRelocatable. This is a helper method for
+  // downstream users that want to use relocatables and are OK depending
+  // on a PjRtCompiler being available. Implements a similar interface to
+  // PjRtPhaseCompiler::CompileToRelocatable. See the definition of
+  // PjRtPhaseCompiler for more details about the arguments, such as
+  // is_entrypoint.
+  absl::StatusOr<std::unique_ptr<xla::PjRtRelocatable>> CompileToRelocatable(
+      std::unique_ptr<Program> program, const Topology& topology,
+      std::unique_ptr<CompileOptions> options, absl::string_view name,
+      bool is_entrypoint);
 
   static char ID;  // NOLINT
 

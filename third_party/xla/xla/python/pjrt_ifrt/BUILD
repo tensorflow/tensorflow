@@ -689,6 +689,42 @@ cc_library(
     ],
 )
 
+xla_cc_test(
+    name = "pjrt_compiler_test",
+    size = "small",
+    srcs = ["pjrt_compiler_test.cc"],
+    deps = [
+        ":pjrt_ifrt",
+        ":xla_ifrt",
+        "//xla:shape_util",
+        "//xla:util",
+        "//xla:xla_data_proto_cc",
+        "//xla/hlo/builder:xla_computation",
+        "//xla/pjrt:maybe_owning_mlir_module",
+        "//xla/pjrt:pjrt_client",
+        "//xla/pjrt:pjrt_common",
+        "//xla/pjrt:pjrt_compiler",
+        "//xla/pjrt:pjrt_device_description",
+        "//xla/pjrt:pjrt_executable",
+        "//xla/pjrt:pjrt_layout",
+        "//xla/pjrt:pjrt_relocatable",
+        "//xla/python/ifrt",
+        "//xla/python/ifrt:attribute_map",
+        "//xla/python/ifrt:mock",
+        "//xla/python/ifrt:rtti",
+        "//xla/python/ifrt/hlo:hlo_program",
+        "//xla/tsl/concurrency:ref_count",
+        "@com_google_absl//absl/base:no_destructor",
+        "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/types:span",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
 cc_library(
     name = "pjrt_cpu_client_test_lib",
     testonly = True,
