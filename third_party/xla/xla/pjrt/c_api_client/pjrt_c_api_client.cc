@@ -28,6 +28,7 @@ limitations under the License.
 
 #include "absl/algorithm/container.h"
 #include "absl/base/attributes.h"
+#include "absl/base/call_once.h"
 #include "absl/cleanup/cleanup.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/inlined_vector.h"
@@ -5243,6 +5244,97 @@ PjRtCApiCompiler::DeserializePjRtTopologyDescription(
                                                        /*owned=*/true);
 }
 
+namespace {
+
+ABSL_ATTRIBUTE_NO_SANITIZE_CFI
+absl::StatusOr<std::unique_ptr<PjRtPhaseCompiler>> CreateCApiPhaseCompiler(
+    const PJRT_Api* c_api) {
+  auto phase_compile_extension =
+      pjrt::FindExtension<PJRT_PhaseCompile_Extension>(
+          c_api, PJRT_Extension_Type::PJRT_Extension_Type_PhaseCompile);
+  if (phase_compile_extension == nullptr) {
+    return absl::UnimplementedError("Phase compile extension not found");
+  }
+  if (phase_compile_extension->base.struct_size <
+      PJRT_STRUCT_SIZE(PJRT_PhaseCompile_Extension,
+                       phase_compile_c_buffers_destroy)) {
+    return absl::UnimplementedError(
+        absl::StrCat("PJRT_PhaseCompile_Extension struct_size (",
+                     phase_compile_extension->base.struct_size,
+                     ") is smaller than minimum required size (",
+                     PJRT_STRUCT_SIZE(PJRT_PhaseCompile_Extension,
+                                      phase_compile_c_buffers_destroy),
+                     ")."));
+  }
+
+  // Ensure all mandatory v1 callbacks are defined before exposing the phase
+  // compiler.
+  const struct {
+    bool present;
+    absl::string_view name;
+  } required_v1_callbacks[] = {
+      {phase_compile_extension->phase_compile_get_compiler != nullptr,
+       "phase_compile_get_compiler"},
+      {phase_compile_extension->phase_compile_destroy_compiler != nullptr,
+       "phase_compile_destroy_compiler"},
+      {phase_compile_extension->phase_compile_run_phases != nullptr,
+       "phase_compile_run_phases"},
+      {phase_compile_extension->phase_compile_get_phase_names != nullptr,
+       "phase_compile_get_phase_names"},
+      {phase_compile_extension->phase_compile_c_buffers_destroy != nullptr,
+       "phase_compile_c_buffers_destroy"},
+  };
+  for (const auto& cb : required_v1_callbacks) {
+    if (!cb.present) {
+      return absl::InternalError(absl::StrCat(
+          cb.name,
+          " callback of the phase compile extension must not be null"));
+    }
+  }
+
+  PJRT_PhaseCompile_Get_Compiler_Args get_compiler_args = {};
+  get_compiler_args.struct_size =
+      PJRT_PhaseCompile_Get_Compiler_Args_STRUCT_SIZE;
+  get_compiler_args.extension_start = nullptr;
+  RETURN_STATUS_IF_PJRT_ERROR(
+      phase_compile_extension->phase_compile_get_compiler(&get_compiler_args),
+      c_api);
+
+  if (get_compiler_args.phase_compiler == nullptr) {
+    return absl::InternalError(
+        "PJRT_PhaseCompile_Get_Compiler returned nullptr");
+  }
+  return std::make_unique<PjRtCApiPhaseCompiler>(
+      c_api, phase_compile_extension, get_compiler_args.phase_compiler);
+}
+
+}  // namespace
+
+PjRtPhaseCompiler* PjRtCApiCompiler::GetOrCreatePhaseCompiler() const {
+  absl::call_once(phase_compiler_once_, [this] {
+    if (c_api_ == nullptr) {
+      return;
+    }
+    absl::StatusOr<std::unique_ptr<PjRtPhaseCompiler>> phase_compiler =
+        CreateCApiPhaseCompiler(c_api_);
+    if (phase_compiler.ok()) {
+      phase_compiler_ = std::move(*phase_compiler);
+    } else {
+      VLOG(1) << "PjRtCApiCompiler::AsPhaseCompiler() unavailable: "
+              << phase_compiler.status();
+    }
+  });
+  return phase_compiler_.get();
+}
+
+PjRtPhaseCompiler* PjRtCApiCompiler::AsPhaseCompiler() {
+  return GetOrCreatePhaseCompiler();
+}
+
+const PjRtPhaseCompiler* PjRtCApiCompiler::AsPhaseCompiler() const {
+  return GetOrCreatePhaseCompiler();
+}
+
 // -------------------------------- API access ---------------------------------
 
 absl::StatusOr<std::unique_ptr<PjRtClient>> GetCApiClient(
@@ -5350,7 +5442,6 @@ absl::StatusOr<std::unique_ptr<PjRtCompiler>> GetCApiCompiler() {
   return true;
 }();
 
-ABSL_ATTRIBUTE_NO_SANITIZE_CFI
 absl::StatusOr<std::unique_ptr<PjRtPhaseCompiler>> GetCApiPhaseCompiler(
     absl::string_view device_type) {
   ABSL_ASSIGN_OR_RETURN(const PJRT_Api* c_api, pjrt::PjrtApi(device_type));
@@ -5358,38 +5449,7 @@ absl::StatusOr<std::unique_ptr<PjRtPhaseCompiler>> GetCApiPhaseCompiler(
     return absl::InternalError(
         absl::StrCat("PJRT C API is nullptr for ", device_type));
   }
-  // Ensure the Phase Compile extension is available and that the
-  // 'phase_compile_get_compiler' and 'phase_compile_destroy_compiler'
-  // callbacks are defined, as they are mandatory for the PjRtCApiPhaseCompiler
-  // to function.
-  auto phase_compile_extension =
-      pjrt::FindExtension<PJRT_PhaseCompile_Extension>(
-          c_api, PJRT_Extension_Type::PJRT_Extension_Type_PhaseCompile);
-  if (phase_compile_extension == nullptr) {
-    return absl::InternalError("Phase compile extension not found");
-  }
-
-  if (phase_compile_extension->phase_compile_get_compiler == nullptr) {
-    return absl::InternalError(
-        "phase_compile_get_compiler callback of the phase compile extension "
-        "must not be null");
-  }
-  if (phase_compile_extension->phase_compile_destroy_compiler == nullptr) {
-    return absl::InternalError(
-        "phase_compile_destroy_compiler callback of the phase compile "
-        "extension must not be null");
-  }
-
-  PJRT_PhaseCompile_Get_Compiler_Args get_compiler_args;
-  get_compiler_args.struct_size =
-      PJRT_PhaseCompile_Get_Compiler_Args_STRUCT_SIZE;
-  get_compiler_args.extension_start = nullptr;
-  RETURN_STATUS_IF_PJRT_ERROR(
-      phase_compile_extension->phase_compile_get_compiler(&get_compiler_args),
-      c_api);
-
-  return std::make_unique<PjRtCApiPhaseCompiler>(
-      c_api, phase_compile_extension, get_compiler_args.phase_compiler);
+  return CreateCApiPhaseCompiler(c_api);
 }
 
 absl::StatusOr<std::unique_ptr<PjRtPhaseCompiler>> GetCApiPhaseCompiler() {

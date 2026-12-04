@@ -27,6 +27,7 @@ limitations under the License.
 #include <vector>
 
 #include "absl/base/attributes.h"
+#include "absl/base/call_once.h"
 #include "absl/base/thread_annotations.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/inlined_vector.h"
@@ -242,8 +243,15 @@ class PjRtCApiCompiler : public PjRtCompiler {
   DeserializePjRtTopologyDescription(
       const std::string& serialized_topology) override;
 
+  PjRtPhaseCompiler* AsPhaseCompiler() override;
+  const PjRtPhaseCompiler* AsPhaseCompiler() const override;
+
  private:
+  PjRtPhaseCompiler* GetOrCreatePhaseCompiler() const;
+
   const PJRT_Api* c_api_;
+  mutable absl::once_flag phase_compiler_once_;
+  mutable std::unique_ptr<PjRtPhaseCompiler> phase_compiler_;
 };
 
 class PjRtCApiTopologyDescription : public PjRtTopologyDescription {

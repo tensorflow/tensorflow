@@ -725,6 +725,35 @@ TEST(PjRtClientTest, CompilerCompileWithoutClientUsesStableHloVersion) {
   EXPECT_NE(executable, nullptr);
 }
 
+TEST(PjRtClientTest,
+     CompilerAsPhaseCompilerReturnsNullptrWithoutCallbacksOrExtension) {
+  // No callbacks registered for phased compilation, so exercises that path.
+  const PJRT_Api* c_api = ::pjrt::cpu_plugin::GetCpuPjrtApi();
+  ASSERT_NE(c_api, nullptr);
+
+  {
+    PjRtCApiCompiler compiler(c_api);
+    EXPECT_EQ(compiler.AsPhaseCompiler(), nullptr);
+    const PjRtCApiCompiler& const_compiler = compiler;
+    EXPECT_EQ(const_compiler.AsPhaseCompiler(), nullptr);
+  }
+
+  // Try a client with no extensions at all.
+  PJRT_Api c_api_no_extension = *c_api;
+  c_api_no_extension.extension_start = nullptr;
+
+  {
+    PjRtCApiCompiler compiler(&c_api_no_extension);
+    EXPECT_EQ(compiler.AsPhaseCompiler(), nullptr);
+    const PjRtCApiCompiler& const_compiler = compiler;
+    EXPECT_EQ(const_compiler.AsPhaseCompiler(), nullptr);
+  }
+
+  // Test a totally null compiler.
+  PjRtCApiCompiler null_compiler(nullptr);
+  EXPECT_EQ(null_compiler.AsPhaseCompiler(), nullptr);
+}
+
 TEST(PjRtClientTest, CompileWorksInplace) {
   SetUpCpuPjRtApi();
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client,
