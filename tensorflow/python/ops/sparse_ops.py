@@ -2685,12 +2685,9 @@ def sparse_tensor_dense_matmul(sp_a,
     # We can do C * D where C is sparse but if we want to do A * B when
     # B is sparse we have to transpose. Since A * B = (B^H * A^H)^H, we
     # conjugate-transpose the result of the swapped call.
-    if adjoint_a != adjoint_b:
-      res = sparse_tensor_dense_matmul(b, sp_a, adjoint_a, adjoint_b)
-    else:
-      res = sparse_tensor_dense_matmul(
-          b, sp_a, adjoint_a=not adjoint_a, adjoint_b=not adjoint_b
-      )
+    res = sparse_tensor_dense_matmul(
+        b, sp_a, adjoint_a=not adjoint_b, adjoint_b=not adjoint_a
+    )
     return array_ops.transpose(res, conjugate=True, name=name)
 
   else:
