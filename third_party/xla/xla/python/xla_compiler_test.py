@@ -78,6 +78,17 @@ class ConstructLiteralTest(parameterized.TestCase):
     np.copyto(array, input_array)
     np.testing.assert_array_equal(np.array(literal), input_array)
 
+  def test_non_native_byte_order_rejected(self, dtype):
+    swapped = np.dtype(dtype).newbyteorder("S")
+    if swapped.isnative:
+      shape = xla_extension.Shape.array_shape(swapped, (2,))
+      self.assertEqual(shape.dimensions(), (2,))
+    else:
+      with self.assertRaisesRegex(
+          xla_extension.JaxRuntimeError, "Non-native byte order"
+      ):
+        xla_extension.Shape.array_shape(swapped, (2,))
+
 
 if __name__ == "__main__":
   absltest.main()

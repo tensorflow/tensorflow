@@ -123,6 +123,11 @@ const CustomDtypes& GetCustomDtypes() {
 }  // namespace
 
 absl::StatusOr<PrimitiveType> DtypeToPrimitiveType(const nb_dtype& np_type) {
+  if (!PyArray_ISNBO(np_type.byteorder())) {
+    return InvalidArgument(
+        "Non-native byte order for NumPy dtype %s (byteorder '%c')",
+        nb::cast<absl::string_view>(nb::repr(np_type)), np_type.byteorder());
+  }
   static auto& builtin_dtypes =
       *new absl::flat_hash_map<std::tuple<char, char, int>, PrimitiveType>({
           {{'?', 'b', 1}, PRED},

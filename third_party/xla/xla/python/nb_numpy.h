@@ -68,6 +68,12 @@ class nb_dtype : public nanobind::object {
     auto* descr = reinterpret_cast<PyArray_Descr*>(ptr());
     return descr->kind;
   }
+
+  /// Single-character code for dtype's byte order ('=', '<', '>', or '|').
+  char byteorder() const {
+    auto* descr = reinterpret_cast<PyArray_Descr*>(ptr());
+    return descr->byteorder;
+  }
 };
 
 class nb_numpy_ndarray : public nanobind::object {
