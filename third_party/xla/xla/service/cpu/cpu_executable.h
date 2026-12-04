@@ -40,6 +40,7 @@ limitations under the License.
 #include "xla/service/cpu/executable.pb.h"
 #include "xla/service/custom_call_status.h"
 #include "xla/service/executable.h"
+#include "xla/service/hlo.pb.h"
 #include "xla/service/hlo_execution_profile.h"
 #include "xla/service/hlo_module_executable.h"
 #include "xla/service/hlo_profile_printer_data.pb.h"
@@ -134,6 +135,17 @@ class CpuExecutable : public HloModuleExecutable {
   const BufferAssignment& buffer_assignment() const { return *assignment_; }
   absl::Span<const ConstantAllocation> constants() const { return constants_; }
 
+  // Sets the buffer assignment proto that `buffer_assignment_proto()` returns.
+  // The compiler only sets it if it embeds debug info in the executable.
+  void set_buffer_assignment_proto(BufferAssignmentProto proto) {
+    buffer_assignment_proto_ = std::move(proto);
+  }
+
+  const BufferAssignmentProto* buffer_assignment_proto() const override {
+    return buffer_assignment_proto_.has_value() ? &*buffer_assignment_proto_
+                                                : nullptr;
+  }
+
   int64_t SizeOfGeneratedCodeInBytes() const override;
 
   absl::Span<const BufferAllocation* absl_nonnull const> GetAllocations()
@@ -210,6 +222,10 @@ class CpuExecutable : public HloModuleExecutable {
   // Buffer assignment for the buffers we need to allocate.
   std::shared_ptr<BufferAssignment> assignment_;
   std::vector<const BufferAllocation*> alloc_ptrs_;
+
+  // Proto form of `assignment_`, exposed through `buffer_assignment_proto()`.
+  // Only set if the compiler embeds debug info in the executable.
+  std::optional<BufferAssignmentProto> buffer_assignment_proto_;
 
   // The LLVM IR, in string format, of the unoptimized module generated for this
   // CpuExecutable. We save a string instead of an llvm::Module* because leaving

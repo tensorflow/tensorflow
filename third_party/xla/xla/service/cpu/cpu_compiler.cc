@@ -1547,6 +1547,8 @@ CpuCompiler::CompileCpuExecutable(std::unique_ptr<HloModule> module,
       *hlo_proto->mutable_buffer_assignment() =
           cpu_executable->buffer_assignment().ToProto();
       StripPayloadFromLiteralProto(*hlo_proto);
+      cpu_executable->set_buffer_assignment_proto(
+          hlo_proto->buffer_assignment());
       cpu_executable->set_hlo_proto(std::move(hlo_proto));
     }
     return cpu_executable;

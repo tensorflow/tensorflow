@@ -563,6 +563,7 @@ absl::StatusOr<std::unique_ptr<GpuExecutable>> GpuExecutable::CreateImpl(
       std::move(thunk_sequence_proto), std::move(params.executable_abi_version),
       std::move(params.cpu_target_machine_options),
       std::move(params.buffer_assignment_proto),
+      params.expose_buffer_assignment_proto,
       std::move(params.buffer_allocations_debug_summary),
       collective_use_minimal_resource, std::move(params.gpu_topology),
       *std::move(module_config_metadata)));
@@ -584,6 +585,7 @@ GpuExecutable::GpuExecutable(
     se::ExecutableAbiVersion executable_abi_version,
     std::optional<xla::cpu::TargetMachineOptions> cpu_target_machine_options,
     BufferAssignmentProto buffer_assignment_proto,
+    bool expose_buffer_assignment_proto,
     std::string buffer_allocations_debug_summary,
     bool collective_use_minimal_resource,
     std::optional<GpuTopology> gpu_topology,
@@ -605,6 +607,7 @@ GpuExecutable::GpuExecutable(
           GatherAllocationPtrs(allocations, thunk_pass_allocations)),
       allocations_(std::move(allocations)),
       buffer_assignment_proto_(std::move(buffer_assignment_proto)),
+      expose_buffer_assignment_proto_(expose_buffer_assignment_proto),
       thunk_pass_allocations_(std::move(thunk_pass_allocations)),
       alias_info_(std::move(alias_info)),
       runtime_debug_options_(std::move(module_config_metadata.debug_options)),
@@ -1616,9 +1619,10 @@ void GpuExecutable::LogChangedAllocationsInBetweenExecutions(
   }
 }
 
-const BufferAssignmentProto& GpuExecutable::buffer_assignment_proto() const {
-  return buffer_assignment_proto_;
+const BufferAssignmentProto* GpuExecutable::buffer_assignment_proto() const {
+  return expose_buffer_assignment_proto_ ? &buffer_assignment_proto_ : nullptr;
 }
+
 absl::Status GpuExecutable::ExecuteThunks(
     const BufferAllocations& buffer_allocations,
     const ServiceExecutableRunOptions* run_options,
