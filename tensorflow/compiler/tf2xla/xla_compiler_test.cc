@@ -15,21 +15,29 @@ limitations under the License.
 
 #include "tensorflow/compiler/tf2xla/xla_compiler.h"
 
+#include <cmath>
+#include <complex>
 #include <cstdint>
 #include <functional>
 #include <initializer_list>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <set>
+#include <string>
 #include <utility>
 #include <vector>
 
 #include <gmock/gmock.h>
+#include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
+#include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
+#include "absl/strings/string_view.h"
+#include "absl/types/span.h"
 #include "mlir/IR/MLIRContext.h"  // from @llvm-project
 #include "tensorflow/cc/framework/ops.h"
 #include "tensorflow/cc/framework/scope.h"
@@ -58,6 +66,7 @@ limitations under the License.
 #include "xla/client/client_library.h"
 #include "xla/client/local_client.h"
 #include "xla/debug_options_flags.h"
+#include "xla/error_spec.h"
 #include "xla/hlo/builder/xla_builder.h"
 #include "xla/hlo/builder/xla_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
@@ -109,7 +118,7 @@ limitations under the License.
 #include "tensorflow/core/platform/test.h"
 #include "tensorflow/core/platform/types.h"
 #include "tensorflow/core/public/version.h"
-#include "tsl/platform/statusor.h"
+#include "tensorflow/core/tpu/tpu_defs.h"
 
 namespace tensorflow {
 
@@ -2518,5 +2527,565 @@ TEST_F(XlaCompilerTest,
   EXPECT_FALSE(tanh->has_sharding());
 }
 
+using ::absl_testing::StatusIs;
+using ::testing::HasSubstr;
+
+struct SingleOpSpec {
+  NodeDef node_def;
+  std::vector<XlaCompiler::Argument> args;
+  std::vector<DataType> output_dtypes;
+};
+
+XlaCompiler::Argument MakeParameterArg(DataType type,
+                                       const TensorShape& shape) {
+  XlaCompiler::Argument arg;
+  arg.kind = XlaCompiler::Argument::kParameter;
+  arg.type = type;
+  arg.shape = shape;
+  return arg;
+}
+
+absl::Status CompileSingleOpSpec(XlaCompiler* compiler,
+                                 const SingleOpSpec& spec,
+                                 XlaCompiler::CompilationResult* result) {
+  XlaCompiler::SingleOpCompileArgument single_op_arg;
+  single_op_arg.node_def = spec.node_def;
+  single_op_arg.output_dtypes = spec.output_dtypes;
+  XlaCompiler::CompileOptions compile_options;
+  compile_options.always_return_tuple = false;
+  return compiler->CompileSingleOp(compile_options, single_op_arg, spec.args,
+                                   result);
+}
+
+absl::StatusOr<xla::Literal> CompileAndExecuteSingleOp(
+    XlaCompiler* compiler, xla::Client* client, const SingleOpSpec& spec,
+    absl::Span<const xla::Literal* const> inputs) {
+  XlaCompiler::CompilationResult result;
+  TF_RETURN_IF_ERROR(CompileSingleOpSpec(compiler, spec, &result));
+  std::vector<std::unique_ptr<xla::GlobalData>> owned_data;
+  std::vector<xla::GlobalData*> raw_data;
+  owned_data.reserve(inputs.size());
+  raw_data.reserve(inputs.size());
+  for (const xla::Literal* input : inputs) {
+    TF_ASSIGN_OR_RETURN(std::unique_ptr<xla::GlobalData> buffer,
+                        client->TransferToServer(*input));
+    raw_data.push_back(buffer.get());
+    owned_data.push_back(std::move(buffer));
+  }
+  TF_ASSIGN_OR_RETURN(std::unique_ptr<xla::GlobalData> output,
+                      client->Execute(*result.computation, raw_data));
+  return client->Transfer(*output);
+}
+
+SingleOpSpec MakeValidComplexPartSpec(absl::string_view op_name) {
+  SingleOpSpec spec;
+  CHECK_OK(NodeDefBuilder("complex_part", op_name)
+               .Input(FakeInput(DT_COMPLEX128))
+               .Attr("T", DT_COMPLEX128)
+               .Attr("Tout", DT_FLOAT)
+               .Finalize(&spec.node_def));
+  spec.args = {MakeParameterArg(DT_COMPLEX128, TensorShape({2}))};
+  spec.output_dtypes = {DT_FLOAT};
+  return spec;
+}
+
+SingleOpSpec MakeValidReluGradSpec() {
+  SingleOpSpec spec;
+  CHECK_OK(NodeDefBuilder("relu_grad", "ReluGrad")
+               .Input(FakeInput(DT_FLOAT))
+               .Input(FakeInput(DT_FLOAT))
+               .Attr("T", DT_FLOAT)
+               .Finalize(&spec.node_def));
+  spec.args = {MakeParameterArg(DT_FLOAT, TensorShape({2, 2})),
+               MakeParameterArg(DT_FLOAT, TensorShape({2, 2}))};
+  spec.output_dtypes = {DT_FLOAT};
+  return spec;
+}
+
+SingleOpSpec MakeValidUnarySpec(absl::string_view op_name, DataType dtype,
+                                const TensorShape& shape) {
+  SingleOpSpec spec;
+  CHECK_OK(NodeDefBuilder("unary_op", op_name)
+               .Input(FakeInput(dtype))
+               .Attr("T", dtype)
+               .Finalize(&spec.node_def));
+  spec.args = {MakeParameterArg(dtype, shape)};
+  spec.output_dtypes = {dtype};
+  return spec;
+}
+
+TEST_F(XlaCompilerTest, RealAndImagConvertToRequestedOutputType) {
+  XlaCompiler compiler(DefaultOptions());
+  const SingleOpSpec real_to_float = MakeValidComplexPartSpec("Real");
+  xla::Literal input = xla::LiteralUtil::CreateR1<std::complex<double>>(
+      {std::complex<double>(1.5, -2.5), std::complex<double>(-3.25, 4.75)});
+
+  TF_ASSERT_OK_AND_ASSIGN(
+      xla::Literal real_f32,
+      CompileAndExecuteSingleOp(&compiler, client_, real_to_float, {&input}));
+  EXPECT_EQ(real_f32.shape().element_type(), xla::F32);
+  EXPECT_TRUE(xla::LiteralTestUtil::Equal(
+      xla::LiteralUtil::CreateR1<float>({1.5f, -3.25f}), real_f32));
+
+  const SingleOpSpec imag_to_float = MakeValidComplexPartSpec("Imag");
+  TF_ASSERT_OK_AND_ASSIGN(
+      xla::Literal imag_f32,
+      CompileAndExecuteSingleOp(&compiler, client_, imag_to_float, {&input}));
+  EXPECT_EQ(imag_f32.shape().element_type(), xla::F32);
+  EXPECT_TRUE(xla::LiteralTestUtil::Equal(
+      xla::LiteralUtil::CreateR1<float>({-2.5f, 4.75f}), imag_f32));
+
+  // Mutate only Tout and output_dtypes to DT_DOUBLE to verify full-precision
+  // output is preserved when requested.
+  SingleOpSpec real_to_double = real_to_float;
+  (*real_to_double.node_def.mutable_attr())["Tout"].set_type(DT_DOUBLE);
+  real_to_double.output_dtypes = {DT_DOUBLE};
+  TF_ASSERT_OK_AND_ASSIGN(
+      xla::Literal real_f64,
+      CompileAndExecuteSingleOp(&compiler, client_, real_to_double, {&input}));
+  EXPECT_EQ(real_f64.shape().element_type(), xla::F64);
+  EXPECT_TRUE(xla::LiteralTestUtil::Equal(
+      xla::LiteralUtil::CreateR1<double>({1.5, -3.25}), real_f64));
+}
+
+TEST_F(XlaCompilerTest, ReluAndReluGradKernelsExecuteAndValidate) {
+  XlaCompiler compiler(DefaultOptions());
+
+  const SingleOpSpec relu_spec =
+      MakeValidUnarySpec("Relu", DT_FLOAT, TensorShape({3}));
+  xla::Literal activations_in =
+      xla::LiteralUtil::CreateR1<float>({-2.0f, 0.0f, 8.0f});
+  TF_ASSERT_OK_AND_ASSIGN(
+      xla::Literal relu_out,
+      CompileAndExecuteSingleOp(&compiler, client_, relu_spec,
+                                {&activations_in}));
+  EXPECT_TRUE(xla::LiteralTestUtil::Equal(
+      xla::LiteralUtil::CreateR1<float>({0.0f, 0.0f, 8.0f}), relu_out));
+
+  SingleOpSpec relu6_spec = relu_spec;
+  relu6_spec.node_def.set_op("Relu6");
+  TF_ASSERT_OK_AND_ASSIGN(
+      xla::Literal relu6_out,
+      CompileAndExecuteSingleOp(&compiler, client_, relu6_spec,
+                                {&activations_in}));
+  EXPECT_TRUE(xla::LiteralTestUtil::Equal(
+      xla::LiteralUtil::CreateR1<float>({0.0f, 0.0f, 6.0f}), relu6_out));
+
+  const SingleOpSpec grad_baseline = MakeValidReluGradSpec();
+  xla::Literal gradients =
+      xla::LiteralUtil::CreateR2<float>({{1.0f, 2.0f}, {3.0f, 4.0f}});
+  xla::Literal features =
+      xla::LiteralUtil::CreateR2<float>({{-1.0f, 0.0f}, {0.5f, 2.0f}});
+  TF_ASSERT_OK_AND_ASSIGN(
+      xla::Literal actual,
+      CompileAndExecuteSingleOp(&compiler, client_, grad_baseline,
+                                {&gradients, &features}));
+  xla::Literal expected =
+      xla::LiteralUtil::CreateR2<float>({{0.0f, 0.0f}, {3.0f, 4.0f}});
+  EXPECT_TRUE(xla::LiteralTestUtil::Equal(expected, actual));
+
+  SingleOpSpec mismatched_features = grad_baseline;
+  mismatched_features.args[1].shape = TensorShape({4});
+  XlaCompiler::CompilationResult result;
+  EXPECT_THAT(
+      CompileSingleOpSpec(&compiler, mismatched_features, &result),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("Inputs to ReluGrad must have the same size")));
+}
+
+TEST_F(XlaCompilerTest, SelectPreventGradientAndIfftExecute) {
+  XlaCompiler compiler(DefaultOptions());
+
+  SingleOpSpec select_spec;
+  TF_ASSERT_OK(NodeDefBuilder("select", "Select")
+                   .Input(FakeInput(DT_BOOL))
+                   .Input(FakeInput(DT_FLOAT))
+                   .Input(FakeInput(DT_FLOAT))
+                   .Attr("T", DT_FLOAT)
+                   .Finalize(&select_spec.node_def));
+  select_spec.args = {MakeParameterArg(DT_BOOL, TensorShape({2})),
+                      MakeParameterArg(DT_FLOAT, TensorShape({2, 2})),
+                      MakeParameterArg(DT_FLOAT, TensorShape({2, 2}))};
+  select_spec.output_dtypes = {DT_FLOAT};
+
+  xla::Literal cond = xla::LiteralUtil::CreateR1<bool>({true, false});
+  xla::Literal then_val =
+      xla::LiteralUtil::CreateR2<float>({{1.0f, 2.0f}, {3.0f, 4.0f}});
+  xla::Literal else_val =
+      xla::LiteralUtil::CreateR2<float>({{10.0f, 20.0f}, {30.0f, 40.0f}});
+  TF_ASSERT_OK_AND_ASSIGN(
+      xla::Literal selected,
+      CompileAndExecuteSingleOp(&compiler, client_, select_spec,
+                                {&cond, &then_val, &else_val}));
+  EXPECT_TRUE(xla::LiteralTestUtil::Equal(
+      xla::LiteralUtil::CreateR2<float>({{1.0f, 2.0f}, {30.0f, 40.0f}}),
+      selected));
+
+  SingleOpSpec prevent_grad =
+      MakeValidUnarySpec("PreventGradient", DT_FLOAT, TensorShape({2}));
+  xla::Literal vec = xla::LiteralUtil::CreateR1<float>({3.5f, -7.0f});
+  TF_ASSERT_OK_AND_ASSIGN(
+      xla::Literal forwarded,
+      CompileAndExecuteSingleOp(&compiler, client_, prevent_grad, {&vec}));
+  EXPECT_TRUE(xla::LiteralTestUtil::Equal(vec, forwarded));
+
+  SingleOpSpec ifft_spec;
+  TF_ASSERT_OK(NodeDefBuilder("ifft", "IFFT")
+                   .Input(FakeInput(DT_COMPLEX64))
+                   .Attr("Tcomplex", DT_COMPLEX64)
+                   .Finalize(&ifft_spec.node_def));
+  ifft_spec.args = {MakeParameterArg(DT_COMPLEX64, TensorShape({2}))};
+  ifft_spec.output_dtypes = {DT_COMPLEX64};
+  xla::Literal freq = xla::LiteralUtil::CreateR1<std::complex<float>>(
+      {std::complex<float>(3.0f, 0.0f), std::complex<float>(-1.0f, 0.0f)});
+  TF_ASSERT_OK_AND_ASSIGN(
+      xla::Literal time_signal,
+      CompileAndExecuteSingleOp(&compiler, client_, ifft_spec, {&freq}));
+  EXPECT_TRUE(xla::LiteralTestUtil::Near(
+      xla::LiteralUtil::CreateR1<std::complex<float>>(
+          {std::complex<float>(1.0f, 0.0f), std::complex<float>(2.0f, 0.0f)}),
+      time_signal, xla::ErrorSpec(1e-5f)));
+}
+
+TEST_F(XlaCompilerTest, UnaryMathKernelsExecute) {
+  XlaCompiler compiler(DefaultOptions());
+
+  const SingleOpSpec reciprocal_spec =
+      MakeValidUnarySpec("Reciprocal", DT_FLOAT, TensorShape({2}));
+  xla::Literal recip_in = xla::LiteralUtil::CreateR1<float>({2.0f, -4.0f});
+  TF_ASSERT_OK_AND_ASSIGN(
+      xla::Literal recip_out,
+      CompileAndExecuteSingleOp(&compiler, client_, reciprocal_spec,
+                                {&recip_in}));
+  EXPECT_TRUE(xla::LiteralTestUtil::Near(
+      xla::LiteralUtil::CreateR1<float>({0.5f, -0.25f}), recip_out,
+      xla::ErrorSpec(1e-5f)));
+
+  XlaCompiler::Options tpu_options = DefaultOptions();
+  tpu_options.device_type = DeviceType(DEVICE_TPU_XLA_JIT);
+  XlaCompiler tpu_compiler(tpu_options);
+  const SingleOpSpec int_reciprocal_spec =
+      MakeValidUnarySpec("Reciprocal", DT_INT64, TensorShape({3}));
+  xla::Literal int_recip_in = xla::LiteralUtil::CreateR1<int64_t>({1, -1, 2});
+  TF_ASSERT_OK_AND_ASSIGN(
+      xla::Literal int_recip_out,
+      CompileAndExecuteSingleOp(&tpu_compiler, client_, int_reciprocal_spec,
+                                {&int_recip_in}));
+  EXPECT_TRUE(xla::LiteralTestUtil::Equal(
+      xla::LiteralUtil::CreateR1<int64_t>({1, -1, 0}), int_recip_out));
+
+  SingleOpSpec sigmoid_spec = reciprocal_spec;
+  sigmoid_spec.node_def.set_op("Sigmoid");
+  xla::Literal zero_and_inf = xla::LiteralUtil::CreateR1<float>(
+      {0.0f, std::numeric_limits<float>::infinity()});
+  TF_ASSERT_OK_AND_ASSIGN(
+      xla::Literal sigmoid_out,
+      CompileAndExecuteSingleOp(&compiler, client_, sigmoid_spec,
+                                {&zero_and_inf}));
+  EXPECT_TRUE(xla::LiteralTestUtil::Near(
+      xla::LiteralUtil::CreateR1<float>({0.5f, 1.0f}), sigmoid_out,
+      xla::ErrorSpec(1e-5f)));
+
+  const SingleOpSpec acosh_spec =
+      MakeValidUnarySpec("Acosh", DT_COMPLEX64, TensorShape({2}));
+  xla::Literal acosh_in = xla::LiteralUtil::CreateR1<std::complex<float>>(
+      {std::complex<float>(0.0f, 0.2f), std::complex<float>(0.4f, 0.5f)});
+  TF_ASSERT_OK_AND_ASSIGN(
+      xla::Literal acosh_out,
+      CompileAndExecuteSingleOp(&compiler, client_, acosh_spec, {&acosh_in}));
+  EXPECT_TRUE(xla::LiteralTestUtil::Near(
+      xla::LiteralUtil::CreateR1<std::complex<float>>(
+          {std::acosh(std::complex<float>(0.0f, 0.2f)),
+           std::acosh(std::complex<float>(0.4f, 0.5f))}),
+      acosh_out, xla::ErrorSpec(1e-4f)));
+}
+
+SingleOpSpec MakeValidGatherSpec() {
+  SingleOpSpec spec;
+  CHECK_OK(NodeDefBuilder("gather", "Gather")
+               .Input(FakeInput(DT_FLOAT))
+               .Input(FakeInput(DT_INT32))
+               .Attr("Tparams", DT_FLOAT)
+               .Attr("Tindices", DT_INT32)
+               .Attr("validate_indices", true)
+               .Finalize(&spec.node_def));
+  spec.args = {MakeParameterArg(DT_FLOAT, TensorShape({3, 2})),
+               MakeParameterArg(DT_INT32, TensorShape({2}))};
+  spec.output_dtypes = {DT_FLOAT};
+  return spec;
+}
+
+SingleOpSpec MakeValidMaxPool3DGradSpec() {
+  SingleOpSpec spec;
+  CHECK_OK(NodeDefBuilder("max_pool3d_grad", "MaxPool3DGrad")
+               .Input(FakeInput(DT_FLOAT))
+               .Input(FakeInput(DT_FLOAT))
+               .Input(FakeInput(DT_FLOAT))
+               .Attr("ksize", std::vector<int32_t>{1, 1, 1, 2, 1})
+               .Attr("strides", std::vector<int32_t>{1, 1, 1, 2, 1})
+               .Attr("padding", "VALID")
+               .Attr("data_format", "NDHWC")
+               .Attr("TInput", DT_FLOAT)
+               .Attr("T", DT_FLOAT)
+               .Finalize(&spec.node_def));
+  spec.args = {MakeParameterArg(DT_FLOAT, TensorShape({1, 1, 1, 2, 1})),
+               MakeParameterArg(DT_FLOAT, TensorShape({1, 1, 1, 1, 1})),
+               MakeParameterArg(DT_FLOAT, TensorShape({1, 1, 1, 1, 1}))};
+  spec.output_dtypes = {DT_FLOAT};
+  return spec;
+}
+
+SingleOpSpec MakeValidXlaDotSpec() {
+  xla::DotDimensionNumbers dnums;
+  dnums.add_lhs_contracting_dimensions(1);
+  dnums.add_rhs_contracting_dimensions(0);
+  xla::PrecisionConfig precision_config;
+
+  SingleOpSpec spec;
+  CHECK_OK(NodeDefBuilder("xla_dot", "XlaDot")
+               .Input(FakeInput(DT_FLOAT))
+               .Input(FakeInput(DT_FLOAT))
+               .Attr("T", DT_FLOAT)
+               .Attr("dimension_numbers", dnums.SerializeAsString())
+               .Attr("precision_config", precision_config.SerializeAsString())
+               .Finalize(&spec.node_def));
+  spec.args = {MakeParameterArg(DT_FLOAT, TensorShape({1, 2})),
+               MakeParameterArg(DT_FLOAT, TensorShape({2, 1}))};
+  spec.output_dtypes = {DT_FLOAT};
+  return spec;
+}
+
+SingleOpSpec MakeValidEinsumSpec() {
+  SingleOpSpec spec;
+  CHECK_OK(NodeDefBuilder("einsum", "Einsum")
+               .Input(FakeInput(2, DT_FLOAT))
+               .Attr("equation", "ij,jk->ik")
+               .Attr("N", 2)
+               .Attr("T", DT_FLOAT)
+               .Finalize(&spec.node_def));
+  spec.args = {MakeParameterArg(DT_FLOAT, TensorShape({1, 2})),
+               MakeParameterArg(DT_FLOAT, TensorShape({2, 1}))};
+  spec.output_dtypes = {DT_FLOAT};
+  return spec;
+}
+
+SingleOpSpec MakeValidUnaryEinsumSpec() {
+  SingleOpSpec spec;
+  CHECK_OK(NodeDefBuilder("unary_einsum", "Einsum")
+               .Input(FakeInput(1, DT_FLOAT))
+               .Attr("equation", "ij->ji")
+               .Attr("N", 1)
+               .Attr("T", DT_FLOAT)
+               .Finalize(&spec.node_def));
+  spec.args = {MakeParameterArg(DT_FLOAT, TensorShape({2, 3}))};
+  spec.output_dtypes = {DT_FLOAT};
+  return spec;
+}
+
+SingleOpSpec MakeValidXlaEinsumSpec() {
+  SingleOpSpec spec;
+  CHECK_OK(NodeDefBuilder("xla_einsum", "XlaEinsum")
+               .Input(FakeInput(DT_FLOAT))
+               .Input(FakeInput(DT_FLOAT))
+               .Attr("equation", "ij,jk->ik")
+               .Attr("T", DT_FLOAT)
+               .Finalize(&spec.node_def));
+  spec.args = {MakeParameterArg(DT_FLOAT, TensorShape({1, 2})),
+               MakeParameterArg(DT_FLOAT, TensorShape({2, 1}))};
+  spec.output_dtypes = {DT_FLOAT};
+  return spec;
+}
+
+TEST_F(XlaCompilerTest, GatherValidatesParamsRank) {
+  XlaCompiler compiler(DefaultOptions());
+  const SingleOpSpec baseline = MakeValidGatherSpec();
+
+  xla::Literal params = xla::LiteralUtil::CreateR2<float>(
+      {{10.0f, 20.0f}, {30.0f, 40.0f}, {50.0f, 60.0f}});
+  xla::Literal indices = xla::LiteralUtil::CreateR1<int32_t>({2, 0});
+  TF_ASSERT_OK_AND_ASSIGN(xla::Literal actual, CompileAndExecuteSingleOp(
+                                                   &compiler, client_, baseline,
+                                                   {&params, &indices}));
+  xla::Literal expected =
+      xla::LiteralUtil::CreateR2<float>({{50.0f, 60.0f}, {10.0f, 20.0f}});
+  EXPECT_TRUE(xla::LiteralTestUtil::Equal(expected, actual));
+
+  // Mutate only params to rank 0 to verify two-input Gather rejects scalar
+  // params cleanly instead of indexing into an empty dimension list.
+  SingleOpSpec scalar_params = baseline;
+  scalar_params.args[0].shape = TensorShape({});
+  XlaCompiler::CompilationResult result;
+  EXPECT_THAT(
+      CompileSingleOpSpec(&compiler, scalar_params, &result),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("Shape must be at least rank 1 but is rank 0")));
+}
+
+TEST_F(XlaCompilerTest, MaxPool3DGradSupportsMixedInputAndGradientTypes) {
+  XlaCompiler compiler(DefaultOptions());
+  const SingleOpSpec baseline = MakeValidMaxPool3DGradSpec();
+
+  TF_ASSERT_OK_AND_ASSIGN(
+      xla::Literal orig_input_f32,
+      xla::LiteralUtil::CreateR1<float>({1.0f, 5.0f}).Reshape({1, 1, 1, 2, 1}));
+  TF_ASSERT_OK_AND_ASSIGN(
+      xla::Literal orig_output_f32,
+      xla::LiteralUtil::CreateR1<float>({5.0f}).Reshape({1, 1, 1, 1, 1}));
+  TF_ASSERT_OK_AND_ASSIGN(
+      xla::Literal grad_f32,
+      xla::LiteralUtil::CreateR1<float>({7.0f}).Reshape({1, 1, 1, 1, 1}));
+  TF_ASSERT_OK_AND_ASSIGN(
+      xla::Literal expected,
+      xla::LiteralUtil::CreateR1<float>({0.0f, 7.0f}).Reshape({1, 1, 1, 2, 1}));
+
+  TF_ASSERT_OK_AND_ASSIGN(xla::Literal actual_f32,
+                          CompileAndExecuteSingleOp(
+                              &compiler, client_, baseline,
+                              {&orig_input_f32, &orig_output_f32, &grad_f32}));
+  EXPECT_TRUE(xla::LiteralTestUtil::Equal(expected, actual_f32));
+
+  // Mutate TInput to DT_BFLOAT16 while keeping T as DT_FLOAT on grad and
+  // output.
+  SingleOpSpec mixed_types = baseline;
+  (*mixed_types.node_def.mutable_attr())["TInput"].set_type(DT_BFLOAT16);
+  mixed_types.args[0].type = DT_BFLOAT16;
+  mixed_types.args[1].type = DT_BFLOAT16;
+  TF_ASSERT_OK_AND_ASSIGN(
+      xla::Literal orig_input_bf16,
+      xla::LiteralUtil::CreateR1<bfloat16>({bfloat16(1.0f), bfloat16(5.0f)})
+          .Reshape({1, 1, 1, 2, 1}));
+  TF_ASSERT_OK_AND_ASSIGN(xla::Literal orig_output_bf16,
+                          xla::LiteralUtil::CreateR1<bfloat16>({bfloat16(5.0f)})
+                              .Reshape({1, 1, 1, 1, 1}));
+  TF_ASSERT_OK_AND_ASSIGN(
+      xla::Literal actual_mixed,
+      CompileAndExecuteSingleOp(
+          &compiler, client_, mixed_types,
+          {&orig_input_bf16, &orig_output_bf16, &grad_f32}));
+  EXPECT_EQ(actual_mixed.shape().element_type(), xla::F32);
+  EXPECT_TRUE(xla::LiteralTestUtil::Equal(expected, actual_mixed));
+}
+
+TEST_F(XlaCompilerTest, AvgPool3DExecutes) {
+  XlaCompiler compiler(DefaultOptions());
+
+  SingleOpSpec avg_pool3d;
+  TF_ASSERT_OK(NodeDefBuilder("avg_pool3d", "AvgPool3D")
+                   .Input(FakeInput(DT_FLOAT))
+                   .Attr("ksize", std::vector<int32_t>{1, 1, 1, 2, 1})
+                   .Attr("strides", std::vector<int32_t>{1, 1, 1, 2, 1})
+                   .Attr("padding", "VALID")
+                   .Attr("data_format", "NDHWC")
+                   .Attr("T", DT_FLOAT)
+                   .Finalize(&avg_pool3d.node_def));
+  avg_pool3d.args = {MakeParameterArg(DT_FLOAT, TensorShape({1, 1, 1, 2, 1}))};
+  avg_pool3d.output_dtypes = {DT_FLOAT};
+  TF_ASSERT_OK_AND_ASSIGN(
+      xla::Literal pool_in,
+      xla::LiteralUtil::CreateR1<float>({2.0f, 6.0f}).Reshape({1, 1, 1, 2, 1}));
+  TF_ASSERT_OK_AND_ASSIGN(
+      xla::Literal pool_expected,
+      xla::LiteralUtil::CreateR1<float>({4.0f}).Reshape({1, 1, 1, 1, 1}));
+  TF_ASSERT_OK_AND_ASSIGN(
+      xla::Literal pool_out,
+      CompileAndExecuteSingleOp(&compiler, client_, avg_pool3d, {&pool_in}));
+  EXPECT_TRUE(xla::LiteralTestUtil::Near(pool_expected, pool_out,
+                                         xla::ErrorSpec(1e-5f)));
+}
+
+TEST_F(XlaCompilerTest, XlaDotExecutes) {
+  XlaCompiler compiler(DefaultOptions());
+  const SingleOpSpec dot_baseline = MakeValidXlaDotSpec();
+
+  xla::Literal lhs_f32 = xla::LiteralUtil::CreateR2<float>({{2.0f, 3.0f}});
+  xla::Literal rhs_f32 = xla::LiteralUtil::CreateR2<float>({{4.0f}, {5.0f}});
+  TF_ASSERT_OK_AND_ASSIGN(
+      xla::Literal dot_out,
+      CompileAndExecuteSingleOp(&compiler, client_, dot_baseline,
+                                {&lhs_f32, &rhs_f32}));
+  EXPECT_TRUE(
+      xla::LiteralTestUtil::Near(xla::LiteralUtil::CreateR2<float>({{23.0f}}),
+                                 dot_out, xla::ErrorSpec(1e-5f)));
+
+  // Mutate baseline XlaDot into XlaDotV2 accumulating bfloat16 inputs into
+  // float output.
+  SingleOpSpec dot_v2 = dot_baseline;
+  dot_v2.node_def.set_op("XlaDotV2");
+  (*dot_v2.node_def.mutable_attr()).erase("T");
+  (*dot_v2.node_def.mutable_attr())["LhsT"].set_type(DT_BFLOAT16);
+  (*dot_v2.node_def.mutable_attr())["RhsT"].set_type(DT_BFLOAT16);
+  (*dot_v2.node_def.mutable_attr())["preferred_element_type"].set_type(
+      DT_FLOAT);
+  dot_v2.args[0].type = DT_BFLOAT16;
+  dot_v2.args[1].type = DT_BFLOAT16;
+  xla::Literal lhs_bf16 =
+      xla::LiteralUtil::CreateR2<bfloat16>({{bfloat16(2.0f), bfloat16(3.0f)}});
+  xla::Literal rhs_bf16 = xla::LiteralUtil::CreateR2<bfloat16>(
+      {{bfloat16(4.0f)}, {bfloat16(5.0f)}});
+  TF_ASSERT_OK_AND_ASSIGN(xla::Literal dot_v2_out,
+                          CompileAndExecuteSingleOp(&compiler, client_, dot_v2,
+                                                    {&lhs_bf16, &rhs_bf16}));
+  EXPECT_EQ(dot_v2_out.shape().element_type(), xla::F32);
+  EXPECT_TRUE(
+      xla::LiteralTestUtil::Near(xla::LiteralUtil::CreateR2<float>({{23.0f}}),
+                                 dot_v2_out, xla::ErrorSpec(1e-5f)));
+}
+
+TEST_F(XlaCompilerTest, EinsumAndXlaEinsumValidateAndExecute) {
+  XlaCompiler compiler(DefaultOptions());
+
+  xla::Literal lhs = xla::LiteralUtil::CreateR2<float>({{2.0f, 3.0f}});
+  xla::Literal rhs = xla::LiteralUtil::CreateR2<float>({{4.0f}, {5.0f}});
+  const SingleOpSpec binary_einsum = MakeValidEinsumSpec();
+  TF_ASSERT_OK_AND_ASSIGN(xla::Literal binary_out,
+                          CompileAndExecuteSingleOp(
+                              &compiler, client_, binary_einsum, {&lhs, &rhs}));
+  EXPECT_TRUE(
+      xla::LiteralTestUtil::Near(xla::LiteralUtil::CreateR2<float>({{23.0f}}),
+                                 binary_out, xla::ErrorSpec(1e-5f)));
+
+  const SingleOpSpec xla_einsum = MakeValidXlaEinsumSpec();
+  TF_ASSERT_OK_AND_ASSIGN(
+      xla::Literal xla_einsum_out,
+      CompileAndExecuteSingleOp(&compiler, client_, xla_einsum, {&lhs, &rhs}));
+  EXPECT_TRUE(
+      xla::LiteralTestUtil::Near(xla::LiteralUtil::CreateR2<float>({{23.0f}}),
+                                 xla_einsum_out, xla::ErrorSpec(1e-5f)));
+
+  const SingleOpSpec unary_einsum = MakeValidUnaryEinsumSpec();
+  xla::Literal matrix = xla::LiteralUtil::CreateR2<float>(
+      {{1.0f, 2.0f, 3.0f}, {4.0f, 5.0f, 6.0f}});
+  TF_ASSERT_OK_AND_ASSIGN(
+      xla::Literal transposed,
+      CompileAndExecuteSingleOp(&compiler, client_, unary_einsum, {&matrix}));
+  EXPECT_TRUE(xla::LiteralTestUtil::Equal(
+      xla::LiteralUtil::CreateR2<float>(
+          {{1.0f, 4.0f}, {2.0f, 5.0f}, {3.0f, 6.0f}}),
+      transposed));
+
+  // Mutate only the unary equation to include a comma and verify compilation
+  // rejects two-operand notation when given a single input.
+  SingleOpSpec unary_with_comma = unary_einsum;
+  (*unary_with_comma.node_def.mutable_attr())["equation"].set_s("ij,jk->ik");
+  XlaCompiler::CompilationResult result;
+  EXPECT_THAT(CompileSingleOpSpec(&compiler, unary_with_comma, &result),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("Expected equation without ','")));
+
+  SingleOpSpec three_input_einsum;
+  TF_ASSERT_OK(NodeDefBuilder("three_input_einsum", "Einsum")
+                   .Input(FakeInput(3, DT_FLOAT))
+                   .Attr("equation", "ij,jk,kl->il")
+                   .Attr("N", 3)
+                   .Attr("T", DT_FLOAT)
+                   .Finalize(&three_input_einsum.node_def));
+  three_input_einsum.args = {MakeParameterArg(DT_FLOAT, TensorShape({2, 2})),
+                             MakeParameterArg(DT_FLOAT, TensorShape({2, 2})),
+                             MakeParameterArg(DT_FLOAT, TensorShape({2, 2}))};
+  three_input_einsum.output_dtypes = {DT_FLOAT};
+  EXPECT_THAT(CompileSingleOpSpec(&compiler, three_input_einsum, &result),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("Expected either 1 or 2 inputs")));
+}
 }  // namespace
 }  // namespace tensorflow
