@@ -18,6 +18,7 @@ limitations under the License.
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <vector>
 
 #include "ynnpack/include/ynnpack.h"  // from @XNNPACK
@@ -94,9 +95,12 @@ bool IsActivationSupported(TfLiteFusedActivation activation,
 TfLiteFusedActivation GetFusedActivation(const TfLiteRegistration* registration,
                                          const TfLiteNode* node);
 
-// Returns the custom/composite op attributes of `node` as a flexbuffer map, or
-// an empty map if there are none.
-flexbuffers::Map GetFlexBufferMap(const NodeInfo& node);
+// Returns the custom/composite op attributes of `node` as a flexbuffer map, an
+// empty map if no attributes are present, or `std::nullopt` if the attribute
+// buffer is malformed or not a map.
+std::optional<flexbuffers::Map> GetFlexBufferMap(const NodeInfo& node);
+std::optional<flexbuffers::Map> GetFlexBufferMap(
+    const TfLiteRegistration* registration, const TfLiteNode* node);
 
 // Find a dummy input we can use for a particular runtime_bmm op. Often, many
 // runtime_bmm ops use the same params tensor, which can share a dummy input.

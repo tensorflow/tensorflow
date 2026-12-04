@@ -19,12 +19,16 @@ limitations under the License.
 #include <cstdio>
 #include <limits>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <gtest/gtest.h>
+#include "flatbuffers/flexbuffers.h"  // from @flatbuffers
 #include "tensorflow/lite/c/common.h"
 #include "tensorflow/lite/delegates/ynnpack/attention_model.h"
 #include "tensorflow/lite/delegates/ynnpack/ynnpack_delegate.h"
+#include "tensorflow/lite/kernels/test_util.h"
+#include "tensorflow/lite/schema/schema_generated.h"
 
 namespace tflite {
 namespace ynnpack {
@@ -1036,6 +1040,263 @@ INSTANTIATE_TEST_SUITE_P(AttentionTest, AttentionTest,
                                            AttentionImpl::kOdmlRuntimeBmm,
                                            AttentionImpl::kOdmlSdpa),
                          PrintAttentionImplName);
+
+TfLiteStatus DummyAttrOpPrepare(TfLiteContext*, TfLiteNode*) {
+  return kTfLiteOk;
+}
+
+TfLiteStatus DummyAttrOpInvoke(TfLiteContext*, TfLiteNode*) {
+  return kTfLiteOk;
+}
+
+TfLiteRegistration* Register_DummyAttrOp() {
+  static TfLiteRegistration reg = {
+      /*.init=*/nullptr,
+      /*.free=*/nullptr,
+      /*.prepare=*/DummyAttrOpPrepare,
+      /*.invoke=*/DummyAttrOpInvoke,
+      /*.profiling_string=*/nullptr,
+      /*.builtin_code=*/BuiltinOperator_CUSTOM,
+      /*.custom_name=*/"dummy_attr_op",
+      /*.version=*/1,
+  };
+  return &reg;
+}
+
+class FlexBufferAttrTestModel : public SingleOpModel {
+ public:
+  bool IsDelegated() const {
+    if (interpreter_ == nullptr) {
+      return false;
+    }
+    for (int node_idx : interpreter_->execution_plan()) {
+      const auto* node_and_reg = interpreter_->node_and_registration(node_idx);
+      if (node_and_reg != nullptr && node_and_reg->first.delegate != nullptr) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  TfLiteStatus AllocateTensors() { return interpreter_->AllocateTensors(); }
+
+ protected:
+  void ApplyYnnpackDelegate() {
+    TfLiteYNNPackDelegateOptions options =
+        TfLiteYNNPackDelegateOptionsDefault();
+    options.num_threads = 1;
+    SetDelegate(TfLiteYNNPackDelegateCreateUnique(&options));
+    ApplyDelegate();
+  }
+};
+
+class SdpaCustomAttrModel : public FlexBufferAttrTestModel {
+ public:
+  explicit SdpaCustomAttrModel(const std::vector<uint8_t>& custom_options) {
+    const std::vector<int> q_shape = {1, 2, 4, 8};
+    const std::vector<int> kv_shape = {1, 2, 8, 8};
+    AddInput({TensorType_FLOAT32, q_shape});
+    AddInput({TensorType_FLOAT32, kv_shape});
+    AddInput({TensorType_FLOAT32, kv_shape});
+    AddOutput({TensorType_FLOAT32, q_shape});
+    SetCustomOp("odml.sdpa_transposed", custom_options, Register_DummyAttrOp);
+    BuildInterpreter({q_shape, kv_shape, kv_shape}, /*num_threads=*/-1,
+                     /*allow_fp32_relax_to_fp16=*/false,
+                     /*apply_delegate=*/false,
+                     /*allocate_and_delegate=*/false);
+    ApplyYnnpackDelegate();
+  }
+};
+
+class SdpaCompositeAttrModel : public FlexBufferAttrTestModel {
+ public:
+  explicit SdpaCompositeAttrModel(const std::vector<uint8_t>& attributes) {
+    const std::vector<int> q_shape = {1, 2, 4, 8};
+    const std::vector<int> kv_shape = {1, 2, 8, 8};
+    AddInput({TensorType_FLOAT32, q_shape});
+    AddInput({TensorType_FLOAT32, kv_shape});
+    AddInput({TensorType_FLOAT32, kv_shape});
+    AddOutput({TensorType_FLOAT32, q_shape});
+    auto opts = CreateStableHLOCompositeOptionsDirect(
+        builder_, "odml.sdpa_transposed", /*decomposition_subgraph_index=*/1,
+        &attributes);
+    SetBuiltinOp(BuiltinOperator_STABLEHLO_COMPOSITE,
+                 BuiltinOptions2_StableHLOCompositeOptions, opts.Union());
+    BuildInterpreter({q_shape, kv_shape, kv_shape}, /*num_threads=*/-1,
+                     /*allow_fp32_relax_to_fp16=*/false,
+                     /*apply_delegate=*/false,
+                     /*allocate_and_delegate=*/false);
+    ApplyYnnpackDelegate();
+  }
+};
+
+class RuntimeBmmCustomAttrModel : public FlexBufferAttrTestModel {
+ public:
+  explicit RuntimeBmmCustomAttrModel(
+      const std::vector<uint8_t>& custom_options) {
+    const std::vector<int> a_shape = {1, 2, 4, 8};
+    const std::vector<int> b_shape = {1, 2, 8, 8};
+    AddInput({TensorType_FLOAT32, a_shape});
+    AddInput({TensorType_FLOAT32, b_shape});
+    AddOutput({TensorType_FLOAT32, a_shape});
+    SetCustomOp("odml.runtime_bmm", custom_options, Register_DummyAttrOp);
+    BuildInterpreter({a_shape, b_shape}, /*num_threads=*/-1,
+                     /*allow_fp32_relax_to_fp16=*/false,
+                     /*apply_delegate=*/false,
+                     /*allocate_and_delegate=*/false);
+    ApplyYnnpackDelegate();
+  }
+};
+
+TEST(FlexBufferAttributesTest, RejectsMalformedAndNonMapBuffers) {
+  flexbuffers::Builder scalar_fbb;
+  scalar_fbb.Int(42);
+  scalar_fbb.Finish();
+
+  flexbuffers::Builder oversized_fbb;
+  oversized_fbb.Map([&]() {
+    oversized_fbb.String("pad", std::string(1024 * 1024 + 16, 'a'));
+  });
+  oversized_fbb.Finish();
+
+  struct Case {
+    const char* name;
+    std::vector<uint8_t> bytes;
+  };
+  const std::vector<Case> malformed_cases = {
+      {"truncated_1", {0x01}},
+      {"truncated_2", {0x01, 0x02}},
+      {"invalid_byte_width", {0xFF, 0xFF, 0xFF, 0x08}},
+      {"corrupted_map_offset", {0x7F, 0x00, 0x24, 0x01}},
+      {"non_map_scalar", scalar_fbb.GetBuffer()},
+      {"oversized_map", oversized_fbb.GetBuffer()},
+  };
+
+  for (const Case& c : malformed_cases) {
+    SCOPED_TRACE(c.name);
+    EXPECT_FALSE(SdpaCustomAttrModel(c.bytes).IsDelegated());
+    EXPECT_FALSE(SdpaCompositeAttrModel(c.bytes).IsDelegated());
+    EXPECT_FALSE(RuntimeBmmCustomAttrModel(c.bytes).IsDelegated());
+  }
+}
+
+TEST(FlexBufferAttributesTest, RejectsInvalidTypedAttributeValues) {
+  auto build_map = [](auto fn) {
+    flexbuffers::Builder fbb;
+    fbb.Map([&]() { fn(fbb); });
+    fbb.Finish();
+    return fbb.GetBuffer();
+  };
+
+  struct Case {
+    const char* name;
+    std::vector<uint8_t> bytes;
+  };
+
+  const std::vector<Case> invalid_sdpa_cases = {
+      {"scale_double_overflow",
+       build_map([](auto& fbb) { fbb.Double("scale", 1e300); })},
+      {"scale_neg_double_overflow",
+       build_map([](auto& fbb) { fbb.Double("scale", -1e300); })},
+      {"scale_nan", build_map([](auto& fbb) {
+         fbb.Double("scale", std::numeric_limits<double>::quiet_NaN());
+       })},
+      {"scale_inf", build_map([](auto& fbb) {
+         fbb.Double("scale", std::numeric_limits<double>::infinity());
+       })},
+      {"scale_string",
+       build_map([](auto& fbb) { fbb.String("scale", "1.0"); })},
+      {"scale_bool", build_map([](auto& fbb) { fbb.Bool("scale", true); })},
+      {"logit_cap_double_overflow",
+       build_map([](auto& fbb) { fbb.Double("logit_cap", 1e300); })},
+      {"logit_cap_inf", build_map([](auto& fbb) {
+         fbb.Double("logit_cap", std::numeric_limits<double>::infinity());
+       })},
+      {"logit_cap_nan", build_map([](auto& fbb) {
+         fbb.Double("logit_cap", std::numeric_limits<double>::quiet_NaN());
+       })},
+      {"logit_cap_string",
+       build_map([](auto& fbb) { fbb.String("logit_cap", "50.0"); })},
+  };
+  for (const Case& c : invalid_sdpa_cases) {
+    SCOPED_TRACE(c.name);
+    EXPECT_FALSE(SdpaCustomAttrModel(c.bytes).IsDelegated());
+    EXPECT_FALSE(SdpaCompositeAttrModel(c.bytes).IsDelegated());
+  }
+
+  const std::vector<Case> invalid_bmm_cases = {
+      {"is_src_neg_double",
+       build_map([](auto& fbb) { fbb.Double("is_src", -1.0); })},
+      {"is_src_large_double",
+       build_map([](auto& fbb) { fbb.Double("is_src", 1e30); })},
+      {"is_src_nan", build_map([](auto& fbb) {
+         fbb.Double("is_src", std::numeric_limits<double>::quiet_NaN());
+       })},
+      {"is_src_inf", build_map([](auto& fbb) {
+         fbb.Double("is_src", std::numeric_limits<double>::infinity());
+       })},
+      {"is_src_int", build_map([](auto& fbb) { fbb.Int("is_src", 1); })},
+      {"is_src_string",
+       build_map([](auto& fbb) { fbb.String("is_src", "true"); })},
+  };
+  for (const Case& c : invalid_bmm_cases) {
+    SCOPED_TRACE(c.name);
+    EXPECT_FALSE(RuntimeBmmCustomAttrModel(c.bytes).IsDelegated());
+  }
+}
+
+TEST(FlexBufferAttributesTest, AcceptsEmptyAndValidMapBuffers) {
+  flexbuffers::Builder empty_map_fbb;
+  empty_map_fbb.Map([]() {});
+  empty_map_fbb.Finish();
+
+  flexbuffers::Builder sdpa_map_fbb;
+  sdpa_map_fbb.Map([&]() {
+    sdpa_map_fbb.Double("scale", 0.25);
+    sdpa_map_fbb.Double("logit_cap", 50.0);
+  });
+  sdpa_map_fbb.Finish();
+
+  flexbuffers::Builder bmm_map_fbb;
+  bmm_map_fbb.Map([&]() { bmm_map_fbb.Bool("is_src", true); });
+  bmm_map_fbb.Finish();
+
+  const std::vector<std::vector<uint8_t>> sdpa_valid_cases = {
+      {},
+      empty_map_fbb.GetBuffer(),
+      sdpa_map_fbb.GetBuffer(),
+  };
+
+  for (size_t i = 0; i < sdpa_valid_cases.size(); ++i) {
+    SCOPED_TRACE(i);
+    {
+      SdpaCustomAttrModel model(sdpa_valid_cases[i]);
+      ASSERT_TRUE(model.IsDelegated());
+      ASSERT_EQ(model.AllocateTensors(), kTfLiteOk);
+      EXPECT_EQ(model.Invoke(), kTfLiteOk);
+    }
+    {
+      SdpaCompositeAttrModel model(sdpa_valid_cases[i]);
+      ASSERT_TRUE(model.IsDelegated());
+      ASSERT_EQ(model.AllocateTensors(), kTfLiteOk);
+      EXPECT_EQ(model.Invoke(), kTfLiteOk);
+    }
+  }
+
+  const std::vector<std::vector<uint8_t>> bmm_valid_cases = {
+      {},
+      empty_map_fbb.GetBuffer(),
+      bmm_map_fbb.GetBuffer(),
+  };
+
+  for (size_t i = 0; i < bmm_valid_cases.size(); ++i) {
+    SCOPED_TRACE(i);
+    RuntimeBmmCustomAttrModel model(bmm_valid_cases[i]);
+    ASSERT_TRUE(model.IsDelegated());
+    ASSERT_EQ(model.AllocateTensors(), kTfLiteOk);
+    EXPECT_EQ(model.Invoke(), kTfLiteOk);
+  }
+}
 
 }  // namespace
 }  // namespace ynnpack

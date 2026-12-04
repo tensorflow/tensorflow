@@ -21,6 +21,7 @@ limitations under the License.
 #include <cstdio>
 #include <cstring>
 #include <numeric>
+#include <optional>
 #include <vector>
 
 #include "ynnpack/composites/composites.h"  // from @XNNPACK
@@ -303,6 +304,21 @@ TfLiteStatus DefineMatMul(TfLiteContext* context, ynn_subgraph_t subgraph,
   return kTfLiteOk;
 }
 
+bool ParseRuntimeBmmIsSrc(const flexbuffers::Map& flexbuffer_map,
+                          bool* is_src_out) {
+  const flexbuffers::Reference is_src_ref = flexbuffer_map["is_src"];
+  if (is_src_ref.IsNull()) {
+    return true;
+  }
+  if (!is_src_ref.IsBool()) {
+    return false;
+  }
+  if (is_src_out != nullptr) {
+    *is_src_out = is_src_ref.AsBool();
+  }
+  return true;
+}
+
 }  // namespace
 
 TfLiteStatus IsBatchMatMulSupported(const TfLiteRegistration* registration,
@@ -403,6 +419,11 @@ TfLiteStatus IsRuntimeBatchedMatMulSupported(
     const TfLiteRegistration* registration, const TfLiteNode* node,
     TfLiteContext* context, const TfLiteYNNPackDelegateOptions& options) {
   TF_LITE_ENSURE(context, IsRuntimeBmm(registration, node));
+  const std::optional<flexbuffers::Map> flexbuffer_map =
+      GetFlexBufferMap(registration, node);
+  TF_LITE_ENSURE(context, flexbuffer_map.has_value());
+  TF_LITE_ENSURE(context,
+                 ParseRuntimeBmmIsSrc(*flexbuffer_map, /*is_src_out=*/nullptr));
 
   return IsBatchMatMulSupported(registration, node, context, options,
                                 /*is_runtime_bmm=*/true);
@@ -577,10 +598,10 @@ TfLiteStatus DefineRuntimeBatchedMatMulNode(
       asymmetric_quantize_inputs = params->asymmetric_quantize_inputs;
     }
   } else {
-    const flexbuffers::Map flexbuffer_map = GetFlexBufferMap(node);
-    if (!flexbuffer_map["is_src"].IsNull()) {
-      is_src = flexbuffer_map["is_src"].AsBool();
-    }
+    const std::optional<flexbuffers::Map> flexbuffer_map =
+        GetFlexBufferMap(node);
+    TF_LITE_ENSURE(context, flexbuffer_map.has_value());
+    TF_LITE_ENSURE(context, ParseRuntimeBmmIsSrc(*flexbuffer_map, &is_src));
   }
 
   if (!is_src && rank_a >= 2 && rank_b >= 2) {

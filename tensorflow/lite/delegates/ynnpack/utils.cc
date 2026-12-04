@@ -22,6 +22,7 @@ limitations under the License.
 #include <cstring>
 #include <limits>
 #include <numeric>
+#include <optional>
 #include <vector>
 
 #include "ynnpack/include/ynnpack.h"  // from @XNNPACK
@@ -950,26 +951,70 @@ TfLiteStatus DefineYnnStencil(TfLiteContext* context, ynn_subgraph_t subgraph,
   return kTfLiteOk;
 }
 
-flexbuffers::Map GetFlexBufferMap(const NodeInfo& node) {
-  if (node.builtin_code == kTfLiteBuiltinStablehloComposite &&
-      node.builtin_data != nullptr) {
+namespace {
+
+// Upper bound on op attribute payloads to keep verification work and reuse
+// tracking bounded well below FLATBUFFERS_MAX_BUFFER_SIZE.
+constexpr size_t kMaxFlexBufferAttributeSize = 1024 * 1024;
+
+std::optional<flexbuffers::Map> ParseFlexBufferMap(const uint8_t* data,
+                                                   size_t size) {
+  if (size == 0) {
+    return flexbuffers::Map::EmptyMap();
+  }
+  if (data == nullptr || size > kMaxFlexBufferAttributeSize) {
+    return std::nullopt;
+  }
+  std::vector<uint8_t> reuse_tracker;
+  if (!flexbuffers::VerifyBuffer(data, size, &reuse_tracker)) {
+    return std::nullopt;
+  }
+  const flexbuffers::Reference root = flexbuffers::GetRoot(data, size);
+  if (!root.IsMap()) {
+    return std::nullopt;
+  }
+  return root.AsMap();
+}
+
+std::optional<flexbuffers::Map> GetFlexBufferMapImpl(
+    int builtin_code, const void* builtin_data, const void* custom_initial_data,
+    int custom_initial_data_size) {
+  if (builtin_code == kTfLiteBuiltinStablehloComposite &&
+      builtin_data != nullptr) {
     const auto* composite_params =
-        static_cast<const TfLiteStablehloCompositeParams*>(node.builtin_data);
-    if (composite_params->attributes != nullptr &&
-        composite_params->attributes_size > 0) {
-      return flexbuffers::GetRoot(composite_params->attributes,
-                                  composite_params->attributes_size)
-          .AsMap();
+        static_cast<const TfLiteStablehloCompositeParams*>(builtin_data);
+    if (composite_params->attributes_size > 0) {
+      return ParseFlexBufferMap(composite_params->attributes,
+                                composite_params->attributes_size);
     }
   }
-  if (node.custom_initial_data != nullptr &&
-      node.custom_initial_data_size > 0) {
-    return flexbuffers::GetRoot(
-               reinterpret_cast<const uint8_t*>(node.custom_initial_data),
-               node.custom_initial_data_size)
-        .AsMap();
+  if (custom_initial_data_size < 0) {
+    return std::nullopt;
+  }
+  if (custom_initial_data_size > 0) {
+    return ParseFlexBufferMap(
+        reinterpret_cast<const uint8_t*>(custom_initial_data),
+        static_cast<size_t>(custom_initial_data_size));
   }
   return flexbuffers::Map::EmptyMap();
+}
+
+}  // namespace
+
+std::optional<flexbuffers::Map> GetFlexBufferMap(const NodeInfo& node) {
+  return GetFlexBufferMapImpl(node.builtin_code, node.builtin_data,
+                              node.custom_initial_data,
+                              node.custom_initial_data_size);
+}
+
+std::optional<flexbuffers::Map> GetFlexBufferMap(
+    const TfLiteRegistration* registration, const TfLiteNode* node) {
+  if (registration == nullptr || node == nullptr) {
+    return std::nullopt;
+  }
+  return GetFlexBufferMapImpl(registration->builtin_code, node->builtin_data,
+                              node->custom_initial_data,
+                              node->custom_initial_data_size);
 }
 
 // Find a dummy input we can use for a particular runtime_bmm op. Often, many
