@@ -287,6 +287,7 @@ public final class Interpreter extends InterpreterImpl implements InterpreterApi
    * @see Interpreter.Options#setCancellable(boolean).
    */
   public void setCancelled(boolean cancelled) {
+    checkNotClosed();
     wrapper.setCancelled(cancelled);
   }
 
