@@ -59,6 +59,9 @@ struct MoeExpertsAttributes {
     kGelu,
     kGeluTanh,
     kSilu,
+    // gpt-oss: (clamp(ff1, -limit, limit) + 1) * g * sigmoid(alpha * g) with
+    // g = min(gate, limit).
+    kSwigluOai,
   };
 
   int num_experts = 0;
@@ -69,6 +72,9 @@ struct MoeExpertsAttributes {
   Activation activation = Activation::kGelu;
   float gate_softcap = 0.0f;
   float up_softcap = 0.0f;
+  // Used by kSwigluOai only; the defaults are gpt-oss's.
+  float swiglu_alpha = 1.702f;
+  float swiglu_limit = 7.0f;
 };
 
 struct MoeExpertsAssignment {
@@ -633,10 +639,38 @@ class MoeExpertsDelegateKernel::Impl {
         attr->activation = MoeExpertsAttributes::Activation::kGeluTanh;
       } else if (act == "silu") {
         attr->activation = MoeExpertsAttributes::Activation::kSilu;
+      } else if (act == "swiglu_oai") {
+        attr->activation = MoeExpertsAttributes::Activation::kSwigluOai;
+        if (!(*map)["swiglu_alpha"].IsNull()) {
+          attr->swiglu_alpha = (*map)["swiglu_alpha"].AsFloat();
+        }
+        if (!(*map)["swiglu_limit"].IsNull()) {
+          attr->swiglu_limit = (*map)["swiglu_limit"].AsFloat();
+        }
+        if (!std::isfinite(attr->swiglu_alpha) ||
+            !std::isfinite(attr->swiglu_limit) || attr->swiglu_limit <= 0.0f) {
+          TF_LITE_KERNEL_LOG(context, "%s node #%d has invalid swiglu options",
+                             kMoeCustomOp, node_index);
+          return false;
+        }
       } else {
         TF_LITE_KERNEL_LOG(context, "%s node #%d unsupported activation='%s'",
                            kMoeCustomOp, node_index, act.c_str());
         return false;
+      }
+    }
+    if (attr->activation != MoeExpertsAttributes::Activation::kSwigluOai) {
+      const flexbuffers::TypedVector keys = map->Keys();
+      for (size_t i = 0; i < keys.size(); ++i) {
+        const char* key = keys[i].AsKey();
+        if (std::strcmp(key, "swiglu_alpha") == 0 ||
+            std::strcmp(key, "swiglu_limit") == 0) {
+          TF_LITE_KERNEL_LOG(
+              context,
+              "%s node #%d swiglu options require swiglu_oai activation",
+              kMoeCustomOp, node_index);
+          return false;
+        }
       }
     }
     attr->num_experts = (*map)["num_experts"].AsInt32();
@@ -718,20 +752,38 @@ class MoeExpertsDelegateKernel::Impl {
 
   static float Softcap(float x, float cap) { return std::tanh(x / cap) * cap; }
 
-  float Activate(float x) const {
-    if (attr_.activation == MoeExpertsAttributes::Activation::kSilu) {
-      if (attr_.gate_softcap > 0.0f) {
-        return Softcap(x, attr_.gate_softcap) / (1.0f + std::exp(-x));
+  // The expert's hidden value from its gate and ff1 projections.
+  float Activate(float gate, float ff1) const {
+    using Activation = MoeExpertsAttributes::Activation;
+    switch (attr_.activation) {
+      case Activation::kGelu: {
+        const float up =
+            attr_.up_softcap > 0.0f ? Softcap(ff1, attr_.up_softcap) : ff1;
+        return Gelu(gate) * up;
       }
-      return Silu(x);
+      case Activation::kGeluTanh: {
+        const float up =
+            attr_.up_softcap > 0.0f ? Softcap(ff1, attr_.up_softcap) : ff1;
+        return GeluTanh(gate) * up;
+      }
+      case Activation::kSilu: {
+        const float up =
+            attr_.up_softcap > 0.0f ? Softcap(ff1, attr_.up_softcap) : ff1;
+        if (attr_.gate_softcap > 0.0f) {
+          const float activated_gate =
+              Softcap(gate, attr_.gate_softcap) / (1.0f + std::exp(-gate));
+          return activated_gate * up;
+        }
+        return Silu(gate) * up;
+      }
+      case Activation::kSwigluOai: {
+        const float limit = attr_.swiglu_limit;
+        const float g = std::min(gate, limit);
+        const float u = std::clamp(ff1, -limit, limit);
+        return (u + 1.0f) * (g / (1.0f + std::exp(-attr_.swiglu_alpha * g)));
+      }
     }
-    return (attr_.activation == MoeExpertsAttributes::Activation::kGeluTanh)
-               ? GeluTanh(x)
-               : Gelu(x);
-  }
-
-  float ActivateUp(float x) const {
-    return (attr_.up_softcap > 0.0f) ? Softcap(x, attr_.up_softcap) : x;
+    return std::numeric_limits<float>::quiet_NaN();
   }
 
   // True when the gate input is the ff1 input (the same weights and scales),
@@ -1074,7 +1126,7 @@ class MoeExpertsDelegateKernel::Impl {
                                           gate_weight, gate_scale, gate_layout,
                                           num_experts, expert, out, model_dim,
                                           token_src);
-                    hidden[out] = Activate(gate_val) * ActivateUp(ff1_val);
+                    hidden[out] = Activate(gate_val, ff1_val);
                   }
                 });
 
@@ -1162,7 +1214,7 @@ class MoeExpertsDelegateKernel::Impl {
                     const float* ff1 = gate_is_ff1 ? gate : gate + hidden_dim;
                     float* hidden = scratch->hidden.data() + token * hidden_dim;
                     for (size_t dim = 0; dim < hidden_dim; ++dim) {
-                      hidden[dim] = Activate(gate[dim]) * ActivateUp(ff1[dim]);
+                      hidden[dim] = Activate(gate[dim], ff1[dim]);
                     }
                   }
                 });
