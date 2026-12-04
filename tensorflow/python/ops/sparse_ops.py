@@ -2672,18 +2672,26 @@ def sparse_tensor_dense_matmul(sp_a,
   """
   # pylint: enable=line-too-long
 
-  if isinstance(b, sparse_tensor.SparseTensor) \
-          or isinstance(b, sparse_tensor.SparseTensorValue):
+  if isinstance(
+      b, (sparse_tensor.SparseTensor, sparse_tensor.SparseTensorValue)
+  ):
+    if isinstance(
+        sp_a, (sparse_tensor.SparseTensor, sparse_tensor.SparseTensorValue)
+    ):
+      raise TypeError(
+          "Only one of `sp_a` and `b` can be a SparseTensor or "
+          "SparseTensorValue."
+      )
     # We can do C * D where C is sparse but if we want to do A * B when
-    # B is sparse we have to transpose. But AB = (B'A')' so we have to feed in
-    # the transpose of the arguments as well.
+    # B is sparse we have to transpose. Since A * B = (B^H * A^H)^H, we
+    # conjugate-transpose the result of the swapped call.
     if adjoint_a != adjoint_b:
-      return array_ops.transpose(
-          sparse_tensor_dense_matmul(b, sp_a, adjoint_a, adjoint_b))
+      res = sparse_tensor_dense_matmul(b, sp_a, adjoint_a, adjoint_b)
     else:
-      return array_ops.transpose(
-          sparse_tensor_dense_matmul(
-              b, sp_a, adjoint_a=not adjoint_a, adjoint_b=not adjoint_b))
+      res = sparse_tensor_dense_matmul(
+          b, sp_a, adjoint_a=not adjoint_a, adjoint_b=not adjoint_b
+      )
+    return array_ops.transpose(res, conjugate=True, name=name)
 
   else:
     sp_a = _convert_to_sparse_tensor(sp_a)
