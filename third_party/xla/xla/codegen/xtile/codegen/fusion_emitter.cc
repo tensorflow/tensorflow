@@ -3086,25 +3086,17 @@ absl::StatusOr<RootInsertTarget> EmitRootInsertTarget(
   return RootInsertTarget{dest_buffer, std::move(offsets)};
 }
 
-absl::Status EmitGeneric(ImplicitLocOpBuilder& b,
-                         const HloFusionInstruction& fusion,
-                         const gpu::TiledHloComputation& tiled_computation,
-                         const gpu::Schedule& schedule, xtile::EntryFuncOp fn,
-                         MLIRContext* mlir_context, bool is_cpu) {
-  if (VLOG_IS_ON(6)) {
-    VLOG(6) << "Emitting XTile IR for fusion\n"
-            << ExtractInstructionIntoNewModule(fusion)->ToString();
-    VLOG(6) << "Tiled computation: \n" << tiled_computation.ToString();
-  }
-  b.setInsertionPointToStart(&fn.front());
-  Value program_id = fn.getProgramId();
+// Emits the tiles of one program id: computes the tile offsets from
+// `schedule`, emits the fused computation and inserts the root tiles into
+// `output_buffers`. When a program id handles several tiles, the body goes into
+// an scf.for over them. Leaves the insertion point inside the emitted code.
+absl::Status EmitTilesForProgramId(
+    ImplicitLocOpBuilder& b, const HloFusionInstruction& fusion,
+    const gpu::TiledHloComputation& tiled_computation,
+    const gpu::Schedule& schedule, xtile::EntryFuncOp fn,
+    ValueRange output_buffers, Value program_id, MLIRContext* mlir_context,
+    bool is_cpu) {
   Value tile_id = program_id;
-  // Record the bounds of the program id on the function argument. Otherwise
-  // they only live in the domains of the apply_indexing ops using it, and get
-  // lost when identity apply_indexing ops are folded.
-  fn.setArgAttr(mlir::cast<mlir::BlockArgument>(program_id).getArgNumber(),
-                "xla.range", b.getIndexArrayAttr({0, schedule.num_pids - 1}));
-
   // If there are more than one tile per pid, we need to add a scf.for loop to
   // iterate through the tiles.
   int64_t num_tiles_per_pid = schedule.GetNumTilesPerPid();
@@ -3161,11 +3153,9 @@ absl::Status EmitGeneric(ImplicitLocOpBuilder& b,
       auto results,
       EmitTiledComputation(emitter_ctx, tiled_computation.tiled_root_region(),
                            tiled_computation.roots()));
-  const HloComputation* computation = fusion.fused_instructions_computation();
+  TF_RET_CHECK(output_buffers.size() == tiled_computation.roots().size());
   for (const auto& [root, result, arg] :
-       llvm::zip(tiled_computation.roots(), results,
-                 fn.getInputOutputBuffers().drop_front(
-                     computation->num_parameters()))) {
+       llvm::zip(tiled_computation.roots(), results, output_buffers)) {
     ABSL_ASSIGN_OR_RETURN(auto tile_info, TileInfo::Construct(emitter_ctx, *root));
     ABSL_ASSIGN_OR_RETURN(
         RootInsertTarget target,
@@ -3180,6 +3170,32 @@ absl::Status EmitGeneric(ImplicitLocOpBuilder& b,
     mlir::scf::YieldOp::create(b, emitter_ctx.open_scan_carries());
     emitter_ctx.ResetOpenScanLoop();
   }
+  return absl::OkStatus();
+}
+
+absl::Status EmitGeneric(ImplicitLocOpBuilder& b,
+                         const HloFusionInstruction& fusion,
+                         const gpu::TiledHloComputation& tiled_computation,
+                         const gpu::Schedule& schedule, xtile::EntryFuncOp fn,
+                         MLIRContext* mlir_context, bool is_cpu) {
+  if (VLOG_IS_ON(6)) {
+    VLOG(6) << "Emitting XTile IR for fusion\n"
+            << ExtractInstructionIntoNewModule(fusion)->ToString();
+    VLOG(6) << "Tiled computation: \n" << tiled_computation.ToString();
+  }
+  b.setInsertionPointToStart(&fn.front());
+  Value program_id = fn.getProgramId();
+  // Record the bounds of the program id on the function argument. Otherwise
+  // they only live in the domains of the apply_indexing ops using it, and get
+  // lost when identity apply_indexing ops are folded.
+  fn.setArgAttr(mlir::cast<mlir::BlockArgument>(program_id).getArgNumber(),
+                "xla.range", b.getIndexArrayAttr({0, schedule.num_pids - 1}));
+
+  const HloComputation* computation = fusion.fused_instructions_computation();
+  ABSL_RETURN_IF_ERROR(EmitTilesForProgramId(
+      b, fusion, tiled_computation, schedule, fn,
+      fn.getInputOutputBuffers().drop_front(computation->num_parameters()),
+      program_id, mlir_context, is_cpu));
   b.setInsertionPointToEnd(&fn.front());
   b.create<xtile::EntryFuncReturnOp>();
   return absl::OkStatus();
