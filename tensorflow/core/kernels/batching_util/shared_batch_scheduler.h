@@ -947,6 +947,10 @@ class Queue {
   // Same as IsEmpty(), but assumes the caller already holds a lock on 'mu_'.
   bool IsEmptyInternal() const TF_EXCLUSIVE_LOCKS_REQUIRED(mu_);
 
+  // Wakes up CloseAndWaitUntilEmpty(), if it is waiting, once the queue is
+  // empty.
+  void NotifyIfEmpty() TF_EXCLUSIVE_LOCKS_REQUIRED(mu_);
+
   // Returns true iff the task is a low priority task based on the queue option.
   bool IsLowPriorityTask(std::unique_ptr<TaskType>* task);
 
@@ -1099,9 +1103,7 @@ class Queue {
 
   // Used by CloseAndWaitUntilEmpty() to wait until the queue is empty, for
   // the case in which the queue is not empty when CloseAndWaitUntilEmpty()
-  // starts. When ProcessBatch() dequeues the last batch and makes the queue
-  // empty, if 'empty_notification_' is non-null it calls
-  // 'empty_notification_->Notify()'.
+  // starts. NotifyIfEmpty() notifies and resets it once the queue is empty.
   absl::Notification* empty_notification_ TF_GUARDED_BY(mu_) = nullptr;
 
   Queue(const Queue&) = delete;
@@ -1974,6 +1976,9 @@ Queue<TaskType>::ScheduleBatch() {
       // There is no batch that can be scheduled,
       // mark the condition false and return the nullptr.
       schedulable_batch_ = false;
+      // The queue may have become empty without a batch (for example, its last
+      // tasks were lazily cancelled).
+      NotifyIfEmpty();
       return batch_to_schedule;
     }
 
@@ -2047,9 +2052,7 @@ void Queue<TaskType>::ProcessBatch(
   {
     mutex_lock l(mu_);
     --num_batches_being_processed_;
-    if (empty_notification_ != nullptr && IsEmptyInternal()) {
-      empty_notification_->Notify();
-    }
+    NotifyIfEmpty();
   }
 }
 
@@ -2068,7 +2071,7 @@ void Queue<TaskType>::CloseAndWaitUntilEmpty() {
     if (IsEmptyInternal()) {
       empty.Notify();
     } else {
-      // Arrange for ProcessBatch() to notify when the queue becomes empty.
+      // Arrange for NotifyIfEmpty() to notify when the queue becomes empty.
       empty_notification_ = &empty;
     }
   }
@@ -2085,6 +2088,15 @@ bool Queue<TaskType>::IsEmptyInternal() const {
   return num_batches_being_processed_ == 0 && batches.size() == 1 &&
          batches.back()->empty() && low_priority_tasks_.empty() &&
          warmup_tasks_.empty();
+}
+
+template <typename TaskType>
+void Queue<TaskType>::NotifyIfEmpty() {
+  if (empty_notification_ != nullptr && IsEmptyInternal()) {
+    // Reset: CloseAndWaitUntilEmpty() destroys the notification once it is
+    // notified.
+    std::exchange(empty_notification_, nullptr)->Notify();
+  }
 }
 
 template <typename TaskType>

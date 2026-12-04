@@ -4835,6 +4835,43 @@ TEST_P(SharedBatchSchedulerPriorityAwareTest,
       batch_processed.WaitForNotificationWithTimeout(absl::Seconds(10)));
 }
 
+// Tests that CloseAndWaitUntilEmpty() returns when ScheduleBatch() empties the
+// queue without a batch, as its last tasks were lazily cancelled.
+TEST_P(SharedBatchSchedulerPriorityAwareTest,
+       LazyCancellationThatEmptiesQueueWakesUpClose) {
+  QueueOptions options = CreatePriorityAwareQueueOptions(
+      /*max_execution_batch_size=*/4, /*batch_timeout_micros=*/0,
+      /*max_queue_depth=*/10);
+  options.priority_aware_scheduler_options.enable_lazy_cancellation_filtering =
+      true;
+  internal::Queue<FakeTask> queue(
+      options, Env::Default(), /*enable_warmup_queue=*/false,
+      [](std::unique_ptr<Batch<FakeTask>> batch) {}, [] {}, [] {});
+
+  auto expired_task = std::make_unique<FakeTask>(
+      /*size=*/1, tsl::criticality::Criticality::kCritical);
+  expired_task->set_deadline(absl::Now() - absl::Seconds(1));
+  TF_ASSERT_OK(queue.Schedule(&expired_task));
+  auto cancelled_task = std::make_unique<FakeTask>(
+      /*size=*/1, tsl::criticality::Criticality::kCritical);
+  cancelled_task->set_cancelled(true);
+  TF_ASSERT_OK(queue.Schedule(&cancelled_task));
+
+  std::unique_ptr<Thread> close_thread(Env::Default()->StartThread(
+      {}, "CloseThread", [&queue] { queue.CloseAndWaitUntilEmpty(); }));
+  while (!queue.closed()) {
+    Env::Default()->SleepForMicroseconds(100);
+  }
+  EXPECT_EQ(queue.ScheduleBatch(), nullptr);
+  // Wait for CloseAndWaitUntilEmpty() to return.
+  close_thread.reset();
+  EXPECT_TRUE(queue.IsEmpty());
+  // ScheduleBatch() can run again once CloseAndWaitUntilEmpty() has returned.
+  // It must not use the notification of CloseAndWaitUntilEmpty() then, which
+  // is destroyed. Only sanitizer builds detect it if it does.
+  EXPECT_EQ(queue.ScheduleBatch(), nullptr);
+}
+
 TEST_P(SharedBatchSchedulerPriorityAwareTest, PreventDoubleSplitting) {
   if (!enable_input_batch_split()) {
     return;
