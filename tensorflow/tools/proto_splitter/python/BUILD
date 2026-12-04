@@ -15,7 +15,7 @@
 
 # Description:
 #   Python library for splitting and joining large protos.
-load("//tensorflow:pytype.default.bzl", "pytype_strict_library")
+load("@xla//third_party/rules_python/python:py_library.bzl", "py_library")
 load("//tensorflow:tensorflow.bzl", "py_test")
 
 package(
@@ -24,9 +24,10 @@ package(
     licenses = ["notice"],
 )
 
-pytype_strict_library(
+py_library(
     name = "saved_model",
     srcs = ["saved_model.py"],
+    type_checking = True,
     # NOTE(yibaimeng): To be removed when everything is migrated to `pywrap_saved_model.Save`.
     visibility = [
         "//tensorflow:internal",
@@ -58,9 +59,10 @@ py_test(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "test_util",
     srcs = ["test_util.py"],
+    type_checking = True,
     deps = [
         "//tensorflow/core:protos_all_py",
         "//tensorflow/python/framework:dtypes",
