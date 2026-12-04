@@ -2426,6 +2426,123 @@ ENTRY entry_computation {
   }
 }
 
+TEST_F(FlopsPerElementTest, ReverseIsThreadSafe) {
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(R"(
+HloModule m
+
+ENTRY entry_computation {
+  p0 = f32[32, 64] parameter(0)
+  ROOT rev = f32[32, 64] reverse(p0), dimensions={0}
+}
+)"));
+  auto* rev = module->entry_computation()->root_instruction();
+
+  // PriorityFusion estimates overlapping fusions concurrently.
+  {
+    tsl::thread::ThreadPool thread_pool(tsl::Env::Default(), "test", 8);
+    for (int i = 0; i < 200; ++i) {
+      thread_pool.Schedule(
+          [&]() { EXPECT_EQ(indexing_cost_model_.FlopsPerElement(rev), 0); });
+    }
+  }
+}
+
+TEST_F(FlopsPerElementTest, ReshapeIsThreadSafe) {
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(R"(
+HloModule m
+
+ENTRY entry_computation {
+  p0 = f32[32, 64] parameter(0)
+  ROOT reshape = f32[2048] reshape(p0)
+}
+)"));
+  auto* reshape = module->entry_computation()->root_instruction();
+
+  // PriorityFusion estimates overlapping fusions concurrently.
+  {
+    tsl::thread::ThreadPool thread_pool(tsl::Env::Default(), "test", 8);
+    for (int i = 0; i < 200; ++i) {
+      thread_pool.Schedule([&]() {
+        EXPECT_EQ(indexing_cost_model_.FlopsPerElement(reshape), 0);
+      });
+    }
+  }
+}
+
+TEST_F(FlopsPerElementTest, FallbackIsThreadSafe) {
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(R"(
+HloModule m
+
+ENTRY entry_computation {
+  p0 = f32[16, 32] parameter(0)
+  p1 = f32[32, 16] parameter(1)
+  dot.0 = f32[16, 16] dot(p0, p1), lhs_contracting_dims={1}, rhs_contracting_dims={0}
+  dot.1 = f32[16, 16] dot(p0, p1), lhs_contracting_dims={1}, rhs_contracting_dims={0}
+  dot.2 = f32[16, 16] dot(p0, p1), lhs_contracting_dims={1}, rhs_contracting_dims={0}
+  dot.3 = f32[16, 16] dot(p0, p1), lhs_contracting_dims={1}, rhs_contracting_dims={0}
+  dot.4 = f32[16, 16] dot(p0, p1), lhs_contracting_dims={1}, rhs_contracting_dims={0}
+  dot.5 = f32[16, 16] dot(p0, p1), lhs_contracting_dims={1}, rhs_contracting_dims={0}
+  dot.6 = f32[16, 16] dot(p0, p1), lhs_contracting_dims={1}, rhs_contracting_dims={0}
+  dot.7 = f32[16, 16] dot(p0, p1), lhs_contracting_dims={1}, rhs_contracting_dims={0}
+  ROOT tuple = (f32[16, 16], f32[16, 16], f32[16, 16], f32[16, 16],
+                f32[16, 16], f32[16, 16], f32[16, 16], f32[16, 16])
+               tuple(dot.0, dot.1, dot.2, dot.3, dot.4, dot.5, dot.6, dot.7)
+}
+)"));
+  GpuHloCostAnalysis reference_cost_analysis(
+      GpuHloCostAnalysis::Options{.count_multiple_input_accesses = true},
+      device_info_);
+  ASSERT_OK(module->entry_computation()->Accept(&reference_cost_analysis));
+
+  std::vector<const HloInstruction*> dots;
+  for (const HloInstruction* instr :
+       module->entry_computation()->instructions()) {
+    if (instr->opcode() == HloOpcode::kDot) {
+      dots.push_back(instr);
+    }
+  }
+  ASSERT_EQ(dots.size(), 8);
+  const int64_t expected_flops_per_element =
+      reference_cost_analysis.flop_count(*dots[0]) /
+      ShapeUtil::ElementsIn(dots[0]->shape());
+  ASSERT_GT(expected_flops_per_element, 0);
+
+  // Exercise the GpuHloCostAnalysis fallback path concurrently across distinct
+  // instructions so any shared map mutation triggers inserts and rehashes.
+  {
+    tsl::thread::ThreadPool thread_pool(tsl::Env::Default(), "test", 8);
+    for (int i = 0; i < 200; ++i) {
+      thread_pool.Schedule([&, i]() {
+        const HloInstruction* dot = dots[i % dots.size()];
+        EXPECT_EQ(indexing_cost_model_.FlopsPerElement(dot),
+                  expected_flops_per_element);
+      });
+    }
+  }
+}
+
+TEST_F(FlopsPerElementTest, MatchesGpuHloCostAnalysis_Reverse) {
+  CompareFlopsModels(R"(
+HloModule m
+
+ENTRY entry_computation {
+  p0 = f32[32, 64] parameter(0)
+  ROOT rev = f32[32, 64] reverse(p0), dimensions={0}
+}
+)");
+}
+
+TEST_F(FlopsPerElementTest, MatchesGpuHloCostAnalysis_Reshape) {
+  CompareFlopsModels(R"(
+HloModule m
+
+ENTRY entry_computation {
+  p0 = f32[32, 64] parameter(0)
+  ROOT reshape = f32[2048] reshape(p0)
+}
+)");
+}
+
 TEST_F(FlopsPerElementTest, MatchesGpuHloCostAnalysis_Elementwise_Cosine) {
   CompareFlopsModels(R"(
 HloModule m

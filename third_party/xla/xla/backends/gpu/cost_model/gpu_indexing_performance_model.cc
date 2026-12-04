@@ -1650,7 +1650,7 @@ tsl::Future<TopKTiledRunTimeDataOrError> TryFindTopKBestTilingsWithTilingSpace(
 }  // namespace
 
 int64_t GpuPerformanceModelWithIndexingAnalysis::FlopsPerElement(
-    const HloInstruction* instr) {
+    const HloInstruction* instr) const {
   // Instruction that are only used for indexing are not counted for FLOPs.
   switch (instr->opcode()) {
     case HloOpcode::kBitcast:
@@ -1664,6 +1664,8 @@ int64_t GpuPerformanceModelWithIndexingAnalysis::FlopsPerElement(
     case HloOpcode::kIota:
     case HloOpcode::kPad:
     case HloOpcode::kParameter:
+    case HloOpcode::kReshape:
+    case HloOpcode::kReverse:
     case HloOpcode::kSlice:
     case HloOpcode::kTranspose:
     case HloOpcode::kTuple:
@@ -1723,10 +1725,17 @@ int64_t GpuPerformanceModelWithIndexingAnalysis::FlopsPerElement(
     return (padded_reduction_factor - 1) * flops_per_reduce_computation;
   }
 
-  // Encountered unexpected instruction, call into `GpuHloCostAnalysis`.
-  CHECK_OK(cost_analysis_.RevisitInstruction(instr));
+  // Encountered unexpected instruction, call into a local `GpuHloCostAnalysis`
+  // so concurrent `PriorityFusion` threads do not race on `cost_analysis_`.
+  GpuHloCostAnalysis cost_analysis(
+      GpuHloCostAnalysis::Options{shape_size_,
+                                  /*per_second_rates=*/{},
+                                  /*min_latencies_seconds=*/{},
+                                  /*count_multiple_input_accesses=*/true},
+      *hlo_op_profile_, device_info_->threads_per_warp());
+  CHECK_OK(cost_analysis.RevisitInstruction(instr));
 
-  return cost_analysis_.flop_count(*instr) /
+  return cost_analysis.flop_count(*instr) /
          ShapeUtil::ElementsInRecursive(instr->shape());
 }
 
