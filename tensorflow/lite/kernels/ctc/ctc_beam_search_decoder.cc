@@ -42,9 +42,9 @@ typedef struct {
 } CTCBeamSearchDecoderParams;
 
 void* Init(TfLiteContext* context, const char* buffer, size_t length) {
-  TFLITE_CHECK(buffer != nullptr);
   // The payload comes straight out of the model file, so it is untrusted.
-  if (!flexbuffers::VerifyBuffer(reinterpret_cast<const uint8_t*>(buffer),
+  if (buffer == nullptr ||
+      !flexbuffers::VerifyBuffer(reinterpret_cast<const uint8_t*>(buffer),
                                  length, /*reuse_tracker=*/nullptr)) {
     TF_LITE_KERNEL_LOG(context,
                        "CTCBeamSearchDecoder: invalid flexbuffer in "
