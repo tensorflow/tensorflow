@@ -9769,6 +9769,18 @@ absl::Status AlgebraicSimplifierVisitor::HandleReduceWindow(
 
     if (valid_pattern && reduction_dim != -1) {
       TF_RET_CHECK(ShapeUtil::IsEffectiveScalar(val_const->shape()));
+      // Use S64 iota for S64 inputs or when iota + 1 would overflow S32.
+      PrimitiveType iota_type = S32;
+      if (operand->shape().element_type() == S64) {
+        iota_type = S64;
+      } else if (reduce_window->shape().dimensions(reduction_dim) >
+                 std::numeric_limits<int32_t>::max()) {
+        if (!SupportsIntroducing64BitOps()) {
+          return absl::OkStatus();
+        }
+        iota_type = S64;
+      }
+
       absl::InlinedVector<PrimitiveType, 4> convert_types;
       for (const HloInstruction* i = operand; i != val_const;
            i = i->operand(0)) {
@@ -9788,10 +9800,6 @@ absl::Status AlgebraicSimplifierVisitor::HandleReduceWindow(
       }
 
       // Create iota for the reduction dimension.
-      PrimitiveType iota_type = S32;
-      if (val_const->shape().element_type() == S64) {
-        iota_type = S64;
-      }
       Shape iota_shape =
           ShapeUtil::ChangeElementType(reduce_window->shape(), iota_type);
       HloInstruction* iota = reduce_window->AddInstruction(

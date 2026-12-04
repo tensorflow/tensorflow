@@ -2217,6 +2217,110 @@ TEST_F(AlgebraicSimplifierTest,
               GmockMatch(m::ReduceWindow()));
 }
 
+TEST_F(AlgebraicSimplifierTest,
+       ReduceWindowCumSumBroadcastOfConstantLargeReductionDimUsesS64Iota) {
+  constexpr absl::string_view kModuleTemplate = R"(
+    HloModule m
+    add_fn {
+      p0 = %s[] parameter(0)
+      p1 = %s[] parameter(1)
+      ROOT a = %s[] add(p0, p1)
+    }
+
+    ENTRY test {
+      c = %s[] constant(%s)
+      b = %s[2147483648] broadcast(c), dimensions={}
+      c_zero = %s[] constant(%s)
+      ROOT rw = %s[2147483648] reduce-window(b, c_zero),
+        window={size=2147483648 pad=2147483647_0}, to_apply=add_fn
+    }
+  )";
+
+  struct TestCase {
+    absl::string_view type;
+    absl::string_view value;
+    absl::string_view zero;
+  };
+  const TestCase kCases[] = {
+      {"f32", "1.0", "0.0"}, {"f64", "1.0", "0.0"}, {"bf16", "1.0", "0.0"},
+      {"u32", "1", "0"},     {"u64", "1", "0"},     {"s32", "1", "0"},
+  };
+
+  for (const TestCase& tc : kCases) {
+    SCOPED_TRACE(tc.type);
+    std::string hlo =
+        absl::StrFormat(kModuleTemplate, tc.type, tc.type, tc.type, tc.type,
+                        tc.value, tc.type, tc.type, tc.zero, tc.type);
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> m,
+                         ParseAndReturnVerifiedModule(hlo));
+    ASSERT_THAT(AlgebraicSimplifier(default_options_).Run(m.get()),
+                absl_testing::IsOkAndHolds(true));
+    EXPECT_THAT(
+        m->entry_computation()->root_instruction(),
+        GmockMatch(m::Multiply(
+            m::Broadcast(m::Constant()),
+            m::Convert(
+                m::Add(m::Iota().WithShape(m::Shape().WithElementType(S64)),
+                       m::Broadcast(m::ConstantScalar(1)))
+                    .WithShape(m::Shape().WithElementType(S64))))));
+  }
+}
+
+TEST_F(AlgebraicSimplifierTest,
+       ReduceWindowCumSumBroadcastOfConstantMaxS32ReductionDimStaysS32Iota) {
+  // Keep S32 iota when the reduction dimension fits in S32, including at
+  // INT32_MAX and when a non-reduction dimension exceeds INT32_MAX.
+  constexpr absl::string_view kModules[] = {
+      R"(
+        HloModule m
+        add_f32 {
+          p0 = f32[] parameter(0)
+          p1 = f32[] parameter(1)
+          ROOT a = f32[] add(p0, p1)
+        }
+
+        ENTRY test {
+          c = f32[] constant(1.0)
+          b = f32[2147483647] broadcast(c), dimensions={}
+          c_zero = f32[] constant(0.0)
+          ROOT rw = f32[2147483647] reduce-window(b, c_zero),
+            window={size=2147483647 pad=2147483646_0}, to_apply=add_f32
+        }
+      )",
+      R"(
+        HloModule m
+        add_f32 {
+          p0 = f32[] parameter(0)
+          p1 = f32[] parameter(1)
+          ROOT a = f32[] add(p0, p1)
+        }
+
+        ENTRY test {
+          c = f32[] constant(1.0)
+          b = f32[2147483648,10] broadcast(c), dimensions={}
+          c_zero = f32[] constant(0.0)
+          ROOT rw = f32[2147483648,10] reduce-window(b, c_zero),
+            window={size=1x10 pad=0_0x9_0}, to_apply=add_f32
+        }
+      )",
+  };
+
+  for (absl::string_view hlo : kModules) {
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> m,
+                         ParseAndReturnVerifiedModule(hlo));
+    ASSERT_THAT(AlgebraicSimplifier(default_options_).Run(m.get()),
+                absl_testing::IsOkAndHolds(true));
+    EXPECT_THAT(
+        m->entry_computation()->root_instruction(),
+        GmockMatch(m::Multiply(
+            m::Broadcast(m::Constant()),
+            m::Convert(
+                m::Add(m::Iota().WithShape(m::Shape().WithElementType(S32)),
+                       m::Broadcast(m::ConstantScalar(1)))
+                    .WithShape(m::Shape().WithElementType(S32))))));
+  }
+}
+
 // Test that Const + A is canonicalized to A + Const.
 TEST_F(AlgebraicSimplifierTest, AddConstOnLHS) {
   auto m = CreateNewVerifiedModule();
