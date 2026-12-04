@@ -20,13 +20,18 @@ limitations under the License.
 #include <limits>
 #include <memory>
 #include <random>
+#include <string>
+#include <utility>
 #include <vector>
 
 #include "xla/tests/xla_test_backend_predicates.h"
 #include "absl/algorithm/container.h"
 #include "absl/base/casts.h"
+#include "absl/strings/string_view.h"
+#include "absl/strings/substitute.h"
 #include "xla/error_spec.h"
 #include "xla/hlo/builder/xla_builder.h"
+#include "xla/hlo/ir/hlo_module.h"
 #include "xla/literal.h"
 #include "xla/literal_util.h"
 #include "xla/service/hlo_runner_interface.h"
@@ -2512,6 +2517,40 @@ TEST_F(ConvertTest, RoundNearestEvenClampToS32) {
   Literal input = LiteralUtil::CreateR1<float>(input_values);
   ComputeAndCompare(&builder, {&input}, ErrorSpec{0, 0});
 }
+
+class ConvertNonStandardPredTest
+    : public HloInterpreterReferenceMixin<HloTestBase>,
+      public ::testing::WithParamInterface<absl::string_view> {};
+
+TEST_P(ConvertNonStandardPredTest, Convert) {
+  if (test::DeviceTypeIs(test::kTpu)) {
+    // TODO(b/480995909): Enable on TPU once TPU clamps non-standard PRED
+    // values on convert.
+    GTEST_SKIP() << "XLA:TPU does not clamp non-standard PRED values on "
+                    "convert.";
+  }
+  const std::string hlo_text = absl::Substitute(R"(
+HloModule convert_non_standard_pred
+
+ENTRY main {
+  raw = u8[4] parameter(0)
+  p = pred[4] bitcast-convert(raw)
+  ROOT converted = $0[4] convert(p)
+}
+)",
+                                                GetParam());
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(hlo_text));
+  Literal input = LiteralUtil::CreateR1<uint8_t>({0, 1, 2, 255});
+  EXPECT_TRUE(RunAndCompare(std::move(module), {&input}, ErrorSpec{0, 0}));
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    ConvertNonStandardPredTestSuite, ConvertNonStandardPredTest,
+    ::testing::Values("u8", "s8", "s32", "f32"),
+    [](const ::testing::TestParamInfo<absl::string_view>& info) {
+      return std::string(info.param);
+    });
 
 }  // namespace
 }  // namespace xla

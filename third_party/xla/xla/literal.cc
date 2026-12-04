@@ -1841,9 +1841,14 @@ void LiteralBase::EachCellAsString(
 
 namespace {
 
+template <typename NativeSrcT>
+using ConvertSrcStorageType =
+    std::conditional_t<std::is_same_v<NativeSrcT, bool>, uint8_t, NativeSrcT>;
+
 template <typename NativeSrcT, typename NativeDestT>
-void ConvertBetweenNativeTypes(absl::Span<const NativeSrcT> src_data,
-                               void* dst_base) {
+void ConvertBetweenNativeTypes(
+    absl::Span<const ConvertSrcStorageType<NativeSrcT>> src_data,
+    void* dst_base) {
   static_assert(!std::is_same_v<NativeSrcT, NativeDestT>);
   auto converter = [](NativeSrcT src) -> NativeDestT {
     // C++ [conv.bool]p1:
@@ -1894,8 +1899,14 @@ void ConvertBetweenNativeTypes(absl::Span<const NativeSrcT> src_data,
   };
 
   NativeDestT* dest_data = static_cast<NativeDestT*>(dst_base);
-  for (const NativeSrcT& src : src_data) {
-    *(dest_data++) = converter(src);
+  for (const ConvertSrcStorageType<NativeSrcT>& raw_src : src_data) {
+    if constexpr (std::is_same_v<NativeSrcT, bool>) {
+      // Normalize raw PRED bytes (e.g., from bitcast-convert) before converting
+      // so we never load a non-{0, 1} byte as a C++ bool.
+      *(dest_data++) = converter(raw_src != 0);
+    } else {
+      *(dest_data++) = converter(raw_src);
+    }
   }
 }
 
@@ -1905,8 +1916,14 @@ absl::Status ConvertIfDestTypeMatches(const LiteralBase& src_literal,
   DCHECK(dst_literal.shape().IsArray());
   using NativeSrcT = NativeTypeOf<kSrcType>;
   // Pass raw data Span/pointers to called template methods to avoid duplicating
-  // the Literal method calls to many time which hurts code size.
-  auto src_data = src_literal.data<NativeSrcT>();
+  // the Literal method calls too many times, which hurts code size.
+  absl::Span<const ConvertSrcStorageType<NativeSrcT>> src_data = [&]() {
+    if constexpr (kSrcType == PRED) {
+      return RawData<uint8_t>(src_literal);
+    } else {
+      return src_literal.data<NativeSrcT>();
+    }
+  }();
   void* dst_base = dst_literal.untyped_data();
   DCHECK_EQ(src_data.size(), dst_literal.element_count());
   return primitive_util::ArrayTypeSwitch(

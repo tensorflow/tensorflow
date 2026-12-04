@@ -7390,6 +7390,32 @@ TEST_F(HloEvaluatorTest, ConvertC128ToC64) {
   EXPECT_TRUE(LiteralTestUtil::Equal(expected, result));
 }
 
+TEST_F(HloEvaluatorTest, ConvertNonStandardPred) {
+  constexpr absl::string_view kHloText = R"(
+  HloModule m
+
+  ENTRY main {
+    raw = u8[4] constant({0, 1, 2, 255})
+    p = pred[4] bitcast-convert(raw)
+    to_u8 = u8[4] convert(p)
+    to_s8 = s8[4] convert(p)
+    to_s32 = s32[4] convert(p)
+    to_f32 = f32[4] convert(p)
+    ROOT result = (u8[4], s8[4], s32[4], f32[4]) tuple(
+        to_u8, to_s8, to_s32, to_f32)
+  }
+  )";
+  ASSERT_OK_AND_ASSIGN(m_, ParseAndReturnVerifiedModule(kHloText));
+  ASSERT_OK_AND_ASSIGN(Literal result,
+                       HloEvaluator().Evaluate(*m_->entry_computation(), {}));
+  Literal expected = LiteralUtil::MakeTupleOwned(
+      LiteralUtil::CreateR1<uint8_t>({0, 1, 1, 1}),
+      LiteralUtil::CreateR1<int8_t>({0, 1, 1, 1}),
+      LiteralUtil::CreateR1<int32_t>({0, 1, 1, 1}),
+      LiteralUtil::CreateR1<float>({0.0f, 1.0f, 1.0f, 1.0f}));
+  EXPECT_TRUE(LiteralTestUtil::Equal(expected, result));
+}
+
 // Tests that HloEvaluator can evaluate an instruction even when its operands
 // are not constant.
 TEST_F(HloEvaluatorTest, RecursivelyEvaluateNonConstantOperands) {

@@ -2049,6 +2049,24 @@ TEST_F(LiteralUtilTest, ConvertIfTypesMatch) {
   EXPECT_EQ(c128.Convert(S32).status().code(), tsl::error::UNIMPLEMENTED);
 }
 
+TEST_F(LiteralUtilTest, ConvertFromNonStandardPred) {
+  Literal raw_u8 = LiteralUtil::CreateR1<uint8_t>({0, 1, 2, 255});
+  ASSERT_OK_AND_ASSIGN(Literal pred,
+                       raw_u8.BitcastConvert(ShapeUtil::MakeShape(PRED, {4})));
+
+  ASSERT_OK_AND_ASSIGN(Literal to_u8, pred.Convert(U8));
+  EXPECT_EQ(to_u8, LiteralUtil::CreateR1<uint8_t>({0, 1, 1, 1}));
+
+  ASSERT_OK_AND_ASSIGN(Literal to_s8, pred.Convert(S8));
+  EXPECT_EQ(to_s8, LiteralUtil::CreateR1<int8_t>({0, 1, 1, 1}));
+
+  ASSERT_OK_AND_ASSIGN(Literal to_s32, pred.Convert(S32));
+  EXPECT_EQ(to_s32, LiteralUtil::CreateR1<int32_t>({0, 1, 1, 1}));
+
+  ASSERT_OK_AND_ASSIGN(Literal to_f32, pred.Convert(F32));
+  EXPECT_EQ(to_f32, LiteralUtil::CreateR1<float>({0.0f, 1.0f, 1.0f, 1.0f}));
+}
+
 TEST_F(LiteralUtilTest, ConvertFromF4E2M1FN) {
   // Raw F4 inputs.
   Literal f4 = LiteralUtil::CreateR1<tsl::float4_e2m1fn>({
