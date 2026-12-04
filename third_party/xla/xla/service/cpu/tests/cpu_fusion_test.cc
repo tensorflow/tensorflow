@@ -804,7 +804,7 @@ struct KernelThunkInfo {
   uint64_t num_workgroups_x = 0;
 };
 
-class CpuScatterMultiWorkgroupTest : public HloPjRtTestBase {
+class CpuScatterMultiWorkgroupTest : public HloTestBase {
  protected:
   static std::string Build1DScatterHlo(
       absl::string_view type, int64_t num_bins, int64_t num_updates,
