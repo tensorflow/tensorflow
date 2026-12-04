@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <memory>
 
+#include "absl/types/span.h"
 #include "tensorflow/core/lib/png/png_io.h"
 #include "tensorflow/core/platform/env.h"
 #include "tensorflow/core/platform/test.h"
@@ -151,8 +152,9 @@ void TestDecodeAnimatedGif(Env* env, const uint8_t* gif_data,
   const int height = static_cast<int>(decode.height);
   std::unique_ptr<uint8_t[]> png_imgdata(
       new uint8_t[height * width * decode.channels]);
-  png::CommonFinishDecode(reinterpret_cast<png_bytep>(png_imgdata.get()),
-                          decode.channels * width * sizeof(uint8_t), &decode);
+  png::CommonFinishDecode(
+      absl::Span<uint8_t>(png_imgdata.get(), height * width * decode.channels),
+      decode.channels * width * sizeof(uint8_t), &decode);
 
   int frame_len = width * height * decode.channels;
   int gif_idx = frame_len * frame_idx;

@@ -21,6 +21,7 @@ limitations under the License.
 #define EIGEN_USE_THREADS
 
 #include "absl/strings/str_join.h"
+#include "absl/types/span.h"
 #include "tensorflow/core/framework/bounds_check.h"
 #include "tensorflow/core/framework/op_kernel.h"
 #include "tensorflow/core/framework/register_types.h"
@@ -114,7 +115,9 @@ class EncodePngOp : public OpKernel {
     std::vector<int64_t> bad_image_indices;
     tstring* output_data = output->flat<tstring>().data();
 
-    const uint8_t* image_data = static_cast<uint8_t*>(image.data());
+    // The span counts bytes, two per element of a uint16 image.
+    const absl::Span<const uint8_t> image_data(
+        static_cast<const uint8_t*>(image.data()), image.TotalBytes());
     const int64_t row_bytes = width * channels * desired_channel_bits_ / 8;
     const int64_t image_bytes = height * row_bytes;
 
@@ -131,9 +134,10 @@ class EncodePngOp : public OpKernel {
                         &bad_image_indices](int64_t start, int64_t end) {
                          for (int64_t i = start; i < end; ++i) {
                            bool success = png::WriteImageToBuffer(
-                               image_data + i * image_bytes, width, height,
-                               row_bytes, channels, desired_channel_bits,
-                               compression, output_data + i, nullptr);
+                               image_data.subspan(i * image_bytes, image_bytes),
+                               width, height, row_bytes, channels,
+                               desired_channel_bits, compression,
+                               output_data + i, nullptr);
                            if (TF_PREDICT_FALSE(!success)) {
                              tsl::mutex_lock lock(bad_image_mu);
                              bad_image_indices.push_back(i);

@@ -3625,7 +3625,10 @@ tf_kernel_library(
 tf_kernel_library(
     name = "summary_image_op",
     prefix = "summary_image_op",
-    deps = LOGGING_DEPS + ["//tensorflow/core/lib/png:png_io"],
+    deps = LOGGING_DEPS + [
+        "//tensorflow/core/lib/png:png_io",
+        "@com_google_absl//absl/types:span",
+    ],
 )
 
 # TODO(b/162630222): remove this target
@@ -7741,6 +7744,7 @@ cc_library(
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/synchronization",
+        "@com_google_absl//absl/types:span",
         "@com_google_protobuf//:protobuf",
         "@ducc//:fft_wrapper",
         "@eigen_archive//:eigen3",

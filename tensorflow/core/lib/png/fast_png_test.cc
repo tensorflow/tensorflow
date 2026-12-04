@@ -81,7 +81,8 @@ void VerifyDecodedPixels(absl::string_view encoded,
   EXPECT_EQ(decode.channels, channels);
 
   std::vector<uint8_t> decoded(height * width * channels);
-  ASSERT_TRUE(CommonFinishDecode(decoded.data(), width * channels, &decode));
+  ASSERT_TRUE(
+      CommonFinishDecode(absl::MakeSpan(decoded), width * channels, &decode));
 
   for (int y = 0; y < height; ++y) {
     for (int x = 0; x < width; ++x) {
@@ -100,7 +101,7 @@ void VerifyLosslessRoundTrip(int width, int height, int channels,
       MakeTestImage(width, height, channels, row_bytes);
 
   tstring encoded;
-  ASSERT_TRUE(WriteImageToBuffer(src.data(), width, height, row_bytes, channels,
+  ASSERT_TRUE(WriteImageToBuffer(src, width, height, row_bytes, channels,
                                  /*channel_bits=*/8, compression, &encoded,
                                  /*metadata=*/nullptr));
   ASSERT_FALSE(encoded.empty());
@@ -152,7 +153,7 @@ TEST(FastPngTest, RejectsUnsupportedParametersWithoutMutatingOutput) {
 
   // WriteImageToBuffer must also reject row_bytes < width * num_channels *
   // (channel_bits / 8) without reading out of bounds in the libpng fallback.
-  EXPECT_FALSE(WriteImageToBuffer(pixels.data(), kSide, kSide,
+  EXPECT_FALSE(WriteImageToBuffer(pixels, kSide, kSide,
                                   /*row_bytes=*/kRowBytes - 1, kChannels,
                                   /*channel_bits=*/8, kAnyFastLevel, &out,
                                   /*metadata=*/nullptr));
@@ -211,7 +212,7 @@ TEST(FastPngTest, MetadataFallsBackToLibpngAndPreservesTextChunks) {
   std::vector<std::pair<std::string, std::string>> metadata = {
       {"Author", "TensorFlow"}};
   std::string encoded;
-  ASSERT_TRUE(WriteImageToBuffer(pixels.data(), kSide, kSide, kSide * kChannels,
+  ASSERT_TRUE(WriteImageToBuffer(pixels, kSide, kSide, kSide * kChannels,
                                  kChannels, /*channel_bits=*/8, kAnyFastLevel,
                                  &encoded, &metadata));
   EXPECT_NE(encoded.find("Author"), std::string::npos);

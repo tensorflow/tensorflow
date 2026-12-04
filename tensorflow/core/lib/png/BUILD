@@ -74,8 +74,21 @@ cc_library(
         "@com_google_absl//absl/log",
         "@com_google_absl//absl/log:check",
         "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/types:span",
         "@png",
         "@zlib",
+    ],
+)
+
+tf_cc_test(
+    name = "png_io_test",
+    srcs = ["png_io_test.cc"],
+    deps = [
+        ":png_io",
+        "//tensorflow/core/platform:png",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/types:span",
+        "@com_google_googletest//:gtest_main",
     ],
 )
 
@@ -92,6 +105,7 @@ tf_cc_test(
         ":png_io",
         "//tensorflow/core/platform:tstring",
         "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/types:span",
         "@com_google_googletest//:gtest_main",
     ],
 )

@@ -25,6 +25,7 @@ limitations under the License.
 
 #include "absl/status/status.h"
 #include "absl/strings/str_cat.h"
+#include "absl/types/span.h"
 #include "tensorflow/core/framework/register_types.h"
 #include "tensorflow/core/framework/summary.pb.h"
 #include "tensorflow/core/framework/types.h"
@@ -106,9 +107,10 @@ absl::Status AddImages(const std::string& tag, int max_images, int batch_size,
     si->set_colorspace(depth);
     const int channel_bits = 8;
     const int compression = -1;  // Use zlib default
-    if (!png::WriteImageToBuffer(image.data(), w, h, w * depth, depth,
-                                 channel_bits, compression,
-                                 si->mutable_encoded_image_string(), nullptr)) {
+    if (!png::WriteImageToBuffer(
+            absl::Span<const uint8_t>(image.data(), image.size()), w, h,
+            w * depth, depth, channel_bits, compression,
+            si->mutable_encoded_image_string(), nullptr)) {
       return absl::InternalError("PNG encoding failed");
     }
   }

@@ -108,5 +108,6 @@ tf_cc_test(
         "//tensorflow/core:test_main",
         "//tensorflow/core/lib/png:png_io",
         "@com_google_absl//absl/base",
+        "@com_google_absl//absl/types:span",
     ],
 )

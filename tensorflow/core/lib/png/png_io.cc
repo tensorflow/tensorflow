@@ -19,6 +19,7 @@ limitations under the License.
 #include <sys/types.h>
 #include <zlib.h>
 
+#include <algorithm>
 #include <csetjmp>
 #include <cstdint>
 #include <string>
@@ -31,12 +32,26 @@ limitations under the License.
 #include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/strings/string_view.h"
+#include "absl/types/span.h"
 #include "png.h"  // from @png
 #include "tensorflow/core/lib/png/fast_png.h"
 #include "tensorflow/core/lib/png/png_io.h"
 #include "tensorflow/core/platform/byte_order.h"
 #include "tensorflow/core/platform/logging.h"
 #include "tensorflow/core/platform/png.h"
+
+// The code below is held to the Safe Buffers programming model: with the
+// unsafe buffer usage warning of clang enabled on the command line, the
+// pragma below makes pointer arithmetic on the pixel buffers an error here.
+// The warning is not enabled on the target because the headers included
+// above are not free of unsafe pointer arithmetic yet, and an include has to
+// go above this point for the same reason. Clang runs the analysis only when
+// the warning is enabled on the command line, so a build without it does not
+// get this check.
+#if defined(__clang__)
+#pragma clang diagnostic push
+#pragma clang diagnostic error "-Wunsafe-buffer-usage"
+#endif
 
 namespace tensorflow {
 namespace png {
@@ -47,42 +62,31 @@ namespace png {
 
 namespace {
 
-#define PTR_INC(type, ptr, del) \
-  (ptr = reinterpret_cast<type*>(reinterpret_cast<char*>(ptr) + (del)))
-#define CPTR_INC(type, ptr, del)                                            \
-  (ptr = reinterpret_cast<const type*>(reinterpret_cast<const char*>(ptr) + \
-                                       (del)))
-
-// Convert from 8 bit components to 16. This works in-place.
-static void Convert8to16(const uint8_t* p8, int num_comps, int p8_row_bytes,
-                         int width, int height_in, uint16_t* p16,
-                         int p16_row_bytes) {
+// Convert from 8 bit components to 16. This works in-place: `data` holds the
+// 8 bit samples on entry, and on return every sample is two bytes that both
+// hold the sample, which is sample * 0x101 on every platform. Rows are
+// converted from the last one up and each row from its last sample up, so
+// that a sample is never read again after it has been overwritten.
+static void Convert8to16(absl::Span<uint8_t> data, int num_comps, int width,
+                         int height_in, int row_bytes) {
   // Force height*row_bytes computations to use 64 bits. Height*width is
   // enforced to < 29 bits in decode_png_op.cc, but height*row_bytes is
   // height*width*channels*(8bit?1:2) which is therefore only constrained to <
   // 33 bits.
-  int64_t height = static_cast<int64_t>(height_in);
+  const int64_t height = static_cast<int64_t>(height_in);
 
-  // Adjust pointers to copy backwards
-  width *= num_comps;
-  CPTR_INC(uint8_t, p8,
-           (height - 1) * p8_row_bytes + (width - 1) * sizeof(*p8));
-  PTR_INC(uint16_t, p16,
-          (height - 1) * p16_row_bytes + (width - 1) * sizeof(*p16));
-  int bump8 = width * sizeof(*p8) - p8_row_bytes;
-  int bump16 = width * sizeof(*p16) - p16_row_bytes;
-  for (; height-- != 0;
-       CPTR_INC(uint8_t, p8, bump8), PTR_INC(uint16_t, p16, bump16)) {
-    for (int w = width; w-- != 0; --p8, --p16) {
-      uint32_t pix = *p8;
-      pix |= pix << 8;
-      *p16 = static_cast<uint16_t>(pix);
+  const int samples_per_row = width * num_comps;
+  const int64_t row_bytes64 = row_bytes;
+  for (int64_t y = height - 1; y >= 0; --y) {
+    const absl::Span<uint8_t> row =
+        data.subspan(static_cast<size_t>(y * row_bytes64), 2 * samples_per_row);
+    for (int x = samples_per_row - 1; x >= 0; --x) {
+      const uint8_t sample = row[x];
+      row[2 * x] = sample;
+      row[2 * x + 1] = sample;
     }
   }
 }
-
-#undef PTR_INC
-#undef CPTR_INC
 
 void ErrorHandler(png_structp png_ptr, png_const_charp msg) {
   DecodeContext* const ctx =
@@ -100,7 +104,7 @@ void WarningHandler(png_structp png_ptr, png_const_charp msg) {
 void StringReader(png_structp png_ptr, png_bytep data, png_size_t length) {
   DecodeContext* const ctx =
       absl::bit_cast<DecodeContext*>(png_get_io_ptr(png_ptr));
-  if (static_cast<png_size_t>(ctx->data_left) < length) {
+  if (static_cast<png_size_t>(ctx->data.size()) < length) {
     // Don't zero out the data buffer as it has been lazily allocated (copy on
     // write) and zeroing it out here can produce an OOM. Since the buffer is
     // only used for reading data from the image, this doesn't result in any
@@ -108,9 +112,8 @@ void StringReader(png_structp png_ptr, png_bytep data, png_size_t length) {
     // exit with error.
     png_error(png_ptr, "More bytes requested to read than available");
   } else {
-    memcpy(data, ctx->data, length);
-    ctx->data += length;
-    ctx->data_left -= length;
+    std::copy_n(ctx->data.begin(), length, data);
+    ctx->data = ctx->data.subspan(length);
   }
 }
 
@@ -123,12 +126,10 @@ void StringWriter(png_structp png_ptr, png_bytep data, png_size_t length) {
 void StringWriterFlush(png_structp png_ptr) {}
 
 char* check_metadata_string(const std::string& s) {
-  const char* const c_string = s.c_str();
-  const size_t length = s.size();
-  if (strlen(c_string) != length) {
+  if (s.find('\0') != std::string::npos) {
     LOG(WARNING) << "Warning! Metadata contains \\0 character(s).";
   }
-  return const_cast<char*>(c_string);
+  return const_cast<char*>(s.c_str());
 }
 
 }  // namespace
@@ -197,8 +198,8 @@ bool DecodeHeader(absl::string_view png_string, int* width, int* height,
     png_textp text_ptr = nullptr;
     int num_text = 0;
     png_get_text(context.png_ptr, context.info_ptr, &text_ptr, &num_text);
-    for (int i = 0; i < num_text; i++) {
-      const png_text& text = text_ptr[i];
+    for (const png_text& text :
+         absl::Span<const png_text>(text_ptr, num_text)) {
       metadata->push_back(std::make_pair(text.key, text.text));
     }
   }
@@ -231,8 +232,8 @@ bool CommonInitDecode(absl::string_view png_string, int desired_channels,
     CommonFreeDecode(context);
     return false;
   }
-  context->data = absl::bit_cast<const uint8_t*>(png_string.data());
-  context->data_left = png_string.size();
+  context->data = absl::Span<const uint8_t>(
+      absl::bit_cast<const uint8_t*>(png_string.data()), png_string.size());
   png_set_read_fn(context->png_ptr, context, StringReader);
   png_read_info(context->png_ptr, context->info_ptr);
   png_get_IHDR(context->png_ptr, context->info_ptr, &context->width,
@@ -315,8 +316,25 @@ bool CommonInitDecode(absl::string_view png_string, int desired_channels,
   return true;
 }
 
-bool CommonFinishDecode(png_bytep data, int row_bytes, DecodeContext* context) {
-  CHECK_NOTNULL(data);
+bool CommonFinishDecode(absl::Span<uint8_t> data, int row_bytes,
+                        DecodeContext* context) {
+  // libpng writes a whole row of samples at the offset of every row, whatever
+  // row_bytes is, so rows that lie closer together would overlap.
+  const int64_t libpng_row_bytes = static_cast<int64_t>(
+      png_get_rowbytes(context->png_ptr, context->info_ptr));
+  // The 8 to 16 bit conversion below takes twice that many bytes per row.
+  const int64_t bytes_per_row =
+      context->need_to_synthesize_16 ? 2 * libpng_row_bytes : libpng_row_bytes;
+  // The last row starts (height - 1) * row_bytes bytes into the buffer.
+  const int64_t image_bytes = static_cast<int64_t>(context->height) * row_bytes;
+  if (row_bytes < bytes_per_row ||
+      static_cast<int64_t>(data.size()) < image_bytes) {
+    VLOG(1) << ": DecodePNG <- output buffer of " << data.size()
+            << " bytes cannot hold " << context->height << " rows of "
+            << row_bytes << " bytes that take " << bytes_per_row;
+    CommonFreeDecode(context);
+    return false;
+  }
 
   // we need to re-set the jump point so that we trap the errors
   // within *this* function (and not CommonInitDecode())
@@ -326,10 +344,13 @@ bool CommonFinishDecode(png_bytep data, int row_bytes, DecodeContext* context) {
     return false;
   }
   // png_read_row() takes care of offsetting the pointer based on interlacing
+  const int64_t row_bytes64 = row_bytes;
   for (int p = 0; p < context->num_passes; ++p) {
-    png_bytep row = data;
-    for (int h = context->height; h-- != 0; row += row_bytes) {
-      png_read_row(context->png_ptr, row, nullptr);
+    for (png_uint_32 h = 0; h < context->height; ++h) {
+      png_read_row(
+          context->png_ptr,
+          data.subspan(static_cast<size_t>(h * row_bytes64), row_bytes).data(),
+          nullptr);
     }
   }
 
@@ -343,19 +364,18 @@ bool CommonFinishDecode(png_bytep data, int row_bytes, DecodeContext* context) {
   CommonFreeDecode(context);
 
   // Synthesize 16 bits from 8 if requested.
-  if (context->need_to_synthesize_16)
-    Convert8to16(absl::bit_cast<uint8_t*>(data), context->channels, row_bytes,
-                 context->width, context->height,
-                 absl::bit_cast<uint16_t*>(data), row_bytes);
+  if (context->need_to_synthesize_16) {
+    Convert8to16(data, context->channels, context->width, context->height,
+                 row_bytes);
+  }
   return ok;
 }
 
 template <typename T>
 bool WriteImageToBuffer(
-    const void* image, int width, int height, int row_bytes, int num_channels,
-    int channel_bits, int compression, T* png_string,
+    absl::Span<const uint8_t> image, int width, int height, int row_bytes,
+    int num_channels, int channel_bits, int compression, T* png_string,
     const std::vector<std::pair<std::string, std::string> >* metadata) {
-  CHECK_NOTNULL(image);
   CHECK_NOTNULL(png_string);
   // Although this case is checked inside png.cc and issues an error message,
   // that error causes memory corruption.
@@ -365,9 +385,17 @@ bool WriteImageToBuffer(
           static_cast<int64_t>(width) * num_channels * (channel_bits / 8)) {
     return false;
   }
+  // The encoders read the samples of every row and none of the padding, and
+  // the last sample ends this many bytes into the buffer.
+  const int64_t image_bytes =
+      static_cast<int64_t>(height - 1) * row_bytes +
+      static_cast<int64_t>(width) * num_channels * (channel_bits / 8);
+  if (static_cast<int64_t>(image.size()) < image_bytes) {
+    return false;
+  }
 
   if ((metadata == nullptr || metadata->empty()) &&
-      TryFastEncodePng(image, width, height, row_bytes, num_channels,
+      TryFastEncodePng(image.data(), width, height, row_bytes, num_channels,
                        channel_bits, compression, png_string)) {
     return true;
   }
@@ -433,8 +461,12 @@ bool WriteImageToBuffer(
   png_write_info(png_ptr, info_ptr);
   if (channel_bits > 8 && port::kLittleEndian) png_set_swap(png_ptr);
 
-  png_byte* row = reinterpret_cast<png_byte*>(const_cast<void*>(image));
-  for (; height--; row += row_bytes) png_write_row(png_ptr, row);
+  const int64_t row_bytes64 = row_bytes;
+  for (int y = 0; y < height; ++y) {
+    png_write_row(
+        png_ptr,
+        image.subspan(static_cast<size_t>(y * row_bytes64), row_bytes).data());
+  }
   png_write_end(png_ptr, nullptr);
 
   png_destroy_write_struct(&png_ptr, &info_ptr);
@@ -442,13 +474,18 @@ bool WriteImageToBuffer(
 }
 
 template bool WriteImageToBuffer<std::string>(
-    const void* image, int width, int height, int row_bytes, int num_channels,
-    int channel_bits, int compression, std::string* png_string,
+    absl::Span<const uint8_t> image, int width, int height, int row_bytes,
+    int num_channels, int channel_bits, int compression,
+    std::string* png_string,
     const std::vector<std::pair<std::string, std::string> >* metadata);
 template bool WriteImageToBuffer<tstring>(
-    const void* image, int width, int height, int row_bytes, int num_channels,
-    int channel_bits, int compression, tstring* png_string,
+    absl::Span<const uint8_t> image, int width, int height, int row_bytes,
+    int num_channels, int channel_bits, int compression, tstring* png_string,
     const std::vector<std::pair<std::string, std::string> >* metadata);
 
 }  // namespace png
 }  // namespace tensorflow
+
+#if defined(__clang__)
+#pragma clang diagnostic pop
+#endif

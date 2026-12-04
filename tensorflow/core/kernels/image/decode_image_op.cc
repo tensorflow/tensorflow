@@ -29,6 +29,7 @@ limitations under the License.
 #include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
+#include "absl/types/span.h"
 #include "xla/tsl/util/byte_swap_array.h"
 #include "tensorflow/core/framework/bounds_check.h"
 #include "tensorflow/core/framework/op_kernel.h"
@@ -461,18 +462,20 @@ class DecodeImageV2Op : public OpKernel {
     }
 
     if (data_type_ == DataType::DT_UINT8) {
-      OP_REQUIRES(
-          context,
-          png::CommonFinishDecode(
-              reinterpret_cast<png_bytep>(output->flat<uint8_t>().data()),
-              decode.channels * width * sizeof(uint8_t), &decode),
-          absl::InvalidArgumentError(
-              absl::StrCat("Invalid PNG data, size ", input.size())));
+      OP_REQUIRES(context,
+                  png::CommonFinishDecode(
+                      absl::Span<uint8_t>(output->flat<uint8_t>().data(),
+                                          output->NumElements()),
+                      decode.channels * width * sizeof(uint8_t), &decode),
+                  absl::InvalidArgumentError(
+                      absl::StrCat("Invalid PNG data, size ", input.size())));
     } else if (data_type_ == DataType::DT_UINT16) {
       OP_REQUIRES(
           context,
           png::CommonFinishDecode(
-              reinterpret_cast<png_bytep>(output->flat<uint16_t>().data()),
+              absl::Span<uint8_t>(
+                  reinterpret_cast<uint8_t*>(output->flat<uint16_t>().data()),
+                  output->NumElements() * sizeof(uint16_t)),
               decode.channels * width * sizeof(uint16_t), &decode),
           absl::InvalidArgumentError(
               absl::StrCat("Invalid PNG data, size ", input.size())));
@@ -484,7 +487,9 @@ class DecodeImageV2Op : public OpKernel {
           new uint16_t[height * width * decode.channels]);
       OP_REQUIRES(context,
                   png::CommonFinishDecode(
-                      reinterpret_cast<png_bytep>(buffer.get()),
+                      absl::Span<uint8_t>(
+                          reinterpret_cast<uint8_t*>(buffer.get()),
+                          height * width * decode.channels * sizeof(uint16_t)),
                       decode.channels * width * sizeof(uint16_t), &decode),
                   absl::InvalidArgumentError(
                       absl::StrCat("Invalid PNG data, size ", input.size())));

@@ -18,6 +18,7 @@ limitations under the License.
 
 // See docs in ../ops/summary_ops.cc.
 
+#include "absl/types/span.h"
 #include "tensorflow/core/framework/op_kernel.h"
 #include "tensorflow/core/framework/summary.pb.h"
 #include "tensorflow/core/lib/core/errors.h"
@@ -170,7 +171,8 @@ class SummaryImageOp : public OpKernel {
       const int channel_bits = 8;
       const int compression = -1;  // Use zlib default
       if (!png::WriteImageToBuffer(
-              image.data(), w, h, w * depth, depth, channel_bits, compression,
+              absl::Span<const uint8_t>(image.data(), image.size()), w, h,
+              w * depth, depth, channel_bits, compression,
               si->mutable_encoded_image_string(), nullptr)) {
         return absl::InternalError("PNG encoding failed");
       }
