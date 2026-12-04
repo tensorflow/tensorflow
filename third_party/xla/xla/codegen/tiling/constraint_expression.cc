@@ -81,6 +81,25 @@ std::optional<ConjointConstraints> TryIntersectConjointConstraints(
   return result;
 }
 
+bool IsConstraintSatisfied(const Constraint& constraint,
+                           std::optional<int64_t> value) {
+  return value.has_value() && constraint.interval.Contains(*value);
+}
+
+bool IsConstraintSatisfied(const Constraint& constraint,
+                           absl::Span<const int64_t> dim_values) {
+  return IsConstraintSatisfied(
+      constraint,
+      SafeEvaluateSymbolicExpr(constraint.expr, dim_values, /*syms=*/{}));
+}
+
+bool IsConjunctionSatisfied(const ConjointConstraints& conjunction,
+                            absl::Span<const int64_t> dim_values) {
+  return absl::c_all_of(conjunction, [&](const Constraint& constraint) {
+    return IsConstraintSatisfied(constraint, dim_values);
+  });
+}
+
 }  // namespace
 
 ConstraintExpression operator&&(const ConstraintExpression& first,
@@ -170,33 +189,26 @@ bool ConstraintExpression::IsSatisfiedBy(
 
   return absl::c_any_of(
       disjoint_conjoint_constraints_, [&](const auto& conjunction) {
-        return absl::c_all_of(conjunction, [&](const Constraint& constraint) {
-          int64_t value = constraint.expr.Evaluate(dim_values);
-          return constraint.interval.Contains(value);
-        });
+        return IsConjunctionSatisfied(conjunction, dim_values);
       });
 }
 
 void ConstraintExpression::PrintUnsatisfiedConstraints(
     absl::Span<const int64_t> dim_values, std::ostream& out) const {
-  auto is_conjunction_satisfied = [&](const auto& conjunction) {
-    return absl::c_all_of(conjunction, [&](const Constraint& constraint) {
-      int64_t value = constraint.expr.Evaluate(dim_values);
-      return constraint.interval.Contains(value);
-    });
-  };
-
   for (const auto& [i, conjunction] :
        llvm::enumerate(disjoint_conjoint_constraints_)) {
-    if (is_conjunction_satisfied(conjunction)) {
+    if (IsConjunctionSatisfied(conjunction, dim_values)) {
       continue;
     }
     out << "Unsatisfied conjunction: #" << i << "\n";
     for (const Constraint& constraint : conjunction) {
-      int64_t value = constraint.expr.Evaluate(dim_values);
-      if (!constraint.interval.Contains(value)) {
+      std::optional<int64_t> value =
+          SafeEvaluateSymbolicExpr(constraint.expr, dim_values, /*syms=*/{});
+      if (!IsConstraintSatisfied(constraint, value)) {
         out << " -- " << constraint.expr << " in "
-            << constraint.interval.ToString() << ". Value: " << value << "\n";
+            << constraint.interval.ToString() << ". Value: "
+            << (value.has_value() ? std::to_string(*value) : "undefined")
+            << "\n";
       }
     }
   }

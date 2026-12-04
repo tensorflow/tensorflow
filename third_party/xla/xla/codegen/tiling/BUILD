@@ -38,6 +38,7 @@ xla_cc_test(
     deps = [
         ":constraint_expression",
         "//xla/hlo/analysis:indexing_test_utils",
+        "//xla/hlo/analysis:interval",
         "//xla/hlo/analysis:symbolic_map",
         "//xla/tests:xla_internal_test_main",
         "@com_google_absl//absl/types:span",

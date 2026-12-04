@@ -24,6 +24,7 @@ limitations under the License.
 #include <gtest/gtest.h>
 #include "absl/types/span.h"
 #include "xla/hlo/analysis/indexing_test_utils.h"
+#include "xla/hlo/analysis/interval.h"
 #include "xla/hlo/analysis/symbolic_map_serialization.h"
 
 namespace xla {
@@ -328,6 +329,25 @@ TEST_F(ConstraintExpressionTest, ConstraintSatisfactionIsEvaluatedCorrectly) {
   // Nothing satisfies an unsatisfiable constraint expression.
   EXPECT_FALSE(ConstraintExpression::GetUnsatisfiable().IsSatisfiedBy(
       possible_tile_parameters));
+}
+
+TEST_F(ConstraintExpressionTest,
+       ZeroDivisorInModuloEvaluatesToUnsatisfiedWithoutCrash) {
+  ConstraintExpression constraints(
+      GetConstraint("24 mod (v0 floordiv 4)", 0, 0));
+
+  // For v0 = 2, (v0 floordiv 4) == 0; evaluating `24 mod 0` must return false
+  // rather than crashing.
+  EXPECT_FALSE(constraints.IsSatisfiedBy({2}));
+  std::stringstream ss;
+  constraints.PrintUnsatisfiedConstraints({2}, ss);
+  EXPECT_THAT(ss.str(), HasSubstr("Value: undefined"));
+
+  // For v0 = 8, (v0 floordiv 4) == 2, and 24 mod 2 == 0.
+  EXPECT_TRUE(constraints.IsSatisfiedBy({8}));
+
+  // For v0 = 20, (v0 floordiv 4) == 5, and 24 mod 5 == 4 != 0.
+  EXPECT_FALSE(constraints.IsSatisfiedBy({20}));
 }
 
 }  // namespace
