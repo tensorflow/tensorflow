@@ -447,36 +447,35 @@ class ShapeUtil {
   static bool IsEffectivelyMostMajorDimension(const Shape& shape,
                                               int64_t dimension);
 
-  // In this case, we care about transposes that permute dimensions of a shape
-  // that can be viewed as several logical components in the order of major to
-  // minor. As an example, let's consider a 0-2-1 transpose:
+  // Simplifies a logical transpose into its lowest-rank equivalent transpose by
+  // dropping size-1 dimensions and merging adjacent dimensions that remain
+  // contiguous and in the same relative order across the transpose.
   //
-  // If a shape can be viewed as three logical components 0-1-2 in the order of
-  // major to minor, a 0-2-1-transpose changes the order of such logical
-  // components to 0-2-1. We call the shape being transposed the input shape and
-  // the transposed shape the output shape. The logical view of the input/output
-  // shapes for the transpose are called the 0-1-2/0-2-1 shapes or the
-  // normalized shapes. The original input/output shapes are called unnormalized
-  // shapes.
+  // Parameters:
+  //   - input_shape, output_shape: Shapes of the transpose operand and result,
+  //     related by `output_shape[i] == input_shape[dimensions[i]]`. Both must
+  //     have layouts with descending minor_to_major order, or this returns a
+  //     FailedPreconditionError.
+  //   - dimensions: The unnormalized transpose permutation, mapping each output
+  //     dimension to its corresponding input dimension.
+  //   - permutation (out): Populated with the normalized transpose permutation
+  //     (same output-to-input convention as `dimensions`).
   //
-  // 'output_shape' should have the default layout (enforced by the caller).
+  // Returns the dimension sizes of the normalized output shape. (To obtain the
+  // normalized input dimensions, apply `InversePermutation(permutation)` to the
+  // returned dimensions.)
   //
-  // 'dimensions' specifies the kind of the unnormalized transpose and defines
-  // the permutation of the input shape that will result in the provided output
-  // shape. So to compute the input shape, we need to apply the inverse
-  // permutation of 'dimensions'.
+  // Example:
+  //   input_shape  = [10, 1, 11, 32]
+  //   output_shape = [32, 1, 10, 11]
+  //   dimensions   = {3, 1, 0, 2}
   //
-  // 'permutation' is an output parameter and specifies the kind of the
-  // normalized transpose.
+  //   Dropping size-1 dims gives [10, 11, 32] -> [32, 10, 11] with {2, 0, 1}.
+  //   Merging the contiguous {0, 1} dims (10 * 11 = 110) returns {32, 110}
+  //   and sets `permutation` to {1, 0}.
   //
-  // The method returns the dimensions for the normalized transpose shape.
-  //
-  // Example: Suppose the unnormalized output shape is [32, 1, 10, 11], and
-  // 'dimensions' is set to {3, 1, 0, 2}. This means the corresponding input
-  // shape is [10, 1, 11, 32]. The normalized output shape is [32, 110] with
-  // 'permutation' set to {1,0}.
-  // Note: the method fails if the input shape or the output shape has a
-  // non-monotonic layout.
+  // If no non-degenerate dimensions are reordered, all dimensions collapse into
+  // a single element with `permutation` = {0}.
   static absl::StatusOr<absl::InlinedVector<int64_t, 3>>
   GetNormalizedLogicalTransposeShape(
       const Shape& input_shape, const Shape& output_shape,
