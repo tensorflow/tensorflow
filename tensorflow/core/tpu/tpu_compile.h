@@ -19,7 +19,6 @@ limitations under the License.
 #include <vector>
 
 #include "absl/status/status.h"
-#include "absl/types/span.h"
 #include "tensorflow/compiler/tf2xla/layout_util.h"
 #include "tensorflow/compiler/tf2xla/xla_compiler.h"
 #include "xla/client/compile_only_client.h"
@@ -46,15 +45,6 @@ absl::Status CompileTFFunctionToHlo(
     std::vector<tpu::ShardingAndIndex>* arg_core_mapping,
     std::vector<std::vector<xla::Shape>>* per_core_arg_shapes,
     bool use_tuple_args, XlaCompiler::CompilationResult* compilation_result);
-
-// Gets information regarding how input arguments are sharded across multiple
-// cores.
-absl::Status GetShardingInfo(
-    const tpu::TPUCompileMetadataProto& metadata,
-    absl::Span<const TensorShape> arg_shapes,
-    XlaShapeLayoutHelpers::ShapeDeterminationFns shape_determination_fns,
-    std::vector<tpu::ShardingAndIndex>* arg_core_mapping,
-    std::vector<std::vector<xla::Shape>>* per_core_arg_shapes);
 
 }  // namespace tpu
 }  // namespace tensorflow

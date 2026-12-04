@@ -26,7 +26,17 @@ limitations under the License.
 #include <gtest/gtest.h>
 #include "absl/strings/match.h"
 #include "absl/strings/string_view.h"
+#include "mlir/IR/BuiltinOps.h"  // from @llvm-project
+#include "mlir/IR/DialectRegistry.h"  // from @llvm-project
+#include "mlir/IR/MLIRContext.h"  // from @llvm-project
+#include "mlir/IR/OwningOpRef.h"  // from @llvm-project
+#include "stablehlo/dialect/Register.h"  // from @stablehlo
+#include "tensorflow/compiler/mlir/tensorflow/dialect_registration.h"
+#include "tensorflow/compiler/mlir/tensorflow/utils/deserialize_mlir_module_utils.h"
 #include "tensorflow/compiler/mlir/tf2xla/api/v1/compile_mlir_util.h"
+#include "xla/mlir_hlo/mhlo/IR/register.h"
+#include "xla/tsl/lib/core/status_test_util.h"
+#include "tensorflow/core/framework/tensor_shape.h"
 #include "tensorflow/core/lib/core/status_test_util.h"
 
 namespace mlir {
@@ -96,13 +106,26 @@ TEST_F(TestPassInstrumentation, CreatedCalledAndSetsPassName) {
     }
   })";
   SetPassThatChangedIdentity("");
-  std::vector<::tensorflow::TensorShape> arg_shapes = {{1}};
+  mlir::DialectRegistry registry;
+  mlir::RegisterAllTensorFlowDialects(registry);
+  mlir::mhlo::registerAllMhloDialects(registry);
+  mlir::stablehlo::registerAllDialects(registry);
+  mlir::MLIRContext context(registry);
+  mlir::OwningOpRef<mlir::ModuleOp> module;
+  TF_ASSERT_OK(
+      tensorflow::DeserializeMlirModule(legalization, &context, &module));
+
+  std::vector<tensorflow::TensorOrResourceShape> arg_shapes = {
+      {tensorflow::TensorShape({1})}};
   auto compilation_result = tensorflow::XlaCompilationResult();
 
-  TF_EXPECT_OK(tensorflow::CompileSerializedMlirToXlaHlo(
-                   legalization, arg_shapes, /*device_type=*/"XLA_TPU_JIT",
+  TF_EXPECT_OK(tensorflow::CompileMlirToXlaHloAndSerialize(
+                   module.get(), arg_shapes, /*device_type=*/"XLA_TPU_JIT",
                    /*use_tuple_args=*/true, /*enable_op_fallback=*/false,
-                   /*shape_determination_fns=*/{}, &compilation_result)
+                   /*use_return_tuple=*/true,
+                   /*use_resource_updates_for_aliases=*/false,
+                   /*shape_determination_fns=*/{}, &compilation_result,
+                   /*custom_legalization_passes=*/{})
                    .status());
 
   EXPECT_FALSE(GetPassThatChangedIdentity().empty());

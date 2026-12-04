@@ -24,7 +24,6 @@ limitations under the License.
 #include "absl/status/status.h"
 #include "absl/strings/str_cat.h"
 #include "Eigen/Core"  // from @eigen_archive
-#include "tensorflow/compiler/tf2xla/mlir_xla_op_kernel.h"
 #include "tensorflow/compiler/tf2xla/xla_helpers.h"
 #include "tensorflow/compiler/tf2xla/xla_op_kernel.h"
 #include "tensorflow/compiler/tf2xla/xla_op_registry.h"
@@ -678,34 +677,10 @@ REGISTER_XLA_OP(Name("MatrixDiagPartV2")
                     .CompileTimeConstantInput("k")
                     .CompileTimeConstantInput("padding_value"),
                 MatrixDiagPartOp);
-
-// MatrixDiagPartV3 is lowered through MLIR, whose lowering only takes static
-// shapes, so an input with a dynamic dimension goes through MatrixDiagPartOp.
-class MatrixDiagPartV3Op : public XlaOpKernel {
- public:
-  explicit MatrixDiagPartV3Op(OpKernelConstruction* context)
-      : XlaOpKernel(context),
-        mlir_kernel_(context),
-        dynamic_shape_kernel_(context) {}
-
-  void Compile(XlaOpKernelContext* context) override {
-    xla::Shape input_xla_shape;
-    OP_REQUIRES_VALUE(input_xla_shape, context, context->InputXlaShape(0));
-    XlaOpKernel& kernel = input_xla_shape.is_dynamic()
-                              ? static_cast<XlaOpKernel&>(dynamic_shape_kernel_)
-                              : static_cast<XlaOpKernel&>(mlir_kernel_);
-    kernel.Compile(context);
-  }
-
- private:
-  MlirXlaOpKernel mlir_kernel_;
-  MatrixDiagPartOp dynamic_shape_kernel_;
-};
-
 REGISTER_XLA_OP(Name("MatrixDiagPartV3")
                     .CompileTimeConstantInput("k")
                     .CompileTimeConstantInput("padding_value"),
-                MatrixDiagPartV3Op);
+                MatrixDiagPartOp);
 
 class MatrixSetDiagOp : public XlaOpKernel {
  public:
