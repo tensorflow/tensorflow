@@ -13,13 +13,30 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "tensorflow/compiler/tf2xla/mlir_xla_op_kernel.h"
+#include "tensorflow/compiler/tf2xla/xla_op_kernel.h"
 #include "tensorflow/compiler/tf2xla/xla_op_registry.h"
+#include "xla/hlo/builder/xla_builder.h"
+#include "xla/xla_data.pb.h"
+#include "tensorflow/core/framework/op_kernel.h"
 
 namespace tensorflow {
 namespace {
 
-REGISTER_XLA_OP(Name("XlaReplicaId"), MlirXlaOpKernel);
+class XlaReplicaIdOp : public XlaOpKernel {
+ public:
+  explicit XlaReplicaIdOp(OpKernelConstruction* ctx) : XlaOpKernel(ctx) {}
+
+  void Compile(XlaOpKernelContext* ctx) override {
+    ctx->SetOutput(
+        0, xla::ConvertElementType(xla::ReplicaId(ctx->builder()), xla::S32));
+  }
+
+ private:
+  XlaReplicaIdOp(const XlaReplicaIdOp&) = delete;
+  void operator=(const XlaReplicaIdOp&) = delete;
+};
+
+REGISTER_XLA_OP(Name("XlaReplicaId"), XlaReplicaIdOp);
 
 }  // namespace
 }  // namespace tensorflow
