@@ -61,7 +61,7 @@ tt.func @atomic_spin_wait_64_ranks(%base : !tt.ptr<i32>, %expected : i32, %mask_
 // -----
 
 // CHECK-LABEL: llvm.func @xtile_barrier_pipeline
-// CHECK: ld.volatile.global.b32
+// CHECK-NOT: ld.volatile
 // CHECK: nvvm.barrier
 // CHECK: llvm.store {{.*}} atomic syncscope("device") monotonic <alignment = 4> : i32, !llvm.ptr<1>
 // CHECK: nvvm.barrier

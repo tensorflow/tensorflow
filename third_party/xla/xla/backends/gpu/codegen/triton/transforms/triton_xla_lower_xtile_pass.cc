@@ -225,12 +225,12 @@ class XTileSelectBufferToTriton
   }
 };
 
-// Lowers xtile.kernel_epoch to a volatile read and thread-0 bump of this
+// Lowers xtile.kernel_epoch to a plain read and thread-0 bump of this
 // program's dedicated tail counter slot. Each launch bumps the counter by 1.
 //
 // Example (2 GPUs):
 //   local = SignalBuffers[rank]
-//   counter = local[num_blocks * 2 + pid]          // volatile load
+//   counter = local[num_blocks * 2 + pid]          // plain load
 //   barrier(global_read)                           // wait for all warps
 //   if (tid == 0) atomic_write(gpu, relaxed, counter + 1)
 //   epoch = counter + 1
@@ -266,9 +266,11 @@ class XTileKernelEpochToTriton
         b, ma::MulIOp::create(b, num_blocks, world_size_op), pid);
     mlir::Value counter_ptr = ttir::AddPtrOp::create(
         b, ptr_to_i32_type, local_signal_buffer, counter_index);
-    // Volatile so that every launch reads the counter from memory.
+    // Each block reads only its own write from the previous launch; the kernel
+    // boundary already makes it visible, so no volatile or system-scope load is
+    // needed.
     mlir::Value counter =
-        ttir::LoadOp::create(b, counter_ptr, /*isVolatile=*/true);
+        ttir::LoadOp::create(b, counter_ptr, /*isVolatile=*/false);
     // Let all warps finish reading before thread 0 writes the next counter.
     mlir::triton::gpu::BarrierOp::create(
         b, mlir::triton::gpu::AddrSpace::GlobalRead);

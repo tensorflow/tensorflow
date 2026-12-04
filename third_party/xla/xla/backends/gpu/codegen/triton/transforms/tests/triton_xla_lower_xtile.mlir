@@ -266,9 +266,9 @@ xtile.entry_func @negative_constant_offset(
 // -----
 
 !memref_type = memref<32xf64, #nvvm.memory_space<global>>
-// CHECK-LABEL: func.func @kernel_epoch_lowers_to_volatile_counter_load(
+// CHECK-LABEL: func.func @kernel_epoch_lowers_to_plain_counter_load(
 // CHECK-SAME: %[[INPUT:.*]]: !tt.ptr<f64>, %{{.*}}: !tt.ptr<f64>, %[[SIG:.*]]: !tt.ptr<i64>, %[[RANK:.*]]: i32) {
-xtile.entry_func @kernel_epoch_lowers_to_volatile_counter_load(
+xtile.entry_func @kernel_epoch_lowers_to_plain_counter_load(
     %input: !memref_type,
     %output: !memref_type,
     %signal_buffers: memref<2xi64>,
@@ -285,7 +285,8 @@ xtile.entry_func @kernel_epoch_lowers_to_volatile_counter_load(
   // CHECK: %[[MUL:.*]] = arith.muli %[[NUM_BLOCKS]], %[[C2]] : i32
   // CHECK: %[[IDX:.*]] = arith.addi %[[MUL]], %[[PID]] : i32
   // CHECK: %[[COUNTER_PTR:.*]] = tt.addptr %[[LOCAL_PTR]], %[[IDX]] : !tt.ptr<i32>, i32
-  // CHECK: %[[COUNTER:.*]] = tt.load %[[COUNTER_PTR]] {isVolatile = true} : !tt.ptr<i32>
+  // CHECK-NOT: isVolatile
+  // CHECK: %[[COUNTER:.*]] = tt.load %[[COUNTER_PTR]] : !tt.ptr<i32>
   // CHECK: ttg.barrier global_read
   // CHECK: %[[TID:.*]] = triton_xla.get_tid : () -> i32
   // CHECK: %[[IS_TID0:.*]] = arith.cmpi eq, %[[TID]], %[[C0]] : i32
@@ -311,7 +312,8 @@ xtile.entry_func @barrier_symmetric_and_producer(
   // CHECK-DAG:  %[[C1:.*]] = arith.constant 1 : i32
   // CHECK-DAG:  %[[C2:.*]] = arith.constant 2 : i32
   // CHECK-DAG:  %[[C3:.*]] = arith.constant 3 : i32
-  // CHECK:      %[[COUNTER:.*]] = tt.load %{{.*}} {isVolatile = true} : !tt.ptr<i32>
+  // CHECK-NOT:  isVolatile
+  // CHECK:      %[[COUNTER:.*]] = tt.load %{{[^ ]+}} : !tt.ptr<i32>
   // CHECK:      %[[EPOCH:.*]] = arith.addi %[[COUNTER]], %[[C1]] : i32
   // CHECK:      scf.if %{{.*}} {
   // CHECK:        triton_xla.atomic_write gpu, relaxed, %{{.*}}, %[[EPOCH]] : (!tt.ptr<i32>, i32) -> ()

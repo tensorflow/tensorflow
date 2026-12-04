@@ -64,7 +64,8 @@ xtile.entry_func @phase_with_barrier(
     attributes {has_rank, has_signal_buffer} {
   // CHECK-DAG:  %[[C8:.*]] = arith.constant 8 : index
   // CHECK-DAG:  %[[C4:.*]] = arith.constant 4 : index
-  // CHECK:      tt.load %{{.*}} {isVolatile = true} : !tt.ptr<i32>
+  // CHECK-NOT:  isVolatile
+  // CHECK:      tt.load %{{[^ ]+}} : !tt.ptr<i32>
   // CHECK:      %[[ABOVE:.*]] = arith.cmpi sge, %[[PID_IDX:.*]], %[[C4]] : index
   // CHECK-NEXT: %[[BELOW:.*]] = arith.cmpi slt, %[[PID_IDX]], %[[C8]] : index
   // CHECK-NEXT: %[[COND:.*]] = arith.andi %[[ABOVE]], %[[BELOW]] : i1
