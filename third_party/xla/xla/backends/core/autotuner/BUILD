@@ -23,10 +23,12 @@ cc_library(
         ":backends_proto_cc",
         "//xla/hlo/ir:hlo",
         "//xla/service:executable",
+        "@com_google_absl//absl/base:nullability",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings:string_view",
         "@com_google_absl//absl/time",
+        "@com_google_absl//absl/types:span",
     ],
 )
 
@@ -57,10 +59,13 @@ cc_library(
         "//xla:autotuning_proto_cc",
         "//xla/hlo/ir:hlo",
         "//xla/service:executable",
+        "@com_google_absl//absl/base:nullability",
         "@com_google_absl//absl/hash",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/time",
+        "@com_google_absl//absl/types:span",
         "@com_google_googletest//:gtest_for_library",
     ],
 )

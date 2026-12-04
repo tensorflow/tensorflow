@@ -15,6 +15,7 @@ limitations under the License.
 
 #include "xla/backends/core/autotuner/codegen_orchestrator.h"
 
+#include <cstddef>
 #include <memory>
 #include <optional>
 #include <string>
@@ -31,6 +32,7 @@ limitations under the License.
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
 #include "absl/strings/string_view.h"
+#include "absl/time/time.h"
 #include "absl/types/span.h"
 #include "xla/autotune_cache.pb.h"
 #include "xla/backends/core/autotuner/backends.pb.h"
@@ -175,23 +177,37 @@ CodegenOrchestrator::GetSupportedConfigsWithEstimates(
   std::vector<EstimatedConfig> configs;
   std::vector<absl::Status> errors;
   for (auto& codegen_backend : codegen_backends_) {
-    absl::StatusOr<std::vector<CodegenBackend::EstimatedConfig>>
-        per_backend_configs =
-            codegen_backend->GetSupportedConfigsWithEstimates(instr);
+    absl::StatusOr<std::vector<std::unique_ptr<BackendConfig>>>
+        per_backend_configs = codegen_backend->GetSupportedConfigs(instr);
     if (!per_backend_configs.ok()) {
       errors.push_back(per_backend_configs.status());
-      VLOG(3) << "Failed to get supported configs with estimates for backend "
+      VLOG(3) << "Failed to get supported configs for backend "
               << codegen_backend->name() << ": "
               << per_backend_configs.status();
       continue;
     }
     VLOG(3) << "Found " << per_backend_configs->size()
-            << " supported configs with estimates for backend "
-            << codegen_backend->name();
-    for (auto& config : *per_backend_configs) {
+            << " supported configs for backend " << codegen_backend->name();
+    if (per_backend_configs->empty()) {
+      continue;
+    }
+    std::vector<const BackendConfig*> config_ptrs;
+    config_ptrs.reserve(per_backend_configs->size());
+    for (const auto& config : *per_backend_configs) {
+      config_ptrs.push_back(config.get());
+    }
+    absl::StatusOr<std::vector<std::optional<absl::Duration>>> estimates =
+        codegen_backend->EstimateConfigs(instr, config_ptrs);
+    if (!estimates.ok()) {
+      VLOG(3) << "Failed to estimate configs for backend "
+              << codegen_backend->name() << ": " << estimates.status();
+    } else {
+      CHECK_EQ(estimates->size(), per_backend_configs->size());
+    }
+    for (size_t i = 0; i < per_backend_configs->size(); ++i) {
       configs.push_back(EstimatedConfig{
-          Config{codegen_backend.get(), std::move(config.config)},
-          config.estimated_runtime});
+          Config{codegen_backend.get(), std::move((*per_backend_configs)[i])},
+          estimates.ok() ? (*estimates)[i] : std::nullopt});
     }
   }
   if (configs.empty() && !errors.empty()) {

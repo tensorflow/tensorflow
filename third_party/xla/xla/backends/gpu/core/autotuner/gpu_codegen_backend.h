@@ -73,22 +73,6 @@ class GpuCodegenBackend : public CodegenBackend {
     return stream_executor_;
   }
 
-  // Returns all supported configs with estimated runtimes for the given HLO
-  // instruction.
-  // May be called with null stream executor in deviceless mode.
-  // Default implementation wraps GetSupportedConfigs with std::nullopt
-  // estimated_runtime.
-  absl::StatusOr<std::vector<EstimatedConfig>> GetSupportedConfigsWithEstimates(
-      const HloInstruction& instr) override {
-    ABSL_ASSIGN_OR_RETURN(auto configs, GetSupportedConfigs(instr));
-    std::vector<EstimatedConfig> estimated_configs;
-    estimated_configs.reserve(configs.size());
-    for (auto& config : configs) {
-      estimated_configs.push_back({std::move(config), std::nullopt});
-    }
-    return estimated_configs;
-  }
-
   absl::StatusOr<std::unique_ptr<Executable>> Compile(
       const HloInstruction& hlo_instruction,
       const BackendConfig& config) override {

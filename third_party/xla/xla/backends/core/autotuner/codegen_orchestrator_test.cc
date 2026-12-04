@@ -129,7 +129,7 @@ TEST_F(CodegenOrchestratorTest, CandidateConfigsFileOverridesSupportedConfigs) {
   EXPECT_CALL(*backend, backend())
       .WillRepeatedly(Return(autotuner::Backend::UNSPECIFIED_BACKEND));
   EXPECT_CALL(*backend, GetSupportedConfigs(_)).Times(0);
-  EXPECT_CALL(*backend, GetSupportedConfigsWithEstimates(_)).Times(0);
+  EXPECT_CALL(*backend, EstimateConfigs(_, _)).Times(0);
 
   std::vector<std::unique_ptr<CodegenBackend>> backends;
   backends.push_back(std::move(backend));
