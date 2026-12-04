@@ -25,6 +25,7 @@ from tensorflow.python.framework import ops
 from tensorflow.python.framework import test_util
 from tensorflow.python.ops import array_ops
 from tensorflow.python.ops import control_flow_ops
+from tensorflow.python.ops import gen_linalg_ops
 from tensorflow.python.ops import linalg_ops
 from tensorflow.python.ops import math_ops
 from tensorflow.python.ops import variables
@@ -167,7 +168,31 @@ class MatrixSolveLsOpTest(test_lib.TestCase):
       self.assertEqual(tf_ans.shape, (2, 0))
       tf_ans = self.evaluate(
           linalg_ops.matrix_solve_ls(empty1, empty1, fast=fast))
-      self.assertEqual(tf_ans.shape, (2, 2))
+      self.assertAllEqual(np.zeros([2, 2]), tf_ans)
+
+  @test_util.run_in_graph_and_eager_modes(use_gpu=True)
+  def testNoRows(self):
+    # A matrix with no rows places no constraints on the solution, so the
+    # minimum-norm solution is zero.
+    for dtype in [np.float32, np.float64, np.complex64, np.complex128]:
+      # matrix_solve_ls does not support regularization for complex128.
+      regularizers = [0.0] if dtype == np.complex128 else [0.0, 0.1]
+      for batch_shape in (), (2, 3):
+        matrix = np.zeros(batch_shape + (0, 16), dtype=dtype)
+        rhs = np.zeros(batch_shape + (0, 8), dtype=dtype)
+        expected = np.zeros(batch_shape + (16, 8), dtype=dtype)
+        for fast in [True, False]:
+          for l2_regularizer in regularizers:
+            # With fast=True, linalg_ops.matrix_solve_ls uses a composite
+            # implementation for these inputs, so run the kernel directly too.
+            solution = gen_linalg_ops.matrix_solve_ls(
+                matrix, rhs, l2_regularizer, fast=fast
+            )
+            self.assertAllEqual(expected, solution)
+            solution = linalg_ops.matrix_solve_ls(
+                matrix, rhs, l2_regularizer=l2_regularizer, fast=fast
+            )
+            self.assertAllEqual(expected, solution)
 
   @test_util.run_in_graph_and_eager_modes(use_gpu=True)
   def testSingularMatrix(self):
