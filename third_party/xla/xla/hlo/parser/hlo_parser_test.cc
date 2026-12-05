@@ -3564,6 +3564,25 @@ ENTRY main {
   EXPECT_FALSE(result.ok());
 }
 
+TEST_F(HloParserTest, ScanOutputElementRankOutOfRange) {
+  const std::string original = R"(HloModule m
+body {
+  x = f32[2] parameter(0)
+  c = f32[] parameter(1)
+  ROOT t = (f32[], f32[]) tuple(c, c)
+}
+ENTRY main {
+  input = f32[2,4] parameter(0)
+  init = f32[] parameter(1)
+  ROOT scan = scan(input, init), dimensions={1}, num_carries=1, to_apply=body
+})";
+  EXPECT_THAT(
+      ParseAndReturnUnverifiedModule(original),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("scan dimension 1 is out of range for output element "
+                         "of rank 0")));
+}
+
 TEST_F(HloParserTest, RecvNonTupleShape) {
   const std::string original = R"(HloModule m
 ENTRY e {

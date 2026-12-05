@@ -4578,6 +4578,11 @@ LogicalResult ScanOp::inferReturnTypeComponents(
     SmallVector<int64_t> shape(resultType.getShape().begin(),
                                resultType.getShape().end());
     if (i < numOuputs) {
+      if (dim < 0 || dim > static_cast<int64_t>(shape.size())) {
+        return emitOptionalError(
+            location, "scan dimension is out of bounds for terminator operand ",
+            i);
+      }
       shape.insert(std::next(shape.begin(), dim), dimSize);
     }
     inferredReturnShapes.emplace_back(shape, resultType.getElementType());

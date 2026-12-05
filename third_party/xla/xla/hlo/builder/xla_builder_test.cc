@@ -4644,5 +4644,22 @@ TEST(XlaBuilderTest,
   EXPECT_EQ(neg->metadata().stack_frame_id(), 1);
 }
 
+TEST(XlaBuilderTest, ScanOutputRankLessThanScanDimension) {
+  XlaBuilder body("body");
+  Parameter(&body, 0, ShapeUtil::MakeShape(F32, {2}), "x");
+  XlaOp carry = Parameter(&body, 1, ShapeUtil::MakeShape(F32, {}), "c");
+  Tuple(&body, {carry, carry});
+  ASSERT_OK_AND_ASSIGN(XlaComputation body_comp, body.Build());
+
+  XlaBuilder b(TestName());
+  XlaOp input = Parameter(&b, 0, ShapeUtil::MakeShape(F32, {2, 4}), "input");
+  XlaOp init = Parameter(&b, 1, ShapeUtil::MakeShape(F32, {}), "init");
+  Scan({input}, {init}, body_comp, /*scan_dimension=*/1);
+  EXPECT_THAT(b.Build(),
+              absl_testing::StatusIs(
+                  absl::StatusCode::kInvalidArgument,
+                  HasSubstr("Scan dimension 1 out of bounds for output 0")));
+}
+
 }  // namespace
 }  // namespace xla
