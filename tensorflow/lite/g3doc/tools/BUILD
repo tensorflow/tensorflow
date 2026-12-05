@@ -14,7 +14,6 @@
 # ==============================================================================
 
 load("@xla//third_party/rules_python/python:py_binary.bzl", "py_binary")
-load("//tensorflow:pytype.default.bzl", "pytype_strict_binary")
 
 package(
     # copybara:uncomment default_applicable_licenses = ["//tensorflow:LICENSE"],
@@ -32,9 +31,10 @@ py_binary(
     ],
 )
 
-pytype_strict_binary(
+py_binary(
     name = "build_java_api_docs",
     srcs = ["build_java_api_docs.py"],
+    type_checking = True,
     deps = [
         "@absl_py//absl:app",
         "@absl_py//absl/flags",
