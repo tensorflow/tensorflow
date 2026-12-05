@@ -90,9 +90,13 @@ TfLiteStatus ReverseSequenceImpl(TfLiteContext* context, TfLiteNode* node) {
   TF_LITE_ENSURE_EQ(context, SizeOfDimension(seq_lengths_tensor, 0),
                     SizeOfDimension(input, batch_dim));
   const int seq_lengths_size = SizeOfDimension(seq_lengths_tensor, 0);
+  if (seq_lengths_size > 0) {
+    TF_LITE_ENSURE(context, seq_lengths != nullptr);
+  }
+  const int max_seq_len = SizeOfDimension(input, seq_dim);
   for (int i = 0; i < seq_lengths_size; ++i) {
     TF_LITE_ENSURE(context, seq_lengths[i] >= 0);
-    TF_LITE_ENSURE(context, seq_lengths[i] <= SizeOfDimension(input, seq_dim));
+    TF_LITE_ENSURE(context, seq_lengths[i] <= max_seq_len);
   }
 
   TfLiteTensor* output;
