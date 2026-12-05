@@ -56,7 +56,6 @@ using ::testing::Ge;
 using ::testing::IsEmpty;
 using ::testing::Le;
 using ::testing::Lt;
-using ::testing::SizeIs;
 
 // Returns a matcher that verifies that each container element that matches
 // `filter` also matches `matcher`, and that there is at least one such element.
@@ -585,6 +584,48 @@ TEST_F(DotSearchSpaceTest,
   EXPECT_THAT(
       ws_configs,
       Contains(Field(&TritonGemmConfig::is_warp_specialization_allowed, true)));
+
+  TritonGemmConfig tma_hint(/*block_m=*/128, /*block_n=*/128, /*block_k=*/64,
+                            /*num_stages=*/3, /*num_warps=*/4, /*num_ctas=*/1,
+                            /*is_tma_allowed=*/true);
+  std::vector<TritonGemmConfig> hinted_ws_configs =
+      search_space.GenerateAndOptimizeConfigs(
+          {tma_hint}, /*autotune_warp_specialization=*/true);
+  EXPECT_THAT(
+      hinted_ws_configs,
+      AllOf(Contains(Field(&TritonGemmConfig::is_warp_specialization_allowed,
+                           false)),
+            Contains(Field(&TritonGemmConfig::is_warp_specialization_allowed,
+                           true))));
+
+  // When `autotune_warp_specialization` is false, `OptimizeConfigSet` filters
+  // out warp-specialized configs even when `configs` contains them.
+  EXPECT_THAT(
+      search_space.OptimizeConfigSet(ws_configs, {tma_hint},
+                                     /*autotune_warp_specialization=*/false),
+      AllOf(Not(IsEmpty()),
+            Each(Field(&TritonGemmConfig::is_warp_specialization_allowed,
+                       false))));
+
+  // Hints incompatible with warp specialization (non-TMA or `num_stages == 2`)
+  // do not pick up warp-specialized variants in `OptimizeConfigSet`.
+  TritonGemmConfig non_tma_hint(/*block_m=*/128, /*block_n=*/128,
+                                /*block_k=*/64, /*num_stages=*/3,
+                                /*num_warps=*/4, /*num_ctas=*/1,
+                                /*is_tma_allowed=*/false);
+  TritonGemmConfig non_tma_ws = non_tma_hint;
+  non_tma_ws.is_warp_specialization_allowed = true;
+  TritonGemmConfig two_stage_hint(/*block_m=*/128, /*block_n=*/128,
+                                  /*block_k=*/64, /*num_stages=*/2,
+                                  /*num_warps=*/4, /*num_ctas=*/1,
+                                  /*is_tma_allowed=*/true);
+  TritonGemmConfig two_stage_ws = two_stage_hint;
+  two_stage_ws.is_warp_specialization_allowed = true;
+  EXPECT_THAT(search_space.OptimizeConfigSet(
+                  {non_tma_hint, non_tma_ws, two_stage_hint, two_stage_ws},
+                  {non_tma_hint, two_stage_hint},
+                  /*autotune_warp_specialization=*/true),
+              ElementsAre(Eq(non_tma_hint), Eq(two_stage_hint)));
 }
 
 TEST_F(DotSearchSpaceTest, CudaDoesNotGenerateWavesPerEuConfigs) {

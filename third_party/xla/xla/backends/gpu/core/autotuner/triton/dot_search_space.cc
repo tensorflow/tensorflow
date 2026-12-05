@@ -83,6 +83,31 @@ int64_t PreviousPowerOfTwo(int64_t x) {
   return tsl::NextPowerOfTwoS64(x + 1) / 2;
 }
 
+// Returns true if `config` may be compiled with Triton's automatic warp
+// specialization.
+bool IsWarpSpecializationCompatible(const TritonGemmConfig& config,
+                                    bool has_concatenate) {
+  // Warp specialization probably only makes sense if TMA is enabled. Other
+  // restrictions are required for compatibility with Triton, including:
+  // - num_warps must be a multiple of 4.
+  // - num_warps must be <= 16. This is because the next step for num_warps is
+  // 32, which would break with auto warp specialization, because the feature
+  // will employ `worker warps` that will mean we exceed the maximum block size
+  // of 1024 threads.
+  // - num_stages = 2 is filtered out due to b/456723426. A
+  // CUDA_ERROR_MISALIGNED_ADDRESS error occurs when the kernel also has a
+  // broadcast of an input parameter. This is potentially related to b/421858850
+  // where TMA-enabled parameters that have a broadcast consumer with num_stages
+  // > 2 also run into address misalignment issues. It might be more precise to
+  // also check for a broadcast consumer, but that would complicate the code
+  // here.
+  // - No concatenate operation in the module due to b/483385760. A
+  // CUDA_ERROR_ILLEGAL_ADDRESS error occurs due to a bug in Triton for this
+  // category of GEMMs.
+  return !has_concatenate && config.is_tma_allowed && config.num_warps <= 16 &&
+         config.num_warps % 4 == 0 && config.num_stages != 2;
+}
+
 }  // namespace
 
 TritonDotFusionSearchSpace::TritonDotFusionSearchSpace(
@@ -176,12 +201,13 @@ TritonDotFusionSearchSpace::GenerateAndOptimizeConfigs(
   if (hints.empty()) {
     return gemm_configs;
   }
-  return OptimizeConfigSet(gemm_configs, hints);
+  return OptimizeConfigSet(gemm_configs, hints, autotune_warp_specialization);
 }
 
 std::vector<TritonGemmConfig> TritonDotFusionSearchSpace::OptimizeConfigSet(
     absl::Span<const TritonGemmConfig> configs,
-    absl::Span<const TritonGemmConfig> hints) const {
+    absl::Span<const TritonGemmConfig> hints,
+    bool autotune_warp_specialization) const {
   if (hints.empty() || configs.empty()) {
     return std::vector<TritonGemmConfig>(configs.begin(), configs.end());
   }
@@ -202,6 +228,14 @@ std::vector<TritonGemmConfig> TritonDotFusionSearchSpace::OptimizeConfigSet(
 
     VLOG(10) << "Adding config to hint filter: " << config.ToString();
     filter.insert(config);
+    // Mirror `AddWarpSpecializationParameter`, so hints also keep the
+    // warp-specialized variant of each config when it is being autotuned.
+    if (autotune_warp_specialization &&
+        IsWarpSpecializationCompatible(config, has_concatenate_)) {
+      TritonGemmConfig ws_config = config;
+      ws_config.is_warp_specialization_allowed = true;
+      filter.insert(ws_config);
+    }
   }
 
   std::vector<TritonGemmConfig> result_configs;
@@ -610,26 +644,7 @@ void TritonDotFusionSearchSpace::AddWarpSpecializationParameter(
   new_config.config.is_warp_specialization_allowed = false;
   updated_configs.push_back(new_config);
 
-  // Warp specialization probably only makes sense if TMA is enabled. Other
-  // restrictions are required for compatibility with Triton, including:
-  // - num_warps must be a multiple of 4.
-  // - num_warps must be <= 16. This is because the next step for num_warps is
-  // 32, which would break with auto warp specialization, because the feature
-  // will employ `worker warps` that will mean we exceed the maximum block size
-  // of 1024 threads.
-  // - num_stages = 2 is filtered out due to b/456723426. A
-  // CUDA_ERROR_MISALIGNED_ADDRESS error occurs when the kernel also has a
-  // broadcast of an input parameter. This is potentially related to b/421858850
-  // where TMA-enabled parameters that have a broadcast consumer with num_stages
-  // > 2 also run into address misalignment issues. It might be more precise to
-  // also check for a broadcast consumer, but that would complicate the code
-  // here.
-  // - No concatenate operation in the module due to b/483385760. A
-  // CUDA_ERROR_ILLEGAL_ADDRESS error occurs due to a bug in Triton for this
-  // category of GEMMs.
-  if (!has_concatenate_ && config.config.is_tma_allowed &&
-      config.config.num_warps <= 16 && config.config.num_warps % 4 == 0 &&
-      config.config.num_stages != 2) {
+  if (IsWarpSpecializationCompatible(config.config, has_concatenate_)) {
     new_config.config.is_warp_specialization_allowed = true;
     VLOG(10) << "Adding warp specialization parameter: config = "
              << new_config.ToString();

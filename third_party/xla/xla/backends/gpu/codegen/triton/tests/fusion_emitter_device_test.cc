@@ -3503,6 +3503,48 @@ CHECK-DAG: .visible .entry f2
       kHloText, ErrorSpec{/*aabs=*/2e-2, /*arel=*/2e-2}));
 }
 
+// Verifies that `TritonFusion::EmitKernel` applies Triton-extracted
+// `thread_dims` when `is_warp_specialization_allowed` is set on the fusion
+// config even if `xla_gpu_experimental_enable_triton_warp_specialization` is
+// false.
+TEST_F(TritonEmitterTest,
+       WarpSpecializationConfigAppliesThreadDimsWithoutDebugFlag) {
+  auto cc = GpuComputeCapability().cuda_compute_capability();
+  if (!cc || !cc->IsAtLeastBlackwell()) {
+    GTEST_SKIP() << "Warp specialization requires Blackwell or newer GPUs.";
+  }
+
+  constexpr absl::string_view kHloText = R"hlo(
+HloModule m
+
+fdot {
+  fdot.p0 = f16[256,256] parameter(0)
+  fdot.p1 = f16[256,256] parameter(1)
+  ROOT fdot.root = f16[256,256]{1,0} dot(fdot.p0, fdot.p1),
+    lhs_contracting_dims={1}, rhs_contracting_dims={0},
+    algorithm=dot_f16_f16_f32, backend_config={sizes:[64]}
+}
+
+ENTRY entry {
+  entry.p0 = f16[256,256] parameter(0)
+  entry.p1 = f16[256,256] parameter(1)
+  ROOT fusion = f16[256,256] fusion(entry.p0, entry.p1),
+    kind=kCustom, calls=fdot, backend_config={
+      "fusion_backend_config":{
+        "kind":"__triton_nested_gemm_fusion",
+        "block_level_fusion_config":{
+          "output_tiles":[{"sizes":["128", "128"]}],
+          "num_warps":"8",
+          "num_ctas":"1",
+          "num_stages":"1",
+          "is_tma_allowed":"1",
+          "is_warp_specialization_allowed":"1"}}}
+})hlo";
+
+  EXPECT_TRUE(RunAndCompareNoHloPasses(
+      kHloText, ErrorSpec{/*aabs=*/1e-3, /*arel=*/1e-3}));
+}
+
 }  // namespace
 }  // namespace gpu
 }  // namespace xla

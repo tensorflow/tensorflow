@@ -325,7 +325,10 @@ xla::Future<KernelReuseCache::Kernel> TritonFusion::EmitKernel(
           if (fusion->GetModule()
                   ->config()
                   .debug_options()
-                  .xla_gpu_experimental_enable_triton_warp_specialization()) {
+                  .xla_gpu_experimental_enable_triton_warp_specialization() ||
+              analysis->fusion_backend_config()
+                  .block_level_fusion_config()
+                  .is_warp_specialization_allowed()) {
             launch_config =
                 GetLaunchConfig(analysis, triton_wrapper_result.thread_dims);
           } else {
