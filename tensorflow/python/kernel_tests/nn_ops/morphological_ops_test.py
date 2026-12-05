@@ -17,6 +17,7 @@
 from absl.testing import parameterized
 import numpy as np
 
+from tensorflow.python.eager import backprop
 from tensorflow.python.framework import config
 from tensorflow.python.framework import constant_op
 from tensorflow.python.framework import dtypes
@@ -361,6 +362,25 @@ class DilationTest(test.TestCase, parameterized.TestCase):
       self._testDilationGradSamePadding_2x2x1(use_gpu, dtype)
       self._testDilationGradSamePaddingBatch_2x2x1(use_gpu, dtype)
       self._testDilationGradSamePadding_2x2x4(use_gpu, dtype)
+
+  def testDilationDimensionsAboveInt32Max(self):
+    # The kernels used to truncate these dimensions to int, which aborted the
+    # process (negative output dimension) or rejected valid inputs.
+    kernel = constant_op.constant(np.zeros([1, 1, 0], np.float32))
+    for image_shape in [[2**31, 1, 1, 0], [1, 2**31, 1, 0]]:
+      image = constant_op.constant(np.zeros(image_shape, np.float32))
+      with backprop.GradientTape() as tape:
+        tape.watch([image, kernel])
+        out = nn_ops.dilation2d(
+            image,
+            kernel,
+            strides=[1, 1, 1, 1],
+            rates=[1, 1, 1, 1],
+            padding="VALID")
+      self.assertEqual(image_shape, out.shape.as_list())
+      image_grad, kernel_grad = tape.gradient(out, [image, kernel])
+      self.assertEqual(image_shape, image_grad.shape.as_list())
+      self.assertEqual([1, 1, 0], kernel_grad.shape.as_list())
 
 
 class ErosionTest(test.TestCase):
