@@ -1505,7 +1505,7 @@ BuildLocalDeviceStates(
   std::optional<LocalDeviceState::StreamOptions> stream_options;
   if (compute_stream_priority.has_value()) {
     stream_options = LocalDeviceState::StreamOptions{
-        .priority = *compute_stream_priority,
+        .compute_stream_priorities = {*compute_stream_priority},
         .num_device_to_host_streams = 4,
         .num_device_to_device_streams = 4,
     };
