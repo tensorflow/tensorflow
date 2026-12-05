@@ -168,7 +168,7 @@ TEST(CustomKernelTest, FromProtoWithClusterDims) {
   EXPECT_THAT(custom_kernel.kernel_spec().in_process_symbol(),
               Optional(Field(&stream_executor::InProcessSymbol::symbol,
                              absl::bit_cast<void*>(&SomeKernel))));
-  EXPECT_THAT(custom_kernel.kernel_spec().in_process_symbol(),
+  EXPECT_THAT(custom_kernel.kernel_loader_spec().in_process_symbol(),
               Optional(Field(&stream_executor::InProcessSymbol::persistent_name,
                              "persistent_kernel_name")));
   EXPECT_EQ(custom_kernel.launch_dimensions(),

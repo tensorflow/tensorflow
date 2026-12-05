@@ -667,7 +667,7 @@ inline void Reset(NodeViewDiff<GraphViewT>* diff) {
   absl::flat_hash_set<std::string>().swap(diff->controlling_inputs_to_add);
   std::set<int>().swap(diff->controlling_inputs_to_remove);
   absl::flat_hash_map<string, AttrValue>().swap(diff->attrs_to_add);
-  absl::flat_hash_set<string>().swap(diff->attrs_to_remove);
+  absl::flat_hash_set<std::string>().swap(diff->attrs_to_remove);
 }
 
 // Checks if changes to node will result in a valid node.
