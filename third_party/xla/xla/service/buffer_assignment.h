@@ -455,6 +455,18 @@ class BufferAssignment {
     std::vector<const HloValue*> cross_color_buffers;
     bool has_must_not_live_out_value = false;
     size_t must_not_live_out_checked_count = 0;
+    // Common byte offset of all assigned buffers when
+    // `all_buffers_at_same_offset` is true.
+    int64_t common_offset = 0;
+    bool all_buffers_at_same_offset = true;
+    bool has_zero_fixed_offset_buffer = false;
+    // True if any fixed-offset buffer in this allocation has a non-zero
+    // required offset or was placed at a non-zero actual offset.
+    bool has_nonzero_fixed_offset_buffer = false;
+    bool has_non_fixed_offset_buffer = false;
+    bool has_fixed_offset_buffer() const {
+      return has_zero_fixed_offset_buffer || has_nonzero_fixed_offset_buffer;
+    }
   };
 
   // This is a think wrapper around BufferIsolationConfig. Please see the
@@ -973,12 +985,13 @@ class BufferAssignment {
   BufferAllocation* GetMutableAssignedAllocation(const HloBuffer& buffer);
 
   // Combines allocations of temporary buffers into one big BufferAllocation.
-  // `fixed_offset_for_value` is a lookup table indexed by HloValue::Id giving
-  // each value's required fixed offset (or std::nullopt if unconstrained); an
-  // empty span means no value in the module has a fixed offset.
   absl::Status CombineTempAllocations(
-      std::optional<BufferValue::Color> temp_buffer_color,
-      absl::Span<const std::optional<int64_t>> fixed_offset_for_value = {});
+      std::optional<BufferValue::Color> temp_buffer_color);
+
+  void set_fixed_offset_for_buffer(
+      absl::Span<const std::optional<int64_t>> fixed_offset_for_buffer) {
+    fixed_offset_for_buffer_ = fixed_offset_for_buffer;
+  }
 
   // Computes stats for the assignment, to be retrieved by GetStats.
   void ComputeSummaryStats();
@@ -990,6 +1003,9 @@ class BufferAssignment {
   // The vector of buffer allocations. Indexed by BufferAllocation::Index.
   std::vector<BufferAllocation> allocations_;
   std::vector<AllocationValues> allocation_values_;
+  // Non-owning view into BufferAssigner::fixed_offset_for_buffer_, populated
+  // only during BufferAssigner::CreateAssignment and cleared before return.
+  absl::Span<const std::optional<int64_t>> fixed_offset_for_buffer_;
 
   // The total size of all temporary buffers.
   int64_t temp_allocation_total_size_ = 0;
@@ -1486,28 +1502,23 @@ class BufferAssigner {
   SplitBuffersByColor(
       const absl::flat_hash_set<const HloValue*>& buffers) const;
 
-  // Precomputes required fixed offsets for all HloBuffers and HloValues in
-  // `alias_analysis` when `opts_.fixed_offset` is set. Validates that aliased
-  // HloValues in the same HloBuffer do not have conflicting or negative
-  // fixed-offset requirements, and leaves the precomputed tables empty when no
-  // buffer requires a fixed offset.
+  // Precomputes required fixed offsets for all HloBuffers in `alias_analysis`
+  // when `opts_.fixed_offset` is set. Validates that aliased HloValues in the
+  // same HloBuffer do not have conflicting or negative fixed-offset
+  // requirements, and leaves the precomputed table empty when no buffer
+  // requires a fixed offset.
   absl::Status PrecomputeFixedOffsets(const HloAliasAnalysis& alias_analysis);
 
   std::optional<int64_t> GetRequiredFixedOffset(
       const HloBuffer& hlo_buffer) const;
 
-  std::optional<int64_t> GetRequiredFixedOffset(
-      const HloValue& hlo_value) const;
-
   const AliasInfo* alias_info_;
   Options opts_;
 
-  // Dense tables of precomputed fixed offsets indexed by HloBuffer::Id and
-  // HloValue::Id, respectively. Populated once in CreateAssignment when at
-  // least one buffer has a fixed offset; empty otherwise (serving as an O(1)
-  // fast-path guard).
+  // Dense table of precomputed fixed offsets indexed by HloBuffer::Id.
+  // Populated once in CreateAssignment when at least one buffer has a fixed
+  // offset; empty otherwise (serving as an O(1) fast-path guard).
   std::vector<std::optional<int64_t>> fixed_offset_for_buffer_;
-  std::vector<std::optional<int64_t>> fixed_offset_for_value_;
 
   BufferAssigner(const BufferAssigner&) = delete;
   BufferAssigner& operator=(const BufferAssigner&) = delete;

@@ -9079,5 +9079,287 @@ ENTRY main {
       module->entry_computation()->GetInstructionWithName("copy.0");
   EXPECT_OK(buffers->GetUniqueTopLevelSlice(copy0).status());
 }
+
+// Topology: is_scheduled=false (DependencyHloOrdering): call-start.0 (fixed 0)
+//           -> call-start.1 (fixed 0) -> call-start.2 (fixed 1024, fits in
+//           16384) -> non_fixed (disjoint, nullopt).
+// Expected: call-start.1 reuses call-start.0 at offset 0; call-start.2 is
+//           rejected by common_offset != target_offset; non_fixed reaches
+//           MaybeAssignBuffer and is rejected by
+//           vals.has_fixed_offset_buffer().
+TEST_F(BufferAssignmentTest, FixedOffsetAllocationCachedStateAndReuse) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule main, is_scheduled=false
+
+ENTRY main {
+  call-start.0 = ((), (), (s32[4096]{0})) call-start(), to_apply={
+    ROOT tuple.0 = tuple()
+  }
+  call-done.0 = () call-done(call-start.0)
+  call-start.1 = ((), (), (s32[4096]{0})) call-start(), control-predecessors={call-done.0}, to_apply={
+    ROOT tuple.1 = tuple()
+  }
+  call-done.1 = () call-done(call-start.1)
+  call-start.2 = ((), (), (s32[2048]{0})) call-start(), control-predecessors={call-done.1}, to_apply={
+    ROOT tuple.2 = tuple()
+  }
+  call-done.2 = () call-done(call-start.2)
+  non_fixed = s32[2048]{0} custom-call(), custom_call_target="AllocateBuffer", control-predecessors={call-done.2}
+  consume = s32[16]{0} custom-call(non_fixed), custom_call_target="Consume"
+  ROOT copy.0 = s32[16]{0} copy(consume)
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+
+  constexpr int64_t kNonZeroOffset = 1024;
+  BufferAssigner::Options opts;
+  opts.allocate_buffers_for_constants = true;
+  opts.must_not_live_out = [](const HloAliasAnalysis& alias_analysis,
+                              const HloInstruction* instruction,
+                              const ShapeIndex& index) -> bool {
+    return absl::StartsWith(instruction->name(), "call-start");
+  };
+  opts.fixed_offset = [kNonZeroOffset](
+                          const HloAliasAnalysis& alias_analysis,
+                          const HloInstruction* instruction,
+                          const ShapeIndex& index) -> std::optional<int64_t> {
+    if ((instruction->name() == "call-start.0" ||
+         instruction->name() == "call-start.1") &&
+        index == ShapeIndex{2, 0}) {
+      return 0;
+    }
+    if (instruction->name() == "call-start.2" && index == ShapeIndex{2, 0}) {
+      return kNonZeroOffset;
+    }
+    return std::nullopt;
+  };
+
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<BufferAssignment> buffers,
+      BufferAssigner::Run(
+          module.get(), std::make_unique<DependencyHloOrdering>(module.get()),
+          &BufferSizeBytes, &alias_info_,
+          [](LogicalBuffer::Color) { return 1; }, std::move(opts)));
+
+  const HloInstruction* cs0 =
+      module->entry_computation()->GetInstructionWithName("call-start.0");
+  const HloInstruction* cs1 =
+      module->entry_computation()->GetInstructionWithName("call-start.1");
+  const HloInstruction* cs2 =
+      module->entry_computation()->GetInstructionWithName("call-start.2");
+  const HloInstruction* non_fixed =
+      module->entry_computation()->GetInstructionWithName("non_fixed");
+
+  ASSERT_OK_AND_ASSIGN(const BufferAllocation::Slice s0,
+                       buffers->GetUniqueSlice(cs0, ShapeIndex{2, 0}));
+  ASSERT_OK_AND_ASSIGN(const BufferAllocation::Slice s1,
+                       buffers->GetUniqueSlice(cs1, ShapeIndex{2, 0}));
+  ASSERT_OK_AND_ASSIGN(const BufferAllocation::Slice s2,
+                       buffers->GetUniqueSlice(cs2, ShapeIndex{2, 0}));
+  ASSERT_OK_AND_ASSIGN(const BufferAllocation::Slice snf,
+                       buffers->GetUniqueTopLevelSlice(non_fixed));
+
+  EXPECT_EQ(s0.offset(), 0);
+  EXPECT_EQ(s1.offset(), 0);
+  EXPECT_EQ(s0.index(), s1.index());
+
+  EXPECT_EQ(s2.offset(), kNonZeroOffset);
+  EXPECT_NE(s2.index(), s0.index());
+
+  EXPECT_EQ(snf.index(), s0.index());
+  EXPECT_GE(snf.offset(), 16384);
+}
+
+// Topology: other_0 (color 0 temp) -> non-live-out tuple (color 0, fixed 1024,
+//           16 bytes) -> non_fixed (color 1 temp, 16 bytes, fits in tuple).
+// Expected: non-live-out fixed-offset tuple is neither merged with other_0 in
+//           CombineTempAllocations nor reused by non_fixed in
+//           ReuseCompatibleTempHeaps.
+TEST_F(BufferAssignmentTest, FixedOffsetNonLiveOutTuplePreserved) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule main, is_scheduled=true
+
+ENTRY main {
+  p0 = s32[16]{0} parameter(0)
+  p1 = s32[16]{0} parameter(1)
+  other_0 = s32[16]{0} custom-call(), custom_call_target="AllocateBuffer"
+  temp_tuple = (s32[16]{0}, s32[16]{0}) tuple(p0, p1)
+  non_fixed = s32[4]{0} custom-call(), custom_call_target="AllocateBuffer"
+  ROOT copy.0 = s32[16]{0} copy(other_0)
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+
+  constexpr int64_t kTupleOffset = 1024;
+  BufferAssigner::Options opts;
+  opts.fixed_offset = [kTupleOffset](
+                          const HloAliasAnalysis& alias_analysis,
+                          const HloInstruction* instruction,
+                          const ShapeIndex& index) -> std::optional<int64_t> {
+    if (instruction->name() == "temp_tuple" && index.empty()) {
+      return kTupleOffset;
+    }
+    return std::nullopt;
+  };
+  opts.colorer = [](HloAliasAnalysis* alias_analysis,
+                    const HloOrdering&) -> absl::Status {
+    for (HloValue* value : alias_analysis->dataflow_analysis().values()) {
+      value->set_color(value->instruction()->name() == "non_fixed" ? 1 : 0);
+    }
+    return absl::OkStatus();
+  };
+  opts.can_use_allocation = [](LogicalBuffer::Color user_color,
+                               LogicalBuffer::Color alloc_color) {
+    return user_color == alloc_color || (user_color == 1 && alloc_color == 0);
+  };
+
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<BufferAssignment> buffers,
+      BufferAssigner::Run(
+          module.get(),
+          std::make_unique<SequentialHloOrdering>(module->schedule()),
+          &BufferSizeBytes, &alias_info_,
+          [](LogicalBuffer::Color) { return 1; }, std::move(opts)));
+
+  const HloInstruction* tuple =
+      module->entry_computation()->GetInstructionWithName("temp_tuple");
+  const HloInstruction* other_0 =
+      module->entry_computation()->GetInstructionWithName("other_0");
+  const HloInstruction* non_fixed =
+      module->entry_computation()->GetInstructionWithName("non_fixed");
+  ASSERT_OK_AND_ASSIGN(const BufferAllocation::Slice tuple_slice,
+                       buffers->GetUniqueTopLevelSlice(tuple));
+  ASSERT_OK_AND_ASSIGN(const BufferAllocation::Slice other0_slice,
+                       buffers->GetUniqueTopLevelSlice(other_0));
+  ASSERT_OK_AND_ASSIGN(const BufferAllocation::Slice nf_slice,
+                       buffers->GetUniqueTopLevelSlice(non_fixed));
+
+  EXPECT_NE(tuple_slice.index(), other0_slice.index());
+  EXPECT_NE(nf_slice.index(), tuple_slice.index());
+}
+
+// Topology: color 0 non_fixed (nullopt) -> color 1 fixed_c1 (fixed 0, equal
+//           size) -> color 0 ROOT out; fallback re-assigns color 1 while color
+//           0 survives with can_use_allocation(1, 0) == true.
+// Expected: fixed_c1 attempts operand reuse on non_fixed's surviving color 0
+//           allocation in MaybeAssignBuffer and is rejected by
+//           vals.has_non_fixed_offset_buffer.
+TEST_F(BufferAssignmentTest, FixedOffsetNonFixedAllocationRejectedForFixed) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule main, is_scheduled=true
+
+ENTRY main {
+  non_fixed = s32[4096]{0} custom-call(), custom_call_target="AllocateBuffer"
+  fixed_c1 = s32[4096]{0:S(1)} negate(non_fixed)
+  ROOT out = s32[16]{0} custom-call(fixed_c1), custom_call_target="Consume"
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+
+  BufferAssigner::Options opts;
+  opts.allocate_buffers_for_constants = true;
+  opts.assignment_algorithm_for_computations_without_ordering =
+      buffer_assignment::
+          AssignmentAlgorithmForComputationsWithoutOrderingProto::FAST_MERGE;
+  opts.fallback_algorithm_for_computations_without_ordering =
+      buffer_assignment::
+          AssignmentAlgorithmForComputationsWithoutOrderingProto::SPATIAL;
+  opts.buffer_assignment_algorithm =
+      buffer_assignment::BufferAssignmentAlgorithmProto::FAST_MERGE;
+  opts.enable_fallback = true;
+  opts.fallback_algorithm =
+      buffer_assignment::BufferAssignmentAlgorithmProto::DEFAULT;
+  constexpr int64_t kSafetyMargin = int64_t{5} << 29;
+  opts.color_memory_limit = [](LogicalBuffer::Color color) -> int64_t {
+    return color == 0 ? kSafetyMargin + 10000000 : kSafetyMargin + 10;
+  };
+  opts.can_use_allocation = [](LogicalBuffer::Color user_color,
+                               LogicalBuffer::Color alloc_color) {
+    return user_color == alloc_color || (user_color == 1 && alloc_color == 0);
+  };
+  opts.fixed_offset = [](const HloAliasAnalysis& alias_analysis,
+                         const HloInstruction* instruction,
+                         const ShapeIndex& index) -> std::optional<int64_t> {
+    if (instruction->name() == "fixed_c1") {
+      return 0;
+    }
+    return std::nullopt;
+  };
+
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<BufferAssignment> buffers,
+      BufferAssigner::Run(
+          module.get(),
+          std::make_unique<SequentialHloOrdering>(module->schedule()),
+          &BufferSizeBytes, &alias_info_,
+          [](LogicalBuffer::Color) { return 1; }, std::move(opts)));
+
+  const HloInstruction* non_fixed =
+      module->entry_computation()->GetInstructionWithName("non_fixed");
+  const HloInstruction* fixed_c1 =
+      module->entry_computation()->GetInstructionWithName("fixed_c1");
+  ASSERT_OK_AND_ASSIGN(const BufferAllocation::Slice nf_slice,
+                       buffers->GetUniqueTopLevelSlice(non_fixed));
+  ASSERT_OK_AND_ASSIGN(const BufferAllocation::Slice fc1_slice,
+                       buffers->GetUniqueTopLevelSlice(fixed_c1));
+
+  EXPECT_NE(fc1_slice.index(), nf_slice.index());
+}
+
+// Topology: p0 (aliased with ROOT out, fixed 0) -> neg1 = negate(p0) ->
+//           temp_p1 -> sum -> ROOT out, with
+//           allow_reusing_aliased_entry_params_for_temp = true.
+// Expected: neg1 attempts operand reuse on p0's allocation in MaybeAssignBuffer
+//           and is rejected by vals.has_fixed_offset_buffer().
+TEST_F(BufferAssignmentTest, FixedOffsetAliasedEntryParamNotReusedByNonFixed) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule main, is_scheduled=true, input_output_alias={ {}: (0, {}, must-alias) }
+
+ENTRY main {
+  p0 = f32[100]{0} parameter(0)
+  p1 = f32[100]{0} parameter(1)
+  neg1 = f32[100]{0} negate(p0)
+  temp_p1 = f32[100]{0} negate(p1), control-predecessors={neg1}
+  sum = f32[100]{0} add(neg1, temp_p1)
+  ROOT out = f32[100]{0} negate(sum)
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+
+  BufferAssigner::Options opts;
+  opts.allocate_buffers_for_constants = true;
+  opts.allow_reusing_aliased_entry_params_for_temp = true;
+  opts.fixed_offset = [](const HloAliasAnalysis& alias_analysis,
+                         const HloInstruction* instruction,
+                         const ShapeIndex& index) -> std::optional<int64_t> {
+    if (instruction->name() == "p0") {
+      return 0;
+    }
+    return std::nullopt;
+  };
+
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<BufferAssignment> buffers,
+      BufferAssigner::Run(
+          module.get(),
+          std::make_unique<SequentialHloOrdering>(module->schedule()),
+          &BufferSizeBytes, &alias_info_,
+          [](LogicalBuffer::Color) { return 1; }, std::move(opts)));
+
+  const HloInstruction* p0 =
+      module->entry_computation()->GetInstructionWithName("p0");
+  const HloInstruction* neg1 =
+      module->entry_computation()->GetInstructionWithName("neg1");
+  ASSERT_OK_AND_ASSIGN(const BufferAllocation::Slice p0_slice,
+                       buffers->GetUniqueTopLevelSlice(p0));
+  ASSERT_OK_AND_ASSIGN(const BufferAllocation::Slice neg1_slice,
+                       buffers->GetUniqueTopLevelSlice(neg1));
+
+  EXPECT_NE(neg1_slice.index(), p0_slice.index());
+}
 }  // namespace
 }  // namespace xla
