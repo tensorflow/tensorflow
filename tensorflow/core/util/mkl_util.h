@@ -2100,6 +2100,10 @@ class FactoryKeyCreator {
   void AddAsKey(const string& str) { Append(str); }
 
   void AddAsKey(const dnnl::memory::dims& dims) {
+    // Add the rank first. Without it, two dims added one after the other can
+    // run together into the same key when their ranks differ, for example
+    // {1, 1, 1, 1, 1} then {} and {1, 1, 1, 1} then {1}.
+    AddAsKey<int>(static_cast<int>(dims.size()));
     for (unsigned int i = 0; i < dims.size(); i++) {
       AddAsKey<int>(dims[i]);
     }
