@@ -25,21 +25,30 @@ limitations under the License.
 
 #include <gtest/gtest.h>
 #include "absl/status/status.h"
+#include "absl/status/status_macros.h"
 #include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/cord.h"
+#include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/notification.h"
 #include "absl/time/time.h"
 #include "absl/types/span.h"
+#include "google/protobuf/message.h"
 #include "google/protobuf/message_lite.h"
+#include "xla/future.h"
 #include "xla/hlo/builder/xla_computation.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/parser/hlo_parser.h"
 #include "xla/literal.h"
 #include "xla/literal_util.h"
 #include "xla/pjrt/pjrt_client.h"
+#include "xla/pjrt/pjrt_common.h"
 #include "xla/pjrt/pjrt_compiler.h"
 #include "xla/pjrt/pjrt_executable.h"
+#include "xla/pjrt/scoped_async_tracking_event.h"
+#include "xla/runtime/chip_id.h"
+#include "xla/runtime/device_id.h"
 #include "xla/service/device_assignment.h"
 #include "xla/service/fake_multi_host_pjrt_client.h"
 #include "xla/service/hlo_runner_interface.h"
@@ -48,7 +57,6 @@ limitations under the License.
 #include "xla/tsl/platform/env.h"
 #include "xla/tsl/platform/test.h"
 #include "xla/util.h"
-#include "xla/xla.pb.h"
 #include "xla/xla_data.pb.h"
 #include "tsl/platform/fingerprint.h"
 #include "tsl/platform/path.h"
@@ -57,19 +65,72 @@ namespace xla {
 namespace {
 
 using ::absl_testing::StatusIs;
+using ::testing::Optional;
 using ::testing::StartsWith;
+
+absl::StatusOr<std::unique_ptr<HloModule>> CreateFakeModule() {
+  return ParseAndReturnUnverifiedModule(R"(
+HloModule constant_s32_module, entry_computation_layout={()->s32[]}
+
+ENTRY %constant_s32 () -> s32[] {
+  ROOT %constant = s32[] constant(-42)
+}
+)");
+}
 
 class FakeClient : public PjRtClient {
  public:
+  using ExecuteShardedFn =
+      std::function<absl::StatusOr<std::vector<std::unique_ptr<PjRtBuffer>>>(
+          PjRtDevice*)>;
+
+  class Device : public PjRtDevice {
+   public:
+    explicit Device(int id)
+        : id_(id), debug_string_(absl::StrCat("FakeDevice(", id, ")")) {}
+
+    PjRtClient* client() const override { return nullptr; }
+    bool IsAddressable() const override { return true; }
+    LocalChipId local_hardware_id() const override { return LocalChipId(id_); }
+    absl::string_view DebugString() const override { return debug_string_; }
+    std::unique_ptr<ScopedAsyncTrackingEvent> CreateAsyncTrackingEvent(
+        absl::string_view description) const override {
+      return nullptr;
+    }
+    absl::Status TransferToInfeed(const LiteralSlice& literal) override {
+      return absl::UnimplementedError("Not implemented.");
+    }
+    absl::Status TransferFromOutfeed(MutableBorrowingLiteral literal) override {
+      return absl::UnimplementedError("Not implemented.");
+    }
+    absl::Span<PjRtMemorySpace* const> memory_spaces() const override {
+      return {};
+    }
+    absl::StatusOr<PjRtMemorySpace*> default_memory_space() const override {
+      return absl::UnimplementedError("Not implemented.");
+    }
+
+   private:
+    int id_;
+    std::string debug_string_;
+  };
+
   class Executable : public PjRtExecutable {
    public:
+    explicit Executable(CompileOptions compile_options = {})
+        : compile_options_(std::move(compile_options)) {}
+
     int num_replicas() const override { return 1; }
     int num_partitions() const override { return 1; }
     int64_t SizeOfGeneratedCodeInBytes() const override { return 0; }
     absl::string_view name() const override { return "FakeExecutable"; }
     absl::StatusOr<std::vector<std::shared_ptr<HloModule>>> GetHloModules()
         const override {
-      return absl::UnimplementedError("GetHloModules is not implemented.");
+      ABSL_ASSIGN_OR_RETURN(std::unique_ptr<HloModule> module, CreateFakeModule());
+      return std::vector<std::shared_ptr<HloModule>>{std::move(module)};
+    }
+    absl::StatusOr<CompileOptions> GetCompileOptions() const override {
+      return compile_options_;
     }
     absl::StatusOr<std::vector<std::vector<absl::string_view>>>
     GetParameterMemoryKinds() const override {
@@ -84,19 +145,88 @@ class FakeClient : public PjRtClient {
     absl::StatusOr<std::string> SerializeExecutable() const override {
       return "serialized executable";
     }
+
+   private:
+    CompileOptions compile_options_;
   };
 
-  FakeClient() : deserialize_callback_([](absl::string_view) {}) {}
+  class LoadedExecutable : public PjRtLoadedExecutable {
+   public:
+    LoadedExecutable(std::shared_ptr<PjRtExecutable> executable,
+                     ExecuteShardedFn execute_sharded_fn)
+        : executable_(std::move(executable)),
+          execute_sharded_fn_(std::move(execute_sharded_fn)) {}
+
+    PjRtClient* client() const override { return nullptr; }
+    PjRtExecutable* GetExecutable() const override { return executable_.get(); }
+    const DeviceAssignment& device_assignment() const override {
+      return device_assignment_;
+    }
+    absl::StatusOr<absl::Span<const LogicalDeviceIds>>
+    addressable_device_logical_ids() const override {
+      return absl::Span<const LogicalDeviceIds>();
+    }
+    absl::Span<PjRtDevice* const> addressable_devices() const override {
+      return {};
+    }
+    absl::StatusOr<std::vector<std::vector<std::unique_ptr<PjRtBuffer>>>>
+    Execute(
+        absl::Span<const std::vector<PjRtBuffer*>> argument_handles,
+        const ExecuteOptions& options,
+        std::optional<std::vector<Future<>>>& returned_futures) const override {
+      return absl::UnimplementedError("Not implemented.");
+    }
+    absl::StatusOr<std::vector<std::unique_ptr<PjRtBuffer>>> ExecuteSharded(
+        absl::Span<PjRtBuffer* const> argument_handles, PjRtDevice* device,
+        const ExecuteOptions& options, std::optional<Future<>>& returned_future,
+        bool fill_future) const override {
+      return execute_sharded_fn_(device);
+    }
+    absl::StatusOr<std::vector<std::unique_ptr<PjRtBuffer>>> ExecutePortable(
+        absl::Span<PjRtBuffer* const> argument_handles, PjRtDevice* device,
+        const ExecuteOptions& options, std::optional<Future<>>& returned_future,
+        bool fill_future) const override {
+      return absl::UnimplementedError("Not implemented.");
+    }
+    void Delete() override {}
+    bool IsDeleted() const override { return false; }
+
+   private:
+    std::shared_ptr<PjRtExecutable> executable_;
+    ExecuteShardedFn execute_sharded_fn_;
+    DeviceAssignment device_assignment_;
+  };
+
+  FakeClient() : deserialize_callback_([](absl::string_view) {}) {
+    owned_devices_.push_back(std::make_unique<Device>(0));
+    owned_devices_.push_back(std::make_unique<Device>(1));
+  }
   explicit FakeClient(
       std::function<void(absl::string_view)> deserialize_callback)
-      : deserialize_callback_(std::move(deserialize_callback)) {}
+      : FakeClient() {
+    deserialize_callback_ = std::move(deserialize_callback);
+  }
+  explicit FakeClient(ExecuteShardedFn execute_sharded_fn) : FakeClient() {
+    execute_sharded_fn_ = std::move(execute_sharded_fn);
+  }
 
   int process_index() const override { return 0; }
-  int device_count() const override { return 1; }
-  int addressable_device_count() const override { return 1; }
+  int device_count() const override { return owned_devices_.size(); }
+  int addressable_device_count() const override {
+    return owned_devices_.size();
+  }
+  // HloRunner resolves devices via LookupDevice rather than devices().
   absl::Span<PjRtDevice* const> devices() const override { return {}; }
   absl::Span<PjRtDevice* const> addressable_devices() const override {
     return {};
+  }
+  absl::StatusOr<PjRtDevice*> LookupDevice(
+      GlobalDeviceId global_device_id) const override {
+    if (global_device_id.value() < 0 ||
+        global_device_id.value() >= owned_devices_.size()) {
+      return absl::InvalidArgumentError("Invalid device ID");
+    }
+    return owned_devices_[global_device_id.value()].get();
   }
   absl::Span<PjRtMemorySpace* const> memory_spaces() const override {
     return {};
@@ -116,7 +246,7 @@ class FakeClient : public PjRtClient {
 
   absl::StatusOr<PjRtExecutableRef> Compile(const XlaComputation& computation,
                                             CompileOptions options) override {
-    return std::make_unique<Executable>();
+    return std::make_unique<Executable>(std::move(options));
   }
 
   absl::StatusOr<PjRtExecutableRef> DeserializeExecutable(
@@ -126,21 +256,20 @@ class FakeClient : public PjRtClient {
     return std::make_unique<Executable>();
   }
 
+  absl::StatusOr<std::unique_ptr<PjRtLoadedExecutable>> Load(
+      std::shared_ptr<PjRtExecutable> executable,
+      const LoadOptions& load_options) override {
+    return std::make_unique<LoadedExecutable>(std::move(executable),
+                                              execute_sharded_fn_);
+  }
+
  private:
   std::function<void(absl::string_view)> deserialize_callback_;
+  ExecuteShardedFn execute_sharded_fn_;
+  std::vector<std::unique_ptr<Device>> owned_devices_;
   std::string platform_name_ = "fake";
   PjRtPlatformId platform_id_ = tsl::Fingerprint64(platform_name_);
 };
-
-absl::StatusOr<std::unique_ptr<HloModule>> CreateFakeModule() {
-  return ParseAndReturnUnverifiedModule(R"(
-HloModule constant_s32_module, entry_computation_layout={()->s32[]}
-
-ENTRY %constant_s32 () -> s32[] {
-  ROOT %constant = s32[] constant(-42)
-}
-)");
-}
 
 // Fake module with run_hlo_passes=false.
 constexpr absl::string_view kModuleSerializedName =
@@ -384,6 +513,54 @@ TEST(HloRunnerMultiHostTest,
     EXPECT_TRUE(ShapeUtil::IsEmptyTuple(results[i].shape()));
     EXPECT_TRUE(ShapeUtil::IsEmptyTuple(outfeed_literals[i].shape()));
   }
+}
+
+TEST(HloRunnerTest, ExecuteReplicatedAggregatesMultiDeviceErrors) {
+  HloRunner runner(std::make_unique<FakeClient>(
+      [](PjRtDevice* device)
+          -> absl::StatusOr<std::vector<std::unique_ptr<PjRtBuffer>>> {
+        if (device->local_hardware_id().value() == 0) {
+          absl::Status err = absl::InternalError("device 0 error");
+          err.SetPayload("type.googleapis.com/test.Payload",
+                         absl::Cord("payload_0"));
+          return err;
+        }
+        absl::Status err = absl::UnavailableError("device 1 error");
+        err.SetPayload("type.googleapis.com/test.OtherPayload",
+                       absl::Cord("payload_1"));
+        return err;
+      }));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> m, CreateFakeModule());
+  m->mutable_config().set_replica_count(2);
+  HloRunnerInterface::ReplicatedExecuteOptions options;
+  options.num_devices = 2;
+
+  absl::Status status =
+      runner.ExecuteReplicated(std::move(m), options).status();
+  EXPECT_THAT(status, StatusIs(absl::StatusCode::kInternal,
+                               "Execution failed on 2 devices:\n\n"
+                               "FakeDevice(0): device 0 error\n\n"
+                               "FakeDevice(1): device 1 error"));
+  EXPECT_THAT(status.GetPayload("type.googleapis.com/test.Payload"),
+              Optional(absl::Cord("payload_0")));
+}
+
+TEST(HloRunnerTest, ExecuteReplicatedSingleDeviceErrorNotWrapped) {
+  HloRunner runner(std::make_unique<FakeClient>(
+      [](PjRtDevice* device)
+          -> absl::StatusOr<std::vector<std::unique_ptr<PjRtBuffer>>> {
+        if (device->local_hardware_id().value() == 1) {
+          return absl::InternalError("device 1 error");
+        }
+        return std::vector<std::unique_ptr<PjRtBuffer>>{};
+      }));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> m, CreateFakeModule());
+  m->mutable_config().set_replica_count(2);
+  HloRunnerInterface::ReplicatedExecuteOptions options;
+  options.num_devices = 2;
+
+  EXPECT_THAT(runner.ExecuteReplicated(std::move(m), options),
+              StatusIs(absl::StatusCode::kInternal, "device 1 error"));
 }
 
 }  // namespace
