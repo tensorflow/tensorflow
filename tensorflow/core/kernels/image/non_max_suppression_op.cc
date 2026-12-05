@@ -101,6 +101,14 @@ static inline void CheckCombinedNMSScoreSizes(OpKernelContext* context,
   OP_REQUIRES(context, scores.dims() == 3,
               absl::InvalidArgumentError(absl::StrCat(
                   "scores must be 3-D", scores.shape().DebugString())));
+  // The batch size, number of boxes and number of classes are all handled as
+  // int by BatchedNonMaxSuppressionOp.
+  for (int i = 0; i < 3; ++i) {
+    OP_REQUIRES(context, scores.dim_size(i) <= std::numeric_limits<int>::max(),
+                absl::InvalidArgumentError(absl::StrCat(
+                    "scores dimensions must be less than 2**31, got shape ",
+                    scores.shape().DebugString())));
+  }
   OP_REQUIRES(context, scores.dim_size(1) == num_boxes,
               absl::InvalidArgumentError("scores has incompatible shape"));
 }
@@ -118,6 +126,10 @@ static inline void ParseAndCheckCombinedNMSBoxSizes(OpKernelContext* context,
   OP_REQUIRES(context, box_check,
               absl::InvalidArgumentError(
                   "third dimension of boxes must be either 1 or num classes"));
+  OP_REQUIRES(context, boxes.dim_size(1) <= std::numeric_limits<int>::max(),
+              absl::InvalidArgumentError(absl::StrCat(
+                  "number of boxes must be less than 2**31, got shape ",
+                  boxes.shape().DebugString())));
   *num_boxes = boxes.dim_size(1);
   OP_REQUIRES(context, boxes.dim_size(3) == 4,
               absl::InvalidArgumentError("boxes must have 4 columns"));
