@@ -56,6 +56,13 @@ bazel_dep(name = "rules_ml_toolchain")
 archive_override(
     module_name = "rules_ml_toolchain",
     integrity = "sha256-DyPpivV94o/rvCzthoVGLPacEFAnC3V4ryqqE/6Qdks=",
+    patch_strip = 1,
+    # Temporary patch from google-ml-infra/rules_ml_toolchain#361 to avoid
+    # cross-DSO __cxa_guard_acquire deadlocks (openxla/xla#52675) until
+    # rules_ml_toolchain lands a permanent libc++ runtime fix.
+    patches = [
+        "//third_party/rules_ml_toolchain:cxa_guard_futex.patch",
+    ],
     strip_prefix = "rules_ml_toolchain-c3a7158891712f5dba4a431b435f29f18df3fc67",
     urls = ["https://github.com/google-ml-infra/rules_ml_toolchain/archive/c3a7158891712f5dba4a431b435f29f18df3fc67.tar.gz"],
 )
