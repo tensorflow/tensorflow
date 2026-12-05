@@ -38,6 +38,8 @@ cc_library(
     hdrs = ["sort_utils.h"],
     deps = [
         "//xla:comparison_util",
+        "//xla:util",
+        "//xla:xla_data_proto_cc",
         "//xla/hlo/ir:hlo",
         "//xla/service:pattern_matcher",
     ],

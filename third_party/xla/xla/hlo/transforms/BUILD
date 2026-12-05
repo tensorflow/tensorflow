@@ -1892,6 +1892,7 @@ cc_library(
         "//xla/hlo/pass:hlo_pass_context",
         "//xla/hlo/pass:hlo_pass_options",
         "//xla/hlo/pass:hlo_pass_registry",
+        "//xla/hlo/utils:sort_utils",
         "//xla/service:hlo_creation_utils",
         "//xla/service:pattern_matcher",
         "@com_google_absl//absl/algorithm:container",

@@ -52,11 +52,11 @@ limitations under the License.
 #include "xla/hlo/ir/named_sharding.h"
 #include "xla/hlo/ir/replica_group.h"
 #include "xla/hlo/utils/hlo_sharding_util.h"
+#include "xla/hlo/utils/sort_utils.h"
 #include "xla/layout.h"
 #include "xla/literal.h"
 #include "xla/literal_util.h"
 #include "xla/primitive_util.h"
-#include "xla/service/pattern_matcher.h"
 #include "xla/service/shape_inference.h"
 #include "xla/service/spmd/spmd_partitioner.h"
 #include "xla/service/spmd/spmd_partitioner_util_internal.h"
@@ -2156,49 +2156,8 @@ HloInstruction* HaloExchangeToPadOnLeft(PartitionedHlo& original,
 }
 
 bool IsNanSafeGt(HloComputation* comp) {
-  namespace m = match;
-  auto match_bitcast_f32 = [](int64_t parameter_number) {
-    auto param = m::Parameter(parameter_number)
-                     .WithShape(m::Shape().WithElementType(F32));
-    auto param_s32 =
-        m::BitcastConvert(param).WithShape(m::Shape().WithElementType(S32));
-    auto param_u32 =
-        m::BitcastConvert(param).WithShape(m::Shape().WithElementType(U32));
-    return m::Select(
-        m::Lt(param_s32, m::ConstantScalar(0)),
-        m::BitcastConvert(
-            m::Subtract(m::ConstantScalar(std::numeric_limits<int32_t>::max()),
-                        param_u32))
-            .WithShape(m::Shape().WithElementType(S32)),
-        param_s32);
-  };
-  auto match_bitcast_bf16 = [](int64_t parameter_number) {
-    auto param = m::Convert(m::Parameter(parameter_number)
-                                .WithShape(m::Shape().WithElementType(BF16)))
-                     .WithShape(m::Shape().WithElementType(F32));
-    auto param_s32 =
-        m::BitcastConvert(param).WithShape(m::Shape().WithElementType(S32));
-    auto param_u32 =
-        m::BitcastConvert(param).WithShape(m::Shape().WithElementType(U32));
-    return m::Select(
-        m::Lt(param_s32, m::ConstantScalar(0)),
-        m::BitcastConvert(
-            m::Subtract(m::ConstantScalar(std::numeric_limits<int32_t>::max()),
-                        param_u32))
-            .WithShape(m::Shape().WithElementType(S32)),
-        param_s32);
-  };
-  // If root instruction is kSelect and compares indices if values are equal.
-  if (comp->root_instruction()->opcode() == HloOpcode::kSelect) {
-    return Match(comp->root_instruction()->operand(2),
-                 m::Gt(match_bitcast_f32(0), match_bitcast_f32(1))) ||
-           Match(comp->root_instruction()->operand(2),
-                 m::Gt(match_bitcast_bf16(0), match_bitcast_bf16(1)));
-  }
-  return Match(comp->root_instruction(),
-               m::Gt(match_bitcast_f32(0), match_bitcast_f32(1))) ||
-         Match(comp->root_instruction(),
-               m::Gt(match_bitcast_bf16(0), match_bitcast_bf16(1)));
+  std::optional<NanSafeGtMatch> matched = MatchNanSafeGt(comp);
+  return matched.has_value() && matched->order == ComparisonOrder::kTotal;
 }
 
 std::optional<int64_t> GetKValueInTopKWhenPartitionSortDim(

@@ -5574,6 +5574,267 @@ ENTRY entry
   EXPECT_EQ(final_sort->operand(1)->shape().dimensions(1), 4000);
 }
 
+TEST_P(SpmdPartitioningTest, PartitionSortInTopKWithXorComparator) {
+  constexpr absl::string_view kBf16UpcastXorHlo = R"hlo(
+HloModule module
+
+%compare (lhs: bf16[], rhs: bf16[], idx_lhs: s32[], idx_rhs: s32[]) -> pred[] {
+  %idx_lhs = s32[] parameter(2)
+  %idx_rhs = s32[] parameter(3)
+  %lhs = bf16[] parameter(0)
+  %lhs_f32 = f32[] convert(bf16[] %lhs)
+  %lhs_s32 = s32[] bitcast-convert(f32[] %lhs_f32)
+  %zero = s32[] constant(0)
+  %max = s32[] constant(2147483647)
+  %lhs_neg = pred[] compare(s32[] %lhs_s32, s32[] %zero), direction=LT
+  %lhs_flip = s32[] xor(s32[] %max, s32[] %lhs_s32)
+  %lhs_key = s32[] select(pred[] %lhs_neg, s32[] %lhs_flip, s32[] %lhs_s32)
+  %rhs = bf16[] parameter(1)
+  %rhs_f32 = f32[] convert(bf16[] %rhs)
+  %rhs_s32 = s32[] bitcast-convert(f32[] %rhs_f32)
+  %rhs_neg = pred[] compare(s32[] %rhs_s32, s32[] %zero), direction=LT
+  %rhs_flip = s32[] xor(s32[] %max, s32[] %rhs_s32)
+  %rhs_key = s32[] select(pred[] %rhs_neg, s32[] %rhs_flip, s32[] %rhs_s32)
+  ROOT %cmp = pred[] compare(s32[] %lhs_key, s32[] %rhs_key), direction=GT
+}
+
+ENTRY entry {
+  %arg = bf16[2,4,1024] parameter(0), sharding={devices=[1,1,4]<=[4]}
+  %iota = s32[2,4,1024] iota(), iota_dimension=2,
+    sharding={devices=[1,1,4]<=[4]}
+  %sort = (bf16[2,4,1024], s32[2,4,1024]) sort(%arg, %iota),
+    dimensions={2}, is_stable=true, to_apply=%compare,
+    sharding={{devices=[1,1,4]<=[4]}, {devices=[1,1,4]<=[4]}}
+  %gte.0 = bf16[2,4,1024] get-tuple-element(%sort), index=0,
+    sharding={devices=[1,1,4]<=[4]}
+  %slice.0 = bf16[2,4,8] slice(%gte.0), slice={[0:2], [0:4], [0:8]},
+    sharding={replicated}
+  %gte.1 = s32[2,4,1024] get-tuple-element(%sort), index=1,
+    sharding={devices=[1,1,4]<=[4]}
+  %slice.1 = s32[2,4,8] slice(%gte.1), slice={[0:2], [0:4], [0:8]},
+    sharding={replicated}
+  ROOT %tuple = (bf16[2,4,8], s32[2,4,8]) tuple(%slice.0, %slice.1),
+    sharding={{replicated}, {replicated}}
+})hlo";
+
+  constexpr absl::string_view kF32CommutedXorSelectHlo = R"hlo(
+HloModule module
+
+%compare (lhs: f32[], rhs: f32[], idx_lhs: s32[], idx_rhs: s32[]) -> pred[] {
+  %lhs = f32[] parameter(0)
+  %lhs_s32 = s32[] bitcast-convert(f32[] %lhs)
+  %zero = s32[] constant(0)
+  %max = s32[] constant(2147483647)
+  %lhs_neg = pred[] compare(s32[] %lhs_s32, s32[] %zero), direction=LT
+  %lhs_flip = s32[] xor(s32[] %lhs_s32, s32[] %max)
+  %lhs_key = s32[] select(pred[] %lhs_neg, s32[] %lhs_flip, s32[] %lhs_s32)
+  %rhs = f32[] parameter(1)
+  %rhs_s32 = s32[] bitcast-convert(f32[] %rhs)
+  %rhs_neg = pred[] compare(s32[] %rhs_s32, s32[] %zero), direction=LT
+  %rhs_flip = s32[] xor(s32[] %rhs_s32, s32[] %max)
+  %rhs_key = s32[] select(pred[] %rhs_neg, s32[] %rhs_flip, s32[] %rhs_s32)
+  %gt_lr = pred[] compare(s32[] %lhs_key, s32[] %rhs_key), direction=GT
+  %gt_rl = pred[] compare(s32[] %rhs_key, s32[] %lhs_key), direction=GT
+  %eq = pred[] compare(pred[] %gt_lr, pred[] %gt_rl), direction=EQ
+  %idx_lhs = s32[] parameter(2)
+  %idx_rhs = s32[] parameter(3)
+  %idx_lt = pred[] compare(s32[] %idx_lhs, s32[] %idx_rhs), direction=LT
+  ROOT %select = pred[] select(pred[] %eq, pred[] %idx_lt, pred[] %gt_lr)
+}
+
+ENTRY entry {
+  %arg = f32[2,4,1024] parameter(0), sharding={devices=[1,1,4]<=[4]}
+  %iota = s32[2,4,1024] iota(), iota_dimension=2
+  %sort = (f32[2,4,1024], s32[2,4,1024]) sort(%arg, %iota),
+    dimensions={2}, is_stable=false, to_apply=%compare
+  %gte.0 = f32[2,4,1024] get-tuple-element(%sort), index=0
+  %slice.0 = f32[2,4,8] slice(%gte.0), slice={[0:2], [0:4], [0:8]}
+  %gte.1 = s32[2,4,1024] get-tuple-element(%sort), index=1
+  %slice.1 = s32[2,4,8] slice(%gte.1), slice={[0:2], [0:4], [0:8]}
+  ROOT %tuple = (f32[2,4,8], s32[2,4,8]) tuple(%slice.0, %slice.1),
+    sharding={{replicated}, {replicated}}
+})hlo";
+
+  constexpr absl::string_view kBf16S16XorHlo = R"hlo(
+HloModule module
+
+%compare (lhs: bf16[], rhs: bf16[], idx_lhs: s32[], idx_rhs: s32[]) -> pred[] {
+  %idx_lhs = s32[] parameter(2)
+  %idx_rhs = s32[] parameter(3)
+  %lhs = bf16[] parameter(0)
+  %lhs_s16 = s16[] bitcast-convert(bf16[] %lhs)
+  %zero = s16[] constant(0)
+  %zero_bcast = s16[] broadcast(s16[] %zero), dimensions={}
+  %max = s16[] constant(32767)
+  %max_bcast = s16[] broadcast(s16[] %max), dimensions={}
+  %lhs_neg = pred[] compare(s16[] %lhs_s16, s16[] %zero_bcast), direction=LT
+  %lhs_flip = s16[] xor(s16[] %max_bcast, s16[] %lhs_s16)
+  %lhs_key = s16[] select(pred[] %lhs_neg, s16[] %lhs_flip, s16[] %lhs_s16)
+  %rhs = bf16[] parameter(1)
+  %rhs_s16 = s16[] bitcast-convert(bf16[] %rhs)
+  %rhs_neg = pred[] compare(s16[] %rhs_s16, s16[] %zero_bcast), direction=LT
+  %rhs_flip = s16[] xor(s16[] %max_bcast, s16[] %rhs_s16)
+  %rhs_key = s16[] select(pred[] %rhs_neg, s16[] %rhs_flip, s16[] %rhs_s16)
+  ROOT %cmp = pred[] compare(s16[] %lhs_key, s16[] %rhs_key), direction=GT
+}
+
+ENTRY entry {
+  %arg = bf16[2,4,1024] parameter(0), sharding={devices=[1,1,4]<=[4]}
+  %iota = s32[2,4,1024] iota(), iota_dimension=2
+  %sort = (bf16[2,4,1024], s32[2,4,1024]) sort(%arg, %iota),
+    dimensions={2}, is_stable=true, to_apply=%compare
+  %gte.0 = bf16[2,4,1024] get-tuple-element(%sort), index=0
+  %slice.0 = bf16[2,4,8] slice(%gte.0), slice={[0:2], [0:4], [0:8]}
+  %gte.1 = s32[2,4,1024] get-tuple-element(%sort), index=1
+  %slice.1 = s32[2,4,8] slice(%gte.1), slice={[0:2], [0:4], [0:8]}
+  ROOT %tuple = (bf16[2,4,8], s32[2,4,8]) tuple(%slice.0, %slice.1),
+    sharding={{replicated}, {replicated}}
+})hlo";
+
+  for (absl::string_view hlo_string :
+       {kBf16UpcastXorHlo, kF32CommutedXorSelectHlo, kBf16S16XorHlo}) {
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         PartitionComputation(hlo_string, /*num_devices=*/4));
+    EXPECT_EQ(NumOfInstructions(module.get(), HloOpcode::kAllToAll), 0);
+    std::vector<const HloInstruction*> sorts;
+    for (const HloInstruction* inst :
+         module->entry_computation()->MakeInstructionPostOrder()) {
+      if (inst->opcode() == HloOpcode::kSort) {
+        sorts.push_back(inst);
+      } else if (inst->opcode() == HloOpcode::kAllGather) {
+        EXPECT_LE(inst->shape().dimensions(2), 32);
+      }
+    }
+    ASSERT_EQ(sorts.size(), 2);
+    EXPECT_EQ(sorts[0]->operand(0)->shape().dimensions(2), 256);
+    EXPECT_EQ(sorts[0]->operand(1)->shape().dimensions(2), 256);
+    EXPECT_THAT(sorts[1]->operand(0), op::AllGather());
+    EXPECT_THAT(sorts[1]->operand(1), op::AllGather());
+    EXPECT_EQ(sorts[1]->operand(0)->shape().dimensions(2), 32);
+    EXPECT_EQ(sorts[1]->operand(1)->shape().dimensions(2), 32);
+  }
+}
+
+TEST_P(SpmdPartitioningTest,
+       NoPartitionSortInTopKWithInvalidSelectOrPartialOrderComparator) {
+  constexpr absl::string_view kArbitrarySelectConditionHlo = R"hlo(
+HloModule module
+
+%compare (lhs: f32[], rhs: f32[], idx_lhs: s32[], idx_rhs: s32[]) -> pred[] {
+  %lhs = f32[] parameter(0)
+  %lhs_s32 = s32[] bitcast-convert(f32[] %lhs)
+  %zero = s32[] constant(0)
+  %max = s32[] constant(2147483647)
+  %lhs_neg = pred[] compare(s32[] %lhs_s32, s32[] %zero), direction=LT
+  %lhs_flip = s32[] xor(s32[] %lhs_s32, s32[] %max)
+  %lhs_key = s32[] select(pred[] %lhs_neg, s32[] %lhs_flip, s32[] %lhs_s32)
+  %rhs = f32[] parameter(1)
+  %rhs_s32 = s32[] bitcast-convert(f32[] %rhs)
+  %rhs_neg = pred[] compare(s32[] %rhs_s32, s32[] %zero), direction=LT
+  %rhs_flip = s32[] xor(s32[] %rhs_s32, s32[] %max)
+  %rhs_key = s32[] select(pred[] %rhs_neg, s32[] %rhs_flip, s32[] %rhs_s32)
+  %gt_lr = pred[] compare(s32[] %lhs_key, s32[] %rhs_key), direction=GT
+  %false_const = pred[] constant(false)
+  %bad_cond = pred[] compare(pred[] %gt_lr, pred[] %false_const), direction=EQ
+  %idx_lhs = s32[] parameter(2)
+  %idx_rhs = s32[] parameter(3)
+  %idx_lt = pred[] compare(s32[] %idx_lhs, s32[] %idx_rhs), direction=LT
+  ROOT %select = pred[] select(pred[] %bad_cond, pred[] %idx_lt, pred[] %gt_lr)
+}
+
+ENTRY entry {
+  %arg = f32[2,4,1024] parameter(0), sharding={devices=[1,1,4]<=[4]}
+  %iota = s32[2,4,1024] iota(), iota_dimension=2
+  %sort = (f32[2,4,1024], s32[2,4,1024]) sort(%arg, %iota),
+    dimensions={2}, is_stable=false, to_apply=%compare
+  %gte.0 = f32[2,4,1024] get-tuple-element(%sort), index=0
+  %slice.0 = f32[2,4,8] slice(%gte.0), slice={[0:2], [0:4], [0:8]}
+  %gte.1 = s32[2,4,1024] get-tuple-element(%sort), index=1
+  %slice.1 = s32[2,4,8] slice(%gte.1), slice={[0:2], [0:4], [0:8]}
+  ROOT %tuple = (f32[2,4,8], s32[2,4,8]) tuple(%slice.0, %slice.1),
+    sharding={{replicated}, {replicated}}
+})hlo";
+
+  constexpr absl::string_view kReversedTieBreakerSelectHlo = R"hlo(
+HloModule module
+
+%compare (lhs: f32[], rhs: f32[], idx_lhs: s32[], idx_rhs: s32[]) -> pred[] {
+  %lhs = f32[] parameter(0)
+  %lhs_s32 = s32[] bitcast-convert(f32[] %lhs)
+  %zero = s32[] constant(0)
+  %max = s32[] constant(2147483647)
+  %lhs_neg = pred[] compare(s32[] %lhs_s32, s32[] %zero), direction=LT
+  %lhs_flip = s32[] xor(s32[] %lhs_s32, s32[] %max)
+  %lhs_key = s32[] select(pred[] %lhs_neg, s32[] %lhs_flip, s32[] %lhs_s32)
+  %rhs = f32[] parameter(1)
+  %rhs_s32 = s32[] bitcast-convert(f32[] %rhs)
+  %rhs_neg = pred[] compare(s32[] %rhs_s32, s32[] %zero), direction=LT
+  %rhs_flip = s32[] xor(s32[] %rhs_s32, s32[] %max)
+  %rhs_key = s32[] select(pred[] %rhs_neg, s32[] %rhs_flip, s32[] %rhs_s32)
+  %gt_lr = pred[] compare(s32[] %lhs_key, s32[] %rhs_key), direction=GT
+  %gt_rl = pred[] compare(s32[] %rhs_key, s32[] %lhs_key), direction=GT
+  %eq = pred[] compare(pred[] %gt_lr, pred[] %gt_rl), direction=EQ
+  %idx_lhs = s32[] parameter(2)
+  %idx_rhs = s32[] parameter(3)
+  %idx_gt = pred[] compare(s32[] %idx_lhs, s32[] %idx_rhs), direction=GT
+  ROOT %select = pred[] select(pred[] %eq, pred[] %idx_gt, pred[] %gt_lr)
+}
+
+ENTRY entry {
+  %arg = f32[2,4,1024] parameter(0), sharding={devices=[1,1,4]<=[4]}
+  %iota = s32[2,4,1024] iota(), iota_dimension=2
+  %sort = (f32[2,4,1024], s32[2,4,1024]) sort(%arg, %iota),
+    dimensions={2}, is_stable=false, to_apply=%compare
+  %gte.0 = f32[2,4,1024] get-tuple-element(%sort), index=0
+  %slice.0 = f32[2,4,8] slice(%gte.0), slice={[0:2], [0:4], [0:8]}
+  %gte.1 = s32[2,4,1024] get-tuple-element(%sort), index=1
+  %slice.1 = s32[2,4,8] slice(%gte.1), slice={[0:2], [0:4], [0:8]}
+  ROOT %tuple = (f32[2,4,8], s32[2,4,8]) tuple(%slice.0, %slice.1),
+    sharding={{replicated}, {replicated}}
+})hlo";
+
+  constexpr absl::string_view kPartialOrderFloatGtHlo = R"hlo(
+HloModule module
+
+%compare (lhs: f32[], rhs: f32[], idx_lhs: s32[], idx_rhs: s32[]) -> pred[] {
+  %idx_lhs = s32[] parameter(2)
+  %idx_rhs = s32[] parameter(3)
+  %lhs = f32[] parameter(0)
+  %rhs = f32[] parameter(1)
+  ROOT %cmp = pred[] compare(f32[] %lhs, f32[] %rhs), direction=GT, order=PARTIAL
+}
+
+ENTRY entry {
+  %arg = f32[2,4,1024] parameter(0), sharding={devices=[1,1,4]<=[4]}
+  %iota = s32[2,4,1024] iota(), iota_dimension=2
+  %sort = (f32[2,4,1024], s32[2,4,1024]) sort(%arg, %iota),
+    dimensions={2}, is_stable=true, to_apply=%compare
+  %gte.0 = f32[2,4,1024] get-tuple-element(%sort), index=0
+  %slice.0 = f32[2,4,8] slice(%gte.0), slice={[0:2], [0:4], [0:8]}
+  %gte.1 = s32[2,4,1024] get-tuple-element(%sort), index=1
+  %slice.1 = s32[2,4,8] slice(%gte.1), slice={[0:2], [0:4], [0:8]}
+  ROOT %tuple = (f32[2,4,8], s32[2,4,8]) tuple(%slice.0, %slice.1),
+    sharding={{replicated}, {replicated}}
+})hlo";
+
+  for (absl::string_view hlo_string :
+       {kArbitrarySelectConditionHlo, kReversedTieBreakerSelectHlo,
+        kPartialOrderFloatGtHlo}) {
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         PartitionComputation(hlo_string, /*num_devices=*/4));
+    std::vector<const HloInstruction*> sorts;
+    for (const HloInstruction* inst :
+         module->entry_computation()->MakeInstructionPostOrder()) {
+      if (inst->opcode() == HloOpcode::kSort) {
+        sorts.push_back(inst);
+      }
+    }
+    ASSERT_EQ(sorts.size(), 1);
+    EXPECT_EQ(sorts[0]->operand(0)->shape().dimensions(2), 1024);
+    EXPECT_EQ(sorts[0]->operand(1)->shape().dimensions(2), 1024);
+  }
+}
+
 TEST_P(SpmdPartitioningTest, NoPartitionSortInTopKWhenSecondOperandIsNotIota) {
   absl::string_view hlo_string = R"(
 HloModule module

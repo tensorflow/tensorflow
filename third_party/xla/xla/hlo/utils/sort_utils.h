@@ -17,8 +17,11 @@ limitations under the License.
 #define XLA_HLO_UTILS_SORT_UTILS_H_
 
 #include <cstdint>
+#include <optional>
 #include <utility>
 
+#include "xla/comparison_util.h"
+#include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instructions.h"
 
 namespace xla {
@@ -40,6 +43,18 @@ std::pair<int64_t, int64_t> MatchSimpleSortComparator(
 // NumPy sort comparator.
 std::pair<int64_t, int64_t> MatchNumpySortComparator(
     const HloCompareInstruction* compare);
+
+// The order of the matched key comparison, and whether the comparator carries
+// the StableSortExpander index tie-breaker.
+struct NanSafeGtMatch {
+  ComparisonOrder order;
+  bool is_stable_expanded;
+};
+
+// Matches a TopK-compatible GT comparator, including ComparisonExpander
+// total-order lowerings and StableSortExpander tie-breakers. Returns
+// std::nullopt if `comp` is not one.
+std::optional<NanSafeGtMatch> MatchNanSafeGt(const HloComputation* comp);
 
 }  // namespace xla
 

@@ -1392,5 +1392,78 @@ ENTRY cluster {
   }
 }
 
+TEST_F(TopkRewriterTest, RewriteBroadcastScalarXorComparator) {
+  const std::string hlo_string = R"(
+HloModule module
+%compare {
+  %p.1.lhs = s32[] parameter(2)
+  %p.1.rhs = s32[] parameter(3)
+  %p.0.lhs = bf16[] parameter(0)
+  %lhs_s16 = s16[] bitcast-convert(bf16[] %p.0.lhs)
+  %zero = s16[] constant(0)
+  %zero_bcast = s16[] broadcast(s16[] %zero), dimensions={}
+  %max = s16[] constant(32767)
+  %max_bcast = s16[] broadcast(s16[] %max), dimensions={}
+  %lhs_neg = pred[] compare(s16[] %lhs_s16, s16[] %zero_bcast), direction=LT
+  %lhs_flip = s16[] xor(s16[] %max_bcast, s16[] %lhs_s16)
+  %lhs_key = s16[] select(pred[] %lhs_neg, s16[] %lhs_flip, s16[] %lhs_s16)
+  %p.0.rhs = bf16[] parameter(1)
+  %rhs_s16 = s16[] bitcast-convert(bf16[] %p.0.rhs)
+  %rhs_neg = pred[] compare(s16[] %rhs_s16, s16[] %zero_bcast), direction=LT
+  %rhs_flip = s16[] xor(s16[] %max_bcast, s16[] %rhs_s16)
+  %rhs_key = s16[] select(pred[] %rhs_neg, s16[] %rhs_flip, s16[] %rhs_s16)
+  ROOT %cmp = pred[] compare(s16[] %lhs_key, s16[] %rhs_key), direction=GT
+}
+ENTRY cluster {
+  %arg = bf16[3,8,1024] parameter(0)
+  %iota = s32[3,8,1024] iota(), iota_dimension=2
+  %sort = (bf16[3,8,1024], s32[3,8,1024]) sort(%arg, %iota),
+    dimensions={2}, is_stable=true, to_apply=%compare
+  %gte.0 = bf16[3,8,1024] get-tuple-element(%sort), index=0
+  %slice.0 = bf16[3,8,5] slice(%gte.0), slice={[0:3], [0:8], [0:5]}
+  %gte.1 = s32[3,8,1024] get-tuple-element(%sort), index=1
+  %slice.1 = s32[3,8,5] slice(%gte.1), slice={[0:3], [0:8], [0:5]}
+  ROOT %tuple = (bf16[3,8,5], s32[3,8,5]) tuple(%slice.0, %slice.1)
+})";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(hlo_string));
+  TopkRewriter rewriter(
+      [](const HloSortInstruction*, int64_t) { return true; });
+  ASSERT_OK_AND_ASSIGN(bool changed, rewriter.Run(module.get()));
+  EXPECT_TRUE(changed);
+}
+
+TEST_F(TopkRewriterTest, NoRewriteFalseSelectDefaultComparator) {
+  const std::string hlo_string = R"(
+HloModule module
+%compare {
+  %p.1.lhs = s32[] parameter(2)
+  %p.1.rhs = s32[] parameter(3)
+  %c_false = pred[] constant(false)
+  %bcast_false = pred[] broadcast(pred[] %c_false), dimensions={}
+  %p.0.lhs = f32[] parameter(0)
+  %p.0.rhs = f32[] parameter(1)
+  %cmp = pred[] compare(f32[] %p.0.lhs, f32[] %p.0.rhs), direction=GT, order=TOTAL
+  ROOT %sel = pred[] select(pred[] %bcast_false, pred[] %cmp, pred[] %bcast_false)
+}
+ENTRY cluster {
+  %arg = f32[3,8,1024] parameter(0)
+  %iota = s32[3,8,1024] iota(), iota_dimension=2
+  %sort = (f32[3,8,1024], s32[3,8,1024]) sort(%arg, %iota),
+    dimensions={2}, is_stable=true, to_apply=%compare
+  %gte.0 = f32[3,8,1024] get-tuple-element(%sort), index=0
+  %slice.0 = f32[3,8,5] slice(%gte.0), slice={[0:3], [0:8], [0:5]}
+  %gte.1 = s32[3,8,1024] get-tuple-element(%sort), index=1
+  %slice.1 = s32[3,8,5] slice(%gte.1), slice={[0:3], [0:8], [0:5]}
+  ROOT %tuple = (f32[3,8,5], s32[3,8,5]) tuple(%slice.0, %slice.1)
+})";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(hlo_string));
+  TopkRewriter rewriter(
+      [](const HloSortInstruction*, int64_t) { return true; });
+  ASSERT_OK_AND_ASSIGN(bool changed, rewriter.Run(module.get()));
+  EXPECT_FALSE(changed);
+}
+
 }  // namespace
 }  // namespace xla
