@@ -564,6 +564,96 @@ TfLiteRegistration TestFP16Delegation::FP16Delegate::FakeFusedRegistration() {
   return reg;
 }
 
+void TestFP16SharedConstantDelegation::SetUp() {
+  interpreter_ = TestDelegation::NewInterpreterWithDefaultDelegates();
+  interpreter_->AddTensors(4);
+  interpreter_->SetInputs({});
+  interpreter_->SetOutputs({2, 3});
+
+  for (int i = 0; i < 4; ++i) {
+    float16_table_[i] = Eigen::half(static_cast<float>(i + 1));
+  }
+  indices_[0] = 1;
+
+  // TENSORS.
+  TfLiteQuantizationParams quant;
+  // fp16 constant, int32 constant indices.
+  interpreter_->SetTensorParametersReadOnly(
+      0, kTfLiteFloat16, "", {2, 2}, quant,
+      reinterpret_cast<const char*>(float16_table_), sizeof(float16_table_));
+  interpreter_->SetTensorParametersReadOnly(
+      1, kTfLiteInt32, "", {1}, quant, reinterpret_cast<const char*>(indices_),
+      sizeof(indices_));
+  // Dequantize output, Gather output.
+  interpreter_->SetTensorParametersReadWrite(2, kTfLiteFloat32, "", {2, 2},
+                                             quant);
+  interpreter_->SetTensorParametersReadWrite(3, kTfLiteFloat16, "", {1, 2},
+                                             quant);
+
+  // NODES.
+  auto* deq_reg = ops::builtin::Register_DEQUANTIZE();
+  auto* gather_reg = ops::builtin::Register_GATHER();
+  deq_reg->builtin_code = kTfLiteBuiltinDequantize;
+  gather_reg->builtin_code = kTfLiteBuiltinGather;
+  TfLiteGatherParams* gather_params =
+      reinterpret_cast<TfLiteGatherParams*>(malloc(sizeof(TfLiteGatherParams)));
+  gather_params->axis = 0;
+  gather_params->batch_dims = 0;
+  interpreter_->AddNodeWithParameters({0}, {2}, nullptr, 0, nullptr, deq_reg);
+  interpreter_->AddNodeWithParameters({0, 1}, {3}, nullptr, 0, gather_params,
+                                      gather_reg);
+}
+
+TfLiteDelegate TestFP16SharedConstantDelegation::CreateFailingGatherDelegate() {
+  TfLiteDelegate delegate = TfLiteDelegateCreate();
+  delegate.Prepare = [](TfLiteContext* context,
+                        TfLiteDelegate* delegate) -> TfLiteStatus {
+    delegates::IsNodeSupportedFn node_supported_fn =
+        [](TfLiteContext* context, TfLiteNode* node,
+           TfLiteRegistration* registration,
+           std::string* unsupported_details) -> bool {
+      return registration->builtin_code == kTfLiteBuiltinGather;
+    };
+    delegates::FP16GraphPartitionHelper partition_helper(context,
+                                                         node_supported_fn);
+    TF_LITE_ENSURE_STATUS(partition_helper.Partition(nullptr));
+    std::vector<int> ops_to_replace =
+        partition_helper.GetNodesOfFirstNLargestPartitions(1);
+    TfLiteIntArray* nodes_to_separate =
+        ConvertVectorToTfLiteIntArray(ops_to_replace);
+
+    TfLiteRegistration reg = {nullptr};
+    reg.custom_name = "fake_fp16_gather_op";
+    reg.prepare = [](TfLiteContext* context, TfLiteNode* node) {
+      return kTfLiteError;
+    };
+    const TfLiteStatus status = context->ReplaceNodeSubsetsWithDelegateKernels(
+        context, reg, nodes_to_separate, delegate);
+    TfLiteIntArrayFree(nodes_to_separate);
+    return status;
+  };
+  delegate.flags = kTfLiteDelegateFlagsNone;
+  return delegate;
+}
+
+void TestFP16SharedConstantDelegation::VerifyInvoke() {
+  ASSERT_EQ(interpreter_->Invoke(), kTfLiteOk);
+
+  const TfLiteTensor* dequantized = interpreter_->tensor(2);
+  ASSERT_EQ(dequantized->type, kTfLiteFloat32);
+  for (int i = 0; i < 4; ++i) {
+    EXPECT_EQ(dequantized->data.f[i], static_cast<float>(i + 1)) << i;
+  }
+
+  const TfLiteTensor* gathered = interpreter_->tensor(3);
+  ASSERT_EQ(gathered->type, kTfLiteFloat16);
+  ASSERT_EQ(gathered->bytes, 2 * sizeof(Eigen::half));
+  const Eigen::half* gathered_data =
+      reinterpret_cast<const Eigen::half*>(gathered->data.raw_const);
+  EXPECT_EQ(static_cast<float>(gathered_data[0]), 3.f);
+  EXPECT_EQ(static_cast<float>(gathered_data[1]), 4.f);
+}
+
 void TestDelegateWithControlEdges::SetUpSubgraph(Subgraph* subgraph) {
   subgraph->AddTensors(5);
   subgraph->SetInputs({0});
