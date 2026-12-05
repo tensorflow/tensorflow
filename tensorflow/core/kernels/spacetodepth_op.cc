@@ -70,7 +70,7 @@ class SpaceToDepthOp : public OpKernel {
                 absl::InvalidArgumentError(absl::StrCat(
                     "Block size should be > 1, but was: ", block_size_)));
 
-    if (std::is_same<Device, CPUDevice>::value) {
+    if (std::is_same_v<Device, CPUDevice>) {
       OP_REQUIRES(context, data_format_ == FORMAT_NHWC,
                   absl::InvalidArgumentError(absl::StrCat(
                       "Only NHWC data_format supported on CPU. Got ",
@@ -128,7 +128,7 @@ class SpaceToDepthOp : public OpKernel {
     OP_REQUIRES_OK(context, context->allocate_output(0, outputs_tensor_shape,
                                                      &outputs_tensor));
 
-    if (std::is_same<Device, GPUDevice>::value) {
+    if (std::is_same_v<Device, GPUDevice>) {
       using RT = typename RawType<T>::type;
       if (data_format_ == FORMAT_NCHW_VECT_C) {
         // NCHW_VECT_C with 4 x qint8 can be treated as NCHW int32.
