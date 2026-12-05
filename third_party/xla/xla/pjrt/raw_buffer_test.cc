@@ -202,11 +202,12 @@ TEST(RawBufferTest, ExternalDmaAccessForwardsInfo) {
   EXPECT_FALSE(access.IsAvailable());
 
   buffer->SetInfo(PjRtRawBufferInterface::ExternalDmaInfo{
-      /*fd=*/7, /*offset=*/4096, /*size=*/1024});
+      /*fd=*/7, /*offset=*/4096, /*size=*/1024, /*region_id=*/42});
   ASSERT_TRUE(access.IsConcrete());
   EXPECT_EQ(access->info().fd, 7);
   EXPECT_EQ(access->info().offset, 4096);
   EXPECT_EQ(access->info().size, 1024);
+  EXPECT_EQ(access->info().region_id, 42);
 
   EXPECT_EQ(buffer->releases(), 0);
   access.reset();
@@ -265,14 +266,21 @@ TEST(RawBufferTest, ExternalDmaAccessCApi) {
   int fd = -1;
   uint64_t offset = 0;
   uint64_t size = 0;
+  uint64_t region_id = 0;
   EXPECT_THAT(pjrt::PjrtErrorToStatus(
                   access.vtable->get_info(&access, &fd, &offset, &size)),
               absl_testing::StatusIs(absl::StatusCode::kFailedPrecondition));
+  EXPECT_THAT(pjrt::PjrtErrorToStatus(
+                  access.vtable->get_region_id(&access, &region_id)),
+              absl_testing::StatusIs(absl::StatusCode::kFailedPrecondition));
 
-  buffer->SetInfo(PjRtRawBufferInterface::ExternalDmaInfo{/*fd=*/7});
+  buffer->SetInfo(PjRtRawBufferInterface::ExternalDmaInfo{
+      /*fd=*/7, /*offset=*/0, /*size=*/0, /*region_id=*/99});
   EXPECT_EQ(event.state(), PJRT_DeviceEvent_State_Ready);
   ASSERT_EQ(access.vtable->get_info(&access, &fd, &offset, &size), nullptr);
   EXPECT_EQ(fd, 7);
+  ASSERT_EQ(access.vtable->get_region_id(&access, &region_id), nullptr);
+  EXPECT_EQ(region_id, 99);
 
   EXPECT_EQ(buffer->releases(), 0);
   access.vtable->destroy(&access);
@@ -291,8 +299,12 @@ TEST(RawBufferTest, ExternalDmaAccessCApiError) {
   int fd = -1;
   uint64_t offset = 0;
   uint64_t size = 0;
+  uint64_t region_id = 0;
   EXPECT_THAT(pjrt::PjrtErrorToStatus(
                   access.vtable->get_info(&access, &fd, &offset, &size)),
+              absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(pjrt::PjrtErrorToStatus(
+                  access.vtable->get_region_id(&access, &region_id)),
               absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
   access.vtable->destroy(&access);
 }

@@ -130,6 +130,14 @@ typedef struct PJRT_ExternalDmaAccess_FunctionTable {
   PJRT_NO_DISCARD PJRT_Error* (*get_info)(const PJRT_ExternalDmaAccess* access,
                                           int* fd, uint64_t* offset,
                                           uint64_t* size);
+  // Returns an in-process identifier distinguishing distinct dma-buf export
+  // instances for a given `fd` from the same plugin, or 0 if not assigned. Two
+  // accesses backed by the same export return the same non-zero ID; a new
+  // export created after closing an fd returns a different non-zero ID. Only
+  // valid once the event is ready without error. May be nullptr on older
+  // plugins (check struct_size).
+  PJRT_NO_DISCARD PJRT_Error* (*get_region_id)(
+      const PJRT_ExternalDmaAccess* access, uint64_t* region_id);
 } PJRT_ExternalDmaAccess_FunctionTable;
 
 // One external DMA access to a PJRT_RawBuffer. From the moment its event is
@@ -140,7 +148,7 @@ struct PJRT_ExternalDmaAccess {
   void* access;
 };
 
-PJRT_DEFINE_STRUCT_TRAITS(PJRT_ExternalDmaAccess_FunctionTable, get_info);
+PJRT_DEFINE_STRUCT_TRAITS(PJRT_ExternalDmaAccess_FunctionTable, get_region_id);
 PJRT_DEFINE_STRUCT_TRAITS(PJRT_ExternalDmaAccess, access);
 
 struct PJRT_RawBuffer_CreateRawAliasOfBuffer_Args {

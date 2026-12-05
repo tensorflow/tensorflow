@@ -5375,6 +5375,8 @@ TEST(StreamExecutorGpuClientTest, AcquireExternalDmaAccessCachesBfcChunkFd) {
 
   EXPECT_GE(access1->info().fd, 0);
   EXPECT_EQ(access1->info().fd, access2->info().fd);
+  EXPECT_NE(access1->info().region_id, 0);
+  EXPECT_EQ(access1->info().region_id, access2->info().region_id);
   EXPECT_NE(access1->info().offset, access2->info().offset);
   EXPECT_EQ(access1->info().size, raw1->GetOnDeviceSizeInBytes());
   EXPECT_EQ(access2->info().size, raw2->GetOnDeviceSizeInBytes());
@@ -5418,6 +5420,7 @@ TEST(StreamExecutorGpuClientTest, AcquireExternalDmaAccessSlicedBuffer) {
   ASSERT_TRUE(slice_access.IsConcrete()) << slice_access.GetError();
 
   EXPECT_EQ(slice_access->info().fd, parent_access->info().fd);
+  EXPECT_EQ(slice_access->info().region_id, parent_access->info().region_id);
   EXPECT_EQ(slice_access->info().offset,
             parent_access->info().offset + kSliceOffset);
   EXPECT_EQ(slice_access->info().size, kSliceSize);

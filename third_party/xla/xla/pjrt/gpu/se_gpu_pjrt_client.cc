@@ -1266,11 +1266,12 @@ class GpuExternalDmaAccess : public PjRtRawBufferInterface::ExternalDmaAccess {
  public:
   GpuExternalDmaAccess(tsl::AsyncValueRef<RawSEDeviceMemory> device_buffer,
                        std::shared_ptr<se::gpu::DmaBuf> dma_buf,
-                       uint64_t offset, uint64_t size)
+                       uint64_t offset, uint64_t size, uint64_t region_id)
       : ExternalDmaAccess(PjRtRawBufferInterface::ExternalDmaInfo{
             /*fd=*/dma_buf->fd(),
             /*offset=*/offset,
             /*size=*/size,
+            /*region_id=*/region_id,
         }),
         device_buffer_(std::move(device_buffer)),
         dma_buf_(std::move(dma_buf)) {}
@@ -1344,19 +1345,20 @@ StreamExecutorGpuRawClient::AcquireExternalDmaAccess(
     if (!event) {
       // The sync point has already passed, so the memory may be accessed now.
       result.emplace(std::move(device_buffer), std::move(exported->dma_buf),
-                     exported->offset, mem.size());
+                     exported->offset, mem.size(), exported->region_id);
       return;
     }
     event.AndThen([event, result = std::move(result),
                    device_buffer = std::move(device_buffer),
                    dma_buf = std::move(exported->dma_buf),
-                   offset = exported->offset, size = mem.size()]() mutable {
+                   offset = exported->offset, size = mem.size(),
+                   region_id = exported->region_id]() mutable {
       if (event.IsError()) {
         result.SetError(event.GetError());
         return;
       }
-      result.emplace(std::move(device_buffer), std::move(dma_buf), offset,
-                     size);
+      result.emplace(std::move(device_buffer), std::move(dma_buf), offset, size,
+                     region_id);
     });
   });
   return result;
