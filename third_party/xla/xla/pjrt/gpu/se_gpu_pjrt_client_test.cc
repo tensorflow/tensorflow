@@ -2083,8 +2083,9 @@ TEST(StreamExecutorGpuClientTest, ComputeStreamPrioritySetsStreamPriority) {
   options.compute_stream_priority = -1;
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client,
                        GetStreamExecutorGpuClient(options));
-  auto* raw_client = absl::down_cast<PjRtStreamExecutorRawClient*>(
-      absl::down_cast<CommonPjRtClient*>(client.get())->raw_client());
+  auto* raw_client = absl::down_cast<CommonPjRtClient*>(client.get())
+                         ->raw_client()
+                         ->down_cast<PjRtStreamExecutorRawClient>();
   ASSERT_OK_AND_ASSIGN(
       LocalDeviceState * local_device_state,
       raw_client->GetLocalDeviceState(
@@ -2124,8 +2125,9 @@ TEST(StreamExecutorGpuClientTest,
      ComputeStreamPriorityUnsetKeepsDefaultPriority) {
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client,
                        GetStreamExecutorGpuClient(GetTestGpuClientOptions()));
-  auto* raw_client = absl::down_cast<PjRtStreamExecutorRawClient*>(
-      absl::down_cast<CommonPjRtClient*>(client.get())->raw_client());
+  auto* raw_client = absl::down_cast<CommonPjRtClient*>(client.get())
+                         ->raw_client()
+                         ->down_cast<PjRtStreamExecutorRawClient>();
   ASSERT_OK_AND_ASSIGN(
       LocalDeviceState * local_device_state,
       raw_client->GetLocalDeviceState(
@@ -5758,8 +5760,9 @@ TEST(StreamExecutorGpuClientTest,
   options.enable_swap_memory_space = true;
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client,
                        GetStreamExecutorGpuClient(options));
-  auto* raw_client = absl::down_cast<PjRtStreamExecutorRawClient*>(
-      absl::down_cast<CommonPjRtClient*>(client.get())->raw_client());
+  auto* raw_client = absl::down_cast<CommonPjRtClient*>(client.get())
+                         ->raw_client()
+                         ->down_cast<PjRtStreamExecutorRawClient>();
   PjRtDevice* device = client->addressable_devices()[0];
   ASSERT_OK_AND_ASSIGN(PjRtMemorySpace * device_space,
                        device->default_memory_space());

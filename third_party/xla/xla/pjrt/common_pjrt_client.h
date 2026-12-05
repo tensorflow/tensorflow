@@ -90,7 +90,7 @@ class CommonPjRtClient : public PjRtClient {
       PjRtPlatformId platform_id, std::string platform_name,
       std::string platform_version, int process_index,
       std::shared_ptr<const xla::PjRtTopologyDescription> topology,
-      std::unique_ptr<PjRtRawClient> raw_client,
+      PjRtRawClientRef absl_nonnull raw_client,
       std::shared_ptr<KeyValueStoreInterface> kv_store,
       std::optional<PjRtPluginAttributes> plugin_attributes = std::nullopt,
       std::optional<LinearizeThrottler::Options> throttler_options =
@@ -170,7 +170,9 @@ class CommonPjRtClient : public PjRtClient {
     return raw_client_->async_work_runner();
   }
 
-  PjRtRawClient* raw_client() const { return raw_client_.get(); }
+  PjRtRawClientInterface* absl_nonnull raw_client() const {
+    return raw_client_.get();
+  }
 
   LinearizeThrottler* linearize_throttler() const {
     return linearize_throttler_.get();
@@ -617,7 +619,7 @@ class CommonPjRtClient : public PjRtClient {
       std::vector<CrossHostTransferKey> transfer_keys,
       absl::flat_hash_map<TaskId, IncarnationId> incarnations = {}) override;
 
-  using CrossHostTransferSpec = PjRtRawClient::CrossHostTransferSpec;
+  using CrossHostTransferSpec = PjRtRawClientInterface::CrossHostTransferSpec;
 
   absl::StatusOr<PjRtDeviceEventRefVector> CrossHostTransferBuffers(
       PjRtDeviceEventRefVector transfer_dependencies,
@@ -761,11 +763,7 @@ class CommonPjRtClient : public PjRtClient {
       const LoadOptions& load_options, bool dump);
   // Returns the required alignment for device memory addresses when slicing.
   absl::StatusOr<size_t> GetDeviceAddressAlignment() const {
-    if (raw_client() != nullptr) {
-      return raw_client()->GetDeviceAddressAlignment();
-    }
-    return absl::UnimplementedError(
-        "GetDeviceAddressAlignment is not implemented.");
+    return raw_client()->GetDeviceAddressAlignment();
   }
 
   // Does the provided shape require runtime shape metadata when being
@@ -810,7 +808,7 @@ class CommonPjRtClient : public PjRtClient {
 
   std::shared_ptr<KeyValueStoreInterface> kv_store_;
 
-  std::unique_ptr<PjRtRawClient> raw_client_;
+  PjRtRawClientRef absl_nonnull raw_client_;
   std::unique_ptr<LinearizeThrottler> linearize_throttler_;
 
   bool allow_fallback_for_donation_ = false;

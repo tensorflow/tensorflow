@@ -429,9 +429,7 @@ void RunPipelinedChunkedTransfer(
   const size_t total_device_bytes = ShapeUtil::ArraySize(device_shape);
   // Record total linearized/delinearized bytes up front when the chunked
   // transfer is scheduled.
-  if (client->raw_client() != nullptr) {
-    client->raw_client()->RecordLinearizeBytes(is_h2d, total_device_bytes);
-  }
+  client->raw_client()->RecordLinearizeBytes(is_h2d, total_device_bytes);
   const size_t staging_bytes =
       total_chunks <= PipelinedChunkedTransfer::kMaxStages
           ? total_device_bytes
@@ -727,21 +725,16 @@ std::shared_ptr<TransposePlan> CommonPjRtClient::CreateChunkedTransposePlan(
   if (!tiled_linearizer_options_.has_value() || !IsTpuId(platform_id())) {
     return nullptr;
   }
-  int64_t offset_alignment = 1;
-  int64_t size_alignment = 1;
-  if (raw_client() != nullptr) {
-    offset_alignment = std::max<int64_t>(offset_alignment,
-                                         raw_client()->GetDmaHostAlignment());
-    if (absl::StatusOr<size_t> dev_align =
-            raw_client()->GetDeviceAddressAlignment();
-        dev_align.ok()) {
-      offset_alignment = std::max<int64_t>(offset_alignment, *dev_align);
-    }
-    size_alignment = offset_alignment;
-    if (std::optional<size_t> size_align =
-            raw_client()->GetDmaSizeAlignment()) {
-      size_alignment = std::max<int64_t>(size_alignment, *size_align);
-    }
+  int64_t offset_alignment =
+      std::max<int64_t>(1, raw_client()->GetDmaHostAlignment());
+  if (absl::StatusOr<size_t> dev_align =
+          raw_client()->GetDeviceAddressAlignment();
+      dev_align.ok()) {
+    offset_alignment = std::max<int64_t>(offset_alignment, *dev_align);
+  }
+  int64_t size_alignment = offset_alignment;
+  if (std::optional<size_t> size_align = raw_client()->GetDmaSizeAlignment()) {
+    size_alignment = std::max<int64_t>(size_alignment, *size_align);
   }
   return TiledLinearizer::CreateChunkedTransposePlan(
       is_h2d, host_shape, host_byte_strides, device_shape,
@@ -2302,8 +2295,7 @@ absl::StatusOr<int64_t> CommonPjRtClient::GetDmaByteCount(
         "bytes count.");
   }
   auto requirements = PjRtShapeAndMetadataTransferRequirements::Get(shape);
-  if (requirements.unpadded_size != requirements.size &&
-      raw_client() != nullptr) {
+  if (requirements.unpadded_size != requirements.size) {
     if (std::optional<size_t> alignment = raw_client()->GetDmaSizeAlignment()) {
       return RoundUpTo<int64_t>(requirements.unpadded_size, *alignment);
     }
@@ -2333,12 +2325,6 @@ CommonPjRtClient::CreateViewOfDeviceBuffer(
 
   absl::InlinedVector<PjRtDeviceEventRef, 2> definition_events;
   if (stream.has_value()) {
-    if (raw_client() == nullptr) {
-      return absl::UnimplementedError(
-          "CommonPjRtClient::CreateViewOfDeviceBuffer does not support "
-          "`stream` "
-          "argument.");
-    }
     ABSL_ASSIGN_OR_RETURN(
         PjRtDeviceEventRef stream_event,
         raw_client()->CreateDeviceEventForStream(
@@ -6310,7 +6296,7 @@ CommonPjRtClient::CommonPjRtClient(
     PjRtPlatformId platform_id, std::string platform_name,
     std::string platform_version, int process_index,
     std::shared_ptr<const xla::PjRtTopologyDescription> topology,
-    std::unique_ptr<PjRtRawClient> raw_client,
+    PjRtRawClientRef absl_nonnull raw_client,
     std::shared_ptr<KeyValueStoreInterface> kv_store,
     std::optional<PjRtPluginAttributes> plugin_attributes,
     std::optional<LinearizeThrottler::Options> throttler_options,
@@ -6331,6 +6317,7 @@ CommonPjRtClient::CommonPjRtClient(
                                      async_work_runner(), *throttler_options)
                                : nullptr) {
   CHECK(topology_) << " topology is required.";
+  CHECK(raw_client_ != nullptr) << "raw_client is required.";
   auto set_bool_attr_from_plugin_attrs = [&](absl::string_view key, bool& out) {
     if (!plugin_attributes_) {
       return;
