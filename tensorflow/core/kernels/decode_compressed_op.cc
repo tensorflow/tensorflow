@@ -53,61 +53,6 @@ class DecodeCompressedOp : public OpKernel {
                 absl::InvalidArgumentError(kSupportedArgs));
   }
 
-  // Do a single decompression of `input` into `output`, using the algorithm
-  // specified in `compression_type_`. Return absl::OkStatus() on success, and
-  // anything else on failure.
-  absl::Status DecompressOne(const tstring& input, tstring& output) {
-    if (compression_type_ == "ZSTD") {
-      ZSTD_DCtx* decompress_ctx = ZSTD_createDCtx();
-      if (decompress_ctx == nullptr) {
-        return absl::InternalError("Failed to create zstd context");
-      }
-
-      const char* data = input.data();
-      size_t len = input.size();
-
-      // NOTE: Using auto here to avoid an explicit unsigned long long and
-      // linter complaints.
-      auto max_decompressed_size = ZSTD_getFrameContentSize(data, len);
-
-      if (max_decompressed_size == ZSTD_CONTENTSIZE_UNKNOWN ||
-          max_decompressed_size == ZSTD_CONTENTSIZE_ERROR) {
-        ZSTD_freeDCtx(decompress_ctx);
-        return absl::InvalidArgumentError(
-            "Failed to determine decompressed size");
-      }
-
-      if (max_decompressed_size > kMaxDecompressedBytes) {
-        ZSTD_freeDCtx(decompress_ctx);
-        return absl::InvalidArgumentError(
-            "Decompressed size exceeds 1GB limit");
-      }
-
-      // Allocate enough to maximally decompress into.
-      output.resize_uninitialized(max_decompressed_size);
-
-      // Do the decompression, and find out how large the result was after all.
-      size_t actual_size = ZSTD_decompressDCtx(decompress_ctx, output.mdata(),
-                                               output.size(), data, len);
-
-      if (ZSTD_isError(actual_size)) {
-        ZSTD_freeDCtx(decompress_ctx);
-        return absl::InvalidArgumentError(
-            absl::StrCat("Failed to decompress zstd input: ",
-                         ZSTD_getErrorName(actual_size)));
-      }
-
-      // Trim the output string before we're done.
-      output.resize(actual_size);
-      ZSTD_freeDCtx(decompress_ctx);
-      return absl::OkStatus();
-    }
-
-    // We shouldn't get here, but let's just repeat our complaint about which
-    // compression algorithms are allowed.
-    return absl::InvalidArgumentError(kSupportedArgs);
-  }
-
   void Compute(OpKernelContext* context) override {
     const Tensor* bytes_tensor;
     OP_REQUIRES_OK(context, context->input("bytes", &bytes_tensor));
@@ -130,9 +75,17 @@ class DecodeCompressedOp : public OpKernel {
       }
       return;
     }
-    for (int64_t i = 0; i < bytes_flat.size(); i++) {
-      OP_REQUIRES_OK(context, DecompressOne(bytes_flat(i), output_flat(i)));
+    if (compression_type_ == "ZSTD") {
+      ZstdDecompressor zstd_decompressor;
+      for (int64_t i = 0; i < bytes_flat.size(); i++) {
+        OP_REQUIRES_OK(context,
+                       zstd_decompressor.Decode(bytes_flat(i), output_flat(i)));
+      }
+      return;
     }
+    // We shouldn't get here, since the constructor validates
+    // `compression_type_`.
+    OP_REQUIRES(context, false, absl::InvalidArgumentError(kSupportedArgs));
   }
 
  private:
@@ -315,6 +268,81 @@ class DecodeCompressedOp : public OpKernel {
   };
 
   // NOLINTEND(misc-include-cleaner)
+
+  // Lazily allocates a `ZSTD_DCtx` on the first element that passes the frame
+  // header and size checks, then reuses it for later elements in the same
+  // `Compute()` call. This avoids per-element `ZSTD_createDCtx()` and
+  // `ZSTD_freeDCtx()` allocation churn while keeping `OpKernel` stateless
+  // across concurrent `Compute()` calls.
+  class ZstdDecompressor {
+   public:
+    ZstdDecompressor() = default;
+    ZstdDecompressor(const ZstdDecompressor&) = delete;
+    ZstdDecompressor& operator=(const ZstdDecompressor&) = delete;
+
+    ~ZstdDecompressor() { ZSTD_freeDCtx(dctx_); }
+
+    // Decompresses the zstd frame in `input` into `output`. Returns
+    // `InvalidArgument` if `input` is not a zstd frame whose header records
+    // `Frame_Content_Size` (including empty `input`, unlike
+    // `ZlibInflateStream`), if that size exceeds `kMaxDecompressedBytes`, or
+    // if decoding fails. Returns `Internal` if a `ZSTD_DCtx` cannot be
+    // allocated. On error, `output` is either left unchanged (before
+    // allocation) or cleared (on decompression failure); it is never left
+    // with partial or uninitialized data.
+    absl::Status Decode(const tstring& input, tstring& output) {
+      const char* data = input.data();
+      const size_t len = input.size();
+
+      // NOTE: Using auto here to avoid an explicit unsigned long long and
+      // linter complaints.
+      const auto frame_content_size = ZSTD_getFrameContentSize(data, len);
+
+      if (frame_content_size == ZSTD_CONTENTSIZE_UNKNOWN ||
+          frame_content_size == ZSTD_CONTENTSIZE_ERROR) {
+        return absl::InvalidArgumentError(
+            "Failed to determine decompressed size");
+      }
+
+      if (frame_content_size > kMaxDecompressedBytes) {
+        return absl::InvalidArgumentError(
+            "Decompressed size exceeds 1GB limit");
+      }
+
+      if (dctx_ == nullptr) {
+        dctx_ = ZSTD_createDCtx();
+        if (dctx_ == nullptr) {
+          return absl::InternalError("Failed to create zstd context");
+        }
+      }
+
+      // Allocate output buffer for the frame's declared decompressed size.
+      output.resize_uninitialized(static_cast<size_t>(frame_content_size));
+
+      // `ZSTD_decompressDCtx()` starts every frame from fresh decoding state.
+      // Of the state that survives between calls, only sticky parameters and
+      // dictionaries affect decoding; this class sets neither, so reusing
+      // `dctx_` produces the same result as a fresh context.
+      const size_t actual_size =
+          ZSTD_decompressDCtx(dctx_, output.mdata(), output.size(), data, len);
+
+      if (ZSTD_isError(actual_size)) {
+        // Clear the uninitialized bytes from `resize_uninitialized()` so the
+        // failed element is left empty.
+        output.clear();
+        return absl::InvalidArgumentError(
+            absl::StrCat("Failed to decompress zstd input: ",
+                         ZSTD_getErrorName(actual_size)));
+      }
+
+      // Resize the output string to the actual decoded size.
+      output.resize(actual_size);
+      return absl::OkStatus();
+    }
+
+   private:
+    ZSTD_DCtx* dctx_ = nullptr;
+  };
 
   std::string compression_type_;
 };
