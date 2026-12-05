@@ -242,6 +242,14 @@ struct OpData {
 };
 
 void* Init(TfLiteContext* context, const char* buffer, size_t length) {
+  // The payload comes straight out of the model file, so it is untrusted.
+  if (buffer == nullptr ||
+      !flexbuffers::VerifyBuffer(reinterpret_cast<const uint8_t*>(buffer),
+                                 length, /*reuse_tracker=*/nullptr)) {
+    TF_LITE_KERNEL_LOG(context,
+                       "Pooling3D: invalid flexbuffer in custom_options.");
+    return TfLiteKernelInitFailed();
+  }
   OpData* opdata = new OpData;
   opdata->params.activation = kTfLiteActNone;
 

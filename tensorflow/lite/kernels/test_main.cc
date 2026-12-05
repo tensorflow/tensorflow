@@ -32,7 +32,8 @@ bool InitKernelTest(int* argc, char** argv) {
     return false;
   }
 
-  if (delegate_providers->ConstParams().Get<bool>("use_nnapi")) {
+  if (delegate_providers->ConstParams().HasParam("use_nnapi") &&
+      delegate_providers->ConstParams().Get<bool>("use_nnapi")) {
     // In Android Q, the NNAPI delegate avoids delegation if the only device
     // is the reference CPU. However, for testing purposes, we still want
     // delegation coverage, so force use of this reference path.

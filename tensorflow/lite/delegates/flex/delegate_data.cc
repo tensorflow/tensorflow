@@ -127,6 +127,16 @@ absl::Status GetSubgraphNamesForFunctionExecution(
       }
       // The flexbuffer contains a vector where the first elements is the
       // op name and the second is a serialized NodeDef.
+      // The payload comes straight out of the model file, so it is untrusted.
+      if (node_and_reg.first.custom_initial_data == nullptr ||
+          !flexbuffers::VerifyBuffer(
+              reinterpret_cast<const uint8_t*>(
+                  node_and_reg.first.custom_initial_data),
+              node_and_reg.first.custom_initial_data_size,
+              /*reuse_tracker=*/nullptr)) {
+        return absl::Status(absl::StatusCode::kInternal,
+                            "could not verify flexbuffer for flex op");
+      }
       const flexbuffers::Vector& v =
           flexbuffers::GetRoot(reinterpret_cast<const uint8_t*>(
                                    node_and_reg.first.custom_initial_data),

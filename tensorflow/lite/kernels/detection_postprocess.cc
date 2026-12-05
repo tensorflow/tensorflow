@@ -101,6 +101,15 @@ struct OpData {
 };
 
 void* Init(TfLiteContext* context, const char* buffer, size_t length) {
+  // The payload comes straight out of the model file, so it is untrusted.
+  if (buffer == nullptr ||
+      !flexbuffers::VerifyBuffer(reinterpret_cast<const uint8_t*>(buffer),
+                                 length, /*reuse_tracker=*/nullptr)) {
+    TF_LITE_KERNEL_LOG(context,
+                       "DetectionPostProcess: invalid flexbuffer in "
+                       "custom_options.");
+    return TfLiteKernelInitFailed();
+  }
   auto* op_data = new OpData;
   const uint8_t* buffer_t = reinterpret_cast<const uint8_t*>(buffer);
   const flexbuffers::Map& m = flexbuffers::GetRoot(buffer_t, length).AsMap();
