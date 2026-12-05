@@ -7167,11 +7167,9 @@ static void printStruct(AsmPrinter& printer, StringRef name,
   printer << "<";
   StringRef separator = "";
   // Fold expression to print each entry in the parameter pack.
-  // TODO(mhlo-team): this can be simplified when TF moves to C++17.
-  using unused = int[];
-  (void)unused{0, (printField(printer, std::get<0>(printFields),
-                              std::get<1>(printFields), separator),
-                   0)...};
+  (printField(printer, std::get<0>(printFields), std::get<1>(printFields),
+              separator),
+   ...);
   printer << ">";
 }
 
