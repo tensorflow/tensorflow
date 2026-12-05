@@ -15,6 +15,9 @@ limitations under the License.
 
 #include <cstdint>
 #include <cstring>
+#include <memory>
+#include <set>
+#include <string>
 #include <vector>
 
 #if defined(ENABLE_XLA_THUNK_TEST)
@@ -62,6 +65,7 @@ limitations under the License.
 #include "xla/hlo/testlib/test.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
+#include "xla/tsl/platform/env.h"
 #include "xla/tsl/platform/statusor.h"
 #include "xla/tsl/platform/threadpool.h"
 #include "tensorflow/core/platform/test.h"
@@ -640,6 +644,64 @@ TEST(TFCompileTest, RandomUniform) {
   EXPECT_LE(random_uniform.result0(), 5.0);
   EXPECT_GE(random_uniform.result0(), 0.0);
 }
+
+TEST(TFCompileTest, RandomUniformConcurrent) {
+  constexpr int kNumThreads = 8;
+  constexpr int kRunsPerThread = 16;
+  struct ThreadResult {
+    bool ok = true;
+    std::string error_msg;
+    std::vector<float> values;
+  };
+  std::vector<ThreadResult> results(kNumThreads);
+
+  std::vector<std::unique_ptr<tsl::Thread>> threads;
+  threads.reserve(kNumThreads);
+  for (int t = 0; t < kNumThreads; ++t) {
+    threads.emplace_back(tsl::Env::Default()->StartThread(
+        tsl::ThreadOptions(), "random_uniform_test", [&result = results[t]]() {
+          result.values.reserve(kRunsPerThread);
+          RandomUniformComp random_uniform;
+          for (int i = 0; i < kRunsPerThread; ++i) {
+            if (!random_uniform.Run()) {
+              result.ok = false;
+            }
+            if (!random_uniform.error_msg().empty() &&
+                result.error_msg.empty()) {
+              result.error_msg = random_uniform.error_msg();
+            }
+            result.values.push_back(random_uniform.result0());
+          }
+        }));
+  }
+  threads.clear();
+
+  using ::testing::AllOf;
+  using ::testing::Each;
+  using ::testing::Ge;
+  using ::testing::Le;
+  std::set<float> first_values_across_threads;
+  for (int t = 0; t < kNumThreads; ++t) {
+    SCOPED_TRACE(::testing::Message() << "thread " << t);
+    const ThreadResult& result = results[t];
+    EXPECT_TRUE(result.ok);
+    EXPECT_EQ(result.error_msg, "");
+    ASSERT_EQ(result.values.size(), kRunsPerThread);
+    EXPECT_THAT(result.values, Each(AllOf(Ge(0.0f), Le(5.0f))));
+    std::set<float> thread_distinct_values;
+    for (float value : result.values) {
+      if (value >= 0.0f && value <= 5.0f) {
+        thread_distinct_values.insert(value);
+      }
+    }
+    EXPECT_GT(thread_distinct_values.size(), 1);
+    if (result.values[0] >= 0.0f && result.values[0] <= 5.0f) {
+      first_values_across_threads.insert(result.values[0]);
+    }
+  }
+  EXPECT_GT(first_values_across_threads.size(), 1);
+}
+
 TEST(TFCompileTest, Scatter) {
   ScatterComp scatter;
 

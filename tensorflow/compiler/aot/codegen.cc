@@ -686,6 +686,7 @@ absl::Status ExtendRewrites(
 
   if (HasThunkKind(aot_thunks->proto().thunk_sequence(),
                    xla::cpu::ThunkProto::kRngSeedThunk)) {
+    runtime_specific_includes.push_back(R"(#include <memory>)");
     runtime_specific_includes.push_back(R"(#include <random>)");
   }
 
