@@ -183,6 +183,18 @@ ABSL_ATTRIBUTE_NO_SANITIZE_CFI void DeleteSerializedProto(
   deleter(holder);
 }
 
+ABSL_ATTRIBUTE_NO_SANITIZE_CFI void InvokeCopyRawToHostFutureCallback(
+    void (*callback)(PJRT_Buffer_CopyRawToHostFuture_Callback_Args*),
+    PJRT_Buffer_CopyRawToHostFuture_Callback_Args* args) {
+  callback(args);
+}
+
+ABSL_ATTRIBUTE_NO_SANITIZE_CFI void InvokeDonateWithControlDependencyCallback(
+    void (*callback)(PJRT_Buffer_DonateWithControlDependency_Callback_Args*),
+    PJRT_Buffer_DonateWithControlDependency_Callback_Args* args) {
+  callback(args);
+}
+
 }  // namespace
 constexpr int kMaxDims = 4;
 const char PjRtCApiClient::kPjRtCApiMemorySpaceKey = 0;
@@ -4102,7 +4114,7 @@ Future<> PjRtCApiBuffer::CopyRawToHostFuture(Future<void*> dst, int64_t offset,
           callback_args.error_message_size = dst.status().message().size();
         }
         callback_args.callback_data = callback_data;
-        callback(&callback_args);
+        InvokeCopyRawToHostFutureCallback(callback, &callback_args);
       });
   CHECK(args.event != nullptr);
   return pjrt::ConvertCEventToCppFuture(args.event, api);
@@ -4300,7 +4312,7 @@ PjRtCApiBuffer::DonateWithControlDependency(Future<> dependency) {
       cb_args.error_message = s.message().data();
       cb_args.error_message_size = s.message().size();
     }
-    callback(&cb_args);
+    InvokeDonateWithControlDependencyCallback(callback, &cb_args);
   });
   return std::unique_ptr<PjRtBuffer>(
       std::make_unique<PjRtCApiBuffer>(client_, args.out_buffer));
@@ -5473,6 +5485,7 @@ PjRtCApiRuntimeAbiVersion::PjRtCApiRuntimeAbiVersion(
     const PJRT_AbiVersion_Extension* extension)
     : c_abi_version_(c_abi_version), c_api_(c_api), extension_(extension) {}
 
+ABSL_ATTRIBUTE_NO_SANITIZE_CFI
 PjRtCApiRuntimeAbiVersion::~PjRtCApiRuntimeAbiVersion() {
   PJRT_RuntimeAbiVersion_Destroy_Args args;
   args.struct_size = PJRT_RuntimeAbiVersion_Destroy_Args_STRUCT_SIZE;
@@ -5552,6 +5565,7 @@ PjRtCApiExecutableAbiVersion::PjRtCApiExecutableAbiVersion(
     const PJRT_AbiVersion_Extension* extension)
     : c_abi_version_(c_abi_version), c_api_(c_api), extension_(extension) {}
 
+ABSL_ATTRIBUTE_NO_SANITIZE_CFI
 PjRtCApiExecutableAbiVersion::~PjRtCApiExecutableAbiVersion() {
   PJRT_ExecutableAbiVersion_Destroy_Args args;
   args.struct_size = PJRT_ExecutableAbiVersion_Destroy_Args_STRUCT_SIZE;
