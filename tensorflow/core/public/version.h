@@ -93,7 +93,7 @@ limitations under the License.
 
 #define TF_GRAPH_DEF_VERSION_MIN_PRODUCER 0
 #define TF_GRAPH_DEF_VERSION_MIN_CONSUMER 0
-#define TF_GRAPH_DEF_VERSION 2796  // Updated: 2026/12/4
+#define TF_GRAPH_DEF_VERSION 2797  // Updated: 2026/12/5
 
 // Checkpoint compatibility versions (the versions field in SavedSliceMeta).
 //
