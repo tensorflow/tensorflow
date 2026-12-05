@@ -1666,17 +1666,24 @@ TEST(ThunkProtoDeserializationTest, CollectiveKernelThunk) {
               should_memzero: false
               should_double_buffer: true
             }
-            argument_descriptors { type: KERNEL_ARG_TYPE_INPUT_BUFFER index: 0 }
+            # `type` is the old off-by-one field; `named_type` is the real type.
             argument_descriptors {
-              type: KERNEL_ARG_TYPE_OUTPUT_BUFFER
+              named_type: KERNEL_ARG_TYPE_INPUT_BUFFER
               index: 0
             }
             argument_descriptors {
-              type: KERNEL_ARG_TYPE_SCRATCH_BUFFER
+              type: KERNEL_ARG_TYPE_INPUT_BUFFER
+              named_type: KERNEL_ARG_TYPE_OUTPUT_BUFFER
               index: 0
             }
             argument_descriptors {
-              type: KERNEL_ARG_TYPE_SCRATCH_BUFFER
+              type: KERNEL_ARG_TYPE_INVOCATION_COUNT
+              named_type: KERNEL_ARG_TYPE_SCRATCH_BUFFER
+              index: 0
+            }
+            argument_descriptors {
+              type: KERNEL_ARG_TYPE_INVOCATION_COUNT
+              named_type: KERNEL_ARG_TYPE_SCRATCH_BUFFER
               index: 1
             }
             invocation_count_increment: 1

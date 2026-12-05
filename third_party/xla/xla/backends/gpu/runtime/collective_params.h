@@ -112,6 +112,12 @@ enum class KernelArgType : uint8_t {
   kInvocationCount,
   // A scratch buffer.
   kScratchBuffer,
+  // Device table of local input buffer addresses (`void*[num_inputs]`), stored
+  // 16-byte aligned in the device metadata block during Initialize.
+  kInputTable,
+  // Device table of local output buffer addresses (`void*[num_outputs]`),
+  // stored 16-byte aligned in the device metadata block during Initialize.
+  kOutputTable,
 };
 
 // Specifies how symmetric memory allocation and pointer exchange are handled
