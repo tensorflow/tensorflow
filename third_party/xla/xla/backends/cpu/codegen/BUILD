@@ -311,7 +311,6 @@ cc_library(
         "//xla/mlir_hlo",
         "//xla/service:dump",
         "//xla/tsl/framework/mlir:status_scoped_diagnostic_handler",
-        "@com_google_absl//absl/base:config",
         "@com_google_absl//absl/functional:any_invocable",
         "@com_google_absl//absl/log",
         "@com_google_absl//absl/log:vlog_is_on",
