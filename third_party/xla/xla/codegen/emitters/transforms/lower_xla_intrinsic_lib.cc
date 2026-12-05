@@ -378,7 +378,6 @@ class LowerXlaIntrinsicLibPass
                  LowerIntrinsicPattern<ci::Expm1, mm::ExpM1Op>,
                  LowerIntrinsicPattern<ci::YnnLog, mm::LogOp>,
                  LowerIntrinsicPattern<ci::Log1p, mm::Log1pOp>,
-                 LowerIntrinsicPattern<ci::YnnPow, mm::PowFOp>,
                  LowerIntrinsicPattern<ci::Rsqrt, mm::RsqrtOp>,
                  LowerIntrinsicPattern<ci::Tanh, mm::TanhOp>,
                  LowerIntrinsicPattern<ci::Atan, mm::AtanOp>,

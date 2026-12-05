@@ -16,7 +16,6 @@ limitations under the License.
 #ifndef XLA_CODEGEN_INTRINSIC_CPP_INTRINSIC_DECLARATIONS_H_
 #define XLA_CODEGEN_INTRINSIC_CPP_INTRINSIC_DECLARATIONS_H_
 
-#include <cstdint>
 #include <vector>
 
 #include "absl/log/check.h"
@@ -38,15 +37,6 @@ namespace xla::codegen::intrinsics {
 inline llvm::FunctionType* UnaryFunctionType(llvm::Module* module, Type type) {
   llvm::Type* ir_type = type.to_ir_type(module->getContext());
   return llvm::FunctionType::get(ir_type, {ir_type}, /*isVarArg=*/false);
-}
-
-inline llvm::FunctionType* BinaryFunctionType(llvm::Module* module, Type lhs,
-                                              Type rhs) {
-  llvm::LLVMContext& context = module->getContext();
-  llvm::Type* lhs_type = lhs.to_ir_type(context);
-  llvm::Type* rhs_type = rhs.to_ir_type(context);
-  return llvm::FunctionType::get(lhs_type, {lhs_type, rhs_type},
-                                 /*isVarArg=*/false);
 }
 
 class Atan : public Intrinsic<Atan> {
@@ -282,16 +272,11 @@ class YnnLog : public Intrinsic<YnnLog> {
     if (!AreCppGenIntrinsicsAvailable()) {
       return {};
     }
-    std::vector<std::vector<Type>> types = {
-        {Type::S(xla::F32)},    {Type::V(xla::F32, 2)}, {Type::V(xla::F32, 4)},
-        {Type::V(xla::F32, 8)}, {Type::S(xla::F64)},    {Type::V(xla::F64, 2)},
-        {Type::V(xla::F64, 4)},
+    return {
+        {Type::S(xla::F32)},    {Type::V(xla::F32, 2)},  {Type::V(xla::F32, 4)},
+        {Type::V(xla::F32, 8)}, {Type::V(xla::F32, 16)}, {Type::S(xla::F64)},
+        {Type::V(xla::F64, 2)}, {Type::V(xla::F64, 4)},  {Type::V(xla::F64, 8)},
     };
-    if (absl::StrContains(features, "+avx512f")) {
-      types.push_back({Type::V(xla::F32, 16)});
-      types.push_back({Type::V(xla::F64, 8)});
-    }
-    return types;
   }
 
   static absl::StatusOr<llvm::Function*> CreateDefinition(llvm::Module* module,
@@ -310,55 +295,17 @@ class YnnLog1p : public Intrinsic<YnnLog1p> {
     if (!AreCppGenIntrinsicsAvailable()) {
       return {};
     }
-    std::vector<std::vector<Type>> types = {
-        {Type::S(xla::F32)},    {Type::V(xla::F32, 2)}, {Type::V(xla::F32, 4)},
-        {Type::V(xla::F32, 8)}, {Type::S(xla::F64)},    {Type::V(xla::F64, 2)},
-        {Type::V(xla::F64, 4)},
+    return {
+        {Type::S(xla::F32)},    {Type::V(xla::F32, 2)},  {Type::V(xla::F32, 4)},
+        {Type::V(xla::F32, 8)}, {Type::V(xla::F32, 16)}, {Type::S(xla::F64)},
+        {Type::V(xla::F64, 2)}, {Type::V(xla::F64, 4)},  {Type::V(xla::F64, 8)},
     };
-    if (absl::StrContains(features, "+avx512f")) {
-      types.push_back({Type::V(xla::F32, 16)});
-      types.push_back({Type::V(xla::F64, 8)});
-    }
-    return types;
   }
 
   static absl::StatusOr<llvm::Function*> CreateDefinition(llvm::Module* module,
                                                           Type type) {
     return GetCppGenFunction(module, Name(type),
                              UnaryFunctionType(module, type));
-  }
-};
-
-class YnnPow : public Intrinsic<YnnPow> {
- public:
-  static constexpr absl::string_view kName = "pow";
-  static constexpr int8_t kNumArgs = 2;
-
-  static std::vector<std::vector<Type>> SupportedVectorTypes(
-      absl::string_view features) {
-    if (!AreCppGenIntrinsicsAvailable()) {
-      return {};
-    }
-    std::vector<std::vector<Type>> types = {
-        {Type::S(xla::F32), Type::S(xla::F32)},
-        {Type::V(xla::F32, 2), Type::V(xla::F32, 2)},
-        {Type::V(xla::F32, 4), Type::V(xla::F32, 4)},
-        {Type::V(xla::F32, 8), Type::V(xla::F32, 8)},
-        {Type::S(xla::F64), Type::S(xla::F64)},
-        {Type::V(xla::F64, 2), Type::V(xla::F64, 2)},
-        {Type::V(xla::F64, 4), Type::V(xla::F64, 4)},
-    };
-    if (absl::StrContains(features, "+avx512f")) {
-      types.push_back({Type::V(xla::F32, 16), Type::V(xla::F32, 16)});
-      types.push_back({Type::V(xla::F64, 8), Type::V(xla::F64, 8)});
-    }
-    return types;
-  }
-
-  static absl::StatusOr<llvm::Function*> CreateDefinition(llvm::Module* module,
-                                                          Type lhs, Type rhs) {
-    return GetCppGenFunction(module, Name({lhs, rhs}),
-                             BinaryFunctionType(module, lhs, rhs));
   }
 };
 }  // namespace xla::codegen::intrinsics

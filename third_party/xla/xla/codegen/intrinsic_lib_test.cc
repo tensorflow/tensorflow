@@ -377,81 +377,6 @@ TEST(IntrinsicLibTest, AsinAndAcosVectorizations) {
                            "xla.acos.f32:xla.acos.v8f32:8:_ZGV_LLVM_N8v",
                            "xla.acos.f32:xla.acos.v16f32:16:_ZGV_LLVM_N16v"));
 }
-
-TEST(IntrinsicLibTest, PowVectorizations) {
-  if (!AreCppGenIntrinsicsAvailable()) {
-    GTEST_SKIP();
-  }
-  auto descs_for_features = [](absl::string_view features) {
-    IntrinsicOptions options;
-    options.features = features;
-    auto lib = IntrinsicFunctionLib(options);
-    std::vector<std::string> descs;
-    for (const auto& vec_desc : lib.Vectorizations()) {
-      if (vec_desc.getScalarFnName().starts_with("xla.pow.")) {
-        descs.push_back(ToString(vec_desc));
-      }
-    }
-    return descs;
-  };
-
-  std::vector<std::string> expected = {
-      "xla.pow.f32.f32:xla.pow.v2f32.v2f32:2:_ZGV_LLVM_N2vv",
-      "xla.pow.f32.f32:xla.pow.v4f32.v4f32:4:_ZGV_LLVM_N4vv",
-      "xla.pow.f32.f32:xla.pow.v8f32.v8f32:8:_ZGV_LLVM_N8vv",
-      "xla.pow.f64.f64:xla.pow.v2f64.v2f64:2:_ZGV_LLVM_N2vv",
-      "xla.pow.f64.f64:xla.pow.v4f64.v4f64:4:_ZGV_LLVM_N4vv",
-  };
-  EXPECT_THAT(descs_for_features(""), UnorderedElementsAreArray(expected));
-
-  expected.insert(expected.end(),
-                  {"xla.pow.f32.f32:xla.pow.v16f32.v16f32:16:_ZGV_LLVM_N16vv",
-                   "xla.pow.f64.f64:xla.pow.v8f64.v8f64:8:_ZGV_LLVM_N8vv"});
-  EXPECT_THAT(descs_for_features("+avx512f"),
-              UnorderedElementsAreArray(expected));
-}
-
-TEST(IntrinsicLibTest, YnnLogAndLog1pVectorizations) {
-  if (!AreCppGenIntrinsicsAvailable()) {
-    GTEST_SKIP();
-  }
-  auto descs_for_features = [](absl::string_view features) {
-    IntrinsicOptions options;
-    options.features = features;
-    auto lib = IntrinsicFunctionLib(options);
-    std::vector<std::string> descs;
-    for (const auto& vec_desc : lib.Vectorizations()) {
-      if (vec_desc.getScalarFnName().starts_with("xla.log.") ||
-          vec_desc.getScalarFnName().starts_with("xla.log1p.")) {
-        descs.push_back(ToString(vec_desc));
-      }
-    }
-    return descs;
-  };
-
-  std::vector<std::string> expected = {
-      "xla.log.f32:xla.log.v2f32:2:_ZGV_LLVM_N2v",
-      "xla.log.f32:xla.log.v4f32:4:_ZGV_LLVM_N4v",
-      "xla.log.f32:xla.log.v8f32:8:_ZGV_LLVM_N8v",
-      "xla.log.f64:xla.log.v2f64:2:_ZGV_LLVM_N2v",
-      "xla.log.f64:xla.log.v4f64:4:_ZGV_LLVM_N4v",
-      "xla.log1p.f32:xla.log1p.v2f32:2:_ZGV_LLVM_N2v",
-      "xla.log1p.f32:xla.log1p.v4f32:4:_ZGV_LLVM_N4v",
-      "xla.log1p.f32:xla.log1p.v8f32:8:_ZGV_LLVM_N8v",
-      "xla.log1p.f64:xla.log1p.v2f64:2:_ZGV_LLVM_N2v",
-      "xla.log1p.f64:xla.log1p.v4f64:4:_ZGV_LLVM_N4v",
-  };
-  EXPECT_THAT(descs_for_features(""), UnorderedElementsAreArray(expected));
-
-  expected.insert(expected.end(),
-                  {"xla.log.f32:xla.log.v16f32:16:_ZGV_LLVM_N16v",
-                   "xla.log.f64:xla.log.v8f64:8:_ZGV_LLVM_N8v",
-                   "xla.log1p.f32:xla.log1p.v16f32:16:_ZGV_LLVM_N16v",
-                   "xla.log1p.f64:xla.log1p.v8f64:8:_ZGV_LLVM_N8v"});
-  EXPECT_THAT(descs_for_features("+avx512f"),
-              UnorderedElementsAreArray(expected));
-}
-
 TEST(IntrinsicLibTest, CppGenIntrinsicLibraryPreservesNoInline) {
   llvm::LLVMContext context;
   llvm::Module dst_module("dst_module", context);
@@ -504,48 +429,36 @@ TEST(IntrinsicLibTest, DefineIntrinsicFunctionsLinksCppGenOnDemand) {
   )"),
       UnorderedElementsAre("kernel", "xla.exp.v4f64", "xla.ldexp.v4f64.v4i32"));
 
-  // Every unary and homogeneous binary intrinsic exposed by `Vectorizations()`
-  // must be defined on demand without pulling in sibling widths or unrelated
-  // `xla.*` intrinsics (catches drift between `intrinsic_declarations.h` and
+  // Every unary intrinsic exposed by `Vectorizations()` must be defined on
+  // demand without pulling in sibling widths or unrelated `xla.*` intrinsics
+  // (catches drift between `intrinsic_declarations.h` and
   // `GetCppGenLibraries`).
   IntrinsicFunctionLib lib(options);
   absl::flat_hash_set<std::string> tested;
   for (const llvm::VecDesc& desc : lib.Vectorizations()) {
     std::string name = desc.getScalarFnName().str();
-    if (!tested.insert(name).second) {
-      continue;
-    }
-    int dot_count = std::count(name.begin(), name.end(), '.');
-    bool is_binary = dot_count == 3;
-    if (dot_count != 2 && !is_binary) {
+    if (!tested.insert(name).second ||
+        std::count(name.begin(), name.end(), '.') != 2) {
       continue;
     }
     absl::string_view ir_type;
-    if ((!is_binary && absl::EndsWith(name, ".f32")) ||
-        (is_binary && absl::EndsWith(name, ".f32.f32"))) {
+    if (absl::EndsWith(name, ".f32")) {
       ir_type = "float";
-    } else if ((!is_binary && absl::EndsWith(name, ".f64")) ||
-               (is_binary && absl::EndsWith(name, ".f64.f64"))) {
+    } else if (absl::EndsWith(name, ".f64")) {
       ir_type = "double";
     } else {
       continue;
     }
     SCOPED_TRACE(name);
-    std::string ir = absl::Substitute(is_binary ? R"(
-          declare $0 @$1($0, $0)
-          define $0 @kernel($0 %x, $0 %y) {
-            %r = call $0 @$1($0 %x, $0 %y)
-            ret $0 %r
-          }
-        )"
-                                                : R"(
+    std::string ir = absl::Substitute(
+        R"(
           declare $0 @$1($0)
           define $0 @kernel($0 %x) {
             %r = call $0 @$1($0 %x)
             ret $0 %r
           }
         )",
-                                      ir_type, name);
+        ir_type, name);
     std::vector<std::string> defined = define_single_call(ir);
     EXPECT_THAT(defined, Contains(name));
     for (const std::string& fn_name : defined) {
@@ -562,8 +475,7 @@ TEST(IntrinsicLibTest, DefineIntrinsicFunctionsLinksCppGenOnDemand) {
   }
   EXPECT_THAT(tested,
               IsSupersetOf({"xla.atan.f32", "xla.exp2.f32", "xla.expm1.f32",
-                            "xla.sin.f32", "xla.sinh.f32", "xla.log.f32",
-                            "xla.pow.f32.f32", "xla.pow.f64.f64"}));
+                            "xla.sin.f32", "xla.sinh.f32", "xla.log.f32"}));
 }
 
 TEST(IntrinsicLibTest, FpTruncAndFpExtVectorizationsRespectMaxBitWidth) {

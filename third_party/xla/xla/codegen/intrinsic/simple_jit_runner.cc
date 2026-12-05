@@ -31,7 +31,6 @@ limitations under the License.
 #include "llvm/ExecutionEngine/Orc/CompileUtils.h"
 #include "llvm/ExecutionEngine/Orc/Core.h"
 #include "llvm/ExecutionEngine/Orc/IRCompileLayer.h"
-#include "llvm/ExecutionEngine/Orc/JITTargetMachineBuilder.h"
 #include "llvm/ExecutionEngine/Orc/LLJIT.h"
 #include "llvm/ExecutionEngine/Orc/RTDyldObjectLinkingLayer.h"
 #include "llvm/ExecutionEngine/Orc/ThreadSafeModule.h"
@@ -80,22 +79,9 @@ JitRunner::JitRunner(std::unique_ptr<llvm::Module> module,
   initializeNativeTargets();
   tsc_ = std::make_unique<llvm::orc::ThreadSafeContext>(std::move(context));
   perf_listener_ = llvm::JITEventListener::createPerfJITEventListener();
-  auto jit_target_machine_builder =
-      llvm::orc::JITTargetMachineBuilder::detectHost();
-  if (!jit_target_machine_builder) {
-    llvm::report_fatal_error(
-        llvm::Twine(llvm::toString(jit_target_machine_builder.takeError())));
-  }
-  if (jit_target_machine_builder->getTargetTriple().isAArch64()) {
-    // Match production XLA:CPU (xla/backends/cpu/target_machine_options.cc),
-    // which caps AArch64 to NEON and disables SVE/SVE2.
-    jit_target_machine_builder->addFeatures({"-sve", "-sve2"});
-  }
   auto jit_builder = llvm::orc::LLJITBuilder();
-  jit_builder.setJITTargetMachineBuilder(
-      std::move(*jit_target_machine_builder));
   if (perf_listener_ != nullptr) {
-    jit_builder.setObjectLinkingLayerCreator(
+    jit_builder = std::move(jit_builder.setObjectLinkingLayerCreator(
         [&](llvm::orc::ExecutionSession& ES,
             llvm::jitlink::JITLinkMemoryManager& /*MemMgr*/) {
           auto obj_layer =
@@ -105,7 +91,7 @@ JitRunner::JitRunner(std::unique_ptr<llvm::Module> module,
                   });
           obj_layer->registerJITEventListener(*perf_listener_);
           return obj_layer;
-        });
+        }));
   }
   auto jit_or_err = jit_builder.create();
   if (!jit_or_err) {
@@ -266,16 +252,8 @@ std::unique_ptr<llvm::TargetMachine> CreateHostTargetMachine() {
   std::string feature_str;
   for (const auto& [feature, value] : features) {
     if (value) {
-      if (triple.isAArch64() && feature.starts_with("sve")) {
-        continue;
-      }
       feature_str += "+" + feature.str() + ",";
     }
-  }
-  if (triple.isAArch64()) {
-    // Match production XLA:CPU (xla/backends/cpu/target_machine_options.cc),
-    // which caps AArch64 to NEON and disables SVE/SVE2.
-    feature_str += "-sve,-sve2";
   }
   llvm::TargetOptions target_options;
   std::unique_ptr<llvm::TargetMachine> target_machine(
