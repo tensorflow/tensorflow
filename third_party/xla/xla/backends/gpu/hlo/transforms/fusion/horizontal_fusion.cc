@@ -115,7 +115,8 @@ std::optional<LaunchDimensions> GetLaunchDimensions(
       return std::nullopt;
     }
     if (launch_config->block_level_parameters.is_tma_allowed ||
-        launch_config->block_level_parameters.is_warp_specialization_allowed) {
+        launch_config->block_level_parameters.is_warp_specialization_allowed ||
+        launch_config->launch_dimensions.cluster_dims().has_value()) {
       return std::nullopt;
     }
     launch_dims = launch_config->launch_dimensions;

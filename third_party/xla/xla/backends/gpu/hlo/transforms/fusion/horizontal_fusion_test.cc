@@ -629,6 +629,55 @@ ENTRY main {
   EXPECT_THAT(pass.Run(module.get()), IsOkAndHolds(false));
 }
 
+TEST_F(HorizontalFusionTest, DoesNotFuseMultiCtaTritonFusion) {
+  constexpr absl::string_view kHlo = R"(
+HloModule m, is_scheduled=true
+
+fused_triton_2cta {
+  p0 = f32[64,64]{1,0} parameter(0)
+  ROOT exp = f32[64,64]{1,0} exponential(p0)
+}
+
+fused_triton_4cta {
+  p1 = f32[64,64]{1,0} parameter(0)
+  ROOT tanh = f32[64,64]{1,0} tanh(p1)
+}
+
+ENTRY main {
+  p0 = f32[64,64]{1,0} parameter(0)
+  p1 = f32[64,64]{1,0} parameter(1)
+  f0 = f32[64,64]{1,0} fusion(p0), kind=kCustom, calls=fused_triton_2cta,
+    backend_config={"fusion_backend_config":{
+      "kind":"__triton",
+      "block_level_fusion_config":{
+        "output_tiles":[{"sizes":["16","64"]}],
+        "num_warps":"2",
+        "num_ctas":2,
+        "num_stages":1,
+        "is_tma_allowed":false
+      }
+    }}
+  f1 = f32[64,64]{1,0} fusion(p1), kind=kCustom, calls=fused_triton_4cta,
+    backend_config={"fusion_backend_config":{
+      "kind":"__triton",
+      "block_level_fusion_config":{
+        "output_tiles":[{"sizes":["16","64"]}],
+        "num_warps":"2",
+        "num_ctas":4,
+        "num_stages":1,
+        "is_tma_allowed":false
+      }
+    }}
+  ROOT out = (f32[64,64]{1,0}, f32[64,64]{1,0}) tuple(f0, f1)
+}
+)";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  HorizontalFusion pass(device_info_);
+  EXPECT_THAT(pass.Run(module.get()), IsOkAndHolds(false));
+}
+
 TEST_F(HorizontalFusionTest,
        FusesNestedTupleMultiOutputFusionAndRewritesGteChains) {
   constexpr absl::string_view kHlo = R"(
