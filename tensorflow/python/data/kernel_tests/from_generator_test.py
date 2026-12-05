@@ -13,11 +13,13 @@
 # limitations under the License.
 # ==============================================================================
 """Tests for tf.data.Dataset.from_generator()."""
+from collections.abc import Sequence
 import os
 import subprocess
 import sys
 import threading
 
+from absl import app
 from absl.testing import parameterized
 import numpy as np
 
@@ -576,35 +578,52 @@ class FromGeneratorTest(test_base.DatasetTestBase, parameterized.TestCase):
     )
 
 
+_leaked_iterator = None
+
+
+def _run_finalize_on_exit_child(argv: Sequence[str]) -> None:
+  """Leaks a generator iterator as a module global so exit triggers Finalize."""
+  del argv  # Unused.
+  global _leaked_iterator
+  marker_file = os.environ["_TF_TEST_GENERATOR_FINALIZE_ON_EXIT"]
+
+  def _finalize_fn(_):
+    def _finalize_py_func(open_fn=open, path=marker_file, int64_fn=np.int64):
+      with open_fn(path, "w") as f:
+        f.write("called")
+      return int64_fn(0)
+
+    return script_ops.py_func(
+        _finalize_py_func, [], [dtypes.int64], stateful=True
+    )
+
+  with context.eager_mode():
+    # pylint: disable=protected-access
+    ds = from_generator_op._GeneratorDataset(
+        constant_op.constant(37),
+        lambda x: x,
+        lambda x: x,
+        _finalize_fn,
+        tensor_spec.TensorSpec((), dtypes.int32),
+    )
+    # pylint: enable=protected-access
+    # Keep the iterator as a __main__ global. finalize_modules() drops it
+    # during Py_FinalizeEx(), after Py_IsInitialized() is false and
+    # Py_IsFinalizing() is true. The PyFunc kernel must refuse to take
+    # the GIL, so the finalize py_func never runs and the child exits 0.
+    _leaked_iterator = iter(ds)
+    next(_leaked_iterator)
+
+
 if __name__ == "__main__":
-  _marker_file = os.environ.get("_TF_TEST_GENERATOR_FINALIZE_ON_EXIT")
-  if _marker_file:
-
-    def _finalize_fn(_):
-      def _finalize_py_func(open_fn=open, path=_marker_file, int64_fn=np.int64):
-        with open_fn(path, "w") as f:
-          f.write("called")
-        return int64_fn(0)
-
-      return script_ops.py_func(
-          _finalize_py_func, [], [dtypes.int64], stateful=True
-      )
-
-    with context.eager_mode():
-      # pylint: disable=protected-access
-      _ds = from_generator_op._GeneratorDataset(
-          constant_op.constant(37),
-          lambda x: x,
-          lambda x: x,
-          _finalize_fn,
-          tensor_spec.TensorSpec((), dtypes.int32),
-      )
-      # pylint: enable=protected-access
-      # Keep the iterator as a __main__ global. finalize_modules() drops it
-      # during Py_FinalizeEx(), after Py_IsInitialized() is false and
-      # Py_IsFinalizing() is true. The PyFunc kernel must refuse to take
-      # the GIL, so the finalize py_func never runs and the child exits 0.
-      _leaked_iterator = iter(_ds)
-      next(_leaked_iterator)
+  if os.environ.get("_TF_TEST_GENERATOR_FINALIZE_ON_EXIT"):
+    # Run via app.run so the child gets the same absl app setup as test.main()
+    # (flag parsing, logging, and in some builds platform registration) before
+    # the eager context is created. Lower stderrthreshold so WARNING logs reach
+    # captured stderr.
+    app.run(
+        _run_finalize_on_exit_child,
+        argv=[sys.argv[0], "--stderrthreshold=warning"],
+    )
   else:
     test.main()

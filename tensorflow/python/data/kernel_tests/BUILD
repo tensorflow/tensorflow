@@ -446,6 +446,7 @@ tf_py_strict_test(
         "//tensorflow/python/ops/ragged:ragged_tensor",
         "//tensorflow/python/platform:client_testlib",
         "//third_party/py/numpy",
+        "@absl_py//absl:app",
         "@absl_py//absl/testing:parameterized",
     ],
 )
