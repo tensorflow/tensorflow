@@ -491,6 +491,11 @@ LogicalResult SubcoreIdOp::verify() {
   return success();
 }
 
+LogicalResult MatmulOp::verify() {
+#include "xla/mosaic/dialect/tpu/tpu_matmul_ops_verify.inc"
+  return TpuOpVerifiers::verifyMatmulOp(*this);
+}
+
 }  // namespace tpu
 }  // namespace mlir
 
