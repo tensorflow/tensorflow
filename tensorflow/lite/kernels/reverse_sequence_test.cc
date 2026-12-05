@@ -204,5 +204,22 @@ TEST(ReverseSequenceOpTest, Int16BatchDimIsGreater) {
                                 8,  3,  10, 5,  12, 19, 2, 21, 4, 23, 6}));
 }
 
+TEST(ReverseSequenceOpTest, SeqLengthExceedsSeqDim) {
+  ReverseSequenceOpModel<float> model({TensorType_FLOAT32, {2, 4}},
+                                      {TensorType_INT32, {2}}, 1, 0);
+  model.PopulateTensor<float>(model.input(), {1, 2, 3, 4, 5, 6, 7, 8});
+  // The second sequence length is out of range for dimension 1 of the input.
+  model.PopulateTensor<int32_t>(model.seq_lengths(), {3, 1 << 20});
+  ASSERT_EQ(model.Invoke(), kTfLiteError);
+}
+
+TEST(ReverseSequenceOpTest, NegativeSeqLength) {
+  ReverseSequenceOpModel<float> model({TensorType_FLOAT32, {2, 4}},
+                                      {TensorType_INT32, {2}}, 1, 0);
+  model.PopulateTensor<float>(model.input(), {1, 2, 3, 4, 5, 6, 7, 8});
+  model.PopulateTensor<int32_t>(model.seq_lengths(), {3, -1});
+  ASSERT_EQ(model.Invoke(), kTfLiteError);
+}
+
 }  // namespace
 }  // namespace tflite
