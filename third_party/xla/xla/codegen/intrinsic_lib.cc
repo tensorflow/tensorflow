@@ -137,6 +137,8 @@ IntrinsicFunctionLib::IntrinsicFunctionLib(const IntrinsicOptions& options)
         std::make_unique<IntrinsicAdapter<intrinsics::YnnLog>>());
     intrinsic_functions_.push_back(
         std::make_unique<IntrinsicAdapter<intrinsics::YnnLog1p>>());
+    intrinsic_functions_.push_back(
+        std::make_unique<IntrinsicAdapter<intrinsics::YnnPow>>());
   } else {
     intrinsic_functions_.push_back(
         std::make_unique<IntrinsicAdapter<intrinsics::Log1p>>());
@@ -193,7 +195,7 @@ void VisitFunctionCalls(llvm::Module& module,
 
 // Returns the VecCallInfo that we need to generate definitions for all calls
 // to math approximations in the module. Assumes that the module has already
-// been optimized and that all calls to math approximations are unary.
+// been optimized.
 absl::btree_map<absl::string_view, absl::btree_set<absl::string_view>>
 GetCalledApproximatableFunctions(
     llvm::Module& module,

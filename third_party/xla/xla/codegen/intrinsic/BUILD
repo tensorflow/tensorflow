@@ -223,7 +223,10 @@ xla_cc_test(
     deps = [
         ":simple_jit_runner",
         "@com_google_googletest//:gtest_main",
+        "@llvm-project//llvm:MC",
         "@llvm-project//llvm:Support",
+        "@llvm-project//llvm:Target",
+        "@llvm-project//llvm:TargetParser",
         "@llvm-project//llvm:ir_headers",
     ],
 )

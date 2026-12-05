@@ -189,6 +189,30 @@ cc_ir_header(
     ],
 )
 
+cc_library(
+    name = "ynnpack_binary_lib",
+    srcs = ["ynnpack_binary.cc"],
+    hdrs = ["ynnpack_binary.h"],
+    copts = ["-Wno-psabi"],
+    deps = [
+        ":vector_ops",
+        "@XNNPACK//ynnpack/base/simd",
+    ],
+)
+
+cc_ir_header(
+    name = "ynnpack_binary_ll",
+    src = "ynnpack_binary.cc",
+    copts = ["-fbuiltin"],
+    x86_64_copts = ["-mfma"],
+    deps = [
+        ":cpp_context_provider",
+        ":vector_ops",
+        ":ynnpack_binary_lib",
+        "@XNNPACK//ynnpack/base/simd",
+    ],
+)
+
 xla_cc_test(
     name = "cpp_gen_intrinsics_test",
     srcs = ["cpp_gen_intrinsics_test.cc"],
@@ -325,6 +349,24 @@ xla_cc_test(
     ],
 )
 
+xla_cc_test(
+    name = "ynnpack_binary_test",
+    srcs = ["ynnpack_binary_test.cc"],
+    deps = [
+        ":_cpp_gen_intrinsics",
+        ":ynnpack_binary_ll",
+        "//xla/codegen/intrinsic:simple_jit_runner",
+        "//xla/codegen/intrinsic:test_matchers",
+        "@com_google_absl//absl/base",
+        "@com_google_absl//absl/strings",
+        "@com_google_googletest//:gtest_main",
+        "@llvm-project//llvm:Core",
+        "@llvm-project//llvm:Support",
+        "@llvm-project//llvm:Target",
+        "@tsl//tsl/platform:denormal",
+    ],
+)
+
 cc_binary(
     name = "dump_llvm_ir",
     srcs = ["dump_llvm_ir.cc"],
@@ -429,6 +471,7 @@ cc_library(
         ":exp2_ll",
         ":expm1_ll",
         ":trig_ll",
+        ":ynnpack_binary_ll",
         ":ynnpack_unary_ll",
         "//xla/codegen/intrinsic",
         "//xla/service/llvm_ir:llvm_util",

@@ -19,6 +19,7 @@ limitations under the License.
 #include <vector>
 
 #include "absl/status/statusor.h"
+#include "absl/strings/match.h"
 #include "absl/strings/string_view.h"
 #include "llvm/IR/Function.h"
 #include "xla/codegen/intrinsic/intrinsic.h"
@@ -34,13 +35,16 @@ class Log1p : public Intrinsic<Log1p> {
                                                           Type type);
   static std::vector<std::vector<Type>> SupportedVectorTypes(
       absl::string_view features = "") {
-    return {
-        {Type::S(F16)},    {Type::V(F16, 2)}, {Type::V(F16, 4)},
-        {Type::V(F16, 8)}, {Type::S(F32)},    {Type::V(F32, 2)},
-        {Type::V(F32, 4)}, {Type::V(F32, 8)}, {Type::V(F32, 16)},
-        {Type::S(F64)},    {Type::V(F64, 2)}, {Type::V(F64, 4)},
-        {Type::V(F64, 8)},
+    std::vector<std::vector<Type>> types = {
+        {Type::S(F16)}, {Type::V(F16, 2)}, {Type::V(F16, 4)}, {Type::V(F16, 8)},
+        {Type::S(F32)}, {Type::V(F32, 2)}, {Type::V(F32, 4)}, {Type::V(F32, 8)},
+        {Type::S(F64)}, {Type::V(F64, 2)}, {Type::V(F64, 4)},
     };
+    if (absl::StrContains(features, "+avx512f")) {
+      types.push_back({Type::V(F32, 16)});
+      types.push_back({Type::V(F64, 8)});
+    }
+    return types;
   }
 };
 }  // namespace xla::codegen::intrinsics
