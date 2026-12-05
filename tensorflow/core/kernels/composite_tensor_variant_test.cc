@@ -15,7 +15,13 @@ limitations under the License.
 
 #include "tensorflow/core/kernels/composite_tensor_variant.h"
 
+#include <cstdint>
+#include <vector>
+
+#include "absl/types/span.h"
+#include "third_party/protobuf/text_format.h"
 #include "tensorflow/core/framework/tensor_testutil.h"
+#include "tensorflow/core/framework/types.pb.h"
 #include "tensorflow/core/framework/variant.h"
 #include "tensorflow/core/framework/variant_encode_decode.h"
 #include "tensorflow/core/platform/test.h"
