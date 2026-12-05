@@ -1986,7 +1986,7 @@ diff --git b/python/tutorials/BUILD b/python/tutorials/BUILD
 new file mode 100644
 --- /dev/null
 +++ b/python/tutorials/BUILD
-@@ -0,0 +1,193 @@
+@@ -0,0 +1,192 @@
 +load("@rules_python//python:defs.bzl", "py_library")
 +load("@rules_python//python:defs.bzl", "py_test")
 +
@@ -2083,8 +2083,7 @@ new file mode 100644
 +    name = "05-layer-norm",
 +    srcs = ["05-layer-norm.py"],
 +    strict_deps = False,
-+    # Test is 2% flaky b/497760029
-+    tags = _requires_gpu_sm90 + ["notap"],
++    tags = _requires_gpu_sm90,
 +    target_compatible_with = _requires_config_cuda,
 +    deps = [
 +        "//third_party/py/torch:pytorch",

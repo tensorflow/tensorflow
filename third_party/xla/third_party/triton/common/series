@@ -43,3 +43,4 @@ llvm_cl1030911074.patch
 llvm_cl1033577816.patch
 membar_dot_load_tiebreak.patch
 llvm_cl1035071347.patch
+layer_norm_tutorial_rtol.patch
