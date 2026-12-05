@@ -298,12 +298,12 @@ auto TfLiteArrayIs(const TupleMatcher& m, std::initializer_list<T> expected) {
 // Abseil printing machinery for TFLite array GTest error printing and
 // debugging.
 //
-// TfLiteIntArray and TfLiteFloat array are C structs and therefore defined in
+// TfLiteIntArray and TfLiteFloatArray are C structs and therefore defined
 // at the global namespace level. If we want GTest to find the printers, we need
 // to define them there too.
 //
-// We explicitely speel out the different overloads to avoid catching other
-// types by inadvertence.
+// We explicitly spell out the different overloads to avoid catching other
+// types inadvertently.
 
 namespace tflite {
 namespace test_util_internal {
