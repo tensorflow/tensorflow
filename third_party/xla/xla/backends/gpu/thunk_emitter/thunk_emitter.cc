@@ -140,6 +140,8 @@ limitations under the License.
 #include "xla/backends/gpu/runtime/while_thunk.h"
 #include "xla/backends/gpu/target_config/cudnn_device_props_json.h"
 #include "xla/backends/gpu/thunk_emitter/execution_stream_assignment.h"
+#include "xla/backends/gpu/thunk_emitter/kernel_reuse_cache.h"
+#include "xla/backends/gpu/thunk_emitter/kernel_reuse_cache.pb.h"
 #include "xla/backends/gpu/thunk_emitter/ptx_custom_kernel_emitter.h"
 #include "xla/backends/gpu/thunk_emitter/thunk_emitter_context.h"
 #include "xla/backends/gpu/thunk_emitter/triton_call.h"
@@ -182,8 +184,6 @@ limitations under the License.
 #include "xla/service/gpu/gpu_conv_runner.h"
 #include "xla/service/gpu/gpu_memory_space_assignment.h"
 #include "xla/service/gpu/ir_emission_utils.h"
-#include "xla/service/gpu/kernel_reuse_cache.h"
-#include "xla/service/gpu/kernel_reuse_cache.pb.h"
 #include "xla/service/gpu/launch_dimensions.h"
 #include "xla/service/gpu/matmul_utils.h"
 #include "xla/service/gpu/metrics.h"
@@ -3137,6 +3137,25 @@ bool IsGpuAllocatorPreallocationEnabled() {
   return value != "false" && value != "False" && value != "0";
 }
 
+absl::Status SaveCache(const KernelReuseCache& kernel_cache,
+                       absl::string_view cache_file_path) {
+  tsl::profiler::TraceMe traceme("SaveCache");
+  CHECK(!cache_file_path.empty());
+  std::string resolved_path;
+  if (!tsl::io::ResolveTestPrefixes(cache_file_path, resolved_path)) {
+    return FailedPrecondition("File path can not be resolved: %s",
+                              cache_file_path);
+  }
+  const bool cache_file_exists =
+      tsl::Env::Default()->FileExists(resolved_path).ok();
+  // current_cache contains new kernels from the current compilation and
+  // kernels to reuse from previous compilations if some were loaded from the
+  // cache file.
+  CompilationCacheProto current_cache = kernel_cache.Export();
+  return UpdateDiskKernelCache(resolved_path,
+                               /*do_append=*/cache_file_exists, current_cache);
+}
+
 }  // namespace
 
 absl::Status LoadCache(ThunkEmitterContext& thunk_emitter_context,
@@ -3327,8 +3346,8 @@ absl::StatusOr<CompileModuleResults> CompileModuleToThunks(
 
   results.constants = std::move(thunk_emitter_context.constants());
   if (use_cache) {
-    results.kernel_compilation_cache =
-        thunk_emitter_context.kernel_cache().Export();
+    ABSL_RETURN_IF_ERROR(SaveCache(thunk_emitter_context.kernel_cache(),
+                              options.xla_gpu_kernel_cache_file()));
   }
 
   return results;

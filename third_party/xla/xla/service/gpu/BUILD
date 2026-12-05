@@ -573,12 +573,6 @@ xla_cc_test(
     ],
 )
 
-tf_proto_library(
-    name = "kernel_reuse_cache_proto",
-    srcs = ["kernel_reuse_cache.proto"],
-    deps = [":launch_dimensions_proto"],
-)
-
 cc_library(
     name = "target_constants",
     hdrs = ["target_constants.h"],
@@ -774,60 +768,6 @@ cc_library(
         "//xla/tsl/lib/monitoring:counter",
         "//xla/tsl/lib/monitoring:gauge",
         "//xla/tsl/lib/monitoring:sampler",
-    ],
-)
-
-cc_library(
-    name = "kernel_reuse_cache",
-    srcs = ["kernel_reuse_cache.cc"],
-    hdrs = ["kernel_reuse_cache.h"],
-    deps = [
-        ":kernel_reuse_cache_proto_cc",
-        ":launch_dimensions",
-        ":launch_dimensions_proto_cc",
-        "//xla:future",
-        "//xla:status_macros",
-        "//xla/backends/gpu/codegen:gpu_kernel_spec",
-        "//xla/codegen/emitters:computation_fingerprint",
-        "//xla/codegen/emitters:kernel_arguments",
-        "//xla/hlo/ir:hlo",
-        "//xla/stream_executor/gpu:tma_metadata",
-        "//xla/tsl/concurrency:future",
-        "//xla/tsl/platform:env",
-        "//xla/tsl/platform:logging",
-        "//xla/tsl/util:sorted_range",
-        "@com_google_absl//absl/base:core_headers",
-        "@com_google_absl//absl/container:flat_hash_map",
-        "@com_google_absl//absl/container:flat_hash_set",
-        "@com_google_absl//absl/functional:function_ref",
-        "@com_google_absl//absl/log",
-        "@com_google_absl//absl/log:check",
-        "@com_google_absl//absl/random",
-        "@com_google_absl//absl/status",
-        "@com_google_absl//absl/status:status_macros",
-        "@com_google_absl//absl/status:statusor",
-        "@com_google_absl//absl/strings",
-        "@com_google_absl//absl/synchronization",
-        "@com_google_absl//absl/types:span",
-    ],
-)
-
-xla_cc_test(
-    name = "kernel_reuse_cache_test",
-    srcs = ["kernel_reuse_cache_test.cc"],
-    deps = [
-        ":kernel_reuse_cache",
-        ":kernel_reuse_cache_proto_cc",
-        ":launch_dimensions",
-        "//xla/codegen/emitters:kernel_arguments",
-        "//xla/stream_executor:launch_dim",
-        "//xla/tests:xla_internal_test_main",
-        "//xla/tsl/concurrency:future",
-        "//xla/tsl/platform:env",
-        "//xla/tsl/util/proto:proto_matchers",
-        "@com_google_absl//absl/log:check",
-        "@com_google_absl//absl/status",
-        "@com_google_googletest//:gtest",
     ],
 )
 

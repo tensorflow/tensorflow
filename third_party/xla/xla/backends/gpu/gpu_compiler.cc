@@ -311,8 +311,6 @@ limitations under the License.
 #include "xla/service/gpu/gpu_float_support.h"
 #include "xla/service/gpu/gpu_memory_space_assignment.h"
 #include "xla/service/gpu/ir_emission_utils.h"
-#include "xla/service/gpu/kernel_reuse_cache.h"
-#include "xla/service/gpu/kernel_reuse_cache.pb.h"
 #include "xla/service/gpu/metrics.h"
 #include "xla/service/gpu/stream_executor_util.h"
 #include "xla/service/gpu_topology.h"
@@ -2716,10 +2714,6 @@ GpuCompiler::CompileToBackendResult(
     mlir::MLIRContext* mlir_context) {
   tsl::profiler::TraceMe traceme("CompileToBackendResult");
 
-  absl::string_view cache_path =
-      module->config().debug_options().xla_gpu_kernel_cache_file();
-  const bool use_cache = !cache_path.empty();
-
   std::unique_ptr<GpuAliasInfo> alias_info =
       GetAliasInfo(gpu_topology.gpu_target_config().device_description);
   ABSL_RETURN_IF_ERROR(RunPreSchedulingPasses(
@@ -2802,25 +2796,6 @@ GpuCompiler::CompileToBackendResult(
             &mlir_context_pool_));
 
     backend_result.binary = std::move(compile_module_results.constants_binary);
-  }
-
-  if (use_cache) {
-    std::string resolved_path;
-    if (!tsl::io::ResolveTestPrefixes(cache_path, resolved_path)) {
-      return FailedPrecondition("File path can not be resolved: %s",
-                                cache_path);
-    }
-    const bool cache_file_exists =
-        tsl::Env::Default()->FileExists(resolved_path).ok();
-
-    // current_cache contains new kernels from the current compilation and
-    // kernels to reuse from previous compilations if some were loaded from the
-    // cache file.
-    const CompilationCacheProto& current_cache =
-        compile_module_results.kernel_compilation_cache;
-    ABSL_RETURN_IF_ERROR(UpdateDiskKernelCache(resolved_path,
-                                          /*do_append=*/cache_file_exists,
-                                          current_cache));
   }
 
   {

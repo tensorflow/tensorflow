@@ -18,7 +18,7 @@ limitations under the License.
 
 #include "tensor_ir/Artifact/TensorIRArtifact.h"
 #include "absl/status/statusor.h"
-#include "xla/service/gpu/kernel_reuse_cache.h"
+#include "xla/backends/gpu/thunk_emitter/kernel_reuse_cache.h"
 
 namespace xla::gpu::tensor_ir {
 

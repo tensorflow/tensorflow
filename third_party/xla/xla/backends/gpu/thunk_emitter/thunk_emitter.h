@@ -55,7 +55,6 @@ limitations under the License.
 #include "xla/service/buffer_assignment.h"
 #include "xla/service/buffer_value.h"
 #include "xla/service/call_graph.h"
-#include "xla/service/gpu/kernel_reuse_cache.pb.h"
 #include "xla/service/gpu_topology.h"
 #include "xla/service/llvm_ir/llvm_command_line_options.h"
 #include "xla/service/shaped_slice.h"
@@ -421,7 +420,6 @@ struct CompileModuleResults {
   absl::flat_hash_map<ShapeIndex, GpuExecutable::OutputInfo> output_info;
   Shape output_shape;
   std::string module_name;
-  CompilationCacheProto kernel_compilation_cache;
 };
 
 absl::Status LoadCache(ThunkEmitterContext& thunk_emitter_context,

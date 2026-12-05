@@ -12,8 +12,8 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
-#ifndef XLA_SERVICE_GPU_KERNEL_REUSE_CACHE_H_
-#define XLA_SERVICE_GPU_KERNEL_REUSE_CACHE_H_
+#ifndef XLA_BACKENDS_GPU_THUNK_EMITTER_KERNEL_REUSE_CACHE_H_
+#define XLA_BACKENDS_GPU_THUNK_EMITTER_KERNEL_REUSE_CACHE_H_
 
 #include <cstdint>
 #include <memory>
@@ -29,10 +29,10 @@ limitations under the License.
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/mutex.h"
 #include "xla/backends/gpu/codegen/gpu_kernel_spec.h"
+#include "xla/backends/gpu/thunk_emitter/kernel_reuse_cache.pb.h"
 #include "xla/codegen/emitters/kernel_arguments.h"
 #include "xla/future.h"
 #include "xla/hlo/ir/hlo_computation.h"
-#include "xla/service/gpu/kernel_reuse_cache.pb.h"
 #include "xla/service/gpu/launch_dimensions.h"
 #include "xla/stream_executor/gpu/tma_metadata.h"
 
@@ -119,4 +119,4 @@ absl::Status UpdateDiskKernelCache(absl::string_view path, bool do_append,
 
 }  // namespace xla::gpu
 
-#endif  // XLA_SERVICE_GPU_KERNEL_REUSE_CACHE_H_
+#endif  // XLA_BACKENDS_GPU_THUNK_EMITTER_KERNEL_REUSE_CACHE_H_
