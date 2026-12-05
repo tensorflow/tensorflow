@@ -82,9 +82,9 @@ void ParseSizes(OpKernelContext* context, const std::vector<int32_t>& strides,
   OP_REQUIRES(context, input.dims() == 4,
               absl::InvalidArgumentError(absl::StrCat(
                   "input must be 4-dimensional", input.shape().DebugString())));
-  const int input_rows = input.dim_size(1);
-  const int input_cols = input.dim_size(2);
-  const int depth = input.dim_size(3);
+  const int64_t input_rows = input.dim_size(1);
+  const int64_t input_cols = input.dim_size(2);
+  const int64_t depth = input.dim_size(3);
 
   // For now we take the stride and rate from the second and third dimensions
   // only (we do not support striding on the batch or depth dimension).
@@ -147,10 +147,12 @@ class DilationOp : public OpKernel {
 
     // Output tensor is of the following dimensions:
     // [ batch, out_rows, out_cols, depth ]
-    const int batch = input.dim_size(0);
-    const int depth = input.dim_size(3);
-    const std::vector<int64_t> out_sizes = {batch, out_rows, out_cols, depth};
-    TensorShape out_shape(out_sizes);
+    const int64_t batch = input.dim_size(0);
+    const int64_t depth = input.dim_size(3);
+    TensorShape out_shape;
+    OP_REQUIRES_OK(context,
+                   TensorShape::BuildTensorShape(
+                       {batch, out_rows, out_cols, depth}, &out_shape));
 
     Tensor* output = nullptr;
     OP_REQUIRES_OK(context, context->allocate_output(0, out_shape, &output));
@@ -257,8 +259,8 @@ class DilationBackpropInputOp : public OpKernel {
 
     // Verify that the incoming gradient tensor has the expected size
     // [ batch, out_rows, out_cols, depth ]
-    const int batch = input.dim_size(0);
-    const int depth = input.dim_size(3);
+    const int64_t batch = input.dim_size(0);
+    const int64_t depth = input.dim_size(3);
     OP_REQUIRES(
         context,
         batch == out_backprop.dim_size(0) &&
@@ -391,8 +393,8 @@ class DilationBackpropFilterOp : public OpKernel {
 
     // Verify that the incoming gradient tensor has the expected size
     // [ batch, out_rows, out_cols, depth ]
-    const int batch = input.dim_size(0);
-    const int depth = input.dim_size(3);
+    const int64_t batch = input.dim_size(0);
+    const int64_t depth = input.dim_size(3);
     OP_REQUIRES(
         context,
         batch == out_backprop.dim_size(0) &&
