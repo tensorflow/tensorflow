@@ -1267,9 +1267,7 @@ absl::Status BufferAssignment::AddAssignment(BufferAllocation* allocation,
 // BufferAllocation.
 absl::Status BufferAssignment::CombineTempAllocations(
     std::optional<BufferValue::Color> temp_buffer_color,
-    std::optional<std::function<std::optional<int64_t>(
-        const HloAliasAnalysis&, const HloInstruction*, const ShapeIndex&)>>
-        fixed_offset) {
+    absl::Span<const std::optional<int64_t>> fixed_offset_for_value) {
   VLOG(1) << "CombineTempAllocations()";
   DCHECK_EQ(allocations_.size(), allocation_values_.size());
   // All temp allocations, including the ones combined by an earlier call, are
@@ -1289,19 +1287,26 @@ absl::Status BufferAssignment::CombineTempAllocations(
   std::vector<BufferAllocation> combined_allocations;
   // Reserve the max possible size we'd need to ensure pointer stability.
   combined_allocations.reserve(allocations_.end() - first_temp_it);
+  auto get_fixed_offset = [&](const HloValue* val) -> std::optional<int64_t> {
+    if (fixed_offset_for_value.empty()) {
+      return std::nullopt;
+    }
+    DCHECK_GE(val->id(), 0);
+    DCHECK_LT(static_cast<size_t>(val->id()), fixed_offset_for_value.size());
+    return fixed_offset_for_value[val->id()];
+  };
   // Prioritize temp allocations requiring a fixed offset of zero so that they
   // are placed first at offset 0 within the combined allocation, allowing other
   // temp allocations of the same color to be placed on top.
   auto has_zero_fixed_offset_fn = [&](const BufferAllocation& alloc) {
-    if (!fixed_offset.has_value()) {
+    if (fixed_offset_for_value.empty()) {
       return false;
     }
     for (const auto& buffer_offset_size :
          // NOLINTNEXTLINE(google*-custom-deterministic-iteration-order)
          allocation_values_[alloc.index()].assigned_buffers) {
       const HloValue* val = buffer_offset_size.first;
-      std::optional<int64_t> req_offset =
-          (*fixed_offset)(alias_analysis(), val->instruction(), val->index());
+      std::optional<int64_t> req_offset = get_fixed_offset(val);
       if (req_offset.has_value() && *req_offset == 0 &&
           buffer_offset_size.second.offset == 0) {
         return true;
@@ -1344,22 +1349,25 @@ absl::Status BufferAssignment::CombineTempAllocations(
     combined_allocations.push_back(std::move(alloc));
   };
 
-  std::stable_sort(first_temp_it, allocations_.end(),
-                   [&](const BufferAllocation& a, const BufferAllocation& b) {
-                     bool a_zero = has_zero_fixed_offset_fn(a);
-                     bool b_zero = has_zero_fixed_offset_fn(b);
-                     if (a_zero != b_zero) {
-                       return a_zero > b_zero;
-                     }
-                     if (page_size_bytes > 0) {
-                       // Process larger allocations such as multi page heap
-                       // simulator results before smaller unpaged allocations
-                       // that default to page_id 0 so small allocations can
-                       // pack into free space at the tail of existing pages.
-                       return a.size() > b.size();
-                     }
-                     return false;
-                   });
+  if (!fixed_offset_for_value.empty() || page_size_bytes > 0) {
+    std::stable_sort(first_temp_it, allocations_.end(),
+                     [&](const BufferAllocation& a, const BufferAllocation& b) {
+                       bool a_zero = has_zero_fixed_offset_fn(a);
+                       bool b_zero = has_zero_fixed_offset_fn(b);
+                       if (a_zero != b_zero) {
+                         return a_zero > b_zero;
+                       }
+                       if (page_size_bytes > 0) {
+                         // Process larger allocations such as multi page heap
+                         // simulator results before smaller unpaged allocations
+                         // that default to page_id 0 so small allocations can
+                         // pack into free space at the tail of existing
+                         // pages.
+                         return a.size() > b.size();
+                       }
+                       return false;
+                     });
+  }
 
   // Walk over the run of temp allocations, collecting the allocations belonging
   // to the same color.
@@ -1372,11 +1380,10 @@ absl::Status BufferAssignment::CombineTempAllocations(
         page_size_bytes > 0 && color == kPagingColor;
     bool has_fixed_offset = false;
     bool all_fixed_offsets_are_zero = true;
-    if (fixed_offset.has_value()) {
+    if (!fixed_offset_for_value.empty()) {
       // NOLINTNEXTLINE(google*-custom-deterministic-iteration-order)
       for (const auto& [val, slice] : temp_vals.assigned_buffers) {
-        std::optional<int64_t> offset =
-            (*fixed_offset)(alias_analysis(), val->instruction(), val->index());
+        std::optional<int64_t> offset = get_fixed_offset(val);
         if (offset.has_value()) {
           has_fixed_offset = true;
           if (*offset != 0 || slice.offset != 0) {
@@ -2331,6 +2338,75 @@ absl::StatusOr<std::unique_ptr<BufferAssignment>> BufferAssigner::Run(
                                    std::move(color_alignment));
 }
 
+absl::Status BufferAssigner::PrecomputeFixedOffsets(
+    const HloAliasAnalysis& alias_analysis) {
+  fixed_offset_for_buffer_.clear();
+  fixed_offset_for_value_.clear();
+  if (!opts_.fixed_offset.has_value()) {
+    return absl::OkStatus();
+  }
+
+  const auto& buffers = alias_analysis.buffers();
+  const auto& values = alias_analysis.dataflow_analysis().values();
+  for (const HloBuffer& buffer : buffers) {
+    std::optional<int64_t> req_offset;
+    for (const HloValue* val : buffer.values()) {
+      std::optional<int64_t> offset = (*opts_.fixed_offset)(
+          alias_analysis, val->instruction(), val->index());
+      if (offset.has_value()) {
+        if (*offset < 0) {
+          return Internal("Negative fixed offset %d for buffer %s", *offset,
+                          buffer.ToString());
+        }
+        if (req_offset.has_value() && *req_offset != *offset) {
+          return Internal(
+              "Conflicting fixed offset requirements for buffer %s: %d vs %d",
+              buffer.ToString(), *req_offset, *offset);
+        }
+        req_offset = offset;
+      }
+    }
+    if (req_offset.has_value()) {
+      if (fixed_offset_for_buffer_.empty()) {
+        fixed_offset_for_buffer_.assign(buffers.size(), std::nullopt);
+        // HloValue::Ids are monotonic and can have gaps if earlier values
+        // were deleted during dataflow analysis, so `values.back()->id() + 1`
+        // (the sorted max ID + 1) can exceed `values.size()`.
+        const int64_t num_value_ids =
+            values.empty() ? 0 : values.back()->id() + 1;
+        fixed_offset_for_value_.assign(num_value_ids, std::nullopt);
+      }
+      fixed_offset_for_buffer_[buffer.id()] = req_offset;
+      for (const HloValue* val : buffer.values()) {
+        fixed_offset_for_value_[val->id()] = req_offset;
+      }
+    }
+  }
+  return absl::OkStatus();
+}
+
+std::optional<int64_t> BufferAssigner::GetRequiredFixedOffset(
+    const HloBuffer& hlo_buffer) const {
+  if (fixed_offset_for_buffer_.empty()) {
+    return std::nullopt;
+  }
+  DCHECK_GE(hlo_buffer.id(), 0);
+  DCHECK_LT(static_cast<size_t>(hlo_buffer.id()),
+            fixed_offset_for_buffer_.size());
+  return fixed_offset_for_buffer_[hlo_buffer.id()];
+}
+
+std::optional<int64_t> BufferAssigner::GetRequiredFixedOffset(
+    const HloValue& hlo_value) const {
+  if (fixed_offset_for_value_.empty()) {
+    return std::nullopt;
+  }
+  DCHECK_GE(hlo_value.id(), 0);
+  DCHECK_LT(static_cast<size_t>(hlo_value.id()),
+            fixed_offset_for_value_.size());
+  return fixed_offset_for_value_[hlo_value.id()];
+}
+
 bool BufferAssigner::LiveRangeInterferes(
     const HloValue* buffer1, BufferAssignment::ValueLiveRange live_range1,
     const HloValue* buffer2, BufferAssignment::ValueLiveRange live_range2,
@@ -2592,39 +2668,20 @@ absl::StatusOr<bool> BufferAssigner::MaybeAssignBuffer(
   }
 
   int64_t target_offset = 0;
-  if (opts_.fixed_offset.has_value()) {
-    std::optional<int64_t> req_offset;
-    for (const HloValue* val : hlo_buffer.values()) {
-      std::optional<int64_t> offset = (*opts_.fixed_offset)(
-          assignment->alias_analysis(), val->instruction(), val->index());
-      if (offset.has_value()) {
-        if (req_offset.has_value() && *req_offset != *offset) {
-          return Internal(
-              "Conflicting fixed offset requirements for buffer %s: %d vs %d",
-              hlo_buffer.ToString(), *req_offset, *offset);
-        }
-        req_offset = offset;
-      }
-    }
+  if (!fixed_offset_for_buffer_.empty()) {
+    std::optional<int64_t> req_offset = GetRequiredFixedOffset(hlo_buffer);
     if (req_offset.has_value()) {
       target_offset = *req_offset;
-      if (target_offset < 0 ||
-          target_offset + buffer_size > allocation->size()) {
+      if (target_offset + buffer_size > allocation->size()) {
+        VLOG(4) << "Can't assign: buffer at fixed offset " << target_offset
+                << " of size " << buffer_size << " exceeds allocation size "
+                << allocation->size();
         return false;
       }
       // NOLINTNEXTLINE(google*-custom-deterministic-iteration-order)
       for (const auto& buffer_offset_size : vals.assigned_buffers) {
         const HloValue* val = buffer_offset_size.first;
-        const HloBuffer& exist_buffer =
-            assignment->alias_analysis().GetBufferContainingValue(*val);
-        bool exist_has_fixed_offset = absl::c_any_of(
-            exist_buffer.values(), [&](const HloValue* exist_val) {
-              return (*opts_.fixed_offset)(assignment->alias_analysis(),
-                                           exist_val->instruction(),
-                                           exist_val->index())
-                  .has_value();
-            });
-        if (!exist_has_fixed_offset) {
+        if (!GetRequiredFixedOffset(*val).has_value()) {
           VLOG(4) << "Can't assign: allocation contains non-fixed offset "
                   << "buffer, fixed offset buffer " << hlo_buffer
                   << " cannot reuse it.";
@@ -2640,9 +2697,7 @@ absl::StatusOr<bool> BufferAssigner::MaybeAssignBuffer(
       }
     } else {
       for (const HloValue* val : vals.assigned_values) {
-        if ((*opts_.fixed_offset)(assignment->alias_analysis(),
-                                  val->instruction(), val->index())
-                .has_value()) {
+        if (GetRequiredFixedOffset(*val).has_value()) {
           VLOG(4) << "Can't assign: allocation contains fixed offset buffer, "
                   << "non-fixed buffer " << hlo_buffer << " cannot reuse it.";
           return false;
@@ -2772,14 +2827,8 @@ bool BufferAssigner::DelayTemporaryBufferAssignment(
   // Buffers requiring a fixed offset must not be delayed to heap simulation
   // because the heap simulator packs temporary buffers into dynamic offsets
   // based on live-range intervals without honoring fixed offset requirements.
-  if (opts_.fixed_offset.has_value()) {
-    for (const HloValue* hlo_value : hlo_buffer->values()) {
-      if ((*opts_.fixed_offset)(assignment->alias_analysis(),
-                                hlo_value->instruction(), hlo_value->index())
-              .has_value()) {
-        return false;
-      }
-    }
+  if (GetRequiredFixedOffset(*hlo_buffer).has_value()) {
+    return false;
   }
 
   bool all_computations_have_sequential_order = true;
@@ -2855,25 +2904,8 @@ absl::Status BufferAssigner::AssignSingleHloBuffer(
   }
 
   if (!assignment->HasAllocation(*hlo_buffer)) {
-    int64_t target_offset = 0;
-    if (opts_.fixed_offset.has_value()) {
-      std::optional<int64_t> req_offset;
-      for (const HloValue* val : hlo_buffer->values()) {
-        std::optional<int64_t> offset = (*opts_.fixed_offset)(
-            assignment->alias_analysis(), val->instruction(), val->index());
-        if (offset.has_value()) {
-          if (req_offset.has_value() && *req_offset != *offset) {
-            return Internal(
-                "Conflicting fixed offset requirements for buffer %s: %d vs %d",
-                hlo_buffer->ToString(), *req_offset, *offset);
-          }
-          req_offset = offset;
-        }
-      }
-      if (req_offset.has_value()) {
-        target_offset = *req_offset;
-      }
-    }
+    const int64_t target_offset =
+        GetRequiredFixedOffset(*hlo_buffer).value_or(0);
     ABSL_ASSIGN_OR_RETURN(
         BufferAllocation * allocation,
         assignment->NewAllocation(*hlo_buffer, buffer_size, target_offset));
@@ -3020,18 +3052,11 @@ absl::Status BufferAssigner::AssignBuffersForGlobalComputations(
   }
 
   auto has_fixed_offset = [&](const HloBuffer* buffer) {
-    if (!opts_.fixed_offset.has_value()) {
-      return false;
-    }
-    return absl::c_any_of(buffer->values(), [&](const HloValue* val) {
-      return (*opts_.fixed_offset)(alias_analysis, val->instruction(),
-                                   val->index())
-          .has_value();
-    });
+    return GetRequiredFixedOffset(*buffer).has_value();
   };
 
   std::vector<Comparator> comparators;
-  if (opts_.fixed_offset.has_value()) {
+  if (!fixed_offset_for_buffer_.empty()) {
     comparators.push_back(
         [&](const HloBuffer* a, const HloBuffer* b) -> std::optional<bool> {
           bool a_fixed = has_fixed_offset(a);
@@ -3238,13 +3263,10 @@ absl::StatusOr<int64_t> BufferAssigner::ReuseCompatibleTempHeaps(
     if (allocation.color() != buffer_color &&
         allocation.IsPreallocatedTempBuffer() &&
         opts_.can_use_allocation(buffer_color, allocation.color())) {
-      if (opts_.fixed_offset.has_value() &&
+      if (!fixed_offset_for_buffer_.empty() &&
           absl::c_any_of(
               assignment->assigned_buffers(allocation), [&](const auto& entry) {
-                const HloValue* val = entry.first;
-                return (*opts_.fixed_offset)(assignment->alias_analysis(),
-                                             val->instruction(), val->index())
-                    .has_value();
+                return GetRequiredFixedOffset(*entry.first).has_value();
               })) {
         continue;
       }
@@ -3284,11 +3306,7 @@ absl::StatusOr<int64_t> BufferAssigner::ReuseCompatibleTempHeaps(
               assignment->alias_analysis(), *buffer_value)) {
         return false;
       }
-      if (opts_.fixed_offset.has_value() &&
-          (*opts_.fixed_offset)(assignment->alias_analysis(),
-                                buffer_value->instruction(),
-                                buffer_value->index())
-              .has_value()) {
+      if (GetRequiredFixedOffset(*buffer_value).has_value()) {
         return false;
       }
       return values->contains(buffer_value) &&
@@ -4098,6 +4116,7 @@ BufferAssigner::CreateAssignment(
 
   ABSL_RETURN_IF_ERROR(
       opts_.colorer(&assignment->alias_analysis(), assignment->hlo_ordering()));
+  ABSL_RETURN_IF_ERROR(PrecomputeFixedOffsets(assignment->alias_analysis()));
   VLOG(3) << "After coloring:";
   XLA_VLOG_LINES(3,
                  assignment->alias_analysis().dataflow_analysis().ToString());
@@ -4443,7 +4462,7 @@ absl::Status BufferAssigner::RunAssignBuffers(
   // is marked, since it is used to determine whether an allocation contains
   // temporary buffers or not.
   ABSL_RETURN_IF_ERROR(assignment->CombineTempAllocations(opts_.temp_buffer_color,
-                                                     opts_.fixed_offset));
+                                                     fixed_offset_for_value_));
   return absl::OkStatus();
 }
 
