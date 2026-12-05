@@ -15,7 +15,7 @@ limitations under the License.
 // Provide helper routine for obtaining  gpu target information useful
 // for llvm IR contruction.
 
-#include "xla/service/gpu/target_util.h"
+#include "xla/backends/gpu/codegen/target_util.h"
 
 #include <cstring>
 #include <string>

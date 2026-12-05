@@ -13,7 +13,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "xla/service/gpu/target_util.h"
+#include "xla/backends/gpu/codegen/target_util.h"
 
 #include <gtest/gtest.h>
 #include "llvm/TargetParser/Triple.h"
