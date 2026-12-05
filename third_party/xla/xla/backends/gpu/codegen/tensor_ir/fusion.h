@@ -17,6 +17,7 @@ limitations under the License.
 #define XLA_BACKENDS_GPU_CODEGEN_TENSOR_IR_FUSION_H_
 
 #include "xla/backends/gpu/codegen/fusion_emitter.h"
+#include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
 #include "xla/backends/gpu/runtime/thunk.h"
 #include "xla/backends/gpu/thunk_emitter/thunk_emitter_context.h"
 #include "xla/hlo/ir/hlo_instructions.h"

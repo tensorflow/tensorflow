@@ -364,6 +364,12 @@ namespace xla {
 namespace gpu {
 namespace {
 
+bool IsPdlLaunchInsertionEnabled(const DebugOptions& debug_options,
+                                 const se::GpuComputeCapability& gpu_cc) {
+  return IsPdlEnabled(debug_options, gpu_cc) &&
+         debug_options.xla_gpu_enable_pdl_launch();
+}
+
 bool IsTritonEnabled(const se::GpuComputeCapability& gpu_version) {
   const auto* cuda_cc = gpu_version.cuda_compute_capability();
   const auto* rocm_cc = gpu_version.rocm_compute_capability();

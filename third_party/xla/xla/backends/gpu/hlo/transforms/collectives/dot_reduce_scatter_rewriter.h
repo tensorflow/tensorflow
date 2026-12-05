@@ -26,18 +26,20 @@ namespace xla::gpu {
 
 // Replaces a batched dot followed by a sum reduce-scatter with an all-to-all
 // and an all-gather of the dot operands followed by a local dot that produces
-// the output shard directly. This reassociates the local BF16 dot with the
-// inter-partition sum and is explicitly opt-in. The target is the FSDP / ZeRO-3
-// backward pass on MoE expert weights with few tokens per expert per GPU.
+// the output shard directly. This reassociates the local dot with the
+// inter-partition sum, which can change floating-point rounding and overflow.
+// The pass is explicitly opt-in. The target is the FSDP / ZeRO-3 backward pass
+// on MoE expert weights with few tokens per expert per GPU.
 //
-// Supported patterns: a BF16 dot with exactly one batch dimension (larger than
-// one) and one free dimension per operand, whose only user is a BF16 sum
-// reduce-scatter over the full, ordered partition group (a single replica group
-// {0, ..., N-1} with global device ids, replica_count == 1). All participating
-// devices may span NVLink domains. Collectives with explicit combining,
-// scheduling, stream, or communication-domain annotations are left unchanged.
-// The rewrite is applied only when the estimated communication savings pass the
-// profitability thresholds.
+// Supported patterns: a dot with exactly one batch dimension (larger than one)
+// and one free dimension per operand, whose only user is a sum reduce-scatter.
+// Both operands and results must have the same type: BF16, F16, F32, or F64.
+// The reduce-scatter must use the full, ordered partition group (one replica
+// group {0, ..., N-1} with global device IDs and replica_count == 1). Devices
+// may span NVLink domains. Collectives with explicit combining, scheduling,
+// stream, or communication-domain annotations are left unchanged. The rewrite
+// applies only when the estimated communication savings pass the profitability
+// thresholds.
 class DotReduceScatterRewriter : public HloModulePass {
  public:
   absl::string_view name() const override {

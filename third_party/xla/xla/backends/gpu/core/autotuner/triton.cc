@@ -44,6 +44,7 @@ limitations under the License.
 #include "xla/backends/gpu/core/autotuner/triton/cost_model_config_optimization.h"
 #include "xla/backends/gpu/core/autotuner/triton/dot_search_space.h"
 #include "xla/backends/gpu/core/autotuner/triton/triton_configs.h"
+#include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
 #include "xla/backends/gpu/hlo/transforms/convert_triton_gemm_config.h"
 #include "xla/backends/gpu/hlo/transforms/fusion/fusion_wrapper.h"
 #include "xla/backends/gpu/hlo/transforms/fusion/priority_fusion.h"

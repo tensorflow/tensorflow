@@ -71,6 +71,7 @@ limitations under the License.
 #include "xla/codegen/intrinsic/cpp/exp2_ll.h"
 #include "xla/codegen/intrinsic/cpp/expm1_ll.h"
 #include "xla/codegen/intrinsic/cpp/trig_ll.h"
+#include "xla/codegen/intrinsic/cpp/ynnpack_binary_ll.h"
 #include "xla/codegen/intrinsic/cpp/ynnpack_unary_ll.h"
 #include "xla/codegen/intrinsic/intrinsic.h"
 #include "xla/codegen/intrinsic/type.h"
@@ -98,6 +99,7 @@ std::vector<CppGenIntrinsicLibrary> GetCppGenLibraries(
   static constexpr absl::string_view kTrigFns[] = {"sinh", "cosh", "asin",
                                                    "acos"};
   static constexpr absl::string_view kYnnpackFns[] = {"exp", "log", "log1p"};
+  static constexpr absl::string_view kYnnpackBinaryFns[] = {"pow"};
   if (!::llvm_ir::kAtanLlIr.empty()) {
     libraries.emplace_back(::llvm_ir::kAtanLlIr, "atan", kAtanFns);
   }
@@ -117,6 +119,10 @@ std::vector<CppGenIntrinsicLibrary> GetCppGenLibraries(
   if (!::llvm_ir::kYnnpackUnaryLlIr.empty()) {
     libraries.emplace_back(::llvm_ir::kYnnpackUnaryLlIr, "ynnpack_unary",
                            kYnnpackFns);
+  }
+  if (!::llvm_ir::kYnnpackBinaryLlIr.empty()) {
+    libraries.emplace_back(::llvm_ir::kYnnpackBinaryLlIr, "ynnpack_binary",
+                           kYnnpackBinaryFns);
   }
   return libraries;
 }

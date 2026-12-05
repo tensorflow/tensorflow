@@ -35,6 +35,7 @@ limitations under the License.
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
+#include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
 #include "xla/backends/gpu/hlo/transforms/conv_kind_assignment.h"
 #include "xla/backends/gpu/hlo/transforms/cudnn_fusion_compiler.h"
 #include "xla/backends/gpu/hlo/transforms/fusion/conv_fusion_rewriter.h"

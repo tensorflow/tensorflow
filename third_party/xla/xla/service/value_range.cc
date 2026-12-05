@@ -89,6 +89,51 @@ Range RecordAndReturnRange(
   return range;
 }
 
+namespace {
+std::optional<ConstantValue> NormalizeToType(const ConstantValue& value,
+                                             int32_t bitwidth, bool is_signed) {
+  ConstantValue normalized(value.GetUnsignedValue(), bitwidth, is_signed);
+  ConstantValue roundtrip(normalized.GetUnsignedValue(), value.GetBitwidth(),
+                          value.IsSigned());
+  const bool value_neg = value.IsSigned() && value.GetSignedValue() < 0;
+  const bool norm_neg = is_signed && normalized.GetSignedValue() < 0;
+  if (roundtrip != value || value_neg != norm_neg) {
+    return std::nullopt;
+  }
+  return normalized;
+}
+
+ConstantValue TypeMax(PrimitiveType type) {
+  const int32_t bitwidth = primitive_util::BitWidth(type);
+  const bool is_signed = primitive_util::IsSignedIntegralType(type);
+  return ConstantValue(
+      is_signed ? (uint64_t{1} << (bitwidth - 1)) - 1 : ~uint64_t{0}, bitwidth,
+      is_signed);
+}
+
+Range NormalizeRangeToType(const Range& range, PrimitiveType type) {
+  if (range.IsEmpty() || !primitive_util::IsIntegralType(type)) {
+    return Range{};
+  }
+  const int32_t bitwidth = primitive_util::BitWidth(type);
+  const bool is_signed = primitive_util::IsSignedIntegralType(type);
+  std::optional<ConstantValue> min =
+      NormalizeToType(range.min(), bitwidth, is_signed);
+  if (!min.has_value()) {
+    return Range{};
+  }
+  if (!range.IsBounded()) {
+    return Range{*min, std::nullopt, range.step(), range.IsLinear()};
+  }
+  std::optional<ConstantValue> max =
+      NormalizeToType(*range.max(), bitwidth, is_signed);
+  if (!max.has_value() || max->lt(*min)) {
+    return Range{};
+  }
+  return Range{*min, *max, range.step(), range.IsLinear()};
+}
+}  // namespace
+
 // Identify the value ranges of a scalar HLO with a integer type. It returns
 // a range of values that the instruction can have.
 Range RecursivelyIdentifyRange(
@@ -229,29 +274,31 @@ Range RecursivelyIdentifyRange(
         return Range{};
       }
       VLOG(5) << "Handling Add";
-      Range lhs = RecursivelyIdentifyRange(instr->operand(0), known_ranges,
-                                           dataflow_analysis);
-      Range rhs = RecursivelyIdentifyRange(instr->operand(1), known_ranges,
-                                           dataflow_analysis);
+      Range lhs = NormalizeRangeToType(
+          RecursivelyIdentifyRange(instr->operand(0), known_ranges,
+                                   dataflow_analysis),
+          instr->shape().element_type());
+      Range rhs = NormalizeRangeToType(
+          RecursivelyIdentifyRange(instr->operand(1), known_ranges,
+                                   dataflow_analysis),
+          instr->shape().element_type());
       VLOG(5) << "Returned Rhs: " << rhs.ToString()
               << " Lhs: " << lhs.ToString();
       if (lhs.IsEmpty() || rhs.IsEmpty()) {
         return Range{};
       }
-      ConstantValue min = lhs.min().add(rhs.min());
-      std::optional<ConstantValue> step = FindStepForBinaryOp(lhs, rhs);
-      if (lhs.IsBounded() && rhs.IsBounded()) {
-        ConstantValue max = lhs.max()->add(rhs.max().value());
-        if (max.lt(min)) {
-          VLOG(5) << "Add wrapped";
-          return Range{};
-        }
-        return RecordAndReturnRange(
-            Range{min, max, step, lhs.IsLinear() && rhs.IsLinear()}, instr,
-            known_ranges);
+      const ConstantValue type_max = TypeMax(instr->shape().element_type());
+      std::optional<ConstantValue> min = lhs.min().CheckedAdd(rhs.min());
+      std::optional<ConstantValue> max =
+          lhs.max().value_or(type_max).CheckedAdd(rhs.max().value_or(type_max));
+      if (!min.has_value() || !max.has_value()) {
+        VLOG(5) << "Add wrapped";
+        return Range{};
       }
+      std::optional<ConstantValue> step = FindStepForBinaryOp(lhs, rhs);
       return RecordAndReturnRange(
-          Range{min, std::nullopt, step, lhs.IsLinear() && rhs.IsLinear()},
+          Range{*min, (lhs.IsBounded() && rhs.IsBounded()) ? max : std::nullopt,
+                step, lhs.IsLinear() && rhs.IsLinear()},
           instr, known_ranges);
     }
     case HloOpcode::kMultiply: {
@@ -259,10 +306,14 @@ Range RecursivelyIdentifyRange(
         return Range{};
       }
       VLOG(5) << "Handling Multiply";
-      Range lhs = RecursivelyIdentifyRange(instr->operand(0), known_ranges,
-                                           dataflow_analysis);
-      Range rhs = RecursivelyIdentifyRange(instr->operand(1), known_ranges,
-                                           dataflow_analysis);
+      Range lhs = NormalizeRangeToType(
+          RecursivelyIdentifyRange(instr->operand(0), known_ranges,
+                                   dataflow_analysis),
+          instr->shape().element_type());
+      Range rhs = NormalizeRangeToType(
+          RecursivelyIdentifyRange(instr->operand(1), known_ranges,
+                                   dataflow_analysis),
+          instr->shape().element_type());
       VLOG(5) << "Returned Rhs: " << rhs.ToString()
               << " Lhs: " << lhs.ToString();
       if (lhs.IsEmpty() || rhs.IsEmpty()) {
@@ -276,32 +327,29 @@ Range RecursivelyIdentifyRange(
       Range operand_range = lhs.IsSingleValue() ? rhs : lhs;
       const bool is_neg =
           single_value.IsSigned() && single_value.GetSignedValue() < 0;
-      // `!p.div(single_value).eq(v)` catches all multiplication overflow except
-      // `INT_MIN * -1` in two's complement, which wraps to `p == v` (`< 0`).
-      auto wraps = [&](const ConstantValue& v) {
-        ConstantValue p = v.mul(single_value);
-        return single_value.GetUnsignedValue() != 0 &&
-               ((is_neg && p == v && v.GetSignedValue() < 0) ||
-                !p.div(single_value).eq(v));
-      };
-      // Unbounded ranges represent `[min, +inf)`. Multiplying by a negative
-      // constant `c` produces `(-inf, c * min]`, which `Range` cannot represent
-      // because `Range` requires a finite lower bound `min_`.
-      if (wraps(operand_range.min()) ||
-          (operand_range.IsBounded() ? wraps(*operand_range.max()) : is_neg)) {
+      // Check unbounded upper bound overflow against `type_max` and reject
+      // negative multipliers (`Range` requires a finite `min_` and cannot
+      // represent a negated unbounded interval; callers such as
+      // `TpuIndexedInstructionAnalyzer` and `kCompare` still treat unbounded
+      // ranges as potentially wrapping).
+      const ConstantValue type_max = TypeMax(instr->shape().element_type());
+      std::optional<ConstantValue> min =
+          operand_range.min().CheckedMul(single_value);
+      std::optional<ConstantValue> max =
+          operand_range.max().value_or(type_max).CheckedMul(single_value);
+      if (!min.has_value() || !max.has_value() ||
+          (!operand_range.IsBounded() && is_neg)) {
         return Range{};
       }
       // When multiplying with a constant, min, max, and step are all
       // multiplied by the single value.
-      ConstantValue min = operand_range.min().mul(single_value);
       if (operand_range.IsBounded()) {
-        ConstantValue max = operand_range.max()->mul(single_value);
         if (is_neg) {
           std::swap(min, max);
         }
         if (!operand_range.IsStepKnown()) {
-          return RecordAndReturnRange(Range{min, max, operand_range.IsLinear()},
-                                      instr, known_ranges);
+          return RecordAndReturnRange(
+              Range{*min, *max, operand_range.IsLinear()}, instr, known_ranges);
         }
         ConstantValue step = operand_range.step()->mul(
             is_neg ? ConstantValue::GetZero(64, true).sub(single_value)
@@ -312,12 +360,12 @@ Range RecursivelyIdentifyRange(
           step = ConstantValue::GetOne(/*bitwidth=*/64, /*is_signed=*/true);
         }
         return RecordAndReturnRange(
-            Range{min, max, step, operand_range.IsLinear()}, instr,
+            Range{*min, *max, step, operand_range.IsLinear()}, instr,
             known_ranges);
       }
       if (!operand_range.IsStepKnown()) {
         return RecordAndReturnRange(
-            Range{min, std::nullopt, operand_range.IsLinear()}, instr,
+            Range{*min, std::nullopt, operand_range.IsLinear()}, instr,
             known_ranges);
       }
       ConstantValue step = operand_range.step()->mul(single_value);
@@ -326,7 +374,7 @@ Range RecursivelyIdentifyRange(
         step = ConstantValue::GetOne(/*bitwidth=*/64, /*is_signed=*/true);
       }
       return RecordAndReturnRange(
-          Range{min, std::nullopt, step, operand_range.IsLinear()}, instr,
+          Range{*min, std::nullopt, step, operand_range.IsLinear()}, instr,
           known_ranges);
     }
     case HloOpcode::kSelect: {
@@ -355,45 +403,47 @@ Range RecursivelyIdentifyRange(
         return Range{};
       }
       VLOG(5) << "Handling Subtract";
-      Range lhs = RecursivelyIdentifyRange(instr->operand(0), known_ranges,
-                                           dataflow_analysis);
-      Range rhs = RecursivelyIdentifyRange(instr->operand(1), known_ranges,
-                                           dataflow_analysis);
+      Range lhs = NormalizeRangeToType(
+          RecursivelyIdentifyRange(instr->operand(0), known_ranges,
+                                   dataflow_analysis),
+          instr->shape().element_type());
+      Range rhs = NormalizeRangeToType(
+          RecursivelyIdentifyRange(instr->operand(1), known_ranges,
+                                   dataflow_analysis),
+          instr->shape().element_type());
       VLOG(5) << "Returned Rhs: " << rhs.ToString()
               << " Lhs: " << lhs.ToString();
       if (lhs.IsEmpty() || rhs.IsEmpty()) {
         return Range{};
       }
-      if (lhs.IsBounded() && rhs.IsBounded()) {
-        ConstantValue min = lhs.min().sub(rhs.max().value());
-        ConstantValue max = lhs.max()->sub(rhs.min());
-        if (max.lt(min)) {
-          VLOG(5) << "Subtract wrapped";
-          return Range{};
-        }
-        return RecordAndReturnRange(
-            Range{min, max, FindStepForBinaryOp(lhs, rhs),
-                  lhs.IsLinear() && rhs.IsLinear()},
-            instr, known_ranges);
-      } else if (lhs.IsBounded()) {  // bounded - unbounded -> Empty range
-        VLOG(5) << "Subtract unbounded from bounded is not represntable with a "
-                   "range";
+      if (!rhs.IsBounded()) {
+        VLOG(5) << "Subtract unbounded from bounded is not representable with "
+                   "a range";
         return Range{};
-      } else {  // unbounded - bounded -> Unbounded range
-        ConstantValue min = lhs.min().sub(rhs.max().value());
-        return RecordAndReturnRange(
-            Range{min, std::nullopt, FindStepForBinaryOp(lhs, rhs),
-                  lhs.IsLinear() && rhs.IsLinear()},
-            instr, known_ranges);
       }
+      const ConstantValue type_max = TypeMax(instr->shape().element_type());
+      std::optional<ConstantValue> min = lhs.min().CheckedSub(*rhs.max());
+      std::optional<ConstantValue> max =
+          lhs.max().value_or(type_max).CheckedSub(rhs.min());
+      if (!min.has_value() || !max.has_value()) {
+        VLOG(5) << "Subtract wrapped";
+        return Range{};
+      }
+      return RecordAndReturnRange(
+          Range{*min, lhs.IsBounded() ? max : std::nullopt,
+                FindStepForBinaryOp(lhs, rhs),
+                lhs.IsLinear() && rhs.IsLinear()},
+          instr, known_ranges);
     }
     case HloOpcode::kNegate: {
       if (!instr->shape().AreAllLeavesIntegers()) {
         return Range{};
       }
 
-      Range operand_range = RecursivelyIdentifyRange(
-          instr->operand(0), known_ranges, dataflow_analysis);
+      Range operand_range = NormalizeRangeToType(
+          RecursivelyIdentifyRange(instr->operand(0), known_ranges,
+                                   dataflow_analysis),
+          instr->shape().element_type());
       if (operand_range.IsEmpty()) {
         return Range{};
       }
@@ -402,27 +452,27 @@ Range RecursivelyIdentifyRange(
       ConstantValue zero = ConstantValue::GetZero(
           operand_range.min().GetBitwidth(), operand_range.min().IsSigned());
 
-      // If it is a constant/single value, negate it directly
-      if (operand_range.IsSingleValue()) {
-        ConstantValue negated_val = zero.sub(operand_range.min());
-        return RecordAndReturnRange(
-            Range{negated_val, negated_val,
-                  ConstantValue::GetOne(/*bitwidth=*/1, /*is_signed=*/false),
-                  /*is_linear=*/true},
-            instr, known_ranges);
-      }
-
       // If it is a bounded range [min, max], the negated range is [-max, -min]
       if (operand_range.IsBounded()) {
-        ConstantValue new_min = zero.sub(operand_range.max().value());
-        ConstantValue new_max = zero.sub(operand_range.min());
+        std::optional<ConstantValue> new_min =
+            zero.CheckedSub(*operand_range.max());
+        std::optional<ConstantValue> new_max =
+            zero.CheckedSub(operand_range.min());
+        if (!new_min.has_value() || !new_max.has_value()) {
+          return Range{};
+        }
 
-        // We drop the step calculation here (std::nullopt) to safely avoid
-        // bitwidth mismatches, the linearity flag is enough for the pipeliner.
+        // We drop the step calculation for ranges with multiple values to
+        // safely avoid bitwidth mismatches; the linearity flag is enough for
+        // the pipeliner.
+        std::optional<ConstantValue> step =
+            operand_range.IsSingleValue()
+                ? std::make_optional(ConstantValue::GetOne(/*bitwidth=*/1,
+                                                           /*is_signed=*/false))
+                : std::nullopt;
         return RecordAndReturnRange(
-            Range{new_min, new_max, /*step=*/std::nullopt,
-                  operand_range.IsLinear()},
-            instr, known_ranges);
+            Range{*new_min, *new_max, step, operand_range.IsLinear()}, instr,
+            known_ranges);
       }
 
       // XLA's Range class doesn't represent [-infinity, max] well,

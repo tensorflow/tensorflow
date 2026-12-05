@@ -40,5 +40,6 @@ XLA_INTRINSIC(Tanh, mlir::math::TanhOp)
 XLA_INTRINSIC(YnnExp, mlir::math::ExpOp)
 XLA_INTRINSIC(YnnLog, mlir::math::LogOp)
 XLA_INTRINSIC(YnnLog1p, mlir::math::Log1pOp)
+XLA_INTRINSIC(YnnPow, mlir::math::PowFOp)
 
 #undef XLA_INTRINSIC

@@ -37,7 +37,7 @@ limitations under the License.
 #include "xla/hlo/utils/hlo_query.h"
 #include "xla/hlo/utils/hlo_traversal.h"
 #include "xla/service/call_graph.h"
-#include "xla/service/gpu/ir_emission_utils.h"
+#include "xla/shape.h"
 #include "xla/shape_util.h"
 #include "xla/util.h"
 #include "xla/xla_data.pb.h"
@@ -57,6 +57,30 @@ using UseDefDataflowPath = absl::InlinedVector<HloInstruction*, 4>;
 
 // All dataflow paths flowing from a user to all definitions of its operands.
 using UseDefDataflowPaths = absl::InlinedVector<HloInstruction*, 8>;
+
+bool IsContiguousSliceShape(
+    const Shape& orig, const Shape& sliced,
+    std::optional<absl::Span<const int64_t>> slice_strides) {
+  std::optional<int64_t> sliced_dim;
+
+  for (auto dim : orig.layout().minor_to_major()) {
+    // All dimensions before the sliced one must be 1.
+    if (sliced_dim.has_value()) {
+      if (sliced.dimensions(dim) != 1) return false;
+    }
+
+    // We found sliced dimension, check that it's not a strided one, because it
+    // means that we can't take a contiguous slice.
+    if (sliced.dimensions(dim) < orig.dimensions(dim)) {
+      if (slice_strides.has_value() && slice_strides.value()[dim] != 1 &&
+          sliced.dimensions(dim) > 1) {
+        return false;
+      }
+      sliced_dim = dim;
+    }
+  }
+  return true;
+}
 
 using DataflowPathView = absl::Span<HloInstruction* const>;
 using DataflowPathsView = absl::Span<DataflowPathView>;
@@ -354,4 +378,25 @@ DefUseDataflowPaths GetSlicedUserPaths(const HloInstruction& instr,
 
   return sliced_user_paths;
 }
+
+bool IsContiguousSlice(const HloInstruction& instr) {
+  if (auto slice = DynCast<HloSliceInstruction>(&instr)) {
+    const Shape& full_shape = slice->operand(0)->shape();
+    const Shape& slice_shape = slice->shape();
+    return IsContiguousSliceShape(full_shape, slice_shape,
+                                  slice->slice_strides());
+
+  } else if (auto slice = DynCast<HloDynamicSliceInstruction>(&instr)) {
+    const Shape& full_shape = slice->operand(0)->shape();
+    const Shape& slice_shape = slice->shape();
+    return IsContiguousSliceShape(full_shape, slice_shape, std::nullopt);
+
+  } else if (auto slice = DynCast<HloDynamicUpdateSliceInstruction>(&instr)) {
+    const Shape& full_shape = slice->shape();
+    const Shape& slice_shape = slice->update()->shape();
+    return IsContiguousSliceShape(full_shape, slice_shape, std::nullopt);
+  }
+  return false;
+}
+
 }  // namespace xla::gpu

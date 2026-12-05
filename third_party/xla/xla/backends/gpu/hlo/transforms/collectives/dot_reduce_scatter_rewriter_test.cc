@@ -16,6 +16,7 @@ limitations under the License.
 #include "xla/backends/gpu/hlo/transforms/collectives/dot_reduce_scatter_rewriter.h"
 
 #include <initializer_list>
+#include <string>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
@@ -77,6 +78,89 @@ TEST_F(DotReduceScatterRewriterTest, SharesActivationExchangeAcrossGradients) {
     EXPECT_NE(op->opcode(), HloOpcode::kReduceScatter);
   }
   EXPECT_EQ(exchanges, 1);
+}
+
+class DotReduceScatterRewriterTypeTest
+    : public DotReduceScatterRewriterTest,
+      public ::testing::WithParamInterface<absl::string_view> {};
+
+TEST_P(DotReduceScatterRewriterTypeTest, PreservesFloatingPointTypes) {
+  const auto hlo = absl::StrReplaceAll(kGradients, {{"bf16", GetParam()}});
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo));
+  auto* entry = module->entry_computation();
+  const auto element_type =
+      entry->root_instruction()->operand(0)->shape().element_type();
+  ASSERT_OK_AND_ASSIGN(bool changed,
+                       RunHloPass(DotReduceScatterRewriter(), module.get()));
+  ASSERT_TRUE(changed);
+  for (const HloInstruction* op : entry->instructions()) {
+    if (op->shape().IsArray()) {
+      EXPECT_EQ(op->shape().element_type(), element_type) << op->name();
+    }
+    EXPECT_NE(op->opcode(), HloOpcode::kReduceScatter);
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    FloatingPoint, DotReduceScatterRewriterTypeTest,
+    ::testing::Values("f16", "f32", "f64"),
+    [](const ::testing::TestParamInfo<absl::string_view>& info) {
+      return std::string(info.param);
+    });
+
+TEST_F(DotReduceScatterRewriterTest, SkipsIntegerDots) {
+  const auto hlo = absl::StrReplaceAll(kGradients, {{"bf16", "s32"}});
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo));
+  ASSERT_OK_AND_ASSIGN(bool changed,
+                       RunHloPass(DotReduceScatterRewriter(), module.get()));
+  EXPECT_FALSE(changed);
+}
+
+TEST_F(DotReduceScatterRewriterTest, SkipsMixedPrecisionDot) {
+  constexpr char kHlo[] = R"hlo(
+HloModule mixed_precision, num_partitions=2
+
+sum {
+  a = f32[] parameter(0)
+  b = f32[] parameter(1)
+  ROOT c = f32[] add(a, b)
+}
+ENTRY main {
+  x = bf16[9,4,4096] parameter(0)
+  g = bf16[9,4,4096] parameter(1)
+  d = f32[9,4096,4096] dot(x, g), lhs_batch_dims={0}, rhs_batch_dims={0},
+    lhs_contracting_dims={1}, rhs_contracting_dims={1}
+  ROOT r = f32[9,2048,4096] reduce-scatter(d), dimensions={1},
+    replica_groups={{0,1}}, channel_id=1, use_global_device_ids=true, to_apply=sum
+})hlo";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
+  ASSERT_OK_AND_ASSIGN(bool changed,
+                       RunHloPass(DotReduceScatterRewriter(), module.get()));
+  EXPECT_FALSE(changed);
+}
+
+TEST_F(DotReduceScatterRewriterTest, SkipsVariadicReduceScatter) {
+  constexpr char kHlo[] = R"hlo(
+HloModule variadic, num_partitions=2
+
+sum {
+  a = f32[] parameter(0)
+  b = f32[] parameter(1)
+  ROOT c = f32[] add(a, b)
+}
+ENTRY main {
+  x = f32[9,4,4096] parameter(0)
+  g = f32[9,4,4096] parameter(1)
+  d = f32[9,4096,4096] dot(x, g), lhs_batch_dims={0}, rhs_batch_dims={0},
+    lhs_contracting_dims={1}, rhs_contracting_dims={1}
+  ROOT r = (f32[9,2048,4096], f32[9,2048,4096]) reduce-scatter(d, d),
+    dimensions={1}, replica_groups={{0,1}}, channel_id=1,
+    use_global_device_ids=true, to_apply=sum
+})hlo";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
+  ASSERT_OK_AND_ASSIGN(bool changed,
+                       RunHloPass(DotReduceScatterRewriter(), module.get()));
+  EXPECT_FALSE(changed);
 }
 
 TEST_F(DotReduceScatterRewriterTest, UsesSeparateExchangesForSelfDot) {
@@ -390,15 +474,15 @@ TEST_F(DotReduceScatterRewriterTest, RequiresBandwidthSizedBatchedGradient) {
 HloModule product, num_partitions=2
 
 sum {
-  a = bf16[] parameter(0)
-  b = bf16[] parameter(1)
-  ROOT c = bf16[] add(a,b)
+  a = $7[] parameter(0)
+  b = $7[] parameter(1)
+  ROOT c = $7[] add(a,b)
 }
 ENTRY main {
-  x = bf16[$0,$1,$2] parameter(0)
-  g = bf16[$0,$1,$3] parameter(1)
-  d = bf16[$0,$2,$3] dot(x,g), lhs_batch_dims={0}, rhs_batch_dims={0}, lhs_contracting_dims={1}, rhs_contracting_dims={1}
-  ROOT r = bf16[$0,$4,$5] reduce-scatter(d), dimensions={$6}, replica_groups={{0,1}}, channel_id=1, use_global_device_ids=true, to_apply=sum
+  x = $7[$0,$1,$2] parameter(0)
+  g = $7[$0,$1,$3] parameter(1)
+  d = $7[$0,$2,$3] dot(x,g), lhs_batch_dims={0}, rhs_batch_dims={0}, lhs_contracting_dims={1}, rhs_contracting_dims={1}
+  ROOT r = $7[$0,$4,$5] reduce-scatter(d), dimensions={$6}, replica_groups={{0,1}}, channel_id=1, use_global_device_ids=true, to_apply=sum
 })";
   struct Case {
     int batch;
@@ -407,10 +491,16 @@ ENTRY main {
     int rhs_features;
     int scatter_axis;
     bool should_rewrite;
+    absl::string_view type = "bf16";
   };
   for (const Case test : {
            Case{1, 4, 32768, 32768, 1, false},  // Singleton batch.
            Case{8, 4, 4096, 4096, 1, false},    // Just below 128 MiB saved.
+           Case{8, 4, 4096, 4096, 1, false, "f16"},
+           Case{8, 4, 4096, 4096, 1, true, "f32"},
+           Case{8, 4, 4096, 4096, 1, true, "f64"},
+           Case{4, 4, 4096, 4096, 1, false, "f32"},  // 127.625 MiB saved.
+           Case{4, 4, 4096, 4096, 1, true, "f64"},   // 255.25 MiB saved.
            Case{9, 4, 4096, 4096, 1, true},
            Case{128, 256, 3072, 3072, 1, true},  // Exactly 75% less traffic.
            Case{128, 257, 3072, 3072, 1, false},
@@ -422,7 +512,7 @@ ENTRY main {
         kProduct, test.batch, test.tokens, test.lhs_features, test.rhs_features,
         test.scatter_axis == 1 ? test.lhs_features / 2 : test.lhs_features,
         test.scatter_axis == 2 ? test.rhs_features / 2 : test.rhs_features,
-        test.scatter_axis);
+        test.scatter_axis, test.type);
     SCOPED_TRACE(hlo);
     ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo));
     ASSERT_OK_AND_ASSIGN(bool changed,

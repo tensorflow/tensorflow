@@ -20,22 +20,31 @@ limitations under the License.
 #include <limits>
 #include <memory>
 #include <optional>
+#include <string>
 #include <utility>
 #include <vector>
 
+#include "absl/algorithm/container.h"
 #include "absl/container/inlined_vector.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
+#include "absl/status/status.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/str_join.h"
 #include "absl/strings/string_view.h"
+#include "absl/strings/substitute.h"
 #include "absl/types/span.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/SmallVector.h"
 #include "xla/backends/gpu/hlo/analysis/reduction_utils.h"
 #include "xla/codegen/hlo_fusion_spec.h"
 #include "xla/codegen/ir_emission_utils.h"
+#include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_instruction.h"
+#include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/utils/hlo_traversal.h"
+#include "xla/permutation_util.h"
 #include "xla/primitive_util.h"
 #include "xla/service/decision.h"
 #include "xla/service/gpu/backend_configs.pb.h"
@@ -43,11 +52,33 @@ limitations under the License.
 #include "xla/shape.h"
 #include "xla/shape_util.h"
 #include "xla/stream_executor/device_description.h"
+#include "xla/util.h"
 #include "xla/xla_data.pb.h"
 
 namespace xla {
 namespace gpu {
 namespace {
+
+// If a dimensions is smaller than this, untiled transposition may be more
+// efficient.
+constexpr int64_t kMinDimensionToTransposeTiled = 16;
+// But if both swap dimensions are larger than 'kMinDimensionToTransposeTiled2',
+// and the product of the dimensions to be swapped is larger than
+// 'kMinTotalDimensionsToTransposeTiled', tiled transposition may be more
+// efficient.
+constexpr int64_t kMinDimensionToTransposeTiled2 = 8;
+constexpr int64_t kMinTotalDimensionsToTransposeTiled = 64 * 128;
+// As the amount of shared memory is limited, we need to make sure that we don't
+// detect 102 transposes that would require too much bytes for the most minor
+// dimension.
+constexpr int64_t kMaxBitsInMostMinorDimension = 8 * 8;
+
+// Returns true if the given transpose can be emitted using the packed emitter.
+bool CanEmitPackedTranspose(const TransposeDescription& desc) {
+  // TransposeDescription is normalized by construction.
+  PackedTransposeDescription spec(desc);
+  return GetPackedTransposeTileSizes(spec).ok();
+}
 
 // Returns a description of a transpose hero, that is compatible with all roots.
 //
@@ -424,6 +455,285 @@ const HloInstruction* HloFusionAnalysis::FindHeroReduction() const {
     }
   }
   LOG(FATAL) << "Did not find a hero reduction";
+}
+
+bool IsRaggedDotTritonFusion(const HloInstruction& instr) {
+  if (instr.opcode() != HloOpcode::kFusion ||
+      instr.fusion_kind() != HloInstruction::FusionKind::kCustom) {
+    return false;
+  }
+  absl::StatusOr<GpuBackendConfig> gpu_config =
+      instr.backend_config<GpuBackendConfig>();
+  if (!gpu_config.ok() ||
+      gpu_config->fusion_backend_config().kind() != kTritonFusionKind) {
+    return false;
+  }
+  return absl::c_any_of(instr.fused_instructions_computation()->instructions(),
+                        HloPredicateIsOp<HloOpcode::kRaggedDot>);
+}
+
+int GetBitwidth(PrimitiveType type) {
+  if (type == PRED) {
+    return 8;
+  }
+  return primitive_util::BitWidth(type);
+}
+
+absl::StatusOr<NormalizedTranspose> GetNormalizedLogicalTransposeShape(
+    const Shape& input_shape, const Shape& output_shape,
+    absl::Span<int64_t const> dimensions) {
+  if (!input_shape.has_layout() || !output_shape.has_layout()) {
+    return FailedPrecondition(
+        "Transpose normalization requires input and output shapes to have "
+        "layouts.");
+  }
+
+  // Map non-degenerate input dims to physical major-to-minor indices.
+  const int64_t rank = dimensions.size();
+  absl::InlinedVector<int64_t, 4> in_phys(rank, -1);
+  int64_t num_in_dims = 0;
+  for (int64_t i = rank - 1; i >= 0; --i) {
+    int64_t dim = input_shape.layout().minor_to_major(i);
+    if (input_shape.dimensions(dim) != 1) {
+      in_phys[dim] = num_in_dims++;
+    }
+  }
+
+  // Build dimensions and permutation between physical input and output layouts,
+  // merging dimensions that are consecutive in both physical layouts.
+  // The permutation will have gaps for merged dimensions; we fix them up below.
+  NormalizedTranspose ret;
+  int64_t mergeable_in_dim = -1;
+  for (int64_t i = rank - 1; i >= 0; --i) {
+    int64_t dim = output_shape.layout().minor_to_major(i);
+    int64_t size = output_shape.dimensions(dim);
+    if (size == 1) {
+      continue;
+    }
+    int64_t in_dim = in_phys[dimensions[dim]];
+    if (in_dim == mergeable_in_dim) {
+      ret.dimensions.back() *= size;
+    } else {
+      ret.dimensions.push_back(size);
+      ret.permutation.push_back(in_dim);
+    }
+    mergeable_in_dim = in_dim + 1;
+  }
+
+  // This can only happen when all dimensions are == 1 or the shape is scalar.
+  if (ret.dimensions.empty()) {
+    ret.dimensions = {1};
+    ret.permutation = {0};
+    return ret;
+  }
+
+  // Close the gaps in `ret.permutation` into 0..N-1; merged dimensions will
+  // equal -1 in `in_to_out`.
+  absl::InlinedVector<int64_t, 4> in_to_out(num_in_dims, -1);
+  for (int64_t j = 0; j < ret.permutation.size(); ++j) {
+    in_to_out[ret.permutation[j]] = j;
+  }
+  int64_t next = 0;
+  for (int64_t j : in_to_out) {
+    if (j >= 0) {
+      ret.permutation[j] = next++;
+    }
+  }
+  return ret;
+}
+
+std::optional<TransposeDescription> GetDescriptionForTiledTransposeEmitter(
+    const HloInstruction& hero) {
+  if (hero.opcode() != HloOpcode::kTranspose) {
+    return std::nullopt;
+  }
+
+  absl::StatusOr<NormalizedTranspose> normalized =
+      GetNormalizedLogicalTransposeShape(hero.operand(0)->shape(), hero.shape(),
+                                         hero.dimensions());
+  if (!normalized.ok()) {
+    return std::nullopt;
+  }
+  const auto& [normalized_dims, normalized_permutation] = *normalized;
+  auto normalized_operand_dims =
+      Permute(normalized_dims, InversePermutation(normalized_permutation));
+  // A real transpose needs at least 2 transpose dimensions.
+  if (normalized_permutation.size() < 2) {
+    return std::nullopt;
+  }
+  auto bit_width = GetBitwidth(hero.shape().element_type());
+  int64_t operand_most_minor_dim = normalized_operand_dims.back();
+
+  TransposeDescription desc{&hero, normalized_dims, normalized_permutation,
+                            /*shmem_usage=*/0};
+  if (CanEmitPackedTranspose(desc)) {
+    int64_t vector_size =
+        kBankBitwidth / GetBitwidth(hero.shape().element_type());
+    desc.shmem_usage =
+        kNumShmemBanks * (kBankBitwidth / 8) * kNumShmemBanks * vector_size;
+    return desc;
+  }
+  // Minor dimension is preserved.
+  if (normalized_permutation.back() == normalized_dims.size() - 1) {
+    operand_most_minor_dim =
+        normalized_operand_dims[normalized_dims.size() - 2];
+    if (bit_width * normalized_dims.back() <= kMaxBitsInMostMinorDimension &&
+        bit_width * normalized_dims.back() *
+                std::min(operand_most_minor_dim,
+                         normalized_dims[normalized_dims.size() - 2]) >=
+            8 * kMinDimensionToTransposeTiled) {
+      // Tile size for transposition.
+      int64_t shmem_usage_bytes =
+          CeilOfRatio(kNumShmemBanks * (kNumShmemBanks + 1LL) * bit_width *
+                          normalized_dims.back(),
+                      8LL);
+      return TransposeDescription{&hero, normalized_dims,
+                                  normalized_permutation, shmem_usage_bytes};
+    }
+  } else if ((operand_most_minor_dim >= kMinDimensionToTransposeTiled &&
+              normalized_dims.back() >= kMinDimensionToTransposeTiled) ||
+             (operand_most_minor_dim >= kMinDimensionToTransposeTiled2 &&
+              normalized_dims.back() >= kMinDimensionToTransposeTiled2 &&
+              operand_most_minor_dim * normalized_dims.back() >=
+                  kMinTotalDimensionsToTransposeTiled)) {
+    // TODO(b/415741994): TransposeEmitter is regressing for S4 when the last
+    // dimension is being transposed. The issue seems to be related to bank
+    // conflicts but a proper investigation is needed.
+    if (bit_width == 4) {
+      return std::nullopt;
+    }
+    int64_t shmem_usage_bytes =
+        CeilOfRatio(kNumShmemBanks * (kNumShmemBanks + 1LL) * bit_width, 8LL);
+    return TransposeDescription{&hero, normalized_dims, normalized_permutation,
+                                shmem_usage_bytes};
+  }
+  return std::nullopt;
+}
+
+PackedTransposeDescription::PackedTransposeDescription(
+    const TransposeDescription& description)
+    : transpose(Cast<HloTransposeInstruction>(description.instr)) {
+  permutation = llvm::to_vector<3>(description.permutation);
+  inv_permutation = llvm::to_vector<3>(InversePermutation(permutation));
+  canonical_output_shape = llvm::to_vector<3>(description.dimensions);
+  canonical_permutation = llvm::to_vector<3>(description.permutation);
+
+  // If the last dimension is transposed, add a size-1 B dimension.
+  if (canonical_permutation.back() != canonical_output_shape.size() - 1) {
+    canonical_permutation.push_back(canonical_output_shape.size());
+    canonical_output_shape.push_back(1);
+  }
+  // Insert size-1 A dimension if necessary.
+  auto rank = canonical_output_shape.size();
+  // We know that the second to last dimension needs to be transposed, as
+  // otherwise the TransposeDescription would not be normalized. Thus, the index
+  // of the last transposed dimension is always rank - 2.
+  if (canonical_permutation[rank - 3] != rank - 3) {
+    canonical_output_shape.insert(canonical_output_shape.begin() + rank - 2, 1);
+    for (auto& p : canonical_permutation) {
+      if (p > rank - 3) p++;
+    }
+    canonical_permutation.insert(canonical_permutation.begin() + rank - 2,
+                                 rank - 2);
+  }
+  canonical_inv_permutation =
+      llvm::to_vector<3>(InversePermutation(canonical_permutation));
+  canonical_input_shape = llvm::to_vector<3>(
+      Permute(canonical_output_shape, canonical_inv_permutation));
+}
+
+std::string PackedTransposeDescription::ToString() const {
+  return absl::Substitute(R"(
+transpose: $0
+canonical_input_shape: $1
+canonical_output_shape: $2
+canonical_permutation: $3
+canonical_inv_permutation: $4
+[T2, A, T1, B] = [$5, $6, $7, $8]
+)",
+                          transpose->ToString(),
+                          absl::StrJoin(canonical_input_shape, ","),
+                          absl::StrJoin(canonical_output_shape, ","),
+                          absl::StrJoin(canonical_permutation, ","),
+                          absl::StrJoin(canonical_inv_permutation, ","),
+                          dim_T2(), dim_A(), dim_T1(), dim_B());
+}
+
+absl::StatusOr<absl::InlinedVector<int64_t, 3>> GetPackedTransposeTileSizes(
+    const PackedTransposeDescription& spec) {
+  // Check the side outputs, etc.
+  int64_t bits_per_element = GetBitwidth(spec.elem_type());
+  if (bits_per_element >= kBankBitwidth) {
+    return absl::InvalidArgumentError("Element type is too large");
+  }
+  absl::InlinedVector<int64_t, 3> tile_sizes(spec.canonical_rank(), 1);
+  int64_t vector_size = kBankBitwidth / bits_per_element;
+
+  // The shmem size is `shmem_dim x shmem_dim`.
+  int64_t shmem_dim = kNumShmemBanks * vector_size;
+  int64_t tile_size_T1 = std::min(spec.dim_T1(), shmem_dim);
+  int64_t tile_size_A = std::min(spec.dim_A(), shmem_dim / tile_size_T1);
+  int64_t tile_size_T2 = std::min(spec.dim_T2(), shmem_dim);
+  int64_t populated_shmem_rows = tile_size_T2;
+  int64_t populated_shmem_cols = tile_size_A * tile_size_T1;
+
+  // Do not use the packed transpose if there are not enough populated rows or
+  // columns in shmem.
+  const int64_t kNumMinPopulatedRowsOrColumns = 10 * vector_size;
+  if (populated_shmem_cols < kNumMinPopulatedRowsOrColumns ||
+      populated_shmem_rows < kNumMinPopulatedRowsOrColumns) {
+    return absl::InvalidArgumentError("Not enough rows or columns in shmem");
+  }
+
+  // These divisibility constrains are too strict, we can do better.
+  if (spec.dim_B() != 1 || populated_shmem_rows % vector_size != 0 ||
+      populated_shmem_cols % vector_size != 0 ||
+      spec.dim_T2() % tile_size_T2 % vector_size != 0) {
+    return absl::InvalidArgumentError("The shape is not supported");
+  }
+  tile_sizes[spec.dim_T1_output_id()] = tile_size_T1;
+  tile_sizes[spec.dim_T2_output_id()] = tile_size_T2;
+  tile_sizes[spec.dim_A_id()] = tile_size_A;
+  return tile_sizes;
+}
+
+HloInstructionAdaptor FindNonTrivialHero(const HloInstructionAdaptor& instr) {
+  HloInstructionAdaptor hero = instr;
+
+  // Go up the chain of trivial element-wise(+bitcast, -copy) operations. Note
+  // that no memoization is needed due to number of operands constraints: we
+  // never have to revisit same nodes.
+  while (IsIntermediate(&hero.instruction(), /*allowed_operand_count=*/1) &&
+         hero.parent().ContainsInstruction(hero.GetOperand(0))) {
+    hero = hero.GetOperand(0);
+  }
+
+  // Try a bit harder to find a transpose or concat hero. The shared memory
+  // transpose and concat emitters also work if there are elementwise ops with
+  // more than 1 operand on the path between root and the root op.
+  auto is_transpose = [](const HloInstruction& node) {
+    return GetDescriptionForTiledTransposeEmitter(node).has_value();
+  };
+  if (auto transpose = FindHero(hero, std::move(is_transpose))) {
+    return *transpose;
+  }
+  auto is_concatenate = [](const HloInstruction& node) {
+    return node.opcode() == HloOpcode::kConcatenate;
+  };
+  if (auto concatenate = FindHero(hero, std::move(is_concatenate))) {
+    return *concatenate;
+  }
+  if (hero.opcode() != HloOpcode::kReduce) {
+    return instr;
+  }
+  return hero;
+}
+
+const HloInstruction& FindNonTrivialHero(const HloInstruction& instr) {
+  CHECK_NE(instr.opcode(), HloOpcode::kFusion);
+  auto fusion_adaptor = HloFusionAdaptor::ForComputation(instr.parent());
+  HloInstructionAdaptor instr_adaptor(instr, fusion_adaptor.get());
+  return FindNonTrivialHero(instr_adaptor).instruction();
 }
 
 }  // namespace gpu

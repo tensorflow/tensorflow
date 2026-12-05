@@ -44,6 +44,7 @@ limitations under the License.
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
 #include "xla/backends/gpu/hlo/analysis/gpu_fusible.h"
+#include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
 #include "xla/backends/gpu/hlo/utils/dot_utils.h"
 #include "xla/backends/gpu/libraries/cublas/gemm_config.h"
 #include "xla/codegen/xtile/xtile_config.pb.h"

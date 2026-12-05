@@ -140,6 +140,7 @@ cc_library(
         "@xla//xla:status_macros",
         "@xla//xla:util",
         "@xla//xla:xla_data_proto_cc",
+        "@xla//xla:xla_proto_cc",
         "@xla//xla/backends/cpu:buffer_allocation_info",
         "@xla//xla/backends/cpu:buffer_allocation_info_util",
         "@xla//xla/backends/cpu/codegen:symbol_name_util",

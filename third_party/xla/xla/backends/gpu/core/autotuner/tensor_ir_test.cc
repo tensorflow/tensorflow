@@ -26,6 +26,7 @@ limitations under the License.
 #include "xla/autotuning.pb.h"
 #include "xla/backends/core/autotuner/backend_config.pb.h"
 #include "xla/backends/core/autotuner/codegen_backend.h"
+#include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
