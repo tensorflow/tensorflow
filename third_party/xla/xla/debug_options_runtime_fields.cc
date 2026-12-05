@@ -79,6 +79,7 @@ constexpr int kRuntimeFields[] = {
     DebugOptions::kXlaGpuExecutableNumCommunicationStreamsFieldNumber,    // 487
     DebugOptions::                                                        //
     kXlaGpuExperimentalThunkBufferDebugModuleOutputsFieldNumber,          // 492
+    DebugOptions::kXlaCpuFtzFieldNumber,                                  // 493
     DebugOptions::kXlaGpuEnableAllocatorSpatialPartitioningFieldNumber,   // 494
     DebugOptions::                                                        //
     kXlaGpuEnableCollectivesCommandBufferFilterFieldNumber,               // 497
