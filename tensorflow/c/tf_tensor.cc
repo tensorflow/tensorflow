@@ -112,6 +112,12 @@ TF_Tensor* CreateTensor(TF_ManagedBuffer* buf, TF_DataType dtype,
   }
   return new TF_Tensor{new tensorflow::TensorInterface(std::move(ret))};
 }
+
+ABSL_ATTRIBUTE_NO_SANITIZE_CFI void InvokeDeallocator(
+    void (*deallocator)(void* data, size_t len, void* arg), void* data,
+    size_t len, void* arg) {
+  deallocator(data, len, arg);
+}
 }  // namespace
 
 TF_Tensor* TF_AllocateTensor(TF_DataType dtype, const int64_t* dims,
@@ -131,10 +137,10 @@ TF_Tensor* TF_AllocateTensor(TF_DataType dtype, const int64_t* dims,
   return CreateTensor(buf, dtype, dims, num_dims, len);
 }
 
-ABSL_ATTRIBUTE_NO_SANITIZE_CFI TF_Tensor* TF_NewTensor(
-    TF_DataType dtype, const int64_t* dims, int num_dims, void* data,
-    size_t len, void (*deallocator)(void* data, size_t len, void* arg),
-    void* deallocator_arg) {
+TF_Tensor* TF_NewTensor(TF_DataType dtype, const int64_t* dims, int num_dims,
+                        void* data, size_t len,
+                        void (*deallocator)(void* data, size_t len, void* arg),
+                        void* deallocator_arg) {
   TF_ManagedBuffer* buf = nullptr;
   if (dtype != TF_STRING && dtype != TF_RESOURCE &&
       tensorflow::DataTypeCanUseMemcpy(
@@ -155,7 +161,7 @@ ABSL_ATTRIBUTE_NO_SANITIZE_CFI TF_Tensor* TF_NewTensor(
                                /*owns_memory=*/true);
     std::memcpy(buf->data(), data, len);
     // Free the original buffer.
-    deallocator(data, len, deallocator_arg);
+    InvokeDeallocator(deallocator, data, len, deallocator_arg);
   } else {
     buf = new TF_ManagedBuffer(data, len, deallocator, deallocator_arg,
                                /*owns_memory=*/false);
