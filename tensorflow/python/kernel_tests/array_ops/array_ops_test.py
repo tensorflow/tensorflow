@@ -2576,6 +2576,40 @@ class SortedSearchTest(test_util.TensorFlowTestCase):
           )
           self.assertAllEqual(expected, actual)
 
+  def testMismatchedLeadingDimensions(self):
+    # Includes shapes whose leading dimensions have the same number of elements.
+    for sorted_sequence_shape, values_shape in (
+        ([1, 2], [1]),
+        ([2], [1, 1]),
+        ([2, 1, 3], [2, 4]),
+        ([2, 3], [3, 3]),
+        ([2, 3], []),
+    ):
+      for side in ("left", "right"):
+        with self.subTest(
+            sorted_sequence_shape=sorted_sequence_shape,
+            values_shape=values_shape,
+            side=side,
+        ):
+          with self.assertRaisesRegex(ValueError, "leading dimensions"):
+            array_ops.searchsorted(
+                array_ops.zeros(sorted_sequence_shape),
+                array_ops.zeros(values_shape),
+                side=side,
+            )
+
+  def testUnknownLeadingDimensions(self):
+
+    @def_function.function
+    def search():
+      sorted_sequence = array_ops.placeholder_with_default(
+          [[0.0, 2.0], [1.0, 3.0]], shape=[None, None]
+      )
+      values = array_ops.placeholder_with_default([[1.0], [2.0]], shape=None)
+      return array_ops.searchsorted(sorted_sequence, values)
+
+    self.assertAllEqual(self.evaluate(search()), [[1], [1]])
+
   def testInvalidValuesLowerBound(self):
     arg_0_tensor = random_ops.random_uniform([3, 3], dtype=dtypes.float32)
     arg_0 = array_ops.identity(arg_0_tensor)

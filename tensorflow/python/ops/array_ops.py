@@ -6178,9 +6178,19 @@ def searchsorted(sorted_sequence,
                 If the total size of `values` exceeds `2^31 - 1` elements.
                 If the first `N-1` dimensions of the two tensors don't match.
   """
+  sorted_sequence = ops.convert_to_tensor(
+      sorted_sequence, name="sorted_sequence")
   sequence_size = shape_internal(sorted_sequence)[-1]
   values = ops.convert_to_tensor(values, name="values")
   values_shape = shape_internal(values)
+
+  # The op only compares the number of rows after the leading dimensions are
+  # flattened, so check the dimensions themselves where they are known.
+  if not sorted_sequence.shape[:-1].is_compatible_with(values.shape[:-1]):
+    raise ValueError(
+        "The leading dimensions of `sorted_sequence` and `values` must match. "
+        f"Received: `sorted_sequence.shape` = {sorted_sequence.shape}, "
+        f"`values.shape` = {values.shape}.")
 
   if values.shape.rank == 0:
     values = expand_dims(values, 0)
