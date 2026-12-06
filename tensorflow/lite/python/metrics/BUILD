@@ -14,7 +14,7 @@
 # ==============================================================================
 
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
-load("//tensorflow:pytype.default.bzl", "pytype_strict_library")
+load("@xla//third_party/rules_python/python:py_library.bzl", "py_library")
 load("//tensorflow:tensorflow.bzl", "py_test")
 load("//tensorflow:tensorflow.default.bzl", "get_compatible_with_portable", "if_portable", "pybind_extension")
 
@@ -67,9 +67,10 @@ pybind_extension(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "metrics_wrapper",
     srcs = ["wrapper/metrics_wrapper.py"],
+    type_checking = True,
     deps = [
         ":_pywrap_tensorflow_lite_metrics_wrapper",
         "//tensorflow/compiler/mlir/lite/metrics:converter_error_data_proto_py",
@@ -92,10 +93,11 @@ py_test(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "metrics_interface",
     srcs = ["metrics_interface.py"],
     compatible_with = get_compatible_with_portable(),
+    type_checking = True,
     visibility = ["//tensorflow/lite/tools/pip_package:__subpackages__"],
 )
 
@@ -112,10 +114,11 @@ genrule(
     compatible_with = get_compatible_with_portable(),
 )
 
-pytype_strict_library(
+py_library(
     name = "metrics",
     srcs = ["metrics.py"],
     compatible_with = get_compatible_with_portable(),
+    type_checking = True,
     visibility = ["//tensorflow/lite:__subpackages__"],
     deps = if_portable(
         if_false = [
