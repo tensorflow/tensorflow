@@ -504,6 +504,7 @@ cc_library(
         "expansions/*spmd_expander.h",
         "expansions/*spmd_expander_v2.h",
     ]),
+    features = ["-libcxx_bounded_iterator_assertions"],
     deps = [
         ":collectives",
         ":device_utils",
