@@ -38,8 +38,13 @@ TfLiteStatus IsUnaryOpSupported(const TfLiteRegistration* registration,
   TF_LITE_ENSURE_EQ(context, node->inputs->size, 1);
   TF_LITE_ENSURE_EQ(context, node->outputs->size, 1);
 
-  const TfLiteTensor& input = context->tensors[node->inputs->data[0]];
-  const TfLiteTensor& output = context->tensors[node->outputs->data[0]];
+  const int input_idx = node->inputs->data[0];
+  const int output_idx = node->outputs->data[0];
+  TF_LITE_ENSURE(context, input_idx >= 0);
+  TF_LITE_ENSURE(context, output_idx >= 0);
+
+  const TfLiteTensor& input = context->tensors[input_idx];
+  const TfLiteTensor& output = context->tensors[output_idx];
 
   TF_LITE_ENSURE(context, IsTensorSupported(input));
   TF_LITE_ENSURE(context, IsTensorSupported(output));
@@ -63,14 +68,24 @@ TfLiteStatus IsUnaryOpSupported(const TfLiteRegistration* registration,
   }
 
   if (op == ynn_unary_convert) {
-    // Reject constant inputs to allow TFLite caching optimization.
-    TF_LITE_ENSURE_MSG(context, !IsConstant(input, options.static_shape),
+    // Reject constant inputs (including PersistentRo) to allow TFLite caching
+    // optimization.
+    TF_LITE_ENSURE_MSG(context, !IsConstant(input, /*allow_prepare=*/true),
                        "Constant input for convert is not supported");
+    // TFLite CAST operates on raw values without applying quantization
+    // scale/zero_point, whereas DefineDecomposedUnaryNode dequantizes and
+    // quantizes quantized tensors.
+    TF_LITE_ENSURE_MSG(context, !IsQuantized(input) && !IsQuantized(output),
+                       "Quantized convert is not supported");
     // YNNPACK convert to integer uses rounding, but TFLite Cast expects
     // truncation. Reject all float-to-integer conversions.
-    if ((input.type == kTfLiteFloat32 || input.type == kTfLiteFloat16) &&
-        (output.type == kTfLiteInt32 || output.type == kTfLiteInt8 ||
-         output.type == kTfLiteUInt8 || output.type == kTfLiteInt16)) {
+    const bool is_float_input =
+        input.type == kTfLiteFloat32 || input.type == kTfLiteFloat16 ||
+        input.type == kTfLiteBFloat16 || input.type == kTfLiteFloat64;
+    const bool is_int_output =
+        output.type == kTfLiteInt32 || output.type == kTfLiteInt8 ||
+        output.type == kTfLiteUInt8 || output.type == kTfLiteInt16;
+    if (is_float_input && is_int_output) {
       TF_LITE_ENSURE_MSG(context, false,
                          "Float to integer conversion is not supported");
     }
