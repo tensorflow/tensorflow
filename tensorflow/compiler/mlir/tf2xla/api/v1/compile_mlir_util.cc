@@ -41,7 +41,6 @@ limitations under the License.
 #include "llvm/Support/LogicalResult.h"
 #include "llvm/Support/raw_ostream.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"  // from @llvm-project
-#include "mlir/Dialect/Shape/IR/Shape.h"  // from @llvm-project
 #include "mlir/Dialect/Tensor/IR/Tensor.h"  // from @llvm-project
 #include "mlir/IR/Attributes.h"  // from @llvm-project
 #include "mlir/IR/BuiltinOps.h"  // from @llvm-project
@@ -57,26 +56,21 @@ limitations under the License.
 #include "mlir/Transforms/Passes.h"  // from @llvm-project
 #include "stablehlo/dialect/Base.h"  // from @stablehlo
 #include "tensorflow/compiler/mlir/quantization/stablehlo/passes/bridge/passes.h"
-#include "tensorflow/compiler/mlir/tensorflow/dialect_registration.h"
-#include "tensorflow/compiler/mlir/tensorflow/ir/tf_executor.h"
 #include "tensorflow/compiler/mlir/tensorflow/ir/tf_ops.h"
 #include "tensorflow/compiler/mlir/tensorflow/ir/tf_types.h"
 #include "tensorflow/compiler/mlir/tensorflow/transforms/passes.h"
 #include "tensorflow/compiler/mlir/tensorflow/transforms/shape_inference.h"
-#include "tensorflow/compiler/mlir/tensorflow/translate/import_model.h"
 #include "tensorflow/compiler/mlir/tensorflow/translate/mlir_roundtrip_flags.h"
 #include "tensorflow/compiler/mlir/tensorflow/utils/bridge_logger.h"
 #include "tensorflow/compiler/mlir/tensorflow/utils/convert_tensor.h"
 #include "tensorflow/compiler/mlir/tensorflow/utils/convert_type.h"
 #include "tensorflow/compiler/mlir/tensorflow/utils/data_dumper_logger_config.h"
-#include "tensorflow/compiler/mlir/tensorflow/utils/deserialize_mlir_module_utils.h"
 #include "tensorflow/compiler/mlir/tensorflow/utils/dump_mlir_util.h"
 #include "tensorflow/compiler/mlir/tensorflow/utils/dynamic_shape_utils.h"
 #include "tensorflow/compiler/mlir/tensorflow/utils/error_util.h"
 #include "tensorflow/compiler/mlir/tensorflow/utils/serialize_mlir_module_utils.h"
 #include "tensorflow/compiler/mlir/tensorflow/utils/translate_utils.h"
 #include "tensorflow/compiler/mlir/tensorflow/utils/xla_sharding_util.h"
-#include "tensorflow/compiler/mlir/tf2xla/api/v2/graph_to_tf_executor.h"
 #include "tensorflow/compiler/mlir/tf2xla/internal/mlir_pass_instrumentation.h"
 #include "tensorflow/compiler/mlir/tf2xla/internal/passes/lowering_passes.h"
 #include "tensorflow/compiler/mlir/tf2xla/transforms/passes.h"
@@ -89,7 +83,6 @@ limitations under the License.
 #include "xla/hlo/translate/mhlo_to_hlo/layout_util.h"
 #include "xla/hlo/translate/mhlo_to_hlo/mlir_hlo_to_hlo.h"
 #include "xla/hlo/translate/mhlo_to_hlo/type_to_shape.h"
-#include "xla/hlo/translate/register.h"
 #include "xla/mlir_hlo/mhlo/IR/hlo_ops.h"
 #include "xla/mlir_hlo/mhlo/transforms/passes.h"
 #include "xla/mlir_hlo/stablehlo_ext/transforms/passes.h"
@@ -98,13 +91,9 @@ limitations under the License.
 #include "xla/tsl/platform/errors.h"
 #include "xla/tsl/platform/statusor.h"
 #include "xla/xla_data.pb.h"
-#include "tensorflow/core/framework/graph_debug_info.pb.h"
 #include "tensorflow/core/framework/tensor_shape.h"
 #include "tensorflow/core/framework/types.pb.h"
 #include "tensorflow/core/platform/error_payloads.h"
-#include "tensorflow/core/platform/errors.h"
-#include "tensorflow/core/platform/logging.h"
-#include "tensorflow/core/platform/status.h"
 #include "tensorflow/core/protobuf/core_platform_payloads.pb.h"
 #include "tensorflow/core/tpu/tpu_defs.h"
 #include "tensorflow/core/util/debug_data_dumper.h"
@@ -347,11 +336,6 @@ void GetInputMappingForMlir(int num_inputs, std::vector<int>* input_mapping) {
   std::iota(input_mapping->begin(), input_mapping->end(), 0);
 }
 
-static void RegisterDialects(mlir::DialectRegistry& registry) {
-  mlir::RegisterAllTensorFlowDialects(registry);
-  xla::RegisterMlirToHloDependentDialects(registry);
-}
-
 // Checks if functions can be inlined after TF -> HLO legalization. Currently
 // TPU's are supported, to follow the behavior of inlining functions via the
 // Graph based bridge in the TPUCompile op kernel.
@@ -361,15 +345,12 @@ bool CanInlineFunctionsPostLegalization(llvm::StringRef device_type) {
 
 // These passes are grouped together and must run in this specific order.
 void AddLegalizationPasses(mlir::OpPassManager& pm, bool legalize_chlo,
-                           llvm::StringRef device_type, bool enable_op_fallback,
-                           bool lower_to_xla_hlo) {
+                           llvm::StringRef device_type, bool lower_to_xla_hlo) {
   if (lower_to_xla_hlo) {
     // Lower TF quant ops and types to MHLO int.
     mlir::quant::stablehlo::AddQuantizationLoweringPasses(pm);
 
-    pm.addPass(mlir::mhlo::createLegalizeTFPass(
-        legalize_chlo,
-        /*tf2xla_fallback_device_type=*/device_type, enable_op_fallback));
+    pm.addPass(mlir::mhlo::createLegalizeTFPass(legalize_chlo, device_type));
   }
 
   // This has to run after legalization.
@@ -387,31 +368,6 @@ void AddLegalizationPasses(mlir::OpPassManager& pm, bool legalize_chlo,
     // HLO op had static shape after lowering. This has to run after
     // canonicalization.
     pm.addPass(mlir::TF::CreateTFShapeInferencePass());
-  }
-}
-
-// Builds a pipeline that runs only those passes required to lower TF to HLO.
-void CreateMlirLoweringPassesPipeline(mlir::PassManager& pm) {
-  applyTensorflowAndCLOptions(pm);
-
-  pm.addNestedPass<mlir::func::FuncOp>(mlir::TF::CreateLowerQuantizedPass());
-  pm.addNestedPass<mlir::func::FuncOp>(
-      mlir::quant::stablehlo::CreateConvertTFQuantTypesPass());
-  pm.addNestedPass<mlir::func::FuncOp>(mlir::createCanonicalizerPass());
-  pm.addPass(mlir::mhlo::createStablehloLegalizeToHloPass());
-  pm.addPass(mlir::mhlo::CreateLegalizeTFCollectivePass());
-  mlir::quant::stablehlo::AddQuantizationLoweringPasses(pm);
-  // Legalize to HLO but force MLIR native only.
-  pm.addPass(mlir::mhlo::createLegalizeTFPass(
-      /*legalize_chlo=*/true,
-      /*tf2xla_fallback_device_type=*/std::nullopt, /*prefer_tf2xla=*/false));
-  pm.addNestedPass<mlir::func::FuncOp>(mlir::createCanonicalizerPass());
-  pm.addPass(mlir::TF::CreateTFShapeInferencePass());
-  pm.addPass(mlir::mhlo::CreateLegalizeTFCommunicationPass());
-
-  auto pass_instrumentors = mlir::GetPassInstrumentors();
-  for (const auto& creator : pass_instrumentors) {
-    pm.addInstrumentation(creator());
   }
 }
 
@@ -480,7 +436,7 @@ absl::Status RunMlirPipelineAndMaybeDumpResults(mlir::PassManager& pm,
 // true then the pipeline will include all the legalization passes.
 void CreateConvertMlirToXlaHloPipeline(
     mlir::OpPassManager& pm, llvm::StringRef device_type,
-    bool enable_op_fallback,
+    bool /*enable_op_fallback*/,
     llvm::MutableArrayRef<std::unique_ptr<mlir::Pass>>
         custom_legalization_passes,
     bool lower_to_xla_hlo, bool allow_partial_conversion) {
@@ -572,8 +528,7 @@ void CreateConvertMlirToXlaHloPipeline(
   // These passes are grouped together as they have to run in specific order.
   // Passes before this can run relatively in any order, as long as they happen
   // before legalization.
-  AddLegalizationPasses(pm, legalize_chlo, device_type, enable_op_fallback,
-                        lower_to_xla_hlo);
+  AddLegalizationPasses(pm, legalize_chlo, device_type, lower_to_xla_hlo);
 
   if (lower_to_xla_hlo) {
     // This pass operates on MHLO control flow ops so it should be legalized
@@ -892,33 +847,6 @@ absl::StatusOr<std::string> CompileMlirToXlaHloAndSerialize(
   return SerializeMlirModule(module_op);
 }
 
-absl::StatusOr<std::string> CompileSerializedMlirToXlaHlo(
-    llvm::StringRef mlir_module_string, llvm::ArrayRef<TensorShape> arg_shapes,
-    llvm::StringRef device_type, bool use_tuple_args, bool enable_op_fallback,
-    const XlaShapeLayoutHelpers::ShapeDeterminationFns shape_determination_fns,
-    XlaCompilationResult* compilation_result,
-    llvm::MutableArrayRef<std::unique_ptr<mlir::Pass>>
-        custom_legalization_passes,
-    llvm::StringRef module_name, bool lower_to_xla_hlo) {
-  mlir::DialectRegistry mlir_registry;
-  RegisterDialects(mlir_registry);
-  mlir::MLIRContext mlir_context(mlir_registry);
-  mlir::OwningOpRef<mlir::ModuleOp> mlir_module;
-
-  TF_RETURN_IF_ERROR(
-      DeserializeMlirModule(mlir_module_string, &mlir_context, &mlir_module));
-  llvm::SmallVector<TensorOrResourceShape, 4> tensor_or_resource_shapes;
-  tensor_or_resource_shapes.reserve(arg_shapes.size());
-  for (const auto& arg_shape : arg_shapes)
-    tensor_or_resource_shapes.push_back({arg_shape});
-  return CompileMlirToXlaHloAndSerialize(
-      mlir_module.get(), tensor_or_resource_shapes, device_type, use_tuple_args,
-      enable_op_fallback, /*use_return_tuple=*/true,
-      /*use_resource_updates_for_aliases=*/false, shape_determination_fns,
-      compilation_result, custom_legalization_passes, module_name,
-      lower_to_xla_hlo);
-}
-
 // Rewrites the given module with specified args. Each of the constant args gets
 // inlined in the "main' function and the corresponding argument is removed from
 // the signature. For resource args, their subtypes are populated. Returns the
@@ -1032,38 +960,6 @@ absl::Status CompileGraphSetup(
   return absl::OkStatus();
 }
 
-absl::Status BuildHloFromModule(mlir::ModuleOp module_op,
-                                xla::XlaBuilder& builder,
-                                llvm::ArrayRef<xla::XlaOp> xla_params,
-                                std::vector<xla::XlaOp>& returns,
-                                llvm::ArrayRef<XlaArgument> args,
-                                llvm::StringRef device_type) {
-  std::vector<int> remaining_params;
-  llvm::SmallVector<TensorOrResourceShape, 4> arg_shapes;
-  TF_RETURN_IF_ERROR(
-      CompileGraphSetup(module_op, args, &remaining_params, arg_shapes));
-  llvm::SmallVector<xla::XlaOp, 2> remaining_xla_params;
-  for (auto i : remaining_params) remaining_xla_params.push_back(xla_params[i]);
-  TF_RETURN_IF_ERROR(CompileMlirSetup(module_op, arg_shapes));
-
-  mlir::PassManager tf2xla(module_op.getContext());
-  CreateMlirLoweringPassesPipeline(tf2xla);
-
-  MaybeDumpMlirModuleAndPasses(tf2xla, module_op, /*module_name=*/"",
-                               /*tag=*/"legalize_hlo_before");
-
-  TF_RETURN_IF_ERROR(RunMlirPipelineAndMaybeDumpResults(tf2xla, module_op));
-
-  TF_RETURN_IF_ERROR(mlir::BuildHloFromMlirHlo(module_op, builder,
-                                               remaining_xla_params, returns));
-
-  if (VLOG_IS_ON(2)) {
-    tensorflow::DumpMlirOpToFile("build_hlo_tf_after", module_op);
-  }
-
-  return absl::OkStatus();
-}
-
 absl::Status CompileGraphToXlaHlo(
     mlir::ModuleOp module_op, llvm::ArrayRef<XlaArgument> args,
     llvm::StringRef device_type, bool use_tuple_args, bool enable_op_fallback,
@@ -1084,45 +980,6 @@ absl::Status CompileGraphToXlaHlo(
       compilation_result, custom_legalization_passes);
   compilation_result->input_mapping = remaining_params;
   return compile_mlir_result;
-}
-
-absl::StatusOr<mlir::OwningOpRef<mlir::ModuleOp>> GraphToModule(
-    bool unconditionally_use_set_output_shapes, const Graph& graph,
-    llvm::ArrayRef<std::string> control_rets,
-    const FunctionLibraryDefinition& flib_def, mlir::MLIRContext* context) {
-  mlir::DialectRegistry registry;
-  RegisterDialects(registry);
-  context->appendDialectRegistry(registry);
-  GraphImportConfig config;
-  config.graph_as_function = true;
-  config.control_outputs = control_rets;
-  // Disable shape inference during import as some TensorFlow op fails during
-  // shape inference with dynamic shaped operands. This in turn causes the
-  // import to fail. Shape inference during import is going to be removed and
-  // the shape inference pass is run early in the pass pipeline, shape inference
-  // during import is not necessary.
-  config.enable_shape_inference = false;
-  // Some graphs may require _output_shapes (an unregistered attribute)
-  // to override shapes. It is unfortunately not always set correctly so only
-  // do it optionally.
-  config.unconditionally_use_set_output_shapes =
-      unconditionally_use_set_output_shapes;
-  GraphDebugInfo debug_info;
-  return tensorflow::tf2xla::v2::ConvertGraphToTfExecutor(
-      graph, debug_info, flib_def, config, context);
-}
-
-absl::Status BuildHloFromGraph(
-    const Graph& graph, xla::XlaBuilder& builder,
-    mlir::MLIRContext& mlir_context, llvm::ArrayRef<xla::XlaOp> xla_params,
-    std::vector<xla::XlaOp>& returns, bool unconditionally_use_output_shapes,
-    llvm::ArrayRef<XlaArgument> args, llvm::ArrayRef<std::string> control_rets,
-    llvm::StringRef device_type, const FunctionLibraryDefinition& flib_def) {
-  TF_ASSIGN_OR_RETURN(mlir::OwningOpRef<mlir::ModuleOp> module,
-                      GraphToModule(unconditionally_use_output_shapes, graph,
-                                    control_rets, flib_def, &mlir_context));
-  return BuildHloFromModule(module.get(), builder, xla_params, returns, args,
-                            device_type);
 }
 
 void RegisterConvertMlirToXlaHloPipelineWithDefaults() {

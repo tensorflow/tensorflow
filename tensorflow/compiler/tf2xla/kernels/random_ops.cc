@@ -17,25 +17,33 @@ limitations under the License.
 // TODO(misard,phawkins): handle random number generator seeds/states correctly.
 // TODO(misard,phawkins): add tests.
 
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
+#include <limits>
 #include <vector>
 
 #include "absl/log/log.h"
+#include "absl/status/status.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/str_cat.h"
+#include "tensorflow/compiler/tf2xla/kernels/gather_op_helpers.h"
 #include "tensorflow/compiler/tf2xla/lib/broadcast.h"
 #include "tensorflow/compiler/tf2xla/lib/random.h"
-#include "tensorflow/compiler/tf2xla/mlir_xla_op_kernel.h"
 #include "tensorflow/compiler/tf2xla/shape_util.h"
 #include "tensorflow/compiler/tf2xla/xla_helpers.h"
 #include "tensorflow/compiler/tf2xla/xla_op_kernel.h"
 #include "tensorflow/compiler/tf2xla/xla_op_registry.h"
+#include "xla/hlo/builder/lib/comparators.h"
 #include "xla/hlo/builder/lib/constants.h"
 #include "xla/hlo/builder/lib/dynamic_shaped_ops.h"
 #include "xla/hlo/builder/value_inference.h"
 #include "xla/hlo/builder/xla_builder.h"
+#include "xla/hlo/builder/xla_computation.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
 #include "xla/tsl/platform/statusor.h"
+#include "xla/xla_data.pb.h"
 #include "tensorflow/core/framework/op_kernel.h"
 #include "tensorflow/core/framework/op_requires.h"
 #include "tensorflow/core/framework/tensor_shape.h"
@@ -81,7 +89,102 @@ class RandomUniformOp : public XlaOpKernel {
 REGISTER_XLA_OP(Name("RandomUniform").CompileTimeConstantInput("shape"),
                 RandomUniformOp);
 
-REGISTER_XLA_OP(Name("RandomShuffle"), MlirXlaOpKernel);
+class RandomShuffleOp : public XlaOpKernel {
+ public:
+  explicit RandomShuffleOp(OpKernelConstruction* ctx) : XlaOpKernel(ctx) {}
+
+  void Compile(XlaOpKernelContext* ctx) override {
+    const TensorShape input_shape = ctx->InputShape(0);
+    if (input_shape.dims() == 0 || input_shape.num_elements() <= 1 ||
+        input_shape.dim_size(0) <= 1) {
+      ctx->SetOutput(0, ctx->Input(0));
+      return;
+    }
+
+    LOG_FIRST_N(WARNING, 1)
+        << "Warning: Using tf.random.shuffle with XLA compilation will ignore "
+           "seeds; consider stateless alternatives if reproducible behavior is "
+           "desired. "
+        << name();
+
+    xla::XlaBuilder* b = ctx->builder();
+    const int64_t n = input_shape.dim_size(0);
+    if (input_shape.dims() == 1) {
+      constexpr int kExponent = 3;
+      const double max_u32 =
+          static_cast<double>(std::numeric_limits<uint32_t>::max());
+      const int rounds = std::max(
+          1, static_cast<int>(
+                 std::ceil(kExponent * std::log(static_cast<double>(n)) /
+                           std::log(max_u32))));
+      xla::XlaOp current = ctx->Input(0);
+      const xla::Shape keys_shape = xla::ShapeUtil::MakeShape(xla::U32, {n});
+      auto comparator =
+          xla::CreateScalarLtComputation({xla::U32, ctx->input_xla_type(0)}, b);
+      for (int i = 0; i < rounds; ++i) {
+        xla::XlaOp keys = xla::RngUniform(
+            xla::ConstantR0<uint32_t>(b, 0),
+            xla::ConstantR0<uint32_t>(b, std::numeric_limits<uint32_t>::max()),
+            keys_shape);
+        current = xla::GetTupleElement(
+            xla::Sort({keys, current}, comparator, /*dimension=*/0), 1);
+      }
+      ctx->SetOutput(0, current);
+      return;
+    }
+
+    OP_REQUIRES(ctx, n <= std::numeric_limits<int32_t>::max(),
+                absl::InvalidArgumentError(absl::StrCat(
+                    "RandomShuffle axis 0 too large for S32 indexing: ", n)));
+    const int32_t n32 = static_cast<int32_t>(n);
+    const xla::Shape scalar_s32 = xla::ShapeUtil::MakeShape(xla::S32, {});
+    const xla::Shape vec_s32 = xla::ShapeUtil::MakeShape(xla::S32, {n});
+    const xla::Shape loop_shape =
+        xla::ShapeUtil::MakeTupleShape({scalar_s32, vec_s32, vec_s32});
+
+    auto cond_b = b->CreateSubBuilder("shuffle_cond");
+    {
+      auto param = xla::Parameter(cond_b.get(), 0, loop_shape, "state");
+      xla::Lt(xla::GetTupleElement(param, 0),
+              xla::ConstantR0<int32_t>(cond_b.get(), n32));
+    }
+    OP_REQUIRES_VALUE(xla::XlaComputation cond, ctx, cond_b->Build());
+
+    auto body_b = b->CreateSubBuilder("shuffle_body");
+    {
+      auto param = xla::Parameter(body_b.get(), 0, loop_shape, "state");
+      auto idx = xla::GetTupleElement(param, 0);
+      auto swaps = xla::GetTupleElement(param, 1);
+      auto indices = xla::GetTupleElement(param, 2);
+      auto source_val = xla::DynamicSlice(indices, {idx}, {1});
+      auto swap_idx = xla::Reshape(xla::DynamicSlice(swaps, {idx}, {1}), {});
+      auto target_val = xla::DynamicSlice(indices, {swap_idx}, {1});
+      indices = xla::DynamicUpdateSlice(indices, target_val, {idx});
+      indices = xla::DynamicUpdateSlice(indices, source_val, {swap_idx});
+      auto next_idx = xla::Add(idx, xla::ConstantR0<int32_t>(body_b.get(), 1));
+      xla::Tuple(body_b.get(), {next_idx, swaps, indices});
+    }
+    OP_REQUIRES_VALUE(xla::XlaComputation body, ctx, body_b->Build());
+
+    xla::XlaOp swaps =
+        xla::RngUniform(xla::ConstantR0<int32_t>(b, 0),
+                        xla::ConstantR0<int32_t>(b, n32), vec_s32);
+    xla::XlaOp indices = xla::Iota(b, xla::S32, n);
+    xla::XlaOp init =
+        xla::Tuple(b, {xla::ConstantR0<int32_t>(b, 0), swaps, indices});
+    xla::XlaOp shuffled_indices =
+        xla::GetTupleElement(xla::While(cond, body, init), 2);
+
+    xla::XlaOp output;
+    OP_REQUIRES_OK(
+        ctx, XlaGather(ctx->Input(0), input_shape, shuffled_indices,
+                       TensorShape({n}), /*axis=*/0, /*indices_are_nd=*/false,
+                       ctx->input_type(0), DT_INT32, b, &output));
+    ctx->SetOutput(0, output);
+  }
+};
+
+REGISTER_XLA_OP(Name("RandomShuffle"), RandomShuffleOp);
 
 class RandomUniformIntOp : public XlaOpKernel {
  public:

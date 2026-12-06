@@ -27,7 +27,6 @@ limitations under the License.
 #include "tensorflow/compiler/tf2xla/kernels/random_ops_util.h"
 #include "tensorflow/compiler/tf2xla/kernels/rng_converter_utils.h"
 #include "tensorflow/compiler/tf2xla/lib/random.h"
-#include "tensorflow/compiler/tf2xla/mlir_xla_op_kernel.h"
 #include "tensorflow/compiler/tf2xla/shape_util.h"
 #include "tensorflow/compiler/tf2xla/xla_op_kernel.h"
 #include "tensorflow/compiler/tf2xla/xla_op_registry.h"
@@ -503,11 +502,55 @@ class GetKeyCounterAlgOp : public XlaOpKernel {
 // TODO(hinsu): Dis-allow unsupported int64 seed types.
 REGISTER_XLA_OP(Name("StatelessRandomGetKeyCounterAlg"), GetKeyCounterAlgOp);
 
+class XlaRngBitGeneratorOp : public XlaOpKernel {
+ public:
+  explicit XlaRngBitGeneratorOp(OpKernelConstruction* ctx) : XlaOpKernel(ctx) {}
+
+  void Compile(XlaOpKernelContext* ctx) override {
+    int64_t alg_val = 0;
+    OP_REQUIRES_OK(ctx, ctx->ConstantInputAsIntScalar("algorithm", &alg_val));
+    xla::RandomAlgorithm xla_alg;
+    switch (alg_val) {
+      case RNG_ALG_PHILOX:
+        xla_alg = xla::RandomAlgorithm::RNG_PHILOX;
+        break;
+      case RNG_ALG_THREEFRY:
+        xla_alg = xla::RandomAlgorithm::RNG_THREE_FRY;
+        break;
+      case RNG_ALG_AUTO_SELECT:
+        xla_alg = xla::RandomAlgorithm::RNG_DEFAULT;
+        break;
+      default:
+        ctx->CtxFailure(absl::InvalidArgumentError(
+            absl::StrCat("Unknown random algorithm: ", alg_val)));
+        return;
+    }
+
+    const TensorShape state_shape = ctx->InputShape("initial_state");
+    OP_REQUIRES(
+        ctx, TensorShapeUtils::IsVector(state_shape),
+        absl::InvalidArgumentError(absl::StrCat(
+            "initial_state must be 1D, got ", state_shape.DebugString())));
+
+    TensorShape output_tensor_shape;
+    OP_REQUIRES_OK(ctx, ctx->ConstantInputAsShape(2, &output_tensor_shape));
+    xla::Shape xla_output_shape;
+    OP_REQUIRES_OK(ctx,
+                   TensorShapeToXLAShape(output_type(1), output_tensor_shape,
+                                         &xla_output_shape));
+
+    xla::XlaOp out = xla::RngBitGenerator(xla_alg, ctx->Input("initial_state"),
+                                          xla_output_shape);
+    ctx->SetOutput(0, xla::GetTupleElement(out, 0));
+    ctx->SetOutput(1, xla::GetTupleElement(out, 1));
+  }
+};
+
 REGISTER_XLA_OP(Name("XlaRngBitGenerator")
                     .CompileTimeConstantInput("algorithm")
                     .CompileTimeConstantInput("shape")
                     .TypeConstraint("dtype", {DT_UINT8, DT_UINT32, DT_UINT64}),
-                MlirXlaOpKernel);
+                XlaRngBitGeneratorOp);
 
 }  // namespace
 }  // namespace tensorflow

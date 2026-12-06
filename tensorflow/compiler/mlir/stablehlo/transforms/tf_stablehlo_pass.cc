@@ -103,8 +103,8 @@ void TFToMhloPass::runOnOperation() {
   odml::PopulateLegalizeTfPatterns(context, &patterns);
   TF::PopulateTFLoweringBeforeHLOPatterns(context, &patterns);
   mhlo::Tf2XlaTypeConverter converter;
-  mhlo::PopulateLegalizeTfWithTf2XlaPatterns(
-      "XLA_CPU_JIT", patterns, context, converter, /*prefer_tf2xla=*/false);
+  mhlo::PopulateLegalizeTfWithTf2XlaPatterns("XLA_CPU_JIT", patterns, context,
+                                             converter);
   stablehlo::StablehloToHloTypeConverter hlo_converter;
   chlo::populateChloToHloPatterns(context, &hlo_converter, &patterns);
   chlo::ConstantLikeOp::getCanonicalizationPatterns(patterns, context);

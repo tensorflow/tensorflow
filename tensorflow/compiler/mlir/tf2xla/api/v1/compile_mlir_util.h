@@ -184,21 +184,6 @@ absl::StatusOr<std::string> CompileMlirToXlaHloAndSerialize(
     llvm::StringRef module_name = llvm::StringRef(),
     bool lower_to_xla_hlo = true);
 
-// Runs MLIR Bridge on a serialized MLIR module.
-//
-// If lower_to_xla_hlo is true then compiles down into XLA HLO, generates all
-// accompanying metadata and stores them in CompilationResult.
-ABSL_DEPRECATED("Use v2/legalize_tf.h::LegalizeMlirToHlo instead.")
-absl::StatusOr<std::string> CompileSerializedMlirToXlaHlo(
-    llvm::StringRef mlir_module_string, llvm::ArrayRef<TensorShape> arg_shapes,
-    llvm::StringRef device_type, bool use_tuple_args, bool enable_op_fallback,
-    XlaShapeLayoutHelpers::ShapeDeterminationFns shape_determination_fns,
-    XlaCompilationResult* compilation_result,
-    llvm::MutableArrayRef<std::unique_ptr<mlir::Pass>>
-        custom_legalization_passes = {},
-    llvm::StringRef module_name = llvm::StringRef(),
-    bool lower_to_xla_hlo = true);
-
 // Compiles a TensorFlow Graph (already converted to MLIR, imported with
 // tf_executor dialect still present) into XLA HLO, generates all accompanying
 // metadata and stores them in CompilationResult. This will rewrite arguments
@@ -213,21 +198,6 @@ absl::Status CompileGraphToXlaHlo(
     XlaCompilationResult* compilation_result,
     llvm::MutableArrayRef<std::unique_ptr<mlir::Pass>>
         custom_legalization_passes);
-
-// Compiles a Graph from TF to HLO and adds the resulting HLO to the
-// XlaBuilder. This function adds HLO to a larger HLO computation, so
-// HLO-level inputs are supplied, and HLO-level outputs are produced.
-// xla_params is the HLO-level inputs and returns is the HLO-level outputs.
-// If unconditionally_use_output_shapes is true then the unregistered
-// attribute _output_shapes is always used to set the output shapes of the ops.
-ABSL_DEPRECATED(
-    "Use v1/compile_tf_graph.h::CompileTensorflowGraphToHlo instead.")
-absl::Status BuildHloFromGraph(
-    const Graph& graph, xla::XlaBuilder& builder,
-    mlir::MLIRContext& mlir_context, llvm::ArrayRef<xla::XlaOp> xla_params,
-    std::vector<xla::XlaOp>& returns, bool unconditionally_use_output_shapes,
-    llvm::ArrayRef<XlaArgument> args, llvm::ArrayRef<std::string> control_rets,
-    llvm::StringRef device_type, const FunctionLibraryDefinition& flib_def);
 
 static inline absl::Status CompileToHloGraphAnalysisFailedError() {
   return absl::InternalError("disabled after graph analysis");

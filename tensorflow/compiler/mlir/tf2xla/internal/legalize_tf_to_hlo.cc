@@ -20,6 +20,7 @@ limitations under the License.
 
 #include "absl/log/log.h"
 #include "absl/status/status.h"
+#include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringRef.h"
 #include "mlir/IR/BuiltinOps.h"  // from @llvm-project
 #include "mlir/IR/DialectRegistry.h"  // from @llvm-project
@@ -31,8 +32,8 @@ limitations under the License.
 #include "tensorflow/compiler/mlir/tensorflow/dialect_registration.h"
 #include "tensorflow/compiler/mlir/tensorflow/transforms/set_tpu_infeed_layout.h"
 #include "tensorflow/compiler/mlir/tensorflow/utils/deserialize_mlir_module_utils.h"
+#include "tensorflow/compiler/mlir/tf2xla/api/v1/compile_mlir_util.h"
 #include "tensorflow/compiler/mlir/tf2xla/api/v1/compile_tf_graph.h"
-#include "tensorflow/compiler/mlir/tf2xla/internal/legalize_tf_mlir.h"
 #include "tensorflow/compiler/tf2xla/layout_util.h"
 #include "tensorflow/compiler/tf2xla/xla_helpers.h"
 #include "xla/client/compile_only_client.h"
@@ -76,11 +77,18 @@ absl::StatusOr<XlaCompilationResult> LegalizeTfToHlo(
   if (!mlir::SetTPUInfeedLayout(mlir_module_op))
     return absl::AbortedError("Failed to set layouts attribute");
 
-  absl::Status mlir_compilation = internal::CompileFromMlirToXlaHlo(
-      /*lower_to_xla_hlo=*/false, mlir_module_op, metadata, device_type,
-      shape_determination_fns, use_tuple_args, compilation_result,
-      custom_legalization_passes, arg_shapes, arg_core_mapping,
-      per_core_arg_shapes);
+  llvm::SmallVector<TensorOrResourceShape, 4> tensor_or_resource_shapes;
+  tensor_or_resource_shapes.reserve(arg_shapes.size());
+  for (const TensorShape& arg_shape : arg_shapes) {
+    tensor_or_resource_shapes.push_back({arg_shape});
+  }
+
+  absl::Status mlir_compilation = CompileMlirToXlaHlo(
+      mlir_module_op, tensor_or_resource_shapes, device_type, use_tuple_args,
+      /*enable_op_fallback=*/true, /*use_return_tuple=*/true,
+      /*use_resource_updates_for_aliases=*/false, shape_determination_fns,
+      compilation_result, custom_legalization_passes, metadata.module_name(),
+      /*lower_to_xla_hlo=*/false);
 
   TF_RETURN_IF_ERROR(CheckAndIncrementCounter(
       mlir_compilation, MlirBridgeSecondPhaseMetric::kMlirCombinedMlirFailure));
