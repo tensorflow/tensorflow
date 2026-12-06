@@ -81,9 +81,12 @@ limitations under the License.
 
 using ::absl_testing::IsOkAndHolds;
 using ::absl_testing::StatusIs;
+using ::testing::Contains;
 using ::testing::ElementsAre;
 using ::testing::ElementsAreArray;
 using ::testing::HasSubstr;
+using ::testing::Pair;
+using ::testing::VariantWith;
 
 namespace xla {
 namespace {
@@ -1394,6 +1397,47 @@ ENTRY main() -> f32[4] {
       modules[0]->entry_computation()->root_instruction();
   ASSERT_EQ(root->opcode(), HloOpcode::kConstant);
   EXPECT_FALSE(Cast<HloConstantInstruction>(root)->HasLiteral());
+}
+
+TEST(PjRtCApiClientTest, DeviceAttributesSupportBool) {
+  static PJRT_Api mock_api = *::pjrt::cpu_plugin::GetCpuPjrtApi();
+  mock_api.PJRT_Device_GetAttributes =
+      +[](PJRT_Device_GetAttributes_Args* args) -> PJRT_Error* {
+    static constexpr char kTrueName[] = "bool_true";
+    static constexpr char kFalseName[] = "bool_false";
+    static const std::array<PJRT_NamedValue, 2> kAttrs = []() {
+      PJRT_NamedValue attr_true{};
+      attr_true.struct_size = PJRT_NamedValue_STRUCT_SIZE;
+      attr_true.name = kTrueName;
+      attr_true.name_size = sizeof(kTrueName) - 1;
+      attr_true.type = PJRT_NamedValue_Type::PJRT_NamedValue_kBool;
+      attr_true.bool_value = true;
+      attr_true.value_size = 1;
+
+      PJRT_NamedValue attr_false{};
+      attr_false.struct_size = PJRT_NamedValue_STRUCT_SIZE;
+      attr_false.name = kFalseName;
+      attr_false.name_size = sizeof(kFalseName) - 1;
+      attr_false.type = PJRT_NamedValue_Type::PJRT_NamedValue_kBool;
+      attr_false.bool_value = false;
+      attr_false.value_size = 1;
+      return std::array<PJRT_NamedValue, 2>{attr_true, attr_false};
+    }();
+    args->num_attributes = kAttrs.size();
+    args->attributes = kAttrs.data();
+    args->device_attributes = nullptr;
+    args->attributes_deleter = +[](PJRT_Device_Attributes*) {};
+    return nullptr;
+  };
+
+  ASSERT_OK(pjrt::SetPjrtApi("cpu_bool_attrs_test", &mock_api));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client,
+                       GetCApiClient("cpu_bool_attrs_test"));
+  ASSERT_GE(client->devices().size(), 1);
+  EXPECT_THAT(client->devices()[0]->Attributes(),
+              Contains(Pair("bool_true", VariantWith<bool>(true))));
+  EXPECT_THAT(client->devices()[0]->Attributes(),
+              Contains(Pair("bool_false", VariantWith<bool>(false))));
 }
 
 }  // namespace

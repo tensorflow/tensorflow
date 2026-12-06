@@ -3642,6 +3642,10 @@ static std::vector<PJRT_NamedValue> PopulatePjrtAttributes(
       cur_attribute.type = PJRT_NamedValue_Type::PJRT_NamedValue_kInt64;
       cur_attribute.int64_value = *int_value;
       cur_attribute.value_size = 1;
+    } else if (const bool* bool_value = std::get_if<bool>(&value)) {
+      cur_attribute.type = PJRT_NamedValue_Type::PJRT_NamedValue_kBool;
+      cur_attribute.bool_value = *bool_value;
+      cur_attribute.value_size = 1;
     } else {
       // Do not allow other types (such as
       // PJRT_NamedValue::PJRT_NamedValue_kFloat) since device attributes

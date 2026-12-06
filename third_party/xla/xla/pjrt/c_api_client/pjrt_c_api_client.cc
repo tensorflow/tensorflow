@@ -1989,6 +1989,10 @@ DeviceAttributesFromPjRtValues(
         attributes[attribute_name] = PjRtDeviceAttribute(int64_array);
         break;
       }
+      case PJRT_NamedValue_Type::PJRT_NamedValue_kBool: {
+        attributes[attribute_name] = PjRtDeviceAttribute(attribute.bool_value);
+        break;
+      }
       // Do not allow other types (such as
       // PJRT_NamedValue::PJRT_NamedValue_kFloat) since device attributes
       // currently should not return other types. Also C API client currently
