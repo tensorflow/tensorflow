@@ -800,5 +800,25 @@ void BM_MakeAscendingLayout(::testing::benchmark::State& state) {
 // NOLINTNEXTLINE(misc-include-cleaner)
 BENCHMARK(BM_MakeAscendingLayout)->Arg(4)->Arg(8);
 
+void BM_MakeDescendingLayout(::testing::benchmark::State& state) {
+  const int64_t num_dims = state.range(0);
+  for (auto s : state) {
+    tsl::testing::DoNotOptimize(LayoutUtil::MakeDescendingLayout(num_dims));
+  }
+}
+
+// NOLINTNEXTLINE(misc-include-cleaner)
+BENCHMARK(BM_MakeDescendingLayout)->Arg(4)->Arg(8);
+
+void BM_MakeAscendingLayout(::testing::benchmark::State& state) {
+  const int64_t num_dims = state.range(0);
+  for (auto s : state) {
+    tsl::testing::DoNotOptimize(LayoutUtil::MakeAscendingLayout(num_dims));
+  }
+}
+
+// NOLINTNEXTLINE(misc-include-cleaner)
+BENCHMARK(BM_MakeAscendingLayout)->Arg(4)->Arg(8);
+
 }  // namespace
 }  // namespace xla
