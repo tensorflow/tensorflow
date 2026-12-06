@@ -18,22 +18,20 @@ limitations under the License.
 #include <vector>
 
 #include "absl/algorithm/container.h"
+#include "absl/container/inlined_vector.h"
 #include "absl/status/status.h"
 #include "absl/strings/str_cat.h"
 #include "absl/types/span.h"
-#include "tensorflow/compiler/tf2xla/lib/util.h"
-#include "tensorflow/compiler/tf2xla/mlir_xla_op_kernel.h"
-#include "tensorflow/compiler/tf2xla/type_util.h"
 #include "tensorflow/compiler/tf2xla/xla_helpers.h"
 #include "tensorflow/compiler/tf2xla/xla_op_kernel.h"
 #include "tensorflow/compiler/tf2xla/xla_op_registry.h"
 #include "xla/hlo/builder/lib/constants.h"
 #include "xla/hlo/builder/lib/matrix.h"
-#include "xla/hlo/builder/lib/pooling.h"
 #include "xla/hlo/builder/xla_builder.h"
-#include "xla/util.h"
 #include "xla/xla_data.pb.h"
 #include "tensorflow/core/framework/op_kernel.h"
+#include "tensorflow/core/framework/op_requires.h"
+#include "tensorflow/core/framework/tensor_shape.h"
 
 namespace tensorflow {
 namespace {
@@ -121,9 +119,47 @@ class DiagOp : public XlaOpKernel {
   }
 };
 
-REGISTER_XLA_OP(Name("Diag"), DiagOp);
+class DiagPartOp : public XlaOpKernel {
+ public:
+  explicit DiagPartOp(OpKernelConstruction* ctx) : XlaOpKernel(ctx) {}
 
-REGISTER_XLA_OP(Name("DiagPart"), MlirXlaOpKernel);
+  void Compile(XlaOpKernelContext* ctx) override {
+    const TensorShape input_shape = ctx->InputShape(0);
+    const int num_dims = input_shape.dims();
+    OP_REQUIRES(ctx, num_dims >= 2 && num_dims % 2 == 0,
+                absl::InvalidArgumentError(
+                    absl::StrCat("Expected non-zero even rank >= 2, got shape ",
+                                 input_shape.DebugString())));
+
+    const int out_dims_count = num_dims / 2;
+    int64_t new_size = 1;
+    absl::InlinedVector<int64_t, 4> out_dims;
+    out_dims.reserve(out_dims_count);
+    for (int i = 0; i < out_dims_count; ++i) {
+      const int64_t dim = input_shape.dim_size(i);
+      OP_REQUIRES(
+          ctx, dim == input_shape.dim_size(i + out_dims_count),
+          absl::InvalidArgumentError(absl::StrCat(
+              "Invalid shape for DiagPart: ", input_shape.DebugString())));
+      new_size *= dim;
+      out_dims.push_back(dim);
+    }
+
+    xla::XlaBuilder* b = ctx->builder();
+    if (new_size == 0) {
+      ctx->SetOutput(
+          0, xla::Broadcast(XlaHelpers::Zero(b, ctx->input_type(0)), out_dims));
+      return;
+    }
+
+    xla::XlaOp reshaped = xla::Reshape(ctx->Input(0), {new_size, new_size});
+    xla::XlaOp diag = xla::GetMatrixDiagonal(reshaped);
+    ctx->SetOutput(0, xla::Reshape(diag, out_dims));
+  }
+};
+
+REGISTER_XLA_OP(Name("Diag"), DiagOp);
+REGISTER_XLA_OP(Name("DiagPart"), DiagPartOp);
 
 }  // namespace
 }  // namespace tensorflow
