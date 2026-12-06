@@ -16,13 +16,17 @@
 
 import numpy as np
 
+from tensorflow.python.eager import backprop
+from tensorflow.python.eager import def_function
 from tensorflow.python.framework import constant_op
 from tensorflow.python.framework import dtypes
 from tensorflow.python.framework import errors
 from tensorflow.python.framework import ops
 from tensorflow.python.framework import test_util
 from tensorflow.python.ops import array_ops
+from tensorflow.python.ops import gen_array_ops
 from tensorflow.python.ops import gradient_checker_v2
+from tensorflow.python.ops import math_ops
 from tensorflow.python.platform import test
 
 
@@ -36,11 +40,22 @@ class PadOpTest(test.TestCase):
     self._qint32 = np.dtype([("qint32", np.int32)])
 
   def _npPad(self, inp, paddings, mode, constant_values=0):
-    mode = mode.lower()
+    # NumPy calls CIRCULAR "wrap"; the other modes share their NumPy names.
+    mode = {"circular": "wrap"}.get(mode.lower(), mode.lower())
     if mode == "constant":
       return np.pad(inp, paddings, mode=mode, constant_values=constant_values)
     else:
       return np.pad(inp, paddings, mode=mode)
+
+  def _boundaryPadValid(self, shape, paddings, mode):
+    """Whether `paddings` are valid for `shape` in CIRCULAR/EDGE mode."""
+    mode = mode.upper()
+    for size, (before, after) in zip(shape, paddings):
+      if mode == "CIRCULAR" and max(before, after) > size:
+        return False
+      if mode == "EDGE" and size == 0 and before + after > 0:
+        return False
+    return True
 
   def testNpPad(self):
     self.assertAllEqual(
@@ -127,8 +142,10 @@ class PadOpTest(test.TestCase):
       self.assertAllClose(jacob_t, jacob_n, rtol=tol, atol=tol)
 
   def _testAll(self, np_inputs, paddings, constant_values):
-    for mode in ("CONSTANT", "REFLECT", "SYMMETRIC", "reflect", "symmetric",
-                 "constant"):
+    for mode in ("CONSTANT", "REFLECT", "SYMMETRIC", "CIRCULAR", "EDGE",
+                 "reflect", "symmetric", "constant", "circular", "edge"):
+      if not self._boundaryPadValid(np_inputs.shape, paddings, mode):
+        continue
       # Zero-sized input is not allowed for REFLECT mode, but we still want
       # zero-sized input test cases for the other modes.
       if not np_inputs.size and mode.upper() == "REFLECT":
@@ -238,8 +255,8 @@ class PadOpTest(test.TestCase):
   def testPaddingTypes(self):
     paddings = [[1, 0], [2, 0]]
     inputs = np.random.rand(2, 5).astype(np.float32)
-    for mode in ("CONSTANT", "REFLECT", "SYMMETRIC", "reflect", "symmetric",
-                 "constant"):
+    for mode in ("CONSTANT", "REFLECT", "SYMMETRIC", "CIRCULAR", "EDGE",
+                 "reflect", "symmetric", "constant", "circular", "edge"):
       for paddings_dtype in [dtypes.int32, dtypes.int64]:
         np_val = self._npPad(inputs,
                              paddings,
@@ -296,6 +313,106 @@ class PadOpTest(test.TestCase):
           np.random.rand(2, 3, 4).astype(t), [[0, 0], [0, 0], [0, 0]], -12.34)
       self._testAll(
           np.random.rand(1, 3, 4).astype(t), [[0, 0], [1, 1], [2, 2]], 1.41)
+
+  def testBoundaryPadValues(self):
+    t = np.array([[1, 2, 3], [4, 5, 6]], dtype=np.float32)
+    paddings = [[1, 1], [2, 2]]
+    expected = {
+        "CIRCULAR": [[5, 6, 4, 5, 6, 4, 5],
+                     [2, 3, 1, 2, 3, 1, 2],
+                     [5, 6, 4, 5, 6, 4, 5],
+                     [2, 3, 1, 2, 3, 1, 2]],
+        "EDGE": [[1, 1, 1, 2, 3, 3, 3],
+                 [1, 1, 1, 2, 3, 3, 3],
+                 [4, 4, 4, 5, 6, 6, 6],
+                 [4, 4, 4, 5, 6, 6, 6]],
+    }
+    for mode, want in expected.items():
+      for use_gpu in [True, False]:
+        with test_util.device(use_gpu=use_gpu):
+          self.assertAllEqual(
+              want, self.evaluate(array_ops.pad(t, paddings, mode=mode)))
+
+  def testBoundaryPadFullWrapAndLargeEdge(self):
+    # CIRCULAR allows padding equal to the dimension size; EDGE allows padding
+    # larger than the dimension size.
+    for t in [np.float32, np.float16, np.int32]:
+      x = np.random.randint(-100, 100, (3, 2, 4)).astype(t)
+      self._testPad(x, [[3, 3], [2, 1], [4, 0]], "CIRCULAR", 0)
+      self._testPad(x, [[7, 5], [0, 9], [6, 6]], "EDGE", 0)
+    x = np.random.rand(2, 3).astype(np.float32)
+    self._testGradient(x, [[2, 2], [3, 1]], "CIRCULAR", 0)
+    self._testGradient(x, [[5, 4], [0, 7]], "EDGE", 0)
+    # Rank 5 with int64 paddings.
+    x = np.random.rand(2, 1, 2, 3, 2).astype(np.float32)
+    self._testGradient(
+        x, [[1, 2], [0, 3], [2, 0], [3, 3], [1, 1]],
+        "EDGE", 0, paddings_dtype=dtypes.int64)
+    self._testGradient(
+        x, [[1, 2], [1, 0], [2, 0], [3, 3], [1, 1]],
+        "CIRCULAR", 0, paddings_dtype=dtypes.int64)
+
+  def testBoundaryPadSecondOrderGradient(self):
+    # The gradient of BoundaryPadGrad is BoundaryPad. `x` is the padded
+    # tensor, so its unpadded shape here is [4, 6] (CIRCULAR) / [4, 3] (EDGE).
+    x = np.random.rand(9, 11).astype(np.float32)
+    for mode, paddings in [("CIRCULAR", [[2, 3], [4, 1]]),
+                           ("EDGE", [[5, 0], [2, 6]])]:
+      def pad_grad(x, mode=mode, paddings=paddings):
+        return gen_array_ops.boundary_pad_grad(x, paddings, mode=mode)
+      jacob_t, jacob_n = gradient_checker_v2.compute_gradient(pad_grad, [x])
+      self.assertAllClose(jacob_t, jacob_n, rtol=1e-4, atol=1e-4)
+
+  def testBoundaryPadXlaMatchesKernel(self):
+    # The XLA lowering (jit_compile) must agree with the TF kernels for the
+    # forward op and its gradient.
+    def pad_and_grad(x, paddings, mode):
+      with backprop.GradientTape() as tape:
+        tape.watch(x)
+        y = array_ops.pad(x, paddings, mode=mode)
+        # Weight each output so every padded value contributes distinctly.
+        w = math_ops.cast(
+            math_ops.range(array_ops.size(y)), y.dtype) % 7.0 + 1.0
+        loss = math_ops.reduce_sum(
+            y * array_ops.reshape(w, array_ops.shape(y)))
+      return y, tape.gradient(loss, x)
+
+    xla_pad_and_grad = def_function.function(
+        pad_and_grad, jit_compile=True)
+    cases = [
+        ("CIRCULAR", (3, 4, 5), [[3, 0], [1, 4], [2, 2]]),
+        ("EDGE", (3, 4, 5), [[6, 0], [1, 9], [2, 2]]),
+        ("CIRCULAR", (2, 1, 3, 2, 4), [[1, 2], [1, 1], [0, 3], [2, 0], [4, 4]]),
+        ("EDGE", (2, 1, 3, 2, 4), [[1, 2], [3, 3], [0, 5], [2, 0], [4, 7]]),
+    ]
+    for use_gpu in [True, False]:
+      with test_util.device(use_gpu=use_gpu):
+        for dtype in [np.float32, np.float16, dtypes.bfloat16.as_numpy_dtype]:
+          for mode, shape, paddings in cases:
+            x = constant_op.constant(np.random.rand(*shape).astype(dtype))
+            want_y, want_g = self.evaluate(pad_and_grad(x, paddings, mode))
+            got_y, got_g = self.evaluate(xla_pad_and_grad(x, paddings, mode))
+            self.assertAllEqual(want_y, got_y)
+            tol = 1e-5 if dtype == np.float32 else 5e-2
+            self.assertAllClose(want_g, got_g, rtol=tol, atol=tol)
+
+  def testBoundaryPadInvalidPaddings(self):
+    x = np.ones((2, 3), dtype=np.float32)
+    for use_gpu in [True, False]:
+      with test_util.device(use_gpu=use_gpu):
+        with self.assertRaisesRegex(
+            (ValueError, errors.InvalidArgumentError),
+            "no greater than the dimension size"):
+          self.evaluate(array_ops.pad(x, [[0, 0], [4, 0]], mode="CIRCULAR"))
+        with self.assertRaisesRegex(
+            (ValueError, errors.InvalidArgumentError), "non-negative"):
+          self.evaluate(array_ops.pad(x, [[0, -1], [0, 0]], mode="EDGE"))
+        with self.assertRaisesRegex(
+            (ValueError, errors.InvalidArgumentError),
+            "cannot pad an empty dimension"):
+          self.evaluate(
+              array_ops.pad(
+                  np.ones((0, 3), np.float32), [[1, 0], [0, 0]], mode="EDGE"))
 
   def testEmptyTensor(self):
     for t in [
