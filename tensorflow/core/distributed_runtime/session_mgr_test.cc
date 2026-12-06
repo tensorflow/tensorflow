@@ -15,6 +15,7 @@ limitations under the License.
 
 #include "tensorflow/core/distributed_runtime/session_mgr.h"
 
+#include <cstddef>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -23,6 +24,8 @@ limitations under the License.
 
 #include "absl/status/status.h"
 #include "absl/synchronization/notification.h"
+#include "xla/tsl/lib/core/status_test_util.h"
+#include "tensorflow/core/common_runtime/device_mgr.h"
 #include "tensorflow/core/distributed_runtime/call_options.h"
 #include "tensorflow/core/distributed_runtime/coordination/coordination_client.h"
 #include "tensorflow/core/distributed_runtime/eager/eager_client.h"
@@ -33,7 +36,10 @@ limitations under the License.
 #include "tensorflow/core/distributed_runtime/worker_cache_partial.h"
 #include "tensorflow/core/distributed_runtime/worker_env.h"
 #include "tensorflow/core/distributed_runtime/worker_interface.h"
+#include "tensorflow/core/framework/resource_base.h"
+#include "tensorflow/core/framework/resource_mgr.h"
 #include "tensorflow/core/lib/core/status_test_util.h"
+#include "tensorflow/core/platform/mutex.h"
 #include "tensorflow/core/platform/status.h"
 #include "tensorflow/core/platform/test.h"
 #include "tensorflow/core/protobuf/cluster.pb.h"
@@ -334,6 +340,194 @@ TEST_F(SessionMgrTest, ResetDefaultWorkerCacheRetainsRetiredCache) {
   }
   EXPECT_TRUE(first_destroyed);
   EXPECT_TRUE(second_destroyed);
+}
+
+namespace {
+class TrackingResource : public ResourceBase {
+ public:
+  explicit TrackingResource(bool* destroyed) : destroyed_(destroyed) {}
+  ~TrackingResource() override { *destroyed_ = true; }
+  std::string DebugString() const override { return "TrackingResource"; }
+
+ private:
+  bool* destroyed_;
+};
+}  // namespace
+
+class SessionMgrTestPeer {
+ public:
+  static size_t RetiredSessionDeviceMgrCount(SessionMgr* mgr) {
+    mutex_lock l(mgr->mu_);
+    return mgr->retired_session_device_mgrs_.size();
+  }
+};
+
+TEST_F(SessionMgrTest, DefaultSessionOwnedDeviceMgrIsNotRetainedBySessionMgr) {
+  bool resource_destroyed = false;
+  SessionMgr mgr(&env_, "/job:mnist/replica:0/task:0",
+                 std::unique_ptr<WorkerCacheInterface>(), factory_,
+                 /*coordination_handler=*/nullptr);
+
+  ServerDef server_def;
+  server_def.set_job_name("worker");
+  server_def.set_task_index(0);
+  auto* job = server_def.mutable_cluster()->add_job();
+  job->set_name("worker");
+  (*job->mutable_tasks())[0] = "localhost:2222";
+
+  // Non-isolated ClusterSpec sessions with default kSessionOwned each own
+  // their own StaticDeviceMgr without retaining entries on SessionMgr.
+  TF_ASSERT_OK(mgr.CreateSession("s1", server_def,
+                                 /*isolate_session_state=*/false));
+  TF_ASSERT_OK(mgr.CreateSession("s2", server_def,
+                                 /*isolate_session_state=*/false));
+  std::shared_ptr<WorkerSession> s1;
+  std::shared_ptr<WorkerSession> s2;
+  TF_ASSERT_OK(mgr.WorkerSessionForSession("s1", &s1));
+  TF_ASSERT_OK(mgr.WorkerSessionForSession("s2", &s2));
+  EXPECT_NE(s1->device_mgr(), s2->device_mgr());
+  EXPECT_EQ(SessionMgrTestPeer::RetiredSessionDeviceMgrCount(&mgr), 0);
+  TF_ASSERT_OK(mgr.DeleteSession("s1"));
+  TF_ASSERT_OK(mgr.DeleteSession("s2"));
+  s1.reset();
+  s2.reset();
+
+  // Isolated sessions with default kSessionOwned also leave
+  // retired_session_device_mgrs_ empty and destroy their owned StaticDeviceMgr
+  // on deletion.
+  TF_ASSERT_OK(mgr.CreateSession("isolated", server_def,
+                                 /*isolate_session_state=*/true));
+  std::shared_ptr<WorkerSession> isolated;
+  TF_ASSERT_OK(mgr.WorkerSessionForSession("isolated", &isolated));
+  Device* dev = nullptr;
+  TF_ASSERT_OK(isolated->device_mgr()->LookupDevice(
+      "/job:worker/replica:0/task:0/device:fakecpu:0", &dev));
+  TF_ASSERT_OK(dev->resource_manager()->Create(
+      "test_container", "res", new TrackingResource(&resource_destroyed)));
+  EXPECT_EQ(SessionMgrTestPeer::RetiredSessionDeviceMgrCount(&mgr), 0);
+
+  TF_ASSERT_OK(mgr.DeleteSession("isolated"));
+  isolated.reset();
+  EXPECT_TRUE(resource_destroyed);
+  EXPECT_EQ(SessionMgrTestPeer::RetiredSessionDeviceMgrCount(&mgr), 0);
+}
+
+TEST_F(SessionMgrTest, RetainedSessionDeviceMgrOutlivesDeletion) {
+  SessionMgr mgr(&env_, "/job:mnist/replica:0/task:0",
+                 std::unique_ptr<WorkerCacheInterface>(), factory_,
+                 /*coordination_handler=*/nullptr);
+
+  ServerDef server_def;
+  server_def.set_job_name("worker");
+  server_def.set_task_index(0);
+  auto* job = server_def.mutable_cluster()->add_job();
+  job->set_name("worker");
+  (*job->mutable_tasks())[0] = "localhost:2222";
+
+  TF_ASSERT_OK(
+      mgr.CreateSession("s1", server_def, /*device_attributes=*/{},
+                        /*isolate_session_state=*/false,
+                        SessionMgr::DeviceMgrRetention::kRetainUntilTeardown));
+  std::shared_ptr<WorkerSession> s1;
+  TF_ASSERT_OK(mgr.WorkerSessionForSession("s1", &s1));
+  DeviceMgr* dm1 = s1->device_mgr();
+  ASSERT_NE(dm1, nullptr);
+  EXPECT_EQ(SessionMgrTestPeer::RetiredSessionDeviceMgrCount(&mgr), 1);
+
+  // Delete session s1 and drop the WorkerSession reference; raw DeviceMgr
+  // pointers must remain valid until ~SessionMgr().
+  TF_ASSERT_OK(mgr.DeleteSession("s1"));
+  s1.reset();
+  Device* dev = nullptr;
+  TF_EXPECT_OK(
+      dm1->LookupDevice("/job:worker/replica:0/task:0/device:fakecpu:0", &dev));
+  EXPECT_NE(dev, nullptr);
+}
+
+TEST_F(SessionMgrTest,
+       IsolatedSessionClearsResourceMgrOnDeleteWhileKeepingDeviceMgrAlive) {
+  bool resource_destroyed = false;
+  {
+    SessionMgr mgr(&env_, "/job:mnist/replica:0/task:0",
+                   std::unique_ptr<WorkerCacheInterface>(), factory_,
+                   /*coordination_handler=*/nullptr);
+    ServerDef server_def;
+    server_def.set_job_name("worker");
+    server_def.set_task_index(0);
+    auto* job = server_def.mutable_cluster()->add_job();
+    job->set_name("worker");
+    (*job->mutable_tasks())[0] = "localhost:2222";
+
+    TF_ASSERT_OK(mgr.CreateSession(
+        "isolated", server_def, /*device_attributes=*/{},
+        /*isolate_session_state=*/true,
+        SessionMgr::DeviceMgrRetention::kRetainUntilTeardown));
+    std::shared_ptr<WorkerSession> sess;
+    TF_ASSERT_OK(mgr.WorkerSessionForSession("isolated", &sess));
+    DeviceMgr* dm = sess->device_mgr();
+    Device* dev = nullptr;
+    TF_ASSERT_OK(dm->LookupDevice(
+        "/job:worker/replica:0/task:0/device:fakecpu:0", &dev));
+    TF_ASSERT_OK(dev->resource_manager()->Create(
+        "test_container", "res", new TrackingResource(&resource_destroyed)));
+    EXPECT_FALSE(resource_destroyed);
+    EXPECT_EQ(SessionMgrTestPeer::RetiredSessionDeviceMgrCount(&mgr), 1);
+
+    // Deleting the isolated session clears its ResourceMgr immediately while
+    // keeping the StaticDeviceMgr shell alive for in-flight collective lookups.
+    TF_ASSERT_OK(mgr.DeleteSession("isolated"));
+    sess.reset();
+    EXPECT_TRUE(resource_destroyed);
+
+    Device* dev_after = nullptr;
+    TF_EXPECT_OK(dm->LookupDevice(
+        "/job:worker/replica:0/task:0/device:fakecpu:0", &dev_after));
+    EXPECT_EQ(dev_after, dev);
+  }
+}
+
+TEST_F(SessionMgrTest, RetainedCreateSessionReplacesExistingSessionOwnedEntry) {
+  SessionMgr mgr(&env_, "/job:mnist/replica:0/task:0",
+                 std::unique_ptr<WorkerCacheInterface>(), factory_,
+                 /*coordination_handler=*/nullptr);
+
+  ServerDef server_def;
+  server_def.set_job_name("worker");
+  server_def.set_task_index(0);
+  auto* job = server_def.mutable_cluster()->add_job();
+  job->set_name("worker");
+  (*job->mutable_tasks())[0] = "localhost:2222";
+
+  // Pre-existing kSessionOwned session with the same handle (e.g., an eager
+  // context whose ServerContext ref delayed DeleteSession).
+  TF_ASSERT_OK(mgr.CreateSession("dup", server_def,
+                                 /*isolate_session_state=*/false));
+  std::shared_ptr<WorkerSession> old_session;
+  TF_ASSERT_OK(mgr.WorkerSessionForSession("dup", &old_session));
+  DeviceMgr* old_dm = old_session->device_mgr();
+  EXPECT_EQ(SessionMgrTestPeer::RetiredSessionDeviceMgrCount(&mgr), 0);
+
+  // Re-creating the same handle with kRetainUntilTeardown must replace the
+  // existing entry so callers do not receive the old kSessionOwned DeviceMgr.
+  TF_ASSERT_OK(
+      mgr.CreateSession("dup", server_def, /*device_attributes=*/{},
+                        /*isolate_session_state=*/false,
+                        SessionMgr::DeviceMgrRetention::kRetainUntilTeardown));
+  std::shared_ptr<WorkerSession> new_session;
+  TF_ASSERT_OK(mgr.WorkerSessionForSession("dup", &new_session));
+  EXPECT_NE(new_session, old_session);
+  DeviceMgr* new_dm = new_session->device_mgr();
+  ASSERT_NE(new_dm, nullptr);
+  EXPECT_NE(new_dm, old_dm);
+  EXPECT_EQ(SessionMgrTestPeer::RetiredSessionDeviceMgrCount(&mgr), 1);
+
+  TF_ASSERT_OK(mgr.DeleteSession("dup"));
+  old_session.reset();
+  new_session.reset();
+  Device* dev = nullptr;
+  TF_EXPECT_OK(new_dm->LookupDevice(
+      "/job:worker/replica:0/task:0/device:fakecpu:0", &dev));
+  EXPECT_NE(dev, nullptr);
 }
 
 namespace {

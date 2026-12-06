@@ -298,7 +298,10 @@ absl::Status EagerServiceImpl::CreateContext(
   }
   TF_RETURN_IF_ERROR(env_->session_mgr->CreateSession(
       session_name, request->server_def(), request->cluster_device_attributes(),
-      request->server_def().default_session_config().isolate_session_state()));
+      request->server_def().default_session_config().isolate_session_state(),
+      update_collective_executor_mgr
+          ? SessionMgr::DeviceMgrRetention::kRetainUntilTeardown
+          : SessionMgr::DeviceMgrRetention::kSessionOwned));
   int64_t context_id = request->context_id();
   std::function<void()> session_destroyer = [this, context_id, session_name]() {
     env_->rendezvous_mgr->Cleanup(context_id);

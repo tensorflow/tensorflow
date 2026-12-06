@@ -16,11 +16,13 @@ limitations under the License.
 #ifndef TENSORFLOW_CORE_DISTRIBUTED_RUNTIME_SESSION_MGR_H_
 #define TENSORFLOW_CORE_DISTRIBUTED_RUNTIME_SESSION_MGR_H_
 
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <string>
 #include <vector>
 
+#include "absl/log/log.h"
 #include "xla/tsl/distributed_runtime/coordination/coordination_service.h"
 #include "xla/tsl/distributed_runtime/coordination/coordination_service_agent.h"
 #include "xla/tsl/distributed_runtime/coordination/coordination_service_rpc_handler.h"
@@ -46,6 +48,17 @@ class SessionMgr {
   typedef std::function<absl::Status(const ServerDef&, WorkerCacheInterface**)>
       WorkerCacheFactory;
 
+  // Controls ownership of per-session StaticDeviceMgr instances created when
+  // `isolate_session_state` or ClusterSpec propagation is enabled.
+  enum class DeviceMgrRetention {
+    // The WorkerSession owns its StaticDeviceMgr and destroys it on teardown.
+    kSessionOwned,
+    // SessionMgr retains ownership until ~SessionMgr() so callers that hand raw
+    // DeviceMgr* pointers to long-lived runtime state (such as
+    // WorkerEnv::collective_executor_mgr) stay valid past DeleteSession().
+    kRetainUntilTeardown,
+  };
+
   explicit SessionMgr(
       WorkerEnv* worker_env, const std::string& default_worker_name,
       std::unique_ptr<WorkerCacheInterface> default_worker_cache,
@@ -63,7 +76,9 @@ class SessionMgr {
   absl::Status CreateSession(
       const std::string& session, const ServerDef& server_def,
       const protobuf::RepeatedPtrField<DeviceAttributes>& device_attributes,
-      bool isolate_session_state);
+      bool isolate_session_state,
+      DeviceMgrRetention device_mgr_retention =
+          DeviceMgrRetention::kSessionOwned);
 
   // Create WorkerSession from the master with the given `master_task` and
   // `master_incarnation`. We first look for existing WorkerSessions associated
@@ -124,6 +139,8 @@ class SessionMgr {
   void TeardownCoordinationService();
 
  private:
+  friend class SessionMgrTestPeer;
+
   WorkerEnv* const worker_env_;  // Not owned.
 
   // A note about destruction:
@@ -133,11 +150,11 @@ class SessionMgr {
   // OpKernels, which are also held in their respective devices'
   // OpSegments.)
   //
-  // legacy_session_ owns the worker_env_.device_mgr, and so we must ensure
-  // that sessions_'s WorkerSessions are deleted (which do not own the
-  // underlying devices, but instead own RenamedDevices) before
-  // legacy_session_ is deleted. Further, we must ensure that WorkerSession's
-  // device_mgr is deleted after WorkerSession's graph_mgr.
+  // WorkerSessions in sessions_ either own a RenamedDevice DeviceMgr (default
+  // kSessionOwned), borrow worker_env_->device_mgr, or borrow a RenamedDevice
+  // DeviceMgr owned by retired_session_device_mgrs_ (kRetainUntilTeardown).
+  // retired_session_device_mgrs_ is declared before legacy_session_ and
+  // sessions_ so it is destroyed after every WorkerSession and its graph_mgr.
 
   // Default worker caches replaced by ResetDefaultWorkerCache(). Kept alive
   // (one per UpdateServerDef) because legacy_session_, default-cache
@@ -147,6 +164,12 @@ class SessionMgr {
   std::vector<std::unique_ptr<WorkerCacheInterface>>
       retired_default_worker_caches_ TF_GUARDED_BY(mu_);
   std::unique_ptr<WorkerCacheInterface> default_worker_cache_
+      TF_GUARDED_BY(mu_);
+  // Per-session StaticDeviceMgrs created with kRetainUntilTeardown kept alive
+  // until ~SessionMgr() so in-flight collective operations holding raw
+  // DeviceMgr* pointers do not dereference freed devices. Isolated
+  // ResourceMgrs are cleared immediately in ~WorkerSession().
+  std::vector<std::unique_ptr<DeviceMgr>> retired_session_device_mgrs_
       TF_GUARDED_BY(mu_);
   std::shared_ptr<WorkerSession> legacy_session_;
   std::unique_ptr<tsl::CoordinationService> coordination_service_;
@@ -158,6 +181,16 @@ class SessionMgr {
 
   // Not owned. And should only be used for setting the coordination service.
   tsl::CoordinationServiceRpcHandler* coordination_handler_ = nullptr;
+
+  absl::Status CreateSessionImpl(
+      const std::string& session, const ServerDef& server_def,
+      const protobuf::RepeatedPtrField<DeviceAttributes>&
+          cluster_device_attributes,
+      bool isolate_session_state, DeviceMgrRetention device_mgr_retention,
+      std::string master_task = "", int64_t master_incarnation = 0,
+      StatusCallback coordination_error_callback = [](absl::Status s) {
+        LOG(ERROR) << "Coordination agent is set to error: " << s;
+      });
 
   absl::Status WorkerSessionForSessionLocked(
       const std::string& session_handle,
