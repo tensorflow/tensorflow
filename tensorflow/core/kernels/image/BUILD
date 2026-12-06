@@ -299,6 +299,8 @@ tf_kernel_library(
     deps = [
         "//tensorflow/core/kernels:ops_util",
         "//tensorflow/core/util:overflow",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/strings",
     ] + IMAGE_DEPS,
 )
 
