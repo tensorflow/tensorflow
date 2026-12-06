@@ -213,8 +213,8 @@ struct AppleInfo {
   };
   AppleInfo() = default;
   explicit AppleInfo(const std::string& gpu_description);
-  AppleGpu gpu_type;
-  Family gpu_family;
+  AppleGpu gpu_type = AppleGpu::kUnknown;
+  Family gpu_family = Family::kApple1;
 
   bool IsFamilyApple1() const;
   bool IsFamilyApple2() const;
