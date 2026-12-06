@@ -181,12 +181,41 @@ func.func @UnsupportedOp(%arg0: tensor<i32>) -> tensor<i32> {
 
 // _XlaHostComputeMlir with manual_sharding should not fall back to
 // XlaHostCompute, because XlaHostCompute does not support manual_sharding.
-// Instead, it is skipped and the MlirXlaOpKernel is expected to handle it.
+// Instead, it is skipped and handled directly by its XLA op kernel.
 
 func.func @HostComputeManualNoFallback(%arg0: tensor<i32>) -> () {
   // CHECK: "tf._XlaHostComputeMlir"
+  // CHECK-SAME: _xla_token_input_nodes = ["_xla_token_arg_node"]
   %1 = "tf._XlaHostComputeMlir"(%arg0) {recv_key = "host_compute_channel_recv1", send_key = "host_compute_channel_send1", host_mlir_module = "", manual_sharding = true} : (tensor<i32>) -> (tensor<f32>)
   func.return
+}
+
+// -----
+
+// CHECK-LABEL: func @HostComputeExecutorIslands
+func.func @HostComputeExecutorIslands(%arg0: tensor<i32>) -> tensor<f32> {
+  // CHECK: tf_executor.graph
+  %0 = tf_executor.graph {
+    // CHECK: tf_executor.island wraps "tf._XlaHostComputeMlir"
+    // CHECK-SAME: _xla_original_oc_node_name = [[NODE_NAME:.*]], _xla_token_input_nodes = ["_xla_token_arg_node"]
+    %outputs, %control = tf_executor.island wraps "tf._XlaHostComputeMlir"(%arg0) {recv_key = "host_compute_channel_recv1", send_key = "host_compute_channel_send1", host_mlir_module = "", manual_sharding = true} : (tensor<i32>) -> (tensor<f32>)
+    // CHECK: tf_executor.island wraps "tf.PartitionedCall"
+    // CHECK-SAME: _xla_token_input_nodes = {{\[}}[[NODE_NAME]]{{\]}}
+    %outputs_0, %control_1 = tf_executor.island wraps "tf.PartitionedCall"(%outputs) {config = "", config_proto = "", executor_type = "", f = @ExecutorCallee} : (tensor<f32>) -> (tensor<f32>)
+    tf_executor.fetch %outputs_0 : tensor<f32>
+  }
+  func.return %0 : tensor<f32>
+}
+
+// CHECK-LABEL: func @ExecutorCallee
+func.func @ExecutorCallee(%arg0: tensor<f32>) -> tensor<f32> {
+  %0 = tf_executor.graph {
+    // CHECK: tf_executor.island wraps "tf._XlaHostComputeMlir"
+    // CHECK-SAME: _xla_token_input_nodes = ["_xla_token_arg_node"]
+    %outputs, %control = tf_executor.island wraps "tf._XlaHostComputeMlir"(%arg0) {recv_key = "host_compute_channel_recv2", send_key = "host_compute_channel_send2", host_mlir_module = "", manual_sharding = true} : (tensor<f32>) -> (tensor<f32>)
+    tf_executor.fetch %outputs : tensor<f32>
+  }
+  func.return %0 : tensor<f32>
 }
 
 // -----
