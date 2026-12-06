@@ -17,13 +17,12 @@ limitations under the License.
 #define TENSORFLOW_COMPILER_MLIR_TF2XLA_TRANSFORMS_PASSES_H_
 
 #include <memory>
-#include <optional>
 
-#include "llvm/ADT/StringRef.h"
 #include "mlir/IR/MLIRContext.h"  // from @llvm-project
 #include "mlir/IR/PatternMatch.h"  // from @llvm-project
 #include "mlir/Pass/Pass.h"  // from @llvm-project
 #include "mlir/Pass/PassRegistry.h"  // from @llvm-project
+#include "mlir/Support/LLVM.h"  // from @llvm-project
 #include "mlir/Support/LogicalResult.h"  // from @llvm-project
 #include "mlir/Transforms/DialectConversion.h"  // from @llvm-project
 
@@ -55,17 +54,13 @@ namespace mhlo {
 
 /// Lowers from TF dialect to HLO dialect. When allow_partial_conversion is
 /// false, emits an error if there is any operation that can't be legalized.
-/// When `tf2xla_fallback_device_type` is not `None`, also uses legalization
-/// patterns from TF2XLA fallback for provided device type (see
-/// legalize_tf_with_tf2xla.cc for details). By default, TF2XLA fallback is not
-/// used.
+/// Uses legalization patterns from TF2XLA fallback for `device_type` (see
+/// legalize_tf_with_tf2xla.cc for details).
 /// Note: This is a module pass because when legalizing with TF2XLA fallback,
 /// functions are imported into the module. Importing functions into a
 /// module is not thread safe.
 std::unique_ptr<OperationPass<ModuleOp>> createLegalizeTFPass(
-    bool legalize_chlo = true,
-    std::optional<StringRef> tf2xla_fallback_device_type = std::nullopt,
-    bool prefer_tf2xla = false);
+    bool legalize_chlo = true, StringRef device_type = "XLA_CPU_JIT");
 
 // Populates TF to MHLO legalization for some of the quantization ops.
 //
@@ -73,20 +68,6 @@ std::unique_ptr<OperationPass<ModuleOp>> createLegalizeTFPass(
 // legalization in the ODML conversion pipeline.
 void PopulateLegalizeTfQuantizationPatterns(MLIRContext* context,
                                             RewritePatternSet* patterns);
-
-/// Converts the provided Operation as well as all nested operations into HLO
-/// dialect using the conversion patterns registered by the HLO dialect. When
-/// allow_partial_conversion is false, emits an error if there is any operation
-/// that can't be legalized.
-/// When `tf2xla_fallback_device_type` is not `None`, also uses legalization
-/// patterns from TF2XLA fallback for provided device type (see
-/// legalize_tf_with_tf2xla.cc for details). By default, TF2XLA fallback is not
-/// used.
-LogicalResult legalizeTF(
-    Operation* op, bool allow_partial_conversion = false,
-    bool legalize_chlo = true,
-    std::optional<StringRef> tf2xla_fallback_device_type = std::nullopt,
-    bool prefer_tf2xla = false);
 
 // Legalizes TF/XLA communication ops (TF dialect) to HLO dialect communication
 // ops.

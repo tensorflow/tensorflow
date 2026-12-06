@@ -214,21 +214,6 @@ absl::Status CompileGraphToXlaHlo(
     llvm::MutableArrayRef<std::unique_ptr<mlir::Pass>>
         custom_legalization_passes);
 
-// Compiles a Graph from TF to HLO and adds the resulting HLO to the
-// XlaBuilder. This function adds HLO to a larger HLO computation, so
-// HLO-level inputs are supplied, and HLO-level outputs are produced.
-// xla_params is the HLO-level inputs and returns is the HLO-level outputs.
-// If unconditionally_use_output_shapes is true then the unregistered
-// attribute _output_shapes is always used to set the output shapes of the ops.
-ABSL_DEPRECATED(
-    "Use v1/compile_tf_graph.h::CompileTensorflowGraphToHlo instead.")
-absl::Status BuildHloFromGraph(
-    const Graph& graph, xla::XlaBuilder& builder,
-    mlir::MLIRContext& mlir_context, llvm::ArrayRef<xla::XlaOp> xla_params,
-    std::vector<xla::XlaOp>& returns, bool unconditionally_use_output_shapes,
-    llvm::ArrayRef<XlaArgument> args, llvm::ArrayRef<std::string> control_rets,
-    llvm::StringRef device_type, const FunctionLibraryDefinition& flib_def);
-
 static inline absl::Status CompileToHloGraphAnalysisFailedError() {
   return absl::InternalError("disabled after graph analysis");
 }
