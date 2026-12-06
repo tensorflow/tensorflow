@@ -90,6 +90,7 @@ limitations under the License.
 #include "tensorflow/core/framework/types.pb.h"
 #include "tensorflow/core/protobuf/config.pb.h"
 #include "tensorflow/core/public/session_options.h"
+#include "tensorflow/core/public/version.h"
 
 namespace mlir {
 namespace hlo {
@@ -240,15 +241,13 @@ LogicalResult Tf2XlaRewriter::PrepareParams() {
 
   absl::StatusOr<int64_t> version_or = tensorflow::GetTfGraphProducerVersion(
       op_->getParentOfType<mlir::ModuleOp>());
-  if (!version_or.ok()) {
-    return emitError(op_->getLoc()) << version_or.status().ToString();
-  }
+  int64_t version = version_or.value_or(TF_GRAPH_DEF_VERSION);
 
   flib_def_ = std::make_unique<tensorflow::FunctionLibraryDefinition>(
       tensorflow::OpRegistry::Global(), tensorflow::FunctionDefLibrary());
   pflr_ = std::make_unique<tensorflow::ProcessFunctionLibraryRuntime>(
       device_mgr_.get(), tensorflow::Env::Default(), /*config=*/nullptr,
-      version_or.value(), flib_def_.get(), tensorflow::OptimizerOptions());
+      version, flib_def_.get(), tensorflow::OptimizerOptions());
   params_.function_library = pflr_->GetFLR(device_->name());
   return success();
 }
