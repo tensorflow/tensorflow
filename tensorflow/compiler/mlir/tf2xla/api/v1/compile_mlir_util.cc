@@ -361,15 +361,12 @@ bool CanInlineFunctionsPostLegalization(llvm::StringRef device_type) {
 
 // These passes are grouped together and must run in this specific order.
 void AddLegalizationPasses(mlir::OpPassManager& pm, bool legalize_chlo,
-                           llvm::StringRef device_type, bool enable_op_fallback,
-                           bool lower_to_xla_hlo) {
+                           llvm::StringRef device_type, bool lower_to_xla_hlo) {
   if (lower_to_xla_hlo) {
     // Lower TF quant ops and types to MHLO int.
     mlir::quant::stablehlo::AddQuantizationLoweringPasses(pm);
 
-    pm.addPass(mlir::mhlo::createLegalizeTFPass(
-        legalize_chlo,
-        /*tf2xla_fallback_device_type=*/device_type, enable_op_fallback));
+    pm.addPass(mlir::mhlo::createLegalizeTFPass(legalize_chlo, device_type));
   }
 
   // This has to run after legalization.
@@ -403,8 +400,7 @@ void CreateMlirLoweringPassesPipeline(mlir::PassManager& pm) {
   mlir::quant::stablehlo::AddQuantizationLoweringPasses(pm);
   // Legalize to HLO but force MLIR native only.
   pm.addPass(mlir::mhlo::createLegalizeTFPass(
-      /*legalize_chlo=*/true,
-      /*tf2xla_fallback_device_type=*/std::nullopt, /*prefer_tf2xla=*/false));
+      /*legalize_chlo=*/true, /*device_type=*/""));
   pm.addNestedPass<mlir::func::FuncOp>(mlir::createCanonicalizerPass());
   pm.addPass(mlir::TF::CreateTFShapeInferencePass());
   pm.addPass(mlir::mhlo::CreateLegalizeTFCommunicationPass());
@@ -480,7 +476,7 @@ absl::Status RunMlirPipelineAndMaybeDumpResults(mlir::PassManager& pm,
 // true then the pipeline will include all the legalization passes.
 void CreateConvertMlirToXlaHloPipeline(
     mlir::OpPassManager& pm, llvm::StringRef device_type,
-    bool enable_op_fallback,
+    bool /*enable_op_fallback*/,
     llvm::MutableArrayRef<std::unique_ptr<mlir::Pass>>
         custom_legalization_passes,
     bool lower_to_xla_hlo, bool allow_partial_conversion) {
@@ -572,8 +568,7 @@ void CreateConvertMlirToXlaHloPipeline(
   // These passes are grouped together as they have to run in specific order.
   // Passes before this can run relatively in any order, as long as they happen
   // before legalization.
-  AddLegalizationPasses(pm, legalize_chlo, device_type, enable_op_fallback,
-                        lower_to_xla_hlo);
+  AddLegalizationPasses(pm, legalize_chlo, device_type, lower_to_xla_hlo);
 
   if (lower_to_xla_hlo) {
     // This pass operates on MHLO control flow ops so it should be legalized

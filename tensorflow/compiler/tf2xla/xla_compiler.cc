@@ -1512,8 +1512,8 @@ bool ShouldAddPrecisionToInstruction(
 // Add precisions configs to the HLO module to avoid TensorFloat32 computations
 // in XLA.
 //
-// Some operations, such as Einsum are converted through MlirXlaOpKernel, which
-// doesn't set the precisions, so we set them all here.
+// Some operations, such as Einsum do not set precisions directly, so we set
+// them all here.
 //
 void IncreasePrecisionsToAvoidTF32(xla::HloModuleProto& module) {
   xla::PrecisionConfig precision_config;
