@@ -410,6 +410,7 @@ using WithFusedBatchNormAndLeakyRelu = FusedBatchNormOutputKernel<T, LeakyRelu>;
 
 template <typename T>
 absl::Status InitBiasAddArgs(OpKernelContext* context, BiasAddArgs<T>* args,
+                             int64_t output_channels,
                              const float* leakyrelu_alpha = nullptr) {
   // Bias of the following dimensions: [ output_depth ] or [1, ..., 1,
   // output_depth]
@@ -427,6 +428,16 @@ absl::Status InitBiasAddArgs(OpKernelContext* context, BiasAddArgs<T>* args,
                        "must be 1, got: ",
                        bias.shape().DebugString()));
     }
+  }
+
+  // The output kernel adds the bias across the whole output-channel range, so
+  // a bias with fewer elements than that range is read out of bounds. Reject
+  // it here instead of letting the contraction kernel walk off the buffer.
+  if (bias.NumElements() != output_channels) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "bias must have the same number of elements as the output channel "
+        "dimension (",
+        output_channels, "), but got: ", bias.NumElements()));
   }
 
   const auto data_ptr = [](const Tensor& tensor) -> const T* {

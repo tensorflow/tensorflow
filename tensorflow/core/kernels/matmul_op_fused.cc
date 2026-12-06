@@ -129,11 +129,14 @@ struct LaunchFusedMatMulOp<CPUDevice, T> {
 
     BiasAddArgs<T> bias_add_args;
     if (BiasAddArgs<T>::IsSupported(fusion)) {
+      const int64_t output_channels = output->dim_size(1);
       if (fusion == FusedComputationType::kBiasAddWithLeakyRelu) {
-        OP_REQUIRES_OK(context, InitBiasAddArgs(context, &bias_add_args,
-                                                &fusion_args.leakyrelu_alpha));
+        OP_REQUIRES_OK(context,
+                       InitBiasAddArgs(context, &bias_add_args, output_channels,
+                                       &fusion_args.leakyrelu_alpha));
       } else {
-        OP_REQUIRES_OK(context, InitBiasAddArgs(context, &bias_add_args));
+        OP_REQUIRES_OK(context, InitBiasAddArgs(context, &bias_add_args,
+                                                output_channels));
       }
     }
 
