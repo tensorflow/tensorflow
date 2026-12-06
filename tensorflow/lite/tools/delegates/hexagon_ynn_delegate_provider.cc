@@ -40,6 +40,8 @@ class HexagonYnnDelegateProvider : public DelegateProvider {
                              ToolParam::Create<std::string>(""));
     default_params_.AddParam("hexagon_ynn_num_threads",
                              ToolParam::Create<int32_t>(0));
+    default_params_.AddParam("hexagon_ynn_force_fp16",
+                             ToolParam::Create<bool>(false));
 #endif
   }
 
@@ -73,7 +75,10 @@ std::vector<Flag> HexagonYnnDelegateProvider::CreateFlags(
       CreateFlag<int32_t>(
           "hexagon_ynn_num_threads", params,
           "Number of Hexagon DSP worker threads (0 inherits --num_threads when "
-          "set, or defaults to 4).")};
+          "set, or defaults to 4)."),
+      CreateFlag<bool>(
+          "hexagon_ynn_force_fp16", params,
+          "Force FP16 inference for FP32 subgraphs on the XNNPACK backend.")};
   return flags;
 #else
   return {};
@@ -90,6 +95,8 @@ void HexagonYnnDelegateProvider::LogParams(const ToolParams& params,
                  "HexagonYnn DSP backend", verbose);
   LOG_TOOL_PARAM(params, int32_t, "hexagon_ynn_num_threads",
                  "HexagonYnn DSP threads", verbose);
+  LOG_TOOL_PARAM(params, bool, "hexagon_ynn_force_fp16",
+                 "HexagonYnn force FP16", verbose);
 #endif
 }
 
@@ -127,6 +134,7 @@ TfLiteDelegatePtr HexagonYnnDelegateProvider::CreateTfLiteDelegate(
     if (dsp_threads > 0) {
       options.num_threads = dsp_threads;
     }
+    options.force_fp16 = params.Get<bool>("hexagon_ynn_force_fp16");
 
     TfLiteHexagonYnnInit(
         params.Get<std::string>("hexagon_ynn_lib_path").c_str());
