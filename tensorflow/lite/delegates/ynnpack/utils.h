@@ -40,6 +40,8 @@ enum class CompositeOpType {
   kRuntimeBmm,
   kSdpa,
   kMoe,
+  kGatedDeltaBlock,
+  kGatedDeltaUpdate,
 };
 
 struct NodeInfo {
