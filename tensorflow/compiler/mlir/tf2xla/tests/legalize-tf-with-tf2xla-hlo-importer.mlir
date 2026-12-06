@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 // ==============================================================================
-// RUN: tf-opt "-xla-legalize-tf=device-type=XLA_CPU_JIT prefer-tf2xla=true use-tf2xla-fallback=true" %s -verify-diagnostics -mlir-disable-threading  | FileCheck %s
+// RUN: tf-opt -xla-legalize-tf %s -verify-diagnostics -mlir-disable-threading | FileCheck %s
 
 module attributes {tf.versions = {bad_consumers = [], min_consumer = 0 : i32, producer = 268 : i32}} {
   // CHECK-LABEL: binary_op
@@ -32,8 +32,8 @@ module attributes {tf.versions = {bad_consumers = [], min_consumer = 0 : i32, pr
   // CHECK-LABEL: constant_parameter
   func.func @constant_parameter(%arg0: tensor<2xf32>) -> tensor<2xf32> {
     %0 = "tf.Const"() {value = dense<1.42> : tensor<2xf32>} : () -> tensor<2xf32>
-    // CHECK: mhlo.atan2 %arg0, %2
-    %1 = "tf.Atan2"(%arg0, %0) : (tensor<2xf32>, tensor<2xf32>) -> tensor<2xf32>
+    // CHECK: mhlo.remainder %arg0, %2
+    %1 = "tf.TruncateMod"(%arg0, %0) : (tensor<2xf32>, tensor<2xf32>) -> tensor<2xf32>
     func.return %0 : tensor<2xf32>
   }
 
@@ -54,6 +54,7 @@ module attributes {tf.versions = {bad_consumers = [], min_consumer = 0 : i32, pr
   // CHECK-LABEL: func @testBroadcastGradientArgs
   func.func @testBroadcastGradientArgs(%s0: tensor<4xi32>, %s1: tensor<4xi32>) -> (tensor<1xi32>, tensor<0xi32>) {
     // CHECK:     tf.BroadcastGradientArgs
+    // expected-remark@+1 {{Input 0 to node `tf.BroadcastGradientArgs` with op BroadcastGradientArgs must be a compile-time constant.}}
     %r0, %r1 = "tf.BroadcastGradientArgs"(%s0, %s1) : (tensor<4xi32>, tensor<4xi32>) -> (tensor<1xi32>, tensor<0xi32>)
     func.return %r0, %r1 : tensor<1xi32>, tensor<0xi32>
   }
@@ -86,24 +87,25 @@ module attributes {tf.versions = {bad_consumers = [], min_consumer = 0 : i32, pr
     // CHECK: tf.TensorListReserve
     %0 = "tf.TensorListReserve"(%arg0, %arg1) : (tensor<3xi32>, tensor<i32>) -> tensor<!tf_type.variant<tensor<?x?x?xf32>>>
     // CHECK: tf.TensorListGetItem
+    // expected-remark@+1 {{skipping legalization due to unsupported type}}
     %1 = "tf.TensorListGetItem"(%0, %arg2, %arg0) : (tensor<!tf_type.variant<tensor<?x?x?xf32>>>, tensor<i32>, tensor<3xi32>) -> tensor<?x?x?xf32>
     func.return %1 : tensor<?x?x?xf32>
   }
 
   // CHECK-LABEL: unranked_operand
   func.func @unranked_operand(%arg0: tensor<*xf32>) -> tensor<*xf32> {
-    // CHECK: tf.Atan2
+    // CHECK: tf.TruncateMod
     // expected-remark@+1 {{lowering requires bounded tensor operands}}
-    %0 = "tf.Atan2"(%arg0, %arg0) : (tensor<*xf32>, tensor<*xf32>) -> tensor<*xf32>
+    %0 = "tf.TruncateMod"(%arg0, %arg0) : (tensor<*xf32>, tensor<*xf32>) -> tensor<*xf32>
 
     func.return %0 : tensor<*xf32>
   }
 
   // CHECK-LABEL: dynamic_operand
   func.func @dynamic_operand(%arg0: tensor<?xf32>) -> tensor<?xf32> {
-    // CHECK: tf.Atan2
+    // CHECK: tf.TruncateMod
     // expected-remark@+1 {{lowering requires bounded tensor operands}}
-    %0 = "tf.Atan2"(%arg0, %arg0) : (tensor<?xf32>, tensor<?xf32>) -> tensor<?xf32>
+    %0 = "tf.TruncateMod"(%arg0, %arg0) : (tensor<?xf32>, tensor<?xf32>) -> tensor<?xf32>
 
     func.return %0 : tensor<?xf32>
   }
@@ -117,10 +119,10 @@ module attributes {tf.versions = {bad_consumers = [], min_consumer = 0 : i32, pr
   }
 
   // CHECK-LABEL: unsupported_dtype
-  func.func @unsupported_dtype(%arg0: tensor<2x!tf_type.variant>) -> tensor<2x!tf_type.variant> {
-    // CHECK: tf.AddN
+  func.func @unsupported_dtype(%arg0: tensor<2x!tf_type.variant>, %arg1: tensor<f32>) -> tensor<2x!tf_type.variant> {
+    // CHECK: tf.TensorListPushBack
     // expected-remark@+1 {{skipping legalization due to unsupported type 'tensor<2x!tf_type.variant>'}}
-    %0 = "tf.AddN"(%arg0, %arg0) : (tensor<2x!tf_type.variant>, tensor<2x!tf_type.variant>) -> tensor<2x!tf_type.variant>
+    %0 = "tf.TensorListPushBack"(%arg0, %arg1) : (tensor<2x!tf_type.variant>, tensor<f32>) -> tensor<2x!tf_type.variant>
 
     func.return %0 : tensor<2x!tf_type.variant>
   }
@@ -144,16 +146,16 @@ module attributes {tf.versions = {bad_consumers = [], min_consumer = 0 : i32, pr
     // CHECK: %[[RESHAPE1:.*]] = mhlo.reshape %arg1 : (tensor<4x1x4xf32>) -> tensor<4x4xf32>
     // CHECK: %[[UPDATED_ARG1:.*]] = "mhlo.broadcast_in_dim"(%[[RESHAPE1]]) <{broadcast_dimensions = dense<[0, 2]> : tensor<2xi64>}> : (tensor<4x4xf32>) -> tensor<4x4x4xf32>
 
-    // CHECK: %[[RESULT:.*]] = mhlo.atan2 %[[UPDATED_ARG0]], %[[UPDATED_ARG1]] : tensor<4x4x4xf32>
+    // CHECK: %[[RESULT:.*]] = mhlo.remainder %[[UPDATED_ARG0]], %[[UPDATED_ARG1]] : tensor<4x4x4xf32>
     // CHECK: return %[[RESULT]] : tensor<4x4x4xf32>
 
-    %0 = "tf.Atan2"(%arg0, %arg1) : (tensor<4x1xf32>, tensor<4x1x4xf32>) -> tensor<4x4x4xf32>
+    %0 = "tf.TruncateMod"(%arg0, %arg1) : (tensor<4x1xf32>, tensor<4x1x4xf32>) -> tensor<4x4x4xf32>
     func.return %0: tensor<4x4x4xf32>
   }
 
   // CHECK-LABEL: func @ternary_op
   func.func @ternary_op(%arg0: tensor<2xi1>, %arg1: tensor<2xi32>, %arg2: tensor<2xi32>) -> tensor<2xi32> {
-    // CHECK: mhlo.select %arg0, %arg1, %arg2
+    // CHECK: mhlo.select {{.*}} : tensor<2xi1>, tensor<2xi32>
     %0 = "tf.SelectV2"(%arg0, %arg1, %arg2) : (tensor<2xi1>, tensor<2xi32>, tensor<2xi32>) -> tensor<2xi32>
     func.return %0: tensor<2xi32>
   }
@@ -167,8 +169,8 @@ module attributes {tf.versions = {bad_consumers = [], min_consumer = 0 : i32, pr
 
   // CHECK-LABEL: func @constant
   func.func @constant(%arg0: tensor<f32>) -> tensor<f32> {
-    // CHECK: %[[ONE:.*]] = mhlo.constant dense<1.000000e+00> : tensor<f32>
-    // CHECK: %[[RESULT:.*]] = mhlo.divide %[[ONE]], %arg0 : tensor<f32>
+    // CHECK: mhlo.constant dense<1.000000e+00> : tensor<f32>
+    // CHECK: %[[RESULT:.*]] = mhlo.divide %{{.*}}, %arg0 : tensor<f32>
     // CHECK: return %[[RESULT]]
 
     %0 = "tf.Inv"(%arg0) : (tensor<f32>) -> tensor<f32>
@@ -199,9 +201,9 @@ module attributes {tf.versions = {bad_consumers = [], min_consumer = 0 : i32, pr
 
   // CHECK-LABEL: dynamic_result_type
   func.func @dynamic_result_type(%arg0: tensor<2xf32>) -> tensor<*xf32> {
-    // CHECK: %[[RESULT:.*]] = mhlo.atan2 %arg0, %arg0 : tensor<2xf32>
+    // CHECK: %[[RESULT:.*]] = mhlo.remainder %arg0, %arg0 : tensor<2xf32>
     // CHECK: tensor.cast %[[RESULT]] : tensor<2xf32> to tensor<*xf32>
-    %0 = "tf.Atan2"(%arg0, %arg0) : (tensor<2xf32>, tensor<2xf32>) -> tensor<*xf32>
+    %0 = "tf.TruncateMod"(%arg0, %arg0) : (tensor<2xf32>, tensor<2xf32>) -> tensor<*xf32>
 
     // return %[[RESULT]]
     func.return %0 : tensor<*xf32>
@@ -450,14 +452,14 @@ module attributes {tf.versions = {bad_consumers = [], min_consumer = 0 : i32, pr
   // is not attempted even if they are in allow-list. XLA op kernels for these
   // ops compile the function to HLO on-demand which won't work in our case as it
   // may contain unsupported ops in the fallback nor we provide XlaCompiler to
-  // the kernel. Using a allowed op Atan2 to protect against future addition of a
-  // new op with a symbol ref.
+  // the kernel. Using a allowed op TruncateMod to protect against future
+  // addition of a new op with a symbol ref.
 
-  // CHECK-LABEL: @atan2_with_symbol_ref
-  func.func @atan2_with_symbol_ref(%arg0: tensor<2xf32>) -> tensor<2xf32> {
-    // CHECK: tf.Atan2
+  // CHECK-LABEL: @truncate_mod_with_symbol_ref
+  func.func @truncate_mod_with_symbol_ref(%arg0: tensor<2xf32>) -> tensor<2xf32> {
+    // CHECK: tf.TruncateMod
     // expected-remark@+1 {{ops with symbol references are not supported}}
-    %0 = "tf.Atan2"(%arg0, %arg0) {_body = @identity} : (tensor<2xf32>, tensor<2xf32>) -> tensor<2xf32>
+    %0 = "tf.TruncateMod"(%arg0, %arg0) {_body = @identity} : (tensor<2xf32>, tensor<2xf32>) -> tensor<2xf32>
 
     func.return %0 : tensor<2xf32>
   }
@@ -486,13 +488,10 @@ module attributes {tf.versions = {bad_consumers = [], min_consumer = 0 : i32, pr
     // CHECK-SAME: <{dimension = 0 : i64}> : (tensor<4xf32>, tensor<i32>) -> tensor<?xf32, #mhlo.type_extensions<bounds = [4]>>
     %0 = "tf.XlaSetDynamicDimensionSize"(%input, %dimension, %size) : (tensor<4xf32>, tensor<i32>, tensor<i32>) -> tensor<?xf32>
 
-    %axis = "tf.Const"() { value = dense<0> : tensor<1xi32> } : () -> tensor<1xi32>
-    // CHECK: %[[REVERSED:.*]] = "mhlo.reverse"(%[[BOUNDED]])
-    // CHECK-SAME: {dimensions = dense<0> : tensor<1xi64>}
-    // CHECK-SAME: (tensor<?xf32, #mhlo.type_extensions<bounds = [4]>>) -> tensor<?xf32, #mhlo.type_extensions<bounds = [4]>>
-    %1 = "tf.ReverseV2"(%0, %axis) : (tensor<?xf32>, tensor<1xi32>) -> tensor<?xf32>
+    // CHECK: %[[REM:.*]] = mhlo.remainder %[[BOUNDED]], %[[BOUNDED]] : tensor<?xf32, #mhlo.type_extensions<bounds = [4]>>
+    %1 = "tf.TruncateMod"(%0, %0) : (tensor<?xf32>, tensor<?xf32>) -> tensor<?xf32>
 
-    // CHECK: %[[RESULT:.*]] = tensor.cast %[[REVERSED]] : tensor<?xf32, #mhlo.type_extensions<bounds = [4]>> to tensor<?xf32>
+    // CHECK: %[[RESULT:.*]] = tensor.cast %[[REM]] : tensor<?xf32, #mhlo.type_extensions<bounds = [4]>> to tensor<?xf32>
     // CHECK: return %[[RESULT]] : tensor<?xf32>
     func.return %1 : tensor<?xf32>
   }
@@ -506,11 +505,10 @@ module attributes {tf.versions = {bad_consumers = [], min_consumer = 0 : i32, pr
 
     // CHECK: %[[ORIGINAL:.*]] = tensor.cast %[[BOUNDED]] : tensor<?xf32, #mhlo.type_extensions<bounds = [4]>> to tensor<?xf32>
 
-    %axis = "tf.Const"() { value = dense<0> : tensor<1xi32> } : () -> tensor<1xi32>
-    // CHECK: tf.ReverseV2
-    // CHECK-SAME: (tensor<?xf32>, tensor<1xi32>) -> tensor<?xf32>
+    // CHECK: tf.TruncateMod
+    // CHECK-SAME: (tensor<?xf32>, tensor<?xf32>) -> tensor<?xf32>
     // expected-remark@+1 {{lowering requires bounded tensor operands}}
-    %1 = "tf.ReverseV2"(%0, %axis) {_body = @identity} : (tensor<?xf32>, tensor<1xi32>) -> tensor<?xf32>
+    %1 = "tf.TruncateMod"(%0, %0) {_body = @identity} : (tensor<?xf32>, tensor<?xf32>) -> tensor<?xf32>
 
     func.return %1 : tensor<?xf32>
   }
@@ -572,25 +570,21 @@ module attributes {tf.versions = {bad_consumers = [], min_consumer = 0 : i32, pr
     // CHECK: %[[bcast_arg3:.+]] = "mhlo.dynamic_broadcast_in_dim"(%arg3, {{.*}}) <{broadcast_dimensions = dense<3> : tensor<1xi64>}> : (tensor<8xf32>, tensor<4xindex>) -> tensor<8x8x8x8xf32>
     // CHECK: %[[sub:.*]] = mhlo.subtract %[[act]], %[[bcast_arg3]] : tensor<8x8x8x8xf32>
     // CHECK: %[[mul:.*]] = mhlo.multiply %[[grad]], %[[sub]] : tensor<8x8x8x8xf32>
-    // CHECK: mhlo.constant dense<[0, 1, 2]> : tensor<3xi64>
     // CHECK-NEXT: %[[cmul:.*]] = mhlo.convert %[[mul]] : tensor<8x8x8x8xf32>
-    // CHECK-NEXT: %[[init:.*]] = mhlo.constant dense<0.000000e+00> : tensor<f32>
-    // CHECK-NEXT: %[[convert_init:.*]] = mhlo.convert %[[init]] : tensor<f32>
-    // CHECK: %[[red1:.*]] = mhlo.reduce(%[[cmul]] init: %[[convert_init]]) applies mhlo.add across dimensions = [0, 1, 2] : (tensor<8x8x8x8xf32>, tensor<f32>) -> tensor<8xf32>
-    // CHECK: %[[scr2:.*]] = mhlo.convert %[[red1]] : tensor<8xf32>
+    // CHECK-NEXT: %[[init:.*]] = mhlo.constant dense<-0.000000e+00> : tensor<f32>
+    // CHECK-NEXT: %[[red1:.*]] = mhlo.reduce(%[[cmul]] init: %[[init]]) applies mhlo.add across dimensions = [0, 1, 2] : (tensor<8x8x8x8xf32>, tensor<f32>) -> tensor<8xf32>
+    // CHECK-NEXT: %[[scr2:.*]] = mhlo.convert %[[red1]] : tensor<8xf32>
 
-    // CHECK: %[[mul2:.*]] = mhlo.multiply %arg2, %[[scr1]] : tensor<8xf32>
+    // CHECK-NEXT: %[[mul2:.*]] = mhlo.multiply %arg2, %[[scr1]] : tensor<8xf32>
     // CHECK: %[[bcast_mul2:.+]] = "mhlo.dynamic_broadcast_in_dim"(%[[mul2]], {{.*}}) <{broadcast_dimensions = dense<3> : tensor<1xi64>}> : (tensor<8xf32>, tensor<4xindex>) -> tensor<8x8x8x8xf32>
-    // CHECK: %[[mul3:.*]] = mhlo.multiply %[[grad]], %[[bcast_mul2]] : tensor<8x8x8x8xf32>
+    // CHECK-NEXT: %[[mul3:.*]] = mhlo.multiply %[[grad]], %[[bcast_mul2]] : tensor<8x8x8x8xf32>
 
-    // CHECK: %[[scale_backprop:.*]] = mhlo.multiply %[[scr1]], %[[scr2]] : tensor<8xf32>
+    // CHECK-NEXT: %[[scale_backprop:.*]] = mhlo.multiply %[[scr1]], %[[scr2]] : tensor<8xf32>
 
-    // CHECK: mhlo.constant dense<[0, 1, 2]> : tensor<3xi64>
-    // CHECK: %[[cgrad:.*]] = mhlo.convert %[[grad]] : tensor<8x8x8x8xf32>
-    // CHECK: %[[init2:.*]] = mhlo.constant dense<0.000000e+00> : tensor<f32>
-    // CHECK-NEXT: %[[convert_init2:.*]] = mhlo.convert %[[init2]] : tensor<f32>
-    // CHECK: %[[red2:.*]] = mhlo.reduce(%[[cgrad]] init: %[[convert_init2]]) applies mhlo.add across dimensions = [0, 1, 2] : (tensor<8x8x8x8xf32>, tensor<f32>) -> tensor<8xf32>
-    // CHECK: %[[offset_backprop:.*]] = mhlo.convert %[[red2]] : tensor<8xf32>
+    // CHECK-NEXT: %[[cgrad:.*]] = mhlo.convert %[[grad]] : tensor<8x8x8x8xf32>
+    // CHECK-NEXT: %[[init2:.*]] = mhlo.constant dense<-0.000000e+00> : tensor<f32>
+    // CHECK-NEXT: %[[red2:.*]] = mhlo.reduce(%[[cgrad]] init: %[[init2]]) applies mhlo.add across dimensions = [0, 1, 2] : (tensor<8x8x8x8xf32>, tensor<f32>) -> tensor<8xf32>
+    // CHECK-NEXT: %[[offset_backprop:.*]] = mhlo.convert %[[red2]] : tensor<8xf32>
 
     // CHECK: %[[x_backprop:.*]] = mhlo.convert %[[mul3]] : tensor<8x8x8x8xf32>
     // CHECK: return %[[x_backprop]] : tensor<8x8x8x8xf32>
@@ -698,6 +692,133 @@ module attributes {tf.versions = {bad_consumers = [], min_consumer = 0 : i32, pr
         T = i32, align = "RIGHT_LEFT"
     } : (tensor<7x140x128xi32>, tensor<2xi32>, tensor<i32>) -> tensor<7x22x128xi32>
     func.return %2: tensor<7x22x128xi32>
+  }
+
+  // CHECK-LABEL: func @identity_n
+  func.func @identity_n(%arg0: tensor<1xi32>, %arg1: tensor<1xf32>) -> (tensor<1xi32>, tensor<1xf32>) {
+    // CHECK-NOT: tf.IdentityN
+    // CHECK: return %arg0, %arg1
+    %0:2 = "tf.IdentityN"(%arg0, %arg1) : (tensor<1xi32>, tensor<1xf32>) -> (tensor<1xi32>, tensor<1xf32>)
+    func.return %0#0, %0#1 : tensor<1xi32>, tensor<1xf32>
+  }
+
+  // CHECK-LABEL: func @rfft
+  func.func @rfft(%arg0: tensor<8xf32>) -> tensor<5xcomplex<f32>> {
+    %fftlength = "tf.Const"() {value = dense<[8]> : tensor<1xi32>} : () -> tensor<1xi32>
+    // CHECK-NOT: tf.RFFT
+    // CHECK: mhlo.fft
+    %0 = "tf.RFFT"(%arg0, %fftlength) : (tensor<8xf32>, tensor<1xi32>) -> tensor<5xcomplex<f32>>
+    func.return %0 : tensor<5xcomplex<f32>>
+  }
+
+  // CHECK-LABEL: func @ifft
+  func.func @ifft(%arg0: tensor<8xcomplex<f32>>) -> tensor<8xcomplex<f32>> {
+    // CHECK-NOT: tf.IFFT
+    // CHECK: mhlo.fft
+    %0 = "tf.IFFT"(%arg0) : (tensor<8xcomplex<f32>>) -> tensor<8xcomplex<f32>>
+    func.return %0 : tensor<8xcomplex<f32>>
+  }
+
+  // CHECK-LABEL: func @select_op
+  func.func @select_op(%arg0: tensor<2x6x8xi1>, %arg1: tensor<2x6x8xi32>, %arg2: tensor<2x6x8xi32>) -> tensor<2x6x8xi32> {
+    // CHECK-NOT: tf.Select
+    // CHECK: mhlo.select
+    %0 = "tf.Select"(%arg0, %arg1, %arg2) : (tensor<2x6x8xi1>, tensor<2x6x8xi32>, tensor<2x6x8xi32>) -> tensor<2x6x8xi32>
+    func.return %0 : tensor<2x6x8xi32>
+  }
+
+  // CHECK-LABEL: func @fused_batch_norm_v2
+  func.func @fused_batch_norm_v2(%arg0: tensor<8x8x8x8xf32>, %arg1: tensor<8xf32>, %arg2: tensor<8xf32>, %arg3: tensor<8xf32>, %arg4: tensor<8xf32>) -> tensor<8x8x8x8xf32> {
+    // CHECK-NOT: tf.FusedBatchNormV2
+    // CHECK: mhlo.batch_norm_inference
+    %0:5 = "tf.FusedBatchNormV2"(%arg0, %arg1, %arg2, %arg3, %arg4) {T = "tfdtype$DT_FLOAT", data_format = "NHWC", epsilon = 0.001 : f32, is_training = false} : (tensor<8x8x8x8xf32>, tensor<8xf32>, tensor<8xf32>, tensor<8xf32>, tensor<8xf32>) -> (tensor<8x8x8x8xf32>, tensor<8xf32>, tensor<8xf32>, tensor<8xf32>, tensor<8xf32>)
+    func.return %0#0 : tensor<8x8x8x8xf32>
+  }
+
+  // CHECK-LABEL: func @xla_dot_v2
+  func.func @xla_dot_v2(%arg0: tensor<2x3xf32>, %arg1: tensor<3x4xf32>) -> tensor<2x4xf32> {
+    // CHECK-NOT: tf.XlaDotV2
+    // CHECK: "mhlo.dot"
+    %0 = "tf.XlaDotV2"(%arg0, %arg1) {device = "", dimension_numbers = "\0A\01\01\12\01\00", precision_config = ""} : (tensor<2x3xf32>, tensor<3x4xf32>) -> tensor<2x4xf32>
+    func.return %0 : tensor<2x4xf32>
+  }
+
+  // CHECK-LABEL: func @xla_replica_id
+  func.func @xla_replica_id() -> tensor<i32> {
+    // CHECK-NOT: tf.XlaReplicaId
+    // CHECK: mhlo.replica_id
+    %0 = "tf.XlaReplicaId"() : () -> tensor<i32>
+    func.return %0 : tensor<i32>
+  }
+
+  // CHECK-LABEL: func @xla_optimization_barrier
+  func.func @xla_optimization_barrier(%arg0: tensor<2xf32>, %arg1: tensor<2xi32>) -> (tensor<2xf32>, tensor<2xi32>) {
+    // CHECK-NOT: tf.XlaOptimizationBarrier
+    // CHECK: mhlo.optimization_barrier
+    %0:2 = "tf.XlaOptimizationBarrier"(%arg0, %arg1) : (tensor<2xf32>, tensor<2xi32>) -> (tensor<2xf32>, tensor<2xi32>)
+    func.return %0#0, %0#1 : tensor<2xf32>, tensor<2xi32>
+  }
+
+  // CHECK-LABEL: func @xla_reduce_precision
+  func.func @xla_reduce_precision(%arg0: tensor<2xf32>) -> tensor<2xf32> {
+    // CHECK-NOT: tf.XlaReducePrecision
+    // CHECK: mhlo.reduce_precision
+    %0 = "tf.XlaReducePrecision"(%arg0) {exponent_bits = 5 : i64, mantissa_bits = 10 : i64} : (tensor<2xf32>) -> tensor<2xf32>
+    func.return %0 : tensor<2xf32>
+  }
+
+  // CHECK-LABEL: func @xla_einsum
+  func.func @xla_einsum(%arg0: tensor<2x3xf32>, %arg1: tensor<3x4xf32>) -> tensor<2x4xf32> {
+    // CHECK-NOT: tf.XlaEinsum
+    // CHECK: "mhlo.dot"
+    %0 = "tf.XlaEinsum"(%arg0, %arg1) {equation = "ij,jk->ik"} : (tensor<2x3xf32>, tensor<3x4xf32>) -> tensor<2x4xf32>
+    func.return %0 : tensor<2x4xf32>
+  }
+
+  // CHECK-LABEL: func @diag_part
+  func.func @diag_part(%arg0: tensor<4x3x4x3xf32>) -> tensor<4x3xf32> {
+    // CHECK-NOT: tf.DiagPart
+    // CHECK: return
+    %0 = "tf.DiagPart"(%arg0) : (tensor<4x3x4x3xf32>) -> tensor<4x3xf32>
+    func.return %0 : tensor<4x3xf32>
+  }
+
+  // CHECK-LABEL: func @xla_conv_v2
+  func.func @xla_conv_v2(%arg0: tensor<4x8x8x16xf32>, %arg1: tensor<3x3x16x16xf32>) -> tensor<4x8x8x16xf32> {
+    %1 = "tf.Const"() {value = dense<1> : tensor<i32>} : () -> tensor<i32>
+    %2 = "tf.Const"() {value = dense<1> : tensor<2x2xi32>} : () -> tensor<2x2xi32>
+    %3 = "tf.Const"() {value = dense<1> : tensor<2xi32>} : () -> tensor<2xi32>
+    // CHECK-NOT: tf.XlaConvV2
+    // CHECK: mhlo.convolution
+    %4 = "tf.XlaConvV2"(%arg0, %arg1, %3, %2, %3, %3, %1) {batch_group_count = 1 : i64, device = "", dimension_numbers = "\18\02 \032\02\00\01@\03P\03Z\02\01\02b\02\01\02", precision_config = ""} : (tensor<4x8x8x16xf32>, tensor<3x3x16x16xf32>, tensor<2xi32>, tensor<2x2xi32>, tensor<2xi32>, tensor<2xi32>, tensor<i32>) -> tensor<4x8x8x16xf32>
+    func.return %4 : tensor<4x8x8x16xf32>
+  }
+
+  // CHECK-LABEL: func @xla_dynamic_slice
+  func.func @xla_dynamic_slice(%arg0: tensor<8x512x384xbf16>, %arg1: tensor<3xi32>) -> tensor<1x512x384xbf16> {
+    %cst = "tf.Const"() {value = dense<[1, 512, 384]> : tensor<3xi32>} : () -> tensor<3xi32>
+    // CHECK-NOT: tf.XlaDynamicSlice
+    // CHECK: mhlo.dynamic_slice
+    %0 = "tf.XlaDynamicSlice"(%arg0, %arg1, %cst) {device = ""} : (tensor<8x512x384xbf16>, tensor<3xi32>, tensor<3xi32>) -> tensor<1x512x384xbf16>
+    func.return %0 : tensor<1x512x384xbf16>
+  }
+
+  // CHECK-LABEL: func @random_shuffle
+  func.func @random_shuffle(%arg0: tensor<2xf32>) -> tensor<2xf32> {
+    // CHECK-NOT: tf.RandomShuffle
+    // CHECK: return
+    %0 = "tf.RandomShuffle"(%arg0) {seed = 1 : i64, seed2 = 2 : i64} : (tensor<2xf32>) -> tensor<2xf32>
+    func.return %0 : tensor<2xf32>
+  }
+
+  // CHECK-LABEL: func @xla_rng_bit_generator
+  func.func @xla_rng_bit_generator(%arg0: tensor<2xui64>) -> (tensor<2xui64>, tensor<4xui32>) {
+    %alg = "tf.Const"() {value = dense<2> : tensor<i32>} : () -> tensor<i32>
+    %shape = "tf.Const"() {value = dense<[4]> : tensor<1xi32>} : () -> tensor<1xi32>
+    // CHECK-NOT: tf.XlaRngBitGenerator
+    // CHECK: mhlo.rng_bit_generator
+    %key, %val = "tf.XlaRngBitGenerator"(%alg, %arg0, %shape) : (tensor<i32>, tensor<2xui64>, tensor<1xi32>) -> (tensor<2xui64>, tensor<4xui32>)
+    func.return %key, %val : tensor<2xui64>, tensor<4xui32>
   }
 
   // CHECK-LABEL: func @xla_call_module
