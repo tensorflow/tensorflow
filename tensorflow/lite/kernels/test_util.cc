@@ -337,6 +337,47 @@ int SingleOpModel::AddInput(const TensorData& t) {
   return id;
 }
 
+int SingleOpModel::AddConstBlockwiseInput(
+    TensorType type, const std::vector<int>& shape,
+    const std::vector<uint8_t>& data,
+    const BlockShapeQuantization& quantization) {
+  const int id = tensors_.size();
+  const bool has_zero_points = !quantization.zero_point_shape.empty();
+  ABSL_CHECK_EQ(has_zero_points, !quantization.zero_point_data.empty())
+      << "Zero point data and shape must be given together";
+  auto details = CreateBlockwiseQuantization(
+      builder_, /*scales=*/id + 1,
+      /*zero_points=*/has_zero_points ? id + 2 : kTfLiteOptionalTensor,
+      /*block_size=*/0,
+      builder_.CreateVector<int32_t>(quantization.block_shape));
+  auto q_params = CreateQuantizationParameters(
+      builder_, /*min=*/0, /*max=*/0, /*scale=*/0, /*zero_point=*/0,
+      QuantizationDetails_BlockwiseQuantization, details.Union());
+
+  // The first buffer is the empty buffer of non-constant tensors.
+  if (buffers_.empty()) {
+    buffers_.push_back(CreateBuffer(builder_, builder_.CreateVector({})));
+  }
+  const int buffer_id = buffers_.size();
+  builder_.ForceVectorAlignment(data.size(), sizeof(uint8_t), 16);
+  buffers_.push_back(CreateBuffer(builder_, builder_.CreateVector(data)));
+  tensors_.push_back(CreateTensor(builder_, builder_.CreateVector<int>(shape),
+                                  type, buffer_id, /*name=*/0, q_params));
+  tensor_data_[id] = TensorData(type, shape);
+
+  AddTensor<uint8_t>(
+      TensorData(quantization.scale_type, quantization.scale_shape),
+      quantization.scale_data.data(), quantization.scale_data.size());
+  if (has_zero_points) {
+    AddTensor<uint8_t>(
+        TensorData(quantization.zero_point_type, quantization.zero_point_shape),
+        quantization.zero_point_data.data(),
+        quantization.zero_point_data.size());
+  }
+  inputs_.push_back(id);
+  return id;
+}
+
 int SingleOpModel::AddVariableInput(const TensorData& t) {
   int id = 0;
   if (t.per_channel_quantization) {
