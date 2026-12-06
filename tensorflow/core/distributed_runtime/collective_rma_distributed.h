@@ -15,6 +15,8 @@ limitations under the License.
 #ifndef TENSORFLOW_CORE_DISTRIBUTED_RUNTIME_COLLECTIVE_RMA_DISTRIBUTED_H_
 #define TENSORFLOW_CORE_DISTRIBUTED_RUNTIME_COLLECTIVE_RMA_DISTRIBUTED_H_
 
+#include <memory>
+
 #include "tensorflow/core/common_runtime/collective_rma_local.h"
 #include "tensorflow/core/framework/cancellation.h"
 #include "tensorflow/core/framework/tensor.h"
@@ -30,13 +32,9 @@ class CollectiveRemoteAccessDistributed : public CollectiveRemoteAccessLocal {
       const DeviceMgr* dev_mgr, DeviceResolverInterface* dev_resolver,
       std::shared_ptr<UnboundedWorkQueue> work_queue,
       WorkerCacheInterface* worker_cache, int64_t step_id,
-      std::string task_name)
-      : CollectiveRemoteAccessLocal(dev_mgr, dev_resolver, step_id),
-        worker_cache_(worker_cache),
-        work_queue_(std::move(work_queue)),
-        task_name_(std::move(task_name)) {}
+      std::string task_name);
 
-  ~CollectiveRemoteAccessDistributed() override = default;
+  ~CollectiveRemoteAccessDistributed() override;
 
   void RecvFromPeer(const std::string& peer_device,
                     const std::string& peer_task, bool peer_is_local,
@@ -58,8 +56,13 @@ class CollectiveRemoteAccessDistributed : public CollectiveRemoteAccessLocal {
   // Ownership of `work_queue_` is shared between `this` and
   // `CollectiveExecutorMgr`.
   std::shared_ptr<UnboundedWorkQueue> work_queue_;
-  CancellationManager abortion_cancel_mgr_;
+  std::shared_ptr<CancellationManager> abortion_cancel_mgr_ =
+      std::make_shared<CancellationManager>();
   std::string task_name_;
+
+ private:
+  class WorkQueueHandle;
+  std::shared_ptr<WorkQueueHandle> work_queue_handle_;
 };
 
 }  // namespace tensorflow
