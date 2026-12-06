@@ -14,7 +14,7 @@
 # ==============================================================================
 
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
-load("//tensorflow:pytype.default.bzl", "pytype_strict_library")
+load("@xla//third_party/rules_python/python:py_library.bzl", "py_library")
 load("//tensorflow:tensorflow.default.bzl", "tf_python_pybind_extension")
 
 visibility = ["//tensorflow/core/function:__subpackages__"]
@@ -56,12 +56,13 @@ tf_python_pybind_extension(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "test_pass_py",
     testonly = 1,
     srcs = [
         "test_pass.py",
     ],
+    type_checking = True,
     visibility = visibility,
     deps = [
         ":test_pass_pybind",

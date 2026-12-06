@@ -13,7 +13,7 @@
 # limitations under the License.
 # ==============================================================================
 
-load("//tensorflow:pytype.default.bzl", "pytype_strict_library")
+load("@xla//third_party/rules_python/python:py_library.bzl", "py_library")
 load(
     "//tensorflow:tensorflow.default.bzl",
     "tf_py_strict_test",
@@ -28,10 +28,11 @@ package(
     licenses = ["notice"],
 )
 
-pytype_strict_library(
+py_library(
     name = "testing",
     srcs = ["testing.py"],
     tags = ["no_pip"],
+    type_checking = True,
     visibility = ["//visibility:public"],
 )
 
