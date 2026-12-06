@@ -189,9 +189,7 @@ class InterpreterBuilder {
   /// behavior unchanged.
   /// WARNING: This is an experimental API and subject to change.
   void SetSubgraphSpecializations(
-      std::vector<SubgraphSpecialization> specializations) {
-    subgraph_specializations_ = std::move(specializations);
-  }
+      std::vector<SubgraphSpecialization> specializations);
 
  private:
   TfLiteStatus BuildLocalIndexToRegistrationMapping();
@@ -221,11 +219,21 @@ class InterpreterBuilder {
       const flatbuffers::Vector<flatbuffers::Offset<Buffer>>* buffers,
       Subgraph* modified_subgraph, TfLiteTelemetrySubgraphInfo* subgraph_info,
       int subgraph_index);
-  // Applies `subgraph_specializations_` to `interpreter`, whose first
+  class SubgraphSpecializer {
+   public:
+    virtual ~SubgraphSpecializer() = default;
+    virtual int CountAddSubgraphs() const = 0;
+    virtual TfLiteStatus Apply(InterpreterBuilder* builder,
+                               Interpreter* interpreter,
+                               int num_model_subgraphs) const = 0;
+  };
+  class SubgraphSpecializerImpl;
+  // Applies `specializations` to `interpreter`, whose first
   // `num_model_subgraphs` subgraphs are already built. Add-mode clones are
   // written to the subgraphs following those.
-  TfLiteStatus ApplySubgraphSpecializations(Interpreter* interpreter,
-                                            int num_model_subgraphs);
+  TfLiteStatus ApplySubgraphSpecializations(
+      Interpreter* interpreter, int num_model_subgraphs,
+      const std::vector<SubgraphSpecialization>& specializations);
 
   const ::tflite::Model* model_;
   const OpResolver& op_resolver_;
@@ -248,7 +256,7 @@ class InterpreterBuilder {
   InterpreterOptions options_;
 
   std::unique_ptr<telemetry::TelemetryProfiler> telemetry_profiler_;
-  std::vector<SubgraphSpecialization> subgraph_specializations_;
+  std::unique_ptr<SubgraphSpecializer> subgraph_specializer_;
 };
 
 }  // namespace impl
