@@ -119,6 +119,21 @@ Operation* GetBiasConstOp(Operation* op) {
   return isa<stablehlo::ConstantOp>(bias_const_op) ? bias_const_op : nullptr;
 }
 
+// Reshapes the value of a bias constant to `bias_shape`, the 1D shape of the
+// bias type. The original constant can have extra unit dimensions (e.g. `1x3`),
+// which would not match the per-axis quantization parameters of the bias type.
+// Returns the value unchanged if it cannot be reshaped.
+ElementsAttr ReshapeBiasValue(const ElementsAttr bias_value,
+                              const ArrayRef<int64_t> bias_shape) {
+  auto dense_bias_value = dyn_cast<DenseElementsAttr>(bias_value);
+  if (!dense_bias_value || dense_bias_value.getNumElements() !=
+                               ShapedType::getNumElements(bias_shape)) {
+    return bias_value;
+  }
+  return dense_bias_value.reshape(
+      RankedTensorType::get(bias_shape, dense_bias_value.getElementType()));
+}
+
 // Creates a new `tfl.qconst` op for the quantized filter. Transposes the
 // filter value from [i, o] -> [o, i]. This is because we assume `[i, o]`
 // format for `stablehlo.dot_general` (i.e. contracting dimension == 1)
@@ -938,8 +953,9 @@ class RewriteQuantizedDotGeneralOpToTflFullyConnectedOrBatchMatmulOp
         if (bias_const_op != nullptr) {
           const auto bias_type = RankedTensorType::getChecked(
               op->getLoc(), bias_shape, bias_quantized_type);
-          const auto bias_value = cast<DenseIntElementsAttr>(
-              cast<stablehlo::ConstantOp>(bias_const_op).getValue());
+          const ElementsAttr bias_value = ReshapeBiasValue(
+              cast<stablehlo::ConstantOp>(bias_const_op).getValue(),
+              bias_shape);
 
           *bias_tfl_op = TFL::QConstOp::create(
               rewriter, op->getLoc(),
@@ -1463,8 +1479,8 @@ class RewriteQuantizedConvolutionOp
     if (fuse_bias_constant && has_i32_output) {
       Operation* add_op = FindUserOfType<stablehlo::AddOp>(op);
       Operation* bias_const_op = GetBiasConstOp(add_op);
-      const ElementsAttr bias_constant_value =
-          cast<stablehlo::ConstantOp>(bias_const_op).getValue();
+      const ElementsAttr bias_constant_value = ReshapeBiasValue(
+          cast<stablehlo::ConstantOp>(bias_const_op).getValue(), bias_shape);
       bias = TFL::QConstOp::create(rewriter, op.getLoc(),
                                    /*output=*/TypeAttr::get(bias_type),
                                    /*value=*/bias_constant_value);
