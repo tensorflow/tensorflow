@@ -15,6 +15,10 @@ limitations under the License.
 
 // See docs in ../ops/math_ops.cc.
 
+#include <cstddef>
+
+#include "absl/container/inlined_vector.h"
+#include "tensorflow/core/framework/types.pb.h"
 #define EIGEN_USE_THREADS
 
 #include "tensorflow/core/kernels/bincount_op.h"
