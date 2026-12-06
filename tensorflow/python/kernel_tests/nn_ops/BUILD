@@ -635,6 +635,7 @@ cuda_py_strict_test(
         "no_cuda_asan",  # times out
     ],
     deps = [
+        "//tensorflow/python/eager:backprop",
         "//tensorflow/python/framework:config",
         "//tensorflow/python/framework:constant_op",
         "//tensorflow/python/framework:errors",
