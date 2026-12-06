@@ -277,7 +277,7 @@ absl::Status NestedStackRaggedTensors(
         ragged_components[i].values().shape().dim_size(0);
     if (component_rows < 0 ||
         component_rows > std::numeric_limits<int>::max() - values_size64) {
-      return errors::InvalidArgument(
+      return absl::InvalidArgumentError(
           "Stacked ragged values size exceeds supported range.");
     }
     values_size64 += component_rows;
