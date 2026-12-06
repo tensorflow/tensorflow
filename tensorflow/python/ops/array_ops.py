@@ -2547,7 +2547,8 @@ def matrix_set_diag(
   `max_diag_len` is the longest diagonal in the range `[k[0], k[1]]`,
   `max_diag_len = min(M + min(k[1], 0), N + min(-k[0], 0))`
 
-  The output is a tensor of rank `k+1` with dimensions `[I, J, ..., L, M, N]`.
+  The output has the same shape as `input`: rank `r+1`, with dimensions
+  `[I, J, ..., L, M, N]`.
   If `k` is scalar or `k[0] == k[1]`:
 
   ```
@@ -2642,9 +2643,9 @@ def matrix_set_diag(
   ```
 
   Args:
-    input: A `Tensor` with rank `k + 1`, where `k >= 1`.
-    diagonal:  A `Tensor` with rank `k`, when `d_lower == d_upper`, or `k + 1`,
-      otherwise. `k >= 1`.
+    input: A `Tensor` with rank `r + 1`, where `r >= 1`.
+    diagonal:  A `Tensor` with rank `r`, when `k` is a scalar or
+      `k[0] == k[1]`, or `r + 1` otherwise. `r >= 1`.
     name: A name for the operation (optional).
     k: Diagonal offset(s). Positive value means superdiagonal, 0 refers to the
       main diagonal, and negative value means subdiagonals. `k` can be a single
