@@ -23,25 +23,15 @@ def LegalizeTF : Pass<"xla-legalize-tf", "ModuleOp"> {
   let description = [{
     Legalizes from TF dialect to HLO dialect. When allow_partial_conversion is
     false, emits an error if there is any operation that can't be legalized.
-    When `tf2xla_fallback_device_type` is not `None`, also uses legalization
-    patterns from TF2XLA fallback for provided device type (see
-    legalize_tf_with_tf2xla.cc for details). By default, TF2XLA fallback is not
-    used.
+    Also uses legalization patterns from TF2XLA fallback for `device_type`
+    (see legalize_tf_with_tf2xla.cc for details).
   }];
   let options = [
     Option<"legalize_chlo_", "legalize-chlo", "bool", /*default=*/"true",
         "Legalizes intermediate chlo ops to hlo">,
-    Option<"use_tf2xla_fallback_", "use-tf2xla-fallback", "bool",
-        /*default=*/"false",
-        "Use TF2XLA fallback for legalization">,
     Option<"device_type_", "device-type", "std::string",
-        /*default=*/"\"INVALID_DEVICE_TYPE\"",
-        "The device type used by TF2XLA fallback. Must be specified if "
-        "use-tf2xla-fallback is true, otherwise not used">,
-    Option<"prefer_tf2xla_", "prefer-tf2xla", "bool",
-        /*default=*/"false",
-        "Prioritize tf2xla fallback legalization over MLIR legalization "
-        "patterns">,
+        /*default=*/"\"XLA_CPU_JIT\"",
+        "The device type used by TF2XLA fallback.">,
   ];
 
   let constructor = "mlir::mhlo::createLegalizeTFPass()";
