@@ -197,7 +197,7 @@ def _binary_assert_doc(sym, test_var):
 
     Args:
       x:  Numeric `Tensor`.
-      y:  Numeric `Tensor`, same dtype as and broadcastable to `x`.
+      y:  Numeric `Tensor`, same dtype as `x` and broadcast-compatible with `x`.
       data:  The tensors to print out if the condition is False.  Defaults to
         error message and first few entries of `x`, `y`.
       summarize: Print this many entries of each tensor.
@@ -329,7 +329,7 @@ def _binary_assert_doc_v2(sym, opname, test_var):
 
     Args:
       x:  Numeric `Tensor`.
-      y:  Numeric `Tensor`, same dtype as and broadcastable to `x`.
+      y:  Numeric `Tensor`, same dtype as `x` and broadcast-compatible with `x`.
       message: A string to prefix to the default message. (optional)
       summarize: Print this many entries of each tensor. (optional)
       name: A name for this operation (optional).  Defaults to "{opname}".
@@ -449,7 +449,7 @@ def _binary_assert(sym, opname, op_func, static_func, x, y, data, summarize,
       True in all positions where the assertion PASSES.
       i.e. np.equal for assert_equal()
     x:  Numeric `Tensor`.
-    y:  Numeric `Tensor`, same dtype as and broadcastable to `x`.
+    y:  Numeric `Tensor`, same dtype as `x` and broadcast-compatible with `x`.
     data:  The tensors to print out if the condition is False.  Defaults to
       error message and first few entries of `x`, `y`.
     summarize: Print this many entries of each tensor.
