@@ -1711,7 +1711,7 @@ absl::Status BaseGPUDeviceFactory::CreateDevices(
         num_d2d_streams = 1;
       }
       stream_options.num_device_to_device_streams = num_d2d_streams;
-      stream_options.priority = priority;
+      stream_options.compute_stream_priorities = {priority};
 
       auto emplace_result = local_device_states.emplace(
           di, std::make_unique<xla::LocalDeviceState>(
