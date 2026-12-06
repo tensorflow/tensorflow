@@ -19,6 +19,7 @@ limitations under the License.
 #include "tensorflow/core/kernels/image/resize_nearest_neighbor_op.h"
 
 #include <memory>
+#include <type_traits>
 
 #include "unsupported/Eigen/CXX11/Tensor"  // from @eigen_archive
 #include "tensorflow/core/framework/op_kernel.h"
@@ -351,27 +352,41 @@ struct ResizeNearestNeighborGrad<CPUDevice, T, half_pixel_centers,
     const Eigen::Index out_height = output.dimension(1);
     const Eigen::Index out_width = output.dimension(2);
 
-    output.setZero();
+    auto accumulate = [&](auto& accumulator) {
+      accumulator.setZero();
 
-    for (Eigen::Index y = 0; y < in_height; ++y) {
-      const Eigen::Index out_y = std::min(
-          (align_corners)
-              ? static_cast<Eigen::Index>(roundf(scaler(y, height_scale)))
-              : static_cast<Eigen::Index>(floorf(scaler(y, height_scale))),
-          out_height - 1);
-      for (Eigen::Index x = 0; x < in_width; ++x) {
-        const Eigen::Index out_x = std::min(
+      for (Eigen::Index y = 0; y < in_height; ++y) {
+        const Eigen::Index out_y = std::min(
             (align_corners)
-                ? static_cast<Eigen::Index>(roundf(scaler(x, width_scale)))
-                : static_cast<Eigen::Index>(floorf(scaler(x, width_scale))),
-            out_width - 1);
-        for (Eigen::Index b = 0; b < batch_size; ++b) {
-          for (Eigen::Index c = 0; c < channels; ++c) {
-            output(b, out_y, out_x, c) += input(b, y, x, c);
+                ? static_cast<Eigen::Index>(roundf(scaler(y, height_scale)))
+                : static_cast<Eigen::Index>(floorf(scaler(y, height_scale))),
+            out_height - 1);
+        for (Eigen::Index x = 0; x < in_width; ++x) {
+          const Eigen::Index out_x = std::min(
+              (align_corners)
+                  ? static_cast<Eigen::Index>(roundf(scaler(x, width_scale)))
+                  : static_cast<Eigen::Index>(floorf(scaler(x, width_scale))),
+              out_width - 1);
+          for (Eigen::Index b = 0; b < batch_size; ++b) {
+            for (Eigen::Index c = 0; c < channels; ++c) {
+              accumulator(b, out_y, out_x, c) += input(b, y, x, c);
+            }
           }
         }
       }
+    };
+
+    if constexpr (std::is_same_v<T, Eigen::half> ||
+                  std::is_same_v<T, Eigen::bfloat16>) {
+      // Accumulate in float to avoid low-precision stagnation.
+      Eigen::Tensor<float, 4, Eigen::RowMajor> accumulator(
+          batch_size, out_height, out_width, channels);
+      accumulate(accumulator);
+      output = accumulator.template cast<T>();
+    } else {
+      accumulate(output);
     }
+
     return true;
   }
 };
