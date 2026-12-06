@@ -51,6 +51,14 @@ constexpr int kInputTensorRate = 1;
 constexpr int kOutputTensor = 0;
 
 void* Init(TfLiteContext* context, const char* buffer, size_t length) {
+  // The payload comes straight out of the model file, so it is untrusted.
+  if (buffer == nullptr ||
+      !flexbuffers::VerifyBuffer(reinterpret_cast<const uint8_t*>(buffer),
+                                 length, /*reuse_tracker=*/nullptr)) {
+    TF_LITE_KERNEL_LOG(context,
+                       "Mfcc: invalid flexbuffer in custom_options.");
+    return TfLiteKernelInitFailed();
+  }
   auto* data = new TfLiteMfccParams;
 
   const uint8_t* buffer_t = reinterpret_cast<const uint8_t*>(buffer);

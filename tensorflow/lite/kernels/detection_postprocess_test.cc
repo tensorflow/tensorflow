@@ -1331,6 +1331,42 @@ TEST(DetectionPostprocessOpTest, MultiThreadedRegularNMSTiedScoresMatchSingle) {
   }
 }
 
+TEST(DetectionPostprocessOpTest, CorruptedCustomOptionsFlexbufferFailsCleanly) {
+  // Build a valid FlexBuffer with the op's options, then corrupt the trailing
+  // byte_width byte (the last byte of the buffer, 0x01 -> 0xF0).
+  // Before the fix, Init() passed the unverified bytes straight to
+  // flexbuffers::GetRoot(), which computed a wild root pointer from the
+  // corrupted byte width and read out of bounds. The interpreter must now
+  // reject the model with an error instead of crashing.
+  flexbuffers::Builder fbb;
+  fbb.Map([&]() {
+    fbb.Int("max_detections", 3);
+    fbb.Int("max_classes_per_detection", 1);
+    fbb.Float("nms_score_threshold", 0.0);
+    fbb.Float("nms_iou_threshold", 0.5);
+    fbb.Int("num_classes", 2);
+    fbb.Float("y_scale", 10.0);
+    fbb.Float("x_scale", 10.0);
+    fbb.Float("h_scale", 5.0);
+    fbb.Float("w_scale", 5.0);
+  });
+  fbb.Finish();
+  std::vector<uint8_t> options = fbb.GetBuffer();
+  ASSERT_GE(options.size(), 3u);
+  options[options.size() - 1] = 0xF0;
+
+  Interpreter interpreter;
+  ASSERT_EQ(interpreter.AddTensors(7), kTfLiteOk);
+  ASSERT_EQ(interpreter.SetInputs({0, 1, 2}), kTfLiteOk);
+  ASSERT_EQ(interpreter.SetOutputs({3, 4, 5, 6}), kTfLiteOk);
+  TfLiteRegistration* registration = Register_DETECTION_POSTPROCESS();
+  EXPECT_NE(interpreter.AddNodeWithParameters(
+                {0, 1, 2}, {3, 4, 5, 6},
+                reinterpret_cast<const char*>(options.data()), options.size(),
+                nullptr, registration),
+            kTfLiteOk);
+}
+
 }  // namespace
 }  // namespace custom
 }  // namespace ops
