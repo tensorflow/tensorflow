@@ -174,6 +174,21 @@ void RecordLazyCancelledTaskMetrics(int64_t size, absl::string_view reason) {
   size_cell->GetCell(std::string(reason))->IncrementBy(size);
 }
 
+void RecordPriorityQueueEvictedTaskMetrics(int64_t size,
+                                           absl::string_view reason) {
+  static auto* count_cell = tensorflow::monitoring::Counter<1>::New(
+      "/tensorflow/serving/batching/priority_queue_evicted_task_count",
+      "Tracks the number of tasks evicted from a full priority queue.",
+      "reason");
+  count_cell->GetCell(std::string(reason))->IncrementBy(1);
+
+  static auto* size_cell = tensorflow::monitoring::Counter<1>::New(
+      "/tensorflow/serving/batching/priority_queue_evicted_task_size",
+      "Tracks the sum of task sizes evicted from a full priority queue.",
+      "reason");
+  size_cell->GetCell(std::string(reason))->IncrementBy(size);
+}
+
 }  // namespace internal
 }  // namespace serving
 }  // namespace tensorflow
