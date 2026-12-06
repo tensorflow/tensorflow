@@ -22,16 +22,13 @@ limitations under the License.
 #include "absl/status/status.h"
 #include "absl/strings/str_cat.h"
 #include "tensorflow/compiler/tf2xla/kernels/gather_op_helpers.h"
-#include "tensorflow/compiler/tf2xla/mlir_xla_op_kernel.h"
-#include "tensorflow/compiler/tf2xla/shape_util.h"
-#include "tensorflow/compiler/tf2xla/type_util.h"
-#include "tensorflow/compiler/tf2xla/xla_context.h"
 #include "tensorflow/compiler/tf2xla/xla_helpers.h"
 #include "tensorflow/compiler/tf2xla/xla_op_kernel.h"
 #include "tensorflow/compiler/tf2xla/xla_op_registry.h"
 #include "xla/hlo/builder/lib/slicing.h"
 #include "xla/hlo/builder/xla_builder.h"
 #include "xla/status_macros.h"
+#include "xla/tsl/platform/errors.h"
 #include "xla/xla_data.pb.h"
 #include "tensorflow/core/framework/kernel_def_builder.h"
 #include "tensorflow/core/framework/op_kernel.h"
@@ -236,18 +233,19 @@ absl::Status XlaGatherWithBatchDimsOpImpl(XlaOpKernelContext* context,
     return absl::InvalidArgumentError("indices must be int16, int32, or int64");
   }
 
-  xla::XlaOp gather;
+  if (input_shape.dims() == 0) {
+    return absl::InvalidArgumentError(
+        "Shape must be at least rank 1 but is rank 0");
+  }
   if (batch_dims > 0) {
     *gather_output = xla::TorchIndexSelect(input, indices, *axis, batch_dims);
-  } else {
-    // XlaGather() manages degenerate cases, like empty-indices, which are
-    // error conditions and caught above if batch_dims is not 0.
-    TF_RETURN_IF_ERROR(
-        XlaGather(input, input_shape, indices, indices_shape, *axis,
-                  /*indices_are_nd=*/false, context->expected_output_dtype(0),
-                  index_type, context->builder(), gather_output));
+    return absl::OkStatus();
   }
-  return absl::OkStatus();
+  // XlaGather() manages degenerate cases, like empty-indices, which are
+  // error conditions and caught above if batch_dims is not 0.
+  return XlaGather(input, input_shape, indices, indices_shape, *axis,
+                   /*indices_are_nd=*/false, context->expected_output_dtype(0),
+                   index_type, context->builder(), gather_output);
 }
 class GatherOp : public XlaOpKernel {
  public:
@@ -280,7 +278,7 @@ class GatherOp : public XlaOpKernel {
   int32_t batch_dims_ = 0;
 };
 
-REGISTER_XLA_OP(Name("Gather"), MlirXlaOpKernel);
+REGISTER_XLA_OP(Name("Gather"), GatherOp);
 REGISTER_XLA_OP(Name("GatherV2").CompileTimeConstantInput("axis"), GatherOp);
 
 class GatherNdOp : public XlaOpKernel {
