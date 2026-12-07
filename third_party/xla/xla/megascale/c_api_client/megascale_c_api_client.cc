@@ -24,6 +24,7 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include "absl/base/attributes.h"
 #include "absl/base/casts.h"
 #include "absl/base/const_init.h"
 #include "absl/base/no_destructor.h"
@@ -58,6 +59,7 @@ limitations under the License.
 #include "xla/pjrt/c/pjrt_c_api_helpers.h"
 #include "xla/pjrt/c/pjrt_c_api_megascale_extension.h"
 #include "xla/pjrt/c/pjrt_c_api_multi_slice_extension.h"
+#include "xla/pjrt/c/pjrt_c_api_status_utils.h"
 #include "xla/pjrt/c_api_client/pjrt_c_api_client.h"
 #include "xla/pjrt/c_api_client/pjrt_c_api_multi_slice_config.h"
 #include "xla/pjrt/pjrt_api.h"
@@ -102,6 +104,13 @@ namespace xla {
 namespace megascale {
 namespace c_api_client {
 namespace {
+
+// Exempts cross-plugin C function-pointer calls from CFI checks, since a
+// separately built PJRT plugin shared library may lack kCFI type hashes.
+template <typename R, typename... Params, typename... Args>
+ABSL_ATTRIBUTE_NO_SANITIZE_CFI R NoCfiCall(R (*fn)(Params...), Args&&... args) {
+  return fn(std::forward<Args>(args)...);
+}
 
 PJRT_Collectives_ReductionKind ConvertToPjRtReductionKind(
     xla::ReductionKind reduction_kind) {
@@ -159,7 +168,7 @@ class MegascaleCApiCommunicator : public Communicator {
     args.struct_size = PJRT_Collectives_Communicator_Destroy_Args_STRUCT_SIZE;
     args.communicator = communicator_;
     std::unique_ptr<PJRT_Error, pjrt::PJRT_ErrorDeleter> error(
-        extension_->communicator_destroy(&args),
+        NoCfiCall(extension_->communicator_destroy, &args),
         pjrt::MakeErrorDeleter(c_api_));
     if (error) {
       LOG(ERROR) << "Failed to destroy MegascaleCApiCommunicator: "
@@ -196,7 +205,8 @@ class MegascaleCApiCommunicator : public Communicator {
     args.cpu_executor = &c_cpu_executor;
     args.event = nullptr;
 
-    RETURN_FUTURE_IF_ERROR(extension_->communicator_all_reduce(&args), c_api_);
+    RETURN_FUTURE_IF_ERROR(
+        NoCfiCall(extension_->communicator_all_reduce, &args), c_api_);
 
     return pjrt::ConvertCEventToCppFuture(args.event, c_api_);
   }
@@ -230,8 +240,8 @@ class MegascaleCApiCommunicator : public Communicator {
     args.cpu_executor = &c_cpu_executor;
     args.event = nullptr;
 
-    RETURN_FUTURE_IF_ERROR(extension_->communicator_reduce_scatter(&args),
-                           c_api_);
+    RETURN_FUTURE_IF_ERROR(
+        NoCfiCall(extension_->communicator_reduce_scatter, &args), c_api_);
     return pjrt::ConvertCEventToCppFuture(args.event, c_api_);
   }
 
@@ -261,7 +271,8 @@ class MegascaleCApiCommunicator : public Communicator {
     args.cpu_executor = &c_cpu_executor;
     args.event = nullptr;
 
-    RETURN_FUTURE_IF_ERROR(extension_->communicator_all_gather(&args), c_api_);
+    RETURN_FUTURE_IF_ERROR(
+        NoCfiCall(extension_->communicator_all_gather, &args), c_api_);
     return pjrt::ConvertCEventToCppFuture(args.event, c_api_);
   }
 
@@ -310,8 +321,8 @@ class MegascaleCApiCommunicator : public Communicator {
     args.cpu_executor = &c_cpu_executor;
     args.event = nullptr;
 
-    RETURN_FUTURE_IF_ERROR(extension_->communicator_collective_permute(&args),
-                           c_api_);
+    RETURN_FUTURE_IF_ERROR(
+        NoCfiCall(extension_->communicator_collective_permute, &args), c_api_);
     return pjrt::ConvertCEventToCppFuture(args.event, c_api_);
   }
 
@@ -360,7 +371,8 @@ class MegascaleCApiCommunicator : public Communicator {
     args.cpu_executor = &c_cpu_executor;
     args.event = nullptr;
 
-    RETURN_FUTURE_IF_ERROR(extension_->communicator_all_to_all(&args), c_api_);
+    RETURN_FUTURE_IF_ERROR(
+        NoCfiCall(extension_->communicator_all_to_all, &args), c_api_);
     return pjrt::ConvertCEventToCppFuture(args.event, c_api_);
   }
 
@@ -388,10 +400,10 @@ class MegascaleCApiCommunicator : public Communicator {
     PJRT_Collectives_Communicator_ToString_Args args;
     args.struct_size = PJRT_Collectives_Communicator_ToString_Args_STRUCT_SIZE;
     args.communicator = communicator_;
-    pjrt::LogFatalIfPjrtError(extension_->communicator_to_string(&args),
-                              c_api_);
+    pjrt::LogFatalIfPjrtError(
+        NoCfiCall(extension_->communicator_to_string, &args), c_api_);
     std::string result = std::string(args.str, args.str_size);
-    args.str_holder_deleter(args.str_holder);
+    NoCfiCall(args.str_holder_deleter, args.str_holder);
     return result;
   }
 
@@ -412,7 +424,8 @@ class MegascaleCApiCollectives : public cpu::CpuCollectives {
     args.struct_size = PJRT_Collectives_Destroy_Args_STRUCT_SIZE;
     args.collectives = collectives_;
     std::unique_ptr<PJRT_Error, pjrt::PJRT_ErrorDeleter> error(
-        extension_->collectives_destroy(&args), pjrt::MakeErrorDeleter(c_api_));
+        NoCfiCall(extension_->collectives_destroy, &args),
+        pjrt::MakeErrorDeleter(c_api_));
     if (error) {
       LOG(ERROR) << "Failed to destroy MegascaleCApiCollectives: "
                  << pjrt::PjrtErrorToStatus(error.get(), c_api_);
@@ -462,7 +475,7 @@ class MegascaleCApiCollectives : public cpu::CpuCollectives {
     args.num_device_ranks = rank_ids.size();
 
     RETURN_STATUS_IF_PJRT_ERROR(
-        extension_->collectives_create_communicators(&args), c_api_);
+        NoCfiCall(extension_->collectives_create_communicators, &args), c_api_);
 
     std::vector<std::unique_ptr<Communicator>> communicators;
     communicators.reserve(args.num_communicators);
@@ -471,7 +484,7 @@ class MegascaleCApiCollectives : public cpu::CpuCollectives {
           args.communicators[i], c_api_, extension_));
     }
     // Delete the array of pointers, but not the pointers themselves.
-    args.communicators_holder_deleter(args.communicators_holder);
+    NoCfiCall(args.communicators_holder_deleter, args.communicators_holder);
 
     return communicators;
   }
@@ -533,7 +546,8 @@ absl::StatusOr<xla::MultiSliceConfigRef> CreateAoTMegascaleConfig(
   args.num_slices = num_slices;
   args.multi_slice_config = nullptr;
 
-  RETURN_STATUS_IF_PJRT_ERROR(extension->create_aot_config(&args), c_api);
+  RETURN_STATUS_IF_PJRT_ERROR(NoCfiCall(extension->create_aot_config, &args),
+                              c_api);
 
   return tsl::MakeRef<pjrt::PjRtCApiMultiSliceConfig>(
       args.multi_slice_config, c_api, multi_slice_extension);
@@ -549,7 +563,8 @@ CreateMegascaleErrorAggregator(absl::string_view app_type) {
   args.struct_size = PJRT_Megascale_ErrorAggregator_Create_Args_STRUCT_SIZE;
   args.app_type = app_type.data();
   args.app_type_size = app_type.size();
-  RETURN_STATUS_IF_PJRT_ERROR(extension->error_aggregator_create(&args), c_api);
+  RETURN_STATUS_IF_PJRT_ERROR(
+      NoCfiCall(extension->error_aggregator_create, &args), c_api);
   return std::make_shared<CApiMegascaleErrorAggregator>(args.aggregator,
                                                         extension, c_api);
 }
@@ -583,8 +598,8 @@ absl::StatusOr<xla::MultiSliceConfigRef> CreateMultiSliceMegascaleConfig(
   args.client_context = megascale_client_ctx->get();
   args.multi_slice_config = nullptr;
 
-  RETURN_STATUS_IF_PJRT_ERROR(extension->create_multi_slice_config(&args),
-                              c_api);
+  RETURN_STATUS_IF_PJRT_ERROR(
+      NoCfiCall(extension->create_multi_slice_config, &args), c_api);
 
   CHECK(args.multi_slice_config != nullptr);
   return tsl::MakeRef<pjrt::PjRtCApiMultiSliceConfig>(
@@ -606,7 +621,8 @@ MegaScaleClientContextFromClient(xla::PjRtClient* client) {
   args.client_context = nullptr;
 
   RETURN_STATUS_IF_PJRT_ERROR(
-      extension->create_client_context_from_pjrt_client(&args), c_api);
+      NoCfiCall(extension->create_client_context_from_pjrt_client, &args),
+      c_api);
 
   CHECK(args.client_context != nullptr);
   return std::make_shared<CApiPjRtClientContext>(args.client_context, c_api,
@@ -623,8 +639,8 @@ CreateDefaultMegaScaleClientContext() {
   args.struct_size = PJRT_Megascale_CreateDefaultClientContext_Args_STRUCT_SIZE;
   args.client_context = nullptr;
 
-  RETURN_STATUS_IF_PJRT_ERROR(extension->create_default_client_context(&args),
-                              c_api);
+  RETURN_STATUS_IF_PJRT_ERROR(
+      NoCfiCall(extension->create_default_client_context, &args), c_api);
 
   return std::make_shared<CApiPjRtClientContext>(args.client_context, c_api,
                                                  extension);
@@ -687,8 +703,8 @@ CreateMegascaleCollectives(
     args.dcn_topology_size = 0;
   }
 
-  RETURN_STATUS_IF_PJRT_ERROR(extension->create_megascale_collectives(&args),
-                              c_api);
+  RETURN_STATUS_IF_PJRT_ERROR(
+      NoCfiCall(extension->create_megascale_collectives, &args), c_api);
 
   return std::make_unique<MegascaleCApiCollectives>(args.collectives, c_api,
                                                     collectives_extension);
@@ -727,7 +743,7 @@ absl::Status RegisterMegascaleErrorHandler(absl::string_view handler_name,
   };
   args.user_data = heap_handler.get();
   RETURN_STATUS_IF_PJRT_ERROR(
-      extension->register_megascale_error_handler(&args), c_api);
+      NoCfiCall(extension->register_megascale_error_handler, &args), c_api);
   {
     absl::MutexLock lock(megascale_error_handlers_mutex);
     megascale_error_handlers->insert_or_assign(std::string(handler_name),
@@ -746,7 +762,7 @@ absl::Status UnregisterMegascaleErrorHandler(absl::string_view handler_name) {
   args.handler_name = handler_name.data();
   args.handler_name_size = handler_name.size();
   RETURN_STATUS_IF_PJRT_ERROR(
-      extension->unregister_megascale_error_handler(&args), c_api);
+      NoCfiCall(extension->unregister_megascale_error_handler, &args), c_api);
 
   {
     absl::MutexLock lock(megascale_error_handlers_mutex);
@@ -787,12 +803,12 @@ GetInterfaceAddressesHelper(absl::string_view megascale_port_name,
   args.limit_to_process_numa_local_interfaces =
       limit_to_process_numa_local_interfaces;
 
-  RETURN_STATUS_IF_PJRT_ERROR(extension->get_interface_addresses_helper(&args),
-                              c_api);
+  RETURN_STATUS_IF_PJRT_ERROR(
+      NoCfiCall(extension->get_interface_addresses_helper, &args), c_api);
 
   absl::Cleanup cleanup = [&args]() {
     if (args.addresses_deleter != nullptr) {
-      args.addresses_deleter(args.addresses);
+      NoCfiCall(args.addresses_deleter, args.addresses);
     }
   };
 
@@ -840,12 +856,12 @@ GetOrCreateRuntimeError(
         static_cast<int32_t>(*unrecoverable_error_type);
   }
 
-  RETURN_STATUS_IF_PJRT_ERROR(extension->get_or_create_runtime_error(&args),
-                              c_api);
+  RETURN_STATUS_IF_PJRT_ERROR(
+      NoCfiCall(extension->get_or_create_runtime_error, &args), c_api);
 
   absl::Cleanup cleanup = [&args]() {
     if (args.error_deleter != nullptr) {
-      args.error_deleter(args.error);
+      NoCfiCall(args.error_deleter, args.error);
     }
   };
 
@@ -883,7 +899,8 @@ absl::StatusOr<xla::MultiSliceConfigRef> DiscoverSlices(
   args.client_context = megascale_client_ctx->get();
   args.multi_slice_config = nullptr;
 
-  RETURN_STATUS_IF_PJRT_ERROR(extension->discover_slices(&args), c_api);
+  RETURN_STATUS_IF_PJRT_ERROR(NoCfiCall(extension->discover_slices, &args),
+                              c_api);
 
   if (args.multi_slice_config == nullptr) {
     return absl::InternalError(
@@ -918,7 +935,8 @@ absl::StatusOr<int64_t> GetIncarnationId(
       PJRT_Megascale_MultiSliceConfig_GetIncarnationId_Args_STRUCT_SIZE;
   args.config = config.get();
   RETURN_STATUS_IF_PJRT_ERROR(
-      extension->multi_slice_config_get_incarnation_id(&args), c_api);
+      NoCfiCall(extension->multi_slice_config_get_incarnation_id, &args),
+      c_api);
   return args.incarnation_id;
 }
 
@@ -950,7 +968,7 @@ absl::StatusOr<int32_t> GetLocalHostId(
       PJRT_Megascale_MultiSliceConfig_GetLocalHostId_Args_STRUCT_SIZE;
   args.config = config.get();
   RETURN_STATUS_IF_PJRT_ERROR(
-      extension->multi_slice_config_get_local_host_id(&args), c_api);
+      NoCfiCall(extension->multi_slice_config_get_local_host_id, &args), c_api);
   return args.host_id;
 }
 
@@ -982,7 +1000,7 @@ absl::StatusOr<int32_t> GetNumHosts(
       PJRT_Megascale_MultiSliceConfig_GetNumHosts_Args_STRUCT_SIZE;
   args.config = config.get();
   RETURN_STATUS_IF_PJRT_ERROR(
-      extension->multi_slice_config_get_num_hosts(&args), c_api);
+      NoCfiCall(extension->multi_slice_config_get_num_hosts, &args), c_api);
   return args.num_hosts;
 }
 
@@ -1014,7 +1032,8 @@ absl::Status GlobalBarrier(const pjrt::PjRtCApiMultiSliceConfig& config,
   args.barrier_id = barrier_id.data();
   args.barrier_id_size = barrier_id.size();
   args.timeout_in_ms = absl::ToInt64Milliseconds(timeout);
-  RETURN_STATUS_IF_PJRT_ERROR(extension->global_barrier(&args), c_api);
+  RETURN_STATUS_IF_PJRT_ERROR(NoCfiCall(extension->global_barrier, &args),
+                              c_api);
   return absl::OkStatus();
 }
 

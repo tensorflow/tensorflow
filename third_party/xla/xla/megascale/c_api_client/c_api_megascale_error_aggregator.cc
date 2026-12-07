@@ -18,7 +18,9 @@ limitations under the License.
 #include <cstddef>
 #include <memory>
 #include <string>
+#include <utility>
 
+#include "absl/base/attributes.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/strings/string_view.h"
@@ -28,6 +30,16 @@ limitations under the License.
 #include "xla/pjrt/c/pjrt_c_api_status_utils.h"
 
 namespace xla::megascale::c_api_client {
+namespace {
+
+// Exempts cross-plugin C function-pointer calls from CFI checks, since a
+// separately built PJRT plugin shared library may lack kCFI type hashes.
+template <typename R, typename... Params, typename... Args>
+ABSL_ATTRIBUTE_NO_SANITIZE_CFI R NoCfiCall(R (*fn)(Params...), Args&&... args) {
+  return fn(std::forward<Args>(args)...);
+}
+
+}  // namespace
 
 CApiMegascaleErrorAggregator::ErrorDigest::~ErrorDigest() { Destroy(); }
 
@@ -62,7 +74,8 @@ void CApiMegascaleErrorAggregator::ErrorDigest::Destroy() {
     args.struct_size = PJRT_Megascale_ErrorDigest_Delete_Args_STRUCT_SIZE;
     args.digest = digest_;
     std::unique_ptr<PJRT_Error, pjrt::PJRT_ErrorDeleter> error(
-        extension_->error_digest_delete(&args), pjrt::MakeErrorDeleter(c_api_));
+        NoCfiCall(extension_->error_digest_delete, &args),
+        pjrt::MakeErrorDeleter(c_api_));
     if (error) {
       LOG(ERROR) << "Failed to delete error digest: "
                  << pjrt::PjrtErrorToStatus(error.get(), c_api_);
@@ -82,7 +95,7 @@ CApiMegascaleErrorAggregator::~CApiMegascaleErrorAggregator() {
     args.struct_size = PJRT_Megascale_ErrorAggregator_Delete_Args_STRUCT_SIZE;
     args.aggregator = aggregator_;
     std::unique_ptr<PJRT_Error, pjrt::PJRT_ErrorDeleter> error(
-        extension_->error_aggregator_delete(&args),
+        NoCfiCall(extension_->error_aggregator_delete, &args),
         pjrt::MakeErrorDeleter(c_api_));
     if (error) {
       LOG(ERROR) << "Failed to delete error aggregator: "
@@ -102,7 +115,8 @@ void CApiMegascaleErrorAggregator::AddError(
   args.worker_id_size = worker_id.size();
   args.serialized_error = serialized_error.data();
   args.serialized_error_size = serialized_error.size();
-  PJRT_Error* pjrt_error = extension_->error_aggregator_add_error(&args);
+  PJRT_Error* pjrt_error =
+      NoCfiCall(extension_->error_aggregator_add_error, &args);
   CHECK(pjrt_error == nullptr) << "Failed to add error to aggregator. "
                                << pjrt::PjrtErrorToStatus(pjrt_error, c_api_);
 }
@@ -113,7 +127,8 @@ CApiMegascaleErrorAggregator::ProcessAndShutdown() {
   args.struct_size =
       PJRT_Megascale_ErrorAggregator_ProcessAndShutdown_Args_STRUCT_SIZE;
   args.aggregator = aggregator_;
-  PJRT_Error* error = extension_->error_aggregator_process_and_shutdown(&args);
+  PJRT_Error* error =
+      NoCfiCall(extension_->error_aggregator_process_and_shutdown, &args);
   CHECK(error == nullptr) << "Failed to process and shutdown aggregator. "
                           << pjrt::PjrtErrorToStatus(error, c_api_);
   return ErrorDigest(args.digest, extension_, c_api_);
@@ -126,7 +141,8 @@ void CApiMegascaleErrorAggregator::LogErrorDigest(
       PJRT_Megascale_ErrorAggregator_LogErrorDigest_Args_STRUCT_SIZE;
   args.aggregator = aggregator_;
   args.digest = digest.get();
-  PJRT_Error* error = extension_->error_aggregator_log_error_digest(&args);
+  PJRT_Error* error =
+      NoCfiCall(extension_->error_aggregator_log_error_digest, &args);
   CHECK(error == nullptr) << "Failed to log error digest. "
                           << pjrt::PjrtErrorToStatus(error, c_api_);
 }
@@ -135,7 +151,7 @@ size_t CApiMegascaleErrorAggregator::size() const {
   PJRT_Megascale_ErrorAggregator_Size_Args args{};
   args.struct_size = PJRT_Megascale_ErrorAggregator_Size_Args_STRUCT_SIZE;
   args.aggregator = aggregator_;
-  PJRT_Error* error = extension_->error_aggregator_size(&args);
+  PJRT_Error* error = NoCfiCall(extension_->error_aggregator_size, &args);
   CHECK(error == nullptr) << "Failed to get error aggregator size. "
                           << pjrt::PjrtErrorToStatus(error, c_api_);
   return args.size;
@@ -145,7 +161,7 @@ bool CApiMegascaleErrorAggregator::active() const {
   PJRT_Megascale_ErrorAggregator_Active_Args args{};
   args.struct_size = PJRT_Megascale_ErrorAggregator_Active_Args_STRUCT_SIZE;
   args.aggregator = aggregator_;
-  PJRT_Error* error = extension_->error_aggregator_active(&args);
+  PJRT_Error* error = NoCfiCall(extension_->error_aggregator_active, &args);
   CHECK(error == nullptr) << "Failed to get error aggregator active status. "
                           << pjrt::PjrtErrorToStatus(error, c_api_);
   return args.active;
