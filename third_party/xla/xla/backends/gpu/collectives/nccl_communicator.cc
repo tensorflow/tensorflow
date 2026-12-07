@@ -76,7 +76,7 @@ limitations under the License.
 #include "xla/xla_data.pb.h"
 
 // Include NCCL after XLA headers.
-#include "third_party/nccl/nccl.h"         // IWYU pragma: keep
+#include "third_party/nccl/nccl.h"                     // IWYU pragma: keep
 #include "third_party/nccl/nccl_device.h"  // IWYU pragma: keep
 
 namespace xla::gpu {
