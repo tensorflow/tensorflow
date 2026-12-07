@@ -1116,6 +1116,10 @@ def expand_dims(a, axis):
 @np_utils.np_doc('squeeze')
 def squeeze(a, axis=None):
   a = asarray(a)
+  if isinstance(axis, (list, tuple)) and not axis:
+    # Match NumPy: an empty `axis` squeezes nothing, whereas the TF
+    # backend treats an empty axis list as "squeeze all".
+    return a
   return array_ops.squeeze(a, axis)
 
 

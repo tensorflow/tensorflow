@@ -1445,6 +1445,8 @@ class ArrayMethodsTest(test.TestCase):
     run_test([[[1], [2], [3]]], axis=0)
     run_test([[[1], [2], [3]]], axis=2)
     run_test([[[1], [2], [3]]], axis=(0, 2))
+    run_test([[[1], [2], [3]]], axis=())
+    run_test([[[1], [2], [3]]], axis=[])
     run_test([[[1], [2], [3]]], axis=-1)
     run_test([[[1], [2], [3]]], axis=-3)
 
