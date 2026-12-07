@@ -750,6 +750,22 @@ TEST_F(LayoutUtilTest, LinearIndexForNestedTiling_OversizedTilesPadding) {
   }
 }
 
+TEST_F(LayoutUtilTest, MakeLogicalToPhysical) {
+  EXPECT_THAT(LayoutUtil::MakeLogicalToPhysical(LayoutUtil::MakeLayout({})),
+              ElementsAre());
+  EXPECT_THAT(LayoutUtil::MakeLogicalToPhysical(LayoutUtil::MakeLayout({0})),
+              ElementsAre(0));
+  EXPECT_THAT(
+      LayoutUtil::MakeLogicalToPhysical(LayoutUtil::MakeLayout({2, 1, 0})),
+      ElementsAre(0, 1, 2));
+  EXPECT_THAT(
+      LayoutUtil::MakeLogicalToPhysical(LayoutUtil::MakeLayout({0, 1, 2})),
+      ElementsAre(2, 1, 0));
+  EXPECT_THAT(
+      LayoutUtil::MakeLogicalToPhysical(LayoutUtil::MakeLayout({0, 2, 1})),
+      ElementsAre(2, 0, 1));
+}
+
 struct IsUntiledLayoutTestCase {
   std::vector<int64_t> shape;
   std::vector<Tile> tiles;

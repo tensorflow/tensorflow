@@ -32,6 +32,7 @@ limitations under the License.
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
 #include "xla/layout.h"
+#include "xla/permutation_util.h"
 #include "xla/printer.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
@@ -454,13 +455,10 @@ Layout CreateDefaultLayoutForRank(int64_t num_dims) {
 
 /* static */ std::vector<int64_t> LayoutUtil::MakeLogicalToPhysical(
     const Layout& layout) {
-  std::vector<int64_t> logical_to_physical(layout.minor_to_major().size());
-  for (int64_t physical = 0, end = logical_to_physical.size(); physical < end;
-       ++physical) {
-    const int64_t logical = Major(layout, physical);
-    logical_to_physical[logical] = physical;
-  }
-  return logical_to_physical;
+  absl::Span<const int64_t> minor_to_major = layout.minor_to_major();
+  DimensionVector major_to_minor(minor_to_major.rbegin(),
+                                 minor_to_major.rend());
+  return InversePermutation(major_to_minor);
 }
 
 /* static */ void LayoutUtil::PrintHumanString(Printer* printer,
