@@ -362,6 +362,33 @@ TEST(ArrayTest, Fill) {
   }
 }
 
+template <typename T>
+concept CanFillRandomUniform =
+    requires(Array<T> arr, T v) { arr.FillRandomUniform(v, v); };
+
+TEST(ArrayTest, FillRandomUniform) {
+  static_assert(CanFillRandomUniform<int8_t>);
+  static_assert(CanFillRandomUniform<float>);
+  static_assert(!CanFillRandomUniform<std::string>);
+
+  Array<int8_t> ints({64});
+  ints.FillRandomUniform(-50, 50, /*seed=*/42);
+  for (int8_t v : ints) {
+    EXPECT_GE(v, -50);
+    EXPECT_LE(v, 50);
+  }
+
+  Array<float> floats({64});
+  floats.FillRandomUniform(0.0f, 1.0f, /*seed=*/42);
+  bool has_fractional = false;
+  for (float v : floats) {
+    EXPECT_GE(v, 0.0f);
+    EXPECT_LE(v, 1.0f);
+    has_fractional |= (v > 0.0f && v < 1.0f);
+  }
+  EXPECT_TRUE(has_fractional);
+}
+
 TEST(ArrayTest, DataPointer) {
   Array<int> arr{{1, 2, 3}, {4, 5, 6}};
   EXPECT_EQ(arr.data()[0], 1);
