@@ -74,25 +74,6 @@ TiledLinearizer::CreateChunkedTransposePlan(
   if (dims.size() < 2 || minor_to_major.size() != dims.size()) {
     return nullptr;
   }
-  absl::Span<const Tile> tiles = device_layout.tiles();
-  if (tiles.empty() || tiles.size() > 2 || tiles[0].dimensions().size() != 2 ||
-      tiles[0].dimension(0) == Tile::kMatchDimension ||
-      tiles[0].dimension(1) == Tile::kMatchDimension) {
-    return nullptr;
-  }
-  // Second-level tiling `tiles[1] = (packing_factor, 1)` packs `< 32`-bit
-  // elements along the 2nd-minor dimension into 32-bit words.
-  int64_t packing_factor = 1;
-  if (tiles.size() == 2) {
-    if (tiles[1].dimensions().size() != 2 || tiles[1].dimension(0) < 1 ||
-        tiles[1].dimension(1) != 1) {
-      return nullptr;
-    }
-    packing_factor = tiles[1].dimension(0);
-  }
-  if (tiles[0].dimension(0) % packing_factor != 0) {
-    return nullptr;
-  }
   const int64_t total_device_bytes = ShapeUtil::ArraySize(device_shape);
   if (total_device_bytes <= target_chunk_bytes) {
     return nullptr;
@@ -107,12 +88,29 @@ TiledLinearizer::CreateChunkedTransposePlan(
   // - `> 32`-bit types (`elem_bits > 32`): TPU splits 64-bit elements into
   //   separate high/low 32-bit words across tiles.
   // - Any bit width where `packing_factor` elements do not make a 32-bit word.
-  if ((elem_bits != 1 && elem_bits != 2 && elem_bits != 4 && elem_bits != 8 &&
-       elem_bits != 16 && elem_bits != 32) ||
+  if (elem_bits <= 0 || elem_bits > 32 || 32 % elem_bits != 0 ||
       (elem_bits !=
            primitive_util::StorageBitWidth(device_shape.element_type()) &&
-       elem_bits != host_bits) ||
-      elem_bits * packing_factor != 32) {
+       elem_bits != host_bits)) {
+    return nullptr;
+  }
+  const int64_t packing_factor = 32 / elem_bits;
+  absl::InlinedVector<int64_t, 6> tiling_storage;
+  std::vector<TransposePlan::Tiling> device_tilings;
+  TiledLinearizer::ResolveDeviceTilings(dims, device_layout, tiling_storage,
+                                        device_tilings);
+  // Packed `< 32`-bit layouts must carry an explicit `(packing_factor, 1)`
+  // innermost subtile (divisibility is checked by `ParseTilingSpecification`);
+  // fall back to `TiledLinearizer` if an unpacked 32-bit layout carries a stray
+  // `(k, 1)` packing subtile (TODO(phawkins): reject in `TiledLinearizer`).
+  const int64_t expected_subtile[2] = {packing_factor, 1};
+  if (packing_factor > 1 ? (device_tilings.size() < 2 ||
+                            device_tilings.back().tiling !=
+                                absl::MakeConstSpan(expected_subtile))
+                         : (device_tilings.size() > 1 &&
+                            device_tilings.back().tiling.size() == 2 &&
+                            device_tilings.back().tiling[0] > 1 &&
+                            device_tilings.back().tiling[1] == 1)) {
     return nullptr;
   }
 
@@ -125,13 +123,6 @@ TiledLinearizer::CreateChunkedTransposePlan(
   absl::InlinedVector<int64_t, 4> plan_dims;
   absl::InlinedVector<int64_t, 4> permutation;
   absl::InlinedVector<int64_t, 4> input_strides;
-  const int64_t top_tile[2] = {tiles[0].dimension(0), tiles[0].dimension(1)};
-  const int64_t sub_tile[2] = {packing_factor, 1};
-  std::vector<TransposePlan::Tiling> device_tilings = {
-      TransposePlan::Tiling{top_tile}};
-  if (packing_factor > 1) {
-    device_tilings.push_back(TransposePlan::Tiling{sub_tile});
-  }
   auto has_unpacked_host_layout = [&](const Shape& s) {
     if (!s.has_layout()) {
       return false;

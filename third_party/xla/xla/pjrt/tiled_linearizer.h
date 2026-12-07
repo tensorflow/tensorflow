@@ -19,7 +19,9 @@ limitations under the License.
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <vector>
 
+#include "absl/container/inlined_vector.h"
 #include "absl/functional/any_invocable.h"
 #include "absl/status/status.h"
 #include "absl/types/span.h"
@@ -80,6 +82,19 @@ class TiledLinearizer {
   static absl::Status X128FromTuple(const LiteralSlice& low,
                                     const LiteralSlice& high,
                                     MutableBorrowingLiteral literal);
+
+ private:
+  // Converts `device_layout.tiles()` into `TransposePlan::Tiling` spans in
+  // `tilings`, replacing any `Tile::kMatchDimension` (`*`, a single tile
+  // spanning the whole dimension) with that logical dimension's extent rounded
+  // up to the next finer tile size (and at least 1) so sub-tiles still divide
+  // it -- for example, `bf16[5, 128]{1,0}:T(*,128)(2,1)` resolves to
+  // `{(6, 128), (2, 1)}`. Concrete tiles borrow directly from `device_layout`;
+  // rewritten tiles are backed by caller-owned `storage`.
+  static void ResolveDeviceTilings(absl::Span<int64_t const> host_dims,
+                                   const Layout& device_layout,
+                                   absl::InlinedVector<int64_t, 6>& storage,
+                                   std::vector<TransposePlan::Tiling>& tilings);
 };
 
 }  // namespace xla
