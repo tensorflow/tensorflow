@@ -196,8 +196,10 @@ def index_shuffle(index, seed, max_index):
     seed: A tensor of shape [2] or [n, 2] with dtype `int32`, `uint32`, `int64`
       or `uint64`.  The RNG seed. If the rank is unknown during graph-building
       time it must be 1 at runtime.
-    max_index: A non-negative tensor with the same shape and dtype as `index`.
-      The upper bound (inclusive).
+    max_index: A non-negative tensor with the same dtype as `index`. Its shape
+      must be compatible with `index` under the broadcasting rule described
+      above: a scalar `max_index` is broadcast against a vector `index`, and
+      vice versa. The upper bound (inclusive).
 
   Returns:
     If all inputs were scalar (shape [2] for `seed`), the output will
