@@ -203,6 +203,20 @@ cc_library(
 )
 
 cc_library(
+    name = "cub_sort_test_utils",
+    testonly = True,
+    srcs = ["cub_sort_test_utils.cc"],
+    hdrs = ["cub_sort_test_utils.h"],
+    # copybara:uncomment compatible_with = ["//buildenv/target:non_prod"],
+    visibility = ["//xla:internal"],
+    deps = [
+        ":cub_sort_policy",
+        "//xla/stream_executor/cuda:compiled_cuda_architectures",
+        "//xla/stream_executor/cuda:cuda_compute_capability",
+    ],
+)
+
+cc_library(
     name = "cub_sort_types",
     srcs = ["cub_sort_types.cc"],
     hdrs = ["cub_sort_types.h"],
@@ -477,6 +491,7 @@ xla_test(
     deps = [
         ":cub_sort_planner",
         ":cub_sort_policy",
+        ":cub_sort_test_utils",
         ":cub_sort_thunk_emitter",
         ":cub_sort_thunk_emitter_registration",
         "//xla:shape_util",
@@ -515,6 +530,7 @@ xla_test(
         "//xla/stream_executor:stream",
         "//xla/stream_executor:stream_executor_address_allocator",
         "//xla/stream_executor:stream_executor_h",
+        "//xla/stream_executor/cuda:compiled_cuda_architectures",
         "//xla/stream_executor/cuda:cuda_compute_capability",
         "//xla/stream_executor/cuda:cuda_elf_utils",
         "//xla/stream_executor/cuda:cuda_platform",

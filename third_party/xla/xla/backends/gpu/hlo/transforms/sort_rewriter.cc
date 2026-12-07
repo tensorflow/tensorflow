@@ -752,6 +752,13 @@ absl::StatusOr<bool> ShouldRewriteSort(
     return false;
   }
 
+  // On CUDA, CUB sort scratch sizing and kernel emission are computed purely
+  // in C++ from the target compute capability without a live device or lookup
+  // tables.
+  if (device_description.gpu_compute_capability().IsCuda()) {
+    return true;
+  }
+
   // When compiling CUB sorts we need to determine the scratch size needed. The
   // CUB API to do so requires a device, so we need to differentiate between
   // deviceless and non-deviceless compilation here.
@@ -1014,6 +1021,7 @@ absl::StatusOr<bool> SortRewriter::RunImpl(
   auto deviceless_cub_mode =
       module->config().debug_options().xla_gpu_deviceless_cub_mode();
   if (is_deviceless_ && !is_early_exit_with_layouts_ &&
+      !device_description_.gpu_compute_capability().IsCuda() &&
       deviceless_cub_mode == DebugOptions::DEVICELESS_CUB_DISABLED) {
     LOG(WARNING) << "Using fallback sort algorithm rather than SortRewriter, "
                     "which will be slower at runtime. To avoid this, "
