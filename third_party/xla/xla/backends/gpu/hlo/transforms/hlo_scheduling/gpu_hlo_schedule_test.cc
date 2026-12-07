@@ -743,7 +743,6 @@ TEST_P(GpuHloScheduleParameterizedTest, ProfileGuidedCostModel) {
   tensorflow::profiler::ProfiledInstructionsProto profile;
   ASSERT_TRUE(tsl::protobuf::TextFormat::ParseFromString(
       ar1_long_latency_proto_text, &profile));
-  std::string ar1_long_latency_proto_binary = profile.SerializeAsString();
   subtests.push_back({profile.SerializeAsString(), "ar-start1", "ar-done1"});
 
   for (const SubTest& subtest : subtests) {

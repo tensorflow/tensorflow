@@ -3261,8 +3261,7 @@ TEST(StreamExecutorGpuClientTest, MlirAutoParameterLayoutIsSet) {
                           executable->GetExecutable()->GetHloModules());
 
   // Check that the executable can be serialized.
-  TF_ASSERT_OK_AND_ASSIGN(std::string serialized_executable,
-                          executable->GetExecutable()->SerializeExecutable());
+  ASSERT_OK(executable->GetExecutable()->SerializeExecutable());
 
   auto first_param_layout =
       modules[0]->entry_computation_layout().parameter_layout(0).layout();
