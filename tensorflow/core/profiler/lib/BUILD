@@ -218,10 +218,7 @@ cc_library(
     name = "scoped_memory_debug_annotation",
     hdrs = ["scoped_memory_debug_annotation.h"],
     visibility = ["//visibility:public"],
-    deps = [
-        "@com_google_absl//absl/base:core_headers",
-        "@tsl//tsl/profiler/lib:scoped_memory_debug_annotation",
-    ],
+    deps = ["@tsl//tsl/profiler/lib:scoped_memory_debug_annotation"],
 )
 
 # TODO(csigg): Remove this forwarding target.
