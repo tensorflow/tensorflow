@@ -81,6 +81,7 @@ using ::testing::ElementsAre;
 using ::testing::Field;
 using ::testing::IsEmpty;
 using ::testing::Not;
+using ::testing::SizeIs;
 using ::xla::xtile::BlockLevelParameters;
 
 class GpuIndexingPerformanceModelTest : public HloHardwareIndependentTestBase {
@@ -617,6 +618,49 @@ ENTRY entry_computation {
   // TODO(b/390559452): Currently, the number of warps is 4, but should actually
   // be 32, as it would improve the performance significantly.
   // EXPECT_EQ(tiled_runtime_data.block_level_parameters.num_warps, 32);
+}
+
+TEST_F(GpuIndexingPerformanceModelTest, EstimateBestTiling_VariadicReduceRoot) {
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(R"(
+HloModule m
+
+add {
+  acc0 = f32[] parameter(0)
+  acc1 = f32[] parameter(1)
+  x0 = f32[] parameter(2)
+  x1 = f32[] parameter(3)
+  sum0 = f32[] add(acc0, x0)
+  sum1 = f32[] add(acc1, x1)
+  ROOT result = (f32[], f32[]) tuple(sum0, sum1)
+}
+
+fused_computation {
+  p0 = f32[16,32] parameter(0)
+  p1 = f32[16,32] parameter(1)
+  zero = f32[] constant(0)
+  ROOT reduce = (f32[16], f32[16]) reduce(p0, p1, zero, zero), dimensions={1}, to_apply=add
+}
+
+ENTRY entry_computation {
+  p0 = f32[16,32] parameter(0)
+  p1 = f32[16,32] parameter(1)
+  ROOT fusion = (f32[16], f32[16]) fusion(p0, p1), kind=kInput, calls=fused_computation
+}
+)"));
+  auto fusion_adaptor = HloFusionAdaptor::ForInstruction(
+      module->entry_computation()->root_instruction());
+
+  ASSERT_OK_AND_ASSIGN(
+      TiledRunTimeDataOrError tiling_result,
+      indexing_cost_model_.TryFindBestTilingForFusionAsync(*fusion_adaptor)
+          .Await());
+
+  ASSERT_TRUE(std::holds_alternative<TiledRunTimeData>(tiling_result));
+  const auto& tiled_runtime_data = std::get<TiledRunTimeData>(tiling_result);
+  // The outputs of the variadic reduce share one tile.
+  EXPECT_THAT(tiled_runtime_data.block_level_parameters.output_tile_sizes,
+              ElementsAre(SizeIs(1)));
+  EXPECT_EQ(tiled_runtime_data.runtime_data.bytes_written, 2 * 16 * 4);
 }
 
 TEST_F(GpuIndexingPerformanceModelTest, EstimateBestTiling_MultioutputFusion) {

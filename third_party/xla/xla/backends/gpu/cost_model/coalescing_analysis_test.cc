@@ -676,6 +676,60 @@ ENTRY main {
               ElementsAre(0.75));
 }
 
+TEST_F(CoalescingForTiledHloTest,
+       EffectiveBandwidthUtilizationRateForVariadicReduceRoot) {
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(R"(
+HloModule m
+
+add {
+  acc0 = f32[] parameter(0)
+  acc1 = s64[] parameter(1)
+  x0 = f32[] parameter(2)
+  x1 = s64[] parameter(3)
+  sum0 = f32[] add(acc0, x0)
+  sum1 = s64[] add(acc1, x1)
+  ROOT result = (f32[], s64[]) tuple(sum0, sum1)
+}
+
+fused_computation {
+  p0 = f32[16,32] parameter(0)
+  p1 = s64[16,32] parameter(1)
+  zero0 = f32[] constant(0)
+  zero1 = s64[] constant(0)
+  ROOT reduce = (f32[16], s64[16]) reduce(p0, p1, zero0, zero1), dimensions={1}, to_apply=add
+}
+
+ENTRY main {
+  p0 = f32[16,32] parameter(0)
+  p1 = s64[16,32] parameter(1)
+  ROOT fusion = (f32[16], s64[16]) fusion(p0, p1), kind=kInput, calls=fused_computation
+})"));
+
+  constexpr int kExpectedDramToL2TransactionSize = 64;
+  ASSERT_EQ(device_info_.dram_to_l2_transaction_size_bytes(),
+            kExpectedDramToL2TransactionSize);
+
+  auto root_utilization = [&](absl::Span<const int64_t> tile_sizes) {
+    auto fusion_adaptor = HloFusionAdaptor::ForInstruction(
+        module->entry_computation()->root_instruction());
+    absl::StatusOr<std::unique_ptr<TilingSpace>> tiling_space =
+        TilingSpace::Create(*fusion_adaptor, &mlir_context_);
+    CHECK_OK(tiling_space);
+    CHECK_OK((*tiling_space)->AssignTileSizes(tile_sizes));
+    absl::StatusOr<TiledHloComputation> tiled_computation =
+        TiledHloComputation::Tile(*fusion_adaptor, std::move(*tiling_space));
+    CHECK_OK(tiled_computation);
+    return BandwidthUtilizationRateHeuristicForTiledMemoryAccess(
+        *tiled_computation->roots()[0], device_info_);
+  };
+
+  // The first output decides: a tile of 4 f32 elements uses 16 bytes of a
+  // transaction, and a tile of 16 f32 elements uses a full one.
+  EXPECT_DOUBLE_EQ(root_utilization({4, 32}),
+                   16.0 / kExpectedDramToL2TransactionSize);
+  EXPECT_DOUBLE_EQ(root_utilization({16, 32}), 1.0);
+}
+
 TEST_F(CoalescingTest, TransposeLargeOuterDimExceedingInt32Max) {
   absl::string_view ir = R"(
     HloModule module
