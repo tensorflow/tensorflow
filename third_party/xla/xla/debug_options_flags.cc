@@ -2122,7 +2122,8 @@ void MakeDebugOptionsFlags(std::vector<tsl::Flag>* flag_list,
         "xla_gpu_use_runtime_fusion",
         bool_setter_for(&DebugOptions::set_xla_gpu_use_runtime_fusion),
         debug_options->xla_gpu_use_runtime_fusion(),
-        "For using cuDNN runtime compiled fusion kernels."));
+        "Enable cuDNN runtime-compiled fusion kernels and autotuning across "
+        "all runtime-compiled plans of cuDNN fusions."));
     flag_list->push_back(tsl::Flag(
         "xla_tpu_detect_nan",
         bool_setter_for(&DebugOptions::set_xla_tpu_detect_nan),

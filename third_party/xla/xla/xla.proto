@@ -776,6 +776,8 @@ message DebugOptions {
   // Limit for the number of kernel configurations (plans) to use during
   // autotuning of cuDNN GEMM fusions. The more - the slower the autotuning
   // but potentially higher the performance.
+  // TODO(b/593053204): Rename to xla_gpu_cudnn_max_plans; this limit applies to
+  // all cuDNN fusions (GEMM, convolution, and others), not only GEMMs.
   optional int32 xla_gpu_cudnn_gemm_max_plans = 318;
 
   // Allows using the dot precision algorithm `ALG_DOT_BF16_BF16_F32 for f32 dot
@@ -1542,8 +1544,9 @@ message DebugOptions {
   // xla.autotuner.AutotuneCache rather than xla.AutotuneResults.
   optional bool xla_gpu_use_new_autotune_cache_format = 515;
 
-  // An option to enable using cuDNN runtime compiled fusion kernels which is
-  // available and recommended for Ampere+ GPUs.
+  // Enables cuDNN runtime-compiled fusion kernels in the legacy conv pipeline
+  // and autotuning across all runtime-compiled plans of cuDNN fusions. When
+  // false, cuDNN fusions autotune only the top-ranked runtime-compiled plan.
   optional bool xla_gpu_use_runtime_fusion = 181;
 
   // If true, will verify that the numerical results of Triton fusions match
