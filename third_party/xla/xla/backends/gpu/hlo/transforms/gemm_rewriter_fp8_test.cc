@@ -13,12 +13,12 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include <array>
 #include <cstdint>
 #include <functional>
 #include <memory>
 #include <optional>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -26,6 +26,7 @@ limitations under the License.
 #include <gtest/gtest.h>
 #include "absl/container/flat_hash_map.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/str_cat.h"
 #include "absl/strings/str_replace.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
@@ -60,8 +61,7 @@ namespace {
 namespace m = ::xla::match;
 
 class ParameterizedFp8GemmRewriteTest
-    : public HloInterpreterReferenceMixin<ParameterizedGemmRewriteTestBase>,
-      public ::testing::WithParamInterface<bool> {
+    : public HloInterpreterReferenceMixin<ParameterizedGemmRewriteTestBase> {
  public:
   ParameterizedFp8GemmRewriteTest() {
     if (IsCuda()) {
@@ -3191,34 +3191,26 @@ TEST_F(ParameterizedFp8GemmRewriteTest, UnscaledABUnscaledDPrecisionF8) {
   EXPECT_TRUE(RunAndCompare(hlo_text_highest, ErrorSpec{1e-4, 1e-4}));
 }
 
-TEST_F(ParameterizedFp8GemmRewriteTest, ScaledABUnscaledDF8Parameterized) {
-  std::array<std::array<absl::string_view, 7>, 32> combinations;
-  int i = 0;
+// Parameters, in order: whether the output, the LHS and the RHS are
+// column-major, followed by the LHS and the RHS contracting dimension.
+using Fp8LayoutParam = std::tuple<bool, bool, bool, int, int>;
 
-  for (bool d_is_col : {false, true}) {
-    for (bool a_is_col : {false, true}) {
-      for (bool b_is_col : {false, true}) {
-        for (int lhs_contracting_dim : {0, 1}) {
-          for (int rhs_contracting_dim : {0, 1}) {
-            const absl::string_view lcd =
-                lhs_contracting_dim == 1 ? "{1}" : "{0}";
-            const absl::string_view rcd =
-                rhs_contracting_dim == 1 ? "{1}" : "{0}";
-            const absl::string_view a_shape =
-                lhs_contracting_dim == 1 ? "[64,32]" : "[32,64]";
-            const absl::string_view b_shape =
-                rhs_contracting_dim == 0 ? "[32,16]" : "[16,32]";
-            const absl::string_view a_layout = a_is_col ? "{0,1}" : "{1,0}";
-            const absl::string_view b_layout = b_is_col ? "{0,1}" : "{1,0}";
-            const absl::string_view output_layout =
-                d_is_col ? "{0,1}" : "{1,0}";
-            combinations[i++] = std::array{
-                lcd, rcd, a_shape, b_shape, a_layout, b_layout, output_layout};
-          }
-        }
-      }
-    }
-  }
+std::string Fp8LayoutParamName(
+    const ::testing::TestParamInfo<Fp8LayoutParam>& info) {
+  const auto [d_is_col, a_is_col, b_is_col, lhs_contracting_dim,
+              rhs_contracting_dim] = info.param;
+  return absl::StrCat("D", d_is_col ? "Col" : "Row", "A",
+                      a_is_col ? "Col" : "Row", "B", b_is_col ? "Col" : "Row",
+                      "Lcd", lhs_contracting_dim, "Rcd", rhs_contracting_dim);
+}
+
+class Fp8GemmRewriteLayoutTest
+    : public ParameterizedFp8GemmRewriteTest,
+      public ::testing::WithParamInterface<Fp8LayoutParam> {};
+
+TEST_P(Fp8GemmRewriteLayoutTest, ScaledABUnscaledDF8) {
+  const auto [d_is_col, a_is_col, b_is_col, lhs_contracting_dim,
+              rhs_contracting_dim] = GetParam();
 
   const char* hlo_template = R"(
       HloModule test
@@ -3236,53 +3228,42 @@ TEST_F(ParameterizedFp8GemmRewriteTest, ScaledABUnscaledDF8Parameterized) {
       ROOT out = f32[64,16]<<Olayout>> dot(x_unscaled, y_unscaled), lhs_contracting_dims=<<Lcd>>, rhs_contracting_dims=<<Rcd>>
     }
       )";
-  for (const auto& combination : combinations) {
-    absl::flat_hash_map<absl::string_view, absl::string_view> replacements;
-    replacements["<<Lcd>>"] = std::get<0>(combination);
-    replacements["<<Rcd>>"] = std::get<1>(combination);
-    replacements["<<Ashape>>"] = std::get<2>(combination);
-    replacements["<<Bshape>>"] = std::get<3>(combination);
-    replacements["<<Alayout>>"] = std::get<4>(combination);
-    replacements["<<Blayout>>"] = std::get<5>(combination);
-    replacements["<<Olayout>>"] = std::get<6>(combination);
-    const auto hlo_text = absl::StrReplaceAll(hlo_template, replacements);
-    CheckFp8IfSupported(hlo_text);
+  absl::flat_hash_map<absl::string_view, absl::string_view> replacements;
+  replacements["<<Lcd>>"] = lhs_contracting_dim == 1 ? "{1}" : "{0}";
+  replacements["<<Rcd>>"] = rhs_contracting_dim == 1 ? "{1}" : "{0}";
+  replacements["<<Ashape>>"] = lhs_contracting_dim == 1 ? "[64,32]" : "[32,64]";
+  replacements["<<Bshape>>"] = rhs_contracting_dim == 0 ? "[32,16]" : "[16,32]";
+  replacements["<<Alayout>>"] = a_is_col ? "{0,1}" : "{1,0}";
+  replacements["<<Blayout>>"] = b_is_col ? "{0,1}" : "{1,0}";
+  replacements["<<Olayout>>"] = d_is_col ? "{0,1}" : "{1,0}";
+  const std::string hlo_text = absl::StrReplaceAll(hlo_template, replacements);
+  CheckFp8IfSupported(hlo_text);
 
-    RunAndFilecheckHloRewrite(
-        hlo_text,
-        GemmRewriter(CudaHopperOrRocmCapability(), GetToolkitVersion(),
-                     GemmRewriterOptions{GemmRewriterOptions::DType::kFp8Only}),
-        R"(
+  RunAndFilecheckHloRewrite(
+      hlo_text,
+      GemmRewriter(CudaHopperOrRocmCapability(), GetToolkitVersion(),
+                   GemmRewriterOptions{GemmRewriterOptions::DType::kFp8Only}),
+      R"(
     ; CHECK:           custom_call_target="__cublas$lt$matmul$f8",
           )");
-  }
 }
 
-TEST_F(ParameterizedFp8GemmRewriteTest,
-       ScaledABUnscaledDF8ParameterizedBatched) {
+INSTANTIATE_TEST_SUITE_P(
+    Layouts, Fp8GemmRewriteLayoutTest,
+    ::testing::Combine(::testing::Bool(), ::testing::Bool(), ::testing::Bool(),
+                       ::testing::Values(0, 1), ::testing::Values(0, 1)),
+    Fp8LayoutParamName);
+
+class Fp8GemmRewriteBatchedLayoutTest
+    : public ParameterizedFp8GemmRewriteTest,
+      public ::testing::WithParamInterface<Fp8LayoutParam> {};
+
+TEST_P(Fp8GemmRewriteBatchedLayoutTest, ScaledABUnscaledDF8) {
   // TODO(wenscarl): For batched matmul, not all combinations of A, B and
   // output layouts get pattern matched successfully to FP8 custom call. Only
   // a handful of cases are tested here.
-  std::array<std::array<std::string, 7>, 32> combinations;
-  std::string lcd, rcd, a_shape, b_shape, a_layout, b_layout, o_layout;
-  int i = 0;
-  for (bool o_is_col : {false, true}) {
-    for (int lhs_contracting_dim : {2, 1}) {
-      for (int rhs_contracting_dim : {2, 1}) {
-        lcd = lhs_contracting_dim == 2 ? "{2}" : "{1}";
-        rcd = rhs_contracting_dim == 2 ? "{2}" : "{1}";
-        a_shape = lhs_contracting_dim == 2 ? "[2,64,32]" : "[2,32,64]";
-        b_shape = rhs_contracting_dim == 1 ? "[2,32,16]" : "[2,16,32]";
-        o_layout = o_is_col ? "{2, 0, 1}" : "{2, 1, 0}";
-        for (std::string a_layout : {"{2,1,0}", "{1,2,0}"}) {
-          for (std::string b_layout : {"{2,1,0}", "{1,2,0}"}) {
-            combinations[i++] = std::array{lcd,      rcd,      a_shape, b_shape,
-                                           a_layout, b_layout, o_layout};
-          }
-        }
-      }
-    }
-  }
+  const auto [d_is_col, a_is_col, b_is_col, lhs_contracting_dim,
+              rhs_contracting_dim] = GetParam();
 
   const char* hlo_template = R"(
       HloModule m
@@ -3302,29 +3283,33 @@ ENTRY f {
   ROOT out = f32[2,64,16]<<Olayout>> dot(x_qdq, y_qdq), lhs_batch_dims={0}, lhs_contracting_dims=<<Lcd>>, rhs_batch_dims={0}, rhs_contracting_dims=<<Rcd>>
 }
      )";
+  absl::flat_hash_map<absl::string_view, absl::string_view> replacements;
+  replacements["<<Lcd>>"] = lhs_contracting_dim == 2 ? "{2}" : "{1}";
+  replacements["<<Rcd>>"] = rhs_contracting_dim == 2 ? "{2}" : "{1}";
+  replacements["<<Ashape>>"] =
+      lhs_contracting_dim == 2 ? "[2,64,32]" : "[2,32,64]";
+  replacements["<<Bshape>>"] =
+      rhs_contracting_dim == 1 ? "[2,32,16]" : "[2,16,32]";
+  replacements["<<Alayout>>"] = a_is_col ? "{1,2,0}" : "{2,1,0}";
+  replacements["<<Blayout>>"] = b_is_col ? "{1,2,0}" : "{2,1,0}";
+  replacements["<<Olayout>>"] = d_is_col ? "{2, 0, 1}" : "{2, 1, 0}";
+  const std::string hlo_text = absl::StrReplaceAll(hlo_template, replacements);
+  CheckFp8IfSupported(hlo_text);
 
-  for (const auto& combination : combinations) {
-    absl::flat_hash_map<std::string, std::string> replacements;
-    replacements["<<Lcd>>"] = std::get<0>(combination);
-    replacements["<<Rcd>>"] = std::get<1>(combination);
-    replacements["<<Ashape>>"] = std::get<2>(combination);
-    replacements["<<Bshape>>"] = std::get<3>(combination);
-    replacements["<<Alayout>>"] = std::get<4>(combination);
-    replacements["<<Blayout>>"] = std::get<5>(combination);
-    replacements["<<Olayout>>"] = std::get<6>(combination);
-
-    const auto hlo_text = absl::StrReplaceAll(hlo_template, replacements);
-    CheckFp8IfSupported(hlo_text);
-
-    RunAndFilecheckHloRewrite(
-        hlo_text,
-        GemmRewriter(CudaHopperOrRocmCapability(), GetToolkitVersion(),
-                     GemmRewriterOptions{GemmRewriterOptions::DType::kFp8Only}),
-        R"(
+  RunAndFilecheckHloRewrite(
+      hlo_text,
+      GemmRewriter(CudaHopperOrRocmCapability(), GetToolkitVersion(),
+                   GemmRewriterOptions{GemmRewriterOptions::DType::kFp8Only}),
+      R"(
     ; CHECK:           custom_call_target="__cublas$lt$matmul$f8",
           )");
-  }
 }
+
+INSTANTIATE_TEST_SUITE_P(
+    Layouts, Fp8GemmRewriteBatchedLayoutTest,
+    ::testing::Combine(::testing::Bool(), ::testing::Bool(), ::testing::Bool(),
+                       ::testing::Values(1, 2), ::testing::Values(1, 2)),
+    Fp8LayoutParamName);
 
 TEST_F(ParameterizedFp8GemmRewriteTest, ScaledABUnscaledDF8TF32E5M2) {
   const char* hlo_text = R"(
