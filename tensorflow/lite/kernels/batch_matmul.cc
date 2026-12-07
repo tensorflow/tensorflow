@@ -289,6 +289,25 @@ TfLiteStatus InitializeTemporaries(TfLiteContext* context, TfLiteNode* node,
   return kTfLiteOk;
 }
 
+bool HasNonZeroZeroPoint(const TfLiteTensor* tensor) {
+  if (tensor->params.zero_point != 0) {
+    return true;
+  }
+  if (tensor->quantization.type == kTfLiteAffineQuantization) {
+    const auto* affine_quantization =
+        reinterpret_cast<const TfLiteAffineQuantization*>(
+            tensor->quantization.params);
+    if (affine_quantization != nullptr &&
+        affine_quantization->zero_point != nullptr) {
+      const TfLiteIntArray* zero_points = affine_quantization->zero_point;
+      return std::any_of(zero_points->data,
+                         zero_points->data + zero_points->size,
+                         [](int zero_point) { return zero_point != 0; });
+    }
+  }
+  return false;
+}
+
 TfLiteStatus Prepare(TfLiteContext* context, TfLiteNode* node) {
   OpData* op_data = reinterpret_cast<OpData*>(node->user_data);
   TF_LITE_ENSURE_EQ(context, NumInputs(node), 2);
@@ -334,6 +353,79 @@ TfLiteStatus Prepare(TfLiteContext* context, TfLiteNode* node) {
     op_data->output_activation_min = std::numeric_limits<int8_t>::min();
     op_data->output_activation_max = std::numeric_limits<int8_t>::max();
   } else {
+    TF_LITE_ENSURE(context, lhs_data->type == kTfLiteFloat32 ||
+                                lhs_data->type == kTfLiteInt8 ||
+                                lhs_data->type == kTfLiteInt16);
+    TF_LITE_ENSURE(context, rhs_data->type == kTfLiteFloat32 ||
+                                rhs_data->type == kTfLiteInt8 ||
+                                rhs_data->type == kTfLiteInt16);
+    // Either we have a hybrid quantization with a float32 and an int8 input,
+    // an int16 x int8 input pair, or both inputs of the same type.
+    TF_LITE_ENSURE(
+        context,
+        (lhs_data->type == kTfLiteFloat32 && rhs_data->type == kTfLiteInt8) ||
+            lhs_data->type == rhs_data->type ||
+            (lhs_data->type == kTfLiteInt16 && rhs_data->type == kTfLiteInt8));
+
+    bool valid_output_type = false;
+    if (lhs_data->type == kTfLiteFloat32) {
+      valid_output_type = output->type == kTfLiteFloat32;
+    } else if (lhs_data->type == kTfLiteInt8) {
+      valid_output_type =
+          output->type == kTfLiteInt8 || output->type == kTfLiteInt32;
+    } else if (lhs_data->type == kTfLiteInt16) {
+      valid_output_type = output->type == kTfLiteInt16;
+    }
+    if (!valid_output_type) {
+      TF_LITE_KERNEL_LOG(
+          context,
+          "BATCH_MATMUL does not support output type %s for input types %s and "
+          "%s.",
+          GetName(output->type), GetName(lhs_data->type),
+          GetName(rhs_data->type));
+      return kTfLiteError;
+    }
+
+    for (const TfLiteTensor* tensor : {lhs_data, rhs_data}) {
+      if (tensor->quantization.type != kTfLiteNoQuantization &&
+          tensor->quantization.type != kTfLiteAffineQuantization) {
+        TF_LITE_KERNEL_LOG(
+            context,
+            "BATCH_MATMUL does not support %s quantization of its inputs.",
+            GetName(tensor->quantization.type));
+        return kTfLiteError;
+      }
+    }
+    // The hybrid kernel (float left-hand side, int8 right-hand side) doesn't
+    // implement zero points for the right-hand side, so it would silently
+    // ignore them.
+    if (lhs_data->type == kTfLiteFloat32 && rhs_data->type == kTfLiteInt8) {
+      if (HasNonZeroZeroPoint(rhs_data)) {
+        TF_LITE_KERNEL_LOG(context,
+                           "Hybrid BATCH_MATMUL does not support non-zero zero "
+                           "points for its int8 right-hand side.");
+        return kTfLiteError;
+      }
+    }
+    // The int8 x int8 -> int32 kernel writes raw int32 accumulators without
+    // zero-point offsets, so reject non-zero zero points.
+    if (lhs_data->type == kTfLiteInt8 && rhs_data->type == kTfLiteInt8 &&
+        output->type == kTfLiteInt32) {
+      if (HasNonZeroZeroPoint(lhs_data) || HasNonZeroZeroPoint(rhs_data) ||
+          HasNonZeroZeroPoint(output)) {
+        TF_LITE_KERNEL_LOG(
+            context,
+            "BATCH_MATMUL with int8 inputs and int32 output does not support "
+            "non-zero zero points.");
+        return kTfLiteError;
+      }
+    }
+    if (lhs_data->type == kTfLiteInt16) {
+      TF_LITE_ENSURE_EQ(context, lhs_data->params.zero_point, 0);
+      TF_LITE_ENSURE_EQ(context, rhs_data->params.zero_point, 0);
+      TF_LITE_ENSURE_EQ(context, output->params.zero_point, 0);
+    }
+
     if (op_data->scratch_tensor_index == -1) {
       context->AddTensors(context,
                           kNumTempTensorsForAdjoints + kNumTempTensorsForHybrid,
@@ -353,7 +445,7 @@ TfLiteStatus Prepare(TfLiteContext* context, TfLiteNode* node) {
       // BatchMatMul has no fused activation functions. Therefore, set
       // output activation min and max to min and max of int8_t or int16_t
       // type.
-      if (lhs_data->type == kTfLiteInt8) {
+      if (output->type == kTfLiteInt8) {
         op_data->output_activation_min = std::numeric_limits<int8_t>::min();
         op_data->output_activation_max = std::numeric_limits<int8_t>::max();
       } else {
@@ -361,61 +453,6 @@ TfLiteStatus Prepare(TfLiteContext* context, TfLiteNode* node) {
         op_data->output_activation_max = std::numeric_limits<int16_t>::max();
       }
     }
-
-    if (lhs_data->type == kTfLiteInt16) {
-      TF_LITE_ENSURE_EQ(context, lhs_data->params.zero_point, 0);
-      TF_LITE_ENSURE_EQ(context, rhs_data->params.zero_point, 0);
-      TF_LITE_ENSURE_EQ(context, output->params.zero_point, 0);
-    }
-
-    TF_LITE_ENSURE(context, lhs_data->type == kTfLiteFloat32 ||
-                                lhs_data->type == kTfLiteInt8 ||
-                                lhs_data->type == kTfLiteInt16);
-    TF_LITE_ENSURE(context, rhs_data->type == kTfLiteFloat32 ||
-                                rhs_data->type == kTfLiteInt8 ||
-                                rhs_data->type == kTfLiteInt16);
-    for (const TfLiteTensor* tensor : {lhs_data, rhs_data}) {
-      if (tensor->quantization.type != kTfLiteNoQuantization &&
-          tensor->quantization.type != kTfLiteAffineQuantization) {
-        TF_LITE_KERNEL_LOG(
-            context,
-            "BATCH_MATMUL does not support %s quantization of its inputs.",
-            GetName(tensor->quantization.type));
-        return kTfLiteError;
-      }
-    }
-    // The hybrid kernel (float left-hand side, int8 right-hand side) doesn't
-    // implement zero points for the right-hand side, so it would silently
-    // ignore them.
-    if (lhs_data->type == kTfLiteFloat32 && rhs_data->type == kTfLiteInt8) {
-      bool has_zero_point = rhs_data->params.zero_point != 0;
-      if (!has_zero_point &&
-          rhs_data->quantization.type == kTfLiteAffineQuantization) {
-        const auto* affine_quantization =
-            reinterpret_cast<const TfLiteAffineQuantization*>(
-                rhs_data->quantization.params);
-        if (affine_quantization != nullptr &&
-            affine_quantization->zero_point != nullptr) {
-          const TfLiteIntArray* zero_points = affine_quantization->zero_point;
-          has_zero_point |= std::any_of(
-              zero_points->data, zero_points->data + zero_points->size,
-              [](int zero_point) { return zero_point != 0; });
-        }
-      }
-      if (has_zero_point) {
-        TF_LITE_KERNEL_LOG(context,
-                           "Hybrid BATCH_MATMUL does not support non-zero zero "
-                           "points for its int8 right-hand side.");
-        return kTfLiteError;
-      }
-    }
-    // Either we have a hybrid quantization with a float32 and an int8 input,
-    // otherwise both inputs should be of the same type.
-    TF_LITE_ENSURE(
-        context,
-        (lhs_data->type == kTfLiteFloat32 && rhs_data->type == kTfLiteInt8) ||
-            lhs_data->type == rhs_data->type ||
-            (lhs_data->type == kTfLiteInt16 && rhs_data->type == kTfLiteInt8));
 
     TF_LITE_ENSURE_OK(context,
                       InitializeTemporaries(context, node, &op_context));
@@ -708,6 +745,7 @@ TfLiteStatus EvalQuantized(TfLiteContext* context, TfLiteNode* node,
                            const RuntimeShape& rhs_shape,
                            const TfLiteTensor* rhs, TfLiteTensor* output) {
   if (lhs->type == kTfLiteFloat32 && rhs->type == kTfLiteInt8) {
+    TF_LITE_ENSURE_EQ(context, output->type, kTfLiteFloat32);
     TfLiteTensor* input_quantized;
     TF_LITE_ENSURE_OK(context, GetTemporarySafe(context, node, /*index=*/2,
                                                 &input_quantized));
@@ -730,14 +768,22 @@ TfLiteStatus EvalQuantized(TfLiteContext* context, TfLiteNode* node,
     if (output->type == kTfLiteInt8) {
       return EvalInt8Int8(context, data, lhs_shape, lhs, rhs_shape, rhs,
                           GetTensorShape(output), output);
-    } else {
+    } else if (output->type == kTfLiteInt32) {
       return EvalInt8Int32(context, data, lhs_shape, lhs, rhs_shape, rhs,
                            GetTensorShape(output), output);
+    } else {
+      TF_LITE_KERNEL_LOG(
+          context,
+          "BATCH_MATMUL with int8 inputs does not support output type %s.\n",
+          GetName(output->type));
+      return kTfLiteError;
     }
   } else if (lhs->type == kTfLiteInt16 && rhs->type == kTfLiteInt16) {
+    TF_LITE_ENSURE_EQ(context, output->type, kTfLiteInt16);
     return EvalInt16(context, data, lhs_shape, lhs, rhs_shape, rhs,
                      GetTensorShape(output), output);
   } else if (lhs->type == kTfLiteInt16 && rhs->type == kTfLiteInt8) {
+    TF_LITE_ENSURE_EQ(context, output->type, kTfLiteInt16);
     return EvalInt16Int8(context, data, lhs_shape, lhs, rhs_shape, rhs,
                          GetTensorShape(output), output);
   } else {
@@ -1101,6 +1147,8 @@ TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
 
   switch (rhs->type) {
     case kTfLiteFloat32:
+      TF_LITE_ENSURE_EQ(context, lhs_tensor->type, kTfLiteFloat32);
+      TF_LITE_ENSURE_EQ(context, output->type, kTfLiteFloat32);
       // Note we pass RHS args first, LHS args second. See note above.
       reference_ops::BatchMatMul(rhs_shape, GetTensorData<float>(rhs_tensor),
                                  lhs_shape, GetTensorData<float>(lhs_tensor),
