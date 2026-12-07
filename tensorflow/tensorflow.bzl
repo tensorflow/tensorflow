@@ -1376,7 +1376,7 @@ def _collect_op_reg_srcs_aspect_impl(_target, ctx):
             if src.path.endswith("_op.cc") or src.path.endswith("_ops.cc")
         ]
     if hasattr(ctx.rule.attr, "deps"):
-        for dep in ctx.rule.attr.deps:
+        for dep in ctx.rule.attr.deps + getattr(ctx.rule.attr, "implementation_deps", []):
             if OpRegistrationSrcInfo in dep:
                 transitive.append(dep[OpRegistrationSrcInfo].srcs)
     if not direct and not transitive:
@@ -1384,7 +1384,7 @@ def _collect_op_reg_srcs_aspect_impl(_target, ctx):
     return [OpRegistrationSrcInfo(srcs = depset(direct = direct, transitive = transitive))]
 
 collect_op_reg_srcs_aspect = aspect(
-    attr_aspects = ["deps"],
+    attr_aspects = ["deps", "implementation_deps"],
     required_providers = [CcInfo],
     implementation = _collect_op_reg_srcs_aspect_impl,
 )
@@ -2283,7 +2283,7 @@ def _collect_deps_aspect_impl(target, ctx):
     direct, transitive = [], []
     all_deps = []
     if hasattr(ctx.rule.attr, "deps"):
-        all_deps += ctx.rule.attr.deps
+        all_deps += ctx.rule.attr.deps + getattr(ctx.rule.attr, "implementation_deps", [])
     if hasattr(ctx.rule.attr, "data"):
         all_deps += ctx.rule.attr.data
     if hasattr(ctx.rule.attr, "roots"):
@@ -2295,7 +2295,7 @@ def _collect_deps_aspect_impl(target, ctx):
     return CollectedDepsInfo(tf_collected_deps = depset(direct = direct, transitive = transitive))
 
 collect_deps_aspect = aspect(
-    attr_aspects = ["deps", "data", "roots"],
+    attr_aspects = ["deps", "implementation_deps", "data", "roots"],
     implementation = _collect_deps_aspect_impl,
 )
 
