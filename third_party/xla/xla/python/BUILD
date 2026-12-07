@@ -1,5 +1,6 @@
+load("@xla//third_party/rules_python/python:py_binary.bzl", "py_binary")
+load("@xla//third_party/rules_python/python:py_library.bzl", "py_library")
 load("@xla//third_party/rules_python/python:py_test.bzl", "py_test")
-load("//xla:pytype.bzl", "pytype_strict_binary", "pytype_strict_library")
 load(
     "//xla:xla.default.bzl",
     "xla_cc_test",
@@ -41,9 +42,10 @@ exports_files(
     visibility = [":friends"],
 )
 
-pytype_strict_library(
+py_library(
     name = "xla_client",
     srcs = ["xla_client.py"],
+    type_checking = True,
     visibility = internal_visibility(XLA_PYTHON_XLA_CLIENT_USERS),
     deps = if_google([
         ":_hlo_pass",
@@ -57,9 +59,10 @@ pytype_strict_library(
     ]),
 )
 
-pytype_strict_library(
+py_library(
     name = "xla_extension",
     srcs = ["xla_extension.py"],
+    type_checking = True,
     visibility = internal_visibility(XLA_PYTHON_XLA_EXTENSION_USERS),
     deps = if_google([
         ":_hlo",
@@ -478,9 +481,10 @@ nanobind_pywrap_extension(
     ],
 )
 
-pytype_strict_binary(
+py_binary(
     name = "posprocess_ops_stub",
     srcs = ["posprocess_ops_stub.py"],
+    type_checking = True,
     visibility = ["//visibility:private"],
     deps = [
         "@absl_py//absl:app",

@@ -13,7 +13,7 @@
 # limitations under the License.
 # ==============================================================================
 
-load("//tensorflow:pytype.default.bzl", "pytype_strict_library")
+load("@xla//third_party/rules_python/python:py_library.bzl", "py_library")
 load("//tensorflow:tensorflow.bzl", "py_test", "tf_cc_test")
 load("//tensorflow:tensorflow.default.bzl", "filegroup")
 load("//tensorflow/core/platform:rules_cc.bzl", "cc_library")
@@ -102,9 +102,10 @@ tf_cc_test(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "flags_py",
     srcs = ["flags.py"],
+    type_checking = True,
     visibility = ["//tensorflow:internal"],
     deps = [
         "//tensorflow/python:flags_pybind",
