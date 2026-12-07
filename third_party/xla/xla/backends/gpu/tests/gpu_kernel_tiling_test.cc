@@ -22,6 +22,7 @@ limitations under the License.
 #include "absl/status/status.h"
 #include "xla/backends/gpu/tests/gpu_pjrt_codegen_test.h"
 #include "xla/error_spec.h"
+#include "xla/hlo/ir/hlo_module.h"
 #include "xla/service/hlo_module_config.h"
 #include "xla/service/platform_util.h"
 #include "xla/stream_executor/platform_manager.h"
@@ -94,6 +95,34 @@ TEST_F(GpuKernelTilingTest, UnnestedTransposeWithProperDimensionsTiled) {
 
   // Check that the kernel runs correctly.
   EXPECT_TRUE(RunAndCompareNoHloPasses(kHloString, ErrorSpec{0.0}));
+}
+
+TEST_F(GpuKernelTilingTest,
+       NonDefaultLayoutTransposeTiledWithoutLayoutNormalization) {
+  const char* const kHloString = R"(
+    HloModule non_default_layout_transpose
+
+    ENTRY main {
+      p0 = bf16[2,64,48]{1,2,0} parameter(0)
+      a = bf16[2,64,48]{1,2,0} abs(p0)
+      ROOT t = bf16[2,48,64]{1,2,0} transpose(a), dimensions={0,2,1}
+    })";
+
+  HloModuleConfig config = ConfigWithLayoutAssignment();
+  config.mutable_debug_options().set_xla_gpu_disable_layout_normalization(true);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> hlo_module,
+                       ParseAndReturnVerifiedModule(kHloString, config));
+
+  auto expected_ir = R"(
+; CHECK: call BARRIER()
+)";
+  ASSERT_OK(CompileAndVerifyIr(std::move(hlo_module),
+                               MakePlatformSpecificLlvm(expected_ir),
+                               /*match_optimized_ir=*/true));
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> exec_module,
+                       ParseAndReturnVerifiedModule(kHloString, config));
+  EXPECT_TRUE(RunAndCompare(std::move(exec_module), ErrorSpec{0.0}));
 }
 
 TEST_F(GpuKernelTilingTest, UnnestedTransposeWithSmallDimensionsNotTiled) {

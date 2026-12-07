@@ -447,40 +447,41 @@ class ShapeUtil {
   static bool IsEffectivelyMostMajorDimension(const Shape& shape,
                                               int64_t dimension);
 
-  // Simplifies a logical transpose into its lowest-rank equivalent transpose by
-  // dropping size-1 dimensions and merging adjacent dimensions that remain
-  // contiguous and in the same relative order across the transpose.
+  struct NormalizedTranspose {
+    // Dimension sizes of normalized output shape in physical major-to-minor
+    // order. Input dimensions can be obtained with
+    // `Permute(dimensions, InversePermutation(permutation))`.
+    absl::InlinedVector<int64_t, 3> dimensions;
+    // Permutation for the transpose on physical layouts.
+    absl::InlinedVector<int64_t, 3> permutation;
+  };
+
+  // Simplifies a transpose into its lowest-rank equivalent physical transpose
+  // (in major-to-minor layout order) by dropping size-1 dimensions and merging
+  // adjacent dimensions that remain contiguous and in the same relative order
+  // across the transpose.
   //
   // Parameters:
   //   - input_shape, output_shape: Shapes of the transpose operand and result,
   //     related by `output_shape[i] == input_shape[dimensions[i]]`. Both must
-  //     have layouts with descending minor_to_major order, or this returns a
-  //     FailedPreconditionError.
+  //     have layouts, or this returns a FailedPreconditionError.
   //   - dimensions: The unnormalized transpose permutation, mapping each output
   //     dimension to its corresponding input dimension.
-  //   - permutation (out): Populated with the normalized transpose permutation
-  //     (same output-to-input convention as `dimensions`).
   //
-  // Returns the dimension sizes of the normalized output shape. (To obtain the
-  // normalized input dimensions, apply `InversePermutation(permutation)` to the
-  // returned dimensions.)
-  //
-  // Example:
+  // Example with descending layouts:
   //   input_shape  = [10, 1, 11, 32]
   //   output_shape = [32, 1, 10, 11]
   //   dimensions   = {3, 1, 0, 2}
   //
   //   Dropping size-1 dims gives [10, 11, 32] -> [32, 10, 11] with {2, 0, 1}.
-  //   Merging the contiguous {0, 1} dims (10 * 11 = 110) returns {32, 110}
-  //   and sets `permutation` to {1, 0}.
+  //   Merging the contiguous {0, 1} dims (10 * 11 = 110) returns
+  //   `dimensions` = {32, 110} and `permutation` = {1, 0}.
   //
   // If no non-degenerate dimensions are reordered, all dimensions collapse into
   // a single element with `permutation` = {0}.
-  static absl::StatusOr<absl::InlinedVector<int64_t, 3>>
-  GetNormalizedLogicalTransposeShape(
+  static absl::StatusOr<NormalizedTranspose> GetNormalizedLogicalTransposeShape(
       const Shape& input_shape, const Shape& output_shape,
-      absl::Span<int64_t const> dimensions,
-      absl::InlinedVector<int64_t, 3>& permutation);
+      absl::Span<int64_t const> dimensions);
 
   // Returns an empty tuple shape. Can be used as a sentinel Shape value.
   static Shape MakeNil() { return Shape(std::vector<Shape>{}); }

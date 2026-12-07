@@ -66,6 +66,21 @@ TEST_F(GpuDefaultBackendPolicyTest, SlowLoopTransposeDefaultsToBlockLevel) {
             autotuner::Backend::BLOCK_LEVEL_EMITTER);
 }
 
+TEST_F(GpuDefaultBackendPolicyTest,
+       SlowLoopTransposeNonDefaultLayoutDefaultsToBlockLevel) {
+  EXPECT_EQ(GetDefaultBackend(R"(
+transpose {
+  p0 = f32[64,128,256]{0,1,2} parameter(0)
+  ROOT transpose = f32[256,128,64]{0,1,2} transpose(p0), dimensions={2,1,0}
+}
+
+ENTRY main {
+  p0 = f32[64,128,256]{0,1,2} parameter(0)
+  ROOT fusion = f32[256,128,64]{0,1,2} fusion(p0), kind=kLoop, calls=transpose
+})"),
+            autotuner::Backend::BLOCK_LEVEL_EMITTER);
+}
+
 // The minormost dimension of the input stays the second minormost dimension
 // of the output.
 TEST_F(GpuDefaultBackendPolicyTest, FastLoopTransposeHasNoDefault) {

@@ -2620,106 +2620,68 @@ int64_t ShapeUtil::ForEachState::CalculateNumSteps() const {
   });
 }
 
-namespace {
-
-// Returns the indices of the first elements of all consecutive subarrays of the
-// given array. For example:
-// ConsecutiveSegments({m, m+1, m+2, n, k, k+1}) = {0, 3, 4}
-absl::InlinedVector<size_t, 3> ConsecutiveSegments(
-    absl::Span<const int64_t> xs) {
-  absl::InlinedVector<size_t, 3> is = {0};
-  for (size_t i = 1; i < xs.size(); ++i) {
-    if (1 != xs[i] - xs[i - 1]) {
-      is.push_back(i);
-    }
-  }
-  return is;
-}
-
-// Merges the sequences of dimensions of the given shape which start at the
-// given indices `segs`.
-Shape MergeDimensions(absl::Span<const size_t> segs, const Shape& shape) {
-  std::vector<int64_t> dimensions;
-  const auto size = segs.size();
-  dimensions.reserve(size);
-  for (size_t i = 1; i <= size; ++i) {
-    dimensions.push_back(std::accumulate(
-        shape.dimensions().begin() + segs[i - 1],
-        shape.dimensions().begin() +
-            (segs.size() == i ? shape.dimensions().size() : segs[i]),
-        int64_t{1}, std::multiplies<int64_t>()));
-  }
-  return ShapeUtil::MakeShapeWithDescendingLayout(shape.element_type(),
-                                                  dimensions);
-}
-
-absl::InlinedVector<int64_t, 3> GetNormalizedTransposeShapeHelper(
-    const Shape& output_shape, absl::Span<int64_t const> output_to_input,
-    absl::InlinedVector<int64_t, 3>& permutation) {
-  absl::InlinedVector<size_t, 3> segments =
-      ConsecutiveSegments(output_to_input);
-  Shape normalized_shape = MergeDimensions(segments, output_shape);
-  absl::InlinedVector<int64_t, 3> normalized_dims(
-      normalized_shape.dimensions().begin(),
-      normalized_shape.dimensions().end());
-  if (segments.size() == 1) {
-    permutation.push_back(0);
-    return normalized_dims;
-  }
-  // Derive the permutation from the segments.
-  std::vector<int64_t> segment_to_normalized_dim(
-      output_shape.dimensions().size(), -1);
-  for (size_t segment : segments) {
-    segment_to_normalized_dim[output_to_input[segment]] = 0;
-  }
-  int64_t normalized_dim = 0;
-  for (int64_t i = 0; i < segment_to_normalized_dim.size(); ++i) {
-    if (segment_to_normalized_dim[i] >= 0) {
-      segment_to_normalized_dim[i] = normalized_dim++;
-    }
-  }
-  permutation.reserve(segments.size());
-  for (int64_t i = 0; i < segments.size(); ++i) {
-    permutation.push_back(
-        segment_to_normalized_dim[output_to_input[segments[i]]]);
-  }
-  return normalized_dims;
-}
-
-}  // namespace
-
-/*static*/ absl::StatusOr<absl::InlinedVector<int64_t, 3>>
+/*static*/ absl::StatusOr<ShapeUtil::NormalizedTranspose>
 ShapeUtil::GetNormalizedLogicalTransposeShape(
     const Shape& input_shape, const Shape& output_shape,
-    absl::Span<int64_t const> dimensions,
-    absl::InlinedVector<int64_t, 3>& permutation) {
-  if (!LayoutUtil::IsMonotonicWithDim0Major(input_shape.layout()) ||
-      !LayoutUtil::IsMonotonicWithDim0Major(output_shape.layout())) {
+    absl::Span<int64_t const> dimensions) {
+  if (!input_shape.has_layout() || !output_shape.has_layout()) {
     return FailedPrecondition(
-        "Transpose normalization requires monotonic layouts. Layout "
-        "normalization should have assigned the default layout.");
+        "Transpose normalization requires input and output shapes to have "
+        "layouts.");
   }
 
-  permutation.clear();
-  // Drop degenerate dimensions.
-  absl::InlinedVector<int64_t, 3> delta(output_shape.dimensions().size() + 1,
-                                        0);
-  for (int i = 0; i < output_shape.dimensions().size(); ++i) {
-    delta[i + 1] = delta[i];
-    if (input_shape.dimensions(i) == static_cast<int64_t>(1)) {
-      ++delta[i + 1];
-    }
-  }
-  absl::InlinedVector<int64_t, 3> new_dimensions;
-  for (int i = 0; i < dimensions.size(); i++) {
-    if (output_shape.dimensions(i) != 1) {
-      new_dimensions.push_back(dimensions[i] - delta[dimensions[i]]);
+  // Map non-degenerate input dims to physical major-to-minor indices.
+  const int64_t rank = dimensions.size();
+  absl::InlinedVector<int64_t, 4> in_phys(rank, -1);
+  int64_t num_in_dims = 0;
+  for (int64_t i = rank - 1; i >= 0; --i) {
+    int64_t dim = input_shape.layout().minor_to_major(i);
+    if (input_shape.dimensions(dim) != 1) {
+      in_phys[dim] = num_in_dims++;
     }
   }
 
-  return GetNormalizedTransposeShapeHelper(
-      ShapeUtil::DropDegenerateDimensions(output_shape), new_dimensions,
-      permutation);
+  // Build dimensions and permutation between physical input and output layouts,
+  // merging dimensions that are consecutive in both physical layouts.
+  // The permutation will have gaps for merged dimensions; we fix them up below.
+  NormalizedTranspose ret;
+  int64_t mergeable_in_dim = -1;
+  for (int64_t i = rank - 1; i >= 0; --i) {
+    int64_t dim = output_shape.layout().minor_to_major(i);
+    int64_t size = output_shape.dimensions(dim);
+    if (size == 1) {
+      continue;
+    }
+    int64_t in_dim = in_phys[dimensions[dim]];
+    if (in_dim == mergeable_in_dim) {
+      ret.dimensions.back() *= size;
+    } else {
+      ret.dimensions.push_back(size);
+      ret.permutation.push_back(in_dim);
+    }
+    mergeable_in_dim = in_dim + 1;
+  }
+
+  // This can only happen when all dimensions are == 1 or the shape is scalar.
+  if (ret.dimensions.empty()) {
+    ret.dimensions = {1};
+    ret.permutation = {0};
+    return ret;
+  }
+
+  // Close the gaps in `ret.permutation` into 0..N-1; merged dimensions will
+  // equal -1 in `in_to_out`.
+  absl::InlinedVector<int64_t, 4> in_to_out(num_in_dims, -1);
+  for (int64_t j = 0; j < ret.permutation.size(); ++j) {
+    in_to_out[ret.permutation[j]] = j;
+  }
+  int64_t next = 0;
+  for (int64_t j : in_to_out) {
+    if (j >= 0) {
+      ret.permutation[j] = next++;
+    }
+  }
+  return ret;
 }
 
 /*static*/ void ShapeUtil::FlattenTupleShape(

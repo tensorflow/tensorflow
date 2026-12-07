@@ -93,6 +93,27 @@ ENTRY entry {
   EXPECT_EQ(result->permutation, InlinedVector({1, 0}));
 }
 
+TEST_F(IrEmissionUtilsTest, FindTiledLogicalTransposeNonDefaultLayout) {
+  const char* hlo = R"(
+HloModule module
+
+ENTRY entry {
+  p = f32[32,48,64]{1,2,0} parameter(0)
+  ROOT t = f32[64,32,48]{0,2,1} transpose(p), dimensions={2,0,1}
+}
+)";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(hlo));
+
+  HloInstruction* tr = module->entry_computation()->root_instruction();
+
+  auto result = GetDescriptionForTiledTransposeEmitter(*tr);
+  EXPECT_TRUE(result.has_value());
+  EXPECT_EQ(result->instr, tr);
+  EXPECT_EQ(result->dimensions, InlinedVector({32, 48, 64}));
+  EXPECT_EQ(result->permutation, InlinedVector({0, 2, 1}));
+}
+
 TEST_F(IrEmissionUtilsTest, FindTiledLogical102Transpose) {
   const char* hlo = R"(
 HloModule module

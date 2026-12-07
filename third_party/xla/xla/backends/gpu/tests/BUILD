@@ -586,6 +586,7 @@ xla_test(
         ":gpu_pjrt_codegen_test",
         "//xla:error_spec",
         "//xla:xla_proto_cc",
+        "//xla/hlo/ir:hlo",
         "//xla/service:hlo_module_config",
         "//xla/service:platform_util",
         "//xla/stream_executor:platform_manager",

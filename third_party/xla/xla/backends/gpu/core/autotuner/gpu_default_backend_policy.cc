@@ -61,19 +61,16 @@ bool IsSlowLoopTransposeFusion(const HloFusionInstruction& fusion) {
   // We use the normalized logical transpose shape so it should be enough to
   // check that the minormost dimension's index within the result is smaller
   // than rank - 2, and that the new minormost dimension is swapped with it.
-  absl::InlinedVector<int64_t, 3> permutation;
-  // This fails for transposes without major-to-minor layout.
-  absl::StatusOr<absl::InlinedVector<int64_t, 3>> normalized_dims =
+  absl::StatusOr<ShapeUtil::NormalizedTranspose> normalized =
       ShapeUtil::GetNormalizedLogicalTransposeShape(
-          root->operand(0)->shape(), root->shape(), root->dimensions(),
-          permutation);
-  if (!normalized_dims.ok()) {
+          root->operand(0)->shape(), root->shape(), root->dimensions());
+  if (!normalized.ok()) {
     return false;
   }
-  int64_t rank = normalized_dims->size();
-  int64_t result_minormost_dim_in_operand = permutation.back();
-  if (permutation[result_minormost_dim_in_operand] != rank - 1 ||
-      permutation[rank - 1] >= rank - 2) {
+  int64_t rank = normalized->dimensions.size();
+  int64_t result_minormost_dim_in_operand = normalized->permutation.back();
+  if (normalized->permutation[result_minormost_dim_in_operand] != rank - 1 ||
+      normalized->permutation[rank - 1] >= rank - 2) {
     return false;
   }
 

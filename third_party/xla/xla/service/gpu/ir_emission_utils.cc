@@ -536,14 +536,13 @@ std::optional<TransposeDescription> GetDescriptionForTiledTransposeEmitter(
     return std::nullopt;
   }
 
-  absl::InlinedVector<int64_t, 3> normalized_permutation;
-  auto normalized_dims_or = ShapeUtil::GetNormalizedLogicalTransposeShape(
-      hero.operand(0)->shape(), hero.shape(), hero.dimensions(),
-      normalized_permutation);
-  if (!normalized_dims_or.ok()) {
+  absl::StatusOr<ShapeUtil::NormalizedTranspose> normalized =
+      ShapeUtil::GetNormalizedLogicalTransposeShape(
+          hero.operand(0)->shape(), hero.shape(), hero.dimensions());
+  if (!normalized.ok()) {
     return std::nullopt;
   }
-  auto normalized_dims = normalized_dims_or.value();
+  const auto& [normalized_dims, normalized_permutation] = *normalized;
   auto normalized_operand_dims =
       Permute(normalized_dims, InversePermutation(normalized_permutation));
   // A real transpose needs at least 2 transpose dimensions.
