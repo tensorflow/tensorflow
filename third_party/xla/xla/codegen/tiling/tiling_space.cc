@@ -45,6 +45,7 @@ limitations under the License.
 #include "xla/codegen/tiling/constraint_expression.h"
 #include "xla/codegen/tiling/tile.h"
 #include "xla/codegen/tiling/tiling_util.h"
+#include "xla/core/collectives/reduction_kind.h"
 #include "xla/hlo/analysis/indexing_map.h"
 #include "xla/hlo/analysis/interval.h"
 #include "xla/hlo/analysis/symbolic_expr.h"
@@ -55,6 +56,8 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/utils/hlo_traversal.h"
+#include "xla/hlo/utils/reduction_kind_utils.h"
+#include "xla/primitive_util.h"
 #include "xla/service/gpu/backend_configs.pb.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
@@ -74,6 +77,32 @@ bool HasIndexWiseVariadic(const HloFusionAdaptor& fusion) {
                         [](const HloInstructionAdaptor& instr) {
                           return IsIndexWiseVariadic(instr.instruction());
                         });
+}
+
+// Returns true if a valid tiling has to cover the full size of `dim` with one
+// tile.
+bool RequiresFullDimensionTile(const TilingSpace::DimensionInfo& dim) {
+  if (dim.type != TilingSpace::DimensionSemantics::kSequential ||
+      dim.hlo == nullptr || dim.hlo->opcode() != HloOpcode::kReduce) {
+    return false;
+  }
+  // A reduction that is tiled along a reduced dimension accumulates across the
+  // loop iterations in the element types of its outputs. Below 32 bits that is
+  // only exact for min and max: e.g. a bf16 sum stops growing once the
+  // accumulator is much larger than the partial sum of one iteration.
+  bool has_low_precision_output = false;
+  ShapeUtil::ForEachLeafShape(
+      dim.hlo->shape(), [&](const Shape& shape, const ShapeIndex&) {
+        const PrimitiveType type = shape.element_type();
+        has_low_precision_output |= primitive_util::IsFloatingPointType(type) &&
+                                    primitive_util::BitWidth(type) <= 16;
+      });
+  if (!has_low_precision_output) {
+    return false;
+  }
+  const std::optional<ReductionKind> kind =
+      MatchReductionComputation(dim.hlo->to_apply());
+  return kind != ReductionKind::MIN && kind != ReductionKind::MAX;
 }
 
 bool IsTwoShotCollective(const HloInstruction& hlo) {
@@ -960,6 +989,11 @@ TilingSpace::GetValidTilings(TileSizesForDimFn get_tile_sizes_for_dim) const {
     }
     ABSL_ASSIGN_OR_RETURN(std::vector<int64_t> possible_tile_sizes,
                      get_tile_sizes_for_dim(dim));
+    if (RequiresFullDimensionTile(dim)) {
+      llvm::erase_if(possible_tile_sizes, [&](int64_t tile_size) {
+        return tile_size < dim.dimension_size;
+      });
+    }
     std::vector<llvm::SmallVector<int64_t, 4>> extended_tilings;
     extended_tilings.reserve(valid_tilings.size() * possible_tile_sizes.size());
     for (const auto& tiling : valid_tilings) {

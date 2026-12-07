@@ -70,7 +70,6 @@ limitations under the License.
 #include "xla/hlo/utils/hlo_traversal.h"
 #include "xla/layout_util.h"
 #include "xla/primitive_util.h"
-#include "xla/service/collective_ops_utils.h"
 #include "xla/service/decision.h"
 #include "xla/service/gpu/ir_emission_utils.h"
 #include "xla/service/hlo_cost_analysis.h"
@@ -1333,19 +1332,6 @@ std::vector<int64_t> SelectReductionTileSizes(
   // `> 64` and `>= 32` cut-offs are empirical heuristics.
   if (reduction_size <= 64 || minor_parallel_elements < 32) {
     return {reduction_size};
-  }
-  // Tiled reduction loops accumulate across iterations in the output element
-  // type, which below 32 bits is only exact for min/max. Other reducers produce
-  // wrong results: e.g. a bf16 sum stops growing once the accumulator is much
-  // larger than the partial sum of one iteration.
-  const PrimitiveType type = dim.hlo->shape().element_type();
-  if (primitive_util::IsFloatingPointType(type) &&
-      primitive_util::BitWidth(type) <= 16) {
-    const std::optional<ReductionKind> kind =
-        MatchReductionComputation(dim.hlo->to_apply());
-    if (kind != ReductionKind::MIN && kind != ReductionKind::MAX) {
-      return {reduction_size};
-    }
   }
   // A loop of 16 to 31 iterations for any dimension size: the tile that has to
   // fit in registers is at least 16 times smaller than the untiled one, so the

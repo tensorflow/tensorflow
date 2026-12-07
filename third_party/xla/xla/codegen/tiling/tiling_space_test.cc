@@ -20,6 +20,7 @@ limitations under the License.
 #include <memory>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
@@ -28,6 +29,7 @@ limitations under the License.
 #include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
+#include "absl/strings/substitute.h"
 #include "llvm/ADT/SmallVector.h"
 #include "mlir/IR/MLIRContext.h"
 #include "xla/codegen/tiling/constraint_expression.h"
@@ -1241,6 +1243,50 @@ TEST_F(TilingSpaceTest, GetValidTilings) {
   EXPECT_THAT(filtered_valid_tilings,
               ElementsAre(ElementsAre(1, 2), ElementsAre(1, 4),
                           ElementsAre(2, 2), ElementsAre(2, 4)));
+}
+
+TEST_F(TilingSpaceTest, GetValidTilingsDoesNotTileInexactVariadicReduction) {
+  auto valid_tilings = [&](absl::string_view type0, absl::string_view type1)
+      -> absl::StatusOr<std::vector<llvm::SmallVector<int64_t, 4>>> {
+    HloInstruction* root = ParseAndGetRoot(absl::Substitute(R"(
+      HloModule m
+      add {
+        acc0 = $0[] parameter(0)
+        acc1 = $1[] parameter(1)
+        x0 = $0[] parameter(2)
+        x1 = $1[] parameter(3)
+        sum0 = $0[] add(acc0, x0)
+        sum1 = $1[] add(acc1, x1)
+        ROOT res = ($0[], $1[]) tuple(sum0, sum1)
+      }
+      ENTRY e {
+        p0 = $0[2,4] parameter(0)
+        p1 = $1[2,4] parameter(1)
+        c0 = $0[] constant(0)
+        c1 = $1[] constant(0)
+        ROOT r = ($0[2], $1[2]) reduce(p0, p1, c0, c1), dimensions={1}, to_apply=add
+      }
+    )",
+                                                            type0, type1));
+    auto fusion_adaptor = HloFusionAdaptor::ForInstruction(root);
+    absl::StatusOr<std::unique_ptr<TilingSpace>> tiling_space =
+        TilingSpace::Create(*fusion_adaptor, &mlir_context_);
+    if (!tiling_space.ok()) {
+      return tiling_space.status();
+    }
+    return (*tiling_space)->GetValidTilings();
+  };
+
+  EXPECT_THAT(valid_tilings("f32", "s32"),
+              IsOkAndHolds(ElementsAre(ElementsAre(1, 1), ElementsAre(1, 2),
+                                       ElementsAre(1, 4), ElementsAre(2, 1),
+                                       ElementsAre(2, 2), ElementsAre(2, 4))));
+  // A tiled reduction accumulates in the type of each output, which is not
+  // exact for a 16-bit float. Only the reduced dimension stays untiled.
+  EXPECT_THAT(valid_tilings("bf16", "s32"),
+              IsOkAndHolds(ElementsAre(ElementsAre(1, 4), ElementsAre(2, 4))));
+  EXPECT_THAT(valid_tilings("s32", "bf16"),
+              IsOkAndHolds(ElementsAre(ElementsAre(1, 4), ElementsAre(2, 4))));
 }
 
 TEST_F(TilingSpaceTest, ScanWithElementwiseEpiloguePropagatesDimensions) {
