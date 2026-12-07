@@ -85,7 +85,7 @@ class SelfAdjointEigV2OpGpu : public AsyncOpKernel {
     std::unique_ptr<GpuSolver> solver(new GpuSolver(context));
     Tensor eigenvalues_real;
     using RealScalar = typename Eigen::NumTraits<Scalar>::Real;
-    if (std::is_same<Scalar, RealScalar>::value) {
+    if (std::is_same_v<Scalar, RealScalar>) {
       eigenvalues_real = *eigenvalues;
     } else {
       OP_REQUIRES_OK_ASYNC(
@@ -146,7 +146,7 @@ class SelfAdjointEigV2OpGpu : public AsyncOpKernel {
           done);
     }
 
-    if (!std::is_same<Scalar, RealScalar>::value) {
+    if (!std::is_same_v<Scalar, RealScalar>) {
       functor::CastFunctor<GPUDevice, Scalar, RealScalar> cast;
       cast(device, eigenvalues->flat<Scalar>(),
            const_cast<const Tensor*>(&eigenvalues_real)->flat<RealScalar>());
