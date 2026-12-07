@@ -74,6 +74,7 @@ cc_library(
         "//xla/pjrt/c:pjrt_c_api_helpers",
         "//xla/pjrt/c:pjrt_c_api_multi_slice_internal_types",
         "//xla/pjrt/c:pjrt_c_api_raw_buffer_extension_hdrs",
+        "//xla/pjrt/c:pjrt_c_api_raw_client_cross_host_transfers_extension_hdrs",
         "//xla/pjrt/c:pjrt_c_api_raw_client_hdrs",
         "//xla/pjrt/c:pjrt_c_api_status_utils",
         "//xla/pjrt/distributed/coordination:coordination_service_proto_cc",

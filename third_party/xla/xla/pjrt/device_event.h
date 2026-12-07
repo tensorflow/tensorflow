@@ -412,6 +412,11 @@ class PjRtDeviceEventRefVector {
   void Clear();
 
   PJRT_DeviceEventVector& ToC() & { return vector_; }
+  PJRT_DeviceEventVector ReleaseToC() && {
+    PJRT_DeviceEventVector out = vector_;
+    vector_ = {nullptr, 0, 0, nullptr};
+    return out;
+  }
   static PjRtDeviceEventRefVector MoveFromC(PJRT_DeviceEventVector* data);
 
  private:
@@ -437,7 +442,10 @@ class PjRtDeviceEventSpan {
   PjRtDeviceEventSpan() = default;
   PjRtDeviceEventSpan(const PjRtDeviceEventRefVector& vec)
       : ptr_(vec.vector_.data), size_(vec.vector_.size) {}
+  PjRtDeviceEventSpan(const PJRT_DeviceEvent* ptr, size_t size)
+      : ptr_(ptr), size_(size) {}
 
+  const PJRT_DeviceEvent* data() const { return ptr_; }
   size_t size() const { return size_; }
   bool empty() const { return size_ == 0; }
 
