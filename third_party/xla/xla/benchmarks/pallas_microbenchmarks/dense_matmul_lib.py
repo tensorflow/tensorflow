@@ -233,12 +233,12 @@ def dense_matmul_kernel(
 
   @jax.jit
   def _target_fn(lhs, rhs):
+    lhs = memory_utils.with_large_2nd_minor_layout(lhs)
     if lhs_mem == pltpu.VMEM:
       lhs = memory_utils.copy_to_vmem(lhs)
-    lhs = memory_utils.with_large_2nd_minor_layout(lhs)
+    rhs = memory_utils.with_large_2nd_minor_layout(rhs)
     if rhs_mem == pltpu.VMEM:
       rhs = memory_utils.copy_to_vmem(rhs)
-    rhs = memory_utils.with_large_2nd_minor_layout(rhs)
     return pallas_func(lhs, rhs)
 
   compiler_args: dict[str, Any] = {
@@ -246,14 +246,23 @@ def dense_matmul_kernel(
       "xla_tpu_control_large_2nd_minor_layout_for_x16": True,
   }
   if (
-      cfg.lhs_mem == pltpu.VMEM
-      and cfg.rhs_mem == pltpu.VMEM
-      and cfg.out_mem == pltpu.VMEM
+      lhs_mem == pltpu.VMEM
+      or rhs_mem == pltpu.VMEM
+      or out_mem == pltpu.VMEM
   ):
-    # For VMEM matmuls, if scoped VMEM is too high then we may hit OOM since we
-    # need space for the input operands outside of scoped VMEM. So set it to a
-    # relatively low value.
-    compiler_args["xla_tpu_scoped_vmem_limit_kib"] = 8 * 1024
+    unscoped_vmem_bytes = 0
+    if lhs_mem == pltpu.VMEM:
+      unscoped_vmem_bytes += memory_utils.array_size_bytes((m, k), lhs_dtype)
+    if rhs_mem == pltpu.VMEM:
+      unscoped_vmem_bytes += memory_utils.array_size_bytes((k, n), rhs_dtype)
+    if out_mem == pltpu.VMEM:
+      unscoped_vmem_bytes += memory_utils.array_size_bytes((m, n), out_dtype)
+    compiler_args["xla_tpu_scoped_vmem_limit_kib"] = (
+        memory_utils.get_scoped_vmem_limit_kib(
+            unscoped_vmem_bytes,
+            platform_info.get_default_vmem_limit_kib(),
+        )
+    )
   return _target_fn.lower(
       jax.ShapeDtypeStruct((m, k), lhs_dtype),
       jax.ShapeDtypeStruct((k, n), rhs_dtype),
