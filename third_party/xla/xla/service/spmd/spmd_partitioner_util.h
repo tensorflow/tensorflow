@@ -878,7 +878,8 @@ absl::StatusOr<std::pair<int64_t, int64_t>> EvaluatePartitionCost(
   auto comp_env =
       std::make_unique<CompilationEnvironments>(module->comp_envs());
   // Create a fake module and run partitioning with this fake module later.
-  HloModule fake_module("fake_module", module->config(), std::move(comp_env));
+  HloModule fake_module("fake_module", module->shared_config(),
+                        std::move(comp_env));
   auto temp_b = HloComputation::Builder("temp_entry");
   auto temp_p = temp_b.AddInstruction(HloInstruction::CreateParameter(
       0, ShapeUtil::MakeShape(F32, {}), "input"));

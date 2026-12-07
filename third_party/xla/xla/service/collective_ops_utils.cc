@@ -554,7 +554,7 @@ absl::StatusOr<std::vector<int64_t>> GetParticipantCountsForReplicaGroups(
 absl::StatusOr<std::optional<std::pair<int64_t, int64_t>>>
 GetReplicaGroupCountAndSize(const HloInstruction* hlo) {
   std::shared_ptr<CollectiveDeviceListBase> device_list = hlo->device_list();
-  auto config = hlo->GetModule()->config();
+  const HloModuleConfig& config = hlo->GetModule()->config();
 
   if (device_list->version() == CollectiveDeviceListVersion::kIota) {
     return std::make_pair(device_list->num_replica_groups(),

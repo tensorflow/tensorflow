@@ -507,10 +507,8 @@ HloInstruction* HloComputation::AddEntryComputationParameter(
   CHECK_EQ(instruction->parameter_number(), num_parameters());
   CHECK(parent()->entry_computation() == this);
 
-  HloModuleConfig config = parent()->config();
-  config.mutable_entry_computation_layout()->add_parameter_layout(
+  parent()->mutable_entry_computation_layout()->add_parameter_layout(
       ShapeLayout(instruction->shape()));
-  parent()->set_config(config);
 
   instruction->set_parent(this);
   param_instructions_.push_back(instruction.get());
@@ -527,10 +525,8 @@ absl::Status HloComputation::ReplaceEntryComputationParameter(
   CHECK_EQ(instruction->opcode(), HloOpcode::kParameter);
   CHECK(parent()->entry_computation() == this);
 
-  HloModuleConfig config = parent()->config();
-  *config.mutable_entry_computation_layout()->mutable_parameter_layout(
+  *parent()->mutable_entry_computation_layout()->mutable_parameter_layout(
       param_no) = ShapeLayout(instruction->shape());
-  parent()->set_config(config);
 
   instruction->set_parent(this);
   param_instructions_[param_no] = instruction.get();

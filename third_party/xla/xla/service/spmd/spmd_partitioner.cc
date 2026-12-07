@@ -8124,10 +8124,8 @@ absl::StatusOr<bool> SpmdPartitioner::RunImpl(
     MergeMemorySpace(module->entry_computation_layout().result_shape(),
                      new_program_shape.mutable_result());
 
-    HloModuleConfig config = module->config();
-    *config.mutable_entry_computation_layout() =
+    *module->mutable_entry_computation_layout() =
         ComputationLayout(new_program_shape, /*ignore_layouts=*/false);
-    module->set_config(config);
   } else {
     if (!Shape::Equal()(program_shape.result(), new_program_shape.result())) {
       return absl::InvalidArgumentError(
