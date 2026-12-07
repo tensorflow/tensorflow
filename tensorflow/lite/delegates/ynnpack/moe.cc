@@ -332,12 +332,24 @@ TfLiteStatus DefineMoeRaggedDot(TfLiteContext* context, ynn_subgraph_t subgraph,
     return kTfLiteOk;
   }
 
-  // Compute per-expert column sums sum_b [E, N] = sum_k b[e, k, n].
-  const int32_t reduce_axis_k = -2;
+  // Compute per-expert column sums sum_b [E, N] = sum_k b[e, k, n] as
+  // dot(1, w), which reuses `pack_b(w)` with the ragged dot below and avoids
+  // reducing over the non-innermost K dimension.
+  const int8_t one = 1;
+  uint32_t one_id = YNN_INVALID_VALUE_ID;
+  TF_LITE_ENSURE_YNN_STATUS(
+      ynn_define_tensor(subgraph, ynn_type_int8, 0, nullptr, &one,
+                        YNN_VALUE_FLAG_COPY_DATA, &one_id));
+  uint32_t sum_b_expanded = YNN_INVALID_VALUE_ID;
+  TF_LITE_ENSURE_YNN_STATUS(ynn_define_dot(subgraph, /*num_k_dims=*/1, one_id,
+                                           w.value_id, YNN_INVALID_VALUE_ID,
+                                           &sum_b_expanded, dot_flags));
+  const int32_t slice_axis = -2;
+  const int64_t slice_begin = 0;
   uint32_t sum_b = YNN_INVALID_VALUE_ID;
-  TF_LITE_ENSURE_YNN_STATUS(ynn_define_reduce(subgraph, ynn_reduce_sum, 1,
-                                              &reduce_axis_k, w.value_id,
-                                              YNN_INVALID_VALUE_ID, &sum_b, 0));
+  TF_LITE_ENSURE_YNN_STATUS(ynn_define_static_slice(
+      subgraph, 1, &slice_axis, &slice_begin, nullptr, nullptr, sum_b_expanded,
+      &sum_b, YNN_NODE_FLAG_SLICE_DIMS));
 
   const int32_t gather_axis_0 = 0;
   uint32_t sum_b_gathered = YNN_INVALID_VALUE_ID;
