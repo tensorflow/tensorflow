@@ -13,7 +13,7 @@
 # limitations under the License.
 # ==============================================================================
 
-load("//tensorflow:pytype.default.bzl", "pytype_strict_library")
+load("@xla//third_party/rules_python/python:py_library.bzl", "py_library")
 load("//tensorflow:tensorflow.bzl", "py_test")
 
 package(
@@ -22,9 +22,10 @@ package(
     licenses = ["notice"],
 )
 
-pytype_strict_library(
+py_library(
     name = "exported_api",
     srcs = ["exported_api.py"],
+    type_checking = True,
 )
 
 py_test(

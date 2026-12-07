@@ -14,11 +14,10 @@
 # ==============================================================================
 
 load("@bazel_skylib//:bzl_library.bzl", "bzl_library")
-load("@rules_python//python:proto.bzl", "py_proto_library")
-load("@xla//third_party/rules_python/python:py_library.bzl", "py_library")
 
 # Description: Operations defined for Cloud TPUs
-load("//tensorflow:pytype.default.bzl", "pytype_strict_library")
+load("@rules_python//python:proto.bzl", "py_proto_library")
+load("@xla//third_party/rules_python/python:py_library.bzl", "py_library")
 load("//tensorflow:tensorflow.bzl", "py_test")
 load("//tensorflow:tensorflow.default.bzl", "tf_py_strict_test", "tf_python_pybind_extension")
 load("//tensorflow/core/platform:build_config.bzl", "tf_proto_library")
@@ -123,9 +122,10 @@ alias(
     actual = "//tensorflow/python/tpu/ops",
 )
 
-pytype_strict_library(
+py_library(
     name = "async_checkpoint",
     srcs = ["async_checkpoint.py"],
+    type_checking = True,
     deps = [
         "//tensorflow/core:protos_all_py",
         "//tensorflow/python/client:session",
@@ -173,9 +173,10 @@ tpu_py_strict_test(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "device_assignment",
     srcs = ["device_assignment.py"],
+    type_checking = True,
     visibility = [
         "//tensorflow:internal",
     ],
@@ -188,9 +189,10 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "preempted_hook_py",
     srcs = ["preempted_hook.py"],
+    type_checking = True,
     deps = [
         "//tensorflow/python/distribute/cluster_resolver:tpu_cluster_resolver_py",
         "//tensorflow/python/platform:tf_logging",
@@ -234,9 +236,10 @@ py_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "topology",
     srcs = ["topology.py"],
+    type_checking = True,
     deps = [
         "//tensorflow/core/protobuf/tpu:topology_proto_py",
         "//tensorflow/python/util:numpy_compat",
@@ -275,9 +278,10 @@ py_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "tensor_tracer",
     srcs = ["tensor_tracer.py"],
+    type_checking = True,
     deps = [
         ":tensor_tracer_flags",
         ":tensor_tracer_report",
@@ -320,9 +324,10 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "tensor_tracer_report",
     srcs = ["tensor_tracer_report.py"],
+    type_checking = True,
     deps = [
         ":tensor_tracer_proto_py",
         "//tensorflow/python/platform:gfile",
@@ -330,9 +335,10 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "tensor_tracer_flags",
     srcs = ["tensor_tracer_flags.py"],
+    type_checking = True,
     deps = [
         "//tensorflow/python/ops:linalg_ops",
         "//tensorflow/python/ops:math_ops",
@@ -341,7 +347,7 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "tpu_lib",
     srcs = [
         "__init__.py",
@@ -350,6 +356,7 @@ pytype_strict_library(
         "tpu_strategy_util.py",
         "training_loop.py",
     ],
+    type_checking = True,
     deps = [
         ":tensor_tracer",
         ":topology",
@@ -386,9 +393,10 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "tpu_py",
     srcs = ["tpu.py"],
+    type_checking = True,
     deps = [
         ":device_assignment",
         ":tensor_tracer",
@@ -431,9 +439,10 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "tpu_feed",
     srcs = ["tpu_feed.py"],
+    type_checking = True,
     deps = [
         ":tpu_name_util",
         ":tpu_sharding",
@@ -448,22 +457,25 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "tpu_function",
     srcs = ["tpu_function.py"],
+    type_checking = True,
 )
 
-pytype_strict_library(
+py_library(
     name = "tpu_sharding",
     srcs = ["tpu_sharding.py"],
+    type_checking = True,
     deps = [
         "//tensorflow/python/framework:tensor_shape",
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "tpu_system_metadata",
     srcs = ["tpu_system_metadata.py"],
+    type_checking = True,
     deps = [
         ":tpu_py",
         "//tensorflow/core:protos_all_py",
@@ -479,11 +491,12 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "datasets",
     srcs = [
         "datasets.py",
     ],
+    type_checking = True,
     visibility = visibility,
     deps = [
         "//tensorflow/python/data/experimental/ops:interleave_ops",
@@ -601,9 +614,10 @@ tf_py_strict_test(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "tpu_strategy_util",
     srcs = ["tpu_strategy_util.py"],
+    type_checking = True,
     visibility = [
         "//tensorflow:__subpackages__",
         "//third_party/py/tensorflow_numerics/extensions:__pkg__",
@@ -625,9 +639,10 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "tpu_hardware_feature",
     srcs = ["tpu_hardware_feature.py"],
+    type_checking = True,
     deps = [
         "//tensorflow/core/protobuf/tpu:topology_proto_py",
         "//tensorflow/python/util:tf_export",
@@ -643,9 +658,10 @@ py_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "feature_column",
     srcs = ["feature_column.py"],
+    type_checking = True,
     deps = [
         ":tpu_function",
         ":tpu_py",
@@ -659,9 +675,10 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "feature_column_v2",
     srcs = ["feature_column_v2.py"],
+    type_checking = True,
     deps = [
         ":feature_column",
         ":tpu_py",
@@ -730,9 +747,10 @@ tf_py_strict_test(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "tpu_embedding_v2_utils",
     srcs = ["tpu_embedding_v2_utils.py"],
+    type_checking = True,
     deps = [
         "//tensorflow/core/protobuf/tpu:optimization_parameters_proto_py",
         "//tensorflow/core/protobuf/tpu:tpu_embedding_configuration_proto_py",
@@ -754,9 +772,10 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "tpu_embedding_v2",
     srcs = ["tpu_embedding_v2.py"],
+    type_checking = True,
     deps = [
         ":tpu_embedding_v2_utils",
         ":tpu_py",
@@ -797,9 +816,10 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "tpu_embedding_base",
     srcs = ["tpu_embedding_base.py"],
+    type_checking = True,
     deps = [
         ":tpu_embedding_v2_utils",
         "//tensorflow/python/framework:dtypes",
@@ -809,9 +829,10 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "tpu_embedding_v3_utils",
     srcs = ["tpu_embedding_v3_utils.py"],
+    type_checking = True,
     deps = [
         "//tensorflow/python/framework:constant_op",
         "//tensorflow/python/framework:dtypes",
@@ -839,9 +860,10 @@ tf_py_strict_test(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "tpu_embedding_v3_checkpoint_adapter",
     srcs = ["tpu_embedding_v3_checkpoint_adapter.py"],
+    type_checking = True,
     deps = [
         ":tpu_embedding_v3_utils",
         "//tensorflow/core/tpu/kernels:sparse_core_layout_proto_py",
@@ -870,9 +892,10 @@ tf_py_strict_test(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "tpu_embedding_for_serving",
     srcs = ["tpu_embedding_for_serving.py"],
+    type_checking = True,
     deps = [
         ":tpu_embedding_base",
         ":tpu_embedding_v2_utils",
@@ -921,9 +944,10 @@ tf_py_strict_test(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "tpu_embedding_v1",
     srcs = ["tpu_embedding_v1.py"],
+    type_checking = True,
     deps = [
         ":tpu_embedding_base",
         ":tpu_embedding_v2_utils",

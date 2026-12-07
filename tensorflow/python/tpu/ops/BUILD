@@ -13,7 +13,7 @@
 # limitations under the License.
 # ==============================================================================
 
-load("//tensorflow:pytype.default.bzl", "pytype_strict_library")
+load("@xla//third_party/rules_python/python:py_library.bzl", "py_library")
 load("//tensorflow:tensorflow.bzl", "tf_gen_op_wrapper_py")
 
 package(
@@ -24,9 +24,10 @@ package(
     licenses = ["notice"],
 )
 
-pytype_strict_library(
+py_library(
     name = "ops",
     srcs = ["tpu_ops.py"],
+    type_checking = True,
     visibility = ["//tensorflow:__subpackages__"],
     deps = [
         "//tensorflow/python/framework:for_generated_wrappers",
@@ -47,7 +48,7 @@ tf_gen_op_wrapper_py(
         "//tensorflow/python/util:deprecation",
         "//tensorflow/python/util:tf_export",
     ],
-    py_lib_rule = pytype_strict_library,
+    py_lib_rule = py_library,
     visibility = ["//visibility:public"],
     deps = [
         "//tensorflow/core/ops:tpu_configuration_ops_op_lib",

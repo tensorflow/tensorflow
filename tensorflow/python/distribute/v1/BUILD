@@ -14,7 +14,6 @@
 # ==============================================================================
 
 load("@xla//third_party/rules_python/python:py_library.bzl", "py_library")
-load("//tensorflow:pytype.default.bzl", "pytype_strict_library")
 load("//tensorflow:tensorflow.default.bzl", "cuda_py_strict_test", "tf_py_strict_test")
 
 package(
@@ -95,9 +94,10 @@ tf_py_strict_test(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "input_lib",
     srcs = ["input_lib.py"],
+    type_checking = True,
     deps = [
         "//tensorflow/python/data/experimental/ops:cardinality",
         "//tensorflow/python/data/ops:dataset_ops",

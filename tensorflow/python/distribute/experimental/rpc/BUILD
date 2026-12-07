@@ -15,7 +15,7 @@
 
 # Python bindings for RPC client and server ops.
 
-load("//tensorflow:pytype.default.bzl", "pytype_strict_library")
+load("@xla//third_party/rules_python/python:py_library.bzl", "py_library")
 load("//tensorflow:tensorflow.default.bzl", "tf_py_strict_test")
 
 package(
@@ -24,11 +24,12 @@ package(
     licenses = ["notice"],
 )
 
-pytype_strict_library(
+py_library(
     name = "rpc_ops",
     srcs = [
         "rpc_ops.py",
     ],
+    type_checking = True,
     deps = [
         "//tensorflow/distribute/experimental/rpc/kernels:gen_rpc_ops",
         "//tensorflow/distribute/experimental/rpc/proto:tf_rpc_service_proto_py",

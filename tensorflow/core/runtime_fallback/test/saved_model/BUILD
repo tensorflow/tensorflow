@@ -13,7 +13,7 @@
 # limitations under the License.
 # ==============================================================================
 
-load("//tensorflow:pytype.default.bzl", "pytype_strict_binary")
+load("@xla//third_party/rules_python/python:py_binary.bzl", "py_binary")
 load("//tensorflow:tensorflow.bzl", "if_google", "tf_cc_shared_test")
 
 package(
@@ -29,9 +29,10 @@ package_group(
     ],
 )
 
-pytype_strict_binary(
+py_binary(
     name = "gen_saved_model_v1",
     srcs = ["gen_saved_model_v1.py"],
+    type_checking = True,
     deps = [
         "//tensorflow/python/client:session",
         "//tensorflow/python/distribute:input_lib",  # build_cleaner: keep;

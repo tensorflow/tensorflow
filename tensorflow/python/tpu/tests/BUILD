@@ -15,7 +15,7 @@
 
 # Description: Tests defined for Cloud TPUs
 
-load("//tensorflow:pytype.default.bzl", "pytype_strict_library")
+load("@xla//third_party/rules_python/python:py_library.bzl", "py_library")
 load("//tensorflow/python/tpu:tpu.bzl", "tpu_py_strict_test")
 
 package(
@@ -23,9 +23,10 @@ package(
     licenses = ["notice"],
 )
 
-pytype_strict_library(
+py_library(
     name = "tpu_embedding_base_test",
     srcs = ["tpu_embedding_base_test.py"],
+    type_checking = True,
     deps = [
         "//tensorflow/python/data/ops:dataset_ops",
         "//tensorflow/python/distribute:tpu_strategy",
@@ -235,9 +236,10 @@ tpu_py_strict_test(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "tpu_embedding_v2_correctness_base_test",
     srcs = ["tpu_embedding_v2_correctness_base_test.py"],
+    type_checking = True,
     deps = [
         ":tpu_embedding_base_test",
         "//tensorflow/python/compat:v2_compat",

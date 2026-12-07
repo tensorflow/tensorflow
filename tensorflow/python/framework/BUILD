@@ -3,7 +3,6 @@
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
 load("@rules_python//python:proto.bzl", "py_proto_library")
 load("@xla//third_party/rules_python/python:py_library.bzl", "py_library")
-load("//tensorflow:pytype.default.bzl", "pytype_strict_library")
 load(
     "//tensorflow:tensorflow.bzl",
     "if_cuda_tools",
@@ -566,9 +565,10 @@ py_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "strict_mode",
     srcs = ["strict_mode.py"],
+    type_checking = True,
     deps = [
         "//tensorflow/python/util:tf_export",
     ],
@@ -720,9 +720,10 @@ tf_python_pybind_extension(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "op_def_library_pybind",
     srcs = ["op_def_library_pybind.py"],
+    type_checking = True,
     deps = [
         ":_op_def_library_pybind",
         "//tensorflow/core:protos_all_py",
@@ -1274,9 +1275,10 @@ tf_py_strict_test(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "ops",  # "ops" is already the name of a deprecated target
     srcs = ["ops.py"],
+    type_checking = True,
     # copybara:uncomment_begin(google-only)
     # visibility = visibility + [
     # "//third_party/cloud_tpu/convergence_tools:__subpackages__",
@@ -1415,9 +1417,10 @@ tf_py_strict_test(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "tensor_conversion",
     srcs = ["tensor_conversion.py"],
+    type_checking = True,
     deps = [
         ":tensor_conversion_registry",
         "//tensorflow/python/framework:tensor",
@@ -1716,9 +1719,10 @@ py_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "weak_tensor",
     srcs = ["weak_tensor.py"],
+    type_checking = True,
     deps = [
         ":composite_tensor_gradient",
         ":dtypes",
@@ -1899,9 +1903,10 @@ py_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "type_spec",
     srcs = ["type_spec.py"],
+    type_checking = True,
     visibility = visibility + ["//third_party/py/tensorflow_gnn:__subpackages__"],
     deps = [
         ":composite_tensor",
@@ -1925,9 +1930,10 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "type_spec_registry",
     srcs = ["type_spec_registry.py"],
+    type_checking = True,
     visibility = visibility + ["//third_party/py/tensorflow_gnn:__subpackages__"],
     deps = [
         "//tensorflow/python/platform:tf_logging",
@@ -1935,9 +1941,10 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "type_utils",
     srcs = ["type_utils.py"],
+    type_checking = True,
     visibility = [
         # Limit the exposure of fulltype (which is a graph/C++ concept) to Python.
         "//tensorflow/python/data/ops:__pkg__",
@@ -1954,9 +1961,10 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "flexible_dtypes",
     srcs = ["flexible_dtypes.py"],
+    type_checking = True,
     deps = [
         ":composite_tensor",
         ":dtypes",
@@ -1970,9 +1978,10 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "meta_graph",
     srcs = ["meta_graph.py"],
+    type_checking = True,
     visibility = visibility + ["//tensorflow:internal"],
     deps = [
         ":byte_swap_tensor",
@@ -1993,9 +2002,10 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "framework_lib",
     srcs = ["framework_lib.py"],
+    type_checking = True,
     visibility = visibility + ["//tensorflow:internal"],
     deps = [
         ":device",
@@ -2013,9 +2023,10 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "graph_io",
     srcs = ["graph_io.py"],
+    type_checking = True,
     visibility = visibility + ["//tensorflow:internal"],
     deps = [
         ":byte_swap_tensor",
@@ -2025,9 +2036,10 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "importer",
     srcs = ["importer.py"],
+    type_checking = True,
     # copybara:uncomment_begin(google-only)
     # visibility = visibility + ["//tensorflow:internal"],
     # copybara:uncomment_end_and_comment_begin
@@ -2055,9 +2067,10 @@ pytype_strict_library(
     ]),
 )
 
-pytype_strict_library(
+py_library(
     name = "load_library",
     srcs = ["load_library.py"],
+    type_checking = True,
     # copybara:uncomment_begin(google-only)
     # visibility = visibility + ["//tensorflow:internal"],
     # copybara:uncomment_end_and_comment_begin
@@ -2076,9 +2089,10 @@ pytype_strict_library(
     ]),
 )
 
-pytype_strict_library(
+py_library(
     name = "stack",
     srcs = ["stack.py"],
+    type_checking = True,
     visibility = visibility + ["//tensorflow:internal"],
     deps = [
         "//tensorflow/python/util:tf_contextlib",
@@ -2178,9 +2192,10 @@ py_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "traceable_stack",
     srcs = ["traceable_stack.py"],
+    type_checking = True,
     visibility = ["//visibility:public"],
     deps = [
     ],
@@ -2204,9 +2219,10 @@ py_library(
     deps = [],
 )
 
-pytype_strict_library(
+py_library(
     name = "test_lib",
     srcs = ["test_util.py"],
+    type_checking = True,
     # copybara:uncomment_begin(google-only)
     # visibility = visibility + [
     # "//third_party/cloud_tpu/convergence_tools:__subpackages__",

@@ -14,7 +14,6 @@
 # ==============================================================================
 
 load("@xla//third_party/rules_python/python:py_library.bzl", "py_library")
-load("//tensorflow:pytype.default.bzl", "pytype_strict_library")
 load("//tensorflow:tensorflow.bzl", "py_test")
 load("//tensorflow:tensorflow.default.bzl", "cuda_py_strict_test", "tf_py_strict_test")
 load("//tensorflow/core/platform:distribute.bzl", "distribute_py_strict_test")
@@ -77,9 +76,10 @@ py_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "cross_device_utils",
     srcs = ["cross_device_utils.py"],
+    type_checking = True,
     deps = [
         ":collective_util",
         ":values",
@@ -2526,9 +2526,10 @@ distribute_py_strict_test(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "parameter_server_strategy_v2",
     srcs = ["parameter_server_strategy_v2.py"],
+    type_checking = True,
     visibility = ["//tensorflow:internal"],
     deps = [
         ":cross_device_ops",
@@ -2690,9 +2691,10 @@ tpu_py_strict_test(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "input_util",
     srcs = ["input_util.py"],
+    type_checking = True,
     deps = [
         ":input_lib",
         "//tensorflow/python:tf2",
@@ -2700,9 +2702,10 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "load_context",
     srcs = ["load_context.py"],
+    type_checking = True,
     deps = ["//tensorflow/python/util:tf_export"],
 )
 

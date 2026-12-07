@@ -1,5 +1,4 @@
 load("@xla//third_party/rules_python/python:py_library.bzl", "py_library")
-load("//tensorflow:pytype.default.bzl", "pytype_strict_library")
 load("//tensorflow:tensorflow.bzl", "py_test")
 load("//tensorflow:tensorflow.default.bzl", "cuda_py_strict_test", "tf_py_strict_test")
 load("//tensorflow/core/platform:build_config_root.bzl", "tf_additional_xla_deps_py")
@@ -1686,11 +1685,12 @@ py_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "gradients_util",
     srcs = [
         "gradients_util.py",
     ],
+    type_checking = True,
     deps = [
         ":array_ops",
         ":control_flow_ops",
