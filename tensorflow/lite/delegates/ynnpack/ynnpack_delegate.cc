@@ -29,6 +29,7 @@ limitations under the License.
 #include "slinky/base/thread_pool.h"  // from @slinky
 #include "slinky/base/thread_pool_impl.h"  // from @slinky
 #include "tensorflow/lite/builtin_ops.h"
+#include "tensorflow/lite/core/c/builtin_op_data.h"
 #include "tensorflow/lite/core/c/common.h"
 #include "tensorflow/lite/core/subgraph.h"
 #include "tensorflow/lite/delegates/ynnpack/attention.h"
@@ -620,7 +621,38 @@ class YNNPackDelegate {
     }
     auto filter = [context, this](const TfLiteNode* node,
                                   const TfLiteRegistration* reg) -> bool {
-      return !IsNodeSupportedByDelegate(reg, node, context);
+      if (IsNodeSupportedByDelegate(reg, node, context)) {
+        return false;
+      }
+      // TODO: b/541012735, b/594081087 - Leave QSA composites intact for
+      // downstream delegates (e.g. XNNPACK's QsaDelegateKernel) until composite
+      // inlining is deferred past all delegates and the QSA default
+      // decompositions are fixed. Float `odml.cache_update` (used by Gemma 3 /
+      // Qwen 3) still relies on inlining.
+      if (reg == nullptr || node == nullptr ||
+          reg->builtin_code != kTfLiteBuiltinStablehloComposite ||
+          node->builtin_data == nullptr) {
+        return true;
+      }
+      const auto* params = static_cast<const TfLiteStablehloCompositeParams*>(
+          node->builtin_data);
+      if (params->name == nullptr) {
+        return true;
+      }
+      if (std::strcmp(params->name, "odml.qsa_indexer_update") == 0 ||
+          std::strcmp(params->name, "odml.sparse_sdpa_transposed") == 0) {
+        return false;
+      }
+      if (std::strcmp(params->name, "odml.cache_update") == 0 &&
+          node->inputs != nullptr && node->inputs->size > 3) {
+        const int cache_k_idx = node->inputs->data[3];
+        if (cache_k_idx >= 0 &&
+            static_cast<size_t>(cache_k_idx) < context->tensors_size &&
+            context->tensors[cache_k_idx].type == kTfLiteInt8) {
+          return false;
+        }
+      }
+      return true;
     };
     return subgraph->InlineCompositeNodes(filter);
   }
