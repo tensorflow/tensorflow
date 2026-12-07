@@ -647,7 +647,7 @@ absl::Status InferenceContext::Subshape(ShapeHandle s, int64_t start,
   }
 
   std::vector<DimensionHandle> dims;
-  for (int i = start; stride > 0 ? i < end : i > end; i += stride) {
+  for (int64_t i = start; stride > 0 ? i < end : i > end; i += stride) {
     dims.push_back(Dim(s, i));
   }
   return ReturnCreatedShape(dims, out);
