@@ -12438,6 +12438,115 @@ TEST_P(SpmdPartitioningTest, DusOfSliceOfReplicatedSourceWithEnzymeOpt) {
       NumOfInstructions(module->entry_computation(), HloOpcode::kAllGather), 0);
 }
 
+TEST_P(SpmdPartitioningTest,
+       DusOfConcatSecondPieceFalsePerfectlyAlignedWithEnzymeOpt) {
+  absl::string_view hlo_string = R"hlo(
+  HloModule module
+
+  ENTRY entry {
+    %x = f32[16] parameter(0), sharding={devices=[2]<=[2]}
+    %y = f32[16] parameter(1), sharding={devices=[2]<=[2]}
+    %p0 = f32[4] parameter(2), sharding={replicated}
+    %ys = f32[4] slice(%y), slice={[0:4]}, sharding={replicated}
+    %upd = f32[8] concatenate(%p0, %ys), dimensions={0}, sharding={replicated}
+    %c0 = s32[] constant(0)
+    ROOT %dus = f32[16] dynamic-update-slice(%x, %upd, %c0), sharding={devices=[2]<=[2]}
+  }
+)hlo";
+  ASSERT_OK_AND_ASSIGN(auto module,
+                       PartitionComputation(hlo_string, /*num_devices=*/2,
+                                            SpmdPartitionerOptions(),
+                                            /*enable_enzyme_opt=*/true));
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  ASSERT_EQ(root->opcode(), HloOpcode::kSelect);
+  const HloInstruction* pad = root->operand(2);
+  ASSERT_EQ(pad->opcode(), HloOpcode::kPad);
+  EXPECT_EQ(pad->padding_config().dimensions(0).edge_padding_low(), 4);
+  EXPECT_EQ(pad->padding_config().dimensions(0).edge_padding_high(), 0);
+  EXPECT_THAT(pad->operand(0),
+              AllOf(op::Slice(op::Parameter(1)), op::Shape("f32[4]")));
+  EXPECT_EQ(pad->operand(0)->slice_starts(0), 0);
+  EXPECT_EQ(pad->operand(0)->slice_limits(0), 4);
+}
+
+TEST_P(SpmdPartitioningTest,
+       DusOfConcatSecondPieceSingleShardOffsetWithEnzymeOpt) {
+  absl::string_view hlo_string = R"hlo(
+  HloModule module
+
+  ENTRY entry {
+    %x = f32[16] parameter(0), sharding={devices=[2]<=[2]}
+    %y = f32[16] parameter(1), sharding={devices=[2]<=[2]}
+    %p0 = f32[4] parameter(2), sharding={replicated}
+    %ys = f32[4] slice(%y), slice={[2:6]}, sharding={replicated}
+    %upd = f32[8] concatenate(%p0, %ys), dimensions={0}, sharding={replicated}
+    %c0 = s32[] constant(0)
+    ROOT %dus = f32[16] dynamic-update-slice(%x, %upd, %c0), sharding={devices=[2]<=[2]}
+  }
+)hlo";
+  ASSERT_OK_AND_ASSIGN(auto module,
+                       PartitionComputation(hlo_string, /*num_devices=*/2,
+                                            SpmdPartitionerOptions(),
+                                            /*enable_enzyme_opt=*/true));
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  ASSERT_EQ(root->opcode(), HloOpcode::kSelect);
+  const HloInstruction* pad = root->operand(2);
+  ASSERT_EQ(pad->opcode(), HloOpcode::kPad);
+  EXPECT_EQ(pad->padding_config().dimensions(0).edge_padding_low(), 4);
+  EXPECT_EQ(pad->padding_config().dimensions(0).edge_padding_high(), 0);
+  EXPECT_EQ(pad->operand(0)->opcode(), HloOpcode::kSlice);
+  EXPECT_EQ(pad->operand(0)->slice_starts(0), 2);
+  EXPECT_EQ(pad->operand(0)->slice_limits(0), 6);
+}
+
+TEST_P(SpmdPartitioningTest, DusOfConcatSecondPieceCrossShardWithEnzymeOpt) {
+  absl::string_view hlo_string = R"hlo(
+  HloModule module
+
+  ENTRY entry {
+    %x = f32[16] parameter(0), sharding={devices=[2]<=[2]}
+    %y = f32[16] parameter(1), sharding={devices=[2]<=[2]}
+    %p0 = f32[4] parameter(2), sharding={replicated}
+    %ys = f32[4] slice(%y), slice={[4:8]}, sharding={replicated}
+    %upd = f32[8] concatenate(%p0, %ys), dimensions={0}, sharding={replicated}
+    %c4 = s32[] constant(4)
+    ROOT %dus = f32[16] dynamic-update-slice(%x, %upd, %c4), sharding={devices=[2]<=[2]}
+  }
+)hlo";
+  ASSERT_OK_AND_ASSIGN(auto module,
+                       PartitionComputation(hlo_string, /*num_devices=*/2,
+                                            SpmdPartitionerOptions(),
+                                            /*enable_enzyme_opt=*/true));
+  const HloComputation* entry = module->entry_computation();
+  EXPECT_GT(NumOfInstructions(entry, HloOpcode::kCollectivePermute) +
+                NumOfInstructions(entry, HloOpcode::kAllGather),
+            0);
+}
+
+TEST_P(SpmdPartitioningTest,
+       DusOfConcatSecondPieceReplicatedSourceWithEnzymeOpt) {
+  absl::string_view hlo_string = R"hlo(
+  HloModule module
+
+  ENTRY entry {
+    %x = f32[16] parameter(0), sharding={devices=[2]<=[2]}
+    %y = f32[16] parameter(1), sharding={replicated}
+    %p0 = f32[4] parameter(2), sharding={replicated}
+    %ys = f32[4] slice(%y), slice={[4:8]}, sharding={replicated}
+    %upd = f32[8] concatenate(%p0, %ys), dimensions={0}, sharding={replicated}
+    %c4 = s32[] constant(4)
+    ROOT %dus = f32[16] dynamic-update-slice(%x, %upd, %c4), sharding={devices=[2]<=[2]}
+  }
+)hlo";
+  ASSERT_OK_AND_ASSIGN(auto module,
+                       PartitionComputation(hlo_string, /*num_devices=*/2,
+                                            SpmdPartitionerOptions(),
+                                            /*enable_enzyme_opt=*/true));
+  const HloComputation* entry = module->entry_computation();
+  EXPECT_THAT(entry->root_instruction(), op::Shape("f32[8]"));
+  EXPECT_EQ(NumOfInstructions(entry, HloOpcode::kAllGather), 0);
+}
+
 TEST_P(SpmdPartitioningTest, DusOfElementwiseOfSlicesWithEnzymeOpt) {
   // The update is a stencil's interior: elementwise ops over slices taken at
   // the DUS's own window of the y dimension, which is split over two shards

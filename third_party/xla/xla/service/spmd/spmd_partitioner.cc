@@ -5675,7 +5675,14 @@ absl::StatusOr<PartitionedHlo> SliceUpdatePieceSource(
         HandleSliceHelper(new_shape, slice_starts, slice_limits, slice_strides,
                           result_sharding, replacement, result_sharding, b));
   }
-  CHECK_NE(final_operand.first, nullptr);
+  if (final_operand.first == nullptr) {
+    HloInstruction* sliced = b->AddInstruction(
+        HloInstruction::CreateSlice(new_shape, replacement.Replicate().hlo(),
+                                    slice_starts, slice_limits, slice_strides));
+    sliced->set_sharding(HloSharding::Replicate());
+    return PartitionedHlo(sliced, new_shape, replacement.state())
+        .Reshard(result_sharding);
+  }
   return final_operand.second;
 }
 
@@ -5819,8 +5826,6 @@ SpmdPartitioningVisitor::ProcessUpdatePieceExtractOperand(
     std::optional<SliceDesc> sd = DescribeSliceLeaf(leaf);
     if (sd.has_value()) {
       bool slice_expand_eligible = true;
-      const xla::HloDynamicUpdateSliceInstruction* dus =
-          DynCast<HloDynamicUpdateSliceInstruction>(hlo);
 
       bool needs_slice = false;
       bool needs_pad = false;
@@ -6073,14 +6078,10 @@ SpmdPartitioningVisitor::ProcessUpdatePieceExtractOperand(
               break;
             }
             if (ShardCountAtDim(hlo->sharding(), i) > 1) {
-              // A concatenate handled through this path has no
-              // dynamic-update-slice; the piece's own start is what the
-              // index would say.
-              int64_t dus_start = dus != nullptr ? dus->operand(i + 2)
-                                                       ->literal()
-                                                       .GetIntegralAsS64({})
-                                                       .value()
-                                                 : piece_dus_starts[i];
+              // Use the current piece start offset rather than the outer DUS
+              // index so concatenate sub pieces and full size dims reflect
+              // their actual placement.
+              int64_t dus_start = piece_dus_starts[i];
               int64_t slice_start = sd->starts[i];
               if (absl::c_linear_search(reverse_dims, i)) {
                 slice_start = sd->source->shape().dimensions(i) - sd->limits[i];
