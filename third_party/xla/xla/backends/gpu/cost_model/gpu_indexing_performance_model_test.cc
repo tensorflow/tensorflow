@@ -53,6 +53,7 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
 #include "xla/hlo/testlib/verified_hlo_module.h"
+#include "xla/hlo/transforms/instruction_fusion.h"
 #include "xla/hlo/utils/hlo_traversal.h"
 #include "xla/service/gpu/gpu_device_info_for_tests.h"
 #include "xla/service/gpu/ir_emission_utils.h"
@@ -74,11 +75,13 @@ namespace {
 
 namespace dot_model = ::xla::gpu::gpu_dot_fusion_cost_model;
 
+using ::testing::_;
 using ::testing::AnyOf;
 using ::testing::Contains;
 using ::testing::Each;
 using ::testing::ElementsAre;
 using ::testing::Field;
+using ::testing::HasSubstr;
 using ::testing::IsEmpty;
 using ::testing::Not;
 using ::testing::SizeIs;
@@ -1436,6 +1439,127 @@ ENTRY main {
       std::get<TiledRunTimeData>(tiled_runtime_data_or_error);
   EXPECT_THAT(tiled_runtime_data.block_level_parameters.sequential_tile_sizes,
               IsEmpty());
+}
+
+TEST_F(GpuIndexingPerformanceModelTest,
+       TryFindBestTilingForFusionAsync_ConcatenatePaddedFullExtent) {
+  // Slice of size 100 along a concat whose first operand has size 128 emits
+  // `128 % ts == 0`. Unpadded 100 does not divide 128, but padded 128 does;
+  // checking constraints on padded sizes preserves the valid 128 tile.
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(R"hlo(
+HloModule m
+
+add {
+  p0 = f32[] parameter(0)
+  p1 = f32[] parameter(1)
+  ROOT add = f32[] add(p0, p1)
+}
+
+reduce_fusion {
+  p0 = f32[16,128] parameter(0)
+  p1 = f32[16,128] parameter(1)
+  concat = f32[16,256] concatenate(p0, p1), dimensions={1}
+  sliced = f32[16,100] slice(concat), slice={[0:16], [0:100]}
+  init = f32[] constant(0)
+  ROOT reduce = f32[16] reduce(sliced, init), dimensions={1}, to_apply=add
+}
+
+ENTRY main {
+  p0 = f32[16,128] parameter(0)
+  p1 = f32[16,128] parameter(1)
+  ROOT fusion = f32[16] fusion(p0, p1), kind=kCustom, calls=reduce_fusion,
+    backend_config={"fusion_backend_config":{"kind":"__triton"}}
+})hlo"));
+
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  ASSERT_OK_AND_ASSIGN(TiledRunTimeDataOrError tiled_runtime_data_or_error,
+                       indexing_cost_model_
+                           .TryFindBestTilingForFusionAsync(
+                               *HloFusionAdaptor::ForInstruction(root))
+                           .Await());
+  ASSERT_TRUE(
+      std::holds_alternative<TiledRunTimeData>(tiled_runtime_data_or_error));
+  const TiledRunTimeData& tiled_runtime_data =
+      std::get<TiledRunTimeData>(tiled_runtime_data_or_error);
+  EXPECT_THAT(tiled_runtime_data.block_level_parameters.sequential_tile_sizes,
+              IsEmpty());
+}
+
+TEST_F(GpuIndexingPerformanceModelTest,
+       TryFindTopKBestTilingsForFusionAsync_ParallelConcatenateAlignment) {
+  // Parallel concat dim has operand sizes 24 and 40 (gcd = 8), so every
+  // returned tiling must have a dim-1 tile size dividing 8.
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(R"hlo(
+HloModule m
+
+concat_fusion {
+  p0 = f32[16,24] parameter(0)
+  p1 = f32[16,40] parameter(1)
+  ROOT concat = f32[16,64] concatenate(p0, p1), dimensions={1}
+}
+
+ENTRY main {
+  p0 = f32[16,24] parameter(0)
+  p1 = f32[16,40] parameter(1)
+  ROOT fusion = f32[16,64] fusion(p0, p1), kind=kCustom, calls=concat_fusion,
+    backend_config={"fusion_backend_config":{"kind":"__triton"}}
+})hlo"));
+
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  ASSERT_OK_AND_ASSIGN(
+      TopKTiledRunTimeDataOrError top_k_or_error,
+      indexing_cost_model_
+          .TryFindTopKBestTilingsForFusionAsync(
+              *HloFusionAdaptor::ForInstruction(root), /*top_k=*/1000)
+          .Await());
+  ASSERT_TRUE((std::holds_alternative<absl::InlinedVector<TiledRunTimeData, 4>>(
+      top_k_or_error)));
+  const auto& candidates =
+      std::get<absl::InlinedVector<TiledRunTimeData, 4>>(top_k_or_error);
+  auto output_tiles_are = [](auto matcher) {
+    return Field(&TiledRunTimeData::block_level_parameters,
+                 Field(&BlockLevelParameters::output_tile_sizes, matcher));
+  };
+  EXPECT_THAT(
+      candidates,
+      Each(output_tiles_are(ElementsAre(ElementsAre(_, AnyOf(1, 2, 4, 8))))));
+  EXPECT_THAT(candidates,
+              Contains(output_tiles_are(ElementsAre(ElementsAre(_, 8)))));
+}
+
+TEST_F(GpuIndexingPerformanceModelTest,
+       TryFindTopKBestTilingsForFusionAsync_ForbidsWhenSymbolicTilingFails) {
+  // `fft` passes `TilingSpace::Create` but fails symbolic
+  // `TiledHloComputation::Tile` in `PropagateTileToInput`, which must return
+  // `FusionDecision::Forbid` rather than an error status.
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(R"hlo(
+HloModule m
+
+fft_fusion {
+  p0 = c64[16,32] parameter(0)
+  ROOT fft = c64[16,32] fft(p0), fft_type=FFT, fft_length={32}
+}
+
+ENTRY main {
+  p0 = c64[16,32] parameter(0)
+  ROOT fusion = c64[16,32] fusion(p0), kind=kCustom, calls=fft_fusion,
+    backend_config={"fusion_backend_config":{"kind":"__triton"}}
+})hlo"));
+
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  ASSERT_OK_AND_ASSIGN(
+      TopKTiledRunTimeDataOrError top_k_or_error,
+      indexing_cost_model_
+          .TryFindTopKBestTilingsForFusionAsync(
+              *HloFusionAdaptor::ForInstruction(root), /*top_k=*/8)
+          .Await());
+  ASSERT_TRUE(std::holds_alternative<FusionDecision>(top_k_or_error));
+  const FusionDecision& decision = std::get<FusionDecision>(top_k_or_error);
+  EXPECT_TRUE(decision.IsForbidden());
+  EXPECT_THAT(decision.Explain(), HasSubstr("fft"));
 }
 
 TEST_F(GpuIndexingPerformanceModelTest,
