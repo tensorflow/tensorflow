@@ -92,6 +92,7 @@ class DType {
     kF8E4M3FNUZ = 25,
     kF8E5M2 = 19,
     kF8E5M2FNUZ = 24,
+    kF8E5M3FNU = 37,
     kF8E8M0FNU = 33,
 
     // MX floating point types.
@@ -99,7 +100,7 @@ class DType {
     kF6E3M2FN = 35,
     kF6E2M3FN = 36,
 
-    // Next = 37
+    // Next = 38
 
     // Variable-length UTF-8 string. Not supported in XLA. DType.Kind needs to
     // match xla.PrimitiveType enum, so choose a large enum to avoid collision.
