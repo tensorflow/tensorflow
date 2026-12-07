@@ -28,6 +28,7 @@ limitations under the License.
 #include "absl/status/status.h"
 #include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
 #include "llvm/ADT/SmallVector.h"
@@ -2075,6 +2076,61 @@ TEST_F(TilePropagationTest, ConcatenateRejectsNegativeAlignedBadInteriorSize) {
       PropagateTileToInput(*tiling_space, *root, shifted_tile, 0).status(),
       StatusIs(absl::StatusCode::kFailedPrecondition,
                ::testing::HasSubstr("must be a multiple of the tile size 16")));
+}
+
+TEST_F(TilePropagationTest, ConcatenateRejectsNonPositiveTileSize) {
+  HloInstruction* root = ParseAndGetRoot(R"(
+    HloModule m
+    ENTRY e {
+      p0 = f32[16] parameter(0)
+      p1 = f32[32] parameter(1)
+      ROOT concatenate = f32[48] concatenate(p0, p1), dimensions={0}
+    }
+  )");
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<TilingSpace> tiling_space,
+      TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
+                          &mlir_context_));
+  EXPECT_OK(tiling_space->AssignTileSizes({16}));
+
+  const Tile& root_tile = tiling_space->tiled_roots()[0];
+  SmallVector<SymbolicExpr, 1> sizes{CreateSymbolicConstant(0, &mlir_context_)};
+  Tile zero_size_tile{*tiling_space, root_tile.offsets(), sizes,
+                      root_tile.strides(), root_tile.upper_bounds()};
+
+  EXPECT_THAT(
+      PropagateTileToInput(*tiling_space, *root, zero_size_tile, 0).status(),
+      StatusIs(absl::StatusCode::kFailedPrecondition,
+               HasSubstr("The tile size 0 must be positive.")));
+}
+
+TEST_F(TilePropagationTest, ConcatenateRejectsNonPositiveTileSizeSymbolic) {
+  HloInstruction* root = ParseAndGetRoot(R"(
+    HloModule m
+    ENTRY e {
+      p0 = f32[16] parameter(0)
+      p1 = f32[32] parameter(1)
+      ROOT concatenate = f32[48] concatenate(p0, p1), dimensions={0}
+    }
+  )");
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<TilingSpace> tiling_space,
+      TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
+                          &mlir_context_));
+  ASSERT_TRUE(tiling_space->IsSymbolic());
+
+  const Tile& root_tile = tiling_space->tiled_roots()[0];
+  for (int64_t bad_size : {0, -4}) {
+    SmallVector<SymbolicExpr, 1> sizes{
+        CreateSymbolicConstant(bad_size, &mlir_context_)};
+    Tile bad_size_tile{*tiling_space, root_tile.offsets(), sizes,
+                       root_tile.strides(), root_tile.upper_bounds()};
+    EXPECT_THAT(
+        PropagateTileToInput(*tiling_space, *root, bad_size_tile, 0).status(),
+        StatusIs(absl::StatusCode::kFailedPrecondition,
+                 HasSubstr(absl::StrCat("The tile size ", bad_size,
+                                        " must be positive."))));
+  }
 }
 
 TEST_F(TilePropagationTest, CanPropagateToInputOfScanOp) {
