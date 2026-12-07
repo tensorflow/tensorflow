@@ -1031,6 +1031,30 @@ bool SharesArrayBuffer(const HloInstruction* op,
         }
         return operand;
       };
+      // Fusion passes may clone a shared bitcast into each consumer, so peel
+      // fused bitcasts to find the buffer outside the fusion.
+      auto get_real_operand_peeling_fused_bitcasts =
+          [&](const HloInstruction* op, const HloInstruction* operand) {
+            if (op->opcode() == HloOpcode::kFusion) {
+              const HloInstruction* stripped = StripBitcasts(operand);
+              if (stripped->opcode() == HloOpcode::kParameter) {
+                return op->operand(stripped->parameter_number());
+              }
+            }
+            return get_real_operand(op, operand);
+          };
+      // The slice and the DUS must index the same buffer through the same
+      // shape, or equal indices address different elements.
+      auto slice_and_dus_operands_match = [&](const HloInstruction* slice,
+                                              const HloInstruction* dus) {
+        const HloInstruction* slice_operand = slice->operand(0);
+        const HloInstruction* dus_operand = dus->operand(0);
+        return slice_operand->shape() == dus_operand->shape() &&
+               get_real_operand_peeling_fused_bitcasts(producer,
+                                                       slice_operand) ==
+                   get_real_operand_peeling_fused_bitcasts(consumer,
+                                                           dus_operand);
+      };
 
       auto get_constant_operand =
           [](const HloInstruction* operand) -> std::optional<int64_t> {
@@ -1107,12 +1131,14 @@ bool SharesArrayBuffer(const HloInstruction* op,
       auto dus = dus_ops[0];
       auto producer_nonelementwise = producer_nonelementwise_ops[0];
       if (producer_nonelementwise->opcode() == HloOpcode::kSlice) {
-        if (producer_nonelementwise->shape() != dus->operand(1)->shape() ||
-            get_real_operand(producer, producer_nonelementwise->operand(0)) !=
-                get_real_operand(consumer, dus->operand(0))) {
+        if (producer_nonelementwise->shape() != dus->operand(1)->shape()) {
           return FusionDecision::Forbid(
               "Slice op has a different shape than the update shape of the "
               "dus op, bailing.");
+        }
+        if (!slice_and_dus_operands_match(producer_nonelementwise, dus)) {
+          return FusionDecision::Forbid(
+              "Slice and DUS operands or shapes do not match, bailing.");
         }
         for (int i = 0; i < dus->shape().dimensions().size(); ++i) {
           const HloInstruction* dus_operand =
@@ -1134,12 +1160,15 @@ bool SharesArrayBuffer(const HloInstruction* op,
         continue;
       }
       if (producer_nonelementwise->opcode() == HloOpcode::kDynamicSlice) {
-        if (producer_nonelementwise->shape() != dus->operand(1)->shape() ||
-            get_real_operand(producer, producer_nonelementwise->operand(0)) !=
-                get_real_operand(consumer, dus->operand(0))) {
+        if (producer_nonelementwise->shape() != dus->operand(1)->shape()) {
           return FusionDecision::Forbid(
               "Dynamic slice op has a different shape than the update shape "
               "of the dus op, bailing.");
+        }
+        if (!slice_and_dus_operands_match(producer_nonelementwise, dus)) {
+          return FusionDecision::Forbid(
+              "Dynamic slice and DUS operands or shapes do not match, "
+              "bailing.");
         }
         for (int i = 0; i < dus->shape().dimensions().size(); ++i) {
           const HloInstruction* ds_operand = get_real_operand(

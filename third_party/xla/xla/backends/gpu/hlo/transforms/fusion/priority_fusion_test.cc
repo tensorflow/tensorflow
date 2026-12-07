@@ -24,6 +24,7 @@ limitations under the License.
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include "absl/algorithm/container.h"
 #include "absl/status/status_matchers.h"
 #include "absl/strings/str_format.h"
 #include "absl/strings/string_view.h"
@@ -34,6 +35,7 @@ limitations under the License.
 #include "xla/backends/gpu/cost_model/gpu_hlo_cost_analysis.h"
 #include "xla/backends/gpu/hlo/analysis/gpu_fusible.h"
 #include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
+#include "xla/backends/gpu/hlo/transforms/fusion/hoist_fusion_boundary_bitcasts.h"
 #include "xla/codegen/xtile/xtile_config.pb.h"
 #include "xla/hlo/analysis/alias_info.h"
 #include "xla/hlo/analysis/symbolic_expr.h"
@@ -43,6 +45,8 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_print_options.h"
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
 #include "xla/hlo/testlib/pattern_matcher_gmock.h"
+#include "xla/hlo/transforms/copy_insertion.h"
+#include "xla/hlo/transforms/simplifiers/hlo_dce.h"
 #include "xla/service/gpu/backend_configs.pb.h"
 #include "xla/service/gpu/gpu_device_info_for_tests.h"
 #include "xla/service/hlo_cost_analysis.h"
@@ -2579,6 +2583,55 @@ CHECK-DAG: %[[ROW:.*]] = s32[] parameter(3)
 CHECK-NOT: fusion(
 CHECK: ROOT %{{.*}} = f32[512,1024]{1,0} fusion(%[[DEST]], %[[ROW]], %[[Y]], %[[X]]), kind=kLoop
   )");
+}
+
+TEST_F(PriorityFusionTest,
+       FusesDynamicSliceIntoInPlaceDynamicUpdateSliceThroughSharedBitcast) {
+  // `bc` is cloned into both of its consumers, so the `dynamic-slice` and the
+  // `dynamic-update-slice` read `x` through distinct fused bitcasts. They must
+  // still fuse, and the result must update `x` in place without a copy.
+  constexpr absl::string_view kHloText = R"hlo(
+HloModule test_module, input_output_alias={{}: (0, {}, may-alias)}
+
+ENTRY main {
+  x = f32[128,128]{1,0} parameter(0)
+  i = s32[] parameter(1)
+  y = f32[4,8,128]{2,1,0} parameter(2)
+  zero = s32[] constant(0)
+  bc = f32[4,32,128]{2,1,0} bitcast(x)
+  ds = f32[4,8,128]{2,1,0} dynamic-slice(bc, zero, i, zero), dynamic_slice_sizes={4,8,128}
+  add = f32[4,8,128]{2,1,0} add(ds, y)
+  dus = f32[4,32,128]{2,1,0} dynamic-update-slice(bc, add, zero, i, zero)
+  ROOT out = f32[128,128]{1,0} bitcast(dus)
+})hlo";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHloText));
+  ASSERT_THAT(priority_fusion_.Run(module.get()),
+              absl_testing::IsOkAndHolds(true));
+  const HloInstruction* fusion = nullptr;
+  ASSERT_THAT(module->entry_computation()->root_instruction(),
+              GmockMatch(m::Bitcast(m::Fusion(&fusion))))
+      << module->ToString();
+  EXPECT_EQ(fusion->fused_expression_root()->opcode(),
+            HloOpcode::kDynamicUpdateSlice);
+  EXPECT_TRUE(absl::c_any_of(fusion->fused_instructions(),
+                             HloPredicateIsOp<HloOpcode::kDynamicSlice>))
+      << module->ToString();
+  // As in the fusion pipeline, hoist the fused bitcasts so the fusion operand
+  // and output shapes match and the buffer can be updated in place.
+  ASSERT_THAT(HloDCE().Run(module.get()), absl_testing::IsOk());
+  ASSERT_THAT(
+      HoistFusionBoundaryBitcasts(
+          device_info_, HloCostAnalysis::DefaultShapeSize, &mlir_context_)
+          .Run(module.get()),
+      absl_testing::IsOk());
+  ASSERT_THAT(CopyInsertion(&alias_info_).Run(module.get()),
+              absl_testing::IsOk());
+  for (const HloInstruction* instr :
+       module->entry_computation()->instructions()) {
+    EXPECT_NE(instr->opcode(), HloOpcode::kCopy) << module->ToString();
+  }
 }
 
 TEST_F(PriorityFusionTest,

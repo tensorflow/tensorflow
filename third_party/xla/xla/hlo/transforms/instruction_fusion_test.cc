@@ -21,6 +21,7 @@ limitations under the License.
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include "absl/strings/string_view.h"
+#include "absl/strings/substitute.h"
 #include "xla/hlo/analysis/alias_info.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
@@ -1361,6 +1362,57 @@ TEST_F(InstructionFusionTest, ShouldFuseInPlaceOpPeelsBitcasts) {
               op::Fusion(op::Bitcast(op::Parameter()), op::Parameter()));
   ASSERT_OK(CopyInsertion(&alias_info_).Run(sh.get()));
   EXPECT_EQ(Count(*sh, HloOpcode::kCopy), 0) << sh->ToString();
+}
+
+// Fusion passes may clone a shared bitcast into each of its consumers, so the
+// slice and the DUS read the same buffer through distinct fused bitcasts.
+TEST_F(InstructionFusionTest, ShouldFuseInPlaceOpMatchesClonedFusedBitcasts) {
+  // $0: slice side bitcast shape, $1: slice sizes, $2: slice shape, $3: DUS
+  // side bitcast shape, $4: start indices.
+  constexpr absl::string_view kHloTemplate = R"hlo(
+  HloModule cloned_bitcasts
+  fused_slice {
+    p0 = f32[4,8] parameter(0)
+    p1 = s32[] parameter(1)
+    bc = $0 bitcast(p0)
+    ds = $2 dynamic-slice(bc, $4), dynamic_slice_sizes={$1}
+    ROOT neg = $2 negate(ds)
+  }
+  fused_dus {
+    p0 = f32[4,8] parameter(0)
+    p1 = $2 parameter(1)
+    p2 = s32[] parameter(2)
+    bc = $3 bitcast(p0)
+    ROOT dus = $3 dynamic-update-slice(bc, p1, $5)
+  }
+  ENTRY main {
+    x = f32[4,8] parameter(0)
+    i = s32[] parameter(1)
+    slice = $2 fusion(x, i), kind=kLoop, calls=fused_slice
+    ROOT dus = $3 fusion(x, slice, i), kind=kLoop, calls=fused_dus
+  })hlo";
+  auto decide = [&](const HloModule& m) {
+    const HloInstruction* dus = m.entry_computation()->root_instruction();
+    return InstructionFusion::ShouldFuseInPlaceOp(dus->operand(1), dus,
+                                                  &alias_info_, std::nullopt);
+  };
+
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<HloModule> same_view,
+      ParseAndReturnVerifiedModule(absl::Substitute(
+          kHloTemplate, "f32[32]", "8", "f32[8]", "f32[32]", "p1", "p2")));
+  FusionDecision same_view_decision = decide(*same_view);
+  EXPECT_TRUE(same_view_decision.IsAllowed()) << same_view_decision.Explain();
+
+  // Same buffer, but the slice indexes an f32[8,4] view while the DUS writes
+  // an f32[4,8] view, so equal indices address different elements.
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<HloModule> different_views,
+      ParseAndReturnVerifiedModule(absl::Substitute(
+          kHloTemplate, "f32[8,4]", "2,4", "f32[2,4]", "f32[4,8]",
+          "p1, s32[] constant(0)", "p2, s32[] constant(0)")));
+  EXPECT_THAT(decide(*different_views).Explain(),
+              HasSubstr("operands or shapes do not match"));
 }
 
 }  // namespace
