@@ -381,7 +381,7 @@ func.func @atomic_rmw_i4(%in: tensor<8xi4>, %i: index) -> (tensor<8xi4>) {
 // CHECK-GPU:       %[[ZEXT_I32:.*]] = llvm.zext %[[MUL_4]] : i8 to i32
 // CHECK-GPU:       %[[ADD_19:.*]] = llvm.add %[[MUL_8]], %[[ZEXT_I32]] : i32
 // CHECK-GPU:       %[[SHL_20:.*]] = llvm.shl %[[C15_I32]], %[[ADD_19]] : i32
-// CHECK-GPU:       %[[XOR_21:.*]] = llvm.xor %[[C_NEG1_I32]], %[[SHL_20]] : i32
+// CHECK-GPU:       %[[XOR_21:.*]] = llvm.xor %[[SHL_20]], %[[C_NEG1_I32]] : i32
 // CHECK-GPU:       %[[LOADED_I32:.*]] = llvm.load %[[GEP_OFFSET]] atomic unordered <alignment = 4> : !llvm.ptr -> i32
 // CHECK-GPU:       %[[WHILE_RES:.*]] = scf.while (%[[ARG2:.*]] = %[[LOADED_I32]]) : (i32) -> i32 {
 // CHECK-GPU:         %[[LSHR:.*]] = llvm.lshr %[[ARG2]], %[[ADD_19]] : i32
@@ -409,7 +409,7 @@ func.func @atomic_rmw_i4(%in: tensor<8xi4>, %i: index) -> (tensor<8xi4>) {
 // CHECK-CPU:       %[[SHR_1:.*]] = arith.shrui %[[ARG1_I64]], %[[C1_I64]] : i64
 // CHECK-CPU:       %[[GEP_BASE:.*]] = llvm.getelementptr inbounds %[[ARG0]][0, %[[SHR_1]]] : (!llvm.ptr, i64) -> !llvm.ptr, !llvm.array<4 x i8>
 // CHECK-CPU-NEXT:  %[[SHL_MASK:.*]] = llvm.shl %[[C15_I8]], %[[MUL_4]] : i8
-// CHECK-CPU-NEXT:  %[[INV_MASK:.*]] = llvm.xor %[[C_NEG1_I8]], %[[SHL_MASK]] : i8
+// CHECK-CPU-NEXT:  %[[INV_MASK:.*]] = llvm.xor %[[SHL_MASK]], %[[C_NEG1_I8]] : i8
 // CHECK-CPU-NEXT:  %[[LOADED_I8:.*]] = llvm.load %[[GEP_BASE]] atomic monotonic <alignment = 1> : !llvm.ptr -> i8
 // CHECK-CPU-NEXT:  %[[WHILE_RES:.*]] = scf.while (%[[ARG2:.*]] = %[[LOADED_I8]]) : (i8) -> i8 {
 // CHECK-CPU-NEXT:    %[[LSHR:.*]] = llvm.lshr %[[ARG2]], %[[MUL_4]] : i8
@@ -557,7 +557,7 @@ func.func @i4_store(%arg: tensor<10xi4>, %v: i4, %i: index)
 // CHECK-GPU:     %[[TRUNC_I32:.*]] = llvm.trunc %[[AND_3]] : i64 to i32
 // CHECK-GPU:     %[[MUL_8:.*]] = llvm.mul %[[TRUNC_I32]], %[[C8_I32]] : i32
 // CHECK-GPU:     %[[SHL_255:.*]] = llvm.shl %[[C255_I32]], %[[MUL_8]] : i32
-// CHECK-GPU:     %[[XOR_NEG1_I32:.*]] = llvm.xor %[[C_NEG1_I32]], %[[SHL_255]] : i32
+// CHECK-GPU:     %[[XOR_NEG1_I32:.*]] = llvm.xor %[[SHL_255]], %[[C_NEG1_I32]] : i32
 // CHECK-GPU:     %[[LOADED_I32:.*]] = llvm.load %[[GEP_OFFSET]] atomic unordered <alignment = 4> : !llvm.ptr -> i32
 // CHECK-GPU:     %[[WHILE_RES:.*]] = scf.while (%[[INIT:.*]] = %[[LOADED_I32]]) : (i32) -> i32 {
 // CHECK-GPU:       %[[LSHR:.*]] = llvm.lshr %[[INIT]], %[[MUL_8]] : i32
