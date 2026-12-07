@@ -13,10 +13,6 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-// Tests for CudaExecutor with
-// XLA_CUDA_REGISTER_HOST_MEMORY_IN_SHARED_CONTEXT=1, which the BUILD target
-// sets for the whole test process.
-
 #include <cstddef>
 #include <cstdint>
 #include <memory>

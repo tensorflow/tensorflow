@@ -1799,6 +1799,9 @@ xla_test(
     name = "cuda_executor_test",
     srcs = ["cuda_executor_test.cc"],
     backends = NVIDIA_GPU_DEFAULT_BACKENDS,
+    # Tests registering host memory in the primary contexts. The default, a
+    # shared context, is tested by cuda_executor_shared_context_test.
+    env = {"XLA_CUDA_REGISTER_HOST_MEMORY_IN_SHARED_CONTEXT": "0"},
     tags = ["cuda-only"],
     deps = [
         ":cuda_compute_capability",
@@ -1839,7 +1842,6 @@ xla_test(
     srcs = ["cuda_executor_shared_context_test.cc"],
     backend_tags = {gpu: ["multi_gpu"] for gpu in NVIDIA_GPU_BACKENDS},
     backends = NVIDIA_GPU_DEFAULT_BACKENDS,
-    env = {"XLA_CUDA_REGISTER_HOST_MEMORY_IN_SHARED_CONTEXT": "1"},
     tags = [
         "cuda-only",
         "no_oss",
