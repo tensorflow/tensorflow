@@ -349,8 +349,154 @@ bool TryFuseSrqBlockwiseConsumer(OpOperand& use, Type qconst_type) {
   return true;
 }
 
+// Fuses a DRQ `quant.fake_quant` marker on a `tfl.fully_connected` activation
+// input into hybrid DRQ (`asymmetric_quantize_inputs = true`) once the weight
+// operand has been sunk into the composite decomposition as a quantized tensor.
+//
+// Transformation (inside a composite decomposition callee):
+//   Before:
+//     %fq = vhlo.custom_call_v1 @quant.fake_quant(%x) // or vhlo.composite_v1
+//     %in = tfl.reshape(%fq)                          // optional single-use
+//     %y  = tfl.fully_connected(%in, %qconst, %bias)
+//             {asymmetric_quantize_inputs = false}
+//   After:
+//     %in = tfl.reshape(%x)                           // if reshape was present
+//     %y  = tfl.fully_connected(%in, %qconst, %bias)
+//             {asymmetric_quantize_inputs = true}
+//
+// `ApplyTypeConverter` leaves `builtin.unrealized_conversion_cast` wrappers
+// around `vhlo.*` ops until `reconcile-unrealized-casts` runs, so this helper
+// strips and cleans up dead cast chains around the marker. If erasing a
+// `vhlo.composite_v1 "quant.fake_quant"` leaves its decomposition function
+// unreferenced, it is appended to `dead_funcs` for cleanup by the caller.
+bool TryFuseDrqConsumer(OpOperand& use, Type qconst_type,
+                        SymbolTable& symbol_table,
+                        SmallVectorImpl<func::FuncOp>& dead_funcs) {
+  if (use.getOperandNumber() != 1) return false;
+  auto fc = llvm::dyn_cast<TFL::FullyConnectedOp>(use.getOwner());
+  if (!fc) return false;
+  auto ranked = mlir::dyn_cast<RankedTensorType>(qconst_type);
+  if (!ranked || ranked.getRank() != 2 || fc.getWeightsFormat() != "DEFAULT") {
+    return false;
+  }
+  llvm::StringRef act = fc.getFusedActivationFunction();
+  if (act != "NONE" && act != "RELU" && act != "RELU_N1_TO_1" &&
+      act != "RELU6") {
+    return false;
+  }
+  if (!mlir::isa<FloatType>(getElementTypeOrSelf(fc.getInput().getType()))) {
+    return false;
+  }
+
+  // Locate a surviving DRQ `quant.fake_quant` marker (either
+  // `vhlo.custom_call_v1 @quant.fake_quant` or
+  // `vhlo.composite_v1 "quant.fake_quant"`), optionally behind a single-use
+  // `tfl.reshape` and `builtin.unrealized_conversion_cast` wrappers inserted by
+  // `ApplyTypeConverter` before `reconcile-unrealized-casts` runs.
+  auto strip_casts = [](Value v) {
+    while (auto uc = v.getDefiningOp<UnrealizedConversionCastOp>()) {
+      if (uc.getNumOperands() != 1) break;
+      v = uc.getOperand(0);
+    }
+    return v;
+  };
+  auto erase_dead_cast_chain = [](Value start, Value stop) {
+    for (Value cur = start; cur && cur != stop && cur.use_empty();) {
+      auto uc = cur.getDefiningOp<UnrealizedConversionCastOp>();
+      if (!uc || uc.getNumOperands() != 1) break;
+      cur = uc.getOperand(0);
+      uc.erase();
+    }
+  };
+
+  OpOperand* consumer_operand = &fc.getInputMutable();
+  if (auto reshape = fc.getInput().getDefiningOp<TFL::ReshapeOp>()) {
+    if (reshape->hasOneUse()) {
+      consumer_operand = &reshape.getInputMutable();
+    }
+  }
+  Value fq_val = consumer_operand->get();
+  Value stripped = strip_casts(fq_val);
+  Operation* fq_op = nullptr;
+  Value fq_input_raw;
+  if (auto cc = stripped.getDefiningOp<vhlo::CustomCallOpV1>()) {
+    auto target = mlir::dyn_cast<vhlo::StringV1Attr>(cc.getCallTargetName());
+    if (target && target.getValue() == "quant.fake_quant" &&
+        cc.getNumOperands() == 1 && cc.getNumResults() == 1) {
+      fq_op = cc;
+      fq_input_raw = cc.getOperand(0);
+    }
+  } else if (auto comp = stripped.getDefiningOp<vhlo::CompositeOpV1>()) {
+    auto name = mlir::dyn_cast<vhlo::StringV1Attr>(comp.getName());
+    if (name && name.getValue() == "quant.fake_quant" &&
+        comp.getNumOperands() == 1 && comp.getNumResults() == 1) {
+      fq_op = comp;
+      fq_input_raw = comp.getOperand(0);
+    }
+  }
+  if (!fq_op) return false;
+  Value fq_input = strip_casts(fq_input_raw);
+  if (fq_input.getType() != fq_val.getType()) {
+    return false;
+  }
+  consumer_operand->set(fq_input);
+  fc.setAsymmetricQuantizeInputsAttr(BoolAttr::get(fc.getContext(), true));
+  erase_dead_cast_chain(fq_val, stripped);
+  if (fq_op->use_empty()) {
+    if (auto comp = llvm::dyn_cast<vhlo::CompositeOpV1>(fq_op)) {
+      if (auto decomp_attr =
+              mlir::dyn_cast<vhlo::StringV1Attr>(comp.getDecomposition())) {
+        if (auto fn =
+                symbol_table.lookup<func::FuncOp>(decomp_attr.getValue())) {
+          dead_funcs.push_back(fn);
+        }
+      }
+    }
+    fq_op->erase();
+    erase_dead_cast_chain(fq_input_raw, fq_input);
+  }
+  return true;
+}
+
+// Sinks `tfl.dequantize` (and optional float `tfl.cast`) from quantized
+// constant weight operands into `vhlo.composite_v1` decomposition callees so
+// delegates see quantized weight tensors directly at the composite boundary
+// (preserving external buffer IDs and avoiding graph pattern matching inside
+// decompositions).
+//
+// Eligible weight element types:
+// - `!tfl.blockwise_quant<...>` for any `vhlo.composite_v1`.
+// - `!quant.uniform<...>` (per-axis or per-tensor) for `odml.rotated_linear`.
+//
+// Transformation:
+//   Before:
+//     %w_q = tfl.pseudo_qconst : tensor<...x!quant.uniform<...>>
+//     %w_f = tfl.dequantize(%w_q) : tensor<...xf32>  // + optional float cast
+//     %out = vhlo.composite_v1 "odml.rotated_linear"(%x, %w_f, ...)
+//              {decomposition = @decomp}
+//     func.func private @decomp(%a0: tensor<...xf32>, %a1: tensor<...xf32>) {
+//       %fq = vhlo.custom_call_v1 @quant.fake_quant(%a0)
+//       %y  = tfl.fully_connected(%fq, %a1, %none)
+//       return %y
+//     }
+//   After:
+//     %w_q = tfl.pseudo_qconst : tensor<...x!quant.uniform<...>>
+//     %out = vhlo.composite_v1 "odml.rotated_linear"(%x, %w_q, ...)
+//              {decomposition = @decomp}
+//     func.func private @decomp(%a0: tensor<...xf32>,
+//                               %a1: tensor<...x!quant.uniform<...>>) {
+//       %y = tfl.fully_connected(%a0, %a1, %none)
+//              {asymmetric_quantize_inputs = true}
+//       return %y
+//     }
+//
+// Inside `@decomp`, each use of `%a1` is first offered to SRQ blockwise fusion
+// (`TryFuseSrqBlockwiseConsumer`) and hybrid DRQ fusion (`TryFuseDrqConsumer`).
+// Any remaining unfused uses receive a sunk `tfl.dequantize` (+ optional float
+// `tfl.cast`) inside `@decomp` so CPU fallback execution remains valid.
 void SinkBlockwiseDequantizeIntoVhloComposite(ModuleOp module) {
   SymbolTable symbol_table(module);
+  SmallVector<func::FuncOp> dead_funcs;
   module->walk([&](vhlo::CompositeOpV1 composite) {
     auto decomp_attr =
         mlir::dyn_cast<vhlo::StringV1Attr>(composite.getDecomposition());
@@ -380,10 +526,16 @@ void SinkBlockwiseDequantizeIntoVhloComposite(ModuleOp module) {
       if (!dq_op) continue;
 
       Value qconst = dq_op.getInput();
+      Type qelem = getElementTypeOrSelf(qconst.getType());
+      bool is_blockwise = mlir::isa<TFL::BlockwiseQuantType>(qelem);
+      bool is_uniform = mlir::isa<quant::UniformQuantizedPerAxisType,
+                                  quant::UniformQuantizedType>(qelem);
+      auto comp_name = mlir::dyn_cast<vhlo::StringV1Attr>(composite.getName());
+      bool allow_uniform_sink =
+          comp_name && comp_name.getValue() == "odml.rotated_linear";
       if (!llvm::isa_and_nonnull<TFL::QConstOp, TFL::SparseQConstOp>(
               qconst.getDefiningOp()) ||
-          !mlir::isa<TFL::BlockwiseQuantType>(
-              getElementTypeOrSelf(qconst.getType())) ||
+          (!is_blockwise && !(is_uniform && allow_uniform_sink)) ||
           i >= decomp.getBody().front().getNumArguments()) {
         continue;
       }
@@ -398,7 +550,9 @@ void SinkBlockwiseDequantizeIntoVhloComposite(ModuleOp module) {
         }
         SmallVector<OpOperand*> unfused_uses;
         for (OpOperand* use : uses) {
-          if (!TryFuseSrqBlockwiseConsumer(*use, qconst.getType())) {
+          if (!TryFuseSrqBlockwiseConsumer(*use, qconst.getType()) &&
+              !TryFuseDrqConsumer(*use, qconst.getType(), symbol_table,
+                                  dead_funcs)) {
             unfused_uses.push_back(use);
           }
         }
@@ -428,6 +582,23 @@ void SinkBlockwiseDequantizeIntoVhloComposite(ModuleOp module) {
       }
     }
   });
+
+  if (!dead_funcs.empty()) {
+    llvm::DenseSet<StringRef> live_decomps;
+    module->walk([&](vhlo::CompositeOpV1 comp) {
+      if (auto attr =
+              mlir::dyn_cast<vhlo::StringV1Attr>(comp.getDecomposition()))
+        live_decomps.insert(attr.getValue());
+    });
+    llvm::SmallDenseSet<Operation*> erased;
+    for (func::FuncOp fn : dead_funcs) {
+      if (!erased.contains(fn) && !live_decomps.contains(fn.getSymName()) &&
+          symbol_table.symbolKnownUseEmpty(fn, module)) {
+        erased.insert(fn);
+        fn.erase();
+      }
+    }
+  }
 }
 
 }  // namespace

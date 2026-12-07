@@ -150,3 +150,43 @@ func.func private @test.srq.impl(%arg0: tensor<2x4xf32>, %arg1: tensor<4x4xf32>,
   %dq_out = "tfl.dequantize"(%q_out) : (tensor<2x4x!quant.uniform<i8:f32, 0.125>>) -> tensor<2x4xf32>
   return %dq_out : tensor<2x4xf32>
 }
+
+// -----
+
+// Per-axis uniform weight on `odml.rotated_linear` is sunk across
+// `vhlo.composite_v1` and fuses a surviving DRQ `quant.fake_quant` into a
+// hybrid `tfl.fully_connected` with `asymmetric_quantize_inputs = true`.
+
+// CHECK-LABEL: func.func @sink_rotated_linear_per_axis_drq(
+// CHECK-SAME:    %[[ARG0:.*]]: tensor<2x4xf32>) -> tensor<2x4xf32> {
+// CHECK:         %[[W:.*]] = "tfl.pseudo_qconst"()
+// CHECK-NOT:     tfl.dequantize
+// CHECK:         %[[RES:.*]] = "vhlo.composite_v1"(%[[ARG0]], %[[W]])
+// CHECK-SAME:      decomposition = #vhlo.string_v1<"test.rotated_linear.impl">
+// CHECK-SAME:      name = #vhlo.string_v1<"odml.rotated_linear">
+// CHECK-SAME:      : (tensor<2x4xf32>, tensor<4x4x!quant.uniform<i4:f32:0, {5.000000e-01,2.500000e-01,5.000000e-01,2.500000e-01}>>) -> tensor<2x4xf32>
+// CHECK:         return %[[RES]] : tensor<2x4xf32>
+// CHECK:       }
+// CHECK-LABEL: func.func private @test.rotated_linear.impl(
+// CHECK-SAME:    %[[D_X:.*]]: tensor<2x4xf32>,
+// CHECK-SAME:    %[[D_W:.*]]: tensor<4x4x!quant.uniform<i4:f32:0, {5.000000e-01,2.500000e-01,5.000000e-01,2.500000e-01}>>) -> tensor<2x4xf32> {
+// CHECK-NOT:     quant.fake_quant
+// CHECK-NOT:     tfl.dequantize
+// CHECK:         %[[NONE:.*]] = "tfl.no_value"()
+// CHECK:         %[[FC:.*]] = "tfl.fully_connected"(%[[D_X]], %[[D_W]], %[[NONE]])
+// CHECK-SAME:      asymmetric_quantize_inputs = true
+// CHECK-SAME:      : (tensor<2x4xf32>, tensor<4x4x!quant.uniform<i4:f32:0, {5.000000e-01,2.500000e-01,5.000000e-01,2.500000e-01}>>, none) -> tensor<2x4xf32>
+// CHECK:         return %[[FC]] : tensor<2x4xf32>
+// CHECK:       }
+func.func @sink_rotated_linear_per_axis_drq(%arg0: tensor<2x4xf32>) -> tensor<2x4xf32> {
+  %w = "tfl.pseudo_qconst"() {qtype = tensor<4x4x!quant.uniform<i4:f32:0, {0.5, 0.25, 0.5, 0.25}>>, value = dense<1> : tensor<4x4xi4>} : () -> tensor<4x4x!quant.uniform<i4:f32:0, {0.5, 0.25, 0.5, 0.25}>>
+  %dq = "tfl.dequantize"(%w) : (tensor<4x4x!quant.uniform<i4:f32:0, {0.5, 0.25, 0.5, 0.25}>>) -> tensor<4x4xf32>
+  %0 = stablehlo.composite "odml.rotated_linear" %arg0, %dq {decomposition = @test.rotated_linear.impl} : (tensor<2x4xf32>, tensor<4x4xf32>) -> tensor<2x4xf32>
+  return %0 : tensor<2x4xf32>
+}
+func.func private @test.rotated_linear.impl(%arg0: tensor<2x4xf32>, %arg1: tensor<4x4xf32>) -> tensor<2x4xf32> {
+  %none = "tfl.no_value"() {value} : () -> none
+  %fq = stablehlo.custom_call @quant.fake_quant(%arg0) : (tensor<2x4xf32>) -> tensor<2x4xf32>
+  %fc = "tfl.fully_connected"(%fq, %arg1, %none) {fused_activation_function = "NONE", keep_num_dims = true, weights_format = "DEFAULT"} : (tensor<2x4xf32>, tensor<4x4xf32>, none) -> tensor<2x4xf32>
+  return %fc : tensor<2x4xf32>
+}

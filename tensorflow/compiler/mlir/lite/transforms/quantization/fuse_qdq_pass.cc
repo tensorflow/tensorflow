@@ -657,6 +657,46 @@ class FoldBlockwiseTableIntoEmbeddingLookup
   }
 };
 
+// Folds foldable constant `tfl.blockwise_dequantize` weight operands directly
+// into `tfl.pseudo_qconst` (`!tfl.blockwise_quant<...>`) inputs on
+// `tfl.custom "moe"` ops so delegates consume `kTfLiteInt2` +
+// `kTfLiteBlockwiseQuantizationV2` (e.g. centered int2 with a constant
+// `FLOAT32 -0.5f` zero-point tensor) directly without leaving a `DEQUANTIZE`
+// op in front of the custom op, aligning MoE `cint2` with linear `cint2`.
+//
+// Transformation:
+//   Before:
+//     %w_f = tfl.blockwise_dequantize(%w_raw, %scales, %zp) : tensor<...xf32>
+//     %out = tfl.custom(%src, %top_w, %top_idx, %w_f, ...) {custom_code =
+//     "moe"}
+//   After:
+//     %w_q = tfl.pseudo_qconst : tensor<...x!tfl.blockwise_quant<i2:f32, ...>>
+//     %out = tfl.custom(%src, %top_w, %top_idx, %w_q, ...) {custom_code =
+//     "moe"}
+class FoldBlockwiseWeightsIntoCustomMoe
+    : public OpRewritePattern<TFL::CustomOp> {
+ public:
+  using OpRewritePattern<TFL::CustomOp>::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(TFL::CustomOp op,
+                                PatternRewriter& rewriter) const override {
+    if (op.getCustomCode() != "moe") {
+      return rewriter.notifyMatchFailure(op, "not a moe custom op");
+    }
+    bool changed = false;
+    for (OpOperand& operand : op->getOpOperands()) {
+      auto bw_deq = operand.get().getDefiningOp<TFL::BlockwiseDequantizeOp>();
+      if (!bw_deq || !IsFoldableBlockwiseDequantize(bw_deq)) {
+        continue;
+      }
+      mlir::Value qconst = FoldBlockwiseWeightToQConst(bw_deq, rewriter);
+      rewriter.modifyOpInPlace(op, [&]() { operand.set(qconst); });
+      changed = true;
+    }
+    return success(changed);
+  }
+};
+
 class FuseQDQ : public OpRewritePattern<mlir::TFL::DequantizeOp> {
   using OpRewritePattern<mlir::TFL::DequantizeOp>::OpRewritePattern;
 
@@ -760,11 +800,12 @@ void FuseQDQPass::runOnOperation() {
   mlir::ModuleOp module = getOperation();
 
   RewritePatternSet patterns(ctx);
-  patterns.add<FuseQDQ, FuseDrqBlockwiseFullyConnected, PushForwardDrqFQ,
-               RemoveUnusedFQ, RemoveUnusedCustomCallFQ,
-               FixFullyConnectedKeepNumDims,
-               FoldBlockwiseTableIntoEmbeddingLookup, QuantizeConstPattern,
-               FuseDqQToRequant, FuseQQToRequant, RemoveNoOpQ>(ctx);
+  patterns
+      .add<FuseQDQ, FuseDrqBlockwiseFullyConnected, PushForwardDrqFQ,
+           RemoveUnusedFQ, RemoveUnusedCustomCallFQ,
+           FixFullyConnectedKeepNumDims, FoldBlockwiseTableIntoEmbeddingLookup,
+           FoldBlockwiseWeightsIntoCustomMoe, QuantizeConstPattern,
+           FuseDqQToRequant, FuseQQToRequant, RemoveNoOpQ>(ctx);
 
   // Configure the greedy pattern rewrite driver.
   GreedyRewriteConfig greedy_config;
