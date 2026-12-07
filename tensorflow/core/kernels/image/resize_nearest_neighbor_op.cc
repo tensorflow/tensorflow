@@ -18,7 +18,10 @@ limitations under the License.
 
 #include "tensorflow/core/kernels/image/resize_nearest_neighbor_op.h"
 
+#include <algorithm>
 #include <memory>
+#include <type_traits>
+#include <vector>
 
 #include "unsupported/Eigen/CXX11/Tensor"  // from @eigen_archive
 #include "tensorflow/core/framework/op_kernel.h"
@@ -146,68 +149,82 @@ struct ResizeNearestNeighbor<CPUDevice, T, half_pixel_centers, align_corners> {
     const Eigen::Index out_height = output.dimension(1);
     const Eigen::Index out_width = output.dimension(2);
 
-#ifdef PLATFORM_GOOGLE
-    // The parallel version is significantly slower than the serial version
-    // internally. Only call the serial version for now.
-    // TODO(b/145019377): Make the parallel version work for PLATFORM_GOOGLE.
-    for (Eigen::Index b = 0; b < batch_size; ++b) {
-      for (Eigen::Index y = 0; y < out_height; ++y) {
-        Eigen::Index in_y = std::min(
-            (align_corners)
-                ? static_cast<Eigen::Index>(roundf(scaler(y, height_scale)))
-                : static_cast<Eigen::Index>(floorf(scaler(y, height_scale))),
-            in_height - 1);
+    const Eigen::Index in_row_stride = in_width * channels;
+    const Eigen::Index in_batch_stride = in_height * in_row_stride;
+    const Eigen::Index out_row_stride = out_width * channels;
+
+    // Precompute source row and column offsets once in O(H_out + W_out)
+    // instead of recomputing floorf/roundf O(B * H_out * W_out) times.
+    auto compute_offsets = [&](Eigen::Index out_size, Eigen::Index in_size,
+                               float scale, Eigen::Index stride) {
+      std::vector<Eigen::Index> offsets(out_size);
+      for (Eigen::Index i = 0; i < out_size; ++i) {
+        Eigen::Index idx = std::min(
+            align_corners ? static_cast<Eigen::Index>(roundf(scaler(i, scale)))
+                          : static_cast<Eigen::Index>(floorf(scaler(i, scale))),
+            in_size - 1);
         if (half_pixel_centers) {
-          in_y = std::max(static_cast<Eigen::Index>(0), in_y);
+          idx = std::max(Eigen::Index{0}, idx);
         }
-        for (Eigen::Index x = 0; x < out_width; ++x) {
-          Eigen::Index in_x = std::min(
-              (align_corners)
-                  ? static_cast<Eigen::Index>(roundf(scaler(x, width_scale)))
-                  : static_cast<Eigen::Index>(floorf(scaler(x, width_scale))),
-              in_width - 1);
-          if (half_pixel_centers) {
-            in_x = std::max(static_cast<Eigen::Index>(0), in_x);
-          }
-          std::copy_n(&input(b, in_y, in_x, 0), channels, &output(b, y, x, 0));
-        }
+        offsets[i] = idx * stride;
       }
-    }
-#else
-    auto ParallelResize = [&](Eigen::Index start, Eigen::Index end) {
-      for (Eigen::Index b = start; b < end; ++b) {
-        Eigen::Index x = b % out_width;
-        Eigen::Index y = (b / out_width) % out_height;
-        Eigen::Index bs = (b / out_width) / out_height;
-        Eigen::Index in_y = std::min(
-            (align_corners)
-                ? static_cast<Eigen::Index>(roundf(scaler(y, height_scale)))
-                : static_cast<Eigen::Index>(floorf(scaler(y, height_scale))),
-            in_height - 1);
-        if (half_pixel_centers) {
-          in_y = std::max(static_cast<Eigen::Index>(0), in_y);
-        }
-        Eigen::Index in_x = std::min(
-            (align_corners)
-                ? static_cast<Eigen::Index>(roundf(scaler(x, width_scale)))
-                : static_cast<Eigen::Index>(floorf(scaler(x, width_scale))),
-            in_width - 1);
-        if (half_pixel_centers) {
-          in_x = std::max(static_cast<Eigen::Index>(0), in_x);
-        }
-        std::copy_n(&input(bs, in_y, in_x, 0), channels, &output(bs, y, x, 0));
-      }
+      return offsets;
     };
-    Eigen::Index N = batch_size * out_height * out_width;
-    const int input_bytes = channels * sizeof(T);
-    const int output_bytes = channels * sizeof(T);
-    const int compute_cycles = (Eigen::TensorOpCost::ModCost<T>() * 2 +
-                                Eigen::TensorOpCost::DivCost<T>() * 3 +
-                                Eigen::TensorOpCost::AddCost<T>() * 2 +
-                                Eigen::TensorOpCost::MulCost<T>() * 2);
-    const Eigen::TensorOpCost cost(input_bytes, output_bytes, compute_cycles);
-    d.parallelFor(N, cost, ParallelResize);
-#endif  // PLATFORM_GOOGLE
+    const std::vector<Eigen::Index> in_y_offsets =
+        compute_offsets(out_height, in_height, height_scale, in_row_stride);
+    const std::vector<Eigen::Index> in_x_offsets =
+        compute_offsets(out_width, in_width, width_scale, channels);
+
+    const T* const input_base = input.data();
+    T* const output_base = output.data();
+    const Eigen::Index total_rows = batch_size * out_height;
+
+    // When downscaling, output pixels sample strided positions in the input row
+    // and can touch a separate 64-byte cache line per pixel. Estimate input
+    // read bytes from the strided cache-line footprint (capped at the full
+    // input row) so parallelFor splits large downscales across threads.
+    const double out_row_bytes =
+        static_cast<double>(out_row_stride) * sizeof(T);
+    const double pixel_bytes = static_cast<double>(channels) * sizeof(T);
+    const double in_row_bytes =
+        std::min(static_cast<double>(in_row_stride) * sizeof(T),
+                 static_cast<double>(out_width) * std::max(64.0, pixel_bytes));
+    const Eigen::TensorOpCost row_cost(in_row_bytes, out_row_bytes, out_width);
+
+    // Specializing common channel counts (1, 3, 4) lets the compiler turn
+    // std::copy_n into a single fixed-size load/store per pixel.
+    auto parallel_resize = [&](auto ch_tag) {
+      constexpr Eigen::Index kFixedC = decltype(ch_tag)::value;
+      const Eigen::Index c_len = (kFixedC > 0) ? kFixedC : channels;
+      auto resize_rows = [&](Eigen::Index start_row, Eigen::Index end_row) {
+        for (Eigen::Index row = start_row; row < end_row; ++row) {
+          const Eigen::Index b = row / out_height;
+          const Eigen::Index y = row % out_height;
+          const T* const in_row =
+              input_base + b * in_batch_stride + in_y_offsets[y];
+          T* const out_row = output_base + row * out_row_stride;
+          for (Eigen::Index x = 0; x < out_width; ++x) {
+            std::copy_n(in_row + in_x_offsets[x], c_len, out_row + x * c_len);
+          }
+        }
+      };
+      d.parallelFor(total_rows, row_cost, resize_rows);
+    };
+
+    switch (channels) {
+      case 1:
+        parallel_resize(std::integral_constant<Eigen::Index, 1>{});
+        break;
+      case 3:
+        parallel_resize(std::integral_constant<Eigen::Index, 3>{});
+        break;
+      case 4:
+        parallel_resize(std::integral_constant<Eigen::Index, 4>{});
+        break;
+      default:
+        parallel_resize(std::integral_constant<Eigen::Index, -1>{});
+        break;
+    }
     return true;
   }
 };

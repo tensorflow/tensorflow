@@ -16,6 +16,11 @@ limitations under the License.
 // TODO(shlens, sherrym): Consider adding additional tests in image_ops.py in
 // order to compare the reference implementation for image resizing in Python
 // Image Library.
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <vector>
+
 #include "tensorflow/core/common_runtime/device_factory.h"
 #include "tensorflow/core/framework/allocator.h"
 #include "tensorflow/core/framework/fake_input.h"
@@ -546,6 +551,65 @@ TEST_P(ResizeNearestNeighborHalfPixelCentersOpTest,
 
   // clang-format on
   test::ExpectTensorEqual<float>(expected, *GetOutput(0));
+}
+
+TEST_F(OpsTestBase, TestMultiBatchChannelsAndModes) {
+  struct Mode {
+    bool align_corners;
+    bool half_pixel_centers;
+  };
+  for (const Mode mode :
+       {Mode{false, true}, Mode{false, false}, Mode{true, false}}) {
+    for (int channels : {1, 3, 4, 5}) {
+      TF_ASSERT_OK(NodeDefBuilder("resize_nn_op", "ResizeNearestNeighbor")
+                       .Input(FakeInput(DT_FLOAT))
+                       .Input(FakeInput(DT_INT32))
+                       .Attr("align_corners", mode.align_corners)
+                       .Attr("half_pixel_centers", mode.half_pixel_centers)
+                       .Finalize(node_def()));
+      TF_ASSERT_OK(InitOp());
+      inputs_.clear();
+      const int batch = 4, in_h = 97, in_w = 113, out_h = 300, out_w = 240;
+      std::vector<float> data(batch * in_h * in_w * channels);
+      for (size_t i = 0; i < data.size(); ++i) {
+        data[i] = static_cast<float>((i * 37 + 11) % 251);
+      }
+      AddInputFromArray<float>(TensorShape({batch, in_h, in_w, channels}),
+                               data);
+      AddInputFromArray<int32_t>(TensorShape({2}), {out_h, out_w});
+      TF_ASSERT_OK(RunOpKernel());
+
+      Tensor expected(allocator(), DT_FLOAT,
+                      TensorShape({batch, out_h, out_w, channels}));
+      auto exp_t = expected.tensor<float, 4>();
+      const float h_scale = mode.align_corners && out_h > 1
+                                ? static_cast<float>(in_h - 1) / (out_h - 1)
+                                : static_cast<float>(in_h) / out_h;
+      const float w_scale = mode.align_corners && out_w > 1
+                                ? static_cast<float>(in_w - 1) / (out_w - 1)
+                                : static_cast<float>(in_w) / out_w;
+      auto map_coord = [&](int out_idx, float scale, int in_limit) {
+        const float scaled = mode.half_pixel_centers ? (out_idx + 0.5f) * scale
+                                                     : out_idx * scale;
+        const int idx = static_cast<int>(
+            mode.align_corners ? std::round(scaled) : std::floor(scaled));
+        return std::max(0, std::min(in_limit - 1, idx));
+      };
+      for (int b = 0; b < batch; ++b) {
+        for (int y = 0; y < out_h; ++y) {
+          const int iy = map_coord(y, h_scale, in_h);
+          for (int x = 0; x < out_w; ++x) {
+            const int ix = map_coord(x, w_scale, in_w);
+            for (int c = 0; c < channels; ++c) {
+              exp_t(b, y, x, c) =
+                  data[((b * in_h + iy) * in_w + ix) * channels + c];
+            }
+          }
+        }
+      }
+      test::ExpectTensorEqual<float>(expected, *GetOutput(0));
+    }
+  }
 }
 
 INSTANTIATE_TEST_SUITE_P(ResizeNearestNeighborOpTestCpu,
