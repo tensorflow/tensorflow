@@ -357,6 +357,8 @@ cc_library(
 xla_test(
     name = "triton_gemm_fusion_test",
     srcs = ["triton_gemm_fusion_test.cc"],
+    # HeapLeakChecker spinlock contention makes tests much slower.
+    args = if_google(["--heap_check="]),
     backends = [
         "a100",
         "h100",

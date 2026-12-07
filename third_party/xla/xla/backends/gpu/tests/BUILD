@@ -762,6 +762,8 @@ xla_test(
 xla_test(
     name = "sorting_test",
     srcs = ["sorting_test.cc"],
+    # HeapLeakChecker spinlock contention makes tests much slower.
+    args = if_google(["--heap_check="]),
     backends = GPU_DEFAULT_BACKENDS,
     shard_count = 15,
     deps = [
