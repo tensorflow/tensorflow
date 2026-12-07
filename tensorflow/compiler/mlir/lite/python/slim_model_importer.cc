@@ -18,18 +18,15 @@ limitations under the License.
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
-#include <fstream>
-#include <ios>
-#include <iosfwd>
 #include <memory>
 #include <optional>
 #include <string>
+#include <system_error>
 #include <utility>
 #include <vector>
 
 #if defined(__linux__)
 #include <fcntl.h>
-#include <unistd.h>
 #endif
 
 #include "absl/log/log.h"
@@ -38,14 +35,17 @@ limitations under the License.
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_join.h"
 #include "absl/strings/string_view.h"
+#include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/Support/Error.h"
+#include "llvm/Support/FileSystem.h"
 #include "llvm/Support/JSON.h"
 #include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/Path.h"
+#include "llvm/Support/Process.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"  // from @llvm-project
 #include "mlir/IR/AsmState.h"  // from @llvm-project
 #include "mlir/IR/Attributes.h"  // from @llvm-project
@@ -73,40 +73,49 @@ using ::mlir::ModuleOp;
 using ::mlir::OwningOpRef;
 using ::mlir::func::FuncOp;
 
-absl::Status ReadFileSlice(std::ifstream& file, int fadvise_fd, char* dst,
-                           size_t count, uint64_t offset) {
-  file.seekg(static_cast<std::streamoff>(offset), std::ios::beg);
-  if (!file) {
-    return absl::InternalError(
-        absl::StrCat("Failed to seek in weights file to offset ", offset));
-  }
+// An open `params.bin`, read with positional reads (`pread` / `ReadFile`)
+// straight into the destination buffers.
+//
+// Do not read it with an unbuffered `std::ifstream`: libc++ releases without a
+// `basic_filebuf::xsgetn` override (e.g. the one linked into the TF pip wheels)
+// split each large read into 4-byte `read` syscalls.
+struct WeightsFile {
+  int fd;                        // Owned by the caller, which closes it.
+  llvm::sys::fs::file_t handle;  // Native handle for `fd`; not owned.
+  uint64_t size;
+};
+
+absl::Status ReadFileSlice(const WeightsFile& file, char* dst, size_t count,
+                           uint64_t offset) {
   size_t total_read = 0;
   while (total_read < count) {
-    // Read in chunks of at most 1GB to avoid signed streamsize overflow limits.
-    size_t chunk_size =
-        std::min<size_t>(count - total_read, 1024 * 1024 * 1024);
-    file.read(dst + total_read, static_cast<std::streamsize>(chunk_size));
-    if (!file) {
+    llvm::Expected<size_t> num_read = llvm::sys::fs::readNativeFileSlice(
+        file.handle,
+        llvm::MutableArrayRef<char>(dst + total_read, count - total_read),
+        offset + total_read);
+    if (!num_read) {
       return absl::InternalError(absl::StrCat(
-          "Failed to read ", chunk_size, " bytes from weights file at offset ",
-          offset + total_read));
+          "Failed to read ", count - total_read,
+          " bytes from weights file at offset ", offset + total_read, ": ",
+          llvm::toString(num_read.takeError())));
     }
-    total_read += chunk_size;
+    if (*num_read == 0) {
+      return absl::InternalError(absl::StrCat(
+          "Unexpected end of weights file at offset ", offset + total_read));
+    }
+    total_read += *num_read;
   }
 #if defined(__linux__)
-  if (fadvise_fd >= 0 && count >= (1ULL << 20)) {
-    posix_fadvise(fadvise_fd, static_cast<off_t>(offset),
+  if (count >= (1ULL << 20)) {
+    posix_fadvise(file.fd, static_cast<off_t>(offset),
                   static_cast<off_t>(count), POSIX_FADV_DONTNEED);
   }
-#else
-  (void)fadvise_fd;
 #endif
   return absl::OkStatus();
 }
 
 absl::Status InjectMappedArg(FuncOp func, int arg_idx, size_t offset,
-                             std::ifstream& weights_file, int fadvise_fd,
-                             uint64_t file_size,
+                             const WeightsFile& weights_file,
                              llvm::DenseMap<uint64_t, mlir::Attribute>& cache) {
   if (arg_idx < 0 || arg_idx >= (int)func.getNumArguments()) {
     return absl::InvalidArgumentError(
@@ -130,24 +139,24 @@ absl::Status InjectMappedArg(FuncOp func, int arg_idx, size_t offset,
     size_t num_elements = shaped_type.getNumElements();
     size_t bit_width = shaped_type.getElementTypeBitWidth();
     size_t packed_bytes = (num_elements * bit_width + 7) / 8;
-    if (offset + packed_bytes > file_size) {
+    if (offset + packed_bytes > weights_file.size) {
       return absl::InvalidArgumentError("Weight offset out of bounds.");
     }
 
     if (num_elements > 64) {
       auto blob = mlir::HeapAsmResourceBlob::allocate(
           packed_bytes, /*align=*/64, /*dataIsMutable=*/true);
-      absl::Status status = ReadFileSlice(
-          weights_file, fadvise_fd, const_cast<char*>(blob.getData().data()),
-          packed_bytes, offset);
+      absl::Status status =
+          ReadFileSlice(weights_file, const_cast<char*>(blob.getData().data()),
+                        packed_bytes, offset);
       if (!status.ok()) return status;
       std::string blob_name = absl::StrCat("dense_resource_off_", offset);
       attr = mlir::DenseResourceElementsAttr::get(shaped_type, blob_name,
                                                   std::move(blob));
     } else {
       std::vector<char> small_buf(packed_bytes);
-      absl::Status status = ReadFileSlice(
-          weights_file, fadvise_fd, small_buf.data(), packed_bytes, offset);
+      absl::Status status =
+          ReadFileSlice(weights_file, small_buf.data(), packed_bytes, offset);
       if (!status.ok()) return status;
       attr = mlir::DenseElementsAttr::getFromRawBuffer(
           shaped_type, llvm::ArrayRef<char>(small_buf.data(), packed_bytes));
@@ -163,8 +172,7 @@ absl::Status InjectMappedArg(FuncOp func, int arg_idx, size_t offset,
   return absl::OkStatus();
 }
 
-absl::Status InjectWeights(ModuleOp module, std::ifstream& weights_file,
-                           int fadvise_fd, uint64_t file_size,
+absl::Status InjectWeights(ModuleOp module, const WeightsFile& weights_file,
                            const llvm::json::Object& metadata) {
   llvm::DenseMap<uint64_t, mlir::Attribute> cache;
 
@@ -195,7 +203,7 @@ absl::Status InjectWeights(ModuleOp module, std::ifstream& weights_file,
       if (arg_index && offset) {
         absl::Status status =
             InjectMappedArg(func, *arg_index, static_cast<size_t>(*offset),
-                            weights_file, fadvise_fd, file_size, cache);
+                            weights_file, cache);
         if (!status.ok()) return status;
         args_to_erase.push_back(*arg_index);
       }
@@ -322,28 +330,25 @@ absl::StatusOr<OwningOpRef<ModuleOp>> LoadSlimModel(
       llvm::StringRef(model_dir.data(), model_dir.size()));
   llvm::sys::path::append(weights_path_buf, "params.bin");
   std::string weights_path = std::string(weights_path_buf.str());
-  std::ifstream weights_file(weights_path, std::ios::binary);
-  if (weights_file) {
-    weights_file.rdbuf()->pubsetbuf(nullptr, 0);
-    weights_file.seekg(0, std::ios::end);
-    std::streampos end_pos = weights_file.tellg();
-    if (end_pos < 0) {
-      return absl::InternalError(absl::StrCat(
-          "Failed to determine size of weights file '", weights_path, "'"));
-    }
-    uint64_t file_size = static_cast<uint64_t>(end_pos);
-    int fadvise_fd = -1;
+  int weights_fd = -1;
+  if (!llvm::sys::fs::openFileForRead(weights_path, weights_fd)) {
+    absl::Status status = [&]() -> absl::Status {
+      llvm::sys::fs::file_status weights_status;
+      if (std::error_code ec =
+              llvm::sys::fs::status(weights_fd, weights_status)) {
+        return absl::InternalError(
+            absl::StrCat("Failed to determine size of weights file '",
+                         weights_path, "': ", ec.message()));
+      }
+      WeightsFile weights_file{weights_fd,
+                               llvm::sys::fs::convertFDToNativeFile(weights_fd),
+                               weights_status.getSize()};
+      return InjectWeights(*combined_module, weights_file, *metadata_obj);
+    }();
 #if defined(__linux__)
-    fadvise_fd = open(weights_path.c_str(), O_RDONLY | O_CLOEXEC);
+    posix_fadvise(weights_fd, 0, 0, POSIX_FADV_DONTNEED);
 #endif
-    absl::Status status = InjectWeights(*combined_module, weights_file,
-                                        fadvise_fd, file_size, *metadata_obj);
-#if defined(__linux__)
-    if (fadvise_fd >= 0) {
-      posix_fadvise(fadvise_fd, 0, 0, POSIX_FADV_DONTNEED);
-      close(fadvise_fd);
-    }
-#endif
+    (void)llvm::sys::Process::SafelyCloseFileDescriptor(weights_fd);
     if (!status.ok()) return status;
   }
 
