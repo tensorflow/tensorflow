@@ -3207,6 +3207,7 @@ xla_test(
         "//xla/service:shaped_buffer",
         "//xla/service:stream_pool",
         "//xla/stream_executor:device_address_allocator",
+        "//xla/stream_executor:device_description",
         "//xla/tests:xla_test_backend_predicates",
         "//xla/tsl/platform:statusor",
         "//xla/tsl/platform:test_benchmark",
