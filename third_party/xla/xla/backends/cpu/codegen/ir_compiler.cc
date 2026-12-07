@@ -82,7 +82,6 @@ limitations under the License.
 #include "llvm/Transforms/Instrumentation/MemorySanitizer.h"
 #include "xla/backends/cpu/codegen/kernel_api_ir_builder.h"
 #include "xla/backends/cpu/codegen/object_buffer_identifier.h"
-#include "xla/backends/cpu/codegen/polynomial_approximations.h"
 #include "xla/backends/cpu/codegen/target_machine_features.h"
 #include "xla/backends/cpu/runtime/msan_emulated_tls.h"
 #include "xla/backends/cpu/target_machine_options.h"
@@ -458,8 +457,6 @@ llvm::Error IrCompiler::RunIrPasses(llvm::Module& module,
   llvm::Triple target_triple(target_machine->getTargetTriple());
   auto target_library_info_impl =
       std::make_unique<llvm::TargetLibraryInfoImpl>(target_triple);
-  target_library_info_impl->addVectorizableFunctions(
-      PolynomialApproximationsVectorization());
 
   int prefer_vector_width = 0;
   for (const auto& func : module) {
@@ -546,7 +543,6 @@ llvm::Error IrCompiler::RunIrPasses(llvm::Module& module,
   }
 
   auto replaced_functions = intrinsic_lib.DefineIntrinsicFunctions(module);
-  RewriteToPolynomialApproximations(&module, options_.fast_math_flags);
   if (options_.msan_enabled) {
     // Mark the functions defined above, in case any of them is not inlined.
     AddSanitizeMemoryAttribute(module);

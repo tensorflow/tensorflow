@@ -318,7 +318,10 @@ xla_cc_test(
     srcs = ["ynnpack_unary_test.cc"],
     deps = [
         ":_cpp_gen_intrinsics",
+        ":ynnpack_unary_lib",
         ":ynnpack_unary_ll",
+        "//xla/codegen/intrinsic:test_matchers",
+        "@com_google_absl//absl/base",
         "@com_google_googletest//:gtest_main",
         "@llvm-project//llvm:Core",
         "@llvm-project//llvm:Support",

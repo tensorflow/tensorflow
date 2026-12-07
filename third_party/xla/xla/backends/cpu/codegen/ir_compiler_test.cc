@@ -583,7 +583,7 @@ TEST(IrCompilerTest, DoesNotContractCppGenIntrinsics) {
     GTEST_SKIP() << "CppGen intrinsics are not available.";
   }
   constexpr absl::string_view kIr = R"(
-    declare <2 x double> @xla.exp.v2f64(<2 x double>)
+    declare <4 x float> @xla.erf.v4f32(<4 x float>)
     declare <4 x float> @xla.log.v4f32(<4 x float>)
 
     define <4 x float> @caller_fp(<4 x float> %a, <4 x float> %b, <4 x float> %c) {
@@ -592,9 +592,9 @@ TEST(IrCompilerTest, DoesNotContractCppGenIntrinsics) {
       ret <4 x float> %add
     }
 
-    define <2 x double> @handwritten_intrinsic(<2 x double> %x) {
-      %r = call <2 x double> @xla.exp.v2f64(<2 x double> %x)
-      ret <2 x double> %r
+    define <4 x float> @handwritten_intrinsic(<4 x float> %x) {
+      %r = call <4 x float> @xla.erf.v4f32(<4 x float> %x)
+      ret <4 x float> %r
     }
 
     define <4 x float> @cppgen_intrinsic(<4 x float> %x) {
@@ -762,12 +762,15 @@ static absl::StatusOr<std::unique_ptr<llvm::Module>> CompileIr(
   return ir_module;
 }
 
-TEST(IrCompilerTest, DataFlowSanitizerInstrumentsPolynomialApproximations) {
+TEST(IrCompilerTest, DataFlowSanitizerInstrumentsIntrinsics) {
+  if (!codegen::AreCppGenIntrinsicsAvailable()) {
+    GTEST_SKIP() << "CppGen intrinsics are not available.";
+  }
   constexpr absl::string_view kExpIr = R"(
-  declare float @llvm.exp.f32(float)
+  declare float @xla.exp.f32(float)
 
   define float @test_exp(float %x) {
-    %res = call float @llvm.exp.f32(float %x)
+    %res = call float @xla.exp.f32(float %x)
     ret float %res
   }
   )";
@@ -785,7 +788,7 @@ TEST(IrCompilerTest, DataFlowSanitizerInstrumentsPolynomialApproximations) {
 
   auto ir = llvm_ir::DumpToString(ir_module.get());
   EXPECT_THAT(ir, HasSubstr("@test_exp.dfsan"));
-  EXPECT_THAT(ir, HasSubstr("fmul contract"));
+  EXPECT_THAT(ir, HasSubstr("fmul <4 x float>"));
   EXPECT_THAT(ir, ContainsRegex("store i8 %[0-9]+, ptr @__dfsan_retval_tls"));
 }
 
