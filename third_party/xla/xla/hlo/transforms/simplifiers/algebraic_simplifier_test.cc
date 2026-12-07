@@ -16,6 +16,7 @@ limitations under the License.
 #include "xla/hlo/transforms/simplifiers/algebraic_simplifier.h"
 
 #include <cmath>
+#include <complex>
 #include <cstdint>
 #include <cstring>
 #include <initializer_list>
@@ -16276,6 +16277,55 @@ TEST_F(AlgebraicSimplifierTest, AllReduceAndReduceScatterSumOfConstantComplex) {
       xla::ErrorSpec(0, 0));
 }
 
+TEST_F(AlgebraicSimplifierTest, ReduceScatterSumOfComplex128Constant) {
+  constexpr absl::string_view kBroadcastReduceScatterC128Hlo = R"hlo(
+    HloModule m
+    add {
+      p0 = c128[] parameter(0)
+      p1 = c128[] parameter(1)
+      ROOT a = c128[] add(p0, p1)
+    }
+    ENTRY test {
+      c = c128[] constant((1.5, -0.5))
+      b = c128[8,2] broadcast(c), dimensions={}
+      ROOT rs = c128[2,2] reduce-scatter(b), dimensions={0}, to_apply=add,
+        replica_groups={{0,1,2,3}}
+    })hlo";
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<HloModule> bcast_rs_c128,
+      ParseAndReturnVerifiedModule(kBroadcastReduceScatterC128Hlo));
+  EXPECT_THAT(AlgebraicSimplifier(default_options_).Run(bcast_rs_c128.get()),
+              absl_testing::IsOkAndHolds(true));
+  EXPECT_THAT(bcast_rs_c128->entry_computation()->root_instruction(),
+              GmockMatch(m::Broadcast(
+                  m::ConstantScalar(std::complex<double>(6.0, -2.0)))));
+}
+
+TEST_F(AlgebraicSimplifierTest, AllReduceSumOfComplexNanConstant) {
+  constexpr absl::string_view kNanHlo = R"hlo(
+    HloModule m
+    add {
+      p0 = c64[] parameter(0)
+      p1 = c64[] parameter(1)
+      ROOT a = c64[] add(p0, p1)
+    }
+    ENTRY test {
+      c = c64[] constant((nan, 2))
+      ROOT ar = c64[] all-reduce(c), to_apply=add, replica_groups={{0,1,2,3}}
+    })hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> nan_module,
+                       ParseAndReturnVerifiedModule(kNanHlo));
+  EXPECT_THAT(AlgebraicSimplifier(default_options_).Run(nan_module.get()),
+              absl_testing::IsOkAndHolds(true));
+  const HloInstruction* nan_root =
+      nan_module->entry_computation()->root_instruction();
+  ASSERT_THAT(nan_root, GmockMatch(m::ConstantScalar()));
+  std::complex<float> nan_val =
+      nan_root->literal().Get<std::complex<float>>({});
+  EXPECT_TRUE(std::isnan(nan_val.real()));
+  EXPECT_EQ(nan_val.imag(), 8.0f);
+}
+
 TEST_F(AlgebraicSimplifierTest, UniformCollectiveNegativeCases) {
   constexpr absl::string_view kNonUniformHlo = R"hlo(
     HloModule m
@@ -16326,6 +16376,23 @@ TEST_F(AlgebraicSimplifierTest, UniformCollectiveNegativeCases) {
       std::unique_ptr<HloModule> cond_module,
       ParseAndReturnVerifiedModule(kConditionalBranchCollectiveHlo));
   EXPECT_THAT(AlgebraicSimplifier(default_options_).Run(cond_module.get()),
+              absl_testing::IsOkAndHolds(false));
+
+  constexpr absl::string_view kPredSumAllReduceHlo = R"hlo(
+    HloModule m
+    add {
+      p0 = pred[] parameter(0)
+      p1 = pred[] parameter(1)
+      ROOT a = pred[] add(p0, p1)
+    }
+    ENTRY test {
+      c = pred[] constant(true)
+      b = pred[4] broadcast(c), dimensions={}
+      ROOT ar = pred[4] all-reduce(b), to_apply=add, replica_groups={{0,1}}
+    })hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> pred_module,
+                       ParseAndReturnVerifiedModule(kPredSumAllReduceHlo));
+  EXPECT_THAT(AlgebraicSimplifier(default_options_).Run(pred_module.get()),
               absl_testing::IsOkAndHolds(false));
 }
 
