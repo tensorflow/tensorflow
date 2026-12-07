@@ -1710,6 +1710,30 @@ TEST(GroupEventsTest, SubprocessGroupingNoMatchTest) {
                                               ::testing::Pair("producer", 1)));
 }
 
+TEST(GroupEventsTest, GroupTfEventsWithWhileOp) {
+  XSpace space;
+  XPlane* host_plane = GetOrCreateHostXPlane(&space);
+  XPlaneBuilder host_plane_builder(host_plane);
+  host_plane_builder.ReserveLines(1);
+  auto main_thread = host_plane_builder.GetOrCreateLine(0);
+  CreateXEvent(&host_plane_builder, &main_thread, HostEventType::kSessionRun, 0,
+               100, {{StatType::kIsRoot, int64_t{1}}});
+  CreateXEvent(&host_plane_builder, &main_thread,
+               HostEventType::kWhileOpEvalCond, 10, 20, {});
+  CreateXEvent(&host_plane_builder, &main_thread,
+               HostEventType::kWhileOpStartBody, 35, 30, {});
+
+  EventForest event_forest;
+  GroupTfEvents(&space, &event_forest);
+
+  EXPECT_EQ(event_forest.GetGroupMetadataMap().size(), 1);
+  CreateTfXPlaneVisitor(host_plane).ForEachLine([&](const XLineVisitor& line) {
+    line.ForEachEvent([&](const XEventVisitor& event) {
+      EXPECT_TRUE(event.GetStat(StatType::kGroupId).has_value());
+    });
+  });
+}
+
 }  // namespace
 }  // namespace profiler
 }  // namespace tsl

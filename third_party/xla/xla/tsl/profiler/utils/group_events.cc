@@ -295,30 +295,6 @@ bool IsIteratorEventType(std::optional<int64_t> event_type) {
          event_type == HostEventType::kDeviceInputPipelineSecondIterator;
 }
 
-// Returns true if TF's loop ops exist in the given XSpace's metadata.
-bool CheckLoopOp(const XSpace& space) {
-  for (const XPlane& plane : space.planes()) {
-    for (const auto& event_metadata : plane.event_metadata()) {
-      std::optional<int64_t> event_type =
-          FindHostEventType(event_metadata.second.name());
-      if (!event_type.has_value()) {
-        continue;
-      }
-      switch (*event_type) {
-        case HostEventType::kWhileOpEvalCond:
-        case HostEventType::kWhileOpStartBody:
-        case HostEventType::kForOp:
-        case HostEventType::kParallelForOp:
-        case HostEventType::kForeverOp:
-          return true;
-        default:
-          break;
-      }
-    }
-  }
-  return false;
-}
-
 std::optional<XStatVisitor> EventNode::GetContextStat(int64_t stat_type) const {
   std::queue<const EventNode*> nodes;
   absl::flat_hash_set<const EventNode*> seen = {this};
@@ -1017,9 +993,6 @@ std::vector<InterThreadConnectInfo> CreateInterThreadConnectInfoList() {
 }
 
 void GroupTfEvents(XSpace* space, EventForest* event_forest) {
-  if (CheckLoopOp(*space)) {
-    return;
-  }
   std::vector<InterThreadConnectInfo> connect_info_list =
       CreateInterThreadConnectInfoList();
   event_forest->AddSpace(MakeTfXPlaneVisitor, space);
@@ -1250,10 +1223,6 @@ void GroupTpuEventsOSS(
     tensorflow::profiler::XSpace* space,
     const std::vector<tensorflow::profiler::XPlane*>& device_traces,
     EventForest* event_forest) {
-  if (CheckLoopOp(*space)) {
-    return;
-  }
-
   GroupHostAndPlanes(space, device_traces, event_forest);
 
   if (device_traces.empty()) {
