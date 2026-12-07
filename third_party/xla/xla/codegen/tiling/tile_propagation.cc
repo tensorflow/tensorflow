@@ -2080,7 +2080,10 @@ absl::StatusOr<Tiles> PropagateTileToInputForReduceScatterOp(
 
   SmallVector<DimTile> dim_tiles(output_tile.dim_tiles());
   DimTile& scatter_tile = dim_tiles[scatter_dim];
-  if (!IsConstantValue(scatter_tile.stride, 1)) {
+  // Skip the non-unit stride check during symbolic propagation; upstream ops
+  // such as reduce-window and gather emit stride 1 directly when the concrete
+  // tile size is 1.
+  if (!tiling_space.IsSymbolic() && !IsConstantValue(scatter_tile.stride, 1)) {
     return absl::UnimplementedError(
         absl::StrCat("Non-unit stride on the scatter dimension of ",
                      reduce_scatter.ToString()));
@@ -2238,14 +2241,16 @@ absl::StatusOr<Tiles> PropagateTileToInputForAllToAllOp(
   int64_t shard_size = input_shape.dimensions(split_dim) / num_replicas;
 
   const DimTile& output_dim_tile = output_tile.dim_tiles()[split_dim];
-  if (!IsConstantValue(output_dim_tile.stride, 1)) {
-    return absl::UnimplementedError(absl::StrCat(
-        "Non-unit stride on the split dimension of ", all_to_all.ToString()));
-  }
-
+  // Skip the non-unit stride check during symbolic propagation; upstream ops
+  // such as reduce-window and gather emit stride 1 directly when the concrete
+  // tile size is 1.
   if (!tiling_space.IsSymbolic()) {
     DimTile simplified_dim_tile = output_dim_tile;
     simplified_dim_tile.Simplify(tiling_space);
+    if (!IsConstantValue(simplified_dim_tile.stride, 1)) {
+      return absl::UnimplementedError(absl::StrCat(
+          "Non-unit stride on the split dimension of ", all_to_all.ToString()));
+    }
     if (simplified_dim_tile.size.GetType() != SymbolicExprType::kConstant ||
         simplified_dim_tile.size.GetValue() <= 0 ||
         shard_size % simplified_dim_tile.size.GetValue() != 0 ||

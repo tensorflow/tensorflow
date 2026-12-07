@@ -1492,6 +1492,33 @@ TEST_F(IndexWiseVariadicTileAnalysisTest,
                HasSubstr("Output 1 of ag is not consumed in the fusion.")));
 }
 
+constexpr absl::string_view kVariadicAllGatherMultiUseHlo = R"hlo(
+    HloModule m
+    f {
+      p0 = f32[2,8] parameter(0)
+      p1 = f32[1,4] parameter(1)
+      ag = (f32[4,8], f32[2,4]) all-gather(p0, p1),
+        replica_groups={{0,1}}, dimensions={0}
+      gte0 = f32[4,8] get-tuple-element(ag), index=0
+      gte1 = f32[2,4] get-tuple-element(ag), index=1
+      rev0 = f32[4,8] reverse(gte0), dimensions={1}
+      sum0 = f32[4,8] add(gte0, rev0)
+      ROOT t = (f32[4,8], f32[2,4]) tuple(sum0, gte1)
+    }
+
+    ENTRY e {
+      p0 = f32[2,8] parameter(0)
+      p1 = f32[1,4] parameter(1)
+      ROOT fusion = (f32[4,8], f32[2,4]) fusion(p0, p1), kind=kCustom, calls=f
+    })hlo";
+
+TEST_F(IndexWiseVariadicTileAnalysisTest,
+       VariadicAllGatherWithIncompatibleTilesIsRejected) {
+  EXPECT_THAT(ParseAndTile(kVariadicAllGatherMultiUseHlo, {1, 2, 1, 4}),
+              StatusIs(absl::StatusCode::kUnimplemented,
+                       HasSubstr("multiple incompatible tiles")));
+}
+
 TEST_F(IndexWiseVariadicTileAnalysisTest,
        VariadicReduceScatterIsTiledAsOneNodeWithPerOutputTiles) {
   ASSERT_OK_AND_ASSIGN(const TiledHloComputation tiled_computation,
@@ -1977,6 +2004,105 @@ TEST_F(TiledHloTest, NestedConcatenateNonFirstOperandConstraints) {
     })hlo"));
   EXPECT_EQ(tilings.candidates, tilings.accepted);
   EXPECT_THAT(tilings.candidates, ElementsAre(ElementsAre(1), ElementsAre(2)));
+}
+
+TEST_F(TiledHloTest,
+       ReduceWindowOverAllToAllSymbolicTilingDoesNotOverConstrain) {
+  // reduce-window with window_size=1 and stride=2 produces stride=2 in symbolic
+  // mode, which simplifies to stride=1 in concrete mode when tile_size=1.
+  ASSERT_OK_AND_ASSIGN(ValidTilings tilings, EvaluateTilings(R"hlo(
+    HloModule m
+    add {
+      lhs = f32[] parameter(0)
+      rhs = f32[] parameter(1)
+      ROOT add = f32[] add(lhs, rhs)
+    }
+    f {
+      p0 = f32[8,4] parameter(0)
+      a2a = f32[8,4] all-to-all(p0), replica_groups={{0,1}}, dimensions={0}
+      c0 = f32[] constant(0)
+      ROOT rw = f32[4,4] reduce-window(a2a, c0),
+        window={size=1x1 stride=2x1}, to_apply=add
+    }
+    ENTRY e {
+      p0 = f32[8,4] parameter(0)
+      ROOT fusion = f32[4,4] fusion(p0), kind=kCustom, calls=f
+    })hlo"));
+  EXPECT_THAT(
+      tilings.accepted,
+      ElementsAre(ElementsAre(1, 1), ElementsAre(1, 2), ElementsAre(1, 4)));
+  EXPECT_THAT(tilings.candidates, IsSupersetOf(tilings.accepted));
+}
+
+TEST_F(TiledHloTest,
+       ReduceWindowOverReduceScatterSymbolicTilingDoesNotOverConstrain) {
+  // reduce-window with window_size=1 and stride=2 produces stride=2 in symbolic
+  // mode, which simplifies to stride=1 in concrete mode when tile_size=1.
+  ASSERT_OK_AND_ASSIGN(ValidTilings tilings, EvaluateTilings(R"hlo(
+    HloModule m
+    add {
+      lhs = f32[] parameter(0)
+      rhs = f32[] parameter(1)
+      ROOT add = f32[] add(lhs, rhs)
+    }
+    f {
+      p0 = f32[8,4] parameter(0)
+      rs = f32[8,4] reduce-scatter(p0),
+        replica_groups={{0}}, dimensions={0}, to_apply=add
+      c0 = f32[] constant(0)
+      ROOT rw = f32[4,4] reduce-window(rs, c0),
+        window={size=1x1 stride=2x1}, to_apply=add
+    }
+    ENTRY e {
+      p0 = f32[8,4] parameter(0)
+      ROOT fusion = f32[4,4] fusion(p0), kind=kCustom, calls=f
+    })hlo"));
+  EXPECT_THAT(
+      tilings.accepted,
+      ElementsAre(ElementsAre(1, 1), ElementsAre(1, 2), ElementsAre(1, 4)));
+  EXPECT_THAT(tilings.candidates, IsSupersetOf(tilings.accepted));
+}
+
+TEST_F(
+    TiledHloTest,
+    GatherWithStridedBatchDimOverAllToAllSymbolicTilingDoesNotOverConstrain) {
+  // A strided slice over a gather's batch dimension produces stride=2 on the
+  // gather indices in symbolic mode, while concrete mode normalizes the batch
+  // stride to 1 when batch tile_size=1.
+  ASSERT_OK_AND_ASSIGN(ValidTilings tilings, EvaluateTilings(R"hlo(
+    HloModule m
+    f {
+      operand = f32[16,4] parameter(0)
+      p1 = s32[8,1] parameter(1)
+      indices = s32[8,1] all-to-all(p1), replica_groups={{0,1}}, dimensions={0}
+      g = f32[8,4] gather(operand, indices),
+        offset_dims={1}, collapsed_slice_dims={0}, start_index_map={0},
+        index_vector_dim=1, slice_sizes={1,4}
+      ROOT sl = f32[4,4] slice(g), slice={[0:8:2], [0:4]}
+    }
+    ENTRY e {
+      p0 = f32[16,4] parameter(0)
+      p1 = s32[8,1] parameter(1)
+      ROOT fusion = f32[4,4] fusion(p0, p1), kind=kCustom, calls=f
+    })hlo"));
+  EXPECT_THAT(
+      tilings.accepted,
+      ElementsAre(ElementsAre(1, 1), ElementsAre(1, 2), ElementsAre(1, 4)));
+  EXPECT_THAT(tilings.candidates, IsSupersetOf(tilings.accepted));
+}
+
+TEST_F(TiledHloTest,
+       VariadicAllGatherMultiUseOutputSymbolicTilingDoesNotOverConstrain) {
+  // Output 0 of the variadic all-gather is reached via two paths (direct and
+  // reversed along dim 1). Their symbolic tiles differ, but simplify to the
+  // same concrete tile when dim 1 is tiled with full size 8.
+  ASSERT_OK_AND_ASSIGN(ValidTilings tilings,
+                       EvaluateTilings(kVariadicAllGatherMultiUseHlo));
+  EXPECT_THAT(tilings.accepted,
+              ElementsAre(ElementsAre(1, 8, 1, 1), ElementsAre(1, 8, 1, 2),
+                          ElementsAre(1, 8, 1, 4), ElementsAre(2, 8, 1, 1),
+                          ElementsAre(2, 8, 1, 2), ElementsAre(2, 8, 1, 4)));
+  EXPECT_THAT(tilings.candidates, IsSupersetOf(tilings.accepted));
 }
 
 }  // namespace

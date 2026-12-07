@@ -669,10 +669,28 @@ TEST_F(TilePropagationTest, ReduceScatterRejectsNonUnitScatterStride) {
       TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
                           &mlir_context_));
   // GetTestTile assigns stride = index + 1 = 2 on dimension 1.
+  // Symbolic propagation defers the non-unit stride check because the stride
+  // may simplify to 1 once concrete tile sizes are assigned.
   EXPECT_THAT(PropagateTileToInput(
                   *tiling_space, *root,
                   GetTestTile(*tiling_space, root->shape().dimensions()), 0),
-              StatusIs(absl::StatusCode::kUnimplemented));
+              IsOkAndHolds(MatchToString(R"(
+    0) (tid_0, tid_1, tid_2)
+      -> offsets [tid_0 * ts_0, -tid_2 * ts_1 + tid_1 * ts_1 + tid_2 * 128]
+         sizes [ts_0, ts_1 * 2]
+         strides [1, 2]
+         upper bounds [128, 256]
+  )")));
+
+  ASSERT_OK(tiling_space->AssignTileSizes({128, 64}));
+  Tile strided_tile = tiling_space->tiled_roots()[0];
+  SmallVector<DimTile> dim_tiles(strided_tile.dim_tiles());
+  dim_tiles[1].stride = CreateSymbolicConstant(2, &mlir_context_);
+  EXPECT_THAT(
+      PropagateTileToInput(*tiling_space, *root,
+                           strided_tile.CloneWithNewDims(std::move(dim_tiles)),
+                           0),
+      StatusIs(absl::StatusCode::kUnimplemented, HasSubstr("Non-unit stride")));
 }
 
 TEST_F(TilePropagationTest, ReduceScatterRejectsTileCrossingShards) {
@@ -1670,10 +1688,34 @@ TEST_F(TilePropagationTest, AllToAllRejectsNonUnitSplitStride) {
       TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
                           &mlir_context_));
   // GetTestTile assigns stride = index + 1 = 2 on dimension 1.
+  // Symbolic propagation defers the non-unit stride check because the stride
+  // may simplify to 1 once concrete tile sizes are assigned.
   EXPECT_THAT(PropagateTileToInput(
                   *tiling_space, *root,
                   GetTestTile(*tiling_space, root->shape().dimensions()), 0),
-              StatusIs(absl::StatusCode::kUnimplemented));
+              IsOkAndHolds(MatchToString(R"(
+    0) (tid_0, tid_1, tid_2)
+      -> offsets [tid_0 * ts_0, (tid_1 * ts_1) mod 32, tid_2 * ts_2]
+         sizes [ts_0, ts_1, ts_2]
+         strides [1, 2, 3]
+         upper bounds [10, 32, 5]
+         replica ids {
+           offsets [(tid_1 * ts_1) / 32]
+           sizes [1]
+           strides [1]
+           upper bounds [2]
+         }
+  )")));
+
+  ASSERT_OK(tiling_space->AssignTileSizes({10, 16, 5}));
+  Tile strided_tile = tiling_space->tiled_roots()[0];
+  SmallVector<DimTile> dim_tiles(strided_tile.dim_tiles());
+  dim_tiles[1].stride = CreateSymbolicConstant(2, &mlir_context_);
+  EXPECT_THAT(
+      PropagateTileToInput(*tiling_space, *root,
+                           strided_tile.CloneWithNewDims(std::move(dim_tiles)),
+                           0),
+      StatusIs(absl::StatusCode::kUnimplemented, HasSubstr("Non-unit stride")));
 }
 
 TEST_F(TilePropagationTest, AllToAllRejectsTileCrossingShards) {
