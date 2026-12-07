@@ -201,6 +201,7 @@ xla_cc_test(
         "//xla/hlo/testlib:test_helpers",
         "//xla/service:float_support",
         "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings:string_view",
         "@com_google_googletest//:gtest_main",
     ],
 )

@@ -135,17 +135,15 @@ absl::Status BFloat16ConversionFoldingVisitor::TryFoldBF16Conversions(
   bool has_other_f32_operands = false;
   for (int64_t i = 0; i < hlo->operands().size(); ++i) {
     auto operand = hlo->operand(i);
-    if (operand->shape().element_type() == F32) {
-      if (operand->opcode() == HloOpcode::kConvert &&
-          operand->operand(0)->shape().element_type() == BF16 &&
-          bfloat16_support_->SupportsLowPrecisionOperand(*hlo, i)) {
-        // Operand is a convert from BF16 to F32 and we support BF16 input
-        // directly in the current HLO at the operand index.
-        bf16_to_f32_operands.push_back(i);
-      } else {
-        has_other_f32_operands = true;
-      }
-      continue;
+    if (operand->shape().element_type() == F32 &&
+        operand->opcode() == HloOpcode::kConvert &&
+        operand->operand(0)->shape().element_type() == BF16 &&
+        bfloat16_support_->SupportsLowPrecisionOperand(*hlo, i)) {
+      // Operand is a convert from BF16 to F32 and we support BF16 input
+      // directly in the current HLO at the operand index.
+      bf16_to_f32_operands.push_back(i);
+    } else if (ShapeUtil::HasPrimitiveType(operand->shape(), F32)) {
+      has_other_f32_operands = true;
     }
   }
 
@@ -155,7 +153,8 @@ absl::Status BFloat16ConversionFoldingVisitor::TryFoldBF16Conversions(
 
   if (!bfloat16_support_->SupportsMixedPrecisions(*hlo)) {
     if (has_other_f32_operands ||
-        (!fold_output_conversion && hlo->shape().element_type() == F32)) {
+        (!fold_output_conversion &&
+         ShapeUtil::HasPrimitiveType(hlo->shape(), F32))) {
       // Some of the operands/output will remain F32, but we cannot use mixed
       // precisions, so we cannot do anything here.
       return absl::OkStatus();
