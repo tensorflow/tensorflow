@@ -16,7 +16,6 @@
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
 load("@rules_python//python:proto.bzl", "py_proto_library")
 load("@xla//third_party/rules_python/python:py_library.bzl", "py_library")
-load("@xla//third_party/rules_python/python:py_test.bzl", "py_test")
 load(
     "//tensorflow:tensorflow.bzl",
     "tf_cc_test",
@@ -104,7 +103,7 @@ py_library(
     ],
 )
 
-py_test(
+tf_py_strict_test(
     name = "calibration_algorithm_test",
     srcs = ["calibration_algorithm_test.py"],
     type_checking = True,
