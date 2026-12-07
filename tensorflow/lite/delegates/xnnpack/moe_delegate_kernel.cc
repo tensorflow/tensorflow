@@ -588,6 +588,16 @@ class MoeExpertsDelegateKernel::Impl {
                            kMoeCustomOp, node_index);
         return std::nullopt;
       }
+      // The payload comes straight out of the model file, so it is untrusted.
+      if (!flexbuffers::VerifyBuffer(
+              static_cast<const uint8_t*>(node->custom_initial_data),
+              node->custom_initial_data_size, /*reuse_tracker=*/nullptr)) {
+        TF_LITE_KERNEL_LOG(context,
+                           "%s node #%d has invalid flexbuffer in custom "
+                           "options",
+                           kMoeCustomOp, node_index);
+        return std::nullopt;
+      }
       return flexbuffers::GetRoot(
                  static_cast<const uint8_t*>(node->custom_initial_data),
                  node->custom_initial_data_size)

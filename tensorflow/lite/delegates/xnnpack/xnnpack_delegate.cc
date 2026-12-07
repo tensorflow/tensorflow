@@ -7159,6 +7159,16 @@ class Subgraph {
       const TfLiteTensor* tensors, const uint8_t* buffer,
       const size_t buffer_size,
       const std::unordered_map<int, uint32_t>& input_output_tensors) {
+    // The payload comes straight out of the model file, so it is untrusted.
+    if (buffer == nullptr ||
+        !flexbuffers::VerifyBuffer(buffer, buffer_size,
+                                   /*reuse_tracker=*/nullptr)) {
+      TF_LITE_MAYBE_KERNEL_LOG(
+          logging_context,
+          "malformed attributes flexbuffer in odml.sdpa operator #%d",
+          node_index);
+      return kTfLiteError;
+    }
     flexbuffers::Map flexbuffer_map =
         flexbuffers::GetRoot(buffer, buffer_size).AsMap();
     const float* const scale_ptr =

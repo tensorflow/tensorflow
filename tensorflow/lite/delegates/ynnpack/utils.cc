@@ -833,6 +833,12 @@ flexbuffers::Map GetFlexBufferMap(const NodeInfo& node) {
         static_cast<const TfLiteStablehloCompositeParams*>(node.builtin_data);
     if (composite_params->attributes != nullptr &&
         composite_params->attributes_size > 0) {
+      // The payload comes straight out of the model file, so it is untrusted.
+      if (!flexbuffers::VerifyBuffer(composite_params->attributes,
+                                     composite_params->attributes_size,
+                                     /*reuse_tracker=*/nullptr)) {
+        return flexbuffers::Map::EmptyMap();
+      }
       return flexbuffers::GetRoot(composite_params->attributes,
                                   composite_params->attributes_size)
           .AsMap();
@@ -840,6 +846,12 @@ flexbuffers::Map GetFlexBufferMap(const NodeInfo& node) {
   }
   if (node.custom_initial_data != nullptr &&
       node.custom_initial_data_size > 0) {
+    // The payload comes straight out of the model file, so it is untrusted.
+    if (!flexbuffers::VerifyBuffer(
+            reinterpret_cast<const uint8_t*>(node.custom_initial_data),
+            node.custom_initial_data_size, /*reuse_tracker=*/nullptr)) {
+      return flexbuffers::Map::EmptyMap();
+    }
     return flexbuffers::GetRoot(
                reinterpret_cast<const uint8_t*>(node.custom_initial_data),
                node.custom_initial_data_size)

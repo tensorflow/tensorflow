@@ -47,6 +47,13 @@ TfLiteStatus RuntimeBmmPrepare(TfLiteContext* context, TfLiteNode* node) {
 
   bool is_src = false;
   if (node->custom_initial_data != nullptr) {
+    // The payload comes straight out of the model file, so it is untrusted.
+    TF_LITE_ENSURE_MSG(
+        context,
+        flexbuffers::VerifyBuffer(
+            reinterpret_cast<const uint8_t*>(node->custom_initial_data),
+            node->custom_initial_data_size, /*reuse_tracker=*/nullptr),
+        "RuntimeBmm: invalid flexbuffer in custom_initial_data.");
     const flexbuffers::Map flexbuffer_map =
         flexbuffers::GetRoot(
             reinterpret_cast<const uint8_t*>(node->custom_initial_data),
@@ -91,6 +98,13 @@ TfLiteStatus RuntimeBmmEval(TfLiteContext* context, TfLiteNode* node) {
 
   bool is_src = false;
   if (node->custom_initial_data != nullptr) {
+    // The payload comes straight out of the model file, so it is untrusted.
+    TF_LITE_ENSURE_MSG(
+        context,
+        flexbuffers::VerifyBuffer(
+            reinterpret_cast<const uint8_t*>(node->custom_initial_data),
+            node->custom_initial_data_size, /*reuse_tracker=*/nullptr),
+        "RuntimeBmm: invalid flexbuffer in custom_initial_data.");
     const flexbuffers::Map flexbuffer_map =
         flexbuffers::GetRoot(
             reinterpret_cast<const uint8_t*>(node->custom_initial_data),

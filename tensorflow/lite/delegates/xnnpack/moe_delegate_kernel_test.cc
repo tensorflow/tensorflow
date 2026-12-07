@@ -157,16 +157,21 @@ class MoeNodeBuilder {
     outputs_.push_back(next_tensor_++);
   }
 
-  void SetCustomData(const std::vector<uint8_t>& data) {
-    custom_data_.assign(data.begin(), data.end());
+  void SetCustomData(std::vector<uint8_t> data) {
+    custom_data_ = std::move(data);
+  }
+
+  void CorruptCustomDataByteWidth() {
+    ASSERT_FALSE(custom_data_.empty());
+    custom_data_.back() = 0xF0;
   }
 
   void Finish() {
     interpreter_->SetInputs(inputs_);
     interpreter_->SetOutputs(outputs_);
-    interpreter_->AddNodeWithParameters(inputs_, outputs_, custom_data_.data(),
-                                        custom_data_.size(), nullptr,
-                                        &registration_);
+    interpreter_->AddNodeWithParameters(
+        inputs_, outputs_, reinterpret_cast<const char*>(custom_data_.data()),
+        custom_data_.size(), nullptr, &registration_);
   }
 
   // Adds a constant tensor holding `bytes` without making it a node input, so
@@ -227,7 +232,7 @@ class MoeNodeBuilder {
   TfLiteRegistration registration_;
   std::vector<int> inputs_;
   std::vector<int> outputs_;
-  std::vector<char> custom_data_;
+  std::vector<uint8_t> custom_data_;
   // Backing storage for the constant tensors, which are referenced rather than
   // copied by the interpreter.
   std::vector<std::vector<char>> buffers_;
@@ -271,6 +276,14 @@ void BuildInt8Moe(MoeNodeBuilder& builder, int gate_scales, int ff1_scales,
   builder.SetCustomData(
       MoeCustomData("int8", activation, gate_softcap, up_softcap));
   builder.Finish();
+}
+
+TEST(MoeDelegateKernelIsSupportedTest, RejectsCorruptedCustomOptions) {
+  MoeNodeBuilder builder;
+  BuildInt8Moe(builder, kGateFf1Rows, kGateFf1Rows, kLinearRows);
+  builder.CorruptCustomDataByteWidth();
+
+  EXPECT_EQ(builder.IsSupported(), kTfLiteError);
 }
 
 TEST(MoeDelegateKernelIsSupportedTest, AcceptsPerChannelScales) {
