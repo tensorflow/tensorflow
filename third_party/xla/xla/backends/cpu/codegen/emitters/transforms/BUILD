@@ -106,3 +106,29 @@ cc_library(
         "@llvm-project//mlir:VectorUtils",
     ],
 )
+
+gentbl_cc_library(
+    name = "lower_standard_to_llvm_inc_gen",
+    compatible_with = get_compatible_with_portable(),
+    tbl_outs = {"lower_standard_to_llvm.h.inc": [
+        "-gen-pass-decls",
+        "-name=XlaCpuLowerStandardToLLVM",
+    ]},
+    tblgen = "@llvm-project//mlir:mlir-tblgen",
+    td_file = "lower_standard_to_llvm.td",
+    visibility = ["//visibility:private"],
+    deps = ["@llvm-project//mlir:PassBaseTdFiles"],
+)
+
+cc_library(
+    name = "lower_standard_to_llvm_pass",
+    srcs = ["lower_standard_to_llvm.cc"],
+    hdrs = ["lower_standard_to_llvm.h"],
+    deps = [
+        ":lower_standard_to_llvm_inc_gen",
+        "//xla/codegen/emitters/transforms:lower_to_llvm_common",
+        "@llvm-project//mlir:FuncDialect",
+        "@llvm-project//mlir:Pass",
+        "@llvm-project//mlir:Support",
+    ],
+)

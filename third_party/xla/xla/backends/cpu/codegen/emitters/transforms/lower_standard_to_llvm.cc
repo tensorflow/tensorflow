@@ -13,26 +13,24 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "xla/codegen/emitters/transforms/lower_to_llvm_cpu.h"
+#include "xla/backends/cpu/codegen/emitters/transforms/lower_standard_to_llvm.h"
 
-#include "mlir/Dialect/Func/IR/FuncOps.h"  // IWYU pragma: keep, needed by lower_to_llvm_cpu.h.inc.
-#include "mlir/Pass/Pass.h"
+#include "mlir/Dialect/Func/IR/FuncOps.h"  // IWYU pragma: keep, needed by lower_standard_to_llvm.h.inc.
 #include "mlir/Support/LLVM.h"
 #include "xla/codegen/emitters/transforms/lower_to_llvm_common.h"
 
-namespace xla {
-namespace emitters {
+namespace xla::cpu {
 
-#define GEN_PASS_DEF_LOWERTOLLVMCPUPASS
-#include "xla/codegen/emitters/transforms/lower_to_llvm_cpu.h.inc"
+#define GEN_PASS_DEF_LOWERSTANDARDTOLLVMPASS
+#include "xla/backends/cpu/codegen/emitters/transforms/lower_standard_to_llvm.h.inc"
 
 namespace {
 
-class LowerToLLVMCPUPass
-    : public impl::LowerToLLVMCPUPassBase<LowerToLLVMCPUPass> {
+class LowerStandardToLLVMPass
+    : public impl::LowerStandardToLLVMPassBase<LowerStandardToLLVMPass> {
  public:
   void runOnOperation() override {
-    if (mlir::failed(LowerToLLVM(getOperation()))) {
+    if (mlir::failed(emitters::LowerToLLVM(getOperation()))) {
       signalPassFailure();
     }
   }
@@ -40,5 +38,4 @@ class LowerToLLVMCPUPass
 
 }  // namespace
 
-}  // namespace emitters
-}  // namespace xla
+}  // namespace xla::cpu

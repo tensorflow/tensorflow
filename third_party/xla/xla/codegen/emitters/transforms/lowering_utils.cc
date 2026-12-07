@@ -20,37 +20,19 @@ limitations under the License.
 #include "llvm/ADT/APFloat.h"
 #include "llvm/Support/MathExtras.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
-#include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinAttributeInterfaces.h"
+#include "mlir/IR/BuiltinAttributes.h"
+#include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/BuiltinTypeInterfaces.h"
+#include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/Location.h"
-#include "mlir/IR/Operation.h"
+#include "mlir/IR/Types.h"
+#include "mlir/IR/Value.h"
 #include "mlir/Support/LLVM.h"
-#include "xla/tsl/platform/logging.h"
 
 namespace xla {
 namespace emitters {
-
-void EnsureAMDGPUAllocasUseAS5(mlir::Operation* operation) {
-  operation->walk([](mlir::LLVM::AllocaOp alloca) {
-    auto ptr_type =
-        mlir::cast<mlir::LLVM::LLVMPointerType>(alloca.getResult().getType());
-    // Check if address space is 0 (default/generic)
-    if (ptr_type.getAddressSpace() == 0) {
-      mlir::OpBuilder builder(alloca);
-      // Create new alloca in address space 5
-      auto new_ptr_type =
-          mlir::LLVM::LLVMPointerType::get(builder.getContext(), 5);
-      auto new_alloca = builder.create<mlir::LLVM::AllocaOp>(
-          alloca.getLoc(), new_ptr_type, alloca.getElemType(),
-          alloca.getArraySize(), alloca.getAlignment().value_or(0));
-      alloca.replaceAllUsesWith(new_alloca.getResult());
-      alloca.erase();
-    }
-  });
-  VLOG(3) << "Ensured AMDGPU allocas use address space 5";
-}
 
 namespace {
 

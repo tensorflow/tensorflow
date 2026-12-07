@@ -35,8 +35,8 @@ limitations under the License.
 #include "mlir/IR/SymbolTable.h"
 #include "mlir/Pass/PassManager.h"
 #include "mlir/Support/LLVM.h"
+#include "xla/backends/gpu/codegen/emitters/transforms/lower_to_llvm.h"
 #include "xla/backends/gpu/codegen/emitters/transforms/passes.h"
-#include "xla/codegen/emitters/transforms/lower_to_llvm_gpu.h"
 #include "xla/codegen/emitters/transforms/passes.h"
 #include "xla/status_macros.h"
 #include "xla/stream_executor/device_description.h"
@@ -67,7 +67,8 @@ absl::Status LowerLauncherModuleToLlvmDialect(
   pm.addPass(emitters::createSimplifyAffinePass());
   pm.addPass(createConvertIndexTypePass());
   pm.addPass(mlir::createSCFToControlFlowPass());
-  pm.addPass(emitters::createLowerToLLVMGPUPass(device_info));
+  pm.addPass(createLowerToLLVMPass(device_info.gpu_compute_capability(),
+                                   device_info.threads_per_warp()));
   pm.addPass(mlir::createReconcileUnrealizedCastsPass());
   tsl::StatusScopedDiagnosticHandler diagnostic_handler(
       launcher_module.getContext());

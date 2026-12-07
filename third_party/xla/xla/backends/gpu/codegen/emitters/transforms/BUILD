@@ -132,3 +132,50 @@ cc_library(
         "@triton//:TritonDialects",
     ],
 )
+
+gentbl_cc_library(
+    name = "lower_to_llvm_inc_gen",
+    compatible_with = get_compatible_with_portable(),
+    tbl_outs = {"lower_to_llvm.h.inc": [
+        "-gen-pass-decls",
+        "-name=GpuLowerToLLVM",
+    ]},
+    tblgen = "@llvm-project//mlir:mlir-tblgen",
+    td_file = "lower_to_llvm.td",
+    visibility = ["//visibility:private"],
+    deps = ["@llvm-project//mlir:PassBaseTdFiles"],
+)
+
+cc_library(
+    name = "lower_to_llvm_pass",
+    srcs = ["lower_to_llvm.cc"],
+    hdrs = ["lower_to_llvm.h"],
+    deps = [
+        ":lower_to_llvm_inc_gen",
+        "//xla/codegen/emitters/transforms:lower_to_llvm_common",
+        "//xla/stream_executor:device_description",
+        "//xla/stream_executor:device_description_proto_cc",
+        "//xla/stream_executor/rocm:rocm_compute_capability",
+        "@com_google_absl//absl/log",
+        "@com_google_absl//absl/log:check",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings:str_format",
+        "@com_google_protobuf//:protobuf",
+        "@llvm-project//llvm:Support",
+        "@llvm-project//mlir:AMDGPUDialect",
+        "@llvm-project//mlir:AMDGPUToROCDL",
+        "@llvm-project//mlir:FuncDialect",
+        "@llvm-project//mlir:GPUToLLVMSPVTransforms",
+        "@llvm-project//mlir:GPUToNVVMTransforms",
+        "@llvm-project//mlir:GPUToROCDLTransforms",
+        "@llvm-project//mlir:IR",
+        "@llvm-project//mlir:LLVMCommonConversion",
+        "@llvm-project//mlir:LLVMDialect",
+        "@llvm-project//mlir:MathDialect",
+        "@llvm-project//mlir:NVVMDialect",
+        "@llvm-project//mlir:Pass",
+        "@llvm-project//mlir:ROCDLDialect",
+        "@llvm-project//mlir:Support",
+        "@llvm-project//mlir:TransformUtils",
+    ],
+)

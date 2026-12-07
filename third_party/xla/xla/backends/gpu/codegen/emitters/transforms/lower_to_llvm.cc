@@ -13,65 +13,200 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "xla/codegen/emitters/transforms/lower_to_llvm_gpu.h"
+#include "xla/backends/gpu/codegen/emitters/transforms/lower_to_llvm.h"
 
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <utility>
 
+#include "absl/log/check.h"
+#include "absl/log/log.h"
+#include "absl/status/statusor.h"
+#include "absl/strings/str_format.h"
+#include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/SmallVector.h"
+#include "llvm/ADT/StringRef.h"
 #include "llvm/Support/LogicalResult.h"
 #include "mlir/Conversion/AMDGPUToROCDL/AMDGPUToROCDL.h"
-#include "mlir/Conversion/AffineToStandard/AffineToStandard.h"
-#include "mlir/Conversion/ArithToLLVM/ArithToLLVM.h"
-#include "mlir/Conversion/ComplexToLLVM/ComplexToLLVM.h"
-#include "mlir/Conversion/ControlFlowToLLVM/ControlFlowToLLVM.h"
-#include "mlir/Conversion/FuncToLLVM/ConvertFuncToLLVM.h"
 #include "mlir/Conversion/GPUToLLVMSPV/GPUToLLVMSPVPass.h"
 #include "mlir/Conversion/GPUToNVVM/GPUToNVVMPass.h"
 #include "mlir/Conversion/GPUToROCDL/GPUToROCDLPass.h"
 #include "mlir/Conversion/GPUToROCDL/Runtimes.h"
 #include "mlir/Conversion/LLVMCommon/Pattern.h"
 #include "mlir/Conversion/LLVMCommon/TypeConverter.h"
-#include "mlir/Conversion/MathToLLVM/MathToLLVM.h"
-#include "mlir/Conversion/MemRefToLLVM/MemRefToLLVM.h"
-#include "mlir/Conversion/SCFToControlFlow/SCFToControlFlow.h"
-#include "mlir/Conversion/UBToLLVM/UBToLLVM.h"
-#include "mlir/Conversion/VectorToLLVM/ConvertVectorToLLVM.h"
 #include "mlir/Dialect/AMDGPU/IR/AMDGPUDialectDecl.h"
-#include "mlir/Dialect/Arith/Transforms/Passes.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/Dialect/LLVMIR/LLVMArithOps.h"
 #include "mlir/Dialect/LLVMIR/LLVMAttrs.h"
-#include "mlir/Dialect/LLVMIR/LLVMDialect.h"  // IWYU pragma: keep
+#include "mlir/Dialect/LLVMIR/LLVMCallOps.h"
+#include "mlir/Dialect/LLVMIR/LLVMConstantOps.h"
+#include "mlir/Dialect/LLVMIR/LLVMConversionOps.h"
+#include "mlir/Dialect/LLVMIR/LLVMDialectDecl.h"  // IWYU pragma: keep
+#include "mlir/Dialect/LLVMIR/LLVMFloatIntrinsicOps.h"
+#include "mlir/Dialect/LLVMIR/LLVMMemoryOps.h"
+#include "mlir/Dialect/LLVMIR/LLVMModuleOps.h"
+#include "mlir/Dialect/LLVMIR/LLVMTypes.h"
 #include "mlir/Dialect/LLVMIR/NVVMDialect.h"  // IWYU pragma: keep
 #include "mlir/Dialect/LLVMIR/ROCDLDialect.h"  // IWYU pragma: keep
 #include "mlir/Dialect/LLVMIR/ROCDLTargetInfo.h"
 #include "mlir/Dialect/Math/IR/Math.h"
+#include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinOps.h"
-#include "mlir/IR/BuiltinTypeInterfaces.h"
+#include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/Diagnostics.h"
 #include "mlir/IR/Location.h"
+#include "mlir/IR/OpDefinition.h"
+#include "mlir/IR/Operation.h"
+#include "mlir/IR/OperationSupport.h"
 #include "mlir/IR/PatternMatch.h"
+#include "mlir/IR/SymbolTable.h"
+#include "mlir/IR/Types.h"
+#include "mlir/IR/Value.h"
+#include "mlir/IR/ValueRange.h"
 #include "mlir/Pass/Pass.h"
 #include "mlir/Support/LLVM.h"
+#include "mlir/Support/LogicalResult.h"
 #include "mlir/Transforms/DialectConversion.h"
 #include "google/protobuf/text_format.h"
-#include "xla/codegen/device_spec.h"
 #include "xla/codegen/emitters/transforms/lower_to_llvm_common.h"
-#include "xla/codegen/emitters/transforms/lowering_utils.h"
 #include "xla/stream_executor/device_description.h"
 #include "xla/stream_executor/device_description.pb.h"
-#include "xla/tsl/platform/logging.h"
-#include "tsl/platform/protobuf.h"  // IWYU pragma: keep
+#include "xla/stream_executor/rocm/rocm_compute_capability.h"
 
-namespace xla {
-namespace emitters {
+namespace xla::gpu {
 
-#define GEN_PASS_DEF_LOWERTOLLVMGPUPASS
-#include "xla/codegen/emitters/transforms/lower_to_llvm_gpu.h.inc"
+#define GEN_PASS_DEF_LOWERTOLLVMPASS
+#include "xla/backends/gpu/codegen/emitters/transforms/lower_to_llvm.h.inc"
 
 namespace {
 
 namespace se = ::stream_executor;
+
+// Ensure AMDGPU allocas use address space 5 (private).
+// AMDGPU requires allocas in AS5, but MLIR lowering creates them in AS0.
+void EnsureAMDGPUAllocasUseAS5(mlir::Operation* operation) {
+  operation->walk([](mlir::LLVM::AllocaOp alloca) {
+    auto ptr_type =
+        mlir::cast<mlir::LLVM::LLVMPointerType>(alloca.getResult().getType());
+    // Check if address space is 0 (default/generic)
+    if (ptr_type.getAddressSpace() == 0) {
+      mlir::OpBuilder builder(alloca);
+      // Create new alloca in address space 5
+      auto new_ptr_type =
+          mlir::LLVM::LLVMPointerType::get(builder.getContext(), 5);
+      auto new_alloca = mlir::LLVM::AllocaOp::create(
+          builder, alloca.getLoc(), new_ptr_type, alloca.getElemType(),
+          alloca.getArraySize(), alloca.getAlignment().value_or(0));
+      alloca.replaceAllUsesWith(new_alloca.getResult());
+      alloca.erase();
+    }
+  });
+  VLOG(3) << "Ensured AMDGPU allocas use address space 5";
+}
+
+namespace spirv {
+namespace mm = ::mlir::math;
+namespace ml = ::mlir::LLVM;
+
+template <typename... Ops>
+struct SPIRVMathOps {};
+
+auto getSPIRVMathOps() {
+  return SPIRVMathOps<mm::AcosOp, mm::AcoshOp, mm::AsinOp, mm::AsinhOp,
+                      mm::Atan2Op, mm::AtanOp, mm::AtanhOp, mm::CbrtOp,
+                      mm::CosOp, mm::CoshOp, mm::ErfOp, mm::ExpM1Op, mm::ExpOp,
+                      mm::Log1pOp, mm::LogOp, mm::SinOp, mm::SinhOp, mm::TanOp,
+                      mm::TanhOp>{};
+}
+
+template <typename Op>
+struct OpToSPVFuncCallLowering : public mlir::ConvertOpToLLVMPattern<Op> {
+ public:
+  explicit OpToSPVFuncCallLowering(const mlir::LLVMTypeConverter& converter,
+                                   mlir::StringRef base)
+      : mlir::ConvertOpToLLVMPattern<Op>(converter, 1), base(base) {}
+
+  mlir::LogicalResult matchAndRewrite(
+      Op op, typename Op::Adaptor adaptor,
+      mlir::ConversionPatternRewriter& rewriter) const override {
+    mlir::Type result_type = op->getResultTypes().front();
+    mlir::SmallVector<mlir::Value> operands;
+
+    bool can_lower =
+        mlir::isa<mlir::BFloat16Type, mlir::Float16Type, mlir::Float32Type,
+                  mlir::Float64Type>(result_type);
+
+    for (mlir::Value value : adaptor.getOperands()) {
+      can_lower = can_lower && (value.getType() == result_type);
+      if (value.getType().getIntOrFloatBitWidth() < 32) {
+        value = mlir::LLVM::FPExtOp::create(
+            rewriter, value.getLoc(),
+            mlir::Float32Type::get(rewriter.getContext()), value);
+      }
+      operands.push_back(value);
+    }
+
+    if (!can_lower) {
+      return rewriter.notifyMatchFailure(
+          op, " expected BF16, F16, F32 or F64 result and operand types");
+    }
+
+    mlir::Type new_result_type = operands.front().getType();
+    std::string name =
+        base + (mlir::isa<mlir::Float32Type>(new_result_type) ? "f" : "d");
+
+    auto symbol_table =
+        op->template getParentWithTrait<mlir::OpTrait::SymbolTable>();
+    auto func = mlir::dyn_cast_or_null<ml::LLVMFuncOp>(
+        mlir::SymbolTable::lookupSymbolIn(symbol_table, name));
+    if (!func) {
+      mlir::OpBuilder b(symbol_table->getRegion(0));
+      func = ml::LLVMFuncOp::create(
+          b, symbol_table->getLoc(), name,
+          ml::LLVMFunctionType::get(
+              new_result_type,
+              llvm::to_vector(llvm::map_range(
+                  operands, [](mlir::Value v) { return v.getType(); }))));
+      func.setCConv(ml::cconv::CConv::SPIR_FUNC);
+    }
+    auto call = ml::CallOp::create(rewriter, op->getLoc(), func, operands);
+    call.setCConv(func.getCConv());
+
+    mlir::Value result = call.getResult();
+    if (result_type != new_result_type) {
+      result = mlir::LLVM::FPTruncOp::create(rewriter, op->getLoc(),
+                                             result_type, result);
+    }
+    rewriter.replaceOp(op, result);
+    return mlir::success();
+  }
+
+  const std::string base;
+};
+
+// Lowers single/double precision math ops to SPIR-V OCL driver intrinsics to
+// preserve accuracy, particularly for small-magnitude inputs where generic MLIR
+// lowering may lose precision.
+template <typename Op>
+void populateLLVMSPVMathOpPatterns(mlir::LLVMTypeConverter& converter,
+                                   mlir::RewritePatternSet& patterns) {
+  auto op_name =
+      mlir::OperationName(Op::getOperationName(), &converter.getContext())
+          .stripDialect();
+  auto base =
+      absl::StrFormat("_Z%u__spirv_ocl_%s", op_name.size() + 12, op_name.str());
+  patterns.add<OpToSPVFuncCallLowering<Op>>(converter, base);
+}
+
+template <typename... Ops>
+void populateMathToLLVMSPVConversionPatterns(
+    spirv::SPIRVMathOps<Ops...>, mlir::LLVMTypeConverter& converter,
+    mlir::RewritePatternSet& patterns) {
+  (spirv::populateLLVMSPVMathOpPatterns<Ops>(converter, patterns), ...);
+}
+
+}  // namespace spirv
 
 // ln(2), used to express log(x) = log2(x) * ln(2).
 constexpr double kLn2 = 0.6931471805599453;
@@ -246,35 +381,34 @@ class FmaToLLVM : public mlir::ConvertOpToLLVMPattern<mlir::math::FmaOp> {
   }
 };
 
-class LowerToLLVMGPUPass
-    : public impl::LowerToLLVMGPUPassBase<LowerToLLVMGPUPass> {
+class LowerToLLVMPass : public impl::LowerToLLVMPassBase<LowerToLLVMPass> {
  public:
-  LowerToLLVMGPUPass() = default;
+  using LowerToLLVMPassBase::LowerToLLVMPassBase;
 
-  explicit LowerToLLVMGPUPass(const LowerToLLVMGPUPassOptions& options)
-      : LowerToLLVMGPUPassBase(options) {}
-
-  explicit LowerToLLVMGPUPass(const se::DeviceDescription& device_description)
-      : device_spec_(device_description) {}
+  explicit LowerToLLVMPass(const se::GpuComputeCapability& gpu_cc,
+                           int32_t threads_per_warp)
+      : gpu_cc_(gpu_cc) {
+    threads_per_warp_ = threads_per_warp;
+  }
 
   void runOnOperation() override {
-    if (!gpu_device_info_.empty()) {
-      se::GpuDeviceInfoProto device_info;
-      CHECK(tsl::protobuf::TextFormat::ParseFromString(gpu_device_info_,
-                                                       &device_info));
-      absl::StatusOr<se::DeviceDescription> device_description =
-          se::DeviceDescription::FromProto(device_info);
-      CHECK_OK(device_description.status());
-      *device_spec_.mutable_type() = *device_description;
+    if (!gpu_compute_capability_.empty()) {
+      se::GpuComputeCapabilityProto gpu_cc_proto;
+      CHECK(google::protobuf::TextFormat::ParseFromString(gpu_compute_capability_,
+                                                &gpu_cc_proto));
+      absl::StatusOr<se::GpuComputeCapability> gpu_cc =
+          se::GpuComputeCapability::FromProto(gpu_cc_proto);
+      CHECK_OK(gpu_cc.status());
+      gpu_cc_ = *std::move(gpu_cc);
     }
 
     auto populate_patterns =
         [&](mlir::LLVMTypeConverter& converter,
             mlir::RewritePatternSet& patterns,
             mlir::ConversionTarget& target) -> mlir::LogicalResult {
-      if (device_spec_.IsAmdGpu()) {
-        std::string chipset =
-            device_spec_.gpu().rocm_compute_capability().gfx_version();
+      if (const se::RocmComputeCapability* rocm_cc =
+              gpu_cc_.rocm_compute_capability()) {
+        std::string chipset = rocm_cc->gfx_version();
         llvm::FailureOr<mlir::ROCDL::TargetInfo> targetInfo =
             mlir::ROCDL::TargetInfo::get(chipset);
         if (mlir::failed(targetInfo)) {
@@ -296,9 +430,7 @@ class LowerToLLVMGPUPass
         patterns.add<ExpBF16ToAMDGPU>(converter, benefit);
         // The rest map 1:1 onto native bf16 transcendentals, which only gfx1250
         // has; elsewhere MathToROCDL upcasts to f32 and calls __ocml_*_f32.
-        if (device_spec_.gpu()
-                .rocm_compute_capability()
-                .has_bf16_transcendental_support()) {
+        if (rocm_cc->has_bf16_transcendental_support()) {
           patterns.add<TranscendentalBF16ToAMDGPU<mlir::math::Exp2Op>>(
               converter, "llvm.amdgcn.exp2", benefit);
           patterns.add<TranscendentalBF16ToAMDGPU<mlir::math::SqrtOp>>(
@@ -311,13 +443,11 @@ class LowerToLLVMGPUPass
               converter, "llvm.amdgcn.log", benefit);
         }
         target.addIllegalDialect<mlir::amdgpu::AMDGPUDialect>();
-      } else if (device_spec_.IsIntelGpu()) {
+      } else if (gpu_cc_.IsOneAPI()) {
         // Add sub-group-size attribute to functions.
-        int32_t sub_group_size = device_spec_.gpu().threads_per_warp();
-        mlir::ModuleOp module_op =
-            mlir::dyn_cast<mlir::ModuleOp>(getOperation());
-        if (module_op && sub_group_size > 0) {
-          module_op.walk([sub_group_size](mlir::func::FuncOp func) {
+        if (threads_per_warp_ > 0) {
+          int32_t sub_group_size = threads_per_warp_;
+          getOperation().walk([sub_group_size](mlir::func::FuncOp func) {
             if (!func.getBody().empty()) {
               mlir::OpBuilder b(func.getContext());
               auto sub_group_attr = b.getI32IntegerAttr(sub_group_size);
@@ -337,26 +467,26 @@ class LowerToLLVMGPUPass
       return mlir::success();
     };
 
-    if (mlir::failed(LowerToLLVM(getOperation(), populate_patterns))) {
+    if (mlir::failed(
+            emitters::LowerToLLVM(getOperation(), populate_patterns))) {
       signalPassFailure();
       return;
     }
 
-    if (device_spec_.IsAmdGpu()) {
+    if (gpu_cc_.IsRocm()) {
       EnsureAMDGPUAllocasUseAS5(getOperation());
     }
   }
 
  private:
-  DeviceSpec device_spec_;
+  se::GpuComputeCapability gpu_cc_;
 };
 
 }  // namespace
 
-std::unique_ptr<::mlir::Pass> createLowerToLLVMGPUPass(
-    const se::DeviceDescription& device_description) {
-  return std::make_unique<LowerToLLVMGPUPass>(device_description);
+std::unique_ptr<mlir::Pass> createLowerToLLVMPass(
+    const se::GpuComputeCapability& gpu_cc, int32_t threads_per_warp) {
+  return std::make_unique<LowerToLLVMPass>(gpu_cc, threads_per_warp);
 }
 
-}  // namespace emitters
-}  // namespace xla
+}  // namespace xla::gpu

@@ -12,30 +12,21 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
-#ifndef XLA_CODEGEN_EMITTERS_TRANSFORMS_LOWER_TO_LLVM_GPU_H_
-#define XLA_CODEGEN_EMITTERS_TRANSFORMS_LOWER_TO_LLVM_GPU_H_
+#ifndef XLA_BACKENDS_CPU_CODEGEN_EMITTERS_TRANSFORMS_LOWER_STANDARD_TO_LLVM_H_
+#define XLA_BACKENDS_CPU_CODEGEN_EMITTERS_TRANSFORMS_LOWER_STANDARD_TO_LLVM_H_
 
 #include <memory>
-#include <string>
 
 #include "mlir/Pass/Pass.h"
 
-namespace stream_executor {
-class DeviceDescription;
-}  // namespace stream_executor
-
-namespace xla {
-namespace emitters {
+namespace xla::cpu {
 
 #define GEN_PASS_DECL
-#include "xla/codegen/emitters/transforms/lower_to_llvm_gpu.h.inc"
+#include "xla/backends/cpu/codegen/emitters/transforms/lower_standard_to_llvm.h.inc"
 
-std::unique_ptr<mlir::Pass> createLowerToLLVMGPUPass(
-    const stream_executor::DeviceDescription& device_description);
 #define GEN_PASS_REGISTRATION
-#include "xla/codegen/emitters/transforms/lower_to_llvm_gpu.h.inc"
+#include "xla/backends/cpu/codegen/emitters/transforms/lower_standard_to_llvm.h.inc"
 
-}  // namespace emitters
-}  // namespace xla
+}  // namespace xla::cpu
 
-#endif  // XLA_CODEGEN_EMITTERS_TRANSFORMS_LOWER_TO_LLVM_GPU_H_
+#endif  // XLA_BACKENDS_CPU_CODEGEN_EMITTERS_TRANSFORMS_LOWER_STANDARD_TO_LLVM_H_

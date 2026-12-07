@@ -402,8 +402,8 @@ cc_library(
     hdrs = ["nested_kernel_utils.h"],
     deps = [
         "//xla:status_macros",
+        "//xla/backends/gpu/codegen/emitters/transforms:lower_to_llvm_pass",
         "//xla/backends/gpu/codegen/emitters/transforms:passes",
-        "//xla/codegen/emitters/transforms:lower_to_llvm_gpu_pass",
         "//xla/codegen/emitters/transforms:passes",
         "//xla/stream_executor:device_description",
         "//xla/tsl/framework/mlir:status_scoped_diagnostic_handler",

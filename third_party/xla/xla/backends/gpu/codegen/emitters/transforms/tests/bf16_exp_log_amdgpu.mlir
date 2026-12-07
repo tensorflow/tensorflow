@@ -14,19 +14,19 @@
 // =============================================================================
 
 // RUN: emitters_opt %s -split-input-file \
-// RUN:   -xla-lower-to-llvm-gpu="gpu_device_info='rocm_compute_capability {gcn_arch_name: \"gfx90a\"}'" \
+// RUN:   -xla-gpu-lower-to-llvm="gpu_compute_capability='rocm_compute_capability {gcn_arch_name: \"gfx90a\"}'" \
 // RUN:   | FileCheck %s
 // RUN: emitters_opt %s -split-input-file \
-// RUN:   -xla-lower-to-llvm-gpu="gpu_device_info='rocm_compute_capability {gcn_arch_name: \"gfx942\"}'" \
+// RUN:   -xla-gpu-lower-to-llvm="gpu_compute_capability='rocm_compute_capability {gcn_arch_name: \"gfx942\"}'" \
 // RUN:   | FileCheck %s
 // RUN: emitters_opt %s -split-input-file \
-// RUN:   -xla-lower-to-llvm-gpu="gpu_device_info='rocm_compute_capability {gcn_arch_name: \"gfx1100\"}'" \
+// RUN:   -xla-gpu-lower-to-llvm="gpu_compute_capability='rocm_compute_capability {gcn_arch_name: \"gfx1100\"}'" \
 // RUN:   | FileCheck %s
 // RUN: emitters_opt %s -split-input-file \
-// RUN:   -xla-lower-to-llvm-gpu="gpu_device_info='rocm_compute_capability {gcn_arch_name: \"gfx1200\"}'" \
+// RUN:   -xla-gpu-lower-to-llvm="gpu_compute_capability='rocm_compute_capability {gcn_arch_name: \"gfx1200\"}'" \
 // RUN:   | FileCheck %s
 // RUN: emitters_opt %s -split-input-file \
-// RUN:   -xla-lower-to-llvm-gpu="gpu_device_info='rocm_compute_capability {gcn_arch_name: \"gfx1250\"}'" \
+// RUN:   -xla-gpu-lower-to-llvm="gpu_compute_capability='rocm_compute_capability {gcn_arch_name: \"gfx1250\"}'" \
 // RUN:   | FileCheck %s
 
 // bf16 exp and log are evaluated with the f32 transcendentals, so the lowering

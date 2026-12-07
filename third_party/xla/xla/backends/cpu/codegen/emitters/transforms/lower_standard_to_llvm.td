@@ -13,30 +13,22 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#ifndef XLA_CODEGEN_EMITTERS_TRANSFORMS_LOWER_TO_LLVM_GPU_TD_
-#define XLA_CODEGEN_EMITTERS_TRANSFORMS_LOWER_TO_LLVM_GPU_TD_
+#ifndef XLA_BACKENDS_CPU_CODEGEN_EMITTERS_TRANSFORMS_LOWER_STANDARD_TO_LLVM_TD_
+#define XLA_BACKENDS_CPU_CODEGEN_EMITTERS_TRANSFORMS_LOWER_STANDARD_TO_LLVM_TD_
 
 include "mlir/Pass/PassBase.td"
 
-def LowerToLLVMGPUPass :
-   Pass<"xla-lower-to-llvm-gpu", "mlir::ModuleOp"> {
-  let summary = "Lowers to LLVM (GPU Version).";
+def LowerStandardToLLVMPass :
+   Pass<"xla-cpu-lower-standard-to-llvm", "mlir::ModuleOp"> {
+  let summary = "Lowers standard dialects to LLVM (CPU Version).";
 
   let description = [{
-    Lowers the rest to LLVM (GPU Version)
+    Lowers the remaining standard dialects to LLVM (CPU Version).
   }];
 
   let dependentDialects = [
     "mlir::func::FuncDialect",
-    "mlir::LLVM::LLVMDialect",
-    "mlir::NVVM::NVVMDialect",
-    "mlir::ROCDL::ROCDLDialect",
-  ];
-
-  let options = [
-    Option<"gpu_device_info_", "gpu_device_info", "std::string", /*default=*/"",
-           "Serialized stream_executor::GPUDeviceInfo proto.">,
   ];
 }
 
-#endif  // XLA_CODEGEN_EMITTERS_TRANSFORMS_LOWER_TO_LLVM_GPU_TD_
+#endif  // XLA_BACKENDS_CPU_CODEGEN_EMITTERS_TRANSFORMS_LOWER_STANDARD_TO_LLVM_TD_
