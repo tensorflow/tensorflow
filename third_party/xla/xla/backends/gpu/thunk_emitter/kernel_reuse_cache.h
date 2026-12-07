@@ -29,11 +29,11 @@ limitations under the License.
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/mutex.h"
 #include "xla/backends/gpu/codegen/gpu_kernel_spec.h"
+#include "xla/backends/gpu/core/launch_dimensions.h"
 #include "xla/backends/gpu/thunk_emitter/kernel_reuse_cache.pb.h"
 #include "xla/codegen/emitters/kernel_arguments.h"
 #include "xla/future.h"
 #include "xla/hlo/ir/hlo_computation.h"
-#include "xla/service/gpu/launch_dimensions.h"
 #include "xla/stream_executor/gpu/tma_metadata.h"
 
 namespace xla::gpu {

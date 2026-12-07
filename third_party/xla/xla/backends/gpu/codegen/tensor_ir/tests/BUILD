@@ -44,6 +44,7 @@ xla_test(
     ],
     deps = [
         "//xla:xla_proto_cc",
+        "//xla/backends/gpu/core:launch_dimensions",
         "//xla/backends/gpu/runtime:custom_kernel_thunk",
         "//xla/backends/gpu/runtime:gpu_executable",
         "//xla/backends/gpu/runtime:thunk",
@@ -52,7 +53,6 @@ xla_test(
         "//xla/hlo/testlib:verified_hlo_module",
         "//xla/service:dump",
         "//xla/service:executable",
-        "//xla/service/gpu:launch_dimensions",
         "//xla/stream_executor:launch_dim",
         "//xla/tests:xla_internal_test_main",  # fixdeps: keep
         "//xla/tsl/platform:env",

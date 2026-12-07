@@ -17,7 +17,7 @@ syntax = "proto3";
 
 package xla.gpu;
 
-import "xla/service/gpu/launch_dimensions.proto";
+import "xla/backends/gpu/core/launch_dimensions.proto";
 
 option java_outer_classname = "KernelReuseCache";
 option java_multiple_files = true;

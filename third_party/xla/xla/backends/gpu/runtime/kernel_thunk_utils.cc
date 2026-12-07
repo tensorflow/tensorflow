@@ -20,7 +20,7 @@ limitations under the License.
 
 #include "absl/strings/str_format.h"
 #include "absl/strings/string_view.h"
-#include "xla/service/gpu/launch_dimensions.h"
+#include "xla/backends/gpu/core/launch_dimensions.h"
 
 namespace xla::gpu {
 

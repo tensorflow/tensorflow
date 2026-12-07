@@ -117,13 +117,13 @@ def _api_extractor_impl(target, ctx):
         direct_api.append(output)
 
     return [
-        _merge_api_info(ctx.rule.attr.deps if hasattr(ctx.rule.attr, "deps") else [], direct_api = direct_api),
+        _merge_api_info((ctx.rule.attr.deps if hasattr(ctx.rule.attr, "deps") else []) + getattr(ctx.rule.attr, "implementation_deps", []), direct_api = direct_api),
     ]
 
 api_extractor = aspect(
     doc = "Extracts the exported API for the given target and its dependencies.",
     implementation = _api_extractor_impl,
-    attr_aspects = ["deps"],
+    attr_aspects = ["deps", "implementation_deps"],
     provides = [ApiInfo],
     # Currently the Python rules do not correctly advertise their providers.
     # required_providers = [PyInfo],

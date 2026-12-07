@@ -1261,6 +1261,7 @@ xla_test(
         "gpu",
     ],
     deps = [
+        "//xla/backends/gpu/core:launch_dimensions",
         "//xla/backends/gpu/ffi",
         "//xla/ffi",
         "//xla/hlo/builder:xla_computation",
@@ -1271,7 +1272,6 @@ xla_test(
         "//xla/pjrt/plugin/xla_gpu:xla_gpu_client_options",
         "//xla/pjrt/plugin/xla_gpu:xla_gpu_pjrt_client",
         "//xla/service:hlo_module_config",
-        "//xla/service/gpu:launch_dimensions",
         "//xla/service/gpu:stream_executor_util",
         "//xla/stream_executor:kernel",
         "//xla/stream_executor:stream",
