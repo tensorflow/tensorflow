@@ -309,7 +309,15 @@ INSTANTIATE_TEST_SUITE_P(TileAnalysisTestInstantiation, TileAnalysisTest,
                          });
 
 // For tests that assume no multi-output fusion support.
-class SingleOutputFusionTileAnalysisTest : public TileAnalysisTestBase {};
+class SingleOutputFusionTileAnalysisTest : public TileAnalysisTestBase {
+ protected:
+  DebugOptions GetDebugOptionsForTest() const override {
+    DebugOptions debug_options = TileAnalysisTestBase::GetDebugOptionsForTest();
+    debug_options
+        .set_xla_gpu_experimental_enable_same_shape_multi_output_fusion(false);
+    return debug_options;
+  }
+};
 
 // For tests that require enable_triton_multi_output_fusion=true.
 class TritonMultiOutputFusionTileAnalysisTest : public TileAnalysisTestBase {

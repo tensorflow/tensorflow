@@ -433,6 +433,9 @@ TEST_F(TilingSpaceTest, TwoOutputsEqualShapesParallelDims) {
         kind=kLoop, calls=f
     }
   )");
+  module_->mutable_config()
+      .mutable_debug_options()
+      .set_xla_gpu_experimental_enable_same_shape_multi_output_fusion(false);
   auto fusion_adaptor = HloFusionAdaptor::ForInstruction(root);
   EXPECT_THAT(
       TilingSpace::Create(*fusion_adaptor, &mlir_context_),

@@ -211,6 +211,8 @@ ENTRY main {
 
 TEST_F(GpuDefaultBackendPolicyTest, MultiOutputFusionNeedsItsFlag) {
   DebugOptions debug_options = GetDebugOptionsForTest();
+  debug_options.set_xla_gpu_experimental_enable_same_shape_multi_output_fusion(
+      false);
   EXPECT_EQ(GetDefaultBackend(kSameShapeMultiOutputHlo, &debug_options),
             std::nullopt);
   debug_options.set_xla_gpu_experimental_enable_same_shape_multi_output_fusion(
