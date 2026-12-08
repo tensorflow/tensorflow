@@ -18,6 +18,7 @@ load("@bazel_skylib//rules:expand_template.bzl", "expand_template")
 
 # copybara:comment_begin(oss-only)
 load("@llvm_linux_x86_64//:version.bzl", _llvm_version = "VERSION")
+load("@rules_ml_toolchain//cc/libcxx:libcxx_wrapper.bzl", "libcxx_wrapper")
 load("@rules_shell//shell:sh_binary.bzl", "sh_binary")
 load("@xla//third_party/rules_python/python:py_binary.bzl", "py_binary")
 load("@xla//third_party/rules_python/python:py_library.bzl", "py_library")
@@ -172,10 +173,24 @@ diff_test(
     tags = ["not_run:arm"],
 )
 
+# copybara:comment_begin(oss-only)
 sh_binary(
-    name = "parallel_gpu_execute",
+    name = "parallel_gpu_execute_bin",
     srcs = ["parallel_gpu_execute.sh"],
 )
+
+libcxx_wrapper(
+    name = "parallel_gpu_execute",
+    run_under = ":parallel_gpu_execute_bin",
+    tags = [],
+    visibility = ["//visibility:public"],
+)
+# copybara:comment_end_and_uncomment_begin
+# sh_binary(
+# name = "parallel_gpu_execute",
+# srcs = ["parallel_gpu_execute.sh"],
+# )
+# copybara:uncomment_end
 
 # TODO: When upstream rules expose clang-tidy use that instead of explicitly creating one.
 expand_template(
@@ -229,20 +244,41 @@ sh_binary(
     srcs = ["run_clang_tidy.sh"],
 )
 
+# copybara:comment_begin(oss-only)
 sh_binary(
-    name = "asan_wrapper",
+    name = "asan_wrapper_bin",
     srcs = ["asan_wrapper.sh"],
-    data = if_oss([
+    data = [
         "@{}//:bin/llvm-symbolizer".format(_LLVM_REPO_NAME),  # buildifier: disable=platform-specific-binaries
         "@{}//:distro_libs".format(_LLVM_REPO_NAME),  # buildifier: disable=platform-specific-binaries
         "@{}//:rt_asan".format(_LLVM_REPO_NAME),  # buildifier: disable=platform-specific-binaries
-    ]),
+    ],
+    tags = [
+        "manual",
+        "notap",
+    ],
+)
+
+libcxx_wrapper(
+    name = "asan_wrapper",
+    run_under = ":asan_wrapper_bin",
     tags = [
         "manual",
         "notap",
     ],
     visibility = ["//visibility:public"],
 )
+# copybara:comment_end_and_uncomment_begin
+# sh_binary(
+# name = "asan_wrapper",
+# srcs = ["asan_wrapper.sh"],
+# tags = [
+# "manual",
+# "notap",
+# ],
+# visibility = ["//visibility:public"],
+# )
+# copybara:uncomment_end
 
 sh_binary(
     name = "run_asan",
