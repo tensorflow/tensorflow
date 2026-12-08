@@ -335,6 +335,13 @@ TEST(GpuCollectivesTest, CreateSymmetricMemoryOnDifferentComms) {
   ASSERT_OK_AND_ASSIGN(auto comms23,
                        CreateCommunicators(executors.last(2), {kD2, kD3}));
 
+  auto supports_device_comm = [](auto& c) { return c->SupportsDeviceComm(); };
+  if (!absl::c_all_of(comms0123, supports_device_comm) ||
+      !absl::c_all_of(comms01, supports_device_comm) ||
+      !absl::c_all_of(comms23, supports_device_comm)) {
+    GTEST_SKIP() << "GPU communicators do not support symmetric memory";
+  }
+
   ASSERT_OK_AND_ASSIGN(auto allocators, CreateMemoryAllocators(executors));
   ASSERT_OK_AND_ASSIGN(auto allocs_vec, Allocate(allocators, 1024));
   auto allocs = absl::MakeSpan(allocs_vec);

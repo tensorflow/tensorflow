@@ -33,10 +33,10 @@ limitations under the License.
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
 #include "absl/strings/str_join.h"
+#include "absl/synchronization/mutex.h"
 #include "absl/types/span.h"
 #include "rocm/include/hip/hip_runtime.h"
 #include "rocm/include/rccl/rccl.h"
-#include "rocm/rocm_config.h"  // IWYU pragma: keep
 #include "xla/backends/gpu/collectives/cancellation_token.h"
 #include "xla/backends/gpu/collectives/gpu_collectives.h"
 #include "xla/backends/gpu/collectives/gpu_communicator.h"
@@ -114,36 +114,42 @@ absl::StatusOr<std::unique_ptr<RcclCommunicator>> RcclCommunicator::Create(
     // If this RcclCommunicator is synchronous, construct ncclComm_t in the
     // calling thread.
     ABSL_ASSIGN_OR_RETURN(ncclComm_t comm, f());
-    return absl::WrapUnique(
-        new RcclCommunicator(comm, nullptr, std::move(cancel)));
+    return absl::WrapUnique(new RcclCommunicator(
+        std::make_shared<RcclCommState>(comm), nullptr, std::move(cancel)));
   }
 
   // If this RcclCommunicator is asynchronous, then all operations on the
   // underlying ncclComm_t, including its creation, must take place on the
   // single threaded executor.
-  auto executor = std::make_unique<SingleThreadedExecutor>(env);
+  auto executor = std::make_shared<SingleThreadedExecutor>(env);
   ABSL_ASSIGN_OR_RETURN(ncclComm_t comm,
                    MakeFutureOn<ncclComm_t>(*executor, f).Await());
   return absl::WrapUnique(
-      new RcclCommunicator(comm, std::move(executor), std::move(cancel)));
+      new RcclCommunicator(std::make_shared<RcclCommState>(comm),
+                           std::move(executor), std::move(cancel)));
 }
 
 RcclCommunicator::~RcclCommunicator() {
   auto f = [this]() -> absl::Status {
-    if (comm_ == nullptr) {
-      VLOG(1) << "Skipping destruction; null comm_ " << *this;
-      return absl::OkStatus();
-    }
-
     if (aborted_) {
       VLOG(1) << "Skipping destruction; already aborted " << *this;
       return absl::OkStatus();
     }
 
+    // RcclCommunicator::ToString() acquires comm_->mutex, which is not
+    // reentrant, so obtain the description before locking.
+    const std::string description = ToString();
+    absl::MutexLock lock(comm_->mutex);
+    if (comm_->comm == nullptr) {
+      VLOG(1) << "Skipping destruction; null comm " << description;
+      return absl::OkStatus();
+    }
+
     // Note that we intentionally don't call PollUntilDone. Once comm_ has been
     // destroyed, we can no longer safely touch it.
-    VLOG(1) << "Destroy " << *this;
-    return XLA_RCCL_STATUS(ncclCommDestroy(comm_));
+    VLOG(1) << "Destroy " << description;
+    return XLA_RCCL_STATUS(
+        ncclCommDestroy(std::exchange(comm_->comm, nullptr)));
   };
 
   if (absl::Status s = Execute(f).Await(); !s.ok()) {
@@ -164,7 +170,12 @@ absl::Status RcclCommunicator::Abort() {
     aborted_ = true;
     // Note that we intentionally don't call PollUntilDone. Once comm_
     // has been aborted, we can no longer safely touch it.
-    return XLA_RCCL_STATUS(ncclCommAbort(comm_));
+    absl::MutexLock lock(comm_->mutex);
+    ncclComm_t comm = std::exchange(comm_->comm, nullptr);
+    if (comm == nullptr) {
+      return absl::OkStatus();
+    }
+    return XLA_RCCL_STATUS(ncclCommAbort(comm));
   });
 }
 
@@ -176,13 +187,15 @@ absl::Status RcclCommunicator::HealthCheck() const {
     }
 
     ncclResult_t async_err;
-    XLA_RCCL_RETURN_IF_ERROR(ncclCommGetAsyncError(comm_, &async_err));
+    absl::MutexLock lock(comm_->mutex);
+    XLA_RCCL_RETURN_IF_ERROR(ncclCommGetAsyncError(comm_->comm, &async_err));
     if (async_err == ncclSuccess) {
       return absl::OkStatus();
     }
 
     return Internal("%s. Last RCCL error (maybe unrelated): %s",
-                    ncclGetLastError(comm_), ncclGetErrorString(async_err));
+                    ncclGetLastError(comm_->comm),
+                    ncclGetErrorString(async_err));
   });
 }
 
@@ -196,7 +209,8 @@ absl::StatusOr<size_t> RcclCommunicator::NumRanks() const {
     // We intentionally don't call PollUntilDone. ncclCommCount is
     // blocking.
     int32_t count = 0;
-    XLA_RCCL_RETURN_IF_ERROR(ncclCommCount(comm_, &count));
+    absl::MutexLock lock(comm_->mutex);
+    XLA_RCCL_RETURN_IF_ERROR(ncclCommCount(comm_->comm, &count));
     return count;
   });
 }
@@ -311,24 +325,27 @@ absl::Status RcclCommunicator::LaunchAllReduce(
   }
   se::Stream* stream = ToStream(executor);
 
-  VLOG(3) << absl::StreamFormat(
-      "[%d] Launch RCCL AllReduce operation; send_buffer=%p; "
-      "recv_buffer=%p; dtype=%s; count=%d; reduction_kind=%v; comm=%p; "
-      "stream=%p",
-      stream->parent()->device_ordinal(), send_buffer.opaque(),
-      recv_buffer.opaque(), primitive_util::LowercasePrimitiveTypeName(dtype),
-      count, reduction_kind, comm_, stream);
+  {
+    absl::MutexLock lock(comm_->mutex);
+    VLOG(3) << absl::StreamFormat(
+        "[%d] Launch RCCL AllReduce operation; send_buffer=%p; "
+        "recv_buffer=%p; dtype=%s; count=%d; reduction_kind=%v; comm=%p; "
+        "stream=%p",
+        stream->parent()->device_ordinal(), send_buffer.opaque(),
+        recv_buffer.opaque(), primitive_util::LowercasePrimitiveTypeName(dtype),
+        count, reduction_kind, comm_->comm, stream);
 
-  ABSL_ASSIGN_OR_RETURN(
-      ncclDataType_t nccl_dtype,
-      ToNcclDataType(
-          dtype, /*is_reduction_op=*/true,
-          stream->parent()->GetDeviceDescription().rocm_compute_capability()));
+    ABSL_ASSIGN_OR_RETURN(ncclDataType_t nccl_dtype,
+                     ToNcclDataType(dtype, /*is_reduction_op=*/true,
+                                    stream->parent()
+                                        ->GetDeviceDescription()
+                                        .rocm_compute_capability()));
 
-  ABSL_RETURN_IF_ERROR(XLA_RCCL_STATUS(ncclAllReduce(
-      send_buffer.opaque(), recv_buffer.opaque(), ToNcclCount(dtype, count),
-      nccl_dtype, ToNcclReduction(reduction_kind), comm_,
-      AsHipStream(stream))));
+    ABSL_RETURN_IF_ERROR(XLA_RCCL_STATUS(ncclAllReduce(
+        send_buffer.opaque(), recv_buffer.opaque(), ToNcclCount(dtype, count),
+        nccl_dtype, ToNcclReduction(reduction_kind), comm_->comm,
+        AsHipStream(stream))));
+  }
   if (!IsInsideRcclGroupLaunch()) {
     ABSL_RETURN_IF_ERROR(PollUntilDone());
   }
@@ -344,23 +361,26 @@ absl::Status RcclCommunicator::LaunchBroadcast(
   }
   se::Stream* stream = ToStream(executor);
 
-  VLOG(3) << absl::StreamFormat(
-      "[%d] Launch RCCL Broadcast operation; send_buffer=%p; "
-      "recv_buffer=%p; dtype=%s; count=%d; root=%d; comm=%p; "
-      "stream=%p",
-      stream->parent()->device_ordinal(), send_buffer.opaque(),
-      recv_buffer.opaque(), primitive_util::LowercasePrimitiveTypeName(dtype),
-      count, root.value(), comm_, stream);
+  {
+    absl::MutexLock lock(comm_->mutex);
+    VLOG(3) << absl::StreamFormat(
+        "[%d] Launch RCCL Broadcast operation; send_buffer=%p; "
+        "recv_buffer=%p; dtype=%s; count=%d; root=%d; comm=%p; "
+        "stream=%p",
+        stream->parent()->device_ordinal(), send_buffer.opaque(),
+        recv_buffer.opaque(), primitive_util::LowercasePrimitiveTypeName(dtype),
+        count, root.value(), comm_->comm, stream);
 
-  ABSL_ASSIGN_OR_RETURN(
-      ncclDataType_t nccl_dtype,
-      ToNcclDataType(
-          dtype, /*is_reduction_op=*/false,
-          stream->parent()->GetDeviceDescription().rocm_compute_capability()));
+    ABSL_ASSIGN_OR_RETURN(ncclDataType_t nccl_dtype,
+                     ToNcclDataType(dtype, /*is_reduction_op=*/false,
+                                    stream->parent()
+                                        ->GetDeviceDescription()
+                                        .rocm_compute_capability()));
 
-  ABSL_RETURN_IF_ERROR(XLA_RCCL_STATUS(ncclBroadcast(
-      send_buffer.opaque(), recv_buffer.opaque(), ToNcclCount(dtype, count),
-      nccl_dtype, root.value(), comm_, AsHipStream(stream))));
+    ABSL_RETURN_IF_ERROR(XLA_RCCL_STATUS(ncclBroadcast(
+        send_buffer.opaque(), recv_buffer.opaque(), ToNcclCount(dtype, count),
+        nccl_dtype, root.value(), comm_->comm, AsHipStream(stream))));
+  }
   if (!IsInsideRcclGroupLaunch()) {
     ABSL_RETURN_IF_ERROR(PollUntilDone());
   }
@@ -376,24 +396,27 @@ absl::Status RcclCommunicator::LaunchReduce(
   }
   se::Stream* stream = ToStream(executor);
 
-  VLOG(3) << absl::StreamFormat(
-      "[%d] Launch RCCL Reduce operation; send_buffer=%p; "
-      "recv_buffer=%p; dtype=%s; count=%d; reduction_kind=%v; root=%d; "
-      "comm=%p; stream=%p",
-      stream->parent()->device_ordinal(), send_buffer.opaque(),
-      recv_buffer.opaque(), primitive_util::LowercasePrimitiveTypeName(dtype),
-      count, reduction_kind, root.value(), comm_, stream);
+  {
+    absl::MutexLock lock(comm_->mutex);
+    VLOG(3) << absl::StreamFormat(
+        "[%d] Launch RCCL Reduce operation; send_buffer=%p; "
+        "recv_buffer=%p; dtype=%s; count=%d; reduction_kind=%v; root=%d; "
+        "comm=%p; stream=%p",
+        stream->parent()->device_ordinal(), send_buffer.opaque(),
+        recv_buffer.opaque(), primitive_util::LowercasePrimitiveTypeName(dtype),
+        count, reduction_kind, root.value(), comm_->comm, stream);
 
-  ABSL_ASSIGN_OR_RETURN(
-      ncclDataType_t nccl_dtype,
-      ToNcclDataType(
-          dtype, /*is_reduction_op=*/true,
-          stream->parent()->GetDeviceDescription().rocm_compute_capability()));
+    ABSL_ASSIGN_OR_RETURN(ncclDataType_t nccl_dtype,
+                     ToNcclDataType(dtype, /*is_reduction_op=*/true,
+                                    stream->parent()
+                                        ->GetDeviceDescription()
+                                        .rocm_compute_capability()));
 
-  ABSL_RETURN_IF_ERROR(XLA_RCCL_STATUS(ncclReduce(
-      send_buffer.opaque(), recv_buffer.opaque(), ToNcclCount(dtype, count),
-      nccl_dtype, ToNcclReduction(reduction_kind), root.value(), comm_,
-      AsHipStream(stream))));
+    ABSL_RETURN_IF_ERROR(XLA_RCCL_STATUS(ncclReduce(
+        send_buffer.opaque(), recv_buffer.opaque(), ToNcclCount(dtype, count),
+        nccl_dtype, ToNcclReduction(reduction_kind), root.value(), comm_->comm,
+        AsHipStream(stream))));
+  }
   if (!IsInsideRcclGroupLaunch()) {
     ABSL_RETURN_IF_ERROR(PollUntilDone());
   }
@@ -409,24 +432,27 @@ absl::Status RcclCommunicator::LaunchReduceScatter(
   }
   se::Stream* stream = ToStream(executor);
 
-  VLOG(3) << absl::StreamFormat(
-      "[%d] Launch RCCL ReduceScatter operation; send_buffer=%p; "
-      "recv_buffer=%p; dtype=%s; count=%d; reduction_kind=%v; comm=%p; "
-      "stream=%p",
-      stream->parent()->device_ordinal(), send_buffer.opaque(),
-      recv_buffer.opaque(), primitive_util::LowercasePrimitiveTypeName(dtype),
-      count, reduction_kind, comm_, stream);
+  {
+    absl::MutexLock lock(comm_->mutex);
+    VLOG(3) << absl::StreamFormat(
+        "[%d] Launch RCCL ReduceScatter operation; send_buffer=%p; "
+        "recv_buffer=%p; dtype=%s; count=%d; reduction_kind=%v; comm=%p; "
+        "stream=%p",
+        stream->parent()->device_ordinal(), send_buffer.opaque(),
+        recv_buffer.opaque(), primitive_util::LowercasePrimitiveTypeName(dtype),
+        count, reduction_kind, comm_->comm, stream);
 
-  ABSL_ASSIGN_OR_RETURN(
-      ncclDataType_t nccl_dtype,
-      ToNcclDataType(
-          dtype, /*is_reduction_op=*/true,
-          stream->parent()->GetDeviceDescription().rocm_compute_capability()));
+    ABSL_ASSIGN_OR_RETURN(ncclDataType_t nccl_dtype,
+                     ToNcclDataType(dtype, /*is_reduction_op=*/true,
+                                    stream->parent()
+                                        ->GetDeviceDescription()
+                                        .rocm_compute_capability()));
 
-  ABSL_RETURN_IF_ERROR(XLA_RCCL_STATUS(ncclReduceScatter(
-      send_buffer.opaque(), recv_buffer.opaque(), ToNcclCount(dtype, count),
-      nccl_dtype, ToNcclReduction(reduction_kind), comm_,
-      AsHipStream(stream))));
+    ABSL_RETURN_IF_ERROR(XLA_RCCL_STATUS(ncclReduceScatter(
+        send_buffer.opaque(), recv_buffer.opaque(), ToNcclCount(dtype, count),
+        nccl_dtype, ToNcclReduction(reduction_kind), comm_->comm,
+        AsHipStream(stream))));
+  }
   if (!IsInsideRcclGroupLaunch()) {
     ABSL_RETURN_IF_ERROR(PollUntilDone());
   }
@@ -441,22 +467,25 @@ absl::Status RcclCommunicator::LaunchAllGather(
   }
   se::Stream* stream = ToStream(executor);
 
-  VLOG(3) << absl::StreamFormat(
-      "[%d] Launch RCCL AllGather operation; send_buffer=%p; "
-      "recv_buffer=%p; dtype=%s; count=%d; comm=%p; stream=%p",
-      stream->parent()->device_ordinal(), send_buffer.opaque(),
-      recv_buffer.opaque(), primitive_util::LowercasePrimitiveTypeName(dtype),
-      count, comm_, stream);
+  {
+    absl::MutexLock lock(comm_->mutex);
+    VLOG(3) << absl::StreamFormat(
+        "[%d] Launch RCCL AllGather operation; send_buffer=%p; "
+        "recv_buffer=%p; dtype=%s; count=%d; comm=%p; stream=%p",
+        stream->parent()->device_ordinal(), send_buffer.opaque(),
+        recv_buffer.opaque(), primitive_util::LowercasePrimitiveTypeName(dtype),
+        count, comm_->comm, stream);
 
-  ABSL_ASSIGN_OR_RETURN(
-      ncclDataType_t nccl_dtype,
-      ToNcclDataType(
-          dtype, /*is_reduction_op=*/false,
-          stream->parent()->GetDeviceDescription().rocm_compute_capability()));
+    ABSL_ASSIGN_OR_RETURN(ncclDataType_t nccl_dtype,
+                     ToNcclDataType(dtype, /*is_reduction_op=*/false,
+                                    stream->parent()
+                                        ->GetDeviceDescription()
+                                        .rocm_compute_capability()));
 
-  ABSL_RETURN_IF_ERROR(XLA_RCCL_STATUS(ncclAllGather(
-      send_buffer.opaque(), recv_buffer.opaque(), ToNcclCount(dtype, count),
-      nccl_dtype, comm_, AsHipStream(stream))));
+    ABSL_RETURN_IF_ERROR(XLA_RCCL_STATUS(ncclAllGather(
+        send_buffer.opaque(), recv_buffer.opaque(), ToNcclCount(dtype, count),
+        nccl_dtype, comm_->comm, AsHipStream(stream))));
+  }
   if (!IsInsideRcclGroupLaunch()) {
     ABSL_RETURN_IF_ERROR(PollUntilDone());
   }
@@ -476,22 +505,25 @@ absl::Status RcclCommunicator::LaunchAllToAll(
     absl::StrAppendFormat(out, "%p", buffer.opaque());
   };
 
-  VLOG(3) << absl::StreamFormat(
-      "[%d] Launch RCCL AllToAll operation; send_buffers=[%s]; "
-      "recv_buffers=[%s]; dtype=%s; count=%d; comm=%p; stream=%p",
-      stream->parent()->device_ordinal(),
-      absl::StrJoin(send_buffers, ", ", buffer_formatter),
-      absl::StrJoin(recv_buffers, ", ", buffer_formatter),
-      primitive_util::LowercasePrimitiveTypeName(dtype), count, comm_, stream);
-
   if (send_buffers.size() != recv_buffers.size()) {
     return InvalidArgument(
         "Number of send buffers must match number of recv buffers: %d != %d",
         send_buffers.size(), recv_buffers.size());
   }
 
-  int32_t num_ranks;
-  XLA_RCCL_RETURN_IF_ERROR(ncclCommCount(comm_, &num_ranks));
+  int32_t num_ranks = 0;
+  {
+    absl::MutexLock lock(comm_->mutex);
+    VLOG(3) << absl::StreamFormat(
+        "[%d] Launch RCCL AllToAll operation; send_buffers=[%s]; "
+        "recv_buffers=[%s]; dtype=%s; count=%d; comm=%p; stream=%p",
+        stream->parent()->device_ordinal(),
+        absl::StrJoin(send_buffers, ", ", buffer_formatter),
+        absl::StrJoin(recv_buffers, ", ", buffer_formatter),
+        primitive_util::LowercasePrimitiveTypeName(dtype), count, comm_->comm,
+        stream);
+    XLA_RCCL_RETURN_IF_ERROR(ncclCommCount(comm_->comm, &num_ranks));
+  }
 
   if (send_buffers.size() != num_ranks) {
     return InvalidArgument(
@@ -506,16 +538,17 @@ absl::Status RcclCommunicator::LaunchAllToAll(
           stream->parent()->GetDeviceDescription().rocm_compute_capability()));
 
   auto group = [&] {
+    absl::MutexLock lock(comm_->mutex);
     for (size_t i = 0; i < send_buffers.size(); ++i) {
       se::DeviceAddressBase send_buffer = send_buffers[i];
       se::DeviceAddressBase recv_buffer = recv_buffers[i];
 
       XLA_RCCL_RETURN_IF_ERROR(ncclSend(send_buffer.opaque(),
                                         ToNcclCount(dtype, count), nccl_dtype,
-                                        i, comm_, AsHipStream(stream)));
+                                        i, comm_->comm, AsHipStream(stream)));
       XLA_RCCL_RETURN_IF_ERROR(ncclRecv(recv_buffer.opaque(),
                                         ToNcclCount(dtype, count), nccl_dtype,
-                                        i, comm_, AsHipStream(stream)));
+                                        i, comm_->comm, AsHipStream(stream)));
     }
     return absl::OkStatus();
   };
@@ -535,14 +568,18 @@ absl::Status RcclCommunicator::LaunchCollectivePermute(
     absl::StrAppendFormat(out, "%d", rank.value());
   };
 
-  VLOG(3) << absl::StreamFormat(
-      "[%d] Launch RCCL CollectivePermute operation; send_buffer=%p; "
-      "recv_buffer=%p; dtype=%s; source_rank=%s; target_[ranks=%s]; count=%d; "
-      "comm=%p; stream=%p",
-      stream->parent()->device_ordinal(), send_buffer.opaque(),
-      recv_buffer.opaque(), primitive_util::LowercasePrimitiveTypeName(dtype),
-      source_rank ? absl::StrCat(source_rank->value()) : "<empty>",
-      absl::StrJoin(target_ranks, ", ", rank_formatter), count, comm_, stream);
+  {
+    absl::MutexLock lock(comm_->mutex);
+    VLOG(3) << absl::StreamFormat(
+        "[%d] Launch RCCL CollectivePermute operation; send_buffer=%p; "
+        "recv_buffer=%p; dtype=%s; source_rank=%s; target_[ranks=%s]; "
+        "count=%d; comm=%p; stream=%p",
+        stream->parent()->device_ordinal(), send_buffer.opaque(),
+        recv_buffer.opaque(), primitive_util::LowercasePrimitiveTypeName(dtype),
+        source_rank ? absl::StrCat(source_rank->value()) : "<empty>",
+        absl::StrJoin(target_ranks, ", ", rank_formatter), count, comm_->comm,
+        stream);
+  }
 
   ABSL_ASSIGN_OR_RETURN(
       ncclDataType_t nccl_dtype,
@@ -556,16 +593,17 @@ absl::Status RcclCommunicator::LaunchCollectivePermute(
   }
 
   auto group = [&] {
+    absl::MutexLock lock(comm_->mutex);
     if (source_rank) {
       XLA_RCCL_RETURN_IF_ERROR(
           ncclRecv(recv_buffer.opaque(), ToNcclCount(dtype, count), nccl_dtype,
-                   source_rank->value(), comm_, AsHipStream(stream)));
+                   source_rank->value(), comm_->comm, AsHipStream(stream)));
     }
 
     for (RankId target_rank : target_ranks) {
       XLA_RCCL_RETURN_IF_ERROR(
           ncclSend(send_buffer.opaque(), ToNcclCount(dtype, count), nccl_dtype,
-                   target_rank.value(), comm_, AsHipStream(stream)));
+                   target_rank.value(), comm_->comm, AsHipStream(stream)));
     }
 
     return absl::OkStatus();
@@ -583,22 +621,25 @@ absl::Status RcclCommunicator::LaunchSend(se::DeviceAddressBase send_buffer,
   }
   se::Stream* stream = ToStream(executor);
 
-  VLOG(3) << absl::StreamFormat(
-      "[%d] Launch RCCL Send operation; send_buffer=%p; dtype=%s; "
-      "count=%d; peer=%d; comm=%p; stream=%p",
-      stream->parent()->device_ordinal(), send_buffer.opaque(),
-      primitive_util::LowercasePrimitiveTypeName(dtype), count, peer.value(),
-      comm_, stream);
+  {
+    absl::MutexLock lock(comm_->mutex);
+    VLOG(3) << absl::StreamFormat(
+        "[%d] Launch RCCL Send operation; send_buffer=%p; dtype=%s; "
+        "count=%d; peer=%d; comm=%p; stream=%p",
+        stream->parent()->device_ordinal(), send_buffer.opaque(),
+        primitive_util::LowercasePrimitiveTypeName(dtype), count, peer.value(),
+        comm_->comm, stream);
 
-  ABSL_ASSIGN_OR_RETURN(
-      ncclDataType_t nccl_dtype,
-      ToNcclDataType(
-          dtype, /*is_reduction_op=*/false,
-          stream->parent()->GetDeviceDescription().rocm_compute_capability()));
+    ABSL_ASSIGN_OR_RETURN(ncclDataType_t nccl_dtype,
+                     ToNcclDataType(dtype, /*is_reduction_op=*/false,
+                                    stream->parent()
+                                        ->GetDeviceDescription()
+                                        .rocm_compute_capability()));
 
-  ABSL_RETURN_IF_ERROR(XLA_RCCL_STATUS(
-      ncclSend(send_buffer.opaque(), ToNcclCount(dtype, count), nccl_dtype,
-               peer.value(), comm_, AsHipStream(stream))));
+    ABSL_RETURN_IF_ERROR(XLA_RCCL_STATUS(
+        ncclSend(send_buffer.opaque(), ToNcclCount(dtype, count), nccl_dtype,
+                 peer.value(), comm_->comm, AsHipStream(stream))));
+  }
   if (!IsInsideRcclGroupLaunch()) {
     ABSL_RETURN_IF_ERROR(PollUntilDone());
   }
@@ -614,22 +655,25 @@ absl::Status RcclCommunicator::LaunchRecv(se::DeviceAddressBase recv_buffer,
   }
   se::Stream* stream = ToStream(executor);
 
-  VLOG(3) << absl::StreamFormat(
-      "[%d] Launch RCCL Recv operation; recv_buffer=%p; dtype=%s; "
-      "count=%d; peer=%d; comm=%p; stream=%p",
-      stream->parent()->device_ordinal(), recv_buffer.opaque(),
-      primitive_util::LowercasePrimitiveTypeName(dtype), count, peer.value(),
-      comm_, stream);
+  {
+    absl::MutexLock lock(comm_->mutex);
+    VLOG(3) << absl::StreamFormat(
+        "[%d] Launch RCCL Recv operation; recv_buffer=%p; dtype=%s; "
+        "count=%d; peer=%d; comm=%p; stream=%p",
+        stream->parent()->device_ordinal(), recv_buffer.opaque(),
+        primitive_util::LowercasePrimitiveTypeName(dtype), count, peer.value(),
+        comm_->comm, stream);
 
-  ABSL_ASSIGN_OR_RETURN(
-      ncclDataType_t nccl_dtype,
-      ToNcclDataType(
-          dtype, /*is_reduction_op=*/false,
-          stream->parent()->GetDeviceDescription().rocm_compute_capability()));
+    ABSL_ASSIGN_OR_RETURN(ncclDataType_t nccl_dtype,
+                     ToNcclDataType(dtype, /*is_reduction_op=*/false,
+                                    stream->parent()
+                                        ->GetDeviceDescription()
+                                        .rocm_compute_capability()));
 
-  ABSL_RETURN_IF_ERROR(XLA_RCCL_STATUS(
-      ncclRecv(recv_buffer.opaque(), ToNcclCount(dtype, count), nccl_dtype,
-               peer.value(), comm_, AsHipStream(stream))));
+    ABSL_RETURN_IF_ERROR(XLA_RCCL_STATUS(
+        ncclRecv(recv_buffer.opaque(), ToNcclCount(dtype, count), nccl_dtype,
+                 peer.value(), comm_->comm, AsHipStream(stream))));
+  }
   if (!IsInsideRcclGroupLaunch()) {
     ABSL_RETURN_IF_ERROR(PollUntilDone());
   }
@@ -639,25 +683,41 @@ absl::Status RcclCommunicator::LaunchRecv(se::DeviceAddressBase recv_buffer,
 absl::StatusOr<std::unique_ptr<SymmetricMemory>>
 RcclCommunicator::CreateSymmetricMemory(se::DeviceAddressBase addr,
                                         bool symmetric_window) {
-  return RcclSymmetricMemory::Create(comm_, addr);
+  // RCCL requires that all operations on comm_ - including symmetric window
+  // registration - run on the communicator's owning thread (executor_). We
+  // therefore create the symmetric memory on executor_ and pass executor_ to
+  // RcclSymmetricMemory so that window deregistration also runs on the same
+  // thread.
+  return ExecuteAwait<std::unique_ptr<SymmetricMemory>>(
+      [this, addr,
+       symmetric_window]() -> absl::StatusOr<std::unique_ptr<SymmetricMemory>> {
+        if (cancel_->IsCancelled()) {
+          return FailedPrecondition("RcclCommunicator aborted");
+        }
+        return RcclSymmetricMemory::Create(comm_, addr, executor_, *cancel_,
+                                           symmetric_window);
+      });
 }
 
 absl::StatusOr<std::unique_ptr<RegisteredMemory>>
 RcclCommunicator::CreateRegisteredMemory(se::DeviceAddressBase addr) {
-  return RcclRegisteredMemory::Create(comm_, addr);
+  absl::MutexLock lock(comm_->mutex);
+  return RcclRegisteredMemory::Create(comm_->comm, addr);
 }
 
 std::string RcclCommunicator::ToString() const {
   // comm_ should not be "touched" outside of executor_, but we are printing the
   // pointer itself and not touching the value, so this is safe.
-  return absl::StrFormat("RcclCommunicator(ncclComm_t=%p)", comm_);
+  absl::MutexLock lock(comm_->mutex);
+  return absl::StrFormat("RcclCommunicator(ncclComm_t=%p)", comm_->comm);
 }
 
 absl::Status RcclCommunicator::PollUntilDone() const {
   if (cancel_->IsCancelled()) {
     return FailedPrecondition("RcclCommunicator aborted");
   }
-  return ::xla::gpu::PollUntilDone(comm_, *cancel_);
+  absl::MutexLock lock(comm_->mutex);
+  return ::xla::gpu::PollUntilDone(comm_->comm, *cancel_);
 }
 
 Future<> RcclCommunicator::Execute(
