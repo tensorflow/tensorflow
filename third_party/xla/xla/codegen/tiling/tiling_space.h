@@ -271,17 +271,20 @@ class TilingSpace {
       absl::FunctionRef<absl::StatusOr<std::vector<int64_t>>(
           const DimensionInfo&)>;
 
-  // Returns the list of valid tilings for the tiling space, using
-  // `get_tile_sizes_for_dim` to obtain the candidate tile sizes for each
-  // dimension. `get_tile_sizes_for_dim` does not need to return only valid
-  // tile sizes; candidates are filtered against the space's constraints.
-  absl::StatusOr<std::vector<llvm::SmallVector<int64_t, 4>>> GetValidTilings(
-      TileSizesForDimFn get_tile_sizes_for_dim) const;
+  // Returns the list of candidate tilings for the tiling space that pass
+  // constraints, using `get_tile_sizes_for_dim` to obtain the candidate tile
+  // sizes for each dimension. `get_tile_sizes_for_dim` does not need to return
+  // only valid tile sizes.
+  //
+  // Each result satisfies the tiling space's constraints, but is not guaranteed
+  // to be accepted by `TiledHloComputation::Tile()`.
+  absl::StatusOr<std::vector<llvm::SmallVector<int64_t, 4>>>
+  GetCandidateTilings(TileSizesForDimFn get_tile_sizes_for_dim) const;
 
-  // Overload of `GetValidTilings` that enumerates all power-of-two tile sizes
-  // up to the dimension size for each dimension.
-  absl::StatusOr<std::vector<llvm::SmallVector<int64_t, 4>>> GetValidTilings()
-      const;
+  // Overload of `GetCandidateTilings` that enumerates all power-of-two tile
+  // sizes up to the dimension size for each dimension.
+  absl::StatusOr<std::vector<llvm::SmallVector<int64_t, 4>>>
+  GetCandidateTilings() const;
 
  private:
   absl::Status InitializeDimensions(

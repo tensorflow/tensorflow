@@ -97,13 +97,13 @@ class TiledHloTest : public HloHardwareIndependentTestBase {
     ABSL_ASSIGN_OR_RETURN(std::unique_ptr<TilingSpace> unconstrained_space,
                      TilingSpace::Create(*fusion_adaptor, &mlir_context_));
     ABSL_ASSIGN_OR_RETURN(TilingList all_tilings,
-                     unconstrained_space->GetValidTilings());
+                     unconstrained_space->GetCandidateTilings());
 
     ABSL_ASSIGN_OR_RETURN(TiledHloComputation symbolic_tiled,
                      TiledHloComputation::Tile(*fusion_adaptor,
                                                unconstrained_space->Clone()));
     ABSL_ASSIGN_OR_RETURN(TilingList candidates,
-                     symbolic_tiled.tiling_space().GetValidTilings());
+                     symbolic_tiled.tiling_space().GetCandidateTilings());
 
     TilingList accepted;
     for (const llvm::SmallVector<int64_t, 4>& tile_sizes : all_tilings) {

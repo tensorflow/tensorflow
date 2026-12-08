@@ -2974,7 +2974,7 @@ TEST_P(RegisterFitConsistencyTest, PreFilterMatchesExactFitCheck) {
                                                    device_info_);
   };
 
-  ASSERT_OK_AND_ASSIGN(auto tilings, tiling_space->GetValidTilings());
+  ASSERT_OK_AND_ASSIGN(auto tilings, tiling_space->GetCandidateTilings());
   const int64_t rank = tilings.front().size();
   const llvm::SmallVector<int64_t, 4> fitting_tile_sizes(rank, 1);
   EXPECT_TRUE(passes_precheck(fitting_tile_sizes));
@@ -2988,7 +2988,7 @@ TEST_P(RegisterFitConsistencyTest, PreFilterMatchesExactFitCheck) {
     llvm::SmallVector<int64_t, 4> tile_sizes =
         xla::xtile::GetPaddedTileSizes(tiling);
     if (!tile(tile_sizes).ok()) {
-      // Not all tilings from `GetValidTilings` can be tiled.
+      // Not all tilings from `GetCandidateTilings` can be tiled.
       continue;
     }
     EXPECT_EQ(passes_check(tile_sizes), passes_precheck(tile_sizes))

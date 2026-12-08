@@ -98,7 +98,7 @@ TEST_F(TiledFusionEmitterTest, EvaluatesMultipleCandidates) {
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<gpu::TilingSpace> tiling_space,
       gpu::TilingSpace::Create(*fusion_adaptor, mlir_context.get()));
-  ASSERT_OK_AND_ASSIGN(auto candidates, tiling_space->GetValidTilings());
+  ASSERT_OK_AND_ASSIGN(auto candidates, tiling_space->GetCandidateTilings());
   EXPECT_GT(candidates.size(), 1);
 }
 

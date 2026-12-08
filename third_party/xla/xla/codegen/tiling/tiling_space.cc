@@ -990,8 +990,9 @@ absl::StatusOr<std::vector<int64_t>> GetPowerOf2TileSizesInRange(
 }
 
 absl::StatusOr<std::vector<llvm::SmallVector<int64_t, 4>>>
-TilingSpace::GetValidTilings(TileSizesForDimFn get_tile_sizes_for_dim) const {
-  std::vector<llvm::SmallVector<int64_t, 4>> valid_tilings = {{}};
+TilingSpace::GetCandidateTilings(
+    TileSizesForDimFn get_tile_sizes_for_dim) const {
+  std::vector<llvm::SmallVector<int64_t, 4>> candidates = {{}};
   for (const DimensionInfo& dim : dimensions_) {
     if (dim.type == DimensionSemantics::kReplica) {
       continue;
@@ -1004,28 +1005,28 @@ TilingSpace::GetValidTilings(TileSizesForDimFn get_tile_sizes_for_dim) const {
       });
     }
     std::vector<llvm::SmallVector<int64_t, 4>> extended_tilings;
-    extended_tilings.reserve(valid_tilings.size() * possible_tile_sizes.size());
-    for (const auto& tiling : valid_tilings) {
+    extended_tilings.reserve(candidates.size() * possible_tile_sizes.size());
+    for (const auto& tiling : candidates) {
       for (int64_t tile_size : possible_tile_sizes) {
         llvm::SmallVector<int64_t, 4> extended_tiling = tiling;
         extended_tiling.push_back(tile_size);
         extended_tilings.push_back(std::move(extended_tiling));
       }
     }
-    valid_tilings = std::move(extended_tilings);
+    candidates = std::move(extended_tilings);
   }
   if (!constraint_.IsAlwaysSatisfied()) {
-    llvm::erase_if(valid_tilings,
+    llvm::erase_if(candidates,
                    [this](const llvm::SmallVector<int64_t, 4>& tiling) {
                      return !IsSatisfiedBy(tiling);
                    });
   }
-  return valid_tilings;
+  return candidates;
 }
 
 absl::StatusOr<std::vector<llvm::SmallVector<int64_t, 4>>>
-TilingSpace::GetValidTilings() const {
-  return GetValidTilings([](const DimensionInfo& dim) {
+TilingSpace::GetCandidateTilings() const {
+  return GetCandidateTilings([](const DimensionInfo& dim) {
     return GetPowerOf2TileSizesInRange(dim.dimension_size);
   });
 }

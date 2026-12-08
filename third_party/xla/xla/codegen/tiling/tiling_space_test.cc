@@ -1267,7 +1267,7 @@ TEST_F(TilingSpaceTest, GetPowerOf2TileSizesInRange) {
                        "Minimum tile size must be positive."));
 }
 
-TEST_F(TilingSpaceTest, GetValidTilings) {
+TEST_F(TilingSpaceTest, GetCandidateTilings) {
   HloInstruction* root = ParseAndGetRoot(R"(
       HloModule m
       add {
@@ -1284,7 +1284,7 @@ TEST_F(TilingSpaceTest, GetValidTilings) {
   auto fusion_adaptor = HloFusionAdaptor::ForInstruction(root);
   ASSERT_OK_AND_ASSIGN(auto tiling_space,
                        TilingSpace::Create(*fusion_adaptor, &mlir_context_));
-  ASSERT_OK_AND_ASSIGN(auto valid_tilings, tiling_space->GetValidTilings());
+  ASSERT_OK_AND_ASSIGN(auto valid_tilings, tiling_space->GetCandidateTilings());
   EXPECT_THAT(valid_tilings, ElementsAre(ElementsAre(1, 1), ElementsAre(1, 2),
                                          ElementsAre(1, 4), ElementsAre(2, 1),
                                          ElementsAre(2, 2), ElementsAre(2, 4)));
@@ -1293,17 +1293,21 @@ TEST_F(TilingSpaceTest, GetValidTilings) {
   // dimension.
   ASSERT_OK_AND_ASSIGN(
       auto filtered_valid_tilings,
-      tiling_space->GetValidTilings([](const TilingSpace::DimensionInfo& dim) {
-        int64_t min_tile_size =
-            dim.type == TilingSpace::DimensionSemantics::kSequential ? 2 : 1;
-        return GetPowerOf2TileSizesInRange(dim.dimension_size, min_tile_size);
-      }));
+      tiling_space->GetCandidateTilings(
+          [](const TilingSpace::DimensionInfo& dim) {
+            int64_t min_tile_size =
+                dim.type == TilingSpace::DimensionSemantics::kSequential ? 2
+                                                                         : 1;
+            return GetPowerOf2TileSizesInRange(dim.dimension_size,
+                                               min_tile_size);
+          }));
   EXPECT_THAT(filtered_valid_tilings,
               ElementsAre(ElementsAre(1, 2), ElementsAre(1, 4),
                           ElementsAre(2, 2), ElementsAre(2, 4)));
 }
 
-TEST_F(TilingSpaceTest, GetValidTilingsDoesNotTileInexactVariadicReduction) {
+TEST_F(TilingSpaceTest,
+       GetCandidateTilingsDoesNotTileInexactVariadicReduction) {
   auto valid_tilings = [&](absl::string_view type0, absl::string_view type1)
       -> absl::StatusOr<std::vector<llvm::SmallVector<int64_t, 4>>> {
     HloInstruction* root = ParseAndGetRoot(absl::Substitute(R"(
@@ -1332,7 +1336,7 @@ TEST_F(TilingSpaceTest, GetValidTilingsDoesNotTileInexactVariadicReduction) {
     if (!tiling_space.ok()) {
       return tiling_space.status();
     }
-    return (*tiling_space)->GetValidTilings();
+    return (*tiling_space)->GetCandidateTilings();
   };
 
   EXPECT_THAT(valid_tilings("f32", "s32"),
@@ -1732,10 +1736,10 @@ TEST_F(TilingSpaceConstraintsTest, IsSatisfiedByChecksAddedConstraints) {
   EXPECT_FALSE(tiling_space_->IsSatisfiedBy({2, -4}));
 }
 
-TEST_F(TilingSpaceConstraintsTest, GetValidTilingsFiltersByConstraints) {
+TEST_F(TilingSpaceConstraintsTest, GetCandidateTilingsFiltersByConstraints) {
   AddReduceDimDivisibilityConstraints();
 
-  EXPECT_THAT(tiling_space_->GetValidTilings(),
+  EXPECT_THAT(tiling_space_->GetCandidateTilings(),
               IsOkAndHolds(ElementsAre(ElementsAre(1, 1), ElementsAre(1, 2),
                                        ElementsAre(1, 4), ElementsAre(1, 8),
                                        ElementsAre(2, 1), ElementsAre(2, 2),
@@ -1743,16 +1747,16 @@ TEST_F(TilingSpaceConstraintsTest, GetValidTilingsFiltersByConstraints) {
 }
 
 TEST_F(TilingSpaceConstraintsTest,
-       GetValidTilingsWithCallbackFiltersByConstraints) {
+       GetCandidateTilingsWithCallbackFiltersByConstraints) {
   AddReduceDimDivisibilityConstraints();
 
-  EXPECT_THAT(
-      tiling_space_->GetValidTilings([](const TilingSpace::DimensionInfo& dim) {
-        return GetPowerOf2TileSizesInRange(dim.dimension_size,
-                                           /*min_tile_size=*/2);
-      }),
-      IsOkAndHolds(ElementsAre(ElementsAre(2, 2), ElementsAre(2, 4),
-                               ElementsAre(2, 8))));
+  EXPECT_THAT(tiling_space_->GetCandidateTilings(
+                  [](const TilingSpace::DimensionInfo& dim) {
+                    return GetPowerOf2TileSizesInRange(dim.dimension_size,
+                                                       /*min_tile_size=*/2);
+                  }),
+              IsOkAndHolds(ElementsAre(ElementsAre(2, 2), ElementsAre(2, 4),
+                                       ElementsAre(2, 8))));
 }
 
 TEST_F(TilingSpaceConstraintsTest,
@@ -1818,7 +1822,7 @@ TEST_F(TilingSpaceTest, ConstraintsHandleReplicaDimensions) {
 }
 
 TEST_F(TilingSpaceTest,
-       GetValidTilingsHandlesZeroSizedDimensionWithConstraint) {
+       GetCandidateTilingsHandlesZeroSizedDimensionWithConstraint) {
   HloInstruction* root = ParseAndGetRoot(R"hlo(
     HloModule m
     ENTRY e {
@@ -1833,7 +1837,7 @@ TEST_F(TilingSpaceTest,
   tiling_space->AddConstraint(ConstraintExpression(
       {CreateSymbolicConstant(16, &mlir_context_) % v1, Interval{0, 0}}));
 
-  EXPECT_THAT(tiling_space->GetValidTilings(),
+  EXPECT_THAT(tiling_space->GetCandidateTilings(),
               IsOkAndHolds(ElementsAre(ElementsAre(1, 1), ElementsAre(1, 2),
                                        ElementsAre(1, 4), ElementsAre(1, 8))));
 

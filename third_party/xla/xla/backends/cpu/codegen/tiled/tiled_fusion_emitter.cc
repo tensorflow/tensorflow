@@ -348,11 +348,12 @@ absl::StatusOr<ge::TiledHloComputation> GetTiledHloComputation(
   } else if (tiled_dot != nullptr) {
     // Intentionally try only the dot-specific register tile sizes (falling back
     // to the loop emitter if fused ops reject them) rather than enumerating
-    // generic `GetValidTilings()` candidates whose cost model is dot-unaware.
+    // generic `GetCandidateTilings()` candidates whose cost model is
+    // dot-unaware.
     candidates.push_back(
         GetDotTileSizes(fusion, *tiled_dot, *tiling_space, vector_width));
   } else {
-    ABSL_ASSIGN_OR_RETURN(candidates, tiling_space->GetValidTilings());
+    ABSL_ASSIGN_OR_RETURN(candidates, tiling_space->GetCandidateTilings());
   }
 
   // 1. Construct the Symbolic Graph EXACTLY ONCE on the stack/heap.
