@@ -1910,11 +1910,15 @@ absl::Status AlgebraicSimplifierVisitor::HandleBitcastConvert(
     HloInstruction* bitcast) {
   auto operand = bitcast->mutable_operand(0);
 
-  // In a chain of BitcastConverts, only keep the last one.
+  // In a chain of BitcastConverts, only keep the last one if that is valid.
   if (HloOpcode::kBitcastConvert == operand->opcode()) {
-    return ReplaceWithNewInstruction(
-        bitcast, HloInstruction::CreateBitcastConvert(
-                     bitcast->shape(), operand->mutable_operand(0)));
+    absl::StatusOr<Shape> shape = ShapeInference::InferBitcastConvertShape(
+        operand->operand(0)->shape(), bitcast->shape().element_type());
+    if (shape.ok() && ShapeUtil::Compatible(*shape, bitcast->shape())) {
+      return ReplaceWithNewInstruction(
+          bitcast, HloInstruction::CreateBitcastConvert(
+                       bitcast->shape(), operand->mutable_operand(0)));
+    }
   }
 
   ABSL_ASSIGN_OR_RETURN(bool replaced,

@@ -14304,6 +14304,21 @@ TEST_F(AlgebraicSimplifierTest, SimplifyBitcastConvertChain) {
 }
 
 TEST_F(AlgebraicSimplifierTest,
+       DoNotSimplifyBitcastConvertChainWithDifferentBitWidths) {
+  constexpr absl::string_view kModuleStr = R"(
+    HloModule m
+
+    ENTRY test {
+      p0 = s32[2] parameter(0)
+      b1 = s16[2,2] bitcast-convert(p0)
+      ROOT out = u8[2,2,2] bitcast-convert(b1)
+    }
+  )";
+  ASSERT_OK_AND_ASSIGN(auto m, ParseAndReturnVerifiedModule(kModuleStr));
+  EXPECT_FALSE(AlgebraicSimplifier(default_options_).Run(m.get()).value());
+}
+
+TEST_F(AlgebraicSimplifierTest,
        DoNotSimplifyRedundantBitcastConvertWithControlDep) {
   constexpr absl::string_view kModuleStr = R"(
     HloModule m
