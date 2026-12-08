@@ -1060,10 +1060,31 @@ class TfToMlrtPreParallelizationConversionPass
         symbol_table.lookupSymbolIn(module, batch_op.getF()));
     int used_by_tpu = 0;
     int num_in_tensors = batch_op.getInTensors().size();
+    // Returns true if `use` passes the value to `ifrt_call` as an element of
+    // `args` that is not a variable key, i.e. as data sent to the device.
+    // Operands in `static_shapes` do not count.
+    auto is_ifrt_device_input = [](auto ifrt_call, mlir::OpOperand& use) {
+      if (!ifrt_call) return false;
+      const unsigned operand_idx = use.getOperandNumber();
+      if (operand_idx >= ifrt_call.getArgs().size()) return false;
+      for (auto attr : ifrt_call.getVariableArgIndices()) {
+        if (auto int_attr = llvm::dyn_cast_or_null<mlir::IntegerAttr>(attr);
+            int_attr &&
+            int_attr.getInt() == static_cast<int64_t>(operand_idx)) {
+          return false;
+        }
+      }
+      return true;
+    };
     for (auto arg : batched.getArguments()) {
       if (arg.getArgNumber() >= num_in_tensors) continue;
-      for (auto user : arg.getUsers()) {
-        if (llvm::isa<mlir::TF::TPUCompileMlirAndExecuteOp>(user)) {
+      for (mlir::OpOperand& use : arg.getUses()) {
+        mlir::Operation* user = use.getOwner();
+        if (llvm::isa<mlir::TF::TPUCompileMlirAndExecuteOp>(user) ||
+            is_ifrt_device_input(llvm::dyn_cast<mlir::TF::IfrtCallOp>(user),
+                                 use) ||
+            is_ifrt_device_input(
+                llvm::dyn_cast<mlir::TF::AsyncIfrtCallOp>(user), use)) {
           used_by_tpu++;
           break;
         }
