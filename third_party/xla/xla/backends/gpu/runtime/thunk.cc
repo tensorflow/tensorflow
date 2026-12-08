@@ -235,6 +235,8 @@ ThunkKindProto Thunk::KindToProto(Kind kind) {
       return THUNK_KIND_REDUCE_SCATTER;
     case kReplicaId:
       return THUNK_KIND_REPLICA_ID;
+    case kRngGetAndUpdateState:
+      return THUNK_KIND_RNG_GET_AND_UPDATE_STATE;
     case kRngSeed:
       return THUNK_KIND_RNG_SEED;
     case kSend:
@@ -334,6 +336,8 @@ absl::StatusOr<Thunk::Kind> Thunk::KindFromProto(ThunkKindProto kind) {
       return kReduceScatter;
     case THUNK_KIND_REPLICA_ID:
       return kReplicaId;
+    case THUNK_KIND_RNG_GET_AND_UPDATE_STATE:
+      return kRngGetAndUpdateState;
     case THUNK_KIND_RNG_SEED:
       return kRngSeed;
     case THUNK_KIND_SEND:
@@ -398,6 +402,7 @@ absl::StatusOr<Thunk::Kind> Thunk::KindFromProto(ThunkKindProto kind) {
     CASE(kRecv);
     CASE(kReduceScatter);
     CASE(kReplicaId);
+    CASE(kRngGetAndUpdateState);
     CASE(kRngSeed);
     CASE(kSend);
     CASE(kSequential);

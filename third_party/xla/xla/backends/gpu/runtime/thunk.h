@@ -143,6 +143,7 @@ class Thunk {
     kRecv,
     kReduceScatter,
     kReplicaId,
+    kRngGetAndUpdateState,
     kRngSeed,
     kSend,
     kSequential,
