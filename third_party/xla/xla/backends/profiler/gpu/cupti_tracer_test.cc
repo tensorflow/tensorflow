@@ -1199,6 +1199,180 @@ TEST_F(CuptiTracerTest,
   EXPECT_CALL(*raw_mock, CleanUp());
   raw_tracer.Disable();
 }
+
+class CuptiEnvironmentActivityErrorV2Test
+    : public CuptiTracerTest,
+      public ::testing::WithParamInterface<CUptiResult> {};
+
+TEST_P(CuptiEnvironmentActivityErrorV2Test, SkipsEnvironmentAndKeepsKernel) {
+  EXPECT_FALSE(CuptiDisabled());
+
+  const CUptiResult result = GetParam();
+  auto* const subscriber =
+      reinterpret_cast<CUpti_SubscriberHandle>(uintptr_t{1});
+  ::testing::InSequence in_sequence;
+  EXPECT_CALL(*mock_, SubscribeV2(_, _, _))
+      .WillOnce(DoAll(SetArgPointee<0>(subscriber), Return(CUPTI_SUCCESS)));
+  EXPECT_CALL(*mock_, GetTimestampV2(subscriber, _))
+      .WillOnce(SetTimestampAndReturnSuccess(1));
+  ExpectV2ResourceCallbacks(subscriber, /*enable=*/1);
+  ExpectV2KernelCallback(subscriber, /*enable=*/1);
+  EXPECT_CALL(*mock_, ActivityUseSystemThreadIdV2(subscriber))
+      .WillOnce(Return(CUPTI_SUCCESS));
+  EXPECT_CALL(*mock_, ActivityUsePerThreadBufferV2())
+      .WillOnce(Return(CUPTI_SUCCESS));
+  EXPECT_CALL(*mock_, ActivityRegisterCallbacksV2(subscriber, _, _))
+      .WillOnce(Return(CUPTI_SUCCESS));
+  EXPECT_CALL(*mock_,
+              ActivityEnableV2(subscriber, CUPTI_ACTIVITY_KIND_ENVIRONMENT, _))
+      .WillOnce(Return(result));
+  EXPECT_CALL(*mock_, GetResultString(result, _))
+      .WillOnce(Invoke(cupti_wrapper_.get(), &CuptiWrapper::GetResultString));
+  EXPECT_CALL(*mock_,
+              ActivityEnableV2(subscriber, CUPTI_ACTIVITY_KIND_KERNEL, _))
+      .WillOnce(Return(CUPTI_SUCCESS));
+  EXPECT_CALL(*mock_, GetTimestampV2(subscriber, _))
+      .WillOnce(SetTimestampAndReturnSuccess(2));
+  EXPECT_CALL(*mock_, GetTimestampV2(subscriber, _))
+      .WillOnce(SetTimestampAndReturnSuccess(3));
+  ExpectV2ResourceCallbacks(subscriber, /*enable=*/0);
+  ExpectV2KernelCallback(subscriber, /*enable=*/0);
+  EXPECT_CALL(*mock_,
+              ActivityDisableV2(subscriber, CUPTI_ACTIVITY_KIND_ENVIRONMENT, _))
+      .Times(0);
+  EXPECT_CALL(*mock_,
+              ActivityDisableV2(subscriber, CUPTI_ACTIVITY_KIND_KERNEL, _))
+      .WillOnce(Return(CUPTI_SUCCESS));
+  EXPECT_CALL(*mock_, ActivityFlushAll(CUPTI_ACTIVITY_FLAG_FLUSH_FORCED))
+      .WillOnce(Return(CUPTI_SUCCESS));
+  EXPECT_CALL(*mock_, Unsubscribe(subscriber)).WillOnce(Return(CUPTI_SUCCESS));
+
+  CuptiTracerOptions options = KernelTraceOptions();
+  options.activities_selected = {CUPTI_ACTIVITY_KIND_ENVIRONMENT,
+                                 CUPTI_ACTIVITY_KIND_KERNEL};
+  ASSERT_OK(cupti_tracer_->Enable(options, cupti_collector_.get()));
+  DisableProfiling();
+
+  EXPECT_FALSE(CuptiDisabled());
+}
+
+INSTANTIATE_TEST_SUITE_P(NonfatalEnvironmentErrorsV2,
+                         CuptiEnvironmentActivityErrorV2Test,
+                         ::testing::Values(CUPTI_ERROR_NOT_SUPPORTED,
+                                           CUPTI_ERROR_NOT_COMPATIBLE,
+                                           CUPTI_ERROR_INVALID_KIND,
+                                           CUPTI_ERROR_MIG_DEVICE_NOT_SUPPORTED,
+                                           CUPTI_ERROR_UNKNOWN));
+
+class CuptiEnvironmentActivityErrorV1Test
+    : public CuptiTracerTest,
+      public ::testing::WithParamInterface<CUptiResult> {};
+
+TEST_P(CuptiEnvironmentActivityErrorV1Test, SkipsEnvironmentAndKeepsKernel) {
+  EXPECT_FALSE(CuptiDisabled());
+
+  const CUptiResult result = GetParam();
+  auto* const subscriber =
+      reinterpret_cast<CUpti_SubscriberHandle>(uintptr_t{1});
+  const int resource_cb_count = IsCudaNewEnoughForGraphTraceTest() ? 5 : 0;
+  ::testing::InSequence in_sequence;
+  EXPECT_CALL(*mock_, Subscribe(_, _, _))
+      .WillOnce(DoAll(SetArgPointee<0>(subscriber), Return(CUPTI_SUCCESS)));
+  EXPECT_CALL(*mock_,
+              EnableCallback(1, subscriber, CUPTI_CB_DOMAIN_RESOURCE, _))
+      .Times(resource_cb_count)
+      .WillRepeatedly(Return(CUPTI_SUCCESS));
+  EXPECT_CALL(*mock_, EnableCallback(1, subscriber, CUPTI_CB_DOMAIN_DRIVER_API,
+                                     CUPTI_DRIVER_TRACE_CBID_cuLaunchKernel))
+      .WillOnce(Return(CUPTI_SUCCESS));
+  EXPECT_CALL(*mock_, SetThreadIdType(CUPTI_ACTIVITY_THREAD_ID_TYPE_SYSTEM))
+      .WillOnce(Return(CUPTI_SUCCESS));
+  EXPECT_CALL(*mock_, ActivityUsePerThreadBuffer())
+      .WillOnce(Return(CUPTI_SUCCESS));
+  EXPECT_CALL(*mock_, ActivityRegisterCallbacks(_, _))
+      .WillOnce(Return(CUPTI_SUCCESS));
+  EXPECT_CALL(*mock_, ActivityEnable(CUPTI_ACTIVITY_KIND_ENVIRONMENT))
+      .WillOnce(Return(result));
+  EXPECT_CALL(*mock_, GetResultString(result, _))
+      .WillOnce(Invoke(cupti_wrapper_.get(), &CuptiWrapper::GetResultString));
+  EXPECT_CALL(*mock_, ActivityEnable(CUPTI_ACTIVITY_KIND_KERNEL))
+      .WillOnce(Return(CUPTI_SUCCESS));
+  EXPECT_CALL(*mock_,
+              EnableCallback(0, subscriber, CUPTI_CB_DOMAIN_RESOURCE, _))
+      .Times(resource_cb_count)
+      .WillRepeatedly(Return(CUPTI_SUCCESS));
+  EXPECT_CALL(*mock_, EnableCallback(0, subscriber, CUPTI_CB_DOMAIN_DRIVER_API,
+                                     CUPTI_DRIVER_TRACE_CBID_cuLaunchKernel))
+      .WillOnce(Return(CUPTI_SUCCESS));
+  EXPECT_CALL(*mock_, Unsubscribe(subscriber)).WillOnce(Return(CUPTI_SUCCESS));
+  EXPECT_CALL(*mock_, ActivityDisable(CUPTI_ACTIVITY_KIND_ENVIRONMENT))
+      .Times(0);
+  EXPECT_CALL(*mock_, ActivityDisable(CUPTI_ACTIVITY_KIND_KERNEL))
+      .WillOnce(Return(CUPTI_SUCCESS));
+  EXPECT_CALL(*mock_, ActivityFlushAll(CUPTI_ACTIVITY_FLAG_FLUSH_FORCED))
+      .WillOnce(Return(CUPTI_SUCCESS));
+
+  CuptiTracerOptions options = KernelTraceOptions();
+  options.prefer_cupti_v2 = false;
+  options.activities_selected = {CUPTI_ACTIVITY_KIND_ENVIRONMENT,
+                                 CUPTI_ACTIVITY_KIND_KERNEL};
+  ASSERT_OK(cupti_tracer_->Enable(options, cupti_collector_.get()));
+  DisableProfiling();
+
+  EXPECT_FALSE(CuptiDisabled());
+}
+
+INSTANTIATE_TEST_SUITE_P(NonfatalEnvironmentErrorsV1,
+                         CuptiEnvironmentActivityErrorV1Test,
+                         ::testing::Values(CUPTI_ERROR_NOT_SUPPORTED,
+                                           CUPTI_ERROR_NOT_COMPATIBLE,
+                                           CUPTI_ERROR_INVALID_KIND,
+                                           CUPTI_ERROR_MIG_DEVICE_NOT_SUPPORTED,
+                                           CUPTI_ERROR_UNKNOWN));
+
+TEST_F(CuptiTracerTest,
+       FatalKernelActivityErrorStillFailsAfterSkippedEnvironmentActivity) {
+  EXPECT_FALSE(CuptiDisabled());
+
+  auto* const subscriber =
+      reinterpret_cast<CUpti_SubscriberHandle>(uintptr_t{1});
+  ::testing::InSequence in_sequence;
+  EXPECT_CALL(*mock_, SubscribeV2(_, _, _))
+      .WillOnce(DoAll(SetArgPointee<0>(subscriber), Return(CUPTI_SUCCESS)));
+  EXPECT_CALL(*mock_, GetTimestampV2(subscriber, _))
+      .WillOnce(SetTimestampAndReturnSuccess(1));
+  ExpectV2ResourceCallbacks(subscriber, /*enable=*/1);
+  ExpectV2KernelCallback(subscriber, /*enable=*/1);
+  EXPECT_CALL(*mock_, ActivityUseSystemThreadIdV2(subscriber))
+      .WillOnce(Return(CUPTI_SUCCESS));
+  EXPECT_CALL(*mock_, ActivityUsePerThreadBufferV2())
+      .WillOnce(Return(CUPTI_SUCCESS));
+  EXPECT_CALL(*mock_, ActivityRegisterCallbacksV2(subscriber, _, _))
+      .WillOnce(Return(CUPTI_SUCCESS));
+  EXPECT_CALL(*mock_,
+              ActivityEnableV2(subscriber, CUPTI_ACTIVITY_KIND_ENVIRONMENT, _))
+      .WillOnce(Return(CUPTI_ERROR_NOT_COMPATIBLE));
+  EXPECT_CALL(*mock_, GetResultString(CUPTI_ERROR_NOT_COMPATIBLE, _))
+      .WillOnce(Invoke(cupti_wrapper_.get(), &CuptiWrapper::GetResultString));
+  EXPECT_CALL(*mock_,
+              ActivityEnableV2(subscriber, CUPTI_ACTIVITY_KIND_KERNEL, _))
+      .WillOnce(Return(CUPTI_ERROR_INSUFFICIENT_PRIVILEGES));
+  // CuptiErrorManager disables CUPTI and runs its undo stack in LIFO order
+  // (callbacks then subscriber) before CheckActivityEnableResult maps the error
+  // to PermissionDeniedError.
+  EXPECT_CALL(*mock_, GetResultString(CUPTI_ERROR_INSUFFICIENT_PRIVILEGES, _))
+      .WillOnce(Invoke(cupti_wrapper_.get(), &CuptiWrapper::GetResultString));
+  ExpectV2KernelCallback(subscriber, /*enable=*/0);
+  ExpectV2ResourceCallbacks(subscriber, /*enable=*/0);
+  EXPECT_CALL(*mock_, Unsubscribe(subscriber)).WillOnce(Return(CUPTI_SUCCESS));
+
+  CuptiTracerOptions options = KernelTraceOptions();
+  options.activities_selected = {CUPTI_ACTIVITY_KIND_ENVIRONMENT,
+                                 CUPTI_ACTIVITY_KIND_KERNEL};
+  EXPECT_THAT(cupti_tracer_->Enable(options, cupti_collector_.get()),
+              StatusIs(absl::StatusCode::kPermissionDenied));
+  EXPECT_TRUE(CuptiDisabled());
+}
 }  // namespace
 }  // namespace test
 }  // namespace profiler
