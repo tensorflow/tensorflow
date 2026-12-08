@@ -147,6 +147,19 @@ TEST(TrackedDeviceBufferTest, AsShapedBuffer) {
   EXPECT_TRUE(expected_it == expected_buffer_sequence.end());
 }
 
+TEST(TrackedDeviceBufferTest, ForeignMemoryWithoutOnDeleteCallback) {
+  int value = 0;
+  {
+    tsl::AsyncValueRef<RawSEDeviceMemory> foreign =
+        RawSEDeviceMemory::CreateForeign(
+            se::DeviceAddressBase(&value, sizeof(value)),
+            /*on_delete_callback=*/nullptr);
+    EXPECT_EQ(foreign->opaque(), &value);
+  }
+  // Reaching this point means that dropping the last reference did not call the
+  // empty callback.
+}
+
 TEST(TrackedDeviceBufferTest, AsyncSliceSuccess) {
   // Create an unconstructed parent buffer holding ForeignRawSEDeviceMemory.
   auto parent_ref =

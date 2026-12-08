@@ -108,7 +108,11 @@ class ForeignRawSEDeviceMemory : public RawSEDeviceMemory {
       : RawSEDeviceMemory(value),
         on_delete_callback_(std::move(on_delete_callback)) {}
 
-  ~ForeignRawSEDeviceMemory() override { std::move(on_delete_callback_)(); }
+  ~ForeignRawSEDeviceMemory() override {
+    if (on_delete_callback_) {
+      std::move(on_delete_callback_)();
+    }
+  }
 
   void UnsafeReleaseMemory() override {
     LOG(FATAL) << "ForeignRawSEDeviceMemory cannot be donated.";
