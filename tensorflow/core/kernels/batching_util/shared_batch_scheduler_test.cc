@@ -4896,6 +4896,158 @@ TEST_P(SharedBatchSchedulerPriorityAwareTest,
   EXPECT_EQ(queue.ScheduleBatch(), nullptr);
 }
 
+// Returns a split function that fails. If `*consume_task` is true, it first
+// consumes the task, which a split function should not do when it fails, and
+// makes the first of two subtasks, which it gives `subtask_status`.
+SplitFunc FailingSplitFunc(const bool* consume_task,
+                           std::shared_ptr<absl::Status> subtask_status) {
+  return [consume_task, subtask_status](
+             std::unique_ptr<FakeTask>* input_task, int first_output_task_size,
+             int input_batch_size_limit,
+             std::vector<std::unique_ptr<FakeTask>>* output_tasks) {
+    if (*consume_task) {
+      output_tasks->resize(2);
+      (*output_tasks)[0] = std::make_unique<FakeTask>(
+          first_output_task_size, (*input_task)->criticality(),
+          /*done_notification=*/nullptr, subtask_status);
+      input_task->reset();
+    }
+    return absl::InternalError("Split failed");
+  };
+}
+
+// Tests that when the split function fails, the task is not put back in the
+// queue. It is finished with the error if the split function left it.
+// Otherwise, the subtasks that the split function made are finished with the
+// error.
+TEST_P(SharedBatchSchedulerPriorityAwareTest,
+       SplitFailureFinishesTaskOrSubtasks) {
+  if (!enable_input_batch_split()) {
+    return;
+  }
+
+  QueueOptions options = CreatePriorityAwareQueueOptions(
+      /*max_execution_batch_size=*/4, /*batch_timeout_micros=*/0,
+      /*max_queue_depth=*/10);
+  bool consume_task = false;
+  auto subtask_status = std::make_shared<absl::Status>();
+  options.split_input_task_func =
+      FailingSplitFunc(&consume_task, subtask_status);
+  internal::Queue<FakeTask> queue(
+      options, Env::Default(), /*enable_warmup_queue=*/false,
+      [](std::unique_ptr<Batch<FakeTask>> batch) {}, [] {}, [] {});
+
+  auto task_status = std::make_shared<absl::Status>();
+  auto task = std::make_unique<FakeTask>(
+      /*size=*/6, tsl::criticality::Criticality::kCritical,
+      /*done_notification=*/nullptr, task_status);
+  TF_ASSERT_OK(queue.Schedule(&task));
+  EXPECT_EQ(queue.ScheduleBatch(), nullptr);
+  EXPECT_EQ(queue.NumEnqueuedTasks(), 0);
+  EXPECT_EQ(task_status->code(), absl::StatusCode::kInternal);
+
+  consume_task = true;
+  task = std::make_unique<FakeTask>(
+      /*size=*/6, tsl::criticality::Criticality::kCritical);
+  TF_ASSERT_OK(queue.Schedule(&task));
+  EXPECT_EQ(queue.ScheduleBatch(), nullptr);
+  EXPECT_EQ(queue.NumEnqueuedTasks(), 0);
+  EXPECT_EQ(subtask_status->code(), absl::StatusCode::kInternal);
+}
+
+// Tests that when the split function fails for the task at the head of the
+// queue, the batch is filled from the tasks behind it.
+TEST_P(SharedBatchSchedulerPriorityAwareTest,
+       SplitFailureFillsBatchFromTasksBehind) {
+  if (!enable_input_batch_split()) {
+    return;
+  }
+
+  QueueOptions options = CreatePriorityAwareQueueOptions(
+      /*max_execution_batch_size=*/4, /*batch_timeout_micros=*/0,
+      /*max_queue_depth=*/10);
+  const bool consume_task = false;
+  options.split_input_task_func =
+      FailingSplitFunc(&consume_task, /*subtask_status=*/nullptr);
+  internal::Queue<FakeTask> queue(
+      options, Env::Default(), /*enable_warmup_queue=*/false,
+      [](std::unique_ptr<Batch<FakeTask>> batch) {}, [] {}, [] {});
+
+  // The task of the highest priority does not fit in a batch, so the queue
+  // splits it, which fails. The two tasks behind it make up a batch.
+  auto task_status = std::make_shared<absl::Status>();
+  auto task = std::make_unique<FakeTask>(
+      /*size=*/6, tsl::criticality::Criticality::kCriticalPlus,
+      /*done_notification=*/nullptr, task_status);
+  TF_ASSERT_OK(queue.Schedule(&task));
+  for (int i = 0; i < 2; ++i) {
+    task = std::make_unique<FakeTask>(/*size=*/2,
+                                      tsl::criticality::Criticality::kCritical);
+    TF_ASSERT_OK(queue.Schedule(&task));
+  }
+
+  std::unique_ptr<Batch<FakeTask>> batch = queue.ScheduleBatch();
+  EXPECT_EQ(task_status->code(), absl::StatusCode::kInternal);
+  ASSERT_NE(batch, nullptr);
+  EXPECT_EQ(batch->num_tasks(), 2);
+  EXPECT_EQ(batch->size(), 4);
+  queue.ProcessBatch(std::move(batch), /*padding_task=*/{});
+  EXPECT_TRUE(queue.IsEmpty());
+}
+
+// Tests that when the split of a low priority task that is merged into the
+// open batch fails, the task is not dropped. It is finished with the error if
+// the split function left it. Otherwise, the subtasks that the split function
+// made are finished with the error.
+TEST(SharedBatchSchedulerPriorityMergeTest,
+     SplitFailureFinishesTaskOrSubtasks) {
+  bool consume_task = false;
+  auto subtask_status = std::make_shared<absl::Status>();
+  QueueOptions options = CreateQueueOptions(
+      /*max_execution_batch_size=*/4, /*input_batch_size_limit=*/4,
+      /*batch_timeout_micros=*/0, /*max_enqueued_batches=*/2,
+      /*enable_large_batch_splitting=*/true,
+      FailingSplitFunc(&consume_task, subtask_status),
+      /*enable_priority_queue=*/true);
+  options.low_priority_queue_options.max_execution_batch_size = 4;
+  options.low_priority_queue_options.input_batch_size_limit = 4;
+  options.low_priority_queue_options.batch_timeout_micros = 0;
+  options.low_priority_queue_options.max_enqueued_batches = 2;
+  options.mixed_priority_batching_policy =
+      MixedPriorityBatchingPolicy::kPriorityMerge;
+  internal::Queue<FakeTask> queue(
+      options, Env::Default(), /*enable_warmup_queue=*/false,
+      [](std::unique_ptr<Batch<FakeTask>> batch) {}, [] {}, [] {});
+
+  // Schedules a high priority task of size 2 and a low priority task of size
+  // 3 with `low_priority_status`, and forms a batch. The low priority task
+  // does not fit in the space that the high priority task leaves in the batch,
+  // so the queue splits it when it merges it into the batch.
+  auto schedule_tasks_and_process_batch =
+      [&queue](std::shared_ptr<absl::Status> low_priority_status) {
+        auto high_priority_task = std::make_unique<FakeTask>(
+            /*size=*/2, tsl::criticality::Criticality::kCritical);
+        TF_ASSERT_OK(queue.Schedule(&high_priority_task));
+        auto low_priority_task = std::make_unique<FakeTask>(
+            /*size=*/3, tsl::criticality::Criticality::kSheddable,
+            /*done_notification=*/nullptr, std::move(low_priority_status));
+        TF_ASSERT_OK(queue.Schedule(&low_priority_task));
+        std::unique_ptr<Batch<FakeTask>> batch = queue.ScheduleBatch();
+        ASSERT_NE(batch, nullptr);
+        EXPECT_EQ(batch->size(), 2);
+        queue.ProcessBatch(std::move(batch), /*padding_task=*/{});
+        EXPECT_TRUE(queue.IsEmpty());
+      };
+
+  auto task_status = std::make_shared<absl::Status>();
+  schedule_tasks_and_process_batch(task_status);
+  EXPECT_EQ(task_status->code(), absl::StatusCode::kInternal);
+
+  consume_task = true;
+  schedule_tasks_and_process_batch(/*low_priority_status=*/nullptr);
+  EXPECT_EQ(subtask_status->code(), absl::StatusCode::kInternal);
+}
+
 TEST_P(SharedBatchSchedulerPriorityAwareTest, PreventDoubleSplitting) {
   if (!enable_input_batch_split()) {
     return;
