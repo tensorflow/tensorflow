@@ -69,7 +69,7 @@ bool ComputationIsEmptyWithArrayRoot(const HloComputation* computation) {
 
 absl::StatusOr<bool> TryRemoveUnusedConditionalOperands(
     HloComputation* computation,
-    const absl::flat_hash_set<HloInstruction*>& calling_conditionals) {
+    const HloInstructionSet& calling_conditionals) {
   HloInstruction* param = computation->parameter_instruction(0);
   // Do not remove from the root instruction.
   if (param == computation->root_instruction()) {
@@ -681,8 +681,7 @@ absl::StatusOr<bool> ConditionalSimplifier::RunImpl(
   // Try to remove unused conditional operands from branch computations. We need
   // to be careful to adjust *all* calling conditional ops if we do that, so
   // lets collect them first.
-  absl::flat_hash_map<HloComputation*, absl::flat_hash_set<HloInstruction*>>
-      calling_conditionals;
+  absl::flat_hash_map<HloComputation*, HloInstructionSet> calling_conditionals;
   // Keys of calling_conditionals to get a deterministic ordering.
   std::vector<HloComputation*> calling_computationals_vector;
   for (HloInstruction* conditional : conditional_ops) {

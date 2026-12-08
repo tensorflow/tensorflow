@@ -18,6 +18,7 @@ limitations under the License.
 #include <memory>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include <gmock/gmock.h>
 #include "absl/strings/string_view.h"
@@ -39,6 +40,7 @@ namespace xla {
 namespace {
 
 namespace op = xla::testing::opcode_matchers;
+using ::testing::ElementsAre;
 
 class ConditionalSimplifierTest : public HloHardwareIndependentTestBase {
  public:
@@ -670,6 +672,58 @@ ENTRY %entry {
                        ParseAndReturnVerifiedModule(hlo_string));
   ASSERT_OK_AND_ASSIGN(bool changed, ConditionalSimplifier().Run(module.get()));
   EXPECT_FALSE(changed);
+}
+
+TEST_F(ConditionalSimplifierTest, DeterministicUnusedOperandRemovalUserOrder) {
+  constexpr absl::string_view kHloString = R"hlo(
+HloModule deterministic_unused_operand_removal
+
+on_true {
+  arg = (f32[], f32[]) parameter(0)
+  ROOT c = f32[] constant(1)
+}
+
+on_false {
+  arg = (f32[]) parameter(0)
+  ROOT val = f32[] get-tuple-element(arg), index=0
+}
+
+ENTRY main {
+  cond_pred = pred[] parameter(0)
+  a = f32[] parameter(1)
+  b = f32[] parameter(2)
+  shared_tuple = (f32[], f32[]) tuple(a, b)
+  other_tuple = (f32[]) tuple(a)
+  cond0 = f32[] conditional(cond_pred, shared_tuple, other_tuple), true_computation=on_true, false_computation=on_false
+  cond1 = f32[] conditional(cond_pred, shared_tuple, other_tuple), true_computation=on_true, false_computation=on_false
+  keep0 = f32[] get-tuple-element(shared_tuple), index=0
+  keep1 = f32[] get-tuple-element(shared_tuple), index=1
+  ROOT result = (f32[], f32[], f32[], f32[]) tuple(cond0, cond1, keep0, keep1)
+}
+)hlo";
+
+  // Keep multiple modules alive simultaneously so instruction heap addresses
+  // vary across runs.
+  constexpr int kNumModules = 16;
+  std::vector<std::unique_ptr<HloModule>> modules;
+  modules.reserve(kNumModules);
+  for (int i = 0; i < kNumModules; ++i) {
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         ParseAndReturnVerifiedModule(kHloString));
+    ASSERT_OK_AND_ASSIGN(bool changed,
+                         ConditionalSimplifier().Run(module.get()));
+    ASSERT_TRUE(changed);
+
+    const HloInstruction* shared_tuple =
+        FindInstruction(module.get(), "shared_tuple");
+    const HloInstruction* keep0 = FindInstruction(module.get(), "keep0");
+    const HloInstruction* keep1 = FindInstruction(module.get(), "keep1");
+    ASSERT_NE(shared_tuple, nullptr);
+    ASSERT_NE(keep0, nullptr);
+    ASSERT_NE(keep1, nullptr);
+    EXPECT_THAT(shared_tuple->users(), ElementsAre(keep1, keep0));
+    modules.push_back(std::move(module));
+  }
 }
 
 }  // namespace

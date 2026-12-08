@@ -987,7 +987,12 @@ absl::StatusOr<bool> FixupInterveningCopies(
                          annotations_to_remove, pass));
     changed |= changed_annotation_for_copy_movement;
   }
-  for (HloInstruction* instruction : annotations_to_remove) {
+  // Sort by unique id so instruction removal (and operand users_ swap-and-pop)
+  // happens in a deterministic order.
+  std::vector<HloInstruction*> sorted_annotations_to_remove(
+      annotations_to_remove.begin(), annotations_to_remove.end());
+  absl::c_sort(sorted_annotations_to_remove, HloPtrComparator{});
+  for (HloInstruction* instruction : sorted_annotations_to_remove) {
     ABSL_RETURN_IF_ERROR(instruction->parent()->RemoveInstruction(instruction));
   }
   return changed;

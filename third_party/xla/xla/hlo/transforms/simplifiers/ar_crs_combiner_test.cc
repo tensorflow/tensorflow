@@ -24,6 +24,7 @@ limitations under the License.
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
+#include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
 #include "xla/hlo/utils/hlo_matchers.h"
@@ -35,6 +36,7 @@ namespace xla {
 namespace {
 
 namespace op = xla::testing::opcode_matchers;
+using ::testing::ElementsAre;
 
 class ArCrsCombinerTest : public HloHardwareIndependentTestBase {};
 
@@ -1927,6 +1929,58 @@ ENTRY %entrycomp (p: f32[]) -> (f32[]) {
                          /*spmd_partition=*/true);
   ASSERT_OK_AND_ASSIGN(bool changed, combiner.Run(module.get()));
   EXPECT_FALSE(changed);
+}
+
+TEST_F(ArCrsCombinerTest, DeterministicRewriteOrderByChannelId) {
+  constexpr absl::string_view kModuleStr = R"hlo(
+HloModule foobar
+
+%sum.f32 (x: f32[], y: f32[]) -> f32[] {
+  %x = f32[] parameter(0)
+  %y = f32[] parameter(1)
+  ROOT %add = f32[] add(%x, %y)
+}
+
+ENTRY %entrycomp () -> (f32[], f32[], f32[], f32[], f32[], f32[]) {
+  %c = f32[] constant(123)
+  %ar.1 = f32[] all-reduce(%c), replica_groups={{0},{1}}, channel_id=1, to_apply=%sum.f32
+  %ar.2 = f32[] all-reduce(%c), replica_groups={{0},{1}}, channel_id=2, to_apply=%sum.f32
+  %ar.3 = f32[] all-reduce(%c), replica_groups={{0},{1}}, channel_id=3, to_apply=%sum.f32
+  %ar.4 = f32[] all-reduce(%c), replica_groups={{0},{1}}, channel_id=4, to_apply=%sum.f32
+  %ar.5 = f32[] all-reduce(%c), replica_groups={{0},{1}}, channel_id=5, to_apply=%sum.f32
+  %ar.6 = f32[] all-reduce(%c), replica_groups={{0},{1}}, channel_id=6, to_apply=%sum.f32
+  %mul.1 = f32[] multiply(%ar.1, %c)
+  %mul.2 = f32[] multiply(%ar.2, %c)
+  %mul.3 = f32[] multiply(%ar.3, %c)
+  %mul.4 = f32[] multiply(%ar.4, %c)
+  %mul.5 = f32[] multiply(%ar.5, %c)
+  %mul.6 = f32[] multiply(%ar.6, %c)
+  %crs.1 = f32[] all-reduce(%mul.1), replica_groups={{0,1}}, to_apply=%sum.f32, sharding={maximal device=0}
+  %crs.2 = f32[] all-reduce(%mul.2), replica_groups={{0,1}}, to_apply=%sum.f32, sharding={maximal device=0}
+  %crs.3 = f32[] all-reduce(%mul.3), replica_groups={{0,1}}, to_apply=%sum.f32, sharding={maximal device=0}
+  %crs.4 = f32[] all-reduce(%mul.4), replica_groups={{0,1}}, to_apply=%sum.f32, sharding={maximal device=0}
+  %crs.5 = f32[] all-reduce(%mul.5), replica_groups={{0,1}}, to_apply=%sum.f32, sharding={maximal device=0}
+  %crs.6 = f32[] all-reduce(%mul.6), replica_groups={{0,1}}, to_apply=%sum.f32, sharding={maximal device=0}
+  ROOT %tuple = (f32[], f32[], f32[], f32[], f32[], f32[]) tuple(%crs.1, %crs.2, %crs.3, %crs.4, %crs.5, %crs.6)
+}
+)hlo";
+
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<HloModule> module,
+      ParseAndReturnVerifiedModule(kModuleStr, /*replica_count=*/2));
+  ArCrsCombiner combiner(/*num_spatial_partitions=*/2,
+                         /*spmd_partition=*/true);
+  ASSERT_OK_AND_ASSIGN(bool changed, combiner.Run(module.get()));
+  ASSERT_TRUE(changed);
+
+  const HloInstruction* c = FindInstruction(module.get(), "c");
+  ASSERT_NE(c, nullptr);
+  EXPECT_THAT(c->users(), ElementsAre(FindInstruction(module.get(), "mul.6"),
+                                      FindInstruction(module.get(), "mul.5"),
+                                      FindInstruction(module.get(), "mul.4"),
+                                      FindInstruction(module.get(), "mul.3"),
+                                      FindInstruction(module.get(), "mul.2"),
+                                      FindInstruction(module.get(), "mul.1")));
 }
 
 }  // namespace

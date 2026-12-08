@@ -50,6 +50,7 @@ namespace {
 
 namespace op = ::xla::testing::opcode_matchers;
 using ::testing::_;
+using ::testing::ElementsAre;
 using ::testing::Ne;
 using ::testing::NotNull;
 using ::testing::Property;
@@ -3912,6 +3913,74 @@ TEST_F(WhileLoopAllReduceCodeMotionTest,
           chained_rs_module.get()));
   EXPECT_FALSE(chained_rs_changed);
   ASSERT_OK(HloVerifier(false, true).Run(chained_rs_module.get()).status());
+}
+
+TEST_F(WhileLoopAllReduceCodeMotionTest,
+       DeterministicMultipleCallersUserOrder) {
+  constexpr absl::string_view kHloString = R"hlo(
+HloModule multi_caller_determinism
+
+sum {
+  lhs = f32[] parameter(0)
+  rhs = f32[] parameter(1)
+  ROOT add = f32[] add(lhs, rhs)
+}
+
+condition {
+  state = (s32[], f32[4], f32[4]) parameter(0)
+  iter = s32[] get-tuple-element(state), index=0
+  limit = s32[] constant(2)
+  ROOT cmp = pred[] compare(iter, limit), direction=LT
+}
+
+body {
+  state = (s32[], f32[4], f32[4]) parameter(0)
+  iter = s32[] get-tuple-element(state), index=0
+  input = f32[4] get-tuple-element(state), index=1
+  carry = f32[4] get-tuple-element(state), index=2
+  ar = f32[4] all-reduce(input), replica_groups={}, to_apply=sum
+  accumulated = f32[4] add(ar, carry)
+  one = s32[] constant(1)
+  next_iter = s32[] add(iter, one)
+  ROOT result = (s32[], f32[4], f32[4]) tuple(next_iter, input, accumulated)
+}
+
+ENTRY main {
+  iter = s32[] constant(0)
+  input = f32[4] parameter(0)
+  z0 = f32[] constant(0)
+  carry = f32[4] broadcast(z0), dimensions={}
+  init = (s32[], f32[4], f32[4]) tuple(iter, input, carry)
+  loop0 = (s32[], f32[4], f32[4]) while(init), condition=condition, body=body
+  loop1 = (s32[], f32[4], f32[4]) while(init), condition=condition, body=body
+  keep0 = f32[4] get-tuple-element(init), index=1
+  keep1 = f32[4] get-tuple-element(init), index=2
+  ROOT out = ((s32[], f32[4], f32[4]), (s32[], f32[4], f32[4]), f32[4], f32[4])
+      tuple(loop0, loop1, keep0, keep1)
+}
+)hlo";
+
+  // Keep multiple modules alive simultaneously so instruction heap addresses
+  // vary across runs.
+  constexpr int kNumModules = 16;
+  std::vector<std::unique_ptr<HloModule>> modules;
+  modules.reserve(kNumModules);
+  for (int i = 0; i < kNumModules; ++i) {
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         ParseAndReturnVerifiedModule(kHloString));
+    ASSERT_OK_AND_ASSIGN(bool changed,
+                         WhileLoopAllReduceCodeMotion{}.Run(module.get()));
+    ASSERT_TRUE(changed);
+
+    const HloInstruction* init = FindInstruction(module.get(), "init");
+    const HloInstruction* keep0 = FindInstruction(module.get(), "keep0");
+    const HloInstruction* keep1 = FindInstruction(module.get(), "keep1");
+    ASSERT_NE(init, nullptr);
+    ASSERT_NE(keep0, nullptr);
+    ASSERT_NE(keep1, nullptr);
+    EXPECT_THAT(init->users(), ElementsAre(keep1, keep0));
+    modules.push_back(std::move(module));
+  }
 }
 
 }  // namespace
