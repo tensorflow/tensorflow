@@ -1705,7 +1705,6 @@ PjRtCApiClient::CrossHostReceiveBuffers(
 class PjRtCApiAsyncHostToDeviceTransferManager
     : public PjRtClient::AsyncHostToDeviceTransferManager {
  public:
-  ABSL_ATTRIBUTE_NO_SANITIZE_CFI
   PjRtCApiAsyncHostToDeviceTransferManager(
       PjRtCApiClient* client,
       PJRT_AsyncHostToDeviceTransferManager* c_transfer_manager)
@@ -2301,7 +2300,6 @@ PjRtCApiDevice::CreateAsyncTrackingEvent(absl::string_view description) const {
   return std::make_unique<PjRtCApiAsyncTrackingEvent>(api, args.event);
 }
 
-ABSL_ATTRIBUTE_NO_SANITIZE_CFI
 PjRtCApiAsyncTrackingEvent::PjRtCApiAsyncTrackingEvent(
     const PJRT_Api* c_api, PJRT_AsyncTrackingEvent* event)
     : c_api_(c_api), event_(event) {}
@@ -2392,7 +2390,6 @@ absl::string_view PjRtCApiMemorySpace::ToString() const {
 
 // ------------------------------- Executables ---------------------------------
 
-ABSL_ATTRIBUTE_NO_SANITIZE_CFI
 PjRtCApiExecutable::PjRtCApiExecutable(const PJRT_Api* c_api,
                                        PJRT_Executable* executable)
     : c_api_(c_api),
@@ -3794,7 +3791,6 @@ bool PjRtCApiLoadedExecutable::IsDeleted() const {
 
 // ---------------------------------- Buffers ----------------------------------
 
-ABSL_ATTRIBUTE_NO_SANITIZE_CFI
 PjRtCApiBuffer::PjRtCApiBuffer(PjRtCApiClient* client, PJRT_Buffer* buffer)
     : client_(client),
       buffer_(buffer, ::pjrt::MakeBufferDeleter(client->pjrt_c_api())),
@@ -5499,7 +5495,6 @@ absl::StatusOr<std::unique_ptr<PjRtPhaseCompiler>> GetCApiPhaseCompiler() {
   return GetCApiPhaseCompiler(device_types[0]);
 }
 
-ABSL_ATTRIBUTE_NO_SANITIZE_CFI
 PjRtCApiRuntimeAbiVersion::PjRtCApiRuntimeAbiVersion(
     PJRT_RuntimeAbiVersion* c_abi_version, const PJRT_Api* c_api,
     const PJRT_AbiVersion_Extension* extension)
@@ -5579,7 +5574,6 @@ PjRtPlatformId PjRtCApiRuntimeAbiVersion::platform_id() const {
   return args.platform_id;
 }
 
-ABSL_ATTRIBUTE_NO_SANITIZE_CFI
 PjRtCApiExecutableAbiVersion::PjRtCApiExecutableAbiVersion(
     PJRT_ExecutableAbiVersion* c_abi_version, const PJRT_Api* c_api,
     const PJRT_AbiVersion_Extension* extension)
