@@ -2190,6 +2190,98 @@ def _log_prob(self, x):
     expected_info = "Please use model.save"
     self.assertIn(expected_info, report)
 
+  @parameterized.parameters(
+      ["tf.zeros_like(x, optimize=True)", "tf.zeros_like(x)"],
+      ["tf.zeros_like(x, optimize=False)",
+       "tf.compat.v1.zeros_like(x, optimize=False)"],
+      ["tf.zeros_like(x, optimize=1)",
+       "tf.compat.v1.zeros_like(x, optimize=1)"],
+      ["tf.zeros_like(x, optimize=flag)",
+       "tf.compat.v1.zeros_like(x, optimize=flag)"],
+      ["tf.ones_like(x, optimize=True)", "tf.ones_like(x)"],
+      ["tf.ones_like(x, optimize=False)",
+       "tf.compat.v1.ones_like(x, optimize=False)"],
+      ["tf.while_loop(c, b, v, return_same_structure=True)",
+       "tf.while_loop(cond=c, body=b, loop_vars=v)"],
+      ["tf.while_loop(c, b, v, return_same_structure=False)",
+       "tf.compat.v1.while_loop(cond=c, body=b, loop_vars=v, "
+       "return_same_structure=False)"],
+      ["tf.nn.ctc_beam_search_decoder(i, s, merge_repeated=False)",
+       "tf.nn.ctc_beam_search_decoder(inputs=i, sequence_length=s)"],
+      ["tf.nn.ctc_beam_search_decoder(i, s, merge_repeated=True)",
+       "tf.compat.v1.nn.ctc_beam_search_decoder(inputs=i, sequence_length=s, "
+       "merge_repeated=True)"],
+      ["tf.nn.ctc_beam_search_decoder(i, s, merge_repeated=0)",
+       "tf.compat.v1.nn.ctc_beam_search_decoder(inputs=i, sequence_length=s, "
+       "merge_repeated=0)"],
+  )  # pyformat: disable
+  def test_bool_literal_arg_transformers(self, text, expected_text):
+    _, _, errors, new_text = self._upgrade(text)
+    self.assertEqual(expected_text, new_text)
+    self.assertEmpty(errors)
+
+  def test_fractional_pool_deterministic_and_seed(self):
+    for fn in ("tf.nn.fractional_max_pool", "tf.nn.fractional_avg_pool"):
+      text = "%s(v, r, deterministic=True)" % fn
+      expected_text = "%s(value=v, pooling_ratio=r, seed=42)" % fn
+      _, report, errors, new_text = self._upgrade(text)
+      self.assertEqual(expected_text, new_text)
+      self.assertEmpty(errors)
+      self.assertIn("Adding seed=42 to call to %s" % fn, report)
+
+      text = "%s(v, r, deterministic=False)" % fn
+      expected_text = "%s(value=v, pooling_ratio=r)" % fn
+      _, report, errors, new_text = self._upgrade(text)
+      self.assertEqual(expected_text, new_text)
+      self.assertEmpty(errors)
+      self.assertNotIn("Adding seed=42", report)
+
+      text = "%s(v, r, deterministic=False, seed=7)" % fn
+      expected_text = "%s(value=v, pooling_ratio=r, seed=7)" % fn
+      _, report, errors, new_text = self._upgrade(text)
+      self.assertEqual(expected_text, new_text)
+      self.assertEmpty(errors)
+      self.assertNotIn("Adding seed=42", report)
+
+      text = "%s(v, r, deterministic=True, seed=1)" % fn
+      expected_text = "%s(value=v, pooling_ratio=r, seed=1)" % fn
+      _, report, errors, new_text = self._upgrade(text)
+      self.assertEqual(expected_text, new_text)
+      self.assertEqual(1, len(errors))
+      expected_warning = "The deterministic argument is deprecated for %s" % fn
+      self.assertIn(expected_warning, errors[0])
+      self.assertIn(expected_warning, report)
+      self.assertNotIn("%s", report)
+
+      text = "%s(v, r, deterministic=True, seed2=99)" % fn
+      expected_text = "%s(value=v, pooling_ratio=r, seed=42)" % fn
+      _, report, errors, new_text = self._upgrade(text)
+      self.assertEqual(expected_text, new_text)
+      self.assertEmpty(errors)
+      self.assertIn("Adding seed=42 to call to %s" % fn, report)
+
+      text = "%s(v, r, False, False, True)" % fn
+      expected_text = (
+          "%s(value=v, pooling_ratio=r, pseudo_random=False, "
+          "overlapping=False, seed=42)" % fn)
+      _, report, errors, new_text = self._upgrade(text)
+      self.assertEqual(expected_text, new_text)
+      self.assertEmpty(errors)
+      self.assertIn("Adding seed=42 to call to %s" % fn, report)
+
+      text = "%s(v, r, deterministic=flag)" % fn
+      expected_text = "%s(value=v, pooling_ratio=r, seed=42)" % fn
+      _, report, errors, new_text = self._upgrade(text)
+      self.assertEqual(expected_text, new_text)
+      self.assertEmpty(errors)
+      self.assertIn("Adding seed=42 to call to %s" % fn, report)
+
+      text = "%s(v, r, seed2=2)" % fn
+      expected_text = "%s(value=v, pooling_ratio=r)" % fn
+      _, _, errors, new_text = self._upgrade(text)
+      self.assertEqual(expected_text, new_text)
+      self.assertEmpty(errors)
+
 
 class TestUpgradeFiles(test_util.TensorFlowTestCase):
 
