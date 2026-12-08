@@ -26,8 +26,10 @@ limitations under the License.
 #include "absl/status/status_macros.h"
 #include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
+#include "xla/backends/gpu/hlo/transforms/dynamic_slice_fusion.h"
 #include "xla/backends/gpu/runtime/async_thunk.h"
 #include "xla/backends/gpu/runtime/buffer_allocations.h"
+#include "xla/backends/gpu/runtime/dynamic_slice_fusion_v2_thunk.h"
 #include "xla/backends/gpu/runtime/execution_stream_id.h"
 #include "xla/backends/gpu/runtime/gpu_executable.h"
 #include "xla/backends/gpu/runtime/sequential_thunk.h"
@@ -504,6 +506,45 @@ TEST_F(GpuExecutableLocalityDomainTest,
   ASSERT_NE(cuda1->green_context(), nullptr);
   EXPECT_NE(cuda0->green_context()->green_ctx(),
             cuda1->green_context()->green_ctx());
+}
+
+TEST_F(GpuExecutableLocalityDomainTest,
+       DynamicSliceFusionEmbeddedLocalityRegionProvisionsDomainStream) {
+  if (runtime_locality_domain_count() == 0) {
+    GTEST_SKIP() << "Requires a runtime locality domain";
+  }
+
+  TrackingLocalityStreamBorrower borrower(executor_,
+                                          runtime_locality_domain_count());
+  se::Stream* executed_stream = nullptr;
+  ThunkSequence embedded_thunks;
+  AppendLocalityRegion(
+      embedded_thunks, /*thunk_id=*/1, /*domain=*/0,
+      ThunkSequence::Of<CallbackThunk>([&](const Thunk::ExecuteParams& params) {
+        executed_stream = params.stream;
+        return absl::OkStatus();
+      }));
+
+  ThunkSequence thunks = ThunkSequence::Of<DynamicSliceFusionV2Thunk>(
+      ThunkInfoWithId(100), std::vector<DynamicSliceFusion::Parameter>{},
+      std::vector<DynamicSliceFusion::Result>{},
+      std::vector<BufferAllocation::Slice>{},
+      std::vector<BufferAllocation::Slice>{}, std::vector<BufferAllocation>{},
+      std::move(embedded_thunks));
+
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<GpuExecutable> executable,
+      CreateExecutable(std::move(thunks), runtime_locality_domain_count()));
+  ServiceExecutableRunOptions run_options = MakeRunOptions(
+      [&](int device_ordinal, int domain, se::StreamPriority priority) {
+        return borrower.Borrow(device_ordinal, domain, priority);
+      });
+  BufferAllocations allocations = EmptyAllocations();
+
+  ASSERT_OK(executable->ExecuteThunks(allocations, &run_options));
+  EXPECT_EQ(executed_stream, borrower.last_borrowed_stream());
+  EXPECT_EQ(borrower.borrow_count(), 1);
+  EXPECT_THAT(borrower.borrowed_domains(), UnorderedElementsAre(0));
 }
 
 }  // namespace

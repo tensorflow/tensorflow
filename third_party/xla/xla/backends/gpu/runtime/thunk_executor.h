@@ -85,6 +85,10 @@ class ThunkExecutor {
   absl::Status Prepare(const Thunk::PrepareParams& params);
   absl::Status Initialize(const Thunk::InitializeParams& params);
   absl::Status ExecuteOnStream(const Thunk::ExecuteParams& params);
+  // Executes thunks while temporarily suspending thread-local progress and
+  // definition tracking (e.g., during stream capture into a command buffer).
+  absl::Status ExecuteOnStreamWithoutTracking(
+      const Thunk::ExecuteParams& params);
 
   const ThunkSequence& thunks() const { return thunks_; }
   ThunkSequence& thunks() { return thunks_; }
