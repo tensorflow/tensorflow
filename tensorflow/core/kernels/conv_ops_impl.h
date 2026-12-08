@@ -307,6 +307,10 @@ class ConvOp : public BinaryOp<T> {
 
     // These parameters are checked against spatial dimensions on compute.
     OP_REQUIRES_OK(context, context->GetAttr("batch_dims", &batch_dims_));
+    // ConvShape rejects this too, but shape inference does not run in eager
+    // mode, and a negative value would be used as a dimension index below.
+    OP_REQUIRES(context, batch_dims_ >= 0,
+                absl::InvalidArgumentError("Batch dims must be non-negative."));
     OP_REQUIRES_OK(context, context->GetAttr("strides", &strides_));
     OP_REQUIRES_OK(context, context->GetAttr("dilations", &dilations_));
     if (context->HasAttr("explicit_paddings")) {

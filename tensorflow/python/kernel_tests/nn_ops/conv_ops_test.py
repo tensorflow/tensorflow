@@ -3275,6 +3275,23 @@ class Conv2DTest(parameterized.TestCase, test.TestCase):
           )
       )
 
+    # Negative batch_dims. This used to abort the process in eager mode.
+    with self.assertRaisesRegex(
+        (ValueError, errors_impl.InvalidArgumentError),
+        "Batch dims must be non-negative",
+    ):
+      input_val = np.ones([5, 5, 2], dtype=np.float32)
+      filter_val = np.ones([3, 3, 2, 4], dtype=np.float32)
+      self.evaluate(
+          gen_nn_ops.conv(
+              input_val,
+              filter_val,
+              strides=[1, 1, 1, 1],
+              padding="VALID",
+              batch_dims=-1,
+          )
+      )
+
   def testConv2DBackpropInputInvalidOutBackpropRaiseError(self):
     with self.assertRaises((ValueError, errors_impl.InvalidArgumentError)):
       with self.cached_session():
