@@ -357,17 +357,21 @@ TEST(RecordFfiTest, RecordMultiGpuBarrierWithNccl) {
   FakeSymmetricMemory sym_mem;
   ASSERT_OK_AND_ASSIGN(auto kernel,
                        LoadMultiGpuBarrierWithNcclKernel(executor));
+  ASSERT_OK_AND_ASSIGN(
+      ScopedFfiKernel ffi_kernel,
+      WrapDeviceKernelForFfi(&*kernel, executor->device_ordinal()));
   std::unique_ptr<ffi::Ffi> handler =
       ffi::Ffi::BindRecord()
           .Ctx<ffi::Extension<ffi::RecordExtension>>()
           .Arg<ffi::AnyBuffer>()
-          .To([&kernel, &sym_mem](ffi::RecordContext record_ctx,
-                                  ffi::AnyBuffer counter) -> absl::Status {
+          .To([ffi_kernel = ffi_kernel.get(), &sym_mem](
+                  ffi::RecordContext record_ctx,
+                  ffi::AnyBuffer counter) -> absl::Status {
             const XLA_FFI_Command* cmd =
                 record_ctx.action() == ffi::RecordAction::kUpdate
                     ? record_ctx.commands()[0]
                     : nullptr;
-            return RecordMultiGpuBarrierWithNccl(kernel, record_ctx,
+            return RecordMultiGpuBarrierWithNccl(ffi_kernel, record_ctx,
                                                  /*num_devices=*/0, RankId(0),
                                                  &sym_mem,
                                                  counter.device_memory(), cmd)
@@ -424,6 +428,12 @@ TEST(RecordFfiTest, RecordMultiGpuBarrierWithNccl) {
   ASSERT_OK(stream->Memcpy(&host_counter, counter_2, sizeof(uint32_t)));
   ASSERT_OK(stream->BlockHostUntilDone());
   EXPECT_EQ(host_counter, 1);
+
+  ffi::RecordContext record_ctx(ffi::GetXlaFfiApi(), &record_frame);
+  EXPECT_THAT(RecordMultiGpuBarrierWithNccl(
+                  /*kernel=*/nullptr, record_ctx, /*num_devices=*/0, RankId(0),
+                  &sym_mem, counter_2, /*cmd=*/nullptr),
+              StatusIs(absl::StatusCode::kInvalidArgument));
 }
 
 TEST(RecordFfiTest, KernelLaunchRejectsInvalidRecordKernel) {

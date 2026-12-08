@@ -26,6 +26,7 @@ limitations under the License.
 #include "absl/types/span.h"
 #include "xla/core/collectives/rank_id.h"
 #include "xla/core/collectives/symmetric_memory.h"
+#include "xla/ffi/api/kernel_c_api.h"
 #include "xla/ffi/api/record_c_api.h"
 #include "xla/stream_executor/command_buffer.h"
 #include "xla/stream_executor/device_address.h"
@@ -59,8 +60,7 @@ absl::Status LaunchMultiGpuBarrierWithNccl(
     stream_executor::DeviceAddressBase local_barrier_signal_value);
 
 absl::StatusOr<const XLA_FFI_Command*> RecordMultiGpuBarrierWithNccl(
-    const stream_executor::gpu::MultiGpuBarrierWithNcclKernel::KernelType&
-        kernel,
+    const XLA_FFI_Kernel* absl_nullable kernel,
     xla::ffi::RecordContext& record_ctx, int64_t num_devices, RankId rank,
     xla::SymmetricMemory* symmetric_memory,
     stream_executor::DeviceAddressBase local_barrier_signal_value,

@@ -58,7 +58,7 @@ struct XLA_FFI_Kernel {
     std::atomic<stream_executor::Kernel*> published{nullptr};
   };
 
-  XLA_FFI_Kernel(const xla::gpu::FfiKernelRegistry* absl_nonnull owner,
+  XLA_FFI_Kernel(const xla::gpu::FfiKernelRegistry* absl_nullable owner,
                  std::string name, std::string binary,
                  XLA_FFI_SourceFormat format, bool use_pdl, int num_devices)
       : owner(owner),
@@ -68,6 +68,8 @@ struct XLA_FFI_Kernel {
         use_pdl(use_pdl),
         per_device_kernel(num_devices) {}
 
+  // Null for non-owning handles created by `WrapDeviceKernelForFfi`, where
+  // `binary`, `format`, and `use_pdl` are unused placeholders.
   const xla::gpu::FfiKernelRegistry* owner;
   std::string name;
   // Declared before `per_device_kernel` so kernels unload before bytes free.
@@ -275,6 +277,28 @@ absl::StatusOr<stream_executor::Kernel*> FindDeviceKernel(
   return absl::NotFoundError(
       absl::StrFormat("Kernel '%s' is not registered on device %d",
                       kernel->name, device_ordinal));
+}
+
+ScopedFfiKernel::ScopedFfiKernel() = default;
+ScopedFfiKernel::~ScopedFfiKernel() = default;
+ScopedFfiKernel::ScopedFfiKernel(ScopedFfiKernel&&) noexcept = default;
+ScopedFfiKernel& ScopedFfiKernel::operator=(ScopedFfiKernel&&) noexcept =
+    default;
+ScopedFfiKernel::ScopedFfiKernel(std::unique_ptr<XLA_FFI_Kernel> kernel)
+    : kernel_(std::move(kernel)) {}
+
+absl::StatusOr<ScopedFfiKernel> WrapDeviceKernelForFfi(
+    stream_executor::Kernel* absl_nullable kernel, int device_ordinal) {
+  if (kernel == nullptr) {
+    return absl::InvalidArgumentError("Kernel cannot be null");
+  }
+  auto handle = std::make_unique<XLA_FFI_Kernel>(
+      /*owner=*/nullptr, std::string(kernel->name()), /*binary=*/"",
+      XLA_FFI_SourceFormat_CUBIN, kernel->use_pdl(), /*num_devices=*/0);
+  ABSL_ASSIGN_OR_RETURN(XLA_FFI_Kernel::DeviceKernel * slot,
+                   handle->per_device_kernel.GetOrCreate(device_ordinal));
+  slot->published.store(kernel, std::memory_order_release);
+  return ScopedFfiKernel(std::move(handle));
 }
 
 FfiKernelRegistry::FfiKernelRegistry(int num_devices)

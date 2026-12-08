@@ -1273,6 +1273,7 @@ cc_library(
         "//xla:shape_util",
         "//xla:util",
         "//xla:xla_data_proto_cc",
+        "//xla/backends/gpu/runtime:ffi_kernel_registry",
         "//xla/backends/gpu/runtime:multi_gpu_barrier",
         "//xla/core/collectives:communicator",
         "//xla/core/collectives:rank_id",

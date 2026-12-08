@@ -21,6 +21,7 @@ limitations under the License.
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <gmock/gmock.h>
@@ -550,6 +551,35 @@ TEST(FfiKernelRegistryCachedTest, RequiredFeaturesValidationRunsBeforeCache) {
                         XLA_FFI_KERNEL_FEATURE_MULTIMEM));
   EXPECT_EQ(e1_direct.kernel, loaded.kernel);
   EXPECT_TRUE(e1_direct.already_loaded);
+}
+
+TEST(FfiKernelRegistryCachedTest, WrapDeviceKernelForFfiNonOwningAndPerDevice) {
+  EXPECT_THAT(WrapDeviceKernelForFfi(nullptr, /*device_ordinal=*/0),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  FakeKernel kernel;
+  kernel.set_name("borrowed_kernel");
+  EXPECT_THAT(WrapDeviceKernelForFfi(&kernel, /*device_ordinal=*/-1),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+
+  FfiKernelRegistry registry(/*num_devices=*/2);
+  {
+    ASSERT_OK_AND_ASSIGN(ScopedFfiKernel wrapped,
+                         WrapDeviceKernelForFfi(&kernel, /*device_ordinal=*/1));
+    ASSERT_TRUE(static_cast<bool>(wrapped));
+    ASSERT_OK_AND_ASSIGN(stream_executor::Kernel * found,
+                         FindDeviceKernel(wrapped.get(), /*device_ordinal=*/1));
+    EXPECT_EQ(found, &kernel);
+    EXPECT_THAT(FindDeviceKernel(wrapped.get(), /*device_ordinal=*/0),
+                StatusIs(absl::StatusCode::kNotFound));
+    EXPECT_FALSE(registry.Contains(/*device_ordinal=*/1, wrapped.get()));
+
+    ScopedFfiKernel empty;
+    EXPECT_FALSE(static_cast<bool>(empty));
+    ScopedFfiKernel moved = std::move(wrapped);
+    EXPECT_THAT(FindDeviceKernel(moved.get(), /*device_ordinal=*/1), IsOk());
+  }
+  // Destroying `ScopedFfiKernel` must not destroy `kernel`.
+  EXPECT_EQ(kernel.name(), "borrowed_kernel");
 }
 
 }  // namespace
