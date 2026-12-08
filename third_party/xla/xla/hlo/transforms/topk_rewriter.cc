@@ -19,6 +19,7 @@ limitations under the License.
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <utility>
 #include <vector>
 
 #include "absl/algorithm/container.h"
@@ -339,13 +340,77 @@ absl::StatusOr<bool> TopkRewriter::RunImpl(
   return changed;
 }
 
+namespace {
+
+constexpr int32_t kLow16BitsLimit = int32_t{1} << 16;
+
+bool HasSingleUserReadingOnlyTheValueOutput(const HloInstruction* inst) {
+  return inst->user_count() == 1 &&
+         inst->users().front()->opcode() == HloOpcode::kGetTupleElement &&
+         inst->users().front()->tuple_index() == 0;
+}
+
+bool CanUsePackedBf16Sort(const HloCustomCallInstruction* call,
+                          const HloComputation* comparator) {
+  if (call->operand_count() != 1 || comparator == nullptr) {
+    return false;
+  }
+  // If only values are used and the comparator takes only value parameters,
+  // DecomposeTopKFallback emits a 1-operand sort(bf16) without pack/unpack
+  // overhead.
+  if (HasSingleUserReadingOnlyTheValueOutput(call) &&
+      comparator->num_parameters() == 2) {
+    return false;
+  }
+  const Shape& input_shape = call->operand(0)->shape();
+  if (!input_shape.IsArray() || input_shape.is_dynamic() ||
+      input_shape.dimensions().empty() || input_shape.element_type() != BF16 ||
+      input_shape.dimensions().back() >= kLow16BitsLimit) {
+    return false;
+  }
+  if (!call->shape().IsTuple() || call->shape().is_dynamic() ||
+      call->shape().tuple_shapes().size() != 2) {
+    return false;
+  }
+  const Shape& values_shape = call->shape().tuple_shapes(0);
+  const Shape& indices_shape = call->shape().tuple_shapes(1);
+  if (!values_shape.IsArray() || !indices_shape.IsArray() ||
+      values_shape.element_type() != BF16 ||
+      indices_shape.element_type() != S32 ||
+      values_shape.dimensions().size() != input_shape.dimensions().size() ||
+      !ShapeUtil::SameDimensions(values_shape, indices_shape)) {
+    return false;
+  }
+  const int64_t last_dim = input_shape.dimensions().size() - 1;
+  if (values_shape.dimensions(last_dim) > input_shape.dimensions(last_dim)) {
+    return false;
+  }
+  for (int64_t i = 0; i < last_dim; ++i) {
+    if (values_shape.dimensions(i) != input_shape.dimensions(i)) {
+      return false;
+    }
+  }
+  if (hlo_instruction_utils::GetTopKOrder(call) != ComparisonOrder::kTotal) {
+    return false;
+  }
+  if (comparator->num_parameters() < 2 ||
+      comparator->parameter_instruction(0)->shape().element_type() != BF16 ||
+      comparator->parameter_instruction(1)->shape().element_type() != BF16) {
+    return false;
+  }
+  std::optional<NanSafeGtMatch> matched = MatchNanSafeGt(comparator);
+  return matched.has_value() && matched->order == ComparisonOrder::kTotal;
+}
+
+}  // namespace
+
 class TopkDecomposerVisitor : public DfsHloRewriteVisitor {
  public:
-  explicit TopkDecomposerVisitor(HloPredicate should_decompose)
-      : should_decompose_(should_decompose) {}
+  explicit TopkDecomposerVisitor(const TopkDecomposer::Options& options)
+      : options_(options) {}
 
   absl::Status HandleCustomCall(HloInstruction* inst) override {
-    if (should_decompose_ && !should_decompose_(inst)) {
+    if (options_.should_decompose && !options_.should_decompose(inst)) {
       return absl::OkStatus();
     }
     HloCustomCallInstruction* call = DynCast<HloCustomCallInstruction>(inst);
@@ -353,12 +418,16 @@ class TopkDecomposerVisitor : public DfsHloRewriteVisitor {
       return absl::OkStatus();
     }
     HloComputation* comparator = call->to_apply();
-    // TODO: Support packed BF16 sort for legacy custom calls if needed.
+    if (options_.enable_packed_bf16_sort &&
+        CanUsePackedBf16Sort(call, comparator)) {
+      return DecomposeTopKWithSorting(
+          call, call->shape().tuple_shapes(0).dimensions().back());
+    }
     return DecomposeTopKFallback(call, comparator);
   }
 
   absl::Status HandleTopK(HloInstruction* inst) override {
-    if (should_decompose_ && !should_decompose_(inst)) {
+    if (options_.should_decompose && !options_.should_decompose(inst)) {
       return absl::OkStatus();
     }
     auto* topk = DynCast<HloTopKInstruction>(inst);
@@ -366,10 +435,10 @@ class TopkDecomposerVisitor : public DfsHloRewriteVisitor {
     // Use packed BF16 sort optimization when applicable: BF16 input with
     // largest=true, both values and indices used, and the last dimension size
     // fits in 16 bits so indices can be packed.
-    constexpr int32_t kLow16BitsLimit = int32_t{1} << 16;
-    if (topk->largest() && topk->operand(0)->shape().element_type() == BF16 &&
+    if (options_.enable_packed_bf16_sort && topk->largest() &&
+        topk->operand(0)->shape().element_type() == BF16 &&
         topk->operand(0)->shape().dimensions().back() < kLow16BitsLimit) {
-      return DecomposeTopKWithSorting(topk);
+      return DecomposeTopKWithSorting(topk, topk->k());
     }
 
     ABSL_ASSIGN_OR_RETURN(HloComputation * comparator,
@@ -378,12 +447,6 @@ class TopkDecomposerVisitor : public DfsHloRewriteVisitor {
   }
 
  private:
-  bool HasSingleUserReadingOnlyTheValueOutput(HloInstruction* inst) {
-    return inst->user_count() == 1 &&
-           inst->users().front()->opcode() == HloOpcode::kGetTupleElement &&
-           inst->users().front()->tuple_index() == 0;
-  }
-
   absl::StatusOr<HloComputation*> CreateVariadicComparator(
       HloInstruction* inst) {
     HloTopKInstruction* topk = DynCast<HloTopKInstruction>(inst);
@@ -413,16 +476,12 @@ class TopkDecomposerVisitor : public DfsHloRewriteVisitor {
   // This implementation constructs HLO directly rather than going through
   // XlaBuilder to avoid generating SetDimensionSize instructions that are
   // incompatible with while loop bodies on some GPU backends.
-  absl::Status DecomposeTopKWithSorting(HloInstruction* call) {
+  absl::Status DecomposeTopKWithSorting(HloInstruction* call, int64_t k) {
     HloInstruction* input = call->mutable_operand(0);
     const Shape& input_shape = input->shape();
     int64_t rank = input_shape.dimensions().size();
     int64_t last_dim = rank - 1;
 
-    HloTopKInstruction* topk = DynCast<HloTopKInstruction>(call);
-    int64_t k = topk->k();
-
-    constexpr int32_t kLow16BitsLimit = int32_t{1} << 16;
     constexpr int32_t kLow16BitsMask = kLow16BitsLimit - 1;
     constexpr int32_t kHigh16BitsMask = ~kLow16BitsMask;
     constexpr int32_t kAllNonSignBits = 0x7fffffff;
@@ -592,14 +651,13 @@ class TopkDecomposerVisitor : public DfsHloRewriteVisitor {
   }
 
  private:
-  HloPredicate should_decompose_;
+  const TopkDecomposer::Options& options_;
 };
 
 absl::StatusOr<bool> TopkDecomposer::RunImpl(
     HloModule* module,
     const absl::flat_hash_set<absl::string_view>& execution_threads) {
-  return TopkDecomposerVisitor(should_decompose_)
-      .RunOnModule(module, execution_threads);
+  return TopkDecomposerVisitor(options_).RunOnModule(module, execution_threads);
 }
 
 namespace {
@@ -610,10 +668,13 @@ class TopkDecomposerFactory : public HloPassFactory {
 
   absl::StatusOr<std::unique_ptr<HloPassInterface>> Create(
       const HloPassContext&, const HloPassOptions& options) const override {
-    return std::make_unique<TopkDecomposer>(
-        options.Get<bool>("only_topk_op").value_or(false)
-            ? HloPredicateIsOp<HloOpcode::kTopK>
-            : HloPredicate());
+    TopkDecomposer::Options decomposer_options;
+    if (options.Get<bool>("only_topk_op").value_or(false)) {
+      decomposer_options.should_decompose = HloPredicateIsOp<HloOpcode::kTopK>;
+    }
+    decomposer_options.enable_packed_bf16_sort =
+        options.Get<bool>("enable_packed_bf16_sort").value_or(true);
+    return std::make_unique<TopkDecomposer>(std::move(decomposer_options));
   }
 };
 
