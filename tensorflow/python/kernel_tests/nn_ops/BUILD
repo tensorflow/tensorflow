@@ -583,6 +583,20 @@ tf_py_strict_test(
 )
 
 tf_py_strict_test(
+    name = "large_morphological_ops_test",
+    size = "medium",
+    srcs = ["large_morphological_ops_test.py"],
+    deps = [
+        "//tensorflow/python/framework:constant_op",
+        "//tensorflow/python/framework:for_generated_wrappers",
+        "//tensorflow/python/ops:array_ops",
+        "//tensorflow/python/ops:nn_ops",
+        "//tensorflow/python/ops:nn_ops_gen",
+        "//tensorflow/python/platform:client_testlib",
+    ],
+)
+
+tf_py_strict_test(
     name = "losses_test",
     size = "medium",
     srcs = ["losses_test.py"],
