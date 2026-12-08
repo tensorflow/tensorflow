@@ -2249,25 +2249,37 @@ cc_library(
 )
 
 cc_library(
-    name = "sycl_gemm_workspace_pass",
-    srcs = ["sycl_gemm_workspace_pass.cc"],
-    hdrs = ["sycl_gemm_workspace_pass.h"],
+    name = "onednn_workspace_pass",
+    srcs = ["onednn_workspace_pass.cc"],
+    hdrs = ["onednn_workspace_pass.h"],
     tags = [
         "gpu",
         "oneapi-only",
-    ],
+    ] + if_google([
+        # TODO(b/456585142): Currently we don't support building the SYCL backend.
+        "notap",
+        "nobuilder",
+        "manual",
+    ]),
     deps = [
+        "//xla:literal_util",
         "//xla:shape_util",
         "//xla:xla_data_proto_cc",
         "//xla/hlo/ir:hlo",
         "//xla/hlo/pass:hlo_pass",
         "//xla/service/gpu:backend_configs_cc",
         "//xla/service/gpu:cublas_cudnn",
+        "//xla/service/gpu:gpu_conv_runner",
         "//xla/service/gpu:matmul_utils",
+        "//xla/service/gpu:stream_executor_util",
         "//xla/stream_executor:device_description",
+        "//xla/stream_executor/sycl:sycl_conv_utils",
         "//xla/stream_executor/sycl:sycl_matmul_utils",
+        "//xla/tsl/mkl:onednn",
+        "//xla/tsl/protobuf:dnn_proto_cc",
         "@com_google_absl//absl/container:flat_hash_set",
         "@com_google_absl//absl/log",
+        "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings:string_view",
