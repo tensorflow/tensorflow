@@ -16,11 +16,9 @@ limitations under the License.
 #include <cstdint>
 #include <memory>
 #include <optional>
-#include <string>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
-#include "absl/status/status.h"
 #include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
@@ -37,8 +35,6 @@ limitations under the License.
 #include "xla/service/pattern_matcher.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/stream_executor/device_description.h"
-#include "xla/stream_executor/semantic_version.h"
-#include "xla/xla.pb.h"
 #include "xla/xla_data.pb.h"
 
 namespace xla {
@@ -61,7 +57,6 @@ class SortRewriterDevicelessTest : public HloHardwareIndependentTestBase {
     device_desc.set_gpu_compute_capability(
         stream_executor::CudaComputeCapability(9, 0));
     device_desc.set_core_count(132);
-    device_desc.set_cub_version(stream_executor::SemanticVersion{3, 1, 2});
     return SortRewriter(device_desc, /*is_deviceless=*/true).Run(module);
   }
 
@@ -106,33 +101,18 @@ ENTRY %main {
   ROOT %sort = f32[100000000000000] sort(%input), dimensions={0}, to_apply=%compare
 })hlo";
 
-TEST_F(SortRewriterDevicelessTest, CudaAlwaysRewritesRegardlessOfModeOrSize) {
-  struct NamedHlo {
-    absl::string_view name;
-    absl::string_view hlo;
-  };
-  constexpr NamedHlo kCases[] = {
-      {"compatible", kCompatibleSortHlo},
-      {"untabulated", kUntabulatedSortHlo},
-  };
-  for (DebugOptions::DevicelessCubMode mode :
-       {DebugOptions::DEVICELESS_CUB_DISABLED,
-        DebugOptions::DEVICELESS_CUB_WITH_FALLBACK,
-        DebugOptions::DEVICELESS_CUB_NO_FALLBACK,
-        DebugOptions::DEVICELESS_CUB_FORCE_ON_NO_FALLBACK}) {
-    SCOPED_TRACE(DebugOptions::DevicelessCubMode_Name(mode));
-    for (const NamedHlo& test_case : kCases) {
-      SCOPED_TRACE(test_case.name);
-      ASSERT_OK_AND_ASSIGN(auto module,
-                           ParseAndReturnVerifiedModule(test_case.hlo));
-      module->mutable_config()
-          .mutable_debug_options()
-          .set_xla_gpu_deviceless_cub_mode(mode);
+TEST_F(SortRewriterDevicelessTest, CudaRewritesCompatibleSort) {
+  ASSERT_OK_AND_ASSIGN(auto module,
+                       ParseAndReturnVerifiedModule(kCompatibleSortHlo));
+  EXPECT_THAT(RunPass(module.get()), IsOkAndHolds(true));
+  AssertSortWasRewritten(module.get());
+}
 
-      EXPECT_THAT(RunPass(module.get()), IsOkAndHolds(true));
-      AssertSortWasRewritten(module.get());
-    }
-  }
+TEST_F(SortRewriterDevicelessTest, CudaRewritesLargeSort) {
+  ASSERT_OK_AND_ASSIGN(auto module,
+                       ParseAndReturnVerifiedModule(kUntabulatedSortHlo));
+  EXPECT_THAT(RunPass(module.get()), IsOkAndHolds(true));
+  AssertSortWasRewritten(module.get());
 }
 
 TEST_F(SortRewriterDevicelessTest, CudaUntabulatedDeviceAlwaysRewrites) {
@@ -146,32 +126,6 @@ TEST_F(SortRewriterDevicelessTest, CudaUntabulatedDeviceAlwaysRewrites) {
       SortRewriter(custom_gpu, /*is_deviceless=*/true).Run(module.get()),
       IsOkAndHolds(true));
   AssertSortWasRewritten(module.get());
-}
-
-TEST_F(SortRewriterDevicelessTest, EarlyExitWithLayoutsForcesRewrite) {
-  stream_executor::DeviceDescription rocm_gpu;
-  rocm_gpu.set_rocm_compute_capability("gfx90a");
-
-  ASSERT_OK_AND_ASSIGN(auto without_early_exit,
-                       ParseAndReturnVerifiedModule(kUntabulatedSortHlo));
-  without_early_exit->mutable_config()
-      .mutable_debug_options()
-      .set_xla_gpu_deviceless_cub_mode(DebugOptions::DEVICELESS_CUB_DISABLED);
-  EXPECT_THAT(SortRewriter(rocm_gpu, /*is_deviceless=*/true,
-                           /*is_early_exit_with_layouts=*/false)
-                  .Run(without_early_exit.get()),
-              IsOkAndHolds(false));
-
-  ASSERT_OK_AND_ASSIGN(auto with_early_exit,
-                       ParseAndReturnVerifiedModule(kUntabulatedSortHlo));
-  with_early_exit->mutable_config()
-      .mutable_debug_options()
-      .set_xla_gpu_deviceless_cub_mode(DebugOptions::DEVICELESS_CUB_DISABLED);
-  ASSERT_THAT(SortRewriter(rocm_gpu, /*is_deviceless=*/true,
-                           /*is_early_exit_with_layouts=*/true)
-                  .Run(with_early_exit.get()),
-              IsOkAndHolds(true));
-  AssertSortWasRewritten(with_early_exit.get());
 }
 
 TEST_F(SortRewriterDevicelessTest, CudaBatchedSegmentOverInt32MaxFallsBack) {
@@ -309,6 +263,40 @@ ENTRY %main {
   }
 }
 
+stream_executor::DeviceDescription MakeRocmDeviceDescription() {
+  stream_executor::DeviceDescription rocm_gpu;
+  rocm_gpu.set_rocm_compute_capability("gfx942");
+  return rocm_gpu;
+}
+
+TEST_F(SortRewriterDevicelessTest, NonCudaDevicelessFallsBack) {
+  ASSERT_OK_AND_ASSIGN(auto module,
+                       ParseAndReturnVerifiedModule(kCompatibleSortHlo));
+  EXPECT_THAT(SortRewriter(MakeRocmDeviceDescription(), /*is_deviceless=*/true,
+                           /*is_early_exit_with_layouts=*/false)
+                  .Run(module.get()),
+              IsOkAndHolds(false));
+}
+
+TEST_F(SortRewriterDevicelessTest, NonCudaDevicelessEarlyExitRewrites) {
+  ASSERT_OK_AND_ASSIGN(auto module,
+                       ParseAndReturnVerifiedModule(kCompatibleSortHlo));
+  EXPECT_THAT(SortRewriter(MakeRocmDeviceDescription(), /*is_deviceless=*/true,
+                           /*is_early_exit_with_layouts=*/true)
+                  .Run(module.get()),
+              IsOkAndHolds(true));
+  AssertSortWasRewritten(module.get());
+}
+
+TEST_F(SortRewriterDevicelessTest, NonCudaLiveDeviceRewrites) {
+  ASSERT_OK_AND_ASSIGN(auto module,
+                       ParseAndReturnVerifiedModule(kCompatibleSortHlo));
+  EXPECT_THAT(SortRewriter(MakeRocmDeviceDescription(), /*is_deviceless=*/false,
+                           /*is_early_exit_with_layouts=*/false)
+                  .Run(module.get()),
+              IsOkAndHolds(true));
+  AssertSortWasRewritten(module.get());
+}
 }  // namespace
 }  // namespace gpu
 }  // namespace xla
