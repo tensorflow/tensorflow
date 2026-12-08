@@ -129,10 +129,10 @@ TEST(DebugOptions, CommandBufferUpdateModesParseFromFlags) {
   }
 }
 
-TEST(DebugOptions, TempBufferModeDefaultsToTempsMayShareOutputs) {
+TEST(DebugOptions, TempBufferModeDefaultsToIsolateTempsFromNonDonatedOutputs) {
   EXPECT_EQ(DefaultDebugOptionsIgnoringFlags()
                 .xla_gpu_experimental_temp_buffer_mode(),
-            DebugOptions::TEMPS_MAY_SHARE_OUTPUTS);
+            DebugOptions::ISOLATE_TEMPS_FROM_NON_DONATED_OUTPUTS);
 }
 
 struct TempBufferModeFlagTestParam {

@@ -368,7 +368,7 @@ DebugOptions DefaultDebugOptionsIgnoringFlags() {
   opts.set_xla_gpu_temp_buffer_use_separate_color(false);
   opts.set_xla_gpu_temp_buffer_use_collective_color(true);
   opts.set_xla_gpu_experimental_temp_buffer_mode(
-      DebugOptions::TEMPS_MAY_SHARE_OUTPUTS);
+      DebugOptions::ISOLATE_TEMPS_FROM_NON_DONATED_OUTPUTS);
   opts.set_xla_gpu_require_exclusive_lock(false);
 
   opts.set_xla_gpu_redzone_padding_bytes(8 * 1024 * 1024);

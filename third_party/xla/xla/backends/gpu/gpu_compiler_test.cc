@@ -2074,6 +2074,9 @@ ENTRY main {
                      ParseAndReturnVerifiedModule(kHloText));
     DebugOptions& debug_options =
         module->mutable_config().mutable_debug_options();
+    // Test keep_collectives_out_of_outputs without general temp isolation.
+    debug_options.set_xla_gpu_experimental_temp_buffer_mode(
+        DebugOptions::TEMPS_MAY_SHARE_OUTPUTS);
     debug_options.add_xla_gpu_enable_command_buffer(DebugOptions::COLLECTIVES);
     debug_options.set_xla_gpu_command_buffer_update_mode(update_mode);
     if (keep_collectives_out_of_outputs.has_value()) {
