@@ -17,9 +17,9 @@ syntax = "proto3";
 
 package xla.gpu;
 
+import "xla/backends/gpu/core/launch_dimensions.proto";
 import "xla/backends/gpu/runtime/collective_thunk.proto";
 import "xla/backends/gpu/runtime/collective_types.proto";
-import "xla/service/gpu/launch_dimensions.proto";
 
 option java_outer_classname = "CollectiveKernelThunk";
 option java_multiple_files = true;

@@ -17,8 +17,8 @@ syntax = "proto3";
 
 package xla.gpu;
 
+import "xla/backends/gpu/core/launch_dimensions.proto";
 import "xla/codegen/emitters/kernel_arguments.proto";
-import "xla/service/gpu/launch_dimensions.proto";
 import "xla/stream_executor/gpu/tma_metadata.proto";
 
 message GpuKernelSpecProto {

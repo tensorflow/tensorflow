@@ -2133,7 +2133,7 @@ xla_test(
         ":cuda_executor",
         ":cuda_platform_id",
         ":cuda_stream",
-        "//xla/service/gpu:launch_dimensions",
+        "//xla/backends/gpu/core:launch_dimensions",
         "//xla/service/gpu:stream_executor_util",
         "//xla/stream_executor:kernel",
         "//xla/stream_executor:platform",

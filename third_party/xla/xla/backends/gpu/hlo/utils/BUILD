@@ -91,3 +91,31 @@ cc_library(
         "@com_google_absl//absl/types:span",
     ],
 )
+
+cc_library(
+    name = "flag_utils",
+    hdrs = ["flag_utils.h"],
+    deps = [
+        "//xla/backends/gpu/hlo/transforms:double_buffer_loop_unrolling",
+        "//xla/hlo/ir:hlo",
+        "//xla/hlo/transforms/collectives:collective_pipeliner",
+        "//xla/hlo/transforms/hlo_scheduling:latency_hiding_scheduler",
+        "//xla/service:hlo_module_config",
+    ],
+)
+
+xla_cc_test(
+    name = "flag_utils_test",
+    srcs = ["flag_utils_test.cc"],
+    deps = [
+        ":flag_utils",
+        "//xla:xla_proto_cc",
+        "//xla/backends/gpu/hlo/transforms:double_buffer_loop_unrolling",
+        "//xla/hlo/ir:hlo",
+        "//xla/hlo/transforms/collectives:collective_pipeliner",
+        "//xla/hlo/transforms/hlo_scheduling:latency_hiding_scheduler",
+        "//xla/hlo/transforms/simplifiers:hlo_dce",
+        "//xla/service:hlo_module_config",
+        "@com_google_googletest//:gtest_main",
+    ],
+)

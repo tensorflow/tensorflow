@@ -190,8 +190,8 @@ cc_library(
         "gpu",
     ],
     deps = [
+        "//xla/backends/gpu/core:launch_dimensions",
         "//xla/backends/gpu/thunk_emitter:kernel_reuse_cache",
-        "//xla/service/gpu:launch_dimensions",
         "//xla/stream_executor:launch_dim",
         "@com_google_absl//absl/log",
         "@com_google_absl//absl/status",
