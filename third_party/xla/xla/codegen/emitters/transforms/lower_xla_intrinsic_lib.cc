@@ -46,7 +46,6 @@ limitations under the License.
 #include "xla/codegen/intrinsic/erf.h"
 #include "xla/codegen/intrinsic/fpext.h"
 #include "xla/codegen/intrinsic/fptrunc.h"
-#include "xla/codegen/intrinsic/log1p.h"
 #include "xla/codegen/intrinsic/rsqrt.h"
 #include "xla/codegen/intrinsic/tanh.h"
 #include "xla/codegen/intrinsic/type.h"
@@ -370,8 +369,6 @@ class LowerXlaIntrinsicLibPass
     mlir::ModuleOp module_op = getOperation();
     mlir::RewritePatternSet patterns(context);
     absl::string_view cpu_features = cpu_features_.getValue();
-    patterns.add<LowerIntrinsicPattern<ci::Log1p, mm::Log1pOp>>(context,
-                                                                cpu_features);
 #define XLA_INTRINSIC(IntrinsicClass, MlirOp)                      \
   patterns.add<LowerIntrinsicPattern<ci::IntrinsicClass, MlirOp>>( \
       context, cpu_features);

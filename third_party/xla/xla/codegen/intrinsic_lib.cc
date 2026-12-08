@@ -49,7 +49,6 @@ limitations under the License.
 #include "xla/codegen/intrinsic/fpext.h"
 #include "xla/codegen/intrinsic/fptrunc.h"
 #include "xla/codegen/intrinsic/intrinsic.h"
-#include "xla/codegen/intrinsic/log1p.h"
 #include "xla/codegen/intrinsic/rsqrt.h"
 #include "xla/codegen/intrinsic/string_interner.h"
 #include "xla/codegen/intrinsic/tanh.h"
@@ -126,17 +125,6 @@ class IntrinsicAdapter : public IntrinsicFunction {
 
 IntrinsicFunctionLib::IntrinsicFunctionLib(const IntrinsicOptions& options)
     : options_(options), ir_libraries_(GetCppGenLibraries(options)) {
-  if ((options.device_type == intrinsics::DeviceType::kIntelCpu ||
-       options.device_type == intrinsics::DeviceType::kAmdCpu ||
-       options.device_type == intrinsics::DeviceType::kArmCpu ||
-       options.device_type == intrinsics::DeviceType::kSystemZCpu) &&
-      AreCppGenIntrinsicsAvailable()) {
-    intrinsic_functions_.push_back(
-        std::make_unique<IntrinsicAdapter<intrinsics::YnnLog1p>>());
-  } else {
-    intrinsic_functions_.push_back(
-        std::make_unique<IntrinsicAdapter<intrinsics::Log1p>>());
-  }
 #define XLA_INTRINSIC(IntrinsicClass, MlirOp) \
   intrinsic_functions_.push_back(             \
       std::make_unique<IntrinsicAdapter<intrinsics::IntrinsicClass>>());

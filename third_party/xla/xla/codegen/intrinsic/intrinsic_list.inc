@@ -13,16 +13,11 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-// X-macro list of XLA intrinsics that map 1-to-1 to an MLIR op and are
-// unconditionally registered in `IntrinsicFunctionLib` and lowered by
-// `LowerXlaIntrinsicLibPass`.
+// X-macro list of all XLA intrinsics registered in `IntrinsicFunctionLib` and
+// lowered by `LowerXlaIntrinsicLibPass`.
 //
 // Define `XLA_INTRINSIC(INTRINSIC_CLASS, MLIR_OP)` before including this file.
 // `XLA_INTRINSIC` is undefined automatically at the end of the file.
-//
-// Entries intentionally omitted from this list:
-// - `YnnLog1p` / `Log1p`: selected dynamically in `IntrinsicFunctionLib` based
-//   on CPU target and CppGen availability.
 
 #ifndef XLA_INTRINSIC
 #error "Define XLA_INTRINSIC(INTRINSIC_CLASS, MLIR_OP) before including."
@@ -44,5 +39,6 @@ XLA_INTRINSIC(Sinh, mlir::math::SinhOp)
 XLA_INTRINSIC(Tanh, mlir::math::TanhOp)
 XLA_INTRINSIC(YnnExp, mlir::math::ExpOp)
 XLA_INTRINSIC(YnnLog, mlir::math::LogOp)
+XLA_INTRINSIC(YnnLog1p, mlir::math::Log1pOp)
 
 #undef XLA_INTRINSIC
