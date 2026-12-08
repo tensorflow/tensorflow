@@ -232,7 +232,7 @@ TEST_F(FfiKernelRegistryTest, RegisterRejectsInvalidSpec) {
         Register("", fatbin_.data(), fatbin_.size(), ffi::SourceFormat::kCubin,
                  false),
         Register("AddI32", fatbin_.data(), fatbin_.size(),
-                 ffi::SourceFormat::kFunctionPtr, false)}) {
+                 static_cast<ffi::SourceFormat>(99), false)}) {
     EXPECT_THAT(bad, StatusIs(absl::StatusCode::kInvalidArgument));
   }
 }

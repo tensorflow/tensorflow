@@ -16,7 +16,6 @@ limitations under the License.
 #include "xla/ffi/api/record_ffi.h"
 
 #include <cstdint>
-#include <string_view>
 #include <vector>
 
 #include <gmock/gmock.h>
@@ -37,10 +36,7 @@ using ::testing::ElementsAre;
 
 static const XLA_FFI_Api* Api() { return GetXlaFfiApi(); }
 
-class RecordStageTest : public ::testing::TestWithParam<bool> {};
-
-TEST_P(RecordStageTest, CreateLaunch) {
-  const bool use_kernel = GetParam();
+TEST(FfiTest, RecordCreateLaunch) {
   struct CaptureState {
     XLA_FFI_RecordKernel kernel{};
     XLA_FFI_KernelLaunchParams params{};
@@ -51,7 +47,6 @@ TEST_P(RecordStageTest, CreateLaunch) {
         reinterpret_cast<const XLA_FFI_Command*>(0x1);
   } state;
 
-  void* expected_func_ptr = reinterpret_cast<void*>(0xDEADBEEF);
   const auto* expected_kernel =
       reinterpret_cast<const XLA_FFI_Kernel*>(0x87654321);
   bool called = false;
@@ -65,36 +60,13 @@ TEST_P(RecordStageTest, CreateLaunch) {
 
         XLA_FFI_LaunchDims dims{{1, 1, 1}, {1, 1, 1}};
         std::vector<KernelArg> args;
-        if (use_kernel) {
-          EXPECT_FALSE(ctx.CreateLaunch(/*kernel=*/nullptr, dims,
-                                        /*shared_mem_bytes=*/0, args)
-                           .has_value());
-        } else {
-          EXPECT_FALSE(ctx.CreateLaunch("null_func", /*function=*/nullptr, dims,
-                                        /*shared_mem_bytes=*/0,
-                                        /*uses_pdl=*/false, args)
-                           .has_value());
-          EXPECT_FALSE(ctx.CreateLaunch("bad_fmt", expected_func_ptr,
-                                        /*kernel_size=*/0, SourceFormat::kCubin,
-                                        dims, /*shared_mem_bytes=*/0,
-                                        /*uses_pdl=*/false, args)
-                           .has_value());
-          EXPECT_FALSE(ctx.CreateLaunch("bad_sz", expected_func_ptr,
-                                        /*kernel_size=*/8,
-                                        SourceFormat::kFunctionPtr, dims,
-                                        /*shared_mem_bytes=*/0,
-                                        /*uses_pdl=*/false, args)
-                           .has_value());
-        }
+        EXPECT_FALSE(ctx.CreateLaunch(/*kernel=*/nullptr, dims,
+                                      /*shared_mem_bytes=*/0, args)
+                         .has_value());
 
-        auto cmd = use_kernel
-                       ? ctx.CreateLaunch(expected_kernel, dims,
-                                          /*shared_mem_bytes=*/128, args,
-                                          /*dependencies=*/{state.dep_cmd})
-                       : ctx.CreateLaunch("test", expected_func_ptr, dims,
-                                          /*shared_mem_bytes=*/128,
-                                          /*uses_pdl=*/false, args,
-                                          /*dependencies=*/{state.dep_cmd});
+        auto cmd = ctx.CreateLaunch(expected_kernel, dims,
+                                    /*shared_mem_bytes=*/128, args,
+                                    /*dependencies=*/{state.dep_cmd});
         EXPECT_TRUE(cmd.has_value());
         EXPECT_EQ(*cmd, state.dummy_cmd);
         return Error::Success();
@@ -153,18 +125,11 @@ TEST_P(RecordStageTest, CreateLaunch) {
   ASSERT_OK(status);
   EXPECT_TRUE(called);
   EXPECT_EQ(state.kernel.struct_size, XLA_FFI_RecordKernel_STRUCT_SIZE);
-  EXPECT_EQ(state.kernel.kernel, use_kernel ? expected_kernel : nullptr);
-  EXPECT_EQ(state.kernel.function, use_kernel ? nullptr : expected_func_ptr);
-  EXPECT_EQ(std::string_view(state.kernel.function_name.ptr,
-                             state.kernel.function_name.len),
-            use_kernel ? "" : "test");
+  EXPECT_EQ(state.kernel.kernel, expected_kernel);
   EXPECT_EQ(state.params.shared_mem_bytes, 128u);
-  EXPECT_EQ(state.params.uses_pdl, 0);
   EXPECT_THAT(state.deps, ElementsAre(state.dep_cmd));
   EXPECT_EQ(num_commands, 1);
 }
-
-INSTANTIATE_TEST_SUITE_P(All, RecordStageTest, ::testing::Bool());
 
 TEST(FfiTest, RecordExtensionVersionMismatch) {
   auto handler = Ffi::BindRecord().Ctx<Extension<RecordExtension>>().To(

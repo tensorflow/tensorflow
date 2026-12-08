@@ -145,7 +145,6 @@ TEST(KernelRegistryFfiTest, KernelRegistry) {
     EXPECT_EQ(args->launch_params->launch_dims.grid.x, 2);
     EXPECT_EQ(args->launch_params->launch_dims.block.x, 64);
     EXPECT_EQ(args->launch_params->shared_mem_bytes, 256u);
-    EXPECT_FALSE(args->launch_params->uses_pdl);
     EXPECT_EQ(args->launch_params->args->num_args, 1);
     state->launched = true;
     return nullptr;

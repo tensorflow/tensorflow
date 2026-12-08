@@ -18,18 +18,14 @@ limitations under the License.
 #include <cstddef>
 #include <cstdint>
 #include <memory>
-#include <string>
 #include <utility>
-#include <variant>
 #include <vector>
 
 #include "absl/container/flat_hash_map.h"
-#include "absl/functional/overload.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_format.h"
-#include "absl/strings/string_view.h"
 #include "xla/backends/gpu/runtime/ffi_kernel_registry.h"
 #include "xla/ffi/api/c_api.h"
 #include "xla/ffi/api/kernel_c_api.h"
@@ -96,24 +92,8 @@ ResolveDependencies(const XLA_FFI_RecordContext* ctx,
 
 struct FfiLaunchParams {
   LaunchDimensions launch_dimensions;
-
-  std::variant<se::Kernel*, se::NativeKernel> kernel;
+  se::Kernel* kernel;
   uint32_t shared_mem_bytes;
-
-  absl::string_view kernel_name() const {
-    return std::visit(absl::Overload{[](se::Kernel* k) { return k->name(); },
-                                     [](const se::NativeKernel& nk) {
-                                       return absl::string_view(nk.name());
-                                     }},
-                      kernel);
-  }
-
-  bool use_pdl() const {
-    return std::visit(
-        absl::Overload{[](se::Kernel* k) { return k->use_pdl(); },
-                       [](const se::NativeKernel& nk) { return nk.use_pdl(); }},
-        kernel);
-  }
 };
 
 template <typename Sink>
@@ -121,7 +101,7 @@ void AbslStringify(Sink& sink, const FfiLaunchParams& params) {
   absl::Format(&sink,
                "FfiLaunchParams(launch_dimensions=%s, kernel=%s, "
                "shared_mem_bytes=%u)",
-               params.launch_dimensions.ToString(), params.kernel_name(),
+               params.launch_dimensions.ToString(), params.kernel->name(),
                params.shared_mem_bytes);
 }
 
@@ -155,12 +135,35 @@ class FfiKernelCache : public se::CommandBuffer::Resource {
       launch_params_;
 };
 
-XLA_FFI_Error* RecordKernelLaunch(
-    XLA_FFI_RecordContext* ctx,
-    std::variant<se::Kernel*, se::NativeKernel> kernel_target,
-    const XLA_FFI_KernelLaunchParams* launch_params,
-    const XLA_FFI_Command* const* dependencies, uint32_t num_dependencies,
-    const XLA_FFI_Command** out_command) {
+XLA_FFI_Error* FfiCreateLaunch(XLA_FFI_RecordContext* ctx,
+                               const XLA_FFI_RecordKernel* kernel,
+                               const XLA_FFI_KernelLaunchParams* launch_params,
+                               const XLA_FFI_Command* const* dependencies,
+                               uint32_t num_dependencies,
+                               const XLA_FFI_Command** out_command) {
+  if (ctx == nullptr || out_command == nullptr) {
+    return xla::ffi::CreateError(
+        absl::InvalidArgumentError("ctx and out_command must not be null"));
+  }
+  if (kernel == nullptr ||
+      kernel->struct_size < XLA_FFI_RecordKernel_STRUCT_SIZE) {
+    return xla::ffi::CreateError(
+        absl::InvalidArgumentError("Invalid XLA_FFI_RecordKernel"));
+  }
+  if (launch_params == nullptr ||
+      launch_params->struct_size < XLA_FFI_KernelLaunchParams_STRUCT_SIZE) {
+    return xla::ffi::CreateError(
+        absl::InvalidArgumentError("Invalid XLA_FFI_KernelLaunchParams"));
+  }
+  if (kernel->kernel == nullptr) {
+    return xla::ffi::CreateError(absl::InvalidArgumentError(
+        "XLA_FFI_RecordKernel::kernel must not be null"));
+  }
+  absl::StatusOr<se::Kernel*> se_kernel =
+      FindDeviceKernel(kernel->kernel, ctx->executor->device_ordinal());
+  if (!se_kernel.ok()) {
+    return xla::ffi::CreateError(se_kernel.status());
+  }
   absl::StatusOr<std::vector<const se::CommandBuffer::Command*>> deps =
       ResolveDependencies(ctx, dependencies, num_dependencies);
   if (!deps.ok()) {
@@ -184,33 +187,22 @@ XLA_FFI_Error* RecordKernelLaunch(
 
   FfiLaunchParams params{
       /*.launch_dimensions=*/*launch_dimensions,
-      /*.kernel=*/std::move(kernel_target),
+      /*.kernel=*/*se_kernel,
       /*.shared_mem_bytes=*/shared_mem_bytes,
   };
   XLA_VLOG_DEVICE(3, ctx->executor->device_ordinal())
-      << "FfiCreateLaunch for kernel: " << params.kernel_name()
-      << ", use_pdl: " << params.use_pdl()
+      << "FfiCreateLaunch for kernel: " << params.kernel->name()
+      << ", use_pdl: " << params.kernel->use_pdl()
       << ", num_dependencies passed: " << num_dependencies
       << ", resolved deps size: " << resolved_deps.size()
       << ", launch_params: " << params;
 
-  const se::KernelArgsPackedArray& kernel_args = **packed_args;
-  absl::StatusOr<const se::CommandBuffer::Command*> status_or_cmd = std::visit(
-      absl::Overload{[&](se::Kernel* k) {
-                       return cmd_buffer->CreateLaunch(
-                           params.launch_dimensions.thread_counts_per_block(),
-                           params.launch_dimensions.block_counts(),
-                           params.launch_dimensions.cluster_dims(), *k,
-                           kernel_args, resolved_deps);
-                     },
-                     [&](const se::NativeKernel& nk) {
-                       return cmd_buffer->CreateLaunch(
-                           params.launch_dimensions.thread_counts_per_block(),
-                           params.launch_dimensions.block_counts(),
-                           params.launch_dimensions.cluster_dims(), nk,
-                           kernel_args, resolved_deps);
-                     }},
-      params.kernel);
+  absl::StatusOr<const se::CommandBuffer::Command*> status_or_cmd =
+      cmd_buffer->CreateLaunch(
+          params.launch_dimensions.thread_counts_per_block(),
+          params.launch_dimensions.block_counts(),
+          params.launch_dimensions.cluster_dims(), *params.kernel,
+          **packed_args, resolved_deps);
 
   if (!status_or_cmd.ok()) {
     return xla::ffi::CreateError(status_or_cmd.status());
@@ -223,74 +215,6 @@ XLA_FFI_Error* RecordKernelLaunch(
 
   *out_command = AsXlaFfiCommand(cmd);
   return nullptr;
-}
-
-// Records a launch of a kernel registered through the KernelRegistry
-// extension. PDL was fixed on the kernel when it was registered.
-XLA_FFI_Error* CreateRegisteredKernelLaunch(
-    XLA_FFI_RecordContext* ctx, const XLA_FFI_Kernel* kernel,
-    const XLA_FFI_KernelLaunchParams* launch_params,
-    const XLA_FFI_Command* const* dependencies, uint32_t num_dependencies,
-    const XLA_FFI_Command** out_command) {
-  absl::StatusOr<se::Kernel*> se_kernel =
-      FindDeviceKernel(kernel, ctx->executor->device_ordinal());
-  if (!se_kernel.ok()) {
-    return xla::ffi::CreateError(se_kernel.status());
-  }
-  return RecordKernelLaunch(ctx, *se_kernel, launch_params, dependencies,
-                            num_dependencies, out_command);
-}
-
-// Records a launch of a device function handle loaded by the caller.
-XLA_FFI_Error* CreateFunctionLaunch(
-    XLA_FFI_RecordContext* ctx, const XLA_FFI_RecordKernel* kernel,
-    const XLA_FFI_KernelLaunchParams* launch_params,
-    const XLA_FFI_Command* const* dependencies, uint32_t num_dependencies,
-    const XLA_FFI_Command** out_command) {
-  if (kernel->function_name.ptr == nullptr && kernel->function_name.len > 0) {
-    return xla::ffi::CreateError(absl::InvalidArgumentError(
-        "XLA_FFI_RecordKernel::function_name.ptr is null with non-zero len"));
-  }
-  const absl::string_view name(kernel->function_name.ptr,
-                               kernel->function_name.len);
-  const bool pdl = ctx->pdl_enabled && (launch_params->uses_pdl != 0);
-  se::NativeKernel native_kernel{kernel->function, std::string(name), pdl};
-  return RecordKernelLaunch(ctx, std::move(native_kernel), launch_params,
-                            dependencies, num_dependencies, out_command);
-}
-
-XLA_FFI_Error* FfiCreateLaunch(XLA_FFI_RecordContext* ctx,
-                               const XLA_FFI_RecordKernel* kernel,
-                               const XLA_FFI_KernelLaunchParams* launch_params,
-                               const XLA_FFI_Command* const* dependencies,
-                               uint32_t num_dependencies,
-                               const XLA_FFI_Command** out_command) {
-  if (ctx == nullptr || out_command == nullptr) {
-    return xla::ffi::CreateError(
-        absl::InvalidArgumentError("ctx and out_command must not be null"));
-  }
-  if (kernel == nullptr ||
-      kernel->struct_size < XLA_FFI_RecordKernel_STRUCT_SIZE) {
-    return xla::ffi::CreateError(
-        absl::InvalidArgumentError("Invalid XLA_FFI_RecordKernel"));
-  }
-  if (launch_params == nullptr ||
-      launch_params->struct_size < XLA_FFI_KernelLaunchParams_STRUCT_SIZE) {
-    return xla::ffi::CreateError(
-        absl::InvalidArgumentError("Invalid XLA_FFI_KernelLaunchParams"));
-  }
-  if ((kernel->kernel != nullptr) == (kernel->function != nullptr)) {
-    return xla::ffi::CreateError(absl::InvalidArgumentError(
-        "Exactly one of XLA_FFI_RecordKernel::kernel and ::function must be "
-        "set"));
-  }
-  if (kernel->kernel != nullptr) {
-    return CreateRegisteredKernelLaunch(ctx, kernel->kernel, launch_params,
-                                        dependencies, num_dependencies,
-                                        out_command);
-  }
-  return CreateFunctionLaunch(ctx, kernel, launch_params, dependencies,
-                              num_dependencies, out_command);
 }
 
 XLA_FFI_Error* FfiUpdateLaunch(XLA_FFI_RecordContext* ctx,
@@ -310,22 +234,10 @@ XLA_FFI_Error* FfiUpdateLaunch(XLA_FFI_RecordContext* ctx,
   if (!packed_args.ok()) {
     return xla::ffi::CreateError(packed_args.status());
   }
-  const se::KernelArgsPackedArray& kernel_args = **packed_args;
-  absl::Status status = std::visit(
-      absl::Overload{
-          [&](se::Kernel* k) {
-            return cmd_buffer->UpdateLaunch(
-                cmd, params->launch_dimensions.thread_counts_per_block(),
-                params->launch_dimensions.block_counts(),
-                params->launch_dimensions.cluster_dims(), *k, kernel_args);
-          },
-          [&](const se::NativeKernel& nk) {
-            return cmd_buffer->UpdateLaunch(
-                cmd, params->launch_dimensions.thread_counts_per_block(),
-                params->launch_dimensions.block_counts(),
-                params->launch_dimensions.cluster_dims(), nk, kernel_args);
-          }},
-      params->kernel);
+  absl::Status status = cmd_buffer->UpdateLaunch(
+      cmd, params->launch_dimensions.thread_counts_per_block(),
+      params->launch_dimensions.block_counts(),
+      params->launch_dimensions.cluster_dims(), *params->kernel, **packed_args);
   if (!status.ok()) {
     return xla::ffi::CreateError(status);
   }

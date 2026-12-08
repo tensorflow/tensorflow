@@ -1,8 +1,6 @@
 load("@local_config_cuda//cuda:build_defs.bzl", "cuda_library")
-load("@local_config_rocm//rocm:build_defs.bzl", "if_rocm_is_configured")
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
 load("//xla:xla.default.bzl", "xla_cc_test", "xla_internal", "xla_py_proto_library")
-load("//xla/stream_executor:build_defs.bzl", "if_cuda_or_rocm_is_configured")
 load(
     "//xla/tests:build_defs.bzl",
     "AMD_GPU_DEFAULT_BACKENDS",
@@ -1304,13 +1302,11 @@ xla_test(
         "//xla/service:shaped_slice",
         "//xla/stream_executor:device_address",
         "//xla/stream_executor:device_description",
-        "//xla/stream_executor:kernel",
         "//xla/stream_executor:kernel_spec",
         "//xla/stream_executor:platform",
         "//xla/stream_executor:platform_manager",
         "//xla/stream_executor:stream",
         "//xla/stream_executor:stream_executor_address_allocator",
-        "//xla/stream_executor/gpu:gpu_test_kernels",
         "//xla/stream_executor/gpu:gpu_test_kernels_fatbin",
         "//xla/tsl/util/proto:parse_text_proto",
         "@com_google_absl//absl/base",
@@ -6301,25 +6297,16 @@ cc_library(
         "//xla/stream_executor:kernel_args",
         "//xla/stream_executor:stream_executor_h",
         "@com_google_absl//absl/container:flat_hash_map",
-        "@com_google_absl//absl/functional:overload",
         "@com_google_absl//absl/log",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings:str_format",
-        "@com_google_absl//absl/strings:string_view",
     ],
 )
 
 xla_test(
     name = "record_ffi_test",
-    srcs = ["record_ffi_test.cc"] + if_cuda_is_configured(
-        ["record_ffi_test_cuda.cc"],
-    ) + if_rocm_is_configured(
-        ["record_ffi_test_rocm.cc"],
-    ) + if_cuda_or_rocm_is_configured(
-        [],
-        ["record_ffi_test_default.cc"],
-    ),
+    srcs = ["record_ffi_test.cc"],
     backends = GPU_DEFAULT_BACKENDS,
     deps = [
         ":ffi_kernel_registry",
@@ -6338,7 +6325,6 @@ xla_test(
         "//xla/ffi/api:c_api",
         "//xla/ffi/api:kernel_api",
         "//xla/ffi/api:record_api",
-        "//xla/stream_executor:activate_context",
         "//xla/stream_executor:bit_pattern",
         "//xla/stream_executor:command_buffer",
         "//xla/stream_executor:device_address",
@@ -6364,14 +6350,7 @@ xla_test(
         "@com_google_absl//absl/strings:string_view",
         "@com_google_absl//absl/types:span",
         "@com_google_googletest//:gtest_main",
-    ] + if_cuda_is_configured([
-        "@local_config_cuda//cuda:cuda_headers",
-        "//xla/stream_executor/cuda:cuda_status",
-    ]) + if_rocm_is_configured([
-        "@local_config_rocm//rocm:hip",  # buildcleaner: keep
-        "@local_config_rocm//rocm:rocm_headers",
-        "//xla/stream_executor/rocm:rocm_status",
-    ]),
+    ],
 )
 
 cc_library(

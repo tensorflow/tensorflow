@@ -42,7 +42,6 @@ typedef struct XLA_FFI_Kernel XLA_FFI_Kernel;
 typedef enum XLA_FFI_SourceFormat {
   XLA_FFI_SourceFormat_PTX = 0,
   XLA_FFI_SourceFormat_CUBIN = 1,
-  XLA_FFI_SourceFormat_FUNCTION_PTR = 2,
 } XLA_FFI_SourceFormat;
 
 typedef struct XLA_FFI_KernelSpec {
@@ -96,7 +95,6 @@ typedef struct XLA_FFI_KernelLaunchParams {
 
   XLA_FFI_LaunchDims launch_dims;
   uint32_t shared_mem_bytes;
-  int32_t uses_pdl;
   const XLA_FFI_KernelArgs* args;
 } XLA_FFI_KernelLaunchParams;
 

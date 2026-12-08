@@ -66,11 +66,6 @@ limitations under the License.
 #include "xla/xla_data.pb.h"
 
 namespace xla::gpu {
-
-absl::StatusOr<void*> LoadNativeFunctionPtr(se::StreamExecutor* executor,
-                                            absl::Span<const uint8_t> binary,
-                                            absl::string_view name);
-
 namespace {
 
 using ::absl_testing::IsOk;
@@ -174,8 +169,7 @@ void RunRecordFfiTest(se::StreamExecutor* executor, ffi::Ffi& handler) {
   int64_t num_commands = 0;
   const XLA_FFI_Command* commands_storage[2] = {nullptr, nullptr};
 
-  XLA_FFI_RecordContext record_ctx_c = {
-      cmd_buffer.get(), executor, {ext_dep}, false};
+  XLA_FFI_RecordContext record_ctx_c = {cmd_buffer.get(), executor, {ext_dep}};
   XLA_FFI_RecordFrame record_frame = {
       &record_ctx_c,    ffi_api,       XLA_FFI_RecordAction_Create,
       commands_storage, &num_commands, 2};
@@ -278,34 +272,6 @@ std::unique_ptr<ffi::Ffi> MakeAddI32RecordHandler(
       });
 }
 
-TEST(RecordFfiTest, KernelLaunchWithCuFunc) {
-  ASSERT_OK_AND_ASSIGN(GpuTestDevice device, GetGpuTestDevice());
-  if (IsPreAmpereCuda(device.executor)) {
-    GTEST_SKIP() << "Skipping test for compute capability less than Ampere.";
-  }
-
-  ASSERT_OK_AND_ASSIGN(KernelBinary binary, GetKernelSpec());
-  absl::StatusOr<void*> func_ptr =
-      LoadNativeFunctionPtr(device.executor, binary.bytes, "AddI32");
-  if (absl::IsUnimplemented(func_ptr.status())) {
-    GTEST_SKIP() << func_ptr.status().message();
-  }
-  ASSERT_OK(func_ptr.status());
-
-  std::unique_ptr<ffi::Ffi> handler = MakeAddI32RecordHandler(
-      [func_ptr = *func_ptr](ffi::RecordContext& record_ctx,
-                             const std::vector<ffi::KernelArg>& args,
-                             const XLA_FFI_Command* memcpy_d2d) {
-        return record_ctx
-            .CreateLaunch("AddI32", func_ptr,
-                          /*launch_dims=*/{{1, 1, 1}, {8, 1, 1}},
-                          /*shared_mem_bytes=*/1024, /*uses_pdl=*/false, args,
-                          /*dependencies=*/{memcpy_d2d})
-            .status();
-      });
-  RunRecordFfiTest(device.executor, *handler);
-}
-
 TEST(RecordFfiTest, KernelLaunchWithRegisteredKernel) {
   ASSERT_OK_AND_ASSIGN(GpuTestDevice device, GetGpuTestDevice());
   if (IsPreAmpereCuda(device.executor)) {
@@ -389,7 +355,7 @@ TEST(RecordFfiTest, RecordMultiGpuBarrierWithNccl) {
   int64_t num_commands = 0;
   const XLA_FFI_Command* commands_storage[1] = {nullptr};
 
-  XLA_FFI_RecordContext record_ctx_c = {cmd_buffer.get(), executor, {}, false};
+  XLA_FFI_RecordContext record_ctx_c = {cmd_buffer.get(), executor, {}};
   XLA_FFI_RecordFrame record_frame = {
       &record_ctx_c,    ffi_api,       XLA_FFI_RecordAction_Create,
       commands_storage, &num_commands, 1};
@@ -436,80 +402,6 @@ TEST(RecordFfiTest, RecordMultiGpuBarrierWithNccl) {
               StatusIs(absl::StatusCode::kInvalidArgument));
 }
 
-TEST(RecordFfiTest, KernelLaunchRejectsInvalidRecordKernel) {
-  ASSERT_OK_AND_ASSIGN(GpuTestDevice device, GetGpuTestDevice());
-  se::StreamExecutor* executor = device.executor;
-  ASSERT_OK_AND_ASSIGN(auto cmd_buffer,
-                       executor->CreateCommandBuffer(
-                           stream_executor::CommandBuffer::Mode::kPrimary));
-
-  const XLA_FFI_RecordApi* ffi_api = GetXlaFfiRecordApi();
-  XLA_FFI_RecordContext record_ctx = {cmd_buffer.get(), executor, {}, false};
-  XLA_FFI_KernelArgs empty_args = {nullptr, 0};
-  XLA_FFI_KernelLaunchParams launch_params = {
-      XLA_FFI_KernelLaunchParams_STRUCT_SIZE,
-      /*extension_start=*/nullptr,
-      /*launch_dims=*/{{1, 1, 1}, {1, 1, 1}},
-      /*shared_mem_bytes=*/0,
-      /*uses_pdl=*/0,
-      &empty_args,
-  };
-  const auto* dummy_kernel =
-      reinterpret_cast<const XLA_FFI_Kernel*>(0x87654321);
-  void* dummy_fn = reinterpret_cast<void*>(0x12345678);
-  const XLA_FFI_Command* out_cmd = nullptr;
-
-  auto call = [&](XLA_FFI_RecordContext* ctx,
-                  const XLA_FFI_RecordKernel& kernel,
-                  const XLA_FFI_Command** out) -> absl::Status {
-    return ffi::TakeError(
-        ffi_api->create_launch(ctx, &kernel, &launch_params, nullptr, 0, out));
-  };
-
-  XLA_FFI_RecordKernel both_set = {XLA_FFI_RecordKernel_STRUCT_SIZE,
-                                   nullptr,
-                                   dummy_kernel,
-                                   dummy_fn,
-                                   {nullptr, 0}};
-  EXPECT_THAT(call(nullptr, both_set, &out_cmd),
-              StatusIs(absl::StatusCode::kInvalidArgument));
-  EXPECT_THAT(call(&record_ctx, both_set, nullptr),
-              StatusIs(absl::StatusCode::kInvalidArgument));
-  EXPECT_THAT(call(&record_ctx, both_set, &out_cmd),
-              StatusIs(absl::StatusCode::kInvalidArgument));
-
-  XLA_FFI_RecordKernel neither_set = {XLA_FFI_RecordKernel_STRUCT_SIZE,
-                                      nullptr,
-                                      nullptr,
-                                      nullptr,
-                                      {nullptr, 0}};
-  EXPECT_THAT(call(&record_ctx, neither_set, &out_cmd),
-              StatusIs(absl::StatusCode::kInvalidArgument));
-
-  XLA_FFI_RecordKernel null_name_ptr = {XLA_FFI_RecordKernel_STRUCT_SIZE,
-                                        nullptr,
-                                        nullptr,
-                                        dummy_fn,
-                                        {nullptr, 4}};
-  EXPECT_THAT(call(&record_ctx, null_name_ptr, &out_cmd),
-              StatusIs(absl::StatusCode::kInvalidArgument));
-
-  XLA_FFI_RecordKernel valid_fn = {XLA_FFI_RecordKernel_STRUCT_SIZE,
-                                   nullptr,
-                                   nullptr,
-                                   dummy_fn,
-                                   {nullptr, 0}};
-  EXPECT_THAT(
-      ffi::TakeError(ffi_api->create_launch(
-          &record_ctx, &valid_fn, &launch_params, nullptr, 1, &out_cmd)),
-      StatusIs(absl::StatusCode::kInvalidArgument));
-  const XLA_FFI_Command* null_dep = nullptr;
-  EXPECT_THAT(
-      ffi::TakeError(ffi_api->create_launch(
-          &record_ctx, &valid_fn, &launch_params, &null_dep, 1, &out_cmd)),
-      StatusIs(absl::StatusCode::kInvalidArgument));
-}
-
 class FakeCommand : public se::CommandBuffer::Command {};
 
 class FakeKernel : public se::Kernel {
@@ -525,6 +417,75 @@ class FakeKernel : public se::Kernel {
     return absl::OkStatus();
   }
 };
+
+TEST(RecordFfiTest, KernelLaunchRejectsInvalidRecordKernel) {
+  se::MockStreamExecutor mock_executor;
+  ON_CALL(mock_executor, device_ordinal).WillByDefault(Return(0));
+  EXPECT_CALL(mock_executor, LoadKernel).WillOnce([] {
+    return std::make_unique<FakeKernel>();
+  });
+
+  FfiKernelRegistry registry(/*num_devices=*/1);
+  constexpr char kDummyCubin[] = "cubin";
+  ASSERT_OK_AND_ASSIGN(
+      FfiKernelRegistry::RegisterResult registered,
+      registry.Register(&mock_executor, "k0", kDummyCubin, sizeof(kDummyCubin),
+                        XLA_FFI_SourceFormat_CUBIN, /*use_pdl=*/false,
+                        /*required_features=*/0));
+
+  se::MockCommandBuffer mock_cmd_buffer;
+  const XLA_FFI_RecordApi* ffi_api = GetXlaFfiRecordApi();
+  XLA_FFI_RecordContext record_ctx = {&mock_cmd_buffer, &mock_executor, {}};
+  XLA_FFI_KernelArgs empty_args = {nullptr, 0};
+  XLA_FFI_KernelLaunchParams launch_params = {
+      XLA_FFI_KernelLaunchParams_STRUCT_SIZE,
+      /*extension_start=*/nullptr,
+      /*launch_dims=*/{{1, 1, 1}, {1, 1, 1}},
+      /*shared_mem_bytes=*/0,
+      &empty_args,
+  };
+  const XLA_FFI_Command* out_cmd = nullptr;
+
+  XLA_FFI_RecordKernel valid_kernel = {
+      XLA_FFI_RecordKernel_STRUCT_SIZE,
+      /*extension_start=*/nullptr,
+      registered.kernel,
+  };
+  EXPECT_THAT(
+      ffi::TakeError(ffi_api->create_launch(
+          nullptr, &valid_kernel, &launch_params, nullptr, 0, &out_cmd)),
+      StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(
+      ffi::TakeError(ffi_api->create_launch(
+          &record_ctx, &valid_kernel, &launch_params, nullptr, 0, nullptr)),
+      StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(ffi::TakeError(ffi_api->create_launch(
+                  &record_ctx, nullptr, &launch_params, nullptr, 0, &out_cmd)),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(ffi::TakeError(ffi_api->create_launch(
+                  &record_ctx, &valid_kernel, nullptr, nullptr, 0, &out_cmd)),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+
+  XLA_FFI_RecordKernel null_kernel = {
+      XLA_FFI_RecordKernel_STRUCT_SIZE,
+      /*extension_start=*/nullptr,
+      /*kernel=*/nullptr,
+  };
+  EXPECT_THAT(
+      ffi::TakeError(ffi_api->create_launch(
+          &record_ctx, &null_kernel, &launch_params, nullptr, 0, &out_cmd)),
+      StatusIs(absl::StatusCode::kInvalidArgument));
+
+  EXPECT_THAT(
+      ffi::TakeError(ffi_api->create_launch(
+          &record_ctx, &valid_kernel, &launch_params, nullptr, 1, &out_cmd)),
+      StatusIs(absl::StatusCode::kInvalidArgument));
+  const XLA_FFI_Command* null_dep = nullptr;
+  EXPECT_THAT(
+      ffi::TakeError(ffi_api->create_launch(
+          &record_ctx, &valid_kernel, &launch_params, &null_dep, 1, &out_cmd)),
+      StatusIs(absl::StatusCode::kInvalidArgument));
+}
 
 TEST(RecordFfiTest, RecordCommandsResolveContextAndExplicitDependencies) {
   se::MockStreamExecutor mock_executor;
@@ -555,7 +516,7 @@ TEST(RecordFfiTest, RecordCommandsResolveContextAndExplicitDependencies) {
   FakeCommand empty_join_se_cmd;
 
   XLA_FFI_RecordContext record_ctx_c = {
-      &mock_cmd_buffer, &mock_executor, {&ext_dep_0, &ext_dep_1}, false};
+      &mock_cmd_buffer, &mock_executor, {&ext_dep_0, &ext_dep_1}};
   const XLA_FFI_Command* commands_storage[8] = {};
   int64_t num_commands = 0;
   XLA_FFI_RecordFrame record_frame = {
@@ -622,8 +583,7 @@ TEST(RecordFfiTest, RecordCommandsResolveContextAndExplicitDependencies) {
 TEST(RecordFfiTest, MemcpyD2DAndEmptyCommandRejectInvalidArguments) {
   se::MockStreamExecutor mock_executor;
   se::MockCommandBuffer mock_cmd_buffer;
-  XLA_FFI_RecordContext record_ctx = {
-      &mock_cmd_buffer, &mock_executor, {}, false};
+  XLA_FFI_RecordContext record_ctx = {&mock_cmd_buffer, &mock_executor, {}};
   const XLA_FFI_RecordApi* ffi_api = GetXlaFfiRecordApi();
   const XLA_FFI_Command* out_cmd = nullptr;
   const XLA_FFI_Command* null_dep = nullptr;
@@ -672,7 +632,7 @@ TEST(RecordFfiTest, MemsetResolvesDependencies) {
   FakeCommand ext_dep, root_cmd, chained_cmd;
 
   XLA_FFI_RecordContext record_ctx_c = {
-      &mock_cmd_buffer, &mock_executor, {&ext_dep}, false};
+      &mock_cmd_buffer, &mock_executor, {&ext_dep}};
   const XLA_FFI_Command* commands_storage[4] = {};
   int64_t num_commands = 0;
   XLA_FFI_RecordFrame record_frame = {
@@ -710,8 +670,7 @@ TEST(RecordFfiTest, MemsetRejectsInvalidArguments) {
   FakeCommand dummy_se_cmd;
   const auto* dummy_cmd =
       reinterpret_cast<const XLA_FFI_Command*>(&dummy_se_cmd);
-  XLA_FFI_RecordContext record_ctx = {
-      &mock_cmd_buffer, &mock_executor, {}, false};
+  XLA_FFI_RecordContext record_ctx = {&mock_cmd_buffer, &mock_executor, {}};
   const XLA_FFI_RecordApi* ffi_api = GetXlaFfiRecordApi();
 
   void* aligned_dst = reinterpret_cast<void*>(0x1000);
@@ -818,7 +777,7 @@ TEST(RecordFfiTest, CreateAndUpdateMemsetOnDevice) {
       executor->CreateCommandBuffer(se::CommandBuffer::Mode::kPrimary));
   const XLA_FFI_Command* storage[3] = {};
   int64_t num_commands = 0;
-  XLA_FFI_RecordContext record_ctx_c = {cmd_buffer.get(), executor, {}, false};
+  XLA_FFI_RecordContext record_ctx_c = {cmd_buffer.get(), executor, {}};
   XLA_FFI_RecordFrame frame = {
       &record_ctx_c, GetXlaFfiRecordApi(), XLA_FFI_RecordAction_Create,
       storage,       &num_commands,        3};
@@ -932,8 +891,7 @@ TEST(RecordFfiTest, MemsetDependencyChainingWithLaunchAndMemcpy) {
   const XLA_FFI_RecordApi* ffi_api = GetXlaFfiRecordApi();
   int64_t num_commands = 0;
   const XLA_FFI_Command* commands_storage[6] = {};
-  XLA_FFI_RecordContext record_ctx_c = {
-      cmd_buffer.get(), executor, {ext_dep}, false};
+  XLA_FFI_RecordContext record_ctx_c = {cmd_buffer.get(), executor, {ext_dep}};
   XLA_FFI_RecordFrame record_frame = {
       &record_ctx_c,    ffi_api,       XLA_FFI_RecordAction_Create,
       commands_storage, &num_commands, 6};

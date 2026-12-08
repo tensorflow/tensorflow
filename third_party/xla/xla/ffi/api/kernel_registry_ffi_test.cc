@@ -165,7 +165,6 @@ TEST(KernelRegistryFfiTest, KernelRegistry) {
     EXPECT_EQ(args->launch_params->launch_dims.grid.x, 4);
     EXPECT_EQ(args->launch_params->launch_dims.block.x, 128);
     EXPECT_EQ(args->launch_params->shared_mem_bytes, 512u);
-    EXPECT_FALSE(args->launch_params->uses_pdl);
     EXPECT_EQ(args->launch_params->args->num_args, 2);
     EXPECT_EQ(args->launch_params->args->args[0].type,
               XLA_FFI_KernelArgType_DevicePtr);
