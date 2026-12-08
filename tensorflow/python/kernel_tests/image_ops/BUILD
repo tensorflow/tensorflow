@@ -74,6 +74,7 @@ tf_py_strict_test(
     srcs = ["decode_image_op_test.py"],
     data = ["//tensorflow/core:image_testdata"],
     deps = [
+        "//tensorflow/python/framework:dtypes",
         "//tensorflow/python/framework:errors",
         "//tensorflow/python/framework:test_lib",
         "//tensorflow/python/ops:image_ops",

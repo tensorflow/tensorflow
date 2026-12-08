@@ -891,6 +891,33 @@ class DecodeImageV2Op : public OpKernel {
                 absl::InvalidArgumentError(
                     "Number of channels requested does not match input"));
 
+    // Enforce PNG-aligned dimension/pixel bounds and the 2^30 output-byte cap
+    // used by DecodeGifV2 to reject oversized headers before allocation.
+    constexpr int64_t kMaxDimension = 1LL << 27;
+    constexpr int64_t kMaxPixels = 1LL << 29;
+    constexpr int64_t kMaxOutputBytes = 1LL << 30;
+    const int64_t total_pixels =
+        static_cast<int64_t>(width) * static_cast<int64_t>(height);
+    OP_REQUIRES(
+        context,
+        width < kMaxDimension && height < kMaxDimension &&
+            total_pixels < kMaxPixels,
+        absl::InvalidArgumentError(
+            absl::StrCat("JXL size too large: ", width, " by ", height)));
+
+    const int64_t element_size = DataTypeSize(data_type_);
+    OP_REQUIRES(
+        context, element_size > 0,
+        absl::InvalidArgumentError(absl::StrCat(
+            "Invalid dtype size for `", op_type_, "`: ", data_type_)));
+    const int64_t total_bytes = total_pixels * channels * element_size;
+    OP_REQUIRES(
+        context, total_bytes < kMaxOutputBytes,
+        absl::InvalidArgumentError(absl::StrCat(
+            "JXL image too large: ", total_bytes, " bytes (", height, "x",
+            width, "x", channels, "x", element_size,
+            "). Total allocation must be less than 2^30 bytes")));
+
     Tensor* output = nullptr;
     OP_REQUIRES_OK(context,
                    context->allocate_output(

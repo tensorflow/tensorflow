@@ -18,6 +18,7 @@ import os.path
 
 import numpy as np
 
+from tensorflow.python.framework import dtypes
 from tensorflow.python.framework import errors_impl
 from tensorflow.python.framework import test_util
 from tensorflow.python.ops import image_ops
@@ -160,6 +161,51 @@ class DecodeImageOpTest(test.TestCase):
         errors_impl.InvalidArgumentError, "Failed to decode JXL header"
     ):
       self.evaluate(image_ops.decode_image(data))
+
+  @test_util.run_in_graph_and_eager_modes
+  def testJxlOversizedDimensionsRaises(self):
+    # 524238 x 262119 x 3 JXL header (~384 GiB uint8 allocation).
+    poc_a = bytes.fromhex("ff0a34ffff03c7f82ce490")
+    # 98283 x 98283 x 3 JXL header (~27 GiB uint8 allocation).
+    poc_b = bytes.fromhex("ff0a54ff2bff4d656d6c3a20")
+    # 2^27 x 1 x 3 JXL header (exceeds per-dimension bound < 2^27).
+    wide_1d = bytes.fromhex("ff0a06000000f0ffffff11")
+
+    with self.assertRaisesRegex(
+        errors_impl.InvalidArgumentError, "JXL size too large"
+    ):
+      self.evaluate(image_ops.decode_image(poc_a, channels=3))
+    with self.assertRaisesRegex(
+        errors_impl.InvalidArgumentError, "JXL size too large"
+    ):
+      self.evaluate(image_ops.decode_jpeg(poc_a, channels=3))
+    with self.assertRaisesRegex(
+        errors_impl.InvalidArgumentError, "JXL size too large"
+    ):
+      self.evaluate(image_ops.decode_png(poc_b, channels=0))
+    with self.assertRaisesRegex(
+        errors_impl.InvalidArgumentError, "JXL size too large"
+    ):
+      self.evaluate(image_ops.decode_jxl(poc_b))
+    with self.assertRaisesRegex(
+        errors_impl.InvalidArgumentError, "JXL size too large"
+    ):
+      self.evaluate(image_ops.decode_image(wide_1d))
+
+  @test_util.run_in_graph_and_eager_modes
+  def testJxlOversizedByteBudgetRaises(self):
+    # 16384 x 16384 x 3 JXL header: passes dimension (< 2^27) and pixel
+    # (< 2^29) checks, but exceeds 2^30 bytes for uint16 (1.5 GiB) and
+    # float32 (3 GiB).
+    sq_16k = bytes.fromhex("ff0afcff21ff4d656d6c3a20")
+    with self.assertRaisesRegex(
+        errors_impl.InvalidArgumentError, "JXL image too large"
+    ):
+      self.evaluate(image_ops.decode_image(sq_16k, dtype=dtypes.uint16))
+    with self.assertRaisesRegex(
+        errors_impl.InvalidArgumentError, "JXL image too large"
+    ):
+      self.evaluate(image_ops.decode_image(sq_16k, dtype=dtypes.float32))
 
 
 if __name__ == "__main__":
