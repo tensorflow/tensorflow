@@ -329,7 +329,7 @@ pip = use_extension("@rules_python//python/extensions:pip.bzl", "pip")
     target_platforms = [
         "{os}_x86_64",
         "{os}_aarch64",
-        "linux_s390x",
+        "linux_s390x",  # s390x is only supported on Linux
     ] + ([
         "{os}_x86_64_freethreaded",
         "{os}_aarch64_freethreaded",
