@@ -434,23 +434,31 @@ bool CUDAFft::DoFftWithDirectionInternal(Stream* stream, fft::Plan* plan,
   return true;
 }
 
-#define STREAM_EXECUTOR_CUDA_DEFINE_FFT(__type, __fft_type1, __fft_type2,      \
-                                        __fft_type3)                           \
-  bool CUDAFft::DoFft(Stream* stream, fft::Plan* plan,                         \
-                      const DeviceAddress<std::complex<__type>>& input,        \
-                      DeviceAddress<std::complex<__type>>* output) {           \
-    return DoFftWithDirectionInternal(stream, plan, cufftExec##__fft_type1,    \
-                                      input, output);                          \
-  }                                                                            \
-  bool CUDAFft::DoFft(Stream* stream, fft::Plan* plan,                         \
-                      const DeviceAddress<__type>& input,                      \
-                      DeviceAddress<std::complex<__type>>* output) {           \
-    return DoFftInternal(stream, plan, cufftExec##__fft_type2, input, output); \
-  }                                                                            \
-  bool CUDAFft::DoFft(Stream* stream, fft::Plan* plan,                         \
-                      const DeviceAddress<std::complex<__type>>& input,        \
-                      DeviceAddress<__type>* output) {                         \
-    return DoFftInternal(stream, plan, cufftExec##__fft_type3, input, output); \
+#define STREAM_EXECUTOR_CUDA_DEFINE_FFT(__type, __fft_type1, __fft_type2,    \
+                                        __fft_type3)                         \
+  bool CUDAFft::DoFft(Stream* stream, fft::Plan* plan,                       \
+                      const DeviceAddress<std::complex<__type>>& input,      \
+                      DeviceAddress<std::complex<__type>>* output) {         \
+    return DoFftWithDirectionInternal(                                       \
+        stream, plan,                                                        \
+        [](auto... args) { return cufftExec##__fft_type1(args...); }, input, \
+        output);                                                             \
+  }                                                                          \
+  bool CUDAFft::DoFft(Stream* stream, fft::Plan* plan,                       \
+                      const DeviceAddress<__type>& input,                    \
+                      DeviceAddress<std::complex<__type>>* output) {         \
+    return DoFftInternal(                                                    \
+        stream, plan,                                                        \
+        [](auto... args) { return cufftExec##__fft_type2(args...); }, input, \
+        output);                                                             \
+  }                                                                          \
+  bool CUDAFft::DoFft(Stream* stream, fft::Plan* plan,                       \
+                      const DeviceAddress<std::complex<__type>>& input,      \
+                      DeviceAddress<__type>* output) {                       \
+    return DoFftInternal(                                                    \
+        stream, plan,                                                        \
+        [](auto... args) { return cufftExec##__fft_type3(args...); }, input, \
+        output);                                                             \
   }
 
 STREAM_EXECUTOR_CUDA_DEFINE_FFT(float, C2C, R2C, C2R)
