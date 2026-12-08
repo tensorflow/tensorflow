@@ -124,6 +124,7 @@ limitations under the License.
 #include "xla/stream_executor/device_interconnect_resource.h"
 #include "xla/stream_executor/gpu/dma_buf.h"
 #include "xla/stream_executor/gpu/gpu_executor.h"
+#include "xla/stream_executor/gpu/locality_domain_memory.h"
 #include "xla/stream_executor/integrations/tf_allocator_adapter.h"
 #include "xla/stream_executor/memory_space.h"
 #include "xla/stream_executor/platform.h"
@@ -134,6 +135,7 @@ limitations under the License.
 #include "xla/tsl/concurrency/async_value_ref.h"
 #include "xla/tsl/concurrency/ref_count.h"
 #include "xla/tsl/framework/allocator.h"
+#include "xla/tsl/framework/bfc_allocator.h"
 #include "xla/tsl/platform/env.h"
 #include "xla/tsl/platform/errors.h"
 #include "xla/tsl/platform/statusor.h"
@@ -1562,6 +1564,45 @@ absl::StatusOr<MemFraction> ResolveBfcMemFraction(
   return fraction;
 }
 
+absl::StatusOr<uint64_t> AddLocalityDomainAllocators(
+    const GpuAllocatorConfig& config, LocalDeviceState* device,
+    std::vector<se::MultiDeviceAdapter::AllocatorInfo>& allocators) {
+  if (config.locality_domain_memory_size <= 0) {
+    return 0;
+  }
+  se::StreamExecutor* executor = device->executor();
+  const int domain_count =
+      executor->GetDeviceDescription().locality_domain_count();
+  if (domain_count <= 1) {
+    return FailedPrecondition(
+        "locality_domain_memory_size is set, but device %d does not "
+        "have multiple locality domains (locality_domain_count=%d)",
+        executor->device_ordinal(), domain_count);
+  }
+  // Domain pools are reserved before the default pool exists so that the
+  // driver's placement of default memory cannot starve a domain.
+  uint64_t reserved_bytes = 0;
+  for (int domain = 0; domain < domain_count; ++domain) {
+    ABSL_ASSIGN_OR_RETURN(int64_t memory_space,
+                     se::gpu::EncodeLocalityDomainMemorySpace(domain));
+    ABSL_ASSIGN_OR_RETURN(std::unique_ptr<tsl::BFCAllocator> domain_allocator,
+                     CreateLocalityDomainBFCAllocator(
+                         executor, domain, config.locality_domain_memory_size,
+                         config.sub_allocator_alloc_visitors,
+                         config.sub_allocator_free_visitors));
+    // The pool is fully preallocated, so its committed bytes are the physical
+    // memory taken from the default pool's budget.
+    std::optional<tsl::AllocatorStats> domain_stats =
+        domain_allocator->GetStats();
+    reserved_bytes += domain_stats.has_value()
+                          ? domain_stats->pool_bytes.value_or(0)
+                          : config.locality_domain_memory_size;
+    allocators.push_back(
+        {std::move(domain_allocator), device->compute_stream(), memory_space});
+  }
+  return reserved_bytes;
+}
+
 // Constructs a GPU device memory allocator to use, according to the allocator
 // configuration the client requested.
 absl::StatusOr<std::unique_ptr<se::DeviceAddressAllocator>>
@@ -1584,6 +1625,13 @@ GetStreamExecutorGpuDeviceAllocator(
       !IsVmmAllocatorAllowed()) {
     return absl::FailedPreconditionError(
         "The VMM allocator is in an experimental mode.");
+  }
+
+  if (allocator_config.locality_domain_memory_size > 0 &&
+      effective_kind != GpuAllocatorConfig::Kind::kDefault &&
+      effective_kind != GpuAllocatorConfig::Kind::kBFC) {
+    return absl::InvalidArgumentError(
+        "locality_domain_memory_size is only supported by the BFC allocator.");
   }
 
   // Set when a single preallocated BFC allocator serves both default and
@@ -1633,6 +1681,10 @@ GetStreamExecutorGpuDeviceAllocator(
                                  : tsl::AllocationEnd::kLower;
       for (const auto& ordinal_and_device : addressable_devices) {
         ABSL_ASSIGN_OR_RETURN(
+            uint64_t locality_domain_reserved_bytes,
+            AddLocalityDomainAllocators(
+                allocator_config, ordinal_and_device.second.get(), allocators));
+        ABSL_ASSIGN_OR_RETURN(
             auto bfc_allocator,
             CreateBFCAllocator(
                 ordinal_and_device.second->executor(), memory_fraction,
@@ -1640,7 +1692,9 @@ GetStreamExecutorGpuDeviceAllocator(
                 allocator_config.gpu_system_memory_size,
                 allocator_config.sub_allocator_alloc_visitors,
                 allocator_config.sub_allocator_free_visitors,
-                /*enable_spatial_partitioning=*/shared_collective_pool));
+                /*enable_spatial_partitioning=*/shared_collective_pool,
+                /*name_prefix=*/"GPU",
+                /*reserved_bytes=*/locality_domain_reserved_bytes));
         allocators.push_back(
             {bfc_allocator, ordinal_and_device.second->compute_stream(),
              /*memory_space=*/

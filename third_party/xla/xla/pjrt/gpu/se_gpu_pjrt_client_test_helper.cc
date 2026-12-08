@@ -42,6 +42,7 @@ limitations under the License.
 #include "xla/pjrt/pjrt_client.h"
 #include "xla/pjrt/pjrt_compiler.h"
 #include "xla/pjrt/pjrt_executable.h"
+#include "xla/pjrt/plugin/xla_gpu/xla_gpu_allocator_config.h"
 #include "xla/pjrt/plugin/xla_gpu/xla_gpu_client_options.h"
 #include "xla/pjrt/proto/compile_options.pb.h"
 #include "xla/pjrt/raw_buffer.h"
@@ -65,6 +66,14 @@ GpuClientOptions GetTestGpuClientOptions(int num_devices) {
     allowed.insert(i);
   }
   options.allowed_devices = std::move(allowed);
+  return options;
+}
+
+GpuClientOptions GetTestLocalityDomainGpuClientOptions(int num_devices) {
+  GpuClientOptions options = GetTestGpuClientOptions(num_devices);
+  options.allocator_config.kind = GpuAllocatorConfig::Kind::kBFC;
+  options.allocator_config.locality_domain_memory_size =
+      kTestLocalityDomainMemorySize;
   return options;
 }
 

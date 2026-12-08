@@ -15,6 +15,7 @@ limitations under the License.
 
 #include "xla/pjrt/gpu/gpu_helpers.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -33,6 +34,7 @@ limitations under the License.
 #include "xla/pjrt/gpu/allocator_config.h"
 #include "xla/stream_executor/device_address.h"
 #include "xla/stream_executor/memory_allocation.h"
+#include "xla/stream_executor/memory_allocator.h"
 #include "xla/stream_executor/memory_reservation.h"
 #include "xla/stream_executor/mock_stream_executor.h"
 #include "xla/tsl/framework/allocator.h"
@@ -103,12 +105,14 @@ class BfcMemorySizingTest : public ::testing::Test {
  protected:
   absl::StatusOr<std::shared_ptr<tsl::BFCAllocator>> Create(
       const MemFraction& fraction,
-      std::optional<int64_t> initial_bytes = std::nullopt) {
+      std::optional<int64_t> initial_bytes = std::nullopt,
+      uint64_t reserved_bytes = 0) {
     return CreateBFCAllocator(&executor_, fraction, /*preallocate=*/true,
                               initial_bytes,
                               /*sub_allocator_alloc_visitors=*/{},
                               /*sub_allocator_free_visitors=*/{},
-                              /*enable_spatial_partitioning=*/true);
+                              /*enable_spatial_partitioning=*/true,
+                              /*name_prefix=*/"GPU", reserved_bytes);
   }
 
   SizingExecutor executor_;
@@ -198,6 +202,115 @@ TEST_F(BfcMemorySizingTest, TempBufferPoolNeedsMemoryLeftByPreallocatedPool) {
                   /*gpu_system_memory_size=*/std::nullopt, {}, {}),
               StatusIs(absl::StatusCode::kInvalidArgument,
                        HasSubstr("leaves no device memory")));
+}
+
+TEST_F(BfcMemorySizingTest, FixedPolicyCarvesReservedBytesFromBudget) {
+  ASSERT_OK_AND_ASSIGN(auto allocator, Create(FixedMemFraction{0.5},
+                                              /*initial_bytes=*/std::nullopt,
+                                              /*reserved_bytes=*/8 * kMiB));
+  EXPECT_EQ(allocator->GetStats()->bytes_limit, 24 * kMiB);
+  EXPECT_EQ(executor_.reservations_, 0);
+}
+
+TEST_F(BfcMemorySizingTest, GrowthCapExcludesReservedBytes) {
+  // A 16 MiB start and a 32 MiB cap, with 8 MiB owned by other pools, leave an
+  // 8 MiB initial allocation that may grow to 24 MiB.
+  for (bool explicit_initial : {false, true}) {
+    SCOPED_TRACE(explicit_initial);
+    ASSERT_OK_AND_ASSIGN(
+        auto allocator,
+        Create(
+            FlexMemFraction{16.0 / 64, 32.0 / 64},
+            explicit_initial ? std::optional<int64_t>(16 * kMiB) : std::nullopt,
+            /*reserved_bytes=*/8 * kMiB));
+    EXPECT_EQ(allocator->GetStats()->bytes_limit, 24 * kMiB);
+  }
+}
+
+TEST_F(BfcMemorySizingTest, RejectsReservedBytesThatDoNotFitUnderGrowthCap) {
+  struct Case {
+    int64_t initial_bytes;
+    uint64_t reserved_bytes;
+  };
+  // The cap is 32 MiB. In the first case the reservation alone exceeds it. In
+  // the second, the 24 MiB initial allocation only fits under the full cap,
+  // not under the 16 MiB left after the reservation.
+  for (const Case& c :
+       {Case{48 * kMiB, 40 * kMiB}, Case{40 * kMiB, 16 * kMiB}}) {
+    SCOPED_TRACE(c.reserved_bytes);
+    EXPECT_THAT(
+        Create(FlexMemFraction{16.0 / 64, 32.0 / 64}, c.initial_bytes,
+               c.reserved_bytes),
+        StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("growth cap")));
+  }
+}
+
+TEST_F(BfcMemorySizingTest, LocalityDomainRejectsInvalidMemorySizes) {
+  constexpr size_t kGranularity = 2 * kMiB;
+  const size_t max_valid =
+      static_cast<size_t>(std::numeric_limits<int64_t>::max()) -
+      (kGranularity - 1);
+  for (size_t invalid_size :
+       {size_t{0}, max_valid + 1,
+        static_cast<size_t>(std::numeric_limits<int64_t>::max()),
+        std::numeric_limits<size_t>::max()}) {
+    SCOPED_TRACE(invalid_size);
+    EXPECT_THAT(CreateLocalityDomainBFCAllocator(
+                    &executor_, /*locality_domain_id=*/0, invalid_size,
+                    /*sub_allocator_alloc_visitors=*/{},
+                    /*sub_allocator_free_visitors=*/{}),
+                StatusIs(absl::StatusCode::kInvalidArgument));
+  }
+}
+
+class OversizedAllocation : public se::MemoryAllocation {
+ public:
+  explicit OversizedAllocation(size_t size) : size_(size) {}
+  se::DeviceAddressBase address() const override {
+    return se::DeviceAddressBase(reinterpret_cast<void*>(0x20000000), size_);
+  }
+
+ private:
+  size_t size_;
+};
+
+class OversizedMemoryAllocator : public se::MemoryAllocator {
+ public:
+  explicit OversizedMemoryAllocator(size_t min_allocation_size)
+      : min_allocation_size_(min_allocation_size) {}
+
+  absl::StatusOr<std::unique_ptr<se::MemoryAllocation>> Allocate(
+      uint64_t size) override {
+    return std::make_unique<OversizedAllocation>(
+        std::max<size_t>(size, min_allocation_size_));
+  }
+
+ private:
+  size_t min_allocation_size_;
+};
+
+class OversizedLocalityExecutor : public SizingExecutor {
+ public:
+  explicit OversizedLocalityExecutor(size_t min_allocation_size)
+      : min_allocation_size_(min_allocation_size) {}
+
+  absl::StatusOr<std::unique_ptr<se::MemoryAllocator>>
+  CreateLocalityDomainMemoryAllocator(int /*locality_domain_id*/) override {
+    return std::make_unique<OversizedMemoryAllocator>(min_allocation_size_);
+  }
+
+ private:
+  size_t min_allocation_size_;
+};
+
+TEST_F(BfcMemorySizingTest, LocalityDomainRejectsOversizedBackendGranularity) {
+  OversizedLocalityExecutor executor(/*min_allocation_size=*/4 * kMiB);
+  EXPECT_THAT(CreateLocalityDomainBFCAllocator(
+                  &executor, /*locality_domain_id=*/0, 2 * kMiB,
+                  /*sub_allocator_alloc_visitors=*/{},
+                  /*sub_allocator_free_visitors=*/{}),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("exceeds the configured")));
 }
 
 constexpr size_t kPoolLimit = 24 * kMiB;
