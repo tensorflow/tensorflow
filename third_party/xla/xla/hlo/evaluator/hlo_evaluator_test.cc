@@ -80,6 +80,7 @@ namespace xla {
 namespace {
 
 using ::absl_testing::StatusIs;
+using ::testing::ElementsAre;
 using ::testing::HasSubstr;
 
 static std::array<bool, 2> use_bf16_params{true, false};
@@ -7589,6 +7590,393 @@ TEST_F(HloEvaluatorTest, SortC64) {
   EXPECT_TRUE(LiteralTestUtil::Equal(expected, result));
 }
 
+TEST_F(HloEvaluatorTest, SortFastPathPartialAndTotalOrderNaN) {
+  constexpr absl::string_view kPartialFastHlo = R"hlo(
+    HloModule m
+    cmp {
+      p0 = f32[] parameter(0)
+      p1 = f32[] parameter(1)
+      p2 = s32[] parameter(2)
+      p3 = s32[] parameter(3)
+      ROOT lt = pred[] compare(p0, p1), direction=LT
+    }
+    ENTRY main {
+      k = f32[10] parameter(0)
+      v = s32[10] parameter(1)
+      ROOT s = (f32[10], s32[10]) sort(k, v), dimensions={0}, to_apply=cmp
+    }
+  )hlo";
+  constexpr absl::string_view kPartialSlowHlo = R"hlo(
+    HloModule m
+    cmp {
+      p0 = f32[] parameter(0)
+      p1 = f32[] parameter(1)
+      p2 = s32[] parameter(2)
+      p3 = s32[] parameter(3)
+      c0 = f32[] copy(p0)
+      ROOT lt = pred[] compare(c0, p1), direction=LT
+    }
+    ENTRY main {
+      k = f32[10] parameter(0)
+      v = s32[10] parameter(1)
+      ROOT s = (f32[10], s32[10]) sort(k, v), dimensions={0}, to_apply=cmp
+    }
+  )hlo";
+  const float nan = std::numeric_limits<float>::quiet_NaN();
+  const Literal keys = LiteralUtil::CreateR1<float>(
+      {3.0f, 1.0f, nan, -2.0f, -0.0f, 0.0f, -nan, 5.0f, -4.0f, 1.0f});
+  const Literal vals =
+      LiteralUtil::CreateR1<int32_t>({0, 1, 2, 3, 4, 5, 6, 7, 8, 9});
+
+  ASSERT_OK_AND_ASSIGN(m_, ParseAndReturnVerifiedModule(kPartialFastHlo));
+  ASSERT_OK_AND_ASSIGN(
+      Literal partial_fast,
+      HloEvaluator().Evaluate(*m_->entry_computation(), {&keys, &vals}));
+  ASSERT_OK_AND_ASSIGN(m_, ParseAndReturnVerifiedModule(kPartialSlowHlo));
+  ASSERT_OK_AND_ASSIGN(
+      Literal partial_slow,
+      HloEvaluator().Evaluate(*m_->entry_computation(), {&keys, &vals}));
+  EXPECT_TRUE(LiteralTestUtil::Equal(partial_slow, partial_fast));
+
+  constexpr absl::string_view kTotalOrderHlo = R"hlo(
+    HloModule m
+    cmp {
+      p0 = f32[] parameter(0)
+      p1 = f32[] parameter(1)
+      p2 = s32[] parameter(2)
+      p3 = s32[] parameter(3)
+      ROOT lt = pred[] compare(p0, p1), direction=LT, type=TOTALORDER
+    }
+    ENTRY main {
+      k = f32[10] parameter(0)
+      v = s32[10] parameter(1)
+      ROOT s = (f32[10], s32[10]) sort(k, v), dimensions={0}, to_apply=cmp
+    }
+  )hlo";
+  ASSERT_OK_AND_ASSIGN(m_, ParseAndReturnVerifiedModule(kTotalOrderHlo));
+  ASSERT_OK_AND_ASSIGN(
+      Literal total_res,
+      HloEvaluator().Evaluate(*m_->entry_computation(), {&keys, &vals}));
+  EXPECT_THAT(total_res.DecomposeTuple()[1].data<int32_t>(),
+              ElementsAre(6, 8, 3, 4, 5, 1, 9, 0, 7, 2));
+}
+
+TEST_F(HloEvaluatorTest, SortFastPathSwappedAndBooleanComparators) {
+  constexpr absl::string_view kSwappedHlo = R"hlo(
+    HloModule m
+    cmp {
+      p0 = s32[] parameter(0)
+      p1 = s32[] parameter(1)
+      ROOT lt = pred[] compare(p1, p0), direction=LT
+    }
+    ENTRY main {
+      k = s32[5] constant({3, 1, 4, 1, 5})
+      ROOT s = s32[5] sort(k), dimensions={0}, to_apply=cmp
+    }
+  )hlo";
+  ASSERT_OK_AND_ASSIGN(m_, ParseAndReturnVerifiedModule(kSwappedHlo));
+  ASSERT_OK_AND_ASSIGN(Literal swapped_res,
+                       HloEvaluator().Evaluate(*m_->entry_computation(), {}));
+  EXPECT_THAT(swapped_res.data<int32_t>(), ElementsAre(5, 4, 3, 1, 1));
+
+  constexpr absl::string_view kOrAndTieBreakHlo = R"hlo(
+    HloModule m
+    cmp {
+      p0 = s32[] parameter(0)
+      p1 = s32[] parameter(1)
+      p2 = s32[] parameter(2)
+      p3 = s32[] parameter(3)
+      p4 = s32[] parameter(4)
+      p5 = s32[] parameter(5)
+      gt = pred[] compare(p0, p1), direction=GT
+      eq = pred[] compare(p0, p1), direction=EQ
+      lt2 = pred[] compare(p2, p3), direction=LT
+      tie = pred[] and(eq, lt2)
+      ROOT r = pred[] or(gt, tie)
+    }
+    ENTRY main {
+      k0 = s32[5] constant({2, 5, 2, 5, 2})
+      k1 = s32[5] constant({30, 20, 10, 10, 10})
+      id = s32[5] constant({0, 1, 2, 3, 4})
+      ROOT s = (s32[5], s32[5], s32[5]) sort(k0, k1, id), dimensions={0},
+        to_apply=cmp
+    }
+  )hlo";
+  ASSERT_OK_AND_ASSIGN(m_, ParseAndReturnVerifiedModule(kOrAndTieBreakHlo));
+  ASSERT_OK_AND_ASSIGN(Literal or_and_res,
+                       HloEvaluator().Evaluate(*m_->entry_computation(), {}));
+  EXPECT_THAT(or_and_res.DecomposeTuple()[2].data<int32_t>(),
+              ElementsAre(3, 1, 2, 4, 0));
+
+  constexpr absl::string_view kSelectNotXorHlo = R"hlo(
+    HloModule m
+    cmp {
+      p0 = s32[] parameter(0)
+      p1 = s32[] parameter(1)
+      p2 = s32[] parameter(2)
+      p3 = s32[] parameter(3)
+      ge = pred[] compare(p0, p1), direction=GE
+      lt0 = pred[] not(ge)
+      eq0 = pred[] compare(p0, p1), direction=EQ
+      le1 = pred[] compare(p2, p3), direction=LE
+      t = pred[] constant(true)
+      gt1 = pred[] xor(le1, t)
+      ROOT r = pred[] select(eq0, gt1, lt0)
+    }
+    ENTRY main {
+      k0 = s32[4] constant({2, 1, 2, 1})
+      k1 = s32[4] constant({10, 5, 30, 20})
+      ROOT s = (s32[4], s32[4]) sort(k0, k1), dimensions={0}, to_apply=cmp
+    }
+  )hlo";
+  ASSERT_OK_AND_ASSIGN(m_, ParseAndReturnVerifiedModule(kSelectNotXorHlo));
+  ASSERT_OK_AND_ASSIGN(Literal sel_res,
+                       HloEvaluator().Evaluate(*m_->entry_computation(), {}));
+  std::vector<Literal> sel_parts = sel_res.DecomposeTuple();
+  EXPECT_THAT(sel_parts[0].data<int32_t>(), ElementsAre(1, 1, 2, 2));
+  EXPECT_THAT(sel_parts[1].data<int32_t>(), ElementsAre(20, 5, 30, 10));
+}
+
+class CountingHloEvaluator : public HloEvaluator {
+ public:
+  std::unique_ptr<HloEvaluator> CreateEmbedded(
+      int64_t max_loop_iterations) override {
+    ++embedded_calls;
+    return HloEvaluator::CreateEmbedded(max_loop_iterations);
+  }
+  int embedded_calls = 0;
+};
+
+TEST_F(HloEvaluatorTest, SortFastPathPathSelectionAndFallback) {
+  constexpr absl::string_view kS4FastHlo = R"hlo(
+    HloModule m
+    cmp {
+      p0 = s4[] parameter(0)
+      p1 = s4[] parameter(1)
+      ROOT lt = pred[] compare(p0, p1), direction=LT
+    }
+    ENTRY main {
+      k = s4[4] constant({3, -2, 7, -8})
+      ROOT s = s4[4] sort(k), dimensions={0}, to_apply=cmp
+    }
+  )hlo";
+  ASSERT_OK_AND_ASSIGN(m_, ParseAndReturnVerifiedModule(kS4FastHlo));
+  CountingHloEvaluator fast_eval;
+  ASSERT_OK_AND_ASSIGN(Literal s4_res,
+                       fast_eval.Evaluate(*m_->entry_computation(), {}));
+  EXPECT_EQ(fast_eval.embedded_calls, 0);
+  EXPECT_TRUE(LiteralTestUtil::Equal(
+      LiteralUtil::CreateR1<s4>({s4(-8), s4(-2), s4(3), s4(7)}), s4_res));
+
+  // eval_literal_handler_ forces the slow path so comparator instructions still
+  // notify the callback.
+  CountingHloEvaluator handler_eval;
+  int callback_hits = 0;
+  handler_eval.set_eval_literal_handler(
+      [&](const HloInstruction*, const LiteralSlice&) { ++callback_hits; });
+  ASSERT_OK_AND_ASSIGN(Literal handler_res,
+                       handler_eval.Evaluate(*m_->entry_computation(), {}));
+  EXPECT_GT(handler_eval.embedded_calls, 0);
+  EXPECT_GT(callback_hits, 0);
+  EXPECT_TRUE(LiteralTestUtil::Equal(s4_res, handler_res));
+
+  // A dead erroring instruction in the comparator must still fall back and fail
+  // just like the general evaluator.
+  constexpr absl::string_view kDeadErrorHlo = R"hlo(
+    HloModule m
+    cmp {
+      p0 = s32[] parameter(0)
+      p1 = s32[] parameter(1)
+      c0 = c64[] constant((1, 2))
+      c1 = c64[] constant((3, 4))
+      dead_err = pred[] compare(c0, c1), direction=LT
+      ROOT lt = pred[] compare(p0, p1), direction=LT
+    }
+    ENTRY main {
+      k = s32[2] constant({2, 1})
+      ROOT s = s32[2] sort(k), dimensions={0}, to_apply=cmp
+    }
+  )hlo";
+  ASSERT_OK_AND_ASSIGN(m_, ParseAndReturnVerifiedModule(kDeadErrorHlo));
+  CountingHloEvaluator dead_eval;
+  EXPECT_THAT(dead_eval.Evaluate(*m_->entry_computation(), {}).status(),
+              StatusIs(absl::StatusCode::kUnimplemented,
+                       HasSubstr("Unsupported comparison")));
+  EXPECT_GT(dead_eval.embedded_calls, 0);
+
+  constexpr absl::string_view kComplexOrderedHlo = R"hlo(
+    HloModule m
+    cmp {
+      p0 = c64[] parameter(0)
+      p1 = c64[] parameter(1)
+      ROOT lt = pred[] compare(p0, p1), direction=LT
+    }
+    ENTRY main {
+      k = c64[2] constant({(1, 2), (3, 4)})
+      ROOT s = c64[2] sort(k), dimensions={0}, to_apply=cmp
+    }
+  )hlo";
+  ASSERT_OK_AND_ASSIGN(m_, ParseAndReturnVerifiedModule(kComplexOrderedHlo));
+  CountingHloEvaluator complex_eval;
+  EXPECT_THAT(complex_eval.Evaluate(*m_->entry_computation(), {}).status(),
+              StatusIs(absl::StatusCode::kUnimplemented,
+                       HasSubstr("Unsupported comparison")));
+  EXPECT_GT(complex_eval.embedded_calls, 0);
+}
+
+TEST_F(HloEvaluatorTest, CompiledScalarReduceArgmaxReduceWindowAndMap) {
+  constexpr absl::string_view kArgmaxReduceHlo = R"hlo(
+    HloModule m
+    argmax {
+      lhs_val = f32[] parameter(0)
+      lhs_idx = s32[] parameter(1)
+      rhs_val = f32[] parameter(2)
+      rhs_idx = s32[] parameter(3)
+      gt = pred[] compare(lhs_val, rhs_val), direction=GT
+      eq = pred[] compare(lhs_val, rhs_val), direction=EQ
+      lt_idx = pred[] compare(lhs_idx, rhs_idx), direction=LT
+      tie = pred[] and(eq, lt_idx)
+      pick_lhs = pred[] or(gt, tie)
+      out_val = f32[] select(pick_lhs, lhs_val, rhs_val)
+      out_idx = s32[] select(pick_lhs, lhs_idx, rhs_idx)
+      ROOT out = (f32[], s32[]) tuple(out_val, out_idx)
+    }
+    ENTRY main {
+      vals = f32[2,5] constant({{1.0, 5.0, 5.0, 2.0, 4.0},
+                                {-3.0, -1.0, -1.0, -2.0, -4.0}})
+      idxs = s32[2,5] constant({{0, 1, 2, 3, 4},
+                                {0, 1, 2, 3, 4}})
+      init_v = f32[] constant(-inf)
+      init_i = s32[] constant(0)
+      ROOT r = (f32[2], s32[2]) reduce(vals, idxs, init_v, init_i),
+        dimensions={1}, to_apply=argmax
+    }
+  )hlo";
+  ASSERT_OK_AND_ASSIGN(m_, ParseAndReturnVerifiedModule(kArgmaxReduceHlo));
+  CountingHloEvaluator fast_reduce;
+  ASSERT_OK_AND_ASSIGN(Literal fast_argmax,
+                       fast_reduce.Evaluate(*m_->entry_computation(), {}));
+  EXPECT_EQ(fast_reduce.embedded_calls, 0);
+
+  CountingHloEvaluator slow_reduce;
+  slow_reduce.set_eval_literal_handler(
+      [](const HloInstruction*, const LiteralSlice&) {});
+  ASSERT_OK_AND_ASSIGN(Literal slow_argmax,
+                       slow_reduce.Evaluate(*m_->entry_computation(), {}));
+  EXPECT_GT(slow_reduce.embedded_calls, 0);
+  EXPECT_TRUE(LiteralTestUtil::Equal(slow_argmax, fast_argmax));
+  std::vector<Literal> argmax_parts = fast_argmax.DecomposeTuple();
+  EXPECT_THAT(argmax_parts[0].data<float>(), ElementsAre(5.0f, -1.0f));
+  EXPECT_THAT(argmax_parts[1].data<int32_t>(), ElementsAre(1, 1));
+
+  // Variadic ReduceWindow (windowed argmax) and multi operand Map.
+  constexpr absl::string_view kWindowArgmaxAndMapHlo = R"hlo(
+    HloModule m
+    argmax {
+      lhs_val = f32[] parameter(0)
+      lhs_idx = s32[] parameter(1)
+      rhs_val = f32[] parameter(2)
+      rhs_idx = s32[] parameter(3)
+      gt = pred[] compare(lhs_val, rhs_val), direction=GT
+      eq = pred[] compare(lhs_val, rhs_val), direction=EQ
+      lt_idx = pred[] compare(lhs_idx, rhs_idx), direction=LT
+      tie = pred[] and(eq, lt_idx)
+      pick_lhs = pred[] or(gt, tie)
+      out_val = f32[] select(pick_lhs, lhs_val, rhs_val)
+      out_idx = s32[] select(pick_lhs, lhs_idx, rhs_idx)
+      ROOT out = (f32[], s32[]) tuple(out_val, out_idx)
+    }
+    map_fn {
+      a = s32[] parameter(0)
+      b = s32[] parameter(1)
+      diff = s32[] subtract(a, b)
+      neg_b = s32[] not(b)
+      pos = pred[] compare(diff, b), direction=GT
+      sum = s32[] add(a, b)
+      xored = s32[] xor(diff, neg_b)
+      ROOT out = s32[] select(pos, sum, xored)
+    }
+    ENTRY main {
+      vals = f32[4] constant({2.0, 5.0, 5.0, 1.0})
+      idxs = s32[4] constant({0, 1, 2, 3})
+      init_v = f32[] constant(-inf)
+      init_i = s32[] constant(0)
+      rw = (f32[3], s32[3]) reduce-window(vals, idxs, init_v, init_i),
+        window={size=2 stride=1}, to_apply=argmax
+      rw_val = f32[3] get-tuple-element(rw), index=0
+      rw_idx = s32[3] get-tuple-element(rw), index=1
+      bias = s32[3] constant({1, 0, 2})
+      mapped = s32[3] map(rw_idx, bias), dimensions={0}, to_apply=map_fn
+      ROOT out = (f32[3], s32[3], s32[3]) tuple(rw_val, rw_idx, mapped)
+    }
+  )hlo";
+  ASSERT_OK_AND_ASSIGN(m_,
+                       ParseAndReturnVerifiedModule(kWindowArgmaxAndMapHlo));
+  CountingHloEvaluator fast_rw_map;
+  ASSERT_OK_AND_ASSIGN(Literal fast_rw_res,
+                       fast_rw_map.Evaluate(*m_->entry_computation(), {}));
+  EXPECT_EQ(fast_rw_map.embedded_calls, 0);
+
+  CountingHloEvaluator slow_rw_map;
+  slow_rw_map.set_eval_literal_handler(
+      [](const HloInstruction*, const LiteralSlice&) {});
+  ASSERT_OK_AND_ASSIGN(Literal slow_rw_res,
+                       slow_rw_map.Evaluate(*m_->entry_computation(), {}));
+  EXPECT_GT(slow_rw_map.embedded_calls, 0);
+  EXPECT_TRUE(LiteralTestUtil::Equal(slow_rw_res, fast_rw_res));
+  std::vector<Literal> rw_parts = fast_rw_res.DecomposeTuple();
+  EXPECT_THAT(rw_parts[0].data<float>(), ElementsAre(5.0f, 5.0f, 5.0f));
+  EXPECT_THAT(rw_parts[1].data<int32_t>(), ElementsAre(1, 1, 2));
+}
+
+class NoCompiledScalarHloEvaluator : public CountingHloEvaluator {
+ public:
+  bool CanUseCompiledScalarComputation() const override { return false; }
+};
+
+TEST_F(HloEvaluatorTest, ReduceWindowSingleOpReducerIgnoresCompiledOptOut) {
+  constexpr absl::string_view kHlo = R"hlo(
+    HloModule m
+    add {
+      lhs = f32[] parameter(0)
+      rhs = f32[] parameter(1)
+      ROOT sum = f32[] add(lhs, rhs)
+    }
+    argmax {
+      lhs_val = f32[] parameter(0)
+      lhs_idx = s32[] parameter(1)
+      rhs_val = f32[] parameter(2)
+      rhs_idx = s32[] parameter(3)
+      gt = pred[] compare(lhs_val, rhs_val), direction=GT
+      out_val = f32[] select(gt, lhs_val, rhs_val)
+      out_idx = s32[] select(gt, lhs_idx, rhs_idx)
+      ROOT out = (f32[], s32[]) tuple(out_val, out_idx)
+    }
+    ENTRY main {
+      vals = f32[4] constant({2.0, 5.0, 3.0, 1.0})
+      idxs = s32[4] constant({0, 1, 2, 3})
+      zero = f32[] constant(0)
+      init_v = f32[] constant(-inf)
+      init_i = s32[] constant(0)
+      sum = f32[3] reduce-window(vals, zero), window={size=2}, to_apply=add
+      rw = (f32[3], s32[3]) reduce-window(vals, idxs, init_v, init_i),
+        window={size=2}, to_apply=argmax
+      rw_idx = s32[3] get-tuple-element(rw), index=1
+      ROOT out = (f32[3], s32[3]) tuple(sum, rw_idx)
+    }
+  )hlo";
+  ASSERT_OK_AND_ASSIGN(m_, ParseAndReturnVerifiedModule(kHlo));
+  NoCompiledScalarHloEvaluator evaluator;
+  ASSERT_OK_AND_ASSIGN(Literal result,
+                       evaluator.Evaluate(*m_->entry_computation(), {}));
+  // Only the variadic argmax reduce-window embeds evaluators, one per thread.
+  EXPECT_EQ(evaluator.embedded_calls,
+            ShapeUtil::GetForEachIndexParallelThreadCount() + 1);
+  std::vector<Literal> parts = result.DecomposeTuple();
+  EXPECT_THAT(parts[0].data<float>(), ElementsAre(7.0f, 8.0f, 4.0f));
+  EXPECT_THAT(parts[1].data<int32_t>(), ElementsAre(1, 1, 2));
+}
+
 // Ordered comparisons are not defined for complex numbers. The evaluator
 // should return an error instead of crashing (see issue #44936).
 TEST_F(HloEvaluatorTest, OrderedCompareOnComplexReturnsError) {
@@ -9827,6 +10215,166 @@ static void BM_EvaluatePad(benchmark::State& state) {
 }
 
 BENCHMARK(BM_EvaluatePad)->MeasureProcessCPUTime()->Arg(4)->Arg(64);
+
+static void BM_SortKeyValue(benchmark::State& state) {
+  constexpr int64_t kRows = 16;
+  constexpr int64_t kCols = 1024;
+  constexpr absl::string_view kHlo = R"hlo(
+    HloModule m
+    cmp {
+      p0 = f32[] parameter(0)
+      p1 = f32[] parameter(1)
+      p2 = s32[] parameter(2)
+      p3 = s32[] parameter(3)
+      ROOT lt = pred[] compare(p0, p1), direction=LT
+    }
+    ENTRY main {
+      k = f32[16,1024] parameter(0)
+      v = s32[16,1024] parameter(1)
+      ROOT s = (f32[16,1024], s32[16,1024]) sort(k, v), dimensions={1},
+        to_apply=cmp
+    }
+  )hlo";
+  auto module = ParseAndReturnUnverifiedModule(kHlo).value();
+  Literal keys(ShapeUtil::MakeShape(F32, {kRows, kCols}));
+  Literal vals(ShapeUtil::MakeShape(S32, {kRows, kCols}));
+  for (int64_t r = 0; r < kRows; ++r) {
+    for (int64_t c = 0; c < kCols; ++c) {
+      keys.Set<float>({r, c}, static_cast<float>((c * 2654435761u) & 0xFFFF));
+      vals.Set<int32_t>({r, c}, static_cast<int32_t>(c));
+    }
+  }
+  HloEvaluator evaluator;
+  for (auto s : state) {
+    evaluator.ResetVisitStates();
+    CHECK_OK(evaluator.Evaluate(*module->entry_computation(), {&keys, &vals})
+                 .status());
+  }
+}
+BENCHMARK(BM_SortKeyValue);
+
+static void BM_ReduceArgmax(benchmark::State& state) {
+  constexpr int64_t kRows = 16;
+  constexpr int64_t kCols = 4096;
+  constexpr absl::string_view kHlo = R"hlo(
+    HloModule m
+    argmax {
+      lhs_val = f32[] parameter(0)
+      lhs_idx = s32[] parameter(1)
+      rhs_val = f32[] parameter(2)
+      rhs_idx = s32[] parameter(3)
+      gt = pred[] compare(lhs_val, rhs_val), direction=GT
+      eq = pred[] compare(lhs_val, rhs_val), direction=EQ
+      lt_idx = pred[] compare(lhs_idx, rhs_idx), direction=LT
+      tie = pred[] and(eq, lt_idx)
+      pick_lhs = pred[] or(gt, tie)
+      out_val = f32[] select(pick_lhs, lhs_val, rhs_val)
+      out_idx = s32[] select(pick_lhs, lhs_idx, rhs_idx)
+      ROOT out = (f32[], s32[]) tuple(out_val, out_idx)
+    }
+    ENTRY main {
+      vals = f32[16,4096] parameter(0)
+      idxs = s32[16,4096] parameter(1)
+      init_v = f32[] constant(-inf)
+      init_i = s32[] constant(0)
+      ROOT r = (f32[16], s32[16]) reduce(vals, idxs, init_v, init_i),
+        dimensions={1}, to_apply=argmax
+    }
+  )hlo";
+  auto module = ParseAndReturnUnverifiedModule(kHlo).value();
+  Literal vals(ShapeUtil::MakeShape(F32, {kRows, kCols}));
+  Literal idxs(ShapeUtil::MakeShape(S32, {kRows, kCols}));
+  for (int64_t r = 0; r < kRows; ++r) {
+    for (int64_t c = 0; c < kCols; ++c) {
+      vals.Set<float>({r, c}, static_cast<float>((c * 1103515245u) & 0xFFFF));
+      idxs.Set<int32_t>({r, c}, static_cast<int32_t>(c));
+    }
+  }
+  HloEvaluator evaluator;
+  for (auto s : state) {
+    evaluator.ResetVisitStates();
+    CHECK_OK(evaluator.Evaluate(*module->entry_computation(), {&vals, &idxs})
+                 .status());
+  }
+}
+BENCHMARK(BM_ReduceArgmax);
+
+static void BM_ReduceWindowArgmax(benchmark::State& state) {
+  constexpr int64_t kLen = 4096;
+  constexpr absl::string_view kHlo = R"hlo(
+    HloModule m
+    argmax {
+      lhs_val = f32[] parameter(0)
+      lhs_idx = s32[] parameter(1)
+      rhs_val = f32[] parameter(2)
+      rhs_idx = s32[] parameter(3)
+      gt = pred[] compare(lhs_val, rhs_val), direction=GT
+      eq = pred[] compare(lhs_val, rhs_val), direction=EQ
+      lt_idx = pred[] compare(lhs_idx, rhs_idx), direction=LT
+      tie = pred[] and(eq, lt_idx)
+      pick_lhs = pred[] or(gt, tie)
+      out_val = f32[] select(pick_lhs, lhs_val, rhs_val)
+      out_idx = s32[] select(pick_lhs, lhs_idx, rhs_idx)
+      ROOT out = (f32[], s32[]) tuple(out_val, out_idx)
+    }
+    ENTRY main {
+      vals = f32[4096] parameter(0)
+      idxs = s32[4096] parameter(1)
+      init_v = f32[] constant(-inf)
+      init_i = s32[] constant(0)
+      ROOT rw = (f32[4089], s32[4089]) reduce-window(vals, idxs, init_v, init_i),
+        window={size=8 stride=1}, to_apply=argmax
+    }
+  )hlo";
+  auto module = ParseAndReturnUnverifiedModule(kHlo).value();
+  Literal vals(ShapeUtil::MakeShape(F32, {kLen}));
+  Literal idxs(ShapeUtil::MakeShape(S32, {kLen}));
+  for (int64_t i = 0; i < kLen; ++i) {
+    vals.Set<float>({i}, static_cast<float>((i * 1103515245u) & 0xFFFF));
+    idxs.Set<int32_t>({i}, static_cast<int32_t>(i));
+  }
+  HloEvaluator evaluator;
+  for (auto s : state) {
+    evaluator.ResetVisitStates();
+    CHECK_OK(evaluator.Evaluate(*module->entry_computation(), {&vals, &idxs})
+                 .status());
+  }
+}
+BENCHMARK(BM_ReduceWindowArgmax);
+
+static void BM_MapScalar(benchmark::State& state) {
+  constexpr int64_t kLen = 65536;
+  constexpr absl::string_view kHlo = R"hlo(
+    HloModule m
+    map_fn {
+      a = s32[] parameter(0)
+      b = s32[] parameter(1)
+      diff = s32[] subtract(a, b)
+      pos = pred[] compare(diff, b), direction=GT
+      sum = s32[] add(a, b)
+      ROOT out = s32[] select(pos, sum, diff)
+    }
+    ENTRY main {
+      a = s32[65536] parameter(0)
+      b = s32[65536] parameter(1)
+      ROOT m = s32[65536] map(a, b), dimensions={0}, to_apply=map_fn
+    }
+  )hlo";
+  auto module = ParseAndReturnUnverifiedModule(kHlo).value();
+  Literal a(ShapeUtil::MakeShape(S32, {kLen}));
+  Literal b(ShapeUtil::MakeShape(S32, {kLen}));
+  for (int64_t i = 0; i < kLen; ++i) {
+    a.Set<int32_t>({i}, static_cast<int32_t>(i * 3));
+    b.Set<int32_t>({i}, static_cast<int32_t>(i));
+  }
+  HloEvaluator evaluator;
+  for (auto s : state) {
+    evaluator.ResetVisitStates();
+    CHECK_OK(
+        evaluator.Evaluate(*module->entry_computation(), {&a, &b}).status());
+  }
+}
+BENCHMARK(BM_MapScalar);
 
 }  // namespace
 }  // namespace xla
