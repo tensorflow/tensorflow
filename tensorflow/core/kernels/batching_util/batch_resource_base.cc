@@ -1085,15 +1085,48 @@ absl::Status BatchResourceBase::ConcatInputTensors(
 /*static*/ absl::Status BatchResourceBase::SplitInputTask(
     std::unique_ptr<BatchTask>* input_task_ptr, int open_batch_remaining_slot,
     int max_batch_size, std::vector<std::unique_ptr<BatchTask>>* output_tasks) {
-  std::shared_ptr<BatchTask> input_task = std::move(*input_task_ptr);
-
-  const int64_t input_task_size = input_task->size();
+  BatchTask& raw_input_task = **input_task_ptr;
+  const int64_t input_task_size = raw_input_task.size();
   DCHECK_GT(input_task_size, 0);
 
   const internal::InputSplitMetadata input_split_metadata(
       input_task_size, open_batch_remaining_slot, max_batch_size);
   const absl::FixedArray<int>& task_sizes = input_split_metadata.task_sizes();
   const int num_batches = task_sizes.size();
+  const std::vector<int64_t> output_task_sizes(task_sizes.begin(),
+                                               task_sizes.end());
+
+  // Split every input tensor before taking ownership of `*input_task_ptr` or
+  // constructing `IncrementalBarrier`, so that on failure `*input_task_ptr` and
+  // `output_tasks` are left untouched.
+  const int num_input_tensors = raw_input_task.inputs.size();
+  std::vector<std::vector<Tensor>> split_tensors_per_input;
+  split_tensors_per_input.reserve(num_input_tensors);
+  for (int i = 0; i < num_input_tensors; ++i) {
+    std::vector<Tensor> split_tensors;
+    const Tensor& input_tensor = raw_input_task.inputs[i];
+    // TODO(b/154140947):
+    // Figure out the optimal implementation of Split, by using
+    // 'Tensor::Slice' and eliminating unnecessary memcpy as much as possible.
+    const absl::Status split_status =
+        Split(raw_input_task.context, input_tensor, output_task_sizes,
+              &split_tensors);
+    if (!split_status.ok()) {
+      return absl::InternalError(
+          absl::StrCat("When splitting input, Tensor split operation failed: ",
+                       split_status.message()));
+    }
+    if (split_tensors.size() != output_task_sizes.size()) {
+      return absl::InternalError(absl::StrCat(
+          "When splitting input, tensor split operation did not work as "
+          "expected; got ",
+          split_tensors.size(), " splits; expected ",
+          output_task_sizes.size()));
+    }
+    split_tensors_per_input.push_back(std::move(split_tensors));
+  }
+
+  std::shared_ptr<BatchTask> input_task = std::move(*input_task_ptr);
 
   std::optional<InputSubtaskInfo> input_subtask_info = std::nullopt;
   std::shared_ptr<TensorMatrix> split_task_output;
@@ -1167,40 +1200,11 @@ absl::Status BatchResourceBase::ConcatInputTensors(
     // For re-split subtasks, this is a new temporary tensor matrix that will
     // be used to place the output of the new subtasks in the correct position.
     subtask->output = split_task_output;
+    // Move the split parts of every input tensor into the new task.
+    for (int j = 0; j < num_input_tensors; ++j) {
+      subtask->inputs.push_back(std::move(split_tensors_per_input[j][i]));
+    }
     output_tasks->push_back(std::move(subtask));
-  }
-
-  const int num_input_tensors = input_task->inputs.size();
-  std::vector<int64_t> output_task_sizes(task_sizes.begin(), task_sizes.end());
-
-  // Splits each input tensor according to `output_task_sizes`, and
-  // initializes input of `output_tasks` with split results.
-  for (int i = 0; i < num_input_tensors; ++i) {
-    std::vector<Tensor> split_tensors;
-    const Tensor& input_tensor = input_task->inputs[i];
-    // TODO(b/154140947):
-    // Figure out the optimal implementation of Split, by using
-    // 'Tensor::Slice' and eliminating unnecessary memcpy as much as possible.
-    const absl::Status split_status = Split(input_task->context, input_tensor,
-                                            output_task_sizes, &split_tensors);
-    if (!split_status.ok()) {
-      return absl::InternalError(
-          absl::StrCat("When splitting input, Tensor split operation failed: ",
-                       split_status.message()));
-    }
-    if (split_tensors.size() != output_task_sizes.size()) {
-      return absl::InternalError(absl::StrCat(
-          "When splitting input, tensor split operation did not work as "
-          "expected; got ",
-          split_tensors.size(), " splits; expected ",
-          output_task_sizes.size()));
-    }
-    for (int j = 0; j < output_tasks->size(); ++j) {
-      BatchTask& output_task = *((*output_tasks)[j]);
-      auto moved_tensor_iter = std::next(split_tensors.begin(), j);
-      // Move split parts into the new tasks
-      output_task.inputs.push_back(std::move(*moved_tensor_iter));
-    }
   }
   return absl::OkStatus();
 }
