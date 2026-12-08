@@ -132,7 +132,11 @@ class LinearizeThrottler::Throttler {
   }
 
   void ReleaseAndScheduleNext(size_t release_bytes) {
-    absl::InlinedVector<absl::AnyInvocable<void() &&>, 4> ready_tasks;
+    struct ReadyTask {
+      absl::AnyInvocable<void() &&> task;
+      tsl::Context context;
+    };
+    absl::InlinedVector<ReadyTask, 4> ready_tasks;
     {
       absl::MutexLock lock(&mu_);
       DCHECK_GE(inflight_bytes_, release_bytes);
@@ -147,13 +151,26 @@ class LinearizeThrottler::Throttler {
         if (credit.bytes() == 0) {
           break;
         }
-        ready_tasks.emplace_back(
-            std::bind_front(std::move(next.task), std::move(credit)));
+        ready_tasks.push_back(ReadyTask{
+            std::bind_front(std::move(next.task), std::move(credit)),
+            std::move(next.context),
+        });
         throttled_.pop_front();
       }
     }
-    for (auto& task : ready_tasks) {
-      async_runner_->Execute(tsl::WithCurrentContext(std::move(task)));
+    for (auto& ready : ready_tasks) {
+      // Also install the submitter's context around `Execute`, for runners that
+      // capture the current context when a task is submitted.
+      tsl::WithContext wc(ready.context);
+      async_runner_->Execute([task = std::move(ready.task),
+                              context = std::move(ready.context)]() mutable {
+        // Move `task` into a local declared after `task_wc`, so that its
+        // captures are destroyed while the submitter's context is installed,
+        // not when the runner destroys this lambda.
+        tsl::WithContext task_wc(std::move(context));
+        absl::AnyInvocable<void() &&> local_task = std::move(task);
+        std::move(local_task)();
+      });
     }
   }
 
@@ -163,9 +180,12 @@ class LinearizeThrottler::Throttler {
   size_t inflight_bytes_ ABSL_GUARDED_BY(mu_) = 0;
   struct ThrottledTask {
     ThrottledTask(size_t bytes, absl::AnyInvocable<void(Credit)> task)
-        : bytes(bytes), task(std::move(task)) {}
+        : bytes(bytes),
+          task(std::move(task)),
+          context(tsl::ContextKind::kThread) {}
     size_t bytes;
     absl::AnyInvocable<void(Credit)> task;
+    tsl::Context context;
   };
   absl::chunked_queue<ThrottledTask> throttled_ ABSL_GUARDED_BY(mu_);
 };
