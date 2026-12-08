@@ -71,6 +71,12 @@ namespace ifrt_serving {
 inline constexpr absl::string_view kXlaCompilationDisabledErrorMarker =
     "[TpuCompilationDisabled]";
 
+// Returns true if `status` is a failure that may not happen again when the
+// same compilation is retried, e.g. the deadline of the request that triggered
+// the compilation expired. Such a failure says nothing about the program, so
+// it must not be cached for later requests.
+bool IsTransientCompilationError(const absl::Status& status);
+
 // Encodes the layout of `xla_input_shapes` to the module.
 absl::Status EncodeLayout(absl::Span<const xla::Shape> xla_input_shapes,
                           mlir::ModuleOp module);
@@ -237,13 +243,15 @@ class IfrtProgram {
   absl::string_view signature_name() const { return signature_name_; }
 
   // Returns the executable compiled for `dtypes_and_shapes`, compiling it if
-  // there is none. This is the only place that decides whether compilation is
+  // there is none. If another call is compiling it, waits for that call to
+  // finish. This is the only place that decides whether compilation is
   // allowed: returns an error if there is none and the program is frozen or
   // XLA compilation is disabled. The error is not cached, so a later call can
-  // compile once allowed. A failed compilation is cached.
-  absl::StatusOr<tsl::Future<std::shared_ptr<const CompiledExecutable>>>
-  GetOrCompile(absl::Span<const DtypeAndShape> dtypes_and_shapes,
-               absl::Span<const int> variable_arg_indices);
+  // compile once allowed. A failed compilation is cached unless the failure is
+  // transient.
+  absl::StatusOr<std::shared_ptr<const CompiledExecutable>> GetOrCompile(
+      absl::Span<const DtypeAndShape> dtypes_and_shapes,
+      absl::Span<const int> variable_arg_indices);
 
   // Freezes the program: releases the module and rejects compiling for new
   // input shapes from now on.
