@@ -26,6 +26,7 @@ limitations under the License.
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/ScopeExit.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/Support/ErrorHandling.h"
@@ -80,6 +81,11 @@ SmallVector<InterpreterValue> Interpret(InterpreterState& state, Region& region,
   }
   assert(region.hasOneBlock() && "expected region to have one block");
   state.GetOptions().listener->EnterRegion(bbargs, region);
+  llvm::scope_exit leave_region(
+      [&] { state.GetOptions().listener->LeaveRegion({}); });
+  if (state.HasFailure()) {
+    return {};
+  }
   InterpreterScope scope(state);
 
   auto& block = region.getBlocks().front();
@@ -111,6 +117,7 @@ SmallVector<InterpreterValue> Interpret(InterpreterState& state, Region& region,
   if (!block_results) {
     block_results = SmallVector<InterpreterValue>{};
   }
+  leave_region.release();
   state.GetOptions().listener->LeaveRegion(*block_results);
   return *std::move(block_results);
 }
