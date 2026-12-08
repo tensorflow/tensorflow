@@ -1953,6 +1953,10 @@ absl::StatusOr<PjRtDevicesAndTopology> BuildDistributedDevices(
       device_proto->set_fabric_uuid(
           absl::StrCat(info.cluster_uuid, "/", info.clique_id));
     }
+    auto* const gpu_executor =
+        dynamic_cast<se::gpu::GpuExecutor*>(device->executor());
+    device_proto->set_dma_buf_supported(gpu_executor != nullptr &&
+                                        gpu_executor->is_dma_buf_supported());
   }
 
   if (!gpu_target_config.has_value()) {
@@ -2104,6 +2108,9 @@ absl::StatusOr<PjRtDevicesAndTopology> BuildDistributedDevices(
       if (device_proto.numa_node() != tsl::port::kNUMANoAffinity) {
         attributes["numa_node"] =
             static_cast<int64_t>(device_proto.numa_node());
+      }
+      if (device_proto.has_dma_buf_supported()) {
+        attributes["dma_buf_supported"] = device_proto.dma_buf_supported();
       }
       device->SetAttributes(std::move(attributes));
       devices.push_back(std::move(device));

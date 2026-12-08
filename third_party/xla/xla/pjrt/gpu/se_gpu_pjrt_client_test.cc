@@ -437,6 +437,42 @@ TEST(StreamExecutorGpuClientTest, NumaNode) {
   }
 }
 
+TEST(StreamExecutorGpuClientTest, DmaBufSupportedAttribute) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client,
+                       GetStreamExecutorGpuClient(GetTestGpuClientOptions()));
+  ASSERT_GE(client->devices().size(), 1);
+
+  const Shape shape = ShapeUtil::MakeShape(S32, {1024});
+  for (PjRtDevice* const device : client->devices()) {
+    EXPECT_FALSE(
+        device->description().Attributes().contains("dma_buf_supported"));
+    const auto it = device->Attributes().find("dma_buf_supported");
+    ASSERT_NE(it, device->Attributes().end());
+    const bool* const dma_buf_supported = std::get_if<bool>(&it->second);
+    ASSERT_NE(dma_buf_supported, nullptr);
+
+    if (device->IsAddressable()) {
+      ASSERT_OK_AND_ASSIGN(PjRtMemorySpace* const device_space,
+                           device->default_memory_space());
+      ASSERT_OK_AND_ASSIGN(
+          std::unique_ptr<PjRtBuffer> buffer,
+          client->CreateUninitializedBuffer(shape, device_space));
+      ASSERT_OK_AND_ASSIGN(PjRtRawBufferRef raw_buffer,
+                           PjRtRawBuffer::CreateRawAliasOfBuffer(buffer.get()));
+      tsl::AsyncValueRef<PjRtRawBufferInterface::ExternalDmaAccess> access =
+          raw_buffer->AcquireExternalDmaAccess();
+      tsl::BlockUntilReady(access);
+      if (*dma_buf_supported) {
+        EXPECT_TRUE(access.IsConcrete()) << access.GetError();
+      } else {
+        ASSERT_TRUE(access.IsError());
+        EXPECT_THAT(access.GetError(),
+                    StatusIs(absl::StatusCode::kUnimplemented));
+      }
+    }
+  }
+}
+
 #if defined(GOOGLE_CUDA) || defined(TENSORFLOW_USE_ROCM) || \
     defined(TENSORFLOW_USE_SYCL)
 TEST(StreamExecutorGpuClientTest, DonateExternalMem) {
