@@ -649,7 +649,6 @@ cuda_py_strict_test(
         "no_cuda_asan",  # times out
     ],
     deps = [
-        "//tensorflow/python/eager:backprop",
         "//tensorflow/python/framework:config",
         "//tensorflow/python/framework:constant_op",
         "//tensorflow/python/framework:errors",
@@ -658,6 +657,7 @@ cuda_py_strict_test(
         "//tensorflow/python/ops:gradient_checker_v2",
         "//tensorflow/python/ops:nn_grad",
         "//tensorflow/python/ops:nn_ops",
+        "//tensorflow/python/ops:nn_ops_gen",
         "//tensorflow/python/platform:client_testlib",
         "//third_party/py/numpy",
         "@absl_py//absl/testing:parameterized",
