@@ -13,64 +13,6 @@ diff -ruN --strip-trailing-cr a/llvm/docs/LangRef.md b/llvm/docs/LangRef.md
  
      The {ref}`pointer capture section <pointercapture>` discusses these semantics
      in more detail.
-diff -ruN --strip-trailing-cr a/llvm/include/llvm/Analysis/EmitCModelRunner.h b/llvm/include/llvm/Analysis/EmitCModelRunner.h
---- a/llvm/include/llvm/Analysis/EmitCModelRunner.h
-+++ b/llvm/include/llvm/Analysis/EmitCModelRunner.h
-@@ -17,23 +17,17 @@
- #include "llvm/Analysis/MLModelRunner.h"
- #include "llvm/Analysis/TensorSpec.h"
- 
--#include <memory>
- #include <type_traits>
- 
- namespace llvm {
- 
- template <class TGen> class EmitCModelRunner final : public MLModelRunner {
- public:
--  /// Returns nullptr if an input size does not match the compiled model.
-   template <class FType>
--  static std::unique_ptr<EmitCModelRunner>
--  createAndEnsureValid(LLVMContext &Ctx, const FType &InputSpec) {
--    std::unique_ptr<EmitCModelRunner> Runner(
--        new EmitCModelRunner(Ctx, InputSpec.size()));
-+  EmitCModelRunner(LLVMContext &Ctx, const FType &InputSpec)
-+      : MLModelRunner(Ctx, MLModelRunner::Kind::Release, InputSpec.size()) {
-     for (auto [I, Spec] : llvm::enumerate(InputSpec))
--      if (!Runner->populateTensor(I, Spec))
--        return nullptr;
--    return Runner;
-+      populateTensor(I, Spec);
-   }
- 
-   ~EmitCModelRunner() override = default;
-@@ -46,25 +40,12 @@
-   void *evaluateUntyped() override { return evaluateImpl(); }
- 
- private:
--  EmitCModelRunner(LLVMContext &Ctx, size_t NumInputs)
--      : MLModelRunner(Ctx, MLModelRunner::Kind::Release, NumInputs) {}
--
--  bool populateTensor(size_t Pos, const TensorSpec &Spec) {
-+  void populateTensor(size_t Pos, const TensorSpec &Spec) {
-     void *Buffer = nullptr;
-     auto It = CompiledModel.reflectionMap.find(Spec.name());
--    if (It != CompiledModel.reflectionMap.end()) {
--      const size_t ModelSize = It->second.second;
--      if (ModelSize != Spec.getTotalTensorBufferSize()) {
--        Ctx.emitError("The compiled model expects " + Twine(ModelSize) +
--                      " bytes for input '" + Spec.name() + "', but " +
--                      Twine(Spec.getTotalTensorBufferSize()) +
--                      " were requested.");
--        return false;
--      }
-+    if (It != CompiledModel.reflectionMap.end())
-       Buffer = static_cast<void *>(It->second.first);
--    }
-     setUpBufferForTensor(Pos, Spec, Buffer);
--    return true;
-   }
- 
-   using ResultType = decltype(std::declval<TGen>()());
 diff -ruN --strip-trailing-cr a/llvm/include/llvm/IR/Attributes.h b/llvm/include/llvm/IR/Attributes.h
 --- a/llvm/include/llvm/IR/Attributes.h
 +++ b/llvm/include/llvm/IR/Attributes.h
@@ -87,32 +29,6 @@ diff -ruN --strip-trailing-cr a/llvm/include/llvm/IR/Attributes.h b/llvm/include
  } // end namespace AttributeFuncs
  
  } // end namespace llvm
-diff -ruN --strip-trailing-cr a/llvm/lib/Analysis/MLInlineAdvisor.cpp b/llvm/lib/Analysis/MLInlineAdvisor.cpp
---- a/llvm/lib/Analysis/MLInlineAdvisor.cpp
-+++ b/llvm/lib/Analysis/MLInlineAdvisor.cpp
-@@ -73,8 +73,7 @@
-     return nullptr;
- #define MLGO_MODEL(CLASS_NAME, CLI_FLAG)                                       \
-   case EmitCModelChoice::CLASS_NAME:                                           \
--    return EmitCModelRunner<CLASS_NAME>::createAndEnsureValid(Ctx,             \
--                                                              InputFeatures);
-+    return std::make_unique<EmitCModelRunner<CLASS_NAME>>(Ctx, InputFeatures);
- #include "llvm/Analysis/InlinerModels.def"
-   }
-   llvm_unreachable("Unknown MLGO model type!");
-diff -ruN --strip-trailing-cr a/llvm/lib/CodeGen/MLRegAllocEvictAdvisor.cpp b/llvm/lib/CodeGen/MLRegAllocEvictAdvisor.cpp
---- a/llvm/lib/CodeGen/MLRegAllocEvictAdvisor.cpp
-+++ b/llvm/lib/CodeGen/MLRegAllocEvictAdvisor.cpp
-@@ -83,8 +83,7 @@
-     return nullptr;
- #define MLGO_MODEL(CLASS_NAME, CLI_FLAG)                                       \
-   case MLGORegAllocModelChoice::CLASS_NAME:                                    \
--    return EmitCModelRunner<CLASS_NAME>::createAndEnsureValid(Ctx,             \
--                                                              InputFeatures);
-+    return std::make_unique<EmitCModelRunner<CLASS_NAME>>(Ctx, InputFeatures);
- #include "llvm/CodeGen/RegAllocEvictModels.def"
-   }
-   llvm_unreachable("Unknown MLGO model type!");
 diff -ruN --strip-trailing-cr a/llvm/lib/IR/Attributes.cpp b/llvm/lib/IR/Attributes.cpp
 --- a/llvm/lib/IR/Attributes.cpp
 +++ b/llvm/lib/IR/Attributes.cpp
@@ -262,7 +178,7 @@ diff -ruN --strip-trailing-cr a/llvm/lib/Transforms/IPO/DeadArgumentElimination.
 diff -ruN --strip-trailing-cr a/llvm/lib/Transforms/InstCombine/InstCombineCalls.cpp b/llvm/lib/Transforms/InstCombine/InstCombineCalls.cpp
 --- a/llvm/lib/Transforms/InstCombine/InstCombineCalls.cpp
 +++ b/llvm/lib/Transforms/InstCombine/InstCombineCalls.cpp
-@@ -5672,10 +5672,8 @@
+@@ -5681,10 +5681,8 @@
      // type. Note that we made sure all incompatible ones are safe to drop.
      AttributeMask IncompatibleAttrs = AttributeFuncs::typeIncompatible(
          ParamTy, CallerPAL.getParamAttrs(i), AttributeFuncs::ASK_SAFE_TO_DROP);
@@ -275,6 +191,19 @@ diff -ruN --strip-trailing-cr a/llvm/lib/Transforms/InstCombine/InstCombineCalls
    }
  
    // If the function takes more arguments than the call was taking, add them
+diff -ruN --strip-trailing-cr a/llvm/lib/Transforms/InstCombine/InstructionCombining.cpp b/llvm/lib/Transforms/InstCombine/InstructionCombining.cpp
+--- a/llvm/lib/Transforms/InstCombine/InstructionCombining.cpp
++++ b/llvm/lib/Transforms/InstCombine/InstructionCombining.cpp
+@@ -3795,8 +3795,7 @@
+                  Alignment->isPowerOf2() && Size->urem(*Alignment).isZero();
+         };
+         auto *CB = dyn_cast<CallBase>(AI);
+-        if (CB &&
+-            TLI.getLibFunc(*CB->getCalledFunction()) == LibFunc_aligned_alloc &&
++        if (CB && TLI.getLibFunc(*CB) == LibFunc_aligned_alloc &&
+             TLI.has(LibFunc_aligned_alloc) && !AlignmentAndSizeKnownValid(CB))
+           return std::nullopt;
+         Users.emplace_back(I);
 diff -ruN --strip-trailing-cr a/llvm/lib/Transforms/Utils/CallPromotionUtils.cpp b/llvm/lib/Transforms/Utils/CallPromotionUtils.cpp
 --- a/llvm/lib/Transforms/Utils/CallPromotionUtils.cpp
 +++ b/llvm/lib/Transforms/Utils/CallPromotionUtils.cpp
@@ -330,20 +259,6 @@ diff -ruN --strip-trailing-cr a/llvm/test/Assembler/captures.ll b/llvm/test/Asse
  }
  
  define void @test_address_and_ret_none(ptr captures(address, ret: none) %p) {
-diff -ruN --strip-trailing-cr a/llvm/test/CodeGen/MLRegAlloc/rel-codepath.ll b/llvm/test/CodeGen/MLRegAlloc/rel-codepath.ll
---- a/llvm/test/CodeGen/MLRegAlloc/rel-codepath.ll
-+++ b/llvm/test/CodeGen/MLRegAlloc/rel-codepath.ll
-@@ -14,10 +14,3 @@
- 
- ; RUN: %if have_mlir_lowering %{ llc -mtriple=x86_64-linux-unknown -regalloc=greedy -regalloc-enable-advisor=release -regalloc-mlgo-model=_test_mlir %S/Inputs/input.ll -o %t.release.mlir && not diff %t.release.mlir %t.default %}
- ; RUN: %if llvm_raevict_model_autogenerated %{ llc -mtriple=x86_64-linux-unknown -regalloc=greedy -regalloc-enable-advisor=release %S/Inputs/input.ll -o %t.release.aot && not diff %t.release.aot %t.default %}
--
--;; A mismatched width falls back to the default advisor.
--; RUN: not llc -mtriple=x86_64-linux-unknown -regalloc=greedy -regalloc-enable-advisor=release -regalloc-mlgo-model=_test_inc \
--; RUN:   -mlregalloc-num-allocatable-regs=40 %S/Inputs/input.ll -o - 2>%t.mismatch.err >%t.mismatch
--; RUN: FileCheck %s --check-prefix=MISMATCH --input-file=%t.mismatch.err
--; RUN: diff %t.mismatch %t.default
--; MISMATCH: error: The compiled model expects 264 bytes for input 'mask', but 328 were requested.
 diff -ruN --strip-trailing-cr a/llvm/test/Transforms/DeadArgElim/captures-ret.ll b/llvm/test/Transforms/DeadArgElim/captures-ret.ll
 --- a/llvm/test/Transforms/DeadArgElim/captures-ret.ll
 +++ b/llvm/test/Transforms/DeadArgElim/captures-ret.ll
@@ -410,6 +325,54 @@ diff -ruN --strip-trailing-cr a/llvm/test/Transforms/InstCombine/call-cast-captu
 -  %r = call ptr @callee_void(ptr captures(ret: address, provenance) %p)
 -  ret void
 -}
+diff -ruN --strip-trailing-cr a/llvm/test/Transforms/InstCombine/malloc-free.ll b/llvm/test/Transforms/InstCombine/malloc-free.ll
+--- a/llvm/test/Transforms/InstCombine/malloc-free.ll
++++ b/llvm/test/Transforms/InstCombine/malloc-free.ll
+@@ -334,3 +334,44 @@
+   call void @free(ptr %foo)
+   ret void
+ }
++
++; Make sure we don't crash when the allocation call does not have a direct
++; Function callee (e.g. indirect call or GlobalAlias).
++define i1 @indirect_alloc_cmp(ptr %alloc_fn, i32 %size) {
++; CHECK-LABEL: @indirect_alloc_cmp(
++; CHECK-NEXT:    ret i1 false
++;
++  %p = call ptr %alloc_fn(i32 %size) allockind("alloc,uninitialized") "alloc-family"="malloc"
++  %cmp = icmp eq ptr %p, null
++  ret i1 %cmp
++}
++
++@alloc_alias = weak alias ptr (i32), ptr @alloc_impl
++
++define ptr @alloc_impl(i32 %size) {
++; CHECK-LABEL: @alloc_impl(
++; CHECK-NEXT:    ret ptr null
++;
++  ret ptr null
++}
++
++define i1 @alias_alloc_cmp(i32 %size) {
++; CHECK-LABEL: @alias_alloc_cmp(
++; CHECK-NEXT:    ret i1 false
++;
++  %p = call ptr @alloc_alias(i32 %size) allockind("alloc,uninitialized") "alloc-family"="malloc"
++  %cmp = icmp eq ptr %p, null
++  ret i1 %cmp
++}
++
++; Using the CallBase overload of TLI.getLibFunc also skips nobuiltin calls, so
++; a nobuiltin call to @aligned_alloc is not treated as the aligned_alloc
++; libfunc.
++define i1 @aligned_alloc_nobuiltin(i32 %size, i32 %alignment) {
++; CHECK-LABEL: @aligned_alloc_nobuiltin(
++; CHECK-NEXT:    ret i1 true
++;
++  %p = tail call ptr @aligned_alloc(i32 %alignment, i32 %size) nobuiltin
++  %cmp = icmp ne ptr %p, null
++  ret i1 %cmp
++}
 diff -ruN --strip-trailing-cr a/llvm/test/Transforms/PGOProfile/indirect-call-promotion-captures-ret.ll b/llvm/test/Transforms/PGOProfile/indirect-call-promotion-captures-ret.ll
 --- a/llvm/test/Transforms/PGOProfile/indirect-call-promotion-captures-ret.ll
 +++ b/llvm/test/Transforms/PGOProfile/indirect-call-promotion-captures-ret.ll
@@ -450,75 +413,6 @@ diff -ruN --strip-trailing-cr a/llvm/test/Verifier/captures-ret.ll b/llvm/test/V
 -; CHECK: Attribute 'captures(ret: ...)' requires a pointer return type
 -; CHECK-NEXT: ptr @invalid_vector
 -declare <2 x ptr> @invalid_vector(ptr captures(address_is_null, ret: address, provenance))
-diff -ruN --strip-trailing-cr a/llvm/unittests/Analysis/MLGOUtilsTest.cpp b/llvm/unittests/Analysis/MLGOUtilsTest.cpp
---- a/llvm/unittests/Analysis/MLGOUtilsTest.cpp
-+++ b/llvm/unittests/Analysis/MLGOUtilsTest.cpp
-@@ -131,11 +131,9 @@
-       case TestModelChoice::Default:
-         return nullptr;
-       case TestModelChoice::Model1:
--        return EmitCModelRunner<MockEmitCModel1>::createAndEnsureValid(C,
--                                                                       Specs);
-+        return std::make_unique<EmitCModelRunner<MockEmitCModel1>>(C, Specs);
-       case TestModelChoice::Model2:
--        return EmitCModelRunner<MockEmitCModel2>::createAndEnsureValid(C,
--                                                                       Specs);
-+        return std::make_unique<EmitCModelRunner<MockEmitCModel2>>(C, Specs);
-       }
-       llvm_unreachable("unknown model choice");
-     };
-diff -ruN --strip-trailing-cr a/llvm/unittests/Analysis/MLModelRunnerTest.cpp b/llvm/unittests/Analysis/MLModelRunnerTest.cpp
---- a/llvm/unittests/Analysis/MLModelRunnerTest.cpp
-+++ b/llvm/unittests/Analysis/MLModelRunnerTest.cpp
-@@ -259,18 +259,6 @@
-     Evaluator.getTensor<int64_t>(0)[I] = I;
-   EXPECT_EQ(Evaluator.getTensor<int64_t>(0)[3], 3);
- }
--
--TEST(EmitCModelRunner, ShapeMismatch) {
--  LLVMContext Ctx;
--  auto Handler = std::make_unique<CountingDiagnosticHandler>();
--  auto *HandlerPtr = Handler.get();
--  Ctx.setDiagnosticHandler(std::move(Handler));
--  std::vector<TensorSpec> Inputs{TensorSpec::createSpec<int64_t>("a", {4}),
--                                 TensorSpec::createSpec<int64_t>("b", {4})};
--  EXPECT_EQ(EmitCModelRunner<MockEmitCModel>::createAndEnsureValid(Ctx, Inputs),
--            nullptr);
--  EXPECT_EQ(HandlerPtr->NumErrors, 1u);
--}
- 
- // We expect an error to be reported early if the user tried to specify a model
- // selector, but the model in fact doesn't support that.
-@@ -329,8 +317,7 @@
-   std::vector<TensorSpec> Inputs{TensorSpec::createSpec<int64_t>("a", {1}),
-                                  TensorSpec::createSpec<int64_t>("b", {1})};
-   auto Evaluator =
--      EmitCModelRunner<MockEmitCModel>::createAndEnsureValid(Ctx, Inputs);
--  ASSERT_NE(Evaluator, nullptr);
-+      std::make_unique<EmitCModelRunner<MockEmitCModel>>(Ctx, Inputs);
-   EXPECT_TRUE(EmitCModelRunner<MockEmitCModel>::classof(Evaluator.get()));
-   EXPECT_EQ(Evaluator->getKind(), MLModelRunner::Kind::Release);
-   *Evaluator->getTensor<int64_t>(0) = 10;
-@@ -346,8 +333,7 @@
-                                  TensorSpec::createSpec<int64_t>("b", {1}),
-                                  TensorSpec::createSpec<int64_t>("c", {1})};
-   auto Evaluator =
--      EmitCModelRunner<MockEmitCModel>::createAndEnsureValid(Ctx, Inputs);
--  ASSERT_NE(Evaluator, nullptr);
-+      std::make_unique<EmitCModelRunner<MockEmitCModel>>(Ctx, Inputs);
-   *Evaluator->getTensor<int64_t>(0) = 10;
-   *Evaluator->getTensor<int64_t>(1) = 3;
-   *Evaluator->getTensor<int64_t>(2) = -5;
-@@ -362,8 +348,7 @@
-   std::vector<TensorSpec> Inputs{TensorSpec::createSpec<int64_t>("b", {1}),
-                                  TensorSpec::createSpec<int64_t>("a", {1})};
-   auto Evaluator =
--      EmitCModelRunner<MockEmitCModel>::createAndEnsureValid(Ctx, Inputs);
--  ASSERT_NE(Evaluator, nullptr);
-+      std::make_unique<EmitCModelRunner<MockEmitCModel>>(Ctx, Inputs);
-   *Evaluator->getTensor<int64_t>(0) = 3;        // b
-   *Evaluator->getTensor<int64_t>(1) = 10;       // a
-   EXPECT_EQ(Evaluator->evaluate<int64_t>(), 7); // a - b = 10 - 3 = 7
 diff -ruN --strip-trailing-cr a/mlir/include/mlir/Transforms/LoopInvariantCodeMotionUtils.h b/mlir/include/mlir/Transforms/LoopInvariantCodeMotionUtils.h
 --- a/mlir/include/mlir/Transforms/LoopInvariantCodeMotionUtils.h
 +++ b/mlir/include/mlir/Transforms/LoopInvariantCodeMotionUtils.h

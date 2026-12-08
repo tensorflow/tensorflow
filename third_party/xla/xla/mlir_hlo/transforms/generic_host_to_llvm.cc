@@ -78,7 +78,8 @@ class GenericHostToLLVMPass
       vector::populateVectorBroadcastLoweringPatterns(patterns);
       vector::populateVectorContractLoweringPatterns(
           patterns, vector::VectorContractLowering());
-      vector::populateVectorMaskOpLoweringPatterns(patterns);
+      vector::populateVectorCreateMaskAndConstantMaskOpLoweringPatterns(
+          patterns);
       vector::populateVectorShapeCastLoweringPatterns(patterns);
       vector::populateVectorTransposeLoweringPatterns(
           patterns, vector::VectorTransposeLowering());

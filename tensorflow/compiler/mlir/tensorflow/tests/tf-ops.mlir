@@ -1408,10 +1408,10 @@ func.func @testIfRegionElseConsumingThen(%arg0: tensor<i1>, %arg1: tensor<2xf32>
 
 func.func @testIfRegionThenConsumingElse(%arg0: tensor<i1>, %arg1: tensor<2xf32>) -> tensor<2xf32> {
    %0 = "tf.IfRegion"(%arg0) ({
-     // expected-error @+1 {{does not dominate this use}}
+     // expected-note @+1 {{used here}}
      "tf.Yield"(%t) : (tensor<2xf32>) -> ()
     }, {
-      // expected-note @+1 {{operand defined here}}
+      // expected-error @+1 {{SSA value '%t' is used outside the region that defines it}}
       %t = "tf.Acos"(%arg1) : (tensor<2xf32>) -> tensor<2xf32>
       "tf.Yield"(%t) : (tensor<2xf32>) -> ()
     }) { is_stateless = false} : (tensor<i1>) -> tensor<2xf32>
