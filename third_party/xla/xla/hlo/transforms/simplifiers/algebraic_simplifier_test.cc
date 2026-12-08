@@ -17457,5 +17457,120 @@ TEST_F(AlgebraicSimplifierTest,
   EXPECT_THAT(zero1, op::Metadata(OpMetadata{}));
 }
 
+TEST_F(AlgebraicSimplifierTest, NonBitcastDegenerateTranspose) {
+  // Reshape in logical dimensions, layouts require a physical transpose.
+  constexpr absl::string_view kHlo = R"(
+HloModule m
+
+ENTRY e {
+  // Physical: f32[2,1,6,7]{3,2,1,0}
+  p = f32[1,6,2,7]{3,1,0,2} parameter(0)
+  // Physical: f32[1,6,2,7]{3,2,1,0}, dimensions={1,2,0,3}
+  ROOT t = f32[6,2,1,7]{3,1,0,2} transpose(p), dimensions={1,2,0,3}
+}
+)";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
+  AlgebraicSimplifierOptions options;
+
+  options.set_is_layout_sensitive(true);
+  EXPECT_THAT(AlgebraicSimplifier(options).Run(module.get()),
+              absl_testing::IsOkAndHolds(false));
+  EXPECT_THAT(module->entry_computation()->root_instruction(),
+              GmockMatch(m::Transpose(m::Parameter(0))));
+
+  options.set_is_layout_sensitive(false);
+  EXPECT_THAT(AlgebraicSimplifier(options).Run(module.get()),
+              absl_testing::IsOkAndHolds(true));
+  EXPECT_THAT(module->entry_computation()->root_instruction(),
+              GmockMatch(m::Reshape(m::Parameter(0))));
+}
+
+TEST_F(AlgebraicSimplifierTest, BitcastDegenerateTranspose) {
+  // Reshape in logical dimensions, layouts make it a physical bitcast.
+  constexpr absl::string_view kHlo = R"(
+HloModule m
+
+ENTRY e {
+  // Physical: f32[1,2,6]{2,1,0}
+  p = f32[1,6,2]{1,2,0} parameter(0)
+  // Physical: f32[1,2,6]{2,1,0}, dimensions={0,1,2}
+  ROOT t = f32[6,2,1]{0,1,2} transpose(p), dimensions={1,2,0}
+}
+)";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
+  auto module_clone = module->Clone();
+  AlgebraicSimplifierOptions options;
+
+  options.set_is_layout_sensitive(true);
+  EXPECT_THAT(AlgebraicSimplifier(options).Run(module.get()),
+              absl_testing::IsOkAndHolds(true));
+  EXPECT_THAT(module->entry_computation()->root_instruction(),
+              GmockMatch(m::Bitcast(m::Parameter(0))));
+
+  options.set_is_layout_sensitive(false);
+  EXPECT_THAT(AlgebraicSimplifier(options).Run(module_clone.get()),
+              absl_testing::IsOkAndHolds(true));
+  EXPECT_THAT(module_clone->entry_computation()->root_instruction(),
+              GmockMatch(m::Reshape(m::Parameter(0))));
+}
+
+TEST_F(AlgebraicSimplifierTest, DegenerateTransposeReshapeBitcastOnly) {
+  // Reshape in logical dimensions, physical transpose only moves a degenerate
+  // dim so ReshapeIsBitcast is true while TransposeIsBitcast is false.
+  constexpr absl::string_view kHlo = R"(
+HloModule m
+
+ENTRY e {
+  // Physical: f32[2,1,6]{2,1,0}
+  p = f32[2,1,6]{2,1,0} parameter(0)
+  // Physical: f32[1,2,6]{2,1,0}, dimensions={1,0,2}
+  ROOT t = f32[1,2,6]{2,1,0} transpose(p), dimensions={1,0,2}
+}
+)";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
+  auto module_clone = module->Clone();
+  AlgebraicSimplifierOptions options;
+
+  options.set_is_layout_sensitive(true);
+  EXPECT_THAT(AlgebraicSimplifier(options).Run(module.get()),
+              absl_testing::IsOkAndHolds(true));
+  EXPECT_THAT(module->entry_computation()->root_instruction(),
+              GmockMatch(m::Bitcast(m::Parameter(0))));
+
+  options.set_is_layout_sensitive(false);
+  EXPECT_THAT(AlgebraicSimplifier(options).Run(module_clone.get()),
+              absl_testing::IsOkAndHolds(true));
+  EXPECT_THAT(module_clone->entry_computation()->root_instruction(),
+              GmockMatch(m::Reshape(m::Parameter(0))));
+}
+
+TEST_F(AlgebraicSimplifierTest, LogicalSwapBitcastTranspose) {
+  // Transpose in logical dimensions, layouts make it a physical bitcast.
+  constexpr absl::string_view kHlo = R"(
+HloModule m
+
+ENTRY e {
+  // Physical: f32[6,2,1]{2,1,0}
+  p = f32[6,2,1]{2,1,0} parameter(0)
+  // Physical: f32[6,2,1]{2,1,0}, dimensions={0,1,2}
+  ROOT t = f32[2,6,1]{2,0,1} transpose(p), dimensions={1,0,2}
+}
+)";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
+  AlgebraicSimplifierOptions options;
+
+  options.set_is_layout_sensitive(false);
+  EXPECT_THAT(AlgebraicSimplifier(options).Run(module.get()),
+              absl_testing::IsOkAndHolds(false));
+  EXPECT_THAT(module->entry_computation()->root_instruction(),
+              GmockMatch(m::Transpose(m::Parameter(0))));
+
+  options.set_is_layout_sensitive(true);
+  EXPECT_THAT(AlgebraicSimplifier(options).Run(module.get()),
+              absl_testing::IsOkAndHolds(true));
+  EXPECT_THAT(module->entry_computation()->root_instruction(),
+              GmockMatch(m::Bitcast(m::Parameter(0))));
+}
+
 }  // namespace
 }  // namespace xla

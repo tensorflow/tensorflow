@@ -10625,9 +10625,13 @@ absl::Status AlgebraicSimplifierVisitor::HandleTranspose(
     }
   }
 
-  // Replace transpose with a reshape if more than one degenerate method is
+  // Replace transpose with a reshape if only degenerate dimensions are
   // permuted.
-  if (OnlyPermutesDegenerateDims(transpose->shape(), transpose->dimensions())) {
+  bool can_replace_with_reshape =
+      !options_.is_layout_sensitive() ||
+      ReshapeIsBitcast(operand->shape(), transpose->shape());
+  if (can_replace_with_reshape &&
+      OnlyPermutesDegenerateDims(transpose->shape(), transpose->dimensions())) {
     return ReplaceWithNewInstruction(
         transpose, HloInstruction::CreateReshape(
                        transpose->shape(), transpose->mutable_operand(0)));
