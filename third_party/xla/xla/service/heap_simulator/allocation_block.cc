@@ -36,10 +36,6 @@ std::tuple<int64_t, int64_t, int64_t> AllocatedSlice::ToTuple() const {
   return std::make_tuple(size, offset, inclusive_start_time);
 }
 
-bool AllocatedSlice::operator==(const AllocatedSlice& rhs) const {
-  return ToTuple() == rhs.ToTuple();
-}
-
 std::vector<int64_t> SlicedAllocationData::SizesSortedByOffset() const {
   std::vector<int64_t> sizes_sorted_by_offset;
   sizes_sorted_by_offset.reserve(slices_sorted_by_offset.size());
@@ -69,10 +65,6 @@ std::string SlicedAllocationData::ToString() const {
                       absl::StrAppend(out, slice.ToString());
                     }),
       " ] }");
-}
-
-bool SlicedAllocationData::operator==(const SlicedAllocationData& rhs) const {
-  return slices_sorted_by_offset == rhs.slices_sorted_by_offset;
 }
 
 std::string AllocationBlock::ToString() const {

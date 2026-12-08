@@ -249,21 +249,6 @@ absl::StatusOr<std::unique_ptr<TransposePlan>> TransposePlan::Create(
   return plan;
 }
 
-bool TransposePlanCacheKey::operator==(
-    const TransposePlanCacheKey& other) const {
-  return elem_size_in_bytes == other.elem_size_in_bytes && dims == other.dims &&
-         permutation == other.permutation &&
-         input_tiling == other.input_tiling &&
-         input_striding == other.input_striding &&
-         output_tiling == other.output_tiling &&
-         transformation == other.transformation &&
-         src_bits_per_element == other.src_bits_per_element &&
-         dest_bits_per_element == other.dest_bits_per_element &&
-         num_threads == other.num_threads &&
-         chunk_contiguity == other.chunk_contiguity &&
-         tile_padding == other.tile_padding;
-}
-
 template <typename H>
 H AbslHashValue(H h, const TransposePlanCacheKey& key) {
   return H::combine(std::move(h), key.elem_size_in_bytes, key.num_threads,

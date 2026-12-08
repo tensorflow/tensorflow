@@ -276,7 +276,7 @@ struct TransposePlanCacheKey {
   TransposePlan::ChunkContiguity chunk_contiguity;
   std::optional<uint8_t> tile_padding;
 
-  bool operator==(const TransposePlanCacheKey& other) const;
+  bool operator==(const TransposePlanCacheKey& other) const = default;
 };
 
 template <typename H>
