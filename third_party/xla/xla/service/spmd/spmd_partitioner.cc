@@ -7186,11 +7186,9 @@ absl::Status SpmdPartitioningVisitor::HandleSelectAndScatter(
       MakeTiledPartitionOrdinals(hlo->sharding(), state.partition_id, &b_);
 
   // The first window for each dimension that overlaps with the shard area.
-  std::vector<MultiplyAddDivideOffsetCalculation> first_window(
-      hlo->shape().dimensions().size());
+  std::vector<OffsetCalculation> first_window(hlo->shape().dimensions().size());
   // The first window for each dimension that goes beyond with the shard area.
-  std::vector<MultiplyAddDivideOffsetCalculation> limit_window(
-      hlo->shape().dimensions().size());
+  std::vector<OffsetCalculation> limit_window(hlo->shape().dimensions().size());
   std::vector<OffsetCalculation> data_left_halo_sizes(
       hlo->shape().dimensions().size());
   std::vector<OffsetCalculation> data_right_halo_sizes(
@@ -7219,39 +7217,50 @@ absl::Status SpmdPartitioningVisitor::HandleSelectAndScatter(
     if (wd.stride() > wd.size()) {
       wd.set_size(wd.stride());
     }
+    // Use floor division when padding_low is negative so negative non multiple
+    // numerators do not truncate toward zero and produce negative left halos.
+    auto window_offset = [&](int64_t mult, int64_t offset, int64_t div) {
+      if (wd.padding_low() < 0 && offset < 0 && div > 1) {
+        int64_t r = offset % div;
+        int64_t q = offset / div - (r < 0 ? 1 : 0);
+        return MultiplyAddDivideOffsetCalculation(mult, r < 0 ? r + div : r,
+                                                  div) +
+               MultiplyAddDivideOffsetCalculation(0, q, 1);
+      }
+      return OffsetCalculation(
+          MultiplyAddDivideOffsetCalculation(mult, offset, div));
+    };
     // shard_size * i < stride * k - pad_low + window_size  =>
     //   k > (shard_size * i + pad_low - window_size) / stride  =>
     //   first_k == (shard_size * i + pad_low - window_size + stride) / stride
-    first_window[i] = MultiplyAddDivideOffsetCalculation(
-        unpadded_data_shard_shape.dimensions(i),
-        wd.padding_low() - wd.size() + wd.stride(), wd.stride());
+    first_window[i] =
+        window_offset(unpadded_data_shard_shape.dimensions(i),
+                      wd.padding_low() - wd.size() + wd.stride(), wd.stride());
     // shard_size * (i + 1) <= stride * k - pad_low  =>
     //   k >= (shard_size * i + shard_size + pad_low) / stride  =>
     //   limit_k == (shard_size * i + shard_size + pad_low + stride - 1) /
     //     stride
-    limit_window[i] = MultiplyAddDivideOffsetCalculation(
-        unpadded_data_shard_shape.dimensions(i),
-        unpadded_data_shard_shape.dimensions(i) + wd.padding_low() +
-            wd.stride() - 1,
-        wd.stride());
+    limit_window[i] = window_offset(unpadded_data_shard_shape.dimensions(i),
+                                    unpadded_data_shard_shape.dimensions(i) +
+                                        wd.padding_low() + wd.stride() - 1,
+                                    wd.stride());
     source_left_halo_sizes[i] =
-        MultiplyAddDivideOffsetCalculation(
-            unpadded_source_shard_shape.dimensions(i), 0, 1) -
+        OffsetCalculation(MultiplyAddDivideOffsetCalculation(
+            unpadded_source_shard_shape.dimensions(i), 0, 1)) -
         first_window[i];
     source_right_halo_sizes[i] =
-        limit_window[i] - MultiplyAddDivideOffsetCalculation(
+        limit_window[i] - OffsetCalculation(MultiplyAddDivideOffsetCalculation(
                               unpadded_source_shard_shape.dimensions(i),
-                              unpadded_source_shard_shape.dimensions(i), 1);
+                              unpadded_source_shard_shape.dimensions(i), 1));
+    OffsetCalculation stride_offset(
+        MultiplyAddDivideOffsetCalculation(0, wd.stride(), 1));
     data_left_halo_sizes[i] =
         OffsetCalculation(MultiplyAddDivideOffsetCalculation(
             unpadded_data_shard_shape.dimensions(i), wd.padding_low(), 1)) -
-        OffsetCalculation(
-            HloOpcode::kMultiply, first_window[i],
-            MultiplyAddDivideOffsetCalculation(0, wd.stride(), 1));
+        OffsetCalculation(HloOpcode::kMultiply, first_window[i], stride_offset);
     data_right_halo_sizes[i] =
-        OffsetCalculation(
-            HloOpcode::kMultiply, limit_window[i],
-            MultiplyAddDivideOffsetCalculation(0, wd.stride(), 1)) -
+        OffsetCalculation(HloOpcode::kMultiply, limit_window[i],
+                          stride_offset) -
         OffsetCalculation(MultiplyAddDivideOffsetCalculation(
             unpadded_data_shard_shape.dimensions(i),
             unpadded_data_shard_shape.dimensions(i) + wd.stride() +
