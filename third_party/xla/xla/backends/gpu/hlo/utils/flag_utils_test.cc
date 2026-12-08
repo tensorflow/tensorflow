@@ -13,7 +13,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "xla/service/gpu/flag_utils.h"
+#include "xla/backends/gpu/hlo/utils/flag_utils.h"
 
 #include <gtest/gtest.h>
 #include "xla/backends/gpu/hlo/transforms/double_buffer_loop_unrolling.h"

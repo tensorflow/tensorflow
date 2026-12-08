@@ -13,8 +13,8 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#ifndef XLA_SERVICE_GPU_LAUNCH_DIMENSIONS_H_
-#define XLA_SERVICE_GPU_LAUNCH_DIMENSIONS_H_
+#ifndef XLA_BACKENDS_GPU_CORE_LAUNCH_DIMENSIONS_H_
+#define XLA_BACKENDS_GPU_CORE_LAUNCH_DIMENSIONS_H_
 
 #include <cstdint>
 #include <optional>
@@ -22,8 +22,8 @@ limitations under the License.
 
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
+#include "xla/backends/gpu/core/launch_dimensions.pb.h"
 #include "xla/runtime/work_dimensions.h"
-#include "xla/service/gpu/launch_dimensions.pb.h"
 #include "xla/shape.h"
 #include "xla/stream_executor/device_description.h"
 #include "xla/stream_executor/launch_dim.h"
@@ -122,4 +122,4 @@ LaunchDimensions CalculateLaunchDimensions(
 }  // namespace gpu
 }  // namespace xla
 
-#endif  // XLA_SERVICE_GPU_LAUNCH_DIMENSIONS_H_
+#endif  // XLA_BACKENDS_GPU_CORE_LAUNCH_DIMENSIONS_H_

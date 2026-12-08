@@ -25,9 +25,9 @@ limitations under the License.
 #include <gtest/gtest.h>
 #include "absl/log/check.h"
 #include "absl/status/status.h"
+#include "xla/backends/gpu/core/launch_dimensions.h"
 #include "xla/backends/gpu/thunk_emitter/kernel_reuse_cache.pb.h"
 #include "xla/codegen/emitters/kernel_arguments.h"
-#include "xla/service/gpu/launch_dimensions.h"
 #include "xla/stream_executor/launch_dim.h"
 #include "xla/tsl/concurrency/future.h"
 #include "xla/tsl/platform/env.h"

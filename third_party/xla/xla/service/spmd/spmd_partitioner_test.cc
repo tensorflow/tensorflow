@@ -26349,6 +26349,123 @@ ENTRY entry {
   EXPECT_EQ(offset_add->operand(1)->literal().GetFirstInteger(), 1);
 }
 
+TEST_P(SpmdPartitioningTest, SelectAndScatterNegativePadLowFloorDiv) {
+  absl::string_view hlo_string = R"(
+HloModule module
+
+ge {
+  a = f32[] parameter(0)
+  b = f32[] parameter(1)
+  ROOT compare = pred[] compare(a, b), direction=GE
+}
+
+sum {
+  c = f32[] parameter(0)
+  d = f32[] parameter(1)
+  ROOT add = f32[] add(c, d)
+}
+
+ENTRY entry {
+  %param = f32[1,8,8,1] parameter(0)
+  %param.copy = f32[1,8,8,1] copy(%param), sharding={devices=[1,2,1,1]<=[2]}
+  %source = f32[1,3,4,1] parameter(1)
+  %source.copy = f32[1,3,4,1] copy(%source), sharding={devices=[1,2,1,1]<=[2]}
+  %zero = f32[] constant(0), sharding={replicated}
+  ROOT %sas = f32[1,8,8,1] select-and-scatter(%param.copy, %source.copy, %zero),
+    window={size=1x2x2x1 stride=1x2x2x1 pad=0_0x-1_-1x0_0x0_0}, select=ge,
+    scatter=sum, sharding={devices=[1,2,1,1]<=[2]}
+})";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       PartitionComputation(hlo_string, /*num_devices=*/2));
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  // With shard_size=4, stride=2, pad_low=-1, floor((4*p - 1) / 2) = 2*p - 1,
+  // giving first_window=[-1, 1] and data_left_halo_sizes=[1, 1] instead of
+  // truncating to first_window=[0, 1] and data_left_halo_sizes=[-1, 1].
+  auto masked_data =
+      AllOf(op::Shape("f32[1,6,8,1]{3,2,1,0}"),
+            op::Select(op::And(op::Compare(op::Add(op::Iota(), op::Broadcast()),
+                                           op::Broadcast(op::Constant())),
+                               op::Compare(op::Add(op::Iota(), op::Broadcast()),
+                                           op::Broadcast(op::Constant()))),
+                       op::Concatenate(), op::Broadcast(op::Constant())));
+  auto masked_source =
+      AllOf(op::Shape("f32[1,3,4,1]{3,2,1,0}"),
+            op::Select(op::And(op::Compare(op::Add(op::Iota(), op::Broadcast()),
+                                           op::Broadcast(op::Constant())),
+                               op::Compare(op::Add(op::Iota(), op::Broadcast()),
+                                           op::Broadcast(op::Constant()))),
+                       op::Concatenate(), op::Broadcast(op::Constant())));
+  EXPECT_THAT(
+      root,
+      AllOf(
+          op::DynamicSlice(
+              op::SelectAndScatter(masked_data, masked_source, op::Constant()),
+              op::Constant(), op::Subtract(), op::Constant(), op::Constant()),
+          op::Shape("f32[1,4,8,1]{3,2,1,0}")));
+  for (const HloInstruction* inst :
+       module->entry_computation()->instructions()) {
+    EXPECT_NE(inst->opcode(), HloOpcode::kDivide) << inst->ToString();
+  }
+}
+
+TEST_P(SpmdPartitioningTest,
+       SelectAndScatterNegativePadLowNonDivisibleShardAndStride) {
+  absl::string_view hlo_string = R"(
+HloModule module
+
+ge {
+  a = f32[] parameter(0)
+  b = f32[] parameter(1)
+  ROOT compare = pred[] compare(a, b), direction=GE
+}
+
+sum {
+  c = f32[] parameter(0)
+  d = f32[] parameter(1)
+  ROOT add = f32[] add(c, d)
+}
+
+ENTRY entry {
+  %param = f32[1,16,8,1] parameter(0)
+  %param.copy = f32[1,16,8,1] copy(%param), sharding={devices=[1,4,1,1]<=[4]}
+  %source = f32[1,4,4,1] parameter(1)
+  %source.copy = f32[1,4,4,1] copy(%source), sharding={devices=[1,4,1,1]<=[4]}
+  %zero = f32[] constant(0), sharding={replicated}
+  ROOT %sas = f32[1,16,8,1] select-and-scatter(%param.copy, %source.copy, %zero),
+    window={size=1x2x2x1 stride=1x3x2x1 pad=0_0x-7_4x0_0x0_0}, select=ge,
+    scatter=sum, sharding={devices=[1,4,1,1]<=[4]}
+})";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       PartitionComputation(hlo_string, /*num_devices=*/4));
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  // With shard_size=4, stride=3, pad_low=-7, first_window uses floor division
+  // floor((4*p - 7) / 3) = (4*p + 2) / 3 - 3 = [-3, -1, 0, 1] and limit_window
+  // uses floor((4*p - 1) / 3) = (4*p + 2) / 3 - 1 = [-1, 1, 2, 3], so
+  // max_windows=2 and data_shard_size=(2-1)*3+3=6 (with stride > size gap).
+  EXPECT_THAT(
+      root,
+      AllOf(
+          op::DynamicSlice(
+              AllOf(op::SelectAndScatter(), op::Shape("f32[1,6,8,1]{3,2,1,0}")),
+              op::Constant(),
+              op::Subtract(
+                  op::Add(op::Multiply(op::Reshape(), op::Constant()),
+                          op::Constant()),
+                  op::Multiply(op::Add(op::Divide(op::Add(op::Multiply(),
+                                                          op::Constant()),
+                                                  op::Constant()),
+                                       op::Constant()),
+                               op::Constant())),
+              op::Constant(), op::Constant()),
+          op::Shape("f32[1,4,8,1]{3,2,1,0}")));
+  const HloInstruction* first_window_add =
+      root->operand(2)->operand(1)->operand(0);
+  EXPECT_EQ(first_window_add->operand(1)->literal().GetFirstInteger(), -3);
+  const HloInstruction* shifted_num_add =
+      first_window_add->operand(0)->operand(0);
+  EXPECT_EQ(shifted_num_add->operand(1)->literal().GetFirstInteger(), 2);
+}
+
 }  // namespace
 }  // namespace spmd
 }  // namespace xla

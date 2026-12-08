@@ -140,55 +140,12 @@ xla_cc_test(
     ],
 )
 
-cc_library(
-    name = "launch_dimensions",
-    srcs = [
-        "launch_dimensions.cc",
-    ],
-    hdrs = [
-        "launch_dimensions.h",
-    ],
-    compatible_with = get_compatible_with_portable(),
-    deps = [
-        ":launch_dimensions_proto_cc",
-        "//xla:shape_util",
-        "//xla:util",
-        "//xla/runtime:work_cluster",
-        "//xla/runtime:work_dimensions",
-        "//xla/runtime:work_group",
-        "//xla/runtime:work_item",
-        "//xla/stream_executor:device_description",
-        "//xla/stream_executor:launch_dim",
-        "@com_google_absl//absl/log:check",
-        "@com_google_absl//absl/status",
-        "@com_google_absl//absl/status:status_macros",
-        "@com_google_absl//absl/status:statusor",
-        "@com_google_absl//absl/strings",
-    ],
-)
-
+# Forwarding proto target kept temporarily for downstream consumers (e.g. JAX).
 tf_proto_library(
     name = "launch_dimensions_proto",
     srcs = ["launch_dimensions.proto"],
-    deps = ["//xla/stream_executor:launch_dim_proto"],
-)
-
-xla_cc_test(
-    name = "launch_dimensions_test",
-    srcs = ["launch_dimensions_test.cc"],
-    deps = [
-        ":launch_dimensions",
-        ":launch_dimensions_proto_cc",
-        "//xla:shape_util",
-        "//xla:xla_data_proto_cc",
-        "//xla/runtime:work_cluster",
-        "//xla/stream_executor:device_description",
-        "//xla/stream_executor:launch_dim",
-        "//xla/tsl/util/proto:proto_matchers",
-        "@com_google_absl//absl/status:status_matchers",
-        "@com_google_googletest//:gtest_main",
-        "@com_google_protobuf//:protobuf",
-    ],
+    exports = ["//xla/backends/gpu/core:launch_dimensions_proto"],
+    deps = ["//xla/backends/gpu/core:launch_dimensions_proto"],
 )
 
 xla_test(
@@ -652,11 +609,11 @@ cc_library(
     copts = tsl_copts(),
     deps = [
         ":cublas_cudnn",
-        ":launch_dimensions",
         "//xla:autotuning_proto_cc",
         "//xla:shape_util",
         "//xla:util",
         "//xla:xla_data_proto_cc",
+        "//xla/backends/gpu/core:launch_dimensions",
         "//xla/backends/gpu/runtime:per_device_state",
         "//xla/hlo/ir:hlo",
         "//xla/service:hlo_module_config",
@@ -783,33 +740,5 @@ cc_library(
         "//xla:autotune_results_proto_cc",
         "//xla:xla_proto_cc",
         "//xla/service:symbol_repository",
-    ],
-)
-
-cc_library(
-    name = "flag_utils",
-    hdrs = ["flag_utils.h"],
-    deps = [
-        "//xla/backends/gpu/hlo/transforms:double_buffer_loop_unrolling",
-        "//xla/hlo/ir:hlo",
-        "//xla/hlo/transforms/collectives:collective_pipeliner",
-        "//xla/hlo/transforms/hlo_scheduling:latency_hiding_scheduler",
-        "//xla/service:hlo_module_config",
-    ],
-)
-
-xla_cc_test(
-    name = "flag_utils_test",
-    srcs = ["flag_utils_test.cc"],
-    deps = [
-        ":flag_utils",
-        "//xla:xla_proto_cc",
-        "//xla/backends/gpu/hlo/transforms:double_buffer_loop_unrolling",
-        "//xla/hlo/ir:hlo",
-        "//xla/hlo/transforms/collectives:collective_pipeliner",
-        "//xla/hlo/transforms/hlo_scheduling:latency_hiding_scheduler",
-        "//xla/hlo/transforms/simplifiers:hlo_dce",
-        "//xla/service:hlo_module_config",
-        "@com_google_googletest//:gtest_main",
     ],
 )
