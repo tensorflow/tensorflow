@@ -3021,15 +3021,19 @@ def _convert_biasadd(pfor_input: _PforInput):
     bias = math_ops.cast(pfor_input.stacked_input(1), t.dtype)
     if compat.as_bytes(data_format) == b"NCHW":
       b_shape = array_ops.shape(bias)
+      # expanddim_inputs_for_broadcast leaves bias as [loop_len, 1, ..., 1, C];
+      # move C to axis 2 so it aligns with [loop_len, N, C, *spatial] for any
+      # spatial rank (NCW, NCHW, NCDHW, etc.).
       new_b_shape = array_ops.concat(
-          [b_shape[:-3], b_shape[-1:], b_shape[-3:-1]], axis=0)
+          [b_shape[:2], b_shape[-1:], b_shape[2:-1]], axis=0)
       bias = array_ops.reshape(bias, new_b_shape)
     return wrap(math_ops.add(t, bias), True)
   else:
     assert t_stacked, "At least one input to BiasAdd should be loop variant."
     if compat.as_bytes(data_format) == b"NCHW":
       shape = array_ops.shape(t)
-      flattened_shape = array_ops.concat([[-1], shape[2:]], axis=0)
+      flattened_shape = array_ops.concat(
+          [[shape[0] * shape[1]], shape[2:]], axis=0)
       t = array_ops.reshape(t, flattened_shape)
       t = nn_ops.bias_add(t, bias, data_format="NCHW")
       t = array_ops.reshape(t, shape)
@@ -3372,7 +3376,12 @@ def _convert_biasaddgrad(pfor_input: _PforInput):
   grad = pfor_input.stacked_input(0)
   fmt = pfor_input.get_attr("data_format")
   if fmt == b"NCHW":
-    output = math_ops.reduce_sum(grad, axis=[1, 3, 4], keepdims=False)
+    if grad.shape.rank is not None:
+      axes = [1] + list(range(3, grad.shape.rank))
+    else:
+      axes = array_ops.concat(
+          [[1], math_ops.range(3, array_ops.rank(grad))], axis=0)
+    output = math_ops.reduce_sum(grad, axis=axes, keepdims=False)
   else:
     grad_shape = array_ops.shape(grad)
     last_dim_shape = grad_shape[-1]

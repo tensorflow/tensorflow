@@ -457,18 +457,26 @@ class MathTest(PForTestCase, parameterized.TestCase):
           self._test_loop_fn(loop_fn, 2)
 
   def test_bias_add(self):
-    for data_format in ("NCHW", "NHWC"):
+    format_shapes = (
+        ("NCW", [3, 4, 5]),
+        ("NCW", [4, 4, 5]),
+        ("NCHW", [3, 4, 5, 6]),
+        ("NCDHW", [3, 4, 5, 6, 7]),
+        ("NCDHW", [3, 4, 4, 6, 7]),
+        ("NWC", [3, 4, 5]),
+        ("NHWC", [3, 4, 5, 6]),
+        ("NDHWC", [3, 4, 5, 6, 7]),
+    )
+    for data_format, base_shape in format_shapes:
       for stacked_value in (True, False):
-        x_shape = [3, 4, 5, 6]
-        if stacked_value:
-          x_shape = [2] + x_shape
+        x_shape = [2] + base_shape if stacked_value else list(base_shape)
         x = random_ops.random_uniform(x_shape)
         for stacked_bias in (True, False):
           if not (stacked_value or stacked_bias):
             continue
           with backprop.GradientTape(persistent=True) as g:
             bias_dim = -1
-            if data_format == "NCHW":
+            if data_format.startswith("NC"):
               bias_dim = 2 if stacked_value else 1
             bias_shape = [x_shape[bias_dim]]
             if stacked_bias:
@@ -493,10 +501,39 @@ class MathTest(PForTestCase, parameterized.TestCase):
 
           # pylint: enable=cell-var-from-loop
 
-          out_dtypes = [dtypes.float32, dtypes.float32]
-          if stacked_bias:
-            out_dtypes = out_dtypes + [dtypes.int32]
           self._test_loop_fn(loop_fn, 2)
+
+  def test_bias_add_zero_dims_and_jacobian(self):
+    for data_format, base_shape in (
+        ("NCW", [3, 0, 5]),
+        ("NCW", [3, 4, 0]),
+        ("NCDHW", [3, 4, 5, 0, 7]),
+    ):
+      x = random_ops.random_uniform([2] + base_shape)
+      bias = random_ops.random_uniform([base_shape[1]])
+
+      # pylint: disable=cell-var-from-loop
+      def loop_fn(i):
+        a = array_ops.gather(x, i)
+        with backprop.GradientTape() as g:
+          g.watch(bias)
+          y = nn.bias_add(a, bias, data_format=data_format)
+          loss = math_ops.reduce_sum(y)
+        return y, g.gradient(loss, bias)
+
+      # pylint: enable=cell-var-from-loop
+
+      self._test_loop_fn(loop_fn, 2)
+
+    for data_format, shape in (("NCW", [2, 3, 4]), ("NCDHW", [2, 3, 4, 2, 2])):
+      x = random_ops.random_uniform(shape)
+      bias = random_ops.random_uniform([shape[1]])
+      with backprop.GradientTape(persistent=True) as g:
+        g.watch(bias)
+        y = nn.bias_add(x, bias, data_format=data_format)
+      jac = g.jacobian(y, bias, experimental_use_pfor=False)
+      pfor_jac = g.jacobian(y, bias, experimental_use_pfor=True)
+      self.assertAllClose(self.evaluate(jac), self.evaluate(pfor_jac))
 
   @parameterized.parameters(
       *itertools.product(

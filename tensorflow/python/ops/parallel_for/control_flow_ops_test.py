@@ -851,6 +851,49 @@ class NNTest(PForTestCase):
 
     self._test_loop_fn(loop_fn, 3)
 
+  def test_bias_add_dynamic_rank(self):
+    for data_format, shape in (
+        ("NCW", (2, 4, 4, 5)),
+        ("NCHW", (2, 3, 4, 5, 6)),
+        ("NCDHW", (2, 3, 4, 4, 6, 7)),
+    ):
+      # pylint: disable=cell-var-from-loop
+      @def_function.function(input_signature=[
+          tensor_spec.TensorSpec(shape=None, dtype=dtypes.float32),
+          tensor_spec.TensorSpec(shape=None, dtype=dtypes.float32),
+      ])
+      def run_fn(x, b):
+        def loop_fn(args):
+          xi, bi = args
+          with backprop.GradientTape() as tape:
+            tape.watch(bi)
+            y = nn.bias_add(xi, bi, data_format=data_format)
+            loss = math_ops.reduce_sum(y * y)
+          return y, tape.gradient(loss, bi)
+
+        return pfor_control_flow_ops.vectorized_map(
+            loop_fn, (x, b), fallback_to_while_loop=False)
+      # pylint: enable=cell-var-from-loop
+
+      x_val = array_ops.reshape(
+          math_ops.cast(math_ops.range(np.prod(shape)), dtypes.float32), shape)
+      b_val = array_ops.reshape(
+          math_ops.cast(math_ops.range(shape[0] * shape[2]), dtypes.float32),
+          (shape[0], shape[2]))
+      vmap_y, vmap_g = run_fn(x_val, b_val)
+
+      ref_ys, ref_gs = [], []
+      for i in range(shape[0]):
+        bi = b_val[i]
+        with backprop.GradientTape() as tape:
+          tape.watch(bi)
+          yi = nn.bias_add(x_val[i], bi, data_format=data_format)
+          loss = math_ops.reduce_sum(yi * yi)
+        ref_ys.append(yi)
+        ref_gs.append(tape.gradient(loss, bi))
+      self.assertAllClose(self.evaluate(vmap_y), self.evaluate(ref_ys))
+      self.assertAllClose(self.evaluate(vmap_g), self.evaluate(ref_gs))
+
 
 class RandomTest(PForTestCase):
 
