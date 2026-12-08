@@ -378,6 +378,12 @@ class Thunk {
 
     // Executable-scoped registry of FFI device kernels.
     FfiKernelRegistry* absl_nonnull ffi_kernel_registry;
+
+    // Backend-pooled streams leased for locality-domain execution. Command
+    // buffers use these same stream identities during initialization and
+    // execution so child graphs are never recorded on an ordinary stream.
+    absl::flat_hash_map<LocalityDomainStreamId, se::Stream*>
+        locality_domain_streams;
   };
 
   //===--------------------------------------------------------------------===//

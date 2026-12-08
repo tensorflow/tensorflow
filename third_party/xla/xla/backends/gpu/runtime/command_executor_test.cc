@@ -40,6 +40,7 @@ limitations under the License.
 #include "xla/runtime/execution_graph.h"
 #include "xla/runtime/resource_use.h"
 #include "xla/service/buffer_assignment.h"
+#include "xla/service/service_executable_run_options.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
 #include "xla/stream_executor/command_buffer.h"
@@ -95,6 +96,39 @@ class FakeCmd : public Command {
   bool requires_update_on_initialize_;
   bool requires_update_on_execute_;
   bool requires_warmup_;
+};
+
+class FakeRecordedCommand final : public se::CommandBuffer::Command {};
+
+class DependencyRecordingCmd final : public Command {
+ public:
+  explicit DependencyRecordingCmd(
+      std::vector<std::vector<const se::CommandBuffer::Command*>>*
+          recorded_dependencies)
+      : recorded_dependencies_(recorded_dependencies) {}
+
+  absl::StatusOr<const se::CommandBuffer::Command*> Record(
+      const Thunk::ExecuteParams&, const RecordParams&, RecordAction action,
+      se::CommandBuffer*) override {
+    const auto* create = std::get_if<RecordCreate>(&action);
+    if (create == nullptr) {
+      return absl::InternalError("Expected command-buffer create action");
+    }
+    recorded_dependencies_->emplace_back(create->dependencies.begin(),
+                                         create->dependencies.end());
+    return &recorded_command_;
+  }
+
+  const se::CommandBuffer::Command* recorded_command() const {
+    return &recorded_command_;
+  }
+
+  BufferUses buffer_uses() const override { return {}; }
+
+ private:
+  std::vector<std::vector<const se::CommandBuffer::Command*>>*
+      recorded_dependencies_;
+  FakeRecordedCommand recorded_command_;
 };
 
 // Convenience aliases for synchronization modes.
@@ -179,6 +213,50 @@ TEST(CommandExecutorTest, RequiresWarmupWithCommandBufferRequests) {
   // Overriding top-level command false -> true requests warmup again.
   requests.SetRequiresWarmup(top_cmd, true);
   EXPECT_TRUE(executor.requires_warmup(requests));
+}
+
+TEST(CommandExecutorTest, SerializeRecordUsesLinearPredecessorChain) {
+  std::vector<std::vector<const se::CommandBuffer::Command*>>
+      recorded_dependencies;
+  CommandSequence commands;
+  auto first = std::make_unique<DependencyRecordingCmd>(&recorded_dependencies);
+  const se::CommandBuffer::Command* first_recorded = first->recorded_command();
+  commands.Append(std::move(first));
+  auto second =
+      std::make_unique<DependencyRecordingCmd>(&recorded_dependencies);
+  const se::CommandBuffer::Command* second_recorded =
+      second->recorded_command();
+  commands.Append(std::move(second));
+  commands.Emplace<DependencyRecordingCmd>(&recorded_dependencies);
+
+  ASSERT_OK_AND_ASSIGN(
+      CommandExecutor executor,
+      CommandExecutor::Create(std::move(commands), kSerialize));
+  BufferAllocations allocations({}, /*device_ordinal=*/0,
+                                /*memory_allocator=*/nullptr);
+  ServiceExecutableRunOptions run_options;
+  Thunk::ExecuteParams execute_params = Thunk::ExecuteParams::Create(
+      run_options, allocations, /*stream=*/nullptr,
+      /*command_buffer_trace_stream=*/nullptr,
+      /*collective_params=*/nullptr, /*collective_cliques=*/nullptr,
+      /*collective_memory=*/nullptr);
+  CommandStateManager state_manager;
+  Command::RecordParams record_params{state_manager};
+  ::testing::NiceMock<se::MockCommandBuffer> command_buffer;
+  ON_CALL(command_buffer, state())
+      .WillByDefault(::testing::Return(se::CommandBuffer::State::kCreate));
+  ON_CALL(command_buffer, mode())
+      .WillByDefault(::testing::Return(se::CommandBuffer::Mode::kPrimary));
+
+  ASSERT_OK(executor
+                .RecordCreate(execute_params, record_params, &command_buffer,
+                              /*dependencies=*/{})
+                .status());
+  ASSERT_EQ(recorded_dependencies.size(), 3);
+  EXPECT_THAT(recorded_dependencies[0], ::testing::IsEmpty());
+  EXPECT_THAT(recorded_dependencies[1], ::testing::ElementsAre(first_recorded));
+  EXPECT_THAT(recorded_dependencies[2],
+              ::testing::ElementsAre(second_recorded));
 }
 
 class CommandExecutorUpdateTest : public ::testing::Test {

@@ -46,7 +46,7 @@ namespace xla::gpu {
 // AsyncDoneThunk allows XLA runtime to express structured concurrency that is
 // correct by construction, i.e. it allows to express nested async execution
 // scopes.
-class AsyncStartThunk : public Thunk {
+class AsyncStartThunk : public Command {
  public:
   AsyncStartThunk(ThunkInfo thunk_info, ExecutionStreamId execution_stream_id,
                   ThunkSequence thunks, int devices_per_host);
@@ -62,9 +62,14 @@ class AsyncStartThunk : public Thunk {
   absl::Status Initialize(const InitializeParams& params) override;
   absl::Status ExecuteOnStream(const ExecuteParams& params) override;
 
-  // AsyncStartThunk touches no buffers; this is explicit rather than relying on
-  // the base class default.
-  BufferUses buffer_uses() const override { return {}; }
+  absl::StatusOr<const se::CommandBuffer::Command*> Record(
+      const Thunk::ExecuteParams& execute_params,
+      const RecordParams& record_params, RecordAction record_action,
+      se::CommandBuffer* command_buffer) override;
+
+  BufferUses buffer_uses() const override;
+
+  bool requires_update_on_execute() const override;
 
   ExecutionStreamId execution_stream_id() const { return execution_stream_id_; }
 
@@ -83,9 +88,18 @@ class AsyncStartThunk : public Thunk {
 
  protected:
   absl::Status WalkNested(Walker pre_order, Walker post_order) override;
+  absl::Status WalkNestedCommands(CommandWalker callback) override;
   absl::Status TransformNested(Transformer callback) override;
 
  private:
+  // Executes only the nested body on `stream`, without recording the
+  // AsyncExecution start/done events. Command-buffer recording uses this with
+  // `track_execution=false` to capture a locality-domain region as one child
+  // graph without baking progress-tracking events into reusable graphs.
+  absl::Status ExecuteNestedOnStream(const ExecuteParams& params,
+                                     se::Stream* stream,
+                                     bool track_execution = true);
+
   ExecutionStreamId execution_stream_id_;
   ThunkExecutor executor_;
   std::shared_ptr<AsyncExecution> async_execution_;
