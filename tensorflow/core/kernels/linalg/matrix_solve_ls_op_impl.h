@@ -91,8 +91,14 @@ class MatrixSolveLsOp : public LinearAlgebraOp<Scalar> {
 
     const int64_t rows = matrix.rows();
     const int64_t cols = matrix.cols();
-    if (rows == 0 || cols == 0 || rhs.rows() == 0 || rhs.cols() == 0) {
+    if (cols == 0 || rhs.cols() == 0) {
       // The result is the empty matrix.
+      return;
+    }
+    if (rows == 0) {
+      // With no rows (ValidateSolver ensures that rhs has none either), any
+      // matrix solves the system, so the minimum-norm solution is zero.
+      outputs->at(0).setZero();
       return;
     }
     if (fast_) {
