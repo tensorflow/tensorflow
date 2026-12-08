@@ -891,17 +891,21 @@ class DecodeImageV2Op : public OpKernel {
                 absl::InvalidArgumentError(
                     "Number of channels requested does not match input"));
 
-    // Enforce PNG-aligned dimension/pixel bounds and the 2^30 output-byte cap
-    // used by DecodeGifV2 to reject oversized headers before allocation.
+    // Validate dimensions first so width * height (< 2^54) cannot overflow
+    // int64_t, then enforce the DecodePngV2 pixel limit (< 2^29) and
+    // DecodeGifV2 output-byte cap (< 2^30) before allocating.
     constexpr int64_t kMaxDimension = 1LL << 27;
     constexpr int64_t kMaxPixels = 1LL << 29;
     constexpr int64_t kMaxOutputBytes = 1LL << 30;
+    OP_REQUIRES(
+        context, width < kMaxDimension && height < kMaxDimension,
+        absl::InvalidArgumentError(
+            absl::StrCat("JXL size too large: ", width, " by ", height)));
+
     const int64_t total_pixels =
         static_cast<int64_t>(width) * static_cast<int64_t>(height);
     OP_REQUIRES(
-        context,
-        width < kMaxDimension && height < kMaxDimension &&
-            total_pixels < kMaxPixels,
+        context, total_pixels < kMaxPixels,
         absl::InvalidArgumentError(
             absl::StrCat("JXL size too large: ", width, " by ", height)));
 
