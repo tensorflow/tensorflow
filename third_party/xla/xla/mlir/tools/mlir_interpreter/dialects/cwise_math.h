@@ -145,12 +145,29 @@ struct Wrap : trait {
     return F<T>{}(a, b);
   }
 };
+
+// Like `Wrap`, but integer arithmetic wraps around on overflow instead of being
+// undefined for signed types.
+template <template <typename T> class F, typename Trait>
+struct WrapModular : Trait {
+  template <typename T>
+  static T Apply(T a, T b) {
+    if constexpr (std::is_integral_v<T> && !std::is_same_v<T, bool>) {
+      // At least as wide as `unsigned`, so that integer promotion does not
+      // turn the operands back into signed `int`.
+      using U = std::common_type_t<std::make_unsigned_t<T>, unsigned>;
+      return static_cast<T>(F<U>{}(static_cast<U>(a), static_cast<U>(b)));
+    } else {
+      return F<T>{}(a, b);
+    }
+  }
+};
 }  // namespace detail
 
-using Plus = detail::Wrap<std::plus, CwiseArith>;
+using Plus = detail::WrapModular<std::plus, CwiseArith>;
 using Divide = detail::Wrap<std::divides, CwiseArith>;
-using Multiply = detail::Wrap<std::multiplies, CwiseArith>;
-using Minus = detail::Wrap<std::minus, CwiseAll>;
+using Multiply = detail::WrapModular<std::multiplies, CwiseArith>;
+using Minus = detail::WrapModular<std::minus, CwiseAll>;
 using BitAnd = detail::Wrap<std::bit_and, CwiseIntegral>;
 using BitOr = detail::Wrap<std::bit_or, CwiseIntegral>;
 using BitXor = detail::Wrap<std::bit_xor, CwiseIntegral>;
