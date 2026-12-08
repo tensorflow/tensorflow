@@ -1350,6 +1350,9 @@ absl::StatusOr<PjRtDeviceEventRef> CommonPjRtClient::LinearizeHostBufferInto(
     absl::AnyInvocable<void() &&> on_done_with_host_buffer,
     const xla::Shape& device_shape, PjRtRawBufferRef raw_buffer) {
   if (device_shape.IsToken()) {
+    if (on_done_with_host_buffer) {
+      std::move(on_done_with_host_buffer)();
+    }
     return raw_buffer->MakeAllocationReadyEvent();
   }
   absl::InlinedVector<uint32_t, 4> dynamic_sizes;

@@ -1141,6 +1141,43 @@ TEST(PjRtClientTest, BufferFromLiteralInt4) {
               ElementsAreArray(literal.data<s4>()));
 }
 
+TEST(PjRtCApiClientTest, BufferFromHostLiteralAndBufferToken) {
+  SetUpCpuPjRtApi();
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client,
+                       GetCApiClient("cpu"));
+  PjRtMemorySpace* const memory_space = client->memory_spaces()[0];
+
+  const xla::Literal token_literal = xla::LiteralUtil::CreateToken();
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> buffer,
+      client->BufferFromHostLiteral(token_literal, memory_space));
+  EXPECT_EQ(buffer->element_type(), TOKEN);
+  EXPECT_EQ(buffer->on_device_shape(), xla::ShapeUtil::MakeTokenShape());
+  EXPECT_THAT(buffer->GetReadyFuture().Await(), absl_testing::IsOk());
+  EXPECT_THAT(buffer->GetOnDeviceSizeInBytes(),
+              absl_testing::IsOkAndHolds(size_t{0}));
+
+  bool on_done_called = false;
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> raw_token_buffer,
+      client->BufferFromHostBuffer(
+          /*data=*/nullptr, TOKEN, /*dims=*/{}, /*byte_strides=*/std::nullopt,
+          PjRtClient::HostBufferSemantics::kImmutableOnlyDuringCall,
+          /*on_done_with_host_buffer=*/
+          [&on_done_called]() { on_done_called = true; }, memory_space,
+          /*device_layout=*/nullptr));
+  EXPECT_TRUE(on_done_called);
+  EXPECT_EQ(raw_token_buffer->on_device_shape(),
+            xla::ShapeUtil::MakeTokenShape());
+  EXPECT_THAT(raw_token_buffer->GetReadyFuture().Await(), absl_testing::IsOk());
+
+  const xla::Literal tuple_literal =
+      xla::LiteralUtil::MakeTupleOwned(xla::LiteralUtil::CreateR0<int32_t>(1));
+  EXPECT_THAT(client->BufferFromHostLiteral(tuple_literal, memory_space),
+              absl_testing::StatusIs(absl::StatusCode::kInvalidArgument,
+                                     ::testing::HasSubstr("array or token")));
+}
+
 TEST(PjRtCApiClientTest, AsyncHostToDeviceTransferManagerTransferLiteral) {
   SetUpCpuPjRtApi();
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client,

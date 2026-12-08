@@ -1279,9 +1279,13 @@ PjRtCApiClient::BufferFromHostBuffer(
   int64_t traceme_context_id = pjrt::GetTracemeContextId(pjrt_c_api());
   tsl::profiler::TraceMeConsumer consumer(
       [&dims, &type]() {
-        xla::Shape shape = xla::Shape(type, dims);
-        return absl::StrCat("PjRtCApiCompiler::BufferFromHostBuffer(",
-                            shape.ToString(), ")");
+        absl::StatusOr<xla::Shape> shape =
+            type == TOKEN
+                ? absl::StatusOr<xla::Shape>(xla::ShapeUtil::MakeTokenShape())
+                : xla::ShapeUtil::MakeValidatedShape(type, dims);
+        return absl::StrCat(
+            "PjRtCApiCompiler::BufferFromHostBuffer(",
+            shape.ok() ? shape->ToString() : PrimitiveType_Name(type), ")");
       },
       tsl::profiler::ContextType::kPjrtLibraryCall, traceme_context_id);
   return BufferFromHostBufferInternalImpl(
@@ -1301,6 +1305,18 @@ PjRtCApiClient::BufferFromHostLiteral(const LiteralSlice& literal,
       },
       tsl::profiler::ContextType::kPjrtLibraryCall, traceme_context_id);
 
+  if (literal.shape().IsToken()) {
+    return BufferFromHostBufferInternalImpl(
+        /*data=*/nullptr, TOKEN, /*dims=*/{}, /*byte_strides=*/std::nullopt,
+        HostBufferSemantics::kImmutableUntilTransferCompletes,
+        /*on_done_with_host_buffer=*/nullptr, memory_space, device_layout);
+  }
+  if (!literal.shape().IsArray()) {
+    return InvalidArgument(
+        "PjRtCApiClient::BufferFromHostLiteral only supports array or token "
+        "shapes, got %s",
+        literal.shape().ToString());
+  }
   if (literal.shape().is_dynamic()) {
     return Unimplemented(
         "PJRT C API does not support dynamic shapes for "
