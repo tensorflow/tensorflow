@@ -517,6 +517,153 @@ class CommonPjRtClient : public PjRtClient {
       std::pair<std::unique_ptr<PjRtBuffer>, PjRtFulfillAliasBufferCallback>>
   CreateAliasBuffer(const Shape& shape, PjRtMemorySpace* memory_space) override;
 
+  // RAII write handle for a destination buffer from `CreateCopyDestination`.
+  //
+  // Together with `CopySource`, provides a two-phase counterpart of
+  // `DirectCopyToMemorySpace` so acquiring the source and creating the
+  // destination can happen independently, in either order:
+  //
+  //   ABSL_ASSIGN_OR_RETURN(CopySource src, src_buf->CreateCopySource());
+  //   ABSL_ASSIGN_OR_RETURN((auto [dst_buf, dst]),
+  //                    client->CreateCopyDestination(shape, dst_mem, layout));
+  //   std::move(src).CopyTo(std::move(dst));
+  //
+  // Performs a direct raw-buffer copy between memory spaces on the same client
+  // with matching on-device shapes and layouts, ignoring layout memory space.
+  // Unlike `CopyToMemorySpace`, it does not convert layouts or fall back
+  // through a host literal or across clients.
+  //
+  // Pass the handle to `CopySource::CopyTo` to populate the buffer, or call
+  // `SetError` to fail it. Dropping or move-assigning over an unconsumed handle
+  // cancels its buffer. Consuming or dropping a handle may run event
+  // continuations inline.
+  //
+  // Dispatch ordering: `CopySource` holds a usage event on the source buffer
+  // and `CopyDestination` holds the definition event on the destination buffer
+  // and any donated-buffer memory until the copy finishes or the handle is
+  // resolved. Later allocations on either device, including
+  // `CreateCopyDestination`, may block on those events to reclaim a deleted
+  // source or donated destination under memory pressure or to drain dependent
+  // in-flight operations during defragmentation. To avoid deadlock:
+  // * Resolving a handle via `CopyTo`, `SetError`, or destruction must not wait
+  //   on any later allocation or dependent operation on either device. For
+  //   example, do not delete or donate a source buffer before calling
+  //   `CreateCopyDestination` on the same device, and after dispatching a
+  //   consumer of the destination buffer, do not allocate on that device until
+  //   `CopyTo` is called.
+  // * For cross-device copies, dispatch devices independently and issue paired
+  //   handle creation, cross-device transfers, and collectives in a consistent
+  //   global order across devices.
+  class CopyDestination {
+   public:
+    CopyDestination(const CopyDestination&) = delete;
+    CopyDestination(CopyDestination&&) = default;
+    CopyDestination& operator=(const CopyDestination&) = delete;
+    CopyDestination& operator=(CopyDestination&& other);
+
+    ~CopyDestination();
+
+    // Poisons the destination buffer with non-OK `error`, consuming this
+    // handle.
+    void SetError(absl::Status error) &&;
+
+   private:
+    friend class CommonPjRtClient;
+
+    CopyDestination(std::shared_ptr<const Shape> on_device_shape,
+                    PjRtMemorySpace* memory_space, PjRtRawBufferRef raw_buffer,
+                    PjRtDeviceEventRefVector dependency_events,
+                    PjRtDeviceEventPromiseRef definition_event_promise,
+                    tsl::AsyncValueRef<bool> allocation_event)
+        : on_device_shape_(std::move(on_device_shape)),
+          memory_space_(memory_space),
+          raw_buffer_(std::move(raw_buffer)),
+          dependency_events_(std::move(dependency_events)),
+          definition_event_promise_(std::move(definition_event_promise)),
+          allocation_event_(std::move(allocation_event)) {
+      CHECK(on_device_shape_ != nullptr);
+      CHECK(memory_space_ != nullptr);
+      CHECK(definition_event_promise_);
+      DCHECK(raw_buffer_ == nullptr ||
+             raw_buffer_->memory_space() == memory_space_);
+    }
+
+    std::shared_ptr<const Shape> on_device_shape_;
+    PjRtMemorySpace* memory_space_ = nullptr;
+    PjRtRawBufferRef raw_buffer_;
+    PjRtDeviceEventRefVector dependency_events_;
+    PjRtDeviceEventPromiseRef definition_event_promise_;
+    tsl::AsyncValueRef<bool> allocation_event_;
+  };
+
+  // RAII read handle from `CommonPjRtBufferImpl::CreateCopySource`; see
+  // `CopyDestination` for supported copies and dispatch ordering. Pass the
+  // handle to `CopyTo` to start the copy. Dropping or move-assigning over an
+  // unconsumed handle releases the hold without failing the source buffer.
+  // Keeps the source buffer's memory alive until the copy finishes or the
+  // handle is released. Consuming or dropping a handle may run event
+  // continuations inline.
+  class CopySource {
+   public:
+    CopySource(const CopySource&) = delete;
+    CopySource(CopySource&&) = default;
+    CopySource& operator=(const CopySource&) = delete;
+    CopySource& operator=(CopySource&& other);
+
+    ~CopySource();
+
+    // Schedules an async direct raw-buffer copy into `dst`, consuming both
+    // handles. Requires the same client and matching on-device shapes and
+    // layouts, ignoring layout memory space, with no layout conversion or host
+    // literal fallback. Compatibility errors poison `dst` and release the
+    // source hold; otherwise error behavior matches `DirectCopyToMemorySpace`.
+    void CopyTo(CopyDestination dst) &&;
+
+   private:
+    friend class CommonPjRtBufferImpl;
+
+    CopySource(std::shared_ptr<const Shape> on_device_shape,
+               PjRtMemorySpace* memory_space, PjRtRawBufferRef raw_buffer,
+               PjRtDeviceEventRefVector definition_events,
+               PjRtDeviceEventPromiseRef usage_event_promise)
+        : on_device_shape_(std::move(on_device_shape)),
+          memory_space_(memory_space),
+          raw_buffer_(std::move(raw_buffer)),
+          definition_events_(std::move(definition_events)),
+          usage_event_promise_(std::move(usage_event_promise)) {
+      CHECK(usage_event_promise_);
+    }
+
+    void Reset();
+
+    std::shared_ptr<const Shape> on_device_shape_;
+    PjRtMemorySpace* memory_space_ = nullptr;
+    PjRtRawBufferRef raw_buffer_;
+    PjRtDeviceEventRefVector definition_events_;
+    PjRtDeviceEventPromiseRef usage_event_promise_;
+  };
+
+  // Allocates a destination buffer of `shape` in `memory_space` and returns it
+  // with its `CopyDestination` handle; see `CopyDestination` for supported
+  // copies and dispatch ordering. Allocation runs on the calling thread unless
+  // transfer allocations are deferred for `memory_space`. If `layout` is null,
+  // uses the default layout for `shape` and `memory_space`, ignoring any layout
+  // on `shape`.
+  absl::StatusOr<std::pair<std::unique_ptr<PjRtBuffer>, CopyDestination>>
+  CreateCopyDestination(const Shape& shape, PjRtMemorySpace* memory_space,
+                        const Layout* layout);
+
+  // Consumes `donated_dst` and returns a destination buffer reusing its
+  // underlying memory and on-device shape, together with its `CopyDestination`
+  // handle; see `CopyDestination` for supported copies and dispatch ordering.
+  // Requires a mutable `CommonPjRtBufferImpl` on this client; on error,
+  // `donated_dst` is not consumed. A copy into the handle waits for
+  // `donated_dst`'s outstanding definition and usage events before overwriting
+  // its memory, or forwards its error without allocating memory if
+  // `donated_dst` has no backing raw buffer.
+  absl::StatusOr<std::pair<std::unique_ptr<PjRtBuffer>, CopyDestination>>
+  CreateCopyDestination(PjRtBuffer* donated_dst);
+
   // Creates a raw buffer channel. Returns a tuple containing:
   // 1.  A PjRtRawBufferRef which is an alias for a future
   //     raw buffer.
@@ -773,6 +920,27 @@ class CommonPjRtClient : public PjRtClient {
       const PjRtMemorySpace* absl_nonnull memory_space) const;
 
  private:
+  friend class CommonPjRtBufferImpl;
+
+  // Creates a destination buffer with an already-canonical `on_device_shape` in
+  // `memory_space`, reusing `*donated_dst` when non-null or allocating
+  // otherwise, and returns it with its `CopyDestination` handle.
+  //
+  // REQUIRES: `memory_space->client() == this`.
+  absl::StatusOr<std::pair<std::unique_ptr<PjRtBuffer>, CopyDestination>>
+  CreateCopyDestination(std::shared_ptr<const Shape> on_device_shape,
+                        PjRtMemorySpace* memory_space,
+                        std::optional<PjRtRawBufferRef> donated_dst);
+
+  // Consumes `donated_dst` and returns a destination buffer with
+  // `on_device_shape` reusing its raw buffer, together with its
+  // `CopyDestination` handle.
+  //
+  // REQUIRES: `donated_dst->memory_space()->client() == this`.
+  absl::StatusOr<std::pair<std::unique_ptr<PjRtBuffer>, CopyDestination>>
+  CreateCopyDestination(CommonPjRtBuffer* donated_dst,
+                        std::shared_ptr<const Shape> on_device_shape);
+
   // Applies compiler_metadata_on_load() only if `for_load`.
   absl::StatusOr<PjRtExecutableRef> DeserializeExecutableInternal(
       riegeli::Any<riegeli::Reader*> reader,
@@ -1288,8 +1456,15 @@ class CommonPjRtBufferImpl : public CommonPjRtBuffer {
       PjRtMemorySpace* dst_memory_space,
       std::optional<PjRtRawBufferRef> donated_dst);
 
-  // This behaves like CopyToMemorySpace for memory space pairs which
-  // require no layout changes.
+  // Acquires a `CopySource` read handle for a direct same-client copy without
+  // layout conversion or host literal fallback; see
+  // `CommonPjRtClient::CopyDestination` for supported copies and dispatch
+  // ordering. May be called multiple times; this buffer may then be used,
+  // donated, or deleted without invalidating the handle.
+  absl::StatusOr<CommonPjRtClient::CopySource> CreateCopySource();
+
+  // This behaves like CopyToMemorySpace for same-client memory space pairs
+  // which require no layout changes.
   absl::StatusOr<std::unique_ptr<PjRtBuffer>> DirectCopyToMemorySpace(
       PjRtMemorySpace* dst_memory_space,
       std::optional<PjRtRawBufferRef> donated_dst = std::nullopt);
@@ -1340,6 +1515,8 @@ class CommonPjRtBufferImpl : public CommonPjRtBuffer {
       absl::AnyInvocable<Future<MutableLiteralBase*>() &&> generator);
 
  private:
+  friend class CommonPjRtClient;
+
   std::shared_ptr<const Shape> on_device_shape_;
 };
 

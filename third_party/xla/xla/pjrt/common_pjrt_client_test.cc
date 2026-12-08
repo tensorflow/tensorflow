@@ -15,10 +15,12 @@ limitations under the License.
 
 #include "xla/pjrt/common_pjrt_client.h"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -29,6 +31,7 @@ limitations under the License.
 #include "absl/container/flat_hash_map.h"
 #include "absl/functional/any_invocable.h"
 #include "absl/log/check.h"
+#include "absl/memory/memory.h"
 #include "absl/status/status.h"
 #include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
@@ -46,6 +49,7 @@ limitations under the License.
 #include "xla/pjrt/c/pjrt_c_api.h"
 #include "xla/pjrt/c/pjrt_c_api_raw_client.h"
 #include "xla/pjrt/c/pjrt_c_api_status_utils.h"
+#include "xla/pjrt/device_event.h"
 #include "xla/pjrt/host_memory_spaces.h"
 #include "xla/pjrt/pjrt_client.h"
 #include "xla/pjrt/pjrt_executable.h"
@@ -68,6 +72,7 @@ namespace {
 using ::absl_testing::IsOk;
 using ::absl_testing::StatusIs;
 using ::testing::ElementsAre;
+using ::testing::HasSubstr;
 
 TEST(TransferIncarnationsTest, EmptySnapshotReturnsNullopt) {
   ASSERT_OK_AND_ASSIGN(auto transfer_incarnations,
@@ -888,6 +893,458 @@ TEST(CommonPjRtClientTest, SwapMemorySpaceRejectsMakeUndonatable) {
   EXPECT_THAT(absl::down_cast<CommonPjRtClient*>(client.get())
                   ->MakeUndonatable(std::move(swap_buf)),
               StatusIs(absl::StatusCode::kUnimplemented));
+}
+
+absl::StatusOr<std::unique_ptr<CommonPjRtClient>> MakeMultiDeviceCpuClient(
+    int num_devices) {
+  CpuClientOptions options;
+  options.cpu_device_count = num_devices;
+  ABSL_ASSIGN_OR_RETURN(std::unique_ptr<PjRtClient> client,
+                   GetXlaPjrtCpuClient(options));
+  return absl::WrapUnique(absl::down_cast<CommonPjRtClient*>(client.release()));
+}
+
+absl::StatusOr<CommonPjRtClient::CopySource> CreateCopySource(PjRtBuffer& buf) {
+  return absl::down_cast<CommonPjRtBufferImpl*>(&buf)->CreateCopySource();
+}
+
+TEST(PjRtTwoPhaseCopyTest, FanOutAndEarlySourceDeletion) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<CommonPjRtClient> client,
+                       MakeMultiDeviceCpuClient(3));
+  ASSERT_OK_AND_ASSIGN(
+      PjRtMemorySpace* const mem0,
+      client->addressable_devices()[0]->default_memory_space());
+  ASSERT_OK_AND_ASSIGN(
+      PjRtMemorySpace* const mem1,
+      client->addressable_devices()[1]->default_memory_space());
+  ASSERT_OK_AND_ASSIGN(
+      PjRtMemorySpace* const mem2,
+      client->addressable_devices()[2]->default_memory_space());
+
+  const Literal literal =
+      LiteralUtil::CreateR2<int32_t>({{1, 2, 3}, {4, 5, 6}});
+  const Layout ascending = LayoutUtil::MakeLayout({0, 1});
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> src_buf,
+      client->BufferFromHostLiteral(literal, mem0, &ascending));
+
+  // Destination 1 is created before acquiring its source handle. Destination 2
+  // is created after deleting `src_buf`.
+  ASSERT_OK_AND_ASSIGN(
+      (auto [dst_buf1, dst1]),
+      client->CreateCopyDestination(literal.shape(), mem1, &ascending));
+  EXPECT_FALSE(dst_buf1->GetReadyFuture().IsReady());
+
+  ASSERT_OK_AND_ASSIGN(CommonPjRtClient::CopySource src1,
+                       CreateCopySource(*src_buf));
+  ASSERT_OK_AND_ASSIGN(CommonPjRtClient::CopySource src2,
+                       CreateCopySource(*src_buf));
+  src_buf.reset();
+
+  ASSERT_OK_AND_ASSIGN(
+      (auto [dst_buf2, dst2]),
+      client->CreateCopyDestination(literal.shape(), mem2, &ascending));
+  std::move(src1).CopyTo(std::move(dst1));
+  std::move(src2).CopyTo(std::move(dst2));
+
+  for (const std::unique_ptr<PjRtBuffer>* dst_buf : {&dst_buf1, &dst_buf2}) {
+    EXPECT_EQ((*dst_buf)->on_device_shape().layout(), ascending);
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<Literal> out,
+                         (*dst_buf)->ToLiteral().Await());
+    EXPECT_EQ(*out, literal);
+  }
+}
+
+TEST(PjRtTwoPhaseCopyTest, DroppedSourceAllowsDonation) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<CommonPjRtClient> client,
+                       MakeMultiDeviceCpuClient(1));
+  ASSERT_OK_AND_ASSIGN(
+      PjRtMemorySpace* const mem0,
+      client->addressable_devices()[0]->default_memory_space());
+  const Literal src_lit = LiteralUtil::CreateR1<int32_t>({10, 20});
+  const Literal overwrite_lit = LiteralUtil::CreateR1<int32_t>({30, 40});
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> src_buf,
+                       client->BufferFromHostLiteral(src_lit, mem0));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> overwrite_buf,
+                       client->BufferFromHostLiteral(overwrite_lit, mem0));
+  {
+    ASSERT_OK_AND_ASSIGN(CommonPjRtClient::CopySource unused_src,
+                         CreateCopySource(*src_buf));
+  }
+
+  // Move-assigning over a live `CopySource` releases its hold on `src_buf` too.
+  std::optional<CommonPjRtClient::CopySource> src_slot;
+  ASSERT_OK_AND_ASSIGN(CommonPjRtClient::CopySource replaced_src,
+                       CreateCopySource(*src_buf));
+  src_slot = std::move(replaced_src);
+  ASSERT_OK_AND_ASSIGN(CommonPjRtClient::CopySource replacement_src,
+                       CreateCopySource(*overwrite_buf));
+  src_slot = std::move(replacement_src);
+
+  ASSERT_OK_AND_ASSIGN((auto [reused, donated_dst]),
+                       client->CreateCopyDestination(src_buf.get()));
+  std::move(*src_slot).CopyTo(std::move(donated_dst));
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<Literal> out,
+                       reused->ToLiteral().Await());
+  EXPECT_EQ(*out, overwrite_lit);
+
+  EXPECT_THAT(CreateCopySource(*src_buf),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
+TEST(PjRtTwoPhaseCopyTest, DestinationSetErrorAndDrop) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<CommonPjRtClient> client,
+                       MakeMultiDeviceCpuClient(1));
+  ASSERT_OK_AND_ASSIGN(
+      PjRtMemorySpace* const mem0,
+      client->addressable_devices()[0]->default_memory_space());
+  const Literal literal = LiteralUtil::CreateR2<int32_t>({{1, 2}, {3, 4}});
+  const Shape& shape = literal.shape();
+
+  ASSERT_OK_AND_ASSIGN(
+      (auto [failed_buf, failed_dst]),
+      client->CreateCopyDestination(shape, mem0, /*layout=*/nullptr));
+  std::move(failed_dst).SetError(absl::AbortedError("copy cancelled"));
+  EXPECT_THAT(
+      failed_buf->GetReadyFuture().Await(),
+      StatusIs(absl::StatusCode::kAborted, HasSubstr("copy cancelled")));
+
+  std::unique_ptr<PjRtBuffer> dropped_buf;
+  {
+    ASSERT_OK_AND_ASSIGN(
+        (auto [buf, dst]),
+        client->CreateCopyDestination(shape, mem0, /*layout=*/nullptr));
+    dropped_buf = std::move(buf);
+  }
+  EXPECT_THAT(dropped_buf->GetReadyFuture().Await(),
+              StatusIs(absl::StatusCode::kCancelled,
+                       HasSubstr("destroyed before fulfillment")));
+
+  // Move-assigning over a live `CopyDestination` cancels its buffer and
+  // transfers ownership of the new destination.
+  std::optional<CommonPjRtClient::CopyDestination> dst_slot;
+  ASSERT_OK_AND_ASSIGN(
+      (auto [overwritten_buf, overwritten_dst]),
+      client->CreateCopyDestination(shape, mem0, /*layout=*/nullptr));
+  dst_slot = std::move(overwritten_dst);
+  ASSERT_OK_AND_ASSIGN(
+      (auto [assigned_buf, assigned_dst]),
+      client->CreateCopyDestination(shape, mem0, /*layout=*/nullptr));
+  dst_slot = std::move(assigned_dst);
+  EXPECT_THAT(overwritten_buf->GetReadyFuture().Await(),
+              StatusIs(absl::StatusCode::kCancelled,
+                       HasSubstr("destroyed before fulfillment")));
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> src_buf,
+                       client->BufferFromHostLiteral(literal, mem0));
+  ASSERT_OK_AND_ASSIGN(CommonPjRtClient::CopySource src,
+                       CreateCopySource(*src_buf));
+  std::move(src).CopyTo(*std::move(dst_slot));
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<Literal> out,
+                       assigned_buf->ToLiteral().Await());
+  EXPECT_EQ(*out, literal);
+}
+
+TEST(PjRtTwoPhaseCopyTest, DonatedDestination) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<CommonPjRtClient> client,
+                       MakeMultiDeviceCpuClient(2));
+  ASSERT_OK_AND_ASSIGN(
+      PjRtMemorySpace* const mem0,
+      client->addressable_devices()[0]->default_memory_space());
+  ASSERT_OK_AND_ASSIGN(
+      PjRtMemorySpace* const mem1,
+      client->addressable_devices()[1]->default_memory_space());
+
+  const Layout ascending = LayoutUtil::MakeLayout({0, 1});
+  const Shape ascending_shape = ShapeUtil::MakeShapeWithDenseLayout(
+      S32, {2, 2}, ascending.minor_to_major());
+
+  // Donated destination reuses the backing storage and preserves its layout.
+  alignas(64) int32_t backing[4] = {10, 20, 30, 40};
+  std::atomic<bool> backing_deleted = false;
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> donated_buf,
+      client->CreateViewOfDeviceBuffer(
+          backing, ascending_shape, mem1,
+          [&] { backing_deleted.store(true, std::memory_order_release); },
+          /*stream=*/std::nullopt, /*is_mutable=*/true));
+  const Literal new_lit = LiteralUtil::CreateR2<int32_t>({{1, 2}, {3, 4}});
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> src_buf,
+      client->BufferFromHostLiteral(new_lit, mem0, &ascending));
+  ASSERT_OK_AND_ASSIGN(CommonPjRtClient::CopySource src,
+                       CreateCopySource(*src_buf));
+  ASSERT_OK_AND_ASSIGN((auto [dst_buf, dst]),
+                       client->CreateCopyDestination(donated_buf.get()));
+  EXPECT_TRUE(donated_buf->IsDeleted());
+  std::move(src).CopyTo(std::move(dst));
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<Literal> dst_out,
+                       dst_buf->ToLiteral().Await());
+  EXPECT_EQ(*dst_out, new_lit);
+  EXPECT_EQ(dst_buf->on_device_shape().layout(), ascending);
+  // `{0, 1}` column-major layout stores `{{1, 2}, {3, 4}}` as `{1, 3, 2, 4}`.
+  EXPECT_THAT(backing, ElementsAre(1, 3, 2, 4));
+
+  // Two-phase self-donation does not deadlock on its own usage event and reuses
+  // the same backing memory.
+  ASSERT_OK_AND_ASSIGN(CommonPjRtClient::CopySource self_src,
+                       CreateCopySource(*dst_buf));
+  ASSERT_OK_AND_ASSIGN((auto [self_dst_buf, self_dst]),
+                       client->CreateCopyDestination(dst_buf.get()));
+  std::move(self_src).CopyTo(std::move(self_dst));
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<Literal> self_out,
+                       self_dst_buf->ToLiteral().Await());
+  EXPECT_EQ(*self_out, new_lit);
+  EXPECT_FALSE(backing_deleted.load(std::memory_order_acquire));
+
+  // `SetError` fails immediately while deferring raw-buffer release until the
+  // donated buffer's pending dependency completes.
+  auto [dep_promise, dep_future] = MakePromise<>();
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> dep_buf,
+      self_dst_buf->DonateWithControlDependency(std::move(dep_future)));
+  ASSERT_OK_AND_ASSIGN((auto [cancelled_buf, cancelled_dst]),
+                       client->CreateCopyDestination(dep_buf.get()));
+  std::move(cancelled_dst).SetError(absl::AbortedError("cancel donated"));
+  EXPECT_THAT(cancelled_buf->GetReadyFuture().Await(),
+              StatusIs(absl::StatusCode::kAborted));
+  cancelled_buf.reset();
+  dep_buf.reset();
+  self_dst_buf.reset();
+  dst_buf.reset();
+  donated_buf.reset();
+  EXPECT_FALSE(backing_deleted.load(std::memory_order_acquire));
+  dep_promise.Set();
+  EXPECT_TRUE(backing_deleted.load(std::memory_order_acquire));
+
+  // An error on a donated destination propagates asynchronously (both with a
+  // backing raw buffer and for predetermined-error buffers with a null raw
+  // buffer) without failing reads of the source buffer.
+  auto make_null_raw_error_buffer =
+      [&](absl::Status error) -> absl::StatusOr<std::unique_ptr<PjRtBuffer>> {
+    ABSL_ASSIGN_OR_RETURN(
+        PjRtDeviceEventRef err_event,
+        client->CreateDeviceEvent(mem1, Future<>(std::move(error))));
+    return client->DefineBuffer(ascending_shape, mem1, /*raw_buffer=*/{},
+                                {std::move(err_event)});
+  };
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> null_raw_err,
+      make_null_raw_error_buffer(absl::DataLossError("predetermined dst")));
+  ASSERT_OK_AND_ASSIGN(CommonPjRtClient::CopySource null_raw_src,
+                       CreateCopySource(*src_buf));
+  ASSERT_OK_AND_ASSIGN((auto [null_raw_out_buf, null_raw_out_dst]),
+                       client->CreateCopyDestination(null_raw_err.get()));
+  EXPECT_TRUE(null_raw_err->IsDeleted());
+  std::move(null_raw_src).CopyTo(std::move(null_raw_out_dst));
+  EXPECT_THAT(
+      null_raw_out_buf->GetReadyFuture().Await(),
+      StatusIs(absl::StatusCode::kDataLoss, HasSubstr("predetermined dst")));
+
+  // One-phase `CopyToMemorySpace(donated_dst)` and `SetError` on a
+  // null-raw-buffer donated destination.
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> null_raw_err_direct,
+      make_null_raw_error_buffer(absl::DataLossError("predetermined direct")));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> null_raw_direct_out,
+                       src_buf->CopyToMemorySpace(null_raw_err_direct.get()));
+  EXPECT_TRUE(null_raw_err_direct->IsDeleted());
+  EXPECT_THAT(
+      null_raw_direct_out->GetReadyFuture().Await(),
+      StatusIs(absl::StatusCode::kDataLoss, HasSubstr("predetermined direct")));
+
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> null_raw_err_cancel,
+      make_null_raw_error_buffer(absl::DataLossError("predetermined cancel")));
+  ASSERT_OK_AND_ASSIGN(
+      (auto [null_raw_cancel_buf, null_raw_cancel_dst]),
+      client->CreateCopyDestination(null_raw_err_cancel.get()));
+  std::move(null_raw_cancel_dst)
+      .SetError(absl::AbortedError("cancel null raw"));
+  EXPECT_THAT(null_raw_cancel_buf->GetReadyFuture().Await(),
+              StatusIs(absl::StatusCode::kAborted));
+
+  // Donating a null-raw-buffer destination with no error events fails the
+  // output with `InternalError`.
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> no_raw_buf,
+      client->DefineBuffer(ascending_shape, mem1, /*raw_buffer=*/{},
+                           /*definition_device_events=*/{}));
+  ASSERT_OK_AND_ASSIGN(CommonPjRtClient::CopySource no_raw_src,
+                       CreateCopySource(*src_buf));
+  ASSERT_OK_AND_ASSIGN((auto [no_raw_out_buf, no_raw_out_dst]),
+                       client->CreateCopyDestination(no_raw_buf.get()));
+  EXPECT_TRUE(no_raw_buf->IsDeleted());
+  std::move(no_raw_src).CopyTo(std::move(no_raw_out_dst));
+  EXPECT_THAT(no_raw_out_buf->GetReadyFuture().Await(),
+              StatusIs(absl::StatusCode::kInternal));
+
+  // Raw-buffer-backed error buffer (CPU sets `supports_predetermined_error` to
+  // false in `CreateErrorBuffer`), including with default layout mismatching
+  // `src_buf`'s layout.
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> err_donated,
+      client->CreateErrorBuffer(absl::DataLossError("bad donated"),
+                                ShapeUtil::MakeShape(S32, {2, 2}), mem1));
+  ASSERT_OK_AND_ASSIGN(CommonPjRtClient::CopySource err_dst_src,
+                       CreateCopySource(*src_buf));
+  ASSERT_OK_AND_ASSIGN((auto [err_out_buf, err_out_dst]),
+                       client->CreateCopyDestination(err_donated.get()));
+  std::move(err_dst_src).CopyTo(std::move(err_out_dst));
+  EXPECT_THAT(err_out_buf->GetReadyFuture().Await(),
+              StatusIs(absl::StatusCode::kDataLoss, HasSubstr("bad donated")));
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<Literal> src_still_ok,
+                       src_buf->ToLiteral().Await());
+  EXPECT_EQ(*src_still_ok, new_lit);
+
+  // `src_buf` stays donatable after failed donated-destination copies.
+  const Literal overwrite_lit =
+      LiteralUtil::CreateR2<int32_t>({{5, 6}, {7, 8}});
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> overwrite_buf,
+      client->BufferFromHostLiteral(overwrite_lit, mem1, &ascending));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> reused_src_buf,
+      overwrite_buf->CopyToMemorySpace(/*donated_dst=*/src_buf.get()));
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<Literal> reused_src_out,
+                       reused_src_buf->ToLiteral().Await());
+  EXPECT_EQ(*reused_src_out, overwrite_lit);
+
+  // Copying from a deleted source fails without consuming `donated_dst`.
+  EXPECT_THAT(src_buf->CopyToMemorySpace(/*donated_dst=*/reused_src_buf.get()),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_FALSE(reused_src_buf->IsDeleted());
+
+  // Invalid donations fail without consuming eligible buffers.
+  EXPECT_THAT(client->CreateCopyDestination(/*donated_dst=*/nullptr),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  alignas(64) int32_t immutable_backing[4] = {5, 6, 7, 8};
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> immutable_buf,
+      client->CreateViewOfDeviceBuffer(immutable_backing, ascending_shape, mem1,
+                                       /*on_delete_callback=*/nullptr,
+                                       /*stream=*/std::nullopt,
+                                       /*is_mutable=*/false));
+  EXPECT_THAT(
+      client->CreateCopyDestination(immutable_buf.get()),
+      StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("immutable")));
+  EXPECT_FALSE(immutable_buf->IsDeleted());
+}
+
+TEST(PjRtTwoPhaseCopyTest, SourceErrorPropagationIntoMismatchedLayout) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<CommonPjRtClient> client,
+                       MakeMultiDeviceCpuClient(2));
+  ASSERT_OK_AND_ASSIGN(
+      PjRtMemorySpace* const mem0,
+      client->addressable_devices()[0]->default_memory_space());
+  ASSERT_OK_AND_ASSIGN(
+      PjRtMemorySpace* const mem1,
+      client->addressable_devices()[1]->default_memory_space());
+  const Shape shape = ShapeUtil::MakeShape(S32, {2, 2});
+  const Layout ascending = LayoutUtil::MakeLayout({0, 1});
+
+  // Default-layout `CreateErrorBuffer` (no backing raw buffer).
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> error_src,
+                       client->CreateErrorBuffer(
+                           absl::DataLossError("bad source"), shape, mem0));
+  ASSERT_OK_AND_ASSIGN(CommonPjRtClient::CopySource src,
+                       CreateCopySource(*error_src));
+  ASSERT_OK_AND_ASSIGN((auto [dst_buf, dst]),
+                       client->CreateCopyDestination(shape, mem1, &ascending));
+  std::move(src).CopyTo(std::move(dst));
+  EXPECT_THAT(dst_buf->GetReadyFuture().Await(),
+              StatusIs(absl::StatusCode::kDataLoss, HasSubstr("bad source")));
+
+  // Default-layout failed buffer with a backing raw buffer.
+  const PjRtClient::ShapeSpec shape_spec{S32, DimensionVector{2, 2}};
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtClient::AsyncHostToDeviceTransferManager> h2d,
+      client->CreateBuffersForAsyncHostToDevice(
+          {shape_spec}, /*device_layouts=*/std::nullopt, mem0));
+  std::unique_ptr<PjRtBuffer> h2d_src_buf = h2d->RetrieveBuffer(0);
+  h2d->SetBufferError(0, absl::DataLossError("failed h2d"));
+  ASSERT_OK_AND_ASSIGN(CommonPjRtClient::CopySource h2d_src,
+                       CreateCopySource(*h2d_src_buf));
+  ASSERT_OK_AND_ASSIGN((auto [h2d_dst_buf, h2d_dst]),
+                       client->CreateCopyDestination(shape, mem1, &ascending));
+  std::move(h2d_src).CopyTo(std::move(h2d_dst));
+  EXPECT_THAT(h2d_dst_buf->GetReadyFuture().Await(),
+              StatusIs(absl::StatusCode::kDataLoss, HasSubstr("failed h2d")));
+}
+
+TEST(PjRtTwoPhaseCopyTest, IncompatibleDestination) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<CommonPjRtClient> client0,
+                       MakeMultiDeviceCpuClient(2));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<CommonPjRtClient> client1,
+                       MakeMultiDeviceCpuClient(1));
+  ASSERT_OK_AND_ASSIGN(
+      PjRtMemorySpace* const c0_mem0,
+      client0->addressable_devices()[0]->default_memory_space());
+  ASSERT_OK_AND_ASSIGN(
+      PjRtMemorySpace* const c0_mem1,
+      client0->addressable_devices()[1]->default_memory_space());
+  ASSERT_OK_AND_ASSIGN(
+      PjRtMemorySpace* const c1_mem0,
+      client1->addressable_devices()[0]->default_memory_space());
+
+  const Literal literal = LiteralUtil::CreateR2<int32_t>({{1, 2}, {3, 4}});
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> src_buf,
+                       client0->BufferFromHostLiteral(literal, c0_mem0));
+
+  const Layout ascending = LayoutUtil::MakeLayout({0, 1});
+  ASSERT_OK_AND_ASSIGN(CommonPjRtClient::CopySource layout_mismatch_src,
+                       CreateCopySource(*src_buf));
+  ASSERT_OK_AND_ASSIGN(
+      (auto [layout_mismatch_buf, layout_mismatch_dst]),
+      client0->CreateCopyDestination(literal.shape(), c0_mem1, &ascending));
+  std::move(layout_mismatch_src).CopyTo(std::move(layout_mismatch_dst));
+  EXPECT_THAT(layout_mismatch_buf->GetReadyFuture().Await(),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("matching on-device shapes")));
+
+  ASSERT_OK_AND_ASSIGN(CommonPjRtClient::CopySource cross_client_src,
+                       CreateCopySource(*src_buf));
+  ASSERT_OK_AND_ASSIGN((auto [cross_client_buf, cross_client_dst]),
+                       client1->CreateCopyDestination(literal.shape(), c1_mem0,
+                                                      /*layout=*/nullptr));
+  std::move(cross_client_src).CopyTo(std::move(cross_client_dst));
+  EXPECT_THAT(cross_client_buf->GetReadyFuture().Await(),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("same CommonPjRtClient")));
+  EXPECT_THAT(client1->CreateCopyDestination(src_buf.get()),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("not attached to this client")));
+  EXPECT_FALSE(src_buf->IsDeleted());
+
+  EXPECT_THAT(absl::down_cast<CommonPjRtBufferImpl*>(src_buf.get())
+                  ->DirectCopyToMemorySpace(c1_mem0),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("same CommonPjRtClient")));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> c1_buf,
+                       client1->BufferFromHostLiteral(literal, c1_mem0));
+  EXPECT_THAT(absl::down_cast<CommonPjRtBufferImpl*>(src_buf.get())
+                  ->DirectCopyToMemorySpace(c1_buf.get()),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("same CommonPjRtClient")));
+  EXPECT_FALSE(c1_buf->IsDeleted());
+
+  ASSERT_OK_AND_ASSIGN((auto [self_buf, self_dst]),
+                       client0->CreateCopyDestination(literal.shape(), c0_mem0,
+                                                      /*layout=*/nullptr));
+  ASSERT_OK_AND_ASSIGN(CommonPjRtClient::CopySource self_src,
+                       CreateCopySource(*self_buf));
+  std::move(self_src).CopyTo(std::move(self_dst));
+  EXPECT_THAT(self_buf->GetReadyFuture().Await(),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("depends on destination")));
+
+  // `src_buf` remains donatable after rejected copies.
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> overwrite,
+                       client0->BufferFromHostLiteral(literal, c0_mem0));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> reused,
+      overwrite->CopyToMemorySpace(/*donated_dst=*/src_buf.get()));
+  EXPECT_THAT(reused->GetReadyFuture().Await(), IsOk());
 }
 
 }  // namespace

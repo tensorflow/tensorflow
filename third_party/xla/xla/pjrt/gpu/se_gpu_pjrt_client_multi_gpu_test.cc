@@ -56,6 +56,7 @@ limitations under the License.
 #include "xla/hlo/parser/hlo_parser.h"
 #include "xla/hlo/testlib/test.h"
 #include "xla/layout.h"
+#include "xla/layout_util.h"
 #include "xla/literal.h"
 #include "xla/literal_util.h"
 #include "xla/pjrt/common_pjrt_client.h"
@@ -1627,6 +1628,86 @@ TEST_F(CrossDeviceCopyTest, PropagatesPeerDependencyError) {
   d1_event.SetError(absl::InternalError("peer error"));
   EXPECT_THAT(dst_->ToLiteral().Await(),
               StatusIs(absl::StatusCode::kInternal, HasSubstr("peer error")));
+}
+
+absl::StatusOr<CommonPjRtClient::CopySource> CreateCopySource(PjRtBuffer& buf) {
+  return absl::down_cast<CommonPjRtBufferImpl*>(&buf)->CreateCopySource();
+}
+
+TEST(StreamExecutorGpuClientMultiGpuTest,
+     TwoPhaseCopyUnpinnedHostPreservesLayout) {
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtClient> client,
+      GetStreamExecutorGpuClient(GetTestGpuClientOptions(/*num_devices=*/2)));
+  auto* const common_client = absl::down_cast<CommonPjRtClient*>(client.get());
+  ASSERT_OK_AND_ASSIGN(
+      PjRtMemorySpace * d0_mem,
+      client->addressable_devices()[0]->default_memory_space());
+  ASSERT_OK_AND_ASSIGN(
+      PjRtMemorySpace * d0_unpinned,
+      client->addressable_devices()[0]->memory_space_by_kind("unpinned_host"));
+
+  const Literal literal =
+      LiteralUtil::CreateR2<int32_t>({{1, 2, 3}, {4, 5, 6}});
+  const Layout ascending = LayoutUtil::MakeLayout({0, 1});
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> unpinned_src_buf,
+      client->BufferFromHostLiteral(literal, d0_unpinned, &ascending));
+  ASSERT_OK_AND_ASSIGN(CommonPjRtClient::CopySource h2d_src,
+                       CreateCopySource(*unpinned_src_buf));
+  ASSERT_OK_AND_ASSIGN((auto [dev_buf, h2d_dst]),
+                       common_client->CreateCopyDestination(
+                           literal.shape(), d0_mem, &ascending));
+  std::move(h2d_src).CopyTo(std::move(h2d_dst));
+  EXPECT_TRUE(Layout::Equal().IgnoreMemorySpace()(
+      dev_buf->on_device_shape().layout(), ascending));
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<Literal> dev_out,
+                       dev_buf->ToLiteral().Await());
+  EXPECT_EQ(*dev_out, literal);
+
+  ASSERT_OK_AND_ASSIGN(CommonPjRtClient::CopySource d2h_src,
+                       CreateCopySource(*dev_buf));
+  ASSERT_OK_AND_ASSIGN((auto [unpinned_dst_buf, d2h_dst]),
+                       common_client->CreateCopyDestination(
+                           literal.shape(), d0_unpinned, &ascending));
+  std::move(d2h_src).CopyTo(std::move(d2h_dst));
+  EXPECT_TRUE(Layout::Equal().IgnoreMemorySpace()(
+      unpinned_dst_buf->on_device_shape().layout(), ascending));
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<Literal> unpinned_out,
+                       unpinned_dst_buf->ToLiteral().Await());
+  EXPECT_EQ(*unpinned_out, literal);
+
+  // Donating a predetermined-error buffer (`raw_buffer == nullptr` on GPU)
+  // consumes it and forwards its error asynchronously via both APIs.
+  ASSERT_OK_AND_ASSIGN(
+      PjRtMemorySpace * d1_mem,
+      client->addressable_devices()[1]->default_memory_space());
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> err_donated,
+      client->CreateErrorBuffer(absl::DataLossError("bad gpu dst"),
+                                literal.shape(), d1_mem));
+  ASSERT_OK_AND_ASSIGN(CommonPjRtClient::CopySource err_src,
+                       CreateCopySource(*dev_buf));
+  ASSERT_OK_AND_ASSIGN((auto [err_out_buf, err_out_dst]),
+                       common_client->CreateCopyDestination(err_donated.get()));
+  EXPECT_TRUE(err_donated->IsDeleted());
+  std::move(err_src).CopyTo(std::move(err_out_dst));
+  EXPECT_THAT(err_out_buf->GetReadyFuture().Await(),
+              StatusIs(absl::StatusCode::kDataLoss, HasSubstr("bad gpu dst")));
+
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> err_donated_direct,
+      client->CreateErrorBuffer(absl::DataLossError("bad gpu direct dst"),
+                                literal.shape(), d1_mem));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> err_direct_out,
+                       dev_buf->CopyToMemorySpace(err_donated_direct.get()));
+  EXPECT_TRUE(err_donated_direct->IsDeleted());
+  EXPECT_THAT(
+      err_direct_out->GetReadyFuture().Await(),
+      StatusIs(absl::StatusCode::kDataLoss, HasSubstr("bad gpu direct dst")));
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<Literal> dev_still_ok,
+                       dev_buf->ToLiteral().Await());
+  EXPECT_EQ(*dev_still_ok, literal);
 }
 
 }  // namespace
