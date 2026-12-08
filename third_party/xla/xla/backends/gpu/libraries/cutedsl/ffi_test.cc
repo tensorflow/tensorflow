@@ -17,17 +17,52 @@ limitations under the License.
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include "absl/status/status.h"
+#include "absl/status/status_matchers.h"
 #include "absl/strings/string_view.h"
 #include "xla/backends/gpu/tests/hlo_pjrt_gpu_test_base.h"
 #include "xla/error_spec.h"
+#include "xla/ffi/api/c_api.h"
+#include "xla/ffi/ffi_registry.h"
+#include "xla/ffi/type_registry.h"
 #include "xla/tsl/platform/env.h"
 #include "xla/tsl/platform/test.h"
 #include "tsl/platform/path.h"
 
+extern "C" {
+__attribute__((weak)) XLA_FFI_Error* CuteDSLRT_NvJaxCutlassCallExecute_v3(
+    XLA_FFI_CallFrame* call_frame);
+}
+
 namespace xla::gpu {
 namespace {
 
+using ::absl_testing::IsOk;
+using ::absl_testing::StatusIs;
+
 class CuteDslCustomCallTest : public HloPjRtGpuTestBase {};
+
+TEST(CuteDslFfiRegistrationTest, RegistersV3HandlersWhenRuntimeExportsThem) {
+  if (CuteDSLRT_NvJaxCutlassCallExecute_v3 != nullptr) {
+    EXPECT_THAT(
+        ffi::TypeRegistry::GetTypeId("CuteDSLRT_NvJaxCutlassCallTypes_v3"),
+        IsOk());
+    EXPECT_THAT(ffi::FindHandler("CuteDSLRT_NvJaxCutlassCall_v3", "CUDA"),
+                IsOk());
+    EXPECT_THAT(
+        ffi::FindHandler("CuteDSLRT_NvJaxCutlassCallNoCudaGraph_v3", "CUDA"),
+        IsOk());
+  } else {
+    EXPECT_THAT(
+        ffi::TypeRegistry::GetTypeId("CuteDSLRT_NvJaxCutlassCallTypes_v3"),
+        StatusIs(absl::StatusCode::kInternal));
+    EXPECT_THAT(ffi::FindHandler("CuteDSLRT_NvJaxCutlassCall_v3", "CUDA"),
+                StatusIs(absl::StatusCode::kNotFound));
+    EXPECT_THAT(
+        ffi::FindHandler("CuteDSLRT_NvJaxCutlassCallNoCudaGraph_v3", "CUDA"),
+        StatusIs(absl::StatusCode::kNotFound));
+  }
+}
 
 TEST_F(CuteDslCustomCallTest, RunVectorAdd) {
   std::string hlo_path =
