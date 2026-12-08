@@ -10,6 +10,9 @@ common --legacy_external_runfiles=true
 
 ## Enable WORKSPACE (to be removed after bzlmod migration is complete)
 common:workspace --noenable_bzlmod --enable_workspace
+# Bazel 8 (required by WORKSPACE) does not support cc_runtimes_toolchain_type,
+# which dynamic libc++ relies on to stage libc++_hermetic.so into runfiles.
+common:workspace --@rules_ml_toolchain//common:static_libcxx=True
 
 common --incompatible_enable_cc_toolchain_resolution
 common --repo_env USE_HERMETIC_CC_TOOLCHAIN=1
