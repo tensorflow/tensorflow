@@ -90,9 +90,7 @@ class HeapSimulator {
 
     bool OverlapsWith(Chunk other_chunk) const;
 
-    bool operator==(const Chunk& other) const {
-      return offset == other.offset && size == other.size;
-    }
+    bool operator==(const Chunk& other) const = default;
 
    private:
     Chunk(int64_t offset, int64_t size) : offset(offset), size(size) {}

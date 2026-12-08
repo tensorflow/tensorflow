@@ -148,9 +148,7 @@ class ExecutionGraph {
       }
     }
 
-    bool operator==(const NodeEdge& other) const {
-      return kind == other.kind && id == other.id;
-    }
+    bool operator==(const NodeEdge& other) const = default;
 
     template <typename Sink>
     friend void AbslStringify(Sink& sink, Kind kind) {

@@ -236,11 +236,7 @@ class Client final : public RTTIExtends<Client, xla::ifrt::Client> {
     xla::ifrt::MemoryKind memory_kind;
     std::string device_summary;
 
-    bool operator==(const LayoutKey& other) const {
-      return dtype == other.dtype && dims == other.dims &&
-             memory_kind == other.memory_kind &&
-             device_summary == other.device_summary;
-    }
+    bool operator==(const LayoutKey& other) const = default;
 
     template <typename H>
     friend H AbslHashValue(H h, const LayoutKey& key) {
