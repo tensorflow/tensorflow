@@ -223,7 +223,12 @@ bool BFCAllocator::Extend(size_t alignment, size_t rounded_bytes,
   if (initial_spatial_region) {
     rounded_bytes = opts_.initial_region_bytes;
   }
-  size_t available_bytes = memory_limit_ - *stats_.pool_bytes;
+  if (*stats_.pool_bytes < 0 || static_cast<uint64_t>(*stats_.pool_bytes) >=
+                                    static_cast<uint64_t>(memory_limit_)) {
+    return false;
+  }
+  size_t available_bytes =
+      memory_limit_ - static_cast<size_t>(*stats_.pool_bytes);
   // Rounds available_bytes down to the nearest multiple of kMinAllocationSize.
   available_bytes = (available_bytes / kMinAllocationSize) * kMinAllocationSize;
 
@@ -272,10 +277,17 @@ bool BFCAllocator::Extend(size_t alignment, size_t rounded_bytes,
   // sufficient. Aim for the full request but never past the remaining
   // capacity, so repeated over-cap requests cannot inflate the region size.
   const size_t growth_target =
-      std::min(std::max(rounded_bytes, min_bytes), available_bytes);
+      std::min(std::min(std::max(rounded_bytes, min_bytes), available_bytes),
+               memory_limit_);
   bool increased_allocation = false;
   while (growth_target > curr_region_allocation_bytes_) {
-    curr_region_allocation_bytes_ *= 2;
+    if (curr_region_allocation_bytes_ == 0) {
+      curr_region_allocation_bytes_ = growth_target;
+    } else if (curr_region_allocation_bytes_ <= memory_limit_ / 2) {
+      curr_region_allocation_bytes_ *= 2;
+    } else {
+      curr_region_allocation_bytes_ = memory_limit_;
+    }
     increased_allocation = true;
   }
 
@@ -342,9 +354,16 @@ bool BFCAllocator::Extend(size_t alignment, size_t rounded_bytes,
     // After preallocation, use BFC's normal growth sizing (starting at 2 MiB).
     curr_region_allocation_bytes_ =
         RoundedBytes(std::min(memory_limit_, size_t{2 << 20}));
-  } else if (!increased_allocation) {
-    // Increase the region size of the next required allocation.
-    curr_region_allocation_bytes_ *= 2;
+  } else if (!increased_allocation &&
+             bytes_received >= curr_region_allocation_bytes_) {
+    // Only double the next region target when the full target was obtained
+    // (not clamped by `available_bytes`, backpedaled, or capped by the
+    // suballocator), saturating at `memory_limit_` to prevent `size_t`
+    // overflow.
+    curr_region_allocation_bytes_ =
+        curr_region_allocation_bytes_ <= memory_limit_ / 2
+            ? curr_region_allocation_bytes_ * 2
+            : memory_limit_;
   }
 
   CHECK_EQ(absl::bit_cast<uintptr_t>(mem_addr) & (kMinAllocationSize - 1), 0)
