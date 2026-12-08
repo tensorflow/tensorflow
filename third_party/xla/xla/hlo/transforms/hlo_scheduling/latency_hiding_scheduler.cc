@@ -521,6 +521,9 @@ void MemoryPressureMetadata::Initialize(const HloComputation* computation) {
     s.start = alloc_release_ids_.size();
     s.num_alloc = ComputeBufferAllocations(instruction, &alloc_release_ids_);
     s.num_release = ComputeBufferReleases(instruction, &alloc_release_ids_);
+    s.has_non_fusion_called_computations = absl::c_any_of(
+        instruction->called_computations(),
+        [](const HloComputation* c) { return !c->IsFusionComputation(); });
     alloc_release_spans_[instruction_ids_[instruction]] = s;
   }
   decltype(output_buffers_)().swap(output_buffers_);
@@ -598,24 +601,28 @@ int32_t MemoryPressureMetadata::ComputeBufferReleases(
 
 void MemoryPressureTracker::UpdateBuffers(const HloInstruction* instruction) {
   CHECK(metadata_ != nullptr);
+  const MemoryPressureMetadata::NodePressureInfo info =
+      metadata_->GetNodePressureInfo(instruction);
   int64_t computations_peak = 0;
-  for (auto* called_comp : instruction->called_computations()) {
-    if (called_comp->IsFusionComputation()) {
-      continue;
+  if (info.has_non_fusion_called_computations) {
+    for (auto* called_comp : instruction->called_computations()) {
+      if (called_comp->IsFusionComputation()) {
+        continue;
+      }
+      auto it = metadata_->pressure_state_cache().find(called_comp);
+      // Skip computations that don't have pressure state tracked (e.g., host
+      // computations created during compute offload that are executed
+      // separately).
+      if (it == metadata_->pressure_state_cache().end()) {
+        continue;
+      }
+      computations_peak = std::max(computations_peak, it->second.memory_peak);
     }
-    auto it = metadata_->pressure_state_cache().find(called_comp);
-    // Skip computations that don't have pressure state tracked (e.g., host
-    // computations created during compute offload that are executed
-    // separately).
-    if (it == metadata_->pressure_state_cache().end()) {
-      continue;
-    }
-    computations_peak = std::max(computations_peak, it->second.memory_peak);
   }
   if (pressure_state_.memory_peak < live_memory_usage_ + computations_peak) {
     pressure_state_.memory_peak = live_memory_usage_ + computations_peak;
   }
-  for (HloBuffer::Id id : metadata_->allocated_buffer_ids(instruction)) {
+  for (HloBuffer::Id id : info.allocated_buffers) {
     if (live_buffers_[id] == 0) {
       live_buffers_[id] = 1;
       live_buffers_set_.insert(id);
@@ -627,7 +634,7 @@ void MemoryPressureTracker::UpdateBuffers(const HloInstruction* instruction) {
   // current peak.
   pressure_state_.memory_peak =
       std::max(live_memory_usage_, pressure_state_.memory_peak);
-  for (HloBuffer::Id id : metadata_->released_buffer_ids(instruction)) {
+  for (HloBuffer::Id id : info.released_buffers) {
     if (live_buffers_[id] != 0) {
       live_memory_usage_ -=
           metadata_->buffer_tracker().GetBufferInfo(id).buffer_size;
@@ -642,10 +649,12 @@ void MemoryPressureTracker::UpdateBuffers(const HloInstruction* instruction) {
 std::pair<int64_t, int64_t> MemoryPressureTracker::MemoryPressureDifference(
     const HloInstruction* instruction) const {
   CHECK(metadata_ != nullptr);
+  const MemoryPressureMetadata::NodePressureInfo info =
+      metadata_->GetNodePressureInfo(instruction);
   int64_t increase = 0;
   int64_t peak = 0;
   // Compute peak increase produced by called computations.
-  if (!instruction->called_computations().empty()) {
+  if (info.has_non_fusion_called_computations) {
     int64_t called_comp_peak = 0;
     for (auto* called_comp : instruction->called_computations()) {
       if (called_comp->IsFusionComputation()) {
@@ -664,14 +673,14 @@ std::pair<int64_t, int64_t> MemoryPressureTracker::MemoryPressureDifference(
     }
   }
   // Allocate memory increase from the operands and record increase in peak.
-  for (HloBuffer::Id id : metadata_->allocated_buffer_ids(instruction)) {
+  for (HloBuffer::Id id : info.allocated_buffers) {
     if (!live_buffers_[id]) {
       increase += metadata_->buffer_tracker().GetBufferInfo(id).buffer_size;
     }
   }
   peak = std::max(increase, peak);
   // Decrease memory pressure if some buffers are released.
-  for (HloBuffer::Id id : metadata_->released_buffer_ids(instruction)) {
+  for (HloBuffer::Id id : info.released_buffers) {
     if (live_buffers_[id]) {
       increase -= metadata_->buffer_tracker().GetBufferInfo(id).buffer_size;
     }

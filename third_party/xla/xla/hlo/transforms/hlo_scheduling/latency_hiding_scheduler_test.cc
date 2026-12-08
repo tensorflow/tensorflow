@@ -44,6 +44,7 @@ limitations under the License.
 #include "xla/debug_options_flags.h"
 #include "xla/frontend_attributes.h"
 #include "xla/hlo/analysis/alias_info.h"
+#include "xla/hlo/analysis/hlo_alias_analysis.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/ir/hlo_schedule.h"
@@ -6974,6 +6975,58 @@ ENTRY entry {
   EXPECT_LT(GetIndex(seq, "ag0b_start"), GetIndex(seq, "other_start"));
   EXPECT_LT(GetIndex(seq, "other_start"), GetIndex(seq, "ag0b_done"));
   EXPECT_LT(GetIndex(seq, "ag0b_done"), GetIndex(seq, "other_done"));
+}
+
+// Topology: p0 -> fused_op (fusion callee) -> call_op (non-fusion callee) ->
+//           ROOT neg_op (no callees).
+// Expected: GetNodePressureInfo() reports has_non_fusion_called_computations
+//           as false for neg_op and fused_op, and true for call_op.
+TEST_F(LatencyHidingSchedulerTest, MemoryPressureMetadataGetNodePressureInfo) {
+  constexpr absl::string_view kHlo = R"(
+HloModule test, is_scheduled=true
+
+fused_comp {
+  fp0 = f32[4]{0} parameter(0)
+  ROOT fneg = f32[4]{0} negate(fp0)
+}
+
+sub_comp {
+  sp0 = f32[4]{0} parameter(0)
+  ROOT sadd = f32[4]{0} add(sp0, sp0)
+}
+
+ENTRY main {
+  p0 = f32[4]{0} parameter(0)
+  fused_op = f32[4]{0} fusion(p0), kind=kLoop, calls=fused_comp
+  call_op = f32[4]{0} call(fused_op), to_apply=sub_comp
+  ROOT neg_op = f32[4]{0} negate(call_op)
+}
+)";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
+  ASSERT_OK_AND_ASSIGN(auto alias_analysis,
+                       HloAliasAnalysis::Run(module.get(), &alias_info_));
+  BufferInfoTracker buffer_tracker(
+      module.get(), alias_analysis.get(),
+      [](const Shape& s) { return ShapeUtil::ByteSizeOf(s); });
+  absl::flat_hash_map<const HloComputation*, MemoryPressureState>
+      pressure_state_cache;
+  MemoryPressureMetadata metadata(alias_analysis.get(), buffer_tracker,
+                                  pressure_state_cache);
+  metadata.Initialize(module->entry_computation());
+
+  const HloInstruction* neg_op = FindInstruction(module.get(), "neg_op");
+  const HloInstruction* fused_op = FindInstruction(module.get(), "fused_op");
+  const HloInstruction* call_op = FindInstruction(module.get(), "call_op");
+  ASSERT_NE(neg_op, nullptr);
+  ASSERT_NE(fused_op, nullptr);
+  ASSERT_NE(call_op, nullptr);
+
+  EXPECT_FALSE(
+      metadata.GetNodePressureInfo(neg_op).has_non_fusion_called_computations);
+  EXPECT_FALSE(metadata.GetNodePressureInfo(fused_op)
+                   .has_non_fusion_called_computations);
+  EXPECT_TRUE(
+      metadata.GetNodePressureInfo(call_op).has_non_fusion_called_computations);
 }
 
 }  // namespace
