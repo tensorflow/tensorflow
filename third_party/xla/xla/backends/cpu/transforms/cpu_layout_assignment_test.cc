@@ -13,7 +13,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "xla/service/cpu/cpu_layout_assignment.h"
+#include "xla/backends/cpu/transforms/cpu_layout_assignment.h"
 
 #include <cstdint>
 #include <initializer_list>

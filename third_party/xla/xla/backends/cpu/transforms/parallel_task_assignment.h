@@ -13,8 +13,8 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#ifndef XLA_SERVICE_CPU_PARALLEL_TASK_ASSIGNMENT_H_
-#define XLA_SERVICE_CPU_PARALLEL_TASK_ASSIGNMENT_H_
+#ifndef XLA_BACKENDS_CPU_TRANSFORMS_PARALLEL_TASK_ASSIGNMENT_H_
+#define XLA_BACKENDS_CPU_TRANSFORMS_PARALLEL_TASK_ASSIGNMENT_H_
 
 #include <cstdint>
 #include <memory>
@@ -104,4 +104,4 @@ class ParallelTaskAssigner : public HloModulePass {
 
 }  // namespace xla::cpu
 
-#endif  // XLA_SERVICE_CPU_PARALLEL_TASK_ASSIGNMENT_H_
+#endif  // XLA_BACKENDS_CPU_TRANSFORMS_PARALLEL_TASK_ASSIGNMENT_H_

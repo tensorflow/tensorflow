@@ -13,8 +13,8 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#ifndef XLA_SERVICE_CPU_CPU_INSTRUCTION_FUSION_H_
-#define XLA_SERVICE_CPU_CPU_INSTRUCTION_FUSION_H_
+#ifndef XLA_BACKENDS_CPU_TRANSFORMS_CPU_INSTRUCTION_FUSION_H_
+#define XLA_BACKENDS_CPU_TRANSFORMS_CPU_INSTRUCTION_FUSION_H_
 
 #include <cstdint>
 
@@ -92,4 +92,4 @@ class CpuInstructionFusion : public InstructionFusion {
 }  // namespace cpu
 }  // namespace xla
 
-#endif  // XLA_SERVICE_CPU_CPU_INSTRUCTION_FUSION_H_
+#endif  // XLA_BACKENDS_CPU_TRANSFORMS_CPU_INSTRUCTION_FUSION_H_

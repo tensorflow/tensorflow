@@ -175,13 +175,13 @@ calls in cuDNN.
 ## CPU-specific HLO Pass Examples
 
 Passes specific to the CPU backend are found in
-[`xla/service/cpu`](https://github.com/openxla/xla/tree/main/xla/service/cpu).
+[`xla/backends/cpu/transforms`](https://github.com/openxla/xla/tree/main/xla/backends/cpu/transforms).
 These passes can be identified as classes defined in `namespace cpu`.
 
 ### Convolution Canonicalization
 
 See also
-[`ConvCanonicalization`](https://github.com/openxla/xla/blob/main/xla/service/cpu/conv_canonicalization.h).
+[`ConvCanonicalization`](https://github.com/openxla/xla/blob/main/xla/backends/cpu/transforms/conv_canonicalization.h).
 
 Canonicalizes convolutions so that they can be lowered to a fast implementation
 in Eigen.
@@ -189,7 +189,7 @@ in Eigen.
 ### Operation Parallelization
 
 See also
-[`ParallelTaskAssigner`](https://github.com/openxla/xla/blob/main/xla/service/cpu/parallel_task_assignment.h).
+[`ParallelTaskAssigner`](https://github.com/openxla/xla/blob/main/xla/backends/cpu/transforms/parallel_task_assignment.h).
 
 Partitions HLOs into tasks to run on separate threads.
 

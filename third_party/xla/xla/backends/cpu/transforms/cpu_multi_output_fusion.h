@@ -13,8 +13,8 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#ifndef XLA_SERVICE_CPU_CPU_MULTI_OUTPUT_FUSION_H_
-#define XLA_SERVICE_CPU_CPU_MULTI_OUTPUT_FUSION_H_
+#ifndef XLA_BACKENDS_CPU_TRANSFORMS_CPU_MULTI_OUTPUT_FUSION_H_
+#define XLA_BACKENDS_CPU_TRANSFORMS_CPU_MULTI_OUTPUT_FUSION_H_
 
 #include <cstdint>
 
@@ -42,4 +42,4 @@ class CpuMultiOutputFusion final : public MultiOutputFusion {
 
 }  // namespace xla::cpu
 
-#endif  // XLA_SERVICE_CPU_CPU_MULTI_OUTPUT_FUSION_H_
+#endif  // XLA_BACKENDS_CPU_TRANSFORMS_CPU_MULTI_OUTPUT_FUSION_H_

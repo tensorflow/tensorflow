@@ -13,8 +13,8 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#ifndef XLA_SERVICE_CPU_CPU_LAYOUT_ASSIGNMENT_H_
-#define XLA_SERVICE_CPU_CPU_LAYOUT_ASSIGNMENT_H_
+#ifndef XLA_BACKENDS_CPU_TRANSFORMS_CPU_LAYOUT_ASSIGNMENT_H_
+#define XLA_BACKENDS_CPU_TRANSFORMS_CPU_LAYOUT_ASSIGNMENT_H_
 
 #include "absl/status/status.h"
 #include "xla/backends/cpu/codegen/target_machine_features.h"
@@ -45,4 +45,4 @@ class CpuLayoutAssignment : public LayoutAssignment {
 }  // namespace cpu
 }  // namespace xla
 
-#endif  // XLA_SERVICE_CPU_CPU_LAYOUT_ASSIGNMENT_H_
+#endif  // XLA_BACKENDS_CPU_TRANSFORMS_CPU_LAYOUT_ASSIGNMENT_H_

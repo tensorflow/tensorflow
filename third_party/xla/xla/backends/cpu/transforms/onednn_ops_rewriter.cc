@@ -12,7 +12,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "xla/service/cpu/onednn_ops_rewriter.h"
+#include "xla/backends/cpu/transforms/onednn_ops_rewriter.h"
 
 #include <cstdint>
 #include <optional>

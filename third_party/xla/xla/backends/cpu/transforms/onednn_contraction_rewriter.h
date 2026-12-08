@@ -13,8 +13,8 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#ifndef XLA_SERVICE_CPU_ONEDNN_CONTRACTION_REWRITER_H_
-#define XLA_SERVICE_CPU_ONEDNN_CONTRACTION_REWRITER_H_
+#ifndef XLA_BACKENDS_CPU_TRANSFORMS_ONEDNN_CONTRACTION_REWRITER_H_
+#define XLA_BACKENDS_CPU_TRANSFORMS_ONEDNN_CONTRACTION_REWRITER_H_
 
 #include <variant>
 
@@ -91,4 +91,4 @@ struct PrimitiveTrait<config, OneDnnOptimizationConfig*> {
 }  // namespace cpu
 }  // namespace xla
 
-#endif  // XLA_SERVICE_CPU_ONEDNN_CONTRACTION_REWRITER_H_
+#endif  // XLA_BACKENDS_CPU_TRANSFORMS_ONEDNN_CONTRACTION_REWRITER_H_

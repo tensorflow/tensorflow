@@ -11,8 +11,8 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
-#ifndef XLA_SERVICE_CPU_ONEDNN_OPS_REWRITER_H_
-#define XLA_SERVICE_CPU_ONEDNN_OPS_REWRITER_H_
+#ifndef XLA_BACKENDS_CPU_TRANSFORMS_ONEDNN_OPS_REWRITER_H_
+#define XLA_BACKENDS_CPU_TRANSFORMS_ONEDNN_OPS_REWRITER_H_
 
 #include "absl/container/flat_hash_set.h"
 #include "absl/status/statusor.h"
@@ -38,4 +38,4 @@ class OneDnnOpsRewriter : public HloModulePass {
 }  // namespace cpu
 }  // namespace xla
 
-#endif  // XLA_SERVICE_CPU_ONEDNN_OPS_REWRITER_H_
+#endif  // XLA_BACKENDS_CPU_TRANSFORMS_ONEDNN_OPS_REWRITER_H_

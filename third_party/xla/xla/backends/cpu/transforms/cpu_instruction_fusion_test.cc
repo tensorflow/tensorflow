@@ -13,7 +13,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "xla/service/cpu/cpu_instruction_fusion.h"
+#include "xla/backends/cpu/transforms/cpu_instruction_fusion.h"
 
 #include <algorithm>
 #include <cstdint>
