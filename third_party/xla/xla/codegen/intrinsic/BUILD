@@ -55,6 +55,11 @@ cc_library(
     ],
 )
 
+cc_library(
+    name = "intrinsic_list",
+    hdrs = ["intrinsic_list.inc"],
+)
+
 xla_cc_test(
     name = "intrinsic_test",
     srcs = ["intrinsic_test.cc"],

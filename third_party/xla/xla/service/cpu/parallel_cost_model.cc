@@ -875,8 +875,9 @@ class DefaultCostModel final : public ParallelCostModel {
         return 7.5 / static_cast<double>(lanes) + SubF32ConvertOverhead(ty);
       }
 
-      // Transcendentals with no vectorized intrinsic in XLA:CPU; lowered to
-      // scalar libm calls.
+      // Query `IntrinsicFunctionLib` by opcode name so any vectorized
+      // intrinsic is picked up automatically; ops without one fall back to the
+      // scalar libm costs.
       case HloOpcode::kAcosh:
       case HloOpcode::kAsinh:
       case HloOpcode::kAtanh:
@@ -887,7 +888,11 @@ class DefaultCostModel final : public ParallelCostModel {
         if (is_complex) {
           return fty == F64 ? 120.0 : 75.0;
         }
-        return (fty == F64 ? 65.0 : 30.0) + SubF32ConvertOverhead(ty);
+        return IntrinsicCycles(
+                   absl::StrCat("xla.", HloOpcodeString(op.opcode())), ty,
+                   {/*f32_vec=*/25.0, /*f64_vec=*/45.0, /*f32_libm=*/30.0,
+                    /*f64_libm=*/65.0}) +
+               SubF32ConvertOverhead(ty);
 
       case HloOpcode::kPower:
         if (primitive_util::IsIntegralType(ty)) {

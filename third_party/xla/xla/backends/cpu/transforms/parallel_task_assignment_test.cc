@@ -31,6 +31,7 @@ limitations under the License.
 #include "absl/strings/substitute.h"
 #include "xla/backends/cpu/codegen/target_machine_features.h"
 #include "xla/backends/cpu/codegen/target_machine_test_base.h"
+#include "xla/codegen/intrinsic/cpp/cpp_gen_intrinsics.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_opcode.h"
@@ -633,6 +634,48 @@ TEST_F(ParallelTaskAssignmentTest, TinyVectorizedExpLogStaysSingleThreaded) {
       RunParallelTaskAssigner(m_tiny.get(), /*max_parallelism=*/32,
                               target_machine_features_.get()));
   EXPECT_FALSE(tiny_changed);
+}
+
+TEST_F(ParallelTaskAssignmentTest, VectorizedExp2UsesFewerTasksThanScalarLog2) {
+  auto tasks_for = [&](absl::string_view op, absl::string_view dtype,
+                       int64_t size) -> absl::StatusOr<int64_t> {
+    std::string hlo = absl::Substitute(R"hlo(
+      HloModule m
+      fused_op {
+        x = $1[$2] parameter(0)
+        ROOT out = $1[$2] $0(x)
+      }
+      ENTRY main {
+        x = $1[$2] parameter(0)
+        ROOT out = $1[$2] fusion(x), kind=kLoop, calls=fused_op
+      }
+    )hlo",
+                                       op, dtype, size);
+    ABSL_ASSIGN_OR_RETURN(std::unique_ptr<HloModule> module,
+                     ParseAndReturnVerifiedModule(hlo));
+    ABSL_ASSIGN_OR_RETURN(bool changed,
+                     RunParallelTaskAssigner(module.get(),
+                                             /*max_parallelism=*/32,
+                                             target_machine_features_.get()));
+    if (!changed) {
+      return 1;
+    }
+    return GetAssignedPartitions(
+        module->entry_computation()->root_instruction());
+  };
+
+  for (const auto& [dtype, size] :
+       std::initializer_list<std::pair<absl::string_view, int64_t>>{
+           {"f32", 16384}, {"f64", 8192}}) {
+    ASSERT_OK_AND_ASSIGN(int64_t exp2_tasks, tasks_for("exp2", dtype, size));
+    ASSERT_OK_AND_ASSIGN(int64_t log2_tasks, tasks_for("log2", dtype, size));
+    EXPECT_GT(log2_tasks, 1) << dtype;
+    if (codegen::AreCppGenIntrinsicsAvailable()) {
+      EXPECT_LT(exp2_tasks, log2_tasks) << dtype;
+    } else {
+      EXPECT_EQ(exp2_tasks, log2_tasks) << dtype;
+    }
+  }
 }
 
 TEST_F(ParallelTaskAssignmentTest, LargeVectorizedF32ExpParallelized) {

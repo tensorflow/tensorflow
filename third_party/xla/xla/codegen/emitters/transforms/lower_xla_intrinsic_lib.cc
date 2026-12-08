@@ -71,8 +71,6 @@ namespace ma = ::mlir::arith;
 namespace mf = ::mlir::func;
 namespace ci = ::xla::codegen::intrinsics;
 
-// TODO(talts): Add LowerMathOpPattern based on MathFunction instances.
-
 struct TargetTypes {
   SmallVector<ci::Type, 2> vector_types;
   SmallVector<ci::Type, 2> scalar_types;
@@ -372,24 +370,12 @@ class LowerXlaIntrinsicLibPass
     mlir::ModuleOp module_op = getOperation();
     mlir::RewritePatternSet patterns(context);
     absl::string_view cpu_features = cpu_features_.getValue();
-    patterns.add<LowerIntrinsicPattern<ci::YnnExp, mm::ExpOp>,
-                 LowerIntrinsicPattern<ci::Exp2, mm::Exp2Op>,
-                 LowerIntrinsicPattern<ci::Expm1, mm::ExpM1Op>,
-                 LowerIntrinsicPattern<ci::YnnLog, mm::LogOp>,
-                 LowerIntrinsicPattern<ci::Log1p, mm::Log1pOp>,
-                 LowerIntrinsicPattern<ci::Rsqrt, mm::RsqrtOp>,
-                 LowerIntrinsicPattern<ci::Tanh, mm::TanhOp>,
-                 LowerIntrinsicPattern<ci::Atan, mm::AtanOp>,
-                 LowerIntrinsicPattern<ci::Sin, mm::SinOp>,
-                 LowerIntrinsicPattern<ci::Cos, mm::CosOp>,
-                 LowerIntrinsicPattern<ci::FpTrunc, ma::TruncFOp>,
-                 LowerIntrinsicPattern<ci::FpExt, ma::ExtFOp>,
-                 LowerIntrinsicPattern<ci::Erf, mm::ErfOp>,
-                 LowerIntrinsicPattern<ci::Sinh, mm::SinhOp>,
-                 LowerIntrinsicPattern<ci::Cosh, mm::CoshOp>,
-                 LowerIntrinsicPattern<ci::Asin, mm::AsinOp>,
-                 LowerIntrinsicPattern<ci::Acos, mm::AcosOp>>(context,
-                                                              cpu_features);
+    patterns.add<LowerIntrinsicPattern<ci::Log1p, mm::Log1pOp>>(context,
+                                                                cpu_features);
+#define XLA_INTRINSIC(IntrinsicClass, MlirOp)                      \
+  patterns.add<LowerIntrinsicPattern<ci::IntrinsicClass, MlirOp>>( \
+      context, cpu_features);
+#include "xla/codegen/intrinsic/intrinsic_list.inc"
     patterns.add<FoldSinOfNeg, FoldCosOfNeg>(context, /*benefit=*/2);
     if (mlir::failed(
             mlir::applyPatternsGreedily(module_op, std::move(patterns)))) {

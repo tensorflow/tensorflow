@@ -565,6 +565,7 @@ xla_cc_test(
         ":parallel_task_assignment",
         "//xla/backends/cpu/codegen:target_machine_features",
         "//xla/backends/cpu/codegen:target_machine_test_base",
+        "//xla/codegen/intrinsic/cpp:_cpp_gen_intrinsics",
         "//xla/hlo/ir:hlo",
         "//xla/hlo/testlib:test",
         "//xla/service:hlo_cost_analysis",

@@ -132,43 +132,15 @@ IntrinsicFunctionLib::IntrinsicFunctionLib(const IntrinsicOptions& options)
        options.device_type == intrinsics::DeviceType::kSystemZCpu) &&
       AreCppGenIntrinsicsAvailable()) {
     intrinsic_functions_.push_back(
-        std::make_unique<IntrinsicAdapter<intrinsics::YnnExp>>());
-    intrinsic_functions_.push_back(
-        std::make_unique<IntrinsicAdapter<intrinsics::YnnLog>>());
-    intrinsic_functions_.push_back(
         std::make_unique<IntrinsicAdapter<intrinsics::YnnLog1p>>());
   } else {
     intrinsic_functions_.push_back(
         std::make_unique<IntrinsicAdapter<intrinsics::Log1p>>());
   }
-  intrinsic_functions_.push_back(
-      std::make_unique<IntrinsicAdapter<intrinsics::Exp2>>());
-  intrinsic_functions_.push_back(
-      std::make_unique<IntrinsicAdapter<intrinsics::Expm1>>());
-  intrinsic_functions_.push_back(
-      std::make_unique<IntrinsicAdapter<intrinsics::FpExt>>());
-  intrinsic_functions_.push_back(
-      std::make_unique<IntrinsicAdapter<intrinsics::FpTrunc>>());
-  intrinsic_functions_.push_back(
-      std::make_unique<IntrinsicAdapter<intrinsics::Erf>>());
-  intrinsic_functions_.push_back(
-      std::make_unique<IntrinsicAdapter<intrinsics::Rsqrt>>());
-  intrinsic_functions_.push_back(
-      std::make_unique<IntrinsicAdapter<intrinsics::Tanh>>());
-  intrinsic_functions_.push_back(
-      std::make_unique<IntrinsicAdapter<intrinsics::Atan>>());
-  intrinsic_functions_.push_back(
-      std::make_unique<IntrinsicAdapter<intrinsics::Sin>>());
-  intrinsic_functions_.push_back(
-      std::make_unique<IntrinsicAdapter<intrinsics::Cos>>());
-  intrinsic_functions_.push_back(
-      std::make_unique<IntrinsicAdapter<intrinsics::Sinh>>());
-  intrinsic_functions_.push_back(
-      std::make_unique<IntrinsicAdapter<intrinsics::Cosh>>());
-  intrinsic_functions_.push_back(
-      std::make_unique<IntrinsicAdapter<intrinsics::Asin>>());
-  intrinsic_functions_.push_back(
-      std::make_unique<IntrinsicAdapter<intrinsics::Acos>>());
+#define XLA_INTRINSIC(IntrinsicClass, MlirOp) \
+  intrinsic_functions_.push_back(             \
+      std::make_unique<IntrinsicAdapter<intrinsics::IntrinsicClass>>());
+#include "xla/codegen/intrinsic/intrinsic_list.inc"
 }
 
 namespace {
