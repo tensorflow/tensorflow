@@ -5676,15 +5676,15 @@ def tensordot(a, b, axes, name=None):
 def polyval(coeffs, x, name=None):
   r"""Computes the elementwise value of a polynomial.
 
-  If `x` is a tensor and `coeffs` is a list n + 1 tensors,
+  If `x` is a tensor and `coeffs` is a list of n + 1 tensors,
   this function returns the value of the n-th order polynomial
 
-  `p(x) = coeffs[n-1] + coeffs[n-2] * x + ...  + coeffs[0] * x**(n-1)`
+  `p(x) = coeffs[0] * x**n + coeffs[1] * x**(n-1) + ... + coeffs[n]`
 
   evaluated using Horner's method, i.e.
 
   ```python
-  p(x) = coeffs[n-1] + x * (coeffs[n-2] + ... + x * (coeffs[1] + x * coeffs[0]))
+  p(x) = coeffs[n] + x * (coeffs[n-1] + ... + x * (coeffs[1] + x * coeffs[0]))
   ```
 
   Usage Example:
