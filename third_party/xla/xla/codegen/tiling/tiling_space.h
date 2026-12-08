@@ -296,7 +296,7 @@ class TilingSpace {
                                     PeerIndexing mode);
   // Marks the scan dimension as sequential; fails if it cannot be located.
   absl::Status ProcessScan(const HloInstruction& hlo);
-  void ProcessDynamicSlice(const HloInstruction& hlo);
+  void ProcessDynamicIndex(const HloInstruction& hlo);
   absl::Status ProcessGather(const HloInstruction& hlo);
   void ProcessGetTupleElement(const HloInstruction& hlo);
   // Propagates dimensions to the operands of an elementwise instruction, also

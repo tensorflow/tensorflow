@@ -222,7 +222,8 @@ absl::Status TilingSpace::ProcessInstruction(const HloInstruction& hlo) {
     case HloOpcode::kScan:
       return ProcessScan(hlo);
     case HloOpcode::kDynamicSlice:
-      ProcessDynamicSlice(hlo);
+    case HloOpcode::kDynamicUpdateSlice:
+      ProcessDynamicIndex(hlo);
       break;
     case HloOpcode::kGather:
       return ProcessGather(hlo);
@@ -447,16 +448,24 @@ absl::Status TilingSpace::ProcessScan(const HloInstruction& hlo) {
   return absl::OkStatus();
 }
 
-// Add offsets of dynamic slice.
-void TilingSpace::ProcessDynamicSlice(const HloInstruction& hlo) {
-  auto ds = Cast<HloDynamicSliceInstruction>(&hlo);
-  const int64_t first_index_num = ds->first_index_operand_number();
-  CHECK(ds->operand(first_index_num)->shape().dimensions().empty())
-      << "b/118437727: Old form, not supported.";
-
-  const Shape& input_shape = ds->operand(0)->shape();
-  for (auto [dim, slice_size] : llvm::enumerate(ds->dynamic_slice_sizes())) {
-    AppendRTVar(&hlo, dim + first_index_num, ds->operand(dim + first_index_num),
+// Add offsets of dynamic slice or dynamic update slice.
+void TilingSpace::ProcessDynamicIndex(const HloInstruction& hlo) {
+  const auto* dyn_index = Cast<HloDynamicIndexInstruction>(&hlo);
+  const int64_t first_index_num = dyn_index->first_index_operand_number();
+  const Shape& input_shape = dyn_index->operand(0)->shape();
+  absl::Span<const int64_t> slice_sizes =
+      hlo.opcode() == HloOpcode::kDynamicSlice
+          ? absl::MakeConstSpan(
+                Cast<HloDynamicSliceInstruction>(&hlo)->dynamic_slice_sizes())
+          : Cast<HloDynamicUpdateSliceInstruction>(&hlo)
+                ->update()
+                ->shape()
+                .dimensions();
+  for (auto [dim, slice_size] : llvm::enumerate(slice_sizes)) {
+    const int64_t operand_id = dim + first_index_num;
+    CHECK(dyn_index->operand(operand_id)->shape().dimensions().empty())
+        << "b/118437727: Old form, not supported.";
+    AppendRTVar(&hlo, operand_id, dyn_index->operand(operand_id),
                 input_shape.dimensions(dim) - slice_size);
   }
 }

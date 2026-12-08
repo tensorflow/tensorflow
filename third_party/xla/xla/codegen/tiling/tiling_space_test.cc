@@ -300,6 +300,64 @@ TEST_F(TilingSpaceTest, DynamicSlice) {
   )"));
 }
 
+TEST_F(TilingSpaceTest, DynamicUpdateSlice) {
+  HloInstruction* root = ParseAndGetRoot(R"(
+    HloModule m
+    ENTRY e {
+      %src = s32[2,2,258] parameter(0)
+      %upd = s32[1,2,32] parameter(1)
+      %of1 = s32[] parameter(2)
+      %of2 = s32[] parameter(3)
+      %of3 = s32[] parameter(4)
+      ROOT %dus = s32[2,2,258] dynamic-update-slice(
+        s32[2,2,258] %src, s32[1,2,32] %upd,
+        s32[] %of1, s32[] %of2, s32[] %of3)
+    }
+  )");
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<TilingSpace> tiling_space,
+      TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
+                          &mlir_context_));
+  EXPECT_THAT(*tiling_space, MatchString(R"(
+    Dimensions:
+        0 type: parallel size: 2 dim ID:0
+          hlo: %dus = s32[2,2,258]{2,1,0} dynamic-update-slice(%src, %upd, %of1, %of2, %of3)
+        1 type: parallel size: 2 dim ID:1
+          hlo: %dus = s32[2,2,258]{2,1,0} dynamic-update-slice(%src, %upd, %of1, %of2, %of3)
+        2 type: parallel size: 258 dim ID:2
+          hlo: %dus = s32[2,2,258]{2,1,0} dynamic-update-slice(%src, %upd, %of1, %of2, %of3)
+    Runtime variables:
+        0 bounds: [0, 1] hlo: %of1 = s32[] parameter(2)
+        1 bounds: [0, 0] hlo: %of2 = s32[] parameter(3)
+        2 bounds: [0, 226] hlo: %of3 = s32[] parameter(4)
+    Root tiles:
+      0 root tile:
+           offsets [tid_0 * ts_0, tid_1 * ts_1, tid_2 * ts_2]
+           sizes [ts_0, ts_1, ts_2] strides [1, 1, 1] upper bounds [2, 2, 258]
+  )"));
+}
+
+TEST_F(TilingSpaceTest, DynamicUpdateSliceRankZero) {
+  HloInstruction* root = ParseAndGetRoot(R"(
+    HloModule m
+    ENTRY e {
+      %src = s32[] parameter(0)
+      %upd = s32[] parameter(1)
+      ROOT %dus = s32[] dynamic-update-slice(s32[] %src, s32[] %upd)
+    }
+  )");
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<TilingSpace> tiling_space,
+      TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
+                          &mlir_context_));
+  EXPECT_THAT(*tiling_space, MatchString(R"(
+    Dimensions:
+    Root tiles:
+      0 root tile:
+           offsets [] sizes [] strides [] upper bounds []
+  )"));
+}
+
 TEST_F(TilingSpaceTest, TwoOutputsParallelDims) {
   GTEST_SKIP() << "Arbitrary multi-output fusions are currently not supported "
                   "in TilingSpace (b/502910372).";

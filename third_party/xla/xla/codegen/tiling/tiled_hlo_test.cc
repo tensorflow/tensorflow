@@ -596,6 +596,53 @@ TEST_P(TileAnalysisTest, DynamicSliceOffsetsAreHoistedOutOfConcatenateRegions) {
   EXPECT_EQ(FindByName(branches[1], "ds")->operand(1), offset);
 }
 
+TEST_P(TileAnalysisTest, DynamicUpdateSliceIsSupported) {
+  ASSERT_OK_AND_ASSIGN(const TiledHloComputation tiled_computation,
+                       ParseAndTile(R"hlo(
+    fusion {
+      p0 = s32[64] parameter(0)
+      p1 = s32[10] parameter(1)
+      c13 = s32[] constant(13)
+      c7 = s32[] constant(7)
+      add = s32[] add(c7, c13)
+      ROOT r = s32[64] dynamic-update-slice(p0, p1, add)
+    }
+
+    ENTRY main {
+      p0 = s32[64] parameter(0)
+      p1 = s32[10] parameter(1)
+      ROOT fusion = s32[64] fusion(p0, p1), kind=kCustom, calls=fusion
+    })hlo",
+                                    {16}));
+
+  // Runtime variable `add` must be sorted before `p1`, whose tile offset
+  // depends on `rt_0`.
+  EXPECT_THAT(tiled_computation, MatchString(R"(
+Dimensions:
+0 type: parallel size: 64 tile size: 16 dim ID:0 hlo: %r = s32[64]{0} dynamic-update-slice(%p0, %p1, %add)
+Runtime variables:
+0 bounds: [0, 54] hlo: %add = s32[] add(%c7, %c13)
+Root tiles:
+0 root tile:  offsets [tid_0 * 16] sizes [16] strides [1] upper bounds [64]
+
+Tiled HLO:
+  c7.tile_0 = constant()  offsets [] sizes [] strides [] upper bounds []
+  c13.tile_0 = constant()  offsets [] sizes [] strides [] upper bounds []
+  add.tile_0 = add(c7.tile_0, c13.tile_0)  offsets [] sizes [] strides [] upper bounds []
+  p0.1.tile_0 = parameter(0)  offsets [tid_0 * 16] sizes [16] strides [1] upper bounds [64]
+  p1.1.tile_0 = parameter(1)  offsets [tid_0 * 16 - rt_0] sizes [16] strides [1] upper bounds [10]
+  r.tile_0 = dynamic-update-slice(p0.1.tile_0, p1.1.tile_0, add.tile_0)  offsets [tid_0 * 16] sizes [16] strides [1] upper bounds [64]
+  )"));
+  EXPECT_THAT(
+      tiled_computation.rt_symbol_to_tiled_hlo(),
+      UnorderedElementsAre(
+          Pair(testing::_,
+               Pair(Pointee(Property(&TiledHloInstruction::hlo,
+                                     Pointee(Property(&HloInstruction::opcode,
+                                                      Eq(HloOpcode::kAdd))))),
+                    testing::_))));
+}
+
 TEST_P(TileAnalysisTest, ConcatenateIsSupported) {
   ASSERT_OK_AND_ASSIGN(const TiledHloComputation tiled_computation,
                        ParseAndTile(
