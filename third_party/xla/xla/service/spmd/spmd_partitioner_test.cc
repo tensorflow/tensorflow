@@ -4890,6 +4890,209 @@ ENTRY entry {
               AllOf(op::Select(_, rotate1, rotate0), op::Shape("f32[3]")));
 }
 
+TEST_P(SpmdPartitioningTest, TiledShuffleRotatePassthrough) {
+  absl::string_view hlo_string = R"(
+HloModule module
+
+ENTRY entry {
+  p0 = f32[3,3] parameter(0), sharding={devices=[2,1]<=[2]}
+  ROOT shuffle = f32[3,3] shuffle(p0), dimensions={1}, mode=rotate, shifts={2},
+    sharding={devices=[2,1]<=[2]}
+})";
+  auto param0 = AllOf(op::Parameter(0), op::Shape("f32[2,3]"));
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       PartitionComputation(hlo_string, /*num_devices=*/2));
+  VLOG(1) << module->ToString();
+
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  EXPECT_THAT(root, AllOf(op::Shuffle(param0), op::Shape("f32[2,3]")));
+}
+
+TEST_P(SpmdPartitioningTest, TiledShuffleMixedShardedAndReplicatedDimensions) {
+  absl::string_view hlo_string = R"(
+HloModule module
+
+ENTRY entry {
+  %param0 = f32[8,12] parameter(0), sharding={devices=[1,4]<=[4]}
+  ROOT %shuffle = f32[8,12] shuffle(%param0), dimensions={0,1}, mode=rotate,
+    shifts={1,2}, sharding={devices=[1,4]<=[4]}
+})";
+  auto param0 = AllOf(op::Parameter(0), op::Shape("f32[8,3]"));
+  auto sharded_rotate_concat = op::Concatenate(
+      op::Slice(param0), op::CollectivePermute(op::Slice(param0)));
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       PartitionComputation(hlo_string, /*num_devices=*/4));
+  VLOG(1) << module->ToString();
+
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  EXPECT_THAT(root,
+              AllOf(op::Shuffle(sharded_rotate_concat), op::Shape("f32[8,3]")));
+  auto* remaining_shuffle = Cast<HloShuffleInstruction>(root);
+  EXPECT_THAT(remaining_shuffle->dimensions(), ElementsAre(0));
+  EXPECT_THAT(remaining_shuffle->rotate().shifts(), ElementsAre(1));
+  HloInstruction* cp =
+      FindInstruction(module.get(), HloOpcode::kCollectivePermute);
+  ASSERT_NE(cp, nullptr);
+  // Left shift by 2 on size 12 across 4 shards (shard size 3) is right shift
+  // by 10, moving elements from shard (i + 1) % 4 to shard i.
+  EXPECT_THAT(cp->source_target_pairs(),
+              ElementsAre(std::make_pair(0, 3), std::make_pair(1, 0),
+                          std::make_pair(2, 1), std::make_pair(3, 2)));
+}
+
+TEST_P(SpmdPartitioningTest, TiledShuffleAllDimensionsSharded) {
+  absl::string_view hlo_string = R"(
+HloModule module
+
+ENTRY entry {
+  %param0 = f32[8,12] parameter(0), sharding={devices=[2,2]<=[4]}
+  ROOT %shuffle = f32[8,12] shuffle(%param0), dimensions={0,1}, mode=rotate,
+    shifts={2,3}, sharding={devices=[2,2]<=[4]}
+})";
+  auto param0 = AllOf(op::Parameter(0), op::Shape("f32[4,6]"));
+  // Both dimensions are sharded, so each is peeled off into its own
+  // right-rotate and the HloShuffleInstruction is removed entirely.
+  auto rotate_dim0 =
+      AllOf(op::Concatenate(op::Slice(param0),
+                            op::CollectivePermute(op::Slice(param0))),
+            op::Shape("f32[4,6]"));
+  auto rotate_dim1 = op::Concatenate(
+      op::Slice(rotate_dim0), op::CollectivePermute(op::Slice(rotate_dim0)));
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       PartitionComputation(hlo_string, /*num_devices=*/4));
+  VLOG(1) << module->ToString();
+
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  EXPECT_THAT(root, AllOf(rotate_dim1, op::Shape("f32[4,6]")));
+  EXPECT_EQ(FindInstruction(module.get(), HloOpcode::kShuffle), nullptr);
+}
+
+TEST_P(SpmdPartitioningTest, TiledShuffleMultiUseOperand) {
+  absl::string_view hlo_string = R"(
+HloModule module
+
+ENTRY entry {
+  %param0 = f32[8,12] parameter(0), sharding={devices=[1,4]<=[4]}
+  %shuffle = f32[8,12] shuffle(%param0), dimensions={1}, mode=rotate,
+    shifts={2}, sharding={devices=[1,4]<=[4]}
+  ROOT %add = f32[8,12] add(%param0, %shuffle), sharding={devices=[1,4]<=[4]}
+})";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       PartitionComputation(hlo_string, /*num_devices=*/4));
+  auto param0 = AllOf(op::Parameter(0), op::Shape("f32[8,3]"));
+  auto rotated = op::Concatenate(op::Slice(param0),
+                                 op::CollectivePermute(op::Slice(param0)));
+  EXPECT_THAT(module->entry_computation()->root_instruction(),
+              AllOf(op::Add(param0, rotated), op::Shape("f32[8,3]")));
+  EXPECT_EQ(FindInstruction(module.get(), HloOpcode::kShuffle), nullptr);
+}
+
+TEST_P(SpmdPartitioningTest, TiledShuffleShardedZeroSizedDim) {
+  absl::string_view hlo_string = R"(
+HloModule module
+
+ENTRY entry {
+  %param0 = f32[0,12] parameter(0), sharding={devices=[2,2]<=[4]}
+  ROOT %shuffle = f32[0,12] shuffle(%param0), dimensions={0}, mode=rotate,
+    shifts={1}, sharding={devices=[2,2]<=[4]}
+})";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       PartitionComputation(hlo_string, /*num_devices=*/4));
+  EXPECT_THAT(module->entry_computation()->root_instruction(),
+              AllOf(op::Shuffle(op::Parameter(0)), op::Shape("f32[0,6]")));
+}
+
+TEST_P(SpmdPartitioningTest, TiledShuffleWithControlDependencies) {
+  class TestPreprocessPartitioner : public SpmdPartitioner {
+   public:
+    using SpmdPartitioner::PreprocessHlos;
+    using SpmdPartitioner::SpmdPartitioner;
+  };
+  TestPreprocessPartitioner preprocess_partitioner(
+      /*num_partitions=*/4, /*num_replicas=*/1, SpmdPartitionerOptions{});
+
+  // 1D sharded shuffle: shuffle is removed and control edges relay to the
+  // RotateRight custom call during PreprocessHlos.
+  absl::string_view hlo_1d = R"(
+HloModule module
+
+ENTRY entry {
+  %param0 = f32[8,12] parameter(0), sharding={devices=[1,4]<=[4]}
+  %param1 = f32[8,12] parameter(1), sharding={devices=[1,4]<=[4]}
+  %shuffle = f32[8,12] shuffle(%param0), dimensions={1}, mode=rotate,
+    shifts={2}, sharding={devices=[1,4]<=[4]}, control-predecessors={%param1}
+  ROOT %add = f32[8,12] add(%shuffle, %param1), sharding={devices=[1,4]<=[4]},
+    control-predecessors={%shuffle}
+})";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> preprocessed_1d,
+                       ParseAndReturnVerifiedModule(hlo_1d));
+  ASSERT_OK(preprocess_partitioner.PreprocessHlos(preprocessed_1d.get(), {}));
+  const HloInstruction* p1_1d =
+      preprocessed_1d->entry_computation()->parameter_instruction(1);
+  const HloInstruction* add_1d =
+      preprocessed_1d->entry_computation()->root_instruction();
+  const HloInstruction* rotate_1d = add_1d->operand(0);
+  EXPECT_EQ(FindInstruction(preprocessed_1d.get(), HloOpcode::kShuffle),
+            nullptr);
+  EXPECT_THAT(rotate_1d->control_predecessors(), ElementsAre(p1_1d));
+  EXPECT_THAT(rotate_1d->control_successors(), ElementsAre(add_1d));
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> partitioned_1d,
+                       PartitionComputation(hlo_1d, /*num_devices=*/4));
+  EXPECT_EQ(FindInstruction(partitioned_1d.get(), HloOpcode::kShuffle),
+            nullptr);
+  EXPECT_NE(
+      FindInstruction(partitioned_1d.get(), HloOpcode::kCollectivePermute),
+      nullptr);
+
+  // Mixed replicated + sharded shuffle: shuffle stays for dim 0 and the
+  // inserted RotateRight custom call inherits shuffle's control predecessors.
+  absl::string_view hlo_mixed = R"(
+HloModule module
+
+ENTRY entry {
+  %param0 = f32[8,12] parameter(0), sharding={devices=[1,4]<=[4]}
+  %param1 = f32[8,12] parameter(1), sharding={devices=[1,4]<=[4]}
+  %shuffle = f32[8,12] shuffle(%param0), dimensions={0,1}, mode=rotate,
+    shifts={1,2}, sharding={devices=[1,4]<=[4]}, control-predecessors={%param1}
+  ROOT %add = f32[8,12] add(%shuffle, %param1), sharding={devices=[1,4]<=[4]},
+    control-predecessors={%shuffle}
+})";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> preprocessed_mixed,
+                       ParseAndReturnVerifiedModule(hlo_mixed));
+  ASSERT_OK(
+      preprocess_partitioner.PreprocessHlos(preprocessed_mixed.get(), {}));
+  const HloInstruction* p1_mixed =
+      preprocessed_mixed->entry_computation()->parameter_instruction(1);
+  const HloInstruction* add_mixed =
+      preprocessed_mixed->entry_computation()->root_instruction();
+  const HloInstruction* rem_shuffle = add_mixed->operand(0);
+  const HloInstruction* rotate_mixed = rem_shuffle->operand(0);
+  EXPECT_EQ(rem_shuffle->opcode(), HloOpcode::kShuffle);
+  EXPECT_THAT(rotate_mixed->control_predecessors(), ElementsAre(p1_mixed));
+  EXPECT_THAT(rem_shuffle->control_predecessors(), ElementsAre(p1_mixed));
+  EXPECT_THAT(rem_shuffle->control_successors(), ElementsAre(add_mixed));
+}
+
+TEST_P(SpmdPartitioningTest, ReplicatedOperandShardedShuffleAvoidsCollective) {
+  absl::string_view hlo_string = R"(
+HloModule module
+
+ENTRY entry {
+  %param0 = f32[8,12] parameter(0), sharding={replicated}
+  ROOT %shuffle = f32[8,12] shuffle(%param0), dimensions={1}, mode=rotate,
+    shifts={2}, sharding={devices=[1,4]<=[4]}
+})";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       PartitionComputation(hlo_string, /*num_devices=*/4));
+  EXPECT_EQ(FindInstruction(module.get(), HloOpcode::kCollectivePermute),
+            nullptr);
+  EXPECT_NE(FindInstruction(module.get(), HloOpcode::kShuffle), nullptr);
+}
+
 TEST_P(SpmdPartitioningTest,
        PartialReplicateSliceAlongNonPartitionedDimension) {
   absl::string_view hlo_string = R"(
