@@ -27,6 +27,7 @@ limitations under the License.
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
+#include "xla/hlo/ir/dfs_hlo_visitor_with_default.h"
 #include "xla/hlo/ir/hlo_clone_context.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
@@ -415,8 +416,45 @@ absl::StatusOr<bool> CallOutliner::OutlineComputation(
   // externally defined value and is captured as a parameter to the outlined
   // computation. Post-order ensures that all internal dependencies are mapped
   // before their users are processed.
-  std::vector<HloInstruction*> instructions =
+  //
+  // The traversal is rooted at the `_after` markers so that each block, i.e.
+  // everything its `_after` marker depends on that was not visited earlier, is
+  // contiguous in the order. Rooting it at arbitrary instructions without users
+  // (as `MakeInstructionPostOrder` does) could visit the `_before` markers of
+  // sibling blocks before either of their `_after` markers.
+  //
+  // Only the `_after` markers that no other `_after` marker depends on are used
+  // as roots, so that a nested block is visited as part of its enclosing block.
+  // Starting at a nested marker would open the enclosing block without closing
+  // it, and the sibling blocks visited next would end up in its body. Scanning
+  // the post-order backwards finds these roots: a marker that was not reached
+  // from a later marker has no marker depending on it.
+  std::vector<HloInstruction*> post_order =
       computation->MakeInstructionPostOrder();
+  std::vector<HloInstruction*> root_after_markers;
+  FunctionVisitor reachability(
+      [](HloInstruction*) { return absl::OkStatus(); });
+  for (auto it = post_order.rbegin(); it != post_order.rend(); ++it) {
+    if (IsAfterMarker(*it) && !reachability.DidVisit(**it)) {
+      root_after_markers.push_back(*it);
+      ABSL_RETURN_IF_ERROR(
+          (*it)->Accept(&reachability, /*call_finish_visit=*/false));
+    }
+  }
+
+  // The roots are visited in post-order, so that sibling blocks are outlined in
+  // the order of the original calls.
+  std::vector<HloInstruction*> instructions;
+  instructions.reserve(computation->instruction_count());
+  FunctionVisitor collector([&](HloInstruction* instruction) {
+    instructions.push_back(instruction);
+    return absl::OkStatus();
+  });
+  for (auto it = root_after_markers.rbegin(); it != root_after_markers.rend();
+       ++it) {
+    ABSL_RETURN_IF_ERROR((*it)->Accept(&collector, /*call_finish_visit=*/false));
+  }
+  ABSL_RETURN_IF_ERROR(computation->Accept(&collector));
 
   bool mutated = false;
   for (HloInstruction* instruction : instructions) {

@@ -1274,5 +1274,93 @@ TEST_F(CallOutlinerTest,
   EXPECT_TRUE(found_inner_side_effect);
 }
 
+TEST_F(CallOutlinerTest, OutlineSiblingCallsWithControlAnchoredSideEffects) {
+  const absl::string_view hlo_string = R"(
+  HloModule sibling
+
+  a {
+    p = f32[] parameter(0)
+    se = () custom-call(p), custom_call_target="tpu_custom_call", custom_call_has_side_effect=true
+    ROOT r = f32[] add(p, p), control-predecessors={se}
+  }
+
+  b {
+    p = f32[] parameter(0)
+    se = () custom-call(p), custom_call_target="tpu_custom_call", custom_call_has_side_effect=true
+    ROOT r = f32[] negate(p), control-predecessors={se}
+  }
+
+  ENTRY entry {
+    p = f32[] parameter(0)
+    ca = f32[] call(p), to_apply=a
+    cb = f32[] call(p), to_apply=b
+    ROOT out = f32[] add(ca, cb)
+  })";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(hlo_string));
+  CallInliner call_inliner;
+  CallMarker call_marker(call_inliner);
+  ASSERT_OK(call_marker.Run(module.get()));
+  ASSERT_OK(call_inliner.Run(module.get()));
+
+  // Append a new root copy after the inlined bodies, as layout assignment does.
+  HloComputation* entry = module->entry_computation();
+  HloInstruction* old_root = entry->root_instruction();
+  entry->set_root_instruction(entry->AddInstruction(HloInstruction::CreateUnary(
+      old_root->shape(), HloOpcode::kCopy, old_root)));
+
+  CallOutliner call_outliner;
+  ASSERT_OK(call_outliner.Run(module.get()));
+
+  // Both calls are restored, each with its side effect back in the callee.
+  EXPECT_EQ(CountCalls(entry), 2);
+  for (const HloInstruction* inst : entry->instructions()) {
+    EXPECT_NE(inst->opcode(), HloOpcode::kCustomCall) << inst->ToString();
+  }
+}
+
+// The `_after` marker of the nested `inner` block precedes the `_after` marker
+// of the unrelated `sibling` block, which precedes the `_after` marker of the
+// enclosing `outer` block in the instruction list.
+TEST_F(CallOutlinerTest, OutlineNestedCallWithSiblingMarkerBeforeOuterMarker) {
+  const absl::string_view hlo_string = R"(
+  HloModule m
+
+  ENTRY entry {
+    p = f32[] parameter(0)
+
+    before_outer = (f32[]) custom-call(p), custom_call_target="__xla_internal_call_marker_before", frontend_attributes={xla_call_marked_computation="outer"}
+    p_outer = f32[] get-tuple-element(before_outer), index=0
+      before_inner = (f32[]) custom-call(p_outer), custom_call_target="__xla_internal_call_marker_before", frontend_attributes={xla_call_marked_computation="inner"}
+      p_inner = f32[] get-tuple-element(before_inner), index=0
+      inner_val = f32[] negate(p_inner)
+      after_inner = f32[] custom-call(inner_val), custom_call_target="__xla_internal_call_marker_after", frontend_attributes={xla_call_marked_computation="inner"}
+
+      before_sib = (f32[]) custom-call(p), custom_call_target="__xla_internal_call_marker_before", frontend_attributes={xla_call_marked_computation="sibling"}
+      p_sib = f32[] get-tuple-element(before_sib), index=0
+      sib_val = f32[] abs(p_sib)
+      after_sib = f32[] custom-call(sib_val), custom_call_target="__xla_internal_call_marker_after", frontend_attributes={xla_call_marked_computation="sibling"}
+    outer_val = f32[] add(after_inner, p_outer)
+    after_outer = f32[] custom-call(outer_val), custom_call_target="__xla_internal_call_marker_after", frontend_attributes={xla_call_marked_computation="outer"}
+
+    ROOT out = f32[] add(after_outer, after_sib)
+  })";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       OutlineModule(hlo_string));
+
+  // The sibling call stays in the entry computation and is not pulled into the
+  // outlined `outer` computation.
+  HloComputation* entry = module->entry_computation();
+  EXPECT_EQ(CountCalls(entry), 2);
+  EXPECT_NE(FindCallByName(entry, "sibling"), nullptr);
+  HloInstruction* outer_call = FindCallByName(entry, "outer");
+  ASSERT_NE(outer_call, nullptr);
+  EXPECT_EQ(outer_call->operand_count(), 1);
+  EXPECT_EQ(CountCalls(outer_call->to_apply()), 1);
+  EXPECT_NE(FindCallByName(outer_call->to_apply(), "inner"), nullptr);
+}
+
 }  // namespace
 }  // namespace xla
