@@ -442,7 +442,7 @@ class DepthwiseConv2dNativeOp : public BinaryOp<T> {
     // If in_depth==1, this operation is just a standard convolution.
     // Depthwise convolution is a special case of cuDNN's grouped convolution.
     bool use_cudnn =
-        std::is_same<Device, GPUDevice>::value &&
+        std::is_same_v<Device, GPUDevice> &&
         (in_depth == 1 ||
          (use_cudnn_grouped_conv_ && UseCudnnWith16BitFloat(context, dtype_) &&
           ShouldCudnnGroupedConvolutionBeUsed(filter_rows, filter_cols,

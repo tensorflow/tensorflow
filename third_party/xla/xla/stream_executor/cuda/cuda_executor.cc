@@ -1904,8 +1904,9 @@ absl::StatusOr<std::unique_ptr<Stream>> CudaExecutor::CreateStream(
 
 absl::StatusOr<std::unique_ptr<CudaStream>> CudaExecutor::CreateStream(
     std::optional<std::variant<StreamPriority, int>> priority,
-    CudaStreamType type) {
-  ABSL_ASSIGN_OR_RETURN(auto stream, CudaStream::Create(this, priority, type));
+    CudaStreamType type, const GreenContext* green_context) {
+  ABSL_ASSIGN_OR_RETURN(auto stream,
+                   CudaStream::Create(this, priority, type, green_context));
   absl::MutexLock l(alive_gpu_streams_mu_);
   alive_gpu_streams_[stream->stream_handle()] = stream.get();
   return std::move(stream);

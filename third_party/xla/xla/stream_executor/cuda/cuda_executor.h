@@ -166,7 +166,7 @@ class CudaExecutor : public GpuExecutor {
 
   absl::StatusOr<std::unique_ptr<CudaStream>> CreateStream(
       std::optional<std::variant<StreamPriority, int>> priority,
-      CudaStreamType type);
+      CudaStreamType type, const GreenContext* green_context = nullptr);
 
   // Creates a green context over (at least) `sm_count` SMs of this device.
   // Green contexts are a general SM-partitioning mechanism, independent of

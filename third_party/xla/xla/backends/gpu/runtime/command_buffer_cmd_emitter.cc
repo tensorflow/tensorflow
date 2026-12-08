@@ -26,7 +26,9 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include "absl/algorithm/container.h"
 #include "absl/container/flat_hash_map.h"
+#include "absl/container/flat_hash_set.h"
 #include "absl/container/node_hash_map.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
@@ -81,6 +83,16 @@ struct ConversionContext {
   absl::flat_hash_map<const AsyncExecution*, Command::ResourceUses>
       async_completions;
 
+  // Locality-domain start commands, keyed by their async execution so the
+  // matching done thunks can find them.
+  absl::flat_hash_map<const AsyncExecution*, const Command*> locality_starts;
+  // Outside kLHS, maps each locality-domain done command to the start command
+  // it joins.
+  absl::flat_hash_map<const Command*, const Command*> locality_done_to_start;
+  // In kConcurrentRegions, records command indices in original program order
+  // since `cmd_sequence` is emitted in scheduler output order.
+  std::vector<size_t> program_order;
+
   void Append(CommandSequence& commands, Command* command,
               const ConvertToCommandsOptions& options) {
     if (options.synchronization_mode ==
@@ -100,6 +112,7 @@ struct ThunkWithRegionId {
 };
 
 void FlattenThunksImpl(const ThunkSequence& sequence,
+                       const absl::flat_hash_set<uint64_t>& locality_async_ids,
                        std::optional<uint64_t> inherited_region_id,
                        std::vector<ThunkWithRegionId>& thunks) {
   for (const auto& thunk : sequence) {
@@ -111,15 +124,21 @@ void FlattenThunksImpl(const ThunkSequence& sequence,
     // concurrent regions.
     if (thunk->kind() == Thunk::Kind::kSequential) {
       FlattenThunksImpl(
-          static_cast<const SequentialThunk*>(thunk.get())->thunks(), region_id,
-          thunks);
+          static_cast<const SequentialThunk*>(thunk.get())->thunks(),
+          locality_async_ids, region_id, thunks);
     } else if (thunk->kind() == Thunk::Kind::kAsyncStart) {
-      FlattenThunksImpl(
-          static_cast<const AsyncStartThunk*>(thunk.get())->thunks(), region_id,
-          thunks);
+      const auto* start = static_cast<const AsyncStartThunk*>(thunk.get());
+      if (start->execution_stream_id().is_locality_domain()) {
+        thunks.push_back({thunk.get(), region_id});
+      } else {
+        FlattenThunksImpl(start->thunks(), locality_async_ids, region_id,
+                          thunks);
+      }
     } else if (thunk->kind() == Thunk::Kind::kAsyncDone) {
-      // AsyncDone is a no-op in command buffers; filter it out.
-      continue;
+      const auto* done = static_cast<const AsyncDoneThunk*>(thunk.get());
+      if (locality_async_ids.contains(done->async_execution_id().value())) {
+        thunks.push_back({thunk.get(), region_id});
+      }
     } else {
       thunks.push_back({thunk.get(), region_id});
     }
@@ -134,8 +153,21 @@ void FlattenThunksImpl(const ThunkSequence& sequence,
 std::vector<ThunkWithRegionId> FlattenThunks(
     const ThunkSequence& sequence,
     std::optional<uint64_t> inherited_region_id) {
+  absl::flat_hash_set<uint64_t> locality_async_ids;
+  for (const std::unique_ptr<Thunk>& thunk : sequence) {
+    thunk->Walk([&](const Thunk* nested) {
+      if (nested->kind() != Thunk::Kind::kAsyncStart) {
+        return;
+      }
+      const auto* start = static_cast<const AsyncStartThunk*>(nested);
+      if (start->execution_stream_id().is_locality_domain()) {
+        locality_async_ids.insert(start->async_execution_id().value());
+      }
+    });
+  }
+
   std::vector<ThunkWithRegionId> thunks;
-  FlattenThunksImpl(sequence, inherited_region_id, thunks);
+  FlattenThunksImpl(sequence, locality_async_ids, inherited_region_id, thunks);
   return thunks;
 }
 }  // namespace
@@ -199,16 +231,28 @@ static absl::Status AppendCommands(ConversionContext& ctx,
       return absl::OkStatus();
     }
     case Thunk::Kind::kAsyncDone: {
+      auto& done = static_cast<AsyncDoneThunk&>(thunk);
       if (options.synchronization_mode ==
           CommandExecutor::SynchronizationMode::kLHS) {
-        auto& done = static_cast<const AsyncDoneThunk&>(thunk);
+        // Join: the parent stream waits for the async stream's frontier. This
+        // covers locality-domain regions too, so no done command is emitted.
         if (auto it = ctx.async_completions.find(done.async_execution().get());
             it != ctx.async_completions.end()) {
           Command::ResourceUses& frontier = *ctx.current_frontier;
           frontier.insert(frontier.end(), it->second.begin(), it->second.end());
           ctx.async_completions.erase(it);
         }
+        return absl::OkStatus();
       }
+      auto start_it = ctx.locality_starts.find(done.async_execution().get());
+      if (start_it == ctx.locality_starts.end()) {
+        // Generic async done thunks are no-ops in command buffers.
+        return absl::OkStatus();
+      }
+      // Outside kLHS a locality-domain done is an empty join node, ordered by
+      // AddLocalityDomainDependencies or the concurrent-region scheduler.
+      ctx.Append(cmd_sequence, &done, options);
+      ctx.locality_done_to_start[&done] = start_it->second;
       return absl::OkStatus();
     }
     case Thunk::Kind::kWhile: {
@@ -236,12 +280,23 @@ static absl::Status AppendCommands(ConversionContext& ctx,
                             static_cast<const SequentialThunk&>(thunk).thunks(),
                             options);
 
-    // Async start thunks inline their nested thunk sequence into the command
-    // buffer. Command buffers rely on DAG structure for dependencies.
+    // Generic async starts inline their nested thunk sequence into the command
+    // buffer. A locality-domain start instead stays as one region-level child
+    // graph command so its work never loses green-context affinity.
     case Thunk::Kind::kAsyncStart: {
-      auto& start = static_cast<const AsyncStartThunk&>(thunk);
+      auto& start = static_cast<AsyncStartThunk&>(thunk);
+      const bool is_locality_domain =
+          start.execution_stream_id().is_locality_domain();
+      auto append_locality_start = [&] {
+        ctx.locality_starts[start.async_execution().get()] = &start;
+        ctx.Append(cmd_sequence, &start, options);
+      };
       if (options.synchronization_mode !=
           CommandExecutor::SynchronizationMode::kLHS) {
+        if (is_locality_domain) {
+          append_locality_start();
+          return absl::OkStatus();
+        }
         return AppendCommands(ctx, cmd_sequence, start.thunks(), options);
       }
       // Fork: the async body starts from the parent stream's frontier. The
@@ -255,8 +310,14 @@ static absl::Status AppendCommands(ConversionContext& ctx,
                         parent_frontier->end());
       }
       ctx.current_frontier = &frontier;
-      ABSL_RETURN_IF_ERROR(
-          AppendCommands(ctx, cmd_sequence, start.thunks(), options));
+      if (is_locality_domain) {
+        // The domain's stream frontier keeps starts on the same domain in
+        // FIFO order, matching their single leased stream.
+        append_locality_start();
+      } else {
+        ABSL_RETURN_IF_ERROR(
+            AppendCommands(ctx, cmd_sequence, start.thunks(), options));
+      }
       ctx.async_completions[start.async_execution().get()] = frontier;
       ctx.current_frontier = parent_frontier;
       return absl::OkStatus();
@@ -329,12 +390,93 @@ class ConcurrentRegionScheduler {
     for (size_t i = 0; i < thunks.size(); ++i) {
       for (size_t j = i + 1; j < rw_sets.size(); ++j) {
         if (rw_sets[j].HasConflicts(rw_sets[i])) {
-          thunks_[thunks[i]].successors.push_back(thunks[j]);
+          AddSuccessor(thunks[i], thunks[j]);
         }
       }
     }
+
+    // Collect locality starts by async execution ID so matching done thunks can
+    // be recognized during the ordered walk below.
+    absl::flat_hash_map<uint64_t, Thunk*> locality_starts;
+    for (Thunk* thunk : thunks) {
+      if (thunk->kind() != Thunk::Kind::kAsyncStart) {
+        continue;
+      }
+      auto* start = static_cast<AsyncStartThunk*>(thunk);
+      if (start->execution_stream_id().is_locality_domain()) {
+        locality_starts[start->async_execution_id().value()] = start;
+      }
+    }
+
+    // Preserve locality-domain structured concurrency while scheduling a
+    // concurrent region. `parent_thunks` tracks ordinary parent-branch work,
+    // `latest_done` tracks the most recent locality join barrier, and
+    // `latest_start_by_domain` preserves FIFO ordering on each domain's single
+    // leased stream.
+    std::vector<Thunk*> parent_thunks;
+    Thunk* latest_done = nullptr;
+    absl::flat_hash_map<LocalityDomainStreamId, Thunk*> latest_start_by_domain;
+    for (Thunk* thunk : thunks) {
+      if (thunk->kind() == Thunk::Kind::kAsyncStart) {
+        auto* start = static_cast<AsyncStartThunk*>(thunk);
+        if (start->execution_stream_id().is_locality_domain()) {
+          // A locality start is a child branch. It waits for prior parent work
+          // but is not added to `parent_thunks`. Starts on different domains
+          // remain independent, while starts on the same domain preserve the
+          // FIFO ordering of their shared leased stream.
+          for (Thunk* parent : parent_thunks) {
+            AddSuccessor(parent, start);
+          }
+          if (latest_done != nullptr) {
+            AddSuccessor(latest_done, start);
+          }
+          LocalityDomainStreamId domain =
+              start->execution_stream_id().locality_domain_id();
+          if (auto it = latest_start_by_domain.find(domain);
+              it != latest_start_by_domain.end()) {
+            AddSuccessor(it->second, start);
+          }
+          latest_start_by_domain[domain] = start;
+          continue;
+        }
+      }
+
+      if (thunk->kind() == Thunk::Kind::kAsyncDone) {
+        auto* done = static_cast<AsyncDoneThunk*>(thunk);
+        auto start_it =
+            locality_starts.find(done->async_execution_id().value());
+        if (start_it != locality_starts.end()) {
+          // A locality done joins its matching child and all parent work that
+          // precedes the done. It then becomes the latest parent-side barrier.
+          AddSuccessor(start_it->second, done);
+          for (Thunk* parent : parent_thunks) {
+            AddSuccessor(parent, done);
+          }
+          if (latest_done != nullptr) {
+            AddSuccessor(latest_done, done);
+          }
+          parent_thunks.push_back(done);
+          latest_done = done;
+          continue;
+        }
+      }
+
+      // Ordinary work after a locality done must not move before the join.
+      if (latest_done != nullptr) {
+        AddSuccessor(latest_done, thunk);
+      }
+      parent_thunks.push_back(thunk);
+    }
+
     // TODO(tjoerg): Thunks support resource dependencies. Though they are
     // currently not used for XLA GPU, support should be added in the future.
+  }
+
+  void AddSuccessor(Thunk* predecessor, Thunk* successor) {
+    std::vector<Thunk*>& successors = thunks_[predecessor].successors;
+    if (absl::c_find(successors, successor) == successors.end()) {
+      successors.push_back(successor);
+    }
   }
 
   // Initialize in-degrees of all thunks, based on the successors map.
@@ -597,6 +739,13 @@ absl::Status AppendCommandsInConcurrentRegions(
       ctx, cmd_sequence, concurrent_regions, options,
       concurrent_region_schedules, thunk_to_index));
 
+  ctx.program_order.reserve(ctx.program_order.size() + cmd_sequence.size());
+  for (const ConcurrentRegion& region : concurrent_regions) {
+    for (const Thunk* thunk : region.thunks) {
+      ctx.program_order.push_back(CommandIndex(thunk_to_index, thunk));
+    }
+  }
+
   // Ensure extra_resources is sized to cover all commands added so far
   // (including those added by nested AppendCommands calls).
   ctx.extra_resources.resize(cmd_sequence.size());
@@ -626,6 +775,81 @@ static absl::Status AppendCommands(ConversionContext& ctx,
   return absl::OkStatus();
 }
 
+// During op-by-op thunk execution, AsyncExecution implements parent/child
+// ordering with cross-stream waits and completion events. Command-buffer
+// capture deliberately executes only the nested locality body and skips those
+// runtime events, because the complete execution is represented by one CUDA
+// graph. Add the equivalent ordering here as graph edges:
+//   - every child start depends on all prior parent work;
+//   - starts on the same domain preserve their leased stream's FIFO order;
+//   - done joins its matching child and all prior parent work;
+//   - subsequent parent/child commands depend on the most recent done.
+// kLHS expresses this ordering through stream frontiers instead.
+void AddLocalityDomainDependencies(
+    const CommandSequence& commands,
+    const absl::flat_hash_map<const Command*, const Command*>& done_to_start,
+    absl::Span<const size_t> program_order,
+    std::vector<Command::ResourceUses>& extra_resources) {
+  extra_resources.resize(commands.size());
+  if (!program_order.empty()) {
+    CHECK_EQ(program_order.size(), commands.size());
+  }
+
+  std::vector<const Command*> parent_commands;
+  const Command* latest_done = nullptr;
+  absl::flat_hash_map<LocalityDomainStreamId, const Command*>
+      latest_start_by_domain;
+
+  const size_t count =
+      program_order.empty() ? commands.size() : program_order.size();
+  for (size_t step = 0; step < count; ++step) {
+    const size_t i = program_order.empty() ? step : program_order[step];
+    Command* command = commands[i];
+    std::vector<const Command*> dependencies;
+    absl::flat_hash_set<const Command*> seen_dependencies;
+    auto add_dependency = [&](const Command* dependency) {
+      if (dependency != nullptr && dependency != command &&
+          seen_dependencies.insert(dependency).second) {
+        dependencies.push_back(dependency);
+      }
+    };
+
+    if (command->kind() == Thunk::Kind::kAsyncStart &&
+        static_cast<const AsyncStartThunk*>(command)
+            ->execution_stream_id()
+            .is_locality_domain()) {
+      const auto* start = static_cast<const AsyncStartThunk*>(command);
+      LocalityDomainStreamId domain_id =
+          start->execution_stream_id().locality_domain_id();
+      for (const Command* parent : parent_commands) {
+        add_dependency(parent);
+      }
+      add_dependency(latest_done);
+      if (auto it = latest_start_by_domain.find(domain_id);
+          it != latest_start_by_domain.end()) {
+        add_dependency(it->second);
+      }
+      latest_start_by_domain[domain_id] = start;
+    } else if (auto done_it = done_to_start.find(command);
+               done_it != done_to_start.end()) {
+      add_dependency(done_it->second);
+      for (const Command* parent : parent_commands) {
+        add_dependency(parent);
+      }
+      add_dependency(latest_done);
+      parent_commands.push_back(command);
+      latest_done = command;
+    } else {
+      add_dependency(latest_done);
+      parent_commands.push_back(command);
+    }
+
+    for (const Command* dependency : dependencies) {
+      extra_resources[i].push_back(ResourceUse::Read(dependency->token()));
+    }
+  }
+}
+
 absl::StatusOr<CommandExecutor> ConvertToCommands(
     const ThunkSequence& sequence, const ConvertToCommandsOptions& options) {
   VLOG(3) << absl::StreamFormat(
@@ -634,6 +858,11 @@ absl::StatusOr<CommandExecutor> ConvertToCommands(
   ConversionContext ctx;
   CommandSequence cmd_sequence;
   ABSL_RETURN_IF_ERROR(AppendCommands(ctx, cmd_sequence, sequence, options));
+  if (options.synchronization_mode !=
+      CommandExecutor::SynchronizationMode::kLHS) {
+    AddLocalityDomainDependencies(cmd_sequence, ctx.locality_done_to_start,
+                                  ctx.program_order, ctx.extra_resources);
+  }
   return CommandExecutor::Create(std::move(cmd_sequence),
                                  options.synchronization_mode,
                                  std::move(ctx.extra_resources));
