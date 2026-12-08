@@ -91,7 +91,6 @@ class Shape {
   bool operator==(const Shape& other) const {
     return dims_ == other.dims_ || *dims_ == *other.dims_;
   }
-  bool operator!=(const Shape& other) const { return !(*this == other); }
 
   template <typename H>
   friend H AbslHashValue(H h, const Shape& shape);
@@ -141,17 +140,12 @@ class BoundedDynamicShapeTag {
   BoundedDynamicShapeTag(const BoundedDynamicShapeTag&) = default;
   BoundedDynamicShapeTag(BoundedDynamicShapeTag&&) = default;
   BoundedDynamicShapeTag& operator=(const BoundedDynamicShapeTag&) = default;
-  BoundedDynamicShapeTag& operator=(BoundedDynamicShapeTag&&) = default;
+  BoundedDynamicShapeTag& operator=(BoundedDynamicShapeTag&&) noexcept =
+      default;
 
   absl::Span<const bool> DynamicDims() const { return dynamic_dims_; }
 
-  bool operator==(const BoundedDynamicShapeTag& other) const {
-    return dynamic_dims_ == other.dynamic_dims_;
-  }
-
-  bool operator!=(const BoundedDynamicShapeTag& other) const {
-    return !(*this == other);
-  }
+  bool operator==(const BoundedDynamicShapeTag& other) const = default;
 
   template <typename H>
   friend H AbslHashValue(H h, const BoundedDynamicShapeTag& value) {
@@ -204,14 +198,11 @@ class DynamicShape {
   DynamicShape(const DynamicShape&) = default;
   DynamicShape(DynamicShape&&) = default;
   DynamicShape& operator=(const DynamicShape&) = default;
-  DynamicShape& operator=(DynamicShape&&) = default;
+  DynamicShape& operator=(DynamicShape&&) noexcept = default;
 
   const DynamicShapeTag& GetTag() const { return tag_; }
 
-  bool operator==(const DynamicShape& other) const {
-    return tag_ == other.tag_ && shape_ == other.shape_;
-  }
-  bool operator!=(const DynamicShape& other) const { return !(*this == other); }
+  bool operator==(const DynamicShape& other) const = default;
 
   // Gets the shape after padding. Only works for bounded dynamic shape for now.
   absl::StatusOr<Shape> GetPaddedShape() const;

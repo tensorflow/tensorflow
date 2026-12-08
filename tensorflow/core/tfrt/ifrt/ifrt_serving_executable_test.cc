@@ -1234,14 +1234,127 @@ TEST(IfrtProgramTest, EnablesThreadSafeLockingAndPreloadsDialects) {
       {.dtype = tensorflow::DT_INT32, .shape = tensorflow::TensorShape({1, 3})},
       {.dtype = tensorflow::DT_INT32, .shape = tensorflow::TensorShape({3, 1})},
   };
-  TF_ASSERT_OK_AND_ASSIGN(
-      tsl::Future<std::shared_ptr<const IfrtProgram::CompiledExecutable>>
-          compiled_future,
-      program->GetOrCompile(dtypes_and_shapes, /*variable_arg_indices=*/{}));
   using ::absl_testing::IsOkAndHolds;
   using ::testing::NotNull;
-  EXPECT_THAT(compiled_future.Await(), IsOkAndHolds(NotNull()));
+  EXPECT_THAT(
+      program->GetOrCompile(dtypes_and_shapes, /*variable_arg_indices=*/{}),
+      IsOkAndHolds(NotNull()));
   EXPECT_TRUE(cache.seen_hlo_context_thread_safe());
+}
+
+// A persistent compilation cache whose first `LookupTf2HloResultOrCreate` call
+// fails with the given status. Later calls compile normally.
+class FailingOnceCache : public IfrtPersistentCompilationCache {
+ public:
+  explicit FailingOnceCache(absl::Status status) : status_(std::move(status)) {}
+
+  absl::StatusOr<Tf2HloResult> LookupTf2HloResultOrCreate(
+      Tf2HloArg tf2hlo_arg, TfToHloCompiler* tf_to_hlo_compiler) override {
+    if (!failed_.exchange(true)) {
+      return status_;
+    }
+    return IfrtPersistentCompilationCache::LookupTf2HloResultOrCreate(
+        std::move(tf2hlo_arg), tf_to_hlo_compiler);
+  }
+
+ private:
+  const absl::Status status_;
+  std::atomic<bool> failed_ = false;
+};
+
+// Owns an `IfrtProgram` for "executable.mlir" whose first compilation fails
+// with the given status, and everything the program borrows.
+class ProgramFailingFirstCompilation {
+ public:
+  explicit ProgramFailingFirstCompilation(absl::Status status)
+      : cache_(std::move(status)) {
+    mlir::registerAllDialects(registry_);
+    mlir::RegisterAllTensorFlowDialects(registry_);
+    context_ = std::make_unique<mlir::MLIRContext>(registry_);
+  }
+
+  absl::Status Init() {
+    TF_ASSIGN_OR_RETURN(client_, xla::ifrt::test_util::GetClient());
+    TF_ASSIGN_OR_RETURN(device_mgr_, CreateTfDynamicDeviceMgr());
+    mlir::OwningOpRef<mlir::ModuleOp> module =
+        mlir::parseSourceFile<mlir::ModuleOp>(
+            GetMlirModulePath("executable.mlir"), context_.get());
+    if (!module) {
+      return absl::InternalError("Failed to parse executable.mlir");
+    }
+    TF_ASSIGN_OR_RETURN(
+        program_,
+        IfrtProgram::Create("test", "main", std::move(module), client_,
+                            device_mgr_.get(),
+                            tensorflow::IdentityShapeRepresentationFn(),
+                            /*ifrt_serving_core_selector=*/nullptr,
+                            /*compilation_env_or_overrides=*/nullptr,
+                            &tf_to_hlo_compiler_, &cache_));
+    return absl::OkStatus();
+  }
+
+  absl::StatusOr<std::shared_ptr<const IfrtProgram::CompiledExecutable>>
+  GetOrCompile() {
+    const std::vector<DtypeAndShape> dtypes_and_shapes = {
+        {.dtype = tensorflow::DT_INT32,
+         .shape = tensorflow::TensorShape({1, 3})},
+        {.dtype = tensorflow::DT_INT32,
+         .shape = tensorflow::TensorShape({3, 1})},
+    };
+    return program_->GetOrCompile(dtypes_and_shapes,
+                                  /*variable_arg_indices=*/{});
+  }
+
+  int num_compiled() const { return program_->num_compiled(); }
+
+ private:
+  mlir::DialectRegistry registry_;
+  std::unique_ptr<mlir::MLIRContext> context_;
+  std::shared_ptr<xla::ifrt::Client> client_;
+  std::unique_ptr<tensorflow::DynamicDeviceMgr> device_mgr_;
+  TfToHloCompiler tf_to_hlo_compiler_;
+  FailingOnceCache cache_;
+  std::unique_ptr<IfrtProgram> program_;
+};
+
+class IfrtProgramTransientFailureTest
+    : public ::testing::TestWithParam<absl::StatusCode> {};
+
+TEST_P(IfrtProgramTransientFailureTest, FailureIsNotCached) {
+  using ::absl_testing::IsOkAndHolds;
+  using ::absl_testing::StatusIs;
+  using ::testing::NotNull;
+  ProgramFailingFirstCompilation program(
+      absl::Status(GetParam(), "transient failure"));
+  TF_ASSERT_OK(program.Init());
+
+  EXPECT_THAT(program.GetOrCompile(), StatusIs(GetParam()));
+  EXPECT_EQ(program.num_compiled(), 0);
+
+  // A later call compiles again instead of getting the earlier failure.
+  EXPECT_THAT(program.GetOrCompile(), IsOkAndHolds(NotNull()));
+  EXPECT_EQ(program.num_compiled(), 1);
+}
+
+INSTANTIATE_TEST_SUITE_P(TransientCodes, IfrtProgramTransientFailureTest,
+                         ::testing::Values(absl::StatusCode::kCancelled,
+                                           absl::StatusCode::kDeadlineExceeded,
+                                           absl::StatusCode::kUnavailable));
+
+TEST(IfrtProgramTest, NonTransientCompilationFailureIsCached) {
+  using ::absl_testing::StatusIs;
+  ProgramFailingFirstCompilation program(
+      absl::InternalError("permanent failure"));
+  TF_ASSERT_OK(program.Init());
+
+  EXPECT_THAT(program.GetOrCompile(), StatusIs(absl::StatusCode::kInternal));
+  EXPECT_EQ(program.num_compiled(), 1);
+
+  // A later call gets the cached failure without compiling again.
+  EXPECT_THAT(program.GetOrCompile(),
+              StatusIs(absl::StatusCode::kInternal,
+                       ::testing::HasSubstr("permanent failure")));
+  EXPECT_EQ(program.num_compiled(), 1);
 }
 
 TEST_P(IfrtServingExecutableTest, ConcurrentCompilationAcrossDistinctShapes) {

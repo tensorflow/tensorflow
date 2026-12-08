@@ -683,8 +683,8 @@ absl::Status PostProcessUnrolledLoop(HloInstruction* loop, int64_t stream_id) {
   // be scheduled always at the top of computation. The GTE index it's consuming
   // is 2 for RS loop; 0 for AG loop.
   int64_t force_delay_cp_gte_index =
-      while_body->name().find(
-          WindowedEinsumHandler::kWindowedEinsumRsLoopName) == 0
+      while_body->name().starts_with(
+          WindowedEinsumHandler::kWindowedEinsumRsLoopName)
           ? 2
           : 0;
   std::vector<HloInstruction*> partial_accumulations;
@@ -1255,8 +1255,8 @@ absl::StatusOr<bool> WindowedEinsumHandler::RunImpl(
     if (NumberOfInstructionsInComp(comp, HloOpcode::kDot) <= 1) {
       continue;
     }
-    if (comp->name().find(kWindowedEinsumRsLoopName) == 0 ||
-        comp->name().find(kWindowedEinsumAgLoopName) == 0) {
+    if (comp->name().starts_with(kWindowedEinsumRsLoopName) ||
+        comp->name().starts_with(kWindowedEinsumAgLoopName)) {
       VLOG(5) << "Processing computation: " << comp->name();
       // If present, move the dequantization of FP8 operands of the dot into the
       // while loop to allow e.g. gemm_rewriter.cc to fuse the dequantization
@@ -1274,7 +1274,7 @@ absl::StatusOr<bool> WindowedEinsumHandler::RunImpl(
         while_op = maybe_new_op;
       }
 
-      if (comp->name().find(kWindowedEinsumAgLoopName) == 0) {
+      if (comp->name().starts_with(kWindowedEinsumAgLoopName)) {
         all_ag_loops_.push_back(WindowedEinsumAgLoops(while_op));
       }
       all_windowed_einsum_loops.push_back(while_op);

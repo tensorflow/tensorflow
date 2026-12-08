@@ -209,6 +209,41 @@ class EinsumOpTest(test.TestCase):
         with self.assertRaises((ValueError, errors.InvalidArgumentError)):
           _ = self.evaluate(gen_linalg_ops.einsum(placeholders, args[0]))
 
+  @test_util.disable_xla('b/131919749')
+  @test_util.run_in_graph_and_eager_modes
+  def testInvalidEllipsis(self):
+    r = np.random.RandomState(0)
+    too_many_periods = 'Expected at most one ellipsis'
+    stray_periods = 'Periods found outside of ellipsis'
+    cases = [
+        # multiple ellipses in a subscript.
+        (too_many_periods, '...i...->...', r.randn(2, 3)),
+        (too_many_periods, '...i->......', r.randn(2, 3)),
+        (too_many_periods, '...i...,ij->...', r.randn(3, 2), r.randn(3, 4)),
+        (too_many_periods, 'ij,...j...->...', r.randn(2, 3), r.randn(3, 4)),
+        # number of periods other than zero or three.
+        (too_many_periods, 'i.j->ij', r.randn(2, 3)),
+        (too_many_periods, '..ij->ij', r.randn(2, 3)),
+        (too_many_periods, '....ij->...ij', r.randn(2, 3)),
+        # three periods that do not form a single ellipsis.
+        (stray_periods, '..ij.->ij', r.randn(2, 3)),
+        (stray_periods, '...i->.i..', r.randn(2, 3)),
+    ]
+    for message, equation, *inputs in cases:
+      with self.subTest(equation=equation):
+        with self.assertRaisesRegex(
+            (ValueError, errors.InvalidArgumentError), message
+        ):
+          _ = self.evaluate(gen_linalg_ops.einsum(inputs, equation))
+
+        placeholders = [
+            array_ops.placeholder_with_default(x, shape=None) for x in inputs
+        ]
+        with self.assertRaisesRegex(
+            (ValueError, errors.InvalidArgumentError), message
+        ):
+          _ = self.evaluate(gen_linalg_ops.einsum(placeholders, equation))
+
   @test_util.run_in_graph_and_eager_modes
   def testPlaceholder(self):
 
@@ -280,6 +315,87 @@ class EinsumOpTest(test.TestCase):
     check('ab,bc->aaa', [(0, 10), (10, 5)], (0, 0, 0))
     check('ab,bc->cc', [(0, 10), (10, 5)], (5, 5))
     check('ab,ab->aaa', [(0, 5), (0, 5)], (0, 0, 0))
+
+  @test_util.disable_xla('Checks error messages from the EinsumOp kernel')
+  @test_util.run_in_graph_and_eager_modes
+  def testInvalidZeroDimensions(self):
+    cases = [
+        # Mismatched zero-vs-nonzero contracted dimension (both orders).
+        ('ij,jk->ik', [(2, 0), (5, 3)]),
+        ('ij,jk->ik', [(2, 5), (0, 3)]),
+        ('...ij,...ik->...jk', [(0, 2), (3, 4)]),
+        ('...ij,...jk->...ik', [(2, 3, 0), (2, 5, 4)]),
+        # Mismatched zero-vs-nonzero repeated label on a single operand.
+        ('ii->i', [(0, 5)]),
+        ('ii->', [(0, 5)]),
+        ('aba->b', [(0, 4, 3)]),
+        ('iij->j', [(0, 5, 3)]),
+        ('...iij->...ij', [(2, 0, 5, 3)]),
+        # Mismatched zero-vs-nonzero named batch dimension.
+        ('ij,ik->ijk', [(0, 2), (3, 4)]),
+        ('ij,ik->ijk', [(0, 2), (1, 4)]),
+        ('...ij,...ik->...ijk', [(2, 0, 3), (2, 1, 4)]),
+    ]
+    error_regex = 'Expected dimension|Dimensions must be equal'
+    for equation, shapes in cases:
+      with self.subTest(equation=equation, shapes=shapes):
+        arrays = [np.zeros(shape, dtype=np.float32) for shape in shapes]
+        inputs = [constant_op.constant(x) for x in arrays]
+        with self.assertRaisesRegex(
+            (ValueError, errors.InvalidArgumentError), error_regex
+        ):
+          self.evaluate(gen_linalg_ops.einsum(inputs, equation))
+        with self.assertRaisesRegex(
+            (ValueError, errors.InvalidArgumentError), error_regex
+        ):
+          self.evaluate(special_math_ops.einsum(equation, *inputs))
+
+        placeholders = [
+            array_ops.placeholder_with_default(x, shape=None) for x in arrays
+        ]
+        with self.assertRaisesRegex(
+            errors.InvalidArgumentError, 'Expected dimension'
+        ):
+          self.evaluate(gen_linalg_ops.einsum(placeholders, equation))
+        with self.assertRaisesRegex(
+            errors.InvalidArgumentError, 'Expected dimension'
+        ):
+          self.evaluate(special_math_ops.einsum(equation, *placeholders))
+
+  @test_util.run_in_graph_and_eager_modes
+  def testValidZeroDimensions(self):
+    cases = [
+        ('ij,jk->ik', [(2, 0), (0, 3)], (2, 3)),
+        ('ii->i', [(0, 0)], (0,)),
+        ('ii->', [(0, 0)], ()),
+        ('ij,ik->ijk', [(0, 2), (0, 3)], (0, 2, 3)),
+        ('...ij,...jk->...ik', [(2, 3, 0), (2, 0, 4)], (2, 3, 4)),
+        ('...ij,...jk->...ik', [(0, 2, 3), (1, 3, 4)], (0, 2, 4)),
+    ]
+    for equation, shapes, expected_shape in cases:
+      with self.subTest(equation=equation, shapes=shapes):
+        arrays = [np.zeros(shape, dtype=np.float32) for shape in shapes]
+        inputs = [constant_op.constant(x) for x in arrays]
+        expected = np.zeros(expected_shape, dtype=np.float32)
+
+        self.assertAllEqual(
+            expected, self.evaluate(gen_linalg_ops.einsum(inputs, equation))
+        )
+        self.assertAllEqual(
+            expected, self.evaluate(special_math_ops.einsum(equation, *inputs))
+        )
+
+        placeholders = [
+            array_ops.placeholder_with_default(x, shape=None) for x in arrays
+        ]
+        self.assertAllEqual(
+            expected,
+            self.evaluate(gen_linalg_ops.einsum(placeholders, equation)),
+        )
+        self.assertAllEqual(
+            expected,
+            self.evaluate(special_math_ops.einsum(equation, *placeholders)),
+        )
 
 
 @test_util.run_all_in_graph_and_eager_modes

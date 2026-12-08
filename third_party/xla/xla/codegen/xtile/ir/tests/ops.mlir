@@ -107,6 +107,16 @@ xtile.entry_func @invalid_signal_buffer_type(
 
 // -----
 
+// The GPU count must fit in i32.
+// expected-error@+1 {{signal buffer must be a static contiguous 1D i64 memref}}
+xtile.entry_func @signal_buffer_world_size_overflows_i32(
+  %signal: memref<4294967296xi64>, %rank: index, %tile_id: index)
+  attributes {has_rank, has_signal_buffer} {
+  xtile.return
+}
+
+// -----
+
 // expected-error@+1 {{scratch buffer must be a static contiguous 1D i64 memref matching signal buffer size}}
 xtile.entry_func @scratch_signal_world_size_mismatch(
   %input: memref<1024xf32>, %scratch: memref<4xi64>, %signal: memref<2xi64>,
@@ -629,11 +639,19 @@ xtile.entry_func @barrier_asym_no_slot(%s: memref<2xi64>, %r: index, %p: index) 
   xtile.return }
 xtile.entry_func @barrier_neg_index(%s: memref<2xi64>, %r: index, %p: index) attributes {has_rank, has_signal_buffer} {
   %e = xtile.kernel_epoch %s, %r, %p : memref<2xi64>
-  xtile.barrier %s, %r, %e <barrier_mode = symmetric, barrier_index = -1> : memref<2xi64> // expected-error {{failed to satisfy constraint: 64-bit signless integer attribute whose value is non-negative}}
+  xtile.barrier %s, %r, %e <barrier_mode = symmetric, barrier_index = -1> : memref<2xi64> // expected-error {{failed to satisfy constraint: 32-bit signless integer attribute whose value is non-negative}}
   xtile.return }
 xtile.entry_func @barrier_neg_stride(%s: memref<2xi64>, %r: index, %p: index) attributes {has_rank, has_signal_buffer} {
   %e = xtile.kernel_epoch %s, %r, %p : memref<2xi64>
-  xtile.barrier %s, %r, %e, %p <barrier_mode = pairwise_symmetric, signal_stride = -1, barrier_index = 0> : memref<2xi64> // expected-error {{failed to satisfy constraint: 64-bit signless integer attribute whose value is non-negative}}
+  xtile.barrier %s, %r, %e, %p <barrier_mode = pairwise_symmetric, signal_stride = -1, barrier_index = 0> : memref<2xi64> // expected-error {{failed to satisfy constraint: 32-bit signless integer attribute whose value is non-negative}}
+  xtile.return }
+xtile.entry_func @barrier_index_too_large(%s: memref<2xi64>, %r: index, %p: index) attributes {has_rank, has_signal_buffer} {
+  %e = xtile.kernel_epoch %s, %r, %p : memref<2xi64>
+  xtile.barrier %s, %r, %e <barrier_mode = symmetric, barrier_index = 2147483647> : memref<2xi64> // expected-error {{whose maximum value is 2147483646}}
+  xtile.return }
+xtile.entry_func @barrier_stride_times_world_size_overflows_i32(%s: memref<2xi64>, %r: index, %p: index) attributes {has_rank, has_signal_buffer} {
+  %e = xtile.kernel_epoch %s, %r, %p : memref<2xi64>
+  xtile.barrier %s, %r, %e, %p <barrier_mode = pairwise_symmetric, signal_stride = 1073741824, barrier_index = 0> : memref<2xi64> // expected-error {{signal_stride * world_size must fit in i32}}
   xtile.return }
 xtile.entry_func @barrier_in_loop(%s: memref<2xi64>, %r: index, %p: index) attributes {has_rank, has_signal_buffer} {
   %e = xtile.kernel_epoch %s, %r, %p : memref<2xi64>
@@ -684,15 +702,15 @@ xtile.entry_func @phase_disjoint_barriers(%s: memref<2xi64>, %r: index, %p: inde
 // -----
 
 xtile.entry_func @phase_zero_pids(%p: index) {
-  xtile.phase <pid_offset = 0, num_pids = 0> { // expected-error {{failed to satisfy constraint: 64-bit signless integer attribute whose value is positive}}
+  xtile.phase <pid_offset = 0, num_pids = 0> { // expected-error {{failed to satisfy constraint: 32-bit signless integer attribute whose value is positive}}
   ^bb0(%lp: index): }
   xtile.return }
 xtile.entry_func @phase_neg_offset(%p: index) {
-  xtile.phase <pid_offset = -1, num_pids = 1> { // expected-error {{failed to satisfy constraint: 64-bit signless integer attribute whose value is non-negative}}
+  xtile.phase <pid_offset = -1, num_pids = 1> { // expected-error {{failed to satisfy constraint: 32-bit signless integer attribute whose value is non-negative}}
   ^bb0(%lp: index): }
   xtile.return }
 xtile.entry_func @phase_pid_end_overflow(%p: index) {
-  xtile.phase <pid_offset = 9223372036854775807, num_pids = 1> { // expected-error {{pid_offset + num_pids overflows int64_t}}
+  xtile.phase <pid_offset = 2147483647, num_pids = 1> { // expected-error {{pid_offset + num_pids must fit in i32}}
   ^bb0(%lp: index): }
   xtile.return }
 xtile.entry_func @nested_phase(%p: index) {
@@ -718,7 +736,7 @@ xtile.entry_func @phase_two_pid_args(%p: index) {
   ^bb0(%a: index, %b: index): }
   xtile.return }
 xtile.entry_func @phase_empty_region(%p: index) {
-  "xtile.phase"() <{num_pids = 1 : i64, pid_offset = 0 : i64}> ({}) : () -> () // expected-error {{failed to verify constraint: region with 1 blocks}}
+  "xtile.phase"() <{num_pids = 1 : i32, pid_offset = 0 : i32}> ({}) : () -> () // expected-error {{failed to verify constraint: region with 1 blocks}}
   xtile.return }
 xtile.entry_func @phase_unpaired_num_tiles(%p: index) {
   xtile.phase <pid_offset = 0, num_pids = 1, num_tiles_per_pid = 2> { // expected-error {{output_tiles and num_tiles_per_pid must be set together}}

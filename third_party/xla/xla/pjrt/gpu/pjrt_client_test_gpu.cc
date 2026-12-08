@@ -16,15 +16,17 @@ limitations under the License.
 #include "xla/pjrt/gpu/se_gpu_pjrt_client.h"
 #include "xla/pjrt/gpu/se_gpu_pjrt_client_test_helper.h"
 #include "xla/pjrt/pjrt_client_test.h"
+#include "xla/pjrt/plugin/xla_gpu/xla_gpu_client_options.h"
 
 namespace xla {
 namespace {
 
-const bool kUnused =
-    (RegisterTestClientFactory([]() {
-       return GetStreamExecutorGpuClient(GetTestGpuClientOptions(2));
-     }),
-     true);
+const bool kUnused = (RegisterTestClientFactory([]() {
+                        GpuClientOptions options = GetTestGpuClientOptions(2);
+                        options.enable_swap_memory_space = true;
+                        return GetStreamExecutorGpuClient(options);
+                      }),
+                      true);
 
 }  // namespace
 }  // namespace xla

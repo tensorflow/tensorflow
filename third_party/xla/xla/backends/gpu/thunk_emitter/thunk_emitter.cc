@@ -140,6 +140,8 @@ limitations under the License.
 #include "xla/backends/gpu/runtime/while_thunk.h"
 #include "xla/backends/gpu/target_config/cudnn_device_props_json.h"
 #include "xla/backends/gpu/thunk_emitter/execution_stream_assignment.h"
+#include "xla/backends/gpu/thunk_emitter/kernel_reuse_cache.h"
+#include "xla/backends/gpu/thunk_emitter/kernel_reuse_cache.pb.h"
 #include "xla/backends/gpu/thunk_emitter/ptx_custom_kernel_emitter.h"
 #include "xla/backends/gpu/thunk_emitter/thunk_emitter_context.h"
 #include "xla/backends/gpu/thunk_emitter/triton_call.h"
@@ -182,8 +184,6 @@ limitations under the License.
 #include "xla/service/gpu/gpu_conv_runner.h"
 #include "xla/service/gpu/gpu_memory_space_assignment.h"
 #include "xla/service/gpu/ir_emission_utils.h"
-#include "xla/service/gpu/kernel_reuse_cache.h"
-#include "xla/service/gpu/kernel_reuse_cache.pb.h"
 #include "xla/service/gpu/launch_dimensions.h"
 #include "xla/service/gpu/matmul_utils.h"
 #include "xla/service/gpu/metrics.h"
@@ -330,11 +330,25 @@ bool HasCollectivesGroupAttribute(const HloInstruction* instr) {
 // (--xla_gpu_hlo_custom_call_allowlist).
 bool IsInternalAotAllowlistedCustomCall(absl::string_view target_name) {
   static constexpr absl::string_view kInternalAotAllowlist[] = {
+      // Used on ROCm/SYCL (CUDA compilations lower to CustomKernelThunks).
       kCubDeviceRadixSortPairsTarget,
       kCubDeviceRadixSortKeysTarget,
       kTopKCustomCallTarget,
   };
   return absl::c_linear_search(kInternalAotAllowlist, target_name);
+}
+
+// Returns the command buffer scheduling mode that is in effect for the given
+// options. The scheduling mode only has a meaning for command buffers, so it
+// must not influence compilation (e.g. the HloOrdering used by buffer
+// assignment) when no command buffer command type is enabled. In that case
+// fall back to the default sequential (LHS) behavior.
+DebugOptions::CommandBufferSchedulingMode
+GetEffectiveCommandBufferSchedulingMode(const DebugOptions& options) {
+  if (options.xla_gpu_enable_command_buffer().empty()) {
+    return DebugOptions::LHS;
+  }
+  return options.xla_gpu_command_buffer_scheduling_mode();
 }
 
 }  // namespace
@@ -519,8 +533,6 @@ Future<ThunkSequence> ThunkEmitter::DispatchCustomCall(
   if (IsTriangularSolve(*hlo)) {
     return EmitTriangularSolveCustomCall(hlo);
   }
-  // CUB sort is handled as a generic FFI custom call via CustomCallThunk.
-  // See xla.gpu.ext.cub_sort_keys and xla.gpu.ext.cub_sort_pairs handlers.
   if (hlo->custom_call_target() == "PadToStatic") {
     return EmitPadToStatic(custom_call);
   }
@@ -537,15 +549,33 @@ Future<ThunkSequence> ThunkEmitter::DispatchCustomCall(
   if (hlo->custom_call_target() == "GetRngSeed") {
     return EmitRngSeed(hlo);
   }
-  // Custom calls that have registered a thunk-folding handler are lowered
-  // directly to a native ThunkSequence instead of a CustomCallThunk. This is
-  // checked last, so the built-in specialized emitters above always take
-  // precedence.
-  if (std::optional<NativeCustomCallHandlerRef> handler =
-          NativeCustomCallHandlerRegistry::GetGlobal().Lookup(
-              hlo->custom_call_target());
-      handler.has_value()) {
-    return EmitNativeCustomCallThunks(custom_call, *handler);
+  // Custom calls that have registered a thunk-folding handler (e.g.,
+  // xla.gpu.ext.cub_sort_{keys,pairs} registered by nvptx_compiler_impl on
+  // CUDA) are lowered directly to a native ThunkSequence instead of a
+  // CustomCallThunk. Gate the CUDA-only CUB sort native handler on IsCuda()
+  // so multi-backend builds linking nvptx_compiler_impl still let ROCm/SYCL
+  // fall through to EmitGenericCustomCall below.
+  // Checked last so built-in specialized emitters above always take precedence.
+  const bool is_cub_sort =
+      hlo->custom_call_target() == kCubDeviceRadixSortKeysTarget ||
+      hlo->custom_call_target() == kCubDeviceRadixSortPairsTarget;
+  const bool is_cuda =
+      thunk_emitter_context_->gpu_compute_capability().IsCuda();
+  if (!is_cub_sort || is_cuda) {
+    if (std::optional<NativeCustomCallHandlerRef> handler =
+            NativeCustomCallHandlerRegistry::GetGlobal().Lookup(
+                hlo->custom_call_target());
+        handler.has_value()) {
+      return EmitNativeCustomCallThunks(custom_call, *handler);
+    }
+  }
+  if (is_cub_sort && is_cuda) {
+    return Internal(
+        "CUDA CUB sort custom call '%s' requires the native custom-call "
+        "handler (cub_sort_thunk_emitter_registration) to be linked; "
+        "falling back to legacy FFI is incompatible with planner-sized "
+        "scratch buffers.",
+        hlo->custom_call_target());
   }
   return EmitGenericCustomCall(custom_call);
 }
@@ -3023,11 +3053,10 @@ Future<ThunkSequence> ThunkEmitter::EmitHloComputation(
     const HloComputation* computation) {
   const HloSchedule& schedule = computation->parent()->schedule();
   const HloModule* hlo_module = schedule.module();
-  if (hlo_module->config()
-          .debug_options()
-          .xla_gpu_command_buffer_scheduling_mode() ==
+  if (GetEffectiveCommandBufferSchedulingMode(
+          hlo_module->config().debug_options()) ==
       DebugOptions::CONCURRENT_REGIONS) {
-    if (concurrent_regions_ordering_.count(hlo_module) == 0) {
+    if (!concurrent_regions_ordering_.contains(hlo_module)) {
       concurrent_regions_ordering_[hlo_module] =
           std::make_unique<ConcurrentRegionsHloOrdering>(schedule);
     }
@@ -3055,7 +3084,7 @@ Future<ThunkSequence> ThunkEmitter::EmitHloComputation(
             instr_to_thunk[instr] = thunks.back().get();
           }
           // Set the concurrent region id for the thunks, if it exists.
-          if (concurrent_regions_ordering.count(hlo_module)) {
+          if (concurrent_regions_ordering.contains(hlo_module)) {
             auto concurrent_region_id =
                 concurrent_regions_ordering.at(hlo_module)
                     ->GetConcurrentRegionId(instr);
@@ -3125,6 +3154,25 @@ bool IsGpuAllocatorPreallocationEnabled() {
   return value != "false" && value != "False" && value != "0";
 }
 
+absl::Status SaveCache(const KernelReuseCache& kernel_cache,
+                       absl::string_view cache_file_path) {
+  tsl::profiler::TraceMe traceme("SaveCache");
+  CHECK(!cache_file_path.empty());
+  std::string resolved_path;
+  if (!tsl::io::ResolveTestPrefixes(cache_file_path, resolved_path)) {
+    return FailedPrecondition("File path can not be resolved: %s",
+                              cache_file_path);
+  }
+  const bool cache_file_exists =
+      tsl::Env::Default()->FileExists(resolved_path).ok();
+  // current_cache contains new kernels from the current compilation and
+  // kernels to reuse from previous compilations if some were loaded from the
+  // cache file.
+  CompilationCacheProto current_cache = kernel_cache.Export();
+  return UpdateDiskKernelCache(resolved_path,
+                               /*do_append=*/cache_file_exists, current_cache);
+}
+
 }  // namespace
 
 absl::Status LoadCache(ThunkEmitterContext& thunk_emitter_context,
@@ -3189,7 +3237,7 @@ absl::StatusOr<std::unique_ptr<BufferAssignment>> RunBufferAssignment(
   opts.temp_buffer_color = color;
 
   std::unique_ptr<HloOrdering> hlo_ordering;
-  switch (options.xla_gpu_command_buffer_scheduling_mode()) {
+  switch (GetEffectiveCommandBufferSchedulingMode(options)) {
     case DebugOptions::CONCURRENT:
       hlo_ordering = std::make_unique<DependencyHloOrdering>(module);
       break;
@@ -3235,6 +3283,22 @@ absl::StatusOr<CompileModuleResults> CompileModuleToThunks(
   ABSL_ASSIGN_OR_RETURN(results.buffer_assignment,
                    RunBufferAssignment(hlo_module, gpu_topology, alias_info,
                                        std::move(buffer_size_bytes_function)));
+
+  std::optional<BufferAllocation::Slice> rng_state_slice;
+  if (absl::c_any_of(
+          hlo_module->computations(), [](const HloComputation* computation) {
+            return absl::c_any_of(
+                computation->instructions(), [](const HloInstruction* instr) {
+                  return instr->opcode() == HloOpcode::kRngGetAndUpdateState;
+                });
+          })) {
+    ABSL_ASSIGN_OR_RETURN(BufferAllocation * rng_state_allocation,
+                     results.buffer_assignment->AddPersistentAllocation(
+                         kRngStateSizeBytes, RngStateInitialBytes()));
+    rng_state_slice = BufferAllocation::Slice(
+        rng_state_allocation, /*offset=*/0, rng_state_allocation->size(), U64);
+  }
+
   ABSL_ASSIGN_OR_RETURN(results.output_info,
                    GetOutputInfo(*hlo_module, *results.buffer_assignment));
 
@@ -3254,7 +3318,7 @@ absl::StatusOr<CompileModuleResults> CompileModuleToThunks(
       results.execution_stream_assignment.get(), platform_id->ToName(),
       gpu_topology, borrowed_context->get(), llvm::Triple(target_triple),
       data_layout, compiler, std::move(cpu_target_machine_options),
-      mlir_context_pool);
+      mlir_context_pool, rng_state_slice);
   ThunkEmitter thunk_emitter(&thunk_emitter_context, &llvm_options_lock);
 
   const DebugOptions& options = hlo_module->config().debug_options();
@@ -3299,8 +3363,8 @@ absl::StatusOr<CompileModuleResults> CompileModuleToThunks(
 
   results.constants = std::move(thunk_emitter_context.constants());
   if (use_cache) {
-    results.kernel_compilation_cache =
-        thunk_emitter_context.kernel_cache().Export();
+    ABSL_RETURN_IF_ERROR(SaveCache(thunk_emitter_context.kernel_cache(),
+                              options.xla_gpu_kernel_cache_file()));
   }
 
   return results;

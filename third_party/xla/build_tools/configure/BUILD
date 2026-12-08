@@ -15,17 +15,18 @@
 
 load("@local_config_cuda//cuda:build_defs.bzl", "cuda_library")
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
+load("@xla//third_party/rules_python/python:py_library.bzl", "py_library")
 load("@xla//third_party/rules_python/python:py_test.bzl", "py_test")
-load("//xla:pytype.bzl", "pytype_strict_library")
 
 package(
     # copybara:uncomment default_applicable_licenses = ["//tensorflow:license"],
     licenses = ["notice"],
 )
 
-pytype_strict_library(
+py_library(
     name = "configure",
     srcs = ["configure.py"],
+    type_checking = True,
 )
 
 py_test(

@@ -376,6 +376,9 @@ absl::StatusOr<DType> ToIfrtDType(mlir::Type type) {
   if (llvm::isa<IfrtStringType>(type)) {
     return DType(DType::kString);
   }
+  if (llvm::isa<IfrtBytesType>(type)) {
+    return DType(DType::kBytes);
+  }
   xla::PrimitiveType primitive_type = xla::ConvertMlirTypeToPrimitiveType(type);
   return ToDType(primitive_type);
 }

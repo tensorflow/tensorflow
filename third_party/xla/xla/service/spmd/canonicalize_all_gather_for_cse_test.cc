@@ -209,6 +209,72 @@ ENTRY entry {
   EXPECT_THAT(RunFileCheck(module->ToString(), hlo_string), IsOkAndHolds(true));
 }
 
+TEST_F(AllGatherCanonicalizeTest, DoesNotBypassReshapeWithFrontendAttributes) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule module
+
+ENTRY entry {
+  p0 = bf16[2,8]{1,0} parameter(0)
+  p1 = bf16[2,8]{1,0} parameter(1)
+  sum = bf16[2,8]{1,0} add(p0, p1)
+  resh_ins = bf16[1,2,8]{2,1,0} reshape(sum),
+    frontend_attributes={allow_excess_precision="false"}
+  ag_ins = bf16[2,2,8]{2,1,0} all-gather(resh_ins), replica_groups={{0,1}},
+    dimensions={0}, channel_id=1, use_global_device_ids=true
+  p2 = bf16[2,1,8]{2,1,0} parameter(2)
+  p3 = bf16[2,1,8]{2,1,0} parameter(3)
+  sum3d = bf16[2,1,8]{2,1,0} add(p2, p3)
+  resh_del = bf16[2,8]{1,0} reshape(sum3d),
+    frontend_attributes={allow_excess_precision="false"}
+  ag_del = bf16[4,8]{1,0} all-gather(resh_del), replica_groups={{0,1}},
+    dimensions={0}, channel_id=2, use_global_device_ids=true
+  resh_host = bf16[1,2,8]{2,1,0} reshape(p0),
+    frontend_attributes={_xla_compute_type="host"}
+  ag_host = bf16[2,2,8]{2,1,0} all-gather(resh_host), replica_groups={{0,1}},
+    dimensions={0}, channel_id=3, use_global_device_ids=true
+  ROOT out = (bf16[2,2,8]{2,1,0}, bf16[4,8]{1,0}, bf16[2,2,8]{2,1,0})
+    tuple(ag_ins, ag_del, ag_host)
+})hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  CanonicalizeAllGatherForCSE pass;
+  EXPECT_THAT(pass.Run(module.get()), IsOkAndHolds(false));
+  const HloInstruction* resh_ins = FindInstruction(module.get(), "resh_ins");
+  ASSERT_NE(resh_ins, nullptr);
+  EXPECT_EQ(resh_ins->get_frontend_attribute("allow_excess_precision"),
+            "false");
+}
+
+TEST_F(AllGatherCanonicalizeTest,
+       PeelsOuterUnannotatedReshapeStoppingAtAnnotatedReshape) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule module
+
+ENTRY entry {
+  p0 = bf16[2,8]{1,0} parameter(0)
+  p1 = bf16[2,8]{1,0} parameter(1)
+  sum = bf16[2,8]{1,0} add(p0, p1)
+  resh_inner = bf16[1,2,8]{2,1,0} reshape(sum),
+    frontend_attributes={allow_excess_precision="false"}
+  resh_outer = bf16[1,2,1,8]{3,2,1,0} reshape(resh_inner)
+  ROOT ag = bf16[2,2,1,8]{3,2,1,0} all-gather(resh_outer),
+    replica_groups={{0,1}}, dimensions={0}, channel_id=1,
+    use_global_device_ids=true
+})hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  CanonicalizeAllGatherForCSE pass;
+  EXPECT_THAT(pass.Run(module.get()), IsOkAndHolds(true));
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  ASSERT_THAT(root, op::Reshape(op::AllGather(op::Reshape(op::Add()))));
+  const HloInstruction* inner = root->operand(0)->operand(0);
+  EXPECT_EQ(inner->name(), "resh_inner");
+  EXPECT_EQ(inner->get_frontend_attribute("allow_excess_precision"), "false");
+  const HloInstruction* sum = FindInstruction(module.get(), "sum");
+  ASSERT_NE(sum, nullptr);
+  EXPECT_FALSE(sum->has_frontend_attributes());
+}
+
 TEST_F(AllGatherCanonicalizeTest,
        EntryCallsFooAndBarFooCallsBarTransformationInBar) {
   absl::string_view hlo_string = R"(

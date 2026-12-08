@@ -364,13 +364,17 @@ TEST(SplitProtoCliTest, InfoCommandPrintsCorrectDetails) {
     thunks {
       custom_kernel_thunk {
         custom_kernel {
-          name: "my_custom_kernel_789"
           kernel_spec {
             ptx { data: "dummy_ptx_code" }
             kernel_name: "my_custom_kernel_789"
           }
-          block_dims { coordinates { x: 1 y: 1 z: 1 } }
-          thread_dims { coordinates { x: 1 y: 1 z: 1 } }
+          spec {
+            name: "my_custom_kernel_789"
+            launch_dimensions {
+              block_counts { coordinates { x: 1 y: 1 z: 1 } }
+              thread_counts_per_block { coordinates { x: 1 y: 1 z: 1 } }
+            }
+          }
         }
       }
     }

@@ -111,7 +111,7 @@ absl::Status AddResultToFileBasedCacheIfEnabled(
   }
 
   tsl::Env* default_env = tsl::Env::Default();
-  ABSL_RETURN_IF_ERROR(CreateDirIfNeeded(std::string(cache_dir), default_env));
+  ABSL_RETURN_IF_ERROR(CreateDirIfNeeded(cache_dir, default_env));
 
   ABSL_ASSIGN_OR_RETURN(std::string key_hash,
                    GetBase64EncodedSha256Hash(key.ToString()));

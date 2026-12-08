@@ -503,5 +503,148 @@ TEST_F(PhaseCompileExtensionTest, LinkRelocatables) {
       absl_testing::StatusIs(absl::StatusCode::kUnimplemented));
 }
 
+TEST_F(PhaseCompileExtensionTest, CompilerAsPhaseCompilerReturnsPhaseCompiler) {
+  ASSERT_OK_AND_ASSIGN(xla::PjRtCompiler * compiler,
+                       xla::GetPjRtCompiler(*topology_description_));
+  xla::PjRtPhaseCompiler* phase_compiler = compiler->AsPhaseCompiler();
+  ASSERT_NE(phase_compiler, nullptr);
+  const xla::PjRtCompiler& const_compiler = *compiler;
+  EXPECT_EQ(const_compiler.AsPhaseCompiler(), phase_compiler);
+
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<xla::PjRtRelocatable> relocatable,
+      phase_compiler->CompileToRelocatable(
+          xla::CompileOptions(), ParseStablehloModule(), *topology_description_,
+          /*name=*/"as_phase_compiler_op", /*is_entrypoint=*/false,
+          client_.get()));
+  EXPECT_EQ(relocatable->name(), "as_phase_compiler_op");
+}
+
+TEST(BasicPhaseCompileExtensionTest,
+     CompilerAsPhaseCompilerReturnsNullptrForInvalidExtension) {
+  ASSERT_OK_AND_ASSIGN(const PJRT_Api* c_api, pjrt::PjrtApi("sample-cpu"));
+  ASSERT_NE(c_api, nullptr);
+
+  auto expect_nullptr_for_extension =
+      [&](PJRT_Extension_Base* extension_start) {
+        PJRT_Api api = *c_api;
+        api.extension_start = extension_start;
+        xla::PjRtCApiCompiler compiler(&api);
+        EXPECT_EQ(compiler.AsPhaseCompiler(), nullptr);
+      };
+  auto expect_nullptr_for = [&](auto mutate_ext) {
+    PJRT_PhaseCompile_Extension ext =
+        pjrt::phase_compile_sample_plugin::CreateSamplePhaseCompileExtension();
+    ext.base.next = nullptr;
+    mutate_ext(ext);
+    expect_nullptr_for_extension(&ext.base);
+  };
+
+  expect_nullptr_for([](PJRT_PhaseCompile_Extension& ext) {
+    ext.phase_compile_get_compiler = nullptr;
+  });
+  expect_nullptr_for([](PJRT_PhaseCompile_Extension& ext) {
+    ext.phase_compile_destroy_compiler = nullptr;
+  });
+  expect_nullptr_for([](PJRT_PhaseCompile_Extension& ext) {
+    ext.phase_compile_run_phases = nullptr;
+  });
+  expect_nullptr_for([](PJRT_PhaseCompile_Extension& ext) {
+    ext.phase_compile_get_phase_names = nullptr;
+  });
+  expect_nullptr_for([](PJRT_PhaseCompile_Extension& ext) {
+    ext.phase_compile_c_buffers_destroy = nullptr;
+  });
+
+  struct TruncatedExtension {
+    PJRT_Extension_Base base;
+  } truncated_ext{};
+  truncated_ext.base.struct_size = sizeof(TruncatedExtension);
+  truncated_ext.base.type = PJRT_Extension_Type_PhaseCompile;
+  truncated_ext.base.next = nullptr;
+  expect_nullptr_for_extension(&truncated_ext.base);
+}
+
+TEST_F(PhaseCompileExtensionTest,
+       V1PhaseCompileExtensionSupportsV1AndRejectsV2Methods) {
+  ASSERT_OK_AND_ASSIGN(const PJRT_Api* c_api, pjrt::PjrtApi("sample-cpu"));
+  ASSERT_NE(c_api, nullptr);
+
+  PJRT_PhaseCompile_Extension full_ext =
+      pjrt::phase_compile_sample_plugin::CreateSamplePhaseCompileExtension();
+  struct V1PhaseCompileExtension {
+    PJRT_Extension_Base base;
+    PJRT_PhaseCompile_Get_Compiler* phase_compile_get_compiler;
+    PJRT_PhaseCompile_Destroy_Compiler* phase_compile_destroy_compiler;
+    PJRT_PhaseCompile_Run_Phase* phase_compile_run_phases;
+    PJRT_PhaseCompile_Get_PhaseNames* phase_compile_get_phase_names;
+    PJRT_PhaseCompile_C_Buffers_Destroy* phase_compile_c_buffers_destroy;
+  } v1_ext{};
+  static_assert(sizeof(V1PhaseCompileExtension) ==
+                PJRT_STRUCT_SIZE(PJRT_PhaseCompile_Extension,
+                                 phase_compile_c_buffers_destroy));
+  v1_ext.base.struct_size = PJRT_STRUCT_SIZE(PJRT_PhaseCompile_Extension,
+                                             phase_compile_c_buffers_destroy);
+  v1_ext.base.type = PJRT_Extension_Type_PhaseCompile;
+  v1_ext.base.next = nullptr;
+  v1_ext.phase_compile_get_compiler = full_ext.phase_compile_get_compiler;
+  v1_ext.phase_compile_destroy_compiler =
+      full_ext.phase_compile_destroy_compiler;
+  v1_ext.phase_compile_run_phases = full_ext.phase_compile_run_phases;
+  v1_ext.phase_compile_get_phase_names = full_ext.phase_compile_get_phase_names;
+  v1_ext.phase_compile_c_buffers_destroy =
+      full_ext.phase_compile_c_buffers_destroy;
+
+  PJRT_Api v1_api = *c_api;
+  v1_api.extension_start = &v1_ext.base;
+  xla::PjRtCApiCompiler compiler(&v1_api);
+  xla::PjRtPhaseCompiler* phase_compiler = compiler.AsPhaseCompiler();
+  ASSERT_NE(phase_compiler, nullptr);
+
+  EXPECT_THAT(phase_compiler->GetPhaseNames(),
+              absl_testing::IsOkAndHolds(ElementsAre(kPhaseName)));
+  auto partial_programs_in = PrepareInputPartialPrograms(
+      /*next_phase=*/std::string(kPhaseName),
+      /*program_format=*/kStablehloBytecodeFormat);
+  TF_EXPECT_OK(phase_compiler->RunPhases(
+      xla::CompileOptions(), std::move(partial_programs_in),
+      *topology_description_, {std::string(kPhaseName)}));
+
+  EXPECT_THAT(phase_compiler->CompileToRelocatable(
+                  xla::CompileOptions(), ParseStablehloModule(),
+                  *topology_description_, /*name=*/"v1_relocatable",
+                  /*is_entrypoint=*/false, client_.get()),
+              absl_testing::StatusIs(absl::StatusCode::kUnimplemented));
+  EXPECT_THAT(phase_compiler->DeserializeRelocatable("bytes"),
+              absl_testing::StatusIs(absl::StatusCode::kUnimplemented));
+  EXPECT_THAT(phase_compiler->LinkRelocatables(
+                  xla::CompileOptions(), *topology_description_,
+                  /*entrypoint=*/nullptr, /*dependencies=*/{}),
+              absl_testing::StatusIs(absl::StatusCode::kUnimplemented));
+}
+
+TEST_F(PhaseCompileExtensionTest,
+       NullPhaseCompileExtensionReturnsUnimplemented) {
+  xla::PjRtCApiPhaseCompiler null_ext_compiler(
+      /*api=*/nullptr, /*phase_compile_extension=*/nullptr,
+      /*phase_compiler=*/nullptr);
+  EXPECT_THAT(null_ext_compiler.GetPhaseNames(),
+              absl_testing::StatusIs(absl::StatusCode::kUnimplemented));
+  EXPECT_THAT(null_ext_compiler.RunPhases(xla::CompileOptions(), {},
+                                          *topology_description_, {}),
+              absl_testing::StatusIs(absl::StatusCode::kUnimplemented));
+  EXPECT_THAT(null_ext_compiler.CompileToRelocatable(
+                  xla::CompileOptions(), ParseStablehloModule(),
+                  *topology_description_, /*name=*/"null_ext",
+                  /*is_entrypoint=*/false, client_.get()),
+              absl_testing::StatusIs(absl::StatusCode::kUnimplemented));
+  EXPECT_THAT(null_ext_compiler.DeserializeRelocatable("bytes"),
+              absl_testing::StatusIs(absl::StatusCode::kUnimplemented));
+  EXPECT_THAT(null_ext_compiler.LinkRelocatables(
+                  xla::CompileOptions(), *topology_description_,
+                  /*entrypoint=*/nullptr, /*dependencies=*/{}),
+              absl_testing::StatusIs(absl::StatusCode::kUnimplemented));
+}
+
 }  // namespace
 }  // namespace pjrt

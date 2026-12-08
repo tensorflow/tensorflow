@@ -16,8 +16,6 @@ limitations under the License.
 #ifndef XLA_HLO_EVALUATOR_HLO_EVALUATOR_H_
 #define XLA_HLO_EVALUATOR_HLO_EVALUATOR_H_
 
-#define _USE_MATH_DEFINES
-
 #include <cmath>
 #include <complex>
 #include <cstddef>
@@ -561,6 +559,7 @@ class HloEvaluator : public ConstDfsHloVisitorWithDefault,
   absl::Status HandleAddDependency(
       const HloInstruction* add_dependency) override;
   absl::Status HandleReverse(const HloInstruction* reverse) override;
+  absl::Status HandleShuffle(const HloInstruction* shuffle) override;
   absl::Status HandleSelectAndScatter(
       const HloInstruction* select_and_scatter) override;
   absl::Status HandleSlice(const HloInstruction* hlo) override;

@@ -16,6 +16,7 @@ limitations under the License.
 #include "xla/codegen/tiling/tile.h"
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <utility>
 
@@ -27,6 +28,7 @@ limitations under the License.
 #include "absl/strings/str_join.h"
 #include "absl/types/span.h"
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/MathExtras.h"
@@ -84,6 +86,31 @@ DimTile GetDefaultDimTile(TiledDimId id, SymbolicExpr tile_size,
   SymbolicExpr tile_id = CreateDimExpr(id.value(), ctx);
   return DimTile{tile_id * tile_size, tile_size, CreateSymbolicConstant(1, ctx),
                  CreateSymbolicConstant(dim_size, ctx)};
+}
+
+std::optional<SymbolicExpr> ConvertTileExprToTileSizeExpr(
+    SymbolicExpr expr, const TilingSpace& tiling_space) {
+  if (!expr) {
+    return std::nullopt;
+  }
+  SymbolicExpr canonical_expr = expr.Canonicalize();
+  llvm::DenseSet<VariableID> used_vars;
+  canonical_expr.GetUsedVariables(used_vars);
+  if (used_vars.empty()) {
+    return canonical_expr;
+  }
+  const int64_t num_dims = tiling_space.num_dimensions();
+  MLIRContext* ctx = canonical_expr.GetContext();
+  llvm::DenseMap<SymbolicExpr, SymbolicExpr> sym_to_var;
+  sym_to_var.reserve(used_vars.size());
+  for (VariableID var_id : used_vars) {
+    if (var_id < num_dims || var_id >= 2 * num_dims) {
+      return std::nullopt;
+    }
+    sym_to_var[CreateSymbolicVariable(var_id, ctx)] =
+        CreateSymbolicVariable(var_id - num_dims, ctx);
+  }
+  return canonical_expr.Replace(sym_to_var);
 }
 
 std::string DimTile::ToString() const {

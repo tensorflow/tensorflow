@@ -84,7 +84,6 @@ class ShardingSpec : public RTTIExtends<ShardingSpec, Serializable>,
 
   // Returns if this sharding spec is equal to `other`.
   bool operator==(const ShardingSpec& other) const;
-  bool operator!=(const ShardingSpec& other) const { return !(*this == other); }
 
   // Converts this sharding spec into a sharding with the specified devices and
   // memory kind.
@@ -127,13 +126,7 @@ class ShardingSpec : public RTTIExtends<ShardingSpec, Serializable>,
     // All shard indices that map to this index domain.
     absl::Span<const int> shard_indices;
 
-    bool operator==(const IndexDomainAndShardIndices& other) const {
-      return index_domain == other.index_domain &&
-             shard_indices == other.shard_indices;
-    }
-    bool operator!=(const IndexDomainAndShardIndices& other) const {
-      return !(*this == other);
-    }
+    bool operator==(const IndexDomainAndShardIndices& other) const = default;
   };
 
   // Breaks a shape up into unique `IndexDomain`s and the shard indices mapped

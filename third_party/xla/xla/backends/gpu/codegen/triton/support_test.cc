@@ -291,6 +291,34 @@ TEST_F(SupportTest, IsTritonSupportedComputationSkipsRootTuple) {
       *module->entry_computation(), se::CudaComputeCapability::Hopper()));
 }
 
+// TODO(b/593322743): Remove this test along with
+// `IsTritonSupportedInstructionForFusion` once PriorityFusion can fuse shift
+// ops without severely regressing compile time (verify b/592705587).
+TEST_F(SupportTest, IsTritonSupportedInstructionForFusionDisallowsShiftOps) {
+  constexpr absl::string_view kHlo = R"(
+  HloModule m
+  ENTRY main {
+    p0 = u32[16] parameter(0)
+    p1 = u32[16] parameter(1)
+    shl = u32[16] shift-left(p0, p1)
+    srl = u32[16] shift-right-logical(p0, p1)
+    sra = u32[16] shift-right-arithmetic(p0, p1)
+    add = u32[16] add(p0, p1)
+    ROOT res = (u32[16], u32[16], u32[16], u32[16]) tuple(shl, srl, sra, add)
+  })";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
+  const se::GpuComputeCapability cc = se::CudaComputeCapability::Hopper();
+  for (absl::string_view name : {"shl", "srl", "sra"}) {
+    const HloInstruction* instr = FindInstruction(module.get(), name);
+    ASSERT_NE(instr, nullptr);
+    EXPECT_TRUE(IsTritonSupportedInstruction(*instr, cc));
+    EXPECT_FALSE(IsTritonSupportedInstructionForFusion(*instr, cc));
+  }
+  const HloInstruction* add = FindInstruction(module.get(), "add");
+  ASSERT_NE(add, nullptr);
+  EXPECT_TRUE(IsTritonSupportedInstructionForFusion(*add, cc));
+}
+
 class SupportTestWithTypeAndOpcodeAndDeviceParam
     : public SupportTest,
       public ::testing::WithParamInterface<
@@ -1429,10 +1457,10 @@ ENTRY triton_computation {
   RunSupportTest(std::move(ti), /*output_tile_sizes=*/{1, 64, 1}, cc);
 }
 
-TEST_P(ConcatenateDeviceTest, TritonDoesNotSupportUnalignedConcatenate) {
+TEST_P(ConcatenateDeviceTest, TritonSupportsConcatenateOfOddSizedOperand) {
   auto cc = GetParam();
-  // Operand 0 has size 63 along concat dim (1), which is not divisible by 8.
-  // Operand 1 has size 128 (aligned).
+  // Operand 0 has an odd size (63) along concat dim (1), so only a tile size of
+  // 1 along that dimension keeps every tile inside one operand.
   const std::string kHloTestTemplate = R"(
 ENTRY triton_computation {
   p0 = $0[18,63,20] parameter(0)
@@ -1442,7 +1470,7 @@ ENTRY triton_computation {
   ASSERT_OK_AND_ASSIGN(TestedInstruction ti,
                        ParseTemplateAndGetInstruction(kHloTestTemplate, F32,
                                                       HloOpcode::kConcatenate));
-  RunSupportTest(std::move(ti), /*output_tile_sizes=*/{1, 64, 1}, cc);
+  RunSupportTest(std::move(ti), /*output_tile_sizes=*/{1, 1, 1}, cc);
 }
 
 TEST_P(ConcatenateDeviceTest, TritonSupportsSub64AlignedConcatenate) {

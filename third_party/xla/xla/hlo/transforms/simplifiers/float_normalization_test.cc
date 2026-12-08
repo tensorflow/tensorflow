@@ -1048,6 +1048,34 @@ TEST_P(FloatNormalizationExcessPrecisionTest,
                                 .WithShape(F8E4M3FN, {2, 4}))));
 }
 
+TEST_P(FloatNormalizationExcessPrecisionTest,
+       F8MultiplyFollowedByF32ConvertSkipsNarrowingConvert) {
+  constexpr absl::string_view kHlo = R"(
+    HloModule f8_to_f32_excess_precision
+
+    ENTRY main {
+      p0 = f8e4m3fn[2,4] parameter(0)
+      mul = f8e4m3fn[2,4] multiply(p0, p0)
+      ROOT out = f32[2,4] convert(mul)
+    })";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+
+  EXPECT_TRUE(Normalize(module.get(), F8E4M3FN, F16));
+  const bool allow_excess_precision = GetParam();
+  if (allow_excess_precision) {
+    EXPECT_THAT(module->entry_computation()->root_instruction(),
+                GmockMatch(m::Convert(m::Multiply().WithShape(F16, {2, 4}))
+                               .WithShape(F32, {2, 4})));
+  } else {
+    EXPECT_THAT(
+        module->entry_computation()->root_instruction(),
+        GmockMatch(m::Convert(m::Convert(m::Multiply().WithShape(F16, {2, 4}))
+                                  .WithShape(F8E4M3FN, {2, 4}))
+                       .WithShape(F32, {2, 4})));
+  }
+}
+
 TEST_F(FloatNormalizationTest, S4PopulationCountNotNormalized) {
   constexpr absl::string_view kHlo = R"(
     HloModule s4_popcnt

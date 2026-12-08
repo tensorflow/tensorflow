@@ -30,6 +30,21 @@ limitations under the License.
 
 namespace stream_executor::gpu {
 
+#if CUDA_VERSION >= 13040
+namespace {
+
+// Returns the CUDA driver version encoded as 1000 * major + 10 * minor
+// (matching CUDA_VERSION, e.g. 13040 for CUDA 13.4).
+absl::StatusOr<int> GetCudaDriverVersion() {
+  int driver_version = 0;
+  ABSL_RETURN_IF_ERROR(cuda::ToStatus(cuDriverGetVersion(&driver_version),
+                                 "Failed to query CUDA driver version"));
+  return driver_version;
+}
+
+}  // namespace
+#endif  // CUDA_VERSION >= 13040
+
 LocalityDomain::LocalityDomain(int locality_domain_id,
                                std::unique_ptr<GreenContext> green_context)
     : locality_domain_id_(locality_domain_id),
@@ -37,16 +52,7 @@ LocalityDomain::LocalityDomain(int locality_domain_id,
 
 absl::StatusOr<int> GetLocalityDomainCount(CUdevice device) {
 #if CUDA_VERSION >= 13040
-  // cuDriverGetVersion uses the same encoding as CUDA_VERSION:
-  // 1000 * major + 10 * minor. CUDA 13.4 is 13040.
-  int driver_version = 0;
-  absl::Status driver_status =
-      cuda::ToStatus(cuDriverGetVersion(&driver_version),
-                     "Failed to query CUDA driver version");
-  if (!driver_status.ok()) {
-    return absl::InternalError(absl::StrCat(
-        "Failed to query CUDA driver version: ", driver_status.ToString()));
-  }
+  ABSL_ASSIGN_OR_RETURN(int driver_version, GetCudaDriverVersion());
   if (driver_version < 13040) {
     return absl::UnimplementedError(absl::StrCat(
         "CUDA locality domains require CUDA driver 13.4 or newer; driver "
@@ -77,30 +83,44 @@ absl::StatusOr<std::vector<std::unique_ptr<LocalityDomain>>>
 CreateLocalityDomains(CUdevice device) {
 #if CUDA_VERSION >= 13040
   ABSL_ASSIGN_OR_RETURN(int count, GetLocalityDomainCount(device));
+  ABSL_ASSIGN_OR_RETURN(int driver_version, GetCudaDriverVersion());
 
   CUdevResource sm_resource;
   ABSL_RETURN_IF_ERROR(cuda::ToStatus(
       cuDeviceGetDevResource(device, &sm_resource, CU_DEV_RESOURCE_TYPE_SM)));
 
-  const int total_sms = static_cast<int>(sm_resource.sm.smCount);
-  const int sms_per_domain = total_sms / count;
+#if CUDA_VERSION >= 13050
+  constexpr unsigned int kLocalityDomainSupplementalSmsFlag =
+      CU_DEV_SM_RESOURCE_GROUP_LOCALITY_DOMAIN_SUPPLEMENTAL_SMS;
+#else
+  constexpr unsigned int kLocalityDomainSupplementalSmsFlag = 0;
+#endif  // CUDA_VERSION >= 13050
 
-  // Split the device's SMs into one group per locality domain, pinning each
-  // group to its locality domain id and backfilling any remainder.
-  std::vector<CUdevResource> domain_sms(count);
-  std::vector<CU_DEV_SM_RESOURCE_GROUP_PARAMS> params(count);
-  CUdevResource remainder;
-  for (int i = 0; i < count; ++i) {
-    std::memset(&params[i], 0, sizeof(params[i]));
-    params[i].smCount = sms_per_domain;
-    params[i].flags = CU_DEV_SM_RESOURCE_GROUP_LOCALITY_DOMAIN_ID |
-                      CU_DEV_SM_RESOURCE_GROUP_BACKFILL;
-    params[i].localityDomainId = i;
+  // On CUDA 13.5+, pass smCount = 0 with SUPPLEMENTAL_SMS (and no BACKFILL)
+  // to assign each domain all physical SMs on its die. Requesting an equal
+  // share with BACKFILL (the CUDA 13.4 fallback) pulls SMs across dies when
+  // dies have unequal SM counts due to harvesting.
+  unsigned int sm_count = 0;
+  unsigned int group_flags = CU_DEV_SM_RESOURCE_GROUP_LOCALITY_DOMAIN_ID;
+  if (CUDA_VERSION >= 13050 && driver_version >= 13050) {
+    group_flags |= kLocalityDomainSupplementalSmsFlag;
+  } else {
+    sm_count = sm_resource.sm.smCount / static_cast<unsigned int>(count);
+    group_flags |= CU_DEV_SM_RESOURCE_GROUP_BACKFILL;
   }
 
-  ABSL_RETURN_IF_ERROR(cuda::ToStatus(
-      cuDevSmResourceSplit(domain_sms.data(), count, &sm_resource, &remainder,
-                           /*flags=*/0, params.data())));
+  std::vector<CUdevResource> domain_sms(count);
+  std::vector<CU_DEV_SM_RESOURCE_GROUP_PARAMS> params(count);
+  for (int i = 0; i < count; ++i) {
+    std::memset(&params[i], 0, sizeof(params[i]));
+    params[i].smCount = sm_count;
+    params[i].flags = group_flags;
+    params[i].localityDomainId = static_cast<unsigned int>(i);
+  }
+
+  ABSL_RETURN_IF_ERROR(cuda::ToStatus(cuDevSmResourceSplit(
+      domain_sms.data(), static_cast<unsigned int>(count), &sm_resource,
+      /*remainder=*/nullptr, /*flags=*/0, params.data())));
 
   std::vector<std::unique_ptr<LocalityDomain>> domains;
   domains.reserve(count);

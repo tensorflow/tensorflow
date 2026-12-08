@@ -44,6 +44,7 @@ limitations under the License.
 #include "llvm/Support/MathExtras.h"
 #include "mlir/IR/AffineExpr.h"
 #include "mlir/IR/MLIRContext.h"
+#include "xla/codegen/tiling/constraint_expression.h"
 #include "xla/codegen/tiling/reshape_analysis.h"
 #include "xla/codegen/tiling/tile.h"
 #include "xla/codegen/tiling/tiling_space.h"
@@ -237,14 +238,9 @@ Tiles PropagateTileToOutputForCwiseOp(const HloInstruction& hlo,
   return {input_tile};
 }
 
-absl::Status VerifyConcatenateAlignment(
-    const TilingSpace& tiling_space,
-    const HloConcatenateInstruction& concatenate, const Tile& output_tile) {
-  if (tiling_space.IsSymbolic()) {
-    VLOG(2) << "Tiling space is symbolic, skipping validation for "
-            << concatenate.ToString();
-    return absl::OkStatus();
-  }
+absl::Status ConstrainOrVerifyConcatenateAlignment(
+    TilingSpace& tiling_space, const HloConcatenateInstruction& concatenate,
+    const Tile& output_tile) {
   int64_t num_operands = concatenate.operand_count();
   int64_t concat_dim = concatenate.concatenate_dimension();
 
@@ -270,10 +266,9 @@ absl::Status VerifyConcatenateAlignment(
   // rule still decides whether the tiling is valid.
   //
   // We enforce (regardless of the sign of base_offset):
-  // 1. The variable step (offset_expr - base_offset) is divisible by the tile
+  // 1. The relative offset (offset_expr - base_offset) is divisible by the tile
   //    size. With base_offset being the true constant part, this simplifies to
   //    d[*] * tile_size and guarantees the tile grid steps by whole tiles.
-  //    TODO: b/491092362 - why do we need that?
   // 2. The remaining size in the located operand,
   //    `remaining_size = (accumulated_offset + current_op_size) - base_offset`,
   //    (i.e. the distance from base_offset to the end of that operand) is
@@ -301,14 +296,24 @@ absl::Status VerifyConcatenateAlignment(
   //                       |<->| tile_size                      masked tile
 
   mlir::MLIRContext* ctx = tiling_space.mlir_context();
+  const int64_t num_dims = tiling_space.num_dimensions();
   llvm::DenseMap<SymbolicExpr, SymbolicExpr> zero_map;
-  for (int64_t d = 0; d < tiling_space.num_dimensions(); ++d) {
+  for (int64_t d = 0; d < num_dims; ++d) {
     zero_map[CreateDimExpr(d, ctx)] = CreateSymbolicConstant(0, ctx);
   }
   SymbolicExpr base_offset_expr = offset_expr.Replace(zero_map);
   std::optional<int64_t> base_offset_val =
       TryGetConstantValue(base_offset_expr);
   if (!base_offset_val.has_value()) {
+    // TODO(b/592958831): Support symbolic concatenate constraints for `reverse`
+    // (where `base_offset_expr` depends on tile size symbols `s_r`). Currently
+    // we postpone validation until we have concrete tile sizes.
+    if (tiling_space.IsSymbolic()) {
+      VLOG(2) << "Skipping symbolic concatenate constraint for "
+              << concatenate.ToString() << ": non-constant base offset "
+              << base_offset_expr.ToString();
+      return absl::OkStatus();
+    }
     return absl::FailedPreconditionError(
         absl::StrCat("Tiling propagation rejected for ", concatenate.ToString(),
                      ": The base offset ", base_offset_expr.ToString(),
@@ -316,10 +321,8 @@ absl::Status VerifyConcatenateAlignment(
   }
 
   // Keep the true (possibly negative) constant part. A negative base_offset is
-  // valid; the operand-location loop below naturally selects operand 0 for it,
-  // and the sign-agnostic `remaining_size % tile_size` check (which measures
-  // the distance from base_offset to the operand boundary) governs correctness.
-  int64_t base_offset = base_offset_expr.GetValue();
+  // valid, we pick operand 0 as "base operand" in this case.
+  int64_t base_offset = *base_offset_val;
   int64_t base_operand_idx = 0;
   int64_t accumulated_offset = 0;
   while (base_operand_idx < num_operands) {
@@ -345,8 +348,65 @@ absl::Status VerifyConcatenateAlignment(
   // the boundary at the end of the located operand. Measured the same way for
   // any sign of base_offset; it may exceed current_op_size when base_offset is
   // negative, but only whether it is a multiple of tile_size matters.
+  CHECK_GT(base_offset, std::numeric_limits<int64_t>::min() + current_op_size)
+      << "Base offset " << base_offset
+      << " is less than or equal to INT64_MIN + current_op_size and is not "
+         "supported.";
   int64_t remaining_size = (accumulated_offset + current_op_size) - base_offset;
-  SymbolicExpr variable_step =
+
+  if (tiling_space.IsSymbolic()) {
+    // TODO(b/592958831): consider unifying the symbolic and concrete cases to
+    // prevent a possible divergence.
+    int64_t size_gcd = 0;
+    if (base_offset < 0) {
+      // If base offset is negative, the tile must be aligned to the operand 0
+      // start, thus abs(base_offset) % tile_size == 0.
+      size_gcd = std::gcd(size_gcd, -base_offset);
+    }
+    if (base_operand_idx < num_operands - 1) {
+      // If we start not at the last operand the tile must be aligned to the
+      // operand end.
+      size_gcd = std::gcd(size_gcd, remaining_size);
+    }
+    for (int i = base_operand_idx + 1; i < num_operands - 1; ++i) {
+      // All intermediate operands must be tile-aligned.
+      int64_t op_size = concatenate.operand(i)->shape().dimensions(concat_dim);
+      size_gcd = std::gcd(size_gcd, op_size);
+    }
+    if (size_gcd == 0) {
+      return absl::OkStatus();
+    }
+
+    // TODO(b/593459888): Symbolic reduce-window emits an unrounded tile size
+    // (without PowerOf2Ceil or size==1 stride handling), so this constraint can
+    // reject valid tilings when reduce-window is below concatenate.
+    std::optional<SymbolicExpr> remapped_tile_size =
+        ConvertTileExprToTileSizeExpr(tile_size_expr, tiling_space);
+    if (!remapped_tile_size.has_value()) {
+      VLOG(2) << "Skipping symbolic concatenate constraint for "
+              << concatenate.ToString() << ": tile size expression "
+              << tile_size_expr.ToString()
+              << " depends on non-tile-size variables.";
+      return absl::OkStatus();
+    }
+
+    if (std::optional<int64_t> tile_size =
+            TryGetConstantValue(*remapped_tile_size);
+        tile_size.has_value() && *tile_size <= 0) {
+      return absl::FailedPreconditionError(absl::StrCat(
+          "Tiling propagation rejected for ", concatenate.ToString(),
+          ": The tile size ", *tile_size, " must be positive."));
+    }
+
+    SymbolicExpr mod_expr =
+        CreateSymbolicConstant(size_gcd, ctx) % *remapped_tile_size;
+    tiling_space.AddConstraint(
+        ConstraintExpression({mod_expr, Interval{0, 0}}));
+    return absl::OkStatus();
+  }
+
+  // Concrete tile sizes case.
+  SymbolicExpr relative_offset =
       (offset_expr - CreateSymbolicConstant(base_offset, ctx)).Canonicalize();
   std::optional<int64_t> tile_size_val = TryGetConstantValue(tile_size_expr);
   if (!tile_size_val.has_value()) {
@@ -354,7 +414,12 @@ absl::Status VerifyConcatenateAlignment(
         "Tiling propagation rejected for ", concatenate.ToString(),
         ": The tile size ", tile_size_expr.ToString(), " is not a constant."));
   }
-  int64_t tile_size = tile_size_expr.GetValue();
+  int64_t tile_size = *tile_size_val;
+  if (tile_size <= 0) {
+    return absl::FailedPreconditionError(
+        absl::StrCat("Tiling propagation rejected for ", concatenate.ToString(),
+                     ": The tile size ", tile_size, " must be positive."));
+  }
 
   // A negative base_offset means the anchor tile reaches before operand 0
   // begins. This is only emittable when operand 0's start lands on a tile
@@ -375,23 +440,23 @@ absl::Status VerifyConcatenateAlignment(
     }
   }
 
-  if (!variable_step.IsMultipleOf(tile_size)) {
+  if (!relative_offset.IsMultipleOf(tile_size)) {
     return absl::FailedPreconditionError(absl::StrCat(
         "Tiling propagation rejected for ", concatenate.ToString(),
-        ": The variable step expression '", variable_step.ToString(),
-        "' must be a clean multiple of its tile size ", tile_size,
+        ": The relative offset '", relative_offset.ToString(),
+        "' must be a clean multiple of the tile size ", tile_size,
         " to prevent correctness bugs from tiles covering multiple concat "
         "operands."));
   }
 
-  // When the variable step can be negative (e.g. from a reverse below the
-  // concatenate), tiles step downward from base_offset into earlier operands.
-  // Every internal operand boundary below base_offset must lie on the tile
-  // grid anchored at base_offset. Operand 0's start (0) is an outer boundary
-  // handled by left-masking, symmetric to the last operand's right-masking.
-  Interval variable_step_range = ComputeExpressionRange(
-      tiling_space, variable_step, output_tile.constraints());
-  if (variable_step_range.IsFeasible() && variable_step_range.lower < 0) {
+  // Offset may decrease, e.g. reverse(concatenate()), so tiles step downward
+  // from base_offset into earlier operands. Every internal operand boundary
+  // below base_offset must lie on the tile grid anchored at base_offset.
+  // Operand 0's start (0) is an outer boundary handled by left-masking,
+  // symmetric to the last operand's right-masking.
+  Interval relative_offset_range = ComputeExpressionRange(
+      tiling_space, relative_offset, output_tile.constraints());
+  if (relative_offset_range.IsFeasible() && relative_offset_range.lower < 0) {
     if (base_operand_idx > 0 &&
         (base_offset - accumulated_offset) % tile_size != 0) {
       return absl::FailedPreconditionError(absl::StrCat(
@@ -439,8 +504,8 @@ absl::Status VerifyConcatenateAlignment(
 absl::StatusOr<Tiles> PropagateTileToInputForConcatenateOp(
     TilingSpace& tiling_space, const HloConcatenateInstruction& concatenate,
     const Tile& output_tile) {
-  ABSL_RETURN_IF_ERROR(
-      VerifyConcatenateAlignment(tiling_space, concatenate, output_tile));
+  ABSL_RETURN_IF_ERROR(ConstrainOrVerifyConcatenateAlignment(
+      tiling_space, concatenate, output_tile));
   int64_t num_operands = concatenate.operand_count();
   Tiles tiles;
   tiles.reserve(num_operands);
@@ -574,41 +639,48 @@ std::optional<int64_t> GetInt64FromConstant(const HloInstruction& hlo) {
   return std::nullopt;
 }
 
-Tiles PropagateTileToInputForDynamicSliceOp(
-    const TilingSpace& tiling_space,
-    const HloDynamicSliceInstruction& dynamic_slice, const Tile& output_tile) {
-  const int64_t first_index_operand_number =
-      dynamic_slice.first_index_operand_number();
-  CHECK(dynamic_slice.operand(first_index_operand_number)
-            ->shape()
-            .dimensions()
-            .empty())
-      << "b/118437727: Old form, not supported.";
+SmallVector<SymbolicExpr, 3> GetDynamicIndexOffsetExprs(
+    const TilingSpace& tiling_space, const HloDynamicIndexInstruction& hlo,
+    const Tile& output_tile) {
+  const int64_t first_index_operand_number = hlo.first_index_operand_number();
   MLIRContext* ctx = output_tile.mlir_context();
   int64_t num_dim_tiles = output_tile.num_dim_tiles();
 
-  SmallVector<SymbolicExpr, 3> slice_offset_exprs(num_dim_tiles);
-  for (auto [dim, slice_size] :
-       llvm::enumerate(dynamic_slice.dynamic_slice_sizes())) {
-    auto slice_offset = dynamic_slice.operand(dim + first_index_operand_number);
-    std::optional<int64_t> offset_const = GetInt64FromConstant(*slice_offset);
-
+  SmallVector<SymbolicExpr, 3> slice_offset_exprs;
+  slice_offset_exprs.reserve(num_dim_tiles);
+  for (int64_t dim = 0; dim < num_dim_tiles; ++dim) {
     int64_t operand_id = dim + first_index_operand_number;
-    auto rt_var_info_or = tiling_space.GetRTVarInfo(dynamic_slice, operand_id);
+    const HloInstruction* slice_offset = hlo.operand(operand_id);
+    CHECK(slice_offset->shape().dimensions().empty())
+        << "b/118437727: Old form, not supported.";
+
+    std::optional<const TilingSpace::RTVarInfo*> rt_var_info_or =
+        tiling_space.GetRTVarInfo(hlo, operand_id);
     CHECK(rt_var_info_or.has_value())
-        << "Runtime variable not found for " << dynamic_slice.ToString()
-        << " operand " << operand_id;
+        << "Runtime variable not found for " << hlo.ToString() << " operand "
+        << operand_id;
     const TilingSpace::RTVarInfo& rt_var_info = *rt_var_info_or.value();
-    if (offset_const.has_value()) {
+    if (std::optional<int64_t> offset_const =
+            GetInt64FromConstant(*slice_offset);
+        offset_const.has_value()) {
       int64_t clamped_offset = std::clamp(
           *offset_const, rt_var_info.bounds.lower, rt_var_info.bounds.upper);
-      slice_offset_exprs[dim] = CreateSymbolicConstant(clamped_offset, ctx);
+      slice_offset_exprs.push_back(CreateSymbolicConstant(clamped_offset, ctx));
       continue;
     }
-    slice_offset_exprs[dim] = CreateSymbolExpr(
+    slice_offset_exprs.push_back(CreateSymbolExpr(
         output_tile.tiling_space().num_dimensions() + rt_var_info.id,
-        output_tile.tiling_space().num_dimensions(), ctx);
+        output_tile.tiling_space().num_dimensions(), ctx));
   }
+  return slice_offset_exprs;
+}
+
+Tiles PropagateTileToInputForDynamicSliceOp(
+    const TilingSpace& tiling_space,
+    const HloDynamicSliceInstruction& dynamic_slice, const Tile& output_tile) {
+  int64_t num_dim_tiles = output_tile.num_dim_tiles();
+  SmallVector<SymbolicExpr, 3> slice_offset_exprs =
+      GetDynamicIndexOffsetExprs(tiling_space, dynamic_slice, output_tile);
 
   Tiles operand_tiles{PropagateTileToInputForSliceImpl(
       slice_offset_exprs, SmallVector<int64_t>(num_dim_tiles, 1), output_tile)};
@@ -616,6 +688,48 @@ Tiles PropagateTileToInputForDynamicSliceOp(
   for (int i = 0; i < num_dim_tiles; ++i) {
     operand_tiles.push_back(scalar_tensor_tile);
   }
+  return operand_tiles;
+}
+
+Tiles PropagateTileToInputForDynamicUpdateSliceOp(
+    const TilingSpace& tiling_space,
+    const HloDynamicUpdateSliceInstruction& dus, const Tile& output_tile) {
+  MLIRContext* ctx = output_tile.mlir_context();
+  const Shape& input_shape = dus.operand(0)->shape();
+  const Shape& update_shape = dus.update()->shape();
+  SmallVector<SymbolicExpr, 3> slice_offset_exprs =
+      GetDynamicIndexOffsetExprs(tiling_space, dus, output_tile);
+
+  SmallVector<DimTile> update_dim_tiles;
+  update_dim_tiles.reserve(output_tile.num_dim_tiles());
+  for (auto [result_dim_tile, base_dim, update_dim, slice_offset] :
+       llvm::zip(output_tile.dim_tiles(), input_shape.dimensions(),
+                 update_shape.dimensions(), slice_offset_exprs)) {
+    // Since slice_offset is clamped to [0, base_dim - update_dim],
+    // base_dim - slice_offset >= update_dim always holds.
+    std::optional<int64_t> result_ub =
+        TryGetConstantValue(result_dim_tile.upper_bound);
+    SymbolicExpr upper_bound =
+        (result_ub.has_value() && *result_ub >= base_dim)
+            ? CreateSymbolicConstant(update_dim, ctx)
+            : (result_dim_tile.upper_bound - slice_offset)
+                  .min(update_dim)
+                  .max(0);
+    update_dim_tiles.push_back(DimTile{
+        /*offset=*/result_dim_tile.offset - slice_offset,
+        /*size=*/result_dim_tile.size,
+        /*stride=*/result_dim_tile.stride,
+        /*upper_bound=*/upper_bound,
+    });
+  }
+
+  Tiles operand_tiles;
+  operand_tiles.reserve(dus.operand_count());
+  operand_tiles.push_back(output_tile);
+  operand_tiles.push_back(
+      output_tile.CloneWithNewDims(std::move(update_dim_tiles)));
+  operand_tiles.resize(dus.operand_count(),
+                       Tile{output_tile.tiling_space(), {}, {}, {}, {}});
   return operand_tiles;
 }
 
@@ -2015,7 +2129,10 @@ absl::StatusOr<Tiles> PropagateTileToInputForReduceScatterOp(
 
   SmallVector<DimTile> dim_tiles(output_tile.dim_tiles());
   DimTile& scatter_tile = dim_tiles[scatter_dim];
-  if (!IsConstantValue(scatter_tile.stride, 1)) {
+  // Skip the non-unit stride check during symbolic propagation; upstream ops
+  // such as reduce-window and gather emit stride 1 directly when the concrete
+  // tile size is 1.
+  if (!tiling_space.IsSymbolic() && !IsConstantValue(scatter_tile.stride, 1)) {
     return absl::UnimplementedError(
         absl::StrCat("Non-unit stride on the scatter dimension of ",
                      reduce_scatter.ToString()));
@@ -2173,14 +2290,16 @@ absl::StatusOr<Tiles> PropagateTileToInputForAllToAllOp(
   int64_t shard_size = input_shape.dimensions(split_dim) / num_replicas;
 
   const DimTile& output_dim_tile = output_tile.dim_tiles()[split_dim];
-  if (!IsConstantValue(output_dim_tile.stride, 1)) {
-    return absl::UnimplementedError(absl::StrCat(
-        "Non-unit stride on the split dimension of ", all_to_all.ToString()));
-  }
-
+  // Skip the non-unit stride check during symbolic propagation; upstream ops
+  // such as reduce-window and gather emit stride 1 directly when the concrete
+  // tile size is 1.
   if (!tiling_space.IsSymbolic()) {
     DimTile simplified_dim_tile = output_dim_tile;
     simplified_dim_tile.Simplify(tiling_space);
+    if (!IsConstantValue(simplified_dim_tile.stride, 1)) {
+      return absl::UnimplementedError(absl::StrCat(
+          "Non-unit stride on the split dimension of ", all_to_all.ToString()));
+    }
     if (simplified_dim_tile.size.GetType() != SymbolicExprType::kConstant ||
         simplified_dim_tile.size.GetValue() <= 0 ||
         shard_size % simplified_dim_tile.size.GetValue() != 0 ||
@@ -2272,6 +2391,11 @@ absl::StatusOr<Tiles> PropagateTileToInput(TilingSpace& tiling_space,
   if (hlo.opcode() == HloOpcode::kDynamicSlice) {
     return PropagateTileToInputForDynamicSliceOp(
         tiling_space, *Cast<HloDynamicSliceInstruction>(&hlo), output_tile);
+  }
+  if (hlo.opcode() == HloOpcode::kDynamicUpdateSlice) {
+    return PropagateTileToInputForDynamicUpdateSliceOp(
+        tiling_space, *Cast<HloDynamicUpdateSliceInstruction>(&hlo),
+        output_tile);
   }
   if (hlo.opcode() == HloOpcode::kGather) {
     return PropagateTileToInputForGatherOp(

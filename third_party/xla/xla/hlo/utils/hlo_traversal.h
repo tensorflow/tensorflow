@@ -108,6 +108,32 @@ class HloFusionAdaptor {
       bool with_extra_outputs = false);
   static std::unique_ptr<HloFusionAdaptor> ForComputation(
       const HloComputation* computation);
+  // Example:
+  //
+  //   neg = negate(p0)
+  //   add = add(neg, p1)
+  //   mul = multiply(add, neg)
+  //
+  // With roots {mul} and boundary {add}, the subgraph is {neg, mul} and its
+  // leaves are {p0's fusion operand, add}.
+  //
+  // Creates an adaptor for the instructions that `roots` reach through
+  // operands, stopping at parameters and at `boundary` instructions.
+  // Unreachable instructions are ignored.
+  //   - MakeInstructionPostOrder() and ForEach() skip parameters and
+  //     `boundary` instructions, also when they are in `roots`.
+  //   - GetOperands() returns a non-parameter `boundary` instruction as it is.
+  //     Reached parameters resolve to their fusion operands, even if listed in
+  //     `boundary`.
+  //   - HloBfs* traversals don't step into parameters or `boundary`
+  //     instructions as operands, but always visit the start nodes passed to
+  //     them (same as for HloComputationFusion).
+  //
+  // Requirements: `roots` is non-empty, all roots are in the same fusion
+  // computation, and no root is a tuple.
+  static std::unique_ptr<HloFusionAdaptor> ForSubgraph(
+      absl::Span<const HloInstruction* const> roots,
+      absl::Span<const HloInstruction* const> boundary);
 
  private:
   HloFusionAdaptor() = default;

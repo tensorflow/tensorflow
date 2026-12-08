@@ -20,13 +20,18 @@ limitations under the License.
 #include <limits>
 #include <memory>
 #include <random>
+#include <string>
+#include <utility>
 #include <vector>
 
 #include "xla/tests/xla_test_backend_predicates.h"
 #include "absl/algorithm/container.h"
 #include "absl/base/casts.h"
+#include "absl/strings/string_view.h"
+#include "absl/strings/substitute.h"
 #include "xla/error_spec.h"
 #include "xla/hlo/builder/xla_builder.h"
+#include "xla/hlo/ir/hlo_module.h"
 #include "xla/literal.h"
 #include "xla/literal_util.h"
 #include "xla/service/hlo_runner_interface.h"
@@ -78,6 +83,38 @@ class ConvertTestF16 : public ConvertTest {
 };
 using F16TypeList = ::testing::Types<Eigen::half, bfloat16>;
 TYPED_TEST_SUITE(ConvertTestF16, F16TypeList);
+
+template <typename T>
+class ConvertTestF6 : public ConvertTest {
+ public:
+  using ConvertTest::ConvertTest;
+
+  void SetUp() override {
+    ConvertTest::SetUp();
+    if (test::DeviceTypeIs(test::kTpu)) {
+      GTEST_SKIP() << "TPU does not yet support 6-bit float conversion.";
+    }
+  }
+
+ protected:
+  void TestConvertF6ToWiderFloatExhaustive(PrimitiveType target_type) {
+    // Convert every FP6 bit pattern to `target_type`. The input is passed as a
+    // parameter, because FP6 constants cannot be serialized yet.
+    std::vector<T> all_f6;
+    all_f6.reserve(64);
+    for (int i = 0; i < 64; i++) {
+      all_f6.push_back(Eigen::numext::bit_cast<T>(static_cast<uint8_t>(i)));
+    }
+    Literal arg_literal = LiteralUtil::CreateR1<T>(all_f6);
+    XlaBuilder builder(this->TestName());
+    auto arg_param = Parameter(&builder, 0, arg_literal.shape(), "arg_param");
+    ConvertElementType(arg_param, target_type);
+    this->ComputeAndCompare(&builder, {&arg_literal}, ErrorSpec(0.));
+  }
+};
+
+using F6TypeList = ::testing::Types<tsl::float6_e2m3fn, tsl::float6_e3m2fn>;
+TYPED_TEST_SUITE(ConvertTestF6, F6TypeList);
 
 TEST_F(ConvertTest, ConvertR1S32ToR1S32) {
   XlaBuilder builder(TestName());
@@ -2113,6 +2150,19 @@ TYPED_TEST(ConvertTestF16, ConvertF4e2m1fnF16RoundtripExhaustive4) {
   this->ComputeAndCompare(&builder, {}, ErrorSpec(0.));
 }
 
+// ----- F6E2M3FN, F6E3M2FN
+TYPED_TEST(ConvertTestF6, ConvertF6ToF16Exhaustive) {
+  this->TestConvertF6ToWiderFloatExhaustive(F16);
+}
+
+TYPED_TEST(ConvertTestF6, ConvertF6ToBF16Exhaustive) {
+  this->TestConvertF6ToWiderFloatExhaustive(BF16);
+}
+
+TYPED_TEST(ConvertTestF6, ConvertF6ToF32Exhaustive) {
+  this->TestConvertF6ToWiderFloatExhaustive(F32);
+}
+
 // ----- F8E8M0FNU
 
 TEST_F(ConvertTest, ConvertF32F8e8m0fnuRoundtrip) {
@@ -2512,6 +2562,40 @@ TEST_F(ConvertTest, RoundNearestEvenClampToS32) {
   Literal input = LiteralUtil::CreateR1<float>(input_values);
   ComputeAndCompare(&builder, {&input}, ErrorSpec{0, 0});
 }
+
+class ConvertNonStandardPredTest
+    : public HloInterpreterReferenceMixin<HloTestBase>,
+      public ::testing::WithParamInterface<absl::string_view> {};
+
+TEST_P(ConvertNonStandardPredTest, Convert) {
+  if (test::DeviceTypeIs(test::kTpu)) {
+    // TODO(b/480995909): Enable on TPU once TPU clamps non-standard PRED
+    // values on convert.
+    GTEST_SKIP() << "XLA:TPU does not clamp non-standard PRED values on "
+                    "convert.";
+  }
+  const std::string hlo_text = absl::Substitute(R"(
+HloModule convert_non_standard_pred
+
+ENTRY main {
+  raw = u8[4] parameter(0)
+  p = pred[4] bitcast-convert(raw)
+  ROOT converted = $0[4] convert(p)
+}
+)",
+                                                GetParam());
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(hlo_text));
+  Literal input = LiteralUtil::CreateR1<uint8_t>({0, 1, 2, 255});
+  EXPECT_TRUE(RunAndCompare(std::move(module), {&input}, ErrorSpec{0, 0}));
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    ConvertNonStandardPredTestSuite, ConvertNonStandardPredTest,
+    ::testing::Values("u8", "s8", "s32", "f32"),
+    [](const ::testing::TestParamInfo<absl::string_view>& info) {
+      return std::string(info.param);
+    });
 
 }  // namespace
 }  // namespace xla

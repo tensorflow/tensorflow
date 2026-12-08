@@ -333,16 +333,16 @@ def subchannel_matmul_kernel(
             m, grid_k, subblocks_per_tile
         ).transpose(1, 0, 2)
       rhs_scales = rhs_scales.reshape(grid_k, subblocks_per_tile, n)
+    lhs = memory_utils.with_large_2nd_minor_layout(lhs)
     if lhs_mem == pltpu.VMEM:
       lhs = memory_utils.copy_to_vmem(lhs)
       if lhs_scales is not None:
         lhs_scales = memory_utils.copy_to_vmem(lhs_scales)
-    lhs = memory_utils.with_large_2nd_minor_layout(lhs)
+    rhs = memory_utils.with_large_2nd_minor_layout(rhs)
     if rhs_mem == pltpu.VMEM:
       rhs = memory_utils.copy_to_vmem(rhs)
       if rhs_scales is not None:
         rhs_scales = memory_utils.copy_to_vmem(rhs_scales)
-    rhs = memory_utils.with_large_2nd_minor_layout(rhs)
     return pallas_func(lhs, rhs, lhs_scales, rhs_scales)
 
   compiler_args: dict[str, Any] = {
@@ -350,14 +350,39 @@ def subchannel_matmul_kernel(
       "xla_tpu_control_large_2nd_minor_layout_for_x16": True,
   }
   if (
-      cfg.lhs_mem == pltpu.VMEM
-      and cfg.rhs_mem == pltpu.VMEM
-      and cfg.out_mem == pltpu.VMEM
+      lhs_mem == pltpu.VMEM
+      or rhs_mem == pltpu.VMEM
+      or out_mem == pltpu.VMEM
   ):
-    # For VMEM matmuls, if scoped VMEM is too high then we may hit OOM since we
-    # need space for the input operands outside of scoped VMEM. So set it to a
-    # relatively low value.
-    compiler_args["xla_tpu_scoped_vmem_limit_kib"] = 8 * 1024
+    unscoped_vmem_bytes = 0
+    if lhs_mem == pltpu.VMEM:
+      lhs_mem_dtype = (
+          cfg.lhs_quantized_dtype if cfg.pre_quantize_lhs else cfg.lhs_dtype
+      )
+      unscoped_vmem_bytes += memory_utils.array_size_bytes(
+          (m, k), lhs_mem_dtype
+      )
+      if cfg.pre_quantize_lhs:
+        unscoped_vmem_bytes += memory_utils.array_size_bytes(
+            (m, num_sub_blocks), cfg.lhs_dtype
+        )
+    if rhs_mem == pltpu.VMEM:
+      unscoped_vmem_bytes += memory_utils.array_size_bytes(
+          (k, n), cfg.rhs_quantized_dtype
+      )
+      unscoped_vmem_bytes += memory_utils.array_size_bytes(
+          (num_sub_blocks, n), cfg.rhs_dtype
+      )
+    if out_mem == pltpu.VMEM:
+      unscoped_vmem_bytes += memory_utils.array_size_bytes(
+          (m, n), cfg.out_dtype
+      )
+    compiler_args["xla_tpu_scoped_vmem_limit_kib"] = (
+        memory_utils.get_scoped_vmem_limit_kib(
+            unscoped_vmem_bytes,
+            platform_info.get_default_vmem_limit_kib(),
+        )
+    )
   lower_args = [
       jax.ShapeDtypeStruct((m, k), cfg.lhs_dtype),
       jax.ShapeDtypeStruct((k, n), cfg.rhs_quantized_dtype),

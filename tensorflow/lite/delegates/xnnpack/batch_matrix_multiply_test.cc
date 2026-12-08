@@ -635,5 +635,216 @@ TEST_F(BatchMatrixMultiplyTest, SharedPerChannelDynamicallyQuantizedWeights) {
   }
 }
 
+struct TensorQuantConfig {
+  std::vector<float> scales;
+  std::vector<int64_t> zero_points;
+  int quantized_dimension = 0;
+};
+
+std::vector<char> CreateSingleBatchMatMulModel(
+    TensorType input_a_type, const std::vector<int32_t>& input_a_shape,
+    const TensorQuantConfig& input_a_quant, TensorType input_b_type,
+    const std::vector<int32_t>& input_b_shape,
+    const TensorQuantConfig& input_b_quant,
+    const std::vector<int8_t>& const_input_b_data, TensorType output_type,
+    const std::vector<int32_t>& output_shape,
+    const TensorQuantConfig& output_quant, bool adj_y = false) {
+  flatbuffers::FlatBufferBuilder builder;
+
+  std::vector<flatbuffers::Offset<OperatorCode>> operator_codes{
+      {CreateOperatorCode(builder, BuiltinOperator_BATCH_MATMUL)}};
+
+  std::vector<flatbuffers::Offset<Buffer>> buffers{
+      {CreateBuffer(builder, builder.CreateVector({})),
+       CreateBuffer(builder, builder.CreateVector({}))}};
+  uint32_t input_b_buffer = 0;
+  if (!const_input_b_data.empty()) {
+    input_b_buffer = buffers.size();
+    buffers.emplace_back(CreateBuffer(
+        builder,
+        builder.CreateVector(
+            reinterpret_cast<const uint8_t*>(const_input_b_data.data()),
+            sizeof(int8_t) * const_input_b_data.size())));
+  }
+
+  auto make_quant = [&](const TensorQuantConfig& q)
+      -> flatbuffers::Offset<tflite::QuantizationParameters> {
+    if (q.scales.empty() && q.zero_points.empty()) {
+      return 0;
+    }
+    return CreateQuantizationParameters(
+        builder, /*min=*/0, /*max=*/0, builder.CreateVector<float>(q.scales),
+        builder.CreateVector<int64_t>(q.zero_points),
+        /*details_type=*/QuantizationDetails_NONE, /*details=*/0,
+        q.quantized_dimension);
+  };
+
+  std::vector<flatbuffers::Offset<Tensor>> tensors;
+  tensors.emplace_back(CreateTensor(
+      builder,
+      builder.CreateVector<int32_t>(input_a_shape.data(), input_a_shape.size()),
+      input_a_type, /*buffer=*/0, /*name=*/0, make_quant(input_a_quant)));
+  tensors.emplace_back(CreateTensor(
+      builder,
+      builder.CreateVector<int32_t>(input_b_shape.data(), input_b_shape.size()),
+      input_b_type, /*buffer=*/input_b_buffer, /*name=*/0,
+      make_quant(input_b_quant)));
+  tensors.emplace_back(CreateTensor(
+      builder,
+      builder.CreateVector<int32_t>(output_shape.data(), output_shape.size()),
+      output_type, /*buffer=*/0, /*name=*/0, make_quant(output_quant)));
+
+  std::array<int32_t, 2> op_inputs{{0, 1}};
+  std::array<int32_t, 1> op_outputs{{2}};
+  flatbuffers::Offset<BatchMatMulOptions> options =
+      CreateBatchMatMulOptions(builder, /*adj_x=*/false, adj_y);
+  flatbuffers::Offset<Operator> op = CreateOperator(
+      builder, /*opcode_index=*/0,
+      builder.CreateVector<int32_t>(op_inputs.data(), op_inputs.size()),
+      builder.CreateVector<int32_t>(op_outputs.data(), op_outputs.size()),
+      BuiltinOptions_BatchMatMulOptions, options.Union());
+
+  std::vector<int32_t> subgraph_inputs = const_input_b_data.empty()
+                                             ? std::vector<int32_t>{0, 1}
+                                             : std::vector<int32_t>{0};
+  std::array<int32_t, 1> subgraph_outputs{{2}};
+  flatbuffers::Offset<SubGraph> subgraph = CreateSubGraph(
+      builder, builder.CreateVector(tensors.data(), tensors.size()),
+      builder.CreateVector<int32_t>(subgraph_inputs.data(),
+                                    subgraph_inputs.size()),
+      builder.CreateVector<int32_t>(subgraph_outputs.data(),
+                                    subgraph_outputs.size()),
+      builder.CreateVector(&op, 1));
+
+  flatbuffers::Offset<flatbuffers::String> description =
+      builder.CreateString("Batch Matrix Multiply validation model");
+  flatbuffers::Offset<Model> model_buffer = CreateModel(
+      builder, TFLITE_SCHEMA_VERSION,
+      builder.CreateVector(operator_codes.data(), operator_codes.size()),
+      builder.CreateVector(&subgraph, 1), description,
+      builder.CreateVector(buffers.data(), buffers.size()));
+  builder.Finish(model_buffer);
+  return std::vector<char>(builder.GetBufferPointer(),
+                           builder.GetBufferPointer() + builder.GetSize());
+}
+
+// Creates an XNNPACK delegate with QS8 and QU8 enabled so quantized BMM
+// validation paths are exercised directly.
+auto CreateQuantizedBatchMatMulDelegate() {
+  TfLiteXNNPackDelegateOptions delegate_options =
+      TfLiteXNNPackDelegateOptionsDefault();
+  delegate_options.flags |=
+      TFLITE_XNNPACK_DELEGATE_FLAG_ENABLE_LATEST_OPERATORS |
+      TFLITE_XNNPACK_DELEGATE_FLAG_QS8 | TFLITE_XNNPACK_DELEGATE_FLAG_QU8;
+  delegate_options.num_threads = 1;
+  return std::unique_ptr<TfLiteDelegate,
+                         decltype(&TfLiteXNNPackDelegateDelete)>(
+      TfLiteXNNPackDelegateCreate(&delegate_options),
+      TfLiteXNNPackDelegateDelete);
+}
+
+// Verifies XNNPACK declines delegation (causing kTfLiteDelegateError under
+// XNNPACK_DELEGATE_TEST_MODE) and that CPU fallback rejects the invalid model.
+void ExpectXnnpackDeclinesAndCpuRejects(const std::vector<char>& buffer,
+                                        TfLiteDelegate* delegate) {
+  const Model* model = GetModel(buffer.data());
+
+  // 1. Isolate XNNPACK's VisitBatchMatMulNode using a no-op CPU registration.
+  // Because this test links xnnpack_delegate_test_mode, rejecting an op in
+  // VisitBatchMatMulNode surfaces as kTfLiteDelegateError rather than silent
+  // CPU fallback.
+  {
+    ::tflite::ops::builtin::BuiltinOpResolverWithoutDefaultDelegates resolver;
+    static TfLiteRegistration noop_registration = {
+        /*init=*/nullptr,
+        /*free=*/nullptr,
+        /*prepare=*/[](TfLiteContext*, TfLiteNode*) { return kTfLiteOk; },
+        /*invoke=*/[](TfLiteContext*, TfLiteNode*) { return kTfLiteOk; },
+    };
+    resolver.AddBuiltin(BuiltinOperator_BATCH_MATMUL, &noop_registration,
+                        /*min_version=*/1, /*max_version=*/5);
+    std::unique_ptr<Interpreter> interpreter;
+    ASSERT_EQ(InterpreterBuilder(model, resolver)(&interpreter), kTfLiteOk);
+    ASSERT_TRUE(interpreter);
+    ASSERT_EQ(interpreter->AllocateTensors(), kTfLiteOk);
+    EXPECT_EQ(interpreter->ModifyGraphWithDelegate(delegate),
+              kTfLiteDelegateError);
+    EXPECT_FALSE(interpreter->primary_subgraph().IsFullyDelegated());
+  }
+
+  // 2. End-to-end with real CPU fallback rejects the invalid model cleanly.
+  {
+    std::unique_ptr<Interpreter> interpreter;
+    ASSERT_EQ(
+        InterpreterBuilder(
+            model,
+            ::tflite::ops::builtin::BuiltinOpResolverWithoutDefaultDelegates())(
+            &interpreter),
+        kTfLiteOk);
+    ASSERT_TRUE(interpreter);
+    EXPECT_EQ(interpreter->AllocateTensors(), kTfLiteError);
+  }
+}
+
+TEST_F(BatchMatrixMultiplyTest, DeclinesInt8InputsWithInt16Output) {
+  auto xnnpack_delegate = CreateQuantizedBatchMatMulDelegate();
+  std::vector<char> buffer = CreateSingleBatchMatMulModel(
+      TensorType_INT8, {1, 3, 4}, {{2.0f / 255.0f}, {-1}}, TensorType_INT8,
+      {1, 5, 4}, {{2.0f / 255.0f}, {0}}, {}, TensorType_INT16, {1, 3, 5},
+      {{1.0f / 32767.0f}, {0}}, /*adj_y=*/true);
+  ExpectXnnpackDeclinesAndCpuRejects(buffer, xnnpack_delegate.get());
+}
+
+TEST_F(BatchMatrixMultiplyTest, DeclinesInt8InputsWithFloat32Output) {
+  auto xnnpack_delegate = CreateQuantizedBatchMatMulDelegate();
+  std::vector<char> buffer = CreateSingleBatchMatMulModel(
+      TensorType_INT8, {1, 2, 3}, {{0.5f}, {0}}, TensorType_INT8, {1, 3, 4},
+      {{0.5f}, {0}}, {}, TensorType_FLOAT32, {1, 2, 4}, {});
+  ExpectXnnpackDeclinesAndCpuRejects(buffer, xnnpack_delegate.get());
+}
+
+TEST_F(BatchMatrixMultiplyTest, DeclinesFloat32InputsWithInt8Output) {
+  auto xnnpack_delegate = CreateQuantizedBatchMatMulDelegate();
+  std::vector<char> buffer = CreateSingleBatchMatMulModel(
+      TensorType_FLOAT32, {1, 2, 3}, {}, TensorType_FLOAT32, {1, 3, 4}, {}, {},
+      TensorType_INT8, {1, 2, 4}, {{0.5f}, {0}});
+  ExpectXnnpackDeclinesAndCpuRejects(buffer, xnnpack_delegate.get());
+}
+
+TEST_F(BatchMatrixMultiplyTest, DeclinesDynamicQuantWithInt8Output) {
+  auto xnnpack_delegate = CreateQuantizedBatchMatMulDelegate();
+  std::vector<int8_t> weights(12, 1);
+  std::vector<char> buffer = CreateSingleBatchMatMulModel(
+      TensorType_FLOAT32, {2, 3}, {}, TensorType_INT8, {3, 4}, {{0.1f}, {0}},
+      weights, TensorType_INT8, {2, 4}, {{0.1f}, {0}});
+  ExpectXnnpackDeclinesAndCpuRejects(buffer, xnnpack_delegate.get());
+}
+
+TEST_F(BatchMatrixMultiplyTest, DeclinesDynamicQuantWithNonZeroRhsZeroPoint) {
+  auto xnnpack_delegate = CreateQuantizedBatchMatMulDelegate();
+  std::vector<int8_t> weights(12, 1);
+  // Per-tensor non-zero RHS zero point.
+  std::vector<char> per_tensor_buffer = CreateSingleBatchMatMulModel(
+      TensorType_FLOAT32, {2, 3}, {}, TensorType_INT8, {3, 4}, {{0.1f}, {3}},
+      weights, TensorType_FLOAT32, {2, 4}, {});
+  ExpectXnnpackDeclinesAndCpuRejects(per_tensor_buffer, xnnpack_delegate.get());
+
+  // Per-channel non-zero RHS zero point at a non-zero index.
+  std::vector<char> per_channel_buffer = CreateSingleBatchMatMulModel(
+      TensorType_FLOAT32, {2, 3}, {}, TensorType_INT8, {3, 4},
+      {{0.1f, 0.2f, 0.3f, 0.4f}, {0, 0, 2, 0}, /*quantized_dimension=*/1},
+      weights, TensorType_FLOAT32, {2, 4}, {});
+  ExpectXnnpackDeclinesAndCpuRejects(per_channel_buffer,
+                                     xnnpack_delegate.get());
+}
+
+TEST_F(BatchMatrixMultiplyTest, DeclinesUInt8InputsAndOutput) {
+  auto xnnpack_delegate = CreateQuantizedBatchMatMulDelegate();
+  std::vector<char> buffer = CreateSingleBatchMatMulModel(
+      TensorType_UINT8, {1, 2, 3}, {{0.5f}, {128}}, TensorType_UINT8, {1, 3, 4},
+      {{0.5f}, {128}}, {}, TensorType_UINT8, {1, 2, 4}, {{0.5f}, {128}});
+  ExpectXnnpackDeclinesAndCpuRejects(buffer, xnnpack_delegate.get());
+}
+
 }  // namespace xnnpack
 }  // namespace tflite

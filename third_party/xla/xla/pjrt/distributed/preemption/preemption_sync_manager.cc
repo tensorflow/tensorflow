@@ -16,7 +16,6 @@ limitations under the License.
 
 #include <algorithm>
 #include <cstdint>
-#include <functional>
 #include <memory>
 #include <string>
 #include <utility>
@@ -183,8 +182,7 @@ absl::Status PreemptionSyncManager::Initialize(
           }
           sync_protocol_thread_ = absl::WrapUnique(env_->StartThread(
               {}, "PreemptionSyncManager_SyncProtocol",
-              std::bind(&PreemptionSyncManager::ComputeSyncCallCounter, this,
-                        death_time)));
+              [this, death_time] { ComputeSyncCallCounter(death_time); }));
         }
       });
 

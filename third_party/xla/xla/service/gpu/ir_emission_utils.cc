@@ -530,20 +530,82 @@ bool CanEmitPackedTranspose(const TransposeDescription& desc) {
   return GetPackedTransposeTileSizes(spec).ok();
 }
 
+absl::StatusOr<NormalizedTranspose> GetNormalizedLogicalTransposeShape(
+    const Shape& input_shape, const Shape& output_shape,
+    absl::Span<int64_t const> dimensions) {
+  if (!input_shape.has_layout() || !output_shape.has_layout()) {
+    return FailedPrecondition(
+        "Transpose normalization requires input and output shapes to have "
+        "layouts.");
+  }
+
+  // Map non-degenerate input dims to physical major-to-minor indices.
+  const int64_t rank = dimensions.size();
+  absl::InlinedVector<int64_t, 4> in_phys(rank, -1);
+  int64_t num_in_dims = 0;
+  for (int64_t i = rank - 1; i >= 0; --i) {
+    int64_t dim = input_shape.layout().minor_to_major(i);
+    if (input_shape.dimensions(dim) != 1) {
+      in_phys[dim] = num_in_dims++;
+    }
+  }
+
+  // Build dimensions and permutation between physical input and output layouts,
+  // merging dimensions that are consecutive in both physical layouts.
+  // The permutation will have gaps for merged dimensions; we fix them up below.
+  NormalizedTranspose ret;
+  int64_t mergeable_in_dim = -1;
+  for (int64_t i = rank - 1; i >= 0; --i) {
+    int64_t dim = output_shape.layout().minor_to_major(i);
+    int64_t size = output_shape.dimensions(dim);
+    if (size == 1) {
+      continue;
+    }
+    int64_t in_dim = in_phys[dimensions[dim]];
+    if (in_dim == mergeable_in_dim) {
+      ret.dimensions.back() *= size;
+    } else {
+      ret.dimensions.push_back(size);
+      ret.permutation.push_back(in_dim);
+    }
+    mergeable_in_dim = in_dim + 1;
+  }
+
+  // This can only happen when all dimensions are == 1 or the shape is scalar.
+  if (ret.dimensions.empty()) {
+    ret.dimensions = {1};
+    ret.permutation = {0};
+    return ret;
+  }
+
+  // Close the gaps in `ret.permutation` into 0..N-1; merged dimensions will
+  // equal -1 in `in_to_out`.
+  absl::InlinedVector<int64_t, 4> in_to_out(num_in_dims, -1);
+  for (int64_t j = 0; j < ret.permutation.size(); ++j) {
+    in_to_out[ret.permutation[j]] = j;
+  }
+  int64_t next = 0;
+  for (int64_t j : in_to_out) {
+    if (j >= 0) {
+      ret.permutation[j] = next++;
+    }
+  }
+  return ret;
+}
+
 std::optional<TransposeDescription> GetDescriptionForTiledTransposeEmitter(
     const HloInstruction& hero) {
   if (hero.opcode() != HloOpcode::kTranspose) {
     return std::nullopt;
   }
 
-  absl::InlinedVector<int64_t, 3> normalized_permutation;
-  auto normalized_dims_or = ShapeUtil::GetNormalizedLogicalTransposeShape(
-      hero.operand(0)->shape(), hero.shape(), hero.dimensions(),
-      normalized_permutation);
-  if (!normalized_dims_or.ok()) {
+  absl::StatusOr<NormalizedTranspose> normalized =
+      GetNormalizedLogicalTransposeShape(hero.operand(0)->shape(), hero.shape(),
+                                         hero.dimensions());
+  if (!normalized.ok()) {
     return std::nullopt;
   }
-  auto normalized_dims = normalized_dims_or.value();
+  const auto& [normalized_dims, normalized_permutation] = *normalized;
   auto normalized_operand_dims =
       Permute(normalized_dims, InversePermutation(normalized_permutation));
   // A real transpose needs at least 2 transpose dimensions.

@@ -20,6 +20,7 @@ limitations under the License.
 #include <cstdint>
 #include <functional>
 #include <limits>
+#include <numbers>
 #include <string>
 #include <utility>
 #include <vector>
@@ -423,12 +424,16 @@ TEST_F(MathTest, Lgamma) {
       static_cast<float>(std::log(6)),
       static_cast<float>(std::log(24)),
       static_cast<float>(std::log(120)),
-      static_cast<float>(std::log(M_PI) / 2),
-      static_cast<float>(std::log(M_PI) / 2 - std::log(2)),
-      static_cast<float>(std::log(M_PI) / 2 - std::log(4) + std::log(3)),
-      static_cast<float>(std::log(M_PI) / 2 - std::log(3) + std::log(4)),
-      static_cast<float>(std::log(M_PI) / 2 - std::log(105) + std::log(16)),
-      static_cast<float>(std::log(M_PI) / 2 - std::log(10395) + std::log(64))};
+      static_cast<float>(std::log(std::numbers::pi) / 2),
+      static_cast<float>(std::log(std::numbers::pi) / 2 - std::log(2)),
+      static_cast<float>(std::log(std::numbers::pi) / 2 - std::log(4) +
+                         std::log(3)),
+      static_cast<float>(std::log(std::numbers::pi) / 2 - std::log(3) +
+                         std::log(4)),
+      static_cast<float>(std::log(std::numbers::pi) / 2 - std::log(105) +
+                         std::log(16)),
+      static_cast<float>(std::log(std::numbers::pi) / 2 - std::log(10395) +
+                         std::log(64))};
   ComputeAndCompareR1<float>(&builder, expected, {}, ErrorSpec{0.001});
 }
 
@@ -464,16 +469,18 @@ TEST_F(MathTest, Digamma) {
   std::vector<float> expected = {
       static_cast<float>(-euler_mascheroni),
       static_cast<float>(-2 * std::log(2) - euler_mascheroni),
-      static_cast<float>(-M_PI / 2 / std::sqrt(3) - 3 * std::log(3) / 2 -
-                         euler_mascheroni),
-      static_cast<float>(-M_PI / 2 - 3 * std::log(2) - euler_mascheroni),
-      static_cast<float>(-M_PI * std::sqrt(3) / 2 - 2 * std::log(2) -
+      static_cast<float>(-std::numbers::pi / 2 / std::sqrt(3) -
                          3 * std::log(3) / 2 - euler_mascheroni),
-      static_cast<float>(
-          -M_PI / 2 - 4 * std::log(2) -
-          (M_PI + std::log(2 + std::sqrt(2)) - std::log(2 - std::sqrt(2))) /
-              std::sqrt(2) -
-          euler_mascheroni),
+      static_cast<float>(-std::numbers::pi / 2 - 3 * std::log(2) -
+                         euler_mascheroni),
+      static_cast<float>(-std::numbers::pi * std::sqrt(3) / 2 -
+                         2 * std::log(2) - 3 * std::log(3) / 2 -
+                         euler_mascheroni),
+      static_cast<float>(-std::numbers::pi / 2 - 4 * std::log(2) -
+                         (std::numbers::pi + std::log(2 + std::sqrt(2)) -
+                          std::log(2 - std::sqrt(2))) /
+                             std::sqrt(2) -
+                         euler_mascheroni),
       static_cast<float>(1 - euler_mascheroni),
       static_cast<float>(1.5 - euler_mascheroni),
       static_cast<float>(11 / 6.0 - euler_mascheroni),
@@ -484,9 +491,10 @@ TEST_F(MathTest, Digamma) {
 }
 
 TEST_F(MathTest, DigammaPoles) {
-  // digamma has a pole at zero and at every negative integer. The two one-sided
-  // limits agree at zero, so return -inf there (for -0.0 as well); at the
-  // negative integers they disagree, so return nan.
+  // digamma has a pole at zero and at every negative integer. At zero the limit
+  // is -inf from the right and +inf from the left, so the sign of the zero
+  // picks the side; at the negative integers nothing picks a side, so return
+  // nan.
   XlaBuilder builder(TestName());
   auto x = ConstantR1<float>(&builder, {0.0, -0.0, -1.0, -2.0, -10.0, -1.5});
   Digamma(x);
@@ -495,7 +503,7 @@ TEST_F(MathTest, DigammaPoles) {
       0.57721566490153286060651209008240243104215933593992;
   std::vector<float> expected = {
       -std::numeric_limits<float>::infinity(),
-      -std::numeric_limits<float>::infinity(),
+      std::numeric_limits<float>::infinity(),
       std::numeric_limits<float>::quiet_NaN(),
       std::numeric_limits<float>::quiet_NaN(),
       std::numeric_limits<float>::quiet_NaN(),

@@ -55,16 +55,24 @@ class IfrtIrProgramCompiler final
       Client* absl_nonnull client,
       AtomProgramCompilerFactory atom_program_compiler_factory);
 
-  tsl::Future<std::shared_ptr<CompiledIfrtIrProgram>> Compile(
-      std::unique_ptr<Program> program,
-      std::unique_ptr<CompileOptions> options);
-
-  tsl::Future<LoadedExecutableRef> CompileAndLoad(
-      std::unique_ptr<Program> program,
-      std::unique_ptr<CompileOptions> options) override;
+  // Compiles an `IfrtIRProgram` and its outlined atom programs without loading
+  // them onto devices.
+  tsl::Future<ExecutableRef> Compile(std::unique_ptr<Program> program,
+                                     std::unique_ptr<CompileOptions> options);
 
   tsl::Future<ExecutableRef> Compile(
       std::unique_ptr<Program> program, const Topology& topology,
+      std::unique_ptr<CompileOptions> options) override;
+
+  // Compiles an `IfrtIRProgram` and compiles-and-loads its outlined atom
+  // programs onto devices, returning a `CompiledIfrtIrProgram` ready to wrap
+  // in an `IfrtIrLoadedExecutable`.
+  tsl::Future<std::shared_ptr<CompiledIfrtIrProgram>>
+  CompileAndLoadAtomPrograms(std::unique_ptr<Program> program,
+                             std::unique_ptr<CompileOptions> options);
+
+  tsl::Future<LoadedExecutableRef> CompileAndLoad(
+      std::unique_ptr<Program> program,
       std::unique_ptr<CompileOptions> options) override;
 
   absl::Status IsExecutableVersionCompatible(

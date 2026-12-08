@@ -690,7 +690,6 @@ absl::Status ExtendRewrites(
   }
 
   std::string executable_proto_getter = "";
-  std::string thunk_specific_run_impl = "";
   std::string nanort_specific_static_data_setters = "";
   std::string thunk_specific_static_data_setters = "";
   std::string thunk_run_impl_getter = "";

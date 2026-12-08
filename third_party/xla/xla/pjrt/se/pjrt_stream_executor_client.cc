@@ -111,8 +111,8 @@ limitations under the License.
 #include "xla/literal.h"
 #include "xla/mlir_hlo/mhlo/transforms/passes.h"
 #include "xla/pjrt/common_pjrt_client.h"
-#include "xla/pjrt/cpu/cpu_event.h"
 #include "xla/pjrt/cpu/raw_buffer.h"
+#include "xla/pjrt/cpu_event.h"
 #include "xla/pjrt/device_event.h"
 #include "xla/pjrt/device_event_utils.h"
 #include "xla/pjrt/distributed/protocol.pb.h"
@@ -143,11 +143,13 @@ limitations under the License.
 #include "xla/pjrt/se/tracked_device_buffer.h"
 #include "xla/pjrt/semaphore.h"
 #include "xla/pjrt/staging_buffer.h"
+#include "xla/pjrt/swap_raw_buffer.h"
 #include "xla/pjrt/thread_pool_async_work_runner.h"
 #include "xla/pjrt/transpose.h"
 #include "xla/pjrt/utils.h"
 #include "xla/primitive_util.h"
 #include "xla/runtime/device_id.h"
+#include "xla/runtime/logical_device_id.h"
 #include "xla/runtime/process_id.h"
 #include "xla/service/compiler.h"
 #include "xla/service/computation_layout.h"
@@ -177,7 +179,6 @@ limitations under the License.
 #include "xla/util/split_proto/split_executable_and_options_writer.h"
 #include "xla/util/split_proto/split_proto_reader.h"
 #include "xla/xla_data.pb.h"
-#include "tsl/platform/casts.h"
 #include "tsl/platform/context.h"
 #include "tsl/platform/fingerprint.h"
 #include "tsl/platform/mem.h"
@@ -387,6 +388,12 @@ absl::StatusOr<PjRtRawBufferRef> PjRtStreamExecutorRawClient::AllocateRawBuffer(
     PjRtDeviceEventRef allocate_after) {
   CHECK(!allocate_after)
       << "allocate_after is not supported for PjRtStreamExecutorClient.";
+  if (memory_space->memory_kind_id == SwapMemorySpace::kKindId) {
+    ABSL_RETURN_IF_ERROR(
+        GetLocalDeviceState(LocalDeviceId(memory_space->local_device_id))
+            .status());
+    return SwapRawBuffer::Allocate(this, memory_space, on_device_bytes_count);
+  }
   if (memory_space->memory_kind_id == UnpinnedHostMemorySpace::kKindId) {
     return xla::CpuRawBuffer::Allocate(memory_space, on_device_bytes_count,
                                        async_work_runner());
@@ -447,6 +454,10 @@ absl::StatusOr<PjRtRawBufferRef>
 PjRtStreamExecutorRawClient::AllocateRawBufferForExecute(
     PJRT_Memory* memory_space, size_t on_device_bytes_count,
     bool retry_on_oom) {
+  if (memory_space->memory_kind_id == SwapMemorySpace::kKindId) {
+    return absl::InvalidArgumentError(
+        "Cannot allocate swap memory space buffer for execution.");
+  }
   ABSL_ASSIGN_OR_RETURN(
       LocalDeviceState * local_device,
       GetLocalDeviceState(LocalDeviceId(memory_space->local_device_id)));
@@ -459,6 +470,10 @@ absl::StatusOr<
     std::pair<PjRtRawBufferRef, PjRtFulfillAliasRawBufferCallbackRef>>
 PjRtStreamExecutorRawClient::CreateRawBufferChannel(
     PJRT_Memory* memory_space, size_t on_device_bytes_count) {
+  if (memory_space->memory_kind_id == SwapMemorySpace::kKindId) {
+    return absl::InvalidArgumentError(
+        "CreateRawBufferChannel is not supported for swap memory space.");
+  }
   auto buffer_promise = tsl::MakeIndirectAsyncValue();
   ABSL_ASSIGN_OR_RETURN(
       LocalDeviceState * local_device,
@@ -532,14 +547,16 @@ void PjRtStreamExecutorRawClient::MaterializeAllocationEvent(
 
 bool PjRtStreamExecutorRawClient::IsOnCpu(const PJRT_Memory* memory_space) {
   return memory_space->memory_kind_id == PinnedHostMemorySpace::kKindId ||
-         memory_space->memory_kind_id == UnpinnedHostMemorySpace::kKindId;
+         memory_space->memory_kind_id == UnpinnedHostMemorySpace::kKindId ||
+         memory_space->memory_kind_id == SwapMemorySpace::kKindId;
 }
 
 absl::StatusOr<std::pair<PjRtDeviceEventPromiseRef, PjRtDeviceEventRef>>
 PjRtStreamExecutorRawClient::CreateLinkedEventPromise(
     LocalDeviceId local_device_id, int memory_kind_id,
     absl::string_view debug_info) {
-  if (memory_kind_id == UnpinnedHostMemorySpace::kKindId) {
+  if (memory_kind_id == UnpinnedHostMemorySpace::kKindId ||
+      memory_kind_id == SwapMemorySpace::kKindId) {
     tsl::RCReference<tsl::IndirectAsyncValue> definition_event_promise =
         tsl::MakeIndirectAsyncValue();
     PjRtDeviceEventRef definition_event = PjRtDeviceEventRef(
@@ -571,7 +588,8 @@ absl::StatusOr<PjRtDeviceEventRef>
 PjRtStreamExecutorRawClient::CreateDeviceEvent(LocalDeviceId local_device_id,
                                                int memory_kind_id,
                                                Future<> dependency) {
-  if (memory_kind_id == UnpinnedHostMemorySpace::kKindId) {
+  if (memory_kind_id == UnpinnedHostMemorySpace::kKindId ||
+      memory_kind_id == SwapMemorySpace::kKindId) {
     return ToCpuEvent(std::move(dependency));
   }
   auto definition_event = BufferSequencingEvent::Create(async_work_runner());
@@ -635,6 +653,10 @@ absl::StatusOr<PjRtRawBufferRef>
 PjRtStreamExecutorRawClient::ImportForeignMemory(
     PJRT_Memory* memory_space, void* device_ptr, size_t size,
     PjRtOnceCallbackRef on_delete_callback, bool is_mutable) {
+  if (memory_space->memory_kind_id == SwapMemorySpace::kKindId) {
+    return absl::UnimplementedError(
+        "ImportForeignMemory is not supported for swap memory space.");
+  }
   if (memory_space->memory_kind_id == UnpinnedHostMemorySpace::kKindId) {
     return CpuRawBuffer::ImportForeignMemory(
         device_ptr, ToAnyInvocable(std::move(on_delete_callback)), size,
@@ -1493,7 +1515,8 @@ PjRtStreamExecutorRawLoadedExecutable::Execute(
                   ->backend()
                   .eigen_intra_op_thread_pool_device()
             : nullptr);
-    run_options.set_device_assignment(device_assignment.get());
+    run_options.set_device_assignment(device_assignment.get(),
+                                      LogicalDeviceId{replica, partition});
     run_options.set_run_id(run_id);
     run_options.set_rng_seed(seed);
     run_options.set_gpu_executable_run_options(std::move(gpu_run_options));
@@ -2154,7 +2177,7 @@ absl::Status PjRtStreamExecutorExecutableLoadState::Preload(
       .status();
 }
 
-absl::StatusOr<tsl::RCReference<PjRtExecutableLoadState>>
+absl::StatusOr<PjRtExecutableLoadStateRef>
 PjRtStreamExecutorRawClient::MakeLoadState(const LoadOptions& load_options) {
   return tsl::MakeRef<PjRtStreamExecutorExecutableLoadState>(this);
 }

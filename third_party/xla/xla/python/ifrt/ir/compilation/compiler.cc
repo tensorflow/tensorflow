@@ -106,10 +106,24 @@ tsl::Future<ResultT> IfrtIrProgramCompiler::ScheduleCompilation(
   return future;
 }
 
-tsl::Future<std::shared_ptr<CompiledIfrtIrProgram>>
-IfrtIrProgramCompiler::Compile(std::unique_ptr<Program> program,
-                               std::unique_ptr<CompileOptions> options) {
+tsl::Future<ExecutableRef> IfrtIrProgramCompiler::Compile(
+    std::unique_ptr<Program> program, std::unique_ptr<CompileOptions> options) {
   tsl::profiler::TraceMe traceme("IfrtIrProgramCompiler::Compile");
+  return ScheduleCompilation<ExecutableRef>(
+      std::move(program), std::move(options), IfrtIrExecutable::Create);
+}
+
+tsl::Future<ExecutableRef> IfrtIrProgramCompiler::Compile(
+    std::unique_ptr<Program> program, const Topology& topology,
+    std::unique_ptr<CompileOptions> options) {
+  return Compile(std::move(program), std::move(options));
+}
+
+tsl::Future<std::shared_ptr<CompiledIfrtIrProgram>>
+IfrtIrProgramCompiler::CompileAndLoadAtomPrograms(
+    std::unique_ptr<Program> program, std::unique_ptr<CompileOptions> options) {
+  tsl::profiler::TraceMe traceme(
+      "IfrtIrProgramCompiler::CompileAndLoadAtomPrograms");
   return ScheduleCompilation<std::shared_ptr<CompiledIfrtIrProgram>>(
       std::move(program), std::move(options), CompiledIfrtIrProgram::Create);
 }
@@ -121,7 +135,7 @@ tsl::Future<LoadedExecutableRef> IfrtIrProgramCompiler::CompileAndLoad(
   auto [promise, future] = tsl::MakePromise<LoadedExecutableRef>();
   // `client_` outlives all `CompileAndLoad` tasks per `xla::ifrt::Compiler`'s
   // lifetime contract.
-  Compile(std::move(program), std::move(options))
+  CompileAndLoadAtomPrograms(std::move(program), std::move(options))
       .OnReady(WithCurrentUserContext(
           [client = client_, promise = std::move(promise)](
               absl::StatusOr<std::shared_ptr<CompiledIfrtIrProgram>>
@@ -134,14 +148,6 @@ tsl::Future<LoadedExecutableRef> IfrtIrProgramCompiler::CompileAndLoad(
             }
           }));
   return future;
-}
-
-tsl::Future<ExecutableRef> IfrtIrProgramCompiler::Compile(
-    std::unique_ptr<Program> program, const Topology& topology,
-    std::unique_ptr<CompileOptions> options) {
-  tsl::profiler::TraceMe traceme("IfrtIrProgramCompiler::Compile");
-  return ScheduleCompilation<ExecutableRef>(
-      std::move(program), std::move(options), IfrtIrExecutable::Create);
 }
 
 absl::Status IfrtIrProgramCompiler::IsExecutableVersionCompatible(

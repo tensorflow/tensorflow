@@ -87,6 +87,23 @@ const PJRT_ExternalDmaAccess_FunctionTable kBuiltinExternalDmaAccessVtable = {
       *size = info.size;
       return nullptr;
     },
+    /*get_region_id=*/
+    +[](const PJRT_ExternalDmaAccess* access,
+        uint64_t* region_id) -> PJRT_Error* {
+      tsl::AsyncValue* value = BuiltinAccessValue(access);
+      if (value->IsError()) {
+        return pjrt::StatusToPjRtError(value->GetError());
+      }
+      if (!value->IsConcrete()) {
+        return pjrt::StatusToPjRtError(absl::FailedPreconditionError(
+            "PJRT_ExternalDmaAccess get_region_id called before its event is "
+            "ready."));
+      }
+      *region_id = value->get<PjRtRawBufferInterface::ExternalDmaAccess>()
+                       .info()
+                       .region_id;
+      return nullptr;
+    },
 };
 
 ABSL_ATTRIBUTE_NO_SANITIZE_CFI void DestroyCApiExternalDmaAccess(
@@ -98,6 +115,11 @@ ABSL_ATTRIBUTE_NO_SANITIZE_CFI PJRT_Error* GetCApiExternalDmaAccessInfo(
     const PJRT_ExternalDmaAccess* access, int* fd, uint64_t* offset,
     uint64_t* size) {
   return access->vtable->get_info(access, fd, offset, size);
+}
+
+ABSL_ATTRIBUTE_NO_SANITIZE_CFI PJRT_Error* GetCApiExternalDmaAccessRegionId(
+    const PJRT_ExternalDmaAccess* access, uint64_t* region_id) {
+  return access->vtable->get_region_id(access, region_id);
 }
 
 ABSL_ATTRIBUTE_NO_SANITIZE_CFI void InvokeAllocationEventCallback(
@@ -607,6 +629,18 @@ PjRtRawBufferInterface::AcquireExternalDmaAccess() {
       DestroyCApiExternalDmaAccess(&c_access);
       result.SetError(pjrt::PjrtErrorToStatus(error));
       return;
+    }
+    if (c_access.vtable->struct_size >=
+            PJRT_STRUCT_SIZE(PJRT_ExternalDmaAccess_FunctionTable,
+                             get_region_id) &&
+        c_access.vtable->get_region_id != nullptr) {
+      if (PJRT_Error* error =
+              GetCApiExternalDmaAccessRegionId(&c_access, &info.region_id);
+          error != nullptr) {
+        DestroyCApiExternalDmaAccess(&c_access);
+        result.SetError(pjrt::PjrtErrorToStatus(error));
+        return;
+      }
     }
     result.emplace(info, c_access);
   });

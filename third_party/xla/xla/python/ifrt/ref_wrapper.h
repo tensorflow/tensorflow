@@ -84,35 +84,14 @@ class ABSL_NULLABILITY_COMPATIBLE RCReferenceWrapper {
            (ref_ != nullptr && other.ref_ != nullptr && *ref_ == *other.ref_);
   }
 
-  bool operator!=(const RCReferenceWrapper& other) const {
-    return !(*this == other);
-  }
-
   template <typename U>
   bool operator==(const RCReferenceWrapper<U>& other) const {
     return ref_ == other.ref_ ||
            (ref_ != nullptr && other.ref_ != nullptr && *ref_ == *other.ref_);
   }
 
-  template <typename U>
-  bool operator!=(const RCReferenceWrapper<U>& other) const {
-    return !(*this == other);
-  }
-
   friend bool operator==(const RCReferenceWrapper& wrapper, std::nullptr_t) {
     return wrapper.ref_ == nullptr;
-  }
-
-  friend bool operator==(std::nullptr_t, const RCReferenceWrapper& wrapper) {
-    return wrapper.ref_ == nullptr;
-  }
-
-  friend bool operator!=(const RCReferenceWrapper& wrapper, std::nullptr_t) {
-    return wrapper.ref_ != nullptr;
-  }
-
-  friend bool operator!=(std::nullptr_t, const RCReferenceWrapper& wrapper) {
-    return wrapper.ref_ != nullptr;
   }
 
   template <typename Sink>

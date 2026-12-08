@@ -43,8 +43,8 @@ namespace xla::ffi {
 template <typename OutputVariant, typename... InputTypes>
 static OutputVariant Convert(std::variant<InputTypes...> input) {
   return std::visit(
-      [](auto&& value) -> OutputVariant {
-        return std::forward<decltype(value)>(value);
+      []<typename T>(T&& value) -> OutputVariant {
+        return std::forward<T>(value);
       },
       std::move(input));
 }
@@ -276,8 +276,7 @@ absl::StatusOr<Attribute> Attribute::FromProto(const AttributeProto& proto) {
 xla::ffi::AttributeProto Attribute::ToProto() const {
   AttributeProto proto;
   std::visit(
-      [&](auto&& value) {
-        using U = std::decay_t<decltype(value)>;
+      [&]<typename U>(const U& value) {
         if constexpr (std::is_same_v<U, Scalar>) {
           *proto.mutable_scalar() = value.ToProto();
         } else if constexpr (std::is_same_v<U, Array>) {
@@ -297,8 +296,7 @@ xla::ffi::AttributeProto Attribute::ToProto() const {
 ScalarProto Scalar::ToProto() const {
   ScalarProto proto;
   std::visit(
-      [&](auto&& value) {
-        using U = std::decay_t<decltype(value)>;
+      [&]<typename U>(const U& value) {
         if constexpr (std::is_same_v<U, bool>) {
           proto.set_b(value);
         } else if constexpr (std::is_same_v<U, int8_t>) {
@@ -377,8 +375,7 @@ absl::StatusOr<Scalar> Scalar::FromProto(const ScalarProto& proto) {
 ArrayProto Array::ToProto() const {
   ArrayProto proto;
   std::visit(
-      [&](auto&& value) {
-        using U = std::decay_t<decltype(value)>;
+      [&]<typename U>(const U& value) {
         if constexpr (std::is_same_v<U, std::vector<int8_t>>) {
           proto.mutable_i8()->mutable_values()->Assign(value.begin(),
                                                        value.end());
@@ -473,8 +470,7 @@ absl::StatusOr<Array> Array::FromProto(const ArrayProto& proto) {
 FlatAttributeProto FlatAttribute::ToProto() const {
   FlatAttributeProto proto;
   std::visit(
-      [&](auto&& value) {
-        using U = std::decay_t<decltype(value)>;
+      [&]<typename U>(const U& value) {
         if constexpr (std::is_same_v<U, Scalar>) {
           *proto.mutable_scalar() = value.ToProto();
         } else if constexpr (std::is_same_v<U, Array>) {

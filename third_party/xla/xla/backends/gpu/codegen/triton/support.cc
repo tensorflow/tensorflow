@@ -256,12 +256,6 @@ CodegenDecision IsTritonSupportedConversion(
     return error_message("Unsupported 4-bit integer output type.");
   }
 
-  // TODO(b/480995909): Remove this once JAX does not rely on convert from
-  // PRED to U8 not clamping the value to the [0, 1] range.
-  if (input == PRED && output == U8) {
-    return error_message("Unsupported PRED to U8 conversion.");
-  }
-
   // A no-op conversion only moves data around.
   if (input == output) {
     return IsTritonSupportedDataTypeForOpcode(input, HloOpcode::kCopy,
@@ -889,16 +883,6 @@ CodegenDecision IsTritonSupportedConcatenate(
   if (concat.shape().element_type() == S4) {
     return CodegenDecision::Forbid("S4 is not supported.");
   }
-  // Triton emitter requires concatenate operands to be aligned to the tile size
-  // to avoid tiles straddling operand boundaries. Since we don't know the
-  // concrete tile size yet, we enforce divisibility by a minimum reasonable
-  // tile size (8 for block-level fusions; GemmFusion and PriorityFusion enforce
-  // 64).
-  constexpr int64_t kMinConcatFragmentSize = 8;
-  if (!IsConcatenateAligned(concat, kMinConcatFragmentSize)) {
-    return CodegenDecision::Forbid(
-        "Concatenate operand is not aligned for tiling.");
-  }
   return CodegenDecision::Allow();
 }
 
@@ -910,11 +894,15 @@ CodegenDecision IsTritonSupportedDynamicSlice(
       case S16:
       case S32:
       case S64:
+      case U8:
+      case U16:
+      case U32:
+      case U64:
         break;  // supported
       default:
         return CodegenDecision::Forbid(
-            "Dynamic slice is only supported with S8, S16, S32, or S64 "
-            "offsets.");
+            "Dynamic slice is only supported with S8, S16, S32, S64, U8, U16, "
+            "U32, or U64 offsets.");
     }
   }
   return CodegenDecision(instr.shape().element_type() != S4,
@@ -1154,6 +1142,22 @@ CodegenDecision IsTritonSupportedInstruction(
                           " ",
                           (decision.IsAllowed() ? "yes" : decision.Explain()));
   return decision;
+}
+
+CodegenDecision IsTritonSupportedInstructionForFusion(
+    const HloInstruction& instr, const se::GpuComputeCapability& gpu_version) {
+  // TODO(b/593322743): Remove this filter once PriorityFusion compile-time
+  // scaling is improved. Verify b/592705587 (no compile-time/memory blowup on
+  // Threefry dropout + Triton softmax fusions) before removing. Shift ops
+  // remain supported by `IsTritonSupportedInstruction` so ConfigAssigner can
+  // still select the block-level backend for fusions containing shifts.
+  if (HloPredicateIsOp<HloOpcode::kShiftLeft, HloOpcode::kShiftRightArithmetic,
+                       HloOpcode::kShiftRightLogical>(&instr)) {
+    return CodegenDecision::Forbid(
+        "Shift ops are temporarily disallowed during Triton fusion due to "
+        "PriorityFusion compile-time regressions.");
+  }
+  return IsTritonSupportedInstruction(instr, gpu_version);
 }
 
 CodegenDecision IsTritonSupportedComputation(

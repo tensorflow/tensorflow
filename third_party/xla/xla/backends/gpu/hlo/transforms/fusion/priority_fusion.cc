@@ -880,7 +880,7 @@ class PriorityFusionQueue {
         return CodegenDecision::Forbid(
             "Concatenate operand is not aligned for tiling in PriorityFusion.");
       }
-      return IsTritonSupportedInstruction(
+      return IsTritonSupportedInstructionForFusion(
           instr, device_info_->gpu_compute_capability());
     };
 

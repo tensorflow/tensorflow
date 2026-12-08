@@ -378,7 +378,7 @@ absl::StatusOr<std::unique_ptr<PjRtLoadedExecutable>> Compile(
 // Ahead-of-time compilation using the PjRtTopologyDescription that's passed
 // instead of using the registered topology. This enables reproduction of
 // compilation based on captured information.
-absl::StatusOr<std::unique_ptr<PjRtExecutable>> Compile(
+absl::StatusOr<PjRtExecutableRef> Compile(
     PjRtClient& client, HloModule* hlo_module,
     const PreprocessingOptions& preproc_options,
     const CompileOptions& compile_options,

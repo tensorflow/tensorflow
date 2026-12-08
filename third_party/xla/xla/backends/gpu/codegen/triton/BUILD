@@ -48,6 +48,7 @@ cc_library(
         "//xla/backends/gpu/runtime:custom_kernel_thunk",
         "//xla/backends/gpu/runtime:gpu_constants",
         "//xla/backends/gpu/runtime:thunk",
+        "//xla/backends/gpu/thunk_emitter:kernel_reuse_cache",
         "//xla/backends/gpu/thunk_emitter:thunk_emitter_context",
         "//xla/codegen:llvm_kernel_source",
         "//xla/codegen/emitters:computation_fingerprint",
@@ -57,7 +58,6 @@ cc_library(
         "//xla/hlo/utils:hlo_traversal",
         "//xla/service/gpu:backend_configs_cc",
         "//xla/service/gpu:ir_emission_utils",
-        "//xla/service/gpu:kernel_reuse_cache",
         "//xla/service/gpu:launch_dimensions",
         "//xla/stream_executor:device_description",
         "//xla/stream_executor:launch_dim",
@@ -77,6 +77,7 @@ cc_library(
         "@llvm-project//llvm:TargetParser",
         "@llvm-project//mlir:IR",
         "@llvm-project//mlir:Support",
+        "@tsl//tsl/platform:protobuf",
     ],
 )
 
@@ -87,21 +88,27 @@ xla_cc_test(
     deps = [
         ":fusion",
         "//xla/backends/core:mlir_context_pool",
+        "//xla/backends/cpu:target_machine_options",
         "//xla/backends/gpu/codegen:fusion_emitter",
         "//xla/backends/gpu/codegen:fusions",
         "//xla/backends/gpu/codegen:kernel_compiler",
         "//xla/backends/gpu/codegen/emitters:mlir_kernel_emitter",
         "//xla/backends/gpu/hlo/analysis:hlo_fusion_analysis",
+        "//xla/backends/gpu/target_config",
+        "//xla/backends/gpu/thunk_emitter:thunk_emitter_context",
         "//xla/hlo/ir:hlo",
         "//xla/hlo/testlib:hlo_hardware_independent_test_base",
+        "//xla/service:gpu_topology",
         "//xla/service/gpu:gpu_device_info_for_tests",
         "//xla/service/gpu:target_constants",
         "//xla/stream_executor:device_description",
+        "//xla/stream_executor:device_description_proto_cc",
         "//xla/stream_executor:launch_dim",
         "//xla/tests:xla_internal_test_main",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_matchers",
         "@com_google_googletest//:gtest",
+        "@llvm-project//llvm:TargetParser",
         "@llvm-project//mlir:IR",
     ],
 )
@@ -305,6 +312,7 @@ cc_library(
         "@com_google_absl//absl/log",
         "@com_google_absl//absl/log:check",
         "@com_google_absl//absl/log:vlog_is_on",
+        "@com_google_absl//absl/numeric:bits",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/status:statusor",
@@ -349,6 +357,8 @@ cc_library(
 xla_test(
     name = "triton_gemm_fusion_test",
     srcs = ["triton_gemm_fusion_test.cc"],
+    # HeapLeakChecker spinlock contention makes tests much slower.
+    args = if_google(["--heap_check="]),
     backends = [
         "a100",
         "h100",

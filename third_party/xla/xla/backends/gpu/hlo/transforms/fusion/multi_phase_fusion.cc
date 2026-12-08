@@ -60,6 +60,16 @@ namespace {
 // parameter space limit.
 constexpr int64_t kMaxKernelArgs = 256;
 
+// Maximum input size (in bytes) of the hero reduction in a `kReduction` stage.
+// Larger reductions are left unfused so the downstream `ConfigAssignerPass` can
+// pick tiled Triton codegen, if beneficial. This is a stop-gap solution to
+// avoid regressions.
+// TODO(b/480040242): Remove this stop-gap after doing the following:
+// * Move this pass (MultiPhaseFusion) after the ConfigAssignerPass, such that
+//   Triton is selected when beneficial and only then.
+// * Support Triton sub-kernels in multi-phase fusion.
+constexpr int64_t kMaxReductionInputBytes = 256 * 1024;
+
 // Tracks the stages, deduplicated external operands, and root-tuple output
 // count (both intermediate phase buffers and final outputs) of a candidate
 // multi-phase fusion DAG under construction.
@@ -96,7 +106,8 @@ HloInstruction* FindProducerStage(
 // Whether `instr` is a native MLIR fusion (`kLoop`, `kReduction`,
 // `kTranspose`, `kConcatenate`, or an unfused op that `FusionWrapper` would
 // wrap as one) without side effects, aliasing, or control dependencies whose
-// grid fits in one cluster.
+// grid fits in one cluster and reductions stay within
+// `kMaxReductionInputBytes`.
 bool IsEligibleStage(const HloInstruction* instr, FusionWrapper& fusion_wrapper,
                      const se::DeviceDescription& device_info) {
   if (!HasValidStageOutputShape(instr->shape()) || instr->IsDead() ||
@@ -118,6 +129,13 @@ bool IsEligibleStage(const HloInstruction* instr, FusionWrapper& fusion_wrapper,
   if (fusion_info.GetCopyFusion().has_value() ||
       (IsDynamicUpdateSliceFusion(analysis.fusion_spec()) &&
        fusion_info.CanEmitDynamicUpdateSliceInPlace())) {
+    return false;
+  }
+  if (analysis.emitter_fusion_kind() ==
+          HloFusionAnalysis::EmitterFusionKind::kReduction &&
+      ShapeUtil::ByteSizeOfElements(
+          analysis.FindHeroReduction()->operand(0)->shape()) >
+          kMaxReductionInputBytes) {
     return false;
   }
 

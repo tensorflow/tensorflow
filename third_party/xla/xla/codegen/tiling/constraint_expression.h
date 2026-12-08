@@ -96,9 +96,10 @@ class ConstraintExpression {
   }
 
   // Returns `true` if the constraint expression is satisfied by the provided
-  // dim_values, and `false` otherwise.  The caller is responsible for ensuring
-  // that the number of provided dim_values is sufficient to verify the
-  // constraints.
+  // `dim_values`, and `false` otherwise. Constraints whose evaluation is
+  // undefined (e.g., division/modulo by zero or overflow) are treated as
+  // unsatisfied. The caller is responsible for ensuring that the number of
+  // provided `dim_values` is sufficient to verify the constraints.
   bool IsSatisfiedBy(absl::Span<const int64_t> dim_values) const;
 
   // Prints unsatisfied constraints which are not satisfied by the provided

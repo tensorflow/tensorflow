@@ -14,6 +14,7 @@
 # ============================================================================
 
 load("@rules_ml_toolchain//cc/sanitizers:sanitizer_wrapper.bzl", "sanitizer_wrapper")
+load("@rules_python//python:defs.bzl", "py_binary", "py_library", "py_test")
 load("@rules_shell//shell:sh_binary.bzl", "sh_binary")
 
 package(
@@ -72,4 +73,22 @@ sanitizer_wrapper(
     tsan_ignore_list = ":tsan_ignore_list.txt",
     tsan_options = "halt_on_error=1:exitcode=66:history_size=7:ignore_noninstrumented_modules=1",
     visibility = ["//visibility:public"],
+)
+
+py_library(
+    name = "bb_rbe_credential_helper_lib",
+    srcs = ["bb_rbe_credential_helper.py"],
+)
+
+py_binary(
+    name = "bb_rbe_credential_helper",
+    srcs = ["bb_rbe_credential_helper.py"],
+    main = "bb_rbe_credential_helper.py",
+    deps = [":bb_rbe_credential_helper_lib"],
+)
+
+py_test(
+    name = "bb_rbe_credential_helper_test",
+    srcs = ["bb_rbe_credential_helper_test.py"],
+    deps = [":bb_rbe_credential_helper_lib"],
 )

@@ -25,6 +25,7 @@ namespace xla {
 namespace exhaustive_op_test {
 
 template <PrimitiveType T, size_t N>
+  requires(N == 1 || N == 2)
 /* static */ typename ExhaustiveOpTestTraits<T, N>::ErrorSpecGen
 ExhaustiveOpTestTraits<T, N>::FallbackErrorSpecGen() {
   if constexpr (N == 1) {

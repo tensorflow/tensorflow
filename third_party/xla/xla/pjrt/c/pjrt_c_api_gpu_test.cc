@@ -199,6 +199,26 @@ TEST_F(PjrtCApiGpuTest, CreateViewOfDeviceBuffer) {
   EXPECT_TRUE(xla::LiteralTestUtil::Equal(
       xla::LiteralUtil::CreateR1<float>(float_data), *literal));
 }
+
+TEST_F(PjrtCApiGpuTest, DeviceGetAttributesIncludesDmaBufSupported) {
+  ASSERT_GE(client_->addressable_devices.size(), 1);
+  PJRT_Device_GetAttributes_Args args;
+  args.struct_size = PJRT_Device_GetAttributes_Args_STRUCT_SIZE;
+  args.extension_start = nullptr;
+  args.device = client_->addressable_devices[0];
+  PJRT_Error* const error = api_->PJRT_Device_GetAttributes(&args);
+  ASSERT_THAT(error, IsNull()) << GetErrorMessage(error, api_);
+  absl::Cleanup delete_attrs = [&] {
+    args.attributes_deleter(args.device_attributes);
+  };
+
+  absl::flat_hash_map<std::string, xla::PjRtValueType> attributes =
+      ConvertFromPjRtNamedValueList(args.attributes, args.num_attributes);
+  const auto it = attributes.find("dma_buf_supported");
+  ASSERT_NE(it, attributes.end());
+  EXPECT_NE(std::get_if<bool>(&it->second), nullptr);
+}
+
 class PjrtCApiGpuTransferManagerTest : public PjrtCApiGpuTest {
  public:
   ~PjrtCApiGpuTransferManagerTest() override {

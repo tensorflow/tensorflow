@@ -34,19 +34,13 @@ limitations under the License.
 #include "xla/service/compiler.h"
 #include "xla/service/cpu/cpu_aot_compilation_result.h"
 #include "xla/service/cpu/executable.pb.h"
-#include "xla/service/cpu/thunk_emitter.h"
 #include "xla/service/executable.h"
 #include "xla/service/hlo.pb.h"
 #include "xla/service/hlo_cost_analysis.h"
-#include "xla/service/hlo_profile_printer_data.pb.h"
 #include "xla/service/llvm_compiler.h"
 #include "xla/stream_executor/platform.h"
 #include "xla/stream_executor/stream_executor.h"
 #include "xla/util.h"
-
-namespace mlir {
-class DialectRegistry;
-}  // namespace mlir
 
 namespace tsl {
 class Executor;
@@ -124,8 +118,7 @@ class CpuCompiler : public LLVMCompiler {
       const CompileOptions& compile_options);
 
   absl::StatusOr<std::unique_ptr<CpuExecutable>> CompileCpuExecutable(
-      std::unique_ptr<HloModule> module,
-      const ThunkEmitter::Options& thunk_emitter_options,
+      std::unique_ptr<HloModule> module, bool is_aot_compilation,
       std::unique_ptr<IrCompiler> ir_compiler,
       const llvm::PICLevel::Level& pic_level = llvm::PICLevel::NotPIC,
       const llvm::PIELevel::Level& pie_level = llvm::PIELevel::Default);

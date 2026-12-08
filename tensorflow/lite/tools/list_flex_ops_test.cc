@@ -143,7 +143,6 @@ TEST_F(FlexOpsListTest, TestOpNameEmpty) {
       "op: \"\""
       "input: [ \"b\", \"c\" ]"
       "attr: { key: \"T\" value: { type: DT_FLOAT } }";
-  std::string random_fieldname = "random string";
   FlexOpModel max_model("FlexAdd", {TensorType_FLOAT32, {3, 1, 2, 2}},
                         {TensorType_FLOAT32, {3, 1, 2, 1}}, TensorType_FLOAT32,
                         CreateFlexCustomOptions(nodedef_raw_str));

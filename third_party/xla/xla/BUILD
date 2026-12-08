@@ -58,6 +58,7 @@ filegroup(
     srcs = [
         "executable_run_options.h",
         "types.h",
+        "//xla/runtime:logical_device_id.h",
     ],
     visibility = internal_visibility([":friends"]),
 )
@@ -1034,6 +1035,7 @@ cc_library(
     compatible_with = get_compatible_with_portable(),
     visibility = ["//visibility:public"],
     deps = [
+        "//xla/runtime:logical_device_id",
         "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/status:statusor",
     ],
@@ -1508,6 +1510,12 @@ cc_library(
     srcs = ["side_effect_util.cc"],
     hdrs = ["side_effect_util.h"],
     visibility = internal_visibility([":friends"]),
+    deps = [
+        "@com_google_absl//absl/base:no_destructor",
+        "@com_google_absl//absl/container:flat_hash_set",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/types:span",
+    ],
 )
 
 cc_library(
@@ -1743,14 +1751,24 @@ xla_cc_test(
 )
 
 bzl_library(
+    name = "lit_rules_bzl",
+    srcs = ["lit_rules.bzl"],
+    visibility = ["//visibility:private"],
+    deps = [
+        "@rules_cc//cc/common",  # copybara:comment
+        # copybara:uncomment "@rules_cc//cc/common:cc_info",
+        "@bazel_skylib//lib:paths",
+    ],
+)
+
+bzl_library(
     name = "lit_bzl",
     srcs = ["lit.bzl"],
     deps = [
+        ":lit_rules_bzl",
         ":native_test_bzl",
         ":platform_native_rule_bzl",
         "//xla/tests:build_defs_bzl",
-        "@rules_cc//cc/common",  # copybara:comment
-        # copybara:uncomment "@rules_cc//cc/common:cc_info",
         # copybara:uncomment "@rules_python//python:defs_bzl",
         "@bazel_skylib//lib:paths",
         "//xla/tsl:package_groups_bzl",

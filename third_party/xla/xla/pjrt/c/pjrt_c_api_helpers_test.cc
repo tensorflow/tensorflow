@@ -231,7 +231,7 @@ TEST(PjRtCApiHelperTest, GetXlaPluginCAttributes) {
     auto [_, did_not_exist_yet] = map.insert({nv.name, &nv});
     EXPECT_TRUE(did_not_exist_yet);
   }
-  EXPECT_TRUE(map.find("xla_version") != map.end());
+  EXPECT_TRUE(map.contains("xla_version"));
   PJRT_NamedValue* current = map["stablehlo_current_version"];
   mlir::vhlo::Version current_version =
       mlir::vhlo::Version::getCurrentVersion();

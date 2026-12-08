@@ -19,6 +19,8 @@ limitations under the License.
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -295,6 +297,53 @@ TfLiteStatus DefineSdpaDot(TfLiteContext* context, ynn_subgraph_t subgraph,
   return kTfLiteOk;
 }
 
+bool ParseFiniteFloatAttr(const flexbuffers::Map& flexbuffer_map,
+                          const char* key, float* value_out,
+                          bool* specified_out = nullptr) {
+  const flexbuffers::Reference ref = flexbuffer_map[key];
+  if (ref.IsNull()) {
+    if (specified_out != nullptr) {
+      *specified_out = false;
+    }
+    return true;
+  }
+  if (!ref.IsNumeric()) {
+    return false;
+  }
+  const double value = ref.AsDouble();
+  if (!std::isfinite(value) ||
+      std::abs(value) >
+          static_cast<double>(std::numeric_limits<float>::max())) {
+    return false;
+  }
+  if (value_out != nullptr) {
+    *value_out = static_cast<float>(value);
+  }
+  if (specified_out != nullptr) {
+    *specified_out = true;
+  }
+  return true;
+}
+
+struct SdpaAttributes {
+  float scale = 1.0f;
+  bool scale_specified = false;
+  float logit_cap = 0.0f;
+  bool has_logit_cap = false;
+};
+
+std::optional<SdpaAttributes> ParseSdpaAttributes(
+    const flexbuffers::Map& flexbuffer_map) {
+  SdpaAttributes attrs;
+  if (!ParseFiniteFloatAttr(flexbuffer_map, "scale", &attrs.scale,
+                            &attrs.scale_specified) ||
+      !ParseFiniteFloatAttr(flexbuffer_map, "logit_cap", &attrs.logit_cap)) {
+    return std::nullopt;
+  }
+  attrs.has_logit_cap = attrs.logit_cap > 0.0f;
+  return attrs;
+}
+
 }  // namespace
 
 bool IsSdpa(const TfLiteRegistration* registration, const TfLiteNode* node) {
@@ -328,6 +377,10 @@ TfLiteStatus IsSdpaSupported(const TfLiteRegistration* registration,
                              const TfLiteNode* node, TfLiteContext* context,
                              const TfLiteYNNPackDelegateOptions& options) {
   TF_LITE_ENSURE(context, IsSdpa(registration, node));
+  const std::optional<flexbuffers::Map> flexbuffer_map =
+      GetFlexBufferMap(registration, node);
+  TF_LITE_ENSURE(context, flexbuffer_map.has_value());
+  TF_LITE_ENSURE(context, ParseSdpaAttributes(*flexbuffer_map).has_value());
   TF_LITE_ENSURE(context, node->inputs->size >= 3);
   TF_LITE_ENSURE_EQ(context, node->outputs->size, 1);
 
@@ -479,15 +532,14 @@ TfLiteStatus DefineSdpaNode(TfLiteContext* context, ynn_subgraph_t subgraph,
     }
   }
 
-  float scale_val = 1.0f;
-  bool scale_specified = false;
-  const flexbuffers::Map flexbuffer_map = GetFlexBufferMap(node);
-  if (!flexbuffer_map["scale"].IsNull()) {
-    scale_val = flexbuffer_map["scale"].AsFloat();
-    scale_specified = true;
-  }
+  const std::optional<flexbuffers::Map> flexbuffer_map = GetFlexBufferMap(node);
+  TF_LITE_ENSURE(context, flexbuffer_map.has_value());
+  const std::optional<SdpaAttributes> sdpa_attrs =
+      ParseSdpaAttributes(*flexbuffer_map);
+  TF_LITE_ENSURE(context, sdpa_attrs.has_value());
 
-  if (!scale_specified) {
+  float scale_val = sdpa_attrs->scale;
+  if (!sdpa_attrs->scale_specified) {
     if (is_seq_major) {
       scale_val = 1.0f / std::sqrt(static_cast<float>(q_tensor.dims->data[3]));
     } else {
@@ -495,12 +547,8 @@ TfLiteStatus DefineSdpaNode(TfLiteContext* context, ynn_subgraph_t subgraph,
     }
   }
 
-  float logit_cap_val = 0.0f;
-  bool has_logit_cap = false;
-  if (!flexbuffer_map["logit_cap"].IsNull()) {
-    logit_cap_val = flexbuffer_map["logit_cap"].AsFloat();
-    has_logit_cap = logit_cap_val > 0.0f;
-  }
+  const float logit_cap_val = sdpa_attrs->logit_cap;
+  const bool has_logit_cap = sdpa_attrs->has_logit_cap;
 
   const int k_seq_axis = is_seq_major ? 1 : 2;
   const int v_seq_axis = is_seq_major ? 1 : 3;

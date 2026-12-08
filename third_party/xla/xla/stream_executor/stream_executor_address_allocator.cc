@@ -111,7 +111,7 @@ absl::StatusOr<Stream*> StreamExecutorAddressAllocator::GetStream(
   ABSL_ASSIGN_OR_RETURN(StreamExecutor * executor,
                    GetStreamExecutor(device_ordinal));
   absl::MutexLock lock(mutex_);
-  if (!streams_.count(device_ordinal)) {
+  if (!streams_.contains(device_ordinal)) {
     ABSL_ASSIGN_OR_RETURN(auto stream, executor->CreateStream());
     auto stream_ptr = stream.get();
     stream_ptr->SetName("StreamExecutorAddressAllocator");

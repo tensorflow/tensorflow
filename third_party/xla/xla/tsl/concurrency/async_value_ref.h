@@ -18,6 +18,7 @@ limitations under the License.
 
 #include <algorithm>
 #include <atomic>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -152,8 +153,8 @@ class AsyncValueRef {
   explicit AsyncValueRef(RCReference<AsyncValue> value)
       : value_(std::move(value)) {}
 
-  template <typename Derived,
-            internal::DerivedFrom<Derived, AsyncValue>* = nullptr>
+  template <typename Derived>
+    requires internal::DerivedFrom<Derived, AsyncValue>
   explicit AsyncValueRef(RCReference<Derived> value)
       : AsyncValueRef(RCReference<AsyncValue>(std::move(value))) {}
 
@@ -163,14 +164,15 @@ class AsyncValueRef {
   // Support implicit construction from immediate `Status` error convertible to
   // `absl::Status` (only if payload type is not `absl::Status`, because
   // otherwise it is ambiguous, is it an error or a concrete payload).
-  template <typename Status,
-            std::enable_if_t<std::is_convertible_v<Status, absl::Status> &&
-                             !std::is_same_v<T, absl::Status>>* = nullptr>
+  template <typename Status>
+    requires(std::is_convertible_v<Status, absl::Status> &&
+             !std::same_as<T, absl::Status>)
   AsyncValueRef(Status&& status)  // NOLINT
       : AsyncValueRef(MakeErrorAsyncValueRef(std::forward<Status>(status))) {}
 
   // Support implicit conversion from an async value of a derived type.
-  template <typename Derived, internal::DerivedFrom<Derived, T>* = nullptr>
+  template <typename Derived>
+    requires internal::DerivedFrom<Derived, T>
   AsyncValueRef(AsyncValueRef<Derived> derived)  // NOLINT
       : value_(derived.ReleaseRCRef()) {}
 
@@ -197,12 +199,14 @@ class AsyncValueRef {
 
   // Return the stored value as a derived type. The AsyncValueRef must be
   // available.
-  template <typename Derived, internal::DerivedFrom<Derived, T>* = nullptr>
+  template <typename Derived>
+    requires internal::DerivedFrom<Derived, T>
   Derived& get() const {
     return value_->get<Derived>();
   }
 
-  template <typename Derived, internal::DerivedFrom<Derived, T>* = nullptr>
+  template <typename Derived>
+    requires internal::DerivedFrom<Derived, T>
   bool Isa() const {
     // Isa is successful if:
     //   (1) This is no-op cast even if concrete payload has different type.
@@ -233,38 +237,44 @@ class AsyncValueRef {
                       value_->IsType<DummyValueForErrorAsyncValue>());  // (3)
   }
 
-  template <typename Derived, internal::DerivedFrom<Derived, T>* = nullptr>
+  template <typename Derived>
+    requires internal::DerivedFrom<Derived, T>
   AsyncValueRef<Derived> Cast() const& {
     DCHECK(DynCast<Derived>()) << "Illegal async value cast";
     return AsyncValueRef<Derived>(value_);
   }
 
-  template <typename Derived, internal::DerivedFrom<Derived, T>* = nullptr>
+  template <typename Derived>
+    requires internal::DerivedFrom<Derived, T>
   AsyncValueRef<Derived> Cast() && {
     DCHECK(Isa<Derived>()) << "Illegal async value cast";
     return AsyncValueRef<Derived>(std::move(value_));
   }
 
-  template <typename Derived, internal::DerivedFrom<Derived, T>* = nullptr>
+  template <typename Derived>
+    requires internal::DerivedFrom<Derived, T>
   AsyncValueRef<Derived> DynCast() const& {
     DCHECK(value_) << "Async value must be not null";
     return Isa<Derived>() ? AsyncValueRef<Derived>(value_)
                           : AsyncValueRef<Derived>(nullptr);
   }
 
-  template <typename Derived, internal::DerivedFrom<Derived, T>* = nullptr>
+  template <typename Derived>
+    requires internal::DerivedFrom<Derived, T>
   AsyncValueRef<Derived> DynCast() && {
     DCHECK(value_) << "Async value must be not null";
     return Isa<Derived>() ? AsyncValueRef<Derived>(std::move(value_))
                           : AsyncValueRef<Derived>(nullptr);
   }
 
-  template <typename Derived, internal::DerivedFrom<Derived, T>* = nullptr>
+  template <typename Derived>
+    requires internal::DerivedFrom<Derived, T>
   AsyncValueRef<Derived> DynCastOrNull() const& {
     return value_ ? DynCast<Derived>() : AsyncValueRef<Derived>(nullptr);
   }
 
-  template <typename Derived, internal::DerivedFrom<Derived, T>* = nullptr>
+  template <typename Derived>
+    requires internal::DerivedFrom<Derived, T>
   AsyncValueRef<Derived> DynCastOrNull() && {
     return value_ ? std::move(*this).template DynCast<Derived>()
                   : AsyncValueRef<Derived>(nullptr);
@@ -420,44 +430,11 @@ class AsyncValueRef {
 // the lifetime of the underlying value if needed.
 template <typename T>
 class AsyncValuePtr {
-  // Wait for async value availability: AndThen([] {})
-  template <typename Waiter>
-  using SimpleWaiter = std::enable_if_t<std::is_invocable_v<Waiter>>;
-
-  // Wait for async value status and value: AndThen([](absl::StatusOr<T*>) {})
-  template <typename Waiter>
-  using StatusOrWaiter =
-      std::enable_if_t<std::is_invocable_v<Waiter, absl::StatusOr<T*>>>;
-
-  // Wait for async value status: AndThen([](absl::Status) {})
-  //
-  // IMPORTANT: We disable this type of AndThen callback if the payload type is
-  // absl::Status because it is ambiguous and confusing: error can be an async
-  // value error or a concrete payload of a completed async value. Users should
-  // use other types of callbacks to disambiguate the provenance of status.
-  template <typename Waiter>
-  using StatusWaiter =
-      std::enable_if_t<(std::is_invocable_v<Waiter, absl::Status> &&
-                        !std::is_invocable_v<Waiter, absl::StatusOr<T*>> &&
-                        !internal::is_status_v<T>)>;
-
-  // Map async value of type `T` to an async value of type `R`.
-  template <typename R, typename F, typename U = std::invoke_result_t<F, T&>>
-  using MapFunctor = std::enable_if_t<std::is_constructible_v<R, U>>;
-
-  // Try map async value of type `T` to an async value of type `R`.
-  template <typename R, typename F, typename U = std::invoke_result_t<F, T&>>
-  using TryMapFunctor =
-      std::enable_if_t<internal::is_status_or_v<U> &&
-                       std::is_constructible_v<R, typename U::value_type>>;
-
-  // Flat map async value of type `T` to an async value `R` (`R` itself is an
-  // async value ref). Returns `R` value type (async payload type).
-  template <typename F,
-            typename R =
-                internal::first_invoke_result_t<F, T&, AsyncValuePtr<T>>>
-  using FlatMapFunctor = std::enable_if_t<internal::is_async_value_ref_v<R>,
-                                          typename R::value_type>;
+  // Result type of a functor passed to `FlatMap`. The functor is invoked with
+  // `T&` or, if that is not possible, with `AsyncValuePtr<T>`.
+  template <typename F>
+  using FlatMapResult =
+      internal::first_invoke_result_t<F, T&, AsyncValuePtr<T>>;
 
  public:
   // AsyncValuePtr<T>::value_type
@@ -488,7 +465,8 @@ class AsyncValuePtr {
     return *this;
   }
 
-  template <typename Derived, internal::DerivedFrom<Derived, T>* = nullptr>
+  template <typename Derived>
+    requires internal::DerivedFrom<Derived, T>
   bool Isa() const {
     // Isa is successful if:
     //   (1) This is no-op cast even if concrete payload has different type.
@@ -499,20 +477,23 @@ class AsyncValuePtr {
                       value_->IsType<DummyValueForErrorAsyncValue>());  // (3)
   }
 
-  template <typename Derived, internal::DerivedFrom<Derived, T>* = nullptr>
+  template <typename Derived>
+    requires internal::DerivedFrom<Derived, T>
   AsyncValuePtr<Derived> Cast() const {
     DCHECK(DynCast<Derived>()) << "Illegal async value cast";
     return AsyncValuePtr<Derived>(value_);
   }
 
-  template <typename Derived, internal::DerivedFrom<Derived, T>* = nullptr>
+  template <typename Derived>
+    requires internal::DerivedFrom<Derived, T>
   AsyncValuePtr<Derived> DynCast() const {
     DCHECK(value_) << "Async value must be not null";
     return Isa<Derived>() ? AsyncValuePtr<Derived>(value_)
                           : AsyncValuePtr<Derived>(nullptr);
   }
 
-  template <typename Derived, internal::DerivedFrom<Derived, T>* = nullptr>
+  template <typename Derived>
+    requires internal::DerivedFrom<Derived, T>
   AsyncValuePtr<Derived> DynCastOrNull() const {
     return value_ ? DynCast<Derived>(value_) : AsyncValuePtr<Derived>(nullptr);
   }
@@ -549,13 +530,15 @@ class AsyncValuePtr {
   // async_value_ptr.AndThen([] {
   //   // async_value_ptr is now ready.
   // });
-  template <typename Waiter, SimpleWaiter<Waiter>* = nullptr>
+  template <typename Waiter>
+    requires std::invocable<Waiter>
   void AndThen(Waiter&& waiter) const {
     value_->AndThen(std::forward<Waiter>(waiter));
   }
 
   // An overload that executes `waiter` on a user-provided executor.
-  template <typename Waiter, SimpleWaiter<Waiter>* = nullptr>
+  template <typename Waiter>
+    requires std::invocable<Waiter>
   void AndThen(Executor& executor, Waiter&& waiter) const {
     value_->AndThen(executor, std::forward<Waiter>(waiter));
   }
@@ -575,7 +558,8 @@ class AsyncValuePtr {
   //      // Handle the value in `*status_or`.
   //   }
   // });
-  template <typename Waiter, StatusOrWaiter<Waiter>* = nullptr>
+  template <typename Waiter>
+    requires std::invocable<Waiter, absl::StatusOr<T*>>
   void AndThen(Waiter&& waiter) const {
     AndThen([waiter = std::forward<Waiter>(waiter), ptr = *this]() mutable {
       if (ABSL_PREDICT_FALSE(ptr.IsError())) {
@@ -586,7 +570,8 @@ class AsyncValuePtr {
   }
 
   // An overload that executes `waiter` on a user-provided executor.
-  template <typename Waiter, StatusOrWaiter<Waiter>* = nullptr>
+  template <typename Waiter>
+    requires std::invocable<Waiter, absl::StatusOr<T*>>
   void AndThen(Executor& executor, Waiter&& waiter) const {
     AndThen(executor,
             [waiter = std::forward<Waiter>(waiter), ptr = *this]() mutable {
@@ -614,7 +599,10 @@ class AsyncValuePtr {
   //     // No error occurred.
   //   }
   // });
-  template <typename Waiter, StatusWaiter<Waiter>* = nullptr>
+  template <typename Waiter>
+    requires(std::invocable<Waiter, absl::Status> &&
+             !std::invocable<Waiter, absl::StatusOr<T*>> &&
+             !internal::is_status_v<T>)
   void AndThen(Waiter&& waiter) const {
     AndThen([waiter = std::forward<Waiter>(waiter), ptr = *this]() mutable {
       if (ABSL_PREDICT_FALSE(ptr.IsError())) {
@@ -625,7 +613,10 @@ class AsyncValuePtr {
   }
 
   // An overload that executes `waiter` on a user-provided executor.
-  template <typename Waiter, StatusWaiter<Waiter>* = nullptr>
+  template <typename Waiter>
+    requires(std::invocable<Waiter, absl::Status> &&
+             !std::invocable<Waiter, absl::StatusOr<T*>> &&
+             !internal::is_status_v<T>)
   void AndThen(Executor& executor, Waiter&& waiter) const {
     AndThen(executor,
             [waiter = std::forward<Waiter>(waiter), ptr = *this]() mutable {
@@ -646,7 +637,8 @@ class AsyncValuePtr {
   //   return U(value); // R must be constructible from U
   // })
   //
-  template <typename R, typename F, MapFunctor<R, F>* = nullptr>
+  template <typename R, typename F>
+    requires std::is_constructible_v<R, std::invoke_result_t<F, T&>>
   AsyncValueRef<R> Map(F&& f) {
     auto result = MakeUnconstructedAsyncValueRef<R>();
     AndThen([f = std::forward<F>(f), result, ptr = *this]() mutable {
@@ -660,7 +652,8 @@ class AsyncValuePtr {
   }
 
   // An overload that executes `f` on a user-provided executor.
-  template <typename R, typename F, MapFunctor<R, F>* = nullptr>
+  template <typename R, typename F>
+    requires std::is_constructible_v<R, std::invoke_result_t<F, T&>>
   AsyncValueRef<R> Map(Executor& executor, F&& f) {
     auto result = MakeUnconstructedAsyncValueRef<R>();
     AndThen(executor, [f = std::forward<F>(f), result, ptr = *this]() mutable {
@@ -687,7 +680,10 @@ class AsyncValuePtr {
   //
   // If returned status container will have an error status, it will be
   // automatically converted to async value error.
-  template <typename R, typename F, TryMapFunctor<R, F>* = nullptr>
+  template <typename R, typename F>
+    requires internal::is_status_or_v<std::invoke_result_t<F, T&>> &&
+             std::is_constructible_v<
+                 R, typename std::invoke_result_t<F, T&>::value_type>
   AsyncValueRef<R> TryMap(F&& f) {
     auto result = MakeUnconstructedAsyncValueRef<R>();
     AndThen([f = std::forward<F>(f), result, ptr = *this]() mutable {
@@ -706,7 +702,10 @@ class AsyncValuePtr {
   }
 
   // An overload that executes `f` on a user-provided executor.
-  template <typename R, typename F, TryMapFunctor<R, F>* = nullptr>
+  template <typename R, typename F>
+    requires internal::is_status_or_v<std::invoke_result_t<F, T&>> &&
+             std::is_constructible_v<
+                 R, typename std::invoke_result_t<F, T&>::value_type>
   AsyncValueRef<R> TryMap(Executor& executor, F&& f) {
     auto result = MakeUnconstructedAsyncValueRef<R>();
     AndThen(executor, [f = std::forward<F>(f), result, ptr = *this]() mutable {
@@ -738,16 +737,16 @@ class AsyncValuePtr {
   }
 
   // A `TryMap` overload that automatically infers the type of result from `f`.
-  template <typename F, typename R = std::invoke_result_t<F, T&>,
-            std::enable_if_t<internal::is_status_or_v<R>>* = nullptr>
+  template <typename F, typename R = std::invoke_result_t<F, T&>>
+    requires internal::is_status_or_v<R>
   auto TryMap(F&& f) {
     return TryMap<typename R::value_type>(std::forward<F>(f));
   }
 
   // A `TryMap` overload that automatically infers the type of result from `f`
   // and executes `f` on user-provided executor.
-  template <typename F, typename R = std::invoke_result_t<F, T&>,
-            std::enable_if_t<internal::is_status_or_v<R>>* = nullptr>
+  template <typename F, typename R = std::invoke_result_t<F, T&>>
+    requires internal::is_status_or_v<R>
   auto TryMap(Executor& executor, F&& f) {
     return TryMap<typename R::value_type>(executor, std::forward<F>(f));
   }
@@ -769,7 +768,8 @@ class AsyncValuePtr {
   //   return LaunchAsyncTask([ref = ptr.CopyRef()] { ... });
   // })
   //
-  template <typename F, typename R = FlatMapFunctor<F>>
+  template <typename F, typename R = typename FlatMapResult<F>::value_type>
+    requires internal::is_async_value_ref_v<FlatMapResult<F>>
   AsyncValueRef<R> FlatMap(F&& f) {
     // If async value is in concrete state, we can immediately call the functor.
     // We don't handle errors here and prefer a generic code path below because
@@ -798,7 +798,8 @@ class AsyncValuePtr {
   }
 
   // An overload that executes `f` on a user-provided executor.
-  template <typename F, typename R = FlatMapFunctor<F>>
+  template <typename F, typename R = typename FlatMapResult<F>::value_type>
+    requires internal::is_async_value_ref_v<FlatMapResult<F>>
   AsyncValueRef<R> FlatMap(Executor& executor, F&& f) {
     // We don't have a special handling for concrete values here because
     // we must execute user functor on a separate executor and can't call it in
@@ -1012,62 +1013,62 @@ void RunWhenReady(absl::Span<const AsyncValuePtr<T>> ptrs,
 // LLVM-style type casting library for async value refs and ptrs.
 //===----------------------------------------------------------------------===//
 
-template <typename Derived, typename T,
-          internal::DerivedFrom<Derived, T>* = nullptr>
+template <typename Derived, typename T>
+  requires internal::DerivedFrom<Derived, T>
 bool Isa(const AsyncValueRef<T>& ref) {
   return ref.template Isa<Derived>();
 }
 
-template <typename Derived, typename T,
-          internal::DerivedFrom<Derived, T>* = nullptr>
+template <typename Derived, typename T>
+  requires internal::DerivedFrom<Derived, T>
 AsyncValueRef<Derived> Cast(AsyncValueRef<T> ref) {
   return std::move(ref).template Cast<Derived>();
 }
 
-template <typename Derived, typename T,
-          internal::DerivedFrom<Derived, T>* = nullptr>
+template <typename Derived, typename T>
+  requires internal::DerivedFrom<Derived, T>
 AsyncValueRef<Derived> DynCast(const AsyncValueRef<T>& ref) {
   return ref.template DynCast<Derived>();
 }
 
-template <typename Derived, typename T,
-          internal::DerivedFrom<Derived, T>* = nullptr>
+template <typename Derived, typename T>
+  requires internal::DerivedFrom<Derived, T>
 AsyncValueRef<Derived> DynCast(AsyncValueRef<T>&& ref) {
   return std::move(ref).template DynCast<Derived>();
 }
 
-template <typename Derived, typename T,
-          internal::DerivedFrom<Derived, T>* = nullptr>
+template <typename Derived, typename T>
+  requires internal::DerivedFrom<Derived, T>
 AsyncValueRef<Derived> DynCastOrNull(const AsyncValueRef<T>& ref) {
   return ref.template DynCastOrNull<Derived>();
 }
 
-template <typename Derived, typename T,
-          internal::DerivedFrom<Derived, T>* = nullptr>
+template <typename Derived, typename T>
+  requires internal::DerivedFrom<Derived, T>
 AsyncValueRef<Derived> DynCastOrNull(AsyncValueRef<T>&& ref) {
   return std::move(ref).template DynCastOrNull<Derived>();
 }
 
-template <typename Derived, typename T,
-          internal::DerivedFrom<Derived, T>* = nullptr>
+template <typename Derived, typename T>
+  requires internal::DerivedFrom<Derived, T>
 bool Isa(AsyncValuePtr<T> ptr) {
   return ptr.template Isa<Derived>();
 }
 
-template <typename Derived, typename T,
-          internal::DerivedFrom<Derived, T>* = nullptr>
+template <typename Derived, typename T>
+  requires internal::DerivedFrom<Derived, T>
 AsyncValuePtr<Derived> Cast(AsyncValuePtr<T> ptr) {
   return ptr.template Cast<Derived>();
 }
 
-template <typename Derived, typename T,
-          internal::DerivedFrom<Derived, T>* = nullptr>
+template <typename Derived, typename T>
+  requires internal::DerivedFrom<Derived, T>
 AsyncValuePtr<Derived> DynCast(AsyncValuePtr<T> ptr) {
   return ptr.template DynCast<Derived>();
 }
 
-template <typename Derived, typename T,
-          internal::DerivedFrom<Derived, T>* = nullptr>
+template <typename Derived, typename T>
+  requires internal::DerivedFrom<Derived, T>
 AsyncValuePtr<Derived> DynCastOrNull(AsyncValuePtr<T> ptr) {
   return ptr.template DynCastOrNull<Derived>();
 }
@@ -1142,8 +1143,8 @@ AsyncValueRef<T> MakeAvailableAsyncValueRef(std::shared_ptr<T> value) {
 //
 //   MakeAsyncValueRef<int32_t>(executor, []() -> int32_t { ... });
 //
-template <typename T, typename F, typename R = std::invoke_result_t<F>,
-          std::enable_if_t<std::is_constructible_v<T, R>>* = nullptr>
+template <typename T, typename F, typename R = std::invoke_result_t<F>>
+  requires std::is_constructible_v<T, R>
 AsyncValueRef<T> MakeAsyncValueRef(Executor& executor, F&& f) {
   auto result = MakeUnconstructedAsyncValueRef<T>();
   executor.Execute(
@@ -1167,10 +1168,9 @@ AsyncValueRef<R> MakeAsyncValueRef(Executor& executor, F&& f) {
 //   TryMakeAsyncValueRef<int32_t>(executor,
 //     []() -> absl::StatusOr<int32_t> { ... });
 //
-template <typename T, typename F, typename R = std::invoke_result_t<F>,
-          std::enable_if_t<
-              internal::is_status_or_v<R> &&
-              std::is_constructible_v<T, typename R::value_type>>* = nullptr>
+template <typename T, typename F, typename R = std::invoke_result_t<F>>
+  requires internal::is_status_or_v<R> &&
+           std::is_constructible_v<T, typename R::value_type>
 AsyncValueRef<T> TryMakeAsyncValueRef(Executor& executor, F&& f) {
   auto result = MakeUnconstructedAsyncValueRef<T>();
   executor.Execute([result, f = std::forward<F>(f)]() mutable {
@@ -1186,8 +1186,8 @@ AsyncValueRef<T> TryMakeAsyncValueRef(Executor& executor, F&& f) {
 
 // A `TryMakeAsyncValueRef` overload that automatically infers the type of
 // result from `f`.
-template <typename F, typename R = std::invoke_result_t<F>,
-          std::enable_if_t<internal::is_status_or_v<R>>* = nullptr>
+template <typename F, typename R = std::invoke_result_t<F>>
+  requires internal::is_status_or_v<R>
 AsyncValueRef<typename R::value_type> TryMakeAsyncValueRef(Executor& executor,
                                                            F&& f) {
   return TryMakeAsyncValueRef<typename R::value_type>(executor,

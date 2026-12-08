@@ -436,7 +436,7 @@ class PjRtStreamExecutorRawClient : public PjRtRawClient {
 
   virtual void RecordMemoryStats(LocalDeviceState* local_device_state) {}
 
-  absl::StatusOr<tsl::RCReference<PjRtExecutableLoadState>> MakeLoadState(
+  absl::StatusOr<PjRtExecutableLoadStateRef> MakeLoadState(
       const LoadOptions& load_options) override;
 
  private:

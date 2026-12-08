@@ -33,6 +33,7 @@ cc_library(
     compatible_with = [],
     deps = [
         "//xla:xla_data_proto_cc",
+        "//xla/backends/gpu/codegen:gpu_kernel_spec_proto_cc",
         "//xla/backends/gpu/codegen/kernels:custom_kernel_proto_cc",
         "//xla/backends/gpu/runtime:thunk_proto_cc",
         "//xla/pjrt/proto:compile_options_proto_cc",

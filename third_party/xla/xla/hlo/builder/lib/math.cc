@@ -21,6 +21,7 @@ limitations under the License.
 #include <cstdint>
 #include <functional>
 #include <limits>
+#include <numbers>
 #include <optional>
 #include <type_traits>
 #include <vector>
@@ -52,7 +53,7 @@ namespace {
 // Evaluate the polynomial given `x` and coefficients in decreasing order.
 template <typename FP>
 XlaOp EvaluatePolynomial(XlaOp x, absl::Span<const FP> coefficients) {
-  static_assert(std::is_floating_point<FP>::value,
+  static_assert(std::is_floating_point_v<FP>,
                 "Template-argument 'FP' must be a floating-point type");
   if (coefficients.empty()) {
     return ScalarLike(x, FP(0.0));
@@ -69,7 +70,7 @@ XlaOp EvaluatePolynomial(XlaOp x, absl::Span<const FP> coefficients) {
 // order.
 template <typename FP>
 XlaOp EvaluateChebyshevPolynomial(XlaOp x, absl::Span<const FP> coefficients) {
-  static_assert(std::is_floating_point<FP>::value,
+  static_assert(std::is_floating_point_v<FP>,
                 "Template-argument 'FP' must be a floating-point type");
   XlaOp b0 = ScalarLike(x, 0.0);
   XlaOp b1 = ScalarLike(x, 0.0);
@@ -211,6 +212,23 @@ XlaOp IsNegZero(XlaOp operand) {
     }
   });
 }
+
+namespace {
+
+// Unlike a comparison with zero, reading the sign bit is not affected by
+// flushing subnormals to zero.
+XlaOp SignBitIsSet(XlaOp operand) {
+  auto& b = *operand.builder();
+  return b.ReportErrorOrReturn([&]() -> absl::StatusOr<XlaOp> {
+    ABSL_ASSIGN_OR_RETURN(Shape shape, b.GetShape(operand));
+    PrimitiveType int_type = primitive_util::SignedIntegralTypeForBitWidth(
+        primitive_util::BitWidth(shape.element_type()));
+    XlaOp bits = BitcastConvertType(operand, int_type);
+    return Lt(bits, ScalarLike(bits, 0));
+  });
+}
+
+}  // namespace
 
 XlaOp Square(XlaOp operand) { return operand * operand; }
 
@@ -530,10 +548,10 @@ XlaOp Lgamma(XlaOp input) {
     XlaOp one_half = ScalarLike(input, 0.5);
     XlaOp one = ScalarLike(input, 1);
 
-    XlaOp pi = ScalarLike(input, M_PI);
-    XlaOp log_pi = ScalarLike(input, std::log(M_PI));
+    XlaOp pi = ScalarLike(input, std::numbers::pi);
+    XlaOp log_pi = ScalarLike(input, std::log(std::numbers::pi));
     XlaOp log_sqrt_two_pi =
-        ScalarLike(input, (std::log(2) + std::log(M_PI)) / 2);
+        ScalarLike(input, (std::log(2) + std::log(std::numbers::pi)) / 2);
 
     XlaOp lanczos_gamma_plus_one_half = ScalarLike(input, kLanczosGamma + 0.5);
     XlaOp log_lanczos_gamma_plus_one_half =
@@ -667,7 +685,7 @@ XlaOp Digamma(XlaOp input) {
     XlaOp one_half = ScalarLike(input, 0.5);
     XlaOp one = ScalarLike(input, 1);
 
-    XlaOp pi = ScalarLike(input, M_PI);
+    XlaOp pi = ScalarLike(input, std::numbers::pi);
 
     XlaOp lanczos_gamma = ScalarLike(input, kLanczosGamma);
     XlaOp lanczos_gamma_plus_one_half = ScalarLike(input, kLanczosGamma + 0.5);
@@ -712,14 +730,18 @@ XlaOp Digamma(XlaOp input) {
         y - pi * Cos(pi * reduced_input) / Sin(pi * reduced_input);
     XlaOp real_result = Select(need_to_reflect, reflection, y);
 
-    // Digamma has poles at zero and at the negative integers. The two one-sided
-    // limits agree at zero, so return -inf there; at the negative integers they
-    // disagree, so return nan. This matches the eager CPU kernel in
-    // tensorflow/core/kernels/cwise_ops.h.
+    // Digamma has poles at zero and at the negative integers. At zero the limit
+    // is -inf from the right and +inf from the left, so the sign of the zero
+    // picks the side; at the negative integers nothing picks a side, so return
+    // nan. This matches the eager CPU kernel in
+    // tensorflow/core/kernels/cwise_ops.h. With FTZ, a negative subnormal also
+    // compares equal to zero, so the side comes from the sign bit.
     XlaOp is_negative_integer = And(Lt(input, zero), Eq(input, Floor(input)));
-    XlaOp result = Select(
-        Eq(input, zero),
-        FullLike(input, -std::numeric_limits<float>::infinity()), real_result);
+    XlaOp inf_at_zero =
+        Select(SignBitIsSet(input),
+               FullLike(input, std::numeric_limits<float>::infinity()),
+               FullLike(input, -std::numeric_limits<float>::infinity()));
+    XlaOp result = Select(Eq(input, zero), inf_at_zero, real_result);
     return Select(is_negative_integer,
                   FullLike(input, std::numeric_limits<float>::quiet_NaN()),
                   result);
@@ -1894,7 +1916,7 @@ XlaOp Polygamma(XlaOp n, XlaOp x) {
     // use reduced_x = x + |floor(x + 0.5)|, shifted into [-0.5, 0.5].  All
     // g_n formulas are periodic in x with period 1, so g_n(reduced_x) ==
     // g_n(x).
-    XlaOp pi = ScalarLike(x, M_PI);
+    XlaOp pi = ScalarLike(x, std::numbers::pi);
     XlaOp reduced_x = x + Abs(Floor(x + ScalarLike(x, 0.5)));
     XlaOp pix_r = pi * reduced_x;
     XlaOp s = Sin(pix_r);

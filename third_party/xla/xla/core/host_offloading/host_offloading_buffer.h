@@ -57,9 +57,7 @@ class HostOffloadingBuffer {
                           size_in_bytes_ / sizeof(T));
   }
 
-  bool operator==(const HostOffloadingBuffer& other) const {
-    return base_ == other.base_ && size_in_bytes_ == other.size_in_bytes_;
-  }
+  bool operator==(const HostOffloadingBuffer& other) const = default;
 
   std::string ToString() const {
     return absl::StrFormat("Buffer{base=%p, size_in_bytes=%d}", base_,

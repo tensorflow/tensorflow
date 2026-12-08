@@ -117,12 +117,12 @@ test_sub {
 
 // -----
 
-// CHECK-LABEL: @test_and
+// CHECK-LABEL: @test_and_logical
 // CHECK-SAME: %[[ARG0:.*]]: tensor<8x16xi1>, %[[ARG1:.*]]: tensor<8x16xi1>
 // CHECK: %[[OUT:.*]] = and %[[ARG0]], %[[ARG1]]
 // CHECK: results %[[OUT]]
 
-test_and {
+test_and_logical {
   %p0 = pred[8,16] parameter(0)
   %p1 = pred[8,16] parameter(1)
   %out = pred[8,16] and(%p0, %p1)
@@ -130,13 +130,39 @@ test_and {
 
 // -----
 
-// CHECK-LABEL: @test_or
+// CHECK-LABEL: @test_and_bitwise
+// CHECK-SAME: %[[ARG0:.*]]: tensor<8x16xsi32>, %[[ARG1:.*]]: tensor<8x16xsi32>
+// CHECK: %[[OUT:.*]] = and %[[ARG0]], %[[ARG1]]
+// CHECK: results %[[OUT]]
+
+test_and_bitwise {
+  %p0 = s32[8,16] parameter(0)
+  %p1 = s32[8,16] parameter(1)
+  %out = s32[8,16] and(%p0, %p1)
+}
+
+// -----
+
+// CHECK-LABEL: @test_or_logical
 // CHECK-SAME: %[[ARG0:.*]]: tensor<8x16xi1>, %[[ARG1:.*]]: tensor<8x16xi1>
 // CHECK: %[[OUT:.*]] = or %[[ARG0]], %[[ARG1]]
 // CHECK: results %[[OUT]]
 
-test_or {
+test_or_logical {
   %p0 = pred[8,16] parameter(0)
   %p1 = pred[8,16] parameter(1)
   %out = pred[8,16] or(%p0, %p1)
+}
+
+// -----
+
+// CHECK-LABEL: @test_or_bitwise
+// CHECK-SAME: %[[ARG0:.*]]: tensor<8x16xsi32>, %[[ARG1:.*]]: tensor<8x16xsi32>
+// CHECK: %[[OUT:.*]] = or %[[ARG0]], %[[ARG1]]
+// CHECK: results %[[OUT]]
+
+test_or_bitwise {
+  %p0 = s32[8,16] parameter(0)
+  %p1 = s32[8,16] parameter(1)
+  %out = s32[8,16] or(%p0, %p1)
 }

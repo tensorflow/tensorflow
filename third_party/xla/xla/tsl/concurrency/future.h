@@ -18,6 +18,7 @@ limitations under the License.
 
 #include <algorithm>
 #include <atomic>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -96,7 +97,8 @@ Future<> JoinFutures(absl::Span<const Future<>> futures);
 // completed futures into the result vector.
 //
 // If any of the futures is invalid, the returned future will be invalid.
-template <typename T, std::enable_if_t<!std::is_void_v<T>>* = nullptr>
+template <typename T>
+  requires(!std::is_void_v<T>)
 Future<std::vector<T>> JoinFutures(absl::Span<const Future<T>> futures);
 
 // Returns a `Future` that will be successful if all `futures` complete
@@ -106,7 +108,8 @@ Future<std::vector<T>> JoinFutures(absl::Span<const Future<T>> futures);
 // documentation for details).
 //
 // If any of the futures is invalid, the returned future will be invalid.
-template <typename T, std::enable_if_t<!std::is_void_v<T>>* = nullptr>
+template <typename T>
+  requires(!std::is_void_v<T>)
 Future<std::vector<T>> JoinFutures(absl::Span<Future<T>> futures);
 
 // Returns a `Future` that will be successful if all `futures` complete
@@ -136,9 +139,8 @@ Future<std::vector<T>> JoinFutures(absl::Span<Future<T>> futures);
 // value of type `R` will be constructed from expanded tuple values.
 //
 // If any of the futures is invalid, the returned future will be invalid.
-template <typename R = void, typename... Futures,
-          std::enable_if_t<std::conjunction_v<
-              internal::IsFuture<std::decay_t<Futures>>...>>* = nullptr>
+template <typename R = void, typename... Futures>
+  requires(internal::IsFuture<std::decay_t<Futures>>::value && ...)
 auto JoinFutures(Futures&&... futures);
 
 // Helpers for using Futures.
@@ -282,11 +284,6 @@ class FutureBase : public FutureMoveControl<is_move_only> {
   static_assert(internal::is_status_v<T> || internal::is_status_or_v<T>,
                 "Future value type must be absl::Status or absl::StatusOr");
 
-  // A type predicate to check if `F` is a valid `OnReady` callback.
-  template <typename F, bool rvalue = false>
-  using OnReadyFunctor = std::enable_if_t<std::is_invocable_v<
-      F, std::conditional_t<rvalue && is_move_only, T, const T&>>>;
-
  protected:
   FutureBase() = default;
 
@@ -299,9 +296,12 @@ class FutureBase : public FutureMoveControl<is_move_only> {
         on_block_callbacks_(std::move(on_block_callbacks)) {}
 
   // Constructor for an already-available Future.
-  template <int&... ExplicitParameterBarrier, typename U,
-            std::enable_if_t<std::is_constructible_v<T, U> ||
-                             std::is_same_v<T, U>>* = nullptr>
+  template <int&... ExplicitParameterBarrier, typename U>
+  // Excluding futures works around Clang versions before 21, which evaluate
+  // this constraint when copying a future and reject `Future<std::any>` with
+  // "satisfaction of constraint depends on itself".
+    requires(!std::derived_from<std::remove_cvref_t<U>, FutureBase> &&
+             (std::is_constructible_v<T, U> || std::same_as<T, U>))
   explicit FutureBase(U&& value)
       : FutureBase(tsl::MakeAvailableAsyncValueRef<T>(std::forward<U>(value)),
                    /*on_block_callbacks=*/nullptr) {}
@@ -421,12 +421,10 @@ class FutureBase : public FutureMoveControl<is_move_only> {
   // thread. Users can explicitly override executor by using `OnReady` and `Map`
   // overloads that accept another executor instance.
   //
-  // We use a trick we an extra template parameter to disable const& overload
-  // when T is move-only, as we don't want to allow to create multiple futures
-  // sharing the same async value promise.
-  template <int&... ExplicitParameterBarrier, typename U = void,
-            std::enable_if_t<!is_move_only && std::is_void_v<U>>* = nullptr>
-  [[nodiscard]] Future<future_type_t<T>> Detach(Executor& executor) const&;
+  // The const& overload is disabled when T is move-only, as we don't want to
+  // allow to create multiple futures sharing the same async value promise.
+  [[nodiscard]] Future<future_type_t<T>> Detach(Executor& executor) const&
+    requires(!is_move_only);
   [[nodiscard]] Future<future_type_t<T>> Detach(Executor& executor) &&;
 
   // Returns a Future<> that becomes ready when *this is ready. If *this
@@ -438,8 +436,8 @@ class FutureBase : public FutureMoveControl<is_move_only> {
   // Registers callback to be called once the promise is ready, with the final
   // value. Callback will be invoked on a thread that sets the promise value,
   // or in the caller thread if the future is already available.
-  template <int&... ExplicitParameterBarrier, typename F,
-            OnReadyFunctor<F>* = nullptr>
+  template <int&... ExplicitParameterBarrier, typename F>
+    requires std::invocable<F, const T&>
   ABSL_ATTRIBUTE_ALWAYS_INLINE void OnReady(F&& f) const& {
     CHECK(IsValid());
     promise_.AndThen(AndThen(std::forward<F>(f)));
@@ -447,8 +445,8 @@ class FutureBase : public FutureMoveControl<is_move_only> {
 
   // Registers callback to be called once the promise is ready, with the final
   // value. Callback will be invoked on a user-specified executor.
-  template <int&... ExplicitParameterBarrier, typename F,
-            OnReadyFunctor<F>* = nullptr>
+  template <int&... ExplicitParameterBarrier, typename F>
+    requires std::invocable<F, const T&>
   ABSL_ATTRIBUTE_ALWAYS_INLINE void OnReady(Executor& executor, F&& f) const& {
     CHECK(IsValid());
     promise_.AndThen(executor, AndThen(std::forward<F>(f)));
@@ -457,8 +455,8 @@ class FutureBase : public FutureMoveControl<is_move_only> {
   // Registers callback to be called once the promise is ready, with the final
   // value. Callback will be invoked on a thread that sets the promise value,
   // or in the caller thread if the future is already available.
-  template <int&... ExplicitParameterBarrier, typename F,
-            OnReadyFunctor<F, true>* = nullptr>
+  template <int&... ExplicitParameterBarrier, typename F>
+    requires std::invocable<F, std::conditional_t<is_move_only, T, const T&>>
   ABSL_ATTRIBUTE_ALWAYS_INLINE void OnReady(F&& f) && {
     CHECK(IsValid());
     promise_.AndThen(std::move(*this).AndThen(std::forward<F>(f)));
@@ -467,8 +465,8 @@ class FutureBase : public FutureMoveControl<is_move_only> {
 
   // Registers callback to be called once the promise is ready, with the final
   // value. Callback will be invoked on a user-specified executor.
-  template <int&... ExplicitParameterBarrier, typename F,
-            OnReadyFunctor<F, true>* = nullptr>
+  template <int&... ExplicitParameterBarrier, typename F>
+    requires std::invocable<F, std::conditional_t<is_move_only, T, const T&>>
   ABSL_ATTRIBUTE_ALWAYS_INLINE void OnReady(Executor& executor, F&& f) && {
     CHECK(IsValid());
     promise_.AndThen(executor, std::move(*this).AndThen(std::forward<F>(f)));
@@ -598,16 +596,15 @@ struct IsMappable<R, Future<>> : public IsMappable<R, absl::Status> {};
 template <typename R, typename U>
 struct IsMappable<R, Future<U>> : public IsMappable<R, absl::StatusOr<U>> {};
 
-// A pre C++20 "concept" that checks if `R` and `U` are mappable types.
+// Satisfied if `R` and `U` are mappable types (see `IsMappable`).
 template <typename R, typename U>
-using Mappable = std::enable_if_t<IsMappable<R, U>::value>;
+concept Mappable = IsMappable<R, U>::value;
 
 // True when the functor returns a Future (U is a Future type) but the Map
 // result type R is the unwrapped inner type (not a Future). In this case
 // SetPromise subscribes to the inner future and forwards its result.
 template <typename R, typename U>
-struct IsFlattened
-    : std::bool_constant<IsFuture<U>::value && !IsFuture<R>::value> {};
+concept IsFlattened = IsFuture<U>::value && !IsFuture<R>::value;
 
 // Automatic type inference for the result type of `Future<T>::Map(...)` is
 // based on the result type of `f` functor:
@@ -669,19 +666,17 @@ class [[nodiscard]] Future : public internal::FutureBase<absl::StatusOr<T>> {
   Future() = default;
 
   // Constructs an immediately available future with the given value.
-  template <
-      int&... ExplicitParameterBarrier, typename U,
-      std::enable_if_t<!std::is_same_v<absl::remove_cvref_t<U>, Future<T>> &&
-                       std::is_convertible_v<U, absl::StatusOr<T>>>* = nullptr>
+  template <int&... ExplicitParameterBarrier, typename U>
+    requires(!std::same_as<absl::remove_cvref_t<U>, Future<T>> &&
+             std::is_convertible_v<U, absl::StatusOr<T>>)
   Future(U&& value)  // NOLINT
       : Base(std::forward<U>(value)) {}
 
   // Constructs and immediately available future from the given value.
-  template <
-      int&... ExplicitParameterBarrier, typename U,
-      std::enable_if_t<!std::is_same_v<absl::remove_cvref_t<U>, Future<T>> &&
-                       std::is_constructible_v<T, U> &&
-                       !std::is_convertible_v<U, absl::StatusOr<T>>>* = nullptr>
+  template <int&... ExplicitParameterBarrier, typename U>
+    requires(!std::same_as<absl::remove_cvref_t<U>, Future<T>> &&
+             std::is_constructible_v<T, U> &&
+             !std::is_convertible_v<U, absl::StatusOr<T>>)
   explicit Future(U&& value) : Base(std::forward<U>(value)) {}
 
   using Base::Await;
@@ -713,14 +708,14 @@ class [[nodiscard]] Future : public internal::FutureBase<absl::StatusOr<T>> {
   //
   // See `Map` functor type inference defined below for more details.
   template <typename R, int&... ExplicitParameterBarrier, typename F,
-            typename U = std::invoke_result_t<F, const T&>,
-            internal::Mappable<R, U>* = nullptr>
+            typename U = std::invoke_result_t<F, const T&>>
+    requires internal::Mappable<R, U>
   [[nodiscard]] ABSL_ATTRIBUTE_ALWAYS_INLINE Future<R> Map(F&& f) const&;
 
   // A `Map` overload that invokes `f` on the given `executor`.
   template <typename R, int&... ExplicitParameterBarrier, typename F,
-            typename U = std::invoke_result_t<F, const T&>,
-            internal::Mappable<R, U>* = nullptr>
+            typename U = std::invoke_result_t<F, const T&>>
+    requires internal::Mappable<R, U>
   [[nodiscard]] Future<R> Map(Executor& executor, F&& f) const&;
 
   // Returns an Future<R> that is constructed from the result of invoking
@@ -750,15 +745,15 @@ class [[nodiscard]] Future : public internal::FutureBase<absl::StatusOr<T>> {
   // (*) For copyable type `T` functor `f` is called with `const T&` reference.
   template <typename R, int&... ExplicitParameterBarrier, typename F,
             typename U = std::invoke_result_t<
-                F, std::conditional_t<is_move_only, T, const T&>>,
-            internal::Mappable<R, U>* = nullptr>
+                F, std::conditional_t<is_move_only, T, const T&>>>
+    requires internal::Mappable<R, U>
   [[nodiscard]] ABSL_ATTRIBUTE_ALWAYS_INLINE Future<R> Map(F&& f) &&;
 
   // A `Map` overload that invokes `f` on the given `executor`.
   template <typename R, int&... ExplicitParameterBarrier, typename F,
             typename U = std::invoke_result_t<
-                F, std::conditional_t<is_move_only, T, const T&>>,
-            internal::Mappable<R, U>* = nullptr>
+                F, std::conditional_t<is_move_only, T, const T&>>>
+    requires internal::Mappable<R, U>
   [[nodiscard]] Future<R> Map(Executor& executor, F&& f) &&;
 
   // A `Map` overload that automatically infers the type of result from `f`:
@@ -806,16 +801,16 @@ class [[nodiscard]] Future : public internal::FutureBase<absl::StatusOr<T>> {
   }
 
   // Flattens a `Future<Future<T>>` to `Future<T>`
-  template <typename U = T, std::enable_if_t<internal::IsFuture<U>::value &&
-                                             !is_move_only>* = nullptr>
+  template <typename U = T>
   [[nodiscard]] Future<internal::future_type_t<typename U::value_type>>
-  Flatten() const&;
+  Flatten() const&
+    requires(internal::IsFuture<U>::value && !is_move_only);
 
   // Flattens a `Future<Future<T>>` to `Future<T>`
-  template <typename U = T,
-            std::enable_if_t<internal::IsFuture<U>::value>* = nullptr>
+  template <typename U = T>
   [[nodiscard]] Future<internal::future_type_t<typename U::value_type>>
-  Flatten() &&;
+  Flatten() &&
+    requires internal::IsFuture<U>::value;
 
  private:
   friend class FutureHelpers;
@@ -859,17 +854,15 @@ class [[nodiscard]] Promise : public internal::PromiseBase<absl::StatusOr<T>> {
     return std::make_shared<Promise>(std::move(*this));
   }
 
-  // Returns a future associated with the promise. We use a trick we an extra
-  // template parameter to disable converting promise to future for move-only
-  // types, as it is illegal to create multiple move-only futures sharing the
-  // underlying async value storage. For move-only types, the only way to
-  // create a future is to call `MakePromise`.
-  template <int&... ExplicitParameterBarrier, typename U = void,
-            std::enable_if_t<std::is_copy_constructible_v<T> &&
-                             std::is_void_v<U>>* = nullptr>
+  // Returns a future associated with the promise. Converting promise to future
+  // is disabled for move-only types, as it is illegal to create multiple
+  // move-only futures sharing the underlying async value storage. For move-only
+  // types, the only way to create a future is to call `MakePromise`.
   [[nodiscard]] Future<T> future(
       FutureHelpers::OnBlockStart on_block_start = nullptr,
-      FutureHelpers::OnBlockEnd on_block_end = nullptr) const {
+      FutureHelpers::OnBlockEnd on_block_end = nullptr) const
+    requires std::is_copy_constructible_v<T>
+  {
     return Future<T>(*this,
                      FutureHelpers::OnBlockCallbacks::Create(
                          std::move(on_block_start), std::move(on_block_end)));
@@ -906,8 +899,8 @@ class Future<void> : public internal::FutureBase<absl::Status> {
 
   // Support implicit construction from immediate `U` convertible to
   // `absl::Status`.
-  template <int&... ExplicitParameterBarrier, typename U,
-            std::enable_if_t<std::is_convertible_v<U, absl::Status>>* = nullptr>
+  template <int&... ExplicitParameterBarrier, typename U>
+    requires std::is_convertible_v<U, absl::Status>
   Future(U&& status)  // NOLINT
       : Future(absl::Status(std::forward<U>(status))) {}
 
@@ -940,14 +933,14 @@ class Future<void> : public internal::FutureBase<absl::Status> {
   //
   // See `Map` functor type inference defined below for more details.
   template <typename R, int&... ExplicitParameterBarrier, typename F,
-            typename U = std::invoke_result_t<F>,
-            internal::Mappable<R, U>* = nullptr>
+            typename U = std::invoke_result_t<F>>
+    requires internal::Mappable<R, U>
   [[nodiscard]] ABSL_ATTRIBUTE_ALWAYS_INLINE Future<R> Map(F&& f) const;
 
   // A `Map` overload that invokes `f` on the given `executor`.
   template <typename R, int&... ExplicitParameterBarrier, typename F,
-            typename U = std::invoke_result_t<F>,
-            internal::Mappable<R, U>* = nullptr>
+            typename U = std::invoke_result_t<F>>
+    requires internal::Mappable<R, U>
   [[nodiscard]] Future<R> Map(Executor& executor, F&& f) const;
 
   // A `Map` overload that automatically infers the type of result from `f`:
@@ -1111,9 +1104,8 @@ ABSL_ATTRIBUTE_ALWAYS_INLINE std::pair<Promise<T>, Future<T>> MakePromise(
 // Returns a future that is constructed from the result of invoking functor
 // `f` on the given `executor`.
 template <typename T, int&... ExplicitParameterBarrier, typename F,
-          typename R = std::invoke_result_t<F>,
-          std::enable_if_t<std::is_constructible_v<
-              typename tsl::Future<T>::value_type, R>>* = nullptr>
+          typename R = std::invoke_result_t<F>>
+  requires std::is_constructible_v<typename tsl::Future<T>::value_type, R>
 [[nodiscard]] Future<T> MakeFutureOn(Executor& executor, F&& f) {
   auto [promise, future] = MakePromise<T>();
   executor.Execute([promise = std::move(promise),
@@ -1238,10 +1230,10 @@ std::pair<PromiseOnce<T>, tsl::Future<T>> MakePromiseOnce() {
 namespace internal {
 
 template <typename T, bool is_move_only>
-template <int&... ExplicitParameterBarrier, typename U,
-          std::enable_if_t<!is_move_only && std::is_void_v<U>>*>
 Future<future_type_t<T>> FutureBase<T, is_move_only>::Detach(
-    Executor& executor) const& {
+    Executor& executor) const&
+  requires(!is_move_only)
+{
   if (IsReady()) {
     return Future<future_type_t<T>>(promise_, on_block_callbacks_);
   }
@@ -1308,8 +1300,8 @@ Future<> FutureBase<T, is_move_only>::GetReadyFuture() const {
 //===----------------------------------------------------------------------===//
 
 template <typename T>
-template <typename R, int&... ExplicitParameterBarrier, typename F, typename U,
-          internal::Mappable<R, U>*>
+template <typename R, int&... ExplicitParameterBarrier, typename F, typename U>
+  requires internal::Mappable<R, U>
 [[nodiscard]] ABSL_ATTRIBUTE_ALWAYS_INLINE Future<R> Future<T>::Map(
     F&& f) const& {
   // If `*this` is ready, construct the mapped future immediately.
@@ -1337,8 +1329,8 @@ template <typename R, int&... ExplicitParameterBarrier, typename F, typename U,
 }
 
 template <typename T>
-template <typename R, int&... ExplicitParameterBarrier, typename F, typename U,
-          internal::Mappable<R, U>*>
+template <typename R, int&... ExplicitParameterBarrier, typename F, typename U>
+  requires internal::Mappable<R, U>
 [[nodiscard]] Future<R> Future<T>::Map(Executor& executor, F&& f) const& {
   auto [promise, future] = ::tsl::MakePromise<R>();
 
@@ -1363,8 +1355,8 @@ template <typename R, int&... ExplicitParameterBarrier, typename F, typename U,
 }
 
 template <typename T>
-template <typename R, int&... ExplicitParameterBarrier, typename F, typename U,
-          internal::Mappable<R, U>*>
+template <typename R, int&... ExplicitParameterBarrier, typename F, typename U>
+  requires internal::Mappable<R, U>
 [[nodiscard]] ABSL_ATTRIBUTE_ALWAYS_INLINE Future<R> Future<T>::Map(F&& f) && {
   // If `*this` is ready, construct the mapped future immediately.
   if (Base::promise().IsAvailable()) {
@@ -1396,8 +1388,8 @@ template <typename R, int&... ExplicitParameterBarrier, typename F, typename U,
 }
 
 template <typename T>
-template <typename R, int&... ExplicitParameterBarrier, typename F, typename U,
-          internal::Mappable<R, U>*>
+template <typename R, int&... ExplicitParameterBarrier, typename F, typename U>
+  requires internal::Mappable<R, U>
 [[nodiscard]] Future<R> Future<T>::Map(Executor& executor, F&& f) && {
   auto [promise, future] = ::tsl::MakePromise<R>();
 
@@ -1438,10 +1430,11 @@ template <typename R, int&... ExplicitParameterBarrier, typename F, typename U,
 }
 
 template <typename T>
-template <typename U, std::enable_if_t<internal::IsFuture<U>::value &&
-                                       !Future<T>::is_move_only>*>
+template <typename U>
 Future<internal::future_type_t<typename U::value_type>> Future<T>::Flatten()
-    const& {
+    const&
+  requires(internal::IsFuture<U>::value && !is_move_only)
+{
   using R = internal::future_type_t<typename U::value_type>;
   auto [promise, future] = MakePromise<R>();
 
@@ -1466,9 +1459,10 @@ Future<internal::future_type_t<typename U::value_type>> Future<T>::Flatten()
 }
 
 template <typename T>
-template <typename U, std::enable_if_t<internal::IsFuture<U>::value>*>
-Future<internal::future_type_t<typename U::value_type>>
-Future<T>::Flatten() && {
+template <typename U>
+Future<internal::future_type_t<typename U::value_type>> Future<T>::Flatten() &&
+  requires internal::IsFuture<U>::value
+{
   using R = internal::future_type_t<typename U::value_type>;
   auto [promise, future] = MakePromise<R>();
 
@@ -1524,7 +1518,7 @@ auto Future<T>::SetPromise(Promise<R> promise, F&& f) {
     // Set the result future available with a result of invoking `f`.
     if constexpr (std::is_void_v<U>) {
       promise.Set((f(std::move(*value)), absl::OkStatus()));
-    } else if constexpr (internal::IsFlattened<R, U>::value) {
+    } else if constexpr (internal::IsFlattened<R, U>) {
       // If the functor returns a Future, subscribe to it and forward the
       // result to the promise when it becomes ready.
       f(std::move(*value))
@@ -1542,8 +1536,8 @@ auto Future<T>::SetPromise(Promise<R> promise, F&& f) {
 // Future<void> implementation.
 //===----------------------------------------------------------------------===//
 
-template <typename R, int&... ExplicitParameterBarrier, typename F, typename U,
-          internal::Mappable<R, U>*>
+template <typename R, int&... ExplicitParameterBarrier, typename F, typename U>
+  requires internal::Mappable<R, U>
 [[nodiscard]] ABSL_ATTRIBUTE_ALWAYS_INLINE Future<R> Future<void>::Map(
     F&& f) const {
   // If `*this` is ready, construct the mapped future immediately.
@@ -1568,8 +1562,8 @@ template <typename R, int&... ExplicitParameterBarrier, typename F, typename U,
   return std::move(future);
 }
 
-template <typename R, int&... ExplicitParameterBarrier, typename F, typename U,
-          internal::Mappable<R, U>*>
+template <typename R, int&... ExplicitParameterBarrier, typename F, typename U>
+  requires internal::Mappable<R, U>
 [[nodiscard]] Future<R> Future<void>::Map(Executor& executor, F&& f) const {
   auto [promise, future] = ::tsl::MakePromise<R>();
 
@@ -1610,7 +1604,7 @@ auto Future<void>::SetPromise(Promise<R> promise, F&& f) {
     // Set the result future available with a result of invoking `f`.
     if constexpr (std::is_void_v<U>) {
       promise.Set((f(), absl::OkStatus()));
-    } else if constexpr (internal::IsFlattened<R, U>::value) {
+    } else if constexpr (internal::IsFlattened<R, U>) {
       // If the functor returns a Future, subscribe to it and forward the
       // result to the promise when it becomes ready.
       f().OnReady([promise = std::move(promise)](
@@ -1714,7 +1708,8 @@ class JoinStateful
 
 }  // namespace internal
 
-template <typename T, std::enable_if_t<!std::is_void_v<T>>*>
+template <typename T>
+  requires(!std::is_void_v<T>)
 Future<std::vector<T>> JoinFutures(absl::Span<const Future<T>> futures) {
   VLOG(2) << "tsl::JoinFutures: " << futures.size() << " futures";
 
@@ -1738,7 +1733,8 @@ Future<std::vector<T>> JoinFutures(absl::Span<const Future<T>> futures) {
   return std::move(future);
 }
 
-template <typename T, std::enable_if_t<!std::is_void_v<T>>*>
+template <typename T>
+  requires(!std::is_void_v<T>)
 Future<std::vector<T>> JoinFutures(absl::Span<Future<T>> futures) {
   VLOG(2) << "tsl::JoinFutures: " << futures.size() << " futures";
 
@@ -1858,9 +1854,8 @@ class JoinStatic
 
 }  // namespace internal
 
-template <typename R, typename... Futures,
-          std::enable_if_t<std::conjunction_v<
-              internal::IsFuture<std::decay_t<Futures>>...>>*>
+template <typename R, typename... Futures>
+  requires(internal::IsFuture<std::decay_t<Futures>>::value && ...)
 auto JoinFutures(Futures&&... futures) {
   using State = internal::JoinedTupleState<std::decay_t<Futures>...>;
   using Result = internal::JoinedTupleResult<std::decay_t<Futures>...>;

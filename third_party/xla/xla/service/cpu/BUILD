@@ -48,15 +48,6 @@ package_group(
     ],
 )
 
-# Filegroup used to collect source files for dependency checking.
-filegroup(
-    name = "c_srcs",
-    data = glob([
-        "**/*.cc",
-        "**/*.h",
-    ]),
-)
-
 cc_library(
     name = "test_header_helper",
     testonly = True,
@@ -145,21 +136,16 @@ cc_library(
     copts = tsl_copts(),
     deps = [
         ":backend_config_proto_cc",
-        ":conv_canonicalization",
         ":cpu_aot_compilation_result",
         ":cpu_aot_loader",
         ":cpu_executable",
         ":cpu_float_support",
-        ":cpu_instruction_fusion",
-        ":cpu_layout_assignment",
-        ":cpu_multi_output_fusion",
         ":cpu_options",
         ":dot_op_emitter",
         ":executable_proto_cc",
         ":function_library_loader",
         ":metrics",
         ":orc_function_library_loader",
-        ":parallel_task_assignment",
         ":thunk_emitter",
         "//xla:comparison_util",
         "//xla:literal_pool",
@@ -182,15 +168,19 @@ cc_library(
         "//xla/backends/cpu/codegen:jit_compiler",
         "//xla/backends/cpu/codegen:kernel_api_ir_builder",
         "//xla/backends/cpu/codegen:target_machine_features",
-        "//xla/backends/cpu/codegen/emitters:cpu_fusion_emitter_config",
         "//xla/backends/cpu/runtime:function_library",
         "//xla/backends/cpu/runtime:thunk",
         "//xla/backends/cpu/runtime:thunk_proto_cc",  # buildcleaner: keep (registers thunk serializers used by Export)
         "//xla/backends/cpu/runtime:thunk_proto_cc_impl",  # buildcleaner: keep (registers thunk serializers used by Export)
         "//xla/backends/cpu/runtime:thunk_proto_serdes",  # buildcleaner: keep (registers thunk serializers used by Export)
+        "//xla/backends/cpu/transforms:conv_canonicalization",
+        "//xla/backends/cpu/transforms:cpu_instruction_fusion",
+        "//xla/backends/cpu/transforms:cpu_layout_assignment",
+        "//xla/backends/cpu/transforms:cpu_multi_output_fusion",
         "//xla/backends/cpu/transforms:embedded_while_loop_unroller",
         "//xla/backends/cpu/transforms:fusion_wrapper",
         "//xla/backends/cpu/transforms:library_rewriter",
+        "//xla/backends/cpu/transforms:parallel_task_assignment",
         "//xla/backends/cpu/transforms:small_while_loop_hoisting_pass",
         "//xla/backends/cpu/transforms/collectives:all_reduce_combiner",
         "//xla/hlo/analysis:hlo_ordering",
@@ -243,6 +233,7 @@ cc_library(
         "//xla/hlo/transforms/expanders:scatter_expander",
         "//xla/hlo/transforms/expanders:scatter_simplifier",
         "//xla/hlo/transforms/expanders:select_and_scatter_expander",
+        "//xla/hlo/transforms/expanders:shuffle_expander",
         "//xla/hlo/transforms/expanders:stochastic_convert_decomposer",
         "//xla/hlo/transforms/expanders:triangular_solve_expander",
         "//xla/hlo/transforms/simplifiers:algebraic_simplifier",
@@ -277,8 +268,6 @@ cc_library(
         "//xla/hlo/transforms/simplifiers:while_loop_constant_sinking",
         "//xla/hlo/transforms/simplifiers:while_loop_simplifier",
         "//xla/hlo/transforms/simplifiers:zero_sized_hlo_elimination",
-        "//xla/mlir_hlo:all_passes",
-        "//xla/mlir_hlo:transforms_passes",
         "//xla/service:buffer_assignment",
         "//xla/service:call_graph",
         "//xla/service:compiled_module",
@@ -289,9 +278,7 @@ cc_library(
         "//xla/service:executable",
         "//xla/service:float_support",
         "//xla/service:hlo_cost_analysis",
-        "//xla/service:hlo_execution_profile",
         "//xla/service:hlo_module_config",
-        "//xla/service:hlo_profile_printer_data_cc",
         "//xla/service:hlo_proto_cc",
         "//xla/service:hlo_verifier",
         "//xla/service:llvm_compiler",
@@ -346,9 +333,9 @@ cc_library(
     ]) + if_llvm_x86_available([
         "@llvm-project//llvm:X86CodeGen",  # fixdeps: keep
     ]) + if_onednn([
-        ":onednn_contraction_rewriter",
         ":onednn_float_support",
-        ":onednn_ops_rewriter",
+        "//xla/backends/cpu/transforms:onednn_contraction_rewriter",
+        "//xla/backends/cpu/transforms:onednn_ops_rewriter",
     ]),
 )
 
@@ -405,7 +392,6 @@ cc_library(
         "cpu_compiler_pure",
         ":cpu_aot_compilation_result",
         ":executable_proto_cc",
-        ":thunk_emitter",
         "//xla:util",
         "//xla/backends/cpu/codegen:ir_compiler",
         "//xla/backends/cpu/codegen:target_machine_features",
@@ -415,7 +401,6 @@ cc_library(
         "//xla/service:compiler",
         "//xla/service:executable",
         "//xla/service:hlo_cost_analysis",
-        "//xla/service:hlo_profile_printer_data_cc",
         "//xla/service:hlo_proto_cc",
         "//xla/service:llvm_compiler",
         "//xla/stream_executor:platform",
@@ -496,6 +481,7 @@ cc_library(
         "//xla/service:hlo_execution_profile",
         "//xla/service:hlo_module_executable",
         "//xla/service:hlo_profile_printer_data_cc",
+        "//xla/service:hlo_proto_cc",
         "//xla/service:hlo_value",
         "//xla/service:maybe_owning_device_address",
         "//xla/service:shaped_buffer",
@@ -608,6 +594,7 @@ cc_library(
         "//xla/backends/cpu/runtime:rng_state_thunk",
         "//xla/backends/cpu/runtime:sort_thunk",
         "//xla/backends/cpu/runtime:thunk",
+        "//xla/backends/cpu/runtime:thunk_executor",
         "//xla/backends/cpu/runtime:topk_thunk",
         "//xla/backends/cpu/runtime:while_thunk",
         "//xla/backends/cpu/runtime/onednn:onednn_fusion_thunk",
@@ -622,6 +609,7 @@ cc_library(
         "//xla/codegen/emitters:kernel_arguments",
         "//xla/hlo/ir:hlo",
         "//xla/hlo/utils:sort_utils",
+        "//xla/runtime:execution_graph",
         "//xla/runtime:resource_use",
         "//xla/runtime:work_group",
         "//xla/service:buffer_assignment",
@@ -654,6 +642,7 @@ cc_library(
         "@llvm-project//llvm:ir_headers",
         "@llvm-project//mlir:IR",
         "@llvm-project//mlir:Support",
+        "@tsl//tsl/platform:platform_port",
         "@tsl//tsl/profiler/lib:traceme",
     ] + if_onednn([
         "//xla/backends/cpu/runtime/onednn:onednn_op_thunk",
@@ -702,60 +691,6 @@ cc_library(
     ],
 )
 
-xla_cc_test(
-    name = "cpu_instruction_fusion_test",
-    srcs = ["cpu_instruction_fusion_test.cc"],
-    tags = ["not_run:arm"],
-    deps = [
-        ":cpu_instruction_fusion",
-        "//xla:literal_util",
-        "//xla:shape_util",
-        "//xla:xla_data_proto_cc",
-        "//xla:xla_proto_cc",
-        "//xla/hlo/analysis:alias_info",
-        "//xla/hlo/ir:hlo",
-        "//xla/hlo/testlib:hlo_hardware_independent_test_base",
-        "//xla/hlo/transforms/simplifiers:transpose_folding",
-        "//xla/hlo/utils:hlo_matchers",
-        "//xla/service:hlo_module_config",
-        "//xla/tests:test_utils",
-        "//xla/tests:xla_internal_test_main",
-        "//xla/tsl/platform:statusor",
-        "@com_google_absl//absl/algorithm:container",
-        "@com_google_absl//absl/status",
-        "@com_google_absl//absl/status:status_matchers",
-        "@com_google_absl//absl/status:statusor",
-        "@com_google_absl//absl/strings",
-        "@com_google_absl//absl/types:span",
-        "@com_google_googletest//:gtest",
-    ],
-)
-
-cc_library(
-    name = "cpu_instruction_fusion",
-    srcs = ["cpu_instruction_fusion.cc"],
-    hdrs = ["cpu_instruction_fusion.h"],
-    deps = [
-        ":cpu_options",
-        "//xla:shape_util",
-        "//xla:xla_data_proto_cc",
-        "//xla/codegen/emitters:elemental_hlo_to_mlir",
-        "//xla/hlo/analysis:hlo_reachability",
-        "//xla/hlo/ir:hlo",
-        "//xla/hlo/transforms:instruction_fusion",
-        "//xla/service:fusion_node_indexing_evaluation",
-        "//xla/service:pattern_matcher",
-        "@com_google_absl//absl/algorithm:container",
-        "@com_google_absl//absl/container:flat_hash_map",
-        "@com_google_absl//absl/container:flat_hash_set",
-        "@com_google_absl//absl/log",
-        "@com_google_absl//absl/status:status_macros",
-        "@com_google_absl//absl/status:statusor",
-        "@com_google_absl//absl/strings:string_view",
-        "@com_google_absl//absl/types:span",
-    ],
-)
-
 cc_library(
     name = "ir_emission_utils",
     srcs = ["ir_emission_utils.cc"],
@@ -771,6 +706,7 @@ cc_library(
         "//xla/codegen:device_spec",
         "//xla/hlo/ir:hlo",
         "//xla/hlo/transforms/expanders:scatter_simplifier",
+        "//xla/hlo/transforms/expanders:scatter_utils",
         "@com_google_absl//absl/log:check",
     ],
 )
@@ -795,99 +731,12 @@ xla_cc_test(
 )
 
 cc_library(
-    name = "cpu_layout_assignment",
-    srcs = ["cpu_layout_assignment.cc"],
-    hdrs = ["cpu_layout_assignment.h"],
-    deps = [
-        ":dot_op_emitter",
-        ":ir_emission_utils",
-        "//xla:shape_util",
-        "//xla:status_macros",
-        "//xla/backends/cpu/codegen:target_machine_features",
-        "//xla/hlo/ir:hlo",
-        "//xla/hlo/transforms:layout_assignment",
-        "//xla/service:computation_layout",
-        "//xla/tsl/platform:errors",
-        "@com_google_absl//absl/algorithm:container",
-        "@com_google_absl//absl/container:flat_hash_map",
-        "@com_google_absl//absl/status",
-        "@com_google_absl//absl/status:status_macros",
-        "@tsl//tsl/platform:status",
-    ],
-)
-
-xla_cc_test(
-    name = "cpu_layout_assignment_test",
-    size = "small",
-    srcs = ["cpu_layout_assignment_test.cc"],
-    deps = [
-        ":cpu_layout_assignment",
-        ":target_machine_features_stub",
-        "//xla:literal",
-        "//xla:shape_layout",
-        "//xla:shape_util",
-        "//xla:xla_data_proto_cc",
-        "//xla/backends/cpu/codegen:target_machine_features",
-        "//xla/hlo/ir:hlo",
-        "//xla/hlo/testlib:hlo_hardware_independent_test_base",
-        "//xla/hlo/testlib:test",
-        "//xla/hlo/testlib:test_helpers",
-        "//xla/hlo/testlib:verified_hlo_module",
-        "//xla/hlo/utils:hlo_matchers",
-        "//xla/service:computation_layout",
-        "//xla/tests:test_utils",
-        "//xla/tests:xla_internal_test_main",
-        "@com_google_absl//absl/log:check",
-        "@com_google_absl//absl/status:status_macros",
-        "@com_google_absl//absl/status:statusor",
-        "@com_google_absl//absl/strings:string_view",
-    ],
-)
-
-cc_library(
-    name = "conv_canonicalization",
-    srcs = ["conv_canonicalization.cc"],
-    hdrs = ["conv_canonicalization.h"],
-    deps = [
-        ":ir_emission_utils",
-        "//xla:permutation_util",
-        "//xla:shape_util",
-        "//xla:util",
-        "//xla:xla_data_proto_cc",
-        "//xla/backends/cpu/codegen:target_machine_features",
-        "//xla/hlo/ir:hlo",
-        "//xla/hlo/pass:hlo_pass",
-        "@com_google_absl//absl/container:flat_hash_set",
-        "@com_google_absl//absl/status:status_macros",
-        "@com_google_absl//absl/status:statusor",
-        "@com_google_absl//absl/strings:string_view",
-        "@tsl//tsl/platform:errors",
-    ],
-)
-
-xla_cc_test(
-    name = "conv_canonicalization_test",
-    srcs = ["conv_canonicalization_test.cc"],
-    deps = [
-        ":conv_canonicalization",
-        ":target_machine_features_stub",
-        "//xla:literal_util",
-        "//xla:util",
-        "//xla:xla_data_proto_cc",
-        "//xla/hlo/ir:hlo",
-        "//xla/hlo/testlib:hlo_hardware_independent_test_base",
-        "//xla/hlo/testlib:test",
-        "//xla/hlo/testlib:test_helpers",
-        "//xla/tests:xla_internal_test_main",
-    ],
-)
-
-cc_library(
     name = "parallel_cost_model",
     srcs = ["parallel_cost_model.cc"],
     hdrs = ["parallel_cost_model.h"],
     deps = [
         ":cpu_options",
+        ":ir_emission_utils",
         "//xla:literal",
         "//xla:shape_util",
         "//xla:util",
@@ -895,6 +744,7 @@ cc_library(
         "//xla/backends/cpu/codegen:target_machine_features",
         "//xla/backends/cpu/codegen:work_dimensions_util",
         "//xla/backends/cpu/codegen/tiled:tiled_fusion_support",
+        "//xla/codegen:device_spec",
         "//xla/codegen:intrinsic_lib",
         "//xla/codegen/intrinsic",
         "//xla/hlo/ir:hlo",
@@ -908,56 +758,6 @@ cc_library(
         "@com_google_absl//absl/strings:string_view",
         "@com_google_absl//absl/types:span",
         "@llvm-project//llvm:Analysis",
-    ],
-)
-
-cc_library(
-    name = "parallel_task_assignment",
-    srcs = ["parallel_task_assignment.cc"],
-    hdrs = ["parallel_task_assignment.h"],
-    deps = [
-        ":backend_config_proto_cc",
-        ":cpu_options",
-        ":ir_emission_utils",
-        ":parallel_cost_model",
-        "//xla:shape_util",
-        "//xla:util",
-        "//xla:xla_data_proto_cc",
-        "//xla/backends/cpu/codegen:target_machine_features",
-        "//xla/backends/cpu/codegen:work_dimensions_util",
-        "//xla/backends/cpu/codegen/tiled:tiled_fusion_support",
-        "//xla/hlo/ir:hlo",
-        "//xla/hlo/pass:hlo_pass",
-        "//xla/service:hlo_cost_analysis",
-        "@com_google_absl//absl/container:flat_hash_map",
-        "@com_google_absl//absl/container:flat_hash_set",
-        "@com_google_absl//absl/log",
-        "@com_google_absl//absl/log:check",
-        "@com_google_absl//absl/status:statusor",
-        "@com_google_absl//absl/strings:string_view",
-        "@tsl//tsl/platform",
-    ],
-)
-
-xla_cc_test(
-    name = "parallel_task_assignment_test",
-    srcs = ["parallel_task_assignment_test.cc"],
-    deps = [
-        ":backend_config_proto_cc",
-        ":cpu_executable",
-        ":cpu_options",
-        ":parallel_task_assignment",
-        "//xla/backends/cpu/codegen:target_machine_features",
-        "//xla/backends/cpu/codegen:target_machine_test_base",
-        "//xla/hlo/ir:hlo",
-        "//xla/hlo/testlib:test",
-        "//xla/service:hlo_cost_analysis",
-        "//xla/tests:xla_internal_test_main",
-        "@com_google_absl//absl/algorithm:container",
-        "@com_google_absl//absl/status:status_macros",
-        "@com_google_absl//absl/status:statusor",
-        "@com_google_absl//absl/strings",
-        "@com_google_absl//absl/strings:string_view",
     ],
 )
 
@@ -1179,91 +979,12 @@ onednn_cc_library(
 )
 
 onednn_cc_library(
-    name = "onednn_contraction_rewriter",
-    srcs = ["onednn_contraction_rewriter.cc"],
-    hdrs = [
-        "onednn_contraction_rewriter.h",
-        "onednn_convolution.h",
-        "onednn_matmul.h",
-    ],
-    copts = tsl_copts(),
-    deps = [
-        ":backend_config_proto_cc",
-        ":onednn_config_proto_cc",
-        ":onednn_convolution",
-        ":onednn_matmul",
-        ":onednn_memory_util",
-        ":onednn_pattern_utils",
-        ":onednn_util",
-        "//xla:executable_run_options",
-        "//xla:literal",
-        "//xla:shape_util",
-        "//xla:status_macros",
-        "//xla:types",
-        "//xla:util",
-        "//xla/backends/cpu/runtime/onednn:onednn_threadpool",
-        "//xla/hlo/evaluator:hlo_evaluator",
-        "//xla/hlo/ir:dfs_hlo_visitor_with_default",
-        "//xla/hlo/ir:hlo",
-        "//xla/hlo/pass:hlo_pass",
-        "//xla/service:hlo_cost_analysis",
-        "//xla/service:pattern_matcher",
-        "//xla/tsl/mkl:onednn",
-        "//xla/tsl/platform:env",
-        "//xla/tsl/platform:errors",
-        "//xla/tsl/platform:statusor",
-        "@com_google_absl//absl/algorithm:container",
-        "@com_google_absl//absl/container:flat_hash_set",
-        "@com_google_absl//absl/container:inlined_vector",
-        "@com_google_absl//absl/log",
-        "@com_google_absl//absl/status",
-        "@com_google_absl//absl/status:status_macros",
-        "@com_google_absl//absl/status:statusor",
-        "@com_google_absl//absl/strings:string_view",
-        "@com_google_absl//absl/synchronization",
-        "@eigen_archive//:eigen3",
-        "@tsl//tsl/platform:logging",
-        "@tsl//tsl/platform:platform_port",
-    ],
-)
-
-cc_library(
-    name = "onednn_ops_rewriter",
-    srcs = ["onednn_ops_rewriter.cc"],
-    hdrs = ["onednn_ops_rewriter.h"],
-    copts = tsl_copts(),
-    deps = [
-        ":backend_config_proto_cc",
-        ":onednn_config_proto_cc",
-        ":onednn_pattern_utils",
-        ":onednn_util",
-        "//xla:literal_comparison",
-        "//xla:literal_util",
-        "//xla:shape_util",
-        "//xla:util",
-        "//xla/hlo/ir:dfs_hlo_visitor_with_default",
-        "//xla/hlo/ir:hlo",
-        "//xla/hlo/pass:hlo_pass",
-        "//xla/service:pattern_matcher",
-        "//xla/tsl/platform:errors",
-        "//xla/tsl/platform:statusor",
-        "@com_google_absl//absl/base",
-        "@com_google_absl//absl/container:flat_hash_set",
-        "@com_google_absl//absl/container:inlined_vector",
-        "@com_google_absl//absl/status",
-        "@com_google_absl//absl/status:status_macros",
-        "@com_google_absl//absl/status:statusor",
-        "@com_google_absl//absl/strings:string_view",
-    ],
-)
-
-onednn_cc_library(
     name = "onednn_float_support",
     srcs = ["onednn_float_support.cc"],
     hdrs = ["onednn_float_support.h"],
     copts = tsl_copts(),
     deps = [
-        ":onednn_contraction_rewriter",
+        "//xla/backends/cpu/transforms:onednn_contraction_rewriter",
         "//xla/hlo/ir:hlo",
         "//xla/service:float_support",
     ],
@@ -1321,7 +1042,6 @@ cc_library(
     deps = [
         "//xla/tsl/lib/monitoring:counter",
         "@com_google_absl//absl/strings",
-        "@com_google_absl//absl/strings:string_view",
         "@tsl//tsl/platform",
         "@tsl//tsl/platform:stacktrace",
         "@tsl//tsl/profiler/lib:traceme",
@@ -1346,7 +1066,6 @@ cc_library(
         "//xla/tsl/platform:statusor",
         "@com_google_absl//absl/algorithm:container",
         "@com_google_absl//absl/base:core_headers",
-        "@com_google_absl//absl/functional:bind_front",
         "@com_google_absl//absl/functional:function_ref",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_macros",
@@ -1377,35 +1096,6 @@ xla_test(
         "@llvm-project//llvm:OrcJIT",
         "@llvm-project//llvm:ir_headers",
         "@llvm-project//mlir:IR",
-    ],
-)
-
-cc_library(
-    name = "cpu_multi_output_fusion",
-    srcs = ["cpu_multi_output_fusion.cc"],
-    hdrs = ["cpu_multi_output_fusion.h"],
-    deps = [
-        "//xla:shape_util",
-        "//xla/codegen/emitters:elemental_hlo_to_mlir",
-        "//xla/hlo/analysis:alias_info",
-        "//xla/hlo/ir:hlo",
-        "//xla/hlo/transforms:multi_output_fusion",
-        "@com_google_absl//absl/container:flat_hash_set",
-        "@com_google_absl//absl/strings:string_view",
-    ],
-)
-
-xla_cc_test(
-    name = "cpu_multi_output_fusion_test",
-    srcs = ["cpu_multi_output_fusion_test.cc"],
-    deps = [
-        ":cpu_multi_output_fusion",
-        "//xla/hlo/analysis:alias_info",
-        "//xla/hlo/ir:hlo",
-        "//xla/hlo/testlib:hlo_hardware_independent_test_base",
-        "//xla/hlo/utils:hlo_matchers",
-        "@com_google_absl//absl/strings:string_view",
-        "@com_google_googletest//:gtest_main",
     ],
 )
 
@@ -1516,7 +1206,6 @@ xla_cc_test(
         ":cpu_options",
         ":thunk_emitter",
         "//xla:comparison_util",
-        "//xla/backends/cpu/codegen/emitters:cpu_fusion_emitter_config",
         "//xla/backends/cpu/runtime:collective_thunk",
         "//xla/backends/cpu/runtime:kernel_thunk",
         "//xla/backends/cpu/runtime:thunk",

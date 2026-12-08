@@ -1237,22 +1237,38 @@ TEST(QuantizedBatchMatMulOpTest, SimpleTestQuantizedInt16Int8WithScales) {
 class UnallocatedBatchMatMulOpModel : public SingleOpModel {
  public:
   UnallocatedBatchMatMulOpModel(const TensorData& lhs, const TensorData& rhs,
-                                const TensorData& output) {
-    const int lhs_id = AddInput(lhs);
-    const int rhs_id = AddInput(rhs);
-    AddOutput(output);
+                                const TensorData& output, bool adj_x = false,
+                                bool adj_y = false,
+                                bool apply_delegate = false) {
+    lhs_id_ = AddInput(lhs);
+    rhs_id_ = AddInput(rhs);
+    output_id_ = AddOutput(output);
     SetBuiltinOp(BuiltinOperator_BATCH_MATMUL,
                  BuiltinOptions_BatchMatMulOptions,
-                 CreateBatchMatMulOptions(builder_, /*adj_x=*/false,
-                                          /*adj_y=*/false,
+                 CreateBatchMatMulOptions(builder_, adj_x, adj_y,
                                           /*asymmetric_quantize_inputs=*/true)
                      .Union());
-    BuildInterpreter({GetShape(lhs_id), GetShape(rhs_id)},
+    if (!apply_delegate) {
+      SetBypassDefaultDelegates();
+    }
+    BuildInterpreter({GetShape(lhs_id_), GetShape(rhs_id_)},
                      /*num_threads=*/1, /*allow_fp32_relax_to_fp16=*/false,
-                     /*apply_delegate=*/false, /*allocate_and_delegate=*/false);
+                     apply_delegate, /*allocate_and_delegate=*/false);
+  }
+
+  int lhs() const { return lhs_id_; }
+  int rhs() const { return rhs_id_; }
+  template <typename T>
+  std::vector<T> GetOutput() {
+    return ExtractVector<T>(output_id_);
   }
 
   using SingleOpModel::AllocateTensors;
+
+ protected:
+  int lhs_id_;
+  int rhs_id_;
+  int output_id_;
 };
 
 TEST(BatchMatMulOpTest, RejectsRank1InputInPrepare) {
@@ -1269,6 +1285,145 @@ TEST(BatchMatMulOpTest, RejectsRank6InputInPrepare) {
       /*rhs=*/{TensorType_INT8, {1, 1, 1, 1, 3, 4}, 0, 0, 1.0f, 0},
       /*output=*/{TensorType_FLOAT32});
   EXPECT_EQ(rank6_model.AllocateTensors(), kTfLiteError);
+}
+
+TEST(BatchMatMulOpTest, RejectsInt8InputsWithInt16Output) {
+  const TensorData lhs = {TensorType_INT8, {1, 3, 4}, 0, 0, 2.0f / 255.0f, -1};
+  const TensorData rhs = {TensorType_INT8, {1, 5, 4}, 0, 0, 2.0f / 255.0f, -1};
+  const TensorData output = {TensorType_INT16, {}, 0, 0, 1.0f / 32767.0f, 0};
+
+  UnallocatedBatchMatMulOpModel cpu_model(lhs, rhs, output, /*adj_x=*/false,
+                                          /*adj_y=*/true,
+                                          /*apply_delegate=*/false);
+  EXPECT_EQ(cpu_model.AllocateTensors(), kTfLiteError);
+
+  UnallocatedBatchMatMulOpModel delegated_model(lhs, rhs, output,
+                                                /*adj_x=*/false, /*adj_y=*/true,
+                                                /*apply_delegate=*/true);
+  EXPECT_EQ(delegated_model.AllocateTensors(), kTfLiteError);
+}
+
+TEST(BatchMatMulOpTest, RejectsMismatchedOutputTypes) {
+  // INT8 x INT8 -> FLOAT32
+  {
+    UnallocatedBatchMatMulOpModel m(
+        /*lhs=*/{TensorType_INT8, {1, 2, 3}, 0, 0, 0.5f, 0},
+        /*rhs=*/{TensorType_INT8, {1, 3, 4}, 0, 0, 0.5f, 0},
+        /*output=*/{TensorType_FLOAT32});
+    EXPECT_EQ(m.AllocateTensors(), kTfLiteError);
+  }
+  // FLOAT32 x FLOAT32 -> INT16 and INT8
+  {
+    UnallocatedBatchMatMulOpModel m(
+        /*lhs=*/{TensorType_FLOAT32, {1, 2, 3}},
+        /*rhs=*/{TensorType_FLOAT32, {1, 3, 4}},
+        /*output=*/{TensorType_INT16});
+    EXPECT_EQ(m.AllocateTensors(), kTfLiteError);
+  }
+  {
+    UnallocatedBatchMatMulOpModel m(
+        /*lhs=*/{TensorType_FLOAT32, {1, 2, 3}},
+        /*rhs=*/{TensorType_FLOAT32, {1, 3, 4}},
+        /*output=*/{TensorType_INT8});
+    EXPECT_EQ(m.AllocateTensors(), kTfLiteError);
+  }
+  // FLOAT32 x INT8 (hybrid) -> INT16
+  {
+    UnallocatedBatchMatMulOpModel m(
+        /*lhs=*/{TensorType_FLOAT32, {1, 2, 3}},
+        /*rhs=*/{TensorType_INT8, {1, 3, 4}, 0, 0, 0.5f, 0},
+        /*output=*/{TensorType_INT16});
+    EXPECT_EQ(m.AllocateTensors(), kTfLiteError);
+  }
+  // INT16 x INT16 -> INT8 and INT32
+  {
+    UnallocatedBatchMatMulOpModel m(
+        /*lhs=*/{TensorType_INT16, {1, 2, 3}, 0, 0, 0.5f, 0},
+        /*rhs=*/{TensorType_INT16, {1, 3, 4}, 0, 0, 0.5f, 0},
+        /*output=*/{TensorType_INT8, {}, 0, 0, 0.5f, 0});
+    EXPECT_EQ(m.AllocateTensors(), kTfLiteError);
+  }
+  {
+    UnallocatedBatchMatMulOpModel m(
+        /*lhs=*/{TensorType_INT16, {1, 2, 3}, 0, 0, 0.5f, 0},
+        /*rhs=*/{TensorType_INT16, {1, 3, 4}, 0, 0, 0.5f, 0},
+        /*output=*/{TensorType_INT32});
+    EXPECT_EQ(m.AllocateTensors(), kTfLiteError);
+  }
+  // INT16 x INT8 -> INT8 and INT32
+  {
+    UnallocatedBatchMatMulOpModel m(
+        /*lhs=*/{TensorType_INT16, {1, 2, 3}, 0, 0, 0.5f, 0},
+        /*rhs=*/{TensorType_INT8, {1, 3, 4}, 0, 0, 0.5f, 0},
+        /*output=*/{TensorType_INT8, {}, 0, 0, 0.5f, 0});
+    EXPECT_EQ(m.AllocateTensors(), kTfLiteError);
+  }
+  {
+    UnallocatedBatchMatMulOpModel m(
+        /*lhs=*/{TensorType_INT16, {1, 2, 3}, 0, 0, 0.5f, 0},
+        /*rhs=*/{TensorType_INT8, {1, 3, 4}, 0, 0, 0.5f, 0},
+        /*output=*/{TensorType_INT32});
+    EXPECT_EQ(m.AllocateTensors(), kTfLiteError);
+  }
+}
+
+TEST(BatchMatMulOpTest, Int8InputsInt32OutputRejectsNonZeroZeroPoints) {
+  // Non-zero LHS per-tensor zero point.
+  {
+    UnallocatedBatchMatMulOpModel m(
+        /*lhs=*/{TensorType_INT8, {1, 2, 3}, 0, 0, 0.5f, 1},
+        /*rhs=*/{TensorType_INT8, {1, 3, 4}, 0, 0, 0.5f, 0},
+        /*output=*/{TensorType_INT32});
+    EXPECT_EQ(m.AllocateTensors(), kTfLiteError);
+  }
+  // Non-zero RHS per-tensor zero point.
+  {
+    UnallocatedBatchMatMulOpModel m(
+        /*lhs=*/{TensorType_INT8, {1, 2, 3}, 0, 0, 0.5f, 0},
+        /*rhs=*/{TensorType_INT8, {1, 3, 4}, 0, 0, 0.5f, -2},
+        /*output=*/{TensorType_INT32});
+    EXPECT_EQ(m.AllocateTensors(), kTfLiteError);
+  }
+  // Non-zero RHS per-channel zero point.
+  {
+    UnallocatedBatchMatMulOpModel m(
+        /*lhs=*/{TensorType_INT8, {1, 2, 3}, 0, 0, 0.5f, 0},
+        /*rhs=*/
+        {TensorType_INT8,
+         {1, 3, 4},
+         /*min=*/0.0f,
+         /*max=*/0.0f,
+         /*scale=*/0.0f,
+         /*zero_point=*/0,
+         /*per_channel_quantization=*/true,
+         /*per_channel_quantization_scales=*/{0.5f, 0.5f, 0.5f, 0.5f},
+         /*per_channel_quantization_offsets=*/{0, 1, 0, 0},
+         /*channel_index=*/2},
+        /*output=*/{TensorType_INT32});
+    EXPECT_EQ(m.AllocateTensors(), kTfLiteError);
+  }
+  // Non-zero output zero point.
+  {
+    UnallocatedBatchMatMulOpModel m(
+        /*lhs=*/{TensorType_INT8, {1, 2, 3}, 0, 0, 0.5f, 0},
+        /*rhs=*/{TensorType_INT8, {1, 3, 4}, 0, 0, 0.5f, 0},
+        /*output=*/{TensorType_INT32, {}, 0, 0, 0.25f, 5});
+    EXPECT_EQ(m.AllocateTensors(), kTfLiteError);
+  }
+}
+
+TEST(BatchMatMulOpTest, Int8InputsInt32OutputAllowsZeroAffineZeroPoints) {
+  UnallocatedBatchMatMulOpModel m(
+      /*lhs=*/{TensorType_INT8, {1, 2, 3}, 0, 0, 0.5f, 0},
+      /*rhs=*/{TensorType_INT8, {1, 3, 4}, 0, 0, 0.5f, 0},
+      /*output=*/{TensorType_INT32, {}, 0, 0, 0.25f, 0});
+  ASSERT_EQ(m.AllocateTensors(), kTfLiteOk);
+  m.PopulateTensor<int8_t>(m.lhs(), {1, 2, 3, 4, 5, 6});
+  m.PopulateTensor<int8_t>(m.rhs(),
+                           {7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18});
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  EXPECT_THAT(m.GetOutput<int32_t>(),
+              ElementsAreArray({74, 80, 86, 92, 173, 188, 203, 218}));
 }
 
 class MultiAxisBatchMatMulOpModel : public SingleOpModel {

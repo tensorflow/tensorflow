@@ -18,10 +18,6 @@ limitations under the License.
 #include <stdlib.h>
 
 #include "tsl/platform/path.h"
-
-#if !defined(PLATFORM_GOOGLE) && TENSORFLOW_USE_ROCM
-#include "rocm/rocm_config.h"
-#endif
 #include "xla/tsl/platform/logging.h"
 
 namespace tsl {

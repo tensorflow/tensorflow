@@ -481,6 +481,45 @@ TEST(TracedCommandBuffer, GetOrUpdateCommandBuffer) {
   run_traced_test(3);
 }
 
+TEST(TracedCommandBuffer, GenericCacheIgnoresTraceStreamIdentity) {
+  se::StreamExecutor* executor = GpuExecutor();
+  ASSERT_OK_AND_ASSIGN(auto stream0, executor->CreateStream());
+  ASSERT_OK_AND_ASSIGN(auto stream1, executor->CreateStream());
+
+  auto traced_cmd = FakeCmd();
+  BufferAllocation allocation(/*index=*/0, /*size=*/64, /*color=*/0);
+  Shape shape = ShapeUtil::MakeShape(U8, {64});
+  Command::BufferUses buffers = {
+      BufferUse::Write(BufferAllocation::Slice(&allocation, 0, 64), shape)};
+  TracedCommandBuffer cache(&traced_cmd, buffers, /*capacity=*/2);
+
+  se::DeviceAddressBase address(reinterpret_cast<void*>(0x01234567));
+  se::StreamExecutorAddressAllocator allocator(executor);
+  BufferAllocations allocations({address}, 0, &allocator);
+  se::DeviceAddress<int32_t> output = executor->AllocateArray<int32_t>(1, 0);
+
+  int64_t traces = 0;
+  auto trace = [&](se::Stream* stream) -> absl::Status {
+    ++traces;
+    return stream->Memset32(&output, 42, sizeof(int32_t));
+  };
+
+  ASSERT_OK_AND_ASSIGN(se::CommandBuffer * graph0,
+                       cache.GetOrTraceCommandBuffer(&allocations, executor,
+                                                     stream0.get(), trace));
+  ASSERT_OK_AND_ASSIGN(se::CommandBuffer * graph1,
+                       cache.GetOrTraceCommandBuffer(&allocations, executor,
+                                                     stream1.get(), trace));
+  EXPECT_EQ(graph0, graph1);
+  EXPECT_EQ(traces, 1);
+
+  ASSERT_OK_AND_ASSIGN(se::CommandBuffer * graph0_again,
+                       cache.GetOrTraceCommandBuffer(&allocations, executor,
+                                                     stream0.get(), trace));
+  EXPECT_EQ(graph0, graph0_again);
+  EXPECT_EQ(traces, 1);
+}
+
 TEST(CommandBufferCmdTest, RecordExecutorsWithDependencies) {
   se::StreamExecutor* stream_executor = GpuExecutor();
 

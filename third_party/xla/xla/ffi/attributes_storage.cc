@@ -20,7 +20,6 @@ limitations under the License.
 #include <functional>
 #include <memory>
 #include <string>
-#include <type_traits>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -168,8 +167,7 @@ struct AttributesStorage::ConvertOption {
 // initialize XLA FFI structs with valid pointers into storage objects.
 struct AttributesStorage::FixUpAttribute {
   void operator()(AttributesStorage::Array& array) {
-    auto visitor = [&](auto& value) {
-      using T = typename std::remove_reference_t<decltype(value)>::value_type;
+    auto visitor = [&]<typename T>(std::vector<T>& value) {
       array.array.dtype = internal::NativeTypeToCApiDataType<T>();
       array.array.size = value.size();
       array.array.data = value.data();
@@ -178,8 +176,7 @@ struct AttributesStorage::FixUpAttribute {
   }
 
   void operator()(AttributesStorage::Scalar& scalar) {
-    auto visitor = [&](auto& value) {
-      using T = std::remove_reference_t<decltype(value)>;
+    auto visitor = [&]<typename T>(T& value) {
       scalar.scalar.dtype = internal::NativeTypeToCApiDataType<T>();
       scalar.scalar.value = &value;
     };

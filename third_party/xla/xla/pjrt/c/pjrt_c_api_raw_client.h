@@ -73,6 +73,34 @@ PJRT_DEFINE_STRUCT_TRAITS(PJRT_FulfillAliasRawBufferCallback_FunctionTable,
                           destroy);
 PJRT_DEFINE_STRUCT_TRAITS(PJRT_FulfillAliasRawBufferCallback, vtable);
 
+typedef struct PJRT_ExecutableLoadState PJRT_ExecutableLoadState;
+
+typedef struct PJRT_ExecutableLoadState_FunctionTable {
+  size_t struct_size;
+  size_t instance_size;
+  PJRT_Extension_Base* extension_start;
+  // Increments the reference count of `load_state`.
+  void (*inc_ref)(PJRT_ExecutableLoadState* load_state);
+  // Decrements the reference count of `load_state`, destroying it when it
+  // reaches zero.
+  void (*dec_ref)(PJRT_ExecutableLoadState* load_state);
+  // Marks `load_state` as deleted and releases associated runtime state.
+  void (*delete_load_state)(PJRT_ExecutableLoadState* load_state);
+  // Returns true if `load_state` has been deleted.
+  bool (*is_deleted)(const PJRT_ExecutableLoadState* load_state);
+  // Clears any execution state cached in `load_state`.
+  PJRT_NO_DISCARD PJRT_Error* (*clear_execution_state)(
+      PJRT_ExecutableLoadState* load_state);
+} PJRT_ExecutableLoadState_FunctionTable;
+
+struct PJRT_ExecutableLoadState {
+  const PJRT_ExecutableLoadState_FunctionTable* vtable;
+};
+
+PJRT_DEFINE_STRUCT_TRAITS(PJRT_ExecutableLoadState_FunctionTable,
+                          clear_execution_state);
+PJRT_DEFINE_STRUCT_TRAITS(PJRT_ExecutableLoadState, vtable);
+
 typedef struct PJRT_RawClient PJRT_RawClient;
 
 typedef struct PJRT_RawClient_FunctionTable {
@@ -191,14 +219,18 @@ typedef struct PJRT_RawClient_FunctionTable {
       PJRT_RawClient* client, PJRT_Memory* memory_space,
       size_t on_device_bytes_count, PJRT_RawBuffer** out_buffer,
       PJRT_FulfillAliasRawBufferCallback** out_fulfill_callback);
+  // Creates a caller-owned executable load state for `load_options` (may be
+  // nullptr for default options).
+  PJRT_NO_DISCARD PJRT_Error* (*make_load_state)(
+      PJRT_RawClient* client, const PJRT_LoadOptions* load_options,
+      PJRT_ExecutableLoadState** out_load_state);
 } PJRT_RawClient_FunctionTable;
 
 struct PJRT_RawClient {
   const PJRT_RawClient_FunctionTable* vtable;
 };
 
-PJRT_DEFINE_STRUCT_TRAITS(PJRT_RawClient_FunctionTable,
-                          create_raw_buffer_channel);
+PJRT_DEFINE_STRUCT_TRAITS(PJRT_RawClient_FunctionTable, make_load_state);
 PJRT_DEFINE_STRUCT_TRAITS(PJRT_RawClient, vtable);
 
 #ifdef __cplusplus

@@ -18,14 +18,18 @@ limitations under the License.
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
 #include <gmock/gmock.h>
+#include "absl/base/nullability.h"
 #include "absl/hash/hash.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
+#include "absl/time/time.h"
+#include "absl/types/span.h"
 #include "xla/autotuning.pb.h"
 #include "xla/backends/core/autotuner/backend_config.pb.h"
 #include "xla/backends/core/autotuner/backends.pb.h"
@@ -56,8 +60,10 @@ class MockCodegenBackend : public CodegenBackend {
   MOCK_METHOD(std::string, version, (), (const, override));
   MOCK_METHOD(absl::StatusOr<std::vector<std::unique_ptr<BackendConfig>>>,
               GetSupportedConfigs, (const HloInstruction& instr), (override));
-  MOCK_METHOD(absl::StatusOr<std::vector<EstimatedConfig>>,
-              GetSupportedConfigsWithEstimates, (const HloInstruction& instr),
+  MOCK_METHOD(absl::StatusOr<std::vector<std::optional<absl::Duration>>>,
+              EstimateConfigs,
+              (const HloInstruction& instr,
+               absl::Span<const BackendConfig* absl_nonnull const> configs),
               (override));
   MOCK_METHOD(absl::StatusOr<std::unique_ptr<BackendConfig>>, GetDefaultConfig,
               (const HloInstruction& instr), (override));

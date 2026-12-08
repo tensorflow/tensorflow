@@ -33,7 +33,6 @@ limitations under the License.
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
 #include "xla/array2d.h"
-#include "xla/core/collectives/reduction_kind.h"
 #include "xla/hlo/ir/collective_op_group_mode.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
@@ -41,7 +40,6 @@ limitations under the License.
 #include "xla/hlo/ir/replica_group.h"
 #include "xla/hlo/parser/hlo_parser.h"
 #include "xla/hlo/transforms/collectives/collective_permute_cycle.h"
-#include "xla/literal.h"
 #include "xla/literal_util.h"
 #include "xla/runtime/device_id.h"
 #include "xla/service/computation_placer.h"
@@ -1347,14 +1345,6 @@ INSTANTIATE_TEST_SUITE_P(
         GetParticipantCountsForReplicaGroupsTest::ParamType>& info) {
       return info.param.test_name;
     });
-
-TEST(GetReductionIdentity, NoCrashForComplexType) {
-  std::optional<Literal> identity =
-      GetReductionIdentity(ReductionKind::MIN, C64);
-  EXPECT_FALSE(identity.has_value());
-  identity = GetReductionIdentity(ReductionKind::MAX, C128);
-  EXPECT_FALSE(identity.has_value());
-}
 
 }  // namespace GetParticipantCountsForReplicaGroupsTest
 class IsNcclSymmetricBuffersEnabledForCollectiveTest : public ::testing::Test {

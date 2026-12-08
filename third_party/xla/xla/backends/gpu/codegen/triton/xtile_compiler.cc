@@ -27,6 +27,7 @@ limitations under the License.
 #include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/log/vlog_is_on.h"
+#include "absl/numeric/bits.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
@@ -512,6 +513,24 @@ absl::StatusOr<TritonKernelSource> LowerTritonToLlvmDialect(
         "(num_warps, num_ctas, num_stages) must be positive, but got: (",
         num_warps, ", ", num_ctas, ", ", num_stages, ")"));
   }
+  if (num_ctas > 1) {
+    // CUDA thread block clusters exist on sm_90+ with a portable maximum of 8
+    // CTAs (larger cluster sizes are non-portable and can fail to launch on
+    // smaller GPUs or MIG slices). Triton's CGA layouts split tiles by powers
+    // of two, so `num_ctas` must be one.
+    constexpr int kMaxPortableClusterSize = 8;
+    const auto* cuda_cc = gpu_cc.cuda_compute_capability();
+    if (cuda_cc == nullptr || !cuda_cc->IsAtLeastHopper()) {
+      return absl::FailedPreconditionError(
+          "CTA clusters (num_ctas > 1) require Hopper or newer CUDA GPUs.");
+    }
+    if (!absl::has_single_bit(static_cast<unsigned int>(num_ctas)) ||
+        num_ctas > kMaxPortableClusterSize) {
+      return absl::FailedPreconditionError(absl::StrCat(
+          "num_ctas must be a power of two <= ", kMaxPortableClusterSize,
+          ", but got: ", num_ctas));
+    }
+  }
   const bool enable_pdl = IsPdlEnabled(hlo_config.debug_options(), gpu_cc);
   CreateTritonXlaPipeline(&pm, gpu_cc, /*rewrite_int4=*/is_xla_fusion,
                           block_level_parameters.is_tma_allowed, num_stages,
@@ -519,7 +538,8 @@ absl::StatusOr<TritonKernelSource> LowerTritonToLlvmDialect(
                           enable_pdl);
 
   CreateTritonPipeline(&pm, gpu_cc, num_warps, num_ctas, num_stages,
-                       block_level_parameters.mfma_size);
+                       block_level_parameters.mfma_size,
+                       block_level_parameters.kpack);
 
   // Triton generates pointers to the global address space, while XLA needs a
   // kernel signature with pointers to the generic address space.
@@ -616,6 +636,12 @@ absl::StatusOr<TritonWrapperResult> CompileTritonToLLVM(
   }
   VLOG(2) << "Global scratch memory usage: " << global_scratch_memory_size
           << " B";
+  if (is_xla_fusion && global_scratch_memory_size > 0) {
+    return absl::ResourceExhaustedError(absl::StrFormat(
+        "Global scratch memory is not supported for XLA Triton fusions "
+        "(requested %d B).",
+        global_scratch_memory_size));
+  }
 
   std::vector<llvm::Metadata*> captured_nvvm_annotations;
   std::unique_ptr<llvm::Module> ll_triton_module;

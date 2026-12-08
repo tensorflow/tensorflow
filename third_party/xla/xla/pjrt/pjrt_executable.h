@@ -484,6 +484,16 @@ class PjRtExecutable {
   virtual absl::StatusOr<struct CompileOptions> GetCompileOptions() const {
     return absl::UnimplementedError("GetCompileOptions is not implemented.");
   }
+
+  template <typename T>
+  T* down_cast() {
+    return dynamic_cast<T*>(this);
+  }
+
+  template <typename T>
+  const T* down_cast() const {
+    return dynamic_cast<const T*>(this);
+  }
 };
 
 class PjRtExecutableUtil {

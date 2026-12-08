@@ -28,6 +28,7 @@ limitations under the License.
 
 #include "absl/algorithm/container.h"
 #include "absl/base/attributes.h"
+#include "absl/base/call_once.h"
 #include "absl/cleanup/cleanup.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/inlined_vector.h"
@@ -180,6 +181,18 @@ ABSL_ATTRIBUTE_NO_SANITIZE_CFI void DeleteSerializedShape(
 ABSL_ATTRIBUTE_NO_SANITIZE_CFI void DeleteSerializedProto(
     void (*deleter)(PJRT_SerializedProto*), PJRT_SerializedProto* holder) {
   deleter(holder);
+}
+
+ABSL_ATTRIBUTE_NO_SANITIZE_CFI void InvokeCopyRawToHostFutureCallback(
+    void (*callback)(PJRT_Buffer_CopyRawToHostFuture_Callback_Args*),
+    PJRT_Buffer_CopyRawToHostFuture_Callback_Args* args) {
+  callback(args);
+}
+
+ABSL_ATTRIBUTE_NO_SANITIZE_CFI void InvokeDonateWithControlDependencyCallback(
+    void (*callback)(PJRT_Buffer_DonateWithControlDependency_Callback_Args*),
+    PJRT_Buffer_DonateWithControlDependency_Callback_Args* args) {
+  callback(args);
 }
 
 }  // namespace
@@ -1266,9 +1279,13 @@ PjRtCApiClient::BufferFromHostBuffer(
   int64_t traceme_context_id = pjrt::GetTracemeContextId(pjrt_c_api());
   tsl::profiler::TraceMeConsumer consumer(
       [&dims, &type]() {
-        xla::Shape shape = xla::Shape(type, dims);
-        return absl::StrCat("PjRtCApiCompiler::BufferFromHostBuffer(",
-                            shape.ToString(), ")");
+        absl::StatusOr<xla::Shape> shape =
+            type == TOKEN
+                ? absl::StatusOr<xla::Shape>(xla::ShapeUtil::MakeTokenShape())
+                : xla::ShapeUtil::MakeValidatedShape(type, dims);
+        return absl::StrCat(
+            "PjRtCApiCompiler::BufferFromHostBuffer(",
+            shape.ok() ? shape->ToString() : PrimitiveType_Name(type), ")");
       },
       tsl::profiler::ContextType::kPjrtLibraryCall, traceme_context_id);
   return BufferFromHostBufferInternalImpl(
@@ -1288,6 +1305,18 @@ PjRtCApiClient::BufferFromHostLiteral(const LiteralSlice& literal,
       },
       tsl::profiler::ContextType::kPjrtLibraryCall, traceme_context_id);
 
+  if (literal.shape().IsToken()) {
+    return BufferFromHostBufferInternalImpl(
+        /*data=*/nullptr, TOKEN, /*dims=*/{}, /*byte_strides=*/std::nullopt,
+        HostBufferSemantics::kImmutableUntilTransferCompletes,
+        /*on_done_with_host_buffer=*/nullptr, memory_space, device_layout);
+  }
+  if (!literal.shape().IsArray()) {
+    return InvalidArgument(
+        "PjRtCApiClient::BufferFromHostLiteral only supports array or token "
+        "shapes, got %s",
+        literal.shape().ToString());
+  }
   if (literal.shape().is_dynamic()) {
     return Unimplemented(
         "PJRT C API does not support dynamic shapes for "
@@ -1676,7 +1705,6 @@ PjRtCApiClient::CrossHostReceiveBuffers(
 class PjRtCApiAsyncHostToDeviceTransferManager
     : public PjRtClient::AsyncHostToDeviceTransferManager {
  public:
-  ABSL_ATTRIBUTE_NO_SANITIZE_CFI
   PjRtCApiAsyncHostToDeviceTransferManager(
       PjRtCApiClient* client,
       PJRT_AsyncHostToDeviceTransferManager* c_transfer_manager)
@@ -1976,6 +2004,10 @@ DeviceAttributesFromPjRtValues(
         attributes[attribute_name] = PjRtDeviceAttribute(int64_array);
         break;
       }
+      case PJRT_NamedValue_Type::PJRT_NamedValue_kBool: {
+        attributes[attribute_name] = PjRtDeviceAttribute(attribute.bool_value);
+        break;
+      }
       // Do not allow other types (such as
       // PJRT_NamedValue::PJRT_NamedValue_kFloat) since device attributes
       // currently should not return other types. Also C API client currently
@@ -2268,7 +2300,6 @@ PjRtCApiDevice::CreateAsyncTrackingEvent(absl::string_view description) const {
   return std::make_unique<PjRtCApiAsyncTrackingEvent>(api, args.event);
 }
 
-ABSL_ATTRIBUTE_NO_SANITIZE_CFI
 PjRtCApiAsyncTrackingEvent::PjRtCApiAsyncTrackingEvent(
     const PJRT_Api* c_api, PJRT_AsyncTrackingEvent* event)
     : c_api_(c_api), event_(event) {}
@@ -2359,7 +2390,6 @@ absl::string_view PjRtCApiMemorySpace::ToString() const {
 
 // ------------------------------- Executables ---------------------------------
 
-ABSL_ATTRIBUTE_NO_SANITIZE_CFI
 PjRtCApiExecutable::PjRtCApiExecutable(const PJRT_Api* c_api,
                                        PJRT_Executable* executable)
     : c_api_(c_api),
@@ -3761,7 +3791,6 @@ bool PjRtCApiLoadedExecutable::IsDeleted() const {
 
 // ---------------------------------- Buffers ----------------------------------
 
-ABSL_ATTRIBUTE_NO_SANITIZE_CFI
 PjRtCApiBuffer::PjRtCApiBuffer(PjRtCApiClient* client, PJRT_Buffer* buffer)
     : client_(client),
       buffer_(buffer, ::pjrt::MakeBufferDeleter(client->pjrt_c_api())),
@@ -4101,7 +4130,7 @@ Future<> PjRtCApiBuffer::CopyRawToHostFuture(Future<void*> dst, int64_t offset,
           callback_args.error_message_size = dst.status().message().size();
         }
         callback_args.callback_data = callback_data;
-        callback(&callback_args);
+        InvokeCopyRawToHostFutureCallback(callback, &callback_args);
       });
   CHECK(args.event != nullptr);
   return pjrt::ConvertCEventToCppFuture(args.event, api);
@@ -4299,7 +4328,7 @@ PjRtCApiBuffer::DonateWithControlDependency(Future<> dependency) {
       cb_args.error_message = s.message().data();
       cb_args.error_message_size = s.message().size();
     }
-    callback(&cb_args);
+    InvokeDonateWithControlDependencyCallback(callback, &cb_args);
   });
   return std::unique_ptr<PjRtBuffer>(
       std::make_unique<PjRtCApiBuffer>(client_, args.out_buffer));
@@ -5243,6 +5272,97 @@ PjRtCApiCompiler::DeserializePjRtTopologyDescription(
                                                        /*owned=*/true);
 }
 
+namespace {
+
+ABSL_ATTRIBUTE_NO_SANITIZE_CFI
+absl::StatusOr<std::unique_ptr<PjRtPhaseCompiler>> CreateCApiPhaseCompiler(
+    const PJRT_Api* c_api) {
+  auto phase_compile_extension =
+      pjrt::FindExtension<PJRT_PhaseCompile_Extension>(
+          c_api, PJRT_Extension_Type::PJRT_Extension_Type_PhaseCompile);
+  if (phase_compile_extension == nullptr) {
+    return absl::UnimplementedError("Phase compile extension not found");
+  }
+  if (phase_compile_extension->base.struct_size <
+      PJRT_STRUCT_SIZE(PJRT_PhaseCompile_Extension,
+                       phase_compile_c_buffers_destroy)) {
+    return absl::UnimplementedError(
+        absl::StrCat("PJRT_PhaseCompile_Extension struct_size (",
+                     phase_compile_extension->base.struct_size,
+                     ") is smaller than minimum required size (",
+                     PJRT_STRUCT_SIZE(PJRT_PhaseCompile_Extension,
+                                      phase_compile_c_buffers_destroy),
+                     ")."));
+  }
+
+  // Ensure all mandatory v1 callbacks are defined before exposing the phase
+  // compiler.
+  const struct {
+    bool present;
+    absl::string_view name;
+  } required_v1_callbacks[] = {
+      {phase_compile_extension->phase_compile_get_compiler != nullptr,
+       "phase_compile_get_compiler"},
+      {phase_compile_extension->phase_compile_destroy_compiler != nullptr,
+       "phase_compile_destroy_compiler"},
+      {phase_compile_extension->phase_compile_run_phases != nullptr,
+       "phase_compile_run_phases"},
+      {phase_compile_extension->phase_compile_get_phase_names != nullptr,
+       "phase_compile_get_phase_names"},
+      {phase_compile_extension->phase_compile_c_buffers_destroy != nullptr,
+       "phase_compile_c_buffers_destroy"},
+  };
+  for (const auto& cb : required_v1_callbacks) {
+    if (!cb.present) {
+      return absl::InternalError(absl::StrCat(
+          cb.name,
+          " callback of the phase compile extension must not be null"));
+    }
+  }
+
+  PJRT_PhaseCompile_Get_Compiler_Args get_compiler_args = {};
+  get_compiler_args.struct_size =
+      PJRT_PhaseCompile_Get_Compiler_Args_STRUCT_SIZE;
+  get_compiler_args.extension_start = nullptr;
+  RETURN_STATUS_IF_PJRT_ERROR(
+      phase_compile_extension->phase_compile_get_compiler(&get_compiler_args),
+      c_api);
+
+  if (get_compiler_args.phase_compiler == nullptr) {
+    return absl::InternalError(
+        "PJRT_PhaseCompile_Get_Compiler returned nullptr");
+  }
+  return std::make_unique<PjRtCApiPhaseCompiler>(
+      c_api, phase_compile_extension, get_compiler_args.phase_compiler);
+}
+
+}  // namespace
+
+PjRtPhaseCompiler* PjRtCApiCompiler::GetOrCreatePhaseCompiler() const {
+  absl::call_once(phase_compiler_once_, [this] {
+    if (c_api_ == nullptr) {
+      return;
+    }
+    absl::StatusOr<std::unique_ptr<PjRtPhaseCompiler>> phase_compiler =
+        CreateCApiPhaseCompiler(c_api_);
+    if (phase_compiler.ok()) {
+      phase_compiler_ = std::move(*phase_compiler);
+    } else {
+      VLOG(1) << "PjRtCApiCompiler::AsPhaseCompiler() unavailable: "
+              << phase_compiler.status();
+    }
+  });
+  return phase_compiler_.get();
+}
+
+PjRtPhaseCompiler* PjRtCApiCompiler::AsPhaseCompiler() {
+  return GetOrCreatePhaseCompiler();
+}
+
+const PjRtPhaseCompiler* PjRtCApiCompiler::AsPhaseCompiler() const {
+  return GetOrCreatePhaseCompiler();
+}
+
 // -------------------------------- API access ---------------------------------
 
 absl::StatusOr<std::unique_ptr<PjRtClient>> GetCApiClient(
@@ -5350,7 +5470,6 @@ absl::StatusOr<std::unique_ptr<PjRtCompiler>> GetCApiCompiler() {
   return true;
 }();
 
-ABSL_ATTRIBUTE_NO_SANITIZE_CFI
 absl::StatusOr<std::unique_ptr<PjRtPhaseCompiler>> GetCApiPhaseCompiler(
     absl::string_view device_type) {
   ABSL_ASSIGN_OR_RETURN(const PJRT_Api* c_api, pjrt::PjrtApi(device_type));
@@ -5358,38 +5477,7 @@ absl::StatusOr<std::unique_ptr<PjRtPhaseCompiler>> GetCApiPhaseCompiler(
     return absl::InternalError(
         absl::StrCat("PJRT C API is nullptr for ", device_type));
   }
-  // Ensure the Phase Compile extension is available and that the
-  // 'phase_compile_get_compiler' and 'phase_compile_destroy_compiler'
-  // callbacks are defined, as they are mandatory for the PjRtCApiPhaseCompiler
-  // to function.
-  auto phase_compile_extension =
-      pjrt::FindExtension<PJRT_PhaseCompile_Extension>(
-          c_api, PJRT_Extension_Type::PJRT_Extension_Type_PhaseCompile);
-  if (phase_compile_extension == nullptr) {
-    return absl::InternalError("Phase compile extension not found");
-  }
-
-  if (phase_compile_extension->phase_compile_get_compiler == nullptr) {
-    return absl::InternalError(
-        "phase_compile_get_compiler callback of the phase compile extension "
-        "must not be null");
-  }
-  if (phase_compile_extension->phase_compile_destroy_compiler == nullptr) {
-    return absl::InternalError(
-        "phase_compile_destroy_compiler callback of the phase compile "
-        "extension must not be null");
-  }
-
-  PJRT_PhaseCompile_Get_Compiler_Args get_compiler_args;
-  get_compiler_args.struct_size =
-      PJRT_PhaseCompile_Get_Compiler_Args_STRUCT_SIZE;
-  get_compiler_args.extension_start = nullptr;
-  RETURN_STATUS_IF_PJRT_ERROR(
-      phase_compile_extension->phase_compile_get_compiler(&get_compiler_args),
-      c_api);
-
-  return std::make_unique<PjRtCApiPhaseCompiler>(
-      c_api, phase_compile_extension, get_compiler_args.phase_compiler);
+  return CreateCApiPhaseCompiler(c_api);
 }
 
 absl::StatusOr<std::unique_ptr<PjRtPhaseCompiler>> GetCApiPhaseCompiler() {
@@ -5407,12 +5495,12 @@ absl::StatusOr<std::unique_ptr<PjRtPhaseCompiler>> GetCApiPhaseCompiler() {
   return GetCApiPhaseCompiler(device_types[0]);
 }
 
-ABSL_ATTRIBUTE_NO_SANITIZE_CFI
 PjRtCApiRuntimeAbiVersion::PjRtCApiRuntimeAbiVersion(
     PJRT_RuntimeAbiVersion* c_abi_version, const PJRT_Api* c_api,
     const PJRT_AbiVersion_Extension* extension)
     : c_abi_version_(c_abi_version), c_api_(c_api), extension_(extension) {}
 
+ABSL_ATTRIBUTE_NO_SANITIZE_CFI
 PjRtCApiRuntimeAbiVersion::~PjRtCApiRuntimeAbiVersion() {
   PJRT_RuntimeAbiVersion_Destroy_Args args;
   args.struct_size = PJRT_RuntimeAbiVersion_Destroy_Args_STRUCT_SIZE;
@@ -5486,12 +5574,12 @@ PjRtPlatformId PjRtCApiRuntimeAbiVersion::platform_id() const {
   return args.platform_id;
 }
 
-ABSL_ATTRIBUTE_NO_SANITIZE_CFI
 PjRtCApiExecutableAbiVersion::PjRtCApiExecutableAbiVersion(
     PJRT_ExecutableAbiVersion* c_abi_version, const PJRT_Api* c_api,
     const PJRT_AbiVersion_Extension* extension)
     : c_abi_version_(c_abi_version), c_api_(c_api), extension_(extension) {}
 
+ABSL_ATTRIBUTE_NO_SANITIZE_CFI
 PjRtCApiExecutableAbiVersion::~PjRtCApiExecutableAbiVersion() {
   PJRT_ExecutableAbiVersion_Destroy_Args args;
   args.struct_size = PJRT_ExecutableAbiVersion_Destroy_Args_STRUCT_SIZE;

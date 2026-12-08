@@ -39,10 +39,7 @@ cc_library(
     visibility = internal_visibility([
         "//tensorflow/core/profiler/rpc:__pkg__",
     ]),
-    deps = [
-        "@com_google_absl//absl/base:core_headers",
-        "@xla//xla/tsl/profiler/utils:math_utils",
-    ],
+    deps = ["@xla//xla/tsl/profiler/utils:math_utils"],
 )
 
 cc_library(

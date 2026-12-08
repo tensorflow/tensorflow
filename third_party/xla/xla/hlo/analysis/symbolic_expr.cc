@@ -43,7 +43,6 @@ limitations under the License.
 #include "mlir/IR/MLIRContext.h"
 #include "mlir/Support/StorageUniquer.h"
 #include "mlir/Support/TypeID.h"
-#include "xla/hlo/analysis/symbolic_map.h"
 #include "xla/hlo/analysis/symbolic_map_serialization.h"
 
 namespace xla {
@@ -718,40 +717,31 @@ int64_t SymbolicExpr::Evaluate(
   }
 }
 
-std::optional<int64_t> SafeEvaluateSymbolicExpr(
-    SymbolicExpr expr, absl::Span<int64_t const> dims,
-    absl::Span<int64_t const> syms) {
-  if (!expr) {
+std::optional<int64_t> SymbolicExpr::SafeEvaluate(
+    absl::Span<const int64_t> variable_values) const {
+  if (!*this) {
     return std::nullopt;
   }
-  if (expr.GetType() == SymbolicExprType::kVariable) {
-    int64_t num_dims = dims.size();
-    if (IsSymbol(expr, num_dims)) {
-      int64_t sym_index = GetSymbolIndex(expr, num_dims);
-      if (sym_index < 0 || sym_index >= syms.size()) {
-        return std::nullopt;
-      }
-      return syms[sym_index];
-    }
-    int64_t dim_index = GetDimensionIndex(expr, num_dims);
-    if (dim_index < 0 || dim_index >= dims.size()) {
-      return std::nullopt;
-    }
-    return dims[dim_index];
+  if (GetType() == SymbolicExprType::kVariable) {
+    int64_t var_id = GetValue();
+    CHECK(var_id >= 0 && var_id < variable_values.size())
+        << "SafeEvaluate has not provided a value for VariableID " << var_id
+        << " (variable_values.size() = " << variable_values.size() << ").";
+    return variable_values[var_id];
   }
-  if (expr.GetType() == SymbolicExprType::kConstant) {
-    return expr.GetValue();
+  if (GetType() == SymbolicExprType::kConstant) {
+    return GetValue();
   }
-  auto lhs = SafeEvaluateSymbolicExpr(expr.GetLHS(), dims, syms);
-  auto rhs = SafeEvaluateSymbolicExpr(expr.GetRHS(), dims, syms);
+  std::optional<int64_t> lhs = GetLHS().SafeEvaluate(variable_values);
+  std::optional<int64_t> rhs = GetRHS().SafeEvaluate(variable_values);
   if (!lhs || !rhs) {
     return std::nullopt;
   }
 
   int64_t result;
   bool result_division_is_undefined =
-      rhs == 0 || (lhs == std::numeric_limits<int64_t>::min() && rhs == -1);
-  switch (expr.GetType()) {
+      *rhs == 0 || (*lhs == std::numeric_limits<int64_t>::min() && *rhs == -1);
+  switch (GetType()) {
     case SymbolicExprType::kAdd:
       if (llvm::AddOverflow(*lhs, *rhs, result)) {
         return std::nullopt;
@@ -778,7 +768,7 @@ std::optional<int64_t> SafeEvaluateSymbolicExpr(
     case SymbolicExprType::kMin:
       return std::make_optional(std::min(*lhs, *rhs));
     default:
-      LOG(FATAL) << "Unknown binary op: " << static_cast<int>(expr.GetType());
+      LOG(FATAL) << "Unknown binary op: " << static_cast<int>(GetType());
   }
 }
 

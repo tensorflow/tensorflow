@@ -16,7 +16,10 @@ limitations under the License.
 #include "xla/stream_executor/rocm/rocm_vmm_allocator.h"
 
 #include <cstdint>
+#include <cstdlib>
 #include <memory>
+#include <optional>
+#include <string>
 #include <vector>
 
 #include <gmock/gmock.h>
@@ -28,6 +31,7 @@ limitations under the License.
 #include "xla/stream_executor/platform_manager.h"
 #include "xla/stream_executor/stream.h"
 #include "xla/stream_executor/stream_executor.h"
+#include "xla/tsl/platform/env.h"
 
 namespace stream_executor::gpu {
 namespace {
@@ -91,6 +95,54 @@ TEST_F(RocmVmmAllocatorTest, MemcpyRoundTrip) {
   ASSERT_OK(stream->BlockHostUntilDone());
 
   EXPECT_EQ(host_src, host_dst);
+}
+
+class NcclCuMemEnabledTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    if (const char* value = std::getenv("NCCL_CUMEM_ENABLE")) {
+      original_value_ = value;
+    }
+  }
+
+  void TearDown() override {
+    if (original_value_.has_value()) {
+      EXPECT_EQ(tsl::setenv("NCCL_CUMEM_ENABLE", original_value_->c_str(),
+                            /*overwrite=*/1),
+                0);
+    } else {
+      EXPECT_EQ(tsl::unsetenv("NCCL_CUMEM_ENABLE"), 0);
+    }
+  }
+
+ private:
+  std::optional<std::string> original_value_;
+};
+
+TEST_F(NcclCuMemEnabledTest, UnsetReturnsFalse) {
+  ASSERT_EQ(tsl::unsetenv("NCCL_CUMEM_ENABLE"), 0);
+  EXPECT_FALSE(internal::ReadNcclCuMemEnabledFromEnv());
+}
+
+TEST_F(NcclCuMemEnabledTest, ZeroAndNegativeReturnFalse) {
+  for (const char* value : {"0", "-1", "-100"}) {
+    ASSERT_EQ(tsl::setenv("NCCL_CUMEM_ENABLE", value, /*overwrite=*/1), 0);
+    EXPECT_FALSE(internal::ReadNcclCuMemEnabledFromEnv()) << "value=" << value;
+  }
+}
+
+TEST_F(NcclCuMemEnabledTest, PositiveReturnsTrue) {
+  for (const char* value : {"1", "2", "42"}) {
+    ASSERT_EQ(tsl::setenv("NCCL_CUMEM_ENABLE", value, /*overwrite=*/1), 0);
+    EXPECT_TRUE(internal::ReadNcclCuMemEnabledFromEnv()) << "value=" << value;
+  }
+}
+
+TEST_F(NcclCuMemEnabledTest, UnparsableReturnsFalse) {
+  for (const char* value : {"", "abc", "true", "1abc"}) {
+    ASSERT_EQ(tsl::setenv("NCCL_CUMEM_ENABLE", value, /*overwrite=*/1), 0);
+    EXPECT_FALSE(internal::ReadNcclCuMemEnabledFromEnv()) << "value=" << value;
+  }
 }
 
 }  // namespace

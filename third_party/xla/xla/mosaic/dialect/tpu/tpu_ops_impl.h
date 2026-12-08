@@ -2692,8 +2692,8 @@ struct OpVerifiers : private DialectBindings {
 
     auto pattern = op.getPattern();
     auto shape = result_ty.getShape();
-    if (shape.size() < 2 || shape.size() > 3) {
-      return op.emitOpError("Vreg rank should be 2 or 3");
+    if (shape.empty()) {
+      return op.emitOpError("Expected non-empty vreg shape");
     }
     auto sublane_count = shape[0];
 
@@ -2769,6 +2769,68 @@ struct OpVerifiers : private DialectBindings {
   static LogicalResult verifyMemRefMemorySpaceIsOp(MemRefMemorySpaceIsOpT op) {
     if (op.getMemorySpace().getValue() == MemorySpace::kAny) {
       return op.emitOpError("Comparing to 'any' can never succeed");
+    }
+    return success();
+  }
+
+  template <typename AllocaUnionOpT>
+  static LogicalResult verifyAllocaUnionOp(AllocaUnionOpT op) {
+    ArrayRef<int32_t> group_sizes = op.getGroupSizes();
+    if (group_sizes.empty()) {
+      return op.emitOpError("expected at least one group in group_sizes");
+    }
+    int64_t expected_results = 0;
+    for (auto [group_idx, group_size] : llvm::enumerate(group_sizes)) {
+      if (group_size <= 0) {
+        return op.emitOpError("group #")
+               << group_idx << " size must be positive, got " << group_size;
+      }
+      expected_results += group_size;
+    }
+    const size_t num_results = op.getResults().size();
+    if (expected_results != static_cast<int64_t>(num_results)) {
+      return op.emitOpError("sum of group_sizes (")
+             << expected_results << ") must equal number of results ("
+             << num_results << ")";
+    }
+
+    Attribute first_space;
+    for (auto [idx, result] : llvm::enumerate(op.getResults())) {
+      auto memref_type = cast<MemRefType>(result.getType());
+      if (!memref_type.hasStaticShape()) {
+        return op.emitOpError("result #")
+               << idx << " must have a static shape, got " << memref_type;
+      }
+      if (!memref_type.getElementType().isIntOrFloat()) {
+        return op.emitOpError("result #")
+               << idx << " must have int or float element type, got "
+               << memref_type.getElementType();
+      }
+      if (auto tiled = dyn_cast<TiledLayoutAttr>(memref_type.getLayout())) {
+        if (tiled.hasDynamicStrides() ||
+            !tiled.tilesAreKnownContiguous(memref_type.getShape())) {
+          return op.emitOpError("result #")
+                 << idx << " must have contiguous tile strides, got "
+                 << memref_type;
+        }
+      } else if (!memref_type.getLayout().isIdentity()) {
+        return op.emitOpError("result #")
+               << idx << " must have an identity or contiguous tiled layout, "
+               << "got " << memref_type;
+      }
+      if (idx == 0) {
+        first_space = memref_type.getMemorySpace();
+        if (!HasMemorySpace(memref_type, MemorySpace::kVmem) &&
+            !HasMemorySpace(memref_type, MemorySpace::kSmem)) {
+          return op.emitOpError("results must be in vmem or smem, got ")
+                 << first_space;
+        }
+      } else if (memref_type.getMemorySpace() != first_space) {
+        return op.emitOpError(
+                   "all results must share the same memory space, "
+                   "got ")
+               << first_space << " and " << memref_type.getMemorySpace();
+      }
     }
     return success();
   }

@@ -64,6 +64,7 @@ constexpr PrimitiveType Component(PrimitiveType T) {
 // Associates constants and types with a PrimitiveType (T) and number of test
 // arguments (N) for the exhaustive test infrastructure.
 template <PrimitiveType T, size_t N>
+  requires(N == 1 || N == 2)
 class ExhaustiveOpTestTraits {
  public:
   static constexpr PrimitiveType kT = T;
@@ -99,24 +100,17 @@ class ExhaustiveOpTestTraits {
   using LiteralInputs = std::array<Literal, N>;
   using XlaInputs = std::array<XlaOp, N>;
 
-  using EnqueueOp = std::conditional_t<
-      N == 1, std::function<XlaOp(XlaOp)>,
-      std::conditional_t<N == 2, std::function<XlaOp(XlaOp, XlaOp)>,
-                         std::enable_if_t<N == 1 || N == 2, void>>>;
-  using EvaluateOp = std::conditional_t<
-      N == 1, NativeRefT (*)(NativeRefT),
-      std::conditional_t<N == 2, NativeRefT (*)(NativeRefT, NativeRefT),
-                         std::enable_if_t<N == 1 || N == 2, void>>>;
+  using EnqueueOp = std::conditional_t<N == 1, std::function<XlaOp(XlaOp)>,
+                                       std::function<XlaOp(XlaOp, XlaOp)>>;
+  using EvaluateOp = std::conditional_t<N == 1, NativeRefT (*)(NativeRefT),
+                                        NativeRefT (*)(NativeRefT, NativeRefT)>;
   using OutputRangeCheck = std::function<bool(NativeInputs, NativeT)>;
 
-  using ErrorSpecGen = std::conditional_t<
-      N == 1, std::function<ErrorSpec(NativeT)>,
-      std::conditional_t<N == 2, std::function<ErrorSpec(NativeT, NativeT)>,
-                         std::enable_if_t<N == 1 || N == 2, void>>>;
-  using ErrorSpecGenFnPtr = std::conditional_t<
-      N == 1, ErrorSpec (*)(NativeT),
-      std::conditional_t<N == 2, ErrorSpec (*)(NativeT, NativeT),
-                         std::enable_if_t<N == 1 || N == 2, void>>>;
+  using ErrorSpecGen =
+      std::conditional_t<N == 1, std::function<ErrorSpec(NativeT)>,
+                         std::function<ErrorSpec(NativeT, NativeT)>>;
+  using ErrorSpecGenFnPtr = std::conditional_t<N == 1, ErrorSpec (*)(NativeT),
+                                               ErrorSpec (*)(NativeT, NativeT)>;
 
   // Returns an ErrorSpecGen that sets no error tolerances.
   //

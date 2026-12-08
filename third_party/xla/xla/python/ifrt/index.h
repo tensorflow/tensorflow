@@ -62,7 +62,7 @@ class Index {
   Index(const Index&) = default;
   Index(Index&&) = default;
   Index& operator=(const Index&) = default;
-  Index& operator=(Index&&) = default;
+  Index& operator=(Index&&) noexcept = default;
 
   // Constructs `Index` from `IndexProto`.
   static absl::StatusOr<Index> FromProto(const IndexProto& proto);
@@ -82,12 +82,7 @@ class Index {
 
   absl::Span<const int64_t> elements() const { return elements_; }
 
-  bool operator==(const Index& other) const {
-    return elements_ == other.elements_;
-  }
-  bool operator!=(const Index& other) const {
-    return elements_ != other.elements_;
-  }
+  bool operator==(const Index& other) const = default;
 
   template <typename H>
   friend H AbslHashValue(H h, const Index& index);

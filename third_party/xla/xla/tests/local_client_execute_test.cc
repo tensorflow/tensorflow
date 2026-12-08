@@ -13,13 +13,18 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
+#include <cstdint>
+#include <limits>
 #include <memory>
 #include <utility>
 #include <vector>
 
 #include "xla/tests/xla_test_backend_predicates.h"
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include "absl/base/casts.h"
 #include "absl/status/statusor.h"
+#include "absl/types/span.h"
 #include "xla/client/client_library.h"
 #include "xla/client/local_client.h"
 #include "xla/hlo/builder/sharding_builder.h"
@@ -39,14 +44,22 @@ limitations under the License.
 #include "xla/tests/literal_test_util.h"
 #include "xla/tests/local_client_test_base.h"
 #include "xla/tests/test_utils.h"
+#include "xla/tsl/platform/threadpool.h"
 #include "xla/xla_data.pb.h"
 #include "tsl/platform/env.h"
 #include "tsl/platform/test_benchmark.h"
 
+#define EIGEN_USE_THREADS
+#include "unsupported/Eigen/CXX11/Tensor"
+
 namespace xla {
 namespace {
 
+using ::testing::AllOf;
 using ::testing::ContainsRegex;
+using ::testing::Each;
+using ::testing::ElementsAreArray;
+using ::testing::SizeIs;
 
 class LocalClientExecuteTest : public LocalClientTestBase {
  protected:
@@ -913,6 +926,145 @@ TEST_F(LocalClientExecuteTest, InfeedOutfeedTest) {
       local_client_->default_device_ordinal(), &result));
 
   LiteralTestUtil::ExpectR1Equal<float>({-4.0, 125.0, 45.0}, result);
+}
+
+// Returns the bit patterns of the elements of an F32 literal, so that tests can
+// tell subnormals, zeros and negative zeros apart exactly.
+std::vector<uint32_t> FloatBits(const Literal& literal) {
+  std::vector<uint32_t> bits;
+  for (float value : literal.data<float>()) {
+    bits.push_back(absl::bit_cast<uint32_t>(value));
+  }
+  return bits;
+}
+
+// Inputs whose halves are (in order) a subnormal, a negative subnormal, a
+// normal number, and a subnormal produced by underflow of the smallest normal.
+constexpr float kFtzInputs[] = {1e-44f, -1e-44f, 2.0f,
+                                std::numeric_limits<float>::min()};
+// 1e-44f is 7 units of the smallest subnormal; half of it rounds to even (4).
+constexpr uint32_t kHalvedPreservedBits[] = {0x00000004, 0x80000004, 0x3f800000,
+                                             0x00400000};
+constexpr uint32_t kHalvedFlushedBits[] = {0x00000000, 0x80000000, 0x3f800000,
+                                           0x00000000};
+
+TEST_F(LocalClientExecuteTest, CpuFtzControlsSubnormalsOnCallerThread) {
+  if (!test::DeviceIs(test::kCpu)) {
+    GTEST_SKIP() << "xla_cpu_ftz only applies to the CPU backend";
+  }
+
+  XlaBuilder builder(TestName());
+  XlaOp x = Parameter(&builder, 0, ShapeUtil::MakeShape(F32, {4}), "x");
+  Mul(x, ConstantR0<float>(&builder, 0.5f));
+  XlaComputation computation = builder.Build().value();
+  ScopedShapedBuffer x_array =
+      LiteralToShapedBuffer(LiteralUtil::CreateR1<float>(kFtzInputs));
+
+  // With xla_cpu_ftz=true (default), subnormals are flushed to zero.
+  {
+    ExecutableBuildOptions build_options = DefaultExecutableBuildOptions();
+    build_options.mutable_debug_options()->set_xla_cpu_ftz(true);
+    ScopedShapedBuffer result = ExecuteLocallyOrDie(
+        computation, {&x_array}, build_options, DefaultExecutableRunOptions());
+    EXPECT_THAT(FloatBits(ShapedBufferToLiteral(result)),
+                ElementsAreArray(kHalvedFlushedBits));
+  }
+
+  // With xla_cpu_ftz=false, subnormals are preserved.
+  {
+    ExecutableBuildOptions build_options = DefaultExecutableBuildOptions();
+    build_options.mutable_debug_options()->set_xla_cpu_ftz(false);
+    ScopedShapedBuffer result = ExecuteLocallyOrDie(
+        computation, {&x_array}, build_options, DefaultExecutableRunOptions());
+    EXPECT_THAT(FloatBits(ShapedBufferToLiteral(result)),
+                ElementsAreArray(kHalvedPreservedBits));
+  }
+}
+
+TEST_F(LocalClientExecuteTest, CpuFtzDisabledPreservesSubnormalsWithNullPool) {
+  if (!test::DeviceIs(test::kCpu)) {
+    GTEST_SKIP() << "xla_cpu_ftz only applies to the CPU backend";
+  }
+
+  XlaBuilder builder(TestName());
+  XlaOp x = Parameter(&builder, 0, ShapeUtil::MakeShape(F32, {4}), "x");
+  Mul(x, ConstantR0<float>(&builder, 0.5f));
+  XlaComputation computation = builder.Build().value();
+  ScopedShapedBuffer x_array =
+      LiteralToShapedBuffer(LiteralUtil::CreateR1<float>(kFtzInputs));
+
+  // A single-threaded device without a thread pool has nothing to wrap, and
+  // must still preserve subnormals on the caller thread.
+  Eigen::ThreadPoolDevice null_pool_device(/*pool=*/nullptr, /*num_cores=*/1);
+  ExecutableRunOptions run_options = DefaultExecutableRunOptions();
+  run_options.set_intra_op_thread_pool(&null_pool_device);
+
+  ExecutableBuildOptions build_options = DefaultExecutableBuildOptions();
+  build_options.mutable_debug_options()->set_xla_cpu_ftz(false);
+  ScopedShapedBuffer result =
+      ExecuteLocallyOrDie(computation, {&x_array}, build_options, run_options);
+  EXPECT_THAT(FloatBits(ShapedBufferToLiteral(result)),
+              ElementsAreArray(kHalvedPreservedBits));
+}
+
+TEST_F(LocalClientExecuteTest, CpuFtzDisabledPreservesSubnormalsOnWorkers) {
+  if (!test::DeviceIs(test::kCpu)) {
+    GTEST_SKIP() << "xla_cpu_ftz only applies to the CPU backend";
+  }
+
+  // A dot large enough to be partitioned across intra-op worker threads, which
+  // flush denormals by default.
+  static constexpr int64_t kDim = 256;
+  const Shape mat_shape = ShapeUtil::MakeShape(F32, {kDim, kDim});
+  XlaBuilder builder(TestName());
+  XlaOp lhs = Parameter(&builder, 0, mat_shape, "lhs");
+  XlaOp rhs = Parameter(&builder, 1, mat_shape, "rhs");
+  Dot(lhs, rhs);
+  XlaComputation computation = builder.Build().value();
+
+  // lhs is all subnormals and rhs is 0.5 * identity, so every output element
+  // is a (smaller) subnormal.
+  ASSERT_OK_AND_ASSIGN(Literal lhs_literal, Literal::Make(mat_shape));
+  ASSERT_OK_AND_ASSIGN(Literal rhs_literal, Literal::Make(mat_shape));
+  absl::Span<float> lhs_data = lhs_literal.data<float>();
+  absl::Span<float> rhs_data = rhs_literal.data<float>();
+  for (int64_t i = 0; i < kDim * kDim; ++i) {
+    lhs_data[i] = kFtzInputs[0];
+    rhs_data[i] = 0.0f;
+  }
+  for (int64_t i = 0; i < kDim; ++i) {
+    rhs_data[i * kDim + i] = 0.5f;
+  }
+  ScopedShapedBuffer lhs_array = LiteralToShapedBuffer(lhs_literal);
+  ScopedShapedBuffer rhs_array = LiteralToShapedBuffer(rhs_literal);
+
+  // Use more than two threads so that workers recursively schedule other
+  // workers into the pool.
+  tsl::thread::ThreadPool pool(tsl::Env::Default(), "test_intra_op",
+                               /*num_threads=*/4);
+  Eigen::ThreadPoolDevice intra_op_device(pool.AsEigenThreadPool(),
+                                          pool.NumThreads());
+  ExecutableRunOptions run_options = DefaultExecutableRunOptions();
+  run_options.set_intra_op_thread_pool(&intra_op_device);
+
+  {
+    ExecutableBuildOptions build_options = DefaultExecutableBuildOptions();
+    build_options.mutable_debug_options()->set_xla_cpu_ftz(false);
+    ScopedShapedBuffer result = ExecuteLocallyOrDie(
+        computation, {&lhs_array, &rhs_array}, build_options, run_options);
+    EXPECT_THAT(FloatBits(ShapedBufferToLiteral(result)),
+                AllOf(SizeIs(kDim * kDim), Each(kHalvedPreservedBits[0])));
+  }
+
+  // The same workers flush denormals again once xla_cpu_ftz is back to true.
+  {
+    ExecutableBuildOptions build_options = DefaultExecutableBuildOptions();
+    build_options.mutable_debug_options()->set_xla_cpu_ftz(true);
+    ScopedShapedBuffer result = ExecuteLocallyOrDie(
+        computation, {&lhs_array, &rhs_array}, build_options, run_options);
+    EXPECT_THAT(FloatBits(ShapedBufferToLiteral(result)),
+                AllOf(SizeIs(kDim * kDim), Each(kHalvedFlushedBits[0])));
+  }
 }
 
 // Benchmark that measures the overhead of the LocalClient API when running a

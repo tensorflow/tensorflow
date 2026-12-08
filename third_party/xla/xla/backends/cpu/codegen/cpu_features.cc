@@ -233,8 +233,4 @@ DetectedMachineAttributes DetectMachineAttributes(
   return result;
 }
 
-std::vector<std::string> DetectMachineAttributes() {
-  return DetectMachineAttributes(std::nullopt).features;
-}
-
 }  // namespace xla::cpu

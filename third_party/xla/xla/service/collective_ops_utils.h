@@ -27,13 +27,12 @@ limitations under the License.
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
-#include "xla/core/collectives/reduction_kind.h"
 #include "xla/hlo/ir/collective_op_group_mode.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/ir/replica_group.h"
-#include "xla/literal.h"
+#include "xla/hlo/utils/reduction_kind_utils.h"  // IWYU pragma: export
 #include "xla/runtime/device_id.h"
 #include "xla/service/computation_placer.h"
 #include "xla/service/source_target_pairs.h"
@@ -41,44 +40,6 @@ limitations under the License.
 #include "xla/xla_data.pb.h"
 
 namespace xla {
-
-//===----------------------------------------------------------------------===//
-// Reduction utilities.
-//===----------------------------------------------------------------------===//
-
-absl::StatusOr<ReductionKind> StringToReductionKind(
-    absl::string_view reduction_kind);
-
-// Returns the ReductionKind corresponding to the given HloOpcode and
-// PrimitiveType.
-// Returns std::nullopt if the HloOpcode cannot be mapped to a ReductionKind.
-std::optional<ReductionKind> OpcodeToReductionKind(HloOpcode hlo_opcode,
-                                                   PrimitiveType type);
-
-// Attempts to match instruction to one of the possible cases for
-// ReductionKind.
-std::optional<ReductionKind> MatchReductionInstruction(
-    const HloInstruction* hlo);
-
-// Attempts to match computation to one of the possible cases in ReductionKind.
-std::optional<ReductionKind> MatchReductionComputation(
-    const HloComputation* computation);
-
-// Creates a computation that performs a reduction operation.
-std::unique_ptr<HloComputation> MakeReductionComputation(
-    ReductionKind reduction_kind, PrimitiveType element_type);
-
-// Returns the HloOpcode corresponding to the given ReductionKind.
-// Certain reduction kinds can map to different opcodes depending on the
-// element type (e.g. ReductionKind::MIN maps to kMinimum for numeric types and
-// kAnd for PRED).
-HloOpcode ReductionKindToOpcode(ReductionKind reduction_kind,
-                                PrimitiveType element_type);
-
-// Returns the reduction identity value for a certain ReductionKind and
-// PrimitiveType.
-std::optional<Literal> GetReductionIdentity(ReductionKind kind,
-                                            PrimitiveType type);
 
 //===----------------------------------------------------------------------===//
 // Collective operation classification.

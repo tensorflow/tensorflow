@@ -726,7 +726,8 @@ std::optional<IndexingMap> PackedTranspose::ComputeThreadIdToOutputIndexing(
     int64_t root_index, MLIRContext* mlir_context) const {
   auto map = GetOutputIndexing(mlir_context);
   auto hero_shape = analysis_.fusion_hero(root_index).shape();
-  if (!ShapeUtil::SameDimensions(hero_shape, spec_.original_output_shape())) {
+  if (!ShapeUtil::EqualIgnoringElementType(hero_shape,
+                                           spec_.original_output_shape())) {
     auto bitcast =
         GetBitcastMap(spec_.original_output_shape(), hero_shape, mlir_context);
     map = ComposeIndexingMaps(map, bitcast);
@@ -743,8 +744,8 @@ PackedTranspose::ComputeThreadIdToInputIndexing(
   if (GetDescriptionForTiledTransposeEmitter(hero)) {
     auto map = GetInputIndexing(mlir_context);
     auto operand_shape = hero.operand(0)->shape();
-    if (!ShapeUtil::SameDimensions(operand_shape,
-                                   spec_.original_input_shape())) {
+    if (!ShapeUtil::EqualIgnoringElementType(operand_shape,
+                                             spec_.original_input_shape())) {
       auto bitcast = GetBitcastMap(spec_.original_input_shape(), operand_shape,
                                    mlir_context);
       map = ComposeIndexingMaps(map, bitcast);
@@ -818,8 +819,9 @@ PackedTranspose::WriteResult PackedTranspose::EmitWriteToShMemMlir(
           // Compute bitcasted indices for this specific transpose if needed.
           ValueRange indices = input_indices;
           SmallVector<Value> indices_storage;
-          if (!ShapeUtil::SameDimensions(transpose->operand(0)->shape(),
-                                         spec_.original_input_shape())) {
+          if (!ShapeUtil::EqualIgnoringElementType(
+                  transpose->operand(0)->shape(),
+                  spec_.original_input_shape())) {
             auto map =
                 GetBitcastMap(spec_.original_input_shape(),
                               transpose->operand(0)->shape(), mlir_context);

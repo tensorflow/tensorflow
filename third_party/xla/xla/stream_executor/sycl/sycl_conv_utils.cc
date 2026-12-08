@@ -17,15 +17,19 @@ limitations under the License.
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <utility>
 #include <vector>
 
 #include "absl/base/casts.h"
+#include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "xla/shape.h"
+#include "xla/stream_executor/sycl/sycl_gpu_runtime.h"
 #include "xla/tsl/protobuf/dnn.pb.h"
 #include "xla/tsl/util/env_var.h"
 #include "xla/util.h"
@@ -42,9 +46,18 @@ using ConvBwdFilterPd = dnnl::convolution_backward_weights::primitive_desc;
 
 namespace {
 
-ReorderOp CreateReorderOp(const dnnl::memory& src, const dnnl::memory& dst) {
+absl::StatusOr<ReorderOp> CreateReorderOp(const dnnl::memory& src,
+                                          const dnnl::memory& dst) {
+  dnnl::primitive_attr attr;
+  attr.set_scratchpad_mode(dnnl::scratchpad_mode::user);
+  dnnl::reorder::primitive_desc reorder_pd(src, dst, attr);
+  if (reorder_pd.scratchpad_desc().get_size() > 0) {
+    return absl::UnimplementedError(
+        absl::StrCat("oneDNN reorder requires unsupported scratchpad of ",
+                     reorder_pd.scratchpad_desc().get_size(), " bytes"));
+  }
   ReorderOp reorder;
-  reorder.primitive = dnnl::reorder(src, dst);
+  reorder.primitive = dnnl::reorder(reorder_pd);
   reorder.args = {{DNNL_ARG_SRC, src}, {DNNL_ARG_DST, dst}};
   return reorder;
 }
@@ -118,11 +131,54 @@ dnnl::memory::dims ToOneDnnFilterDims(const FilterDescriptor& descriptor,
   return dnnl::memory::dims(dims.begin(), dims.end());
 }
 
-// Allocates a temporary buffer and wraps it in a dnnl::memory.
-// Such buffers are used for oneDNN scratchpad and pre-packed filter.
-absl::StatusOr<dnnl::memory> AllocateDnnlBuffer(const dnnl::memory::desc& desc,
-                                                const dnnl::engine& engine) {
-  return CreateDnnlMemory(desc, engine);
+// The filter layout the primitive reads (forward and backward-data) or
+// writes (backward-filter).
+dnnl::memory::desc WeightsTargetDesc(const ConvFwdPd& pd) {
+  return pd.weights_desc();
+}
+dnnl::memory::desc WeightsTargetDesc(const ConvBwdInputPd& pd) {
+  return pd.weights_desc();
+}
+dnnl::memory::desc WeightsTargetDesc(const ConvBwdFilterPd& pd) {
+  return pd.diff_weights_desc();
+}
+
+absl::StatusOr<OneDnnConvWorkspaceLayout> ComputeWorkspaceLayout(
+    const OneDnnConvPrimitiveDesc& pd) {
+  OneDnnConvWorkspaceLayout layout;
+  std::visit(
+      [&](const auto& conv_pd) {
+        const dnnl::memory::desc weights_target_desc =
+            WeightsTargetDesc(conv_pd);
+        if (pd.filter_md != weights_target_desc) {
+          layout.internal_filter_size = weights_target_desc.get_size();
+        }
+        layout.scratchpad_size = conv_pd.scratchpad_desc().get_size();
+      },
+      pd.conv_pd);
+  if (layout.internal_filter_size == DNNL_RUNTIME_SIZE_VAL ||
+      layout.scratchpad_size == DNNL_RUNTIME_SIZE_VAL) {
+    return absl::InvalidArgumentError(
+        "oneDNN convolution has runtime-sized workspace requirements");
+  }
+  if (layout.scratchpad_size == 0) {
+    layout.scratchpad_offset = layout.internal_filter_size;
+  } else {
+    if (layout.internal_filter_size >
+        std::numeric_limits<size_t>::max() - (kUsmAlignBytes - 1)) {
+      return absl::ResourceExhaustedError(
+          "oneDNN convolution internal filter size overflows alignment");
+    }
+    layout.scratchpad_offset =
+        xla::RoundUpTo(layout.internal_filter_size, kUsmAlignBytes);
+  }
+  if (layout.scratchpad_offset >
+      std::numeric_limits<size_t>::max() - layout.scratchpad_size) {
+    return absl::ResourceExhaustedError(
+        "oneDNN convolution workspace size overflows size_t");
+  }
+  layout.total_size = layout.scratchpad_offset + layout.scratchpad_size;
+  return layout;
 }
 
 // Builds a forward convolution primitive descriptor. `bias_md` is present only
@@ -151,45 +207,48 @@ ConvFwdPd CreateConvFwdPd(
 
 // Constructs a convolution operation with distinct oneDNN primitive kind
 // selected by the template arguments (forward, backward-data, or
-// backward-filter). Wires up the src, filter, and destination memory,
-// allocates the scratchpad, and pre-packs the filter when the primitive's
-// preferred layout does not match the one the caller provides.
+// backward-filter). Wires up the src, filter, and destination memory, and
+// places the scratchpad and pre-packed filter inside the workspace.
 template <typename Pd, typename Primitive, typename ConvOp>
 absl::StatusOr<ConvOp> BuildConvOp(
     const Pd& pd, dnnl::memory src, int src_arg_key, dnnl::memory filter,
     int weights_arg_key, dnnl::memory dst, int dst_arg_key,
-    const dnnl::memory::desc& filter_md,
-    const dnnl::memory::desc& weights_target_desc, bool prepack_filter,
-    const dnnl::engine& engine, std::optional<ReorderOp>* out_filter_reorder) {
+    const dnnl::memory::desc& filter_md, bool prepack_filter,
+    const dnnl::engine& engine, const OneDnnConvWorkspaceLayout& layout,
+    char* workspace, std::optional<ReorderOp>* out_filter_reorder) {
   ConvOp op;
   op.src = std::move(src);
   op.filter = std::move(filter);
   op.dst = std::move(dst);
-  ABSL_ASSIGN_OR_RETURN(op.scratchpad,
-                   AllocateDnnlBuffer(pd.scratchpad_desc(), engine));
+  if (layout.scratchpad_size > 0) {
+    op.scratchpad = dnnl::sycl_interop::make_memory(
+        pd.scratchpad_desc(), engine, dnnl::sycl_interop::memory_kind::usm,
+        workspace + layout.scratchpad_offset);
+    op.args.insert({DNNL_ARG_SCRATCHPAD, op.scratchpad});
+  }
+  const dnnl::memory::desc weights_target_desc = WeightsTargetDesc(pd);
   if (filter_md != weights_target_desc) {
-    ABSL_ASSIGN_OR_RETURN(op.internal_filter,
-                     AllocateDnnlBuffer(weights_target_desc, engine));
-    *out_filter_reorder = prepack_filter
-                              ? CreateReorderOp(op.filter, op.internal_filter)
-                              : CreateReorderOp(op.internal_filter, op.filter);
+    op.internal_filter = dnnl::sycl_interop::make_memory(
+        weights_target_desc, engine, dnnl::sycl_interop::memory_kind::usm,
+        workspace);
+    ABSL_ASSIGN_OR_RETURN(*out_filter_reorder,
+                     prepack_filter
+                         ? CreateReorderOp(op.filter, op.internal_filter)
+                         : CreateReorderOp(op.internal_filter, op.filter));
     op.args.insert({weights_arg_key, op.internal_filter});
   } else {
     op.args.insert({weights_arg_key, op.filter});
   }
   op.args.insert({src_arg_key, op.src});
   op.args.insert({dst_arg_key, op.dst});
-  op.args.insert({DNNL_ARG_SCRATCHPAD, op.scratchpad});
   op.primitive = Primitive(pd);
   return op;
 }
 }  // namespace
 
 absl::StatusOr<OneDnnConvPrimitiveDesc> CreateOneDnnConvPrimitiveDesc(
-    const OneDnnConvConfig& config, Stream* stream) {
+    const OneDnnConvConfig& config, const dnnl::engine& engine) {
   OneDnnConvPrimitiveDesc pd;
-  ::sycl::queue* sycl_queue =
-      absl::bit_cast<::sycl::queue*>(stream->platform_specific_handle().stream);
 
   const DataLayout input_dl = config.input_descriptor.layout();
   const FilterLayout filter_dl = config.filter_descriptor.layout();
@@ -256,7 +315,7 @@ absl::StatusOr<OneDnnConvPrimitiveDesc> CreateOneDnnConvPrimitiveDesc(
                    ToOneDnnDataType(input_type));
   pd.kind = conv_kind;
   try {
-    pd.engine = FindOrCreateEngine(sycl_queue);
+    pd.engine = engine;
     pd.src_md = dnnl::memory::desc({src_dims}, data_type, src_fmt);
     pd.dst_md = dnnl::memory::desc({dst_dims}, data_type, dst_fmt);
     pd.filter_md = dnnl::memory::desc({filter_dims}, data_type, weight_fmt);
@@ -392,15 +451,49 @@ absl::StatusOr<OneDnnConvPrimitiveDesc> CreateOneDnnConvPrimitiveDesc(
       default:
         return absl::InvalidArgumentError("Unknown convolution kind");
     }
+    ABSL_ASSIGN_OR_RETURN(pd.workspace, ComputeWorkspaceLayout(pd));
   } catch (const dnnl::error& e) {
     return absl::InternalError(absl::StrCat("OneDNN Conv error: ", e.message));
   }
   return pd;
 }
 
+absl::StatusOr<OneDnnConvPrimitiveDesc> CreateOneDnnConvPrimitiveDesc(
+    const OneDnnConvConfig& config, Stream* stream) {
+  ::sycl::queue* sycl_queue =
+      absl::bit_cast<::sycl::queue*>(stream->platform_specific_handle().stream);
+  dnnl::engine engine;
+  try {
+    engine = FindOrCreateEngine(sycl_queue);
+  } catch (const dnnl::error& e) {
+    return absl::InternalError(absl::StrCat("OneDNN Conv error: ", e.message));
+  }
+  return CreateOneDnnConvPrimitiveDesc(config, engine);
+}
+
+absl::StatusOr<size_t> ComputeOneDnnConvWorkspaceSize(
+    const OneDnnConvConfig& config, int device_ordinal) {
+  ABSL_ASSIGN_OR_RETURN(dnnl::engine engine, GetEngineForDevice(device_ordinal));
+  ABSL_ASSIGN_OR_RETURN(OneDnnConvPrimitiveDesc pd,
+                   CreateOneDnnConvPrimitiveDesc(config, engine));
+  return pd.workspace.total_size;
+}
+
 absl::StatusOr<OneDnnConvPrimitive> CreateOneDnnConvPrimitive(
     const OneDnnConvPrimitiveDesc& pd, Stream* stream,
-    const OnednnConvBufferPointers& buffer_pointers) {
+    const OnednnConvBufferPointers& buffer_pointers,
+    DeviceAddressBase workspace) {
+  if (workspace.size() < pd.workspace.total_size) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "oneDNN convolution needs a workspace of ", pd.workspace.total_size,
+        " bytes but got ", workspace.size(), " bytes"));
+  }
+  if (pd.workspace.total_size > 0 && workspace.opaque() == nullptr) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "oneDNN convolution needs a workspace of ", pd.workspace.total_size,
+        " bytes but got a null workspace buffer"));
+  }
+  char* workspace_base = static_cast<char*>(workspace.opaque());
   OneDnnConvPrimitive onednn_conv_primitive;
   ::sycl::queue* sycl_queue =
       absl::bit_cast<::sycl::queue*>(stream->platform_specific_handle().stream);
@@ -415,6 +508,18 @@ absl::StatusOr<OneDnnConvPrimitive> CreateOneDnnConvPrimitive(
   if (pd.has_side_input_sum) {
     side_input_data = buffer_pointers.side_input_data;
   }
+  if (pd.src_md.get_size() > 0 && buffer_pointers.input_data == nullptr) {
+    return absl::InvalidArgumentError(
+        "oneDNN convolution requires a non-null input buffer");
+  }
+  if (pd.filter_md.get_size() > 0 && buffer_pointers.filter_data == nullptr) {
+    return absl::InvalidArgumentError(
+        "oneDNN convolution requires a non-null filter buffer");
+  }
+  if (pd.dst_md.get_size() > 0 && buffer_pointers.result_data == nullptr) {
+    return absl::InvalidArgumentError(
+        "oneDNN convolution requires a non-null output buffer");
+  }
   if (pd.has_side_input_sum && side_input_data == nullptr) {
     return absl::InvalidArgumentError(
         "Fused convolution requires a side input buffer");
@@ -426,13 +531,15 @@ absl::StatusOr<OneDnnConvPrimitive> CreateOneDnnConvPrimitive(
   try {
     onednn_conv_primitive.stream = dnnl::sycl_interop::make_stream(
         onednn_conv_primitive.engine, *sycl_queue);
-    dnnl::memory src_memory = CreateDnnlMemory(
-        pd.src_md, onednn_conv_primitive.engine, buffer_pointers.input_data);
-    dnnl::memory filter_memory =
-        CreateDnnlMemory(pd.filter_md, onednn_conv_primitive.engine,
-                         buffer_pointers.filter_data);
-    dnnl::memory dst_memory = CreateDnnlMemory(
-        pd.dst_md, onednn_conv_primitive.engine, buffer_pointers.result_data);
+    dnnl::memory src_memory = dnnl::sycl_interop::make_memory(
+        pd.src_md, onednn_conv_primitive.engine,
+        dnnl::sycl_interop::memory_kind::usm, buffer_pointers.input_data);
+    dnnl::memory filter_memory = dnnl::sycl_interop::make_memory(
+        pd.filter_md, onednn_conv_primitive.engine,
+        dnnl::sycl_interop::memory_kind::usm, buffer_pointers.filter_data);
+    dnnl::memory dst_memory = dnnl::sycl_interop::make_memory(
+        pd.dst_md, onednn_conv_primitive.engine,
+        dnnl::sycl_interop::memory_kind::usm, buffer_pointers.result_data);
 
     // oneDNN's `sum` post-op computes `dst = conv + beta * dst`, reading the
     // current dst buffer. When the side input uses a separate buffer, copy it
@@ -440,30 +547,33 @@ absl::StatusOr<OneDnnConvPrimitive> CreateOneDnnConvPrimitive(
     dnnl::memory side_input_memory;
     if (pd.has_side_input_sum && side_input_data != nullptr &&
         side_input_data != buffer_pointers.result_data) {
-      side_input_memory = CreateDnnlMemory(
-          pd.dst_md, onednn_conv_primitive.engine, side_input_data);
-      onednn_conv_primitive.side_input_reorder =
-          CreateReorderOp(side_input_memory, dst_memory);
+      side_input_memory = dnnl::sycl_interop::make_memory(
+          pd.dst_md, onednn_conv_primitive.engine,
+          dnnl::sycl_interop::memory_kind::usm, side_input_data);
+      ABSL_ASSIGN_OR_RETURN(onednn_conv_primitive.side_input_reorder,
+                       CreateReorderOp(side_input_memory, dst_memory));
     }
 
     switch (conv_kind) {
       case dnn::ConvolutionKind::FORWARD:
       case dnn::ConvolutionKind::FORWARD_BIAS_ACTIVATION: {
         const ConvFwdPd& fwd_pd = std::get<ConvFwdPd>(pd.conv_pd);
-        ConvFwd fwd;
-        ABSL_ASSIGN_OR_RETURN(
-            fwd, (BuildConvOp<ConvFwdPd, dnnl::convolution_forward, ConvFwd>(
-                     fwd_pd, std::move(src_memory), DNNL_ARG_SRC,
-                     std::move(filter_memory), DNNL_ARG_WEIGHTS,
-                     std::move(dst_memory), DNNL_ARG_DST, pd.filter_md,
-                     fwd_pd.weights_desc(),
-                     /*prepack_filter=*/true, onednn_conv_primitive.engine,
-                     &onednn_conv_primitive.filter_reorder)));
+        absl::StatusOr<ConvFwd> fwd_or =
+            BuildConvOp<ConvFwdPd, dnnl::convolution_forward, ConvFwd>(
+                fwd_pd, std::move(src_memory), DNNL_ARG_SRC,
+                std::move(filter_memory), DNNL_ARG_WEIGHTS,
+                std::move(dst_memory), DNNL_ARG_DST, pd.filter_md,
+                /*prepack_filter=*/true, onednn_conv_primitive.engine,
+                pd.workspace, workspace_base,
+                &onednn_conv_primitive.filter_reorder);
+        ABSL_RETURN_IF_ERROR(fwd_or.status());
+        ConvFwd fwd = std::move(*fwd_or);
 
         fwd.side_input = std::move(side_input_memory);
         if (pd.bias.has_value() && bias_data != nullptr) {
-          fwd.bias = CreateDnnlMemory(pd.bias->md, onednn_conv_primitive.engine,
-                                      bias_data);
+          fwd.bias = dnnl::sycl_interop::make_memory(
+              pd.bias->md, onednn_conv_primitive.engine,
+              dnnl::sycl_interop::memory_kind::usm, bias_data);
           fwd.args.insert({pd.bias->arg_key, fwd.bias});
         }
         onednn_conv_primitive.op = std::move(fwd);
@@ -472,34 +582,33 @@ absl::StatusOr<OneDnnConvPrimitive> CreateOneDnnConvPrimitive(
       case dnn::ConvolutionKind::BACKWARD_DATA: {
         const ConvBwdInputPd& bwd_input_pd =
             std::get<ConvBwdInputPd>(pd.conv_pd);
-        ConvBwdData bwd;
-        ABSL_ASSIGN_OR_RETURN(
-            bwd, (BuildConvOp<ConvBwdInputPd, dnnl::convolution_backward_data,
-                              ConvBwdData>(
-                     bwd_input_pd, std::move(src_memory), DNNL_ARG_DIFF_SRC,
-                     std::move(filter_memory), DNNL_ARG_WEIGHTS,
-                     std::move(dst_memory), DNNL_ARG_DIFF_DST, pd.filter_md,
-                     bwd_input_pd.weights_desc(),
-                     /*prepack_filter=*/true, onednn_conv_primitive.engine,
-                     &onednn_conv_primitive.filter_reorder)));
-        onednn_conv_primitive.op = std::move(bwd);
+        absl::StatusOr<ConvBwdData> bwd_or =
+            BuildConvOp<ConvBwdInputPd, dnnl::convolution_backward_data,
+                        ConvBwdData>(
+                bwd_input_pd, std::move(src_memory), DNNL_ARG_DIFF_SRC,
+                std::move(filter_memory), DNNL_ARG_WEIGHTS,
+                std::move(dst_memory), DNNL_ARG_DIFF_DST, pd.filter_md,
+                /*prepack_filter=*/true, onednn_conv_primitive.engine,
+                pd.workspace, workspace_base,
+                &onednn_conv_primitive.filter_reorder);
+        ABSL_RETURN_IF_ERROR(bwd_or.status());
+        onednn_conv_primitive.op = std::move(*bwd_or);
         break;
       }
       case dnn::ConvolutionKind::BACKWARD_FILTER: {
         const ConvBwdFilterPd& bwd_filter_pd =
             std::get<ConvBwdFilterPd>(pd.conv_pd);
-        ConvBwdWeights bwd;
-        ABSL_ASSIGN_OR_RETURN(
-            bwd,
-            (BuildConvOp<ConvBwdFilterPd, dnnl::convolution_backward_weights,
-                         ConvBwdWeights>(
+        absl::StatusOr<ConvBwdWeights> bwd_or =
+            BuildConvOp<ConvBwdFilterPd, dnnl::convolution_backward_weights,
+                        ConvBwdWeights>(
                 bwd_filter_pd, std::move(src_memory), DNNL_ARG_SRC,
                 std::move(filter_memory), DNNL_ARG_DIFF_WEIGHTS,
                 std::move(dst_memory), DNNL_ARG_DIFF_DST, pd.filter_md,
-                bwd_filter_pd.diff_weights_desc(),
                 /*prepack_filter=*/false, onednn_conv_primitive.engine,
-                &onednn_conv_primitive.filter_reorder)));
-        onednn_conv_primitive.op = std::move(bwd);
+                pd.workspace, workspace_base,
+                &onednn_conv_primitive.filter_reorder);
+        ABSL_RETURN_IF_ERROR(bwd_or.status());
+        onednn_conv_primitive.op = std::move(*bwd_or);
         break;
       }
       default:
@@ -519,8 +628,7 @@ absl::Status DoOneDnnConv(const OneDnnConvPrimitive& onednn_primitive) {
       }
     };
     std::visit(
-        [&](const auto& op) {
-          using T = std::decay_t<decltype(op)>;
+        [&]<typename T>(const T& op) {
           if constexpr (std::is_same_v<T, ConvFwd>) {
             execute_reorder(onednn_primitive.filter_reorder);
             // The `sum` post-op accumulates into dst in place, so stage the

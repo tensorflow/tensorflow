@@ -461,6 +461,14 @@ Decision ShouldKeepCollectivesOutOfOutputs(const DebugOptions& option) {
   return Decision::Allow();
 }
 
+DebugOptions::TempBufferMode ResolveTempBufferMode(const DebugOptions& option) {
+  const DebugOptions::TempBufferMode mode =
+      option.xla_gpu_experimental_temp_buffer_mode();
+  return mode == DebugOptions::TEMP_BUFFER_MODE_UNSPECIFIED
+             ? DebugOptions::TEMPS_MAY_SHARE_OUTPUTS
+             : mode;
+}
+
 }  // namespace
 
 std::optional<BufferAssigner::MustNotLiveOut> CreateMustNotLiveOut(
@@ -487,6 +495,12 @@ BufferAssigner::Options CreateBufferAssignerOptions(
   BufferAssigner::Options opts;
   opts.colorer = CreateColorer(option);
   opts.must_not_live_out = CreateMustNotLiveOut(option);
+  const DebugOptions::TempBufferMode temp_mode = ResolveTempBufferMode(option);
+  opts.isolate_temps_from_non_donated_outputs =
+      temp_mode == DebugOptions::ISOLATE_TEMPS_FROM_ALL_OUTPUTS ||
+      temp_mode == DebugOptions::ISOLATE_TEMPS_FROM_NON_DONATED_OUTPUTS;
+  opts.allow_reusing_aliased_entry_params_for_temp =
+      temp_mode != DebugOptions::ISOLATE_TEMPS_FROM_ALL_OUTPUTS;
 
   // Allow S(0) buffers to reuse S(1) temp allocations. S(1) allocations
   // satisfy stricter alignment and symmetric-offset requirements, so they are

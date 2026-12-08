@@ -58,19 +58,6 @@ bool FreeChunksManager::MemoryChunk::AlignedSizeLessThan(const MemoryChunk& a,
          std::tuple(b.aligned_size(), b.offset(), b.id());
 }
 
-bool FreeChunksManager::MemoryChunk::operator<(const MemoryChunk& other) const {
-  return std::forward_as_tuple(offset_, end_, aligned_chunk_offset_, id_) <
-         std::forward_as_tuple(other.offset_, other.end_,
-                               other.aligned_chunk_offset_, other.id_);
-}
-
-bool FreeChunksManager::MemoryChunk::operator==(
-    const MemoryChunk& other) const {
-  return std::forward_as_tuple(offset_, end_, aligned_chunk_offset_, id_) ==
-         std::forward_as_tuple(other.offset_, other.end_,
-                               other.aligned_chunk_offset_, other.id_);
-}
-
 FreeChunksManager::FreeChunksManager(
     absl::AnyInvocable<int64_t(int64_t)> chunk_alignment)
     : chunk_alignment_(std::move(chunk_alignment)),

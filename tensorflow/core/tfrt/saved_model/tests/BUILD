@@ -15,8 +15,8 @@
 
 load("@bazel_skylib//:bzl_library.bzl", "bzl_library")
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
+load("@xla//third_party/rules_python/python:py_binary.bzl", "py_binary")
 load("@xla//third_party/rules_python/python:py_library.bzl", "py_library")
-load("//tensorflow:pytype.default.bzl", "pytype_strict_binary")
 load("//tensorflow:tensorflow.bzl", "if_google", "tf_cc_test")
 load("//tensorflow:tensorflow.default.bzl", "tf_cuda_cc_test")
 load(":gen_saved_model.bzl", "gen_saved_model")
@@ -71,9 +71,10 @@ filegroup(
     ],
 )
 
-pytype_strict_binary(
+py_binary(
     name = "gen_resource_gather_v1",
     srcs = ["gen_resource_gather_v1.py"],
+    type_checking = True,
     deps = [
         ":disable_tf2",  # build_cleaner: keep; go/disable_tf2
         "//tensorflow/python/client:session",
@@ -96,9 +97,10 @@ pytype_strict_binary(
     ],
 )
 
-pytype_strict_binary(
+py_binary(
     name = "gen_error_v1",
     srcs = ["gen_error_v1.py"],
+    type_checking = True,
     deps = [
         ":disable_tf2",  # build_cleaner: keep; go/disable_tf2
         "//tensorflow/python/client:session",
@@ -115,9 +117,10 @@ pytype_strict_binary(
     ],
 )
 
-pytype_strict_binary(
+py_binary(
     name = "gen_pow",
     srcs = ["gen_pow.py"],
+    type_checking = True,
     deps = [
         "//tensorflow/python/client:session",
         "//tensorflow/python/distribute:input_lib",
@@ -134,9 +137,10 @@ pytype_strict_binary(
     ],
 )
 
-pytype_strict_binary(
+py_binary(
     name = "gen_sparse_tensor_input",
     srcs = ["gen_sparse_tensor_input.py"],
+    type_checking = True,
     deps = [
         "//tensorflow/python/client:session",
         "//tensorflow/python/distribute:input_lib",
@@ -154,9 +158,10 @@ pytype_strict_binary(
     ],
 )
 
-pytype_strict_binary(
+py_binary(
     name = "gen_ref_type_tensor_input",
     srcs = ["gen_ref_type_tensor_input.py"],
+    type_checking = True,
     deps = [
         "//tensorflow/python/client:session",
         "//tensorflow/python/distribute:input_lib",
@@ -175,9 +180,10 @@ pytype_strict_binary(
     ],
 )
 
-pytype_strict_binary(
+py_binary(
     name = "gen_pow_v2",
     srcs = ["gen_pow_v2.py"],
+    type_checking = True,
     deps = [
         "//tensorflow/python/compat:v2_compat",
         "//tensorflow/python/distribute:input_lib",
@@ -194,9 +200,10 @@ pytype_strict_binary(
     ],
 )
 
-pytype_strict_binary(
+py_binary(
     name = "gen_data",
     srcs = ["gen_data.py"],
+    type_checking = True,
     deps = [
         "//tensorflow/python/compat:v2_compat",
         "//tensorflow/python/data/ops:dataset_ops",
@@ -213,9 +220,10 @@ pytype_strict_binary(
     ],
 )
 
-pytype_strict_binary(
+py_binary(
     name = "gen_saved_model_v1",
     srcs = ["gen_saved_model_v1.py"],
+    type_checking = True,
     deps = [
         ":disable_tf2",  # build_cleaner: keep; go/disable_tf2
         "//tensorflow/python/client:session",
@@ -235,9 +243,10 @@ pytype_strict_binary(
     ],
 )
 
-pytype_strict_binary(
+py_binary(
     name = "gen_dtype_coverage_v1",
     srcs = ["gen_dtype_coverage_v1.py"],
+    type_checking = True,
     deps = [
         ":disable_tf2",  # build_cleaner: keep; go/disable_tf2
         "//tensorflow/python/client:session",
@@ -260,9 +269,10 @@ pytype_strict_binary(
     ],
 )
 
-pytype_strict_binary(
+py_binary(
     name = "gen_saved_model_v2",
     srcs = ["gen_saved_model_v2.py"],
+    type_checking = True,
     deps = [
         "//tensorflow/python/compat:v2_compat",
         "//tensorflow/python/distribute:input_lib",
@@ -281,9 +291,10 @@ pytype_strict_binary(
     ],
 )
 
-pytype_strict_binary(
+py_binary(
     name = "gen_matmul_gpu",
     srcs = ["gen_matmul_gpu.py"],
+    type_checking = True,
     deps = [
         "//tensorflow:tensorflow_py",
         "//tensorflow/python:tf2",
@@ -305,9 +316,10 @@ pytype_strict_binary(
     ],
 )
 
-pytype_strict_binary(
+py_binary(
     name = "gen_variable_on_tpu",
     srcs = ["gen_variable_on_tpu.py"],
+    type_checking = True,
     deps = [
         "//tensorflow/python/compat:v2_compat",
         "//tensorflow/python/eager:def_function",
@@ -327,9 +339,10 @@ pytype_strict_binary(
     ],
 )
 
-pytype_strict_binary(
+py_binary(
     name = "gen_control_flow_v1",
     srcs = ["gen_control_flow_v1.py"],
+    type_checking = True,
     deps = [
         ":disable_tf2",  # build_cleaner: keep; go/disable_tf2
         "//tensorflow/python/client:session",
@@ -353,9 +366,10 @@ pytype_strict_binary(
     ],
 )
 
-pytype_strict_binary(
+py_binary(
     name = "gen_hash_table_asset_v1",
     srcs = ["gen_hash_table_asset_v1.py"],
+    type_checking = True,
     deps = [
         ":disable_tf2",  # build_cleaner: keep; go/disable_tf2
         "//tensorflow/python/client:session",
@@ -376,9 +390,10 @@ pytype_strict_binary(
     ],
 )
 
-pytype_strict_binary(
+py_binary(
     name = "gen_if_v1",
     srcs = ["gen_if_v1.py"],
+    type_checking = True,
     deps = [
         ":disable_tf2",  # build_cleaner: keep; go/disable_tf2
         "//tensorflow/python/client:session",
@@ -404,9 +419,10 @@ pytype_strict_binary(
     ],
 )
 
-pytype_strict_binary(
+py_binary(
     name = "gen_while_v1",
     srcs = ["gen_while_v1.py"],
+    type_checking = True,
     deps = [
         ":disable_tf2",  # build_cleaner: keep; go/disable_tf2
         "//tensorflow/python/client:session",

@@ -18,6 +18,7 @@ limitations under the License.
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <numbers>
 
 #include <gtest/gtest.h>
 #include "absl/base/casts.h"
@@ -95,22 +96,24 @@ TEST_P(FixedValueTest, DropBits) {
 
 INSTANTIATE_TEST_SUITE_P(
     SinglePrecisionInputs, FixedValueTest,
-    testing::Values(+0.0f, -0.0f, 1.0f, static_cast<float>(M_PI),
-                    static_cast<float>(M_1_PI), static_cast<float>(M_E),
-                    static_cast<float>(M_LN2), static_cast<float>(M_LOG2E),
-                    static_cast<float>(M_SQRT2), static_cast<float>(M_SQRT1_2),
-                    static_cast<float>(M_2_SQRTPI), 0x1.555554p+1f,
+    testing::Values(+0.0f, -0.0f, 1.0f, std::numbers::pi_v<float>,
+                    std::numbers::inv_pi_v<float>, std::numbers::e_v<float>,
+                    std::numbers::ln2_v<float>, std::numbers::log2e_v<float>,
+                    std::numbers::sqrt2_v<float>,
+                    std::numbers::sqrt2_v<float> / 2,
+                    2 * std::numbers::inv_sqrtpi_v<float>, 0x1.555554p+1f,
                     0x1.aaaaaap+1f, 0x1.fffffcp-127f,
                     std::numeric_limits<float>::infinity(),
                     std::numeric_limits<float>::quiet_NaN()));
 
-INSTANTIATE_TEST_SUITE_P(DoublePrecisionInputs, FixedValueTest,
-                         testing::Values(+0.0, -0.0, 1.0, M_PI, M_1_PI, M_E,
-                                         M_LN2, M_LOG2E, M_SQRT2, M_SQRT1_2,
-                                         M_2_SQRTPI, 0x1.5555555555555p+1,
-                                         0x1.aaaaaaaaaaaaap+1,
-                                         0x1.fffffffffffffp-127,
-                                         0x1.aaaaaaaaaaaaap-127));
+INSTANTIATE_TEST_SUITE_P(
+    DoublePrecisionInputs, FixedValueTest,
+    testing::Values(+0.0, -0.0, 1.0, std::numbers::pi, std::numbers::inv_pi,
+                    std::numbers::e, std::numbers::ln2, std::numbers::log2e,
+                    std::numbers::sqrt2, std::numbers::sqrt2 / 2,
+                    2 * std::numbers::inv_sqrtpi, 0x1.5555555555555p+1,
+                    0x1.aaaaaaaaaaaaap+1, 0x1.fffffffffffffp-127,
+                    0x1.aaaaaaaaaaaaap-127));
 
 // Test F8E4M3 floating-point types (F8E4M3, F8E4M3FN)
 template <typename T>

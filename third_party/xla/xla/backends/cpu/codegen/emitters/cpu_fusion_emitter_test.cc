@@ -14,7 +14,11 @@ limitations under the License.
 ==============================================================================*/
 
 #include <array>
+#include <cmath>
+#include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <functional>
 #include <initializer_list>
 #include <memory>
 #include <string>
@@ -30,13 +34,18 @@ limitations under the License.
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
 #include "absl/strings/substitute.h"
+#include "absl/types/span.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/IR/Argument.h"
+#include "llvm/IR/BasicBlock.h"
+#include "llvm/IR/DerivedTypes.h"
+#include "llvm/IR/FMF.h"
 #include "llvm/IR/Function.h"
+#include "llvm/IR/Instructions.h"
 #include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/Module.h"
+#include "llvm/Support/Casting.h"
 #include "llvm/Support/CodeGen.h"
-#include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/MLIRContext.h"
 #include "mlir/Pass/PassManager.h"
 #include "mlir/Target/LLVMIR/Dialect/Builtin/BuiltinToLLVMIRTranslation.h"
@@ -73,6 +82,8 @@ limitations under the License.
 #include "xla/service/logical_buffer.h"
 #include "xla/tsl/platform/statusor.h"
 #include "xla/types.h"
+#include "tsl/platform/cpu_info.h"
+#include "tsl/platform/denormal.h"
 
 namespace xla {
 namespace cpu {
@@ -1471,6 +1482,65 @@ ABSL_ATTRIBUTE_NO_SANITIZE_CFI XLA_CPU_KernelError* CallCpuKernel(
   return (*kernel)(frame);
 }
 
+struct MlirJitRunOptions {
+  FusionCompiler::Options fusion_options{512, 1, true};
+  IrCompiler::Options ir_options{
+      /*opt_level=*/llvm::CodeGenOptLevel::Default,
+      /*optimize_for_size=*/false,
+      TargetMachineOptions(GetDebugOptionsFromFlags()),
+  };
+  std::function<absl::Status(const LlvmKernelSource&)> check_pre_opt;
+  std::function<absl::Status(const llvm::Module&)> check_post_opt;
+};
+
+absl::Status CompileAndRunMlirKernel(absl::string_view mlir,
+                                     absl::string_view kernel_name,
+                                     absl::Span<const XLA_CPU_KernelArg> args,
+                                     MlirJitRunOptions options = {}) {
+  std::unique_ptr<mlir::MLIRContext> mlir_context =
+      FusionCompiler::CreateContext();
+  mlir::MLIRContext* context_ptr = mlir_context.get();
+  ABSL_ASSIGN_OR_RETURN(
+      MlirKernelSource mlir_source,
+      MlirKernelSource::ParseFromString(mlir, std::move(mlir_context)));
+  FusionCompiler compiler(context_ptr, std::move(options.fusion_options));
+  ABSL_ASSIGN_OR_RETURN(LlvmKernelSource llvm_source,
+                   compiler.Compile(std::move(mlir_source)));
+  if (options.check_pre_opt) {
+    ABSL_RETURN_IF_ERROR(options.check_pre_opt(llvm_source));
+  }
+
+  absl::Status post_opt_status;
+  IrCompiler::CompilationHooks hooks;
+  if (options.check_post_opt) {
+    hooks.post_optimization = [&](const llvm::Module& module) {
+      post_opt_status = options.check_post_opt(module);
+    };
+  }
+  std::unique_ptr<IrCompiler> ir_compiler =
+      IrCompiler::Create({}, std::move(options.ir_options), std::move(hooks));
+  ABSL_ASSIGN_OR_RETURN(JitCompiler jit,
+                   JitCompiler::Create({}, std::move(ir_compiler)));
+  ABSL_RETURN_IF_ERROR(jit.AddModule(std::move(llvm_source).thread_safe_module()));
+  ABSL_ASSIGN_OR_RETURN(
+      std::unique_ptr<FunctionLibrary> library,
+      std::move(jit).Compile(
+          {FunctionLibrary::Sym<FunctionLibrary::Kernel>(kernel_name)}));
+  ABSL_RETURN_IF_ERROR(post_opt_status);
+  ABSL_ASSIGN_OR_RETURN(
+      FunctionLibrary::Kernel * kernel,
+      library->ResolveFunction<FunctionLibrary::Kernel>(kernel_name));
+  XLA_CPU_NumWorkGroups num_workgroups = {1, 1, 1};
+  XLA_CPU_WorkGroupId workgroup_id = {0, 0, 0};
+  XLA_CPU_KernelCallFrame frame = {&num_workgroups, &workgroup_id, args.size(),
+                                   args.data()};
+  if (CallCpuKernel(kernel, &frame) != nullptr) {
+    return absl::InternalError(
+        absl::Substitute("CPU kernel $0 returned non-null error", kernel_name));
+  }
+  return absl::OkStatus();
+}
+
 TEST_F(CpuFusionEmitterTest,
        AtomicCasEmitsAlignedUnorderedLoadsAndJitExecutes) {
   constexpr absl::string_view kMlir = R"(
@@ -1513,50 +1583,6 @@ TEST_F(CpuFusionEmitterTest,
     }
   )";
 
-  std::unique_ptr<mlir::MLIRContext> mlir_context =
-      FusionCompiler::CreateContext();
-  mlir::MLIRContext* context_ptr = mlir_context.get();
-  ASSERT_OK_AND_ASSIGN(
-      MlirKernelSource mlir_source,
-      MlirKernelSource::ParseFromString(kMlir, std::move(mlir_context)));
-  FusionCompiler::Options options{512, 1, true};
-  options.cpu_device_spec = {/*max_atomic_store_bit_width=*/64,
-                             /*max_atomic_rmw_bit_width=*/64};
-  FusionCompiler compiler(context_ptr, std::move(options));
-  ASSERT_OK_AND_ASSIGN(LlvmKernelSource llvm_source,
-                       compiler.Compile(std::move(mlir_source)));
-
-  EXPECT_THAT(RunFileCheck(llvm_source.ToString(), R"(
-    CHECK: load atomic i8, ptr %[[S4_ADDR:.*]] monotonic, align 1
-    CHECK: cmpxchg ptr %[[S4_ADDR]], i8 %{{.*}}, i8 %{{.*}} monotonic monotonic
-    CHECK: load atomic i16, ptr %[[F16_ADDR:.*]] monotonic, align 2
-    CHECK: cmpxchg ptr %[[F16_ADDR]], i16 %{{.*}}, i16 %{{.*}} monotonic monotonic
-    CHECK: load atomic i32, ptr %[[F32_ADDR:.*]] monotonic, align 4
-    CHECK: cmpxchg ptr %[[F32_ADDR]], i32 %{{.*}}, i32 %{{.*}} monotonic monotonic
-    CHECK: load atomic i64, ptr %[[C64_ADDR:.*]] monotonic, align 8
-    CHECK: cmpxchg ptr %[[C64_ADDR]], i64 %{{.*}}, i64 %{{.*}} monotonic monotonic
-  )"),
-              absl_testing::IsOkAndHolds(true));
-
-  std::unique_ptr<IrCompiler> ir_compiler =
-      IrCompiler::Create({},
-                         IrCompiler::Options{
-                             /*opt_level=*/llvm::CodeGenOptLevel::Default,
-                             /*optimize_for_size=*/false,
-                             TargetMachineOptions(GetDebugOptionsFromFlags()),
-                         },
-                         IrCompiler::CompilationHooks());
-  ASSERT_OK_AND_ASSIGN(JitCompiler jit,
-                       JitCompiler::Create({}, std::move(ir_compiler)));
-  ASSERT_OK(jit.AddModule(std::move(llvm_source).thread_safe_module()));
-  ASSERT_OK_AND_ASSIGN(
-      std::unique_ptr<FunctionLibrary> library,
-      std::move(jit).Compile(
-          {FunctionLibrary::Sym<FunctionLibrary::Kernel>("cpu_atomic_cas")}));
-  ASSERT_OK_AND_ASSIGN(
-      FunctionLibrary::Kernel * kernel,
-      library->ResolveFunction<FunctionLibrary::Kernel>("cpu_atomic_cas"));
-
   alignas(16) std::array<uint8_t, 2> s4_bytes = {0xa3, 0x72};
   alignas(16) std::array<half, 2> f16_vals = {half(1.0f), half(1.5f)};
   alignas(16) std::array<float, 2> f32_vals = {1.25f, 9.0f};
@@ -1568,11 +1594,25 @@ TEST_F(CpuFusionEmitterTest,
       {f32_vals.data(), f32_vals.size() * sizeof(float)},
       {c64_vals.data(), c64_vals.size() * sizeof(complex64)},
   };
-  XLA_CPU_NumWorkGroups num_workgroups = {1, 1, 1};
-  XLA_CPU_WorkGroupId workgroup_id = {0, 0, 0};
-  XLA_CPU_KernelCallFrame frame = {&num_workgroups, &workgroup_id, args.size(),
-                                   args.data()};
-  EXPECT_EQ(CallCpuKernel(kernel, &frame), nullptr);
+  MlirJitRunOptions run_opts;
+  run_opts.fusion_options.cpu_device_spec = {/*max_atomic_store_bit_width=*/64,
+                                             /*max_atomic_rmw_bit_width=*/64};
+  run_opts.check_pre_opt = [](const LlvmKernelSource& llvm_source) {
+    EXPECT_THAT(RunFileCheck(llvm_source.ToString(), R"(
+      CHECK: load atomic i8, ptr %[[S4_ADDR:.*]] monotonic, align 1
+      CHECK: cmpxchg ptr %[[S4_ADDR]], i8 %{{.*}}, i8 %{{.*}} monotonic monotonic
+      CHECK: load atomic i16, ptr %[[F16_ADDR:.*]] monotonic, align 2
+      CHECK: cmpxchg ptr %[[F16_ADDR]], i16 %{{.*}}, i16 %{{.*}} monotonic monotonic
+      CHECK: load atomic i32, ptr %[[F32_ADDR:.*]] monotonic, align 4
+      CHECK: cmpxchg ptr %[[F32_ADDR]], i32 %{{.*}}, i32 %{{.*}} monotonic monotonic
+      CHECK: load atomic i64, ptr %[[C64_ADDR:.*]] monotonic, align 8
+      CHECK: cmpxchg ptr %[[C64_ADDR]], i64 %{{.*}}, i64 %{{.*}} monotonic monotonic
+    )"),
+                absl_testing::IsOkAndHolds(true));
+    return absl::OkStatus();
+  };
+  ASSERT_OK(CompileAndRunMlirKernel(kMlir, "cpu_atomic_cas", args,
+                                    std::move(run_opts)));
 
   EXPECT_EQ(s4_bytes[0], 0x53);
   EXPECT_EQ(s4_bytes[1], 0x72);
@@ -1606,44 +1646,6 @@ TEST_F(CpuFusionEmitterTest,
     }
   )";
 
-  std::unique_ptr<mlir::MLIRContext> mlir_context =
-      FusionCompiler::CreateContext();
-  mlir::MLIRContext* context_ptr = mlir_context.get();
-  ASSERT_OK_AND_ASSIGN(
-      MlirKernelSource mlir_source,
-      MlirKernelSource::ParseFromString(kMlir, std::move(mlir_context)));
-  FusionCompiler::Options options{512, 1, true};
-  options.cpu_device_spec.max_atomic_store_bit_width = 64;
-  FusionCompiler compiler(context_ptr, std::move(options));
-  ASSERT_OK_AND_ASSIGN(LlvmKernelSource llvm_source,
-                       compiler.Compile(std::move(mlir_source)));
-  EXPECT_THAT(RunFileCheck(llvm_source.ToString(), R"(
-    CHECK: store atomic float %{{.*}}, ptr %{{.*}} monotonic, align 4
-  )"),
-              absl_testing::IsOkAndHolds(true));
-
-  // Optimizing and JIT linking fails with an unresolved
-  // __llvm_memcpy_element_unordered_atomic_4 symbol on x86_64 if unordered
-  // ordering is used instead of monotonic.
-  std::unique_ptr<IrCompiler> ir_compiler =
-      IrCompiler::Create({},
-                         IrCompiler::Options{
-                             /*opt_level=*/llvm::CodeGenOptLevel::Default,
-                             /*optimize_for_size=*/false,
-                             TargetMachineOptions(GetDebugOptionsFromFlags()),
-                         },
-                         IrCompiler::CompilationHooks());
-  ASSERT_OK_AND_ASSIGN(JitCompiler jit,
-                       JitCompiler::Create({}, std::move(ir_compiler)));
-  ASSERT_OK(jit.AddModule(std::move(llvm_source).thread_safe_module()));
-  ASSERT_OK_AND_ASSIGN(
-      std::unique_ptr<FunctionLibrary> library,
-      std::move(jit).Compile({FunctionLibrary::Sym<FunctionLibrary::Kernel>(
-          "cpu_atomic_store_loop")}));
-  ASSERT_OK_AND_ASSIGN(FunctionLibrary::Kernel * kernel,
-                       library->ResolveFunction<FunctionLibrary::Kernel>(
-                           "cpu_atomic_store_loop"));
-
   alignas(16) std::array<float, 128> src;
   alignas(16) std::array<float, 128> dst;
   for (int i = 0; i < 128; ++i) {
@@ -1654,11 +1656,20 @@ TEST_F(CpuFusionEmitterTest,
       {src.data(), sizeof(src)},
       {dst.data(), sizeof(dst)},
   }};
-  XLA_CPU_NumWorkGroups num_workgroups = {1, 1, 1};
-  XLA_CPU_WorkGroupId workgroup_id = {0, 0, 0};
-  XLA_CPU_KernelCallFrame frame = {&num_workgroups, &workgroup_id, args.size(),
-                                   args.data()};
-  EXPECT_EQ(CallCpuKernel(kernel, &frame), nullptr);
+  // Optimizing and JIT linking fails with an unresolved
+  // __llvm_memcpy_element_unordered_atomic_4 symbol on x86_64 if unordered
+  // ordering is used instead of monotonic.
+  MlirJitRunOptions run_opts;
+  run_opts.fusion_options.cpu_device_spec.max_atomic_store_bit_width = 64;
+  run_opts.check_pre_opt = [](const LlvmKernelSource& llvm_source) {
+    EXPECT_THAT(RunFileCheck(llvm_source.ToString(), R"(
+      CHECK: store atomic float %{{.*}}, ptr %{{.*}} monotonic, align 4
+    )"),
+                absl_testing::IsOkAndHolds(true));
+    return absl::OkStatus();
+  };
+  ASSERT_OK(CompileAndRunMlirKernel(kMlir, "cpu_atomic_store_loop", args,
+                                    std::move(run_opts)));
   EXPECT_EQ(dst, src);
 }
 
@@ -1752,6 +1763,234 @@ TEST_F(CpuFusionEmitterTest, ScatterMultiWorkGroupMlirAndFailClosedDefault) {
   EXPECT_EQ(unique.num_work_groups, 4u);
   EXPECT_THAT(unique.mlir, HasSubstr("tensor.insert"));
   EXPECT_THAT(unique.mlir, Not(HasSubstr("xla.atomic_")));
+}
+
+absl::Status CompileAndRunConvertKernel(
+    absl::string_view name, absl::string_view op, absl::string_view src_ty,
+    absl::string_view dst_ty, absl::string_view expected_intrinsic,
+    llvm::FastMathFlags fmf, const TargetMachineOptions& tm_options,
+    void* src_ptr, size_t src_bytes, void* dst_ptr, size_t dst_bytes,
+    size_t count) {
+  std::string mlir = absl::Substitute(R"(
+    module attributes {xla.cpu_memory_region_name = "$0"} {
+      func.func @$0(
+          %src: tensor<$4x$2> {llvm.align = 16 : index, xla.invariant, xla.slice_index = 0},
+          %dst: tensor<$4x$3> {llvm.align = 16 : index, xla.slice_index = 1})
+          -> tensor<$4x$3>
+          attributes {xla.backend_kind = #xla.backend_kind<cpu>, xla.entry} {
+        %c0 = arith.constant 0 : index
+        %c1 = arith.constant 1 : index
+        %cN = arith.constant $4 : index
+        %res = scf.for %i = %c0 to %cN step %c1 iter_args(%cur = %dst) -> (tensor<$4x$3>) {
+          %v = tensor.extract %src[%i] : tensor<$4x$2>
+          %f = arith.$1 %v : $2 to $3
+          %next = tensor.insert %f into %cur[%i] : tensor<$4x$3>
+          scf.yield %next : tensor<$4x$3>
+        }
+        return %res : tensor<$4x$3>
+      }
+    }
+  )",
+                                      name, op, src_ty, dst_ty, count);
+
+  MlirJitRunOptions run_opts;
+  run_opts.fusion_options = FusionCompiler::Options{256, 1, false, fmf};
+  run_opts.ir_options = IrCompiler::Options{
+      /*opt_level=*/llvm::CodeGenOptLevel::Aggressive,
+      /*optimize_for_size=*/false,
+      tm_options,
+      /*fast_math_flags=*/fmf,
+  };
+  run_opts.check_pre_opt =
+      [expected_intrinsic](
+          const LlvmKernelSource& llvm_source) -> absl::Status {
+    if (llvm_source.module()->getFunction(expected_intrinsic) == nullptr) {
+      return absl::InternalError(absl::Substitute(
+          "Expected FusionCompiler to emit $0", expected_intrinsic));
+    }
+    return absl::OkStatus();
+  };
+  run_opts.check_post_opt = [name](const llvm::Module& module) -> absl::Status {
+    const llvm::Function* fn = module.getFunction(name);
+    if (fn == nullptr) {
+      return absl::InternalError(
+          absl::Substitute("Missing optimized function $0", name));
+    }
+    bool has_vector_load = false;
+    bool has_vector_store = false;
+    for (const llvm::BasicBlock& bb : *fn) {
+      for (const llvm::Instruction& inst : bb) {
+        if (const auto* load = llvm::dyn_cast<llvm::LoadInst>(&inst)) {
+          if (auto* vec =
+                  llvm::dyn_cast<llvm::FixedVectorType>(load->getType());
+              vec != nullptr && vec->getNumElements() >= 2) {
+            has_vector_load = true;
+          }
+        } else if (const auto* store = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
+          if (auto* vec = llvm::dyn_cast<llvm::FixedVectorType>(
+                  store->getValueOperand()->getType());
+              vec != nullptr && vec->getNumElements() >= 2) {
+            has_vector_store = true;
+          }
+        }
+      }
+    }
+    if (!has_vector_load || !has_vector_store) {
+      return absl::InternalError(absl::Substitute(
+          "Expected optimized kernel $0 to vectorize load/store", name));
+    }
+    return absl::OkStatus();
+  };
+  std::array<XLA_CPU_KernelArg, 2> args = {{
+      {src_ptr, src_bytes},
+      {dst_ptr, dst_bytes},
+  }};
+  return CompileAndRunMlirKernel(mlir, name, args, std::move(run_opts));
+}
+
+TEST_F(CpuFusionEmitterTest, Fp8ConversionsLowerToIntrinsicsAndExecute) {
+  alignas(64) std::array<uint8_t, 256> all_f8{};
+  for (int i = 0; i < 256; ++i) {
+    all_f8[i] = static_cast<uint8_t>(i);
+  }
+  alignas(64) std::array<float, 256> f32_out{};
+  alignas(64) std::array<uint8_t, 256> f8_roundtrip{};
+  TargetMachineOptions tm_options(GetDebugOptionsFromFlags());
+
+  for (llvm::FastMathFlags fmf :
+       {llvm::FastMathFlags(), llvm::FastMathFlags::getFast()}) {
+    ASSERT_OK(CompileAndRunConvertKernel(
+        "fp8_ext_f32", "extf", "f8E4M3FN", "f32", "xla.fpext.f8e4m3fn.to.f32",
+        fmf, tm_options, all_f8.data(), sizeof(all_f8), f32_out.data(),
+        sizeof(f32_out), 256));
+    for (int i = 0; i < 256; ++i) {
+      tsl::float8_e4m3fn val;
+      std::memcpy(&val, &all_f8[i], 1);
+      float expected = static_cast<float>(val);
+      if (std::isnan(expected)) {
+        EXPECT_TRUE(std::isnan(f32_out[i])) << "idx=" << i;
+      } else {
+        uint32_t actual_bits = 0;
+        uint32_t expected_bits = 0;
+        std::memcpy(&actual_bits, &f32_out[i], 4);
+        std::memcpy(&expected_bits, &expected, 4);
+        EXPECT_EQ(actual_bits, expected_bits) << "idx=" << i;
+      }
+    }
+
+    ASSERT_OK(CompileAndRunConvertKernel(
+        "f32_trunc_fp8", "truncf", "f32", "f8E4M3FN",
+        "xla.fptrunc.f32.to.f8e4m3fn", fmf, tm_options, f32_out.data(),
+        sizeof(f32_out), f8_roundtrip.data(), sizeof(f8_roundtrip), 256));
+    for (int i = 0; i < 256; ++i) {
+      tsl::float8_e4m3fn expected = static_cast<tsl::float8_e4m3fn>(f32_out[i]);
+      uint8_t expected_bits = 0;
+      std::memcpy(&expected_bits, &expected, 1);
+      EXPECT_EQ(f8_roundtrip[i], expected_bits) << "idx=" << i;
+    }
+  }
+}
+
+template <typename F8>
+absl::Status VerifyF16ToF8Sse42(absl::string_view kernel_name,
+                                absl::string_view mlir_type,
+                                absl::string_view intrinsic_name,
+                                const TargetMachineOptions& sse42_tm_options,
+                                std::array<uint16_t, 256>& f16_in) {
+  alignas(64) std::array<uint8_t, 256> f8_out{};
+  ABSL_RETURN_IF_ERROR(CompileAndRunConvertKernel(
+      kernel_name, "truncf", "f16", mlir_type, intrinsic_name,
+      llvm::FastMathFlags(), sse42_tm_options, f16_in.data(),
+      f16_in.size() * sizeof(uint16_t), f8_out.data(), sizeof(f8_out), 256));
+  for (int i = 0; i < 256; ++i) {
+    half src;
+    std::memcpy(&src, &f16_in[i], 2);
+    F8 expected = static_cast<F8>(static_cast<float>(src));
+    uint8_t expected_bits = 0;
+    std::memcpy(&expected_bits, &expected, 1);
+    EXPECT_EQ(f8_out[i], expected_bits) << mlir_type << " idx=" << i;
+  }
+  return absl::OkStatus();
+}
+
+TEST_F(CpuFusionEmitterTest, Fp8AndF16ConversionsExecuteWithoutF16C) {
+  if (!tsl::port::IsX86CPU()) {
+    GTEST_SKIP() << "SSE4_2 max_isa test requires an x86 CPU.";
+  }
+  DebugOptions debug_options = GetDebugOptionsFromFlags();
+  debug_options.set_xla_cpu_max_isa("SSE4_2");
+  TargetMachineOptions sse42_tm_options(debug_options);
+  llvm::FastMathFlags default_fmf;
+
+  alignas(64) std::array<uint8_t, 256> all_f8{};
+  for (int i = 0; i < 256; ++i) {
+    all_f8[i] = static_cast<uint8_t>(i);
+  }
+
+  // F8 -> F16 must link and execute without __truncsfhf2 on SSE4_2.
+  alignas(64) std::array<uint16_t, 256> f16_out{};
+  ASSERT_OK(CompileAndRunConvertKernel(
+      "fp8_ext_f16_sse42", "extf", "f8E4M3FN", "f16",
+      "xla.fpext.f8e4m3fn.to.f16", default_fmf, sse42_tm_options, all_f8.data(),
+      sizeof(all_f8), f16_out.data(), sizeof(f16_out), 256));
+  for (int i = 0; i < 256; ++i) {
+    tsl::float8_e4m3fn val;
+    std::memcpy(&val, &all_f8[i], 1);
+    half expected = static_cast<half>(val);
+    uint16_t expected_bits = 0;
+    std::memcpy(&expected_bits, &expected, 2);
+    if (std::isnan(static_cast<float>(expected))) {
+      half actual;
+      std::memcpy(&actual, &f16_out[i], 2);
+      EXPECT_TRUE(std::isnan(static_cast<float>(actual))) << "idx=" << i;
+    } else {
+      EXPECT_EQ(f16_out[i], expected_bits) << "idx=" << i;
+    }
+  }
+
+  // F16 -> F8 must link and execute without __extendhfsf2 on SSE4_2.
+  ASSERT_OK(VerifyF16ToF8Sse42<tsl::float8_e4m3fn>(
+      "f16_trunc_fp8_sse42", "f8E4M3FN", "xla.fptrunc.f16.to.f8e4m3fn",
+      sse42_tm_options, f16_out));
+  ASSERT_OK(VerifyF16ToF8Sse42<tsl::float8_e5m2>(
+      "f16_trunc_f8e5m2_sse42", "f8E5M2", "xla.fptrunc.f16.to.f8e5m2",
+      sse42_tm_options, f16_out));
+}
+
+// F8E8M0FNU -> F64 must preserve byte 0x00 (2^-127) under hardware DAZ/FTZ.
+TEST_F(CpuFusionEmitterTest, F8E8M0FnuToF64PreservesSubnormalUnderFtz) {
+  alignas(64) std::array<uint8_t, 256> all_f8{};
+  for (int i = 0; i < 256; ++i) {
+    all_f8[i] = static_cast<uint8_t>(i);
+  }
+  TargetMachineOptions tm_options(GetDebugOptionsFromFlags());
+  alignas(64) std::array<double, 256> f64_out{};
+  {
+    tsl::port::ScopedFlushDenormal flush_denormal;
+    ASSERT_OK(CompileAndRunConvertKernel(
+        "e8m0_ext_f64_daz", "extf", "f8E8M0FNU", "f64",
+        "xla.fpext.f8e8m0fnu.to.f64", llvm::FastMathFlags(), tm_options,
+        all_f8.data(), sizeof(all_f8), f64_out.data(), sizeof(f64_out), 256));
+  }
+  // Re-enable normal f32 arithmetic for the host reference computation below.
+  tsl::port::ScopedDontFlushDenormal dont_flush;
+  uint64_t e8m0_min_bits = 0;
+  std::memcpy(&e8m0_min_bits, &f64_out[0], 8);
+  EXPECT_EQ(e8m0_min_bits, uint64_t{896} << 52);
+  for (int i = 0; i < 256; ++i) {
+    tsl::float8_e8m0fnu val;
+    std::memcpy(&val, &all_f8[i], 1);
+    double expected = static_cast<double>(static_cast<float>(val));
+    if (std::isnan(expected)) {
+      EXPECT_TRUE(std::isnan(f64_out[i])) << "idx=" << i;
+    } else {
+      uint64_t actual_bits = 0;
+      uint64_t expected_bits = 0;
+      std::memcpy(&actual_bits, &f64_out[i], 8);
+      std::memcpy(&expected_bits, &expected, 8);
+      EXPECT_EQ(actual_bits, expected_bits) << "idx=" << i;
+    }
+  }
 }
 
 }  // namespace

@@ -81,9 +81,12 @@ limitations under the License.
 
 using ::absl_testing::IsOkAndHolds;
 using ::absl_testing::StatusIs;
+using ::testing::Contains;
 using ::testing::ElementsAre;
 using ::testing::ElementsAreArray;
 using ::testing::HasSubstr;
+using ::testing::Pair;
+using ::testing::VariantWith;
 
 namespace xla {
 namespace {
@@ -725,6 +728,35 @@ TEST(PjRtClientTest, CompilerCompileWithoutClientUsesStableHloVersion) {
   EXPECT_NE(executable, nullptr);
 }
 
+TEST(PjRtClientTest,
+     CompilerAsPhaseCompilerReturnsNullptrWithoutCallbacksOrExtension) {
+  // No callbacks registered for phased compilation, so exercises that path.
+  const PJRT_Api* c_api = ::pjrt::cpu_plugin::GetCpuPjrtApi();
+  ASSERT_NE(c_api, nullptr);
+
+  {
+    PjRtCApiCompiler compiler(c_api);
+    EXPECT_EQ(compiler.AsPhaseCompiler(), nullptr);
+    const PjRtCApiCompiler& const_compiler = compiler;
+    EXPECT_EQ(const_compiler.AsPhaseCompiler(), nullptr);
+  }
+
+  // Try a client with no extensions at all.
+  PJRT_Api c_api_no_extension = *c_api;
+  c_api_no_extension.extension_start = nullptr;
+
+  {
+    PjRtCApiCompiler compiler(&c_api_no_extension);
+    EXPECT_EQ(compiler.AsPhaseCompiler(), nullptr);
+    const PjRtCApiCompiler& const_compiler = compiler;
+    EXPECT_EQ(const_compiler.AsPhaseCompiler(), nullptr);
+  }
+
+  // Test a totally null compiler.
+  PjRtCApiCompiler null_compiler(nullptr);
+  EXPECT_EQ(null_compiler.AsPhaseCompiler(), nullptr);
+}
+
 TEST(PjRtClientTest, CompileWorksInplace) {
   SetUpCpuPjRtApi();
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client,
@@ -1109,6 +1141,43 @@ TEST(PjRtClientTest, BufferFromLiteralInt4) {
               ElementsAreArray(literal.data<s4>()));
 }
 
+TEST(PjRtCApiClientTest, BufferFromHostLiteralAndBufferToken) {
+  SetUpCpuPjRtApi();
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client,
+                       GetCApiClient("cpu"));
+  PjRtMemorySpace* const memory_space = client->memory_spaces()[0];
+
+  const xla::Literal token_literal = xla::LiteralUtil::CreateToken();
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> buffer,
+      client->BufferFromHostLiteral(token_literal, memory_space));
+  EXPECT_EQ(buffer->element_type(), TOKEN);
+  EXPECT_EQ(buffer->on_device_shape(), xla::ShapeUtil::MakeTokenShape());
+  EXPECT_THAT(buffer->GetReadyFuture().Await(), absl_testing::IsOk());
+  EXPECT_THAT(buffer->GetOnDeviceSizeInBytes(),
+              absl_testing::IsOkAndHolds(size_t{0}));
+
+  bool on_done_called = false;
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> raw_token_buffer,
+      client->BufferFromHostBuffer(
+          /*data=*/nullptr, TOKEN, /*dims=*/{}, /*byte_strides=*/std::nullopt,
+          PjRtClient::HostBufferSemantics::kImmutableOnlyDuringCall,
+          /*on_done_with_host_buffer=*/
+          [&on_done_called]() { on_done_called = true; }, memory_space,
+          /*device_layout=*/nullptr));
+  EXPECT_TRUE(on_done_called);
+  EXPECT_EQ(raw_token_buffer->on_device_shape(),
+            xla::ShapeUtil::MakeTokenShape());
+  EXPECT_THAT(raw_token_buffer->GetReadyFuture().Await(), absl_testing::IsOk());
+
+  const xla::Literal tuple_literal =
+      xla::LiteralUtil::MakeTupleOwned(xla::LiteralUtil::CreateR0<int32_t>(1));
+  EXPECT_THAT(client->BufferFromHostLiteral(tuple_literal, memory_space),
+              absl_testing::StatusIs(absl::StatusCode::kInvalidArgument,
+                                     ::testing::HasSubstr("array or token")));
+}
+
 TEST(PjRtCApiClientTest, AsyncHostToDeviceTransferManagerTransferLiteral) {
   SetUpCpuPjRtApi();
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client,
@@ -1365,6 +1434,47 @@ ENTRY main() -> f32[4] {
       modules[0]->entry_computation()->root_instruction();
   ASSERT_EQ(root->opcode(), HloOpcode::kConstant);
   EXPECT_FALSE(Cast<HloConstantInstruction>(root)->HasLiteral());
+}
+
+TEST(PjRtCApiClientTest, DeviceAttributesSupportBool) {
+  static PJRT_Api mock_api = *::pjrt::cpu_plugin::GetCpuPjrtApi();
+  mock_api.PJRT_Device_GetAttributes =
+      +[](PJRT_Device_GetAttributes_Args* args) -> PJRT_Error* {
+    static constexpr char kTrueName[] = "bool_true";
+    static constexpr char kFalseName[] = "bool_false";
+    static const std::array<PJRT_NamedValue, 2> kAttrs = []() {
+      PJRT_NamedValue attr_true{};
+      attr_true.struct_size = PJRT_NamedValue_STRUCT_SIZE;
+      attr_true.name = kTrueName;
+      attr_true.name_size = sizeof(kTrueName) - 1;
+      attr_true.type = PJRT_NamedValue_Type::PJRT_NamedValue_kBool;
+      attr_true.bool_value = true;
+      attr_true.value_size = 1;
+
+      PJRT_NamedValue attr_false{};
+      attr_false.struct_size = PJRT_NamedValue_STRUCT_SIZE;
+      attr_false.name = kFalseName;
+      attr_false.name_size = sizeof(kFalseName) - 1;
+      attr_false.type = PJRT_NamedValue_Type::PJRT_NamedValue_kBool;
+      attr_false.bool_value = false;
+      attr_false.value_size = 1;
+      return std::array<PJRT_NamedValue, 2>{attr_true, attr_false};
+    }();
+    args->num_attributes = kAttrs.size();
+    args->attributes = kAttrs.data();
+    args->device_attributes = nullptr;
+    args->attributes_deleter = +[](PJRT_Device_Attributes*) {};
+    return nullptr;
+  };
+
+  ASSERT_OK(pjrt::SetPjrtApi("cpu_bool_attrs_test", &mock_api));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client,
+                       GetCApiClient("cpu_bool_attrs_test"));
+  ASSERT_GE(client->devices().size(), 1);
+  EXPECT_THAT(client->devices()[0]->Attributes(),
+              Contains(Pair("bool_true", VariantWith<bool>(true))));
+  EXPECT_THAT(client->devices()[0]->Attributes(),
+              Contains(Pair("bool_false", VariantWith<bool>(false))));
 }
 
 }  // namespace

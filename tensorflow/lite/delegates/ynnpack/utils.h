@@ -18,6 +18,7 @@ limitations under the License.
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <vector>
 
 #include "ynnpack/include/ynnpack.h"  // from @XNNPACK
@@ -39,6 +40,8 @@ enum class CompositeOpType {
   kRuntimeBmm,
   kSdpa,
   kMoe,
+  kGatedDeltaBlock,
+  kGatedDeltaUpdate,
 };
 
 struct NodeInfo {
@@ -83,11 +86,10 @@ bool IsQuantized(const TfLiteTensor& tensor);
 // is constant between `Prepare` calls.
 bool IsConstant(const TfLiteTensor& tensor, bool allow_prepare = false);
 bool IsSupportedQuantization(const TfLiteTensor& tensor,
-                             bool allow_per_channel = false,
-                             bool allow_blockwise = false);
+                             bool allow_per_channel = false);
+bool IsTensorTypeSupported(const TfLiteTensor& tensor);
 bool IsTensorSupported(const TfLiteTensor& tensor,
-                       bool allow_per_channel = false,
-                       bool allow_blockwise = false);
+                       bool allow_per_channel = false);
 bool QuantizationParamsEqual(const TfLiteTensor& tensor1,
                              const TfLiteTensor& tensor2);
 bool IsActivationSupported(TfLiteFusedActivation activation,
@@ -95,9 +97,12 @@ bool IsActivationSupported(TfLiteFusedActivation activation,
 TfLiteFusedActivation GetFusedActivation(const TfLiteRegistration* registration,
                                          const TfLiteNode* node);
 
-// Returns the custom/composite op attributes of `node` as a flexbuffer map, or
-// an empty map if there are none.
-flexbuffers::Map GetFlexBufferMap(const NodeInfo& node);
+// Returns the custom/composite op attributes of `node` as a flexbuffer map, an
+// empty map if no attributes are present, or `std::nullopt` if the attribute
+// buffer is malformed or not a map.
+std::optional<flexbuffers::Map> GetFlexBufferMap(const NodeInfo& node);
+std::optional<flexbuffers::Map> GetFlexBufferMap(
+    const TfLiteRegistration* registration, const TfLiteNode* node);
 
 // Find a dummy input we can use for a particular runtime_bmm op. Often, many
 // runtime_bmm ops use the same params tensor, which can share a dummy input.
@@ -127,10 +132,9 @@ TfLiteStatus DefineScalarConstant(TfLiteContext* context,
                                   double value, uint32_t* id_out);
 
 // Defines quantization parameters (scale and zero point) for a tensor in the
-// YNNPACK subgraph. Supports per-tensor and per-channel quantization, including
-// kTfLiteMultiAxisQuantization with blocksize == 0. Does not handle blockwise
-// quantization (blocksize > 0), which is handled by op-specific builders like
-// DefineBlockwiseQuantizedMatMul.
+// YNNPACK subgraph. Supports per-tensor (rank 0) and per-channel affine
+// quantization (rank matching `tensor`, broadcasting along non-quantized axes).
+// Blockwise and multi-axis quantization are handled by op-specific builders.
 // If the tensor is not quantized, returns `kTfLiteOk` and leaves `scale_id` and
 // `zp_id` set to `YNN_INVALID_VALUE_ID`.
 TfLiteStatus DefineQuantizationParams(TfLiteContext* context,
@@ -150,6 +154,28 @@ TfLiteStatus ResolveZeroPointTensorIndex(TfLiteContext* context,
                                          const TfLiteTensor& quantized_tensor,
                                          int scale_idx, int zp_idx,
                                          int* resolved_zp_idx);
+
+struct MatMulWeightQuantization {
+  // Tensor indices for tensor-backed quantization (Blockwise, MultiAxis,
+  // BlockwiseV2); -1 for Affine/legacy or unquantized.
+  int scale_tensor_index = -1;
+  int zp_tensor_index = -1;
+  // > 0 when quantization varies along K and needs ynn::define_blockwise_dot.
+  int block_size = 0;
+  // True when scale/zp tensors are rank-N in weights' dimension order
+  // (per-channel Affine or BlockwiseV2), rather than scalar or
+  // [..., N, num_blocks] (Blockwise v1 / MultiAxis).
+  bool has_weight_layout = false;
+};
+
+// Validates and parses quantization parameters for matmul/dot weights reduced
+// along `k_axis` with output channel axis `n_axis`. Enforces `allow_blockwise`
+// when quantization varies along `k_axis`.
+TfLiteStatus GetMatMulWeightQuantization(TfLiteContext* context,
+                                         const TfLiteTensor& weights,
+                                         int k_axis, int n_axis,
+                                         bool allow_blockwise,
+                                         MatMulWeightQuantization* info);
 
 TfLiteStatus ApplyActivation(TfLiteContext* context, ynn_subgraph_t subgraph,
                              TfLiteFusedActivation activation,

@@ -16,7 +16,6 @@
 # DTensor Python API and libraries.
 
 load("@xla//third_party/rules_python/python:py_library.bzl", "py_library")
-load("//tensorflow:pytype.default.bzl", "pytype_strict_library")
 load("//tensorflow:tensorflow.bzl", "tf_gen_op_wrapper_py")
 
 default_visibility = [
@@ -58,9 +57,10 @@ py_library(
 # -----------------------------------------------------------------------------
 # Implementations of the public API.
 
-pytype_strict_library(
+py_library(
     name = "api",
     srcs = ["api.py"],
+    type_checking = True,
     deps = [
         ":dtensor_device",
         ":gen_dtensor_ops",
@@ -73,9 +73,10 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "config",
     srcs = ["config.py"],
+    type_checking = True,
     deps = [
         "//tensorflow/python/eager:context",
         "//tensorflow/python/framework:config",
@@ -100,9 +101,10 @@ tf_gen_op_wrapper_py(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "layout",
     srcs = ["layout.py"],
+    type_checking = True,
     deps = [
         "//tensorflow/dtensor/proto:layout_proto_py_pb2",
         "//tensorflow/python:_pywrap_dtensor_device",
@@ -114,9 +116,10 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "d_random",
     srcs = ["d_random.py"],
+    type_checking = True,
     deps = [
         ":api",
         ":layout",
@@ -132,9 +135,10 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "d_variable",
     srcs = ["d_variable.py"],
+    type_checking = True,
     deps = [
         ":api",
         ":layout",
@@ -151,9 +155,10 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "d_checkpoint",
     srcs = ["d_checkpoint.py"],
+    type_checking = True,
     deps = [
         ":api",
         ":d_variable",
@@ -182,9 +187,10 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "numpy_util",
     srcs = ["numpy_util.py"],
+    type_checking = True,
     deps = [
         ":api",
         ":layout",
@@ -198,9 +204,10 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "save_restore",
     srcs = ["save_restore.py"],
+    type_checking = True,
     deps = [
         ":api",
         ":d_variable",
@@ -220,9 +227,10 @@ pytype_strict_library(
 # -----------------------------------------------------------------------------
 # The DTensor runtime.
 
-pytype_strict_library(
+py_library(
     name = "dtensor_device",
     srcs = ["dtensor_device.py"],
+    type_checking = True,
     deps = [
         ":config",
         ":gen_dtensor_ops",
@@ -245,9 +253,10 @@ pytype_strict_library(
 # -----------------------------------------------------------------------------
 # Utilities.
 
-pytype_strict_library(
+py_library(
     name = "mesh_util",
     srcs = ["mesh_util.py"],
+    type_checking = True,
     visibility = default_visibility + [
         "//tensorflow/dtensor:dtensor-users",
     ],
@@ -272,12 +281,13 @@ pytype_strict_library(
 
 # TODO(b/245589661): Split accelerator_util to its module after
 # The circular dependence is removed with dtensor_initialize_tpu_system.
-pytype_strict_library(
+py_library(
     name = "tpu_util",
     srcs = [
         "accelerator_util.py",
         "tpu_util.py",
     ],
+    type_checking = True,
     visibility = default_visibility + [
         "//tensorflow/dtensor:dtensor-users",
     ],
@@ -305,9 +315,10 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "heartbeat",
     srcs = ["heartbeat.py"],
+    type_checking = True,
     deps = [
         ":api",
         ":config",
@@ -320,17 +331,19 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "accelerator_util",
     srcs = [],
+    type_checking = True,
     deps = [
         ":tpu_util",
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "input_util",
     srcs = ["input_util.py"],
+    type_checking = True,
     deps = [
         ":api",
         ":config",

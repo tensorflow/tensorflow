@@ -22,6 +22,7 @@ limitations under the License.
 #include "mlir/Support/TypeID.h"  // from @llvm-project
 #include "tensorflow/compiler/mlir/lite/transforms/optimize_pass_options.h"
 #include "tensorflow/compiler/mlir/lite/transforms/pass.h"
+#include "tensorflow/compiler/mlir/lite/transforms/pass_options.h"
 
 namespace mlir {
 namespace TFL {
@@ -46,6 +47,32 @@ class OptimizePass
 
   /// Returns the derived pass name.
   static llvm::StringRef GetName() { return "OptimizePass"; }
+
+  void runOnOperation() override;
+};
+
+// Replaces non-constant shape operands of `tfl.reshape` with constant shape
+// tensors when both the input and output tensor types are ranked with exactly
+// one dynamic dimension. Runs post-quantization so it does not perturb QDQ
+// propagation.
+class SimplifyDynamicReshapePass
+    : public Pass<SimplifyDynamicReshapePass, EmptyPassOptions, func::FuncOp> {
+ public:
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(SimplifyDynamicReshapePass)
+
+  SimplifyDynamicReshapePass() = default;
+  SimplifyDynamicReshapePass(const SimplifyDynamicReshapePass&) {}
+
+  static llvm::StringRef GetArgument() {
+    return "tfl-simplify-dynamic-reshape";
+  }
+
+  static llvm::StringRef GetDescription() {
+    return "Replace dynamic tfl.reshape shape operands with constant shapes "
+           "when both input and output have exactly one dynamic dimension";
+  }
+
+  static llvm::StringRef GetName() { return "SimplifyDynamicReshapePass"; }
 
   void runOnOperation() override;
 };

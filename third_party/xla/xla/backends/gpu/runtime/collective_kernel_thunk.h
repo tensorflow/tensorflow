@@ -171,6 +171,8 @@ class CollectiveKernelThunk : public TracedCommand {
 
     // Single combined allocation backing all scratch buffer slices.
     se::DeviceAddressHandle scratch_allocation;
+    // Last host snapshot copied into the metadata block's IO pointer table.
+    std::vector<const void*> last_io_table_ptrs;
     // Aligned sub-slices within `scratch_allocation`, one per
     // `kernel_spec_.scratch_buffers` entry.
     std::vector<se::DeviceAddressBase> scratch_slices;

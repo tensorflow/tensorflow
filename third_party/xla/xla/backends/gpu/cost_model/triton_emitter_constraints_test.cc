@@ -363,6 +363,43 @@ ENTRY entry_computation {
   EXPECT_OK(CheckTiling(module.get(), {1, 4}));
 }
 
+TEST_F(VerifyTritonConstraintsTest, VariadicReduceRootHasValidTileSizes) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(R"hlo(
+HloModule m
+
+add {
+  acc0 = f32[] parameter(0)
+  acc1 = f32[] parameter(1)
+  x0 = f32[] parameter(2)
+  x1 = f32[] parameter(3)
+  sum0 = f32[] add(acc0, x0)
+  sum1 = f32[] add(acc1, x1)
+  ROOT result = (f32[], f32[]) tuple(sum0, sum1)
+}
+
+fused_computation {
+  p0 = f32[6,32] parameter(0)
+  p1 = f32[6,32] parameter(1)
+  zero = f32[] constant(0)
+  ROOT reduce = (f32[6], f32[6]) reduce(p0, p1, zero, zero), dimensions={1},
+    to_apply=add
+}
+
+ENTRY entry_computation {
+  p0 = f32[6,32] parameter(0)
+  p1 = f32[6,32] parameter(1)
+  ROOT fusion = (f32[6], f32[6]) fusion(p0, p1), kind=kCustom,
+    calls=fused_computation,
+    backend_config={"fusion_backend_config":{"kind":"__triton"}}
+})hlo"));
+
+  EXPECT_OK(CheckTiling(module.get(), {2, 32}));
+  EXPECT_OK(CheckTiling(module.get(), {6, 32}));
+  EXPECT_THAT(CheckTiling(module.get(), {3, 32}),
+              StatusIs(_, HasSubstr("neither a power of 2 nor equal")));
+}
+
 TEST_F(VerifyTritonConstraintsTest, MultiOutputFusionHasPowerOfTwoTileSizes) {
   GTEST_SKIP() << "Arbitrary multi-output fusions are currently not supported "
                   "in TilingSpace (b/502910372).";

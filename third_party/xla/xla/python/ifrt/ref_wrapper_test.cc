@@ -38,7 +38,6 @@ class BaseClass : public tsl::ReferenceCounted<BaseClass> {
   bool operator==(const BaseClass& other) const {
     return name() == other.name();
   }
-  bool operator!=(const BaseClass& other) const { return !(*this == other); }
 
   template <typename Sink>
   friend void AbslStringify(Sink& sink, const BaseClass& obj) {

@@ -16,9 +16,13 @@ limitations under the License.
 #include "xla/hlo/transforms/simplifiers/bfloat16_conversion_folding.h"
 
 #include <cstdint>
+#include <memory>
 #include <optional>
 
+#include <gmock/gmock.h>
+#include <gtest/gtest.h>
 #include "absl/status/statusor.h"
+#include "absl/strings/string_view.h"
 #include "xla/hlo/analysis/alias_info.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
@@ -45,7 +49,10 @@ class TestBFloat16Support : public FloatSupport {
         hlo.opcode() == HloOpcode::kSubtract ||
         hlo.opcode() == HloOpcode::kTuple ||
         hlo.opcode() == HloOpcode::kGetTupleElement ||
-        hlo.opcode() == HloOpcode::kAllReduce) {
+        hlo.opcode() == HloOpcode::kAllReduce ||
+        hlo.opcode() == HloOpcode::kAllGather ||
+        hlo.opcode() == HloOpcode::kReduce ||
+        hlo.opcode() == HloOpcode::kSort) {
       return true;
     }
     return false;
@@ -56,7 +63,11 @@ class TestBFloat16Support : public FloatSupport {
         hlo.opcode() == HloOpcode::kSubtract ||
         hlo.opcode() == HloOpcode::kTuple ||
         hlo.opcode() == HloOpcode::kGetTupleElement ||
-        hlo.opcode() == HloOpcode::kAllReduce) {
+        hlo.opcode() == HloOpcode::kAllReduce ||
+        hlo.opcode() == HloOpcode::kAllGather ||
+        hlo.opcode() == HloOpcode::kReduce ||
+        hlo.opcode() == HloOpcode::kSort ||
+        hlo.opcode() == HloOpcode::kCopyDone) {
       return true;
     }
     return false;
@@ -65,7 +76,8 @@ class TestBFloat16Support : public FloatSupport {
   bool SupportsMixedPrecisions(const HloInstruction& hlo) const override {
     if (hlo.opcode() == HloOpcode::kAdd || hlo.opcode() == HloOpcode::kTuple ||
         hlo.opcode() == HloOpcode::kGetTupleElement ||
-        hlo.opcode() == HloOpcode::kAllReduce) {
+        hlo.opcode() == HloOpcode::kAllReduce ||
+        hlo.opcode() == HloOpcode::kReduce) {
       return true;
     }
     return false;
@@ -318,6 +330,169 @@ TEST_F(BFloat16ConversionFoldingTest, FoldAllReduceTupleOutput) {
   EXPECT_EQ(b->shape().element_type(), F32);
   EXPECT_EQ(ShapeUtil::GetSubshape(crs->shape(), {0}).element_type(), F32);
   EXPECT_EQ(ShapeUtil::GetSubshape(crs->shape(), {1}).element_type(), BF16);
+}
+
+TEST_F(BFloat16ConversionFoldingTest,
+       DoNotFoldVariadicAllGatherWithoutMixedPrecision) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule test
+
+ENTRY main {
+  a = bf16[2,4] parameter(0)
+  b = bf16[2,4] parameter(1)
+  convert_a = f32[2,4] convert(a)
+  convert_b = f32[2,4] convert(b)
+  ag = (f32[2,8], f32[2,8]) all-gather(convert_a, convert_b), dimensions={1},
+    replica_groups={{0,1}}
+  gte_a = f32[2,8] get-tuple-element(ag), index=0
+  gte_b = f32[2,8] get-tuple-element(ag), index=1
+  ROOT tuple = (f32[2,8], f32[2,8]) tuple(gte_a, gte_b)
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo, /*replica_count=*/2));
+
+  EXPECT_FALSE(FoldConversions(module.get()));
+
+  const HloInstruction* ag = FindInstruction(module.get(), "ag");
+  const HloInstruction* convert_a = FindInstruction(module.get(), "convert_a");
+  const HloInstruction* convert_b = FindInstruction(module.get(), "convert_b");
+  ASSERT_NE(ag, nullptr);
+  ASSERT_NE(convert_a, nullptr);
+  ASSERT_NE(convert_b, nullptr);
+  EXPECT_EQ(ag->operand(0), convert_a);
+  EXPECT_EQ(ag->operand(1), convert_b);
+  EXPECT_EQ(ShapeUtil::GetSubshape(ag->shape(), {0}).element_type(), F32);
+  EXPECT_EQ(ShapeUtil::GetSubshape(ag->shape(), {1}).element_type(), F32);
+}
+
+TEST_F(BFloat16ConversionFoldingTest, FoldNonTupleAllGatherWhenOutputFolds) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule test
+
+ENTRY main {
+  a = bf16[2,4] parameter(0)
+  convert_in = f32[2,4] convert(a)
+  ag = f32[2,8] all-gather(convert_in), dimensions={1}, replica_groups={{0,1}}
+  ROOT convert_out = bf16[2,8] convert(ag)
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo, /*replica_count=*/2));
+
+  EXPECT_TRUE(FoldConversions(module.get()));
+
+  const HloInstruction* a = FindInstruction(module.get(), "a");
+  const HloInstruction* ag = FindInstruction(module.get(), "ag");
+  ASSERT_NE(a, nullptr);
+  ASSERT_NE(ag, nullptr);
+  EXPECT_EQ(module->entry_computation()->root_instruction(), ag);
+  EXPECT_EQ(ag->shape().element_type(), BF16);
+  EXPECT_EQ(ag->operand(0), a);
+}
+
+TEST_F(BFloat16ConversionFoldingTest, FoldVariadicReduceWithMixedPrecision) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule test
+
+add_reducer {
+  lhs_0 = f32[] parameter(0)
+  lhs_1 = f32[] parameter(1)
+  rhs_0 = f32[] parameter(2)
+  rhs_1 = f32[] parameter(3)
+  sum_0 = f32[] add(lhs_0, rhs_0)
+  sum_1 = f32[] add(lhs_1, rhs_1)
+  ROOT out = (f32[], f32[]) tuple(sum_0, sum_1)
+}
+
+ENTRY main {
+  a = bf16[2,4] parameter(0)
+  convert_a = f32[2,4] convert(a)
+  b = f32[2,4] parameter(1)
+  init = f32[] constant(0)
+  reduce = (f32[2], f32[2]) reduce(convert_a, b, init, init), dimensions={1},
+    to_apply=add_reducer
+  gte_0 = f32[2] get-tuple-element(reduce), index=0
+  gte_1 = f32[2] get-tuple-element(reduce), index=1
+  ROOT tuple = (f32[2], f32[2]) tuple(gte_0, gte_1)
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+
+  EXPECT_TRUE(FoldConversions(module.get()));
+
+  const HloInstruction* a = FindInstruction(module.get(), "a");
+  const HloInstruction* b = FindInstruction(module.get(), "b");
+  const HloInstruction* reduce = FindInstruction(module.get(), "reduce");
+  ASSERT_NE(a, nullptr);
+  ASSERT_NE(b, nullptr);
+  ASSERT_NE(reduce, nullptr);
+  EXPECT_EQ(reduce->operand(0), a);
+  EXPECT_EQ(reduce->operand(1), b);
+  EXPECT_EQ(ShapeUtil::GetSubshape(reduce->shape(), {0}).element_type(), F32);
+}
+
+TEST_F(BFloat16ConversionFoldingTest,
+       DoNotFoldVariadicSortWithoutMixedPrecision) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule test
+
+compare {
+  lhs_0 = f32[] parameter(0)
+  rhs_0 = f32[] parameter(1)
+  lhs_1 = s32[] parameter(2)
+  rhs_1 = s32[] parameter(3)
+  ROOT lt = pred[] compare(lhs_0, rhs_0), direction=LT
+}
+
+ENTRY main {
+  keys = bf16[2,4] parameter(0)
+  convert_keys = f32[2,4] convert(keys)
+  values = s32[2,4] parameter(1)
+  sort = (f32[2,4], s32[2,4]) sort(convert_keys, values), dimensions={1},
+    to_apply=compare
+  gte_0 = f32[2,4] get-tuple-element(sort), index=0
+  gte_1 = s32[2,4] get-tuple-element(sort), index=1
+  ROOT tuple = (f32[2,4], s32[2,4]) tuple(gte_0, gte_1)
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+
+  EXPECT_FALSE(FoldConversions(module.get()));
+
+  const HloInstruction* sort = FindInstruction(module.get(), "sort");
+  const HloInstruction* convert_keys =
+      FindInstruction(module.get(), "convert_keys");
+  ASSERT_NE(sort, nullptr);
+  ASSERT_NE(convert_keys, nullptr);
+  EXPECT_EQ(sort->operand(0), convert_keys);
+  EXPECT_EQ(ShapeUtil::GetSubshape(sort->shape(), {0}).element_type(), F32);
+}
+
+TEST_F(BFloat16ConversionFoldingTest,
+       DoNotFoldCopyDoneWithF32TupleOperandWithoutMixedPrecision) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule test
+
+ENTRY main {
+  a = f32[2,4] parameter(0)
+  copy_start = (f32[2,4], f32[2,4], u32[]) copy-start(a)
+  copy_done = f32[2,4] copy-done(copy_start)
+  ROOT convert = bf16[2,4] convert(copy_done)
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+
+  EXPECT_FALSE(FoldConversions(module.get()));
+
+  const HloInstruction* copy_done = FindInstruction(module.get(), "copy_done");
+  ASSERT_NE(copy_done, nullptr);
+  EXPECT_EQ(module->entry_computation()->root_instruction()->opcode(),
+            HloOpcode::kConvert);
+  EXPECT_EQ(copy_done->shape().element_type(), F32);
 }
 
 }  // namespace xla

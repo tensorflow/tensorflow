@@ -32,6 +32,7 @@ limitations under the License.
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
 #include "xla/layout.h"
+#include "xla/permutation_util.h"
 #include "xla/printer.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
@@ -454,13 +455,10 @@ Layout CreateDefaultLayoutForRank(int64_t num_dims) {
 
 /* static */ std::vector<int64_t> LayoutUtil::MakeLogicalToPhysical(
     const Layout& layout) {
-  std::vector<int64_t> logical_to_physical(layout.minor_to_major().size());
-  for (int64_t physical = 0, end = logical_to_physical.size(); physical < end;
-       ++physical) {
-    const int64_t logical = Major(layout, physical);
-    logical_to_physical[logical] = physical;
-  }
-  return logical_to_physical;
+  absl::Span<const int64_t> minor_to_major = layout.minor_to_major();
+  DimensionVector major_to_minor(minor_to_major.rbegin(),
+                                 minor_to_major.rend());
+  return InversePermutation(major_to_minor);
 }
 
 /* static */ void LayoutUtil::PrintHumanString(Printer* printer,
@@ -962,16 +960,26 @@ Layout LayoutUtil::MoveDimToMinor(const Layout& layout, const int64_t dim) {
     std::vector<int64_t> new_tiled_shape(2 * tile_ndims);
     bool allow_multiple_tiles = true;
     for (int64_t i = 0; i < tile_ndims; ++i) {
-      if (tiled_shape[i] % tile.dimension(i) != 0) {
+      if (tiled_shape[i] <= 0) {
         return false;
       }
-      CHECK_GT(tile.dimension(i), 0);
-      new_tiled_shape[i] = tiled_shape[i] / tile.dimension(i);
-      new_tiled_shape[tile_ndims + i] = tile.dimension(i);
+      int64_t tile_dim = tile.dimension(i);
+      if (tile_dim == Tile::kCombineDimension) {
+        return false;
+      }
+      if (tile_dim == Tile::kMatchDimension) {
+        tile_dim = tiled_shape[i];
+      }
+      CHECK_GT(tile_dim, 0);
+      if (tiled_shape[i] % tile_dim != 0) {
+        return false;
+      }
+      new_tiled_shape[i] = tiled_shape[i] / tile_dim;
+      new_tiled_shape[tile_ndims + i] = tile_dim;
       if (!allow_multiple_tiles && new_tiled_shape[i] != 1) {
         return false;
       }
-      if (tile.dimension(i) != 1) {
+      if (tile_dim != 1) {
         allow_multiple_tiles = false;
       }
     }

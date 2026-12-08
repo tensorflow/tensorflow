@@ -903,7 +903,6 @@ void ConvertL2NormalizationOperator(const L2NormalizationOperator& src_op,
       src_op.outputs[0] + "/reduction_indices";
   const std::string sum_output = src_op.outputs[0] + "/sum";
   const std::string rsqrt_output = src_op.outputs[0] + "/rsqrt";
-  const std::string rsqrt_tiled_output = src_op.outputs[0] + "/rsqrt_tiled";
 
   tensorflow::NodeDef* sum_reduction_indices_op = tensorflow_graph->add_node();
   sum_reduction_indices_op->set_op("Const");

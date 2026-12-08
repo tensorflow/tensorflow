@@ -964,9 +964,15 @@ absl::StatusOr<SmallVector<Value, 1>> EmitConvert(
       return {{out}};
     }
   }
+  if (instr->operand(0)->shape().element_type() == PRED) {
+    Value i1 = mlir::arith::CmpIOp::create(
+        builder, mlir::arith::CmpIPredicate::ne, in,
+        mlir::arith::ConstantIntOp::create(builder, in.getType(), 0));
+    in = mlir::arith::ExtUIOp::create(builder, builder.getI8Type(), i1);
+  }
   auto out = mhlo::MhloOpToStdScalarOp::mapConvertOpToStdScalarOp(
       builder.getLoc(), result_type_with_sign, result_element_type, arg_types,
-      operands, /*attributes=*/{}, &builder);
+      {in}, /*attributes=*/{}, &builder);
   return {{out}};
 }
 

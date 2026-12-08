@@ -4048,13 +4048,143 @@ TEST_P(SharedBatchSchedulerPriorityAwareTest, TaskLargerThanQueueDepth) {
   TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<Queue> queue,
                           CreateQueue(scheduler, options, callback));
 
-  // Task size 6 > 5. Should fail with specific error message.
-  absl::Status status = ScheduleTask(/*task_size=*/6, queue.get(),
-                                     tsl::criticality::Criticality::kCritical);
-  EXPECT_EQ(absl::StatusCode::kUnavailable, status.code());
+  // Task size 6 > 5. Should fail with permanent error.
   EXPECT_THAT(
-      status.message(),
-      ::testing::HasSubstr("task size 6 is larger than the max queue depth 5"));
+      ScheduleTask(/*task_size=*/6, queue.get(),
+                   tsl::criticality::Criticality::kCritical),
+      absl_testing::StatusIs(
+          absl::StatusCode::kInvalidArgument,
+          HasSubstr("Task size 6 is larger than the max queue depth 5")));
+}
+
+TEST_P(SharedBatchSchedulerPriorityAwareTest,
+       TaskLargerThanQueueDepthDoesNotEvict) {
+  using tsl::criticality::Criticality;
+  // Use a thread pool of 1 and a blocker task to keep tasks enqueued.
+  TF_ASSERT_OK_AND_ASSIGN(std::shared_ptr<Scheduler> scheduler,
+                          CreateSharedBatchScheduler(/*num_batch_threads=*/1));
+  QueueOptions options = CreatePriorityAwareQueueOptions(
+      /*max_execution_batch_size=*/10,
+      /*batch_timeout_micros=*/1000, /*max_queue_depth=*/5);
+
+  absl::Notification block_thread, thread_blocked;
+  auto callback = [&](std::unique_ptr<Batch<FakeTask>> batch) {
+    if (!thread_blocked.HasBeenNotified()) {
+      // Blocker task
+      thread_blocked.Notify();
+      block_thread.WaitForNotification();
+    }
+    for (int i = 0; i < batch->num_tasks(); ++i) {
+      batch->mutable_task(i)->FinishTask(absl::OkStatus());
+    }
+  };
+  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<Queue> queue,
+                          CreateQueue(scheduler, options, callback));
+
+  TF_ASSERT_OK(
+      ScheduleTask(/*task_size=*/1, queue.get(), Criticality::kCritical));
+  thread_blocked.WaitForNotification();
+
+  // Enqueue two low priority tasks. Total size 4 <= 5.
+  auto done_notification1 = std::make_shared<absl::Notification>();
+  auto status1 = std::make_shared<absl::Status>();
+  auto task1 = std::make_unique<FakeTask>(/*size=*/2, Criticality::kSheddable,
+                                          done_notification1, status1);
+  TF_EXPECT_OK(queue->Schedule(&task1));
+
+  auto done_notification2 = std::make_shared<absl::Notification>();
+  auto status2 = std::make_shared<absl::Status>();
+  auto task2 = std::make_unique<FakeTask>(/*size=*/2, Criticality::kSheddable,
+                                          done_notification2, status2);
+  TF_EXPECT_OK(queue->Schedule(&task2));
+
+  // Task size 6 > 5 cannot be admitted no matter how many tasks are evicted,
+  // so it must be rejected with a permanent error without evicting the low
+  // priority tasks or taking ownership of the rejected task.
+  auto oversized_task =
+      std::make_unique<FakeTask>(/*size=*/6, Criticality::kCritical);
+  EXPECT_THAT(
+      queue->Schedule(&oversized_task),
+      absl_testing::StatusIs(
+          absl::StatusCode::kInvalidArgument,
+          HasSubstr("Task size 6 is larger than the max queue depth 5")));
+  EXPECT_NE(oversized_task, nullptr);
+  EXPECT_FALSE(done_notification1->HasBeenNotified());
+  EXPECT_FALSE(done_notification2->HasBeenNotified());
+  EXPECT_EQ(queue->NumEnqueuedTasks(), 2);
+  EXPECT_EQ(queue->SchedulingCapacity(), 1);
+
+  // Unblock and verify that the low priority tasks complete successfully.
+  block_thread.Notify();
+  done_notification1->WaitForNotification();
+  TF_EXPECT_OK(*status1);
+  done_notification2->WaitForNotification();
+  TF_EXPECT_OK(*status2);
+}
+
+TEST_P(SharedBatchSchedulerPriorityAwareTest,
+       TaskEqualToQueueDepthEvictsAndSucceeds) {
+  using tsl::criticality::Criticality;
+  // Use a thread pool of 1 and a blocker task to keep tasks enqueued.
+  TF_ASSERT_OK_AND_ASSIGN(std::shared_ptr<Scheduler> scheduler,
+                          CreateSharedBatchScheduler(/*num_batch_threads=*/1));
+  QueueOptions options = CreatePriorityAwareQueueOptions(
+      /*max_execution_batch_size=*/10,
+      /*batch_timeout_micros=*/1000, /*max_queue_depth=*/5);
+
+  absl::Notification block_thread, thread_blocked;
+  auto callback = [&](std::unique_ptr<Batch<FakeTask>> batch) {
+    if (!thread_blocked.HasBeenNotified()) {
+      // Blocker task
+      thread_blocked.Notify();
+      block_thread.WaitForNotification();
+    }
+    for (int i = 0; i < batch->num_tasks(); ++i) {
+      batch->mutable_task(i)->FinishTask(absl::OkStatus());
+    }
+  };
+  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<Queue> queue,
+                          CreateQueue(scheduler, options, callback));
+
+  TF_ASSERT_OK(
+      ScheduleTask(/*task_size=*/1, queue.get(), Criticality::kCritical));
+  thread_blocked.WaitForNotification();
+
+  // Enqueue two low priority tasks. Total size 4 <= 5.
+  auto done_notification1 = std::make_shared<absl::Notification>();
+  auto status1 = std::make_shared<absl::Status>();
+  auto task1 = std::make_unique<FakeTask>(/*size=*/2, Criticality::kSheddable,
+                                          done_notification1, status1);
+  TF_EXPECT_OK(queue->Schedule(&task1));
+
+  auto done_notification2 = std::make_shared<absl::Notification>();
+  auto status2 = std::make_shared<absl::Status>();
+  auto task2 = std::make_unique<FakeTask>(/*size=*/2, Criticality::kSheddable,
+                                          done_notification2, status2);
+  TF_EXPECT_OK(queue->Schedule(&task2));
+
+  // Task size 5 == max_queue_depth fits once both lower-priority tasks are
+  // evicted.
+  auto done_notification3 = std::make_shared<absl::Notification>();
+  auto status3 = std::make_shared<absl::Status>();
+  auto task3 = std::make_unique<FakeTask>(/*size=*/5, Criticality::kCritical,
+                                          done_notification3, status3);
+  TF_EXPECT_OK(queue->Schedule(&task3));
+  EXPECT_EQ(task3, nullptr);
+
+  done_notification1->WaitForNotification();
+  EXPECT_THAT(*status1, absl_testing::StatusIs(absl::StatusCode::kUnavailable,
+                                               HasSubstr("Task evicted")));
+  done_notification2->WaitForNotification();
+  EXPECT_THAT(*status2, absl_testing::StatusIs(absl::StatusCode::kUnavailable,
+                                               HasSubstr("Task evicted")));
+  EXPECT_EQ(queue->NumEnqueuedTasks(), 1);
+  EXPECT_EQ(queue->SchedulingCapacity(), 0);
+
+  // Unblock and verify that the admitted high priority task completes.
+  block_thread.Notify();
+  done_notification3->WaitForNotification();
+  TF_EXPECT_OK(*status3);
 }
 
 TEST_P(SharedBatchSchedulerPriorityAwareTest, EvictionOfLowestPriorityTasks) {
@@ -4703,6 +4833,43 @@ TEST_P(SharedBatchSchedulerPriorityAwareTest,
   // Only the high-priority batch should be processed (the low-pri was evicted).
   EXPECT_TRUE(
       batch_processed.WaitForNotificationWithTimeout(absl::Seconds(10)));
+}
+
+// Tests that CloseAndWaitUntilEmpty() returns when ScheduleBatch() empties the
+// queue without a batch, as its last tasks were lazily cancelled.
+TEST_P(SharedBatchSchedulerPriorityAwareTest,
+       LazyCancellationThatEmptiesQueueWakesUpClose) {
+  QueueOptions options = CreatePriorityAwareQueueOptions(
+      /*max_execution_batch_size=*/4, /*batch_timeout_micros=*/0,
+      /*max_queue_depth=*/10);
+  options.priority_aware_scheduler_options.enable_lazy_cancellation_filtering =
+      true;
+  internal::Queue<FakeTask> queue(
+      options, Env::Default(), /*enable_warmup_queue=*/false,
+      [](std::unique_ptr<Batch<FakeTask>> batch) {}, [] {}, [] {});
+
+  auto expired_task = std::make_unique<FakeTask>(
+      /*size=*/1, tsl::criticality::Criticality::kCritical);
+  expired_task->set_deadline(absl::Now() - absl::Seconds(1));
+  TF_ASSERT_OK(queue.Schedule(&expired_task));
+  auto cancelled_task = std::make_unique<FakeTask>(
+      /*size=*/1, tsl::criticality::Criticality::kCritical);
+  cancelled_task->set_cancelled(true);
+  TF_ASSERT_OK(queue.Schedule(&cancelled_task));
+
+  std::unique_ptr<Thread> close_thread(Env::Default()->StartThread(
+      {}, "CloseThread", [&queue] { queue.CloseAndWaitUntilEmpty(); }));
+  while (!queue.closed()) {
+    Env::Default()->SleepForMicroseconds(100);
+  }
+  EXPECT_EQ(queue.ScheduleBatch(), nullptr);
+  // Wait for CloseAndWaitUntilEmpty() to return.
+  close_thread.reset();
+  EXPECT_TRUE(queue.IsEmpty());
+  // ScheduleBatch() can run again once CloseAndWaitUntilEmpty() has returned.
+  // It must not use the notification of CloseAndWaitUntilEmpty() then, which
+  // is destroyed. Only sanitizer builds detect it if it does.
+  EXPECT_EQ(queue.ScheduleBatch(), nullptr);
 }
 
 TEST_P(SharedBatchSchedulerPriorityAwareTest, PreventDoubleSplitting) {

@@ -16,6 +16,7 @@ limitations under the License.
 #ifndef XLA_SERVICE_HEAP_SIMULATOR_FREE_CHUNKS_MANAGER_H_
 #define XLA_SERVICE_HEAP_SIMULATOR_FREE_CHUNKS_MANAGER_H_
 
+#include <compare>
 #include <cstdint>
 #include <optional>
 #include <tuple>
@@ -50,9 +51,7 @@ class FreeChunksManager {
 
     static bool AlignedSizeLessThan(const MemoryChunk& a, const MemoryChunk& b);
 
-    bool operator<(const MemoryChunk& other) const;
-
-    bool operator==(const MemoryChunk& other) const;
+    std::strong_ordering operator<=>(const MemoryChunk& other) const = default;
 
     int64_t offset() const { return offset_; }
     int64_t end() const { return end_; }

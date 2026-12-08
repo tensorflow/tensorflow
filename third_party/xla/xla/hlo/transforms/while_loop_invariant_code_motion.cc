@@ -252,7 +252,7 @@ WhileLoopInvariantCodeMotion::TryHoistingInvariantInstructionsFromWhileBody(
 
     HloInstruction* to_hoist = instruction;
     auto is_hoisted = [&](HloInstruction* instr) {
-      return hoisted_instructions.count(instr);
+      return hoisted_instructions.contains(instr);
     };
     auto get_hoisted = [&](HloInstruction* instr) {
       return FindOrDie(hoisted_instructions, instr);

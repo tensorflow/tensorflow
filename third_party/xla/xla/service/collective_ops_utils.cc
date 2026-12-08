@@ -26,7 +26,6 @@ limitations under the License.
 #include <vector>
 
 #include "absl/algorithm/container.h"
-#include "absl/base/optimization.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
@@ -37,7 +36,6 @@ limitations under the License.
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
 #include "json/json.h"
-#include "xla/core/collectives/reduction_kind.h"
 #include "xla/hlo/ir/collective_op_group_mode.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_instruction.h"
@@ -45,13 +43,10 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/ir/replica_group.h"
 #include "xla/hlo/transforms/collectives/collective_permute_cycle.h"
-#include "xla/literal.h"
-#include "xla/literal_util.h"
-#include "xla/primitive_util.h"
 #include "xla/runtime/device_id.h"
+#include "xla/runtime/logical_device_id.h"
 #include "xla/service/device_assignment.h"
 #include "xla/service/hlo_module_config.h"
-#include "xla/service/pattern_matcher.h"
 #include "xla/service/source_target_pairs.h"
 #include "xla/shape_util.h"
 #include "xla/side_effect_util.h"
@@ -61,104 +56,6 @@ limitations under the License.
 
 namespace xla {
 using CycleType = collective_permute_cycle::CycleType;
-
-//===----------------------------------------------------------------------===//
-// Reduction utilities.
-//===----------------------------------------------------------------------===//
-
-std::optional<ReductionKind> OpcodeToReductionKind(HloOpcode hlo_opcode,
-                                                   PrimitiveType type) {
-  switch (hlo_opcode) {
-    case HloOpcode::kAdd:
-      return ReductionKind::SUM;
-    case HloOpcode::kMultiply:
-      return ReductionKind::PRODUCT;
-    case HloOpcode::kMinimum:
-      return ReductionKind::MIN;
-    case HloOpcode::kMaximum:
-      return ReductionKind::MAX;
-    case HloOpcode::kAnd:
-      return type == PRED ? std::optional<ReductionKind>(ReductionKind::MIN)
-                          : std::nullopt;
-    case HloOpcode::kOr:
-      return type == PRED ? std::optional<ReductionKind>(ReductionKind::MAX)
-                          : std::nullopt;
-    default:
-      return std::nullopt;
-  }
-}
-
-// Match the instruction to a reduction kind. We can represent and/or of pred as
-// min/max. This works because pred is stored as an 8-bit int of value 0 or 1.
-std::optional<ReductionKind> MatchReductionInstruction(
-    const HloInstruction* hlo) {
-  PrimitiveType type = hlo->shape().element_type();
-  return OpcodeToReductionKind(hlo->opcode(), type);
-}
-
-std::optional<ReductionKind> MatchReductionComputation(
-    const HloComputation* computation) {
-  namespace m = match;
-  const HloInstruction* root = computation->root_instruction();
-  auto kind = MatchReductionInstruction(root);
-  if (kind && !Match(root, m::Op()
-                               .WithBinaryOperandsAnyOrder(m::Parameter(0),
-                                                           m::Parameter(1))
-                               .WithShape(m::Shape().IsEffectiveScalar()))) {
-    kind = std::nullopt;
-  }
-  return kind;
-}
-
-std::unique_ptr<HloComputation> MakeReductionComputation(
-    ReductionKind reduction_kind, PrimitiveType element_type) {
-  auto builder = HloComputation::Builder("make_reduction_computation");
-  auto lhs = builder.AddInstruction(HloInstruction::CreateParameter(
-      0, ShapeUtil::MakeShape(element_type, {}), "lhs"));
-  auto rhs = builder.AddInstruction(HloInstruction::CreateParameter(
-      1, ShapeUtil::MakeShape(element_type, {}), "rhs"));
-  builder.AddInstruction(HloInstruction::CreateBinary(
-      lhs->shape(), ReductionKindToOpcode(reduction_kind, element_type), lhs,
-      rhs));
-  return builder.Build();
-}
-
-HloOpcode ReductionKindToOpcode(ReductionKind reduction_kind,
-                                PrimitiveType element_type) {
-  switch (reduction_kind) {
-    case ReductionKind::SUM:
-      return HloOpcode::kAdd;
-    case ReductionKind::PRODUCT:
-      return HloOpcode::kMultiply;
-    case ReductionKind::MIN:
-      return element_type == PRED ? HloOpcode::kAnd : HloOpcode::kMinimum;
-    case ReductionKind::MAX:
-      return element_type == PRED ? HloOpcode::kOr : HloOpcode::kMaximum;
-  }
-  ABSL_UNREACHABLE();
-}
-
-std::optional<Literal> GetReductionIdentity(ReductionKind kind,
-                                            PrimitiveType type) {
-  switch (kind) {
-    case ReductionKind::SUM:
-      return LiteralUtil::Zero(type);
-    case ReductionKind::PRODUCT:
-      return LiteralUtil::One(type);
-    case ReductionKind::MIN:
-      if (primitive_util::IsComplexType(type)) {
-        return std::nullopt;
-      }
-      return LiteralUtil::MaxValue(type);
-    case ReductionKind::MAX:
-      if (primitive_util::IsComplexType(type)) {
-        return std::nullopt;
-      }
-      return LiteralUtil::MinValue(type);
-    default:
-      return std::nullopt;
-  }
-}
 
 //===----------------------------------------------------------------------===//
 // Collective operation classification.
@@ -553,7 +450,7 @@ absl::StatusOr<std::vector<int64_t>> GetParticipantCountsForReplicaGroups(
 absl::StatusOr<std::optional<std::pair<int64_t, int64_t>>>
 GetReplicaGroupCountAndSize(const HloInstruction* hlo) {
   std::shared_ptr<CollectiveDeviceListBase> device_list = hlo->device_list();
-  auto config = hlo->GetModule()->config();
+  const HloModuleConfig& config = hlo->GetModule()->config();
 
   if (device_list->version() == CollectiveDeviceListVersion::kIota) {
     return std::make_pair(device_list->num_replica_groups(),
@@ -864,7 +761,7 @@ absl::StatusOr<std::vector<GlobalDeviceId>> GetParticipatingDevices(
   int replica_count = device_assignment.replica_count();
   int partition_count = device_assignment.computation_count();
 
-  ABSL_ASSIGN_OR_RETURN(const DeviceAssignment::LogicalID logical_id,
+  ABSL_ASSIGN_OR_RETURN(const LogicalDeviceId logical_id,
                    device_assignment.LogicalIdForDevice(device_id));
   int current_replica_id = logical_id.replica_id;
   int current_partition_id = logical_id.computation_id;

@@ -29,6 +29,7 @@ limitations under the License.
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
+#include "xla/backends/gpu/hlo/utils/conv_utils.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
@@ -36,7 +37,6 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/primitive_util.h"
 #include "xla/service/gpu/backend_configs.pb.h"
-#include "xla/service/gpu/conv_utils.h"
 #include "xla/shape.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/stream_executor/device_description.h"
@@ -195,6 +195,53 @@ HloInstruction* CreateGpuConv(ConvolutionKind convolution_kind,
   return cloned_conv;
 }
 
+// Returns the 8-bit integer instruction that holds the values of the integer
+// convolution operand `operand`, or nullptr if there is none.
+HloInstruction* Int8Operand(HloInstruction* operand) {
+  if (primitive_util::Is8BitIntegralType(operand->shape().element_type())) {
+    return operand;
+  }
+  // Fold value-preserving converts from 8-bit integers, e.g. s8 -> s32, but not
+  // narrowing (s8 -> s4) or signed-to-unsigned (s8 -> u32) ones.
+  if (operand->opcode() == HloOpcode::kConvert) {
+    const PrimitiveType source_type =
+        operand->operand(0)->shape().element_type();
+    if (primitive_util::Is8BitIntegralType(source_type) &&
+        primitive_util::CastPreservesValues(source_type,
+                                            operand->shape().element_type())) {
+      return operand->mutable_operand(0);
+    }
+  }
+  return nullptr;
+}
+
+// cuDNN graphs implement integer convolutions as forward convolutions with
+// 8-bit integer inputs. Returns such a convolution with the value-preserving
+// widening converts of the operands folded into it, e.g.
+//   s32 conv(s32 convert(s8 x), s32 convert(s8 w)) -> s32 conv(s8 x, s8 w),
+// or nullptr if `conv` can't be expressed this way. Folding the converts here
+// keeps them from being separated from the convolution by later passes (e.g.
+// padding legalization), which would leave an unsupported s32 x s32 conv.
+HloInstruction* AssignIntegerConvKind(HloInstruction* conv,
+                                      const se::GpuComputeCapability& cc) {
+  // cuDNN graph API does not have engine execution plans for INT8 convolutions
+  // on pre-Ampere GPUs.
+  const se::CudaComputeCapability* cuda_cc = cc.cuda_compute_capability();
+  if (cuda_cc != nullptr && !cuda_cc->IsAtLeastAmpere()) {
+    return nullptr;
+  }
+  if (conv->batch_group_count() > 1 || !CanImplementAsGpuForwardConv(conv)) {
+    return nullptr;
+  }
+  HloInstruction* lhs = Int8Operand(conv->mutable_operand(0));
+  HloInstruction* rhs = Int8Operand(conv->mutable_operand(1));
+  if (lhs == nullptr || rhs == nullptr ||
+      lhs->shape().element_type() != rhs->shape().element_type()) {
+    return nullptr;
+  }
+  return CreateGpuConv(CONVOLUTION_KIND_FPROP, conv, lhs, rhs);
+}
+
 absl::StatusOr<HloInstruction*> AssignConvKind(
     HloInstruction* conv, const se::GpuComputeCapability& cc,
     const se::dnn::VersionInfo& dnn_version) {
@@ -215,14 +262,12 @@ absl::StatusOr<HloInstruction*> AssignConvKind(
     }
   }
 
-  // cuDNN graph API does not have engine execution plans for INT8 convolutions
-  // on pre-Ampere GPUs.
-  if ((primitive_util::Is8BitIntegralType(element_type) ||
-       primitive_util::Is8BitIntegralType(
-           conv->operand(0)->shape().element_type())) &&
-      cc.cuda_compute_capability() != nullptr &&
-      !cc.cuda_compute_capability()->IsAtLeastAmpere()) {
-    return nullptr;
+  if (primitive_util::IsIntegralType(element_type) ||
+      primitive_util::IsIntegralType(
+          conv->operand(0)->shape().element_type()) ||
+      primitive_util::IsIntegralType(
+          conv->operand(1)->shape().element_type())) {
+    return AssignIntegerConvKind(conv, cc);
   }
 
   if (std::optional<ConvolutionMatch> m = MatchBackwardInput(conv)) {

@@ -20,7 +20,6 @@ limitations under the License.
 #include <functional>
 #include <memory>
 #include <string>
-#include <vector>
 
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
@@ -28,7 +27,6 @@ limitations under the License.
 #include "absl/types/span.h"
 #include "llvm/ExecutionEngine/Orc/Core.h"
 #include "llvm/ExecutionEngine/Orc/CoreContainers.h"
-#include "llvm/ExecutionEngine/Orc/RTDyldObjectLinkingLayer.h"
 #include "llvm/IR/DataLayout.h"
 #include "llvm/Support/MemoryBuffer.h"
 #include "xla/backends/cpu/codegen/compiled_function_library.h"
@@ -68,10 +66,6 @@ class ObjectLoader {
 
   size_t num_dylibs() const { return execution_engine_->num_dylibs(); }
 
-  llvm::orc::RTDyldObjectLinkingLayer* object_layer() {
-    return execution_engine_->object_layer();
-  }
-
   llvm::orc::ExecutionSession* execution_session() {
     return execution_engine_->execution_session();
   }
@@ -84,9 +78,6 @@ class ObjectLoader {
   std::function<std::string(absl::string_view)> GetMangler();
 
   std::unique_ptr<ExecutionEngine> execution_engine_;
-
-  // Non-owning pointers to dynamic libraries created for the execution session.
-  std::vector<llvm::orc::JITDylib*> dylibs_;
 };
 
 }  // namespace xla::cpu

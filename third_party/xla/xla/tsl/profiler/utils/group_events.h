@@ -266,9 +266,6 @@ void GroupTfEvents(tensorflow::profiler::XSpace* space,
                    EventForest* event_forest);
 void GroupTfEvents(tensorflow::profiler::XSpace* space);
 
-// Returns true if the given space has TF's loop ops.
-bool CheckLoopOp(const tensorflow::profiler::XSpace& space);
-
 // Adds step names from GroupMetadataMap to "Steps" line in plane.
 // The event name is updated when converted to trace events.
 void AddGroupMetadataToStepEvents(const GroupMetadataMap& group_metadata_map,

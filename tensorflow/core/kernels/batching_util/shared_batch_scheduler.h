@@ -457,6 +457,8 @@ class PriorityTaskQueue {
         env_(env) {}
 
   // If queue has capacity, adds task to queue and returns OK.
+  // If task is larger than max_queue_depth_, returns InvalidArgumentError
+  // without evicting any task.
   // If queue doesn't have capacity:
   // - If task has higher criticality than lowest criticality task in queue,
   //   evicts lowest criticality tasks until there is capacity, adds task to
@@ -466,11 +468,20 @@ class PriorityTaskQueue {
   // supported.
   absl::Status AddTask(std::unique_ptr<TaskType>* task,
                        uint64_t start_time_micros) {
+    // A task larger than the whole queue can never be admitted, so reject it
+    // with a permanent error before evicting lower-priority tasks on its
+    // behalf.
+    if ((*task)->size() > max_queue_depth_) {
+      return absl::InvalidArgumentError(absl::StrFormat(
+          "Task size %zu is larger than the max queue depth %zu.",
+          (*task)->size(), max_queue_depth_));
+    }
+
     QueueEntry new_task_entry;
     new_task_entry.criticality = GetCriticality(**task);
     new_task_entry.start_time_micros = start_time_micros;
 
-    while (current_queue_size_ + (*task)->size() > max_queue_depth_ &&
+    while ((*task)->size() > max_queue_depth_ - current_queue_size_ &&
            !tasks_.empty()) {
       // Evict if necessary
       auto it = std::prev(tasks_.end());
@@ -497,13 +508,10 @@ class PriorityTaskQueue {
       }
     }
 
-    if (current_queue_size_ + (*task)->size() > max_queue_depth_) {
-      return absl::UnavailableError(absl::StrFormat(
-          "The priority queue to which this task was submitted is full; "
-          "task size %zu is larger than the max queue depth %zu.",
-          (*task)->size(), max_queue_depth_));
-    }
-
+    // The task fits at this point: the loop only exits without returning when
+    // there is room for the task or the queue is empty, and an empty queue has
+    // room for any task that passed the size check above.
+    DCHECK_LE((*task)->size(), max_queue_depth_ - current_queue_size_);
     new_task_entry.task = std::move(*task);
     AddEntryInternal(std::move(new_task_entry));
     return absl::OkStatus();
@@ -939,6 +947,10 @@ class Queue {
   // Same as IsEmpty(), but assumes the caller already holds a lock on 'mu_'.
   bool IsEmptyInternal() const TF_EXCLUSIVE_LOCKS_REQUIRED(mu_);
 
+  // Wakes up CloseAndWaitUntilEmpty(), if it is waiting, once the queue is
+  // empty.
+  void NotifyIfEmpty() TF_EXCLUSIVE_LOCKS_REQUIRED(mu_);
+
   // Returns true iff the task is a low priority task based on the queue option.
   bool IsLowPriorityTask(std::unique_ptr<TaskType>* task);
 
@@ -1091,9 +1103,7 @@ class Queue {
 
   // Used by CloseAndWaitUntilEmpty() to wait until the queue is empty, for
   // the case in which the queue is not empty when CloseAndWaitUntilEmpty()
-  // starts. When ProcessBatch() dequeues the last batch and makes the queue
-  // empty, if 'empty_notification_' is non-null it calls
-  // 'empty_notification_->Notify()'.
+  // starts. NotifyIfEmpty() notifies and resets it once the queue is empty.
   absl::Notification* empty_notification_ TF_GUARDED_BY(mu_) = nullptr;
 
   Queue(const Queue&) = delete;
@@ -1966,6 +1976,9 @@ Queue<TaskType>::ScheduleBatch() {
       // There is no batch that can be scheduled,
       // mark the condition false and return the nullptr.
       schedulable_batch_ = false;
+      // The queue may have become empty without a batch (for example, its last
+      // tasks were lazily cancelled).
+      NotifyIfEmpty();
       return batch_to_schedule;
     }
 
@@ -2039,9 +2052,7 @@ void Queue<TaskType>::ProcessBatch(
   {
     mutex_lock l(mu_);
     --num_batches_being_processed_;
-    if (empty_notification_ != nullptr && IsEmptyInternal()) {
-      empty_notification_->Notify();
-    }
+    NotifyIfEmpty();
   }
 }
 
@@ -2060,7 +2071,7 @@ void Queue<TaskType>::CloseAndWaitUntilEmpty() {
     if (IsEmptyInternal()) {
       empty.Notify();
     } else {
-      // Arrange for ProcessBatch() to notify when the queue becomes empty.
+      // Arrange for NotifyIfEmpty() to notify when the queue becomes empty.
       empty_notification_ = &empty;
     }
   }
@@ -2077,6 +2088,15 @@ bool Queue<TaskType>::IsEmptyInternal() const {
   return num_batches_being_processed_ == 0 && batches.size() == 1 &&
          batches.back()->empty() && low_priority_tasks_.empty() &&
          warmup_tasks_.empty();
+}
+
+template <typename TaskType>
+void Queue<TaskType>::NotifyIfEmpty() {
+  if (empty_notification_ != nullptr && IsEmptyInternal()) {
+    // Reset: CloseAndWaitUntilEmpty() destroys the notification once it is
+    // notified.
+    std::exchange(empty_notification_, nullptr)->Notify();
+  }
 }
 
 template <typename TaskType>

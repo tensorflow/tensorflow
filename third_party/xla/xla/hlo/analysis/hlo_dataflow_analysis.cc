@@ -50,7 +50,6 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/utils/hlo_query.h"
 #include "xla/layout.h"
-#include "xla/map_util.h"
 #include "xla/service/call_graph.h"
 #include "xla/service/hlo.pb.h"
 #include "xla/service/hlo_value.h"
@@ -577,7 +576,7 @@ void HloDataflowAnalysis::DeleteMarkedValues() {
       for (const auto& index_value_set : instruction_value_set) {
         const HloValueSet& value_set = index_value_set.second;
         for (const HloValue* value : value_set.values()) {
-          DCHECK(!ContainsKey(id_set, value->id()))
+          DCHECK(!id_set.contains(value->id()))
               << "Value " << value->ToShortString()
               << " marked for deletion, but still exists in value set for "
                  "instruction "

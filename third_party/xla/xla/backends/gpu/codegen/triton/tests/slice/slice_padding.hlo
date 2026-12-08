@@ -1,7 +1,5 @@
-// RUN: fusion_to_triton --xla_gpu_unsupported_enable_triton_multi_output_fusion %s 2>&1 | FileCheck %s --check-prefixes=CHECK-ERROR
-// CHECK-ERROR: TilingSpace does not support fusions with multiple roots.
-// TODO: b/502910372 - support multi-output fusion.
-// RUN-NOT: triton_test_correctness --xla_gpu_unsupported_enable_triton_multi_output_fusion %s
+// RUN: fusion_to_triton --xla_gpu_experimental_enable_same_shape_multi_output_fusion=true %s | FileCheck %s
+// RUN: triton_test_correctness --xla_gpu_experimental_enable_same_shape_multi_output_fusion=true %s
 
 fusion {
   param_0.1 = f32[64] parameter(0)
@@ -24,3 +22,15 @@ ENTRY main {
           "num_ctas":"1",
           "num_stages":"1"}}}
 }
+
+// CHECK-LABEL: xtile.entry_func @triton_fn(
+// CHECK-SAME:    %[[ARG0:[^:]+]]: memref<64xf32>,
+// CHECK-SAME:    %[[ARG1:[^:]+]]: memref<63xf32>,
+// CHECK-SAME:    %[[ARG2:[^:]+]]: memref<63xf32>,
+// CHECK-SAME:    %[[ARG3:[^:]+]]: index
+// CHECK:         %[[EXTRACT:.*]] = xtile.extract %[[ARG0]]
+// CHECK:         %[[ABS:.*]] = math.absf %[[EXTRACT]] : tensor<32xf32>
+// CHECK:         %[[NEG:.*]] = arith.negf %[[ABS]] : tensor<32xf32>
+// CHECK:         xtile.insert %[[NEG]] into %[[ARG1]]
+// CHECK:         xtile.insert %[[ABS]] into %[[ARG2]]
+// CHECK:         xtile.return

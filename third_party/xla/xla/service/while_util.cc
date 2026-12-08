@@ -285,8 +285,6 @@ WhileUtil::MakeInstructionsLiveIn(
   HloInstruction* new_while = while_instr->AddInstruction(
       HloInstruction::CreateWhile(new_while_shape, new_while_condition,
                                   new_while_body, new_while_init));
-  new_while_init->set_original_value(
-      while_instr->while_init()->original_value());
   new_while->set_original_value(while_instr->original_value());
   if (while_instr->while_body()->num_parameters() == 1) {
     CHECK_EQ(new_while_body->num_parameters(), 1);
@@ -311,7 +309,6 @@ WhileUtil::MakeInstructionsLiveIn(
   // instead of relying on HloComputation::ReplaceInstruction.
   HloInstruction* replacement_instr = TupleUtil::ExtractPrefix(
       new_while, while_instr->shape().tuple_shapes().size());
-  replacement_instr->CopyOriginalValue(while_instr);
   ABSL_RETURN_IF_ERROR(new_while->CopyAllControlDepsFrom(while_instr));
   ABSL_RETURN_IF_ERROR(while_instr->DropAllControlDeps());
   ABSL_RETURN_IF_ERROR(while_instr->ReplaceAllUsesWith(replacement_instr));
@@ -548,7 +545,7 @@ absl::Status WhileUtil::IncrementWhileLoopTripCount(
     return absl::InvalidArgumentError(
         "Loop induction variable has multiple users");
   }
-  if (induction_var->opcode() != HloOpcode::kGetTupleElement &&
+  if (induction_var->opcode() != HloOpcode::kGetTupleElement ||
       induction_var->operand(0) !=
           while_conditional->parameter_instruction(0)) {
     return absl::InvalidArgumentError(
@@ -556,27 +553,29 @@ absl::Status WhileUtil::IncrementWhileLoopTripCount(
         "condition body");
   }
 
-  // Verify that the induction variable is being incremented exactly by 1 inside
-  // loop body.
+  // Verify that the induction variable is being incremented exactly by 1 at the
+  // loop body root tuple or aliased custom call root.
   bool found_induction_var = false;
-  for (const HloInstruction* gte :
-       while_body->parameter_instruction(0)->users()) {
-    if (gte->tuple_index() == induction_var->tuple_index()) {
-      for (const HloInstruction* user : gte->users()) {
-        if (Match(user,
-                  match::AddAnyOrder(match::GetTupleElement().WithTupleIndex(
-                                         induction_var->tuple_index()),
-                                     match::ConstantScalar(1)))) {
-          found_induction_var = true;
-          break;
-        }
-      }
+  if (const HloInstruction* r = while_body->root_instruction();
+      r->shape().IsTuple() &&
+      r->operand_count() == ShapeUtil::TupleElementCount(r->shape())) {
+    if (const int64_t i = induction_var->tuple_index();
+        i < r->operand_count() &&
+        (r->opcode() == HloOpcode::kTuple ||
+         (r->opcode() == HloOpcode::kCustomCall &&
+          absl::c_linear_search(
+              r->output_operand_aliasing(),
+              std::pair{ShapeIndex{i}, std::pair{i, ShapeIndex{}}})))) {
+      found_induction_var = Match(
+          r->operand(i),
+          match::AddAnyOrder(
+              match::GetTupleElement(match::Parameter(0)).WithTupleIndex(i),
+              match::ConstantScalar(1)));
       if (!found_induction_var) {
         return absl::InvalidArgumentError(
             "Loop induction variable is not being incremented exactly by one "
             "(1)");
       }
-      break;
     }
   }
   if (!found_induction_var) {

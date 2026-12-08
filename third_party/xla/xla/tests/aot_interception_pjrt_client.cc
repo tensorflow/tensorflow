@@ -318,6 +318,16 @@ absl::Status AOTInterceptionPjrtClient::CompareGPUExecutables(
               "cubin"),
           gpu::CollectiveKernelThunkProto::descriptor()->FindFieldByName(
               "shmem_bytes"),
+          // Per-kernel launch and scratch-buffer settings chosen by the
+          // compiler. Older runtimes already handle any value for these fields,
+          // while mode switches and any newly added kernel_spec fields stay
+          // compared.
+          gpu::CollectiveKernelThunkProto::descriptor()->FindFieldByName(
+              "launch_dimensions"),
+          gpu::ScratchBufferSpecProto::descriptor()->FindFieldByName(
+              "size_bytes"),
+          gpu::CollectiveKernelSpecProto::descriptor()->FindFieldByName(
+              "invocation_count_increment"),
           stream_executor::ExecutableAbiVersionProto::CudaPlatformVersion::
               descriptor()
                   ->FindFieldByName("cuda_toolkit_version"),
@@ -526,9 +536,8 @@ AOTInterceptionPjrtClient::PackArtifactForInnerClient() {
   return serialized;
 }
 
-absl::StatusOr<std::unique_ptr<PjRtExecutable>>
-AOTInterceptionPjrtClient::Compile(const XlaComputation& computation,
-                                   CompileOptions options) {
+absl::StatusOr<PjRtExecutableRef> AOTInterceptionPjrtClient::Compile(
+    const XlaComputation& computation, CompileOptions options) {
   switch (mode_) {
     case AOTTestMode::kBackwardsCompatibility: {
       VLOG(1) << "AOTInterceptionPjrtClient: Intercepting Compile in "
@@ -539,7 +548,7 @@ AOTInterceptionPjrtClient::Compile(const XlaComputation& computation,
       VLOG(1) << "AOTInterceptionPjrtClient: Calling "
                  "inner_client_->DeserializeExecutable.";
       ABSL_ASSIGN_OR_RETURN(
-          std::unique_ptr<PjRtExecutable> exec,
+          PjRtExecutableRef exec,
           inner_client_->DeserializeExecutable(serialized, std::move(options)),
           _ << BackwardsCompatibilityHint(artifact_path_,
                                           inner_client_->platform_name()));
@@ -549,7 +558,7 @@ AOTInterceptionPjrtClient::Compile(const XlaComputation& computation,
     case AOTTestMode::kGoldenVerification: {
       ApplyAotDeterminismDebugOptions(
           *options.executable_build_options.mutable_debug_options());
-      ABSL_ASSIGN_OR_RETURN(std::unique_ptr<PjRtExecutable> exec,
+      ABSL_ASSIGN_OR_RETURN(PjRtExecutableRef exec,
                        inner_client_->Compile(computation, std::move(options)));
       TF_RET_CHECK(exec != nullptr) << "Compile() returned nullptr";
       ABSL_RETURN_IF_ERROR(mode_ == AOTTestMode::kUpdateGolden
@@ -662,7 +671,7 @@ AOTInterceptionPjrtClient::GetDefaultDeviceAssignment(
       num_replicas, num_replicas_per_slice, num_partitions, multi_slice_config);
 }
 
-absl::StatusOr<std::unique_ptr<PjRtExecutable>>
+absl::StatusOr<PjRtExecutableRef>
 AOTInterceptionPjrtClient::DeserializeExecutable(
     absl::string_view serialized, std::optional<CompileOptions> options) {
   return inner_client_->DeserializeExecutable(serialized, std::move(options));

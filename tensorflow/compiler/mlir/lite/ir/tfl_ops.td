@@ -4301,6 +4301,7 @@ def TFL_GeluOp: TFL_Op<"gelu", [
   let results = (outs TFL_TensorOf<[F32, F16, QI8, QUI8]>:$output);
 
   let hasOptions = 1;
+  let hasFolder = 1;
 }
 
 // TODO(b/529944824): Add proper support for F16.
@@ -4588,6 +4589,8 @@ def TFL_SparseQConstOp : Op<TFL_Dialect, "pseudo_sparse_qconst", [
   );
 
   let results = (outs TFL_TensorOf<[QUI8, QI8, QUI4, QI4, QI16, QUI16, TFL_Quint8]>:$output);
+
+  let hasVerifier = 1;
 
   let builders = [
     OpBuilder<(ins "TypeAttr":$qtype, "Attribute":$value,

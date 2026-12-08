@@ -4578,6 +4578,11 @@ LogicalResult ScanOp::inferReturnTypeComponents(
     SmallVector<int64_t> shape(resultType.getShape().begin(),
                                resultType.getShape().end());
     if (i < numOuputs) {
+      if (dim < 0 || dim > static_cast<int64_t>(shape.size())) {
+        return emitOptionalError(
+            location, "scan dimension is out of bounds for terminator operand ",
+            i);
+      }
       shape.insert(std::next(shape.begin(), dim), dimSize);
     }
     inferredReturnShapes.emplace_back(shape, resultType.getElementType());
@@ -7167,11 +7172,9 @@ static void printStruct(AsmPrinter& printer, StringRef name,
   printer << "<";
   StringRef separator = "";
   // Fold expression to print each entry in the parameter pack.
-  // TODO(mhlo-team): this can be simplified when TF moves to C++17.
-  using unused = int[];
-  (void)unused{0, (printField(printer, std::get<0>(printFields),
-                              std::get<1>(printFields), separator),
-                   0)...};
+  (printField(printer, std::get<0>(printFields), std::get<1>(printFields),
+              separator),
+   ...);
   printer << ">";
 }
 

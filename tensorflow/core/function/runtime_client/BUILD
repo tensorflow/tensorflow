@@ -14,7 +14,7 @@
 # ==============================================================================
 
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
-load("//tensorflow:pytype.default.bzl", "pytype_strict_library")
+load("@xla//third_party/rules_python/python:py_library.bzl", "py_library")
 load("//tensorflow:tensorflow.bzl", "py_test", "tf_cc_test")
 load("//tensorflow:tensorflow.default.bzl", "tf_python_pybind_extension")
 load("//tensorflow/core/platform:build_config_root.bzl", "if_static")
@@ -155,11 +155,12 @@ tf_python_pybind_extension(
 )
 
 # TODO(mdan): Drop function_proto_py_pb2 once pybind11_protobuf is available.
-pytype_strict_library(
+py_library(
     name = "runtime_client_py",
     srcs = [
         "runtime_client.py",
     ],
+    type_checking = True,
     visibility = [
         "//learning/brain/experimental/tfq:__subpackages__",
         "//tensorflow/core/function/transform:__subpackages__",

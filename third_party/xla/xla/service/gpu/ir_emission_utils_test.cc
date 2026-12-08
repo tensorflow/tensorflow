@@ -15,16 +15,20 @@ limitations under the License.
 
 #include "xla/service/gpu/ir_emission_utils.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
+#include <vector>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include "absl/algorithm/container.h"
 #include "absl/container/inlined_vector.h"
 #include "absl/status/status_matchers.h"
 #include "absl/strings/str_cat.h"
+#include "absl/strings/str_join.h"
 #include "absl/strings/string_view.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_instruction.h"
@@ -32,12 +36,16 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
 #include "xla/hlo/utils/hlo_traversal.h"
+#include "xla/permutation_util.h"
 #include "xla/service/gpu/backend_configs.pb.h"
+#include "xla/shape.h"
+#include "xla/shape_util.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/stream_executor/device_description.h"
 #include "xla/stream_executor/rocm/rocm_compute_capability.h"
 #include "xla/tsl/platform/statusor.h"
 #include "xla/tsl/protobuf/dnn.pb.h"
+#include "xla/xla_data.pb.h"
 
 namespace xla {
 namespace gpu {
@@ -91,6 +99,27 @@ ENTRY entry {
   EXPECT_EQ(result->instr, tr);
   EXPECT_EQ(result->dimensions, InlinedVector({64, 1536}));
   EXPECT_EQ(result->permutation, InlinedVector({1, 0}));
+}
+
+TEST_F(IrEmissionUtilsTest, FindTiledLogicalTransposeNonDefaultLayout) {
+  const char* hlo = R"(
+HloModule module
+
+ENTRY entry {
+  p = f32[32,48,64]{1,2,0} parameter(0)
+  ROOT t = f32[64,32,48]{0,2,1} transpose(p), dimensions={2,0,1}
+}
+)";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(hlo));
+
+  HloInstruction* tr = module->entry_computation()->root_instruction();
+
+  auto result = GetDescriptionForTiledTransposeEmitter(*tr);
+  EXPECT_TRUE(result.has_value());
+  EXPECT_EQ(result->instr, tr);
+  EXPECT_EQ(result->dimensions, InlinedVector({32, 48, 64}));
+  EXPECT_EQ(result->permutation, InlinedVector({0, 2, 1}));
 }
 
 TEST_F(IrEmissionUtilsTest, FindTiledLogical102Transpose) {
@@ -1235,6 +1264,264 @@ TEST_F(IrEmissionUtilsTest, TritonRaggedDotFp64RequiresFp64Result) {
   EXPECT_FALSE(
       IsTritonSupportedRaggedDot(se::CudaComputeCapability::Ampere(), *root));
 }
+
+TEST(GetNormalizedLogicalTransposeShapeTest, Basic) {
+  Shape output_shape = ShapeUtil::MakeShape(F32, {32, 1, 10, 11});
+  Shape input_shape = ShapeUtil::MakeShape(F32, {10, 1, 11, 32});
+  absl::InlinedVector<int64_t, 3> dimensions = {3, 1, 0, 2};
+  ASSERT_OK_AND_ASSIGN(auto normalized,
+                       GetNormalizedLogicalTransposeShape(
+                           input_shape, output_shape, dimensions));
+
+  EXPECT_THAT(normalized.dimensions, ElementsAre(32, 110));
+  EXPECT_THAT(normalized.permutation, ElementsAre(1, 0));
+}
+
+TEST(GetNormalizedLogicalTransposeShapeTest, Basic2) {
+  Shape output_shape = ShapeUtil::MakeShape(F32, {20, 30, 50});
+  Shape input_shape = ShapeUtil::MakeShape(F32, {50, 20, 30});
+  absl::InlinedVector<int64_t, 3> dimensions = {1, 2, 0};
+  ASSERT_OK_AND_ASSIGN(auto normalized,
+                       GetNormalizedLogicalTransposeShape(
+                           input_shape, output_shape, dimensions));
+
+  EXPECT_THAT(normalized.dimensions, ElementsAre(600, 50));
+  EXPECT_THAT(normalized.permutation, ElementsAre(1, 0));
+}
+
+TEST(GetNormalizedLogicalTransposeShapeTest, NoTranspose) {
+  Shape output_shape = ShapeUtil::MakeShape(F32, {64, 1, 128});
+  Shape input_shape = ShapeUtil::MakeShape(F32, {64, 128, 1});
+  absl::InlinedVector<int64_t, 3> dimensions = {0, 2, 1};
+  ASSERT_OK_AND_ASSIGN(auto normalized,
+                       GetNormalizedLogicalTransposeShape(
+                           input_shape, output_shape, dimensions));
+
+  EXPECT_THAT(normalized.dimensions, ElementsAre(8192));
+  EXPECT_THAT(normalized.permutation, ElementsAre(0));
+}
+
+TEST(GetNormalizedLogicalTransposeShapeTest, IdentityWithMerges) {
+  Shape output_shape = ShapeUtil::MakeShape(F32, {10, 20});
+  Shape input_shape = ShapeUtil::MakeShape(F32, {20, 10});
+  // Identity transpose that allows merging dimensions.
+  absl::InlinedVector<int64_t, 3> dimensions = {0, 1};
+  ASSERT_OK_AND_ASSIGN(auto normalized,
+                       GetNormalizedLogicalTransposeShape(
+                           input_shape, output_shape, dimensions));
+  EXPECT_THAT(normalized.dimensions, ElementsAre(200));
+  EXPECT_THAT(normalized.permutation, ElementsAre(0));
+}
+
+TEST(GetNormalizedLogicalTransposeShapeTest, Simple2D) {
+  Shape output_shape = ShapeUtil::MakeShape(F32, {64, 128});
+  Shape input_shape = ShapeUtil::MakeShape(F32, {128, 64});
+  absl::InlinedVector<int64_t, 3> dimensions = {1, 0};
+  ASSERT_OK_AND_ASSIGN(auto normalized,
+                       GetNormalizedLogicalTransposeShape(
+                           input_shape, output_shape, dimensions));
+
+  EXPECT_THAT(normalized.dimensions, ElementsAre(64, 128));
+  EXPECT_THAT(normalized.permutation, ElementsAre(1, 0));
+}
+
+TEST(GetNormalizedLogicalTransposeShapeTest, Simple3D_021) {
+  Shape output_shape = ShapeUtil::MakeShape(F32, {8, 16, 32768});
+  Shape input_shape = ShapeUtil::MakeShape(F32, {8, 32768, 16});
+  absl::InlinedVector<int64_t, 3> dimensions = {0, 2, 1};
+  ASSERT_OK_AND_ASSIGN(auto normalized,
+                       GetNormalizedLogicalTransposeShape(
+                           input_shape, output_shape, dimensions));
+
+  EXPECT_THAT(normalized.dimensions, ElementsAre(8, 16, 32768));
+  EXPECT_THAT(normalized.permutation, ElementsAre(0, 2, 1));
+}
+
+TEST(GetNormalizedLogicalTransposeShapeTest, Simple3D_210) {
+  Shape output_shape = ShapeUtil::MakeShape(F32, {16, 32768, 8});
+  Shape input_shape = ShapeUtil::MakeShape(F32, {8, 32768, 16});
+  absl::InlinedVector<int64_t, 3> dimensions = {2, 1, 0};
+  ASSERT_OK_AND_ASSIGN(auto normalized,
+                       GetNormalizedLogicalTransposeShape(
+                           input_shape, output_shape, dimensions));
+
+  EXPECT_THAT(normalized.dimensions, ElementsAre(16, 32768, 8));
+  EXPECT_THAT(normalized.permutation, ElementsAre(2, 1, 0));
+}
+
+TEST(GetNormalizedLogicalTransposeShapeTest, Simple4D) {
+  Shape output_shape = ShapeUtil::MakeShape(F32, {16, 32768, 8, 4});
+  Shape input_shape = ShapeUtil::MakeShape(F32, {32768, 4, 16, 8});
+  absl::InlinedVector<int64_t, 3> dimensions = {2, 0, 3, 1};
+  ASSERT_OK_AND_ASSIGN(auto normalized,
+                       GetNormalizedLogicalTransposeShape(
+                           input_shape, output_shape, dimensions));
+
+  EXPECT_THAT(normalized.dimensions, ElementsAre(16, 32768, 8, 4));
+  EXPECT_THAT(normalized.permutation, ElementsAre(2, 0, 3, 1));
+}
+
+TEST(GetNormalizedLogicalTransposeShapeTest, NormalizeTo3D) {
+  Shape output_shape = ShapeUtil::MakeShape(F32, {8, 16, 32, 32, 32});
+  Shape input_shape = ShapeUtil::MakeShape(F32, {8, 32, 32, 32, 16});
+  absl::InlinedVector<int64_t, 3> dimensions = {0, 4, 1, 2, 3};
+  ASSERT_OK_AND_ASSIGN(auto normalized,
+                       GetNormalizedLogicalTransposeShape(
+                           input_shape, output_shape, dimensions));
+
+  EXPECT_THAT(normalized.dimensions, ElementsAre(8, 16, 32768));
+  EXPECT_THAT(normalized.permutation, ElementsAre(0, 2, 1));
+}
+
+TEST(GetNormalizedLogicalTransposeShapeTest, LargeShapeSizeOverflow) {
+  Shape output_shape = ShapeUtil::MakeShape(F32, {16, 4096, 4096, 128});
+  Shape input_shape = ShapeUtil::MakeShape(F32, {4096, 4096, 128, 16});
+  absl::InlinedVector<int64_t, 3> dimensions = {3, 0, 1, 2};
+  ASSERT_OK_AND_ASSIGN(auto normalized,
+                       GetNormalizedLogicalTransposeShape(
+                           input_shape, output_shape, dimensions));
+
+  EXPECT_THAT(normalized.dimensions, ElementsAre(16, 2147483648));
+  EXPECT_THAT(normalized.permutation, ElementsAre(1, 0));
+}
+
+TEST(GetNormalizedLogicalTransposeShapeTest, DegenerateDims) {
+  Shape output_shape = ShapeUtil::MakeShape(F32, {1, 32, 1, 64, 1, 3, 1});
+  Shape input_shape = ShapeUtil::MakeShape(F32, {1, 32, 1, 3, 1, 64, 1});
+  absl::InlinedVector<int64_t, 3> dimensions = {6, 1, 4, 5, 2, 3, 0};
+  ASSERT_OK_AND_ASSIGN(auto normalized,
+                       GetNormalizedLogicalTransposeShape(
+                           input_shape, output_shape, dimensions));
+
+  EXPECT_THAT(normalized.dimensions, ElementsAre(32, 64, 3));
+  EXPECT_THAT(normalized.permutation, ElementsAre(0, 2, 1));
+}
+
+TEST(GetNormalizedLogicalTransposeShapeTest, TransposeWithGrouping) {
+  Shape output_shape = ShapeUtil::MakeShape(F32, {10, 1, 32, 100, 2});
+  Shape input_shape = ShapeUtil::MakeShape(F32, {100, 1, 10, 32, 2});
+  absl::InlinedVector<int64_t, 3> dimensions = {2, 1, 3, 0, 4};
+  ASSERT_OK_AND_ASSIGN(auto normalized,
+                       GetNormalizedLogicalTransposeShape(
+                           input_shape, output_shape, dimensions));
+
+  EXPECT_THAT(normalized.dimensions, ElementsAre(320, 100, 2));
+  EXPECT_THAT(normalized.permutation, ElementsAre(1, 0, 2));
+}
+
+TEST(GetNormalizedLogicalTransposeShapeTest, NonDefaultLayoutBitcast) {
+  Shape output_shape =
+      ShapeUtil::MakeShapeWithDenseLayout(F32, {32, 10}, {0, 1});
+  Shape input_shape = ShapeUtil::MakeShape(F32, {10, 32});
+  absl::InlinedVector<int64_t, 3> dimensions = {1, 0};
+  ASSERT_OK_AND_ASSIGN(auto normalized,
+                       GetNormalizedLogicalTransposeShape(
+                           input_shape, output_shape, dimensions));
+  EXPECT_THAT(normalized.dimensions, ElementsAre(320));
+  EXPECT_THAT(normalized.permutation, ElementsAre(0));
+}
+
+TEST(GetNormalizedLogicalTransposeShapeTest, NonDefaultLayout) {
+  Shape input_shape = ShapeUtil::MakeShapeWithDenseLayout(
+      BF16, {1, 2, 2, 32768, 32768}, {2, 3, 4, 1, 0});
+  Shape output_shape = ShapeUtil::MakeShapeWithDenseLayout(
+      BF16, {1, 2, 32768, 32768, 2}, {2, 3, 4, 1, 0});
+  absl::InlinedVector<int64_t, 3> dimensions = {0, 1, 4, 3, 2};
+  ASSERT_OK_AND_ASSIGN(auto normalized,
+                       GetNormalizedLogicalTransposeShape(
+                           input_shape, output_shape, dimensions));
+  EXPECT_THAT(normalized.dimensions, ElementsAre(2, 2, 32768, 32768));
+  EXPECT_THAT(normalized.permutation, ElementsAre(0, 3, 2, 1));
+}
+
+TEST(GetNormalizedLogicalTransposeShapeTest, MissingLayout) {
+  Shape output_shape = ShapeUtil::MakeShape(F32, {32, 10});
+  output_shape.clear_layout();
+  Shape input_shape = ShapeUtil::MakeShape(F32, {10, 32});
+  absl::InlinedVector<int64_t, 3> dimensions = {1, 0};
+  EXPECT_FALSE(
+      GetNormalizedLogicalTransposeShape(input_shape, output_shape, dimensions)
+          .ok());
+}
+
+class NormalizedTransposeExhaustiveTest
+    : public ::testing::TestWithParam<std::vector<int64_t>> {};
+
+// Iterates over all permutations of input layout, output layout, and transpose
+// dimensions, so only small inputs are allowed.
+TEST_P(NormalizedTransposeExhaustiveTest, AllLayoutsAndPermutations) {
+  const std::vector<int64_t>& in_dims = GetParam();
+  std::vector<int64_t> in_layout(in_dims.size());
+  absl::c_iota(in_layout, 0);
+  std::vector<int64_t> transpose_dims(in_dims.size());
+  absl::c_iota(transpose_dims, 0);
+  std::vector<int64_t> out_layout(in_dims.size());
+  absl::c_iota(out_layout, 0);
+
+  for (bool more_in = true; more_in;
+       more_in = absl::c_next_permutation(in_layout)) {
+    Shape input_shape =
+        ShapeUtil::MakeShapeWithDenseLayout(F32, in_dims, in_layout);
+    for (bool more_t = true; more_t;
+         more_t = absl::c_next_permutation(transpose_dims)) {
+      std::vector<int64_t> out_dims = Permute(in_dims, transpose_dims);
+      for (bool more_out = true; more_out;
+           more_out = absl::c_next_permutation(out_layout)) {
+        Shape output_shape =
+            ShapeUtil::MakeShapeWithDenseLayout(F32, out_dims, out_layout);
+        SCOPED_TRACE(absl::StrCat(
+            "input=", input_shape.ToString(/*print_layout=*/true),
+            " output=", output_shape.ToString(/*print_layout=*/true),
+            " transpose={", absl::StrJoin(transpose_dims, ","), "}"));
+        ASSERT_OK_AND_ASSIGN(NormalizedTranspose normalized,
+                             GetNormalizedLogicalTransposeShape(
+                                 input_shape, output_shape, transpose_dims));
+
+        // Valid, non-empty permutation of matching rank.
+        ASSERT_FALSE(normalized.dimensions.empty());
+        ASSERT_EQ(normalized.dimensions.size(), normalized.permutation.size());
+        ASSERT_TRUE(IsPermutation(normalized.permutation));
+
+        // Maximally merged and no degenerate dims.
+        for (size_t i = 1; i < normalized.permutation.size(); ++i) {
+          EXPECT_NE(normalized.permutation[i],
+                    normalized.permutation[i - 1] + 1);
+        }
+        for (int64_t d : normalized.dimensions) {
+          EXPECT_GT(d, 1);
+        }
+
+        // Normalized input/output shapes are bitcasts of the physical
+        // input/output shapes.
+        Shape norm_out = ShapeUtil::MakeShapeWithDescendingLayout(
+            F32, normalized.dimensions);
+        std::vector<int64_t> norm_in_dims = Permute(
+            normalized.dimensions, InversePermutation(normalized.permutation));
+        Shape norm_in =
+            ShapeUtil::MakeShapeWithDescendingLayout(F32, norm_in_dims);
+        ASSERT_TRUE(ShapeUtil::ReshapeIsBitcast(
+            ShapeUtil::MakeShapeWithDescendingLayoutAndSamePhysicalLayout(
+                input_shape),
+            norm_in));
+        ASSERT_TRUE(ShapeUtil::ReshapeIsBitcast(
+            ShapeUtil::MakeShapeWithDescendingLayoutAndSamePhysicalLayout(
+                output_shape),
+            norm_out));
+
+        // Normalization is idempotent.
+        ASSERT_OK_AND_ASSIGN(NormalizedTranspose again,
+                             GetNormalizedLogicalTransposeShape(
+                                 norm_in, norm_out, normalized.permutation));
+        EXPECT_EQ(again.dimensions, normalized.dimensions);
+        EXPECT_EQ(again.permutation, normalized.permutation);
+      }
+    }
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(IrEmissionUtilsTest, NormalizedTransposeExhaustiveTest,
+                         ::testing::Values(std::vector<int64_t>{1, 1, 2, 3},
+                                           std::vector<int64_t>{1, 2, 3, 4}));
 
 }  // namespace gpu
 }  // namespace xla

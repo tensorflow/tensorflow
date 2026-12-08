@@ -23,20 +23,26 @@ limitations under the License.
 #include <gtest/gtest.h>
 #include "absl/status/status.h"
 #include "absl/status/status_matchers.h"
+#include "llvm/TargetParser/Triple.h"
 #include "mlir/IR/MLIRContext.h"
 #include "xla/backends/core/mlir_context_pool.h"
+#include "xla/backends/cpu/target_machine_options.h"
 #include "xla/backends/gpu/codegen/emitters/mlir_kernel_emitter.h"
 #include "xla/backends/gpu/codegen/fusion_emitter.h"
 #include "xla/backends/gpu/codegen/fusions.h"
 #include "xla/backends/gpu/codegen/kernel_compiler.h"
 #include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
+#include "xla/backends/gpu/target_config/target_config.h"
+#include "xla/backends/gpu/thunk_emitter/thunk_emitter_context.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
 #include "xla/service/gpu/gpu_device_info_for_tests.h"
 #include "xla/service/gpu/target_constants.h"
+#include "xla/service/gpu_topology.h"
 #include "xla/stream_executor/device_description.h"
+#include "xla/stream_executor/device_description.pb.h"
 #include "xla/stream_executor/launch_dim.h"
 
 namespace xla {
@@ -44,6 +50,9 @@ namespace gpu {
 namespace {
 
 using ::testing::ElementsAre;
+using ::testing::Eq;
+using ::testing::HasSubstr;
+using ::testing::Optional;
 
 class TritonFusionTest : public HloHardwareIndependentTestBase {};
 
@@ -349,6 +358,99 @@ ENTRY entry_computation {
             /*ceil(125 / 4)=*/32);
   EXPECT_EQ(launch_config->launch_dimensions.num_threads_per_block(),
             /*32 * 2 * 1=*/64);
+  EXPECT_THAT(launch_config->launch_dimensions.cluster_dims(),
+              Eq(std::nullopt));
+}
+
+TEST_F(TritonFusionTest, LaunchConfigScalesBlocksAndSetsClusterDimForMultiCta) {
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(R"(
+triton_computation {
+  param_0 = bf16[512,64] parameter(0)
+  ROOT abs = bf16[512,64] abs(param_0)
+}
+
+ENTRY entry_computation {
+  param_0 = bf16[512,64] parameter(0)
+  ROOT fusion = bf16[512,64] fusion(param_0), kind=kCustom,
+    calls=triton_computation,
+    backend_config={"fusion_backend_config":{
+      "kind":"__triton",
+      "block_level_fusion_config":{"output_tiles":[{"sizes":["256","64"]}],
+                                   "num_warps":"4",
+                                   "num_ctas":2,
+                                   "num_stages":4,
+                                   "is_tma_allowed":true}}}
+})"));
+
+  stream_executor::DeviceDescription device_info =
+      TestGpuDeviceInfo::B200SXMDeviceInfo();
+  auto* root = module->entry_computation()->root_instruction();
+  HloFusionAnalysis analysis = HloFusionAnalysis::Create(*root, device_info);
+
+  std::optional<TritonFusion::LaunchConfig> launch_config =
+      TritonFusion::GetLaunchConfig(&analysis);
+  ASSERT_NE(launch_config, std::nullopt);
+  // 2 logical cluster tiles * 2 CTAs per cluster = 4 physical CTAs.
+  EXPECT_EQ(launch_config->launch_dimensions.num_blocks(), 4);
+  EXPECT_EQ(launch_config->launch_dimensions.num_threads_per_block(), 128);
+  EXPECT_THAT(launch_config->launch_dimensions.cluster_dims(),
+              Optional(Eq(se::ClusterDim(2, 1, 1))));
+}
+
+TEST_F(TritonFusionTest, CollectiveFusionRejectsMultiCtaClusterLaunch) {
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(R"(
+f {
+  param_0 = f32[128,128]{1,0} parameter(0)
+  ROOT result = f32[256,128]{1,0} all-gather(param_0),
+    replica_groups={{0,1}}, dimensions={0}
+}
+
+ENTRY entry_computation {
+  param_0 = f32[128,128]{1,0} parameter(0)
+  ROOT fusion = f32[256,128]{1,0} fusion(param_0), kind=kCustom, calls=f,
+    backend_config={"fusion_backend_config":{
+      "kind":"__triton_collective",
+      "block_level_fusion_config":{"output_tiles":[{"sizes":["16","16"]}],
+                                   "num_warps":"4",
+                                   "num_ctas":2,
+                                   "num_stages":1}}}
+})"));
+
+  stream_executor::DeviceDescription device_info =
+      TestGpuDeviceInfo::B200SXMDeviceInfo();
+  auto* root = module->entry_computation()->root_instruction();
+  HloFusionAnalysis analysis = HloFusionAnalysis::Create(*root, device_info);
+
+  std::unique_ptr<FusionInterface> emitter =
+      GetFusionEmitter(PreBufferAssignmentFusionInfo{analysis});
+  auto triton_fusion = dynamic_cast<TritonFusion*>(emitter.get());
+  ASSERT_NE(triton_fusion, nullptr);
+
+  se::GpuTargetConfigProto target_config_proto;
+  *target_config_proto.mutable_gpu_device_info() = device_info.ToProto();
+  ASSERT_OK_AND_ASSIGN(GpuTargetConfig target_config,
+                       GpuTargetConfig::FromProto(target_config_proto));
+  const GpuTopology gpu_topology(
+      /*platform_version=*/"", /*num_partitions=*/1,
+      /*num_hosts_per_partition=*/1, /*num_devices_per_host=*/1,
+      std::move(target_config));
+  ThunkEmitterContext thunk_emitter_context(
+      module.get(), /*buffer_assignment=*/nullptr,
+      /*execution_stream_assignment=*/nullptr, /*platform_name=*/"CUDA",
+      gpu_topology, /*mlir_context=*/nullptr,
+      llvm::Triple(nvptx::TargetTriple()), nvptx::DataLayout(),
+      /*compiler=*/nullptr, xla::cpu::TargetMachineOptions{},
+      /*pool=*/nullptr);
+
+  EXPECT_THAT(
+      triton_fusion
+          ->Emit(thunk_emitter_context,
+                 *::xla::Cast<HloFusionInstruction>(root))
+          .Await(),
+      absl_testing::StatusIs(
+          absl::StatusCode::kInternal,
+          HasSubstr("Cluster launch is not supported for collective Triton "
+                    "fusions.")));
 }
 
 }  // namespace

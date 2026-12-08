@@ -15,6 +15,7 @@ limitations under the License.
 
 #include "xla/service/cpu/dot_op_emitter.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <optional>
 
@@ -106,14 +107,18 @@ bool CanEmitTiledLlvmIrGemm(
     const TargetMachineFeatures& target_machine_features) {
   CHECK(IsAlignedGemm(dot_info, target_machine_features));
 
-  if (ShouldUseMultiThreadedEigen(config)) {
-    return false;
-  }
-
   int64_t m = dot_info.result_shape.dimensions(0);
   int64_t k = dot_info.lhs_shape.dimensions(
       dot_info.dim_nums.lhs_contracting_dimensions(0));
   int64_t n = dot_info.result_shape.dimensions(1);
+
+  // Tiny GEMMs (max(m, k, n) < 8) are too small to benefit from library
+  // dispatch, so route them to the tiled emitter even when multi-threaded Eigen
+  // is enabled.
+  bool very_small_gemm = std::max({m, k, n}) < 8;
+  if (ShouldUseMultiThreadedEigen(config) && !very_small_gemm) {
+    return false;
+  }
 
   if (!options::ForceEnableExperimentalLlvmIrGemm(config)) {
     // TODO(sanjoy):  We should make these numbers micro-arch specific.

@@ -16,6 +16,7 @@ limitations under the License.
 #include "xla/service/mapped_ptr_container_sorter.h"
 
 #include <cstddef>
+#include <functional>
 #include <list>
 #include <memory>
 #include <string>
@@ -24,7 +25,6 @@ limitations under the License.
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
-#include "absl/functional/bind_front.h"
 #include "absl/log/log.h"
 #include "xla/hlo/testlib/test.h"
 
@@ -73,7 +73,7 @@ class MappedPtrContainerSorterTest : public ::testing::Test {
   }
 
   auto MapPtrFn() const {
-    return absl::bind_front(&MappedPtrContainerSorterTest::MapPtr, this);
+    return std::bind_front(&MappedPtrContainerSorterTest::MapPtr, this);
   }
 
   // unordered_unique_ptrs_: u0, m3, u1, u2, m2, m0, m2, u3

@@ -14,7 +14,6 @@
 # ==============================================================================
 
 load("@xla//third_party/rules_python/python:py_library.bzl", "py_library")
-load("//tensorflow:pytype.default.bzl", "pytype_strict_library")
 load("//tensorflow:tensorflow.bzl", "py_test")
 
 package(
@@ -73,11 +72,12 @@ py_test(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "capture_container",
     srcs = [
         "capture_container.py",
     ],
+    type_checking = True,
     deps = [
         "//tensorflow/core/function/trace_type",
         "//tensorflow/python:pywrap_tfe",

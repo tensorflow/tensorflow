@@ -27,7 +27,9 @@ limitations under the License.
 namespace xla::cpu {
 namespace {
 
-TEST_F(HloTestBase, SubByteEqualShapeCopy) {
+using CpuCopyTest = HloTestBase;
+
+TEST_F(CpuCopyTest, SubByteEqualShapeCopy) {
   const std::string hlo_text = R"hlo(
 HloModule module
 
@@ -50,7 +52,7 @@ ENTRY entry {
   }
 }
 
-TEST_F(HloTestBase, LayoutChangingSubByteCopy) {
+TEST_F(CpuCopyTest, LayoutChangingSubByteCopy) {
   const std::string hlo_text = R"hlo(
 HloModule module
 

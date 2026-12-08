@@ -1,16 +1,524 @@
 Auto generated patch. Do not edit or delete it, even if empty.
-diff -ruN --strip-trailing-cr a/llvm/test/ThinLTO/X86/devirt_speculative.ll b/llvm/test/ThinLTO/X86/devirt_speculative.ll
---- a/llvm/test/ThinLTO/X86/devirt_speculative.ll
-+++ b/llvm/test/ThinLTO/X86/devirt_speculative.ll
-@@ -47,7 +47,7 @@
- ; RUN:   | FileCheck %s --check-prefix=DIST
+diff -ruN --strip-trailing-cr a/llvm/docs/LangRef.md b/llvm/docs/LangRef.md
+--- a/llvm/docs/LangRef.md
++++ b/llvm/docs/LangRef.md
+@@ -1565,9 +1565,7 @@
  
- ; Index based WPD, legacy ThinLTOCodeGenerator
--; RUN: llvm-lto -thinlto-action=run -devirtualize-speculatively %t6.o --thinlto-save-temps=%t8. --pass-remarks=. --exported-symbol=test --exported-symbol=_ZN1A1fEv --exported-symbol=_ZTV1A 2>&1 | FileCheck %s --check-prefix=REMARK
-+; RUN: llvm-lto -thinlto-action=run -lto-discard-value-names=false -devirtualize-speculatively %t6.o --thinlto-save-temps=%t8. --pass-remarks=. --exported-symbol=test --exported-symbol=_ZN1A1fEv --exported-symbol=_ZTV1A 2>&1 | FileCheck %s --check-prefix=REMARK
- ; RUN: llvm-dis %t8.0.4.opt.bc -o - | FileCheck %s
+     Additionally, it is possible to specify that some components are only
+     captured in certain locations. Currently only the return value (`ret`)
+-    and other (default) locations are supported. Components that are captured
+-    only through the return value require the function's return type to be a
+-    pointer.
++    and other (default) locations are supported.
  
- ; INDEX: wpdRes: (kind: speculative, singleImplName: "_ZN1A1fEv")
+     The {ref}`pointer capture section <pointercapture>` discusses these semantics
+     in more detail.
+diff -ruN --strip-trailing-cr a/llvm/include/llvm/Analysis/EmitCModelRunner.h b/llvm/include/llvm/Analysis/EmitCModelRunner.h
+--- a/llvm/include/llvm/Analysis/EmitCModelRunner.h
++++ b/llvm/include/llvm/Analysis/EmitCModelRunner.h
+@@ -17,23 +17,17 @@
+ #include "llvm/Analysis/MLModelRunner.h"
+ #include "llvm/Analysis/TensorSpec.h"
+ 
+-#include <memory>
+ #include <type_traits>
+ 
+ namespace llvm {
+ 
+ template <class TGen> class EmitCModelRunner final : public MLModelRunner {
+ public:
+-  /// Returns nullptr if an input size does not match the compiled model.
+   template <class FType>
+-  static std::unique_ptr<EmitCModelRunner>
+-  createAndEnsureValid(LLVMContext &Ctx, const FType &InputSpec) {
+-    std::unique_ptr<EmitCModelRunner> Runner(
+-        new EmitCModelRunner(Ctx, InputSpec.size()));
++  EmitCModelRunner(LLVMContext &Ctx, const FType &InputSpec)
++      : MLModelRunner(Ctx, MLModelRunner::Kind::Release, InputSpec.size()) {
+     for (auto [I, Spec] : llvm::enumerate(InputSpec))
+-      if (!Runner->populateTensor(I, Spec))
+-        return nullptr;
+-    return Runner;
++      populateTensor(I, Spec);
+   }
+ 
+   ~EmitCModelRunner() override = default;
+@@ -46,25 +40,12 @@
+   void *evaluateUntyped() override { return evaluateImpl(); }
+ 
+ private:
+-  EmitCModelRunner(LLVMContext &Ctx, size_t NumInputs)
+-      : MLModelRunner(Ctx, MLModelRunner::Kind::Release, NumInputs) {}
+-
+-  bool populateTensor(size_t Pos, const TensorSpec &Spec) {
++  void populateTensor(size_t Pos, const TensorSpec &Spec) {
+     void *Buffer = nullptr;
+     auto It = CompiledModel.reflectionMap.find(Spec.name());
+-    if (It != CompiledModel.reflectionMap.end()) {
+-      const size_t ModelSize = It->second.second;
+-      if (ModelSize != Spec.getTotalTensorBufferSize()) {
+-        Ctx.emitError("The compiled model expects " + Twine(ModelSize) +
+-                      " bytes for input '" + Spec.name() + "', but " +
+-                      Twine(Spec.getTotalTensorBufferSize()) +
+-                      " were requested.");
+-        return false;
+-      }
++    if (It != CompiledModel.reflectionMap.end())
+       Buffer = static_cast<void *>(It->second.first);
+-    }
+     setUpBufferForTensor(Pos, Spec, Buffer);
+-    return true;
+   }
+ 
+   using ResultType = decltype(std::declval<TGen>()());
+diff -ruN --strip-trailing-cr a/llvm/include/llvm/IR/Attributes.h b/llvm/include/llvm/IR/Attributes.h
+--- a/llvm/include/llvm/IR/Attributes.h
++++ b/llvm/include/llvm/IR/Attributes.h
+@@ -1515,12 +1515,6 @@
+ /// Update min-legal-vector-width if it is in Attribute and less than Width.
+ LLVM_ABI void updateMinLegalVectorWidthAttr(Function &Fn, uint64_t Width);
+ 
+-/// Adjust the parameter attributes \p ParamAttrs for a function or call site
+-/// whose return type becomes \p RetTy. If the new return type is no longer a
+-/// pointer, a function parameter cannot be captured through the return value
+-/// anymore. Thus, strip the return-only components from its captures attribute.
+-[[nodiscard]] LLVM_ABI AttributeSet dropRetOnlyCaptureComponents(
+-    LLVMContext &C, AttributeSet ParamAttrs, Type *RetTy);
+ } // end namespace AttributeFuncs
+ 
+ } // end namespace llvm
+diff -ruN --strip-trailing-cr a/llvm/lib/Analysis/MLInlineAdvisor.cpp b/llvm/lib/Analysis/MLInlineAdvisor.cpp
+--- a/llvm/lib/Analysis/MLInlineAdvisor.cpp
++++ b/llvm/lib/Analysis/MLInlineAdvisor.cpp
+@@ -73,8 +73,7 @@
+     return nullptr;
+ #define MLGO_MODEL(CLASS_NAME, CLI_FLAG)                                       \
+   case EmitCModelChoice::CLASS_NAME:                                           \
+-    return EmitCModelRunner<CLASS_NAME>::createAndEnsureValid(Ctx,             \
+-                                                              InputFeatures);
++    return std::make_unique<EmitCModelRunner<CLASS_NAME>>(Ctx, InputFeatures);
+ #include "llvm/Analysis/InlinerModels.def"
+   }
+   llvm_unreachable("Unknown MLGO model type!");
+diff -ruN --strip-trailing-cr a/llvm/lib/CodeGen/MLRegAllocEvictAdvisor.cpp b/llvm/lib/CodeGen/MLRegAllocEvictAdvisor.cpp
+--- a/llvm/lib/CodeGen/MLRegAllocEvictAdvisor.cpp
++++ b/llvm/lib/CodeGen/MLRegAllocEvictAdvisor.cpp
+@@ -83,8 +83,7 @@
+     return nullptr;
+ #define MLGO_MODEL(CLASS_NAME, CLI_FLAG)                                       \
+   case MLGORegAllocModelChoice::CLASS_NAME:                                    \
+-    return EmitCModelRunner<CLASS_NAME>::createAndEnsureValid(Ctx,             \
+-                                                              InputFeatures);
++    return std::make_unique<EmitCModelRunner<CLASS_NAME>>(Ctx, InputFeatures);
+ #include "llvm/CodeGen/RegAllocEvictModels.def"
+   }
+   llvm_unreachable("Unknown MLGO model type!");
+diff -ruN --strip-trailing-cr a/llvm/lib/IR/Attributes.cpp b/llvm/lib/IR/Attributes.cpp
+--- a/llvm/lib/IR/Attributes.cpp
++++ b/llvm/lib/IR/Attributes.cpp
+@@ -2881,15 +2881,3 @@
+       Fn.addFnAttr("min-legal-vector-width", llvm::utostr(Width));
+   }
+ }
+-
+-AttributeSet AttributeFuncs::dropRetOnlyCaptureComponents(
+-    LLVMContext &C, AttributeSet ParamAttrs, Type *RetTy) {
+-  if (RetTy->isPointerTy())
+-    return ParamAttrs;
+-  CaptureInfo CI = ParamAttrs.getCaptureInfo();
+-  if (capturesNothing(CI.getRetComponents() & ~CI.getOtherComponents()))
+-    return ParamAttrs;
+-  AttrBuilder B(C, ParamAttrs);
+-  B.addCapturesAttr(CaptureInfo(CI.getOtherComponents()));
+-  return AttributeSet::get(C, B);
+-}
+diff -ruN --strip-trailing-cr a/llvm/lib/IR/Verifier.cpp b/llvm/lib/IR/Verifier.cpp
+--- a/llvm/lib/IR/Verifier.cpp
++++ b/llvm/lib/IR/Verifier.cpp
+@@ -2703,14 +2703,6 @@
+       Check(i == FT->getNumParams() - 1,
+             "inalloca isn't on the last parameter!", V);
+     }
+-
+-    if (ArgAttrs.hasAttribute(Attribute::Captures)) {
+-      CaptureInfo CI = ArgAttrs.getCaptureInfo();
+-      bool HasRetOnlyCC =
+-          capturesAnything(CI.getRetComponents() & ~CI.getOtherComponents());
+-      Check(!HasRetOnlyCC || FT->getReturnType()->isPointerTy(),
+-            "Attribute 'captures(ret: ...)' requires a pointer return type", V);
+-    }
+   }
+ 
+   if (!Attrs.hasFnAttrs())
+diff -ruN --strip-trailing-cr a/llvm/lib/Transforms/IPO/DeadArgumentElimination.cpp b/llvm/lib/Transforms/IPO/DeadArgumentElimination.cpp
+--- a/llvm/lib/Transforms/IPO/DeadArgumentElimination.cpp
++++ b/llvm/lib/Transforms/IPO/DeadArgumentElimination.cpp
+@@ -716,7 +716,6 @@
+ 
+   // Start by computing a new prototype for the function, which is the same as
+   // the old function, but has fewer arguments and a different return type.
+-  LLVMContext &Ctx = F->getContext();
+   FunctionType *FTy = F->getFunctionType();
+   std::vector<Type *> Params;
+ 
+@@ -822,13 +821,13 @@
+       NRetTy = RetTypes.front();
+     else if (RetTypes.empty())
+       // No return types? Make it void, but only if we didn't use to return {}.
+-      NRetTy = Type::getVoidTy(Ctx);
++      NRetTy = Type::getVoidTy(F->getContext());
+   }
+ 
+   assert(NRetTy && "No new return type found?");
+ 
+   // The existing function return attributes.
+-  AttrBuilder RAttrs(Ctx, PAL.getRetAttrs());
++  AttrBuilder RAttrs(F->getContext(), PAL.getRetAttrs());
+ 
+   // Remove any incompatible attributes, but only if we removed all return
+   // values. Otherwise, ensure that we don't have any conflicting attributes
+@@ -841,19 +840,16 @@
+                AttributeFuncs::typeIncompatible(NRetTy, PAL.getRetAttrs())) &&
+            "Return attributes no longer compatible?");
+ 
+-  AttributeSet RetAttrs = AttributeSet::get(Ctx, RAttrs);
++  AttributeSet RetAttrs = AttributeSet::get(F->getContext(), RAttrs);
+ 
+   // Strip allocsize attributes. They might refer to the deleted arguments.
+   AttributeSet FnAttrs =
+-      PAL.getFnAttrs().removeAttribute(Ctx, Attribute::AllocSize);
+-
+-  // Strip ret-only captures attribute if the new return type is not a pointer.
+-  for (AttributeSet &Attrs : ArgAttrVec)
+-    Attrs = AttributeFuncs::dropRetOnlyCaptureComponents(Ctx, Attrs, NRetTy);
++      PAL.getFnAttrs().removeAttribute(F->getContext(), Attribute::AllocSize);
+ 
+   // Reconstruct the AttributesList based on the vector we constructed.
+   assert(ArgAttrVec.size() == Params.size());
+-  AttributeList NewPAL = AttributeList::get(Ctx, FnAttrs, RetAttrs, ArgAttrVec);
++  AttributeList NewPAL =
++      AttributeList::get(F->getContext(), FnAttrs, RetAttrs, ArgAttrVec);
+ 
+   // Create the new function type based on the recomputed parameters.
+   FunctionType *NFTy = FunctionType::get(NRetTy, Params, FTy->isVarArg());
+@@ -884,10 +880,10 @@
+ 
+     // Adjust the call return attributes in case the function was changed to
+     // return void.
+-    AttrBuilder RAttrs(Ctx, CallPAL.getRetAttrs());
++    AttrBuilder RAttrs(F->getContext(), CallPAL.getRetAttrs());
+     RAttrs.remove(
+         AttributeFuncs::typeIncompatible(NRetTy, CallPAL.getRetAttrs()));
+-    AttributeSet RetAttrs = AttributeSet::get(Ctx, RAttrs);
++    AttributeSet RetAttrs = AttributeSet::get(F->getContext(), RAttrs);
+ 
+     // Declare these outside of the loops, so we can reuse them for the second
+     // loop, which loops the varargs.
+@@ -907,8 +903,8 @@
+           // attributes on function declaration, but it's less clearly a win and
+           // this is not an expected case anyway
+           ArgAttrVec.push_back(AttributeSet::get(
+-              Ctx,
+-              AttrBuilder(Ctx, Attrs).removeAttribute(Attribute::Returned)));
++              F->getContext(), AttrBuilder(F->getContext(), Attrs)
++                                   .removeAttribute(Attribute::Returned)));
+         } else {
+           // Otherwise, use the original attributes.
+           ArgAttrVec.push_back(Attrs);
+@@ -920,20 +916,17 @@
+       Args.push_back(*I);
+       ArgAttrVec.push_back(CallPAL.getParamAttrs(Pi));
+     }
+-
+-    for (AttributeSet &Attrs : ArgAttrVec)
+-      Attrs = AttributeFuncs::dropRetOnlyCaptureComponents(Ctx, Attrs, NRetTy);
+ 
+     // Reconstruct the AttributesList based on the vector we constructed.
+     assert(ArgAttrVec.size() == Args.size());
+ 
+     // Again, be sure to remove any allocsize attributes, since their indices
+     // may now be incorrect.
+-    AttributeSet FnAttrs =
+-        CallPAL.getFnAttrs().removeAttribute(Ctx, Attribute::AllocSize);
++    AttributeSet FnAttrs = CallPAL.getFnAttrs().removeAttribute(
++        F->getContext(), Attribute::AllocSize);
+ 
+     AttributeList NewCallPAL =
+-        AttributeList::get(Ctx, FnAttrs, RetAttrs, ArgAttrVec);
++        AttributeList::get(F->getContext(), FnAttrs, RetAttrs, ArgAttrVec);
+ 
+     SmallVector<OperandBundleDef, 1> OpBundles;
+     CB.getOperandBundlesAsDefs(OpBundles);
+@@ -1065,7 +1058,8 @@
+         }
+         // Replace the return instruction with one returning the new return
+         // value (possibly 0 if we became void).
+-        auto *NewRet = ReturnInst::Create(Ctx, RetVal, RI->getIterator());
++        auto *NewRet =
++            ReturnInst::Create(F->getContext(), RetVal, RI->getIterator());
+         NewRet->setDebugLoc(RI->getDebugLoc());
+         RI->eraseFromParent();
+       }
+diff -ruN --strip-trailing-cr a/llvm/lib/Transforms/InstCombine/InstCombineCalls.cpp b/llvm/lib/Transforms/InstCombine/InstCombineCalls.cpp
+--- a/llvm/lib/Transforms/InstCombine/InstCombineCalls.cpp
++++ b/llvm/lib/Transforms/InstCombine/InstCombineCalls.cpp
+@@ -5672,10 +5672,8 @@
+     // type. Note that we made sure all incompatible ones are safe to drop.
+     AttributeMask IncompatibleAttrs = AttributeFuncs::typeIncompatible(
+         ParamTy, CallerPAL.getParamAttrs(i), AttributeFuncs::ASK_SAFE_TO_DROP);
+-    AttributeSet ParamAttrs =
+-        CallerPAL.getParamAttrs(i).removeAttributes(Ctx, IncompatibleAttrs);
+-    ArgAttrs.push_back(AttributeFuncs::dropRetOnlyCaptureComponents(
+-        Ctx, ParamAttrs, NewRetTy));
++    ArgAttrs.push_back(
++        CallerPAL.getParamAttrs(i).removeAttributes(Ctx, IncompatibleAttrs));
+   }
+ 
+   // If the function takes more arguments than the call was taking, add them
+diff -ruN --strip-trailing-cr a/llvm/lib/Transforms/Utils/CallPromotionUtils.cpp b/llvm/lib/Transforms/Utils/CallPromotionUtils.cpp
+--- a/llvm/lib/Transforms/Utils/CallPromotionUtils.cpp
++++ b/llvm/lib/Transforms/Utils/CallPromotionUtils.cpp
+@@ -413,19 +413,6 @@
+         *FailureReason = "Return type mismatch";
+       return false;
+     }
+-
+-  // Capture components that are captured through only the return value require
+-  // a pointer return type.
+-  if (!FuncRetTy->isPointerTy()) {
+-    for (unsigned I = 0, E = CB.arg_size(); I != E; ++I) {
+-      CaptureInfo CI = CB.getParamAttributes(I).getCaptureInfo();
+-      if (capturesAnything(CI.getRetComponents() & ~CI.getOtherComponents())) {
+-        if (FailureReason)
+-          *FailureReason = "captures(ret: ...) with non-pointer return type";
+-        return false;
+-      }
+-    }
+-  }
+ 
+   // The number of formal arguments of the callee.
+   unsigned NumParams = Callee->getFunctionType()->getNumParams();
+diff -ruN --strip-trailing-cr a/llvm/test/Assembler/captures.ll b/llvm/test/Assembler/captures.ll
+--- a/llvm/test/Assembler/captures.ll
++++ b/llvm/test/Assembler/captures.ll
+@@ -42,20 +42,20 @@
+   ret void
+ }
+ 
+-define ptr @test_ret(ptr captures(ret: address, provenance) %p) {
+-; CHECK-LABEL: define ptr @test_ret(
++define void @test_ret(ptr captures(ret: address, provenance) %p) {
++; CHECK-LABEL: define void @test_ret(
+ ; CHECK-SAME: ptr captures(ret: address, provenance) [[P:%.*]]) {
+-; CHECK-NEXT:    ret ptr %p
++; CHECK-NEXT:    ret void
+ ;
+-  ret ptr %p
++  ret void
+ }
+ 
+-define ptr @test_address_is_null_and_ret(ptr captures(address_is_null, ret: address, provenance) %p) {
+-; CHECK-LABEL: define ptr @test_address_is_null_and_ret(
++define void @test_address_is_null_and_ret(ptr captures(address_is_null, ret: address, provenance) %p) {
++; CHECK-LABEL: define void @test_address_is_null_and_ret(
+ ; CHECK-SAME: ptr captures(address_is_null, ret: address, provenance) [[P:%.*]]) {
+-; CHECK-NEXT:    ret ptr %p
++; CHECK-NEXT:    ret void
+ ;
+-  ret ptr %p
++  ret void
+ }
+ 
+ define void @test_address_and_ret_none(ptr captures(address, ret: none) %p) {
+diff -ruN --strip-trailing-cr a/llvm/test/CodeGen/MLRegAlloc/rel-codepath.ll b/llvm/test/CodeGen/MLRegAlloc/rel-codepath.ll
+--- a/llvm/test/CodeGen/MLRegAlloc/rel-codepath.ll
++++ b/llvm/test/CodeGen/MLRegAlloc/rel-codepath.ll
+@@ -14,10 +14,3 @@
+ 
+ ; RUN: %if have_mlir_lowering %{ llc -mtriple=x86_64-linux-unknown -regalloc=greedy -regalloc-enable-advisor=release -regalloc-mlgo-model=_test_mlir %S/Inputs/input.ll -o %t.release.mlir && not diff %t.release.mlir %t.default %}
+ ; RUN: %if llvm_raevict_model_autogenerated %{ llc -mtriple=x86_64-linux-unknown -regalloc=greedy -regalloc-enable-advisor=release %S/Inputs/input.ll -o %t.release.aot && not diff %t.release.aot %t.default %}
+-
+-;; A mismatched width falls back to the default advisor.
+-; RUN: not llc -mtriple=x86_64-linux-unknown -regalloc=greedy -regalloc-enable-advisor=release -regalloc-mlgo-model=_test_inc \
+-; RUN:   -mlregalloc-num-allocatable-regs=40 %S/Inputs/input.ll -o - 2>%t.mismatch.err >%t.mismatch
+-; RUN: FileCheck %s --check-prefix=MISMATCH --input-file=%t.mismatch.err
+-; RUN: diff %t.mismatch %t.default
+-; MISMATCH: error: The compiled model expects 264 bytes for input 'mask', but 328 were requested.
+diff -ruN --strip-trailing-cr a/llvm/test/Transforms/DeadArgElim/captures-ret.ll b/llvm/test/Transforms/DeadArgElim/captures-ret.ll
+--- a/llvm/test/Transforms/DeadArgElim/captures-ret.ll
++++ b/llvm/test/Transforms/DeadArgElim/captures-ret.ll
+@@ -1,38 +0,0 @@
+-; NOTE: Assertions have been autogenerated by utils/update_test_checks.py UTC_ARGS: --version 6
+-; RUN: opt -S -passes=deadargelim < %s | FileCheck %s
+-
+-; If a dead pointer return value is removed, arguments annotated with captures(ret: ...)
+-; cannot be captured through the return value any longer. Ensure such return-only components
+-; are dropped from the attribute as well.
+-
+-define internal ptr @capture_ret_only(ptr captures(ret: address, provenance) %p) {
+-; CHECK-LABEL: define internal void @capture_ret_only(
+-; CHECK-SAME: ptr captures(none) [[P:%.*]]) {
+-; CHECK-NEXT:    store i64 0, ptr [[P]], align 4
+-; CHECK-NEXT:    ret void
+-;
+-  store i64 0, ptr %p
+-  ret ptr %p
+-}
+-
+-define internal ptr @capture_ret_and_other(ptr captures(address_is_null, ret: address, provenance) %p) {
+-; CHECK-LABEL: define internal void @capture_ret_and_other(
+-; CHECK-SAME: ptr captures(address_is_null) [[P:%.*]]) {
+-; CHECK-NEXT:    store i64 0, ptr [[P]], align 4
+-; CHECK-NEXT:    ret void
+-;
+-  store i64 0, ptr %p
+-  ret ptr %p
+-}
+-
+-define void @caller(ptr %p) {
+-; CHECK-LABEL: define void @caller(
+-; CHECK-SAME: ptr [[P:%.*]]) {
+-; CHECK-NEXT:    call void @capture_ret_only(ptr captures(none) [[P]])
+-; CHECK-NEXT:    call void @capture_ret_and_other(ptr captures(address_is_null) [[P]])
+-; CHECK-NEXT:    ret void
+-;
+-  call ptr @capture_ret_only(ptr captures(ret: address, provenance) %p)
+-  call ptr @capture_ret_and_other(ptr captures(address_is_null, ret: address, provenance) %p)
+-  ret void
+-}
+diff -ruN --strip-trailing-cr a/llvm/test/Transforms/InstCombine/call-cast-captures-ret.ll b/llvm/test/Transforms/InstCombine/call-cast-captures-ret.ll
+--- a/llvm/test/Transforms/InstCombine/call-cast-captures-ret.ll
++++ b/llvm/test/Transforms/InstCombine/call-cast-captures-ret.ll
+@@ -1,20 +0,0 @@
+-; NOTE: Assertions have been autogenerated by utils/update_test_checks.py UTC_ARGS: --version 6
+-; RUN: opt < %s -passes=instcombine -S | FileCheck %s
+-
+-define void @callee_void(ptr %p) {
+-; CHECK-LABEL: define void @callee_void(
+-; CHECK-SAME: ptr [[P:%.*]]) {
+-; CHECK-NEXT:    ret void
+-;
+-  ret void
+-}
+-
+-define void @caller_void(ptr %p) {
+-; CHECK-LABEL: define void @caller_void(
+-; CHECK-SAME: ptr [[P:%.*]]) {
+-; CHECK-NEXT:    call void @callee_void(ptr captures(none) [[P]])
+-; CHECK-NEXT:    ret void
+-;
+-  %r = call ptr @callee_void(ptr captures(ret: address, provenance) %p)
+-  ret void
+-}
+diff -ruN --strip-trailing-cr a/llvm/test/Transforms/PGOProfile/indirect-call-promotion-captures-ret.ll b/llvm/test/Transforms/PGOProfile/indirect-call-promotion-captures-ret.ll
+--- a/llvm/test/Transforms/PGOProfile/indirect-call-promotion-captures-ret.ll
++++ b/llvm/test/Transforms/PGOProfile/indirect-call-promotion-captures-ret.ll
+@@ -1,14 +0,0 @@
+-; RUN: opt < %s -S -passes=pgo-icall-prom -pass-remarks-missed=pgo-icall-prom 2>&1 | FileCheck %s
+-
+-; CHECK: remark: <unknown>:0:0: Cannot promote indirect call to target (count=1600): captures(ret: ...) with non-pointer return type
+-
+-define i64 @target(ptr %p) {
+-  ret i64 0
+-}
+-
+-define ptr @caller(ptr %fp, ptr %p) {
+-  %r = call ptr %fp(ptr captures(ret: address, provenance) %p), !prof !0
+-  ret ptr %r
+-}
+-
+-!0 = !{!"VP", i32 0, i64 1600, i64 -2747246343000183230, i64 1600}
+diff -ruN --strip-trailing-cr a/llvm/test/Verifier/captures-ret.ll b/llvm/test/Verifier/captures-ret.ll
+--- a/llvm/test/Verifier/captures-ret.ll
++++ b/llvm/test/Verifier/captures-ret.ll
+@@ -1,18 +0,0 @@
+-; RUN: not opt -passes=verify < %s 2>&1 | FileCheck %s
+-
+-; Ensure that a pointer return type is required when capturing through the return value.
+-
+-; CHECK-NOT: ptr @valid_ret_ty
+-declare ptr @valid_ret_ty(ptr captures(ret: address, provenance))
+-
+-; CHECK: Attribute 'captures(ret: ...)' requires a pointer return type
+-; CHECK-NEXT: ptr @invalid_void
+-declare void @invalid_void(ptr captures(ret: address, provenance))
+-
+-; CHECK: Attribute 'captures(ret: ...)' requires a pointer return type
+-; CHECK-NEXT: ptr @invalid_struct
+-declare { ptr, i64 } @invalid_struct(ptr captures(ret: address))
+-
+-; CHECK: Attribute 'captures(ret: ...)' requires a pointer return type
+-; CHECK-NEXT: ptr @invalid_vector
+-declare <2 x ptr> @invalid_vector(ptr captures(address_is_null, ret: address, provenance))
+diff -ruN --strip-trailing-cr a/llvm/unittests/Analysis/MLGOUtilsTest.cpp b/llvm/unittests/Analysis/MLGOUtilsTest.cpp
+--- a/llvm/unittests/Analysis/MLGOUtilsTest.cpp
++++ b/llvm/unittests/Analysis/MLGOUtilsTest.cpp
+@@ -131,11 +131,9 @@
+       case TestModelChoice::Default:
+         return nullptr;
+       case TestModelChoice::Model1:
+-        return EmitCModelRunner<MockEmitCModel1>::createAndEnsureValid(C,
+-                                                                       Specs);
++        return std::make_unique<EmitCModelRunner<MockEmitCModel1>>(C, Specs);
+       case TestModelChoice::Model2:
+-        return EmitCModelRunner<MockEmitCModel2>::createAndEnsureValid(C,
+-                                                                       Specs);
++        return std::make_unique<EmitCModelRunner<MockEmitCModel2>>(C, Specs);
+       }
+       llvm_unreachable("unknown model choice");
+     };
+diff -ruN --strip-trailing-cr a/llvm/unittests/Analysis/MLModelRunnerTest.cpp b/llvm/unittests/Analysis/MLModelRunnerTest.cpp
+--- a/llvm/unittests/Analysis/MLModelRunnerTest.cpp
++++ b/llvm/unittests/Analysis/MLModelRunnerTest.cpp
+@@ -259,18 +259,6 @@
+     Evaluator.getTensor<int64_t>(0)[I] = I;
+   EXPECT_EQ(Evaluator.getTensor<int64_t>(0)[3], 3);
+ }
+-
+-TEST(EmitCModelRunner, ShapeMismatch) {
+-  LLVMContext Ctx;
+-  auto Handler = std::make_unique<CountingDiagnosticHandler>();
+-  auto *HandlerPtr = Handler.get();
+-  Ctx.setDiagnosticHandler(std::move(Handler));
+-  std::vector<TensorSpec> Inputs{TensorSpec::createSpec<int64_t>("a", {4}),
+-                                 TensorSpec::createSpec<int64_t>("b", {4})};
+-  EXPECT_EQ(EmitCModelRunner<MockEmitCModel>::createAndEnsureValid(Ctx, Inputs),
+-            nullptr);
+-  EXPECT_EQ(HandlerPtr->NumErrors, 1u);
+-}
+ 
+ // We expect an error to be reported early if the user tried to specify a model
+ // selector, but the model in fact doesn't support that.
+@@ -329,8 +317,7 @@
+   std::vector<TensorSpec> Inputs{TensorSpec::createSpec<int64_t>("a", {1}),
+                                  TensorSpec::createSpec<int64_t>("b", {1})};
+   auto Evaluator =
+-      EmitCModelRunner<MockEmitCModel>::createAndEnsureValid(Ctx, Inputs);
+-  ASSERT_NE(Evaluator, nullptr);
++      std::make_unique<EmitCModelRunner<MockEmitCModel>>(Ctx, Inputs);
+   EXPECT_TRUE(EmitCModelRunner<MockEmitCModel>::classof(Evaluator.get()));
+   EXPECT_EQ(Evaluator->getKind(), MLModelRunner::Kind::Release);
+   *Evaluator->getTensor<int64_t>(0) = 10;
+@@ -346,8 +333,7 @@
+                                  TensorSpec::createSpec<int64_t>("b", {1}),
+                                  TensorSpec::createSpec<int64_t>("c", {1})};
+   auto Evaluator =
+-      EmitCModelRunner<MockEmitCModel>::createAndEnsureValid(Ctx, Inputs);
+-  ASSERT_NE(Evaluator, nullptr);
++      std::make_unique<EmitCModelRunner<MockEmitCModel>>(Ctx, Inputs);
+   *Evaluator->getTensor<int64_t>(0) = 10;
+   *Evaluator->getTensor<int64_t>(1) = 3;
+   *Evaluator->getTensor<int64_t>(2) = -5;
+@@ -362,8 +348,7 @@
+   std::vector<TensorSpec> Inputs{TensorSpec::createSpec<int64_t>("b", {1}),
+                                  TensorSpec::createSpec<int64_t>("a", {1})};
+   auto Evaluator =
+-      EmitCModelRunner<MockEmitCModel>::createAndEnsureValid(Ctx, Inputs);
+-  ASSERT_NE(Evaluator, nullptr);
++      std::make_unique<EmitCModelRunner<MockEmitCModel>>(Ctx, Inputs);
+   *Evaluator->getTensor<int64_t>(0) = 3;        // b
+   *Evaluator->getTensor<int64_t>(1) = 10;       // a
+   EXPECT_EQ(Evaluator->evaluate<int64_t>(), 7); // a - b = 10 - 3 = 7
 diff -ruN --strip-trailing-cr a/mlir/include/mlir/Transforms/LoopInvariantCodeMotionUtils.h b/mlir/include/mlir/Transforms/LoopInvariantCodeMotionUtils.h
 --- a/mlir/include/mlir/Transforms/LoopInvariantCodeMotionUtils.h
 +++ b/mlir/include/mlir/Transforms/LoopInvariantCodeMotionUtils.h

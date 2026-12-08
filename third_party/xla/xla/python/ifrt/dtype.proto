@@ -74,6 +74,7 @@ message DTypeProto {
     KIND_F8E4M3FNUZ = 25;
     KIND_F8E5M2 = 19;
     KIND_F8E5M2FNUZ = 24;
+    KIND_F8E5M3FNU = 36;
     KIND_F8E8M0FNU = 31;
 
     // MX floating point types.
@@ -81,13 +82,17 @@ message DTypeProto {
     KIND_F6E2M3FN = 34;
     KIND_F6E3M2FN = 35;
 
-    // Variable-length string represented as raw bytes, as in `bytes` in Python,
-    // i.e., no encoding enforcement. String is not support in XLA. DType.Kind
-    // needs to match xla.PrimitiveType enum, so choose a large enum to avoid
-    // collision.
+    // Variable-length UTF-8 string. Not supported in XLA. DType.Kind needs to
+    // match xla.PrimitiveType enum, so choose a large enum to avoid collision.
     KIND_STRING = 99;
 
-    // Next: 36
+    // Variable-length raw bytes with no encoding enforcement. Not supported in
+    // XLA. Shares the same host buffer and wire representation as KIND_STRING,
+    // while keeping raw binary bytes distinct from Unicode text at
+    // layers that enforce encoding.
+    KIND_BYTES = 100;
+
+    // Next: 37
   }
   // LINT.ThenChange()
   Kind kind = 1;

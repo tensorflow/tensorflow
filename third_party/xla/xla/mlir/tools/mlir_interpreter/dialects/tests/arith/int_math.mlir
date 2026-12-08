@@ -123,3 +123,60 @@ func.func @remsi() -> i32 {
 // CHECK-LABEL: @remsi
 // CHECK-NEXT: Results
 // CHECK-NEXT: -1
+
+func.func @addi_wraps() -> i32 {
+  %max = arith.constant 2147483647 : i32
+  %c1 = arith.constant 1 : i32
+  %ret = arith.addi %max, %c1 : i32
+  return %ret : i32
+}
+
+// CHECK-LABEL: @addi_wraps
+// CHECK-NEXT: Results
+// CHECK-NEXT: i32: -2147483648
+
+func.func @addi_wraps_i64() -> i64 {
+  %max = arith.constant 9223372036854775807 : i64
+  %c1 = arith.constant 1 : i64
+  %ret = arith.addi %max, %c1 : i64
+  return %ret : i64
+}
+
+// CHECK-LABEL: @addi_wraps_i64
+// CHECK-NEXT: Results
+// CHECK-NEXT: i64: -9223372036854775808
+
+func.func @subi_wraps() -> i32 {
+  %min = arith.constant -2147483648 : i32
+  %c1 = arith.constant 1 : i32
+  %ret = arith.subi %min, %c1 : i32
+  return %ret : i32
+}
+
+// CHECK-LABEL: @subi_wraps
+// CHECK-NEXT: Results
+// CHECK-NEXT: i32: 2147483647
+
+func.func @muli_wraps() -> i32 {
+  %max = arith.constant 2147483647 : i32
+  %c2 = arith.constant 2 : i32
+  %ret = arith.muli %max, %c2 : i32
+  return %ret : i32
+}
+
+// CHECK-LABEL: @muli_wraps
+// CHECK-NEXT: Results
+// CHECK-NEXT: i32: -2{{$}}
+
+// Signed 16-bit operands: without the widening to `unsigned`, integer promotion
+// turns the `uint16_t` operands into 32-bit signed `int`, and the product
+// overflows.
+func.func @muli_wraps_i16() -> i16 {
+  %a = arith.constant -10000 : i16
+  %ret = arith.muli %a, %a : i16
+  return %ret : i16
+}
+
+// CHECK-LABEL: @muli_wraps_i16
+// CHECK-NEXT: Results
+// CHECK-NEXT: i16: -7936

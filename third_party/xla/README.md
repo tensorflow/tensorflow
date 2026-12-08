@@ -60,7 +60,7 @@ submission.
 | --- | --- |
 | `XLA Linux ARM64 CPU` | Blocking |
 | `XLA Linux X86 GPU ONEAPI` | Non-blocking |
-| `XLA Linux x86 AMD Instinct GPU` | Blocking |
+| `XLA Linux x86 AMD Instinct GPU` | Non-blocking |
 | `XLA Linux x86 CPU` | Blocking |
 | `XLA Linux x86 CPU WORKSPACE` | Blocking |
 | `XLA Linux x86 GPU Hermetic ROCm` | Blocking |

@@ -29,6 +29,7 @@ limitations under the License.
 #include "absl/base/log_severity.h"
 #include "absl/cleanup/cleanup.h"
 #include "absl/log/scoped_mock_log.h"
+#include "absl/numeric/int128.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/status_matchers.h"
@@ -58,6 +59,7 @@ limitations under the License.
 #include "xla/backends/gpu/runtime/gpu_executable_run_options.h"
 #include "xla/backends/gpu/runtime/gpu_module_globals.h"
 #include "xla/backends/gpu/runtime/kernel_thunk.h"
+#include "xla/backends/gpu/runtime/rng_get_and_update_state_thunk.h"
 #include "xla/backends/gpu/runtime/sequential_thunk.h"
 #include "xla/backends/gpu/runtime/thunk.h"
 #include "xla/backends/gpu/runtime/thunk.pb.h"
@@ -77,6 +79,7 @@ limitations under the License.
 #include "xla/pjrt/proto/compile_options.pb.h"
 #include "xla/runtime/device_id.h"
 #include "xla/runtime/hang_watchdog.h"
+#include "xla/runtime/logical_device_id.h"
 #include "xla/service/buffer_assignment.h"
 #include "xla/service/buffer_value.h"
 #include "xla/service/device_assignment.h"
@@ -109,6 +112,7 @@ limitations under the License.
 #include "xla/stream_executor/semantic_version.h"
 #include "xla/stream_executor/stream.h"
 #include "xla/stream_executor/stream_executor.h"
+#include "xla/stream_executor/stream_executor_address_allocator.h"
 #include "xla/stream_executor/sycl/oneapi_compute_capability.h"
 #include "xla/tsl/lib/core/status_test_util.h"
 #include "xla/tsl/platform/env.h"
@@ -126,6 +130,7 @@ namespace {
 using ::testing::ElementsAre;
 using ::testing::ElementsAreArray;
 using ::testing::Field;
+using ::testing::FieldsAre;
 using ::testing::Optional;
 using ::testing::Pair;
 using ::testing::Pointee;
@@ -2032,11 +2037,13 @@ class RecordCollectiveParamsThunk : public Thunk {
   RecordCollectiveParamsThunk(
       ThunkInfo thunk_info, std::optional<LocalDeviceId>* local_device_id,
       std::optional<GlobalDeviceId>* global_device_id,
-      std::optional<bool>* cache_nccl_window_in_communicator = nullptr)
+      std::optional<bool>* cache_nccl_window_in_communicator = nullptr,
+      std::optional<DevicePlacement::Coordinates>* coordinates = nullptr)
       : Thunk(Kind::kKernel, std::move(thunk_info)),
         local_device_id_(local_device_id),
         global_device_id_(global_device_id),
-        cache_nccl_window_in_communicator_(cache_nccl_window_in_communicator) {}
+        cache_nccl_window_in_communicator_(cache_nccl_window_in_communicator),
+        coordinates_(coordinates) {}
 
   absl::Status ExecuteOnStream(const ExecuteParams& params) override {
     if (local_device_id_ != nullptr) {
@@ -2044,6 +2051,13 @@ class RecordCollectiveParamsThunk : public Thunk {
     }
     if (global_device_id_ != nullptr) {
       *global_device_id_ = params.collective_params->global_device_id;
+    }
+    if (coordinates_ != nullptr) {
+      const auto& placement = params.collective_params->device_placement;
+      if (!placement.has_value()) {
+        return absl::FailedPreconditionError("Missing device placement");
+      }
+      ABSL_ASSIGN_OR_RETURN(*coordinates_, placement->GetCoordinates());
     }
     if (cache_nccl_window_in_communicator_ != nullptr) {
       *cache_nccl_window_in_communicator_ =
@@ -2060,6 +2074,7 @@ class RecordCollectiveParamsThunk : public Thunk {
   std::optional<LocalDeviceId>* local_device_id_;
   std::optional<GlobalDeviceId>* global_device_id_;
   std::optional<bool>* cache_nccl_window_in_communicator_;
+  std::optional<DevicePlacement::Coordinates>* coordinates_;
 };
 
 // Sets up `executor` and `stream` mocks so that a `GpuExecutable` with
@@ -2096,11 +2111,12 @@ TEST_F(GpuExecutableTest, CollectiveParamsUsesRunOptionsDeviceOrdinal) {
 
   std::optional<LocalDeviceId> recorded_local_device_id;
   std::optional<GlobalDeviceId> recorded_global_device_id;
+  std::optional<DevicePlacement::Coordinates> recorded_coordinates;
 
   ThunkSequence thunks;
   thunks.push_back(std::make_unique<RecordCollectiveParamsThunk>(
-      ThunkInfoWithId(1), &recorded_local_device_id,
-      &recorded_global_device_id));
+      ThunkInfoWithId(1), &recorded_local_device_id, &recorded_global_device_id,
+      /*cache_nccl_window_in_communicator=*/nullptr, &recorded_coordinates));
 
   GpuExecutable::Params params;
   params.module_name = "collective_params_device_ordinal_test";
@@ -2116,8 +2132,9 @@ TEST_F(GpuExecutableTest, CollectiveParamsUsesRunOptionsDeviceOrdinal) {
   SetUpMockStream(platform, device_description().gpu_compute_capability(),
                   executor, stream);
 
-  DeviceAssignment device_assn(/*replica_count=*/1, /*computation_count=*/1);
-  device_assn(0, 0) = 42;
+  DeviceAssignment device_assn(/*replica_count=*/2, /*computation_count=*/3);
+  device_assn.FillIota(0);
+  device_assn(1, 2) = 42;
   LoopbackCollectives loopback_collectives;
   GpuExecutableRunOptions gpu_opts;
   gpu_opts.set_collectives(&loopback_collectives);
@@ -2133,16 +2150,26 @@ TEST_F(GpuExecutableTest, CollectiveParamsUsesRunOptionsDeviceOrdinal) {
     ExecutableRunOptions exec_run_options;
     exec_run_options.set_stream(&stream);
     exec_run_options.set_allocator(&allocator);
-    exec_run_options.set_device_assignment(&device_assn);
     exec_run_options.set_gpu_executable_run_options(&gpu_opts);
     exec_run_options.set_run_id(RunId(1));
     exec_run_options.set_device_ordinal(3);
     exec_run_options.set_physical_device_ordinal(0);
+    exec_run_options.set_device_assignment(&device_assn, LogicalDeviceId{1, 2});
+    // The supplied hint still names the old coordinates for global device 42.
+    std::swap(device_assn(1, 2), device_assn(0, 1));
     ServiceExecutableRunOptions run_opts(exec_run_options);
     ASSERT_OK(
         exec->ExecuteAsyncOnStream(&run_opts, std::vector<ExecutionInput>{}));
     EXPECT_THAT(recorded_local_device_id, Optional(LocalDeviceId(3)));
     EXPECT_THAT(recorded_global_device_id, Optional(GlobalDeviceId(42)));
+    EXPECT_THAT(recorded_coordinates, Optional(FieldsAre(0, 1, 2, 3)));
+
+    // Both entries now contain device 42. A scan would reject the duplicate.
+    device_assn(1, 2) = 42;
+    run_opts.mutable_run_options()->set_run_id(RunId(2));
+    ASSERT_OK(
+        exec->ExecuteAsyncOnStream(&run_opts, std::vector<ExecutionInput>{}));
+    EXPECT_THAT(recorded_coordinates, Optional(FieldsAre(1, 2, 2, 3)));
   }
 
   // When `run_options.device_ordinal()` is unset (-1), `CollectiveParams`
@@ -2150,18 +2177,20 @@ TEST_F(GpuExecutableTest, CollectiveParamsUsesRunOptionsDeviceOrdinal) {
   {
     recorded_local_device_id.reset();
     recorded_global_device_id.reset();
-    device_assn(0, 0) = 7;
+    recorded_coordinates.reset();
+    device_assn(0, 1) = 7;
     ExecutableRunOptions exec_run_options;
     exec_run_options.set_stream(&stream);
     exec_run_options.set_allocator(&allocator);
     exec_run_options.set_device_assignment(&device_assn);
     exec_run_options.set_gpu_executable_run_options(&gpu_opts);
-    exec_run_options.set_run_id(RunId(2));
+    exec_run_options.set_run_id(RunId(3));
     ServiceExecutableRunOptions run_opts(exec_run_options);
     ASSERT_OK(
         exec->ExecuteAsyncOnStream(&run_opts, std::vector<ExecutionInput>{}));
     EXPECT_THAT(recorded_local_device_id, Optional(LocalDeviceId(0)));
     EXPECT_THAT(recorded_global_device_id, Optional(GlobalDeviceId(7)));
+    EXPECT_THAT(recorded_coordinates, Optional(FieldsAre(0, 1, 2, 3)));
   }
 }
 
@@ -2691,6 +2720,126 @@ TEST_F(GpuExecutableTest, RejectsNegativeExecutionTimeoutInDebugOptions) {
         exec->ExecuteAsyncOnStream(&run_opts, std::vector<ExecutionInput>{}),
         absl_testing::StatusIs(absl::StatusCode::kInternal));
   }
+}
+
+void CheckRngGetAndUpdateStateProtoRoundTrip(
+    const se::DeviceDescription& device_desc, se::Platform::Id platform_id,
+    bool include_gpu_topology) {
+  ASSERT_OK_AND_ASSIGN(se::Platform * platform,
+                       se::PlatformManager::PlatformWithId(platform_id));
+  ASSERT_OK_AND_ASSIGN(se::StreamExecutor * executor,
+                       platform->ExecutorForDevice(0));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<se::Stream> stream,
+                       executor->CreateStream());
+  se::StreamExecutorAddressAllocator allocator(executor);
+
+  // One 32 byte live out allocation holding two consecutive u64[2] outputs,
+  // written by a top level thunk and a nested SequentialThunk thunk.
+  constexpr int64_t kStateSizeBytes =
+      RngGetAndUpdateStateThunk::kStateSizeBytes;
+  constexpr int64_t kDelta0 = 65536;
+  constexpr int64_t kDelta1 = 131072;
+  GpuExecutable::Params params;
+  params.module_name = "rng_get_and_update_state_round_trip";
+  *params.program_shape.mutable_result() = ShapeUtil::MakeShape(U64, {4});
+  BufferAllocation out_alloc(/*index=*/0, /*size=*/32, /*color=*/0);
+  out_alloc.set_maybe_live_out(true);
+  params.allocations.push_back(out_alloc);
+  params.output_info[{}] =
+      GpuExecutable::OutputInfo{/*allocation_index=*/0, /*passthrough=*/false,
+                                /*alias_config=*/std::nullopt};
+
+  BufferAllocation::Slice slice0(&params.allocations[0], 0, kStateSizeBytes);
+  BufferAllocation::Slice slice1(&params.allocations[0], kStateSizeBytes,
+                                 kStateSizeBytes);
+  auto rng_state = std::make_shared<RngState>(/*num_devices=*/1);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<RngGetAndUpdateStateThunk> thunk0,
+                       RngGetAndUpdateStateThunk::Create(
+                           ThunkInfoWithId(1), slice0, kDelta0, rng_state));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<RngGetAndUpdateStateThunk> thunk1,
+                       RngGetAndUpdateStateThunk::Create(
+                           ThunkInfoWithId(2), slice1, kDelta1, rng_state));
+  ThunkSequence nested;
+  nested.push_back(std::move(thunk1));
+  ThunkSequence root;
+  root.push_back(std::move(thunk0));
+  root.Emplace<SequentialThunk>(ThunkInfoWithId(3), std::move(nested));
+
+  params.executable = std::make_unique<ThunkExecutor>(std::move(root));
+  params.device_description = device_desc;
+  params.debug_options = GetDebugOptionsFromFlags();
+  params.enable_debug_info_manager = false;
+  SetDummyBufferAssignment(params);
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<GpuExecutable> original,
+                       GpuExecutable::Create(std::move(params)));
+  ASSERT_OK_AND_ASSIGN(GpuExecutableProto proto, original->ToProto());
+  if (!include_gpu_topology) {
+    proto.clear_gpu_topology();
+  }
+
+  auto run_and_read = [&](GpuExecutable& exec, int run_id)
+      -> absl::StatusOr<std::pair<absl::uint128, absl::uint128>> {
+    DeviceAssignment device_assn(/*replica_count=*/1, /*computation_count=*/1);
+    device_assn(0, 0) = executor->device_ordinal();
+    ExecutableRunOptions run_options;
+    run_options.set_stream(stream.get());
+    run_options.set_allocator(&allocator);
+    run_options.set_device_ordinal(executor->device_ordinal());
+    run_options.set_device_assignment(&device_assn);
+    run_options.set_run_id(RunId(run_id));
+    ServiceExecutableRunOptions service_opts(run_options);
+    ABSL_ASSIGN_OR_RETURN(ExecutionOutput out,
+                     exec.ExecuteAsyncOnStream(&service_opts,
+                                               std::vector<ExecutionInput>{}));
+    uint64_t words[4] = {};
+    ABSL_RETURN_IF_ERROR(
+        stream->Memcpy(words, out.Result().root_buffer(), sizeof(words)));
+    ABSL_RETURN_IF_ERROR(stream->BlockHostUntilDone());
+    return std::make_pair(absl::MakeUint128(words[1], words[0]),
+                          absl::MakeUint128(words[3], words[2]));
+  };
+
+  // Verify round trip execution and that separate FromProto calls do not share
+  // RngState.
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<GpuExecutable> loaded_a,
+      GpuExecutable::FromProto(proto, device_desc, platform->Name(),
+                               GetDebugOptionsFromFlags()));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<GpuExecutable> loaded_b,
+      GpuExecutable::FromProto(proto, device_desc, platform->Name(),
+                               GetDebugOptionsFromFlags()));
+
+  constexpr uint64_t kStep = static_cast<uint64_t>(kDelta0 + kDelta1);
+  ASSERT_OK_AND_ASSIGN(auto a_run0, run_and_read(*loaded_a, 100));
+  EXPECT_EQ(a_run0.first, RngState::kInitialValue);
+  EXPECT_EQ(a_run0.second,
+            RngState::kInitialValue + static_cast<uint64_t>(kDelta0));
+
+  ASSERT_OK_AND_ASSIGN(auto a_run1, run_and_read(*loaded_a, 101));
+  EXPECT_EQ(a_run1.first, RngState::kInitialValue + kStep);
+  EXPECT_EQ(a_run1.second,
+            RngState::kInitialValue + kStep + static_cast<uint64_t>(kDelta0));
+
+  ASSERT_OK_AND_ASSIGN(auto b_run0, run_and_read(*loaded_b, 200));
+  EXPECT_EQ(b_run0.first, RngState::kInitialValue);
+  EXPECT_EQ(b_run0.second,
+            RngState::kInitialValue + static_cast<uint64_t>(kDelta0));
+}
+
+TEST_F(GpuExecutableTest,
+       RngGetAndUpdateStateThunkRoundTripsThroughProtoWithGpuTopology) {
+  CheckRngGetAndUpdateStateProtoRoundTrip(device_description(),
+                                          stream_executor_platform_id(),
+                                          /*include_gpu_topology=*/true);
+}
+
+TEST_F(GpuExecutableTest,
+       RngGetAndUpdateStateThunkRoundTripsThroughProtoWithoutGpuTopology) {
+  CheckRngGetAndUpdateStateProtoRoundTrip(device_description(),
+                                          stream_executor_platform_id(),
+                                          /*include_gpu_topology=*/false);
 }
 
 int64_t BufferSizeBytes(const BufferValue& buffer) {

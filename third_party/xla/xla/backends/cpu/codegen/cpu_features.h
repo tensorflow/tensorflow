@@ -21,7 +21,6 @@ limitations under the License.
 #include <string>
 #include <vector>
 
-#include "absl/base/attributes.h"
 #include "absl/strings/string_view.h"
 #include "tsl/platform/cpu_info.h"
 
@@ -53,11 +52,6 @@ struct DetectedMachineAttributes {
 // according to the maximum allowed CPU feature.
 DetectedMachineAttributes DetectMachineAttributes(
     std::optional<tsl::port::CPUFeature> max_feature);
-
-// TODO(penporn): PJRT's CPU client also calls this function. We should
-// make it get the same filtered attributes according to the `max_isa` setting.
-[[deprecated("Use DetectMachineAttributes defined above instead.")]]
-std::vector<std::string> DetectMachineAttributes();
 
 }  // namespace xla::cpu
 

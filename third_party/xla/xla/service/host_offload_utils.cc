@@ -206,9 +206,11 @@ std::vector<InstructionAndShapeIndex> GetPredecessors(
   } else if (instruction->opcode() == HloOpcode::kParameter) {
     const std::vector<HloInstruction*> callers =
         call_graph.GetComputationCallers(instruction->parent());
-    absl::flat_hash_set<HloInstruction*> unique_callers(callers.begin(),
-                                                        callers.end());
-    for (HloInstruction* caller : unique_callers) {
+    absl::flat_hash_set<HloInstruction*> seen_callers;
+    for (HloInstruction* caller : callers) {
+      if (!seen_callers.insert(caller).second) {
+        continue;
+      }
       if (caller->opcode() == HloOpcode::kConditional) {
         bool found_computation = false;
         for (int64_t i = 0; i < caller->branch_computations().size(); ++i) {

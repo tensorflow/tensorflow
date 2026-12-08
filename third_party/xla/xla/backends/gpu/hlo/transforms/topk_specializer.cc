@@ -512,16 +512,6 @@ bool ShouldRewriteStableTopKToUint64(HloCustomCallInstruction* topk,
     return false;
   }
 
-  // TODO(b/409009349): Remove this guard after 2026-11-28 once the 14-day GPU
-  // AOT forward-compatibility window for U64 segmented radix sort has elapsed.
-  if (k > 129 && (n > 20215 || k > 256) &&
-      !topk->GetModule()
-           ->config()
-           .debug_options()
-           .xla_gpu_experimental_enable_raft_u64_radix()) {
-    return false;
-  }
-
   return ShouldUseRaftSelectKU64(cuda_cc, dtype, batch, n, k);
 }
 

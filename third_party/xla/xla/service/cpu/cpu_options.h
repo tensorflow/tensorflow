@@ -56,7 +56,6 @@ inline constexpr absl::string_view kXlaCpuEnableMsan = "xla_cpu_enable_msan";
 
 bool OptimizeForSizeRequested(const HloModuleConfig& config);
 bool IsMsanEnabled(const HloModuleConfig& config);
-bool VectorizedReduceDisabled(const HloModuleConfig& config);
 bool SlpVectorizerDisabled(const HloModuleConfig& config);
 bool DisableLoopUnrolling(const HloModuleConfig& config);
 bool DisablePlatformDependentMath(const HloModuleConfig& config);
@@ -69,7 +68,6 @@ bool UseMultiOutputFusion(const HloModuleConfig& config);
 // Default: 96, matching the GPU backend's MaxOperandsAndOutputsPerFusion.
 absl::StatusOr<int64_t> MaxFusionOperands(const HloModuleConfig& config);
 bool EnableTiledEmitter(const HloModuleConfig& config);
-bool EnableExperimentalTiling(const HloModuleConfig& config);
 
 }  // namespace xla::cpu::options
 

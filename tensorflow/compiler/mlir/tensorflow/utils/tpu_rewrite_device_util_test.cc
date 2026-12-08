@@ -137,7 +137,6 @@ TEST_P(ParameterizedMetadataTest, BadMetadata) {
        "/job:worker/replica:0/task:1/device:TPU:0",
        "/job:worker/replica:0/task:1/device:CPU:0"},
       &devices));
-  std::string compilation_device;
   llvm::SmallVector<llvm::SmallVector<std::string, 8>, 8> execution_devices;
   std::optional<xla::DeviceAssignmentProto> xla_device_assignment;
 

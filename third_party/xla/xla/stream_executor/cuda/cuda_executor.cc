@@ -615,11 +615,12 @@ class ScopedPushContext final {
   absl::Status status_;
 };
 
-// If true, host memory is registered in a context shared by all executors (see
-// GetHostMemoryRegisterContext) instead of the primary contexts. Off by
-// default: the shared context costs device memory (a few hundred MiB), and it's
-// only needed to avoid deadlocks when host memory is unregistered while
-// collectives are in flight.
+// If true (the default), host memory is registered in a context shared by all
+// executors (see GetHostMemoryRegisterContext) instead of the primary contexts.
+// This avoids deadlocks when host memory is unregistered while collectives are
+// in flight. The shared context costs device memory (about 400 MiB on the
+// device it's created on), so set this to false to register host memory in
+// the primary contexts instead.
 constexpr absl::string_view kRegisterHostMemoryInSharedContextEnvVar =
     "XLA_CUDA_REGISTER_HOST_MEMORY_IN_SHARED_CONTEXT";
 
@@ -672,12 +673,12 @@ absl::StatusOr<CUcontext> CreateHostMemoryRegisterContext(CUdevice device) {
 // Returns the context that host memory is registered in, or nullptr to register
 // it in the calling executor's primary context.
 //
-// If kRegisterHostMemoryInSharedContextEnvVar is set, the first call creates
-// the shared context, which all executors then use for the life of the process.
-// One context is enough: the memory is registered as portable, so every context
-// treats it as pinned, and unregistering it only waits for the shared context,
-// whichever context the caller has current. If the shared context can't be
-// created, all executors use their primary contexts.
+// Unless kRegisterHostMemoryInSharedContextEnvVar is false, the first call
+// creates the shared context, which all executors then use for the life of the
+// process. One context is enough: the memory is registered as portable, so
+// every context treats it as pinned, and unregistering it only waits for the
+// shared context, whichever context the caller has current. If the shared
+// context can't be created, all executors use their primary contexts.
 //
 // The shared context is created on `device`, the device of the executor making
 // the first call. In PjRt that is always the client's first device, since
@@ -687,14 +688,13 @@ absl::StatusOr<CUcontext> CreateHostMemoryRegisterContext(CUdevice device) {
 // never a GPU that this process doesn't use.
 CUcontext GetHostMemoryRegisterContext(CUdevice device) {
   static const CUcontext context = [device]() -> CUcontext {
-    bool enabled = false;
+    bool enabled = true;
     if (absl::Status status =
             tsl::ReadBoolFromEnvVar(kRegisterHostMemoryInSharedContextEnvVar,
-                                    /*default_val=*/false, &enabled);
+                                    /*default_val=*/true, &enabled);
         !status.ok()) {
       LOG(WARNING) << "Ignoring " << kRegisterHostMemoryInSharedContextEnvVar
                    << ": " << status;
-      return nullptr;
     }
     if (!enabled) {
       return nullptr;
@@ -1904,8 +1904,9 @@ absl::StatusOr<std::unique_ptr<Stream>> CudaExecutor::CreateStream(
 
 absl::StatusOr<std::unique_ptr<CudaStream>> CudaExecutor::CreateStream(
     std::optional<std::variant<StreamPriority, int>> priority,
-    CudaStreamType type) {
-  ABSL_ASSIGN_OR_RETURN(auto stream, CudaStream::Create(this, priority, type));
+    CudaStreamType type, const GreenContext* green_context) {
+  ABSL_ASSIGN_OR_RETURN(auto stream,
+                   CudaStream::Create(this, priority, type, green_context));
   absl::MutexLock l(alive_gpu_streams_mu_);
   alive_gpu_streams_[stream->stream_handle()] = stream.get();
   return std::move(stream);

@@ -38,7 +38,7 @@ limitations under the License.
 #include "xla/literal.h"
 #include "xla/pjrt/async_work_runner.h"
 #include "xla/pjrt/cpu/cpu_device_memory.h"
-#include "xla/pjrt/cpu/cpu_event.h"
+#include "xla/pjrt/cpu_event.h"
 #include "xla/pjrt/pjrt_client.h"
 #include "xla/pjrt/transpose.h"
 #include "xla/shape.h"

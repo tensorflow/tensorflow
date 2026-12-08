@@ -16,6 +16,7 @@
 
 import numpy as np
 
+from tensorflow.python.eager import backprop
 from tensorflow.python.eager import context
 from tensorflow.python.eager import def_function
 from tensorflow.python.framework import constant_op
@@ -348,37 +349,62 @@ class BatchNormalizationTest(test.TestCase):
         (1, 3),
         dtype=dtypes.float16,
         param_dtype=dtypes.float32,
-        atol=0.002,
+        atol=0.001,
     )
 
-  @test_util.run_v2_only
-  def testBatchNormKeepsOffsetForLargeConstantBatch(self):
-    """The offset must not be cancelled by `mean * inv`.
+  def testBatchNormBackwardDoesNotRetainExtraActivation(self):
+    """Backward pass must not retain an intermediate full-size activation.
 
-    Normalizing a constant batch makes the centered term zero, so the result
-    is exactly `offset`. The legacy `x * inv + (offset - mean * inv)` form,
-    kept for graphs built outside eager/tf.function, cancels `offset` once
-    `mean * inv` is much larger than `offset`.
+    Structural proxy: no gradient op may consume a full-size tensor produced
+    inside the `batchnorm` scope. Relies on fully static shapes.
     """
-    bn_fn = def_function.function(nn_impl.batch_normalization)
-    for dtype, magnitude in [
-        (dtypes.float16, 1e4),
-        (dtypes.bfloat16, 1e4),
-        (dtypes.float32, 1e8),
-        (dtypes.float64, 1e300),
-    ]:
-      x = constant_op.constant(magnitude, dtype=dtype, shape=[2, 2])
-      mean, variance = nn_impl.moments(x, [0, 1], keep_dims=True)
-      offset = constant_op.constant(5.0, dtype=dtype)
-      for fn in (nn_impl.batch_normalization, bn_fn):
-        bn = fn(x, mean, variance, offset, None, 1e-3)
-        self.assertEqual(dtype, bn.dtype)
-        self.assertAllClose(
-            self.evaluate(bn), np.full([2, 2], 5.0), rtol=1e-3, atol=1e-3
-        )
+    x_shape = [2, 4, 4, 3]
 
-  def testBatchNormV1GraphKeepsFoldableTopology(self):
-    """Graphs built outside eager/tf.function keep `Mul(x, inv)` first."""
+    with context.eager_mode():
+
+      @def_function.function
+      def step(x, mean, variance, offset, scale):
+        with backprop.GradientTape() as tape:
+          tape.watch([x, mean, variance, offset, scale])
+          y = nn_impl.batch_normalization(
+              x, mean, variance, offset, scale, 1e-3
+          )
+          loss = math_ops.reduce_sum(y)
+        return tape.gradient(loss, [x, mean, variance, offset, scale])
+
+      x = constant_op.constant(1.0, shape=x_shape, dtype=dtypes.float32)
+      mean = constant_op.constant([0.1, 0.2, 0.3], dtype=dtypes.float32)
+      variance = constant_op.constant([0.5, 1.0, 2.0], dtype=dtypes.float32)
+      offset = constant_op.constant([0.1, 0.2, 0.3], dtype=dtypes.float32)
+      scale = constant_op.constant([1.5, 2.5, 3.5], dtype=dtypes.float32)
+
+      concrete = step.get_concrete_function(x, mean, variance, offset, scale)
+      grad_ops = [
+          op
+          for op in concrete.graph.get_operations()
+          if op.name.startswith("gradient_tape/")
+      ]
+      self.assertNotEmpty(grad_ops)
+      batchnorm_ops = [
+          op
+          for op in concrete.graph.get_operations()
+          if op.name.startswith("batchnorm/")
+      ]
+      self.assertNotEmpty(batchnorm_ops)
+      retained_full_size_tensors = set()
+      for op in grad_ops:
+        for inp in op.inputs:
+          if inp.op.name.startswith("batchnorm/") and inp.shape == x.shape:
+            retained_full_size_tensors.add(inp.name)
+      retained_full_size_tensors = sorted(retained_full_size_tensors)
+      self.assertEmpty(
+          retained_full_size_tensors,
+          "Backward pass retained intermediate full-size activation tensor(s) "
+          f"from batchnorm: {retained_full_size_tensors}",
+      )
+
+  def testBatchNormGraphKeepsFoldableTopology(self):
+    """Graph keeps `AddV2(Mul(x, inv), Sub(offset, mean * inv))`."""
     with ops.Graph().as_default():
       x = array_ops.placeholder(dtypes.float32, shape=[2, 3])
       mean = constant_op.constant([1.0, 2.0, 3.0])

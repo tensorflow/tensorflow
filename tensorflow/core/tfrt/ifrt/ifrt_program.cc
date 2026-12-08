@@ -778,8 +778,7 @@ IfrtProgram::CreateExecutableSynchronously(
   return compiled;
 }
 
-absl::StatusOr<
-    tsl::Future<std::shared_ptr<const IfrtProgram::CompiledExecutable>>>
+absl::StatusOr<std::shared_ptr<const IfrtProgram::CompiledExecutable>>
 IfrtProgram::GetOrCompile(absl::Span<const DtypeAndShape> dtypes_and_shapes,
                           absl::Span<const int> variable_arg_indices) {
   using CompiledFuture = tsl::Future<std::shared_ptr<const CompiledExecutable>>;
@@ -787,11 +786,15 @@ IfrtProgram::GetOrCompile(absl::Span<const DtypeAndShape> dtypes_and_shapes,
   CompiledFuture future;
   mlir::OwningOpRef<mlir::ModuleOp> module_copy;
   {
-    absl::MutexLock lock(compile_mutex_);
+    absl::ReleasableMutexLock lock(compile_mutex_);
 
     const auto it = compiled_executables_.find(KeyView{dtypes_and_shapes});
     if (it != compiled_executables_.end()) {
-      return it->second;
+      // Another call compiled or is compiling these shapes. Wait for its
+      // result without holding the lock.
+      CompiledFuture existing = it->second;
+      lock.Release();
+      return existing.Await();
     }
 
     const bool xla_compilation_disabled =
@@ -883,13 +886,28 @@ IfrtProgram::GetOrCompile(absl::Span<const DtypeAndShape> dtypes_and_shapes,
   }();
 
   if (!compile.ok()) {
+    if (IsTransientCompilationError(compile.status())) {
+      // Drop the entry before fulfilling the promise, so that a later call
+      // compiles again instead of getting this failure.
+      absl::MutexLock lock(compile_mutex_);
+      compiled_executables_.erase(KeyView{dtypes_and_shapes});
+    }
     promise.Set(compile.status());
     return compile.status();
   }
-  promise.Set(*std::move(compile));
+  promise.Set(*compile);
+  return *std::move(compile);
+}
 
-  // Here is an immediate return as promise is already set.
-  return future;
+bool IsTransientCompilationError(const absl::Status& status) {
+  switch (status.code()) {
+    case absl::StatusCode::kCancelled:
+    case absl::StatusCode::kDeadlineExceeded:
+    case absl::StatusCode::kUnavailable:
+      return true;
+    default:
+      return false;
+  }
 }
 
 void IfrtProgram::Freeze() {

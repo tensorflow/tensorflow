@@ -16,13 +16,13 @@ limitations under the License.
 #include "xla/python/pjrt_ifrt/pjrt_compiler.h"
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <utility>
 #include <vector>
 
 #include "absl/base/nullability.h"
-#include "absl/functional/bind_front.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
@@ -32,6 +32,7 @@ limitations under the License.
 #include "xla/pjrt/pjrt_client.h"
 #include "xla/pjrt/pjrt_compiler.h"
 #include "xla/pjrt/pjrt_executable.h"
+#include "xla/pjrt/pjrt_relocatable.h"
 #include "xla/python/ifrt/compiler.h"
 #include "xla/python/ifrt/device.h"
 #include "xla/python/ifrt/device_list.h"
@@ -51,12 +52,12 @@ limitations under the License.
 namespace xla {
 namespace ifrt {
 
-char PjRtCompiler::ID = 0;
+namespace {
 
 // Translates IFRT device IDs to PjRt global device IDs in place. When an error
 // occurs, `options` may have invalid device IDs.
-static absl::Status TranslateDeviceIds(PjRtClient* client,
-                                       xla::CompileOptions& options) {
+absl::Status TranslateDeviceIds(PjRtClient* client,
+                                xla::CompileOptions& options) {
   if (options.executable_build_options.device_ordinal() != -1) {
     ABSL_ASSIGN_OR_RETURN(auto pjrt_global_device_id,
                      client->GetGlobalDeviceId(DeviceId(
@@ -87,6 +88,50 @@ static absl::Status TranslateDeviceIds(PjRtClient* client,
   }
   return absl::OkStatus();
 }
+
+struct PreparedXlaCompile {
+  std::unique_ptr<XlaCompileOptions> options;
+  const PjRtTopology* topology;
+  xla::PjRtClient* compile_client;
+};
+
+absl::StatusOr<PreparedXlaCompile> PrepareXlaCompile(
+    PjRtClient* absl_nullable client, const Topology& topology,
+    std::unique_ptr<CompileOptions> options) {
+  ABSL_ASSIGN_OR_RETURN(auto xla_compile_options,
+                   GetXlaCompileOptions(std::move(options)));
+  if (!xla_compile_options->loaded_host_callbacks.empty()) {
+    return absl::InvalidArgumentError(
+        "loaded_host_callbacks cannot be passed to "
+        "Compile/CompileToRelocatable; pass them via XlaLoadOptions to "
+        "Client::Load instead.");
+  }
+  const auto* pjrt_topology = dyn_cast<PjRtTopology>(&topology);
+  if (pjrt_topology == nullptr) {
+    return absl::InvalidArgumentError("PjRtCompiler requires a PjRtTopology");
+  }
+
+  // Only translate device IDs when the client is present and the compile
+  // options contain a device list referencing this client's devices.
+  // When cross-compiling, the caller passes an empty device list because
+  // device IDs belong to the target topology, not this client.
+  if (client != nullptr && xla_compile_options->devices) {
+    ABSL_RETURN_IF_ERROR(
+        TranslateDeviceIds(client, xla_compile_options->compile_options));
+  }
+
+  xla::PjRtClient* compile_client = nullptr;
+  if (client != nullptr && client->pjrt_client()->platform_id() ==
+                               pjrt_topology->description()->platform_id()) {
+    compile_client = client->pjrt_client();
+  }
+  return PreparedXlaCompile{std::move(xla_compile_options), pjrt_topology,
+                            compile_client};
+}
+
+}  // namespace
+
+char PjRtCompiler::ID = 0;
 
 PjRtCompiler::PjRtCompiler(PjRtClient* absl_nullable client)
     : client_(client) {}
@@ -123,26 +168,10 @@ tsl::Future<LoadedExecutableRef> PjRtCompiler::CompileAndLoad(
 tsl::Future<ExecutableRef> PjRtCompiler::Compile(
     std::unique_ptr<Program> program, const Topology& topology,
     std::unique_ptr<CompileOptions> options) {
-  ABSL_ASSIGN_OR_RETURN(auto xla_compile_options,
-                   GetXlaCompileOptions(std::move(options)));
-  if (!xla_compile_options->loaded_host_callbacks.empty()) {
-    return absl::InvalidArgumentError(
-        "loaded_host_callbacks cannot be passed to Compiler::Compile; pass "
-        "them via XlaLoadOptions to Client::Load instead.");
-  }
-  const auto* pjrt_topology = dyn_cast<PjRtTopology>(&topology);
-  if (pjrt_topology == nullptr) {
-    return absl::InvalidArgumentError("PjRtCompiler requires a PjRtTopology");
-  }
-
-  // Only translate device IDs when the client is present and the compile
-  // options contain a device list referencing this client's devices.
-  // When cross-compiling, the caller passes an empty device list because
-  // device IDs belong to the target topology, not this client.
-  if (client_ != nullptr && xla_compile_options->devices) {
-    ABSL_RETURN_IF_ERROR(
-        TranslateDeviceIds(client_, xla_compile_options->compile_options));
-  }
+  ABSL_ASSIGN_OR_RETURN(PreparedXlaCompile prepared,
+                   PrepareXlaCompile(client_, topology, std::move(options)));
+  auto& xla_compile_options = prepared.options;
+  const PjRtTopology* pjrt_topology = prepared.topology;
 
   if (xla_compile_options->entrypoint_relocatable != nullptr) {
     if (program != nullptr) {
@@ -179,14 +208,60 @@ tsl::Future<ExecutableRef> PjRtCompiler::Compile(
   std::unique_ptr<HloProgram> xla_program =
       cast<HloProgram>(std::move(program));
 
-  xla::PjRtClient* compile_client =
-      client_ != nullptr ? client_->pjrt_client() : nullptr;
-
   return PjRtExecutable::Create(
       std::move(*xla_program).ToMaybeOwningMlirModule(),
       std::move(xla_compile_options->compile_options),
-      *pjrt_topology->description(), compile_client,
+      *pjrt_topology->description(), prepared.compile_client,
       std::move(xla_compile_options->outputs_bundle_slice_sizes));
+}
+
+absl::StatusOr<std::unique_ptr<xla::PjRtRelocatable>>
+PjRtCompiler::CompileToRelocatable(std::unique_ptr<Program> program,
+                                   const Topology& topology,
+                                   std::unique_ptr<CompileOptions> options,
+                                   absl::string_view name, bool is_entrypoint) {
+  ABSL_ASSIGN_OR_RETURN(PreparedXlaCompile prepared,
+                   PrepareXlaCompile(client_, topology, std::move(options)));
+  auto& xla_compile_options = prepared.options;
+  const PjRtTopology* pjrt_topology = prepared.topology;
+
+  if (xla_compile_options->entrypoint_relocatable != nullptr ||
+      !xla_compile_options->dependent_relocatables.empty()) {
+    return absl::InvalidArgumentError(
+        "PjRtCompiler::CompileToRelocatable does not accept relocatables.");
+  }
+  if (xla_compile_options->outputs_bundle_slice_sizes.has_value()) {
+    return absl::InvalidArgumentError(
+        "PjRtCompiler::CompileToRelocatable does not accept "
+        "outputs_bundle_slice_sizes.");
+  }
+  if (!isa_and_nonnull<HloProgram>(program.get())) {
+    return absl::InvalidArgumentError("PjRtCompiler requires an HloProgram");
+  }
+  std::unique_ptr<HloProgram> xla_program =
+      cast<HloProgram>(std::move(program));
+
+  absl::StatusOr<xla::PjRtCompiler*> pjrt_compiler =
+      xla::GetPjRtCompiler(*pjrt_topology->description());
+  if (!pjrt_compiler.ok()) {
+    if (absl::IsNotFound(pjrt_compiler.status())) {
+      return absl::UnimplementedError(
+          absl::StrCat("CompileToRelocatable failed to get PjRtCompiler: ",
+                       pjrt_compiler.status().message()));
+    }
+    return pjrt_compiler.status();
+  }
+  xla::PjRtPhaseCompiler* phase_compiler = (*pjrt_compiler)->AsPhaseCompiler();
+  if (phase_compiler == nullptr) {
+    return absl::UnimplementedError(absl::StrCat(
+        "Compiler for platform ", pjrt_topology->description()->platform_name(),
+        " does not implement PjRtPhaseCompiler."));
+  }
+  return phase_compiler->CompileToRelocatable(
+      std::move(xla_compile_options->compile_options),
+      std::move(*xla_program).ToMaybeOwningMlirModule(),
+      *pjrt_topology->description(), name, is_entrypoint,
+      prepared.compile_client);
 }
 
 tsl::Future<LoadedExecutableRef> PjRtCompiler::DeserializeLoadedExecutable(
@@ -207,7 +282,7 @@ tsl::Future<LoadedExecutableRef> PjRtCompiler::DeserializeLoadedExecutable(
       auto common_metadata_and_serialized_pjrt_executable,
       PjRtExecutable::CommonMetadata::Deserialize(
           serialized,
-          absl::bind_front(&PjRtCompiler::IsExecutableVersionCompatible, this),
+          std::bind_front(&PjRtCompiler::IsExecutableVersionCompatible, this),
           *xla_deserialize_options));
 
   ABSL_ASSIGN_OR_RETURN(auto pjrt_loaded_executable,

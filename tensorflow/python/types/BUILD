@@ -13,7 +13,7 @@
 # limitations under the License.
 # ==============================================================================
 
-load("//tensorflow:pytype.default.bzl", "pytype_strict_library")
+load("@xla//third_party/rules_python/python:py_library.bzl", "py_library")
 
 package(
     # copybara:uncomment default_applicable_licenses = ["//tensorflow:license"],
@@ -22,12 +22,13 @@ package(
 
 # Important: this is a leaf library. It may not have any new dependencies inside TF proper.
 # The sole exception is tf_export, to allow exporting symbols into the public namespace.
-pytype_strict_library(
+py_library(
     name = "core",
     srcs = [
         "__init__.py",
         "core.py",
     ],
+    type_checking = True,
     visibility = ["//tensorflow:__subpackages__"],
     deps = [
         ":doc_typealias",
@@ -38,18 +39,20 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "data",
     srcs = ["data.py"],
+    type_checking = True,
     visibility = [
         "//tensorflow:__subpackages__",
     ],
     deps = ["//tensorflow/python/util:tf_export"],
 )
 
-pytype_strict_library(
+py_library(
     name = "distribute",
     srcs = ["distribute.py"],
+    type_checking = True,
     visibility = [
         "//tensorflow:__subpackages__",
     ],
@@ -59,17 +62,19 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "internal",
     srcs = ["internal.py"],
+    type_checking = True,
     visibility = [
         "//tensorflow:__subpackages__",
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "trace",
     srcs = ["trace.py"],
+    type_checking = True,
     visibility = [
         "//tensorflow:__subpackages__",
     ],
@@ -81,11 +86,12 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "doc_typealias",
     srcs = [
         "doc_typealias.py",
     ],
+    type_checking = True,
     visibility = [
         "//tensorflow:__subpackages__",
     ],

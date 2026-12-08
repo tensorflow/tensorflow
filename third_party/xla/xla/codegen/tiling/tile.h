@@ -19,6 +19,7 @@ limitations under the License.
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <ostream>
 #include <string>
 #include <utility>
@@ -74,20 +75,22 @@ class TilingSpace;
 // masked.
 //
 // Expressions for offset, size, stride and upper bound are SymbolicExpr
-// functions. The TilingSpace keeps track of all dimensions and symbols we use
-// in the expressions and allows to create a consistent mapping from dimensions
-// and runtime variables to symbolic expression dimensions and symbols.
+// functions over variables defined by TilingSpace. For a TilingSpace with
+// D = num_dimensions() (all parallel, sequential, and replica dimensions in
+// TilingSpace::dimensions() order) and R = num_rt_vars(), the flat variable IDs
+// are laid out as:
+//   - [0, D)          dimensions: tile IDs (tid_0 .. tid_{D-1})
+//   - [D, 2*D)        symbols:    tile sizes (ts_0 .. ts_{D-1})
+//   - [2*D, 2*D + R)  symbols:    runtime variables (rt_0 .. rt_{R-1})
 //
-// N.B.! not all of the symbols that the TilingSpace defines are used in
-// every expression. That depends on the position of the instruction in
-// the graph and the traversal path that we took.
-// Number of dimensions equals to the number of dimensions of the instruction
-// output, parallel dimensions the corresponding root instruction are followed
-// by sequential dimensions.
+// After TilingSpace::AssignTileSizes, tile-size symbols are replaced with
+// constants.
 //
-// Symbols are:
-//  - tile sizes of all dimensions, followed by
-//  - runtime variables.
+// Example: a fusion with a 2D dot (parallel dims M, N; sequential contracting
+// dim K) and one dynamic-slice offset (rt_0) has D = 3, R = 1:
+//   - variable IDs 0, 1, 2: tid_0 (M), tid_1 (N), tid_2 (K)
+//   - variable IDs 3, 4, 5: ts_0 (M),  ts_1 (N),  ts_2 (K)
+//   - variable ID  6:       rt_0 (dynamic-slice offset)
 struct DimTile {
   friend bool operator==(const DimTile&, const DimTile&) = default;
 
@@ -266,9 +269,21 @@ DimTile GetFullDimTile(int64_t dim_size, mlir::MLIRContext* ctx);
 DimTile GetDefaultDimTile(TiledDimId id, SymbolicExpr tile_size,
                           int64_t dim_size);
 
+// Converts a `Tile` symbolic expression (flat variable IDs are laid out
+// as [tid_0..tid_{D-1}, ts_0..ts_{D-1}, rt_0..rt_{R-1}] with D =
+// `tiling_space.num_dimensions()`) into a tile-size expression with 0-based
+// variable IDs `0..D-1` matching `DimensionInfo::id`, as expected by
+// `TilingSpace::AddConstraint`.
+//
+// Returns `std::nullopt` if `expr` is null or depends on any variable other
+// than tile sizes (i.e. tile IDs or runtime variables).
+std::optional<SymbolicExpr> ConvertTileExprToTileSizeExpr(
+    SymbolicExpr expr, const TilingSpace& tiling_space);
+
 }  // namespace xla::gpu
 
 namespace xla {
+using ::xla::gpu::ConvertTileExprToTileSizeExpr;
 using ::xla::gpu::DimTile;
 using ::xla::gpu::GetDefaultDimTile;
 using ::xla::gpu::GetFullDimTile;

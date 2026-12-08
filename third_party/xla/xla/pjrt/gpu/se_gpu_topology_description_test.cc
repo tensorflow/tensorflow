@@ -26,6 +26,7 @@ limitations under the License.
 #include "absl/status/status_matchers.h"
 #include "xla/layout.h"
 #include "xla/layout_util.h"
+#include "xla/pjrt/host_memory_spaces.h"
 #include "xla/pjrt/pjrt_common.h"
 #include "xla/pjrt/pjrt_compiler.h"
 #include "xla/pjrt/pjrt_device_description.h"
@@ -291,6 +292,29 @@ TEST(StreamExecutorGpuTopologyDescriptionTest,
                   topology_desc.GetDefaultMemorySpaceKindId(), shape,
                   &invalid_bits_layout),
               StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
+TEST(StreamExecutorGpuTopologyDescriptionTest, SwapMemorySpaceProperties) {
+  std::shared_ptr<xla::GpuTopology> gpu_topology =
+      std::make_shared<xla::GpuTopology>(
+          /*platform_version=*/"12.3", /*num_partitions=*/1,
+          /*num_hosts_per_partition=*/1, /*num_devices_per_host=*/1);
+  StreamExecutorGpuTopologyDescription topology_desc(
+      xla::CudaId(), xla::CudaName(), gpu_topology);
+
+  EXPECT_FALSE(topology_desc.IsMemorySpaceOnCpu(SwapMemorySpace::kKindId));
+
+  const Shape shape = ShapeUtil::MakeShape(S4, {2, 4});
+  const Layout custom_layout = LayoutUtil::MakeLayout({0, 1});
+  ASSERT_OK_AND_ASSIGN(Shape swap_shape,
+                       topology_desc.MakeCanonicalShapeForMemorySpace(
+                           SwapMemorySpace::kKindId, shape, &custom_layout));
+  ASSERT_OK_AND_ASSIGN(
+      Shape pinned_shape,
+      topology_desc.MakeCanonicalShapeForMemorySpace(
+          PinnedHostMemorySpace::kKindId, shape, &custom_layout));
+  EXPECT_EQ(swap_shape, pinned_shape);
+  EXPECT_EQ(swap_shape.layout().memory_space(), Layout::kHostMemorySpace);
 }
 
 }  // namespace

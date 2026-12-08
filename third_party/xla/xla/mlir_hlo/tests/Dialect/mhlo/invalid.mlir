@@ -259,3 +259,15 @@ func.func @scan_dim_out_of_bounds_output(%input: tensor<10x10xf32>, %init: tenso
   } : (tensor<10x10xf32>, tensor<f32>) -> (tensor<10x10xf32>, tensor<f32>)
   func.return %0#0 : tensor<10x10xf32>
 }
+
+// -----
+
+func.func @scan_output_rank_less_than_scan_dim(%input: tensor<2x4xf32>, %init: tensor<f32>) -> (tensor<4xf32>, tensor<f32>) {
+  // expected-error @+2 {{'mhlo.scan' op failed to infer returned types}}
+  // expected-error @+1 {{scan dimension is out of bounds for terminator operand 0}}
+  %0:2 = mhlo.scan (%input) inits (%init) dimension=1 {
+  ^bb0(%input0: tensor<2xf32>, %carry0: tensor<f32>):
+    mhlo.return %carry0, %carry0 : tensor<f32>, tensor<f32>
+  } : (tensor<2x4xf32>, tensor<f32>) -> (tensor<4xf32>, tensor<f32>)
+  func.return %0#0, %0#1 : tensor<4xf32>, tensor<f32>
+}

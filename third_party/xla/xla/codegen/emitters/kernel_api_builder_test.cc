@@ -16,6 +16,8 @@ limitations under the License.
 #include "xla/codegen/emitters/kernel_api_builder.h"
 
 #include <memory>
+#include <utility>
+#include <vector>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
@@ -25,11 +27,13 @@ limitations under the License.
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialectDecl.h"
 #include "mlir/IR/AffineExpr.h"
+#include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/Location.h"
 #include "mlir/IR/MLIRContext.h"
 #include "mlir/IR/OwningOpRef.h"
 #include "xla/codegen/emitters/ir/xla_ops.h"
+#include "xla/codegen/emitters/kernel_arguments.h"
 #include "xla/codegen/kernel_spec.h"
 #include "xla/hlo/analysis/alias_info.h"
 #include "xla/hlo/analysis/hlo_ordering.h"
@@ -178,6 +182,102 @@ TEST_F(KernelApiBuilderTest, PartiallyOverlappingSlicesSetAliasedAttribute) {
   EXPECT_NE(entry_func.getArgAttr(0, kXlaAliasedAttr), nullptr);
   EXPECT_NE(entry_func.getArgAttr(0, kXlaInvariantAttr), nullptr);
   EXPECT_NE(entry_func.getArgAttr(1, kXlaAliasedAttr), nullptr);
+}
+
+TEST_F(KernelApiBuilderTest, EmitKernelApiFromPrebuiltKernelArguments) {
+  Shape shape = ShapeUtil::MakeShape(U64, {2});
+  BufferAllocation state_alloc(/*index=*/0, /*size=*/16, /*color=*/0);
+  BufferAllocation out_alloc(/*index=*/1, /*size=*/16, /*color=*/0);
+  BufferAllocation::Slice state_slice(&state_alloc, 0, 16);
+  BufferAllocation::Slice out_slice(&out_alloc, 0, 16);
+
+  KernelArgument read_only_in(shape, out_slice);
+  read_only_in.set_slice_index(0);
+  read_only_in.set_alignment(16);
+  read_only_in.set_written(false);
+  read_only_in.set_aliased(false);
+  read_only_in.set_invariant(true);
+
+  KernelArgument state_out(shape, state_slice);
+  state_out.set_slice_index(1);
+  state_out.set_alignment(256);
+  state_out.set_written(true);
+  state_out.set_aliased(true);
+  state_out.set_invariant(false);
+
+  KernelArgument unmanaged_buf(
+      shape, KernelArgument::UnmanagedOptions{
+                 /*alignment=*/0, /*written=*/false, /*aliased=*/false});
+
+  Shape empty_shape = ShapeUtil::MakeShape(U64, {0});
+  BufferAllocation empty_alloc(/*index=*/2, /*size=*/0, /*color=*/0);
+  KernelArgument zero_sized(empty_shape,
+                            BufferAllocation::Slice(&empty_alloc, 0, 0));
+  zero_sized.set_slice_index(2);
+  zero_sized.set_alignment(0);
+
+  std::vector<KernelArgument> raw_args = {read_only_in, state_out,
+                                          unmanaged_buf, zero_sized};
+  KernelArguments kernel_arguments(std::move(raw_args));
+
+  mlir::MLIRContext mlir_context;
+  mlir_context.loadDialect<mlir::func::FuncDialect, mlir::DLTIDialect,
+                           mlir::LLVM::LLVMDialect>();
+  mlir::OwningOpRef<mlir::ModuleOp> mlir_module =
+      llvm_ir::CreateMlirModuleOp(mlir::UnknownLoc::get(&mlir_context));
+  mlir::func::FuncOp entry_func =
+      EmitKernelApi(*mlir_module, kernel_arguments, {shape}, "prebuilt_entry");
+
+  ASSERT_EQ(entry_func.getNumArguments(), 4);
+  ASSERT_EQ(entry_func.getNumResults(), 1);
+  EXPECT_NE(entry_func->getAttr("xla.entry"), nullptr);
+
+  EXPECT_EQ(entry_func
+                .getArgAttrOfType<mlir::IntegerAttr>(
+                    0, mlir::LLVM::LLVMDialect::getAlignAttrName())
+                .getInt(),
+            16);
+  EXPECT_EQ(entry_func
+                .getArgAttrOfType<mlir::IntegerAttr>(
+                    0, mlir::LLVM::LLVMDialect::getDereferenceableAttrName())
+                .getInt(),
+            16);
+  EXPECT_EQ(entry_func.getArgAttr(0, kXlaAliasedAttr), nullptr);
+  EXPECT_NE(entry_func.getArgAttr(0, kXlaInvariantAttr), nullptr);
+
+  EXPECT_EQ(entry_func
+                .getArgAttrOfType<mlir::IntegerAttr>(
+                    1, mlir::LLVM::LLVMDialect::getAlignAttrName())
+                .getInt(),
+            256);
+  EXPECT_NE(entry_func.getArgAttr(1, kXlaAliasedAttr), nullptr);
+  EXPECT_EQ(entry_func.getArgAttr(1, kXlaInvariantAttr), nullptr);
+
+  // Unmanaged buffer with alignment == 0 omits slice_index and llvm.align while
+  // still deriving llvm.dereferenceable from dereferenceable_bytes().
+  EXPECT_EQ(entry_func.getArgAttr(2, "xla.slice_index"), nullptr);
+  EXPECT_EQ(
+      entry_func.getArgAttr(2, mlir::LLVM::LLVMDialect::getAlignAttrName()),
+      nullptr);
+  EXPECT_EQ(entry_func
+                .getArgAttrOfType<mlir::IntegerAttr>(
+                    2, mlir::LLVM::LLVMDialect::getDereferenceableAttrName())
+                .getInt(),
+            16);
+  EXPECT_EQ(entry_func.getArgAttr(2, kXlaAliasedAttr), nullptr);
+  EXPECT_NE(entry_func.getArgAttr(2, kXlaInvariantAttr), nullptr);
+
+  // Zero size slice with alignment == 0 omits both llvm.align and
+  // llvm.dereferenceable.
+  EXPECT_EQ(entry_func.getArgAttrOfType<mlir::IntegerAttr>(3, "xla.slice_index")
+                .getInt(),
+            2);
+  EXPECT_EQ(
+      entry_func.getArgAttr(3, mlir::LLVM::LLVMDialect::getAlignAttrName()),
+      nullptr);
+  EXPECT_EQ(entry_func.getArgAttr(
+                3, mlir::LLVM::LLVMDialect::getDereferenceableAttrName()),
+            nullptr);
 }
 
 }  // namespace

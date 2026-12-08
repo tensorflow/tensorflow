@@ -580,16 +580,23 @@ absl::Status PreparePublicApiWindowNonZeroOffset(
 absl::Status PublicApiGetWindowNonZeroOffset(
     ffi::BufferR1<U32> src, ffi::Result<ffi::BufferR1<U32>> dst,
     ffi::Communicator comm) {
-  constexpr size_t kExpectedOffset = sizeof(uint32_t);
-  const void* mid =
-      static_cast<const char*>(src.device_memory().opaque()) + kExpectedOffset;
   ABSL_ASSIGN_OR_RETURN(
-      ffi::WindowLookup lookup,
+      ffi::WindowLookup base_lookup,
+      comm.GetWindow(ffi::GroupMode::kFlattenedId, PublicApiReplicaGroups(),
+                     /*communication_id=*/0, src.device_memory().opaque()));
+  TF_RET_CHECK(base_lookup.window != nullptr);
+
+  constexpr size_t kOffsetDelta = sizeof(uint32_t);
+  const void* mid =
+      static_cast<const char*>(src.device_memory().opaque()) + kOffsetDelta;
+  ABSL_ASSIGN_OR_RETURN(
+      ffi::WindowLookup mid_lookup,
       comm.GetWindow(ffi::GroupMode::kFlattenedId, PublicApiReplicaGroups(),
                      /*communication_id=*/0, mid));
-  TF_RET_CHECK(lookup.window != nullptr);
-  TF_RET_CHECK(lookup.offset == kExpectedOffset)
-      << "Expected offset " << kExpectedOffset << ", got " << lookup.offset;
+  TF_RET_CHECK(mid_lookup.window == base_lookup.window);
+  TF_RET_CHECK(mid_lookup.offset == base_lookup.offset + kOffsetDelta)
+      << "Expected offset " << (base_lookup.offset + kOffsetDelta) << ", got "
+      << mid_lookup.offset;
   return absl::OkStatus();
 }
 }  // namespace

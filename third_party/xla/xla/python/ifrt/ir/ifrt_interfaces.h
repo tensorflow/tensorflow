@@ -53,11 +53,7 @@ struct IoAlias {
   int32_t input_index;
   int32_t output_index;
 
-  bool operator==(const IoAlias& other) const {
-    return input_index == other.input_index &&
-           output_index == other.output_index;
-  }
-  bool operator!=(const IoAlias& other) const { return !(*this == other); }
+  bool operator==(const IoAlias& other) const = default;
 };
 
 // Parses an `io_aliases` `mlir::ArrayAttr` (containing 2-element

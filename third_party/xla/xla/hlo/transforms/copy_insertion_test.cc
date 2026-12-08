@@ -4549,7 +4549,12 @@ ENTRY %main.13 (Arg_0.1: pred[], Arg_1.2: u8[300,451,3]) -> u8[300,451,3] {
   ASSERT_IS_OK(copy_insertion.Run(module.get()).status());
   VLOG(2) << module->ToString();
   HloInstruction* reverse = FindInstruction(module.get(), "reverse");
-  EXPECT_THAT(reverse->operand(0), op::Copy());
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloAliasAnalysis> alias_analysis,
+                       HloAliasAnalysis::Run(module.get(), &alias_info_));
+  EXPECT_NE(&alias_analysis->GetUniqueBufferAt(reverse),
+            &alias_analysis->GetUniqueBufferAt(reverse->operand(0)));
+  EXPECT_THAT(reverse->parent()->root_instruction()->operand(0),
+              op::Copy(op::Reverse()));
 }
 
 TEST_F(CopyInsertionTest, InputOutputAliasCopy) {
@@ -7350,6 +7355,162 @@ ENTRY main {
   EXPECT_TRUE(copy_remover.TryElideCopy(c_root));
   ASSERT_OK(c_root->ReplaceAllUsesWith(c_root->mutable_operand(0)));
   EXPECT_FALSE(copy_remover.TryElideCopy(FindInstruction(module.get(), "c2")));
+}
+
+TEST_F(CopyInsertionTest,
+       DoesNotElideAliasedParamCopyBeforeNonInPlaceInstruction) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule AliasedParamNonInPlace, is_scheduled=true,
+    input_output_alias={ {0}: (0, {}, may-alias) }
+
+ENTRY main {
+  p0 = f32[4,4]{1,0} parameter(0)
+  copy = f32[4,4]{1,0} copy(p0)
+  transpose = f32[4,4]{1,0} transpose(copy), dimensions={1,0}
+  ROOT tuple = (f32[4,4]{1,0}) tuple(transpose)
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloAliasAnalysis> alias_analysis,
+                       HloAliasAnalysis::Run(module.get(), &alias_info_));
+  SequentialHloOrdering ordering(module->schedule());
+  CopyRemover copy_remover(*module, *alias_analysis, &alias_info_, &ordering,
+                           /*execution_threads=*/{});
+  EXPECT_FALSE(
+      copy_remover.TryElideCopy(FindInstruction(module.get(), "copy")));
+}
+
+TEST_F(CopyInsertionTest,
+       DoesNotElideAliasedOutputCopyAfterNonInPlaceInstruction) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule AliasedOutputNonInPlace, is_scheduled=true,
+    input_output_alias={ {0}: (0, {}, may-alias) }
+
+ENTRY main {
+  p0 = f32[4,4]{1,0} parameter(0)
+  transpose = f32[4,4]{1,0} transpose(p0), dimensions={1,0}
+  copy = f32[4,4]{1,0} copy(transpose)
+  ROOT tuple = (f32[4,4]{1,0}) tuple(copy)
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloAliasAnalysis> alias_analysis,
+                       HloAliasAnalysis::Run(module.get(), &alias_info_));
+  SequentialHloOrdering ordering(module->schedule());
+  CopyRemover copy_remover(*module, *alias_analysis, &alias_info_, &ordering,
+                           /*execution_threads=*/{});
+  EXPECT_FALSE(
+      copy_remover.TryElideCopy(FindInstruction(module.get(), "copy")));
+}
+
+TEST_F(CopyInsertionTest, DoesNotElideCopyBeforeNonInPlaceWhileBodyOp) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule WhileBodyNonInPlace, is_scheduled=true
+
+cond {
+  cp = f32[4,4]{1,0} parameter(0)
+  ROOT done = pred[] constant(false)
+}
+
+body {
+  bp = f32[4,4]{1,0} parameter(0)
+  c_body = f32[4,4]{1,0} copy(bp)
+  ROOT transpose = f32[4,4]{1,0} transpose(c_body), dimensions={1,0}
+}
+
+ENTRY main {
+  p0 = f32[4,4]{1,0} parameter(0)
+  c_init = f32[4,4]{1,0} copy(p0)
+  ROOT loop = f32[4,4]{1,0} while(c_init), condition=cond, body=body
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloAliasAnalysis> alias_analysis,
+                       HloAliasAnalysis::Run(module.get(), &alias_info_));
+  SequentialHloOrdering ordering(module->schedule());
+  CopyRemover copy_remover(*module, *alias_analysis, &alias_info_, &ordering,
+                           /*execution_threads=*/{});
+  EXPECT_FALSE(
+      copy_remover.TryElideCopy(FindInstruction(module.get(), "c_body")));
+}
+
+TEST_F(CopyInsertionTest,
+       DoesNotElideCopyWhenInPlaceUserAlsoReadsSourceOperand) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule InPlaceUserAlsoReadsSource
+
+ENTRY main {
+  p0 = f32[4,4]{1,0} parameter(0)
+  c0 = s32[] constant(0)
+  copy = f32[4,4]{1,0} copy(p0)
+  ROOT dus = f32[4,4]{1,0} dynamic-update-slice(copy, p0, c0, c0)
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloAliasAnalysis> alias_analysis,
+                       HloAliasAnalysis::Run(module.get(), &alias_info_));
+  DependencyHloOrdering ordering(module.get());
+  CopyRemover copy_remover(*module, *alias_analysis, &alias_info_, &ordering,
+                           /*execution_threads=*/{});
+  EXPECT_FALSE(
+      copy_remover.TryElideCopy(FindInstruction(module.get(), "copy")));
+}
+
+TEST_F(CopyInsertionTest,
+       ElidesAliasedParamCopyBeforeInPlaceOpWithUnorderedReader) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule AliasedParamInPlaceUnorderedReader,
+    input_output_alias={ {0}: (0, {}, may-alias) }
+
+ENTRY main {
+  p0 = f32[4,4]{1,0} parameter(0)
+  copy = f32[4,4]{1,0} copy(p0)
+  reader = f32[4,4]{1,0} add(copy, copy)
+  neg = f32[4,4]{1,0} negate(copy)
+  ROOT tuple = (f32[4,4]{1,0}, f32[4,4]{1,0}) tuple(neg, reader)
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloAliasAnalysis> alias_analysis,
+                       HloAliasAnalysis::Run(module.get(), &alias_info_));
+  DependencyHloOrdering ordering(module.get());
+  CopyRemover copy_remover(*module, *alias_analysis, &alias_info_, &ordering,
+                           /*execution_threads=*/{});
+  EXPECT_TRUE(copy_remover.TryElideCopy(FindInstruction(module.get(), "copy")));
+  const HloInstruction* neg = FindInstruction(module.get(), "neg");
+  const HloInstruction* reader = FindInstruction(module.get(), "reader");
+  EXPECT_THAT(neg->control_predecessors(), ::testing::ElementsAre(reader));
+}
+
+TEST_F(CopyInsertionTest,
+       PostSchedulingCopyRemovalPreservesAliasedParamTransposeCopies) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule AliasedParamScheduledTransposes, is_scheduled=true,
+    input_output_alias={ {0}: (0, {}, may-alias), {1}: (1, {}, may-alias) }
+
+ENTRY main {
+  p0 = f32[4,4]{1,0} parameter(0)
+  p1 = f32[4,4]{1,0} parameter(1)
+  c0 = f32[4,4]{1,0} copy(p0)
+  t0 = f32[4,4]{1,0} transpose(c0), dimensions={1,0}
+  c1 = f32[4,4]{1,0} copy(p1)
+  t1 = f32[4,4]{1,0} transpose(c1), dimensions={1,0}
+  ROOT tuple = (f32[4,4]{1,0}, f32[4,4]{1,0}) tuple(t0, t1)
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  CopyInsertion copy_insertion(&alias_info_);
+  ASSERT_OK(copy_insertion.RemoveUnnecessaryCopies(module.get()));
+  EXPECT_EQ(FindInstruction(module.get(), "t0")->operand(0),
+            FindInstruction(module.get(), "c0"));
+  EXPECT_EQ(FindInstruction(module.get(), "t1")->operand(0),
+            FindInstruction(module.get(), "c1"));
 }
 
 }  // namespace

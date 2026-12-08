@@ -16,9 +16,9 @@
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
 load("@rules_python//python:proto.bzl", "py_proto_library")
 load("@xla//third_party/rules_python/python:py_library.bzl", "py_library")
-load("//tensorflow:pytype.default.bzl", "pytype_strict_contrib_test", "pytype_strict_library")
 load(
     "//tensorflow:tensorflow.bzl",
+    "py_test",
     "tf_cc_test",
     "tf_gen_op_wrapper_py",
 )
@@ -93,9 +93,10 @@ cc_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "calibration_algorithm",
     srcs = ["calibration_algorithm.py"],
+    type_checking = True,
     deps = [
         ":calibration_statistics_proto_py",
         "//tensorflow/compiler/mlir/quantization/stablehlo:quantization_config_proto_py",
@@ -103,9 +104,10 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_contrib_test(
+py_test(
     name = "calibration_algorithm_test",
     srcs = ["calibration_algorithm_test.py"],
+    type_checking = True,
     deps = [
         ":calibration_algorithm",
         ":calibration_statistics_proto_py",

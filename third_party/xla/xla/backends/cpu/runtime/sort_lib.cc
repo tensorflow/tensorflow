@@ -18,6 +18,7 @@ limitations under the License.
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <compare>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -421,20 +422,9 @@ class ZipIterator {
   friend bool operator==(const ZipIterator& a, const ZipIterator& b) {
     return a.key_ptr_ == b.key_ptr_;
   }
-  friend bool operator!=(const ZipIterator& a, const ZipIterator& b) {
-    return a.key_ptr_ != b.key_ptr_;
-  }
-  friend bool operator<(const ZipIterator& a, const ZipIterator& b) {
-    return a.key_ptr_ < b.key_ptr_;
-  }
-  friend bool operator>(const ZipIterator& a, const ZipIterator& b) {
-    return a.key_ptr_ > b.key_ptr_;
-  }
-  friend bool operator<=(const ZipIterator& a, const ZipIterator& b) {
-    return a.key_ptr_ <= b.key_ptr_;
-  }
-  friend bool operator>=(const ZipIterator& a, const ZipIterator& b) {
-    return a.key_ptr_ >= b.key_ptr_;
+  friend std::strong_ordering operator<=>(const ZipIterator& a,
+                                          const ZipIterator& b) {
+    return a.key_ptr_ <=> b.key_ptr_;
   }
 
   Key* key_ptr() const { return key_ptr_; }
@@ -521,8 +511,7 @@ void Sort2DSliceWithComparator(int64_t n, Key* keys, Value* values,
                                bool is_stable, LessThan* less_than) {
   auto comp = [&](const auto& a, const auto& b) -> bool {
     auto get_ptrs =
-        [](const auto& item) -> std::pair<const void*, const void*> {
-      using T = std::decay_t<decltype(item)>;
+        []<typename T>(const T& item) -> std::pair<const void*, const void*> {
       if constexpr (std::is_same_v<T, std::pair<Key, Value>>) {
         return {&item.first, &item.second};
       } else {
@@ -762,8 +751,7 @@ template <typename UIntKey, typename Value>
 void SortKeyValueSlice(int64_t n, UIntKey* keys, Value* values,
                        bool is_stable) {
   auto comp = [](const auto& a, const auto& b) -> bool {
-    auto get_key = [](const auto& item) -> UIntKey {
-      using T = std::decay_t<decltype(item)>;
+    auto get_key = []<typename T>(const T& item) -> UIntKey {
       if constexpr (std::is_same_v<T, std::pair<UIntKey, Value>>) {
         return item.first;
       } else {

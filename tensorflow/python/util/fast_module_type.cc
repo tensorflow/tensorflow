@@ -31,11 +31,19 @@ limitations under the License.
 
 namespace py = pybind11;
 
+#if PY_VERSION_HEX >= 0x030F0000
 #ifdef Py_GIL_DISABLED
-constexpr int PY_MODULE_TYPE_TP_BASIC_SIZE = 80;  // Under Python 3.13t
-#else                                             // Py_GIL_DISABLED
+constexpr int PY_MODULE_TYPE_TP_BASIC_SIZE = 120;  // Under Python 3.15t
+#else                                              // Py_GIL_DISABLED
+constexpr int PY_MODULE_TYPE_TP_BASIC_SIZE = 104;  // Under Python 3.15
+#endif                                             // Py_GIL_DISABLED
+#else  // PY_VERSION_HEX < 0x030F0000
+#ifdef Py_GIL_DISABLED
+constexpr int PY_MODULE_TYPE_TP_BASIC_SIZE = 80;  // Under Python 3.13t/3.14t
+#else   // Py_GIL_DISABLED
 constexpr int PY_MODULE_TYPE_TP_BASIC_SIZE = 56;
-#endif                                            // Py_GIL_DISABLED
+#endif  // Py_GIL_DISABLED
+#endif  // PY_VERSION_HEX >= 0x030F0000
 
 struct FastModuleObject {
   // A dummy array that ensures enough size is reserved for FastModuleObject,

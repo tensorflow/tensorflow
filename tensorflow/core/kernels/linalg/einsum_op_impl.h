@@ -60,6 +60,9 @@ using OperandLabelCounts = absl::InlinedVector<LabelCounts, 2UL>;
 using LabelToDimSizes = absl::InlinedVector<int64_t, 8UL>;
 
 struct EinsumHelper {
+  // Sentinel dimension size for an unrecorded named label.
+  static constexpr int64_t kUnrecordedDim = -1;
+
   // Insert new (unnamed) broadcasting labels at the location of ellipsis.
   static void InsertBroadcastLabels(int num_bcast_dims, int num_named_labels,
                                     int ellipsis_axis, Labels* labels,
@@ -82,7 +85,7 @@ struct EinsumHelper {
       LabelToDimSizes* label_to_dim_sizes) {
     const int64_t input_dim = input.dim_size(axis);
     // We know that label_to_dim_sizes has the size to accommodate named labels.
-    if (label_to_dim_sizes->at(label) != 0 &&
+    if (label_to_dim_sizes->at(label) != kUnrecordedDim &&
         label_to_dim_sizes->at(label) != input_dim) {
       return absl::InvalidArgumentError(absl::StrCat(
           "Expected dimension ", label_to_dim_sizes->at(label), " at axis ",
@@ -113,7 +116,7 @@ struct EinsumHelper {
     // among the broadcasting subshapes of the input.
     int max_bcast_dims = 0;
     const int num_named_labels = label_types->size();
-    label_to_dim_sizes->resize(num_named_labels);
+    label_to_dim_sizes->assign(num_named_labels, kUnrecordedDim);
     for (int i = 0; i < num_inputs; ++i) {
       Labels* labels = &(*input_labels)[i];
 

@@ -19,7 +19,10 @@ limitations under the License.
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <memory>
+#include <optional>
+#include <string>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -29,6 +32,7 @@ limitations under the License.
 #include "Eigen/Core"  // from @eigen_archive
 #include "flatbuffers/buffer.h"  // from @flatbuffers
 #include "flatbuffers/flatbuffer_builder.h"  // from @flatbuffers
+#include "flatbuffers/flexbuffers.h"  // from @flatbuffers
 #include "tensorflow/lite/builtin_ops.h"
 #include "tensorflow/lite/c/common.h"
 #include "tensorflow/lite/core/api/op_resolver.h"
@@ -2204,13 +2208,14 @@ TEST(MoeTest, SymmetricPerChannelAffineQuantizedInt8Moe) {
               kTfLiteOk);
   };
 
-  // Symmetric per-channel (`quantized_dim == 0`, `zp == 0`) is delegated.
-  {
+  // Per-channel affine (`quantized_dim == 0`), both symmetric (`zp == 0`) and
+  // asymmetric (`zp == 2`), is delegated and matches reference output.
+  for (int64_t zp : {0, 2}) {
     std::vector<uint8_t> model_buf;
     std::unique_ptr<FlatBufferModel> fb;
     Interpreter::TfLiteDelegatePtr delegate(nullptr, nullptr);
     std::unique_ptr<Interpreter> interpreter;
-    build_and_try_delegate(/*quantized_dim=*/0, /*zp_val=*/0, &model_buf, &fb,
+    build_and_try_delegate(/*quantized_dim=*/0, /*zp_val=*/zp, &model_buf, &fb,
                            &interpreter, &delegate);
     ASSERT_EQ(interpreter->execution_plan().size(), 1u);
     const auto* n0 =
@@ -2230,28 +2235,49 @@ TEST(MoeTest, SymmetricPerChannelAffineQuantizedInt8Moe) {
                 ei.size() * sizeof(int32_t));
     ASSERT_EQ(interpreter->Invoke(), kTfLiteOk);
 
+    auto dequant_with_zp = [&](const std::vector<int8_t>& q,
+                               const std::vector<float>& scales, int d_out,
+                               int d_in) {
+      std::vector<float> out(q.size());
+      for (int o = 0; o < d_out; ++o) {
+        for (int e = 0; e < E; ++e) {
+          for (int i = 0; i < d_in; ++i) {
+            const int idx = (o * E + e) * d_in + i;
+            out[idx] = (static_cast<float>(q[idx]) - static_cast<float>(zp)) *
+                       scales[o];
+          }
+        }
+      }
+      return out;
+    };
+    const std::vector<float> wg_ref =
+        dequant_with_zp(w_gate_q, g_scales, D_mid, D_in);
+    const std::vector<float> wu_ref =
+        dequant_with_zp(w_up_q, u_scales, D_mid, D_in);
+    const std::vector<float> wd_ref =
+        dequant_with_zp(w_down_q, d_scales, D_in, D_mid);
     std::vector<float> expected(B * N * D_in);
     RunReferenceMoe(B, N, D_in, D_mid, E, K, tokens.data(), rw.data(),
-                    ei.data(), w_gate_ref.data(), w_up_ref.data(),
-                    w_down_ref.data(), out_scale.data(), out_scale.size(),
-                    expected.data());
+                    ei.data(), wg_ref.data(), wu_ref.data(), wd_ref.data(),
+                    out_scale.data(), out_scale.size(), expected.data());
     float max_abs = 0.0f;
     for (float v : expected) max_abs = std::max(max_abs, std::abs(v));
     ASSERT_GT(max_abs, 1e-3f);
     const float* actual = interpreter->typed_tensor<float>(7);
     for (int i = 0; i < B * N * D_in; ++i) {
-      EXPECT_NEAR(actual[i], expected[i], 0.02f * max_abs) << "at " << i;
+      EXPECT_NEAR(actual[i], expected[i], 0.02f * max_abs)
+          << "at " << i << " (zp=" << zp << ")";
     }
   }
 
-  // Non-zero affine zero points and `quantized_dimension == 1` are rejected.
-  for (auto [q_dim, zp] :
-       {std::pair<int, int64_t>{0, 2}, std::pair<int, int64_t>{1, 0}}) {
+  // `quantized_dimension == 1` is rejected.
+  {
     std::vector<uint8_t> model_buf;
     std::unique_ptr<FlatBufferModel> fb;
     Interpreter::TfLiteDelegatePtr delegate(nullptr, nullptr);
     std::unique_ptr<Interpreter> interpreter;
-    build_and_try_delegate(q_dim, zp, &model_buf, &fb, &interpreter, &delegate);
+    build_and_try_delegate(/*quantized_dim=*/1, /*zp_val=*/0, &model_buf, &fb,
+                           &interpreter, &delegate);
     ASSERT_EQ(interpreter->execution_plan().size(), 1u);
     const auto* n0 =
         interpreter->node_and_registration(interpreter->execution_plan()[0]);
@@ -2852,8 +2878,7 @@ TEST(MoeTest, UnquantizedInt8WeightsFallback) {
     }
   };
 
-  for (auto [legacy_scale, legacy_zp] : {std::pair<float, int64_t>{0.0f, 0},
-                                         std::pair<float, int64_t>{0.1f, 3}}) {
+  for (auto [legacy_scale, legacy_zp] : {std::pair<float, int64_t>{0.0f, 0}}) {
     flatbuffers::FlatBufferBuilder builder;
     std::vector<flatbuffers::Offset<Tensor>> tensors;
     std::vector<flatbuffers::Offset<Buffer>> buffers;
@@ -3426,6 +3451,1296 @@ TEST(MoeTest, BlockwiseBroadcastZeroPoints) {
     for (int i = 0; i < B * N * D_in; ++i) {
       EXPECT_NEAR(actual[i], expected_out[i], 0.02f * max_abs) << "at " << i;
     }
+  }
+}
+
+TEST(MoeTest, BlockwiseQuantizationV2Moe) {
+  const int B = 1, N = 2, D_in = 32, D_mid = 64, E = 4, K = 2;
+  const std::vector<int32_t> tokens_shape = {B, N, D_in};
+  const std::vector<int32_t> rw_shape = {B, N, K};
+  const std::vector<int32_t> ei_shape = {B, N, K};
+  const std::vector<int32_t> wg_shape = {D_mid, E, 1, D_in};
+  const std::vector<int32_t> wd_shape = {D_in, E, 1, D_mid};
+  const std::vector<int32_t> s_shape = {1, 1, 1, E};
+
+  const std::vector<int8_t> wg_data =
+      MakeQuantizedWeights(D_mid * E * D_in, /*seed=*/11, TensorType_INT8);
+  const std::vector<int8_t> wu_data =
+      MakeQuantizedWeights(D_mid * E * D_in, /*seed=*/12, TensorType_INT8);
+  const std::vector<int8_t> wd_data =
+      MakeQuantizedWeights(D_in * E * D_mid, /*seed=*/13, TensorType_INT8);
+  const std::vector<float> out_scales(E, 1.0f);
+
+  // Test both sub-K blockwise (`sub_k == true`) and full-K per-(expert,
+  // channel) (`sub_k == false`) BlockwiseQuantizationV2 with fractional float
+  // zero points.
+  for (bool sub_k : {true, false}) {
+    const int g_block = sub_k ? 16 : D_in;
+    const int d_block = sub_k ? 16 : D_mid;
+    const int g_k_blocks = D_in / g_block;
+    const int d_k_blocks = D_mid / d_block;
+    const std::vector<int32_t> sg_shape = {D_mid, E, 1, g_k_blocks};
+    const std::vector<int32_t> sd_shape = {D_in, E, 1, d_k_blocks};
+
+    std::vector<float> g_scales(D_mid * E * g_k_blocks);
+    std::vector<float> d_scales(D_in * E * d_k_blocks);
+    std::vector<float> g_zp(g_scales.size());
+    std::vector<float> d_zp(d_scales.size());
+    for (size_t i = 0; i < g_scales.size(); ++i) {
+      g_scales[i] = 0.015f + 0.003f * static_cast<float>(i % 7);
+      g_zp[i] = -1.25f + 0.5f * static_cast<float>(i % 6);
+    }
+    for (size_t i = 0; i < d_scales.size(); ++i) {
+      d_scales[i] = 0.015f + 0.003f * static_cast<float>((i + 3) % 7);
+      d_zp[i] = -1.25f + 0.5f * static_cast<float>((i + 2) % 6);
+    }
+
+    flatbuffers::FlatBufferBuilder builder;
+    std::vector<flatbuffers::Offset<Tensor>> tensors;
+    std::vector<flatbuffers::Offset<Buffer>> buffers;
+    buffers.push_back(CreateBufferDirect(builder));
+    auto add_buffer = [&](const void* data, size_t bytes) -> int {
+      int id = buffers.size();
+      buffers.push_back(CreateBuffer(
+          builder,
+          builder.CreateVector(reinterpret_cast<const uint8_t*>(data), bytes)));
+      return id;
+    };
+
+    const int tokens_id = tensors.size();
+    tensors.push_back(CreateTensorDirect(builder, &tokens_shape,
+                                         TensorType_FLOAT32, 0, "tokens"));
+    const int rw_id = tensors.size();
+    tensors.push_back(
+        CreateTensorDirect(builder, &rw_shape, TensorType_FLOAT32, 0, "rw"));
+    const int ei_id = tensors.size();
+    tensors.push_back(
+        CreateTensorDirect(builder, &ei_shape, TensorType_INT32, 0, "ei"));
+
+    auto add_weight_v2 = [&](const std::vector<int32_t>& w_shape,
+                             const std::vector<int8_t>& w_data,
+                             const std::vector<int32_t>& p_shape,
+                             const std::vector<float>& scales,
+                             const std::vector<float>& zps, int k_block,
+                             const char* name) -> int {
+      const int w_id = tensors.size();
+      const int scale_id = w_id + 1;
+      const int zp_id = w_id + 2;
+      const std::vector<int32_t> block_shape = {1, 1, 1, k_block};
+      auto bqv2 = CreateBlockwiseQuantizationDirect(
+          builder, scale_id, zp_id, /*block_size=*/0, &block_shape);
+      auto q = CreateQuantizationParameters(
+          builder, 0, 0, 0, 0, QuantizationDetails_BlockwiseQuantization,
+          bqv2.Union(), 0);
+      tensors.push_back(CreateTensorDirect(
+          builder, &w_shape, TensorType_INT8,
+          add_buffer(w_data.data(), w_data.size()), name, q));
+      tensors.push_back(CreateTensorDirect(
+          builder, &p_shape, TensorType_FLOAT32,
+          add_buffer(scales.data(), scales.size() * sizeof(float))));
+      tensors.push_back(CreateTensorDirect(
+          builder, &p_shape, TensorType_FLOAT32,
+          add_buffer(zps.data(), zps.size() * sizeof(float))));
+      return w_id;
+    };
+
+    const int wg_id = add_weight_v2(wg_shape, wg_data, sg_shape, g_scales, g_zp,
+                                    g_block, "wg");
+    const int wu_id = add_weight_v2(wg_shape, wu_data, sg_shape, g_scales, g_zp,
+                                    g_block, "wu");
+    const int wd_id = add_weight_v2(wd_shape, wd_data, sd_shape, d_scales, d_zp,
+                                    d_block, "wd");
+    const int scale_id = tensors.size();
+    tensors.push_back(CreateTensorDirect(
+        builder, &s_shape, TensorType_FLOAT32,
+        add_buffer(out_scales.data(), out_scales.size() * sizeof(float)),
+        "scale"));
+    const int out_id = tensors.size();
+    tensors.push_back(CreateTensorDirect(builder, &tokens_shape,
+                                         TensorType_FLOAT32, 0, "out"));
+
+    std::vector<uint8_t> empty_attrs;
+    auto comp_opts = CreateStableHLOCompositeOptionsDirect(
+        builder, "odml.moe_experts", 0, &empty_attrs);
+    std::vector<flatbuffers::Offset<OperatorCode>> opcodes = {
+        CreateOperatorCode(
+            builder,
+            static_cast<int8_t>(
+                BuiltinOperator_PLACEHOLDER_FOR_GREATER_OP_CODES),
+            0, 1, BuiltinOperator_STABLEHLO_COMPOSITE)};
+    std::vector<int32_t> op_in = {tokens_id, rw_id, ei_id,   wg_id,
+                                  wu_id,     wd_id, scale_id};
+    std::vector<int32_t> op_out = {out_id};
+    std::vector<int32_t> sg_in = {tokens_id, rw_id, ei_id};
+    std::vector<flatbuffers::Offset<Operator>> ops = {CreateOperator(
+        builder, 0, builder.CreateVector(op_in), builder.CreateVector(op_out),
+        BuiltinOptions_NONE, 0, 0, CustomOptionsFormat_FLEXBUFFERS, 0, 0, 0, 0,
+        BuiltinOptions2_StableHLOCompositeOptions, comp_opts.Union())};
+    std::vector<flatbuffers::Offset<SubGraph>> subgraphs = {
+        CreateSubGraphDirect(builder, &tensors, &sg_in, &op_out, &ops)};
+    FinishModelBuffer(builder, CreateModelDirect(builder, 3, &opcodes,
+                                                 &subgraphs, "m", &buffers));
+
+    std::vector<uint8_t> model_buf(
+        builder.GetBufferPointer(),
+        builder.GetBufferPointer() + builder.GetSize());
+    std::unique_ptr<FlatBufferModel> fb = FlatBufferModel::BuildFromBuffer(
+        reinterpret_cast<const char*>(model_buf.data()), model_buf.size());
+    ASSERT_NE(fb, nullptr);
+    TfLiteRegistration dummy_reg{};
+    SingleOpResolver resolver(BuiltinOperator_STABLEHLO_COMPOSITE, &dummy_reg);
+    TfLiteYNNPackDelegateOptions opts = TfLiteYNNPackDelegateOptionsDefault();
+    opts.num_threads = 1;
+    opts.enable_blockwise_quantization = true;
+    Interpreter::TfLiteDelegatePtr delegate(TfLiteYNNPackDelegateCreate(&opts),
+                                            TfLiteYNNPackDelegateDelete);
+    std::unique_ptr<Interpreter> interpreter;
+    ASSERT_EQ(InterpreterBuilder(*fb, resolver)(&interpreter), kTfLiteOk);
+    ASSERT_EQ(interpreter->ModifyGraphWithDelegate(delegate.get()), kTfLiteOk);
+    ASSERT_EQ(interpreter->execution_plan().size(), 1u);
+    const auto* n0 =
+        interpreter->node_and_registration(interpreter->execution_plan()[0]);
+    ASSERT_NE(n0, nullptr);
+    ASSERT_STREQ(n0->second.custom_name, "YNNPackDelegate");
+    ASSERT_EQ(interpreter->AllocateTensors(), kTfLiteOk);
+
+    const std::vector<float> tokens = MakeTokens(B * N * D_in);
+    const std::vector<float> rw(B * N * K, 0.5f);
+    const std::vector<int32_t> ei = {0, 2, 1, 3};
+    std::memcpy(interpreter->tensor(tokens_id)->data.raw, tokens.data(),
+                tokens.size() * sizeof(float));
+    std::memcpy(interpreter->tensor(rw_id)->data.raw, rw.data(),
+                rw.size() * sizeof(float));
+    std::memcpy(interpreter->tensor(ei_id)->data.raw, ei.data(),
+                ei.size() * sizeof(int32_t));
+    ASSERT_EQ(interpreter->Invoke(), kTfLiteOk);
+
+    auto dequant_v2 =
+        [&](const std::vector<int8_t>& w, const std::vector<float>& scales,
+            const std::vector<float>& zps, int d_out, int d_in, int block_sz) {
+          const int nb = d_in / block_sz;
+          std::vector<float> out(w.size());
+          for (int o = 0; o < d_out; ++o) {
+            for (int e = 0; e < E; ++e) {
+              for (int i = 0; i < d_in; ++i) {
+                const int w_idx = (o * E + e) * d_in + i;
+                const int p_idx = (o * E + e) * nb + (i / block_sz);
+                out[w_idx] =
+                    (static_cast<float>(w[w_idx]) - zps[p_idx]) * scales[p_idx];
+              }
+            }
+          }
+          return out;
+        };
+    const std::vector<float> wg_ref =
+        dequant_v2(wg_data, g_scales, g_zp, D_mid, D_in, g_block);
+    const std::vector<float> wu_ref =
+        dequant_v2(wu_data, g_scales, g_zp, D_mid, D_in, g_block);
+    const std::vector<float> wd_ref =
+        dequant_v2(wd_data, d_scales, d_zp, D_in, D_mid, d_block);
+    std::vector<float> expected_out(B * N * D_in);
+    RunReferenceMoe(B, N, D_in, D_mid, E, K, tokens.data(), rw.data(),
+                    ei.data(), wg_ref.data(), wu_ref.data(), wd_ref.data(),
+                    out_scales.data(), out_scales.size(), expected_out.data());
+    float max_abs = 0.0f;
+    for (float v : expected_out) max_abs = std::max(max_abs, std::abs(v));
+    ASSERT_GT(max_abs, 1e-3f);
+    const float* actual = interpreter->typed_tensor<float>(out_id);
+    for (int i = 0; i < B * N * D_in; ++i) {
+      EXPECT_NEAR(actual[i], expected_out[i], 0.02f * max_abs)
+          << "at " << i << " (sub_k=" << sub_k << ")";
+    }
+  }
+}
+
+enum class ReferenceActivation { kGeluTanh, kGelu, kSilu };
+
+void RunReferenceMoeWithActivation(
+    int B, int N, int D_in, int D_mid, int E, int K, const float* tokens,
+    const float* rw, const int32_t* ei, const float* w_gate, const float* w_up,
+    const float* w_down, const float* scale, size_t num_scale_elements,
+    ReferenceActivation activation, float* out, float gate_softcap = 0.0f,
+    float up_softcap = 0.0f) {
+  std::fill_n(out, B * N * D_in, 0.0f);
+  int total_tokens = B * N;
+  for (int i = 0; i < total_tokens; ++i) {
+    const float* token = tokens + i * D_in;
+    float* token_out = out + i * D_in;
+    for (int k = 0; k < K; ++k) {
+      int expert = ei[i * K + k];
+      float weight = rw[i * K + k];
+      float s = (num_scale_elements == 1) ? scale[0] : scale[expert];
+      std::vector<float> gate_val(D_mid, 0.0f);
+      for (int d_mid = 0; d_mid < D_mid; ++d_mid) {
+        float sum_g = 0.0f;
+        float sum_u = 0.0f;
+        for (int d_in = 0; d_in < D_in; ++d_in) {
+          int src_idx = d_mid * E * D_in + expert * D_in + d_in;
+          sum_g += token[d_in] * w_gate[src_idx];
+          sum_u += token[d_in] * w_up[src_idx];
+        }
+        float act = 0.0f;
+        switch (activation) {
+          case ReferenceActivation::kGeluTanh: {
+            constexpr float kAlpha = 0.7978845608028654f;  // sqrt(2 / pi)
+            constexpr float kBeta = 0.044715f;
+            act = 0.5f * sum_g *
+                  (1.0f +
+                   std::tanh(kAlpha * sum_g * (1.0f + kBeta * sum_g * sum_g)));
+            break;
+          }
+          case ReferenceActivation::kGelu:
+            act = sum_g * 0.5f *
+                  (1.0f + std::erf(sum_g * 0.70710678118654752440f));
+            break;
+          case ReferenceActivation::kSilu: {
+            const float g =
+                gate_softcap > 0.0f
+                    ? (std::tanh(sum_g / gate_softcap) * gate_softcap)
+                    : sum_g;
+            act = g / (1.0f + std::exp(-sum_g));
+            break;
+          }
+        }
+        const float u = up_softcap > 0.0f
+                            ? (std::tanh(sum_u / up_softcap) * up_softcap)
+                            : sum_u;
+        gate_val[d_mid] = act * u;
+      }
+      for (int d_in = 0; d_in < D_in; ++d_in) {
+        float sum_d = 0.0f;
+        for (int d_mid = 0; d_mid < D_mid; ++d_mid) {
+          int src_idx = d_in * E * D_mid + expert * D_mid + d_mid;
+          sum_d += gate_val[d_mid] * w_down[src_idx] * s;
+        }
+        token_out[d_in] += weight * sum_d;
+      }
+    }
+  }
+}
+
+struct CustomMoeTestConfig {
+  int batch_size = 1;
+  int seq_len = 1;
+  int d_in = 64;
+  int d_mid = 128;
+  int num_experts = 4;
+  int top_k = 2;
+  int block_size = 32;  // 0 means per-channel (num_blocks == 1).
+  TensorType weight_type = TensorType_INT4;
+  TensorType scale_type = TensorType_FLOAT32;
+  std::optional<std::string> activation = "gelu_tanh";
+  bool renormalized_top_weights = true;
+  bool reshape_expert_indices = false;
+  bool static_shape = true;
+  bool enable_blockwise_quantization = true;
+  std::string weight_type_attr = "int4";
+  int attr_num_experts_override = -1;
+  int attr_num_active_experts_override = -1;
+  int attr_model_dim_override = -1;
+  int attr_hidden_dim_override = -1;
+  bool omit_custom_attrs = false;
+  bool empty_custom_options = false;
+  bool use_composite_op = false;
+  std::optional<float> gate_softcap;
+  std::optional<float> up_softcap;
+  bool non_numeric_gate_softcap = false;
+  bool non_numeric_up_softcap = false;
+  int scale_num_blocks_override = -1;
+  int ma_blocksize_override = -1;
+  bool use_blockwise_v2_quant = false;
+  std::optional<std::vector<uint8_t>> raw_custom_options;
+};
+
+class CustomBlockwiseMoeModel {
+ public:
+  explicit CustomBlockwiseMoeModel(const CustomMoeTestConfig& cfg) {
+    const int B = cfg.batch_size;
+    const int N = cfg.seq_len;
+    const int D_in = cfg.d_in;
+    const int D_mid = cfg.d_mid;
+    const int E = cfg.num_experts;
+    const int K = cfg.top_k;
+    const bool is_float_weights = (cfg.weight_type == TensorType_FLOAT32);
+
+    std::vector<int32_t> tokens_shape = {B, N, D_in};
+    std::vector<int32_t> rw_shape = {B, N, K};
+    std::vector<int32_t> ei_3d_shape = {B, N, K};
+    std::vector<int32_t> ei_in_shape = cfg.reshape_expert_indices
+                                           ? std::vector<int32_t>{B * N, K}
+                                           : ei_3d_shape;
+    std::vector<int32_t> w_gate_shape = {D_mid, E, 1, D_in};
+    std::vector<int32_t> w_up_shape = {D_mid, E, 1, D_in};
+    std::vector<int32_t> w_down_shape = {D_in, E, 1, D_mid};
+    std::vector<int32_t> scale_shape = {1, 1, 1, E};
+    std::vector<int32_t> out_shape = {B, N, D_in};
+
+    const size_t gate_up_size = static_cast<size_t>(D_mid) * E * D_in;
+    const size_t down_size = static_cast<size_t>(D_in) * E * D_mid;
+    scale_ref_.assign(E, 1.0f);
+
+    flatbuffers::FlatBufferBuilder builder;
+    std::vector<flatbuffers::Offset<Tensor>> tensors;
+    std::vector<flatbuffers::Offset<Buffer>> buffers;
+    buffers.push_back(CreateBufferDirect(builder));
+    auto add_buffer = [&](const void* data, size_t bytes) -> int {
+      int id = buffers.size();
+      buffers.push_back(CreateBuffer(
+          builder,
+          builder.CreateVector(reinterpret_cast<const uint8_t*>(data), bytes)));
+      return id;
+    };
+
+    tokens_id_ = tensors.size();
+    tensors.push_back(CreateTensorDirect(builder, &tokens_shape,
+                                         TensorType_FLOAT32, 0, "tokens"));
+    rw_id_ = tensors.size();
+    tensors.push_back(
+        CreateTensorDirect(builder, &rw_shape, TensorType_FLOAT32, 0, "rw"));
+    ei_id_ = tensors.size();
+    tensors.push_back(
+        CreateTensorDirect(builder, &ei_in_shape, TensorType_INT32, 0, "ei"));
+
+    int moe_ei_id = ei_id_;
+    int reshape_shape_id = -1;
+    if (cfg.reshape_expert_indices) {
+      int shape_buf =
+          add_buffer(ei_3d_shape.data(), ei_3d_shape.size() * sizeof(int32_t));
+      std::vector<int32_t> shape_dims = {3};
+      reshape_shape_id = tensors.size();
+      tensors.push_back(CreateTensorDirect(
+          builder, &shape_dims, TensorType_INT32, shape_buf, "ei_shape"));
+      moe_ei_id = tensors.size();
+      tensors.push_back(CreateTensorDirect(builder, &ei_3d_shape,
+                                           TensorType_INT32, 0, "ei_3d"));
+    }
+
+    auto add_scale_tensor = [&](const std::vector<int32_t>& s_shape,
+                                const std::vector<float>& scales) -> int {
+      int id = tensors.size();
+      if (cfg.scale_type == TensorType_FLOAT16) {
+        std::vector<half> fp16_scales(scales.size());
+        for (size_t i = 0; i < scales.size(); ++i) {
+          fp16_scales[i] = half(scales[i]);
+        }
+        int s_buf =
+            add_buffer(fp16_scales.data(), fp16_scales.size() * sizeof(half));
+        tensors.push_back(
+            CreateTensorDirect(builder, &s_shape, TensorType_FLOAT16, s_buf));
+      } else if (cfg.scale_type == TensorType_BFLOAT16) {
+        std::vector<Eigen::bfloat16> bf16_scales(scales.size());
+        for (size_t i = 0; i < scales.size(); ++i) {
+          bf16_scales[i] = Eigen::bfloat16(scales[i]);
+        }
+        int s_buf = add_buffer(bf16_scales.data(),
+                               bf16_scales.size() * sizeof(Eigen::bfloat16));
+        tensors.push_back(
+            CreateTensorDirect(builder, &s_shape, TensorType_BFLOAT16, s_buf));
+      } else {
+        int s_buf = add_buffer(scales.data(), scales.size() * sizeof(float));
+        tensors.push_back(
+            CreateTensorDirect(builder, &s_shape, TensorType_FLOAT32, s_buf));
+      }
+      return id;
+    };
+
+    std::vector<int32_t> op_inputs;
+    if (is_float_weights) {
+      w_gate_ref_.resize(gate_up_size);
+      w_up_ref_.resize(gate_up_size);
+      w_down_ref_.resize(down_size);
+      for (size_t i = 0; i < gate_up_size; ++i) {
+        w_gate_ref_[i] = 0.5f * std::sin(static_cast<float>(i) * 0.13f + 0.1f);
+        w_up_ref_[i] = 0.5f * std::cos(static_cast<float>(i) * 0.17f + 0.3f);
+      }
+      for (size_t i = 0; i < down_size; ++i) {
+        w_down_ref_[i] = 0.5f * std::sin(static_cast<float>(i) * 0.19f + 0.5f);
+      }
+      int w_gate_id = tensors.size();
+      tensors.push_back(CreateTensorDirect(
+          builder, &w_gate_shape, TensorType_FLOAT32,
+          add_buffer(w_gate_ref_.data(), w_gate_ref_.size() * sizeof(float)),
+          "w_gate"));
+      int w_up_id = tensors.size();
+      tensors.push_back(CreateTensorDirect(
+          builder, &w_up_shape, TensorType_FLOAT32,
+          add_buffer(w_up_ref_.data(), w_up_ref_.size() * sizeof(float)),
+          "w_up"));
+      int w_down_id = tensors.size();
+      tensors.push_back(CreateTensorDirect(
+          builder, &w_down_shape, TensorType_FLOAT32,
+          add_buffer(w_down_ref_.data(), w_down_ref_.size() * sizeof(float)),
+          "w_down"));
+      int scale_buf =
+          add_buffer(scale_ref_.data(), scale_ref_.size() * sizeof(float));
+      int scale_id = tensors.size();
+      tensors.push_back(CreateTensorDirect(
+          builder, &scale_shape, TensorType_FLOAT32, scale_buf, "scale"));
+      op_inputs = {tokens_id_, rw_id_,    moe_ei_id, w_gate_id,
+                   w_up_id,    w_down_id, scale_id};
+    } else {
+      const std::vector<int8_t> w_gate_data =
+          MakeQuantizedWeights(gate_up_size, /*seed=*/1, cfg.weight_type);
+      const std::vector<int8_t> w_up_data =
+          MakeQuantizedWeights(gate_up_size, /*seed=*/2, cfg.weight_type);
+      const std::vector<int8_t> w_down_data =
+          MakeQuantizedWeights(down_size, /*seed=*/3, cfg.weight_type);
+
+      const int eff_block_gate_up = cfg.block_size > 0 ? cfg.block_size : D_in;
+      const int eff_block_down = cfg.block_size > 0 ? cfg.block_size : D_mid;
+      const int num_blocks_gate_up = cfg.scale_num_blocks_override > 0
+                                         ? cfg.scale_num_blocks_override
+                                         : (D_in / eff_block_gate_up);
+      const int num_blocks_down = cfg.scale_num_blocks_override > 0
+                                      ? cfg.scale_num_blocks_override
+                                      : (D_mid / eff_block_down);
+      const float base_scale = WeightScaleFor(cfg.weight_type);
+      std::vector<float> gate_scales(static_cast<size_t>(D_mid) * E *
+                                     num_blocks_gate_up);
+      std::vector<float> up_scales(gate_scales.size());
+      std::vector<float> down_scales(static_cast<size_t>(D_in) * E *
+                                     num_blocks_down);
+      for (size_t i = 0; i < gate_scales.size(); ++i) {
+        gate_scales[i] =
+            base_scale * (0.8f + 0.4f * std::sin(static_cast<float>(i)));
+        up_scales[i] =
+            base_scale * (0.8f + 0.4f * std::sin(static_cast<float>(i) + 1.0f));
+      }
+      for (size_t i = 0; i < down_scales.size(); ++i) {
+        down_scales[i] =
+            base_scale * (0.8f + 0.4f * std::sin(static_cast<float>(i) + 2.0f));
+      }
+
+      if (cfg.scale_num_blocks_override <= 0) {
+        const std::vector<int32_t> empty_zp;
+        w_gate_ref_ = DequantizeBlockwise(w_gate_data, gate_scales, empty_zp,
+                                          D_mid, E, D_in, eff_block_gate_up);
+        w_up_ref_ = DequantizeBlockwise(w_up_data, up_scales, empty_zp, D_mid,
+                                        E, D_in, eff_block_gate_up);
+        w_down_ref_ = DequantizeBlockwise(w_down_data, down_scales, empty_zp,
+                                          D_in, E, D_mid, eff_block_down);
+      }
+
+      const std::vector<uint8_t> w_gate_packed =
+          PackQuantizedWeights(w_gate_data, cfg.weight_type);
+      const std::vector<uint8_t> w_up_packed =
+          PackQuantizedWeights(w_up_data, cfg.weight_type);
+      const std::vector<uint8_t> w_down_packed =
+          PackQuantizedWeights(w_down_data, cfg.weight_type);
+
+      const int ma_blocksize = cfg.ma_blocksize_override >= 0
+                                   ? cfg.ma_blocksize_override
+                                   : cfg.block_size;
+      auto add_multi_axis_weight =
+          [&](const std::vector<int32_t>& shape,
+              const std::vector<uint8_t>& packed_data,
+              const std::vector<float>& scales, int num_blocks,
+              const char* name) -> std::pair<int, int> {
+        int weight_id = tensors.size();
+        int scale_tensor_id = weight_id + 1;
+        std::vector<int32_t> s_shape = shape;
+        s_shape.back() = num_blocks;
+        flatbuffers::Offset<QuantizationParameters> q_params;
+        if (cfg.use_blockwise_v2_quant) {
+          std::vector<int32_t> block_shape = {1, 1, 1, ma_blocksize};
+          auto bq = CreateBlockwiseQuantizationDirect(
+              builder, scale_tensor_id, /*zero_points=*/-1, ma_blocksize,
+              &block_shape);
+          q_params = CreateQuantizationParameters(
+              builder, 0, 0, 0, 0, QuantizationDetails_BlockwiseQuantization,
+              bq.Union(), shape.size() - 1);
+        } else {
+          std::vector<int32_t> qdims = {0, 1};
+          auto ma = CreateMultiAxisQuantizationDirect(builder, scale_tensor_id,
+                                                      /*zero_points=*/-1,
+                                                      ma_blocksize, &qdims);
+          q_params = CreateQuantizationParameters(
+              builder, 0, 0, 0, 0, QuantizationDetails_MultiAxisQuantization,
+              ma.Union(), 0);
+        }
+        int w_buf = add_buffer(packed_data.data(), packed_data.size());
+        tensors.push_back(CreateTensorDirect(builder, &shape, cfg.weight_type,
+                                             w_buf, name, q_params));
+        add_scale_tensor(s_shape, scales);
+        return {weight_id, scale_tensor_id};
+      };
+
+      auto [w_gate_id, s_gate_id] =
+          add_multi_axis_weight(w_gate_shape, w_gate_packed, gate_scales,
+                                num_blocks_gate_up, "w_gate");
+      auto [w_up_id, s_up_id] = add_multi_axis_weight(
+          w_up_shape, w_up_packed, up_scales, num_blocks_gate_up, "w_up");
+      auto [w_down_id, s_down_id] = add_multi_axis_weight(
+          w_down_shape, w_down_packed, down_scales, num_blocks_down, "w_down");
+
+      int scale_buf =
+          add_buffer(scale_ref_.data(), scale_ref_.size() * sizeof(float));
+      int scale_id = tensors.size();
+      tensors.push_back(CreateTensorDirect(
+          builder, &scale_shape, TensorType_FLOAT32, scale_buf, "scale"));
+      op_inputs = {tokens_id_, rw_id_,  moe_ei_id, w_gate_id, s_gate_id,
+                   w_up_id,    s_up_id, w_down_id, s_down_id, scale_id};
+    }
+
+    out_id_ = tensors.size();
+    tensors.push_back(
+        CreateTensorDirect(builder, &out_shape, TensorType_FLOAT32, 0, "out"));
+
+    std::vector<flatbuffers::Offset<OperatorCode>> opcodes;
+    if (cfg.use_composite_op) {
+      opcodes.push_back(CreateOperatorCode(
+          builder,
+          static_cast<int8_t>(BuiltinOperator_PLACEHOLDER_FOR_GREATER_OP_CODES),
+          /*custom_code=*/0, /*version=*/1,
+          BuiltinOperator_STABLEHLO_COMPOSITE));
+    } else {
+      opcodes.push_back(
+          CreateOperatorCodeDirect(builder, BuiltinOperator_CUSTOM, "moe"));
+    }
+    if (cfg.reshape_expert_indices) {
+      opcodes.push_back(CreateOperatorCode(builder, BuiltinOperator_RESHAPE));
+    }
+
+    std::vector<uint8_t> custom_opts;
+    if (cfg.raw_custom_options.has_value()) {
+      custom_opts = *cfg.raw_custom_options;
+    } else if (!cfg.empty_custom_options) {
+      flexbuffers::Builder fbb;
+      fbb.Map([&]() {
+        if (!cfg.omit_custom_attrs && !cfg.use_composite_op) {
+          fbb.Int("num_experts", cfg.attr_num_experts_override >= 0
+                                     ? cfg.attr_num_experts_override
+                                     : E);
+          fbb.Int("num_active_experts",
+                  cfg.attr_num_active_experts_override >= 0
+                      ? cfg.attr_num_active_experts_override
+                      : K);
+          fbb.Int("model_dim", cfg.attr_model_dim_override >= 0
+                                   ? cfg.attr_model_dim_override
+                                   : D_in);
+          fbb.Int("hidden_dim", cfg.attr_hidden_dim_override >= 0
+                                    ? cfg.attr_hidden_dim_override
+                                    : D_mid);
+          fbb.String("weight_type", cfg.weight_type_attr);
+        }
+        if (cfg.activation.has_value()) {
+          fbb.String("activation", *cfg.activation);
+        }
+        fbb.Bool("renormalized_top_weights", cfg.renormalized_top_weights);
+        if (cfg.non_numeric_gate_softcap) {
+          fbb.String("gate_softcap", "not_a_number");
+        } else if (cfg.gate_softcap.has_value()) {
+          fbb.Float("gate_softcap", *cfg.gate_softcap);
+        }
+        if (cfg.non_numeric_up_softcap) {
+          fbb.Bool("up_softcap", true);
+        } else if (cfg.up_softcap.has_value()) {
+          fbb.Float("up_softcap", *cfg.up_softcap);
+        }
+      });
+      fbb.Finish();
+      custom_opts = fbb.GetBuffer();
+    }
+
+    std::vector<flatbuffers::Offset<Operator>> operators;
+    if (cfg.reshape_expert_indices) {
+      std::vector<int32_t> r_in = {ei_id_, reshape_shape_id};
+      std::vector<int32_t> r_out = {moe_ei_id};
+      operators.push_back(CreateOperator(
+          builder, /*opcode_index=*/1, builder.CreateVector(r_in),
+          builder.CreateVector(r_out), BuiltinOptions_ReshapeOptions,
+          CreateReshapeOptionsDirect(builder, &ei_3d_shape).Union()));
+    }
+    std::vector<int32_t> op_outputs = {out_id_};
+    if (cfg.use_composite_op) {
+      auto comp_opts = CreateStableHLOCompositeOptionsDirect(
+          builder, "odml.moe_experts", /*decomposition_subgraph_index=*/1,
+          &custom_opts);
+      operators.push_back(CreateOperator(
+          builder, /*opcode_index=*/0, builder.CreateVector(op_inputs),
+          builder.CreateVector(op_outputs), BuiltinOptions_NONE, 0, 0,
+          CustomOptionsFormat_FLEXBUFFERS, 0, 0, 0, 0,
+          BuiltinOptions2_StableHLOCompositeOptions, comp_opts.Union()));
+    } else {
+      operators.push_back(CreateOperator(
+          builder, /*opcode_index=*/0, builder.CreateVector(op_inputs),
+          builder.CreateVector(op_outputs), BuiltinOptions_NONE, 0,
+          custom_opts.empty() ? 0 : builder.CreateVector(custom_opts),
+          CustomOptionsFormat_FLEXBUFFERS));
+    }
+
+    std::vector<int32_t> subgraph_inputs = {tokens_id_, rw_id_, ei_id_};
+    std::vector<int32_t> subgraph_outputs = {out_id_};
+    std::vector<flatbuffers::Offset<SubGraph>> subgraphs = {
+        CreateSubGraphDirect(builder, &tensors, &subgraph_inputs,
+                             &subgraph_outputs, &operators)};
+    auto model = CreateModelDirect(builder, /*version=*/3, &opcodes, &subgraphs,
+                                   "custom_blockwise_moe", &buffers);
+    FinishModelBuffer(builder, model);
+
+    model_buffer_.assign(
+        reinterpret_cast<const uint8_t*>(builder.GetBufferPointer()),
+        reinterpret_cast<const uint8_t*>(builder.GetBufferPointer()) +
+            builder.GetSize());
+    model_ = FlatBufferModel::BuildFromBuffer(
+        reinterpret_cast<const char*>(model_buffer_.data()),
+        model_buffer_.size());
+    ABSL_CHECK_NE(model_, nullptr);
+
+    class CustomMoeResolver : public OpResolver {
+     public:
+      const TfLiteRegistration* FindOp(BuiltinOperator op,
+                                       int version) const override {
+        if (op == BuiltinOperator_RESHAPE) {
+          static TfLiteRegistration dummy_reshape_reg = []() {
+            TfLiteRegistration r{};
+            r.builtin_code = kTfLiteBuiltinReshape;
+            return r;
+          }();
+          return &dummy_reshape_reg;
+        }
+        if (op == BuiltinOperator_STABLEHLO_COMPOSITE) {
+          static TfLiteRegistration dummy_comp_reg = []() {
+            TfLiteRegistration r{};
+            r.builtin_code = kTfLiteBuiltinStablehloComposite;
+            return r;
+          }();
+          return &dummy_comp_reg;
+        }
+        return nullptr;
+      }
+      const TfLiteRegistration* FindOp(const char* op,
+                                       int version) const override {
+        if (op != nullptr && std::strcmp(op, "moe") == 0) {
+          static TfLiteRegistration dummy_moe_reg = []() {
+            TfLiteRegistration r{};
+            r.builtin_code = kTfLiteBuiltinCustom;
+            r.custom_name = "moe";
+            return r;
+          }();
+          return &dummy_moe_reg;
+        }
+        return nullptr;
+      }
+    };
+    CustomMoeResolver resolver;
+    ABSL_CHECK_EQ(InterpreterBuilder(*model_, resolver)(&interpreter_),
+                  kTfLiteOk);
+
+    TfLiteYNNPackDelegateOptions delegate_options =
+        TfLiteYNNPackDelegateOptionsDefault();
+    delegate_options.num_threads = 1;
+    delegate_options.static_shape = cfg.static_shape;
+    delegate_options.enable_blockwise_quantization =
+        cfg.enable_blockwise_quantization;
+    delegate_ = Interpreter::TfLiteDelegatePtr(
+        TfLiteYNNPackDelegateCreate(&delegate_options),
+        TfLiteYNNPackDelegateDelete);
+    if (interpreter_->ModifyGraphWithDelegate(delegate_.get()) == kTfLiteOk) {
+      for (int node_idx : interpreter_->execution_plan()) {
+        const auto* node_and_reg =
+            interpreter_->node_and_registration(node_idx);
+        if (node_and_reg && node_and_reg->second.custom_name &&
+            std::strcmp(node_and_reg->second.custom_name, "YNNPackDelegate") ==
+                0) {
+          ++num_ynn_nodes_;
+        }
+      }
+      num_executed_nodes_ = interpreter_->execution_plan().size();
+    }
+    if (num_ynn_nodes_ > 0) {
+      ABSL_CHECK_EQ(interpreter_->AllocateTensors(), kTfLiteOk);
+    }
+  }
+
+  int tokens() const { return tokens_id_; }
+  int rw() const { return rw_id_; }
+  int ei() const { return ei_id_; }
+  int out() const { return out_id_; }
+  const std::vector<float>& w_gate_ref() const { return w_gate_ref_; }
+  const std::vector<float>& w_up_ref() const { return w_up_ref_; }
+  const std::vector<float>& w_down_ref() const { return w_down_ref_; }
+  const std::vector<float>& scale_ref() const { return scale_ref_; }
+  int NumYnnNodes() const { return num_ynn_nodes_; }
+  int NumExecutedNodes() const { return num_executed_nodes_; }
+
+  TfLiteStatus ResizeInputTensor(int index, const std::vector<int>& dims) {
+    return interpreter_->ResizeInputTensor(index, dims);
+  }
+
+  TfLiteStatus AllocateTensors() { return interpreter_->AllocateTensors(); }
+
+  std::vector<int> GetTensorShape(int index) const {
+    const TfLiteTensor* tensor = interpreter_->tensor(index);
+    return std::vector<int>(tensor->dims->data,
+                            tensor->dims->data + tensor->dims->size);
+  }
+
+  template <typename T>
+  void PopulateTensor(int index, const std::vector<T>& data) {
+    TfLiteTensor* tensor = interpreter_->tensor(index);
+    std::memcpy(tensor->data.raw, data.data(), data.size() * sizeof(T));
+  }
+
+  std::vector<float> ExtractOutput() const {
+    const TfLiteTensor* tensor = interpreter_->tensor(out_id_);
+    const float* data = reinterpret_cast<const float*>(tensor->data.raw);
+    return std::vector<float>(data, data + tflite::NumElements(tensor));
+  }
+
+  TfLiteStatus Invoke() { return interpreter_->Invoke(); }
+
+ private:
+  int tokens_id_;
+  int rw_id_;
+  int ei_id_;
+  int out_id_;
+  std::vector<float> w_gate_ref_;
+  std::vector<float> w_up_ref_;
+  std::vector<float> w_down_ref_;
+  std::vector<float> scale_ref_;
+  std::vector<uint8_t> model_buffer_;
+  std::unique_ptr<FlatBufferModel> model_;
+  Interpreter::TfLiteDelegatePtr delegate_{nullptr, nullptr};
+  std::unique_ptr<Interpreter> interpreter_;
+  int num_ynn_nodes_ = 0;
+  int num_executed_nodes_ = 0;
+};
+
+TEST(MoeTest, CustomOpBlockwiseInt4DecodeAndPrefillWithReshapedIndices) {
+  for (int N : {1, 4}) {
+    CustomMoeTestConfig cfg;
+    cfg.seq_len = N;
+    cfg.activation = "gelu_tanh";
+    cfg.reshape_expert_indices = true;
+    CustomBlockwiseMoeModel model(cfg);
+    // Both RESHAPE and CUSTOM "moe" are delegated as two YNNPACK partitions.
+    EXPECT_EQ(model.NumYnnNodes(), 2);
+    EXPECT_EQ(model.NumExecutedNodes(), 2);
+
+    const std::vector<float> tokens = MakeTokens(cfg.batch_size * N * cfg.d_in);
+    const std::vector<float> rw(cfg.batch_size * N * cfg.top_k, 0.5f);
+    std::vector<int32_t> ei(cfg.batch_size * N * cfg.top_k);
+    for (size_t i = 0; i < ei.size(); ++i) {
+      ei[i] = (i * 2 + 1) % cfg.num_experts;
+    }
+    model.PopulateTensor(model.tokens(), tokens);
+    model.PopulateTensor(model.rw(), rw);
+    model.PopulateTensor(model.ei(), ei);
+    ASSERT_EQ(model.Invoke(), kTfLiteOk);
+
+    std::vector<float> expected(cfg.batch_size * N * cfg.d_in);
+    RunReferenceMoeWithActivation(
+        cfg.batch_size, N, cfg.d_in, cfg.d_mid, cfg.num_experts, cfg.top_k,
+        tokens.data(), rw.data(), ei.data(), model.w_gate_ref().data(),
+        model.w_up_ref().data(), model.w_down_ref().data(),
+        model.scale_ref().data(), model.scale_ref().size(),
+        ReferenceActivation::kGeluTanh, expected.data());
+    float max_abs = 0.0f;
+    for (float v : expected) max_abs = std::max(max_abs, std::abs(v));
+    ASSERT_GT(max_abs, 1e-3f);
+    const std::vector<float> actual = model.ExtractOutput();
+    for (int i = 0; i < cfg.batch_size * N * cfg.d_in; ++i) {
+      EXPECT_NEAR(actual[i], expected[i], 0.02f * max_abs)
+          << "N=" << N << " at " << i;
+    }
+  }
+}
+
+TEST(MoeTest, CustomOpGeluAndSiluActivations) {
+  // Use FP32 weights so the tolerance (1e-4 * max_abs) cleanly separates exact
+  // `gelu` (erf) from `gelu_tanh`.
+  struct ActCase {
+    std::optional<std::string> attr;
+    ReferenceActivation ref;
+  };
+  const std::vector<ActCase> cases = {
+      {std::nullopt, ReferenceActivation::kGelu},
+      {"gelu", ReferenceActivation::kGelu},
+      {"gelu_tanh", ReferenceActivation::kGeluTanh},
+      {"silu", ReferenceActivation::kSilu},
+      {"swish", ReferenceActivation::kSilu},
+  };
+  std::vector<float> gelu_out;
+  std::vector<float> gelu_tanh_out;
+  for (const ActCase& c : cases) {
+    CustomMoeTestConfig cfg;
+    cfg.seq_len = 2;
+    cfg.weight_type = TensorType_FLOAT32;
+    cfg.weight_type_attr = "fp32";
+    cfg.activation = c.attr;
+    CustomBlockwiseMoeModel model(cfg);
+    EXPECT_EQ(model.NumYnnNodes(), 1);
+    EXPECT_EQ(model.NumExecutedNodes(), 1);
+
+    // Scale tokens so gate pre-activations land in [-2.5, 2.5], where exact
+    // `erf` GELU and `tanh`-approximated GELU diverge by > 1e-4 relative.
+    std::vector<float> tokens =
+        MakeTokens(cfg.batch_size * cfg.seq_len * cfg.d_in);
+    for (float& v : tokens) v *= 4.0f;
+    const std::vector<float> rw(cfg.batch_size * cfg.seq_len * cfg.top_k, 0.5f);
+    const std::vector<int32_t> ei = {0, 2, 1, 3};
+    model.PopulateTensor(model.tokens(), tokens);
+    model.PopulateTensor(model.rw(), rw);
+    model.PopulateTensor(model.ei(), ei);
+    ASSERT_EQ(model.Invoke(), kTfLiteOk);
+
+    std::vector<float> expected(cfg.batch_size * cfg.seq_len * cfg.d_in);
+    RunReferenceMoeWithActivation(
+        cfg.batch_size, cfg.seq_len, cfg.d_in, cfg.d_mid, cfg.num_experts,
+        cfg.top_k, tokens.data(), rw.data(), ei.data(),
+        model.w_gate_ref().data(), model.w_up_ref().data(),
+        model.w_down_ref().data(), model.scale_ref().data(),
+        model.scale_ref().size(), c.ref, expected.data());
+    float max_abs = 0.0f;
+    for (float v : expected) max_abs = std::max(max_abs, std::abs(v));
+    ASSERT_GT(max_abs, 1e-3f);
+    const std::vector<float> actual = model.ExtractOutput();
+    for (int i = 0; i < cfg.batch_size * cfg.seq_len * cfg.d_in; ++i) {
+      EXPECT_NEAR(actual[i], expected[i], 2e-5f * max_abs) << "at " << i;
+    }
+    if (c.attr == "gelu") gelu_out = actual;
+    if (c.attr == "gelu_tanh") gelu_tanh_out = actual;
+  }
+  ASSERT_EQ(gelu_out.size(), gelu_tanh_out.size());
+  float max_gelu_diff = 0.0f;
+  float max_gelu_abs = 0.0f;
+  for (size_t i = 0; i < gelu_out.size(); ++i) {
+    max_gelu_abs = std::max(max_gelu_abs, std::abs(gelu_out[i]));
+    max_gelu_diff =
+        std::max(max_gelu_diff, std::abs(gelu_out[i] - gelu_tanh_out[i]));
+  }
+  EXPECT_GT(max_gelu_diff, 5e-5f * max_gelu_abs);
+}
+
+TEST(MoeTest, CustomOpSoftcappedSwiglu) {
+  struct SoftcapCase {
+    TensorType weight_type;
+    std::string weight_type_attr;
+    std::string activation;
+    std::optional<float> gate_softcap;
+    std::optional<float> up_softcap;
+    float rel_tol;
+  };
+  const std::vector<SoftcapCase> cases = {
+      {TensorType_FLOAT32, "fp32", "silu", 0.5f, std::nullopt, 1e-3f},
+      {TensorType_FLOAT32, "fp32", "silu", std::nullopt, 0.5f, 1e-3f},
+      {TensorType_FLOAT32, "fp32", "swish", 0.5f, 0.75f, 1e-3f},
+      {TensorType_FLOAT32, "fp32", "silu", 0.0f, 0.0f, 1e-3f},
+      {TensorType_INT4, "int4", "swish", 0.5f, 0.75f, 0.03f},
+  };
+  for (const SoftcapCase& sc : cases) {
+    CustomMoeTestConfig cfg;
+    cfg.seq_len = 2;
+    cfg.weight_type = sc.weight_type;
+    cfg.weight_type_attr = sc.weight_type_attr;
+    cfg.activation = sc.activation;
+    cfg.gate_softcap = sc.gate_softcap;
+    cfg.up_softcap = sc.up_softcap;
+    CustomBlockwiseMoeModel model(cfg);
+    ASSERT_EQ(model.NumYnnNodes(), 1);
+    ASSERT_EQ(model.NumExecutedNodes(), 1);
+
+    // Scale tokens up so gate/up pre-activations exceed the 0.5/0.75 caps.
+    std::vector<float> tokens =
+        MakeTokens(cfg.batch_size * cfg.seq_len * cfg.d_in);
+    for (float& v : tokens) v *= 6.0f;
+    const std::vector<float> rw(cfg.batch_size * cfg.seq_len * cfg.top_k, 0.5f);
+    const std::vector<int32_t> ei = {0, 2, 1, 3};
+    model.PopulateTensor(model.tokens(), tokens);
+    model.PopulateTensor(model.rw(), rw);
+    model.PopulateTensor(model.ei(), ei);
+    ASSERT_EQ(model.Invoke(), kTfLiteOk);
+
+    const float g_cap = sc.gate_softcap.value_or(0.0f);
+    const float u_cap = sc.up_softcap.value_or(0.0f);
+    std::vector<float> expected(cfg.batch_size * cfg.seq_len * cfg.d_in);
+    RunReferenceMoeWithActivation(
+        cfg.batch_size, cfg.seq_len, cfg.d_in, cfg.d_mid, cfg.num_experts,
+        cfg.top_k, tokens.data(), rw.data(), ei.data(),
+        model.w_gate_ref().data(), model.w_up_ref().data(),
+        model.w_down_ref().data(), model.scale_ref().data(),
+        model.scale_ref().size(), ReferenceActivation::kSilu, expected.data(),
+        g_cap, u_cap);
+    std::vector<float> uncapped(cfg.batch_size * cfg.seq_len * cfg.d_in);
+    RunReferenceMoeWithActivation(
+        cfg.batch_size, cfg.seq_len, cfg.d_in, cfg.d_mid, cfg.num_experts,
+        cfg.top_k, tokens.data(), rw.data(), ei.data(),
+        model.w_gate_ref().data(), model.w_up_ref().data(),
+        model.w_down_ref().data(), model.scale_ref().data(),
+        model.scale_ref().size(), ReferenceActivation::kSilu, uncapped.data(),
+        0.0f, 0.0f);
+    float max_abs = 0.0f;
+    float max_diff_from_uncapped = 0.0f;
+    for (size_t i = 0; i < expected.size(); ++i) {
+      max_abs = std::max(max_abs, std::abs(expected[i]));
+      max_diff_from_uncapped =
+          std::max(max_diff_from_uncapped, std::abs(expected[i] - uncapped[i]));
+    }
+    ASSERT_GT(max_abs, 1e-3f);
+    if (g_cap > 0.0f || u_cap > 0.0f) {
+      ASSERT_GT(max_diff_from_uncapped, 0.05f * max_abs);
+    }
+    const std::vector<float> actual = model.ExtractOutput();
+    for (size_t i = 0; i < expected.size(); ++i) {
+      EXPECT_NEAR(actual[i], expected[i], sc.rel_tol * max_abs) << "at " << i;
+    }
+  }
+}
+
+TEST(MoeTest, CompositeOpFlexBufferAttributes) {
+  // Verify `STABLEHLO_COMPOSITE` ("odml.moe_experts") reads FlexBuffers
+  // attributes (`activation`, `gate_softcap`, `up_softcap`,
+  // `renormalized_top_weights`).
+  CustomMoeTestConfig cfg;
+  cfg.seq_len = 2;
+  cfg.use_composite_op = true;
+  cfg.weight_type = TensorType_FLOAT32;
+  cfg.weight_type_attr = "fp32";
+  cfg.activation = "silu";
+  cfg.gate_softcap = 0.5f;
+  cfg.up_softcap = 0.75f;
+  CustomBlockwiseMoeModel model(cfg);
+  ASSERT_EQ(model.NumYnnNodes(), 1);
+
+  std::vector<float> tokens =
+      MakeTokens(cfg.batch_size * cfg.seq_len * cfg.d_in);
+  for (float& v : tokens) v *= 6.0f;
+  const std::vector<float> rw(cfg.batch_size * cfg.seq_len * cfg.top_k, 0.5f);
+  const std::vector<int32_t> ei = {0, 2, 1, 3};
+  model.PopulateTensor(model.tokens(), tokens);
+  model.PopulateTensor(model.rw(), rw);
+  model.PopulateTensor(model.ei(), ei);
+  ASSERT_EQ(model.Invoke(), kTfLiteOk);
+
+  std::vector<float> expected(cfg.batch_size * cfg.seq_len * cfg.d_in);
+  RunReferenceMoeWithActivation(
+      cfg.batch_size, cfg.seq_len, cfg.d_in, cfg.d_mid, cfg.num_experts,
+      cfg.top_k, tokens.data(), rw.data(), ei.data(), model.w_gate_ref().data(),
+      model.w_up_ref().data(), model.w_down_ref().data(),
+      model.scale_ref().data(), model.scale_ref().size(),
+      ReferenceActivation::kSilu, expected.data(), *cfg.gate_softcap,
+      *cfg.up_softcap);
+  float max_abs = 0.0f;
+  for (float v : expected) max_abs = std::max(max_abs, std::abs(v));
+  ASSERT_GT(max_abs, 1e-3f);
+  const std::vector<float> actual = model.ExtractOutput();
+  for (size_t i = 0; i < expected.size(); ++i) {
+    EXPECT_NEAR(actual[i], expected[i], 1e-3f * max_abs) << "at " << i;
+  }
+
+  // Unsupported composite FlexBuffers attributes must be rejected.
+  CustomMoeTestConfig bad_norm = cfg;
+  bad_norm.renormalized_top_weights = false;
+  CustomBlockwiseMoeModel bad_norm_model(bad_norm);
+  EXPECT_EQ(bad_norm_model.NumYnnNodes(), 0);
+
+  CustomMoeTestConfig bad_act = cfg;
+  bad_act.activation = "relu";
+  CustomBlockwiseMoeModel bad_act_model(bad_act);
+  EXPECT_EQ(bad_act_model.NumYnnNodes(), 0);
+}
+
+TEST(MoeTest, CustomOpDynamicResizeAndFixedTopKRejection) {
+  for (bool static_shape : {false, true}) {
+    SCOPED_TRACE(static_shape ? "static_shape" : "dynamic_shape");
+    CustomMoeTestConfig cfg;
+    cfg.batch_size = 1;
+    cfg.seq_len = 2;
+    cfg.top_k = 2;
+    cfg.static_shape = static_shape;
+    CustomBlockwiseMoeModel model(cfg);
+    ASSERT_EQ(model.NumYnnNodes(), 1);
+
+    // Resize batch B and sequence length N while keeping K == fixed_top_k.
+    for (auto [B_cur, N_cur] :
+         {std::pair<int, int>{2, 3}, std::pair<int, int>{1, 1}}) {
+      ASSERT_EQ(
+          model.ResizeInputTensor(model.tokens(), {B_cur, N_cur, cfg.d_in}),
+          kTfLiteOk);
+      ASSERT_EQ(model.ResizeInputTensor(model.rw(), {B_cur, N_cur, cfg.top_k}),
+                kTfLiteOk);
+      ASSERT_EQ(model.ResizeInputTensor(model.ei(), {B_cur, N_cur, cfg.top_k}),
+                kTfLiteOk);
+      ASSERT_EQ(model.AllocateTensors(), kTfLiteOk);
+      EXPECT_EQ(model.GetTensorShape(model.out()),
+                (std::vector<int>{B_cur, N_cur, cfg.d_in}));
+
+      const std::vector<float> tokens = MakeTokens(B_cur * N_cur * cfg.d_in);
+      const std::vector<float> rw(B_cur * N_cur * cfg.top_k, 0.5f);
+      std::vector<int32_t> ei(B_cur * N_cur * cfg.top_k);
+      for (size_t i = 0; i < ei.size(); ++i)
+        ei[i] = (i * 3 + 1) % cfg.num_experts;
+      model.PopulateTensor(model.tokens(), tokens);
+      model.PopulateTensor(model.rw(), rw);
+      model.PopulateTensor(model.ei(), ei);
+      ASSERT_EQ(model.Invoke(), kTfLiteOk);
+
+      std::vector<float> expected(B_cur * N_cur * cfg.d_in);
+      RunReferenceMoeWithActivation(
+          B_cur, N_cur, cfg.d_in, cfg.d_mid, cfg.num_experts, cfg.top_k,
+          tokens.data(), rw.data(), ei.data(), model.w_gate_ref().data(),
+          model.w_up_ref().data(), model.w_down_ref().data(),
+          model.scale_ref().data(), model.scale_ref().size(),
+          ReferenceActivation::kGeluTanh, expected.data());
+      float max_abs = 0.0f;
+      for (float v : expected) max_abs = std::max(max_abs, std::abs(v));
+      const std::vector<float> actual = model.ExtractOutput();
+      for (size_t i = 0; i < expected.size(); ++i) {
+        EXPECT_NEAR(actual[i], expected[i], 0.02f * max_abs) << "at " << i;
+      }
+    }
+
+    // Resizing K != num_active_experts must be rejected by
+    // SetMoeDispatchShapes.
+    ASSERT_EQ(model.ResizeInputTensor(model.tokens(), {1, 2, cfg.d_in}),
+              kTfLiteOk);
+    ASSERT_EQ(model.ResizeInputTensor(model.rw(), {1, 2, cfg.top_k + 1}),
+              kTfLiteOk);
+    ASSERT_EQ(model.ResizeInputTensor(model.ei(), {1, 2, cfg.top_k + 1}),
+              kTfLiteOk);
+    EXPECT_NE(model.AllocateTensors(), kTfLiteOk);
+  }
+}
+
+TEST(MoeTest, CustomOpFp32Int8PerChannelAndHalfScales) {
+  struct PrecisionCase {
+    TensorType weight_type;
+    std::string weight_type_attr;
+    TensorType scale_type;
+    int block_size;
+    float rel_tol;
+  };
+  const std::vector<PrecisionCase> cases = {
+      {TensorType_FLOAT32, "fp32", TensorType_FLOAT32, 0, 1e-3f},
+      {TensorType_INT8, "int8", TensorType_FLOAT32, 32, 0.02f},
+      {TensorType_INT4, "int4", TensorType_FLOAT32, 0, 0.02f},
+      {TensorType_INT4, "int4", TensorType_FLOAT16, 32, 0.02f},
+      {TensorType_INT4, "int4", TensorType_BFLOAT16, 32, 0.03f},
+  };
+  for (const PrecisionCase& pc : cases) {
+    CustomMoeTestConfig cfg;
+    cfg.seq_len = 2;
+    cfg.weight_type = pc.weight_type;
+    cfg.weight_type_attr = pc.weight_type_attr;
+    cfg.scale_type = pc.scale_type;
+    cfg.block_size = pc.block_size;
+    CustomBlockwiseMoeModel model(cfg);
+    ASSERT_EQ(model.NumYnnNodes(), 1);
+    ASSERT_EQ(model.NumExecutedNodes(), 1);
+
+    const std::vector<float> tokens =
+        MakeTokens(cfg.batch_size * cfg.seq_len * cfg.d_in);
+    const std::vector<float> rw(cfg.batch_size * cfg.seq_len * cfg.top_k, 0.5f);
+    const std::vector<int32_t> ei = {0, 2, 1, 3};
+    model.PopulateTensor(model.tokens(), tokens);
+    model.PopulateTensor(model.rw(), rw);
+    model.PopulateTensor(model.ei(), ei);
+    ASSERT_EQ(model.Invoke(), kTfLiteOk);
+
+    std::vector<float> expected(cfg.batch_size * cfg.seq_len * cfg.d_in);
+    RunReferenceMoeWithActivation(
+        cfg.batch_size, cfg.seq_len, cfg.d_in, cfg.d_mid, cfg.num_experts,
+        cfg.top_k, tokens.data(), rw.data(), ei.data(),
+        model.w_gate_ref().data(), model.w_up_ref().data(),
+        model.w_down_ref().data(), model.scale_ref().data(),
+        model.scale_ref().size(), ReferenceActivation::kGeluTanh,
+        expected.data());
+    float max_abs = 0.0f;
+    for (float v : expected) max_abs = std::max(max_abs, std::abs(v));
+    ASSERT_GT(max_abs, 1e-3f);
+    const std::vector<float> actual = model.ExtractOutput();
+    for (size_t i = 0; i < expected.size(); ++i) {
+      EXPECT_NEAR(actual[i], expected[i], pc.rel_tol * max_abs) << "at " << i;
+    }
+  }
+}
+
+TEST(MoeTest, CustomOpValidationRejections) {
+  auto expect_rejected = [](CustomMoeTestConfig cfg) {
+    CustomBlockwiseMoeModel model(cfg);
+    EXPECT_EQ(model.NumYnnNodes(), 0);
+  };
+
+  {
+    CustomMoeTestConfig cfg;
+    cfg.activation = "relu";
+    expect_rejected(cfg);
+  }
+  {
+    CustomMoeTestConfig cfg;
+    cfg.renormalized_top_weights = false;
+    expect_rejected(cfg);
+  }
+  {
+    CustomMoeTestConfig cfg;
+    cfg.enable_blockwise_quantization = false;
+    expect_rejected(cfg);
+  }
+  {
+    CustomMoeTestConfig cfg;
+    cfg.weight_type_attr = "int8";
+    expect_rejected(cfg);
+  }
+  {
+    CustomMoeTestConfig cfg;
+    cfg.weight_type_attr = "unknown";
+    expect_rejected(cfg);
+  }
+  {
+    CustomMoeTestConfig cfg;
+    cfg.attr_num_experts_override = cfg.num_experts + 1;
+    expect_rejected(cfg);
+  }
+  {
+    CustomMoeTestConfig cfg;
+    cfg.attr_num_active_experts_override = cfg.top_k + 1;
+    expect_rejected(cfg);
+  }
+  {
+    CustomMoeTestConfig cfg;
+    cfg.attr_model_dim_override = cfg.d_in + 16;
+    expect_rejected(cfg);
+  }
+  {
+    CustomMoeTestConfig cfg;
+    cfg.attr_hidden_dim_override = cfg.d_mid + 16;
+    expect_rejected(cfg);
+  }
+  {
+    CustomMoeTestConfig cfg;
+    cfg.omit_custom_attrs = true;
+    expect_rejected(cfg);
+  }
+  {
+    CustomMoeTestConfig cfg;
+    cfg.empty_custom_options = true;
+    expect_rejected(cfg);
+  }
+  {
+    // Truncated / malformed FlexBuffers payload (< 3 bytes) on custom "moe".
+    CustomMoeTestConfig cfg;
+    cfg.raw_custom_options = std::vector<uint8_t>{0xff, 0xff};
+    expect_rejected(cfg);
+  }
+  {
+    // Truncated / malformed FlexBuffers payload on composite odml.moe_experts.
+    CustomMoeTestConfig cfg;
+    cfg.use_composite_op = true;
+    cfg.raw_custom_options = std::vector<uint8_t>{0xff, 0xff};
+    expect_rejected(cfg);
+  }
+  {
+    // Valid FlexBuffers payload whose root is not a map (scalar int).
+    flexbuffers::Builder fbb;
+    fbb.Int(42);
+    fbb.Finish();
+    CustomMoeTestConfig cfg;
+    cfg.raw_custom_options = fbb.GetBuffer();
+    expect_rejected(cfg);
+  }
+  {
+    // Non-divisible MultiAxisQuantization blocksize.
+    CustomMoeTestConfig cfg;
+    cfg.ma_blocksize_override = 5;
+    expect_rejected(cfg);
+  }
+  {
+    // Non-divisible explicit scale num_blocks.
+    CustomMoeTestConfig cfg;
+    cfg.scale_num_blocks_override = 3;
+    cfg.ma_blocksize_override = 0;
+    expect_rejected(cfg);
+  }
+  {
+    // Explicit scale num_blocks != D_in / ma_blocksize.
+    CustomMoeTestConfig cfg;
+    cfg.ma_blocksize_override = 16;
+    cfg.scale_num_blocks_override = 2;
+    expect_rejected(cfg);
+  }
+  {
+    // Negative gate_softcap.
+    CustomMoeTestConfig cfg;
+    cfg.activation = "silu";
+    cfg.gate_softcap = -1.0f;
+    expect_rejected(cfg);
+  }
+  {
+    // Non-finite up_softcap (NaN and +Inf).
+    CustomMoeTestConfig cfg;
+    cfg.activation = "silu";
+    cfg.up_softcap = std::numeric_limits<float>::quiet_NaN();
+    expect_rejected(cfg);
+    cfg.up_softcap = std::numeric_limits<float>::infinity();
+    expect_rejected(cfg);
+  }
+  {
+    // Positive softcap with non-silu activation.
+    CustomMoeTestConfig cfg;
+    cfg.activation = "gelu_tanh";
+    cfg.gate_softcap = 1.0f;
+    expect_rejected(cfg);
+  }
+  {
+    // Non-numeric gate_softcap (string) and up_softcap (bool).
+    CustomMoeTestConfig cfg;
+    cfg.activation = "silu";
+    cfg.non_numeric_gate_softcap = true;
+    expect_rejected(cfg);
+
+    CustomMoeTestConfig cfg2;
+    cfg2.activation = "silu";
+    cfg2.non_numeric_up_softcap = true;
+    expect_rejected(cfg2);
+  }
+  {
+    // K > E bound check (tensor shape matches attr_num_active_experts, so
+    // `attr_num_active_experts <= attr_num_experts` is reached).
+    CustomMoeTestConfig cfg;
+    cfg.top_k = cfg.num_experts + 1;
+    expect_rejected(cfg);
+  }
+}
+
+TEST(MoeTest, CustomOpBlockwiseV2Int4) {
+  CustomMoeTestConfig cfg;
+  cfg.seq_len = 2;
+  cfg.weight_type = TensorType_INT4;
+  cfg.weight_type_attr = "int4";
+  cfg.block_size = 32;
+  cfg.use_blockwise_v2_quant = true;
+  cfg.activation = "gelu_tanh";
+
+  CustomBlockwiseMoeModel model(cfg);
+  ASSERT_EQ(model.NumYnnNodes(), 1);
+  ASSERT_EQ(model.NumExecutedNodes(), 1);
+
+  const std::vector<float> tokens =
+      MakeTokens(cfg.batch_size * cfg.seq_len * cfg.d_in);
+  const std::vector<float> rw(cfg.batch_size * cfg.seq_len * cfg.top_k, 0.5f);
+  std::vector<int32_t> ei(cfg.batch_size * cfg.seq_len * cfg.top_k);
+  for (size_t i = 0; i < ei.size(); ++i) {
+    ei[i] = static_cast<int32_t>((i * 2 + 1) % cfg.num_experts);
+  }
+  model.PopulateTensor(model.tokens(), tokens);
+  model.PopulateTensor(model.rw(), rw);
+  model.PopulateTensor(model.ei(), ei);
+  ASSERT_EQ(model.Invoke(), kTfLiteOk);
+
+  std::vector<float> expected(cfg.batch_size * cfg.seq_len * cfg.d_in);
+  RunReferenceMoeWithActivation(
+      cfg.batch_size, cfg.seq_len, cfg.d_in, cfg.d_mid, cfg.num_experts,
+      cfg.top_k, tokens.data(), rw.data(), ei.data(), model.w_gate_ref().data(),
+      model.w_up_ref().data(), model.w_down_ref().data(),
+      model.scale_ref().data(), model.scale_ref().size(),
+      ReferenceActivation::kGeluTanh, expected.data());
+  float max_abs = 0.0f;
+  for (float v : expected) max_abs = std::max(max_abs, std::abs(v));
+  ASSERT_GT(max_abs, 1e-3f);
+  const std::vector<float> actual = model.ExtractOutput();
+  for (int i = 0; i < cfg.batch_size * cfg.seq_len * cfg.d_in; ++i) {
+    EXPECT_NEAR(actual[i], expected[i], 0.02f * max_abs) << "at " << i;
   }
 }
 

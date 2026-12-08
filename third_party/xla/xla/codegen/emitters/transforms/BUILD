@@ -70,29 +70,11 @@ cc_library(
     srcs = ["lowering_utils.cc"],
     hdrs = ["lowering_utils.h"],
     deps = [
-        "//xla/tsl/platform:logging",
-        "@com_google_absl//absl/strings:str_format",
         "@llvm-project//llvm:Support",
         "@llvm-project//mlir:ArithDialect",
         "@llvm-project//mlir:IR",
-        "@llvm-project//mlir:LLVMCommonConversion",
-        "@llvm-project//mlir:LLVMDialect",
-        "@llvm-project//mlir:MathDialect",
         "@llvm-project//mlir:Support",
     ],
-)
-
-gentbl_cc_library(
-    name = "lower_to_llvm_cpu_inc_gen",
-    compatible_with = get_compatible_with_portable(),
-    tbl_outs = {"lower_to_llvm_cpu.h.inc": [
-        "-gen-pass-decls",
-        "-name=TransformsLLVMCPU",
-    ]},
-    tblgen = "@llvm-project//mlir:mlir-tblgen",
-    td_file = "lower_to_llvm_cpu.td",
-    visibility = ["//visibility:private"],
-    deps = ["@llvm-project//mlir:PassBaseTdFiles"],
 )
 
 cc_library(
@@ -157,76 +139,6 @@ cc_library(
     ],
 )
 
-cc_library(
-    name = "lower_to_llvm_cpu_pass",
-    srcs = ["lower_to_llvm_cpu.cc"],
-    hdrs = ["lower_to_llvm_cpu.h"],
-    deps = [
-        ":lower_to_llvm_common",
-        ":lower_to_llvm_cpu_inc_gen",
-        "@llvm-project//mlir:FuncDialect",
-        "@llvm-project//mlir:Pass",
-        "@llvm-project//mlir:Support",
-    ],
-)
-
-gentbl_cc_library(
-    name = "lower_to_llvm_gpu_inc_gen",
-    compatible_with = get_compatible_with_portable(),
-    tbl_outs = {"lower_to_llvm_gpu.h.inc": [
-        "-gen-pass-decls",
-        "-name=TransformsLLVMGPU",
-    ]},
-    tblgen = "@llvm-project//mlir:mlir-tblgen",
-    td_file = "lower_to_llvm_gpu.td",
-    visibility = ["//visibility:private"],
-    deps = ["@llvm-project//mlir:PassBaseTdFiles"],
-)
-
-cc_library(
-    name = "lower_to_llvm_gpu_pass",
-    srcs = ["lower_to_llvm_gpu.cc"],
-    hdrs = ["lower_to_llvm_gpu.h"],
-    deps = [
-        ":lower_to_llvm_common",
-        ":lower_to_llvm_gpu_inc_gen",
-        ":lowering_utils",
-        "//xla/codegen:device_spec",
-        "//xla/stream_executor:device_description",
-        "//xla/stream_executor:device_description_proto_cc",
-        "//xla/tsl/platform:logging",
-        "@com_google_protobuf//:protobuf",
-        "@llvm-project//llvm:Support",
-        "@llvm-project//mlir:AMDGPUDialect",
-        "@llvm-project//mlir:AMDGPUToROCDL",
-        "@llvm-project//mlir:AffineToStandard",
-        "@llvm-project//mlir:ArithToLLVM",
-        "@llvm-project//mlir:ArithTransforms",
-        "@llvm-project//mlir:ComplexToLLVM",
-        "@llvm-project//mlir:ControlFlowToLLVM",
-        "@llvm-project//mlir:FuncDialect",
-        "@llvm-project//mlir:FuncToLLVM",
-        "@llvm-project//mlir:GPUToLLVMSPVTransforms",
-        "@llvm-project//mlir:GPUToNVVMTransforms",
-        "@llvm-project//mlir:GPUToROCDLTransforms",
-        "@llvm-project//mlir:IR",
-        "@llvm-project//mlir:LLVMCommonConversion",
-        "@llvm-project//mlir:LLVMDialect",
-        "@llvm-project//mlir:MathDialect",
-        "@llvm-project//mlir:MathToLLVM",
-        "@llvm-project//mlir:MemRefToLLVM",
-        "@llvm-project//mlir:NVVMDialect",
-        "@llvm-project//mlir:Pass",
-        "@llvm-project//mlir:ROCDLDialect",
-        "@llvm-project//mlir:SCFToControlFlow",
-        "@llvm-project//mlir:Support",
-        "@llvm-project//mlir:TransformUtils",
-        "@llvm-project//mlir:UBToLLVM",
-        "@llvm-project//mlir:VectorToLLVM",
-        "@tsl//tsl/platform:protobuf",
-    ],
-)
-
 gentbl_cc_library(
     name = "passes_inc_gen",
     compatible_with = get_compatible_with_portable(),
@@ -270,9 +182,9 @@ cc_library(
         "//xla/codegen/emitters:utils",
         "//xla/codegen/emitters/ir:xla",
         "//xla/codegen/intrinsic:erf",
-        "//xla/codegen/intrinsic:exp",
+        "//xla/codegen/intrinsic:fpext",
         "//xla/codegen/intrinsic:fptrunc",
-        "//xla/codegen/intrinsic:log1p",
+        "//xla/codegen/intrinsic:intrinsic_list",
         "//xla/codegen/intrinsic:rsqrt",
         "//xla/codegen/intrinsic:tanh",
         "//xla/codegen/intrinsic:type",

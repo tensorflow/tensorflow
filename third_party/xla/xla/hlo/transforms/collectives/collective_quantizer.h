@@ -45,6 +45,15 @@ namespace xla {
 // into
 //
 //   unary --> collective --> dequantization/type conversion.
+//
+// The bitcasts, copies and reshapes between an all-gather and a quantization or
+// type conversion may additionally be used by reductions of all elements, or of
+// their absolute values, to the minimum or maximum. These are replaced with a
+// reduction of the operand of the all-gather followed by an all-reduce. The
+// results are identical unless the operand contains NaNs, which the all-reduce
+// is not guaranteed to propagate. As each all-reduce is an additional
+// collective, the reductions are only replaced when the all-gather shrinks by
+// a minimum number of bytes per reduction.
 class CollectiveQuantizer : public HloModulePass {
  public:
   absl::string_view name() const override { return "collective-quantizer"; }

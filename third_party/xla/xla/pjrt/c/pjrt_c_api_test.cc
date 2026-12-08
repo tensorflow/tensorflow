@@ -464,7 +464,8 @@ TEST_F(PjrtCApiTest, CompileXlaComputation) {
   device_assignment(0, 0) = 0;
   xla::DeviceAssignmentProto proto;
   device_assignment.Serialize(&proto);
-  std::string device_assignment_str = proto.SerializeAsString();
+  [[maybe_unused]] std::string device_assignment_str =
+      proto.SerializeAsString();
   std::string options_str = BuildSingleDeviceCompileOptionStr();
   args.compile_options = options_str.c_str();
   args.compile_options_size = options_str.size();
@@ -534,7 +535,8 @@ TEST_F(PjrtCApiTest, CompileInvalidProgramFormat) {
   device_assignment(0, 0) = 0;
   xla::DeviceAssignmentProto proto;
   device_assignment.Serialize(&proto);
-  std::string device_assignment_str = proto.SerializeAsString();
+  [[maybe_unused]] std::string device_assignment_str =
+      proto.SerializeAsString();
   std::string options_str = BuildSingleDeviceCompileOptionStr();
   args.compile_options = options_str.c_str();
   args.compile_options_size = options_str.size();
@@ -569,9 +571,9 @@ TEST_F(PjrtCApiTest, PluginAttributes) {
     auto [_, did_not_exist_yet] = names.insert(args.attributes[i].name);
     EXPECT_TRUE(did_not_exist_yet);
   }
-  EXPECT_TRUE(names.find("xla_version") != names.end());
-  EXPECT_TRUE(names.find("stablehlo_current_version") != names.end());
-  EXPECT_TRUE(names.find("stablehlo_minimum_version") != names.end());
+  EXPECT_TRUE(names.contains("xla_version"));
+  EXPECT_TRUE(names.contains("stablehlo_current_version"));
+  EXPECT_TRUE(names.contains("stablehlo_minimum_version"));
 }
 
 // --------------------------------- Devices -----------------------------------

@@ -271,7 +271,7 @@ bool AllowedInGemmFusion(const HloInstruction& instr) {
 bool IncludeInSearchSpace(const HloInstruction& instr,
                           const se::GpuComputeCapability& gpu_version) {
   return AllowedInGemmFusion(instr) &&
-         IsTritonSupportedInstruction(instr, gpu_version);
+         IsTritonSupportedInstructionForFusion(instr, gpu_version);
 }
 
 HloInstruction* CreateBitcastWithShape(Shape shape,

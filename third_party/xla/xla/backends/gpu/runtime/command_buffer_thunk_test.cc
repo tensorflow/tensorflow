@@ -348,6 +348,70 @@ TEST(CommandBufferThunkTest, UpdatePolicyIgnoresVaRemappedAllocations) {
   ASSERT_EQ(dst, std::vector<int32_t>(4, 7));
 }
 
+TEST(CommandBufferThunkTest, CachedDynamicAllocationsTrackAddressChanges) {
+  se::StreamExecutor* stream_executor = GpuExecutor();
+  ASSERT_OK_AND_ASSIGN(auto stream, stream_executor->CreateStream());
+  constexpr int64_t kLength = 4;
+  constexpr int64_t kBytes = sizeof(int32_t) * kLength;
+  Shape shape = ShapeUtil::MakeShape(S32, {kLength});
+  auto a = stream_executor->AllocateArray<int32_t>(kLength, 0);
+  auto b = stream_executor->AllocateArray<int32_t>(kLength, 0);
+  auto c = stream_executor->AllocateArray<int32_t>(kLength, 0);
+  ASSERT_OK(stream->Memset32(&a, 42, kBytes));
+  ASSERT_OK(stream->Memset32(&c, 7, kBytes));
+
+  BufferAllocation source(0, kBytes, 0);
+  BufferAllocation destination(1, kBytes, 0);
+  int record_count = 0;
+  CommandSequence commands;
+  commands.Emplace<CountingDeviceToDeviceCopyThunk>(
+      Thunk::ThunkInfo(),
+      ShapedSlice{BufferAllocation::Slice(&source, 0, kBytes), shape},
+      ShapedSlice{BufferAllocation::Slice(&destination, 0, kBytes), shape},
+      kBytes, &record_count);
+  ASSERT_OK_AND_ASSIGN(CommandExecutor executor,
+                       CommandExecutor::Create(std::move(commands), serialize));
+  CommandBufferThunk thunk(std::move(executor), Thunk::ThunkInfo(),
+                           /*devices_in_process=*/1);
+  se::StreamExecutorAddressAllocator allocator(stream_executor);
+  BufferAllocations ab({a, b}, 0, &allocator);
+  BufferAllocations cb({c, b}, 0, &allocator);
+
+  // The destination is persistent and the source is dynamic. The persistent
+  // allocation indices stay the same for the lifetime of the thunk.
+  TestThunkParams params(stream_executor, &ab, stream.get());
+  params.WithCommandBufferTraceStream(stream.get())
+      .WithPersistentAllocIndices({1});
+  auto execute = [&](BufferAllocations& allocations) {
+    return thunk.ExecuteOnStream(
+        params.WithBufferAllocations(&allocations).ExecuteParams());
+  };
+  std::vector<int32_t> result(kLength);
+
+  // Unchanged addresses replay without recording.
+  ASSERT_OK(execute(ab));
+  ASSERT_OK(execute(ab));
+  ASSERT_OK(stream->BlockHostUntilDone());
+  ASSERT_OK(stream->Memcpy(result.data(), b, kBytes));
+  EXPECT_THAT(result, ElementsAre(42, 42, 42, 42));
+  EXPECT_EQ(record_count, 1);
+
+  // The cached dynamic allocation indices must still be checked for address
+  // changes on every execution.
+  ASSERT_OK(execute(cb));
+  ASSERT_OK(stream->BlockHostUntilDone());
+  ASSERT_OK(stream->Memcpy(result.data(), b, kBytes));
+  EXPECT_THAT(result, ElementsAre(7, 7, 7, 7));
+  EXPECT_EQ(record_count, 2);
+
+  ASSERT_OK(execute(ab));
+  ASSERT_OK(execute(ab));
+  ASSERT_OK(stream->BlockHostUntilDone());
+  ASSERT_OK(stream->Memcpy(result.data(), b, kBytes));
+  EXPECT_THAT(result, ElementsAre(42, 42, 42, 42));
+  EXPECT_EQ(record_count, 3);
+}
+
 TEST(CommandBufferThunkTest, AbsentPersistentAllocIndicesFallsBackToThunks) {
   se::StreamExecutor* stream_executor = GpuExecutor();
   ASSERT_OK_AND_ASSIGN(auto stream, stream_executor->CreateStream());

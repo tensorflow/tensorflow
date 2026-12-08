@@ -50,7 +50,6 @@ class MemoryKind {
     // different length will lead to a different pointer during interning.
     return memory_kind_.data() == other.memory_kind_.data();
   }
-  bool operator!=(const MemoryKind& other) const { return !(*this == other); }
 
   template <typename H>
   friend H AbslHashValue(H h, const MemoryKind& memory_kind) {

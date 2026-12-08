@@ -31,7 +31,9 @@ def XlaCpuDialect : Dialect {
   ];
 
   let cppNamespace = "::xla::cpu";
-  let useDefaultTypePrinterParser = 1;
+  let hasTypes = 1;
+  let useDefaultOperationRegistration = 1;
+  let hasInitializer = 0;
 }
 
 #endif // XLA_BACKENDS_CPU_CODEGEN_EMITTERS_IR_XLA_CPU_DIALECT

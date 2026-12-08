@@ -34,6 +34,7 @@ limitations under the License.
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
+#include "xla/backends/gpu/hlo/utils/dynamic_slicing_utils.h"
 #include "xla/core/collectives/reduction_kind.h"
 #include "xla/hlo/analysis/hlo_replication_analysis.h"
 #include "xla/hlo/analysis/while_loop_analysis.h"
@@ -51,7 +52,6 @@ limitations under the License.
 #include "xla/literal_util.h"
 #include "xla/service/call_graph.h"
 #include "xla/service/collective_ops_utils.h"
-#include "xla/service/gpu/dynamic_slicing_utils.h"
 #include "xla/service/pattern_matcher.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
@@ -1478,6 +1478,9 @@ absl::StatusOr<bool> WhileLoopAllReduceCodeMotion::RunImpl(
     if (while_caller_instructions.empty()) {
       continue;
     }
+    // Sort by unique id so caller rewriting (and operand users_ swap-and-pop)
+    // is deterministic; caller_instructions() has unspecified order.
+    absl::c_sort(while_caller_instructions, HloPtrComparator{});
     std::vector<HloAllReduceInstructionBase*> while_body_all_reduces;
     for (HloInstruction* while_body_instruction :
          computation->MakeInstructionPostOrder()) {

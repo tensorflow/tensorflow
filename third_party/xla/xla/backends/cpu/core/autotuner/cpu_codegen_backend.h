@@ -54,12 +54,6 @@ class CpuCodegenBackend : public CodegenBackend {
 
   std::string version() const override { return "unknown"; }
 
-  absl::StatusOr<std::vector<EstimatedConfig>> GetSupportedConfigsWithEstimates(
-      const HloInstruction& instr) override {
-    return absl::UnimplementedError(
-        "GetSupportedConfigsWithEstimates is not implemented for CPU backend.");
-  }
-
   absl::StatusOr<std::unique_ptr<Executable>> Compile(
       const HloInstruction& hlo_instruction,
       const xla::BackendConfig& config) override {

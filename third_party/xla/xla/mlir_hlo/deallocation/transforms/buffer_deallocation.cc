@@ -339,7 +339,7 @@ class BufferDeallocation : public BufferPlacementTransformationBase {
         return;
       }
       for (Value value : it->second) {
-        if (valuesToFree.count(value) > 0) {
+        if (valuesToFree.contains(value)) {
           continue;
         }
         Block *parentBlock = value.getParentBlock();

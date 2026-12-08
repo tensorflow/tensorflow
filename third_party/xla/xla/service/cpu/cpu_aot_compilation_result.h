@@ -146,14 +146,6 @@ class CpuAotCompilationResult : public CompiledModule {
     return obj_files;
   }
 
-  std::vector<ObjFileProto> obj_files_protos() const {
-    std::vector<ObjFileProto> obj_files;
-    for (const auto& obj_file : proto_.object_files()) {
-      obj_files.push_back(obj_file);
-    }
-    return obj_files;
-  }
-
   std::optional<size_t> temp_allocation_index() const {
     return temp_allocation_index_;
   }

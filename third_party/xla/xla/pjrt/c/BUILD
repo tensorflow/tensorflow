@@ -347,6 +347,18 @@ cc_library(
 )
 
 cc_library(
+    name = "pjrt_c_api_raw_client_cross_host_transfers_extension_hdrs",
+    hdrs = ["pjrt_c_api_raw_client_cross_host_transfers_extension.h"],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":pjrt_c_api_device_event_hdrs",
+        ":pjrt_c_api_hdrs",
+        ":pjrt_c_api_raw_buffer_extension_hdrs",
+        ":pjrt_c_api_raw_client_hdrs",
+    ],
+)
+
+cc_library(
     name = "pjrt_c_api_raw_buffer_internal",
     srcs = ["pjrt_c_api_raw_buffer_internal.cc"],
     hdrs = ["pjrt_c_api_raw_buffer_internal.h"],

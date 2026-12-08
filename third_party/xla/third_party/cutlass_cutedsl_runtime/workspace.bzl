@@ -7,17 +7,17 @@ load(
     "get_env_var",
 )
 
-CUTLASS_CUTEDSL_RUNTIME_VERSION = "4.6.1"
+CUTLASS_CUTEDSL_RUNTIME_VERSION = "4.8.1"
 
 # Non-CUDA builds can still analyze the test-only FFI target. CUDA 12 is the
 # oldest artifact in this release and is used only when CUDA is not configured.
 _DEFAULT_CUDA_MAJOR = "12"
 
 _ARTIFACTS = {
-    "aarch64-cuda12": "6d09d85ade64973d91cc70b05a2067ba00873874c6ecc3095c1309216ce904c2",
-    "aarch64-cuda13": "8dfe0548abf69e96db2fc6fa5c9cc253de43122d8b10a79f476e0e46380a0c2e",
-    "x86_64-cuda12": "f3480065a0ed5beb916577b44b2853511d0a9a6dad1846a5941324986947bc24",
-    "x86_64-cuda13": "94b356f853ea409fb0aa857a962b18c0c756aee24947e430101bf4f2657c5247",
+    "aarch64-cuda12": "b3842ad7fc6ad5cad494ba877c54e5040ea2e0767a111892c13672fde9ad72b5",
+    "aarch64-cuda13": "f49a346f32deda4612f2f0c328f0e0cd14663060a335c2e34ec3bc3633d1f9cf",
+    "x86_64-cuda12": "348e2cf3faa9c1337bb320c7e46a0d913ea2d5ffe6b41cd8c67f1db467f17f06",
+    "x86_64-cuda13": "29d63cc94c4888f773190a75f4dbcd12b8624fb87560437b989c1fe95dea485b",
 }
 
 _HOST_ARCHITECTURES = {

@@ -40,6 +40,7 @@ limitations under the License.
 #include "xla/backends/cpu/codegen/target_machine_features.h"
 #include "xla/backends/cpu/codegen/tiled/tiled_fusion_support.h"
 #include "xla/backends/cpu/codegen/work_dimensions_util.h"
+#include "xla/codegen/device_spec.h"
 #include "xla/codegen/intrinsic/intrinsic.h"
 #include "xla/codegen/intrinsic_lib.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
@@ -52,6 +53,7 @@ limitations under the License.
 #include "xla/literal.h"
 #include "xla/primitive_util.h"
 #include "xla/service/cpu/cpu_options.h"
+#include "xla/service/cpu/ir_emission_utils.h"
 #include "xla/service/hlo_cost_analysis.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
@@ -448,14 +450,15 @@ class DefaultCostModel final : public ParallelCostModel {
                    const HloCostAnalysis::ShapeSizeFunction& shape_size,
                    int64_t effective_vector_bytes,
                    TargetIntrinsicWidths intrinsic_widths, bool has_avx512bf16,
-                   bool enable_tiled_emitter)
+                   bool enable_tiled_emitter, CpuDeviceSpec cpu_device_spec)
       : max_parallelism_(max_parallelism),
         max_memory_tasks_(ComputeMaxMemoryBandwidthTasks(max_parallelism)),
         shape_size_(shape_size),
         effective_vector_bytes_(effective_vector_bytes),
         intrinsic_widths_(std::move(intrinsic_widths)),
         has_avx512bf16_(has_avx512bf16),
-        enable_tiled_emitter_(enable_tiled_emitter) {}
+        enable_tiled_emitter_(enable_tiled_emitter),
+        cpu_device_spec_(cpu_device_spec) {}
   ~DefaultCostModel() override = default;
 
   int64_t GetParallelTaskCount(HloInstruction* instruction) override {
@@ -466,6 +469,9 @@ class DefaultCostModel final : public ParallelCostModel {
       if (operand->shape().is_unbounded_dynamic()) {
         return 1;
       }
+    }
+    if (IsCpuScatterFusion(*instruction)) {
+      return ChooseScatterTaskCount(*Cast<HloFusionInstruction>(instruction));
     }
 
     const ExecutionCostNs cost =
@@ -487,6 +493,20 @@ class DefaultCostModel final : public ParallelCostModel {
     double f64_vec;
     double f32_libm;
     double f64_libm;
+  };
+
+  struct ScatterProducerCost {
+    double cycles = 0.0;
+    double read_bytes = 0.0;
+    double miss_ns = 0.0;
+  };
+
+  struct ScatterCostEstimate {
+    double seq_core_ns = 0.0;
+    double seq_mem_ns = 0.0;
+    double false_share_base_ns = 0.0;
+    double dest_lines = 1.0;
+    double line_share_prob = 0.0;
   };
 
   // Nominal all core turbo frequency (2.5 GHz) for server x86 CPUs under SIMD
@@ -529,6 +549,21 @@ class DefaultCostModel final : public ParallelCostModel {
   // partitioned dimension, requiring a partial tail guard or peeled tail loop
   // and steering choices toward exact divisors when available.
   static constexpr double kInBoundsGuardFactor = 1.25;
+
+  // Scatter destination residency, atomic execution, and cross core cache line
+  // coherence parameters calibrated on 64 core server CPUs. Random scatter
+  // destinations up to 64 MiB stay largely within shared L3 (avoiding repeated
+  // DRAM write allocate traffic), while atomic RFO traffic and sub cache line
+  // unique index false sharing contend on the shared coherence interconnect.
+  static constexpr double kScatterSharedL3Bytes =
+      static_cast<double>(64LL << 20);
+  static constexpr double kScatterRandomDramNs = 12.0;
+  static constexpr double kScatterAtomicRmwNs = 5.0;
+  static constexpr double kScatterAtomicCasNs = 12.0;
+  static constexpr double kScatterAtomicCoherenceNs = 16.0;
+  static constexpr double kScatterHotLineSerialNs = 28.0;
+  static constexpr double kScatterFalseShareRmwNs = 8.0;
+  static constexpr double kScatterFalseShareStoreNs = 3.5;
 
   static double SequentialMemoryTimeNs(double read_bytes, double write_bytes) {
     const double physical_bytes =
@@ -840,8 +875,9 @@ class DefaultCostModel final : public ParallelCostModel {
         return 7.5 / static_cast<double>(lanes) + SubF32ConvertOverhead(ty);
       }
 
-      // Transcendentals with no vectorized intrinsic in XLA:CPU; lowered to
-      // scalar libm calls.
+      // Query `IntrinsicFunctionLib` by opcode name so any vectorized
+      // intrinsic is picked up automatically; ops without one fall back to the
+      // scalar libm costs.
       case HloOpcode::kAcosh:
       case HloOpcode::kAsinh:
       case HloOpcode::kAtanh:
@@ -852,7 +888,11 @@ class DefaultCostModel final : public ParallelCostModel {
         if (is_complex) {
           return fty == F64 ? 120.0 : 75.0;
         }
-        return (fty == F64 ? 65.0 : 30.0) + SubF32ConvertOverhead(ty);
+        return IntrinsicCycles(
+                   absl::StrCat("xla.", HloOpcodeString(op.opcode())), ty,
+                   {/*f32_vec=*/25.0, /*f64_vec=*/45.0, /*f32_libm=*/30.0,
+                    /*f64_libm=*/65.0}) +
+               SubF32ConvertOverhead(ty);
 
       case HloOpcode::kPower:
         if (primitive_util::IsIntegralType(ty)) {
@@ -1616,6 +1656,241 @@ class DefaultCostModel final : public ParallelCostModel {
     return best_tasks;
   }
 
+  ScatterProducerCost EstimateScatterProducerCost(
+      const HloFusionInstruction& fusion,
+      const HloScatterInstruction& scatter) const {
+    absl::flat_hash_set<int64_t> dest_params;
+    for (const HloInstruction* operand : scatter.scatter_operands()) {
+      const HloInstruction* base = operand;
+      while (base->opcode() == HloOpcode::kBitcast) {
+        base = base->operand(0);
+      }
+      if (base->opcode() == HloOpcode::kParameter) {
+        dest_params.insert(base->parameter_number());
+      }
+    }
+
+    const FusionCostContext ctx{/*fusion=*/&fusion};
+    ScatterProducerCost cost;
+    for (const HloInstruction* instr :
+         fusion.fused_instructions_computation()->MakeInstructionPostOrder()) {
+      if (instr == &scatter || instr->user_count() == 0) {
+        continue;
+      }
+      if (instr->opcode() == HloOpcode::kParameter ||
+          instr->opcode() == HloOpcode::kConstant) {
+        if (instr->opcode() == HloOpcode::kParameter &&
+            dest_params.contains(instr->parameter_number())) {
+          continue;
+        }
+        if (instr->opcode() == HloOpcode::kConstant &&
+            SafeArrayElements(instr->shape()) <= 1.0) {
+          continue;
+        }
+        const HloInstruction* sole_user =
+            instr->user_count() == 1 ? instr->users()[0] : nullptr;
+        if (sole_user != nullptr && sole_user->opcode() == HloOpcode::kGather &&
+            sole_user->operand(0) == instr) {
+          continue;
+        }
+        double util = 1.0;
+        if (sole_user != nullptr &&
+            (sole_user->opcode() == HloOpcode::kSlice ||
+             sole_user->opcode() == HloOpcode::kDynamicSlice) &&
+            sole_user->operand(0) == instr) {
+          util = SliceOperandUtilization(*sole_user, /*util=*/1.0);
+        }
+        cost.read_bytes += util * ArrayBytes(instr->shape());
+        continue;
+      }
+      if (instr->opcode() == HloOpcode::kGather) {
+        AccumulateGatherMemoryCost(*instr, /*utilization=*/1.0, cost.read_bytes,
+                                   cost.miss_ns);
+      }
+      cost.cycles += InstructionComputeCycles(*instr, ctx);
+    }
+    return cost;
+  }
+
+  ScatterCostEstimate EstimateScatterCost(const HloFusionInstruction& fusion,
+                                          const HloScatterInstruction& scatter,
+                                          int64_t num_updates,
+                                          int64_t slice_elems) const {
+    const double updates = static_cast<double>(num_updates);
+    const double total_elems = updates * static_cast<double>(slice_elems);
+    const ScatterProducerCost producer =
+        EstimateScatterProducerCost(fusion, scatter);
+
+    const bool use_atomics = !scatter.unique_indices();
+    const double unique_false_share_ns =
+        use_atomics
+            ? 0.0
+            : (IsCpuScatterOverwrite(scatter) ? kScatterFalseShareStoreNs
+                                              : kScatterFalseShareRmwNs);
+
+    ScatterCostEstimate estimate;
+    double write_bytes = 0.0;
+    double dest_miss_ns = 0.0;
+    int64_t min_vec_lanes =
+        VectorLanes(scatter.scatter_operands()[0]->shape().element_type());
+    for (int64_t i = 0; i < scatter.scatter_operand_count(); ++i) {
+      const Shape& op_shape = scatter.scatter_operands()[i]->shape();
+      const Shape& upd_shape = scatter.scatter_updates()[i]->shape();
+      const double op_bytes = ArrayBytes(op_shape);
+      const double elem_bytes = ArrayElementBytes(op_shape);
+
+      int64_t contiguous_elems = 1;
+      for (int64_t dim : LayoutUtil::MinorToMajor(op_shape)) {
+        const int64_t slice_dim = upd_shape.dimensions(dim + 1);
+        contiguous_elems *= slice_dim;
+        if (slice_dim < op_shape.dimensions(dim)) {
+          break;
+        }
+      }
+      const double contiguous_bytes =
+          static_cast<double>(contiguous_elems) * elem_bytes;
+      const double bursts_per_update = static_cast<double>(slice_elems) /
+                                       static_cast<double>(contiguous_elems);
+      const double burst_bytes =
+          std::min(op_bytes, std::max(contiguous_bytes, kCacheLineBytes));
+      const double op_bursts = updates * bursts_per_update;
+      const double op_lines = std::max(1.0, std::ceil(op_bytes / burst_bytes));
+      const double op_line_share = -std::expm1(-op_bursts / op_lines);
+      double op_write = op_bursts * burst_bytes;
+      if (op_bytes <= kL2TierBytes) {
+        op_write = std::min(op_write, op_bytes);
+      } else if (op_bytes <= kScatterSharedL3Bytes) {
+        // Repeated touches to cache lines resident in shared L3 avoid repeated
+        // DRAM write allocate traffic.
+        op_write = std::min(op_bytes,
+                            std::max(total_elems * elem_bytes,
+                                     op_lines * op_line_share * burst_bytes));
+      }
+      write_bytes += op_write;
+      if (op_bytes > kScatterSharedL3Bytes) {
+        dest_miss_ns += op_bursts * kScatterRandomDramNs;
+      } else if (op_bytes > kL2TierBytes) {
+        dest_miss_ns += op_bursts * kRandomL3FetchNs;
+      }
+      if (!use_atomics && contiguous_bytes < kCacheLineBytes) {
+        estimate.false_share_base_ns +=
+            op_bursts * unique_false_share_ns * op_line_share;
+      }
+      if (i == 0) {
+        estimate.dest_lines = op_lines;
+        estimate.line_share_prob = op_line_share;
+      }
+      min_vec_lanes = std::min<int64_t>(
+          min_vec_lanes,
+          std::min<int64_t>(contiguous_elems,
+                            VectorLanes(op_shape.element_type())));
+    }
+
+    const ScatterDimensionNumbers& dnums = scatter.scatter_dimension_numbers();
+    const int64_t index_vec_size =
+        scatter.scatter_indices()->shape().dimensions(dnums.index_vector_dim());
+    const double index_cycles =
+        updates * (1.0 + static_cast<double>(index_vec_size));
+    const double reducer_cycles =
+        (total_elems / static_cast<double>(min_vec_lanes)) *
+        std::max(1.5, SubcomputationCyclesPerInvocation(*scatter.to_apply()));
+
+    estimate.seq_core_ns =
+        (producer.cycles + index_cycles + reducer_cycles) / kCyclesPerNs +
+        producer.miss_ns;
+    estimate.seq_mem_ns = std::max(
+        SequentialMemoryTimeNs(producer.read_bytes, write_bytes), dest_miss_ns);
+    return estimate;
+  }
+
+  int64_t ChooseScatterTaskCount(const HloFusionInstruction& fusion) const {
+    const int64_t max_scatter_wg =
+        GetCpuScatterMaxWorkGroups(fusion, max_parallelism_, cpu_device_spec_);
+    if (max_scatter_wg < 2) {
+      return 1;
+    }
+
+    const auto& scatter =
+        *Cast<HloScatterInstruction>(fusion.fused_expression_root());
+    const Shape& first_update_shape = scatter.scatter_updates()[0]->shape();
+    const int64_t num_updates = first_update_shape.dimensions(0);
+    const int64_t slice_elems =
+        Product(first_update_shape.dimensions().subspan(1));
+    const double updates = static_cast<double>(num_updates);
+    const double total_elems = updates * static_cast<double>(slice_elems);
+    const ScatterCostEstimate cost =
+        EstimateScatterCost(fusion, scatter, num_updates, slice_elems);
+
+    const double seq_wall_ns = std::max(cost.seq_core_ns, cost.seq_mem_ns);
+    if (!std::isfinite(seq_wall_ns) || seq_wall_ns < 2.0 * kMinWorkPerTaskNs) {
+      return 1;
+    }
+
+    const int64_t work_capped_tasks = static_cast<int64_t>(std::min<double>(
+        static_cast<double>(max_scatter_wg), seq_wall_ns / kMinWorkPerTaskNs));
+    const int64_t max_tasks = std::min(max_scatter_wg, work_capped_tasks);
+    if (max_tasks < 2) {
+      return 1;
+    }
+
+    const bool use_atomics = !scatter.unique_indices();
+    const bool direct_rmw = use_atomics && IsCpuScatterDirectAtomicRmw(scatter);
+    const double cas_scale = direct_rmw ? 1.0 : 2.0;
+    const double atomic_ns =
+        use_atomics ? (direct_rmw ? kScatterAtomicRmwNs : kScatterAtomicCasNs)
+                    : 0.0;
+
+    // Minimize wall * sqrt(actual_wg), matching ChooseTaskCount so extra tasks
+    // must justify their CPU time while charging random destination misses,
+    // sub cache line false sharing, and atomic coherence against shared memory
+    // parallelism.
+    double best_objective = seq_wall_ns;
+    int64_t best_tasks = 1;
+    absl::flat_hash_set<int64_t> evaluated_workgroups;
+    evaluated_workgroups.reserve(static_cast<size_t>(max_tasks));
+
+    for (int64_t tasks = 2; tasks <= max_tasks; ++tasks) {
+      const int64_t chunk = CeilOfRatio(num_updates, tasks);
+      const int64_t actual_wg = CeilOfRatio(num_updates, chunk);
+      if (actual_wg < 2 || !evaluated_workgroups.insert(actual_wg).second) {
+        continue;
+      }
+      const double wg = static_cast<double>(actual_wg);
+      const double work_frac = static_cast<double>(chunk) / updates;
+      const double imbalance = work_frac * wg;
+      const double other_frac = (wg - 1.0) / wg;
+      double task_core_ns = cost.seq_core_ns * work_frac;
+      double serial_line_ns = 0.0;
+      double coherence_mem_ns = cost.false_share_base_ns * other_frac;
+      if (use_atomics) {
+        task_core_ns += total_elems * atomic_ns * work_frac;
+        coherence_mem_ns = total_elems * cas_scale * kScatterAtomicCoherenceNs *
+                           other_frac * cost.line_share_prob;
+        serial_line_ns =
+            (total_elems / cost.dest_lines) *
+            (atomic_ns + cas_scale * kScatterHotLineSerialNs * other_frac);
+      }
+      const double mem_parallelism =
+          static_cast<double>(std::min(actual_wg, max_memory_tasks_));
+      const double task_mem_ns =
+          ((cost.seq_mem_ns + coherence_mem_ns) / mem_parallelism) * imbalance;
+      const double wall_ns =
+          kDispatchBaseNs + kDispatchPerTaskNs * wg +
+          std::max({task_core_ns, serial_line_ns, task_mem_ns});
+      const double objective = wall_ns * std::sqrt(wg);
+      if (objective < best_objective) {
+        best_objective = objective;
+        best_tasks = actual_wg;
+      }
+    }
+
+    VLOG(3) << "ParallelCostModel scatter " << fusion.name()
+            << " seq_core_us=" << (cost.seq_core_ns / 1e3)
+            << " seq_mem_us=" << (cost.seq_mem_ns / 1e3)
+            << " atomics=" << use_atomics << " -> tasks=" << best_tasks;
+    return best_tasks;
+  }
+
   const int64_t max_parallelism_;
   const int64_t max_memory_tasks_;
   const HloCostAnalysis::ShapeSizeFunction shape_size_;
@@ -1623,6 +1898,7 @@ class DefaultCostModel final : public ParallelCostModel {
   const TargetIntrinsicWidths intrinsic_widths_;
   const bool has_avx512bf16_;
   const bool enable_tiled_emitter_;
+  const CpuDeviceSpec cpu_device_spec_;
 };
 
 }  // namespace
@@ -1670,7 +1946,8 @@ std::unique_ptr<ParallelCostModel> CreateDefaultParallelCostModel(
   return std::make_unique<DefaultCostModel>(
       max_parallelism, shape_size, effective_vector_bytes,
       std::move(intrinsic_widths), has_avx512bf16,
-      options::EnableTiledEmitter(module.config()));
+      options::EnableTiledEmitter(module.config()),
+      target_machine_features.cpu_device_spec());
 }
 
 }  // namespace xla::cpu

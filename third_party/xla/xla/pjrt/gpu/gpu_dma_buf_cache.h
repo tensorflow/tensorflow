@@ -49,6 +49,11 @@ class GpuDmaBufCache : public std::enable_shared_from_this<GpuDmaBufCache> {
 
     // Byte offset of the requested buffer from the start of `dma_buf`.
     uint64_t offset = 0;
+
+    // Process-unique non-zero identifier for this dma-buf export instance.
+    // Cached exports sharing a chunk share the same `region_id`; each uncached
+    // export receives a distinct `region_id`.
+    uint64_t region_id = 0;
   };
 
   using ExportFn =
@@ -85,11 +90,8 @@ class GpuDmaBufCache : public std::enable_shared_from_this<GpuDmaBufCache> {
   void RecordAlloc(void* ptr, int32_t device_ordinal, size_t bytes);
   void RecordFree(void* ptr, int32_t device_ordinal, size_t bytes);
 
-  // Protects `chunks_` and `next_id_`.
+  // Protects `chunks_`.
   absl::Mutex mu_;
-
-  // Monotonically increasing chunk allocation ID.
-  uint64_t next_id_ ABSL_GUARDED_BY(mu_) = 0;
 
   // Tracked suballocator chunks keyed by device ordinal. A flat vector with
   // linear scan is intentional: default BFC preallocates a single chunk per

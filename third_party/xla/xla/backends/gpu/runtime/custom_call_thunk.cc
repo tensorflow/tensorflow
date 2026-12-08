@@ -722,8 +722,8 @@ absl::StatusOr<const se::CommandBuffer::Command*> CustomCallThunk::Record(
     deps.assign(record_create.dependencies.begin(),
                 record_create.dependencies.end());
   }
-  XLA_FFI_RecordContext record_ctx = {command_buffer, executor, std::move(deps),
-                                      use_pdl_};
+  XLA_FFI_RecordContext record_ctx = {command_buffer, executor,
+                                      std::move(deps)};
 
   XLA_FFI_RecordFrame record_frame{&record_ctx,    GetXlaFfiRecordApi(),
                                    action_to_pass, commands_storage,

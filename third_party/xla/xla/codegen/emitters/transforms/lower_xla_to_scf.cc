@@ -25,7 +25,6 @@ limitations under the License.
 #include "mlir/Dialect/LLVMIR/LLVMTypes.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
-#include "mlir/Dialect/Vector/IR/VectorOps.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinOps.h"
@@ -251,73 +250,6 @@ struct RewriteXlaLoop : mlir::OpRewritePattern<LoopOp> {
   }
 };
 
-mlir::VectorType getThreadLevelVectorType(
-    gpu::IndexedVectorType indexed_vector) {
-  auto data_type = indexed_vector.getElementType();
-  SmallVector<int64_t> vector_dims;
-  if (auto complex = mlir::dyn_cast<mlir::ComplexType>(data_type)) {
-    vector_dims.push_back(2);
-    data_type = complex.getElementType();
-  }
-  IndexingMap map = indexed_vector.getIndexingMapAttr().getIndexingMap();
-  for (auto bound : map.GetSymbolBounds()) {
-    vector_dims.push_back(bound.GetLoopTripCount());
-  }
-  return mlir::VectorType::get(vector_dims, data_type);
-}
-
-struct RewriteInsert : mlir::OpRewritePattern<gpu::InsertOp> {
-  RewriteInsert(mlir::MLIRContext* context,
-                const LowerXlaToScfPassOptions& options)
-      : OpRewritePattern(context) {}
-
-  mlir::LogicalResult matchAndRewrite(
-      gpu::InsertOp op, mlir::PatternRewriter& rewriter) const override {
-    ImplicitLocOpBuilder b(op.getLoc(), rewriter);
-    auto i0 = mlir::arith::ConstantIndexOp::create(b, 0);
-    auto i1 = mlir::arith::ConstantIndexOp::create(b, 1);
-    auto convert = mlir::UnrealizedConversionCastOp::create(
-                       b, getThreadLevelVectorType(op.getSource().getType()),
-                       op.getSource())
-                       .getResult(0);
-    // InsertOp's map attribute (op.getMap()) is a mapping from
-    //    indexed_vector index -> tensor index.
-    // We get indexed_vector index by using its encoding map (source_map).
-    // So we loop over indexed_vector encoding map and use the results as the
-    // dimensions for InsertOp's map in order to get the final tensor index.
-    auto source_map = op.getSource().getType().getIndexingMapAttr();
-    auto loop = LoopOp::create(
-        b, source_map, op.getIndices(), ValueRange{op.getDest()},
-        [&](OpBuilder&, Location, ValueRange ivs, ValueRange map_results,
-            ValueRange iter_args) {
-          SmallVector<mlir::OpFoldResult> vector_offset(ivs);
-          Value scalar;
-          if (auto complex = mlir::dyn_cast<mlir::ComplexType>(
-                  op.getSource().getType().getElementType())) {
-            vector_offset.insert(vector_offset.begin(), i0.getResult());
-            auto real =
-                mlir::vector::ExtractOp::create(b, convert, vector_offset);
-            vector_offset.front() = i1.getResult();
-            auto imag =
-                mlir::vector::ExtractOp::create(b, convert, vector_offset);
-            scalar = mlir::complex::CreateOp::create(b, complex, real, imag)
-                         .getResult();
-          } else {
-            scalar = mlir::vector::ExtractOp::create(b, convert, vector_offset)
-                         .getResult();
-          }
-          auto tensor_indices = ApplyIndexingOp::create(
-              b, map_results, ValueRange(), op.getMap().getIndexingMap());
-          Value new_tensor = mlir::tensor::InsertOp::create(
-              b, scalar, iter_args.back(), tensor_indices.getResults());
-          YieldOp::create(b, new_tensor);
-        });
-    rewriter.replaceOp(op, loop->getResults());
-
-    return success();
-  }
-};
-
 class LowerXlaToScfPass
     : public impl::LowerXlaToScfPassBase<LowerXlaToScfPass> {
  public:
@@ -330,7 +262,7 @@ class LowerXlaToScfPass
     auto* ctx = &getContext();
     mlir::RewritePatternSet patterns(ctx);
     patterns.add<RewritePredicatedInsert, RewritePredicatedExtract,
-                 RewriteShuffleReduce, RewriteInsert>(ctx, options_);
+                 RewriteShuffleReduce>(ctx, options_);
     if (mlir::failed(
             mlir::applyPatternsGreedily(getOperation(), std::move(patterns)))) {
       signalPassFailure();

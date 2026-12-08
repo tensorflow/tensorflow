@@ -33,6 +33,7 @@ limitations under the License.
 #include "xla/hlo/transforms/instruction_fusion.h"
 #include "xla/hlo/utils/hlo_traversal.h"
 #include "xla/service/gpu/gpu_device_info_for_tests.h"
+#include "xla/service/hlo_module_config.h"
 #include "xla/stream_executor/device_description.h"
 #include "xla/stream_executor/device_description.pb.h"
 #include "xla/tsl/platform/statusor.h"
@@ -2070,6 +2071,28 @@ ENTRY main {
   analysis = HloFusionAnalysis::Create(*root, device_info_b200);
   config = ComputeLoopFusionConfig(analysis, root->shape());
   EXPECT_EQ(config, 8);
+}
+
+TEST_F(GpuFusibleTest,
+       ComputeLoopFusionConfigForLoopTransposeNonDefaultLayout) {
+  HloModuleConfig module_config = GetModuleConfigForTest();
+  module_config.mutable_debug_options()
+      .set_xla_gpu_experimental_max_unroll_factor(16);
+  ASSERT_OK_AND_ASSIGN(auto module,
+                       ParseAndReturnVerifiedModule(R"(
+HloModule m
+
+ENTRY main {
+  p0 = s8[8,256,2048,2]{3,0,2,1} parameter(0)
+  ROOT res = s8[8,2048,256,2]{3,0,2,1} transpose(p0), dimensions={0,2,1,3}
+}
+)",
+                                                    module_config));
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  se::DeviceDescription device_info_b200{
+      TestGpuDeviceInfo::B200SXMDeviceInfo()};
+  auto analysis = HloFusionAnalysis::Create(*root, device_info_b200);
+  EXPECT_EQ(ComputeLoopFusionConfig(analysis, root->shape()), 16);
 }
 
 TEST_F(GpuFusibleTest,

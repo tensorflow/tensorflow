@@ -40,7 +40,6 @@ inline DiffOptions ParseTfliteDiffFlags(int* argc, char** argv) {
     string reference_tflite_model;
   } values;
 
-  std::string delegate_name;
   std::vector<tensorflow::Flag> flags = {
       tensorflow::Flag("tensorflow_model", &values.tensorflow_model,
                        "Path of tensorflow model."),

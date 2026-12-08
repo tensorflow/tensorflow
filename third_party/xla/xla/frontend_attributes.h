@@ -33,6 +33,10 @@ inline constexpr char kXlaDisjointReadWriteRegions[] =
 // 'instruction' has disjoint read/write buffer regions.
 void SetDisjointReadWriteRegionsAttr(HloInstruction* instruction);
 
+// Erases all spellings of the disjoint read/write regions frontend attribute
+// from 'instruction'.
+void EraseDisjointReadWriteRegionsAttr(HloInstruction* instruction);
+
 // Returns 'true' if in-place 'instruction' has the kXlaDisjointReadWriteRegions
 // frontend attribute set (returns false otherwise).
 bool HasDisjointReadWriteRegionsAttr(const HloInstruction* instruction);

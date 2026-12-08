@@ -26,6 +26,7 @@ limitations under the License.
 #include "absl/base/attributes.h"
 #include "absl/base/casts.h"
 #include "absl/cleanup/cleanup.h"
+#include "absl/log/log.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
@@ -88,10 +89,52 @@ void CleanUpCallerDefinedCBuffers(absl::Span<const char* const> char_buffers) {
 // Cleans up C buffers allocated by the plugin-side code and passed to the
 // caller-side code. Example buffers include those used to propagate the
 // compiled output programs.
+bool HasV1PhaseCompileExtension(
+    const PJRT_PhaseCompile_Extension* phase_compile_extension) {
+  return phase_compile_extension != nullptr &&
+         phase_compile_extension->base.struct_size >=
+             PJRT_STRUCT_SIZE(PJRT_PhaseCompile_Extension,
+                              phase_compile_c_buffers_destroy);
+}
+
+absl::Status RequireV1PhaseCompileExtension(
+    const PJRT_PhaseCompile_Extension* phase_compile_extension) {
+  if (!HasV1PhaseCompileExtension(phase_compile_extension)) {
+    return absl::UnimplementedError(
+        "PhaseCompile extension does not implement v1.");
+  }
+  return absl::OkStatus();
+}
+
+bool HasV2PhaseCompileExtension(
+    const PJRT_PhaseCompile_Extension* phase_compile_extension) {
+  return phase_compile_extension != nullptr &&
+         phase_compile_extension->base.struct_size >=
+             PJRT_STRUCT_SIZE(PJRT_PhaseCompile_Extension,
+                              phase_compile_link_relocatables);
+}
+
+absl::Status RequireV2PhaseCompileExtension(
+    const PJRT_PhaseCompile_Extension* phase_compile_extension) {
+  if (!HasV2PhaseCompileExtension(phase_compile_extension)) {
+    return absl::UnimplementedError(
+        "PhaseCompile extension does not implement v2.");
+  }
+  return absl::OkStatus();
+}
+
 ABSL_ATTRIBUTE_NO_SANITIZE_CFI void CleanUpPluginDefinedCBuffers(
     const char** char_buffers, const size_t* char_buffer_sizes,
     size_t num_char_buffers,
     const PJRT_PhaseCompile_Extension* phase_compile_extension) {
+  if (!HasV1PhaseCompileExtension(phase_compile_extension) ||
+      phase_compile_extension->phase_compile_c_buffers_destroy == nullptr) {
+    if (num_char_buffers != 0 || char_buffers != nullptr) {
+      LOG(ERROR) << "Potential resource leak: phase compile extension has no C "
+                    "buffer destructor";
+    }
+    return;
+  }
   PJRT_PhaseCompile_C_Buffers_Destroy_Args destroy_args;
   destroy_args.struct_size =
       PJRT_PhaseCompile_C_Buffers_Destroy_Args_STRUCT_SIZE;
@@ -105,6 +148,14 @@ ABSL_ATTRIBUTE_NO_SANITIZE_CFI void CleanUpPluginDefinedCBuffers(
 ABSL_ATTRIBUTE_NO_SANITIZE_CFI void DestroyPhaseCompiler(
     const PJRT_PhaseCompile_Extension* phase_compile_extension,
     const PJRT_PhaseCompiler* p_compiler) {
+  if (!HasV1PhaseCompileExtension(phase_compile_extension) ||
+      phase_compile_extension->phase_compile_destroy_compiler == nullptr) {
+    if (p_compiler != nullptr) {
+      LOG(ERROR) << "Potential resource leak: phase compile extension has no "
+                    "phase compiler destructor";
+    }
+    return;
+  }
   PJRT_PhaseCompile_Destroy_Compiler_Args destroy_args;
   destroy_args.struct_size =
       PJRT_PhaseCompile_Destroy_Compiler_Args_STRUCT_SIZE;
@@ -117,6 +168,14 @@ ABSL_ATTRIBUTE_NO_SANITIZE_CFI void DestroyRelocatable(
     const PJRT_Api* c_api,
     const PJRT_PhaseCompile_Extension* phase_compile_extension,
     PJRT_Relocatable* reloc) {
+  if (!HasV2PhaseCompileExtension(phase_compile_extension) ||
+      phase_compile_extension->relocatable_destroy == nullptr) {
+    if (reloc != nullptr) {
+      LOG(ERROR) << "Potential resource leak: phase compile extension has no "
+                    "relocatable destructor";
+    }
+    return;
+  }
   PJRT_Relocatable_Destroy_Args destroy_args;
   destroy_args.struct_size = PJRT_Relocatable_Destroy_Args_STRUCT_SIZE;
   destroy_args.extension_start = nullptr;
@@ -158,6 +217,12 @@ const PJRT_PhaseCompiler* PjRtCApiPhaseCompiler::GetPhaseCompiler() const {
 
 ABSL_ATTRIBUTE_NO_SANITIZE_CFI absl::StatusOr<std::vector<std::string>>
 PjRtCApiPhaseCompiler::GetPhaseNames() {
+  ABSL_RETURN_IF_ERROR(RequireV1PhaseCompileExtension(phase_compile_extension_));
+  if (phase_compile_extension_->phase_compile_get_phase_names == nullptr) {
+    return absl::UnimplementedError(
+        "PhaseCompile extension does not implement "
+        "phase_compile_get_phase_names.");
+  }
   PJRT_PhaseCompile_Get_PhaseNames_Args args;
   args.struct_size = PJRT_PhaseCompile_Get_PhaseNames_Args_STRUCT_SIZE;
   args.extension_start = nullptr;
@@ -181,6 +246,11 @@ PjRtCApiPhaseCompiler::RunPhases(
     std::vector<xla::PjRtPartialProgramProto>&& partial_programs_in,
     const xla::PjRtTopologyDescription& topology,
     const std::vector<std::string>& phases_to_run) {
+  ABSL_RETURN_IF_ERROR(RequireV1PhaseCompileExtension(phase_compile_extension_));
+  if (phase_compile_extension_->phase_compile_run_phases == nullptr) {
+    return absl::UnimplementedError(
+        "PhaseCompile extension does not implement phase_compile_run_phases.");
+  }
   // Plugin-agnostic validation of the input programs and phases.
   ABSL_RETURN_IF_ERROR(ValidatePhases(partial_programs_in, phases_to_run));
 
@@ -264,6 +334,13 @@ PjRtCApiPhaseCompiler::CompileToRelocatable(
     CompileOptions options, MaybeOwningMlirModule module,
     const PjRtTopologyDescription& topology, absl::string_view name,
     bool is_entrypoint, PjRtClient* client) {
+  ABSL_RETURN_IF_ERROR(RequireV2PhaseCompileExtension(phase_compile_extension_));
+  if (phase_compile_extension_->phase_compile_compile_to_relocatable ==
+      nullptr) {
+    return absl::UnimplementedError(
+        "PhaseCompile extension does not implement "
+        "phase_compile_compile_to_relocatable.");
+  }
   if (!module.mlir_module()) {
     return absl::InvalidArgumentError(
         "PjRtCApiPhaseCompiler::CompileToRelocatable: MLIR module is null");
@@ -320,6 +397,13 @@ PjRtCApiPhaseCompiler::CompileToRelocatable(
 ABSL_ATTRIBUTE_NO_SANITIZE_CFI absl::StatusOr<std::unique_ptr<PjRtRelocatable>>
 PjRtCApiPhaseCompiler::DeserializeRelocatable(
     absl::string_view serialized) const {
+  ABSL_RETURN_IF_ERROR(RequireV2PhaseCompileExtension(phase_compile_extension_));
+  if (phase_compile_extension_->phase_compile_deserialize_relocatable ==
+      nullptr) {
+    return absl::UnimplementedError(
+        "PhaseCompile extension does not implement "
+        "phase_compile_deserialize_relocatable.");
+  }
   PJRT_PhaseCompile_DeserializeRelocatable_Args args;
   args.struct_size = PJRT_PhaseCompile_DeserializeRelocatable_Args_STRUCT_SIZE;
   args.extension_start = nullptr;
@@ -340,6 +424,12 @@ PjRtCApiPhaseCompiler::LinkRelocatables(
     CompileOptions options, const PjRtTopologyDescription& topology,
     std::shared_ptr<const PjRtRelocatable> entrypoint,
     std::vector<std::shared_ptr<const PjRtRelocatable>> dependencies) {
+  ABSL_RETURN_IF_ERROR(RequireV2PhaseCompileExtension(phase_compile_extension_));
+  if (phase_compile_extension_->phase_compile_link_relocatables == nullptr) {
+    return absl::UnimplementedError(
+        "PhaseCompile extension does not implement "
+        "phase_compile_link_relocatables.");
+  }
   PJRT_TopologyDescription* topology_description =
       absl::down_cast<const PjRtCApiTopologyDescription*>(&topology)
           ->c_topology();

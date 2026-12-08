@@ -23,27 +23,41 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include "absl/algorithm/container.h"
+#include "absl/container/flat_hash_map.h"
+#include "absl/container/flat_hash_set.h"
 #include "absl/log/check.h"
 #include "absl/status/status.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
 #include "xla/backends/gpu/runtime/async_thunk.h"
+#include "xla/backends/gpu/runtime/buffer_allocations.h"
 #include "xla/backends/gpu/runtime/command.h"
+#include "xla/backends/gpu/runtime/command_buffer_requests.h"
 #include "xla/backends/gpu/runtime/command_executor.h"
+#include "xla/backends/gpu/runtime/command_state.h"
 #include "xla/backends/gpu/runtime/conditional_thunk.h"
 #include "xla/backends/gpu/runtime/execution_stream_id.h"
 #include "xla/backends/gpu/runtime/kernel_thunk.h"
 #include "xla/backends/gpu/runtime/sequential_thunk.h"
 #include "xla/backends/gpu/runtime/thunk.h"
 #include "xla/backends/gpu/runtime/thunk_id.h"
+#include "xla/backends/gpu/runtime/traced_command_buffer.h"
 #include "xla/backends/gpu/runtime/while_thunk.h"
 #include "xla/codegen/emitters/kernel_arguments.h"
 #include "xla/runtime/execution_graph.h"
 #include "xla/service/buffer_assignment.h"
 #include "xla/service/gpu/launch_dimensions.h"
+#include "xla/service/service_executable_run_options.h"
 #include "xla/service/shaped_slice.h"
 #include "xla/shape_util.h"
+#include "xla/stream_executor/command_buffer.h"
+#include "xla/stream_executor/device_address.h"
 #include "xla/stream_executor/gpu/tma_metadata.h"
+#include "xla/stream_executor/mock_command_buffer.h"
+#include "xla/stream_executor/mock_stream.h"
+#include "xla/stream_executor/mock_stream_executor.h"
+#include "xla/stream_executor/stream.h"
 #include "xla/tsl/platform/test.h"
 #include "xla/xla_data.pb.h"
 #include "tsl/platform/status_matchers.h"
@@ -81,6 +95,18 @@ class FakeKernelThunk : public KernelThunk {
   }
 };
 
+class WarmupFakeKernelThunk : public FakeKernelThunk {
+ public:
+  using FakeKernelThunk::FakeKernelThunk;
+
+  bool requires_warmup() const override { return true; }
+};
+
+class FakeTraceCommand : public Command {
+ public:
+  BufferUses buffer_uses() const override { return {}; }
+};
+
 class CommandBufferCmdEmitterTest : public testing::Test {
  public:
   Thunk::ThunkInfo NextThunkInfo(absl::string_view profile_annotation) {
@@ -90,15 +116,44 @@ class CommandBufferCmdEmitterTest : public testing::Test {
     return thunk_info;
   }
 
+  std::string CommandName(const Command* command) {
+    return std::string(command->profile_annotation());
+  }
+
+  std::vector<Command*> TopLevelCommands(CommandExecutor& commands) {
+    absl::flat_hash_set<const Command*> nested;
+    std::vector<Command*> top_level;
+    CHECK_OK(commands.Walk([&](Command* command) {
+      if (nested.contains(command)) {
+        return absl::OkStatus();
+      }
+      top_level.push_back(command);
+      return command->Walk([&](Command* child) {
+        if (child != command) {
+          nested.insert(child);
+        }
+        return absl::OkStatus();
+      });
+    }));
+    return top_level;
+  }
+
   std::map<std::string, ExecutionGraph::NodeId> NamesToNodeIds(
       CommandExecutor& commands) {
     std::map<std::string, ExecutionGraph::NodeId> name_to_node_id;
     ExecutionGraph::NodeId node_id = 0;
-    CHECK_OK(commands.Walk([&name_to_node_id, &node_id](Command* command) {
-      name_to_node_id[std::string(command->profile_annotation())] = node_id++;
-      return absl::OkStatus();
-    }));
+    for (Command* command : TopLevelCommands(commands)) {
+      name_to_node_id[CommandName(command)] = node_id++;
+    }
     return name_to_node_id;
+  }
+
+  std::vector<std::string> CommandNames(CommandExecutor& commands) {
+    std::vector<std::string> names;
+    for (Command* command : TopLevelCommands(commands)) {
+      names.push_back(CommandName(command));
+    }
+    return names;
   }
 
  private:
@@ -147,6 +202,462 @@ TEST_F(CommandBufferCmdEmitterTest, ConcurrentAndSequentialExecutionGraphs) {
                          ConvertToCommands(thunks, options));
     EXPECT_FALSE(commands.execution_graph()->is_sequential());
   }
+}
+
+TEST_F(CommandBufferCmdEmitterTest,
+       LocalityRegionsBecomeIndependentChildBranchesWithDoneBarriers) {
+  BufferAllocation allocation(/*index=*/0, /*size=*/5 * 1024, /*color=*/0);
+  auto slice = [&](int64_t index) {
+    return BufferAllocation::Slice(&allocation, index * 1024, 1024);
+  };
+
+  ThunkSequence thunks;
+  thunks.Emplace<FakeKernelThunk>(NextThunkInfo("parent"), slice(0));
+
+  auto make_locality_start = [&](absl::string_view name, uint64_t domain,
+                                 int64_t slice_index) {
+    ThunkSequence nested;
+    nested.Emplace<FakeKernelThunk>(NextThunkInfo("nested"),
+                                    slice(slice_index));
+    return std::make_unique<AsyncStartThunk>(
+        NextThunkInfo(name), LocalityDomainStreamId(domain), std::move(nested),
+        /*devices_per_host=*/1);
+  };
+
+  auto start0 = make_locality_start("ld0", 0, 1);
+  auto execution0 = start0->async_execution();
+  auto start1 = make_locality_start("ld1", 1, 2);
+  auto execution1 = start1->async_execution();
+  thunks.push_back(std::move(start0));
+  thunks.push_back(std::move(start1));
+  thunks.Emplace<AsyncDoneThunk>(NextThunkInfo("done0"), execution0);
+  thunks.Emplace<AsyncDoneThunk>(NextThunkInfo("done1"), execution1);
+  thunks.Emplace<FakeKernelThunk>(NextThunkInfo("after"), slice(4));
+
+  ConvertToCommandsOptions options;
+  options.synchronization_mode =
+      CommandExecutor::SynchronizationMode::kConcurrent;
+  ASSERT_OK_AND_ASSIGN(CommandExecutor commands,
+                       ConvertToCommands(thunks, options));
+  std::optional<const ExecutionGraph> graph = commands.execution_graph();
+  ASSERT_TRUE(graph.has_value());
+  EXPECT_EQ(graph->nodes_defs().size(), 6);
+  EXPECT_FALSE(commands.requires_update_on_execute());
+
+  auto ids = NamesToNodeIds(commands);
+  const auto& defs = graph->nodes_defs();
+  auto has_edge = [&](absl::string_view from, absl::string_view to) {
+    return absl::c_any_of(
+        defs[ids[std::string(from)]].out_edges,
+        [&](const auto& edge) { return edge.id == ids[std::string(to)]; });
+  };
+
+  EXPECT_TRUE(has_edge("parent", "ld0"));
+  EXPECT_TRUE(has_edge("parent", "ld1"));
+  EXPECT_FALSE(has_edge("ld0", "ld1"));
+  EXPECT_FALSE(has_edge("ld1", "ld0"));
+  EXPECT_TRUE(has_edge("ld0", "done0"));
+  EXPECT_TRUE(has_edge("ld1", "done1"));
+  EXPECT_TRUE(has_edge("done0", "done1"));
+  EXPECT_TRUE(has_edge("done1", "after"));
+}
+
+TEST_F(CommandBufferCmdEmitterTest, LhsPreservesLocalityDagAndSameDomainFifo) {
+  BufferAllocation allocation(/*index=*/0, /*size=*/7 * 1024, /*color=*/0);
+  auto slice = [&](int64_t index) {
+    return BufferAllocation::Slice(&allocation, index * 1024, 1024);
+  };
+  auto make_locality_start = [&](absl::string_view name, uint64_t domain,
+                                 int64_t slice_index) {
+    ThunkSequence nested;
+    nested.Emplace<FakeKernelThunk>(NextThunkInfo("nested"),
+                                    slice(slice_index));
+    return std::make_unique<AsyncStartThunk>(
+        NextThunkInfo(name), LocalityDomainStreamId(domain), std::move(nested),
+        /*devices_per_host=*/1);
+  };
+
+  ThunkSequence thunks;
+  thunks.Emplace<FakeKernelThunk>(NextThunkInfo("parent"), slice(0));
+  auto start0_first = make_locality_start("ld0_first", 0, 1);
+  auto execution0_first = start0_first->async_execution();
+  auto start1 = make_locality_start("ld1", 1, 2);
+  auto execution1 = start1->async_execution();
+  auto start0_second = make_locality_start("ld0_second", 0, 3);
+  auto execution0_second = start0_second->async_execution();
+  thunks.push_back(std::move(start0_first));
+  thunks.push_back(std::move(start1));
+  thunks.push_back(std::move(start0_second));
+  thunks.Emplace<AsyncDoneThunk>(NextThunkInfo("done0_first"),
+                                 execution0_first);
+  thunks.Emplace<AsyncDoneThunk>(NextThunkInfo("done1"), execution1);
+  thunks.Emplace<AsyncDoneThunk>(NextThunkInfo("done0_second"),
+                                 execution0_second);
+  thunks.Emplace<FakeKernelThunk>(NextThunkInfo("after"), slice(6));
+
+  ConvertToCommandsOptions options;
+  options.synchronization_mode = CommandExecutor::SynchronizationMode::kLHS;
+  ASSERT_OK_AND_ASSIGN(CommandExecutor commands,
+                       ConvertToCommands(thunks, options));
+  std::optional<const ExecutionGraph> graph = commands.execution_graph();
+  ASSERT_TRUE(graph.has_value());
+  // kLHS joins through stream frontiers, so done thunks emit no nodes:
+  // parent, three locality starts and after.
+  ASSERT_EQ(graph->nodes_defs().size(), 5);
+
+  auto ids = NamesToNodeIds(commands);
+  EXPECT_EQ(ids.count("done0_first"), 0);
+  const auto& defs = graph->nodes_defs();
+  auto has_path = [&](absl::string_view from, absl::string_view to) {
+    std::vector<bool> visited(defs.size(), false);
+    std::vector<ExecutionGraph::NodeId> worklist = {ids[std::string(from)]};
+    while (!worklist.empty()) {
+      ExecutionGraph::NodeId current = worklist.back();
+      worklist.pop_back();
+      if (current == ids[std::string(to)]) {
+        return true;
+      }
+      if (visited[current]) {
+        continue;
+      }
+      visited[current] = true;
+      for (const auto& edge : defs[current].out_edges) {
+        worklist.push_back(edge.id);
+      }
+    }
+    return false;
+  };
+
+  EXPECT_TRUE(has_path("parent", "ld0_first"));
+  EXPECT_TRUE(has_path("parent", "ld1"));
+  EXPECT_TRUE(has_path("parent", "ld0_second"));
+  EXPECT_FALSE(has_path("ld0_first", "ld1"));
+  EXPECT_FALSE(has_path("ld1", "ld0_first"));
+  EXPECT_FALSE(has_path("ld1", "ld0_second"));
+  EXPECT_TRUE(has_path("ld0_first", "ld0_second"));
+  EXPECT_TRUE(has_path("ld0_first", "after"));
+  EXPECT_TRUE(has_path("ld1", "after"));
+  EXPECT_TRUE(has_path("ld0_second", "after"));
+}
+
+TEST_F(CommandBufferCmdEmitterTest,
+       SerializePreservesLocalityCommandOrderWithoutExecutionGraph) {
+  BufferAllocation allocation(/*index=*/0, /*size=*/4 * 1024, /*color=*/0);
+  auto slice = [&](int64_t index) {
+    return BufferAllocation::Slice(&allocation, index * 1024, 1024);
+  };
+  auto make_locality_start = [&](absl::string_view name, uint64_t domain,
+                                 int64_t slice_index) {
+    ThunkSequence nested;
+    nested.Emplace<FakeKernelThunk>(NextThunkInfo("nested"),
+                                    slice(slice_index));
+    return std::make_unique<AsyncStartThunk>(
+        NextThunkInfo(name), LocalityDomainStreamId(domain), std::move(nested),
+        /*devices_per_host=*/1);
+  };
+
+  ThunkSequence thunks;
+  thunks.Emplace<FakeKernelThunk>(NextThunkInfo("parent"), slice(0));
+  auto start0 = make_locality_start("ld0", 0, 1);
+  auto execution0 = start0->async_execution();
+  auto start1 = make_locality_start("ld1", 1, 2);
+  auto execution1 = start1->async_execution();
+  thunks.push_back(std::move(start0));
+  thunks.push_back(std::move(start1));
+  thunks.Emplace<AsyncDoneThunk>(NextThunkInfo("done0"), execution0);
+  thunks.Emplace<AsyncDoneThunk>(NextThunkInfo("done1"), execution1);
+  thunks.Emplace<FakeKernelThunk>(NextThunkInfo("after"), slice(3));
+
+  ConvertToCommandsOptions options;
+  options.synchronization_mode =
+      CommandExecutor::SynchronizationMode::kSerialize;
+  ASSERT_OK_AND_ASSIGN(CommandExecutor commands,
+                       ConvertToCommands(thunks, options));
+
+  EXPECT_FALSE(commands.execution_graph().has_value());
+  EXPECT_THAT(CommandNames(commands),
+              ElementsAre("parent", "ld0", "ld1", "done0", "done1", "after"));
+}
+
+TEST_F(CommandBufferCmdEmitterTest,
+       SameDomainLocalityStartsPreserveStreamOrder) {
+  BufferAllocation allocation(/*index=*/0, /*size=*/2 * 1024, /*color=*/0);
+  auto make_start = [&](absl::string_view name, int64_t offset) {
+    ThunkSequence nested;
+    nested.Emplace<FakeKernelThunk>(
+        NextThunkInfo("nested"),
+        BufferAllocation::Slice(&allocation, offset, /*size=*/1024));
+    return std::make_unique<AsyncStartThunk>(
+        NextThunkInfo(name), LocalityDomainStreamId(0), std::move(nested),
+        /*devices_per_host=*/1);
+  };
+
+  ThunkSequence thunks;
+  auto start0 = make_start("ld0_first", /*offset=*/0);
+  auto execution0 = start0->async_execution();
+  auto start1 = make_start("ld0_second", /*offset=*/1024);
+  auto execution1 = start1->async_execution();
+  thunks.push_back(std::move(start0));
+  thunks.push_back(std::move(start1));
+  thunks.Emplace<AsyncDoneThunk>(NextThunkInfo("done0"), execution0);
+  thunks.Emplace<AsyncDoneThunk>(NextThunkInfo("done1"), execution1);
+  for (std::unique_ptr<Thunk>& thunk : thunks) {
+    thunk->set_concurrent_region_id(1);
+  }
+
+  ConvertToCommandsOptions options;
+  options.synchronization_mode =
+      CommandExecutor::SynchronizationMode::kConcurrentRegions;
+  ASSERT_OK_AND_ASSIGN(CommandExecutor commands,
+                       ConvertToCommands(thunks, options));
+  std::optional<const ExecutionGraph> graph = commands.execution_graph();
+  ASSERT_TRUE(graph.has_value());
+
+  auto ids = NamesToNodeIds(commands);
+  const auto& defs = graph->nodes_defs();
+  auto has_path = [&](ExecutionGraph::NodeId from, ExecutionGraph::NodeId to) {
+    std::vector<bool> visited(defs.size(), false);
+    std::vector<ExecutionGraph::NodeId> worklist = {from};
+    while (!worklist.empty()) {
+      ExecutionGraph::NodeId current = worklist.back();
+      worklist.pop_back();
+      if (current == to) {
+        return true;
+      }
+      if (visited[current]) {
+        continue;
+      }
+      visited[current] = true;
+      for (const auto& edge : defs[current].out_edges) {
+        worklist.push_back(edge.id);
+      }
+    }
+    return false;
+  };
+  EXPECT_TRUE(has_path(ids["ld0_first"], ids["ld0_second"]));
+}
+
+TEST_F(CommandBufferCmdEmitterTest,
+       ConcurrentRegionsPreservesProgramOrderForLocalityDependencies) {
+  BufferAllocation allocation(/*index=*/0, /*size=*/3 * 1024, /*color=*/0);
+  auto slice = [&](int64_t index) {
+    return BufferAllocation::Slice(&allocation, index * 1024, 1024);
+  };
+  auto info = [&](absl::string_view name) {
+    Thunk::ThunkInfo thunk_info = NextThunkInfo(name);
+    thunk_info.concurrent_region_id = 1;
+    return thunk_info;
+  };
+
+  ThunkSequence nested0;
+  nested0.Emplace<FakeKernelThunk>(info("ld0_first_body"), slice(0));
+  auto start0 = std::make_unique<AsyncStartThunk>(
+      info("ld0_first"), LocalityDomainStreamId(0), std::move(nested0),
+      /*devices_per_host=*/1);
+  auto execution0 = start0->async_execution();
+
+  ThunkSequence nested1;
+  nested1.Emplace<FakeKernelThunk>(info("ld0_second_body"), slice(1));
+  auto start1 = std::make_unique<AsyncStartThunk>(
+      info("ld0_second"), LocalityDomainStreamId(0), std::move(nested1),
+      /*devices_per_host=*/1);
+  auto execution1 = start1->async_execution();
+
+  // Program order places `parent_b` after `ld0_second`, while the 2-lane
+  // concurrent region scheduler schedules `parent_b` (in-degree 0) ahead of
+  // `ld0_second` (which waits on `ld0_first`). Locality dependency inference
+  // must follow program order so `parent_b` does not serialize `ld0_second`.
+  ThunkSequence thunks;
+  thunks.push_back(std::move(start0));
+  thunks.push_back(std::move(start1));
+  thunks.Emplace<FakeKernelThunk>(info("parent_b"), slice(2));
+  thunks.Emplace<AsyncDoneThunk>(info("done0_first"), execution0);
+  thunks.Emplace<AsyncDoneThunk>(info("done0_second"), execution1);
+
+  ConvertToCommandsOptions options;
+  options.synchronization_mode =
+      CommandExecutor::SynchronizationMode::kConcurrentRegions;
+  ASSERT_OK_AND_ASSIGN(CommandExecutor commands,
+                       ConvertToCommands(thunks, options));
+  std::optional<const ExecutionGraph> graph = commands.execution_graph();
+  ASSERT_TRUE(graph.has_value());
+
+  auto ids = NamesToNodeIds(commands);
+  const auto& defs = graph->nodes_defs();
+  auto has_path = [&](ExecutionGraph::NodeId from, ExecutionGraph::NodeId to) {
+    std::vector<bool> visited(defs.size(), false);
+    std::vector<ExecutionGraph::NodeId> worklist = {from};
+    while (!worklist.empty()) {
+      ExecutionGraph::NodeId current = worklist.back();
+      worklist.pop_back();
+      if (current == to) {
+        return true;
+      }
+      if (visited[current]) {
+        continue;
+      }
+      visited[current] = true;
+      for (const auto& edge : defs[current].out_edges) {
+        worklist.push_back(edge.id);
+      }
+    }
+    return false;
+  };
+  EXPECT_TRUE(has_path(ids["ld0_first"], ids["ld0_second"]));
+  EXPECT_FALSE(has_path(ids["parent_b"], ids["ld0_second"]));
+  EXPECT_FALSE(has_path(ids["ld0_second"], ids["parent_b"]));
+  EXPECT_TRUE(has_path(ids["parent_b"], ids["done0_first"]));
+  EXPECT_TRUE(has_path(ids["ld0_second"], ids["done0_second"]));
+}
+
+TEST_F(CommandBufferCmdEmitterTest,
+       LocalityRegionPropagatesNestedWarmupRequirement) {
+  BufferAllocation allocation(/*index=*/0, /*size=*/1024, /*color=*/0);
+  BufferAllocation::Slice slice(&allocation, /*offset=*/0, /*size=*/1024);
+  ThunkSequence nested;
+  nested.Emplace<WarmupFakeKernelThunk>(NextThunkInfo("nested"), slice);
+  const Command* nested_cmd = static_cast<const Command*>(nested.back().get());
+
+  ThunkSequence thunks;
+  auto start = std::make_unique<AsyncStartThunk>(
+      NextThunkInfo("ld0"), LocalityDomainStreamId(0), std::move(nested),
+      /*devices_per_host=*/1);
+  auto execution = start->async_execution();
+  thunks.push_back(std::move(start));
+  thunks.Emplace<AsyncDoneThunk>(NextThunkInfo("done"), execution);
+
+  ASSERT_OK_AND_ASSIGN(CommandExecutor commands,
+                       ConvertToCommands(thunks, ConvertToCommandsOptions{}));
+  EXPECT_TRUE(commands.requires_warmup(/*command_buffer_requests=*/{}));
+
+  // Dynamic warmup requests keyed on nested commands (e.g. FFI handlers) must
+  // override the nested command's static requires_warmup().
+  CommandBufferRequests requests;
+  requests.SetRequiresWarmup(nested_cmd, /*requires_warmup=*/false);
+  EXPECT_FALSE(commands.requires_warmup(requests));
+  requests.SetRequiresWarmup(nested_cmd, /*requires_warmup=*/true);
+  EXPECT_TRUE(commands.requires_warmup(requests));
+}
+
+class UpdateOnExecuteFakeKernelThunk : public FakeKernelThunk {
+ public:
+  using FakeKernelThunk::FakeKernelThunk;
+
+  bool requires_update_on_execute() const override { return true; }
+};
+
+TEST_F(CommandBufferCmdEmitterTest,
+       LocalityRegionPropagatesRequiresUpdateOnExecuteAndRetraces) {
+  BufferAllocation allocation(/*index=*/0, /*size=*/1024, /*color=*/0);
+  BufferAllocation::Slice slice(&allocation, /*offset=*/0, /*size=*/1024);
+  ThunkSequence nested;
+  nested.Emplace<UpdateOnExecuteFakeKernelThunk>(NextThunkInfo("nested"),
+                                                 slice);
+
+  ThunkSequence thunks;
+  auto start = std::make_unique<AsyncStartThunk>(
+      NextThunkInfo("ld0"), LocalityDomainStreamId(0), std::move(nested),
+      /*devices_per_host=*/1);
+  auto execution = start->async_execution();
+  thunks.push_back(std::move(start));
+  thunks.Emplace<AsyncDoneThunk>(NextThunkInfo("done"), execution);
+
+  ASSERT_OK_AND_ASSIGN(CommandExecutor commands,
+                       ConvertToCommands(thunks, ConvertToCommandsOptions{}));
+  EXPECT_TRUE(commands.requires_update_on_execute());
+
+  testing::NiceMock<se::MockStreamExecutor> executor;
+  testing::NiceMock<se::MockStream> primary_stream;
+  testing::NiceMock<se::MockStream> locality_stream;
+  ON_CALL(primary_stream, parent()).WillByDefault(testing::Return(&executor));
+  ON_CALL(locality_stream, parent()).WillByDefault(testing::Return(&executor));
+
+  int create_child_calls = 0;
+  EXPECT_CALL(executor, CreateCommandBuffer(se::CommandBuffer::Mode::kNested))
+      .Times(2)
+      .WillRepeatedly([&] {
+        ++create_child_calls;
+        auto child =
+            std::make_unique<testing::NiceMock<se::MockCommandBuffer>>();
+        ON_CALL(*child, Finalize())
+            .WillByDefault(testing::Return(absl::OkStatus()));
+        return absl::StatusOr<std::unique_ptr<se::CommandBuffer>>(
+            std::move(child));
+      });
+
+  testing::NiceMock<se::MockCommandBuffer> primary_cmd_buf;
+  se::CommandBuffer::State cmd_buf_state = se::CommandBuffer::State::kCreate;
+  ON_CALL(primary_cmd_buf, state())
+      .WillByDefault(testing::ReturnPointee(&cmd_buf_state));
+  ON_CALL(primary_cmd_buf, mode())
+      .WillByDefault(testing::Return(se::CommandBuffer::Mode::kPrimary));
+  const se::CommandBuffer::Command* recorded_child =
+      reinterpret_cast<const se::CommandBuffer::Command*>(0x1234);
+  const se::CommandBuffer::Command* recorded_done =
+      reinterpret_cast<const se::CommandBuffer::Command*>(0x5678);
+  EXPECT_CALL(
+      primary_cmd_buf,
+      CreateChildCommand(testing::A<const se::CommandBuffer&>(), testing::_))
+      .WillOnce(testing::Return(recorded_child));
+  EXPECT_CALL(primary_cmd_buf, CreateEmptyCmd(testing::_, testing::_))
+      .WillOnce(testing::Return(recorded_done));
+  EXPECT_CALL(primary_cmd_buf,
+              UpdateChildCommand(recorded_child,
+                                 testing::A<const se::CommandBuffer&>()))
+      .WillOnce(testing::Return(absl::OkStatus()));
+
+  std::vector<se::DeviceAddressBase> buffers = {
+      se::DeviceAddressBase(reinterpret_cast<void*>(0x1000), 1024)};
+  BufferAllocations allocations(buffers, /*device_ordinal=*/0,
+                                /*memory_allocator=*/nullptr);
+  ServiceExecutableRunOptions run_options;
+  absl::flat_hash_map<LocalityDomainStreamId, se::Stream*> locality_streams = {
+      {LocalityDomainStreamId(0), &locality_stream}};
+  Thunk::ExecuteParams execute_params = Thunk::ExecuteParams::Create(
+      run_options, allocations, &primary_stream, &primary_stream,
+      /*collective_params=*/nullptr, /*collective_cliques=*/nullptr,
+      /*collective_memory=*/nullptr, /*additional_compute_streams=*/{},
+      /*execution_scoped_state=*/nullptr, /*persistent_alloc_indices=*/{},
+      locality_streams);
+  CommandStateManager state_manager;
+  Command::RecordParams record_params{state_manager};
+
+  ASSERT_OK(commands
+                .RecordCreate(execute_params, record_params, &primary_cmd_buf,
+                              /*dependencies=*/{})
+                .status());
+  cmd_buf_state = se::CommandBuffer::State::kUpdate;
+  ASSERT_OK(
+      commands.RecordUpdate(execute_params, record_params, &primary_cmd_buf));
+  EXPECT_EQ(create_child_calls, 2);
+}
+
+TEST(TracedCommandBufferTest, CacheReusesGraphAcrossCaptureStreams) {
+  testing::NiceMock<se::MockStreamExecutor> executor;
+  testing::NiceMock<se::MockStream> stream0;
+  testing::NiceMock<se::MockStream> stream1;
+
+  EXPECT_CALL(executor, CreateCommandBuffer(testing::_))
+      .Times(1)
+      .WillRepeatedly([] {
+        return absl::StatusOr<std::unique_ptr<se::CommandBuffer>>(
+            std::make_unique<testing::NiceMock<se::MockCommandBuffer>>());
+      });
+
+  FakeTraceCommand command;
+  TracedCommandBuffer cache(&command, Command::BufferUses{});
+  std::vector<se::DeviceAddressBase> no_buffers;
+  BufferAllocations allocations(no_buffers, /*device_ordinal=*/0,
+                                /*memory_allocator=*/nullptr);
+  auto trace = [](se::Stream*) { return absl::OkStatus(); };
+
+  ASSERT_OK_AND_ASSIGN(
+      se::CommandBuffer * graph0,
+      cache.GetOrTraceCommandBuffer(&allocations, &executor, &stream0, trace));
+  ASSERT_OK_AND_ASSIGN(
+      se::CommandBuffer * graph0_other_stream,
+      cache.GetOrTraceCommandBuffer(&allocations, &executor, &stream1, trace));
+  EXPECT_EQ(graph0, graph0_other_stream);
 }
 
 TEST_F(CommandBufferCmdEmitterTest,
@@ -960,6 +1471,42 @@ TEST_F(AsyncCommandBufferCmdEmitterTest, PreservesFlattenedAsyncOrder) {
   EXPECT_TRUE(HappensBefore(commands, "main_b", "after"));
   EXPECT_FALSE(HappensBefore(commands, "async_b", "main_a"));
   EXPECT_FALSE(HappensBefore(commands, "main_b", "async_a"));
+}
+
+TEST_F(AsyncCommandBufferCmdEmitterTest,
+       LocalityRegionRunsConcurrentlyWithGenericAsync) {
+  ThunkSequence thunks;
+  Kernel(thunks, "before", 0);
+  ThunkSequence locality_body;
+  Kernel(locality_body, "ld0_body", 1);
+  auto locality = std::make_unique<AsyncStartThunk>(
+      NextThunkInfo("ld0"), LocalityDomainStreamId(0), std::move(locality_body),
+      /*devices_per_host=*/1);
+  AsyncStartThunk* locality_start = locality.get();
+  thunks.push_back(std::move(locality));
+  ThunkSequence generic_body;
+  Kernel(generic_body, "async_a", 2);
+  AsyncStartThunk* generic_start =
+      Start(thunks, CommunicationStreamId(0), std::move(generic_body));
+  Kernel(thunks, "main_a", 3);
+  Done(thunks, generic_start, "generic_done");
+  Done(thunks, locality_start, "locality_done");
+  Kernel(thunks, "after", 4);
+
+  ASSERT_OK_AND_ASSIGN(CommandExecutor commands,
+                       ConvertToCommands(thunks, options_));
+  // The locality region is one child-graph command; dones emit no nodes.
+  EXPECT_EQ(commands.size(), 5);
+  EXPECT_TRUE(HappensBefore(commands, "before", "ld0"));
+  EXPECT_TRUE(HappensBefore(commands, "before", "async_a"));
+  EXPECT_TRUE(HappensBefore(commands, "before", "main_a"));
+  EXPECT_FALSE(HappensBefore(commands, "ld0", "async_a"));
+  EXPECT_FALSE(HappensBefore(commands, "async_a", "ld0"));
+  EXPECT_FALSE(HappensBefore(commands, "ld0", "main_a"));
+  EXPECT_FALSE(HappensBefore(commands, "main_a", "ld0"));
+  EXPECT_TRUE(HappensBefore(commands, "ld0", "after"));
+  EXPECT_TRUE(HappensBefore(commands, "async_a", "after"));
+  EXPECT_TRUE(HappensBefore(commands, "main_a", "after"));
 }
 
 }  // namespace

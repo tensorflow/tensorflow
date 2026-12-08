@@ -22,6 +22,7 @@ load(
     "xla_test",
 )
 load("//xla/tsl:tsl.bzl", "if_google")
+load("//xla/tsl:tsl.default.bzl", "get_compatible_with_portable")
 load(
     "//xla/tsl/platform:build_config.bzl",
     "tf_proto_library",
@@ -204,6 +205,7 @@ cc_library(
         "//xla/service/gpu:__subpackages__",
     ],
     deps = [
+        ":target_util",
         "//xla:shape_util",
         "//xla:status_macros",
         "//xla/backends/gpu/runtime:thunk",
@@ -212,7 +214,6 @@ cc_library(
         "//xla/hlo/analysis:indexing_analysis",
         "//xla/hlo/ir:hlo",
         "//xla/service/gpu:launch_dimensions",
-        "//xla/service/gpu:target_util",
         "//xla/stream_executor:device_description",
         "//xla/stream_executor:launch_dim",
         "//xla/stream_executor/cuda:cuda_compute_capability",
@@ -318,6 +319,7 @@ cc_library(
         "//xla/backends/gpu/runtime:custom_kernel_thunk",
         "//xla/backends/gpu/runtime:gpu_constants",
         "//xla/backends/gpu/runtime:thunk",
+        "//xla/backends/gpu/thunk_emitter:kernel_reuse_cache",
         "//xla/backends/gpu/thunk_emitter:thunk_emitter_context",
         "//xla/codegen:llvm_kernel_source",
         "//xla/codegen:mlir_kernel_source",
@@ -332,7 +334,6 @@ cc_library(
         "//xla/hlo/utils:hlo_traversal",
         "//xla/service:buffer_assignment",
         "//xla/service/gpu:ir_emission_utils",
-        "//xla/service/gpu:kernel_reuse_cache",
         "//xla/service/gpu:launch_dimensions",
         "//xla/service/llvm_ir:llvm_util",
         "//xla/stream_executor:device_description",
@@ -401,8 +402,8 @@ cc_library(
     hdrs = ["nested_kernel_utils.h"],
     deps = [
         "//xla:status_macros",
+        "//xla/backends/gpu/codegen/emitters/transforms:lower_to_llvm_pass",
         "//xla/backends/gpu/codegen/emitters/transforms:passes",
-        "//xla/codegen/emitters/transforms:lower_to_llvm_gpu_pass",
         "//xla/codegen/emitters/transforms:passes",
         "//xla/stream_executor:device_description",
         "//xla/tsl/framework/mlir:status_scoped_diagnostic_handler",
@@ -519,7 +520,7 @@ cc_library(
         "@llvm-project//mlir:ArithDialect",
         "@llvm-project//mlir:FuncDialect",
         "@llvm-project//mlir:IR",
-        "@llvm-project//mlir:LLVMDialect",
+        "@llvm-project//mlir:TensorDialect",
         "@llvm-project//mlir:VectorDialect",
     ],
 )
@@ -535,15 +536,21 @@ xla_test(
         "//xla/backends/gpu/tests:gpu_pjrt_codegen_test",
         "//xla/codegen:llvm_kernel_source",
         "//xla/codegen:mlir_kernel_source",
+        "//xla/codegen/emitters:kernel_arguments",
         "//xla/hlo/ir:hlo",
         "//xla/hlo/testlib:filecheck",
         "//xla/hlo/testlib:verified_hlo_module",
+        "//xla/service:buffer_assignment",
+        "//xla/service:hlo_runner_interface",
         "//xla/stream_executor:device_description",
         "//xla/stream_executor/cuda:cuda_compute_capability",
         "//xla/stream_executor/sycl:oneapi_compute_capability",
+        "//xla/tests:literal_test_util",
         "//xla/tests:xla_internal_test_main",
+        "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_matchers",
         "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/types:span",
         "@com_google_googletest//:gtest",
         "@llvm-project//llvm:Support",
         "@llvm-project//mlir:IR",
@@ -639,6 +646,7 @@ cc_library(
         "//xla/backends/gpu/runtime:device_to_device_copy_thunk",
         "//xla/backends/gpu/runtime:gpu_constants",
         "//xla/backends/gpu/runtime:thunk",
+        "//xla/backends/gpu/thunk_emitter:kernel_reuse_cache",
         "//xla/backends/gpu/thunk_emitter:thunk_emitter_context",
         "//xla/codegen:mlir_kernel_source",
         "//xla/codegen/emitters:computation_fingerprint",
@@ -653,10 +661,11 @@ cc_library(
         "//xla/service:buffer_assignment",
         "//xla/service:shaped_slice",
         "//xla/service/gpu:ir_emission_utils",
-        "//xla/service/gpu:kernel_reuse_cache",
         "//xla/service/gpu:launch_dimensions",
         "//xla/service/llvm_ir:llvm_util",
         "//xla/stream_executor:device_description",
+        "//xla/stream_executor:launch_dim",
+        "//xla/stream_executor/cuda:cuda_compute_capability",
         "@com_google_absl//absl/algorithm:container",
         "@com_google_absl//absl/functional:function_ref",
         "@com_google_absl//absl/log",
@@ -670,6 +679,7 @@ cc_library(
         "@llvm-project//llvm:Support",
         "@llvm-project//mlir:ArithDialect",
         "@llvm-project//mlir:FuncDialect",
+        "@llvm-project//mlir:GPUDialect",
         "@llvm-project//mlir:IR",
         "@llvm-project//mlir:SCFDialect",
         "@llvm-project//mlir:TensorDialect",
@@ -827,5 +837,32 @@ xla_cc_test(
         "@llvm-project//llvm:Core",
         "@llvm-project//llvm:TargetParser",
         "@llvm-project//mlir:IR",
+    ],
+)
+
+cc_library(
+    name = "target_util",
+    srcs = ["target_util.cc"],
+    hdrs = ["target_util.h"],
+    compatible_with = get_compatible_with_portable(),
+    deps = [
+        "//xla:shape_util",
+        "//xla:xla_data_proto_cc",
+        "@com_google_absl//absl/log",
+        "@com_google_absl//absl/strings",
+        "@llvm-project//llvm:Core",
+        "@llvm-project//llvm:TargetParser",
+    ],
+)
+
+xla_cc_test(
+    name = "target_util_test",
+    srcs = ["target_util_test.cc"],
+    deps = [
+        ":target_util",
+        "//xla:xla_data_proto_cc",
+        "//xla/tests:xla_internal_test_main",
+        "@com_google_googletest//:gtest",
+        "@llvm-project//llvm:TargetParser",
     ],
 )

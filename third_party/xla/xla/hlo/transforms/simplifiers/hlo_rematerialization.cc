@@ -33,7 +33,6 @@ limitations under the License.
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/container/inlined_vector.h"
-#include "absl/functional/bind_front.h"
 #include "absl/functional/function_ref.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
@@ -3696,10 +3695,10 @@ HloRematerialization::GetRematAlgorithmFunction(
     RematAlgorithm remat_algorithm) {
   switch (remat_algorithm) {
     case RematAlgorithm::kAlwaysRemat:
-      return absl::bind_front(&HloRematerialization::RematerializeComputation,
-                              this);
+      return std::bind_front(&HloRematerialization::RematerializeComputation,
+                             this);
     case RematAlgorithm::kPeakPriority:
-      return absl::bind_front(
+      return std::bind_front(
           &HloRematerialization::RematerializeComputationPeakPriority, this);
     default:
       return absl::InvalidArgumentError(

@@ -284,6 +284,9 @@ struct InferenceContext {
   // when we analyze true_computation, the `caller_operand_handlers` will be
   // [op].
   std::vector<int64_t> caller_operand_handles;
+
+  friend bool operator==(const InferenceContext&,
+                         const InferenceContext&) = default;
 };
 
 // Each node in the postorder traversal tree may depend on traversing the
@@ -450,13 +453,7 @@ struct PostorderDFSVisitor {
       return h;
     }
 
-    friend bool operator==(const CacheKey& lhs, const CacheKey& rhs) {
-      return lhs.handle == rhs.handle &&
-             lhs.context.shape_index == rhs.context.shape_index &&
-             lhs.context.caller_operand_handles ==
-                 rhs.context.caller_operand_handles &&
-             lhs.type == rhs.type;
-    }
+    friend bool operator==(const CacheKey&, const CacheKey&) = default;
   };
 
   HloEvaluator& evaluator;
@@ -1002,6 +999,7 @@ absl::StatusOr<PostorderDFSNode> PostorderDFSVisitor::AnalyzeConstant(
     case HloOpcode::kSubtract:
     case HloOpcode::kCos:
     case HloOpcode::kSin:
+    case HloOpcode::kTan:
     case HloOpcode::kNegate:
     case HloOpcode::kAbs:
     case HloOpcode::kDivide: {

@@ -521,6 +521,9 @@ void MemoryPressureMetadata::Initialize(const HloComputation* computation) {
     s.start = alloc_release_ids_.size();
     s.num_alloc = ComputeBufferAllocations(instruction, &alloc_release_ids_);
     s.num_release = ComputeBufferReleases(instruction, &alloc_release_ids_);
+    s.has_non_fusion_called_computations = absl::c_any_of(
+        instruction->called_computations(),
+        [](const HloComputation* c) { return !c->IsFusionComputation(); });
     alloc_release_spans_[instruction_ids_[instruction]] = s;
   }
   decltype(output_buffers_)().swap(output_buffers_);
@@ -598,24 +601,28 @@ int32_t MemoryPressureMetadata::ComputeBufferReleases(
 
 void MemoryPressureTracker::UpdateBuffers(const HloInstruction* instruction) {
   CHECK(metadata_ != nullptr);
+  const MemoryPressureMetadata::NodePressureInfo info =
+      metadata_->GetNodePressureInfo(instruction);
   int64_t computations_peak = 0;
-  for (auto* called_comp : instruction->called_computations()) {
-    if (called_comp->IsFusionComputation()) {
-      continue;
+  if (info.has_non_fusion_called_computations) {
+    for (auto* called_comp : instruction->called_computations()) {
+      if (called_comp->IsFusionComputation()) {
+        continue;
+      }
+      auto it = metadata_->pressure_state_cache().find(called_comp);
+      // Skip computations that don't have pressure state tracked (e.g., host
+      // computations created during compute offload that are executed
+      // separately).
+      if (it == metadata_->pressure_state_cache().end()) {
+        continue;
+      }
+      computations_peak = std::max(computations_peak, it->second.memory_peak);
     }
-    auto it = metadata_->pressure_state_cache().find(called_comp);
-    // Skip computations that don't have pressure state tracked (e.g., host
-    // computations created during compute offload that are executed
-    // separately).
-    if (it == metadata_->pressure_state_cache().end()) {
-      continue;
-    }
-    computations_peak = std::max(computations_peak, it->second.memory_peak);
   }
   if (pressure_state_.memory_peak < live_memory_usage_ + computations_peak) {
     pressure_state_.memory_peak = live_memory_usage_ + computations_peak;
   }
-  for (HloBuffer::Id id : metadata_->allocated_buffer_ids(instruction)) {
+  for (HloBuffer::Id id : info.allocated_buffers) {
     if (live_buffers_[id] == 0) {
       live_buffers_[id] = 1;
       live_buffers_set_.insert(id);
@@ -627,7 +634,7 @@ void MemoryPressureTracker::UpdateBuffers(const HloInstruction* instruction) {
   // current peak.
   pressure_state_.memory_peak =
       std::max(live_memory_usage_, pressure_state_.memory_peak);
-  for (HloBuffer::Id id : metadata_->released_buffer_ids(instruction)) {
+  for (HloBuffer::Id id : info.released_buffers) {
     if (live_buffers_[id] != 0) {
       live_memory_usage_ -=
           metadata_->buffer_tracker().GetBufferInfo(id).buffer_size;
@@ -642,10 +649,12 @@ void MemoryPressureTracker::UpdateBuffers(const HloInstruction* instruction) {
 std::pair<int64_t, int64_t> MemoryPressureTracker::MemoryPressureDifference(
     const HloInstruction* instruction) const {
   CHECK(metadata_ != nullptr);
+  const MemoryPressureMetadata::NodePressureInfo info =
+      metadata_->GetNodePressureInfo(instruction);
   int64_t increase = 0;
   int64_t peak = 0;
   // Compute peak increase produced by called computations.
-  if (!instruction->called_computations().empty()) {
+  if (info.has_non_fusion_called_computations) {
     int64_t called_comp_peak = 0;
     for (auto* called_comp : instruction->called_computations()) {
       if (called_comp->IsFusionComputation()) {
@@ -664,14 +673,14 @@ std::pair<int64_t, int64_t> MemoryPressureTracker::MemoryPressureDifference(
     }
   }
   // Allocate memory increase from the operands and record increase in peak.
-  for (HloBuffer::Id id : metadata_->allocated_buffer_ids(instruction)) {
+  for (HloBuffer::Id id : info.allocated_buffers) {
     if (!live_buffers_[id]) {
       increase += metadata_->buffer_tracker().GetBufferInfo(id).buffer_size;
     }
   }
   peak = std::max(increase, peak);
   // Decrease memory pressure if some buffers are released.
-  for (HloBuffer::Id id : metadata_->released_buffer_ids(instruction)) {
+  for (HloBuffer::Id id : info.released_buffers) {
     if (live_buffers_[id]) {
       increase -= metadata_->buffer_tracker().GetBufferInfo(id).buffer_size;
     }
@@ -3251,31 +3260,43 @@ absl::StatusOr<bool> LatencyHidingScheduler::RunImpl(
   AsyncTracker* async_tracker = scheduling_context_->GetAsyncTracker().get();
   const bool use_heap_simulator =
       async_tracker->GetConfig().enable_schedule_by_structure;
-  // With schedule-by-structure, the first rerun starts from the same input
-  // schedule as the first try, so that it only differs in the scheduler
-  // configuration.
-  std::vector<std::pair<HloComputation*, HloInstructionSequence>>
-      input_sequences;
-  if (use_heap_simulator && scheduler_core_->GetRerunTimes() > 0) {
-    input_sequences.reserve(computations_to_schedule_.size());
+  using Sequences =
+      std::vector<std::pair<HloComputation*, HloInstructionSequence>>;
+  auto save_sequences = [&]() {
+    Sequences sequences;
+    sequences.reserve(computations_to_schedule_.size());
     for (HloComputation* computation : computations_to_schedule_) {
-      input_sequences.emplace_back(computation,
-                                   module->schedule().sequence(computation));
+      sequences.emplace_back(computation,
+                             module->schedule().sequence(computation));
     }
-  }
-  for (HloComputation* computation : computations_to_schedule_) {
-    ABSL_ASSIGN_OR_RETURN(std::vector<HloInstruction*> new_schedule,
-                     scheduler_core_->ScheduleComputation(computation));
-    // Update target specific states that may include altering the
-    // computation.
-    scheduling_context_->GetAsyncTracker()->UpdateTargetDefinedStates(
-        computation, scheduler_core_->GetSchedulingState().get());
-    module->schedule().set_sequence(computation,
-                                    absl::MakeConstSpan(new_schedule));
-    scheduling_context_->GetAsyncTracker()->ResetTargetDefinedStates(
-        scheduler_core_->GetSchedulingState().get());
-    scheduling_context_->GetAsyncTracker()->InvalidateCache(computation);
-  }
+    return sequences;
+  };
+  auto load_sequences = [&](const Sequences& sequences) {
+    for (const auto& [computation, sequence] : sequences) {
+      module->schedule().set_sequence(computation, sequence);
+    }
+    async_tracker->InvalidateCache();
+  };
+  // Schedules every computation in `computations_to_schedule_` and stores the
+  // result in the module schedule.
+  auto schedule_computations = [&]() -> absl::Status {
+    for (HloComputation* computation : computations_to_schedule_) {
+      ABSL_ASSIGN_OR_RETURN(std::vector<HloInstruction*> new_schedule,
+                       scheduler_core_->ScheduleComputation(computation));
+      // Update target specific states that may include altering the
+      // computation.
+      async_tracker->UpdateTargetDefinedStates(
+          computation, scheduler_core_->GetSchedulingState().get());
+      module->schedule().set_sequence(computation,
+                                      absl::MakeConstSpan(new_schedule));
+      async_tracker->ResetTargetDefinedStates(
+          scheduler_core_->GetSchedulingState().get());
+      async_tracker->InvalidateCache(computation);
+    }
+    return absl::OkStatus();
+  };
+  const Sequences base_input_sequences = save_sequences();
+  ABSL_RETURN_IF_ERROR(schedule_computations());
   uint64_t initial_memory_limit = scheduler_core_->GetMemoryLimit();
   // Returns the memory usage of the current schedule that decides whether to
   // rerun with a tighter memory limit. With schedule-by-structure, the LHS
@@ -3308,46 +3329,71 @@ absl::StatusOr<bool> LatencyHidingScheduler::RunImpl(
               << absl::FormatDuration(absl::Now() - start);
     return estimate.heap_size;
   };
-  for (int64_t iter = 0; iter < scheduler_core_->GetRerunTimes(); iter++) {
-    ABSL_ASSIGN_OR_RETURN(int64_t memory_usage, estimate_memory_usage());
-    if (static_cast<uint64_t>(memory_usage) <= initial_memory_limit) {
-      break;
-    }
-    uint64_t new_limit =
-        static_cast<uint64_t>(scheduler_core_->GetMemoryLimit() * 0.9);
-    if (use_heap_simulator) {
-      async_tracker->SetEnableCpdForSyncCollective(false);
-      if (iter == 0) {
-        // Restart from the original schedule when we changed the scheduler
-        // config.
-        for (const auto& [computation, sequence] : input_sequences) {
-          module->schedule().set_sequence(computation, sequence);
+  int64_t final_memory_peak = scheduler_core_->GetMemoryPeak();
+  if (scheduler_core_->GetRerunTimes() > 0) {
+    ABSL_ASSIGN_OR_RETURN(int64_t best_usage, estimate_memory_usage());
+    if (static_cast<uint64_t>(best_usage) > initial_memory_limit) {
+      uint64_t best_limit = initial_memory_limit;
+      Sequences best_sequences = save_sequences();
+      Sequences chained_sequences = best_sequences;
+      auto run_rerun = [&](const Sequences& base_sequences,
+                           uint64_t limit) -> absl::StatusOr<int64_t> {
+        load_sequences(base_sequences);
+        ABSL_RETURN_IF_ERROR(scheduler_core_->InitializeScheduler(module));
+        scheduler_core_->SetMemoryLimit(limit);
+        ABSL_RETURN_IF_ERROR(schedule_computations());
+        ABSL_ASSIGN_OR_RETURN(int64_t usage, estimate_memory_usage());
+        if (usage < best_usage) {
+          best_usage = usage;
+          final_memory_peak = scheduler_core_->GetMemoryPeak();
+          best_limit = limit;
+          best_sequences = save_sequences();
         }
-        async_tracker->InvalidateCache();
+        return usage;
+      };
+      uint64_t new_limit = initial_memory_limit;
+      for (int64_t iter = 0; iter < scheduler_core_->GetRerunTimes(); iter++) {
+        new_limit = static_cast<uint64_t>(new_limit * 0.9);
+        if (use_heap_simulator) {
+          async_tracker->SetEnableCpdForSyncCollective(false);
+        }
+        LOG(INFO) << "[" << name()
+                  << "] LatencyHidingScheduler current memory usage: "
+                  << best_usage << " bytes, does not fit in initial limit: "
+                  << initial_memory_limit << ". Setting the new limit to "
+                  << new_limit;
+        if (!use_heap_simulator || iter > 0) {
+          // Try chaining from the previous iteration's schedule first to
+          // preserve cross-computation caller live-buffer pressure.
+          ABSL_ASSIGN_OR_RETURN(int64_t chained_usage,
+                           run_rerun(chained_sequences, new_limit));
+          chained_sequences = save_sequences();
+          if (static_cast<uint64_t>(chained_usage) <= initial_memory_limit) {
+            break;
+          }
+        }
+        // Fall back to restarting from the pre-LHS input schedule if the
+        // chained schedule still exceeds the initial memory limit.
+        ABSL_ASSIGN_OR_RETURN(int64_t input_usage,
+                         run_rerun(base_input_sequences, new_limit));
+        if (use_heap_simulator && iter == 0) {
+          chained_sequences = save_sequences();
+        }
+        if (static_cast<uint64_t>(input_usage) <= initial_memory_limit) {
+          break;
+        }
       }
-    }
-    LOG(INFO) << "[" << name()
-              << "] LatencyHidingScheduler current memory usage: "
-              << memory_usage << " bytes, does not fit in initial limit: "
-              << initial_memory_limit << ". Setting the new limit to "
-              << new_limit;
-    ABSL_RETURN_IF_ERROR(scheduler_core_->InitializeScheduler(module));
-    scheduler_core_->SetMemoryLimit(new_limit);
-    for (HloComputation* computation : computations_to_schedule_) {
-      ABSL_ASSIGN_OR_RETURN(std::vector<HloInstruction*> new_schedule,
-                       scheduler_core_->ScheduleComputation(computation));
-      scheduling_context_->GetAsyncTracker()->UpdateTargetDefinedStates(
-          computation, scheduler_core_->GetSchedulingState().get());
-      module->schedule().set_sequence(computation,
-                                      absl::MakeConstSpan(new_schedule));
-      scheduling_context_->GetAsyncTracker()->ResetTargetDefinedStates(
-          scheduler_core_->GetSchedulingState().get());
-      scheduling_context_->GetAsyncTracker()->InvalidateCache(computation);
+      // Restore the trial with the lowest memory usage. Only the module
+      // schedule and the memory limit are restored: the rest of the state in
+      // `scheduler_core_`, such as its memory pressure state, still reflects
+      // the last rerun, which may be a different trial.
+      load_sequences(best_sequences);
+      scheduler_core_->SetMemoryLimit(best_limit);
     }
   }
   LOG(INFO) << "[" << name() << "]"
             << " LatencyHidingScheduler current memory usage: "
-            << scheduler_core_->GetMemoryPeak()
+            << final_memory_peak
             << " bytes. Current limit: " << scheduler_core_->GetMemoryLimit();
   if (VLOG_IS_ON(1)) {
     // Log the statistics after scheduling.

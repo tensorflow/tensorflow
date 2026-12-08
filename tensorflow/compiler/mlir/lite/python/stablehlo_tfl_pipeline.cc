@@ -32,12 +32,16 @@ limitations under the License.
 #include "mlir/Dialect/Func/Extensions/InlinerExtension.h"  // from @llvm-project
 #include "mlir/Dialect/Func/IR/FuncOps.h"  // from @llvm-project
 #include "mlir/Dialect/Quant/IR/Quant.h"  // from @llvm-project
+#include "mlir/IR/AttrTypeSubElements.h"  // from @llvm-project
+#include "mlir/IR/Block.h"  // from @llvm-project
 #include "mlir/IR/BuiltinAttributes.h"  // from @llvm-project
 #include "mlir/IR/BuiltinDialect.h"  // from @llvm-project
 #include "mlir/IR/BuiltinOps.h"  // from @llvm-project
 #include "mlir/IR/DialectResourceBlobManager.h"  // from @llvm-project
 #include "mlir/IR/OperationSupport.h"  // from @llvm-project
 #include "mlir/IR/OwningOpRef.h"  // from @llvm-project
+#include "mlir/IR/Region.h"  // from @llvm-project
+#include "mlir/IR/Types.h"  // from @llvm-project
 #include "mlir/Pass/Pass.h"  // from @llvm-project
 #include "mlir/Pass/PassInstrumentation.h"  // from @llvm-project
 #include "mlir/Pass/PassManager.h"  // from @llvm-project
@@ -74,13 +78,25 @@ namespace mlir::TFL {
 namespace {
 
 // Adds the keys of the resource blobs `module` references to `keys`, including
-// resources nested in array or dictionary attributes (e.g. composite
-// attributes).
+// resources nested in attributes or types (e.g. composite attributes and
+// quantized element types via MLIR's sub-element walker).
 void CollectResourceKeys(mlir::ModuleOp module, llvm::StringSet<>& keys) {
+  mlir::AttrTypeWalker walker;
+  walker.addWalk([&](mlir::DenseResourceElementsAttr res) {
+    keys.insert(res.getRawHandle().getKey());
+  });
   module.walk([&](mlir::Operation* op) {
-    op->getAttrDictionary().walk([&](mlir::DenseResourceElementsAttr attr) {
-      keys.insert(attr.getRawHandle().getKey());
-    });
+    walker.walk(op->getAttrDictionary());
+    for (mlir::Type t : op->getResultTypes()) {
+      walker.walk(t);
+    }
+    for (mlir::Region& r : op->getRegions()) {
+      for (mlir::Block& b : r) {
+        for (mlir::Type t : b.getArgumentTypes()) {
+          walker.walk(t);
+        }
+      }
+    }
   });
 }
 

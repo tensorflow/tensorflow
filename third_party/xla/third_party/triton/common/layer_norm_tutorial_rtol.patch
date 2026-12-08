@@ -1,0 +1,20 @@
+Use rtol=1e-2 for db/dw checks in 05-layer-norm.py.
+Stage-1 partial sums (_dw/_db) accumulate in FP16 across ~12 rows per group
+(96 groups for N=8192), and output magnitudes reach >= 16 where a single FP16
+ULP (0.015625) exceeds atol=1e-2 with rtol=0, causing ~2% flakiness.
+Remove once https://github.com/triton-lang/triton/pull/13131 is integrated.
+
+--- a/python/tutorials/05-layer-norm.py
++++ b/python/tutorials/05-layer-norm.py
+@@ -319,8 +319,8 @@
+     # compare
+     assert torch.allclose(y_tri, y_ref, atol=1e-2, rtol=0)
+     assert torch.allclose(dx_tri, dx_ref, atol=1e-2, rtol=0)
+-    assert torch.allclose(db_tri, db_ref, atol=1e-2, rtol=0)
+-    assert torch.allclose(dw_tri, dw_ref, atol=1e-2, rtol=0)
++    assert torch.allclose(db_tri, db_ref, atol=1e-2, rtol=1e-2)
++    assert torch.allclose(dw_tri, dw_ref, atol=1e-2, rtol=1e-2)
+ 
+ 
+ @triton.testing.perf_report(
+

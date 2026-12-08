@@ -22,7 +22,6 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
-#include "absl/base/attributes.h"
 #include "absl/base/const_init.h"
 #include "absl/base/no_destructor.h"
 #include "absl/container/flat_hash_map.h"
@@ -58,7 +57,7 @@ GetHloXlaTransformsInternal() {
   return *out;
 }
 
-ABSL_CONST_INIT absl::Mutex transforms_mutex(absl::kConstInit);
+constinit absl::Mutex transforms_mutex(absl::kConstInit);
 }  // namespace
 
 void RegisterHloXlaTransform(HloXlaTransform::PipelineStage stage,
@@ -155,11 +154,6 @@ absl::StatusOr<bool> ApplyXlaTransforms::RunImpl(
   VLOG(1) << "ApplyXlaTransforms EXIT";
   XLA_VLOG_LINES(1, module->ToString());
   return changed;
-}
-
-absl::Status UpdateHloModuleFromProto(HloModule* module,
-                                      const HloModuleProto& transformed_proto) {
-  return module->UpdateFromProto(transformed_proto);
 }
 
 absl::StatusOr<xla::HloModuleMetadataProto> GetHloPassPipelineTrace(

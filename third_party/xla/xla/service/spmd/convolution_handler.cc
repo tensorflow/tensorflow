@@ -28,7 +28,6 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/ir/hlo_sharding.h"
-#include "xla/hlo/ir/replica_group.h"
 #include "xla/hlo/utils/hlo_sharding_util.h"
 #include "xla/literal_util.h"
 #include "xla/service/dot_as_convolution_util.h"
@@ -39,7 +38,6 @@ limitations under the License.
 #include "xla/shape.h"
 #include "xla/shape_util.h"
 #include "xla/status_macros.h"
-#include "xla/tsl/platform/statusor.h"
 #include "xla/util.h"
 #include "xla/window_util.h"
 #include "xla/xla_data.pb.h"
@@ -92,16 +90,17 @@ absl::StatusOr<HloInstruction*> PartitionConvolutionWithBatchGroupCount(
     lhs_to_rhs_indices[rhs_to_lhs_indices[i]] = i;
   }
 
-  // Map LHS indices to output indices.
-  std::vector<int64_t> lhs_to_output_indices(
-      lhs.base_shape().dimensions().size(), -1);
-  lhs_to_output_indices[dnums.input_batch_dimension()] =
-      dnums.output_feature_dimension();
-  lhs_to_output_indices[dnums.input_feature_dimension()] =
-      dnums.output_batch_dimension();
+  // Map output indices to LHS indices (TransposeSharding expects target to
+  // source dimension mapping).
+  std::vector<int64_t> output_to_lhs_indices(
+      output_base_shape.dimensions().size());
+  output_to_lhs_indices[dnums.output_feature_dimension()] =
+      dnums.input_batch_dimension();
+  output_to_lhs_indices[dnums.output_batch_dimension()] =
+      dnums.input_feature_dimension();
   for (int64_t i = 0; i < dnums.input_spatial_dimensions_size(); ++i) {
-    lhs_to_output_indices[dnums.input_spatial_dimensions(i)] =
-        dnums.output_spatial_dimensions(i);
+    output_to_lhs_indices[dnums.output_spatial_dimensions(i)] =
+        dnums.input_spatial_dimensions(i);
   }
 
   // Align LHS or RHS to other operand if input batch dim or kernel output
@@ -130,7 +129,7 @@ absl::StatusOr<HloInstruction*> PartitionConvolutionWithBatchGroupCount(
   }
   // Align output sharding after LHS and RHS sharding are consistent.
   auto aligned_output_sharding = hlo_sharding_util::TransposeSharding(
-      lhs.sharding(), lhs_to_output_indices);
+      lhs.sharding(), output_to_lhs_indices);
 
   // Create partitioned convolution.
   ABSL_ASSIGN_OR_RETURN(auto sharded_conv,
@@ -183,16 +182,17 @@ absl::StatusOr<HloInstruction*> PartitionConvolutionWithFeatureGroupCount(
     lhs_to_rhs_indices[rhs_to_lhs_indices[i]] = i;
   }
 
-  // Align LHS indices to output.
-  std::vector<int64_t> lhs_to_output_indices(
+  // Map output indices to LHS indices (TransposeSharding expects target to
+  // source dimension mapping).
+  std::vector<int64_t> output_to_lhs_indices(
       output_base_shape.dimensions().size());
-  lhs_to_output_indices[dnums.input_feature_dimension()] =
-      dnums.output_feature_dimension();
-  lhs_to_output_indices[dnums.input_batch_dimension()] =
-      dnums.output_batch_dimension();
+  output_to_lhs_indices[dnums.output_feature_dimension()] =
+      dnums.input_feature_dimension();
+  output_to_lhs_indices[dnums.output_batch_dimension()] =
+      dnums.input_batch_dimension();
   for (int64_t i = 0; i < dnums.input_spatial_dimensions_size(); ++i) {
-    lhs_to_output_indices[dnums.input_spatial_dimensions(i)] =
-        dnums.output_spatial_dimensions(i);
+    output_to_lhs_indices[dnums.output_spatial_dimensions(i)] =
+        dnums.input_spatial_dimensions(i);
   }
 
   // Align LHS or RHS if input_feature_dim or kernel_output_feature_dim is
@@ -223,7 +223,7 @@ absl::StatusOr<HloInstruction*> PartitionConvolutionWithFeatureGroupCount(
 
   // Align output sharding after LHS and RHS sharding are consistent.
   auto aligned_output_sharding = hlo_sharding_util::TransposeSharding(
-      lhs.sharding(), lhs_to_output_indices);
+      lhs.sharding(), output_to_lhs_indices);
 
   ABSL_ASSIGN_OR_RETURN(auto sharded_conv,
                    create_sharded_conv(lhs, rhs, b, conv_window));
@@ -483,11 +483,11 @@ PartitionConvolutionWithSpatialDimensionHaloExchangeOnRHS(
         left_halo_size_functions[dim].Calculate(0);
     int64_t shard_size_with_halo = new_window.dimensions(i).size();
 
-    // offset_on_padded_shape and padded_full_shape_size are needed only if
-    // we want to mask out-of-range values in ExchangeHaloAndGetValidData().
-    // Since the default value for both the collective-permute is zero and
-    // also we call PadWithValue() on both operands at the beginning, we
-    // don't need to mask here.
+    // Non compact ExchangeHalo fills non destination collective permute cores
+    // with zero, and PadWithZero() already zeroed uneven shard padding, so
+    // mask_invalid_region is false. Compact halo exchange reuses live operand
+    // or collective permute slices for padding shards, so force_mask_in_compact
+    // must be true.
     //
     // TODO(hyoulkee): Consider removing one of the two PadWithValue() calls
     // if it's always safe.
@@ -507,7 +507,7 @@ PartitionConvolutionWithSpatialDimensionHaloExchangeOnRHS(
         offset_on_padded_shape.Calculate(partition_ordinals[dim], b), zero,
         partition_ordinals[dim], collective_ops_creator,
         lhs.state().next_channel_id, b,
-        /*mask_invalid_region=*/false);
+        /*mask_invalid_region=*/false, /*force_mask_in_compact=*/true);
     if (!concat) {
       return nullptr;
     }
@@ -728,11 +728,11 @@ PartitionConvolutionWithSpatialDimensionHaloExchangeOnLHS(
     new_window.mutable_dimensions(i)->set_padding_high(0);
     new_window.mutable_dimensions(i)->set_size(rhs_shard_size);
 
-    // offset_on_padded_shape and padded_full_shape_size are needed only if
-    // we want to mask out-of-range values in ExchangeHaloAndGetValidData().
-    // Since the default value for both the collective-permute is zero and
-    // also we call PadWithValue() on both operands at the beginning, we
-    // don't need to mask here.
+    // Non compact ExchangeHalo fills non destination collective permute cores
+    // with zero, and PadWithZero() already zeroed uneven shard padding, so
+    // mask_invalid_region is false. Compact halo exchange reuses live operand
+    // or collective permute slices for padding shards, so force_mask_in_compact
+    // must be true.
     //
     // TODO(hyoulkee): Consider removing one of the two PadWithValue() calls
     // if it's always safe.
@@ -749,7 +749,7 @@ PartitionConvolutionWithSpatialDimensionHaloExchangeOnLHS(
         offset_on_padded_shape.Calculate(partition_ordinals[dim], b), zero,
         partition_ordinals[dim], lhs.state().collective_ops_creator,
         lhs.state().next_channel_id, b,
-        /*mask_invalid_region=*/false);
+        /*mask_invalid_region=*/false, /*force_mask_in_compact=*/true);
     if (!concat) {
       return nullptr;
     }

@@ -90,6 +90,7 @@ limitations under the License.
 #include "stablehlo/transforms/Passes.h"
 #include "stablehlo/transforms/optimization/Passes.h"
 #include "xla/backends/cpu/codegen/emitters/ir/xla_cpu_dialect.h"
+#include "xla/backends/cpu/codegen/emitters/transforms/lower_standard_to_llvm.h"
 #include "xla/backends/cpu/codegen/emitters/transforms/passes.h"
 #include "xla/backends/cpu/codegen/kernel_api_ir_builder.h"
 #include "xla/backends/cpu/codegen/tiled/transforms/passes.h"
@@ -97,7 +98,6 @@ limitations under the License.
 #include "xla/codegen/emitters/ir/xla_attrs.h.inc"
 #include "xla/codegen/emitters/ir/xla_dialect.h"
 #include "xla/codegen/emitters/ir/xla_ops.h"
-#include "xla/codegen/emitters/transforms/lower_to_llvm_cpu.h"
 #include "xla/codegen/emitters/transforms/pass_pipelines.h"
 #include "xla/codegen/emitters/transforms/passes.h"
 #include "xla/codegen/ir_printing.h"
@@ -107,7 +107,6 @@ limitations under the License.
 #include "xla/codegen/xtile/ir/transforms/passes.h"
 #include "xla/codegen/xtile/ir/xtile_dialect.h"
 #include "xla/codegen/xtile/ir/xtile_ops.h"
-#include "xla/mlir/tools/mlir_replay/public/compiler_trace.pb.h"
 #include "xla/mlir_hlo/mhlo/IR/hlo_ops.h"
 #include "xla/service/dump.h"
 #include "xla/status_macros.h"
@@ -129,7 +128,6 @@ emitters::SimplifyArithPassOptions GetSimplifyArithPassOptions(
 }
 
 absl::Status RunPassPipeline(mlir::ModuleOp module, mlir::PassManager& pm,
-                             mlir::interpreter::MlirCompilationTrace* trace,
                              int32_t verification_level) {
   if (VLOG_IS_ON(5)) {
     module.getContext()->disableMultithreading();
@@ -202,8 +200,7 @@ std::unique_ptr<::mlir::Pass> CreateInlinerAndCsePass() {
 // Optimizations passes for the "hero" emitters, e.g. loop emitter.
 // It is expected that the input has a simple nested loop structure that works
 // on scalar instructions extracted/inserted from tensor types.
-void AddScalarOptimizationPasses(mlir::OpPassManager& pm,
-                                 int32_t vector_width) {
+void AddScalarOptimizationPasses(mlir::OpPassManager& pm) {
   emitters::RegisterOptimizationPasses(pm);
   pm.addPass(cpu::createAddReductionFastMathFlagsPass());
   pm.addPass(CreateInlinerAndCsePass());
@@ -252,6 +249,7 @@ void AddGenericLoweringPasses(mlir::OpPassManager& pm, bool fast_min_max,
   pm.addNestedPass<mlir::func::FuncOp>(cpu::createExpandFloatOpsPass());
   emitters::ExpandFloatOpsPassOptions expand_float_ops_options;
   expand_float_ops_options.approximate_tanh_ = false;
+  expand_float_ops_options.expand_f8_conversions_ = false;
   pm.addPass(emitters::createExpandFloatOpsPass(expand_float_ops_options));
   pm.addPass(emitters::createEraseDeadFunctionsPass());
   pm.addPass(mlir::createLowerAffinePass());
@@ -261,7 +259,7 @@ void AddGenericLoweringPasses(mlir::OpPassManager& pm, bool fast_min_max,
   pm.addPass(emitters::createLowerXlaIntrinsicLibPass(intrinsic_lib_options));
   pm.addNestedPass<mlir::func::FuncOp>(CreateConvertMathToLLVMPass());
   pm.addPass(mlir::createConvertMathToLibmPass());
-  pm.addPass(emitters::createLowerToLLVMCPUPass());
+  pm.addPass(cpu::createLowerStandardToLLVMPass());
   pm.addPass(mlir::createReconcileUnrealizedCastsPass());
   pm.addPass(mlir::createCanonicalizerPass());
   pm.addPass(mlir::createCSEPass());
@@ -410,7 +408,7 @@ FusionCompiler::FusionCompiler(mlir::MLIRContext* context, Options options,
   bool should_dump_mlir_passes = ShouldLogMLIRFusionPasses(hlo_module_);
 
   // Scalar passes.
-  AddScalarOptimizationPasses(scalar_pass_manager_, options_.vector_width);
+  AddScalarOptimizationPasses(scalar_pass_manager_);
   if (should_dump_mlir_passes) {
     scalar_pass_manager_.addPass(
         std::make_unique<ModuleCallbackPass>(hlo_module_, "post-optimization"));
@@ -481,7 +479,7 @@ absl::StatusOr<std::unique_ptr<llvm::Module>> FusionCompiler::Compile(
     log_stream.write("\n\n", 2);
   }
   ABSL_RETURN_IF_ERROR(
-      RunPassPipeline(mlir_module, pm, nullptr, options_.verification_level));
+      RunPassPipeline(mlir_module, pm, options_.verification_level));
 
   if (should_dump_mlir_passes) {
     DumpMlirModule(mlir_module, "post-lowering", *hlo_module_);

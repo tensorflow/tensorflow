@@ -14,7 +14,7 @@
 # ==============================================================================
 
 load("@bazel_skylib//:bzl_library.bzl", "bzl_library")
-load("//tensorflow:pytype.default.bzl", "pytype_strict_library")
+load("@xla//third_party/rules_python/python:py_library.bzl", "py_library")
 
 package(
     # copybara:uncomment default_applicable_licenses = ["//tensorflow:license"],
@@ -53,8 +53,9 @@ bzl_library(
     visibility = ["//visibility:private"],
 )
 
-pytype_strict_library(
+py_library(
     name = "docstrings",
     srcs = ["docstrings.py"],
+    type_checking = True,
     visibility = ["//visibility:public"],
 )

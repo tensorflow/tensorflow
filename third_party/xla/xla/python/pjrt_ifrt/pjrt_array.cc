@@ -626,8 +626,17 @@ absl::StatusOr<ArrayRef> PjRtArray::CopyImpl(
                pjrt_buffers_.size() == donated_dst->pjrt_buffers_.size());
 
   const MemoryKind& sharding_memory_kind = new_sharding->memory_kind();
+  // `pjrt_buffers_` holds only the shards on addressable devices, in the order
+  // of the addressable device list, so the destination devices must be taken
+  // from the addressable device list as well.
   const absl::Span<Device* const> new_sharding_devices =
-      new_sharding->devices()->devices();
+      new_sharding->devices()->AddressableDeviceList()->devices();
+  if (new_sharding_devices.size() != pjrt_buffers_.size()) {
+    return InvalidArgument(
+        "Cannot copy array to a device list with a different number of "
+        "addressable devices: %d; expected %d",
+        new_sharding_devices.size(), pjrt_buffers_.size());
+  }
   PjRtCompatibleClient* new_client = nullptr;
   for (int i = 0; i < pjrt_buffers_.size(); ++i) {
     std::shared_ptr<PjRtBuffer> copied_buffer;

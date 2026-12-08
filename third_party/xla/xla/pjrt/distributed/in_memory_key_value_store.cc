@@ -15,6 +15,7 @@ limitations under the License.
 
 #include "xla/pjrt/distributed/in_memory_key_value_store.h"
 
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
@@ -22,6 +23,7 @@ limitations under the License.
 
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/numbers.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/notification.h"
@@ -95,6 +97,21 @@ absl::Status InMemoryKeyValueStore::Set(absl::string_view key,
                                         absl::string_view value) {
   return kv_store_.Put(KeyValueStore::NormalizeKey(key), value,
                        allow_overwrite_);
+}
+
+absl::StatusOr<int64_t> InMemoryKeyValueStore::Increment(absl::string_view key,
+                                                         int64_t increment) {
+  absl::StatusOr<std::string> value =
+      kv_store_.IncrementBy(KeyValueStore::NormalizeKey(key), increment);
+  if (!value.ok()) {
+    return value.status();
+  }
+  int64_t result;
+  if (!absl::SimpleAtoi(*value, &result)) {
+    return absl::InternalError(
+        absl::StrCat("Failed to parse incremented value: ", *value));
+  }
+  return result;
 }
 
 absl::Status InMemoryKeyValueStore::Delete(absl::string_view key) {

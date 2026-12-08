@@ -73,6 +73,9 @@ enum {
   // `Compiler::DeserializeLoadedExecutable`.
   kDeserializeLoadedExecutable = 28,
 
+  // kBytesDType adds support for `DType::kBytes` arrays.
+  kBytesDType = 29,
+
   // kSentiel is used to derive kCurrent below. Keep this as the last value of
   // the enum.
   kSentiel,

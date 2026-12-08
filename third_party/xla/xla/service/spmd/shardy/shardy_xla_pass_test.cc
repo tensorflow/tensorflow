@@ -2344,6 +2344,38 @@ TEST_P(ShardyXLATest, EighTpuConvertGlobalToLocal) {
                     ShapeUtil::MakeShape(F32, {5, 8, 8}))));
 }
 
+// End-to-end smoke test confirming valid cross-device-order reshard lowering
+// succeeds under shardy-verbose (kShardyVerbose in xla_dump_hlo_pass_re) even
+// when verifySingleMeshConsistency starts false. Because
+// VerifySingleMeshConsistencyPass leaves valid IR unchanged, invalid-IR
+// rejection and pass-level option wiring are covered in Shardy export tests.
+TEST_P(ShardyXLATest, ShardyVerboseLowersCrossDeviceOrderReshardsSmokeTest) {
+  const char* const hloString = R"(
+    HloModule main, num_partitions=8
+
+    ENTRY %main (Arg_0: f32[8,16], Arg_1: f32[8,16]) -> f32[8,16] {
+      %Arg_0 = f32[8,16]{1,0} parameter(0), sharding={devices=[2,4]<=[8]}
+      %Arg_1 = f32[8,16]{1,0} parameter(1), sharding={devices=[4,2]<=[2,4]T(1,0)}
+      ROOT %add = f32[8,16]{1,0} add(%Arg_0, %Arg_1), sharding={devices=[4,2]<=[2,4]T(1,0)}
+    })";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(hloString));
+  module->mutable_config().mutable_debug_options().set_xla_dump_hlo_pass_re(
+      std::string(kShardyVerbose));
+
+  mlir::sdy::PropagationOptions propagationOptions;
+  propagationOptions.partitionerStage =
+      mlir::sdy::PartitionerStage::kConvertGlobalToLocal;
+  propagationOptions.verifySingleMeshConsistency = false;
+  runShardyWithStablehloImport(module.get(),
+                               /*runSdyShardingPropagation=*/true,
+                               /*expectChanged=*/true, propagationOptions);
+
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  EXPECT_TRUE(
+      ShapeUtil::Compatible(root->shape(), ShapeUtil::MakeShape(F32, {2, 8})));
+}
+
 struct ShardyXLADumpTestCase {
   std::string testName;
   std::string moduleName;

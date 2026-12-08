@@ -18,13 +18,16 @@ limitations under the License.
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <optional>
 #include <utility>
 
+#include "absl/container/inlined_vector.h"
 #include "absl/functional/any_invocable.h"
 #include "absl/log/check.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
+#include "absl/types/span.h"
 #include "xla/pjrt/async_work_runner.h"
 #include "xla/pjrt/common_pjrt_client.h"
 #include "xla/pjrt/device_event.h"
@@ -356,6 +359,196 @@ PjRtStreamExecutorRawBuffer::CopyRawDeviceToHostAndReturnEvent(
                    std::move(run_transfer));
 
   return PjRtDeviceEventRef(std::move(device_event));
+}
+
+namespace {
+
+template <typename ByteT>
+absl::Status ValidateChunkSlices(PjRtStreamExecutorRawBuffer* self,
+                                 absl::Span<const absl::Span<ByteT>> chunks) {
+  int64_t total_size = 0;
+  for (absl::Span<ByteT> chunk : chunks) {
+    ABSL_RETURN_IF_ERROR(self->ValidateSlice(total_size, chunk.size()));
+    total_size += chunk.size();
+  }
+  return absl::OkStatus();
+}
+
+template <typename ByteT, typename MemcpyFn>
+absl::StatusOr<PjRtDeviceEventRef> CopyStreamExecutorChunksAndReturnEvent(
+    PjRtStreamExecutorRawBuffer* self, PjRtStreamExecutorRawClient* client,
+    LocalDeviceState* local_device, se::Stream* stream,
+    const tsl::AsyncValueRef<RawSEDeviceMemory>& device_buffer,
+    absl::Span<const absl::Span<ByteT>> chunks,
+    PjRtDeviceEventRefVector dependencies, const char* event_name,
+    MemcpyFn memcpy_fn) {
+  ABSL_RETURN_IF_ERROR(ValidateChunkSlices(self, chunks));
+
+  BufferSequencingEventRef device_event =
+      BufferSequencingEvent::Create(client->async_work_runner());
+  device_event.AndThen([device_buffer]() {});
+
+  absl::InlinedVector<absl::Span<ByteT>, 8> owned_chunks(chunks.begin(),
+                                                         chunks.end());
+  auto run_transfer = [client, device_event, local_device, stream,
+                       buf = tsl::FormRef(self),
+                       owned_chunks = std::move(owned_chunks),
+                       dependencies = dependencies, event_name,
+                       memcpy_fn = std::move(memcpy_fn)]() mutable {
+    if (absl::Status dep_status = GetErrors(dependencies); !dep_status.ok()) {
+      client->SetEventAsError(device_event, dep_status);
+      return;
+    }
+    if (buf->device_buffer().IsError()) {
+      client->SetEventAsError(device_event, buf->device_buffer().GetError());
+      return;
+    }
+
+    absl::StatusOr<EventPool::Handle> event_handle =
+        local_device->event_pool().AllocateEvent(stream->parent());
+    if (!event_handle.ok()) {
+      client->SetEventAsError(device_event, event_handle.status());
+      return;
+    }
+
+    bool any_enqueued = false;
+    absl::Status status = [&]() -> absl::Status {
+      ABSL_RETURN_IF_ERROR(client->WaitForAllocation(stream, *buf));
+      const se::DeviceAddressBase base_mem = buf->device_buffer()->mem();
+      int64_t offset = 0;
+      for (absl::Span<ByteT> chunk : owned_chunks) {
+        if (!chunk.empty()) {
+          se::DeviceAddressBase sub_buffer =
+              (offset == 0 && chunk.size() == base_mem.size())
+                  ? base_mem
+                  : base_mem.GetByteSlice(offset, chunk.size());
+          ABSL_RETURN_IF_ERROR(memcpy_fn(stream, sub_buffer, chunk));
+          offset += chunk.size();
+          any_enqueued = true;
+        }
+      }
+      return absl::OkStatus();
+    }();
+
+    if (status.ok()) {
+      local_device->event_pool().ThenRecordEvent(stream, *event_handle);
+      device_event->SetSequencingEvent(*std::move(event_handle), stream);
+      absl::Status callback_status = local_device->ThenExecuteCallback(
+          stream, [device_event]() { device_event.SetStateConcrete(); },
+          [device_event](absl::Status err) {
+            device_event.SetError(device_event->AppendErrorContext(err));
+          },
+          event_name);
+      if (!callback_status.ok()) {
+        if (any_enqueued) {
+          stream->BlockHostUntilDone().IgnoreError();
+        }
+        device_event.SetError(
+            device_event->AppendErrorContext(callback_status));
+      }
+      return;
+    }
+
+    if (any_enqueued) {
+      absl::Status drain_status = local_device->ThenExecuteCallback(
+          stream,
+          [client, device_event, status]() {
+            client->SetEventAsError(device_event, status);
+          },
+          [client, device_event, status](absl::Status) {
+            client->SetEventAsError(device_event, status);
+          },
+          event_name);
+      if (drain_status.ok()) {
+        return;
+      }
+      stream->BlockHostUntilDone().IgnoreError();
+    }
+    client->SetEventAsError(device_event, status);
+  };
+
+  // `run_transfer` may be deferred until `dependencies` are ready, so record
+  // the allocation event now.
+  client->MaterializeAllocationEvent(*self);
+  if (device_buffer.IsAvailable()) {
+    ExecuteWhenReady(PjRtDeviceEventSpan(dependencies),
+                     client->async_work_runner(), std::move(run_transfer));
+  } else {
+    device_buffer.AndThen([client, buf = tsl::FormRef(self),
+                           dependencies = std::move(dependencies),
+                           run_transfer = std::move(run_transfer)]() mutable {
+      client->MaterializeAllocationEvent(*buf);
+      ExecuteWhenReady(PjRtDeviceEventSpan(dependencies),
+                       client->async_work_runner(), std::move(run_transfer));
+    });
+  }
+  return PjRtDeviceEventRef(std::move(device_event));
+}
+
+}  // namespace
+
+std::optional<absl::StatusOr<PjRtDeviceEventRef>>
+PjRtStreamExecutorRawBuffer::CopyChunksFromHostToDeviceAndReturnEvent(
+    absl::Span<const absl::Span<const uint8_t>> chunks,
+    PjRtDeviceEventRefVector dependencies) {
+  if (client_->IsOnCpu(memory_space_)) {
+    ABSL_RETURN_IF_ERROR(ValidateChunkSlices(this, chunks));
+    absl::InlinedVector<absl::Span<const uint8_t>, 8> owned_chunks(
+        chunks.begin(), chunks.end());
+    client_->MaterializeAllocationEvent(*this);
+    return CopyHostMemoryAndReturnEvent(
+        client_, tsl::FormRef(this), device_buffer_, std::move(dependencies),
+        [owned_chunks = std::move(owned_chunks)](void* host_ptr) {
+          tsl::profiler::TraceMe trace("PinnedHost CopyChunksFromHostToDevice");
+          uint8_t* dst = static_cast<uint8_t*>(host_ptr);
+          for (absl::Span<const uint8_t> chunk : owned_chunks) {
+            if (!chunk.empty()) {
+              std::memcpy(dst, chunk.data(), chunk.size());
+              dst += chunk.size();
+            }
+          }
+        });
+  }
+  return CopyStreamExecutorChunksAndReturnEvent(
+      this, client_, local_device_, local_device_->host_to_device_stream(),
+      device_buffer_, chunks, std::move(dependencies),
+      "PjRtStreamExecutorRawBuffer::CopyChunksFromHostToDevice",
+      [](se::Stream* stream, se::DeviceAddressBase sub_buffer,
+         absl::Span<const uint8_t> chunk) {
+        return stream->Memcpy(&sub_buffer, chunk.data(), chunk.size());
+      });
+}
+
+std::optional<absl::StatusOr<PjRtDeviceEventRef>>
+PjRtStreamExecutorRawBuffer::CopyChunksFromDeviceToHostAndReturnEvent(
+    absl::Span<const absl::Span<uint8_t>> chunks,
+    PjRtDeviceEventRefVector dependencies) {
+  if (client_->IsOnCpu(memory_space_)) {
+    ABSL_RETURN_IF_ERROR(ValidateChunkSlices(this, chunks));
+    absl::InlinedVector<absl::Span<uint8_t>, 8> owned_chunks(chunks.begin(),
+                                                             chunks.end());
+    client_->MaterializeAllocationEvent(*this);
+    return CopyHostMemoryAndReturnEvent(
+        client_, tsl::FormRef(this), device_buffer_, std::move(dependencies),
+        [owned_chunks = std::move(owned_chunks)](void* host_ptr) {
+          tsl::profiler::TraceMe trace("PinnedHost CopyChunksFromDeviceToHost");
+          const uint8_t* src = static_cast<const uint8_t*>(host_ptr);
+          for (absl::Span<uint8_t> chunk : owned_chunks) {
+            if (!chunk.empty()) {
+              std::memcpy(chunk.data(), src, chunk.size());
+              src += chunk.size();
+            }
+          }
+        });
+  }
+  return CopyStreamExecutorChunksAndReturnEvent(
+      this, client_, local_device_, local_device_->GetDeviceToHostStream(),
+      device_buffer_, chunks, std::move(dependencies),
+      "PjRtStreamExecutorRawBuffer::CopyChunksFromDeviceToHost",
+      [](se::Stream* stream, se::DeviceAddressBase sub_buffer,
+         absl::Span<uint8_t> chunk) {
+        return stream->Memcpy(chunk.data(), sub_buffer, chunk.size());
+      });
 }
 
 absl::Status PjRtStreamExecutorRawBuffer::ValidateSlice(int64_t offset,

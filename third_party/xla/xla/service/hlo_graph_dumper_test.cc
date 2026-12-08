@@ -198,7 +198,7 @@ TEST_F(HloGraphDumperTest, HasStatisticsViz) {
 
   // Just check that it doesn't crash.
   ASSERT_OK_AND_ASSIGN(
-      std::string graph,
+      [[maybe_unused]] std::string graph,
       RenderGraph(*module->entry_computation(), /*label=*/"tuple_constant",
                   DebugOptions(), RenderedGraphFormat::kDot));
 }
@@ -226,7 +226,7 @@ ENTRY %conditional_select (constant: pred[]) -> (f32[]) {
   ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
   // Just check that it doesn't crash.
   ASSERT_OK_AND_ASSIGN(
-      std::string graph,
+      [[maybe_unused]] std::string graph,
       RenderGraph(*module->entry_computation(), /*label=*/"tuple_constant",
                   DebugOptions(), RenderedGraphFormat::kDot));
 }

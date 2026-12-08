@@ -24,6 +24,7 @@ limitations under the License.
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include "absl/status/status_matchers.h"
+#include "absl/strings/string_view.h"
 #include "xla/backends/cpu/target_machine_options.h"
 #include "xla/layout.h"
 #include "xla/layout_util.h"
@@ -158,6 +159,15 @@ TEST(CpuTopologyDescriptionTest, KindIdToKind) {
                           topology.KindIdToKind(CpuDeviceMemorySpace::kKindId));
   EXPECT_EQ(device_kind, "device");
 
+  TF_ASSERT_OK_AND_ASSIGN(absl::string_view swap_kind,
+                          topology.KindIdToKind(SwapMemorySpace::kKindId));
+  EXPECT_EQ(swap_kind, "swap");
+
+  EXPECT_TRUE(topology.IsMemorySpaceOnCpu(CpuDeviceMemorySpace::kKindId));
+  EXPECT_TRUE(topology.IsMemorySpaceOnCpu(PinnedHostMemorySpace::kKindId));
+  EXPECT_TRUE(topology.IsMemorySpaceOnCpu(UnpinnedHostMemorySpace::kKindId));
+  EXPECT_FALSE(topology.IsMemorySpaceOnCpu(SwapMemorySpace::kKindId));
+
   EXPECT_FALSE(topology.KindIdToKind(-1).ok());
 }
 
@@ -175,6 +185,16 @@ TEST(CpuTopologyDescriptionTest, MemorySpaceKindIds) {
                   UnpinnedHostMemorySpace::kKindId));
   EXPECT_EQ(topology.GetDefaultMemorySpaceKindId(),
             CpuDeviceMemorySpace::kKindId);
+
+  CpuTopologyDescription swap_topology(
+      xla::CpuId(), "cpu", "1.0",
+      CpuTopology(cpu_devices, target_machine_options),
+      /*enable_swap_memory_space=*/true);
+  EXPECT_THAT(
+      swap_topology.GetMemorySpaceKindIds(),
+      ElementsAre(CpuDeviceMemorySpace::kKindId, PinnedHostMemorySpace::kKindId,
+                  UnpinnedHostMemorySpace::kKindId, SwapMemorySpace::kKindId));
+  EXPECT_NE(topology, swap_topology);
 }
 
 TEST(CpuTopologyDescriptionTest, ProcessIdAndIndexOnProcess) {

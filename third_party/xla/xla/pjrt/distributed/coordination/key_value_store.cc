@@ -16,6 +16,7 @@ limitations under the License.
 #include "xla/pjrt/distributed/coordination/key_value_store.h"
 
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <string>
 #include <utility>
@@ -83,10 +84,17 @@ absl::StatusOr<std::string> KeyValueStore::IncrementBy(absl::string_view key,
   {
     absl::MutexLock l(mu_);
     auto [it, inserted] = data_.try_emplace(key, "0");
-    int val;
+    int64_t val;
     if (!absl::SimpleAtoi(it->second, &val)) {
       return absl::FailedPreconditionError(absl::StrFormat(
           "Failed to parse value \"%s\" as an integer.", it->second));
+    }
+    if ((increment > 0 &&
+         val > std::numeric_limits<int64_t>::max() - increment) ||
+        (increment < 0 &&
+         val < std::numeric_limits<int64_t>::min() - increment)) {
+      return absl::OutOfRangeError(absl::StrFormat(
+          "Incrementing value %d by %d overflows int64_t.", val, increment));
     }
     it->second = absl::StrCat(val + increment);
     result_value = it->second;

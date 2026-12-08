@@ -409,7 +409,7 @@ void ComputeBoundary(const HloInstruction* root, int64_t limit,
       continue;
     }
     for (const HloInstruction* operand : hlo->operands()) {
-      if (visited.count(operand)) {
+      if (visited.contains(operand)) {
         continue;
       }
       const bool in_same_async_chain =

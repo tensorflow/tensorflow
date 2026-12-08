@@ -51,6 +51,7 @@ limitations under the License.
 #include "xla/backends/gpu/collectives/nccl_symmetric_memory.h"
 #include "xla/backends/gpu/collectives/nccl_types.h"
 #include "xla/backends/gpu/collectives/single_threaded_executor.h"
+#include "xla/backends/gpu/runtime/ffi_kernel_registry.h"
 #include "xla/backends/gpu/runtime/multi_gpu_barrier.h"
 #include "xla/core/collectives/communicator.h"
 #include "xla/core/collectives/rank_id.h"
@@ -62,6 +63,7 @@ limitations under the License.
 #include "xla/primitive_util.h"
 #include "xla/stream_executor/command_buffer.h"
 #include "xla/stream_executor/device_address.h"
+#include "xla/stream_executor/gpu/multi_gpu_barrier_kernel.h"
 #include "xla/stream_executor/kernel_args.h"
 #include "xla/stream_executor/memory_allocation.h"
 #include "xla/stream_executor/stream.h"
@@ -1379,9 +1381,9 @@ NcclCommunicator::WithCrossDeviceBarrier(Fn&& fn) {
     return FailedPrecondition(
         "Cross device barrier buffers have been released on this communicator");
   }
-  return fn(CrossDeviceBarrierParams{cross_device_barrier_kernel_, num_ranks,
-                                     RankId(current_rank), sym_mem.get(),
-                                     signal_value->address()});
+  return fn(CrossDeviceBarrierParams{
+      cross_device_barrier_kernel_, cross_device_barrier_ffi_kernel_.get(),
+      num_ranks, RankId(current_rank), sym_mem.get(), signal_value->address()});
 }
 
 absl::Status NcclCommunicator::LaunchMultiGpuBarrier(const Executor& executor) {
@@ -1397,8 +1399,8 @@ absl::StatusOr<const XLA_FFI_Command*> NcclCommunicator::RecordMultiGpuBarrier(
     const XLA_FFI_Command* absl_nullable cmd) {
   return WithCrossDeviceBarrier([&](const CrossDeviceBarrierParams& p) {
     return xla::gpu::RecordMultiGpuBarrierWithNccl(
-        p.kernel, record_ctx, p.num_ranks, p.rank, p.sym_mem, p.signal_value,
-        cmd);
+        p.ffi_kernel, record_ctx, p.num_ranks, p.rank, p.sym_mem,
+        p.signal_value, cmd);
   });
 }
 
@@ -1421,8 +1423,13 @@ absl::Status NcclCommunicator::InitializeCrossDeviceBarrier(
   absl::MutexLock lock(barrier_mu_);
   if (!cross_device_barrier_kernel_) {
     ABSL_ASSIGN_OR_RETURN(
-        cross_device_barrier_kernel_,
+        se::gpu::MultiGpuBarrierWithNcclKernel::KernelType kernel,
         xla::gpu::LoadMultiGpuBarrierWithNcclKernel(stream_executor_));
+    ABSL_ASSIGN_OR_RETURN(ScopedFfiKernel ffi_kernel,
+                     xla::gpu::WrapDeviceKernelForFfi(
+                         &*kernel, stream_executor_->device_ordinal()));
+    cross_device_barrier_kernel_ = std::move(kernel);
+    cross_device_barrier_ffi_kernel_ = std::move(ffi_kernel);
   }
   is_cross_device_barrier_initiated_ = true;
   tied_cross_device_barrier_signal_value_ = std::move(tied_signal_value);

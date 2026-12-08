@@ -140,12 +140,26 @@ static constexpr std::array<HloOpcode, 74> ops = {
 static const absl::flat_hash_set<HloOpcode>& TooFastToMeasureOps() {
   static const absl::NoDestructor<absl::flat_hash_set<HloOpcode>> kOps({
       // go/keep-sorted start
-      HloOpcode::kAbs, HloOpcode::kAnd, HloOpcode::kBitcast,
-      HloOpcode::kBitcastConvert, HloOpcode::kCeil, HloOpcode::kClz,
-      HloOpcode::kCopy, HloOpcode::kFloor, HloOpcode::kImag,
-      HloOpcode::kIsFinite, HloOpcode::kMaximum, HloOpcode::kMinimum,
-      HloOpcode::kNegate, HloOpcode::kNot, HloOpcode::kOr, HloOpcode::kReal,
-      HloOpcode::kSign, HloOpcode::kXor
+      HloOpcode::kAbs,
+      HloOpcode::kAnd,
+      HloOpcode::kBitcast,
+      HloOpcode::kBitcastConvert,
+      HloOpcode::kCeil,
+      HloOpcode::kClz,
+      HloOpcode::kCopy,
+      HloOpcode::kFloor,
+      HloOpcode::kImag,
+      HloOpcode::kIsFinite,
+      HloOpcode::kMaximum,
+      HloOpcode::kMinimum,
+      HloOpcode::kNegate,
+      HloOpcode::kNot,
+      HloOpcode::kOr,
+      HloOpcode::kReal,
+      HloOpcode::kRoundNearestAfz,
+      HloOpcode::kRoundNearestEven,
+      HloOpcode::kSign,
+      HloOpcode::kXor
       // go/keep-sorted end
   });
   return *kOps;

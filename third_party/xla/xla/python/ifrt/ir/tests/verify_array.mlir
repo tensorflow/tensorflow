@@ -359,6 +359,15 @@ func.func @good_array_string_with_default_layout() {
 
 // -----
 
+func.func @good_array_bytes_with_default_layout() {
+  %0 = builtin.unrealized_conversion_cast to
+      !ifrt.array<tensor<2x!ifrt.bytes>, #ifrt.sharding_param<2 to [0] on 2>,
+                  [0,1], layout = "default">
+  return
+}
+
+// -----
+
 func.func @good_array_with_auto_layout() {
   %0 = builtin.unrealized_conversion_cast to
       !ifrt.array<tensor<2x3x4xi32>,
@@ -444,6 +453,26 @@ func.func @array_string_with_auto_layout() {
   // expected-error@+4 {{Array with element type '!ifrt.string' only supports default layout mode, got "auto"}}
   %0 = builtin.unrealized_conversion_cast to
       !ifrt.array<tensor<2x!ifrt.string>, #ifrt.sharding_param<2 to [0] on 2>,
+                  [0,1], layout = "auto">
+  return
+}
+
+// -----
+
+func.func @array_bytes_with_user_layout() {
+  // expected-error@+4 {{Array with element type '!ifrt.bytes' only supports default layout mode, got "{0:T(128)}"}}
+  %0 = builtin.unrealized_conversion_cast to
+      !ifrt.array<tensor<2x!ifrt.bytes>, #ifrt.sharding_param<2 to [0] on 2>,
+                  [0,1], layout = "{0:T(128)}">
+  return
+}
+
+// -----
+
+func.func @array_bytes_with_auto_layout() {
+  // expected-error@+4 {{Array with element type '!ifrt.bytes' only supports default layout mode, got "auto"}}
+  %0 = builtin.unrealized_conversion_cast to
+      !ifrt.array<tensor<2x!ifrt.bytes>, #ifrt.sharding_param<2 to [0] on 2>,
                   [0,1], layout = "auto">
   return
 }
@@ -551,6 +580,15 @@ func.func @good_array_user_layout_with_unspecified_sharding() {
 func.func @good_array_string() {
   %0 = builtin.unrealized_conversion_cast to
       !ifrt.array<tensor<2x!ifrt.string>, #ifrt.sharding_param<2 to [0] on 2>,
+                  [0,1]>
+  return
+}
+
+// -----
+
+func.func @good_array_bytes() {
+  %0 = builtin.unrealized_conversion_cast to
+      !ifrt.array<tensor<2x!ifrt.bytes>, #ifrt.sharding_param<2 to [0] on 2>,
                   [0,1]>
   return
 }

@@ -1,6 +1,6 @@
 // RUN: fusion_to_triton %s 2>&1 | FileCheck %s
 
-// CHECK: FAILED_PRECONDITION:{{.*}}The variable step expression 'v0 * 49 + v1 * 8' must be a clean multiple of its tile size 8
+// CHECK: FAILED_PRECONDITION:{{.*}}The relative offset 'v0 * 49 + v1 * 8' must be a clean multiple of the tile size 8
 fusion {
   p0 = f32[96] parameter(0)
   p1 = f32[100] parameter(1)

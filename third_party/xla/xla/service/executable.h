@@ -393,7 +393,9 @@ class Executable {
     return hlo_proto_.get();
   }
 
-  const BufferAssignmentProto* buffer_assignment_proto() const {
+  // Returns the proto form of the buffer assignment this executable was
+  // compiled with, or nullptr if the executable doesn't expose one.
+  virtual const BufferAssignmentProto* buffer_assignment_proto() const {
     absl::MutexLock lock(hlo_proto_mutex_);
     return hlo_proto_ != nullptr && hlo_proto_->has_buffer_assignment()
                ? &hlo_proto_->buffer_assignment()

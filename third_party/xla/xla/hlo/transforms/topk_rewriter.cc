@@ -17,9 +17,9 @@ limitations under the License.
 
 #include <cstddef>
 #include <cstdint>
-#include <limits>
 #include <memory>
 #include <optional>
+#include <utility>
 #include <vector>
 
 #include "absl/algorithm/container.h"
@@ -47,8 +47,8 @@ limitations under the License.
 #include "xla/hlo/pass/hlo_pass_interface.h"
 #include "xla/hlo/pass/hlo_pass_options.h"
 #include "xla/hlo/pass/hlo_pass_registry.h"
+#include "xla/hlo/utils/sort_utils.h"
 #include "xla/literal_util.h"
-#include "xla/primitive_util.h"
 #include "xla/service/hlo_creation_utils.h"
 #include "xla/service/pattern_matcher.h"
 #include "xla/shape.h"
@@ -57,210 +57,6 @@ limitations under the License.
 #include "xla/xla_data.pb.h"
 
 namespace xla {
-
-struct NanSafeGtMatch {
-  ComparisonOrder order;
-  bool is_stable_expanded;
-};
-
-static std::optional<NanSafeGtMatch> MatchNanSafeGt(HloComputation* comp) {
-  namespace m = match;
-  auto match_bitcast_f32 = [](int64_t parameter_number) {
-    auto param = m::Parameter(parameter_number)
-                     .WithShape(m::Shape().WithElementType(F32));
-    auto param_s32 =
-        m::BitcastConvert(param).WithShape(m::Shape().WithElementType(S32));
-    auto param_u32 =
-        m::BitcastConvert(param).WithShape(m::Shape().WithElementType(U32));
-    return m::Select(
-        m::Lt(param_s32, m::ConstantScalar(0)),
-        m::BitcastConvert(
-            m::Subtract(m::ConstantScalar(std::numeric_limits<int32_t>::max()),
-                        param_u32))
-            .WithShape(m::Shape().WithElementType(S32)),
-        param_s32);
-  };
-
-  auto match_bitcast_f32_with_convert = [](int64_t parameter_number) {
-    auto param = m::Parameter(parameter_number)
-                     .WithShape(m::Shape().WithElementType(F32));
-    auto param_s32 =
-        m::BitcastConvert(param).WithShape(m::Shape().WithElementType(S32));
-    auto param_u32 =
-        m::BitcastConvert(param).WithShape(m::Shape().WithElementType(U32));
-    auto max_u32 =
-        m::Convert(m::ConstantScalar(std::numeric_limits<int32_t>::max()))
-            .WithShape(m::Shape().WithElementType(U32));
-    return m::Select(m::Lt(param_s32, m::ConstantScalar(0)),
-                     m::BitcastConvert(m::Subtract(max_u32, param_u32))
-                         .WithShape(m::Shape().WithElementType(S32)),
-                     param_s32);
-  };
-
-  auto match_bitcast_bf16 = [](int64_t parameter_number) {
-    auto param = m::Convert(m::Parameter(parameter_number)
-                                .WithShape(m::Shape().WithElementType(BF16)))
-                     .WithShape(m::Shape().WithElementType(F32));
-    auto param_s32 =
-        m::BitcastConvert(param).WithShape(m::Shape().WithElementType(S32));
-    auto param_u32 =
-        m::BitcastConvert(param).WithShape(m::Shape().WithElementType(U32));
-    return m::Select(
-        m::Lt(param_s32, m::ConstantScalar(0)),
-        m::BitcastConvert(
-            m::Subtract(m::ConstantScalar(std::numeric_limits<int32_t>::max()),
-                        param_u32))
-            .WithShape(m::Shape().WithElementType(S32)),
-        param_s32);
-  };
-
-  auto match_bitcast_bf16_with_convert = [](int64_t parameter_number) {
-    auto param = m::Convert(m::Parameter(parameter_number)
-                                .WithShape(m::Shape().WithElementType(BF16)))
-                     .WithShape(m::Shape().WithElementType(F32));
-    auto param_s32 =
-        m::BitcastConvert(param).WithShape(m::Shape().WithElementType(S32));
-    auto param_u32 =
-        m::BitcastConvert(param).WithShape(m::Shape().WithElementType(U32));
-    auto max_u32 =
-        m::Convert(m::ConstantScalar(std::numeric_limits<int32_t>::max()))
-            .WithShape(m::Shape().WithElementType(U32));
-    return m::Select(m::Lt(param_s32, m::ConstantScalar(0)),
-                     m::BitcastConvert(m::Subtract(max_u32, param_u32))
-                         .WithShape(m::Shape().WithElementType(S32)),
-                     param_s32);
-  };
-
-  auto match_generic_iec559 = [](int64_t parameter_number,
-                                 PrimitiveType fp_type,
-                                 PrimitiveType int_type) {
-    auto param = m::Parameter(parameter_number)
-                     .WithShape(m::Shape().WithElementType(fp_type));
-    auto signed_value = m::BitcastConvert(param).WithShape(
-        m::Shape().WithElementType(int_type));
-    int64_t bit_width = primitive_util::BitWidth(fp_type);
-    auto max_value = m::ConstantScalar(LsbMask<uint64_t>(bit_width - 1));
-    auto flipped_value = m::XorAnyOrder(max_value, signed_value);
-    auto is_negative = m::Lt(signed_value, m::ConstantScalar(0));
-    return m::Select(is_negative, flipped_value, signed_value);
-  };
-
-  auto match_generic_iec559_with_convert =
-      [](int64_t parameter_number, PrimitiveType param_type,
-         PrimitiveType fp_type, PrimitiveType int_type) {
-        auto param = m::Parameter(parameter_number)
-                         .WithShape(m::Shape().WithElementType(param_type));
-        auto convert =
-            m::Convert(param).WithShape(m::Shape().WithElementType(fp_type));
-        auto signed_value = m::BitcastConvert(convert).WithShape(
-            m::Shape().WithElementType(int_type));
-        int64_t bit_width = primitive_util::BitWidth(fp_type);
-        auto max_value = m::ConstantScalar(LsbMask<uint64_t>(bit_width - 1));
-        auto flipped_value = m::XorAnyOrder(max_value, signed_value);
-        auto is_negative = m::Lt(signed_value, m::ConstantScalar(0));
-        return m::Select(is_negative, flipped_value, signed_value);
-      };
-
-  auto match_s32 = [](int64_t parameter_number) {
-    auto param = m::Parameter(parameter_number)
-                     .WithShape(m::Shape().WithElementType(S32));
-    return param;
-  };
-
-  auto not_weak_order = [](const HloInstruction* instr) {
-    return instr->comparison_order() != ComparisonOrder::kWeak;
-  };
-
-  HloInstruction* cmp = nullptr;
-  auto match_compare = [&](PrimitiveType type, int64_t lhs_param,
-                           int64_t rhs_param) {
-    auto param0 =
-        m::Parameter(lhs_param).WithShape(m::Shape().WithElementType(type));
-    auto param1 =
-        m::Parameter(rhs_param).WithShape(m::Shape().WithElementType(type));
-    return m::Gt(&cmp, param0, param1).WithPredicate(not_weak_order);
-  };
-
-  auto match_default_compare = [&](PrimitiveType type, int64_t lhs_param,
-                                   int64_t rhs_param) {
-    auto params_with_type = [&](int64_t i, PrimitiveType t) {
-      return m::Parameter(i).WithShape(m::Shape().WithElementType(t));
-    };
-    auto params = std::vector(
-        {// Values
-         params_with_type(lhs_param, type), params_with_type(rhs_param, type),
-         // Indices
-         params_with_type(2, S32), params_with_type(3, S32)});
-    auto const_true = m::Broadcast(m::Constant());
-    auto values_gt =
-        m::Gt(&cmp, params[0], params[1]).WithPredicate(not_weak_order);
-    return m::Select(const_true, values_gt, const_true);
-  };
-
-  auto match_key_compare =
-      [&](HloInstruction* key_root, int64_t lhs_param,
-          int64_t rhs_param) -> std::optional<ComparisonOrder> {
-    if (Match(key_root, m::Gt(match_generic_iec559(lhs_param, F32, S32),
-                              match_generic_iec559(rhs_param, F32, S32))) ||
-        Match(key_root, m::Gt(match_generic_iec559(lhs_param, BF16, S16),
-                              match_generic_iec559(rhs_param, BF16, S16))) ||
-        Match(key_root, m::Gt(match_generic_iec559_with_convert(lhs_param, BF16,
-                                                                F32, S32),
-                              match_generic_iec559_with_convert(rhs_param, BF16,
-                                                                F32, S32))) ||
-        Match(key_root, m::Gt(match_bitcast_f32(lhs_param),
-                              match_bitcast_f32(rhs_param))) ||
-        Match(key_root, m::Gt(match_bitcast_bf16(lhs_param),
-                              match_bitcast_bf16(rhs_param))) ||
-        Match(key_root, m::Gt(match_bitcast_f32_with_convert(lhs_param),
-                              match_bitcast_f32_with_convert(rhs_param))) ||
-        Match(key_root, m::Gt(match_bitcast_bf16_with_convert(lhs_param),
-                              match_bitcast_bf16_with_convert(rhs_param))) ||
-        Match(key_root, m::Gt(match_s32(lhs_param), match_s32(rhs_param)))) {
-      return ComparisonOrder::kTotal;
-    }
-    cmp = nullptr;
-    for (auto type : {BF16, F32, S32, U32}) {
-      if (Match(key_root, match_compare(type, lhs_param, rhs_param)) ||
-          Match(key_root, match_default_compare(type, lhs_param, rhs_param))) {
-        if (cmp != nullptr) {
-          return cmp->comparison_order();
-        }
-      }
-    }
-    return std::nullopt;
-  };
-
-  HloInstruction* root = comp->root_instruction();
-  // If the sort comparator was expanded by StableSortExpander, the root is
-  // Select(Eq(old_root, cloned_root), Lt(Parameter(2), Parameter(3)),
-  // old_root), where cloned_root computes the same key comparison with swapped
-  // parameters (1, 0).
-  HloInstruction* eq = nullptr;
-  HloInstruction* old_root = nullptr;
-  if (Match(root, m::Select(m::Eq(&eq, m::Op(), m::Op()),
-                            m::Lt(m::Parameter(2), m::Parameter(3)),
-                            m::Op(&old_root))) &&
-      (eq->operand(0) == old_root || eq->operand(1) == old_root)) {
-    HloInstruction* cloned_root = eq->operand(0) == old_root
-                                      ? eq->mutable_operand(1)
-                                      : eq->mutable_operand(0);
-    std::optional<ComparisonOrder> lhs_order =
-        match_key_compare(old_root, 0, 1);
-    std::optional<ComparisonOrder> rhs_order =
-        match_key_compare(cloned_root, 1, 0);
-    if (lhs_order.has_value() && lhs_order == rhs_order) {
-      return NanSafeGtMatch{*lhs_order, /*is_stable_expanded=*/true};
-    }
-    return std::nullopt;
-  }
-
-  std::optional<ComparisonOrder> order = match_key_compare(root, 0, 1);
-  if (!order.has_value()) {
-    return std::nullopt;
-  }
-  return NanSafeGtMatch{*order, /*is_stable_expanded=*/false};
-}
 
 // Look for the instructions emitted from: xla/client/lib/sorting.cc
 static bool HasIota(HloSortInstruction* sort, HloInstruction* data) {
@@ -544,13 +340,77 @@ absl::StatusOr<bool> TopkRewriter::RunImpl(
   return changed;
 }
 
+namespace {
+
+constexpr int32_t kLow16BitsLimit = int32_t{1} << 16;
+
+bool HasSingleUserReadingOnlyTheValueOutput(const HloInstruction* inst) {
+  return inst->user_count() == 1 &&
+         inst->users().front()->opcode() == HloOpcode::kGetTupleElement &&
+         inst->users().front()->tuple_index() == 0;
+}
+
+bool CanUsePackedBf16Sort(const HloCustomCallInstruction* call,
+                          const HloComputation* comparator) {
+  if (call->operand_count() != 1 || comparator == nullptr) {
+    return false;
+  }
+  // If only values are used and the comparator takes only value parameters,
+  // DecomposeTopKFallback emits a 1-operand sort(bf16) without pack/unpack
+  // overhead.
+  if (HasSingleUserReadingOnlyTheValueOutput(call) &&
+      comparator->num_parameters() == 2) {
+    return false;
+  }
+  const Shape& input_shape = call->operand(0)->shape();
+  if (!input_shape.IsArray() || input_shape.is_dynamic() ||
+      input_shape.dimensions().empty() || input_shape.element_type() != BF16 ||
+      input_shape.dimensions().back() >= kLow16BitsLimit) {
+    return false;
+  }
+  if (!call->shape().IsTuple() || call->shape().is_dynamic() ||
+      call->shape().tuple_shapes().size() != 2) {
+    return false;
+  }
+  const Shape& values_shape = call->shape().tuple_shapes(0);
+  const Shape& indices_shape = call->shape().tuple_shapes(1);
+  if (!values_shape.IsArray() || !indices_shape.IsArray() ||
+      values_shape.element_type() != BF16 ||
+      indices_shape.element_type() != S32 ||
+      values_shape.dimensions().size() != input_shape.dimensions().size() ||
+      !ShapeUtil::SameDimensions(values_shape, indices_shape)) {
+    return false;
+  }
+  const int64_t last_dim = input_shape.dimensions().size() - 1;
+  if (values_shape.dimensions(last_dim) > input_shape.dimensions(last_dim)) {
+    return false;
+  }
+  for (int64_t i = 0; i < last_dim; ++i) {
+    if (values_shape.dimensions(i) != input_shape.dimensions(i)) {
+      return false;
+    }
+  }
+  if (hlo_instruction_utils::GetTopKOrder(call) != ComparisonOrder::kTotal) {
+    return false;
+  }
+  if (comparator->num_parameters() < 2 ||
+      comparator->parameter_instruction(0)->shape().element_type() != BF16 ||
+      comparator->parameter_instruction(1)->shape().element_type() != BF16) {
+    return false;
+  }
+  std::optional<NanSafeGtMatch> matched = MatchNanSafeGt(comparator);
+  return matched.has_value() && matched->order == ComparisonOrder::kTotal;
+}
+
+}  // namespace
+
 class TopkDecomposerVisitor : public DfsHloRewriteVisitor {
  public:
-  explicit TopkDecomposerVisitor(HloPredicate should_decompose)
-      : should_decompose_(should_decompose) {}
+  explicit TopkDecomposerVisitor(const TopkDecomposer::Options& options)
+      : options_(options) {}
 
   absl::Status HandleCustomCall(HloInstruction* inst) override {
-    if (should_decompose_ && !should_decompose_(inst)) {
+    if (options_.should_decompose && !options_.should_decompose(inst)) {
       return absl::OkStatus();
     }
     HloCustomCallInstruction* call = DynCast<HloCustomCallInstruction>(inst);
@@ -558,12 +418,16 @@ class TopkDecomposerVisitor : public DfsHloRewriteVisitor {
       return absl::OkStatus();
     }
     HloComputation* comparator = call->to_apply();
-    // TODO: Support packed BF16 sort for legacy custom calls if needed.
+    if (options_.enable_packed_bf16_sort &&
+        CanUsePackedBf16Sort(call, comparator)) {
+      return DecomposeTopKWithSorting(
+          call, call->shape().tuple_shapes(0).dimensions().back());
+    }
     return DecomposeTopKFallback(call, comparator);
   }
 
   absl::Status HandleTopK(HloInstruction* inst) override {
-    if (should_decompose_ && !should_decompose_(inst)) {
+    if (options_.should_decompose && !options_.should_decompose(inst)) {
       return absl::OkStatus();
     }
     auto* topk = DynCast<HloTopKInstruction>(inst);
@@ -571,10 +435,10 @@ class TopkDecomposerVisitor : public DfsHloRewriteVisitor {
     // Use packed BF16 sort optimization when applicable: BF16 input with
     // largest=true, both values and indices used, and the last dimension size
     // fits in 16 bits so indices can be packed.
-    constexpr int32_t kLow16BitsLimit = int32_t{1} << 16;
-    if (topk->largest() && topk->operand(0)->shape().element_type() == BF16 &&
+    if (options_.enable_packed_bf16_sort && topk->largest() &&
+        topk->operand(0)->shape().element_type() == BF16 &&
         topk->operand(0)->shape().dimensions().back() < kLow16BitsLimit) {
-      return DecomposeTopKWithSorting(topk);
+      return DecomposeTopKWithSorting(topk, topk->k());
     }
 
     ABSL_ASSIGN_OR_RETURN(HloComputation * comparator,
@@ -583,12 +447,6 @@ class TopkDecomposerVisitor : public DfsHloRewriteVisitor {
   }
 
  private:
-  bool HasSingleUserReadingOnlyTheValueOutput(HloInstruction* inst) {
-    return inst->user_count() == 1 &&
-           inst->users().front()->opcode() == HloOpcode::kGetTupleElement &&
-           inst->users().front()->tuple_index() == 0;
-  }
-
   absl::StatusOr<HloComputation*> CreateVariadicComparator(
       HloInstruction* inst) {
     HloTopKInstruction* topk = DynCast<HloTopKInstruction>(inst);
@@ -618,16 +476,12 @@ class TopkDecomposerVisitor : public DfsHloRewriteVisitor {
   // This implementation constructs HLO directly rather than going through
   // XlaBuilder to avoid generating SetDimensionSize instructions that are
   // incompatible with while loop bodies on some GPU backends.
-  absl::Status DecomposeTopKWithSorting(HloInstruction* call) {
+  absl::Status DecomposeTopKWithSorting(HloInstruction* call, int64_t k) {
     HloInstruction* input = call->mutable_operand(0);
     const Shape& input_shape = input->shape();
     int64_t rank = input_shape.dimensions().size();
     int64_t last_dim = rank - 1;
 
-    HloTopKInstruction* topk = DynCast<HloTopKInstruction>(call);
-    int64_t k = topk->k();
-
-    constexpr int32_t kLow16BitsLimit = int32_t{1} << 16;
     constexpr int32_t kLow16BitsMask = kLow16BitsLimit - 1;
     constexpr int32_t kHigh16BitsMask = ~kLow16BitsMask;
     constexpr int32_t kAllNonSignBits = 0x7fffffff;
@@ -797,14 +651,13 @@ class TopkDecomposerVisitor : public DfsHloRewriteVisitor {
   }
 
  private:
-  HloPredicate should_decompose_;
+  const TopkDecomposer::Options& options_;
 };
 
 absl::StatusOr<bool> TopkDecomposer::RunImpl(
     HloModule* module,
     const absl::flat_hash_set<absl::string_view>& execution_threads) {
-  return TopkDecomposerVisitor(should_decompose_)
-      .RunOnModule(module, execution_threads);
+  return TopkDecomposerVisitor(options_).RunOnModule(module, execution_threads);
 }
 
 namespace {
@@ -815,10 +668,13 @@ class TopkDecomposerFactory : public HloPassFactory {
 
   absl::StatusOr<std::unique_ptr<HloPassInterface>> Create(
       const HloPassContext&, const HloPassOptions& options) const override {
-    return std::make_unique<TopkDecomposer>(
-        options.Get<bool>("only_topk_op").value_or(false)
-            ? HloPredicateIsOp<HloOpcode::kTopK>
-            : HloPredicate());
+    TopkDecomposer::Options decomposer_options;
+    if (options.Get<bool>("only_topk_op").value_or(false)) {
+      decomposer_options.should_decompose = HloPredicateIsOp<HloOpcode::kTopK>;
+    }
+    decomposer_options.enable_packed_bf16_sort =
+        options.Get<bool>("enable_packed_bf16_sort").value_or(true);
+    return std::make_unique<TopkDecomposer>(std::move(decomposer_options));
   }
 };
 

@@ -195,7 +195,7 @@ absl::Status LinkWithBitcodeVector(
             std::move(bitcode_module), llvm::Linker::Flags::LinkOnlyNeeded,
             [](llvm::Module& M, const llvm::StringSet<>& GVS) {
               internalizeModule(M, [&GVS](const llvm::GlobalValue& GV) {
-                return !GV.hasName() || (GVS.count(GV.getName()) == 0);
+                return !GV.hasName() || !GVS.contains(GV.getName());
               });
             })) {
       return xla::Internal("Error linking bitcode module from %s",
@@ -308,8 +308,7 @@ absl::Status LinkAndOptimizeModule(
       auto target_library_info_impl =
           std::make_unique<llvm::TargetLibraryInfoImpl>(
               target_machine->getTargetTriple());
-      target_library_info_impl->addVectorizableFunctions(
-          intrinsic_lib.Vectorizations());
+      intrinsic_lib.AddVectorizableFunctions(*target_library_info_impl);
       fam.registerPass([&] {
         return llvm::TargetLibraryAnalysis(*target_library_info_impl);
       });

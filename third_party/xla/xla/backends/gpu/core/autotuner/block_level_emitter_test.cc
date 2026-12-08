@@ -408,6 +408,9 @@ ENTRY main {
 })"));
   const HloInstruction& fusion =
       *module->entry_computation()->root_instruction();
+  module->mutable_config()
+      .mutable_debug_options()
+      .set_xla_gpu_experimental_enable_same_shape_multi_output_fusion(false);
   EXPECT_FALSE(backend_.IsSupported(fusion));
   module->mutable_config()
       .mutable_debug_options()
@@ -441,7 +444,9 @@ ENTRY %main {
 }
 
 TEST_F(TritonBlockLevelFusionEmitterBackendTest,
-       IsSupportedUnalignedConcatenateRejected) {
+       GetSupportedConfigsKeepsTilesWithinConcatenateOperands) {
+  // The operands have odd sizes (7 and 9) along the concatenate dimension (1),
+  // so only a tile size of 1 along it keeps every tile inside one operand.
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
                        ParseAndReturnVerifiedModule(R"(
 HloModule m
@@ -458,8 +463,13 @@ ENTRY %main {
   calls=%wrapped_concat_computation
 }
 )"));
-  const HloInstruction* instr = module->entry_computation()->root_instruction();
-  EXPECT_FALSE(backend_.IsSupported(*instr));
+  ASSERT_OK_AND_ASSIGN(std::vector<std::unique_ptr<BackendConfig>> configs,
+                       backend_.GetSupportedConfigs(
+                           *module->entry_computation()->root_instruction()));
+  ASSERT_FALSE(configs.empty());
+  for (const std::unique_ptr<BackendConfig>& config : configs) {
+    EXPECT_EQ(config->block_level().output_tiles(0).sizes(1), 1);
+  }
 }
 
 TEST_F(TritonBlockLevelFusionEmitterBackendTest,
@@ -520,6 +530,41 @@ ENTRY %main {
       &all_fusions_options, &compiler_, compiler_.ShapeSizeBytesFunction(),
       &target_config_);
   EXPECT_FALSE(all_fusions_backend.IsSupported(fusion));
+}
+
+TEST_F(TritonBlockLevelFusionEmitterBackendTest,
+       IsSupportedReductionWithShiftOps) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(R"(
+HloModule m
+
+add_u32 {
+  lhs = u32[] parameter(0)
+  rhs = u32[] parameter(1)
+  ROOT add = u32[] add(lhs, rhs)
+}
+
+%reduce_shift_computation {
+  %p0 = u32[64,256]{1,0} parameter(0)
+  %p1 = u32[64,256]{1,0} parameter(1)
+  %shifted = u32[64,256]{1,0} shift-right-logical(%p0, %p1)
+  %zero = u32[] constant(0)
+  ROOT %reduce = u32[64]{0} reduce(%shifted, %zero), dimensions={1}, to_apply=add_u32
+}
+
+ENTRY %main {
+  %p0 = u32[64,256]{1,0} parameter(0)
+  %p1 = u32[64,256]{1,0} parameter(1)
+  ROOT %fusion = u32[64]{0} fusion(%p0, %p1), kind=kInput,
+    calls=%reduce_shift_computation
+}
+)"));
+  const HloInstruction& fusion =
+      *module->entry_computation()->root_instruction();
+  EXPECT_TRUE(backend_.IsSupported(fusion));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<BackendConfig> config,
+                       backend_.GetDefaultConfig(fusion));
+  EXPECT_TRUE(config->has_block_level());
 }
 
 }  // namespace gpu

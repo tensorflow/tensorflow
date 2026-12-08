@@ -1,0 +1,486 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>FileCheck Failure Viewer</title>
+<style>
+  :root {
+    --bg: #ffffff; --fg: #1f2328; --muted: #59636e; --border: #d0d7de;
+    --panel-bg: #f6f8fa; --err-bg: #ffebe9; --err-fg: #cf222e; --err-border: #ff8182;
+    --note-bg: #fff8c5; --note-fg: #9a6700; --ok-bg: #dafbe1; --ok-fg: #1a7f37;
+    --info-bg: #ddf4ff; --info-fg: #0969da;
+    --code-font: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  body.dark {
+    --bg: #0d1117; --fg: #e6edf3; --muted: #8b949e; --border: #30363d;
+    --panel-bg: #161b22; --err-bg: #490202; --err-fg: #ff7b72; --err-border: #f85149;
+    --note-bg: #3b2e00; --note-fg: #e3b341; --ok-bg: #0f2d1a; --ok-fg: #3fb950;
+    --info-bg: #0c2d6b; --info-fg: #58a6ff;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+         background: var(--bg); color: var(--fg); font-size: 13px; }
+  header { display: flex; align-items: center; justify-content: space-between; gap: 12px;
+           padding: 10px 16px; border-bottom: 1px solid var(--border); background: var(--panel-bg);
+           position: sticky; top: 0; z-index: 10; flex-wrap: wrap; }
+  .title { display: flex; align-items: center; gap: 10px; font-weight: 600; font-size: 14px; }
+  .badge { background: var(--err-bg); color: var(--err-fg); border: 1px solid var(--err-border);
+           padding: 2px 8px; border-radius: 12px; font-size: 12px; font-weight: 600; }
+  .badge-neutral { background: var(--info-bg); color: var(--info-fg); border-color: var(--info-fg); }
+  .controls { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  button, input[type="search"] {
+    background: var(--bg); color: var(--fg); border: 1px solid var(--border);
+    border-radius: 6px; padding: 4px 10px; font-size: 12px; cursor: pointer;
+  }
+  button.primary { background: var(--info-fg); color: #fff; border-color: var(--info-fg); font-weight: 600; }
+  button.primary:hover { opacity: 0.9; }
+  input[type="search"] { cursor: text; width: 200px; }
+  button:hover { background: var(--panel-bg); }
+  .hidden { display: none !important; }
+
+  /* Standalone paste / input form */
+  .paste-panel { padding: 16px; border-bottom: 1px solid var(--border); background: var(--panel-bg); }
+  .paste-panel label { display: block; font-weight: 600; margin-bottom: 4px; }
+  .paste-panel textarea {
+    width: 100%; font-family: var(--code-font); font-size: 12px; padding: 8px;
+    border: 1px solid var(--border); border-radius: 6px; background: var(--bg); color: var(--fg);
+    resize: vertical;
+  }
+  .paste-actions { display: flex; align-items: center; gap: 8px; margin-top: 10px; flex-wrap: wrap; }
+  .paste-hint { color: var(--muted); font-size: 12px; margin-left: auto; }
+  .optional-inputs { margin-top: 10px; }
+  .optional-inputs summary { cursor: pointer; font-weight: 600; color: var(--muted); font-size: 12px; }
+  .optional-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-top: 8px; }
+
+  /* Report view */
+  .diagnostics { padding: 10px 16px; border-bottom: 1px solid var(--border); background: var(--bg); }
+  .diag-item { padding: 6px 10px; margin-bottom: 6px; border-radius: 6px; font-family: var(--code-font);
+               font-size: 12px; cursor: pointer; border-left: 3px solid transparent; }
+  .diag-item:last-child { margin-bottom: 0; }
+  .diag-error { background: var(--err-bg); color: var(--err-fg); border-left-color: var(--err-border); font-weight: 600; }
+  .diag-note { background: var(--note-bg); color: var(--note-fg); border-left-color: #d4a72c; }
+  .diag-remark { background: var(--ok-bg); color: var(--ok-fg); border-left-color: #2da44e; }
+
+  .panes { display: grid; grid-template-columns: 1fr 1fr; border-bottom: 1px solid var(--border); }
+  .panes.single-pane { grid-template-columns: 1fr; }
+  .pane { overflow: auto; max-height: 62vh; border-right: 1px solid var(--border); }
+  .pane:last-child { border-right: none; }
+  .pane-header { position: sticky; top: 0; background: var(--panel-bg); padding: 6px 12px;
+                 border-bottom: 1px solid var(--border); font-weight: 600; display: flex;
+                 justify-content: space-between; align-items: center; z-index: 5; }
+  .pane-subtitle { font-weight: 400; color: var(--muted); font-size: 11px; margin-left: 6px; }
+  table.code { width: 100%; border-collapse: collapse; font-family: var(--code-font); font-size: 12px; }
+  table.code td { padding: 1px 8px; vertical-align: top; white-space: pre; }
+  body.wrap table.code td.text { white-space: pre-wrap; word-break: break-all; }
+  td.ln { width: 48px; text-align: right; color: var(--muted); user-select: none;
+          border-right: 1px solid var(--border); }
+  tr.line-error td { background: var(--err-bg); }
+  tr.line-note td { background: var(--note-bg); }
+  tr.line-ok td { background: var(--ok-bg); }
+  tr.line-info td { background: var(--info-bg); }
+  tr.line-flash td { outline: 2px solid var(--info-fg); }
+  .tag { display: inline-block; font-size: 10px; padding: 0 5px; border-radius: 4px;
+         margin-left: 8px; font-weight: 600; }
+  .tag-err { background: var(--err-fg); color: #fff; }
+  .tag-note { background: var(--note-fg); color: #fff; }
+  .tag-ok { background: var(--ok-fg); color: #fff; }
+  .tag-info { background: var(--info-fg); color: #fff; }
+
+  details.raw-details { padding: 10px 16px; }
+  details.raw-details summary { cursor: pointer; font-weight: 600; color: var(--muted); }
+  pre.raw { background: var(--panel-bg); padding: 12px; border-radius: 6px; overflow: auto;
+            font-family: var(--code-font); font-size: 12px; border: 1px solid var(--border); }
+</style>
+</head>
+<body>
+<header>
+  <div class="title">
+    <span class="badge" id="status-badge">FileCheck Viewer</span>
+    <span id="test-name"></span>
+  </div>
+  <div class="controls">
+    <input id="search" type="search" placeholder="Filter HLO input lines...">
+    <button id="btn-paste-toggle">Paste stderr</button>
+    <button id="btn-wrap">Wrap lines</button>
+    <button id="btn-theme">Dark mode</button>
+  </div>
+</header>
+
+<section class="paste-panel hidden" id="paste-panel">
+  <label for="paste-stderr">FileCheck stderr output</label>
+  <textarea id="paste-stderr" rows="12" placeholder="Paste FileCheck stderr here (including the 'Input was: <<<<<< ... >>>>>>' block if present)..."></textarea>
+  <details class="optional-inputs">
+    <summary>Optional: provide full CHECK pattern or raw input separately</summary>
+    <div class="optional-grid">
+      <div>
+        <label for="paste-pattern">CHECK Pattern (optional)</label>
+        <textarea id="paste-pattern" rows="6" placeholder="If omitted, referenced CHECK lines are extracted from stderr diagnostics."></textarea>
+      </div>
+      <div>
+        <label for="paste-input">Actual Input (optional)</label>
+        <textarea id="paste-input" rows="6" placeholder="If omitted, input lines are extracted from FileCheck's 'Input was: <<<<<< ... >>>>>>' dump."></textarea>
+      </div>
+    </div>
+  </details>
+  <div class="paste-actions">
+    <button class="primary" id="btn-render">Render</button>
+    <button id="btn-sample">Load example</button>
+    <button id="btn-clear">Clear</button>
+    <span class="paste-hint">Tip: paste directly into the box and press Ctrl/Cmd+Enter to render.</span>
+  </div>
+</section>
+
+<main id="report-root" class="hidden">
+  <section class="diagnostics" id="diagnostics"></section>
+  <section class="panes" id="panes">
+    <div class="pane" id="pane-pattern">
+      <div class="pane-header">
+        <span>CHECK Pattern<span class="pane-subtitle" id="pattern-subtitle"></span></span>
+        <button id="copy-pattern">Copy</button>
+      </div>
+      <table class="code" id="table-pattern"></table>
+    </div>
+    <div class="pane" id="pane-input">
+      <div class="pane-header">
+        <span>Actual Input<span class="pane-subtitle" id="input-subtitle"></span></span>
+        <button id="copy-input">Copy</button>
+      </div>
+      <table class="code" id="table-input"></table>
+    </div>
+  </section>
+  <details class="raw-details">
+    <summary>Raw FileCheck stderr</summary>
+    <pre class="raw" id="raw-stderr"></pre>
+  </details>
+</main>
+
+<script>
+const EMBEDDED_DATA = /*__FILECHECK_DATA__*/null/*__END_FILECHECK_DATA__*/;
+
+const SAMPLE_STDERR = `/tmp/pattern.txt:3:16: error: CHECK-NEXT: expected string not found in input
+// CHECK-NEXT: ROOT [[INSTR_2:%[^ ]+]] = f32[4,2,3]{1,2,0} copy([[INSTR_0]])
+               ^
+<stdin>:5:42: note: scanning from here
+ %bitcast = f32[4,2,3]{2,1,0} bitcast(%p)
+                                         ^
+<stdin>:5:42: note: with "INSTR_0" equal to "%bitcast"
+ %bitcast = f32[4,2,3]{2,1,0} bitcast(%p)
+                                         ^
+<stdin>:5:42: note: pattern attempts to capture variables: "INSTR_2"
+ %bitcast = f32[4,2,3]{2,1,0} bitcast(%p)
+                                         ^
+<stdin>:6:2: note: possible intended match here
+ ROOT %copy = f32[4,2,3]{0,1,2} copy(%bitcast)
+ ^
+
+Input file: <stdin>
+Check file: /tmp/pattern.txt
+
+-dump-input=help explains the following input dump.
+
+Input was:
+<<<<<<
+           1: HloModule Module, entry_computation_layout={(f32[8,3]{1,0})->f32[4,2,3]{0,1,2}}
+           2:
+           3: ENTRY %main (p: f32[8,3]) -> f32[4,2,3] {
+           4:  %p = f32[8,3]{1,0} parameter(0)
+           5:  %bitcast = f32[4,2,3]{2,1,0} bitcast(%p)
+check:2'0      ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+check:2'1      ^~~~~~~~                                   captured var "INSTR_0"
+check:2'2                                           ^~    captured var "INSTR_1"
+next:3'0                                              {   search range start (exclusive)
+next:3'1                                                  error: no match found in search range
+next:3'2                                                  with "INSTR_0" equal to "%bitcast"
+next:3'3                                                  pattern attempts to capture variables: "INSTR_2"
+           6:  ROOT %copy = f32[4,2,3]{0,1,2} copy(%bitcast)
+next:3'4       ?                                               possible intended match
+           7: }
+           8:
+next:3'5       } search range end (exclusive)
+>>>>>>`;
+
+let currentData = null;
+
+function parseFileCheckStderr(stderr) {
+  const lines = stderr.split(/\r?\n/);
+  const diags = [];
+  const extractedPatternLines = new Map(); // lineNum -> text
+  const extractedInputLines = new Map();   // lineNum -> text
+  const inputAnnotations = new Map();      // lineNum -> Array<{cls, label}>
+
+  // 1. Parse diagnostic header lines + the quoted source line right below them.
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const m = line.match(/^(.+?):(\d+):(\d+):\s+(error|note|remark):\s+(.+)$/);
+    if (!m) continue;
+    const file = m[1];
+    const ln = parseInt(m[2], 10);
+    const kind = m[4];
+    const msg = m[5];
+    const isStdin = file === '<stdin>' || file.endsWith('/<stdin>');
+    diags.push({kind, msg, target: isStdin ? 'input' : 'pattern', line: ln, raw: line});
+
+    // Capture the quoted line immediately following the diagnostic if present.
+    if (i + 1 < lines.length) {
+      const quoted = lines[i + 1];
+      if (!isStdin && !extractedPatternLines.has(ln)) {
+        extractedPatternLines.set(ln, quoted);
+      }
+    }
+  }
+
+  // 2. Parse `-dump-input=fail` block: `<<<<<<` ... `>>>>>>`.
+  let inDump = false;
+  let lastInputLn = null;
+  for (const line of lines) {
+    if (line.trim() === '<<<<<<') { inDump = true; lastInputLn = null; continue; }
+    if (line.trim() === '>>>>>>') { inDump = false; continue; }
+    if (!inDump) continue;
+
+    const inputMatch = line.match(/^\s*(\d+):(?:\s(.*))?$/);
+    if (inputMatch) {
+      lastInputLn = parseInt(inputMatch[1], 10);
+      extractedInputLines.set(lastInputLn, inputMatch[2] ?? '');
+      continue;
+    }
+
+    // Inline FileCheck dump annotation, e.g.:
+    // check:2'0      ^~~~~~~~
+    // check:2'1      ^~~~~~~~   captured var "INSTR_0"
+    // next:3'4       ?          possible intended match
+    const annMatch = line.match(/^([a-zA-Z0-9_-]+):(\d+)'(\d+)\s+(.*)$/);
+    if (annMatch && lastInputLn !== null) {
+      const directive = annMatch[1];
+      const checkLine = annMatch[2];
+      const rest = annMatch[4].trim();
+      let cls = 'line-info';
+      let label = `${directive}:${checkLine}`;
+      const detail = rest.replace(/^[\^~X?!{}\s]+/, '').trim();
+      if (rest.includes('error:') || rest.startsWith('X')) {
+        cls = 'line-error';
+        label = detail || `${directive}:${checkLine} error`;
+      } else if (detail.includes('possible intended match') || rest.startsWith('?')) {
+        cls = 'line-note';
+        label = detail || 'possible intended match';
+      } else if (detail.startsWith('captured var')) {
+        cls = 'line-ok';
+        label = detail;
+      } else if (rest.startsWith('^')) {
+        cls = 'line-ok';
+        label = `matched ${directive}:${checkLine}`;
+      } else if (detail) {
+        cls = 'line-note';
+        label = detail;
+      } else {
+        continue;
+      }
+      if (!inputAnnotations.has(lastInputLn)) inputAnnotations.set(lastInputLn, []);
+      inputAnnotations.get(lastInputLn).push({cls, label});
+    }
+  }
+
+  return {diags, extractedPatternLines, extractedInputLines, inputAnnotations};
+}
+
+function addMark(map, ln, mark) {
+  if (!map.has(ln)) map.set(ln, []);
+  const arr = map.get(ln);
+  if (!arr.some((m) => m.label === mark.label)) arr.push(mark);
+}
+
+function rowClassFromMarks(marks) {
+  if (!marks || marks.length === 0) return '';
+  if (marks.some((m) => m.cls === 'line-error')) return 'line-error';
+  if (marks.some((m) => m.cls === 'line-note')) return 'line-note';
+  if (marks.some((m) => m.cls === 'line-ok')) return 'line-ok';
+  return 'line-info';
+}
+
+function tagClassFor(cls) {
+  if (cls === 'line-error') return 'tag-err';
+  if (cls === 'line-note') return 'tag-note';
+  if (cls === 'line-ok') return 'tag-ok';
+  return 'tag-info';
+}
+
+function renderLinesTable(tableId, lineEntries, marksMap, prefix) {
+  const tbody = document.getElementById(tableId);
+  tbody.innerHTML = '';
+  for (const {ln, text} of lineEntries) {
+    const tr = document.createElement('tr');
+    tr.id = `${prefix}-${ln}`;
+    const marks = marksMap.get(ln) || [];
+    const cls = rowClassFromMarks(marks);
+    if (cls) tr.className = cls;
+
+    const tdLn = document.createElement('td');
+    tdLn.className = 'ln';
+    tdLn.textContent = ln;
+
+    const tdText = document.createElement('td');
+    tdText.className = 'text';
+    tdText.textContent = text;
+    for (const mark of marks) {
+      const span = document.createElement('span');
+      span.className = 'tag ' + tagClassFor(mark.cls);
+      span.textContent = mark.label;
+      tdText.appendChild(span);
+    }
+
+    tr.appendChild(tdLn);
+    tr.appendChild(tdText);
+    tbody.appendChild(tr);
+  }
+}
+
+function renderReport(data) {
+  currentData = data;
+  const stderr = data.stderr || '';
+  const {diags, extractedPatternLines, extractedInputLines, inputAnnotations} =
+      parseFileCheckStderr(stderr);
+
+  // Header
+  const badge = document.getElementById('status-badge');
+  const hasError = diags.some((d) => d.kind === 'error') || stderr.includes('error:');
+  badge.textContent = hasError ? 'FileCheck FAILED' : 'FileCheck Viewer';
+  badge.className = hasError ? 'badge' : 'badge badge-neutral';
+  document.getElementById('test-name').textContent = data.testName || '';
+  document.getElementById('raw-stderr').textContent = stderr;
+
+  // Build marks from diagnostics + dump annotations
+  const patternMarks = new Map();
+  const inputMarks = new Map();
+  for (const d of diags) {
+    const cls = d.kind === 'error' ? 'line-error' : (d.kind === 'remark' ? 'line-ok' : 'line-note');
+    addMark(d.target === 'input' ? inputMarks : patternMarks, d.line, {
+      cls,
+      label: `${d.kind}: ${d.msg}`,
+    });
+  }
+  for (const [ln, anns] of inputAnnotations.entries()) {
+    for (const ann of anns) addMark(inputMarks, ln, ann);
+  }
+
+  // Diagnostics list
+  const diagEl = document.getElementById('diagnostics');
+  diagEl.innerHTML = '';
+  if (diags.length === 0) {
+    diagEl.textContent = 'No structured diagnostics parsed; see Raw FileCheck stderr below.';
+  } else {
+    for (const d of diags) {
+      const div = document.createElement('div');
+      div.className = `diag-item diag-${d.kind}`;
+      div.textContent = `[${d.target === 'pattern' ? 'Pattern' : 'Input'} L${d.line}] ${d.kind}: ${d.msg}`;
+      div.onclick = () => jumpTo(d.target, d.line);
+      diagEl.appendChild(div);
+    }
+  }
+
+  // Pattern lines: full pattern if provided, otherwise reconstructed from stderr.
+  let patternEntries = [];
+  if (data.pattern && data.pattern.length > 0) {
+    patternEntries = data.pattern.split(/\r?\n/).map((text, i) => ({ln: i + 1, text}));
+    document.getElementById('pattern-subtitle').textContent = '';
+  } else if (extractedPatternLines.size > 0) {
+    patternEntries = [...extractedPatternLines.entries()]
+        .sort((a, b) => a[0] - b[0])
+        .map(([ln, text]) => ({ln, text}));
+    document.getElementById('pattern-subtitle').textContent = '(extracted from stderr)';
+  }
+
+  // Input lines: full input if provided, otherwise extracted from `-dump-input=fail`.
+  let inputEntries = [];
+  if (data.input && data.input.length > 0) {
+    inputEntries = data.input.split(/\r?\n/).map((text, i) => ({ln: i + 1, text}));
+    document.getElementById('input-subtitle').textContent = '';
+  } else if (extractedInputLines.size > 0) {
+    inputEntries = [...extractedInputLines.entries()]
+        .sort((a, b) => a[0] - b[0])
+        .map(([ln, text]) => ({ln, text}));
+    document.getElementById('input-subtitle').textContent = '(extracted from dump)';
+  }
+
+  const panePattern = document.getElementById('pane-pattern');
+  const panes = document.getElementById('panes');
+  if (patternEntries.length === 0) {
+    panePattern.classList.add('hidden');
+    panes.classList.add('single-pane');
+  } else {
+    panePattern.classList.remove('hidden');
+    panes.classList.remove('single-pane');
+    renderLinesTable('table-pattern', patternEntries, patternMarks, 'pattern');
+  }
+  renderLinesTable('table-input', inputEntries, inputMarks, 'input');
+
+  document.getElementById('report-root').classList.remove('hidden');
+}
+
+function jumpTo(target, ln) {
+  const row = document.getElementById(`${target}-${ln}`);
+  if (!row) return;
+  row.scrollIntoView({behavior: 'smooth', block: 'center'});
+  row.classList.add('line-flash');
+  setTimeout(() => row.classList.remove('line-flash'), 1200);
+}
+
+// Controls
+const pastePanel = document.getElementById('paste-panel');
+const pasteStderr = document.getElementById('paste-stderr');
+const pastePattern = document.getElementById('paste-pattern');
+const pasteInput = document.getElementById('paste-input');
+
+function renderFromPasteForm() {
+  const stderr = pasteStderr.value;
+  if (!stderr.trim()) return;
+  renderReport({
+    testName: 'Pasted FileCheck Output',
+    pattern: pastePattern.value,
+    input: pasteInput.value,
+    stderr,
+  });
+}
+
+document.getElementById('btn-paste-toggle').onclick = () => {
+  pastePanel.classList.toggle('hidden');
+};
+document.getElementById('btn-render').onclick = renderFromPasteForm;
+document.getElementById('btn-sample').onclick = () => {
+  pasteStderr.value = SAMPLE_STDERR;
+  pastePattern.value = '';
+  pasteInput.value = '';
+  renderFromPasteForm();
+};
+document.getElementById('btn-clear').onclick = () => {
+  pasteStderr.value = '';
+  pastePattern.value = '';
+  pasteInput.value = '';
+  document.getElementById('report-root').classList.add('hidden');
+};
+pasteStderr.addEventListener('keydown', (e) => {
+  if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') renderFromPasteForm();
+});
+document.getElementById('search').addEventListener('input', (e) => {
+  const q = e.target.value.toLowerCase();
+  for (const tr of document.querySelectorAll('#table-input tr')) {
+    const txt = tr.querySelector('.text').textContent.toLowerCase();
+    tr.classList.toggle('hidden', q !== '' && !txt.includes(q));
+  }
+});
+document.getElementById('btn-wrap').onclick = () => document.body.classList.toggle('wrap');
+document.getElementById('btn-theme').onclick = () => document.body.classList.toggle('dark');
+document.getElementById('copy-pattern').onclick = () => {
+  if (currentData) navigator.clipboard.writeText(currentData.pattern || '');
+};
+document.getElementById('copy-input').onclick = () => {
+  if (currentData) navigator.clipboard.writeText(currentData.input || '');
+};
+
+// Boot: either render embedded test data or show the static paste page.
+if (EMBEDDED_DATA) {
+  renderReport(EMBEDDED_DATA);
+} else {
+  pastePanel.classList.remove('hidden');
+}
+</script>
+</body>
+</html>

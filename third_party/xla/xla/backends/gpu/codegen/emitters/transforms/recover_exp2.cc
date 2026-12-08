@@ -18,7 +18,6 @@ limitations under the License.
 #include <cassert>
 #include <cstddef>
 #include <tuple>
-#include <type_traits>
 #include <utility>
 
 #include "llvm/Support/Error.h"

@@ -18,13 +18,29 @@ limitations under the License.
 
 #include <cstddef>
 
+#include "absl/base/thread_annotations.h"
 #include "absl/status/statusor.h"
+#include "absl/synchronization/mutex.h"
 #include "rocm/include/rccl/rccl.h"
 #include "xla/core/collectives/reduction_kind.h"
 #include "xla/stream_executor/rocm/rocm_compute_capability.h"
 #include "xla/xla_data.pb.h"
 
 namespace xla::gpu {
+
+// Communicator state shared with objects whose cleanup calls into the
+// communicator (e.g. RcclSymmetricMemory window deregistration). `comm` is
+// reset to nullptr once the communicator is aborted or destroyed.
+struct RcclCommState {
+  explicit RcclCommState(ncclComm_t comm) : comm(comm) {}
+
+  ncclComm_t comm ABSL_GUARDED_BY(mutex);
+
+  // Guards `comm` against concurrent reads (e.g. ToString(), platform_comm())
+  // and abort/destroy/deregistration races (including on blocking communicators
+  // that have no single-threaded executor).
+  absl::Mutex mutex;
+};
 
 //===----------------------------------------------------------------------===//
 // Conversions between XLA and RCCL data types

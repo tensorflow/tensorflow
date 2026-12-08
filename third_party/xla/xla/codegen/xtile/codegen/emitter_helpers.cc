@@ -15,6 +15,7 @@ limitations under the License.
 
 #include "xla/codegen/xtile/codegen/emitter_helpers.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <optional>
 #include <utility>
@@ -116,19 +117,40 @@ Value EmitClampedIndex(mlir::ImplicitLocOpBuilder& b, Value value,
   // `lower` and `upper` may not fit in the type of `value`, e.g. an s8 offset
   // into a dimension of size 300 has `upper` = 299. The constants are built in
   // the type of `value` and would be truncated silently, so in that case
-  // extend `value` to 64 bits first. XLA signed integers are signless here and
-  // are sign-extended. Unsigned integers are not supported by the arith ops
-  // below and are rejected by the Triton support checks for runtime variables.
-  if (auto int_type = mlir::dyn_cast<mlir::IntegerType>(value.getType());
-      int_type && int_type.isSignless() && int_type.getWidth() < 64 &&
-      (!llvm::isIntN(int_type.getWidth(), lower) ||
-       !llvm::isIntN(int_type.getWidth(), upper))) {
-    value = ma::ExtSIOp::create(b, b.getI64Type(), value);
+  // extend `value` to 64 bits first. Note that we check signed `isIntN` even
+  // for unsigned offsets because `arith.index_cast` sign-extends operands
+  // narrower than `index`: if `upper` fits in `u8` (e.g. 192) but not signed
+  // `i8`, keeping `i8` would sign-extend the clamped value to a negative index.
+  Value clamped_index;
+  auto int_type = mlir::dyn_cast<mlir::IntegerType>(value.getType());
+  if (int_type && int_type.isUnsignedInteger()) {
+    CHECK_GE(upper, 0)
+        << "Unsigned index clamp requires non-negative upper bound.";
+    lower = std::max<int64_t>(0, lower);
+    value = UnsignedIntegerToSignlessInteger(b, value);
+    if (int_type.getWidth() < 64 &&
+        (!llvm::isIntN(int_type.getWidth(), lower) ||
+         !llvm::isIntN(int_type.getWidth(), upper))) {
+      value = ma::ExtUIOp::create(b, b.getI64Type(), value);
+    }
+    clamped_index = value;
+    if (lower > 0) {
+      clamped_index = ma::MaxUIOp::create(
+          b, clamped_index, CreateConst(b, clamped_index.getType(), lower));
+    }
+    clamped_index = ma::MinUIOp::create(
+        b, clamped_index, CreateConst(b, clamped_index.getType(), upper));
+  } else {
+    if (int_type && int_type.isSignless() && int_type.getWidth() < 64 &&
+        (!llvm::isIntN(int_type.getWidth(), lower) ||
+         !llvm::isIntN(int_type.getWidth(), upper))) {
+      value = ma::ExtSIOp::create(b, b.getI64Type(), value);
+    }
+    clamped_index =
+        ma::MaxSIOp::create(b, value, CreateConst(b, value.getType(), lower));
+    clamped_index = ma::MinSIOp::create(b, clamped_index,
+                                        CreateConst(b, value.getType(), upper));
   }
-  Value clamped_index =
-      ma::MaxSIOp::create(b, value, CreateConst(b, value.getType(), lower));
-  clamped_index = ma::MinSIOp::create(b, clamped_index,
-                                      CreateConst(b, value.getType(), upper));
   auto index_cast = ma::IndexCastOp::create(b, b.getIndexType(), clamped_index);
   index_cast->setAttr("xla.range", b.getIndexArrayAttr({lower, upper}));
   return index_cast;
@@ -795,12 +817,6 @@ absl::StatusOr<Value> EmitElementwise(mlir::ImplicitLocOpBuilder& b,
     case HloOpcode::kSign:
       return mlir::stablehlo::SignOp::create(b, inputs[0]);
     case HloOpcode::kConvert: {
-      // TODO(b/480995909): Remove this once JAX does not rely on convert from
-      // PRED to U8 not clamping the value to the [0, 1] range.
-      if (hlo.operand(0)->shape().element_type() == PRED &&
-          hlo.shape().element_type() == U8) {
-        return absl::InvalidArgumentError("Unsupported PRED to U8 conversion.");
-      }
       ABSL_ASSIGN_OR_RETURN(Type dst_ty,
                        PrimitiveTypeToMlirType(b, hlo.shape().element_type()));
       return Cast(b, inputs[0], dst_ty);

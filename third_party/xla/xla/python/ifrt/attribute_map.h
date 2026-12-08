@@ -52,37 +52,27 @@ class AttributeMap {
   struct StringValue {
     explicit StringValue(std::string value) : value(std::move(value)) {}
     std::string value;
-    bool operator==(const StringValue& other) const {
-      return value == other.value;
-    }
+    bool operator==(const StringValue& other) const = default;
   };
   struct BoolValue {
     explicit BoolValue(bool value) : value(value) {}
-    bool operator==(const BoolValue& other) const {
-      return value == other.value;
-    }
+    bool operator==(const BoolValue& other) const = default;
     bool value;
   };
   struct Int64Value {
     explicit Int64Value(int64_t value) : value(value) {}
-    bool operator==(const Int64Value& other) const {
-      return value == other.value;
-    }
+    bool operator==(const Int64Value& other) const = default;
     int64_t value;
   };
   struct Int64ListValue {
     explicit Int64ListValue(std::vector<int64_t> value)
         : value(std::move(value)) {}
-    bool operator==(const Int64ListValue& other) const {
-      return value == other.value;
-    }
+    bool operator==(const Int64ListValue& other) const = default;
     std::vector<int64_t> value;
   };
   struct FloatValue {
     explicit FloatValue(float value) : value(value) {}
-    bool operator==(const FloatValue& other) const {
-      return value == other.value;
-    }
+    bool operator==(const FloatValue& other) const = default;
     float value;
   };
   using Value = std::variant<StringValue, BoolValue, Int64Value, Int64ListValue,

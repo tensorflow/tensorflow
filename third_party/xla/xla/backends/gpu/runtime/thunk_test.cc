@@ -24,9 +24,11 @@ limitations under the License.
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include "absl/status/status.h"
+#include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
 #include "xla/backends/gpu/runtime/buffer_allocations.h"
 #include "xla/backends/gpu/runtime/thunk.pb.h"
+#include "xla/backends/gpu/runtime/thunk_kind.pb.h"
 #include "xla/custom_options.h"
 #include "xla/executable_run_options.h"
 #include "xla/service/service_executable_run_options.h"
@@ -145,6 +147,15 @@ TEST(ThunkTest, GetMetadataListProtoFromThunkGraph) {
                   thunk_kind: "kKernel"
                 }
               )pb"));
+}
+
+TEST(ThunkTest, RngGetAndUpdateStateKindProtoAndStringRoundTrip) {
+  EXPECT_EQ(Thunk::KindToProto(Thunk::kRngGetAndUpdateState),
+            THUNK_KIND_RNG_GET_AND_UPDATE_STATE);
+  EXPECT_THAT(Thunk::KindFromProto(THUNK_KIND_RNG_GET_AND_UPDATE_STATE),
+              absl_testing::IsOkAndHolds(Thunk::kRngGetAndUpdateState));
+  EXPECT_EQ(Thunk::KindToString(Thunk::kRngGetAndUpdateState),
+            "kRngGetAndUpdateState");
 }
 
 }  // namespace

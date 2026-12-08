@@ -178,7 +178,6 @@ class KernelRegistryBase {
         /*extension_start=*/nullptr,
         launch_dims,
         shared_mem_bytes,
-        /*uses_pdl=*/0,
         &ffi_args,
     };
 

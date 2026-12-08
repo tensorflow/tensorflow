@@ -27,6 +27,7 @@ limitations under the License.
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include "absl/container/btree_set.h"
+#include "absl/functional/function_ref.h"
 #include "absl/log/check.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
@@ -71,6 +72,8 @@ using ::absl_testing::IsOk;
 using ::absl_testing::IsOkAndHolds;
 using ::absl_testing::StatusIs;
 using TritonBackendConfig = AutotuneResult::TritonGemmKey;
+using ::testing::AllOf;
+using ::testing::Each;
 using ::testing::ElementsAre;
 using ::testing::Gt;
 using ::testing::IsEmpty;
@@ -252,10 +255,11 @@ class TritonBackendTest : public HloHardwareIndependentTestBase {
         backend_(&debug_options_, compiler_.get(), &target_config_,
                  &alias_info_, &mlir_context_pool_) {}
 
-  // Returns the mfma_size values of the Triton configs for `hlo` on `device`
+  // Returns the values of `field` in the Triton configs for `hlo` on `device`
   // instead of the local GPU, so the result is the same on every CI machine.
-  absl::StatusOr<absl::btree_set<int>> GetMfmaSizes(
-      absl::string_view hlo, const se::DeviceDescription& device) {
+  absl::StatusOr<absl::btree_set<int>> GetConfigValues(
+      absl::string_view hlo, const se::DeviceDescription& device,
+      absl::FunctionRef<int(const TritonBackendConfig&)> field) {
     target_config_.device_description = device;
     ABSL_ASSIGN_OR_RETURN(std::unique_ptr<HloModule> module,
                      ParseAndReturnVerifiedModule(hlo));
@@ -265,7 +269,7 @@ class TritonBackendTest : public HloHardwareIndependentTestBase {
     absl::btree_set<int> values;
     for (const std::unique_ptr<BackendConfig>& config : configs) {
       if (config->has_triton()) {
-        values.insert(config->triton().mfma_size());
+        values.insert(field(config->triton()));
       }
     }
     return values;
@@ -306,6 +310,21 @@ class TritonBackendTest : public HloHardwareIndependentTestBase {
                                   inner_tile};
   }
 
+  absl::StatusOr<absl::btree_set<int>> GetMfmaSizes(
+      absl::string_view hlo, const se::DeviceDescription& device) {
+    return GetConfigValues(hlo, device, [](const TritonBackendConfig& c) {
+      return static_cast<int>(c.mfma_size());
+    });
+  }
+
+  absl::StatusOr<absl::btree_set<int>> GetKpacks(
+      absl::string_view hlo, const se::DeviceDescription& device) {
+    return GetConfigValues(hlo, device, [](const TritonBackendConfig& c) {
+      // An unset kpack (0) means 1.
+      return std::max(1, static_cast<int>(c.kpack()));
+    });
+  }
+
   DebugOptions debug_options_;
   se::Platform* platform_;
   se::StreamExecutor* stream_executor_;
@@ -340,21 +359,24 @@ TEST_F(TritonBackendTest, GetSupportedConfigs) {
   }
 }
 
-TEST_F(TritonBackendTest, GetSupportedConfigsWithEstimates) {
+TEST_F(TritonBackendTest, EstimateConfigs) {
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
                        ParseAndReturnVerifiedModule(kHlo));
+  const HloInstruction& fusion =
+      *module->entry_computation()->root_instruction();
 
-  ASSERT_OK_AND_ASSIGN(std::vector<CodegenBackend::EstimatedConfig> configs,
-                       backend_.GetSupportedConfigsWithEstimates(
-                           *module->entry_computation()->root_instruction()));
+  ASSERT_OK_AND_ASSIGN(std::vector<std::unique_ptr<BackendConfig>> configs,
+                       backend_.GetSupportedConfigs(fusion));
   ASSERT_THAT(configs, Not(IsEmpty()));
-
-  for (const CodegenBackend::EstimatedConfig& estimated_config : configs) {
-    ASSERT_NE(estimated_config.config, nullptr);
-    EXPECT_TRUE(estimated_config.config->has_triton());
-    EXPECT_THAT(estimated_config.estimated_runtime,
-                Optional(Gt(absl::ZeroDuration())));
+  std::vector<const BackendConfig*> config_ptrs;
+  config_ptrs.reserve(configs.size());
+  for (const auto& config : configs) {
+    config_ptrs.push_back(config.get());
   }
+
+  EXPECT_THAT(backend_.EstimateConfigs(fusion, config_ptrs),
+              IsOkAndHolds(AllOf(SizeIs(configs.size()),
+                                 Each(Optional(Gt(absl::ZeroDuration()))))));
 }
 
 TEST_F(TritonBackendTest, GetSupportedConfigsForScaledDot) {
@@ -392,18 +414,27 @@ TEST_F(TritonBackendTest, MfmaSizeDependsOnArchAndSearchMode) {
   }
 }
 
-TEST_F(TritonBackendTest, GetSupportedConfigsWithEstimatesForScaledDot) {
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
-                       ParseAndReturnVerifiedModule(kScaledDotHlo));
-  ASSERT_OK_AND_ASSIGN(std::vector<CodegenBackend::EstimatedConfig> configs,
-                       backend_.GetSupportedConfigsWithEstimates(
-                           *module->entry_computation()->root_instruction()));
-  ASSERT_THAT(configs, Not(IsEmpty()));
-  for (const CodegenBackend::EstimatedConfig& estimated_config : configs) {
-    ASSERT_NE(estimated_config.config, nullptr);
-    EXPECT_TRUE(estimated_config.config->has_triton());
-    EXPECT_EQ(estimated_config.estimated_runtime, std::nullopt);
-  }
+TEST_F(TritonBackendTest, KpackDependsOnArchAndSearchMode) {
+  const se::DeviceDescription mi300 = TestGpuDeviceInfo::AMDMI300DeviceInfo();
+  const se::DeviceDescription mi350 = TestGpuDeviceInfo::AMDMI350DeviceInfo();
+  const se::DeviceDescription mi210 = TestGpuDeviceInfo::AMDMI210DeviceInfo();
+  const se::DeviceDescription rx7900 = TestGpuDeviceInfo::AMDRX7900DeviceInfo();
+
+  // Only mi300.txtpb lists kpack variants, and gfx950 never gets them.
+  debug_options_.set_xla_gpu_exhaustive_tiling_search(false);
+  EXPECT_THAT(GetKpacks(kHlo, mi300), IsOkAndHolds(ElementsAre(1, 2)));
+  EXPECT_THAT(GetKpacks(kHlo, mi350), IsOkAndHolds(ElementsAre(1)));
+  EXPECT_THAT(GetKpacks(kHlo, mi210), IsOkAndHolds(ElementsAre(1)));
+  EXPECT_THAT(GetKpacks(kHlo, rx7900), IsOkAndHolds(ElementsAre(1)));
+
+  debug_options_.set_xla_gpu_exhaustive_tiling_search(true);
+  EXPECT_THAT(GetKpacks(kHlo, mi300), IsOkAndHolds(ElementsAre(1, 2)));
+  EXPECT_THAT(GetKpacks(kHlo, mi350), IsOkAndHolds(ElementsAre(1)));
+  EXPECT_THAT(GetKpacks(kHlo, mi210), IsOkAndHolds(ElementsAre(1, 2)));
+  EXPECT_THAT(GetKpacks(kHlo, rx7900), IsOkAndHolds(ElementsAre(1)));
+
+  // Scaled dots never try kpack.
+  EXPECT_THAT(GetKpacks(kScaledDotHlo, mi300), IsOkAndHolds(ElementsAre(1)));
 }
 
 TEST_F(TritonBackendTest, GetAndApplyConfigForScaledDot) {
@@ -655,18 +686,6 @@ TEST_F(TritonBackendTest, GetSupportedConfigsForUnsupportedInstruction) {
       backend_.GetSupportedConfigs(*unsupported_instr);
   EXPECT_THAT(configs, absl_testing::IsOk());
   EXPECT_THAT(configs.value(), testing::IsEmpty());
-}
-
-TEST_F(TritonBackendTest,
-       GetSupportedConfigsWithEstimatesForUnsupportedInstruction) {
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
-                       ParseAndReturnVerifiedModule(kHlo));
-  HloInstruction* unsupported_instr = module->entry_computation()
-                                          ->root_instruction()
-                                          ->called_computations()[0]
-                                          ->root_instruction();
-  EXPECT_THAT(backend_.GetSupportedConfigsWithEstimates(*unsupported_instr),
-              IsOkAndHolds(IsEmpty()));
 }
 
 TEST_F(TritonBackendTest, GetDefaultConfigReturnsUnimplementedError) {
@@ -1245,6 +1264,54 @@ TEST_F(TritonBackendTest, CostModelOptions_Combination) {
 
   ASSERT_THAT(configs, IsOk());
   EXPECT_THAT(configs.value(), SizeIs(7));
+}
+
+TEST_F(TritonBackendTest, EstimateConfigsReturnsNulloptForUnestimableConfig) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  const HloInstruction& fusion =
+      *module->entry_computation()->root_instruction();
+  ASSERT_OK_AND_ASSIGN(std::vector<std::unique_ptr<BackendConfig>> supported,
+                       backend_.GetSupportedConfigs(fusion));
+  ASSERT_THAT(supported, Not(IsEmpty()));
+
+  BackendConfig unestimable_triton = *supported[0];
+  unestimable_triton.mutable_triton()->set_block_m(4096);
+  unestimable_triton.mutable_triton()->set_block_n(4096);
+
+  EXPECT_THAT(backend_.EstimateConfigs(
+                  fusion, {&unestimable_triton, supported[0].get()}),
+              IsOkAndHolds(ElementsAre(std::nullopt,
+                                       Optional(Gt(absl::ZeroDuration())))));
+}
+
+TEST_F(TritonBackendTest, EstimateConfigsReturnsErrorForUnsupportedInputs) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  const HloInstruction& fusion =
+      *module->entry_computation()->root_instruction();
+
+  BackendConfig wrong_kind;
+  wrong_kind.mutable_gemm()->set_algorithm(0);
+  EXPECT_THAT(backend_.EstimateConfigs(fusion, {&wrong_kind}),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+
+  BackendConfig triton_config;
+  triton_config.mutable_triton()->set_block_m(64);
+  // Fusions without a kDot (e.g. only kScaledDot) return UnimplementedError.
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> scaled_dot_module,
+                       ParseAndReturnVerifiedModule(kScaledDotHlo));
+  EXPECT_THAT(backend_.EstimateConfigs(
+                  *scaled_dot_module->entry_computation()->root_instruction(),
+                  {&triton_config}),
+              StatusIs(absl::StatusCode::kUnimplemented));
+
+  const HloInstruction* unsupported_instr = module->entry_computation()
+                                                ->root_instruction()
+                                                ->called_computations()[0]
+                                                ->root_instruction();
+  EXPECT_THAT(backend_.EstimateConfigs(*unsupported_instr, {&triton_config}),
+              StatusIs(absl::StatusCode::kInvalidArgument));
 }
 
 TEST_F(TritonBackendTest, Version) { EXPECT_NE(backend_.version(), ""); }

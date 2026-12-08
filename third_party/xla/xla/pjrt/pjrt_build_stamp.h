@@ -242,9 +242,7 @@ class PjRtBuildStampRegistry {
       return H::combine(std::move(h), key.platform_id, key.variant);
     }
 
-    friend bool operator==(const Key& a, const Key& b) {
-      return a.platform_id == b.platform_id && a.variant == b.variant;
-    }
+    friend bool operator==(const Key& a, const Key& b) = default;
   };
 
   struct Entry {

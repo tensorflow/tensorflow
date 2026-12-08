@@ -16,7 +16,7 @@
 # Description:
 #   Utilities for sharding object-based checkpoints.
 
-load("//tensorflow:pytype.default.bzl", "pytype_strict_library")
+load("@xla//third_party/rules_python/python:py_library.bzl", "py_library")
 load("//tensorflow:tensorflow.default.bzl", "tf_py_strict_test")
 
 package(
@@ -27,9 +27,10 @@ package(
     licenses = ["notice"],
 )
 
-pytype_strict_library(
+py_library(
     name = "sharding_policies",
     srcs = ["sharding_policies.py"],
+    type_checking = True,
     deps = [
         ":sharding_util",
         "//tensorflow/python/eager:context",
@@ -78,9 +79,10 @@ tf_py_strict_test(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "sharding_util",
     srcs = ["sharding_util.py"],
+    type_checking = True,
     deps = [
         "//tensorflow/python/framework:device",
         "//tensorflow/python/framework:dtypes",

@@ -289,30 +289,41 @@ xla_cc_test(
     ],
 )
 
-xla_cc_test(
-    name = "elementwise_benchmark_test",
-    srcs = ["elementwise_benchmark_test.cc"],
-    fail_if_no_test_linked = False,  # NOLINT=This contains benchmarks only, no tests.
-    fail_if_no_test_selected = False,  # NOLINT=This contains benchmarks only, no tests.
-    deps = [
-        ":hlo_benchmark_runner",
-        ":multi_benchmark_config",
-        "//xla:literal",
-        "//xla:literal_util",
-        "//xla:shape_util",
-        "//xla:xla_data_proto_cc",
-        "//xla/hlo/ir:hlo",
-        "//xla/tsl/platform:logging",
-        "//xla/tsl/platform:test",
-        "//xla/tsl/platform:test_benchmark",
-        "//xla/tsl/platform:test_main",
-        "@com_google_absl//absl/status",
-        "@com_google_absl//absl/status:statusor",
-        "@com_google_absl//absl/strings",
-        "@com_google_absl//absl/strings:string_view",
-        "@com_google_absl//absl/types:span",
-    ],
-)
+[
+    xla_cc_test(
+        name = "elementwise_%s_benchmark_test" % name,
+        srcs = ["elementwise_benchmark_test.cc"],
+        fail_if_no_test_linked = False,  # NOLINT=This contains benchmarks only, no tests.
+        fail_if_no_test_selected = False,  # NOLINT=This contains benchmarks only, no tests.
+        local_defines = ["XLA_CPU_ELEMENTWISE_BENCHMARK_GROUP=" + group],
+        deps = [
+            ":hlo_benchmark_runner",
+            ":multi_benchmark_config",
+            "//xla:literal",
+            "//xla:literal_util",
+            "//xla:shape_util",
+            "//xla:xla_data_proto_cc",
+            "//xla/hlo/ir:hlo",
+            "//xla/tsl/platform:logging",
+            "//xla/tsl/platform:test",
+            "//xla/tsl/platform:test_benchmark",
+            "//xla/tsl/platform:test_main",
+            "@com_google_absl//absl/status",
+            "@com_google_absl//absl/status:statusor",
+            "@com_google_absl//absl/strings",
+            "@com_google_absl//absl/strings:string_view",
+            "@com_google_absl//absl/types:span",
+        ],
+    )
+    # One target per group of benchmarks. See elementwise_benchmark_test.cc.
+    for name, group in [
+        ("add", "kAdd"),
+        ("bf16", "kUnaryBF16"),
+        ("convert", "kConvert"),
+        ("f32", "kUnaryF32"),
+        ("f64", "kUnaryF64"),
+    ]
+]
 
 xla_cc_test(
     name = "exp_benchmark_test",

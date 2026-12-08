@@ -27,7 +27,6 @@ limitations under the License.
 #include <vector>
 
 #include "absl/algorithm/container.h"
-#include "absl/base/attributes.h"
 #include "absl/base/call_once.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
@@ -432,6 +431,7 @@ bool SupportSpatialPartitioning(
              computation_map.find(instruction->parent()) !=
                  computation_map.end();
     case HloOpcode::kReverse:
+    case HloOpcode::kShuffle:
       return is_spmd;
     case HloOpcode::kCustomCall:
       if (!is_spmd) {
@@ -3167,7 +3167,7 @@ absl::StatusOr<bool> ShardingPropagation::RunImpl(
          "Shardy (https://openxla.org/shardy). For reference, Shardy "
          "is already the default partitioner in JAX.";
   // Register custom-call partitioner for SharBarrierFrom and ShardBarrierTo.
-  ABSL_CONST_INIT static absl::once_flag did_registration;
+  static constinit absl::once_flag did_registration;
   absl::call_once(did_registration, [] {
     RegisterCustomCallPartitioner(
         spmd::kShardBarrierFrom,

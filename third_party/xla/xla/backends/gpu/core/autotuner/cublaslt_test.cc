@@ -56,12 +56,16 @@ namespace xla {
 namespace gpu {
 namespace {
 
+using ::absl_testing::IsOkAndHolds;
+using ::absl_testing::StatusIs;
 using ::testing::AllOf;
+using ::testing::Each;
 using ::testing::Gt;
 using ::testing::IsEmpty;
 using ::testing::Lt;
 using ::testing::Not;
 using ::testing::Optional;
+using ::testing::SizeIs;
 
 using CublasLtBackendConfig = AutotuneResult::GemmKey;
 
@@ -372,18 +376,27 @@ HloModule module
   EXPECT_TRUE(program_shape.result().IsTuple());
 }
 
-TEST_F(CublasLtBackendTest, GetSupportedConfigsWithEstimates) {
+TEST_F(CublasLtBackendTest, EstimateConfigs) {
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> hlo_module,
                        ParseAndReturnVerifiedModule(kCublasLtCustomCallHlo));
+  const HloInstruction& instr =
+      *hlo_module->entry_computation()->root_instruction()->operand(0);
 
-  ASSERT_OK_AND_ASSIGN(
-      std::vector<CodegenBackend::EstimatedConfig> estimated_configs,
-      backend_.GetSupportedConfigsWithEstimates(
-          *hlo_module->entry_computation()->root_instruction()->operand(0)));
-  ASSERT_THAT(estimated_configs, Not(IsEmpty()));
-  for (const auto& config : estimated_configs) {
-    EXPECT_THAT(config.estimated_runtime, Optional(Gt(absl::ZeroDuration())));
+  ASSERT_OK_AND_ASSIGN(std::vector<std::unique_ptr<BackendConfig>> configs,
+                       backend_.GetSupportedConfigs(instr));
+  ASSERT_THAT(configs, Not(IsEmpty()));
+  std::vector<const BackendConfig*> config_ptrs;
+  config_ptrs.reserve(configs.size());
+  for (const auto& config : configs) {
+    config_ptrs.push_back(config.get());
   }
+
+  CublasLtBackend deviceless_backend(/*stream_executor=*/nullptr,
+                                     &debug_options_, &compiler_,
+                                     &target_config_, &mlir_context_);
+  EXPECT_THAT(deviceless_backend.EstimateConfigs(instr, config_ptrs),
+              IsOkAndHolds(AllOf(SizeIs(configs.size()),
+                                 Each(Optional(Gt(absl::ZeroDuration()))))));
 }
 
 // A cuBLASLt GEMM (lhs [m, k], rhs [k, n]) and its runtime in microseconds on
@@ -414,7 +427,7 @@ constexpr MeasuredGemm kMeasuredGemms[] = {
     {"bf16", 8192, 8192, 4096, "DEFAULT", 665.48, 320.15},
 };
 
-TEST_F(CublasLtBackendTest, GetSupportedConfigsWithEstimatesMatchesMeasured) {
+TEST_F(CublasLtBackendTest, EstimateConfigsMatchesMeasured) {
   constexpr absl::string_view kMeasuredGemmHlo = R"hlo(
     HloModule module
 
@@ -435,14 +448,16 @@ TEST_F(CublasLtBackendTest, GetSupportedConfigsWithEstimatesMatchesMeasured) {
   // The estimate is an adjusted Triton estimate, not a model of cuBLASLt, so
   // it only has to be within a factor of 1.6 of the measured runtime.
   constexpr float kTolerance = 1.6;
+  BackendConfig gemm_config;
+  gemm_config.mutable_gemm()->set_algorithm(0);
 
   for (GpuModel gpu_model : {GpuModel::H100_SXM, GpuModel::B200}) {
     ASSERT_OK_AND_ASSIGN(se::GpuTargetConfigProto proto,
                          GetGpuTargetConfig(gpu_model));
     ASSERT_OK_AND_ASSIGN(Compiler::GpuTargetConfig target_config,
                          Compiler::GpuTargetConfig::FromProto(proto));
-    CublasLtBackend backend(stream_executor_, &debug_options_, &compiler_,
-                            &target_config, &mlir_context_);
+    CublasLtBackend backend(/*stream_executor=*/nullptr, &debug_options_,
+                            &compiler_, &target_config, &mlir_context_);
 
     for (const MeasuredGemm& gemm : kMeasuredGemms) {
       const std::optional<double> measured_us =
@@ -455,18 +470,54 @@ TEST_F(CublasLtBackendTest, GetSupportedConfigsWithEstimatesMatchesMeasured) {
       ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
                            ParseAndReturnVerifiedModule(hlo));
       ASSERT_OK_AND_ASSIGN(
-          std::vector<CodegenBackend::EstimatedConfig> configs,
-          backend.GetSupportedConfigsWithEstimates(
-              *module->entry_computation()->root_instruction()->operand(0)));
-      ASSERT_THAT(configs, Not(IsEmpty()));
+          std::vector<std::optional<absl::Duration>> estimates,
+          backend.EstimateConfigs(
+              *module->entry_computation()->root_instruction()->operand(0),
+              {&gemm_config}));
+      ASSERT_EQ(estimates.size(), 1);
       EXPECT_THAT(
-          configs[0].estimated_runtime,
+          estimates[0],
           Optional(AllOf(Gt(absl::Microseconds(*measured_us / kTolerance)),
                          Lt(absl::Microseconds(*measured_us * kTolerance)))));
     }
   }
 }
 
+TEST_F(CublasLtBackendTest, EstimateConfigsReturnsErrorForUnsupportedInputs) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> hlo_module,
+                       ParseAndReturnVerifiedModule(kCublasLtCustomCallHlo));
+  const HloInstruction& instr =
+      *hlo_module->entry_computation()->root_instruction()->operand(0);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<BackendConfig> gemm_config,
+                       backend_.GetDefaultConfig(instr));
+
+  BackendConfig wrong_kind;
+  wrong_kind.mutable_triton()->set_block_m(64);
+  EXPECT_THAT(backend_.EstimateConfigs(instr, {gemm_config.get(), &wrong_kind}),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> unsupported_module,
+                       ParseAndReturnVerifiedModule(kUnsupportedHlo));
+  EXPECT_THAT(backend_.EstimateConfigs(
+                  *unsupported_module->entry_computation()->root_instruction(),
+                  {gemm_config.get()}),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
+TEST_F(CublasLtBackendTest, EstimateConfigsFailsWithoutMlirContext) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> hlo_module,
+                       ParseAndReturnVerifiedModule(kCublasLtCustomCallHlo));
+  const HloInstruction& instr =
+      *hlo_module->entry_computation()->root_instruction()->operand(0);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<BackendConfig> gemm_config,
+                       backend_.GetDefaultConfig(instr));
+
+  CublasLtBackend backend_without_mlir(/*stream_executor=*/nullptr,
+                                       &debug_options_, &compiler_,
+                                       &target_config_);
+  EXPECT_THAT(backend_without_mlir.EstimateConfigs(instr, {gemm_config.get()}),
+              StatusIs(absl::StatusCode::kFailedPrecondition));
+}
 }  // namespace
 }  // namespace gpu
 }  // namespace xla

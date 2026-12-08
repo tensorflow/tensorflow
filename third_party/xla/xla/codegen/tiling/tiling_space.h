@@ -146,14 +146,6 @@ class TilingSpace {
     const HloInstruction* hlo;
   };
 
-  // Special constraint requiring that `expr` evaluated at concrete tile sizes
-  // is a multiple of `tile_size`.
-  // This allows verification using IsMultipleOf without heuristics for tid.
-  struct DivisibilityConstraint {
-    SymbolicExpr expr;
-    SymbolicExpr tile_size;
-  };
-
   static absl::StatusOr<std::unique_ptr<TilingSpace>> Create(
       const HloFusionAdaptor& fusion, mlir::MLIRContext* ctx);
 
@@ -215,12 +207,16 @@ class TilingSpace {
     return llvm::to_vector(rt_vars_);
   }
 
-  void AddDivisibilityConstraint(SymbolicExpr expr, SymbolicExpr tile_size) {
-    divisibility_constraints_.push_back({expr, tile_size});
-  }
-  llvm::ArrayRef<DivisibilityConstraint> divisibility_constraints() const {
-    return divisibility_constraints_;
-  }
+  // Adds a `constraint` into the tiling space's tile-size constraints.
+  // Variable IDs in `constraint` are 0-based tile-size variables matching
+  // `DimensionInfo::id` (i.e. `0 .. num_dimensions() - 1`).
+  void AddConstraint(const ConstraintExpression& constraint);
+  const ConstraintExpression& constraint() const { return constraint_; }
+
+  // Returns true if assigning `tile_sizes` (in the same order as
+  // `AssignTileSizes`, excluding `kReplica` dimensions) satisfies
+  // `constraint_`.
+  bool IsSatisfiedBy(absl::Span<const int64_t> tile_sizes) const;
 
   mlir::MLIRContext* mlir_context() const { return mlir_context_; }
 
@@ -275,15 +271,20 @@ class TilingSpace {
       absl::FunctionRef<absl::StatusOr<std::vector<int64_t>>(
           const DimensionInfo&)>;
 
-  // Returns the list of valid tilings for the tiling space, using
-  // `get_valid_tile_sizes_for_dim` to obtain the candidate tile sizes for each
-  // dimension.
-  absl::StatusOr<std::vector<llvm::SmallVector<int64_t, 4>>> GetValidTilings(
-      TileSizesForDimFn get_valid_tile_sizes_for_dim);
+  // Returns the list of candidate tilings for the tiling space that pass
+  // constraints, using `get_tile_sizes_for_dim` to obtain the candidate tile
+  // sizes for each dimension. `get_tile_sizes_for_dim` does not need to return
+  // only valid tile sizes.
+  //
+  // Each result satisfies the tiling space's constraints, but is not guaranteed
+  // to be accepted by `TiledHloComputation::Tile()`.
+  absl::StatusOr<std::vector<llvm::SmallVector<int64_t, 4>>>
+  GetCandidateTilings(TileSizesForDimFn get_tile_sizes_for_dim) const;
 
-  // Overload of `GetValidTilings` that enumerates all power-of-two tile sizes
-  // up to the dimension size for each dimension.
-  absl::StatusOr<std::vector<llvm::SmallVector<int64_t, 4>>> GetValidTilings();
+  // Overload of `GetCandidateTilings` that enumerates all power-of-two tile
+  // sizes up to the dimension size for each dimension.
+  absl::StatusOr<std::vector<llvm::SmallVector<int64_t, 4>>>
+  GetCandidateTilings() const;
 
  private:
   absl::Status InitializeDimensions(
@@ -298,7 +299,7 @@ class TilingSpace {
                                     PeerIndexing mode);
   // Marks the scan dimension as sequential; fails if it cannot be located.
   absl::Status ProcessScan(const HloInstruction& hlo);
-  void ProcessDynamicSlice(const HloInstruction& hlo);
+  void ProcessDynamicIndex(const HloInstruction& hlo);
   absl::Status ProcessGather(const HloInstruction& hlo);
   void ProcessGetTupleElement(const HloInstruction& hlo);
   // Propagates dimensions to the operands of an elementwise instruction, also
@@ -339,11 +340,9 @@ class TilingSpace {
   // there will be only one symbolic tile.
   llvm::SmallVector<Tile, 2> tiled_roots_;
 
-  // Constraint for tile sizes.
+  // Constraint for tile sizes. Uses 0-based variable IDs matching
+  // `DimensionInfo::id` (`0 .. num_dimensions() - 1`).
   ConstraintExpression constraint_;
-
-  // Special divisibility constraints.
-  llvm::SmallVector<DivisibilityConstraint, 2> divisibility_constraints_;
 
   mlir::MLIRContext* mlir_context_;
 
@@ -378,8 +377,8 @@ int64_t GetResultDimensionOffset(const HloInstruction& hlo,
 llvm::DenseMap<SymbolicExpr, SymbolicExpr> GetTileSizeReplacementMap(
     const TilingSpace& tiling_space);
 
-// Returns the power-of-two tile sizes in `[min_tile_size, dim_size)` that are
-// at most `max_tile_size`, plus `dim_size` itself.
+// Returns the power-of-two tile sizes in `[min_tile_size, dim_size)` that
+// are at most `max_tile_size`, plus `max(dim_size, 1)`.
 absl::StatusOr<std::vector<int64_t>> GetPowerOf2TileSizesInRange(
     int64_t dim_size, int64_t min_tile_size = 1,
     int64_t max_tile_size = std::numeric_limits<int64_t>::max());

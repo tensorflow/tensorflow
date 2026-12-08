@@ -98,7 +98,7 @@ TEST_F(TiledFusionEmitterTest, EvaluatesMultipleCandidates) {
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<gpu::TilingSpace> tiling_space,
       gpu::TilingSpace::Create(*fusion_adaptor, mlir_context.get()));
-  ASSERT_OK_AND_ASSIGN(auto candidates, tiling_space->GetValidTilings());
+  ASSERT_OK_AND_ASSIGN(auto candidates, tiling_space->GetCandidateTilings());
   EXPECT_GT(candidates.size(), 1);
 }
 
@@ -404,6 +404,93 @@ TEST_F(TiledFusionEmitterTest, EmitsGemmDotsWithPortedTileSizes) {
     EXPECT_OK(compiler.Compile(std::move(kernel_def).TakeSource()));
   }
 }
+
+struct VerySmallTiledGemmTestCase {
+  absl::string_view name;
+  absl::string_view hlo;
+};
+
+class VerySmallTiledGemmTest
+    : public TiledFusionEmitterTest,
+      public ::testing::WithParamInterface<VerySmallTiledGemmTestCase> {};
+
+TEST_P(VerySmallTiledGemmTest, EmitsAndCompiles) {
+  ASSERT_OK_AND_ASSIGN(auto hlo_module,
+                       ParseAndReturnVerifiedModule(GetParam().hlo));
+  ASSERT_OK_AND_ASSIGN(auto buffer_assignment,
+                       RunBufferAssignment(*hlo_module));
+  auto fusion = Cast<HloFusionInstruction>(
+      hlo_module->entry_computation()->root_instruction());
+  auto mlir_context = FusionCompiler::CreateContext();
+  TiledEmissionResult result =
+      EmitTiledFusionKernel(*mlir_context, *fusion, buffer_assignment.get(),
+                            "small_gemm", /*num_work_groups=*/1);
+  ASSERT_TRUE(result.tiling_succeeded);
+  ASSERT_OK_AND_ASSIGN(auto kernel_def, std::move(result.kernel));
+  FusionCompiler compiler(
+      mlir_context.get(),
+      FusionCompiler::Options{/*vector_width=*/256, /*verification_level=*/1,
+                              /*fast_min_max=*/false});
+  EXPECT_OK(compiler.Compile(std::move(kernel_def).TakeSource()));
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    VerySmallGemms, VerySmallTiledGemmTest,
+    ::testing::Values(
+        VerySmallTiledGemmTestCase{
+            "F32_4x4x4",
+            R"(
+              gemm_comp {
+                p0 = f32[4,4]{1,0} parameter(0)
+                p1 = f32[4,4]{1,0} parameter(1)
+                ROOT dot = f32[4,4]{1,0} dot(p0, p1),
+                  lhs_contracting_dims={1}, rhs_contracting_dims={0}
+              }
+              ENTRY main {
+                p0 = f32[4,4]{1,0} parameter(0)
+                p1 = f32[4,4]{1,0} parameter(1)
+                ROOT wrapped = f32[4,4]{1,0} fusion(p0, p1), kind=kLoop,
+                  calls=gemm_comp
+              }
+            )",
+        },
+        VerySmallTiledGemmTestCase{
+            "F32_5x6x7",
+            R"(
+              gemm_comp {
+                p0 = f32[5,6]{1,0} parameter(0)
+                p1 = f32[6,7]{1,0} parameter(1)
+                ROOT dot = f32[5,7]{1,0} dot(p0, p1),
+                  lhs_contracting_dims={1}, rhs_contracting_dims={0}
+              }
+              ENTRY main {
+                p0 = f32[5,6]{1,0} parameter(0)
+                p1 = f32[6,7]{1,0} parameter(1)
+                ROOT wrapped = f32[5,7]{1,0} fusion(p0, p1), kind=kLoop,
+                  calls=gemm_comp
+              }
+            )",
+        },
+        VerySmallTiledGemmTestCase{
+            "F32_2x7x7",
+            R"(
+              gemm_comp {
+                p0 = f32[2,7]{1,0} parameter(0)
+                p1 = f32[7,7]{1,0} parameter(1)
+                ROOT dot = f32[2,7]{1,0} dot(p0, p1),
+                  lhs_contracting_dims={1}, rhs_contracting_dims={0}
+              }
+              ENTRY main {
+                p0 = f32[2,7]{1,0} parameter(0)
+                p1 = f32[7,7]{1,0} parameter(1)
+                ROOT wrapped = f32[2,7]{1,0} fusion(p0, p1), kind=kLoop,
+                  calls=gemm_comp
+              }
+            )",
+        }),
+    [](const ::testing::TestParamInfo<VerySmallTiledGemmTestCase>& info) {
+      return std::string(info.param.name);
+    });
 
 TEST_F(TiledFusionEmitterTest, ClampsWorkGroupsToParallelTileCount) {
   // 8x16 output with [8, 8] tiles has only 2 parallel tiles, so requesting 4

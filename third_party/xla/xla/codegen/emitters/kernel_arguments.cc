@@ -40,19 +40,6 @@ namespace xla::emitters {
 
 namespace {
 
-int64_t GetAlignment(const BufferAllocation* alloc,
-                     const KernelArguments::BufferAlignment& buffer_alignment) {
-  if (alloc->is_entry_computation_parameter()) {
-    return buffer_alignment.entry_parameter_align_bytes;
-  }
-
-  if (alloc->is_constant()) {
-    return buffer_alignment.constant_buffer_align_bytes;
-  }
-
-  return buffer_alignment.xla_allocated_buffer_align_bytes;
-}
-
 void FillKernelArgumentAttributes(
     std::vector<KernelArgument>& kernel_arguments,
     const KernelArguments::BufferAlignment& buffer_alignment,
@@ -86,7 +73,7 @@ void FillKernelArgumentAttributes(
     next_slice_index++;
 
     kernel_argument.set_alignment(
-        GetAlignment(kernel_argument.slice().allocation(), buffer_alignment));
+        buffer_alignment.ForAllocation(*kernel_argument.slice().allocation()));
 
     // Note: This code here doesn't check if any partially overlapping buffers
     // are written. Our investigation shows that HloDataflowAnalysis only

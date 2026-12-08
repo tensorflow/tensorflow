@@ -298,7 +298,7 @@ int main(int argc, char* argv[]) {
       tsl::Flag("int_flag", &int_flag, "An integer flag to test with"),
       tsl::Flag("float_flag", &float_flag, "A float flag to test with"),
   };
-  std::string usage = tsl::Flags::Usage(argv[0], flag_list);
+  [[maybe_unused]] std::string usage = tsl::Flags::Usage(argv[0], flag_list);
   xla::ParseFlagsFromEnvAndDieIfUnknown("TF_XLA_FLAGS", flag_list);
   tsl::Flags::Parse(&argc, argv, flag_list);
   if (recursing) {

@@ -43,11 +43,13 @@ constexpr int64_t kNumReplicas = 2;
 class ReductionCollectivesAotTest : public CollectiveAotTestBase {
  protected:
   // Lowers all-reduce through NCCL in every case. CollectiveKernelThunk has its
-  // own target, collective_kernels_aot_test.
+  // own target, collective_kernels_aot_test; CollectiveReduce opts back into
+  // collective-reduce emission below.
   DebugOptions GetDebugOptionsForTest() const override {
     DebugOptions debug_options =
         CollectiveAotTestBase::GetDebugOptionsForTest();
     DisableCollectiveKernels(debug_options);
+    debug_options.set_xla_gpu_experimental_emit_collective_reduce(false);
     return debug_options;
   }
 };

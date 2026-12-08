@@ -51,9 +51,10 @@ limitations under the License.
 #include "xla/pjrt/compiled_memory_stats.h"
 #include "xla/pjrt/cpu/cpu_async_execution_tracker.h"
 #include "xla/pjrt/cpu/cpu_device_memory.h"
-#include "xla/pjrt/cpu/cpu_event.h"
 #include "xla/pjrt/cpu/execution_stream_event_map.h"
+#include "xla/pjrt/cpu_event.h"
 #include "xla/pjrt/device_event.h"
+#include "xla/pjrt/host_memory_allocator.h"
 #include "xla/pjrt/maybe_owning_mlir_module.h"
 #include "xla/pjrt/pjrt_client.h"
 #include "xla/pjrt/pjrt_compiler.h"
@@ -65,6 +66,7 @@ limitations under the License.
 #include "xla/pjrt/semaphore.h"
 #include "xla/pjrt/thread_pool_async_work_runner.h"
 #include "xla/runtime/device_id.h"
+#include "xla/runtime/logical_device_id.h"
 #include "xla/service/buffer_assignment.h"
 #include "xla/service/compiler.h"
 #include "xla/service/cpu/cpu_executable.h"
@@ -115,6 +117,10 @@ class PjRtCpuRawClient : public PjRtRawClient {
   }
 
   CpuDeviceMemory::Allocator* allocator() const { return allocator_.get(); }
+
+  HostMemoryAllocator* GetHostMemoryAllocator() const override {
+    return host_memory_allocator_.get();
+  }
 
   ThreadPoolAsyncWorkRunner* async_work_runner() const override {
     return async_work_runner_.get();
@@ -195,7 +201,7 @@ class PjRtCpuRawClient : public PjRtRawClient {
             PjRtFulfillAsyncExecutableCallback>
   CreateLinkedExecutablePromise() const override;
 
-  absl::StatusOr<tsl::RCReference<PjRtExecutableLoadState>> MakeLoadState(
+  absl::StatusOr<PjRtExecutableLoadStateRef> MakeLoadState(
       const LoadOptions& load_options) override;
 
   absl::StatusOr<bool> PoisonExecution(LocalDeviceId local_device_id,
@@ -264,6 +270,9 @@ class PjRtCpuRawClient : public PjRtRawClient {
   // A memory allocator used to allocate host memory for PjRtBuffers, and
   // temporary allocations passed to XLA:CPU executable.
   std::shared_ptr<CpuDeviceMemory::Allocator> allocator_;
+  // Adapter exposing `allocator_` through `HostMemoryAllocator` for swap
+  // memory space chunk allocations.
+  std::unique_ptr<HostMemoryAllocator> host_memory_allocator_;
 
   std::shared_ptr<cpu::CpuCollectives> collectives_;
 
@@ -341,6 +350,7 @@ class CpuPjRtRawLoadedExecutable : public PjRtRawLoadedExecutable {
 
   const PjRtCpuExecutable* executable_;
   std::shared_ptr<const DeviceAssignment> device_assignment_;
+  LogicalDeviceId logical_device_id_;
   size_t num_addressable_devices_;
   LocalDeviceId local_device_id_;
   GlobalDeviceId global_device_id_;

@@ -18,6 +18,7 @@ limitations under the License.
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <gmock/gmock.h>
@@ -5574,6 +5575,52 @@ ENTRY main {
                      HasSubstr("jax.memory.Space.Host"),
                      HasSubstr("Suspected Python Code Location:"),
                      HasSubstr("step.py:7"))));
+}
+
+TEST_F(HostOffloaderTest, DeterministicSliceDynamifyAndCopyInsertionOrder) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule m, entry_computation_layout={(f32[8,256]{1,0:S(5)})->(f32[1,256]{1,0}, f32[1,256]{1,0}, f32[1,256]{1,0}, f32[1,256]{1,0}, f32[8,256]{1,0}, f32[8,256]{1,0}, f32[8,256]{1,0}, f32[8,256]{1,0})}
+
+ENTRY main {
+  p = f32[8,256]{1,0:S(5)} parameter(0)
+  slice_0 = f32[1,256]{1,0} slice(p), slice={[0:1], [0:256]}
+  slice_1 = f32[1,256]{1,0} slice(p), slice={[1:2], [0:256]}
+  slice_2 = f32[1,256]{1,0} slice(p), slice={[2:3], [0:256]}
+  slice_3 = f32[1,256]{1,0} slice(p), slice={[3:4], [0:256]}
+  dev_0 = f32[1,256]{1,0} custom-call(slice_0), custom_call_target="MoveToDevice"
+  dev_1 = f32[1,256]{1,0} custom-call(slice_1), custom_call_target="MoveToDevice"
+  dev_2 = f32[1,256]{1,0} custom-call(slice_2), custom_call_target="MoveToDevice"
+  dev_3 = f32[1,256]{1,0} custom-call(slice_3), custom_call_target="MoveToDevice"
+  mth_0 = f32[8,256]{1,0} custom-call(p), custom_call_target="MoveToHost"
+  mth_1 = f32[8,256]{1,0} custom-call(p), custom_call_target="MoveToHost"
+  copy_dev_0 = f32[8,256]{1,0} custom-call(p), custom_call_target="MoveToDevice"
+  copy_dev_1 = f32[8,256]{1,0} custom-call(p), custom_call_target="MoveToDevice"
+  copy_dev_2 = f32[8,256]{1,0} custom-call(mth_0), custom_call_target="MoveToDevice"
+  copy_dev_3 = f32[8,256]{1,0} custom-call(mth_1), custom_call_target="MoveToDevice"
+  ROOT out = (f32[1,256]{1,0}, f32[1,256]{1,0}, f32[1,256]{1,0}, f32[1,256]{1,0}, f32[8,256]{1,0}, f32[8,256]{1,0}, f32[8,256]{1,0}, f32[8,256]{1,0}) tuple(dev_0, dev_1, dev_2, dev_3, copy_dev_0, copy_dev_1, copy_dev_2, copy_dev_3)
+}
+)hlo";
+
+  // Keep modules alive across iterations so each run gets distinct instruction
+  // pointer addresses.
+  std::vector<std::unique_ptr<VerifiedHloModule>> modules;
+  std::string expected;
+  constexpr int kNumRuns = 16;
+  modules.reserve(kNumRuns);
+  for (int i = 0; i < kNumRuns; ++i) {
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                         ParseAndReturnVerifiedModule(kHlo));
+    HostOffloader host_offloader(&alias_info_);
+    ASSERT_OK_AND_ASSIGN(bool changed, host_offloader.Run(module.get()));
+    ASSERT_TRUE(changed);
+    const std::string actual = module->ToString();
+    if (i == 0) {
+      expected = actual;
+    } else {
+      EXPECT_EQ(actual, expected) << "Nondeterministic output on run " << i;
+    }
+    modules.push_back(std::move(module));
+  }
 }
 
 }  // namespace

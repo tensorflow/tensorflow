@@ -24,7 +24,9 @@ def XlaDialect : Dialect {
     This dialect contains ops required for lowering HLO to LLVM.
   }];
   let cppNamespace = "::xla";
-  let useDefaultAttributePrinterParser = 1;
+  let hasAttributes = 1;
+  let useDefaultOperationRegistration = 1;
+  let hasInitializer = 1;
   let hasConstantMaterializer = 1;
   let dependentDialects = [
     "::mlir::arith::ArithDialect"

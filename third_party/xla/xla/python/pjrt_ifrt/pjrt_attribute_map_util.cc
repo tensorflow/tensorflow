@@ -35,8 +35,7 @@ AttributeMap FromPjRtAttributeMap(
   result.reserve(attributes.size());
   for (auto& item : attributes) {
     std::visit(
-        [&](auto& value) {
-          using T = std::decay_t<decltype(value)>;
+        [&]<typename T>(T& value) {
           const auto& key = item.first;
           if constexpr (std::is_same_v<T, std::string>) {
             result.insert({key, AttributeMap::StringValue(std::move(value))});
@@ -63,8 +62,7 @@ absl::flat_hash_map<std::string, xla::PjRtValueType> ToPjRtAttributeMap(
   attributes.ForEach([&](const std::string& key,
                          const AttributeMap::Value& value) {
     std::visit(
-        [&](auto& value) {
-          using T = std::decay_t<decltype(value)>;
+        [&]<typename T>(const T& value) {
           if constexpr (std::is_same_v<T, AttributeMap::StringValue>) {
             result.insert({key, std::move(value.value)});
           } else if constexpr (std::is_same_v<T, AttributeMap::BoolValue>) {

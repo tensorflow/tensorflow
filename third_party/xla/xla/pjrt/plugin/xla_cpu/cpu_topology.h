@@ -34,10 +34,7 @@ class CpuTopology {
     int process_id;
     int local_device_id;
 
-    bool operator==(const CpuDevice& other) const {
-      return process_id == other.process_id &&
-             local_device_id == other.local_device_id;
-    }
+    bool operator==(const CpuDevice& other) const = default;
   };
 
   explicit CpuTopology(std::vector<CpuDevice> cpu_devices,
@@ -55,10 +52,7 @@ class CpuTopology {
       const CpuTopologyProto& proto);
   CpuTopologyProto ToProto() const;
 
-  bool operator==(const CpuTopology& other) const {
-    return cpu_devices_ == other.cpu_devices_ &&
-           target_machine_options_ == other.target_machine_options_;
-  }
+  bool operator==(const CpuTopology& other) const = default;
 
  private:
   const std::vector<CpuDevice> cpu_devices_;

@@ -755,9 +755,7 @@ absl::Status AddCopiesForWhile(const HloDataflowAnalysis& dataflow,
   HloInstruction* param_copy = pair.first;
   HloInstruction* root_copy = pair.second;
 
-  for (HloInstruction* user : param_users) {
-    ABSL_RETURN_IF_ERROR(param->ReplaceUseWith(user, param_copy));
-  }
+  ABSL_RETURN_IF_ERROR(param->ReplaceUsesWith(param_users, param_copy));
 
   body->set_root_instruction(root_copy);
   return absl::OkStatus();
@@ -829,9 +827,7 @@ absl::Status AddCopiesForAliasedInputOutputs(
       entry->set_root_instruction(copied);
       root = copied;
     }
-    for (HloInstruction* user : users) {
-      ABSL_RETURN_IF_ERROR(param->ReplaceUseWith(user, copied));
-    }
+    ABSL_RETURN_IF_ERROR(param->ReplaceUsesWith(users, copied));
 
     copied_parameters[param->parameter_number()] = param_copy_tree;
   }
@@ -909,10 +905,8 @@ absl::Status CopyInsertion::AddCopiesForConditional(
     std::vector<HloInstruction*> users = root->users();
     ABSL_ASSIGN_OR_RETURN(HloInstruction * deep_copy,
                      computation->DeepCopyInstruction(root, &indices_to_copy));
-    for (HloInstruction* user : users) {
-      ABSL_RETURN_IF_ERROR(root->ReplaceUseWith(user, deep_copy));
-    }
-    computation->set_root_instruction(deep_copy);
+    // ReplaceUsesWith also updates the computation root.
+    ABSL_RETURN_IF_ERROR(root->ReplaceUsesWith(users, deep_copy));
   }
   return absl::OkStatus();
 }
@@ -1836,12 +1830,8 @@ absl::Status CopyInsertion::InsertSpecialCaseCopies(
     ABSL_ASSIGN_OR_RETURN(HloInstruction * deep_copy,
                      instruction->parent()->DeepCopyInstruction(
                          instruction, &indices_to_copy, &copies_added));
-    for (HloInstruction* user : users) {
-      ABSL_RETURN_IF_ERROR(instruction->ReplaceUseWith(user, deep_copy));
-    }
-    if (instruction == instruction->parent()->root_instruction()) {
-      instruction->parent()->set_root_instruction(deep_copy);
-    }
+    // ReplaceUsesWith also updates the computation root if needed.
+    ABSL_RETURN_IF_ERROR(instruction->ReplaceUsesWith(users, deep_copy));
   }
   return absl::OkStatus();
 }

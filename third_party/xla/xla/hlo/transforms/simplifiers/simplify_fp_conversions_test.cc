@@ -17,10 +17,12 @@ limitations under the License.
 
 #include <memory>
 #include <string>
+#include <tuple>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include "absl/status/status_matchers.h"
+#include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
 #include "absl/strings/string_view.h"
 #include "xla/hlo/ir/hlo_computation.h"
@@ -122,5 +124,40 @@ TEST_F(SimplifyFPConversionsTest, PreservesF8E4M3FNQuantizationRoundTrips) {
   }
 }
 
+class SimplifyFPConversionsF8AndSubByteTest
+    : public SimplifyFPConversionsTest,
+      public ::testing::WithParamInterface<
+          std::tuple<absl::string_view, absl::string_view, absl::string_view>> {
+};
+
+TEST_P(SimplifyFPConversionsF8AndSubByteTest,
+       PreservesF8AndSubByteConversions) {
+  auto [src_type, mid_type, dst_type] = GetParam();
+  const std::string module_str = absl::StrFormat(
+      R"(
+    HloModule test
+    ENTRY entry {
+      p0 = %s[2,3] parameter(0)
+      c0 = %s[2,3] convert(p0)
+      c1 = %s[2,3] convert(c0)
+      ROOT ret = (%s[2,3]) tuple(c1)
+    })",
+      src_type, mid_type, dst_type, dst_type);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(module_str));
+  SimplifyFPConversions simplifier;
+  EXPECT_THAT(simplifier.Run(module.get()), absl_testing::IsOkAndHolds(false))
+      << module_str;
+}
+INSTANTIATE_TEST_SUITE_P(
+    F8AndSubByteConversions, SimplifyFPConversionsF8AndSubByteTest,
+    ::testing::Combine(::testing::Values("f32", "bf16", "f16"),
+                       ::testing::Values("f8e4m3fn", "f8e5m2", "f4e2m1fn"),
+                       ::testing::Values("f16", "bf16", "f32")),
+    [](const auto& info) {
+      return absl::StrCat(std::get<0>(info.param), "_to_",
+                          std::get<1>(info.param), "_to_",
+                          std::get<2>(info.param));
+    });
 }  // namespace
 }  // namespace xla

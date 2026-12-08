@@ -69,7 +69,8 @@ class TestInfeedBuffer : public XfeedBuffer {
 // code would in the process of executing the infeed operation.
 void ProcessNextBuffer(XfeedManager* xfeed, int32_t length) {
   const auto shape = ShapeUtil::MakeShape(U8, {length});
-  const std::string bytes = shape.ToProto().SerializeAsString();
+  [[maybe_unused]] const std::string bytes =
+      shape.ToProto().SerializeAsString();
 
   XfeedBuffer* buffer = xfeed->infeed()->BlockingDequeueBuffer();
   ASSERT_EQ(buffer->length(), length);
@@ -82,7 +83,8 @@ void ProcessNextBuffer(XfeedManager* xfeed, int32_t length) {
 // code would in the process of executing the outfeed operation.
 void ProcessNextOutfeedBuffer(XfeedManager* xfeed, int32_t length,
                               const Shape& shape) {
-  const std::string bytes = shape.ToProto().SerializeAsString();
+  [[maybe_unused]] const std::string bytes =
+      shape.ToProto().SerializeAsString();
 
   XfeedBuffer* buffer = xfeed->outfeed()->BlockingDequeueBuffer();
   ASSERT_EQ(buffer->length(), length);

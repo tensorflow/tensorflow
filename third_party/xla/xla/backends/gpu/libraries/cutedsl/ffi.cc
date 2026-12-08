@@ -15,6 +15,9 @@ limitations under the License.
 
 #include "xla/ffi/api/ffi.h"
 
+#include <cstdlib>
+#include <iostream>
+
 #include "xla/ffi/api/c_api.h"
 
 // v1
@@ -29,6 +32,24 @@ XLA_FFI_DECLARE_HANDLER_SYMBOL(CuteDSLRT_NvJaxCutlassCallInstantiate_v2);
 XLA_FFI_DECLARE_HANDLER_SYMBOL(CuteDSLRT_NvJaxCutlassCallPrepare_v2);
 XLA_FFI_DECLARE_HANDLER_SYMBOL(CuteDSLRT_NvJaxCutlassCallExecute_v2);
 XLA_FFI_DECLARE_HANDLER_SYMBOL(CuteDSLRT_NvJaxCutlassCallExecuteNoCudaGraph_v2);
+
+// v3
+// TODO(b/593400533): Use XLA_FFI_DECLARE_*_SYMBOL / XLA_FFI_REGISTER_* once the
+// minimum CuTeDSL runtime is >= 4.9.
+extern "C" {
+__attribute__((weak)) XLA_FFI_TypeId*
+CuteDSLRT_NvJaxCutlassCallStateTypeId_v3();
+__attribute__((weak)) const XLA_FFI_TypeInfo*
+CuteDSLRT_NvJaxCutlassCallStateTypeInfo_v3();
+__attribute__((weak)) XLA_FFI_Error* CuteDSLRT_NvJaxCutlassCallInstantiate_v3(
+    XLA_FFI_CallFrame* call_frame);
+__attribute__((weak)) XLA_FFI_Error* CuteDSLRT_NvJaxCutlassCallPrepare_v3(
+    XLA_FFI_CallFrame* call_frame);
+__attribute__((weak)) XLA_FFI_Error* CuteDSLRT_NvJaxCutlassCallExecute_v3(
+    XLA_FFI_CallFrame* call_frame);
+__attribute__((weak)) XLA_FFI_Error*
+CuteDSLRT_NvJaxCutlassCallExecuteNoCudaGraph_v3(XLA_FFI_CallFrame* call_frame);
+}
 
 // Type Registrations
 XLA_FFI_REGISTER_TYPE(XLA_FFI_GetApi(), "CuteDSLRT_NvJaxCutlassCallTypes",
@@ -95,3 +116,51 @@ XLA_FFI_REGISTER_HANDLER(
         /*initialize=*/nullptr,
         /*execute=*/CuteDSLRT_NvJaxCutlassCallExecuteNoCudaGraph_v2,
         /*record=*/nullptr}));
+
+namespace {
+
+// v3 Registration
+[[maybe_unused]] const bool kCuteDslFfiV3Registered = [] {
+  if (CuteDSLRT_NvJaxCutlassCallStateTypeId_v3 == nullptr ||
+      CuteDSLRT_NvJaxCutlassCallStateTypeInfo_v3 == nullptr ||
+      CuteDSLRT_NvJaxCutlassCallInstantiate_v3 == nullptr ||
+      CuteDSLRT_NvJaxCutlassCallPrepare_v3 == nullptr ||
+      CuteDSLRT_NvJaxCutlassCallExecute_v3 == nullptr ||
+      CuteDSLRT_NvJaxCutlassCallExecuteNoCudaGraph_v3 == nullptr) {
+    return false;
+  }
+
+  const XLA_FFI_Api* api = XLA_FFI_GetApi();
+  auto check = [](XLA_FFI_Error* error, const char* name) {
+    if (error != nullptr) {
+      std::cerr << "Failed to register " << name << "\n";
+      std::abort();
+    }
+  };
+  check(xla::ffi::Ffi::RegisterTypeId(
+            api, "CuteDSLRT_NvJaxCutlassCallTypes_v3",
+            CuteDSLRT_NvJaxCutlassCallStateTypeId_v3(),
+            CuteDSLRT_NvJaxCutlassCallStateTypeInfo_v3()),
+        "CuteDSLRT_NvJaxCutlassCallTypes_v3");
+  check(xla::ffi::Ffi::RegisterStaticHandler(
+            api, "CuteDSLRT_NvJaxCutlassCall_v3", "CUDA",
+            XLA_FFI_Handler_Bundle{
+                /*instantiate=*/CuteDSLRT_NvJaxCutlassCallInstantiate_v3,
+                /*prepare=*/CuteDSLRT_NvJaxCutlassCallPrepare_v3,
+                /*initialize=*/nullptr,
+                /*execute=*/CuteDSLRT_NvJaxCutlassCallExecute_v3,
+                /*record=*/nullptr}),
+        "CuteDSLRT_NvJaxCutlassCall_v3");
+  check(xla::ffi::Ffi::RegisterStaticHandler(
+            api, "CuteDSLRT_NvJaxCutlassCallNoCudaGraph_v3", "CUDA",
+            XLA_FFI_Handler_Bundle{
+                /*instantiate=*/CuteDSLRT_NvJaxCutlassCallInstantiate_v3,
+                /*prepare=*/CuteDSLRT_NvJaxCutlassCallPrepare_v3,
+                /*initialize=*/nullptr,
+                /*execute=*/CuteDSLRT_NvJaxCutlassCallExecuteNoCudaGraph_v3,
+                /*record=*/nullptr}),
+        "CuteDSLRT_NvJaxCutlassCallNoCudaGraph_v3");
+  return true;
+}();
+
+}  // namespace

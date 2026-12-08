@@ -262,7 +262,7 @@ absl::Status PosixFileSystem::NewRandomAccessFile(
   if (fd < 0) {
     s = IOError(fname, errno);
   } else {
-    result->reset(new PosixRandomAccessFile(translated_fname, fd));
+    *result = std::make_unique<PosixRandomAccessFile>(translated_fname, fd);
   }
   return s;
 }
@@ -275,8 +275,8 @@ absl::Status PosixFileSystem::NewWritableFile(
   if (f == nullptr) {
     s = IOError(fname, errno);
   } else {
-    result->reset(
-        new PosixWritableFile(translated_fname, f, /*append_mode=*/false));
+    *result = std::make_unique<PosixWritableFile>(translated_fname, f,
+                                                  /*append_mode=*/false);
   }
   return s;
 }
@@ -289,8 +289,8 @@ absl::Status PosixFileSystem::NewAppendableFile(
   if (f == nullptr) {
     s = IOError(fname, errno);
   } else {
-    result->reset(
-        new PosixWritableFile(translated_fname, f, /*append_mode=*/true));
+    *result = std::make_unique<PosixWritableFile>(translated_fname, f,
+                                                  /*append_mode=*/true);
   }
   return s;
 }
@@ -310,7 +310,8 @@ absl::Status PosixFileSystem::NewReadOnlyMemoryRegionFromFile(
     if (address == MAP_FAILED) {
       s = IOError(fname, errno);
     } else {
-      result->reset(new PosixReadOnlyMemoryRegion(address, st.st_size));
+      *result =
+          std::make_unique<PosixReadOnlyMemoryRegion>(address, st.st_size);
     }
     if (close(fd) < 0) {
       s = IOError(fname, errno);

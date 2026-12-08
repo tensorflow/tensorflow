@@ -20,6 +20,7 @@
 
 load(
     "@local_config_cuda//cuda:build_defs.bzl",
+    _cuda_gpu_architectures = "cuda_gpu_architectures",
     _if_cuda_is_configured = "if_cuda_is_configured",
     _if_cuda_newer_than = "if_cuda_newer_than",
     _is_cuda_configured = "is_cuda_configured",
@@ -54,3 +55,6 @@ def cuda_rpath_flags(relpath):
 
 def if_cuda_newer_than(wanted_ver, if_true, if_false = []):
     return _if_cuda_newer_than(wanted_ver, if_true, if_false)
+
+def cuda_gpu_architectures():
+    return _cuda_gpu_architectures()

@@ -41,6 +41,7 @@ limitations under the License.
 #include "absl/types/span.h"
 #include "xla/backends/gpu/libraries/cub/cub_sort_planner.h"
 #include "xla/backends/gpu/libraries/cub/cub_sort_policy.h"
+#include "xla/backends/gpu/libraries/cub/cub_sort_test_utils.h"
 #include "xla/backends/gpu/libraries/native_custom_call_thunks/native_custom_call_emitter_context.h"
 #include "xla/backends/gpu/libraries/native_custom_call_thunks/native_custom_call_handler_testlib.h"
 #include "xla/backends/gpu/runtime/buffer_allocations.h"
@@ -67,6 +68,7 @@ limitations under the License.
 #include "xla/service/shaped_slice.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
+#include "xla/stream_executor/cuda/compiled_cuda_architectures.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/stream_executor/cuda/cuda_elf_utils.h"
 #include "xla/stream_executor/device_address.h"
@@ -680,6 +682,37 @@ class CubSortThunkEmitterTest : public ::testing::Test {
   std::unique_ptr<se::StreamExecutorAddressAllocator> allocator_;
 };
 
+struct GpuModelTestCase {
+  std::string name;
+  GpuModel gpu_model;
+};
+
+struct CompiledGpuModelTarget {
+  std::optional<se::DeviceDescription> desc;
+  std::string skip_reason;
+};
+
+class CubSortDevicelessGpuModelTest
+    : public ::testing::TestWithParam<GpuModelTestCase> {
+ protected:
+  absl::StatusOr<CompiledGpuModelTarget> ResolveTarget() const {
+    if (se::cuda::CompiledCudaArchitectures().empty()) {
+      return absl::FailedPreconditionError(
+          "CompiledCudaArchitectures() is empty in a CUDA test.");
+    }
+    ABSL_ASSIGN_OR_RETURN(se::DeviceDescription desc,
+                     LoadGpuModelDescription(GetParam().gpu_model));
+    if (!IsCubSortTargetCompiled(desc.cuda_compute_capability())) {
+      return CompiledGpuModelTarget{
+          /*desc=*/std::nullopt,
+          absl::StrCat("Build is not configured to compile CUDA kernels for ",
+                       GetParam().name, " (",
+                       desc.cuda_compute_capability().ToString(), ").")};
+    }
+    return CompiledGpuModelTarget{std::move(desc), /*skip_reason=*/""};
+  }
+};
+
 struct ArchTestCase {
   std::string name;
   // Nullopt loads `TestGpuDeviceInfo::RTXA6000DeviceInfo()` (SM 8.9, which has
@@ -691,6 +724,7 @@ class CubSortDevicelessArchTest
     : public ::testing::TestWithParam<ArchTestCase> {};
 
 TEST_P(CubSortDevicelessArchTest, EmitsValidOnesweepThunks) {
+  ASSERT_FALSE(se::cuda::CompiledCudaArchitectures().empty());
   const ArchTestCase& tc = GetParam();
   se::DeviceDescription desc;
   if (tc.gpu_model.has_value()) {
@@ -699,6 +733,10 @@ TEST_P(CubSortDevicelessArchTest, EmitsValidOnesweepThunks) {
     desc = TestGpuDeviceInfo::RTXA6000DeviceInfo();
   }
   const se::CudaComputeCapability cc = desc.cuda_compute_capability();
+  if (!IsCubSortTargetCompiled(cc)) {
+    GTEST_SKIP() << "Build is not configured to compile CUDA kernels for "
+                 << tc.name << " (" << cc.ToString() << ").";
+  }
   const int64_t sms = desc.core_count();
   ASSERT_GT(sms, 0);
 
@@ -761,20 +799,24 @@ INSTANTIATE_TEST_SUITE_P(
                       ArchTestCase{"A6000", GpuModel::A6000},
                       ArchTestCase{"AdaSm89", std::nullopt},
                       ArchTestCase{"H100", GpuModel::H100_SXM},
-                      ArchTestCase{"B200", GpuModel::B200}),
+                      ArchTestCase{"B200", GpuModel::B200},
+                      ArchTestCase{"GB300", GpuModel::GB300}),
     [](const ::testing::TestParamInfo<ArchTestCase>& info) {
       return info.param.name;
     });
 
-TEST(CubSortThunkEmitterDevicelessTest,
-     HistogramOccupancyClampsNegativeSharedMemAndFallsBack) {
+TEST_P(CubSortDevicelessGpuModelTest,
+       HistogramOccupancyClampsNegativeSharedMemAndFallsBack) {
+  ASSERT_OK_AND_ASSIGN(CompiledGpuModelTarget target, ResolveTarget());
+  if (!target.desc.has_value()) {
+    GTEST_SKIP() << target.skip_reason;
+  }
   // Verify uninitialized negative reserved_shared_memory_per_block (-1, as in
   // TestGpuDeviceInfo) matches 0 instead of wrapping to SIZE_MAX, tight SMEM
   // limits reduce static occupancy when CUBIN ELF attributes are embedded, and
   // missing occupancy fields fall back conservatively to <= 4 blocks/SM.
   constexpr int64_t kLargeN = 4 * 1024 * 1024;
-  ASSERT_OK_AND_ASSIGN(se::DeviceDescription desc_base,
-                       LoadGpuModelDescription(GpuModel::H100_SXM));
+  se::DeviceDescription desc_base = *target.desc;
   desc_base.set_core_count(10);
 
   se::DeviceDescription desc_zero = desc_base;
@@ -857,9 +899,12 @@ TEST(CubSortThunkEmitterDevicelessTest,
   EXPECT_LE(info_incomplete.grid_x, 4 * 10);
 }
 
-TEST(CubSortThunkEmitterDevicelessTest, EmitsValidMultiPortionOnesweepThunks) {
-  ASSERT_OK_AND_ASSIGN(se::DeviceDescription desc,
-                       LoadGpuModelDescription(GpuModel::H100_SXM));
+TEST_P(CubSortDevicelessGpuModelTest, EmitsValidMultiPortionOnesweepThunks) {
+  ASSERT_OK_AND_ASSIGN(CompiledGpuModelTarget target, ResolveTarget());
+  if (!target.desc.has_value()) {
+    GTEST_SKIP() << target.skip_reason;
+  }
+  const se::DeviceDescription& desc = *target.desc;
   // > kCubSortMaxPortionLimit ((1 << 28) - 1) triggers 2-portion Onesweep
   // emission without any test-only planner override.
   constexpr int64_t kNumItems = 300'000'000;
@@ -1219,9 +1264,12 @@ TEST_F(CubSortThunkEmitterTest,
   }
 }
 
-TEST(CubSortThunkEmitterDevicelessTest, InvalidParamsReturnErrors) {
-  ASSERT_OK_AND_ASSIGN(se::DeviceDescription desc,
-                       LoadGpuModelDescription(GpuModel::H100_SXM));
+TEST_P(CubSortDevicelessGpuModelTest, InvalidParamsReturnErrors) {
+  ASSERT_OK_AND_ASSIGN(CompiledGpuModelTarget target, ResolveTarget());
+  if (!target.desc.has_value()) {
+    GTEST_SKIP() << target.skip_reason;
+  }
+  const se::DeviceDescription& desc = *target.desc;
   constexpr int64_t kN = 16384;
   ASSERT_OK_AND_ASSIGN(int64_t pairs_scratch_bytes,
                        ComputeCudaCubSortScratchSize(
@@ -1336,7 +1384,8 @@ TEST(CubSortThunkEmitterDevicelessTest, InvalidParamsReturnErrors) {
                 StatusIs(absl::StatusCode::kInvalidArgument,
                          HasSubstr("scratch buffer")));
   }
-  // Overlapping keys.in / keys.out (violates __restrict__).
+  // Overlapping keys.in / keys.out (out-of-place kernels require non-aliasing
+  // buffers).
   {
     TestCubSortCallSpec p = base_keys_params();
     p.keys.out.slice = p.keys.in.slice;
@@ -1448,11 +1497,17 @@ TEST(CubSortThunkEmitterDevicelessTest, InvalidParamsReturnErrors) {
   }
 }
 
-TEST(CubSortThunkEmitterDevicelessTest,
-     NativeCustomCallHandlerRegisteredForKeysAndPairs) {
+TEST_P(CubSortDevicelessGpuModelTest,
+       NativeCustomCallHandlerRegisteredForKeysAndPairs) {
+  ASSERT_OK_AND_ASSIGN(CompiledGpuModelTarget target, ResolveTarget());
+  if (!target.desc.has_value()) {
+    GTEST_SKIP() << target.skip_reason;
+  }
+  const GpuModel gpu_model = GetParam().gpu_model;
   // Sort keys with a bitcasted input (underlying buffer is s32, logical HLO
-  // operand shape is f32) to verify the handler pairs allocation slices with
-  // logical HLO shapes rather than the defining buffer's shape.
+  // operand shape is f32) and a 0-byte scratch leaf (`u8[0]`) to verify the
+  // handler pairs allocation slices with logical HLO shapes and handles
+  // zero-byte single-tile scratch buffers through BufferAssignment.
   {
     constexpr absl::string_view kKeysHlo = R"hlo(
       HloModule m
@@ -1460,7 +1515,7 @@ TEST(CubSortThunkEmitterDevicelessTest,
       ENTRY main {
         %raw = s32[1024]{0} parameter(0)
         %keys = f32[1024]{0} bitcast(%raw)
-        ROOT %sort = (f32[1024]{0}, u8[10240]{0}) custom-call(%keys),
+        ROOT %sort = (f32[1024]{0}, u8[0]{0}) custom-call(%keys),
             custom_call_target="xla.gpu.ext.cub_sort_keys",
             api_version=API_VERSION_TYPED_FFI,
             backend_config={descending = false, batch_size = 1 : i64}
@@ -1468,7 +1523,7 @@ TEST(CubSortThunkEmitterDevicelessTest,
     )hlo";
     ASSERT_OK_AND_ASSIGN(std::unique_ptr<NativeCustomCallHandlerTester> tester,
                          NativeCustomCallHandlerTester::Create(
-                             kKeysHlo, {.gpu_model = GpuModel::H100_SXM}));
+                             kKeysHlo, {.gpu_model = gpu_model}));
     ASSERT_OK_AND_ASSIGN(ThunkSequence thunks, tester->EmitThunks());
     ASSERT_EQ(thunks.size(), 1);
     const auto* single_tile_thunk =
@@ -1495,7 +1550,7 @@ TEST(CubSortThunkEmitterDevicelessTest,
     )hlo";
     ASSERT_OK_AND_ASSIGN(std::unique_ptr<NativeCustomCallHandlerTester> tester,
                          NativeCustomCallHandlerTester::Create(
-                             kPairsHlo, {.gpu_model = GpuModel::H100_SXM}));
+                             kPairsHlo, {.gpu_model = gpu_model}));
     ASSERT_OK_AND_ASSIGN(ThunkSequence thunks, tester->EmitThunks());
     ASSERT_EQ(thunks.size(), 6);
     std::vector<absl::string_view> kernel_names;
@@ -1529,7 +1584,7 @@ TEST(CubSortThunkEmitterDevicelessTest,
     )hlo";
     ASSERT_OK_AND_ASSIGN(std::unique_ptr<NativeCustomCallHandlerTester> tester,
                          NativeCustomCallHandlerTester::Create(
-                             kSegmentedHlo, {.gpu_model = GpuModel::H100_SXM}));
+                             kSegmentedHlo, {.gpu_model = gpu_model}));
     ASSERT_OK_AND_ASSIGN(ThunkSequence thunks, tester->EmitThunks());
     ASSERT_GE(thunks.size(), 2);
     std::vector<absl::string_view> kernel_names;
@@ -1544,6 +1599,17 @@ TEST(CubSortThunkEmitterDevicelessTest,
                                          "cub_sort_segmented_alt_f32_asc")));
   }
 }
+
+INSTANTIATE_TEST_SUITE_P(
+    GpuModels, CubSortDevicelessGpuModelTest,
+    ::testing::Values(GpuModelTestCase{"A100", GpuModel::A100_SXM_80},
+                      GpuModelTestCase{"A6000", GpuModel::A6000},
+                      GpuModelTestCase{"H100", GpuModel::H100_SXM},
+                      GpuModelTestCase{"B200", GpuModel::B200},
+                      GpuModelTestCase{"GB300", GpuModel::GB300}),
+    [](const ::testing::TestParamInfo<GpuModelTestCase>& info) {
+      return info.param.name;
+    });
 
 TEST(CubSortThunkEmitterDevicelessTest,
      NativeCustomCallRejectsInvalidHloAndNonCuda) {

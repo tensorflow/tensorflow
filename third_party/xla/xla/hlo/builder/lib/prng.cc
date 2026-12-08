@@ -19,6 +19,7 @@ limitations under the License.
 #include <cmath>
 #include <cstdint>
 #include <iterator>
+#include <numbers>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -599,7 +600,7 @@ std::pair<XlaOp, XlaOp> BoxMullerTransform(XlaOp x0, XlaOp x1) {
   // Do not send a really small number to log().
   XlaOp u1 = Max(x0, ScalarLike(x0, 1.0e-7f));
 
-  XlaOp v1 = ScalarLike(x1, 2.0f * M_PI) * x1;
+  XlaOp v1 = ScalarLike(x1, 2.0f * std::numbers::pi) * x1;
   XlaOp u2 = Sqrt(ScalarLike(u1, -2.0f) * Log(u1));
   return {Sin(v1) * u2, Cos(v1) * u2};
 }

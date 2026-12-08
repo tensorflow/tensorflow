@@ -62,9 +62,10 @@ using hlo_sharding_util::GroupedSharding;
 // Generates per-group partitioned hlo based on given grouped sharding.
 PartitionedHlo PerGroupPartitionedHlo(
     PartitionedHlo& phlo, const GroupedSharding& grouped_sharding,
-    SpmdBuilder* b, absl::InlinedVector<std::function<void()>, 3>& clean_ups) {
-  //  Make sure the shardings are in consistent state.
-  phlo = phlo.Reshard(UngroupSharding(grouped_sharding));
+    SpmdBuilder* b, absl::InlinedVector<std::function<void()>, 3>& clean_ups,
+    std::optional<Literal> pad_value = std::nullopt) {
+  // Make sure the shardings are in consistent state.
+  phlo = phlo.Reshard(UngroupSharding(grouped_sharding), std::move(pad_value));
   auto per_group_partitioner_state = CreatePerGroupPartitioningState(
       phlo.state(), grouped_sharding.device_groups, b);
   // Create per-group partitioned hlo, and restore to old sharding of the
@@ -296,6 +297,27 @@ bool IndicesNeedWidenToS64(PrimitiveType indices_type,
     return operand_base_shape.dimensions(dim) > max_val ||
            padded_shape.dimensions(dim) > max_val;
   });
+}
+
+// Widens scatter indices to S64 when widen_if_needed is true and required by
+// the operand shape or sharding, then reshards to target_sharding while
+// padding uneven slots with -1 so padded indices remain out of bounds.
+PartitionedHlo ReshardScatterIndices(PartitionedHlo indices,
+                                     const Shape& operand_base_shape,
+                                     const HloSharding& operand_sharding,
+                                     absl::Span<const int64_t> dims_to_check,
+                                     const HloSharding& target_sharding,
+                                     SpmdBuilder* b,
+                                     bool widen_if_needed = true) {
+  if (widen_if_needed &&
+      IndicesNeedWidenToS64(indices.base_shape().element_type(),
+                            operand_base_shape, operand_sharding,
+                            dims_to_check)) {
+    indices = WidenIndicesToS64(indices, b);
+  }
+  return indices.Reshard(target_sharding,
+                         /*pad_value=*/LiteralUtil::CreateR0(
+                             indices.base_shape().element_type(), -1));
 }
 
 PartitionedHlo ClampGatherIndices(const PartitionedHlo& indices,
@@ -801,14 +823,16 @@ absl::StatusOr<HloInstruction*> PartitionGatherTrivialSlicedOperandDimensions(
                                         indices_max, ComparisonDirection::kGt));
       filter = b->AddInstruction(HloInstruction::CreateBinary(
           filter_shape, HloOpcode::kOr, compare_lt, compare_gt));
-      filter->set_sharding(indices.hlo()->sharding());
-      // Make sure that filter is of the same shape on the index pass-through
-      // dimensions as the partitioned gather output, since we will need to
-      // filter the gather output later.
-      PartitionedHlo pfilter(filter, filter_base_shape, indices.state());
+      // `indices_min` and `indices_max` vary across operand trivial slice
+      // groups, so reshard `filter` to match `pgather` strictly within each
+      // group.
+      filter->set_sharding(indices_grouped.sharding);
+      PartitionedHlo pfilter(
+          filter, GetPerGroupBaseShape(indices_grouped, filter_base_shape),
+          per_group_new_indices.state());
       pfilter =
           pfilter.Reshard(hlo_sharding_util::GatherIndexShardingFromOutput(
-              hlo_sharding_util::UngroupSharding(output_grouped), gather));
+              output_grouped.sharding, gather));
       filter = pfilter.hlo();
 
       if (dnums.index_vector_dim() < indices.num_dimensions()) {
@@ -1183,8 +1207,9 @@ absl::StatusOr<HloInstruction*> PartitionGather(
 absl::Status SpmdPartitioningVisitor::HandleGatherWithoutConflicts(
     HloInstruction* hlo) {
   auto gather = Cast<HloGatherInstruction>(hlo);
-  PartitionedHlo& operand = GetPartitionedHlo(gather->operand(0));
-  PartitionedHlo& indices = GetPartitionedHlo(gather->operand(1));
+  // Bind by value so local clamping or copying does not mutate cached operands.
+  PartitionedHlo operand = GetPartitionedHlo(gather->operand(0));
+  PartitionedHlo indices = GetPartitionedHlo(gather->operand(1));
   if (operand.hlo() == indices.hlo()) {
     indices = MakeACopyAndReturnItsPartitionedHlo(indices, builder());
   }
@@ -1487,7 +1512,10 @@ absl::StatusOr<HloInstruction*> PartitionScatterParallelDimensions(
   for (auto& operand : operands) {
     operand = operand.Reshard(scatter_sharding->operand_sharding);
   }
-  indices = indices.Reshard(scatter_sharding->indices_sharding);
+  indices = ReshardScatterIndices(indices, operands[0].base_shape(),
+                                  operands[0].sharding(), operand_parallel_dims,
+                                  scatter_sharding->indices_sharding, b,
+                                  /*widen_if_needed=*/need_offset);
   HloSharding update_sharding =
       hlo_sharding_util::ScatterUpdateShardingFromIndex(indices.sharding(),
                                                         scatter);
@@ -1516,12 +1544,6 @@ absl::StatusOr<HloInstruction*> PartitionScatterParallelDimensions(
   // and operands we can apply the offsets on the operands on the indices.
   PartitionedHlo new_indices = indices;
   if (need_offset) {
-    if (IndicesNeedWidenToS64(indices.base_shape().element_type(),
-                              operands[0].base_shape(), operands[0].sharding(),
-                              operand_parallel_dims)) {
-      indices = WidenIndicesToS64(indices, b);
-      new_indices = indices;
-    }
     const PrimitiveType index_type = indices.hlo()->shape().element_type();
     std::vector<HloInstruction*> operand_offsets = MakePartitionOffsets(
         operands[0].base_shape(), operands[0].sharding(),
@@ -1579,8 +1601,10 @@ absl::StatusOr<HloInstruction*> PartitionScatterParallelDimensions(
       PerGroupPartitionedHlos(operands, operand_grouped, b, clean_ups);
   std::vector<PartitionedHlo> per_group_updates =
       PerGroupPartitionedHlos(updates, update_grouped, b, clean_ups);
-  PartitionedHlo per_group_new_indices =
-      PerGroupPartitionedHlo(new_indices, new_indices_grouped, b, clean_ups);
+  PartitionedHlo per_group_new_indices = PerGroupPartitionedHlo(
+      new_indices, new_indices_grouped, b, clean_ups,
+      /*pad_value=*/
+      LiteralUtil::CreateR0(new_indices.base_shape().element_type(), -1));
   auto pshape = MaybeGetTuplePerGroupBaseShape(output_grouped, output_shape);
   ABSL_ASSIGN_OR_RETURN(
       HloInstruction * pscatter,
@@ -1718,8 +1742,10 @@ absl::StatusOr<HloInstruction*> PartitionScatterOperandPassthroughDimensions(
         PerGroupPartitionedHlos(operands, operand_grouped, b, clean_ups);
     std::vector<PartitionedHlo> per_group_updates =
         PerGroupPartitionedHlos(updates, update_grouped, b, clean_ups);
-    PartitionedHlo per_group_indices =
-        PerGroupPartitionedHlo(indices, indices_grouped, b, clean_ups);
+    PartitionedHlo per_group_indices = PerGroupPartitionedHlo(
+        indices, indices_grouped, b, clean_ups,
+        /*pad_value=*/
+        LiteralUtil::CreateR0(indices.base_shape().element_type(), -1));
     auto pshape = MaybeGetTuplePerGroupBaseShape(output_grouped, output_shape);
     ABSL_ASSIGN_OR_RETURN(
         HloInstruction * pscatter,
@@ -1927,15 +1953,10 @@ absl::StatusOr<HloInstruction*> PartitionScatterIndexPassthroughDimensions(
               updates[0].sharding(), index_passthrough_dims.output_dims,
               index_passthrough_dims.indices_dims, indices.num_dimensions()),
           &indices_sharding)) {
-    if (IndicesNeedWidenToS64(indices.base_shape().element_type(),
-                              operands[0].base_shape(), operands[0].sharding(),
-                              scatter->scatter_dimension_numbers()
-                                  .scatter_dims_to_operand_dims())) {
-      indices = WidenIndicesToS64(indices, b);
-    }
-    indices = indices.Reshard(indices_sharding,
-                              /*pad_value=*/LiteralUtil::CreateR0(
-                                  indices.base_shape().element_type(), -1));
+    indices = ReshardScatterIndices(
+        indices, operands[0].base_shape(), operands[0].sharding(),
+        scatter->scatter_dimension_numbers().scatter_dims_to_operand_dims(),
+        indices_sharding, b);
   }
 
   HloSharding passthrough_sharding =
@@ -1984,8 +2005,10 @@ absl::StatusOr<HloInstruction*> PartitionScatterIndexPassthroughDimensions(
   std::vector<PartitionedHlo> per_group_new_operands = {new_operand};
   std::vector<PartitionedHlo> per_group_updates = {
       PerGroupPartitionedHlo(updates[0], update_grouped, b, clean_ups)};
-  PartitionedHlo per_group_indices =
-      PerGroupPartitionedHlo(indices, indices_grouped, b, clean_ups);
+  PartitionedHlo per_group_indices = PerGroupPartitionedHlo(
+      indices, indices_grouped, b, clean_ups,
+      /*pad_value=*/
+      LiteralUtil::CreateR0(indices.base_shape().element_type(), -1));
   auto pshape = MaybeGetTuplePerGroupBaseShape(output_grouped, output_shape);
   ABSL_ASSIGN_OR_RETURN(
       HloInstruction * pscatter,
@@ -2087,16 +2110,11 @@ absl::StatusOr<HloInstruction*> PartitionScatterTrivialSlicedOperandDimensions(
           operand_grouped);
     }
     const GroupedSharding& output_grouped = operand_grouped;
-    if (IndicesNeedWidenToS64(indices.base_shape().element_type(),
-                              operands[0].base_shape(), operands[0].sharding(),
-                              dnums.scatter_dims_to_operand_dims())) {
-      indices = WidenIndicesToS64(indices, b);
-    }
     // Reshard indices to its intended sharding before adjusting.
-    indices =
-        indices.Reshard(hlo_sharding_util::UngroupSharding(indices_grouped),
-                        /*pad_value=*/LiteralUtil::CreateR0(
-                            indices.base_shape().element_type(), -1));
+    indices = ReshardScatterIndices(
+        indices, operands[0].base_shape(), operands[0].sharding(),
+        dnums.scatter_dims_to_operand_dims(),
+        hlo_sharding_util::UngroupSharding(indices_grouped), b);
     indices = scatter->indices_are_sorted() ? ClampSorted(operands[0], indices)
                                             : indices;
     HloInstruction* indices_min;
@@ -2113,8 +2131,10 @@ absl::StatusOr<HloInstruction*> PartitionScatterTrivialSlicedOperandDimensions(
         PerGroupPartitionedHlos(operands, operand_grouped, b, clean_ups);
     std::vector<PartitionedHlo> per_group_updates =
         PerGroupPartitionedHlos(updates, update_grouped, b, clean_ups);
-    PartitionedHlo per_group_new_indices =
-        PerGroupPartitionedHlo(new_indices, indices_grouped, b, clean_ups);
+    PartitionedHlo per_group_new_indices = PerGroupPartitionedHlo(
+        new_indices, indices_grouped, b, clean_ups,
+        /*pad_value=*/
+        LiteralUtil::CreateR0(new_indices.base_shape().element_type(), -1));
     auto pshape = MaybeGetTuplePerGroupBaseShape(output_grouped, output_shape);
     ABSL_ASSIGN_OR_RETURN(
         HloInstruction * pscatter,

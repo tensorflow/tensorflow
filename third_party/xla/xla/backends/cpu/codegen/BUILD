@@ -137,6 +137,16 @@ cc_library(
     ],
 )
 
+xla_cc_test(
+    name = "contiguous_section_memory_manager_test",
+    srcs = ["contiguous_section_memory_manager_test.cc"],
+    deps = [
+        ":contiguous_section_memory_manager",
+        "@com_google_googletest//:gtest_main",
+        "@llvm-project//llvm:Support",
+    ],
+)
+
 cc_library(
     name = "cpu_features",
     srcs = ["cpu_features.cc"],
@@ -144,7 +154,6 @@ cc_library(
     deps = [
         "//xla/tsl/platform:logging",
         "@com_google_absl//absl/algorithm:container",
-        "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/strings",
         "@llvm-project//llvm:Support",
@@ -185,7 +194,6 @@ cc_library(
     deps = [
         ":kernel_api_ir_builder",
         ":object_buffer_identifier",
-        ":polynomial_approximations",
         ":target_machine_features",
         "//xla:util",
         "//xla:xla_proto_cc",
@@ -195,7 +203,6 @@ cc_library(
         "//xla/codegen/intrinsic",
         "//xla/codegen/intrinsic:intrinsic_compiler_lib",
         "//xla/service:hlo_module_config",
-        "//xla/service/cpu:backend_config_proto_cc",
         "//xla/service/cpu:cpu_options",
         "//xla/service/cpu:executable_proto_cc",
         "//xla/service/llvm_ir:llvm_util",
@@ -249,7 +256,7 @@ xla_cc_test(
         "//xla:util",
         "//xla/backends/cpu:target_machine_options",
         "//xla/codegen/intrinsic/cpp:_cpp_gen_intrinsics",
-        "//xla/service/cpu:backend_config_proto_cc",
+        "//xla/service/cpu:cpu_options",
         "//xla/service/cpu:test_header_helper",
         "//xla/service/llvm_ir:llvm_util",
         "//xla/tsl/lib/core:status_test_util",
@@ -285,6 +292,7 @@ cc_library(
         "//xla:status_macros",
         "//xla:util",
         "//xla/backends/cpu/codegen/emitters/ir:xla_cpu",
+        "//xla/backends/cpu/codegen/emitters/transforms:lower_standard_to_llvm_pass",
         "//xla/backends/cpu/codegen/emitters/transforms:passes",
         "//xla/backends/cpu/codegen/tiled/transforms:passes",
         "//xla/codegen:device_spec",
@@ -294,13 +302,11 @@ cc_library(
         "//xla/codegen:trace_pass_instrumentation",
         "//xla/codegen/emitters/ir:xla",
         "//xla/codegen/emitters/ir:xla_attrs_inc_gen",
-        "//xla/codegen/emitters/transforms:lower_to_llvm_cpu_pass",
         "//xla/codegen/emitters/transforms:pass_pipelines",
         "//xla/codegen/emitters/transforms:passes",
         "//xla/codegen/xtile/ir:xtile",
         "//xla/codegen/xtile/ir/transforms:passes",
         "//xla/hlo/ir:hlo",
-        "//xla/mlir/tools/mlir_replay/public:compiler_trace_proto_cc",
         "//xla/mlir_hlo",
         "//xla/service:dump",
         "//xla/tsl/framework/mlir:status_scoped_diagnostic_handler",
@@ -417,6 +423,7 @@ xla_cc_test(
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:string_view",
         "@com_google_absl//absl/types:span",
         "@com_google_googletest//:gtest_main",
@@ -441,23 +448,6 @@ cc_library(
         "@com_google_absl//absl/strings:string_view",
         "@com_google_absl//absl/synchronization",
         "@llvm-project//llvm:ExecutionEngine",
-    ],
-)
-
-cc_library(
-    name = "polynomial_approximations",
-    srcs = ["polynomial_approximations.cc"],
-    hdrs = ["polynomial_approximations.h"],
-    deps = [
-        "//xla/codegen/intrinsic:string_interner",
-        "//xla/codegen/intrinsic:vec_name_mangler",
-        "//xla/service/llvm_ir:llvm_util",
-        "//xla/tsl/platform:logging",
-        "@com_google_absl//absl/strings:string_view",
-        "@llvm-project//llvm:Analysis",
-        "@llvm-project//llvm:Core",
-        "@llvm-project//llvm:Support",
-        "@llvm-project//llvm:TransformUtils",
     ],
 )
 
@@ -643,9 +633,12 @@ cc_library(
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:str_format",
         "@com_google_absl//absl/strings:string_view",
+        "@llvm-project//llvm:BinaryFormat",
         "@llvm-project//llvm:ExecutionEngine",
+        "@llvm-project//llvm:Object",
         "@llvm-project//llvm:OrcJIT",
         "@llvm-project//llvm:Support",
+        "@llvm-project//llvm:TargetParser",
         "@llvm-project//llvm:ir_headers",
     ],
 )

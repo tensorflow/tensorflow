@@ -97,9 +97,6 @@ class TransposePlan {
     // Convert doubles into the ef57 extended precision pair-of-floats
     // representation used on TPU.
     kF64ToEf57 = 1,
-
-    // Pack 8-bit integers into sub-byte packed representation.
-    kPackSubbyte = 2,
   };
 
   // Requested contiguity of chunks.
@@ -126,6 +123,10 @@ class TransposePlan {
     std::optional<Striding> input_striding = std::nullopt;
     std::vector<Tiling> output_tiling;
     Transformation transformation = Transformation::kNone;
+    // If set, unpacks sub-byte packed input elements into 1-byte output
+    // elements (zero-extended). Only 1, 2, 4 are supported. Mutually exclusive
+    // with dest_bits_per_element and input_striding.
+    std::optional<int> src_bits_per_element = std::nullopt;
     // If set, controls the subbyte packing ratio. Only 1, 2, 4 is supported.
     // nullopt is equivalent to 8 (no subbyte packing). Packing happens after
     // transpose is complete and packs 8 / dest_bits_per_element adjacent
@@ -210,19 +211,8 @@ class TransposePlan {
   // Returns the number of items of parallel work in the plan.
   int Parallelism() const { return chunk_ops_.size(); }
 
-  bool inner_kernel_is_memcpy() const { return inner_kernel_is_memcpy_; }
-  bool use_fallback_pack() const { return use_fallback_pack_; }
-
  private:
   TransposePlan() = default;
-
-  void ExecuteChunkInternal(int chunk_id, const void* a, void* b,
-                            bool input_is_global, bool output_is_global) const;
-
-  void ExecuteInternal(
-      const void* a, void* b,
-      std::optional<absl::FunctionRef<void(std::function<void()>)>>
-          schedule_work) const;
 
   // Size of each element in bytes.
   int64_t elem_size_in_bytes_ = 0;
@@ -267,15 +257,6 @@ class TransposePlan {
   // Maximum per-chunk scratch buffer size in bytes (64-byte aligned). 0 means
   // no scratch buffer is required.
   int64_t scratch_size_ = 0;
-
-  int bits_per_element_ = 0;
-  // If the inner dim is not divisible by the packing ratio, we cannot
-  // pack into the destination in parallel, so we fallback to transposing
-  // into a temporary buffer and then packing into the destination.
-  bool use_fallback_pack_ = false;
-  bool inner_kernel_is_memcpy_ = false;
-
-  std::optional<uint8_t> tile_padding_;
 };
 
 struct TransposePlanCacheKey {
@@ -289,12 +270,13 @@ struct TransposePlanCacheKey {
   std::optional<absl::InlinedVector<int64_t, 4>> input_striding;
   absl::InlinedVector<absl::InlinedVector<int64_t, 4>, 2> output_tiling;
   TransposePlan::Transformation transformation;
+  std::optional<int> src_bits_per_element;
   std::optional<int> dest_bits_per_element;
   int num_threads;
   TransposePlan::ChunkContiguity chunk_contiguity;
   std::optional<uint8_t> tile_padding;
 
-  bool operator==(const TransposePlanCacheKey& other) const;
+  bool operator==(const TransposePlanCacheKey& other) const = default;
 };
 
 template <typename H>

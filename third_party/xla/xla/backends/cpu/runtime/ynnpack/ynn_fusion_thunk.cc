@@ -18,6 +18,7 @@ limitations under the License.
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <utility>
 #include <vector>
@@ -26,7 +27,6 @@ limitations under the License.
 #include "absl/algorithm/container.h"
 #include "absl/base/no_destructor.h"
 #include "absl/container/inlined_vector.h"
-#include "absl/functional/bind_front.h"
 #include "absl/functional/function_ref.h"
 #include "absl/log/check.h"
 #include "absl/memory/memory.h"
@@ -251,7 +251,7 @@ YnnFusionThunk::YnnFusionThunk(Options options, Info info,
       results_(std::move(results)),
       builder_(std::move(builder)),
       ynn_executable_pool_(
-          absl::bind_front(&YnnFusionThunk::CreateYnnExecutable, this)) {}
+          std::bind_front(&YnnFusionThunk::CreateYnnExecutable, this)) {}
 
 YnnFusionThunk::YnnFusionThunk(Options options, Info info,
                                const HloInstruction* hlo,
@@ -268,7 +268,7 @@ YnnFusionThunk::YnnFusionThunk(Options options, Info info,
       captured_arguments_ids_(captured_arguments_ids.begin(),
                               captured_arguments_ids.end()),
       ynn_executable_pool_(
-          absl::bind_front(&YnnFusionThunk::CreateYnnExecutable, this)) {}
+          std::bind_front(&YnnFusionThunk::CreateYnnExecutable, this)) {}
 
 YnnFusionThunk::~YnnFusionThunk() = default;
 

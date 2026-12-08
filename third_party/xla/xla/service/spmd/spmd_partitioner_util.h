@@ -144,6 +144,18 @@ HloInstruction* CreateOne(const Shape& shape, T* b) {
   return CreateConstantBase(shape, /*unused*/ Literal(), b, one);
 }
 
+// Creates a scalar constant instruction with value if provided, or zero of
+// element_type otherwise.
+template <typename T>
+  requires IsCompOrCompBuilder<T>
+HloInstruction* CreatePadValueOrZero(PrimitiveType element_type,
+                                     const std::optional<Literal>& value,
+                                     T* b) {
+  const Shape padding_shape = ShapeUtil::MakeScalarShape(element_type);
+  return value.has_value() ? CreateConstant(padding_shape, value->Clone(), b)
+                           : CreateZero(padding_shape, b);
+}
+
 template <typename NativeT, typename T>
   requires IsCompOrCompBuilder<T>
 HloInstruction* CreateR0WithType(PrimitiveType type, NativeT value, T* b) {
@@ -269,11 +281,8 @@ HloInstruction* PadToShape(HloInstruction* hlo, const Shape& padded_shape, T* b,
     padding_config_dim->set_edge_padding_high(padded_shape.dimensions(i) -
                                               hlo->shape().dimensions(i));
   }
-  const Shape padding_shape =
-      ShapeUtil::MakeScalarShape(hlo->shape().element_type());
   HloInstruction* padding =
-      value.has_value() ? CreateConstant(padding_shape, std::move(*value), b)
-                        : CreateZero(padding_shape, b);
+      CreatePadValueOrZero(hlo->shape().element_type(), value, b);
   return b->AddInstruction(
       HloInstruction::CreatePad(padded_shape, hlo, padding, padding_config));
 }
@@ -545,7 +554,8 @@ std::optional<HloInstruction*> PadFromPartialReplicateShape(
     const HloSharding& src_sharding, const HloSharding& dst_sharding,
     absl::Span<const int64_t> expand_tile_dims,
     const SPMDCollectiveOpsCreator& collective_ops_creator,
-    int64_t* next_channel_id, HloInstruction* partition_id, SpmdBuilder* b);
+    int64_t* next_channel_id, HloInstruction* partition_id, SpmdBuilder* b,
+    const std::optional<Literal>& pad_value = std::nullopt);
 
 // Get the compatible sharding from a partial replicate sharding to a desired
 // target tiled sharding.
@@ -569,7 +579,8 @@ std::optional<HloInstruction*> TileToPartialReplicateHaloExchange(
     const HloSharding& src_sharding, const HloSharding& dst_sharding,
     absl::Span<const int64_t> replicate_dims,
     const SPMDCollectiveOpsCreator& collective_ops_creator,
-    int64_t* next_channel_id, HloInstruction* partition_id, SpmdBuilder* b);
+    int64_t* next_channel_id, HloInstruction* partition_id, SpmdBuilder* b,
+    const std::optional<Literal>& pad_value = std::nullopt);
 
 // Finds a list of dimensions that can be grouped on such that it will have the
 // specified device groups. Group order and dimension order are ignored.
@@ -597,11 +608,31 @@ GatherScatterOperandsShardedAcrossParallelDims(
 
 // Pattern rewrite preprocessing utilities.
 
-// Returns rotate_amount if the concat(lhs, rhs) is equivalent to rotating the
-// elements along the concat dimension to the right by rotate_amount, where the
-// input of rotation is the shard operand of lhs and rhs. Returns std::nullopt
-// if the pattern is not found.
-std::optional<int64_t> FindRotateRightPattern(const HloInstruction* concat);
+// Describes the right-rotate pattern for a tensor in `dim` with `amount`.
+// This can be either a shuffle or a concat pattern. If it's a shuffle,
+// `rotate_dim_idx` specifies the index in shuffle->dimensions()/shifts() that
+// corresponds to `dim`. If it's a concat, `rotate_dim_idx` is -1.
+struct RotateRightPatternMatch {
+  int64_t dim;
+  int64_t amount;
+  int64_t rotate_dim_idx;
+};
+
+// Returns a match if inst is either:
+// - a rotate-mode shuffle with a sharded dimension.
+// - a concat(lhs, rhs) pattern equivalent to rotating elements along
+//   the (sharded) concat dimension to the right.
+// Returns std::nullopt otherwise.
+std::optional<RotateRightPatternMatch> FindRotateRightPattern(
+    const HloInstruction* inst);
+
+// Pops the (dim, shift) entry at rotate_dim_idx in shuffle_inst in-place.
+// shuffle_inst must be a shuffle in rotate mode. Returns shuffle_inst if
+// dimensions remain, or replaces uses of shuffle_inst with its operand(0),
+// removes shuffle_inst, and returns operand(0) when the last dimension is
+// popped.
+absl::StatusOr<HloInstruction*> PopRotateDimension(HloInstruction* shuffle_inst,
+                                                   int64_t rotate_dim_idx);
 
 // Describes the pad with wrap pattern.
 struct PadWithWrapPattern {
@@ -867,7 +898,8 @@ absl::StatusOr<std::pair<int64_t, int64_t>> EvaluatePartitionCost(
   auto comp_env =
       std::make_unique<CompilationEnvironments>(module->comp_envs());
   // Create a fake module and run partitioning with this fake module later.
-  HloModule fake_module("fake_module", module->config(), std::move(comp_env));
+  HloModule fake_module("fake_module", module->shared_config(),
+                        std::move(comp_env));
   auto temp_b = HloComputation::Builder("temp_entry");
   auto temp_p = temp_b.AddInstruction(HloInstruction::CreateParameter(
       0, ShapeUtil::MakeShape(F32, {}), "input"));

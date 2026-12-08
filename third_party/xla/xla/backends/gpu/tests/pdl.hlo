@@ -1,5 +1,5 @@
-// RUN: hlo-opt %s --xla_gpu_enable_pdl --xla_gpu_enable_pdl_launch --platform=gpu --stage=llvm-before-optimizations --split-input-file --xla_gpu_target_config_filename=%S/../target_config/specs/a100_pcie_80.txtpb | FileCheck %s
-// RUN: hlo-opt %s --xla_gpu_enable_pdl --xla_gpu_enable_pdl_launch --platform=gpu --stage=llvm-before-optimizations --split-input-file --xla_gpu_target_config_filename=%S/../target_config/specs/h100_sxm.txtpb | FileCheck %s  --check-prefixes=CHECK-SM90
+// RUN: hlo-opt %s --xla_gpu_enable_pdl --xla_gpu_enable_pdl_launch --xla_gpu_experimental_temp_buffer_mode=TEMPS_MAY_SHARE_OUTPUTS --platform=gpu --stage=llvm-before-optimizations --split-input-file --xla_gpu_target_config_filename=%S/../target_config/specs/a100_pcie_80.txtpb | FileCheck %s
+// RUN: hlo-opt %s --xla_gpu_enable_pdl --xla_gpu_enable_pdl_launch --xla_gpu_experimental_temp_buffer_mode=TEMPS_MAY_SHARE_OUTPUTS --platform=gpu --stage=llvm-before-optimizations --split-input-file --xla_gpu_target_config_filename=%S/../target_config/specs/h100_sxm.txtpb | FileCheck %s  --check-prefixes=CHECK-SM90
 
 // CHECK-LABEL: wrapped_exponential
 // CHECK-SM90: call void @llvm.nvvm.griddepcontrol.wait

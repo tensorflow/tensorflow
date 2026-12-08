@@ -129,6 +129,67 @@ TEST(DebugOptions, CommandBufferUpdateModesParseFromFlags) {
   }
 }
 
+TEST(DebugOptions, TempBufferModeDefaultsToIsolateTempsFromNonDonatedOutputs) {
+  EXPECT_EQ(DefaultDebugOptionsIgnoringFlags()
+                .xla_gpu_experimental_temp_buffer_mode(),
+            DebugOptions::ISOLATE_TEMPS_FROM_NON_DONATED_OUTPUTS);
+}
+
+struct TempBufferModeFlagTestParam {
+  std::string name;
+  std::string flag_value;
+  DebugOptions::TempBufferMode expected;
+};
+
+class TempBufferModeFlagTest
+    : public ::testing::TestWithParam<TempBufferModeFlagTestParam> {};
+
+TEST_P(TempBufferModeFlagTest, ParsesFromFlags) {
+  int* pargc;
+  std::vector<char*>* pargv;
+  ResetFlagsFromEnvForTesting("XLA_FLAGS", &pargc, &pargv);
+  std::string flag =
+      "--xla_gpu_experimental_temp_buffer_mode=" + GetParam().flag_value;
+  tsl::setenv("XLA_FLAGS", flag.c_str(), 1);
+
+  DebugOptions proto_options;
+  DebugOptions options = GetDebugOptionsFromProtoAndFlags(&proto_options);
+
+  EXPECT_EQ(options.xla_gpu_experimental_temp_buffer_mode(),
+            GetParam().expected);
+  tsl::unsetenv("XLA_FLAGS");
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    DebugOptions, TempBufferModeFlagTest,
+    ::testing::Values(
+        TempBufferModeFlagTestParam{"TempsMayShareOutputs",
+                                    "TEMPS_MAY_SHARE_OUTPUTS",
+                                    DebugOptions::TEMPS_MAY_SHARE_OUTPUTS},
+        TempBufferModeFlagTestParam{
+            "IsolateTempsFromAllOutputs", "ISOLATE_TEMPS_FROM_ALL_OUTPUTS",
+            DebugOptions::ISOLATE_TEMPS_FROM_ALL_OUTPUTS},
+        TempBufferModeFlagTestParam{
+            "IsolateTempsFromNonDonatedOutputs",
+            "ISOLATE_TEMPS_FROM_NON_DONATED_OUTPUTS",
+            DebugOptions::ISOLATE_TEMPS_FROM_NON_DONATED_OUTPUTS},
+        TempBufferModeFlagTestParam{
+            "IsolateTempsFromNonDonatedOutputsLowercase",
+            "isolate_temps_from_non_donated_outputs",
+            DebugOptions::ISOLATE_TEMPS_FROM_NON_DONATED_OUTPUTS}),
+    [](const ::testing::TestParamInfo<TempBufferModeFlagTestParam>& info) {
+      return info.param.name;
+    });
+
+TEST(DebugOptions, TempBufferModeUnspecifiedRejectedByFlags) {
+  DebugOptions opts = DefaultDebugOptionsIgnoringFlags();
+  std::vector<tsl::Flag> flags;
+  MakeDebugOptionsFlags(&flags, &opts);
+  std::vector<std::string> args = {
+      "--xla_gpu_experimental_temp_buffer_mode=TEMP_BUFFER_MODE_UNSPECIFIED"};
+  EXPECT_FALSE(tsl::Flags::Parse(args, flags));
+}
+
 TEST(DebugOptions, RemovedCommandBufferUpdateModesRejectedByTextProto) {
   for (const char* name : {"DYNAMIC_ALLOCATE", "VMM_PERSISTENT_TEMP",
                            "NEVER_UPDATE", "CAPTURE_CMD_NEVER_UPDATE"}) {

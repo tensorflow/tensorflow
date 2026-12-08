@@ -55,6 +55,11 @@ cc_library(
     ],
 )
 
+cc_library(
+    name = "intrinsic_list",
+    hdrs = ["intrinsic_list.inc"],
+)
+
 xla_cc_test(
     name = "intrinsic_test",
     srcs = ["intrinsic_test.cc"],
@@ -70,6 +75,43 @@ xla_cc_test(
 )
 
 cc_library(
+    name = "fpext",
+    srcs = ["fpext.cc"],
+    hdrs = ["fpext.h"],
+    deps = [
+        ":intrinsic",
+        ":type",
+        "//xla:shape_util",
+        "//xla:util",
+        "//xla:xla_data_proto_cc",
+        "@com_google_absl//absl/log:check",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings:string_view",
+        "@llvm-project//llvm:Support",
+        "@llvm-project//llvm:ir_headers",
+    ],
+)
+
+xla_cc_test(
+    name = "fpext_test",
+    srcs = ["fpext_test.cc"],
+    deps = [
+        ":fpext",
+        ":simple_jit_runner",
+        ":type",
+        "//xla:types",
+        "//xla:xla_data_proto_cc",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_googletest//:gtest_main",
+        "@llvm-project//llvm:ir_headers",
+    ],
+)
+
+cc_library(
     name = "fptrunc",
     srcs = ["fptrunc.cc"],
     hdrs = ["fptrunc.h"],
@@ -79,10 +121,6 @@ cc_library(
         "//xla:shape_util",
         "//xla:util",
         "//xla:xla_data_proto_cc",
-        "//xla/service/llvm_ir:llvm_util",
-        "//xla/tsl/platform:errors",
-        "//xla/tsl/platform:statusor",
-        "@com_google_absl//absl/log",
         "@com_google_absl//absl/log:check",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_macros",
@@ -98,43 +136,17 @@ xla_cc_test(
     srcs = ["fptrunc_test.cc"],
     deps = [
         ":fptrunc",
+        ":intrinsic_compiler_lib",
         ":simple_jit_runner",
         ":type",
+        "//xla:types",
         "//xla:xla_data_proto_cc",
-        "@com_google_googletest//:gtest_main",
-        "@llvm-project//llvm:Support",
-        "@llvm-project//llvm:Target",
-        "@llvm-project//llvm:ir_headers",
-    ],
-)
-
-cc_library(
-    name = "ldexp",
-    srcs = ["ldexp.cc"],
-    hdrs = ["ldexp.h"],
-    deps = [
-        ":intrinsic",
-        "//xla:xla_data_proto_cc",
-        "@com_google_absl//absl/log:check",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
-        "@llvm-project//llvm:Core",  # buildcleaner: keep
-        "@llvm-project//llvm:Support",
-        "@llvm-project//llvm:ir_headers",
-    ],
-)
-
-xla_cc_test(
-    name = "ldexp_test",
-    srcs = ["ldexp_test.cc"],
-    deps = [
-        ":intrinsic",
-        ":ldexp",
-        ":simple_jit_runner",
-        ":test_matchers",
-        "//xla:xla_data_proto_cc",
         "@com_google_googletest//:gtest_main",
-        "@llvm-project//llvm:OrcJIT",
+        "@llvm-project//llvm:Support",
         "@llvm-project//llvm:ir_headers",
     ],
 )
@@ -227,7 +239,10 @@ xla_cc_test(
 cc_library(
     name = "string_interner",
     hdrs = ["string_interner.h"],
-    deps = ["@com_google_absl//absl/strings:string_view"],
+    deps = [
+        "@com_google_absl//absl/container:node_hash_set",
+        "@com_google_absl//absl/strings:string_view",
+    ],
 )
 
 cc_library(
@@ -259,78 +274,6 @@ xla_cc_test(
         "@com_google_absl//absl/strings:string_view",
         "@com_google_googletest//:gtest_main",
         "@llvm-project//llvm:Support",
-        "@llvm-project//llvm:ir_headers",
-    ],
-)
-
-cc_library(
-    name = "exp",
-    srcs = ["exp.cc"],
-    hdrs = ["exp.h"],
-    deps = [
-        ":intrinsic",
-        ":ldexp",
-        "//xla:xla_data_proto_cc",
-        "@com_google_absl//absl/log:check",
-        "@com_google_absl//absl/status:statusor",
-        "@com_google_absl//absl/strings",
-        "@llvm-project//llvm:Analysis",
-        "@llvm-project//llvm:Core",  # buildcleaner: keep
-        "@llvm-project//llvm:ExecutionEngine",
-        "@llvm-project//llvm:IPO",
-        "@llvm-project//llvm:OrcJIT",
-        "@llvm-project//llvm:Passes",
-        "@llvm-project//llvm:Support",
-        "@llvm-project//llvm:Target",
-        "@llvm-project//llvm:TransformUtils",
-        "@llvm-project//llvm:ir_headers",
-    ],
-)
-
-cc_library(
-    name = "log1p",
-    srcs = ["log1p.cc"],
-    hdrs = ["log1p.h"],
-    deps = [
-        ":intrinsic",
-        "//xla:xla_data_proto_cc",
-        "//xla/service/llvm_ir:llvm_util",
-        "@com_google_absl//absl/log:check",
-        "@com_google_absl//absl/status:statusor",
-        "@com_google_absl//absl/strings",
-        "@com_google_absl//absl/types:span",
-        "@llvm-project//llvm:Support",
-        "@llvm-project//llvm:ir_headers",
-    ],
-)
-
-xla_cc_test(
-    name = "log1p_test",
-    srcs = ["log1p_test.cc"],
-    deps = [
-        ":intrinsic",
-        ":log1p",
-        ":simple_jit_runner",
-        ":test_matchers",
-        "//xla:xla_data_proto_cc",
-        "@com_google_googletest//:gtest_main",
-        "@llvm-project//llvm:OrcJIT",
-        "@llvm-project//llvm:ir_headers",
-    ],
-)
-
-xla_cc_test(
-    name = "exp_test",
-    srcs = ["exp_test.cc"],
-    deps = [
-        ":exp",
-        ":intrinsic",
-        ":ldexp",
-        ":simple_jit_runner",
-        ":test_matchers",
-        "//xla:xla_data_proto_cc",
-        "@com_google_googletest//:gtest_main",
-        "@llvm-project//llvm:OrcJIT",
         "@llvm-project//llvm:ir_headers",
     ],
 )

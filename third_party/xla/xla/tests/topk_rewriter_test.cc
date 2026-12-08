@@ -30,11 +30,15 @@ limitations under the License.
 #include "absl/log/log.h"
 #include "absl/status/status_matchers.h"
 #include "absl/strings/str_cat.h"
+#include "absl/strings/string_view.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_opcode.h"
+#include "xla/hlo/pass/hlo_pass_interface.h"
+#include "xla/hlo/pass/hlo_pass_options.h"
+#include "xla/hlo/pass/hlo_pass_registry.h"
 #include "xla/hlo/testlib/pattern_matcher_gmock.h"
 #include "xla/hlo/transforms/simplifiers/hlo_cse.h"
 #include "xla/hlo/transforms/simplifiers/hlo_dce.h"
@@ -54,7 +58,51 @@ namespace {
 
 namespace op = xla::testing::opcode_matchers;
 
-class TopkRewriterTest : public HloInterpreterReferenceMixin<HloTestBase> {};
+class TopkRewriterTest : public HloInterpreterReferenceMixin<HloTestBase> {
+ protected:
+  void ExpectSingleSort(
+      const HloModule* module,
+      const std::vector<PrimitiveType>& expected_operand_types,
+      std::optional<bool> expected_is_stable = std::nullopt) {
+    std::vector<HloInstruction*> sorts =
+        FindInstructions(module, HloOpcode::kSort);
+    ASSERT_EQ(sorts.size(), 1);
+    const auto* sort = Cast<HloSortInstruction>(sorts[0]);
+    std::vector<PrimitiveType> actual_operand_types;
+    actual_operand_types.reserve(sort->operand_count());
+    for (const HloInstruction* operand : sort->operands()) {
+      actual_operand_types.push_back(operand->shape().element_type());
+    }
+    EXPECT_EQ(actual_operand_types, expected_operand_types);
+    if (expected_is_stable.has_value()) {
+      EXPECT_EQ(sort->is_stable(), *expected_is_stable);
+    }
+  }
+
+  void DecomposeAndExpectSingleSort(
+      HloModule* module, TopkDecomposer::Options options,
+      const std::vector<PrimitiveType>& expected_operand_types,
+      std::optional<bool> expected_is_stable = std::nullopt) {
+    ASSERT_OK_AND_ASSIGN(bool changed,
+                         TopkDecomposer(std::move(options)).Run(module));
+    EXPECT_TRUE(changed);
+    ASSERT_OK(HloDCE().Run(module).status());
+    ASSERT_OK(TupleSimplifier().Run(module).status());
+    ASSERT_OK(verifier().Run(module).status());
+    ExpectSingleSort(module, expected_operand_types, expected_is_stable);
+  }
+
+  void DecomposeAndExpectSingleSort(
+      absl::string_view hlo_string,
+      const std::vector<PrimitiveType>& expected_operand_types,
+      std::optional<bool> expected_is_stable = std::nullopt,
+      TopkDecomposer::Options options = {}) {
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         ParseAndReturnVerifiedModule(hlo_string));
+    DecomposeAndExpectSingleSort(module.get(), std::move(options),
+                                 expected_operand_types, expected_is_stable);
+  }
+};
 
 std::string getComparator() {
   return R"(
@@ -1390,6 +1438,355 @@ ENTRY cluster {
       }
     }
   }
+}
+
+TEST_F(TopkRewriterTest, RewriteBroadcastScalarXorComparator) {
+  const std::string hlo_string = R"(
+HloModule module
+%compare {
+  %p.1.lhs = s32[] parameter(2)
+  %p.1.rhs = s32[] parameter(3)
+  %p.0.lhs = bf16[] parameter(0)
+  %lhs_s16 = s16[] bitcast-convert(bf16[] %p.0.lhs)
+  %zero = s16[] constant(0)
+  %zero_bcast = s16[] broadcast(s16[] %zero), dimensions={}
+  %max = s16[] constant(32767)
+  %max_bcast = s16[] broadcast(s16[] %max), dimensions={}
+  %lhs_neg = pred[] compare(s16[] %lhs_s16, s16[] %zero_bcast), direction=LT
+  %lhs_flip = s16[] xor(s16[] %max_bcast, s16[] %lhs_s16)
+  %lhs_key = s16[] select(pred[] %lhs_neg, s16[] %lhs_flip, s16[] %lhs_s16)
+  %p.0.rhs = bf16[] parameter(1)
+  %rhs_s16 = s16[] bitcast-convert(bf16[] %p.0.rhs)
+  %rhs_neg = pred[] compare(s16[] %rhs_s16, s16[] %zero_bcast), direction=LT
+  %rhs_flip = s16[] xor(s16[] %max_bcast, s16[] %rhs_s16)
+  %rhs_key = s16[] select(pred[] %rhs_neg, s16[] %rhs_flip, s16[] %rhs_s16)
+  ROOT %cmp = pred[] compare(s16[] %lhs_key, s16[] %rhs_key), direction=GT
+}
+ENTRY cluster {
+  %arg = bf16[3,8,1024] parameter(0)
+  %iota = s32[3,8,1024] iota(), iota_dimension=2
+  %sort = (bf16[3,8,1024], s32[3,8,1024]) sort(%arg, %iota),
+    dimensions={2}, is_stable=true, to_apply=%compare
+  %gte.0 = bf16[3,8,1024] get-tuple-element(%sort), index=0
+  %slice.0 = bf16[3,8,5] slice(%gte.0), slice={[0:3], [0:8], [0:5]}
+  %gte.1 = s32[3,8,1024] get-tuple-element(%sort), index=1
+  %slice.1 = s32[3,8,5] slice(%gte.1), slice={[0:3], [0:8], [0:5]}
+  ROOT %tuple = (bf16[3,8,5], s32[3,8,5]) tuple(%slice.0, %slice.1)
+})";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(hlo_string));
+  TopkRewriter rewriter(
+      [](const HloSortInstruction*, int64_t) { return true; });
+  ASSERT_OK_AND_ASSIGN(bool changed, rewriter.Run(module.get()));
+  EXPECT_TRUE(changed);
+}
+
+TEST_F(TopkRewriterTest, NoRewriteFalseSelectDefaultComparator) {
+  const std::string hlo_string = R"(
+HloModule module
+%compare {
+  %p.1.lhs = s32[] parameter(2)
+  %p.1.rhs = s32[] parameter(3)
+  %c_false = pred[] constant(false)
+  %bcast_false = pred[] broadcast(pred[] %c_false), dimensions={}
+  %p.0.lhs = f32[] parameter(0)
+  %p.0.rhs = f32[] parameter(1)
+  %cmp = pred[] compare(f32[] %p.0.lhs, f32[] %p.0.rhs), direction=GT, order=TOTAL
+  ROOT %sel = pred[] select(pred[] %bcast_false, pred[] %cmp, pred[] %bcast_false)
+}
+ENTRY cluster {
+  %arg = f32[3,8,1024] parameter(0)
+  %iota = s32[3,8,1024] iota(), iota_dimension=2
+  %sort = (f32[3,8,1024], s32[3,8,1024]) sort(%arg, %iota),
+    dimensions={2}, is_stable=true, to_apply=%compare
+  %gte.0 = f32[3,8,1024] get-tuple-element(%sort), index=0
+  %slice.0 = f32[3,8,5] slice(%gte.0), slice={[0:3], [0:8], [0:5]}
+  %gte.1 = s32[3,8,1024] get-tuple-element(%sort), index=1
+  %slice.1 = s32[3,8,5] slice(%gte.1), slice={[0:3], [0:8], [0:5]}
+  ROOT %tuple = (f32[3,8,5], s32[3,8,5]) tuple(%slice.0, %slice.1)
+})";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(hlo_string));
+  TopkRewriter rewriter(
+      [](const HloSortInstruction*, int64_t) { return true; });
+  ASSERT_OK_AND_ASSIGN(bool changed, rewriter.Run(module.get()));
+  EXPECT_FALSE(changed);
+}
+
+struct Bf16TopKCustomCallSpec {
+  std::string input_shape = "bf16[8,1024]";
+  std::string values_shape = "bf16[8,16]";
+  std::string indices_shape = "s32[8,16]";
+  std::string direction = "GT";
+  std::string comparator_order = "TOTAL";
+  bool comparator_has_index_params = true;
+  std::optional<std::string> backend_config =
+      R"({is_stable = true, order = "TOTAL"})";
+  bool value_only_user = false;
+};
+
+std::string BuildBf16TopKCustomCallHlo(
+    const Bf16TopKCustomCallSpec& spec = {}) {
+  std::string comparator = absl::StrCat(
+      "%compare {\n"
+      "  %p0 = bf16[] parameter(0)\n"
+      "  %p1 = bf16[] parameter(1)\n",
+      spec.comparator_has_index_params ? "  %p2 = s32[] parameter(2)\n"
+                                         "  %p3 = s32[] parameter(3)\n"
+                                       : "",
+      "  ROOT %cmp = pred[] compare(%p0, %p1), direction=", spec.direction,
+      ", order=", spec.comparator_order, "\n}\n");
+  std::string backend_config_attr;
+  if (spec.backend_config.has_value()) {
+    std::string escaped;
+    escaped.reserve(spec.backend_config->size());
+    for (char c : *spec.backend_config) {
+      if (c == '"' || c == '\\') {
+        escaped.push_back('\\');
+      }
+      escaped.push_back(c);
+    }
+    backend_config_attr =
+        absl::StrCat(",\n    backend_config=\"", escaped, "\"");
+  }
+  if (spec.value_only_user) {
+    return absl::StrCat(
+        "HloModule m\n", comparator,
+        "ENTRY cluster {\n"
+        "  %arg = ",
+        spec.input_shape,
+        " parameter(0)\n"
+        "  %cc = (",
+        spec.values_shape, ", ", spec.indices_shape,
+        ") custom-call(%arg),\n"
+        "    custom_call_target=\"TopK\", called_computations={%compare}",
+        backend_config_attr,
+        "\n"
+        "  ROOT %values = ",
+        spec.values_shape,
+        " get-tuple-element(%cc), index=0\n"
+        "}\n");
+  }
+  return absl::StrCat(
+      "HloModule m\n", comparator,
+      "ENTRY cluster {\n"
+      "  %arg = ",
+      spec.input_shape,
+      " parameter(0)\n"
+      "  ROOT %cc = (",
+      spec.values_shape, ", ", spec.indices_shape,
+      ") custom-call(%arg),\n"
+      "    custom_call_target=\"TopK\", called_computations={%compare}",
+      backend_config_attr,
+      "\n"
+      "}\n");
+}
+
+struct Bf16TopKCustomCallTestCase {
+  std::string name;
+  Bf16TopKCustomCallSpec spec;
+};
+
+std::string Bf16TopKCustomCallTestName(
+    const ::testing::TestParamInfo<Bf16TopKCustomCallTestCase>& info) {
+  return info.param.name;
+}
+
+class TopKCustomCallPackedBf16Test
+    : public TopkRewriterTest,
+      public ::testing::WithParamInterface<Bf16TopKCustomCallTestCase> {};
+
+TEST_P(TopKCustomCallPackedBf16Test, DecomposesToPackedS32Sort) {
+  DecomposeAndExpectSingleSort(BuildBf16TopKCustomCallHlo(GetParam().spec),
+                               {S32}, /*expected_is_stable=*/false);
+}
+
+INSTANTIATE_TEST_SUITE_P(TopKCustomCallPackedBf16, TopKCustomCallPackedBf16Test,
+                         ::testing::Values(
+                             Bf16TopKCustomCallTestCase{
+                                 .name = "Basic2dTotal",
+                                 .spec = {
+                                     .input_shape = "bf16[10,16]{0,1}",
+                                     .values_shape = "bf16[10,4]{0,1}",
+                                     .indices_shape = "s32[10,4]{0,1}",
+                                 },
+                             },
+                             Bf16TopKCustomCallTestCase{
+                                 .name = "BoundaryN65535",
+                                 .spec = {
+                                     .input_shape = "bf16[1,65535]",
+                                     .values_shape = "bf16[1,4]",
+                                     .indices_shape = "s32[1,4]",
+                                 },
+                             },
+                             Bf16TopKCustomCallTestCase{
+                                 .name = "ValueOnlyFourParamComparator",
+                                 .spec = {.value_only_user = true},
+                             }),
+                         Bf16TopKCustomCallTestName);
+
+class TopKCustomCallPackedBf16FallbackTest
+    : public TopkRewriterTest,
+      public ::testing::WithParamInterface<Bf16TopKCustomCallTestCase> {};
+
+TEST_P(TopKCustomCallPackedBf16FallbackTest, FallsBackToTwoOperandSort) {
+  DecomposeAndExpectSingleSort(BuildBf16TopKCustomCallHlo(GetParam().spec),
+                               {BF16, S32});
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    TopKCustomCallPackedBf16Fallback, TopKCustomCallPackedBf16FallbackTest,
+    ::testing::Values(
+        Bf16TopKCustomCallTestCase{
+            .name = "N65536",
+            .spec = {
+                .input_shape = "bf16[1,65536]",
+                .values_shape = "bf16[1,4]",
+                .indices_shape = "s32[1,4]",
+            },
+        },
+        Bf16TopKCustomCallTestCase{
+            .name = "PartialBackendConfigTotalComparator",
+            .spec = {
+                .backend_config = R"({is_stable = true, order = "PARTIAL"})",
+            },
+        },
+        Bf16TopKCustomCallTestCase{
+            .name = "PartialComparatorOmittedBackendConfig",
+            .spec = {
+                .comparator_order = "PARTIAL",
+                .backend_config = std::nullopt,
+            },
+        },
+        Bf16TopKCustomCallTestCase{
+            .name = "AscendingComparator",
+            .spec = {.direction = "LT"},
+        }),
+    Bf16TopKCustomCallTestName);
+
+TEST_F(TopkRewriterTest, TopKCustomCallDecompositionValueOnlyTwoParamFallback) {
+  DecomposeAndExpectSingleSort(BuildBf16TopKCustomCallHlo({
+                                   .comparator_has_index_params = false,
+                                   .value_only_user = true,
+                               }),
+                               {BF16}, /*expected_is_stable=*/true);
+}
+
+TEST_F(TopkRewriterTest, TopKCustomCallDecompositionPackedBf16Equivalent) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(BuildBf16TopKCustomCallHlo({
+                           .input_shape = "bf16[4,256]",
+                           .values_shape = "bf16[4,16]",
+                           .indices_shape = "s32[4,16]",
+                       })));
+  auto reference_fallback = [&](HloModule* m) {
+    DecomposeAndExpectSingleSort(
+        m, TopkDecomposer::Options{.enable_packed_bf16_sort = false},
+        {BF16, S32}, /*expected_is_stable=*/true);
+  };
+  auto test_packed = [&](HloModule* m) {
+    DecomposeAndExpectSingleSort(m, TopkDecomposer::Options{}, {S32},
+                                 /*expected_is_stable=*/false);
+  };
+  EXPECT_TRUE(RunAndCompareNoHloPasses(std::move(module), std::nullopt,
+                                       reference_fallback, test_packed));
+}
+
+TEST_F(TopkRewriterTest, TopKDecompositionEnablePackedBf16Sort) {
+  constexpr absl::string_view kHloString = R"(
+HloModule topk
+ENTRY TopK {
+  x = bf16[10,16]{1,0} parameter(0)
+  ROOT topk = (bf16[10,4]{1,0}, s32[10,4]{1,0}) topk(x), k=4, largest=true, is_stable=true
+})";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHloString));
+
+  // Step 1: With enable_packed_bf16_sort=false, hlo.topk lowers to a
+  // 2-operand sort(bf16, s32) + slice.
+  ASSERT_NO_FATAL_FAILURE(DecomposeAndExpectSingleSort(
+      module.get(),
+      TopkDecomposer::Options{
+          .should_decompose = HloPredicateIsOp<HloOpcode::kTopK>,
+          .enable_packed_bf16_sort = false,
+      },
+      {BF16, S32}, /*expected_is_stable=*/true));
+
+  // Step 2: TopkRewriter matches the 2-operand sort + slice and emits "TopK".
+  TopkRewriter rewriter(
+      [](const HloSortInstruction*, int64_t) { return true; });
+  ASSERT_OK_AND_ASSIGN(bool rewritten, rewriter.Run(module.get()));
+  EXPECT_TRUE(rewritten);
+  ASSERT_OK(HloDCE().Run(module.get()).status());
+  ASSERT_OK(verifier().Run(module.get()).status());
+  const HloInstruction* cc =
+      module->entry_computation()->root_instruction()->operand(0)->operand(0);
+  EXPECT_EQ(cc->custom_call_target(), "TopK");
+  EXPECT_EQ(cc->raw_backend_config_string(),
+            R"({is_stable = true, order = "TOTAL"})");
+
+  // Step 3: With enable_packed_bf16_sort=false, the "TopK" custom call falls
+  // back to 2-operand sort(bf16, s32), whereas default TopkDecomposer lowers
+  // it to packed 1-operand unstable sort(s32).
+  std::unique_ptr<HloModule> disabled_custom_call_module = module->Clone();
+  DecomposeAndExpectSingleSort(
+      disabled_custom_call_module.get(),
+      TopkDecomposer::Options{.enable_packed_bf16_sort = false}, {BF16, S32},
+      /*expected_is_stable=*/true);
+  DecomposeAndExpectSingleSort(module.get(), TopkDecomposer::Options{}, {S32},
+                               /*expected_is_stable=*/false);
+}
+
+TEST_F(TopkRewriterTest, TopkDecomposerFactoryEnablePackedBf16Sort) {
+  constexpr absl::string_view kCombinedHlo = R"(
+HloModule topk
+%compare {
+  %p0 = bf16[] parameter(0)
+  %p1 = bf16[] parameter(1)
+  %p2 = s32[] parameter(2)
+  %p3 = s32[] parameter(3)
+  ROOT %cmp = pred[] compare(%p0, %p1), direction=GT, order=TOTAL
+}
+ENTRY TopK {
+  %x = bf16[10,16]{1,0} parameter(0)
+  %topk = (bf16[10,4]{1,0}, s32[10,4]{1,0}) topk(%x), k=4, largest=true
+  %cc = (bf16[10,4]{1,0}, s32[10,4]{1,0}) custom-call(%x),
+    custom_call_target="TopK", called_computations={%compare},
+    backend_config="{is_stable = true, order = \"TOTAL\"}"
+  ROOT %out = ((bf16[10,4]{1,0}, s32[10,4]{1,0}),
+               (bf16[10,4]{1,0}, s32[10,4]{1,0})) tuple(%topk, %cc)
+})";
+
+  auto run_factory = [](HloModule* module, const HloPassOptions& options) {
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<HloPassInterface> pass,
+        HloPassRegistry::Global().Create("topk-decomposer", {}, options));
+    ASSERT_OK_AND_ASSIGN(bool changed, pass->Run(module));
+    EXPECT_TRUE(changed);
+  };
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> default_module,
+                       ParseAndReturnVerifiedModule(kCombinedHlo));
+  std::unique_ptr<HloModule> disabled_module = default_module->Clone();
+
+  // Default options (only_topk_op=false, enable_packed_bf16_sort=true): lowers
+  // both topk and the "TopK" custom call to packed 1-operand sort(s32).
+  ASSERT_NO_FATAL_FAILURE(run_factory(default_module.get(), {}));
+  EXPECT_THAT(FindInstructions(default_module.get(), HloOpcode::kCustomCall),
+              ::testing::IsEmpty());
+  EXPECT_THAT(FindInstructions(default_module.get(), HloOpcode::kSort),
+              ::testing::ElementsAre(
+                  GmockMatch(m::Sort(m::Op().WithElementType(S32))),
+                  GmockMatch(m::Sort(m::Op().WithElementType(S32)))));
+
+  // With only_topk_op=true and enable_packed_bf16_sort=false: lowers topk to
+  // 2-operand sort(bf16, s32) and leaves the "TopK" custom call untouched.
+  ASSERT_NO_FATAL_FAILURE(run_factory(
+      disabled_module.get(),
+      {{"only_topk_op", true}, {"enable_packed_bf16_sort", false}}));
+  ExpectSingleSort(disabled_module.get(), {BF16, S32});
+  EXPECT_THAT(FindInstructions(disabled_module.get(), HloOpcode::kCustomCall),
+              ::testing::SizeIs(1));
 }
 
 }  // namespace

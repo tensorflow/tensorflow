@@ -25,7 +25,7 @@ namespace hlo_diff {
 
 // Find the representative of the set (with path compression)
 const HloComputation* ConnectedComponentsFinder::Find(const HloComputation* i) {
-  if (parent_.find(i) == parent_.end() || parent_[i] == i) {
+  if (!parent_.contains(i) || parent_[i] == i) {
     parent_[i] = i;
     return i;
   }

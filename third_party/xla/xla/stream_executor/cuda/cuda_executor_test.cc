@@ -366,9 +366,10 @@ TEST(CudaExecutorTest, IsHostMemoryPinnedWorksWithRegisteredHostMemory) {
   EXPECT_FALSE(executor->IsHostMemoryPinned(buffer.data(), buffer.size()));
 }
 
-// Without XLA_CUDA_REGISTER_HOST_MEMORY_IN_SHARED_CONTEXT, host memory is
-// registered in the primary context (see cuda_executor_shared_context_test).
-TEST(CudaExecutorTest, HostMemoryRegisterUsesPrimaryContextByDefault) {
+// With XLA_CUDA_REGISTER_HOST_MEMORY_IN_SHARED_CONTEXT=0, which the BUILD
+// target sets for this test, host memory is registered in the primary context
+// (see cuda_executor_shared_context_test for the default).
+TEST(CudaExecutorTest, HostMemoryRegisterUsesPrimaryContextIfSharedDisabled) {
   ASSERT_OK_AND_ASSIGN(Platform * platform,
                        PlatformManager::PlatformWithName("CUDA"));
   ASSERT_OK_AND_ASSIGN(StreamExecutor * executor,

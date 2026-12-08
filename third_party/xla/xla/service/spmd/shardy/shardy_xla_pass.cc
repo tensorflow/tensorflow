@@ -405,6 +405,10 @@ absl::Status runShardingPropagation(HloModule* hloModule,
     }
   }
 
+  if (isShardyVerbose) {
+    options.verifySingleMeshConsistency = true;
+  }
+
   if (!shardyDir.empty()) {
     if (isShardyVerbose) {
       options.debugPropagationEdgeSharding = true;

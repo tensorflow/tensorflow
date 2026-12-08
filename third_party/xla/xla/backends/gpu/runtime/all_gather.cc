@@ -285,7 +285,10 @@ absl::StatusOr<CollectiveKernelSpec> CreateAllGatherKernelSpec(
         "Two-shot all-gather requires load/store accessible symmetric memory.");
   }
 
-  const int64_t num_signal_flags = group_size * launch_dimensions.num_blocks();
+  // Reserve `world_size` barrier slots per block plus 1 trailing counter slot
+  // per block for the local launch epoch (`num_blocks * world_size + pid`).
+  const int64_t num_signal_flags =
+      (group_size + 1) * launch_dimensions.num_blocks();
   const int64_t signal_size = xla::RoundUpTo<uint64_t>(
       num_signal_flags * sizeof(int32_t), kXlaAllocatedBufferAlignBytes);
 

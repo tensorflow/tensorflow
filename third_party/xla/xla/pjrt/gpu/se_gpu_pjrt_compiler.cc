@@ -313,8 +313,9 @@ absl::StatusOr<PjRtExecutableRef> StreamExecutorGpuCompiler::Compile(
       .mutable_debug_options()
       .set_xla_pjrt_allow_auto_layout_in_hlo(true);
   UpdateEntryComputationLayout(
-      hlo_module.get(), std::bind(&Compiler::DefaultDeviceShapeRepresentation,
-                                  gpu_compiler, std::placeholders::_1));
+      hlo_module.get(),
+      std::bind_front(&Compiler::DefaultDeviceShapeRepresentation,
+                      gpu_compiler));
   DumpHloModuleIfEnabled(*hlo_module, kBeforeOptimizationsDumpName);
 
   AotCompilationOptions aot_options(gpu_compiler->PlatformId());

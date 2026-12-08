@@ -230,8 +230,7 @@ absl::StatusOr<ThunkProto> CublasLtMatmulThunk::ToProto() const {
       proto.mutable_cublas_lt_matmul_thunk();
 
   ABSL_RETURN_IF_ERROR(std::visit(
-      [&](auto&& gemm_config) {
-        using T = std::decay_t<decltype(gemm_config)>;
+      [&]<typename T>(const T& gemm_config) {
         if constexpr (std::is_same_v<T, se::gpu::GroupedGemmConfig>) {
           *cublas_lt_matmul_thunk->mutable_grouped_gemm_config() =
               gemm_config.ToProto();

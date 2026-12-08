@@ -830,7 +830,7 @@ absl::Status LinkROCDLIfNecessary(llvm::Module* module,
           std::move(*device_lib), llvm::Linker::Flags::LinkOnlyNeeded,
           [](llvm::Module& M, const llvm::StringSet<>& GVS) {
             internalizeModule(M, [&GVS](const llvm::GlobalValue& GV) {
-              return !GV.hasName() || (GVS.count(GV.getName()) == 0);
+              return !GV.hasName() || !GVS.contains(GV.getName());
             });
           })) {
     return absl::InternalError("Error linking embeded device lib.");

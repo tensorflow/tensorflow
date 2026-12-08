@@ -25,6 +25,7 @@ limitations under the License.
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/match.h"
 #include "absl/strings/string_view.h"
 #include "absl/strings/substitute.h"
 #include "absl/types/span.h"
@@ -36,6 +37,7 @@ limitations under the License.
 #include "xla/backends/cpu/runtime/kernel_thunk.h"
 #include "xla/backends/cpu/runtime/thunk.h"
 #include "xla/backends/cpu/target_machine_options.h"
+#include "xla/backends/cpu/transforms/cpu_instruction_fusion.h"
 #include "xla/codegen/device_spec.h"
 #include "xla/debug_options_flags.h"
 #include "xla/error_spec.h"
@@ -49,7 +51,6 @@ limitations under the License.
 #include "xla/primitive_util.h"
 #include "xla/service/cpu/cpu_compiler.h"
 #include "xla/service/cpu/cpu_executable.h"
-#include "xla/service/cpu/cpu_instruction_fusion.h"
 #include "xla/service/executable.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
@@ -803,7 +804,7 @@ struct KernelThunkInfo {
   uint64_t num_workgroups_x = 0;
 };
 
-class CpuScatterMultiWorkgroupTest : public HloPjRtTestBase {
+class CpuScatterMultiWorkgroupTest : public HloTestBase {
  protected:
   static std::string Build1DScatterHlo(
       absl::string_view type, int64_t num_bins, int64_t num_updates,
@@ -1317,6 +1318,201 @@ TEST_F(CpuScatterMultiWorkgroupTest, VariadicSlicesSubByteClampAndKernelCache) {
                                /*run_hlo_passes=*/false));
   EXPECT_EQ(LiteralSlice(cache_res, {1}), LiteralSlice(cache_res, {0}));
   EXPECT_EQ(LiteralSlice(cache_res, {2}), LiteralSlice(cache_res, {0}));
+}
+
+TEST_F(CpuScatterMultiWorkgroupTest,
+       DefaultPipelinePartitionsOrderIndependentAndKeepsFloatDeterministic) {
+  auto compile_full_pipeline = [&](absl::string_view hlo)
+      -> absl::StatusOr<std::vector<KernelThunkInfo>> {
+    ABSL_ASSIGN_OR_RETURN(std::unique_ptr<HloModule> module,
+                     ParseAndReturnVerifiedModule(hlo));
+    CpuCompiler compiler;
+    ABSL_ASSIGN_OR_RETURN(
+        std::unique_ptr<HloModule> optimized,
+        compiler.RunHloPasses(std::move(module), /*stream_exec=*/nullptr,
+                              /*options=*/{}));
+    ABSL_ASSIGN_OR_RETURN(
+        std::unique_ptr<Executable> executable,
+        compiler.RunBackend(std::move(optimized), /*stream_exec=*/nullptr,
+                            /*options=*/{}));
+    std::vector<KernelThunkInfo> infos;
+    absl::down_cast<CpuExecutable*>(executable.get())
+        ->thunks()
+        .thunk_sequence()
+        .ForEach([&](const Thunk& thunk) {
+          if (thunk.kind() == Thunk::Kind::kKernel) {
+            const auto& kt = absl::down_cast<const KernelThunkBase&>(thunk);
+            infos.push_back(
+                {std::string(kt.kernel_name()), kt.num_workgroups().x});
+          }
+        });
+    return infos;
+  };
+
+  // Unique f32 slice scatter in a while body auto partitions and is not
+  // serialized by SmallWhileLoopHoistingPass.
+  constexpr absl::string_view kUniqueWhileHlo = R"hlo(
+    HloModule unique_scatter_while
+    add {
+      a = f32[] parameter(0)
+      b = f32[] parameter(1)
+      ROOT r = f32[] add(a, b)
+    }
+    cond {
+      st = (s32[], f32[4096,128], s32[4096,1], f32[4096,1,128]) parameter(0)
+      i = s32[] get-tuple-element(st), index=0
+      lim = s32[] constant(2)
+      ROOT c = pred[] compare(i, lim), direction=LT
+    }
+    body {
+      st = (s32[], f32[4096,128], s32[4096,1], f32[4096,1,128]) parameter(0)
+      i = s32[] get-tuple-element(st), index=0
+      buf = f32[4096,128] get-tuple-element(st), index=1
+      idx = s32[4096,1] get-tuple-element(st), index=2
+      upd = f32[4096,1,128] get-tuple-element(st), index=3
+      one = s32[] constant(1)
+      ni = s32[] add(i, one)
+      nbuf = f32[4096,128] scatter(buf, idx, upd),
+        update_window_dims={1,2}, inserted_window_dims={},
+        scatter_dims_to_operand_dims={0}, index_vector_dim=1,
+        unique_indices=true, to_apply=add
+      ROOT nst = (s32[], f32[4096,128], s32[4096,1], f32[4096,1,128])
+        tuple(ni, nbuf, idx, upd)
+    }
+    ENTRY main {
+      buf = f32[4096,128] parameter(0)
+      idx = s32[4096,1] parameter(1)
+      upd = f32[4096,1,128] parameter(2)
+      z = s32[] constant(0)
+      init = (s32[], f32[4096,128], s32[4096,1], f32[4096,1,128])
+        tuple(z, buf, idx, upd)
+      fin = (s32[], f32[4096,128], s32[4096,1], f32[4096,1,128])
+        while(init), condition=cond, body=body
+      ROOT out = f32[4096,128] get-tuple-element(fin), index=1
+    }
+  )hlo";
+  ASSERT_OK_AND_ASSIGN(std::vector<KernelThunkInfo> unique_thunks,
+                       compile_full_pipeline(kUniqueWhileHlo));
+  bool has_parallel_scatter = false;
+  for (const KernelThunkInfo& info : unique_thunks) {
+    if (info.num_workgroups_x > 1) {
+      has_parallel_scatter = true;
+    }
+  }
+  EXPECT_TRUE(has_parallel_scatter);
+
+  Literal u_buf(ShapeUtil::MakeShape(F32, {4096, 128}));
+  u_buf.PopulateWithValue(1.0f);
+  const Literal u_idx = MakeUniqueIndices(4096, 4096);
+  Literal u_upd(ShapeUtil::MakeShape(F32, {4096, 1, 128}));
+  u_upd.PopulateWithValue(2.5f);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> unique_mod,
+                       ParseAndReturnVerifiedModule(kUniqueWhileHlo));
+  ASSERT_OK_AND_ASSIGN(Literal unique_res, Execute(std::move(unique_mod),
+                                                   {&u_buf, &u_idx, &u_upd}));
+  const int32_t hit_row = u_idx.Get<int32_t>({1, 0});
+  const int32_t skipped_row = (0 * 5 + 1) % 4096;
+  EXPECT_EQ(unique_res.Get<float>({hit_row, 0}), 6.0f);
+  EXPECT_EQ(unique_res.Get<float>({hit_row, 127}), 6.0f);
+  EXPECT_EQ(unique_res.Get<float>({skipped_row, 0}), 1.0f);
+
+  // DRAM resident non unique s32 scatter add (including outer operand reuse
+  // separated by CopyInsertion) auto partitions and matches exact integer
+  // accumulation.
+  constexpr int64_t kDramS32Bins = 16777217;
+  constexpr int64_t kDramS32Updates = 16384;
+  constexpr absl::string_view kWideS32Hlo = R"hlo(
+    HloModule wide_s32_auto_parallel
+    add {
+      a = s32[] parameter(0)
+      b = s32[] parameter(1)
+      ROOT r = s32[] add(a, b)
+    }
+    ENTRY main {
+      hist = s32[16777217] parameter(0)
+      idx = s32[16384,1] parameter(1)
+      prefix = s32[16384] slice(hist), slice={[0:16384]}
+      upd = s32[16384] add(prefix, prefix)
+      ROOT r = s32[16777217] scatter(hist, idx, upd),
+        update_window_dims={}, inserted_window_dims={0},
+        scatter_dims_to_operand_dims={0}, index_vector_dim=1, to_apply=add
+    }
+  )hlo";
+  ASSERT_OK_AND_ASSIGN(std::vector<KernelThunkInfo> s32_thunks,
+                       compile_full_pipeline(kWideS32Hlo));
+  bool has_parallel_s32_scatter = false;
+  for (const KernelThunkInfo& info : s32_thunks) {
+    if (absl::StrContains(info.kernel_name, "scatter") &&
+        info.num_workgroups_x > 1) {
+      has_parallel_s32_scatter = true;
+    }
+  }
+  EXPECT_TRUE(has_parallel_s32_scatter);
+
+  Literal s32_hist(ShapeUtil::MakeShape(S32, {kDramS32Bins}));
+  s32_hist.PopulateWithValue(3);
+  const Literal s32_idx = MakeCollidingIndices(kDramS32Updates, 4096);
+  std::vector<int32_t> expected_head(4096, 3);
+  for (int64_t i = 0; i < kDramS32Updates; ++i) {
+    const int32_t dst = s32_idx.Get<int32_t>({i, 0});
+    if (dst >= 0 && dst < 4096) {
+      expected_head[dst] += 6;
+    }
+  }
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> s32_mod,
+                       ParseAndReturnVerifiedModule(kWideS32Hlo));
+  ASSERT_OK_AND_ASSIGN(Literal s32_res,
+                       Execute(std::move(s32_mod), {&s32_hist, &s32_idx}));
+  absl::Span<const int32_t> s32_out = s32_res.data<int32_t>();
+  EXPECT_EQ(s32_out.first(4096), absl::MakeConstSpan(expected_head));
+  EXPECT_EQ(s32_out[4096], 3);
+  EXPECT_EQ(s32_out[kDramS32Bins - 1], 3);
+
+  // Non unique bf16 histogram stays single workgroup under default flags and
+  // reproduces identical bitwise results across repeated executions.
+  constexpr absl::string_view kBf16HistHlo = R"hlo(
+    HloModule bf16_hist_default_deterministic
+    add {
+      a = bf16[] parameter(0)
+      b = bf16[] parameter(1)
+      ROOT r = bf16[] add(a, b)
+    }
+    ENTRY main {
+      hist = bf16[65536] parameter(0)
+      idx = s32[131072,1] parameter(1)
+      upd = bf16[131072] parameter(2)
+      ROOT r = bf16[65536] scatter(hist, idx, upd),
+        update_window_dims={}, inserted_window_dims={0},
+        scatter_dims_to_operand_dims={0}, index_vector_dim=1, to_apply=add
+    }
+  )hlo";
+  ASSERT_OK_AND_ASSIGN(std::vector<KernelThunkInfo> bf16_thunks,
+                       compile_full_pipeline(kBf16HistHlo));
+  ASSERT_EQ(bf16_thunks.size(), 1);
+  EXPECT_EQ(bf16_thunks[0].num_workgroups_x, 1u);
+
+  Literal bf16_hist(ShapeUtil::MakeShape(BF16, {65536}));
+  bf16_hist.PopulateWithValue(static_cast<bfloat16>(0.0f));
+  const Literal bf16_idx = MakeCollidingIndices(131072, 256);
+  Literal bf16_upd(ShapeUtil::MakeShape(BF16, {131072}));
+  for (int64_t i = 0; i < 131072; ++i) {
+    bf16_upd.Set<bfloat16>(
+        {i}, static_cast<bfloat16>(0.125f * static_cast<float>((i % 7) - 3) +
+                                   0.03125f));
+  }
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> bf16_mod0,
+                       ParseAndReturnVerifiedModule(kBf16HistHlo));
+  ASSERT_OK_AND_ASSIGN(
+      Literal baseline,
+      Execute(std::move(bf16_mod0), {&bf16_hist, &bf16_idx, &bf16_upd}));
+  for (int run = 0; run < 4; ++run) {
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> bf16_mod,
+                         ParseAndReturnVerifiedModule(kBf16HistHlo));
+    ASSERT_OK_AND_ASSIGN(
+        Literal repeat,
+        Execute(std::move(bf16_mod), {&bf16_hist, &bf16_idx, &bf16_upd}));
+    EXPECT_EQ(repeat, baseline) << "run " << run;
+  }
 }
 
 }  // namespace

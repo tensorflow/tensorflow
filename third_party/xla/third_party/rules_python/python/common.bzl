@@ -21,6 +21,7 @@ _UNSUPPORTED_ARGS = [
     "lazy_imports",
     "flaky_test_attempts",
     "linking_mode",
+    "type_checking",
 ]
 
 def filter_kwargs(kwargs):

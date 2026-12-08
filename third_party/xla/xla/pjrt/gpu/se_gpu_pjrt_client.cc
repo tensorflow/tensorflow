@@ -39,7 +39,6 @@ limitations under the License.
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/inlined_vector.h"
 #include "absl/functional/any_invocable.h"
-#include "absl/functional/bind_front.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
@@ -125,6 +124,7 @@ limitations under the License.
 #include "xla/stream_executor/device_interconnect_resource.h"
 #include "xla/stream_executor/gpu/dma_buf.h"
 #include "xla/stream_executor/gpu/gpu_executor.h"
+#include "xla/stream_executor/gpu/locality_domain_memory.h"
 #include "xla/stream_executor/integrations/tf_allocator_adapter.h"
 #include "xla/stream_executor/memory_space.h"
 #include "xla/stream_executor/platform.h"
@@ -135,6 +135,7 @@ limitations under the License.
 #include "xla/tsl/concurrency/async_value_ref.h"
 #include "xla/tsl/concurrency/ref_count.h"
 #include "xla/tsl/framework/allocator.h"
+#include "xla/tsl/framework/bfc_allocator.h"
 #include "xla/tsl/platform/env.h"
 #include "xla/tsl/platform/errors.h"
 #include "xla/tsl/platform/statusor.h"
@@ -1143,8 +1144,7 @@ StreamExecutorGpuRawClient::CrossHostReceiveBuffersInto(
             notifier(PjRtCrossHostRecvState{
                 /*descriptors=*/std::move(serialized_descriptors),
                 /*cancel_notifier=*/
-                absl::bind_front(&CrossHostRecvState::NotifyCancellation,
-                                 state),
+                std::bind_front(&CrossHostRecvState::NotifyCancellation, state),
             });
 
             return state->futures();
@@ -1268,11 +1268,12 @@ class GpuExternalDmaAccess : public PjRtRawBufferInterface::ExternalDmaAccess {
  public:
   GpuExternalDmaAccess(tsl::AsyncValueRef<RawSEDeviceMemory> device_buffer,
                        std::shared_ptr<se::gpu::DmaBuf> dma_buf,
-                       uint64_t offset, uint64_t size)
+                       uint64_t offset, uint64_t size, uint64_t region_id)
       : ExternalDmaAccess(PjRtRawBufferInterface::ExternalDmaInfo{
             /*fd=*/dma_buf->fd(),
             /*offset=*/offset,
             /*size=*/size,
+            /*region_id=*/region_id,
         }),
         device_buffer_(std::move(device_buffer)),
         dma_buf_(std::move(dma_buf)) {}
@@ -1346,19 +1347,20 @@ StreamExecutorGpuRawClient::AcquireExternalDmaAccess(
     if (!event) {
       // The sync point has already passed, so the memory may be accessed now.
       result.emplace(std::move(device_buffer), std::move(exported->dma_buf),
-                     exported->offset, mem.size());
+                     exported->offset, mem.size(), exported->region_id);
       return;
     }
     event.AndThen([event, result = std::move(result),
                    device_buffer = std::move(device_buffer),
                    dma_buf = std::move(exported->dma_buf),
-                   offset = exported->offset, size = mem.size()]() mutable {
+                   offset = exported->offset, size = mem.size(),
+                   region_id = exported->region_id]() mutable {
       if (event.IsError()) {
         result.SetError(event.GetError());
         return;
       }
-      result.emplace(std::move(device_buffer), std::move(dma_buf), offset,
-                     size);
+      result.emplace(std::move(device_buffer), std::move(dma_buf), offset, size,
+                     region_id);
     });
   });
   return result;
@@ -1562,6 +1564,45 @@ absl::StatusOr<MemFraction> ResolveBfcMemFraction(
   return fraction;
 }
 
+absl::StatusOr<uint64_t> AddLocalityDomainAllocators(
+    const GpuAllocatorConfig& config, LocalDeviceState* device,
+    std::vector<se::MultiDeviceAdapter::AllocatorInfo>& allocators) {
+  if (config.locality_domain_memory_size <= 0) {
+    return 0;
+  }
+  se::StreamExecutor* executor = device->executor();
+  const int domain_count =
+      executor->GetDeviceDescription().locality_domain_count();
+  if (domain_count <= 1) {
+    return FailedPrecondition(
+        "locality_domain_memory_size is set, but device %d does not "
+        "have multiple locality domains (locality_domain_count=%d)",
+        executor->device_ordinal(), domain_count);
+  }
+  // Domain pools are reserved before the default pool exists so that the
+  // driver's placement of default memory cannot starve a domain.
+  uint64_t reserved_bytes = 0;
+  for (int domain = 0; domain < domain_count; ++domain) {
+    ABSL_ASSIGN_OR_RETURN(int64_t memory_space,
+                     se::gpu::EncodeLocalityDomainMemorySpace(domain));
+    ABSL_ASSIGN_OR_RETURN(std::unique_ptr<tsl::BFCAllocator> domain_allocator,
+                     CreateLocalityDomainBFCAllocator(
+                         executor, domain, config.locality_domain_memory_size,
+                         config.sub_allocator_alloc_visitors,
+                         config.sub_allocator_free_visitors));
+    // The pool is fully preallocated, so its committed bytes are the physical
+    // memory taken from the default pool's budget.
+    std::optional<tsl::AllocatorStats> domain_stats =
+        domain_allocator->GetStats();
+    reserved_bytes += domain_stats.has_value()
+                          ? domain_stats->pool_bytes.value_or(0)
+                          : config.locality_domain_memory_size;
+    allocators.push_back(
+        {std::move(domain_allocator), device->compute_stream(), memory_space});
+  }
+  return reserved_bytes;
+}
+
 // Constructs a GPU device memory allocator to use, according to the allocator
 // configuration the client requested.
 absl::StatusOr<std::unique_ptr<se::DeviceAddressAllocator>>
@@ -1584,6 +1625,13 @@ GetStreamExecutorGpuDeviceAllocator(
       !IsVmmAllocatorAllowed()) {
     return absl::FailedPreconditionError(
         "The VMM allocator is in an experimental mode.");
+  }
+
+  if (allocator_config.locality_domain_memory_size > 0 &&
+      effective_kind != GpuAllocatorConfig::Kind::kDefault &&
+      effective_kind != GpuAllocatorConfig::Kind::kBFC) {
+    return absl::InvalidArgumentError(
+        "locality_domain_memory_size is only supported by the BFC allocator.");
   }
 
   // Set when a single preallocated BFC allocator serves both default and
@@ -1633,6 +1681,10 @@ GetStreamExecutorGpuDeviceAllocator(
                                  : tsl::AllocationEnd::kLower;
       for (const auto& ordinal_and_device : addressable_devices) {
         ABSL_ASSIGN_OR_RETURN(
+            uint64_t locality_domain_reserved_bytes,
+            AddLocalityDomainAllocators(
+                allocator_config, ordinal_and_device.second.get(), allocators));
+        ABSL_ASSIGN_OR_RETURN(
             auto bfc_allocator,
             CreateBFCAllocator(
                 ordinal_and_device.second->executor(), memory_fraction,
@@ -1640,7 +1692,9 @@ GetStreamExecutorGpuDeviceAllocator(
                 allocator_config.gpu_system_memory_size,
                 allocator_config.sub_allocator_alloc_visitors,
                 allocator_config.sub_allocator_free_visitors,
-                /*enable_spatial_partitioning=*/shared_collective_pool));
+                /*enable_spatial_partitioning=*/shared_collective_pool,
+                /*name_prefix=*/"GPU",
+                /*reserved_bytes=*/locality_domain_reserved_bytes));
         allocators.push_back(
             {bfc_allocator, ordinal_and_device.second->compute_stream(),
              /*memory_space=*/
@@ -1953,6 +2007,10 @@ absl::StatusOr<PjRtDevicesAndTopology> BuildDistributedDevices(
       device_proto->set_fabric_uuid(
           absl::StrCat(info.cluster_uuid, "/", info.clique_id));
     }
+    auto* const gpu_executor =
+        dynamic_cast<se::gpu::GpuExecutor*>(device->executor());
+    device_proto->set_dma_buf_supported(gpu_executor != nullptr &&
+                                        gpu_executor->is_dma_buf_supported());
   }
 
   if (!gpu_target_config.has_value()) {
@@ -2105,6 +2163,9 @@ absl::StatusOr<PjRtDevicesAndTopology> BuildDistributedDevices(
         attributes["numa_node"] =
             static_cast<int64_t>(device_proto.numa_node());
       }
+      if (device_proto.has_dma_buf_supported()) {
+        attributes["dma_buf_supported"] = device_proto.dma_buf_supported();
+      }
       device->SetAttributes(std::move(attributes));
       devices.push_back(std::move(device));
     }
@@ -2193,7 +2254,7 @@ std::unique_ptr<PjRtClient> MakeStreamExecutorGpuClient(
     std::unique_ptr<StreamExecutorGpuRawClient> raw_client,
     std::shared_ptr<KeyValueStoreInterface> kv_store,
     std::shared_ptr<xla::StreamExecutorGpuTopologyDescription> topology,
-    std::optional<int> num_processes) {
+    std::optional<int> num_processes, bool enable_swap_memory_space) {
   std::string platform_version =
       GpuPlatformVersionFromDevices(raw_client.get(), devices);
   PjRtPluginAttributes attrs;
@@ -2216,6 +2277,7 @@ std::unique_ptr<PjRtClient> MakeStreamExecutorGpuClient(
   std::vector<std::unique_ptr<PjRtMemorySpace>> memory_spaces;
   const int basePinnedId = devices.size();
   const int baseUnpinnedId = 2 * devices.size();
+  const int baseSwapId = 3 * devices.size();
   for (auto& device : devices) {
     device->SetClient(result.get());
     if (device->IsAddressable()) {
@@ -2234,6 +2296,12 @@ std::unique_ptr<PjRtClient> MakeStreamExecutorGpuClient(
           baseUnpinnedId + id, device.get());
       device->AttachMemorySpace(unpinned.get());
       memory_spaces.push_back(std::move(unpinned));
+      if (enable_swap_memory_space) {
+        auto swap =
+            std::make_unique<SwapMemorySpace>(baseSwapId + id, device.get());
+        device->AttachMemorySpace(swap.get());
+        memory_spaces.push_back(std::move(swap));
+      }
     }
     devices_copy.push_back(std::move(device));
   }
@@ -2463,7 +2531,8 @@ absl::StatusOr<std::unique_ptr<PjRtClient>> GetStreamExecutorGpuClient(
   return MakeStreamExecutorGpuClient(
       pjrt_platform_name, std::move(devices_and_topology.devices),
       options.node_id, std::move(raw_client), std::move(kv_store),
-      std::move(devices_and_topology.topology), options.num_nodes);
+      std::move(devices_and_topology.topology), options.num_nodes,
+      options.enable_swap_memory_space);
 }
 
 absl::StatusOr<std::unique_ptr<PjRtClient>> GetSharedStreamExecutorGpuClient(
@@ -2538,7 +2607,7 @@ absl::StatusOr<std::unique_ptr<PjRtClient>> GetSharedStreamExecutorGpuClient(
       /*process_index=*/options.node_id, std::move(raw_client),
       std::move(kv_store),
       /*topology=*/std::move(devices_and_topology.topology),
-      /*num_nodes=*/options.num_nodes);
+      /*num_processes=*/options.num_nodes, options.enable_swap_memory_space);
 }
 
 absl::Status ExchangeEmptyStreamExecutorGpuTopology(

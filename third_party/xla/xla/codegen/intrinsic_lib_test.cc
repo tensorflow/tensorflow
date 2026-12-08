@@ -18,6 +18,9 @@ limitations under the License.
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstddef>
+#include <cstring>
+#include <limits>
 #include <memory>
 #include <string>
 #include <utility>
@@ -59,6 +62,9 @@ std::string ToString(const llvm::VecDesc& vec_desc) {
 }
 
 TEST(IntrinsicLibTest, ExpVectorizations) {
+  if (!AreCppGenIntrinsicsAvailable()) {
+    GTEST_SKIP();
+  }
   IntrinsicOptions options;
   auto lib = IntrinsicFunctionLib(options);
   std::vector<llvm::VecDesc> vec_descs = lib.Vectorizations();
@@ -70,6 +76,10 @@ TEST(IntrinsicLibTest, ExpVectorizations) {
   }
 
   EXPECT_THAT(vec_descs_str, UnorderedElementsAre(
+                                 "xla.exp.f32:xla.exp.v2f32:2:_ZGV_LLVM_N2v",
+                                 "xla.exp.f32:xla.exp.v4f32:4:_ZGV_LLVM_N4v",
+                                 "xla.exp.f32:xla.exp.v8f32:8:_ZGV_LLVM_N8v",
+                                 "xla.exp.f32:xla.exp.v16f32:16:_ZGV_LLVM_N16v",
                                  "xla.exp.f64:xla.exp.v2f64:2:_ZGV_LLVM_N2v",
                                  "xla.exp.f64:xla.exp.v4f64:4:_ZGV_LLVM_N4v",
                                  "xla.exp.f64:xla.exp.v8f64:8:_ZGV_LLVM_N8v"));
@@ -269,6 +279,84 @@ TEST(IntrinsicLibTest, Expm1Vectorizations) {
                            "xla.expm1.f64:xla.expm1.v4f64:4:_ZGV_LLVM_N4v",
                            "xla.expm1.f64:xla.expm1.v8f64:8:_ZGV_LLVM_N8v"));
 }
+
+// Returns a JIT of a function `kernel` that calls the intrinsic `name` on a
+// value of the LLVM type `type`.
+intrinsic::JitRunner JitCalling(absl::string_view name,
+                                absl::string_view type) {
+  auto context = std::make_unique<llvm::LLVMContext>();
+  std::unique_ptr<llvm::Module> module =
+      ParseEmbeddedBitcode(*context, absl::Substitute(R"(
+        declare $0 @$1($0)
+        define $0 @kernel($0 %x) {
+          %r = call $0 @$1($0 %x)
+          ret $0 %r
+        }
+      )",
+                                                      type, name));
+  IntrinsicFunctionLib lib((IntrinsicOptions()));
+  lib.Vectorizations();
+  EXPECT_THAT(lib.DefineIntrinsicFunctions(*module),
+              UnorderedElementsAre(name));
+  return intrinsic::JitRunner(std::move(module), std::move(context));
+}
+
+// Expects the N-lane definition of `op` to give the bits of the scalar one.
+template <size_t N, typename T, size_t Size>
+void ExpectWideDefinitionMatchesScalar(absl::string_view op,
+                                       const std::array<T, Size>& x) {
+  constexpr absl::string_view type = sizeof(T) == 4 ? "float" : "double";
+  const std::string suffix = absl::StrCat("f", 8 * sizeof(T));
+  intrinsic::JitRunner scalar_jit =
+      JitCalling(absl::StrCat("xla.", op, ".", suffix), type);
+  auto scalar = scalar_jit.GetScalarFn<T(T)>("kernel");
+  intrinsic::JitRunner wide_jit =
+      JitCalling(absl::StrCat("xla.", op, ".v", N, suffix),
+                 absl::Substitute("<$0 x $1>", N, type));
+  auto wide = wide_jit.GetVectorizedFn<N, T, T>("kernel");
+  for (size_t i = 0; i < Size; i += N) {
+    std::array<T, N> chunk;
+    std::copy_n(x.begin() + i, N, chunk.begin());
+    const std::array<T, N> y = wide(chunk);
+    for (size_t j = 0; j < N; ++j) {
+      const T expected = scalar(chunk[j]);
+      EXPECT_EQ(std::memcmp(&y[j], &expected, sizeof(T)), 0)
+          << op << " with " << N << " lanes: x = " << chunk[j]
+          << ", wide = " << y[j] << ", scalar = " << expected;
+    }
+  }
+}
+
+// Runs the definitions of `op` at every width, also the ones that the
+// vectorizer does not pick on the machine that runs the tests.
+void ExpectWideDefinitionsMatchScalar(absl::string_view op) {
+  constexpr float kInfF = std::numeric_limits<float>::infinity();
+  constexpr double kInfD = std::numeric_limits<double>::infinity();
+  // Zeros, infinities, NaN, overflow, underflow and ordinary values.
+  const std::array<float, 16> x32 = {
+      0.0f,  -0.0f,   kInfF,   -kInfF, std::numeric_limits<float>::quiet_NaN(),
+      89.0f, -104.0f, 88.7f,   -87.0f, 1e-6f,
+      0.35f, -0.4f,   0.6931f, 5.2f,   17.1f,
+      -1.0f};
+  const std::array<double, 8> x64 = {
+      0.0,   -0.0,   kInfD, -kInfD, std::numeric_limits<double>::quiet_NaN(),
+      710.0, -746.0, 0.35};
+  ExpectWideDefinitionMatchesScalar<2>(op, x32);
+  ExpectWideDefinitionMatchesScalar<4>(op, x32);
+  ExpectWideDefinitionMatchesScalar<8>(op, x32);
+  ExpectWideDefinitionMatchesScalar<16>(op, x32);
+  ExpectWideDefinitionMatchesScalar<2>(op, x64);
+  ExpectWideDefinitionMatchesScalar<4>(op, x64);
+  ExpectWideDefinitionMatchesScalar<8>(op, x64);
+}
+
+TEST(IntrinsicLibTest, WideExpDefinitionsMatchScalar) {
+  if (!AreCppGenIntrinsicsAvailable()) {
+    GTEST_SKIP();
+  }
+  ExpectWideDefinitionsMatchScalar("exp");
+}
+
 TEST(IntrinsicLibTest, SinAndCosVectorizations) {
   auto descs_with_prefix = [](absl::string_view features,
                               absl::string_view prefix) {
@@ -416,17 +504,15 @@ TEST(IntrinsicLibTest, DefineIntrinsicFunctionsLinksCppGenOnDemand) {
     return defined_names;
   };
 
-  // Non-CppGen intrinsic (`exp`, which uses `ldexp`) must not pull in any
-  // CppGen functions.
-  EXPECT_THAT(
-      define_single_call(R"(
-    declare <4 x double> @xla.exp.v4f64(<4 x double>)
-    define <4 x double> @kernel(<4 x double> %x) {
-      %r = call <4 x double> @xla.exp.v4f64(<4 x double> %x)
-      ret <4 x double> %r
+  // Non-CppGen intrinsic (`erf`) must not pull in any CppGen functions.
+  EXPECT_THAT(define_single_call(R"(
+    declare <4 x float> @xla.erf.v4f32(<4 x float>)
+    define <4 x float> @kernel(<4 x float> %x) {
+      %r = call <4 x float> @xla.erf.v4f32(<4 x float> %x)
+      ret <4 x float> %r
     }
   )"),
-      UnorderedElementsAre("kernel", "xla.exp.v4f64", "xla.ldexp.v4f64.v4i32"));
+              UnorderedElementsAre("kernel", "xla.erf.v4f32"));
 
   // Every unary intrinsic exposed by `Vectorizations()` must be defined on
   // demand without pulling in sibling widths or unrelated `xla.*` intrinsics
@@ -465,16 +551,97 @@ TEST(IntrinsicLibTest, DefineIntrinsicFunctionsLinksCppGenOnDemand) {
         continue;
       }
       if (absl::StartsWith(fn_name, "xla.")) {
-        EXPECT_TRUE(absl::StartsWith(name, "xla.exp.") &&
-                    absl::StartsWith(fn_name, "xla.ldexp."))
-            << "unexpected extra intrinsic " << fn_name << " pulled in by "
-            << name;
+        ADD_FAILURE() << "unexpected extra intrinsic " << fn_name
+                      << " pulled in by " << name;
       }
     }
   }
   EXPECT_THAT(tested,
-              IsSupersetOf({"xla.atan.f32", "xla.exp2.f32", "xla.expm1.f32",
-                            "xla.sin.f32", "xla.sinh.f32", "xla.log.f32"}));
+              IsSupersetOf({"xla.atan.f32", "xla.exp.f32", "xla.exp2.f32",
+                            "xla.expm1.f32", "xla.sin.f32", "xla.sinh.f32",
+                            "xla.log.f32"}));
+}
+
+TEST(IntrinsicLibTest, FpTruncAndFpExtVectorizationsRespectMaxBitWidth) {
+  struct Case {
+    int prefer_vector_width;
+    absl::string_view scalar_name;
+    std::vector<size_t> expected_widths;
+  };
+  const Case kCases[] = {
+      {256, "xla.fpext.f8e4m3fn.to.f32", {2, 4, 8}},
+      {256, "xla.fpext.f8e4m3fn.to.f64", {2, 4}},
+      {256, "xla.fpext.f8e4m3fn.to.f16", {2, 4, 8, 16}},
+      {256, "xla.fptrunc.f32.to.f8e4m3fn", {2, 4, 8}},
+      {256, "xla.fptrunc.bf16.to.f8e8m0fnu", {2, 4, 8, 16}},
+      {512, "xla.fpext.f8e4m3fn.to.f32", {2, 4, 8, 16}},
+      {512, "xla.fpext.f8e4m3fn.to.f64", {2, 4, 8}},
+  };
+  for (const Case& c : kCases) {
+    IntrinsicOptions options;
+    options.prefer_vector_width = c.prefer_vector_width;
+    IntrinsicFunctionLib lib(options);
+    std::vector<size_t> widths;
+    for (const llvm::VecDesc& vec_desc : lib.Vectorizations()) {
+      if (vec_desc.getScalarFnName().str() == c.scalar_name) {
+        widths.push_back(vec_desc.getVectorizationFactor().getKnownMinValue());
+      }
+    }
+    EXPECT_THAT(widths, UnorderedElementsAreArray(c.expected_widths))
+        << "width=" << c.prefer_vector_width << " fn=" << c.scalar_name;
+  }
+}
+
+TEST(IntrinsicLibTest, VectorizationsFilteredByModule) {
+  llvm::LLVMContext context;
+  IntrinsicOptions options;
+  options.prefer_vector_width = 256;
+
+  // Empty module registers no VecDescs.
+  {
+    llvm::Module empty_module("empty", context);
+    IntrinsicFunctionLib lib(options);
+    EXPECT_THAT(lib.Vectorizations(empty_module), testing::IsEmpty());
+    EXPECT_THAT(lib.DefineIntrinsicFunctions(empty_module), testing::IsEmpty());
+  }
+
+  // Scalar declaration registers only VecDescs for that scalar function.
+  {
+    std::unique_ptr<llvm::Module> module = ParseEmbeddedBitcode(context, R"(
+      declare float @xla.fpext.f8e4m3fn.to.f32(i8)
+      define float @kernel(i8 %x) {
+        %r = call float @xla.fpext.f8e4m3fn.to.f32(i8 %x)
+        ret float %r
+      }
+    )");
+    IntrinsicFunctionLib lib(options);
+    std::vector<std::string> descs;
+    for (const llvm::VecDesc& d : lib.Vectorizations(*module)) {
+      descs.push_back(ToString(d));
+    }
+    EXPECT_THAT(descs,
+                UnorderedElementsAre("xla.fpext.f8e4m3fn.to.f32:xla.fpext."
+                                     "v2f8e4m3fn.to.v2f32:2:_ZGV_LLVM_N2v",
+                                     "xla.fpext.f8e4m3fn.to.f32:xla.fpext."
+                                     "v4f8e4m3fn.to.v4f32:4:_ZGV_LLVM_N4v",
+                                     "xla.fpext.f8e4m3fn.to.f32:xla.fpext."
+                                     "v8f8e4m3fn.to.v8f32:8:_ZGV_LLVM_N8v"));
+  }
+
+  // Pre-vectorized declaration emits no VecDescs but still defines the symbol.
+  {
+    std::unique_ptr<llvm::Module> module = ParseEmbeddedBitcode(context, R"(
+      declare <8 x i8> @xla.fptrunc.v8f32.to.v8f8e4m3fn(<8 x float>)
+      define <8 x i8> @kernel(<8 x float> %x) {
+        %r = call <8 x i8> @xla.fptrunc.v8f32.to.v8f8e4m3fn(<8 x float> %x)
+        ret <8 x i8> %r
+      }
+    )");
+    IntrinsicFunctionLib lib(options);
+    EXPECT_THAT(lib.Vectorizations(*module), testing::IsEmpty());
+    EXPECT_THAT(lib.DefineIntrinsicFunctions(*module),
+                UnorderedElementsAre("xla.fptrunc.v8f32.to.v8f8e4m3fn"));
+  }
 }
 
 }  // namespace

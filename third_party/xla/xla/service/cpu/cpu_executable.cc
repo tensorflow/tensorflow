@@ -20,6 +20,7 @@ limitations under the License.
 #include <algorithm>
 #include <cfenv>
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -81,9 +82,66 @@ limitations under the License.
 
 #define EIGEN_USE_THREADS
 #include "unsupported/Eigen/CXX11/Tensor"
+#include "unsupported/Eigen/CXX11/ThreadPool"
 
 namespace xla {
 namespace cpu {
+namespace {
+
+// Wraps the thread pool of an Eigen::ThreadPoolDevice so that every scheduled
+// task executes with denormal flushing disabled (ScopedDontFlushDenormal).
+// Worker threads otherwise enable denormal flushing for their whole lifetime.
+//
+// Tasks can keep scheduling follow-up tasks after the execution that created
+// the wrapper has completed (e.g. recursive worker splits), so every scheduled
+// task shares ownership of the wrapper and of the device built on top of it.
+class DontFlushDenormalThreadPool final
+    : public Eigen::ThreadPoolInterface,
+      public std::enable_shared_from_this<DontFlushDenormalThreadPool> {
+ public:
+  // `base` must have a non-null thread pool that outlives all scheduled tasks.
+  static std::shared_ptr<DontFlushDenormalThreadPool> Create(
+      const Eigen::ThreadPoolDevice& base) {
+    return std::shared_ptr<DontFlushDenormalThreadPool>(
+        new DontFlushDenormalThreadPool(base));
+  }
+
+  // Returns a device that schedules tasks through this wrapper. It stays valid
+  // for as long as the wrapper is alive.
+  const Eigen::ThreadPoolDevice* device() const { return &device_; }
+
+  void Schedule(std::function<void()> fn) override {
+    pool_->Schedule([self = shared_from_this(), fn = std::move(fn)]() {
+      tsl::port::ScopedDontFlushDenormal dont_flush;
+      fn();
+    });
+  }
+
+  void ScheduleWithHint(std::function<void()> fn, int start, int end) override {
+    pool_->ScheduleWithHint(
+        [self = shared_from_this(), fn = std::move(fn)]() {
+          tsl::port::ScopedDontFlushDenormal dont_flush;
+          fn();
+        },
+        start, end);
+  }
+
+  void Cancel() override { pool_->Cancel(); }
+
+  int NumThreads() const override { return pool_->NumThreads(); }
+
+  int CurrentThreadId() const override { return pool_->CurrentThreadId(); }
+
+ private:
+  explicit DontFlushDenormalThreadPool(const Eigen::ThreadPoolDevice& base)
+      : pool_(base.getPool()),
+        device_(this, base.numThreads(), base.allocator()) {}
+
+  Eigen::ThreadPoolInterface* pool_;
+  Eigen::ThreadPoolDevice device_;
+};
+
+}  // namespace
 
 absl::StatusOr<std::unique_ptr<CpuExecutable>> CpuExecutable::Create(
     std::unique_ptr<FunctionLibrary> function_library,
@@ -239,9 +297,6 @@ absl::Status CpuExecutable::ExecuteThunks(
     start_ns = tsl::Env::Default()->NowNanos();
   }
 
-  size_t profile_counters_size = 0;
-  int64_t* profile_counters = nullptr;
-
   BufferAllocations allocations(buffers);
 
   // StrJoin + StrFormat operands to operator<< allocate even when VLOG off.
@@ -256,9 +311,6 @@ absl::Status CpuExecutable::ExecuteThunks(
     };
     VLOG(3) << absl::StrFormat("  Buffer allocations: [%s]",
                                absl::StrJoin(buffers, ", ", mem_printer));
-    VLOG(3) << absl::StrFormat("  Number of profile counters: %u",
-                               profile_counters_size);
-    VLOG(3) << absl::StrFormat("  Profile counters: %p", profile_counters);
   }
 
   // Prepare for executing XLA program collectively.
@@ -269,9 +321,31 @@ absl::Status CpuExecutable::ExecuteThunks(
   ABSL_ASSIGN_OR_RETURN(Thunk::CustomCallExecuteParams custom_call_execute_params,
                    Thunk::CustomCallExecuteParams::Create(run_options));
 
-  // Use the intra-op thread pool to offload thunk executor tasks.
-  auto* intra_op_thread_pool =
+  // Callers do not necessarily control the denormal mode of the calling
+  // thread, so set it explicitly: flush denormals to be consistent with the
+  // compute thread pools used by TF and XLA, unless xla_cpu_ftz is disabled.
+  const bool flush_denormals =
+      !has_module() || module_config().debug_options().xla_cpu_ftz();
+  std::optional<tsl::port::ScopedFlushDenormal> flush;
+  std::optional<tsl::port::ScopedDontFlushDenormal> dont_flush;
+  if (flush_denormals) {
+    flush.emplace();
+  } else {
+    dont_flush.emplace();
+  }
+
+  // Use the intra-op thread pool to offload thunk executor tasks. Its worker
+  // threads flush denormals, so wrap it when xla_cpu_ftz is disabled.
+  const Eigen::ThreadPoolDevice* intra_op_thread_pool =
       run_options ? run_options->intra_op_thread_pool() : nullptr;
+  std::shared_ptr<DontFlushDenormalThreadPool> dont_flush_pool;
+  if (!flush_denormals && intra_op_thread_pool != nullptr &&
+      intra_op_thread_pool->getPool() != nullptr) {
+    dont_flush_pool =
+        DontFlushDenormalThreadPool::Create(*intra_op_thread_pool);
+    intra_op_thread_pool = dont_flush_pool->device();
+    custom_call_execute_params.intra_op_thread_pool = intra_op_thread_pool;
+  }
   ThreadPoolTaskRunner task_runner(
       intra_op_thread_pool ? intra_op_thread_pool->getPool() : nullptr);
 
@@ -465,7 +539,7 @@ absl::StatusOr<ExecutionOutput> CpuExecutable::ExecuteAsyncOnStream(
 
   // Because we do not control the caller thread, we need to explicitly set
   // flags to be consistent with compute thread pools used by TF and XLA.
-  tsl::port::ScopedFlushDenormal flush;
+  // ExecuteThunks sets the denormal mode according to xla_cpu_ftz.
   tsl::port::ScopedSetRound round(FE_TONEAREST);
 
   DCHECK(has_thunks());

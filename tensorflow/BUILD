@@ -1108,8 +1108,8 @@ bzl_library(
     deps = [
         ":tf_version_bzl",
         # copybara:uncomment "//devtools/build_cleaner/skylark:build_defs_lib",
-        # copybara:uncomment "@rules_cc//cc:core_rules",
-        "@rules_cc//cc/common",
+        # copybara:uncomment "@rules_cc//cc:cc_library",
+        "@rules_cc//cc/common",  # copybara:comment_replace "@rules_cc//cc/common:cc_info",
         "@rules_java//java:rules",
         "@xla//xla/tsl:tsl_bzl",
         "@xla//xla/tsl:tsl_default_bzl",

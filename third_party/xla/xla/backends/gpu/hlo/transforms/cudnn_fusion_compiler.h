@@ -16,6 +16,8 @@ limitations under the License.
 #ifndef XLA_BACKENDS_GPU_HLO_TRANSFORMS_CUDNN_FUSION_COMPILER_H_
 #define XLA_BACKENDS_GPU_HLO_TRANSFORMS_CUDNN_FUSION_COMPILER_H_
 
+#include <vector>
+
 #include "absl/base/nullability.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/status/statusor.h"
@@ -28,6 +30,7 @@ limitations under the License.
 #include "xla/stream_executor/device_description.h"
 #include "xla/stream_executor/dnn.h"
 #include "xla/stream_executor/stream_executor.h"
+#include "xla/xla.pb.h"
 
 namespace xla {
 namespace gpu {
@@ -53,6 +56,16 @@ class CuDnnFusionCompiler : public HloModulePass {
       se::dnn::DnnSupport* dnn_support,
       const se::DeviceDescription& gpu_device_info,
       const HloFusionInstruction& hlo);
+
+  // Returns candidate cuDNN execution plan IDs for `hlo`, at most
+  // `debug_options.xla_gpu_cudnn_gemm_max_plans()` of them. When
+  // `debug_options.xla_gpu_use_runtime_fusion()` is false and no engine filter
+  // (determinism, TF32 off, command buffer, tensor IR) is active, only the
+  // top-ranked runtime-compiled plan is kept.
+  static absl::StatusOr<std::vector<int>> GetAvailablePlanIds(
+      se::dnn::DnnSupport* dnn_support,
+      const se::DeviceDescription& gpu_device_info,
+      const HloFusionInstruction& hlo, const DebugOptions& debug_options);
 
   // Whether `hlo` (a fusion with no gemm/conv/ragged-dot/scaled-dot hero) is
   // eligible to become a cuDNN fusion: rejects fusions with more than one

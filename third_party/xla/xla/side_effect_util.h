@@ -16,6 +16,10 @@ limitations under the License.
 #ifndef XLA_SIDE_EFFECT_UTIL_H_
 #define XLA_SIDE_EFFECT_UTIL_H_
 
+#include "absl/container/flat_hash_set.h"
+#include "absl/strings/string_view.h"
+#include "absl/types/span.h"
+
 namespace xla {
 
 // XLA frontend attribute name which specifies the rendezvous name.
@@ -132,6 +136,18 @@ extern const char kXlaCseSafeZeroOperandAttr[];
 // fusion: one fused instruction carrying it with value "true" opts in every
 // bf16 op that XLA fuses with it. On a call it propagates to the callee.
 extern const char kXlaTpuNativeBf16Attr[];
+
+// Returns the allowlist of frontend attribute names that configure window
+// bounds or buffering.
+absl::Span<const absl::string_view> AllowedWindowConfigFrontendAttributes();
+
+// Returns the allowlist of frontend attribute names that configure integer
+// execution.
+absl::Span<const absl::string_view> AllowedIntegerConfigFrontendAttributes();
+
+// Returns the allowlist of fusion and backend configuration frontend attribute
+// names propagated from call instructions to their callees.
+const absl::flat_hash_set<absl::string_view>& AllowedCallFrontendAttributes();
 
 // Frontend attribute asking XLA to launch and schedule independent collectives
 // with the same nonempty value as one group. Groups may mix operation types;

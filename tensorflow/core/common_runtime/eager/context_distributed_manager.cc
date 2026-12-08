@@ -1005,7 +1005,7 @@ absl::Status EagerContextDistributedManager::SetOrUpdateServerDef(
 
 absl::Status EagerContextDistributedManager::InitializeLocalOnlyContext(
     const ServerDef& server_def, int keep_alive_secs) {
-  std::string worker_name =
+  [[maybe_unused]] std::string worker_name =
       absl::StrCat("/job:", server_def.job_name(),
                    "/replica:0/task:", server_def.task_index());
   // New server created for new server_def. Unused if updating server_def.

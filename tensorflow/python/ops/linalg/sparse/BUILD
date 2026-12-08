@@ -14,7 +14,6 @@
 # ==============================================================================
 
 load("@xla//third_party/rules_python/python:py_library.bzl", "py_library")
-load("//tensorflow:pytype.default.bzl", "pytype_strict_library")
 
 # Description: Sparse CSR support for TensorFlow.
 load("//tensorflow:tensorflow.bzl", "tf_gen_op_wrapper_py")
@@ -72,9 +71,10 @@ py_library(
     strict_deps = True,
 )
 
-pytype_strict_library(
+py_library(
     name = "conjugate_gradient",
     srcs = ["conjugate_gradient.py"],
+    type_checking = True,
     deps = [
         "//tensorflow/python/framework:constant_op",
         "//tensorflow/python/framework:dtypes",

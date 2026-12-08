@@ -30,7 +30,6 @@ limitations under the License.
 
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
-#include "absl/functional/bind_front.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/memory/memory.h"
@@ -197,8 +196,8 @@ absl::Status CoordinationServiceAgent::Connect() {
   LOG(INFO) << "Coordination agent has successfully connected.";
   heartbeat_thread_.reset(env_->StartThread(
       tsl::ThreadOptions(), kHeartbeatThread,
-      absl::bind_front(&CoordinationServiceAgent::StartSendingHeartbeats,
-                       this)));
+      std::bind_front(&CoordinationServiceAgent::StartSendingHeartbeats,
+                      this)));
   if (config_.poll_for_error_from_service_at_startup) {
     StartPollingForError();
   }
@@ -590,10 +589,10 @@ absl::StatusOr<int64_t> CoordinationServiceAgent::IncrementKeyValue(
             result =
                 Internal("Failed to parse increment key value: %s for key: %s",
                          response.kv().value(), key);
-            return;
+          } else {
+            result = result_value;
+            VLOG(3) << "IncrementKeyValueResponse: " << result.value();
           }
-          result = result_value;
-          VLOG(3) << "IncrementKeyValueResponse: " << result.value();
         } else {
           result = s;
           VLOG(3) << "IncrementKeyValueResponse: " << s;

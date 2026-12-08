@@ -1150,5 +1150,61 @@ INSTANTIATE_TEST_SUITE_P(Blocking, NcclCommunicatorTeardownTest,
                            return info.param ? "Blocking" : "Async";
                          });
 
+class StubSymmetricMemory final : public SymmetricMemory {
+ public:
+  se::DeviceAddressBase addr() const final { return se::DeviceAddressBase(); }
+  std::string ToString() const final { return "StubSymmetricMemory"; }
+  PackedKernelArg PackKernelArg() const final { return nullptr; }
+};
+
+TEST(NcclCommunicatorTest, SymmetricMemoryDefaultCftHandleUnimplemented) {
+  StubSymmetricMemory sym_mem;
+  EXPECT_THAT(sym_mem.multimem_cft_handle(),
+              StatusIs(absl::StatusCode::kUnimplemented));
+  EXPECT_THAT(sym_mem.peer_cft_handle(RankId(0)),
+              StatusIs(absl::StatusCode::kUnimplemented));
+}
+
+TEST(NcclCommunicatorTest, CftHandleQueriesAndDestroyedComm) {
+  ASSERT_OK_AND_ASSIGN(se::Platform * platform,
+                       se::PlatformManager::PlatformWithName("CUDA"));
+  constexpr int kNumDevices = 2;
+  if (platform->VisibleDeviceCount() < kNumDevices) {
+    GTEST_SKIP() << "Test requires at least " << kNumDevices << " GPUs";
+  }
+  ASSERT_OK_AND_ASSIGN(std::vector<se::StreamExecutor*> executors,
+                       CreateExecutors(platform, kNumDevices));
+  if (!executors[0]->CanEnablePeerAccessTo(executors[1])) {
+    GTEST_SKIP() << "Test requires peer access between devices";
+  }
+  ASSERT_OK_AND_ASSIGN(auto comms, CreateCommunicators(executors, {kD0, kD1},
+                                                       /*blocking=*/true));
+  if (!comms[0]->SupportsDeviceComm() || !comms[1]->SupportsDeviceComm()) {
+    GTEST_SKIP() << "Test requires NCCL device communicator support";
+  }
+
+  ASSERT_OK_AND_ASSIGN(auto allocators, CreateMemoryAllocators(executors));
+  ASSERT_OK_AND_ASSIGN(auto allocs, Allocate(allocators, 4096));
+
+  tsl::thread::ThreadPool pool(tsl::Env::Default(), "nccl_test", kNumDevices);
+  ASSERT_OK_AND_ASSIGN(auto sym_mems,
+                       AwaitSymmetricMemory(CreateSymmetricMemory(
+                           *pool.AsExecutor(), comms, allocs)));
+
+  // Active communicator: CFT handle queries either succeed (on CFT-capable
+  // fabrics with logical endpoints) or fail cleanly without crashing.
+  (void)sym_mems[0]->multimem_cft_handle();
+  (void)sym_mems[0]->peer_cft_handle(RankId(0));
+
+  // Destroy rank 0 communicator while sym_mems[0] is still alive. Both CFT
+  // handle queries must guard against a destroyed communicator.
+  comms[0].reset();
+
+  EXPECT_THAT(sym_mems[0]->multimem_cft_handle(),
+              StatusIs(absl::StatusCode::kFailedPrecondition));
+  EXPECT_THAT(sym_mems[0]->peer_cft_handle(RankId(0)),
+              StatusIs(absl::StatusCode::kFailedPrecondition));
+}
+
 }  // namespace
 }  // namespace xla::gpu

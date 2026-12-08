@@ -140,10 +140,7 @@ struct PjRtCompilerType {
     return H::combine(std::move(h), c.platform_name, c.variant_name);
   }
 
-  bool operator==(const PjRtCompilerType& other) const {
-    return platform_name == other.platform_name &&
-           variant_name == other.variant_name;
-  }
+  bool operator==(const PjRtCompilerType& other) const = default;
 };
 
 // PjRtCompilerRegistry manages the registration and lifecycle of PjRtCompilers.
@@ -262,16 +259,7 @@ struct PjRtSubsliceBounds {
   }
 
   friend bool operator==(const PjRtSubsliceBounds& lhs,
-                         const PjRtSubsliceBounds& rhs) {
-    return lhs.origin == rhs.origin &&
-           lhs.chips_per_host_bounds == rhs.chips_per_host_bounds &&
-           lhs.host_bounds == rhs.host_bounds;
-  }
-
-  friend bool operator!=(const PjRtSubsliceBounds& lhs,
-                         const PjRtSubsliceBounds& rhs) {
-    return !(lhs == rhs);
-  }
+                         const PjRtSubsliceBounds& rhs) = default;
 
   template <typename Sink>
   friend void AbslStringify(Sink& sink, const PjRtSubsliceBounds& bounds) {

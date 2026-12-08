@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <ostream>
@@ -28,7 +29,6 @@
 
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
-#include "absl/functional/bind_front.h"
 #include "absl/log/log.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
@@ -344,10 +344,10 @@ InstructionSummaryMap GetInstructionSummary(const HloGumgraph& left_graph,
     return true;
   };
   HloGumgraphDfs(left_graph.GetRoot(),
-                 absl::bind_front(instruction_summary, DiffSide::kLeft),
+                 std::bind_front(instruction_summary, DiffSide::kLeft),
                  DfsTraversalOrder::kPostOrder, left_graph.GetNodeCount());
   HloGumgraphDfs(right_graph.GetRoot(),
-                 absl::bind_front(instruction_summary, DiffSide::kRight),
+                 std::bind_front(instruction_summary, DiffSide::kRight),
                  DfsTraversalOrder::kPostOrder, right_graph.GetNodeCount());
   return summaries;
 }

@@ -31,6 +31,7 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/ir/hlo_original_value.h"
 #include "xla/hlo/transforms/call_inliner.h"
+#include "xla/primitive_util.h"
 #include "xla/service/hlo_creation_utils.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
@@ -221,21 +222,36 @@ int64_t ScatterIndicesCount(const HloScatterInstruction* scatter) {
 }
 
 bool IsScatterCombinerAssociative(const HloComputation* combiner) {
-  // Consider simple binary combiner functions only.
-  if (combiner->instruction_count() != 3) {
+  // Consider simple binary combiner functions of both parameters only.
+  if (combiner->num_parameters() != 2 || combiner->instruction_count() != 3) {
     return false;
   }
-  switch (combiner->root_instruction()->opcode()) {
-    // Minimum and Maximum are common associative combiners.
+  const HloInstruction* root = combiner->root_instruction();
+  if (root->operand_count() != 2) {
+    return false;
+  }
+  const HloInstruction* p0 = combiner->parameter_instruction(0);
+  const HloInstruction* p1 = combiner->parameter_instruction(1);
+  if (!((root->operand(0) == p0 && root->operand(1) == p1) ||
+        (root->operand(0) == p1 && root->operand(1) == p0))) {
+    return false;
+  }
+  switch (root->opcode()) {
+    // Minimum and Maximum are associative for real and integer scalars (not
+    // complex numbers, whose lexicographical comparison is order dependent on
+    // equal real parts and NaNs).
     case HloOpcode::kMinimum:
     case HloOpcode::kMaximum:
-      return true;
+      return !primitive_util::IsComplexType(root->shape().element_type());
     // Other common combiners are associative at least for integer arithmetic.
     case HloOpcode::kAdd:
     case HloOpcode::kMultiply:
+      return root->shape().AreAllLeavesIntegers();
+    case HloOpcode::kAnd:
     case HloOpcode::kOr:
     case HloOpcode::kXor:
-      return combiner->root_instruction()->shape().AreAllLeavesIntegers();
+      return root->shape().AreAllLeavesIntegers() ||
+             root->shape().element_type() == PRED;
     default:
       return false;
   }
@@ -246,6 +262,16 @@ bool IsScatterDeterministic(const HloScatterInstruction* scatter) {
     return true;
   }
   if (IsScatterCombinerAssociative(scatter->to_apply())) {
+    return true;
+  }
+  // Two's complement integer subtraction `acc - update` is order independent.
+  const HloComputation* combiner = scatter->to_apply();
+  const HloInstruction* root = combiner->root_instruction();
+  if (combiner->num_parameters() == 2 && combiner->instruction_count() == 3 &&
+      root->opcode() == HloOpcode::kSubtract &&
+      root->operand(0) == combiner->parameter_instruction(0) &&
+      root->operand(1) == combiner->parameter_instruction(1) &&
+      root->shape().AreAllLeavesIntegers()) {
     return true;
   }
   if (ScatterIndicesCount(scatter) == 1) {

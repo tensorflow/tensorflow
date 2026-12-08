@@ -61,6 +61,7 @@ limitations under the License.
 #include "xla/literal_util.h"
 #include "xla/pjrt/distributed/in_memory_key_value_store.h"
 #include "xla/pjrt/distributed/key_value_store_interface.h"
+#include "xla/pjrt/gpu/allocator_config.h"
 #include "xla/pjrt/host_memory_spaces.h"
 #include "xla/pjrt/maybe_owning_mlir_module.h"
 #include "xla/pjrt/mlir_to_hlo.h"
@@ -69,7 +70,6 @@ limitations under the License.
 #include "xla/pjrt/pjrt_compiler.h"
 #include "xla/pjrt/pjrt_device_description.h"
 #include "xla/pjrt/pjrt_executable.h"
-#include "xla/pjrt/plugin/xla_gpu/xla_gpu_allocator_config.h"
 #include "xla/pjrt/plugin/xla_gpu/xla_gpu_client_options.h"
 #include "xla/pjrt/scoped_async_tracking_event.h"
 #include "xla/primitive_util.h"
@@ -767,7 +767,6 @@ TEST_F(FunctionalHloRunnerTest, ShardedAutotuningWorks) {
   TF_ASSERT_OK_AND_ASSIGN(
       tsl::testing::TemporaryDirectory temp_dir,
       tsl::testing::TemporaryDirectory::CreateForCurrentTestcase());
-  std::string cache_dir = temp_dir.path();
 
   tsl::setenv("TF_CPP_VMODULE", "autotuner_pass=2,autotuner=2",
               /*overwrite=*/true);
@@ -3024,7 +3023,7 @@ int main(int argc, char* argv[]) {
                 "Coordination service port for ShardedAutotuningWorks test."),
   };
   xla::AppendDebugOptionsFlags(&flag_list);
-  std::string usage = tsl::Flags::Usage(argv[0], flag_list);
+  [[maybe_unused]] std::string usage = tsl::Flags::Usage(argv[0], flag_list);
   tsl::Flags::Parse(&argc, argv, flag_list);
   testing::InitGoogleTest(&argc, argv);
   if (node_id >= 0) {

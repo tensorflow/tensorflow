@@ -845,7 +845,6 @@ TEST_F(ConstantFoldingTest, NeutralElement) {
     const std::string suffix =
         (const_type == kConst ? "_const"
                               : (const_type == kLike ? "_like" : "_fill"));
-    const std::string zeros_name = absl::StrCat("zeros", suffix);
     const std::string ones_name = absl::StrCat("ones", suffix);
     const std::string ctrl_zeros_name = absl::StrCat("^zeros", suffix);
     const std::string ctrl_ones_name = absl::StrCat("^ones", suffix);

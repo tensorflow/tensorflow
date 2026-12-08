@@ -267,6 +267,10 @@ class AlgebraicSimplifierVisitor : public DfsHloRewriteVisitor {
     return true;
   }
 
+  // Returns whether the backend allows introducing new 64-bit integer ops when
+  // simplifying operations over >INT32_MAX dimensions.
+  virtual bool SupportsIntroducing64BitOps() const { return true; }
+
   // A method that allows various backends to specialize the propagation of
   // various attributes to the new instruction.
   virtual void SetupDerivedInstruction(HloInstruction* old_inst,

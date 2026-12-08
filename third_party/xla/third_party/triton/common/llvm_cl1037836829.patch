@@ -1,0 +1,71 @@
+--- a/lib/Target/LLVMIR/LLVMIRNVPTXTargetInfo.cpp
++++ b/lib/Target/LLVMIR/LLVMIRNVPTXTargetInfo.cpp
+@@ -46,7 +46,7 @@
+   InstructionCost
+   getVectorInstrCost(unsigned opcode, Type *type, TTI::TargetCostKind costKind,
+                      unsigned index, Value *scalar,
+-                     ArrayRef<std::tuple<Value *, User *, int>> scalarUsers,
++                     ArrayRef<std::tuple<Value *, User *, unsigned>> scalarUsers,
+                      TTI::VectorInstrContext context =
+                          TTI::VectorInstrContext::None) const override {
+     if (isFreeExtract(opcode, type, index))
+
+--- a/python/src/llvm.cc
++++ b/python/src/llvm.cc
+@@ -6,6 +6,7 @@
+ #include "triton/Tools/Sys/GetEnv.h"
+ #include "triton/Version.h"
+ #include "llvm/ADT/SmallVector.h"
++#include "llvm/Analysis/TargetLibraryInfo.h"
+ #include "llvm/Analysis/TargetTransformInfo.h"
+ #include "llvm/Bitcode/BitcodeWriter.h"
+ #include "llvm/CodeGen/MachineRegisterInfo.h"
+
+--- a/test/Conversion/amd/ds_transpose_cdna5.mlir
++++ b/test/Conversion/amd/ds_transpose_cdna5.mlir
+@@ -246,7 +246,7 @@
+     // CHECK: %[[C0:.*]] = llvm.mlir.constant(0 : i32) : i32
+     // CHECK: %[[PART_BIT:.*]] = llvm.and %{{.*}}, %[[C1]] : i32
+     // CHECK: %[[PART_OR:.*]] = llvm.or disjoint %[[PART_BIT]], %[[C0]] : i32
+-    // CHECK: %[[PART:.*]] = llvm.xor %[[C0]], %[[PART_OR]] : i32
++    // CHECK: %[[PART:.*]] = llvm.xor %[[PART_OR]], %[[C0]] : i32
+     // CHECK: %[[BASE:.*]] = llvm.extractelement %{{.*}}[%[[PART]] : i32] : vector<2x!llvm.ptr<3>>
+     // CHECK: %[[ADDR:.*]] = llvm.getelementptr inbounds %[[BASE]][%{{.*}}] : (!llvm.ptr<3>, i32) -> !llvm.ptr<3>, i8
+     // CHECK: llvm.call_intrinsic "llvm.amdgcn.ds.load.tr16.b128"(%[[ADDR]]) : (!llvm.ptr<3>) -> vector<8xf16>
+
+--- a/test/Conversion/amd/tritongpu_tdm_to_llvm.mlir
++++ b/test/Conversion/amd/tritongpu_tdm_to_llvm.mlir
+@@ -891,7 +891,7 @@
+     %1 = ttg.local_alloc : () -> !ttg.memdesc<128x64xbf16, #shared, #smem, mutable>
+     // CHECK: %[[WARP_OFFSET:.*]] = llvm.shl %{{.*}}, %[[WARP_SHIFT]] : i32
+     // CHECK: %[[OFFSET:.*]] = llvm.or disjoint %[[WARP_OFFSET]], %{{.*}} : i32
+-    // CHECK: %[[XOR:.*]] = llvm.xor %{{.*}}, %[[OFFSET]] : i32
++    // CHECK: %[[XOR:.*]] = llvm.xor %[[OFFSET]], %{{.*}} : i32
+     // CHECK: %[[LOAD_WARP:.*]] = llvm.getelementptr %[[SMEM]][%[[XOR]]] : (!llvm.ptr<3>, i32) -> !llvm.ptr<3>, bf16
+     // CHECK: llvm.ptrtoint %[[LOAD_WARP]] : !llvm.ptr<3> to i32
+     // CHECK: "llvm.amdgcn.tensor.load.to.lds"
+
+--- a/test/Conversion/tritongpu_to_llvm_blackwell.mlir
++++ b/test/Conversion/tritongpu_to_llvm_blackwell.mlir
+@@ -882,7 +882,7 @@
+ tt.func @tc_gen5_commit(%arg0: !ttg.memdesc<1xi64, #shared, #smem, mutable>, %pred: i1) {
+   // CHECK-NOT: nvvm.barrier
+   // CHECK: [[ELECT:%.*]] = nvvm.elect.sync
+-  // CHECK: [[WARP_PRED:%.*]] = llvm.and [[IS_WARP_0]], [[ELECT]]
++  // CHECK: [[WARP_PRED:%.*]] = llvm.and [[ELECT]], [[IS_WARP_0]]
+   // CHECK: [[PRED:%.*]] = llvm.and %arg1, [[WARP_PRED]]
+   // CHECK: @$0 tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [$1];", "b,r" [[PRED]]
+   ttng.tc_gen5_commit %arg0, %pred : !ttg.memdesc<1xi64, #shared, #smem, mutable>
+
+--- a/test/Conversion/tritonnvidiagpu_to_llvm.mlir
++++ b/test/Conversion/tritonnvidiagpu_to_llvm.mlir
+@@ -1058,7 +1058,7 @@
+   // RUBIN-NEXT: nvvm.barrier
+   // RUBIN: %[[CTA:.*]] = nvvm.read.ptx.sreg.cluster.ctarank
+   // RUBIN: %[[SELF_MASK:.*]] = llvm.shl %{{.*}}, %[[CTA]] : i32
+-  // RUBIN: %[[PEER_MASK:.*]] = llvm.xor %[[ALL_CTAS]], %[[SELF_MASK]] : i32
++  // RUBIN: %[[PEER_MASK:.*]] = llvm.xor %[[SELF_MASK]], %[[ALL_CTAS]] : i32
+   // RUBIN-COUNT-1: mbarrier.arrive.release.cluster.shared::cluster.multicast::cluster::32b.b64 _, [$1], $2;
+   // RUBIN-NOT: mbarrier.arrive
+   // RUBIN: mbarrier.try_wait.parity.acquire.cluster.shared::cta.b64
+

@@ -14,6 +14,7 @@ limitations under the License.
 ==============================================================================*/
 
 #include <cstdint>
+#include <memory>
 #include <random>
 #include <string>
 #include <utility>
@@ -188,72 +189,33 @@ static void BM_UnaryOp(benchmark::State& state,
       options));
 }
 
-static void BM_ConvertF32ToBF16(benchmark::State& state,
-                                HloBenchmarkOptions options) {
+template <PrimitiveType From, PrimitiveType To>
+static void BM_Convert(benchmark::State& state, HloBenchmarkOptions options) {
   int64_t d0 = state.range(0);
+  std::string from_name = absl::AsciiStrToLower(PrimitiveType_Name(From));
+  std::string to_name = absl::AsciiStrToLower(PrimitiveType_Name(To));
 
   absl::string_view hlo = R"(
-    HloModule convert_f32_to_bf16_$d0
+    HloModule convert_$from_to_$to_$d0
 
     ENTRY e {
-      p0 = f32[1,2,1,$d0,256] parameter(0)
-      ROOT convert = bf16[1,2,1,$d0,256] convert(p0)
+      p0 = $from[1,2,1,$d0,256] parameter(0)
+      ROOT convert = $to[1,2,1,$d0,256] convert(p0)
     }
   )";
 
   std::minstd_rand0 engine;
 
-  auto shape = ShapeUtil::MakeShape(F32, {1, 2, 1, d0, 256});
-  ASSERT_OK_AND_ASSIGN(Literal p0, LiteralUtil::CreateRandomLiteral<F32>(
+  auto shape = ShapeUtil::MakeShape(From, {1, 2, 1, d0, 256});
+  ASSERT_OK_AND_ASSIGN(Literal p0, LiteralUtil::CreateRandomLiteral<From>(
                                        shape, &engine, 1.0f, 0.1f));
 
   std::vector<const Literal*> args = {&p0};
-  CHECK_OK(
-      RunHloBenchmark(state, hlo, args, {{"$d0", absl::StrCat(d0)}}, options));
+  CHECK_OK(RunHloBenchmark(
+      state, hlo, args,
+      {{"$d0", absl::StrCat(d0)}, {"$from", from_name}, {"$to", to_name}},
+      options));
 }
-
-#define BENCHMARK_SIZES(NAME)   \
-  XLA_CPU_BENCHMARK(NAME)       \
-      ->MeasureProcessCPUTime() \
-      ->Arg(128)                \
-      ->Arg(256)                \
-      ->Arg(512)                \
-      ->Arg(1024)               \
-      ->Arg(8192)               \
-      ->Arg(16384)              \
-      ->Arg(32768)
-
-BENCHMARK_SIZES(BM_AddF32);
-BENCHMARK_SIZES(BM_AddBF16);
-BENCHMARK_SIZES(BM_AddU32);
-BENCHMARK_SIZES(BM_AddU64);
-BENCHMARK_SIZES(BM_ConvertF32ToBF16);
-
-#define BM_UNARY_OP(OP, TYPE)                              \
-  static void BM_##OP##TYPE(benchmark::State& state,       \
-                            HloBenchmarkOptions options) { \
-    BM_UnaryOp(state, options, TYPE, HloOpcode::k##OP);    \
-  }                                                        \
-  BENCHMARK_SIZES(BM_##OP##TYPE);
-
-#define BM_UNARY_OP_ALL_TYPES(OP) \
-  BM_UNARY_OP(OP, F32)            \
-  BM_UNARY_OP(OP, BF16)           \
-  BM_UNARY_OP(OP, F64)
-
-BM_UNARY_OP_ALL_TYPES(Cbrt);
-BM_UNARY_OP_ALL_TYPES(Cos);
-BM_UNARY_OP_ALL_TYPES(Erf);
-BM_UNARY_OP_ALL_TYPES(Exp);
-BM_UNARY_OP_ALL_TYPES(Expm1);
-BM_UNARY_OP_ALL_TYPES(Log);
-BM_UNARY_OP_ALL_TYPES(Log1p);
-BM_UNARY_OP_ALL_TYPES(Logistic);
-BM_UNARY_OP_ALL_TYPES(Rsqrt);
-BM_UNARY_OP_ALL_TYPES(Sin);
-BM_UNARY_OP_ALL_TYPES(Sqrt);
-BM_UNARY_OP_ALL_TYPES(Tan);
-BM_UNARY_OP_ALL_TYPES(Tanh);
 
 static void BM_Atan(benchmark::State& state, const HloBenchmarkOptions& options,
                     PrimitiveType type) {
@@ -299,19 +261,87 @@ static void BM_Atan(benchmark::State& state, const HloBenchmarkOptions& options,
                            options));
 }
 
-static void BM_AtanF32(benchmark::State& state, HloBenchmarkOptions options) {
-  BM_Atan(state, options, F32);
+// Registers `fn` in JIT and AOT modes for all benchmarked sizes.
+template <typename Func, typename... Args>
+static void RegisterWithSizes(absl::string_view name, Func&& fn,
+                              Args&&... args) {
+  // The returned config is a non-owning wrapper around the registered
+  // benchmarks (which the benchmark library owns), so free it once configured.
+  std::unique_ptr<MultiBenchmarkConfig> config(RegisterJitAndAotBenchmarks(
+      name, std::forward<Func>(fn), std::forward<Args>(args)...));
+  config->MeasureProcessCPUTime()
+      ->Arg(128)
+      ->Arg(256)
+      ->Arg(512)
+      ->Arg(1024)
+      ->Arg(8192)
+      ->Arg(16384)
+      ->Arg(32768);
 }
-BENCHMARK_SIZES(BM_AtanF32);
 
-static void BM_AtanBF16(benchmark::State& state, HloBenchmarkOptions options) {
-  BM_Atan(state, options, BF16);
+static void RegisterAddBenchmarks() {
+  RegisterWithSizes("BM_AddF32", BM_AddF32);
+  RegisterWithSizes("BM_AddBF16", BM_AddBF16);
+  RegisterWithSizes("BM_AddU32", BM_AddU32);
+  RegisterWithSizes("BM_AddU64", BM_AddU64);
 }
-BENCHMARK_SIZES(BM_AtanBF16);
 
-static void BM_AtanF64(benchmark::State& state, HloBenchmarkOptions options) {
-  BM_Atan(state, options, F64);
+static void RegisterConvertBenchmarks() {
+  RegisterWithSizes("BM_ConvertF32ToBF16", BM_Convert<F32, BF16>);
+  RegisterWithSizes("BM_ConvertF32ToF8E4M3FN", BM_Convert<F32, F8E4M3FN>);
+  RegisterWithSizes("BM_ConvertF8E4M3FNToF32", BM_Convert<F8E4M3FN, F32>);
+  RegisterWithSizes("BM_ConvertF32ToF8E5M2", BM_Convert<F32, F8E5M2>);
+  RegisterWithSizes("BM_ConvertF8E5M2ToF32", BM_Convert<F8E5M2, F32>);
 }
-BENCHMARK_SIZES(BM_AtanF64);
+
+static void RegisterUnaryOpBenchmarks(PrimitiveType type) {
+  struct UnaryOp {
+    absl::string_view name;
+    HloOpcode opcode;
+  };
+  static constexpr UnaryOp kUnaryOps[] = {
+      {"Cbrt", HloOpcode::kCbrt},   {"Cos", HloOpcode::kCos},
+      {"Erf", HloOpcode::kErf},     {"Exp", HloOpcode::kExp},
+      {"Expm1", HloOpcode::kExpm1}, {"Log", HloOpcode::kLog},
+      {"Log1p", HloOpcode::kLog1p}, {"Logistic", HloOpcode::kLogistic},
+      {"Rsqrt", HloOpcode::kRsqrt}, {"Sin", HloOpcode::kSin},
+      {"Sqrt", HloOpcode::kSqrt},   {"Tan", HloOpcode::kTan},
+      {"Tanh", HloOpcode::kTanh},
+  };
+
+  std::string type_name = PrimitiveType_Name(type);
+  for (const UnaryOp& op : kUnaryOps) {
+    RegisterWithSizes(absl::StrCat("BM_", op.name, type_name), BM_UnaryOp, type,
+                      op.opcode);
+  }
+  RegisterWithSizes(absl::StrCat("BM_Atan", type_name), BM_Atan, type);
+}
+
+// This file is built into several targets (see BUILD), each registering the
+// group of benchmarks selected by XLA_CPU_ELEMENTWISE_BENCHMARK_GROUP.
+namespace {
+enum class BenchmarkGroup { kAdd, kConvert, kUnaryBF16, kUnaryF32, kUnaryF64 };
+}  // namespace
+
+static int registration = [] {
+  switch (BenchmarkGroup::XLA_CPU_ELEMENTWISE_BENCHMARK_GROUP) {
+    case BenchmarkGroup::kAdd:
+      RegisterAddBenchmarks();
+      break;
+    case BenchmarkGroup::kConvert:
+      RegisterConvertBenchmarks();
+      break;
+    case BenchmarkGroup::kUnaryBF16:
+      RegisterUnaryOpBenchmarks(BF16);
+      break;
+    case BenchmarkGroup::kUnaryF32:
+      RegisterUnaryOpBenchmarks(F32);
+      break;
+    case BenchmarkGroup::kUnaryF64:
+      RegisterUnaryOpBenchmarks(F64);
+      break;
+  }
+  return 0;
+}();
 
 }  // namespace xla::cpu

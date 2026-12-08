@@ -108,6 +108,13 @@ class CopyRemover {
   void SpliceAfter(ValueNode* head, ValueNode* insert_after);
   bool ValuesInterfere(const ValueNode* src, const ValueNode* dest,
                        bool dest_spliced_into_src);
+  // Returns true if merging `use_range` and `def_range` (while removing `copy`)
+  // leaves any remaining instruction both reading a value in `use_range` and
+  // defining a value in `def_range` whose operand and output buffers cannot be
+  // shared.
+  bool HasUnshareableUseDef(const ValueNode* use_range,
+                            const ValueNode* def_range,
+                            const HloInstruction* copy) const;
   void ForEachValueInRange(
       const ValueNode* start,
       absl::FunctionRef<void(const ValueNode*)> visitor) const;

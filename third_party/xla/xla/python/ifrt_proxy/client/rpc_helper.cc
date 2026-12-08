@@ -17,6 +17,7 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <utility>
@@ -26,7 +27,6 @@
 #include "absl/container/btree_map.h"
 #include "absl/container/btree_set.h"
 #include "absl/container/flat_hash_map.h"
-#include "absl/functional/bind_front.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
@@ -36,6 +36,7 @@
 #include "absl/synchronization/mutex.h"
 #include "absl/time/clock.h"
 #include "absl/time/time.h"
+#include "xla/python/ifrt/dtype.h"
 #include "xla/python/ifrt/user_context.h"
 #include "xla/python/ifrt/user_context_registry.h"
 #include "xla/python/ifrt/user_context_status_util.h"
@@ -44,6 +45,7 @@
 #include "xla/python/ifrt_proxy/common/prof_util.h"
 #include "xla/python/ifrt_proxy/common/test_utils.h"
 #include "xla/python/ifrt_proxy/common/types.h"
+#include "xla/python/ifrt_proxy/common/versions.h"
 #include "xla/tsl/concurrency/future.h"
 #include "xla/tsl/platform/env.h"
 #include "xla/tsl/platform/status_to_from_proto.h"
@@ -189,7 +191,7 @@ class RpcHelper::Batcher {
             std::make_shared<UserContextsReferencedByProxyServer>()) {
     thread_pool_.emplace(tsl::Env::Default(), "IfrtProxyRpcHelperBatcher",
                          /*num_threads=*/1);
-    thread_pool_->Schedule(absl::bind_front(&Batcher::PeriodicFlusher, this));
+    thread_pool_->Schedule(std::bind_front(&Batcher::PeriodicFlusher, this));
   }
 
   // Sends the given request immediately after sending any batched operations
@@ -270,7 +272,7 @@ class RpcHelper::Batcher {
       VLOG(3) << "Sending req: " << reqs.delete_req->ShortDebugString();
       session_->Enqueue(std::move(reqs.delete_req))
           .OnReady(
-              absl::bind_front(HandleBatchResponse, session_, x_flow_helper));
+              std::bind_front(HandleBatchResponse, session_, x_flow_helper));
     }
     if (reqs.destruct_req != nullptr) {
       XFlowHelper x_flow_helper("batch_destruct");
@@ -278,7 +280,7 @@ class RpcHelper::Batcher {
       VLOG(3) << "Sending req: " << reqs.destruct_req->ShortDebugString();
       session_->Enqueue(std::move(reqs.destruct_req))
           .OnReady(
-              absl::bind_front(HandleBatchResponse, session_, x_flow_helper));
+              std::bind_front(HandleBatchResponse, session_, x_flow_helper));
     }
   }
 
@@ -302,7 +304,7 @@ class RpcHelper::Batcher {
       VLOG(3) << "Sending req: " << ifrt_req->ShortDebugString();
       session->Enqueue(std::move(ifrt_req))
           .OnReady(
-              absl::bind_front(HandleBatchResponse, session, x_flow_helper));
+              std::bind_front(HandleBatchResponse, session, x_flow_helper));
     } else if (r.value()->has_destruct_array_response() ||
                r.value()->has_check_future_response()) {
       x_flow_helper.InstantActivity<XFlowHelper::kRecv>();
@@ -539,6 +541,17 @@ uint64_t RpcHelper::NextHandle() {
   uint64_t result = next_handle_.fetch_add(1, std::memory_order_relaxed);
   CHECK_LT(result, kServerGeneratedHandlesMinValue);
   return result;
+}
+
+absl::Status RpcHelper::CheckBytesDTypeVersion(DType dtype) const {
+  if (dtype.kind() == DType::kBytes &&
+      protocol_version() < protocol_version::kBytesDType) {
+    return absl::UnimplementedError(
+        absl::StrCat("DType::kBytes requires protocol version ",
+                     protocol_version::kBytesDType, ", but the server has ",
+                     protocol_version()));
+  }
+  return absl::OkStatus();
 }
 
 }  // namespace proxy

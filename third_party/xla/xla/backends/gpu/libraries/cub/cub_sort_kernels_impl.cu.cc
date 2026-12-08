@@ -175,16 +175,23 @@ __device__ __forceinline__ Key MakeDefaultOobKey() {
   return default_key;
 }
 
+// All device kernels below intentionally omit `__restrict__` on pointer
+// parameters, matching upstream CUB's `radix_sort.cuh` entry points:
+// Clang/NVPTX lowers `const T* __restrict__` loads to `ld.global.nc`
+// (`LDG.E.CONSTANT`), which regresses large multi-pass segmented sorts by 5-9%
+// on Hopper/Blackwell compared to regular `LDG.E` loads.
+
 //===----------------------------------------------------------------------===//
 // 1. Unified SingleTile kernels (unbatched and batched segments <= tile_items)
 //===----------------------------------------------------------------------===//
 
 template <typename ChainedPolicy, SortDirection kDirection, typename Key,
           typename Value>
-__device__ __forceinline__ void RunSingleTileSort(
-    const Key* __restrict__ keys_in, Key* __restrict__ keys_out,
-    const Value* __restrict__ values_in, Value* __restrict__ values_out,
-    int32_t segment_size) {
+__device__ __forceinline__ void RunSingleTileSort(const Key* keys_in,
+                                                  Key* keys_out,
+                                                  const Value* values_in,
+                                                  Value* values_out,
+                                                  int32_t segment_size) {
   using Policy = typename ChainedPolicy::ActivePolicy::SingleTilePolicy;
   constexpr int kBlockThreads = Policy::BLOCK_THREADS;
   constexpr int kItemsPerThread = Policy::ITEMS_PER_THREAD;
@@ -273,8 +280,7 @@ __device__ __forceinline__ void RunSingleTileSort(
 template <typename ChainedPolicy, SortDirection kDirection, typename Key>
 __launch_bounds__(ChainedPolicy::ActivePolicy::SingleTilePolicy::BLOCK_THREADS)
     __global__
-    void CubRadixSortSingleTileKeysKernel(const Key* __restrict__ keys_in,
-                                          Key* __restrict__ keys_out,
+    void CubRadixSortSingleTileKeysKernel(const Key* keys_in, Key* keys_out,
                                           int32_t segment_size) {
   RunSingleTileSort<ChainedPolicy, kDirection, Key, cub::NullType>(
       keys_in, keys_out, /*values_in=*/nullptr, /*values_out=*/nullptr,
@@ -285,10 +291,9 @@ template <typename ChainedPolicy, SortDirection kDirection, typename Key,
           typename Value>
 __launch_bounds__(ChainedPolicy::ActivePolicy::SingleTilePolicy::BLOCK_THREADS)
     __global__
-    void CubRadixSortSingleTilePairsKernel(const Key* __restrict__ keys_in,
-                                           Key* __restrict__ keys_out,
-                                           const Value* __restrict__ values_in,
-                                           Value* __restrict__ values_out,
+    void CubRadixSortSingleTilePairsKernel(const Key* keys_in, Key* keys_out,
+                                           const Value* values_in,
+                                           Value* values_out,
                                            int32_t segment_size) {
   RunSingleTileSort<ChainedPolicy, kDirection, Key, Value>(
       keys_in, keys_out, values_in, values_out, segment_size);
@@ -301,8 +306,8 @@ __launch_bounds__(ChainedPolicy::ActivePolicy::SingleTilePolicy::BLOCK_THREADS)
 template <typename ChainedPolicy, SortDirection kDirection, typename Key>
 __launch_bounds__(ChainedPolicy::ActivePolicy::HistogramPolicy::BLOCK_THREADS)
     __global__
-    void CubRadixSortHistogramKernel(CubGlobalOffset* __restrict__ d_bins_out,
-                                     const Key* __restrict__ d_keys_in,
+    void CubRadixSortHistogramKernel(CubGlobalOffset* d_bins_out,
+                                     const Key* d_keys_in,
                                      CubGlobalOffset num_items,
                                      int32_t begin_bit, int32_t end_bit) {
   using HistogramPolicy = typename ChainedPolicy::ActivePolicy::HistogramPolicy;
@@ -317,13 +322,14 @@ __launch_bounds__(ChainedPolicy::ActivePolicy::HistogramPolicy::BLOCK_THREADS)
 
 template <typename ChainedPolicy, SortDirection kDirection, typename Key>
 __launch_bounds__(ChainedPolicy::ActivePolicy::OnesweepPolicy::BLOCK_THREADS)
-    __global__ void CubRadixSortOnesweepKeysKernel(
-        int32_t* __restrict__ d_lookback, int32_t* __restrict__ d_ctrs,
-        CubGlobalOffset* __restrict__ d_bins_out,
-        const CubGlobalOffset* __restrict__ d_bins_in,
-        Key* __restrict__ d_keys_out, const Key* __restrict__ d_keys_in,
-        int64_t portion_item_offset, int32_t portion_num_items,
-        int32_t current_bit, int32_t num_bits) {
+    __global__
+    void CubRadixSortOnesweepKeysKernel(int32_t* d_lookback, int32_t* d_ctrs,
+                                        CubGlobalOffset* d_bins_out,
+                                        const CubGlobalOffset* d_bins_in,
+                                        Key* d_keys_out, const Key* d_keys_in,
+                                        int64_t portion_item_offset,
+                                        int32_t portion_num_items,
+                                        int32_t current_bit, int32_t num_bits) {
   using OnesweepPolicy = typename ChainedPolicy::ActivePolicy::OnesweepPolicy;
   using Agent = cub::detail::radix_sort::AgentRadixSortOnesweep<
       OnesweepPolicy, kDirection == SortDirection::kDescending, Key,
@@ -340,11 +346,9 @@ template <typename ChainedPolicy, SortDirection kDirection, typename Key,
           typename Value>
 __launch_bounds__(ChainedPolicy::ActivePolicy::OnesweepPolicy::BLOCK_THREADS)
     __global__ void CubRadixSortOnesweepPairsKernel(
-        int32_t* __restrict__ d_lookback, int32_t* __restrict__ d_ctrs,
-        CubGlobalOffset* __restrict__ d_bins_out,
-        const CubGlobalOffset* __restrict__ d_bins_in,
-        Key* __restrict__ d_keys_out, const Key* __restrict__ d_keys_in,
-        Value* __restrict__ d_values_out, const Value* __restrict__ d_values_in,
+        int32_t* d_lookback, int32_t* d_ctrs, CubGlobalOffset* d_bins_out,
+        const CubGlobalOffset* d_bins_in, Key* d_keys_out, const Key* d_keys_in,
+        Value* d_values_out, const Value* d_values_in,
         int64_t portion_item_offset, int32_t portion_num_items,
         int32_t current_bit, int32_t num_bits) {
   using OnesweepPolicy = typename ChainedPolicy::ActivePolicy::OnesweepPolicy;
@@ -366,9 +370,9 @@ __launch_bounds__(ChainedPolicy::ActivePolicy::OnesweepPolicy::BLOCK_THREADS)
 template <typename SegmentedPolicy, SortDirection kDirection, typename Key,
           typename Value>
 __device__ __forceinline__ void RunUniformSegmentedPass(
-    const Key* __restrict__ keys_in, Key* __restrict__ keys_out,
-    const Value* __restrict__ values_in, Value* __restrict__ values_out,
-    int32_t segment_size, int32_t current_bit, int32_t pass_bits) {
+    const Key* keys_in, Key* keys_out, const Value* values_in,
+    Value* values_out, int32_t segment_size, int32_t current_bit,
+    int32_t pass_bits) {
   constexpr int kBlockThreads = SegmentedPolicy::BLOCK_THREADS;
   constexpr int kRadixBits = SegmentedPolicy::RADIX_BITS;
   constexpr int kRadixDigits = 1 << kRadixBits;
@@ -482,12 +486,11 @@ __launch_bounds__(
     kAltDigitBits
         ? ChainedPolicy::ActivePolicy::AltSegmentedPolicy::BLOCK_THREADS
         : ChainedPolicy::ActivePolicy::SegmentedPolicy::BLOCK_THREADS)
-    __global__
-    void CubUniformSegmentedRadixSortKeysKernel(const Key* __restrict__ keys_in,
-                                                Key* __restrict__ keys_out,
-                                                int32_t segment_size,
-                                                int32_t current_bit,
-                                                int32_t pass_bits) {
+    __global__ void CubUniformSegmentedRadixSortKeysKernel(const Key* keys_in,
+                                                           Key* keys_out,
+                                                           int32_t segment_size,
+                                                           int32_t current_bit,
+                                                           int32_t pass_bits) {
   using SegmentedPolicy = std::conditional_t<
       kAltDigitBits, typename ChainedPolicy::ActivePolicy::AltSegmentedPolicy,
       typename ChainedPolicy::ActivePolicy::SegmentedPolicy>;
@@ -503,9 +506,9 @@ __launch_bounds__(
         ? ChainedPolicy::ActivePolicy::AltSegmentedPolicy::BLOCK_THREADS
         : ChainedPolicy::ActivePolicy::SegmentedPolicy::BLOCK_THREADS)
     __global__ void CubUniformSegmentedRadixSortPairsKernel(
-        const Key* __restrict__ keys_in, Key* __restrict__ keys_out,
-        const Value* __restrict__ values_in, Value* __restrict__ values_out,
-        int32_t segment_size, int32_t current_bit, int32_t pass_bits) {
+        const Key* keys_in, Key* keys_out, const Value* values_in,
+        Value* values_out, int32_t segment_size, int32_t current_bit,
+        int32_t pass_bits) {
   using SegmentedPolicy = std::conditional_t<
       kAltDigitBits, typename ChainedPolicy::ActivePolicy::AltSegmentedPolicy,
       typename ChainedPolicy::ActivePolicy::SegmentedPolicy>;

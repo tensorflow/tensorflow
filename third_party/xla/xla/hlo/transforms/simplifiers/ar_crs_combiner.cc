@@ -23,6 +23,7 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include "absl/algorithm/container.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/log/check.h"
@@ -582,8 +583,17 @@ absl::StatusOr<bool> ArCrsCombiner::RewriteGraph() {
   if (all_reduce_map_.empty()) {
     return false;
   }
-  for (const auto& it : all_reduce_map_) {
-    auto pairs_vec = it.second;
+  // Sort map keys so graph rewriting and operand users_ swap-and-pop removals
+  // happen in a deterministic order.
+  std::vector<int64_t> sorted_ar_ids;
+  sorted_ar_ids.reserve(all_reduce_map_.size());
+  // NOLINTNEXTLINE(*-custom-deterministic-iteration-order)
+  for (const auto& [ar_id, unused_pairs] : all_reduce_map_) {
+    sorted_ar_ids.push_back(ar_id);
+  }
+  absl::c_sort(sorted_ar_ids);
+  for (int64_t ar_id : sorted_ar_ids) {
+    const std::vector<ArCrsPair>& pairs_vec = all_reduce_map_.at(ar_id);
     for (auto pair : pairs_vec) {
       auto all_reduce = pair.ar;
       auto parent_computation = all_reduce->parent();

@@ -19,7 +19,6 @@ limitations under the License.
 #include "mlir/IR/DialectImplementation.h"  // IWYU pragma: keep
 #include "mlir/Transforms/InliningUtils.h"
 #include "xla/codegen/xtile/ir/xtile_attrs.h"  // IWYU pragma: keep
-#include "xla/codegen/xtile/ir/xtile_ops.h"  // IWYU pragma: keep
 
 // Include the auto-generated implementation file.
 #include "xla/codegen/xtile/ir/xtile_dialect.cc.inc"
@@ -56,18 +55,6 @@ struct XTileInlinerInterface final : public mlir::DialectInlinerInterface {
 
 }  // namespace
 
-void XTileDialect::initialize() {
-  addOperations<
-#define GET_OP_LIST
-#include "xla/codegen/xtile/ir/xtile_ops.cc.inc"
-      >();
-
-  addAttributes<
-#define GET_ATTRDEF_LIST
-#include "xla/codegen/xtile/ir/xtile_attrs.cc.inc"
-      >();
-
-  addInterfaces<XTileInlinerInterface>();
-}
+void XTileDialect::initialize() { addInterfaces<XTileInlinerInterface>(); }
 
 }  // namespace xla::xtile

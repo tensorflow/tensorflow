@@ -26,7 +26,6 @@ limitations under the License.
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/types/span.h"
-#include "xla/future.h"
 #include "xla/pjrt/async_work_runner.h"
 #include "xla/pjrt/c/pjrt_c_api.h"
 #include "xla/pjrt/common_pjrt_client.h"
@@ -34,44 +33,13 @@ limitations under the License.
 #include "xla/pjrt/host_memory_allocator.h"
 #include "xla/pjrt/raw_buffer.h"
 #include "xla/pjrt/raw_pjrt_client.h"
+#include "xla/pjrt/strided_gather.h"
 #include "xla/runtime/device_id.h"
 #include "xla/tsl/concurrency/async_value.h"
 #include "xla/tsl/concurrency/async_value_ref.h"
 #include "xla/tsl/concurrency/ref_count.h"
 
 namespace xla {
-
-// AsyncValue payload type representing completion of a host-side swap buffer
-// operation.
-struct SwapEvent {};
-
-// Device event promise backed by an `IndirectAsyncValue` typed on `SwapEvent`.
-class SwapDeviceEventPromise : public PjRtDeviceEventPromise {
- public:
-  explicit SwapDeviceEventPromise(tsl::RCReference<tsl::IndirectAsyncValue> av);
-
-  PjRtDeviceEventPtr event() const override {
-    return PjRtDeviceEventPtr(tsl::AsyncValuePtr<SwapEvent>(av_.get()));
-  }
-
-  void Set(PjRtDeviceEventRef event) override;
-
-  void SetError(absl::Status s) override { av_->SetError(std::move(s)); }
-
-  void SetReady() override;
-
- private:
-  // Underlying indirect async value fulfilled with a `SwapEvent` or error.
-  tsl::RCReference<tsl::IndirectAsyncValue> av_;
-};
-
-// Creates a linked `(PjRtDeviceEventPromiseRef, PjRtDeviceEventRef)` pair for
-// `SwapMemorySpace`.
-std::pair<PjRtDeviceEventPromiseRef, PjRtDeviceEventRef>
-CreateSwapLinkedEventPromise();
-
-// Bridges `future` into a `PjRtDeviceEventRef` backed by `SwapEvent`.
-PjRtDeviceEventRef ToSwapEvent(tsl::Future<> future);
 
 // Owns the sequence of power-of-two chunks (8 MiB full chunks followed by
 // decreasing power-of-two tail chunks down to 2 MiB, plus an exact-size final
@@ -126,9 +94,7 @@ class SwapRawBuffer : public CommonPjRtRawBufferImpl {
 
   void* GetHostPointer() const override { return nullptr; }
 
-  void* OpaqueDeviceMemoryDataPointer() const override {
-    return storage_.GetAsyncValue();
-  }
+  void* OpaqueDeviceMemoryDataPointer() const override { return nullptr; }
 
   size_t GetOnDeviceSizeInBytes() const override { return byte_size_; }
 
@@ -165,6 +131,19 @@ class SwapRawBuffer : public CommonPjRtRawBufferImpl {
       PjRtDeviceEventPromiseRef definition_event_promise,
       PjRtDeviceEventPromiseRef src_usage_event_promise,
       absl::AnyInvocable<void(absl::Status) &&> allocation_event) override;
+
+  void ScheduleCopySliceTo(
+      PjRtDeviceEventRefVector transfer_dependency_events,
+      const StridedGather& gather, PjRtRawBufferRef dst_raw_buffer,
+      PjRtDeviceEventPromiseRef definition_event_promise,
+      PjRtDeviceEventPromiseRef src_usage_event_promise,
+      absl::AnyInvocable<void(absl::Status) &&> allocation_event) override;
+
+  void ScheduleUpdateSlice(
+      PjRtDeviceEventRefVector transfer_dependency_events,
+      const StridedGather& gather, PjRtRawBufferRef src_raw_buffer,
+      PjRtDeviceEventPromiseRef definition_event_promise,
+      PjRtDeviceEventPromiseRef src_usage_event_promise) override;
 
   // Schedules a direct chunked copy from `src_raw_buffer` into `this` swap
   // buffer without allocating a contiguous host bounce buffer.

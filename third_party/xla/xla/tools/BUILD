@@ -572,10 +572,10 @@ cc_library(
         "//xla/hlo/evaluator:hlo_evaluator_interface",
         "//xla/hlo/ir:hlo",
         "//xla/pjrt:pjrt_client",
+        "//xla/pjrt/gpu:allocator_config",
         "//xla/pjrt/interpreter:interpreter_client",
         "//xla/pjrt/plugin/xla_cpu:cpu_client_options",
         "//xla/pjrt/plugin/xla_cpu:xla_cpu_pjrt_client",
-        "//xla/pjrt/plugin/xla_gpu:xla_gpu_allocator_config",
         "//xla/pjrt/plugin/xla_gpu:xla_gpu_client_options",
         "//xla/pjrt/plugin/xla_gpu:xla_gpu_pjrt_client",
         "//xla/service:hlo_module_config",
@@ -824,7 +824,7 @@ cc_library(
         "//xla/backends/gpu/target_config",
         "//xla/pjrt:pjrt_client",
         "//xla/pjrt:pjrt_compiler",
-        "//xla/pjrt/plugin/xla_gpu:xla_gpu_allocator_config",
+        "//xla/pjrt/gpu:allocator_config",
         "//xla/pjrt/plugin/xla_gpu:xla_gpu_client_options",
         "//xla/pjrt/plugin/xla_gpu:xla_gpu_pjrt_client",
         "//xla/service:hlo_runner_interface",
@@ -1013,7 +1013,7 @@ xla_test(
         "//xla/backends/gpu/cost_model:hlo_op_profiles",
         "//xla/backends/gpu/target_config",
         "//xla/pjrt:pjrt_client",
-        "//xla/pjrt/plugin/xla_gpu:xla_gpu_allocator_config",
+        "//xla/pjrt/gpu:allocator_config",
         "//xla/pjrt/plugin/xla_gpu:xla_gpu_client_options",
         "//xla/pjrt/plugin/xla_gpu:xla_gpu_pjrt_client",
         "//xla/service:hlo_runner_interface",
@@ -1120,9 +1120,13 @@ cc_library(
         "//xla/service:compiler",
         "//xla/service:executable",
         "//xla/service:xla_compile_result_proto_cc",
+        "//xla/service/cpu:cpu_aot_compilation_result",
         "//xla/service/cpu:cpu_compiler_pure",
+        "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@llvm-project//llvm:TargetParser",
     ],
 )
 
@@ -1160,7 +1164,7 @@ cc_library(
         "//xla/pjrt:pjrt_common",
         "//xla/pjrt:pjrt_compiler",
         "//xla/pjrt:pjrt_executable",
-        "//xla/pjrt:stream_executor_executable",
+        "//xla/pjrt/se:stream_executor_executable",
         "//xla/service:compiled_module",
         "//xla/service:compiler",
         "//xla/service:executable",
@@ -1219,6 +1223,7 @@ xla_test(
     ],
     deps = [
         ":xla_compile_lib",
+        ":xla_cpu_compile_lib",
         "//xla:util",
         "//xla/backends/cpu:target_machine_options",
         "//xla/hlo/ir:hlo",
@@ -1241,6 +1246,7 @@ xla_test(
         "@com_google_absl//absl/synchronization",
         "@com_google_googletest//:gtest",
         "@com_google_protobuf//:duration_cc_proto",
+        "@llvm-project//llvm:TargetParser",
         "@tsl//tsl/platform:path",
         "@tsl//tsl/platform:protobuf",
     ] + if_cuda([
@@ -1520,11 +1526,21 @@ xla_cc_binary(
 )
 
 bzl_library(
+    name = "source_hash_rules_bzl",
+    srcs = ["source_hash_rules.bzl"],
+    visibility = ["//visibility:private"],
+    deps = [
+        "@rules_cc//cc/common",  # copybara:comment
+        # copybara:uncomment "@rules_cc//cc/common:cc_info",
+    ],
+)
+
+bzl_library(
     name = "source_hash_bzl",
     srcs = ["source_hash.bzl"],
     visibility = ["//visibility:public"],
     deps = [
+        ":source_hash_rules_bzl",
         "//xla:xla_bzl",
-        "@rules_cc//cc/common",
     ],
 )

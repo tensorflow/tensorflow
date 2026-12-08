@@ -1028,7 +1028,7 @@ absl::Status LayoutAssignment::AddSubcomputationLayoutConstraints(
 
 absl::Status LayoutAssignment::AddComputationResultLayoutConstraints(
     LayoutConstraints* constraints) {
-  if (conditional_mismatch_.count(constraints->computation()) > 0) {
+  if (conditional_mismatch_.contains(constraints->computation())) {
     VLOG(5) << "Setting mismatching conditional result:"
             << constraints->computation()->name() << "\n";
     ABSL_RETURN_IF_ERROR(constraints->SetResultLayout(
@@ -2424,7 +2424,9 @@ absl::Status LayoutAssignment::ConstrainOrOverrideBuffersAtIndex(
   const HloValueSet& value_set =
       dataflow_analysis_->GetValueSet(instruction, index);
   for (const HloValue* buffer : value_set.values()) {
-    if (!buffer->IsArray() || buffer->shape().dimensions().size() != rank) {
+    if (!buffer->IsArray() || buffer->shape().dimensions().size() != rank ||
+        (buffer->instruction()->opcode() == HloOpcode::kReduce &&
+         buffer->instruction()->shape().IsTuple())) {
       continue;
     }
     const BufferLayoutConstraint* existing = GetBufferLayoutConstraint(*buffer);

@@ -306,7 +306,8 @@ mlir::LogicalResult VifrtArrayV1Type::verify(
     if (!shape.getShape().empty()) {
       return emitError() << "Token type cannot have non-empty shape";
     }
-  } else if (!llvm::isa<VifrtStringV1Type>(shape.getElementType()) &&
+  } else if (!llvm::isa<VifrtStringV1Type, VifrtBytesV1Type>(
+                 shape.getElementType()) &&
              shape.getElementType().getDialect().getNamespace() !=
                  mlir::BuiltinDialect::getDialectNamespace()) {
     return emitError() << "Unsupported array element type: "
@@ -353,10 +354,7 @@ VifrtDialect::VifrtDialect(mlir::MLIRContext* context)
 #define GET_TYPEDEF_LIST
 #include "xla/python/ifrt/ir/export/vifrt_types.cc.inc"
       >();
-  addOperations<
-#define GET_OP_LIST
-#include "xla/python/ifrt/ir/export/vifrt_ops.cc.inc"
-      >();
+  registerVifrtDialectOperations(this);
 }
 
 mlir::Type VifrtDialect::parseType(mlir::DialectAsmParser& parser) const {

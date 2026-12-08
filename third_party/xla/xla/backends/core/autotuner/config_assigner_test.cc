@@ -656,7 +656,7 @@ class MockKeyValueStore : public KeyValueStoreInterface {
 AutotunerCacheInterface::Config GetCacheConfig(absl::string_view name) {
   AutotunerCacheInterface::Config config;
   config.codegen_backend = autotuner::Backend::UNSPECIFIED_BACKEND;
-  config.backend_config = *GetTestConfig(std::string(name));
+  config.backend_config = *GetTestConfig(name);
   return config;
 };
 
@@ -995,16 +995,17 @@ TEST_F(ConfigAssignerTest, SelectFirstConfigWithEstimatesPicksLowestEstimate) {
   config_.prefer_estimated_configs = true;
 
   auto backend = std::make_unique<MockCodegenBackend>();
-  EXPECT_CALL(*backend, GetSupportedConfigsWithEstimates(_))
+  EXPECT_CALL(*backend, GetSupportedConfigs(_))
       .WillOnce([](const HloInstruction&) {
-        std::vector<CodegenBackend::EstimatedConfig> configs;
-        configs.push_back({GetTestConfig("only_config"), std::nullopt});
-        configs.push_back(
-            {GetTestConfig("test_config_1"), absl::Milliseconds(100)});
-        configs.push_back(
-            {GetTestConfig("test_config_2"), absl::Milliseconds(10)});
+        std::vector<std::unique_ptr<BackendConfig>> configs;
+        configs.push_back(GetTestConfig("only_config"));
+        configs.push_back(GetTestConfig("test_config_1"));
+        configs.push_back(GetTestConfig("test_config_2"));
         return configs;
       });
+  EXPECT_CALL(*backend, EstimateConfigs)
+      .WillOnce(Return(std::vector<std::optional<absl::Duration>>{
+          std::nullopt, absl::Milliseconds(100), absl::Milliseconds(10)}));
 
   EXPECT_CALL(*backend, Compile(_, ConfigMatcher("test_config_2")))
       .WillOnce(Return(std::unique_ptr<Executable>()));
@@ -1032,24 +1033,18 @@ TEST_F(ConfigAssignerTest,
   config_.prefer_estimated_configs = true;
 
   auto backend = std::make_unique<MockCodegenBackend>();
-  EXPECT_CALL(*backend, GetSupportedConfigsWithEstimates(_))
-      .WillOnce([](const HloInstruction&) {
-        std::vector<CodegenBackend::EstimatedConfig> configs;
-        configs.push_back(
-            {GetTestConfig("test_config_1"), absl::Milliseconds(10)});
-        configs.push_back(
-            {GetTestConfig("test_config_2"), absl::Milliseconds(100)});
-        configs.push_back({GetTestConfig("only_config"), std::nullopt});
-        return configs;
-      });
   EXPECT_CALL(*backend, GetSupportedConfigs(_))
-      .WillOnce([](const HloInstruction&) {
+      .Times(2)
+      .WillRepeatedly([](const HloInstruction&) {
         std::vector<std::unique_ptr<BackendConfig>> configs;
         configs.push_back(GetTestConfig("test_config_1"));
         configs.push_back(GetTestConfig("test_config_2"));
         configs.push_back(GetTestConfig("only_config"));
         return configs;
       });
+  EXPECT_CALL(*backend, EstimateConfigs)
+      .WillOnce(Return(std::vector<std::optional<absl::Duration>>{
+          absl::Milliseconds(10), absl::Milliseconds(100), std::nullopt}));
 
   // The estimated configs fail to compile both during the estimate check and
   // during the fallback.
@@ -1081,16 +1076,17 @@ TEST_F(ConfigAssignerTest,
   config_.prefer_estimated_configs = true;
 
   auto backend = std::make_unique<MockCodegenBackend>();
-  EXPECT_CALL(*backend, GetSupportedConfigsWithEstimates(_))
+  EXPECT_CALL(*backend, GetSupportedConfigs(_))
       .WillOnce([](const HloInstruction&) {
-        std::vector<CodegenBackend::EstimatedConfig> configs;
-        configs.push_back({GetTestConfig("only_config"), std::nullopt});
-        configs.push_back(
-            {GetTestConfig("test_config_1"), absl::Milliseconds(50)});
-        configs.push_back(
-            {GetTestConfig("test_config_2"), absl::Milliseconds(5)});
+        std::vector<std::unique_ptr<BackendConfig>> configs;
+        configs.push_back(GetTestConfig("only_config"));
+        configs.push_back(GetTestConfig("test_config_1"));
+        configs.push_back(GetTestConfig("test_config_2"));
         return configs;
       });
+  EXPECT_CALL(*backend, EstimateConfigs)
+      .WillOnce(Return(std::vector<std::optional<absl::Duration>>{
+          std::nullopt, absl::Milliseconds(50), absl::Milliseconds(5)}));
 
   EXPECT_CALL(*backend, Compile(_, ConfigMatcher("test_config_2")))
       .WillOnce(Return(std::unique_ptr<Executable>()));
@@ -1125,18 +1121,9 @@ TEST_F(ConfigAssignerTest,
   tsl::thread::ThreadPool thread_pool(tsl::Env::Default(), "test", 4);
 
   auto backend = std::make_unique<MockCodegenBackend>();
-  EXPECT_CALL(*backend, GetSupportedConfigsWithEstimates(_))
-      .WillOnce([&](const HloInstruction&) {
-        EXPECT_EQ(thread_pool.CurrentThreadId(), -1);
-        std::vector<CodegenBackend::EstimatedConfig> configs;
-        configs.push_back(
-            {GetTestConfig("test_config_1"), absl::Milliseconds(5)});
-        configs.push_back({GetTestConfig("test_config_2"), std::nullopt});
-        configs.push_back({GetTestConfig("test_config_3"), std::nullopt});
-        return configs;
-      });
   EXPECT_CALL(*backend, GetSupportedConfigs(_))
-      .WillOnce([&](const HloInstruction&) {
+      .Times(2)
+      .WillRepeatedly([&](const HloInstruction&) {
         EXPECT_EQ(thread_pool.CurrentThreadId(), -1);
         std::vector<std::unique_ptr<BackendConfig>> configs;
         configs.push_back(GetTestConfig("test_config_1"));
@@ -1144,6 +1131,13 @@ TEST_F(ConfigAssignerTest,
         configs.push_back(GetTestConfig("test_config_3"));
         return configs;
       });
+  EXPECT_CALL(*backend, EstimateConfigs)
+      .WillOnce(
+          [&](const HloInstruction&, absl::Span<const BackendConfig* const>) {
+            EXPECT_EQ(thread_pool.CurrentThreadId(), -1);
+            return std::vector<std::optional<absl::Duration>>{
+                absl::Milliseconds(5), std::nullopt, std::nullopt};
+          });
 
   // test_config_1 fails compilation during estimate check and during
   // autotuning.
@@ -1198,15 +1192,16 @@ TEST_F(ConfigAssignerTest,
   config_.prefer_estimated_configs = true;
 
   auto backend = std::make_unique<MockCodegenBackend>();
-  EXPECT_CALL(*backend, GetSupportedConfigsWithEstimates(_))
-      .WillOnce(Return(absl::InternalError("estimation failed")));
   EXPECT_CALL(*backend, GetSupportedConfigs(_))
-      .WillOnce([](const HloInstruction&) {
+      .Times(2)
+      .WillRepeatedly([](const HloInstruction&) {
         std::vector<std::unique_ptr<BackendConfig>> configs;
         configs.push_back(GetTestConfig("test_config_1"));
         configs.push_back(GetTestConfig("test_config_2"));
         return configs;
       });
+  EXPECT_CALL(*backend, EstimateConfigs)
+      .WillOnce(Return(absl::InternalError("estimation failed")));
 
   EXPECT_CALL(*backend, Compile(_, ConfigMatcher("test_config_1")))
       .WillOnce(Return(std::unique_ptr<Executable>()));
@@ -1264,18 +1259,23 @@ TEST_F(ConfigAssignerTest, GetSupportedConfigsWithEstimates) {
   auto backend1 = std::make_unique<MockCodegenBackend>();
   EXPECT_CALL(*backend1, name()).WillRepeatedly(Return("backend1"));
   CodegenBackend* b1_ptr = backend1.get();
-  std::vector<CodegenBackend::EstimatedConfig> b1_res;
-  b1_res.push_back({GetTestConfig("best_config"), absl::Milliseconds(10)});
-  EXPECT_CALL(*backend1, GetSupportedConfigsWithEstimates)
-      .WillOnce(Return(std::move(b1_res)));
+  std::vector<std::unique_ptr<BackendConfig>> b1_configs;
+  b1_configs.push_back(GetTestConfig("best_config"));
+  EXPECT_CALL(*backend1, GetSupportedConfigs)
+      .WillOnce(Return(std::move(b1_configs)));
+  EXPECT_CALL(*backend1, EstimateConfigs)
+      .WillOnce(Return(
+          std::vector<std::optional<absl::Duration>>{absl::Milliseconds(10)}));
 
   auto backend2 = std::make_unique<MockCodegenBackend>();
   EXPECT_CALL(*backend2, name()).WillRepeatedly(Return("backend2"));
   CodegenBackend* b2_ptr = backend2.get();
-  std::vector<CodegenBackend::EstimatedConfig> b2_res;
-  b2_res.push_back({GetTestConfig("another_config"), std::nullopt});
-  EXPECT_CALL(*backend2, GetSupportedConfigsWithEstimates)
-      .WillOnce(Return(std::move(b2_res)));
+  std::vector<std::unique_ptr<BackendConfig>> b2_configs;
+  b2_configs.push_back(GetTestConfig("another_config"));
+  EXPECT_CALL(*backend2, GetSupportedConfigs)
+      .WillOnce(Return(std::move(b2_configs)));
+  EXPECT_CALL(*backend2, EstimateConfigs)
+      .WillOnce(Return(absl::UnimplementedError("not implemented")));
 
   std::vector<std::unique_ptr<CodegenBackend>> backends;
   backends.push_back(std::move(backend1));

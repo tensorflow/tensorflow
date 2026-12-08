@@ -22,11 +22,14 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include "absl/algorithm/container.h"
+#include "absl/base/nullability.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/time/time.h"
+#include "absl/types/span.h"
 #include "mlir/IR/MLIRContext.h"
 #include "xla/autotuning.pb.h"
 #include "xla/backends/core/autotuner/codegen_backend.h"
@@ -284,43 +287,39 @@ CublasLtBackend::GetSupportedConfigs(const HloInstruction& instr) {
   return configs;
 }
 
-absl::StatusOr<std::vector<CodegenBackend::EstimatedConfig>>
-CublasLtBackend::GetSupportedConfigsWithEstimates(const HloInstruction& instr) {
-  ABSL_ASSIGN_OR_RETURN(std::vector<std::unique_ptr<BackendConfig>> configs,
-                   GetSupportedConfigs(instr));
+absl::StatusOr<std::vector<std::optional<absl::Duration>>>
+CublasLtBackend::EstimateConfigs(
+    const HloInstruction& instr,
+    absl::Span<const BackendConfig* absl_nonnull const> configs) {
+  if (!IsSupported(instr)) {
+    return absl::InvalidArgumentError(
+        "CublasLtBackend does not support this instruction.");
+  }
+  if (absl::c_any_of(configs, [](const BackendConfig* config) {
+        return !config->has_gemm();
+      })) {
+    return absl::InvalidArgumentError(
+        "Expected GemmKey config for CublasLtBackend.");
+  }
   if (configs.empty()) {
-    return std::vector<CodegenBackend::EstimatedConfig>{};
+    return std::vector<std::optional<absl::Duration>>{};
   }
 
   ABSL_ASSIGN_OR_RETURN(GpuBackendConfig gpu_config,
                    instr.backend_config<GpuBackendConfig>());
-  const GemmBackendConfig& backend_config = gpu_config.gemm_backend_config();
   const se::DeviceDescription& device_info = target_config().device_description;
-
-  std::optional<absl::Duration> estimated_duration = std::nullopt;
 
   // cuBLASLt has no standalone cost model; derive its estimate from the fastest
   // isolated Triton dot by scaling large GEMMs and adjusting via heuristics.
-
-  absl::StatusOr<absl::Duration> triton_dot_runtime = EstimateTritonDotRuntime(
-      instr, backend_config, device_info, debug_options(), mlir_context_);
-
-  if (triton_dot_runtime.ok()) {
-    estimated_duration =
-        AdjustDotEstimateForCublas(instr, device_info, *triton_dot_runtime);
-  } else {
-    VLOG(1) << "Failed to estimate cuBLASLt dot runtime: "
-            << triton_dot_runtime.status();
-  }
-
+  ABSL_ASSIGN_OR_RETURN(
+      absl::Duration triton_dot_runtime,
+      EstimateTritonDotRuntime(instr, gpu_config.gemm_backend_config(),
+                               device_info, debug_options(), mlir_context_));
+  absl::Duration runtime =
+      AdjustDotEstimateForCublas(instr, device_info, triton_dot_runtime);
   // We do not have a good way to estimate each cublaslt config, so we use the
   // same dot estimate for all of them.
-  std::vector<EstimatedConfig> results;
-  results.reserve(configs.size());
-  for (std::unique_ptr<BackendConfig>& config : configs) {
-    results.push_back(EstimatedConfig{std::move(config), estimated_duration});
-  }
-  return results;
+  return std::vector<std::optional<absl::Duration>>(configs.size(), runtime);
 }
 
 absl::StatusOr<std::unique_ptr<BackendConfig>>

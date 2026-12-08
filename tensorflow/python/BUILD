@@ -9,7 +9,6 @@ load(
     "@xla//xla/tsl/platform/default:cuda_build_defs.bzl",
     "if_cuda_is_configured",
 )
-load("//tensorflow:pytype.default.bzl", "pytype_strict_library")
 load(
     "//tensorflow:tensorflow.bzl",
     "VERSION",
@@ -1487,9 +1486,10 @@ py_library(
 # )
 # copybara:uncomment_end
 
-pytype_strict_library(
+py_library(
     name = "proto_exports",
     srcs = ["proto_exports.py"],
+    type_checking = True,
     deps = [
         "//tensorflow/core:protos_all_py",
         "//tensorflow/python/util:tf_export",

@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
@@ -223,6 +224,31 @@ TEST_F(TileTest, ToStringWithMultipleConstraints) {
   EXPECT_EQ(tile.ToString(/*print_variables=*/false),
             " offsets [0] sizes [8] strides [1] upper bounds [16] "
             "constraints {tid_0 in [0, 5]\ntid_1 in [0, 10]}");
+}
+
+TEST_F(TileTest, ConvertTileExprToTileSizeExpr) {
+  std::unique_ptr<TilingSpace> space =
+      GetFakeTilingSpace(/*num_dims=*/2, /*num_rt_vars=*/1);
+  // Flat variable layout: tid_0=0, tid_1=1, ts_0=2, ts_1=3, rt_0=4.
+  SymbolicExpr tid0 = CreateDimExpr(0, &mlir_context_);
+  SymbolicExpr ts0 = CreateSymbolExpr(0, /*num_dims=*/2, &mlir_context_);
+  SymbolicExpr ts1 = CreateSymbolExpr(1, /*num_dims=*/2, &mlir_context_);
+  SymbolicExpr rt0 = CreateSymbolExpr(2, /*num_dims=*/2, &mlir_context_);
+  SymbolicExpr v0 = CreateSymbolicVariable(0, &mlir_context_);
+  SymbolicExpr v1 = CreateSymbolicVariable(1, &mlir_context_);
+  SymbolicExpr c16 = CreateSymbolicConstant(16, &mlir_context_);
+
+  EXPECT_EQ(ConvertTileExprToTileSizeExpr(ts0, *space), v0);
+  EXPECT_EQ(ConvertTileExprToTileSizeExpr(ts0 * 2 + ts1, *space), v0 * 2 + v1);
+  EXPECT_EQ(ConvertTileExprToTileSizeExpr(c16, *space), c16);
+  EXPECT_EQ(ConvertTileExprToTileSizeExpr(tid0 * 0 + ts1, *space), v1);
+
+  EXPECT_EQ(ConvertTileExprToTileSizeExpr(SymbolicExpr{}, *space),
+            std::nullopt);
+  EXPECT_EQ(ConvertTileExprToTileSizeExpr(tid0, *space), std::nullopt);
+  EXPECT_EQ(ConvertTileExprToTileSizeExpr(tid0 * ts0, *space), std::nullopt);
+  EXPECT_EQ(ConvertTileExprToTileSizeExpr(rt0, *space), std::nullopt);
+  EXPECT_EQ(ConvertTileExprToTileSizeExpr(ts0 + rt0, *space), std::nullopt);
 }
 
 }  // namespace

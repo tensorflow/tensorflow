@@ -76,18 +76,6 @@ std::string CustomKernel::ToString() const {
 absl::StatusOr<CustomKernelProto> CustomKernel::ToProto() const {
   CustomKernelProto proto;
   ABSL_ASSIGN_OR_RETURN(*proto.mutable_kernel_spec(), loader_spec_.ToProto());
-
-  // TODO(b/578658607) remove forward compatibility code after Nov 30.
-  proto.set_name(spec_.name());
-  *proto.mutable_block_dims() =
-      spec_.launch_dimensions().block_counts().ToProto();
-  *proto.mutable_thread_dims() =
-      spec_.launch_dimensions().thread_counts_per_block().ToProto();
-  if (cluster_dims().has_value()) {
-    *proto.mutable_cluster_dim() = cluster_dims()->ToProto();
-  }
-  proto.set_shared_memory_bytes(spec_.shmem_bytes());
-
   ABSL_ASSIGN_OR_RETURN(*proto.mutable_spec(), spec_.ToProto());
   return proto;
 }

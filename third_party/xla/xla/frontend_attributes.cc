@@ -32,6 +32,11 @@ namespace xla {
 namespace frontend {
 namespace {
 
+constexpr absl::string_view kDisjointReadWriteRegionsAttrKeys[] = {
+    kXlaDisjointReadWriteRegions,
+    "xla.disjoint_read_write_regions",
+};
+
 bool IsTrueVal(absl::string_view val) {
   return absl::EqualsIgnoreCase(val, "true") || val == "1" ||
          absl::EqualsIgnoreCase(val, "yes");
@@ -45,12 +50,20 @@ void SetDisjointReadWriteRegionsAttr(HloInstruction* instruction) {
   }
 }
 
+void EraseDisjointReadWriteRegionsAttr(HloInstruction* instruction) {
+  if (instruction == nullptr || !instruction->has_frontend_attributes()) {
+    return;
+  }
+  for (absl::string_view key : kDisjointReadWriteRegionsAttrKeys) {
+    instruction->erase_frontend_attribute(key);
+  }
+}
+
 bool HasDisjointReadWriteRegionsAttr(const HloInstruction* instruction) {
   if (instruction == nullptr || !instruction->has_frontend_attributes()) {
     return false;
   }
-  for (absl::string_view key :
-       {kXlaDisjointReadWriteRegions, "xla.disjoint_read_write_regions"}) {
+  for (absl::string_view key : kDisjointReadWriteRegionsAttrKeys) {
     if (auto val = instruction->get_frontend_attribute(key);
         val.has_value() && IsTrueVal(*val)) {
       return true;

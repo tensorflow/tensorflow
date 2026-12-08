@@ -724,5 +724,29 @@ TEST_F(ValueRangeTest, MultiplyValueWithNegativeConstant) {
   EXPECT_TRUE(wrapped_range.IsEmpty());
 }
 
+TEST_F(ValueRangeTest, CompareWithUnboundedOperandReturnsEmptyRange) {
+  constexpr absl::string_view kHlo = R"hlo(
+  HloModule module
+  ENTRY entry {
+    index = s32[] parameter(0)
+    zero = s32[] constant(0)
+    lt_zero = pred[] compare(index, zero), direction=LT
+    gt_zero = pred[] compare(zero, index), direction=LT
+    shifted = s32[] add(index, s32[] constant(255))
+    norm = s32[] select(lt_zero, shifted, index)
+    ROOT out = (pred[], pred[], s32[]) tuple(lt_zero, gt_zero, norm)
+  })hlo";
+  ASSERT_OK_AND_ASSIGN(auto module,
+                       ParseAndReturnUnverifiedModule(kHlo, HloModuleConfig{}));
+  auto* entry = module->entry_computation();
+  absl::flat_hash_map<const HloInstruction*, Range> known_ranges = {
+      {entry->parameter_instruction(0),
+       Range{ConstantValue::GetSigned(0x3FFFFF80, 32), std::nullopt,
+             ConstantValue::GetSigned(0x40000000, 64), /*is_linear=*/true}}};
+  for (const HloInstruction* operand : entry->root_instruction()->operands()) {
+    EXPECT_TRUE(RecursivelyIdentifyRange(operand, known_ranges).IsEmpty());
+  }
+}
+
 }  // namespace
 }  // namespace xla

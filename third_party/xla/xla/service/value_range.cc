@@ -163,17 +163,18 @@ Range RecursivelyIdentifyRange(
       if (instr->comparison_direction() != ComparisonDirection::kLt) {
         return Range{};
       }
-      if (lhs.IsEmpty() || rhs.IsEmpty()) {
+      if (lhs.IsEmpty() || rhs.IsEmpty() || !lhs.IsBounded() ||
+          !rhs.IsBounded()) {
         return Range{};
       }
-      if (lhs.IsBounded() && lhs.max()->lt(rhs.min())) {
+      if (lhs.max()->lt(rhs.min())) {
         return RecordAndReturnRange(
             Range{ConstantValue::GetOne(/*bitwidth=*/1, /*is_signed=*/false),
                   ConstantValue::GetOne(/*bitwidth=*/1, /*is_signed=*/false),
                   /*is_linear=*/true},
             instr, known_ranges);
       }
-      if (rhs.IsBounded() && !lhs.min().lt(rhs.max().value())) {
+      if (!lhs.min().lt(rhs.max().value())) {
         return RecordAndReturnRange(
             Range{ConstantValue::GetZero(/*bitwidth=*/1, /*is_signed=*/false),
                   ConstantValue::GetZero(/*bitwidth=*/1, /*is_signed=*/false),

@@ -250,6 +250,10 @@ message DebugOptions {
   // XLA:CPU optimization preset.
   optional CpuOptPreset xla_cpu_opt_preset = 467;
 
+  // When true, XLA:CPU bundles all compiled kernels into a single shared
+  // object.
+  optional bool xla_cpu_aot_emit_shared_object = 594;
+
   // The number of seconds to wait before terminating a rendezvous call
   optional int32 xla_cpu_collective_call_terminate_timeout_seconds = 417;
 
@@ -502,9 +506,9 @@ message DebugOptions {
     CUDNN_DEVICELESS_COMPILATION_ALWAYS = 3;
   }
 
-  // Controls CUB sort behavior during deviceless GPU compilation. CUB sort
-  // needs a scratch buffer whose size is usually queried from a live device.
-  // Deviceless compilation relies on pre-computed lookups instead.
+  // Deprecated: CUDA CUB sort scratch sizing is now computed in pure C++ from
+  // the target compute capability without lookup tables, so DevicelessCubMode
+  // and xla_gpu_deviceless_cub_mode are no-ops.
   enum DevicelessCubMode {
     DEVICELESS_CUB_UNSET = 0;
     // Disable CUB rewrites entirely in deviceless mode; fallback to slower
@@ -560,7 +564,11 @@ message DebugOptions {
   optional CudnnDevicelessCompilationMode
       xla_gpu_cudnn_deviceless_compilation_mode = 505;
 
-  optional DevicelessCubMode xla_gpu_deviceless_cub_mode = 483;
+  // Deprecated: CUDA CUB sort scratch sizing is now computed in pure C++ from
+  // the target compute capability without lookup tables, so this option is a
+  // no-op.
+  optional DevicelessCubMode xla_gpu_deviceless_cub_mode = 483
+      [deprecated = true];
 
   // Limits the thunk buffer debug instrumentation to specific thunks.
   optional ThunkBufferDebugFilter
@@ -772,6 +780,8 @@ message DebugOptions {
   // Limit for the number of kernel configurations (plans) to use during
   // autotuning of cuDNN GEMM fusions. The more - the slower the autotuning
   // but potentially higher the performance.
+  // TODO(b/593053204): Rename to xla_gpu_cudnn_max_plans; this limit applies to
+  // all cuDNN fusions (GEMM, convolution, and others), not only GEMMs.
   optional int32 xla_gpu_cudnn_gemm_max_plans = 318;
 
   // Allows using the dot precision algorithm `ALG_DOT_BF16_BF16_F32 for f32 dot
@@ -1538,8 +1548,9 @@ message DebugOptions {
   // xla.autotuner.AutotuneCache rather than xla.AutotuneResults.
   optional bool xla_gpu_use_new_autotune_cache_format = 515;
 
-  // An option to enable using cuDNN runtime compiled fusion kernels which is
-  // available and recommended for Ampere+ GPUs.
+  // Enables cuDNN runtime-compiled fusion kernels in the legacy conv pipeline
+  // and autotuning across all runtime-compiled plans of cuDNN fusions. When
+  // false, cuDNN fusions autotune only the top-ranked runtime-compiled plan.
   optional bool xla_gpu_use_runtime_fusion = 181;
 
   // If true, will verify that the numerical results of Triton fusions match
@@ -2114,9 +2125,9 @@ message DebugOptions {
   optional bool xla_fail_on_autotune_cache_miss = 583;
 
   // If true, enables RAFT select_k Radix paths for U64-packed stable TopK.
-  // TODO(b/409009349): Enable by default after 2026-11-28 once the 14-day GPU
-  // AOT forward-compatibility window for U64 segmented radix sort has elapsed.
-  optional bool xla_gpu_experimental_enable_raft_u64_radix = 584;
+  // TODO(b/409009349): Remove this flag.
+  optional bool xla_gpu_experimental_enable_raft_u64_radix = 584
+      [deprecated = true];
 
   optional string xla_gpu_compileiq_db_path = 588;
 
@@ -2124,7 +2135,29 @@ message DebugOptions {
   // (MI350). Default false.
   optional bool xla_gpu_enable_nontemporal_hints = 591;
 
-  // Next id: 593
+  // Controls whether temporary buffers may share `maybe_live_out` output
+  // allocations during GPU buffer assignment. Output buffers get new addresses
+  // across executions, so sharing them with temporaries forces command buffers
+  // (CUDA graphs) to update and re-capture unrelated ops on every step. Keeping
+  // temporaries in the temp heap avoids these updates. May increase peak device
+  // memory usage.
+  enum TempBufferMode {
+    TEMP_BUFFER_MODE_UNSPECIFIED = 0;
+    // Allow temporary buffers to share output allocations.
+    TEMPS_MAY_SHARE_OUTPUTS = 1;
+    // Keep temporary buffers out of all `maybe_live_out` allocations, including
+    // parameter-aliased (`input_output_alias`) outputs.
+    ISOLATE_TEMPS_FROM_ALL_OUTPUTS = 2;
+    // Keep temporary buffers out of non-donated `maybe_live_out` allocations
+    // while preserving temp reuse in donated (`input_output_alias`) outputs,
+    // whose addresses are assumed stable across steps. If a `kMayAlias`
+    // donation is declined at runtime, a fresh copy is allocated and temps
+    // sharing it will still trigger command-buffer updates.
+    ISOLATE_TEMPS_FROM_NON_DONATED_OUTPUTS = 3;
+  }
+  optional TempBufferMode xla_gpu_experimental_temp_buffer_mode = 593;
+
+  // Next id: 595
 
   // Extra options to pass to the compilation backend (e.g. LLVM); specific
   // interpretation of these values is left to the backend.

@@ -221,10 +221,6 @@ TEST(CustomKernelThunkTest, ToProto) {
               }
               scratch_bytes: 42
             }
-            name: "name"
-            block_dims { coordinates { x: 3, y: 2, z: 1 } }
-            thread_dims { coordinates { x: 4, y: 5, z: 6 } }
-            shared_memory_bytes: 42
           }
           args {
             slice { buffer_allocation_index: 0, offset: 0, size: 512 }

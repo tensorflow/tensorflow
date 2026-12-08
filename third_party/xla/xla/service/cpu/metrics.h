@@ -16,17 +16,11 @@ limitations under the License.
 #ifndef XLA_SERVICE_CPU_METRICS_H_
 #define XLA_SERVICE_CPU_METRICS_H_
 
-#include "absl/strings/string_view.h"
-
 namespace xla {
 namespace cpu {
 
 // Records the stacktrace of the CPU compiler.
 void RecordCpuCompilerStacktrace();
-
-// Returns the number of times the GPU compiler was called with the given
-// stacktrace.
-int GetCpuCompilerStacktraceCount(absl::string_view stacktrace);
 
 }  // namespace cpu
 }  // namespace xla

@@ -192,6 +192,8 @@ def TritonXLALowerXTilePass :
   let dependentDialects = [
     "mlir::func::FuncDialect",
     "mlir::memref::MemRefDialect",
+    "mlir::scf::SCFDialect",
+    "mlir::triton::gpu::TritonGPUDialect",
     "mlir::triton::xla::XlaTritonDialect",
     "triton::TritonDialect",
   ];
@@ -253,6 +255,7 @@ def ArithFP8ConversionToTritonPass
   let summary =
     "Converts arith extf and truncf operations to their Triton equivalent.";
   let dependentDialects = [
+    "::mlir::math::MathDialect",
     "::mlir::triton::TritonDialect",
   ];
 }

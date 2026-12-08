@@ -426,7 +426,8 @@ tsl::AsyncValueRef<NanoRtExecutable::ExecuteEvent> NanoRtExecutable::Execute(
               RunId(options.launch_id()), options.local_device_id().value(),
 
               GlobalDeviceId(options.global_device_id()),
-              options.device_assignment(), /*collectives=*/nullptr),
+              options.device_assignment(), /*collectives=*/nullptr,
+              /*logical_id=*/std::nullopt),
           custom_call_execute_params(
               RunId(options.launch_id()), options.local_device_id().value(),
               options.intra_op_thread_pool(), options.ffi_context()) {

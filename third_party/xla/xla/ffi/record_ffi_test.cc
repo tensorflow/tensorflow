@@ -25,7 +25,6 @@ limitations under the License.
 #include <gtest/gtest.h>
 #include "absl/status/status.h"
 #include "absl/status/status_matchers.h"
-#include "absl/strings/string_view.h"
 #include "xla/ffi/api/c_api.h"
 #include "xla/ffi/api/kernel_api.h"
 #include "xla/ffi/api/kernel_c_api.h"
@@ -45,10 +44,7 @@ using ::testing::Eq;
 
 static const XLA_FFI_Api* Api() { return GetXlaFfiApi(); }
 
-class RecordStageTest : public ::testing::TestWithParam<bool> {};
-
-TEST_P(RecordStageTest, CreateAndUpdateCommands) {
-  const bool use_kernel = GetParam();
+TEST(FfiTest, RecordCreateAndUpdateCommands) {
   struct DummyCommand {};
 
   struct RecordState {
@@ -75,7 +71,6 @@ TEST_P(RecordStageTest, CreateAndUpdateCommands) {
   };
 
   RecordState state;
-  void* expected_func_ptr = reinterpret_cast<void*>(0x12345678);
   const auto* expected_kernel =
       reinterpret_cast<const XLA_FFI_Kernel*>(0x87654321);
 
@@ -148,36 +143,13 @@ TEST_P(RecordStageTest, CreateAndUpdateCommands) {
 
           XLA_FFI_LaunchDims dims{{1, 1, 1}, {1, 1, 1}};
           std::initializer_list<KernelArg> args{};
-          if (use_kernel) {
-            EXPECT_THAT(ctx.CreateLaunch(/*kernel=*/nullptr, dims,
-                                         /*shared_mem_bytes=*/0, args),
-                        StatusIs(absl::StatusCode::kInvalidArgument));
-          } else {
-            EXPECT_THAT(ctx.CreateLaunch(
-                            "null_func", /*function=*/nullptr, dims,
-                            /*shared_mem_bytes=*/0, /*uses_pdl=*/false, args),
-                        StatusIs(absl::StatusCode::kInvalidArgument));
-            EXPECT_THAT(ctx.CreateLaunch(
-                            "bad_fmt", expected_func_ptr,
-                            /*kernel_size=*/0, SourceFormat::kCubin, dims,
-                            /*shared_mem_bytes=*/0, /*uses_pdl=*/false, args),
-                        StatusIs(absl::StatusCode::kInvalidArgument));
-            EXPECT_THAT(ctx.CreateLaunch(
-                            "bad_sz", expected_func_ptr, /*kernel_size=*/8,
-                            SourceFormat::kFunctionPtr, dims,
-                            /*shared_mem_bytes=*/0, /*uses_pdl=*/false, args),
-                        StatusIs(absl::StatusCode::kInvalidArgument));
-          }
+          EXPECT_THAT(ctx.CreateLaunch(/*kernel=*/nullptr, dims,
+                                       /*shared_mem_bytes=*/0, args),
+                      StatusIs(absl::StatusCode::kInvalidArgument));
 
-          auto launch_cmd =
-              use_kernel
-                  ? ctx.CreateLaunch(expected_kernel, dims,
-                                     /*shared_mem_bytes=*/256, args,
-                                     /*dependencies=*/{dep})
-                  : ctx.CreateLaunch("dummy_kernel", expected_func_ptr, dims,
-                                     /*shared_mem_bytes=*/256,
-                                     /*uses_pdl=*/false, args,
-                                     /*dependencies=*/{dep});
+          auto launch_cmd = ctx.CreateLaunch(expected_kernel, dims,
+                                             /*shared_mem_bytes=*/256, args,
+                                             /*dependencies=*/{dep});
           EXPECT_THAT(launch_cmd, IsOkAndHolds(Eq(state.launch_cmd)));
           state.launch_created = true;
 
@@ -231,13 +203,8 @@ TEST_P(RecordStageTest, CreateAndUpdateCommands) {
     ASSERT_OK(status);
     EXPECT_TRUE(state.launch_created);
     EXPECT_EQ(state.kernel.struct_size, XLA_FFI_RecordKernel_STRUCT_SIZE);
-    EXPECT_EQ(state.kernel.kernel, use_kernel ? expected_kernel : nullptr);
-    EXPECT_EQ(state.kernel.function, use_kernel ? nullptr : expected_func_ptr);
-    EXPECT_EQ(absl::string_view(state.kernel.function_name.ptr,
-                                state.kernel.function_name.len),
-              use_kernel ? "" : "dummy_kernel");
+    EXPECT_EQ(state.kernel.kernel, expected_kernel);
     EXPECT_EQ(state.params.shared_mem_bytes, 256u);
-    EXPECT_EQ(state.params.uses_pdl, 0);
     EXPECT_THAT(state.deps, ElementsAre(state.empty_cmd));
     EXPECT_TRUE(state.memcpy_created);
     EXPECT_TRUE(state.empty_created);
@@ -269,8 +236,6 @@ TEST_P(RecordStageTest, CreateAndUpdateCommands) {
     EXPECT_EQ(num_commands, 3);
   }
 }
-
-INSTANTIATE_TEST_SUITE_P(All, RecordStageTest, ::testing::Bool());
 
 TEST(FfiTest, RecordCreateLaunchChecksCapacity) {
   struct State {

@@ -29,7 +29,7 @@ namespace tflite {
 namespace ynnpack {
 
 // Returns true if the given registration/node represents an `odml.moe_experts`
-// composite op.
+// composite op or `CUSTOM` `"moe"` op.
 bool IsMoe(const TfLiteRegistration* registration, const TfLiteNode* node);
 
 // Validates whether the MoE node is supported by the delegate.

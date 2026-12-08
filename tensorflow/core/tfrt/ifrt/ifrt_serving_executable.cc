@@ -371,6 +371,36 @@ absl::Status IfrtServingExecutable::LoadAndRegisterVariableOnExecutable(
   return absl::OkStatus();
 }
 
+absl::StatusOr<IfrtServingExecutable::SharedCachedExecutableBundle>
+IfrtServingExecutable::CreateExecutableBundle(
+    std::shared_ptr<const CompiledExecutable> compiled,
+    absl::Span<const tensorflow::Tensor> inputs,
+    absl::Span<const int> variable_arg_indices,
+    const xla::ifrt::DeviceListRef& device_list) {
+  auto executable_bundle = std::make_shared<CachedExecutableBundle>();
+  executable_bundle->compiled = std::move(compiled);
+
+  if (UsePortableExecution()) {
+    // If core selector is enabled, we load variables on all candidate cores.
+    absl::Span<xla::ifrt::Device* const> candidate_devices =
+        program_->assigned_device_ids().empty()
+            ? ifrt_client_->addressable_devices()
+            : program_->assigned_device_list()->devices();
+    for (xla::ifrt::Device* const device : candidate_devices) {
+      TF_ASSIGN_OR_RETURN(xla::ifrt::DeviceListRef selected_device_list,
+                          ifrt_client_->MakeDeviceList({device}));
+      TF_RETURN_IF_ERROR(LoadAndRegisterVariableOnExecutable(
+          inputs, variable_arg_indices, selected_device_list,
+          executable_bundle.get()));
+    }
+  } else {
+    TF_RETURN_IF_ERROR(LoadAndRegisterVariableOnExecutable(
+        inputs, variable_arg_indices, device_list, executable_bundle.get()));
+  }
+
+  return executable_bundle;
+}
+
 absl::StatusOr<tsl::Future<IfrtServingExecutable::SharedCachedExecutableBundle>>
 IfrtServingExecutable::LookUpOrCreateExecutable(
     absl::Span<const tensorflow::Tensor> inputs,
@@ -385,10 +415,11 @@ IfrtServingExecutable::LookUpOrCreateExecutable(
     }
   }
 
-  // Compile (or wait for compilation) before creating the bundle, so that the
-  // failure to compile is not cached as a bundle.
+  // Compile before adding the bundle to `executable_bundles_`, so that a
+  // failure to compile is never cached as a bundle. `IfrtProgram` alone decides
+  // whether a failed compilation is cached.
   TF_ASSIGN_OR_RETURN(
-      tsl::Future<std::shared_ptr<const CompiledExecutable>> compiled_future,
+      std::shared_ptr<const CompiledExecutable> compiled,
       program_->GetOrCompile(dtypes_and_shapes, variable_arg_indices));
 
   std::vector<tensorflow::TensorShape> input_shapes;
@@ -407,37 +438,15 @@ IfrtServingExecutable::LookUpOrCreateExecutable(
     }
   }
 
-  auto create_bundle = [&]() -> absl::StatusOr<SharedCachedExecutableBundle> {
-    auto executable_bundle = std::make_shared<CachedExecutableBundle>();
-    TF_ASSIGN_OR_RETURN(executable_bundle->compiled, compiled_future.Await());
-
-    if (UsePortableExecution()) {
-      // If core selector is enabled, we load variables on all candidate cores.
-      absl::Span<xla::ifrt::Device* const> candidate_devices =
-          program_->assigned_device_ids().empty()
-              ? ifrt_client_->addressable_devices()
-              : program_->assigned_device_list()->devices();
-      for (xla::ifrt::Device* const device : candidate_devices) {
-        TF_ASSIGN_OR_RETURN(xla::ifrt::DeviceListRef selected_device_list,
-                            ifrt_client_->MakeDeviceList({device}));
-        TF_RETURN_IF_ERROR(LoadAndRegisterVariableOnExecutable(
-            inputs, variable_arg_indices, selected_device_list,
-            executable_bundle.get()));
-      }
-    } else {
-      TF_RETURN_IF_ERROR(LoadAndRegisterVariableOnExecutable(
-          inputs, variable_arg_indices, device_list, executable_bundle.get()));
-    }
-
-    return executable_bundle;
-  }();
-
-  if (!create_bundle.ok()) {
-    promise.Set(create_bundle.status());
-    return create_bundle.status();
+  // The entry is in `executable_bundles_` now, so the promise must be set on
+  // every path below.
+  absl::StatusOr<SharedCachedExecutableBundle> bundle = CreateExecutableBundle(
+      std::move(compiled), inputs, variable_arg_indices, device_list);
+  if (!bundle.ok()) {
+    promise.Set(bundle.status());
+    return bundle.status();
   }
-
-  promise.Set(*create_bundle);
+  promise.Set(*bundle);
 
   // Here is an immediate return as promise is already set.
   return future;

@@ -21,13 +21,14 @@ limitations under the License.
 #include <string>
 #include <utility>
 
+#include "absl/base/call_once.h"
 #include "absl/container/flat_hash_map.h"
-#include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
 #include "xla/runtime/device_id.h"
+#include "xla/runtime/logical_device_id.h"
 #include "xla/util.h"
 #include "xla/xla_data.pb.h"
 
@@ -35,9 +36,48 @@ using absl::StrAppend;
 
 namespace xla {
 
-absl::StatusOr<DeviceAssignment::LogicalID>
-DeviceAssignment::LogicalIdForDevice(GlobalDeviceId device_id) const {
-  std::optional<LogicalID> res;
+DevicePlacement::DevicePlacement(DevicePlacement&& other) noexcept {
+  *this = std::move(other);
+}
+
+DevicePlacement& DevicePlacement::operator=(DevicePlacement&& other) noexcept {
+  if (this != &other) {
+    assignment_ = other.assignment_;
+    device_id_ = other.device_id_;
+    logical_id_ = other.logical_id_;
+    coordinates_ = std::move(other.coordinates_);
+    once_.emplace();
+  }
+  return *this;
+}
+
+const absl::StatusOr<DevicePlacement::Coordinates>&
+DevicePlacement::GetCoordinates() const {
+  absl::call_once(*once_, [this] {
+    if (!coordinates_.has_value()) {
+      coordinates_ = ResolveCoordinates();
+    }
+  });
+  return *coordinates_;
+}
+
+absl::StatusOr<DevicePlacement::Coordinates>
+DevicePlacement::ResolveCoordinates() const {
+  const int replicas = assignment_->replica_count();
+  const int partitions = assignment_->computation_count();
+  auto id = logical_id_;
+  if (!id || id->replica_id < 0 || id->replica_id >= replicas ||
+      id->computation_id < 0 || id->computation_id >= partitions ||
+      assignment_->DeviceId(id->replica_id, id->computation_id) !=
+          device_id_.value()) {
+    ABSL_ASSIGN_OR_RETURN(id, assignment_->LogicalIdForDevice(device_id_));
+  }
+  return Coordinates{id->replica_id, id->computation_id, replicas, partitions};
+}
+
+absl::StatusOr<LogicalDeviceId> DeviceAssignment::LogicalIdForDevice(
+    GlobalDeviceId device_id) const {
+  std::optional<LogicalDeviceId> res;
   int64_t id = device_id.value();
   for (int r = 0; r < replica_count(); ++r) {
     for (int c = 0; c < computation_count(); ++c) {
@@ -45,7 +85,7 @@ DeviceAssignment::LogicalIdForDevice(GlobalDeviceId device_id) const {
         if (res.has_value()) {
           return Internal("Device %d not unique in %v", id, *this);
         }
-        res = LogicalID{r, c};
+        res = LogicalDeviceId{r, c};
       }
     }
   }
@@ -57,24 +97,25 @@ DeviceAssignment::LogicalIdForDevice(GlobalDeviceId device_id) const {
 
 absl::StatusOr<int> DeviceAssignment::ReplicaIdForDevice(
     GlobalDeviceId device_id) const {
-  ABSL_ASSIGN_OR_RETURN(const LogicalID logical_id, LogicalIdForDevice(device_id));
+  ABSL_ASSIGN_OR_RETURN(const LogicalDeviceId logical_id,
+                   LogicalIdForDevice(device_id));
   return logical_id.replica_id;
 }
 
 absl::StatusOr<int> DeviceAssignment::PartitionIdForDevice(
     GlobalDeviceId device_id) const {
-  ABSL_ASSIGN_OR_RETURN(const LogicalID logical_id, LogicalIdForDevice(device_id));
+  ABSL_ASSIGN_OR_RETURN(const LogicalDeviceId logical_id,
+                   LogicalIdForDevice(device_id));
   return logical_id.computation_id;
 }
 
-absl::flat_hash_map<GlobalDeviceId, DeviceAssignment::LogicalID>
+absl::flat_hash_map<GlobalDeviceId, LogicalDeviceId>
 DeviceAssignment::GetDeviceToLogicalIdMap() const {
-  absl::flat_hash_map<GlobalDeviceId, DeviceAssignment::LogicalID>
-      device_to_logical_id;
+  absl::flat_hash_map<GlobalDeviceId, LogicalDeviceId> device_to_logical_id;
   for (int r = 0; r < replica_count(); ++r) {
     for (int c = 0; c < computation_count(); ++c) {
       GlobalDeviceId device_id((*this)(r, c));
-      device_to_logical_id[device_id] = DeviceAssignment::LogicalID{r, c};
+      device_to_logical_id[device_id] = LogicalDeviceId{r, c};
     }
   }
   return device_to_logical_id;

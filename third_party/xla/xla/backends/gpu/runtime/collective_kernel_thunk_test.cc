@@ -51,6 +51,7 @@ limitations under the License.
 #include "xla/backends/gpu/runtime/collective_clique_requests.h"
 #include "xla/backends/gpu/runtime/collective_cliques.h"
 #include "xla/backends/gpu/runtime/collective_execution.h"
+#include "xla/backends/gpu/runtime/collective_kernel_thunk.pb.h"
 #include "xla/backends/gpu/runtime/collective_memory.h"
 #include "xla/backends/gpu/runtime/collective_memory_cache.h"
 #include "xla/backends/gpu/runtime/collective_params.h"
@@ -60,7 +61,9 @@ limitations under the License.
 #include "xla/backends/gpu/runtime/gpu_executable_run_options.h"
 #include "xla/backends/gpu/runtime/reduce_scatter.h"
 #include "xla/backends/gpu/runtime/thunk.h"
+#include "xla/backends/gpu/runtime/thunk.pb.h"
 #include "xla/backends/gpu/runtime/thunk_test_utils.h"
+#include "xla/backends/gpu/target_lowering/ptx_compile_options_from_debug_options.h"
 #include "xla/core/collectives/clique_id.h"
 #include "xla/core/collectives/clique_key.h"
 #include "xla/core/collectives/collectives.h"
@@ -72,7 +75,6 @@ limitations under the License.
 #include "xla/service/buffer_assignment.h"
 #include "xla/service/device_assignment.h"
 #include "xla/service/gpu/launch_dimensions.h"
-#include "xla/service/gpu/ptx_compile_options_from_debug_options.h"
 #include "xla/service/service_executable_run_options.h"
 #include "xla/service/shaped_slice.h"
 #include "xla/shape.h"
@@ -1560,6 +1562,218 @@ INSTANTIATE_TEST_SUITE_P(
     [](const ::testing::TestParamInfo<KernelSpecTestCase>& info) {
       return info.param.test_name;
     });
+
+// Tests IO pointer tables through proto roundtrip, CUDA graph capture, and
+// in-place refresh on Initialize when buffer addresses change. Uses 3 buffers
+// (odd count) and a 1-entry peer table (8 B) so both the start of the tables
+// and the output table must round up to 16-byte alignment.
+TEST(CollectiveKernelThunkTest, IoPointerTablesUpdateUnderCommandBuffer) {
+  se::StreamExecutor* executor = GetGpuExecutor(0);
+  if (!executor->GetDeviceDescription().gpu_compute_capability().IsCuda()) {
+    GTEST_SKIP() << "PTX test kernel requires CUDA";
+  }
+  // Low 4 bits of d0 carry `(in_tbl | out_tbl) & 15` to verify 16B alignment.
+  constexpr absl::string_view kCopyViaTablesPtx = R"(
+.version 7.0
+.target sm_70
+.address_size 64
+.visible .entry copy_via_tables(.param .u64 in_tbl, .param .u64 out_tbl) {
+  .reg .u64 %it, %ot, %i, %o, %m; .reg .u32 %v, %mis;
+  ld.param.u64 %it, [in_tbl]; ld.param.u64 %ot, [out_tbl];
+  or.b64 %m, %it, %ot;        and.b64 %m, %m, 15;
+  cvt.u32.u64 %mis, %m;
+  ld.global.u64 %i, [%it];    ld.global.u64 %o, [%ot];
+  ld.global.u32 %v, [%i];     or.b32 %v, %v, %mis;    st.global.u32 [%o], %v;
+  ld.global.u64 %i, [%it+8];  ld.global.u64 %o, [%ot+8];
+  ld.global.u32 %v, [%i];     st.global.u32 [%o], %v;
+  ld.global.u64 %i, [%it+16]; ld.global.u64 %o, [%ot+16];
+  ld.global.u32 %v, [%i];     st.global.u32 [%o], %v;
+  ret;
+})";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<se::Stream> stream,
+                       executor->CreateStream());
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<se::Stream> async_stream,
+                       executor->CreateStream());
+  std::vector<BufferAllocation> allocs;
+  allocs.reserve(6);
+  for (int i = 0; i < 6; ++i) {
+    allocs.emplace_back(i, sizeof(uint32_t), 0);
+  }
+  std::vector<CollectiveThunk::Buffer> buffers = {
+      MakeNoOpBuffer(allocs[0], allocs[3], 1),
+      MakeNoOpBuffer(allocs[1], allocs[4], 1),
+      MakeNoOpBuffer(allocs[2], allocs[5], 1)};
+  ReplicaGroup group;
+  group.add_replica_ids(0);
+  CollectiveConfig config{
+      {U32, U32, U32},
+      {group},
+      CollectiveOpGroupMode::COLLECTIVE_OP_GROUP_MODE_CROSS_REPLICA,
+      false};
+  CollectiveKernelSpec spec;
+  spec.codegen_config.input_buffer_specs.assign(
+      3, {false, SymmetricMemoryType::kNone});
+  spec.codegen_config.output_buffer_specs.assign(
+      3, {false, SymmetricMemoryType::kNone});
+  spec.scratch_buffers.push_back(
+      {64, false, SymmetricMemoryType::kXlaRendezvous, false, false});
+  spec.codegen_config.argument_descriptors = {{KernelArgType::kInputTable},
+                                              {KernelArgType::kOutputTable}};
+  CollectiveKernelThunk orig(Thunk::ThunkInfo(), config, spec, buffers, true,
+                             "copy_via_tables", LaunchDimensions(1, 1), 1);
+  ASSERT_OK_AND_ASSIGN(ThunkProto proto, orig.ToProto());
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<CollectiveKernelThunk> thunk,
+                       CollectiveKernelThunk::FromProto(
+                           Thunk::ThunkInfo(), proto.collective_kernel_thunk(),
+                           allocs, /*devices_in_process=*/1));
+  DeviceAssignment device_assignment(1, 1);
+  device_assignment(0, 0) = 0;
+  GpuExecutableRunOptions gpu_options;
+  gpu_options.set_gpu_global_device_ids(GpuExecutableRunOptions::DeviceIdMap{
+      {LocalDeviceId(0), GlobalDeviceId(0)}});
+  ServiceExecutableRunOptions run_options;
+  run_options.mutable_run_options()->set_stream(stream.get());
+  run_options.mutable_run_options()->set_device_assignment(&device_assignment);
+  run_options.mutable_run_options()->set_gpu_executable_run_options(
+      &gpu_options);
+  run_options.mutable_run_options()->set_local_device_count(1);
+  std::vector<se::Stream*> async_streams = {async_stream.get()};
+  ASSERT_OK_AND_ASSIGN(
+      CollectiveParams collective_params,
+      CollectiveParams::Create(run_options, async_streams, LocalDeviceId(0)));
+  auto alloc_u32 = [&](uint32_t v) {
+    se::DeviceAddress<uint32_t> buf = executor->AllocateArray<uint32_t>(1, 0);
+    CHECK_OK(stream->Memcpy(&buf, &v, sizeof(v)));
+    return buf;
+  };
+  auto read_u32 = [&](se::DeviceAddress<uint32_t> buf) {
+    uint32_t out = 0;
+    CHECK_OK(stream->Memcpy(&out, buf, sizeof(out)));
+    CHECK_OK(stream->BlockHostUntilDone());
+    return out;
+  };
+  se::DeviceAddress<uint32_t> s0_a = alloc_u32(0x10), s1_a = alloc_u32(0x20),
+                              s2_a = alloc_u32(0x30), d0_a = alloc_u32(0),
+                              d1_a = alloc_u32(0), d2_a = alloc_u32(0),
+                              s0_b = alloc_u32(0x40), s1_b = alloc_u32(0x50),
+                              s2_b = alloc_u32(0x60), d0_b = alloc_u32(0),
+                              d1_b = alloc_u32(0), d2_b = alloc_u32(0);
+  BufferAllocations alloc_a({s0_a, s1_a, s2_a, d0_a, d1_a, d2_a}, 0, nullptr);
+  BufferAllocations alloc_b({s0_b, s1_b, s2_b, d0_b, d1_b, d2_b}, 0, nullptr);
+  TestThunkParams thunk_params(executor, &alloc_a, stream.get());
+  thunk_params.WithRunOptions(&run_options)
+      .WithExecutableSource({/*text=*/kCopyViaTablesPtx})
+      .WithCollectiveParams(&collective_params);
+  ASSERT_OK(thunk->Initialize(thunk_params.InitializeParams()));
+  CommandStateManager state;
+  Command::RecordParams record_params = {state};
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<se::CommandBuffer> cmd_buf,
+      executor->CreateCommandBuffer(se::CommandBuffer::Mode::kPrimary));
+  ASSERT_OK(thunk->Record(thunk_params.ExecuteParams(), record_params,
+                          Command::RecordCreate{{}}, cmd_buf.get()));
+  ASSERT_OK(cmd_buf->Finalize());
+  ASSERT_OK(cmd_buf->Submit(stream.get()));
+  ASSERT_OK(stream->BlockHostUntilDone());
+  EXPECT_EQ(read_u32(d0_a), 0x10);
+  EXPECT_EQ(read_u32(d1_a), 0x20);
+  EXPECT_EQ(read_u32(d2_a), 0x30);
+  // Switch buffer addresses, re-initialize, and replay the captured graph.
+  thunk_params.WithBufferAllocations(&alloc_b);
+  ASSERT_OK(thunk->Initialize(thunk_params.InitializeParams()));
+  ASSERT_OK(cmd_buf->Submit(stream.get()));
+  ASSERT_OK(stream->BlockHostUntilDone());
+  EXPECT_EQ(read_u32(d0_b), 0x40);
+  EXPECT_EQ(read_u32(d1_b), 0x50);
+  EXPECT_EQ(read_u32(d2_b), 0x60);
+
+  // IO tables require at least one buffer.
+  CollectiveKernelSpec empty_spec;
+  empty_spec.codegen_config.argument_descriptors = {
+      {KernelArgType::kInputTable}};
+  CollectiveKernelThunk empty_thunk(Thunk::ThunkInfo(), config, empty_spec,
+                                    /*buffers=*/{}, true, "copy_via_tables",
+                                    LaunchDimensions(1, 1), 1);
+  EXPECT_THAT(empty_thunk.Prepare(thunk_params.PrepareParams()),
+              StatusIs(absl::StatusCode::kInternal,
+                       HasSubstr("IO tables need at least one buffer.")));
+}
+
+TEST(CollectiveKernelThunkTest, ArgTypeProtoRoundTripAndLegacyFormat) {
+  constexpr struct {
+    KernelArgType cpp;
+    KernelArgTypeProto proto;
+  } kAllTypes[] = {
+      {KernelArgType::kInputBuffer, KERNEL_ARG_TYPE_INPUT_BUFFER},
+      {KernelArgType::kOutputBuffer, KERNEL_ARG_TYPE_OUTPUT_BUFFER},
+      {KernelArgType::kRuntimeRank, KERNEL_ARG_TYPE_RUNTIME_RANK},
+      {KernelArgType::kInvocationCount, KERNEL_ARG_TYPE_INVOCATION_COUNT},
+      {KernelArgType::kScratchBuffer, KERNEL_ARG_TYPE_SCRATCH_BUFFER},
+      {KernelArgType::kInputTable, KERNEL_ARG_TYPE_INPUT_TABLE},
+      {KernelArgType::kOutputTable, KERNEL_ARG_TYPE_OUTPUT_TABLE},
+  };
+  auto load = [](const CollectiveKernelThunkProto& proto) {
+    return CollectiveKernelThunk::FromProto(Thunk::ThunkInfo(), proto,
+                                            /*buffer_allocations=*/{},
+                                            /*devices_in_process=*/1);
+  };
+
+  CollectiveKernelThunkProto legacy_proto;
+  *legacy_proto.mutable_launch_dimensions() = LaunchDimensions(1, 1).ToProto();
+  for (int i = 0; i < 5; ++i) {
+    legacy_proto.mutable_kernel_spec()->add_argument_descriptors()->set_type(
+        static_cast<KernelArgTypeProto>(i));
+  }
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<CollectiveKernelThunk> legacy,
+                       load(legacy_proto));
+  ASSERT_EQ(legacy->kernel_spec().codegen_config.argument_descriptors.size(),
+            5);
+  for (int i = 0; i < 5; ++i) {
+    EXPECT_EQ(legacy->kernel_spec().codegen_config.argument_descriptors[i].type,
+              kAllTypes[i].cpp);
+  }
+
+  CollectiveKernelSpec spec;
+  for (const auto& entry : kAllTypes) {
+    spec.codegen_config.argument_descriptors.push_back({entry.cpp});
+  }
+  CollectiveKernelThunk orig(Thunk::ThunkInfo(), CollectiveConfig{}, spec,
+                             /*buffers=*/{},
+                             /*is_collective_kernel_enabled=*/true, "k",
+                             LaunchDimensions(1, 1), /*devices_in_process=*/1);
+  ASSERT_OK_AND_ASSIGN(ThunkProto saved, orig.ToProto());
+  const CollectiveKernelThunkProto& saved_ck = saved.collective_kernel_thunk();
+  ASSERT_EQ(saved_ck.kernel_spec().argument_descriptors_size(), 7);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<CollectiveKernelThunk> reloaded,
+                       load(saved_ck));
+  ASSERT_EQ(reloaded->kernel_spec().codegen_config.argument_descriptors.size(),
+            7);
+  for (int i = 0; i < 7; ++i) {
+    const KernelArgDescriptorProto& desc =
+        saved_ck.kernel_spec().argument_descriptors(i);
+    EXPECT_EQ(desc.type(), static_cast<KernelArgTypeProto>(kAllTypes[i].cpp));
+    EXPECT_EQ(desc.named_type(), kAllTypes[i].proto);
+    EXPECT_EQ(
+        reloaded->kernel_spec().codegen_config.argument_descriptors[i].type,
+        kAllTypes[i].cpp);
+  }
+
+  legacy_proto.mutable_kernel_spec()
+      ->mutable_argument_descriptors(0)
+      ->set_named_type(KERNEL_ARG_TYPE_OUTPUT_TABLE);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<CollectiveKernelThunk> override_thunk,
+                       load(legacy_proto));
+  ASSERT_EQ(
+      override_thunk->kernel_spec().codegen_config.argument_descriptors.size(),
+      5);
+  EXPECT_EQ(
+      override_thunk->kernel_spec().codegen_config.argument_descriptors[0].type,
+      KernelArgType::kOutputTable);
+
+  legacy_proto.mutable_kernel_spec()->mutable_argument_descriptors(1)->set_type(
+      static_cast<KernelArgTypeProto>(5));
+  EXPECT_THAT(load(legacy_proto), StatusIs(absl::StatusCode::kInternal));
+}
 
 // The collective kernels synchronize across thread blocks, so all blocks of a
 // grid must be resident on the device at the same time. We conservatively

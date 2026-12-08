@@ -14,7 +14,10 @@
 
 #include "xla/python/ifrt_proxy/client/array.h"
 
+#include <cstdint>
 #include <memory>
+#include <optional>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -24,6 +27,7 @@
 #include "absl/status/status.h"
 #include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/cord.h"
 #include "absl/strings/string_view.h"
 #include "absl/time/time.h"
 #include "absl/types/span.h"
@@ -35,6 +39,8 @@
 #include "xla/python/ifrt/basic_device_list.h"
 #include "xla/python/ifrt/device.h"
 #include "xla/python/ifrt/dtype.h"
+#include "xla/python/ifrt/dtype.pb.h"
+#include "xla/python/ifrt/layout.h"
 #include "xla/python/ifrt/memory.h"
 #include "xla/python/ifrt/mock.h"
 #include "xla/python/ifrt/remap_plan.h"
@@ -46,6 +52,7 @@
 #include "xla/python/ifrt_proxy/client/mock_client_session.h"
 #include "xla/python/ifrt_proxy/client/mock_host_buffer.h"
 #include "xla/python/ifrt_proxy/client/rpc_helper.h"
+#include "xla/python/ifrt_proxy/common/array_util.h"
 #include "xla/python/ifrt_proxy/common/ifrt_service.pb.h"
 #include "xla/python/ifrt_proxy/common/test_utils.h"
 #include "xla/python/ifrt_proxy/common/types.h"
@@ -393,6 +400,236 @@ TEST_F(ArrayTest, BitcastArraysSuccess) {
       result.value().at(0)->pjrt_layout();
   ASSERT_NE(new_layout, nullptr);
   EXPECT_EQ(*new_layout, *kLayout2);
+}
+
+TEST_F(ArrayTest, MakeBytesArrayRequiresProtocolVersion) {
+  std::vector<absl::Cord> data = {
+      absl::Cord(absl::string_view("\x00\xff", 2)),
+  };
+
+  IfrtProxyVersion old_version = Version();
+  old_version.set_protocol_version(protocol_version::kBytesDType - 1);
+  auto old_rpc_helper = std::make_shared<RpcHelper>(old_version, session_);
+  old_rpc_helper->set_host_buffer_store(host_buffer_store_);
+
+  EXPECT_CALL(*host_buffer_store_, Store(_, testing::An<absl::string_view>()))
+      .Times(0);
+  EXPECT_THAT(
+      Array::MakeArrayFromHostBuffer(
+          mock_client_.get(), old_rpc_helper, data.data(),
+          DType(DType::Kind::kBytes), Shape({1}),
+          /*byte_strides=*/std::nullopt, sharding_, /*layout=*/nullptr,
+          xla::ifrt::Client::HostBufferSemantics::kImmutableOnlyDuringCall,
+          /*host_buffer_hold=*/nullptr),
+      absl_testing::StatusIs(absl::StatusCode::kUnimplemented));
+
+  // Non-null custom layout for kBytes is rejected synchronously before upload.
+  TF_ASSERT_OK_AND_ASSIGN(LayoutRef custom_layout, CompactLayout::Create({0}));
+  EXPECT_THAT(
+      Array::MakeArrayFromHostBuffer(
+          mock_client_.get(), rpc_helper_, data.data(),
+          DType(DType::Kind::kBytes), Shape({1}),
+          /*byte_strides=*/std::nullopt, sharding_, custom_layout,
+          xla::ifrt::Client::HostBufferSemantics::kImmutableOnlyDuringCall,
+          /*host_buffer_hold=*/nullptr),
+      absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
+
+  std::string captured_payload;
+  EXPECT_CALL(*host_buffer_store_, Store(_, testing::An<absl::string_view>()))
+      .WillOnce(
+          [&captured_payload](uint64_t /*handle*/, absl::string_view payload) {
+            captured_payload = std::string(payload);
+            return tsl::Future<>(absl::OkStatus());
+          });
+  IfrtResponse make_resp;
+  make_resp.mutable_make_array_from_host_buffer_response()->set_array_handle(1);
+  DTypeProto::Kind captured_dtype_kind = DTypeProto::KIND_UNSPECIFIED;
+  EXPECT_CALL(
+      *session_,
+      Enqueue(IfrtRequestOfType(IfrtRequest::kMakeArrayFromHostBufferRequest)))
+      .WillOnce(
+          [&captured_dtype_kind, make_resp](std::shared_ptr<IfrtRequest> req) {
+            captured_dtype_kind =
+                req->make_array_from_host_buffer_request().dtype().kind();
+            return tsl::Future<std::shared_ptr<IfrtResponse>>(
+                std::make_shared<IfrtResponse>(make_resp));
+          });
+  TF_ASSERT_OK_AND_ASSIGN(
+      ArrayRef array,
+      Array::MakeArrayFromHostBuffer(
+          mock_client_.get(), rpc_helper_, data.data(),
+          DType(DType::Kind::kBytes), Shape({1}),
+          /*byte_strides=*/std::nullopt, sharding_, /*layout=*/nullptr,
+          xla::ifrt::Client::HostBufferSemantics::kImmutableOnlyDuringCall,
+          /*host_buffer_hold=*/nullptr));
+  EXPECT_EQ(array->dtype(), DType(DType::Kind::kBytes));
+  EXPECT_EQ(captured_dtype_kind, DTypeProto::KIND_BYTES);
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::vector<absl::Cord> deserialized,
+      DeserializeStringHostBufferFromString(captured_payload));
+  EXPECT_EQ(deserialized, data);
+}
+
+TEST_F(ArrayTest, BytesArrayCopyToHostBuffer) {
+  const std::vector<absl::Cord> expected = {
+      absl::Cord(absl::string_view("\x00\xff\xfe\x80", 4)),
+      absl::Cord(absl::string_view("raw\0bytes", 9)),
+  };
+  TF_ASSERT_OK_AND_ASSIGN(auto serialized, SerializeStringHostBuffer(expected));
+
+  IfrtResponse copy_resp;
+  copy_resp.mutable_copy_to_host_buffer_response();
+  EXPECT_CALL(*session_,
+              Enqueue(IfrtRequestOfType(IfrtRequest::kCopyToHostBufferRequest)))
+      .WillOnce(MockClientSessionReturnResponse(copy_resp));
+  EXPECT_CALL(*host_buffer_store_, Lookup(_))
+      .WillOnce(Return(tsl::Future<absl::Cord>(absl::Cord(*serialized))));
+  EXPECT_CALL(*host_buffer_store_, Delete(_))
+      .WillOnce(Return(tsl::Future<>(absl::OkStatus())));
+
+  auto array = tsl::MakeRef<Array>(mock_client_.get(), rpc_helper_,
+                                   DType(DType::Kind::kBytes), Shape({2}),
+                                   sharding_, ArrayHandle{1234},
+                                   /*layout=*/nullptr);
+  std::vector<absl::Cord> read_back(2);
+  TF_ASSERT_OK(array
+                   ->CopyToHostBuffer(read_back.data(),
+                                      /*byte_strides=*/std::nullopt,
+                                      ArrayCopySemantics::kAlwaysCopy)
+                   .Await());
+  EXPECT_EQ(read_back, expected);
+}
+
+TEST_F(ArrayTest, MakeArraysFromHostBufferShardsBytesOldVersionFailsUpFront) {
+  std::vector<float> f32_data = {1.0f};
+  IfrtProxyVersion old_version = Version();
+  old_version.set_protocol_version(protocol_version::kBytesDType - 1);
+  auto old_rpc_helper = std::make_shared<RpcHelper>(old_version, session_);
+  old_rpc_helper->set_host_buffer_store(host_buffer_store_);
+
+  // Mixed batch: non-kBytes spec[0] followed by kBytes spec[1] with empty
+  // buffers must fail up front without starting any Store() or Delete().
+  EXPECT_CALL(*host_buffer_store_, Store(_, testing::An<absl::string_view>()))
+      .Times(0);
+  EXPECT_CALL(*host_buffer_store_, Delete(_)).Times(0);
+  std::vector<xla::ifrt::Client::MakeArraysFromHostBufferShardsSpec> old_specs =
+      {
+          {/*buffers=*/{{{0},
+                         xla::ifrt::Client::HostBuffer{
+                             f32_data.data(), DType(DType::Kind::kF32),
+                             Shape({1}), std::nullopt, nullptr}}},
+           /*array_spec=*/ArraySpec{DType(DType::Kind::kF32), Shape({1}),
+                                    sharding_}},
+          {/*buffers=*/{},
+           /*array_spec=*/ArraySpec{DType(DType::Kind::kBytes), Shape({1}),
+                                    sharding_}},
+      };
+  EXPECT_THAT(
+      Array::MakeArraysFromHostBufferShards(
+          mock_client_.get(), old_rpc_helper, absl::MakeSpan(old_specs),
+          xla::ifrt::Client::HostBufferSemantics::kImmutableOnlyDuringCall),
+      absl_testing::StatusIs(absl::StatusCode::kUnimplemented));
+}
+
+TEST_F(ArrayTest, MakeArraysFromHostBufferShardsBytesPayload) {
+  std::vector<absl::Cord> bytes_data = {
+      absl::Cord(absl::string_view("\x00\xff", 2)),
+  };
+  std::string captured_payload;
+  EXPECT_CALL(*host_buffer_store_, Store(_, testing::An<absl::string_view>()))
+      .WillOnce(
+          [&captured_payload](uint64_t /*handle*/, absl::string_view payload) {
+            captured_payload = std::string(payload);
+            return tsl::Future<>(absl::OkStatus());
+          });
+  IfrtResponse shards_resp;
+  shards_resp.mutable_make_arrays_from_host_buffer_shards_response()
+      ->add_array_handles(1);
+  DTypeProto::Kind captured_array_spec_kind = DTypeProto::KIND_UNSPECIFIED;
+  DTypeProto::Kind captured_host_buffer_kind = DTypeProto::KIND_UNSPECIFIED;
+  EXPECT_CALL(*session_,
+              Enqueue(IfrtRequestOfType(
+                  IfrtRequest::kMakeArraysFromHostBufferShardsRequest)))
+      .WillOnce([&captured_array_spec_kind, &captured_host_buffer_kind,
+                 shards_resp](std::shared_ptr<IfrtRequest> req) {
+        const auto& spec_proto =
+            req->make_arrays_from_host_buffer_shards_request().specs(0);
+        captured_array_spec_kind = spec_proto.array_spec().dtype().kind();
+        captured_host_buffer_kind = spec_proto.host_buffers(0).dtype().kind();
+        return tsl::Future<std::shared_ptr<IfrtResponse>>(
+            std::make_shared<IfrtResponse>(shards_resp));
+      });
+  std::vector<xla::ifrt::Client::MakeArraysFromHostBufferShardsSpec> new_specs =
+      {
+          {/*buffers=*/{{{0},
+                         xla::ifrt::Client::HostBuffer{
+                             bytes_data.data(), DType(DType::Kind::kBytes),
+                             Shape({1}), std::nullopt, nullptr}}},
+           /*array_spec=*/ArraySpec{DType(DType::Kind::kBytes), Shape({1}),
+                                    sharding_}},
+      };
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::vector<ArrayRef> arrays,
+      Array::MakeArraysFromHostBufferShards(
+          mock_client_.get(), rpc_helper_, absl::MakeSpan(new_specs),
+          xla::ifrt::Client::HostBufferSemantics::kImmutableOnlyDuringCall));
+  ASSERT_EQ(arrays.size(), 1);
+  EXPECT_EQ(arrays[0]->dtype(), DType(DType::Kind::kBytes));
+  EXPECT_EQ(captured_array_spec_kind, DTypeProto::KIND_BYTES);
+  EXPECT_EQ(captured_host_buffer_kind, DTypeProto::KIND_BYTES);
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::vector<absl::Cord> deserialized,
+      DeserializeStringHostBufferFromString(captured_payload));
+  EXPECT_EQ(deserialized, bytes_data);
+}
+
+TEST_F(ArrayTest, BytesDTypeVersionGateAcrossArrayRpcs) {
+  IfrtProxyVersion old_version = Version();
+  old_version.set_protocol_version(protocol_version::kBytesDType - 1);
+  auto old_rpc_helper = std::make_shared<RpcHelper>(old_version, session_);
+  old_rpc_helper->set_host_buffer_store(host_buffer_store_);
+
+  ArraySpec bytes_spec{DType(DType::Kind::kBytes), Shape({1}), sharding_};
+  ArraySpec f32_spec{DType(DType::Kind::kF32), Shape({1}), sharding_};
+  auto f32_array = tsl::MakeRef<Array>(mock_client_.get(), old_rpc_helper,
+                                       DType(DType::Kind::kF32), Shape({1}),
+                                       sharding_, ArrayHandle{1234}, kLayout1);
+  std::vector<ArrayRef> single_arr = {f32_array};
+
+  EXPECT_THAT(Array::MakeErrorArrays(mock_client_.get(), old_rpc_helper,
+                                     absl::InternalError("boom"), {bytes_spec}),
+              absl_testing::StatusIs(absl::StatusCode::kUnimplemented));
+
+  EXPECT_THAT(Array::AssembleArrayFromSingleDeviceArrays(
+                  mock_client_.get(), old_rpc_helper,
+                  DType(DType::Kind::kBytes), Shape({1}), sharding_,
+                  absl::MakeSpan(single_arr), ArrayCopySemantics::kAlwaysCopy,
+                  SingleDeviceShardSemantics::kAddressableShards),
+              absl_testing::StatusIs(absl::StatusCode::kUnimplemented));
+
+  absl::flat_hash_map<int, std::vector<RemapPlan::InputDeviceRange>>
+      input_devices_for_output_map;
+  input_devices_for_output_map[0].push_back(
+      {/*in_array=*/0, sharding_->devices()});
+  RemapPlan remap_in_plan({bytes_spec}, {f32_spec},
+                          input_devices_for_output_map);
+  EXPECT_THAT(Array::RemapArrays(mock_client_.get(), old_rpc_helper,
+                                 remap_in_plan, absl::MakeSpan(single_arr),
+                                 ArrayCopySemantics::kReuseInput),
+              absl_testing::StatusIs(absl::StatusCode::kUnimplemented));
+
+  RemapPlan remap_out_plan({f32_spec}, {bytes_spec},
+                           input_devices_for_output_map);
+  EXPECT_THAT(Array::RemapArrays(mock_client_.get(), old_rpc_helper,
+                                 remap_out_plan, absl::MakeSpan(single_arr),
+                                 ArrayCopySemantics::kReuseInput),
+              absl_testing::StatusIs(absl::StatusCode::kUnimplemented));
+
+  std::vector<ArraySpec> bitcast_specs = {bytes_spec};
+  EXPECT_THAT(Array::BitcastArrays(mock_client_.get(), old_rpc_helper,
+                                   absl::MakeSpan(single_arr), bitcast_specs,
+                                   ArrayCopySemantics::kDonateInput),
+              absl_testing::StatusIs(absl::StatusCode::kUnimplemented));
 }
 
 }  // namespace

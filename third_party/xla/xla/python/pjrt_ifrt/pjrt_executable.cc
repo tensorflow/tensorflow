@@ -601,7 +601,7 @@ absl::StatusOr<ExecutableRef> PjRtExecutable::Create(
     donatable_input_indices.push_back(static_cast<int>(param_idx));
   }
 
-  ABSL_ASSIGN_OR_RETURN(std::unique_ptr<xla::PjRtExecutable> pjrt_executable,
+  ABSL_ASSIGN_OR_RETURN(xla::PjRtExecutableRef pjrt_executable,
                    phase_compiler->LinkRelocatables(
                        std::move(compile_options), topology,
                        std::move(entrypoint), std::move(dependencies)));

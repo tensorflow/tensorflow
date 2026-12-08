@@ -184,14 +184,6 @@ struct XlaOpAsmDialectInterface : public mlir::OpAsmDialectInterface {
 
 void XlaDialect::initialize() {
   RegisterSymbolicExprStorage(getContext());
-  addOperations<
-#define GET_OP_LIST
-#include "xla/codegen/emitters/ir/xla_ops.cc.inc"
-      >();
-  addAttributes<
-#define GET_ATTRDEF_LIST
-#include "xla/codegen/emitters/ir/xla_attrs.cc.inc"
-      >();
   addInterfaces<XlaInlinerInterface, XlaOpAsmDialectInterface>();
 }
 

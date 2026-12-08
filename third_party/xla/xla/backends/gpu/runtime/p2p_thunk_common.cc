@@ -35,6 +35,7 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/parser/hlo_parser.h"
 #include "xla/runtime/device_id.h"
+#include "xla/runtime/logical_device_id.h"
 #include "xla/service/device_assignment.h"
 #include "xla/service/source_target_pairs.h"
 #include "xla/shape.h"
@@ -147,7 +148,7 @@ absl::StatusOr<const int64_t> GetCollectiveCurrentId(
     CollectiveParams* collective_params, const P2PConfig& config) {
   GlobalDeviceId global_device_id = collective_params->global_device_id;
   ABSL_ASSIGN_OR_RETURN(
-      const DeviceAssignment::LogicalID current_logical_id,
+      const LogicalDeviceId current_logical_id,
       collective_params->device_assn->LogicalIdForDevice(global_device_id));
   const int64_t current_id =
       config.config.group_mode ==

@@ -3060,13 +3060,23 @@ HloInstruction* HloParserImpl::CreateInstruction(  // NOLINT
             }
 
             int64_t scan_dim_size = operands[0]->shape().dimensions(scan_dim);
+            auto insert_scan_dim =
+                [&](const Shape& s) -> absl::StatusOr<Shape> {
+              if (scan_dim > static_cast<int64_t>(s.dimensions().size())) {
+                return InvalidArgument(
+                    "scan dimension %d is out of range for output element of "
+                    "rank %d",
+                    scan_dim, s.dimensions().size());
+              }
+              return ShapeUtil::InsertDimensionAtIndex(s, scan_dim,
+                                                       scan_dim_size);
+            };
             const Shape& root_shape = computation->root_instruction()->shape();
             if (!root_shape.IsTuple()) {
               if (*num_carries > 0) {
                 return root_shape;
               }
-              return ShapeUtil::InsertDimensionAtIndex(root_shape, scan_dim,
-                                                       scan_dim_size);
+              return insert_scan_dim(root_shape);
             }
 
             std::vector<Shape> result_shapes;
@@ -3075,8 +3085,7 @@ HloInstruction* HloParserImpl::CreateInstruction(  // NOLINT
             for (int i = 0; i < root_shapes.size(); ++i) {
               Shape result_shape = root_shapes[i];
               if (i + *num_carries < root_shapes.size()) {
-                result_shape = ShapeUtil::InsertDimensionAtIndex(
-                    result_shape, scan_dim, scan_dim_size);
+                ABSL_ASSIGN_OR_RETURN(result_shape, insert_scan_dim(result_shape));
               }
               result_shapes.emplace_back(std::move(result_shape));
             }
@@ -5463,8 +5472,8 @@ bool HloParserImpl::SetValueInLiteralHelper(LocTy loc, ParsedElemT value,
   const ParsedElemComponentT parsed_real_value = GetReal(value);
   auto literal_real_value =
       static_cast<LiteralNativeComponentT>(parsed_real_value);
-  if (std::is_floating_point_v<ParsedElemT> ||
-      std::is_same_v<ParsedElemT, std::complex<double>>) {
+  if constexpr (std::is_floating_point_v<ParsedElemT> ||
+                std::is_same_v<ParsedElemT, std::complex<double>>) {
     if (!handle_nan(parsed_real_value, &literal_real_value)) {
       return false;
     }
@@ -5473,7 +5482,7 @@ bool HloParserImpl::SetValueInLiteralHelper(LocTy loc, ParsedElemT value,
   auto literal_imag_value =
       static_cast<LiteralNativeComponentT>(parsed_imag_value);
   if constexpr (std::is_same_v<ParsedElemT, std::complex<double>>) {
-    if (!handle_nan(parsed_real_value, &literal_imag_value)) {
+    if (!handle_nan(parsed_imag_value, &literal_imag_value)) {
       return false;
     }
   }

@@ -15,23 +15,90 @@ limitations under the License.
 
 #include "xla/hlo/testlib/filecheck.h"
 
+#include <algorithm>
+#include <cstdlib>
 #include <string>
 
 #include "absl/log/log.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/numbers.h"
 #include "absl/strings/str_cat.h"
+#include "absl/strings/str_replace.h"
 #include "absl/strings/string_view.h"
+#include "absl/strings/strip.h"
 #include "absl/types/span.h"
+#include "xla/hlo/testlib/filecheck_html_report.h"
 #include "xla/tsl/platform/env.h"
 #include "xla/tsl/platform/errors.h"
 #include "xla/tsl/platform/resource_loader.h"
 #include "xla/tsl/platform/subprocess.h"
+#include "xla/tsl/platform/test.h"
 #include "tsl/platform/path.h"
 #include "tsl/platform/platform.h"
 
 namespace xla {
+namespace {
+
+int FindNextTestOutputIndex(const ::testing::TestInfo* info) {
+  if (info == nullptr || info->result() == nullptr) {
+    return 1;
+  }
+  const ::testing::TestResult* result = info->result();
+  int max_index = 0;
+  for (int i = 0; i < result->test_property_count(); ++i) {
+    absl::string_view key = result->GetTestProperty(i).key();
+    int index = 0;
+    if (absl::ConsumePrefix(&key, "test_output") &&
+        absl::SimpleAtoi(key, &index)) {
+      max_index = std::max(max_index, index);
+    }
+  }
+  return max_index + 1;
+}
+
+void WriteFileCheckHtmlArtifact(tsl::Env* env, absl::string_view outputs_dir,
+                                const std::string& pattern_file,
+                                absl::string_view input,
+                                absl::string_view stderr_output) {
+  std::string pattern_contents;
+  if (absl::Status status =
+          tsl::ReadFileToString(env, pattern_file, &pattern_contents);
+      !status.ok()) {
+    LOG(WARNING) << "Failed to read FileCheck pattern file " << pattern_file
+                 << " for HTML failure report: " << status;
+    return;
+  }
+
+  const ::testing::TestInfo* info =
+      ::testing::UnitTest::GetInstance()->current_test_info();
+  std::string test_name = "filecheck";
+  std::string file_stem = "filecheck_failure";
+  if (info != nullptr) {
+    test_name = absl::StrCat(info->test_suite_name(), ".", info->name());
+    file_stem = absl::StrReplaceAll(
+        absl::StrCat(info->test_suite_name(), "_", info->name(), "_filecheck"),
+        {{"/", "_"}, {" ", "_"}});
+  }
+
+  std::string html = RenderFileCheckHtmlReport(test_name, pattern_contents,
+                                               input, stderr_output);
+
+  int output_index = FindNextTestOutputIndex(info);
+  std::string rel_path = absl::StrCat(file_stem, "_", output_index, ".html");
+  std::string full_path = tsl::io::JoinPath(outputs_dir, rel_path);
+  if (absl::Status write_status = tsl::WriteStringToFile(env, full_path, html);
+      write_status.ok()) {
+    ::testing::Test::RecordProperty(absl::StrCat("test_output", output_index),
+                                    rel_path);
+    LOG(ERROR) << "Wrote FileCheck HTML failure report to " << full_path;
+  } else {
+    LOG(WARNING) << "Failed to write FileCheck HTML report: " << write_status;
+  }
+}
+
+}  // namespace
 
 absl::StatusOr<bool> RunFileCheck(
     const std::string& input, absl::string_view pattern,
@@ -94,6 +161,13 @@ absl::StatusOr<bool> RunFileCheckWithPatternFile(
     // Log at ERROR level so these show up even if you don't pass --logtostderr.
     LOG(ERROR) << "FileCheck input was:\n" << input;
     LOG(ERROR) << "FileCheck stderr:\n" << standard_error;
+
+    if (absl::string_view outputs_dir = absl::NullSafeStringView(
+            std::getenv("TEST_UNDECLARED_OUTPUTS_DIR"));
+        !outputs_dir.empty()) {
+      WriteFileCheckHtmlArtifact(env, outputs_dir, pattern_file, input,
+                                 standard_error);
+    }
   } else if (!standard_error.empty()) {
     LOG(INFO) << "FileCheck input was:\n" << input;
     LOG(INFO) << "FileCheck stderr:\n" << standard_error;

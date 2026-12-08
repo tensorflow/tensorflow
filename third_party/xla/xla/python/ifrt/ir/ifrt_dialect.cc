@@ -93,10 +93,6 @@ void IfrtDialect::initialize() {
 #define GET_ATTRDEF_LIST
 #include "xla/python/ifrt/ir/ifrt_attrs.cc.inc"
       >();
-  addOperations<
-#define GET_OP_LIST
-#include "xla/python/ifrt/ir/ifrt_ops.cc.inc"
-      >();
   addInterfaces<IfrtAsmDialectInterface>();
 }
 
@@ -598,7 +594,7 @@ mlir::LogicalResult IfrtArrayType::verify(
     if (!shape.getShape().empty()) {
       return emitError() << "Token type cannot have non-empty shape";
     }
-  } else if (!llvm::isa<IfrtStringType>(element_type)) {
+  } else if (!llvm::isa<IfrtStringType, IfrtBytesType>(element_type)) {
     primitive_type = xla::ConvertMlirTypeToPrimitiveType(element_type);
     if (!xla::primitive_util::IsArrayType(primitive_type)) {
       return emitError() << "Unsupported array element type: " << element_type;
@@ -625,7 +621,7 @@ mlir::LogicalResult IfrtArrayType::verify(
   if (layout_value == kDefaultLayoutMode) {
     return mlir::success();
   }
-  if (llvm::isa<IfrtTokenType, IfrtStringType>(element_type)) {
+  if (llvm::isa<IfrtTokenType, IfrtStringType, IfrtBytesType>(element_type)) {
     return emitError() << "Array with element type " << element_type
                        << " only supports default layout mode, got "
                        << layout_attr;

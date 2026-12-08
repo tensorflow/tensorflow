@@ -16,63 +16,23 @@ limitations under the License.
 #include "xla/backends/gpu/core/autotuner/gpu_codegen_backend.h"
 
 #include <memory>
-#include <optional>
-#include <string>
-#include <utility>
-#include <vector>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include "absl/log/check.h"
-#include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
-#include "xla/autotune_results.pb.h"
-#include "xla/autotuning.pb.h"
-#include "xla/backends/core/autotuner/backend_config.pb.h"
-#include "xla/backends/core/autotuner/backends.pb.h"
-#include "xla/backends/core/autotuner/codegen_backend.h"
-#include "xla/backends/gpu/target_config/target_config.h"
 #include "xla/debug_options_flags.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/parser/hlo_parser.h"
-#include "xla/literal_util.h"
-#include "xla/service/compiler.h"
 #include "xla/service/gpu/backend_configs.pb.h"
-#include "xla/stream_executor/device_description.pb.h"
 #include "xla/xla.pb.h"
 
 namespace xla {
 namespace gpu {
 namespace {
-
-class TestGpuCodegenBackend : public GpuCodegenBackend {
- public:
-  TestGpuCodegenBackend(const DebugOptions* debug_options, Compiler* compiler,
-                        const Compiler::GpuTargetConfig* target_config)
-      : GpuCodegenBackend(autotuner::Backend::TRITON, debug_options, compiler,
-                          target_config) {}
-
-  std::string version() const override { return "1.0"; }
-
-  bool IsSupported(const HloInstruction& instr) override { return true; }
-
-  absl::StatusOr<std::vector<std::unique_ptr<BackendConfig>>>
-  GetSupportedConfigs(const HloInstruction& instr) override {
-    std::vector<std::unique_ptr<BackendConfig>> configs;
-    auto config = std::make_unique<BackendConfig>();
-    config->mutable_gemm()->set_algorithm(42);
-    configs.push_back(std::move(config));
-    return configs;
-  }
-
-  absl::Status ApplyConfig(HloInstruction& instr,
-                           const BackendConfig& config) override {
-    return absl::OkStatus();
-  }
-};
 
 class GpuCodegenBackendTest : public ::testing::Test {};
 
@@ -110,21 +70,6 @@ TEST_F(GpuCodegenBackendTest, AdjustDebugOptionsForAutotuning) {
   GpuCodegenBackend::AdjustDebugOptionsForAutotuning(unset_options);
   EXPECT_TRUE(unset_options.has_xla_gpu_enable_latency_hiding_scheduler());
   EXPECT_FALSE(unset_options.xla_gpu_enable_latency_hiding_scheduler());
-}
-
-TEST_F(GpuCodegenBackendTest, GetSupportedConfigsWithEstimates) {
-  DebugOptions debug_options = GetDebugOptionsFromFlags();
-  ASSERT_OK_AND_ASSIGN(
-      auto target_config,
-      GpuTargetConfig::FromProto(stream_executor::GpuTargetConfigProto()));
-  TestGpuCodegenBackend backend(&debug_options, nullptr, &target_config);
-
-  auto instr = HloInstruction::CreateConstant(LiteralUtil::CreateR0(1));
-  ASSERT_OK_AND_ASSIGN(std::vector<CodegenBackend::EstimatedConfig> configs,
-                       backend.GetSupportedConfigsWithEstimates(*instr));
-  ASSERT_EQ(configs.size(), 1);
-  EXPECT_EQ(configs[0].config->gemm().algorithm(), 42);
-  EXPECT_EQ(configs[0].estimated_runtime, std::nullopt);
 }
 
 bool HasDynamicSliceConfig(const HloModule& module,

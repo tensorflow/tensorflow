@@ -71,6 +71,10 @@ inline std::unique_ptr<mlir::Pass> CreateCanonicalizeBoundaryValuePass() {
   return Create<CanonicalizeBoundaryValuePass>();
 }
 
+inline std::unique_ptr<mlir::Pass> CreateSimplifyDynamicReshapePass() {
+  return Create<SimplifyDynamicReshapePass>();
+}
+
 inline void registerTensorFlowLitePasses() {
   registerTensorFlowLiteTdPasses();
   // Register TFLite Converter Passes
@@ -83,6 +87,7 @@ inline void registerTensorFlowLitePasses() {
 
   // TFL Optimization Passes
   Register<OptimizePass, OptimizePassOptions>();
+  Register<SimplifyDynamicReshapePass>();
   Register<OptimizeBatchMatmulPass>();
   Register<UnfreezeMutableGlobalTensorsPass>();
   Register<OptimizeBroadcastLikePass, OptimizeBroadcastLikePassOptions>();

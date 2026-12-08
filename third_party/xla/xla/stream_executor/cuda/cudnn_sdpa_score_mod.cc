@@ -293,7 +293,7 @@ Tensor ScoreModFunc::Compile(
       computation->MakeInstructionPostOrder();
   for (const xla::HloInstruction* hlo : instructions) {
     auto operand = [&hlo_to_cudnn, &hlo](int i) {
-      CHECK(hlo_to_cudnn.count(hlo->operand(i)));
+      CHECK(hlo_to_cudnn.contains(hlo->operand(i)));
       return hlo_to_cudnn[hlo->operand(i)];
     };
     // check if operand i is user input to the flex graph

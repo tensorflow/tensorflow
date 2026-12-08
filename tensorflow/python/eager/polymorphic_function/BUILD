@@ -14,7 +14,6 @@
 # ==============================================================================
 
 load("@xla//third_party/rules_python/python:py_library.bzl", "py_library")
-load("//tensorflow:pytype.default.bzl", "pytype_strict_library")
 load("//tensorflow:tensorflow.default.bzl", "cuda_py_strict_test", "tf_py_strict_test")
 load("//tensorflow/compiler/tests:build_defs.bzl", "tf_xla_py_strict_test")
 
@@ -53,9 +52,10 @@ py_library(
     deps = [],
 )
 
-pytype_strict_library(
+py_library(
     name = "atomic_function",
     srcs = ["atomic_function.py"],
+    type_checking = True,
     visibility = ["//tensorflow/python:__subpackages__"],
     deps = [
         ":attributes",

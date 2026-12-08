@@ -114,6 +114,14 @@ TEST_F(GpuLdgTest, LdgForNonParamRead) {
 //
 TEST_F(GpuLdgTest, NoLdgWhenSharingBuffer) {
   auto hlo_module = CreateNewVerifiedModule();
+  DebugOptions& debug_options =
+      hlo_module->mutable_config().mutable_debug_options();
+  // TODO(b/480040242): Decide whether to keep disabling multi-phase fusion
+  // here, update this test, or remove it (see comment above).
+  debug_options.set_xla_gpu_experimental_multi_phase_fusion(false);
+  // Allow ROOT add to reuse reduce's temp buffer in place.
+  debug_options.set_xla_gpu_experimental_temp_buffer_mode(
+      DebugOptions::TEMPS_MAY_SHARE_OUTPUTS);
   HloComputation::Builder builder(TestName());
 
   HloComputation* reduce_computation;

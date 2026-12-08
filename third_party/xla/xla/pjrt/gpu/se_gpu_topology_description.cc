@@ -311,10 +311,13 @@ StreamExecutorGpuTopologyDescription::MakeCanonicalShapeForMemorySpace(
       static_cast<int>(tsl::Fingerprint32("device"));
   static const int kUnpinnedHostMemorySpaceKindId =
       UnpinnedHostMemorySpace::kKindId;
+  static const int kSwapMemorySpaceKindId = SwapMemorySpace::kKindId;
 
-  // Only allow pinned host memory, unpinned host memory, or device memory.
+  // Only allow pinned host memory, unpinned host memory, swap memory, or device
+  // memory.
   if (memory_space_kind_id == kPinnedHostMemorySpaceKindId ||
-      memory_space_kind_id == kUnpinnedHostMemorySpaceKindId) {
+      memory_space_kind_id == kUnpinnedHostMemorySpaceKindId ||
+      memory_space_kind_id == kSwapMemorySpaceKindId) {
     shape.mutable_layout()->set_memory_space(Layout::kHostMemorySpace);
   } else if (memory_space_kind_id == kDeviceMemorySpaceKindId) {
     if (shape.has_layout()) {
@@ -333,7 +336,8 @@ absl::Span<const int>
 StreamExecutorGpuTopologyDescription::GetMemorySpaceKindIds() const {
   static const int kGpuMemorySpaceKindIds[] = {
       static_cast<int>(tsl::Fingerprint32("device")),
-      PinnedHostMemorySpace::kKindId, UnpinnedHostMemorySpace::kKindId};
+      PinnedHostMemorySpace::kKindId, UnpinnedHostMemorySpace::kKindId,
+      SwapMemorySpace::kKindId};
   return absl::MakeConstSpan(kGpuMemorySpaceKindIds);
 }
 

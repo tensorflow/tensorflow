@@ -1,0 +1,38 @@
+op {
+  name: "EncodeJxl"
+  input_arg {
+    name: "image"
+    type_attr: "T"
+  }
+  output_arg {
+    name: "contents"
+    type: DT_STRING
+  }
+  attr {
+    name: "quality"
+    type: "float"
+    default_value {
+      f: 95
+    }
+  }
+  attr {
+    name: "effort"
+    type: "int"
+    default_value {
+      i: 7
+    }
+  }
+  attr {
+    name: "T"
+    type: "type"
+    default_value {
+      type: DT_UINT8
+    }
+    allowed_values {
+      list {
+        type: DT_UINT8
+        type: DT_UINT16
+      }
+    }
+  }
+}

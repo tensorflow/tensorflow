@@ -31,6 +31,7 @@ limitations under the License.
 #include "absl/base/nullability.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
+#include "absl/functional/function_ref.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/log/vlog_is_on.h"
@@ -249,6 +250,8 @@ std::optional<DebugOptions::CommandBufferCmdType> GetCommandBufferCmdType(
 
 bool ThunkSequenceIsConvertible(const ThunkSequence& thunks,
                                 const CommandBufferConfig& config);
+bool LocalitySequenceIsStreamCapturable(const ThunkSequence& thunks,
+                                        const CommandBufferConfig& config);
 size_t CheckAsyncRegion(absl::Span<const std::unique_ptr<Thunk>> thunks,
                         const CommandBufferConfig& config);
 
@@ -394,7 +397,8 @@ static bool IsConvertible(
 static bool IsConvertible(const AsyncStartThunk& async_start_thunk,
                           const CommandBufferConfig& config) {
   if (async_start_thunk.execution_stream_id().is_locality_domain()) {
-    return false;
+    return LocalitySequenceIsStreamCapturable(async_start_thunk.thunks(),
+                                              config);
   }
   return ThunkSequenceIsConvertible(async_start_thunk.thunks(), config);
 }
@@ -466,6 +470,47 @@ bool IsConvertible(const Thunk& thunk, const CommandBufferConfig& config) {
         static_cast<const CollectiveGroupThunk&>(thunk).thunks(), config);
   }
   return true;
+}
+
+bool IsLocalityStreamCapturable(const Thunk& thunk,
+                                const CommandBufferConfig& config) {
+  if (thunk.kind() == Thunk::kSequential) {
+    return LocalitySequenceIsStreamCapturable(
+        static_cast<const SequentialThunk&>(thunk).thunks(), config);
+  }
+
+  // Locality regions with nested async execution are rejected separately.
+  if (thunk.kind() == Thunk::kAsyncStart || thunk.kind() == Thunk::kAsyncDone ||
+      !IsConvertible(thunk, config)) {
+    return false;
+  }
+
+  // Conservatively allow only thunk kinds whose eager execution paths are
+  // known to support CUDA stream capture and cross-execution graph reuse.
+  // Other kinds leave the complete locality region on the op-by-op path.
+  switch (thunk.kind()) {
+    case Thunk::kKernel:
+    case Thunk::kCustomKernel:
+    case Thunk::kCopy:
+    case Thunk::kGemm:
+    case Thunk::kCublasLtMatmul:
+    case Thunk::kCuDnn:
+    case Thunk::kConvolution:
+      return true;
+    case Thunk::kCustomCall:
+      // IsConvertible verifies that this is a typed FFI custom call whose
+      // registration explicitly declares command-buffer compatibility.
+      return dynamic_cast<const CustomCallThunk*>(&thunk) != nullptr;
+    default:
+      return false;
+  }
+}
+
+bool LocalitySequenceIsStreamCapturable(const ThunkSequence& thunks,
+                                        const CommandBufferConfig& config) {
+  return absl::c_all_of(thunks, [&](const std::unique_ptr<Thunk>& thunk) {
+    return IsLocalityStreamCapturable(*thunk, config);
+  });
 }
 
 bool ThunkSequenceIsConvertible(const ThunkSequence& thunks,
@@ -616,6 +661,166 @@ size_t AsyncJoinEnd(absl::Span<const std::unique_ptr<Thunk>> thunks,
   return thunks.size();
 }
 
+absl::Status ValidateLocalityAsyncRegions(const ThunkSequence& sequence) {
+  absl::flat_hash_set<uint64_t> locality_start_ids;
+  absl::flat_hash_set<uint64_t> seen_starts;
+  absl::flat_hash_set<uint64_t> seen_dones;
+
+  // Visits one logical thunk sequence, flattening only SequentialThunk
+  // containers. Async and control-flow bodies have independent start/done
+  // pairing scopes and are validated separately below.
+  auto visit_top_level =
+      [&](auto&& self, const ThunkSequence& thunks,
+          absl::FunctionRef<absl::Status(const Thunk*)> visit) -> absl::Status {
+    for (const std::unique_ptr<Thunk>& thunk : thunks) {
+      if (thunk->kind() == Thunk::kSequential) {
+        ABSL_RETURN_IF_ERROR(self(
+            self, static_cast<const SequentialThunk*>(thunk.get())->thunks(),
+            visit));
+      } else {
+        ABSL_RETURN_IF_ERROR(visit(thunk.get()));
+      }
+    }
+    return absl::OkStatus();
+  };
+
+  // First walk: identify all locality starts in this sequence, reject duplicate
+  // IDs, and reject locality regions nested in another async body (or any async
+  // start nested inside a locality region). The one-child-graph locality model
+  // cannot represent those nested stream scopes without losing affinity.
+  ABSL_RETURN_IF_ERROR(visit_top_level(
+      visit_top_level, sequence, [&](const Thunk* thunk) -> absl::Status {
+        if (thunk->kind() != Thunk::kAsyncStart) {
+          return absl::OkStatus();
+        }
+        const auto* start = static_cast<const AsyncStartThunk*>(thunk);
+
+        // A locality region must contain only synchronous nested work. Any
+        // nested async start would require another execution stream that is not
+        // available while tracing on the locality Green Context stream. Recurse
+        // into DynamicSliceFusionV2Thunk explicitly because it does not expose
+        // its embedded thunk sequence through Thunk::WalkNested.
+        auto walk_async_body = [&](auto&& self,
+                                   const ThunkSequence& body) -> absl::Status {
+          return body.WalkNested([&](const Thunk* nested) -> absl::Status {
+            if (nested->kind() == Thunk::kDynamicSliceFusion) {
+              return self(self,
+                          static_cast<const DynamicSliceFusionV2Thunk*>(nested)
+                              ->thunks());
+            }
+            if (nested->kind() != Thunk::kAsyncStart) {
+              return absl::OkStatus();
+            }
+            const auto* nested_start =
+                static_cast<const AsyncStartThunk*>(nested);
+            if (start->execution_stream_id().is_locality_domain()) {
+              return InvalidArgument(
+                  "Locality-domain async region %d contains nested async "
+                  "start %d on stream %v; nested async regions are "
+                  "unsupported",
+                  start->async_execution_id().value(),
+                  nested_start->async_execution_id().value(),
+                  nested_start->execution_stream_id());
+            }
+
+            // Locality regions also must not be embedded in another async
+            // body, because they cannot be paired reliably in the parent
+            // command graph.
+            if (nested_start->execution_stream_id().is_locality_domain()) {
+              return InvalidArgument(
+                  "Nested locality-domain async region %d is unsupported",
+                  nested_start->async_execution_id().value());
+            }
+            return absl::OkStatus();
+          });
+        };
+        ABSL_RETURN_IF_ERROR(walk_async_body(walk_async_body, start->thunks()));
+
+        if (start->execution_stream_id().is_locality_domain()) {
+          uint64_t id = start->async_execution_id().value();
+          if (!locality_start_ids.insert(id).second) {
+            return InvalidArgument(
+                "Duplicate locality-domain async start id %d", id);
+          }
+        }
+        return absl::OkStatus();
+      }));
+
+  // Second walk: validate the ordering and uniqueness of matching done thunks.
+  // Generic numeric/communication async pairs are ignored unless their ID
+  // belongs to one of the locality starts collected above.
+  ABSL_RETURN_IF_ERROR(visit_top_level(
+      visit_top_level, sequence, [&](const Thunk* thunk) -> absl::Status {
+        if (thunk->kind() == Thunk::kAsyncStart) {
+          const auto* start = static_cast<const AsyncStartThunk*>(thunk);
+          uint64_t id = start->async_execution_id().value();
+          if (locality_start_ids.contains(id)) {
+            seen_starts.insert(id);
+          }
+          return absl::OkStatus();
+        }
+        if (thunk->kind() != Thunk::kAsyncDone) {
+          return absl::OkStatus();
+        }
+
+        uint64_t id = static_cast<const AsyncDoneThunk*>(thunk)
+                          ->async_execution_id()
+                          .value();
+        if (!locality_start_ids.contains(id)) {
+          return absl::OkStatus();
+        }
+        if (!seen_starts.contains(id)) {
+          return InvalidArgument(
+              "Locality-domain async done id %d precedes its start", id);
+        }
+        if (!seen_dones.insert(id).second) {
+          return InvalidArgument("Duplicate locality-domain async done id %d",
+                                 id);
+        }
+        return absl::OkStatus();
+      }));
+
+  // Every locality start must have exactly one matching done in this sequence.
+  // A missing done would leave the parent graph without a join point for the
+  // locality child branch.
+  std::vector<uint64_t> sorted_start_ids(locality_start_ids.begin(),
+                                         locality_start_ids.end());
+  absl::c_sort(sorted_start_ids);
+  for (uint64_t id : sorted_start_ids) {
+    if (!seen_dones.contains(id)) {
+      return InvalidArgument("Unpaired locality-domain async start id %d", id);
+    }
+  }
+
+  // Final walk: recursively validate independent thunk sequences hidden inside
+  // control-flow and embedded-executor thunks. Pairing is checked within each
+  // condition, body, branch, or embedded sequence rather than across their
+  // boundaries.
+  ABSL_RETURN_IF_ERROR(visit_top_level(
+      visit_top_level, sequence, [&](const Thunk* thunk) -> absl::Status {
+        if (thunk->kind() == Thunk::kWhile) {
+          const auto* while_thunk = static_cast<const WhileThunk*>(thunk);
+          ABSL_RETURN_IF_ERROR(ValidateLocalityAsyncRegions(
+              while_thunk->condition_executor().thunks()));
+          return ValidateLocalityAsyncRegions(
+              while_thunk->body_executor().thunks());
+        }
+        if (thunk->kind() == Thunk::kConditional) {
+          const auto* conditional = static_cast<const ConditionalThunk*>(thunk);
+          for (const auto& branch : conditional->branch_executors()) {
+            ABSL_RETURN_IF_ERROR(ValidateLocalityAsyncRegions(branch.thunks()));
+          }
+        }
+        if (thunk->kind() == Thunk::kDynamicSliceFusion) {
+          const auto* dynamic_slice =
+              static_cast<const DynamicSliceFusionV2Thunk*>(thunk);
+          return ValidateLocalityAsyncRegions(dynamic_slice->thunks());
+        }
+        return absl::OkStatus();
+      }));
+  return absl::OkStatus();
+}
+
 absl::StatusOr<CommandExecutor::SynchronizationMode> GetSynchronizationMode(
     DebugOptions::CommandBufferSchedulingMode scheduling_mode) {
   switch (scheduling_mode) {
@@ -705,6 +910,31 @@ int64_t CountCommandBufferSize(ThunkSequence& thunks) {
   return std::max<int64_t>(thunks.size(), count);
 }
 
+bool ContainsCompleteLocalityAsyncRegion(const ThunkSequence& thunks) {
+  absl::flat_hash_set<uint64_t> locality_starts;
+  for (const std::unique_ptr<Thunk>& thunk : thunks) {
+    if (thunk->kind() != Thunk::kAsyncStart) {
+      continue;
+    }
+    const auto* start = static_cast<const AsyncStartThunk*>(thunk.get());
+    if (start->execution_stream_id().is_locality_domain()) {
+      locality_starts.insert(start->async_execution_id().value());
+    }
+  }
+  for (const std::unique_ptr<Thunk>& thunk : thunks) {
+    if (thunk->kind() != Thunk::kAsyncDone) {
+      continue;
+    }
+    uint64_t id = static_cast<const AsyncDoneThunk*>(thunk.get())
+                      ->async_execution_id()
+                      .value();
+    if (locality_starts.contains(id)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 absl::Status FlushCommandBuffer(
     CommandExecutor::SynchronizationMode synchronization_mode,
     const DebugOptions& debug_options, int devices_in_process,
@@ -712,8 +942,11 @@ absl::Status FlushCommandBuffer(
     bool& changed) {
   // If we don't have enough thunks to form a command buffer, we just add
   // them to the new thunks sequence as is.
-  if (CountCommandBufferSize(current_command_buffer_thunks) <
-      std::max(1, debug_options.xla_gpu_graph_min_graph_size())) {
+  bool contains_locality_region =
+      ContainsCompleteLocalityAsyncRegion(current_command_buffer_thunks);
+  if (!contains_locality_region &&
+      CountCommandBufferSize(current_command_buffer_thunks) <
+          std::max(1, debug_options.xla_gpu_graph_min_graph_size())) {
     if (VLOG_IS_ON(2)) {
       for (const auto& thunk : current_command_buffer_thunks) {
         VLOG(2) << "Thunk kind " << Thunk::KindToString(thunk->kind())
@@ -777,6 +1010,7 @@ absl::StatusOr<bool> CommandBufferConversionPass::Run(
     const HloModule* absl_nullable hlo_module,
     const se::DeviceDescription& device_info,
     ThunkPassBufferAllocator& allocator) {
+  ABSL_RETURN_IF_ERROR(ValidateLocalityAsyncRegions(*thunk_sequence));
   return RunImpl(thunk_sequence, debug_options, hlo_module, device_info,
                  allocator, /*open_async_streams=*/{});
 }

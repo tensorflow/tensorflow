@@ -33,16 +33,17 @@ limitations under the License.
 #include "absl/status/statusor.h"
 #include "absl/strings/str_format.h"
 #include "absl/types/span.h"
-#include "xla/future.h"
 #include "xla/pjrt/async_work_runner.h"
 #include "xla/pjrt/c/pjrt_c_api.h"
 #include "xla/pjrt/common_pjrt_client.h"
+#include "xla/pjrt/cpu_event.h"
 #include "xla/pjrt/device_event.h"
 #include "xla/pjrt/device_event_utils.h"
 #include "xla/pjrt/host_memory_allocator.h"
 #include "xla/pjrt/pjrt_client.h"
 #include "xla/pjrt/raw_buffer.h"
 #include "xla/pjrt/raw_pjrt_client.h"
+#include "xla/pjrt/strided_gather.h"
 #include "xla/runtime/device_id.h"
 #include "xla/tsl/concurrency/async_value.h"
 #include "xla/tsl/concurrency/async_value_ref.h"
@@ -113,13 +114,14 @@ void ForEachChunkSpan(const SwapChunkStorage& storage, int64_t abs_offset,
   }
 }
 
-absl::InlinedVector<absl::Span<uint8_t>, 8> BuildChunkSpans(
+template <typename ByteT>
+absl::InlinedVector<absl::Span<ByteT>, 8> BuildChunkSpans(
     const SwapChunkStorage& storage, int64_t abs_offset, size_t byte_size) {
-  absl::InlinedVector<absl::Span<uint8_t>, 8> chunks;
+  absl::InlinedVector<absl::Span<ByteT>, 8> chunks;
   ForEachChunkSpan(storage, abs_offset, byte_size,
                    [&chunks](uint8_t* chunk_ptr, int64_t /*rel_offset*/,
                              int64_t copy_bytes) {
-                     chunks.push_back(absl::MakeSpan(chunk_ptr, copy_bytes));
+                     chunks.push_back(absl::Span<ByteT>(chunk_ptr, copy_bytes));
                    });
   return chunks;
 }
@@ -165,8 +167,8 @@ absl::StatusOr<PjRtDeviceEventRef> CopyRawAndReturnEvent(
     PjRtDeviceEventRefVector dependencies, AsyncWorkRunner* async_work_runner,
     CopyFn copy_fn) {
   ABSL_RETURN_IF_ERROR(self->ValidateSlice(offset, transfer_size));
-  tsl::AsyncValueRef<SwapEvent> event =
-      tsl::MakeUnconstructedAsyncValueRef<SwapEvent>();
+  tsl::AsyncValueRef<CpuEvent> event =
+      tsl::MakeUnconstructedAsyncValueRef<CpuEvent>();
   ExecuteWhenReady(PjRtDeviceEventSpan(dependencies), async_work_runner,
                    [self = std::move(self), offset, transfer_size,
                     dependencies = dependencies, event,
@@ -236,6 +238,54 @@ absl::StatusOr<PjRtDeviceEventRef> JoinChunkEvents(
   return combined_event;
 }
 
+void SignalAllocationEventWhenReady(
+    AsyncWorkRunner* async_work_runner, const absl::Status& launch_status,
+    PjRtDeviceEventRefVector transfer_dependency_events,
+    absl::AnyInvocable<void(absl::Status) &&> allocation_event) {
+  if (!allocation_event) {
+    return;
+  }
+  if (!launch_status.ok()) {
+    std::move(allocation_event)(launch_status);
+    return;
+  }
+  if (transfer_dependency_events.empty()) {
+    std::move(allocation_event)(absl::OkStatus());
+    return;
+  }
+  ExecuteWhenReady(
+      PjRtDeviceEventSpan(transfer_dependency_events), async_work_runner,
+      [allocation_event = std::move(allocation_event),
+       transfer_dependency_events = transfer_dependency_events]() mutable {
+        std::move(allocation_event)(GetErrors(transfer_dependency_events));
+      });
+}
+
+void CompleteCopyWithEvent(absl::StatusOr<PjRtDeviceEventRef> transfer_event,
+                           tsl::RCReference<SwapRawBuffer> swap_buf,
+                           PjRtRawBufferRef peer_raw_buffer,
+                           PjRtDeviceEventPromiseRef primary_promise,
+                           PjRtDeviceEventPromiseRef secondary_promise) {
+  if (!transfer_event.ok()) {
+    primary_promise.SetError(transfer_event.status());
+    secondary_promise.SetError(transfer_event.status());
+    return;
+  }
+  PjRtDeviceEventRef event = *std::move(transfer_event);
+  PjRtDeviceEventRef event_copy = event;
+  event.AndThen([swap_buf = std::move(swap_buf),
+                 peer_raw_buffer = std::move(peer_raw_buffer),
+                 secondary_promise = std::move(secondary_promise),
+                 ev = std::move(event_copy)]() {
+    if (std::optional<absl::Status> error = ev.GetErrorIfPresent()) {
+      secondary_promise.SetError(std::move(*error));
+    } else {
+      secondary_promise.SetReady();
+    }
+  });
+  primary_promise.Set(std::move(event));
+}
+
 template <typename TransferOneFn>
 absl::StatusOr<PjRtDeviceEventRef> CopyChunksWithEvents(
     PjRtMemorySpace* memory_space, absl::Span<const absl::Span<uint8_t>> chunks,
@@ -253,6 +303,111 @@ absl::StatusOr<PjRtDeviceEventRef> CopyChunksWithEvents(
     offset += chunk.size();
   }
   return JoinChunkEvents(memory_space, std::move(chunk_events));
+}
+
+void NotifySliceCopyError(
+    PjRtDeviceEventPromiseRef& definition_event_promise,
+    PjRtDeviceEventPromiseRef& src_usage_event_promise,
+    absl::AnyInvocable<void(absl::Status) &&>& allocation_event,
+    const absl::Status& status) {
+  if (allocation_event) {
+    std::move(allocation_event)(status);
+  }
+  if (definition_event_promise) {
+    definition_event_promise.SetError(status);
+  }
+  if (src_usage_event_promise) {
+    src_usage_event_promise.SetError(status);
+  }
+}
+
+// Schedules a strided slice copy between `strided_buf` (indexed by `gather`)
+// and `compact_slice_raw_buffer` (a compact buffer of size
+// `gather.num_chunks() * gather.chunk_size()`), invoking `copy_chunk_fn` for
+// each gathered chunk once `transfer_dependency_events` are ready.
+template <typename CopyChunkFn>
+void ScheduleStridedSliceCopy(
+    PjRtDeviceEventRefVector transfer_dependency_events,
+    AsyncWorkRunner* async_work_runner,
+    tsl::RCReference<SwapRawBuffer> strided_buf,
+    PjRtRawBufferRef compact_slice_raw_buffer, const StridedGather& gather,
+    PjRtDeviceEventPromiseRef definition_event_promise,
+    PjRtDeviceEventPromiseRef src_usage_event_promise,
+    absl::AnyInvocable<void(absl::Status) &&> allocation_event,
+    CopyChunkFn copy_chunk_fn) {
+  if (compact_slice_raw_buffer == nullptr) {
+    NotifySliceCopyError(
+        definition_event_promise, src_usage_event_promise, allocation_event,
+        absl::InvalidArgumentError(
+            "Swap slice operation requires a non-null compact slice buffer."));
+    return;
+  }
+  if (compact_slice_raw_buffer->c_memory_space() !=
+      strided_buf->c_memory_space()) {
+    NotifySliceCopyError(
+        definition_event_promise, src_usage_event_promise, allocation_event,
+        absl::InvalidArgumentError(absl::StrFormat(
+            "Swap slice operation requires source and destination to be in the "
+            "same memory space (strided: %p, compact_slice: %p).",
+            strided_buf->c_memory_space(),
+            compact_slice_raw_buffer->c_memory_space())));
+    return;
+  }
+  if (absl::Status status =
+          gather.ValidateBounds(strided_buf->GetOnDeviceSizeInBytes());
+      !status.ok()) {
+    NotifySliceCopyError(definition_event_promise, src_usage_event_promise,
+                         allocation_event, status);
+    return;
+  }
+  const int64_t slice_size = gather.num_chunks() * gather.chunk_size();
+  if (compact_slice_raw_buffer->GetOnDeviceSizeInBytes() < slice_size) {
+    NotifySliceCopyError(
+        definition_event_promise, src_usage_event_promise, allocation_event,
+        absl::InvalidArgumentError(absl::StrFormat(
+            "Swap slice buffer is smaller than gather slice size "
+            "(buffer_bytes: %zu, slice_bytes: %d).",
+            compact_slice_raw_buffer->GetOnDeviceSizeInBytes(), slice_size)));
+    return;
+  }
+
+  auto* compact_slice_swap =
+      compact_slice_raw_buffer->down_cast<SwapRawBuffer>();
+  CHECK_NE(compact_slice_swap, nullptr);
+
+  PjRtDeviceEventSpan events_span(transfer_dependency_events);
+  ExecuteWhenReady(
+      events_span, async_work_runner,
+      [strided_buf = std::move(strided_buf),
+       compact_slice_buf = tsl::FormRef(compact_slice_swap), gather,
+       definition_event_promise = std::move(definition_event_promise),
+       src_usage_event_promise = std::move(src_usage_event_promise),
+       allocation_event = std::move(allocation_event),
+       transfer_dependency_events = std::move(transfer_dependency_events),
+       copy_chunk_fn = std::move(copy_chunk_fn)]() mutable {
+        if (absl::Status dep_status = GetErrors(transfer_dependency_events);
+            !dep_status.ok()) {
+          NotifySliceCopyError(definition_event_promise,
+                               src_usage_event_promise, allocation_event,
+                               dep_status);
+          return;
+        }
+        if (allocation_event) {
+          std::move(allocation_event)(absl::OkStatus());
+        }
+        int64_t compact_offset = 0;
+        for (const StridedGather::Chunk& chunk : gather.chunks()) {
+          copy_chunk_fn(*strided_buf, *compact_slice_buf, chunk,
+                        compact_offset);
+          compact_offset += chunk.size;
+        }
+        if (src_usage_event_promise) {
+          src_usage_event_promise.SetReady();
+        }
+        if (definition_event_promise) {
+          definition_event_promise.SetReady();
+        }
+      });
 }
 
 }  // namespace
@@ -315,44 +470,6 @@ absl::StatusOr<SwapChunkStorage> SwapChunkStorage::Allocate(
 SwapChunkStorage::SwapChunkStorage(size_t total_bytes,
                                    std::vector<Chunk> chunks)
     : total_bytes_(total_bytes), chunks_(std::move(chunks)) {}
-
-SwapDeviceEventPromise::SwapDeviceEventPromise(
-    tsl::RCReference<tsl::IndirectAsyncValue> av)
-    : av_(std::move(av)) {}
-
-void SwapDeviceEventPromise::Set(PjRtDeviceEventRef event) {
-  tsl::AsyncValueRef<SwapEvent> swap_event =
-      std::move(event).down_cast<SwapEvent>();
-  CHECK(swap_event) << "SwapDeviceEventPromise::Set requires a SwapEvent.";
-  av_->ForwardTo(std::move(swap_event));
-}
-
-void SwapDeviceEventPromise::SetReady() {
-  av_->ForwardTo(tsl::MakeAvailableAsyncValueRef<SwapEvent>());
-}
-
-std::pair<PjRtDeviceEventPromiseRef, PjRtDeviceEventRef>
-CreateSwapLinkedEventPromise() {
-  tsl::RCReference<tsl::IndirectAsyncValue> av = tsl::MakeIndirectAsyncValue();
-  PjRtDeviceEventRef event =
-      PjRtDeviceEventRef(tsl::AsyncValueRef<SwapEvent>(av));
-  auto promise = tsl::MakeRef<SwapDeviceEventPromise>(std::move(av));
-  return std::make_pair(PjRtDeviceEventPromiseRef(std::move(promise)),
-                        std::move(event));
-}
-
-PjRtDeviceEventRef ToSwapEvent(tsl::Future<> future) {
-  tsl::AsyncValueRef<SwapEvent> event =
-      tsl::MakeUnconstructedAsyncValueRef<SwapEvent>();
-  std::move(future).OnReady([event](absl::Status status) mutable {
-    if (!status.ok()) {
-      event.SetError(std::move(status));
-    } else {
-      event.emplace();
-    }
-  });
-  return PjRtDeviceEventRef(std::move(event));
-}
 
 absl::StatusOr<PjRtRawBufferRef> SwapRawBuffer::Allocate(
     PjRtRawClient* raw_client, PJRT_Memory* memory_space,
@@ -438,7 +555,7 @@ SwapRawBuffer::CopyRawDeviceToHostAndReturnEvent(
 }
 
 absl::StatusOr<PjRtDeviceEventRef> SwapRawBuffer::MakeAllocationReadyEvent() {
-  return PjRtDeviceEventRef(tsl::MakeAvailableAsyncValueRef<SwapEvent>());
+  return PjRtDeviceEventRef(tsl::MakeAvailableAsyncValueRef<CpuEvent>());
 }
 
 void SwapRawBuffer::CopyTo(
@@ -458,6 +575,27 @@ void SwapRawBuffer::ScheduleCopyTo(
     PjRtDeviceEventPromiseRef definition_event_promise,
     PjRtDeviceEventPromiseRef src_usage_event_promise,
     absl::AnyInvocable<void(absl::Status) &&> allocation_event) {
+  if (dst_raw_buffer != nullptr &&
+      byte_size_ == dst_raw_buffer->GetOnDeviceSizeInBytes()) {
+    if (auto* common_dst =
+            dst_raw_buffer->down_cast<CommonPjRtRawBufferImpl>()) {
+      absl::InlinedVector<absl::Span<const uint8_t>, 8> chunks =
+          BuildChunkSpans<const uint8_t>(storage(), slice_offset_, byte_size_);
+      if (std::optional<absl::StatusOr<PjRtDeviceEventRef>> maybe_h2d_event =
+              common_dst->CopyChunksFromHostToDeviceAndReturnEvent(
+                  chunks, transfer_dependency_events);
+          maybe_h2d_event.has_value()) {
+        SignalAllocationEventWhenReady(
+            async_work_runner_, maybe_h2d_event->status(),
+            std::move(transfer_dependency_events), std::move(allocation_event));
+        CompleteCopyWithEvent(*std::move(maybe_h2d_event), tsl::FormRef(this),
+                              std::move(dst_raw_buffer),
+                              std::move(definition_event_promise),
+                              std::move(src_usage_event_promise));
+        return;
+      }
+    }
+  }
   ExecuteWhenReady(
       PjRtDeviceEventSpan(transfer_dependency_events), async_work_runner_,
       [src_buf = tsl::FormRef(this), dst_raw_buffer = std::move(dst_raw_buffer),
@@ -507,32 +645,19 @@ void SwapRawBuffer::ScheduleCopyTo(
           return;
         }
 
-        absl::InlinedVector<absl::Span<uint8_t>, 8> chunks = BuildChunkSpans(
-            src_buf->storage(), src_buf->slice_offset_, src_buf->byte_size_);
+        absl::InlinedVector<absl::Span<uint8_t>, 8> chunks =
+            BuildChunkSpans<uint8_t>(src_buf->storage(), src_buf->slice_offset_,
+                                     src_buf->byte_size_);
         absl::StatusOr<PjRtDeviceEventRef> h2d_event = CopyChunksWithEvents(
             dst_raw_buffer->memory_space(), chunks,
             [&](absl::Span<uint8_t> chunk, int64_t offset) {
               return dst_raw_buffer->CopyRawHostToDeviceAndReturnEvent(
                   chunk.data(), offset, chunk.size());
             });
-
-        if (!h2d_event.ok()) {
-          definition_event_promise.SetError(h2d_event.status());
-          src_usage_event_promise.SetError(h2d_event.status());
-          return;
-        }
-
-        h2d_event->AndThen(
-            [src_buf = std::move(src_buf), dst_raw_buffer,
-             src_usage_event_promise = std::move(src_usage_event_promise),
-             ev = *h2d_event]() {
-              if (std::optional<absl::Status> error = ev.GetErrorIfPresent()) {
-                src_usage_event_promise.SetError(std::move(*error));
-              } else {
-                src_usage_event_promise.SetReady();
-              }
-            });
-        definition_event_promise.Set(*std::move(h2d_event));
+        CompleteCopyWithEvent(std::move(h2d_event), std::move(src_buf),
+                              std::move(dst_raw_buffer),
+                              std::move(definition_event_promise),
+                              std::move(src_usage_event_promise));
       });
 }
 
@@ -542,6 +667,27 @@ void SwapRawBuffer::ScheduleCopyFrom(
     PjRtDeviceEventPromiseRef definition_event_promise,
     PjRtDeviceEventPromiseRef src_usage_event_promise,
     absl::AnyInvocable<void(absl::Status) &&> allocation_event) {
+  if (src_raw_buffer != nullptr &&
+      byte_size_ == src_raw_buffer->GetOnDeviceSizeInBytes()) {
+    if (auto* common_src =
+            src_raw_buffer->down_cast<CommonPjRtRawBufferImpl>()) {
+      absl::InlinedVector<absl::Span<uint8_t>, 8> chunks =
+          BuildChunkSpans<uint8_t>(storage(), slice_offset_, byte_size_);
+      if (std::optional<absl::StatusOr<PjRtDeviceEventRef>> maybe_d2h_event =
+              common_src->CopyChunksFromDeviceToHostAndReturnEvent(
+                  chunks, transfer_dependency_events);
+          maybe_d2h_event.has_value()) {
+        SignalAllocationEventWhenReady(
+            async_work_runner_, maybe_d2h_event->status(),
+            std::move(transfer_dependency_events), std::move(allocation_event));
+        CompleteCopyWithEvent(*std::move(maybe_d2h_event), tsl::FormRef(this),
+                              std::move(src_raw_buffer),
+                              std::move(src_usage_event_promise),
+                              std::move(definition_event_promise));
+        return;
+      }
+    }
+  }
   ExecuteWhenReady(
       PjRtDeviceEventSpan(transfer_dependency_events), async_work_runner_,
       [dst_buf = tsl::FormRef(this), src_raw_buffer = std::move(src_raw_buffer),
@@ -591,32 +737,56 @@ void SwapRawBuffer::ScheduleCopyFrom(
           return;
         }
 
-        absl::InlinedVector<absl::Span<uint8_t>, 8> chunks = BuildChunkSpans(
-            dst_buf->storage(), dst_buf->slice_offset_, dst_buf->byte_size_);
+        absl::InlinedVector<absl::Span<uint8_t>, 8> chunks =
+            BuildChunkSpans<uint8_t>(dst_buf->storage(), dst_buf->slice_offset_,
+                                     dst_buf->byte_size_);
         absl::StatusOr<PjRtDeviceEventRef> d2h_event = CopyChunksWithEvents(
             src_raw_buffer->memory_space(), chunks,
             [&](absl::Span<uint8_t> chunk, int64_t offset) {
               return src_raw_buffer->CopyRawDeviceToHostAndReturnEvent(
                   chunk.data(), offset, chunk.size());
             });
+        CompleteCopyWithEvent(std::move(d2h_event), std::move(dst_buf),
+                              std::move(src_raw_buffer),
+                              std::move(src_usage_event_promise),
+                              std::move(definition_event_promise));
+      });
+}
 
-        if (!d2h_event.ok()) {
-          definition_event_promise.SetError(d2h_event.status());
-          src_usage_event_promise.SetError(d2h_event.status());
-          return;
-        }
+void SwapRawBuffer::ScheduleCopySliceTo(
+    PjRtDeviceEventRefVector transfer_dependency_events,
+    const StridedGather& gather, PjRtRawBufferRef dst_raw_buffer,
+    PjRtDeviceEventPromiseRef definition_event_promise,
+    PjRtDeviceEventPromiseRef src_usage_event_promise,
+    absl::AnyInvocable<void(absl::Status) &&> allocation_event) {
+  ScheduleStridedSliceCopy(
+      std::move(transfer_dependency_events), async_work_runner_,
+      tsl::FormRef(this), std::move(dst_raw_buffer), gather,
+      std::move(definition_event_promise), std::move(src_usage_event_promise),
+      std::move(allocation_event),
+      [](const SwapRawBuffer& src, const SwapRawBuffer& dst,
+         const StridedGather::Chunk& chunk, int64_t compact_offset) {
+        CopyChunksToChunks(src.storage(), src.slice_offset() + chunk.offset,
+                           dst.storage(), dst.slice_offset() + compact_offset,
+                           chunk.size);
+      });
+}
 
-        d2h_event->AndThen(
-            [dst_buf = std::move(dst_buf), src_raw_buffer,
-             definition_event_promise = std::move(definition_event_promise),
-             ev = *d2h_event]() {
-              if (std::optional<absl::Status> error = ev.GetErrorIfPresent()) {
-                definition_event_promise.SetError(std::move(*error));
-              } else {
-                definition_event_promise.SetReady();
-              }
-            });
-        src_usage_event_promise.Set(*std::move(d2h_event));
+void SwapRawBuffer::ScheduleUpdateSlice(
+    PjRtDeviceEventRefVector transfer_dependency_events,
+    const StridedGather& gather, PjRtRawBufferRef src_raw_buffer,
+    PjRtDeviceEventPromiseRef definition_event_promise,
+    PjRtDeviceEventPromiseRef src_usage_event_promise) {
+  ScheduleStridedSliceCopy(
+      std::move(transfer_dependency_events), async_work_runner_,
+      tsl::FormRef(this), std::move(src_raw_buffer), gather,
+      std::move(definition_event_promise), std::move(src_usage_event_promise),
+      /*allocation_event=*/{},
+      [](const SwapRawBuffer& dst, const SwapRawBuffer& src,
+         const StridedGather::Chunk& chunk, int64_t compact_offset) {
+        CopyChunksToChunks(src.storage(), src.slice_offset() + compact_offset,
+                           dst.storage(), dst.slice_offset() + chunk.offset,
+                           chunk.size);
       });
 }
 

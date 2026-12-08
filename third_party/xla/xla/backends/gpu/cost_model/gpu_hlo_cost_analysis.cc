@@ -306,7 +306,7 @@ float GpuHloCostAnalysis::CommonElementwiseUtilization(
     const HloInstruction* a, const HloInstruction* b) const {
   float ret = 0;
   for (auto r : elementwise_use_roots_.at(a)) {
-    if (elementwise_use_roots_.at(b).count(r)) {
+    if (elementwise_use_roots_.at(b).contains(r)) {
       ret += root_utilizations_.at(r);
     }
   }

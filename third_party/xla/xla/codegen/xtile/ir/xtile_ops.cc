@@ -96,11 +96,13 @@ static mlir::LogicalResult VerifyBufferOp(TiledBufferInterface op) {
 }
 
 // Returns true if `type` is a flat 1D array of 64-bit buffer addresses
-// (for example, `memref<8xi64>` holding one pointer per GPU).
+// (for example, `memref<8xi64>` holding one pointer per GPU). Kernels index
+// GPUs with 32-bit integers, so the GPU count must fit in i32.
 static bool IsPeerTableMemRef(mlir::Type type) {
   auto memref_type = mlir::dyn_cast<mlir::MemRefType>(type);
   return memref_type && memref_type.getRank() == 1 &&
          memref_type.getDimSize(0) > 0 &&
+         memref_type.getDimSize(0) <= std::numeric_limits<int32_t>::max() &&
          memref_type.getElementType().isInteger(64) &&
          memref_type.getLayout().isIdentity();
 }
@@ -328,19 +330,24 @@ mlir::LogicalResult BarrierOp::verify() {
         "asymmetric barrier_mode requires a positive signal_stride and a "
         "signal_slot");
   }
+  // The lowering multiplies signal_stride by the GPU count in 32 bits.
+  const int64_t world_size = getSignalBuffers().getType().getDimSize(0);
+  if (int64_t{getSignalStride()} * world_size >
+      std::numeric_limits<int32_t>::max()) {
+    return emitOpError("signal_stride * world_size must fit in i32");
+  }
   // Pairwise and consumer_symmetric write target_block slots that alias with
   // other modes or strides on the same program.
   auto is_exclusive = [](BarrierMode mode) {
     return mode == BarrierMode::kPairwiseSymmetric ||
            mode == BarrierMode::kConsumerSymmetric;
   };
+  // The PhaseOp verifier keeps pid_offset + num_pids within i32.
   auto valid_end = [](PhaseOp phase) -> std::optional<int64_t> {
-    if (!phase || phase.getPidOffset() < 0 || phase.getNumPids() <= 0 ||
-        phase.getNumPids() >
-            std::numeric_limits<int64_t>::max() - phase.getPidOffset()) {
+    if (!phase) {
       return std::nullopt;
     }
-    return phase.getPidOffset() + phase.getNumPids();
+    return int64_t{phase.getPidOffset()} + phase.getNumPids();
   };
   PhaseOp my_phase = (*this)->getParentOfType<PhaseOp>();
   std::optional<int64_t> my_end = valid_end(my_phase);
@@ -372,8 +379,10 @@ mlir::LogicalResult BarrierOp::verify() {
 mlir::LogicalResult PhaseOp::verify() {
   // HasParent<"EntryFuncOp"> already rejects nested phases and phases outside
   // an entry function.
-  if (getNumPids() > std::numeric_limits<int64_t>::max() - getPidOffset()) {
-    return emitOpError("pid_offset + num_pids overflows int64_t");
+  // Kernels number their programs with 32-bit integers.
+  if (int64_t{getPidOffset()} + getNumPids() >
+      std::numeric_limits<int32_t>::max()) {
+    return emitOpError("pid_offset + num_pids must fit in i32");
   }
   mlir::Block* body = getBody();
   if (body->getNumArguments() != 1 ||

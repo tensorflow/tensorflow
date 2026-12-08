@@ -87,15 +87,17 @@ filegroup(
 # Eigen BLAS Library (:blas)
 # ==============================================================================
 
+EIGEN_BLAS_SRCS = glob(
+    [
+        "blas/*.cpp",
+        "blas/*.h",
+    ],
+    exclude = ["blas/blas.h"],
+)
+
 cc_library(
     name = "blas",
-    srcs = glob(
-        [
-            "blas/*.cpp",
-            "blas/*.h",
-        ],
-        exclude = ["blas/blas.h"],
-    ),
+    srcs = EIGEN_BLAS_SRCS,
     hdrs = ["blas/blas.h"],
     copts = select({
         "@platforms//os:windows": [],
@@ -103,6 +105,40 @@ cc_library(
     }),
     includes = [
         "blas",
+    ],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":eigen3",
+    ],
+)
+
+cc_library(
+    name = "blas_64",
+    srcs = EIGEN_BLAS_SRCS,
+    hdrs = ["blas/blas.h"],
+    copts = select({
+        "@platforms//os:windows": [],
+        "//conditions:default": ["-O3"],
+    }),
+    defines = [
+        "EIGEN_64BIT_BLAS",
+        "BLAS_FUNC_SUFFIX=_64_",
+    ],
+    includes = [
+        "blas",
+    ],
+    local_defines = [
+        "EIGEN_BLAS_FUNC_SUFFIX=_64_",
+        "cdotc_=cdotc_64_",
+        "cdotu_=cdotu_64_",
+        "zdotc_=zdotc_64_",
+        "zdotu_=zdotu_64_",
+        "cdotcw_=cdotcw_64_",
+        "cdotuw_=cdotuw_64_",
+        "zdotcw_=zdotcw_64_",
+        "zdotuw_=zdotuw_64_",
+        "lsame_=lsame_64_",
+        "xerbla_=xerbla_64_",
     ],
     visibility = ["//visibility:public"],
     deps = [

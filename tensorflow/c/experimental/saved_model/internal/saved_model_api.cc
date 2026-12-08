@@ -41,7 +41,6 @@ extern "C" {
 
 TF_SavedModel* TF_LoadSavedModel(const char* dirname, TFE_Context* ctx,
                                  TF_Status* status) {
-  std::string saved_model_dir(dirname);
   std::unique_ptr<tensorflow::SavedModelAPI> result;
 
   if (tensorflow::unwrap(ctx)->UsesTFRT()) {
@@ -65,7 +64,6 @@ TF_SavedModel* TF_LoadSavedModel(const char* dirname, TFE_Context* ctx,
 TF_SavedModel* TF_LoadSavedModelWithTags(const char* dirname, TFE_Context* ctx,
                                          const char* const* tags, int tags_len,
                                          TF_Status* status) {
-  std::string saved_model_dir(dirname);
 
   std::unordered_set<std::string> tagset;
   for (int i = 0; i < tags_len; ++i) {

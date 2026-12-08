@@ -1500,6 +1500,7 @@ cc_library(
         ":convert_type",
         ":optimize_pass_options",
         ":pass",
+        ":pass_options",
         ":resource_constant_fold_utils",
         ":shape_and_size_utils",
         ":tensorflow_lite_ops",

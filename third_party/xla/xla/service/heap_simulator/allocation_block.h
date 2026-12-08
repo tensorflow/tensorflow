@@ -41,7 +41,7 @@ struct AllocatedSlice {
 
   std::tuple<int64_t, int64_t, int64_t> ToTuple() const;
 
-  bool operator==(const AllocatedSlice& rhs) const;
+  bool operator==(const AllocatedSlice& rhs) const = default;
 };
 
 // Slice data about a sliced allocation.
@@ -56,7 +56,7 @@ struct SlicedAllocationData {
 
   std::string ToString() const;
 
-  bool operator==(const SlicedAllocationData& rhs) const;
+  bool operator==(const SlicedAllocationData& rhs) const = default;
 };
 
 // A contiguous block of allocation consisting of start and end (logical)

@@ -16,6 +16,7 @@ limitations under the License.
 #ifndef XLA_PJRT_DISTRIBUTED_KEY_VALUE_STORE_INTERFACE_H_
 #define XLA_PJRT_DISTRIBUTED_KEY_VALUE_STORE_INTERFACE_H_
 
+#include <cstdint>
 #include <memory>
 #include <string>
 
@@ -53,6 +54,14 @@ class KeyValueStoreInterface {
   virtual absl::StatusOr<std::string> TryGet(absl::string_view key) = 0;
 
   virtual absl::Status Set(absl::string_view key, absl::string_view value) = 0;
+
+  // Atomically increments the integer value stored at `key` by `increment` and
+  // returns the new value. If `key` does not exist, initializes it to 0 before
+  // incrementing.
+  virtual absl::StatusOr<int64_t> Increment(absl::string_view key,
+                                            int64_t increment) {
+    return absl::UnimplementedError("Increment is not implemented.");
+  }
 
   // Deletes the key-value pair associated with the provided key. If the key is
   // a directory, recursively cleans up all key-values under the directory.

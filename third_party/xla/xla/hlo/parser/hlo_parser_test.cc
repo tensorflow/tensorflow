@@ -15,6 +15,8 @@ limitations under the License.
 
 #include "xla/hlo/parser/hlo_parser.h"
 
+#include <cmath>
+#include <complex>
 #include <cstdint>
 #include <cstring>
 #include <memory>
@@ -3564,6 +3566,25 @@ ENTRY main {
   EXPECT_FALSE(result.ok());
 }
 
+TEST_F(HloParserTest, ScanOutputElementRankOutOfRange) {
+  const std::string original = R"(HloModule m
+body {
+  x = f32[2] parameter(0)
+  c = f32[] parameter(1)
+  ROOT t = (f32[], f32[]) tuple(c, c)
+}
+ENTRY main {
+  input = f32[2,4] parameter(0)
+  init = f32[] parameter(1)
+  ROOT scan = scan(input, init), dimensions={1}, num_carries=1, to_apply=body
+})";
+  EXPECT_THAT(
+      ParseAndReturnUnverifiedModule(original),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("scan dimension 1 is out of range for output element "
+                         "of rank 0")));
+}
+
 TEST_F(HloParserTest, RecvNonTupleShape) {
   const std::string original = R"(HloModule m
 ENTRY e {
@@ -4242,6 +4263,55 @@ ENTRY %NanPayload () -> f8e4m3b11fnuz[1] {
 )";
   ExpectHasSubstr(ParseAndReturnUnverifiedModule(original).status().message(),
                   "tries to set NaN payload 0x1");
+}
+
+TEST_F(HloParserTest, ComplexNanAndPayload) {
+  const std::string original =
+      R"(HloModule ComplexNan_module, entry_computation_layout={()->c64[3]{0}}
+
+ENTRY %ComplexNan () -> c64[3] {
+  ROOT %constant = c64[3]{0} constant({(nan, 2), (2, -nan), (-nan(0x123), nan(0x45))})
+}
+
+)";
+  auto result = ParseAndReturnUnverifiedModule(original);
+  EXPECT_EQ(absl::OkStatus(), result.status());
+  EXPECT_EQ(result.value()->ToString(HloPrintOptions()), original);
+
+  const Literal& lit =
+      result.value()->entry_computation()->root_instruction()->literal();
+  auto elem0 = lit.Get<std::complex<float>>({0});
+  EXPECT_TRUE(std::isnan(elem0.real()));
+  EXPECT_EQ(elem0.imag(), 2.0f);
+  auto elem1 = lit.Get<std::complex<float>>({1});
+  EXPECT_EQ(elem1.real(), 2.0f);
+  EXPECT_TRUE(std::isnan(elem1.imag()));
+  EXPECT_TRUE(std::signbit(elem1.imag()));
+
+  const std::string original_c128 =
+      R"(HloModule Complex128Nan_module, entry_computation_layout={()->c128[2]{0}}
+
+ENTRY %Complex128Nan () -> c128[2] {
+  ROOT %constant = c128[2]{0} constant({(nan, 2), (2, -nan(0x123))})
+}
+
+)";
+  auto c128_result = ParseAndReturnUnverifiedModule(original_c128);
+  EXPECT_EQ(absl::OkStatus(), c128_result.status());
+  EXPECT_EQ(c128_result.value()->ToString(HloPrintOptions()), original_c128);
+}
+
+TEST_F(HloParserTest, InvalidComplexImagNanPayload) {
+  const std::string original =
+      R"(HloModule InvalidComplexImagNanPayload_module, entry_computation_layout={()->c64[1]{0}}
+
+ENTRY %NanPayload () -> c64[1] {
+  ROOT %constant = c64[1]{0} constant({(2, nan(0x800000))})
+}
+
+)";
+  ExpectHasSubstr(ParseAndReturnUnverifiedModule(original).status().message(),
+                  "tries to set NaN payload 0x800000");
 }
 
 TEST_F(HloParserTest, AttributesAnyOrder) {

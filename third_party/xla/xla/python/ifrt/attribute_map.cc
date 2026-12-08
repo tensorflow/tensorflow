@@ -87,8 +87,7 @@ void AttributeMap::ToProto(AttributeMapProto& proto,
   for (const auto& [key, value] : map_) {
     AttributeMapProto::Value value_proto;
     std::visit(
-        [&](const auto& value) {
-          using T = std::decay_t<decltype(value)>;
+        [&]<typename T>(const T& value) {
           if constexpr (std::is_same_v<T, StringValue>) {
             value_proto.set_string_value(value.value);
           } else if constexpr (std::is_same_v<T, BoolValue>) {
@@ -117,8 +116,7 @@ std::string AttributeMap::DebugString(size_t max_string_length,
                        const AttributeMap::Map::value_type& key_value) {
     absl::StrAppend(out, key_value.first, "=");
     std::visit(
-        [&](const auto& value) {
-          using T = std::decay_t<decltype(value)>;
+        [&]<typename T>(const T& value) {
           if constexpr (std::is_same_v<T, StringValue>) {
             if (value.value.size() > max_string_length) {
               absl::StrAppend(

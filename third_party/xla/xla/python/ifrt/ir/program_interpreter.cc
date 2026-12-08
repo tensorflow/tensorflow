@@ -16,6 +16,7 @@ limitations under the License.
 #include "xla/python/ifrt/ir/program_interpreter.h"
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -25,7 +26,6 @@ limitations under the License.
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/functional/any_invocable.h"
-#include "absl/functional/bind_front.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
@@ -353,7 +353,7 @@ ProgramInterpreter::BuildExecuteFn() {
         });
   }
 
-  return absl::bind_front(&ProgramInterpreterState::Run, std::move(state));
+  return std::bind_front(&ProgramInterpreterState::Run, std::move(state));
 }
 
 namespace {
@@ -562,7 +562,7 @@ absl::StatusOr<ProgramInterpreter::OpFn> ProgramInterpreter::HandleOp(
     }
   }
 
-  return absl::bind_front(&CallLoadedExecutableOpState::Run, std::move(state));
+  return std::bind_front(&CallLoadedExecutableOpState::Run, std::move(state));
 }
 
 namespace {
@@ -687,7 +687,7 @@ absl::StatusOr<ProgramInterpreter::OpFn> ProgramInterpreter::HandleOp(
 
   PopulateOutputHandles(remap_op, state.output_handles);
 
-  return absl::bind_front(&RemapArraysOpState::Run, std::move(state));
+  return std::bind_front(&RemapArraysOpState::Run, std::move(state));
 }
 
 namespace {
@@ -804,7 +804,7 @@ absl::StatusOr<ProgramInterpreter::OpFn> ProgramInterpreter::HandleOp(
     state.output_specs.push_back(std::move(spec));
   }
 
-  return absl::bind_front(&BitcastArraysOpState::Run, std::move(state));
+  return std::bind_front(&BitcastArraysOpState::Run, std::move(state));
 }
 
 namespace {
@@ -953,7 +953,7 @@ absl::StatusOr<ProgramInterpreter::OpFn> ProgramInterpreter::HandleOp(
 
   PopulateOutputHandles(copy_arrays_op, state.output_handles);
 
-  return absl::bind_front(&CopyArraysOpState::Run, std::move(state));
+  return std::bind_front(&CopyArraysOpState::Run, std::move(state));
 }
 
 namespace {
@@ -988,7 +988,7 @@ absl::StatusOr<ProgramInterpreter::OpFn> ProgramInterpreter::HandleOp(
     state.output_handles.push_back(ToArrayHandle(result));
   }
 
-  return absl::bind_front(&ReturnOpState::Run, std::move(state));
+  return std::bind_front(&ReturnOpState::Run, std::move(state));
 }
 
 std::string ProgramInterpreter::PrettyPrint(mlir::Operation* op) {

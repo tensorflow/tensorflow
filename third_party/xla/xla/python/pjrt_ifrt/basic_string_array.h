@@ -73,7 +73,8 @@ class BasicStringArray final : public RTTIExtends<BasicStringArray, Array> {
   // in `sharding`.
   static absl::StatusOr<tsl::RCReference<BasicStringArray>> Create(
       Client* client, Shape shape, ShardingRef sharding,
-      tsl::Future<Buffers> buffers, OnDoneWithBuffer on_done_with_buffer);
+      tsl::Future<Buffers> buffers, OnDoneWithBuffer on_done_with_buffer,
+      DType dtype);
 
   ~BasicStringArray() override;
 
@@ -147,7 +148,7 @@ class BasicStringArray final : public RTTIExtends<BasicStringArray, Array> {
 
   BasicStringArray(Client* client, Shape shape, ShardingRef sharding,
                    tsl::Future<Buffers> buffers, tsl::Future<> ready_future,
-                   OnDoneWithBuffer on_done_with_buffer);
+                   OnDoneWithBuffer on_done_with_buffer, DType dtype);
 
   // Internal implementation of delete.
   void DeleteInternal() ABSL_LOCKS_EXCLUDED(mu_);

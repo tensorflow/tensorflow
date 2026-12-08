@@ -17,12 +17,17 @@ limitations under the License.
 
 #include <memory>
 #include <string>
+#include <vector>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include "absl/algorithm/container.h"
+#include "absl/container/flat_hash_set.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/status_matchers.h"
+#include "absl/strings/str_cat.h"
+#include "absl/strings/string_view.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_opcode.h"
@@ -33,6 +38,7 @@ limitations under the License.
 #include "xla/hlo/transforms/simplifiers/algebraic_simplifier.h"
 #include "xla/service/hlo_verifier.h"
 #include "xla/service/pattern_matcher.h"
+#include "xla/side_effect_util.h"
 #include "xla/tsl/lib/core/status_test_util.h"
 #include "xla/tsl/platform/statusor.h"
 
@@ -467,6 +473,69 @@ TEST_F(ReshapeMoverTest, InspectionDoesNotCrossCallBoundaries) {
 
   ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
   EXPECT_THAT(ReshapeMover().Run(module.get()), IsOkAndHolds(false));
+}
+
+TEST_F(ReshapeMoverTest,
+       DoesNotSinkRearrangeAcrossAllowedCallFrontendAttributes) {
+  std::vector<absl::string_view> attr_keys(
+      AllowedCallFrontendAttributes().begin(),
+      AllowedCallFrontendAttributes().end());
+  absl::c_sort(attr_keys);
+  for (absl::string_view attr_key : attr_keys) {
+    SCOPED_TRACE(attr_key);
+    const std::string suffix =
+        absl::StrCat("frontend_attributes={", attr_key, "=\"1\"}");
+    const std::string user_reshape_hlo = std::string(R"hlo(
+      HloModule test
+      ENTRY test {
+        p0 = f32[4,4,128] parameter(0)
+        b1 = f32[16,128] broadcast(f32[] constant(1)), dimensions={}
+        ROOT add = f32[16,128] add(f32[16,128] reshape(p0), b1), )hlo") +
+                                         suffix + "\n}\n";
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> user_reshape_module,
+                         ParseAndReturnVerifiedModule(user_reshape_hlo));
+    EXPECT_THAT(ReshapeMover().Run(user_reshape_module.get()),
+                IsOkAndHolds(false));
+
+    const std::string user_transpose_hlo = std::string(R"hlo(
+      HloModule test
+      ENTRY test {
+        t0 = f32[16,128] transpose(f32[128,16] parameter(0)), dimensions={1,0}
+        ROOT neg = f32[16,128] negate(t0), )hlo") +
+                                           suffix + "\n}\n";
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> user_transpose_module,
+                         ParseAndReturnVerifiedModule(user_transpose_hlo));
+    EXPECT_THAT(ReshapeMover().Run(user_transpose_module.get()),
+                IsOkAndHolds(false));
+
+    const std::string operand_reshape_hlo = std::string(R"hlo(
+      HloModule test
+      ENTRY test {
+        r0 = f32[16,128] reshape(f32[2,8,128] parameter(0)), )hlo") +
+                                            suffix + R"hlo(
+        ROOT s0 = f32[16,128] sine(r0)
+      }
+    )hlo";
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> operand_reshape_module,
+                         ParseAndReturnVerifiedModule(operand_reshape_hlo));
+    EXPECT_THAT(ReshapeMover().Run(operand_reshape_module.get()),
+                IsOkAndHolds(false));
+  }
+
+  constexpr absl::string_view kUninhibitedAttrHlo = R"hlo(
+    HloModule test
+    ENTRY test {
+      r0 = bf16[16,128] reshape(bf16[4,4,128] parameter(0))
+      b1 = bf16[16,128] broadcast(bf16[] constant(1)), dimensions={}
+      ROOT a0 = bf16[16,128] add(r0, b1),
+          frontend_attributes={allow_excess_precision="false"}
+    }
+  )hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> uninhibited_module,
+                       ParseAndReturnVerifiedModule(kUninhibitedAttrHlo));
+  EXPECT_THAT(ReshapeMover().Run(uninhibited_module.get()), IsOkAndHolds(true));
+  ASSERT_THAT(uninhibited_module->entry_computation()->root_instruction(),
+              GmockMatch(m::Reshape(m::Add())));
 }
 
 TEST_F(ReshapeMoverTest, SinkingDoesNotCrossCallBoundaries) {

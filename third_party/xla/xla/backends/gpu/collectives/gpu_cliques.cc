@@ -25,7 +25,6 @@ limitations under the License.
 #include <vector>
 
 #include "absl/algorithm/container.h"
-#include "absl/base/attributes.h"
 #include "absl/base/casts.h"
 #include "absl/base/const_init.h"
 #include "absl/base/no_destructor.h"
@@ -1325,7 +1324,7 @@ absl::Status UpdateGlobalProcessInfo(absl::Span<coordination::TaskInfo> infos) {
 absl::Status AbortAllCliques() {
   // If abort is already in progress, it will abort all cliques, as it holds the
   // process cliques lock. Don't block the caller on a potentially stuck abort.
-  ABSL_CONST_INIT static absl::Mutex abort_mu(absl::kConstInit);
+  static constinit absl::Mutex abort_mu(absl::kConstInit);
   if (!abort_mu.try_lock()) {
     LOG(INFO) << "Skipping GPU cliques abort: abort is already in progress";
     return absl::OkStatus();

@@ -23,7 +23,6 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
-#include "absl/base/attributes.h"
 #include "absl/base/const_init.h"
 #include "absl/container/inlined_vector.h"
 #include "absl/log/check.h"
@@ -107,7 +106,7 @@ absl::Status VerifyBufferAliasing(
 }
 
 // A mutex for a global PJRT CPU client initialization.
-ABSL_CONST_INIT absl::Mutex host_offloading_client_mutex(absl::kConstInit);
+constinit absl::Mutex host_offloading_client_mutex(absl::kConstInit);
 
 // Returns a global PJRT CPU client for host offloading computations.
 absl::StatusOr<PjRtClient*> GetHostOffloadingPjRtClient() {

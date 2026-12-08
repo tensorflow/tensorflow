@@ -18,13 +18,17 @@ limitations under the License.
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
+#include <utility>
 
+#include "absl/base/call_once.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/log/check.h"
 #include "absl/status/statusor.h"
 #include "xla/array2d.h"
 #include "xla/runtime/device_id.h"
+#include "xla/runtime/logical_device_id.h"
 #include "xla/xla_data.pb.h"
 
 namespace xla {
@@ -46,24 +50,23 @@ class DeviceAssignment : public Array2D<int64_t> {
   int replica_count() const { return height(); }
   int computation_count() const { return width(); }
 
-  // The logical ID of a device is its (replica ID, computation ID) pair.
-  struct LogicalID {
-    int replica_id;
-    int computation_id;
-  };
+  // Deprecated alias for LogicalDeviceId. Prefer xla::LogicalDeviceId in new
+  // code.
+  using LogicalID = LogicalDeviceId;
 
   int64_t DeviceId(int replica, int computation) const {
     return (*this)(replica, computation);
   }
   // Finds the (replica ID, computation ID) pair for the given device.
-  absl::StatusOr<LogicalID> LogicalIdForDevice(GlobalDeviceId device_id) const;
+  absl::StatusOr<LogicalDeviceId> LogicalIdForDevice(
+      GlobalDeviceId device_id) const;
   // Finds the replica ID for the given device.
   absl::StatusOr<int> ReplicaIdForDevice(GlobalDeviceId device_id) const;
   // Finds the partition ID for the given device.
   absl::StatusOr<int> PartitionIdForDevice(GlobalDeviceId device_id) const;
   // Returns a map from device ID to logical ID. Querying this map is much more
   // efficient than `LogicalIdForDevice` if queried repeatedly.
-  absl::flat_hash_map<GlobalDeviceId, LogicalID> GetDeviceToLogicalIdMap()
+  absl::flat_hash_map<GlobalDeviceId, LogicalDeviceId> GetDeviceToLogicalIdMap()
       const;
 
   // Returns true if the device assignment is iota.
@@ -88,6 +91,43 @@ class DeviceAssignment : public Array2D<int64_t> {
   friend void AbslStringify(Sink& sink, const DeviceAssignment& assignment) {
     return sink.Append(assignment.ToString());
   }
+};
+
+// The executing device's position within the executable's device assignment.
+// For example, in the assignment [[9, 4, 8], [3, 6, 7]], device 7 is in
+// replica 1, partition 2, out of 2 replicas and 3 partitions.
+class DevicePlacement {
+ public:
+  struct Coordinates {
+    int replica_id;
+    int partition_id;
+    int replica_count;
+    int partition_count;
+  };
+
+  // The assignment must outlive this placement.
+  DevicePlacement(const DeviceAssignment& assignment, GlobalDeviceId device_id,
+                  std::optional<LogicalDeviceId> logical_id)
+      : assignment_(&assignment),
+        device_id_(device_id),
+        logical_id_(logical_id) {}
+
+  DevicePlacement(DevicePlacement&& other) noexcept;
+  DevicePlacement& operator=(DevicePlacement&& other) noexcept;
+
+  // The cache is thread-safe and is initialized once, on the first call.
+  // It stores coordinates or an error. A matching logical ID skips the scan.
+  const absl::StatusOr<Coordinates>& GetCoordinates() const;
+
+ private:
+  absl::StatusOr<Coordinates> ResolveCoordinates() const;
+
+  const DeviceAssignment* assignment_;
+  GlobalDeviceId device_id_;
+  std::optional<LogicalDeviceId> logical_id_;
+  // Moving preserves a completed lookup. The once_flag itself must be reset.
+  mutable std::optional<absl::once_flag> once_{std::in_place};
+  mutable std::optional<absl::StatusOr<Coordinates>> coordinates_;
 };
 
 }  // namespace xla

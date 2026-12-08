@@ -1910,11 +1910,15 @@ absl::Status AlgebraicSimplifierVisitor::HandleBitcastConvert(
     HloInstruction* bitcast) {
   auto operand = bitcast->mutable_operand(0);
 
-  // In a chain of BitcastConverts, only keep the last one.
+  // In a chain of BitcastConverts, only keep the last one if that is valid.
   if (HloOpcode::kBitcastConvert == operand->opcode()) {
-    return ReplaceWithNewInstruction(
-        bitcast, HloInstruction::CreateBitcastConvert(
-                     bitcast->shape(), operand->mutable_operand(0)));
+    absl::StatusOr<Shape> shape = ShapeInference::InferBitcastConvertShape(
+        operand->operand(0)->shape(), bitcast->shape().element_type());
+    if (shape.ok() && ShapeUtil::Compatible(*shape, bitcast->shape())) {
+      return ReplaceWithNewInstruction(
+          bitcast, HloInstruction::CreateBitcastConvert(
+                       bitcast->shape(), operand->mutable_operand(0)));
+    }
   }
 
   ABSL_ASSIGN_OR_RETURN(bool replaced,
@@ -5566,7 +5570,10 @@ absl::Status AlgebraicSimplifierVisitor::HandleLog(HloInstruction* log) {
                                            non_zero_b));
   }
 
-  if (Match(log, m::Log(m::Sqrt(m::Op(&a))))) {
+  // Skip rewriting log of sqrt or rsqrt when the operand carries
+  // result_accuracy, as folding out sqrt or rsqrt would drop that attribute.
+  if (!log->operand(0)->has_result_accuracy() &&
+      Match(log, m::Log(m::Sqrt(m::Op(&a))))) {
     auto new_log = log->AddInstruction(
         HloInstruction::CreateUnary(log->shape(), HloOpcode::kLog, a));
     return ReplaceWithNewInstruction(
@@ -5574,7 +5581,8 @@ absl::Status AlgebraicSimplifierVisitor::HandleLog(HloInstruction* log) {
                                           new_log, MakeScalarLike(log, 0.5)));
   }
 
-  if (Match(log, m::Log(m::Rsqrt(m::Op(&a))))) {
+  if (!log->operand(0)->has_result_accuracy() &&
+      Match(log, m::Log(m::Rsqrt(m::Op(&a))))) {
     auto new_log = log->AddInstruction(
         HloInstruction::CreateUnary(log->shape(), HloOpcode::kLog, a));
     return ReplaceWithNewInstruction(
@@ -9765,6 +9773,18 @@ absl::Status AlgebraicSimplifierVisitor::HandleReduceWindow(
 
     if (valid_pattern && reduction_dim != -1) {
       TF_RET_CHECK(ShapeUtil::IsEffectiveScalar(val_const->shape()));
+      // Use S64 iota for S64 inputs or when iota + 1 would overflow S32.
+      PrimitiveType iota_type = S32;
+      if (operand->shape().element_type() == S64) {
+        iota_type = S64;
+      } else if (reduce_window->shape().dimensions(reduction_dim) >
+                 std::numeric_limits<int32_t>::max()) {
+        if (!SupportsIntroducing64BitOps()) {
+          return absl::OkStatus();
+        }
+        iota_type = S64;
+      }
+
       absl::InlinedVector<PrimitiveType, 4> convert_types;
       for (const HloInstruction* i = operand; i != val_const;
            i = i->operand(0)) {
@@ -9784,10 +9804,6 @@ absl::Status AlgebraicSimplifierVisitor::HandleReduceWindow(
       }
 
       // Create iota for the reduction dimension.
-      PrimitiveType iota_type = S32;
-      if (val_const->shape().element_type() == S64) {
-        iota_type = S64;
-      }
       Shape iota_shape =
           ShapeUtil::ChangeElementType(reduce_window->shape(), iota_type);
       HloInstruction* iota = reduce_window->AddInstruction(
@@ -10609,9 +10625,13 @@ absl::Status AlgebraicSimplifierVisitor::HandleTranspose(
     }
   }
 
-  // Replace transpose with a reshape if more than one degenerate method is
+  // Replace transpose with a reshape if only degenerate dimensions are
   // permuted.
-  if (OnlyPermutesDegenerateDims(transpose->shape(), transpose->dimensions())) {
+  bool can_replace_with_reshape =
+      !options_.is_layout_sensitive() ||
+      ReshapeIsBitcast(operand->shape(), transpose->shape());
+  if (can_replace_with_reshape &&
+      OnlyPermutesDegenerateDims(transpose->shape(), transpose->dimensions())) {
     return ReplaceWithNewInstruction(
         transpose, HloInstruction::CreateReshape(
                        transpose->shape(), transpose->mutable_operand(0)));

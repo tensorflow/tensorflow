@@ -35,8 +35,10 @@ def XTileDialect : Dialect {
     "mlir::vector::VectorDialect",
   ];
 
-  let useDefaultAttributePrinterParser = 1;
+  let hasAttributes = 1;
   let useStrictPropertiesInAssemblyFormat = 1;
+  let useDefaultOperationRegistration = 1;
+  let hasInitializer = 1;
 }
 
 #endif // XLA_CODEGEN_XTILE_IR_XTILE_DIALECT

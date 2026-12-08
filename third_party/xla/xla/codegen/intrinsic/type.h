@@ -16,6 +16,7 @@ limitations under the License.
 #ifndef XLA_CODEGEN_INTRINSIC_TYPE_H_
 #define XLA_CODEGEN_INTRINSIC_TYPE_H_
 
+#include <array>
 #include <cstddef>
 #include <optional>
 #include <string>
@@ -23,6 +24,8 @@ limitations under the License.
 
 #include "absl/status/status.h"
 #include "absl/strings/string_view.h"
+#include "llvm/ADT/APFloat.h"
+#include "llvm/ADT/ArrayRef.h"
 #include "llvm/IR/Type.h"
 #include "mlir/IR/MLIRContext.h"
 #include "mlir/IR/Types.h"
@@ -90,6 +93,27 @@ class Type : public std::variant<Scalar, Vec> {
   // Returns the intrinsic type for the given type name, e.g. v4f32.
   static Type FromName(absl::string_view name);
 };
+
+// All 8-bit floating-point formats supported by FpTrunc and FpExt.
+inline constexpr std::array<PrimitiveType, 8> kF8Types = {
+    F8E4M3,     F8E4M3FN, F8E4M3B11FNUZ, F8E3M4,
+    F8E4M3FNUZ, F8E5M2,   F8E5M2FNUZ,    F8E8M0FNU,
+};
+
+// Returns the LLVM fltSemantics for an 8-bit floating-point PrimitiveType, or
+// nullptr if `type` is not an 8-bit float.
+const llvm::fltSemantics* GetByteFloatSemantics(PrimitiveType type);
+
+// Returns true if `types` is a pair of scalar types or same-width vector types
+// with a supported FP8 conversion vector width (2, 4, 8, or 16).
+inline bool HasSupportedFloatCastWidth(llvm::ArrayRef<Type> types) {
+  if (types.size() != 2 || types[0].vector_width() != types[1].vector_width()) {
+    return false;
+  }
+  auto width = types[0].vector_width();
+  return !width.has_value() || *width == 2 || *width == 4 || *width == 8 ||
+         *width == 16;
+}
 
 }  // namespace xla::codegen::intrinsics
 

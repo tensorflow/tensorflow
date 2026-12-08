@@ -884,5 +884,106 @@ TEST_F(MultiPhaseFusionTest, SkipsSeedStageExceedingMaxKernelArgs) {
   EXPECT_THAT(RunHloPass(&pass, module.get()), IsOkAndHolds(false));
 }
 
+TEST_F(MultiPhaseFusionTest, SkipsLargeReductionStage) {
+  // Column reduction over `f32[4096,32]` (512 KiB > 256 KiB cap) fits in a
+  // single cluster (`grid=1`) but is left unfused so `ConfigAssignerPass` can
+  // select tiled Triton/TMA codegen.
+  constexpr absl::string_view kHlo = R"hlo(
+add_f32 { ROOT sum = f32[] add(f32[] parameter(0), f32[] parameter(1)) }
+
+large_reduce {
+  p0 = f32[4096,32]{1,0} parameter(0)
+  init = f32[] constant(0.0)
+  ROOT red = f32[32]{0} reduce(p0, init), dimensions={0}, to_apply=add_f32
+}
+
+epilogue {
+  ROOT exp = f32[32]{0} exponential(f32[32]{0} parameter(0))
+}
+
+ENTRY main {
+  p0 = f32[4096,32]{1,0} parameter(0)
+  f0 = f32[32]{0} fusion(p0), kind=kInput, calls=large_reduce
+  ROOT f1 = f32[32]{0} fusion(f0), kind=kLoop, calls=epilogue
+}
+)hlo";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  MultiPhaseFusion pass(device_info_);
+  EXPECT_THAT(RunHloPass(&pass, module.get()), IsOkAndHolds(false));
+}
+
+TEST_F(MultiPhaseFusionTest, FusesReductionAtInputSizeLimit) {
+  // `f32[2048,32]` is exactly 256 KiB (`kMaxReductionInputBytes`) and stays
+  // eligible.
+  constexpr absl::string_view kHlo = R"hlo(
+add_f32 { ROOT sum = f32[] add(f32[] parameter(0), f32[] parameter(1)) }
+
+boundary_reduce {
+  p0 = f32[2048,32]{1,0} parameter(0)
+  init = f32[] constant(0.0)
+  ROOT red = f32[32]{0} reduce(p0, init), dimensions={0}, to_apply=add_f32
+}
+
+epilogue {
+  ROOT exp = f32[32]{0} exponential(f32[32]{0} parameter(0))
+}
+
+ENTRY main {
+  p0 = f32[2048,32]{1,0} parameter(0)
+  f0 = f32[32]{0} fusion(p0), kind=kInput, calls=boundary_reduce
+  ROOT f1 = f32[32]{0} fusion(f0), kind=kLoop, calls=epilogue
+}
+)hlo";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  MultiPhaseFusion pass(device_info_);
+  EXPECT_THAT(RunHloPass(&pass, module.get()), IsOkAndHolds(true));
+  EXPECT_THAT(module->entry_computation()->root_instruction(),
+              GmockMatch(m::GetTupleElement(
+                  m::Fusion(m::Parameter(0))
+                      .WithPredicate(IsPhasedBlockClusterFusion)
+                      .WithOneUse(),
+                  1)));
+}
+
+TEST_F(MultiPhaseFusionTest, FusesSmallReductionSlicingLargeOperand) {
+  // Outer parameter is 512 KiB, but the reduction hero only reads a 16 KiB
+  // slice, so the stage remains eligible.
+  constexpr absl::string_view kHlo = R"hlo(
+add_f32 { ROOT sum = f32[] add(f32[] parameter(0), f32[] parameter(1)) }
+
+sliced_reduce {
+  p0 = f32[4096,32]{1,0} parameter(0)
+  sl = f32[128,32]{1,0} slice(p0), slice={[0:128], [0:32]}
+  init = f32[] constant(0.0)
+  ROOT red = f32[32]{0} reduce(sl, init), dimensions={0}, to_apply=add_f32
+}
+
+epilogue {
+  ROOT exp = f32[32]{0} exponential(f32[32]{0} parameter(0))
+}
+
+ENTRY main {
+  p0 = f32[4096,32]{1,0} parameter(0)
+  f0 = f32[32]{0} fusion(p0), kind=kInput, calls=sliced_reduce
+  ROOT f1 = f32[32]{0} fusion(f0), kind=kLoop, calls=epilogue
+}
+)hlo";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  MultiPhaseFusion pass(device_info_);
+  EXPECT_THAT(RunHloPass(&pass, module.get()), IsOkAndHolds(true));
+  EXPECT_THAT(module->entry_computation()->root_instruction(),
+              GmockMatch(m::GetTupleElement(
+                  m::Fusion(m::Parameter(0))
+                      .WithPredicate(IsPhasedBlockClusterFusion)
+                      .WithOneUse(),
+                  1)));
+}
+
 }  // namespace
 }  // namespace xla::gpu

@@ -41,6 +41,7 @@ limitations under the License.
 #include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
 #include "xla/codegen/tiling/tile.h"
 #include "xla/codegen/tiling/tiled_hlo.h"
+#include "xla/codegen/tiling/tiling_space.h"
 #include "xla/hlo/analysis/indexing_analysis.h"
 #include "xla/hlo/analysis/indexing_map.h"
 #include "xla/hlo/analysis/interval.h"
@@ -116,7 +117,9 @@ double BandwidthUtilizationRateHeuristicForTiledMemoryAccess(
     const TiledHloInstruction& hbm_access_instr,
     const se::DeviceDescription& device_info) {
   const HloInstruction* hlo = hbm_access_instr.hlo();
-  const Shape& shape = hlo->shape();
+  // A tuple-shaped instruction is approximated by its first output. The other
+  // outputs can differ in element type and layout.
+  const Shape& shape = GetFirstShape(hlo);
 
   absl::StatusOr<llvm::SmallVector<int64_t>> tile_sizes =
       hbm_access_instr.tile(0).GetStaticTileSizes();
@@ -151,7 +154,7 @@ double BandwidthUtilizationRateHeuristicForTiledMemoryAccess(
   // Compute the size of the contiguous part of the tile in bytes.
   int64_t contiguous_bytes_accessed =
       contiguous_elements *
-      ShapeUtil::ByteSizeOfPrimitiveType(hlo->shape().element_type());
+      ShapeUtil::ByteSizeOfPrimitiveType(shape.element_type());
 
   // Memory accesses are fully coalesced if the memory access uses exactly a
   // multiple of the DRAM->L2 cache line size contiguously.

@@ -427,7 +427,7 @@ absl::StatusOr<bool> HloCSE::RunOnComputation(HloComputation* computation) {
       int64_t root_index = 0;
       HloInstruction* root = computation->root_instruction();
       for (const HloInstruction* hlo : root->operands()) {
-        if (root_to_unique_index.find(hlo) == root_to_unique_index.end()) {
+        if (!root_to_unique_index.contains(hlo)) {
           root_to_unique_index[hlo] = root_to_unique_index[hlo] = root_index;
         }
         ++root_index;

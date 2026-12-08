@@ -77,10 +77,12 @@ struct BlockwiseQuantTypeStorage : public TypeStorage {
         scales(scales),
         zero_points(zero_points) {}
 
-  bool operator==(const KeyTy& key) const {
-    return key == KeyTy(storage_type, expressed_type, block_shape, scales,
-                        zero_points);
+  KeyTy getAsKey() const {
+    return KeyTy(storage_type, expressed_type, block_shape, scales,
+                 zero_points);
   }
+
+  bool operator==(const KeyTy& key) const { return key == getAsKey(); }
 
   static llvm::hash_code hashKey(const KeyTy& key) {
     return llvm::hash_combine(std::get<0>(key), std::get<1>(key),

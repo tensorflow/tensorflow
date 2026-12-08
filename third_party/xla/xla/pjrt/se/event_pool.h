@@ -16,6 +16,7 @@ limitations under the License.
 #ifndef XLA_PJRT_SE_EVENT_POOL_H_
 #define XLA_PJRT_SE_EVENT_POOL_H_
 
+#include <compare>
 #include <cstdint>
 #include <memory>
 #include <stack>
@@ -46,12 +47,9 @@ class EventPool {
     // ThenAllocateAndRecordEvent on the same stream can be compared to see
     // which was recorded earlier on that stream.
     // Valid sequence numbers are > 0.
-    inline bool operator<(const Handle& rhs) const {
-      return sequence_number_ < rhs.sequence_number_;
+    std::strong_ordering operator<=>(const Handle& rhs) const {
+      return sequence_number_ <=> rhs.sequence_number_;
     }
-    inline bool operator>(const Handle& rhs) const { return rhs < *this; }
-    inline bool operator<=(const Handle& rhs) const { return !(*this > rhs); }
-    inline bool operator>=(const Handle& rhs) const { return !(*this < rhs); }
 
     se::Event* event() const { return event_.get(); }
     uint64_t sequence_number() const { return sequence_number_; }

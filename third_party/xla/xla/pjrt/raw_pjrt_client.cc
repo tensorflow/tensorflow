@@ -15,8 +15,10 @@ limitations under the License.
 
 #include "xla/pjrt/raw_pjrt_client.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -38,8 +40,10 @@ limitations under the License.
 #include "xla/pjrt/c/pjrt_c_api.h"
 #include "xla/pjrt/c/pjrt_c_api_device_event.h"
 #include "xla/pjrt/c/pjrt_c_api_helpers.h"
+#include "xla/pjrt/c/pjrt_c_api_multi_slice_internal_types.h"
 #include "xla/pjrt/c/pjrt_c_api_raw_buffer_extension.h"
 #include "xla/pjrt/c/pjrt_c_api_raw_client.h"
+#include "xla/pjrt/c/pjrt_c_api_raw_client_cross_host_transfers_extension.h"
 #include "xla/pjrt/c/pjrt_c_api_status_utils.h"
 #include "xla/pjrt/device_event.h"
 #include "xla/pjrt/distributed/coordination/coordination_service.pb.h"
@@ -67,7 +71,282 @@ PjRtRawBufferRef RawBufferFromC(PJRT_RawBuffer* c_buffer) {
   return tsl::TakeRef(static_cast<PjRtRawBufferInterface*>(c_buffer));
 }
 
+PjRtExecutableLoadStateRef LoadStateFromC(
+    PJRT_ExecutableLoadState* c_load_state) {
+  if (c_load_state == nullptr) {
+    return PjRtExecutableLoadStateRef();
+  }
+  return tsl::TakeRef(
+      static_cast<PjRtExecutableLoadStateInterface*>(c_load_state));
+}
+
+PJRT_CrossHostSendCancelNotifier* MakeCrossHostSendCancelNotifier(
+    PjRtCrossHostSendCancelNotifier cb) {
+  if (!cb) {
+    return nullptr;
+  }
+  struct Holder : PJRT_CrossHostSendCancelNotifier {
+    explicit Holder(PjRtCrossHostSendCancelNotifier fn) : fn(std::move(fn)) {}
+    PjRtCrossHostSendCancelNotifier fn;
+  };
+  static constexpr PJRT_CrossHostSendCancelNotifier_FunctionTable kVtable = {
+      /*struct_size=*/
+      PJRT_CrossHostSendCancelNotifier_FunctionTable_STRUCT_SIZE,
+      /*instance_size=*/sizeof(Holder),
+      /*extension_start=*/nullptr,
+      /*cancel=*/
+      +[](PJRT_CrossHostSendCancelNotifier* notifier,
+          const char* serialized_descriptor, size_t serialized_descriptor_size,
+          PJRT_Error* reason, PJRT_CrossHostOnCanceledCallback on_canceled,
+          void* on_canceled_user_arg) {
+        auto* holder = static_cast<Holder*>(notifier);
+        std::function<void(absl::Status)> cpp_on_canceled = [](absl::Status) {};
+        if (on_canceled != nullptr) {
+          cpp_on_canceled = [on_canceled,
+                             on_canceled_user_arg](absl::Status status) {
+            on_canceled(pjrt::StatusToPjRtError(std::move(status)),
+                        on_canceled_user_arg);
+          };
+        }
+        holder->fn(absl::string_view(serialized_descriptor,
+                                     serialized_descriptor_size),
+                   pjrt::PjrtErrorToStatus(reason), std::move(cpp_on_canceled));
+      },
+      /*destroy=*/
+      +[](PJRT_CrossHostSendCancelNotifier* notifier) {
+        delete static_cast<Holder*>(notifier);
+      },
+  };
+  auto* holder = new Holder(std::move(cb));
+  holder->vtable = &kVtable;
+  return holder;
+}
+
+PjRtCrossHostSendCancelNotifier CrossHostSendCancelNotifierFromC(
+    PJRT_CrossHostSendCancelNotifier* c_notifier) {
+  if (c_notifier == nullptr) {
+    return nullptr;
+  }
+  std::shared_ptr<PJRT_CrossHostSendCancelNotifier> shared_notifier(
+      c_notifier,
+      [](PJRT_CrossHostSendCancelNotifier* n) { n->vtable->destroy(n); });
+  return [shared_notifier = std::move(shared_notifier)](
+             absl::string_view serialized_descriptor, absl::Status reason,
+             std::function<void(absl::Status)> on_canceled) {
+    PJRT_CrossHostOnCanceledCallback c_on_canceled = nullptr;
+    void* c_on_canceled_arg = nullptr;
+    if (on_canceled) {
+      c_on_canceled = +[](PJRT_Error* error, void* user_arg) {
+        std::unique_ptr<std::function<void(absl::Status)>> cb(
+            static_cast<std::function<void(absl::Status)>*>(user_arg));
+        (*cb)(pjrt::PjrtErrorToStatus(error));
+      };
+      c_on_canceled_arg =
+          new std::function<void(absl::Status)>(std::move(on_canceled));
+    }
+    shared_notifier->vtable->cancel(shared_notifier.get(),
+                                    serialized_descriptor.data(),
+                                    serialized_descriptor.size(),
+                                    pjrt::StatusToPjRtError(std::move(reason)),
+                                    c_on_canceled, c_on_canceled_arg);
+  };
+}
+
+PJRT_CrossHostRecvNotifier* MakeCrossHostRecvNotifier(
+    PjRtCrossHostRecvNotifier cb) {
+  if (!cb) {
+    return nullptr;
+  }
+  struct Holder : PJRT_CrossHostRecvNotifier {
+    explicit Holder(PjRtCrossHostRecvNotifier fn) : fn(std::move(fn)) {}
+    PjRtCrossHostRecvNotifier fn;
+  };
+  static constexpr PJRT_CrossHostRecvNotifier_FunctionTable kVtable = {
+      /*struct_size=*/PJRT_CrossHostRecvNotifier_FunctionTable_STRUCT_SIZE,
+      /*instance_size=*/sizeof(Holder),
+      /*extension_start=*/nullptr,
+      /*notify=*/
+      +[](PJRT_CrossHostRecvNotifier* notifier,
+          const PJRT_CrossHostRecvDescriptors* descriptors,
+          size_t num_descriptors,
+          PJRT_CrossHostSendCancelNotifier* cancel_notifier) {
+        std::unique_ptr<Holder> holder(static_cast<Holder*>(notifier));
+        PjRtCrossHostRecvState state;
+        state.descriptors.reserve(num_descriptors);
+        for (size_t i = 0; i < num_descriptors; ++i) {
+          PjRtCrossHostRecvDescriptors d;
+          d.serialized_descriptors.reserve(descriptors[i].num_descriptors);
+          for (size_t j = 0; j < descriptors[i].num_descriptors; ++j) {
+            size_t size = descriptors[i].serialized_descriptor_sizes[j];
+            if (size > 0) {
+              d.serialized_descriptors.emplace_back(
+                  descriptors[i].serialized_descriptors[j], size);
+            } else {
+              d.serialized_descriptors.emplace_back();
+            }
+          }
+          state.descriptors.push_back(std::move(d));
+        }
+        state.cancel_notifier =
+            CrossHostSendCancelNotifierFromC(cancel_notifier);
+        holder->fn(std::move(state));
+      },
+      /*notify_error=*/
+      +[](PJRT_CrossHostRecvNotifier* notifier, PJRT_Error* error) {
+        std::unique_ptr<Holder> holder(static_cast<Holder*>(notifier));
+        absl::Status status =
+            error != nullptr ? pjrt::PjrtErrorToStatus(error)
+                             : absl::InternalError(
+                                   "CrossHostRecvNotifier received null error");
+        holder->fn(std::move(status));
+      },
+      /*destroy=*/
+      +[](PJRT_CrossHostRecvNotifier* notifier) {
+        delete static_cast<Holder*>(notifier);
+      },
+  };
+  auto* holder = new Holder(std::move(cb));
+  holder->vtable = &kVtable;
+  return holder;
+}
+
+PjRtCrossHostRecvNotifier CrossHostRecvNotifierFromC(
+    PJRT_CrossHostRecvNotifier* c_notifier) {
+  if (c_notifier == nullptr) {
+    return nullptr;
+  }
+  struct Holder {
+    explicit Holder(PJRT_CrossHostRecvNotifier* n) : raw(n) {}
+    ~Holder() {
+      if (raw != nullptr) {
+        raw->vtable->destroy(raw);
+      }
+    }
+    PJRT_CrossHostRecvNotifier* raw;
+  };
+  auto holder = std::make_shared<Holder>(c_notifier);
+  return [holder =
+              std::move(holder)](absl::StatusOr<PjRtCrossHostRecvState> state) {
+    PJRT_CrossHostRecvNotifier* raw = std::exchange(holder->raw, nullptr);
+    if (raw == nullptr) {
+      return;
+    }
+    if (!state.ok()) {
+      raw->vtable->notify_error(raw, pjrt::StatusToPjRtError(state.status()));
+      return;
+    }
+    std::vector<std::vector<const char*>> ptr_storage;
+    std::vector<std::vector<size_t>> size_storage;
+    std::vector<PJRT_CrossHostRecvDescriptors> c_descriptors;
+    ptr_storage.reserve(state->descriptors.size());
+    size_storage.reserve(state->descriptors.size());
+    c_descriptors.reserve(state->descriptors.size());
+    for (const PjRtCrossHostRecvDescriptors& d : state->descriptors) {
+      std::vector<const char*> ptrs;
+      std::vector<size_t> sizes;
+      ptrs.reserve(d.serialized_descriptors.size());
+      sizes.reserve(d.serialized_descriptors.size());
+      for (const std::string& s : d.serialized_descriptors) {
+        ptrs.push_back(s.data());
+        sizes.push_back(s.size());
+      }
+      PJRT_CrossHostRecvDescriptors c_d{};
+      c_d.struct_size = PJRT_CrossHostRecvDescriptors_STRUCT_SIZE;
+      c_d.serialized_descriptors = ptrs.data();
+      c_d.serialized_descriptor_sizes = sizes.data();
+      c_d.num_descriptors = ptrs.size();
+      ptr_storage.push_back(std::move(ptrs));
+      size_storage.push_back(std::move(sizes));
+      c_descriptors.push_back(c_d);
+    }
+    PJRT_CrossHostSendCancelNotifier* c_cancel =
+        MakeCrossHostSendCancelNotifier(std::move(state->cancel_notifier));
+    raw->vtable->notify(raw, c_descriptors.data(), c_descriptors.size(),
+                        c_cancel);
+  };
+}
+
 }  // namespace
+
+const PJRT_ExecutableLoadState_FunctionTable
+    PjRtExecutableLoadState::kLoadStateVtable = {
+        /*struct_size=*/PJRT_ExecutableLoadState_FunctionTable_STRUCT_SIZE,
+        /*instance_size=*/PJRT_ExecutableLoadState_STRUCT_SIZE,
+        /*extension_start=*/nullptr,
+        /*inc_ref=*/
+        +[](PJRT_ExecutableLoadState* load_state) {
+          static_cast<PjRtExecutableLoadState*>(load_state)->AddRef();
+        },
+        /*dec_ref=*/
+        +[](PJRT_ExecutableLoadState* load_state) {
+          static_cast<PjRtExecutableLoadState*>(load_state)->DropRef();
+        },
+        /*delete_load_state=*/
+        +[](PJRT_ExecutableLoadState* load_state) {
+          static_cast<PjRtExecutableLoadState*>(load_state)->Delete();
+        },
+        /*is_deleted=*/
+        +[](const PJRT_ExecutableLoadState* load_state) -> bool {
+          return static_cast<const PjRtExecutableLoadState*>(load_state)
+              ->IsDeleted();
+        },
+        /*clear_execution_state=*/
+        +[](PJRT_ExecutableLoadState* load_state) -> PJRT_Error* {
+          return pjrt::StatusToPjRtError(
+              static_cast<PjRtExecutableLoadState*>(load_state)
+                  ->ClearExecutionState());
+        },
+    };
+
+PjRtExecutableLoadState::PjRtExecutableLoadState() {
+  vtable = &kLoadStateVtable;
+}
+
+void PjRtExecutableLoadStateInterface::AddRef() { vtable->inc_ref(this); }
+
+void PjRtExecutableLoadStateInterface::DropRef() { vtable->dec_ref(this); }
+
+void PjRtExecutableLoadStateInterface::Delete() {
+  vtable->delete_load_state(this);
+}
+
+bool PjRtExecutableLoadStateInterface::IsDeleted() const {
+  return vtable->is_deleted(this);
+}
+
+absl::Status PjRtExecutableLoadStateInterface::ClearExecutionState() {
+  return pjrt::PjrtErrorToStatus(vtable->clear_execution_state(this));
+}
+
+absl::Status PjRtExecutableLoadStateInterface::Preload(
+    PjRtExecutable* executable) {
+  if (auto* cpp = down_cast<PjRtExecutableLoadState>()) {
+    return cpp->Preload(executable);
+  }
+  return absl::UnimplementedError("Preload is not supported.");
+}
+
+absl::Status PjRtExecutableLoadStateInterface::SetupMultiSliceConfig(
+    PjRtExecutable* executable,
+    const MultiSliceConfig* multi_slice_config) const {
+  if (const auto* cpp = down_cast<PjRtExecutableLoadState>()) {
+    return cpp->SetupMultiSliceConfig(executable, multi_slice_config);
+  }
+  return absl::UnimplementedError("SetupMultiSliceConfig is not supported.");
+}
+
+absl::StatusOr<std::unique_ptr<PjRtRawLoadedExecutable>>
+PjRtExecutableLoadStateInterface::LoadRawExecutable(
+    tsl::AsyncValueRef<PjRtExecutable> executable,
+    const ExecuteOptions& options, size_t host_callback_idx, xla::RunId run_id,
+    DeviceAndAssignment device_and_assign, int attempt) {
+  if (auto* cpp = down_cast<PjRtExecutableLoadState>()) {
+    return cpp->LoadRawExecutable(std::move(executable), options,
+                                  host_callback_idx, run_id,
+                                  std::move(device_and_assign), attempt);
+  }
+  return absl::UnimplementedError("LoadRawExecutable is not supported.");
+}
 
 void PjRtOnceCallbackDeleter::operator()(PjRtOnceCallbackInterface* cb) const {
   if (cb != nullptr) {
@@ -206,10 +485,86 @@ void PjRtRawClientDeleter::operator()(PjRtRawClientInterface* client) const {
   }
 }
 
+namespace {
+
+PJRT_RawClient_CrossHostTransfers_Extension
+    kRawClientCrossHostTransfersExtension = {
+        /*base=*/{
+            /*struct_size=*/
+            PJRT_RawClient_CrossHostTransfers_Extension_STRUCT_SIZE,
+            /*type=*/PJRT_Extension_Type_CrossHostTransfers,
+            /*next=*/nullptr,
+        },
+        /*cross_host_receive_buffers_into=*/
+        +[](PJRT_RawClient* client, PJRT_RawBuffer* const* buffers,
+            size_t num_buffers, PJRT_CrossHostRecvNotifier* notifier,
+            const PJRT_DeviceEvent* transfer_dependencies,
+            size_t num_transfer_dependencies,
+            PJRT_DeviceEventVector* out_events) -> PJRT_Error* {
+          absl::InlinedVector<PjRtRawBufferRef, 4> cpp_buffers;
+          cpp_buffers.reserve(num_buffers);
+          for (size_t i = 0; i < num_buffers; ++i) {
+            cpp_buffers.push_back(
+                buffers[i] != nullptr
+                    ? tsl::FormRef(
+                          static_cast<PjRtRawBufferInterface*>(buffers[i]))
+                    : PjRtRawBufferRef());
+          }
+          auto result =
+              static_cast<PjRtRawClient*>(client)->CrossHostReceiveBuffersInto(
+                  cpp_buffers, CrossHostRecvNotifierFromC(notifier),
+                  PjRtDeviceEventSpan(transfer_dependencies,
+                                      num_transfer_dependencies));
+          if (!result.ok()) {
+            return pjrt::StatusToPjRtError(result.status());
+          }
+          *out_events = std::move(*result).ReleaseToC();
+          return nullptr;
+        },
+        /*cross_host_transfer_buffers=*/
+        +[](PJRT_RawClient* client,
+            PJRT_DeviceEventVector* transfer_dependencies,
+            const PJRT_CrossHostTransferSpec* transfer_specs,
+            size_t num_transfer_specs,
+            PJRT_DeviceEventVector* out_events) -> PJRT_Error* {
+          PjRtDeviceEventRefVector cpp_deps;
+          if (transfer_dependencies != nullptr) {
+            cpp_deps =
+                PjRtDeviceEventRefVector::MoveFromC(transfer_dependencies);
+          }
+          std::vector<PjRtRawClientInterface::CrossHostTransferSpec> cpp_specs;
+          cpp_specs.reserve(num_transfer_specs);
+          for (size_t i = 0; i < num_transfer_specs; ++i) {
+            PjRtRawClientInterface::CrossHostTransferSpec spec;
+            spec.src_global_device_id =
+                GlobalDeviceId(transfer_specs[i].src_global_device_id);
+            spec.dst_global_device_id =
+                GlobalDeviceId(transfer_specs[i].dst_global_device_id);
+            spec.raw_buffer = RawBufferFromC(transfer_specs[i].raw_buffer);
+            if (transfer_specs[i].has_incarnations) {
+              spec.incarnations = std::array<IncarnationId, 2>{
+                  IncarnationId(transfer_specs[i].src_incarnation),
+                  IncarnationId(transfer_specs[i].dst_incarnation)};
+            }
+            cpp_specs.push_back(std::move(spec));
+          }
+          auto result =
+              static_cast<PjRtRawClient*>(client)->CrossHostTransferBuffers(
+                  std::move(cpp_deps), std::move(cpp_specs));
+          if (!result.ok()) {
+            return pjrt::StatusToPjRtError(result.status());
+          }
+          *out_events = std::move(*result).ReleaseToC();
+          return nullptr;
+        },
+};
+
+}  // namespace
+
 const PJRT_RawClient_FunctionTable PjRtRawClient::kRawClientVtable = {
     /*struct_size=*/PJRT_RawClient_FunctionTable_STRUCT_SIZE,
     /*instance_size=*/PJRT_RawClient_STRUCT_SIZE,
-    /*extension_start=*/nullptr,
+    /*extension_start=*/&kRawClientCrossHostTransfersExtension.base,
     /*destroy=*/
     +[](PJRT_RawClient* client) { delete static_cast<PjRtRawClient*>(client); },
     /*quiesce=*/
@@ -463,6 +818,29 @@ const PJRT_RawClient_FunctionTable PjRtRawClient::kRawClientVtable = {
       *out_fulfill_callback = result->second.release();
       return nullptr;
     },
+    /*make_load_state=*/
+    +[](PJRT_RawClient* client, const PJRT_LoadOptions* c_options,
+        PJRT_ExecutableLoadState** out_load_state) -> PJRT_Error* {
+      LoadOptions load_options;
+      if (c_options != nullptr) {
+        if (c_options->computation_origin != nullptr) {
+          load_options.computation_origin = PjRtDeviceDimensions(
+              absl::MakeConstSpan(c_options->computation_origin,
+                                  c_options->computation_origin_size));
+        }
+        if (c_options->multi_slice_config != nullptr) {
+          load_options.multi_slice_config =
+              c_options->multi_slice_config->config.get();
+        }
+      }
+      auto result =
+          static_cast<PjRtRawClient*>(client)->MakeLoadState(load_options);
+      if (!result.ok()) {
+        return pjrt::StatusToPjRtError(result.status());
+      }
+      *out_load_state = std::move(*result).release();
+      return nullptr;
+    },
 };
 
 PjRtRawClient::PjRtRawClient() { vtable = &kRawClientVtable; }
@@ -686,7 +1064,7 @@ void PjRtRawClientInterface::CallOomHandlers() const {
 
 bool PjRtRawClientInterface::ShouldRetryOnOom(
     int attempts, LocalDeviceId local_device_id,
-    PjRtExecutableLoadState* load_state, absl::Status prepare_status) {
+    PjRtExecutableLoadStateInterface* load_state, absl::Status prepare_status) {
   if (auto* cpp = down_cast<PjRtRawClient>()) {
     return cpp->ShouldRetryOnOom(attempts, local_device_id, load_state,
                                  std::move(prepare_status));
@@ -761,12 +1139,26 @@ PjRtRawClientInterface::CreateLinkedExecutablePromise() const {
           [](absl::StatusOr<tsl::AsyncValueRef<PjRtExecutable>>) {}};
 }
 
-absl::StatusOr<tsl::RCReference<PjRtExecutableLoadState>>
+absl::StatusOr<PjRtExecutableLoadStateRef>
 PjRtRawClientInterface::MakeLoadState(const LoadOptions& load_options) {
-  if (auto* cpp = down_cast<PjRtRawClient>()) {
-    return cpp->MakeLoadState(load_options);
+  PJRT_LoadOptions c_options{};
+  c_options.struct_size = PJRT_LoadOptions_STRUCT_SIZE;
+  if (load_options.computation_origin.has_value()) {
+    c_options.computation_origin = load_options.computation_origin->data();
+    c_options.computation_origin_size = load_options.computation_origin->size();
   }
-  return absl::UnimplementedError("MakeLoadState is not supported.");
+  PJRT_MultiSlice_Config c_multi_slice_config;
+  if (load_options.multi_slice_config != nullptr) {
+    c_multi_slice_config.config = tsl::FormRef(load_options.multi_slice_config);
+    c_options.multi_slice_config = &c_multi_slice_config;
+  }
+  PJRT_ExecutableLoadState* out_load_state = nullptr;
+  PJRT_Error* error =
+      vtable->make_load_state(this, &c_options, &out_load_state);
+  if (error != nullptr) {
+    return pjrt::PjrtErrorToStatus(error);
+  }
+  return LoadStateFromC(out_load_state);
 }
 
 absl::StatusOr<GlobalDeviceId>
@@ -885,24 +1277,64 @@ PjRtRawClientInterface::CrossHostReceiveBuffersInto(
     absl::Span<const PjRtRawBufferRef> buffers,
     PjRtCrossHostRecvNotifier notifier,
     PjRtDeviceEventSpan transfer_dependency_avs) {
-  if (auto* cpp = down_cast<PjRtRawClient>()) {
-    return cpp->CrossHostReceiveBuffersInto(buffers, std::move(notifier),
-                                            transfer_dependency_avs);
+  const auto* ext =
+      pjrt::FindExtension<PJRT_RawClient_CrossHostTransfers_Extension>(
+          vtable, PJRT_Extension_Type_CrossHostTransfers);
+  if (ext == nullptr || ext->cross_host_receive_buffers_into == nullptr) {
+    return absl::UnimplementedError(
+        "CrossHostReceiveBuffersInto is not implemented.");
   }
-  return absl::UnimplementedError(
-      "CrossHostReceiveBuffersInto is not implemented.");
+  absl::InlinedVector<PJRT_RawBuffer*, 4> c_buffers;
+  c_buffers.reserve(buffers.size());
+  for (const PjRtRawBufferRef& buf : buffers) {
+    c_buffers.push_back(buf.get());
+  }
+  PJRT_DeviceEventVector out_events = {nullptr, 0, 0, nullptr};
+  PJRT_Error* error = ext->cross_host_receive_buffers_into(
+      this, c_buffers.data(), c_buffers.size(),
+      MakeCrossHostRecvNotifier(std::move(notifier)),
+      transfer_dependency_avs.data(), transfer_dependency_avs.size(),
+      &out_events);
+  if (error != nullptr) {
+    return pjrt::PjrtErrorToStatus(error);
+  }
+  return PjRtDeviceEventRefVector::MoveFromC(&out_events);
 }
 
 absl::StatusOr<PjRtDeviceEventRefVector>
 PjRtRawClientInterface::CrossHostTransferBuffers(
     PjRtDeviceEventRefVector transfer_dependencies,
     std::vector<CrossHostTransferSpec> transfer_specs) {
-  if (auto* cpp = down_cast<PjRtRawClient>()) {
-    return cpp->CrossHostTransferBuffers(std::move(transfer_dependencies),
-                                         std::move(transfer_specs));
+  const auto* ext =
+      pjrt::FindExtension<PJRT_RawClient_CrossHostTransfers_Extension>(
+          vtable, PJRT_Extension_Type_CrossHostTransfers);
+  if (ext == nullptr || ext->cross_host_transfer_buffers == nullptr) {
+    return absl::UnimplementedError(
+        "CrossHostTransferBuffers is not implemented.");
   }
-  return absl::UnimplementedError(
-      "CrossHostTransferBuffers is not implemented.");
+  std::vector<PJRT_CrossHostTransferSpec> c_specs;
+  c_specs.reserve(transfer_specs.size());
+  for (CrossHostTransferSpec& spec : transfer_specs) {
+    PJRT_CrossHostTransferSpec c_spec{};
+    c_spec.struct_size = PJRT_CrossHostTransferSpec_STRUCT_SIZE;
+    c_spec.src_global_device_id = spec.src_global_device_id.value();
+    c_spec.dst_global_device_id = spec.dst_global_device_id.value();
+    c_spec.raw_buffer = std::move(spec.raw_buffer).release();
+    if (spec.incarnations.has_value()) {
+      c_spec.has_incarnations = true;
+      c_spec.src_incarnation = (*spec.incarnations)[0].value();
+      c_spec.dst_incarnation = (*spec.incarnations)[1].value();
+    }
+    c_specs.push_back(c_spec);
+  }
+  PJRT_DeviceEventVector out_events = {nullptr, 0, 0, nullptr};
+  PJRT_Error* error = ext->cross_host_transfer_buffers(
+      this, &transfer_dependencies.ToC(), c_specs.data(), c_specs.size(),
+      &out_events);
+  if (error != nullptr) {
+    return pjrt::PjrtErrorToStatus(error);
+  }
+  return PjRtDeviceEventRefVector::MoveFromC(&out_events);
 }
 
 }  // namespace xla

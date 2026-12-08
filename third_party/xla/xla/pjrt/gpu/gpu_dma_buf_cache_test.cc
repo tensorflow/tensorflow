@@ -82,6 +82,8 @@ TEST(GpuDmaBufCacheTest, CachesPerChunkAndComputesOffsets) {
   EXPECT_EQ(exported_range.opaque(), FakeAddr(0x10000));
   EXPECT_EQ(exported_range.size(), 0x4000);
   EXPECT_EQ(first.dma_buf->fd(), second.dma_buf->fd());
+  EXPECT_NE(first.region_id, 0);
+  EXPECT_EQ(first.region_id, second.region_id);
   EXPECT_EQ(first.offset, 128);
   EXPECT_EQ(second.offset, 128 + 0x200);
   EXPECT_TRUE(IsFdOpen(first.dma_buf->fd()));
@@ -153,6 +155,7 @@ TEST(GpuDmaBufCacheTest, UntrackedAndMultiChunkRangesUseUncachedFallback) {
 
   // Range straddling two adjacent chunks falls back to uncached export.
   int straddle_fd = -1;
+  uint64_t straddle_region_id = 0;
   {
     ASSERT_OK_AND_ASSIGN(GpuDmaBufCache::ExportedDmaBuf straddle,
                          cache->GetOrExport(/*device_ordinal=*/0,
@@ -160,6 +163,8 @@ TEST(GpuDmaBufCacheTest, UntrackedAndMultiChunkRangesUseUncachedFallback) {
                                                 FakeAddr(0x41000), 0x2000),
                                             export_fn));
     straddle_fd = straddle.dma_buf->fd();
+    straddle_region_id = straddle.region_id;
+    EXPECT_NE(straddle_region_id, 0);
     EXPECT_EQ(straddle.offset, 64);
     EXPECT_TRUE(IsFdOpen(straddle_fd));
   }
@@ -167,6 +172,7 @@ TEST(GpuDmaBufCacheTest, UntrackedAndMultiChunkRangesUseUncachedFallback) {
 
   // Range starting before a tracked chunk on the same device falls back.
   int before_fd = -1;
+  uint64_t before_region_id = 0;
   {
     ASSERT_OK_AND_ASSIGN(GpuDmaBufCache::ExportedDmaBuf before,
                          cache->GetOrExport(/*device_ordinal=*/0,
@@ -174,6 +180,9 @@ TEST(GpuDmaBufCacheTest, UntrackedAndMultiChunkRangesUseUncachedFallback) {
                                                 FakeAddr(0x3f000), 0x1000),
                                             export_fn));
     before_fd = before.dma_buf->fd();
+    before_region_id = before.region_id;
+    EXPECT_NE(before_region_id, 0);
+    EXPECT_NE(before_region_id, straddle_region_id);
     EXPECT_TRUE(IsFdOpen(before_fd));
   }
   EXPECT_FALSE(IsFdOpen(before_fd));
@@ -187,6 +196,9 @@ TEST(GpuDmaBufCacheTest, UntrackedAndMultiChunkRangesUseUncachedFallback) {
                                                 FakeAddr(0x90000), 0x1000),
                                             export_fn));
     untracked_fd = untracked.dma_buf->fd();
+    EXPECT_NE(untracked.region_id, 0);
+    EXPECT_NE(untracked.region_id, straddle_region_id);
+    EXPECT_NE(untracked.region_id, before_region_id);
     EXPECT_TRUE(IsFdOpen(untracked_fd));
   }
   EXPECT_FALSE(IsFdOpen(untracked_fd));
@@ -291,6 +303,8 @@ TEST(GpuDmaBufCacheTest, ConcurrentFirstExportDeduplicatesAndClosesExtraFd) {
   ASSERT_OK(res1);
   ASSERT_OK(res2);
   EXPECT_EQ(res1->dma_buf->fd(), res2->dma_buf->fd());
+  EXPECT_NE(res1->region_id, 0);
+  EXPECT_EQ(res1->region_id, res2->region_id);
   const int winning_fd = res1->dma_buf->fd();
   const int losing_fd = (fds[0].load(std::memory_order_relaxed) == winning_fd)
                             ? fds[1].load(std::memory_order_relaxed)
@@ -330,7 +344,39 @@ TEST(GpuDmaBufCacheTest, ConcurrentFreeDuringExportFallsBackToUncached) {
                                           export_fn));
   EXPECT_EQ(call_count, 2);
   EXPECT_TRUE(IsFdOpen(entry.dma_buf->fd()));
+  EXPECT_NE(entry.region_id, 0);
   EXPECT_EQ(entry.offset, 32);
+}
+
+TEST(GpuDmaBufCacheTest, ReallocatedChunkAtSameAddressGetsNewRegionId) {
+  auto cache = std::make_shared<GpuDmaBufCache>();
+  auto export_fn = [](const stream_executor::DeviceAddressBase&)
+      -> absl::StatusOr<stream_executor::gpu::DmaBuf> {
+    return stream_executor::gpu::DmaBuf(MakeTestFd(), /*offset=*/0,
+                                        /*size=*/0x4000);
+  };
+
+  uint64_t first_region_id = 0;
+  cache->alloc_visitor()(FakeAddr(0x80000), /*device_ordinal=*/0, 0x4000);
+  {
+    ASSERT_OK_AND_ASSIGN(GpuDmaBufCache::ExportedDmaBuf first,
+                         cache->GetOrExport(/*device_ordinal=*/0,
+                                            stream_executor::DeviceAddressBase(
+                                                FakeAddr(0x80000), 0x1000),
+                                            export_fn));
+    first_region_id = first.region_id;
+    EXPECT_NE(first_region_id, 0);
+  }
+  cache->free_visitor()(FakeAddr(0x80000), /*device_ordinal=*/0, 0x4000);
+
+  cache->alloc_visitor()(FakeAddr(0x80000), /*device_ordinal=*/0, 0x4000);
+  ASSERT_OK_AND_ASSIGN(GpuDmaBufCache::ExportedDmaBuf second,
+                       cache->GetOrExport(/*device_ordinal=*/0,
+                                          stream_executor::DeviceAddressBase(
+                                              FakeAddr(0x80000), 0x1000),
+                                          export_fn));
+  EXPECT_NE(second.region_id, 0);
+  EXPECT_NE(second.region_id, first_region_id);
 }
 
 }  // namespace

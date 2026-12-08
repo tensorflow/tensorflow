@@ -215,6 +215,7 @@ message MegaScaleRuntimeError {
     HANG_DETECTED = 1;
     UNRECOVERABLE_ERROR = 2;
     CANCELLED = 3;
+    RETRYABLE_ERROR = 4;
   }
 
   // How the hang error is detected.
@@ -233,6 +234,7 @@ message MegaScaleRuntimeError {
     UNRECOVERABLE_ERROR_UNCLASSIFIED = 0;
     HOST_TO_DEVICE_ERROR = 1;
     DEVICE_TO_HOST_ERROR = 2;
+    LOCAL_NETWORK_FAILURE = 3;
   }
 
   ErrorType error_type = 1;

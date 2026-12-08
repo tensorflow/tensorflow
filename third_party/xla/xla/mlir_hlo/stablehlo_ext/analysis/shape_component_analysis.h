@@ -49,8 +49,7 @@ class ShapeComponentAnalysis {
     bool isValueInfo() const { return p.getInt(); }
     bool isShapeInfo() const { return !isValueInfo(); }
 
-    bool operator==(ShapeOrValueInfo rhs) const { return p == rhs.p; }
-    bool operator!=(ShapeOrValueInfo rhs) const { return !(*this == rhs); }
+    bool operator==(const ShapeOrValueInfo& rhs) const = default;
 
     // Forward p's DenseMapInfo.
     struct DenseMapInfo {
@@ -71,10 +70,7 @@ class ShapeComponentAnalysis {
     ShapeOrValueInfo source;
     size_t index;
 
-    bool operator==(const Symbol &rhs) const {
-      return source == rhs.source && index == rhs.index;
-    }
-    bool operator!=(const Symbol &rhs) const { return !(*this == rhs); }
+    bool operator==(const Symbol& rhs) const = default;
   };
 
   // Represents the analysis result for a one component of a shape (e.g., the
@@ -96,10 +92,7 @@ class ShapeComponentAnalysis {
     // If this is a reference to a singular symbol, return it.
     std::optional<Symbol> singleton() const;
 
-    bool operator==(const SymbolicExpr &rhs) const {
-      return expr == rhs.expr && symbols == rhs.symbols;
-    }
-    bool operator!=(const SymbolicExpr &rhs) const { return !(*this == rhs); }
+    bool operator==(const SymbolicExpr& rhs) const = default;
 
     void dump(llvm::raw_ostream &os = llvm::outs()) const;
   };

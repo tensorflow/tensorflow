@@ -16,7 +16,10 @@ limitations under the License.
 #include "xla/hlo/transforms/host_offload_legalize.h"
 
 #include <cstdint>
+#include <memory>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
@@ -36,6 +39,8 @@ limitations under the License.
 
 namespace xla {
 namespace {
+
+using ::testing::ElementsAre;
 
 class Compact2DTileHostOffloadLegalize : public HostOffloadLegalize {
  public:
@@ -679,6 +684,66 @@ ENTRY main {
       LayoutUtil::MakeLayout({4, 3, 2, 1, 0}, {Tile{{8, 128}}, Tile{{2, 1}}}));
 }
 
+TEST_F(HostOffloadLegalizeTest, MoveCopyOverCyclicTransposingBitcast) {
+  constexpr absl::string_view kForwardCycleF32Hlo = R"hlo(
+HloModule jit_forward_cycle, entry_computation_layout={(f32[8,8,8,128]{3,0,1,2:T(8,128)S(5)})->f32[8,8,8,128]{3,2,1,0:T(8,128)}}
+
+ENTRY main {
+  param = f32[8,8,8,128]{3,0,1,2:T(8,128)} parameter(0)
+  copy = f32[8,8,8,128]{3,0,2,1:T(8,128)} copy(param)
+  bitcast = f32[8,8,8,128]{3,2,1,0:T(8,128)} bitcast(copy)
+  custom-call = f32[8,8,8,128]{3,2,1,0:T(8,128)} custom-call(bitcast), custom_call_target="MoveToDevice"
+  ROOT add = f32[8,8,8,128]{3,2,1,0:T(8,128)} add(custom-call, custom-call)
+}
+)hlo";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> forward_module,
+                       ParseAndReturnVerifiedModule(kForwardCycleF32Hlo));
+  ASSERT_OK_AND_ASSIGN(bool forward_changed,
+                       RunHostOffloadLegalize(forward_module.get()));
+  EXPECT_TRUE(forward_changed);
+  HloInstruction* forward_call =
+      FindInstruction(forward_module.get(), "custom-call");
+  ASSERT_NE(forward_call, nullptr);
+  EXPECT_EQ(forward_call->shape().layout(),
+            LayoutUtil::MakeLayout({3, 2, 0, 1}, {Tile{{8, 128}}}));
+  ASSERT_FALSE(forward_call->users().empty());
+  HloInstruction* forward_copy = forward_call->users()[0];
+  EXPECT_EQ(forward_copy->opcode(), HloOpcode::kCopy);
+  EXPECT_EQ(forward_copy->shape().layout(),
+            LayoutUtil::MakeLayout({3, 2, 1, 0}, {Tile{{8, 128}}}));
+
+  constexpr absl::string_view kReverseCycleBf16Hlo = R"hlo(
+HloModule jit_reverse_cycle, entry_computation_layout={(bf16[8,8,8,256]{3,0,1,2:T(4,128)(2,1)S(5)})->bf16[8,8,8,256]{3,0,1,2:T(8,128)(2,1)}}
+
+ENTRY main {
+  param = bf16[8,8,8,256]{3,0,1,2:T(4,128)(2,1)} parameter(0)
+  copy = bf16[8,8,8,256]{3,1,2,0:T(8,128)(2,1)} copy(param)
+  bitcast = bf16[8,8,8,256]{3,0,1,2:T(8,128)(2,1)} bitcast(copy)
+  custom-call = bf16[8,8,8,256]{3,0,1,2:T(8,128)(2,1)} custom-call(bitcast), custom_call_target="MoveToDevice"
+  ROOT add = bf16[8,8,8,256]{3,0,1,2:T(8,128)(2,1)} add(custom-call, custom-call)
+}
+)hlo";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> reverse_module,
+                       ParseAndReturnVerifiedModule(kReverseCycleBf16Hlo));
+  ASSERT_OK_AND_ASSIGN(bool reverse_changed,
+                       RunHostOffloadLegalize(reverse_module.get()));
+  EXPECT_TRUE(reverse_changed);
+  HloInstruction* reverse_call =
+      FindInstruction(reverse_module.get(), "custom-call");
+  ASSERT_NE(reverse_call, nullptr);
+  EXPECT_EQ(
+      reverse_call->shape().layout(),
+      LayoutUtil::MakeLayout({3, 2, 0, 1}, {Tile{{4, 128}}, Tile{{2, 1}}}));
+  ASSERT_FALSE(reverse_call->users().empty());
+  HloInstruction* reverse_copy = reverse_call->users()[0];
+  EXPECT_EQ(reverse_copy->opcode(), HloOpcode::kCopy);
+  EXPECT_EQ(
+      reverse_copy->shape().layout(),
+      LayoutUtil::MakeLayout({3, 0, 1, 2}, {Tile{{8, 128}}, Tile{{2, 1}}}));
+}
+
 TEST_F(HostOffloadLegalizeTest, MoveCopyDownWithSort) {
   const std::string& hlo_string = R"(
 HloModule test_module
@@ -862,6 +927,49 @@ ENTRY main {
   ASSERT_EQ(update_copy->opcode(), HloOpcode::kCopy);
   EXPECT_EQ(update_copy->shape().layout(),
             LayoutUtil::MakeLayout({2, 1, 0}, {Tile{{1, 128}}}));
+}
+
+TEST_F(HostOffloadLegalizeTest, DeterministicAnnotationRemovalUserOrder) {
+  constexpr absl::string_view kHloString = R"hlo(
+HloModule host_offload_deterministic_removal, entry_computation_layout={(f32[10,1,44]{1,2,0:T(8,128)})->f32[10,4,44]{1,2,0:T(8,128)}}
+
+ENTRY main {
+  c0 = s32[]{:T(128)} constant(0)
+  zero = f32[]{:T(128)} constant(0)
+  broadcast = f32[10,103,44]{2,1,0:T(8,128)} broadcast(zero), dimensions={}
+  buffer_host = f32[10,103,44]{2,1,0:T(8,128)} custom-call(broadcast), custom_call_target="MoveToHost"
+  copy = f32[10,103,44]{1,2,0:T(8,128)} copy(buffer_host)
+  update = f32[10,1,44]{1,2,0:T(8,128)} parameter(0)
+  update_host_0 = f32[10,1,44]{1,2,0:T(8,128)} custom-call(update), custom_call_target="MoveToHost"
+  update_host_1 = f32[10,1,44]{1,2,0:T(8,128)} custom-call(update), custom_call_target="MoveToHost"
+  dus_0 = f32[10,103,44]{1,2,0:T(8,128)} dynamic-update-slice(copy, update_host_0, c0, c0, c0)
+  dus_1 = f32[10,103,44]{1,2,0:T(8,128)} dynamic-update-slice(dus_0, update_host_1, c0, c0, c0)
+  slice_4 = f32[10,4,44]{1,2,0:T(8,128)} dynamic-slice(dus_1, c0, c0, c0), dynamic_slice_sizes={10,4,44}
+  ROOT move_to_dev = f32[10,4,44]{1,2,0:T(8,128)} custom-call(slice_4), custom_call_target="MoveToDevice"
+}
+)hlo";
+
+  // Keep multiple modules alive simultaneously so instruction heap addresses
+  // vary across runs.
+  constexpr int kNumModules = 16;
+  std::vector<std::unique_ptr<HloModule>> modules;
+  modules.reserve(kNumModules);
+  for (int i = 0; i < kNumModules; ++i) {
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         ParseAndReturnVerifiedModule(kHloString));
+    ASSERT_OK_AND_ASSIGN(bool changed, RunHostOffloadLegalize(module.get()));
+    ASSERT_TRUE(changed);
+
+    const HloInstruction* update = FindInstruction(module.get(), "update");
+    const HloInstruction* dus_0 = FindInstruction(module.get(), "dus_0");
+    const HloInstruction* dus_1 = FindInstruction(module.get(), "dus_1");
+    ASSERT_NE(update, nullptr);
+    ASSERT_NE(dus_0, nullptr);
+    ASSERT_NE(dus_1, nullptr);
+    EXPECT_THAT(update->users(), ElementsAre(dus_1->operand(1)->operand(0),
+                                             dus_0->operand(1)->operand(0)));
+    modules.push_back(std::move(module));
+  }
 }
 
 }  // namespace

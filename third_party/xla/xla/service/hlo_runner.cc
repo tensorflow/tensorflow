@@ -37,6 +37,7 @@ limitations under the License.
 #include "absl/strings/escaping.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
+#include "absl/strings/str_join.h"
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/mutex.h"
 #include "absl/types/span.h"
@@ -66,6 +67,7 @@ limitations under the License.
 #include "xla/tsl/lib/io/zlib_inputstream.h"
 #include "xla/tsl/lib/io/zlib_outputbuffer.h"
 #include "xla/tsl/platform/env.h"
+#include "xla/tsl/platform/errors.h"
 #include "xla/tsl/platform/file_system.h"
 #include "xla/tsl/platform/threadpool.h"
 #include "xla/util.h"
@@ -229,7 +231,7 @@ class HloRunnerExecutable : public OpaqueExecutable {
   // Construct an internal executable with a PjRt executable that requires
   // loading prior to execution.
   HloRunnerExecutable(const HloRunner* absl_nonnull creator,
-                      std::unique_ptr<PjRtExecutable> executable)
+                      PjRtExecutableRef executable)
       : OpaqueExecutable(creator), executable_(std::move(executable)) {}
   // Construct an internal executable with a pre-loaded PjRt executable. This
   // only exists to support PjRt clients that do not implement Compile() and
@@ -268,7 +270,7 @@ class HloRunnerExecutable : public OpaqueExecutable {
   // If the executable is loaded, executable_ is null and loaded_executable_ is
   // non-null. The executable is loaded if and only if required, and is cached
   // thereafter.
-  std::unique_ptr<PjRtExecutable> executable_;
+  PjRtExecutableRef executable_;
   std::unique_ptr<PjRtLoadedExecutable> loaded_executable_;
 };
 
@@ -501,7 +503,7 @@ absl::StatusOr<std::unique_ptr<OpaqueExecutable>> HloRunner::CreateExecutable(
 
   // Attempt to compile without loading. If that fails, fall back to compile +
   // load functionality instead.
-  absl::StatusOr<std::unique_ptr<PjRtExecutable>> pjrt_executable =
+  absl::StatusOr<PjRtExecutableRef> pjrt_executable =
       pjrt_client_->Compile(computation, compile_options);
   if (pjrt_executable.ok()) {
     return std::make_unique<HloRunnerExecutable>(this,
@@ -526,7 +528,7 @@ HloRunner::DeserializeExecutable(const absl::string_view serialized) const {
   // handling the default case where it is not present. The options are
   // serialized with the executable and we can read them from there.
   // Remove this comment once the bug is closed.
-  absl::StatusOr<std::unique_ptr<PjRtExecutable>> pjrt_executable =
+  absl::StatusOr<PjRtExecutableRef> pjrt_executable =
       pjrt_client_->DeserializeExecutable(serialized, /*options=*/std::nullopt);
   if (pjrt_executable.ok()) {
     return std::make_unique<HloRunnerExecutable>(this,
@@ -663,13 +665,29 @@ absl::StatusOr<std::vector<Literal>> HloRunner::ExecuteReplicated(
         }
         // Aggregate results.
         std::vector<std::vector<std::unique_ptr<PjRtBuffer>>> results;
+        std::vector<std::string> failure_messages;
+        absl::Status first_failure_status = absl::OkStatus();
         for (int64_t i = 0; i < options.num_devices; ++i) {
           absl::StatusOr<std::vector<std::unique_ptr<PjRtBuffer>>>&
               replica_result = per_replica_results[i];
           if (!replica_result.ok()) {
-            return replica_result.status();
+            first_failure_status.Update(replica_result.status());
+            failure_messages.push_back(
+                absl::StrFormat("%s: %s", id_to_device_ptr[i]->DebugString(),
+                                replica_result.status().message()));
+          } else {
+            results.push_back(*std::move(replica_result));
           }
-          results.push_back(*std::move(replica_result));
+        }
+        if (!failure_messages.empty()) {
+          if (failure_messages.size() == 1) {
+            return first_failure_status;
+          }
+          return tsl::errors::CreateWithUpdatedMessage(
+              first_failure_status,
+              absl::StrCat("Execution failed on ", failure_messages.size(),
+                           " devices:\n\n",
+                           absl::StrJoin(failure_messages, "\n\n")));
         }
         return results;
       },

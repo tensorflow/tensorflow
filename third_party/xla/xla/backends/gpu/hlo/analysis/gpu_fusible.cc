@@ -80,12 +80,12 @@ bool ContainsTransposeWithSmallMostMinorDim(const HloFusionAdaptor& fusion,
     // merging adjacent logical dimensions. If this normalized dimension is
     // large enough, the unrolled accesses will be coalesced, justifying the
     // unroll factor.
-    absl::InlinedVector<int64_t, 3> permutation;
-    auto normalized_dims_or = ShapeUtil::GetNormalizedLogicalTransposeShape(
-        transpose.operand(0)->shape(), transpose.shape(),
-        transpose.dimensions(), permutation);
-    if (normalized_dims_or.ok()) {
-      return normalized_dims_or.value().back() < unroll_factor;
+    absl::StatusOr<NormalizedTranspose> normalized =
+        GetNormalizedLogicalTransposeShape(transpose.operand(0)->shape(),
+                                           transpose.shape(),
+                                           transpose.dimensions());
+    if (normalized.ok()) {
+      return normalized->dimensions.back() < unroll_factor;
     }
     return transpose.shape().dimensions().back() < unroll_factor;
   });

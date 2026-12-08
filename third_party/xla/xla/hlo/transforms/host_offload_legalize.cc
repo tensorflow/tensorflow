@@ -471,27 +471,22 @@ absl::StatusOr<std::pair<Shape, Shape>> GetNewShapesAfterBitcastSameRank(
       // This is a pure transposing bitcast where other layout properties are
       // preserved.
       VLOG(2) << "Bitcast is a transposing bitcast: " << bitcast->ToString();
-      // We now need to identify the permutation of dimensions and apply the
-      // same tranpose to the before & after shapes of the copy.
-      std::vector<int> permutation(before_layout.minor_to_major().size());
+      // Map each logical dimension in before_layout to the logical dimension at
+      // the same physical minor to major slot in after_layout.
+      std::vector<int64_t> dim_map(before_layout.minor_to_major().size());
       const auto before_minor_to_major = before_layout.minor_to_major();
       const auto after_minor_to_major = after_layout.minor_to_major();
       for (int i = 0; i < before_minor_to_major.size(); ++i) {
-        // Find the index of this item in the after layout.
-        const int j = std::distance(
-            after_minor_to_major.begin(),
-            absl::c_find(after_minor_to_major, before_minor_to_major[i]));
-        permutation[i] = j;
+        dim_map[before_minor_to_major[i]] = after_minor_to_major[i];
       }
-      // Now that the permutation is known, apply it to the shape before and
-      // after the copy.
-      auto apply_permutation = [&permutation](Shape& new_shape,
-                                              const Shape& original_shape) {
-        DimensionVector& major_to_minor =
+      // Remap the layouts of the shapes before and after the copy.
+      auto apply_permutation = [&dim_map](Shape& new_shape,
+                                          const Shape& original_shape) {
+        DimensionVector& minor_to_major =
             *new_shape.mutable_layout()->mutable_minor_to_major();
-        for (int i = 0; i < permutation.size(); ++i) {
-          major_to_minor[i] =
-              original_shape.layout().minor_to_major(permutation[i]);
+        for (int i = 0; i < dim_map.size(); ++i) {
+          minor_to_major[i] =
+              dim_map[original_shape.layout().minor_to_major(i)];
         }
       };
       Shape new_shape_before_copy = shape_before_copy;
@@ -992,7 +987,12 @@ absl::StatusOr<bool> FixupInterveningCopies(
                          annotations_to_remove, pass));
     changed |= changed_annotation_for_copy_movement;
   }
-  for (HloInstruction* instruction : annotations_to_remove) {
+  // Sort by unique id so instruction removal (and operand users_ swap-and-pop)
+  // happens in a deterministic order.
+  std::vector<HloInstruction*> sorted_annotations_to_remove(
+      annotations_to_remove.begin(), annotations_to_remove.end());
+  absl::c_sort(sorted_annotations_to_remove, HloPtrComparator{});
+  for (HloInstruction* instruction : sorted_annotations_to_remove) {
     ABSL_RETURN_IF_ERROR(instruction->parent()->RemoveInstruction(instruction));
   }
   return changed;

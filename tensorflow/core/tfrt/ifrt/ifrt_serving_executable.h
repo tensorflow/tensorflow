@@ -254,10 +254,17 @@ class IfrtServingExecutable {
                                   const CompiledExecutable& compiled,
                                   const xla::ifrt::DeviceListRef& devices);
 
+  // Returns a new executable bundle for `compiled` with this call site's
+  // variables loaded on it.
+  absl::StatusOr<SharedCachedExecutableBundle> CreateExecutableBundle(
+      std::shared_ptr<const CompiledExecutable> compiled,
+      absl::Span<const tensorflow::Tensor> inputs,
+      absl::Span<const int> variable_arg_indices,
+      const xla::ifrt::DeviceListRef& device_list);
+
   // Returns the cached executable bundle future if it exists, otherwise creates
   // a new one from the executable compiled for `dtypes_and_shapes` (see
-  // `IfrtProgram::GetOrCompile`) and calls
-  // `LoadAndRegisterVariableOnExecutable` to load variables on it.
+  // `IfrtProgram::GetOrCompile` and `CreateExecutableBundle`).
   absl::StatusOr<
       tsl::Future<IfrtServingExecutable::SharedCachedExecutableBundle>>
   LookUpOrCreateExecutable(absl::Span<const tensorflow::Tensor> inputs,

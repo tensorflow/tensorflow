@@ -42,6 +42,7 @@ _TF_ROCM_CONFIG_REPO = "TF_ROCM_CONFIG_REPO"
 _TF_ROCM_MULTIPLE_PATHS = "TF_ROCM_MULTIPLE_PATHS"
 _LLVM_PATH = "LLVM_PATH"
 _TF_ROCM_SYSDEPS_PATHS = "TF_ROCM_SYSDEPS_PATHS"
+_GCC_HOST_COMPILER_PREFIX = "GCC_HOST_COMPILER_PREFIX"
 _DISTRIBUTION_PATH = "rocm/rocm_dist"
 _ROCM_DISTRO_VERSION = "ROCM_DISTRO_VERSION"
 _ROCM_DISTRO_URL = "ROCM_DISTRO_URL"
@@ -277,6 +278,7 @@ def _create_dummy_repository(repository_ctx):
             # match nothing and none of the targets are meant to be built.
             "%{rocm_root}": _remove_root_dir(_DISTRIBUTION_PATH, "rocm"),
             "%{rocm_toolkit_path}": "/opt/rocm",
+            "%{rocm_install_path}": "/opt/rocm",
             "%{rocm_lib_paths}": "",
             "%{rocm_rbe_docker_image}": repository_ctx.os.environ.get(_TF_ROCM_RBE_DOCKER_IMAGE, _DEFAULT_TF_ROCM_RBE_DOCKER_IMAGE),
             "%{rocm_rbe_pool}": repository_ctx.os.environ.get(_TF_ROCM_RBE_POOL, _DEFAULT_TF_ROCM_RBE_POOL),
@@ -293,9 +295,7 @@ def _create_dummy_repository(repository_ctx):
     _tpl(
         repository_ctx,
         "rocm:rocm_config.h",
-        {
-            "%{rocm_toolkit_path}": "/opt/rocm",
-        },
+        {},
         "rocm/rocm_config/rocm_config.h",
     )
 
@@ -485,6 +485,7 @@ def _create_local_rocm_repository(repository_ctx):
             "%{rocm_version_number}": str(rocm_version_number),
             "%{rocm_root}": rocm_toolkit_path,
             "%{rocm_toolkit_path}": str(repository_ctx.path(rocm_config.rocm_toolkit_path)),
+            "%{rocm_install_path}": rocm_config.install_path,
             "%{rocm_lib_paths}": _rocm_lib_paths(repository_ctx),
             "%{rocm_rbe_docker_image}": repository_ctx.os.environ.get(_TF_ROCM_RBE_DOCKER_IMAGE, _DEFAULT_TF_ROCM_RBE_DOCKER_IMAGE),
             "%{rocm_rbe_pool}": repository_ctx.os.environ.get(_TF_ROCM_RBE_POOL, _DEFAULT_TF_ROCM_RBE_POOL),
@@ -501,6 +502,13 @@ def _create_local_rocm_repository(repository_ctx):
     repository_ctx.template(
         "crosstool/BUILD",
         tpl_paths["crosstool:BUILD.rocm"],
+        {
+            "%{host_compiler_prefix}": get_host_environ(
+                repository_ctx,
+                _GCC_HOST_COMPILER_PREFIX,
+                "/usr/bin",
+            ),
+        },
     )
 
     # No templating of cc_toolchain_config - use attributes and templatize the
@@ -528,7 +536,6 @@ def _create_local_rocm_repository(repository_ctx):
         "rocm/rocm_config/rocm_config.h",
         tpl_paths["rocm:rocm_config.h"],
         {
-            "%{rocm_toolkit_path}": rocm_config.install_path,
             "%{rocm_version_number}": rocm_config.rocm_version_number,
             "%{miopen_version_number}": rocm_config.miopen_version_number,
             "%{hipruntime_version_number}": rocm_config.hipruntime_version_number,
@@ -541,7 +548,6 @@ def _create_local_rocm_repository(repository_ctx):
         "rocm/rocm_config_hermetic/rocm_config.h",
         tpl_paths["rocm:rocm_config.h"],
         {
-            "%{rocm_toolkit_path}": str(repository_ctx.path(rocm_config.rocm_toolkit_path)),
             "%{rocm_version_number}": rocm_config.rocm_version_number,
             "%{miopen_version_number}": rocm_config.miopen_version_number,
             "%{hipruntime_version_number}": rocm_config.hipruntime_version_number,
@@ -610,6 +616,7 @@ _ENVIRONS = [
     _TF_ROCM_MULTIPLE_PATHS,
     _LLVM_PATH,
     _TF_ROCM_SYSDEPS_PATHS,
+    _GCC_HOST_COMPILER_PREFIX,
     _TF_ROCM_RBE_DOCKER_IMAGE,
     _TF_ROCM_RBE_POOL,
     _TF_ROCM_RBE_SINGLE_GPU_POOL,

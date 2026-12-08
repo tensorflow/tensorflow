@@ -17,14 +17,25 @@ limitations under the License.
 
 #include <utility>
 
+#include <gmock/gmock.h>
+#include "absl/status/status.h"
+#include "absl/status/status_matchers.h"
 #include "xla/backends/cpu/collectives/cpu_collectives.h"
 #include "xla/executable_run_options.h"
+#include "xla/runtime/logical_device_id.h"
 #include "xla/service/cpu/cpu_executable_run_options.h"
+#include "xla/service/device_assignment.h"
+#include "xla/stream_executor/mock_stream.h"
+#include "xla/stream_executor/mock_stream_executor.h"
 #include "xla/tsl/platform/statusor.h"
 #include "xla/tsl/platform/test.h"
 
 namespace xla::cpu {
 namespace {
+
+using ::absl_testing::IsOkAndHolds;
+using ::absl_testing::StatusIs;
+using ::testing::FieldsAre;
 
 TEST(ThunkTest, OkExecuteEvent) {
   auto event = Thunk::OkExecuteEvent();
@@ -89,6 +100,7 @@ TEST(ThunkTest, CollectiveExecuteParams) {
   TF_ASSERT_OK_AND_ASSIGN(auto params,
                           Thunk::CollectiveExecuteParams::Create(&run_options));
   EXPECT_NE(params.collectives, nullptr);
+  EXPECT_FALSE(params.device_placement.has_value());
 
   // Test forwarding collectives interface from CpuExecutableRunOptions.
   CpuExecutableRunOptions cpu_run_options;
@@ -99,6 +111,116 @@ TEST(ThunkTest, CollectiveExecuteParams) {
   TF_ASSERT_OK_AND_ASSIGN(params,
                           Thunk::CollectiveExecuteParams::Create(&run_options));
   EXPECT_EQ(params.collectives, reinterpret_cast<CpuCollectives*>(0x12345678));
+}
+
+TEST(ThunkTest, LogicalDeviceIdUsesCurrentPlacement) {
+  DeviceAssignment assignment(/*replica_count=*/2, /*computation_count=*/3);
+  // A scan would reject the duplicate device ID.
+  assignment.Fill(7);
+  ExecutableRunOptions run_options;
+  run_options.set_device_ordinal(7);
+  run_options.set_device_assignment(&assignment, LogicalDeviceId{1, 2});
+  ASSERT_OK_AND_ASSIGN(auto params,
+                       Thunk::CollectiveExecuteParams::Create(&run_options));
+  ASSERT_TRUE(params.device_placement.has_value());
+  EXPECT_THAT(params.device_placement->GetCoordinates(),
+              IsOkAndHolds(FieldsAre(1, 2, 2, 3)));
+
+  assignment.SetValues({4, 5, 6, 8, 9, 7});
+  run_options.set_device_assignment(&assignment);
+  ASSERT_OK_AND_ASSIGN(params,
+                       Thunk::CollectiveExecuteParams::Create(&run_options));
+  std::swap(assignment(0, 0), assignment(1, 2));
+  ASSERT_TRUE(params.device_placement.has_value());
+  EXPECT_THAT(params.device_placement->GetCoordinates(),
+              IsOkAndHolds(FieldsAre(0, 0, 2, 3)));
+
+  std::swap(assignment(0, 0), assignment(1, 2));
+  EXPECT_THAT(params.device_placement->GetCoordinates(),
+              IsOkAndHolds(FieldsAre(0, 0, 2, 3)));
+
+  ASSERT_OK_AND_ASSIGN(params,
+                       Thunk::CollectiveExecuteParams::Create(&run_options));
+  ASSERT_TRUE(params.device_placement.has_value());
+  EXPECT_THAT(params.device_placement->GetCoordinates(),
+              IsOkAndHolds(FieldsAre(1, 2, 2, 3)));
+
+  run_options.set_device_assignment(&assignment, LogicalDeviceId{1, 2});
+  run_options.set_device_ordinal(7);
+  EXPECT_TRUE(run_options.logical_device_id().has_value());
+  run_options.set_device_ordinal(4);
+  ASSERT_OK_AND_ASSIGN(params,
+                       Thunk::CollectiveExecuteParams::Create(&run_options));
+  ASSERT_TRUE(params.device_placement.has_value());
+  EXPECT_THAT(params.device_placement->GetCoordinates(),
+              IsOkAndHolds(FieldsAre(0, 0, 2, 3)));
+}
+
+TEST(ThunkTest, OutOfBoundsLogicalDeviceIdFallsBackToAssignment) {
+  DeviceAssignment assignment(/*replica_count=*/2, /*computation_count=*/3);
+  assignment.FillIota(0);
+  ExecutableRunOptions run_options;
+  run_options.set_device_ordinal(5);
+  constexpr LogicalDeviceId kInvalidHints[] = {
+      {-1, 0}, {2, 0}, {0, -1}, {0, 3}};
+  for (LogicalDeviceId hint : kInvalidHints) {
+    run_options.set_device_assignment(&assignment, hint);
+    ASSERT_OK_AND_ASSIGN(auto params,
+                         Thunk::CollectiveExecuteParams::Create(&run_options));
+    ASSERT_TRUE(params.device_placement.has_value());
+    EXPECT_THAT(params.device_placement->GetCoordinates(),
+                IsOkAndHolds(FieldsAre(1, 2, 2, 3)));
+  }
+}
+
+TEST(ThunkTest, LogicalDeviceIdUsesStreamOrdinal) {
+  stream_executor::MockStreamExecutor executor;
+  stream_executor::MockStream stream;
+  EXPECT_CALL(stream, parent()).WillOnce(::testing::Return(&executor));
+  EXPECT_CALL(executor, device_ordinal()).WillOnce(::testing::Return(7));
+
+  DeviceAssignment assignment(/*replica_count=*/1, /*computation_count=*/1);
+  assignment(0, 0) = 7;
+  ExecutableRunOptions run_options;
+  run_options.set_stream(&stream);
+  run_options.set_device_assignment(&assignment);
+  ASSERT_OK_AND_ASSIGN(auto params,
+                       Thunk::CollectiveExecuteParams::Create(&run_options));
+  ASSERT_TRUE(params.device_placement.has_value());
+  EXPECT_THAT(params.device_placement->GetCoordinates(),
+              IsOkAndHolds(FieldsAre(0, 0, 1, 1)));
+}
+
+TEST(ThunkTest, LogicalDeviceIdErrorsDoNotPreventExecutionSetup) {
+  ExecutableRunOptions run_options;
+  run_options.set_device_ordinal(7);
+  // The logical ID alone cannot supply the replica and partition counts.
+  run_options.set_device_assignment(nullptr, LogicalDeviceId{0, 0});
+  ASSERT_OK_AND_ASSIGN(auto params,
+                       Thunk::CollectiveExecuteParams::Create(&run_options));
+  EXPECT_FALSE(params.device_placement.has_value());
+
+  DeviceAssignment assignment(/*replica_count=*/1, /*computation_count=*/1);
+  assignment(0, 0) = 8;
+  run_options.set_device_assignment(&assignment);
+  ASSERT_OK_AND_ASSIGN(params,
+                       Thunk::CollectiveExecuteParams::Create(&run_options));
+  ASSERT_TRUE(params.device_placement.has_value());
+  EXPECT_THAT(params.device_placement->GetCoordinates(),
+              StatusIs(absl::StatusCode::kInternal));
+
+  assignment(0, 0) = 7;
+  EXPECT_THAT(params.device_placement->GetCoordinates(),
+              StatusIs(absl::StatusCode::kInternal));
+  auto moved_params = std::move(params);
+  ASSERT_TRUE(moved_params.device_placement.has_value());
+  EXPECT_THAT(moved_params.device_placement->GetCoordinates(),
+              StatusIs(absl::StatusCode::kInternal));
+  ASSERT_OK_AND_ASSIGN(moved_params,
+                       Thunk::CollectiveExecuteParams::Create(&run_options));
+  ASSERT_TRUE(moved_params.device_placement.has_value());
+  EXPECT_THAT(moved_params.device_placement->GetCoordinates(),
+              IsOkAndHolds(FieldsAre(0, 0, 1, 1)));
 }
 
 }  // namespace

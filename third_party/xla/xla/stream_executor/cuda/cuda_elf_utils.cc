@@ -578,10 +578,11 @@ absl::StatusOr<CudaKernelFuncAttributes> ParseFuncAttributesFromCubin(
 
   const size_t section_table_bytes =
       static_cast<size_t>(header.e_shnum) * sizeof(Elf64_Shdr);
+  // Section headers are read via std::memcpy below, so e_shoff does not need
+  // 8-byte alignment (e.g. CUDA 13.5 ptxas can emit e_shoff % 8 == 2).
   if (header.e_shentsize != sizeof(Elf64_Shdr) ||
       header.e_shstrndx >= header.e_shnum || header.e_shoff > cubin.size() ||
-      section_table_bytes > cubin.size() - header.e_shoff ||
-      header.e_shoff % alignof(Elf64_Shdr) != 0) {
+      section_table_bytes > cubin.size() - header.e_shoff) {
     return absl::InvalidArgumentError("CUBIN has an invalid section table");
   }
 

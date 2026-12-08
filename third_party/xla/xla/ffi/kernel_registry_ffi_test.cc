@@ -16,8 +16,6 @@ limitations under the License.
 #include "xla/ffi/kernel_registry_ffi.h"
 
 #include <cstdint>
-#include <type_traits>
-#include <utility>
 #include <vector>
 
 #include <gmock/gmock.h>
@@ -40,37 +38,28 @@ namespace {
 
 static const XLA_FFI_Api* Api() { return GetXlaFfiApi(); }
 
-template <typename T, typename = void>
-struct CanRegister : std::false_type {};
-
 template <typename T>
-struct CanRegister<T, std::void_t<decltype(std::declval<T>().Register(
-                          "k", nullptr, 0, SourceFormat::kPtx, false,
-                          RequiredFeatures::None()))>> : std::true_type {};
-
-template <typename T, typename = void>
-struct CanRegisterWithCache : std::false_type {};
-
-template <typename T>
-struct CanRegisterWithCache<T, std::void_t<decltype(std::declval<T>().Register(
-                                   "k", nullptr, 0, SourceFormat::kPtx, false,
-                                   RequiredFeatures::Multimem(), nullptr))>>
-    : std::true_type {};
-
-template <typename T, typename = void>
-struct CanLaunch : std::false_type {};
-
-template <typename T>
-struct CanLaunch<T, std::void_t<decltype(std::declval<T>().Launch(
-                        nullptr, XLA_FFI_LaunchDims{}, 0))>> : std::true_type {
+concept CanRegister = requires(T t) {
+  t.Register("k", nullptr, 0, SourceFormat::kPtx, false,
+             RequiredFeatures::None());
 };
 
-static_assert(CanRegister<PrepareKernelRegistry>::value);
-static_assert(CanRegister<InitializeKernelRegistry>::value);
-static_assert(!CanRegister<ExecuteKernelRegistry>::value);
-static_assert(CanRegisterWithCache<PrepareKernelRegistry>::value);
-static_assert(CanRegisterWithCache<InitializeKernelRegistry>::value);
-static_assert(!CanRegisterWithCache<ExecuteKernelRegistry>::value);
+template <typename T>
+concept CanRegisterWithCache = requires(T t) {
+  t.Register("k", nullptr, 0, SourceFormat::kPtx, false,
+             RequiredFeatures::Multimem(), nullptr);
+};
+
+template <typename T>
+concept CanLaunch =
+    requires(T t) { t.Launch(nullptr, XLA_FFI_LaunchDims{}, 0); };
+
+static_assert(CanRegister<PrepareKernelRegistry>);
+static_assert(CanRegister<InitializeKernelRegistry>);
+static_assert(!CanRegister<ExecuteKernelRegistry>);
+static_assert(CanRegisterWithCache<PrepareKernelRegistry>);
+static_assert(CanRegisterWithCache<InitializeKernelRegistry>);
+static_assert(!CanRegisterWithCache<ExecuteKernelRegistry>);
 static_assert(RequiredFeatures::None().Empty());
 static_assert(!RequiredFeatures::Multimem().Empty());
 static_assert((RequiredFeatures::None() | RequiredFeatures::Multimem()).bits ==
@@ -81,9 +70,9 @@ static_assert([]() constexpr {
   return f.bits == XLA_FFI_KERNEL_FEATURE_MULTIMEM;
 }());
 
-static_assert(!CanLaunch<PrepareKernelRegistry>::value);
-static_assert(!CanLaunch<InitializeKernelRegistry>::value);
-static_assert(CanLaunch<ExecuteKernelRegistry>::value);
+static_assert(!CanLaunch<PrepareKernelRegistry>);
+static_assert(!CanLaunch<InitializeKernelRegistry>);
+static_assert(CanLaunch<ExecuteKernelRegistry>);
 
 static_assert(internal::IsStageCompatibleCtx<PrepareKernelRegistry,
                                              ExecutionStage::kPrepare>::value);
@@ -156,7 +145,6 @@ TEST(KernelRegistryFfiTest, KernelRegistry) {
     EXPECT_EQ(args->launch_params->launch_dims.grid.x, 2);
     EXPECT_EQ(args->launch_params->launch_dims.block.x, 64);
     EXPECT_EQ(args->launch_params->shared_mem_bytes, 256u);
-    EXPECT_FALSE(args->launch_params->uses_pdl);
     EXPECT_EQ(args->launch_params->args->num_args, 1);
     state->launched = true;
     return nullptr;

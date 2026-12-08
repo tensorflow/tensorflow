@@ -141,9 +141,34 @@ TEST(PjRtCpuClientTest, MemorySpace) {
     TF_ASSERT_OK_AND_ASSIGN(
         auto unpinned_host_memory_space,
         device->memory_space_by_kind(UnpinnedHostMemorySpace::kKind));
+    EXPECT_THAT(device->memory_space_by_kind(SwapMemorySpace::kKind),
+                StatusIs(absl::StatusCode::kInternal));
     EXPECT_THAT(device->memory_spaces(),
                 ElementsAre(cpu_device_memory_space, pinned_host_memory_space,
                             unpinned_host_memory_space));
+  }
+
+  CpuClientOptions swap_options;
+  swap_options.enable_swap_memory_space = true;
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> swap_client,
+                       GetPjRtCpuClient(std::move(swap_options)));
+  ASSERT_EQ(swap_client->memory_spaces().size(),
+            swap_client->addressable_devices().size() * 4);
+  for (PjRtDevice* device : swap_client->devices()) {
+    ASSERT_OK_AND_ASSIGN(
+        PjRtMemorySpace * cpu_device_memory_space,
+        device->memory_space_by_kind(CpuDeviceMemorySpace::kKind));
+    ASSERT_OK_AND_ASSIGN(
+        PjRtMemorySpace * pinned_host_memory_space,
+        device->memory_space_by_kind(PinnedHostMemorySpace::kKind));
+    ASSERT_OK_AND_ASSIGN(
+        PjRtMemorySpace * unpinned_host_memory_space,
+        device->memory_space_by_kind(UnpinnedHostMemorySpace::kKind));
+    ASSERT_OK_AND_ASSIGN(PjRtMemorySpace * swap_memory_space,
+                         device->memory_space_by_kind(SwapMemorySpace::kKind));
+    EXPECT_THAT(device->memory_spaces(),
+                ElementsAre(cpu_device_memory_space, pinned_host_memory_space,
+                            unpinned_host_memory_space, swap_memory_space));
   }
 }
 
@@ -410,6 +435,7 @@ TEST(PjRtCpuClientTest, ArgumentMemorySpace) {
 
   CpuClientOptions cpu_options;
   cpu_options.cpu_device_count = 1;
+  cpu_options.enable_swap_memory_space = true;
   TF_ASSERT_OK_AND_ASSIGN(auto client,
                           GetPjRtCpuClient(std::move(cpu_options)));
   TF_ASSERT_OK_AND_ASSIGN(auto hlo_module,
@@ -428,6 +454,14 @@ TEST(PjRtCpuClientTest, ArgumentMemorySpace) {
                             client->BufferFromHostLiteral(arg0, memory_space));
     TF_ASSERT_OK_AND_ASSIGN(auto buffer2,
                             client->BufferFromHostLiteral(arg1, memory_space));
+
+    if (memory_space->kind_id() == SwapMemorySpace::kKindId) {
+      EXPECT_THAT(pjrt_executable->Execute(
+                      /*argument_handles=*/{{buffer1.get(), buffer2.get()}},
+                      /*options=*/{}),
+                  StatusIs(absl::StatusCode::kInvalidArgument));
+      continue;
+    }
 
     TF_ASSERT_OK_AND_ASSIGN(
         auto result, pjrt_executable->Execute(
