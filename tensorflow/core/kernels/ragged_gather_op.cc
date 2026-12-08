@@ -74,6 +74,19 @@ class RaggedGatherOpBase : public OpKernel {
     const Tensor& indices_in =
         context->input(params_nested_splits_in.size() + 1);
 
+    // The shape function checks this too, but it does not run in eager mode.
+    // With a mismatch, WriteSplits and WriteValues would write to output slots
+    // of the wrong dtype and abort the process.
+    const int num_output_splits = context->num_outputs() - 1;
+    OP_REQUIRES(context,
+                indices_in.dims() - 1 + params_nested_splits_in.size() ==
+                    num_output_splits,
+                absl::InvalidArgumentError(absl::StrCat(
+                    "OUTPUT_RAGGED_RANK must equal rank(indices) - 1 + "
+                    "PARAMS_RAGGED_RANK, got OUTPUT_RAGGED_RANK=",
+                    num_output_splits, ", rank(indices)=", indices_in.dims(),
+                    ", PARAMS_RAGGED_RANK=", params_nested_splits_in.size())));
+
     OP_REQUIRES(
         context, params_nested_splits_in[0].dims() > 0,
         absl::InvalidArgumentError("Split tensors must not be scalars"));

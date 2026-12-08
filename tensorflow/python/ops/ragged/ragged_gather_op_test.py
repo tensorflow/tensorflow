@@ -261,6 +261,24 @@ class RaggedGatherOpTest(test_util.TensorFlowTestCase, parameterized.TestCase):
           )
       )
 
+  def testOutputRaggedRankMismatchError(self):
+    # In graph mode the shape function rejects this; eager mode only has the
+    # kernel check, which used to abort the process instead.
+    if not context.executing_eagerly():
+      return
+    splits = [constant_op.constant([0, 2, 3], dtype=dtypes.int64)]
+    values = constant_op.constant([1.0, 2.0, 3.0])
+    for indices, output_ragged_rank in [([1, 0], 2), ([1, 0], 0),
+                                        ([[1], [0]], 1)]:
+      with self.assertRaisesRegex(
+          errors.InvalidArgumentError,
+          'OUTPUT_RAGGED_RANK must equal rank'):
+        gen_ragged_array_ops.ragged_gather(
+            params_nested_splits=splits,
+            params_dense_values=values,
+            indices=constant_op.constant(indices),
+            OUTPUT_RAGGED_RANK=output_ragged_rank)
+
   def testUnknownIndicesRankError(self):
     if context.executing_eagerly():
       return

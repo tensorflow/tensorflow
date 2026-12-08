@@ -35,11 +35,14 @@ class RaggedGatherOpTest : public ::tensorflow::OpsTestBase {
       const TensorShape& indices_shape, const std::vector<INDEX_TYPE>& indices,
       const std::vector<std::vector<int64_t>>& params_nested_splits,
       const TensorShape& params_dense_values_shape,
-      const gtl::ArraySlice<VALUE_TYPE> params_dense_values) {
+      const gtl::ArraySlice<VALUE_TYPE> params_dense_values,
+      int64_t output_ragged_rank = -1) {
     const auto& value_dtype = DataTypeToEnum<VALUE_TYPE>::v();
     const auto& index_dtype = DataTypeToEnum<INDEX_TYPE>::v();
     int64_t PARAMS_RAGGED_RANK = params_nested_splits.size();
-    int64_t num_splits = PARAMS_RAGGED_RANK + indices_shape.dims() - 1;
+    int64_t num_splits = output_ragged_rank >= 0
+                             ? output_ragged_rank
+                             : PARAMS_RAGGED_RANK + indices_shape.dims() - 1;
     TF_ASSERT_OK(
         NodeDefBuilder("tested_op", "RaggedGather")
             .Input(FakeInput(PARAMS_RAGGED_RANK))  // params_nested_splits
@@ -258,6 +261,36 @@ TEST_F(RaggedGatherOpTest, BadValuesShape) {
       {.1}               // params_dense_values
   );
   EXPECT_EQ("params.rank must be nonzero", RunOpKernel().message());
+}
+
+TEST_F(RaggedGatherOpTest, OutputRaggedRankTooLarge) {
+  BuildRaggedGatherGraph<float, int32_t>(
+      TensorShape({2}),  // indices.shape
+      {1, 0},            // indices
+      {{0, 2, 3}},       // params_nested_splits
+      TensorShape({3}),  // params_dense_values.shape
+      {.1, .2, .3},      // params_dense_values
+      2                  // output_ragged_rank
+  );
+  EXPECT_EQ(
+      "OUTPUT_RAGGED_RANK must equal rank(indices) - 1 + PARAMS_RAGGED_RANK, "
+      "got OUTPUT_RAGGED_RANK=2, rank(indices)=1, PARAMS_RAGGED_RANK=1",
+      RunOpKernel().message());
+}
+
+TEST_F(RaggedGatherOpTest, OutputRaggedRankTooSmall) {
+  BuildRaggedGatherGraph<float, int32_t>(
+      TensorShape({2, 1}),  // indices.shape
+      {1, 0},               // indices
+      {{0, 2, 3}},          // params_nested_splits
+      TensorShape({3}),     // params_dense_values.shape
+      {.1, .2, .3},         // params_dense_values
+      1                     // output_ragged_rank
+  );
+  EXPECT_EQ(
+      "OUTPUT_RAGGED_RANK must equal rank(indices) - 1 + PARAMS_RAGGED_RANK, "
+      "got OUTPUT_RAGGED_RANK=1, rank(indices)=2, PARAMS_RAGGED_RANK=1",
+      RunOpKernel().message());
 }
 
 TEST_F(RaggedGatherOpTest, ShapeFn) {
