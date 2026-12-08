@@ -66,9 +66,9 @@ std::vector<Flag> ExternalDelegateProvider::CreateFlags(
                               "The library path for the underlying external."),
       CreateFlag<std::string>(
           "external_delegate_options", params,
-          "A list of comma-separated options to be passed to the external "
-          "delegate. Each option is a colon-separated key-value pair, e.g. "
-          "option_name:option_value.")};
+          "A list of semicolon-separated options to pass to the external "
+          "delegate. Each option is a colon-separated key-value pair. "
+          "Quote the list in a shell, e.g. 'option1:value1;option2:value2'.")};
   return flags;
 }
 
