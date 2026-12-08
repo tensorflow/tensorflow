@@ -461,8 +461,7 @@ Plan Plan::MakeConvertEf57(int64_t doubles) {
 void Plan::Format(int indent, std::string* out) const {
   auto pad = [&](int n) { out->append(n, ' '); };
   std::visit(
-      [&](const auto& node) {
-        using NodeT = std::decay_t<decltype(node)>;
+      [&]<typename NodeT>(const NodeT& node) {
         if constexpr (std::is_same_v<NodeT, Plan::Noop>) {
           pad(indent);
           absl::StrAppend(out, "Noop");
@@ -677,8 +676,7 @@ struct PlanFlattener {
   int64_t Emit(const Plan& plan, int64_t count = 1, int64_t da = 0,
                int64_t db = 0) {
     return std::visit(
-        [&](const auto& node) -> int64_t {
-          using NodeT = std::decay_t<decltype(node)>;
+        [&]<typename NodeT>(const NodeT& node) -> int64_t {
           if constexpr (std::is_same_v<NodeT, Plan::Noop>) {
             return 0;
           } else if constexpr (std::is_same_v<NodeT, Plan::Transpose2D>) {

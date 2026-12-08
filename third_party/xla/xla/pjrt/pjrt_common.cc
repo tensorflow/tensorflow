@@ -51,8 +51,7 @@ xla::PjRtValueType PjRtValueTypeFromProto(
 xla::PjRtValueTypeProto PjRtValueTypeToProto(const xla::PjRtValueType& value) {
   xla::PjRtValueTypeProto value_proto;
   std::visit(
-      [&](const auto& v) {
-        using T = std::decay_t<decltype(v)>;
+      [&]<typename T>(const T& v) {
         if constexpr (std::is_same_v<T, float>) {
           value_proto.set_float_value(v);
         } else if constexpr (std::is_same_v<T, int64_t>) {
