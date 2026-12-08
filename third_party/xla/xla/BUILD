@@ -620,7 +620,6 @@ xla_cc_test(
     name = "shape_util_test",
     srcs = ["shape_util_test.cc"],
     deps = [
-        ":permutation_util",
         ":shape_util",
         ":util",
         ":xla_data_proto_cc",

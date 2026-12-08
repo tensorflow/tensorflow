@@ -28,6 +28,7 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/ir/hlo_opcode.h"
+#include "xla/service/gpu/ir_emission_utils.h"
 #include "xla/service/pattern_matcher.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
@@ -61,9 +62,9 @@ bool IsSlowLoopTransposeFusion(const HloFusionInstruction& fusion) {
   // We use the normalized logical transpose shape so it should be enough to
   // check that the minormost dimension's index within the result is smaller
   // than rank - 2, and that the new minormost dimension is swapped with it.
-  absl::StatusOr<ShapeUtil::NormalizedTranspose> normalized =
-      ShapeUtil::GetNormalizedLogicalTransposeShape(
-          root->operand(0)->shape(), root->shape(), root->dimensions());
+  absl::StatusOr<NormalizedTranspose> normalized =
+      GetNormalizedLogicalTransposeShape(root->operand(0)->shape(),
+                                         root->shape(), root->dimensions());
   if (!normalized.ok()) {
     return false;
   }

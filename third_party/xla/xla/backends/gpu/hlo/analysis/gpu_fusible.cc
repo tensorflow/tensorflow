@@ -80,10 +80,10 @@ bool ContainsTransposeWithSmallMostMinorDim(const HloFusionAdaptor& fusion,
     // merging adjacent logical dimensions. If this normalized dimension is
     // large enough, the unrolled accesses will be coalesced, justifying the
     // unroll factor.
-    absl::StatusOr<ShapeUtil::NormalizedTranspose> normalized =
-        ShapeUtil::GetNormalizedLogicalTransposeShape(
-            transpose.operand(0)->shape(), transpose.shape(),
-            transpose.dimensions());
+    absl::StatusOr<NormalizedTranspose> normalized =
+        GetNormalizedLogicalTransposeShape(transpose.operand(0)->shape(),
+                                           transpose.shape(),
+                                           transpose.dimensions());
     if (normalized.ok()) {
       return normalized->dimensions.back() < unroll_factor;
     }
