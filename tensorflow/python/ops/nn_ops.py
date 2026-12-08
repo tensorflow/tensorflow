@@ -2853,7 +2853,7 @@ def conv2d_transpose(
     strides: An int or list of `ints` that has length `1`, `2` or `4`.  The
       stride of the sliding window for each dimension of `input`. If a single
       value is given it is replicated in the `H` and `W` dimension. By default
-      the `N` and `C` dimensions are set to 0. The dimension order is determined
+      the `N` and `C` dimensions are set to 1. The dimension order is determined
       by the value of `data_format`, see below for details.
     padding: A string, either `'VALID'` or `'SAME'`. The padding algorithm.
       See the "returns" section of `tf.nn.convolution` for details.
@@ -2928,7 +2928,7 @@ def conv2d_transpose_v2(
     strides: An int or list of `ints` that has length `1`, `2` or `4`.  The
       stride of the sliding window for each dimension of `input`. If a single
       value is given it is replicated in the `H` and `W` dimension. By default
-      the `N` and `C` dimensions are set to 0. The dimension order is determined
+      the `N` and `C` dimensions are set to 1. The dimension order is determined
       by the value of `data_format`, see below for details.
     padding: Either the `string` `"SAME"` or `"VALID"` indicating the type of
       padding algorithm to use, or a list indicating the explicit paddings at
@@ -3623,7 +3623,7 @@ def conv3d_transpose_v2(input,  # pylint: disable=redefined-builtin
     strides: An int or list of `ints` that has length `1`, `3` or `5`.  The
       stride of the sliding window for each dimension of `input`. If a single
       value is given it is replicated in the `D`, `H` and `W` dimension. By
-      default the `N` and `C` dimensions are set to 0. The dimension order is
+      default the `N` and `C` dimensions are set to 1. The dimension order is
       determined by the value of `data_format`, see below for details.
     padding: A string, either `'VALID'` or `'SAME'`. The padding algorithm. See
       [here](https://www.tensorflow.org/api_docs/python/tf/nn#notes_on_padding)
@@ -3705,7 +3705,7 @@ def conv_transpose(input,  # pylint: disable=redefined-builtin
     strides: An int or list of `ints` that has length `1`, `N` or `N+2`.  The
       stride of the sliding window for each dimension of `input`. If a single
       value is given it is replicated in the spatial dimensions. By default the
-      `N` and `C` dimensions are set to 0. The dimension order is determined by
+      `N` and `C` dimensions are set to 1. The dimension order is determined by
       the value of `data_format`, see below for details.
     padding: A string, either `'VALID'` or `'SAME'`. The padding algorithm. See
       [here](https://www.tensorflow.org/api_docs/python/tf/nn#notes_on_padding)
