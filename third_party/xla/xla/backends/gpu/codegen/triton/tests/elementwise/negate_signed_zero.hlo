@@ -1,0 +1,52 @@
+// RUN: fusion_to_triton %s | FileCheck %s
+// RUN: triton_test_correctness %s
+
+// Verifies that floating-point negate preserves signed zero (-0.0 vs +0.0)
+// rather than lowering to 0.0 - x. Dividing 1.0 by the negated result maps
+// -0.0 to -inf and +0.0 to +inf, which triton_test_correctness distinguishes
+// (unlike +0.0 vs -0.0).
+
+fusion {
+  p_f16 = f16[4]{0} parameter(0)
+  p_bf16 = bf16[4]{0} parameter(1)
+  p_f32 = f32[4]{0} parameter(2)
+  p_f64 = f64[4]{0} parameter(3)
+
+  neg_f16 = f16[4]{0} negate(p_f16)
+  neg_bf16 = bf16[4]{0} negate(p_bf16)
+  neg_f32 = f32[4]{0} negate(p_f32)
+  neg_f64 = f64[4]{0} negate(p_f64)
+
+  neg_f16_f64 = f64[4]{0} convert(neg_f16)
+  neg_bf16_f64 = f64[4]{0} convert(neg_bf16)
+  neg_f32_f64 = f64[4]{0} convert(neg_f32)
+
+  neg_all = f64[16]{0} concatenate(
+    neg_f16_f64, neg_bf16_f64, neg_f32_f64, neg_f64), dimensions={0}
+
+  one = f64[] constant(1.0)
+  one_bcast = f64[16]{0} broadcast(one), dimensions={}
+  ROOT out = f64[16]{0} divide(one_bcast, neg_all)
+}
+// CHECK-DAG: arith.negf %{{.*}} : tensor<4xf16>
+// CHECK-DAG: arith.negf %{{.*}} : tensor<4xbf16>
+// CHECK-DAG: arith.negf %{{.*}} : tensor<4xf32>
+// CHECK-DAG: arith.negf %{{.*}} : tensor<4xf64>
+
+ENTRY main {
+  input_f16 = f16[4]{0} constant({0.0, -0.0, 1.0, -1.0})
+  input_bf16 = bf16[4]{0} constant({0.0, -0.0, 1.0, -1.0})
+  input_f32 = f32[4]{0} constant({0.0, -0.0, 1.0, -1.0})
+  input_f64 = f64[4]{0} constant({0.0, -0.0, 1.0, -1.0})
+  ROOT fusion = f64[16]{0} fusion(input_f16, input_bf16, input_f32, input_f64),
+    kind=kCustom, calls=fusion,
+    backend_config={
+      "fusion_backend_config":{
+        "kind":"__triton",
+        "block_level_fusion_config":{
+          "output_tiles":[{"sizes":["4"]}],
+          "num_warps":"1",
+          "num_ctas":"1",
+          "num_stages":"1",
+          "is_tma_allowed":false}}}
+}
