@@ -15,6 +15,7 @@ limitations under the License.
 
 #include "xla/backends/gpu/hlo/transforms/fusion/horizontal_fusion.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -53,6 +54,7 @@ limitations under the License.
 #include "xla/shape_tree.h"
 #include "xla/shape_util.h"
 #include "xla/stream_executor/device_description.h"
+#include "xla/util.h"
 
 namespace xla::gpu {
 namespace {
@@ -64,6 +66,7 @@ struct FusionBatch {
   std::vector<HloInstruction*> instructions;
   absl::flat_hash_set<const HloInstruction*> unique_operands;
   int64_t total_blocks = 0;
+  int64_t max_effective_threads_per_block = 0;
   int64_t total_outputs = 0;
 };
 
@@ -165,9 +168,15 @@ bool TryAddToBatch(FusionBatch& batch, HloInstruction* candidate,
 
   const int64_t total_blocks =
       batch.total_blocks + candidate_dims->num_blocks();
-  if (options.max_blocks_per_sm_factor > 0 && device_info.core_count() > 0 &&
-      total_blocks >
-          options.max_blocks_per_sm_factor * device_info.core_count()) {
+  const int64_t candidate_effective_threads = RoundUpTo<int64_t>(
+      candidate_dims->num_threads_per_block(), WarpSize(device_info));
+  const int64_t max_effective_threads = std::max(
+      batch.max_effective_threads_per_block, candidate_effective_threads);
+
+  const int64_t max_total_threads = static_cast<int64_t>(
+      options.max_waves * device_info.threads_per_core_limit() *
+      device_info.core_count());
+  if (total_blocks > max_total_threads / max_effective_threads) {
     return false;
   }
 
@@ -186,6 +195,7 @@ bool TryAddToBatch(FusionBatch& batch, HloInstruction* candidate,
   batch.instructions.push_back(candidate);
   batch.unique_operands = std::move(unique_operands);
   batch.total_blocks = total_blocks;
+  batch.max_effective_threads_per_block = max_effective_threads;
   batch.total_outputs = num_outputs;
   return true;
 }

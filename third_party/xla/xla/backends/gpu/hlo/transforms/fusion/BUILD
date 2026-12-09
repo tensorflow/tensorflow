@@ -427,6 +427,7 @@ cc_library(
     deps = [
         "//xla:shape_tree",
         "//xla:shape_util",
+        "//xla:util",
         "//xla/backends/gpu/codegen:fusions",
         "//xla/backends/gpu/codegen:thread_block_specialized",
         "//xla/backends/gpu/codegen/emitters:mlir_kernel_emitter",

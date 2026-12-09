@@ -1075,5 +1075,160 @@ ENTRY main {
   EXPECT_THAT(cc2->control_predecessors(), ::testing::ElementsAre(new_tuple));
 }
 
+TEST_F(HorizontalFusionTest, FusesSubWaveTritonFusionsExceedingCoreCount) {
+  // RTX A6000 has 84 SMs and 1536 threads/SM (129,024 threads/wave).
+  // Each fusion launches 128 blocks x 256 threads (exceeds 84 SMs on its own),
+  // but combined (256 blocks x 256 threads = 65,536) fits within 1 wave.
+  constexpr absl::string_view kHlo = R"(
+HloModule m, is_scheduled=true
+
+fused_triton_0 {
+  p0 = f32[128,1024]{1,0} parameter(0)
+  ROOT neg = f32[128,1024]{1,0} negate(p0)
+}
+
+fused_triton_1 {
+  p1 = f32[128,1024]{1,0} parameter(0)
+  ROOT exp = f32[128,1024]{1,0} exponential(p1)
+}
+
+ENTRY main {
+  p0 = f32[128,1024]{1,0} parameter(0)
+  f0 = f32[128,1024]{1,0} fusion(p0), kind=kCustom, calls=fused_triton_0,
+    backend_config={"fusion_backend_config":{
+      "kind":"__triton",
+      "block_level_fusion_config":{
+        "output_tiles":[{"sizes":["1","1024"]}],
+        "num_warps":"8",
+        "num_ctas":1,
+        "num_stages":1
+      }
+    }}
+  f1 = f32[128,1024]{1,0} fusion(p0), kind=kCustom, calls=fused_triton_1,
+    backend_config={"fusion_backend_config":{
+      "kind":"__triton",
+      "block_level_fusion_config":{
+        "output_tiles":[{"sizes":["1","1024"]}],
+        "num_warps":"8",
+        "num_ctas":1,
+        "num_stages":1
+      }
+    }}
+  ROOT out = (f32[128,1024]{1,0}, f32[128,1024]{1,0}) tuple(f0, f1)
+}
+)";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  HorizontalFusion pass(device_info_);
+  EXPECT_THAT(pass.Run(module.get()), IsOkAndHolds(true));
+  EXPECT_OK(module->schedule().Verify());
+}
+
+TEST_F(HorizontalFusionTest, RespectsMaxWavesOption) {
+  // RTX A6000: 84 SMs x 1536 threads/SM = 129,024 threads/wave.
+  // Combined: (128 + 128) blocks x 512 threads = 131,072 > 129,024 (> 1 wave).
+  constexpr absl::string_view kHlo = R"(
+HloModule m, is_scheduled=true
+
+fused_triton_0 {
+  p0 = f32[128,1024]{1,0} parameter(0)
+  ROOT neg = f32[128,1024]{1,0} negate(p0)
+}
+
+fused_triton_1 {
+  p1 = f32[128,1024]{1,0} parameter(0)
+  ROOT exp = f32[128,1024]{1,0} exponential(p1)
+}
+
+ENTRY main {
+  p0 = f32[128,1024]{1,0} parameter(0)
+  f0 = f32[128,1024]{1,0} fusion(p0), kind=kCustom, calls=fused_triton_0,
+    backend_config={"fusion_backend_config":{
+      "kind":"__triton",
+      "block_level_fusion_config":{
+        "output_tiles":[{"sizes":["1","1024"]}],
+        "num_warps":"16",
+        "num_ctas":1,
+        "num_stages":1
+      }
+    }}
+  f1 = f32[128,1024]{1,0} fusion(p0), kind=kCustom, calls=fused_triton_1,
+    backend_config={"fusion_backend_config":{
+      "kind":"__triton",
+      "block_level_fusion_config":{
+        "output_tiles":[{"sizes":["1","1024"]}],
+        "num_warps":"16",
+        "num_ctas":1,
+        "num_stages":1
+      }
+    }}
+  ROOT out = (f32[128,1024]{1,0}, f32[128,1024]{1,0}) tuple(f0, f1)
+}
+)";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module_default,
+                       ParseAndReturnVerifiedModule(kHlo));
+  HorizontalFusion default_pass(device_info_);
+  EXPECT_THAT(default_pass.Run(module_default.get()), IsOkAndHolds(false));
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module_two_waves,
+                       ParseAndReturnVerifiedModule(kHlo));
+  HorizontalFusion two_wave_pass(device_info_,
+                                 HorizontalFusion::Options{/*max_waves=*/2.0});
+  EXPECT_THAT(two_wave_pass.Run(module_two_waves.get()), IsOkAndHolds(true));
+  EXPECT_OK(module_two_waves->schedule().Verify());
+}
+
+TEST_F(HorizontalFusionTest, ThreadCountInflationCountsAgainstWaveBudget) {
+  // RTX A6000: 84 SMs x 1536 threads/SM = 129,024 threads/wave.
+  // Separately, 160 * 64 + 160 * 512 = 92,160 <= 129,024, but horizontally
+  // fused CTAs launch max(64, 512) = 512 threads each:
+  // (160 + 160) * 512 = 163,840 > 129,024.
+  constexpr absl::string_view kHlo = R"(
+HloModule m, is_scheduled=true
+
+fused_triton_narrow {
+  p0 = f32[160,1024]{1,0} parameter(0)
+  ROOT neg = f32[160,1024]{1,0} negate(p0)
+}
+
+fused_triton_wide {
+  p1 = f32[160,1024]{1,0} parameter(0)
+  ROOT exp = f32[160,1024]{1,0} exponential(p1)
+}
+
+ENTRY main {
+  p0 = f32[160,1024]{1,0} parameter(0)
+  f0 = f32[160,1024]{1,0} fusion(p0), kind=kCustom, calls=fused_triton_narrow,
+    backend_config={"fusion_backend_config":{
+      "kind":"__triton",
+      "block_level_fusion_config":{
+        "output_tiles":[{"sizes":["1","1024"]}],
+        "num_warps":"2",
+        "num_ctas":1,
+        "num_stages":1
+      }
+    }}
+  f1 = f32[160,1024]{1,0} fusion(p0), kind=kCustom, calls=fused_triton_wide,
+    backend_config={"fusion_backend_config":{
+      "kind":"__triton",
+      "block_level_fusion_config":{
+        "output_tiles":[{"sizes":["1","1024"]}],
+        "num_warps":"16",
+        "num_ctas":1,
+        "num_stages":1
+      }
+    }}
+  ROOT out = (f32[160,1024]{1,0}, f32[160,1024]{1,0}) tuple(f0, f1)
+}
+)";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  HorizontalFusion pass(device_info_);
+  EXPECT_THAT(pass.Run(module.get()), IsOkAndHolds(false));
+}
+
 }  // namespace
 }  // namespace xla::gpu
