@@ -3100,6 +3100,7 @@ class GemmRewriterVisitor : public DfsHloRewriteVisitor {
               operand_f16_shape, instr->mutable_operand(i)));
       ABSL_RETURN_IF_ERROR(instr->ReplaceOperandWith(i, convert));
     }
+    MarkAsChanged();
 
     // If output is F8, change output to F16 and then convert it back to F8
     if (IsF8Type(instr)) {

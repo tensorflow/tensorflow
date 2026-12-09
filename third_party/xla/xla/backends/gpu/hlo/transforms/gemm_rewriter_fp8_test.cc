@@ -323,6 +323,30 @@ TEST_F(ParameterizedFp8GemmRewriteTest, UnsupportedTypesF8) {
       )");
 }
 
+TEST_F(ParameterizedFp8GemmRewriteTest, UnsupportedTypesF8WithF16Output) {
+  const char* hlo_text = R"(
+    HloModule test
+
+    ENTRY unsupported_types {
+      x = <<F8E5M2>>[16,16] parameter(0)
+      y = <<F8E5M2>>[16,16] parameter(1)
+      ROOT out = f16[16,16] dot(x, y), lhs_contracting_dims={1}, rhs_contracting_dims={0}
+    }
+)";
+  RunAndFilecheckHloRewrite(
+      hlo_text,
+      GemmRewriter(Capability(), GetToolkitVersion(),
+                   GemmRewriterOptions{GemmRewriterOptions::DType::kFp8Only}),
+      R"(
+; CHECK-LABEL: ENTRY %unsupported_types ({{.*}}: <<F8E5M2>>[16,16], {{.*}}: <<F8E5M2>>[16,16]) -> f16[16,16] {
+; CHECK-NEXT:    [[P0:%[^ ]+]] = <<F8E5M2>>[16,16]{1,0} parameter(0)
+; CHECK-NEXT:    [[P0_CONVERT:%[^ ]+]] = f16[16,16]{1,0} convert([[P0]])
+; CHECK-NEXT:    [[P1:%[^ ]+]] = <<F8E5M2>>[16,16]{1,0} parameter(1)
+; CHECK-NEXT:    [[P1_CONVERT:%[^ ]+]] = f16[16,16]{1,0} convert([[P1]])
+; CHECK-NEXT:    ROOT {{%[^ ]+}} = f16[16,16]{1,0} dot([[P0_CONVERT]], [[P1_CONVERT]]), lhs_contracting_dims={1}, rhs_contracting_dims={0}
+      )");
+}
+
 TEST_F(ParameterizedFp8GemmRewriteTest, UnscaledABUnscaledDF8) {
   const char* hlo_text = R"(
     HloModule test
