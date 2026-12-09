@@ -351,8 +351,8 @@ class ResizeBilinearOpGrad : public OpKernel {
     TTypes<float, 4>::ConstTensor input_grad =
         context->input(0).tensor<float, 4>();
 
-    if (!std::is_same<T, Eigen::half>::value &&
-        !std::is_same<T, Eigen::bfloat16>::value) {
+    if (!std::is_same_v<T, Eigen::half> &&
+        !std::is_same_v<T, Eigen::bfloat16>) {
       typename TTypes<T, 4>::Tensor output_grad(st.output->tensor<T, 4>());
       functor::ResizeBilinearGrad<Device, T>()(
           context->eigen_device<Device>(), input_grad, st.height_scale,
