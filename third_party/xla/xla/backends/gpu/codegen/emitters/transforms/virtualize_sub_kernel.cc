@@ -14,6 +14,7 @@ limitations under the License.
 ==============================================================================*/
 #include <algorithm>
 #include <cstdint>
+#include <limits>
 #include <string>
 
 #include "absl/container/flat_hash_map.h"
@@ -22,17 +23,23 @@ limitations under the License.
 #include "llvm/ADT/BitVector.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringRef.h"
-#include "mlir/Dialect/LLVMIR/LLVMDialect.h"
+#include "mlir/Dialect/LLVMIR/LLVMArithOps.h"
+#include "mlir/Dialect/LLVMIR/LLVMAttrs.h"
+#include "mlir/Dialect/LLVMIR/LLVMConstantOps.h"
+#include "mlir/Dialect/LLVMIR/LLVMIntegerIntrinsicOps.h"
+#include "mlir/Dialect/LLVMIR/LLVMMemoryOps.h"
+#include "mlir/Dialect/LLVMIR/LLVMModuleOps.h"
 #include "mlir/Dialect/LLVMIR/LLVMTypes.h"
-#include "mlir/Dialect/LLVMIR/NVVMDialect.h"
+#include "mlir/Dialect/LLVMIR/NVVMIndexSRegOps.h"
+#include "mlir/Dialect/LLVMIR/NVVMSyncOps.h"
 #include "mlir/IR/Attributes.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinOps.h"
-#include "mlir/IR/ImplicitLocOpBuilder.h"
 #include "mlir/IR/Location.h"
 #include "mlir/IR/Types.h"
 #include "mlir/IR/Value.h"
+#include "mlir/IR/ValueRange.h"
 #include "mlir/Interfaces/DataLayoutInterfaces.h"
 #include "mlir/Pass/Pass.h"  // IWYU pragma: keep
 #include "mlir/Support/LLVM.h"
@@ -206,6 +213,16 @@ mlir::LogicalResult VirtualizeIds(mlir::LLVM::LLVMFuncOp func,
   }
 
   mlir::Value zero = CreateI32Const(b, 0);
+  int64_t total_dim = dim_x * dim_y * dim_z;
+  if (total_dim <= std::numeric_limits<int32_t>::max()) {
+    // Clamping is a runtime no-op (the launcher already guards the sub-kernel),
+    // but gives LLVM the tight `[0, total_dim - 1]` range after inlining: for
+    // offset block IDs it bounds `ctaid.x - offset` against unsigned wraparound
+    // in loop address math, and for partial-CTA thread IDs it narrows `tid.x`
+    // below the launcher's wider `!range` metadata.
+    linear_id = mlir::LLVM::UMinOp::create(b, linear_id,
+                                           CreateI32Const(b, total_dim - 1));
+  }
   mlir::Value id_x = linear_id;
   mlir::Value id_y = zero;
   mlir::Value id_z = zero;

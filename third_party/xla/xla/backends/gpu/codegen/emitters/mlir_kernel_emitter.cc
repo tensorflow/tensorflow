@@ -370,7 +370,11 @@ absl::Status AnnotateMlirKernelLlvmModule(
   llvm::Function* kernel_func = module->getFunction(kernel_name);
   TF_RET_CHECK(kernel_func != nullptr)
       << "Kernel " << kernel_name << " not found in LLVM module";
-  AddRanges(kernel_func, launch_dims, module);
+  for (llvm::Function& func : *module) {
+    if (!func.isDeclaration()) {
+      AddRanges(&func, launch_dims, module);
+    }
+  }
   module->setDataLayout(data_layout);
   module->setTargetTriple(target_triple);
   llvm::IRBuilder<> builder(module->getContext());

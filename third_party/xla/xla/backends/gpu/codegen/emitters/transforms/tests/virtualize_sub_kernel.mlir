@@ -15,6 +15,9 @@
 // RUN: emitters_opt %s -split-input-file -verify-diagnostics \
 // RUN:   -xla-gpu-virtualize-sub-kernel="entry_function_name=sub_kernel expected_num_tensor_args=2 block_dim_x=4 block_dim_y=2 block_dim_z=1 thread_dim_x=32 thread_dim_y=4 thread_dim_z=1 max_threads=256 warp_size=32" \
 // RUN: | FileCheck %s
+// RUN: emitters_opt %s -split-input-file -verify-diagnostics \
+// RUN:   -xla-gpu-virtualize-sub-kernel="entry_function_name=sub_kernel expected_num_tensor_args=2 block_dim_x=4 block_dim_y=2 block_dim_z=1 thread_dim_x=32 thread_dim_y=4 thread_dim_z=1 max_threads=128 warp_size=32" \
+// RUN: | FileCheck %s --check-prefix=FULL-CTA
 
 module {
   llvm.mlir.global private @smem_a() {addr_space = 3 : i32} : !llvm.array<64 x f32>
@@ -49,12 +52,16 @@ module {
 // CHECK-NOT: nvvm.kernel
 // CHECK-NOT: xla.entry
 // CHECK-DAG: %[[RAW_TID:.*]] = nvvm.read.ptx.sreg.tid.x : i32
+// CHECK-DAG: %[[C127:.*]] = llvm.mlir.constant(127 : i32) : i32
+// CHECK-DAG: %[[CLAMPED_TID:.*]] = llvm.intr.umin(%[[RAW_TID]], %[[C127]]) : (i32, i32) -> i32
 // CHECK-DAG: %[[C32:.*]] = llvm.mlir.constant(32 : i32) : i32
-// CHECK-DAG: %[[TX:.*]] = llvm.urem %[[RAW_TID]], %[[C32]] : i32
-// CHECK-DAG: %[[TY:.*]] = llvm.udiv %[[RAW_TID]], %[[C32]] : i32
+// CHECK-DAG: %[[TX:.*]] = llvm.urem %[[CLAMPED_TID]], %[[C32]] : i32
+// CHECK-DAG: %[[TY:.*]] = llvm.udiv %[[CLAMPED_TID]], %[[C32]] : i32
+// CHECK-DAG: %[[C7:.*]] = llvm.mlir.constant(7 : i32) : i32
+// CHECK-DAG: %[[CLAMPED_BID:.*]] = llvm.intr.umin(%[[REL_BID]], %[[C7]]) : (i32, i32) -> i32
 // CHECK-DAG: %[[C4:.*]] = llvm.mlir.constant(4 : i32) : i32
-// CHECK-DAG: %[[BX:.*]] = llvm.urem %[[REL_BID]], %[[C4]] : i32
-// CHECK-DAG: %[[BY:.*]] = llvm.udiv %[[REL_BID]], %[[C4]] : i32
+// CHECK-DAG: %[[BX:.*]] = llvm.urem %[[CLAMPED_BID]], %[[C4]] : i32
+// CHECK-DAG: %[[BY:.*]] = llvm.udiv %[[CLAMPED_BID]], %[[C4]] : i32
 // CHECK: %[[BASE_A:.*]] = llvm.mlir.addressof @global_smem : !llvm.ptr<3>
 // CHECK: %[[BASE_B:.*]] = llvm.mlir.addressof @global_smem : !llvm.ptr<3>
 // CHECK: %[[GEP_B:.*]] = llvm.getelementptr %[[BASE_B]][256] : (!llvm.ptr<3>) -> !llvm.ptr<3>, i8
@@ -62,6 +69,20 @@ module {
 // CHECK: %[[BAR_THREADS:.*]] = llvm.mlir.constant(128 : i32) : i32
 // CHECK: nvvm.barrier id = %[[BAR_ID]] number_of_threads = %[[BAR_THREADS]]
 // CHECK: llvm.return
+
+// FULL-CTA-LABEL: llvm.func @sub_kernel(
+// FULL-CTA-SAME: %[[ARG0:.*]]: !llvm.ptr, %[[ARG1:.*]]: !llvm.ptr, %[[REL_BID:.*]]: i32)
+// FULL-CTA-DAG: %[[C7:.*]] = llvm.mlir.constant(7 : i32) : i32
+// FULL-CTA-DAG: %[[CLAMPED_BID:.*]] = llvm.intr.umin(%[[REL_BID]], %[[C7]]) : (i32, i32) -> i32
+// FULL-CTA-DAG: %[[RAW_TID:.*]] = nvvm.read.ptx.sreg.tid.x : i32
+// FULL-CTA-DAG: %[[C127:.*]] = llvm.mlir.constant(127 : i32) : i32
+// FULL-CTA-DAG: %[[CLAMPED_TID:.*]] = llvm.intr.umin(%[[RAW_TID]], %[[C127]]) : (i32, i32) -> i32
+// FULL-CTA-DAG: %[[C32:.*]] = llvm.mlir.constant(32 : i32) : i32
+// FULL-CTA-DAG: %[[TX:.*]] = llvm.urem %[[CLAMPED_TID]], %[[C32]] : i32
+// FULL-CTA-DAG: %[[TY:.*]] = llvm.udiv %[[CLAMPED_TID]], %[[C32]] : i32
+// FULL-CTA: nvvm.barrier
+// FULL-CTA-NOT: number_of_threads
+// FULL-CTA: llvm.return
 
 // -----
 

@@ -2419,5 +2419,90 @@ ENTRY main {
   EXPECT_TRUE(RunAndCompareNoHloPasses(kHlo, ErrorSpec{1e-4, 1e-4}));
 }
 
+TEST_F(ThreadBlockSpecializedFusionTest,
+       HorizontalOffsetSubKernelPreservesRanges) {
+  if (!IsAtLeastAmpere()) {
+    GTEST_SKIP() << "Triton is not supported on non-NVIDIA and "
+                    "pre-Ampere NVIDIA GPUs.";
+  }
+
+  constexpr absl::string_view kHlo = R"hlo(
+nested_triton_wide {
+  p0 = f32[64,256]{1,0} parameter(0)
+  ROOT neg = f32[64,256]{1,0} negate(p0)
+}
+
+nested_triton_narrow {
+  p0 = f32[128,64]{1,0} parameter(0)
+  ROOT exp = f32[128,64]{1,0} exponential(p0)
+}
+
+horizontal_comp {
+  p0 = f32[64,256]{1,0} parameter(0)
+  p1 = f32[128,64]{1,0} parameter(1)
+  // 64 blocks x 256 threads (num_warps=8) -> widens outer CTA to 256 threads
+  // and places `f1` at block_offset = 64.
+  f0 = f32[64,256]{1,0} fusion(p0), kind=kCustom, calls=nested_triton_wide,
+    backend_config={"fusion_backend_config":{
+      "kind":"__triton",
+      "block_level_fusion_config":{
+        "output_tiles":[{"sizes":["1","256"]}],
+        "num_warps":"8",
+        "num_ctas":"1",
+        "num_stages":"1"
+      }
+    }}
+  // 128 blocks x 64 threads (num_warps=2), narrower than the 256-thread outer
+  // CTA and offset by 64 blocks.
+  f1 = f32[128,64]{1,0} fusion(p1), kind=kCustom, calls=nested_triton_narrow,
+    backend_config={"fusion_backend_config":{
+      "kind":"__triton",
+      "block_level_fusion_config":{
+        "output_tiles":[{"sizes":["1","64"]}],
+        "num_warps":"2",
+        "num_ctas":"1",
+        "num_stages":"1"
+      }
+    }}
+  ROOT t = (f32[64,256]{1,0}, f32[128,64]{1,0}) tuple(f0, f1)
+}
+
+ENTRY main {
+  p0 = f32[64,256]{1,0} parameter(0)
+  p1 = f32[128,64]{1,0} parameter(1)
+  ROOT fusion = (f32[64,256]{1,0}, f32[128,64]{1,0})
+    fusion(p0, p1), kind=kCustom, calls=horizontal_comp,
+    backend_config={"fusion_backend_config":{"kind":"__thread_block_specialized"}}
+}
+)hlo";
+
+  // Verify unoptimized LLVM IR annotates `!range` `[0, 256)` on `tid.x` inside
+  // the sub-kernel and clamps both `%rel_bid` (0..127) and `tid.x` (0..63).
+  EXPECT_OK(CompileAndVerifyIr(kHlo,
+                               R"(
+        ; CHECK-LABEL: define internal void @fusion_nested_1(
+        ; CHECK-SAME:    ptr {{[^,]+}}, ptr {{[^,]+}}, i32 %[[REL_BID:[^)]+]])
+        ; CHECK:         call i32 @llvm.umin.i32(i32 %[[REL_BID]], i32 127)
+        ; CHECK:         %[[TID:[^ ]+]] = call i32 @llvm.nvvm.read.ptx.sreg.tid.x(), !range ![[RANGE:[0-9]+]]
+        ; CHECK:         call i32 @llvm.umin.i32(i32 %[[TID]], i32 63)
+        ; CHECK:         ![[RANGE]] = !{i32 0, i32 256}
+      )",
+                               /*match_optimized_ir=*/false,
+                               /*run_optimization_passes=*/false));
+  // Verify optimized LLVM IR preserves `!range` `[0, 256)` on the merged
+  // `tid.x` read after inlining (without `AddRanges` on sub-kernels, CSE drops
+  // `!range` when merging the launcher's read with unannotated sub-kernel
+  // reads).
+  EXPECT_OK(CompileAndVerifyIr(kHlo,
+                               R"(
+        ; CHECK-LABEL: define {{.*}} void @fusion(
+        ; CHECK:         call i32 @llvm.nvvm.read.ptx.sreg.tid.x(), !range ![[RANGE:[0-9]+]]
+        ; CHECK:         ![[RANGE]] = !{i32 0, i32 256}
+      )",
+                               /*match_optimized_ir=*/true,
+                               /*run_optimization_passes=*/false));
+  EXPECT_TRUE(RunAndCompareNoHloPasses(kHlo, ErrorSpec{1e-4, 1e-4}));
+}
+
 }  // namespace
 }  // namespace xla::gpu
