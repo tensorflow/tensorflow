@@ -36,16 +36,21 @@ limitations under the License.
 #include "xla/backends/gpu/codegen/kernel_compiler.h"
 #include "xla/backends/gpu/codegen/kernels/custom_kernel.h"
 #include "xla/backends/gpu/codegen/kernels/ptx_custom_kernel.h"
+#include "xla/backends/gpu/codegen/tensor_ir/fusion_compiler.h"
+#include "xla/backends/gpu/codegen/tensor_ir/tensor_ir_kernel.h"
 #include "xla/backends/gpu/codegen/triton/triton_kernel_source.h"
 #include "xla/backends/gpu/codegen/triton/triton_wrapper_result.h"
 #include "xla/backends/gpu/codegen/triton/xtile_compiler.h"
 #include "xla/backends/gpu/runtime/custom_kernel_thunk.h"
 #include "xla/backends/gpu/runtime/thunk.h"
+#include "xla/codegen/emitters/kernel_arguments.h"
 #include "xla/codegen/llvm_kernel_source.h"
 #include "xla/codegen/mlir_kernel_source.h"
 #include "xla/codegen/xtile/block_level_parameters.h"
 #include "xla/future.h"
+#include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/ir/hlo_module.h"
+#include "xla/service/gpu/backend_configs.pb.h"
 #include "xla/status_macros.h"
 #include "xla/stream_executor/device_description.h"
 #include "xla/util.h"
@@ -69,6 +74,17 @@ absl::StatusOr<TritonWrapperResult> CompileTritonToLlvmImpl(
                                   block_level_parameters, target_triple,
                                   data_layout, std::move(triton_source),
                                   **borrowed_context, is_xla_fusion);
+}
+
+absl::StatusOr<TensorIrKernel> CompileTensorIrFusionImpl(
+    const se::DeviceDescription& device_info,
+    const HloFusionInstruction& fusion,
+    const TensorIrFusionConfig& tensor_ir_config,
+    const emitters::KernelArguments& kernel_arguments,
+    BorrowedMlirContext borrowed_context) {
+  return gpu::CompileTensorIrFusion(**borrowed_context,
+                                    device_info.gpu_compute_capability(),
+                                    fusion, tensor_ir_config, kernel_arguments);
 }
 }  // namespace
 
@@ -221,6 +237,26 @@ xla::Future<TritonWrapperResult> CubinCustomKernelCompiler::CompileTritonToLlvm(
             kernel_name, *hlo_module, device_info, block_level_parameters,
             target_triple, data_layout, std::move(triton_source),
             std::move(borrowed_context), is_xla_fusion);
+      });
+}
+
+xla::Future<TensorIrKernel> CubinCustomKernelCompiler::CompileTensorIrFusion(
+    const HloFusionInstruction& fusion,
+    const TensorIrFusionConfig& tensor_ir_config,
+    const emitters::KernelArguments& kernel_arguments,
+    BorrowedMlirContext borrowed_context) {
+  if (!thread_pool_) {
+    return CompileTensorIrFusionImpl(device_info_, fusion, tensor_ir_config,
+                                     kernel_arguments,
+                                     std::move(borrowed_context));
+  }
+  return xla::MakeFutureOn(
+      *thread_pool_->AsExecutor(),
+      [this, &fusion, tensor_ir_config, kernel_arguments,
+       borrowed_context = std::move(borrowed_context)]() mutable {
+        return CompileTensorIrFusionImpl(device_info_, fusion, tensor_ir_config,
+                                         kernel_arguments,
+                                         std::move(borrowed_context));
       });
 }
 

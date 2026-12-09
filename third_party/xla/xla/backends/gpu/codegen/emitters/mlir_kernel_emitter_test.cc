@@ -50,6 +50,7 @@ limitations under the License.
 #include "xla/backends/gpu/codegen/emitters/loop.h"
 #include "xla/backends/gpu/codegen/gpu_kernel_spec.h"
 #include "xla/backends/gpu/codegen/kernel_compiler.h"
+#include "xla/backends/gpu/codegen/tensor_ir/tensor_ir_kernel.h"
 #include "xla/backends/gpu/codegen/triton/triton_kernel_source.h"
 #include "xla/backends/gpu/codegen/triton/triton_wrapper_result.h"
 #include "xla/backends/gpu/core/launch_dimensions.h"
@@ -58,6 +59,7 @@ limitations under the License.
 #include "xla/backends/gpu/target_config/target_config.h"
 #include "xla/backends/gpu/thunk_emitter/thunk_emitter_context.h"
 #include "xla/codegen/emitters/computation_partitioner.h"
+#include "xla/codegen/emitters/kernel_arguments.h"
 #include "xla/codegen/llvm_kernel_source.h"
 #include "xla/codegen/mlir_kernel_source.h"
 #include "xla/codegen/xtile/block_level_parameters.h"
@@ -74,6 +76,7 @@ limitations under the License.
 #include "xla/hlo/testlib/verified_hlo_module.h"
 #include "xla/service/buffer_assignment.h"
 #include "xla/service/buffer_value.h"
+#include "xla/service/gpu/backend_configs.pb.h"
 #include "xla/service/gpu/gpu_device_info_for_tests.h"
 #include "xla/service/gpu_topology.h"
 #include "xla/service/logical_buffer.h"
@@ -673,6 +676,13 @@ class CountingKernelCompiler : public KernelCompiler {
       const std::string&, TritonKernelSource, BorrowedMlirContext,
       bool) override {
     return absl::UnimplementedError("CompileTritonToLlvm");
+  }
+
+  Future<TensorIrKernel> CompileTensorIrFusion(const HloFusionInstruction&,
+                                               const TensorIrFusionConfig&,
+                                               const emitters::KernelArguments&,
+                                               BorrowedMlirContext) override {
+    return absl::UnimplementedError("CompileTensorIrFusion");
   }
 
   Future<std::vector<uint8_t>> CompileToTargetBinary(MlirKernelDefinition,

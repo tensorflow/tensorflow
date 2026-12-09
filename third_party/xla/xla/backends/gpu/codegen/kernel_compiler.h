@@ -29,15 +29,19 @@ limitations under the License.
 #include "llvm/TargetParser/Triple.h"
 #include "xla/backends/core/mlir_context_pool.h"
 #include "xla/backends/gpu/codegen/gpu_kernel_spec.h"
+#include "xla/backends/gpu/codegen/tensor_ir/tensor_ir_kernel.h"
 #include "xla/backends/gpu/codegen/triton/triton_kernel_source.h"
 #include "xla/backends/gpu/codegen/triton/triton_wrapper_result.h"
 #include "xla/backends/gpu/runtime/thunk.h"
+#include "xla/codegen/emitters/kernel_arguments.h"
 #include "xla/codegen/kernel_definition.h"
 #include "xla/codegen/llvm_kernel_source.h"
 #include "xla/codegen/mlir_kernel_source.h"
 #include "xla/codegen/xtile/block_level_parameters.h"
 #include "xla/future.h"
+#include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/ir/hlo_module.h"
+#include "xla/service/gpu/backend_configs.pb.h"
 #include "xla/stream_executor/device_description.h"
 #include "xla/xla.pb.h"
 
@@ -82,6 +86,14 @@ class KernelCompiler {
       const llvm::Triple& target_triple, const std::string& data_layout,
       TritonKernelSource triton_source, BorrowedMlirContext borrowed_context,
       bool is_xla_fusion) = 0;
+
+  // Compiles the given TensorIR fusion to a kernel asynchronously. `fusion`
+  // must outlive the returned future.
+  virtual xla::Future<TensorIrKernel> CompileTensorIrFusion(
+      const HloFusionInstruction& fusion,
+      const TensorIrFusionConfig& tensor_ir_config,
+      const emitters::KernelArguments& kernel_arguments,
+      BorrowedMlirContext borrowed_context) = 0;
 
   virtual xla::Future<std::vector<uint8_t>> CompileToTargetBinary(
       MlirKernelDefinition kernel_def, absl::string_view fingerprint,

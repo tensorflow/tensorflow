@@ -30,7 +30,6 @@ limitations under the License.
 #include "xla/backends/gpu/codegen/kernel_compiler.h"
 #include "xla/backends/gpu/codegen/kernels/custom_kernel.h"
 #include "xla/backends/gpu/codegen/kernels/ptx_custom_kernel.h"
-#include "xla/backends/gpu/codegen/tensor_ir/fusion_compiler.h"
 #include "xla/backends/gpu/codegen/tensor_ir/support.h"
 #include "xla/backends/gpu/codegen/tensor_ir/tensor_ir_kernel.h"
 #include "xla/backends/gpu/runtime/custom_kernel_thunk.h"
@@ -95,18 +94,17 @@ AsyncThunkSequence TensorIrFusion::Emit(
       thunk_emitter_context.kernel_cache().GetWithStatus(
           computation, kernel_arguments, discriminator,
           [&]() -> xla::Future<KernelReuseCache::Entry> {
-            BorrowedMlirContext borrowed_context =
-                thunk_emitter_context.BorrowMlirContext();
-            ABSL_ASSIGN_OR_RETURN(TensorIrKernel kernel,
-                             CompileTensorIrFusion(
-                                 **borrowed_context,
-                                 thunk_emitter_context.gpu_compute_capability(),
-                                 fusion, tensor_ir_config, kernel_arguments));
-            return KernelReuseCache::Entry{
-                std::move(kernel.name), kernel.launch_dimensions,
-                /*shmem_bytes=*/0,
-                std::make_shared<const std::vector<uint8_t>>(
-                    std::move(kernel.binary))};
+            return thunk_emitter_context.kernel_compiler()
+                ->CompileTensorIrFusion(
+                    fusion, tensor_ir_config, kernel_arguments,
+                    thunk_emitter_context.BorrowMlirContext())
+                .Map([](TensorIrKernel kernel) {
+                  return KernelReuseCache::Entry{
+                      std::move(kernel.name), kernel.launch_dimensions,
+                      /*shmem_bytes=*/0,
+                      std::make_shared<const std::vector<uint8_t>>(
+                          std::move(kernel.binary))};
+                });
           });
   Thunk::ThunkInfo thunk_info = Thunk::ThunkInfo::WithProfileAnnotation(
       &fusion, thunk_emitter_context.GetNextThunkId());

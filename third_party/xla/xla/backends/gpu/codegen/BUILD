@@ -275,6 +275,7 @@ cc_library(
         "//xla/backends/gpu/codegen/emitters:reduction",
         "//xla/backends/gpu/codegen/emitters:scatter",
         "//xla/backends/gpu/codegen/emitters:transpose",
+        "//xla/backends/gpu/codegen/tensor_ir:fusion",
         "//xla/backends/gpu/codegen/triton:fusion",
         "//xla/backends/gpu/hlo/analysis:hlo_fusion_analysis",
         "//xla/codegen:ir_emission_utils",
@@ -283,10 +284,7 @@ cc_library(
         "//xla/service:buffer_assignment",
         "//xla/service/gpu:ir_emission_utils",
         "@com_google_absl//absl/status:statusor",
-    ] + if_cuda_is_configured(
-        ["//xla/backends/gpu/codegen/tensor_ir:fusion"],
-        no_cuda = ["//xla/backends/gpu/codegen/tensor_ir:fusion_stub"],
-    ),
+    ],
 )
 
 cc_library(
@@ -742,14 +740,17 @@ cc_library(
         "//xla:future",
         "//xla:xla_proto_cc",
         "//xla/backends/core:mlir_context_pool",
+        "//xla/backends/gpu/codegen/tensor_ir:tensor_ir_kernel",
         "//xla/backends/gpu/codegen/triton:triton_kernel_source",
         "//xla/backends/gpu/codegen/triton:triton_wrapper_result",
         "//xla/backends/gpu/runtime:thunk",
         "//xla/codegen:kernel_definition",
         "//xla/codegen:llvm_kernel_source",
         "//xla/codegen:mlir_kernel_source",
+        "//xla/codegen/emitters:kernel_arguments",
         "//xla/codegen/xtile:block_level_parameters",
         "//xla/hlo/ir:hlo",
+        "//xla/service/gpu:backend_configs_cc",
         "//xla/stream_executor:device_description",
         "@com_google_absl//absl/functional:any_invocable",
         "@com_google_absl//absl/strings:string_view",
@@ -773,6 +774,7 @@ cc_library(
         "//xla/backends/gpu/codegen/emitters:mlir_kernel_emitter",
         "//xla/backends/gpu/codegen/kernels:custom_kernel",
         "//xla/backends/gpu/codegen/kernels:ptx_custom_kernel",
+        "//xla/backends/gpu/codegen/tensor_ir:tensor_ir_kernel",
         "//xla/backends/gpu/codegen/triton:triton_kernel_source",
         "//xla/backends/gpu/codegen/triton:triton_wrapper_result",
         "//xla/backends/gpu/codegen/triton:xtile_compiler",
@@ -780,9 +782,11 @@ cc_library(
         "//xla/backends/gpu/runtime:thunk",
         "//xla/codegen:llvm_kernel_source",
         "//xla/codegen:mlir_kernel_source",
+        "//xla/codegen/emitters:kernel_arguments",
         "//xla/codegen/xtile:block_level_parameters",
         "//xla/hlo/ir:hlo",
         "//xla/service:gpu_topology",
+        "//xla/service/gpu:backend_configs_cc",
         "//xla/stream_executor:device_description",
         "//xla/tsl/platform:env",
         "@com_google_absl//absl/functional:any_invocable",
@@ -795,7 +799,10 @@ cc_library(
         "@llvm-project//llvm:OrcJIT",
         "@llvm-project//llvm:TargetParser",
         "@llvm-project//mlir:IR",
-    ],
+    ] + if_cuda_is_configured(
+        ["//xla/backends/gpu/codegen/tensor_ir:fusion_compiler"],
+        no_cuda = ["//xla/backends/gpu/codegen/tensor_ir:fusion_compiler_stub"],
+    ),
 )
 
 xla_cc_test(
