@@ -51,8 +51,6 @@ std::string CanonicalizeValueWithKey(absl::string_view key,
     return output;
   }
 
-  std::string gpu_output;
-
   // Samsung Xclipse (single and double paren)
   static constexpr LazyRE2 kAngleXclipse = {
       R"(angle_\({1,2}(samsung_xclipse_[0-9]*)\)_on_vulkan(?:_[^)]*)?\)?)"};
