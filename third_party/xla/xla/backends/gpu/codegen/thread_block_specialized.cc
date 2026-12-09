@@ -385,48 +385,66 @@ void FinalizeCompositeSpec(NestedKernelSpec& spec) {
   }
 }
 
-// Re-sizes leaf `LoopFusion` sub-kernels to use up to `outer_max_threads`
-// threads per block and recomputes enclosing launch dimensions when any child's
-// dimensions change.
-bool RefineLoopSpecsForMaxThreads(NestedKernelSpec& spec,
-                                  uint64_t outer_max_threads,
-                                  const se::DeviceDescription& device_info) {
-  bool changed = false;
+// Returns the maximum `num_threads_per_block()` among non-`kLoop` leaves in
+// `spec`, or `std::nullopt` if every leaf is a `LoopFusion`.
+std::optional<uint64_t> FindMaxNonLoopThreads(const NestedKernelSpec& spec) {
+  if (spec.kind == NestedKernelSpec::Kind::kLeaf) {
+    return spec.is_loop ? std::nullopt
+                        : std::optional<uint64_t>(
+                              spec.launch_dims.num_threads_per_block());
+  }
+  std::optional<uint64_t> max_threads;
+  for (const NestedKernelSpec& child : spec.children) {
+    if (std::optional<uint64_t> child_max = FindMaxNonLoopThreads(child);
+        child_max.has_value()) {
+      max_threads = std::max(max_threads.value_or(0), *child_max);
+    }
+  }
+  return max_threads;
+}
+
+// Re-sizes leaf `LoopFusion` sub-kernels to use up to `target_max_threads`
+// threads per block and recomputes enclosing launch dimensions. Returns false
+// if any `kPhased` node would exceed its existing block budget.
+bool TryRefineLoopSpecsForMaxThreads(NestedKernelSpec& spec,
+                                     uint64_t target_max_threads,
+                                     const se::DeviceDescription& device_info) {
   switch (spec.kind) {
     case NestedKernelSpec::Kind::kLeaf: {
-      if (spec.fusion == nullptr ||
-          spec.launch_dims.num_threads_per_block() >= outer_max_threads) {
-        return false;
+      if (spec.fusion == nullptr || !spec.is_loop ||
+          spec.launch_dims.num_threads_per_block() == target_max_threads) {
+        return true;
       }
       HloFusionAnalysis nested_analysis =
           HloFusionAnalysis::Create(*spec.fusion, device_info);
-      if (nested_analysis.emitter_fusion_kind() !=
-          HloFusionAnalysis::EmitterFusionKind::kLoop) {
-        return false;
-      }
-      int64_t max_threads = static_cast<int64_t>(outer_max_threads);
-      LoopFusion emitter(nested_analysis, max_threads);
-      LaunchDimensions new_dims = emitter.launch_dimensions();
+      int64_t max_threads = static_cast<int64_t>(target_max_threads);
+      LaunchDimensions new_dims =
+          LoopFusion(nested_analysis, max_threads).launch_dimensions();
       if (new_dims != spec.launch_dims) {
         spec.max_threads_per_block = max_threads;
         spec.launch_dims = new_dims;
-        changed = true;
       }
-      break;
+      return true;
     }
     case NestedKernelSpec::Kind::kPhased:
     case NestedKernelSpec::Kind::kHorizontal: {
       for (NestedKernelSpec& child : spec.children) {
-        changed |=
-            RefineLoopSpecsForMaxThreads(child, outer_max_threads, device_info);
+        if (!TryRefineLoopSpecsForMaxThreads(child, target_max_threads,
+                                             device_info)) {
+          return false;
+        }
       }
-      if (changed) {
-        FinalizeCompositeSpec(spec);
+      if (spec.kind == NestedKernelSpec::Kind::kPhased &&
+          absl::c_any_of(spec.children, [&](const NestedKernelSpec& child) {
+            return child.launch_dims.num_blocks() >
+                   spec.launch_dims.num_blocks();
+          })) {
+        return false;
       }
-      break;
+      FinalizeCompositeSpec(spec);
+      return true;
     }
   }
-  return changed;
 }
 
 NestedKernelSpec BuildNestedKernelSpecImpl(
@@ -451,6 +469,8 @@ NestedKernelSpec BuildNestedKernelSpecImpl(
   if (std::unique_ptr<MlirKernelEmitter> emitter =
           ThreadBlockSpecializedFusion::CreateNativeNestedEmitter(analysis)) {
     spec.kind = NestedKernelSpec::Kind::kLeaf;
+    spec.is_loop = analysis.emitter_fusion_kind() ==
+                   HloFusionAnalysis::EmitterFusionKind::kLoop;
     spec.launch_dims = emitter->launch_dimensions();
     return spec;
   }
@@ -560,13 +580,31 @@ NestedKernelSpec BuildNestedKernelSpec(const HloFusionAnalysis& analysis) {
 
   NestedKernelSpec spec = BuildNestedKernelSpecImpl(
       analysis, std::move(input_arg_indices), std::move(output_arg_indices));
-  // Run a second pass over the spec to propagate the outer CTA's
-  // `max_threads_per_block` to nested `LoopFusion` sub-kernels and update
-  // launch dimensions accordingly, so they utilize all threads in the outer CTA
-  // when a sibling stage expands the block size instead of masking extra
-  // threads off.
-  RefineLoopSpecsForMaxThreads(spec, spec.launch_dims.num_threads_per_block(),
-                               analysis.device_info());
+  // Run a second pass over the spec to align nested `LoopFusion` sub-kernels
+  // with fixed-width siblings: scaling up so they utilize wider blocks instead
+  // of masking extra threads off, or scaling down (rounded up to a warp
+  // multiple, while preserving `kPhased` block budgets) so narrower
+  // fixed-width siblings are not padded with idle threads.
+  const uint64_t outer_max_threads = spec.launch_dims.num_threads_per_block();
+  const uint64_t warp_size =
+      static_cast<uint64_t>(analysis.device_info().threads_per_warp());
+  if (std::optional<uint64_t> max_non_loop = FindMaxNonLoopThreads(spec);
+      max_non_loop.has_value()) {
+    uint64_t target_max_threads =
+        std::max(RoundUpTo<uint64_t>(*max_non_loop, warp_size), warp_size);
+    if (target_max_threads < outer_max_threads) {
+      NestedKernelSpec candidate = spec;
+      if (TryRefineLoopSpecsForMaxThreads(candidate, target_max_threads,
+                                          analysis.device_info())) {
+        return candidate;
+      }
+      // `outer_max_threads` cannot exceed the default loop width here, so
+      // scaling up is a no-op.
+      return spec;
+    }
+  }
+  CHECK(TryRefineLoopSpecsForMaxThreads(spec, outer_max_threads,
+                                        analysis.device_info()));
   return spec;
 }
 

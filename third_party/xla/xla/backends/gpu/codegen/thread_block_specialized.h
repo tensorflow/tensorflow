@@ -64,6 +64,7 @@ class ThreadBlockSpecializedFusion : public KernelFusionInterface {
     enum class Kind { kLeaf, kHorizontal, kPhased };
     Kind kind = Kind::kLeaf;
     const HloFusionInstruction* fusion = nullptr;
+    bool is_loop = false;
     LaunchDimensions launch_dims;
     // Upper bound on threads per block for leaf `LoopFusion` sub-kernels,
     // propagated from the outer CTA width.
