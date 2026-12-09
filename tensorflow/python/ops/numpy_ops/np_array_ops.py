@@ -1116,6 +1116,10 @@ def expand_dims(a, axis):
 @np_utils.np_doc('squeeze')
 def squeeze(a, axis=None):
   a = asarray(a)
+  # NumPy treats an empty `axis` sequence as a no-op, whereas
+  # `array_ops.squeeze` treats an empty sequence as squeezing all size-1 dims.
+  if isinstance(axis, (tuple, list, range)) and not axis:
+    return a
   return array_ops.squeeze(a, axis)
 
 

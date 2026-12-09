@@ -1447,6 +1447,30 @@ class ArrayMethodsTest(test.TestCase):
     run_test([[[1], [2], [3]]], axis=(0, 2))
     run_test([[[1], [2], [3]]], axis=-1)
     run_test([[[1], [2], [3]]], axis=-3)
+    run_test(5, axis=())
+    run_test([], axis=())
+    run_test([5], axis=())
+    run_test([[1, 2, 3]], axis=())
+    run_test([[[1], [2], [3]]], axis=())
+    for empty_axis in ([], range(0)):
+      for arr in (5, [], [5], [[1, 2, 3]], [[[1], [2], [3]]]):
+        for fn in self.array_transforms:
+          arg = fn(arr)
+          self.match(
+              np_array_ops.squeeze(arg, axis=empty_axis),
+              np.squeeze(np.array(arg), axis=()),
+          )
+
+    @def_function.function(
+        input_signature=[
+            tensor_spec.TensorSpec(shape=None, dtype=dtypes.float32)
+        ]
+    )
+    def squeeze_empty_dynamic(x):
+      return np_array_ops.squeeze(x, axis=())
+
+    x_dyn = np.ones((1, 2, 1), dtype=np.float32)
+    self.match(squeeze_empty_dynamic(x_dyn), np.squeeze(x_dyn, axis=()))
 
   def testTranspose(self):
 

@@ -1753,7 +1753,8 @@ class LaxBackedNumpyTests(jtu.TestCase):
           ((3, 1), None),
           ((3, 1), 1),
           ((1, 3, 1), (0, 2)),
-          ((1, 4, 1), (0,))]
+          ((1, 4, 1), (0,)),
+          ((1, 4, 1), ())]
       for dtype in default_dtypes))
   def testSqueeze(self, arg_shape, dtype, ax, rng_factory):
     rng = rng_factory()

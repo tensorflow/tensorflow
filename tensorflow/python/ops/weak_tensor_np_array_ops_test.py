@@ -1148,6 +1148,7 @@ class ArrayMethodsTest(test.TestCase, parameterized.TestCase):
     run_test([[[1], [2], [3]]], axis=(0, 2))
     run_test([[[1], [2], [3]]], axis=-1)
     run_test([[[1], [2], [3]]], axis=-3)
+    run_test([[[1], [2], [3]]], axis=())
 
   def testTranspose(self):
 
