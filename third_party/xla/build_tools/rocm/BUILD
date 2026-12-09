@@ -14,8 +14,8 @@
 # ============================================================================
 
 load("@rules_ml_toolchain//cc/sanitizers:sanitizer_wrapper.bzl", "sanitizer_wrapper")
-load("@rules_python//python:defs.bzl", "py_binary", "py_library", "py_test")
 load("@rules_shell//shell:sh_binary.bzl", "sh_binary")
+load("@xla//third_party/rules_python/python:defs.bzl", "py_binary", "py_library", "py_test")
 
 package(
     # copybara:uncomment default_applicable_licenses = ["//tensorflow:license"],
@@ -42,7 +42,7 @@ sanitizer_wrapper(
     llvm_symbolizer = "@llvm_linux_x86_64//:llvm-symbolizer",
     lsan_ignore_list = ":lsan_ignore_list.txt",
     tsan_ignore_list = ":tsan_ignore_list.txt",
-    tsan_options = "halt_on_error=1:exitcode=66:history_size=7:ignore_noninstrumented_modules=1",
+    tsan_options = "halt_on_error=1:exitcode=66:history_size=2:ignore_noninstrumented_modules=1",
     visibility = ["//visibility:public"],
 )
 
