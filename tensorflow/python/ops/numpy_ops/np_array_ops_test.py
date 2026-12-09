@@ -945,6 +945,102 @@ class ArrayMethodsTest(test.TestCase):
     self.assertRaises(ValueError, np_array_ops.amax, np.ones([2, 2]), out=[])
     self.assertRaises(ValueError, np_array_ops.amin, np.ones([2, 2]), out=[])
 
+  def testAmaxAminInitialAndWhere(self):
+    a = np.array([[1, 5, 3], [4, 2, 6]])
+    mask = np.array([[True, False, True], [False, True, False]])
+    for tf_fn, np_fn in [
+        (np_array_ops.amax, np.amax),
+        (np_array_ops.amin, np.amin),
+        (np_array_ops.max, np.max),
+        (np_array_ops.min, np.min),
+    ]:
+      self.match(tf_fn(a, initial=4), np_fn(a, initial=4))
+      self.match(tf_fn(a, axis=0, initial=4), np_fn(a, axis=0, initial=4))
+      self.match(
+          tf_fn(a, axis=1, initial=4, keepdims=True),
+          np_fn(a, axis=1, initial=4, keepdims=True))
+      self.match(
+          tf_fn(a, where=mask, initial=4), np_fn(a, where=mask, initial=4))
+      self.match(
+          tf_fn(a, axis=0, where=mask, initial=4),
+          np_fn(a, axis=0, where=mask, initial=4))
+      self.match(
+          tf_fn(a, axis=1, where=mask, initial=4, keepdims=True),
+          np_fn(a, axis=1, where=mask, initial=4, keepdims=True))
+      self.match(
+          tf_fn(a, where=np.zeros_like(mask), initial=4),
+          np_fn(a, where=np.zeros_like(mask), initial=4))
+      with self.assertRaisesRegex(ValueError, 'identity'):
+        tf_fn(a, where=mask)
+      with self.assertRaisesRegex(ValueError, 'scalar'):
+        tf_fn(a, initial=[1, 2])
+
+    # NumPy keeps the dtype of the input instead of promoting it to the dtype
+    # of `initial`.
+    self.match(
+        np_array_ops.amax(np.array([1, 2], dtype=np.int32), initial=4.0),
+        np.amax(np.array([1, 2], dtype=np.int32), initial=4.0))
+    self.match(
+        np_array_ops.amax(np.array([1.0], dtype=np.float16), initial=2.0),
+        np.amax(np.array([1.0], dtype=np.float16), initial=2.0))
+
+    # Bool inputs need logical combinations instead of `maximum`/`minimum`.
+    self.match(
+        np_array_ops.amax(np.array([False, False]), initial=True),
+        np.amax(np.array([False, False]), initial=True))
+    self.match(
+        np_array_ops.amin(np.array([True, True]), initial=False),
+        np.amin(np.array([True, True]), initial=False))
+
+    # Masked-out NaNs must not affect the result.
+    self.match(
+        np_array_ops.amax(
+            np.array([1.0, np.nan]), where=[True, False], initial=-np.inf),
+        np.amax(np.array([1.0, np.nan]), where=[True, False], initial=-np.inf))
+    self.match(
+        np_array_ops.amin(
+            np.array([1.0, np.nan]), where=[True, False], initial=np.inf),
+        np.amin(np.array([1.0, np.nan]), where=[True, False], initial=np.inf))
+
+    # A zero-size reduction returns `initial` in NumPy.
+    empty = np.zeros((0, 3), dtype=np.float32)
+    self.match(
+        np_array_ops.amax(empty, axis=0, initial=2.0),
+        np.amax(empty, axis=0, initial=2.0))
+    self.match(
+        np_array_ops.amin(empty, axis=0, initial=2.0),
+        np.amin(empty, axis=0, initial=2.0))
+    self.match(
+        np_array_ops.amax(empty, axis=(0, 1), initial=2.0, keepdims=True),
+        np.amax(empty, axis=(0, 1), initial=2.0, keepdims=True))
+    self.match(
+        np_array_ops.amax(empty, axis=1, initial=2.0),
+        np.amax(empty, axis=1, initial=2.0))
+    self.match(
+        np_array_ops.amax(np.array([], dtype=np.int32), initial=5),
+        np.amax(np.array([], dtype=np.int32), initial=5))
+    self.match(
+        np_array_ops.amax(np.array([], dtype=bool), initial=True),
+        np.amax(np.array([], dtype=bool), initial=True))
+    with self.assertRaisesRegex(ValueError, 'zero-size'):
+      np_array_ops.amax(np.array([], dtype=np.float32))
+
+    @def_function.function(
+        input_signature=[
+            tensor_spec.TensorSpec(None, dtypes.float32),
+            tensor_spec.TensorSpec(None, dtypes.bool),
+        ])
+    def extremum_fn(x, w):
+      return (
+          np_array_ops.amax(x, axis=0, where=w, initial=0.0),
+          np_array_ops.amin(x, axis=0, where=w, initial=10.0),
+      )
+
+    x_f = a.astype(np.float32)
+    actual_max, actual_min = extremum_fn(x_f, mask)
+    self.match(actual_max, np.amax(x_f, axis=0, where=mask, initial=0.0))
+    self.match(actual_min, np.amin(x_f, axis=0, where=mask, initial=10.0))
+
   def testMean(self):
 
     def run_test(arr, *args, **kwargs):

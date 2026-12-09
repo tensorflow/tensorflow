@@ -789,37 +789,172 @@ def mean(a, axis=None, dtype=None, out=None, keepdims=None):
   )
 
 
-@tf_export.tf_export('experimental.numpy.amax', v1=[])
-@np_utils.np_doc('amax', unsupported_params=['out'])
-def amax(a, axis=None, out=None, keepdims=None):
+def _reduced_axes(a, axis):
+  """Returns the canonical reduced axes, or None if they are not static."""
+  rank = a.shape.rank
+  if rank is None:
+    return None
+  if axis is None:
+    return tuple(range(rank))
+  if isinstance(axis, tensor_lib.Tensor):
+    return None
+  if isinstance(axis, np.ndarray) and axis.ndim == 0:
+    axis = (int(axis),)
+  elif isinstance(axis, (int, np.integer)):
+    axis = (axis,)
+  if not isinstance(axis, (list, tuple, range, np.ndarray)):
+    return None
+  try:
+    axes = np_utils._canonicalize_axes(axis, rank)
+  except (TypeError, ValueError):
+    # `_reduce` validates `axis` and reports a better error.
+    return None
+  axes = tuple(int(ax) for ax in axes)
+  if builtins.any(ax < 0 or ax >= rank for ax in axes):
+    return None
+  return axes
+
+
+def _has_static_empty_reduction(a, axis):
+  """True if a statically known reduced dimension has size zero."""
+  axes = _reduced_axes(a, axis)
+  if axes is None:
+    return False
+  dims = a.shape.as_list()
+  return builtins.any(dims[ax] == 0 for ax in axes)
+
+
+def _broadcast_initial_to_result(a, axis, keepdims, initial):
+  """Broadcasts `initial` to the shape of the (empty) reduction result."""
+  rank = a.shape.rank
+  axes = _reduced_axes(a, axis)
+  shape = array_ops.shape(a)
+  kept = [i for i in range(rank) if i not in axes]
+  if keepdims:
+    result_shape = array_ops.where_v2(
+        array_ops.constant([i in kept for i in range(rank)]),
+        shape,
+        array_ops.ones_like(shape),
+    )
+  else:
+    result_shape = array_ops.gather(
+        shape, array_ops.constant(kept, dtype=shape.dtype)
+    )
+  return array_ops.fill(result_shape, initial)
+
+
+def _reduce_extremum(
+    op_name,
+    tf_fn,
+    tf_bool_fn,
+    combine_fn,
+    bool_combine_fn,
+    a,
+    axis=None,
+    out=None,
+    keepdims=None,
+    initial=None,
+    where=None,
+):
+  """Shared implementation for `amax` and `amin`.
+
+  Args:
+    op_name: the NumPy name of the reduction, used in error messages.
+    tf_fn: the TF reduction function.
+    tf_bool_fn: the TF reduction function used for bool inputs.
+    combine_fn: combines the result with `initial` (non-bool dtypes).
+    bool_combine_fn: combines the result with `initial` (bool dtype).
+    a: the array to reduce.
+    axis: (optional) the axis or axes along which to reduce.
+    out: must be None, setting `out` is not supported.
+    keepdims: (optional) whether to keep the reduced dimensions.
+    initial: (optional) the starting value of the reduction.
+    where: (optional) a boolean mask of the elements to include. Requires
+      `initial`, matching NumPy.
+
+  Returns:
+    An ndarray.
+  """
   if out is not None:
     raise ValueError('Setting out is not supported.')
-  return _reduce(
-      math_ops.reduce_max,
+  a = asarray(a)
+  if initial is not None:
+    # NumPy requires a scalar `initial` and keeps the dtype of `a`.
+    initial = asarray(initial, dtype=a.dtype)
+    if initial.shape.rank is not None and initial.shape.rank != 0:
+      raise ValueError(
+          f'`initial` must be a scalar, got an array of rank '
+          f'{initial.shape.rank}.'
+      )
+  if where is not None:
+    if initial is None:
+      raise ValueError(
+          f"reduction operation '{op_name}' does not have an identity, so to"
+          " use a where mask one has to specify 'initial'"
+      )
+    where = asarray(where, dtype=bool)
+    # Replace masked-out entries with `initial` so that every axis/keepdims
+    # combination works. This cannot change the result because `initial` is
+    # combined with the reduction result below.
+    a = array_ops.where_v2(where, a, initial)
+  if _has_static_empty_reduction(a, axis):
+    if initial is None:
+      raise ValueError(
+          f'zero-size array to reduction operation {op_name} which has no'
+          ' identity'
+      )
+    return _broadcast_initial_to_result(a, axis, keepdims, initial)
+  result = _reduce(
+      tf_fn,
       a,
       axis=axis,
       dtype=None,
       keepdims=keepdims,
       promote_int=None,
-      tf_bool_fn=math_ops.reduce_any,
+      tf_bool_fn=tf_bool_fn,
       preserve_bool=True,
+  )
+  if initial is not None:
+    if result.dtype == dtypes.bool:
+      result = bool_combine_fn(result, initial)
+    else:
+      result = combine_fn(result, initial)
+  return result
+
+
+@tf_export.tf_export('experimental.numpy.amax', v1=[])
+@np_utils.np_doc('amax', unsupported_params=['out'])
+def amax(a, axis=None, out=None, keepdims=None, initial=None, where=None):
+  return _reduce_extremum(
+      'maximum',
+      math_ops.reduce_max,
+      math_ops.reduce_any,
+      math_ops.maximum,
+      math_ops.logical_or,
+      a,
+      axis=axis,
+      out=out,
+      keepdims=keepdims,
+      initial=initial,
+      where=where,
   )
 
 
 @tf_export.tf_export('experimental.numpy.amin', v1=[])
 @np_utils.np_doc('amin', unsupported_params=['out'])
-def amin(a, axis=None, out=None, keepdims=None):
-  if out is not None:
-    raise ValueError('Setting out is not supported.')
-  return _reduce(
+def amin(a, axis=None, out=None, keepdims=None, initial=None, where=None):
+  return _reduce_extremum(
+      'minimum',
       math_ops.reduce_min,
+      math_ops.reduce_all,
+      math_ops.minimum,
+      math_ops.logical_and,
       a,
       axis=axis,
-      dtype=None,
+      out=out,
       keepdims=keepdims,
-      promote_int=None,
-      tf_bool_fn=math_ops.reduce_all,
-      preserve_bool=True,
+      initial=initial,
+      where=where,
   )
 
 
@@ -2224,14 +2359,28 @@ def take_along_axis(arr, indices, axis):  # pylint: disable=missing-docstring
 # pylint: disable=redefined-builtin,undefined-variable
 @tf_export.tf_export('experimental.numpy.max', v1=[])
 @np_utils.np_doc('max', link=np_utils.AliasOf('amax'))
-def max(a, axis=None, keepdims=None):
-  return amax(a, axis=axis, keepdims=keepdims)
+def max(a, axis=None, out=None, keepdims=None, initial=None, where=None):
+  return amax(
+      a,
+      axis=axis,
+      out=out,
+      keepdims=keepdims,
+      initial=initial,
+      where=where,
+  )
 
 
 @tf_export.tf_export('experimental.numpy.min', v1=[])
 @np_utils.np_doc('min', link=np_utils.AliasOf('amin'))
-def min(a, axis=None, keepdims=None):
-  return amin(a, axis=axis, keepdims=keepdims)
+def min(a, axis=None, out=None, keepdims=None, initial=None, where=None):
+  return amin(
+      a,
+      axis=axis,
+      out=out,
+      keepdims=keepdims,
+      initial=initial,
+      where=where,
+  )
 
 
 @tf_export.tf_export('experimental.numpy.round', v1=[])
