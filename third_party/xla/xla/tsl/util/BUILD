@@ -30,6 +30,7 @@ load(
 load("//xla/tsl:tsl.default.bzl", "filegroup", "get_compatible_with_portable")
 load(
     "//xla/tsl/platform:build_config.bzl",
+    "tf_proto_library",
     "tsl_cc_test",
 )
 load(
@@ -712,5 +713,54 @@ tsl_cc_test(
         "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/container:flat_hash_set",
         "@com_google_googletest//:gtest_main",
+    ],
+)
+
+tf_proto_library(
+    name = "tfevent_proto",
+    srcs = ["tfevent.proto"],
+    create_go_proto = False,
+    create_java_proto = False,
+    create_kotlin_proto = False,
+    visibility = internal_visibility(["//tensorflow/core/util:__pkg__"]),
+)
+
+cc_library(
+    name = "tfevents_writer",
+    srcs = ["tfevents_writer.cc"],
+    hdrs = ["tfevents_writer.h"],
+    deps = [
+        ":tfevent_proto_cc",
+        "//xla/tsl/lib/io:record_writer",
+        "//xla/tsl/platform:env",
+        "@com_google_absl//absl/log",
+        "@com_google_absl//absl/log:check",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/strings:str_format",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/time",
+        "@tsl//tsl/platform:platform_port",
+    ],
+)
+
+tsl_cc_test(
+    name = "tfevents_writer_test",
+    srcs = ["tfevents_writer_test.cc"],
+    deps = [
+        ":tfevent_proto_cc",
+        ":tfevents_writer",
+        "//xla/tsl/lib/io:record_reader",
+        "//xla/tsl/platform:env",
+        "//xla/tsl/platform:test",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/time",
+        "@com_google_googletest//:gtest_main",
+        "@tsl//tsl/platform:path",
+        "@tsl//tsl/platform:tstring",
     ],
 )

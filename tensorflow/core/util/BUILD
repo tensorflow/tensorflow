@@ -1079,3 +1079,21 @@ tf_cc_test(
         "@com_google_googletest//:gtest_main",
     ],
 )
+
+tf_cc_test(
+    name = "tfevents_compat_test",
+    size = "small",
+    srcs = ["tfevents_compat_test.cc"],
+    deps = [
+        "//tensorflow/core:lib",
+        "//tensorflow/core:protos_all_cc",
+        "//tensorflow/core:test",
+        "//tensorflow/core:test_main",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/time",
+        "@com_google_googletest//:gtest_main",
+        "@xla//xla/tsl/util:tfevent_proto_cc",
+        "@xla//xla/tsl/util:tfevents_writer",
+    ],
+)
