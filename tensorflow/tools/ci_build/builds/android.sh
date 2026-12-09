@@ -34,7 +34,7 @@ TARGETS=
 # full set of mobile ops/kernels, as that can be prohibitively expensive.
 TARGETS+=" //tensorflow/core/common_runtime/eager:execute"
 bazel --bazelrc=/dev/null build \
-    --compilation_mode=opt --cxxopt=-std=c++17 \
+    --compilation_mode=opt \
     --config=android_arm64 --fat_apk_cpu=x86,arm64-v8a \
     ${TARGETS}
 

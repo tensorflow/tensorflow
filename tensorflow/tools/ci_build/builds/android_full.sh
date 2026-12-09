@@ -43,7 +43,7 @@ for CPU in ${CPUS//,/ }
 do
     echo "========== Building native libs for Android ${CPU} =========="
     bazel build --config=monolithic --cpu=${CPU} \
-        --compilation_mode=opt --cxxopt=-std=c++17 \
+        --compilation_mode=opt \
         --crosstool_top=//external:android/crosstool \
         --host_crosstool_top=@bazel_tools//tools/cpp:toolchain \
         //tensorflow/core:portable_tensorflow_lib \
@@ -65,7 +65,7 @@ done
 # TODO(gunan): remove extra flags once sandboxing is enabled for all builds.
 echo "========== Building TensorFlow Android Jar and Demo =========="
 bazel --bazelrc=/dev/null build --config=monolithic --fat_apk_cpu=${CPUS} \
-    --compilation_mode=opt --cxxopt=-std=c++17 \
+    --compilation_mode=opt \
     --define=android_dexmerger_tool=d8_dexmerger \
     --define=android_incremental_dexing_tool=d8_dexbuilder \
     --host_crosstool_top=@bazel_tools//tools/cpp:toolchain \
