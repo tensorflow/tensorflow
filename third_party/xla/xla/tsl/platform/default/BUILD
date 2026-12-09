@@ -704,3 +704,22 @@ cc_library(
     ],
     alwayslink = 1,
 )
+
+cc_library(
+    name = "lz4",
+    srcs = ["lz4.cc"],
+    hdrs = ["//xla/tsl/platform:lz4.h"],
+    tags = [
+        "manual",
+        "nobuilder",
+        "nofixdeps",
+    ],
+    deps = [
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/types:span",
+    ] + if_oss([
+        "@lz4//:lz4",
+    ]),
+)

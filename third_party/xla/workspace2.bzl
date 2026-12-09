@@ -54,6 +54,7 @@ load("//third_party/kleidiai:workspace.bzl", kleidiai = "repo")
 load("//third_party/libdrm:workspace.bzl", libdrm = "repo")
 load("//third_party/llvm:workspace.bzl", llvm = "repo")
 load("//third_party/llvm_openmp:workspace.bzl", llvm_openmp = "repo")
+load("//third_party/lz4:workspace.bzl", lz4 = "repo")
 load("//third_party/mkl_dnn:workspace.bzl", onednn = "repo")
 load("//third_party/mpitrampoline:workspace.bzl", mpitrampoline = "repo")
 load("//third_party/nanobind:workspace.bzl", nanobind = "repo")
@@ -125,6 +126,9 @@ def _initialize_third_party():
     kleidiai()
     libdrm()
     llvm_openmp()
+
+    # Only needed in WORKSPACE builds; bzlmod uses the BCR module.
+    lz4()
     ml_dtypes()
     mpitrampoline()
     nanobind()

@@ -57,6 +57,7 @@ exports_files(
         "criticality.h",
         "subprocess.h",
         "env_time.h",
+        "lz4.h",
         "crash_analysis.h",
         "env.cc",
         "ram_file_system.h",
@@ -1057,6 +1058,31 @@ tsl_cc_test(
         ":test",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:string_view",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+cc_library(
+    name = "lz4",
+    textual_hdrs = ["lz4.h"],
+    visibility = internal_visibility([
+        "//xla:__subpackages__",
+    ]),
+    deps = [
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/types:span",
+    ] + tf_platform_alias("lz4"),
+)
+
+tsl_cc_test(
+    name = "lz4_test",
+    size = "small",
+    srcs = ["lz4_test.cc"],
+    deps = [
+        ":lz4",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/types:span",
         "@com_google_googletest//:gtest_main",
     ],
 )
