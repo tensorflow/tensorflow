@@ -33,6 +33,7 @@ limitations under the License.
 #include "absl/status/statusor.h"
 #include "absl/strings/numbers.h"
 #include "absl/strings/str_cat.h"
+#include "xla/frontend_attributes.h"
 #include "xla/hlo/analysis/hlo_alias_analysis.h"
 #include "xla/hlo/analysis/hlo_reachability.h"
 #include "xla/hlo/ir/hlo_computation.h"
@@ -51,13 +52,14 @@ namespace xla {
 namespace {
 
 bool IsCustomCallWithForceEarlyAttribute(const HloInstruction* instr) {
-  auto attr = instr->get_frontend_attribute("scheduler_hint");
+  auto attr = instr->get_frontend_attribute(frontend::kXlaSchedulerHint);
   return instr->opcode() == HloOpcode::kCustomCall && attr.has_value() &&
          attr.value() == "force_early";
 }
 
 int GetForceDelayPriority(const HloInstruction* instr) {
-  auto attr = instr->get_frontend_attribute("scheduler_delay_priority");
+  auto attr =
+      instr->get_frontend_attribute(frontend::kXlaSchedulerDelayPriority);
   if (attr.has_value()) {
     int out;
     CHECK(absl::SimpleAtoi(attr.value(), &out))
@@ -69,7 +71,7 @@ int GetForceDelayPriority(const HloInstruction* instr) {
 }
 
 bool HasForceDelayAsyncAttribute(const HloInstruction* instr) {
-  auto attr = instr->get_frontend_attribute("scheduler_hint");
+  auto attr = instr->get_frontend_attribute(frontend::kXlaSchedulerHint);
   return attr.has_value() && attr.value() == "force_delay_async";
 }
 
@@ -147,7 +149,7 @@ HloInstruction* FindDone(HloInstruction* start) {
 }
 
 bool IsCustomCallorAsyncOpWithForceDelayAttribute(const HloInstruction* instr) {
-  auto attr = instr->get_frontend_attribute("scheduler_hint");
+  auto attr = instr->get_frontend_attribute(frontend::kXlaSchedulerHint);
   bool is_custom_call_or_async_op =
       (instr->opcode() == HloOpcode::kCustomCall ||
        instr->opcode() == HloOpcode::kAsyncStart ||

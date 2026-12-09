@@ -90,6 +90,7 @@ cc_library(
     deps = [
         ":async_tracker",
         ":latency_estimator",
+        "//xla:frontend_attributes",
         "//xla:side_effect_util",
         "//xla:status_macros",
         "//xla/hlo/analysis:alias_info",
@@ -133,6 +134,7 @@ cc_library(
         ":latency_estimator",
         ":scheduler_config",
         ":scheduler_core",
+        "//xla:frontend_attributes",
         "//xla:shape_util",
         "//xla:status_macros",
         "//xla:util",

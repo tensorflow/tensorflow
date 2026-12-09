@@ -60,6 +60,15 @@ inline constexpr absl::string_view kXlaLatencyMetadata = "latency_metadata";
 
 std::optional<int64_t> GetLatencyMetadataNs(const HloInstruction& instruction);
 
+// Frontend attribute name for LatencyHidingScheduler hints (e.g.,
+// "force_early", "force_delay", "force_delay_async").
+inline constexpr absl::string_view kXlaSchedulerHint = "scheduler_hint";
+
+// Frontend attribute name for tie-breaking priority among force-delayed
+// instructions in LatencyHidingScheduler.
+inline constexpr absl::string_view kXlaSchedulerDelayPriority =
+    "scheduler_delay_priority";
+
 // Frontend attribute name for collective cost metadata.
 inline constexpr absl::string_view kXlaCollectiveCostMetadata =
     "collective_cost_metadata";

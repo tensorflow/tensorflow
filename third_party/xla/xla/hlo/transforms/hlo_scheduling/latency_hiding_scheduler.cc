@@ -49,6 +49,7 @@ limitations under the License.
 #include "absl/time/time.h"
 #include "absl/types/span.h"
 #include "re2/re2.h"
+#include "xla/frontend_attributes.h"
 #include "xla/hlo/analysis/alias_info.h"
 #include "xla/hlo/analysis/hlo_alias_analysis.h"
 #include "xla/hlo/analysis/hlo_reachability.h"
@@ -194,7 +195,7 @@ bool HasKeepOriginalSequenceOrderInGroupAttribute(const HloInstruction* instr) {
 }
 
 bool HasForceDelayAttribute(const HloInstruction* instr) {
-  auto attr = instr->get_frontend_attribute("scheduler_hint");
+  auto attr = instr->get_frontend_attribute(frontend::kXlaSchedulerHint);
   return attr.has_value() && attr.value() == "force_delay";
 }
 
