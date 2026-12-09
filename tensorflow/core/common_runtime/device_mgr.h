@@ -69,6 +69,9 @@ class DeviceMgr {
   virtual void ClearContainers(
       absl::Span<const std::string> containers) const = 0;
 
+  // Clears the ResourceMgr of all devices.
+  void ClearResourceMgrs() const;
+
   virtual int NumDeviceType(const std::string& type) const = 0;
 
   virtual int NumDevices() const = 0;

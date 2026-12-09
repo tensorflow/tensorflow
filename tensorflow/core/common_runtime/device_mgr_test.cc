@@ -16,9 +16,14 @@ limitations under the License.
 #include "tensorflow/core/common_runtime/device_mgr.h"
 
 #include <memory>
+#include <string>
+#include <utility>
 #include <vector>
 
 #include "absl/memory/memory.h"
+#include "tensorflow/core/framework/device.h"
+#include "tensorflow/core/framework/resource_base.h"
+#include "tensorflow/core/framework/resource_mgr.h"
 #include "tensorflow/core/lib/core/status.h"
 #include "tensorflow/core/platform/test.h"
 
@@ -60,6 +65,42 @@ TEST(StaticDeviceMgr, SomeCPUDevice) {
   devices.emplace_back(std::move(d2));
   StaticDeviceMgr lm(std::move(devices));
   EXPECT_EQ(lm.HostCPU(), d2_ptr);
+}
+
+TEST(StaticDeviceMgr, ClearResourceMgrs) {
+  class DummyResource : public ResourceBase {
+   public:
+    explicit DummyResource(bool* destroyed) : destroyed_(destroyed) {}
+    ~DummyResource() override { *destroyed_ = true; }
+    std::string DebugString() const override { return "DummyResource"; }
+
+   private:
+    bool* destroyed_;
+  };
+
+  bool d0_destroyed = false;
+  bool d1_destroyed = false;
+  std::unique_ptr<Device> d0(CreateDevice("CPU", "/device:CPU:0"));
+  std::unique_ptr<Device> d1(CreateDevice("GPU", "/device:GPU:0"));
+  Device* d0_ptr = d0.get();
+  Device* d1_ptr = d1.get();
+  std::vector<std::unique_ptr<Device>> devices;
+  devices.emplace_back(std::move(d0));
+  devices.emplace_back(std::move(d1));
+  StaticDeviceMgr dm(std::move(devices));
+
+  ASSERT_TRUE(d0_ptr->resource_manager()
+                  ->Create("c0", "r0", new DummyResource(&d0_destroyed))
+                  .ok());
+  ASSERT_TRUE(d1_ptr->resource_manager()
+                  ->Create("c1", "r1", new DummyResource(&d1_destroyed))
+                  .ok());
+  EXPECT_FALSE(d0_destroyed);
+  EXPECT_FALSE(d1_destroyed);
+
+  dm.ClearResourceMgrs();
+  EXPECT_TRUE(d0_destroyed);
+  EXPECT_TRUE(d1_destroyed);
 }
 
 }  // namespace
