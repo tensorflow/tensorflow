@@ -65,7 +65,7 @@ inline constexpr uint64_t kDurationPhaseBeginBit = 1ULL << 61;
 inline constexpr uint64_t kDurationPhaseEndBit = 1ULL << 62;
 inline constexpr uint64_t kDurationPhaseMask =
     kDurationPhaseBeginBit | kDurationPhaseEndBit;
-inline constexpr uint64_t kDurationValueMask = ~kDurationPhaseMask;
+inline constexpr uint64_t kDurationValueMask = kDurationPhaseBeginBit - 1;
 
 // Helper adapter for vector columns that provides .Reserve() in addition
 // to .reserve() for source compatibility.
@@ -359,12 +359,18 @@ struct SparseColumn {
   // last value added for any duplicate `event_index`) when out-of-order
   // additions occurred. No-op on the common monotonic fast path.
   void SortAndDeduplicate() {
-    if (ABSL_PREDICT_TRUE(!needs_sort)) return;
+    if (ABSL_PREDICT_TRUE(!needs_sort)) {
+      return;
+    }
     needs_sort = false;
     const size_t n = event_indices.size();
-    if (n <= 1) return;
+    if (n <= 1) {
+      return;
+    }
     std::vector<size_t> order(n);
-    for (size_t i = 0; i < n; ++i) order[i] = i;
+    for (size_t i = 0; i < n; ++i) {
+      order[i] = i;
+    }
     absl::c_stable_sort(order, [this](size_t a, size_t b) {
       return event_indices[a] < event_indices[b];
     });
@@ -570,15 +576,21 @@ struct XStatColumn {
     if (std::holds_alternative<SparseStringColumn>(values) &&
         !ref_ids.empty()) {
       auto& col = std::get<SparseStringColumn>(values);
-      if (ABSL_PREDICT_TRUE(!col.needs_sort)) return;
+      if (ABSL_PREDICT_TRUE(!col.needs_sort)) {
+        return;
+      }
       col.needs_sort = false;
       const size_t n = col.event_indices.size();
-      if (n <= 1) return;
+      if (n <= 1) {
+        return;
+      }
       if (ref_ids.size() < n) {
         ref_ids.resize(n, kStrValueTag);
       }
       std::vector<size_t> order(n);
-      for (size_t i = 0; i < n; ++i) order[i] = i;
+      for (size_t i = 0; i < n; ++i) {
+        order[i] = i;
+      }
       absl::c_stable_sort(order, [&col](size_t a, size_t b) {
         return col.event_indices[a] < col.event_indices[b];
       });
@@ -827,14 +839,18 @@ class XChunk {
     return std::get<XChunkStreamHeader>(data_);
   }
   XChunkStreamHeader* mutable_stream_header() {
-    if (!has_stream_header()) data_.emplace<XChunkStreamHeader>();
+    if (!has_stream_header()) {
+      data_.emplace<XChunkStreamHeader>();
+    }
     return &std::get<XChunkStreamHeader>(data_);
   }
 
   bool has_plane() const { return std::holds_alternative<XChunkPlane>(data_); }
   const XChunkPlane& plane() const { return std::get<XChunkPlane>(data_); }
   XChunkPlane* mutable_plane() {
-    if (!has_plane()) data_.emplace<XChunkPlane>();
+    if (!has_plane()) {
+      data_.emplace<XChunkPlane>();
+    }
     return &std::get<XChunkPlane>(data_);
   }
 
@@ -843,14 +859,18 @@ class XChunk {
   }
   const XChunkEvents& events() const { return std::get<XChunkEvents>(data_); }
   XChunkEvents* mutable_events() {
-    if (!has_events()) data_.emplace<XChunkEvents>();
+    if (!has_events()) {
+      data_.emplace<XChunkEvents>();
+    }
     return &std::get<XChunkEvents>(data_);
   }
 
   bool has_end() const { return std::holds_alternative<XChunkEnd>(data_); }
   const XChunkEnd& end() const { return std::get<XChunkEnd>(data_); }
   XChunkEnd* mutable_end() {
-    if (!has_end()) data_.emplace<XChunkEnd>();
+    if (!has_end()) {
+      data_.emplace<XChunkEnd>();
+    }
     return &std::get<XChunkEnd>(data_);
   }
 
@@ -861,7 +881,9 @@ class XChunk {
     return std::get<XChunkPlaneEnd>(data_);
   }
   XChunkPlaneEnd* mutable_plane_end() {
-    if (!has_plane_end()) data_.emplace<XChunkPlaneEnd>();
+    if (!has_plane_end()) {
+      data_.emplace<XChunkPlaneEnd>();
+    }
     return &std::get<XChunkPlaneEnd>(data_);
   }
 
@@ -877,12 +899,16 @@ class XChunk {
         size_t sz = sizeof(XChunkPlane) + p.plane_name_str.size() +
                     p.process_name_str.size();
         sz += p.event_metadata_ids_vec.size() * sizeof(int64_t);
-        for (const auto& s : p.event_names_vec) sz += s.size() + sizeof(s);
+        for (const auto& s : p.event_names_vec) {
+          sz += s.size() + sizeof(s);
+        }
         for (const auto& s : p.event_display_names_vec) {
           sz += s.size() + sizeof(s);
         }
         sz += p.stat_metadata_ids_vec.size() * sizeof(int64_t);
-        for (const auto& s : p.stat_names_vec) sz += s.size() + sizeof(s);
+        for (const auto& s : p.stat_names_vec) {
+          sz += s.size() + sizeof(s);
+        }
         for (const auto& l : p.lines_vec) {
           sz += sizeof(XChunkLine) + l.name_str.size() +
                 l.display_name_str.size();

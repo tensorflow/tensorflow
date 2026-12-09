@@ -95,7 +95,9 @@ struct SpecialStats {
     return num_args == 1 && (arg_uint64.has_value() || arg_double.has_value());
   }
   void MaybeSynthesizeHostFlow(int32_t host_id) {
-    if (host_id < 0 || flow.has_value()) return;
+    if (host_id < 0 || flow.has_value()) {
+      return;
+    }
     if (correlation_id.has_value()) {
       tsl::profiler::XFlow xflow(
           tsl::profiler::XFlow::GetFlowId(host_id, *correlation_id),
@@ -189,9 +191,15 @@ struct EventKey {
   // (offset asc, duration desc, name asc): the trace viewer's event order
   // (TraceEventsComparator), with the original position as a tie-breaker.
   friend bool operator<(const EventKey& a, const EventKey& b) {
-    if (a.offset_ps != b.offset_ps) return a.offset_ps < b.offset_ps;
-    if (a.duration_ps != b.duration_ps) return a.duration_ps > b.duration_ps;
-    if (a.name_rank != b.name_rank) return a.name_rank < b.name_rank;
+    if (a.offset_ps != b.offset_ps) {
+      return a.offset_ps < b.offset_ps;
+    }
+    if (a.duration_ps != b.duration_ps) {
+      return a.duration_ps > b.duration_ps;
+    }
+    if (a.name_rank != b.name_rank) {
+      return a.name_rank < b.name_rank;
+    }
     return a.index < b.index;
   }
 };
@@ -235,7 +243,9 @@ class PlaneChunker {
     // while `num_events` and `num_chunks` add up over the lines.
     LineChunkState state;
     for (const XLine& line : plane_.lines()) {
-      if (line.events_size() == 0) continue;
+      if (line.events_size() == 0) {
+        continue;
+      }
       ChunkLine(state, sink_, line, /*start_chunk_index=*/0,
                 /*line_info=*/std::nullopt, /*is_last_slice=*/true);
       ++stats_.num_lines;
@@ -282,7 +292,9 @@ class PlaneChunker {
     StreamingPlaneChunker::DetachedLine detached;
     detached.line_id = line.id();
     detached.is_last_slice = is_last_slice;
-    if (line.events_size() == 0) return detached;
+    if (line.events_size() == 0) {
+      return detached;
+    }
     LineChunkState state;
     auto collect = [&detached](XChunk&& chunk) {
       detached.chunks.push_back(std::move(chunk));
@@ -374,6 +386,7 @@ class PlaneChunker {
     // Stat metadata table, sorted by id for determinism.
     std::vector<const XStatMetadata*> stat_metadata;
     stat_metadata.reserve(plane_.stat_metadata_size());
+    // NOLINTNEXTLINE(*-custom-deterministic-iteration-order)
     for (const auto& [id, metadata] : plane_.stat_metadata()) {
       stat_metadata.push_back(&metadata);
     }
@@ -401,6 +414,7 @@ class PlaneChunker {
     // Event metadata table, sorted by id for determinism.
     std::vector<const XEventMetadata*> event_metadata;
     event_metadata.reserve(plane_.event_metadata_size());
+    // NOLINTNEXTLINE(*-custom-deterministic-iteration-order)
     for (const auto& [id, metadata] : plane_.event_metadata()) {
       event_metadata.push_back(&metadata);
     }
@@ -433,7 +447,9 @@ class PlaneChunker {
     event_ids_.Build(event_ids);
     // Name ranks: position of each distinct name in name order.
     std::vector<uint32_t> by_name(event_metadata.size());
-    for (uint32_t i = 0; i < by_name.size(); ++i) by_name[i] = i;
+    for (uint32_t i = 0; i < by_name.size(); ++i) {
+      by_name[i] = i;
+    }
     absl::c_sort(by_name, [&](uint32_t a, uint32_t b) {
       return event_metadata[a]->name() < event_metadata[b]->name();
     });
@@ -448,7 +464,9 @@ class PlaneChunker {
 
     if (include_initial_lines) {
       for (const XLine& line : plane_.lines()) {
-        if (line.events_size() == 0) continue;
+        if (line.events_size() == 0) {
+          continue;
+        }
         XChunkLine* out_line = out->add_lines();
         out_line->set_line_id(line.id());
         out_line->set_display_id(line.display_id());
@@ -501,10 +519,14 @@ class PlaneChunker {
           break;
       }
     }
-    if (info.internal) return;
+    if (info.internal) {
+      return;
+    }
     const bool has_type = info.type.has_value();
     auto record_generic_stat = [&]() {
-      if (dense < 0) return;
+      if (dense < 0) {
+        return;
+      }
       if (chunk_index) {
         MaybeAddStat(*state, info, stat, *chunk_index);
       } else if (options_.include_stats && metadata_generic_stats != nullptr) {
@@ -567,7 +589,9 @@ class PlaneChunker {
 
   static bool StatColumnMatchesValueCase(const XStatColumn& column,
                                          XStat::ValueCase value_case) {
-    if (column.event_index().empty()) return true;
+    if (column.event_index().empty()) {
+      return true;
+    }
     switch (value_case) {
       case XStat::kInt64Value:
         return std::holds_alternative<SparseInt64Column>(column.values);
@@ -585,7 +609,9 @@ class PlaneChunker {
 
   void MaybeAddStat(LineChunkState& state, const StatInfo& info,
                     const XStat& stat, uint32_t chunk_index) const {
-    if (!options_.include_stats) return;
+    if (!options_.include_stats) {
+      return;
+    }
     XChunkEvents& current = state.current;
     if (state.stat_column_index.size() != stat_infos_.size()) {
       state.stat_column_index.assign(stat_infos_.size(), -1);
@@ -656,16 +682,22 @@ class PlaneChunker {
          ++index) {
       const XEvent& event = events[index];
       const int32_t dense = event_ids_.Find(event.metadata_id());
-      if (dense < 0 || event_infos_[dense].internal) continue;
+      if (dense < 0 || event_infos_[dense].internal) {
+        continue;
+      }
       keys.push_back({event.offset_ps(), event.duration_ps(),
                       event_infos_[dense].name_rank,
                       static_cast<uint32_t>(dense), index});
     }
-    if (keys.empty() && line_info.has_value()) return;
+    if (keys.empty() && line_info.has_value()) {
+      return;
+    }
     const absl::Time keys_done = absl::Now();
     // Converter output is normally already in order: check before sorting.
     const bool sorted = absl::c_is_sorted(keys);
-    if (!sorted) absl::c_sort(keys);
+    if (!sorted) {
+      absl::c_sort(keys);
+    }
     const absl::Time sort_done = absl::Now();
     const size_t chunks_before = state.num_chunks;
     EmitLine(state, sink, line, counter_line, events, keys, start_chunk_index,
@@ -699,7 +731,8 @@ class PlaneChunker {
       const uint32_t i = state.num_in_chunk++;
       current.add_offset_ps_deltas(key.offset_ps - state.last_offset_ps);
       state.last_offset_ps = key.offset_ps;
-      current.add_duration_ps(key.duration_ps);
+      current.add_duration_ps(std::clamp<int64_t>(
+          key.duration_ps, 0, static_cast<int64_t>(kDurationValueMask)));
       current.add_event_metadata_index(info.dense_index);
 
       SpecialStats specials = info.specials;
@@ -724,7 +757,9 @@ class PlaneChunker {
       if (specials.group_id) {
         current.mutable_group_id()->Add(i, *specials.group_id);
       }
-      if (specials.is_async) current.add_async_event_index(i);
+      if (specials.is_async) {
+        current.add_async_event_index(i);
+      }
       if (specials.step_name) {
         current.mutable_name_override()->Add(i, *specials.step_name);
       }
@@ -896,24 +931,45 @@ ChunkXPlaneStats ChunkXPlane(const XPlane& plane, uint32_t plane_index,
 }
 
 uint32_t TraceViewerProcessId(const XPlane& plane, int host_id,
-                              int* next_custom_plane_index) {
-  const uint32_t base_pid =
-      static_cast<uint32_t>(host_id) * tsl::profiler::kMaxDevicesPerHost;
+                              int* next_custom_plane_index,
+                              int* next_host_threads_plane_index) {
+  const uint32_t base_pid = static_cast<uint32_t>(std::max(0, host_id)) *
+                            tsl::profiler::kMaxDevicesPerHost;
   if (plane.name() == tsl::profiler::kHostThreadsPlaneName) {
     return base_pid + tsl::profiler::kHostThreadsDeviceId;
   }
+  if (absl::StartsWith(plane.name(), tsl::profiler::kHostThreadsPlaneName)) {
+    const int sub_index = next_host_threads_plane_index != nullptr
+                              ? (*next_host_threads_plane_index)++
+                              : 0;
+    DCHECK_GE(sub_index, 0);
+    const uint32_t sub_pid =
+        std::min<uint32_t>(tsl::profiler::kHostThreadsDeviceId + 1 +
+                               static_cast<uint32_t>(std::max(0, sub_index)),
+                           tsl::profiler::kMaxDevicesPerHost - 2);
+    return base_pid + sub_pid;
+  }
+  if (plane.name() == tsl::profiler::kHostCpusPlaneName) {
+    return base_pid + (tsl::profiler::kMaxDevicesPerHost - 1);
+  }
+  if (plane.name() == tsl::profiler::kMetadataPlaneName) {
+    return base_pid;
+  }
   if (absl::StartsWith(plane.name(), tsl::profiler::kCustomPlanePrefix)) {
-    const int custom_index = (*next_custom_plane_index)++;
+    const int custom_index =
+        next_custom_plane_index != nullptr ? (*next_custom_plane_index)++ : 0;
     DCHECK_GE(custom_index, 0);
-    const uint32_t custom_pid = std::min<uint32_t>(
-        tsl::profiler::kFirstCustomPlaneDeviceId + custom_index,
-        tsl::profiler::kLastCustomPlaneDeviceId);
+    const uint32_t custom_pid =
+        std::min<uint32_t>(tsl::profiler::kFirstCustomPlaneDeviceId +
+                               static_cast<uint32_t>(std::max(0, custom_index)),
+                           tsl::profiler::kLastCustomPlaneDeviceId);
     return base_pid + custom_pid;
   }
-  DCHECK_GE(plane.id(), 0);
-  const uint32_t device_pid = std::min<uint32_t>(
-      tsl::profiler::kFirstDeviceId + static_cast<uint32_t>(plane.id()),
-      tsl::profiler::kLastDeviceId);
+  const uint64_t clamped_id =
+      static_cast<uint64_t>(std::max<int64_t>(0, plane.id()));
+  const uint32_t device_pid = static_cast<uint32_t>(std::min<uint64_t>(
+      static_cast<uint64_t>(tsl::profiler::kFirstDeviceId) + clamped_id,
+      static_cast<uint64_t>(tsl::profiler::kLastDeviceId)));
   return base_pid + device_pid;
 }
 
@@ -936,13 +992,45 @@ void StreamXSpaceToXChunks(const XSpace& space, absl::string_view hostname,
   }
   sink(std::move(header));
 
+  // Precompute subprocess host threads PIDs in deterministic name order so
+  // `/host:CPU [pid]` planes map consistently regardless of XSpace plane order.
+  std::vector<const XPlane*> subprocess_host_planes;
+  for (const XPlane& plane : space.planes()) {
+    if (plane.lines_size() == 0 ||
+        plane.name() == tsl::profiler::kMetadataPlaneName) {
+      continue;
+    }
+    if (plane.name() != tsl::profiler::kHostThreadsPlaneName &&
+        absl::StartsWith(plane.name(), tsl::profiler::kHostThreadsPlaneName)) {
+      subprocess_host_planes.push_back(&plane);
+    }
+  }
+  absl::c_sort(subprocess_host_planes, [](const XPlane* a, const XPlane* b) {
+    return a->name() < b->name();
+  });
+  absl::flat_hash_map<const XPlane*, uint32_t> subprocess_pids;
+  subprocess_pids.reserve(subprocess_host_planes.size());
+  int next_host_threads_plane_index = 0;
+  for (const XPlane* plane : subprocess_host_planes) {
+    subprocess_pids.emplace(
+        plane, TraceViewerProcessId(*plane, host_id, nullptr,
+                                    &next_host_threads_plane_index));
+  }
+
   uint64_t num_events = 0;
   uint32_t num_planes = 0;
   int next_custom_plane_index = 0;
   for (const XPlane& plane : space.planes()) {
-    if (plane.lines_size() == 0) continue;
-    const uint32_t pid =
-        TraceViewerProcessId(plane, host_id, &next_custom_plane_index);
+    if (plane.lines_size() == 0 ||
+        plane.name() == tsl::profiler::kMetadataPlaneName) {
+      continue;
+    }
+    uint32_t pid = 0;
+    if (auto it = subprocess_pids.find(&plane); it != subprocess_pids.end()) {
+      pid = it->second;
+    } else {
+      pid = TraceViewerProcessId(plane, host_id, &next_custom_plane_index);
+    }
     ChunkXPlaneStats stats =
         ChunkXPlane(plane, num_planes, pid,
                     absl::StrCat(hostname, " ", plane.name()), options, sink);
@@ -961,11 +1049,18 @@ namespace {
 int64_t GetOrCreateSpecialStatId(XPlane* out_plane,
                                  absl::string_view stat_name) {
   int64_t max_id = 0;
+  // NOLINTNEXTLINE(*-custom-deterministic-iteration-order)
   for (const auto& [id, meta] : out_plane->stat_metadata()) {
-    if (meta.name() == stat_name) return id;
-    if (id >= max_id) max_id = id + 1;
+    if (meta.name() == stat_name) {
+      return id;
+    }
+    if (id >= max_id) {
+      max_id = id + 1;
+    }
   }
-  if (max_id == 0) max_id = 1;
+  if (max_id == 0) {
+    max_id = 1;
+  }
   XStatMetadata& meta = (*out_plane->mutable_stat_metadata())[max_id];
   meta.set_id(max_id);
   meta.set_name(std::string(stat_name));
@@ -974,7 +1069,9 @@ int64_t GetOrCreateSpecialStatId(XPlane* out_plane,
 
 XLine* FindOrAddLine(XPlane* out_plane, int64_t line_id) {
   for (XLine& line : *out_plane->mutable_lines()) {
-    if (line.id() == line_id) return &line;
+    if (line.id() == line_id) {
+      return &line;
+    }
   }
   XLine* line = out_plane->add_lines();
   line->set_id(line_id);
@@ -983,13 +1080,21 @@ XLine* FindOrAddLine(XPlane* out_plane, int64_t line_id) {
 
 void ApplyLineInfo(const XChunkLine& info, XLine* line) {
   line->set_id(info.line_id());
-  if (info.display_id() != 0) line->set_display_id(info.display_id());
-  if (!info.name().empty()) line->set_name(std::string(info.name()));
+  if (info.display_id() != 0) {
+    line->set_display_id(info.display_id());
+  }
+  if (!info.name().empty()) {
+    line->set_name(std::string(info.name()));
+  }
   if (!info.display_name().empty()) {
     line->set_display_name(std::string(info.display_name()));
   }
-  if (info.timestamp_ns() != 0) line->set_timestamp_ns(info.timestamp_ns());
-  if (info.duration_ps() != 0) line->set_duration_ps(info.duration_ps());
+  if (info.timestamp_ns() != 0) {
+    line->set_timestamp_ns(info.timestamp_ns());
+  }
+  if (info.duration_ps() != 0) {
+    line->set_duration_ps(info.duration_ps());
+  }
 }
 
 template <typename ColT, typename SetFn>
@@ -1000,7 +1105,9 @@ void AppendSparseStats(const ColT& col, int base_idx, uint32_t num_events,
   const size_t n = std::min(col.event_indices.size(), col.value_items.size());
   for (size_t k = 0; k < n; ++k) {
     const uint32_t ev_idx = col.event_index(k);
-    if (ABSL_PREDICT_FALSE(ev_idx >= num_events)) continue;
+    if (ABSL_PREDICT_FALSE(ev_idx >= num_events)) {
+      continue;
+    }
     XStat* st = (*proto_events)[base_idx + ev_idx].add_stats();
     st->set_metadata_id(stat_id);
     set_fn(st, col.values(k));
@@ -1016,7 +1123,9 @@ void AppendXChunkToXPlaneImpl(const XChunk& chunk,
                               GetOrCreateStatIdFn&& get_or_create_stat_id,
                               RegisterStatMetaFn&& register_stat_meta,
                               RegisterEventMetaFn&& register_event_meta) {
-  if (out_plane == nullptr) return;
+  if (out_plane == nullptr) {
+    return;
+  }
   if (chunk.has_plane()) {
     const XChunkPlane& p = chunk.plane();
     out_plane->set_id(p.plane_id());
@@ -1058,9 +1167,13 @@ void AppendXChunkToXPlaneImpl(const XChunk& chunk,
     return;
   }
 
-  if (!chunk.has_events()) return;
+  if (!chunk.has_events()) {
+    return;
+  }
   const XChunkEvents& evs = chunk.events();
-  if (evs.num_events() == 0 && !evs.line_info.has_value()) return;
+  if (evs.num_events() == 0 && !evs.line_info.has_value()) {
+    return;
+  }
 
   XLine* line = find_or_add_line(evs.line_id());
   if (evs.line_info.has_value()) {
@@ -1069,7 +1182,9 @@ void AppendXChunkToXPlaneImpl(const XChunk& chunk,
   const uint32_t num_events = static_cast<uint32_t>(std::min<size_t>(
       {static_cast<size_t>(evs.num_events()), evs.offset_ps_deltas_size(),
        evs.duration_ps_size(), evs.event_metadata_index_size()}));
-  if (num_events == 0) return;
+  if (num_events == 0) {
+    return;
+  }
 
   auto* proto_events = line->mutable_events();
   const int base_idx = proto_events->size();
@@ -1082,7 +1197,9 @@ void AppendXChunkToXPlaneImpl(const XChunk& chunk,
     offset_ps += evs.offset_ps_deltas(i);
     XEvent* ev = proto_events->Add();
     ev->set_offset_ps(offset_ps);
-    const uint64_t raw_dur = static_cast<uint64_t>(evs.duration_ps(i));
+    const int64_t raw_dur_signed = evs.duration_ps(i);
+    const uint64_t raw_dur =
+        raw_dur_signed < 0 ? 0ULL : static_cast<uint64_t>(raw_dur_signed);
     ev->set_duration_ps(static_cast<int64_t>(raw_dur & kDurationValueMask));
     const uint32_t dense_meta_idx = evs.event_metadata_index(i);
     const int64_t meta_id =
@@ -1121,26 +1238,27 @@ void AppendXChunkToXPlaneImpl(const XChunk& chunk,
           std::min(col.event_indices.size(), col.value_items.size());
       for (size_t k = 0; k < n; ++k) {
         const uint32_t ev_idx = col.event_index(k);
-        if (ABSL_PREDICT_FALSE(ev_idx >= num_events)) continue;
+        if (ABSL_PREDICT_FALSE(ev_idx >= num_events)) {
+          continue;
+        }
         XStat* st = (*proto_events)[base_idx + ev_idx].add_stats();
         st->set_metadata_id(stat_id);
         if (scol.has_ref_id(k)) {
           int64_t ref_id = static_cast<int64_t>(scol.ref_id(k));
           const std::string& resolved_str = col.values(k);
-          if (!resolved_str.empty()) {
-            auto* stat_metas = out_plane->mutable_stat_metadata();
-            auto [it, inserted] =
-                stat_metas->try_emplace(ref_id, XStatMetadata());
-            if (inserted) {
-              it->second.set_id(ref_id);
-              it->second.set_name(resolved_str);
-              register_stat_meta(ref_id, resolved_str);
-            } else if (it->second.name().empty()) {
-              it->second.set_name(resolved_str);
-              register_stat_meta(ref_id, resolved_str);
-            } else if (it->second.name() != resolved_str) {
-              ref_id = get_or_create_stat_id(resolved_str);
-            }
+          auto* stat_metas = out_plane->mutable_stat_metadata();
+          auto [it, inserted] =
+              stat_metas->try_emplace(ref_id, XStatMetadata());
+          if (inserted) {
+            it->second.set_id(ref_id);
+            it->second.set_name(resolved_str);
+            register_stat_meta(ref_id, resolved_str);
+          } else if (it->second.name().empty() && !resolved_str.empty()) {
+            it->second.set_name(resolved_str);
+            register_stat_meta(ref_id, resolved_str);
+          } else if (!resolved_str.empty() &&
+                     it->second.name() != resolved_str) {
+            ref_id = get_or_create_stat_id(resolved_str);
           }
           st->set_ref_value(static_cast<uint64_t>(ref_id));
         } else if (scol.is_bytes(k)) {
@@ -1170,7 +1288,9 @@ void AppendXChunkToXPlaneImpl(const XChunk& chunk,
         tsl::profiler::GetStatTypeStr(StatType::kIsAsync));
     for (int k = 0; k < evs.async_event_index_size(); ++k) {
       const uint32_t ev_idx = evs.async_event_index(k);
-      if (ABSL_PREDICT_FALSE(ev_idx >= num_events)) continue;
+      if (ABSL_PREDICT_FALSE(ev_idx >= num_events)) {
+        continue;
+      }
       XStat* st = (*proto_events)[base_idx + ev_idx].add_stats();
       st->set_metadata_id(stat_id);
       st->set_int64_value(1);
@@ -1219,13 +1339,17 @@ void AppendXChunkToXPlane(const XChunk& chunk,
 XChunkToXPlaneConverter::XChunkToXPlaneConverter(
     XPlane* absl_nullable out_plane)
     : out_plane_(out_plane) {
-  if (out_plane == nullptr) return;
+  if (out_plane == nullptr) {
+    return;
+  }
   for (XLine& line : *out_plane->mutable_lines()) {
     lines_by_id_[line.id()] = &line;
   }
+  // NOLINTNEXTLINE(*-custom-deterministic-iteration-order)
   for (const auto& [id, meta] : out_plane->stat_metadata()) {
     RegisterStatMetadata(id, meta.name());
   }
+  // NOLINTNEXTLINE(*-custom-deterministic-iteration-order)
   for (const auto& [id, _] : out_plane->event_metadata()) {
     RegisterEventMetadataId(id);
   }
@@ -1233,20 +1357,26 @@ XChunkToXPlaneConverter::XChunkToXPlaneConverter(
 
 void XChunkToXPlaneConverter::RegisterStatMetadata(int64_t id,
                                                    absl::string_view name) {
-  if (id >= next_stat_id_) next_stat_id_ = id + 1;
+  if (id >= next_stat_id_) {
+    next_stat_id_ = id + 1;
+  }
   if (!name.empty()) {
     stat_ids_by_name_.try_emplace(name, id);
   }
 }
 
 void XChunkToXPlaneConverter::RegisterEventMetadataId(int64_t id) {
-  if (id >= next_event_id_) next_event_id_ = id + 1;
+  if (id >= next_event_id_) {
+    next_event_id_ = id + 1;
+  }
 }
 
 int64_t XChunkToXPlaneConverter::GetOrCreateSpecialStatId(
     absl::string_view stat_name) {
   auto it = stat_ids_by_name_.find(stat_name);
-  if (it != stat_ids_by_name_.end()) return it->second;
+  if (it != stat_ids_by_name_.end()) {
+    return it->second;
+  }
   auto* stat_metas = out_plane_->mutable_stat_metadata();
   while (stat_metas->contains(next_stat_id_)) {
     ++next_stat_id_;
@@ -1261,7 +1391,9 @@ int64_t XChunkToXPlaneConverter::GetOrCreateSpecialStatId(
 
 XLine* XChunkToXPlaneConverter::FindOrAddLine(int64_t line_id) {
   auto [it, inserted] = lines_by_id_.try_emplace(line_id, nullptr);
-  if (!inserted) return it->second;
+  if (!inserted) {
+    return it->second;
+  }
   XLine* line = out_plane_->add_lines();
   line->set_id(line_id);
   it->second = line;
@@ -1287,12 +1419,14 @@ void XChunkToXPlaneConverter::Consume(const XChunk& chunk) {
     for (int64_t id : current_plane_.event_metadata_ids()) {
       RegisterEventMetadataId(id);
     }
-    const size_t num_stat_metas =
-        std::min(current_plane_.stat_metadata_ids().size(),
-                 current_plane_.stat_names_size());
-    for (size_t i = 0; i < num_stat_metas; ++i) {
-      RegisterStatMetadata(current_plane_.stat_metadata_ids(i),
-                           current_plane_.stat_names(i));
+    if (out_plane_ == nullptr) {
+      const size_t num_stat_metas =
+          std::min(current_plane_.stat_metadata_ids().size(),
+                   current_plane_.stat_names_size());
+      for (size_t i = 0; i < num_stat_metas; ++i) {
+        RegisterStatMetadata(current_plane_.stat_metadata_ids(i),
+                             current_plane_.stat_names(i));
+      }
     }
   } else if (chunk.has_events()) {
     const XChunkEvents& evs = chunk.events();
@@ -1338,7 +1472,6 @@ void XChunkToXPlaneConverter::Consume(const XChunk& chunk) {
         }
         stat_id = next_stat_id_;
       }
-      RegisterStatMetadata(stat_id, evs.new_stat_names_vec[i]);
       current_plane_.AddStatMetadata(stat_id, evs.new_stat_names_vec[i]);
       if (out_plane_ != nullptr) {
         XStatMetadata& m = (*out_plane_->mutable_stat_metadata())[stat_id];
@@ -1346,6 +1479,9 @@ void XChunkToXPlaneConverter::Consume(const XChunk& chunk) {
         if (m.name().empty() && !evs.new_stat_names_vec[i].empty()) {
           m.set_name(evs.new_stat_names_vec[i]);
         }
+        RegisterStatMetadata(stat_id, m.name());
+      } else {
+        RegisterStatMetadata(stat_id, evs.new_stat_names_vec[i]);
       }
     }
   }
@@ -1359,12 +1495,14 @@ void XChunkToXPlaneConverter::Consume(XChunk&& chunk) {
     for (int64_t id : current_plane_.event_metadata_ids()) {
       RegisterEventMetadataId(id);
     }
-    const size_t num_stat_metas =
-        std::min(current_plane_.stat_metadata_ids().size(),
-                 current_plane_.stat_names_size());
-    for (size_t i = 0; i < num_stat_metas; ++i) {
-      RegisterStatMetadata(current_plane_.stat_metadata_ids(i),
-                           current_plane_.stat_names(i));
+    if (out_plane_ == nullptr) {
+      const size_t num_stat_metas =
+          std::min(current_plane_.stat_metadata_ids().size(),
+                   current_plane_.stat_names_size());
+      for (size_t i = 0; i < num_stat_metas; ++i) {
+        RegisterStatMetadata(current_plane_.stat_metadata_ids(i),
+                             current_plane_.stat_names(i));
+      }
     }
     return;
   }

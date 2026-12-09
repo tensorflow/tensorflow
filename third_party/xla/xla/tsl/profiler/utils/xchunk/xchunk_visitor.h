@@ -23,16 +23,43 @@ limitations under the License.
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <utility>
 
 #include "absl/container/flat_hash_map.h"
 #include "absl/strings/string_view.h"
-#include "xla/tsl/profiler/utils/math_utils.h"
 #include "xla/tsl/profiler/utils/xchunk/xchunk.h"
 #include "xla/tsl/profiler/utils/xplane_schema.h"
 
 namespace tsl::profiler::xchunk {
+
+// Converts nanoseconds to picoseconds, saturating on `int64_t` overflow.
+inline int64_t SaturateNanoToPico(int64_t ts_ns) {
+  constexpr int64_t kMaxNs = std::numeric_limits<int64_t>::max() / 1000;
+  constexpr int64_t kMinNs = std::numeric_limits<int64_t>::min() / 1000;
+  if (ts_ns > kMaxNs) {
+    return std::numeric_limits<int64_t>::max();
+  }
+  if (ts_ns < kMinNs) {
+    return std::numeric_limits<int64_t>::min();
+  }
+  return ts_ns * 1000;
+}
+
+namespace internal {
+
+inline int64_t SaturatingAddInt64(int64_t a, int64_t b) {
+  if (b > 0 && a > std::numeric_limits<int64_t>::max() - b) {
+    return std::numeric_limits<int64_t>::max();
+  }
+  if (b < 0 && a < std::numeric_limits<int64_t>::min() - b) {
+    return std::numeric_limits<int64_t>::min();
+  }
+  return a + b;
+}
+
+}  // namespace internal
 
 // Mirrors tsl::profiler::XLineVisitor.
 class XChunkLineVisitor {
@@ -85,7 +112,9 @@ class XChunkPlaneVisitor {
 
   std::optional<XChunkLineVisitor> GetLine(int64_t line_id) const {
     auto it = lines_by_id_.find(line_id);
-    if (it == lines_by_id_.end()) return std::nullopt;
+    if (it == lines_by_id_.end()) {
+      return std::nullopt;
+    }
     return XChunkLineVisitor(it->second);
   }
 
@@ -132,7 +161,7 @@ struct XChunkEventVisitor {
   uint32_t metadata_index = 0;
   int64_t offset_ps = 0;
   int64_t duration_ps = 0;
-  std::optional<tsl::profiler::XFlow> flow;
+  std::optional<XFlow> flow;
   std::optional<int64_t> group_id;
   bool is_async = false;
   std::optional<absl::string_view> name_override;
@@ -149,14 +178,37 @@ struct XChunkEventVisitor {
   // The name the trace viewer shows: the kStepName override if present,
   // otherwise the display name, otherwise the name.
   absl::string_view TraceViewerName() const {
-    if (name_override.has_value()) return *name_override;
+    if (name_override.has_value()) {
+      return *name_override;
+    }
     return HasDisplayName() ? DisplayName() : Name();
   }
 
   int64_t OffsetPs() const { return offset_ps; }
-  int64_t TimestampPs() const { return line_base_ps + offset_ps; }
-  int64_t DurationPs() const { return duration_ps; }
-  int64_t EndTimestampPs() const { return TimestampPs() + duration_ps; }
+  int64_t TimestampPs() const {
+    return internal::SaturatingAddInt64(line_base_ps, offset_ps);
+  }
+  int64_t DurationPs() const {
+    if (duration_ps < 0) {
+      return 0;
+    }
+    return static_cast<int64_t>(static_cast<uint64_t>(duration_ps) &
+                                kDurationValueMask);
+  }
+  uint64_t RawDurationPs() const {
+    return duration_ps < 0 ? 0ULL : static_cast<uint64_t>(duration_ps);
+  }
+  bool IsPhaseBegin() const {
+    return duration_ps >= 0 &&
+           (static_cast<uint64_t>(duration_ps) & kDurationPhaseBeginBit) != 0;
+  }
+  bool IsPhaseEnd() const {
+    return duration_ps >= 0 &&
+           (static_cast<uint64_t>(duration_ps) & kDurationPhaseEndBit) != 0;
+  }
+  int64_t EndTimestampPs() const {
+    return internal::SaturatingAddInt64(TimestampPs(), DurationPs());
+  }
 };
 
 namespace internal {
@@ -204,14 +256,15 @@ void ForEachEvent(const XChunkPlaneVisitor& plane,
   XChunkEventVisitor event;
   event.plane = &plane;
   event.line = &line;
-  event.line_base_ps = tsl::profiler::NanoToPico(line.TimestampNs());
+  event.line_base_ps = SaturateNanoToPico(line.TimestampNs());
   int64_t offset_ps = 0;
   const uint32_t num_events = chunk.num_events();
   if (chunk.flow().empty() && chunk.group_id().empty() &&
       chunk.async_event_index_size() == 0 && chunk.name_override().empty() &&
       chunk.counter_uint64().empty() && chunk.counter_double().empty()) {
     for (uint32_t i = 0; i < num_events; ++i) {
-      offset_ps += chunk.offset_ps_deltas(i);
+      offset_ps =
+          internal::SaturatingAddInt64(offset_ps, chunk.offset_ps_deltas(i));
       event.index = i;
       event.metadata_index = chunk.event_metadata_index(i);
       event.offset_ps = offset_ps;
@@ -229,17 +282,20 @@ void ForEachEvent(const XChunkPlaneVisitor& plane,
   int async_pos = 0;
   const int async_size = chunk.async_event_index_size();
   for (uint32_t i = 0; i < num_events; ++i) {
-    offset_ps += chunk.offset_ps_deltas(i);
+    offset_ps =
+        internal::SaturatingAddInt64(offset_ps, chunk.offset_ps_deltas(i));
     event.index = i;
     event.metadata_index = chunk.event_metadata_index(i);
     event.offset_ps = offset_ps;
     event.duration_ps = chunk.duration_ps(i);
     event.flow.reset();
     if (flow.Advance(i)) {
-      event.flow = tsl::profiler::XFlow::FromStatValue(flow.Value());
+      event.flow = XFlow::FromStatValue(flow.Value());
     }
     event.group_id.reset();
-    if (group_id.Advance(i)) event.group_id = group_id.Value();
+    if (group_id.Advance(i)) {
+      event.group_id = group_id.Value();
+    }
     event.is_async = false;
     if (async_pos < async_size && chunk.async_event_index(async_pos) == i) {
       event.is_async = true;

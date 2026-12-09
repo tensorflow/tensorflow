@@ -137,16 +137,22 @@ class StreamingPlaneChunker {
 };
 
 // Maps an XPlane to the trace viewer process id: device planes get
-// host_id * kMaxDevicesPerHost + kFirstDeviceId + plane.id(), the host plane
-// gets host_id * kMaxDevicesPerHost + kHostThreadsDeviceId, and custom planes
-// get consecutive custom plane PIDs. `next_custom_plane_index` is incremented
-// for every custom plane.
+// host_id * kMaxDevicesPerHost + kFirstDeviceId + plane.id(), the main host
+// plane gets host_id * kMaxDevicesPerHost + kHostThreadsDeviceId, subprocess
+// host planes get host_id * kMaxDevicesPerHost + (702..998), Host CPUs gets
+// host_id * kMaxDevicesPerHost + 999, /host:metadata gets
+// host_id * kMaxDevicesPerHost, and custom planes get consecutive custom plane
+// PIDs. Negative `host_id` and `plane.id()` values clamp to 0.
+// `next_custom_plane_index` and `next_host_threads_plane_index` are incremented
+// when non-null (defaulting to index 0 when null).
 uint32_t TraceViewerProcessId(const tensorflow::profiler::XPlane& plane,
-                              int host_id, int* next_custom_plane_index);
+                              int host_id, int* next_custom_plane_index,
+                              int* next_host_threads_plane_index = nullptr);
 
 // Converts a pre-generated XSpace (e.g. an `.xplane.pb` profile or a
 // fallback in-memory XSpace) into a complete XChunk stream: header, planes
-// with their events, and end marker.
+// with their events, and end marker. Skips `/host:metadata` and empty planes,
+// and assigns subprocess `/host:CPU` planes deterministic PIDs sorted by name.
 // NOTE: The streaming trace viewer fast path does NOT materialize a full
 // XSpace first; it decodes device traces (e.g., TPU device trace buffers)
 // directly into XChunks and streams Riegeli host XLine wire slices

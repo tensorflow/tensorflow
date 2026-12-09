@@ -27,6 +27,7 @@ limitations under the License.
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include "absl/container/flat_hash_map.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
 #include "absl/strings/str_join.h"
@@ -47,15 +48,6 @@ using ::tensorflow::profiler::XPlane;
 using ::tensorflow::profiler::XSpace;
 using ::testing::ElementsAre;
 using ::testing::SizeIs;
-using ::tsl::profiler::StatType;
-using ::tsl::profiler::XEventBuilder;
-using ::tsl::profiler::XEventVisitor;
-using ::tsl::profiler::XFlow;
-using ::tsl::profiler::XLineBuilder;
-using ::tsl::profiler::XLineVisitor;
-using ::tsl::profiler::XPlaneBuilder;
-using ::tsl::profiler::XPlaneVisitor;
-using ::tsl::profiler::XStatVisitor;
 
 constexpr int kHostId = 3;
 
@@ -63,26 +55,23 @@ XSpace BuildTestXSpace() {
   XSpace space;
   XPlaneBuilder plane(space.add_planes());
   plane.SetId(2);
-  plane.SetName(absl::StrCat(tsl::profiler::kTpuPlanePrefix, 2));
-  tsl::profiler::XStatMetadata* flow_stat = plane.GetOrCreateStatMetadata(
-      tsl::profiler::GetStatTypeStr(StatType::kFlow));
-  tsl::profiler::XStatMetadata* group_stat = plane.GetOrCreateStatMetadata(
-      tsl::profiler::GetStatTypeStr(StatType::kGroupId));
-  tsl::profiler::XStatMetadata* step_name_stat = plane.GetOrCreateStatMetadata(
-      tsl::profiler::GetStatTypeStr(StatType::kStepName));
-  tsl::profiler::XStatMetadata* bytes_stat =
-      plane.GetOrCreateStatMetadata("bytes_accessed");
+  plane.SetName(absl::StrCat(kTpuPlanePrefix, 2));
+  XStatMetadata* flow_stat =
+      plane.GetOrCreateStatMetadata(GetStatTypeStr(StatType::kFlow));
+  XStatMetadata* group_stat =
+      plane.GetOrCreateStatMetadata(GetStatTypeStr(StatType::kGroupId));
+  XStatMetadata* step_name_stat =
+      plane.GetOrCreateStatMetadata(GetStatTypeStr(StatType::kStepName));
+  XStatMetadata* bytes_stat = plane.GetOrCreateStatMetadata("bytes_accessed");
 
   XLineBuilder ops = plane.GetOrCreateLine(/*line_id=*/10);
   ops.SetName("XLA Ops");
   ops.SetDisplayId(7);
   ops.SetTimestampNs(1000);
-  tsl::profiler::XEventMetadata* fusion =
-      plane.GetOrCreateEventMetadata("fusion.1");
+  XEventMetadata* fusion = plane.GetOrCreateEventMetadata("fusion.1");
   fusion->set_display_name("%fusion.1 = add(...)");
-  tsl::profiler::XEventMetadata* copy =
-      plane.GetOrCreateEventMetadata("copy.2");
-  tsl::profiler::XEventMetadata* step = plane.GetOrCreateEventMetadata("step");
+  XEventMetadata* copy = plane.GetOrCreateEventMetadata("copy.2");
+  XEventMetadata* step = plane.GetOrCreateEventMetadata("step");
   // Added out of order on purpose: the producer must sort by offset.
   {
     XEventBuilder event = ops.AddEvent(*copy);
@@ -106,12 +95,10 @@ XSpace BuildTestXSpace() {
   }
 
   XLineBuilder counters = plane.GetOrCreateLine(/*line_id=*/11);
-  counters.SetName(tsl::profiler::kCounterEventsLineName);
+  counters.SetName(kCounterEventsLineName);
   counters.SetTimestampNs(1000);
-  tsl::profiler::XEventMetadata* memory =
-      plane.GetOrCreateEventMetadata("memory_usage");
-  tsl::profiler::XStatMetadata* value_stat =
-      plane.GetOrCreateStatMetadata("value");
+  XEventMetadata* memory = plane.GetOrCreateEventMetadata("memory_usage");
+  XStatMetadata* value_stat = plane.GetOrCreateStatMetadata("value");
   for (int i = 0; i < 3; ++i) {
     XEventBuilder event = counters.AddEvent(*memory);
     event.SetOffsetPs(100 * i);
@@ -147,15 +134,15 @@ TEST(XChunkTest, StreamsXSpaceAsChunksInOrder) {
   const XChunkPlane& plane = chunks[1].plane();
   EXPECT_EQ(plane.plane_index(), 0);
   EXPECT_EQ(plane.plane_id(), 2);
-  EXPECT_EQ(plane.process_id(), kHostId * tsl::profiler::kMaxDevicesPerHost +
-                                    tsl::profiler::kFirstDeviceId + 2);
+  EXPECT_EQ(plane.process_id(),
+            kHostId * kMaxDevicesPerHost + kFirstDeviceId + 2);
   EXPECT_EQ(plane.process_name(), "myhost /device:TPU:2");
   ASSERT_THAT(plane.lines(), SizeIs(2));  // the empty line is dropped
   EXPECT_EQ(plane.lines(0).line_id(), 10);
   EXPECT_EQ(plane.lines(0).display_id(), 7);
   EXPECT_EQ(plane.lines(0).name(), "XLA Ops");
   EXPECT_EQ(plane.lines(0).num_events(), 3);
-  EXPECT_EQ(plane.lines(1).name(), tsl::profiler::kCounterEventsLineName);
+  EXPECT_EQ(plane.lines(1).name(), kCounterEventsLineName);
   XChunkPlaneVisitor plane_visitor(&plane);
   EXPECT_EQ(plane_visitor.NumEventMetadata(), 4);
   EXPECT_EQ(plane_visitor.NumStatMetadata(), 0);  // include_stats = false
@@ -218,10 +205,8 @@ TEST(XChunkTest, IncludesGenericStatColumnsWhenEnabled) {
   // ignored.
   XPlane* raw_plane = space.mutable_planes(0);
   XPlaneBuilder builder(raw_plane);
-  tsl::profiler::XStatMetadata* hlo_cat_stat =
-      builder.GetOrCreateStatMetadata("hlo_category");
-  tsl::profiler::XEventMetadata* copy_meta =
-      builder.GetOrCreateEventMetadata("copy.2");
+  XStatMetadata* hlo_cat_stat = builder.GetOrCreateStatMetadata("hlo_category");
+  XEventMetadata* copy_meta = builder.GetOrCreateEventMetadata("copy.2");
   tensorflow::profiler::XStat* meta_stat = copy_meta->add_stats();
   meta_stat->set_metadata_id(hlo_cat_stat->id());
   meta_stat->set_str_value("data_formatting");
@@ -258,12 +243,11 @@ TEST(XChunkTest, StreamingPlaneChunkerEmitsLineSlicesIncrementally) {
   XPlane metadata_plane;
   XPlaneBuilder meta_builder(&metadata_plane);
   meta_builder.SetId(0);
-  meta_builder.SetName(tsl::profiler::kHostThreadsPlaneName);
-  tsl::profiler::XEventMetadata* launch_meta =
+  meta_builder.SetName(kHostThreadsPlaneName);
+  XEventMetadata* launch_meta =
       meta_builder.GetOrCreateEventMetadata("hipLaunchKernel");
-  tsl::profiler::XStatMetadata* corr_meta =
-      meta_builder.GetOrCreateStatMetadata(
-          tsl::profiler::GetStatTypeStr(StatType::kCorrelationId));
+  XStatMetadata* corr_meta = meta_builder.GetOrCreateStatMetadata(
+      GetStatTypeStr(StatType::kCorrelationId));
 
   std::vector<XChunk> chunks;
   XChunkOptions options;
@@ -338,7 +322,9 @@ std::string SparseColumnSignature(const SparseColumn<T>& column) {
 
 // Every field of an XChunkEvents chunk the streaming chunker sets.
 std::string EventsChunkSignature(const XChunk& chunk) {
-  if (!chunk.has_events()) return absl::StrCat("kind=", chunk.kind_case());
+  if (!chunk.has_events()) {
+    return absl::StrCat("kind=", chunk.kind_case());
+  }
   const XChunkEvents& events = chunk.events();
   std::string sig = absl::StrCat(
       "plane=", events.plane_index(), " line=", events.line_id(),
@@ -394,7 +380,9 @@ TEST(XChunkTest, StreamingPlaneChunkerDetachedChunkingMatchesChunkLine) {
                       int64_t first_offset_ps, bool is_last_slice) {
     tensorflow::profiler::XLine* line = lines_plane.add_lines();
     line->set_id(id);
-    if (!name.empty()) line->set_name(name);
+    if (!name.empty()) {
+      line->set_name(name);
+    }
     line->set_timestamp_ns(5000 + id);
     for (int e = 0; e < num_events; ++e) {
       tensorflow::profiler::XEvent* event = line->add_events();
@@ -477,12 +465,16 @@ TEST(XChunkTest, StreamingPlaneChunkerDetachedChunkingMatchesChunkLine) {
   // Chunk in reverse order: the result must not depend on the chunking order.
   std::vector<StreamingPlaneChunker::DetachedLine> chunked(slices.size());
   for (size_t s = slices.size(); s-- > 0;) {
-    if (!headers[s].has_value()) continue;
+    if (!headers[s].has_value()) {
+      continue;
+    }
     chunked[s] = detached.ChunkLineDetached(lines_plane.lines(slices[s].first),
                                             *headers[s], slices[s].second);
   }
   for (size_t s = 0; s < slices.size(); ++s) {
-    if (!headers[s].has_value()) continue;
+    if (!headers[s].has_value()) {
+      continue;
+    }
     detached.EmitDetachedLine(std::move(chunked[s]), actual_sink);
   }
 
@@ -499,7 +491,9 @@ TEST(XChunkTest, StreamingPlaneChunkerDetachedChunkingMatchesChunkLine) {
   // The signatures leave out the typed stat values: compare them directly.
   ASSERT_EQ(actual.size(), expected.size());
   for (size_t i = 0; i < expected.size(); ++i) {
-    if (!expected[i].has_events()) continue;
+    if (!expected[i].has_events()) {
+      continue;
+    }
     ASSERT_TRUE(actual[i].has_events());
     const std::vector<XStatColumn>& lhs = expected[i].events().stats();
     const std::vector<XStatColumn>& rhs = actual[i].events().stats();
@@ -597,13 +591,13 @@ TEST(XChunkTest, VisitorMatchesXPlaneVisitorEventByEvent) {
   XPlaneBuilder builder(space.add_planes());
   builder.SetId(0);
   builder.SetName("/device:TPU:0");
-  tsl::profiler::XStatMetadata* group_stat = builder.GetOrCreateStatMetadata(
-      tsl::profiler::GetStatTypeStr(StatType::kGroupId));
+  XStatMetadata* group_stat =
+      builder.GetOrCreateStatMetadata(GetStatTypeStr(StatType::kGroupId));
   XLineBuilder line_builder = builder.GetOrCreateLine(/*line_id=*/1);
   line_builder.SetName("XLA Ops");
   line_builder.SetTimestampNs(2000);
   for (int i = 0; i < 5; ++i) {
-    tsl::profiler::XEventMetadata* meta =
+    XEventMetadata* meta =
         builder.GetOrCreateEventMetadata(absl::StrCat("op_", i));
     XEventBuilder ev = line_builder.AddEvent(*meta);
     ev.SetOffsetPs(i * 1000);
@@ -613,8 +607,7 @@ TEST(XChunkTest, VisitorMatchesXPlaneVisitorEventByEvent) {
 
   // 1. Collect events via XPlaneVisitor.
   std::vector<std::string> expected;
-  XPlaneVisitor xplane_visitor =
-      tsl::profiler::CreateTfXPlaneVisitor(&space.planes(0));
+  XPlaneVisitor xplane_visitor = CreateTfXPlaneVisitor(&space.planes(0));
   xplane_visitor.ForEachLine([&](const XLineVisitor& xline) {
     xline.ForEachEvent([&](const XEventVisitor& xevent) {
       std::optional<XStatVisitor> group = xevent.GetStat(StatType::kGroupId);
@@ -661,17 +654,17 @@ TEST(XChunkTest, CoversAsyncCountersAndProducerConsumerHostFlows) {
   XPlane plane;
   XPlaneBuilder builder(&plane);
   builder.SetId(0);
-  builder.SetName(tsl::profiler::kHostThreadsPlaneName);
-  auto* async_meta = builder.GetOrCreateStatMetadata(
-      tsl::profiler::GetStatTypeStr(StatType::kIsAsync));
-  auto* prod_type_meta = builder.GetOrCreateStatMetadata(
-      tsl::profiler::GetStatTypeStr(StatType::kProducerType));
-  auto* prod_id_meta = builder.GetOrCreateStatMetadata(
-      tsl::profiler::GetStatTypeStr(StatType::kProducerId));
-  auto* cons_type_meta = builder.GetOrCreateStatMetadata(
-      tsl::profiler::GetStatTypeStr(StatType::kConsumerType));
-  auto* cons_id_meta = builder.GetOrCreateStatMetadata(
-      tsl::profiler::GetStatTypeStr(StatType::kConsumerId));
+  builder.SetName(kHostThreadsPlaneName);
+  auto* async_meta =
+      builder.GetOrCreateStatMetadata(GetStatTypeStr(StatType::kIsAsync));
+  auto* prod_type_meta =
+      builder.GetOrCreateStatMetadata(GetStatTypeStr(StatType::kProducerType));
+  auto* prod_id_meta =
+      builder.GetOrCreateStatMetadata(GetStatTypeStr(StatType::kProducerId));
+  auto* cons_type_meta =
+      builder.GetOrCreateStatMetadata(GetStatTypeStr(StatType::kConsumerType));
+  auto* cons_id_meta =
+      builder.GetOrCreateStatMetadata(GetStatTypeStr(StatType::kConsumerId));
   auto* u64_meta = builder.GetOrCreateStatMetadata("u64_stat");
   auto* dbl_meta = builder.GetOrCreateStatMetadata("dbl_stat");
   auto* ev_meta1 = builder.GetOrCreateEventMetadata("producer_ev");
@@ -679,7 +672,7 @@ TEST(XChunkTest, CoversAsyncCountersAndProducerConsumerHostFlows) {
   auto* ev_meta3 = builder.GetOrCreateEventMetadata("two_numeric_args_ev");
 
   XLineBuilder line = builder.GetOrCreateLine(/*line_id=*/7);
-  line.SetName(tsl::profiler::kCounterEventsLineName);
+  line.SetName(kCounterEventsLineName);
   {
     XEventBuilder ev = line.AddEvent(*ev_meta1);
     ev.SetOffsetPs(100);
@@ -750,19 +743,18 @@ TEST(XChunkTest, XPlaneToXChunkToXPlaneRoundTripPreservesStatsAndMetadata) {
 
   // Explicitly create a stat_metadata entry with ID 0 to verify ref_value = 0
   // is preserved as a kRefValue rather than falling back to kStrValue.
-  tensorflow::profiler::XStatMetadata& ref_zero_meta =
-      (*src_plane.mutable_stat_metadata())[0];
+  XStatMetadata& ref_zero_meta = (*src_plane.mutable_stat_metadata())[0];
   ref_zero_meta.set_id(0);
   ref_zero_meta.set_name("zero_ref_target");
 
-  auto* flow_meta = builder.GetOrCreateStatMetadata(
-      tsl::profiler::GetStatTypeStr(StatType::kFlow));
-  auto* group_meta = builder.GetOrCreateStatMetadata(
-      tsl::profiler::GetStatTypeStr(StatType::kGroupId));
-  auto* async_meta = builder.GetOrCreateStatMetadata(
-      tsl::profiler::GetStatTypeStr(StatType::kIsAsync));
-  auto* step_name_meta = builder.GetOrCreateStatMetadata(
-      tsl::profiler::GetStatTypeStr(StatType::kStepName));
+  auto* flow_meta =
+      builder.GetOrCreateStatMetadata(GetStatTypeStr(StatType::kFlow));
+  auto* group_meta =
+      builder.GetOrCreateStatMetadata(GetStatTypeStr(StatType::kGroupId));
+  auto* async_meta =
+      builder.GetOrCreateStatMetadata(GetStatTypeStr(StatType::kIsAsync));
+  auto* step_name_meta =
+      builder.GetOrCreateStatMetadata(GetStatTypeStr(StatType::kStepName));
   auto* ref_stat_meta = builder.GetOrCreateStatMetadata("ref_stat");
   auto* ref_target_meta = builder.GetOrCreateStatMetadata("nonzero_ref_target");
   auto* bytes_stat_meta = builder.GetOrCreateStatMetadata("proto_bytes_stat");
@@ -810,8 +802,7 @@ TEST(XChunkTest, XPlaneToXChunkToXPlaneRoundTripPreservesStatsAndMetadata) {
   XPlane dst_plane;
   // Pre-populate an existing event_metadata at ID 1 to ensure incremental
   // metadata consumption does not overwrite existing metadata entries.
-  tensorflow::profiler::XEventMetadata& pre_meta =
-      (*dst_plane.mutable_event_metadata())[1];
+  XEventMetadata& pre_meta = (*dst_plane.mutable_event_metadata())[1];
   pre_meta.set_id(1);
   pre_meta.set_name("pre_existing_event");
 
@@ -898,8 +889,8 @@ TEST(XChunkTest, SparseColumnSortsAndDeduplicatesOutOfOrderEntries) {
   SparseInt64Column col;
   col.Add(5, 50);
   col.Add(2, 20);
-  col.Add(2, 25);  // in-place overwrite of back()
-  col.Add(5, 55);  // out-of-order duplicate of index 5
+  col.Add(2, 25);  // in place overwrite of back()
+  col.Add(5, 55);  // out of order duplicate of index 5
   col.Add(1, 10);
   EXPECT_TRUE(col.needs_sort);
   col.SortAndDeduplicate();
@@ -940,8 +931,8 @@ TEST(XChunkTest, AppendXChunkToXPlaneClampsMismatchedAndOutOfBoundsColumns) {
   evs->add_offset_ps_deltas(100);
   evs->add_duration_ps(50);
   evs->add_event_metadata_index(1);
-  evs->mutable_flow()->Add(/*idx=*/99, /*val=*/123);  // Out-of-bounds idx
-  evs->add_async_event_index(99);                     // Out-of-bounds idx
+  evs->mutable_flow()->Add(/*idx=*/99, /*val=*/123);  // Out of bounds idx
+  evs->add_async_event_index(99);                     // Out of bounds idx
   XStatColumn* scol = evs->add_stats();
   scol->set_stat_metadata_index(2);
   scol->AddStr(/*idx=*/99, "oob_str");
@@ -950,6 +941,392 @@ TEST(XChunkTest, AppendXChunkToXPlaneClampsMismatchedAndOutOfBoundsColumns) {
   ASSERT_EQ(dst_plane.lines_size(), 1);
   ASSERT_EQ(dst_plane.lines(0).events_size(), 1);
   EXPECT_EQ(dst_plane.lines(0).events(0).stats_size(), 0);
+}
+
+TEST(XChunkTest, VisitorMasksPhaseBitsAndSaturatesEpochNanoToPico) {
+  XChunkPlane plane;
+  plane.set_plane_index(0);
+  plane.AddEventMetadata(1, "split_op");
+  XChunkLine* line_proto = plane.add_lines();
+  line_proto->set_line_id(1);
+  // Raw Unix epoch timestamp in nanoseconds (~1.79e18 ns); multiplying by
+  // 1000 overflows signed int64_t unless saturated.
+  line_proto->set_timestamp_ns(1790000000000000000LL);
+
+  XChunkPlaneVisitor plane_visitor(&plane);
+  XChunkLineVisitor line_visitor(line_proto);
+
+  XChunkEvents events;
+  events.set_plane_index(0);
+  events.set_line_id(1);
+  events.set_num_events(2);
+  events.add_offset_ps_deltas(500);
+  events.add_offset_ps_deltas(1000);
+  events.add_duration_ps(static_cast<int64_t>(250ULL | kDurationPhaseBeginBit));
+  events.add_duration_ps(static_cast<int64_t>(750ULL | kDurationPhaseEndBit));
+  events.add_event_metadata_index(0);
+  events.add_event_metadata_index(0);
+
+  std::vector<int64_t> durations;
+  std::vector<uint64_t> raw_durations;
+  std::vector<bool> phase_begins;
+  std::vector<bool> phase_ends;
+  std::vector<int64_t> timestamps;
+  std::vector<int64_t> end_timestamps;
+  ForEachEvent(plane_visitor, line_visitor, events,
+               [&](const XChunkEventVisitor& ev) {
+                 durations.push_back(ev.DurationPs());
+                 raw_durations.push_back(ev.RawDurationPs());
+                 phase_begins.push_back(ev.IsPhaseBegin());
+                 phase_ends.push_back(ev.IsPhaseEnd());
+                 timestamps.push_back(ev.TimestampPs());
+                 end_timestamps.push_back(ev.EndTimestampPs());
+               });
+
+  EXPECT_THAT(durations, ElementsAre(250, 750));
+  EXPECT_THAT(raw_durations, ElementsAre(250ULL | kDurationPhaseBeginBit,
+                                         750ULL | kDurationPhaseEndBit));
+  EXPECT_THAT(phase_begins, ElementsAre(true, false));
+  EXPECT_THAT(phase_ends, ElementsAre(false, true));
+  EXPECT_THAT(timestamps, ElementsAre(std::numeric_limits<int64_t>::max(),
+                                      std::numeric_limits<int64_t>::max()));
+  EXPECT_THAT(end_timestamps, ElementsAre(std::numeric_limits<int64_t>::max(),
+                                          std::numeric_limits<int64_t>::max()));
+
+  // Also verify relative timestamps with phase bits return accurate
+  // TimestampPs() and EndTimestampPs().
+  XChunkPlane rel_plane = plane;
+  rel_plane.lines(0).set_timestamp_ns(10);
+  XChunkPlaneVisitor rel_plane_visitor(&rel_plane);
+  XChunkLineVisitor rel_line_visitor(&rel_plane.lines(0));
+  std::vector<int64_t> rel_ends;
+  ForEachEvent(rel_plane_visitor, rel_line_visitor, events,
+               [&](const XChunkEventVisitor& ev) {
+                 rel_ends.push_back(ev.EndTimestampPs());
+               });
+  EXPECT_THAT(rel_ends, ElementsAre(10000 + 500 + 250, 10000 + 1500 + 750));
+
+  // Verify AppendXChunkToXPlane masks phase bits on reconstructed XEvents.
+  XPlane dst_plane;
+  AppendXChunkToXPlane(XChunk(events), &rel_plane, &dst_plane);
+  ASSERT_EQ(dst_plane.lines_size(), 1);
+  ASSERT_EQ(dst_plane.lines(0).events_size(), 2);
+  EXPECT_EQ(dst_plane.lines(0).events(0).duration_ps(), 250);
+  EXPECT_EQ(dst_plane.lines(0).events(1).duration_ps(), 750);
+}
+
+TEST(XChunkTest, AppendXChunkToXPlaneRegistersEmptyRefValueMetadata) {
+  XPlane dst_plane;
+  {
+    XChunkPlane plane;
+    plane.set_plane_index(0);
+    plane.AddEventMetadata(1, "ev");
+    plane.AddStatMetadata(1, "ref_attr");
+    XChunkLine* l = plane.add_lines();
+    l->set_line_id(1);
+
+    XChunkEvents evs;
+    evs.set_plane_index(0);
+    evs.set_line_id(1);
+    evs.set_num_events(1);
+    evs.add_offset_ps_deltas(100);
+    evs.add_duration_ps(50);
+    evs.add_event_metadata_index(0);
+    XStatColumn* scol = evs.add_stats();
+    scol->set_stat_metadata_index(0);
+    // Reference target ID 2 with empty string value, emitted in the same chunk
+    // as a flow stat that allocates a new special stat ID.
+    scol->AddRef(0, /*ref_id=*/2, "");
+    evs.mutable_flow()->Add(0, 42);
+
+    XChunkToXPlaneConverter converter(&dst_plane);
+    converter.Consume(XChunk(plane));
+    converter.Consume(XChunk(evs));
+  }
+
+  ASSERT_TRUE(dst_plane.stat_metadata().find(2) !=
+              dst_plane.stat_metadata().end());
+  EXPECT_EQ(dst_plane.stat_metadata().at(2).name(), "");
+  ASSERT_EQ(dst_plane.lines_size(), 1);
+  ASSERT_EQ(dst_plane.lines(0).events_size(), 1);
+  const auto& stats = dst_plane.lines(0).events(0).stats();
+  ASSERT_EQ(stats.size(), 2);
+  EXPECT_EQ(stats.Get(0).value_case(), tensorflow::profiler::XStat::kRefValue);
+  EXPECT_EQ(stats.Get(0).ref_value(), 2u);
+  const std::string& flow_stat_name =
+      dst_plane.stat_metadata().at(stats.Get(1).metadata_id()).name();
+  EXPECT_EQ(flow_stat_name, GetStatTypeStr(StatType::kFlow));
+  EXPECT_NE(stats.Get(1).metadata_id(), 2);
+}
+
+TEST(XChunkTest,
+     AppendXChunkToXPlaneEmptyRefValueDoesNotOverwriteNamedStatMetadata) {
+  XPlane dst_plane;
+  (*dst_plane.mutable_stat_metadata())[2].set_id(2);
+  (*dst_plane.mutable_stat_metadata())[2].set_name("existing_name");
+
+  XChunkPlane plane;
+  plane.set_plane_index(0);
+  plane.AddEventMetadata(1, "ev");
+  plane.AddStatMetadata(1, "ref_attr");
+  XChunkLine* l = plane.add_lines();
+  l->set_line_id(1);
+
+  XChunkEvents evs;
+  evs.set_plane_index(0);
+  evs.set_line_id(1);
+  evs.set_num_events(1);
+  evs.add_offset_ps_deltas(100);
+  evs.add_duration_ps(50);
+  evs.add_event_metadata_index(0);
+  XStatColumn* scol = evs.add_stats();
+  scol->set_stat_metadata_index(0);
+  scol->AddRef(0, /*ref_id=*/2, "");
+  evs.mutable_flow()->Add(0, 42);
+
+  XChunkToXPlaneConverter converter(&dst_plane);
+  converter.Consume(XChunk(plane));
+  converter.Consume(XChunk(evs));
+
+  EXPECT_EQ(dst_plane.stat_metadata().at(2).name(), "existing_name");
+  ASSERT_EQ(dst_plane.lines_size(), 1);
+  ASSERT_EQ(dst_plane.lines(0).events_size(), 1);
+  const auto& stats = dst_plane.lines(0).events(0).stats();
+  ASSERT_EQ(stats.size(), 2);
+  EXPECT_EQ(stats.Get(0).value_case(), tensorflow::profiler::XStat::kRefValue);
+  EXPECT_EQ(stats.Get(0).ref_value(), 2u);
+  const std::string& flow_stat_name =
+      dst_plane.stat_metadata().at(stats.Get(1).metadata_id()).name();
+  EXPECT_EQ(flow_stat_name, GetStatTypeStr(StatType::kFlow));
+  EXPECT_NE(stats.Get(1).metadata_id(), 2);
+}
+
+TEST(XChunkTest, TraceViewerProcessIdAndStreamXSpaceHandleSubprocessAndMeta) {
+  XSpace space;
+  // 1. Metadata plane (should be skipped in StreamXSpaceToXChunks and not
+  // collide with /device:GPU:0 in TraceViewerProcessId).
+  XPlaneBuilder metadata(space.add_planes());
+  metadata.SetId(0);
+  metadata.SetName(kMetadataPlaneName);
+  metadata.GetOrCreateLine(1).SetName("ignored_meta_line");
+
+  // 2. Device plane with id = 0.
+  XPlaneBuilder gpu0(space.add_planes());
+  gpu0.SetId(0);
+  gpu0.SetName(absl::StrCat(kGpuPlanePrefix, 0));
+  XLineBuilder gpu_line = gpu0.GetOrCreateLine(1);
+  gpu_line.SetName("Stream 1");
+  gpu_line.AddEvent(*gpu0.GetOrCreateEventMetadata("kernel")).SetDurationPs(10);
+
+  // 3. Out of order subprocess /host:CPU planes followed by main /host:CPU.
+  XPlaneBuilder sub200(space.add_planes());
+  sub200.SetId(2);
+  sub200.SetName(absl::StrCat(kHostThreadsPlaneName, " [200]"));
+  sub200.GetOrCreateLine(1)
+      .AddEvent(*sub200.GetOrCreateEventMetadata("sub200"))
+      .SetDurationPs(10);
+
+  XPlaneBuilder sub100(space.add_planes());
+  sub100.SetId(1);
+  sub100.SetName(absl::StrCat(kHostThreadsPlaneName, " [100]"));
+  sub100.GetOrCreateLine(1)
+      .AddEvent(*sub100.GetOrCreateEventMetadata("sub100"))
+      .SetDurationPs(10);
+
+  XPlaneBuilder main_host(space.add_planes());
+  main_host.SetId(0);
+  main_host.SetName(kHostThreadsPlaneName);
+  main_host.GetOrCreateLine(1)
+      .AddEvent(*main_host.GetOrCreateEventMetadata("main_ev"))
+      .SetDurationPs(10);
+
+  // Direct TraceViewerProcessId checks.
+  int next_custom = 0;
+  int next_host_sub = 0;
+  const uint32_t meta_pid =
+      TraceViewerProcessId(space.planes(0), /*host_id=*/0, &next_custom);
+  const uint32_t gpu0_pid =
+      TraceViewerProcessId(space.planes(1), /*host_id=*/0, &next_custom);
+  const uint32_t sub200_pid = TraceViewerProcessId(
+      space.planes(2), /*host_id=*/0, &next_custom, &next_host_sub);
+  const uint32_t sub100_pid = TraceViewerProcessId(
+      space.planes(3), /*host_id=*/0, &next_custom, &next_host_sub);
+  const uint32_t main_pid = TraceViewerProcessId(space.planes(4), /*host_id=*/0,
+                                                 &next_custom, &next_host_sub);
+
+  EXPECT_NE(meta_pid, gpu0_pid);
+  EXPECT_EQ(gpu0_pid, kFirstDeviceId);
+  EXPECT_EQ(main_pid, kHostThreadsDeviceId);
+  EXPECT_EQ(sub200_pid, kHostThreadsDeviceId + 1);
+  EXPECT_EQ(sub100_pid, kHostThreadsDeviceId + 2);
+
+  // Also verify negative plane.id() on /host:metadata and device planes does
+  // not fail or collide.
+  XPlane neg_meta;
+  neg_meta.set_id(-1);
+  neg_meta.set_name(kMetadataPlaneName);
+  EXPECT_EQ(TraceViewerProcessId(neg_meta, /*host_id=*/1, &next_custom),
+            kMaxDevicesPerHost);
+  XPlane neg_gpu;
+  neg_gpu.set_id(-1);
+  neg_gpu.set_name("/device:GPU:0");
+  EXPECT_EQ(TraceViewerProcessId(neg_gpu, /*host_id=*/0, &next_custom),
+            kFirstDeviceId);
+  XPlane max_gpu;
+  max_gpu.set_id(std::numeric_limits<int64_t>::max());
+  max_gpu.set_name("/device:GPU:1");
+  EXPECT_EQ(TraceViewerProcessId(max_gpu, /*host_id=*/0, &next_custom),
+            kLastDeviceId);
+
+  // StreamXSpaceToXChunks checks.
+  absl::flat_hash_map<std::string, uint32_t> pid_by_plane_name;
+  StreamXSpaceToXChunks(
+      space, "host0", /*host_id=*/0, XChunkOptions{}, [&](XChunk&& chunk) {
+        if (chunk.has_plane()) {
+          pid_by_plane_name.emplace(std::string(chunk.plane().plane_name()),
+                                    chunk.plane().process_id());
+        }
+      });
+
+  EXPECT_FALSE(pid_by_plane_name.contains(kMetadataPlaneName));
+  EXPECT_EQ(pid_by_plane_name.at("/device:GPU:0"), kFirstDeviceId);
+  EXPECT_EQ(pid_by_plane_name.at("/host:CPU"), kHostThreadsDeviceId);
+  // Sorted deterministically by name: [100] gets +1, [200] gets +2.
+  EXPECT_EQ(pid_by_plane_name.at("/host:CPU [100]"), kHostThreadsDeviceId + 1);
+  EXPECT_EQ(pid_by_plane_name.at("/host:CPU [200]"), kHostThreadsDeviceId + 2);
+
+  // Verify Host CPUs, null index pointers, negative host_id, and >297 cap.
+  XPlane host_cpus;
+  host_cpus.set_name(kHostCpusPlaneName);
+  EXPECT_EQ(TraceViewerProcessId(host_cpus, /*host_id=*/1, nullptr, nullptr),
+            kMaxDevicesPerHost + (kMaxDevicesPerHost - 1));
+
+  XPlane custom;
+  custom.set_name(absl::StrCat(kCustomPlanePrefix, "my_custom"));
+  EXPECT_EQ(TraceViewerProcessId(custom, /*host_id=*/0, nullptr),
+            kFirstCustomPlaneDeviceId);
+  EXPECT_EQ(
+      TraceViewerProcessId(space.planes(2), /*host_id=*/0, nullptr, nullptr),
+      kHostThreadsDeviceId + 1);
+
+  EXPECT_EQ(TraceViewerProcessId(space.planes(1), /*host_id=*/-1, nullptr),
+            kFirstDeviceId);
+
+  int overflow_sub = 300;
+  EXPECT_EQ(TraceViewerProcessId(space.planes(2), /*host_id=*/0, &next_custom,
+                                 &overflow_sub),
+            kMaxDevicesPerHost - 2);
+  EXPECT_EQ(overflow_sub, 301);
+}
+
+TEST(XChunkTest, DurationValueMaskExcludesBit63AndClampsNegativeDurations) {
+  EXPECT_EQ(kDurationValueMask, (1ULL << 61) - 1);
+  EXPECT_EQ(kDurationValueMask & (1ULL << 63), 0ULL);
+
+  XChunkPlane plane;
+  plane.set_plane_index(0);
+  plane.AddEventMetadata(1, "ev");
+  XChunkLine* l = plane.add_lines();
+  l->set_line_id(1);
+  l->set_timestamp_ns(10);
+
+  XChunkEvents events;
+  events.set_plane_index(0);
+  events.set_line_id(1);
+  events.set_num_events(1);
+  events.add_offset_ps_deltas(500);
+  events.add_duration_ps(-100);
+  events.add_event_metadata_index(0);
+
+  XChunkPlaneVisitor plane_visitor(&plane);
+  XChunkLineVisitor line_visitor(&plane.lines(0));
+  ForEachEvent(plane_visitor, line_visitor, events,
+               [](const XChunkEventVisitor& ev) {
+                 EXPECT_EQ(ev.DurationPs(), 0);
+                 EXPECT_EQ(ev.RawDurationPs(), 0ULL);
+                 EXPECT_FALSE(ev.IsPhaseBegin());
+                 EXPECT_FALSE(ev.IsPhaseEnd());
+                 EXPECT_EQ(ev.EndTimestampPs(), ev.TimestampPs());
+               });
+
+  XPlane dst_plane;
+  AppendXChunkToXPlane(XChunk(events), &plane, &dst_plane);
+  ASSERT_EQ(dst_plane.lines_size(), 1);
+  ASSERT_EQ(dst_plane.lines(0).events_size(), 1);
+  EXPECT_EQ(dst_plane.lines(0).events(0).duration_ps(), 0);
+
+  // Also verify StreamXSpaceToXChunks clamps negative and >61-bit durations.
+  XSpace src_space;
+  XPlane* src_plane = src_space.add_planes();
+  src_plane->set_id(0);
+  src_plane->set_name("src");
+  XPlaneBuilder builder(src_plane);
+  XEventMetadata* ev_meta = builder.GetOrCreateEventMetadata("neg");
+  XLineBuilder line = builder.GetOrCreateLine(1);
+  line.AddEvent(*ev_meta).SetDurationPs(-100);
+  line.AddEvent(*ev_meta).SetDurationPs(
+      static_cast<int64_t>(kDurationPhaseBeginBit) + 42);
+  std::vector<int64_t> emitted_durations;
+  StreamXSpaceToXChunks(src_space, "host", /*host_id=*/0, XChunkOptions{},
+                        [&](XChunk&& chunk) {
+                          if (chunk.has_events()) {
+                            for (int64_t d : chunk.events().duration_ps()) {
+                              emitted_durations.push_back(d);
+                            }
+                          }
+                        });
+  EXPECT_THAT(emitted_durations,
+              ElementsAre(static_cast<int64_t>(kDurationValueMask), 0));
+}
+
+TEST(XChunkTest, ConverterPreservesExistingStatMetadataNameInSync) {
+  auto run_case = [](bool use_rvalue_plane, bool incremental_stat) {
+    XPlane out_plane;
+    out_plane.set_id(0);
+    (*out_plane.mutable_stat_metadata())[5].set_id(5);
+    (*out_plane.mutable_stat_metadata())[5].set_name("existing");
+
+    XChunkToXPlaneConverter converter(&out_plane);
+
+    XChunkPlane plane;
+    plane.set_plane_id(0);
+    plane.AddEventMetadata(1, "ev");
+    if (!incremental_stat) {
+      plane.AddStatMetadata(5, "flow");
+    }
+    if (use_rvalue_plane) {
+      converter.Consume(XChunk(std::move(plane)));
+    } else {
+      converter.Consume(XChunk(plane));
+    }
+
+    XChunkEvents events;
+    events.set_line_id(1);
+    events.set_num_events(1);
+    events.add_offset_ps_deltas(100);
+    events.add_duration_ps(50);
+    events.add_event_metadata_index(0);
+    if (incremental_stat) {
+      events.new_stat_metadata_ids_vec.push_back(5);
+      events.new_stat_names_vec.push_back("flow");
+    }
+    events.mutable_flow()->Add(0, 42);
+
+    converter.Consume(XChunk(events));
+
+    EXPECT_EQ(out_plane.stat_metadata().at(5).name(), "existing");
+    ASSERT_EQ(out_plane.lines_size(), 1);
+    ASSERT_EQ(out_plane.lines(0).events_size(), 1);
+    ASSERT_EQ(out_plane.lines(0).events(0).stats_size(), 1);
+    const int64_t flow_stat_id =
+        out_plane.lines(0).events(0).stats(0).metadata_id();
+    EXPECT_NE(flow_stat_id, 5);
+    EXPECT_EQ(out_plane.stat_metadata().at(flow_stat_id).name(), "flow");
+  };
+
+  run_case(/*use_rvalue_plane=*/false, /*incremental_stat=*/false);
+  run_case(/*use_rvalue_plane=*/true, /*incremental_stat=*/false);
+  run_case(/*use_rvalue_plane=*/false, /*incremental_stat=*/true);
 }
 
 }  // namespace
