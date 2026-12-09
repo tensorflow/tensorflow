@@ -507,6 +507,169 @@ TEST_F(EstimateCubSortScratchSizeTest, NonCudaInvokesFfiInstantiateHandler) {
   EXPECT_EQ(call->shape().tuple_shapes(1).dimensions(0), 4096);
 }
 
+TEST_F(EstimateCubSortScratchSizeTest, RejectsInvalidOutputShape) {
+  const stream_executor::CudaComputeCapability cc(9, 0);
+  for (absl::string_view hlo : {
+           // Empty tuple output shape.
+           absl::string_view(R"(
+             HloModule m
+             ENTRY main {
+               %keys = f32[1000] parameter(0)
+               ROOT %custom-call = () custom-call(%keys),
+                 custom_call_target="xla.gpu.ext.cub_sort_unassigned_scratch_size",
+                 backend_config={"descending":false}
+             })"),
+           // Non-tuple output shape.
+           absl::string_view(R"(
+             HloModule m
+             ENTRY main {
+               %keys = f32[1000] parameter(0)
+               ROOT %custom-call = f32[1000]{0} custom-call(%keys),
+                 custom_call_target="xla.gpu.ext.cub_sort_unassigned_scratch_size",
+                 backend_config={"descending":false}
+             })"),
+           // Tuple arity too small for keys sort (expected 2).
+           absl::string_view(R"(
+             HloModule m
+             ENTRY main {
+               %keys = f32[1000] parameter(0)
+               ROOT %custom-call = (f32[1000]{0}) custom-call(%keys),
+                 custom_call_target="xla.gpu.ext.cub_sort_unassigned_scratch_size",
+                 backend_config={"descending":false}
+             })"),
+           // Tuple arity too large for keys sort (expected 2).
+           absl::string_view(R"(
+             HloModule m
+             ENTRY main {
+               %keys = f32[1000] parameter(0)
+               ROOT %custom-call = (f32[1000]{0}, f32[1000]{0}, u8[1]{0})
+                 custom-call(%keys),
+                 custom_call_target="xla.gpu.ext.cub_sort_unassigned_scratch_size",
+                 backend_config={"descending":false}
+             })"),
+           // Tuple arity too small for pairs sort (expected 3).
+           absl::string_view(R"(
+             HloModule m
+             ENTRY main {
+               %keys = u32[1000] parameter(0)
+               %values = f32[1000] parameter(1)
+               ROOT %custom-call = (u32[1000]{0}, u8[1]{0})
+                 custom-call(%keys, %values),
+                 custom_call_target="xla.gpu.ext.cub_sort_unassigned_scratch_size",
+                 backend_config={"descending":false}
+             })"),
+       }) {
+    SCOPED_TRACE(hlo);
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                         ParseAndReturnVerifiedModule(hlo));
+    EXPECT_THAT(EstimateCubSortScratchSize(
+                    "CUDA", stream_executor::GpuComputeCapability(cc))
+                    .Run(module.get()),
+                StatusIs(absl::StatusCode::kInvalidArgument));
+  }
+}
+
+TEST_F(EstimateCubSortScratchSizeTest, RejectsInvalidOperands) {
+  const stream_executor::CudaComputeCapability cc(9, 0);
+  for (absl::string_view hlo : {
+           // Zero operands.
+           absl::string_view(R"(
+             HloModule m
+             ENTRY main {
+               ROOT %custom-call = (u8[1]{0}) custom-call(),
+                 custom_call_target="xla.gpu.ext.cub_sort_unassigned_scratch_size",
+                 backend_config={"descending":false}
+             })"),
+           // Three operands.
+           absl::string_view(R"(
+             HloModule m
+             ENTRY main {
+               %a = f32[1000] parameter(0)
+               %b = f32[1000] parameter(1)
+               %c = f32[1000] parameter(2)
+               ROOT %custom-call = (f32[1000]{0}, f32[1000]{0}, f32[1000]{0}, u8[1]{0})
+                 custom-call(%a, %b, %c),
+                 custom_call_target="xla.gpu.ext.cub_sort_unassigned_scratch_size",
+                 backend_config={"descending":false}
+             })"),
+           // Non-array key operand.
+           absl::string_view(R"(
+             HloModule m
+             ENTRY main {
+               %keys = (f32[1000]) parameter(0)
+               ROOT %custom-call = ((f32[1000]), u8[1]{0}) custom-call(%keys),
+                 custom_call_target="xla.gpu.ext.cub_sort_unassigned_scratch_size",
+                 backend_config={"descending":false}
+             })"),
+           // Non-array value operand.
+           absl::string_view(R"(
+             HloModule m
+             ENTRY main {
+               %keys = u32[1000] parameter(0)
+               %values = (f32[1000]) parameter(1)
+               ROOT %custom-call = (u32[1000]{0}, (f32[1000]), u8[1]{0})
+                 custom-call(%keys, %values),
+                 custom_call_target="xla.gpu.ext.cub_sort_unassigned_scratch_size",
+                 backend_config={"descending":false}
+             })"),
+       }) {
+    SCOPED_TRACE(hlo);
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                         ParseAndReturnVerifiedModule(hlo));
+    EXPECT_THAT(EstimateCubSortScratchSize(
+                    "CUDA", stream_executor::GpuComputeCapability(cc))
+                    .Run(module.get()),
+                StatusIs(absl::StatusCode::kInvalidArgument));
+  }
+}
+
+absl::StatusOr<std::unique_ptr<int64_t>>
+FakeCubSortKeysNegativeScratchInstantiate(ffi::AnyBuffer,
+                                          ffi::Result<ffi::AnyBuffer>,
+                                          ffi::Result<ffi::BufferR1<U8>>,
+                                          bool /*descending*/,
+                                          int64_t /*batch_size*/) {
+  return std::make_unique<int64_t>(-1);
+}
+
+XLA_FFI_DEFINE_HANDLER(kFakeCubSortKeysNegativeScratchInstantiate,
+                       FakeCubSortKeysNegativeScratchInstantiate,
+                       ffi::Ffi::BindInstantiate()
+                           .Arg<ffi::AnyBuffer>()
+                           .Ret<ffi::AnyBuffer>()
+                           .Ret<ffi::BufferR1<U8>>()
+                           .Attr<bool>("descending")
+                           .Attr<int64_t>("batch_size"));
+
+XLA_FFI_REGISTER_HANDLER(
+    ffi::GetXlaFfiApi(),
+    kCubDeviceRadixSortKeysUnassignedScratchSizeTarget.data(),
+    "TEST_ROCM_NEGATIVE_SCRATCH",
+    {/*instantiate=*/kFakeCubSortKeysNegativeScratchInstantiate,
+     /*prepare=*/nullptr, /*initialize=*/nullptr,
+     /*execute=*/kFakeCubSortDummyExecute});
+
+TEST_F(EstimateCubSortScratchSizeTest,
+       NonCudaNegativeScratchSizeReturnsInvalidArgument) {
+  constexpr absl::string_view kHlo = R"(
+    HloModule m
+    ENTRY main {
+      %keys = f32[4,1000] parameter(0)
+      %custom-call = (f32[4,1000]{1,0}, u8[1]{0})
+        custom-call(%keys),
+        custom_call_target="xla.gpu.ext.cub_sort_unassigned_scratch_size",
+        backend_config={"descending":true}
+      ROOT %t = f32[4,1000]{1,0} get-tuple-element(%custom-call), index=0
+  })";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  const stream_executor::GpuComputeCapability rocm_cc(
+      stream_executor::RocmComputeCapability("gfx942"));
+  EXPECT_THAT(EstimateCubSortScratchSize("TEST_ROCM_NEGATIVE_SCRATCH", rocm_cc)
+                  .Run(module.get()),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
 TEST_F(EstimateCubSortScratchSizeTest,
        NonCudaMissingFfiHandlerReturnsNotFound) {
   constexpr absl::string_view kHlo = R"(

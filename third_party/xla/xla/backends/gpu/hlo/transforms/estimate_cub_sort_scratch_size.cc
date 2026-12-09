@@ -57,7 +57,20 @@ absl::Status CreateCubSortCustomCall(HloCustomCallInstruction* custom_call,
                                      int64_t scratch_size,
                                      absl::string_view ffi_target,
                                      bool descending, int64_t batch_size) {
+  if (scratch_size < 0) {
+    return absl::InvalidArgumentError(absl::StrFormat(
+        "CUB sort scratch size must be non-negative, got %d.", scratch_size));
+  }
   Shape new_shape = custom_call->shape();
+  const int64_t expected_tuple_size = custom_call->operand_count() + 1;
+  if (!new_shape.IsTuple() ||
+      static_cast<int64_t>(new_shape.tuple_shapes().size()) !=
+          expected_tuple_size) {
+    return absl::InvalidArgumentError(absl::StrFormat(
+        "Expected CUB sort custom call output shape to be a tuple of size %d, "
+        "got %s.",
+        expected_tuple_size, new_shape.ToString()));
+  }
   new_shape.mutable_tuple_shapes()->back() =
       ShapeUtil::MakeShape(U8, {scratch_size});
   HloInstruction* new_custom_call =
@@ -97,8 +110,26 @@ absl::Status EstimateCubSortScratchSize::RunOnSortInstruction(
   CHECK_EQ(custom_call->custom_call_target(),
            kCubDeviceRadixSortUnassignedScratchSizeTarget);
 
+  if (custom_call->operand_count() != 1 && custom_call->operand_count() != 2) {
+    return absl::InvalidArgumentError(
+        absl::StrFormat("Expected 1 or 2 operands for %s, got %d.",
+                        kCubDeviceRadixSortUnassignedScratchSizeTarget,
+                        custom_call->operand_count()));
+  }
+
   const Shape& key_shape = custom_call->operand(0)->shape();
+  if (!key_shape.IsArray()) {
+    return absl::InvalidArgumentError(absl::StrFormat(
+        "Expected array key operand for %s, got %s.",
+        kCubDeviceRadixSortUnassignedScratchSizeTarget, key_shape.ToString()));
+  }
   bool is_pairs = custom_call->operand_count() == 2;
+  if (is_pairs && !custom_call->operand(1)->shape().IsArray()) {
+    return absl::InvalidArgumentError(
+        absl::StrFormat("Expected array value operand for %s, got %s.",
+                        kCubDeviceRadixSortUnassignedScratchSizeTarget,
+                        custom_call->operand(1)->shape().ToString()));
+  }
 
   // Read sort direction from SortOptions backend config.
   ABSL_ASSIGN_OR_RETURN(SortOptions sort_options,
