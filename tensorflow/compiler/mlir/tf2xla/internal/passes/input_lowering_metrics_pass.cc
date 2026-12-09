@@ -21,7 +21,6 @@ limitations under the License.
 #include "mlir/Pass/Pass.h"  // from @llvm-project
 #include "mlir/Support/TypeID.h"  // from @llvm-project
 #include "tensorflow/compiler/mlir/tensorflow/ir/tf_ops.h"
-#include "tensorflow/compiler/mlir/tf2xla/transforms/legalization_op_config.h"
 #include "tensorflow/core/lib/monitoring/counter.h"
 
 namespace tensorflow {
@@ -32,6 +31,17 @@ namespace {
 
 using mlir::Operation;
 using mlir::WalkResult;
+
+bool IsDynamicPadderOp(const mlir::TypeID& type_id) {
+  static const llvm::DenseSet<mlir::TypeID>* ops =
+      new llvm::DenseSet<mlir::TypeID>{
+          mlir::TypeID::get<mlir::TF::DynamicPartitionOp>(),
+          mlir::TypeID::get<mlir::TF::UniqueOp>(),
+          mlir::TypeID::get<mlir::TF::WhereOp>(),
+          mlir::TypeID::get<mlir::TF::XlaSetDynamicDimensionSizeOp>(),
+  };
+  return ops->contains(type_id);
+}
 
 #define GEN_PASS_DEF_INPUTLOWERINGMETRICSPASS
 #include "tensorflow/compiler/mlir/tf2xla/internal/passes/lowering_passes.h.inc"
@@ -61,7 +71,7 @@ void InputMetricsLoweringPass::runOnOperation() {
     auto abstractOp = op->getRegisteredInfo();
     if (!abstractOp) return WalkResult::advance();
 
-    if (mlir::hlo::IsDynamicPadderOp(abstractOp->getTypeID())) {
+    if (IsDynamicPadderOp(abstractOp->getTypeID())) {
       has_dynamic_op = true;
       dynamism_op_counter->GetCell(op->getName().getStringRef().str())
           ->IncrementBy(1);
