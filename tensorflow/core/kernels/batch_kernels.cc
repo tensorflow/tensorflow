@@ -173,58 +173,18 @@ class BatchResource : public serving::BatchResourceBase {
   };
 
   static absl::Status Create(bool has_process_batch_function,
-                             int32_t num_batch_threads,
-                             int32_t max_execution_batch_size,
-                             int32_t batch_timeout_micros,
-                             int32_t max_enqueued_batches,
-                             const std::vector<int32_t>& allowed_batch_sizes,
+                             const serving::BatchResourceOptions& options,
                              bool enable_large_batch_splitting,
                              std::unique_ptr<BatchResource>* resource) {
-    return Create(has_process_batch_function, num_batch_threads,
-                  max_execution_batch_size, batch_timeout_micros,
-                  max_enqueued_batches, allowed_batch_sizes,
-                  /*low_priority_max_batch_size=*/0,
-                  /*low_priority_batch_timeout_micros=*/0,
-                  /*low_priority_max_enqueued_batches=*/0,
-                  /*low_priority_allowed_batch_sizes=*/{},
-                  /*mixed_priority_batching_policy=*/
-                  serving::MixedPriorityBatchingPolicy::
-                      kLowPriorityPaddingWithMaxBatchSize,
-                  enable_large_batch_splitting,
-                  /*enable_priority_aware_batch_scheduler=*/false,
-                  /*enable_priority_aware_batch_scheduler_resplit=*/false,
-                  /*enable_batching_task_lazy_cancellation=*/false,
-                  /*batch_padding_policy=*/"PAD_UP",
-                  /*num_warmup_batch_threads=*/0,
-                  /*per_criticality_batch_timeout_micros=*/{}, resource);
-  }
-
-  static absl::Status Create(
-      bool has_process_batch_function, int32_t num_batch_threads,
-      int32_t max_execution_batch_size, int32_t batch_timeout_micros,
-      int32_t max_enqueued_batches,
-      const std::vector<int32_t>& allowed_batch_sizes,
-      int32_t low_priority_max_batch_size,
-      int32_t low_priority_batch_timeout_micros,
-      int32_t low_priority_max_enqueued_batches,
-      const std::vector<int32_t>& low_priority_allowed_batch_sizes,
-      serving::MixedPriorityBatchingPolicy mixed_priority_batching_policy,
-      bool enable_large_batch_splitting,
-      bool enable_priority_aware_batch_scheduler,
-      bool enable_priority_aware_batch_scheduler_resplit,
-      bool enable_batching_task_lazy_cancellation,
-      absl::string_view batch_padding_policy, int32_t num_warmup_batch_threads,
-      const std::vector<int64_t>& per_criticality_batch_timeout_micros,
-      std::unique_ptr<BatchResource>* resource) {
     BatcherT::Options batcher_options;
-    batcher_options.num_batch_threads = num_batch_threads;
-    batcher_options.num_warmup_batch_threads = num_warmup_batch_threads;
-    if (mixed_priority_batching_policy ==
+    batcher_options.num_batch_threads = options.num_batch_threads;
+    batcher_options.num_warmup_batch_threads = options.num_warmup_batch_threads;
+    if (options.mixed_priority_batching_policy ==
         serving::MixedPriorityBatchingPolicy::kPriorityMerge) {
       batcher_options.use_global_scheduler = true;
       batcher_options.rank_queues = true;
     }
-    if (enable_priority_aware_batch_scheduler) {
+    if (options.enable_priority_aware_batch_scheduler) {
       batcher_options.use_global_scheduler = true;
       batcher_options.rank_queues = true;
     }
@@ -241,18 +201,20 @@ class BatchResource : public serving::BatchResourceBase {
     resource->reset(new BatchResource(
         has_process_batch_function, std::move(batcher),
         GetBatcherQueueOptions(
-            num_batch_threads, max_execution_batch_size, batch_timeout_micros,
-            max_enqueued_batches, allowed_batch_sizes,
-            enable_large_batch_splitting,
-            /*disable_padding=*/false, batch_padding_policy,
-            low_priority_max_batch_size, low_priority_batch_timeout_micros,
-            low_priority_max_enqueued_batches, low_priority_allowed_batch_sizes,
-            mixed_priority_batching_policy,
-            enable_priority_aware_batch_scheduler,
-            enable_priority_aware_batch_scheduler_resplit,
-            enable_batching_task_lazy_cancellation,
-            per_criticality_batch_timeout_micros),
-        allowed_batch_sizes));
+            options.num_batch_threads, options.max_batch_size,
+            options.batch_timeout_micros, options.max_enqueued_batches,
+            options.allowed_batch_sizes, enable_large_batch_splitting,
+            /*disable_padding=*/false, options.batch_padding_policy,
+            options.low_priority_max_batch_size,
+            options.low_priority_batch_timeout_micros,
+            options.low_priority_max_enqueued_batches,
+            options.low_priority_allowed_batch_sizes,
+            options.mixed_priority_batching_policy,
+            options.enable_priority_aware_batch_scheduler,
+            options.enable_priority_aware_batch_scheduler_resplit,
+            options.enable_batching_task_lazy_cancellation,
+            options.per_criticality_batch_timeout_micros),
+        options.allowed_batch_sizes));
     return absl::OkStatus();
   }
 
@@ -498,23 +460,39 @@ void BatchFunctionKernel::ComputeAsync(OpKernelContext* c, DoneCallback done) {
   } else {
     creator = [this,
                session_metadata = c->session_metadata()](BatchResource** r) {
+      serving::BatchResourceOptions batch_resource_options{};
       TF_ASSIGN_OR_RETURN(
-          serving::MixedPriorityBatchingPolicy mixed_priority_batching_policy,
+          batch_resource_options.mixed_priority_batching_policy,
           serving::GetMixedPriorityBatchingPolicy(mixed_priority_policy_));
+      batch_resource_options.num_batch_threads = num_batch_threads_;
+      batch_resource_options.max_batch_size = max_batch_size_;
+      batch_resource_options.batch_timeout_micros = batch_timeout_micros_;
+      batch_resource_options.max_enqueued_batches = max_enqueued_batches_;
+      batch_resource_options.allowed_batch_sizes = allowed_batch_sizes_;
+      batch_resource_options.batch_padding_policy = batch_padding_policy_;
+      batch_resource_options.low_priority_max_batch_size =
+          low_priority_max_batch_size_;
+      batch_resource_options.low_priority_batch_timeout_micros =
+          low_priority_batch_timeout_micros_;
+      batch_resource_options.low_priority_max_enqueued_batches =
+          low_priority_max_enqueued_batches_;
+      batch_resource_options.low_priority_allowed_batch_sizes =
+          low_priority_allowed_batch_sizes_;
+      batch_resource_options.enable_priority_aware_batch_scheduler =
+          enable_priority_aware_batch_scheduler_;
+      batch_resource_options.enable_priority_aware_batch_scheduler_resplit =
+          enable_priority_aware_batch_scheduler_resplit_;
+      batch_resource_options.enable_batching_task_lazy_cancellation =
+          enable_batching_task_lazy_cancellation_;
+      batch_resource_options.num_warmup_batch_threads =
+          num_warmup_batch_threads_;
+      batch_resource_options.per_criticality_batch_timeout_micros =
+          per_criticality_batch_timeout_micros_;
 
       std::unique_ptr<BatchResource> new_resource;
       TF_RETURN_IF_ERROR(BatchResource::Create(
-          /*has_process_batch_function=*/true, num_batch_threads_,
-          max_batch_size_, batch_timeout_micros_, max_enqueued_batches_,
-          allowed_batch_sizes_, low_priority_max_batch_size_,
-          low_priority_batch_timeout_micros_,
-          low_priority_max_enqueued_batches_, low_priority_allowed_batch_sizes_,
-          mixed_priority_batching_policy, enable_large_batch_splitting_,
-          enable_priority_aware_batch_scheduler_,
-          enable_priority_aware_batch_scheduler_resplit_,
-          enable_batching_task_lazy_cancellation_, batch_padding_policy_,
-          num_warmup_batch_threads_, per_criticality_batch_timeout_micros_,
-          &new_resource));
+          /*has_process_batch_function=*/true, batch_resource_options,
+          enable_large_batch_splitting_, &new_resource));
       if (session_metadata) {
         new_resource->set_session_metadata(*session_metadata);
       }
@@ -776,11 +754,19 @@ class BatchKernel : public AsyncOpKernel {
     BatchResource* br;
     std::function<absl::Status(BatchResource**)> creator =
         [this](BatchResource** r) {
+          serving::BatchResourceOptions batch_resource_options{};
+          batch_resource_options.num_batch_threads = num_batch_threads_;
+          batch_resource_options.max_batch_size = max_batch_size_;
+          batch_resource_options.batch_timeout_micros = batch_timeout_micros_;
+          batch_resource_options.max_enqueued_batches = max_enqueued_batches_;
+          batch_resource_options.allowed_batch_sizes = allowed_batch_sizes_;
+          batch_resource_options.mixed_priority_batching_policy = serving::
+              MixedPriorityBatchingPolicy::kLowPriorityPaddingWithMaxBatchSize;
+
           std::unique_ptr<BatchResource> new_resource;
           TF_RETURN_IF_ERROR(BatchResource::Create(
-              /*has_process_batch_function=*/false, num_batch_threads_,
-              max_batch_size_, batch_timeout_micros_, max_enqueued_batches_,
-              allowed_batch_sizes_, false, &new_resource));
+              /*has_process_batch_function=*/false, batch_resource_options,
+              /*enable_large_batch_splitting=*/false, &new_resource));
           *r = new_resource.release();
           return absl::OkStatus();
         };
