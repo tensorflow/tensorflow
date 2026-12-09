@@ -2060,9 +2060,11 @@ class GatedDeltaDelegateKernelImpl final : public GatedDeltaDelegateKernel {
 
   TfLiteStatus Prepare(TfLiteContext* context, TfLiteNode* node) override {
     // Lowering pins concrete extents and chunk counts, so rebuild on any input
-    // shape change (and retry after a previously failed rebuild).
+    // shape change (and retry after a previously failed rebuild). Check
+    // `!init_task_` before reading `runtime_` because the background init task
+    // writes `runtime_` concurrently.
     bool rebuild_required =
-        (runtime_ == nullptr && !init_task_) ||
+        (!init_task_ && runtime_ == nullptr) ||
         input_shapes_.size() != input_tensor_indices_.size();
     for (size_t i = 0; !rebuild_required && i < input_tensor_indices_.size();
          ++i) {
