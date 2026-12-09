@@ -817,6 +817,36 @@ TEST(OpVersionTest, VersioningFullyConnectedTest) {
       EXPECT_EQ(GetBuiltinOperatorVersion(fake_op_sig), 17);
     }
   }
+
+  // Static range quantized int8 input with float32 or float16 output is
+  // version 18 for both affine and blockwise weights.
+  for (TfLiteType out_type : {kTfLiteFloat32, kTfLiteFloat16}) {
+    for (TfLiteType weight_type : {kTfLiteInt8, kTfLiteInt4, kTfLiteInt2}) {
+      fully_connected_params = {};
+      fake_op_sig = {
+          .op = BuiltinOperator_FULLY_CONNECTED,
+          .inputs = CreateOpSignatureTensorSpecs(
+              std::vector<TfLiteType>{kTfLiteInt8, weight_type, out_type}),
+          .outputs = CreateOpSignatureTensorSpecs(out_type),
+          .builtin_data = reinterpret_cast<void*>(&fully_connected_params),
+      };
+      EXPECT_EQ(GetBuiltinOperatorVersion(fake_op_sig), 18);
+    }
+    for (TfLiteType weight_type : {kTfLiteInt2, kTfLiteInt4, kTfLiteUInt4,
+                                   kTfLiteInt8, kTfLiteUInt8, kTfLiteInt16}) {
+      fully_connected_params = {};
+      fake_op_sig = {
+          .op = BuiltinOperator_FULLY_CONNECTED,
+          .inputs = CreateOpSignatureTensorSpecs(
+              std::vector<TfLiteType>{kTfLiteInt8, weight_type, out_type}),
+          .outputs = CreateOpSignatureTensorSpecs(out_type),
+          .builtin_data = reinterpret_cast<void*>(&fully_connected_params),
+      };
+      fake_op_sig.ext_options.fully_connected.is_weight_blockwise_quantized =
+          true;
+      EXPECT_EQ(GetBuiltinOperatorVersion(fake_op_sig), 18);
+    }
+  }
 }
 
 TEST(OpVersionTest, VersioningEmbeddingLookupTest) {
@@ -1512,6 +1542,45 @@ TEST(OpVersionTest, VersioningBatchMatMulTest) {
     };
     fake_op_sig.ext_options.batch_matmul.is_rhs_blockwise_quantized = true;
     EXPECT_EQ(GetBuiltinOperatorVersion(fake_op_sig), 5);
+  }
+
+  // Raw int32 output with int8 inputs remains version 2.
+  batch_mat_mul_params = {};
+  fake_op_sig = {
+      .op = BuiltinOperator_BATCH_MATMUL,
+      .inputs = CreateOpSignatureTensorSpecs(
+          std::vector<TfLiteType>{kTfLiteInt8, kTfLiteInt8}),
+      .outputs = CreateOpSignatureTensorSpecs(kTfLiteInt32),
+      .builtin_data = reinterpret_cast<void*>(&batch_mat_mul_params),
+  };
+  EXPECT_EQ(GetBuiltinOperatorVersion(fake_op_sig), 2);
+
+  // Static range quantized int8 LHS with float32 or float16 output is
+  // version 6 for both affine and blockwise RHS.
+  for (TfLiteType out_type : {kTfLiteFloat32, kTfLiteFloat16}) {
+    batch_mat_mul_params = {};
+    fake_op_sig = {
+        .op = BuiltinOperator_BATCH_MATMUL,
+        .inputs = CreateOpSignatureTensorSpecs(
+            std::vector<TfLiteType>{kTfLiteInt8, kTfLiteInt8}),
+        .outputs = CreateOpSignatureTensorSpecs(out_type),
+        .builtin_data = reinterpret_cast<void*>(&batch_mat_mul_params),
+    };
+    EXPECT_EQ(GetBuiltinOperatorVersion(fake_op_sig), 6);
+
+    for (TfLiteType rhs_type : {kTfLiteInt8, kTfLiteUInt8, kTfLiteInt16,
+                                kTfLiteInt4, kTfLiteUInt4, kTfLiteInt2}) {
+      batch_mat_mul_params = {};
+      fake_op_sig = {
+          .op = BuiltinOperator_BATCH_MATMUL,
+          .inputs = CreateOpSignatureTensorSpecs(
+              std::vector<TfLiteType>{kTfLiteInt8, rhs_type}),
+          .outputs = CreateOpSignatureTensorSpecs(out_type),
+          .builtin_data = reinterpret_cast<void*>(&batch_mat_mul_params),
+      };
+      fake_op_sig.ext_options.batch_matmul.is_rhs_blockwise_quantized = true;
+      EXPECT_EQ(GetBuiltinOperatorVersion(fake_op_sig), 6);
+    }
   }
 }
 TEST(OpVersionTest, VersioningSquaredDifferenceTest) {

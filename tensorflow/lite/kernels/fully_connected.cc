@@ -354,6 +354,11 @@ inline TfLiteStatus CheckTypes(TfLiteContext* context,
   const bool is_shuffled =
       is_quantized && (params->weights_format ==
                        kTfLiteFullyConnectedWeightsFormatShuffled4x16Int8);
+  const bool is_int8_to_float =
+      (input->type == kTfLiteInt8) &&
+      ((filter->type == kTfLiteInt8) || (filter->type == kTfLiteInt4) ||
+       (filter->type == kTfLiteInt2)) &&
+      ((output->type == kTfLiteFloat32) || (output->type == kTfLiteFloat16));
 
   // optional bias tensor.
   const bool is_optional_bias_float = !bias || (bias->type == kTfLiteFloat32);
@@ -370,6 +375,9 @@ inline TfLiteStatus CheckTypes(TfLiteContext* context,
       TF_LITE_ENSURE_TYPES_EQ(context, input->type, kTfLiteFloat32);
       TF_LITE_ENSURE_TYPES_EQ(context, output->type, kTfLiteFloat32);
       TF_LITE_ENSURE_EQ(context, is_optional_bias_float, true);
+    } else if (is_int8_to_float) {
+      TF_LITE_ENSURE(context, !bias || bias->type == output->type ||
+                                  bias->type == kTfLiteFloat32);
     } else if (filter->type == kTfLiteInt16) {
       TF_LITE_ENSURE_TYPES_EQ(context, input->type, kTfLiteInt16);
       TF_LITE_ENSURE_TYPES_EQ(context, output->type, kTfLiteInt16);
@@ -614,10 +622,31 @@ TfLiteStatus PrepareImpl(TfLiteContext* context, TfLiteNode* node,
   // parameters set. This is usually done during quantized training.
   if (input->type == kTfLiteUInt8 || input->type == kTfLiteInt8 ||
       input->type == kTfLiteInt16) {
+    const bool is_float_output =
+        output->type == kTfLiteFloat32 || output->type == kTfLiteFloat16;
+    if (is_float_output) {
+      TF_LITE_ENSURE_MSG(
+          context, filter->sparsity == nullptr,
+          "FullyConnected with int8 input and float output does not support "
+          "sparse filters.");
+    }
     // Populate per-channel quantization parameters, if per-channel
     // quantization.
     TF_LITE_ENSURE_EQ(context, input->quantization.type,
                       kTfLiteAffineQuantization);
+    if (is_float_output) {
+      const auto* input_affine =
+          reinterpret_cast<const TfLiteAffineQuantization*>(
+              input->quantization.params);
+      TF_LITE_ENSURE(context, input_affine != nullptr &&
+                                  input_affine->scale != nullptr &&
+                                  input_affine->scale->size == 1 &&
+                                  input->params.scale > 0.0f &&
+                                  std::isfinite(input->params.scale));
+      if (input_affine->zero_point != nullptr) {
+        TF_LITE_ENSURE(context, input_affine->zero_point->size <= 1);
+      }
+    }
     TF_LITE_ENSURE_EQ(context, filter->quantization.type,
                       kTfLiteAffineQuantization);
     const auto* affine_quantization =
@@ -644,27 +673,47 @@ TfLiteStatus PrepareImpl(TfLiteContext* context, TfLiteNode* node,
       TF_LITE_ENSURE_EQ(
           context, per_channel_quantization_size,
           filter->dims->data[affine_quantization->quantized_dimension]);
-      // Populate multiplier and shift using affine quantization.
-      const float input_scale = input->params.scale;
-      const float output_scale = output->params.scale;
-      const float* filter_scales = affine_quantization->scale->data;
-      data->per_channel_output_multiplier.resize(per_channel_quantization_size);
-      data->per_channel_output_shift.resize(per_channel_quantization_size);
-      int32_t* per_channel_multiplier =
-          data->per_channel_output_multiplier.data();
-      int32_t* per_channel_shift = data->per_channel_output_shift.data();
-      for (int i = 0; i < per_channel_quantization_size; ++i) {
-        const float scale = filter_scales[i];
-        const double filter_scale = static_cast<double>(scale);
-        const double effective_output_scale = static_cast<double>(input_scale) *
-                                              filter_scale /
-                                              static_cast<double>(output_scale);
-        int32_t significand;
-        int channel_shift;
-        QuantizeMultiplier(effective_output_scale, &significand,
-                           &channel_shift);
-        per_channel_multiplier[i] = significand;
-        per_channel_shift[i] = channel_shift;
+      if (is_float_output) {
+        for (int i = 0; i < per_channel_quantization_size; ++i) {
+          const float scale = affine_quantization->scale->data[i];
+          TF_LITE_ENSURE(context, scale > 0.0f && std::isfinite(scale));
+        }
+        TF_LITE_ENSURE_MSG(context,
+                           kTfLiteOk == VerifyQuantizationZeroPoint(
+                                            filter, /*expected_value=*/0),
+                           "Unsupported filter quantization zero-point value.");
+      } else {
+        // Populate multiplier and shift using affine quantization.
+        const float input_scale = input->params.scale;
+        const float output_scale = output->params.scale;
+        const float* filter_scales = affine_quantization->scale->data;
+        data->per_channel_output_multiplier.resize(
+            per_channel_quantization_size);
+        data->per_channel_output_shift.resize(per_channel_quantization_size);
+        int32_t* per_channel_multiplier =
+            data->per_channel_output_multiplier.data();
+        int32_t* per_channel_shift = data->per_channel_output_shift.data();
+        for (int i = 0; i < per_channel_quantization_size; ++i) {
+          const float scale = filter_scales[i];
+          const double filter_scale = static_cast<double>(scale);
+          const double effective_output_scale =
+              static_cast<double>(input_scale) * filter_scale /
+              static_cast<double>(output_scale);
+          int32_t significand;
+          int channel_shift;
+          QuantizeMultiplier(effective_output_scale, &significand,
+                             &channel_shift);
+          per_channel_multiplier[i] = significand;
+          per_channel_shift[i] = channel_shift;
+        }
+      }
+    } else if (is_float_output) {
+      TF_LITE_ENSURE_EQ(context, per_channel_quantization_size, 1);
+      const float filter_scale = affine_quantization->scale->data[0];
+      TF_LITE_ENSURE(context,
+                     filter_scale > 0.0f && std::isfinite(filter_scale));
+      if (affine_quantization->zero_point != nullptr) {
+        TF_LITE_ENSURE(context, affine_quantization->zero_point->size <= 1);
       }
     } else {
       // Populate scalar quantization parameters otherwise.
@@ -680,9 +729,20 @@ TfLiteStatus PrepareImpl(TfLiteContext* context, TfLiteNode* node,
       TF_LITE_ENSURE(context, filter->type == kTfLiteUInt8);
     }
 
-    TF_LITE_ENSURE_STATUS(CalculateActivationRangeQuantized(
-        context, params->activation, output, &data->output_activation_min,
-        &data->output_activation_max));
+    if (is_float_output) {
+      TF_LITE_ENSURE_MSG(
+          context,
+          params->activation == kTfLiteActNone ||
+              params->activation == kTfLiteActRelu ||
+              params->activation == kTfLiteActReluN1To1 ||
+              params->activation == kTfLiteActRelu6,
+          "FullyConnected with int8 input and float output only supports "
+          "NONE, RELU, RELU_N1_TO_1 and RELU6 activations.");
+    } else {
+      TF_LITE_ENSURE_STATUS(CalculateActivationRangeQuantized(
+          context, params->activation, output, &data->output_activation_min,
+          &data->output_activation_max));
+    }
   }
   if (input->type == kTfLiteInt16 && output->type == kTfLiteInt16) {
     TF_LITE_ENSURE_EQ(context, input->params.zero_point, 0);
@@ -990,10 +1050,10 @@ TfLiteStatus ParseQuantSpec(TfLiteContext* context,
 // materializes the dequantized filter. Two input / output contracts are
 // supported:
 //
-// * Static range (SRQ): the input and output are int8 with per-tensor affine
-//   quantization. The optional int32 bias carries its own affine scale
-//   (per-tensor or per output channel, zero point 0) since no single filter
-//   scale exists to derive it from.
+// * Static range (SRQ): the input is int8 with per-tensor affine quantization.
+//   The output is either int8 (per-tensor affine; optional int32 bias carries
+//   its own affine scale, per-tensor or per output channel, zero point 0) or
+//   float32 / float16 (optional float bias of the output type or float32).
 // * Dynamic range (DRQ, hybrid): the input and output are float32, or both
 //   float16. Each input row (one batch entry of `accum_depth` values) is
 //   quantized to int8 on the fly with its own scale, like the other hybrid
@@ -1054,17 +1114,17 @@ bool IsDynamicRangeBlockwiseFilterType(TfLiteType type) {
   return type == kTfLiteFloat32 || type == kTfLiteFloat16;
 }
 
-// Checks the bias of a dynamic range FULLY_CONNECTED with a blockwise
-// quantized filter: a tensor of `num_units` elements of the input type, or of
+// Checks the bias of a float-output FULLY_CONNECTED with a blockwise
+// quantized filter: a tensor of `num_units` elements of the output type, or of
 // float32 (e.g. after float16 casts around a float32 op are folded into it).
 TfLiteStatus ValidateBlockwiseFilterFloatBias(TfLiteContext* context,
                                               const TfLiteTensor* bias,
-                                              TfLiteType input_type,
+                                              TfLiteType output_type,
                                               int num_units) {
   TF_LITE_ENSURE_MSG(
-      context, bias->type == input_type || bias->type == kTfLiteFloat32,
-      "Dynamic range FullyConnected with a blockwise filter requires a bias of "
-      "the input type or FLOAT32.");
+      context, bias->type == output_type || bias->type == kTfLiteFloat32,
+      "FullyConnected with a blockwise filter and float output requires a bias "
+      "of the output type or FLOAT32.");
   TF_LITE_ENSURE_EQ(context, NumElements(bias), num_units);
   return kTfLiteOk;
 }
@@ -1115,14 +1175,23 @@ TfLiteStatus PrepareBlockwiseFilter(
   TF_LITE_ENSURE_OK(context,
                     GetOutputSafe(context, node, kOutputTensor, &output));
 
-  // An int8 input selects the static range contract and a float32 or float16
-  // one the dynamic range contract; the output type must match the input type.
+  // An int8 input selects the static range contract (int8, float32 or float16
+  // output) and a float32 or float16 input selects the dynamic range contract
+  // (output type matching the input type).
   const bool is_dynamic_range = IsDynamicRangeBlockwiseFilterType(input->type);
+  const bool is_float_output = IsDynamicRangeBlockwiseFilterType(output->type);
   TF_LITE_ENSURE_MSG(context, is_dynamic_range || input->type == kTfLiteInt8,
                      "FullyConnected with a blockwise filter requires an INT8 "
                      "(static range) or FLOAT32 / FLOAT16 (dynamic range) "
                      "input.");
-  TF_LITE_ENSURE_TYPES_EQ(context, output->type, input->type);
+  if (is_dynamic_range) {
+    TF_LITE_ENSURE_TYPES_EQ(context, output->type, input->type);
+  } else {
+    TF_LITE_ENSURE_MSG(
+        context, output->type == kTfLiteInt8 || is_float_output,
+        "FullyConnected with a blockwise filter and INT8 input requires an "
+        "INT8, FLOAT32 or FLOAT16 output.");
+  }
   TF_LITE_ENSURE_MSG(
       context,
       filter->type == kTfLiteInt2 || filter->type == kTfLiteInt4 ||
@@ -1136,11 +1205,13 @@ TfLiteStatus PrepareBlockwiseFilter(
         "FullyConnected with a blockwise filter requires a per-tensor "
         "quantized input with a finite, positive scale and an int8 zero "
         "point.");
-    TF_LITE_ENSURE_MSG(
-        context, HasPerTensorInt8AffineQuantization(output),
-        "FullyConnected with a blockwise filter requires a per-tensor "
-        "quantized output with a finite, positive scale and an int8 zero "
-        "point.");
+    if (!is_float_output) {
+      TF_LITE_ENSURE_MSG(
+          context, HasPerTensorInt8AffineQuantization(output),
+          "FullyConnected with a blockwise filter requires a per-tensor "
+          "quantized output with a finite, positive scale and an int8 zero "
+          "point.");
+    }
   }
   TF_LITE_ENSURE_MSG(
       context, filter->sparsity == nullptr,
@@ -1176,13 +1247,13 @@ TfLiteStatus PrepareBlockwiseFilter(
   const int accum_depth = SizeOfDimension(filter, 1);
   if (bias != nullptr) {
     TF_LITE_ENSURE_OK(
-        context, is_dynamic_range
+        context, is_float_output
                      ? ValidateBlockwiseFilterFloatBias(context, bias,
-                                                        input->type, num_units)
+                                                        output->type, num_units)
                      : ValidateBlockwiseFilterBias(context, bias, num_units));
   }
 
-  if (!is_dynamic_range) {
+  if (!is_float_output) {
     TF_LITE_ENSURE_STATUS(CalculateActivationRangeQuantized(
         context, params->activation, output, &data->output_activation_min,
         &data->output_activation_max));
@@ -1321,8 +1392,13 @@ TfLiteStatus EvalBlockwiseFilter(
                                  context, filter, filter_blockwise));
   TF_LITE_ENSURE_EQ(context, NumDimensions(filter), 2);
   const bool is_dynamic_range = IsDynamicRangeBlockwiseFilterType(input->type);
+  const bool is_float_output = IsDynamicRangeBlockwiseFilterType(output->type);
   TF_LITE_ENSURE(context, is_dynamic_range || input->type == kTfLiteInt8);
-  TF_LITE_ENSURE_TYPES_EQ(context, output->type, input->type);
+  if (is_dynamic_range) {
+    TF_LITE_ENSURE_TYPES_EQ(context, output->type, input->type);
+  } else {
+    TF_LITE_ENSURE(context, output->type == kTfLiteInt8 || is_float_output);
+  }
   const int num_units = SizeOfDimension(filter, 0);
   const int accum_depth = SizeOfDimension(filter, 1);
   TF_LITE_ENSURE(context, num_units > 0);
@@ -1444,6 +1520,42 @@ TfLiteStatus EvalBlockwiseFilter(
                row_zero_points.empty() ? nullptr : row_zero_points.data(),
                [&](int b, int n, double acc) {
                  double value = acc * static_cast<double>(row_scales[b]);
+                 if (!bias_values.empty()) {
+                   value += static_cast<double>(bias_values[n]);
+                 }
+                 const float result = ActivationFunctionWithMinMax(
+                     static_cast<float>(value), activation_min, activation_max);
+                 const int64_t index = static_cast<int64_t>(b) * num_units + n;
+                 if (is_half_output) {
+                   GetTensorData<TfLiteFloat16>(output)[index].data =
+                       Eigen::numext::bit_cast<uint16_t>(Eigen::half(result));
+                 } else {
+                   GetTensorData<float>(output)[index] = result;
+                 }
+               });
+    return kTfLiteOk;
+  }
+
+  if (is_float_output) {
+    std::vector<float> bias_values;
+    if (bias != nullptr) {
+      TF_LITE_ENSURE_OK(context, ValidateBlockwiseFilterFloatBias(
+                                     context, bias, output->type, num_units));
+      TF_LITE_ENSURE(context, bias->data.raw != nullptr);
+      bias_values.resize(num_units);
+      for (int n = 0; n < num_units; ++n) {
+        bias_values[n] = ReadFloatOrHalf(bias, n);
+      }
+    }
+    float activation_min = 0.0f;
+    float activation_max = 0.0f;
+    CalculateActivationRange(params->activation, &activation_min,
+                             &activation_max);
+    const double input_scale = static_cast<double>(input->params.scale);
+    const bool is_half_output = output->type == kTfLiteFloat16;
+    accumulate(GetTensorData<int8_t>(input), input->params.zero_point,
+               /*row_zero_points=*/nullptr, [&](int b, int n, double acc) {
+                 double value = acc * input_scale;
                  if (!bias_values.empty()) {
                    value += static_cast<double>(bias_values[n]);
                  }
@@ -2788,10 +2900,90 @@ TfLiteStatus EvalQuantized(TfLiteContext* context, TfLiteNode* node,
               CpuBackendContext::GetFromContext(context));
         }
         break;
+      case kTfLiteFloat32:
+      case kTfLiteFloat16: {
+        TF_LITE_ENSURE_TYPES_EQ(context, input->type, kTfLiteInt8);
+        TF_LITE_ENSURE(context, filter->sparsity == nullptr);
+        const int8_t* filter_data;
+        std::unique_ptr<int8_t[]> unpacked_filter_data = nullptr;
+        if (filter->type == kTfLiteInt4) {
+          const size_t bytes_unpacked = filter->bytes * 2;
+          unpacked_filter_data = std::make_unique<int8_t[]>(bytes_unpacked);
+          tflite::tensor_utils::UnpackPackedIntToInt8(
+              GetTensorData<int8_t>(filter), GetTensorShape(filter).FlatSize(),
+              /*bit_width=*/4, unpacked_filter_data.get());
+          filter_data = unpacked_filter_data.get();
+        } else if (filter->type == kTfLiteInt2) {
+          const size_t bytes_unpacked = filter->bytes * 4;
+          unpacked_filter_data = std::make_unique<int8_t[]>(bytes_unpacked);
+          tflite::tensor_utils::UnpackPackedIntToInt8(
+              GetTensorData<int8_t>(filter), GetTensorShape(filter).FlatSize(),
+              /*bit_width=*/2, unpacked_filter_data.get());
+          filter_data = unpacked_filter_data.get();
+        } else {
+          filter_data = GetTensorData<int8_t>(filter);
+        }
+        const auto* affine_quantization =
+            reinterpret_cast<const TfLiteAffineQuantization*>(
+                filter->quantization.params);
+        const bool filter_is_per_channel = affine_quantization->scale->size > 1;
+        const float* filter_scales = affine_quantization->scale->data;
+        const int32_t filter_zero_point =
+            filter_is_per_channel ? 0 : filter->params.zero_point;
+        const int32_t input_zero_point = input->params.zero_point;
+        const double input_scale = static_cast<double>(input->params.scale);
+        const RuntimeShape filter_shape = GetTensorShape(filter);
+        const RuntimeShape output_shape = GetTensorShape(output);
+        const int output_depth = filter_shape.Dims(0);
+        const int accum_depth = filter_shape.Dims(1);
+        const int batches =
+            FlatSizeSkipDim(output_shape, output_shape.DimensionsCount() - 1);
+        const int8_t* input_data = GetTensorData<int8_t>(input);
+        float activation_min = 0.0f;
+        float activation_max = 0.0f;
+        CalculateActivationRange(params->activation, &activation_min,
+                                 &activation_max);
+        const bool is_half_output = output->type == kTfLiteFloat16;
+        for (int b = 0; b < batches; ++b) {
+          const int8_t* input_row =
+              input_data + static_cast<int64_t>(b) * accum_depth;
+          for (int out_c = 0; out_c < output_depth; ++out_c) {
+            const int8_t* filter_row =
+                filter_data + static_cast<int64_t>(out_c) * accum_depth;
+            int64_t acc = 0;
+            for (int d = 0; d < accum_depth; ++d) {
+              const int32_t input_val =
+                  static_cast<int32_t>(input_row[d]) - input_zero_point;
+              const int32_t filter_val =
+                  static_cast<int32_t>(filter_row[d]) - filter_zero_point;
+              acc += static_cast<int64_t>(input_val) * filter_val;
+            }
+            const double filter_scale =
+                static_cast<double>(filter_is_per_channel ? filter_scales[out_c]
+                                                          : filter_scales[0]);
+            double value =
+                static_cast<double>(acc) * input_scale * filter_scale;
+            if (bias != nullptr) {
+              value += static_cast<double>(ReadFloatOrHalf(bias, out_c));
+            }
+            const float result = ActivationFunctionWithMinMax(
+                static_cast<float>(value), activation_min, activation_max);
+            const int64_t out_idx =
+                static_cast<int64_t>(b) * output_depth + out_c;
+            if (is_half_output) {
+              GetTensorData<TfLiteFloat16>(output)[out_idx].data =
+                  Eigen::numext::bit_cast<uint16_t>(Eigen::half(result));
+            } else {
+              GetTensorData<float>(output)[out_idx] = result;
+            }
+          }
+        }
+        break;
+      }
       default:
         TF_LITE_KERNEL_LOG(context,
                            "Quantized FullyConnected expects output data "
-                           "type uint8, int8 or int16");
+                           "type uint8, int8, int16, float32 or float16");
         return kTfLiteError;
     }
   }

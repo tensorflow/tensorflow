@@ -1364,8 +1364,17 @@ TEST(HybridBlockwiseFullyConnectedTest, RejectsMixedInputAndOutputTypes) {
   spec.output_type = TensorType_INT8;
   EXPECT_EQ(AllocateSpec(spec), kTfLiteError);
 
-  spec = ValidInt2Spec();
+  spec = ValidHybridInt2Spec();
+  spec.output_type = TensorType_FLOAT16;
+  EXPECT_EQ(AllocateSpec(spec), kTfLiteError);
+
+  spec = ValidHybridInt2Spec();
+  spec.input_type = TensorType_FLOAT16;
   spec.output_type = TensorType_FLOAT32;
+  EXPECT_EQ(AllocateSpec(spec), kTfLiteError);
+
+  spec = ValidInt2Spec();
+  spec.output_type = TensorType_INT16;
   EXPECT_EQ(AllocateSpec(spec), kTfLiteError);
 }
 
@@ -1543,6 +1552,231 @@ TEST(HybridBlockwiseFullyConnectedTest, RejectsA4W2QuantSpec) {
 
   BlockwiseFcSpec spec = ValidHybridInt2Spec();
   spec.quant_spec = fbb.GetBuffer();
+  EXPECT_EQ(AllocateSpec(spec), kTfLiteError);
+}
+
+// Float reference for int8 SRQ input -> float32/float16 output with a
+// blockwise quantized filter.
+std::vector<float> ReferenceSrqFloatOutFullyConnected(
+    const std::vector<int32_t>& input_q, AffineParams input_quant,
+    const std::vector<double>& filter, const std::vector<float>& bias,
+    int batches, int num_units, int depth, float act_min, float act_max) {
+  std::vector<float> output(static_cast<size_t>(batches) * num_units);
+  for (int b = 0; b < batches; ++b) {
+    for (int n = 0; n < num_units; ++n) {
+      double acc = 0.0;
+      for (int k = 0; k < depth; ++k) {
+        const double x = static_cast<double>(input_quant.scale) *
+                         static_cast<double>(input_q[b * depth + k] -
+                                             input_quant.zero_point);
+        acc += x * filter[n * depth + k];
+      }
+      if (!bias.empty()) {
+        acc += static_cast<double>(bias[n]);
+      }
+      output[b * num_units + n] =
+          std::clamp(static_cast<float>(acc), act_min, act_max);
+    }
+  }
+  return output;
+}
+
+// SRQ int8 input -> float32 / float16 output with a centered int2 filter
+// (fractional zero point -0.5), version 18.
+class SrqFloatOutCenteredInt2Test
+    : public ::testing::TestWithParam<
+          std::tuple<TensorType, int, ActivationFunctionType>> {};
+
+TEST_P(SrqFloatOutCenteredInt2Test, MatchesFloatReference) {
+  // bias_mode: 0 = no bias, 1 = omitted bias, 2 = matching-type float bias,
+  // 3 = float32 bias.
+  const auto [output_type, bias_mode, activation] = GetParam();
+  const bool is_half = output_type == TensorType_FLOAT16;
+  const bool relu6 = activation == ActivationFunctionType_RELU6;
+  const float act_min = relu6 ? 0.0f : std::numeric_limits<float>::lowest();
+  const float act_max = relu6 ? 6.0f : std::numeric_limits<float>::max();
+
+  constexpr int kBatches = 3;
+  constexpr int kUnits = 4;
+  constexpr int kDepth = 16;
+  const AffineParams input_quant = {/*scale=*/0.25f, /*zero_point=*/-11};
+  const std::vector<int32_t> input = Pattern(kBatches * kDepth, -40, 40, 3);
+  const std::vector<int32_t> filter_q = Pattern(kUnits * kDepth, -2, 1, 5);
+  const BlockTable scales = {
+      {0.25f, 0.5f, 1.0f, 0.125f, 0.5f, 0.25f, 0.75f, 0.5f}, {kUnits, 2}};
+  const BlockTable zero_points = {{-0.5f}, {1, 1}};
+
+  BlockwiseFcSpec spec;
+  spec.op_version = 18;
+  spec.input_type = TensorType_INT8;
+  spec.input_shape = {kBatches, kDepth};
+  spec.input_quant = input_quant;
+  spec.filter_type = TensorType_INT2;
+  spec.filter_shape = {kUnits, kDepth};
+  spec.filter_data = PackInt2(filter_q);
+  spec.block_shape = {1, 8};
+  spec.scales = MakeParams(TensorType_FLOAT32, {kUnits, 2}, scales.values);
+  spec.zero_points = MakeParams(TensorType_FLOAT32, {1, 1}, zero_points.values);
+  spec.output_type = output_type;
+  spec.output_shape = {kBatches, kUnits};
+  spec.activation = activation;
+
+  std::vector<float> bias;
+  if (bias_mode == 1) {
+    spec.omitted_bias_input = true;
+  } else if (bias_mode == 2) {
+    bias = {0.75f, -1.25f, 0.5f, 2.5f};
+    if (is_half) {
+      bias = RoundToHalf(bias);
+      spec.bias = BiasSpec{TensorType_FLOAT16, HalfBytes(bias), {}, {}};
+    } else {
+      spec.bias = BiasSpec{TensorType_FLOAT32, ToBytes(bias), {}, {}};
+    }
+  } else if (bias_mode == 3) {
+    bias = {0.75f, -1.25f, 0.1f, 2.5f};
+    spec.bias = BiasSpec{TensorType_FLOAT32, ToBytes(bias), {}, {}};
+  }
+
+  const std::vector<double> filter =
+      DequantizeFilter(filter_q, kUnits, kDepth, 1, 8, scales, zero_points);
+  std::vector<float> expected = ReferenceSrqFloatOutFullyConnected(
+      input, input_quant, filter, bias, kBatches, kUnits, kDepth, act_min,
+      act_max);
+  if (is_half) {
+    expected = RoundToHalf(expected);
+  }
+
+  for (Resolver resolver : kAllResolvers) {
+    SCOPED_TRACE(static_cast<int>(resolver));
+    BlockwiseFullyConnectedModel m(BuildBlockwiseFullyConnectedModel(spec),
+                                   resolver);
+    ASSERT_TRUE(m.Built());
+    ASSERT_EQ(m.Allocate(), kTfLiteOk);
+    m.SetInput(input);
+    ASSERT_EQ(m.Invoke(), kTfLiteOk);
+    EXPECT_THAT(m.GetOutputShape(), ElementsAreArray({kBatches, kUnits}));
+    if (is_half) {
+      EXPECT_THAT(m.GetHalfOutput(), Pointwise(FloatEq(), expected));
+    } else {
+      EXPECT_THAT(m.GetFloatOutput(), Pointwise(FloatNear(1e-5f), expected));
+    }
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    SrqFloatOutCenteredInt2, SrqFloatOutCenteredInt2Test,
+    ::testing::Combine(::testing::Values(TensorType_FLOAT32,
+                                         TensorType_FLOAT16),
+                       ::testing::Values(0, 1, 2, 3),
+                       ::testing::Values(ActivationFunctionType_NONE,
+                                         ActivationFunctionType_RELU6)));
+
+TEST(SrqFloatOutBlockwiseFullyConnectedTest,
+     Int4PartialDepthBlocksKeepNumDimsAndFloat16Scales) {
+  constexpr int kUnits = 3;
+  constexpr int kDepth = 10;
+  const AffineParams input_quant = {/*scale=*/0.25f, /*zero_point=*/7};
+  const std::vector<int32_t> input = Pattern(2 * 2 * kDepth, -30, 30, 11);
+  const std::vector<int32_t> filter_q = Pattern(kUnits * kDepth, -8, 7, 13);
+  const BlockTable scales = {
+      {0.25f, 0.5f, 0.125f, 0.5f, 0.25f, 0.75f, 0.125f, 0.5f, 0.25f},
+      {kUnits, 3}};
+  const BlockTable zero_points = {{-1.0f, 0.0f, 1.0f}, {1, 3}};
+
+  for (TensorType output_type : {TensorType_FLOAT32, TensorType_FLOAT16}) {
+    const bool is_half = output_type == TensorType_FLOAT16;
+    BlockwiseFcSpec spec;
+    spec.op_version = 18;
+    spec.input_type = TensorType_INT8;
+    spec.input_shape = {2, 2, kDepth};
+    spec.input_quant = input_quant;
+    spec.filter_type = TensorType_INT4;
+    spec.filter_shape = {kUnits, kDepth};
+    spec.filter_data = PackNibbles(filter_q);
+    spec.block_shape = {1, 4};
+    spec.scales = MakeF16Params({kUnits, 3}, scales.values);
+    spec.zero_points =
+        MakeParams(TensorType_FLOAT32, {1, 3}, zero_points.values);
+    spec.output_type = output_type;
+    spec.output_shape = {2, 2, kUnits};
+    spec.keep_num_dims = true;
+    spec.activation = ActivationFunctionType_RELU_N1_TO_1;
+
+    const std::vector<double> filter =
+        DequantizeFilter(filter_q, kUnits, kDepth, 1, 4, scales, zero_points);
+    std::vector<float> expected = ReferenceSrqFloatOutFullyConnected(
+        input, input_quant, filter, /*bias=*/{}, /*batches=*/4, kUnits, kDepth,
+        -1.0f, 1.0f);
+    if (is_half) {
+      expected = RoundToHalf(expected);
+    }
+
+    for (Resolver resolver : kAllResolvers) {
+      SCOPED_TRACE(static_cast<int>(resolver));
+      BlockwiseFullyConnectedModel m(BuildBlockwiseFullyConnectedModel(spec),
+                                     resolver);
+      ASSERT_TRUE(m.Built());
+      ASSERT_EQ(m.Allocate(), kTfLiteOk);
+      m.SetInput(input);
+      ASSERT_EQ(m.Invoke(), kTfLiteOk);
+      EXPECT_THAT(m.GetOutputShape(), ElementsAreArray({2, 2, kUnits}));
+      if (is_half) {
+        EXPECT_THAT(m.GetHalfOutput(), Pointwise(FloatEq(), expected));
+      } else {
+        EXPECT_THAT(m.GetFloatOutput(), Pointwise(FloatNear(1e-5f), expected));
+      }
+    }
+  }
+}
+
+TEST(SrqFloatOutBlockwiseFullyConnectedTest, ZeroDepthOutputsBias) {
+  for (TensorType output_type : {TensorType_FLOAT32, TensorType_FLOAT16}) {
+    const bool is_half = output_type == TensorType_FLOAT16;
+    BlockwiseFcSpec spec;
+    spec.op_version = 18;
+    spec.input_type = TensorType_INT8;
+    spec.input_shape = {2, 0};
+    spec.input_quant = {/*scale=*/0.5f, /*zero_point=*/3};
+    spec.filter_type = TensorType_INT2;
+    spec.filter_shape = {2, 0};
+    spec.block_shape = {1, 4};
+    spec.scales = MakeParams(TensorType_FLOAT32, {2, 0}, std::vector<float>{});
+    const std::vector<float> bias = {1.5f, -2.25f};
+    spec.bias = is_half ? BiasSpec{TensorType_FLOAT16, HalfBytes(bias), {}, {}}
+                        : BiasSpec{TensorType_FLOAT32, ToBytes(bias), {}, {}};
+    spec.output_type = output_type;
+    spec.output_shape = {2, 2};
+
+    BlockwiseFullyConnectedModel m(BuildBlockwiseFullyConnectedModel(spec));
+    ASSERT_TRUE(m.Built());
+    ASSERT_EQ(m.Allocate(), kTfLiteOk);
+    ASSERT_EQ(m.Invoke(), kTfLiteOk);
+    if (is_half) {
+      EXPECT_THAT(m.GetHalfOutput(),
+                  ElementsAreArray({1.5f, -2.25f, 1.5f, -2.25f}));
+    } else {
+      EXPECT_THAT(m.GetFloatOutput(),
+                  ElementsAreArray({1.5f, -2.25f, 1.5f, -2.25f}));
+    }
+  }
+}
+
+TEST(SrqFloatOutBlockwiseFullyConnectedTest, RejectsInt32Bias) {
+  BlockwiseFcSpec spec;
+  spec.op_version = 18;
+  spec.input_type = TensorType_INT8;
+  spec.input_shape = {1, 4};
+  spec.input_quant = {/*scale=*/0.5f, /*zero_point=*/0};
+  spec.filter_type = TensorType_INT2;
+  spec.filter_shape = {2, 4};
+  spec.filter_data = PackInt2(std::vector<int32_t>(8, 1));
+  spec.block_shape = {1, 4};
+  spec.scales =
+      MakeParams(TensorType_FLOAT32, {2, 1}, std::vector<float>{0.5f, 0.5f});
+  spec.bias = BiasSpec{
+      TensorType_INT32, ToBytes(std::vector<int32_t>{1, 2}), {0.25f}, {0}};
+  spec.output_type = TensorType_FLOAT32;
+  spec.output_shape = {1, 2};
   EXPECT_EQ(AllocateSpec(spec), kTfLiteError);
 }
 

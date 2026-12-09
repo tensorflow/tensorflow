@@ -41,6 +41,7 @@
     * `tfl.quantize` now supports FLOAT16 inputs on the CPU kernels (quantized as FLOAT32), to per-tensor INT4, UINT4, INT8, UINT8 and INT16 and per-channel INT8, UINT8 and INT16 outputs.
     * `tfl.embedding_lookup` now supports INT2, INT4, UINT4, INT8, UINT8 and INT16 tables quantized with N-D blockwise quantization (`BlockwiseQuantization.block_shape`), including fractional zero points such as a centered INT2 grid, with FLOAT32 or FLOAT16 outputs (EMBEDDING_LOOKUP op version 6). The converter folds constant blockwise dequantized tables into such lookups.
     * `tfl.logistic` now accepts FLOAT16 inputs and outputs (the LOGISTIC kernel already supports them at version 1), and the converter fuses float16 sigmoids into it, including the overflow-free `select(x >= 0, 1, exp(-|x|)) / (1 + exp(-|x|))` form that JAX lowers `jax.nn.sigmoid` to.
+    * Added int8-input, float32/float16-output support to `FULLY_CONNECTED` (v18) and `BATCH_MATMUL` (v6) reference kernels.
 * `tf.function` / `PolymorphicFunction`:
     * Added `clear_cache()` method to `PolymorphicFunction` to explicitly clear compiled concrete functions and dispatch tables, freeing retained graph memory.
 * `tf.distribute.experimental`
