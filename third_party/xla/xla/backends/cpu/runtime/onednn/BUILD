@@ -17,6 +17,7 @@ load("//xla/tsl:tsl.bzl", "tsl_copts")
 load("//xla/tsl:tsl.default.bzl", "get_compatible_with_portable")
 load(
     "//xla/tsl/mkl:graph.bzl",
+    "onednn_cc_library",
     "onednn_cc_test",
     "onednn_graph_cc_library",
     "onednn_graph_cc_test",
@@ -133,7 +134,7 @@ onednn_graph_cc_test(
     ],
 )
 
-cc_library(
+onednn_cc_library(
     name = "onednn_op_thunk",
     srcs = ["onednn_op_thunk.cc"],
     hdrs = ["onednn_op_thunk.h"],

@@ -500,7 +500,7 @@ onednn_cc_library(
     ],
 )
 
-cc_library(
+onednn_cc_library(
     name = "onednn_ops_rewriter",
     srcs = ["onednn_ops_rewriter.cc"],
     hdrs = ["onednn_ops_rewriter.h"],
