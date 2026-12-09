@@ -249,8 +249,8 @@ TEST(TransposeKernelsTest, MacroKernelUnsupportedReturnsNull) {
 // Row widths covering early-return (0), 8/16/32/64-byte vector boundaries (+/-1
 // across 1- to 8-byte elements), mid-tier overlapping tails (12, 24), and
 // multi-chunk main loops with non-aligned tails (135, 271).
-constexpr int64_t kTestRowWidths[] = {0,  1,  2,  3,  4,  7,  8,  12,  15, 16,
-                                      17, 24, 31, 32, 33, 63, 64, 135, 271};
+constexpr int64_t kTestRowWidths[] = {0,  1,  2,  3,  4,  7,  8,  12, 15,  16,
+                                      17, 24, 31, 32, 33, 63, 64, 65, 135, 271};
 struct DeinterleaveParam {
   // Highway target bit (`0` selects the plain scalar fallback for k >= 5).
   int64_t target;
@@ -543,62 +543,67 @@ void VerifySubbyteKernels() {
 
   // 2D InterleaveSubbyte & DeinterleaveSubbyte
   for (int64_t n : kTestRowWidths) {
-    const int64_t row_elems = std::max<int64_t>(n + 5, 1);
-    for (int stride_sign : {1, 0, -1}) {
-      std::vector<uint8_t> rows(row_elems * kPf);
-      fill_bytes(rows, static_cast<size_t>(n + stride_sign * 7 + kBits * 29));
-      const int64_t lda = stride_sign * row_elems;
-      const char* a_base =
-          reinterpret_cast<const char*>(rows.data()) + StridedStart(kPf, lda);
+    for (int64_t row_pad : {0, 5}) {
+      const int64_t row_elems = std::max<int64_t>(n + row_pad, 1);
+      for (int stride_sign : {1, 0, -1}) {
+        std::vector<uint8_t> rows(row_elems * kPf);
+        fill_bytes(rows, static_cast<size_t>(n + stride_sign * 7 + kBits * 29));
+        const int64_t lda = stride_sign * row_elems;
+        const char* a_base =
+            reinterpret_cast<const char*>(rows.data()) + StridedStart(kPf, lda);
 
-      std::vector<uint32_t> expected_words(std::max<int64_t>(1, n), 0);
-      for (int64_t i = 0; i < n; ++i) {
-        uint32_t w = 0;
-        for (int k = 0; k < kPf; ++k) {
-          uint32_t val = static_cast<uint8_t>(*(a_base + k * lda + i)) & kMask;
-          w |= (val << (k * kBits));
+        std::vector<uint32_t> expected_words(std::max<int64_t>(1, n), 0);
+        for (int64_t i = 0; i < n; ++i) {
+          uint32_t w = 0;
+          for (int k = 0; k < kPf; ++k) {
+            uint32_t val =
+                static_cast<uint8_t>(*(a_base + k * lda + i)) & kMask;
+            w |= (val << (k * kBits));
+          }
+          expected_words[i] = w;
         }
-        expected_words[i] = w;
-      }
-      std::vector<uint32_t> actual_words(std::max<int64_t>(1, n), 0xdeadbeefu);
-      TransposeOp interleave_op;
-      interleave_op.count = 1;
-      interleave_op.lda = lda;
-      interleave_op.a_elems = static_cast<uint16_t>(n);
-      GetInterleaveOp(kBits, kPf)(&interleave_op, a_base,
-                                  reinterpret_cast<char*>(actual_words.data()),
-                                  /*scratch=*/nullptr);
-      ASSERT_EQ(absl::MakeConstSpan(actual_words).first(n),
-                absl::MakeConstSpan(expected_words).first(n))
-          << "InterleaveSubbyte kBits=" << kBits << " n=" << n
-          << " stride_sign=" << stride_sign;
+        std::vector<uint32_t> actual_words(std::max<int64_t>(1, n),
+                                           0xdeadbeefu);
+        TransposeOp interleave_op;
+        interleave_op.count = 1;
+        interleave_op.lda = lda;
+        interleave_op.a_elems = static_cast<uint16_t>(n);
+        GetInterleaveOp(kBits, kPf)(
+            &interleave_op, a_base,
+            reinterpret_cast<char*>(actual_words.data()),
+            /*scratch=*/nullptr);
+        ASSERT_EQ(absl::MakeConstSpan(actual_words).first(n),
+                  absl::MakeConstSpan(expected_words).first(n))
+            << "InterleaveSubbyte kBits=" << kBits << " n=" << n
+            << " stride_sign=" << stride_sign;
 
-      if (stride_sign == 0) {
-        continue;
-      }
-      std::vector<uint8_t> actual_out(row_elems * kPf, 0x77);
-      std::vector<uint8_t> expected_out = actual_out;
-      const int64_t b_start = StridedStart(kPf, lda);
-      char* b_actual = reinterpret_cast<char*>(actual_out.data()) + b_start;
-      uint8_t* b_expected = expected_out.data() + b_start;
-      for (int64_t i = 0; i < n; ++i) {
-        uint32_t w = expected_words[i];
-        for (int k = 0; k < kPf; ++k) {
-          *(b_expected + k * lda + i) =
-              static_cast<uint8_t>((w >> (k * kBits)) & kMask);
+        if (stride_sign == 0) {
+          continue;
         }
+        std::vector<uint8_t> actual_out(row_elems * kPf, 0x77);
+        std::vector<uint8_t> expected_out = actual_out;
+        const int64_t b_start = StridedStart(kPf, lda);
+        char* b_actual = reinterpret_cast<char*>(actual_out.data()) + b_start;
+        uint8_t* b_expected = expected_out.data() + b_start;
+        for (int64_t i = 0; i < n; ++i) {
+          uint32_t w = expected_words[i];
+          for (int k = 0; k < kPf; ++k) {
+            *(b_expected + k * lda + i) =
+                static_cast<uint8_t>((w >> (k * kBits)) & kMask);
+          }
+        }
+        TransposeOp deinterleave_op;
+        deinterleave_op.count = 1;
+        deinterleave_op.ldb = lda;
+        deinterleave_op.b_elems = static_cast<uint16_t>(n);
+        GetDeinterleaveOp(kBits, kPf)(
+            &deinterleave_op,
+            reinterpret_cast<const char*>(expected_words.data()), b_actual,
+            /*scratch=*/nullptr);
+        ASSERT_EQ(actual_out, expected_out)
+            << "DeinterleaveSubbyte kBits=" << kBits << " n=" << n
+            << " stride_sign=" << stride_sign;
       }
-      TransposeOp deinterleave_op;
-      deinterleave_op.count = 1;
-      deinterleave_op.ldb = lda;
-      deinterleave_op.b_elems = static_cast<uint16_t>(n);
-      GetDeinterleaveOp(kBits, kPf)(
-          &deinterleave_op,
-          reinterpret_cast<const char*>(expected_words.data()), b_actual,
-          /*scratch=*/nullptr);
-      ASSERT_EQ(actual_out, expected_out)
-          << "DeinterleaveSubbyte kBits=" << kBits << " n=" << n
-          << " stride_sign=" << stride_sign;
     }
   }
 }
