@@ -1968,12 +1968,14 @@ Plan OptimizePlan(Plan plan, bool a_is_tiled, bool b_is_tiled,
 //
 // An untiled array has one `TiledAxis` per dimension (`unit_size = 1`), with
 // contiguous or caller-supplied byte strides. Applying a tile divides each
-// tiled dimension's `TiledAxis` into a tile-index `TiledAxis` and a within-tile
+// tiled `TiledAxis` into a tile-index `TiledAxis` and a within-tile
 // `TiledAxis`, with all tile-index entries ordered before all within-tile
-// entries; a nested sub-tile divides the within-tile entries again the same
-// way. Each dimension has one outermost (`!is_inner`) `TiledAxis`, whose
-// `stride` steps between top-level tiles (and may be set by `input_striding`),
-// while within-tile (`is_inner`) entries have contiguous strides.
+// entries; a nested sub-tile divides the trailing entries again the same way
+// (left-padding with synthetic size-1 `dim < 0` dimensions if the tile has
+// more dimensions than the current list). Each dimension has one outermost
+// (`!is_inner`) `TiledAxis`, whose `stride` steps between top-level tiles (and
+// may be set by `input_striding`), while within-tile (`is_inner`) entries have
+// contiguous strides.
 //
 // For example, a 2-byte `[M, N]` array with tiling `(8, 128)(2, 1)` (8x128
 // tiles, each divided into a 4x128 grid of 2x1 sub-tiles) has six `TiledAxis`
@@ -1984,10 +1986,18 @@ Plan OptimizePlan(Plan plan, bool a_is_tiled, bool b_is_tiled,
 //   - `(d1, u=1,   ext=128,         s=4,    is_inner)`   (2x1 sub-tile cols)
 //   - `(d0, u=1,   ext=2,           s=2,    is_inner)`   (rows in 2x1 sub-tile)
 //   - `(d1, u=1,   ext=1,           s=2,    is_inner)`   (cols in 2x1 sub-tile)
+// For 1D `s8[300]` with tiling `(1024)(128)(4, 1)`, the five `TiledAxis`
+// entries are:
+//   - `(d0, u=1024, ext=1,   s=1024)`          (1024-elem tiles)
+//   - `(d0, u=512,  ext=2,   s=512, is_inner)` (4x128 row groups)
+//   - `(d0, u=1,    ext=128, s=4,   is_inner)` (128 lanes)
+//   - `(d0, u=128,  ext=4,   s=1,   is_inner)` (within a 4-row packed word)
+//   - `(d0, u=1,    ext=1,   s=1,   is_inner)` (size-1 inner col)
 // Without tiling, the same array has two entries:
 //   `{(d0, u=1, ext=M, s=2*N), (d1, u=1, ext=N, s=2)}`.
 struct TiledAxis {
-  // Array dimension in `[0, ndim)` that this entry belongs to.
+  // Array dimension in `[0, ndim)` that this entry belongs to, or `-1, -2, ...`
+  // for each synthetic size-1 dimension.
   int dim;
   // Number of elements along `dim` covered by one step of this entry (1 for
   // single elements, the sub-tile size for sub-tiles, the tile size for tiles).
@@ -2114,8 +2124,8 @@ struct Planner {
 }  // namespace
 
 // Returns the byte stride between adjacent logical elements `e` and `e + 1`
-// along `dim`: the stride of the innermost non-trivial (`!is_inner ||
-// extent > 1`) axis of `dim` (which always has `unit_size == 1`).
+// along `dim`: the stride of the unique non-trivial (`!is_inner ||
+// extent > 1`) axis of `dim` with `unit_size == 1`.
 //
 // For example, with `(8, 128)(2, 1)` on 2-byte `[M, N]`, dimension 1 has tile
 // size 128 at level 0 and size 1 at level 1; its innermost non-trivial axis is
@@ -2123,8 +2133,8 @@ struct Planner {
 // while dimension 0's is `(d0, u=1, ext=2, s=2)` (returning 2 bytes).
 static int64_t InnermostStride(absl::Span<const TiledAxis> axes, int dim) {
   for (auto it = axes.rbegin(); it != axes.rend(); ++it) {
-    if (it->dim == dim && (!it->is_inner || it->extent > 1)) {
-      DCHECK_EQ(it->unit_size, 1);
+    if (it->dim == dim && it->unit_size == 1 &&
+        (!it->is_inner || it->extent > 1)) {
       return it->stride;
     }
   }
@@ -2160,11 +2170,12 @@ int64_t Planner::InputNumElems() const { return PaddedNumElems(a_axes); }
 
 int64_t Planner::OutputNumElems() const { return PaddedNumElems(b_axes); }
 
-// Parses and validates a multi-level tiling specification in two steps:
-//   1. Iteratively splits each level's `ndim` inner axes into outer
+// Parses and validates a multi-level tiling specification using XLA's nested
+// tiling rule (`LayoutUtil::LinearIndexForNestedTiling`) in two steps:
+//   1. For each tile of rank `k`, left-pads `axes` with size-1 synthetic dims
+//      if `k > axes.size()`, then splits the trailing `k` axes into outer
 //      `ceil(extent / t)` quotients (with `unit_size * t`) and inner `t`
-//      remainders (validating that subtiles divide their enclosing inner tile
-//      evenly).
+//      remainders (requiring subtiles to divide inner axes evenly).
 //   2. Assigns byte strides right-to-left (contiguous within tiles, and either
 //      `outer_striding` or contiguous for outermost entries).
 //
@@ -2172,55 +2183,64 @@ int64_t Planner::OutputNumElems() const { return PaddedNumElems(b_axes); }
 //   start:    [(d0, u=1, M), (d1, u=1, N)]
 //   (8, 128): [(d0, 8, M/8), (d1, 128, N/128), (d0, 1, 8)*, (d1, 1, 128)*]
 //   (2, 1):   [..., (d0, 2, 4)*, (d1, 1, 128)*, (d0, 1, 2)*, (d1, 1, 1)*]
+//
+// Expansion trace on 1-byte `[300]` with `(1024)(128)(4, 1)`:
+//   start:  [(d0, u=1, 300)]
+//   (1024): [(d0, u=1024, 1), (d0, u=1, 1024)*]
+//   (128):  [(d0, u=1024, 1), (d0, u=128, 8)*, (d0, u=1, 128)*]
+//   (4, 1): [(d0, u=1024, 1), (d0, 512, 2)*, (d0, 1, 128)*, (d0, 128, 4)*, ...]
 static absl::Status ParseTilingSpecification(
     int64_t elem_size_in_bytes, absl::Span<const int64_t> dims,
     absl::Span<const absl::Span<int64_t const>> tilings_spec,
     std::optional<absl::Span<int64_t const>> outer_striding,
     bool nonstandard_layout, absl::InlinedVector<TiledAxis, 8>& axes) {
-  const int ndim = static_cast<int>(dims.size());
-  axes.clear();
-  absl::InlinedVector<TiledAxis, 4> inner;
-  inner.reserve(ndim);
-  for (int d = 0; d < ndim; ++d) {
-    inner.push_back(TiledAxis{d, 1, dims[d], 0, false});
-  }
-  for (size_t level = 0; level < tilings_spec.size(); ++level) {
-    absl::Span<int64_t const> tile = tilings_spec[level];
-    if (tile.size() > static_cast<size_t>(ndim)) {
-      return InvalidArgument(
-          "Tiling (%s) must have at most as many dimensions as the array (%d)",
-          absl::StrJoin(tile, ","), ndim);
+  const int ndim = dims.size();
+  // When a tile has more dimensions than `axes` currently has, XLA prepends
+  // leading size-1 dimensions (for example, 1D `[300]` tiled by `(8, 128)` is
+  // treated as `[1, 300]` tiled by `(8, 128)`, leaving rows `1..7` as padding).
+  // Count how many are needed up front and give them distinct negative `dim`
+  // IDs (`-num_synthetic..-1`) separate from real dimensions `0..ndim-1`.
+  int num_synthetic = 0;
+  int num_axes = ndim;
+  for (absl::Span<int64_t const> tile : tilings_spec) {
+    const int k = tile.size();
+    if (k > num_axes) {
+      num_synthetic += k - num_axes;
+      num_axes = k;
     }
-    const size_t offset = ndim - tile.size();
-    for (int i = 0; i < ndim; ++i) {
-      const int64_t t =
-          (static_cast<size_t>(i) < offset) ? 1 : tile[i - offset];
+    num_axes += k;
+  }
+  axes.clear();
+  axes.reserve(num_axes);
+  for (int s = num_synthetic; s >= 1; --s) {
+    axes.push_back(TiledAxis{-s, 1, 1, 0, false});
+  }
+  for (int d = 0; d < ndim; ++d) {
+    axes.push_back(TiledAxis{d, 1, dims[d], 0, false});
+  }
+  for (absl::Span<int64_t const> tile : tilings_spec) {
+    const int k = tile.size();
+    const int base = axes.size() - k;
+    for (int i = 0; i < k; ++i) {
+      const int64_t t = tile[i];
+      const TiledAxis a = axes[base + i];
       if (t < 1) {
         return InvalidArgument("Tiling sizes (%s) must be >= 1",
                                absl::StrJoin(tile, ","));
       }
-      if (inner[i].is_inner && inner[i].extent % t != 0) {
+      if (a.is_inner && a.extent % t != 0) {
         return InvalidArgument(
-            "Subtiling (%s) must divide enclosing tiling (%s) at dimension %d",
-            absl::StrJoin(tile, ","),
-            absl::StrJoin(tilings_spec[level - 1], ","), i);
+            "Subtiling (%s) must divide enclosing tiling at index %d (%d vs "
+            "%d)",
+            absl::StrJoin(tile, ","), i, a.extent, t);
       }
-      axes.push_back(TiledAxis{inner[i].dim, inner[i].unit_size * t,
-                               CeilOfRatio(inner[i].extent, t), 0,
-                               inner[i].is_inner});
-      inner[i] = TiledAxis{inner[i].dim, inner[i].unit_size, t, 0, true};
-    }
-  }
-  if (ndim == 1 && !nonstandard_layout) {
-    // Tiling doesn't do anything for a rank-1 array with default strides,
-    // except add padding. Since we're not going to touch any padding elements,
-    // we can ignore it.
-    // TODO(phawkins): this seems like it should be a loop optimization, not
-    // done here.
-    axes = {TiledAxis{0, 1, dims[0], 0, false}};
-  } else {
-    for (const TiledAxis& a : inner) {
-      axes.push_back(a);
+      if (t > std::numeric_limits<int64_t>::max() / a.unit_size) {
+        return InvalidArgument("Tiling sizes (%s) overflow unit size",
+                               absl::StrJoin(tile, ","));
+      }
+      axes[base + i] = TiledAxis{a.dim, a.unit_size * t,
+                                 CeilOfRatio(a.extent, t), 0, a.is_inner};
+      axes.push_back(TiledAxis{a.dim, a.unit_size, t, 0, true});
     }
   }
   if (outer_striding.has_value() && outer_striding->size() != dims.size()) {
@@ -2231,14 +2251,27 @@ static absl::Status ParseTilingSpecification(
   // Within-tile (`is_inner`) entries sit after all outermost (`!is_inner`)
   // entries and are always contiguous; outermost entries use `outer_striding`
   // when provided, or contiguous strides otherwise.
-  int64_t acc = elem_size_in_bytes;
-  for (int i = static_cast<int>(axes.size()) - 1; i >= 0; --i) {
-    if (!axes[i].is_inner && outer_striding.has_value()) {
-      axes[i].stride = (*outer_striding)[axes[i].dim];
-    } else {
-      axes[i].stride = acc;
-      acc *= axes[i].extent;
+  const bool has_zero =
+      absl::c_any_of(axes, [](const TiledAxis& a) { return a.extent == 0; });
+  int64_t elem_acc = 1;
+  for (int i = axes.size() - 1; i >= 0; --i) {
+    if (!has_zero && elem_acc > std::numeric_limits<int64_t>::max() /
+                                    elem_size_in_bytes / axes[i].extent) {
+      return InvalidArgument("Tiled array size overflows int64_t");
     }
+    axes[i].stride =
+        (!axes[i].is_inner && outer_striding.has_value() && axes[i].dim >= 0)
+            ? (*outer_striding)[axes[i].dim]
+            : elem_acc * elem_size_in_bytes;
+    elem_acc = has_zero ? 0 : (elem_acc * axes[i].extent);
+  }
+  // An order-preserving 1D tiling with default layout only adds trailing
+  // padding we will never touch, so treat it as untiled.
+  if (ndim == 1 && !nonstandard_layout && num_synthetic == 0 &&
+      absl::c_is_sorted(axes, [](const TiledAxis& a, const TiledAxis& b) {
+        return a.unit_size > b.unit_size;
+      })) {
+    axes = {TiledAxis{0, 1, dims[0], elem_size_in_bytes, false}};
   }
   return absl::OkStatus();
 }
@@ -2294,17 +2327,21 @@ static bool CanParallelizeLoop(const Loop& loop, absl::Span<const Loop> loops,
          (b.alloc - b.valid) < loop.unit_size;
 }
 
-// Checks that every loop group in `loops` forms a valid nested chain in
-// strictly descending `unit_size` order compatible with `bounds`:
+// Checks that every loop group in `loops` forms a valid mixed-radix digit
+// decomposition compatible with `bounds`:
 //   - `0 <= valid <= alloc` for every group (and empty groups are non-partial).
-//   - Loops within each group appear in strictly decreasing `unit_size` order.
+//   - Loops within each group have distinct `unit_size`s bounded by `alloc`.
 //   - Every `unit_size` and bound is divisible by the group's smallest
 //     `unit_size`.
+//   - Whenever a finer loop is followed by a coarser loop of the same group
+//     (either later in `loops` or with a smaller positive `ldb`, i.e. later in
+//     `BuildPadding`'s `ldb`-descending order), its enclosing span `s` is
+//     divisible by `unit_size` and divides `alloc` and every later coarser
+//     `unit_size` in that group.
 static absl::Status CheckLoopGroupInvariants(
     absl::Span<const Loop> loops, absl::Span<const GroupBounds> bounds) {
   const int num_groups = static_cast<int>(bounds.size());
-  absl::InlinedVector<absl::InlinedVector<const Loop*, 4>, 4> by_group(
-      num_groups);
+  absl::InlinedVector<absl::InlinedVector<int64_t, 4>, 4> by_group(num_groups);
   for (const Loop& l : loops) {
     if (l.group_id < 0 || l.group_id >= num_groups) {
       return Internal("Loop group_id %d out of range [0, %d)", l.group_id,
@@ -2314,14 +2351,14 @@ static absl::Status CheckLoopGroupInvariants(
       return Internal("Loop in group %d has invalid unit_size %d", l.group_id,
                       l.unit_size);
     }
-    by_group[l.group_id].push_back(&l);
+    by_group[l.group_id].push_back(l.unit_size);
   }
   for (int g = 0; g < num_groups; ++g) {
     const GroupBounds& b = bounds[g];
     if (b.valid < 0 || b.valid > b.alloc) {
       return Internal("Group %d has invalid bounds %d/%d", g, b.valid, b.alloc);
     }
-    const auto& group = by_group[g];
+    auto& group = by_group[g];
     if (group.empty()) {
       if (b.is_partial()) {
         return Internal("Empty group %d has partial bounds %d/%d", g, b.valid,
@@ -2329,26 +2366,47 @@ static absl::Status CheckLoopGroupInvariants(
       }
       continue;
     }
-    if (b.alloc <= 0 || group.front()->unit_size > b.alloc) {
+    absl::c_sort(group, std::greater<int64_t>());
+    if (b.alloc <= 0 || group.front() > b.alloc) {
       return Internal("Group %d head unit_size %d exceeds alloc %d", g,
-                      group.front()->unit_size, b.alloc);
+                      group.front(), b.alloc);
     }
     for (size_t j = 1; j < group.size(); ++j) {
-      if (group[j - 1]->unit_size <= group[j]->unit_size) {
-        return Internal("Group %d loops are out of unit_size order (%d <= %d)",
-                        g, group[j - 1]->unit_size, group[j]->unit_size);
+      if (group[j - 1] <= group[j]) {
+        return Internal("Group %d has duplicate unit_size %d", g, group[j]);
       }
     }
-    const int64_t tail_unit = group.back()->unit_size;
-    for (const Loop* l : group) {
-      if (l->unit_size % tail_unit != 0) {
+    const int64_t tail_unit = group.back();
+    for (int64_t u : group) {
+      if (u % tail_unit != 0) {
         return Internal("Group %d unit_size %d is not divisible by tail %d", g,
-                        l->unit_size, tail_unit);
+                        u, tail_unit);
       }
     }
     if (b.valid % tail_unit != 0 || b.alloc % tail_unit != 0) {
       return Internal("Group %d bounds %d/%d not divisible by tail unit %d", g,
                       b.valid, b.alloc, tail_unit);
+    }
+  }
+  // Whenever a coarser loop `o` of the same group follows `l` (either later in
+  // `loops` or with a smaller positive `ldb` in `PadFrom`'s decreasing-`ldb`
+  // order), `SplitGuard` requires `l`'s span `s` to be a multiple of
+  // `l.unit_size` and to divide both `alloc` and `o.unit_size`.
+  for (size_t i = 0; i < loops.size(); ++i) {
+    const Loop& l = loops[i];
+    const int64_t s = EnclosingSpan(l, loops, bounds);
+    for (size_t k = 0; k < loops.size(); ++k) {
+      const Loop& o = loops[k];
+      if (o.group_id == l.group_id && o.unit_size > l.unit_size &&
+          (k > i || (o.ldb > 0 && o.ldb < l.ldb))) {
+        const int64_t alloc = bounds[l.group_id].alloc;
+        if (s % l.unit_size != 0 || alloc % s != 0 || o.unit_size % s != 0) {
+          return Internal(
+              "Group %d inverted pair (u=%d, span=%d, inner_u=%d, alloc=%d) "
+              "is not exact",
+              l.group_id, l.unit_size, s, o.unit_size, alloc);
+        }
+      }
     }
   }
   return absl::OkStatus();
@@ -2367,6 +2425,7 @@ std::string Loop::ToString() const {
 struct ChunkPlanBuilder {
   const Planner& plan;
   absl::Span<const Loop> chunk_loops;
+  absl::InlinedVector<int64_t, 8> chunk_spans;
   int a_unit_bits;
   int b_unit_bits;
   uint8_t pad_byte;
@@ -2394,6 +2453,10 @@ struct ChunkPlanBuilder {
                         ? plan.bits_per_element
                         : 8),
         pad_byte(plan.tile_padding.value_or(0)) {
+    chunk_spans.reserve(loops.size());
+    for (const Loop& l : loops) {
+      chunk_spans.push_back(EnclosingSpan(l, loops, chunk_bounds));
+    }
     if (!plan.tile_padding.has_value() || !plan.b_is_tiled ||
         !absl::c_any_of(chunk_bounds,
                         [](const GroupBounds& b) { return b.is_partial(); })) {
@@ -2436,15 +2499,141 @@ struct ChunkPlanBuilder {
     DCHECK(pad_idx.has_value());
   }
 
-  // Builds the `Plan` transferring all valid elements `[0, valid)` for
-  // `chunk_loops[idx..]`; unused padding slots in partial output tiles are left
-  // for `BuildPadding`.
+  // Pushes a tiled dimension's bounds guard `[... < valid]` past `loops[idx]`.
   //
-  // `rem_bounds[g]` holds `{valid, alloc}` along group `g` inside the current
-  // enclosing iteration (`0 <= valid <= alloc`). Stepping a loop of unit width
-  // `u = loop.unit_size` partitions `[0, valid)` into `valid / u` full units
-  // (`{u, u}`) and an optional trailing unit (`{valid % u, min(u, alloc -
-  // full_valid * u)}`).
+  // A tiled dimension of unpadded size `D` is traversed by one or more loops
+  // sharing a `group_id`, where loop `k` (variable `i_k`, full trip count
+  // `ext_k`) advances the element index along that dimension by
+  // `loops[k].unit_size`. An iteration visits a valid element iff
+  // `sum_k unit_size_k * i_k < D`; iterations with index `>= D` are tile
+  // padding. Because `Plan` loops have constant trip counts and no
+  // conditionals, we push this guard from outside in past one loop at a time,
+  // splitting each loop so its variable drops out.
+  //
+  // For example, copying input `a` to output `b` for 1D `s8[300]` with output
+  // tiling `(1024)(128)(4, 1)` has three loops -- `half` in `0..2` (`u = 512`),
+  // `lane` in `0..128` (`u = 1`), and `row` in `0..4` (`u = 128`) -- with
+  // `lane` outside `row`. Writing `[G]` above a loop nest to restrict it to
+  // iterations satisfying `G`:
+  //
+  //   [512*half + 128*row + lane < 300]
+  //   for half in 0..2:          // u=512, ext=2,   s=1024
+  //     for lane in 0..128:      // u=1,   ext=128, s=128
+  //       for row in 0..4:       // u=128, ext=4,   s=512
+  //         b[512*half + 4*lane + row] = a[512*half + 128*row + lane]
+  //
+  //   // 1. Push past `half` (`half == 0` keeps `< 300`; `half == 1` gets
+  //   //    `< 0`, which is pure padding):
+  //   [128*row + lane < 300]
+  //   for lane in 0..128:
+  //     for row in 0..4:
+  //       b[4*lane + row] = a[128*row + lane]
+  //
+  //   // 2. Push past `lane` (`300 = 256 + 44`; round `300` up/down to
+  //   //    multiples of `s = 128`):
+  //   for lane in 0..44:
+  //     [128*row < 384]
+  //     for row in 0..4:
+  //       b[4*lane + row] = a[128*row + lane]
+  //   for lane in 44..128:
+  //     [128*row < 256]
+  //     for row in 0..4:
+  //       b[4*lane + row] = a[128*row + lane]
+  //
+  //   // 3. Push past `row` (`384 / 128 = 3`, `256 / 128 = 2`):
+  //   for lane in 0..44:
+  //     for row in 0..3:
+  //       b[4*lane + row] = a[128*row + lane]
+  //   for lane in 44..128:
+  //     for row in 0..2:
+  //       b[4*lane + row] = a[128*row + lane]
+  //
+  // Parameters:
+  //   - `b`: the group's current `{valid, alloc}` (`valid` is the guard bound;
+  //     `alloc` is the group's padded size, unchanged across dividing splits
+  //     and shrunk to the block size on non-dividing `CacheBlockLoops` splits).
+  //   - `u`: the loop's `unit_size`.
+  //   - `span`: the loop's `EnclosingSpan` (smallest `unit_size > u` in the
+  //     group, or the group's initial `alloc` if none). Clamping
+  //     `s = min(span, b.alloc)` gives the loop's range (`s == span` on all
+  //     dividing splits, with trip count `ext = s / u`; on a non-dividing
+  //     `CacheBlockLoops` split, `ext = ceil(s / u)`).
+  //   - `has_inner_finer`: whether any later loop in the same group has
+  //     `unit_size < u` (if not, `F = 0` and `b.valid` is rounded up to a
+  //     multiple of `u` so `rem == 0`).
+  //
+  // General rule (`s % u == 0`, so `s = u * ext`): every remaining inner loop
+  // of the same group either has `unit_size >= s` (a multiple of `s`, summing
+  // to `C`) or `unit_size < u` (summing to `F`, with `0 <= F < u`). Write
+  // `b.valid = q + full*u + rem` where `q = (b.valid / s) * s` rounds `b.valid`
+  // down to a multiple of `s`, `0 <= full < ext`, and `0 <= rem < u`. Then
+  // `[C + u*i + F < b.valid]` splits into up to three sub-ranges of `i` whose
+  // inner guards omit `i`:
+  //   - `0 <= i < full`: `full_bounds = {q + s, b.alloc}`
+  //     (`[C + F < q + s]`, i.e. `C <= q` for any `F`).
+  //   - `i == full` (when `rem > 0`): `rem_bounds = {q + rem, b.alloc}`
+  //     (`[C + F < q + rem]`, substituting `i = full`).
+  //   - `tail <= i < ext` (`tail = full + (rem > 0 ? 1 : 0)`):
+  //     `tail_bounds = {q, b.alloc}` (`[C + F < q]`, i.e. `C < q`; pure padding
+  //     when `q == 0`).
+  //
+  // On a non-dividing `CacheBlockLoops` split (`s % u != 0`, where `C = 0`),
+  // the same `full`/`rem` split applies to `min(b.valid, s)` over `[0, ext)`:
+  // `padded_ext = s / u` (`ext` when `u` divides `s`, `ext - 1` otherwise) is
+  // the number of full-size iterations, and `last_alloc` (`b.alloc` when `u`
+  // divides `s`, else `s % u`) is the shrunk `alloc` for the final short
+  // iteration `i == ext - 1`.
+  struct GuardSplit {
+    int64_t full, rem, tail, ext, padded_ext;
+    GroupBounds full_bounds, rem_bounds, tail_bounds;
+    int64_t last_alloc;
+  };
+  static GuardSplit SplitGuard(GroupBounds b, int64_t u, int64_t span,
+                               bool has_inner_finer) {
+    const int64_t s = std::min(span, b.alloc);
+    const int64_t ext = CeilOfRatio(s, u);
+    if (s % u != 0) {
+      const int64_t v = std::min(b.valid, s);
+      const int64_t full = v / u;
+      const int64_t rem = v % u;
+      const int64_t tail = full + (rem > 0 ? 1 : 0);
+      const int64_t last_alloc = s % u;
+      return GuardSplit{full,
+                        rem,
+                        tail,
+                        ext,
+                        /*padded_ext=*/s / u,
+                        /*full_bounds=*/{u, u},
+                        /*rem_bounds=*/{rem, full == ext - 1 ? last_alloc : u},
+                        /*tail_bounds=*/{0, u},
+                        /*last_alloc=*/last_alloc};
+    }
+    DCHECK_EQ(b.alloc % s, 0);
+    const int64_t valid =
+        has_inner_finer ? b.valid
+                        : std::min(b.alloc, RoundUpTo<int64_t>(b.valid, u));
+    const int64_t q = (valid / s) * s;
+    const int64_t r = valid - q;
+    const int64_t full = r / u;
+    const int64_t rem = r % u;
+    if (!has_inner_finer) {
+      DCHECK_EQ(rem, 0);
+    }
+    const int64_t tail = full + (rem > 0 ? 1 : 0);
+    return GuardSplit{full,
+                      rem,
+                      tail,
+                      ext,
+                      /*padded_ext=*/ext,
+                      /*full_bounds=*/{full > 0 ? q + s : q, b.alloc},
+                      /*rem_bounds=*/{q + rem, b.alloc},
+                      /*tail_bounds=*/{q, b.alloc},
+                      /*last_alloc=*/b.alloc};
+  }
+
+  // Builds the `Plan` transferring all valid elements `[0, valid)` for
+  // `chunk_loops[idx..]`; unused padding slots in partial output tiles are
+  // left for `BuildPadding`.
   Plan BuildTransfer(size_t idx, std::vector<GroupBounds>& rem_bounds) const {
     if (idx == chunk_loops.size()) {
       switch (plan.transformation) {
@@ -2466,43 +2655,57 @@ struct ChunkPlanBuilder {
     const GroupBounds saved = rem_bounds[g];
     Plan transfer;
     {
-      // Scoped so `rem_bounds[g]` is restored to `saved` before `BuildPadding`
-      // runs at `pad_idx` below.
-      absl::Cleanup restore = [&] { rem_bounds[g] = saved; };
+      // Scoped so `rem_bounds[g]` is restored before `BuildPadding` runs at
+      // `pad_idx` below.
       const int64_t u = loop.unit_size;
-      const int64_t full_valid = saved.valid / u;
-      const int64_t part_valid = saved.valid % u;
+      bool has_inner_finer = false;
+      for (size_t k = idx + 1; k < chunk_loops.size(); ++k) {
+        if (chunk_loops[k].group_id == g && chunk_loops[k].unit_size < u) {
+          has_inner_finer = true;
+          break;
+        }
+      }
+      const GuardSplit d =
+          SplitGuard(saved, u, chunk_spans[idx], has_inner_finer);
+      absl::Cleanup restore_bounds = [&] { rem_bounds[g] = saved; };
       // Populate `Plan::Loop::padded_count` on partial tiles (e.g. 3 of 8 rows,
       // or 1 of 2 rows on a stride-1 tile axis like `bf16[1, 768]` tiled
       // `(2,128)(2,1)`) so `OptimizePlan` can use padded `Interleave` /
       // `Deinterleave`; omit it on non-stride-1 single-trip loops so they fold
       // away immediately.
       const bool record_tile_padding =
-          part_valid == 0 &&
-          (full_valid > 1 ||
+          d.tail_bounds.valid == 0 && d.rem == 0 &&
+          (d.full > 1 ||
            (plan.a_is_tiled && loop.lda == plan.elem_size_in_bytes) ||
            (plan.b_is_tiled && loop.ldb == plan.elem_size_in_bytes));
-      const int64_t padded_count =
-          record_tile_padding ? (saved.alloc / u) : full_valid;
+      const int64_t padded_count = record_tile_padding ? d.padded_ext : d.full;
       const int64_t lda_bits = loop.lda * a_unit_bits;
       const int64_t ldb_bits = loop.ldb * b_unit_bits;
 
-      rem_bounds[g] = GroupBounds{u, u};
-      Plan full_plan =
-          (full_valid > 0)
-              ? Plan::MakeLoop(full_valid, lda_bits, ldb_bits,
-                               BuildTransfer(idx + 1, rem_bounds), padded_count)
-              : Plan::MakeNoop();
-
-      Plan partial_plan = Plan::MakeNoop();
-      if (part_valid > 0) {
-        rem_bounds[g] =
-            GroupBounds{part_valid, std::min(u, saved.alloc - full_valid * u)};
-        partial_plan =
-            Plan::MakeOffset(full_valid * lda_bits, full_valid * ldb_bits,
-                             BuildTransfer(idx + 1, rem_bounds));
+      Plan head_plan = Plan::MakeNoop();
+      if (d.full > 0) {
+        rem_bounds[g] = d.full_bounds;
+        head_plan =
+            Plan::MakeLoop(d.full, lda_bits, ldb_bits,
+                           BuildTransfer(idx + 1, rem_bounds), padded_count);
       }
-      transfer = Plan::MakeSeq(std::move(full_plan), std::move(partial_plan));
+      Plan mid_plan = Plan::MakeNoop();
+      if (d.rem > 0) {
+        rem_bounds[g] = d.rem_bounds;
+        mid_plan = Plan::MakeOffset(d.full * lda_bits, d.full * ldb_bits,
+                                    BuildTransfer(idx + 1, rem_bounds));
+      }
+      Plan tail_plan = Plan::MakeNoop();
+      if (d.tail < d.ext && d.tail_bounds.valid > 0) {
+        rem_bounds[g] = d.tail_bounds;
+        tail_plan = Plan::MakeOffset(
+            d.tail * lda_bits, d.tail * ldb_bits,
+            Plan::MakeLoop(d.ext - d.tail, lda_bits, ldb_bits,
+                           BuildTransfer(idx + 1, rem_bounds)));
+      }
+      transfer = Plan::MakeSeq(
+          std::move(head_plan),
+          Plan::MakeSeq(std::move(mid_plan), std::move(tail_plan)));
     }
 
     if (pad_idx == idx) {
@@ -2511,74 +2714,77 @@ struct ChunkPlanBuilder {
     return transfer;
   }
 
-  // Emits the padding plan for `loops[idx..]`. Stepping `loop` by
-  // `u = loop.unit_size` partitions `[0, alloc)` into up to four ranges:
-  //   1. `[0, full_valid)`: full valid units (`{u, u}`, search deeper).
-  //   2. `full_valid`: straddling unit if `valid % u > 0`
-  //      (`{part_valid, min(u, alloc - full_valid * u)}`, search deeper).
-  //   3. `[pad_begin, full_alloc)`: full padding units (`{0, u}`, fill all).
-  //   4. `full_alloc`: trailing partial padding unit if `alloc % u > 0` and
-  //      `full_alloc >= pad_begin` (`{0, part_alloc}`, fill all).
-  // When `is_padding` is true, an enclosing loop is already in padding, so
-  // `valid` is treated as 0 and all of `[0, alloc)` falls into (3) and (4).
-  Plan PadFrom(absl::Span<const Loop> loops, size_t idx, bool is_padding,
+  struct PadLoop {
+    Loop loop;
+    int64_t span;
+  };
+
+  // Emits the padding plan for `loops[idx..]` using the same `SplitGuard`
+  // decomposition as `BuildTransfer`. When `is_padding` is true, an enclosing
+  // loop is already in padding, so `valid` is treated as 0 and all of
+  // `[0, alloc)` is filled.
+  Plan PadFrom(absl::Span<const PadLoop> loops, size_t idx, bool is_padding,
                std::vector<GroupBounds>& rem_bounds) const {
     if (idx == loops.size()) {
       return is_padding ? Plan::MakeFill1D(
                               plan.elem_size_in_bytes * b_unit_bits, pad_byte)
                         : Plan::MakeNoop();
     }
-    const Loop& loop = loops[idx];
+    const Loop& loop = loops[idx].loop;
+    const int64_t span = loops[idx].span;
     const int g = loop.group_id;
     const GroupBounds saved = rem_bounds[g];
-    absl::Cleanup restore = [&] { rem_bounds[g] = saved; };
     const int64_t u = loop.unit_size;
     const int64_t ldb_bits = loop.ldb * b_unit_bits;
 
     const int64_t raw_valid = is_padding ? 0 : saved.valid;
-    const int64_t valid = (u == 1 && b_unit_bits < 8 && loop.ldb == 1)
-                              ? RoundUpTo<int64_t>(raw_valid, 8 / b_unit_bits)
-                              : raw_valid;
-    const int64_t full_valid = valid / u;
-    const int64_t part_valid = valid % u;
-    const int64_t pad_begin = full_valid + (part_valid > 0 ? 1 : 0);
-    const int64_t full_alloc = saved.alloc / u;
-    const int64_t part_alloc = saved.alloc % u;
+    bool has_inner_coarser = false;
+    bool has_inner_finer = false;
+    for (size_t k = idx + 1; k < loops.size(); ++k) {
+      if (loops[k].loop.group_id == g) {
+        has_inner_coarser |= loops[k].loop.unit_size > u;
+        has_inner_finer |= loops[k].loop.unit_size < u;
+      }
+    }
+    const int64_t valid =
+        (!has_inner_coarser && b_unit_bits < 8 && loop.ldb == 1)
+            ? std::min(saved.alloc,
+                       RoundUpTo<int64_t>(raw_valid, (8 / b_unit_bits) * u))
+            : raw_valid;
+    const GuardSplit d =
+        SplitGuard({valid, saved.alloc}, u, span, has_inner_finer);
+    absl::Cleanup restore_bounds = [&] { rem_bounds[g] = saved; };
 
     std::vector<Plan> parts;
-    if (idx + 1 < loops.size()) {
-      if (full_valid > 0) {
-        rem_bounds[g] = GroupBounds{u, u};
-        parts.push_back(Plan::MakeLoop(
-            full_valid, /*da_bits=*/0, ldb_bits,
-            PadFrom(loops, idx + 1, /*is_padding=*/false, rem_bounds)));
-      }
-      if (part_valid > 0) {
-        rem_bounds[g] =
-            GroupBounds{part_valid, std::min(u, saved.alloc - full_valid * u)};
+    if (d.full > 0) {
+      rem_bounds[g] = d.full_bounds;
+      parts.push_back(
+          Plan::MakeLoop(d.full, /*da_bits=*/0, ldb_bits,
+                         PadFrom(loops, idx + 1, is_padding, rem_bounds)));
+    }
+    if (d.rem > 0) {
+      rem_bounds[g] = d.rem_bounds;
+      parts.push_back(
+          Plan::MakeOffset(/*da_bits=*/0, d.full * ldb_bits,
+                           PadFrom(loops, idx + 1, is_padding, rem_bounds)));
+    }
+    if (d.tail < d.ext) {
+      const bool tail_is_pad = is_padding || d.tail_bounds.valid == 0;
+      const bool split_last = d.last_alloc < d.tail_bounds.alloc;
+      const int64_t tail_end = split_last ? (d.ext - 1) : d.ext;
+      if (d.tail < tail_end) {
+        rem_bounds[g] = d.tail_bounds;
         parts.push_back(Plan::MakeOffset(
-            /*da_bits=*/0, full_valid * ldb_bits,
-            PadFrom(loops, idx + 1, /*is_padding=*/false, rem_bounds)));
+            /*da_bits=*/0, d.tail * ldb_bits,
+            Plan::MakeLoop(tail_end - d.tail, /*da_bits=*/0, ldb_bits,
+                           PadFrom(loops, idx + 1, tail_is_pad, rem_bounds))));
       }
-    } else {
-      DCHECK_EQ(part_valid, 0);
-      DCHECK_EQ(part_alloc, 0);
-    }
-    if (pad_begin < full_alloc) {
-      rem_bounds[g] = GroupBounds{0, u};
-      const int64_t pad_count = full_alloc - pad_begin;
-      parts.push_back(Plan::MakeOffset(
-          /*da_bits=*/0, pad_begin * ldb_bits,
-          Plan::MakeLoop(
-              pad_count, /*da_bits=*/0, ldb_bits,
-              PadFrom(loops, idx + 1, /*is_padding=*/true, rem_bounds))));
-    }
-    if (part_alloc > 0 && full_alloc >= pad_begin) {
-      DCHECK_LT(idx + 1, loops.size());
-      rem_bounds[g] = GroupBounds{0, part_alloc};
-      parts.push_back(Plan::MakeOffset(
-          /*da_bits=*/0, full_alloc * ldb_bits,
-          PadFrom(loops, idx + 1, /*is_padding=*/true, rem_bounds)));
+      if (split_last) {
+        rem_bounds[g] = GroupBounds{0, d.last_alloc};
+        parts.push_back(Plan::MakeOffset(
+            /*da_bits=*/0, (d.ext - 1) * ldb_bits,
+            PadFrom(loops, idx + 1, /*is_padding=*/true, rem_bounds)));
+      }
     }
     return Plan::MakeSeq(std::move(parts));
   }
@@ -2606,39 +2812,38 @@ struct ChunkPlanBuilder {
   // padding loops into a single `Fill1D`.
   Plan BuildPadding(size_t start_idx,
                     std::vector<GroupBounds>& rem_bounds) const {
-    std::vector<Loop> loops;
+    std::vector<PadLoop> loops;
     loops.reserve(chunk_loops.size() - start_idx);
     for (size_t i = start_idx; i < chunk_loops.size(); ++i) {
-      const Loop& l = chunk_loops[i];
-      if (l.ldb != 0) {
-        loops.push_back(l);
+      if (chunk_loops[i].ldb != 0) {
+        loops.push_back({chunk_loops[i], chunk_spans[i]});
       }
     }
-    absl::c_sort(loops, [](const Loop& a, const Loop& b) {
-      return std::make_tuple(a.ldb, a.unit_size) >
-             std::make_tuple(b.ldb, b.unit_size);
+    absl::c_sort(loops, [](const PadLoop& a, const PadLoop& b) {
+      return std::make_tuple(a.loop.ldb, a.loop.unit_size) >
+             std::make_tuple(b.loop.ldb, b.loop.unit_size);
     });
     // Collapse adjacent cache-blocked pairs of the same group (where `outer`
-    // is a uniform strip-mine of `inner`) so their padding stays one `Fill1D`.
+    // is a uniform strip-mine of `inner` with no intervening `unit_size`) so
+    // their padding stays one `Fill1D`.
     size_t out = 0;
-    for (const Loop& l : loops) {
-      if (out > 0 && loops[out - 1].group_id == l.group_id &&
-          loops[out - 1].ldb * l.unit_size ==
-              l.ldb * loops[out - 1].unit_size) {
-        loops[out - 1] = l;
+    for (const PadLoop& l : loops) {
+      if (out > 0 && loops[out - 1].loop.group_id == l.loop.group_id &&
+          loops[out - 1].loop.unit_size == l.span &&
+          loops[out - 1].loop.ldb * l.loop.unit_size ==
+              l.loop.ldb * loops[out - 1].loop.unit_size) {
+        loops[out - 1] = {l.loop, loops[out - 1].span};
       } else {
         loops[out++] = l;
       }
     }
     loops.resize(out);
-
     return PadFrom(loops, /*idx=*/0, /*is_padding=*/false, rem_bounds);
   }
 };
 
 // Builds the execution `Plan` for `chunk_id`.
 Plan Planner::BuildChunkPlan(int chunk_id) const {
-  DCHECK(!a_dims.empty());
   std::vector<GroupBounds> bounds = chunk_bounds[chunk_id];
   for (const Loop& l : loop_order) {
     if (bounds[l.group_id].alloc == 0) {
@@ -2761,6 +2966,9 @@ absl::StatusOr<FlattenedPlan> BuildTransposePlan(const PlanOptions& o) {
   absl::InlinedVector<int64_t, 4> outer_strides(ndim, 0);
   absl::InlinedVector<int64_t, 4> inner_strides(ndim, 0);
   for (const TiledAxis& axis : plan.a_axes) {
+    if (axis.dim < 0) {
+      continue;
+    }
     if (!axis.is_inner) {
       outer_strides[axis.dim] = axis.stride;
     }
@@ -2804,7 +3012,9 @@ absl::StatusOr<FlattenedPlan> BuildTransposePlan(const PlanOptions& o) {
     plan.permutation.push_back(inv_dim_order[o.permutation[i]]);
   }
   for (TiledAxis& axis : plan.a_axes) {
-    axis.dim = inv_dim_order[axis.dim];
+    if (axis.dim >= 0) {
+      axis.dim = inv_dim_order[axis.dim];
+    }
   }
 
   plan.a_is_tiled = HasNonTrivialTiling(plan.a_axes);
@@ -3003,13 +3213,6 @@ absl::Status Planner::Initialize() {
   if (num_elems == 0) {
     return absl::OkStatus();
   }
-  if (a_dims.empty()) {
-    a_dims.push_back(1);
-    permutation.push_back(0);
-    a_axes.push_back(TiledAxis{0, 1, 1, elem_size_in_bytes, false});
-    b_axes.push_back(TiledAxis{0, 1, 1, elem_size_in_bytes, false});
-  }
-
   // permutation maps dimensions of b to a
   // inverse_permutation maps dimensions of a to b
   std::vector<int64_t> inverse_permutation = InversePermutation(permutation);
@@ -3023,37 +3226,25 @@ absl::Status Planner::Initialize() {
     }
   }
 
-  // 1. Turn each dimension into its nested loop group. At most one of A and B
-  //    is tiled.
+  // 1. Emit each dimension's loops in outer-to-inner tiling order, followed by
+  //    any prepended size-1 tile dimensions (`dim < 0`). At most one of A and
+  //    B is tiled.
   loop_order.clear();
   group_bounds.clear();
   group_bounds.reserve(ndim);
-  absl::Span<const TiledAxis> tiled_axes = a_is_tiled ? a_axes : b_axes;
-  absl::Span<const TiledAxis> untiled_axes = a_is_tiled ? b_axes : a_axes;
-  absl::InlinedVector<absl::InlinedVector<TiledAxis, 4>, 4> axes_by_dim(ndim);
-  for (const TiledAxis& axis : tiled_axes) {
-    axes_by_dim[axis.dim].push_back(axis);
-  }
-  absl::InlinedVector<int64_t, 4> untiled_strides(ndim, 0);
-  for (const TiledAxis& axis : untiled_axes) {
-    if (!axis.is_inner) {
-      untiled_strides[axis.dim] = axis.stride;
-    }
-  }
-  for (int i = 0; i < ndim; ++i) {
-    const int b_dim = inverse_permutation[i];
-    const int64_t dim_size = a_dims[i];
-    absl::Span<const TiledAxis> dim_axes = axes_by_dim[a_is_tiled ? i : b_dim];
-    const int64_t untiled_stride = untiled_strides[a_is_tiled ? b_dim : i];
+  // Tiled dimensions with a remainder share one `group_id` so inner loop
+  // bounds stay coupled to the enclosing tile; evenly-divided dimensions give
+  // each tiling level its own single-loop group (`unit_size = 1`) so
+  // `ChooseLoopOrder` and `CoalesceLoops` can treat them independently.
+  auto emit_dim_loops = [&](int64_t valid, absl::Span<const TiledAxis> dim_axes,
+                            int64_t untiled_stride) {
     const int64_t t0 = dim_axes.front().unit_size;
-    const bool has_remainder = (dim_size % t0 != 0);
-    // Tiled dimensions with a remainder share one `group_id` so inner loop
-    // bounds stay coupled to the enclosing tile. Evenly-divided dimensions
-    // give each level its own single-loop group (`unit_size = 1`).
+    const int64_t alloc = dim_axes.front().extent * t0;
+    const bool has_remainder = (valid != alloc);
     int shared_g = -1;
     if (has_remainder) {
       shared_g = static_cast<int>(group_bounds.size());
-      group_bounds.push_back(GroupBounds{dim_size, RoundUpTo(dim_size, t0)});
+      group_bounds.push_back(GroupBounds{valid, alloc});
     }
     for (const TiledAxis& axis : dim_axes) {
       if (axis.extent == 1) {
@@ -3073,6 +3264,35 @@ absl::Status Planner::Initialize() {
       loop_order.push_back(Loop{/*group_id=*/g, /*unit_size=*/unit_size,
                                 /*lda=*/stride_a, /*ldb=*/stride_b});
     }
+  };
+  absl::Span<const TiledAxis> tiled_axes = a_is_tiled ? a_axes : b_axes;
+  absl::Span<const TiledAxis> untiled_axes = a_is_tiled ? b_axes : a_axes;
+  absl::InlinedVector<absl::InlinedVector<TiledAxis, 4>, 4> axes_by_dim(ndim);
+  absl::InlinedVector<absl::InlinedVector<TiledAxis, 4>, 2> synth_axes;
+  for (const TiledAxis& axis : tiled_axes) {
+    if (axis.dim >= 0) {
+      axes_by_dim[axis.dim].push_back(axis);
+    } else {
+      const size_t idx = static_cast<size_t>(-1 - axis.dim);
+      if (idx >= synth_axes.size()) {
+        synth_axes.resize(idx + 1);
+      }
+      synth_axes[idx].push_back(axis);
+    }
+  }
+  absl::InlinedVector<int64_t, 4> untiled_strides(ndim, 0);
+  for (const TiledAxis& axis : untiled_axes) {
+    if (axis.dim >= 0 && !axis.is_inner) {
+      untiled_strides[axis.dim] = axis.stride;
+    }
+  }
+  for (int i = 0; i < ndim; ++i) {
+    const int b_dim = inverse_permutation[i];
+    emit_dim_loops(a_dims[i], axes_by_dim[a_is_tiled ? i : b_dim],
+                   untiled_strides[a_is_tiled ? b_dim : i]);
+  }
+  for (int s = static_cast<int>(synth_axes.size()) - 1; s >= 0; --s) {
+    emit_dim_loops(/*valid=*/1, synth_axes[s], /*untiled_stride=*/0);
   }
 
   auto loops_to_string = [](absl::Span<const Loop> loops) {
@@ -3108,8 +3328,7 @@ absl::Status Planner::Initialize() {
     int fallback = -1;
     int any = -1;
     for (int i = static_cast<int>(loop_order.size()) - 1; i >= 0; --i) {
-      if (loop_order[i].unit_size == 1 &&
-          loop_order[i].*stride == elem_size_in_bytes) {
+      if (loop_order[i].*stride == elem_size_in_bytes) {
         const int64_t trip =
             MaxValidTripCount(loop_order[i], loop_order, group_bounds);
         if (trip > 1 && trip % required_align == 0) {
@@ -3129,15 +3348,20 @@ absl::Status Planner::Initialize() {
       (transformation == Transformation::kEf57ToF64) ? 2 : 1;
   const int a_req_align =
       (transformation == Transformation::kF64ToEf57) ? 2 : 1;
+  // `loop_b_idx` can be -1 for a 0D input with non-trivial `input_tiling`
+  // (e.g. `dims = {}`, `input_tiling = {{128}}`), where the only loop is the
+  // prepended input-tile axis with `ldb = 0`.
   int loop_b_idx = find_stride1_loop(&Loop::ldb, b_req_align);
-  CHECK_GE(loop_b_idx, 0);
 
   const int64_t b_trip =
-      MaxValidTripCount(loop_order[loop_b_idx], loop_order, group_bounds);
-  int loop_a_idx = (loop_order[loop_b_idx].lda == elem_size_in_bytes &&
-                    b_trip > 1 && b_trip % a_req_align == 0)
-                       ? loop_b_idx
-                       : find_stride1_loop(&Loop::lda, a_req_align);
+      (loop_b_idx >= 0)
+          ? MaxValidTripCount(loop_order[loop_b_idx], loop_order, group_bounds)
+          : 0;
+  int loop_a_idx =
+      (loop_b_idx >= 0 && loop_order[loop_b_idx].lda == elem_size_in_bytes &&
+       b_trip > 1 && b_trip % a_req_align == 0)
+          ? loop_b_idx
+          : find_stride1_loop(&Loop::lda, a_req_align);
 
   // Returns true if every row/tile of the sub-byte buffer starts on a whole
   // byte boundary, so the inner transpose loops can pack or unpack in place.
@@ -3153,6 +3377,9 @@ absl::Status Planner::Initialize() {
     for (int i = 0; i < static_cast<int>(loop_order.size()); ++i) {
       const int64_t stride = for_b ? loop_order[i].ldb : loop_order[i].lda;
       if (i != inner_idx && stride != 0) {
+        if (i > inner_idx && loop_order[i].group_id == inner.group_id) {
+          return false;
+        }
         if (stride % elements_per_byte != 0) {
           return false;
         }
@@ -3213,7 +3440,7 @@ absl::Status Planner::Initialize() {
   };
   const int input_align = element_alignment(/*for_output=*/false);
   const int output_align = element_alignment(/*for_output=*/true);
-  if (loop_a_idx == loop_b_idx) {
+  if (loop_a_idx >= 0 && loop_a_idx == loop_b_idx) {
     loop_order[loop_a_idx].inc = std::max(input_align, output_align);
   } else {
     const int64_t cacheline_elems =
@@ -3222,7 +3449,9 @@ absl::Status Planner::Initialize() {
       const int64_t trip = MaxValidTripCount(l, loop_order, group_bounds);
       l.inc = RoundUpTo<int64_t>(std::min(trip, cacheline_elems), align);
     };
-    align_axis(loop_order[loop_b_idx], output_align);
+    if (loop_b_idx >= 0) {
+      align_axis(loop_order[loop_b_idx], output_align);
+    }
     if (loop_a_idx >= 0) {
       align_axis(loop_order[loop_a_idx], input_align);
     }
@@ -3402,9 +3631,8 @@ void ChooseLoopOrder(std::vector<Loop>& loop_order,
                      int output_elements_per_byte) {
   // Loop order heuristic: try to make loops with small strides innermost.
   // Greedily picks loops from slowest-varying (outer) to fastest-varying
-  // (inner), keeping loops within each `group_id` in strictly descending
-  // `unit_size` order as the sole hard constraint and ordering eligible loops
-  // into three buckets:
+  // (inner), preserving each `group_id`'s outer-to-inner tiling order as the
+  // sole hard constraint and ordering eligible loops into three buckets:
   //   bucket 0: outer loops whose A and B strides are both >= 64 bytes
   //             (`kL1BlockBits`, or zero-stride, or all non-leaf loops when a
   //             wide > 16 B contiguous leaf loop is present)
@@ -3439,9 +3667,9 @@ void ChooseLoopOrder(std::vector<Loop>& loop_order,
 
   struct Candidate {
     Loop loop;
-    // Fixed depth within `loop.group_id`: count of loops in the input with the
-    // same `group_id` and strictly larger `unit_size`. Used as a tie-breaker so
-    // outer loops precede inner loops on equal cache-miss cost.
+    // Fixed depth within `loop.group_id`: count of earlier loops in the same
+    // group. Used as a tie-breaker so outer loops precede inner loops on equal
+    // cache-miss cost.
     int depth = 0;
     int bucket = 0;
     int64_t min_bits = 0;
@@ -3499,7 +3727,7 @@ void ChooseLoopOrder(std::vector<Loop>& loop_order,
         std::abs(l.ldb) <= kMaxOuterBlockSizeBytes * output_elements_per_byte;
     for (int j = 0; j < n; ++j) {
       const Loop& other = loop_order[j];
-      if (other.group_id == l.group_id && other.unit_size > l.unit_size) {
+      if (other.group_id == l.group_id && j < i) {
         ++depth;
       } else if (is_l1_tile && bucket[j] == 1 && other.group_id == l.group_id &&
                  other.unit_size < l.unit_size) {
@@ -3602,10 +3830,9 @@ void ChooseLoopOrder(std::vector<Loop>& loop_order,
     for (int i = 0; i < remaining.size(); ++i) {
       const Loop& l = remaining[i].loop;
 
-      // Hard constraint: keep outer (larger `unit_size`) loops before inner
-      // loops of the same group.
+      // Hard constraint: preserve each group's outer-to-inner tiling order.
       auto is_enclosing = [&](const Candidate& r) {
-        return r.loop.group_id == l.group_id && r.loop.unit_size > l.unit_size;
+        return r.loop.group_id == l.group_id && r.depth < remaining[i].depth;
       };
       if (absl::c_any_of(remaining, is_enclosing)) {
         continue;
@@ -3928,9 +4155,9 @@ void Planner::IdentifyContiguousLoops() {
 void RemoveTrivialLoops(std::vector<Loop>& loops,
                         absl::Span<const GroupBounds> bounds) {
   std::erase_if(loops, [&](const Loop& loop) {
-    // Within a group `unit_size` strictly decreases, so every inner loop has
-    // `extent >= 2`. Only an outermost loop covering the entire group has
-    // `extent == 1`.
+    // Every non-outermost loop has `unit_size < EnclosingSpan <= alloc`, so
+    // `unit_size >= alloc` only matches a single-iteration outermost loop
+    // regardless of within-group ordering.
     return loop.unit_size >= bounds[loop.group_id].alloc;
   });
 }
@@ -4028,7 +4255,9 @@ bool CacheBlockLoops(std::vector<Loop>& loops,
 
   // Uniformly splits `orig` by `factor` inside its existing `group_id`;
   // `outer.unit_size` falls strictly between the enclosing span and
-  // `orig.unit_size`, so sibling loops and `GroupBounds` need no adjustment.
+  // `orig.unit_size`, so sibling loops and `GroupBounds` need no adjustment
+  // (provided `can_split` holds, which requires `factor` to divide
+  // `LoopExtent(orig)` for inverted groups).
   auto push_split = [](std::vector<Loop>& dst, const Loop& orig,
                        int64_t factor) {
     Loop outer = orig;
@@ -4038,6 +4267,23 @@ bool CacheBlockLoops(std::vector<Loop>& loops,
     outer.inc = 1;
     dst.push_back(outer);
     dst.push_back(orig);
+  };
+  // When a coarser loop of the same group follows `loops[idx]` (either later
+  // in `loops` or with a smaller positive `ldb` in `BuildPadding`'s
+  // `ldb`-descending order), `SplitGuard` requires `factor` to divide
+  // `LoopExtent(loops[idx])` so the enclosing span stays divisible by `u`.
+  auto can_split = [&](size_t idx, int64_t factor) {
+    const Loop& orig = loops[idx];
+    bool has_later_coarser = false;
+    for (size_t k = 0; k < loops.size(); ++k) {
+      const Loop& o = loops[k];
+      if (o.group_id == orig.group_id && o.unit_size > orig.unit_size &&
+          (k > idx || (o.ldb > 0 && o.ldb < orig.ldb))) {
+        has_later_coarser = true;
+        break;
+      }
+    }
+    return !has_later_coarser || LoopExtent(orig, loops, bounds) % factor == 0;
   };
 
   // Splitting only helps when `ChooseLoopOrder` has another loop to interleave
@@ -4104,7 +4350,8 @@ bool CacheBlockLoops(std::vector<Loop>& loops,
       }
     }
     if (factor <= 0 || factor >= MaxValidTripCount(orig, loops, bounds) ||
-        (factor * abs_ldb) / output_elements_per_byte < kMinSplitBurstBytes) {
+        (factor * abs_ldb) / output_elements_per_byte < kMinSplitBurstBytes ||
+        !can_split(i, factor)) {
       out.push_back(orig);
       l2_split.push_back(false);
       continue;
@@ -4159,7 +4406,7 @@ bool CacheBlockLoops(std::vector<Loop>& loops,
             factor = static_cast<int64_t>(
                 std::bit_floor(static_cast<uint64_t>(trip)));
           }
-          if (factor > 1 && factor < trip) {
+          if (factor > 1 && factor < trip && can_split(i, factor)) {
             push_split(out, orig, factor);
             did_l1_split = true;
             continue;
