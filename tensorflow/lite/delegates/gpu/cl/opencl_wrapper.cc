@@ -98,8 +98,7 @@ ABSL_ATTRIBUTE_NO_SANITIZE_CFI void* AndroidDlopenSphalLibrary(
 #ifdef __WINDOWS__
 void LoadOpenCLFunctions(HMODULE libopencl);
 #else
-ABSL_ATTRIBUTE_NO_SANITIZE_CFI void LoadOpenCLFunctions(void* libopencl,
-                                                        bool use_wrapper);
+void LoadOpenCLFunctions(void* libopencl, bool use_wrapper);
 #endif
 
 ABSL_ATTRIBUTE_NO_SANITIZE_CFI absl::Status LoadOpenCLOnce() {
