@@ -1293,6 +1293,7 @@ cc_library(
         "//xla/backends/gpu/tests:__pkg__",
         "//xla/backends/gpu/hlo/transforms:__subpackages__",
         "//xla/stream_executor/sycl:__pkg__",
+        "//xla/tools/gpu_cost_model_eval:__pkg__",
         "//third_party/pathways/configuration:__subpackages__",
     ]),
     deps = [
