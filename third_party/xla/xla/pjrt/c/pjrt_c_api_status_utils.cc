@@ -32,17 +32,9 @@ limitations under the License.
 #include "xla/tsl/platform/errors.h"
 #include "xla/tsl/platform/status.h"
 #include "xla/tsl/protobuf/error_codes.pb.h"
+#include "xla/tsl/util/no_cfi_call.h"
 
 namespace pjrt {
-
-namespace {
-
-template <typename R, typename... Params, typename... Args>
-ABSL_ATTRIBUTE_NO_SANITIZE_CFI R NoCfiCall(R (*fn)(Params...), Args&&... args) {
-  return fn(std::forward<Args>(args)...);
-}
-
-}  // namespace
 
 PJRT_ErrorDeleter MakeErrorDeleter(const PJRT_Api* api) {
   return [api](PJRT_Error* error) -> void {
@@ -51,7 +43,7 @@ PJRT_ErrorDeleter MakeErrorDeleter(const PJRT_Api* api) {
     destroy_args.extension_start = nullptr;
     destroy_args.error = error;
 
-    NoCfiCall(api->PJRT_Error_Destroy, &destroy_args);
+    tsl::NoCfiCall(api->PJRT_Error_Destroy, &destroy_args);
   };
 }
 
@@ -60,7 +52,8 @@ PJRT_Error_Code GetErrorCode(const PJRT_Error* error, const PJRT_Api* api) {
   args.struct_size = PJRT_Error_GetCode_Args_STRUCT_SIZE;
   args.extension_start = nullptr;
   args.error = error;
-  pjrt::LogFatalIfPjrtError(NoCfiCall(api->PJRT_Error_GetCode, &args), api);
+  pjrt::LogFatalIfPjrtError(tsl::NoCfiCall(api->PJRT_Error_GetCode, &args),
+                            api);
   return args.code;
 }
 
@@ -137,7 +130,7 @@ absl::string_view GetPjrtErrorMessage(const PJRT_Error* error,
   message_args.struct_size = PJRT_Error_Message_Args_STRUCT_SIZE;
   message_args.extension_start = nullptr;
   message_args.error = error;
-  NoCfiCall(api->PJRT_Error_Message, &message_args);
+  tsl::NoCfiCall(api->PJRT_Error_Message, &message_args);
   return absl::string_view(message_args.message, message_args.message_size);
 }
 
@@ -170,7 +163,7 @@ absl::Status PjrtErrorToStatus(const PJRT_Error* error, const PJRT_Api* api) {
       };
       args.user_arg = &status;
       pjrt::LogFatalIfPjrtError(
-          NoCfiCall(api->PJRT_Error_ForEachPayload, &args), api);
+          tsl::NoCfiCall(api->PJRT_Error_ForEachPayload, &args), api);
     }
   }
   return status;

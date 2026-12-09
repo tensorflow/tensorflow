@@ -428,6 +428,26 @@ tsl_cc_test(
 )
 
 cc_library(
+    name = "no_cfi_call",
+    hdrs = ["no_cfi_call.h"],
+    visibility = [
+        "//xla/backends/profiler/plugin:__pkg__",
+        "//xla/megascale/c_api_client:__pkg__",
+        "//xla/pjrt/c:__pkg__",
+    ],
+    deps = ["@com_google_absl//absl/base:core_headers"],
+)
+
+tsl_cc_test(
+    name = "no_cfi_call_test",
+    srcs = ["no_cfi_call_test.cc"],
+    deps = [
+        ":no_cfi_call",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+cc_library(
     name = "safe_reinterpret_cast",
     hdrs = ["safe_reinterpret_cast.h"],
 )

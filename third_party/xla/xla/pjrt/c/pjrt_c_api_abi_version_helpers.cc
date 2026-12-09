@@ -17,9 +17,7 @@ limitations under the License.
 
 #include <memory>
 #include <string>
-#include <utility>
 
-#include "absl/base/attributes.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "xla/pjrt/c/pjrt_c_api.h"
@@ -29,17 +27,9 @@ limitations under the License.
 #include "xla/pjrt/c_api_client/pjrt_c_api_client.h"
 #include "xla/pjrt/pjrt_abi_version.h"
 #include "xla/pjrt/proto/pjrt_abi_version.pb.h"
+#include "xla/tsl/util/no_cfi_call.h"
 
 namespace pjrt {
-
-namespace {
-
-template <typename R, typename... Params, typename... Args>
-ABSL_ATTRIBUTE_NO_SANITIZE_CFI R NoCfiCall(R (*fn)(Params...), Args&&... args) {
-  return fn(std::forward<Args>(args)...);
-}
-
-}  // namespace
 
 absl::StatusOr<std::unique_ptr<xla::PjRtRuntimeAbiVersion>>
 CApiRuntimeAbiVersionFromProto(const xla::PjRtRuntimeAbiVersionProto& proto,
@@ -65,7 +55,7 @@ CApiRuntimeAbiVersionFromProto(const xla::PjRtRuntimeAbiVersionProto& proto,
   args.serialized_proto = serialized_proto.c_str();
   args.serialized_proto_size = serialized_proto.size();
   RETURN_STATUS_IF_PJRT_ERROR(
-      NoCfiCall(extension->runtime_abi_version_from_proto, &args), c_api);
+      tsl::NoCfiCall(extension->runtime_abi_version_from_proto, &args), c_api);
   return std::make_unique<xla::PjRtCApiRuntimeAbiVersion>(args.abi_version,
                                                           c_api, extension);
 }
@@ -94,7 +84,8 @@ CApiExecutableAbiVersionFromProto(
   args.serialized_proto = serialized_proto.c_str();
   args.serialized_proto_size = serialized_proto.size();
   RETURN_STATUS_IF_PJRT_ERROR(
-      NoCfiCall(extension->executable_abi_version_from_proto, &args), c_api);
+      tsl::NoCfiCall(extension->executable_abi_version_from_proto, &args),
+      c_api);
   return std::make_unique<xla::PjRtCApiExecutableAbiVersion>(args.abi_version,
                                                              c_api, extension);
 }
