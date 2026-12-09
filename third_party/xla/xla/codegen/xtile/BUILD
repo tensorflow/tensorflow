@@ -35,6 +35,7 @@ tf_proto_library(
     name = "xtile_config_proto",
     srcs = ["xtile_config.proto"],
     make_default_target_header_only = True,
+    deps = ["//xla:xla_data_proto"],
 )
 
 cc_library(
@@ -106,6 +107,30 @@ xla_cc_test(
     deps = [
         ":block_level_parameters",
         ":xtile_config_proto_cc",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+cc_library(
+    name = "peer_ops",
+    hdrs = ["peer_ops.h"],
+    compatible_with = get_compatible_with_portable(),
+    deps = [
+        "//xla/hlo/ir:hlo",
+        "@com_google_absl//absl/base:nullability",
+        "@com_google_absl//absl/strings:string_view",
+    ],
+)
+
+xla_cc_test(
+    name = "peer_ops_test",
+    srcs = ["peer_ops_test.cc"],
+    deps = [
+        ":peer_ops",
+        ":xtile_config_proto_cc",
+        "//xla:shape_util",
+        "//xla:xla_data_proto_cc",
+        "//xla/hlo/ir:hlo",
         "@com_google_googletest//:gtest_main",
     ],
 )

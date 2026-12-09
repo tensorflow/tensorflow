@@ -224,9 +224,10 @@ absl::Status GetBufferAssignment(
   return absl::OkStatus();
 }
 
-ABSL_ATTRIBUTE_NO_SANITIZE_CFI absl::Status ClarifyWithCommandBuffer(
-    ProfilingCommandQueue* queue, int num_tries, double cb_duration_ms,
-    const std::vector<CLNode*>& nodes, std::vector<double>* time_ns) {
+absl::Status ClarifyWithCommandBuffer(ProfilingCommandQueue* queue,
+                                      int num_tries, double cb_duration_ms,
+                                      const std::vector<CLNode*>& nodes,
+                                      std::vector<double>* time_ns) {
   auto get_tasks_count = [&](int node_index) {
     const int tasks_count = cb_duration_ms / ((*time_ns)[node_index] * 1e-6f);
     return std::min(256, std::max(1, tasks_count));
@@ -253,7 +254,7 @@ ABSL_ATTRIBUTE_NO_SANITIZE_CFI absl::Status ClarifyWithCommandBuffer(
       RETURN_IF_ERROR(cbs[index].Enqueue(queue, &events[index]));
     }
   }
-  clFinish(queue->queue());
+  queue->WaitForCompletion().IgnoreError();
   for (int node_index = 0; node_index < nodes.size(); ++node_index) {
     double min_time_ns = std::numeric_limits<double>::max();
     for (int t = 0; t < num_tries; ++t) {

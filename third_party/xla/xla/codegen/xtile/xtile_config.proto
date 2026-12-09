@@ -17,6 +17,22 @@ syntax = "proto3";
 
 package xla.xtile;
 
+import "xla/xla_data.proto";
+
+// Backend config of __xla_xtile$all_to_all: which GPUs swap rows. Stored
+// directly on the op, not inside GpuBackendConfig.
+// - device_list: the groups, written out in full (no compact forms). Each
+//   group has as many GPUs as dim 0 of the op. Example for 4 GPUs in pairs:
+//   {{0,2},{1,3}}.
+// - group_mode: how to read the ids, same as on HLO collectives. All modes
+//   are allowed, including global device ids, which HLO all-to-all can't
+//   express. It is optional, so a forgotten mode is an error instead of
+//   quietly meaning "replica ids" (the enum's zero value).
+message AllToAllConfig {
+  xla.CollectiveDeviceListProto device_list = 1;
+  optional xla.CollectiveOpGroupMode group_mode = 2;
+}
+
 // Output tile sizes for a fusion root.
 message Tile {
   // The output tile sizes of the associated fusion root. The length of this
