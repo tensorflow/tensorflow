@@ -832,7 +832,9 @@ def _broadcast_initial_to_result(a, axis, keepdims, initial):
   kept = [i for i in range(rank) if i not in axes]
   if keepdims:
     result_shape = array_ops.where_v2(
-        array_ops.constant([i in kept for i in range(rank)]),
+        array_ops.constant(
+            [i in kept for i in range(rank)], dtype=dtypes.bool
+        ),
         shape,
         array_ops.ones_like(shape),
     )
@@ -840,7 +842,18 @@ def _broadcast_initial_to_result(a, axis, keepdims, initial):
     result_shape = array_ops.gather(
         shape, array_ops.constant(kept, dtype=shape.dtype)
     )
-  return array_ops.fill(result_shape, initial)
+  result = array_ops.fill(result_shape, initial)
+  # `result_shape` is computed with dynamic ops, so restore the static shape
+  # where it is known.
+  static_shape = a.shape.as_list()
+  if keepdims:
+    static_shape = [
+        1 if i not in kept else static_shape[i] for i in range(rank)
+    ]
+  else:
+    static_shape = [static_shape[i] for i in kept]
+  result.set_shape(static_shape)
+  return result
 
 
 def _reduce_extremum(
