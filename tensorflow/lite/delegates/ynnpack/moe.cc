@@ -31,7 +31,6 @@ limitations under the License.
 #include "tensorflow/lite/core/c/builtin_op_data.h"
 #include "tensorflow/lite/core/c/common.h"
 #include "tensorflow/lite/delegates/ynnpack/utils.h"
-#include "tensorflow/lite/delegates/ynnpack/ynnpack_delegate.h"
 #include "tensorflow/lite/kernels/kernel_util.h"
 
 namespace tflite {
@@ -183,9 +182,9 @@ std::optional<MoeSoftcaps> ParseMoeSoftcaps(const flexbuffers::Map& map,
 // scales, the lowering ignores the quantization of `w`, which then may also be
 // a multi-axis or blockwise quantization that restates the explicit scales, per
 // output channel and expert (or blockwise along the input axis).
-bool IsExplicitScaleWeightSupported(
-    TfLiteContext* context, const TfLiteTensor& w, int scale_tensor_index,
-    const TfLiteYNNPackDelegateOptions& options) {
+bool IsExplicitScaleWeightSupported(TfLiteContext* context,
+                                    const TfLiteTensor& w,
+                                    int scale_tensor_index) {
   if (w.quantization.type == kTfLiteBlockwiseQuantization ||
       w.quantization.type == kTfLiteBlockwiseQuantizationV2) {
     if (scale_tensor_index < 0) {
@@ -193,7 +192,7 @@ bool IsExplicitScaleWeightSupported(
     }
     MatMulWeightQuantization weight_quant;
     if (GetMatMulWeightQuantization(context, w, /*k_axis=*/3, /*n_axis=*/0,
-                                    options.enable_blockwise_quantization,
+                                    /*allow_blockwise=*/true,
                                     &weight_quant) != kTfLiteOk) {
       return false;
     }
@@ -214,8 +213,8 @@ bool IsExplicitScaleWeightSupported(
     return false;
   }
   if (params->blocksize > 0) {
-    if (!options.enable_blockwise_quantization || w.dims == nullptr ||
-        w.dims->size != 4 || w.dims->data[3] % params->blocksize != 0) {
+    if (w.dims == nullptr || w.dims->size != 4 ||
+        w.dims->data[3] % params->blocksize != 0) {
       return false;
     }
   }
@@ -507,8 +506,7 @@ bool IsMoe(const TfLiteRegistration* registration, const TfLiteNode* node) {
 }
 
 TfLiteStatus IsMoeSupported(const TfLiteRegistration* registration,
-                            const TfLiteNode* node, TfLiteContext* context,
-                            const TfLiteYNNPackDelegateOptions& options) {
+                            const TfLiteNode* node, TfLiteContext* context) {
   TF_LITE_ENSURE(context, IsMoe(registration, node));
   TF_LITE_ENSURE(context, node->inputs != nullptr && node->outputs != nullptr);
   TF_LITE_ENSURE(context, node->inputs->size == kNumInputsWithoutWeightScales ||
@@ -583,13 +581,13 @@ TfLiteStatus IsMoeSupported(const TfLiteRegistration* registration,
 
     if (has_weight_scales) {
       TF_LITE_ENSURE(context, IsExplicitScaleWeightSupported(
-                                  context, *w, scale_tensor_index, options));
+                                  context, *w, scale_tensor_index));
     } else if (IsQuantizedWeightType(w->type)) {
       TF_LITE_ENSURE(context, IsQuantized(*w));
       MatMulWeightQuantization weight_quant;
-      TF_LITE_ENSURE_STATUS(GetMatMulWeightQuantization(
-          context, *w, /*k_axis=*/3, /*n_axis=*/0,
-          options.enable_blockwise_quantization, &weight_quant));
+      TF_LITE_ENSURE_STATUS(
+          GetMatMulWeightQuantization(context, *w, /*k_axis=*/3, /*n_axis=*/0,
+                                      /*allow_blockwise=*/true, &weight_quant));
       if (weight_quant.scale_tensor_index >= 0 &&
           !weight_quant.has_weight_layout) {
         const TfLiteTensor& scale_tensor =
@@ -648,9 +646,6 @@ TfLiteStatus IsMoeSupported(const TfLiteRegistration* registration,
       const int num_blocks = weight_scale.dims->data[3];
       TF_LITE_ENSURE(context, num_blocks > 0);
       TF_LITE_ENSURE_EQ(context, weights[i]->dims->data[3] % num_blocks, 0);
-      if (num_blocks > 1) {
-        TF_LITE_ENSURE(context, options.enable_blockwise_quantization);
-      }
       if (weights[i]->quantization.type == kTfLiteMultiAxisQuantization) {
         const auto* ma_params = static_cast<const TfLiteMultiAxisQuantization*>(
             weights[i]->quantization.params);
@@ -665,7 +660,7 @@ TfLiteStatus IsMoeSupported(const TfLiteRegistration* registration,
         MatMulWeightQuantization weight_quant;
         TF_LITE_ENSURE_STATUS(GetMatMulWeightQuantization(
             context, *weights[i], /*k_axis=*/3, /*n_axis=*/0,
-            options.enable_blockwise_quantization, &weight_quant));
+            /*allow_blockwise=*/true, &weight_quant));
         const int expected_blocks =
             weight_quant.block_size > 0
                 ? weights[i]->dims->data[3] / weight_quant.block_size

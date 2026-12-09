@@ -49,7 +49,8 @@ configure the YNNPACK delegate:
     higher precision as a performance optimization.
 
 *   **`--ynnpack_enable_blockwise_quantization=true|false`** (default: `false`):
-    Enable support for blockwise quantization.
+    Enable support for blockwise quantization on non-MoE ops (MoE ops always
+    enable blockwise quantization).
 
 *   **`--ynnpack_sdpa_dot_type=auto|int8|fp32|fp16|bf16`** (default: `auto`):
     The type of the operands of the dot products in scaled dot product

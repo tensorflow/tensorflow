@@ -23,7 +23,6 @@ limitations under the License.
 #include "ynnpack/include/ynnpack.h"  // from @XNNPACK
 #include "tensorflow/lite/core/c/common.h"
 #include "tensorflow/lite/delegates/ynnpack/utils.h"
-#include "tensorflow/lite/delegates/ynnpack/ynnpack_delegate.h"
 
 namespace tflite {
 namespace ynnpack {
@@ -34,8 +33,7 @@ bool IsMoe(const TfLiteRegistration* registration, const TfLiteNode* node);
 
 // Validates whether the MoE node is supported by the delegate.
 TfLiteStatus IsMoeSupported(const TfLiteRegistration* registration,
-                            const TfLiteNode* node, TfLiteContext* context,
-                            const TfLiteYNNPackDelegateOptions& options);
+                            const TfLiteNode* node, TfLiteContext* context);
 
 // Host-side routing buffers for an MoE node that partitions `(token, expert)`
 // selections into `E` contiguous expert groups for `ynn_define_ragged_dot`:

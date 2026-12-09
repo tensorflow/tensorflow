@@ -73,7 +73,8 @@ std::vector<Flag> YnnpackDelegateProvider::CreateFlags(
       CreateFlag<bool>("ynnpack_no_excess_precision", params,
                        "enable YNN_FLAG_NO_EXCESS_PRECISION."),
       CreateFlag<bool>("ynnpack_enable_blockwise_quantization", params,
-                       "enable blockwise quantization support."),
+                       "enable blockwise quantization support for non-MoE ops "
+                       "(MoE ops always enable blockwise quantization)."),
       CreateFlag<std::string>(
           "ynnpack_sdpa_dot_type", params,
           "the type of the operands of the dot products in scaled dot product "

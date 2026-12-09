@@ -1469,14 +1469,13 @@ std::vector<float> DequantizeBlockwise(const std::vector<int8_t>& values,
 template <typename ActT = float>
 class BlockwiseQuantizedMoeModel {
  public:
-  BlockwiseQuantizedMoeModel(int B, int N, int D_in, int D_mid, int E, int K,
-                             int block_size, bool use_delegate,
-                             TensorType scale_type = TensorType_FLOAT32,
-                             TensorType weight_type = TensorType_INT8,
-                             bool has_zero_points = false,
-                             bool enable_blockwise_quantization = true,
-                             bool use_wire_default_zero_zp = false,
-                             bool static_shape = true, int num_threads = 1)
+  BlockwiseQuantizedMoeModel(
+      int B, int N, int D_in, int D_mid, int E, int K, int block_size,
+      bool use_delegate, TensorType scale_type = TensorType_FLOAT32,
+      TensorType weight_type = TensorType_INT8, bool has_zero_points = false,
+      std::optional<bool> enable_blockwise_quantization = std::nullopt,
+      bool use_wire_default_zero_zp = false, bool static_shape = true,
+      int num_threads = 1)
       : block_size_(block_size) {
     std::vector<int32_t> tokens_shape = {B, N, D_in};
     std::vector<int32_t> rw_shape = {B, N, K};
@@ -1700,8 +1699,10 @@ class BlockwiseQuantizedMoeModel {
           TfLiteYNNPackDelegateOptionsDefault();
       delegate_options.num_threads = num_threads;
       delegate_options.static_shape = static_shape;
-      delegate_options.enable_blockwise_quantization =
-          enable_blockwise_quantization;
+      if (enable_blockwise_quantization.has_value()) {
+        delegate_options.enable_blockwise_quantization =
+            *enable_blockwise_quantization;
+      }
       delegate_ = Interpreter::TfLiteDelegatePtr(
           TfLiteYNNPackDelegateCreate(&delegate_options),
           TfLiteYNNPackDelegateDelete);
@@ -1780,10 +1781,10 @@ void ExpectBlockwiseQuantizedMoeNearReference(
     const std::vector<float>& mock_tokens, const std::vector<int32_t>& mock_ei,
     TensorType scale_type, TensorType weight_type, bool has_zero_points,
     float relative_tolerance) {
-  BlockwiseQuantizedMoeModel<ActT> model(
-      B, N, D_in, D_mid, E, K, block_size,
-      /*use_delegate=*/true, scale_type, weight_type, has_zero_points,
-      /*enable_blockwise_quantization=*/true);
+  BlockwiseQuantizedMoeModel<ActT> model(B, N, D_in, D_mid, E, K, block_size,
+                                         /*use_delegate=*/true, scale_type,
+                                         weight_type, has_zero_points);
+  EXPECT_EQ(model.GetNumberOfAppliedDelegates(), 1);
 
   const std::vector<ActT> tokens = CastVector<ActT>(mock_tokens);
   const std::vector<ActT> rw =
@@ -1967,13 +1968,13 @@ TEST(MoeTest, BlockwiseInt4MoeDynamicShapeAndRoutingChanges) {
   }
 }
 
-TEST(MoeTest, BlockwiseQuantizationDisabledFallback) {
+TEST(MoeTest, BlockwiseQuantizationDelegatedWhenGlobalOptionDisabled) {
   const int B = 1, N = 1, D_in = 64, D_mid = 128, E = 4, K = 2, block_size = 32;
   BlockwiseQuantizedMoeModel<float> model(
       B, N, D_in, D_mid, E, K, block_size, /*use_delegate=*/true,
       TensorType_FLOAT32, TensorType_INT8, /*has_zero_points=*/false,
       /*enable_blockwise_quantization=*/false);
-  EXPECT_EQ(model.GetNumberOfAppliedDelegates(), 0);
+  EXPECT_EQ(model.GetNumberOfAppliedDelegates(), 1);
 }
 
 TEST(MoeTest, BlockwiseInt8MoeWireDefaultZeroPointIndex) {
@@ -1981,7 +1982,7 @@ TEST(MoeTest, BlockwiseInt8MoeWireDefaultZeroPointIndex) {
   BlockwiseQuantizedMoeModel<float> model(
       B, N, D_in, D_mid, E, K, block_size, /*use_delegate=*/true,
       TensorType_FLOAT32, TensorType_INT8, /*has_zero_points=*/false,
-      /*enable_blockwise_quantization=*/true,
+      /*enable_blockwise_quantization=*/std::nullopt,
       /*use_wire_default_zero_zp=*/true);
   EXPECT_EQ(model.GetNumberOfAppliedDelegates(), 1);
 
@@ -3733,7 +3734,7 @@ struct CustomMoeTestConfig {
   bool renormalized_top_weights = true;
   bool reshape_expert_indices = false;
   bool static_shape = true;
-  bool enable_blockwise_quantization = true;
+  std::optional<bool> enable_blockwise_quantization = std::nullopt;
   std::string weight_type_attr = "int4";
   int attr_num_experts_override = -1;
   int attr_num_active_experts_override = -1;
@@ -3762,7 +3763,6 @@ class CustomBlockwiseMoeModel {
     const int E = cfg.num_experts;
     const int K = cfg.top_k;
     const bool is_float_weights = (cfg.weight_type == TensorType_FLOAT32);
-
     std::vector<int32_t> tokens_shape = {B, N, D_in};
     std::vector<int32_t> rw_shape = {B, N, K};
     std::vector<int32_t> ei_3d_shape = {B, N, K};
@@ -4131,8 +4131,10 @@ class CustomBlockwiseMoeModel {
         TfLiteYNNPackDelegateOptionsDefault();
     delegate_options.num_threads = 1;
     delegate_options.static_shape = cfg.static_shape;
-    delegate_options.enable_blockwise_quantization =
-        cfg.enable_blockwise_quantization;
+    if (cfg.enable_blockwise_quantization.has_value()) {
+      delegate_options.enable_blockwise_quantization =
+          *cfg.enable_blockwise_quantization;
+    }
     delegate_ = Interpreter::TfLiteDelegatePtr(
         TfLiteYNNPackDelegateCreate(&delegate_options),
         TfLiteYNNPackDelegateDelete);
@@ -4570,11 +4572,6 @@ TEST(MoeTest, CustomOpValidationRejections) {
   {
     CustomMoeTestConfig cfg;
     cfg.renormalized_top_weights = false;
-    expect_rejected(cfg);
-  }
-  {
-    CustomMoeTestConfig cfg;
-    cfg.enable_blockwise_quantization = false;
     expect_rejected(cfg);
   }
   {

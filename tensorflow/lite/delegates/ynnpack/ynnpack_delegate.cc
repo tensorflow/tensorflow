@@ -21,7 +21,6 @@ limitations under the License.
 #include <cstring>
 #include <limits>
 #include <memory>
-#include <utility>
 #include <vector>
 
 #include "ynnpack/include/ynnpack.h"  // from @XNNPACK
@@ -599,7 +598,7 @@ class YNNPackDelegate {
       return IsSdpaSupported(registration, node, context, options_) ==
              kTfLiteOk;
     } else if (IsMoe(registration, node)) {
-      return IsMoeSupported(registration, node, context, options_) == kTfLiteOk;
+      return IsMoeSupported(registration, node, context) == kTfLiteOk;
     } else if (ClassifyGatedDeltaOp(registration, node) !=
                CompositeOpType::kNone) {
       return IsGatedDeltaSupported(registration, node, context) == kTfLiteOk;

@@ -37,7 +37,8 @@ typedef struct {
   bool consistent_arithmetic;
   // If true, enable YNN_FLAG_NO_EXCESS_PRECISION.
   bool no_excess_precision;
-  // If true, enable support for blockwise quantization.
+  // If true, enable support for blockwise quantization on non-MoE ops (MoE
+  // ops always enable blockwise quantization).
   bool enable_blockwise_quantization;
   // The type of the operands of the dot products in scaled dot product
   // attention ops. Must be one of:
