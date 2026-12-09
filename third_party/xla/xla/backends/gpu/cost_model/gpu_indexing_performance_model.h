@@ -132,9 +132,9 @@ class GpuPerformanceModelWithIndexingAnalysis : public GpuPerformanceModelBase {
   // `fusion_adaptor` and this model instance outlive the returned
   // `tsl::Future`. If executor is nullptr, defaults to
   // tsl::InlineExecutor::Instance().
-  [[nodiscard]] tsl::Future<TiledRunTimeDataOrError>
-  TryFindBestTilingForFusionAsync(const HloFusionAdaptor& fusion_adaptor,
-                                  tsl::Executor* executor = nullptr);
+  tsl::Future<TiledRunTimeDataOrError> TryFindBestTilingForFusionAsync(
+      const HloFusionAdaptor& fusion_adaptor,
+      tsl::Executor* executor = nullptr);
 
   // Returns top_k (possibly fewer if not enough valid tilings are found) block
   // level parameters for the given fusion.
@@ -143,10 +143,9 @@ class GpuPerformanceModelWithIndexingAnalysis : public GpuPerformanceModelBase {
   // `fusion_adaptor` and this model instance outlive the returned
   // `tsl::Future`. If executor is nullptr, defaults to
   // tsl::InlineExecutor::Instance().
-  [[nodiscard]] tsl::Future<TopKTiledRunTimeDataOrError>
-  TryFindTopKBestTilingsForFusionAsync(const HloFusionAdaptor& fusion_adaptor,
-                                       int top_k,
-                                       tsl::Executor* executor = nullptr);
+  tsl::Future<TopKTiledRunTimeDataOrError> TryFindTopKBestTilingsForFusionAsync(
+      const HloFusionAdaptor& fusion_adaptor, int top_k,
+      tsl::Executor* executor = nullptr);
 
   // Returns an estimate how many FLOPs will be used to produce one element of
   // the output.

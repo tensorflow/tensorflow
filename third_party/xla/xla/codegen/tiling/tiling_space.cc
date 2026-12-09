@@ -992,6 +992,9 @@ absl::StatusOr<std::vector<int64_t>> GetPowerOf2TileSizesInRange(
 absl::StatusOr<std::vector<llvm::SmallVector<int64_t, 4>>>
 TilingSpace::GetCandidateTilings(
     TileSizesForDimFn get_tile_sizes_for_dim) const {
+  if (!constraint_.is_satisfiable()) {
+    return std::vector<llvm::SmallVector<int64_t, 4>>{};
+  }
   std::vector<llvm::SmallVector<int64_t, 4>> candidates = {{}};
   for (const DimensionInfo& dim : dimensions_) {
     if (dim.type == DimensionSemantics::kReplica) {
@@ -999,10 +1002,26 @@ TilingSpace::GetCandidateTilings(
     }
     ABSL_ASSIGN_OR_RETURN(std::vector<int64_t> possible_tile_sizes,
                      get_tile_sizes_for_dim(dim));
-    if (RequiresFullDimensionTile(dim)) {
-      llvm::erase_if(possible_tile_sizes, [&](int64_t tile_size) {
-        return tile_size < dim.dimension_size;
-      });
+    const int64_t min_tile_size =
+        RequiresFullDimensionTile(dim) && dim.dimension_size > 1
+            ? dim.dimension_size
+            : 1;
+    llvm::erase_if(possible_tile_sizes, [&](int64_t tile_size) {
+      return tile_size < min_tile_size;
+    });
+    // Prune values of this variable that cannot satisfy the constraints before
+    // adding it to the cartesian product.
+    if (!possible_tile_sizes.empty() && !constraint_.IsAlwaysSatisfied()) {
+      if (ConstraintExpression dim_constraint =
+              constraint_.ExtractNecessaryConstraintsForVar(dim.id.value());
+          !dim_constraint.IsAlwaysSatisfied()) {
+        llvm::erase_if(possible_tile_sizes, [&](int64_t tile_size) {
+          return !dim_constraint.IsSatisfiedBy({tile_size});
+        });
+      }
+    }
+    if (possible_tile_sizes.empty()) {
+      return std::vector<llvm::SmallVector<int64_t, 4>>{};
     }
     std::vector<llvm::SmallVector<int64_t, 4>> extended_tilings;
     extended_tilings.reserve(candidates.size() * possible_tile_sizes.size());

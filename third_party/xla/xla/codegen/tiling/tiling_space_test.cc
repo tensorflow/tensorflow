@@ -55,6 +55,7 @@ using ::absl_testing::StatusIs;
 using ::mlir::MLIRContext;
 using ::testing::ElementsAre;
 using ::testing::HasSubstr;
+using ::testing::IsEmpty;
 
 MATCHER_P(MatchString, expected, "") {
   const absl::string_view expected_string = expected;
@@ -79,6 +80,13 @@ class TilingSpaceTest : public HloHardwareIndependentTestBase {
     CHECK_OK(module_or);
     module_ = std::move(module_or.value());
     return module_->entry_computation()->root_instruction();
+  }
+
+  absl::StatusOr<std::unique_ptr<TilingSpace>> CreateTilingSpace(
+      absl::string_view hlo_string) {
+    HloInstruction* root = ParseAndGetRoot(hlo_string);
+    auto fusion_adaptor = HloFusionAdaptor::ForInstruction(root);
+    return TilingSpace::Create(*fusion_adaptor, &mlir_context_);
   }
 
   MLIRContext mlir_context_;
@@ -1852,5 +1860,166 @@ TEST_F(TilingSpaceTest,
   EXPECT_TRUE(tiling_space->IsSatisfiedBy({1, 4}));
   EXPECT_OK(tiling_space->AssignTileSizes({1, 4}));
 }
+
+TEST_F(TilingSpaceTest, GetCandidateTilingsPrunesSingleDimAndDefersMultiDim) {
+  ASSERT_OK_AND_ASSIGN(auto tiling_space, CreateTilingSpace(R"hlo(
+    HloModule m
+    ENTRY e {
+      p0 = f32[2,8] parameter(0)
+      ROOT exp = f32[2,8] exponential(p0)
+    }
+  )hlo"));
+  SymbolicExpr v0 = CreateDimExpr(0, &mlir_context_);
+  SymbolicExpr v1 = CreateDimExpr(1, &mlir_context_);
+  tiling_space->AddConstraint(ConstraintExpression({v1, Interval{2, 8}}));
+  tiling_space->AddConstraint(ConstraintExpression({v0 * v1, Interval{1, 8}}));
+
+  EXPECT_THAT(tiling_space->GetCandidateTilings(),
+              IsOkAndHolds(ElementsAre(ElementsAre(1, 2), ElementsAre(1, 4),
+                                       ElementsAre(1, 8), ElementsAre(2, 2),
+                                       ElementsAre(2, 4))));
+}
+
+TEST_F(TilingSpaceTest,
+       GetCandidateTilingsReturnsEarlyWhenDimCandidatesPruned) {
+  ASSERT_OK_AND_ASSIGN(auto tiling_space, CreateTilingSpace(R"hlo(
+    HloModule m
+    ENTRY e {
+      p0 = f32[8,12] parameter(0)
+      ROOT exp = f32[8,12] exponential(p0)
+    }
+  )hlo"));
+  SymbolicExpr v0 = CreateDimExpr(0, &mlir_context_);
+  // Dimension 0 has size 8, so candidates are {1, 2, 4, 8}; none fall in [5,
+  // 7].
+  tiling_space->AddConstraint(ConstraintExpression({v0, Interval{5, 7}}));
+
+  llvm::SmallVector<TiledDimId> queried_dims;
+  EXPECT_THAT(tiling_space->GetCandidateTilings(
+                  [&](const TilingSpace::DimensionInfo& dim) {
+                    queried_dims.push_back(dim.id);
+                    return GetPowerOf2TileSizesInRange(dim.dimension_size);
+                  }),
+              IsOkAndHolds(IsEmpty()));
+  EXPECT_THAT(queried_dims, ElementsAre(TiledDimId(0)));
+}
+
+TEST_F(TilingSpaceTest,
+       GetCandidateTilingsReturnsEarlyWhenConstraintUnsatisfiable) {
+  ASSERT_OK_AND_ASSIGN(auto tiling_space, CreateTilingSpace(R"hlo(
+    HloModule m
+    ENTRY e {
+      p0 = f32[2,12] parameter(0)
+      ROOT exp = f32[2,12] exponential(p0)
+    }
+  )hlo"));
+  tiling_space->AddConstraint(ConstraintExpression::GetUnsatisfiable());
+
+  llvm::SmallVector<TiledDimId> queried_dims;
+  EXPECT_THAT(tiling_space->GetCandidateTilings(
+                  [&](const TilingSpace::DimensionInfo& dim) {
+                    queried_dims.push_back(dim.id);
+                    return GetPowerOf2TileSizesInRange(dim.dimension_size);
+                  }),
+              IsOkAndHolds(IsEmpty()));
+  EXPECT_THAT(queried_dims, IsEmpty());
+}
+
+TEST_F(TilingSpaceTest,
+       GetCandidateTilingsPrunesNonPositiveTileSizesWhenConstrained) {
+  ASSERT_OK_AND_ASSIGN(auto tiling_space, CreateTilingSpace(R"hlo(
+    HloModule m
+    ENTRY e {
+      p0 = f32[2,12] parameter(0)
+      ROOT exp = f32[2,12] exponential(p0)
+    }
+  )hlo"));
+  SymbolicExpr v0 = CreateDimExpr(0, &mlir_context_);
+  tiling_space->AddConstraint(ConstraintExpression({v0, Interval{-4, 4}}));
+
+  llvm::SmallVector<TiledDimId> queried_dims;
+  EXPECT_THAT(tiling_space->GetCandidateTilings(
+                  [&](const TilingSpace::DimensionInfo& dim)
+                      -> absl::StatusOr<std::vector<int64_t>> {
+                    queried_dims.push_back(dim.id);
+                    return std::vector<int64_t>{-2, 0};
+                  }),
+              IsOkAndHolds(IsEmpty()));
+  EXPECT_THAT(queried_dims, ElementsAre(TiledDimId(0)));
+}
+
+TEST_F(TilingSpaceTest,
+       GetCandidateTilingsPrunesNonPositiveTileSizesWhenUnconstrained) {
+  ASSERT_OK_AND_ASSIGN(auto tiling_space, CreateTilingSpace(R"hlo(
+    HloModule m
+    ENTRY e {
+      p0 = f32[2,12] parameter(0)
+      ROOT exp = f32[2,12] exponential(p0)
+    }
+  )hlo"));
+
+  llvm::SmallVector<TiledDimId> queried_dims;
+  EXPECT_THAT(tiling_space->GetCandidateTilings(
+                  [&](const TilingSpace::DimensionInfo& dim)
+                      -> absl::StatusOr<std::vector<int64_t>> {
+                    queried_dims.push_back(dim.id);
+                    return std::vector<int64_t>{-2, 0};
+                  }),
+              IsOkAndHolds(IsEmpty()));
+  EXPECT_THAT(queried_dims, ElementsAre(TiledDimId(0)));
+}
+
+TEST_F(TilingSpaceTest,
+       GetCandidateTilingsDoesNotOverPruneUnconstrainedOrBranch) {
+  ASSERT_OK_AND_ASSIGN(auto tiling_space, CreateTilingSpace(R"hlo(
+    HloModule m
+    ENTRY e {
+      p0 = f32[4,4] parameter(0)
+      ROOT exp = f32[4,4] exponential(p0)
+    }
+  )hlo"));
+  SymbolicExpr v0 = CreateDimExpr(0, &mlir_context_);
+  SymbolicExpr v1 = CreateDimExpr(1, &mlir_context_);
+  tiling_space->AddConstraint((ConstraintExpression({v0, Interval{1, 1}}) &&
+                               ConstraintExpression({v1, Interval{1, 1}})) ||
+                              ConstraintExpression({v1, Interval{4, 4}}));
+
+  EXPECT_THAT(tiling_space->GetCandidateTilings(),
+              IsOkAndHolds(ElementsAre(ElementsAre(1, 1), ElementsAre(1, 4),
+                                       ElementsAre(2, 4), ElementsAre(4, 4))));
+}
+
+TEST_F(TilingSpaceTest, GetCandidateTilingsSkipsReplicaDimensionDuringPruning) {
+  ASSERT_OK_AND_ASSIGN(auto tiling_space, CreateTilingSpace(R"hlo(
+    HloModule m
+    add {
+      p0 = f32[] parameter(0)
+      p1 = f32[] parameter(1)
+      ROOT sum = f32[] add(p0, p1)
+    }
+    ENTRY e {
+      p0 = f32[8,4] parameter(0)
+      ROOT rs = f32[2,4] reduce-scatter(p0),
+        replica_groups={{0,1,2,3}}, dimensions={0}, to_apply=add
+    }
+  )hlo"));
+  // Dimensions are: 0 (parallel, 2), 1 (parallel, 4), 2 (replica, 4).
+  ASSERT_EQ(tiling_space->num_dimensions(), 3);
+  SymbolicExpr v1 = CreateDimExpr(1, &mlir_context_);
+  SymbolicExpr v2 = CreateDimExpr(2, &mlir_context_);
+  tiling_space->AddConstraint(ConstraintExpression({v1, Interval{1, 2}}));
+  tiling_space->AddConstraint(ConstraintExpression({v2, Interval{1, 1}}));
+
+  llvm::SmallVector<TiledDimId> queried_dims;
+  EXPECT_THAT(tiling_space->GetCandidateTilings(
+                  [&](const TilingSpace::DimensionInfo& dim) {
+                    queried_dims.push_back(dim.id);
+                    return GetPowerOf2TileSizesInRange(dim.dimension_size);
+                  }),
+              IsOkAndHolds(ElementsAre(ElementsAre(1, 1), ElementsAre(1, 2),
+                                       ElementsAre(2, 1), ElementsAre(2, 2))));
+  EXPECT_THAT(queried_dims, ElementsAre(TiledDimId(0), TiledDimId(1)));
+}
+
 }  // namespace
 }  // namespace xla::gpu
