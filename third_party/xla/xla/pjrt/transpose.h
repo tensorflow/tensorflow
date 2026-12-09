@@ -57,22 +57,29 @@ class TransposePlan {
   // A Striding represents the strides of the input array in bytes. (N.B. not
   // elements).
   //
-  // A Tiling is a tiling specification for the input or output array. May
-  // have fewer dimensions than `dims`, in which case the tiling applies to the
-  // minormost dimensions and any remaining dimensions are left untiled (i.e.,
-  // tile size 1). An empty tiling vector corresponds to an untiled dense
-  // major-to-minor layout.
+  // A sequence of `Tiling`s specifies an XLA nested tiled layout
+  // (`Layout::tiles()`) for the input or output array. Starting from the
+  // array's major-to-minor shape, each tile `(t_0, ..., t_{k-1})` replaces the
+  // last `k` dimensions `[d_0, ..., d_{k-1}]` with `[ceil(d_0 / t_0), ...,
+  // ceil(d_{k-1} / t_{k-1}), t_0, ..., t_{k-1}]`, splitting each index `e_i`
+  // into `(e_i / t_i, e_i % t_i)` (if `k` exceeds the current number of
+  // dimensions, leading size-1 dimensions are prepended first); the resulting
+  // shape is then laid out major-to-minor in memory:
   //
-  // Multiple tiling levels may be listed from largest (outermost) to smallest
-  // (innermost), where each level evenly divides the one around it (matching
-  // XLA's `Layout::tiles()`). For example, `{Tiling{{8, 128}}, Tiling{{2, 1}}}`
-  // splits a 2D array into 8x128 blocks, and then splits each 8x128 block into
-  // four 2x128 strips of 2x1 pairs so vertically adjacent pairs of elements sit
-  // next to each other in memory. At most one of the input and output may be
-  // tiled.
+  //   // 2D [16, 256] with {(8, 128), (2, 1)}:
+  //   [16, 256] -> [2, 2, 8, 128] -> [2, 2, 4, 128, 2, 1]
   //
-  // For more information about tiling, see
-  // https://www.tensorflow.org/xla/tiled_layout
+  //   // 1D [300] with {(1024), (128), (4, 1)}:
+  //   [300] -> [1, 1024] -> [1, 8, 128] -> [1, 2, 128, 4, 1]
+  //
+  //   // 1D [300] with {(8, 128)} (prepends a leading size-1 dim; rows 1..7
+  //   // are padding):
+  //   [300] -> [1, 300] -> [1, 3, 8, 128]
+  //
+  // Sub-tiles must evenly divide any inner `t_i` dimension created by an
+  // earlier tile. An empty tiling vector means an untiled dense major-to-minor
+  // layout, and at most one of input and output may be tiled. See
+  // https://openxla.org/xla/tiled_layout for more details.
   //
   // The size of the plan may be exponential in the number of non-trivial
   // tiled dimensions. This is acceptable because in the intended use case for

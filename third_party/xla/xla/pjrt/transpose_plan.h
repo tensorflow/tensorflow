@@ -67,9 +67,11 @@ struct GroupBounds {
 
 // Represents one loop level in the planner's loop nest.
 //
-// Loops that decompose the same axis share a `group_id` indexing a parallel
-// `std::vector<GroupBounds>` and have strictly decreasing `unit_size` from
-// outermost to innermost.
+// Loops that decompose the same dimension share a `group_id` indexing a
+// parallel `std::vector<GroupBounds>` and appear in outer-to-inner tiling
+// order, with distinct `unit_size`s (usually decreasing, except on layouts
+// like 1D `(1024)(128)(4, 1)` where the 128-lane loop with `unit_size = 1`
+// sits outside the 4-row packing loop with `unit_size = 128`).
 //
 // For example, a dimension of size 13 with 2-level tiling `[8, 2]` turns into
 // three nested loops sharing `GroupBounds{valid=13, alloc=16}`:
@@ -86,8 +88,7 @@ struct Loop {
   int group_id = 0;
 
   // Number of elements along this group covered by a single iteration of this
-  // loop (strictly decreasing from outermost to innermost within a group; 1 at
-  // the innermost / untiled level).
+  // loop (distinct within a group; 1 for single-element steps).
   int64_t unit_size = 1;
 
   int64_t lda = 0;  // Stride in A for this loop.

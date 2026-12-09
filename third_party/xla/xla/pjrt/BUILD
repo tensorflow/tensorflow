@@ -1500,6 +1500,7 @@ xla_cc_test(
         "//xla:array",
         "//xla:ef57",
         "//xla:permutation_util",
+        "//xla:shape_util",
         "//xla:types",
         "//xla:util",
         "//xla/hlo/testlib:test",
