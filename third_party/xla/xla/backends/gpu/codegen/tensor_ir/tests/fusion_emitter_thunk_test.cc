@@ -45,6 +45,7 @@ namespace {
 
 using ::absl_testing::IsOk;
 using ::absl_testing::IsOkAndHolds;
+using ::absl_testing::StatusIs;
 using ::testing::AllOf;
 using ::testing::ElementsAre;
 using ::testing::HasSubstr;
@@ -254,6 +255,27 @@ TEST_F(TensorIrThunkTest, DumpsFusionHloIrAndBytecode) {
   constexpr absl::string_view kTileIrBytecodeMagic("\x7fTileIR\0", 8);
   EXPECT_THAT(read_dump("fusion.tilebc"),
               IsOkAndHolds(StartsWith(kTileIrBytecodeMagic)));
+}
+
+TEST_F(TensorIrThunkTest, IncludesMlirDiagnosticsOnCompileFailure) {
+  constexpr absl::string_view kInvalidTileHlo = R"(
+fused_computation {
+  p0 = f32[8,16] parameter(0)
+  p1 = f32[8,16] parameter(1)
+  ROOT add = f32[8,16] add(p0, p1)
+}
+
+ENTRY main {
+  p0 = f32[8,16] parameter(0)
+  p1 = f32[8,16] parameter(1)
+  ROOT fusion = f32[8,16] fusion(p0, p1), kind=kCustom, calls=fused_computation,
+    backend_config={"fusion_backend_config":{"kind":"__tensorir","tensor_ir_fusion_config":{"tile_size":[4,4,4]}}}
+})";
+  EXPECT_THAT(
+      Compile(kInvalidTileHlo),
+      StatusIs(absl::StatusCode::kInternal,
+               AllOf(HasSubstr("TensorIrFusion: failed to compile fusion"),
+                     HasSubstr("rank mismatch"))));
 }
 
 }  // namespace

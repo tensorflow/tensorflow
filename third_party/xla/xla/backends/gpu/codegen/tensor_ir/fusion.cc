@@ -262,15 +262,17 @@ absl::StatusOr<KernelReuseCache::Entry> CompileFusion(
       DumpingEnabledForHloModule(hlo_module) &&
       DumpingEnabledForEmitter("tensor-ir-fusion",
                                hlo_module.config().debug_options());
+  mlir::BaseScopedDiagnosticHandler diagnostic_handler(&context);
   mlir::nv_tensor_ir::StatusOr<std::unique_ptr<TensorIRArtifact>> artifact =
       should_dump ? CompileWithDumping(*compiler, fusion, module,
                                        std::move(compile_options), *sm_target)
                   : compiler->compile(module, compile_options);
   if (!artifact.ok()) {
-    return absl::InternalError(
-        absl::StrCat("TensorIrFusion: failed to compile fusion ", fusion.name(),
-                     ": ", artifact.status().message()));
+    return diagnostic_handler.Combine(absl::InternalError(absl::StrCat(
+        "TensorIrFusion: failed to compile fusion ", fusion.name(), ": ",
+        artifact.status().message(), diagnostic_handler.ok() ? "" : "\n")));
   }
+  ABSL_RETURN_IF_ERROR(diagnostic_handler.ConsumeStatus());
 
   return tensor_ir::MakeKernelCacheEntry(**artifact);
 }
