@@ -287,7 +287,7 @@ class ChangeDetectorTest(parameterized.TestCase):
           testcase_name="workflow_and_build_tools_do_not_skip_jax",
           changed_files=[
               ".github/workflows/benchmark_presubmit.yml",
-              "build_tools/rocm/run_xla.sh",
+              "build_tools/rocm/run_xla_ci_build.sh",
               "build_tools/lint/diff_parser.py",
           ],
           is_jax_build=True,

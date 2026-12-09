@@ -125,8 +125,7 @@ build:ci_rocm_cpu --strategy=TestRunner=local
 ```
 
 A third config, `ci_multi_gpu`, exists in the bazelrc but is not currently
-triggered from `rocm_ci.yml` — it is used by the standalone helper
-`run_xla_multi_gpu.sh` on hosts with ≥4 GPUs.
+triggered from `rocm_ci.yml`.
 
 ### Tag filtering
 
@@ -268,18 +267,8 @@ The XLA single-GPU step in `rocm_ci.yml` uses essentially this approach by
 passing `--internal_spawn_scheduler --strategy=TestRunner=dynamic` directly on
 the command line on top of `--config=rocm_rbe`.
 
-The third "umbrella" config, `rocm_ci`, is loaded via:
-
-```
-# rocm_xla_ci.bazelrc
-try-import /usertools/rocm.bazelrc
-try-import %workspace%/build_tools/rocm/rocm_xla.bazelrc
-```
-
-`/usertools/rocm.bazelrc` is provided by the AMD-built Docker image (it encodes
-the host's ROCm install paths); the in-tree bazelrc is layered on top.
-`--config=rocm_ci` therefore means "use the in-image ROCm toolchain plus the
-in-tree XLA configs".
+`build_tools/rocm/rocm_xla_ci.bazelrc`, the `--bazelrc` the CI scripts pass,
+imports `build_tools/rocm/rocm_xla.bazelrc`, which defines the configs above.
 
 ## GPU locking
 
@@ -342,24 +331,9 @@ the affected test actions to re-run.
 
 ## Standalone helpers
 
-Three scripts in `build_tools/rocm/` are designed to be run by hand against a
-local AMD machine and follow the same conventions as CI:
-
--   **`run_xla.sh`** — single-GPU XLA test sweep. Detects GPU count via
-    `rocm-smi`, computes `N_TEST_JOBS = TF_GPU_COUNT * TF_TESTS_PER_GPU`, pulls
-    `gfx*` ID from `rocminfo` to set `TF_ROCM_AMDGPU_TARGETS`, and invokes
-    `bazel test --config=rocm_ci --config=xla_sgpu …` with a similar tag filter
-    recipe as CI (though they differ slightly in implementation details). Uses
-    `--run_under=//build_tools/ci:parallel_gpu_execute` (the CUDA-style
-    wrapper).
--   **`run_xla_multi_gpu.sh`** — multi-GPU XLA test sweep. Requires
-    `TF_GPU_COUNT ≥ 4`, otherwise it exits silently. Uses `--config=xla_mgpu`,
-    sets `NCCL_MAX_NCHANNELS=1`, and notably does *not* pass
-    `--run_under=//build_tools/ci:parallel_gpu_execute` — collective tests need
-    to see all the GPUs at once, so per-test GPU pinning would break them.
--   **`run_xla_ci_build.sh`** — the in-tree legacy version of what the CI now
-    fetches from `ROCm/xla`. Useful as documentation for how `--config=…`
-    arguments map to tag filters.
+`build_tools/rocm/run_xla_ci_build.sh`, the script CI runs, can also be run
+by hand against a local AMD machine; it shows how `--config=…` arguments map to
+tag filters.
 
 These three exist for AMD developers reproducing CI behaviour locally.
 
@@ -509,9 +483,6 @@ If anything fails:
 -   An EngFlow link (`https://wardite.cluster.engflow.com/invocation/<UUID>`) is
     printed by Bazel; it is the canonical place to look at action logs, cache
     hits, and per-test stdout.
--   Profile data goes to `/tf/pkg/profile.json.gz` (this path is hardcoded in
-    the AMD scripts; the container `--tmpfs` plus the `/tf/pkg` directory is
-    where Bazel writes timing data for `bazel analyze-profile`).
 -   `lscpu` and `rocminfo` output are at the top of each job log, which is often
     enough to triage "is the GPU actually visible to the container".
 

@@ -136,9 +136,9 @@ class TestThunkParams {
     run_options_ = run_options != nullptr ? run_options : &owned_run_options_;
     return *this;
   }
-  // Note: `Thunk::ExecutableSource::text` and `binary` hold borrowed views
-  // whose backing storage must outlive any `InitializeParams()` / `Initialize`
-  // calls using them (`dnn_compiled_graphs` is owned).
+  // Note: `Thunk::ExecutableSource::text`, `binary` and `dnn_compiled_graphs`
+  // borrow storage that must outlive any `InitializeParams()` / `Initialize`
+  // calls using them.
   TestThunkParams& WithExecutableSource(Thunk::ExecutableSource src) & {
     src_ = std::move(src);
     return *this;

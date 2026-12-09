@@ -48,6 +48,7 @@ limitations under the License.
 #include "xla/backends/gpu/runtime/thunk_test_utils.h"
 #include "xla/runtime/device_id.h"
 #include "xla/service/buffer_allocation.h"
+#include "xla/service/gpu/ir_emission_utils.h"
 #include "xla/service/platform_util.h"
 #include "xla/service/service_executable_run_options.h"
 #include "xla/service/shaped_slice.h"
@@ -72,6 +73,8 @@ limitations under the License.
 namespace xla::gpu {
 namespace {
 
+using ::absl_testing::StatusIs;
+using ::testing::HasSubstr;
 using tsl::proto_testing::EqualsProto;
 
 TEST(CuDnnThunkTest, TestSerializationDeserialization) {
@@ -212,17 +215,14 @@ class FakeGraphCuDnnThunk : public CuDnnThunk {
   }
 };
 
-absl::StatusOr<Thunk::ExecutableSource> ExecutableSourceWithGraph(
-    const se::gpu::CudnnGraph& graph) {
+// Serializes `graph` into a `dnn_compiled_graphs` map under `kFingerprint`.
+absl::StatusOr<BinaryMap> SerializeGraph(const se::gpu::CudnnGraph& graph) {
   std::vector<uint8_t> bytes;
   cudnn_frontend::error_t error = graph.Graph().serialize(bytes);
   if (error.is_bad()) {
     return absl::InternalError(error.get_message());
   }
-  Thunk::ExecutableSource source;
-  source.dnn_compiled_graphs.emplace(kFingerprint,
-                                     std::string(bytes.begin(), bytes.end()));
-  return source;
+  return BinaryMap{{kFingerprint, std::string(bytes.begin(), bytes.end())}};
 }
 
 // Fixture shared by all Record() tests.
@@ -343,9 +343,8 @@ class CuDnnThunkCmdBufTest : public ::testing::Test {
         std::make_unique<CuDnnThunk>(kFingerprint, Thunk::ThunkInfo(), args_,
                                      std::move(output_args), should_memzero);
 
-    ASSERT_OK_AND_ASSIGN(Thunk::ExecutableSource source,
-                         ExecutableSourceWithGraph(graph));
-    InitializeThunk(source);
+    ASSERT_OK_AND_ASSIGN(dnn_compiled_graphs_, SerializeGraph(graph));
+    InitializeThunk({.dnn_compiled_graphs = &dnn_compiled_graphs_});
   }
 
   // Builds a CuDnnThunk backed by the FakeDnnGraph (forces the traced path).
@@ -395,6 +394,8 @@ class CuDnnThunkCmdBufTest : public ::testing::Test {
   std::unique_ptr<BufferAllocations> allocations_;
   ServiceExecutableRunOptions run_options_;
   std::optional<CollectiveParams> collective_params_;
+  // thunk_params_ borrows dnn_compiled_graphs_ through its executable source.
+  BinaryMap dnn_compiled_graphs_;
   TestThunkParams thunk_params_;
   // params_ holds references to thunk_params_, allocations_, stream_,
   // trace_stream_, and collective_params_, all of which must outlive it.
@@ -594,6 +595,14 @@ INSTANTIATE_TEST_SUITE_P(RecordBranches, CuDnnThunkZeroedTest,
                          [](const ::testing::TestParamInfo<bool>& info) {
                            return info.param ? "Explicit" : "Traced";
                          });
+
+TEST_F(CuDnnThunkCmdBufTest, InitializeFailsWithoutCompiledGraph) {
+  std::vector<bool> output_args(args_.size(), false);
+  CuDnnThunk thunk(kFingerprint, Thunk::ThunkInfo(), args_, output_args);
+  EXPECT_THAT(thunk.Initialize(thunk_params_.InitializeParams()),
+              StatusIs(absl::StatusCode::kInternal,
+                       HasSubstr("No serialized cuDNN graph")));
+}
 
 TEST_F(CuDnnThunkCmdBufTest, RecordCreateExplicit) {
   BuildRealGraphThunk();
@@ -869,11 +878,10 @@ TEST(CuDnnThunkTest, CommandBuffer) {
   stream_executor::StreamExecutorAddressAllocator allocator(stream_executor);
   BufferAllocations allocations(operands, 0, &allocator);
 
-  ASSERT_OK_AND_ASSIGN(Thunk::ExecutableSource source,
-                       ExecutableSourceWithGraph(graph));
+  ASSERT_OK_AND_ASSIGN(BinaryMap dnn_compiled_graphs, SerializeGraph(graph));
   TestThunkParams thunk_params(stream_executor, &allocations, stream.get());
   thunk_params.WithCommandBufferTraceStream(stream.get())
-      .WithExecutableSource(source)
+      .WithExecutableSource({.dnn_compiled_graphs = &dnn_compiled_graphs})
       .WithPersistentAllocIndices({});
   Thunk::ExecuteParams params = thunk_params.ExecuteParams();
   ASSERT_OK(thunk.Initialize(thunk_params.InitializeParams()));

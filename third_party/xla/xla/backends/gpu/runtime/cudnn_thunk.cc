@@ -81,8 +81,8 @@ absl::StatusOr<std::unique_ptr<se::dnn::DnnGraph>> CuDnnThunk::CreateGraph(
     return absl::InternalError(
         "Failed to initialize DNN support for CuDnnThunk");
   }
-  auto serialized = params.src.dnn_compiled_graphs.find(fingerprint_);
-  if (serialized == params.src.dnn_compiled_graphs.end()) {
+  auto serialized = params.src.dnn_compiled_graphs->find(fingerprint_);
+  if (serialized == params.src.dnn_compiled_graphs->end()) {
     return Internal("No serialized cuDNN graph with fingerprint '%s'",
                     fingerprint_);
   }
