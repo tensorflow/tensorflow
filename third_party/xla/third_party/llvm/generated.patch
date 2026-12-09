@@ -1,4 +1,60 @@
 Auto generated patch. Do not edit or delete it, even if empty.
+diff -ruN --strip-trailing-cr a/clang/lib/Analysis/LifetimeSafety/FactsGenerator.cpp b/clang/lib/Analysis/LifetimeSafety/FactsGenerator.cpp
+--- a/clang/lib/Analysis/LifetimeSafety/FactsGenerator.cpp
++++ b/clang/lib/Analysis/LifetimeSafety/FactsGenerator.cpp
+@@ -505,11 +505,12 @@
+     return;
+   }
+   // Kill the old loans of the destination origin and flow the new loans
+-  // from the source origin.
++  // from the source origin. The LHS may have no value origins, e.g. a derived
++  // class that is not a GSL pointer calling its GSL pointer base's operator=.
+   OriginList *Dst = LHSList->peelOuterOrigin();
+-  if (Dst->getLength() == RHSList->getLength())
++  if (Dst && Dst->getLength() == RHSList->getLength())
+     flow(Dst, RHSList, /*Kill=*/true);
+-  else
++  else if (Dst)
+     // A user-defined operator= may take another type, e.g. a GSL pointer
+     // assigned from `int **`. Like construction from a raw pointer, flow only
+     // the outermost origin.
+@@ -522,7 +523,7 @@
+   if (!TargetExpr->isGLValue())
+     LHSList = Dst;
+   if (OriginList *Result = getOriginsList(*TargetExpr);
+-      Result && Result->getLength() == LHSList->getLength())
++      Result && LHSList && Result->getLength() == LHSList->getLength())
+     flow(Result, LHSList, /*Kill=*/true);
+ }
+ 
+diff -ruN --strip-trailing-cr a/clang/test/Sema/LifetimeSafety/safety.cpp b/clang/test/Sema/LifetimeSafety/safety.cpp
+--- a/clang/test/Sema/LifetimeSafety/safety.cpp
++++ b/clang/test/Sema/LifetimeSafety/safety.cpp
+@@ -154,6 +154,24 @@
+   AssignReturnsUnrelated a;
+   a = q;
+ }
++
++struct [[gsl::Pointer]] AssignBase {
++  void operator=(const AssignBase &);
++  AssignBase &operator=(int *);
++  AssignBase operator=(MyObj *);
++};
++
++struct AssignDerived : AssignBase {
++  using AssignBase::operator=;
++};
++
++void assign_operator_inherited_from_gsl_pointer_base(AssignDerived d,
++                                                     AssignBase b, int *p,
++                                                     MyObj *o) {
++  d = b;
++  d = p;
++  d = o;
++}
+ 
+ void no_use_no_error() {
+   MyObj* p;
 diff -ruN --strip-trailing-cr a/llvm/docs/LangRef.md b/llvm/docs/LangRef.md
 --- a/llvm/docs/LangRef.md
 +++ b/llvm/docs/LangRef.md
@@ -191,19 +247,6 @@ diff -ruN --strip-trailing-cr a/llvm/lib/Transforms/InstCombine/InstCombineCalls
    }
  
    // If the function takes more arguments than the call was taking, add them
-diff -ruN --strip-trailing-cr a/llvm/lib/Transforms/InstCombine/InstructionCombining.cpp b/llvm/lib/Transforms/InstCombine/InstructionCombining.cpp
---- a/llvm/lib/Transforms/InstCombine/InstructionCombining.cpp
-+++ b/llvm/lib/Transforms/InstCombine/InstructionCombining.cpp
-@@ -3795,8 +3795,7 @@
-                  Alignment->isPowerOf2() && Size->urem(*Alignment).isZero();
-         };
-         auto *CB = dyn_cast<CallBase>(AI);
--        if (CB &&
--            TLI.getLibFunc(*CB->getCalledFunction()) == LibFunc_aligned_alloc &&
-+        if (CB && TLI.getLibFunc(*CB) == LibFunc_aligned_alloc &&
-             TLI.has(LibFunc_aligned_alloc) && !AlignmentAndSizeKnownValid(CB))
-           return std::nullopt;
-         Users.emplace_back(I);
 diff -ruN --strip-trailing-cr a/llvm/lib/Transforms/Utils/CallPromotionUtils.cpp b/llvm/lib/Transforms/Utils/CallPromotionUtils.cpp
 --- a/llvm/lib/Transforms/Utils/CallPromotionUtils.cpp
 +++ b/llvm/lib/Transforms/Utils/CallPromotionUtils.cpp
@@ -325,54 +368,6 @@ diff -ruN --strip-trailing-cr a/llvm/test/Transforms/InstCombine/call-cast-captu
 -  %r = call ptr @callee_void(ptr captures(ret: address, provenance) %p)
 -  ret void
 -}
-diff -ruN --strip-trailing-cr a/llvm/test/Transforms/InstCombine/malloc-free.ll b/llvm/test/Transforms/InstCombine/malloc-free.ll
---- a/llvm/test/Transforms/InstCombine/malloc-free.ll
-+++ b/llvm/test/Transforms/InstCombine/malloc-free.ll
-@@ -334,3 +334,44 @@
-   call void @free(ptr %foo)
-   ret void
- }
-+
-+; Make sure we don't crash when the allocation call does not have a direct
-+; Function callee (e.g. indirect call or GlobalAlias).
-+define i1 @indirect_alloc_cmp(ptr %alloc_fn, i32 %size) {
-+; CHECK-LABEL: @indirect_alloc_cmp(
-+; CHECK-NEXT:    ret i1 false
-+;
-+  %p = call ptr %alloc_fn(i32 %size) allockind("alloc,uninitialized") "alloc-family"="malloc"
-+  %cmp = icmp eq ptr %p, null
-+  ret i1 %cmp
-+}
-+
-+@alloc_alias = weak alias ptr (i32), ptr @alloc_impl
-+
-+define ptr @alloc_impl(i32 %size) {
-+; CHECK-LABEL: @alloc_impl(
-+; CHECK-NEXT:    ret ptr null
-+;
-+  ret ptr null
-+}
-+
-+define i1 @alias_alloc_cmp(i32 %size) {
-+; CHECK-LABEL: @alias_alloc_cmp(
-+; CHECK-NEXT:    ret i1 false
-+;
-+  %p = call ptr @alloc_alias(i32 %size) allockind("alloc,uninitialized") "alloc-family"="malloc"
-+  %cmp = icmp eq ptr %p, null
-+  ret i1 %cmp
-+}
-+
-+; Using the CallBase overload of TLI.getLibFunc also skips nobuiltin calls, so
-+; a nobuiltin call to @aligned_alloc is not treated as the aligned_alloc
-+; libfunc.
-+define i1 @aligned_alloc_nobuiltin(i32 %size, i32 %alignment) {
-+; CHECK-LABEL: @aligned_alloc_nobuiltin(
-+; CHECK-NEXT:    ret i1 true
-+;
-+  %p = tail call ptr @aligned_alloc(i32 %alignment, i32 %size) nobuiltin
-+  %cmp = icmp ne ptr %p, null
-+  ret i1 %cmp
-+}
 diff -ruN --strip-trailing-cr a/llvm/test/Transforms/PGOProfile/indirect-call-promotion-captures-ret.ll b/llvm/test/Transforms/PGOProfile/indirect-call-promotion-captures-ret.ll
 --- a/llvm/test/Transforms/PGOProfile/indirect-call-promotion-captures-ret.ll
 +++ b/llvm/test/Transforms/PGOProfile/indirect-call-promotion-captures-ret.ll

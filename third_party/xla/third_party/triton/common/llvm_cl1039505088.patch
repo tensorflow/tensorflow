@@ -1,0 +1,17 @@
+--- a/third_party/nvidia/lib/TritonNVIDIAGPUToLLVM/DotOpToLLVM/MMAv2.cpp
++++ b/third_party/nvidia/lib/TritonNVIDIAGPUToLLVM/DotOpToLLVM/MMAv2.cpp
+@@ -547,9 +547,10 @@
+                                    intOverflow, ptxTypes, std::nullopt);
+     auto intrinsic = NVVM::MmaOp::getIntrinsicID(
+         shape[0], shape[1], shape[2], mma.getB1Op(),
+-        mma.getIntOverflowBehavior(), mma.getLayoutA(), mma.getLayoutB(),
+-        *mma.getMultiplicandAPtxType(), *mma.getMultiplicandBPtxType(),
+-        mma.accumPtxType(), mma.resultPtxType());
++        mma.getIntOverflowBehavior(), mma.getKind(), mma.getLayoutA(),
++        mma.getLayoutB(), *mma.getMultiplicandAPtxType(),
++        *mma.getMultiplicandBPtxType(), mma.accumPtxType(),
++        mma.resultPtxType());
+     declareConvergentMma(mma, intrinsic, rewriter);
+     return mma.getResult();
+   };
+
