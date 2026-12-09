@@ -33,11 +33,12 @@ namespace transpose_internal {
 enum class Transformation {
   kNone = 0,
   kF64ToEf57 = 1,
+  kEf57ToF64 = 2,
   // Internal-only transformations inferred from `dest_bits_per_element` /
   // `src_bits_per_element` (not part of the public
   // `TransposePlan::Transformation` enum).
-  kPackSubbyte = 2,
-  kUnpackSubbyte = 3,
+  kPackSubbyte = 3,
+  kUnpackSubbyte = 4,
 };
 
 enum class ChunkContiguity {

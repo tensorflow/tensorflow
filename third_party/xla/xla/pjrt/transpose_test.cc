@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -988,6 +989,12 @@ std::vector<TransposeTestCase> GetTransposeTestCases() {
       TransposeTestCase({16, 16, 3}, {2, 1, 0}, {}, {}, {64, 4, 1}),
       TransposeTestCase({93, 20}, {1, 0}, {}, {2}, {}, 0x6e),
       TransposeTestCase({20, 93}, {1, 0}, {2}),
+      // 2D/4D tiled F64/C128 layouts (same-order & transposed).
+      TransposeTestCase({19, 131, 2, 2}, {2, 3, 0, 1}, {}, {8, 128}, {}, 0x5a),
+      TransposeTestCase({19, 131, 2, 2}, {2, 3, 1, 0}, {}, {8, 128}, {}, 0x5a),
+      TransposeTestCase({2, 2, 19, 131}, {2, 3, 0, 1}, {8, 128}),
+      TransposeTestCase({2, 2, 131, 19}, {3, 2, 0, 1}, {8, 128}),
+      TransposeTestCase({2, 2}, {0, 1}),
       TransposeTestCase({4, 64, 3}, {2, 1, 0}),
       TransposeTestCase({3, 64, 4}, {2, 1, 0})};
   // Rotated 3D multi-level packed H2D (`{2, 0, 1}`) and D2H (`{1, 2, 0}`),
@@ -1087,12 +1094,17 @@ std::vector<RandomTransposeTestCase> GetRandomTransposeTestCases() {
       int elem_size = std::max(1, elem_bits / 8);
       std::optional<int> src_bits;
       std::optional<int> dst_bits;
+      auto transformation = TransposePlan::Transformation::kNone;
       if (elem_bits < 8) {
         if (absl::Bernoulli(bitgen, 0.5)) {
           dst_bits = elem_bits;
         } else {
           src_bits = elem_bits;
         }
+      } else if (elem_bits == 32 && absl::Bernoulli(bitgen, 0.35)) {
+        transformation = absl::Bernoulli(bitgen, 0.5)
+                             ? TransposePlan::Transformation::kF64ToEf57
+                             : TransposePlan::Transformation::kEf57ToF64;
       }
 
       // Cap large-shape mode at 8 MiB so reference execution stays fast under
@@ -1209,8 +1221,30 @@ std::vector<RandomTransposeTestCase> GetRandomTransposeTestCases() {
       maybe_snap_to_tile(input_tilings, /*is_output=*/false);
       maybe_snap_to_tile(output_tilings, /*is_output=*/true);
 
+      const bool is_ef57 =
+          transformation != TransposePlan::Transformation::kNone;
+      const bool to_f64 =
+          transformation == TransposePlan::Transformation::kEf57ToF64;
+      if (is_ef57) {
+        const int paired_dim = to_f64 ? permutation.back() : (rank - 1);
+        dims[paired_dim] = RoundUpTo<int64_t>(dims[paired_dim], 2);
+        (to_f64 ? output_tilings : input_tilings).clear();
+        auto& other_side = to_f64 ? input_tilings : output_tilings;
+        const int other_dim =
+            to_f64 ? paired_dim : InversePermutation(permutation)[paired_dim];
+        for (const auto& lvl : other_side) {
+          const int off = rank - static_cast<int>(lvl.size());
+          if (other_dim >= off && lvl[other_dim - off] > 1 &&
+              lvl[other_dim - off] % 2 != 0) {
+            other_side.clear();
+            break;
+          }
+        }
+      }
+
       std::vector<int64_t> striding;
-      if (!src_bits.has_value() && absl::Bernoulli(bitgen, 0.2)) {
+      if (!src_bits.has_value() && (!is_ef57 || input_tilings.empty()) &&
+          absl::Bernoulli(bitgen, 0.2)) {
         striding.resize(rank);
         for (int j = 0; j < rank; ++j) {
           int r = absl::Uniform<int>(bitgen, -2, 3);
@@ -1222,6 +1256,20 @@ std::vector<RandomTransposeTestCase> GetRandomTransposeTestCases() {
           } else {
             striding[j] = static_cast<int64_t>(elem_size) *
                           absl::Uniform<int>(bitgen, 1, 1000);
+          }
+        }
+        if (is_ef57) {
+          const int p = to_f64 ? permutation.back() : (rank - 1);
+          int64_t acc = sizeof(float);
+          for (int j = rank - 1; j >= 0; --j) {
+            const bool unit = (j == rank - 1 && !to_f64);
+            const int m = unit ? 2 : absl::Uniform<int>(bitgen, 0, 4);
+            striding[j] =
+                (j != p && m == 0) ? 0
+                : (j != p && m == 1)
+                    ? -acc
+                    : (unit ? 4 : acc + absl::Uniform<int>(bitgen, 0, 3) * 4);
+            acc = std::max<int64_t>(acc, std::abs(striding[j]) * dims[j]);
           }
         }
       }
@@ -1263,8 +1311,8 @@ std::vector<RandomTransposeTestCase> GetRandomTransposeTestCases() {
       cases.push_back(RandomTransposeTestCase(
           TransposeTestCase::MultiLevel(dims, permutation, input_tilings,
                                         output_tilings, striding, tile_padding),
-          elem_size, parallelism, TransposePlan::Transformation::kNone,
-          chunk_contiguity, use_execute_chunk, src_bits, dst_bits));
+          elem_size, parallelism, transformation, chunk_contiguity,
+          use_execute_chunk, src_bits, dst_bits));
       valid = true;
     }
   }
@@ -1375,8 +1423,67 @@ void ExecuteTestWithT(const TransposeTestCase& test, int parallelism,
   int64_t input_padded_size =
       has_src_subbyte ? RoundUpTo<int64_t>(input_size, src_elements_per_byte)
                       : input_size;
+  const bool is_f64_to_ef57 =
+      transformation == TransposePlan::Transformation::kF64ToEf57;
+  const bool is_ef57_to_f64 =
+      transformation == TransposePlan::Transformation::kEf57ToF64;
   std::vector<T> input(input_padded_size);
-  FillRandom<T>(absl::MakeSpan(input));
+  std::vector<T> ref_input;
+  int64_t input_base_offset_bytes = -min_offset_bytes;
+  auto walk_pairs = [&](const auto& shape, const auto& tilings,
+                        const auto& strides, int64_t base, auto&& fn) {
+    std::vector<int64_t> idx(shape.size(), 0);
+    const int64_t n = std::accumulate(shape.begin(), shape.end(), int64_t{1},
+                                      std::multiplies<int64_t>());
+    for (int64_t e = 0; e < n; e += 2) {
+      fn(e / 2,
+         (base + IndexToByteOffset(shape, tilings, idx, strides, 4)) / 4);
+      for (int d = shape.size() - 1; d >= 0; --d) {
+        if ((idx[d] += (d == shape.size() - 1 ? 2 : 1)) < shape[d]) {
+          break;
+        }
+        idx[d] = 0;
+      }
+    }
+  };
+  auto ef57_val = [](int64_t i) -> double {
+    using L = std::numeric_limits<double>;
+    static constexpr double kS[] = {0.0,
+                                    -0.0,
+                                    1.0,
+                                    -1.0,
+                                    L::infinity(),
+                                    -L::infinity(),
+                                    L::quiet_NaN(),
+                                    L::denorm_min(),
+                                    L::max(),
+                                    0x1.ffffffp+127,
+                                    2.0 - 0x1p-52};
+    return i < 11 ? kS[i] : (static_cast<double>(i % 1024) * 0.37123456 - 17.5);
+  };
+  if constexpr (sizeof(T) == 4) {
+    if (is_f64_to_ef57) {
+      ref_input.assign(input_padded_size, 0);
+      walk_pairs(test.dims, input_tilings, input_striding,
+                 input_base_offset_bytes, [&](int64_t k, int64_t off) {
+                   const double d = ef57_val(k);
+                   auto [hi, lo] = SplitF64ToF32(d);
+                   std::memcpy(&input[off], &d, 8);
+                   std::memcpy(&ref_input[off], &hi, 4);
+                   std::memcpy(&ref_input[off + 1], &lo, 4);
+                 });
+    } else if (is_ef57_to_f64) {
+      for (int64_t i = 0; i + 1 < input_padded_size; i += 2) {
+        auto [hi, lo] = SplitF64ToF32(ef57_val(i / 2));
+        std::memcpy(&input[i], &hi, 4);
+        std::memcpy(&input[i + 1], &lo, 4);
+      }
+    } else {
+      FillRandom<T>(absl::MakeSpan(input));
+    }
+  } else {
+    FillRandom<T>(absl::MakeSpan(input));
+  }
   std::vector<char> packed_input;
   if constexpr (sizeof(T) == 1) {
     if (has_src_subbyte || has_dst_subbyte) {
@@ -1404,11 +1511,25 @@ void ExecuteTestWithT(const TransposeTestCase& test, int parallelism,
                 output_padded_size * sizeof(T));
   }
 
-  int64_t input_base_offset_bytes = -min_offset_bytes;
   ReferenceTranspose<T>(test.dims, test.permutation, input_tilings,
-                        input_striding, output_tilings, output_striding, input,
+                        input_striding, output_tilings, output_striding,
+                        ref_input.empty() ? input : ref_input,
                         absl::MakeSpan(expected_output).first(output_size),
                         input_base_offset_bytes);
+  if constexpr (sizeof(T) == 4) {
+    if (is_ef57_to_f64) {
+      walk_pairs(output_dims, output_tilings, output_striding, 0,
+                 [&](int64_t /*k*/, int64_t off) {
+                   float hi;
+                   float lo;
+                   std::memcpy(&hi, &expected_output[off], sizeof(float));
+                   std::memcpy(&lo, &expected_output[off + 1], sizeof(float));
+                   const double d =
+                       static_cast<double>(hi) + static_cast<double>(lo);
+                   std::memcpy(&expected_output[off], &d, sizeof(double));
+                 });
+    }
+  }
   if constexpr (sizeof(T) == 1) {
     if (has_dst_subbyte) {
       std::vector<T> packed_expected(raw_output_elems);
@@ -1519,9 +1640,28 @@ void ExecuteTestWithT(const TransposeTestCase& test, int parallelism,
   check_guard_bytes(reinterpret_cast<const char*>(guarded_output.data()),
                     guard_bytes, guard_byte);
   check_guard_bytes(output_ptr + raw_output_bytes, guard_bytes, guard_byte);
-  EXPECT_EQ(absl::MakeConstSpan(guarded_output)
-                .subspan(guard_elems, raw_output_elems),
-            absl::MakeConstSpan(expected_output));
+  auto actual_span = absl::MakeConstSpan(guarded_output)
+                         .subspan(guard_elems, raw_output_elems);
+  if constexpr (sizeof(T) == 4) {
+    if (is_f64_to_ef57) {
+      for (size_t i = 0; i < actual_span.size(); ++i) {
+        if (std::isnan(absl::bit_cast<float>(actual_span[i])) &&
+            std::isnan(absl::bit_cast<float>(expected_output[i]))) {
+          expected_output[i] = actual_span[i];
+        }
+      }
+    } else if (is_ef57_to_f64) {
+      for (size_t i = 0; i + 1 < actual_span.size(); i += 2) {
+        double a, b;
+        std::memcpy(&a, &actual_span[i], 8);
+        std::memcpy(&b, &expected_output[i], 8);
+        if (std::isnan(a) && std::isnan(b)) {
+          std::memcpy(&expected_output[i], &a, 8);
+        }
+      }
+    }
+  }
+  EXPECT_EQ(actual_span, absl::MakeConstSpan(expected_output));
 }
 
 void ExecuteTest(const TransposeTestCase& test, int elem_size, int parallelism,
@@ -1585,6 +1725,38 @@ class TransposeTest : public ::testing::TestWithParam<TransposeTestCase> {
                 TransposePlan::ChunkContiguity::kNone,
                 /*use_execute_chunk=*/false);
   }
+
+  void TestEf57(bool to_f64) {
+    const TransposeTestCase& test = GetParam();
+    const int ndim = static_cast<int>(test.dims.size());
+    if (test.dest_bits_per_element || ndim == 0 ||
+        !test.input_striding.empty()) {
+      return;
+    }
+    const int paired_dim = to_f64 ? test.permutation.back() : (ndim - 1);
+    const int b_paired_dim =
+        to_f64 ? (ndim - 1) : InversePermutation(test.permutation)[paired_dim];
+    auto has_invalid_tiling = [&](const auto& tilings, int dim,
+                                  bool is_paired_side) {
+      return absl::c_any_of(tilings, [&](const auto& tile) {
+        const int offset = ndim - static_cast<int>(tile.size());
+        return (is_paired_side && !tile.empty() && tile.back() == 1) ||
+               (dim >= offset && tile[dim - offset] > 1 &&
+                tile[dim - offset] % 2 != 0);
+      });
+    };
+    if (test.dims[paired_dim] % 2 != 0 ||
+        has_invalid_tiling(test.input_tilings, paired_dim, !to_f64) ||
+        has_invalid_tiling(test.output_tilings, b_paired_dim, to_f64)) {
+      return;
+    }
+    for (int parallelism : {1, 4}) {
+      ExecuteTest(test, sizeof(float), parallelism,
+                  to_f64 ? TransposePlan::Transformation::kEf57ToF64
+                         : TransposePlan::Transformation::kF64ToEf57,
+                  TransposePlan::ChunkContiguity::kNone, false);
+    }
+  }
 };
 
 TEST_P(TransposeTest, TransposeInt4) { TestSubbyteTranspose(4, 1); }
@@ -1636,6 +1808,9 @@ TEST_P(TransposeTest, UnpackSubbyte) {
                 /*use_execute_chunk=*/false, /*src_bits_per_element=*/bits);
   }
 }
+
+TEST_P(TransposeTest, F64ToEf57) { TestEf57(/*to_f64=*/false); }
+TEST_P(TransposeTest, Ef57ToF64) { TestEf57(/*to_f64=*/true); }
 
 INSTANTIATE_TEST_SUITE_P(TransposeTestInstance, TransposeTest,
                          ::testing::ValuesIn(GetTransposeTestCases()));
@@ -1930,6 +2105,51 @@ static void BM_Transpose_Unpack4(const TransposeTestCase& bm, int parallelism,
                /*src_bits_per_element=*/4);
 }
 
+template <bool kToF64, bool kTranspose, int kComponents>
+static void BM_Transpose_Ef57(::testing::benchmark::State& state) {
+  constexpr int64_t kRows = 512;
+  constexpr int64_t kCols = 512;
+  const std::array<int64_t, 3> dims =
+      kToF64 ? std::array<int64_t, 3>{kComponents, kRows, kCols}
+             : std::array<int64_t, 3>{kRows, kCols, kComponents};
+  const std::array<int64_t, 3> perm =
+      kTranspose ? std::array<int64_t, 3>{2, 1, 0}
+                 : (kToF64 ? std::array<int64_t, 3>{1, 2, 0}
+                           : std::array<int64_t, 3>{2, 0, 1});
+  const std::array<int64_t, 2> tile = {8, 128};
+  TransposePlan::Options opts;
+  opts.elem_size_in_bytes = sizeof(float);
+  opts.dims = dims;
+  opts.permutation = perm;
+  if constexpr (kToF64) {
+    opts.input_tiling = {TransposePlan::Tiling{tile}};
+    opts.transformation = TransposePlan::Transformation::kEf57ToF64;
+  } else {
+    opts.output_tiling = {TransposePlan::Tiling{tile}};
+    opts.transformation = TransposePlan::Transformation::kF64ToEf57;
+  }
+  absl::StatusOr<std::unique_ptr<TransposePlan>> plan =
+      TransposePlan::Create(opts);
+  if (!plan.ok()) {
+    state.SkipWithError(std::string(plan.status().message()));
+    return;
+  }
+  std::vector<float> a((*plan)->InputNumElems(), 1.0f);
+  std::vector<float> b((*plan)->OutputNumElems(), 0.0f);
+  for (auto s : state) {
+    (*plan)->Execute(a.data(), b.data());
+    benchmark::DoNotOptimize(b);
+  }
+}
+BENCHMARK_TEMPLATE(BM_Transpose_Ef57, false, false, 2);
+BENCHMARK_TEMPLATE(BM_Transpose_Ef57, false, true, 2);
+BENCHMARK_TEMPLATE(BM_Transpose_Ef57, false, false, 4);
+BENCHMARK_TEMPLATE(BM_Transpose_Ef57, false, true, 4);
+BENCHMARK_TEMPLATE(BM_Transpose_Ef57, true, false, 2);
+BENCHMARK_TEMPLATE(BM_Transpose_Ef57, true, true, 2);
+BENCHMARK_TEMPLATE(BM_Transpose_Ef57, true, false, 4);
+BENCHMARK_TEMPLATE(BM_Transpose_Ef57, true, true, 4);
+
 static void* benchmarks = []() {
   using BenchmarkFn =
       void (*)(const TransposeTestCase&, int, testing::benchmark::State&);
@@ -2194,29 +2414,6 @@ void BM_Transpose_StridedPartialSubtile(::testing::benchmark::State& state) {
 }
 BENCHMARK(BM_Transpose_StridedPartialSubtile)->Arg(2048)->Arg(12000);
 
-TEST(TransposeTest, F64ToEf57MemcpyRejection) {
-  TransposePlan::Options options;
-  options.elem_size_in_bytes = sizeof(float);
-  std::vector<int64_t> dims = {2, 2};
-  std::vector<int64_t> permutation = {0, 1};
-  options.dims = dims;
-  options.permutation = permutation;
-  options.transformation = TransposePlan::Transformation::kF64ToEf57;
-
-  auto plan = TransposePlan::Create(options);
-  EXPECT_EQ(plan.status().code(), absl::StatusCode::kInvalidArgument);
-  EXPECT_THAT(plan.status().message(),
-              testing::HasSubstr(
-                  "Memcpy-based plans cannot be used with transformations"));
-
-  permutation = {1, 0};
-  options.permutation = permutation;
-  options.dest_bits_per_element = 4;
-  options.tile_padding = uint8_t{0xff};
-  EXPECT_EQ(TransposePlan::Create(options).status().code(),
-            absl::StatusCode::kInvalidArgument);
-}
-
 TEST(TransposeTest, F64ToEf57Execution) {
   TransposePlan::Options options;
   options.elem_size_in_bytes = sizeof(float);
@@ -2237,7 +2434,11 @@ TEST(TransposeTest, F64ToEf57Execution) {
 
   // Expected output
   std::vector<float> converted(4, 0.0f);
-  ConvertF64ToEf57(input, absl::MakeSpan(converted));
+  for (size_t i = 0; i < input.size(); ++i) {
+    auto [hi, lo] = SplitF64ToF32(input[i]);
+    converted[2 * i] = hi;
+    converted[2 * i + 1] = lo;
+  }
   std::vector<float> expected_output = {converted[0], converted[2],
                                         converted[1], converted[3]};
 
@@ -3192,10 +3393,10 @@ TEST(TransposeTest, OpCopy2DFusionEdgeCases) {
 }
 
 TEST(TransposeTest, F64ToEf57StridedDoubles1SpecialValues) {
-  // Exercises `OpConvertEf57` `doubles == 1` inline fast path inside a fused
-  // `OpPipe` loop, matching the layout of `Linearize_F64_3_3_123_120`, with
-  // special floating-point values (NaN, +/-Inf, +/-0, subnormals, extreme
-  // exponents).
+  // Exercises `OpConvertF64ToEf57Hwy` `doubles == 1` scalar path inside a
+  // fused `OpPipe` loop, matching the layout of `Linearize_F64_3_3_123_120`,
+  // with special floating-point values (NaN, +/-Inf, +/-0, subnormals,
+  // extreme exponents).
   constexpr int64_t kRows = 27;  // non-multiple of tile size 16 -> partial tile
   constexpr int64_t kCols = 11;
   std::vector<double> input(kRows * kCols);
@@ -3235,16 +3436,86 @@ TEST(TransposeTest, F64ToEf57StridedDoubles1SpecialValues) {
 
   for (int64_t r = 0; r < kRows; ++r) {
     for (int64_t c = 0; c < kCols; ++c) {
-      std::array<float, 2> expected_pair = {0.0f, 0.0f};
-      ConvertF64ToEf57(absl::MakeConstSpan(input).subspan(r * kCols + c, 1),
-                       absl::MakeSpan(expected_pair));
+      auto [exp_hi, exp_lo] = SplitF64ToF32(input[r * kCols + c]);
       const float got_hi = output[0 * (kCols * kRows) + c * kRows + r];
       const float got_lo = output[1 * (kCols * kRows) + c * kRows + r];
-      EXPECT_EQ(std::memcmp(&got_hi, &expected_pair[0], sizeof(float)), 0)
+      EXPECT_EQ(std::memcmp(&got_hi, &exp_hi, sizeof(float)), 0)
           << "hi mismatch at r=" << r << ", c=" << c;
-      EXPECT_EQ(std::memcmp(&got_lo, &expected_pair[1], sizeof(float)), 0)
+      EXPECT_EQ(std::memcmp(&got_lo, &exp_lo, sizeof(float)), 0)
           << "lo mismatch at r=" << r << ", c=" << c;
     }
+  }
+}
+
+TEST(TransposeTest, Ef57PlanKernels) {
+  const std::array<int64_t, 2> tile = {8, 128};
+  struct Case {
+    bool to_f64;
+    bool xpose;
+    int k;
+    std::vector<int64_t> dims;
+    std::vector<int64_t> perm;
+  };
+  for (const Case& c : std::initializer_list<Case>{
+           {false, false, 2, {29, 135, 2}, {2, 0, 1}},
+           {false, true, 2, {29, 135, 2}, {2, 1, 0}},
+           {true, false, 2, {2, 29, 135}, {1, 2, 0}},
+           {true, true, 2, {2, 135, 29}, {2, 1, 0}},
+           {false, false, 4, {19, 131, 2, 2}, {2, 3, 0, 1}},
+           {false, true, 4, {19, 131, 2, 2}, {2, 3, 1, 0}},
+           {true, false, 4, {2, 2, 19, 131}, {2, 3, 0, 1}},
+           {true, true, 4, {2, 2, 131, 19}, {3, 2, 0, 1}},
+       }) {
+    transpose_internal::PlanOptions po;
+    po.elem_size_in_bytes = sizeof(float);
+    po.dims = c.dims;
+    po.permutation = c.perm;
+    po.transformation = c.to_f64
+                            ? transpose_internal::Transformation::kEf57ToF64
+                            : transpose_internal::Transformation::kF64ToEf57;
+    (c.to_f64 ? po.input_tiling : po.output_tiling) = {tile};
+    ASSERT_OK_AND_ASSIGN(auto fp, transpose_internal::BuildTransposePlan(po));
+    EXPECT_TRUE(PlanHasOp(
+        fp, c.to_f64 ? GetInterleaveOp(32, c.k) : GetDeinterleaveOp(32, c.k)));
+    EXPECT_TRUE(PlanHasOp(
+        fp, c.to_f64 ? GetConvertEf57ToF64Op() : GetConvertF64ToEf57Op()));
+    if (c.xpose) {
+      EXPECT_TRUE(PlanHasTranspose2DOp(fp, c.k * 4));
+    }
+  }
+}
+
+TEST(TransposeTest, Ef57Validation) {
+  struct InvalidCase {
+    std::vector<int64_t> dims;
+    std::vector<int64_t> perm;
+    std::vector<std::vector<int64_t>> in_tiling;
+    std::vector<std::vector<int64_t>> out_tiling;
+    bool to_f64;
+    std::optional<int> dest_bits = std::nullopt;
+  };
+  for (const InvalidCase& c : std::initializer_list<InvalidCase>{
+           {{4, 3}, {0, 1}, {}, {}, true},
+           {{4, 8}, {1, 0}, {{3, 8}}, {}, true},
+           {{4, 8}, {1, 0}, {}, {{3, 8}}, false},
+           {{4, 8}, {1, 0}, {}, {}, false, 4},
+           {{4, 8}, {0, 1}, {}, {{4, 8}, {2, 1}}, true},
+       }) {
+    TransposePlan::Options opts;
+    opts.elem_size_in_bytes = sizeof(float);
+    opts.dims = c.dims;
+    opts.permutation = c.perm;
+    opts.transformation = c.to_f64 ? TransposePlan::Transformation::kEf57ToF64
+                                   : TransposePlan::Transformation::kF64ToEf57;
+    opts.dest_bits_per_element = c.dest_bits;
+    for (const auto& t : c.in_tiling) {
+      opts.input_tiling.push_back(TransposePlan::Tiling{t});
+    }
+    for (const auto& t : c.out_tiling) {
+      opts.output_tiling.push_back(TransposePlan::Tiling{t});
+    }
+    EXPECT_THAT(TransposePlan::Create(opts),
+                absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
   }
 }
 
@@ -3340,11 +3611,9 @@ TEST(TransposeTest, AllSupportedHighwayTargets) {
     ef57_plan->Execute(ef57_in.data(), ef57_out.data());
     for (int64_t r = 0; r < kRows; ++r) {
       for (int64_t c = 0; c < kCols; ++c) {
-        std::array<float, 2> expected_pair = {0.0f, 0.0f};
-        ConvertF64ToEf57(absl::MakeConstSpan(ef57_in).subspan(r * kCols + c, 1),
-                         absl::MakeSpan(expected_pair));
-        EXPECT_EQ(ef57_out[(c * 2 + 0) * kRows + r], expected_pair[0]);
-        EXPECT_EQ(ef57_out[(c * 2 + 1) * kRows + r], expected_pair[1]);
+        auto [exp_hi, exp_lo] = SplitF64ToF32(ef57_in[r * kCols + c]);
+        EXPECT_EQ(ef57_out[(c * 2 + 0) * kRows + r], exp_hi);
+        EXPECT_EQ(ef57_out[(c * 2 + 1) * kRows + r], exp_lo);
       }
     }
   }

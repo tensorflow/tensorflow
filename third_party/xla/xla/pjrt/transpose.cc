@@ -101,6 +101,8 @@ static_assert(static_cast<int>(TransposePlan::Transformation::kNone) ==
               static_cast<int>(transpose_internal::Transformation::kNone));
 static_assert(static_cast<int>(TransposePlan::Transformation::kF64ToEf57) ==
               static_cast<int>(transpose_internal::Transformation::kF64ToEf57));
+static_assert(static_cast<int>(TransposePlan::Transformation::kEf57ToF64) ==
+              static_cast<int>(transpose_internal::Transformation::kEf57ToF64));
 
 static_assert(static_cast<int>(TransposePlan::ChunkContiguity::kNone) ==
               static_cast<int>(transpose_internal::ChunkContiguity::kNone));

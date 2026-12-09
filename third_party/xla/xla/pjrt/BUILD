@@ -1322,6 +1322,7 @@ cc_library(
     name = "transpose_kernels",
     srcs = [
         "transpose_kernels.cc",
+        "transpose_kernels_ef57.cc",
         "transpose_kernels_interleave.cc",
     ],
     hdrs = [
@@ -1330,6 +1331,7 @@ cc_library(
     ],
     deps = [
         "//xla:compiler_macros",
+        "//xla:ef57",
         "@com_google_absl//absl/base:core_headers",
         "@highway//:hwy",
     ],
@@ -1340,6 +1342,7 @@ xla_cc_test(
     srcs = ["transpose_kernels_test.cc"],
     deps = [
         ":transpose_kernels",
+        "//xla:ef57",
         "//xla/hlo/testlib:test",
         "//xla/tsl/platform:test_main",
         "@com_google_absl//absl/cleanup",
@@ -1356,10 +1359,8 @@ cc_library(
     visibility = ["//visibility:private"],
     deps = [
         ":transpose_kernels",
-        "//xla:ef57",
         "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/log",
-        "@com_google_absl//absl/types:span",
     ],
 )
 
@@ -1463,6 +1464,27 @@ cc_library(
         "@eigen_archive//:eigen3",
         "@tsl//tsl/profiler/lib:traceme",
         "@tsl//tsl/profiler/lib:traceme_encode",
+    ],
+)
+
+xla_cc_test(
+    name = "tiled_linearizer_test",
+    srcs = ["tiled_linearizer_test.cc"],
+    deps = [
+        ":tiled_linearizer",
+        "//xla:comparison_util",
+        "//xla:ef57",
+        "//xla:literal",
+        "//xla:shape_util",
+        "//xla:types",
+        "//xla:xla_data_proto_cc",
+        "//xla/tsl/platform:test_benchmark",
+        "//xla/tsl/platform:test_main",
+        "@com_google_absl//absl/base",
+        "@com_google_absl//absl/log:check",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/types:span",
+        "@com_google_googletest//:gtest",
     ],
 )
 

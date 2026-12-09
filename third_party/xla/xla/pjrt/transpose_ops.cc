@@ -21,8 +21,6 @@ limitations under the License.
 
 #include "absl/base/attributes.h"
 #include "absl/log/log.h"
-#include "absl/types/span.h"
-#include "xla/ef57.h"
 #include "xla/pjrt/transpose_kernels.h"
 
 namespace xla {
@@ -232,34 +230,6 @@ void OpFill(const TransposeOp* __restrict op, const char* __restrict /*a*/,
   const size_t bytes = static_cast<size_t>(op->lda);
   for (int64_t i = 0; i < count; ++i) {
     std::memset(b + i * db, value, bytes);
-  }
-}
-
-// Converts `op->count` rows of `op->lda` contiguous `double` values at
-// `a + i*op->da` into `2 * op->lda` contiguous `float` values in TPU ef57
-// format at `b + i*op->db`.
-ABSL_ATTRIBUTE_FUNC_ALIGN(64)
-void OpConvertEf57(const TransposeOp* __restrict op, const char* __restrict a,
-                   char* __restrict b, char* __restrict /*scratch*/) {
-  const int64_t count = op->count;
-  const int64_t da = op->da;
-  const int64_t db = op->db;
-  const int64_t doubles = op->lda;
-  if (doubles == 1) {
-    for (int64_t i = 0; i < count; ++i) {
-      double x;
-      std::memcpy(&x, a + i * da, sizeof(double));
-      const auto [hi, lo] = SplitF64ToF32(x);
-      std::memcpy(b + i * db, &hi, sizeof(float));
-      std::memcpy(b + i * db + sizeof(float), &lo, sizeof(float));
-    }
-    return;
-  }
-  for (int64_t i = 0; i < count; ++i) {
-    ConvertF64ToEf57(
-        absl::MakeConstSpan(reinterpret_cast<const double*>(a + i * da),
-                            doubles),
-        absl::MakeSpan(reinterpret_cast<float*>(b + i * db), doubles * 2));
   }
 }
 

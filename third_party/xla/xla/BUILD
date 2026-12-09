@@ -160,14 +160,8 @@ cc_library(
 
 cc_library(
     name = "ef57",
-    srcs = ["ef57.cc"],
     hdrs = ["ef57.h"],
     visibility = internal_visibility([":friends"]),
-    deps = [
-        ":compiler_macros",
-        "//xla/tsl/platform:logging",
-        "@com_google_absl//absl/types:span",
-    ],
 )
 
 xla_cc_test(
@@ -178,7 +172,6 @@ xla_cc_test(
         "//xla/hlo/testlib:test",
         "//xla/tsl/platform:test_main",
         "@com_google_absl//absl/random",
-        "@com_google_absl//absl/types:span",
         "@com_google_googletest//:gtest",
     ],
 )
