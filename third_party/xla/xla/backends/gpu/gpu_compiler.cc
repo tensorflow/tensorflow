@@ -629,12 +629,17 @@ GpuCompiler::GpuCompiler(se::Platform::Id platform_id,
 void GpuCompiler::ClearMlirContextPool() { mlir_context_pool_.Clear(); }
 
 namespace {
+// Creates the HloVerifier metadata for GPU.
+std::unique_ptr<CpuGpuVerifierMetadata> CreateGpuVerifierMetadata(
+    HloVerifierOpts&& opts = {}) {
+  opts.verify_no_collective_deadlocks = true;
+  return std::make_unique<CpuGpuVerifierMetadata>(std::move(opts));
+}
+
 // Adds the HloVerifier for GPU to the given pipeline.
 void AddHloVerifier(HloPassPipeline* pipeline, HloVerifierOpts&& opts = {},
                     bool debug_only = false) {
-  opts.verify_no_collective_deadlocks = true;
-  auto verifier_metadata =
-      std::make_unique<CpuGpuVerifierMetadata>(std::move(opts));
+  auto verifier_metadata = CreateGpuVerifierMetadata(std::move(opts));
   if (debug_only) {
     pipeline->AddInvariantCheckerDebug<HloVerifier>(
         std::move(verifier_metadata), "hlo verifier (debug)");
@@ -2318,9 +2323,8 @@ absl::Status GpuCompiler::OptimizeHloPostLayoutAssignment(
                                    LayoutAssignment::InstructionCanChangeLayout)
                                .VerifyBroadcastDimensionsOrder()
                                .VerifyReshapeIsBitcast();
-    pipeline.AddPass<HloVerifier>(
-        std::make_unique<DefaultVerifierMetadata>(std::move(opts)),
-        "end-of-post-layout_assignment");
+    pipeline.AddPass<HloVerifier>(CreateGpuVerifierMetadata(std::move(opts)),
+                                  "end-of-post-layout_assignment");
   }
 
   ABSL_RETURN_IF_ERROR(
