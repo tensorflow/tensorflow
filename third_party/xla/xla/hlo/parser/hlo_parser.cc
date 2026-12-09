@@ -7915,6 +7915,17 @@ bool HloParserImpl::ParseTensorBlockScalingConfig(
         for (int64_t b : block_sizes) {
           result->add_block_sizes(b);
         }
+      } else if (attribute == "scale_subdimensions") {
+        std::vector<std::vector<int64_t>> scale_subdimensions;
+        if (!ParseInt64ListList(TokKind::kLbrace, TokKind::kRbrace,
+                                TokKind::kComma, &scale_subdimensions)) {
+          return Error(lexer_.GetLoc(),
+                       "expects scale_subdimensions as list of int64 lists");
+        }
+        for (const auto& subdims : scale_subdimensions) {
+          result->add_scale_subdimensions()->mutable_dimensions()->Assign(
+              subdims.begin(), subdims.end());
+        }
       } else {
         return Error(lexer_.GetLoc(), "unknown attribute");
       }

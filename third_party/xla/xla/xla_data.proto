@@ -907,8 +907,14 @@ message SparsityConfig {
   TensorSparsityConfig rhs = 2;
 }
 
-// Describes the block scaling configuration for a convolution's operands.
+// Describes the block scaling configuration for dot and convolution operands.
 message BlockScalingConfig {
+  message ScaleSubdimensions {
+    // Ordered major-to-minor dimensions of the scale (and zero-point) operand
+    // whose extents multiply to form the scale extent for one data dimension.
+    // An empty list has product 1 (broadcast along that data dimension).
+    repeated int64 dimensions = 1;
+  }
   message TensorBlockScalingConfig {
     // The operand index for the scale argument.
     int32 scale_idx = 1;
@@ -919,9 +925,14 @@ message BlockScalingConfig {
     // The steps for the block scaling.
     repeated int64 steps = 4;
     // The block size along each operand dimension. Empty means the block size
-    // is implied by operand_dim / scale_dim. When set, it has one positive
-    // entry per operand dimension; 1 means one scale per index.
+    // is implied by operand_dim / prod(scale_subdims). When set, it has one
+    // positive entry per operand dimension; 1 means one scale per index.
     repeated int64 block_sizes = 5;
+    // Scale operand dimensions corresponding to each data operand dimension.
+    // Empty defaults to the identity 1:1 mapping [[0], [1], ..., [rank - 1]].
+    // When set, it has one entry per data operand dimension, and the
+    // concatenation of all entries is a permutation of [0, rank(scale)).
+    repeated ScaleSubdimensions scale_subdimensions = 6;
   }
   // Block scaling config for the LHS operand.
   TensorBlockScalingConfig lhs = 1;

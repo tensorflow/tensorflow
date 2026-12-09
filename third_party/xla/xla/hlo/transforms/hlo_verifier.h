@@ -22,6 +22,7 @@ limitations under the License.
 #include <optional>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
@@ -329,6 +330,17 @@ class ShapeVerifier : public DfsHloVisitor {
       const HloComputation* computation, int expected);
   static absl::Status CheckCompositeCall(const HloInstruction* call);
 
+  // Computes the effective scale extent along each data operand dimension.
+  // When `scale_subdimensions` is empty, the scale must have the same rank as
+  // the data operand and extents are its dimensions directly. Otherwise,
+  // `scale_subdimensions` must have one entry per data dimension and form a
+  // permutation of [0, rank(scale)), with each extent equal to the product of
+  // the corresponding scale dimensions (1 for an empty list).
+  static absl::StatusOr<std::vector<int64_t>> ComputeBlockScaleExtents(
+      const HloInstruction* hlo, int64_t values_idx, const Shape& values,
+      const Shape& scale,
+      const BlockScalingConfig::TensorBlockScalingConfig& config);
+
   // Check a unary (binary, etc) instruction's shape against the inferred shape.
   absl::Status CheckUnaryShape(const HloInstruction* instruction);
   absl::Status CheckBinaryShape(const HloInstruction* instruction);
@@ -361,6 +373,13 @@ class ShapeVerifier : public DfsHloVisitor {
                                         int64_t operand_number,
                                         const HloComputation* computation,
                                         int64_t parameter_number);
+
+  // Checks that the block scale of operand `values_idx` matches its shape and
+  // config.
+  static absl::Status VerifyBlockScaleShape(
+      const HloInstruction* hlo, int64_t values_idx,
+      const BlockScalingConfig::TensorBlockScalingConfig& config);
+  static absl::Status VerifySparsityAndBlockScaling(const HloInstruction* hlo);
 
   absl::Status CheckAsyncOp(const HloInstruction* async_op);
   // Checks that the shape of the output of the given async instruction

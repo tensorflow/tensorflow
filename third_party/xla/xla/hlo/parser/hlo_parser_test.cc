@@ -7883,6 +7883,35 @@ ENTRY %main (lhs: f8e4m3fn[128,256], rhs: f8e4m3fn[64,128], lhs_scale: f8e8m0fnu
   EXPECT_EQ(from_proto->ToString(), hlo_string);
 }
 
+TEST_F(HloParserTest, DotGeneralScaleSubdimensionsRoundTrip) {
+  const char* const hlo_string =
+      R"(HloModule DotGeneralScaleSubdims, entry_computation_layout={(f8e4m3fn[2,100,100]{2,1,0}, f8e4m3fn[2,100,256]{2,0,1}, f8e8m0fnu[1,1,32,4,4]{4,3,2,1,0}, f8e8m0fnu[2,2,1,32,4,4]{5,4,3,2,1,0})->bf16[2,100,256]{2,1,0}}
+
+ENTRY %main (lhs: f8e4m3fn[2,100,100], rhs: f8e4m3fn[2,100,256], lhs_scale: f8e8m0fnu[1,1,32,4,4], rhs_scale: f8e8m0fnu[2,2,1,32,4,4]) -> bf16[2,100,256] {
+  %lhs = f8e4m3fn[2,100,100]{2,1,0} parameter(0)
+  %rhs = f8e4m3fn[2,100,256]{2,0,1} parameter(1)
+  %lhs_scale = f8e8m0fnu[1,1,32,4,4]{4,3,2,1,0} parameter(2)
+  %rhs_scale = f8e8m0fnu[2,2,1,32,4,4]{5,4,3,2,1,0} parameter(3)
+  ROOT %dot-general = bf16[2,100,256]{2,1,0} dot-general(%lhs, %rhs, %lhs_scale, %rhs_scale), lhs_batch_dims={0}, lhs_contracting_dims={2}, rhs_batch_dims={0}, rhs_contracting_dims={1}, block_scaling_config={lhs={scale_idx=2 block_sizes=2x1x32 scale_subdimensions={{},{0,3,2},{1,4}}} rhs={scale_idx=3 block_sizes=1x32x1 scale_subdimensions={{0},{2,5},{1,4,3}}}}
+}
+
+)";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  const auto& lhs_subdims =
+      root->block_scaling_config().lhs().scale_subdimensions();
+  ASSERT_EQ(lhs_subdims.size(), 3);
+  EXPECT_THAT(lhs_subdims[0].dimensions(), ::testing::IsEmpty());
+  EXPECT_THAT(lhs_subdims[1].dimensions(), ::testing::ElementsAre(0, 3, 2));
+  EXPECT_THAT(lhs_subdims[2].dimensions(), ::testing::ElementsAre(1, 4));
+  EXPECT_EQ(module->ToString(), hlo_string);
+
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<HloModule> from_proto,
+      HloModule::CreateFromProto(module->ToProto(), module->config()));
+  EXPECT_EQ(from_proto->ToString(), hlo_string);
+}
+
 TEST_F(HloParserTest, DesugarParsingTest_DotStart) {
   const char* const hlo = R"(
 HloModule async_dot_example

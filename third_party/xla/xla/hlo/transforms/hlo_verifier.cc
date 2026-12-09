@@ -20,6 +20,7 @@ limitations under the License.
 #include <cstddef>
 #include <cstdint>
 #include <iterator>
+#include <limits>
 #include <map>
 #include <memory>
 #include <numeric>
@@ -196,12 +197,73 @@ absl::Status ShapeVerifier::HandleCopy(HloInstruction* copy) {
   return CheckUnaryShape(copy);
 }
 
-namespace {
+absl::StatusOr<std::vector<int64_t>> ShapeVerifier::ComputeBlockScaleExtents(
+    const HloInstruction* hlo, int64_t values_idx, const Shape& values,
+    const Shape& scale,
+    const BlockScalingConfig::TensorBlockScalingConfig& config) {
+  const int64_t rank = values.dimensions().size();
+  const int64_t scale_rank = scale.dimensions().size();
+  if (config.scale_subdimensions().empty()) {
+    if (scale_rank != rank) {
+      return InvalidArgument(
+          "Block scale %s must have the same rank as operand %d %s in %s",
+          ShapeUtil::HumanString(scale), values_idx,
+          ShapeUtil::HumanString(values), hlo->ToString());
+    }
+    return std::vector<int64_t>(scale.dimensions().begin(),
+                                scale.dimensions().end());
+  }
+  if (config.scale_subdimensions_size() != rank) {
+    return InvalidArgument(
+        "Block scaling scale_subdimensions for operand %d must have %d "
+        "entries, got %d in %s",
+        values_idx, rank, config.scale_subdimensions_size(), hlo->ToString());
+  }
+  std::vector<bool> seen(scale_rank, false);
+  int64_t seen_count = 0;
+  std::vector<int64_t> extents(rank, 1);
+  for (int64_t d = 0; d < rank; ++d) {
+    for (int64_t s : config.scale_subdimensions(d).dimensions()) {
+      if (s < 0 || s >= scale_rank) {
+        return InvalidArgument(
+            "Block scaling scale_subdimensions index %d for operand %d out of "
+            "bounds [0, %d) in %s",
+            s, values_idx, scale_rank, hlo->ToString());
+      }
+      if (seen[s]) {
+        return InvalidArgument(
+            "Duplicate scale_subdimensions index %d for operand %d in %s", s,
+            values_idx, hlo->ToString());
+      }
+      seen[s] = true;
+      ++seen_count;
+      const int64_t dim_size = scale.dimensions(s);
+      if (dim_size < 0) {
+        return InvalidArgument(
+            "Block scaling scale dimension %d for operand %d cannot be "
+            "negative/unbounded (%d) in %s",
+            s, values_idx, dim_size, hlo->ToString());
+      }
+      if (dim_size > 0 &&
+          extents[d] > std::numeric_limits<int64_t>::max() / dim_size) {
+        return InvalidArgument(
+            "Block scaling scale_subdimensions product overflows int64_t for "
+            "operand %d dimension %d in %s",
+            values_idx, d, hlo->ToString());
+      }
+      extents[d] *= dim_size;
+    }
+  }
+  if (seen_count != scale_rank) {
+    return InvalidArgument(
+        "Block scaling scale_subdimensions for operand %d must be a "
+        "permutation of [0, %d), referenced %d dimensions in %s",
+        values_idx, scale_rank, seen_count, hlo->ToString());
+  }
+  return extents;
+}
 
-// Checks that the block scale of operand `values_idx` has the rank of the
-// operand. Without explicit block sizes each scale dimension must evenly divide
-// the operand's; explicit block sizes must be positive, one per dimension.
-absl::Status VerifyBlockScaleShape(
+absl::Status ShapeVerifier::VerifyBlockScaleShape(
     const HloInstruction* hlo, int64_t values_idx,
     const BlockScalingConfig::TensorBlockScalingConfig& config) {
   const Shape& values = hlo->operand(values_idx)->shape();
@@ -212,12 +274,9 @@ absl::Status VerifyBlockScaleShape(
         ShapeUtil::HumanString(values), hlo->ToString());
   }
   const int64_t rank = values.dimensions().size();
-  if (scale.dimensions().size() != rank) {
-    return InvalidArgument(
-        "Block scale %s must have the same rank as operand %d %s in %s",
-        ShapeUtil::HumanString(scale), values_idx,
-        ShapeUtil::HumanString(values), hlo->ToString());
-  }
+  ABSL_ASSIGN_OR_RETURN(
+      std::vector<int64_t> scale_extents,
+      ComputeBlockScaleExtents(hlo, values_idx, values, scale, config));
   absl::Span<const int64_t> block_sizes = config.block_sizes();
   if (!block_sizes.empty() && block_sizes.size() != rank) {
     return InvalidArgument(
@@ -226,7 +285,7 @@ absl::Status VerifyBlockScaleShape(
         values_idx, rank, block_sizes.size(), hlo->ToString());
   }
   for (int64_t d = 0; d < rank; ++d) {
-    const int64_t scale_dim = scale.dimensions(d);
+    const int64_t scale_dim = scale_extents[d];
     const int64_t values_dim = values.dimensions(d);
     if (block_sizes.empty()) {
       if (scale_dim <= 0 || values_dim % scale_dim != 0) {
@@ -247,9 +306,8 @@ absl::Status VerifyBlockScaleShape(
   return absl::OkStatus();
 }
 
-}  // namespace
-
-absl::Status VerifySparsityAndBlockScaling(const HloInstruction* hlo) {
+absl::Status ShapeVerifier::VerifySparsityAndBlockScaling(
+    const HloInstruction* hlo) {
   if (hlo->operand_count() < 2) {
     return InvalidArgument("%s must have at least 2 operands, got %d",
                            HloOpcodeString(hlo->opcode()),
