@@ -352,21 +352,19 @@ void convertShardedToUnreduced(sdy::ShardedToUnreducedOp op,
             continue;
           }
 
-          Value offset, prevAxisSize;
+          Value offset;
           for (AxisRefAttr axis : op.getAxes()[dim].getValue()) {
             CHECK(!axis.getSubAxisInfo()) << "Sub-axes not supported in "
                                              "ShardedToUnreducedOp.";
             StringRef axisName = axis.getName();
-            if (prevAxisSize == nullptr) {
+            if (offset == nullptr) {
               offset = axisCoordinates[axisName];
             } else {
               offset = stablehlo::MulOp::create(blockBuilder, loc, offset,
-                                                prevAxisSize);
+                                                axisSizes[axisName]);
               offset = stablehlo::AddOp::create(blockBuilder, loc, offset,
                                                 axisCoordinates[axisName]);
             }
-
-            prevAxisSize = axisSizes[axisName];
           }
 
           if (useI64) {
