@@ -2272,10 +2272,6 @@ absl::Status GpuCompiler::OptimizeHloPostLayoutAssignment(
 
   pipeline.AddPass<HostOffloader>(alias_info);
 
-  // The GEMM fusion autotuner can insert new bf16 reductions that need to be
-  // normalized again.
-  add_float_normalization(pipeline);
-
   // Clean up new_tuple described above.
   pipeline.AddPass<TupleSimplifier>();
 
