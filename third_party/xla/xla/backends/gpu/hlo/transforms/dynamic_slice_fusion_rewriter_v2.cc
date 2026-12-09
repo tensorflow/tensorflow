@@ -967,7 +967,7 @@ absl::Status SetDynamicSliceFusionBackendConfig(HloInstruction* fusion) {
       *gpu_config.mutable_fusion_backend_config();
   backend_config.set_kind("__custom_fusion");
   xtile::CustomFusionConfig config;
-  config.set_name(std::string(kDynamicSliceFusionConfigName));
+  config.set_name(kDynamicSliceFusionConfigName);
   *backend_config.mutable_custom_fusion_config() = config;
   return fusion->set_backend_config(std::move(gpu_config));
 }

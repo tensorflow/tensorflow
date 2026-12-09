@@ -360,7 +360,7 @@ ProfiledInstructionsProto FilterWithFingerprint(
     auto* new_cost = merged_result.add_costs();
     double average = data.accumulated_cost / data.count;
     new_cost->set_cost_us(average);
-    new_cost->set_name(std::string(name));
+    new_cost->set_name(name);
   }
 
   return merged_result;
