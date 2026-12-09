@@ -1870,7 +1870,11 @@ bool IsRegularCallComputation(const CallGraphNode& node) {
 
 absl::Status HloDataflowAnalysis::InitializeInstructionValueSets(
     const PassthroughPredicate& is_passthrough) {
-  for (const HloComputation* computation : module_.MakeComputationPostOrder()) {
+  // Use DFS post-order so HloValue IDs are assigned consistently independent of
+  // prior computation/edge insertion history. HloAliasAnalysis::buffers() and
+  // downstream BufferAssignment / compiled metadata inherit this order.
+  for (const HloComputation* computation :
+       module_.MakeComputationPostOrder(/*dfs_postorder=*/true)) {
     if (!HloInstruction::IsThreadIncluded(computation->execution_thread(),
                                           execution_threads_)) {
       continue;
