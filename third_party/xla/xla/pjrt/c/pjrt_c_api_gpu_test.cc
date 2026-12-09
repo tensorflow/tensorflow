@@ -57,6 +57,8 @@ limitations under the License.
 #include "xla/pjrt/c/pjrt_c_api_gpu_internal.h"
 #include "xla/pjrt/c/pjrt_c_api_helpers.h"
 #include "xla/pjrt/c/pjrt_c_api_layouts_extension.h"
+#include "xla/pjrt/c/pjrt_c_api_raw_buffer_extension.h"
+#include "xla/pjrt/c/pjrt_c_api_raw_buffer_external.h"
 #include "xla/pjrt/c/pjrt_c_api_status_utils.h"
 #include "xla/pjrt/c/pjrt_c_api_test.h"
 #include "xla/pjrt/c/pjrt_c_api_test_base.h"
@@ -305,6 +307,152 @@ class PjrtCApiGpuExecutableTest : public PjrtCApiGpuTest {
 
   ~PjrtCApiGpuExecutableTest() override { executable_.reset(); }
 };
+
+class PjrtCApiGpuRawBufferTest : public PjrtCApiGpuTest {
+ protected:
+  void SetUp() override {
+    extension_ = pjrt::FindExtension<PJRT_RawBuffer_Extension>(
+        api_, PJRT_Extension_Type::PJRT_Extension_Type_RawBuffer);
+    ASSERT_NE(extension_, nullptr);
+  }
+
+  ~PjrtCApiGpuRawBufferTest() override {
+    for (PJRT_RawBuffer* raw_buffer : raw_buffers_) {
+      PjRtCApiRawBuffer_Destroy(api_, extension_, raw_buffer);
+    }
+  }
+
+  // Returns a raw alias of `buffer`. The fixture destroys the alias.
+  absl::StatusOr<PJRT_RawBuffer*> CreateRawAlias(PJRT_Buffer* buffer) {
+    absl::StatusOr<PJRT_RawBuffer*> raw_buffer =
+        PjRtCApiBuffer_CreateRawAliasOfBuffer(api_, extension_, buffer);
+    if (raw_buffer.ok()) {
+      raw_buffers_.push_back(*raw_buffer);
+    }
+    return raw_buffer;
+  }
+
+  PJRT_RawBuffer_Extension* extension_ = nullptr;
+  std::vector<PJRT_RawBuffer*> raw_buffers_;
+};
+
+TEST_F(PjrtCApiGpuRawBufferTest, GetOnDeviceSizeInBytes) {
+  std::vector<float> float_data(256);
+  absl::c_iota(float_data, 41.0f);
+  xla::Shape shape = xla::ShapeUtil::MakeShape(xla::F32, {256});
+  auto [buffer, buffer_future] = create_buffer_from_data(float_data, shape);
+  ASSERT_OK(buffer_future.Await());
+  ASSERT_OK_AND_ASSIGN(PJRT_RawBuffer * raw_buffer,
+                       CreateRawAlias(buffer.get()));
+
+  EXPECT_EQ(
+      PjRtCApiRawBuffer_GetOnDeviceSizeInBytes(api_, extension_, raw_buffer),
+      float_data.size() * sizeof(float));
+}
+
+TEST_F(PjrtCApiGpuRawBufferTest, GetMemorySpace) {
+  auto [buffer, buffer_future] = create_iota_buffer();
+  ASSERT_OK(buffer_future.Await());
+  ASSERT_OK_AND_ASSIGN(PJRT_RawBuffer * raw_buffer,
+                       CreateRawAlias(buffer.get()));
+
+  EXPECT_NE(PjRtCApiRawBuffer_GetMemorySpace(api_, extension_, raw_buffer),
+            nullptr);
+}
+
+TEST_F(PjrtCApiGpuRawBufferTest, CopyToAndFromDevice) {
+  std::vector<float> float_data(1024);
+  absl::c_iota(float_data, 41.0f);
+  xla::Shape shape = xla::ShapeUtil::MakeShape(xla::F32, {1024});
+  auto [buffer, buffer_future] = create_buffer_from_data(float_data, shape);
+  ASSERT_OK(buffer_future.Await());
+  ASSERT_OK_AND_ASSIGN(PJRT_RawBuffer * raw_buffer,
+                       CreateRawAlias(buffer.get()));
+
+  // Overwrites elements [256, 512) and reads back two ranges.
+  constexpr int64_t kChunkElements = 256;
+  constexpr int64_t kChunkBytes = kChunkElements * sizeof(float);
+  std::vector<float> src(kChunkElements);
+  absl::c_iota(src, 2000.0f);
+  std::vector<float> overwritten(kChunkElements);
+  std::vector<float> untouched(kChunkElements);
+  EXPECT_OK(PjRtCApiRawBuffer_CopyRawHostToDevice(
+                api_, extension_, raw_buffer, src.data(),
+                /*offset=*/kChunkBytes, kChunkBytes)
+                .Await());
+  EXPECT_OK(PjRtCApiRawBuffer_CopyRawDeviceToHost(
+                api_, extension_, raw_buffer, overwritten.data(),
+                /*offset=*/kChunkBytes, kChunkBytes)
+                .Await());
+  EXPECT_OK(PjRtCApiRawBuffer_CopyRawDeviceToHost(
+                api_, extension_, raw_buffer, untouched.data(),
+                /*offset=*/3 * kChunkBytes, kChunkBytes)
+                .Await());
+
+  EXPECT_EQ(overwritten, src);
+  EXPECT_THAT(untouched,
+              ElementsAreArray(float_data.begin() + 3 * kChunkElements,
+                               float_data.end()));
+}
+
+// A view of device memory that the client did not allocate is how a caller
+// hands another framework's GPU tensor to PJRT.
+TEST_F(PjrtCApiGpuRawBufferTest, CopyFromViewOfDeviceBuffer) {
+  auto [buffer, buffer_future] = create_iota_buffer();
+  ASSERT_OK(buffer_future.Await());
+  PJRT_Buffer_OpaqueDeviceMemoryDataPointer_Args device_buffer_ptr_args;
+  device_buffer_ptr_args.struct_size =
+      PJRT_Buffer_OpaqueDeviceMemoryDataPointer_Args_STRUCT_SIZE;
+  device_buffer_ptr_args.extension_start = nullptr;
+  device_buffer_ptr_args.buffer = buffer.get();
+  ASSERT_THAT(
+      api_->PJRT_Buffer_OpaqueDeviceMemoryDataPointer(&device_buffer_ptr_args),
+      IsNull());
+  PJRT_Buffer_Device_Args device_args;
+  device_args.struct_size = PJRT_Buffer_Device_Args_STRUCT_SIZE;
+  device_args.extension_start = nullptr;
+  device_args.buffer = buffer.get();
+  ASSERT_THAT(api_->PJRT_Buffer_Device(&device_args), IsNull());
+
+  xla::Shape shape = xla::ShapeUtil::MakeShape(xla::F32, {4});
+  pjrt::BufferMemoryLayoutData c_layout_data;
+  ASSERT_OK_AND_ASSIGN(c_layout_data,
+                       pjrt::ConvertToBufferMemoryLayoutData(shape.layout()));
+  PJRT_Client_CreateViewOfDeviceBuffer_Args create_view_args;
+  create_view_args.struct_size =
+      PJRT_Client_CreateViewOfDeviceBuffer_Args_STRUCT_SIZE;
+  create_view_args.extension_start = nullptr;
+  create_view_args.client = client_;
+  create_view_args.device_buffer_ptr = device_buffer_ptr_args.device_memory_ptr;
+  create_view_args.dims = shape.dimensions().data();
+  create_view_args.num_dims = shape.dimensions().size();
+  create_view_args.element_type =
+      pjrt::ConvertToPjRtBufferType(shape.element_type());
+  create_view_args.layout = &(c_layout_data.c_layout);
+  create_view_args.device = device_args.device;
+  create_view_args.memory = nullptr;
+  create_view_args.is_mutable = false;
+  create_view_args.on_delete_callback = nullptr;
+  create_view_args.on_delete_callback_arg = nullptr;
+  create_view_args.stream = reinterpret_cast<intptr_t>(nullptr);
+  ASSERT_THAT(api_->PJRT_Client_CreateViewOfDeviceBuffer(&create_view_args),
+              IsNull());
+  std::unique_ptr<PJRT_Buffer, ::pjrt::PJRT_BufferDeleter> view_buffer(
+      create_view_args.buffer, ::pjrt::MakeBufferDeleter(api_));
+  ASSERT_OK_AND_ASSIGN(PJRT_RawBuffer * raw_buffer,
+                       CreateRawAlias(view_buffer.get()));
+
+  std::vector<float> dst(4);
+  EXPECT_OK(PjRtCApiRawBuffer_CopyRawDeviceToHost(api_, extension_, raw_buffer,
+                                                  dst.data(), /*offset=*/0,
+                                                  dst.size() * sizeof(float))
+                .Await());
+
+  // create_iota_buffer() holds {41, 42, 43, 44}.
+  std::vector<float> expected(4);
+  absl::c_iota(expected, 41.0f);
+  EXPECT_EQ(dst, expected);
+}
 
 TEST_F(PjrtCApiGpuExecutableTest, GetCompiledMemoryStats) {
   auto executable = PjrtCApiTestBase::GetExecutable(executable_.get(), api_);

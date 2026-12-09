@@ -48,6 +48,8 @@ limitations under the License.
 #include "xla/pjrt/c/pjrt_c_api_layouts_extension.h"
 #include "xla/pjrt/c/pjrt_c_api_memory_descriptions_extension.h"
 #include "xla/pjrt/c/pjrt_c_api_profiler_extension.h"
+#include "xla/pjrt/c/pjrt_c_api_raw_buffer_extension.h"
+#include "xla/pjrt/c/pjrt_c_api_raw_buffer_internal.h"
 #include "xla/pjrt/c/pjrt_c_api_shardings_extension.h"
 #include "xla/pjrt/c/pjrt_c_api_status_utils.h"
 #include "xla/pjrt/c/pjrt_c_api_stream_extension.h"
@@ -691,8 +693,11 @@ const PJRT_Api* GetGpuPjrtApi() {
   static PJRT_Xla_Transform_Extension xla_transform_extension =
       pjrt::CreateXlaTransformExtension(&shardings_extension.base);
 
+  static PJRT_RawBuffer_Extension raw_buffer_extension =
+      pjrt::CreateRawBufferExtension(&xla_transform_extension.base);
+
   static PJRT_AbiVersion_Extension abi_version_extension =
-      pjrt::CreateGpuAbiVersionExtension(&xla_transform_extension.base);
+      pjrt::CreateGpuAbiVersionExtension(&raw_buffer_extension.base);
 
   static const PJRT_Api pjrt_api = pjrt::CreatePjrtApi(
       pjrt::gpu_plugin::PJRT_Client_Create,
