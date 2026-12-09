@@ -268,6 +268,10 @@ absl::StatusOr<HloInstruction*> TopkRewriter::TransformPatternToCustomCall(
 
   HloSortInstruction* sort = DynCast<HloSortInstruction>(inst);
   HloInstruction* data = sort->mutable_operand(0);
+  // TopK custom calls do not preserve bounded-dynamic dimensions.
+  if (data->shape().is_dynamic() || sort->shape().is_dynamic()) {
+    return nullptr;
+  }
   const PrimitiveType element_type = data->shape().element_type();
 
   if (element_type != F32 && element_type != BF16) {

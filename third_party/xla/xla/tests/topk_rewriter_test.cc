@@ -31,6 +31,7 @@ limitations under the License.
 #include "absl/status/status_matchers.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
+#include "absl/strings/substitute.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
@@ -1787,6 +1788,107 @@ ENTRY TopK {
   ExpectSingleSort(disabled_module.get(), {BF16, S32});
   EXPECT_THAT(FindInstructions(disabled_module.get(), HloOpcode::kCustomCall),
               ::testing::SizeIs(1));
+}
+
+class TopkRewriterDynamicBatchTest
+    : public TopkRewriterTest,
+      public ::testing::WithParamInterface<absl::string_view> {};
+
+TEST_P(TopkRewriterDynamicBatchTest, TwoOperandSortNotRewritten) {
+  const absl::string_view dtype = GetParam();
+  const std::string two_operand_hlo = absl::Substitute(
+      R"(
+HloModule module
+%compare {
+  %p0 = $0[] parameter(0)
+  %p1 = $0[] parameter(1)
+  %p2 = s32[] parameter(2)
+  %p3 = s32[] parameter(3)
+  ROOT %cmp = pred[] compare(%p0, %p1), direction=GT, order=TOTAL
+}
+ENTRY cluster {
+  %arg = $0[<=8,1024] parameter(0)
+  %iota = s32[<=8,1024] iota(), iota_dimension=1
+  %sort = ($0[<=8,1024], s32[<=8,1024]) sort(%arg, %iota),
+    dimensions={1}, is_stable=true, to_apply=%compare
+  %vals = $0[<=8,1024] get-tuple-element(%sort), index=0
+  %slice0 = $0[<=8,4] slice(%vals), slice={[0:8], [0:4]}
+  %idxs = s32[<=8,1024] get-tuple-element(%sort), index=1
+  %slice1 = s32[<=8,4] slice(%idxs), slice={[0:8], [0:4]}
+  ROOT %tuple = ($0[<=8,4], s32[<=8,4]) tuple(%slice0, %slice1)
+})",
+      dtype);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(two_operand_hlo));
+  TopkRewriter rewriter(
+      [](const HloSortInstruction*, int64_t) { return true; });
+  ASSERT_OK_AND_ASSIGN(bool changed, rewriter.Run(module.get()));
+  EXPECT_FALSE(changed);
+  EXPECT_THAT(FindInstructions(module.get(), HloOpcode::kCustomCall),
+              ::testing::IsEmpty());
+  EXPECT_TRUE(
+      module->entry_computation()->root_instruction()->shape().is_dynamic());
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    TopkRewriterDynamicBatchTests, TopkRewriterDynamicBatchTest,
+    ::testing::Values(absl::string_view("f32"), absl::string_view("bf16")),
+    [](const auto& info) { return std::string(info.param); });
+
+TEST_F(TopkRewriterTest, DynamicBatchOneOperandSortNotRewritten) {
+  constexpr absl::string_view kOneOperandHlo = R"(
+HloModule module
+%compare {
+  %p0 = bf16[] parameter(0)
+  %p1 = bf16[] parameter(1)
+  ROOT %cmp = pred[] compare(%p0, %p1), direction=GT, order=TOTAL
+}
+ENTRY cluster {
+  %arg = bf16[<=8,1024] parameter(0)
+  %sort = bf16[<=8,1024] sort(%arg), dimensions={1}, is_stable=true, to_apply=%compare
+  ROOT %slice = bf16[<=8,4] slice(%sort), slice={[0:8], [0:4]}
+})";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kOneOperandHlo));
+  TopkRewriter rewriter(
+      [](const HloSortInstruction*, int64_t) { return true; });
+  ASSERT_OK_AND_ASSIGN(bool changed, rewriter.Run(module.get()));
+  EXPECT_FALSE(changed);
+  EXPECT_THAT(FindInstructions(module.get(), HloOpcode::kCustomCall),
+              ::testing::IsEmpty());
+  EXPECT_TRUE(
+      module->entry_computation()->root_instruction()->shape().is_dynamic());
+}
+
+TEST_F(TopkRewriterTest, DynamicSortDimNotRewritten) {
+  constexpr absl::string_view kHlo = R"(
+HloModule module
+%compare {
+  %p0 = bf16[] parameter(0)
+  %p1 = bf16[] parameter(1)
+  %p2 = s32[] parameter(2)
+  %p3 = s32[] parameter(3)
+  ROOT %cmp = pred[] compare(%p0, %p1), direction=GT, order=TOTAL
+}
+ENTRY cluster {
+  %arg = bf16[8,<=1024] parameter(0)
+  %iota = s32[8,<=1024] iota(), iota_dimension=1
+  %sort = (bf16[8,<=1024], s32[8,<=1024]) sort(%arg, %iota),
+    dimensions={1}, is_stable=true, to_apply=%compare
+  %vals = bf16[8,<=1024] get-tuple-element(%sort), index=0
+  %slice0 = bf16[8,4] slice(%vals), slice={[0:8], [0:4]}
+  %idxs = s32[8,<=1024] get-tuple-element(%sort), index=1
+  %slice1 = s32[8,4] slice(%idxs), slice={[0:8], [0:4]}
+  ROOT %tuple = (bf16[8,4], s32[8,4]) tuple(%slice0, %slice1)
+})";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  TopkRewriter rewriter(
+      [](const HloSortInstruction*, int64_t) { return true; });
+  ASSERT_OK_AND_ASSIGN(bool changed, rewriter.Run(module.get()));
+  EXPECT_FALSE(changed);
+  EXPECT_THAT(FindInstructions(module.get(), HloOpcode::kCustomCall),
+              ::testing::IsEmpty());
 }
 
 }  // namespace

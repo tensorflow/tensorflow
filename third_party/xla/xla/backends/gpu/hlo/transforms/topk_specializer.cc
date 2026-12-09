@@ -583,6 +583,38 @@ absl::StatusOr<HloInstruction*> RewriteStableTopKToUint64(
       HloInstruction::CreateTuple({unpacked_data, indices}));
 }
 
+bool HasValidStaticTopKShape(const HloCustomCallInstruction* topk) {
+  if (topk->operand_count() != 1) {
+    return false;
+  }
+  const Shape& data_shape = topk->operand(0)->shape();
+  if (!data_shape.IsArray() || data_shape.is_dynamic()) {
+    return false;
+  }
+  const size_t rank = data_shape.dimensions().size();
+  if (rank < 1 || rank > 2) {
+    return false;
+  }
+  const Shape& output_shape = topk->shape();
+  if (!output_shape.IsTuple() || output_shape.is_dynamic() ||
+      output_shape.tuple_shapes().size() != 2) {
+    return false;
+  }
+  const Shape& values_shape = output_shape.tuple_shapes(0);
+  const Shape& indices_shape = output_shape.tuple_shapes(1);
+  if (!values_shape.IsArray() || !indices_shape.IsArray() ||
+      values_shape.element_type() != data_shape.element_type() ||
+      indices_shape.element_type() != S32 ||
+      values_shape.dimensions().size() != rank ||
+      values_shape.dimensions() != indices_shape.dimensions()) {
+    return false;
+  }
+  if (rank == 2 && values_shape.dimensions(0) != data_shape.dimensions(0)) {
+    return false;
+  }
+  return values_shape.dimensions(rank - 1) <= data_shape.dimensions(rank - 1);
+}
+
 absl::StatusOr<HloInstruction*> SmallBufferOptimization(
     HloCustomCallInstruction* topk, const se::CudaComputeCapability* cuda_cc,
     int sm_count) {
@@ -593,17 +625,17 @@ absl::StatusOr<HloInstruction*> SmallBufferOptimization(
         "supported.");
   }
 
-  Shape data_shape = topk->operand(0)->shape();
+  if (!HasValidStaticTopKShape(topk)) {
+    return InvalidArgument(
+        "Dynamic or malformed TopK shapes are not supported: %s",
+        topk->ToString());
+  }
+  const Shape& data_shape = topk->operand(0)->shape();
   auto dtype = data_shape.element_type();
   auto supported_dtypes = {F32, BF16};
   if (!absl::c_linear_search(supported_dtypes, dtype)) {
     return InvalidArgument("Invalid Dtype: %s",
                            primitive_util::LowercasePrimitiveTypeName(dtype));
-  }
-  // We only support topk of the shape [x] or [batch, x].
-  if (data_shape.dimensions().size() > 2) {
-    return InvalidArgument("Invalid input dimensions: %s",
-                           data_shape.ToString());
   }
   bool has_batch = data_shape.dimensions().size() == 2;
   size_t max_k = 16;  // CustomCall TopK requires k <= 16 and n >= 1024
@@ -646,6 +678,22 @@ absl::StatusOr<HloInstruction*> SmallBufferOptimization(
     if (n < min_n) {
       return InvalidArgument("Input too small (n=%d, min_n=%d)", n, min_n);
     }
+  }
+  const bool uses_builtin_kernel =
+      (cuda_cc == nullptr || !use_raft) ||
+      (dtype == F32 && ((n == 1024 && k <= 12) || (n > 1024 && k < 8))) ||
+      (dtype == BF16 && n >= 1024 && k < 8);
+  // Guard against 32-bit batch-offset overflow in older runtimes' built-in
+  // TopK kernels.
+  // TODO(b/589023697): Remove once the 14-day GPU AOT forward-compatibility
+  // window for the 64-bit built-in TopK kernel offset fix clears.
+  if (uses_builtin_kernel &&
+      uint64_t{batch} * uint64_t{n} >
+          static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())) {
+    return InvalidArgument(
+        "TopK batch * n exceeds uint32 limit for built-in kernel "
+        "(batch=%zu, n=%zu)",
+        batch, n);
   }
   Shape cc_shape = topk->shape();
   if (cuda_cc != nullptr && use_raft) {
@@ -697,7 +745,11 @@ class SpecializeTopkVisitor : public DfsHloRewriteVisitor {
         compute_capability_.IsOneAPI()) {
       return absl::OkStatus();
     }
-    TF_RET_CHECK(topk->operand_count() == 1);
+    if (!HasValidStaticTopKShape(topk)) {
+      VLOG(2) << "Skipping TopK with dynamic or malformed shape: "
+              << topk->ToString();
+      return absl::OkStatus();
+    }
     const se::CudaComputeCapability* cuda_cc =
         compute_capability_.cuda_compute_capability();
     bool enable_raft_for_stable_topk =
