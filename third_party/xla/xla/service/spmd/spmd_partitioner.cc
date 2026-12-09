@@ -6208,7 +6208,9 @@ SpmdPartitioningVisitor::ProcessUpdatePieceExtractOperand(
             }
           }
         }
-        CHECK_EQ(newOperand->shape(), current_input->shape());
+        TF_RET_CHECK(
+            ShapeUtil::Compatible(newOperand->shape(), current_input->shape()))
+            << newOperand->shape() << " vs. " << current_input->shape();
       }
     }
   }

@@ -12641,6 +12641,70 @@ TEST_P(SpmdPartitioningTest, DusOfSliceOfReplicatedSourceWithEnzymeOpt) {
       NumOfInstructions(module->entry_computation(), HloOpcode::kAllGather), 0);
 }
 
+TEST_P(SpmdPartitioningTest, DusOfSliceIntoTransposedInputWithEnzymeOpt) {
+  absl::string_view hlo_string = R"hlo(
+  HloModule module
+
+  ENTRY entry {
+    %a = f64[16,8]{1,0} parameter(0), sharding={devices=[2,1]<=[2]}
+    %b = f64[1,20]{1,0} parameter(1), sharding={devices=[1,2]<=[2]}
+    %i = s32[] constant(1)
+    %j = s32[] constant(2)
+    %t = f64[8,16]{0,1} transpose(%a), dimensions={1,0}, sharding={devices=[1,2]<=[2]}
+    %u = f64[1,14]{1,0} slice(%b), slice={[0:1], [2:16]}, sharding={devices=[1,2]<=[2]}
+    ROOT %r = f64[8,16]{0,1} dynamic-update-slice(%t, %u, %i, %j), sharding={devices=[1,2]<=[2]}
+  }
+)hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       PartitionComputation(hlo_string, /*num_devices=*/2,
+                                            SpmdPartitionerOptions(),
+                                            /*enable_enzyme_opt=*/true));
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  EXPECT_THAT(root,
+              AllOf(op::Select(_,
+                               AllOf(op::Transpose(op::Parameter(0)),
+                                     op::ShapeWithLayout("f64[8,8]{0,1}")),
+                               AllOf(op::Pad(_, _),
+                                     op::ShapeWithLayout("f64[8,8]{1,0}"))),
+                    op::ShapeWithLayout("f64[8,8]{0,1}")));
+  EXPECT_EQ(
+      NumOfInstructions(module->entry_computation(), HloOpcode::kAllGather), 0);
+}
+
+TEST_P(SpmdPartitioningTest,
+       DusOfAlignedSliceIntoTransposedInputWithEnzymeOpt) {
+  absl::string_view hlo_string = R"hlo(
+  HloModule module
+
+  ENTRY entry {
+    %a = f64[16,8]{1,0} parameter(0), sharding={devices=[2,1]<=[2]}
+    %b = f64[8,16]{1,0} parameter(1), sharding={devices=[1,2]<=[2]}
+    %i = s32[] constant(0)
+    %j = s32[] constant(2)
+    %t = f64[8,16]{0,1} transpose(%a), dimensions={1,0}, sharding={devices=[1,2]<=[2]}
+    %u = f64[8,14]{1,0} slice(%b), slice={[0:8], [2:16]}, sharding={devices=[1,2]<=[2]}
+    ROOT %r = f64[8,16]{0,1} dynamic-update-slice(%t, %u, %i, %j), sharding={devices=[1,2]<=[2]}
+  }
+)hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       PartitionComputation(hlo_string, /*num_devices=*/2,
+                                            SpmdPartitionerOptions(),
+                                            /*enable_enzyme_opt=*/true));
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  EXPECT_THAT(root,
+              AllOf(op::Select(_,
+                               AllOf(op::Transpose(op::Parameter(0)),
+                                     op::ShapeWithLayout("f64[8,8]{0,1}")),
+                               AllOf(op::Parameter(1),
+                                     op::ShapeWithLayout("f64[8,8]{1,0}"))),
+                    op::ShapeWithLayout("f64[8,8]{0,1}")));
+  EXPECT_EQ(
+      NumOfInstructions(module->entry_computation(), HloOpcode::kAllGather), 0);
+  EXPECT_EQ(NumOfInstructions(module->entry_computation(),
+                              HloOpcode::kCollectivePermute),
+            0);
+}
+
 TEST_P(SpmdPartitioningTest,
        DusOfConcatSecondPieceFalsePerfectlyAlignedWithEnzymeOpt) {
   absl::string_view hlo_string = R"hlo(
