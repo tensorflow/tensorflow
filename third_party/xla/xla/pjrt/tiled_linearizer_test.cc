@@ -19,6 +19,8 @@ limitations under the License.
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <memory>
+#include <optional>
 #include <vector>
 
 #include <gmock/gmock.h>
@@ -26,16 +28,21 @@ limitations under the License.
 #include "absl/base/casts.h"
 #include "absl/log/check.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/string_view.h"
 #include "absl/types/span.h"
 #include "xla/ef57.h"
+#include "xla/hlo/parser/hlo_parser.h"
 #include "xla/layout.h"
 #include "xla/layout_util.h"
 #include "xla/literal.h"
+#include "xla/literal_util.h"
+#include "xla/pjrt/transpose.h"
 #include "xla/primitive_util.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
 #include "xla/tsl/platform/test_benchmark.h"
 #include "xla/types.h"
+#include "xla/util.h"
 #include "xla/xla_data.pb.h"
 
 namespace xla {
@@ -137,6 +144,195 @@ TEST(TiledLinearizerTest, RejectsUnalignedMultiPlaneTailPadding) {
                    TiledLinearizer::ParallelismOptions{})
                    .ok());
 }
+
+TEST(TiledLinearizerTest, MismatchedByteAlignedSubtileMatchesPackingFactor) {
+  struct Case {
+    absl::string_view mismatched;
+    absl::string_view expected;
+  };
+  for (const Case& c : {Case{"bf16[17,130]{1,0:T(8,128)(4,1)}",
+                             "bf16[17,130]{1,0:T(8,128)(2,1)}"},
+                        Case{"s8[17,130]{1,0:T(8,128)(2,1)}",
+                             "s8[17,130]{1,0:T(8,128)(4,1)}"}}) {
+    SCOPED_TRACE(c.mismatched);
+    ASSERT_OK_AND_ASSIGN(Shape bad_shape, ParseShape(c.mismatched));
+    ASSERT_OK_AND_ASSIGN(Shape ref_shape, ParseShape(c.expected));
+    Shape host_shape = ShapeUtil::MakeShapeWithDescendingLayout(
+        bad_shape.element_type(), bad_shape.dimensions());
+    ASSERT_OK_AND_ASSIGN(Literal src, MakeFakeLiteral(host_shape));
+    std::vector<int64_t> strides(host_shape.dimensions().size());
+    ASSERT_OK(
+        ShapeUtil::UnpackedByteStrides(host_shape, absl::MakeSpan(strides)));
+    const int64_t dev_size = ShapeUtil::ArraySize(ref_shape);
+    ASSERT_EQ(ShapeUtil::ArraySize(bad_shape), dev_size);
+    std::vector<uint32_t> bad_words(dev_size / sizeof(uint32_t), 0xaaaaaaaau);
+    std::vector<uint32_t> ref_words(dev_size / sizeof(uint32_t), 0xbbbbbbbbu);
+    ASSERT_OK(TiledLinearizer::LinearizeUsingTransposeInto(
+        absl::MakeSpan(reinterpret_cast<uint8_t*>(bad_words.data()), dev_size),
+        src.untyped_data(), host_shape, strides, bad_shape.layout(),
+        /*set_padding_to_nan=*/false, /*dynamic_sizes=*/{},
+        TiledLinearizer::ParallelismOptions{}));
+    ASSERT_OK(TiledLinearizer::LinearizeUsingTransposeInto(
+        absl::MakeSpan(reinterpret_cast<uint8_t*>(ref_words.data()), dev_size),
+        src.untyped_data(), host_shape, strides, ref_shape.layout(),
+        /*set_padding_to_nan=*/false, /*dynamic_sizes=*/{},
+        TiledLinearizer::ParallelismOptions{}));
+    EXPECT_EQ(bad_words, ref_words);
+  }
+}
+
+TEST(TiledLinearizerTest, Unpacked1DOverrankedTileIsFlatInBothPaths) {
+  constexpr int64_t kFlatBytes = 8320 * sizeof(float);
+  constexpr int64_t kTargetChunkBytes = 4096;
+  constexpr int64_t kAlign = 64;
+  for (absl::string_view shape_str :
+       {"f32[8320]{0:T(8,128)}", "f32[8320]{0:T(8,128)(2,1)}"}) {
+    SCOPED_TRACE(shape_str);
+    ASSERT_OK_AND_ASSIGN(Shape dev_shape, ParseShape(shape_str));
+    const Layout& dev_layout = dev_shape.layout();
+    Shape host_shape = ShapeUtil::MakeShapeWithDescendingLayout(
+        dev_shape.element_type(), dev_shape.dimensions());
+    ASSERT_OK_AND_ASSIGN(Literal src, MakeFakeLiteral(host_shape));
+    std::vector<int64_t> strides(1);
+    ASSERT_OK(
+        ShapeUtil::UnpackedByteStrides(host_shape, absl::MakeSpan(strides)));
+
+    const int64_t dev_size = ShapeUtil::ArraySize(dev_shape);
+    ASSERT_GE(dev_size, kFlatBytes);
+    std::vector<uint32_t> dev_words(
+        CeilOfRatio<int64_t>(dev_size, sizeof(uint32_t)), 0xaaaaaaaaU);
+    auto dev_bytes =
+        absl::MakeSpan(reinterpret_cast<uint8_t*>(dev_words.data()), dev_size);
+    ASSERT_OK(TiledLinearizer::LinearizeUsingTransposeInto(
+        dev_bytes, src.untyped_data(), host_shape, strides, dev_layout,
+        /*set_padding_to_nan=*/false, /*dynamic_sizes=*/{},
+        TiledLinearizer::ParallelismOptions{}));
+    ASSERT_OK_AND_ASSIGN(Literal roundtrip, Literal::Make(host_shape));
+    ASSERT_OK(TiledLinearizer::Delinearize(
+        host_shape, dev_bytes, dev_layout, &roundtrip,
+        TiledLinearizer::ParallelismOptions{}));
+    EXPECT_EQ(src, roundtrip);
+
+    std::shared_ptr<TransposePlan> h2d_plan =
+        TiledLinearizer::CreateChunkedTransposePlan(
+            /*is_h2d=*/true, host_shape, /*host_byte_strides=*/std::nullopt,
+            dev_shape, kTargetChunkBytes, kAlign, kAlign);
+    std::shared_ptr<TransposePlan> d2h_plan =
+        TiledLinearizer::CreateChunkedTransposePlan(
+            /*is_h2d=*/false, host_shape, /*host_byte_strides=*/std::nullopt,
+            dev_shape, kTargetChunkBytes, kAlign, kAlign);
+    ASSERT_NE(h2d_plan, nullptr);
+    ASSERT_NE(d2h_plan, nullptr);
+
+    const int last_h2d = h2d_plan->Parallelism() - 1;
+    EXPECT_EQ(h2d_plan->OutputChunkOffsetBytes(last_h2d) +
+                  h2d_plan->OutputChunkSizeBytes(last_h2d),
+              kFlatBytes);
+    const int last_d2h = d2h_plan->Parallelism() - 1;
+    EXPECT_EQ(d2h_plan->InputChunkOffsetBytes(last_d2h) +
+                  d2h_plan->InputChunkSizeBytes(last_d2h),
+              kFlatBytes);
+
+    std::vector<uint32_t> chunked_words(dev_words.size(), 0xccccccccU);
+    auto* chunked_bytes = reinterpret_cast<uint8_t*>(chunked_words.data());
+    for (int i = 0; i < h2d_plan->Parallelism(); ++i) {
+      h2d_plan->ExecuteChunk(
+          i, src.untyped_data(),
+          chunked_bytes + h2d_plan->OutputChunkOffsetBytes(i),
+          /*input_is_global=*/true, /*output_is_global=*/false);
+    }
+    EXPECT_EQ(absl::MakeConstSpan(chunked_bytes, kFlatBytes),
+              absl::MakeConstSpan(dev_bytes.data(), kFlatBytes));
+    ASSERT_OK_AND_ASSIGN(Literal chunked_rt, Literal::Make(host_shape));
+    for (int i = 0; i < d2h_plan->Parallelism(); ++i) {
+      d2h_plan->ExecuteChunk(
+          i, chunked_bytes + d2h_plan->InputChunkOffsetBytes(i),
+          chunked_rt.untyped_data(), /*input_is_global=*/false,
+          /*output_is_global=*/true);
+    }
+    EXPECT_EQ(src, chunked_rt);
+  }
+}
+
+class TiledLinearizerRoundTripTest
+    : public ::testing::TestWithParam<absl::string_view> {};
+
+TEST_P(TiledLinearizerRoundTripTest, LinearizeDelinearizeAndChunked) {
+  ASSERT_OK_AND_ASSIGN(Shape dev_shape, ParseShape(GetParam()));
+  const Layout& dev_layout = dev_shape.layout();
+  Shape host_shape = ShapeUtil::MakeShapeWithDescendingLayout(
+      dev_shape.element_type(), dev_shape.dimensions());
+  ASSERT_OK_AND_ASSIGN(Literal src, MakeFakeLiteral(host_shape));
+  std::vector<int64_t> strides(host_shape.dimensions().size());
+  ASSERT_OK(
+      ShapeUtil::UnpackedByteStrides(host_shape, absl::MakeSpan(strides)));
+
+  const int64_t dev_size = ShapeUtil::ArraySize(dev_shape);
+  std::vector<uint32_t> dev_words(
+      CeilOfRatio<int64_t>(dev_size, sizeof(uint32_t)), 0xaaaaaaaaU);
+  auto dev_bytes =
+      absl::MakeSpan(reinterpret_cast<uint8_t*>(dev_words.data()), dev_size);
+  ASSERT_OK(TiledLinearizer::LinearizeUsingTransposeInto(
+      dev_bytes, src.untyped_data(), host_shape, strides, dev_layout,
+      /*set_padding_to_nan=*/false, /*dynamic_sizes=*/{},
+      TiledLinearizer::ParallelismOptions{}));
+  ASSERT_OK_AND_ASSIGN(Literal roundtrip, Literal::Make(host_shape));
+  ASSERT_OK(TiledLinearizer::Delinearize(
+      host_shape, dev_bytes, dev_layout, &roundtrip,
+      TiledLinearizer::ParallelismOptions{}));
+  EXPECT_EQ(src, roundtrip);
+
+  constexpr int64_t kTargetChunkBytes = 4096;
+  constexpr int64_t kAlign = 64;
+  std::shared_ptr<TransposePlan> h2d_plan =
+      TiledLinearizer::CreateChunkedTransposePlan(
+          /*is_h2d=*/true, host_shape, /*host_byte_strides=*/std::nullopt,
+          dev_shape, kTargetChunkBytes, kAlign, kAlign);
+  std::shared_ptr<TransposePlan> d2h_plan =
+      TiledLinearizer::CreateChunkedTransposePlan(
+          /*is_h2d=*/false, host_shape, /*host_byte_strides=*/std::nullopt,
+          dev_shape, kTargetChunkBytes, kAlign, kAlign);
+  if (dev_size > kTargetChunkBytes && dev_shape.dimensions().size() == 1) {
+    ASSERT_NE(h2d_plan, nullptr);
+    ASSERT_NE(d2h_plan, nullptr);
+  }
+  if (h2d_plan != nullptr && d2h_plan != nullptr) {
+    std::vector<uint32_t> chunked_words(dev_words.size(), 0xccccccccU);
+    auto* chunked_bytes = reinterpret_cast<uint8_t*>(chunked_words.data());
+    for (int i = 0; i < h2d_plan->Parallelism(); ++i) {
+      h2d_plan->ExecuteChunk(
+          i, src.untyped_data(),
+          chunked_bytes + h2d_plan->OutputChunkOffsetBytes(i),
+          /*input_is_global=*/true, /*output_is_global=*/false);
+    }
+    EXPECT_EQ(absl::MakeConstSpan(chunked_bytes, dev_size),
+              absl::MakeConstSpan(dev_bytes));
+    ASSERT_OK_AND_ASSIGN(Literal chunked_rt, Literal::Make(host_shape));
+    for (int i = 0; i < d2h_plan->Parallelism(); ++i) {
+      d2h_plan->ExecuteChunk(
+          i, chunked_bytes + d2h_plan->InputChunkOffsetBytes(i),
+          chunked_rt.untyped_data(), /*input_is_global=*/false,
+          /*output_is_global=*/true);
+    }
+    EXPECT_EQ(src, chunked_rt);
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    PackedAndR1, TiledLinearizerRoundTripTest,
+    ::testing::Values(
+        "f32[8320]{0:T(1024)}", "s4[8492]{0:T(256)E(4)}",
+        "bf16[4396]{0:T(1024)(128)(2,1)E(16)}",
+        "bf16[65836]{0:T(1024)(128)(2,1)E(16)}",
+        "bf16[200]{0:T(256)(64)(2,1)E(16)}",
+        "s8[8392]{0:T(1024)(128)(4,1)E(8)}",
+        "s4[16684]{0:T(1024)(128)(8,1)E(4)}",
+        "s4[131372]{0:T(1024)(128)(8,1)E(4)}",
+        "u2[16684]{0:T(2048)(128)(16,1)E(2)}",
+        "u1[32980]{0:T(4096)(128)(32,1)E(1)}", "s8[17,130]{1,0:T(8,128)(2,1)}",
+        "pred[19,131]{1,0:T(16,128)(2,1)}", "bf16[500]{0:T(512)(128)E(16)}",
+        "bf16[4396]{0:T(1024)(128)E(16)}", "bf16[65,130]{1,0:T(8,128)E(16)}",
+        "bf16[300]{0:T(d,128)(2,1)E(16)}", "bf16[2100]{0:T(d,128)(2,1)E(16)}"));
 
 template <typename T, bool kDelinearize, int kMode>
 void BM_TiledLinearizer_Wide(::testing::benchmark::State& state) {

@@ -1396,26 +1396,26 @@ TEST(PjRtClientTest, ChunkedLinearizeAndDelinearizeRoundTrip) {
                   {Tile({8, 32}), Tile({2, 1})});
             }),
             nullptr);
-  EXPECT_EQ(plan_for_device_shape([](Shape& s) {
+  EXPECT_NE(plan_for_device_shape([](Shape& s) {
               s.mutable_layout()->mutable_tiles()->assign(
                   {Tile({8, 128}), Tile({2, 1}), Tile({1, 1})});
             }),
             nullptr);
-  EXPECT_EQ(plan_for_device_shape([](Shape& s) {
+  EXPECT_NE(plan_for_device_shape([](Shape& s) {
               s.mutable_layout()->mutable_tiles()->assign(
                   {Tile({8, 128}), Tile({2, 2})});
             }),
             nullptr);
-  EXPECT_EQ(plan_for_device_shape([](Shape& s) {
+  EXPECT_NE(plan_for_device_shape([](Shape& s) {
               s.mutable_layout()->mutable_tiles()->assign(
                   {Tile({Tile::kMatchDimension, 128})});
             }),
             nullptr);
-  EXPECT_EQ(plan_for_device_shape([](Shape& s) {
+  EXPECT_NE(plan_for_device_shape([](Shape& s) {
               s.mutable_layout()->mutable_tiles()->assign({Tile({8, 128})});
             }),
             nullptr);
-  EXPECT_EQ(plan_for_device_shape([](Shape& s) {
+  EXPECT_NE(plan_for_device_shape([](Shape& s) {
               s.mutable_layout()->mutable_tiles()->assign(
                   {Tile({8, 128}), Tile({4, 1})});
             }),
@@ -1429,7 +1429,7 @@ TEST(PjRtClientTest, ChunkedLinearizeAndDelinearizeRoundTrip) {
   Shape rank1_host = ShapeUtil::MakeShape(F32, {1024 * 1024});
   Shape rank1_device = rank1_host;
   rank1_device.mutable_layout()->mutable_tiles()->assign({Tile({8, 128})});
-  EXPECT_EQ(common_client->CreateChunkedTransposePlan(
+  EXPECT_NE(common_client->CreateChunkedTransposePlan(
                 /*is_h2d=*/true, rank1_host, /*host_byte_strides=*/std::nullopt,
                 rank1_device),
             nullptr);

@@ -25,6 +25,7 @@ limitations under the License.
 #include "absl/base/thread_annotations.h"
 #include "absl/container/inlined_vector.h"
 #include "absl/log/check.h"
+#include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/synchronization/mutex.h"
 #include "absl/types/span.h"
@@ -71,7 +72,7 @@ TiledLinearizer::CreateChunkedTransposePlan(
   }
   absl::Span<int64_t const> dims = device_shape.dimensions();
   absl::Span<int64_t const> minor_to_major = device_layout.minor_to_major();
-  if (dims.size() < 2 || minor_to_major.size() != dims.size()) {
+  if (dims.empty() || minor_to_major.size() != dims.size()) {
     return nullptr;
   }
   const int64_t total_device_bytes = ShapeUtil::ArraySize(device_shape);
@@ -94,29 +95,20 @@ TiledLinearizer::CreateChunkedTransposePlan(
        elem_bits != host_bits)) {
     return nullptr;
   }
-  const int64_t packing_factor = 32 / elem_bits;
+  const int64_t elem_byte_width = std::max<int64_t>(1, elem_bits / 8);
   absl::InlinedVector<int64_t, 6> tiling_storage;
   std::vector<TransposePlan::Tiling> device_tilings;
-  TiledLinearizer::ResolveDeviceTilings(dims, device_layout, tiling_storage,
-                                        device_tilings);
-  // Packed `< 32`-bit layouts must carry an explicit `(packing_factor, 1)`
-  // innermost subtile (divisibility is checked by `ParseTilingSpecification`);
-  // fall back to `TiledLinearizer` if an unpacked 32-bit layout carries a stray
-  // `(k, 1)` packing subtile (TODO(phawkins): reject in `TiledLinearizer`).
-  const int64_t expected_subtile[2] = {packing_factor, 1};
-  if (packing_factor > 1 ? (device_tilings.size() < 2 ||
-                            device_tilings.back().tiling !=
-                                absl::MakeConstSpan(expected_subtile))
-                         : (device_tilings.size() > 1 &&
-                            device_tilings.back().tiling.size() == 2 &&
-                            device_tilings.back().tiling[0] > 1 &&
-                            device_tilings.back().tiling[1] == 1)) {
+  if (!TiledLinearizer::ResolveDeviceTilings(
+           dims, static_cast<int>(dims.size()), elem_byte_width, device_layout,
+           static_cast<int>(elem_bits), /*keep_single_1d_tile=*/true,
+           tiling_storage, device_tilings)
+           .ok()) {
     return nullptr;
   }
 
   constexpr int64_t kMaxChunks = 1024;
   TransposePlan::Options options;
-  options.elem_size_in_bytes = std::max<int64_t>(1, elem_bits / 8);
+  options.elem_size_in_bytes = elem_byte_width;
   options.num_threads = static_cast<int>(
       std::min(kMaxChunks,
                CeilOfRatio<int64_t>(total_device_bytes, target_chunk_bytes)));

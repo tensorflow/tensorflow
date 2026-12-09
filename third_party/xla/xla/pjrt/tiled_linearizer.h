@@ -72,17 +72,24 @@ class TiledLinearizer {
       const ParallelismOptions& parallelism_options);
 
  private:
-  // Converts `device_layout.tiles()` into `TransposePlan::Tiling` spans in
-  // `tilings`, replacing any `Tile::kMatchDimension` (`*`, a single tile
-  // spanning the whole dimension) with that logical dimension's extent rounded
-  // up to the next finer tile size (and at least 1) so sub-tiles still divide
-  // it -- for example, `bf16[5, 128]{1,0}:T(*,128)(2,1)` resolves to
-  // `{(6, 128), (2, 1)}`. Concrete tiles borrow directly from `device_layout`;
-  // rewritten tiles are backed by caller-owned `storage`.
-  static void ResolveDeviceTilings(absl::Span<int64_t const> host_dims,
-                                   const Layout& device_layout,
-                                   absl::InlinedVector<int64_t, 6>& storage,
-                                   std::vector<TransposePlan::Tiling>& tilings);
+  // Resolves `device_layout.tiles()` into `TransposePlan::Tiling` spans in
+  // `tilings`: expands `Tile::kMatchDimension` (`*`, rounding up to the next
+  // finer tile size so sub-tiles still divide it -- e.g.
+  // `bf16[5, 128]{1,0}:T(*,128)(2,1)` becomes `{(6, 128), (2, 1)}`), infers an
+  // omitted `(packing_factor, 1)` subtile on packed layouts, checks that
+  // `TransposePlan` supports the element bit width and sub-byte word packing,
+  // and strips stray `(k, 1)` subtiles on 32-bit layouts. Concrete tiles borrow
+  // directly from `device_layout`; rewritten tiles and any inferred subtile are
+  // backed by caller-owned `storage`.
+  //
+  // When `plan_rank == 1` with no subtile packing, `tilings` is left empty
+  // unless `keep_single_1d_tile` is true (unchunked callers may omit trailing
+  // 1D tile padding).
+  static absl::Status ResolveDeviceTilings(
+      absl::Span<int64_t const> host_dims, int plan_rank,
+      int64_t elem_byte_width, const Layout& device_layout, int bits_per_pack,
+      bool keep_single_1d_tile, absl::InlinedVector<int64_t, 6>& storage,
+      std::vector<TransposePlan::Tiling>& tilings);
 };
 
 }  // namespace xla
