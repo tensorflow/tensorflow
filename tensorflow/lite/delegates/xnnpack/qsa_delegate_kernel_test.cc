@@ -252,6 +252,13 @@ class CompositeModel {
     for (size_t i = 0; i < values.size(); ++i) t->data.b[i] = values[i];
   }
 
+  void SetRawBoolBytes(int id, const std::vector<uint8_t>& values) {
+    TfLiteTensor* t = interpreter_->tensor(id);
+    ASSERT_EQ(t->type, kTfLiteBool);
+    ASSERT_EQ(values.size(), Product(Shape(id)));
+    std::memcpy(t->data.raw, values.data(), values.size());
+  }
+
   void SetInt32(int id, const std::vector<int32_t>& values) {
     TfLiteTensor* t = interpreter_->tensor(id);
     ASSERT_EQ(values.size(), Product(Shape(id)));
@@ -1677,6 +1684,427 @@ TEST(QsaDelegateKernelTest, CacheUpdateInt8UpdateTsIdx3BroadcastAndNonFinite) {
   expected_v.insert(expected_v.end(), head_v.begin(), head_v.end());
   expected_v.insert(expected_v.end(), head_v.begin(), head_v.end());
   EXPECT_EQ(model.GetInt8(out_v), expected_v);
+}
+
+std::vector<bool> RawMaskToBool(const std::vector<uint8_t>& raw) {
+  std::vector<bool> vis(raw.size());
+  for (size_t i = 0; i < raw.size(); ++i) {
+    vis[i] = raw[i] != 0;
+  }
+  return vis;
+}
+
+struct SparseSdpaBoolMaskRunner {
+  SdpaConfig cfg;
+  float scale;
+  CompositeModel model;
+  int topk_id = -1;
+  int mask_id = -1;
+  int out_id = -1;
+  std::vector<float> q;
+  std::vector<float> k;
+  std::vector<float> v;
+
+  SparseSdpaBoolMaskRunner(const SdpaConfig& c, std::mt19937& rng)
+      : cfg(c),
+        scale(1.0f / std::sqrt(static_cast<float>(c.head_dim))),
+        q(RandomValues(rng, Product({1, c.num_q_heads, c.seq_len, c.head_dim}),
+                       c.type)),
+        k(RandomValues(rng, Product({1, c.num_kv_heads, c.kv_len, c.head_dim}),
+                       c.type)),
+        v(RandomValues(rng, Product({1, c.num_kv_heads, c.head_dim, c.kv_len}),
+                       c.type)) {
+    const int q_id =
+        model.AddInput(c.type, {1, c.num_q_heads, c.seq_len, c.head_dim});
+    const int k_id =
+        model.AddInput(c.type, {1, c.num_kv_heads, c.kv_len, c.head_dim});
+    const int v_id =
+        model.AddInput(c.type, {1, c.num_kv_heads, c.head_dim, c.kv_len});
+    topk_id = model.AddInput(kTfLiteInt32, {1, c.seq_len, c.block_topk});
+    mask_id = model.AddInput(kTfLiteBool, {1, 1, c.seq_len, c.kv_len});
+    out_id = model.AddOutput(c.type, {1, c.seq_len, c.num_q_heads, c.head_dim});
+    model.Build("odml.sparse_sdpa_transposed", SdpaAttributes(c, scale));
+    model.Delegate(c.num_threads);
+    model.Allocate();
+    model.SetFloat(q_id, q);
+    model.SetFloat(k_id, k);
+    model.SetFloat(v_id, v);
+  }
+
+  void Verify(const std::vector<int32_t>& topk, const std::vector<bool>& vis,
+              const std::vector<uint8_t>* raw = nullptr,
+              const std::string& label = "") {
+    model.SetInt32(topk_id, topk);
+    if (raw != nullptr) {
+      model.SetRawBoolBytes(mask_id, *raw);
+    } else {
+      model.SetBool(mask_id, vis);
+    }
+    model.Invoke();
+    const std::vector<float> expected =
+        ReferenceSparseSdpa(cfg, scale, q, k, v, topk, vis);
+    const std::vector<float> actual = model.GetFloat(out_id);
+    ASSERT_EQ(actual.size(), expected.size()) << label;
+    for (size_t i = 0; i < expected.size(); ++i) {
+      EXPECT_NEAR(actual[i], expected[i],
+                  1e-5f * std::max(1.0f, std::fabs(expected[i])))
+          << label << " at " << i;
+    }
+  }
+};
+
+struct IndexerBoolMaskRunner {
+  IndexerConfig cfg;
+  float scale;
+  CompositeModel model;
+  int pos_id = -1;
+  int mask_id = -1;
+  int topk_id = -1;
+  std::vector<float> q;
+  std::vector<float> k_new;
+  std::vector<float> ring;
+  std::vector<float> pool;
+  std::vector<float> weight;
+  std::vector<float> cos;
+  std::vector<float> sin;
+
+  IndexerBoolMaskRunner(const IndexerConfig& c, std::mt19937& rng)
+      : cfg(c),
+        scale(1.0f / std::sqrt(static_cast<float>(c.dim))),
+        q(RandomValues(rng, Product({c.batch, c.seq_len, c.num_heads, c.dim}),
+                       c.type)),
+        k_new(RandomValues(rng, Product({c.batch, c.seq_len, c.dim}), c.type)),
+        ring(RandomValues(rng, Product({c.batch, c.ratio, c.dim}), c.type)),
+        pool(
+            RandomValues(rng, Product({c.batch, c.max_blocks, c.dim}), c.type)),
+        weight(RandomValues(rng, c.dim, kTfLiteFloat32, 0.5f, 1.5f)),
+        cos(static_cast<size_t>(c.max_blocks) * c.rotary_dim, 1.0f),
+        sin(cos.size(), 0.0f) {
+    const int q_id =
+        model.AddInput(c.type, {c.batch, c.seq_len, c.num_heads, c.dim});
+    const int k_id = model.AddInput(c.type, {c.batch, c.seq_len, c.dim});
+    const int ring_id = model.AddInput(c.type, {c.batch, c.ratio, c.dim});
+    const int pool_id = model.AddInput(c.type, {c.batch, c.max_blocks, c.dim});
+    const int w_id = model.AddInput(kTfLiteFloat32, {c.dim});
+    const int cos_id =
+        model.AddInput(kTfLiteFloat32, {1, c.max_blocks, c.rotary_dim});
+    const int sin_id =
+        model.AddInput(kTfLiteFloat32, {1, c.max_blocks, c.rotary_dim});
+    pos_id = model.AddInput(kTfLiteInt32, {1});
+    mask_id = model.AddInput(kTfLiteBool, {c.batch, 1, c.seq_len, c.kv_len});
+    topk_id = model.AddOutput(kTfLiteInt32, {c.batch, c.seq_len, c.block_topk});
+    model.AddOutput(c.type, {c.batch, c.ratio, c.dim});
+    model.AddOutput(c.type, {c.batch, c.max_blocks, c.dim});
+    model.Build("odml.qsa_indexer_update", IndexerAttributes(c, scale));
+    model.Delegate(c.num_threads);
+    model.Allocate();
+    model.SetFloat(q_id, q);
+    model.SetFloat(k_id, k_new);
+    model.SetFloat(ring_id, ring);
+    model.SetFloat(pool_id, pool);
+    model.SetFloat(w_id, weight);
+    model.SetFloat(cos_id, cos);
+    model.SetFloat(sin_id, sin);
+  }
+
+  void Verify(int pos0, const std::vector<bool>& vis,
+              const std::vector<uint8_t>* raw = nullptr,
+              const std::string& label = "") {
+    cfg.pos0 = pos0;
+    model.SetInt32(pos_id, {pos0});
+    if (raw != nullptr) {
+      model.SetRawBoolBytes(mask_id, *raw);
+    } else {
+      model.SetBool(mask_id, vis);
+    }
+    model.Invoke();
+    auto slice = [this](const auto& v, int b) {
+      const size_t n = v.size() / cfg.batch;
+      return std::decay_t<decltype(v)>(v.begin() + b * n,
+                                       v.begin() + (b + 1) * n);
+    };
+    std::vector<int32_t> expected;
+    for (int b = 0; b < cfg.batch; ++b) {
+      const IndexerResult r = ReferenceIndexer(
+          cfg, scale, slice(q, b), slice(k_new, b), slice(ring, b),
+          slice(pool, b), weight, cos, sin, slice(vis, b));
+      expected.insert(expected.end(), r.topk.begin(), r.topk.end());
+    }
+    EXPECT_EQ(model.GetInt32(topk_id), expected) << label;
+  }
+};
+
+TEST(QsaDelegateKernelTest, NonCanonicalBoolMaskBytesAndSparseTrailingBlocks) {
+  constexpr int kRatio = 4;
+  constexpr int kMaxBlocks = 80;  // > 64 blocks (320 bytes).
+  auto build_raw_mask = [](int seq_len, int kv_len) {
+    std::vector<uint8_t> raw(static_cast<size_t>(seq_len) * kv_len, 0);
+    const uint8_t truthy[] = {0x01, 0x02, 0x80, 0xFF};
+    for (int s = 0; s < seq_len; ++s) {
+      uint8_t* row = raw.data() + static_cast<size_t>(s) * kv_len;
+      // [0, 64): all 0xFF; [64, 128): all 0x02; [128, 192): mixed partial/full;
+      // [192, 256): all 0x00; [256, 320): sparse trailing blocks past zero run.
+      std::fill(row, row + 64, 0xFF);
+      std::fill(row + 64, row + 128, 0x02);
+      for (int t = 128; t < 192; ++t) {
+        row[t] = ((t + s) % 3 != 0) ? truthy[(t + s) % 4] : 0x00;
+      }
+      // Block 70 ([280, 284)) complete with mixed non-canonical truthy bytes.
+      for (int r = 0; r < 4; ++r) {
+        row[70 * 4 + r] = truthy[(r + 1) % 4];
+      }
+      // Block 78 ([312, 316)) partial with even truthy bytes.
+      row[78 * 4 + 1] = 0x02;
+      row[78 * 4 + 3] = 0x80;
+      if (kv_len > 321) {
+        row[321] = 0x02;
+      }
+    }
+    return raw;
+  };
+
+  std::mt19937 rng(2026);
+  // SparseSdpa (prefill row mode).
+  {
+    SdpaConfig c;
+    c.type = kTfLiteFloat32;
+    c.num_q_heads = 4;
+    c.num_kv_heads = 2;
+    c.seq_len = 4;
+    c.head_dim = 16;
+    c.kv_len = kMaxBlocks * kRatio + 2;
+    c.ratio = kRatio;
+    c.block_topk = 6;
+    c.num_threads = 2;
+    const std::vector<uint8_t> raw = build_raw_mask(c.seq_len, c.kv_len);
+    const std::vector<int32_t> topk = {
+        0, 16, 31, 70, 50, -1, 1, 17, 30, 70, 55, -1,
+        2, 18, 29, 70, 60, -1, 3, 19, 28, 70, 78, -1,
+    };
+    SparseSdpaBoolMaskRunner(c, rng).Verify(topk, RawMaskToBool(raw), &raw);
+  }
+
+  // IndexerUpdate (decode and prefill).
+  for (const int seq_len : {1, 4}) {
+    IndexerConfig c;
+    c.type = kTfLiteFloat16;
+    c.seq_len = seq_len;
+    c.num_heads = 4;
+    c.dim = 16;
+    c.ratio = kRatio;
+    c.max_blocks = kMaxBlocks;
+    c.kv_len = kMaxBlocks * kRatio;
+    c.rotary_dim = 8;
+    c.block_topk = 8;
+    c.pos0 = 10;
+    c.num_threads = 4;
+    const std::vector<uint8_t> raw = build_raw_mask(c.seq_len, c.kv_len);
+    IndexerBoolMaskRunner(c, rng).Verify(c.pos0, RawMaskToBool(raw), &raw,
+                                         "seq_len=" + std::to_string(seq_len));
+  }
+}
+
+TEST(QsaDelegateKernelTest, SparseSdpaSelectedClearingAcrossRowsAndInvokes) {
+  for (const int seq_len : {1, 8}) {
+    SdpaConfig c;
+    c.type = kTfLiteFloat32;
+    c.num_q_heads = 4;
+    c.num_kv_heads = 2;
+    c.seq_len = seq_len;
+    c.head_dim = 16;
+    c.kv_len = 280;  // 70 blocks.
+    c.ratio = 4;
+    c.block_topk = 6;
+    c.num_threads = seq_len == 1 ? 4 : 2;  // Covers split mode and row mode.
+    const int max_blocks = c.kv_len / c.ratio;
+    std::mt19937 rng(3030 + seq_len);
+    SparseSdpaBoolMaskRunner runner(c, rng);
+    auto label = [seq_len](int step) {
+      return "seq_len=" + std::to_string(seq_len) +
+             " step=" + std::to_string(step);
+    };
+
+    // Step 0: full visibility with duplicates, out-of-range indices, and an
+    // empty row (when seq_len > 1).
+    std::vector<bool> vis_full(static_cast<size_t>(seq_len) * c.kv_len, true);
+    if (seq_len > 1) {
+      std::fill(vis_full.begin() + 2 * c.kv_len,
+                vis_full.begin() + 3 * c.kv_len, false);
+    }
+    std::vector<int32_t> topk0(static_cast<size_t>(seq_len) * c.block_topk);
+    for (int s = 0; s < seq_len; ++s) {
+      const int base = s * c.block_topk;
+      topk0[base + 0] = (s * 3) % max_blocks;
+      topk0[base + 1] = topk0[base + 0];  // Duplicate.
+      topk0[base + 2] = (s * 3 + 17) % max_blocks;
+      topk0[base + 3] = -5;          // Negative out-of-range.
+      topk0[base + 4] = max_blocks;  // Upper boundary out-of-range.
+      topk0[base + 5] = 999999;      // Large out-of-range.
+    }
+    runner.Verify(topk0, vis_full, /*raw=*/nullptr, label(0));
+
+    // Step 1: disjoint top-k indices on an all-visible mask to catch any
+    // uncleared `selected[]` entries from step 0 or prior rows.
+    std::fill(vis_full.begin(), vis_full.end(), true);
+    std::vector<int32_t> topk1(static_cast<size_t>(seq_len) * c.block_topk, -1);
+    for (int s = 0; s < seq_len; ++s) {
+      topk1[s * c.block_topk + 0] = 60 + (s % 10);
+    }
+    runner.Verify(topk1, vis_full, /*raw=*/nullptr, label(1));
+
+    // Step 2: all-empty mask with valid top-k indices (must still clear).
+    const std::vector<bool> vis_empty(static_cast<size_t>(seq_len) * c.kv_len,
+                                      false);
+    runner.Verify(topk0, vis_empty, /*raw=*/nullptr, label(2));
+
+    // Step 3: all-visible mask with all -1 top-k (must produce exact zeros).
+    const std::vector<int32_t> topk_none(
+        static_cast<size_t>(seq_len) * c.block_topk, -1);
+    runner.Verify(topk_none, vis_full, /*raw=*/nullptr, label(3));
+  }
+}
+
+TEST(QsaDelegateKernelTest, IndexerActiveOnlyFloatPoolAcrossInvokes) {
+  for (const TfLiteType type : {kTfLiteFloat16, kTfLiteFloat32}) {
+    IndexerConfig c;
+    c.batch = 2;
+    c.type = type;
+    c.seq_len = 4;
+    c.num_heads = 4;
+    c.dim = 16;
+    c.ratio = 4;
+    c.max_blocks = 256;
+    c.kv_len = 1024;
+    c.rotary_dim = 8;
+    c.block_topk = 8;
+    c.num_threads = 4;
+    std::mt19937 rng(4040 + (type == kTfLiteFloat16 ? 1 : 2));
+    IndexerBoolMaskRunner runner(c, rng);
+
+    auto verify = [&](int pos0, const std::vector<bool>& vis0,
+                      const std::vector<bool>& vis1, const char* label) {
+      std::vector<bool> vis_all = vis0;
+      vis_all.insert(vis_all.end(), vis1.begin(), vis1.end());
+      runner.Verify(pos0, vis_all, /*raw=*/nullptr, label);
+    };
+
+    const size_t row_elems = static_cast<size_t>(c.seq_len) * c.kv_len;
+    const std::vector<bool> empty(row_elems, false);
+    // 1) Zero active blocks.
+    verify(0, empty, empty, "zero_initial");
+    // 2) Growing prefix (active_blocks = 5 -> 101).
+    const std::vector<bool> small =
+        CausalMask(c.seq_len, c.kv_len, 15, c.seq_len);
+    verify(15, small, small, "grow_small");
+    const std::vector<bool> medium =
+        CausalMask(c.seq_len, c.kv_len, 399, c.seq_len);
+    verify(399, medium, medium, "grow_medium");
+    // 3) Shrinking prefix (active_blocks = 3, reusing `row_runs_`).
+    const std::vector<bool> tiny =
+        CausalMask(c.seq_len, c.kv_len, 7, c.seq_len);
+    verify(7, tiny, tiny, "shrink_tiny");
+    // 4) High non-contiguous visible blocks differing across batch entries
+    //    (pos0=0 diagonal stays false on both batches so pool update matches).
+    std::vector<bool> sparse0(row_elems, false);
+    std::vector<bool> sparse1(row_elems, false);
+    for (int s = 0; s < c.seq_len; ++s) {
+      for (int r = 0; r < c.ratio; ++r) {
+        sparse0[s * c.kv_len + 1 * c.ratio + r] = true;
+        for (int blk : {2, 127, 255}) {
+          sparse1[s * c.kv_len + blk * c.ratio + r] = true;
+        }
+      }
+    }
+    verify(0, sparse0, sparse1, "high_non_contiguous");
+    // 5) Back to zero active blocks.
+    verify(0, empty, empty, "zero_final");
+  }
+}
+
+TEST(QsaDelegateKernelTest, BoolMaskScanNonFourCompressRatios) {
+  struct Case {
+    int ratio;
+    int max_blocks;
+  };
+  constexpr Case kCases[] = {{1, 200}, {3, 75}, {8, 30}, {65, 4}};
+  constexpr int kSeqLen = 4;
+  std::mt19937 rng(5050);
+
+  for (const Case& tc : kCases) {
+    const int ratio = tc.ratio;
+    const int max_blocks = tc.max_blocks;
+    const int kv_len = max_blocks * ratio + 2;
+    std::vector<uint8_t> raw(static_cast<size_t>(kSeqLen) * kv_len, 0);
+    std::vector<int32_t> selected_blocks;
+
+    auto fill_mixed_complete = [&](uint8_t* row, int blk) {
+      for (int r = 0; r < ratio; ++r) {
+        row[blk * ratio + r] = (r % 2 == 0) ? 0x02 : 0xFF;
+      }
+    };
+
+    if (ratio <= 64) {
+      // Chunk 0 ([0, 64)) is all-zero; chunk 1 is mixed (for ratio=3, block 21
+      // [63, 66) straddles byte 64 and is partial); chunk 2 is a 64-byte all-
+      // 0x01 run (for ratio=3, [126, 190) completes blocks 42..62 while leaving
+      // straddling block 63 [189, 192) partial); tail ends with a full block.
+      const int bpc = 64 / ratio;
+      const int full_blk1 = bpc + 1;
+      const int ones_start = 2 * bpc * ratio;
+      for (int s = 0; s < kSeqLen; ++s) {
+        uint8_t* row = raw.data() + static_cast<size_t>(s) * kv_len;
+        row[64] = 0x02;
+        fill_mixed_complete(row, full_blk1);
+        std::fill(row + ones_start, row + ones_start + 64, 0x01);
+        fill_mixed_complete(row, max_blocks - 1);
+        row[kv_len - 1] = 0x80;
+      }
+      selected_blocks = {full_blk1, 2 * bpc, 3 * bpc - 1, max_blocks - 1};
+    } else {
+      // Tail-only path (ratio > 64): empty, partial, all-0x01, mixed complete.
+      for (int s = 0; s < kSeqLen; ++s) {
+        uint8_t* row = raw.data() + static_cast<size_t>(s) * kv_len;
+        row[ratio] = 0x02;
+        std::fill(row + 2 * ratio, row + 3 * ratio, 0x01);
+        fill_mixed_complete(row, max_blocks - 1);
+        row[kv_len - 1] = 0x80;
+      }
+      selected_blocks = {2, max_blocks - 1, -1, -1};
+    }
+
+    const std::vector<bool> vis = RawMaskToBool(raw);
+    const std::string label = "ratio=" + std::to_string(ratio);
+
+    SdpaConfig sc;
+    sc.type = kTfLiteFloat32;
+    sc.num_q_heads = 4;
+    sc.num_kv_heads = 2;
+    sc.seq_len = kSeqLen;
+    sc.head_dim = 16;
+    sc.kv_len = kv_len;
+    sc.ratio = ratio;
+    sc.block_topk = 4;
+    sc.num_threads = 2;
+    std::vector<int32_t> topk;
+    for (int s = 0; s < kSeqLen; ++s) {
+      topk.insert(topk.end(), selected_blocks.begin(), selected_blocks.end());
+    }
+    SparseSdpaBoolMaskRunner(sc, rng).Verify(topk, vis, &raw, label);
+
+    IndexerConfig ic;
+    ic.type = kTfLiteFloat16;
+    ic.seq_len = kSeqLen;
+    ic.num_heads = 4;
+    ic.dim = 16;
+    ic.ratio = ratio;
+    ic.max_blocks = max_blocks;
+    ic.kv_len = kv_len;
+    ic.rotary_dim = 8;
+    ic.block_topk = 6;
+    ic.pos0 = 0;
+    ic.num_threads = 4;
+    IndexerBoolMaskRunner(ic, rng).Verify(ic.pos0, vis, &raw, label);
+  }
 }
 
 }  // namespace

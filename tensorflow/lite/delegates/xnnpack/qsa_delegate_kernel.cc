@@ -492,6 +492,60 @@ inline bool BlockVisibility(const uint8_t* vis, int base, int ratio,
   return all;
 }
 
+// Scans `max_blocks` blocks of `ratio` visibility bytes in `vis`, invoking
+// `on_complete_range(begin_block, end_block)` for contiguous runs of complete
+// blocks (every byte non-zero) and `on_partial_block(block)` for blocks with a
+// mix of zero and non-zero bytes. Skips all-zero 64-byte (`8 x uint64_t`) runs
+// and handles non-canonical truthy bytes (e.g. `0xFF`, `0x02`, `0x80`)
+// identically to `0x01`.
+template <typename CompleteFn, typename PartialFn>
+void ScanVisibilityBlocks(const uint8_t* vis, int max_blocks, int ratio,
+                          CompleteFn&& on_complete_range,
+                          PartialFn&& on_partial_block) {
+  auto check_block = [&](int j) {
+    bool any = false;
+    if (BlockVisibility(vis, j * ratio, ratio, &any)) {
+      on_complete_range(j, j + 1);
+    } else if (any) {
+      on_partial_block(j);
+    }
+  };
+
+  int j = 0;
+  if (ratio <= 64) {
+    constexpr uint64_t kOnes64 = 0x0101010101010101ULL;
+    const int blocks_per_chunk = 64 / ratio;
+    const size_t total_bytes = static_cast<size_t>(max_blocks) * ratio;
+    for (; j < max_blocks; j += blocks_per_chunk) {
+      const size_t byte_off = static_cast<size_t>(j) * ratio;
+      if (total_bytes - byte_off < 64) {
+        break;
+      }
+      uint64_t w[8];
+      std::memcpy(w, vis + byte_off, sizeof(w));
+      const uint64_t or_all =
+          (w[0] | w[1]) | (w[2] | w[3]) | (w[4] | w[5]) | (w[6] | w[7]);
+      if (or_all == 0) {
+        // Only skip blocks wholly within [byte_off, byte_off + 64); any
+        // straddling block is handled on the next iteration.
+        continue;
+      }
+      const uint64_t and_all =
+          (w[0] & w[1]) & (w[2] & w[3]) & (w[4] & w[5]) & (w[6] & w[7]);
+      if ((and_all & kOnes64) == kOnes64) {
+        on_complete_range(j, j + blocks_per_chunk);
+        continue;
+      }
+      for (int b = 0; b < blocks_per_chunk; ++b) {
+        check_block(j + b);
+      }
+    }
+  }
+  for (; j < max_blocks; ++j) {
+    check_block(j);
+  }
+}
+
 // ---------------------------------------------------------------------------
 // odml.sparse_sdpa_transposed
 // ---------------------------------------------------------------------------
@@ -500,6 +554,15 @@ struct Segment {
   int32_t begin;
   int32_t end;
 };
+
+inline void AppendSegment(std::vector<Segment>* segments, int32_t begin,
+                          int32_t end) {
+  if (!segments->empty() && segments->back().end == begin) {
+    segments->back().end = end;
+  } else {
+    segments->push_back({begin, end});
+  }
+}
 
 // Online-softmax accumulator state for `G` query heads.
 struct SoftmaxState {
@@ -681,7 +744,6 @@ class SparseSdpaKernel : public QsaDelegateKernel::Impl {
 
   void InitScratch(const Geometry& g, SdpaScratch* s) const {
     s->cvt.Init();
-    s->selected.assign(g.max_blocks, 0);
     s->q.resize(static_cast<size_t>(g.groups) * g.head_dim);
     s->k.resize(static_cast<size_t>(kTokenTile) * g.head_dim);
     s->v.resize(g.head_dim);
@@ -694,6 +756,11 @@ class SparseSdpaKernel : public QsaDelegateKernel::Impl {
                      const int32_t* topk, int b, int s,
                      SdpaScratch* scratch) const {
     const uint8_t* vis = mask.Row(b, s, &scratch->vis, scratch->cvt);
+    // `selected` stays all-zero between calls (every marked slot is cleared on
+    // exit below), so only zero-fill newly grown capacity.
+    if (scratch->selected.size() < static_cast<size_t>(g.max_blocks)) {
+      scratch->selected.resize(static_cast<size_t>(g.max_blocks), 0);
+    }
     uint8_t* selected = scratch->selected.data();
     const int32_t* row_topk =
         topk + (static_cast<size_t>(b) * g.seq_len + s) * g.topk;
@@ -705,34 +772,28 @@ class SparseSdpaKernel : public QsaDelegateKernel::Impl {
     }
     std::vector<Segment>& segments = scratch->segments;
     segments.clear();
-    auto append = [&segments](int32_t begin, int32_t end) {
-      if (!segments.empty() && segments.back().end == begin) {
-        segments.back().end = end;
-      } else {
-        segments.push_back({begin, end});
-      }
-    };
     const int ratio = g.ratio;
-    for (int j = 0; j < g.max_blocks; ++j) {
-      const int base = j * ratio;
-      bool any = false;
-      const bool complete = BlockVisibility(vis, base, ratio, &any);
-      if (complete) {
-        if (selected[j]) {
-          append(base, base + ratio);
-        }
-      } else if (any) {
-        // Incomplete blocks are always kept, restricted to visible tokens.
-        for (int r = 0; r < ratio; ++r) {
-          if (vis[base + r]) {
-            append(base + r, base + r + 1);
+    ScanVisibilityBlocks(
+        vis, g.max_blocks, ratio,
+        [&](int begin_blk, int end_blk) {
+          for (int j = begin_blk; j < end_blk; ++j) {
+            if (selected[j]) {
+              AppendSegment(&segments, j * ratio, (j + 1) * ratio);
+            }
           }
-        }
-      }
-    }
+        },
+        [&](int j) {
+          // Incomplete blocks are always kept, restricted to visible tokens.
+          const int base = j * ratio;
+          for (int r = 0; r < ratio; ++r) {
+            if (vis[base + r] != 0) {
+              AppendSegment(&segments, base + r, base + r + 1);
+            }
+          }
+        });
     for (int t = g.block_tokens; t < g.kv_len; ++t) {
       if (vis[t]) {
-        append(t, t + 1);
+        AppendSegment(&segments, t, t + 1);
       }
     }
     for (int i = 0; i < g.topk; ++i) {
@@ -1344,24 +1405,23 @@ class IndexerUpdateKernel : public QsaDelegateKernel::Impl {
     }
   }
 
-  // Scores the complete blocks of one query row and writes the sorted top-k
-  // block indices (padded with -1).
-  template <typename PoolT>
-  void ScoreRow(const TfLiteTensor& q, const PoolT* pool, const uint8_t* vis,
-                int b, int s, int seq_len, int num_heads, int dim,
-                int max_blocks, int32_t* out_row,
+  // Scores the pre-scanned complete block runs of one query row and writes the
+  // sorted top-k block indices (padded with -1).
+  void ScoreRow(const TfLiteTensor& q, const float* pool,
+                const std::vector<Segment>& runs, int b, int s, int seq_len,
+                int num_heads, int dim, int max_blocks, int32_t* out_row,
                 IndexerScratch* scratch) const {
-    const int ratio = attr_.compress_ratio;
     std::vector<std::pair<float, int32_t>>& cand = scratch->candidates;
     cand.clear();
-    for (int j = 0; j < max_blocks; ++j) {
-      bool any = false;
-      if (BlockVisibility(vis, j * ratio, ratio, &any)) {
+    for (const Segment& seg : runs) {
+      for (int32_t j = seg.begin; j < seg.end; ++j) {
         cand.push_back({0.0f, j});
       }
     }
-    LoadQuery(q, b, s, seq_len, num_heads, dim, scratch);
-    ScoreCandidates(pool, num_heads, dim, cand.data(), cand.size(), scratch);
+    if (!cand.empty()) {
+      LoadQuery(q, b, s, seq_len, num_heads, dim, scratch);
+      ScoreCandidates(pool, num_heads, dim, cand.data(), cand.size(), scratch);
+    }
     SelectTopk(&cand, max_blocks, out_row);
   }
 
@@ -1371,19 +1431,6 @@ class IndexerUpdateKernel : public QsaDelegateKernel::Impl {
     scratch->q.resize(static_cast<size_t>(n));
     const size_t offset = (static_cast<size_t>(b) * seq_len + s) * n;
     scratch->cvt.CopyTensorSlice(q, offset, n, scratch->q.data());
-  }
-
-  static const float* AsFloatPool(const float* src, size_t /*n*/,
-                                  std::vector<float>& /*buf*/,
-                                  Fp16Converter& /*cvt*/) {
-    return src;
-  }
-
-  static const float* AsFloatPool(const uint16_t* src, size_t n,
-                                  std::vector<float>& buf, Fp16Converter& cvt) {
-    buf.resize(n);
-    cvt.Convert(src, buf.data(), static_cast<int>(n));
-    return buf.data();
   }
 
   static const float* GetPoolRun(const float* src, int /*n*/,
@@ -1619,19 +1666,60 @@ class IndexerUpdateKernel : public QsaDelegateKernel::Impl {
     }
     int32_t* topk = GetTensorData<int32_t>(&topk_tensor);
     if (num_rows > 1) {
-      std::vector<float> pool_f32;
-      const float* pool_all =
-          AsFloatPool(new_pool, static_cast<size_t>(batch) * pool_size,
-                      pool_f32, main_cvt_);
+      // Scan each row's mask once into compact complete-block runs so we get
+      // the exact `active_blocks` upper bound without scanning twice.
+      row_runs_.resize(num_rows);
       ParallelForWithThread(
           threadpool_, num_rows, [&](size_t thread, size_t row) {
             IndexerScratch& s = scratch[thread];
             const int b = static_cast<int>(row / seq_len);
             const int sq = static_cast<int>(row % seq_len);
             const uint8_t* vis = mask.Row(b, sq, &s.vis, s.cvt);
-            ScoreRow(q, pool_all + b * pool_size, vis, b, sq, seq_len,
-                     num_heads, dim, max_blocks, topk + row * attr_.block_topk,
-                     &s);
+            std::vector<Segment>& runs = row_runs_[row];
+            runs.clear();
+            ScanVisibilityBlocks(
+                vis, max_blocks, ratio,
+                [&runs](int begin_blk, int end_blk) {
+                  AppendSegment(&runs, begin_blk, end_blk);
+                },
+                [](int /*blk*/) {});
+          });
+      int32_t active_blocks = 0;
+      for (const std::vector<Segment>& runs : row_runs_) {
+        if (!runs.empty()) {
+          active_blocks = std::max(active_blocks, runs.back().end);
+        }
+      }
+      if (active_blocks == 0) {
+        std::fill(topk, topk + num_rows * attr_.block_topk, -1);
+        return kTfLiteOk;
+      }
+      std::vector<float> pool_f32;
+      size_t pool_batch_stride = pool_size;
+      const float* pool_all = nullptr;
+      if constexpr (std::is_same_v<T, float>) {
+        pool_all = new_pool;
+      } else {
+        // Convert only `[0, active_blocks)` per batch entry into a transient
+        // buffer so large filled caches are not retained across layers/decode.
+        pool_batch_stride = static_cast<size_t>(active_blocks) * dim;
+        pool_f32.resize(static_cast<size_t>(batch) * pool_batch_stride);
+        for (int b = 0; b < batch; ++b) {
+          main_cvt_.Convert(
+              new_pool + static_cast<size_t>(b) * pool_size,
+              pool_f32.data() + static_cast<size_t>(b) * pool_batch_stride,
+              static_cast<int>(pool_batch_stride));
+        }
+        pool_all = pool_f32.data();
+      }
+      ParallelForWithThread(
+          threadpool_, num_rows, [&](size_t thread, size_t row) {
+            IndexerScratch& s = scratch[thread];
+            const int b = static_cast<int>(row / seq_len);
+            const int sq = static_cast<int>(row % seq_len);
+            ScoreRow(q, pool_all + static_cast<size_t>(b) * pool_batch_stride,
+                     row_runs_[row], b, sq, seq_len, num_heads, dim, max_blocks,
+                     topk + row * attr_.block_topk, &s);
           });
       return kTfLiteOk;
     }
@@ -1641,12 +1729,14 @@ class IndexerUpdateKernel : public QsaDelegateKernel::Impl {
     const uint8_t* vis = mask.Row(0, 0, &s0.vis, s0.cvt);
     std::vector<std::pair<float, int32_t>>& cand = candidates_;
     cand.clear();
-    for (int j = 0; j < max_blocks; ++j) {
-      bool any = false;
-      if (BlockVisibility(vis, j * ratio, ratio, &any)) {
-        cand.push_back({0.0f, j});
-      }
-    }
+    ScanVisibilityBlocks(
+        vis, max_blocks, ratio,
+        [&cand](int begin_blk, int end_blk) {
+          for (int j = begin_blk; j < end_blk; ++j) {
+            cand.push_back({0.0f, j});
+          }
+        },
+        [](int /*blk*/) {});
     const size_t num_chunks = std::max<size_t>(
         1, std::min(2 * num_threads, cand.size() / kMinBlocksPerChunk));
     const size_t per_chunk = (cand.size() + num_chunks - 1) / num_chunks;
@@ -1682,6 +1772,7 @@ class IndexerUpdateKernel : public QsaDelegateKernel::Impl {
   std::vector<int32_t> written_blocks_;
   std::vector<float> written_values_;
   std::vector<uint8_t> tok_valid_;
+  std::vector<std::vector<Segment>> row_runs_;
   std::vector<std::pair<float, int32_t>> candidates_;
 };
 
