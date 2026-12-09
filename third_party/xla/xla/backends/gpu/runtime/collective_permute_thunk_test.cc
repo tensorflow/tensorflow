@@ -57,7 +57,7 @@ limitations under the License.
 #include "xla/hlo/testlib/verified_hlo_module.h"
 #include "xla/runtime/device_id.h"
 #include "xla/service/backend.h"
-#include "xla/service/buffer_assignment.h"
+#include "xla/service/buffer_allocation.h"
 #include "xla/service/device_assignment.h"
 #include "xla/service/executable.h"
 #include "xla/service/hlo_module_config.h"

@@ -30,7 +30,7 @@ limitations under the License.
 #include "xla/backends/gpu/runtime/per_device_state.h"
 #include "xla/backends/gpu/runtime/thunk.h"
 #include "xla/backends/gpu/runtime/thunk.pb.h"
-#include "xla/service/buffer_assignment.h"
+#include "xla/service/buffer_allocation.h"
 #include "xla/service/buffer_assignment.pb.h"
 #include "xla/service/gpu/gpu_conv_runner.h"
 #include "xla/service/gpu/stream_executor_util.h"

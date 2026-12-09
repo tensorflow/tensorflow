@@ -41,7 +41,7 @@ limitations under the License.
 #include "xla/backends/gpu/runtime/zeroed_outputs.h"
 #include "xla/codegen/emitters/kernel_arguments.h"
 #include "xla/runtime/buffer_use.h"
-#include "xla/service/buffer_assignment.h"
+#include "xla/service/buffer_allocation.h"
 #include "xla/service/gpu/stream_executor_util.h"
 #include "xla/service/shaped_slice.h"
 #include "xla/shape.h"

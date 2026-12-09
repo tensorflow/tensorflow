@@ -33,7 +33,7 @@ limitations under the License.
 #include "xla/backends/gpu/runtime/collective_thunk_multigpu_test_utils.h"
 #include "xla/backends/gpu/runtime/thunk.h"
 #include "xla/backends/gpu/runtime/thunk_test_utils.h"
-#include "xla/service/buffer_assignment.h"
+#include "xla/service/buffer_allocation.h"
 #include "xla/service/device_assignment.h"
 #include "xla/service/shaped_slice.h"
 #include "xla/shape_util.h"

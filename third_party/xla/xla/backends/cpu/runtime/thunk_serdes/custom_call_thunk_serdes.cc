@@ -34,7 +34,7 @@ limitations under the License.
 #include "xla/backends/cpu/runtime/thunk_serdes/onednn_custom_call_thunk_serdes.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/runtime/resource_use.h"
-#include "xla/service/buffer_assignment.h"
+#include "xla/service/buffer_allocation.h"
 #include "xla/tsl/platform/errors.h"
 #include "xla/tsl/platform/statusor.h"
 #include "xla/xla_data.pb.h"

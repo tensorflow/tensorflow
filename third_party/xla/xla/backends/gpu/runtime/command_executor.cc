@@ -45,7 +45,7 @@ limitations under the License.
 #include "xla/runtime/buffer_use.h"
 #include "xla/runtime/execution_graph.h"
 #include "xla/runtime/resource_use.h"
-#include "xla/service/buffer_assignment.h"
+#include "xla/service/buffer_allocation.h"
 #include "xla/stream_executor/gpu/scoped_command_buffer_annotation.h"
 #include "xla/tsl/platform/env.h"
 #include "xla/tsl/platform/errors.h"

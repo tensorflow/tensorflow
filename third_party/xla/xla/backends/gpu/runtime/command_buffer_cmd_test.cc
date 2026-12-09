@@ -42,7 +42,7 @@ limitations under the License.
 #include "xla/backends/gpu/runtime/traced_command.h"
 #include "xla/backends/gpu/runtime/traced_command_buffer.h"
 #include "xla/runtime/buffer_use.h"
-#include "xla/service/buffer_assignment.h"
+#include "xla/service/buffer_allocation.h"
 #include "xla/service/platform_util.h"
 #include "xla/service/shaped_slice.h"
 #include "xla/shape.h"

@@ -26,7 +26,7 @@ limitations under the License.
 #include "xla/backends/gpu/runtime/buffer_allocations.h"
 #include "xla/core/collectives/symmetric_memory.h"
 #include "xla/runtime/device_id.h"
-#include "xla/service/buffer_assignment.h"
+#include "xla/service/buffer_allocation.h"
 #include "xla/stream_executor/device_address.h"
 
 namespace xla::gpu {
