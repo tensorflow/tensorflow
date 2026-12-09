@@ -17,6 +17,8 @@
 import abc
 from collections.abc import Callable, Sequence
 import dataclasses
+import functools
+import math
 from typing import Any
 
 from absl import flags
@@ -96,6 +98,57 @@ def _block_until_ready(tree: Any) -> Any:
   )
 
 
+# Maximum estimated host NumPy staging size (bytes) before switching to
+# on-device JAX generation. NumPy normal/integer sampling allocates 8-byte
+# temporaries, so 1 GiB keeps <= 8192x8192 tensors (512 MiB staging) on the
+# host with zero extra XLA compilations, while >= 16384x16384 tensors (2 GiB+)
+# run on device to avoid host OOM and slow single-threaded CPU RNG.
+_MAX_HOST_STAGING_BYTES = 1 << 30
+
+
+def _exceeds_host_staging_limit(shape: Sequence[int]) -> bool:
+  return math.prod(shape) * 8 > _MAX_HOST_STAGING_BYTES
+
+
+def _generate_random_input_host(
+    rng: np.random.Generator, shape: tuple[int, ...], dtype: jnp.dtype
+) -> np.ndarray:
+  """Generates a random tensor on host with NumPy."""
+  if jnp.issubdtype(dtype, jnp.floating):
+    arr = rng.normal(size=shape)
+  elif jnp.issubdtype(dtype, jnp.integer):
+    arr = rng.integers(jnp.iinfo(dtype).min, jnp.iinfo(dtype).max, size=shape)
+  elif jnp.issubdtype(dtype, jnp.bool_):
+    arr = rng.integers(0, 2, size=shape)
+  else:
+    raise ValueError(f"Unsupported dtype: {dtype}")
+  return arr.astype(dtype)
+
+
+@functools.partial(jax.jit, static_argnums=(2, 3))
+def _generate_random_input(
+    seed: int, slot: int, shape: tuple[int, ...], dtype: jnp.dtype
+) -> jax.Array:
+  """Generates a random tensor on device without host NumPy staging."""
+  key = jax.random.fold_in(jax.random.key(seed), slot)
+  if jnp.issubdtype(dtype, jnp.floating):
+    sample_dtype = dtype if dtype == jnp.float64 else jnp.float32
+    return jax.random.normal(key, shape, dtype=sample_dtype).astype(dtype)
+  if jnp.issubdtype(dtype, jnp.integer):
+    bits = max(8, jax.dtypes.itemsize_bits(dtype))
+    return jax.random.bits(key, shape, dtype=jnp.dtype(f"uint{bits}")).astype(
+        dtype
+    )
+  if jnp.issubdtype(dtype, jnp.bool_):
+    return jax.random.bernoulli(key, shape=shape)
+  raise ValueError(f"Unsupported dtype: {dtype}")
+
+
+@functools.partial(jax.jit, static_argnums=(0, 1))
+def _generate_zero_input(shape: tuple[int, ...], dtype: jnp.dtype) -> jax.Array:
+  return jnp.zeros(shape, dtype=dtype)
+
+
 class Benchmark(abc.ABC):
   """Base class for JAX microbenchmarks.
 
@@ -125,7 +178,7 @@ class Benchmark(abc.ABC):
 
   def generate_inputs(
       self, use_random_data: bool = True, seed: int = 1234
-  ) -> list[np.ndarray | None]:
+  ) -> Sequence[jax.Array | np.ndarray | None]:
     """Instantiate input tensors and wait for them to be ready.
 
     Args:
@@ -133,33 +186,29 @@ class Benchmark(abc.ABC):
       seed: Random seed for reproducibility.
 
     Returns:
-      A list of input tensors.
+      A sequence of input tensors.
     """
-    if use_random_data:
-      rng = np.random.default_rng(seed)
-
-      def _generate(dtype, shape):
-        if jnp.issubdtype(dtype, jnp.floating):
-          arr = rng.normal(size=shape)
-        elif jnp.issubdtype(dtype, jnp.integer):
-          arr = rng.integers(
-              jnp.iinfo(dtype).min, jnp.iinfo(dtype).max, size=shape
-          )
-        elif jnp.issubdtype(dtype, jnp.bool_):
-          arr = rng.integers(0, 2, size=shape)
+    specs = self.get_input_shapes_and_dtypes()
+    rng = None
+    inputs: list[jax.Array | np.ndarray | None] = []
+    for slot, spec in enumerate(specs):
+      if spec is None:
+        inputs.append(None)
+        continue
+      shape = tuple(spec.shape)
+      dtype = jnp.dtype(spec.dtype)
+      if _exceeds_host_staging_limit(shape):
+        if use_random_data:
+          inputs.append(_generate_random_input(seed, slot, shape, dtype))
         else:
-          raise ValueError(f"Unsupported dtype: {dtype}")
-        return arr.astype(dtype)
-
-      return [
-          _generate(spec.dtype, spec.shape) if spec is not None else None
-          for spec in self.get_input_shapes_and_dtypes()
-      ]
-    else:
-      return [
-          np.zeros(spec.shape, dtype=spec.dtype) if spec is not None else None
-          for spec in self.get_input_shapes_and_dtypes()
-      ]
+          inputs.append(_generate_zero_input(shape, dtype))
+      elif use_random_data:
+        if rng is None:
+          rng = np.random.default_rng(seed)
+        inputs.append(_generate_random_input_host(rng, shape, dtype))
+      else:
+        inputs.append(np.zeros(shape, dtype=dtype))
+    return _block_until_ready(inputs)
 
   def run(
       self,
@@ -198,6 +247,8 @@ class Benchmark(abc.ABC):
 
     profiler_results = []
     for _ in range(runs):
+      # Drop the previous run's device buffers before allocating new inputs.
+      inputs = result = None
       inputs = self.generate_inputs(use_random_data=use_random_data)
 
       with jax_profiler_utils.JaxProfiler(

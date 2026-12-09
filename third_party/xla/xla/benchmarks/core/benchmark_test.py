@@ -146,7 +146,7 @@ class BenchmarkTest(absltest.TestCase):
     bm = SimpleBenchmark()
     inputs = bm.generate_inputs(use_random_data=False)
     self.assertLen(inputs, 2)
-    self.assertIsNotNone(inputs[0])
+    self.assertIsInstance(inputs[0], np.ndarray)
     self.assertEqual(inputs[0].shape, (4, 4))
     self.assertEqual(inputs[0].dtype, jnp.float32)
     np.testing.assert_array_equal(inputs[0], 0)
@@ -155,10 +155,79 @@ class BenchmarkTest(absltest.TestCase):
     bm = SimpleBenchmark()
     inputs = bm.generate_inputs(use_random_data=True)
     self.assertLen(inputs, 2)
-    self.assertIsNotNone(inputs[0])
+    self.assertIsInstance(inputs[0], np.ndarray)
     self.assertEqual(inputs[0].shape, (4, 4))
     self.assertEqual(inputs[0].dtype, jnp.float32)
     self.assertFalse(np.array_equal(inputs[0], 0))
+    self.assertFalse(np.array_equal(inputs[0], inputs[1]))
+
+  def test_generate_inputs_threshold_dispatch(self):
+    class MixedSizeBenchmark(SimpleBenchmark):
+
+      def get_input_shapes_and_dtypes(self) -> Sequence[InputSpec | None]:
+        return [
+            InputSpec(shape=(4, 4), dtype=jnp.float32),
+            InputSpec(shape=(4, 5), dtype=jnp.float32),
+            None,
+        ]
+
+    bm = MixedSizeBenchmark()
+    with mock.patch.object(benchmark, "_MAX_HOST_STAGING_BYTES", 16 * 8):
+      for use_random_data in (True, False):
+        with self.subTest(use_random_data=use_random_data):
+          host_in, device_in, none_in = bm.generate_inputs(
+              use_random_data=use_random_data
+          )
+          self.assertIsInstance(host_in, np.ndarray)
+          self.assertIsInstance(device_in, jax.Array)
+          self.assertIsNone(none_in)
+          self.assertEqual(host_in.shape, (4, 4))
+          self.assertEqual(device_in.shape, (4, 5))
+
+  def test_generate_inputs_all_dtypes_on_device(self):
+    class DtypeBenchmark(SimpleBenchmark):
+
+      def __init__(self, dtype: jnp.dtype, shape: tuple[int, ...] = (16, 16)):
+        super().__init__()
+        self._dtype = dtype
+        self._shape = shape
+
+      def get_input_shapes_and_dtypes(self) -> Sequence[InputSpec | None]:
+        return [InputSpec(shape=self._shape, dtype=self._dtype), None]
+
+    self.enter_context(
+        mock.patch.object(benchmark, "_MAX_HOST_STAGING_BYTES", 0)
+    )
+    same_shape = SimpleBenchmark().generate_inputs(use_random_data=True)
+    self.assertIsInstance(same_shape[0], jax.Array)
+    self.assertIsInstance(same_shape[1], jax.Array)
+    self.assertFalse(np.array_equal(same_shape[0], same_shape[1]))
+
+    dtypes = (*benchmark.STR_TO_DTYPE_MAPPING.items(), ("bool", jnp.bool_))
+    for name, scalar_type in dtypes:
+      with self.subTest(name=name):
+        dtype = jnp.dtype(scalar_type)
+        bm = DtypeBenchmark(dtype)
+        rand_in, none_in = bm.generate_inputs(use_random_data=True)
+        self.assertIsInstance(rand_in, jax.Array)
+        self.assertIsNone(none_in)
+        self.assertEqual(rand_in.shape, (16, 16))
+        self.assertEqual(rand_in.dtype, dtype)
+        self.assertFalse(np.array_equal(np.asarray(rand_in), 0))
+
+        zero_in, _ = bm.generate_inputs(use_random_data=False)
+        self.assertIsInstance(zero_in, jax.Array)
+        self.assertEqual(zero_in.dtype, dtype)
+        np.testing.assert_array_equal(np.asarray(zero_in), 0)
+
+    bf16_in, _ = DtypeBenchmark(jnp.bfloat16, (64, 256)).generate_inputs()
+    bf16_vals = np.asarray(bf16_in, dtype=np.float32)
+    self.assertGreater(np.unique(bf16_vals).size, 512)
+    self.assertGreater(np.max(np.abs(bf16_vals)), 3.0)
+    f4_in, _ = DtypeBenchmark(jnp.float4_e2m1fn, (64, 256)).generate_inputs()
+    self.assertGreaterEqual(
+        np.max(np.abs(np.asarray(f4_in, dtype=np.float32))), 4.0
+    )
 
   def test_run_benchmark(self):
     bm = SimpleBenchmark()
