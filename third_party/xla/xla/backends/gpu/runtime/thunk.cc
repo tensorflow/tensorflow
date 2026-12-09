@@ -25,6 +25,7 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include "absl/base/no_destructor.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
@@ -48,11 +49,21 @@ limitations under the License.
 #include "xla/runtime/buffer_use.h"
 #include "xla/service/buffer_allocation.h"
 #include "xla/service/gpu/backend_configs.pb.h"
+#include "xla/service/gpu/ir_emission_utils.h"
 #include "xla/service/service_executable_run_options.h"
 #include "xla/stream_executor/stream.h"
 #include "xla/util.h"
 
 namespace xla::gpu {
+
+//===----------------------------------------------------------------------===//
+// Thunk::ExecutableSource
+//===----------------------------------------------------------------------===//
+
+const BinaryMap& Thunk::ExecutableSource::EmptyDnnCompiledGraphs() {
+  static const absl::NoDestructor<BinaryMap> kEmpty;
+  return *kEmpty;
+}
 
 //===----------------------------------------------------------------------===//
 // Thunk::ExecuteParams

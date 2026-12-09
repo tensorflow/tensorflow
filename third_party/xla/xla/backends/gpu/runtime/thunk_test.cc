@@ -38,6 +38,7 @@ namespace xla::gpu {
 namespace {
 
 using ::testing::ElementsAre;
+using ::testing::IsEmpty;
 using ::tsl::proto_testing::EqualsProto;
 
 class TestThunk : public Thunk {
@@ -156,6 +157,13 @@ TEST(ThunkTest, RngGetAndUpdateStateKindProtoAndStringRoundTrip) {
               absl_testing::IsOkAndHolds(Thunk::kRngGetAndUpdateState));
   EXPECT_EQ(Thunk::KindToString(Thunk::kRngGetAndUpdateState),
             "kRngGetAndUpdateState");
+}
+
+TEST(ThunkTest, DefaultExecutableSourceHasEmptyDnnCompiledGraphs) {
+  Thunk::ExecutableSource source;
+  EXPECT_EQ(source.dnn_compiled_graphs,
+            &Thunk::ExecutableSource::EmptyDnnCompiledGraphs());
+  EXPECT_THAT(*source.dnn_compiled_graphs, IsEmpty());
 }
 
 }  // namespace

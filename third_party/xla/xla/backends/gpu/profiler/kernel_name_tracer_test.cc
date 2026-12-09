@@ -188,7 +188,7 @@ void LaunchCommandBufferThunk(stream_executor::StreamExecutor* executor,
                            executor->GetPlatform()->Name()));
   TestThunkParams thunk_params(executor, &allocations, stream);
   thunk_params.WithExecutableSource(
-      Thunk::ExecutableSource{/*text=*/"", fatbin, /*dnn_compiled_graphs=*/{}});
+      Thunk::ExecutableSource{/*text=*/"", fatbin});
   ASSERT_THAT(thunk.Initialize(thunk_params.InitializeParams()), IsOk());
 
   thunk_params.WithCommandBufferTraceStream(stream).WithPersistentAllocIndices(

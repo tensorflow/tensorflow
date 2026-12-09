@@ -160,9 +160,14 @@ class Thunk {
   // clear what else should become a part of "executable source", we likely
   // need to keep some information about available symbols and signatures.
   struct ExecutableSource {
+    static const BinaryMap& EmptyDnnCompiledGraphs();
+
     absl::string_view text;            // PTX for NVIDIA backend
     absl::Span<const uint8_t> binary;  // CUBIN for NVIDIA backends
-    BinaryMap dnn_compiled_graphs;
+    // Serialized cuDNN graphs keyed by fingerprint. Not owned; defaults to an
+    // empty map.
+    const BinaryMap* absl_nonnull dnn_compiled_graphs =
+        &EmptyDnnCompiledGraphs();
   };
 
   // Metadata associated with a Thunk,

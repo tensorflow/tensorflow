@@ -1668,7 +1668,7 @@ absl::Status GpuExecutable::ExecuteThunks(
   ScopedModuleAnnotations module_annotations(&module_annotations_);
 
   Thunk::ExecutableSource executable_source = {"", binary_,
-                                               dnn_compiled_graphs_};
+                                               &dnn_compiled_graphs_};
 
   se::StreamExecutor* executor = run_options->stream()->parent();
 
