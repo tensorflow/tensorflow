@@ -942,7 +942,9 @@ inline AsyncValue* AsyncValue::AddRef(uint32_t count) {
     // We try hard to make the fast path for non-refcounted async values to be
     // as fast as possible. It's ok if we mispredict this branch, because atomic
     // operations below are order of magnitude more expensive.
-    if (ABSL_PREDICT_TRUE(!is_refcounted_)) return this;
+    if (ABSL_PREDICT_TRUE(!is_refcounted_)) {
+      return this;
+    }
   }
 
   if (ABSL_PREDICT_FALSE(count == 0)) {
@@ -967,7 +969,9 @@ inline void AsyncValue::DropRef(uint32_t count) {
     // We try hard to make the fast path for non-refcounted async values to be
     // as fast as possible. It's ok if we mispredict this branch, because atomic
     // operations below are order of magnitude more expensive.
-    if (ABSL_PREDICT_TRUE(!is_refcounted_)) return;
+    if (ABSL_PREDICT_TRUE(!is_refcounted_)) {
+      return;
+    }
   }
 
   if (ABSL_PREDICT_FALSE(count == 0)) {
