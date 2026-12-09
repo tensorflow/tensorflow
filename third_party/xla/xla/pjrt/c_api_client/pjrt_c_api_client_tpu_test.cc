@@ -504,7 +504,7 @@ TEST(PjRtCApiClientTpuTest, LoadSameExecutableTwice) {
                           ParseMlirModuleString(kProgram, *context));
   CompileOptions options;
   TF_ASSERT_OK_AND_ASSIGN(
-      const std::shared_ptr<PjRtExecutable> executable,
+      const PjRtExecutableRef executable,
       client->Compile(
           xla::MaybeOwningMlirModule(std::move(context), std::move(module)),
           options));

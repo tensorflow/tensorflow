@@ -379,7 +379,7 @@ struct ExecuteOptions {
 };
 
 class PjRtExecutable;
-using PjRtExecutableRef = std::unique_ptr<PjRtExecutable>;
+using PjRtExecutableRef = std::shared_ptr<PjRtExecutable>;
 
 class PjRtExecutable {
  public:

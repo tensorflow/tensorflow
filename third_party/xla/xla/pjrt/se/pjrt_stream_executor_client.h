@@ -279,7 +279,7 @@ class PjRtStreamExecutorRawClient : public PjRtRawClient {
   }
 
   tsl::AsyncValueRef<PjRtExecutable> ToAsyncExecutable(
-      std::shared_ptr<PjRtExecutable> executable) const override;
+      PjRtExecutableRef executable) const override;
 
   std::pair<tsl::AsyncValueRef<PjRtExecutable>,
             PjRtFulfillAsyncExecutableCallback>

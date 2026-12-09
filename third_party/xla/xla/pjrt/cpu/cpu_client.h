@@ -195,7 +195,7 @@ class PjRtCpuRawClient : public PjRtRawClient {
       int process_index, CompileOptions&& options);
 
   tsl::AsyncValueRef<PjRtExecutable> ToAsyncExecutable(
-      std::shared_ptr<PjRtExecutable> executable) const override;
+      PjRtExecutableRef executable) const override;
 
   std::pair<tsl::AsyncValueRef<PjRtExecutable>,
             PjRtFulfillAsyncExecutableCallback>

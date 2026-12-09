@@ -801,7 +801,7 @@ PjRtCpuExecutable::Deserialize(riegeli::Any<riegeli::Reader*> reader,
 }
 
 tsl::AsyncValueRef<PjRtExecutable> PjRtCpuRawClient::ToAsyncExecutable(
-    std::shared_ptr<PjRtExecutable> executable) const {
+    PjRtExecutableRef executable) const {
   return tsl::MakeAvailableAsyncValueRef(
       std::static_pointer_cast<PjRtCpuExecutable>(executable));
 }

@@ -844,7 +844,7 @@ TEST(PjRtCApiClientTest, LoadSameExecutableTwice) {
   ASSERT_OK_AND_ASSIGN(mlir::OwningOpRef<mlir::ModuleOp> module,
                        ParseMlirModuleString(kProgram, *context));
   CompileOptions options;
-  ASSERT_OK_AND_ASSIGN(const std::shared_ptr<PjRtExecutable> executable,
+  ASSERT_OK_AND_ASSIGN(const PjRtExecutableRef executable,
                        client->Compile(MaybeOwningMlirModule(std::move(context),
                                                              std::move(module)),
                                        options));

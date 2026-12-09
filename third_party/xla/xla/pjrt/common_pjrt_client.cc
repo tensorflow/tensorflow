@@ -982,7 +982,7 @@ CommonPjRtClient::CompileAndLoad(MaybeOwningMlirModule module,
       -> absl::StatusOr<tsl::AsyncValueRef<PjRtExecutable>> {
     tsl::profiler::TraceMe trace("CommonPjRtClient::CompileAndLoadAsync");
     ABSL_ASSIGN_OR_RETURN(
-        std::shared_ptr<PjRtExecutable> executable,
+        PjRtExecutableRef executable,
         PjRtCompile(options, std::move(module), *topology, /*client=*/this));
 
     tsl::profiler::TraceMe trace2("CommonPjRtClient::LoadAsync");
@@ -1084,8 +1084,7 @@ CommonPjRtClient::LoadSerializedExecutable(
 }
 
 absl::StatusOr<std::unique_ptr<PjRtLoadedExecutable>> CommonPjRtClient::Load(
-    std::shared_ptr<PjRtExecutable> executable,
-    const LoadOptions& load_options) {
+    PjRtExecutableRef executable, const LoadOptions& load_options) {
   auto loaded_executable =
       LoadInternal(std::move(executable), load_options, /*dump=*/false);
   raw_client()->RecordMemoryStats();
@@ -1159,7 +1158,7 @@ absl::Status CommonPjRtClient::ResolveAddressableDevices(
 }
 
 absl::StatusOr<std::unique_ptr<PjRtLoadedExecutable>>
-CommonPjRtClient::LoadInternal(std::shared_ptr<PjRtExecutable> executable,
+CommonPjRtClient::LoadInternal(PjRtExecutableRef executable,
                                const LoadOptions& load_options, bool dump) {
   ABSL_ASSIGN_OR_RETURN(CompileOptions compile_options,
                    executable->GetCompileOptions());
@@ -1173,8 +1172,7 @@ CommonPjRtClient::LoadInternal(std::shared_ptr<PjRtExecutable> executable,
 
 absl::StatusOr<std::unique_ptr<PjRtLoadedExecutable>>
 CommonPjRtClient::LoadInternal(
-    std::shared_ptr<PjRtExecutable> executable,
-    CompileOptions&& compile_options,
+    PjRtExecutableRef executable, CompileOptions&& compile_options,
     std::shared_ptr<DeviceAssignment> device_assignment,
     const LoadOptions& load_options, bool dump) {
   tsl::profiler::TraceMe traceme("CommonPjRtClient::Load");

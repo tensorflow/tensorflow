@@ -443,8 +443,7 @@ class InterpreterClient final : public PjRtClient {
       MaybeOwningMlirModule module, CompileOptions options) override;
 
   absl::StatusOr<std::unique_ptr<PjRtLoadedExecutable>> Load(
-      std::shared_ptr<PjRtExecutable> executable,
-      const LoadOptions& load_options) override;
+      PjRtExecutableRef executable, const LoadOptions& load_options) override;
 
   absl::StatusOr<PjRtExecutableRef> DeserializeExecutable(
       absl::string_view serialized,

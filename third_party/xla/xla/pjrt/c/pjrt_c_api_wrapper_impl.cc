@@ -3812,8 +3812,7 @@ PJRT_Client::PJRT_Client(const PJRT_Api* api,
       client(std::move(cpp_client)),
       topology(pjrt::GetStatusOrTopologyDescription(*client)) {}
 
-PJRT_Executable::PJRT_Executable(
-    std::shared_ptr<xla::PjRtExecutable> shared_executable)
+PJRT_Executable::PJRT_Executable(xla::PjRtExecutableRef shared_executable)
     : shared_executable(std::move(shared_executable)),
       fingerprint(this->shared_executable->FingerprintExecutable()) {
   executable = this->shared_executable.get();

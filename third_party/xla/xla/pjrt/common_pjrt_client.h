@@ -883,8 +883,7 @@ class CommonPjRtClient : public PjRtClient {
                            const LoadOptions& load_options) override;
 
   absl::StatusOr<std::unique_ptr<PjRtLoadedExecutable>> Load(
-      std::shared_ptr<PjRtExecutable> executable,
-      const LoadOptions& load_options) override;
+      PjRtExecutableRef executable, const LoadOptions& load_options) override;
 
   absl::Status ResolveAddressableDevices(
       PjRtExecutable* executable, const CompileOptions& compile_options,
@@ -900,14 +899,12 @@ class CommonPjRtClient : public PjRtClient {
 
  protected:
   absl::StatusOr<std::unique_ptr<PjRtLoadedExecutable>> LoadInternal(
-      std::shared_ptr<PjRtExecutable> executable,
-      CompileOptions&& compile_options,
+      PjRtExecutableRef executable, CompileOptions&& compile_options,
       std::shared_ptr<DeviceAssignment> device_assignment,
       const LoadOptions& load_options, bool dump);
 
   absl::StatusOr<std::unique_ptr<PjRtLoadedExecutable>> LoadInternal(
-      std::shared_ptr<PjRtExecutable> executable,
-      const LoadOptions& load_options, bool dump);
+      PjRtExecutableRef executable, const LoadOptions& load_options, bool dump);
   // Returns the required alignment for device memory addresses when slicing.
   absl::StatusOr<size_t> GetDeviceAddressAlignment() const {
     return raw_client()->GetDeviceAddressAlignment();

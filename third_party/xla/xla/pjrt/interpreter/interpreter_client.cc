@@ -484,8 +484,7 @@ InterpreterClient::CompileAndLoad(MaybeOwningMlirModule module,
 }
 
 absl::StatusOr<std::unique_ptr<PjRtLoadedExecutable>> InterpreterClient::Load(
-    std::shared_ptr<PjRtExecutable> executable,
-    const LoadOptions& load_options) {
+    PjRtExecutableRef executable, const LoadOptions& load_options) {
   if (executable == nullptr) {
     return absl::InvalidArgumentError("executable cannot be null");
   }

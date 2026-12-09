@@ -1120,7 +1120,7 @@ PjRtRawClientInterface::RuntimeAbiVersion() const {
 }
 
 tsl::AsyncValueRef<PjRtExecutable> PjRtRawClientInterface::ToAsyncExecutable(
-    std::shared_ptr<PjRtExecutable> executable) const {
+    PjRtExecutableRef executable) const {
   if (const auto* cpp = down_cast<PjRtRawClient>()) {
     return cpp->ToAsyncExecutable(std::move(executable));
   }

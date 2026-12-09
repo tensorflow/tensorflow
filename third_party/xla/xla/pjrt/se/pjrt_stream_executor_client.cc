@@ -2184,7 +2184,7 @@ PjRtStreamExecutorRawClient::MakeLoadState(const LoadOptions& load_options) {
 
 tsl::AsyncValueRef<PjRtExecutable>
 PjRtStreamExecutorRawClient::ToAsyncExecutable(
-    std::shared_ptr<PjRtExecutable> executable) const {
+    PjRtExecutableRef executable) const {
   return tsl::MakeAvailableAsyncValueRef(
       std::static_pointer_cast<StreamExecutorExecutable>(executable));
 }

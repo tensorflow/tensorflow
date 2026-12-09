@@ -918,8 +918,7 @@ PjRtCApiClient::LoadSerializedExecutable(absl::string_view serialized,
 
 ABSL_ATTRIBUTE_NO_SANITIZE_CFI
 absl::StatusOr<std::unique_ptr<PjRtLoadedExecutable>> PjRtCApiClient::Load(
-    std::shared_ptr<PjRtExecutable> executable,
-    const LoadOptions& load_options) {
+    PjRtExecutableRef executable, const LoadOptions& load_options) {
   if (pjrt_c_api()->PJRT_Client_Load == nullptr) {
     return absl::UnimplementedError(
         "PJRT_Client_Load not available in this version of "

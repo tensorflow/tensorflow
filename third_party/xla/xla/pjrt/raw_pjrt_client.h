@@ -346,7 +346,7 @@ class PjRtRawClientInterface : public PJRT_RawClient {
       const;
 
   tsl::AsyncValueRef<PjRtExecutable> ToAsyncExecutable(
-      std::shared_ptr<PjRtExecutable> executable) const;
+      PjRtExecutableRef executable) const;
 
   std::pair<tsl::AsyncValueRef<PjRtExecutable>,
             PjRtFulfillAsyncExecutableCallback>
@@ -567,7 +567,7 @@ class PjRtRawClient : public PjRtRawClientInterface {
   }
 
   virtual tsl::AsyncValueRef<PjRtExecutable> ToAsyncExecutable(
-      std::shared_ptr<PjRtExecutable> executable) const = 0;
+      PjRtExecutableRef executable) const = 0;
 
   using PjRtFulfillAsyncExecutableCallback =
       PjRtRawClientInterface::PjRtFulfillAsyncExecutableCallback;
