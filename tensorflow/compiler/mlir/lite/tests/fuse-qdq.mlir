@@ -988,3 +988,150 @@ func.func @DrqFullyConnectedF16NotQuantized(%arg0: tensor<1x4xf16>) -> tensor<1x
   %fc = "tfl.fully_connected"(%x, %w_dq, %none) <{fused_activation_function = "NONE", keep_num_dims = false, weights_format = "DEFAULT"}> : (tensor<1x4xf16>, tensor<2x4xf16>, none) -> tensor<1x2xf16>
   func.return %fc : tensor<1x2xf16>
 }
+
+// -----
+
+// Constant `tfl.blockwise_dequantize` expert weight operands at indices {3, 5, 7}
+// on a >= 10-input quantized `tfl.custom "moe"` with `"weight_type": "int2"`
+// fold atomically into `!tfl.blockwise_quant` `tfl.pseudo_qconst` constants.
+// A shared `tfl.blockwise_dequantize` feeding multiple weight operands reuses
+// a single `tfl.pseudo_qconst`, and non-weight operands (e.g. index 9) are not
+// folded.
+// CHECK-LABEL: FoldBlockwiseWeightsIntoCustomMoe
+func.func @FoldBlockwiseWeightsIntoCustomMoe(
+    %arg0: tensor<1x4xf32>, %arg1: tensor<1x1xf32>, %arg2: tensor<1x1xi32>) -> tensor<1x4xf32> {
+  // CHECK: %[[Q_W1:.*]] = "tfl.pseudo_qconst"() <{qtype = tensor<2x4x!tfl.blockwise_quant<i2 -> f32, block_shape = [2, 4], scales = dense<1.000000e+00> : tensor<1x1xf32>, zero_points = dense<-5.000000e-01> : tensor<1x1xf32>>>
+  // CHECK: %[[Q_W2:.*]] = "tfl.pseudo_qconst"() <{qtype = tensor<2x4x!tfl.blockwise_quant<i2 -> f32, block_shape = [2, 4], scales = dense<2.000000e+00> : tensor<1x1xf32>, zero_points = dense<-5.000000e-01> : tensor<1x1xf32>>>
+  // CHECK-NOT: tfl.pseudo_qconst
+  // CHECK: %[[NON_W_DQ:.*]] = "tfl.blockwise_dequantize"
+  // CHECK-NOT: tfl.blockwise_dequantize
+  // CHECK: %[[OUT:.*]] = "tfl.custom"(%arg0, %arg1, %arg2, %[[Q_W1]], %{{.*}}, %[[Q_W1]], %{{.*}}, %[[Q_W2]], %{{.*}}, %[[NON_W_DQ]]) <{custom_code = "moe", custom_option = #tfl<const_bytes : "0x7765696768745F747970650004696E74320001130101010A14022401">}> : (tensor<1x4xf32>, tensor<1x1xf32>, tensor<1x1xi32>, tensor<2x4x!tfl.blockwise_quant<{{.*}}>>, tensor<1x1xf32>, tensor<2x4x!tfl.blockwise_quant<{{.*}}>>, tensor<1x1xf32>, tensor<2x4x!tfl.blockwise_quant<{{.*}}>>, tensor<1x1xf32>, tensor<2x4xf32>) -> tensor<1x4xf32>
+  // CHECK: return %[[OUT]]
+  %w = "tfl.pseudo_const"() {value = dense<[[-2, -1, 0, 1], [1, 0, -1, -2]]> : tensor<2x4xi2>} : () -> tensor<2x4xi2>
+  %scales1 = "tfl.pseudo_const"() {value = dense<1.0> : tensor<1x1xf32>} : () -> tensor<1x1xf32>
+  %scales2 = "tfl.pseudo_const"() {value = dense<2.0> : tensor<1x1xf32>} : () -> tensor<1x1xf32>
+  %zp = "tfl.pseudo_const"() {value = dense<-0.5> : tensor<1x1xf32>} : () -> tensor<1x1xf32>
+  %w_dq1 = "tfl.blockwise_dequantize"(%w, %scales1, %zp) {block_shape = [2, 4], symmetric = false} : (tensor<2x4xi2>, tensor<1x1xf32>, tensor<1x1xf32>) -> tensor<2x4xf32>
+  %w_dq2 = "tfl.blockwise_dequantize"(%w, %scales2, %zp) {block_shape = [2, 4], symmetric = false} : (tensor<2x4xi2>, tensor<1x1xf32>, tensor<1x1xf32>) -> tensor<2x4xf32>
+  %non_w_dq = "tfl.blockwise_dequantize"(%w, %scales1, %zp) {block_shape = [2, 4], symmetric = false} : (tensor<2x4xi2>, tensor<1x1xf32>, tensor<1x1xf32>) -> tensor<2x4xf32>
+  // custom_option = FlexBuffers({"weight_type": "int2"})
+  %out = "tfl.custom"(%arg0, %arg1, %arg2, %w_dq1, %scales1, %w_dq1, %scales1, %w_dq2, %scales2, %non_w_dq) {custom_code = "moe", custom_option = #tfl<const_bytes : "0x7765696768745F747970650004696E74320001130101010A14022401">} : (tensor<1x4xf32>, tensor<1x1xf32>, tensor<1x1xi32>, tensor<2x4xf32>, tensor<1x1xf32>, tensor<2x4xf32>, tensor<1x1xf32>, tensor<2x4xf32>, tensor<1x1xf32>, tensor<2x4xf32>) -> tensor<1x4xf32>
+  func.return %out : tensor<1x4xf32>
+}
+
+// -----
+
+// `tfl.custom "moe"` with `"weight_type": "fp32"` does not fold blockwise
+// weights into quantized constants.
+// CHECK-LABEL: NotFoldBlockwiseWeightsIntoCustomMoeFp32
+func.func @NotFoldBlockwiseWeightsIntoCustomMoeFp32(
+    %arg0: tensor<1x4xf32>, %arg1: tensor<1x1xf32>, %arg2: tensor<1x1xi32>) -> tensor<1x4xf32> {
+  // CHECK-NOT: tfl.pseudo_qconst
+  // CHECK: %[[W_DQ:.*]] = "tfl.blockwise_dequantize"
+  // CHECK: %[[OUT:.*]] = "tfl.custom"(%arg0, %arg1, %arg2, %[[W_DQ]], %{{.*}}, %[[W_DQ]], %{{.*}}, %[[W_DQ]], %{{.*}}, %{{.*}}) <{custom_code = "moe", custom_option = #tfl<const_bytes : "0x7765696768745F747970650004667033320001130101010A14022401">}>
+  // CHECK: return %[[OUT]]
+  %w = "tfl.pseudo_const"() {value = dense<[[-2, -1, 0, 1], [1, 0, -1, -2]]> : tensor<2x4xi2>} : () -> tensor<2x4xi2>
+  %scales = "tfl.pseudo_const"() {value = dense<1.0> : tensor<1x1xf32>} : () -> tensor<1x1xf32>
+  %zp = "tfl.pseudo_const"() {value = dense<-0.5> : tensor<1x1xf32>} : () -> tensor<1x1xf32>
+  %w_dq = "tfl.blockwise_dequantize"(%w, %scales, %zp) {block_shape = [2, 4], symmetric = false} : (tensor<2x4xi2>, tensor<1x1xf32>, tensor<1x1xf32>) -> tensor<2x4xf32>
+  // custom_option = FlexBuffers({"weight_type": "fp32"})
+  %out = "tfl.custom"(%arg0, %arg1, %arg2, %w_dq, %scales, %w_dq, %scales, %w_dq, %scales, %scales) {custom_code = "moe", custom_option = #tfl<const_bytes : "0x7765696768745F747970650004667033320001130101010A14022401">} : (tensor<1x4xf32>, tensor<1x1xf32>, tensor<1x1xi32>, tensor<2x4xf32>, tensor<1x1xf32>, tensor<2x4xf32>, tensor<1x1xf32>, tensor<2x4xf32>, tensor<1x1xf32>, tensor<1x1xf32>) -> tensor<1x4xf32>
+  func.return %out : tensor<1x4xf32>
+}
+
+// -----
+
+// `tfl.custom "moe"` does not fold when `"weight_type"` (`"int4"`) does not
+// match the `tfl.blockwise_dequantize` storage bit width (`i2`).
+// CHECK-LABEL: NotFoldBlockwiseWeightsIntoCustomMoeWeightTypeMismatch
+func.func @NotFoldBlockwiseWeightsIntoCustomMoeWeightTypeMismatch(
+    %arg0: tensor<1x4xf32>, %arg1: tensor<1x1xf32>, %arg2: tensor<1x1xi32>) -> tensor<1x4xf32> {
+  // CHECK-NOT: tfl.pseudo_qconst
+  // CHECK: %[[W_DQ:.*]] = "tfl.blockwise_dequantize"
+  // CHECK: %[[OUT:.*]] = "tfl.custom"(%arg0, %arg1, %arg2, %[[W_DQ]], %{{.*}}, %[[W_DQ]], %{{.*}}, %[[W_DQ]], %{{.*}}, %{{.*}}) <{custom_code = "moe", custom_option = #tfl<const_bytes : "0x7765696768745F747970650004696E74340001130101010A14022401">}>
+  // CHECK: return %[[OUT]]
+  %w = "tfl.pseudo_const"() {value = dense<[[-2, -1, 0, 1], [1, 0, -1, -2]]> : tensor<2x4xi2>} : () -> tensor<2x4xi2>
+  %scales = "tfl.pseudo_const"() {value = dense<1.0> : tensor<1x1xf32>} : () -> tensor<1x1xf32>
+  %zp = "tfl.pseudo_const"() {value = dense<-0.5> : tensor<1x1xf32>} : () -> tensor<1x1xf32>
+  %w_dq = "tfl.blockwise_dequantize"(%w, %scales, %zp) {block_shape = [2, 4], symmetric = false} : (tensor<2x4xi2>, tensor<1x1xf32>, tensor<1x1xf32>) -> tensor<2x4xf32>
+  // custom_option = FlexBuffers({"weight_type": "int4"})
+  %out = "tfl.custom"(%arg0, %arg1, %arg2, %w_dq, %scales, %w_dq, %scales, %w_dq, %scales, %scales) {custom_code = "moe", custom_option = #tfl<const_bytes : "0x7765696768745F747970650004696E74340001130101010A14022401">} : (tensor<1x4xf32>, tensor<1x1xf32>, tensor<1x1xi32>, tensor<2x4xf32>, tensor<1x1xf32>, tensor<2x4xf32>, tensor<1x1xf32>, tensor<2x4xf32>, tensor<1x1xf32>, tensor<1x1xf32>) -> tensor<1x4xf32>
+  func.return %out : tensor<1x4xf32>
+}
+
+// -----
+
+// `tfl.custom "moe"` validates all three expert weight operands {3, 5, 7}
+// atomically: if one is not a foldable `tfl.blockwise_dequantize`, none are
+// folded.
+// CHECK-LABEL: NotFoldBlockwiseWeightsIntoCustomMoePartial
+func.func @NotFoldBlockwiseWeightsIntoCustomMoePartial(
+    %arg0: tensor<1x4xf32>, %arg1: tensor<1x1xf32>, %arg2: tensor<1x1xi32>,
+    %arg3: tensor<2x4xf32>) -> tensor<1x4xf32> {
+  // CHECK-NOT: tfl.pseudo_qconst
+  // CHECK: %[[W_DQ:.*]] = "tfl.blockwise_dequantize"
+  // CHECK: %[[OUT:.*]] = "tfl.custom"(%arg0, %arg1, %arg2, %[[W_DQ]], %{{.*}}, %[[W_DQ]], %{{.*}}, %arg3, %{{.*}}, %{{.*}}) <{custom_code = "moe", custom_option = #tfl<const_bytes : "0x7765696768745F747970650004696E74320001130101010A14022401">}>
+  // CHECK: return %[[OUT]]
+  %w = "tfl.pseudo_const"() {value = dense<[[-2, -1, 0, 1], [1, 0, -1, -2]]> : tensor<2x4xi2>} : () -> tensor<2x4xi2>
+  %scales = "tfl.pseudo_const"() {value = dense<1.0> : tensor<1x1xf32>} : () -> tensor<1x1xf32>
+  %zp = "tfl.pseudo_const"() {value = dense<-0.5> : tensor<1x1xf32>} : () -> tensor<1x1xf32>
+  %w_dq = "tfl.blockwise_dequantize"(%w, %scales, %zp) {block_shape = [2, 4], symmetric = false} : (tensor<2x4xi2>, tensor<1x1xf32>, tensor<1x1xf32>) -> tensor<2x4xf32>
+  %out = "tfl.custom"(%arg0, %arg1, %arg2, %w_dq, %scales, %w_dq, %scales, %arg3, %scales, %scales) {custom_code = "moe", custom_option = #tfl<const_bytes : "0x7765696768745F747970650004696E74320001130101010A14022401">} : (tensor<1x4xf32>, tensor<1x1xf32>, tensor<1x1xi32>, tensor<2x4xf32>, tensor<1x1xf32>, tensor<2x4xf32>, tensor<1x1xf32>, tensor<2x4xf32>, tensor<1x1xf32>, tensor<1x1xf32>) -> tensor<1x4xf32>
+  func.return %out : tensor<1x4xf32>
+}
+
+// -----
+
+// Non-`"moe"` `tfl.custom` ops do not fold `tfl.blockwise_dequantize` operands.
+// CHECK-LABEL: NotFoldBlockwiseWeightsIntoNonMoeCustomOp
+func.func @NotFoldBlockwiseWeightsIntoNonMoeCustomOp(
+    %arg0: tensor<1x4xf32>, %arg1: tensor<1x1xf32>, %arg2: tensor<1x1xi32>) -> tensor<1x4xf32> {
+  // CHECK-NOT: tfl.pseudo_qconst
+  // CHECK: %[[W_DQ:.*]] = "tfl.blockwise_dequantize"
+  // CHECK: %[[OUT:.*]] = "tfl.custom"(%arg0, %arg1, %arg2, %[[W_DQ]], %{{.*}}, %[[W_DQ]], %{{.*}}, %[[W_DQ]], %{{.*}}, %{{.*}}) <{custom_code = "other_custom", custom_option = #tfl<const_bytes : "0x7765696768745F747970650004696E74320001130101010A14022401">}>
+  // CHECK: return %[[OUT]]
+  %w = "tfl.pseudo_const"() {value = dense<[[-2, -1, 0, 1], [1, 0, -1, -2]]> : tensor<2x4xi2>} : () -> tensor<2x4xi2>
+  %scales = "tfl.pseudo_const"() {value = dense<1.0> : tensor<1x1xf32>} : () -> tensor<1x1xf32>
+  %zp = "tfl.pseudo_const"() {value = dense<-0.5> : tensor<1x1xf32>} : () -> tensor<1x1xf32>
+  %w_dq = "tfl.blockwise_dequantize"(%w, %scales, %zp) {block_shape = [2, 4], symmetric = false} : (tensor<2x4xi2>, tensor<1x1xf32>, tensor<1x1xf32>) -> tensor<2x4xf32>
+  %out = "tfl.custom"(%arg0, %arg1, %arg2, %w_dq, %scales, %w_dq, %scales, %w_dq, %scales, %scales) {custom_code = "other_custom", custom_option = #tfl<const_bytes : "0x7765696768745F747970650004696E74320001130101010A14022401">} : (tensor<1x4xf32>, tensor<1x1xf32>, tensor<1x1xi32>, tensor<2x4xf32>, tensor<1x1xf32>, tensor<2x4xf32>, tensor<1x1xf32>, tensor<2x4xf32>, tensor<1x1xf32>, tensor<1x1xf32>) -> tensor<1x4xf32>
+  func.return %out : tensor<1x4xf32>
+}
+
+// -----
+
+// `tfl.custom "moe"` does not fold `tfl.blockwise_dequantize` with non-constant
+// scales.
+// CHECK-LABEL: NotFoldBlockwiseWeightsIntoCustomMoeNonConstantScale
+func.func @NotFoldBlockwiseWeightsIntoCustomMoeNonConstantScale(
+    %arg0: tensor<1x4xf32>, %arg1: tensor<1x1xf32>, %arg2: tensor<1x1xi32>,
+    %scales: tensor<1x1xf32>) -> tensor<1x4xf32> {
+  // CHECK-NOT: tfl.pseudo_qconst
+  // CHECK: %[[W_DQ:.*]] = "tfl.blockwise_dequantize"
+  // CHECK: %[[OUT:.*]] = "tfl.custom"(%arg0, %arg1, %arg2, %[[W_DQ]], %arg3, %[[W_DQ]], %arg3, %[[W_DQ]], %arg3, %arg3) <{custom_code = "moe", custom_option = #tfl<const_bytes : "0x7765696768745F747970650004696E74320001130101010A14022401">}>
+  // CHECK: return %[[OUT]]
+  %w = "tfl.pseudo_const"() {value = dense<[[-2, -1, 0, 1], [1, 0, -1, -2]]> : tensor<2x4xi2>} : () -> tensor<2x4xi2>
+  %zp = "tfl.pseudo_const"() {value = dense<-0.5> : tensor<1x1xf32>} : () -> tensor<1x1xf32>
+  %w_dq = "tfl.blockwise_dequantize"(%w, %scales, %zp) {block_shape = [2, 4], symmetric = false} : (tensor<2x4xi2>, tensor<1x1xf32>, tensor<1x1xf32>) -> tensor<2x4xf32>
+  %out = "tfl.custom"(%arg0, %arg1, %arg2, %w_dq, %scales, %w_dq, %scales, %w_dq, %scales, %scales) {custom_code = "moe", custom_option = #tfl<const_bytes : "0x7765696768745F747970650004696E74320001130101010A14022401">} : (tensor<1x4xf32>, tensor<1x1xf32>, tensor<1x1xi32>, tensor<2x4xf32>, tensor<1x1xf32>, tensor<2x4xf32>, tensor<1x1xf32>, tensor<2x4xf32>, tensor<1x1xf32>, tensor<1x1xf32>) -> tensor<1x4xf32>
+  func.return %out : tensor<1x4xf32>
+}
+
+// -----
+
+// `tfl.custom "moe"` does not fold `tfl.blockwise_dequantize` with non-constant
+// zero points.
+// CHECK-LABEL: NotFoldBlockwiseWeightsIntoCustomMoeNonConstantZeroPoint
+func.func @NotFoldBlockwiseWeightsIntoCustomMoeNonConstantZeroPoint(
+    %arg0: tensor<1x4xf32>, %arg1: tensor<1x1xf32>, %arg2: tensor<1x1xi32>,
+    %zp: tensor<1x1xf32>) -> tensor<1x4xf32> {
+  // CHECK-NOT: tfl.pseudo_qconst
+  // CHECK: %[[W_DQ:.*]] = "tfl.blockwise_dequantize"
+  // CHECK: %[[OUT:.*]] = "tfl.custom"(%arg0, %arg1, %arg2, %[[W_DQ]], %{{.*}}, %[[W_DQ]], %{{.*}}, %[[W_DQ]], %{{.*}}, %{{.*}}) <{custom_code = "moe", custom_option = #tfl<const_bytes : "0x7765696768745F747970650004696E74320001130101010A14022401">}>
+  // CHECK: return %[[OUT]]
+  %w = "tfl.pseudo_const"() {value = dense<[[-2, -1, 0, 1], [1, 0, -1, -2]]> : tensor<2x4xi2>} : () -> tensor<2x4xi2>
+  %scales = "tfl.pseudo_const"() {value = dense<1.0> : tensor<1x1xf32>} : () -> tensor<1x1xf32>
+  %w_dq = "tfl.blockwise_dequantize"(%w, %scales, %zp) {block_shape = [2, 4], symmetric = false} : (tensor<2x4xi2>, tensor<1x1xf32>, tensor<1x1xf32>) -> tensor<2x4xf32>
+  %out = "tfl.custom"(%arg0, %arg1, %arg2, %w_dq, %scales, %w_dq, %scales, %w_dq, %scales, %scales) {custom_code = "moe", custom_option = #tfl<const_bytes : "0x7765696768745F747970650004696E74320001130101010A14022401">} : (tensor<1x4xf32>, tensor<1x1xf32>, tensor<1x1xi32>, tensor<2x4xf32>, tensor<1x1xf32>, tensor<2x4xf32>, tensor<1x1xf32>, tensor<2x4xf32>, tensor<1x1xf32>, tensor<1x1xf32>) -> tensor<1x4xf32>
+  func.return %out : tensor<1x4xf32>
+}

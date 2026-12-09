@@ -15,17 +15,21 @@ limitations under the License.
 
 // This pass fuses Q and DQ ops and creates quantized kernels.
 
+#include <array>
 #include <cstdint>
 #include <iterator>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 
 #include "absl/base/no_destructor.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/log/check.h"
+#include "flatbuffers/flexbuffers.h"  // from @flatbuffers
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/StringRef.h"
 #include "llvm/Support/Casting.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"  // from @llvm-project
 #include "mlir/IR/Builders.h"  // from @llvm-project
@@ -67,6 +71,55 @@ namespace {
 //===----------------------------------------------------------------------===//
 // Helper Functions
 //===----------------------------------------------------------------------===//
+
+// `tfl.custom` op codes allowed to fold constant `tfl.blockwise_dequantize`
+// weight operands directly into `!tfl.blockwise_quant` `tfl.pseudo_qconst`
+// inputs (eliminating a stray `DEQUANTIZE` op in front of the custom op).
+constexpr std::array<llvm::StringLiteral, 1> kBlockwiseWeightFoldCustomOps = {
+    "moe",
+};
+
+// Quantized `tfl.custom "moe"` (`weight_type` in {"int2", "int4", "int8"}) uses
+// the >= 10-input ABI layout:
+//   0: input, 1: topk_weights, 2: topk_indices,
+//   3: gate_weight, 4: gate_scale,
+//   5: ff1_weight, 6: ff1_scale,
+//   7: linear_weight, 8: linear_scale,
+//   9: per_expert_scale, [10: hidden_rot_q2, 11: hidden_rot_q1].
+// Only the three expert weight tensors at indices {3, 5, 7} are folded.
+constexpr unsigned kMoeQuantizedMinNumOperands = 10;
+constexpr std::array<unsigned, 3> kMoeQuantizedWeightOperandIndices = {3, 5, 7};
+
+// Parses `op.getCustomOption()` as a FlexBuffers map and returns the expected
+// integer storage bit width for `"weight_type"` (`"int2"` -> 2, `"int4"` -> 4,
+// `"int8"` -> 8). Returns `std::nullopt` for `"fp32"`, missing, malformed, or
+// unsupported options.
+std::optional<unsigned> GetMoeExpectedWeightBitWidth(TFL::CustomOp op) {
+  llvm::StringRef custom_option = op.getCustomOption().getValue();
+  if (custom_option.empty()) {
+    return std::nullopt;
+  }
+  const auto* data = reinterpret_cast<const uint8_t*>(custom_option.data());
+  if (!flexbuffers::VerifyBuffer(data, custom_option.size())) {
+    return std::nullopt;
+  }
+  flexbuffers::Reference root =
+      flexbuffers::GetRoot(data, custom_option.size());
+  if (!root.IsMap()) {
+    return std::nullopt;
+  }
+  flexbuffers::Reference weight_type_ref = root.AsMap()["weight_type"];
+  if (!weight_type_ref.IsString()) {
+    return std::nullopt;
+  }
+  flexbuffers::String weight_type_str = weight_type_ref.AsString();
+  llvm::StringRef weight_type(weight_type_str.c_str(),
+                              weight_type_str.length());
+  if (weight_type == "int2") return 2;
+  if (weight_type == "int4") return 4;
+  if (weight_type == "int8") return 8;
+  return std::nullopt;
+}
 
 enum QuantizationTrait { kFullQuantization, kDynamicRangeQuantization };
 
@@ -657,6 +710,93 @@ class FoldBlockwiseTableIntoEmbeddingLookup
   }
 };
 
+// Folds foldable constant `tfl.blockwise_dequantize` expert weight operands
+// (indices {3, 5, 7} in the >= 10-input quantized `tfl.custom "moe"` ABI)
+// atomically into `tfl.pseudo_qconst` (`!tfl.blockwise_quant<...>`) inputs when
+// `custom_option["weight_type"]` declares a matching quantized weight type
+// (`"int2"`, `"int4"`, or `"int8"`). This lets delegates consume `kTfLiteInt2`
+// + `kTfLiteBlockwiseQuantizationV2` (e.g. centered int2 with a constant
+// `FLOAT32 -0.5f` zero-point tensor) directly without leaving a `DEQUANTIZE`
+// op in front of the custom op, aligning MoE `cint2` with linear `cint2`.
+//
+// Transformation:
+//   Before:
+//     %w_f = tfl.blockwise_dequantize(%w_raw, %scales, %zp) : tensor<...xf32>
+//     %out = tfl.custom(%src, %top_w, %top_idx, %w_f, %s, ...)
+//            {custom_code = "moe", custom_option = {"weight_type": "int2"}}
+//   After:
+//     %w_q = tfl.pseudo_qconst : tensor<...x!tfl.blockwise_quant<i2:f32, ...>>
+//     %out = tfl.custom(%src, %top_w, %top_idx, %w_q, %s, ...)
+//            {custom_code = "moe", custom_option = {"weight_type": "int2"}}
+class FoldBlockwiseWeightsIntoCustomMoe
+    : public OpRewritePattern<TFL::CustomOp> {
+ public:
+  using OpRewritePattern<TFL::CustomOp>::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(TFL::CustomOp op,
+                                PatternRewriter& rewriter) const override {
+    if (!llvm::is_contained(kBlockwiseWeightFoldCustomOps,
+                            op.getCustomCode())) {
+      return rewriter.notifyMatchFailure(
+          op, "custom op not in kBlockwiseWeightFoldCustomOps");
+    }
+    if (op->getNumOperands() < kMoeQuantizedMinNumOperands) {
+      return rewriter.notifyMatchFailure(
+          op, "moe op has fewer operands than quantized ABI requires");
+    }
+    std::optional<unsigned> expected_bit_width =
+        GetMoeExpectedWeightBitWidth(op);
+    if (!expected_bit_width.has_value()) {
+      return rewriter.notifyMatchFailure(
+          op, "moe custom_option does not specify a quantized weight_type");
+    }
+
+    // Validate all three expert weight operands atomically before rewriting
+    // anything so we never produce a partially-folded or mixed-type `moe` op.
+    std::array<TFL::BlockwiseDequantizeOp,
+               kMoeQuantizedWeightOperandIndices.size()>
+        weight_deqs;
+    for (auto [i, operand_idx] :
+         llvm::enumerate(kMoeQuantizedWeightOperandIndices)) {
+      auto bw_deq = op->getOperand(operand_idx)
+                        .getDefiningOp<TFL::BlockwiseDequantizeOp>();
+      if (!bw_deq || !IsFoldableBlockwiseDequantize(bw_deq)) {
+        return rewriter.notifyMatchFailure(
+            op,
+            "moe expert weight operand is not a foldable "
+            "tfl.blockwise_dequantize");
+      }
+      ElementsAttr values = GetConstantElements(bw_deq.getInput());
+      auto storage_type = mlir::dyn_cast<IntegerType>(values.getElementType());
+      if (!storage_type || storage_type.isUnsigned() ||
+          storage_type.getWidth() != *expected_bit_width) {
+        return rewriter.notifyMatchFailure(
+            op, "moe expert weight storage type does not match weight_type");
+      }
+      weight_deqs[i] = bw_deq;
+    }
+
+    llvm::SmallDenseMap<Operation*, mlir::Value, 4> folded_weights;
+    std::array<mlir::Value, kMoeQuantizedWeightOperandIndices.size()>
+        folded_values;
+    for (auto [i, bw_deq] : llvm::enumerate(weight_deqs)) {
+      auto [it, inserted] =
+          folded_weights.try_emplace(bw_deq.getOperation(), mlir::Value());
+      if (inserted) {
+        it->second = FoldBlockwiseWeightToQConst(bw_deq, rewriter);
+      }
+      folded_values[i] = it->second;
+    }
+    rewriter.modifyOpInPlace(op, [&]() {
+      for (auto [i, operand_idx] :
+           llvm::enumerate(kMoeQuantizedWeightOperandIndices)) {
+        op->setOperand(operand_idx, folded_values[i]);
+      }
+    });
+    return success();
+  }
+};
+
 class FuseQDQ : public OpRewritePattern<mlir::TFL::DequantizeOp> {
   using OpRewritePattern<mlir::TFL::DequantizeOp>::OpRewritePattern;
 
@@ -760,11 +900,12 @@ void FuseQDQPass::runOnOperation() {
   mlir::ModuleOp module = getOperation();
 
   RewritePatternSet patterns(ctx);
-  patterns.add<FuseQDQ, FuseDrqBlockwiseFullyConnected, PushForwardDrqFQ,
-               RemoveUnusedFQ, RemoveUnusedCustomCallFQ,
-               FixFullyConnectedKeepNumDims,
-               FoldBlockwiseTableIntoEmbeddingLookup, QuantizeConstPattern,
-               FuseDqQToRequant, FuseQQToRequant, RemoveNoOpQ>(ctx);
+  patterns
+      .add<FuseQDQ, FuseDrqBlockwiseFullyConnected, PushForwardDrqFQ,
+           RemoveUnusedFQ, RemoveUnusedCustomCallFQ,
+           FixFullyConnectedKeepNumDims, FoldBlockwiseTableIntoEmbeddingLookup,
+           FoldBlockwiseWeightsIntoCustomMoe, QuantizeConstPattern,
+           FuseDqQToRequant, FuseQQToRequant, RemoveNoOpQ>(ctx);
 
   // Configure the greedy pattern rewrite driver.
   GreedyRewriteConfig greedy_config;
