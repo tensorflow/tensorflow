@@ -19,11 +19,13 @@ limitations under the License.
 #include <gtest/gtest.h>
 #include "absl/status/status_matchers.h"
 #include "absl/strings/substitute.h"
+#include "xla/backends/core/autotuner/backends.pb.h"
 #include "xla/backends/gpu/tests/gpu_pjrt_codegen_test.h"
 #include "xla/debug_options_flags.h"
 #include "xla/service/hlo_module_config.h"
 #include "xla/stream_executor/device_description.h"
 #include "xla/stream_executor/semantic_version.h"
+#include "xla/xla.pb.h"
 
 namespace xla {
 namespace gpu {
@@ -145,6 +147,10 @@ TEST_F(GpuUnrollingTest, UnrollMultiOutputFusion) {
   // Disable layout assignment for this test.  Layout assignment does not expect
   // fusions to be present, and so it does the wrong thing.
   debug_options.add_xla_disable_hlo_passes("layout-assignment");
+  // Force the native loop emitter to verify its unrolling IR.
+  debug_options.clear_xla_config_assigner_backends();
+  debug_options.add_xla_config_assigner_backends(
+      autotuner::Backend::NATIVE_EMITTER);
   config.set_debug_options(debug_options);
 
   const char* const kMultiOutputFusionModule = R"(

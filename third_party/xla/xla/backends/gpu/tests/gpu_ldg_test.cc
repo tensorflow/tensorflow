@@ -23,6 +23,7 @@ limitations under the License.
 #include <gtest/gtest.h>
 #include "absl/status/statusor.h"
 #include "absl/strings/substitute.h"
+#include "xla/backends/core/autotuner/backends.pb.h"
 #include "xla/backends/gpu/tests/gpu_pjrt_codegen_test.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
@@ -87,6 +88,12 @@ TEST_F(GpuLdgTest, LdgForNonParamRead) {
   std::unique_ptr<HloComputation> computation = builder.Build();
 
   auto hlo_module = CreateNewVerifiedModule();
+  // Force the native emitter to verify LLVM ld.global.nc emission.
+  DebugOptions& debug_options =
+      hlo_module->mutable_config().mutable_debug_options();
+  debug_options.clear_xla_config_assigner_backends();
+  debug_options.add_xla_config_assigner_backends(
+      autotuner::Backend::NATIVE_EMITTER);
   hlo_module->AddEntryComputation(std::move(computation));
 
   CompileAndOptionallyVerifyPtx(std::move(hlo_module), R"(
