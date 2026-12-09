@@ -2471,11 +2471,14 @@ absl::StatusOr<Tiles> PropagateTilesToInputs(
     }
     return operand_tiles;
   }
-  if (output_tiles.size() != 1) {
+  const int64_t num_tiles =
+      HasUniformOutputTiles(hlo) ? hlo.shape().tuple_shapes().size() : 1;
+  if (output_tiles.size() != num_tiles) {
     return absl::InvalidArgumentError(
-        absl::StrCat("Expected a single output tile for ", hlo.ToString(),
-                     ", got ", output_tiles.size()));
+        absl::StrCat("Expected ", num_tiles, " output tile(s) for ",
+                     hlo.ToString(), ", got ", output_tiles.size()));
   }
+  // With uniform output tiles, all tiles are the same.
   return PropagateTileToInput(tiling_space, hlo, output_tiles[0], 0);
 }
 

@@ -135,18 +135,34 @@ class OrderedTiledHloPtrSet {
   // element was inserted.
   std::pair<TiledHloInstruction*, bool> Insert(const HloInstruction* hlo,
                                                Tile tile) {
-    return Insert(hlo, llvm::SmallVector<Tile, 2>{std::move(tile)});
+    if (!HasUniformOutputTiles(*hlo)) {
+      return Insert(hlo, llvm::SmallVector<Tile, 2>{std::move(tile)});
+    }
+    std::pair<TiledHloInstruction*, bool> result = Insert(
+        hlo,
+        llvm::SmallVector<Tile, 2>(hlo->shape().tuple_shapes().size(), tile));
+    uniform_tile_producers_.try_emplace(hlo, result.first);
+    return result;
   }
 
-  // Inserts an operand of `user` into the set. For tuple-producing operands
-  // whose outputs do not share a single tile, buffers each output's tile across
-  // its `get-tuple-element` users and only marks the producer as newly inserted
-  // once all outputs have been tiled.
+  // Inserts an operand of `user` into the set.
+  //
+  // An operand with uniform output tiles (see `HasUniformOutputTiles`) is
+  // inserted on the first visit with one copy of `tile` per output. Later
+  // `get-tuple-element` users reuse it and have to ask for the same tile.
+  //
+  // For other tuple-producing operands whose outputs do not share a single
+  // tile, buffers each output's tile across its `get-tuple-element` users and
+  // only marks the producer as newly inserted once all outputs have been tiled.
   absl::StatusOr<std::pair<TiledHloInstruction*, bool>> InsertOperand(
       const HloInstruction& user, const HloInstructionAdaptor& operand_adaptor,
       Tile tile) {
     const HloInstruction* operand_hlo = &operand_adaptor.instruction();
-    if (!operand_hlo->shape().IsTuple() ||
+    if (!operand_hlo->shape().IsTuple()) {
+      return Insert(operand_hlo, std::move(tile));
+    }
+    const bool has_uniform_output_tiles = HasUniformOutputTiles(*operand_hlo);
+    if (!has_uniform_output_tiles &&
         !tile.tiling_space().HasPerOutputTiles(operand_adaptor)) {
       return Insert(operand_hlo, std::move(tile));
     }
@@ -155,6 +171,28 @@ class OrderedTiledHloPtrSet {
           "Tuple-producing instruction ", operand_hlo->name(),
           " must be consumed through get-tuple-element, but is used by ",
           user.ToString()));
+    }
+
+    if (has_uniform_output_tiles) {
+      auto it = uniform_tile_producers_.find(operand_hlo);
+      if (it == uniform_tile_producers_.end()) {
+        return Insert(operand_hlo, std::move(tile));
+      }
+      // Symbolic tiles that differ can still be equal once tile sizes are
+      // assigned, so they are only compared then. Different expressions can
+      // also describe the same tile, so they are compared again after
+      // simplification.
+      if (!tile.tiling_space().IsSymbolic() && it->second->tile() != tile) {
+        Tile existing_tile = it->second->tile();
+        existing_tile.Simplify();
+        tile.Simplify();
+        if (existing_tile != tile) {
+          return absl::FailedPreconditionError(absl::StrCat(
+              "Tiling propagation rejected for ", operand_hlo->ToString(),
+              ": The outputs are tiled with different tiles."));
+        }
+      }
+      return std::make_pair(it->second, false);
     }
 
     PendingTupleProducer& pending = pending_tuple_producers_[operand_hlo];
@@ -261,6 +299,10 @@ class OrderedTiledHloPtrSet {
   // across their `get-tuple-element` users before being finalized in the set.
   llvm::MapVector<const HloInstruction*, PendingTupleProducer>
       pending_tuple_producers_;
+
+  // The instructions with uniform output tiles in the set.
+  absl::flat_hash_map<const HloInstruction*, TiledHloInstruction*>
+      uniform_tile_producers_;
 };
 
 // Sorts tiled hlo instructions in def-before-use order, starting from

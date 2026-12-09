@@ -136,6 +136,10 @@ bool IsIndexWiseVariadic(const HloInstruction& hlo) {
          hlo.operand_count() > 1;
 }
 
+bool HasUniformOutputTiles(const HloInstruction& hlo) {
+  return hlo.opcode() == HloOpcode::kReduce && hlo.shape().IsTuple();
+}
+
 llvm::DenseMap<SymbolicExpr, SymbolicExpr> GetTileSizeReplacementMap(
     const TilingSpace& tiling_space) {
   mlir::MLIRContext* ctx = tiling_space.mlir_context();

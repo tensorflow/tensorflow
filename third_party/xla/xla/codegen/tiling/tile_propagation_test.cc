@@ -344,6 +344,52 @@ TEST_F(TilePropagationTest, CanPropagateToInputsOfVariadicAllGatherOp) {
       IsOkAndHolds(ElementsAre(operand_0_tiles[0], operand_1_tiles[0])));
 }
 
+TEST_F(TilePropagationTest, PropagateTilesToInputsForVariadicReduce) {
+  HloInstruction* root = ParseAndGetRoot(R"(
+    HloModule m
+    add_pair {
+      a = f32[] parameter(0)
+      b = s32[] parameter(1)
+      c = f32[] parameter(2)
+      d = s32[] parameter(3)
+      add_f = f32[] add(a, c)
+      add_s = s32[] add(b, d)
+      ROOT t = (f32[], s32[]) tuple(add_f, add_s)
+    }
+    ENTRY e {
+      p0 = f32[8,16] parameter(0)
+      p1 = s32[8,16] parameter(1)
+      c0 = f32[] constant(0)
+      c1 = s32[] constant(0)
+      ROOT reduce = (f32[8], s32[8]) reduce(p0, p1, c0, c1), dimensions={1},
+        to_apply=add_pair
+    }
+  )");
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<TilingSpace> tiling_space,
+      TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
+                          &mlir_context_));
+  ASSERT_OK(tiling_space->AssignTileSizes({4, 16}));
+  const Tile& root_tile = tiling_space->tiled_roots()[0];
+
+  EXPECT_THAT(PropagateTilesToInputs(*tiling_space, *root, {root_tile}),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("Expected 2 output tile(s)")));
+
+  EXPECT_THAT(
+      PropagateTilesToInputs(*tiling_space, *root, {root_tile, root_tile}),
+      IsOkAndHolds(MatchToString(R"(
+    0) (tid_0, tid_1) -> offsets [tid_0 * 4, 0]
+      sizes [4, 16] strides [1, 1] upper bounds [8, 16]
+    1) (tid_0, tid_1) -> offsets [tid_0 * 4, 0]
+      sizes [4, 16] strides [1, 1] upper bounds [8, 16]
+    2) (tid_0, tid_1)
+      -> offsets [] sizes [] strides [] upper bounds []
+    3) (tid_0, tid_1)
+      -> offsets [] sizes [] strides [] upper bounds []
+  )")));
+}
+
 TEST_F(TilePropagationTest, CanPropagateFromVariadicAllGatherToDotProducers) {
   HloInstruction* fusion = ParseAndGetRoot(R"(
     HloModule m
