@@ -30,3 +30,29 @@ func.func @iota_2d_fails() -> tensor<2x2xi32> {
   %0 = stablehlo.iota dim = 0 :  tensor<2x2xi32>
   return %0 : tensor<2x2xi32>
 }
+
+// -----
+
+xtile.entry_func @reinterpret_cast_allowed_and_rejected(
+    %arg0: memref<16xf32>, %cpx: memref<16xcomplex<f32>>, %pid: index) {
+  %ok = memref.reinterpret_cast %arg0 to offset: [%pid], sizes: [8], strides: [1] : memref<16xf32> to memref<8xf32, strided<[1], offset: ?>>
+  // expected-error @+1 {{memref.reinterpret_cast: requires static-shape non-complex ranked memref}}
+  %dyn = memref.reinterpret_cast %arg0 to offset: [0], sizes: [%pid], strides: [1] : memref<16xf32> to memref<?xf32, strided<[1], offset: 0>>
+  // expected-error @+1 {{memref.reinterpret_cast: result layout must be a contiguous permutation}}
+  %gap = memref.reinterpret_cast %arg0 to offset: [0], sizes: [8], strides: [2] : memref<16xf32> to memref<8xf32, strided<[2], offset: 0>>
+  // expected-error @+1 {{memref.reinterpret_cast: requires static-shape non-complex ranked memref}}
+  %cx = memref.reinterpret_cast %cpx to offset: [0], sizes: [8], strides: [1] : memref<16xcomplex<f32>> to memref<8xcomplex<f32>, strided<[1], offset: 0>>
+  // expected-error @+1 {{memref.alloc: unsupported MemRef op}}
+  %1 = memref.alloc() : memref<8xf32>
+  xtile.return
+}
+
+// -----
+
+xtile.entry_func @reinterpret_cast_unranked_source_fails(%arg0: memref<8xf32>, %pid: index) {
+  // expected-error @+1 {{memref.cast: unsupported MemRef op}}
+  %u = memref.cast %arg0 : memref<8xf32> to memref<*xf32>
+  // expected-error @+1 {{memref.reinterpret_cast: requires static-shape non-complex ranked memref}}
+  %0 = memref.reinterpret_cast %u to offset: [0], sizes: [8], strides: [1] : memref<*xf32> to memref<8xf32, strided<[1], offset: 0>>
+  xtile.return
+}

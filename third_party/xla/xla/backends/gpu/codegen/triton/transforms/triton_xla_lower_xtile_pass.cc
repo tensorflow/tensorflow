@@ -26,10 +26,12 @@ limitations under the License.
 #include "mlir/Conversion/LLVMCommon/MemRefBuilder.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Arith/IR/ArithAttributes.h"
+#include "mlir/Dialect/Arith/Utils/Utils.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
+#include "mlir/Dialect/Utils/StaticValueUtils.h"
 #include "mlir/IR/Attributes.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinAttributes.h"
@@ -91,10 +93,60 @@ llvm::SmallVector<mlir::Type> GetTransformedArgTypes(
   return arg_types;
 }
 
-MemrefToPtrOp CreateMemrefToPtr(mlir::OpBuilder& builder,
-                                mlir::TypedValue<mlir::MemRefType> memref) {
-  mlir::Type ptr_type = ttir::getPointerType(memref.getType().getElementType());
-  return MemrefToPtrOp::create(builder, memref.getLoc(), ptr_type, memref);
+mlir::TypedValue<mlir::MemRefType> StripViewOps(
+    mlir::TypedValue<mlir::MemRefType> memref) {
+  while (true) {
+    if (auto transpose = memref.getDefiningOp<mlir::memref::TransposeOp>()) {
+      memref = transpose.getIn();
+    } else if (auto cast =
+                   memref.getDefiningOp<mlir::memref::ReinterpretCastOp>()) {
+      auto src =
+          mlir::dyn_cast<mlir::TypedValue<mlir::MemRefType>>(cast.getSource());
+      if (!src) {
+        break;
+      }
+      memref = src;
+    } else {
+      break;
+    }
+  }
+  return memref;
+}
+
+// Returns a Triton pointer to the first element of memref. Views that only
+// change how the same bytes are read (memref.transpose,
+// memref.reinterpret_cast) become pointer moves. Example:
+// reinterpret_cast(%buf, offset: 32) becomes addptr(ptr(%buf), 32).
+mlir::Value CreateMemrefToPtr(mlir::OpBuilder& builder,
+                              mlir::TypedValue<mlir::MemRefType> memref) {
+  while (auto transpose = memref.getDefiningOp<mlir::memref::TransposeOp>()) {
+    memref = transpose.getIn();
+  }
+  auto cast = memref.getDefiningOp<mlir::memref::ReinterpretCastOp>();
+  auto src =
+      cast
+          ? mlir::dyn_cast<mlir::TypedValue<mlir::MemRefType>>(cast.getSource())
+          : mlir::TypedValue<mlir::MemRefType>();
+  // A reinterpret_cast offset counts from the start of the original buffer, not
+  // from an earlier view. Example: cast(cast(%buf, offset: 8), offset: 32)
+  // starts at element 32, not 40, so only the outer offset is added.
+  mlir::TypedValue<mlir::MemRefType> base = src ? StripViewOps(src) : memref;
+  mlir::Type ptr_type = ttir::getPointerType(base.getType().getElementType());
+  mlir::Value ptr =
+      MemrefToPtrOp::create(builder, base.getLoc(), ptr_type, base);
+  if (!src) {
+    return ptr;
+  }
+  mlir::OpFoldResult offset = cast.getMixedOffsets().front();
+  if (mlir::isZeroInteger(offset)) {
+    return ptr;
+  }
+  mlir::ImplicitLocOpBuilder b(cast.getLoc(), builder);
+  mlir::Value offset_value =
+      mlir::getValueOrCreateConstantIndexOp(b, cast.getLoc(), offset);
+  mlir::Value offset_i64 =
+      ma::IndexCastOp::create(b, b.getI64Type(), offset_value);
+  return ttir::AddPtrOp::create(b, ptr.getType(), ptr, offset_i64);
 }
 
 // Rewrite a xtile entry to a func.func with the same body, but with memref
@@ -509,15 +561,10 @@ class FoldIntoMemrefToPtr : public mlir::OpRewritePattern<MemrefToPtrOp> {
 
   mlir::LogicalResult matchAndRewrite(
       MemrefToPtrOp op, mlir::PatternRewriter& rewriter) const override {
-    // As a transpose doesn't add any offset we can simply fold it into the
-    // memref_to_ptr.
-    auto transpose = op.getSrc().getDefiningOp<mlir::memref::TransposeOp>();
-    if (!transpose) {
+    if (StripViewOps(op.getSrc()) == op.getSrc()) {
       return mlir::failure();
     }
-
-    rewriter.replaceOpWithNewOp<MemrefToPtrOp>(op, op.getType(),
-                                               transpose.getIn());
+    rewriter.replaceOp(op, CreateMemrefToPtr(rewriter, op.getSrc()));
     return mlir::success();
   }
 };

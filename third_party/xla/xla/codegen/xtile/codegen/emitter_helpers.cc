@@ -41,6 +41,7 @@ limitations under the License.
 #include "mlir/Dialect/Arith/IR/ArithAttributes.h"
 #include "mlir/Dialect/Arith/Utils/Utils.h"
 #include "mlir/Dialect/Math/IR/Math.h"
+#include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinAttributes.h"
@@ -691,6 +692,9 @@ bool HasUnlegalizedI1Storage(mlir::Operation* op) {
   }
   if (auto select = mlir::dyn_cast<SelectBufferOp>(op)) {
     return IsI1MemRef(select.getType());
+  }
+  if (auto cast = mlir::dyn_cast<mlir::memref::ReinterpretCastOp>(op)) {
+    return IsI1MemRef(cast.getSource().getType()) || IsI1MemRef(cast.getType());
   }
   if (auto tiled = mlir::dyn_cast<TiledBufferInterface>(op)) {
     return tiled.getBuffer().getType().getElementType().isInteger(1) ||
