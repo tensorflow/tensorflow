@@ -81,11 +81,6 @@ using ::mlir::MLIRContext;
 using hlo_query::IsBroadcastOfParameter;
 using hlo_query::IsBroadcastOfScalarConstant;
 
-bool HasDefaultLayout(const Shape& shape) {
-  return shape.has_layout() &&
-         LayoutUtil::IsMonotonicWithDim0Major(shape.layout());
-}
-
 inline bool HasOneUse(const HloInstruction* instr) {
   return instr->user_count() == 1;
 }
@@ -118,8 +113,7 @@ bool IsTriviallyFusible(HloInstruction* instr,
   // resulting fusion, is compatible with any chosen tiling, and can be
   // codegen'd using Triton. The op is allowed to have up to num_allowed_users
   // users.
-  if (instr->user_count() > num_allowed_users ||
-      !HasDefaultLayout(instr->shape())) {
+  if (instr->user_count() > num_allowed_users) {
     return false;
   }
 
@@ -507,23 +501,33 @@ bool BroadcastsAlongReducedDimension(const HloInstruction& broadcast,
                                      const HloInstruction& reduce) {
   const Shape& reduce_operand_shape = reduce.operand(0)->shape();
   const int64_t reduced_dimension = reduce.dimensions(0);
-  if (ShapeUtil::SameDimensions(broadcast.shape(), reduce_operand_shape)) {
+  if (ShapeUtil::EqualIgnoringElementType(broadcast.shape(),
+                                          reduce_operand_shape)) {
     return !absl::c_linear_search(broadcast.dimensions(), reduced_dimension);
   }
+  CHECK(broadcast.shape().has_layout());
+  CHECK(reduce_operand_shape.has_layout());
 
   // Bitcasts on the way changed the shape, e.g. the reduce operand is
   // [8,16,32] and the broadcast is [1,8,16,32]. The reduced dimension then has
   // another index in the broadcast, or is split into several dimensions.
   // Bitcasts do not move data, so it is found by the number of elements before
-  // it and by its size. In the example, 8 elements come before the dimension
-  // of size 16 in both shapes.
+  // it and by its size in physical layout. In the example, 8 elements come
+  // before the dimension of size 16 in both shapes.
   //
   // The loop finds the dimensions that the broadcast expands. They have to be
   // adjacent, and the number of elements before them and their total size have
   // to match the reduced dimension. Dimensions of size 1 hold no data and are
   // skipped.
-  const int64_t elements_before_reduced =
-      Product(reduce_operand_shape.dimensions().subspan(0, reduced_dimension));
+  int64_t elements_before_reduced = 1;
+  for (int64_t i = 0; i < reduce_operand_shape.dimensions().size(); ++i) {
+    const int64_t logical_dim =
+        LayoutUtil::Major(reduce_operand_shape.layout(), i);
+    if (logical_dim == reduced_dimension) {
+      break;
+    }
+    elements_before_reduced *= reduce_operand_shape.dimensions(logical_dim);
+  }
   const int64_t reduced_size =
       reduce_operand_shape.dimensions(reduced_dimension);
 
@@ -531,11 +535,13 @@ bool BroadcastsAlongReducedDimension(const HloInstruction& broadcast,
   int64_t expanded_size = 1;
   bool is_after_expanded = false;
   for (int64_t i = 0; i < broadcast.shape().dimensions().size(); ++i) {
-    const int64_t size = broadcast.shape().dimensions(i);
+    const int64_t logical_dim =
+        LayoutUtil::Major(broadcast.shape().layout(), i);
+    const int64_t size = broadcast.shape().dimensions(logical_dim);
     if (size == 1) {
       continue;
     }
-    if (!absl::c_linear_search(broadcast.dimensions(), i)) {
+    if (!absl::c_linear_search(broadcast.dimensions(), logical_dim)) {
       if (is_after_expanded) {
         return false;
       }
@@ -608,12 +614,6 @@ DiamondMatchingDecision MatchesTritonCompatibleClosedReductionDiamondImpl(
         "reduction.");
   }
 
-  if (!(HasDefaultLayout(broadcast->shape()) &&
-        HasDefaultLayout(reduce->shape()))) {
-    return FusionDecision::Forbid(
-        "Broadcast or reduce have non-default layouts.");
-  }
-
   if (FusionDecision should_fuse_reduction = ShouldFuseReduction(*reduce, cc);
       !should_fuse_reduction) {
     VLOG(2) << should_fuse_reduction.Explain();
@@ -647,10 +647,6 @@ DiamondMatchingDecision MatchesTritonCompatibleClosedReductionDiamondImpl(
 
   while (IsTriviallyFusible(producer, cc)) {
     producer = ChooseOperandForFusionProcessing(producer);
-  }
-
-  if (!HasDefaultLayout(producer->shape())) {
-    return FusionDecision::Forbid("Producer has non-default layout.");
   }
 
   if (!IsTriviallyConnectedProducerOf(producer, producer_operand, cc)) {

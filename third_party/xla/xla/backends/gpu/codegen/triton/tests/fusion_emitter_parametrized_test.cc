@@ -2339,6 +2339,104 @@ ENTRY main {
                             ErrorSpec(/*aabs=*/tolerance, /*arel=*/tolerance)));
 }
 
+class TritonNormalizationWithoutLayoutNormalizationTest
+    : public TritonNormalizationTest {
+ public:
+  DebugOptions GetDebugOptionsForTest() const override {
+    DebugOptions debug_options =
+        TritonNormalizationTest::GetDebugOptionsForTest();
+    debug_options.set_xla_gpu_disable_layout_normalization(true);
+    return debug_options;
+  }
+};
+
+TEST_F(TritonNormalizationWithoutLayoutNormalizationTest,
+       CanFuseAndEmitExactSoftmaxWithNonDefaultLayout) {
+  const std::string hlo_text = R"(
+HloModule softmax
+max_computation {
+  arg_0 = f32[] parameter(0)
+  arg_1 = f32[] parameter(1)
+  ROOT maximum = f32[] maximum(arg_0, arg_1)
+}
+add_computation {
+  arg_0.1 = f32[] parameter(0)
+  arg_1.1 = f32[] parameter(1)
+  ROOT add = f32[] add(arg_0.1, arg_1.1)
+}
+ENTRY main {
+  // Physical: [127,125]
+  param_0 = f32[125,127]{0,1} parameter(0)
+  constant_neg_inf = f32[] constant(-inf)
+  reduce = f32[127]{0} reduce(param_0, constant_neg_inf), dimensions={0}, to_apply=max_computation
+  broadcast = f32[125,127]{0,1} broadcast(reduce), dimensions={1}
+  subtract = f32[125,127]{0,1} subtract(param_0, broadcast)
+  exponential = f32[125,127]{0,1} exponential(subtract)
+  constant_zero = f32[] constant(0)
+  second_reduce = f32[127]{0} reduce(exponential, constant_zero), dimensions={0}, to_apply=add_computation
+  second_broadcast = f32[125,127]{0,1} broadcast(second_reduce), dimensions={1}
+  ROOT divide = f32[125,127]{0,1} divide(exponential, second_broadcast)
+}
+)";
+
+  const std::string hlo_ref = R"(
+; CHECK:    ENTRY
+; CHECK:      %[[param_0:.*]] = f32[125,127]{0,1} parameter(0)
+; CHECK:      ROOT
+; CHECK-SAME:   f32[125,127]{0,1} fusion(%[[param_0]])
+; CHECK-SAME:   kind=kCustom
+; CHECK-SAME:   __triton
+)";
+  MatchOptimizedHlo(hlo_text, hlo_ref);
+
+  float tolerance = 1e-6;
+  EXPECT_TRUE(RunAndCompare(hlo_text,
+                            ErrorSpec(/*aabs=*/tolerance, /*arel=*/tolerance)));
+}
+
+TEST_F(TritonNormalizationWithoutLayoutNormalizationTest,
+       CanFuseAndEmitRMSNormWithNonDefaultLayout) {
+  const std::string hlo_text = R"(
+HloModule rms_norm
+add_computation {
+  arg_0 = f32[] parameter(0)
+  arg_1 = f32[] parameter(1)
+  ROOT add.1 = f32[] add(arg_0, arg_1)
+}
+ENTRY main {
+  // Physical: [10,10,128] (dims 1, 2, 0)
+  param_0 = f32[128,10,10]{0,2,1} parameter(0)
+  multiply_param = f32[128,10,10]{0,2,1} multiply(param_0, param_0)
+  constant_0 = f32[] constant(0)
+  // Physical: [10,10] (dims 1, 0)
+  reduce = f32[10,10]{0,1} reduce(multiply_param, constant_0), dimensions={0}, to_apply=add_computation
+  constant_1 = f32[] constant(0.0078125)
+  splat = f32[10,10]{0,1} broadcast(constant_1), dimensions={}
+  multiply_splat = f32[10,10]{0,1} multiply(reduce, splat)
+  epsilon = f32[] constant(1e-06)
+  splat_epsilon = f32[10,10]{0,1} broadcast(epsilon), dimensions={}
+  add = f32[10,10]{0,1} add(multiply_splat, splat_epsilon)
+  rsqrt = f32[10,10]{0,1} rsqrt(add)
+  broadcast = f32[128,10,10]{0,2,1} broadcast(rsqrt), dimensions={1,2}
+  ROOT multiply = f32[128,10,10]{0,2,1} multiply(param_0, broadcast)
+}
+)";
+
+  const std::string hlo_ref = R"(
+; CHECK:    ENTRY
+; CHECK:      %[[param_0:.*]] = f32[128,10,10]{0,2,1} parameter(0)
+; CHECK:      ROOT
+; CHECK-SAME:   f32[128,10,10]{0,2,1} fusion(%[[param_0]])
+; CHECK-SAME:   kind=kCustom
+; CHECK-SAME:   __triton
+)";
+  MatchOptimizedHlo(hlo_text, hlo_ref);
+
+  float tolerance = 1e-6;
+  EXPECT_TRUE(RunAndCompare(hlo_text,
+                            ErrorSpec(/*aabs=*/tolerance, /*arel=*/tolerance)));
+}
+
 class ReductionTypeTest : public TritonTest,
                           public ::testing::WithParamInterface<PrimitiveType> {
 };

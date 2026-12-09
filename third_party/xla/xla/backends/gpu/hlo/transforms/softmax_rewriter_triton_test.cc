@@ -505,8 +505,7 @@ ENTRY main {
           m::Fusion(m::Parameter()).WithPredicate(HasBlockLevelFusionConfig)));
 }
 
-TEST_F(SoftmaxRewriterTritonTest,
-       CanNotFuseSoftmaxDiamondWithTransposeBitcast) {
+TEST_F(SoftmaxRewriterTritonTest, CanFuseSoftmaxDiamondWithTransposeBitcast) {
   const std::string hlo_string = R"(
 HloModule softmax
 max_computation {
@@ -518,7 +517,9 @@ max_computation {
 ENTRY main {
   param_0 = f32[1,127,125]{2,1,0} parameter(0)
   constant_neg_inf = f32[] constant(-inf)
+  // Physical: [1,127,125]
   bitcasted_param_0 = f32[127,1,125]{2,0,1} bitcast(param_0)
+  // Physical: [1,127]
   reduce = f32[127,1]{0,1} reduce(bitcasted_param_0, constant_neg_inf), dimensions={2}, to_apply=max_computation
   broadcast = f32[127,1,125]{2,0,1} broadcast(reduce), dimensions={0,1}
   bitcasted_broadcast = f32[1,127,125]{2,1,0} bitcast(broadcast)
@@ -526,7 +527,12 @@ ENTRY main {
 }
 )";
   ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
-  EXPECT_THAT(fusion_rewriter_.Run(module.get()), IsOkAndHolds(false));
+  EXPECT_THAT(fusion_rewriter_.Run(module.get()), IsOkAndHolds(true));
+  EXPECT_THAT(verifier().Run(module.get()).status(), IsOk());
+  EXPECT_THAT(
+      module->entry_computation()->root_instruction(),
+      GmockMatch(
+          m::Fusion(m::Parameter()).WithPredicate(HasBlockLevelFusionConfig)));
 }
 
 TEST_F(SoftmaxRewriterTritonTest,
@@ -1416,6 +1422,311 @@ ENTRY main {
   reduce = f32[8,32]{1,0} reduce(bitcast, constant_neg_inf), dimensions={1}, to_apply=max_computation
   broadcast = f32[8,4,4,32]{3,2,1,0} broadcast(reduce), dimensions={0,3}
   ROOT subtract = f32[8,4,4,32]{3,2,1,0} subtract(param_0, broadcast)
+}
+)";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+  EXPECT_THAT(fusion_rewriter_.Run(module.get()), IsOkAndHolds(true));
+  EXPECT_THAT(verifier().Run(module.get()).status(), IsOk());
+  EXPECT_THAT(
+      module->entry_computation()->root_instruction(),
+      GmockMatch(
+          m::Fusion(m::Parameter()).WithPredicate(HasBlockLevelFusionConfig)));
+}
+
+TEST_F(SoftmaxRewriterTritonTest, CanFuseSoftmaxDiamondWithNonDefaultLayout) {
+  const std::string hlo_string = R"(
+HloModule softmax
+max_computation {
+  arg_0 = f32[] parameter(0)
+  arg_1 = f32[] parameter(1)
+  ROOT maximum = f32[] maximum(arg_0, arg_1)
+}
+ENTRY main {
+  // Physical: [127,125]
+  param_0 = f32[125,127]{0,1} parameter(0)
+  constant_neg_inf = f32[] constant(-inf)
+  reduce = f32[127]{0} reduce(param_0, constant_neg_inf), dimensions={0}, to_apply=max_computation
+  broadcast = f32[125,127]{0,1} broadcast(reduce), dimensions={1}
+  ROOT subtract = f32[125,127]{0,1} subtract(param_0, broadcast)
+}
+)";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+  SoftmaxRewriterTriton fusion_rewriter_with_cost_model{
+      device_info_, HloCostAnalysis::DefaultShapeSize, &alias_info_,
+      &mlir_context_, /*only_fuse_if_profitable=*/true};
+  EXPECT_THAT(fusion_rewriter_with_cost_model.Run(module.get()),
+              IsOkAndHolds(true));
+  EXPECT_THAT(verifier().Run(module.get()).status(), IsOk());
+  EXPECT_THAT(
+      module->entry_computation()->root_instruction(),
+      GmockMatch(
+          m::Fusion(m::Parameter()).WithPredicate(HasBlockLevelFusionConfig)));
+}
+
+TEST_F(SoftmaxRewriterTritonTest,
+       CanFuseNonDefaultLayoutDiamondAfterReductionLayoutNormalizer) {
+  const std::string hlo_string = R"(
+HloModule softmax
+max_computation {
+  arg_0 = f32[] parameter(0)
+  arg_1 = f32[] parameter(1)
+  ROOT maximum = f32[] maximum(arg_0, arg_1)
+}
+ENTRY main {
+  // Physical: [16,32,8]
+  param_0 = f32[8,16,32]{0,2,1} parameter(0)
+  bitcast_in = f32[16,32,8]{2,1,0} bitcast(param_0)
+  constant_neg_inf = f32[] constant(-inf)
+  reduce = f32[32,8]{1,0} reduce(bitcast_in, constant_neg_inf), dimensions={0}, to_apply=max_computation
+  // Physical: [32,8]
+  bitcast_out = f32[8,32]{0,1} bitcast(reduce)
+  broadcast = f32[8,16,32]{0,2,1} broadcast(bitcast_out), dimensions={0,2}
+  ROOT subtract = f32[8,16,32]{0,2,1} subtract(param_0, broadcast)
+}
+)";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+  EXPECT_THAT(fusion_rewriter_.Run(module.get()), IsOkAndHolds(true));
+  EXPECT_THAT(verifier().Run(module.get()).status(), IsOk());
+  EXPECT_THAT(
+      module->entry_computation()->root_instruction(),
+      GmockMatch(
+          m::Fusion(m::Parameter()).WithPredicate(HasBlockLevelFusionConfig)));
+}
+
+TEST_F(SoftmaxRewriterTritonTest,
+       CanFuseSquareNonDefaultLayoutDiamondWithBitcast) {
+  // param_0 has physical layout (dim 1, dim 0). bitcast transposes logical
+  // dims so reduce over dim 0 reduces physical dim 0 (= logical dim 1 of
+  // param_0). broadcast expands logical dim 1 (= physical dim 0).
+  const std::string hlo_string = R"(
+HloModule softmax
+max_computation {
+  arg_0 = f32[] parameter(0)
+  arg_1 = f32[] parameter(1)
+  ROOT maximum = f32[] maximum(arg_0, arg_1)
+}
+ENTRY main {
+  // Physical: [125,125] (dims 1, 0)
+  param_0 = f32[125,125]{0,1} parameter(0)
+  bitcast = f32[125,125]{1,0} bitcast(param_0)
+  constant_neg_inf = f32[] constant(-inf)
+  reduce = f32[125]{0} reduce(bitcast, constant_neg_inf), dimensions={0}, to_apply=max_computation
+  broadcast = f32[125,125]{0,1} broadcast(reduce), dimensions={0}
+  ROOT subtract = f32[125,125]{0,1} subtract(param_0, broadcast)
+}
+)";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+  EXPECT_THAT(fusion_rewriter_.Run(module.get()), IsOkAndHolds(true));
+  EXPECT_THAT(verifier().Run(module.get()).status(), IsOk());
+  EXPECT_THAT(
+      module->entry_computation()->root_instruction(),
+      GmockMatch(
+          m::Fusion(m::Parameter()).WithPredicate(HasBlockLevelFusionConfig)));
+}
+
+TEST_F(SoftmaxRewriterTritonTest,
+       DoesNotFuseSquareNonDefaultLayoutDiamondWithWrongBroadcastDimension) {
+  // Same as above, except broadcast expands logical dim 0 (= physical dim 1)
+  // instead of logical dim 1 (= physical dim 0).
+  const std::string hlo_string = R"(
+HloModule softmax
+max_computation {
+  arg_0 = f32[] parameter(0)
+  arg_1 = f32[] parameter(1)
+  ROOT maximum = f32[] maximum(arg_0, arg_1)
+}
+ENTRY main {
+  // Physical: [125,125] (dims 1, 0)
+  param_0 = f32[125,125]{0,1} parameter(0)
+  bitcast = f32[125,125]{1,0} bitcast(param_0)
+  constant_neg_inf = f32[] constant(-inf)
+  reduce = f32[125]{0} reduce(bitcast, constant_neg_inf), dimensions={0}, to_apply=max_computation
+  broadcast = f32[125,125]{0,1} broadcast(reduce), dimensions={1}
+  ROOT subtract = f32[125,125]{0,1} subtract(param_0, broadcast)
+}
+)";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+  EXPECT_THAT(fusion_rewriter_.Run(module.get()), IsOkAndHolds(false));
+}
+
+TEST_F(SoftmaxRewriterTritonTest, CanFuseRMSNormDiamondWithNonDefaultLayout) {
+  // Exercises all elementwise branches of IsTriviallyFusible on non-default
+  // layouts: binary op with identical operands (multiply_param), binary ops
+  // with scalar-constant splats (multiply_splat, add), and unary op (rsqrt).
+  const std::string hlo_string = R"(
+HloModule rms_norm
+add_computation {
+  arg_0 = f32[] parameter(0)
+  arg_1 = f32[] parameter(1)
+  ROOT add.1 = f32[] add(arg_0, arg_1)
+}
+ENTRY main {
+  // Physical: [10,10,128] (dims 1, 2, 0)
+  param_0 = f32[128,10,10]{0,2,1} parameter(0)
+  multiply_param = f32[128,10,10]{0,2,1} multiply(param_0, param_0)
+  constant_0 = f32[] constant(0)
+  // Physical: [10,10] (dims 1, 0)
+  reduce = f32[10,10]{0,1} reduce(multiply_param, constant_0), dimensions={0}, to_apply=add_computation
+  constant_1 = f32[] constant(0.0078125)
+  splat = f32[10,10]{0,1} broadcast(constant_1), dimensions={}
+  multiply_splat = f32[10,10]{0,1} multiply(reduce, splat)
+  epsilon = f32[] constant(1e-06)
+  splat_epsilon = f32[10,10]{0,1} broadcast(epsilon), dimensions={}
+  add = f32[10,10]{0,1} add(multiply_splat, splat_epsilon)
+  rsqrt = f32[10,10]{0,1} rsqrt(add)
+  broadcast = f32[128,10,10]{0,2,1} broadcast(rsqrt), dimensions={1,2}
+  ROOT multiply = f32[128,10,10]{0,2,1} multiply(param_0, broadcast)
+}
+)";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+  EXPECT_THAT(fusion_rewriter_.Run(module.get()), IsOkAndHolds(true));
+  EXPECT_THAT(verifier().Run(module.get()).status(), IsOk());
+  EXPECT_THAT(
+      module->entry_computation()->root_instruction(),
+      GmockMatch(
+          m::Fusion(m::Parameter()).WithPredicate(HasBlockLevelFusionConfig)));
+}
+
+TEST_F(SoftmaxRewriterTritonTest,
+       CanFuseNonDefaultLayoutDiamondWithBroadcastOfParameterSplat) {
+  // Exercises binary elementwise with a broadcast-of-parameter splat on a
+  // non-default layout (add0) and a unary op on the broadcast-to-root edge.
+  const std::string hlo_string = R"(
+HloModule h1
+add_computation {
+  y = f32[] parameter(1)
+  x = f32[] parameter(0)
+  ROOT add = f32[] add(x, y)
+}
+ENTRY main {
+  p0 = f32[32]{0} parameter(0)
+  // Physical: [32,16]
+  p1 = f32[16,32]{0,1} parameter(1)
+  c = f32[] constant(0)
+  r0 = f32[32]{0} reduce(p1, c), dimensions={0}, to_apply=add_computation
+  b0 = f32[16,32]{0,1} broadcast(r0), dimensions={1}
+  neg0 = f32[16,32]{0,1} negate(b0)
+  b1 = f32[16,32]{0,1} broadcast(p0), dimensions={1}
+  add0 = f32[16,32]{0,1} add(b1, p1)
+  ROOT add1 = f32[16,32]{0,1} add(add0, neg0)
+}
+)";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+  EXPECT_THAT(fusion_rewriter_.Run(module.get()), IsOkAndHolds(true));
+  EXPECT_THAT(verifier().Run(module.get()).status(), IsOk());
+  EXPECT_THAT(module->entry_computation()->root_instruction(),
+              GmockMatch(m::Fusion(m::Parameter(), m::Parameter())
+                             .WithPredicate(HasBlockLevelFusionConfig)));
+}
+
+TEST_F(SoftmaxRewriterTritonTest,
+       CanFuseNonDefaultLayoutReduceOperandWithBitcastToDifferentShape) {
+  // Reduce dim 2 (size 16) on a non-default-layout operand where 8 elements
+  // precede it in physical order, with bitcasts changing shape/layout before
+  // broadcast.
+  const std::string hlo_string = R"(
+HloModule softmax
+max_computation {
+  arg_0 = f32[] parameter(0)
+  arg_1 = f32[] parameter(1)
+  ROOT maximum = f32[] maximum(arg_0, arg_1)
+}
+ENTRY main {
+  // Physical: [8,16,32]
+  param_0 = f32[32,8,16]{0,2,1} parameter(0)
+  constant_neg_inf = f32[] constant(-inf)
+  // Physical: [8,32]
+  reduce = f32[32,8]{0,1} reduce(param_0, constant_neg_inf), dimensions={2}, to_apply=max_computation
+  bitcast_out = f32[8,32]{1,0} bitcast(reduce)
+  broadcast = f32[8,16,32]{2,1,0} broadcast(bitcast_out), dimensions={0,2}
+  bitcast_bcast = f32[32,8,16]{0,2,1} bitcast(broadcast)
+  ROOT subtract = f32[32,8,16]{0,2,1} subtract(param_0, bitcast_bcast)
+}
+)";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+  EXPECT_THAT(fusion_rewriter_.Run(module.get()), IsOkAndHolds(true));
+  EXPECT_THAT(verifier().Run(module.get()).status(), IsOk());
+  EXPECT_THAT(
+      module->entry_computation()->root_instruction(),
+      GmockMatch(
+          m::Fusion(m::Parameter()).WithPredicate(HasBlockLevelFusionConfig)));
+}
+
+TEST_F(SoftmaxRewriterTritonTest,
+       CanFuseSplitReducedDimAdjacentInPhysicalNonDefaultLayout) {
+  // The reduced dimension (size 16) is split across logical dims 0 and 2,
+  // which are adjacent in physical memory.
+  const std::string hlo_string = R"(
+HloModule softmax
+max_computation {
+  arg_0 = f32[] parameter(0)
+  arg_1 = f32[] parameter(1)
+  ROOT maximum = f32[] maximum(arg_0, arg_1)
+}
+ENTRY main {
+  // Physical: [8,4,4,32] (dims 1, 0, 2, 3)
+  param_0 = f32[4,8,4,32]{3,2,0,1} parameter(0)
+  bitcast = f32[8,16,32]{2,1,0} bitcast(param_0)
+  constant_neg_inf = f32[] constant(-inf)
+  reduce = f32[8,32]{1,0} reduce(bitcast, constant_neg_inf), dimensions={1}, to_apply=max_computation
+  broadcast = f32[4,8,4,32]{3,2,0,1} broadcast(reduce), dimensions={1,3}
+  ROOT subtract = f32[4,8,4,32]{3,2,0,1} subtract(param_0, broadcast)
+}
+)";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+  EXPECT_THAT(fusion_rewriter_.Run(module.get()), IsOkAndHolds(true));
+  EXPECT_THAT(verifier().Run(module.get()).status(), IsOk());
+  EXPECT_THAT(
+      module->entry_computation()->root_instruction(),
+      GmockMatch(
+          m::Fusion(m::Parameter()).WithPredicate(HasBlockLevelFusionConfig)));
+}
+
+TEST_F(SoftmaxRewriterTritonTest,
+       DoesNotFuseSplitReducedDimNonAdjacentInPhysicalNonDefaultLayout) {
+  // Broadcast expands logical dims 1 and 2, which are adjacent logically but
+  // separated by dim 0 in physical memory.
+  const std::string hlo_string = R"(
+HloModule softmax
+max_computation {
+  arg_0 = f32[] parameter(0)
+  arg_1 = f32[] parameter(1)
+  ROOT maximum = f32[] maximum(arg_0, arg_1)
+}
+ENTRY main {
+  // Physical: [4,2,4,32] (dims 2, 0, 1, 3)
+  param_0 = f32[2,4,4,32]{3,1,0,2} parameter(0)
+  bitcast = f32[2,16,32]{2,1,0} bitcast(param_0)
+  constant_neg_inf = f32[] constant(-inf)
+  reduce = f32[2,32]{1,0} reduce(bitcast, constant_neg_inf), dimensions={1}, to_apply=max_computation
+  broadcast = f32[2,4,4,32]{3,1,0,2} broadcast(reduce), dimensions={0,3}
+  ROOT subtract = f32[2,4,4,32]{3,1,0,2} subtract(param_0, broadcast)
+}
+)";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+  EXPECT_THAT(fusion_rewriter_.Run(module.get()), IsOkAndHolds(false));
+}
+
+TEST_F(SoftmaxRewriterTritonTest,
+       CanFuseNonDefaultLayoutDiamondWithDifferentElementTypes) {
+  // Exercises EqualIgnoringElementType when reduce operand (f32) and broadcast
+  // (bf16) have matching dimensions and non-default layout but different types.
+  const std::string hlo_string = R"(
+HloModule softmax
+max_computation {
+  arg_0 = f32[] parameter(0)
+  arg_1 = f32[] parameter(1)
+  ROOT maximum = f32[] maximum(arg_0, arg_1)
+}
+ENTRY main {
+  // Physical: [127,125]
+  param_0 = bf16[125,127]{0,1} parameter(0)
+  convert_f32 = f32[125,127]{0,1} convert(param_0)
+  constant_neg_inf = f32[] constant(-inf)
+  reduce = f32[127]{0} reduce(convert_f32, constant_neg_inf), dimensions={0}, to_apply=max_computation
+  convert_bf16 = bf16[127]{0} convert(reduce)
+  broadcast = bf16[125,127]{0,1} broadcast(convert_bf16), dimensions={1}
+  ROOT subtract = bf16[125,127]{0,1} subtract(param_0, broadcast)
 }
 )";
   ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));

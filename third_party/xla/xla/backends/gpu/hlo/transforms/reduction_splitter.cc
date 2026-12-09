@@ -66,13 +66,14 @@ class ReductionSplitterVisitor : public DfsHloRewriteVisitor {
 
     HloInstruction *operand = reduce->mutable_operand(0);
     const Shape &shape = operand->shape();
-    CHECK(shape == LayoutUtil::GetWithDefaultLayout(shape))
-        << "Default layout should be enforced on reduction operand";
-    // Verify that contiguous dimensions have been grouped by the
+    // Verify that physically contiguous dimensions have been grouped by the
     // ReductionDimensionGrouper pass.
+    std::vector<int64_t> logical_to_physical =
+        LayoutUtil::MakeLogicalToPhysical(shape.layout());
     for (int64_t i = 0; i < reduce->dimensions().size(); ++i) {
       for (int64_t j = i + 1; j < reduce->dimensions().size(); ++j) {
-        CHECK(abs(reduce->dimensions(i) - reduce->dimensions(j)) > 1)
+        CHECK(std::abs(logical_to_physical[reduce->dimensions(i)] -
+                       logical_to_physical[reduce->dimensions(j)]) > 1)
             << "Reduction dimensions must not be consecutive";
       }
     }
@@ -98,11 +99,9 @@ class ReductionSplitterVisitor : public DfsHloRewriteVisitor {
             << max_reduce_dim;
     std::vector<int64_t> pre_reduce_dims;
     pre_reduce_dims.push_back(max_reduce_dim);
-    std::vector<int64_t> pre_reduce_shape_dims(input_shape.dimensions().begin(),
-                                               input_shape.dimensions().end());
-    pre_reduce_shape_dims.erase(pre_reduce_shape_dims.begin() + max_reduce_dim);
-    Shape pre_reduce_shape = ShapeUtil::MakeShape(
-        reduce->shape().element_type(), pre_reduce_shape_dims);
+    Shape pre_reduce_shape =
+        ShapeUtil::DeleteDimension(max_reduce_dim, input_shape);
+    pre_reduce_shape.set_element_type(reduce->shape().element_type());
     std::unique_ptr<HloInstruction> pre_reduce = HloInstruction::CreateReduce(
         pre_reduce_shape, reduce->mutable_operand(0),
         reduce->mutable_operand(1), pre_reduce_dims, reduce->to_apply());

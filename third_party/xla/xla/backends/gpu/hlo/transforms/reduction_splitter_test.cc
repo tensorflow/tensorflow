@@ -180,6 +180,45 @@ TEST_F(ReductionSplitterTest, DontSplitReductionsWithContiguousDimensions) {
                    .value());
 }
 
+TEST_F(ReductionSplitterTest, SplitReductionWithNonDefaultLayout) {
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(R"(
+  HloModule test
+
+  add_computation {
+    x = f32[] parameter(0)
+    y = f32[] parameter(1)
+    ROOT add = f32[] add(x, y)
+  }
+
+  ENTRY entry_computation {
+    // Physical: [128,64,512,16,1024]
+    param_0 = f32[1024,16,512,64,128]{0,1,2,3,4} parameter(0)
+    constant_0 = f32[] constant(0)
+    // Physical: [64,16]
+    ROOT reduce = f32[16,64]{0,1} reduce(param_0, constant_0), dimensions={2,0,4}, to_apply=add_computation
+  }
+  )"));
+  ASSERT_OK_AND_ASSIGN(
+      bool changed,
+      MakeReductionSplitter(/*ignore_small_dims=*/false).Run(module.get()));
+  ASSERT_TRUE(changed);
+  SCOPED_TRACE(module->ToString());
+  const HloInstruction* root_reduction =
+      module->entry_computation()->root_instruction();
+  ASSERT_THAT(root_reduction,
+              GmockMatch(m::Reduce(m::Reduce(), m::Constant())));
+
+  auto* pre_reduction = root_reduction->operand(0);
+  EXPECT_THAT(pre_reduction->dimensions(), std::vector<int64_t>({0}));
+  // Physical: [128,64,512,16]
+  EXPECT_THAT(pre_reduction->shape(),
+              ShapeUtil::MakeShapeWithDenseLayout(F32, {16, 512, 64, 128},
+                                                  {0, 1, 2, 3}));
+  EXPECT_THAT(root_reduction->dimensions(), std::vector<int64_t>({1, 3}));
+  EXPECT_THAT(root_reduction->shape(),
+              ShapeUtil::MakeShapeWithDenseLayout(F32, {16, 64}, {0, 1}));
+}
+
 }  // namespace
 }  // namespace gpu
 }  // namespace xla
