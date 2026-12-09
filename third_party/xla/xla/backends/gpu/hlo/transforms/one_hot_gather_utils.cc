@@ -15,6 +15,7 @@ limitations under the License.
 
 #include "xla/backends/gpu/hlo/transforms/one_hot_gather_utils.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <utility>
 #include <vector>
@@ -158,10 +159,13 @@ absl::StatusOr<HloInstruction*> BuildOneHotGatherAndSelect(
   Shape slice_coord_shape =
       ShapeUtil::MakeShape(gather_indices_type, slice_coord_dims);
 
+  const int64_t num_indices = ShapeUtil::ElementsIn(gather_indices->shape());
+  Shape start_indices_shape = ShapeUtil::MakeShape(
+      gather_indices_type, {num_indices, num_indexed_dims});
   HloInstruction* start_indices = nullptr;
   if (num_indexed_dims == 1) {
     start_indices = computation->AddInstruction(
-        HloInstruction::CreateReshape(slice_coord_shape, gather_indices),
+        HloInstruction::CreateReshape(start_indices_shape, gather_indices),
         metadata);
   } else {
     std::vector<HloInstruction*> coord_slices;
@@ -182,12 +186,15 @@ absl::StatusOr<HloInstruction*> BuildOneHotGatherAndSelect(
     start_indices = computation->AddInstruction(
         HloInstruction::CreateConcatenate(concat_shape, coord_slices, k),
         metadata);
+    start_indices = computation->AddInstruction(
+        HloInstruction::CreateReshape(start_indices_shape, start_indices),
+        metadata);
   }
 
-  std::vector<int64_t> collapsed_slice_dims;
-  collapsed_slice_dims.reserve(num_indexed_dims);
+  std::vector<int64_t> start_index_map;
+  start_index_map.reserve(num_indexed_dims);
   for (const IndexedSourceDim& entry : indexed_dims) {
-    collapsed_slice_dims.push_back(entry.source_dim);
+    start_index_map.push_back(entry.source_dim);
   }
 
   const int64_t m = source_dims.size() - num_indexed_dims;
@@ -196,7 +203,7 @@ absl::StatusOr<HloInstruction*> BuildOneHotGatherAndSelect(
   std::vector<int64_t> source_slice_dims;
   source_slice_dims.reserve(m);
   for (int64_t d = 0; d < source_dims.size(); ++d) {
-    if (absl::c_binary_search(collapsed_slice_dims, d)) {
+    if (absl::c_binary_search(start_index_map, d)) {
       slice_sizes.push_back(1);
     } else {
       slice_sizes.push_back(source_dims[d]);
@@ -206,8 +213,8 @@ absl::StatusOr<HloInstruction*> BuildOneHotGatherAndSelect(
 
   const int64_t offset_insert_pos =
       spec.lhs_is_one_hot ? k : spec.num_batch_dims;
-  std::vector<int64_t> offset_dims(m);
-  absl::c_iota(offset_dims, offset_insert_pos);
+  std::vector<int64_t> offset_dims(source_dims.size());
+  absl::c_iota(offset_dims, 1);
 
   std::vector<int64_t> gather_dims;
   gather_dims.reserve(k + m);
@@ -223,19 +230,41 @@ absl::StatusOr<HloInstruction*> BuildOneHotGatherAndSelect(
   Shape raw_gather_shape = ShapeUtil::ChangeElementType(
       gather_shape, spec.gather_source->shape().element_type());
 
+  // Emit the gather in the form `GatherSimplifier` produces.
+  std::vector<int64_t> flat_dims = {num_indices};
+  flat_dims.insert(flat_dims.end(), slice_sizes.begin(), slice_sizes.end());
+  Shape flat_shape =
+      ShapeUtil::MakeShape(raw_gather_shape.element_type(), flat_dims);
   GatherDimensionNumbers gather_dnums =
       HloGatherInstruction::MakeGatherDimNumbers(
           /*offset_dims=*/offset_dims,
-          /*collapsed_slice_dims=*/collapsed_slice_dims,
-          /*start_index_map=*/collapsed_slice_dims,
-          /*index_vector_dim=*/k);
+          /*collapsed_slice_dims=*/{},
+          /*start_index_map=*/start_index_map,
+          /*index_vector_dim=*/1);
   // GPU gather emitters clamp out-of-bounds indices to [0, num_classes - 1] in
   // IR, and the `select` below masks out-of-bounds entries to zero.
   HloInstruction* gather = computation->AddInstruction(
-      HloInstruction::CreateGather(raw_gather_shape, spec.gather_source,
+      HloInstruction::CreateGather(flat_shape, spec.gather_source,
                                    start_indices, gather_dnums, slice_sizes,
                                    /*indices_are_sorted=*/false),
       metadata);
+  std::vector<int64_t> reshape_dims(indices_dims.begin(), indices_dims.end());
+  reshape_dims.insert(reshape_dims.end(), source_slice_dims.begin(),
+                      source_slice_dims.end());
+  gather = computation->AddInstruction(
+      HloInstruction::CreateReshape(
+          ShapeUtil::MakeShape(raw_gather_shape.element_type(), reshape_dims),
+          gather),
+      metadata);
+  if (offset_insert_pos < k && m > 0) {
+    std::vector<int64_t> perm(k + m);
+    absl::c_iota(perm, 0);
+    // Move `source_slice_dims` before trailing `indices_dims`.
+    std::rotate(perm.begin() + offset_insert_pos, perm.begin() + k, perm.end());
+    gather = computation->AddInstruction(
+        HloInstruction::CreateTranspose(raw_gather_shape, gather, perm),
+        metadata);
+  }
   if (spec.weights_round_mantissa_bits.has_value()) {
     gather = computation->AddInstruction(
         HloInstruction::CreateReducePrecision(

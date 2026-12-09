@@ -72,10 +72,10 @@ struct OneHotGatherSpec {
   std::optional<int> weights_round_mantissa_bits;
 };
 
-// Emits a 1-slice `Gather` (with no `operand_batching_dims`, so it satisfies
-// `BatchedGatherScatterNormalizer`'s post-normalization invariant) guarded by
-// an in-bounds `Select` (`0 <= indices <= num_classes - 1`) that masks
-// out-of-bounds indices to zero.
+// Emits a 1-slice `Gather` in simplified form (satisfying
+// `BatchedGatherScatterNormalizer` and `GatherSimplifier::IsSimplifiedGather`),
+// guarded by an in-bounds `Select` (`0 <= indices <= num_classes - 1`) that
+// masks out-of-bounds indices to zero.
 absl::StatusOr<HloInstruction*> BuildOneHotGatherAndSelect(
     HloComputation* computation, const OneHotGatherSpec& spec,
     const OpMetadata* metadata = nullptr);

@@ -273,8 +273,9 @@ TEST_F(GpuAlgebraicSimplifierTest, SimplifyOneHotReduceSumToGather) {
       GmockMatch(m::Select(
           m::And(m::Compare(m::Parameter(0), m::Broadcast(m::Constant())),
                  m::Compare(m::Parameter(0), m::Broadcast(m::Constant()))),
-          m::Gather(m::Reshape(m::Broadcast(m::Parameter(1))),
-                    m::Concatenate(m::Iota(), m::Reshape(m::Parameter(0)))),
+          m::Reshape(m::Gather(m::Reshape(m::Broadcast(m::Parameter(1))),
+                               m::Reshape(m::Concatenate(
+                                   m::Iota(), m::Reshape(m::Parameter(0)))))),
           m::Broadcast(m::Constant()))));
 }
 
@@ -311,8 +312,9 @@ TEST_F(GpuAlgebraicSimplifierTest,
       GmockMatch(m::Select(
           m::And(m::Compare(m::Parameter(0), m::Broadcast(m::Constant())),
                  m::Compare(m::Parameter(0), m::Broadcast(m::Constant()))),
-          m::Gather(m::Parameter(1),
-                    m::Concatenate(m::Iota(), m::Reshape(m::Parameter(0)))),
+          m::Reshape(m::Gather(m::Parameter(1),
+                               m::Reshape(m::Concatenate(
+                                   m::Iota(), m::Reshape(m::Parameter(0)))))),
           m::Broadcast(m::Constant()))));
 }
 
@@ -412,9 +414,9 @@ TEST_F(GpuAlgebraicSimplifierTest,
       GmockMatch(m::Select(
           m::And(m::Compare(m::Parameter(0), m::Broadcast(m::Constant())),
                  m::Compare(m::Parameter(0), m::Broadcast(m::Constant()))),
-          m::Convert(m::Gather(
-              m::Parameter(1),
-              m::Concatenate(m::Iota(), m::Reshape(m::Parameter(0))))),
+          m::Convert(m::Reshape(m::Gather(
+              m::Parameter(1), m::Reshape(m::Concatenate(
+                                   m::Iota(), m::Reshape(m::Parameter(0))))))),
           m::Broadcast(m::Constant()))));
 
   ASSERT_OK_AND_ASSIGN(Literal actual, HloEvaluator().Evaluate(
