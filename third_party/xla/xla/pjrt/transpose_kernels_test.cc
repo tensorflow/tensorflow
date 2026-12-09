@@ -742,6 +742,14 @@ TEST(TransposeKernelsTest, ConvertEf57) {
               } else {
                 EXPECT_EQ(std::memcmp(&got, &want, sizeof(double)), 0);
               }
+              double orig;
+              std::memcpy(
+                  &orig,
+                  in_buf.data() + byte_offset + r * da + i * sizeof(double),
+                  sizeof(double));
+              if (orig == 0.0) {
+                EXPECT_EQ(std::memcmp(&got, &orig, sizeof(double)), 0);
+              }
             }
           }
         }

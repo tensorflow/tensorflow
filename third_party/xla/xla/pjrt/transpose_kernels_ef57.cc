@@ -75,7 +75,10 @@ HWY_FLATTEN void OpConvertF64ToEf57Hwy(const TransposeOp* HWY_RESTRICT op,
         const svfloat32_t lo_raw =
             svcvt_f32_f64_x(pt, svsub_f64_x(pt, x, hi_f64));
         const svbool_t finite = svcmplt_f32(pt, svabs_f32_x(pt, hi), inf);
-        const svfloat32_t lo = svsel_f32(finite, lo_raw, zero);
+        const svbool_t is_zero = svcmpeq_f32(pt, hi, zero);
+        // Propagate -0.0f to lo so double(hi) + double(lo) preserves -0.0.
+        const svfloat32_t lo =
+            svsel_f32(is_zero, hi, svsel_f32(finite, lo_raw, zero));
         svst1_f32(pf, out + 2 * j, svtrn1_f32(hi, lo));
       }
 #else
@@ -83,12 +86,15 @@ HWY_FLATTEN void OpConvertF64ToEf57Hwy(const TransposeOp* HWY_RESTRICT op,
       const hn::Rebind<float, decltype(dd)> df;
       const int64_t n = static_cast<int64_t>(hn::Lanes(dd));
       const auto inf = hn::Inf(df);
+      const auto zero = hn::Zero(df);
       for (; j + n <= doubles; j += n) {
         const auto x = hn::LoadU(dd, in + j);
         const auto hi = hn::DemoteTo(df, x);
-        const auto lo = hn::IfThenElseZero(
+        const auto lo_finite = hn::IfThenElseZero(
             hn::Lt(hn::Abs(hi), inf),
             hn::DemoteTo(df, hn::Sub(x, hn::PromoteTo(dd, hi))));
+        // Propagate -0.0f to lo so double(hi) + double(lo) preserves -0.0.
+        const auto lo = hn::IfThenElse(hn::Eq(hi, zero), hi, lo_finite);
         hn::StoreInterleaved2(hi, lo, df, out + 2 * j);
       }
 #endif

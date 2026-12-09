@@ -47,6 +47,51 @@ TEST(Ef57Test, CheckPrecision) {
   EXPECT_EQ(low, -0x1p-52f);
 }
 
+TEST(Ef57Test, SignedZero) {
+  {
+    auto [high, low] = SplitF64ToF32(0.0);
+    EXPECT_EQ(high, 0.0f);
+    EXPECT_EQ(low, 0.0f);
+    EXPECT_FALSE(std::signbit(high));
+    EXPECT_FALSE(std::signbit(low));
+    const double combined =
+        static_cast<double>(high) + static_cast<double>(low);
+    EXPECT_EQ(combined, 0.0);
+    EXPECT_FALSE(std::signbit(combined));
+  }
+  {
+    auto [high, low] = SplitF64ToF32(-0.0);
+    EXPECT_EQ(high, 0.0f);
+    EXPECT_EQ(low, 0.0f);
+    EXPECT_TRUE(std::signbit(high));
+    EXPECT_TRUE(std::signbit(low));
+    const double combined =
+        static_cast<double>(high) + static_cast<double>(low);
+    EXPECT_EQ(combined, 0.0);
+    EXPECT_TRUE(std::signbit(combined));
+  }
+  {
+    auto [high, low] =
+        SplitF64ToF32(-std::numeric_limits<double>::denorm_min());
+    EXPECT_EQ(high, 0.0f);
+    EXPECT_EQ(low, 0.0f);
+    EXPECT_TRUE(std::signbit(high));
+    EXPECT_TRUE(std::signbit(low));
+  }
+  {
+    auto [high, low] = SplitF64ToF32(-1.0);
+    EXPECT_EQ(high, -1.0f);
+    EXPECT_EQ(low, 0.0f);
+    EXPECT_FALSE(std::signbit(low));
+  }
+  {
+    auto [high, low] = SplitF64ToF32(-std::numeric_limits<double>::infinity());
+    EXPECT_EQ(high, -std::numeric_limits<float>::infinity());
+    EXPECT_EQ(low, 0.0f);
+    EXPECT_FALSE(std::signbit(low));
+  }
+}
+
 TEST(Ef57Test, SimpleArray) {
   std::vector<double> inputs(127);
 
