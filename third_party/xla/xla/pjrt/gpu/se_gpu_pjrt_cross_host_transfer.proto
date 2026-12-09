@@ -27,6 +27,9 @@ message StreamExecutorGpuCrossHostRecvDescriptor {
   // Offset of the buffer within the allocation.
   int64 buffer_offset = 3;
 
-  // Key in key-value store used by the sender to signal completion.
+  // Key prefix in key-value store used by the sender to signal completion.
   string rendezvous_key = 4;
+
+  // Total number of buffers in the batch.
+  int32 num_buffers = 5;
 }

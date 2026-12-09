@@ -789,6 +789,101 @@ void StreamExecutorGpuRawClient::ScheduleTransfersOnLocalDevice(
       std::move(execute_transfers_fn));
 }
 
+namespace {
+
+absl::Status SignalTransferDone(KeyValueStoreInterface& kv_store,
+                                absl::string_view key, int num_buffers,
+                                int delta) {
+  if (delta < num_buffers) {
+    ABSL_ASSIGN_OR_RETURN(int64_t count,
+                     kv_store.Increment(absl::StrCat(key, "/count"), delta));
+    if (count < num_buffers) {
+      return absl::OkStatus();
+    }
+  }
+  return kv_store.Set(absl::StrCat(key, "/done"), "");
+}
+
+}  // namespace
+
+// Coalesces KV store completion signals for cross-host sends sharing the same
+// rendezvous key.
+class StreamExecutorGpuRawClient::RemoteSendBatcher
+    : public std::enable_shared_from_this<RemoteSendBatcher> {
+ public:
+  RemoteSendBatcher(std::shared_ptr<KeyValueStoreInterface> kv_store,
+                    AsyncWorkRunner* async_work_runner)
+      : kv_store_(std::move(kv_store)), async_work_runner_(async_work_runner) {}
+
+  void Shutdown() {
+    absl::MutexLock lock(mu_);
+    async_work_runner_ = nullptr;
+  }
+
+  void Signal(std::string key, int num_buffers,
+              PjRtBuffer::RemoteSendCallback on_done) {
+    {
+      absl::MutexLock lock(mu_);
+
+      if (async_work_runner_ != nullptr) {
+        auto [it, inserted] = pending_.try_emplace(key);
+        it->second.push_back(std::move(on_done));
+        if (inserted) {
+          async_work_runner_->Execute(
+              [self = shared_from_this(), key = std::move(key), num_buffers]() {
+                self->Flush(key, num_buffers);
+              });
+        }
+        return;
+      }
+    }
+    // Client is tearing down; signal inline rather than touching a destroyed
+    // `AsyncWorkRunner`.
+    absl::Status s =
+        SignalTransferDone(*kv_store_, key, num_buffers, /*delta=*/1);
+    on_done(s, /*sends_were_enqueued=*/s.ok());
+  }
+
+ private:
+  void Flush(const std::string& key, int num_buffers) {
+    while (true) {
+      std::vector<PjRtBuffer::RemoteSendCallback> callbacks;
+      {
+        absl::MutexLock lock(mu_);
+        auto it = pending_.find(key);
+        if (it->second.empty()) {
+          pending_.erase(it);
+          return;
+        }
+        callbacks.swap(it->second);
+      }
+
+      absl::Status s =
+          SignalTransferDone(*kv_store_, key, num_buffers, callbacks.size());
+      for (PjRtBuffer::RemoteSendCallback& on_done : callbacks) {
+        on_done(s, /*sends_were_enqueued=*/s.ok());
+      }
+    }
+  }
+
+  std::shared_ptr<KeyValueStoreInterface> kv_store_;
+  absl::Mutex mu_;
+  AsyncWorkRunner* async_work_runner_ ABSL_GUARDED_BY(mu_);
+  absl::flat_hash_map<std::string, std::vector<PjRtBuffer::RemoteSendCallback>>
+      pending_ ABSL_GUARDED_BY(mu_);
+};
+
+StreamExecutorGpuRawClient::~StreamExecutorGpuRawClient() {
+  std::shared_ptr<RemoteSendBatcher> batcher;
+  {
+    absl::MutexLock lock(mu_);
+    batcher = std::move(remote_send_batcher_);
+  }
+  if (batcher != nullptr) {
+    batcher->Shutdown();
+  }
+}
+
 void StreamExecutorGpuRawClient::ScheduleRemoteSend(
     LocalDeviceId local_device_id, int memory_kind_id,
     PjRtRawBufferRef raw_buffer, PjRtDeviceEventRefVector definition_events,
@@ -853,6 +948,15 @@ void StreamExecutorGpuRawClient::ScheduleRemoteSend(
                 if (!desc.ParseFromString(serialized_descriptor)) {
                   return xla::Internal("Failed to parse serialized descriptor");
                 }
+                if (desc.rendezvous_key().empty()) {
+                  return xla::Internal(
+                      "Empty rendezvous key in serialized descriptor");
+                }
+                if (desc.num_buffers() <= 0) {
+                  return xla::Internal(
+                      "Invalid num_buffers (%d) in serialized descriptor",
+                      desc.num_buffers());
+                }
 
                 // Import the receiver's allocations. Note that the returned
                 // addresses are the beginning of the allocation range, so we
@@ -876,14 +980,20 @@ void StreamExecutorGpuRawClient::ScheduleRemoteSend(
 
                 // Signal transfer completion via key-value store after GPU
                 // execution completes.
+                std::shared_ptr<RemoteSendBatcher> batcher;
+                {
+                  absl::MutexLock lock(mu_);
+                  if (remote_send_batcher_ == nullptr) {
+                    remote_send_batcher_ = std::make_shared<RemoteSendBatcher>(
+                        kv_store_, this->async_work_runner());
+                  }
+                  batcher = remote_send_batcher_;
+                }
                 return stream->DoHostCallback(
-                    [worker = this->async_work_runner(), kv_store = kv_store_,
-                     key = desc.rendezvous_key(), on_done]() {
-                      worker->Execute(
-                          [kv_store, key = std::move(key), on_done]() {
-                            absl::Status s = kv_store->Set(key, "");
-                            on_done(s, /*sends_were_enqueued=*/s.ok());
-                          });
+                    [batcher = std::move(batcher), key = desc.rendezvous_key(),
+                     num_buffers = desc.num_buffers(), on_done]() mutable {
+                      batcher->Signal(std::move(key), num_buffers,
+                                      std::move(on_done));
                     });
               }();
               if (!status.ok()) {
@@ -901,25 +1011,36 @@ namespace {
 // Keeps track of the state of an in-flight cross-host recv.
 class CrossHostRecvState {
  public:
-  CrossHostRecvState(std::vector<std::string> rendezvous_keys,
-                     std::shared_ptr<KeyValueStoreInterface> kv_store)
-      : rendezvous_keys_(std::move(rendezvous_keys)),
-        kv_store_(std::move(kv_store)) {
-    promises_.reserve(rendezvous_keys_.size());
-    futures_.reserve(rendezvous_keys_.size());
-    for (int i = 0; i < rendezvous_keys_.size(); ++i) {
+  CrossHostRecvState(std::string transfer_key, int num_buffers,
+                     std::shared_ptr<KeyValueStoreInterface> kv_store,
+                     AsyncWorkRunner* async_work_runner)
+      : transfer_key_(std::move(transfer_key)), kv_store_(std::move(kv_store)) {
+    promises_.reserve(num_buffers);
+    futures_.reserve(num_buffers);
+    for (int i = 0; i < num_buffers; ++i) {
       std::tie(promises_.emplace_back(), futures_.emplace_back()) =
           tsl::MakePromiseOnce();
     }
 
-    for (int i = 0; i < rendezvous_keys_.size(); ++i) {
-      kv_store_->AsyncGet(
-          rendezvous_keys_[i],
-          [promise = promises_[i]](
-              const absl::StatusOr<std::string>& result) mutable {
+    kv_store_->AsyncGet(
+        absl::StrCat(transfer_key_, "/done"),
+        [promises = promises_, kv_store = kv_store_,
+         transfer_key = transfer_key_,
+         async_work_runner](const absl::StatusOr<std::string>& result) mutable {
+          for (tsl::PromiseOnce<>& promise : promises) {
             promise.Set(result.status());
-          });
-    }
+          }
+          if (result.ok()) {
+            async_work_runner->Execute([kv_store = std::move(kv_store),
+                                        transfer_key =
+                                            std::move(transfer_key)]() {
+              if (absl::Status s = kv_store->Delete(transfer_key); !s.ok()) {
+                LOG(DFATAL) << "Failed to delete rendezvous keys for transfer "
+                            << transfer_key << ": " << s;
+              }
+            });
+          }
+        });
   }
 
   const std::vector<Future<>>& futures() const { return futures_; }
@@ -938,19 +1059,22 @@ class CrossHostRecvState {
       if (!desc.ParseFromString(serialized_descriptor)) {
         return xla::Internal("Failed to parse serialized descriptor");
       }
-      if (desc.buffer_index() < 0 ||
-          desc.buffer_index() >= rendezvous_keys_.size()) {
+      if (desc.buffer_index() < 0 || desc.buffer_index() >= promises_.size()) {
         return xla::Internal("Buffer index out of range: [0, %d, %d)",
-                             desc.buffer_index(), rendezvous_keys_.size());
+                             desc.buffer_index(), promises_.size());
       }
-      if (desc.rendezvous_key().empty()) {
-        return xla::Internal("Empty rendezvous key in serialized descriptor");
+      if (desc.rendezvous_key() != transfer_key_) {
+        return xla::Internal(
+            "Rendezvous key mismatch in serialized descriptor: got %s, "
+            "expected %s",
+            desc.rendezvous_key(), transfer_key_);
       }
       if (!promises_[desc.buffer_index()].Set(reason)) {
         return xla::Internal(
             "Received multiple cancellations for the same cross-host recv");
       }
-      ABSL_RETURN_IF_ERROR(kv_store_->Set(desc.rendezvous_key(), ""));
+      ABSL_RETURN_IF_ERROR(SignalTransferDone(*kv_store_, transfer_key_,
+                                         promises_.size(), /*delta=*/1));
       VLOG(3) << "Received cancellation request for buffer "
               << desc.buffer_index() << " (key=" << desc.rendezvous_key()
               << "): " << reason;
@@ -960,7 +1084,7 @@ class CrossHostRecvState {
   }
 
  private:
-  std::vector<std::string> rendezvous_keys_;
+  std::string transfer_key_;
   std::shared_ptr<KeyValueStoreInterface> kv_store_;
   std::vector<tsl::PromiseOnce<>> promises_;
   std::vector<Future<>> futures_;
@@ -1084,8 +1208,6 @@ StreamExecutorGpuRawClient::CrossHostReceiveBuffersInto(
             StreamExecutorGpuCrossHostRecvDescriptor desc;
             std::vector<PjRtCrossHostRecvDescriptors> serialized_descriptors;
             serialized_descriptors.reserve(raw_buffers.size());
-            std::vector<std::string> rendezvous_keys;
-            rendezvous_keys.reserve(raw_buffers.size());
 
             for (int i = 0; i < raw_buffers.size(); ++i) {
               auto* se_raw_buffer =
@@ -1096,9 +1218,6 @@ StreamExecutorGpuRawClient::CrossHostReceiveBuffersInto(
 
               // Keep mem alive until the Recv has finished executing.
               buffer_sequencing_events[i].AndThen([mem]() {});
-
-              std::string rendezvous_key = absl::StrCat(transfer_key, "/", i);
-              rendezvous_keys.push_back(rendezvous_key);
 
               // Export the buffer fabric handle and use it as a descriptor to
               // be sent to the sender.
@@ -1126,14 +1245,16 @@ StreamExecutorGpuRawClient::CrossHostReceiveBuffersInto(
                     GetOrExportFabricHandle(executor, range.opaque()));
                 desc.set_buffer_offset(buffer_offset);
               }
-              desc.set_rendezvous_key(rendezvous_key);
+              desc.set_rendezvous_key(transfer_key);
+              desc.set_num_buffers(raw_buffers.size());
 
               serialized_descriptors.push_back(
                   PjRtCrossHostRecvDescriptors{{desc.SerializeAsString()}});
             }
 
             auto state = std::make_shared<CrossHostRecvState>(
-                std::move(rendezvous_keys), kv_store_);
+                transfer_key, raw_buffers.size(), kv_store_,
+                async_work_runner());
 
             // Notify the receiver of the descriptors and cancellation callback.
             // The caller is responsible for sending the descriptors to the
@@ -1179,16 +1300,6 @@ StreamExecutorGpuRawClient::CrossHostReceiveBuffersInto(
               }
             });
           }
-
-          JoinFutures(*results).OnReady(
-              *async_work_runner(), [kv_store = kv_store_, transfer_key](
-                                        const absl::Status& /*status*/) {
-                if (absl::Status s = kv_store->Delete(transfer_key); !s.ok()) {
-                  LOG(DFATAL) << "Failed to delete rendezvous keys for "
-                                 "transfer "
-                              << transfer_key << ": " << s;
-                }
-              });
         };
 
         if (allocation_events.empty()) {

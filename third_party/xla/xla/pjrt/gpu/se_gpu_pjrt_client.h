@@ -118,6 +118,8 @@ class StreamExecutorGpuRawClient : public PjRtStreamExecutorRawClient {
                            ? std::move(dma_buf_cache)
                            : std::make_shared<GpuDmaBufCache>()) {}
 
+  ~StreamExecutorGpuRawClient() override;
+
   void ScheduleRemoteSend(LocalDeviceId local_device_id, int memory_kind_id,
                           PjRtRawBufferRef raw_buffer,
                           PjRtDeviceEventRefVector definition_events,
@@ -152,6 +154,8 @@ class StreamExecutorGpuRawClient : public PjRtStreamExecutorRawClient {
   void RecordMemoryStats(LocalDeviceState* local_device_state) override;
 
  private:
+  class RemoteSendBatcher;
+
   void ScheduleTransfersOnLocalDevice(
       LocalDeviceState* local_device_state, GlobalDeviceId device_id,
       tsl::AsyncValueRef<BufferSequencingEvent> transfer_event,
@@ -192,6 +196,9 @@ class StreamExecutorGpuRawClient : public PjRtStreamExecutorRawClient {
 
   // Caches exported Linux dma-buf fds per suballocator chunk.
   std::shared_ptr<GpuDmaBufCache> dma_buf_cache_;
+
+  // Coalesces sender-side KV store completion signals per transfer batch.
+  std::shared_ptr<RemoteSendBatcher> remote_send_batcher_ ABSL_GUARDED_BY(mu_);
 };
 
 absl::StatusOr<std::unique_ptr<PjRtClient>> GetStreamExecutorGpuClient(
