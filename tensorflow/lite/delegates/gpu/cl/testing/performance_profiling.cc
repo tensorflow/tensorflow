@@ -22,7 +22,6 @@ limitations under the License.
 #include <string>
 #include <vector>
 
-#include "absl/base/attributes.h"
 #include "absl/flags/flag.h"
 #include "absl/flags/parse.h"
 #include "absl/time/time.h"
@@ -241,9 +240,9 @@ absl::Status RunSerializedTest(const std::string& model_name) {
   return absl::OkStatus();
 }
 
-ABSL_ATTRIBUTE_NO_SANITIZE_CFI absl::Status RunCommandBufferSample(
-    int num_tests, double model_time_ms, Environment* env,
-    InferenceContext* context) {
+absl::Status RunCommandBufferSample(int num_tests, double model_time_ms,
+                                    Environment* env,
+                                    InferenceContext* context) {
   if (!env->device().GetInfo().SupportsExtension("cl_khr_command_buffer")) {
     return absl::OkStatus();
   }
@@ -264,7 +263,7 @@ ABSL_ATTRIBUTE_NO_SANITIZE_CFI absl::Status RunCommandBufferSample(
     for (auto& cb : cbs) {
       RETURN_IF_ERROR(cb.Enqueue(env->queue()));
     }
-    clFinish(env->queue()->queue());
+    env->queue()->WaitForCompletion().IgnoreError();
     const auto end = std::chrono::high_resolution_clock::now();
     const double total_time_ms = (end - start).count() * 1e-6f;
     const double average_inference_time =
