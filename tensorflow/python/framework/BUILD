@@ -1278,6 +1278,7 @@ tf_py_strict_test(
 py_library(
     name = "ops",  # "ops" is already the name of a deprecated target
     srcs = ["ops.py"],
+    lazy_imports = True,
     type_checking = True,
     # copybara:uncomment_begin(google-only)
     # visibility = visibility + [
