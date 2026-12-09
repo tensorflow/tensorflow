@@ -39,8 +39,11 @@ on:
       - main
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.head_ref || github.ref }}
-  cancel-in-progress: ${{ github.ref != 'main' }}
+  # Isolate concurrency groups by event type so PRs use the authoritative PR
+  # number (not head_ref), manual dispatches do not block `main` postsubmit
+  # runs or each other, and `push` runs queue per branch ref.
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || (github.event_name == 'workflow_dispatch' && github.run_id) || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   Tests:
