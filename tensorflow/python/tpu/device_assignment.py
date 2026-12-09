@@ -505,8 +505,9 @@ def device_assignment(
 
     if enable_3d_tiling:
       assignment = []
-      inner_ring = _ring_3d(computation_shape[0], computation_shape[1],
-                            computation_shape[2])
+      inner_ring = _ring_3d(int(computation_shape[0]),
+                            int(computation_shape[1]),
+                            int(computation_shape[2]))
       outer_ring = _ring_3d(replica_shape[0], replica_shape[1],
                             replica_shape[2])
 
