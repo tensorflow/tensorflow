@@ -1592,7 +1592,7 @@ diff --git b/python/test/BUILD b/python/test/BUILD
 new file mode 100644
 --- /dev/null
 +++ b/python/test/BUILD
-@@ -0,0 +1,388 @@
+@@ -0,0 +1,386 @@
 +load("//third_party/py/pytest:pytest_defs.bzl", "pytest_multi_tests", "pytest_test")
 +
 +package(
@@ -1661,8 +1661,6 @@ new file mode 100644
 +    "unit/runtime/test_specialize.py",
 +    "unit/test_filecheck.py",
 +    "unit/tools/test_linear_layout.py",
-+    "unit/tools/test_slice_kernel.py",
-+    "unit/tools/test_stable_toposort.py",
 +    # go/keep-sorted end
 +]
 +
@@ -2302,7 +2300,7 @@ diff --git b/third_party/amd/BUILD b/third_party/amd/BUILD
 new file mode 100644
 --- /dev/null
 +++ b/third_party/amd/BUILD
-@@ -0,0 +1,401 @@
+@@ -0,0 +1,403 @@
 +load("@rules_cc//cc:cc_library.bzl", "cc_library")
 +load("@llvm-project//mlir:tblgen.bzl", "gentbl_cc_library", "td_library")
 +
@@ -2446,8 +2444,10 @@ new file mode 100644
 +        ":triton_amdgpu_ops_inc_gen",
 +        ":triton_amdgpu_types_inc_gen",
 +        "@llvm-project//llvm:Support",
++        "@llvm-project//llvm:TargetParser",
 +        "@llvm-project//mlir:IR",
 +        "@llvm-project//mlir:LLVMDialect",
++        "@llvm-project//mlir:ROCDLDialect",
 +        "@llvm-project//mlir:SCFDialect",
 +        "@llvm-project//mlir:Support",
 +        "@llvm-project//mlir:TensorDialect",
@@ -3902,7 +3902,7 @@ diff --git b/unittest/BUILD b/unittest/BUILD
 new file mode 100644
 --- /dev/null
 +++ b/unittest/BUILD
-@@ -0,0 +1,137 @@
+@@ -0,0 +1,142 @@
 +load("@rules_cc//cc:cc_test.bzl", "cc_test")
 +load("//tools/build_defs/build_test:build_test.bzl", "build_test")
 +
@@ -3920,9 +3920,14 @@ new file mode 100644
 +cc_test(
 +    name = "AnalysisTest",
 +    srcs = glob(["Analysis/*.cpp"]),
++    copts = select({
++        "@triton//:compiler_is_msvc": [],
++        "//conditions:default": ["-Wno-ctad-maybe-unsupported"],
++    }),
 +    deps = [
 +        "@com_google_googletest//:gtest_main",
 +        "@llvm-project//llvm:Support",
++        "@llvm-project//mlir:Analysis",
 +        "@llvm-project//mlir:IR",
 +        "@llvm-project//mlir:Parser",
 +        "@triton//:TritonDialects",

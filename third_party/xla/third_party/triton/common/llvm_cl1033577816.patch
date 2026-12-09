@@ -1,6 +1,6 @@
 --- a/third_party/nvidia/lib/TritonNVIDIAGPUToLLVM/TMAToLLVM.cpp
 +++ b/third_party/nvidia/lib/TritonNVIDIAGPUToLLVM/TMAToLLVM.cpp
-@@ -58,7 +58,8 @@
+@@ -58,7 +58,8 @@ void tensormap_replace_generic(Location loc, MLIRContext *ctx,
      newVal = b.ptrtoint(IntegerType::get(ctx, 64), newVal);
    NVVM::TensormapReplaceOp::create(
        rewriter, loc, NVVM::TensormapFieldAttr::get(ctx, field), descPtr, newVal,
@@ -10,7 +10,7 @@
  }
  
  template <typename Attr>
-@@ -71,7 +72,8 @@
+@@ -71,7 +72,8 @@ void tensormap_replace_attr(Location loc, MLIRContext *ctx,
      return;
    NVVM::TensormapReplaceOp::create(rewriter, loc,
                                     NVVM::TensormapFieldAttr::get(ctx, field),

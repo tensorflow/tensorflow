@@ -10,7 +10,7 @@
  #include "mlir/Support/LLVM.h"
  #include "mlir/Target/LLVMIR/Dialect/Builtin/BuiltinToLLVMIRTranslation.h"
  #include "mlir/Target/LLVMIR/Dialect/LLVMIR/LLVMToLLVMIRTranslation.h"
-@@ -552,7 +553,7 @@ void init_triton_ir(py::module_ &m) {
+@@ -561,7 +562,7 @@ void init_triton_ir(py::module_ &m) {
                                   Location loc) { self.addArgument(ty, loc); })
        .def("get_num_arguments", &Block::getNumArguments)
        .def("get_argument", &Block::getArgument)
@@ -19,7 +19,7 @@
        .def("move_before",
             [](Block &self, Block &dst) { self.moveBefore(&dst); })
        .def("insert_before", &Block::insertBefore)
-@@ -637,7 +638,7 @@ void init_triton_ir(py::module_ &m) {
+@@ -646,7 +647,7 @@ void init_triton_ir(py::module_ &m) {
              return self.getBody(idx);
            },
            ret::reference)
@@ -28,7 +28,7 @@
        .def("__str__",
             [](OpState &self) -> std::string {
               std::string str;
-@@ -748,7 +749,7 @@ void init_triton_ir(py::module_ &m) {
+@@ -757,7 +758,7 @@ void init_triton_ir(py::module_ &m) {
  
    // dynamic_attr is used to attach attributes such as module.context in Python
    py::class_<ModuleOp, OpState>(m, "module", py::dynamic_attr())

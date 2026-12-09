@@ -473,7 +473,8 @@ class LowerReduce : public mlir::OpRewritePattern<stablehlo::ReduceOp> {
       }
 
       triton_reduce_op = ttir::ReduceOp::create(
-          rewriter, op.getLoc(), step_result_types, current_vals, axis);
+          rewriter, op.getLoc(), step_result_types, current_vals, axis,
+          ttir::InThreadReductionAttr{});
 
       BuildTritonReduceBlock(op, old_block, triton_reduce_op.getCombineOp(),
                              rewriter);

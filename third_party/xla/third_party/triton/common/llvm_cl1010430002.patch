@@ -4,7 +4,7 @@ integrated in cl/1010605363). Remove once Triton integrates LLVM >= r643249.
 
 --- a/python/test/unit/language/test_core.py
 +++ b/python/test/unit/language/test_core.py
-@@ -1340,7 +1340,9 @@ def test_fdiv_approx(approx, reciprocal, enable_fp_fusion, device):
+@@ -1341,7 +1341,9 @@ def test_fdiv_approx(approx, reciprocal, enable_fp_fusion, device):
      np.testing.assert_array_max_ulp(to_numpy(z_tri), expected, maxulp=maxulp)
      if is_cuda() and not is_interpreter():
          instruction = "rcp.approx.f32" if reciprocal else "div.approx.f32"
@@ -18,7 +18,7 @@ integrated in cl/1010605363). Remove once Triton integrates LLVM >= r643249.
 
 --- a/test/Conversion/tritongpu_to_ptx.mlir
 +++ b/test/Conversion/tritongpu_to_ptx.mlir
-@@ -82,7 +82,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 2 : i32, "ttg.thr
+@@ -84,7 +84,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 2 : i32, "ttg.thr
  
    tt.func public @reciprocal_f32(%ptr: !tt.ptr<f32>, %arg: f32) {
      // CHECK-LABEL: reciprocal_f32(

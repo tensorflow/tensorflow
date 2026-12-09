@@ -16,10 +16,10 @@ each CFG node's pre-op gap in `placeBarriers` (`Pass.cpp`) and use
 
 --- a/include/triton/Analysis/Membar/CFGBuilder.h
 +++ b/include/triton/Analysis/Membar/CFGBuilder.h
-@@ -107,6 +107,8 @@
+@@ -123,6 +123,8 @@ template <typename Facts> struct Node {
    SmallVector<Edge, 2> next;
-   // First CFG point for this operation. Copies in different roles share a gap.
-   unsigned gap = 0;
+   // Index of the first CFG node for op, shared across warp roles.
+   unsigned insertionPointId = 0;
 +  // Optional model-supplied penalty for equal-cost local-barrier tie-breaking.
 +  uint64_t tieBreakPenalty = 0;
    bool inWorker = false;
@@ -28,22 +28,31 @@ each CFG node's pre-op gap in `placeBarriers` (`Pass.cpp`) and use
 
 --- a/lib/Analysis/Membar/Pass.cpp
 +++ b/lib/Analysis/Membar/Pass.cpp
-@@ -9,14 +9,79 @@
- #include "triton/Dialect/Triton/IR/Utility.h"
+@@ -1,19 +1,88 @@
+ #include "triton/Analysis/Membar/Pass.h"
++
++#include <algorithm>
++#include <map>
++
++#include "llvm/ADT/SmallPtrSet.h"
++#include "llvm/Support/Debug.h"
++#include "mlir/Interfaces/SideEffectInterfaces.h"
+ #include "triton/Analysis/CallGraph.h"
+ #include "triton/Analysis/Membar/AsyncFenceModel.h"
+ #include "triton/Analysis/Membar/CFGBuilder.h"
+ #include "triton/Analysis/Membar/Dependencies.h"
+ #include "triton/Analysis/Membar/Solver.h"
+ #include "triton/Analysis/Membar/TmemModel.h"
++#include "triton/Dialect/Triton/IR/Utility.h"
  #include "triton/Dialect/TritonGPU/IR/Dialect.h"
  #include "triton/Dialect/TritonNvidiaGPU/IR/Dialect.h"
-+#include "mlir/Interfaces/SideEffectInterfaces.h"
-+#include "llvm/ADT/SmallPtrSet.h"
- #include "llvm/Support/Debug.h"
- 
-+#include <algorithm>
- #include <map>
+-#include "llvm/Support/Debug.h"
  
  #define DEBUG_TYPE "membar-placement"
  
  namespace mlir::triton::membar {
  namespace {
-+
+ 
 +// Returns the last ancestor op in `block` consuming `root` (or any pure
 +// dot-operand tensor op transitively derived from it), or
 +// `block.getTerminator()` if a use escapes the block.
@@ -105,10 +114,11 @@ each CFG node's pre-op gap in `placeBarriers` (`Pass.cpp`) and use
 +  }
 +  return liveBytes;
 +}
- 
++
  template <typename Facts>
  FailureOr<llvm::BitVector>
-@@ -156,9 +221,20 @@
+ placeRequired(FunctionOpInterface function, const MembarCFG<Facts> &cfg,
+@@ -133,9 +202,20 @@ LogicalResult placeBarriers(ModuleAllocation &moduleAllocation,
        auto cfg = builder.build(*body, /*expandWarpRoles=*/false);
        // A shared callee occurs once per role graph. The first role chooses
        // its notification modes. Later roles see the emitted modes as fixed.
@@ -128,65 +138,67 @@ each CFG node's pre-op gap in `placeBarriers` (`Pass.cpp`) and use
 +        node.tieBreakPenalty = liveLocalLoadBytes.lookup(node.op);
 +      }
        auto [required, optional] =
-           discoverDemands(cfg, allocation, sharedFilter, tmemModel);
+           discoverDemands(cfg, allocation, sharedFilter);
        auto sites = placeRequired(function, cfg, required, ACTIONS);
 
 --- a/lib/Analysis/Membar/Solver.cpp
 +++ b/lib/Analysis/Membar/Solver.cpp
-@@ -18,22 +18,33 @@
-   const MembarCFG<Facts> &cfg;
+@@ -20,7 +20,8 @@ template <typename Facts> struct CutSolver {
    ArrayRef<SyncKind> actions;
  
--  std::optional<CutSolution> choose(ArrayRef<Demand> required,
--                                    bool reverseTies) const;
-+  std::optional<CutSolution> choose(ArrayRef<Demand> required, bool reverseTies,
-+                                    bool usePenalty) const;
+   std::optional<CutSolution> choose(ArrayRef<Demand> required, bool reverseTies,
+-                                    SmallVectorImpl<SiteList> &rows) const;
++                                    bool usePenalty,
++                                    SmallVectorImpl<SiteList>& rows) const;
  
-   std::optional<SiteList> search(const llvm::BitVector &selected,
-                                  ArrayRef<Demand> &pending,
-                                  SiteList *sinks = nullptr) const;
+   void refine(ArrayRef<Demand> required, CutSolution &best,
+               SmallVectorImpl<SiteList> &rows, ArrayRef<Score> costs) const;
+@@ -37,6 +38,19 @@ template <typename Facts> struct CutSolver {
+                : 0;
+   }
  
 +  bool isLocalBarrier(unsigned site) const {
 +    SyncKind action = actions[site % actions.size()];
-+    return action == SyncKind::RegionBarrier ||
-+           action == SyncKind::WarpBarrier;
++    return action == SyncKind::RegionBarrier || action == SyncKind::WarpBarrier;
++  }
++
++  uint64_t tieBreakCost(const CutSolution& cut) const {
++    uint64_t cost = 0;
++    for (unsigned site : cut.sites.set_bits())
++      if (isLocalBarrier(site))
++        cost += cfg.nodes[site / actions.size()].tieBreakPenalty;
++    return cost;
 +  }
 +
    auto score(const CutSolution &cut) const {
      uint64_t multiWarpCost = 0;
--    // Both cluster actions synchronize multiple warps. Only region placement
--    // can vary the cross-warp share of a fixed total cost.
--    if (cfg.multiWarp && llvm::is_contained(actions, SyncKind::RegionBarrier))
--      for (unsigned site : cut.sites.set_bits())
--        if (actions[site % actions.size()] == SyncKind::RegionBarrier)
--          multiWarpCost += cfg.nodes[site / actions.size()].insertionCost;
--    return std::pair(cut.cost, multiWarpCost);
-+    uint64_t tieBreakCost = 0;
-+    for (unsigned site : cut.sites.set_bits()) {
-+      const auto &node = cfg.nodes[site / actions.size()];
-+      if (isLocalBarrier(site))
-+        tieBreakCost += node.tieBreakPenalty;
-+      // Both cluster actions synchronize multiple warps. Only region placement
-+      // can vary the cross-warp share of a fixed total cost.
-+      if (cfg.multiWarp &&
-+          actions[site % actions.size()] == SyncKind::RegionBarrier)
-+        multiWarpCost += node.insertionCost;
-+    }
-+    return std::tuple(cut.cost, multiWarpCost, tieBreakCost);
+     for (unsigned site : cut.sites.set_bits())
+@@ -44,6 +58,11 @@ template <typename Facts> struct CutSolver {
+                                   actions[site % actions.size()]);
+     return std::pair(cut.cost, multiWarpCost);
    }
++
++  auto fullScore(const CutSolution& cut) const {
++    auto [totalCost, multiWarpCost] = score(cut);
++    return std::tuple(totalCost, multiWarpCost, tieBreakCost(cut));
++  }
  };
  
-@@ -160,7 +171,8 @@
+ // Collect reachable sinks when requested. Otherwise keep the first uncovered
+@@ -180,9 +199,9 @@ CutSolver<Facts>::search(const llvm::BitVector &selected,
+ }
  
  template <typename Facts>
- std::optional<CutSolution> CutSolver<Facts>::choose(ArrayRef<Demand> required,
--                                                    bool reverseTies) const {
-+                                                    bool reverseTies,
-+                                                    bool usePenalty) const {
+-std::optional<CutSolution>
+-CutSolver<Facts>::choose(ArrayRef<Demand> required, bool reverseTies,
+-                         SmallVectorImpl<SiteList> &rows) const {
++std::optional<CutSolution> CutSolver<Facts>::choose(
++    ArrayRef<Demand> required, bool reverseTies, bool usePenalty,
++    SmallVectorImpl<SiteList>& rows) const {
    SmallVector<unsigned> slack, order;
    for (const Node<Facts> &node : cfg.nodes)
      slack.append(actions.size(), node.insertionCost);
-@@ -169,32 +181,43 @@
+@@ -191,25 +210,35 @@ CutSolver<Facts>::choose(ArrayRef<Demand> required, bool reverseTies,
    auto cost = [&](unsigned site) {
      return cfg.nodes[site / actions.size()].insertionCost;
    };
@@ -209,7 +221,7 @@ each CFG node's pre-op gap in `placeBarriers` (`Pass.cpp`) and use
                                  : *llvm::min_element(*cut, less);
      unsigned charge = slack[site];
 +    uint64_t sitePenalty = penalty(site);
-     // Reverse the choice of gap, preserving action preference at that gap.
+     // Break ties in reverse insertion point order, keeping action preference.
      if (reverseTies)
        site = *llvm::find_if(*cut, [&](unsigned id) {
          return id / actions.size() == site / actions.size() &&
@@ -225,7 +237,8 @@ each CFG node's pre-op gap in `placeBarriers` (`Pass.cpp`) and use
 +    // producer).
      unsigned siteCost = cost(site);
      if (loopSlack[site] > charge && llvm::all_of(*cut, [&](unsigned id) {
-           return actions[id % actions.size()] == SyncKind::RegionBarrier &&
+           return (coverage(actions[id % actions.size()]) &
+@@ -217,7 +246,8 @@ CutSolver<Facts>::choose(ArrayRef<Demand> required, bool reverseTies,
                   cost(id) == siteCost;
          }))
        site = *llvm::min_element(*cut, [&](unsigned a, unsigned b) {
@@ -235,165 +248,87 @@ each CFG node's pre-op gap in `placeBarriers` (`Pass.cpp`) and use
        });
      unsigned depth = cfg.nodes[site / actions.size()].loopDepth;
      for (unsigned id : *cut) {
-@@ -233,17 +256,34 @@
+@@ -446,13 +476,30 @@ std::optional<CutSolution> solveMembarCut(const MembarCFG<Facts> &cfg,
      return std::tuple(origin(a), a.sink) < std::tuple(origin(b), b.sink);
    });
    CutSolver<Facts> solver{cfg, actions};
--  auto best = solver.choose(required, false);
 +  const bool hasPenalty = llvm::any_of(
-+      cfg.nodes, [](const auto &node) { return node.tieBreakPenalty != 0; });
-+  auto best = solver.choose(required, /*reverseTies=*/false, hasPenalty);
++      cfg.nodes, [](const auto& node) { return node.tieBreakPenalty != 0; });
+   SmallVector<SiteList> rows;
+-  auto best = solver.choose(required, false, rows);
++  auto best = solver.choose(required, /*reverseTies=*/false, hasPenalty, rows);
    if (!best)
      return best;
    auto bestScore = solver.score(*best);
--  if (best->cost == best->lowerBound && bestScore.second == 0)
--    return best;
--  auto other = solver.choose(required, true);
+-  if (bestScore == Score{best->lowerBound, 0})
++  auto bestFullScore = solver.fullScore(*best);
++  auto tryAlternative = [&](bool reverseTies, bool usePenalty) {
++    auto other = solver.choose(required, reverseTies, usePenalty, rows);
++    assert(other && "changing ties cannot change feasibility");
++    auto otherFullScore = solver.fullScore(*other);
++    if (otherFullScore < bestFullScore) {
++      best.swap(other);
++      bestFullScore = otherFullScore;
++      bestScore = solver.score(*best);
++    }
++    best->lowerBound = std::max(best->lowerBound, other->lowerBound);
++  };
++  if (bestScore == Score{best->lowerBound, 0}) {
++    if (std::get<2>(bestFullScore) > 0)
++      tryAlternative(/*reverseTies=*/true, hasPenalty);
+     return best;
++  }
+ 
+   SmallVector<Score> costs;
+   costs.reserve(best->sites.size());
+@@ -460,24 +507,35 @@ std::optional<CutSolution> solveMembarCut(const MembarCFG<Facts> &cfg,
+     for (SyncKind action : actions)
+       costs.emplace_back(node.insertionCost, solver.regionCost(node, action));
+ 
+-  if (best->cost == best->lowerBound) {
++  auto scoreProvenOptimal = [&]() {
++    if (bestScore == Score{best->lowerBound, 0}) return true;
++    if (best->cost != best->lowerBound) return false;
+     // The first walk already proves the total. Charge its paths in both
+     // dimensions to check whether it also proves the multi-warp tie-break.
+     SmallVector<Score> slack = costs;
+     Score bound{};
+     for (const auto &row : rows)
+       addScore(bound, chargeRow(row, slack));
+-    if (bound == bestScore)
+-      return best;
++    return bound == bestScore;
++  };
++
++  if (scoreProvenOptimal()) {
++    if (std::get<2>(bestFullScore) > 0)
++      tryAlternative(/*reverseTies=*/true, hasPenalty);
++    return best;
+   }
+ 
+   // The two greedy orders can expose different paths through the same
+   // handoff. Keep both sets of constraints for refinement.
+-  auto other = solver.choose(required, true, rows);
 -  assert(other && "changing ties cannot change feasibility");
 -  if (solver.score(*other) < bestScore)
 -    best.swap(other);
 -  best->lowerBound = std::max(best->lowerBound, other->lowerBound);
-+  auto tryAlternative = [&](bool reverseTies, bool usePenalty) {
-+    auto other = solver.choose(required, reverseTies, usePenalty);
-+    assert(other && "changing ties cannot change feasibility");
-+    auto otherScore = solver.score(*other);
-+    if (otherScore < bestScore) {
-+      best.swap(other);
-+      bestScore = otherScore;
-+    }
-+    best->lowerBound = std::max(best->lowerBound, other->lowerBound);
-+  };
-+  if (best->cost > best->lowerBound || std::get<1>(bestScore) > 0 ||
-+      std::get<2>(bestScore) > 0)
-+    tryAlternative(/*reverseTies=*/true, hasPenalty);
++  tryAlternative(/*reverseTies=*/true, hasPenalty);
 +  // Penalty-guided tie-breaking can miss a cheaper cut or a lower cross-warp
 +  // cost; fall back to pure slack ties unless (cost, multiWarpCost) is already
 +  // proven optimal.
-+  if (hasPenalty &&
-+      (best->cost > best->lowerBound || std::get<1>(bestScore) > 0)) {
++  if (hasPenalty && !scoreProvenOptimal()) {
 +    tryAlternative(/*reverseTies=*/false, /*usePenalty=*/false);
-+    if (best->cost > best->lowerBound || std::get<1>(bestScore) > 0)
++    if (!scoreProvenOptimal())
 +      tryAlternative(/*reverseTies=*/true, /*usePenalty=*/false);
 +  }
+   solver.refine(required, *best, rows, costs);
    return best;
  }
- 
-
---- a/test/TritonNvidiaGPU/membar.mlir
-+++ b/test/TritonNvidiaGPU/membar.mlir
-@@ -1336,3 +1336,108 @@
-     tt.return
-   }
- }
-+
-+// -----
-+
-+#blocked_dot = #ttg.blocked<{sizePerThread = [1, 4], threadsPerWarp = [4, 8], warpsPerCTA = [4, 1], order = [1, 0]}>
-+#shared_dot = #ttg.swizzled_shared<{vec = 2, perPhase = 2, maxPhase = 4, order = [1, 0]}>
-+#mma_dot = #ttg.nvidia_mma<{versionMajor = 2, warpsPerCTA = [4, 1], instrShape = [16, 8]}>
-+#dot_a = #ttg.dot_op<{opIdx = 0, parent = #mma_dot, kWidth = 2}>
-+#dot_b = #ttg.dot_op<{opIdx = 1, parent = #mma_dot, kWidth = 2}>
-+#smem_dot = #ttg.shared_memory
-+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:80"} {
-+  // Keep barriers before consecutive dot-operand local loads so both operands
-+  // are not forced live simultaneously across a barrier.
-+  // CHECK-LABEL: @dot_operand_local_load_barrier_placement
-+  // CHECK: cf.cond_br
-+  // CHECK: ttg.local_alloc
-+  // CHECK-NEXT: ttg.barrier local
-+  // CHECK-NEXT: ttg.local_load
-+  // CHECK-NEXT: ttg.local_load
-+  // CHECK-NEXT: tt.dot
-+  // PREP-LABEL: @dot_operand_local_load_barrier_placement
-+  // PREP: cf.cond_br
-+  // PREP: ttg.local_alloc
-+  // PREP-NEXT: ttg.barrier local
-+  // PREP-NEXT: ttg.local_load
-+  // PREP-NEXT: ttg.local_load
-+  // PREP-NEXT: tt.dot
-+  tt.func @dot_operand_local_load_barrier_placement(%lb: i32, %ub: i32, %step: i32, %a: tensor<64x64xf16, #blocked_dot>, %b_ptr: tensor<64x64x!tt.ptr<f16>, #blocked_dot>) -> tensor<64x64xf32, #mma_dot> {
-+    %c0 = arith.constant dense<0.0> : tensor<64x64xf32, #mma_dot>
-+    %a_smem = ttg.local_alloc %a : (tensor<64x64xf16, #blocked_dot>) -> !ttg.memdesc<64x64xf16, #shared_dot, #smem_dot>
-+    %res = scf.for %iv = %lb to %ub step %step iter_args(%acc = %c0) -> (tensor<64x64xf32, #mma_dot>) : i32 {
-+      %b = tt.load %b_ptr : tensor<64x64x!tt.ptr<f16>, #blocked_dot>
-+      %b_smem = ttg.local_alloc %b : (tensor<64x64xf16, #blocked_dot>) -> !ttg.memdesc<64x64xf16, #shared_dot, #smem_dot>
-+      %a_dot = ttg.local_load %a_smem : !ttg.memdesc<64x64xf16, #shared_dot, #smem_dot> -> tensor<64x64xf16, #dot_a>
-+      %b_dot = ttg.local_load %b_smem : !ttg.memdesc<64x64xf16, #shared_dot, #smem_dot> -> tensor<64x64xf16, #dot_b>
-+      %acc_next = tt.dot %a_dot, %b_dot, %acc : tensor<64x64xf16, #dot_a> * tensor<64x64xf16, #dot_b> -> tensor<64x64xf32, #mma_dot>
-+      scf.yield %acc_next : tensor<64x64xf32, #mma_dot>
-+    }
-+    tt.return %res : tensor<64x64xf32, #mma_dot>
-+  }
-+
-+  // Consuming dot ops end dot-operand liveness so post-dot WAR barriers stay
-+  // after `tt.dot` instead of splitting the preceding `local_load` pair.
-+  // CHECK-LABEL: @dot_operand_post_dot_war_barrier_placement
-+  // CHECK: ttg.local_store
-+  // CHECK: ttg.local_store
-+  // CHECK-NEXT: ttg.barrier local
-+  // CHECK-NEXT: ttg.local_load
-+  // CHECK-NEXT: ttg.local_load
-+  // CHECK-NEXT: tt.dot
-+  // CHECK-NEXT: ttg.barrier local
-+  // CHECK-NEXT: ttg.local_store
-+  // PREP-LABEL: @dot_operand_post_dot_war_barrier_placement
-+  // PREP: ttg.local_store
-+  // PREP: ttg.local_store
-+  // PREP-NEXT: ttg.barrier local
-+  // PREP-NEXT: ttg.local_load
-+  // PREP-NEXT: ttg.local_load
-+  // PREP-NEXT: tt.dot
-+  // PREP-NEXT: ttg.barrier local
-+  // PREP-NEXT: ttg.local_store
-+  tt.func @dot_operand_post_dot_war_barrier_placement(%a: tensor<64x64xf16, #blocked_dot>, %b: tensor<64x64xf16, #blocked_dot>) -> tensor<64x64xf32, #mma_dot> {
-+    %c0 = arith.constant dense<0.0> : tensor<64x64xf32, #mma_dot>
-+    %a_smem = ttg.local_alloc : () -> !ttg.memdesc<64x64xf16, #shared_dot, #smem_dot, mutable>
-+    %b_smem = ttg.local_alloc : () -> !ttg.memdesc<64x64xf16, #shared_dot, #smem_dot, mutable>
-+    ttg.local_store %a, %a_smem : tensor<64x64xf16, #blocked_dot> -> !ttg.memdesc<64x64xf16, #shared_dot, #smem_dot, mutable>
-+    ttg.local_store %b, %b_smem : tensor<64x64xf16, #blocked_dot> -> !ttg.memdesc<64x64xf16, #shared_dot, #smem_dot, mutable>
-+    %a_dot = ttg.local_load %a_smem : !ttg.memdesc<64x64xf16, #shared_dot, #smem_dot, mutable> -> tensor<64x64xf16, #dot_a>
-+    %b_dot = ttg.local_load %b_smem : !ttg.memdesc<64x64xf16, #shared_dot, #smem_dot, mutable> -> tensor<64x64xf16, #dot_b>
-+    %dot = tt.dot %a_dot, %b_dot, %c0 : tensor<64x64xf16, #dot_a> * tensor<64x64xf16, #dot_b> -> tensor<64x64xf32, #mma_dot>
-+    ttg.local_store %a, %a_smem : tensor<64x64xf16, #blocked_dot> -> !ttg.memdesc<64x64xf16, #shared_dot, #smem_dot, mutable>
-+    tt.return %dot : tensor<64x64xf32, #mma_dot>
-+  }
-+
-+  // Pure ops producing `#ttg.dot_op` tensors extend operand liveness to `tt.dot`.
-+  // CHECK-LABEL: @dot_operand_transitive_pure_op_barrier_placement
-+  // CHECK: cf.cond_br
-+  // CHECK: ttg.local_alloc
-+  // CHECK-NEXT: ttg.barrier local
-+  // CHECK-NEXT: ttg.local_load
-+  // CHECK-NEXT: arith.negf
-+  // CHECK-NEXT: ttg.local_load
-+  // CHECK-NEXT: tt.dot
-+  // PREP-LABEL: @dot_operand_transitive_pure_op_barrier_placement
-+  // PREP: cf.cond_br
-+  // PREP: ttg.local_alloc
-+  // PREP-NEXT: ttg.barrier local
-+  // PREP-NEXT: ttg.local_load
-+  // PREP-NEXT: arith.negf
-+  // PREP-NEXT: ttg.local_load
-+  // PREP-NEXT: tt.dot
-+  tt.func @dot_operand_transitive_pure_op_barrier_placement(%lb: i32, %ub: i32, %step: i32, %a: tensor<64x64xf16, #blocked_dot>, %b_ptr: tensor<64x64x!tt.ptr<f16>, #blocked_dot>) -> tensor<64x64xf32, #mma_dot> {
-+    %c0 = arith.constant dense<0.0> : tensor<64x64xf32, #mma_dot>
-+    %a_smem = ttg.local_alloc %a : (tensor<64x64xf16, #blocked_dot>) -> !ttg.memdesc<64x64xf16, #shared_dot, #smem_dot>
-+    %res = scf.for %iv = %lb to %ub step %step iter_args(%acc = %c0) -> (tensor<64x64xf32, #mma_dot>) : i32 {
-+      %b = tt.load %b_ptr : tensor<64x64x!tt.ptr<f16>, #blocked_dot>
-+      %b_smem = ttg.local_alloc %b : (tensor<64x64xf16, #blocked_dot>) -> !ttg.memdesc<64x64xf16, #shared_dot, #smem_dot>
-+      %a_dot = ttg.local_load %a_smem : !ttg.memdesc<64x64xf16, #shared_dot, #smem_dot> -> tensor<64x64xf16, #dot_a>
-+      %a_neg = arith.negf %a_dot : tensor<64x64xf16, #dot_a>
-+      %b_dot = ttg.local_load %b_smem : !ttg.memdesc<64x64xf16, #shared_dot, #smem_dot> -> tensor<64x64xf16, #dot_b>
-+      %acc_next = tt.dot %a_neg, %b_dot, %acc : tensor<64x64xf16, #dot_a> * tensor<64x64xf16, #dot_b> -> tensor<64x64xf32, #mma_dot>
-+      scf.yield %acc_next : tensor<64x64xf32, #mma_dot>
-+    }
-+    tt.return %res : tensor<64x64xf32, #mma_dot>
-+  }
-+}
 
 --- a/unittest/Analysis/MembarCutTest.cpp
 +++ b/unittest/Analysis/MembarCutTest.cpp
-@@ -461,4 +461,87 @@
+@@ -672,4 +672,92 @@ TEST(MembarCut, BranchBypassesOnlyLegalInsertionPoint) {
    checkPlacements(cfg, demand, [](const llvm::BitVector &) { return false; });
  }
  
@@ -460,19 +395,24 @@ each CFG node's pre-op gap in `placeBarriers` (`Pass.cpp`) and use
 +  ASSERT_TRUE(cut);
 +  EXPECT_EQ(cut->cost, 2u);
 +  EXPECT_EQ(cut->lowerBound, 2u);
-+  EXPECT_TRUE(cut->sites.test(site(2, SyncKind::RegionBarrier)));
-+  EXPECT_FALSE(cut->sites.test(site(1, SyncKind::RegionBarrier)));
++  EXPECT_TRUE(cut->sites.test(site(2, SyncKind::WarpBarrier)));
++  EXPECT_FALSE(cut->sites.test(site(1, SyncKind::WarpBarrier)));
 +}
 +
 +TEST(MembarCut, TieBreakPenaltyInLoopSlackTieBreak) {
-+  auto cfg = linearCFG({0, 4, 4, 4, 4, 1});
++  auto cfg = linearCFG({0, 4, 4, 4, 4, 1, 1, 1, 1});
 +  for (unsigned i = 1; i <= 4; ++i)
 +    cfg.nodes[i].loopDepth = 1;
 +  cfg.nodes[1].next.push_back({5});
 +  cfg.nodes[4].next = {{1, true}};
 +  cfg.nodes[3].tieBreakPenalty = 1024;
-+  auto cut = solveMembarCut(
-+      cfg, {{3, 3, SyncKind::RegionBarrier}, {3, 5, SyncKind::RegionBarrier}});
++  // `{1, 8}` forces a separate exit barrier so cost 5 is optimal (preventing
++  // exact refinement from merging `{3, 3}` and `{3, 5}` into node 1 or 4),
++  // while staying longer than `{3, 5}` so `{3, 5}` charges the loop nodes first
++  // and triggers the `loopSlack` tie-break on `{3, 3}`.
++  auto cut = solveMembarCut(cfg, {{3, 3, SyncKind::RegionBarrier},
++                                  {3, 5, SyncKind::RegionBarrier},
++                                  {1, 8, SyncKind::RegionBarrier}});
 +  ASSERT_TRUE(cut);
 +  EXPECT_EQ(cut->cost, 5u);
 +  EXPECT_TRUE(cut->sites.test(site(2, SyncKind::RegionBarrier)));

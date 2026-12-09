@@ -27,7 +27,7 @@ Workarounds for older ptxas versions (such as PTXAS 8.7 in CUDA 12.8):
 
 --- a/python/test/unit/language/test_core.py
 +++ b/python/test/unit/language/test_core.py
-@@ -5435,6 +5435,14 @@ def test_dot3d(B, num_warps, M, N, K, BLOCK_M, BLOCK_N, in_dtype_str, out_dtype_
+@@ -5470,6 +5470,14 @@ def test_dot3d(B, num_warps, M, N, K, BLOCK_M, BLOCK_N, in_dtype_str, out_dtype_
          triton.cdiv(M, BLOCK_M),
          triton.cdiv(N, BLOCK_N),
      )
@@ -42,7 +42,7 @@ Workarounds for older ptxas versions (such as PTXAS 8.7 in CUDA 12.8):
      kernel[grid](
          x_tri,
          y_tri,
-@@ -5455,6 +5463,7 @@ def test_dot3d(B, num_warps, M, N, K, BLOCK_M, BLOCK_N, in_dtype_str, out_dtype_
+@@ -5490,6 +5498,7 @@ def test_dot3d(B, num_warps, M, N, K, BLOCK_M, BLOCK_N, in_dtype_str, out_dtype_
          INPUT_PRECISION=input_precision,
          out_dtype=out_dtype,
          num_warps=num_warps,
@@ -147,7 +147,7 @@ Workarounds for older ptxas versions (such as PTXAS 8.7 in CUDA 12.8):
 
 --- a/third_party/nvidia/lib/TritonNVIDIAGPUToLLVM/LoadStoreOpToLLVM.cpp
 +++ b/third_party/nvidia/lib/TritonNVIDIAGPUToLLVM/LoadStoreOpToLLVM.cpp
-@@ -190,12 +190,9 @@ struct LoadStoreConversionBase {
+@@ -191,12 +191,9 @@ struct LoadStoreConversionBase {
      auto pointeeBitWidth = triton::getPointeeBitWidth(tensorTy);
      LDBG("getVectorSize contiguity = " << contiguity << " pointeeBitWidth = "
                                         << pointeeBitWidth);

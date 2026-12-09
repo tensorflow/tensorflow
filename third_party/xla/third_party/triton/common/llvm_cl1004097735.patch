@@ -14,7 +14,7 @@
 
 --- a/python/src/ir.cc
 +++ b/python/src/ir.cc
-@@ -1007,7 +1007,7 @@ void init_triton_ir(py::module_ &m) {
+@@ -1016,7 +1016,7 @@ void init_triton_ir(py::module_ &m) {
                                           self.getBuilder().getBoolAttr(true));
               mlir::LLVM::LoopAnnotationAttr la =
                   mlir::LLVM::LoopAnnotationAttr::get(

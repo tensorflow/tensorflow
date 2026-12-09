@@ -13,7 +13,7 @@
 
 --- a/lib/Analysis/AxisInfo.cpp
 +++ b/lib/Analysis/AxisInfo.cpp
-@@ -1281,7 +1281,8 @@ void AxisInfoAnalysis::setToEntryState(dataflow::Lattice<AxisInfo> *lattice) {
+@@ -1279,7 +1279,8 @@ void AxisInfoAnalysis::setToEntryState(dataflow::Lattice<AxisInfo> *lattice) {
  void AxisInfoAnalysis::visitNonControlFlowArguments(
      Operation *op, const RegionSuccessor & /*successor*/,
      ValueRange /*nonSuccessorInputs*/,

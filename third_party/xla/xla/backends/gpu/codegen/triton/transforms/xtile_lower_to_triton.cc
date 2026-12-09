@@ -421,7 +421,8 @@ class LowerScan : public mlir::OpRewritePattern<::xla::xtile::ScanOp> {
             ? int_type
             : mlir::RankedTensorType::get(reduced_shape, int_type);
     auto reduce_op =
-        ttir::ReduceOp::create(rewriter, loc, reduced_type, masked, axis);
+        ttir::ReduceOp::create(rewriter, loc, reduced_type, masked, axis,
+                               ttir::InThreadReductionAttr{});
     {
       mlir::OpBuilder::InsertionGuard guard(rewriter);
       mlir::Block* block = rewriter.createBlock(

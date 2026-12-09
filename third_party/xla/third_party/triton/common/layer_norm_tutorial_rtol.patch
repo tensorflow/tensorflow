@@ -6,7 +6,7 @@ Remove once https://github.com/triton-lang/triton/pull/13131 is integrated.
 
 --- a/python/tutorials/05-layer-norm.py
 +++ b/python/tutorials/05-layer-norm.py
-@@ -319,8 +319,8 @@
+@@ -319,8 +319,8 @@ def test_layer_norm(M, N, dtype, eps=1e-5, device=DEVICE):
      # compare
      assert torch.allclose(y_tri, y_ref, atol=1e-2, rtol=0)
      assert torch.allclose(dx_tri, dx_ref, atol=1e-2, rtol=0)
