@@ -1961,6 +1961,45 @@ Plan OptimizePlan(Plan plan, bool a_is_tiled, bool b_is_tiled,
   return opt.LowerLeftovers(opt.Optimize(std::move(plan)));
 }
 
+// A list of `TiledAxis` entries defines how an array's element indices map to
+// byte offsets: an element with index `e` in dimension `dim` contributes
+// `((e / unit_size) % extent) * stride` to the byte offset for each `TiledAxis`
+// with that `dim`.
+//
+// An untiled array has one `TiledAxis` per dimension (`unit_size = 1`), with
+// contiguous or caller-supplied byte strides. Applying a tile divides each
+// tiled dimension's `TiledAxis` into a tile-index `TiledAxis` and a within-tile
+// `TiledAxis`, with all tile-index entries ordered before all within-tile
+// entries; a nested sub-tile divides the within-tile entries again the same
+// way. Each dimension has one outermost (`!is_inner`) `TiledAxis`, whose
+// `stride` steps between top-level tiles (and may be set by `input_striding`),
+// while within-tile (`is_inner`) entries have contiguous strides.
+//
+// For example, a 2-byte `[M, N]` array with tiling `(8, 128)(2, 1)` (8x128
+// tiles, each divided into a 4x128 grid of 2x1 sub-tiles) has six `TiledAxis`
+// entries:
+//   - `(d0, u=8,   ext=ceil(M/8),   s=ceil(N/128)*2048)` (8x128 tile rows)
+//   - `(d1, u=128, ext=ceil(N/128), s=2048)`             (8x128 tile cols)
+//   - `(d0, u=2,   ext=4,           s=512,  is_inner)`   (2x1 sub-tile rows)
+//   - `(d1, u=1,   ext=128,         s=4,    is_inner)`   (2x1 sub-tile cols)
+//   - `(d0, u=1,   ext=2,           s=2,    is_inner)`   (rows in 2x1 sub-tile)
+//   - `(d1, u=1,   ext=1,           s=2,    is_inner)`   (cols in 2x1 sub-tile)
+// Without tiling, the same array has two entries:
+//   `{(d0, u=1, ext=M, s=2*N), (d1, u=1, ext=N, s=2)}`.
+struct TiledAxis {
+  // Array dimension in `[0, ndim)` that this entry belongs to.
+  int dim;
+  // Number of elements along `dim` covered by one step of this entry (1 for
+  // single elements, the sub-tile size for sub-tiles, the tile size for tiles).
+  int64_t unit_size;
+  // Number of steps along this entry (`0` iff `dims[dim] == 0`).
+  int64_t extent;
+  // Byte offset between consecutive steps along this entry.
+  int64_t stride;
+  // True for within-tile entries; false for a dimension's outermost entry.
+  bool is_inner;
+};
+
 // Internal planning state used during `BuildTransposePlan`.
 struct Planner {
   // Number of chunks requested.
@@ -1980,27 +2019,9 @@ struct Planner {
   // the corresponding dimension of A?
   absl::InlinedVector<int64_t, 4> permutation;
 
-  // Leading-dimension sizes (byte strides) of each dimension at each tiling
-  // level: `lda[0]` / `ldb[0]` are strides across outermost tiles, and
-  // `lda[1..L]` / `ldb[1..L]` are strides for tile interiors (outermost to
-  // innermost). Size is always `tilings.size() + 1` (1 when untiled).
-  //
-  // Multi-level tile sizes in each dimension, outermost (level 0) to innermost
-  // (level L-1). Each level has size equal to the number of dimensions; a 1
-  // entry means that dimension is not tiled at that level. Empty means untiled.
-  //
-  // Running example: a 2D `[M, N]` array of 2-byte values with tiling
-  // `(8, 128)(2, 1)` (outer 8x128 tiles, each split into a 4x128 grid of 2x1
-  // pairs):
-  //   - `a_tilings` = `{{8, 128}, {2, 1}}`
-  //   - `lda[0]`    = `{ceil(N / 128) * 2048, 2048}` (across 8x128 tiles)
-  //   - `lda[1]`    = `{512, 4}`                     (across 2x1 pairs)
-  //   - `lda[2]`    = `{2, 2}`                       (within a 2x1 pair)
-  // If untiled, `a_tilings` is empty and `lda` has 1 level: `{{2 * N, 2}}`.
-  absl::InlinedVector<absl::InlinedVector<int64_t, 4>, 3> lda;
-  absl::InlinedVector<absl::InlinedVector<int64_t, 4>, 3> ldb;
-  absl::InlinedVector<absl::InlinedVector<int64_t, 4>, 2> a_tilings;
-  absl::InlinedVector<absl::InlinedVector<int64_t, 4>, 2> b_tilings;
+  // `TiledAxis` lists for A and B from `ParseTilingSpecification`.
+  absl::InlinedVector<TiledAxis, 8> a_axes;
+  absl::InlinedVector<TiledAxis, 8> b_axes;
   bool a_is_tiled = false;
   bool b_is_tiled = false;
   bool is_identity_permutation = false;
@@ -2092,142 +2113,103 @@ struct Planner {
 
 }  // namespace
 
-// Computes byte strides for a tiled array (with zero, one, or multiple tiling
-// levels), populating `strides` with `tilings.size() + 1` levels from
-// outermost (`strides[0]`) to innermost (`strides[L]`):
-//   - `strides[L]`: stride of 1 element along dimension `d` inside an
-//     innermost `tilings[L - 1]` tile.
-//   - `strides[l]` (`1 <= l < L`): stride from one `tilings[l]` block to the
-//     next along dimension `d` inside a `tilings[l - 1]` tile.
-//   - `strides[0]`: stride from one top-level `tilings[0]` tile to the next
-//     along dimension `d` (`ceil(dims[d] / tilings[0][d])` tiles).
+// Returns the byte stride between adjacent logical elements `e` and `e + 1`
+// along `dim`: the stride of the innermost non-trivial (`!is_inner ||
+// extent > 1`) axis of `dim` (which always has `unit_size == 1`).
 //
-// For example, on a 2D array `[M, N]` of 2-byte values with tiling `(8, 128)`
-// and inner tiling `(2, 1)`:
-//   - `strides[2]` = `{2, 2}`   (inside a `2 x 1` pair)
-//   - `strides[1]` = `{512, 4}` (across the `4 x 128` grid of `2 x 1` pairs
-//                                inside an `8 x 128` tile)
-//   - `strides[0]` = `{ceil(N / 128) * 2048, 2048}`
-static void ComputeStrides(
-    int64_t elem_size_in_bytes, absl::Span<const int64_t> dims,
-    absl::Span<const absl::InlinedVector<int64_t, 4>> tilings,
-    absl::InlinedVector<absl::InlinedVector<int64_t, 4>, 3>& strides) {
-  const int ndim = static_cast<int>(dims.size());
-  const int num_levels = static_cast<int>(tilings.size());
-  strides.resize(num_levels + 1);
-  int64_t acc = elem_size_in_bytes;
-  for (int l = num_levels; l >= 1; --l) {
-    strides[l].resize(ndim);
-    for (int d = ndim - 1; d >= 0; --d) {
-      strides[l][d] = acc;
-      const int64_t next_t = (l < num_levels) ? tilings[l][d] : 1;
-      acc *= tilings[l - 1][d] / next_t;
+// For example, with `(8, 128)(2, 1)` on 2-byte `[M, N]`, dimension 1 has tile
+// size 128 at level 0 and size 1 at level 1; its innermost non-trivial axis is
+// `(d1, u=1, ext=128, s=4)` (returning 4 bytes, stepping to the next 2x1 pair),
+// while dimension 0's is `(d0, u=1, ext=2, s=2)` (returning 2 bytes).
+static int64_t InnermostStride(absl::Span<const TiledAxis> axes, int dim) {
+  for (auto it = axes.rbegin(); it != axes.rend(); ++it) {
+    if (it->dim == dim && (!it->is_inner || it->extent > 1)) {
+      DCHECK_EQ(it->unit_size, 1);
+      return it->stride;
     }
   }
-  strides[0].resize(ndim);
-  for (int d = ndim - 1; d >= 0; --d) {
-    strides[0][d] = acc;
-    const int64_t outer_t = (num_levels > 0) ? tilings[0][d] : 1;
-    acc *= CeilOfRatio(dims[d], outer_t);
-  }
+  LOG(FATAL) << "Missing unit_size==1 axis for dim " << dim;
 }
 
-// Returns the byte stride between two adjacent elements along dimension `d`.
-//
-// A dimension can have tile size > 1 at an outer level and tile size 1 at
-// deeper levels. For example, with `(8, 128)` and `(2, 1)` on 2-byte values,
-// dimension 1 has tile size 128 at level 0 and tile size 1 at level 1, so
-// moving by 1 element along dimension 1 steps to the next `2 x 1` pair at
-// level 1 (`strides[1][1] = 4` bytes), not `strides[2][1]`. We therefore
-// return `strides[l + 1][d]` from the deepest level `l` where
-// `tilings[l][d] > 1`, or `strides[0][d]` if dimension `d` is not tiled.
-static int64_t InnermostStride(
-    int d, absl::Span<const absl::InlinedVector<int64_t, 4>> strides,
-    absl::Span<const absl::InlinedVector<int64_t, 4>> tilings) {
-  for (int l = static_cast<int>(tilings.size()) - 1; l >= 0; --l) {
-    if (tilings[l][d] > 1) {
-      return strides[l + 1][d];
-    }
-  }
-  return strides[0][d];
+static bool HasNonTrivialTiling(absl::Span<const TiledAxis> axes) {
+  return absl::c_any_of(
+      axes, [](const TiledAxis& a) { return a.is_inner && a.extent > 1; });
 }
 
-static bool HasNonTrivialTiling(
-    absl::Span<const absl::InlinedVector<int64_t, 4>> tilings) {
-  return absl::c_any_of(tilings, [](const auto& level) {
-    return absl::c_any_of(level, [](int64_t x) { return x != 1; });
+static std::string FormatAxes(absl::Span<const TiledAxis> axes) {
+  if (axes.empty()) {
+    return "none";
+  }
+  return absl::StrJoin(axes, ",", [](std::string* out, const TiledAxis& a) {
+    absl::StrAppendFormat(out, "(d%d,u=%d,ext=%d,s=%d%s)", a.dim, a.unit_size,
+                          a.extent, a.stride, a.is_inner ? "*" : "");
   });
 }
 
-static std::string FormatLevels(
-    absl::Span<const absl::InlinedVector<int64_t, 4>> levels) {
-  if (levels.empty()) {
-    return "none";
-  }
-  return absl::StrJoin(
-      levels, "",
-      [](std::string* out, const absl::InlinedVector<int64_t, 4>& v) {
-        absl::StrAppend(out, "(", absl::StrJoin(v, ","), ")");
-      });
+// Returns the padded element count (ignoring any overridden `input_striding`):
+// for each dimension, its outer tile axis (`ceil(dims[d] / t0)`) and
+// evenly-dividing inner sub-tile axes multiply to `RoundUpTo(dims[d], t0)`.
+// An empty `axes` (0D scalar) yields 1, and any zero-sized dimension yields 0.
+static int64_t PaddedNumElems(absl::Span<const TiledAxis> axes) {
+  return absl::c_accumulate(
+      axes, int64_t{1},
+      [](int64_t acc, const TiledAxis& a) { return acc * a.extent; });
 }
 
-// Only the outermost tiling level affects the padded element count because
-// each deeper level evenly divides its enclosing level (rearranging elements
-// within an outer tile without adding further padding).
-int64_t Planner::InputNumElems() const {
-  int64_t size = 1;
-  for (size_t i = 0; i < a_dims.size(); ++i) {
-    const int64_t t0 = a_tilings.empty() ? 1 : a_tilings[0][i];
-    size *= RoundUpTo(a_dims[i], t0);
-  }
-  return size;
-}
+int64_t Planner::InputNumElems() const { return PaddedNumElems(a_axes); }
 
-int64_t Planner::OutputNumElems() const {
-  int64_t size = 1;
-  for (size_t i = 0; i < a_dims.size(); ++i) {
-    const int64_t t0 = b_tilings.empty() ? 1 : b_tilings[0][i];
-    size *= RoundUpTo(a_dims[permutation[i]], t0);
-  }
-  return size;
-}
+int64_t Planner::OutputNumElems() const { return PaddedNumElems(b_axes); }
 
-// Parses and validates a multi-level tiling specification, and populates
-// `tilings` (each level padded on the left with 1s to length `ndim`).
+// Parses and validates a multi-level tiling specification in two steps:
+//   1. Iteratively splits each level's `ndim` inner axes into outer
+//      `ceil(extent / t)` quotients (with `unit_size * t`) and inner `t`
+//      remainders (validating that subtiles divide their enclosing inner tile
+//      evenly).
+//   2. Assigns byte strides right-to-left (contiguous within tiles, and either
+//      `outer_striding` or contiguous for outermost entries).
+//
+// Expansion trace on 2-byte `[M, N]` with `(8, 128)(2, 1)`:
+//   start:    [(d0, u=1, M), (d1, u=1, N)]
+//   (8, 128): [(d0, 8, M/8), (d1, 128, N/128), (d0, 1, 8)*, (d1, 1, 128)*]
+//   (2, 1):   [..., (d0, 2, 4)*, (d1, 1, 128)*, (d0, 1, 2)*, (d1, 1, 1)*]
 static absl::Status ParseTilingSpecification(
-    int ndim, absl::Span<const absl::Span<int64_t const>> tilings_spec,
-    bool nonstandard_layout,
-    absl::InlinedVector<absl::InlinedVector<int64_t, 4>, 2>& tilings) {
-  tilings.clear();
-  if (tilings_spec.empty()) {
-    return absl::OkStatus();
+    int64_t elem_size_in_bytes, absl::Span<const int64_t> dims,
+    absl::Span<const absl::Span<int64_t const>> tilings_spec,
+    std::optional<absl::Span<int64_t const>> outer_striding,
+    bool nonstandard_layout, absl::InlinedVector<TiledAxis, 8>& axes) {
+  const int ndim = static_cast<int>(dims.size());
+  axes.clear();
+  absl::InlinedVector<TiledAxis, 4> inner;
+  inner.reserve(ndim);
+  for (int d = 0; d < ndim; ++d) {
+    inner.push_back(TiledAxis{d, 1, dims[d], 0, false});
   }
-  absl::InlinedVector<absl::InlinedVector<int64_t, 4>, 2> parsed;
-  parsed.reserve(tilings_spec.size());
   for (size_t level = 0; level < tilings_spec.size(); ++level) {
-    absl::Span<int64_t const> tiling_spec = tilings_spec[level];
-    if (tiling_spec.size() > static_cast<size_t>(ndim)) {
+    absl::Span<int64_t const> tile = tilings_spec[level];
+    if (tile.size() > static_cast<size_t>(ndim)) {
       return InvalidArgument(
           "Tiling (%s) must have at most as many dimensions as the array (%d)",
-          absl::StrJoin(tiling_spec, ","), ndim);
+          absl::StrJoin(tile, ","), ndim);
     }
-    absl::InlinedVector<int64_t, 4> t(ndim, 1);
-    int offset = ndim - static_cast<int>(tiling_spec.size());
-    for (size_t i = 0; i < tiling_spec.size(); ++i) {
-      int64_t d = tiling_spec[i];
-      if (d < 1) {
+    const size_t offset = ndim - tile.size();
+    for (int i = 0; i < ndim; ++i) {
+      const int64_t t =
+          (static_cast<size_t>(i) < offset) ? 1 : tile[i - offset];
+      if (t < 1) {
         return InvalidArgument("Tiling sizes (%s) must be >= 1",
-                               absl::StrJoin(tiling_spec, ","));
+                               absl::StrJoin(tile, ","));
       }
-      if (!parsed.empty() && parsed.back()[offset + i] % d != 0) {
+      if (inner[i].is_inner && inner[i].extent % t != 0) {
         return InvalidArgument(
             "Subtiling (%s) must divide enclosing tiling (%s) at dimension %d",
-            absl::StrJoin(tiling_spec, ","),
-            absl::StrJoin(tilings_spec[level - 1], ","), offset + i);
+            absl::StrJoin(tile, ","),
+            absl::StrJoin(tilings_spec[level - 1], ","), i);
       }
-      t[offset + i] = d;
+      axes.push_back(TiledAxis{inner[i].dim, inner[i].unit_size * t,
+                               CeilOfRatio(inner[i].extent, t), 0,
+                               inner[i].is_inner});
+      inner[i] = TiledAxis{inner[i].dim, inner[i].unit_size, t, 0, true};
     }
-    parsed.push_back(std::move(t));
   }
   if (ndim == 1 && !nonstandard_layout) {
     // Tiling doesn't do anything for a rank-1 array with default strides,
@@ -2235,9 +2217,29 @@ static absl::Status ParseTilingSpecification(
     // we can ignore it.
     // TODO(phawkins): this seems like it should be a loop optimization, not
     // done here.
-    return absl::OkStatus();
+    axes = {TiledAxis{0, 1, dims[0], 0, false}};
+  } else {
+    for (const TiledAxis& a : inner) {
+      axes.push_back(a);
+    }
   }
-  tilings = std::move(parsed);
+  if (outer_striding.has_value() && outer_striding->size() != dims.size()) {
+    return InvalidArgument(
+        "dims and input_striding must have equal sizes, got %d and %d",
+        dims.size(), outer_striding->size());
+  }
+  // Within-tile (`is_inner`) entries sit after all outermost (`!is_inner`)
+  // entries and are always contiguous; outermost entries use `outer_striding`
+  // when provided, or contiguous strides otherwise.
+  int64_t acc = elem_size_in_bytes;
+  for (int i = static_cast<int>(axes.size()) - 1; i >= 0; --i) {
+    if (!axes[i].is_inner && outer_striding.has_value()) {
+      axes[i].stride = (*outer_striding)[axes[i].dim];
+    } else {
+      axes[i].stride = acc;
+      acc *= axes[i].extent;
+    }
+  }
   return absl::OkStatus();
 }
 
@@ -2398,9 +2400,9 @@ struct ChunkPlanBuilder {
       return;
     }
     int64_t tile_bytes = plan.elem_size_in_bytes;
-    if (!plan.b_tilings.empty()) {
-      for (int64_t t : plan.b_tilings[0]) {
-        tile_bytes *= t;
+    for (const TiledAxis& a : plan.b_axes) {
+      if (!a.is_inner) {
+        tile_bytes *= a.unit_size;
       }
     }
     // Stop at the first loop whose output stride is smaller than one full tile
@@ -2735,36 +2737,20 @@ absl::StatusOr<FlattenedPlan> BuildTransposePlan(const PlanOptions& o) {
   bool output_contiguity = o.chunk_contiguity == ChunkContiguity::kOutput;
   bool input_contiguity = o.chunk_contiguity == ChunkContiguity::kInput;
 
+  std::vector<int64_t> b_dims = Permute(o.dims, o.permutation);
   ABSL_RETURN_IF_ERROR(ParseTilingSpecification(
-      ndim, o.output_tiling,
+      plan.elem_size_in_bytes, b_dims, o.output_tiling,
+      /*outer_striding=*/std::nullopt,
       /*nonstandard_layout=*/output_contiguity || o.tile_padding.has_value() ||
           o.dest_bits_per_element.has_value(),
-      plan.b_tilings));
-
-  // Temporary vectors to hold un-permuted attributes
-  absl::InlinedVector<absl::InlinedVector<int64_t, 4>, 3> temp_lda;
-  absl::InlinedVector<absl::InlinedVector<int64_t, 4>, 2> temp_a_tilings;
+      plan.b_axes));
 
   // Parse the tile and stride specifications.
   ABSL_RETURN_IF_ERROR(ParseTilingSpecification(
-      ndim, o.input_tiling,
+      plan.elem_size_in_bytes, o.dims, o.input_tiling, o.input_striding,
       /*nonstandard_layout=*/o.input_striding.has_value() || input_contiguity ||
           o.src_bits_per_element.has_value(),
-      temp_a_tilings));
-  ComputeStrides(plan.elem_size_in_bytes, o.dims, temp_a_tilings, temp_lda);
-
-  // Override outer tile strides if explicit input_striding is provided.
-  if (o.input_striding) {
-    absl::Span<int64_t const> input_strides_in_bytes = *o.input_striding;
-    if (input_strides_in_bytes.size() != o.dims.size()) {
-      return InvalidArgument(
-          "dims and input_striding must have equal sizes, "
-          "got %d and %d",
-          o.dims.size(), input_strides_in_bytes.size());
-    }
-    temp_lda[0].assign(input_strides_in_bytes.begin(),
-                       input_strides_in_bytes.end());
-  }
+      plan.a_axes));
 
   // Sort the dimensions from slowest-varying (largest strides) to
   // fastest-varying (smallest strides).
@@ -2772,9 +2758,19 @@ absl::StatusOr<FlattenedPlan> BuildTransposePlan(const PlanOptions& o) {
   std::vector<int64_t> dim_order(ndim);
   absl::c_iota(dim_order, 0);
 
+  absl::InlinedVector<int64_t, 4> outer_strides(ndim, 0);
+  absl::InlinedVector<int64_t, 4> inner_strides(ndim, 0);
+  for (const TiledAxis& axis : plan.a_axes) {
+    if (!axis.is_inner) {
+      outer_strides[axis.dim] = axis.stride;
+    }
+    if (axis.unit_size == 1 && (!axis.is_inner || axis.extent > 1)) {
+      inner_strides[axis.dim] = axis.stride;
+    }
+  }
   auto cost = [&](int k) {
-    const int64_t outer_stride = temp_lda[0].at(k);
-    const int64_t inner_stride = InnermostStride(k, temp_lda, temp_a_tilings);
+    const int64_t outer_stride = outer_strides[k];
+    const int64_t inner_stride = inner_strides[k];
     // If there is a dimension with size equal to the element size, sort it
     // last. This ensures that we place any stride-1 dimension last.
     const bool is_stride1 = inner_stride == plan.elem_size_in_bytes;
@@ -2802,34 +2798,22 @@ absl::StatusOr<FlattenedPlan> BuildTransposePlan(const PlanOptions& o) {
   auto inv_dim_order = InversePermutation(dim_order);
   plan.a_dims.reserve(ndim);
   plan.permutation.reserve(ndim);
-  plan.lda.resize(temp_lda.size());
-  for (auto& level : plan.lda) {
-    level.reserve(ndim);
-  }
-  plan.a_tilings.resize(temp_a_tilings.size());
-  for (auto& level : plan.a_tilings) {
-    level.reserve(ndim);
-  }
-
   for (int i = 0; i < ndim; ++i) {
     int old_idx = dim_order[i];
     plan.a_dims.push_back(o.dims[old_idx]);
     plan.permutation.push_back(inv_dim_order[o.permutation[i]]);
-    for (size_t l = 0; l < temp_lda.size(); ++l) {
-      plan.lda[l].push_back(temp_lda[l][old_idx]);
-    }
-    for (size_t l = 0; l < temp_a_tilings.size(); ++l) {
-      plan.a_tilings[l].push_back(temp_a_tilings[l][old_idx]);
-    }
+  }
+  for (TiledAxis& axis : plan.a_axes) {
+    axis.dim = inv_dim_order[axis.dim];
   }
 
-  plan.a_is_tiled = HasNonTrivialTiling(plan.a_tilings);
-  plan.b_is_tiled = HasNonTrivialTiling(plan.b_tilings);
+  plan.a_is_tiled = HasNonTrivialTiling(plan.a_axes);
+  plan.b_is_tiled = HasNonTrivialTiling(plan.b_axes);
   if (plan.a_is_tiled && plan.b_is_tiled) {
     return Unimplemented(
         "Only one of the input and output may have a non-trivial tiling, "
         "got tilings: %s and %s",
-        FormatLevels(plan.a_tilings), FormatLevels(plan.b_tilings));
+        FormatAxes(plan.a_axes), FormatAxes(plan.b_axes));
   }
 
   plan.bits_per_element = o.elem_size_in_bytes * 8;
@@ -2907,30 +2891,26 @@ absl::StatusOr<FlattenedPlan> BuildTransposePlan(const PlanOptions& o) {
       const int b_paired_dim = to_f64 ? (ndim - 1)
                                       : static_cast<int>(InversePermutation(
                                             plan.permutation)[paired_dim]);
-      int64_t paired_stride = 0;
-      if (!to_f64) {
-        paired_stride = InnermostStride(paired_dim, plan.lda, plan.a_tilings);
-      } else {
-        std::vector<int64_t> b_dims = Permute(plan.a_dims, plan.permutation);
-        absl::InlinedVector<absl::InlinedVector<int64_t, 4>, 3> temp_ldb;
-        ComputeStrides(plan.elem_size_in_bytes, b_dims, plan.b_tilings,
-                       temp_ldb);
-        paired_stride = InnermostStride(b_paired_dim, temp_ldb, plan.b_tilings);
-      }
+      // EF57 stores each f64 as an adjacent pair of 4-byte floats along an
+      // even-sized dimension (`paired_dim` in A, `b_paired_dim` in B); verify
+      // the f64 side has innermost stride 4 bytes and no odd tile splits pairs.
+      const int64_t paired_stride =
+          to_f64 ? InnermostStride(plan.b_axes, b_paired_dim)
+                 : InnermostStride(plan.a_axes, paired_dim);
       if (plan.a_dims[paired_dim] % 2 != 0 || paired_stride != sizeof(float)) {
         return make_ef57_dim_error();
       }
-      for (const auto& t : plan.a_tilings) {
-        if (t[paired_dim] > 1 && t[paired_dim] % 2 != 0) {
-          return InvalidArgument(
-              "EF57 conversion requires even tiling on the paired dimension");
-        }
-      }
-      for (const auto& t : plan.b_tilings) {
-        if (t[b_paired_dim] > 1 && t[b_paired_dim] % 2 != 0) {
-          return InvalidArgument(
-              "EF57 conversion requires even tiling on the paired dimension");
-        }
+      auto has_odd_tiling = [](absl::Span<const TiledAxis> axes, int dim) {
+        // `a.unit_size * a.extent` is this level's tile size along `dim`.
+        return absl::c_any_of(axes, [dim](const TiledAxis& a) {
+          return a.dim == dim && a.is_inner && a.extent > 1 &&
+                 (a.unit_size * a.extent) % 2 != 0;
+        });
+      };
+      if (has_odd_tiling(plan.a_axes, paired_dim) ||
+          has_odd_tiling(plan.b_axes, b_paired_dim)) {
+        return InvalidArgument(
+            "EF57 conversion requires even tiling on the paired dimension");
       }
       break;
     }
@@ -3026,15 +3006,8 @@ absl::Status Planner::Initialize() {
   if (a_dims.empty()) {
     a_dims.push_back(1);
     permutation.push_back(0);
-    for (auto& level : lda) {
-      level.push_back(elem_size_in_bytes);
-    }
-    for (auto& level : a_tilings) {
-      level.push_back(1);
-    }
-    for (auto& level : b_tilings) {
-      level.push_back(1);
-    }
+    a_axes.push_back(TiledAxis{0, 1, 1, elem_size_in_bytes, false});
+    b_axes.push_back(TiledAxis{0, 1, 1, elem_size_in_bytes, false});
   }
 
   // permutation maps dimensions of b to a
@@ -3050,33 +3023,29 @@ absl::Status Planner::Initialize() {
     }
   }
 
-  std::vector<int64_t> b_dims = Permute(a_dims, permutation);
-  ComputeStrides(elem_size_in_bytes, b_dims, b_tilings, ldb);
-
-  // 1. Turn each dimension into its outer tile loop (level 0) plus any inner
-  //    tile loops (levels 1..L). At most one of A and B is tiled, so at each
-  //    level `l` at most one of `a_tilings[l]` and `b_tilings[l]` is > 1.
+  // 1. Turn each dimension into its nested loop group. At most one of A and B
+  //    is tiled.
   loop_order.clear();
   group_bounds.clear();
   group_bounds.reserve(ndim);
-  const int num_a_levels = static_cast<int>(a_tilings.size());
-  const int num_b_levels = static_cast<int>(b_tilings.size());
-  const int num_levels = std::max(num_a_levels, num_b_levels);
-
+  absl::Span<const TiledAxis> tiled_axes = a_is_tiled ? a_axes : b_axes;
+  absl::Span<const TiledAxis> untiled_axes = a_is_tiled ? b_axes : a_axes;
+  absl::InlinedVector<absl::InlinedVector<TiledAxis, 4>, 4> axes_by_dim(ndim);
+  for (const TiledAxis& axis : tiled_axes) {
+    axes_by_dim[axis.dim].push_back(axis);
+  }
+  absl::InlinedVector<int64_t, 4> untiled_strides(ndim, 0);
+  for (const TiledAxis& axis : untiled_axes) {
+    if (!axis.is_inner) {
+      untiled_strides[axis.dim] = axis.stride;
+    }
+  }
   for (int i = 0; i < ndim; ++i) {
     const int b_dim = inverse_permutation[i];
     const int64_t dim_size = a_dims[i];
-
-    auto level_tile_size = [&](int l) -> int64_t {
-      if (l >= num_levels) {
-        return 1;
-      }
-      const int64_t ta = (l < num_a_levels) ? a_tilings[l][i] : 1;
-      const int64_t tb = (l < num_b_levels) ? b_tilings[l][b_dim] : 1;
-      return std::max(ta, tb);
-    };
-
-    const int64_t t0 = level_tile_size(0);
+    absl::Span<const TiledAxis> dim_axes = axes_by_dim[a_is_tiled ? i : b_dim];
+    const int64_t untiled_stride = untiled_strides[a_is_tiled ? b_dim : i];
+    const int64_t t0 = dim_axes.front().unit_size;
     const bool has_remainder = (dim_size % t0 != 0);
     // Tiled dimensions with a remainder share one `group_id` so inner loop
     // bounds stay coupled to the enclosing tile. Evenly-divided dimensions
@@ -3086,29 +3055,23 @@ absl::Status Planner::Initialize() {
       shared_g = static_cast<int>(group_bounds.size());
       group_bounds.push_back(GroupBounds{dim_size, RoundUpTo(dim_size, t0)});
     }
-    auto push_level = [&](int64_t ext, int64_t unit_size, int64_t stride_a,
-                          int64_t stride_b) {
-      int g = shared_g;
-      if (!has_remainder) {
-        g = static_cast<int>(group_bounds.size());
-        group_bounds.push_back(GroupBounds{ext, ext});
-        unit_size = 1;
-      }
-      loop_order.push_back(Loop{/*group_id=*/g, /*unit_size=*/unit_size,
-                                /*lda=*/stride_a, /*ldb=*/stride_b});
-    };
-    push_level(CeilOfRatio(dim_size, t0), t0, lda[0][i] * (a_is_tiled ? 1 : t0),
-               ldb[0][b_dim] * (b_is_tiled ? 1 : t0));
-
-    for (int l = 0; l < num_levels; ++l) {
-      const int64_t parent_u = level_tile_size(l);
-      const int64_t child_u = level_tile_size(l + 1);
-      if (parent_u == child_u) {
+    for (const TiledAxis& axis : dim_axes) {
+      if (axis.extent == 1) {
         continue;
       }
-      push_level(parent_u / child_u, child_u,
-                 a_is_tiled ? lda[l + 1][i] : (lda[0][i] * child_u),
-                 b_is_tiled ? ldb[l + 1][b_dim] : (ldb[0][b_dim] * child_u));
+      int g = shared_g;
+      int64_t unit_size = axis.unit_size;
+      if (!has_remainder) {
+        g = static_cast<int>(group_bounds.size());
+        group_bounds.push_back(GroupBounds{axis.extent, axis.extent});
+        unit_size = 1;
+      }
+      const int64_t stride_a =
+          a_is_tiled ? axis.stride : (untiled_stride * axis.unit_size);
+      const int64_t stride_b =
+          a_is_tiled ? (untiled_stride * axis.unit_size) : axis.stride;
+      loop_order.push_back(Loop{/*group_id=*/g, /*unit_size=*/unit_size,
+                                /*lda=*/stride_a, /*ldb=*/stride_b});
     }
   }
 
@@ -3125,7 +3088,9 @@ absl::Status Planner::Initialize() {
   VLOG(5) << "Before RemoveTrivialLoops: " << loops_to_string(loop_order);
   RemoveTrivialLoops(loop_order, group_bounds);
   if (loop_order.empty()) {
-    loop_order.push_back(Loop{/*group_id=*/0, /*unit_size=*/1,
+    const int g = static_cast<int>(group_bounds.size());
+    group_bounds.push_back(GroupBounds{1, 1});
+    loop_order.push_back(Loop{/*group_id=*/g, /*unit_size=*/1,
                               /*lda=*/elem_size_in_bytes,
                               /*ldb=*/elem_size_in_bytes});
   }
@@ -3901,8 +3866,7 @@ std::string Planner::ToString(
                                      ? absl::StrFormat("0x%02x", *tile_padding)
                                      : "none";
   return absl::StrFormat(
-      "elem_size=%d a_dims=%s b_dims=%s permutation=%s a_tilings=%s "
-      "b_tilings=%s lda=%s ldb=%s "
+      "elem_size=%d a_dims=%s b_dims=%s permutation=%s a_axes=%s b_axes=%s "
       "transformation=%s tile_padding=%s group_bounds=[%s] scratch_size=%d "
       "num_chunks_requested=%d\n"
       "loops:\n      %s\n"
@@ -3910,8 +3874,7 @@ std::string Planner::ToString(
       "plans:\n%s",
       elem_size_in_bytes, absl::StrJoin(a_dims, ","),
       absl::StrJoin(Permute(a_dims, permutation), ","),
-      absl::StrJoin(permutation, ","), FormatLevels(a_tilings),
-      FormatLevels(b_tilings), FormatLevels(lda), FormatLevels(ldb),
+      absl::StrJoin(permutation, ","), FormatAxes(a_axes), FormatAxes(b_axes),
       transformation_str, tile_padding_str, format_bounds(group_bounds),
       scratch_size, num_chunks_requested,
       absl::StrJoin(loop_order, "\n      ", format_loop), chunks_str,
