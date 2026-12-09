@@ -25,6 +25,7 @@ from tensorflow.python.framework import tensor
 from tensorflow.python.framework import test_util
 from tensorflow.python.ops import array_ops
 from tensorflow.python.ops import clip_ops
+from tensorflow.python.ops import gen_linalg_ops
 from tensorflow.python.ops import linalg_ops
 from tensorflow.python.ops import math_ops
 from tensorflow.python.ops import nn
@@ -803,6 +804,60 @@ class LinalgTest(PForTestCase):
       return outputs
 
     self._test_loop_fn(loop_fn, b)
+
+  @test_util.run_without_tensor_float_32(
+      "Calls einsum in parallel for-loop and compares result to calling einsum "
+      "in sequential for-loop")
+  def test_einsum_repeated_output_labels(self):
+    # tf.einsum rejects these equations, but the Einsum op accepts them and
+    # gradients of generalized traces emit them.
+    b = 3
+    x_series = random_ops.random_uniform([b, 4, 2])
+    y_series = random_ops.random_uniform([b, 4])
+
+    def loop_fn(i):
+      x_i = array_ops.gather(x_series, i)
+      y = array_ops.gather(y_series, 0)  # invariant.
+      y_i = array_ops.gather(y_series, i)
+      z0 = gen_linalg_ops.einsum([y_i], "a->aa")
+      z1 = gen_linalg_ops.einsum([x_i], "ab->aab")
+      z2 = gen_linalg_ops.einsum([x_i], "...b->...bb")
+      z3 = gen_linalg_ops.einsum([x_i, y], "ab,a->aab")
+      z4 = gen_linalg_ops.einsum([y, y_i], "a,a->aa")
+      return [z0, z1, z2, z3, z4]
+
+    self._test_loop_fn(loop_fn, b)
+
+  @test_util.run_without_tensor_float_32(
+      "Compares a vectorized jacobian to one computed in a while loop")
+  def test_einsum_trace_jacobian(self):
+    for equation, shape in [("ii", [3, 3]),
+                            ("ii->i", [3, 3]),
+                            ("iij->ij", [3, 3, 2]),
+                            ("ijj->i", [2, 3, 3]),
+                            ("ijij->ij", [2, 3, 2, 3]),
+                            ("...ii", [2, 3, 3]),
+                            ("...ii->...i", [2, 3, 3])]:
+      with self.subTest(equation=equation):
+        x = random_ops.random_uniform(shape)
+        with backprop.GradientTape(persistent=True) as g:
+          g.watch(x)
+          y = special_math_ops.einsum(equation, x)
+        self.run_and_assert_equal(
+            g.jacobian(y, x), g.jacobian(y, x, experimental_use_pfor=False))
+
+  @test_util.run_without_tensor_float_32(
+      "Compares a vectorized jacobian to one computed in a while loop")
+  def test_einsum_binary_trace_jacobian(self):
+    x = random_ops.random_uniform([3, 3])
+    y = random_ops.random_uniform([3])
+    with backprop.GradientTape(persistent=True) as g:
+      g.watch([x, y])
+      z = special_math_ops.einsum("ii,i->i", x, y)
+    for source in [x, y]:
+      self.run_and_assert_equal(
+          g.jacobian(z, source),
+          g.jacobian(z, source, experimental_use_pfor=False))
 
 
 if __name__ == "__main__":
