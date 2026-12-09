@@ -17,7 +17,6 @@ limitations under the License.
 
 #include <array>
 #include <cstdint>
-#include <memory>
 #include <optional>
 #include <variant>
 #include <vector>
@@ -28,13 +27,13 @@ limitations under the License.
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "llvm/ADT/ArrayRef.h"
+#include "xla/backends/gpu/codegen/tensor_ir/tensor_ir_kernel.h"
 #include "xla/backends/gpu/core/launch_dimensions.h"
-#include "xla/backends/gpu/thunk_emitter/kernel_reuse_cache.h"
 #include "xla/stream_executor/launch_dim.h"
 
 namespace xla::gpu::tensor_ir {
 
-absl::StatusOr<KernelReuseCache::Entry> MakeKernelCacheEntry(
+absl::StatusOr<TensorIrKernel> MakeKernel(
     const ::tensor_ir::rt::TensorIRArtifact& artifact) {
   llvm::ArrayRef<char> device_code =
       std::visit([](const auto& b) { return llvm::ArrayRef<char>(b.bytes); },
@@ -78,14 +77,12 @@ absl::StatusOr<KernelReuseCache::Entry> MakeKernelCacheEntry(
   // The one thing lost is the `CU_CLUSTER_SCHEDULING_POLICY_SPREAD` launch
   // attribute that `launch` sets. It is a scheduling hint for thread block
   // clusters, and these kernels are launched without a cluster dimension.
-  KernelReuseCache::Entry entry;
-  entry.kernel_name = artifact.getFuncName();
-  entry.launch_dimensions = LaunchDimensions(
+  TensorIrKernel kernel;
+  kernel.name = artifact.getFuncName();
+  kernel.launch_dimensions = LaunchDimensions(
       se::BlockDim((*grid)[0], (*grid)[1], (*grid)[2]), se::ThreadDim(1, 1, 1));
-  entry.shmem_bytes = 0;
-  entry.binary = std::make_shared<const std::vector<uint8_t>>(
-      device_code.begin(), device_code.end());
-  return entry;
+  kernel.binary.assign(device_code.begin(), device_code.end());
+  return kernel;
 }
 
 }  // namespace xla::gpu::tensor_ir

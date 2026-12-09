@@ -18,16 +18,15 @@ limitations under the License.
 
 #include "tensor_ir/Artifact/TensorIRArtifact.h"
 #include "absl/status/statusor.h"
-#include "xla/backends/gpu/thunk_emitter/kernel_reuse_cache.h"
+#include "xla/backends/gpu/codegen/tensor_ir/tensor_ir_kernel.h"
 
 namespace xla::gpu::tensor_ir {
 
 // Extracts what is needed to launch a kernel compiled by the TensorIR CudaTile
 // backend with a `CustomKernelThunk`: the cubin, the entry point and the launch
 // grid. Going through the generic thunk rather than a bespoke one is what lets
-// XLA serialize the kernel and record it into a command buffer, and returning a
-// `KernelReuseCache::Entry` lets identical fusions share one compiled kernel.
-absl::StatusOr<KernelReuseCache::Entry> MakeKernelCacheEntry(
+// XLA serialize the kernel and record it into a command buffer.
+absl::StatusOr<TensorIrKernel> MakeKernel(
     const ::tensor_ir::rt::TensorIRArtifact& artifact);
 
 }  // namespace xla::gpu::tensor_ir
