@@ -95,6 +95,7 @@ limitations under the License.
 #include "xla/service/pattern_matcher.h"
 #include "xla/service/service_executable_run_options.h"
 #include "xla/service/xla_debug_info_manager.h"
+#include "xla/service/xla_transform.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
@@ -5104,6 +5105,46 @@ TEST_F(GpuCompilerTest,
 
 TEST_F(GpuCompilerTest, StreamAnnotatedLoopWithDynamicUpdateSliceIsCorrect) {
   EXPECT_TRUE(RunAndCompare(kStreamAnnotatedDusLoopHlo, ErrorSpec{0, 0}));
+}
+
+TEST_F(GpuCompilerTest, PostSchedulerTransformRejectsLayoutMismatch) {
+  class BreakLayoutTransform : public HloXlaTransform {
+   public:
+    BreakLayoutTransform() : HloXlaTransform("break_layout") {}
+    absl::StatusOr<bool> Transform(HloModule* module) override {
+      for (HloComputation* comp : module->computations()) {
+        for (HloInstruction* inst : comp->instructions()) {
+          if (inst->opcode() == HloOpcode::kAdd) {
+            *inst->mutable_shape()->mutable_layout() = Layout({0, 1});
+            return true;
+          }
+        }
+      }
+      return false;
+    }
+  };
+
+  constexpr absl::string_view kHloText = R"(
+HloModule m
+ENTRY main {
+  p0 = f32[4,8]{1,0} parameter(0)
+  p1 = f32[4,8]{1,0} parameter(1)
+  ROOT add = f32[4,8]{1,0} add(p0, p1)
+}
+)";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHloText));
+  RegisterHloXlaTransform(HloXlaTransform::PipelineStage::kPostScheduler,
+                          std::make_shared<BreakLayoutTransform>());
+  absl::Cleanup cleanup = [] { ClearHloXlaTransforms(); };
+
+  Compiler::CompileOptions compile_options;
+  compile_options.gpu_topology =
+      GetSingleDeviceGpuTopology(/*platform_version=*/"", gpu_target_config());
+  EXPECT_THAT(compiler()->RunBackend(std::move(module),
+                                     /*executor=*/nullptr, compile_options),
+              absl_testing::StatusIs(absl::StatusCode::kInternal,
+                                     HasSubstr("Fused computation shape")));
 }
 
 }  // namespace

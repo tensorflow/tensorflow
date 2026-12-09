@@ -542,6 +542,7 @@ xla_test(
         "//xla/service:maybe_owning_device_address",
         "//xla/service:pattern_matcher",
         "//xla/service:xla_debug_info_manager",
+        "//xla/service:xla_transform",
         "//xla/service/gpu:backend_configs_cc",
         "//xla/service/gpu:metrics",
         "//xla/service/llvm_ir:llvm_command_line_options",

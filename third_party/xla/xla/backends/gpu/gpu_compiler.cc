@@ -1076,7 +1076,8 @@ absl::Status RunOptimizationPasses(
   pipeline.AddPass<HloComputationDeduplicator>(
       /*mark_fusion_duplications=*/false);
   pipeline.AddPass<ApplyXlaTransforms>(
-      HloXlaTransform::PipelineStage::kPreScheduler);
+      HloXlaTransform::PipelineStage::kPreScheduler,
+      CreateGpuVerifierMetadata());
   return pipeline.Run(hlo_module, {HloInstruction::kMainExecutionThread})
       .status();
 }
@@ -3199,7 +3200,12 @@ absl::Status GpuCompiler::RunPostSchedulingPipelines(
   {
     HloPassPipeline post_scheduler_pipeline("post-scheduler-xla-transforms");
     post_scheduler_pipeline.AddPass<ApplyXlaTransforms>(
-        HloXlaTransform::PipelineStage::kPostScheduler);
+        HloXlaTransform::PipelineStage::kPostScheduler,
+        CreateGpuVerifierMetadata(
+            HloVerifierOpts{}
+                .MakeLayoutSensitive()
+                .WithInstructionCanChangeLayout(
+                    LayoutAssignment::InstructionCanChangeLayout)));
     ABSL_RETURN_IF_ERROR(post_scheduler_pipeline.Run(module).status());
   }
   HloPassPipeline main_pipeline("post-scheduling-passes");
