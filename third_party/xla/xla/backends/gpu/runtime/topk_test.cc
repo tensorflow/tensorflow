@@ -16,14 +16,17 @@ limitations under the License.
 #include "xla/backends/gpu/runtime/topk.h"
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <functional>
+#include <string>
 #include <tuple>
 #include <vector>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include "absl/cleanup/cleanup.h"
 #include "absl/random/random.h"
 #include "absl/strings/ascii.h"
 #include "absl/strings/substitute.h"
@@ -250,6 +253,163 @@ INSTANTIATE_TEST_SUITE_P(TopKTests, TopKKernelTest,
                                std::get<4>(info.param) == Order::kTotal
                                    ? "Total"
                                    : "Partial");
+                         });
+
+// Regression test for 32-bit batch-offset overflow (`n * bidx` wrapping mod
+// 2^32) and multi-warp `MergeTopKs` synchronization across both TOTAL and
+// PARTIAL order kernels.
+using TopKKernelLargeOffsetTest = ::testing::TestWithParam<Order>;
+
+TEST_P(TopKKernelLargeOffsetTest, LargeBatchOffsetDoesNotOverflowUint32) {
+  using ::testing::ElementsAre;
+  const Order order = GetParam();
+
+  ASSERT_OK_AND_ASSIGN(std::string canonical_name,
+                       PlatformUtil::CanonicalPlatformName("gpu"));
+  std::string name = absl::AsciiStrToUpper(canonical_name);
+  if (name == "SYCL") {
+    GTEST_SKIP() << "No specialization exists for SYCL/oneAPI backend.";
+  }
+  ASSERT_OK_AND_ASSIGN(se::Platform * platform,
+                       se::PlatformManager::PlatformWithName(name));
+  ASSERT_OK_AND_ASSIGN(se::StreamExecutor * executor,
+                       platform->ExecutorForDevice(0));
+  ASSERT_OK_AND_ASSIGN(auto stream, executor->CreateStream());
+
+  // 65536 * 65536 == 2^32, so with 32-bit `n * bidx` arithmetic row 65536
+  // wraps to offset 0 and reads row 0's elements instead of row 65536.
+  constexpr size_t kN = 65536;
+  constexpr size_t kK = 4;
+  constexpr size_t kBatchSize = 65537;
+  constexpr size_t kLastRow = kBatchSize - 1;
+  constexpr uint64_t kTotalInputElements = uint64_t{kBatchSize} * kN;
+  constexpr uint64_t kTotalOutputElements = uint64_t{kBatchSize} * kK;
+  constexpr uint64_t kInputBytes = kTotalInputElements * sizeof(bfloat16);
+  constexpr uint64_t kOutputValuesBytes =
+      kTotalOutputElements * sizeof(bfloat16);
+  constexpr uint64_t kOutputIndicesBytes =
+      kTotalOutputElements * sizeof(uint32_t);
+  constexpr uint64_t kRequiredBytes = kInputBytes + kOutputValuesBytes +
+                                      kOutputIndicesBytes +
+                                      (uint64_t{512} << 20);
+
+  const int64_t memory_limit_bytes = executor->GetMemoryLimitBytes();
+  if (memory_limit_bytes > 0 &&
+      memory_limit_bytes < static_cast<int64_t>(kRequiredBytes)) {
+    GTEST_SKIP() << "StreamExecutor memory limit is insufficient for "
+                    ">2^32-element test (limit="
+                 << memory_limit_bytes << ", required=" << kRequiredBytes
+                 << ").";
+  }
+
+  // Load the kernel before checking free VRAM and allocating the ~8 GiB input
+  // buffer so module-loading memory overhead is already accounted for.
+  ASSERT_OK_AND_ASSIGN(auto desc, platform->DescriptionForDevice(0));
+  ASSERT_OK_AND_ASSIGN(
+      auto custom_kernel,
+      GetTopKKernel("topk", PrimitiveType::BF16, kN, kK, kBatchSize,
+                    platform->Name(), desc->threads_per_warp(), order));
+  ASSERT_OK_AND_ASSIGN(
+      auto kernel, executor->LoadKernel(custom_kernel.kernel_loader_spec()));
+
+  int64_t free_bytes = 0;
+  int64_t total_bytes = 0;
+  if (!executor->DeviceMemoryUsage(&free_bytes, &total_bytes) ||
+      free_bytes < static_cast<int64_t>(kRequiredBytes)) {
+    GTEST_SKIP() << "Insufficient GPU memory for >2^32-element test (free="
+                 << free_bytes << ", required=" << kRequiredBytes << ").";
+  }
+
+  // Declare host buffers before `cleanup` so `cleanup` synchronizes the stream
+  // before any async H2D/D2H host buffer is destroyed on an early return.
+  constexpr size_t kPrefixLen = 1024;
+  std::vector<bfloat16> row0_prefix(kPrefixLen, bfloat16(0.0f));
+  row0_prefix[0] = bfloat16(1.0f);
+  row0_prefix[32] = bfloat16(2.0f);
+  row0_prefix[64] = bfloat16(3.0f);
+  row0_prefix[96] = bfloat16(4.0f);
+
+  std::vector<bfloat16> last_row_prefix(kPrefixLen, bfloat16(0.0f));
+  last_row_prefix[128] = bfloat16(10.0f);
+  last_row_prefix[256] = bfloat16(20.0f);
+  last_row_prefix[512] = bfloat16(30.0f);
+  last_row_prefix[992] = bfloat16(40.0f);
+
+  std::vector<bfloat16> row0_vals(kK);
+  std::vector<uint32_t> row0_idxs(kK);
+  std::vector<bfloat16> last_row_vals(kK);
+  std::vector<uint32_t> last_row_idxs(kK);
+
+  se::DeviceAddress<bfloat16> input_buffer =
+      executor->AllocateArray<bfloat16>(kTotalInputElements, 0);
+  se::DeviceAddress<bfloat16> output_values =
+      executor->AllocateArray<bfloat16>(kTotalOutputElements, 0);
+  se::DeviceAddress<uint32_t> output_indices =
+      executor->AllocateArray<uint32_t>(kTotalOutputElements, 0);
+  absl::Cleanup cleanup = [&] {
+    (void)stream->BlockHostUntilDone();
+    if (!input_buffer.is_null()) {
+      executor->Deallocate(&input_buffer);
+    }
+    if (!output_values.is_null()) {
+      executor->Deallocate(&output_values);
+    }
+    if (!output_indices.is_null()) {
+      executor->Deallocate(&output_indices);
+    }
+  };
+  ASSERT_FALSE(input_buffer.is_null());
+  ASSERT_FALSE(output_values.is_null());
+  ASSERT_FALSE(output_indices.is_null());
+
+  // Zero the ~8 GiB device buffer without allocating a matching host buffer,
+  // then place distinct positive sentinels across different warps in row 0
+  // and row 65536.
+  ASSERT_OK(stream->MemZero(&input_buffer, kInputBytes));
+
+  se::DeviceAddress<bfloat16> row0_slice = input_buffer.GetSlice(0, kPrefixLen);
+  se::DeviceAddress<bfloat16> last_row_slice =
+      input_buffer.GetSlice(uint64_t{kLastRow} * kN, kPrefixLen);
+  ASSERT_OK(stream->Memcpy(&row0_slice, row0_prefix.data(),
+                           kPrefixLen * sizeof(bfloat16)));
+  ASSERT_OK(stream->Memcpy(&last_row_slice, last_row_prefix.data(),
+                           kPrefixLen * sizeof(bfloat16)));
+
+  ASSERT_OK(stream->MemZero(&output_values, kOutputValuesBytes));
+  ASSERT_OK(stream->MemZero(&output_indices, kOutputIndicesBytes));
+
+  stream_executor::KernelArgsDeviceAddressArray arr(
+      std::vector<se::DeviceAddressBase>(
+          {input_buffer, output_values, output_indices}),
+      custom_kernel.shared_memory_bytes());
+  ASSERT_OK(kernel->Launch(custom_kernel.thread_dims(),
+                           custom_kernel.block_dims(), stream.get(), arr));
+
+  ASSERT_OK(stream->Memcpy(row0_vals.data(), output_values.GetSlice(0, kK),
+                           kK * sizeof(bfloat16)));
+  ASSERT_OK(stream->Memcpy(row0_idxs.data(), output_indices.GetSlice(0, kK),
+                           kK * sizeof(uint32_t)));
+  ASSERT_OK(stream->Memcpy(last_row_vals.data(),
+                           output_values.GetSlice(uint64_t{kLastRow} * kK, kK),
+                           kK * sizeof(bfloat16)));
+  ASSERT_OK(stream->Memcpy(last_row_idxs.data(),
+                           output_indices.GetSlice(uint64_t{kLastRow} * kK, kK),
+                           kK * sizeof(uint32_t)));
+  ASSERT_OK(stream->BlockHostUntilDone());
+
+  EXPECT_THAT(row0_vals, ElementsAre(bfloat16(4.0f), bfloat16(3.0f),
+                                     bfloat16(2.0f), bfloat16(1.0f)));
+  EXPECT_THAT(row0_idxs, ElementsAre(96u, 64u, 32u, 0u));
+  EXPECT_THAT(last_row_vals, ElementsAre(bfloat16(40.0f), bfloat16(30.0f),
+                                         bfloat16(20.0f), bfloat16(10.0f)));
+  EXPECT_THAT(last_row_idxs, ElementsAre(992u, 512u, 256u, 128u));
+}
+
+INSTANTIATE_TEST_SUITE_P(TopKLargeOffsetTests, TopKKernelLargeOffsetTest,
+                         Values(Order::kTotal, Order::kPartial),
+                         [](const auto& info) {
+                           return info.param == Order::kTotal ? "Total"
+                                                              : "Partial";
                          });
 
 }  // namespace xla::gpu::kernel::topk

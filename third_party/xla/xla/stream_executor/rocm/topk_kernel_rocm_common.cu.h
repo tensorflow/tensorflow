@@ -293,10 +293,14 @@ struct TopK {
   // `keys` and `idxs`
   __device__ __forceinline__ void MergeTopKs(KT* keys, uint32_t* idxs) {
     constexpr uint32_t WarpSize = WAVEFRONT_SIZE;
-    KVT tmp[K];
-    // We only use one warp for this step.
-    if (threadIdx.x >= WarpSize) return;
+    // Synchronize all warps before warp 0 reads per-warp results from
+    // `buffer_`.
     __syncthreads();
+    // We only use one warp for this step.
+    if (threadIdx.x >= WarpSize) {
+      return;
+    }
+    KVT tmp[K];
 #pragma unroll
     for (int i = 0; i < K; i++) {
       tmp[i] = buffer_[i * WarpSize + threadIdx.x];
@@ -363,10 +367,10 @@ __launch_bounds__(stream_executor::gpu::kTopKMaxThreadsPerBlock, 1) __global__
     void Run(KT* data, int n, KT* result, uint32_t* result_idxs, int k) {
   TopK<K, KT, VT> obj(shmem, k);
 
-  const uint32_t bidx = blockIdx.x;
-  auto in = data + n * bidx;
-  auto vals_out = result + k * bidx;
-  auto idxs_out = result_idxs + k * bidx;
+  const size_t bidx = blockIdx.x;
+  auto in = data + static_cast<size_t>(n) * bidx;
+  auto vals_out = result + static_cast<size_t>(k) * bidx;
+  auto idxs_out = result_idxs + static_cast<size_t>(k) * bidx;
   int slice_size = n / blockDim.x;
   if (threadIdx.x < n % blockDim.x) {
     slice_size++;
@@ -382,10 +386,10 @@ __launch_bounds__(stream_executor::gpu::kTopKMaxThreadsPerBlock, 1) __global__
                          int k) {
   TopK<K, KT, VT, PartialOrderDescending> obj(shmem, k);
 
-  const uint32_t bidx = blockIdx.x;
-  auto in = data + n * bidx;
-  auto vals_out = result + k * bidx;
-  auto idxs_out = result_idxs + k * bidx;
+  const size_t bidx = blockIdx.x;
+  auto in = data + static_cast<size_t>(n) * bidx;
+  auto vals_out = result + static_cast<size_t>(k) * bidx;
+  auto idxs_out = result_idxs + static_cast<size_t>(k) * bidx;
   int slice_size = n / blockDim.x;
   if (threadIdx.x < n % blockDim.x) {
     slice_size++;
