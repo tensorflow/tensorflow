@@ -39,6 +39,16 @@ cc_library(
 )
 
 cc_library(
+    name = "hlo_parallel_utils",
+    srcs = ["hlo_parallel_utils.cc"],
+    hdrs = ["hlo_parallel_utils.h"],
+    deps = [
+        "//xla/hlo/ir:hlo",
+        "@com_google_absl//absl/strings:string_view",
+    ],
+)
+
+cc_library(
     name = "hlo_module_splitting",
     srcs = ["hlo_module_splitting.cc"],
     hdrs = ["hlo_module_splitting.h"],
@@ -124,6 +134,21 @@ xla_cc_test(
         "@com_google_absl//absl/container:flat_hash_set",
         "@com_google_absl//absl/log",
         "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_googletest//:gtest",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+xla_cc_test(
+    name = "hlo_parallel_utils_test",
+    size = "small",
+    srcs = ["hlo_parallel_utils_test.cc"],
+    deps = [
+        ":hlo_parallel_utils",
+        "//xla/hlo/ir:hlo",
+        "//xla/hlo/testlib:hlo_hardware_independent_test_base",
+        "//xla/hlo/testlib:verified_hlo_module",
         "@com_google_absl//absl/strings:string_view",
         "@com_google_googletest//:gtest",
         "@com_google_googletest//:gtest_main",

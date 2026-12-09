@@ -42,6 +42,7 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_original_value.h"
 #include "xla/hlo/ir/hlo_schedule.h"
 #include "xla/hlo/ir/stack_frames.h"
+#include "xla/hlo/parallel/hlo_parallel_utils.h"
 #include "xla/hlo/pass/hlo_pass_context.h"
 #include "xla/hlo/pass/hlo_pass_interface.h"
 #include "xla/hlo/pass/hlo_pass_options.h"
@@ -271,11 +272,13 @@ const HloPassFactory* const kCallInlinerRegistration =
 CallInliner::FrontendInlinePolicy CallInliner::GetFrontendInlinePolicy(
     const HloInstruction* instruction) {
   if (std::optional<std::string> inlineable =
-          instruction->get_frontend_attribute("inlineable")) {
-    if (*inlineable == "false" || *inlineable == "xla_late") {
+          instruction->get_frontend_attribute(parallel::kInlineableAttr)) {
+    if (*inlineable == "false" ||
+        *inlineable == parallel::kXlaLateInlinePolicy) {
       return FrontendInlinePolicy::kXlaLate;
     }
-    if (*inlineable == "true" || *inlineable == "xla_early") {
+    if (*inlineable == "true" ||
+        *inlineable == parallel::kXlaEarlyInlinePolicy) {
       return FrontendInlinePolicy::kXlaEarly;
     }
   }

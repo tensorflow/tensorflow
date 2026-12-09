@@ -2004,6 +2004,7 @@ cc_library(
     hdrs = ["erase_xla_late_frontend_attributes.h"],
     deps = [
         "//xla/hlo/ir:hlo",
+        "//xla/hlo/parallel:hlo_parallel_utils",
         "//xla/hlo/pass:hlo_pass",
         "//xla/hlo/pass:hlo_pass_registry",
         "//xla/service/spmd/shardy:constants",

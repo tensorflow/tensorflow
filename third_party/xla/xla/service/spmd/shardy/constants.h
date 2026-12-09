@@ -58,9 +58,6 @@ inline constexpr llvm::StringRef kFFIPythonGpuCallbackCustomCallTargetName =
 // The attribute name for backend config.
 inline constexpr llvm::StringRef kXlaBackendConfigAttr = "backend_config";
 
-// The attribute name for inlineable.
-inline constexpr llvm::StringRef kXlaInlineableAttr = "inlineable";
-
 // Attribute name for temporarily storing the Shardy sharding rule during HLO
 // sdy-round-trip. It cannot match the name `kShardingRuleAttr`
 // ("sdy.sharding_rule"), as during sdy-round-trip, going from HLO to StableHLO,

@@ -343,6 +343,7 @@ cc_library(
         "//xla:util",
         "//xla/hlo/ir:hlo",
         "//xla/hlo/ir:hlo_computation_utils",
+        "//xla/hlo/parallel:hlo_parallel_utils",
         "//xla/hlo/pass:hlo_pass",
         "//xla/hlo/pass:hlo_pass_registry",
         "//xla/tsl/platform:logging",

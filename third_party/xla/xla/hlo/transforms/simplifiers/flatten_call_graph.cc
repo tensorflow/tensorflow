@@ -27,6 +27,7 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_opcode.h"
+#include "xla/hlo/parallel/hlo_parallel_utils.h"
 #include "xla/hlo/pass/hlo_pass_registry.h"
 #include "xla/tsl/platform/logging.h"
 #include "xla/util.h"
@@ -41,13 +42,6 @@ bool FlattenCallGraph::SkipCloningForCalls(const HloComputation& computation) {
 }
 
 namespace {
-
-bool IsNonInlineableCall(const HloInstruction* instruction) {
-  if (instruction->opcode() != HloOpcode::kCall) {
-    return false;
-  }
-  return instruction->get_frontend_attribute("inlineable") == "xla_late";
-}
 
 // Pure read-only predicate returning true if `computation` is itself an async
 // computation or has at least one caller path from an enclosing async
@@ -152,7 +146,7 @@ bool FlattenCallGraph::SkipCloningForNonAsync(
 
 bool FlattenCallGraph::ShouldSkipNonInlineableCall(
     const HloInstruction* instruction) const {
-  return !flatten_non_inlineable_calls_ && IsNonInlineableCall(instruction);
+  return !flatten_non_inlineable_calls_ && parallel::IsXlaLateCall(instruction);
 }
 
 absl::StatusOr<bool> FlattenCallGraph::RunImpl(

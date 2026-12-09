@@ -34,6 +34,7 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_opcode.h"
+#include "xla/hlo/parallel/hlo_parallel_utils.h"
 #include "xla/hlo/transforms/hlo_module_stitcher.h"
 #include "xla/service/hlo.pb.h"
 #include "xla/service/name_uniquer.h"
@@ -84,10 +85,8 @@ bool HloModuleSplitter::ShouldSplitCall(const HloInstruction* inst) {
     }
   }
 
-  if (inst->get_frontend_attribute("inlineable") == "xla_late") {
-    return true;
-  }
-  return inst->has_frontend_attribute("compilation_unit");
+  return parallel::HasXlaLateInlineableAttr(inst) ||
+         inst->has_frontend_attribute("compilation_unit");
 }
 
 absl::StatusOr<bool> HloModuleSplitter::RunImpl(

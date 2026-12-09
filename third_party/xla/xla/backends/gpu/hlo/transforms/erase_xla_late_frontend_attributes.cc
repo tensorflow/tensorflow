@@ -23,6 +23,7 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_opcode.h"
+#include "xla/hlo/parallel/hlo_parallel_utils.h"
 #include "xla/hlo/pass/hlo_pass_registry.h"
 #include "xla/service/spmd/shardy/constants.h"
 
@@ -57,8 +58,8 @@ absl::StatusOr<bool> EraseXlaLateFrontendAttributes::RunImpl(
       if (IsShardyManualComputationCall(module, instruction)) {
         continue;
       }
-      if (instruction->get_frontend_attribute("inlineable") == "xla_late") {
-        instruction->erase_frontend_attribute("inlineable");
+      if (parallel::HasXlaLateInlineableAttr(instruction)) {
+        instruction->erase_frontend_attribute(parallel::kInlineableAttr);
         changed = true;
       }
     }

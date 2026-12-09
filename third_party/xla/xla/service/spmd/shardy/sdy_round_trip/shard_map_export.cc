@@ -47,6 +47,7 @@ limitations under the License.
 #include "shardy/dialect/sdy/ir/dialect.h"
 #include "shardy/dialect/sdy/ir/utils.h"
 #include "stablehlo/dialect/StablehloOps.h"
+#include "xla/hlo/parallel/hlo_parallel_utils.h"
 #include "xla/service/spmd/shardy/constants.h"
 #include "xla/service/spmd/shardy/utils.h"
 
@@ -188,8 +189,9 @@ class SdyRoundTripShardMapExportPass
 
       auto callOp =
           CallOp::create(rewriter, loc, localResultTypes, funcName, operands);
-      setFrontendAttribute(callOp, kXlaInlineableAttr,
-                           rewriter.getStringAttr("xla_late"));
+      setFrontendAttribute(
+          callOp, parallel::kInlineableAttr,
+          rewriter.getStringAttr(parallel::kXlaLateInlinePolicy));
       if (enableHloShardingV3 && !outShardings.getShardings().empty()) {
         // The call op produces the local tensors, so it carries the local view
         // of the out shardings together with the manual axes. This is also the
