@@ -61,10 +61,15 @@ namespace tsl::profiler::xchunk {
 // - Bit 62 (`kDurationPhaseEndBit`): marks the closing segment of a previously
 //   split span (also used by trace-event sorting to order closing segments
 //   deterministically).
+// - Both bits (`kDurationPhaseCancel`): cancels a previously split span that
+//   will never close (e.g. its end marker was lost, or the trace ended first),
+//   identified by its line, start and name. Consumers remove the span, like
+//   the non-streaming conversion drops it.
 inline constexpr uint64_t kDurationPhaseBeginBit = 1ULL << 61;
 inline constexpr uint64_t kDurationPhaseEndBit = 1ULL << 62;
 inline constexpr uint64_t kDurationPhaseMask =
     kDurationPhaseBeginBit | kDurationPhaseEndBit;
+inline constexpr uint64_t kDurationPhaseCancel = kDurationPhaseMask;
 inline constexpr uint64_t kDurationValueMask = kDurationPhaseBeginBit - 1;
 
 // Helper adapter for vector columns that provides .Reserve() in addition
