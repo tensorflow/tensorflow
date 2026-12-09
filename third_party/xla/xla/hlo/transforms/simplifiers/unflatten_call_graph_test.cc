@@ -650,5 +650,149 @@ TEST_F(UnflattenCallGraphTest, FilterCallsByPredicate) {
   EXPECT_NE(FindInstruction(module.get(), "reg_call1")->to_apply(),
             FindInstruction(module.get(), "reg_call2")->to_apply());
 }
+
+// Verify that computations with different metadata are not merged.
+TEST_F(UnflattenCallGraphTest, DuplicatesWithDifferentMetadataNotMerged) {
+  const std::string hlo_string = R"(
+  HloModule DifferentMetadata
+
+  %Duplicate1 (a: f32[], b: f32[]) -> f32[] {
+    %a = f32[] parameter(0)
+    %b = f32[] parameter(1)
+    ROOT %add.1 = f32[] add(f32[] %a, f32[] %b), metadata={op_type="add" op_name="block_0/add"}
+  }
+
+  %Duplicate2 (a: f32[], b: f32[]) -> f32[] {
+    %a = f32[] parameter(0)
+    %b = f32[] parameter(1)
+    ROOT %add.2 = f32[] add(f32[] %a, f32[] %b), metadata={op_type="add" op_name="block_1/add"}
+  }
+
+  ENTRY %main (x: f32[], y: f32[]) -> f32[] {
+    %x = f32[] parameter(0)
+    %y = f32[] parameter(1)
+    %call.1 = f32[] call(f32[] %x, f32[] %y), to_apply=%Duplicate1
+    %call.2 = f32[] call(f32[] %call.1, f32[] %y), to_apply=%Duplicate2
+    ROOT %add.0 = f32[] add(f32[] %call.1, f32[] %call.2)
+  }
+  )";
+
+  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                          ParseAndReturnVerifiedModule(hlo_string));
+  TF_ASSERT_OK_AND_ASSIGN(bool changed, RunUnflattenCallGraph(module.get()));
+  EXPECT_FALSE(changed);
+  ASSERT_EQ(module->computation_count(), 3);
+  EXPECT_NE(FindInstruction(module.get(), "call.1")->to_apply(),
+            FindInstruction(module.get(), "call.2")->to_apply());
+}
+
+// Verify that two identical computations with identical metadata but different
+// original_value annotations are merged.
+TEST_F(UnflattenCallGraphTest, DuplicatesWithDifferentOriginalValueMerged) {
+  const std::string hlo_string = R"(
+  HloModule DifferentOriginalValue
+
+  %Duplicate1 (a: f32[], b: f32[]) -> f32[] {
+    %a = f32[] parameter(0)
+    %b = f32[] parameter(1)
+    ROOT %add.1 = f32[] add(f32[] %a, f32[] %b), metadata={op_type="add" op_name="block/add"}, origin={{"block_0/add"}}
+  }
+
+  %Duplicate2 (a: f32[], b: f32[]) -> f32[] {
+    %a = f32[] parameter(0)
+    %b = f32[] parameter(1)
+    ROOT %add.2 = f32[] add(f32[] %a, f32[] %b), metadata={op_type="add" op_name="block/add"}, origin={{"block_1/add"}}
+  }
+
+  ENTRY %main (x: f32[], y: f32[]) -> f32[] {
+    %x = f32[] parameter(0)
+    %y = f32[] parameter(1)
+    %call.1 = f32[] call(f32[] %x, f32[] %y), to_apply=%Duplicate1
+    %call.2 = f32[] call(f32[] %call.1, f32[] %y), to_apply=%Duplicate2
+    ROOT %add.0 = f32[] add(f32[] %call.1, f32[] %call.2)
+  }
+  )";
+
+  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                          ParseAndReturnVerifiedModule(hlo_string));
+  TF_ASSERT_OK_AND_ASSIGN(bool changed, RunUnflattenCallGraph(module.get()));
+  ASSERT_TRUE(changed);
+  ASSERT_EQ(module->computation_count(), 2);
+  EXPECT_EQ(FindInstruction(module.get(), "call.1")->to_apply(),
+            FindInstruction(module.get(), "call.2")->to_apply());
+}
+
+// HloPrintOptions::Canonical() defaults to print_large_constants=false, which
+// prints "{...}" for array constants with >10 elements. UnflattenCallGraph must
+// print full constant literals so computations with identical metadata and
+// different >10-element constants are not falsely merged.
+TEST_F(UnflattenCallGraphTest, DifferentLargeArrayConstantsNotMerged) {
+  const std::string hlo_string = R"(
+  HloModule LargeConstantNoCollision
+
+  %Layer0 (x: s32[16]) -> s32[16] {
+    %x = s32[16]{0} parameter(0)
+    %c = s32[16]{0} constant({0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}), metadata={op_name="layer/const"}
+    ROOT %add = s32[16]{0} add(%x, %c), metadata={op_name="layer/add"}
+  }
+
+  %Layer1 (x: s32[16]) -> s32[16] {
+    %x = s32[16]{0} parameter(0)
+    %c = s32[16]{0} constant({100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115}), metadata={op_name="layer/const"}
+    ROOT %add = s32[16]{0} add(%x, %c), metadata={op_name="layer/add"}
+  }
+
+  ENTRY %main (p: s32[16]) -> (s32[16], s32[16]) {
+    %p = s32[16]{0} parameter(0)
+    %call.0 = s32[16]{0} call(%p), to_apply=%Layer0
+    %call.1 = s32[16]{0} call(%p), to_apply=%Layer1
+    ROOT %t = (s32[16]{0}, s32[16]{0}) tuple(%call.0, %call.1)
+  }
+  )";
+
+  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                          ParseAndReturnVerifiedModule(hlo_string));
+  TF_ASSERT_OK_AND_ASSIGN(bool changed, RunUnflattenCallGraph(module.get()));
+  EXPECT_FALSE(changed);
+  EXPECT_EQ(module->computation_count(), 3);
+  EXPECT_NE(FindInstruction(module.get(), "call.0")->to_apply(),
+            FindInstruction(module.get(), "call.1")->to_apply());
+}
+
+// HloConstantInstruction::PrintOperandsWithCanonicalNameMap also prints "{...}"
+// for all non-array (tuple) constants when print_large_constants=false, even
+// when the tuple has <=10 scalar elements. Verify that computations with
+// identical metadata and different tuple constants are not falsely merged.
+TEST_F(UnflattenCallGraphTest, DifferentTupleConstantsNotMerged) {
+  const std::string hlo_string = R"(
+  HloModule TupleConstantNoCollision
+
+  %Layer0 (x: s32[]) -> (s32[], s32[]) {
+    %x = s32[] parameter(0)
+    ROOT %c = (s32[], s32[]) constant((1, 2)), metadata={op_name="layer/tup"}
+  }
+
+  %Layer1 (x: s32[]) -> (s32[], s32[]) {
+    %x = s32[] parameter(0)
+    ROOT %c = (s32[], s32[]) constant((3, 4)), metadata={op_name="layer/tup"}
+  }
+
+  ENTRY %main (p: s32[]) -> ((s32[], s32[]), (s32[], s32[])) {
+    %p = s32[] parameter(0)
+    %call.0 = (s32[], s32[]) call(%p), to_apply=%Layer0
+    %call.1 = (s32[], s32[]) call(%p), to_apply=%Layer1
+    ROOT %t = ((s32[], s32[]), (s32[], s32[])) tuple(%call.0, %call.1)
+  }
+  )";
+
+  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                          ParseAndReturnVerifiedModule(hlo_string));
+  TF_ASSERT_OK_AND_ASSIGN(bool changed, RunUnflattenCallGraph(module.get()));
+  EXPECT_FALSE(changed);
+  EXPECT_EQ(module->computation_count(), 3);
+  EXPECT_NE(FindInstruction(module.get(), "call.0")->to_apply(),
+            FindInstruction(module.get(), "call.1")->to_apply());
+}
+
 }  // namespace
 }  // namespace xla

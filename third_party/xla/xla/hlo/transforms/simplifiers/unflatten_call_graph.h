@@ -43,10 +43,18 @@ class UnflattenCallGraph : public HloModulePass {
  public:
   explicit UnflattenCallGraph(
       HloPredicate should_unflatten_call = HloPredicateTrue)
-      : print_options_(HloPrintOptions::Canonical()
-                           .set_print_ids(false)
-                           .set_print_metadata(true)
-                           .set_print_backend_config(true)),
+      : print_options_(
+            HloPrintOptions::Canonical()
+                .set_print_ids(false)
+                .set_print_metadata(true)
+                .set_print_original_value(false)
+                // HloPrintOptions::Canonical() sets print_large_constants to
+                // false, which prints "{...}" for array constants with >10
+                // elements and all tuple constants. Print full constant
+                // literals so computations with differing large or tuple
+                // constants are not falsely merged.
+                .set_print_large_constants(true)
+                .set_print_backend_config(true)),
         should_unflatten_call_(std::move(should_unflatten_call)) {}
 
   absl::string_view name() const override { return "unflatten-call-graph"; }
