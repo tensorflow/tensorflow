@@ -42,7 +42,6 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/pass/hlo_pass_fix.h"
 #include "xla/hlo/pass/hlo_pass_pipeline.h"
-#include "xla/hlo/transforms/call_inliner.h"
 #include "xla/hlo/transforms/simplifiers/algebraic_simplifier.h"
 #include "xla/hlo/transforms/simplifiers/convert_mover.h"
 #include "xla/hlo/transforms/simplifiers/float_normalization.h"
@@ -124,10 +123,8 @@ absl::Status AMDGPUCompiler::OptimizeHloConvolutionCanonicalization(
                                              toolkit_version);
   }
 
-  // The conv padding/vectorization passes which we need to get rid of.  They
-  // also leave behind unnecessary tuple/get-tuple-element pairs that
-  // TupleSimplifier fixes.
-  pipeline.AddPass<CallInliner>();
+  // ConvPaddingLegalization leaves behind unnecessary tuple/get-tuple-element
+  // pairs that TupleSimplifier fixes.
   pipeline.AddPass<TupleSimplifier>();
 
   // tf2xla bridge, DepthwiseConvolutionConverter and ConvRewriter
