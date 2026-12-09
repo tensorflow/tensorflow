@@ -1464,13 +1464,12 @@ absl::StatusOr<bool> RewriteDynamicSort(
   sort_comp->set_root_instruction(new_root);
   if (sort->shape().IsTuple()) {
     // For sort that is already tuple, simply add another result to the tuple.
-    *sort->mutable_shape()->add_tuple_shapes() =
-        ShapeUtil::ChangeElementType(operand_shape, PRED);
+    *sort->mutable_shape()->add_tuple_shapes() = lt->shape();
   } else {
     auto sort_users = sort->users();
     auto sort_clone = hlo->AddInstruction(sort->Clone());
-    *sort_clone->mutable_shape() = ShapeUtil::MakeTupleShape(
-        {sort->shape(), ShapeUtil::ChangeElementType(operand_shape, PRED)});
+    *sort_clone->mutable_shape() =
+        ShapeUtil::MakeTupleShape({sort->shape(), lt->shape()});
     auto rewritten_sort = hlo->AddInstruction(
         HloInstruction::CreateGetTupleElement(sort->shape(), sort_clone, 0));
     for (HloInstruction* user : sort_users) {
