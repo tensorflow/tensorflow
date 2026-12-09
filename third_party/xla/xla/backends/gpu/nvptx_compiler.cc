@@ -144,27 +144,20 @@ class ConvBfloat16Support : public FloatSupport {
 
 class MatmulBfloat16Support : public FloatSupport {
  public:
-  explicit MatmulBfloat16Support(
-      const se::CudaComputeCapability& cuda_compute_capability)
-      : FloatSupport(BF16),
-        is_matmul_bf16_supported_(cuda_compute_capability.IsAtLeast(
-            se::CudaComputeCapability::kAmpere)) {}
+  MatmulBfloat16Support() : FloatSupport(BF16) {}
 
   bool SupportsLowPrecisionOperand(const HloInstruction& hlo,
                                    int64_t operand_index) const override {
-    return (hlo.opcode() != HloOpcode::kDot) || is_matmul_bf16_supported_;
+    return hlo.opcode() != HloOpcode::kDot;
   }
 
   bool SupportsLowPrecisionOutput(const HloInstruction& hlo) const override {
-    return (hlo.opcode() != HloOpcode::kDot) || is_matmul_bf16_supported_;
+    return hlo.opcode() != HloOpcode::kDot;
   }
 
   bool SupportsMixedPrecisions(const HloInstruction& hlo) const override {
     return true;
   }
-
- private:
-  bool is_matmul_bf16_supported_;
 };
 
 }  // namespace
@@ -187,8 +180,10 @@ absl::Status NVPTXCompiler::OptimizeHloConvolutionCanonicalization(
   pipeline.AddPass<FloatNormalization>(&conv_bf16_support);
 
   // Convert unsupported bf16 matmuls to f32.
-  MatmulBfloat16Support matmul_bf16_support(*cuda_compute_capability);
-  pipeline.AddPass<FloatNormalization>(&matmul_bf16_support);
+  MatmulBfloat16Support matmul_bf16_support;
+  if (!cuda_compute_capability->IsAtLeast(se::CudaComputeCapability::kAmpere)) {
+    pipeline.AddPass<FloatNormalization>(&matmul_bf16_support);
+  }
 
   if (!hlo_module->config()
            .debug_options()
