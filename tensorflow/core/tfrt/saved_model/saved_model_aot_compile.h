@@ -85,8 +85,7 @@ absl::StatusOr<AotResult::ExecutableMap> AotCompileXlaFunctionsInMetaGraphDef(
 // AOT compiles `function` into PjRtExecutable. It is the counterpart of the JIT
 // version `CompileToPjRtLoadedExecutable`. `compilation_result` contains the
 // generated XLA computation.
-absl::StatusOr<std::unique_ptr<xla::PjRtExecutable>>
-AotCompileToGpuPjRtExecutable(
+absl::StatusOr<xla::PjRtExecutableRef> AotCompileToGpuPjRtExecutable(
     const FunctionLibraryDefinition* flib_def, const NameAttrList& function,
     int graph_def_version, const std::vector<XlaCompiler::Argument>& args,
     bool has_ref_vars, bool may_alias_resource_update,

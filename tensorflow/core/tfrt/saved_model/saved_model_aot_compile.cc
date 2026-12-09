@@ -295,8 +295,7 @@ absl::StatusOr<AotResult> AotCompileSavedModel(
   return AotResult{std::move(bef), std::move(xla_functions)};
 }
 
-absl::StatusOr<std::unique_ptr<xla::PjRtExecutable>>
-AotCompileToGpuPjRtExecutable(
+absl::StatusOr<xla::PjRtExecutableRef> AotCompileToGpuPjRtExecutable(
     const FunctionLibraryDefinition* flib_def, const NameAttrList& function,
     int graph_def_version, const std::vector<XlaCompiler::Argument>& args,
     bool has_ref_vars, bool may_alias_resource_update,
