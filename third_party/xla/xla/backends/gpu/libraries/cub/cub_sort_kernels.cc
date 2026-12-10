@@ -134,18 +134,18 @@ absl::StatusOr<internal::CubSortTypeKernelRefs> GetTypeKernelRefs(
 absl::StatusOr<stream_executor::KernelLoaderSpec> LoadCubinSpec(
     internal::KernelHostRef ref,
     const stream_executor::CudaComputeCapability& compute_capability) {
+  absl::StatusOr<stream_executor::cuda::CudaRuntimeKernel> cubin_kernel =
+      stream_executor::cuda::FindCudaRuntimeKernel(ref.host_fun,
+                                                   compute_capability);
+  if (cubin_kernel.ok()) {
+    return stream_executor::KernelLoaderSpec::CreateCudaCubinInMemorySpec(
+        cubin_kernel->cubin, std::string(cubin_kernel->name), ref.arity);
+  }
+  if (!absl::IsNotFound(cubin_kernel.status())) {
+    return cubin_kernel.status();
+  }
   ABSL_ASSIGN_OR_RETURN(stream_executor::cuda::CudaRuntimeKernel fatbin_kernel,
                    stream_executor::cuda::FindCudaRuntimeKernel(ref.host_fun));
-  absl::StatusOr<absl::Span<const uint8_t>> cubin =
-      stream_executor::cuda::FindCubinForArch(fatbin_kernel.cubin,
-                                              compute_capability);
-  if (cubin.ok()) {
-    return stream_executor::KernelLoaderSpec::CreateCudaCubinInMemorySpec(
-        *cubin, std::string(fatbin_kernel.name), ref.arity);
-  }
-  if (!absl::IsNotFound(cubin.status())) {
-    return cubin.status();
-  }
   // Fall back to the full fatbinary when no uncompressed single-arch CUBIN
   // matches `compute_capability` (either because the fatbinary's CUBIN entries
   // are compressed, such as CUDA < 12.8 clang builds where `--compress-all`
@@ -220,12 +220,13 @@ absl::Status ValidateFatbinFallbackPolicyTier(
   }
   absl::StatusOr<std::vector<stream_executor::CudaComputeCapability>>
       cubin_archs = stream_executor::cuda::ParseFatbinCubinArchs(fatbin);
-  if (!cubin_archs.ok()) {
+  if (absl::IsInvalidArgument(cubin_archs.status())) {
     return absl::FailedPreconditionError(
         absl::StrCat("Kernel binary for ", compute_capability.ToString(),
                      " is not a valid CUDA fatbinary container: ",
                      cubin_archs.status().message()));
   }
+  ABSL_RETURN_IF_ERROR(cubin_archs.status());
   absl::StatusOr<std::vector<stream_executor::CudaComputeCapability>>
       ptx_archs = stream_executor::cuda::ParseFatbinPtxArchs(fatbin);
   // `fatbin` was already validated as a container above.

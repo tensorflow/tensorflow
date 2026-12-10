@@ -166,7 +166,7 @@ std::optional<size_t> CudaElfSize(absl::Span<const uint8_t> data) {
     segments_end = static_cast<size_t>(header.e_phoff) + segments_bytes;
   }
   size_t size = std::max(sections_end, segments_end);
-  if (size == 0) {
+  if (size < sizeof(Elf64_Ehdr)) {
     return std::nullopt;
   }
   return size;
@@ -237,8 +237,7 @@ struct ParsedCudaElf {
 
 std::optional<ParsedCudaElf> ParseCudaElf(absl::Span<const uint8_t> candidate) {
   std::optional<size_t> size = CudaElfSize(candidate);
-  if (!size.has_value() || candidate.size() < *size ||
-      candidate.size() < sizeof(Elf64_Ehdr)) {
+  if (!size.has_value()) {
     return std::nullopt;
   }
   ParsedCudaElf parsed;
@@ -253,30 +252,51 @@ std::optional<ParsedCudaElf> ParseCudaElf(absl::Span<const uint8_t> candidate) {
   return parsed;
 }
 
+// Controls whether iteration callbacks (ForEachFatEntry, ForEachNvInfoEntry)
+// should continue scanning or stop immediately.
+enum class IterationDecision {
+  kContinue,
+  kStop,
+};
+
 // Iterates over all entries in a CUDA fatbinary container, invoking
-// `callback(entry)` for each valid entry until the container ends or a
-// malformed entry is encountered. Returns false if `fatbin` does not start with
-// a valid fatbinary header whose header_size fits within `fatbin`.
+// `callback(entry)` for each valid non-concatenated entry until the callback
+// returns IterationDecision::kStop, the container ends, or a malformed entry is
+// encountered. Returns InvalidArgumentError if `fatbin` does not start with a
+// valid fatbinary header whose header_size fits within `fatbin`. Skips
+// concatenated entries (`kFatbinKindConcat`) and returns UnimplementedError if
+// any were encountered without the callback stopping early.
 template <typename Callback>
-bool ForEachFatEntry(absl::Span<const uint8_t> fatbin, Callback&& callback) {
+absl::Status ForEachFatEntry(absl::Span<const uint8_t> fatbin,
+                             Callback&& callback) {
   std::optional<FatHeader> fat_header = ParseFatHeader(fatbin);
   if (!fat_header.has_value() || fat_header->header_size > fatbin.size()) {
-    return false;
+    return absl::InvalidArgumentError(
+        "Input is not a valid CUDA fatbinary container");
   }
   const size_t header_size = static_cast<size_t>(fat_header->header_size);
   const size_t entries_size = std::min(
       static_cast<size_t>(fat_header->fat_size), fatbin.size() - header_size);
   absl::Span<const uint8_t> entries = fatbin.subspan(header_size, entries_size);
 
+  bool saw_unsupported_concat = false;
   while (!entries.empty()) {
     std::optional<ParsedFatEntry> entry = ParseFatEntry(entries);
     if (!entry.has_value() || entry->total_size == 0) {
       break;
     }
-    callback(*entry);
+    if (entry->header.kind == kFatbinKindConcat) {
+      saw_unsupported_concat = true;
+    } else if (callback(*entry) == IterationDecision::kStop) {
+      return absl::OkStatus();
+    }
     entries = entries.subspan(entry->total_size);
   }
-  return true;
+  if (saw_unsupported_concat) {
+    return absl::UnimplementedError(
+        "Concatenated CUDA fatbinary entries (--concat) are not yet supported");
+  }
+  return absl::OkStatus();
 }
 
 CudaComputeCapability::FeatureExtension DecodeFatbinFeatureExtension(
@@ -300,43 +320,14 @@ std::optional<CudaComputeCapability> ParseFatEntryComputeCapability(
                                DecodeFatbinFeatureExtension(header.flags));
 }
 
-// Result of parsing the entries within a CUDA fatbinary container.
-struct FatbinContainerEntries {
-  std::vector<ParsedCudaElf> elfs;
-  std::vector<std::string> compressed_archs;
-};
-
-// Iterates through all entries in a fatbinary container, collecting valid CUDA
-// ELF images and names of compressed architectures.
-FatbinContainerEntries ParseContainerEntries(absl::Span<const uint8_t> fatbin) {
-  FatbinContainerEntries result;
-  ForEachFatEntry(fatbin, [&](const ParsedFatEntry& entry) {
-    if (entry.header.kind != kFatbinKindElf &&
-        entry.header.kind != kFatbinKindElfAlt) {
-      return;
-    }
-    if ((entry.header.flags & kFatbinFlagCompressed) != 0 ||
-        entry.header.compressed_size != 0) {
-      std::optional<CudaComputeCapability> entry_cc =
-          ParseFatEntryComputeCapability(entry.header);
-      std::string comp_arch = entry_cc.has_value()
-                                  ? entry_cc->GetPtxAsTargetName()
-                                  : absl::StrFormat("sm_%d", entry.header.arch);
-      if (absl::c_find(result.compressed_archs, comp_arch) ==
-          result.compressed_archs.end()) {
-        result.compressed_archs.push_back(std::move(comp_arch));
-      }
-    } else if (IsCudaElf(entry.payload)) {
-      std::optional<ParsedCudaElf> elf = ParseCudaElf(entry.payload);
-      if (elf.has_value()) {
-        result.elfs.push_back(*elf);
-      }
-    }
-  });
-  return result;
+bool IsCompressedFatEntry(const FatEntryHeader& header) {
+  return (header.flags & kFatbinFlagCompressedLz4) != 0 ||
+         (header.flags & kFatbinFlagCompressedZstd) != 0 ||
+         header.compressed_size != 0;
 }
 
 }  // namespace
+
 absl::StatusOr<absl::Span<const uint8_t>> FindCubinForArch(
     absl::Span<const uint8_t> fatbin, const CudaComputeCapability& cc) {
   std::optional<absl::Span<const uint8_t>> best_cubin;
@@ -344,38 +335,63 @@ absl::StatusOr<absl::Span<const uint8_t>> FindCubinForArch(
   std::vector<std::string> found_archs;
   std::vector<std::string> compressed_archs;
 
-  auto update_best_matching_cubin = [&](const ParsedCudaElf& elf) {
+  auto update_best_matching_cubin =
+      [&](const ParsedCudaElf& elf) -> IterationDecision {
     if (!elf.compute_capability.has_value()) {
-      return false;
+      return IterationDecision::kContinue;
     }
     const CudaComputeCapability& elf_cc = *elf.compute_capability;
     std::string arch_name = elf_cc.GetPtxAsTargetName();
     if (absl::c_find(found_archs, arch_name) == found_archs.end()) {
-      found_archs.push_back(arch_name);
+      found_archs.push_back(std::move(arch_name));
     }
     if (CanRunOn(elf_cc, cc)) {
       if (elf_cc == cc) {
         best_cc = elf_cc;
         best_cubin = elf.bytes;
-        return true;
+        return IterationDecision::kStop;
       }
       if (!best_cc.has_value() || elf_cc.minor > best_cc->minor) {
         best_cc = elf_cc;
         best_cubin = elf.bytes;
       }
     }
-    return false;
+    return IterationDecision::kContinue;
   };
 
   if (IsFatbin(fatbin)) {
     // 1. CUDA fatbinary container. All target architectures for this
     // compilation unit are stored as entries within this single container.
-    FatbinContainerEntries container = ParseContainerEntries(fatbin);
-    compressed_archs = std::move(container.compressed_archs);
-    for (const ParsedCudaElf& elf : container.elfs) {
-      if (update_best_matching_cubin(elf)) {
-        return *best_cubin;
-      }
+    absl::Status status =
+        ForEachFatEntry(fatbin, [&](const ParsedFatEntry& entry) {
+          if (entry.header.kind != kFatbinKindElf &&
+              entry.header.kind != kFatbinKindElfAlt) {
+            return IterationDecision::kContinue;
+          }
+          if (IsCompressedFatEntry(entry.header)) {
+            std::optional<CudaComputeCapability> entry_cc =
+                ParseFatEntryComputeCapability(entry.header);
+            std::string comp_arch =
+                entry_cc.has_value()
+                    ? entry_cc->GetPtxAsTargetName()
+                    : absl::StrFormat("sm_%d", entry.header.arch);
+            if (absl::c_find(compressed_archs, comp_arch) ==
+                compressed_archs.end()) {
+              compressed_archs.push_back(std::move(comp_arch));
+            }
+            return IterationDecision::kContinue;
+          }
+          if (!IsCudaElf(entry.payload)) {
+            return IterationDecision::kContinue;
+          }
+          std::optional<ParsedCudaElf> elf = ParseCudaElf(entry.payload);
+          if (!elf.has_value()) {
+            return IterationDecision::kContinue;
+          }
+          return update_best_matching_cubin(*elf);
+        });
+    if (absl::IsUnimplemented(status)) {
+      return status;
     }
   } else if (IsCudaElf(fatbin)) {
     // 2. Backwards-compatibility fallback: raw CUBIN ELF image(s).
@@ -383,11 +399,11 @@ absl::StatusOr<absl::Span<const uint8_t>> FindCubinForArch(
     absl::Span<const uint8_t> remaining = fatbin;
     while (IsCudaElf(remaining)) {
       std::optional<ParsedCudaElf> elf = ParseCudaElf(remaining);
-      if (!elf.has_value() || elf->size == 0 || elf->size > remaining.size()) {
+      if (!elf.has_value()) {
         break;
       }
-      if (update_best_matching_cubin(*elf)) {
-        return *best_cubin;
+      if (update_best_matching_cubin(*elf) == IterationDecision::kStop) {
+        break;
       }
       remaining = remaining.subspan(elf->size);
     }
@@ -423,19 +439,20 @@ template <typename KindPredicate>
 absl::StatusOr<std::vector<CudaComputeCapability>> ParseFatbinArchsByKind(
     absl::Span<const uint8_t> fatbin, KindPredicate&& matches_kind) {
   std::vector<CudaComputeCapability> archs;
-  const bool valid = ForEachFatEntry(fatbin, [&](const ParsedFatEntry& entry) {
-    if (!matches_kind(entry.header.kind)) {
-      return;
-    }
-    std::optional<CudaComputeCapability> cc =
-        ParseFatEntryComputeCapability(entry.header);
-    if (cc.has_value() && absl::c_find(archs, *cc) == archs.end()) {
-      archs.push_back(*cc);
-    }
-  });
-  if (!valid) {
-    return absl::InvalidArgumentError(
-        "Input is not a valid CUDA fatbinary container");
+  absl::Status status =
+      ForEachFatEntry(fatbin, [&](const ParsedFatEntry& entry) {
+        if (!matches_kind(entry.header.kind)) {
+          return IterationDecision::kContinue;
+        }
+        std::optional<CudaComputeCapability> cc =
+            ParseFatEntryComputeCapability(entry.header);
+        if (cc.has_value() && absl::c_find(archs, *cc) == archs.end()) {
+          archs.push_back(*cc);
+        }
+        return IterationDecision::kContinue;
+      });
+  if (!status.ok()) {
+    return status;
   }
   return archs;
 }
@@ -472,12 +489,6 @@ constexpr uint8_t kAttrMaxThreads =
     0x05;                                 // Launch bounds (3 x uint32: x, y, z)
 constexpr uint8_t kAttrFrameSize = 0x11;  // Per-thread frame size (uint32)
 constexpr uint8_t kAttrRegCount = 0x2f;   // Reg count (sym_idx: u32, regs: u32)
-
-// Controls whether iteration in ForEachNvInfoEntry should continue or stop.
-enum class IterationDecision {
-  kContinue,
-  kStop,
-};
 
 // Iterates over records in an NVIDIA `.nv.info` TLV blob.
 //

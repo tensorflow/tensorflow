@@ -80,18 +80,20 @@ absl::StatusOr<CudaComputeCapability> CudaElfSmArch(const Elf64_Ehdr& header);
 bool CanRunOn(const CudaComputeCapability& kernel_cc,
               const CudaComputeCapability& gpu_cc);
 
-// Walks the `fatbin` and returns the CUBIN ELF for the
-// architecture matching `cc`, as a sub-span of `fatbin`. Returns a
-// NotFoundError status if no matching CUBIN is present, listing any
-// architectures found.
+// Walks the `fatbin` and returns the CUBIN ELF for the architecture matching
+// `cc`, as a sub-span of `fatbin`. Returns NotFoundError if no matching CUBIN
+// is present (listing any architectures found), or UnimplementedError if a
+// concatenated (`--concat`) entry is encountered without an exact match
+// stopping iteration early.
 absl::StatusOr<absl::Span<const uint8_t>> FindCubinForArch(
     absl::Span<const uint8_t> fatbin, const CudaComputeCapability& cc);
 
 // Walks the CUDA fatbinary container `fatbin` and returns the unique compute
 // capabilities (including any accelerated or family-compatible feature
 // extensions encoded in entry flags) of all embedded PTX entries in container
-// order. Returns an InvalidArgumentError if `fatbin` is not a valid CUDA
-// fatbinary container.
+// order. Returns InvalidArgumentError if `fatbin` is not a valid CUDA fatbinary
+// container, or UnimplementedError if it contains concatenated (`--concat`)
+// entries.
 absl::StatusOr<std::vector<CudaComputeCapability>> ParseFatbinPtxArchs(
     absl::Span<const uint8_t> fatbin);
 
@@ -99,8 +101,9 @@ absl::StatusOr<std::vector<CudaComputeCapability>> ParseFatbinPtxArchs(
 // capabilities (including any accelerated or family-compatible feature
 // extensions encoded in entry flags) of all embedded CUBIN (ELF) entries in
 // container order. Architectures are read from the fatbinary entry headers, so
-// compressed entries are included without decompression. Returns an
-// InvalidArgumentError if `fatbin` is not a valid CUDA fatbinary container.
+// compressed entries are included without decompression. Returns
+// InvalidArgumentError if `fatbin` is not a valid CUDA fatbinary container, or
+// UnimplementedError if it contains concatenated (`--concat`) entries.
 absl::StatusOr<std::vector<CudaComputeCapability>> ParseFatbinCubinArchs(
     absl::Span<const uint8_t> fatbin);
 

@@ -1316,7 +1316,7 @@ std::vector<uint8_t> MakeTestFatbin(
     entry.compressed_size = compressed ? sizeof(kDummyPayload) : 0;
     entry.arch = static_cast<uint32_t>(cc.major * 10 + cc.minor);
     entry.flags = se::cuda::kFatbinFlag64Bit |
-                  (compressed ? se::cuda::kFatbinFlagCompressed : 0);
+                  (compressed ? se::cuda::kFatbinFlagCompressedLz4 : 0);
     if (cc.feature_extension ==
         se::CudaComputeCapability::FeatureExtension::kAcceleratedFeatures) {
       entry.flags |= se::cuda::kFatbinFlagAccelerated;
@@ -1367,6 +1367,35 @@ TEST(ValidateFatbinFallbackPolicyTierTest,
           not_a_fatbin, se::CudaComputeCapability(9, 0)),
       StatusIs(absl::StatusCode::kFailedPrecondition,
                ::testing::HasSubstr("not a valid CUDA fatbinary container")));
+
+  // Concatenated (--concat) fatbinaries propagate UnimplementedError instead
+  // of being misreported as invalid containers.
+  std::vector<uint8_t> concat_fatbin;
+  {
+    se::cuda::FatEntryHeader entry{};
+    entry.kind = se::cuda::kFatbinKindConcat;
+    entry.unknown = 0x0101;
+    entry.header_size = sizeof(se::cuda::FatEntryHeader);
+    entry.size = 8;
+    entry.compressed_size = 8;
+    entry.flags =
+        se::cuda::kFatbinFlag64Bit | se::cuda::kFatbinFlagCompressedZstd;
+    entry.decompressed_size = 16;
+
+    se::cuda::FatHeader header{};
+    header.magic = se::cuda::kFatbinMagicCompressed;
+    header.version = 1;
+    header.header_size = sizeof(se::cuda::FatHeader);
+    header.fat_size = sizeof(entry) + 8;
+
+    concat_fatbin.resize(sizeof(header) + sizeof(entry) + 8, 0);
+    std::memcpy(concat_fatbin.data(), &header, sizeof(header));
+    std::memcpy(concat_fatbin.data() + sizeof(header), &entry, sizeof(entry));
+  }
+  EXPECT_THAT(internal::ValidateFatbinFallbackPolicyTier(
+                  concat_fatbin, se::CudaComputeCapability(9, 0)),
+              StatusIs(absl::StatusCode::kUnimplemented,
+                       ::testing::HasSubstr("--concat")));
 
   // Empty fatbinary (no CUBIN or PTX entries) fails.
   const std::vector<uint8_t> empty_fatbin = MakeTestPtxFatbin({});
