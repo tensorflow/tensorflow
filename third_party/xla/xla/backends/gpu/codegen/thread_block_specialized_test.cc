@@ -37,8 +37,8 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/testlib/filecheck.h"
 #include "xla/hlo/testlib/verified_hlo_module.h"
-#include "xla/service/gpu/gpu_device_info_for_tests.h"
 #include "xla/stream_executor/device_description.h"
+#include "xla/stream_executor/gpu_device_info_for_tests.h"
 #include "xla/stream_executor/launch_dim.h"
 #include "xla/tests/hlo_pjrt_interpreter_reference_mixin.h"
 

@@ -50,9 +50,9 @@ limitations under the License.
 #include "xla/hlo/utils/hlo_traversal.h"
 #include "xla/service/decision.h"
 #include "xla/service/gpu/backend_configs.pb.h"
-#include "xla/service/gpu/gpu_device_info_for_tests.h"
 #include "xla/service/gpu/ir_emission_utils.h"
 #include "xla/status_macros.h"
+#include "xla/stream_executor/gpu_device_info_for_tests.h"
 #include "xla/util.h"
 
 namespace xla::gpu {

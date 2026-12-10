@@ -21,9 +21,9 @@ limitations under the License.
 #include <gtest/gtest.h>
 #include "xla/backends/gpu/cost_model/hlo_op_profiles_data.h"
 #include "xla/hlo/ir/hlo_opcode.h"
-#include "xla/service/gpu/gpu_device_info_for_tests.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/stream_executor/device_description.h"
+#include "xla/stream_executor/gpu_device_info_for_tests.h"
 #include "xla/xla_data.pb.h"
 
 namespace xla {

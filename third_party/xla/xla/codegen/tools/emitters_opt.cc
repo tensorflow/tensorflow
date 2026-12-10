@@ -56,8 +56,8 @@ limitations under the License.
 #include "xla/codegen/xtile/ir/transforms/passes.h"
 #include "xla/codegen/xtile/ir/xtile_dialect.h"
 #include "xla/mlir_hlo/mhlo/IR/hlo_ops.h"
-#include "xla/service/gpu/gpu_device_info_for_tests.h"
 #include "xla/stream_executor/device_description.pb.h"
+#include "xla/stream_executor/gpu_device_info_for_tests.h"
 
 struct EmittersOptOptions
     : public mlir::PassPipelineOptions<EmittersOptOptions> {

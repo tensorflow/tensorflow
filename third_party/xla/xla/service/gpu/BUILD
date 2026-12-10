@@ -2,10 +2,6 @@
 #   GPU-specific components in XLA service implementation.
 
 load("@bazel_skylib//rules:common_settings.bzl", "bool_flag")
-load(
-    "@local_config_rocm//rocm:build_defs.bzl",
-    "if_rocm_is_configured",
-)
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
 load("//xla:xla.default.bzl", "xla_cc_test")
 load(
@@ -202,25 +198,6 @@ xla_test(
         "@com_google_absl//absl/synchronization",
         "@com_google_absl//absl/types:span",
         "@com_google_googletest//:gtest_main",
-    ],
-)
-
-cc_library(
-    name = "gpu_device_info_for_tests",
-    # This is *not* a test library because it is used in a cc_binary which is used for testing but
-    # test_only libraries are not allowed in cc_binaries.
-    testonly = 0,
-    srcs = ["gpu_device_info_for_tests.cc"],
-    hdrs = ["gpu_device_info_for_tests.h"],
-    compatible_with = get_compatible_with_portable(),
-    local_defines = if_rocm_is_configured(["TENSORFLOW_USE_ROCM=1"]),
-    deps = [
-        "//xla:xla_data_proto_cc",
-        "//xla/stream_executor:device_description",
-        "//xla/stream_executor:semantic_version",
-        "//xla/stream_executor/cuda:cuda_compute_capability",
-        "//xla/stream_executor/gpu:core_info",
-        "//xla/stream_executor/rocm:rocm_compute_capability",
     ],
 )
 

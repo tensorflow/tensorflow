@@ -17,10 +17,10 @@ limitations under the License.
 #include <optional>
 
 #include <gtest/gtest.h>
-#include "xla/service/gpu/gpu_device_info_for_tests.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/stream_executor/device_description.h"
 #include "xla/stream_executor/gpu/core_info.h"
+#include "xla/stream_executor/gpu_device_info_for_tests.h"
 #include "xla/xla_data.pb.h"
 
 namespace stream_executor {

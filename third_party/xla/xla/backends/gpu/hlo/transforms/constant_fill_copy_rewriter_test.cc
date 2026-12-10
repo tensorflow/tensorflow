@@ -32,8 +32,8 @@ limitations under the License.
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
 #include "xla/hlo/transforms/simplifiers/hlo_memory_scheduler.h"
 #include "xla/service/buffer_value.h"
-#include "xla/service/gpu/gpu_device_info_for_tests.h"
 #include "xla/shape_util.h"
+#include "xla/stream_executor/gpu_device_info_for_tests.h"
 #include "xla/tsl/platform/status_matchers.h"
 
 namespace xla::gpu {

@@ -19,9 +19,9 @@ limitations under the License.
 #include <utility>
 
 #include <gtest/gtest.h>
-#include "xla/service/gpu/gpu_device_info_for_tests.h"
 #include "xla/stream_executor/device_description.h"
 #include "xla/stream_executor/gpu/core_info.h"
+#include "xla/stream_executor/gpu_device_info_for_tests.h"
 #include "xla/stream_executor/rocm/rocm_compute_capability.h"
 #include "xla/xla_data.pb.h"
 

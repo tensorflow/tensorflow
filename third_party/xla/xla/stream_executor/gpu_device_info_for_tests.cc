@@ -13,7 +13,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "xla/service/gpu/gpu_device_info_for_tests.h"
+#include "xla/stream_executor/gpu_device_info_for_tests.h"
 
 #include <utility>
 

@@ -26,8 +26,8 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/ir/hlo_opcode.h"
-#include "xla/service/gpu/gpu_device_info_for_tests.h"
 #include "xla/status_macros.h"
+#include "xla/stream_executor/gpu_device_info_for_tests.h"
 
 namespace xla {
 namespace gpu {

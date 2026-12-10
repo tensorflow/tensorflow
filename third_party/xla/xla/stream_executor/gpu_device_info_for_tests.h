@@ -13,8 +13,8 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#ifndef XLA_SERVICE_GPU_GPU_DEVICE_INFO_FOR_TESTS_H_
-#define XLA_SERVICE_GPU_GPU_DEVICE_INFO_FOR_TESTS_H_
+#ifndef XLA_STREAM_EXECUTOR_GPU_DEVICE_INFO_FOR_TESTS_H_
+#define XLA_STREAM_EXECUTOR_GPU_DEVICE_INFO_FOR_TESTS_H_
 
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/stream_executor/device_description.h"
@@ -55,4 +55,4 @@ class TestGpuDeviceInfo {
 }  // namespace gpu
 }  // namespace xla
 
-#endif  // XLA_SERVICE_GPU_GPU_DEVICE_INFO_FOR_TESTS_H_
+#endif  // XLA_STREAM_EXECUTOR_GPU_DEVICE_INFO_FOR_TESTS_H_
