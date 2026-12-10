@@ -1076,4 +1076,58 @@ func.func private @compute_on_body(%arg0: tensor<8x8xf32>) -> tensor<8x8xf32> {
   return %arg0 : tensor<8x8xf32>
 }
 
+// -----
+
+sdy.mesh @mesh_a = <["a"=2, "b"=2]>
+sdy.mesh @mesh_b = <["c"=4]>
+
+// CHECK-LABEL: func @cross_mesh_replicated_reshard_erased
+// CHECK-V2-SAME: (%[[ARG0:.*]]: tensor<8x8xf32> {mhlo.sharding = "{replicated}"})
+// CHECK-V2-SAME: -> (tensor<8x8xf32> {mhlo.sharding = "{replicated}"}) {
+// CHECK-V3-SAME: (%[[ARG0:.*]]: tensor<8x8xf32> {mhlo.sharding = "{mesh['a'=2,'b'=2], [{}, {}]}"})
+// CHECK-V3-SAME: -> (tensor<8x8xf32> {mhlo.sharding = "{mesh['c'=4], [{}, {}]}"}) {
+// CHECK-NEXT: %[[ADD:.*]] = stablehlo.add %[[ARG0]], %[[ARG0]]
+// CHECK-V2-SAME: {mhlo.sharding = "{replicated}"}
+// CHECK-V3-SAME: {mhlo.sharding = "{mesh['c'=4], [{}, {}]}"}
+// CHECK-NEXT: return %[[ADD]] : tensor<8x8xf32>
+func.func @cross_mesh_replicated_reshard_erased(
+    %arg0: tensor<8x8xf32> {sdy.sharding = #sdy.sharding<@mesh_a, [{}, {}]>})
+    -> (tensor<8x8xf32> {sdy.sharding = #sdy.sharding<@mesh_b, [{}, {}]>}) {
+  %0 = sdy.reshard %arg0 <@mesh_b, [{}, {}]> : tensor<8x8xf32>
+  %1 = stablehlo.add %0, %0 {sdy.sharding = #sdy.sharding_per_value<[<@mesh_b, [{}, {}]>]>} : tensor<8x8xf32>
+  return %1 : tensor<8x8xf32>
+}
+
+// -----
+
+sdy.mesh @mesh = <["a"=2, "b"=2]>
+
+// CHECK-LABEL: func @reshard_null_input_to_replicated_not_erased
+func.func @reshard_null_input_to_replicated_not_erased(%arg0: tensor<8x8xf32>) -> tensor<8x8xf32> {
+  // CHECK-V2-NEXT: %[[COPY:.*]] = mhlo.copy %arg0 {mhlo.sharding = "{replicated}"} : tensor<8x8xf32>
+  // CHECK-V3-NEXT: %[[COPY:.*]] = mhlo.copy %arg0 {mhlo.sharding = "{mesh['a'=2,'b'=2], [{}, {}]}"} : tensor<8x8xf32>
+  // CHECK-NEXT: return %[[COPY]] : tensor<8x8xf32>
+  %0 = sdy.reshard %arg0 <@mesh, [{}, {}]> : tensor<8x8xf32>
+  return %0 : tensor<8x8xf32>
+}
+
+// -----
+
+sdy.mesh @mesh_a = <["a"=2, "b"=2]>
+sdy.mesh @mesh_b = <["c"=4]>
+
+// CHECK-LABEL: func @reshard_open_replicated_not_erased
+// CHECK-V2-SAME: (%[[ARG0:.*]]: tensor<8x8xf32> {mhlo.sharding = "{replicated}"})
+// CHECK-V3-SAME: (%[[ARG0:.*]]: tensor<8x8xf32> {mhlo.sharding = "{mesh['a'=2,'b'=2], [{?}, {?}]}"})
+func.func @reshard_open_replicated_not_erased(
+    %arg0: tensor<8x8xf32> {sdy.sharding = #sdy.sharding<@mesh_a, [{?}, {?}]>}) -> tensor<8x8xf32> {
+  // CHECK-V2-NEXT: %[[COPY_0:.*]] = mhlo.copy %[[ARG0]] {mhlo.sharding = "{replicated}"} : tensor<8x8xf32>
+  // CHECK-V2-NEXT: %[[COPY_1:.*]] = mhlo.copy %[[COPY_0]] {mhlo.sharding = "{replicated}"} : tensor<8x8xf32>
+  // CHECK-V3-NEXT: %[[COPY_0:.*]] = mhlo.copy %[[ARG0]] {mhlo.sharding = "{mesh['c'=4], [{}, {}]}"} : tensor<8x8xf32>
+  // CHECK-V3-NEXT: %[[COPY_1:.*]] = mhlo.copy %[[COPY_0]] {mhlo.sharding = "{mesh['c'=4], [{?}, {?}]}"} : tensor<8x8xf32>
+  // CHECK-NEXT: return %[[COPY_1]] : tensor<8x8xf32>
+  %0 = sdy.reshard %arg0 <@mesh_b, [{}, {}]> : tensor<8x8xf32>
+  %1 = sdy.reshard %0 <@mesh_b, [{?}, {?}]> : tensor<8x8xf32>
+  return %1 : tensor<8x8xf32>
+}
 

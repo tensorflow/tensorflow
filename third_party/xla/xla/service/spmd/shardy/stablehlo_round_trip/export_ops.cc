@@ -187,19 +187,27 @@ class ShardingPattern : public OpConversionPattern<OpTy> {
       OpTy op, typename OpTy::Adaptor adaptor,
       ConversionPatternRewriter& rewriter) const override {
     if constexpr (std::is_same_v<OpTy, ReshardOp>) {
-      auto isSingleDeviceToReplicated = [&](TensorShardingAttr s1,
-                                            TensorShardingAttr s2) {
-        return mlir::sdy::isSingleDeviceSharding(s1, symbolTable) &&
-               isReplicatedSharding(s2, symbolTable);
-      };
-      TensorShardingAttr inSharding = mlir::sdy::getSharding(op.getInput());
-      TensorShardingAttr outSharding = op.getSharding();
-      if (isSingleDeviceToReplicated(inSharding, outSharding) ||
-          isSingleDeviceToReplicated(outSharding, inSharding)) {
-        // Reshard between a replicated sharding and a single-device sharding
-        // is a noop and should be erased.
-        rewriter.replaceOp(op, adaptor.getInput());
-        return success();
+      if (!keepHloShardingConstraints) {
+        auto isSingleDeviceToReplicated = [&](TensorShardingAttr s1,
+                                              TensorShardingAttr s2) {
+          return mlir::sdy::isSingleDeviceSharding(s1, symbolTable) &&
+                 isReplicatedSharding(s2, symbolTable);
+        };
+        auto isClosedReplicated = [&](TensorShardingAttr s) {
+          return s && s.isFullyClosed() && isReplicatedSharding(s, symbolTable);
+        };
+        TensorShardingAttr inSharding = mlir::sdy::getSharding(op.getInput());
+        TensorShardingAttr outSharding = op.getSharding();
+        if (isSingleDeviceToReplicated(inSharding, outSharding) ||
+            isSingleDeviceToReplicated(outSharding, inSharding) ||
+            (isClosedReplicated(inSharding) &&
+             isClosedReplicated(outSharding))) {
+          // Reshard between closed replicated shardings (across any
+          // multi-device meshes) or between a replicated sharding and a
+          // single-device sharding is a noop and should be erased.
+          rewriter.replaceOp(op, adaptor.getInput());
+          return success();
+        }
       }
     }
     rewriteCollectiveOp(op, adaptor.getInput(), adaptor.getSharding(), rewriter,
