@@ -66,6 +66,7 @@ limitations under the License.
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "absl/algorithm/container.h"
@@ -331,6 +332,18 @@ class BundleReader {
   absl::Status GetSliceValue(absl::string_view full_tensor_key,
                              const BundleEntryProto& full_tensor_entry,
                              const TensorSlice& slice_spec, Tensor* val);
+
+  // Reads "stored_slices" (each a stored slice and its metadata proto) of a
+  // tensor with shape "full_shape" in parallel, and fills in the part of "val"
+  // that each covers. "val" must already have the shape of "slice_spec", and
+  // each stored slice's entry size must match its shape. A stored slice that
+  // maps to one contiguous block of "val" is read straight into it; any other
+  // is read into a scratch tensor and copied.
+  absl::Status ReadSlicesInParallel(
+      const TensorShape& full_shape, const TensorSlice& slice_spec,
+      const std::vector<std::pair<TensorSlice, BundleEntryProto>>&
+          stored_slices,
+      Tensor* val);
 
   Env* env_;  // Not owned.
   const std::string prefix_;

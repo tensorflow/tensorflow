@@ -15,8 +15,12 @@ limitations under the License.
 
 #include "tensorflow/core/util/tensor_bundle/tensor_bundle.h"
 
+#include <algorithm>
 #include <cstdint>
+#include <cstdlib>
+#include <functional>
 #include <limits>
+#include <memory>
 #include <random>
 #include <string>
 #include <utility>
@@ -41,8 +45,10 @@ limitations under the License.
 #include "tensorflow/core/lib/io/table_builder.h"
 #include "tensorflow/core/lib/strings/str_util.h"
 #include "tensorflow/core/lib/strings/strcat.h"
+#include "tensorflow/core/platform/env.h"
 #include "tensorflow/core/platform/test.h"
 #include "tensorflow/core/platform/test_benchmark.h"
+#include "tensorflow/core/platform/tstring.h"
 #include "tensorflow/core/protobuf/error_codes.pb.h"
 #include "tensorflow/core/protobuf/tensor_bundle.pb.h"
 #include "tensorflow/core/util/saved_tensor_slice_util.h"
@@ -734,6 +740,355 @@ TEST(TensorBundleTest, PartitionedVariables) {
     TF_ASSERT_OK(reader.LookupSlice("foo", distinct_slice, &val));
     test::ExpectTensorEqual<float>(val,
                                    Constant<float>(1., TensorShape({5, 2})));
+  }
+}
+
+namespace {
+
+// Writes "full" as slices of at most "rows_per_slice" rows, spread round-robin
+// over "num_shards" bundles that are then merged into "prefix", like a
+// checkpoint saved with a max shard size.
+void WriteRowSlices(const std::string& prefix, const std::string& key,
+                    const Tensor& full, int64_t rows_per_slice,
+                    int num_shards) {
+  std::vector<tstring> shard_prefixes;
+  std::vector<std::unique_ptr<BundleWriter>> writers;
+  for (int i = 0; i < num_shards; ++i) {
+    shard_prefixes.push_back(absl::StrCat(prefix, "_shard", i));
+    writers.push_back(
+        std::make_unique<BundleWriter>(Env::Default(), shard_prefixes.back()));
+  }
+  const int64_t rows = full.dim_size(0);
+  int shard = 0;
+  for (int64_t start = 0; start < rows; start += rows_per_slice) {
+    const int64_t length = std::min(rows_per_slice, rows - start);
+    TensorSlice slice(full.dims());
+    slice.set_start(0, start);
+    slice.set_length(0, length);
+    TF_ASSERT_OK(writers[shard]->AddSlice(key, full.shape(), slice,
+                                          full.Slice(start, start + length)));
+    shard = (shard + 1) % num_shards;
+  }
+  for (auto& writer : writers) TF_ASSERT_OK(writer->Finish());
+  TF_ASSERT_OK(MergeBundles(Env::Default(), shard_prefixes, prefix));
+}
+
+}  // namespace
+
+// Restores a tensor stored as many row slices in several data files.
+TEST(TensorBundleTest, ManyRowSlicesInSeveralShards) {
+  const TensorShape full_shape({37, 3, 5});
+  Tensor full(DT_FLOAT, full_shape);
+  test::FillIota<float>(&full, 0.0f);
+  WriteRowSlices(Prefix("row_slices"), "t", full, /*rows_per_slice=*/4,
+                 /*num_shards=*/3);
+
+  const TensorShape bf16_shape({101, 7});
+  Tensor bf16(DT_BFLOAT16, bf16_shape);
+  test::FillFn<bfloat16>(&bf16,
+                         [](int i) { return static_cast<bfloat16>(i % 251); });
+  WriteRowSlices(Prefix("bf16_row_slices"), "b", bf16, /*rows_per_slice=*/9,
+                 /*num_shards=*/4);
+
+  {
+    BundleReader reader(Env::Default(), Prefix("row_slices"));
+    TF_ASSERT_OK(reader.status());
+    // The whole tensor: every stored slice is a block of whole rows of it.
+    Tensor val(DT_FLOAT, full_shape);
+    TF_ASSERT_OK(reader.Lookup("t", &val));
+    test::ExpectTensorEqual<float>(val, full);
+
+    // Rows 5 to 22: the first and last stored slices are cut.
+    Tensor rows(DT_FLOAT, TensorShape({18, 3, 5}));
+    TF_ASSERT_OK(
+        reader.LookupSlice("t", TensorSlice::ParseOrDie("5,18:-:-"), &rows));
+    test::ExpectTensorEqual<float>(rows, full.Slice(5, 23));
+
+    // Columns 1 and 2 of every row: no stored slice is contiguous in it.
+    Tensor cols(DT_FLOAT, TensorShape({37, 2, 5}));
+    TF_ASSERT_OK(
+        reader.LookupSlice("t", TensorSlice::ParseOrDie("-:1,2:-"), &cols));
+    Tensor expected_cols(DT_FLOAT, TensorShape({37, 2, 5}));
+    test::FillFn<float>(&expected_cols, [](int i) -> float {
+      // Element i is at [i / 10, 1 + (i % 10) / 5, i % 5] in "full".
+      return (i / 10) * 15 + 5 + i % 10;
+    });
+    test::ExpectTensorEqual<float>(cols, expected_cols);
+  }
+  {
+    BundleReader reader(Env::Default(), Prefix("bf16_row_slices"));
+    TF_ASSERT_OK(reader.status());
+    Tensor val(DT_BFLOAT16, bf16_shape);
+    TF_ASSERT_OK(reader.Lookup("b", &val));
+    test::ExpectTensorEqual<bfloat16>(val, bf16);
+  }
+}
+
+// Restores a tensor whose stored slices hold no bytes.
+TEST(TensorBundleTest, ManyEmptyRowSlices) {
+  const TensorShape full_shape({6, 0});
+  Tensor full(DT_FLOAT, full_shape);
+  WriteRowSlices(Prefix("empty_row_slices"), "t", full, /*rows_per_slice=*/2,
+                 /*num_shards=*/2);
+
+  BundleReader reader(Env::Default(), Prefix("empty_row_slices"));
+  TF_ASSERT_OK(reader.status());
+  Tensor val(DT_FLOAT, full_shape);
+  TF_ASSERT_OK(reader.Lookup("t", &val));
+  test::ExpectTensorEqual<float>(val, full);
+}
+
+// A zero-byte slice still has its checksum checked and its shard opened.
+TEST(TensorBundleTest, EmptyRowSlicesChecksumAndMissingShard) {
+  const TensorShape full_shape({6, 0});
+  Tensor full(DT_FLOAT, full_shape);
+  {
+    const std::string prefix = Prefix("empty_row_slices_checksum");
+    WriteRowSlices(prefix, "t", full, /*rows_per_slice=*/2, /*num_shards=*/2);
+    TF_ASSERT_OK(RewriteEntry(prefix,
+                              checkpoint::EncodeTensorNameSlice(
+                                  "t", TensorSlice::ParseOrDie("2,2:-")),
+                              [](BundleEntryProto* entry) {
+                                entry->set_crc32c(entry->crc32c() ^ 1);
+                              }));
+    BundleReader reader(Env::Default(), prefix);
+    TF_ASSERT_OK(reader.status());
+    Tensor val(DT_FLOAT, full_shape);
+    const absl::Status status = reader.Lookup("t", &val);
+    EXPECT_TRUE(absl::IsDataLoss(status)) << status;
+  }
+  {
+    const std::string prefix = Prefix("empty_row_slices_missing_shard");
+    WriteRowSlices(prefix, "t", full, /*rows_per_slice=*/2, /*num_shards=*/2);
+    TF_ASSERT_OK(Env::Default()->DeleteFile(DataFilename(prefix, 1, 2)));
+    BundleReader reader(Env::Default(), prefix);
+    TF_ASSERT_OK(reader.status());
+    Tensor val(DT_FLOAT, full_shape);
+    const absl::Status status = reader.Lookup("t", &val);
+    EXPECT_TRUE(absl::IsNotFound(status)) << status;
+  }
+}
+
+// Rejects stored slices whose sizes fit in int64_t one by one but whose
+// restored tensor doesn't, before allocating it.
+TEST(TensorBundleTest, RowSlicesTooLargeToRestore) {
+  const std::string prefix = Prefix("row_slices_too_large");
+  Tensor small(DT_DOUBLE, TensorShape({4, 1}));
+  test::FillIota<double>(&small, 0.0);
+  WriteRowSlices(prefix, "t", small, /*rows_per_slice=*/1, /*num_shards=*/1);
+  const int64_t kColumns = int64_t{1} << 59;  // 2^62 bytes per row.
+  TF_ASSERT_OK(RewriteEntryShape(prefix, "t", TensorShape({4, kColumns})));
+  for (int row = 0; row < 4; ++row) {
+    TensorSlice slice(2);
+    slice.set_start(0, row);
+    slice.set_length(0, 1);
+    TF_ASSERT_OK(RewriteEntry(
+        prefix, checkpoint::EncodeTensorNameSlice("t", slice),
+        [kColumns](BundleEntryProto* entry) {
+          TensorShape({1, kColumns}).AsProto(entry->mutable_shape());
+          entry->set_size(kColumns * sizeof(double));
+        }));
+  }
+
+  BundleReader reader(Env::Default(), prefix);
+  TF_ASSERT_OK(reader.status());
+  Tensor val;
+  const absl::Status status = reader.Lookup("t", &val);
+  EXPECT_TRUE(absl::IsDataLoss(status)) << status;
+  EXPECT_TRUE(absl::StrContains(status.message(), "too large to restore"))
+      << status;
+}
+
+namespace {
+
+// Writes "full" as row slices in several shards, then restores it whole and
+// as cut rows.
+template <typename T>
+void TestRowSlicesOfType(const std::string& name) {
+  SCOPED_TRACE(name);
+  const TensorShape full_shape({23, 3});
+  Tensor full(DataTypeToEnum<T>::value, full_shape);
+  test::FillFn<T>(&full, [](int i) { return T(i % 100); });
+  const std::string prefix = Prefix(name);
+  WriteRowSlices(prefix, "t", full, /*rows_per_slice=*/4, /*num_shards=*/3);
+
+  BundleReader reader(Env::Default(), prefix);
+  TF_ASSERT_OK(reader.status());
+  Tensor val(DataTypeToEnum<T>::value, full_shape);
+  TF_ASSERT_OK(reader.Lookup("t", &val));
+  test::ExpectTensorEqual<T>(val, full);
+
+  // Rows 2 to 18: the first and last stored slices are cut.
+  Tensor rows(DataTypeToEnum<T>::value, TensorShape({17, 3}));
+  TF_ASSERT_OK(
+      reader.LookupSlice("t", TensorSlice::ParseOrDie("2,17:-"), &rows));
+  test::ExpectTensorEqual<T>(rows, full.Slice(2, 19));
+}
+
+}  // namespace
+
+// Restores row slices of every type that parallel slice reads support.
+TEST(TensorBundleTest, ManyRowSlicesAllTypes) {
+  TestRowSlicesOfType<float>("row_slices_float");
+  TestRowSlicesOfType<double>("row_slices_double");
+  TestRowSlicesOfType<int32_t>("row_slices_int32");
+  TestRowSlicesOfType<uint8_t>("row_slices_uint8");
+  TestRowSlicesOfType<int16_t>("row_slices_int16");
+  TestRowSlicesOfType<int8_t>("row_slices_int8");
+  TestRowSlicesOfType<complex64>("row_slices_complex64");
+  TestRowSlicesOfType<complex128>("row_slices_complex128");
+  TestRowSlicesOfType<int64_t>("row_slices_int64");
+  TestRowSlicesOfType<bool>("row_slices_bool");
+  TestRowSlicesOfType<qint32>("row_slices_qint32");
+  TestRowSlicesOfType<quint8>("row_slices_quint8");
+  TestRowSlicesOfType<qint8>("row_slices_qint8");
+  TestRowSlicesOfType<bfloat16>("row_slices_bfloat16");
+}
+
+// A corrupted stored slice fails the restore with parallel slice reads too.
+TEST(TensorBundleTest, ManyRowSlicesChecksum) {
+  const TensorShape full_shape({20, 4});
+  Tensor full(DT_FLOAT, full_shape);
+  test::FillIota<float>(&full, 0.0f);
+  const std::string prefix = Prefix("row_slices_checksum");
+  WriteRowSlices(prefix, "t", full, /*rows_per_slice=*/3, /*num_shards=*/2);
+
+  // Flips one byte in the middle of the first data file.
+  const std::string data_file = DataFilename(prefix, 0, 2);
+  std::string contents;
+  TF_ASSERT_OK(ReadFileToString(Env::Default(), data_file, &contents));
+  ASSERT_FALSE(contents.empty());
+  contents[contents.size() / 2] ^= 0x7f;
+  TF_ASSERT_OK(WriteStringToFile(Env::Default(), data_file, contents));
+
+  {
+    // Every stored slice is read straight into the destination.
+    BundleReader reader(Env::Default(), prefix);
+    TF_ASSERT_OK(reader.status());
+    Tensor val(DT_FLOAT, full_shape);
+    const absl::Status status = reader.Lookup("t", &val);
+    EXPECT_TRUE(absl::IsDataLoss(status)) << status;
+  }
+  {
+    // Every stored slice is read into a scratch tensor and copied.
+    BundleReader reader(Env::Default(), prefix);
+    TF_ASSERT_OK(reader.status());
+    Tensor cols(DT_FLOAT, TensorShape({20, 2}));
+    const absl::Status status =
+        reader.LookupSlice("t", TensorSlice::ParseOrDie("-:1,2"), &cols);
+    EXPECT_TRUE(absl::IsDataLoss(status)) << status;
+  }
+}
+
+// A truncated or missing data file fails the restore of a sliced tensor.
+TEST(TensorBundleTest, ManyRowSlicesTruncatedOrMissingShard) {
+  const TensorShape full_shape({20, 4});
+  Tensor full(DT_FLOAT, full_shape);
+  test::FillIota<float>(&full, 0.0f);
+  {
+    const std::string prefix = Prefix("row_slices_truncated");
+    WriteRowSlices(prefix, "t", full, /*rows_per_slice=*/3, /*num_shards=*/2);
+    const std::string data_file = DataFilename(prefix, 0, 2);
+    std::string contents;
+    TF_ASSERT_OK(ReadFileToString(Env::Default(), data_file, &contents));
+    contents.resize(contents.size() / 2);
+    TF_ASSERT_OK(WriteStringToFile(Env::Default(), data_file, contents));
+
+    BundleReader reader(Env::Default(), prefix);
+    TF_ASSERT_OK(reader.status());
+    Tensor val(DT_FLOAT, full_shape);
+    EXPECT_FALSE(reader.Lookup("t", &val).ok());
+  }
+  {
+    const std::string prefix = Prefix("row_slices_missing_shard");
+    WriteRowSlices(prefix, "t", full, /*rows_per_slice=*/3, /*num_shards=*/2);
+    TF_ASSERT_OK(Env::Default()->DeleteFile(DataFilename(prefix, 1, 2)));
+
+    BundleReader reader(Env::Default(), prefix);
+    TF_ASSERT_OK(reader.status());
+    Tensor val(DT_FLOAT, full_shape);
+    const absl::Status status = reader.Lookup("t", &val);
+    EXPECT_TRUE(absl::IsNotFound(status)) << status;
+  }
+}
+
+// Invalid metadata of one stored slice fails the restore before the
+// destination is allocated.
+TEST(TensorBundleTest, ManyRowSlicesInvalidSliceMetadata) {
+  const TensorShape full_shape({8, 2});
+  Tensor full(DT_FLOAT, full_shape);
+  test::FillIota<float>(&full, 0.0f);
+  const std::string slice_key =
+      checkpoint::EncodeTensorNameSlice("t", TensorSlice::ParseOrDie("2,2:-"));
+  struct Case {
+    const char* name;
+    std::function<void(BundleEntryProto*)> rewrite;
+    const char* message;
+  };
+  const Case cases[] = {
+      {"size", [](BundleEntryProto* entry) { entry->set_size(4); },
+       "Invalid size in bundle entry"},
+      {"shard", [](BundleEntryProto* entry) { entry->set_shard_id(2); },
+       "Invalid location in bundle entry"},
+      {"offset", [](BundleEntryProto* entry) { entry->set_offset(-1); },
+       "Invalid location in bundle entry"},
+  };
+  for (const Case& c : cases) {
+    SCOPED_TRACE(c.name);
+    const std::string prefix = Prefix(absl::StrCat("row_slices_bad_", c.name));
+    WriteRowSlices(prefix, "t", full, /*rows_per_slice=*/2, /*num_shards=*/2);
+    TF_ASSERT_OK(RewriteEntry(prefix, slice_key, c.rewrite));
+
+    BundleReader reader(Env::Default(), prefix);
+    TF_ASSERT_OK(reader.status());
+    Tensor val;
+    const absl::Status status = reader.Lookup("t", &val);
+    EXPECT_TRUE(absl::IsDataLoss(status)) << status;
+    EXPECT_TRUE(absl::StrContains(status.message(), c.message)) << status;
+    EXPECT_EQ(val.NumElements(), 0);
+    // The error is about this tensor only, so the reader stays usable.
+    TF_EXPECT_OK(reader.status());
+    TensorShape shape;
+    TF_EXPECT_OK(reader.LookupTensorShape("t", &shape));
+    EXPECT_EQ(shape, full_shape);
+  }
+}
+
+// Row slices of a bundle with the other byte order are restored one after
+// another, and byte-swapped.
+TEST(TensorBundleTest, ManyRowSlicesOtherEndianness) {
+  const TensorShape full_shape({9, 3});
+  Tensor full(DT_FLOAT, full_shape);
+  test::FillIota<float>(&full, 0.0f);
+  const std::string prefix = Prefix("row_slices_other_endianness");
+  WriteRowSlices(prefix, "t", full, /*rows_per_slice=*/2, /*num_shards=*/2);
+  TF_ASSERT_OK(FlipEndiannessBit(prefix));
+
+  BundleReader reader(Env::Default(), prefix);
+  TF_ASSERT_OK(reader.status());
+  Tensor val(DT_FLOAT, full_shape);
+  TF_ASSERT_OK(reader.Lookup("t", &val));
+  Tensor expected = tensor::DeepCopy(full);
+  TF_ASSERT_OK(ByteSwapTensor(&expected));
+  test::ExpectTensorEqual<float>(val, expected);
+}
+
+// Row slices of a 4-bit type are restored one after another.
+TEST(TensorBundleTest, ManyRowSlicesInt4) {
+  const TensorShape full_shape({9, 4});
+  Tensor full(DT_INT4, full_shape);
+  auto flat = full.flat<int4>();
+  for (int i = 0; i < flat.size(); ++i) flat(i) = int4(i % 8);
+  const std::string prefix = Prefix("row_slices_int4");
+  WriteRowSlices(prefix, "t", full, /*rows_per_slice=*/2, /*num_shards=*/2);
+
+  BundleReader reader(Env::Default(), prefix);
+  TF_ASSERT_OK(reader.status());
+  Tensor val(DT_INT4, full_shape);
+  TF_ASSERT_OK(reader.Lookup("t", &val));
+  auto restored = val.flat<int4>();
+  for (int i = 0; i < flat.size(); ++i) {
+    EXPECT_EQ(static_cast<int>(restored(i)), static_cast<int>(flat(i))) << i;
   }
 }
 
