@@ -1117,6 +1117,61 @@ TEST_F(CublasPaddingTest, PadsBf16DotsFromDotAlgorithmRewriter) {
                              "bf16[64,64]{1,0} pad(", config);
 }
 
+TEST_F(GpuCompilerTest, FissionedSiblingGemmsShareOnePrologueFusion) {
+  if (device_description().gpu_compute_capability().IsCuda() &&
+      !get_cuda_cc().IsAtLeastAmpere()) {
+    GTEST_SKIP() << "GemmFusion requires Ampere+ to run.";
+  }
+  constexpr absl::string_view kHlo = R"(
+    ENTRY e {
+      p0 = f16[128,256]{1,0} parameter(0)
+      scale = f16[256]{0} parameter(1)
+      w0 = f16[256,512]{1,0} parameter(2)
+      w1 = f16[256,512]{1,0} parameter(3)
+      b = f16[128,256]{1,0} broadcast(scale), dimensions={1}
+      m = f16[128,256]{1,0} multiply(p0, b)
+      d0 = f16[128,512]{1,0} dot(m, w0),
+          lhs_contracting_dims={1}, rhs_contracting_dims={0}
+      d1 = f16[128,512]{1,0} dot(m, w1),
+          lhs_contracting_dims={1}, rhs_contracting_dims={0}
+      ROOT t = (f16[128,512]{1,0}, f16[128,512]{1,0}) tuple(d0, d1)
+    })";
+  HloModuleConfig config = GetModuleConfigForTest();
+  DebugOptions& debug_options = config.mutable_debug_options();
+  // Keeps the two dots apart, so that each gets its own GEMM fusion with its
+  // own copy of the multiply.
+  debug_options.set_xla_gpu_dot_merger_threshold_mb(0);
+  debug_options.clear_xla_config_assigner_backends();
+  debug_options.add_xla_config_assigner_backends(
+      device_description().gpu_compute_capability().IsRocm()
+          ? autotuner::Backend::HIPBLASLT_FISSION
+          : autotuner::Backend::CUBLASLT_FISSION);
+  debug_options.add_xla_config_assigner_backends(
+      autotuner::Backend::NATIVE_EMITTER);
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> optimized_module,
+                       GetOptimizedModule(kHlo, config));
+  const HloComputation* entry = optimized_module->entry_computation();
+  EXPECT_EQ(absl::c_count_if(entry->instructions(),
+                             [](const HloInstruction* instr) {
+                               return instr->opcode() == HloOpcode::kCustomCall;
+                             }),
+            2)
+      << optimized_module->ToString();
+  EXPECT_EQ(
+      absl::c_count_if(entry->instructions(),
+                       [](const HloInstruction* instr) {
+                         return instr->opcode() == HloOpcode::kFusion &&
+                                instr->fused_expression_root()->opcode() ==
+                                    HloOpcode::kMultiply;
+                       }),
+      1)
+      << optimized_module->ToString();
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo, config));
+  EXPECT_TRUE(RunAndCompare(std::move(module), ErrorSpec{1e-2, 1e-2}));
+}
+
 class FloatNormalizationTest : public GpuCompilerTest,
                                public ::testing::WithParamInterface<
                                    std::pair<PrimitiveType, PrimitiveType>> {};

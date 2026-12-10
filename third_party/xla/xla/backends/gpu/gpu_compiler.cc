@@ -1961,6 +1961,26 @@ absl::Status GpuCompiler::OptimizeHloModule(
   }
 
   {
+    // Fission backends rewrite each GEMM fusion in an isolated module, so
+    // sibling GEMMs that shared a prologue come back with identical copies of
+    // it. Fused computations are skipped: their tiling is already assigned.
+    HloPassPipeline pipeline("post-config-assignment-cse", compilation_stats);
+    pipeline.AddPass<HloCSE>(
+        /*is_layout_sensitive=*/true, /*ignore_control_dependencies=*/false,
+        /*should_eliminate_computation=*/
+        [](const HloComputation* computation) {
+          return !computation->IsFusionComputation();
+        },
+        /*should_eliminate_instruction=*/
+        [](const HloInstruction* instruction) {
+          return HloPredicateIsOp<HloOpcode::kFusion, HloOpcode::kBitcast,
+                                  HloOpcode::kGetTupleElement>(instruction) &&
+                 HloCSE::ShouldEliminateInstruction(instruction);
+        });
+    ABSL_RETURN_IF_ERROR(pipeline.Run(hlo_module).status());
+  }
+
+  {
     HloPassPipeline pipeline("propagate-call-metadata", compilation_stats);
     pipeline.AddPass<PropagateCallMetadata>();
     ABSL_RETURN_IF_ERROR(pipeline.Run(hlo_module).status());
