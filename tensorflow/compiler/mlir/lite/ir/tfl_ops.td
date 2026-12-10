@@ -4625,6 +4625,7 @@ def TFL_QuantizeOp: TFL_Op<"quantize", [
 
 def TFL_DensifyOp: TFL_Op<"densify", [
     Pure,
+    SameOperandsAndResultShape,
     PredOpTrait<"input and output must have same element type",
       TFL_TCresVTEtIsSameAsOp<0, 0>>]> {
   let summary = "Densify operator";
