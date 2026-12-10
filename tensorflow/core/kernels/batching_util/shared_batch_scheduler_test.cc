@@ -33,6 +33,7 @@ limitations under the License.
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include "absl/base/call_once.h"
+#include "absl/cleanup/cleanup.h"
 #include "absl/container/fixed_array.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
@@ -67,8 +68,10 @@ using ::tensorflow::serving::internal::kPriorityQueueEvictionReasonCriticality;
 using ::tensorflow::serving::internal::
     kPriorityQueueEvictionReasonLatencyPriority;
 using ::testing::AllOf;
+using ::testing::Each;
 using ::testing::ElementsAre;
 using ::testing::HasSubstr;
+using ::testing::NotNull;
 using ::testing::Pair;
 using ::tsl::monitoring::testing::CellReader;
 
@@ -4444,6 +4447,40 @@ TEST(SharedBatchSchedulerNonPriorityAwareTest,
   EXPECT_FALSE(queue->GetPriorityQueueState().has_value());
 }
 
+// Tests that Schedule() notifies the scheduler when a task closes a batch,
+// although the batch that the task opens is not schedulable yet.
+TEST(SharedBatchSchedulerNonPriorityAwareTest,
+     ScheduleNotifiesWhenTaskClosesBatch) {
+  test_util::FakeClockEnv env(Env::Default());
+  QueueOptions queue_options;
+  queue_options.input_batch_size_limit = 3;
+  queue_options.max_execution_batch_size = 3;
+  queue_options.batch_timeout_micros = 100;
+  queue_options.max_enqueued_batches = 10;
+  int schedulable_notifications = 0;
+  internal::Queue<FakeTask> queue(
+      queue_options, &env, /*enable_warmup_queue=*/false,
+      [](std::unique_ptr<Batch<FakeTask>>) {},
+      [&schedulable_notifications] { ++schedulable_notifications; }, [] {});
+
+  // The open batch is neither full nor timed out.
+  auto task_1 = std::make_unique<FakeTask>(2);
+  TF_ASSERT_OK(queue.Schedule(&task_1));
+  EXPECT_EQ(schedulable_notifications, 0);
+
+  // The second task does not fit into the open batch: it closes that batch and
+  // opens another one, which is neither full nor timed out.
+  auto task_2 = std::make_unique<FakeTask>(2);
+  TF_ASSERT_OK(queue.Schedule(&task_2));
+  EXPECT_EQ(schedulable_notifications, 1);
+
+  // Empty the queue, as its destructor expects.
+  env.AdvanceByMicroseconds(100);
+  while (std::unique_ptr<Batch<FakeTask>> batch = queue.ScheduleBatch()) {
+    queue.ProcessBatch(std::move(batch), /*padding_task=*/{});
+  }
+}
+
 TEST_P(SharedBatchSchedulerPriorityAwareTest,
        EvictionOfMultipleTasksSameCriticality) {
   // Use a thread pool of 1 to control execution order.
@@ -6178,6 +6215,316 @@ TEST(SharedBatchSchedulerPriorityPolicyTest,
       warmup_batch_running.WaitForNotificationWithTimeout(absl::Seconds(10)));
 
   proceed.Notify();
+}
+
+// Returns queue options that make every task of size 1 a schedulable batch.
+QueueOptions CreateUnitBatchQueueOptions() {
+  QueueOptions queue_options;
+  queue_options.input_batch_size_limit = 1;
+  queue_options.max_execution_batch_size = 1;
+  queue_options.max_enqueued_batches = 10;
+  return queue_options;
+}
+
+TEST(SharedBatchSchedulerKeyTest, SameKeyReturnsSameScheduler) {
+  Scheduler::Options options;
+  options.num_batch_threads = 1;
+  options.shared_scheduler_key = "SameKeyReturnsSameScheduler";
+  std::shared_ptr<Scheduler> scheduler1;
+  TF_ASSERT_OK(Scheduler::Create(options, &scheduler1));
+  std::shared_ptr<Scheduler> scheduler2;
+  TF_ASSERT_OK(Scheduler::Create(options, &scheduler2));
+  EXPECT_EQ(scheduler1.get(), scheduler2.get());
+
+  options.shared_scheduler_key = "SameKeyReturnsSameScheduler_other";
+  std::shared_ptr<Scheduler> scheduler3;
+  TF_ASSERT_OK(Scheduler::Create(options, &scheduler3));
+  EXPECT_NE(scheduler1.get(), scheduler3.get());
+}
+
+TEST(SharedBatchSchedulerKeyTest, SchedulerIsDestroyedWithItsLastUser) {
+  Scheduler::Options options;
+  options.num_batch_threads = 1;
+  options.shared_scheduler_key = "SchedulerIsDestroyedWithItsLastUser";
+  std::shared_ptr<Scheduler> scheduler;
+  TF_ASSERT_OK(Scheduler::Create(options, &scheduler));
+  std::weak_ptr<Scheduler> weak_scheduler = scheduler;
+
+  scheduler.reset();
+  EXPECT_TRUE(weak_scheduler.expired());
+
+  // A new scheduler is created for the same key.
+  TF_ASSERT_OK(Scheduler::Create(options, &scheduler));
+  EXPECT_NE(scheduler, nullptr);
+}
+
+TEST(SharedBatchSchedulerKeyTest, QueueKeepsSchedulerAlive) {
+  Scheduler::Options options;
+  options.num_batch_threads = 1;
+  options.shared_scheduler_key = "QueueKeepsSchedulerAlive";
+  std::shared_ptr<Scheduler> scheduler;
+  TF_ASSERT_OK(Scheduler::Create(options, &scheduler));
+  std::unique_ptr<Queue> queue;
+  TF_ASSERT_OK(scheduler->AddQueue(
+      CreateUnitBatchQueueOptions(), [](std::unique_ptr<Batch<FakeTask>>) {},
+      &queue));
+  std::weak_ptr<Scheduler> weak_scheduler = scheduler;
+
+  // The queue keeps the scheduler alive, and shared under its key.
+  scheduler.reset();
+  ASSERT_FALSE(weak_scheduler.expired());
+  TF_ASSERT_OK(Scheduler::Create(options, &scheduler));
+  EXPECT_EQ(scheduler, weak_scheduler.lock());
+
+  queue.reset();
+  scheduler.reset();
+  EXPECT_TRUE(weak_scheduler.expired());
+}
+
+TEST(SharedBatchSchedulerKeyTest, ThreadsGrowToLargestRequest) {
+  Scheduler::Options options;
+  options.num_batch_threads = 1;
+  options.shared_scheduler_key = "ThreadsGrowToLargestRequest";
+  std::shared_ptr<Scheduler> scheduler;
+  TF_ASSERT_OK(Scheduler::Create(options, &scheduler));
+
+  std::atomic<bool> first_claimed = false;
+  absl::Notification first_started, second_started, finish;
+  std::unique_ptr<Queue> queue;
+  TF_ASSERT_OK(scheduler->AddQueue(
+      CreateUnitBatchQueueOptions(),
+      [&](std::unique_ptr<Batch<FakeTask>>) {
+        if (!first_claimed.exchange(true, std::memory_order_relaxed)) {
+          first_started.Notify();
+        } else {
+          second_started.Notify();
+        }
+        finish.WaitForNotification();
+      },
+      &queue));
+  // Unblocks the batches before `queue` is destroyed, even if the test fails.
+  absl::Cleanup unblock_batches = [&finish] { finish.Notify(); };
+
+  TF_ASSERT_OK(ScheduleTask(1, queue.get()));
+  TF_ASSERT_OK(ScheduleTask(1, queue.get()));
+  ASSERT_TRUE(first_started.WaitForNotificationWithTimeout(absl::Seconds(10)));
+  // With one thread, the second batch waits for the first one.
+  EXPECT_FALSE(
+      second_started.WaitForNotificationWithTimeout(absl::Milliseconds(100)));
+
+  options.num_batch_threads = 2;
+  std::shared_ptr<Scheduler> same_scheduler;
+  TF_ASSERT_OK(Scheduler::Create(options, &same_scheduler));
+  EXPECT_EQ(same_scheduler.get(), scheduler.get());
+  EXPECT_TRUE(second_started.WaitForNotificationWithTimeout(absl::Seconds(10)));
+}
+
+TEST(SharedBatchSchedulerKeyTest, WarmupThreadsGrowToLargestRequest) {
+  Scheduler::Options options;
+  options.num_batch_threads = 1;
+  options.num_warmup_batch_threads = 0;
+  options.shared_scheduler_key = "WarmupThreadsGrowToLargestRequest";
+  std::shared_ptr<Scheduler> scheduler;
+  TF_ASSERT_OK(Scheduler::Create(options, &scheduler));
+
+  absl::Notification regular_running, finish_regular, warmup_processed;
+  std::unique_ptr<Queue> queue;
+  TF_ASSERT_OK(scheduler->AddQueue(
+      CreateUnitBatchQueueOptions(),
+      [&](std::unique_ptr<Batch<FakeTask>> batch) {
+        if (batch->task(0).is_warmup()) {
+          warmup_processed.Notify();
+        } else {
+          regular_running.Notify();
+          finish_regular.WaitForNotification();
+        }
+      },
+      &queue));
+  absl::Cleanup unblock_regular = [&finish_regular] {
+    finish_regular.Notify();
+  };
+
+  // Occupy the sole batch thread with a regular batch.
+  TF_ASSERT_OK(ScheduleTask(1, queue.get()));
+  ASSERT_TRUE(
+      regular_running.WaitForNotificationWithTimeout(absl::Seconds(10)));
+
+  // Growing warmup threads from 0 to 1 enables the warmup queue on existing
+  // queues, so the warmup task runs even while the batch thread is blocked.
+  options.num_warmup_batch_threads = 1;
+  std::shared_ptr<Scheduler> same_scheduler;
+  TF_ASSERT_OK(Scheduler::Create(options, &same_scheduler));
+  EXPECT_EQ(same_scheduler.get(), scheduler.get());
+
+  auto warmup_task = std::make_unique<FakeTask>(1);
+  warmup_task->set_is_warmup(true);
+  TF_ASSERT_OK(queue->Schedule(&warmup_task));
+  EXPECT_TRUE(
+      warmup_processed.WaitForNotificationWithTimeout(absl::Seconds(10)));
+}
+
+TEST(SharedBatchSchedulerKeyTest, RejectsKeyWithUseGlobalScheduler) {
+  Scheduler::Options options;
+  options.num_batch_threads = 1;
+  options.use_global_scheduler = true;
+  options.shared_scheduler_key = "RejectsKeyWithUseGlobalScheduler";
+  std::shared_ptr<Scheduler> scheduler;
+  EXPECT_THAT(Scheduler::Create(options, &scheduler),
+              absl_testing::StatusIs(absl::StatusCode::kInvalidArgument,
+                                     HasSubstr("use_global_scheduler")));
+  EXPECT_EQ(scheduler, nullptr);
+}
+
+// Tests that Create() fails, rather than returning the scheduler of a key, if
+// `rank_queues` or `env` differs from the value that the scheduler was created
+// with.
+TEST(SharedBatchSchedulerKeyTest, RejectsMismatchedRankQueuesOrEnv) {
+  Scheduler::Options options;
+  options.num_batch_threads = 1;
+  options.shared_scheduler_key = "RejectsMismatchedRankQueuesOrEnv";
+  std::shared_ptr<Scheduler> scheduler;
+  TF_ASSERT_OK(Scheduler::Create(options, &scheduler));
+
+  Scheduler::Options ranked_options = options;
+  ranked_options.rank_queues = true;
+  std::shared_ptr<Scheduler> ranked_scheduler;
+  EXPECT_THAT(Scheduler::Create(ranked_options, &ranked_scheduler),
+              absl_testing::StatusIs(absl::StatusCode::kInvalidArgument,
+                                     HasSubstr("rank_queues")));
+  EXPECT_EQ(ranked_scheduler, nullptr);
+
+  test_util::FakeClockEnv other_env(Env::Default());
+  Scheduler::Options other_env_options = options;
+  other_env_options.env = &other_env;
+  std::shared_ptr<Scheduler> other_env_scheduler;
+  EXPECT_THAT(Scheduler::Create(other_env_options, &other_env_scheduler),
+              absl_testing::StatusIs(absl::StatusCode::kInvalidArgument,
+                                     HasSubstr("different env")));
+  EXPECT_EQ(other_env_scheduler, nullptr);
+
+  // The scheduler is still shared under its key.
+  std::shared_ptr<Scheduler> same_scheduler;
+  TF_ASSERT_OK(Scheduler::Create(options, &same_scheduler));
+  EXPECT_EQ(same_scheduler.get(), scheduler.get());
+}
+
+TEST(SharedBatchSchedulerKeyTest,
+     ConcurrentCreateSharesOneSchedulerWithLargestThreadCount) {
+  constexpr int kNumCreators = 8;
+  std::vector<std::shared_ptr<Scheduler>> schedulers(kNumCreators);
+  {
+    absl::Notification start;
+    std::vector<std::unique_ptr<Thread>> creator_threads;
+    for (int i = 0; i < kNumCreators; ++i) {
+      creator_threads.emplace_back(Env::Default()->StartThread(
+          {}, "CreatorThread", [i, &start, &schedulers] {
+            Scheduler::Options options;
+            // The creators request 1 to `kNumCreators` batch threads.
+            options.num_batch_threads = i + 1;
+            options.shared_scheduler_key =
+                "ConcurrentCreateSharesOneSchedulerWithLargestThreadCount";
+            start.WaitForNotification();
+            TF_EXPECT_OK(Scheduler::Create(options, &schedulers[i]));
+          }));
+    }
+    start.Notify();
+    // Joins the threads.
+  }
+
+  ASSERT_NE(schedulers[0], nullptr);
+  EXPECT_THAT(schedulers, Each(schedulers[0]));
+
+  // The scheduler has the largest number of batch threads requested: it
+  // processes that many batches at once.
+  absl::Notification all_running, finish;
+  std::atomic<int> num_running = 0;
+  std::unique_ptr<Queue> queue;
+  TF_ASSERT_OK(schedulers[0]->AddQueue(
+      CreateUnitBatchQueueOptions(),
+      [&](std::unique_ptr<Batch<FakeTask>>) {
+        if (num_running.fetch_add(1, std::memory_order_relaxed) + 1 ==
+            kNumCreators) {
+          all_running.Notify();
+        }
+        finish.WaitForNotification();
+      },
+      &queue));
+  absl::Cleanup unblock_batches = [&finish] { finish.Notify(); };
+  for (int i = 0; i < kNumCreators; ++i) {
+    TF_ASSERT_OK(ScheduleTask(1, queue.get()));
+  }
+  EXPECT_TRUE(all_running.WaitForNotificationWithTimeout(absl::Seconds(10)));
+}
+
+// Tests that a queue that is added while Create() starts the first warmup
+// threads of the scheduler has its warmup queue enabled.
+TEST(SharedBatchSchedulerKeyTest,
+     QueueAddedWhileWarmupThreadsStartProcessesWarmupTasks) {
+  constexpr int kNumQueues = 8;
+  Scheduler::Options options;
+  options.num_batch_threads = 1;
+  options.num_warmup_batch_threads = 0;
+  options.shared_scheduler_key =
+      "QueueAddedWhileWarmupThreadsStartProcessesWarmupTasks";
+  std::shared_ptr<Scheduler> scheduler;
+  TF_ASSERT_OK(Scheduler::Create(options, &scheduler));
+
+  absl::Notification regular_running, finish_regular, all_warmups_processed;
+  std::atomic<int> num_warmups_processed = 0;
+  auto process_batch = [&](std::unique_ptr<Batch<FakeTask>> batch) {
+    if (batch->task(0).is_warmup()) {
+      if (num_warmups_processed.fetch_add(1, std::memory_order_relaxed) + 1 ==
+          kNumQueues) {
+        all_warmups_processed.Notify();
+      }
+    } else {
+      regular_running.Notify();
+      finish_regular.WaitForNotification();
+    }
+  };
+  std::vector<std::unique_ptr<Queue>> queues(kNumQueues);
+  absl::Cleanup unblock_regular = [&finish_regular] {
+    finish_regular.Notify();
+  };
+
+  // Add the queues while the warmup threads grow from 0 to 1.
+  {
+    absl::Notification start;
+    std::vector<std::unique_ptr<Thread>> threads;
+    for (int i = 0; i < kNumQueues; ++i) {
+      threads.emplace_back(
+          Env::Default()->StartThread({}, "AddQueueThread", [&, i] {
+            start.WaitForNotification();
+            TF_EXPECT_OK(scheduler->AddQueue(CreateUnitBatchQueueOptions(),
+                                             process_batch, &queues[i]));
+          }));
+    }
+    threads.emplace_back(
+        Env::Default()->StartThread({}, "GrowWarmupThreadsThread", [&] {
+          Scheduler::Options grown_options = options;
+          grown_options.num_warmup_batch_threads = 1;
+          std::shared_ptr<Scheduler> same_scheduler;
+          start.WaitForNotification();
+          TF_EXPECT_OK(Scheduler::Create(grown_options, &same_scheduler));
+        }));
+    start.Notify();
+    // Joins the threads.
+  }
+  ASSERT_THAT(queues, Each(NotNull()));
+
+  // Occupy the sole batch thread, so that only a warmup thread can process the
+  // warmup tasks.
+  TF_ASSERT_OK(ScheduleTask(1, queues[0].get()));
+  ASSERT_TRUE(
+      regular_running.WaitForNotificationWithTimeout(absl::Seconds(10)));
+  for (std::unique_ptr<Queue>& queue : queues) {
+    auto warmup_task = std::make_unique<FakeTask>(1);
+    warmup_task->set_is_warmup(true);
+    TF_ASSERT_OK(queue->Schedule(&warmup_task));
+  }
+
+  EXPECT_TRUE(
+      all_warmups_processed.WaitForNotificationWithTimeout(absl::Seconds(10)));
 }
 
 }  // namespace
