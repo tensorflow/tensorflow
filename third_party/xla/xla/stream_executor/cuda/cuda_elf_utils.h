@@ -23,9 +23,11 @@ limitations under the License.
 #include <optional>
 #include <vector>
 
+#include "absl/base/attributes.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
+#include "xla/stream_executor/cuda/cubin_bytes.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
 
 namespace stream_executor::cuda {
@@ -80,18 +82,27 @@ absl::StatusOr<CudaComputeCapability> CudaElfSmArch(const Elf64_Ehdr& header);
 bool CanRunOn(const CudaComputeCapability& kernel_cc,
               const CudaComputeCapability& gpu_cc);
 
-// Walks the `fatbin` and returns the CUBIN ELF for the
-// architecture matching `cc`, as a sub-span of `fatbin`. Returns a
-// NotFoundError status if no matching CUBIN is present, listing any
-// architectures found.
-absl::StatusOr<absl::Span<const uint8_t>> FindCubinForArch(
-    absl::Span<const uint8_t> fatbin, const CudaComputeCapability& cc);
+// Walks the `fatbin` and returns the CUBIN ELF for the architecture matching
+// `cc`. Returns a non-owning view into `fatbin` when the matching entry is
+// uncompressed, or an owning buffer after decompressing LZ4- or Zstd-compressed
+// entries. Returns:
+//  - NotFoundError if no matching CUBIN is present, listing any architectures
+//    found.
+//  - InvalidArgumentError if the selected compressed entry is corrupt, exceeds
+//    size limits, or does not decompress to a valid CUDA ELF.
+//  - UnimplementedError if the selected entry uses an unsupported compression
+//    algorithm, or if a concatenated (`--concat`) entry is encountered without
+//    an exact match stopping iteration early.
+absl::StatusOr<CubinBytes> FindCubinForArch(absl::Span<const uint8_t> fatbin
+                                                ABSL_ATTRIBUTE_LIFETIME_BOUND,
+                                            const CudaComputeCapability& cc);
 
 // Walks the CUDA fatbinary container `fatbin` and returns the unique compute
 // capabilities (including any accelerated or family-compatible feature
 // extensions encoded in entry flags) of all embedded PTX entries in container
-// order. Returns an InvalidArgumentError if `fatbin` is not a valid CUDA
-// fatbinary container.
+// order. Returns InvalidArgumentError if `fatbin` is not a valid CUDA fatbinary
+// container, or UnimplementedError if it contains concatenated (`--concat`)
+// entries.
 absl::StatusOr<std::vector<CudaComputeCapability>> ParseFatbinPtxArchs(
     absl::Span<const uint8_t> fatbin);
 
@@ -99,8 +110,9 @@ absl::StatusOr<std::vector<CudaComputeCapability>> ParseFatbinPtxArchs(
 // capabilities (including any accelerated or family-compatible feature
 // extensions encoded in entry flags) of all embedded CUBIN (ELF) entries in
 // container order. Architectures are read from the fatbinary entry headers, so
-// compressed entries are included without decompression. Returns an
-// InvalidArgumentError if `fatbin` is not a valid CUDA fatbinary container.
+// compressed entries are included without decompression. Returns
+// InvalidArgumentError if `fatbin` is not a valid CUDA fatbinary container, or
+// UnimplementedError if it contains concatenated (`--concat`) entries.
 absl::StatusOr<std::vector<CudaComputeCapability>> ParseFatbinCubinArchs(
     absl::Span<const uint8_t> fatbin);
 
