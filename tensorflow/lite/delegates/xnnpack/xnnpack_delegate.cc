@@ -3290,6 +3290,7 @@ class Subgraph {
 #endif
     switch (registration->builtin_code) {
       case kTfLiteBuiltinAbs:
+      case kTfLiteBuiltinCast:
       case kTfLiteBuiltinCeil:
       case kTfLiteBuiltinCos:
       case kTfLiteBuiltinDequantize:
@@ -3314,7 +3315,8 @@ class Subgraph {
       case kTfLiteBuiltinTanh:
         return VisitUnaryNode(subgraph, delegate, logging_context, node_index,
                               node, (BuiltinOperator)registration->builtin_code,
-                              context->tensors, input_output_tensors);
+                              context->tensors, quasi_static_tensors,
+                              input_output_tensors);
 
       case kTfLiteBuiltinAdd:
       case kTfLiteBuiltinDiv:
@@ -4745,12 +4747,20 @@ class Subgraph {
       xnn_subgraph_t subgraph, const Delegate& delegate,
       TfLiteContext* logging_context, int node_index, TfLiteNode* node,
       tflite::BuiltinOperator op_type, const TfLiteTensor* tensors,
+      const std::unordered_set<int>& quasi_static_tensors,
       const std::unordered_map<int, uint32_t>& input_output_tensors) {
     // Get the input and output tensors.
     TF_LITE_ENSURE_STATUS(CheckNumInputsAndOutputs(logging_context, node, 1, 1,
                                                    op_type, node_index));
     const int input_id = node->inputs->data[0];
     const int output_id = node->outputs->data[0];
+    if (input_id < 0 || output_id < 0) {
+      TF_LITE_MAYBE_KERNEL_LOG(
+          logging_context,
+          "invalid tensor index (input=%d, output=%d) in %s node #%d", input_id,
+          output_id, EnumNameBuiltinOperator(op_type), node_index);
+      return kTfLiteError;
+    }
     const TfLiteTensor& input_tensor = tensors[input_id];
     const TfLiteTensor& output_tensor = tensors[output_id];
 
@@ -4783,6 +4793,31 @@ class Subgraph {
         TF_LITE_ENSURE_STATUS(CheckTensorFloatType(
             logging_context, output_tensor, output_id, node_index));
         break;
+      case BuiltinOperator_CAST: {
+        // Reject constant inputs to preserve TFLite constant caching and avoid
+        // PACK_TO_FP16 mismatches under FORCE_FP16.
+        if (input_tensor.allocation_type == kTfLiteMmapRo ||
+            input_tensor.allocation_type == kTfLitePersistentRo ||
+            quasi_static_tensors.count(input_id) != 0) {
+          TF_LITE_MAYBE_KERNEL_LOG(
+              logging_context,
+              "constant input tensor %d is not delegated in CAST node #%d",
+              input_id, node_index);
+          return kTfLiteError;
+        }
+        // Only delegate dynamic FP16/FP32 float casts: XNNPACK float->int
+        // rounds while TFLite truncates, and XNNPACK qint8/quint8 convert
+        // applies scale/zero_point while TFLite CAST does not.
+        TF_LITE_ENSURE_STATUS(CheckTensorFloatType(
+            logging_context, input_tensor, input_id, node_index));
+        TF_LITE_ENSURE_STATUS(CheckTensorFloatType(
+            logging_context, output_tensor, output_id, node_index));
+        TF_LITE_ENSURE_STATUS(
+            CheckTensorShape(logging_context, output_tensor, /*min_num_dims=*/0,
+                             /*max_num_dims=*/XNN_MAX_TENSOR_DIMS, output_id,
+                             op_type, node_index));
+        break;
+      }
       case BuiltinOperator_DEQUANTIZE:
         TF_LITE_ENSURE_STATUS(CheckTensorQInt8OrQUInt8Type(
             delegate, logging_context, input_tensor, input_id, node_index));
@@ -4916,6 +4951,7 @@ class Subgraph {
         case BuiltinOperator_COS:
           unary_op_type = xnn_unary_cosine;
           break;
+        case BuiltinOperator_CAST:
         case BuiltinOperator_DEQUANTIZE:
         case BuiltinOperator_QUANTIZE:
           unary_op_type = xnn_unary_convert;
