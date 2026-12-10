@@ -21,6 +21,7 @@ limitations under the License.
 #include <memory>
 #include <new>
 #include <numeric>
+#include <optional>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -691,6 +692,184 @@ TEST(SwapRawBufferTest, ScheduleCopySliceToAndUpdateSliceSpanChunkBoundaries) {
   std::copy_n(patch.begin() + chunk_bytes, chunk_bytes,
               expected_updated.begin() + first_offset + stride);
   EXPECT_EQ(updated_src, expected_updated);
+}
+
+TEST(SwapRawBufferTest,
+     GetContiguousSpanReturnsDirectViewWhenRangeFitsInSingleChunk) {
+  ASSERT_OK_AND_ASSIGN(BoundedHostAllocator alloc,
+                       MakeBoundedHostAllocator(64 * kMiB));
+  ASSERT_OK_AND_ASSIGN(
+      tsl::RCReference<SwapRawBuffer> single_chunk,
+      SwapRawBuffer::Allocate(/*memory_space=*/nullptr, kSwapMinChunkSizeBytes,
+                              alloc.host_allocator.get(), /*numa_node=*/0,
+                              LocalDeviceId(0), /*async_work_runner=*/nullptr));
+  const size_t total_bytes = kSwapChunkSizeBytes + kSwapMidChunkSizeBytes +
+                             kSwapMinChunkSizeBytes + 777;
+  ASSERT_OK_AND_ASSIGN(
+      tsl::RCReference<SwapRawBuffer> multi_chunk,
+      SwapRawBuffer::Allocate(/*memory_space=*/nullptr, total_bytes,
+                              alloc.host_allocator.get(), /*numa_node=*/0,
+                              LocalDeviceId(0), /*async_work_runner=*/nullptr));
+  const int64_t chunk1_start = kSwapChunkSizeBytes;
+  const int64_t chunk3_start =
+      kSwapChunkSizeBytes + kSwapMidChunkSizeBytes + kSwapMinChunkSizeBytes;
+
+  std::optional<absl::Span<uint8_t>> full_single =
+      single_chunk->GetContiguousSpan(/*offset=*/0, kSwapMinChunkSizeBytes);
+  std::optional<absl::Span<uint8_t>> full_chunk0 =
+      multi_chunk->GetContiguousSpan(/*offset=*/0, kSwapChunkSizeBytes);
+  std::optional<absl::Span<uint8_t>> in_chunk1 =
+      multi_chunk->GetContiguousSpan(chunk1_start + 64, 512);
+  std::optional<absl::Span<uint8_t>> in_remainder =
+      multi_chunk->GetContiguousSpan(chunk3_start, 777);
+  std::optional<absl::Span<uint8_t>> empty_at_end =
+      multi_chunk->GetContiguousSpan(/*offset=*/total_bytes, /*size=*/0);
+
+  ASSERT_TRUE(full_single.has_value());
+  EXPECT_EQ(full_single->size(), kSwapMinChunkSizeBytes);
+  (*full_single)[0] = 0x5A;
+  (*full_single)[kSwapMinChunkSizeBytes - 1] = 0xA5;
+  uint8_t first_byte = 0;
+  uint8_t last_byte = 0;
+  ASSERT_OK(
+      single_chunk->CopyToHostSync(&first_byte, /*offset=*/0, /*size=*/1));
+  ASSERT_OK(single_chunk->CopyToHostSync(&last_byte, kSwapMinChunkSizeBytes - 1,
+                                         /*size=*/1));
+  EXPECT_EQ(first_byte, 0x5A);
+  EXPECT_EQ(last_byte, 0xA5);
+
+  ASSERT_TRUE(full_chunk0.has_value());
+  EXPECT_EQ(full_chunk0->size(), kSwapChunkSizeBytes);
+  ASSERT_TRUE(in_chunk1.has_value());
+  EXPECT_EQ(in_chunk1->size(), 512);
+  ASSERT_TRUE(in_remainder.has_value());
+  EXPECT_EQ(in_remainder->size(), 777);
+  absl::c_fill(*in_remainder, uint8_t{0x3C});
+  std::vector<uint8_t> remainder_read_back(777, 0);
+  ASSERT_OK(multi_chunk->CopyToHostSync(
+      remainder_read_back.data(), chunk3_start, remainder_read_back.size()));
+  EXPECT_EQ(remainder_read_back, std::vector<uint8_t>(777, 0x3C));
+
+  ASSERT_TRUE(empty_at_end.has_value());
+  EXPECT_THAT(*empty_at_end, IsEmpty());
+}
+
+TEST(SwapRawBufferTest,
+     GetContiguousSpanReturnsNulloptWhenOutOfBoundsOrStraddlingBoundary) {
+  ASSERT_OK_AND_ASSIGN(BoundedHostAllocator alloc,
+                       MakeBoundedHostAllocator(64 * kMiB));
+  const size_t total_bytes = kSwapChunkSizeBytes + kSwapMidChunkSizeBytes +
+                             kSwapMinChunkSizeBytes + 777;
+  ASSERT_OK_AND_ASSIGN(
+      tsl::RCReference<SwapRawBuffer> buffer,
+      SwapRawBuffer::Allocate(/*memory_space=*/nullptr, total_bytes,
+                              alloc.host_allocator.get(), /*numa_node=*/0,
+                              LocalDeviceId(0), /*async_work_runner=*/nullptr));
+  const int64_t chunk1_start = kSwapChunkSizeBytes;
+  const int64_t chunk3_start =
+      kSwapChunkSizeBytes + kSwapMidChunkSizeBytes + kSwapMinChunkSizeBytes;
+
+  EXPECT_EQ(buffer->GetContiguousSpan(/*offset=*/-1, /*size=*/1), std::nullopt);
+  EXPECT_EQ(buffer->GetContiguousSpan(/*offset=*/0, /*size=*/-1), std::nullopt);
+  EXPECT_EQ(buffer->GetContiguousSpan(/*offset=*/total_bytes, /*size=*/1),
+            std::nullopt);
+  EXPECT_EQ(buffer->GetContiguousSpan(/*offset=*/0, total_bytes + 1),
+            std::nullopt);
+  EXPECT_EQ(buffer->GetContiguousSpan(/*offset=*/0, total_bytes), std::nullopt);
+  EXPECT_EQ(buffer->GetContiguousSpan(/*offset=*/0, kSwapChunkSizeBytes + 1),
+            std::nullopt);
+  EXPECT_EQ(buffer->GetContiguousSpan(chunk1_start - 1, /*size=*/2),
+            std::nullopt);
+  EXPECT_EQ(buffer->GetContiguousSpan(chunk3_start - 1, /*size=*/2),
+            std::nullopt);
+}
+
+TEST(SwapRawBufferTest, GetContiguousSpanRespectsSliceOffset) {
+  ASSERT_OK_AND_ASSIGN(BoundedHostAllocator alloc,
+                       MakeBoundedHostAllocator(64 * kMiB));
+  const size_t total_bytes = kSwapChunkSizeBytes + kSwapMidChunkSizeBytes;
+  ASSERT_OK_AND_ASSIGN(
+      tsl::RCReference<SwapRawBuffer> buffer,
+      SwapRawBuffer::Allocate(/*memory_space=*/nullptr, total_bytes,
+                              alloc.host_allocator.get(), /*numa_node=*/0,
+                              LocalDeviceId(0), /*async_work_runner=*/nullptr));
+  const int64_t chunk1_start = kSwapChunkSizeBytes;
+  ASSERT_OK_AND_ASSIGN(PjRtRawBufferRef in_chunk_slice_raw,
+                       buffer->Slice(chunk1_start + 32, 256));
+  auto* const in_chunk_slice = in_chunk_slice_raw->down_cast<SwapRawBuffer>();
+  ASSERT_NE(in_chunk_slice, nullptr);
+  ASSERT_OK_AND_ASSIGN(PjRtRawBufferRef straddling_slice_raw,
+                       buffer->Slice(chunk1_start - 64, 128));
+  auto* const straddling_slice =
+      straddling_slice_raw->down_cast<SwapRawBuffer>();
+  ASSERT_NE(straddling_slice, nullptr);
+
+  std::optional<absl::Span<uint8_t>> slice_span =
+      in_chunk_slice->GetContiguousSpan(/*offset=*/16, /*size=*/64);
+  std::optional<absl::Span<uint8_t>> straddling_prefix =
+      straddling_slice->GetContiguousSpan(/*offset=*/0, /*size=*/64);
+
+  EXPECT_EQ(straddling_slice->GetContiguousSpan(/*offset=*/0, 128),
+            std::nullopt);
+  ASSERT_TRUE(straddling_prefix.has_value());
+  EXPECT_EQ(straddling_prefix->size(), 64);
+  ASSERT_TRUE(slice_span.has_value());
+  absl::c_fill(*slice_span, uint8_t{0x7E});
+  std::vector<uint8_t> parent_read_back(64, 0);
+  ASSERT_OK(buffer->CopyToHostSync(parent_read_back.data(), chunk1_start + 48,
+                                   parent_read_back.size()));
+  EXPECT_EQ(parent_read_back, std::vector<uint8_t>(64, 0x7E));
+}
+
+TEST(SwapRawBufferTest,
+     CopyFromAndToHostSyncRoundTripAcrossChunkBoundaryAndPreserveNeighbors) {
+  ASSERT_OK_AND_ASSIGN(BoundedHostAllocator alloc,
+                       MakeBoundedHostAllocator(64 * kMiB));
+  const size_t total_bytes = kSwapChunkSizeBytes + kSwapMidChunkSizeBytes;
+  ASSERT_OK_AND_ASSIGN(
+      tsl::RCReference<SwapRawBuffer> buffer,
+      SwapRawBuffer::Allocate(/*memory_space=*/nullptr, total_bytes,
+                              alloc.host_allocator.get(), /*numa_node=*/0,
+                              LocalDeviceId(0), /*async_work_runner=*/nullptr));
+  const int64_t guard_bytes = 16;
+  const int64_t patch_offset = kSwapChunkSizeBytes - 64;
+  std::vector<uint8_t> initial(128 + 2 * guard_bytes, 0xAA);
+  ASSERT_OK(buffer->CopyFromHostSync(initial.data(), patch_offset - guard_bytes,
+                                     initial.size()));
+
+  std::vector<uint8_t> patch(128);
+  std::iota(patch.begin(), patch.end(), uint8_t{11});
+  ASSERT_OK(buffer->CopyFromHostSync(patch.data(), patch_offset, patch.size()));
+  ASSERT_OK(buffer->CopyFromHostSync(patch.data(), patch_offset, /*size=*/0));
+  std::vector<uint8_t> read_back(initial.size(), 0);
+  ASSERT_OK(buffer->CopyToHostSync(read_back.data(), patch_offset - guard_bytes,
+                                   read_back.size()));
+  ASSERT_OK(buffer->CopyToHostSync(read_back.data(), patch_offset, /*size=*/0));
+
+  std::vector<uint8_t> expected = initial;
+  absl::c_copy(patch, expected.begin() + guard_bytes);
+  EXPECT_EQ(read_back, expected);
+}
+
+TEST(SwapRawBufferTest, CopyFromAndToHostSyncRejectOutOfBoundsSlices) {
+  ASSERT_OK_AND_ASSIGN(BoundedHostAllocator alloc,
+                       MakeBoundedHostAllocator(64 * kMiB));
+  ASSERT_OK_AND_ASSIGN(
+      tsl::RCReference<SwapRawBuffer> buffer,
+      SwapRawBuffer::Allocate(/*memory_space=*/nullptr, 256,
+                              alloc.host_allocator.get(), /*numa_node=*/0,
+                              LocalDeviceId(0), /*async_work_runner=*/nullptr));
+  std::vector<uint8_t> data(64, 0x11);
+
+  EXPECT_THAT(buffer->CopyFromHostSync(data.data(), /*offset=*/-1, data.size()),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(
+      buffer->CopyFromHostSync(data.data(), /*offset=*/200, data.size()),
+      StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(buffer->CopyToHostSync(data.data(), /*offset=*/-1, data.size()),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(buffer->CopyToHostSync(data.data(), /*offset=*/200, data.size()),
+              StatusIs(absl::StatusCode::kInvalidArgument));
 }
 
 }  // namespace

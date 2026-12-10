@@ -22,6 +22,7 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include "absl/base/attributes.h"
 #include "absl/functional/any_invocable.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
@@ -102,6 +103,22 @@ class SwapRawBuffer : public CommonPjRtRawBufferImpl {
   int64_t slice_offset() const { return slice_offset_; }
 
   absl::Status ValidateSlice(int64_t offset, int64_t slice_size) const;
+
+  // Returns a direct host span covering `[offset, offset + size)` if that range
+  // is valid and lies completely within a single underlying chunk, or
+  // `std::nullopt` if out of bounds or straddling a chunk boundary. The
+  // returned span points into `storage_` and remains valid only while `*this`
+  // is alive.
+  std::optional<absl::Span<uint8_t>> GetContiguousSpan(
+      int64_t offset, int64_t size) ABSL_ATTRIBUTE_LIFETIME_BOUND;
+
+  // Synchronously copies `size` bytes from `src` into `[offset, offset + size)`
+  // across the underlying chunks.
+  absl::Status CopyFromHostSync(const void* src, int64_t offset, int64_t size);
+
+  // Synchronously copies `size` bytes from `[offset, offset + size)` across the
+  // underlying chunks into `dst`.
+  absl::Status CopyToHostSync(void* dst, int64_t offset, int64_t size) const;
 
   absl::StatusOr<PjRtRawBufferRef> Slice(int64_t offset, int64_t size) override;
 

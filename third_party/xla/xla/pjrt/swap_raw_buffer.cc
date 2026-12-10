@@ -79,6 +79,20 @@ size_t CountSwapChunks(size_t total_bytes) {
   return num_chunks;
 }
 
+// Returns `{chunk_index, offset_in_chunk}` for `abs_offset` within `chunks`.
+std::pair<size_t, size_t> LocateChunk(
+    absl::Span<const SwapChunkStorage::Chunk> chunks, size_t abs_offset) {
+  size_t chunk_index = abs_offset / kSwapMaxChunkSizeBytes;
+  size_t offset_in_chunk = abs_offset % kSwapMaxChunkSizeBytes;
+  // Advance past any subdivided power-of-two tail chunks (< 8 MiB).
+  while (chunk_index < chunks.size() &&
+         offset_in_chunk >= chunks[chunk_index].size) {
+    offset_in_chunk -= chunks[chunk_index].size;
+    ++chunk_index;
+  }
+  return {chunk_index, offset_in_chunk};
+}
+
 // Iterates over the sub-ranges of `storage` covering `[abs_offset, abs_offset +
 // size)`, invoking `fn(uint8_t* chunk_ptr, int64_t rel_offset, int64_t bytes)`.
 template <typename Fn>
@@ -89,15 +103,7 @@ void ForEachChunkSpan(const SwapChunkStorage& storage, int64_t abs_offset,
   }
   CHECK_GE(abs_offset, 0);
   absl::Span<const SwapChunkStorage::Chunk> chunks = storage.chunks();
-  const size_t offset = abs_offset;
-  size_t chunk_index = offset / kSwapMaxChunkSizeBytes;
-  size_t offset_in_chunk = offset % kSwapMaxChunkSizeBytes;
-  // Advance past any subdivided power-of-two tail chunks (< 8 MiB).
-  while (chunk_index < chunks.size() &&
-         offset_in_chunk >= chunks[chunk_index].size) {
-    offset_in_chunk -= chunks[chunk_index].size;
-    ++chunk_index;
-  }
+  auto [chunk_index, offset_in_chunk] = LocateChunk(chunks, abs_offset);
   int64_t remaining = size;
   int64_t rel_offset = 0;
   while (remaining > 0) {
@@ -518,6 +524,43 @@ absl::Status SwapRawBuffer::ValidateSlice(int64_t offset,
         "Invalid slice of swap buffer (buffer_size: %d, offset: %d, "
         "slice_size: %d).",
         buffer_size, offset, slice_size));
+  }
+  return absl::OkStatus();
+}
+
+std::optional<absl::Span<uint8_t>> SwapRawBuffer::GetContiguousSpan(
+    int64_t offset, int64_t size) {
+  if (!ValidateSlice(offset, size).ok()) {
+    return std::nullopt;
+  }
+  if (size == 0) {
+    return absl::Span<uint8_t>();
+  }
+  const absl::Span<const SwapChunkStorage::Chunk> chunks = storage_->chunks();
+  auto [chunk_index, offset_in_chunk] =
+      LocateChunk(chunks, slice_offset_ + offset);
+  CHECK_LT(chunk_index, chunks.size());
+  const SwapChunkStorage::Chunk& chunk = chunks[chunk_index];
+  if (chunk.size - offset_in_chunk < size) {
+    return std::nullopt;
+  }
+  return absl::Span<uint8_t>(chunk.data.get() + offset_in_chunk, size);
+}
+
+absl::Status SwapRawBuffer::CopyFromHostSync(const void* src, int64_t offset,
+                                             int64_t size) {
+  ABSL_RETURN_IF_ERROR(ValidateSlice(offset, size));
+  if (size > 0) {
+    CopyHostToChunks(src, *storage_, slice_offset_ + offset, size);
+  }
+  return absl::OkStatus();
+}
+
+absl::Status SwapRawBuffer::CopyToHostSync(void* dst, int64_t offset,
+                                           int64_t size) const {
+  ABSL_RETURN_IF_ERROR(ValidateSlice(offset, size));
+  if (size > 0) {
+    CopyChunksToHost(*storage_, slice_offset_ + offset, dst, size);
   }
   return absl::OkStatus();
 }

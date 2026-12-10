@@ -213,6 +213,11 @@ int64_t DeviceChunkSizeBytes(const TransposePlan& plan, bool is_h2d,
 //     raw_buffer_`.
 //   - D2H: Stage 1 DMAs `raw_buffer_ -> slot`; Stage 2 transposes `slot ->
 //     host_ptr_`.
+//
+// For host-resident `SwapRawBuffer`s, `staging_buf_` is empty (`slot ==
+// nullptr`) and each chunk executes directly in-place against the swap slab
+// (falling back to a per-chunk scratch buffer only when a chunk straddles a
+// slab boundary).
 class PipelinedChunkedTransfer {
  public:
   static constexpr int kMaxStages = 4;
@@ -246,9 +251,12 @@ class PipelinedChunkedTransfer {
     uint8_t* base_ptr = staging_buf_->data().data();
     const bool exact_slots = total_chunks_ <= kMaxStages;
     for (int s = 0; s < num_stages; ++s) {
-      uint8_t* slot =
-          exact_slots ? base_ptr + DeviceChunkOffsetBytes(*plan_, is_h2d_, s)
-                      : base_ptr + s * slot_bytes_;
+      uint8_t* slot = nullptr;
+      if (base_ptr != nullptr) {
+        slot = exact_slots
+                   ? base_ptr + DeviceChunkOffsetBytes(*plan_, is_h2d_, s)
+                   : base_ptr + s * slot_bytes_;
+      }
       IssueChunk(self, s, slot);
     }
   }
@@ -342,12 +350,54 @@ class PipelinedChunkedTransfer {
           },
           tsl::profiler::ContextType::kPjRt, context_id_);
       CHECK_LE(bytes, slot_bytes_);
+      const size_t offset = DeviceChunkOffsetBytes(*plan_, is_h2d_, chunk_id);
+      if (auto* const swap = raw_buffer_->down_cast<SwapRawBuffer>();
+          swap != nullptr) {
+        if (absl::Status status = swap->ValidateSlice(offset, bytes);
+            !status.ok()) {
+          return CompleteStage2Chunk(std::move(self), slot, status);
+        }
+        std::unique_ptr<uint8_t[]> scratch;
+        std::optional<absl::Span<uint8_t>> direct =
+            swap->GetContiguousSpan(offset, bytes);
+        uint8_t* device_ptr = nullptr;
+        if (direct.has_value()) {
+          device_ptr = direct->data();
+        } else {
+          scratch = std::make_unique_for_overwrite<uint8_t[]>(bytes);
+          device_ptr = scratch.get();
+          if (!is_h2d_) {
+            if (absl::Status status =
+                    swap->CopyToHostSync(device_ptr, offset, bytes);
+                !status.ok()) {
+              return CompleteStage2Chunk(std::move(self), slot, status);
+            }
+          }
+        }
+        if (is_h2d_) {
+          plan_->ExecuteChunk(chunk_id, std::get<const void*>(host_ptr_),
+                              device_ptr, /*input_is_global=*/true,
+                              /*output_is_global=*/false);
+          if (!direct.has_value()) {
+            if (absl::Status status =
+                    swap->CopyFromHostSync(device_ptr, offset, bytes);
+                !status.ok()) {
+              return CompleteStage2Chunk(std::move(self), slot, status);
+            }
+          }
+        } else {
+          plan_->ExecuteChunk(chunk_id, device_ptr, std::get<void*>(host_ptr_),
+                              /*input_is_global=*/false,
+                              /*output_is_global=*/true);
+        }
+        CompleteStage1Chunk();
+        return CompleteStage2Chunk(std::move(self), slot, absl::OkStatus());
+      }
       if (is_h2d_) {
         plan_->ExecuteChunk(chunk_id, std::get<const void*>(host_ptr_), slot,
                             /*input_is_global=*/true,
                             /*output_is_global=*/false);
       }
-      const size_t offset = DeviceChunkOffsetBytes(*plan_, is_h2d_, chunk_id);
       absl::StatusOr<PjRtDeviceEventRef> dma_event =
           is_h2d_ ? raw_buffer_->CopyRawHostToDeviceAndReturnEvent(slot, offset,
                                                                    bytes)
@@ -430,23 +480,28 @@ void RunPipelinedChunkedTransfer(
   // Record total linearized/delinearized bytes up front when the chunked
   // transfer is scheduled.
   client->raw_client()->RecordLinearizeBytes(is_h2d, total_device_bytes);
-  const size_t staging_bytes =
-      total_chunks <= PipelinedChunkedTransfer::kMaxStages
-          ? total_device_bytes
-          : num_stages * slot_bytes;
 
   LinearizeThrottler::StagingReservation staging;
-  if (is_h2d) {
-    absl::StatusOr<LinearizeThrottler::StagingReservation> reservation =
-        client->AllocateLinearizeDest(sync, staging_bytes, raw_buffer);
-    staging = reservation.ok()
-                  ? *std::move(reservation)
-                  : LinearizeThrottler::StagingReservation(
-                        tsl::MakeErrorAsyncValueRef(reservation.status()));
-  } else {
+  if (raw_buffer->down_cast<SwapRawBuffer>() != nullptr) {
     staging = LinearizeThrottler::StagingReservation(
-        client->AllocateForDelinearizationAsync(staging_bytes,
-                                                raw_buffer->memory_space()));
+        PjRtStagingBuffer::Create(absl::Span<uint8_t>(), []() {}));
+  } else {
+    const size_t staging_bytes =
+        total_chunks <= PipelinedChunkedTransfer::kMaxStages
+            ? total_device_bytes
+            : num_stages * slot_bytes;
+    if (is_h2d) {
+      absl::StatusOr<LinearizeThrottler::StagingReservation> reservation =
+          client->AllocateLinearizeDest(sync, staging_bytes, raw_buffer);
+      staging = reservation.ok()
+                    ? *std::move(reservation)
+                    : LinearizeThrottler::StagingReservation(
+                          tsl::MakeErrorAsyncValueRef(reservation.status()));
+    } else {
+      staging = LinearizeThrottler::StagingReservation(
+          client->AllocateForDelinearizationAsync(staging_bytes,
+                                                  raw_buffer->memory_space()));
+    }
   }
 
   tsl::RCReference<tsl::AsyncValue> staging_ready = staging.CopyRCRef();
@@ -468,6 +523,34 @@ void RunPipelinedChunkedTransfer(
             std::move(on_host_done));
         transfer->Start(transfer, num_stages);
       });
+}
+
+// Returns a direct host span covering `[0, size)` if `raw_buffer` is contiguous
+// in host memory (`GetHostPointer() != nullptr` or a single-chunk
+// `SwapRawBuffer`), or `std::nullopt` otherwise. The returned span remains
+// valid only while `raw_buffer` is alive.
+std::optional<absl::Span<uint8_t>> GetInPlaceHostSpan(
+    const PjRtRawBufferRef& raw_buffer ABSL_ATTRIBUTE_LIFETIME_BOUND,
+    size_t size) {
+  if (void* host_ptr = raw_buffer->GetHostPointer(); host_ptr != nullptr) {
+    return absl::Span<uint8_t>(static_cast<uint8_t*>(host_ptr), size);
+  }
+  if (auto* const swap_buffer = raw_buffer->down_cast<SwapRawBuffer>();
+      swap_buffer != nullptr) {
+    return swap_buffer->GetContiguousSpan(/*offset=*/0, size);
+  }
+  return std::nullopt;
+}
+
+bool IsInPlaceLinearizeDest(const PjRtRawBufferRef& raw_buffer,
+                            absl::Span<const uint8_t> staging_data) {
+  std::optional<absl::Span<uint8_t>> direct =
+      GetInPlaceHostSpan(raw_buffer, staging_data.size());
+  // For 0-byte transfers, skipping `CopyRawHostToDeviceAndReturnEvent` is
+  // always safe (and `linearized` still fires any host-buffer callback on
+  // destruction).
+  return direct.has_value() &&
+         (staging_data.empty() || direct->data() == staging_data.data());
 }
 
 bool IsSwapMemorySpace(const PjRtMemorySpace* memory_space) {
@@ -655,11 +738,11 @@ CommonPjRtClient::CreateStagingForZeroCopyLinearize(
 absl::StatusOr<LinearizeThrottler::StagingReservation>
 CommonPjRtClient::AllocateLinearizeDest(bool sync, size_t size,
                                         PjRtRawBufferRef dest_buffer) {
-  if (dest_buffer->GetHostPointer() != nullptr) {
-    absl::Span<uint8_t> span(
-        static_cast<uint8_t*>(dest_buffer->GetHostPointer()), size);
+  if (std::optional<absl::Span<uint8_t>> direct =
+          GetInPlaceHostSpan(dest_buffer, size);
+      direct.has_value()) {
     return LinearizeThrottler::StagingReservation(PjRtStagingBuffer::Create(
-        span, [dest_buffer = std::move(dest_buffer)]() {}));
+        *direct, [dest_buffer = std::move(dest_buffer)]() {}));
   }
   PjRtMemorySpace* memory_space = dest_buffer->memory_space();
   if (IsSwapMemorySpace(memory_space)) {
@@ -1459,8 +1542,10 @@ absl::StatusOr<PjRtDeviceEventRef> CommonPjRtClient::LinearizeIntoImpl(
     linearized = CreateStagingForZeroCopyLinearize(
         data, device_shape, memory_space, std::move(on_done_with_host_buffer));
   } else if (std::shared_ptr<TransposePlan> plan =
-                 (raw_buffer->GetHostPointer() == nullptr &&
-                  dynamic_sizes.empty())
+                 (dynamic_sizes.empty() &&
+                  !GetInPlaceHostSpan(raw_buffer,
+                                      raw_buffer->GetOnDeviceSizeInBytes())
+                       .has_value())
                      ? CreateChunkedTransposePlan(
                            /*is_h2d=*/true, ShapeUtil::MakeShape(type, dims),
                            byte_strides, device_shape)
@@ -1565,7 +1650,7 @@ absl::StatusOr<PjRtDeviceEventRef> CommonPjRtClient::LinearizeIntoImpl(
               return;
             }
             PjRtDeviceEventRef copy_event;
-            if (raw_buffer->GetHostPointer() == staging_data.data()) {
+            if (IsInPlaceLinearizeDest(raw_buffer, staging_data)) {
               linearized.reset();
               copy_event_promise.SetReady();
               return;
@@ -1592,7 +1677,7 @@ absl::StatusOr<PjRtDeviceEventRef> CommonPjRtClient::LinearizeIntoImpl(
     return *error;
   }
   auto staging_data = linearized->const_data();
-  if (raw_buffer->GetHostPointer() == staging_data.data()) {
+  if (IsInPlaceLinearizeDest(raw_buffer, staging_data)) {
     PjRtDeviceEventPromiseRef copy_event_promise;
     PjRtDeviceEventRef copy_event;
     ABSL_ASSIGN_OR_RETURN(
@@ -6180,6 +6265,29 @@ Future<> CommonPjRtBufferImpl::ToLiteralImpl(
                     common_client->async_work_runner());
                 launcher.AddDependency(device_promise.event());
                 return;
+              }
+              if (auto* const swap_buffer =
+                      raw_buffer->down_cast<SwapRawBuffer>();
+                  swap_buffer != nullptr) {
+                if (std::optional<absl::Span<uint8_t>> direct =
+                        swap_buffer->GetContiguousSpan(
+                            /*offset=*/0,
+                            swap_buffer->GetOnDeviceSizeInBytes());
+                    direct.has_value()) {
+                  PjRtMemorySpace* memory_space = raw_buffer->memory_space();
+                  tsl::AsyncValueRef<PjRtStagingBuffer> staging_buffer =
+                      PjRtStagingBuffer::Create(
+                          *direct, [raw_buffer = std::move(raw_buffer),
+                                    device_promise =
+                                        std::move(device_promise)]() mutable {
+                            raw_buffer.reset();
+                            device_promise.SetReady();
+                          });
+                  DelinearizeWhenReady(common_client, std::move(staging_buffer),
+                                       memory_space, shape, literal,
+                                       std::move(promise));
+                  return;
+                }
               }
               if (std::shared_ptr<TransposePlan> plan =
                       raw_buffer->GetHostPointer() == nullptr
