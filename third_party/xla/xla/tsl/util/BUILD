@@ -703,6 +703,26 @@ tsl_cc_test(
     ],
 )
 
+cc_library(
+    name = "maybe_owning_span",
+    hdrs = ["maybe_owning_span.h"],
+    compatible_with = get_compatible_with_portable(),
+    deps = [
+        "@com_google_absl//absl/base:core_headers",
+        "@com_google_absl//absl/types:span",
+    ],
+)
+
+tsl_cc_test(
+    name = "maybe_owning_span_test",
+    srcs = ["maybe_owning_span_test.cc"],
+    deps = [
+        ":maybe_owning_span",
+        "@com_google_absl//absl/types:span",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
 tsl_cc_test(
     name = "sorted_range_test",
     srcs = ["sorted_range_test.cc"],
