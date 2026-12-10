@@ -371,14 +371,13 @@ absl::Status BlasLt::Init() {
 /*static*/ absl::StatusOr<BlasLt::MatmulDesc> BlasLt::MatmulDesc::Create(
     blas::ComputationType compute_type, blas::DataType scale_type,
     blas::Transpose trans_a, blas::Transpose trans_b, Epilogue epilogue,
-    PointerMode pointer_mode, gpu::ScaleMode scale_mode) {
+    PointerMode pointer_mode) {
   hipblasLtMatmulDesc_t hip_desc;
   VLOG(2) << "BlasLt::MatmulDesc::Create compute_type: " << int(compute_type)
           << " scale_type: " << int(scale_type)
           << " epilogue: " << int(epilogue) << " trans_a: " << int(trans_a)
           << " trans_b: " << int(trans_b) << " pointer_mode "
-          << int(pointer_mode)
-          << " scale_mode: " << static_cast<int>(scale_mode);
+          << int(pointer_mode);
   auto hip_scale_type = AsHipblasDataType(scale_type);
   auto hip_compute_type = AsHipblasComputeType(compute_type);
   SE_HIPBLAS_RETURN_IF_ERROR(
@@ -388,7 +387,7 @@ absl::Status BlasLt::Init() {
       static_cast<int32_t>(epilogue) & static_cast<int32_t>(Epilogue::kBias);
   // Wrap hipblas handle immediately, so it is cleaned up if an error occurs.
   BlasLt::MatmulDesc desc(hip_desc, hip_compute_type, hip_scale_type,
-                          bias_flag != 0, scale_mode);
+                          bias_flag != 0);
   if (pointer_mode != PointerMode::kHost) {
     return absl::InternalError("hipblaslt does not support device pointers");
   }
@@ -429,67 +428,13 @@ auto BlasLt::RegularMatmulPlan::GetAlgorithms(size_t max_algorithm_count,
     handle = blas_lt_.handle_.get();
   }
 
-  // hipBlasLt requires setting the bias pointer (even a dummy one), otherwise
-  // no algorithms can be found for "bias epilogues". This is to be removed
-  // later when this limitation is gone.
-  if (op_desc_.has_bias_epilogue()) {
-    static int64_t dummy_pointer = 0xACEBALL;
-    ABSL_RETURN_IF_ERROR(SetAttr(op_desc_.get(), HIPBLASLT_MATMUL_DESC_BIAS_POINTER,
-                            &dummy_pointer));
-  }
-
-  // hipBlasLt requires setting the a/b scale pointer (even a dummy one),
-  // otherwise no algorithms can be found for "a/b scaling". This is to be
-  // removed later when this limitation is gone.
-  switch (op_desc_.scale_mode()) {
-    case gpu::ScaleMode::kNone:
-      break;
-    case gpu::ScaleMode::kTensorScaling: {
-      static int64_t dummy_pointer = 0xACEBALL;
-      ABSL_RETURN_IF_ERROR(SetAttr(op_desc_.get(),
-                              HIPBLASLT_MATMUL_DESC_A_SCALE_POINTER,
-                              &dummy_pointer));
-      ABSL_RETURN_IF_ERROR(SetAttr(op_desc_.get(),
-                              HIPBLASLT_MATMUL_DESC_B_SCALE_POINTER,
-                              &dummy_pointer));
-      break;
-    }
-    case gpu::ScaleMode::kBlockScaling: {
-      static int64_t dummy_pointer = 0xACEBALL;
-      ABSL_RETURN_IF_ERROR(SetAttr(op_desc_.get(),
-                              HIPBLASLT_MATMUL_DESC_A_SCALE_POINTER,
-                              &dummy_pointer));
-      ABSL_RETURN_IF_ERROR(SetAttr(op_desc_.get(),
-                              HIPBLASLT_MATMUL_DESC_B_SCALE_POINTER,
-                              &dummy_pointer));
-      hipblasLtMatmulMatrixScale_t mx_scale =
-          HIPBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0;
-      ABSL_RETURN_IF_ERROR(SetAttr(op_desc_.get(),
-                              HIPBLASLT_MATMUL_DESC_A_SCALE_MODE, mx_scale));
-      ABSL_RETURN_IF_ERROR(SetAttr(op_desc_.get(),
-                              HIPBLASLT_MATMUL_DESC_B_SCALE_MODE, mx_scale));
-      break;
-    }
-  }
-
-  // hipBLASLt only returns algorithms that honor D_SCALE_POINTER if it is
-  // set before the heuristic query. Otherwise it may return algorithms that
-  // silently ignore the D scale at execution time.
-  if (has_d_scale_) {
-    static int64_t dummy_pointer = 0xACEBALL;
-    ABSL_RETURN_IF_ERROR(SetAttr(
-        op_desc_.get(), HIPBLASLT_MATMUL_DESC_D_SCALE_POINTER, &dummy_pointer));
-  }
-
   // The first query per problem type can take ~1 s, so it does not hold mu_:
   // hipBLASLt only reads the handle there and locks its shared Tensile library
   // state internally. RocRoller GEMMs serialize on rocroller_mu_ instead.
   int found_algorithm_count = 0;
   hipblasStatus_t error;
   {
-    absl::MutexLockMaybe rocroller_lock(MayUseRocRoller(op_desc_.scale_mode())
-                                            ? &blas_lt_.rocroller_mu_
-                                            : nullptr);
+    absl::MutexLockMaybe rocroller_lock(opt_rocroller_mu_);
     error = hipblasLtMatmulAlgoGetHeuristic(
         handle, op_desc_.get(), a_desc_.get(), b_desc_.get(), c_desc_.get(),
         d_desc_.get(), preference.get(), max_algorithm_count, results.data(),
@@ -573,9 +518,9 @@ absl::StatusOr<BlasLt::MatmulPlanPtr> BlasLt::GetHipBlasLtMatmulPlan(
 
   ABSL_ASSIGN_OR_RETURN(
       auto op_desc,
-      MatmulDesc::Create(
-          *compute_type, gpu::GetScaleType(output_dtype, *compute_type),
-          trans_a, trans_b, epilogue, PointerMode::kHost, cfg.scale_mode));
+      MatmulDesc::Create(*compute_type,
+                         gpu::GetScaleType(output_dtype, *compute_type),
+                         trans_a, trans_b, epilogue, PointerMode::kHost));
 
   ABSL_ASSIGN_OR_RETURN(auto a_desc, MatrixLayout::Create(lhs_layout));
   ABSL_ASSIGN_OR_RETURN(auto b_desc, MatrixLayout::Create(rhs_layout));
@@ -597,13 +542,53 @@ absl::StatusOr<BlasLt::MatmulPlanPtr> BlasLt::GetHipBlasLtMatmulPlan(
     }
   }
 
+  // Unless these pointers are set before the heuristic query, hipBLASLt finds
+  // no algorithms for bias epilogues or A/B scaling, and may pick ones that
+  // ignore the D scale. ExecuteOnStream replaces them with the real buffers.
+  static int64_t dummy_pointer = 0xACEBALL;
+  if (op_desc.has_bias_epilogue()) {
+    ABSL_RETURN_IF_ERROR(SetAttr(op_desc.get(), HIPBLASLT_MATMUL_DESC_BIAS_POINTER,
+                            &dummy_pointer));
+  }
+  switch (cfg.scale_mode) {
+    case gpu::ScaleMode::kNone:
+      break;
+    case gpu::ScaleMode::kTensorScaling:
+      ABSL_RETURN_IF_ERROR(SetAttr(op_desc.get(),
+                              HIPBLASLT_MATMUL_DESC_A_SCALE_POINTER,
+                              &dummy_pointer));
+      ABSL_RETURN_IF_ERROR(SetAttr(op_desc.get(),
+                              HIPBLASLT_MATMUL_DESC_B_SCALE_POINTER,
+                              &dummy_pointer));
+      break;
+    case gpu::ScaleMode::kBlockScaling: {
+      ABSL_RETURN_IF_ERROR(SetAttr(op_desc.get(),
+                              HIPBLASLT_MATMUL_DESC_A_SCALE_POINTER,
+                              &dummy_pointer));
+      ABSL_RETURN_IF_ERROR(SetAttr(op_desc.get(),
+                              HIPBLASLT_MATMUL_DESC_B_SCALE_POINTER,
+                              &dummy_pointer));
+      hipblasLtMatmulMatrixScale_t mx_scale =
+          HIPBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0;
+      ABSL_RETURN_IF_ERROR(
+          SetAttr(op_desc.get(), HIPBLASLT_MATMUL_DESC_A_SCALE_MODE, mx_scale));
+      ABSL_RETURN_IF_ERROR(
+          SetAttr(op_desc.get(), HIPBLASLT_MATMUL_DESC_B_SCALE_MODE, mx_scale));
+      break;
+    }
+  }
+  if (cfg.has_d_scale) {
+    ABSL_RETURN_IF_ERROR(SetAttr(
+        op_desc.get(), HIPBLASLT_MATMUL_DESC_D_SCALE_POINTER, &dummy_pointer));
+  }
+
   std::tuple operand_types{a_desc.type(), b_desc.type(), c_desc.type(),
                            d_desc.type()};
 
   auto plan = std::make_unique<RegularMatmulPlan>(
       *this, std::move(op_desc), std::move(a_desc), std::move(b_desc),
-      std::move(c_desc), std::move(d_desc), must_swap_operands,
-      cfg.has_d_scale);
+      std::move(c_desc), std::move(d_desc), must_swap_operands, cfg.has_d_scale,
+      MayUseRocRoller(cfg.scale_mode) ? &rocroller_mu_ : nullptr);
 
   auto assign_alpha_beta = [&](auto scale) {
     using Scale = decltype(scale);
@@ -784,15 +769,15 @@ absl::StatusOr<BlasLt::MatmulPlanPtr> BlasLt::GetHipBlasLtMatmulPlan(
 
 absl::StatusOr<BlasLt::MatmulPlanPtr> BlasLt::GetMatmulPlan(
     const gpu::GemmConfig& cfg, Epilogue epilogue) const {
+  absl::StatusOr<MatmulPlanPtr> plan = GetHipBlasLtMatmulPlan(cfg, epilogue);
   if (cfg.output_layout.dtype != xla::C64 &&
       cfg.output_layout.dtype != xla::C128) {
-    return GetHipBlasLtMatmulPlan(cfg, epilogue);
+    return plan;
   }
 
   // Older hipBLASLt rejects the complex matmul descriptor outright, and a newer
   // one can still have no kernels for this device, so test both rather than the
   // ROCm version XLA was built against.
-  auto plan = GetHipBlasLtMatmulPlan(cfg, epilogue);
   if (plan.ok()) {
     auto algorithms = (*plan)->GetAlgorithms(/*max_algorithm_count=*/1,
                                              kComplexProbeMaxWorkspaceBytes);
@@ -927,9 +912,7 @@ absl::Status BlasLt::RegularMatmulPlan::ExecuteOnStream(
   }
 
   {
-    absl::MutexLockMaybe rocroller_lock(MayUseRocRoller(op_desc_.scale_mode())
-                                            ? &blas_lt_.rocroller_mu_
-                                            : nullptr);
+    absl::MutexLockMaybe rocroller_lock(opt_rocroller_mu_);
     absl::MutexLock lock(blas_lt_.mu_);
     TF_RET_CHECK(blas_lt_.handle_ != nullptr);
     if (op_desc_.has_bias_epilogue() && args.bias != nullptr) {
@@ -1011,9 +994,7 @@ auto BlasLt::GroupedMatmulPlan::GetAlgorithms(size_t max_algorithm_count,
   std::vector<MatmulAlgorithm> algorithms;
   algorithms.reserve(max_algorithm_count);
   {
-    absl::MutexLockMaybe rocroller_lock(MayUseRocRoller(gpu::ScaleMode::kNone)
-                                            ? &blas_lt_.rocroller_mu_
-                                            : nullptr);
+    absl::MutexLockMaybe rocroller_lock(opt_rocroller_mu_);
     hipblasStatus_t status = hipblaslt_libstdcxx::GetAllAlgos(
         handle, hipblaslt_ext::GemmType::HIPBLASLT_GROUPED_GEMM, problem.op_a,
         problem.op_b, problem.type_a, problem.type_b, problem.type_c,
@@ -1189,7 +1170,9 @@ absl::StatusOr<BlasLt::MatmulPlanPtr> BlasLt::GetMatmulPlan(
             executor_->GetDeviceDescription().gpu_compute_capability()));
   }
 
-  auto plan = std::make_unique<GroupedMatmulPlan>(*this, cfg);
+  auto plan = std::make_unique<GroupedMatmulPlan>(
+      *this, cfg,
+      MayUseRocRoller(gpu::ScaleMode::kNone) ? &rocroller_mu_ : nullptr);
   ABSL_RETURN_IF_ERROR(plan->DoInitialize(*compute_type, epilogue));
   return plan;
 }
@@ -1203,9 +1186,7 @@ absl::Status BlasLt::GroupedMatmulPlan::ExecuteOnStream(
         "Algorithm must be set before calling ExecuteOnStream!");
   }
 
-  absl::MutexLockMaybe rocroller_lock(MayUseRocRoller(gpu::ScaleMode::kNone)
-                                          ? &blas_lt_.rocroller_mu_
-                                          : nullptr);
+  absl::MutexLockMaybe rocroller_lock(opt_rocroller_mu_);
   absl::MutexLock lock(blas_lt_.mu_);
 
   // The first chunk of the workspace is reserved for userargs.
