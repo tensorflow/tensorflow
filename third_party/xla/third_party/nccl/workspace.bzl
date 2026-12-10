@@ -22,7 +22,7 @@ def repo():
         name = "nccl_archive",
         build_file = "//third_party/nccl:archive.BUILD",
         patch_file = ["//third_party/nccl:archive.patch"],
-        sha256 = "292a7f7a27b6754acaf46b5506a60758ca7b18cc1dfbd3d1d4e1e229d0863b4e",
-        strip_prefix = "nccl-2.30.7-1",
-        urls = tf_mirror_urls("https://github.com/NVIDIA/nccl/archive/refs/tags/v2.30.7-1.tar.gz"),
+        sha256 = "9550e73644455572e33c526ee50e956bbd42376f69b66d01f925d6c448b49651",
+        strip_prefix = "nccl-2.32.7-1",
+        urls = tf_mirror_urls("https://github.com/NVIDIA/nccl/archive/refs/tags/v2.32.7-1.tar.gz"),
     )

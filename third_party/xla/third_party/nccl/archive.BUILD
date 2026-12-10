@@ -39,7 +39,7 @@ exports_files(["LICENSE.txt"])
 
 NCCL_MAJOR = 2
 
-NCCL_MINOR = 30
+NCCL_MINOR = 32
 
 NCCL_PATCH = 7
 
@@ -129,6 +129,20 @@ py_binary(
     python_version = "PY3",
 )
 
+py_binary(
+    name = "generate_general",
+    srcs = ["src/device/general/generate.py"],
+    main = "src/device/general/generate.py",
+    python_version = "PY3",
+)
+
+py_binary(
+    name = "generate_symmetric",
+    srcs = ["src/device/symmetric/generate.py"],
+    main = "src/device/symmetric/generate.py",
+    python_version = "PY3",
+)
+
 genrule(
     name = "generated_srcs",
     srcs = [],
@@ -136,10 +150,18 @@ genrule(
     cmd = """
     mkdir -p src/device/generated
     $(location :generate) src/device/generated
+    mkdir -p src/device/generated_general
+    $(location :generate_general) src/device/generated_general
+    mkdir -p src/device/generated_symmetric
+    $(location :generate_symmetric) src/device/generated_symmetric
     # Retry the tar command three times to avoid flakiness.
     (r=3;while ! tar --warning=no-file-changed -cf $@ src ; do ((--r))||exit;sleep 1;done)
     """,
-    tools = [":generate"],
+    tools = [
+        ":generate",
+        ":generate_general",
+        ":generate_symmetric",
+    ],
 )
 
 genrule(
@@ -159,8 +181,8 @@ EXTRACT_CMD = """
     OUTDIR=$$(mktemp -d)
     tar -C $$OUTDIR -xf $(location :generated_srcs)
     for outf in $(OUTS); do
-      F=$$(echo $$outf | sed -e 's@.*/src/device/generated/@@')
-      mv $$OUTDIR/src/device/generated/$$F $$outf
+      F=$$(echo $$outf | sed -e 's@.*/src/device/generated@@')
+      mv $$OUTDIR/src/device/generated$$F $$outf
     done
 """
 
