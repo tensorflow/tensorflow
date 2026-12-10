@@ -228,12 +228,20 @@ class PjRtStreamExecutorRawClient : public PjRtRawClient {
     return gpu_run_options_.get();
   }
 
-  AsyncWorkRunner* async_work_runner() const override {
+  AsyncWorkRunner* async_work_runner() const {
     return async_work_runner_.get();
   }
 
   HostMemoryAllocator* GetHostMemoryAllocator() const {
     return host_memory_allocator_.get();
+  }
+
+  PjRtAsyncWorkRunnerInterface* c_async_work_runner() const override {
+    return c_async_work_runner_.get();
+  }
+
+  PjRtHostMemoryAllocatorInterface* c_host_memory_allocator() const override {
+    return c_host_memory_allocator_.get();
   }
 
   int GetNumaNode(LocalDeviceId local_device_id) const override {
@@ -406,7 +414,10 @@ class PjRtStreamExecutorRawClient : public PjRtRawClient {
       const PjRtTopologyDescription* topology,
       const PjRtTopologyDescription& target_topology, CompileOptions options);
 
-  void Stop() { async_work_runner_.reset(); }
+  void Stop() {
+    async_work_runner_.reset();
+    c_async_work_runner_.reset();
+  }
 
   // Compiles `computation` for `target_topology` using this client's compiler
   // backend.
@@ -447,6 +458,7 @@ class PjRtStreamExecutorRawClient : public PjRtRawClient {
 
   // Allocator to be used for staging memory transfers to devices.
   std::unique_ptr<HostMemoryAllocator> host_memory_allocator_;
+  PjRtHostMemoryAllocatorRef c_host_memory_allocator_;
   bool has_custom_host_memory_allocator_ = false;
 
   // Should we always prefer to stage host-to-device transfers via memory
@@ -463,6 +475,7 @@ class PjRtStreamExecutorRawClient : public PjRtRawClient {
   absl::flat_hash_map<LocalDeviceId, LocalDeviceState*>
       local_device_states_by_id_;
   tsl::RCReference<const GpuMultiSliceConfig> multi_slice_config_;
+  PjRtAsyncWorkRunnerRef c_async_work_runner_;
   std::unique_ptr<AsyncWorkRunner> async_work_runner_;
 };
 

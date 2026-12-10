@@ -101,6 +101,88 @@ PJRT_DEFINE_STRUCT_TRAITS(PJRT_ExecutableLoadState_FunctionTable,
                           clear_execution_state);
 PJRT_DEFINE_STRUCT_TRAITS(PJRT_ExecutableLoadState, vtable);
 
+typedef struct PJRT_AsyncWorkRunner PJRT_AsyncWorkRunner;
+
+typedef struct PJRT_AsyncWorkRunner_FunctionTable {
+  size_t struct_size;
+  size_t instance_size;
+  PJRT_Extension_Base* extension_start;
+  // Frees `runner`.
+  void (*destroy)(PJRT_AsyncWorkRunner* runner);
+  // Schedules `task` (ownership transferred) for asynchronous execution.
+  void (*execute)(PJRT_AsyncWorkRunner* runner, PJRT_OnceCallback* task);
+} PJRT_AsyncWorkRunner_FunctionTable;
+
+struct PJRT_AsyncWorkRunner {
+  const PJRT_AsyncWorkRunner_FunctionTable* vtable;
+};
+
+PJRT_DEFINE_STRUCT_TRAITS(PJRT_AsyncWorkRunner_FunctionTable, execute);
+PJRT_DEFINE_STRUCT_TRAITS(PJRT_AsyncWorkRunner, vtable);
+
+typedef struct PJRT_HostMemoryAllocateOptions {
+  size_t struct_size;
+  int numa_node;
+  bool has_local_device_id;
+  int32_t local_device_id;
+} PJRT_HostMemoryAllocateOptions;
+
+PJRT_DEFINE_STRUCT_TRAITS(PJRT_HostMemoryAllocateOptions, local_device_id);
+
+typedef struct PJRT_HostMemoryAllocator PJRT_HostMemoryAllocator;
+
+typedef struct PJRT_HostMemoryAllocator_FunctionTable {
+  size_t struct_size;
+  size_t instance_size;
+  PJRT_Extension_Base* extension_start;
+  // Frees `allocator`.
+  void (*destroy)(PJRT_HostMemoryAllocator* allocator);
+  // Allocates `size` bytes of host memory using `options` (may be nullptr for
+  // defaults). Returns nullptr on failure or when `size == 0`. When non-null,
+  // populates `out_deleter` and `out_deleter_arg`.
+  void* (*allocate)(PJRT_HostMemoryAllocator* allocator, size_t size,
+                    const PJRT_HostMemoryAllocateOptions* options,
+                    void (**out_deleter)(void* ptr, void* arg),
+                    void** out_deleter_arg);
+} PJRT_HostMemoryAllocator_FunctionTable;
+
+struct PJRT_HostMemoryAllocator {
+  const PJRT_HostMemoryAllocator_FunctionTable* vtable;
+};
+
+PJRT_DEFINE_STRUCT_TRAITS(PJRT_HostMemoryAllocator_FunctionTable, allocate);
+PJRT_DEFINE_STRUCT_TRAITS(PJRT_HostMemoryAllocator, vtable);
+
+typedef struct PJRT_RawRuntimeAbiVersion PJRT_RawRuntimeAbiVersion;
+
+typedef struct PJRT_RawRuntimeAbiVersion_FunctionTable {
+  size_t struct_size;
+  size_t instance_size;
+  PJRT_Extension_Base* extension_start;
+  // Frees `abi_version`.
+  void (*destroy)(PJRT_RawRuntimeAbiVersion* abi_version);
+  // Returns the platform ID associated with `abi_version`.
+  uint64_t (*platform_id)(const PJRT_RawRuntimeAbiVersion* abi_version);
+  // Serializes `abi_version` to a PjRtRuntimeAbiVersionProto. On success, the
+  // caller must free `out_holder` via `out_deleter(out_holder)`.
+  PJRT_NO_DISCARD PJRT_Error* (*to_proto)(
+      const PJRT_RawRuntimeAbiVersion* abi_version,
+      const char** out_serialized_proto, size_t* out_serialized_proto_size,
+      void** out_holder, void (**out_deleter)(void* holder));
+  // Returns nullptr if `abi_version` is compatible with `other_abi_version`.
+  PJRT_NO_DISCARD PJRT_Error* (*is_compatible_with_runtime)(
+      const PJRT_RawRuntimeAbiVersion* abi_version,
+      const PJRT_RawRuntimeAbiVersion* other_abi_version);
+} PJRT_RawRuntimeAbiVersion_FunctionTable;
+
+struct PJRT_RawRuntimeAbiVersion {
+  const PJRT_RawRuntimeAbiVersion_FunctionTable* vtable;
+};
+
+PJRT_DEFINE_STRUCT_TRAITS(PJRT_RawRuntimeAbiVersion_FunctionTable,
+                          is_compatible_with_runtime);
+PJRT_DEFINE_STRUCT_TRAITS(PJRT_RawRuntimeAbiVersion, vtable);
+
 typedef struct PJRT_RawClient PJRT_RawClient;
 
 typedef struct PJRT_RawClient_FunctionTable {
@@ -224,13 +306,28 @@ typedef struct PJRT_RawClient_FunctionTable {
   PJRT_NO_DISCARD PJRT_Error* (*make_load_state)(
       PJRT_RawClient* client, const PJRT_LoadOptions* load_options,
       PJRT_ExecutableLoadState** out_load_state);
+  // Returns true if execution should be retried after OOM. Takes ownership of
+  // `prepare_status`.
+  bool (*should_retry_on_oom)(PJRT_RawClient* client, int attempts,
+                              int32_t local_device_id,
+                              PJRT_ExecutableLoadState* load_state,
+                              PJRT_Error* prepare_status);
+  // Returns the borrowed async work runner for `client`, or nullptr if none.
+  PJRT_AsyncWorkRunner* (*get_async_work_runner)(const PJRT_RawClient* client);
+  // Returns the borrowed host memory allocator for `client`, or nullptr if not
+  // supported.
+  PJRT_HostMemoryAllocator* (*get_host_memory_allocator)(
+      const PJRT_RawClient* client);
+  // Returns a caller-owned runtime ABI version for `client`.
+  PJRT_NO_DISCARD PJRT_Error* (*runtime_abi_version)(
+      const PJRT_RawClient* client, PJRT_RawRuntimeAbiVersion** out_version);
 } PJRT_RawClient_FunctionTable;
 
 struct PJRT_RawClient {
   const PJRT_RawClient_FunctionTable* vtable;
 };
 
-PJRT_DEFINE_STRUCT_TRAITS(PJRT_RawClient_FunctionTable, make_load_state);
+PJRT_DEFINE_STRUCT_TRAITS(PJRT_RawClient_FunctionTable, runtime_abi_version);
 PJRT_DEFINE_STRUCT_TRAITS(PJRT_RawClient, vtable);
 
 #ifdef __cplusplus

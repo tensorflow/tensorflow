@@ -481,11 +481,15 @@ absl::StatusOr<PjRtRawBufferRef> SwapRawBuffer::Allocate(
     PjRtRawClient* raw_client, PJRT_Memory* memory_space,
     size_t on_device_bytes_count) {
   const LocalDeviceId local_device_id(memory_space->local_device_id);
-  ABSL_ASSIGN_OR_RETURN(tsl::RCReference<SwapRawBuffer> buffer,
-                   Allocate(memory_space, on_device_bytes_count,
-                            raw_client->GetHostMemoryAllocator(),
-                            raw_client->GetNumaNode(local_device_id),
-                            local_device_id, raw_client->async_work_runner()));
+  PjRtHostMemoryAllocatorInterface* c_alloc =
+      raw_client->c_host_memory_allocator();
+  PjRtAsyncWorkRunnerInterface* c_runner = raw_client->c_async_work_runner();
+  ABSL_ASSIGN_OR_RETURN(
+      tsl::RCReference<SwapRawBuffer> buffer,
+      Allocate(memory_space, on_device_bytes_count,
+               c_alloc ? c_alloc->AsHostMemoryAllocator() : nullptr,
+               raw_client->GetNumaNode(local_device_id), local_device_id,
+               c_runner ? c_runner->AsAsyncWorkRunner() : nullptr));
   return PjRtRawBufferRef(std::move(buffer));
 }
 

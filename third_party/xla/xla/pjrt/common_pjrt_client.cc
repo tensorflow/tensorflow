@@ -654,7 +654,7 @@ bool CommonPjRtClient::BufferFromHostBufferSupportsZeroCopy(
 }
 
 HostMemoryAllocator* CommonPjRtClient::GetHostMemoryAllocator() const {
-  return raw_client()->GetHostMemoryAllocator();
+  return host_memory_allocator_.get();
 }
 
 absl::Status CommonPjRtClient::DmaMap(void* data, size_t buffer_size) {
@@ -6756,6 +6756,56 @@ bool CommonPjRtClient::RequiresRuntimeShapeMetadata(
   return requirements.metadata_size > 0;
 }
 
+namespace {
+
+std::unique_ptr<AsyncWorkRunner> MaybeWrapAsyncWorkRunner(
+    PjRtRawClientInterface* raw_client) {
+  if (raw_client == nullptr) {
+    return nullptr;
+  }
+  PjRtAsyncWorkRunnerInterface* runner = raw_client->async_work_runner();
+  if (runner == nullptr || runner->AsAsyncWorkRunner() != nullptr) {
+    return nullptr;
+  }
+  class CApiAsyncWorkRunner : public AsyncWorkRunner {
+   public:
+    explicit CApiAsyncWorkRunner(PjRtAsyncWorkRunnerInterface* r)
+        : runner_(r) {}
+    void Execute(Task task) override { runner_->Execute(std::move(task)); }
+
+   private:
+    PjRtAsyncWorkRunnerInterface* runner_;
+  };
+  return std::make_unique<CApiAsyncWorkRunner>(runner);
+}
+
+std::unique_ptr<HostMemoryAllocator> MaybeWrapHostMemoryAllocator(
+    PjRtRawClientInterface* raw_client) {
+  if (raw_client == nullptr) {
+    return nullptr;
+  }
+  PjRtHostMemoryAllocatorInterface* alloc =
+      raw_client->GetHostMemoryAllocator();
+  if (alloc == nullptr) {
+    return nullptr;
+  }
+  class CApiHostMemoryAllocator : public HostMemoryAllocator {
+   public:
+    explicit CApiHostMemoryAllocator(PjRtHostMemoryAllocatorInterface* a)
+        : alloc_(a) {}
+    absl_nullable OwnedPtr Allocate(size_t size,
+                                    const AllocateOptions& options) override {
+      return alloc_->Allocate(size, options);
+    }
+
+   private:
+    PjRtHostMemoryAllocatorInterface* alloc_;
+  };
+  return std::make_unique<CApiHostMemoryAllocator>(alloc);
+}
+
+}  // namespace
+
 CommonPjRtClient::CommonPjRtClient(
     PjRtPlatformId platform_id, std::string platform_name,
     std::string platform_version, int process_index,
@@ -6775,6 +6825,15 @@ CommonPjRtClient::CommonPjRtClient(
       plugin_attributes_(std::move(plugin_attributes)),
       kv_store_(std::move(kv_store)),
       raw_client_(std::move(raw_client)),
+      owned_async_work_runner_(MaybeWrapAsyncWorkRunner(raw_client_.get())),
+      async_work_runner_(
+          owned_async_work_runner_ != nullptr
+              ? owned_async_work_runner_.get()
+              : (raw_client_ != nullptr &&
+                         raw_client_->async_work_runner() != nullptr
+                     ? raw_client_->async_work_runner()->AsAsyncWorkRunner()
+                     : nullptr)),
+      host_memory_allocator_(MaybeWrapHostMemoryAllocator(raw_client_.get())),
       linearize_throttler_(throttler_options.has_value()
                                ? std::make_unique<LinearizeThrottler>(
                                      GetHostMemoryAllocator(),

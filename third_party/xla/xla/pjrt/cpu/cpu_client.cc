@@ -526,6 +526,8 @@ PjRtCpuRawClient::PjRtCpuRawClient(
       allocator_(std::move(allocator)),
       host_memory_allocator_(
           std::make_unique<CpuHostMemoryAllocator>(allocator_)),
+      c_host_memory_allocator_(
+          WrapHostMemoryAllocator(host_memory_allocator_.get())),
       collectives_(std::move(collectives)),
       asynchronous_(asynchronous),
       max_transpose_threads_(max_transpose_threads),
@@ -540,6 +542,7 @@ PjRtCpuRawClient::PjRtCpuRawClient(
       async_work_runner_(std::make_unique<ThreadPoolAsyncWorkRunner>(
           tsl::Env::Default(), "XLAPjRtCpuClient", num_threads,
           GetThreadOptions())) {
+  c_async_work_runner_ = WrapAsyncWorkRunner(async_work_runner_.get());
   if (intraop_device_ == nullptr) {
     eigen_intraop_pool_ = std::make_unique<tsl::thread::ThreadPool>(
         tsl::Env::Default(), GetThreadOptions(), "XLAEigen",

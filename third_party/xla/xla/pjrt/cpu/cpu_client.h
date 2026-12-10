@@ -118,12 +118,20 @@ class PjRtCpuRawClient : public PjRtRawClient {
 
   CpuDeviceMemory::Allocator* allocator() const { return allocator_.get(); }
 
-  HostMemoryAllocator* GetHostMemoryAllocator() const override {
+  HostMemoryAllocator* GetHostMemoryAllocator() const {
     return host_memory_allocator_.get();
   }
 
-  ThreadPoolAsyncWorkRunner* async_work_runner() const override {
+  ThreadPoolAsyncWorkRunner* async_work_runner() const {
     return async_work_runner_.get();
+  }
+
+  PjRtAsyncWorkRunnerInterface* c_async_work_runner() const override {
+    return c_async_work_runner_.get();
+  }
+
+  PjRtHostMemoryAllocatorInterface* c_host_memory_allocator() const override {
+    return c_host_memory_allocator_.get();
   }
 
   ThreadPoolAsyncWorkRunner* execute_work_runner() const {
@@ -273,6 +281,7 @@ class PjRtCpuRawClient : public PjRtRawClient {
   // Adapter exposing `allocator_` through `HostMemoryAllocator` for swap
   // memory space chunk allocations.
   std::unique_ptr<HostMemoryAllocator> host_memory_allocator_;
+  PjRtHostMemoryAllocatorRef c_host_memory_allocator_;
 
   std::shared_ptr<cpu::CpuCollectives> collectives_;
 
@@ -307,6 +316,8 @@ class PjRtCpuRawClient : public PjRtRawClient {
 
   // A callback to customize the HloModuleConfig for each compiled module.
   std::function<void(HloModuleConfig&)> customize_hlo_module_config_;
+
+  PjRtAsyncWorkRunnerRef c_async_work_runner_;
 
   // IMPORTANT: All thread pools must be destroyed first, because thread pool
   // destruction guarantees that all scheduled tasks are completed. Otherwise,

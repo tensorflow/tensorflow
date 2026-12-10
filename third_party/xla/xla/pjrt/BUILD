@@ -78,6 +78,7 @@ cc_library(
         "//xla/pjrt/c:pjrt_c_api_raw_client_hdrs",
         "//xla/pjrt/c:pjrt_c_api_status_utils",
         "//xla/pjrt/distributed/coordination:coordination_service_proto_cc",
+        "//xla/pjrt/proto:pjrt_abi_version_proto_cc",
         "//xla/runtime:device_id",
         "//xla/tsl/concurrency:async_value",
         "//xla/tsl/concurrency:ref_count",

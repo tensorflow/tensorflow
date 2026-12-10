@@ -166,9 +166,7 @@ class CommonPjRtClient : public PjRtClient {
       const override;
 
   // A thread pool for dispatching background work.
-  AsyncWorkRunner* async_work_runner() const {
-    return raw_client_->async_work_runner();
-  }
+  AsyncWorkRunner* async_work_runner() const { return async_work_runner_; }
 
   PjRtRawClientInterface* absl_nonnull raw_client() const {
     return raw_client_.get();
@@ -974,6 +972,9 @@ class CommonPjRtClient : public PjRtClient {
   std::shared_ptr<KeyValueStoreInterface> kv_store_;
 
   PjRtRawClientRef absl_nonnull raw_client_;
+  std::unique_ptr<AsyncWorkRunner> owned_async_work_runner_;
+  AsyncWorkRunner* async_work_runner_ = nullptr;
+  std::unique_ptr<HostMemoryAllocator> host_memory_allocator_;
   std::unique_ptr<LinearizeThrottler> linearize_throttler_;
 
   bool allow_fallback_for_donation_ = false;
