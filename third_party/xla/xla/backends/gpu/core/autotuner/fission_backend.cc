@@ -54,6 +54,7 @@ limitations under the License.
 #include "xla/hlo/pass/hlo_pass_pipeline.h"
 #include "xla/hlo/utils/hlo_query.h"
 #include "xla/hlo/utils/hlo_traversal.h"
+#include "xla/primitive_util.h"
 #include "xla/service/compiler.h"
 #include "xla/service/gpu/cublas_cudnn.h"
 #include "xla/service/hlo_cost_analysis.h"
@@ -107,6 +108,29 @@ absl::Status InlineFissionedComputation(HloInstruction* fusion_instr,
                        /*relay_control_dependency=*/true));
   TF_RET_CHECK(replaced) << "Failed to inline fissioned computation for "
                          << fusion_instr->name();
+  return absl::OkStatus();
+}
+
+// Removes identity reduce-precision instructions left inside fusions formed
+// before SimplifyFPConversions. Triton and native emitters lower these as
+// no-ops, whereas fission would otherwise materialize standalone kernels.
+absl::Status RemoveNoOpReducePrecision(HloComputation* computation) {
+  for (HloInstruction* instr : computation->MakeInstructionPostOrder()) {
+    if (instr->opcode() != HloOpcode::kReducePrecision ||
+        instr->HasControlDependencies()) {
+      continue;
+    }
+    const auto* reduce_precision = Cast<HloReducePrecisionInstruction>(instr);
+    HloInstruction* operand = instr->mutable_operand(0);
+    if (!ShapeUtil::Equal(reduce_precision->shape(), operand->shape())) {
+      continue;
+    }
+    if (primitive_util::HasFloatingPointPrecision(
+            operand->shape().element_type(), reduce_precision->exponent_bits(),
+            reduce_precision->mantissa_bits())) {
+      ABSL_RETURN_IF_ERROR(computation->ReplaceInstruction(instr, operand));
+    }
+  }
   return absl::OkStatus();
 }
 
@@ -363,6 +387,7 @@ FissionBackend::GetFissionedAndRewrittenModule(
   DebugOptions options = debug_options();
   AdjustDebugOptionsForAutotuning(options);
   hlo_module->mutable_config().set_debug_options(options);
+  ABSL_RETURN_IF_ERROR(RemoveNoOpReducePrecision(hlo_module->entry_computation()));
   ABSL_RETURN_IF_ERROR(rewriter_pipeline_->Run(hlo_module.get()).status());
   return hlo_module;
 }

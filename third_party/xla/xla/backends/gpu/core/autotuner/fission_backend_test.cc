@@ -49,6 +49,7 @@ limitations under the License.
 #include "xla/backends/gpu/hlo/transforms/gemm_rewriter.h"
 #include "xla/backends/gpu/hlo/transforms/scaled_dot_rewriter.h"
 #include "xla/backends/gpu/runtime/gpu_executable.h"
+#include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_opcode.h"
@@ -1150,6 +1151,182 @@ TEST_F(CublasFissionBackendTest,
                   *unsupported_module->entry_computation()->root_instruction(),
                   {&gemm_config}),
               StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
+bool ModuleContainsOpcode(const HloModule& module, HloOpcode opcode) {
+  for (const HloComputation* computation : module.computations()) {
+    for (const HloInstruction* instr : computation->instructions()) {
+      if (instr->opcode() == opcode) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+TEST_F(CublasFissionBackendTest,
+       ApplyConfigRemovesNoOpReducePrecisionPrologue) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(R"(
+  gemm_fusion {
+    p0 = bf16[256,256]{1,0} parameter(0)
+    p1 = bf16[256,256]{1,0} parameter(1)
+    rp = bf16[256,256]{1,0} reduce-precision(p0), exponent_bits=8, mantissa_bits=7
+    ROOT dot = bf16[256,256]{1,0} dot(rp, p1),
+        lhs_contracting_dims={1}, rhs_contracting_dims={0}
+  }
+  ENTRY main {
+    p0 = bf16[256,256]{1,0} parameter(0)
+    p1 = bf16[256,256]{1,0} parameter(1)
+    ROOT fusion = bf16[256,256]{1,0} fusion(p0, p1),
+        kind=kCustom, calls=gemm_fusion,
+        backend_config={"fusion_backend_config":{"kind":"__triton_gemm"}}
+  })"));
+  HloInstruction& fusion = *module->entry_computation()->root_instruction();
+  ASSERT_OK_AND_ASSIGN(std::vector<std::unique_ptr<BackendConfig>> configs,
+                       fission_backend_->GetSupportedConfigs(fusion));
+  ASSERT_THAT(configs, Not(IsEmpty()));
+  ASSERT_OK(fission_backend_->ApplyConfig(fusion, *configs[0]));
+  EXPECT_FALSE(ModuleContainsOpcode(*module, HloOpcode::kReducePrecision));
+  EXPECT_FALSE(ModuleContainsOpcode(*module, HloOpcode::kFusion));
+  EXPECT_EQ(module->computation_count(), 1);
+}
+
+TEST_F(CublasFissionBackendTest,
+       ApplyConfigRemovesNoOpReducePrecisionEpilogue) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(R"(
+  gemm_fusion {
+    p0 = bf16[256,256]{1,0} parameter(0)
+    p1 = bf16[256,256]{1,0} parameter(1)
+    dot = bf16[256,256]{1,0} dot(p0, p1),
+        lhs_contracting_dims={1}, rhs_contracting_dims={0}
+    ROOT rp = bf16[256,256]{1,0} reduce-precision(dot), exponent_bits=8, mantissa_bits=7
+  }
+  ENTRY main {
+    p0 = bf16[256,256]{1,0} parameter(0)
+    p1 = bf16[256,256]{1,0} parameter(1)
+    ROOT fusion = bf16[256,256]{1,0} fusion(p0, p1),
+        kind=kCustom, calls=gemm_fusion,
+        backend_config={"fusion_backend_config":{"kind":"__triton_gemm"}}
+  })"));
+  HloInstruction& fusion = *module->entry_computation()->root_instruction();
+  ASSERT_OK_AND_ASSIGN(std::vector<std::unique_ptr<BackendConfig>> configs,
+                       fission_backend_->GetSupportedConfigs(fusion));
+  ASSERT_THAT(configs, Not(IsEmpty()));
+  ASSERT_OK(fission_backend_->ApplyConfig(fusion, *configs[0]));
+  EXPECT_FALSE(ModuleContainsOpcode(*module, HloOpcode::kReducePrecision));
+  EXPECT_FALSE(ModuleContainsOpcode(*module, HloOpcode::kFusion));
+  EXPECT_EQ(module->computation_count(), 1);
+}
+
+TEST_F(CublasFissionBackendTest, ApplyConfigRemovesChainedNoOpReducePrecision) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(R"(
+  gemm_fusion {
+    p0 = bf16[256,256]{1,0} parameter(0)
+    p1 = bf16[256,256]{1,0} parameter(1)
+    rp1 = bf16[256,256]{1,0} reduce-precision(p0), exponent_bits=8, mantissa_bits=7
+    rp2 = bf16[256,256]{1,0} reduce-precision(rp1), exponent_bits=8, mantissa_bits=7
+    ROOT dot = bf16[256,256]{1,0} dot(rp2, p1),
+        lhs_contracting_dims={1}, rhs_contracting_dims={0}
+  }
+  ENTRY main {
+    p0 = bf16[256,256]{1,0} parameter(0)
+    p1 = bf16[256,256]{1,0} parameter(1)
+    ROOT fusion = bf16[256,256]{1,0} fusion(p0, p1),
+        kind=kCustom, calls=gemm_fusion,
+        backend_config={"fusion_backend_config":{"kind":"__triton_gemm"}}
+  })"));
+  HloInstruction& fusion = *module->entry_computation()->root_instruction();
+  ASSERT_OK_AND_ASSIGN(std::vector<std::unique_ptr<BackendConfig>> configs,
+                       fission_backend_->GetSupportedConfigs(fusion));
+  ASSERT_THAT(configs, Not(IsEmpty()));
+  ASSERT_OK(fission_backend_->ApplyConfig(fusion, *configs[0]));
+  EXPECT_FALSE(ModuleContainsOpcode(*module, HloOpcode::kReducePrecision));
+  EXPECT_FALSE(ModuleContainsOpcode(*module, HloOpcode::kFusion));
+  EXPECT_EQ(module->computation_count(), 1);
+}
+
+TEST_F(CublasFissionBackendTest, ApplyConfigPreservesNonNoOpReducePrecision) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(R"(
+  gemm_fusion {
+    p0 = f32[256,256]{1,0} parameter(0)
+    p1 = f32[256,256]{1,0} parameter(1)
+    rp = f32[256,256]{1,0} reduce-precision(p0), exponent_bits=8, mantissa_bits=7
+    ROOT dot = f32[256,256]{1,0} dot(rp, p1),
+        lhs_contracting_dims={1}, rhs_contracting_dims={0}
+  }
+  ENTRY main {
+    p0 = f32[256,256]{1,0} parameter(0)
+    p1 = f32[256,256]{1,0} parameter(1)
+    ROOT fusion = f32[256,256]{1,0} fusion(p0, p1),
+        kind=kCustom, calls=gemm_fusion,
+        backend_config={"fusion_backend_config":{"kind":"__triton_gemm"}}
+  })"));
+  HloInstruction& fusion = *module->entry_computation()->root_instruction();
+  ASSERT_OK_AND_ASSIGN(std::vector<std::unique_ptr<BackendConfig>> configs,
+                       fission_backend_->GetSupportedConfigs(fusion));
+  ASSERT_THAT(configs, Not(IsEmpty()));
+  ASSERT_OK(fission_backend_->ApplyConfig(fusion, *configs[0]));
+  EXPECT_TRUE(ModuleContainsOpcode(*module, HloOpcode::kReducePrecision));
+  EXPECT_TRUE(ModuleContainsOpcode(*module, HloOpcode::kCustomCall));
+}
+
+TEST_F(CublasFissionBackendTest,
+       ApplyConfigPreservesLayoutChangingReducePrecision) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(R"(
+  gemm_fusion {
+    p0 = bf16[256,256]{0,1} parameter(0)
+    p1 = bf16[256,256]{1,0} parameter(1)
+    rp = bf16[256,256]{1,0} reduce-precision(p0), exponent_bits=8, mantissa_bits=7
+    ROOT dot = bf16[256,256]{1,0} dot(rp, p1),
+        lhs_contracting_dims={1}, rhs_contracting_dims={0}
+  }
+  ENTRY main {
+    p0 = bf16[256,256]{0,1} parameter(0)
+    p1 = bf16[256,256]{1,0} parameter(1)
+    ROOT fusion = bf16[256,256]{1,0} fusion(p0, p1),
+        kind=kCustom, calls=gemm_fusion,
+        backend_config={"fusion_backend_config":{"kind":"__triton_gemm"}}
+  })"));
+  HloInstruction& fusion = *module->entry_computation()->root_instruction();
+  ASSERT_OK_AND_ASSIGN(std::vector<std::unique_ptr<BackendConfig>> configs,
+                       fission_backend_->GetSupportedConfigs(fusion));
+  ASSERT_THAT(configs, Not(IsEmpty()));
+  ASSERT_OK(fission_backend_->ApplyConfig(fusion, *configs[0]));
+  EXPECT_TRUE(ModuleContainsOpcode(*module, HloOpcode::kReducePrecision));
+  EXPECT_TRUE(ModuleContainsOpcode(*module, HloOpcode::kCustomCall));
+}
+
+TEST_F(CublasFissionBackendTest,
+       ApplyConfigPreservesControlDependentReducePrecision) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(R"(
+  gemm_fusion {
+    p0 = bf16[256,256]{1,0} parameter(0)
+    p1 = bf16[256,256]{1,0} parameter(1)
+    rp = bf16[256,256]{1,0} reduce-precision(p0),
+        exponent_bits=8, mantissa_bits=7, control-predecessors={p1}
+    ROOT dot = bf16[256,256]{1,0} dot(rp, p1),
+        lhs_contracting_dims={1}, rhs_contracting_dims={0}
+  }
+  ENTRY main {
+    p0 = bf16[256,256]{1,0} parameter(0)
+    p1 = bf16[256,256]{1,0} parameter(1)
+    ROOT fusion = bf16[256,256]{1,0} fusion(p0, p1),
+        kind=kCustom, calls=gemm_fusion,
+        backend_config={"fusion_backend_config":{"kind":"__triton_gemm"}}
+  })"));
+  HloInstruction& fusion = *module->entry_computation()->root_instruction();
+  ASSERT_OK_AND_ASSIGN(std::vector<std::unique_ptr<BackendConfig>> configs,
+                       fission_backend_->GetSupportedConfigs(fusion));
+  ASSERT_THAT(configs, Not(IsEmpty()));
+  ASSERT_OK(fission_backend_->ApplyConfig(fusion, *configs[0]));
+  EXPECT_TRUE(ModuleContainsOpcode(*module, HloOpcode::kReducePrecision));
+  EXPECT_TRUE(ModuleContainsOpcode(*module, HloOpcode::kCustomCall));
 }
 
 }  // namespace
