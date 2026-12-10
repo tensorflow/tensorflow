@@ -30,6 +30,7 @@ limitations under the License.
 #include "llvm/CodeGen/MachinePassRegistry.h"
 #include "llvm/CodeGen/RegAllocRegistry.h"
 #include "llvm/Support/CommandLine.h"
+#include "llvm/Support/ManagedStatic.h"
 #include "xla/tsl/platform/logging.h"
 
 namespace xla {
@@ -37,16 +38,32 @@ namespace llvm_ir {
 
 namespace {
 
+struct CreateXlaOptionsInitializedSentinel {
+  static void* call() {
+    return new llvm::cl::opt<bool>("xla-llvm-options-initialized",
+                                   llvm::cl::init(false),
+                                   llvm::cl::ReallyHidden);
+  }
+};
+
 // Sentinel option registered in LLVM's global command-line registry so XLA can
 // detect when an external library in the same process (e.g. Triton's
 // ScopedLLVMOptions or LLD) resets LLVM's global options via
-// llvm::cl::ResetAllOptionOccurrences(). Must only be accessed while holding
+// llvm::cl::ResetAllOptionOccurrences(). Wrapped in llvm::ManagedStatic so
+// lazy registration into LLVM's global options map is serialized with LLVM's
+// own lazy cl::opt registrations (e.g. WithColor's -color option) under the
+// ManagedStatic mutex. Must only be accessed while holding
 // LLVMCommandLineOptionsLock::lock_.
 llvm::cl::opt<bool>& GetXlaOptionsInitializedSentinel() {
-  // absl::NoDestructor is not available in OSS XLA.
-  static llvm::cl::opt<bool>* sentinel =
-      new llvm::cl::opt<bool>("xla-llvm-options-initialized",
-                              llvm::cl::init(false), llvm::cl::ReallyHidden);
+  static llvm::ManagedStatic<llvm::cl::opt<bool>,
+                             CreateXlaOptionsInitializedSentinel>
+      sentinel;
+  if (!sentinel.isConstructed()) {
+    // Ensure LLVM's lazy libSupport options are registered under the
+    // ManagedStatic mutex before subsequent ResetAllOptionOccurrences()
+    // iterates the global options map.
+    llvm::cl::getRegisteredOptions();
+  }
   return *sentinel;
 }
 

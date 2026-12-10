@@ -120,6 +120,7 @@ xla_cc_test(
     srcs = ["llvm_command_line_options_test.cc"],
     deps = [
         ":llvm_command_line_options",
+        "//xla/tsl/platform:env",
         "@com_google_googletest//:gtest_main",
         "@llvm-project//llvm:Core",
         "@llvm-project//llvm:Support",
