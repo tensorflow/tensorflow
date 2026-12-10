@@ -414,14 +414,17 @@ TfLiteStatus CheckInputTensorDimensions(TfLiteContext* context,
   return kTfLiteOk;
 }
 
-// Validates the dimensions of optional auxiliary input and weight tensors
-// for both forward and backward LSTM cells. Returns kTfLiteError if shapes
-// are mismatched or invalid.
-TfLiteStatus CheckAuxInputTensorDimensions(TfLiteContext* context,
-                                           TfLiteNode* node, int n_input,
-                                           int n_fw_cell, int n_bw_cell) {
+// Validates the dimensions and types of optional auxiliary input and weight
+// tensors for both forward and backward LSTM cells. Returns kTfLiteError if
+// shapes or types are mismatched or invalid.
+TfLiteStatus CheckAuxInputTensorDimensionsAndTypes(
+    TfLiteContext* context, TfLiteNode* node, int n_input, int n_fw_cell,
+    int n_bw_cell, TfLiteType expected_weight_type) {
   const TfLiteTensor* aux_input =
       GetOptionalInputTensor(context, node, kAuxInputTensor);
+  if (aux_input != nullptr) {
+    TF_LITE_ENSURE_TYPES_EQ(context, aux_input->type, kTfLiteFloat32);
+  }
   const TfLiteTensor* fw_aux_input_to_forget_weights =
       GetOptionalInputTensor(context, node, kFwAuxInputToForgetWeightsTensor);
   const bool has_aux_input = (fw_aux_input_to_forget_weights != nullptr);
@@ -437,7 +440,7 @@ TfLiteStatus CheckAuxInputTensorDimensions(TfLiteContext* context,
     TF_LITE_ENSURE_EQ(context, aux_input->dims->data[1], input->dims->data[1]);
     const int aux_input_size = aux_input->dims->data[2];
 
-    auto check_weights = [context, aux_input_size](
+    auto check_weights = [context, aux_input_size, expected_weight_type](
                              const TfLiteTensor* input_weights,
                              const TfLiteTensor* forget_weights,
                              const TfLiteTensor* cell_weights,
@@ -450,6 +453,8 @@ TfLiteStatus CheckAuxInputTensorDimensions(TfLiteContext* context,
                           expected_cell_dim);
         TF_LITE_ENSURE_EQ(context, weight_tensor->dims->data[1],
                           aux_input_size);
+        TF_LITE_ENSURE_TYPES_EQ(context, weight_tensor->type,
+                                expected_weight_type);
       }
       if (input_weights != nullptr) {
         TF_LITE_ENSURE_EQ(context, input_weights->dims->size, 2);
@@ -457,6 +462,8 @@ TfLiteStatus CheckAuxInputTensorDimensions(TfLiteContext* context,
                           expected_cell_dim);
         TF_LITE_ENSURE_EQ(context, input_weights->dims->data[1],
                           aux_input_size);
+        TF_LITE_ENSURE_TYPES_EQ(context, input_weights->type,
+                                expected_weight_type);
       }
       return kTfLiteOk;
     };
@@ -487,7 +494,7 @@ TfLiteStatus CheckAuxInputTensorDimensions(TfLiteContext* context,
   }
 
   // When no auxiliary weights are provided, any auxiliary input tensor present
-  // must match all primary input dimensions.
+  // must match the primary input dimensions (its type is checked above).
   if (aux_input != nullptr) {
     TF_LITE_ENSURE_EQ(context, aux_input->dims->size, 3);
     const TfLiteTensor* input;
@@ -607,8 +614,9 @@ TfLiteStatus Prepare(TfLiteContext* context, TfLiteNode* node) {
 
   const bool has_aux_input = (fw_aux_input_to_forget_weights != nullptr);
 
-  TF_LITE_ENSURE_OK(context, CheckAuxInputTensorDimensions(
-                                 context, node, n_input, n_fw_cell, n_bw_cell));
+  TF_LITE_ENSURE_OK(context, CheckAuxInputTensorDimensionsAndTypes(
+                                 context, node, n_input, n_fw_cell, n_bw_cell,
+                                 fw_input_to_output_weights->type));
 
   // Get the pointer to output, activation_state and cell_state buffer tensors.
   TfLiteTensor* fw_output;
