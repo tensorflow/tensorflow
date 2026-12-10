@@ -71,7 +71,7 @@ class PjRtCompatibleExecutable
   // APIs that allow direct access to `xla::PjRtExecutable` for PjRt-only
   // operations.
   virtual xla::PjRtExecutable* pjrt_executable() = 0;
-  virtual std::shared_ptr<xla::PjRtExecutable> shared_ptr_pjrt_executable() = 0;
+  virtual xla::PjRtExecutableRef shared_ptr_pjrt_executable() = 0;
 
   static char ID;  // NOLINT
 };
@@ -126,7 +126,7 @@ class PjRtExecutable final
   xla::PjRtExecutable* pjrt_executable() override {
     return pjrt_executable_.get();
   }
-  std::shared_ptr<xla::PjRtExecutable> shared_ptr_pjrt_executable() override {
+  xla::PjRtExecutableRef shared_ptr_pjrt_executable() override {
     return pjrt_executable_;
   }
 
@@ -237,10 +237,10 @@ class PjRtExecutable final
   }
 
  protected:
-  PjRtExecutable(std::shared_ptr<xla::PjRtExecutable> pjrt_executable,
+  PjRtExecutable(xla::PjRtExecutableRef pjrt_executable,
                  CommonMetadata common_metadata);
 
-  std::shared_ptr<xla::PjRtExecutable> pjrt_executable_;
+  xla::PjRtExecutableRef pjrt_executable_;
   CommonMetadata common_metadata_;
   // PjRt-style memory kinds. Used only for `GetOutputMemoryKinds()`.
   std::vector<std::vector<absl::string_view>> pjrt_output_memory_kinds_;
