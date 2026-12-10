@@ -16,7 +16,9 @@ limitations under the License.
 #include "xla/codegen/xtile/codegen/emitter_helpers.h"
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <utility>
 #include <vector>
@@ -33,6 +35,7 @@ limitations under the License.
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/SmallBitVector.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/bit.h"
 #include "llvm/Support/Casting.h"
@@ -57,6 +60,7 @@ limitations under the License.
 #include "mlir/Support/LLVM.h"
 #include "stablehlo/dialect/StablehloOps.h"
 #include "xla/codegen/emitters/elemental_hlo_to_mlir.h"
+#include "xla/codegen/emitters/ir/xla_ops.h"
 #include "xla/codegen/tiling/reshape_analysis.h"
 #include "xla/codegen/tiling/tile.h"
 #include "xla/codegen/tiling/tiled_hlo.h"
@@ -79,6 +83,7 @@ limitations under the License.
 #include "xla/mlir_hlo/mhlo/transforms/transformation_helpers.h"
 #include "xla/primitive_util.h"
 #include "xla/shape.h"
+#include "xla/shape_util.h"
 #include "xla/status_macros.h"
 #include "xla/stream_executor/device_description.h"
 #include "xla/types.h"
@@ -1369,6 +1374,68 @@ absl::Status EmitReduceComputation(mlir::ImplicitLocOpBuilder& b,
   mlir::stablehlo::ReturnOp::create(b, SmallVector<Value>({result}));
   b.setInsertionPointAfter(reduction);
   return absl::OkStatus();
+}
+
+namespace {
+bool IsDim0Major(const Shape& shape) {
+  return shape.layout().minor_to_major().empty() ||
+         shape.layout().minor_to_major().back() == 0;
+}
+}  // namespace
+
+absl::StatusOr<Value> ComputePeerScratchOffset(
+    mlir::ImplicitLocOpBuilder& b, const PeerScratchOffsetParams& params) {
+  const Shape& shape = params.shape;
+  const int64_t elem_bytes = primitive_util::ByteWidth(shape.element_type());
+  TF_RET_CHECK(!primitive_util::IsSubByteNonPredType(shape.element_type()) &&
+               ShapeUtil::ByteSizeOf(shape) ==
+                   ShapeUtil::ElementsIn(shape) * elem_bytes)
+      << "Sub-byte peer op element type is not supported: " << shape.ToString();
+  const bool dim0_major = IsDim0Major(shape);
+  TF_RET_CHECK(!dim0_major || params.block_index)
+      << "A scratch offset with dim 0 major needs block_index to pick the GPU "
+         "slice.";
+  if (!dim0_major && !params.kernel_epoch.has_value()) {
+    return Value{};
+  }
+  const int64_t world_size = shape.dimensions(0);
+  const int64_t slice_elems = ShapeUtil::ElementsIn(shape) / world_size;
+  MLIRContext* ctx = b.getContext();
+  std::vector<IndexingMap::Variable> dvars;
+  SmallVector<Value> args;
+  SymbolicExpr expr = CreateSymbolicConstant(0, ctx);
+  if (dim0_major) {
+    args.push_back(params.block_index);
+    dvars.emplace_back(Interval{0, world_size - 1}, "block_index");
+    expr = expr + CreateDimExpr(dvars.size() - 1, ctx) * slice_elems;
+  }
+  if (params.kernel_epoch.has_value()) {
+    const int64_t half_stride =
+        xla::RoundUpTo<int64_t>(ShapeUtil::ByteSizeOf(shape),
+                                params.scratch_buffer_alignment_bytes) /
+        elem_bytes;
+    args.push_back(*params.kernel_epoch);
+    // Assumes 64-bit index arithmetic so (epoch - 1) mod 2 simplifies safely
+    // up to INT32_MAX.
+    dvars.emplace_back(Interval{1, std::numeric_limits<int32_t>::max()},
+                       "epoch");
+    expr =
+        expr + ((CreateDimExpr(dvars.size() - 1, ctx) - 1) % 2) * half_stride;
+  }
+  IndexingMap imap(SymbolicMap::Get(ctx, dvars.size(), 0, {expr}), dvars, {},
+                   {});
+  imap.Simplify();
+  llvm::SmallBitVector removed = imap.RemoveUnusedVars();
+  if (imap.GetSymbolicMap().GetResult(0) == CreateSymbolicConstant(0, ctx)) {
+    return Value{};
+  }
+  SmallVector<Value> used;
+  for (size_t i = 0; i < args.size(); ++i) {
+    if (removed.empty() || !removed[i]) {
+      used.push_back(args[i]);
+    }
+  }
+  return xla::ApplyIndexingOp::create(b, used, imap).getResult(0);
 }
 
 }  // namespace xla::xtile

@@ -608,6 +608,27 @@ absl::Status EmitReduceComputation(mlir::ImplicitLocOpBuilder& b,
                                    PrimitiveType element_type,
                                    const HloComputation* reduction_computation,
                                    mlir::Operation* reduction);
+
+// Where a tile goes in a peer scratch buffer.
+struct PeerScratchOffsetParams {
+  const Shape& shape;       // Shape of the whole scratch buffer.
+  mlir::Value block_index;  // GPU slice index; null when dim 0 is not outer.
+  // Launch counter for alternating two buffer copies; nullopt for single copy.
+  std::optional<mlir::Value> kernel_epoch;
+  int64_t scratch_buffer_alignment_bytes;
+};
+
+// Returns how far into a peer's scratch buffer a tile starts, in elements.
+//
+// Example: f32[2,4,8] on 2 GPUs (32 floats/slice, two copies):
+//   copy 0: [ GPU 0: 0..31 ][ GPU 1: 32..63 ]
+//   copy 1: [ GPU 0: 64..95 ][ GPU 1: 96..127 ]
+//  - kernel_epoch = nullopt: one copy, so copy term is 0 (GPU slice only).
+//  - kernel_epoch = epoch: two copies alternating by ((epoch - 1) % 2) * half.
+//  - If dim 0 is outer in memory, adds block_index * slice_elems.
+//  - Returns null Value when both GPU-slice and copy terms are 0.
+absl::StatusOr<mlir::Value> ComputePeerScratchOffset(
+    mlir::ImplicitLocOpBuilder& b, const PeerScratchOffsetParams& params);
 }  // namespace xla::xtile
 
 #endif  // XLA_CODEGEN_XTILE_CODEGEN_EMITTER_HELPERS_H_
