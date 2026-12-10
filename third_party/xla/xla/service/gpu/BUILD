@@ -405,61 +405,6 @@ xla_cc_test(
 )
 
 cc_library(
-    name = "gpu_conv_runner",
-    srcs = ["gpu_conv_runner.cc"],
-    hdrs = ["gpu_conv_runner.h"],
-    deps = [
-        ":backend_configs_cc",
-        ":cublas_cudnn",
-        ":gpu_conv_runner_proto_cc",
-        ":stream_executor_util",
-        "//xla:shape_util",
-        "//xla:util",
-        "//xla:xla_data_proto_cc",
-        "//xla/hlo/ir:hlo",
-        "//xla/stream_executor:device_address",
-        "//xla/stream_executor:dnn",
-        "//xla/stream_executor:lazy_op_runner",
-        "//xla/stream_executor:stream",
-        "//xla/tsl/platform:statusor",
-        "//xla/tsl/protobuf:dnn_proto_cc",
-        "@com_google_absl//absl/log",
-        "@com_google_absl//absl/log:check",
-        "@com_google_absl//absl/status",
-        "@com_google_absl//absl/status:status_macros",
-        "@com_google_absl//absl/status:statusor",
-        "@com_google_absl//absl/strings",
-        "@com_google_absl//absl/types:span",
-        "@eigen_archive//:eigen3",
-        "@tsl//tsl/platform:ml_dtypes",
-    ],
-)
-
-tf_proto_library(
-    name = "gpu_conv_runner_proto",
-    srcs = ["gpu_conv_runner.proto"],
-    deps = [
-        ":backend_configs",
-        "//xla:xla_data_proto",
-        "//xla/tsl/protobuf:dnn_proto",
-    ],
-)
-
-xla_cc_test(
-    name = "gpu_conv_runner_test",
-    srcs = ["gpu_conv_runner_test.cc"],
-    deps = [
-        ":backend_configs_cc",
-        ":gpu_conv_runner",
-        ":gpu_conv_runner_proto_cc",
-        "//xla/tsl/platform:statusor",
-        "//xla/tsl/util/proto:parse_text_proto",
-        "//xla/tsl/util/proto:proto_matchers",
-        "@com_google_googletest//:gtest_main",
-    ],
-)
-
-cc_library(
     name = "cudnn_support_utils",
     srcs = ["cudnn_support_utils.cc"],
     hdrs = ["cudnn_support_utils.h"],

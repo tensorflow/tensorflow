@@ -13,8 +13,8 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#ifndef XLA_SERVICE_GPU_GPU_CONV_RUNNER_H_
-#define XLA_SERVICE_GPU_GPU_CONV_RUNNER_H_
+#ifndef XLA_BACKENDS_GPU_RUNTIME_GPU_CONV_RUNNER_H_
+#define XLA_BACKENDS_GPU_RUNTIME_GPU_CONV_RUNNER_H_
 
 #include <cstddef>
 #include <cstdint>
@@ -30,10 +30,10 @@ limitations under the License.
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
+#include "xla/backends/gpu/runtime/gpu_conv_runner.pb.h"
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/service/gpu/backend_configs.pb.h"
 #include "xla/service/gpu/cublas_cudnn.h"
-#include "xla/service/gpu/gpu_conv_runner.pb.h"
 #include "xla/shape.h"
 #include "xla/stream_executor/device_address.h"
 #include "xla/stream_executor/dnn.h"
@@ -276,4 +276,4 @@ inline se::dnn::DataType BiasTypeForInputType(se::dnn::DataType input_type) {
 }  // namespace gpu
 }  // namespace xla
 
-#endif  // XLA_SERVICE_GPU_GPU_CONV_RUNNER_H_
+#endif  // XLA_BACKENDS_GPU_RUNTIME_GPU_CONV_RUNNER_H_

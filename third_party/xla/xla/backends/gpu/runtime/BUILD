@@ -886,6 +886,7 @@ cc_library(
     srcs = ["convolution_thunk.cc"],
     hdrs = ["convolution_thunk.h"],
     deps = [
+        ":gpu_conv_runner",
         ":per_device_state",
         ":thunk",
         ":thunk_proto_cc",
@@ -897,7 +898,6 @@ cc_library(
         "//xla/service:buffer_assignment_proto_cc",
         "//xla/service:shaped_slice",
         "//xla/service:shaped_slice_proto_cc",
-        "//xla/service/gpu:gpu_conv_runner",
         "//xla/service/gpu:stream_executor_util",
         "//xla/stream_executor:device_address",
         "//xla/stream_executor:device_description",
@@ -980,6 +980,61 @@ tf_proto_library(
     srcs = ["convolution_filter_thunk.proto"],
     deps = [
         "//xla/service:shaped_slice_proto",
+    ],
+)
+
+cc_library(
+    name = "gpu_conv_runner",
+    srcs = ["gpu_conv_runner.cc"],
+    hdrs = ["gpu_conv_runner.h"],
+    deps = [
+        ":gpu_conv_runner_proto_cc",
+        "//xla:shape_util",
+        "//xla:util",
+        "//xla:xla_data_proto_cc",
+        "//xla/hlo/ir:hlo",
+        "//xla/service/gpu:backend_configs_cc",
+        "//xla/service/gpu:cublas_cudnn",
+        "//xla/service/gpu:stream_executor_util",
+        "//xla/stream_executor:device_address",
+        "//xla/stream_executor:dnn",
+        "//xla/stream_executor:lazy_op_runner",
+        "//xla/stream_executor:stream",
+        "//xla/tsl/platform:statusor",
+        "//xla/tsl/protobuf:dnn_proto_cc",
+        "@com_google_absl//absl/log",
+        "@com_google_absl//absl/log:check",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/types:span",
+        "@eigen_archive//:eigen3",
+        "@tsl//tsl/platform:ml_dtypes",
+    ],
+)
+
+tf_proto_library(
+    name = "gpu_conv_runner_proto",
+    srcs = ["gpu_conv_runner.proto"],
+    deps = [
+        "//xla:xla_data_proto",
+        "//xla/service/gpu:backend_configs",
+        "//xla/tsl/protobuf:dnn_proto",
+    ],
+)
+
+xla_cc_test(
+    name = "gpu_conv_runner_test",
+    srcs = ["gpu_conv_runner_test.cc"],
+    deps = [
+        ":gpu_conv_runner",
+        ":gpu_conv_runner_proto_cc",
+        "//xla/service/gpu:backend_configs_cc",
+        "//xla/tsl/platform:statusor",
+        "//xla/tsl/util/proto:parse_text_proto",
+        "//xla/tsl/util/proto:proto_matchers",
+        "@com_google_googletest//:gtest_main",
     ],
 )
 
@@ -5121,6 +5176,7 @@ tf_proto_library(
         ":collective_thunk_proto",
         ":convolution_filter_thunk_proto",
         ":copy_thunk_proto",
+        ":gpu_conv_runner_proto",
         ":thunk_kind_proto",
         "//xla:xla_data_proto",
         "//xla:xla_proto",
@@ -5134,7 +5190,6 @@ tf_proto_library(
         "//xla/service:hlo_proto",
         "//xla/service:shaped_slice_proto",
         "//xla/service/gpu:backend_configs",
-        "//xla/service/gpu:gpu_conv_runner_proto",
         "//xla/stream_executor:launch_dim_proto",
         "//xla/stream_executor/gpu:blas_lt_matmul_algorithm_proto",
         "//xla/stream_executor/gpu:gpu_blas_lt_proto",
@@ -5595,6 +5650,7 @@ xla_test(
         ":device_to_device_copy_thunk",
         ":dynamic_slice_fusion_v2_thunk",
         ":execution_stream_id",
+        ":gpu_conv_runner",
         ":gpublas_lt_matmul_thunk",
         ":kernel_thunk",
         ":ragged_all_to_all_thunk",
@@ -5619,7 +5675,6 @@ xla_test(
         "//xla/service:shaped_slice",
         "//xla/service/gpu:backend_configs_cc",
         "//xla/service/gpu:cublas_cudnn",
-        "//xla/service/gpu:gpu_conv_runner",
         "//xla/service/gpu:ir_emission_utils",
         "//xla/service/gpu:matmul_utils",
         "//xla/stream_executor:blas",
