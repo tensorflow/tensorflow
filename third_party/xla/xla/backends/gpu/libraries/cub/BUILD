@@ -17,11 +17,25 @@ load("//xla:xla.default.bzl", "xla_cc_test")
 load("//xla/service/gpu:build_defs.bzl", "get_cub_sort_kernel_types")
 load("//xla/stream_executor/cuda:build_defs.bzl", "embeddable_cuda_library")
 load("//xla/tests:build_defs.bzl", "NVIDIA_GPU_DEFAULT_BACKENDS", "xla_test")
+load("//xla/tsl:tsl.bzl", "internal_visibility")
+load("//xla/tsl:tsl.default.bzl", "get_compatible_with_portable")
 load("//xla/tsl/platform:rules_cc.bzl", "cc_library")
 
 package(
     # copybara:uncomment default_applicable_licenses = ["//tensorflow:license"],
     licenses = ["notice"],
+)
+
+cc_library(
+    name = "cub_support_utils",
+    srcs = ["cub_support_utils.cc"],
+    hdrs = ["cub_support_utils.h"],
+    compatible_with = get_compatible_with_portable(),
+    visibility = internal_visibility(["//xla:friends"]),
+    deps = [
+        "//xla/hlo/ir:hlo",
+        "@com_google_absl//absl/strings:string_view",
+    ],
 )
 
 cc_library(

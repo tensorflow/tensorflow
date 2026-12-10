@@ -329,18 +329,13 @@ xla_cc_test(
 
 cc_library(
     name = "cublas_cudnn",
-    srcs = ["cublas_cudnn.cc"],
     hdrs = ["cublas_cudnn.h"],
     compatible_with = get_compatible_with_portable(),
+    tags = if_google(["avoid_dep"]),
     deps = [
-        ":backend_configs_cc",
-        "//xla:util",
-        "//xla/hlo/ir:hlo",
-        "@com_google_absl//absl/status",
-        "@com_google_absl//absl/status:status_macros",
-        "@com_google_absl//absl/status:statusor",
-        "@com_google_absl//absl/strings",
-        "@tsl//tsl/platform:statusor",
+        "//xla/backends/gpu/libraries/cub:cub_support_utils",
+        "//xla/backends/gpu/libraries/cublas:cublas_support_utils",
+        "//xla/backends/gpu/libraries/cudnn:cudnn_support_utils",
     ],
 )
 
@@ -406,17 +401,10 @@ xla_cc_test(
 
 cc_library(
     name = "cudnn_support_utils",
-    srcs = ["cudnn_support_utils.cc"],
     hdrs = ["cudnn_support_utils.h"],
-    deps = [
-        "//xla:xla_proto_cc",
-        "//xla/stream_executor:dnn",
-        "//xla/stream_executor:semantic_version",
-        "//xla/stream_executor:stream_executor_h",
-        "@com_google_absl//absl/base:nullability",
-        "@com_google_absl//absl/status",
-        "@com_google_absl//absl/status:statusor",
-    ],
+    compatible_with = get_compatible_with_portable(),
+    tags = if_google(["avoid_dep"]),
+    deps = ["//xla/backends/gpu/libraries/cudnn:cudnn_support_utils"],
 )
 
 cc_library(

@@ -13,77 +13,60 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "xla/service/gpu/cublas_cudnn.h"
+#include "xla/backends/gpu/libraries/cudnn/cudnn_support_utils.h"
 
 #include <string>
 
+#include "absl/base/nullability.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
+#include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/service/gpu/backend_configs.pb.h"
+#include "xla/stream_executor/dnn.h"
+#include "xla/stream_executor/semantic_version.h"
+#include "xla/stream_executor/stream_executor.h"
 #include "xla/util.h"
-#include "tsl/platform/statusor.h"
+#include "xla/xla.pb.h"
 
 namespace xla {
 namespace gpu {
-
 namespace {
 constexpr absl::string_view kCuDnnFusionKind = "__cudnn$fusion";
 }  // namespace
 
-bool IsCublasLtGemm(const HloInstruction& hlo) {
-  return IsCublasLtMatmul(hlo) || IsCublasLtMatmulF8(hlo) ||
-         IsCublasLtMatmulMx(hlo) || IsCublasLtGroupedMatmul(hlo);
-}
-
-bool IsCublasGemm(const HloInstruction& hlo) {
-  return IsLegacyCublasMatmul(hlo) || IsCublasLtGemm(hlo);
-}
-
-bool IsLegacyCublasMatmul(const HloInstruction& hlo) {
-  return hlo.opcode() == HloOpcode::kCustomCall &&
-         hlo.custom_call_target() == kGemmCallTarget;
-}
-
-bool IsCublasLtMatmul(const HloInstruction& hlo) {
-  return hlo.opcode() == HloOpcode::kCustomCall &&
-         hlo.custom_call_target() == kCublasLtMatmulCallTarget;
-}
-
-bool IsNonFusedCublasLtMatmul(const HloInstruction& hlo) {
-  if (!IsCublasLtMatmul(hlo)) {
-    return false;
+absl::StatusOr<stream_executor::dnn::DnnSupport* absl_nullable>
+ResolveCudnnSupport(const DebugOptions& debug_options,
+                    stream_executor::StreamExecutor* absl_nullable stream_exec,
+                    stream_executor::SemanticVersion dnn_version) {
+  const DebugOptions::CudnnDevicelessCompilationMode mode =
+      debug_options.xla_gpu_cudnn_deviceless_compilation_mode();
+  const bool use_deviceless =
+      mode == DebugOptions::CUDNN_DEVICELESS_COMPILATION_ALWAYS ||
+      (mode == DebugOptions::CUDNN_DEVICELESS_COMPILATION_AUTO &&
+       stream_exec == nullptr);
+  if (use_deviceless) {
+    // TODO(b/568668570): Guard with cuDNN version 9.23.
+    if (dnn_version < stream_executor::SemanticVersion(9, 8, 0)) {
+      return absl::FailedPreconditionError(
+          "Deviceless cuDNN compilation requires cuDNN >= 9.8");
+    }
+    return nullptr;
   }
-  auto gpu_config = hlo.backend_config<GpuBackendConfig>();
-  if (!gpu_config.ok()) {
-    return false;
+  if (stream_exec == nullptr) {
+    return absl::InvalidArgumentError(
+        "StreamExecutor is null and deviceless cuDNN compilation is not "
+        "enabled");
   }
-  const auto& gemm_config = gpu_config->gemm_backend_config();
-  return gemm_config.epilogue() == GemmBackendConfig::DEFAULT;
-}
-
-bool IsCublasLtGroupedMatmul(const HloInstruction& hlo) {
-  return hlo.opcode() == HloOpcode::kCustomCall &&
-         hlo.custom_call_target() == kCublasLtGroupedMatmulCallTarget;
-}
-
-bool IsCublasLtMatmulF8(const HloInstruction& hlo) {
-  return hlo.opcode() == HloOpcode::kCustomCall &&
-         hlo.custom_call_target() == kCublasLtMatmulF8CallTarget;
-}
-
-bool IsCublasLtMatmulMx(const HloInstruction& hlo) {
-  return hlo.opcode() == HloOpcode::kCustomCall &&
-         hlo.custom_call_target() == kCublasLtMatmulMxCallTarget;
-}
-
-bool IsTriangularSolve(const HloInstruction& hlo) {
-  return hlo.opcode() == HloOpcode::kCustomCall &&
-         hlo.custom_call_target() == kTriangularSolveCallTarget;
+  stream_executor::dnn::DnnSupport* dnn_support = stream_exec->AsDnn();
+  if (dnn_support == nullptr) {
+    return absl::FailedPreconditionError("DnnSupport is null");
+  }
+  return dnn_support;
 }
 
 bool IsCudnnFusion(const HloInstruction& hlo) {
@@ -183,12 +166,6 @@ bool IsCustomCallToBlockScaledDot(const HloInstruction& hlo) {
          hlo.custom_call_target() == kCudnnBlockScaledDotCallTarget;
 }
 
-bool IsCubDeviceRadixSortNoScratchSize(const HloInstruction& hlo) {
-  return hlo.opcode() == HloOpcode::kCustomCall &&
-         hlo.custom_call_target() ==
-             kCubDeviceRadixSortUnassignedScratchSizeTarget;
-}
-
 absl::StatusOr<CudnnConvKind> GetCudnnConvKind(
     const HloCustomCallInstruction* instr) {
   absl::string_view target = instr->custom_call_target();
@@ -228,25 +205,37 @@ std::string CudnnConvKindToString(CudnnConvKind kind) {
 absl::StatusOr<CudnnfMHAKind> GetCudnnfMHAKind(
     const HloCustomCallInstruction* instr) {
   absl::string_view target = instr->custom_call_target();
-  if (target == kCudnnfMHASoftmaxDropoutCallTarget)
+  if (target == kCudnnfMHASoftmaxDropoutCallTarget) {
     return CudnnfMHAKind::kSoftmaxDropout;
-  if (target == kCudnnfMHASoftmaxCallTarget) return CudnnfMHAKind::kSoftmax;
-  if (target == kCudnnfMHAScaleBiasSoftmaxCallTarget)
+  }
+  if (target == kCudnnfMHASoftmaxCallTarget) {
+    return CudnnfMHAKind::kSoftmax;
+  }
+  if (target == kCudnnfMHAScaleBiasSoftmaxCallTarget) {
     return CudnnfMHAKind::kScaleBiasSoftmax;
-  if (target == kCudnnfMHAScaleBiasSoftmaxDropoutCallTarget)
+  }
+  if (target == kCudnnfMHAScaleBiasSoftmaxDropoutCallTarget) {
     return CudnnfMHAKind::kScaleBiasSoftmaxDropout;
-  if (target == kCudnnfMHASoftmaxF8CallTarget) return CudnnfMHAKind::kSoftmaxF8;
+  }
+  if (target == kCudnnfMHASoftmaxF8CallTarget) {
+    return CudnnfMHAKind::kSoftmaxF8;
+  }
   // backward
-  if (target == kCudnnfMHASoftmaxDropoutBackwardCallTarget)
+  if (target == kCudnnfMHASoftmaxDropoutBackwardCallTarget) {
     return CudnnfMHAKind::kBackwardSoftmaxDropout;
-  if (target == kCudnnfMHASoftmaxBackwardF8CallTarget)
+  }
+  if (target == kCudnnfMHASoftmaxBackwardF8CallTarget) {
     return CudnnfMHAKind::kBackwardSoftmaxF8;
-  if (target == kCudnnfMHASoftmaxBackwardCallTarget)
+  }
+  if (target == kCudnnfMHASoftmaxBackwardCallTarget) {
     return CudnnfMHAKind::kBackwardSoftmax;
-  if (target == kCudnnfMHAScaleBiasSoftmaxBackwardCallTarget)
+  }
+  if (target == kCudnnfMHAScaleBiasSoftmaxBackwardCallTarget) {
     return CudnnfMHAKind::kBackwardScaleBiasSoftmax;
-  if (target == kCudnnfMHAScaleBiasSoftmaxDropoutBackwardCallTarget)
+  }
+  if (target == kCudnnfMHAScaleBiasSoftmaxDropoutBackwardCallTarget) {
     return CudnnfMHAKind::kBackwardScaleBiasSoftmaxDropout;
+  }
   return Internal("Unexpected call target: %s", target);
 }
 
@@ -315,5 +304,6 @@ absl::Status SetFMHAInstructionName(HloModule* module, HloInstruction* fmha) {
   module->SetAndUniquifyInstrName(fmha, fmha_prefix);
   return absl::OkStatus();
 }
+
 }  // namespace gpu
 }  // namespace xla
