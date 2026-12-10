@@ -100,7 +100,7 @@ class SerializeTensorOp : public OpKernel {
         context, SerializeToTString(proto, &proto_string->scalar<tstring>()()),
         absl::InvalidArgumentError(absl::StrCat(
             "Unable to serialize tensor of shape ",
-            tensor.shape().DebugString(), " to string.")));
+            input.shape().DebugString(), " to string.")));
   }
 };
 
