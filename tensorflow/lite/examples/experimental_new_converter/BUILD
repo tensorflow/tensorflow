@@ -25,6 +25,7 @@ py_binary(
     name = "stack_trace_example",
     srcs = ["stack_trace_example.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow:tensorflow_py",
         "//tensorflow/lite/python:lite",

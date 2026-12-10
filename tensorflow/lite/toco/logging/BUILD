@@ -89,6 +89,7 @@ py_library(
         "html_template",
     ],
     strict_deps = True,
+    type_checking = False,
     visibility = TOCO_API_VISIBILITY,
     deps = [
         ":toco_conversion_log_proto_py",
@@ -109,6 +110,7 @@ py_test(
         "//tensorflow/lite/toco/logging/testdata:toco_tflite_graph.dot",
     ],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":gen_html",
         ":toco_conversion_log_proto_py",

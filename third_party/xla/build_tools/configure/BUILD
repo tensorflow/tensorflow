@@ -46,6 +46,7 @@ py_test(
     # longer hermetic. This works in OSS tests because the docker container has
     # clang-17 and gcc, but it's a little sketchy.
     tags = ["notap"],
+    type_checking = False,
     deps = [
         ":configure",
         "//build_tools:test_utils",

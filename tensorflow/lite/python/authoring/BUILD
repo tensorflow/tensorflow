@@ -27,6 +27,7 @@ py_library(
         "authoring.py",
     ],
     strict_deps = True,
+    type_checking = False,
     visibility = ["//visibility:public"],
     deps = [
         "//tensorflow/compiler/mlir/lite/metrics:converter_error_data_proto_py",
@@ -40,6 +41,7 @@ py_test(
     name = "authoring_test",
     srcs = ["authoring_test.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":authoring",
         #internal proto upb dep

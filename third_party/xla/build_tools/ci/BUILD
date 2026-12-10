@@ -43,6 +43,7 @@ py_library(
 py_test(
     name = "change_detector_test",
     srcs = ["change_detector_test.py"],
+    type_checking = False,
     deps = [
         ":change_detector",
         "@absl_py//absl/testing:absltest",
@@ -62,6 +63,7 @@ py_library(
 py_test(
     name = "bazel_diff_test",
     srcs = ["bazel_diff_test.py"],
+    type_checking = False,
     deps = [
         ":bazel_diff",
         ":change_detector",
@@ -79,6 +81,7 @@ py_library(
 py_test(
     name = "bep_annotations_test",
     srcs = ["bep_annotations_test.py"],
+    type_checking = False,
     deps = [
         ":bep_annotations",
         "@absl_py//absl/testing:absltest",
@@ -110,6 +113,7 @@ py_binary(
 py_test(
     name = "build_test",
     srcs = ["build_test.py"],
+    type_checking = False,
     deps = [
         ":bep_annotations",
         ":build_lib",
@@ -144,6 +148,7 @@ py_binary(
 py_test(
     name = "clang_tidy_diff_test",
     srcs = ["clang_tidy_diff_test.py"],
+    type_checking = False,
     deps = [
         ":clang_tidy_diff_lib",
         "@absl_py//absl/testing:absltest",

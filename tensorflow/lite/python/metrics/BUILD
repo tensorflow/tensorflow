@@ -82,6 +82,7 @@ py_test(
     name = "metrics_wrapper_test",
     srcs = ["wrapper/metrics_wrapper_test.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":metrics_wrapper",
         #internal proto upb dep
@@ -145,6 +146,7 @@ py_test(
     ),
     strict_deps = True,
     tags = ["notap"],  # TODO(b/373657707): Remove once we debug the failure.
+    type_checking = False,
     deps = [
         ":metrics",
         "@absl_py//absl/testing:parameterized",

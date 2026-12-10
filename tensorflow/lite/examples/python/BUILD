@@ -28,6 +28,7 @@ package(
 #     srcs = ["label_image.py"],
 #     main = "label_image.py",
 #     strict_deps = True,
+#     type_checking = False,
 #     deps = [
 #         "//third_party/py/PIL:pil",
 #         "//third_party/py/numpy",
