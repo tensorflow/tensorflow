@@ -1689,7 +1689,11 @@ bool HloDataflowAnalysis::UpdateInstructionValueSet(
 }
 
 void HloDataflowAnalysis::Propagate() {
-  using Work = std::pair<int64_t, HloInstruction*>;
+  // Tuple of (priority, unique_id, instruction). Instructions unreachable from
+  // the entry post-order walk (such as computations only called by a custom
+  // call) share priority 0. Breaking ties by unique_id avoids pointer-order
+  // dependence in phi HloValue ID assignment.
+  using Work = std::tuple<int64_t, int64_t, HloInstruction*>;
   // Avoid duplicating work by preferring work items early in the post order
   // schedule. Intuitively, we start from entry parameters and propagate buffers
   // updates throughout the module only once.
@@ -1701,7 +1705,8 @@ void HloDataflowAnalysis::Propagate() {
     if (workset.insert(instruction).second) {
       VLOG(4) << "Add " << instruction->name() << " to worklist with priority "
               << priority_map[instruction];
-      worklist.emplace(priority_map[instruction], instruction);
+      worklist.emplace(priority_map[instruction], instruction->unique_id(),
+                       instruction);
     }
   };
 
@@ -1719,7 +1724,7 @@ void HloDataflowAnalysis::Propagate() {
   VLOG(1) << "SSA_FORM_: " << ssa_form_;
 
   while (!worklist.empty()) {
-    HloInstruction* instruction = worklist.top().second;
+    HloInstruction* instruction = std::get<HloInstruction*>(worklist.top());
     worklist.pop();
 
     workset.erase(workset.find(instruction));
