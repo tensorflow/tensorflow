@@ -22,6 +22,7 @@ limitations under the License.
 #include <vector>
 
 #include "absl/base/casts.h"
+#include "absl/functional/function_ref.h"
 #include "absl/log/check.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
@@ -43,6 +44,7 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/service/buffer_allocation.h"
 #include "xla/stream_executor/device_address.h"
+#include "xla/stream_executor/event.h"
 #include "xla/stream_executor/memory_allocation.h"
 #include "xla/stream_executor/stream.h"
 #include "xla/xla_data.pb.h"
@@ -140,6 +142,17 @@ absl::StatusOr<ThunkProto> CollectiveBroadcastThunk::ToProto() const {
   return proto;
 }
 
+absl::StatusOr<bool> CollectiveBroadcastThunk::SupportsLaunchCompletion(
+    const ExecuteParams& params) const {
+  CollectiveBroadcastMetadata* cb_metadata =
+      per_device_cb_metadata_.Find(params.stream->parent()->device_ordinal());
+  const int64_t num_broadcasts = (has_dynamic_root_ && cb_metadata)
+                                     ? buffers().size() - 1
+                                     : buffers().size();
+  return CommSupportsLaunchCompletion(
+      params, absl::MakeConstSpan(buffers()).subspan(0, num_broadcasts));
+}
+
 absl::Status CollectiveBroadcastThunk::RunCollective(
     const ExecuteParams& params, const GpuCliqueKey& clique_key,
     se::Stream& stream, Communicator& comm) {
@@ -149,14 +162,16 @@ absl::Status CollectiveBroadcastThunk::RunCollective(
   CollectiveBroadcastMetadata* cb_metadata =
       per_device_cb_metadata_.Find(stream.parent()->device_ordinal());
 
-  return ::xla::gpu::RunCollectiveBroadcast(device_buffers, stream, comm,
-                                            cb_metadata, has_dynamic_root_);
+  return ::xla::gpu::RunCollectiveBroadcast(
+      device_buffers, stream, comm, cb_metadata, has_dynamic_root_,
+      [&] { return params.TakeLaunchEvent(this, &stream); });
 }
 
-absl::Status RunCollectiveBroadcast(std::vector<DeviceBufferPair>& buffers,
-                                    se::Stream& stream, Communicator& comm,
-                                    CollectiveBroadcastMetadata* cb_metadata,
-                                    bool has_dynamic_root) {
+absl::Status RunCollectiveBroadcast(
+    std::vector<DeviceBufferPair>& buffers, se::Stream& stream,
+    Communicator& comm, CollectiveBroadcastMetadata* cb_metadata,
+    bool has_dynamic_root,
+    absl::FunctionRef<absl::StatusOr<se::Event*>()> take_launch_event) {
   if (has_dynamic_root && cb_metadata) {
     DeviceBufferPair& roots_device_buffer = buffers.back();
     CHECK(cb_metadata->bcast_roots != nullptr);
@@ -175,29 +190,24 @@ absl::Status RunCollectiveBroadcast(std::vector<DeviceBufferPair>& buffers,
   const int64_t num_broadcasts =
       (has_dynamic_root && cb_metadata) ? buffers.size() - 1 : buffers.size();
   auto* gpu_comm = absl::down_cast<GpuCommunicator*>(&comm);
-  Future<> future = gpu_comm->GroupExecute([&]() -> absl::Status {
-    RankId root = RankId(0);
-    for (int64_t i = 0; i < num_broadcasts; ++i) {
-      const DeviceBufferPair& buffer = buffers[i];
-      if (has_dynamic_root && cb_metadata) {
-        // If dynamic root is enabled, the actual root rank is read from the
-        // last buffer and can be different for each broadcast.
-        int32_t* roots_ptr = reinterpret_cast<int32_t*>(
-            cb_metadata->bcast_roots->address().opaque());
-        root = RankId(roots_ptr[i]);
-      }
-      se::DeviceAddressBase src_addr = buffer.source_buffer;
-      se::DeviceAddressBase dest_addr = buffer.destination_buffer;
-      // Broadcast does not support RMA kernels currently.
-      ABSL_RETURN_IF_ERROR(gpu_comm->LaunchBroadcast(
-          // Always use rank 0 since we always broadcast from the first id
-          // in replica_groups
-          src_addr, dest_addr, buffer.element_type, buffer.element_count, root,
-          GpuCollectives::On(stream), /*is_rma=*/false));
-    }
-    return absl::OkStatus();
-  });
-  return future.Await();
+  return LaunchInGroups(
+      *gpu_comm, absl::MakeConstSpan(buffers.data(), num_broadcasts),
+      take_launch_event, [&](int64_t i, se::Event* event) -> absl::Status {
+        const DeviceBufferPair& buffer = buffers[i];
+        RankId root = RankId(0);  // the first id of the replica group
+        // With a dynamic root the last buffer holds a root rank per broadcast.
+        if (has_dynamic_root && cb_metadata) {
+          int32_t* roots_ptr = reinterpret_cast<int32_t*>(
+              cb_metadata->bcast_roots->address().opaque());
+          root = RankId(roots_ptr[i]);
+        }
+        se::DeviceAddressBase src_addr = buffer.source_buffer;
+        se::DeviceAddressBase dest_addr = buffer.destination_buffer;
+        // Broadcast does not support RMA kernels currently.
+        return gpu_comm->LaunchBroadcast(
+            src_addr, dest_addr, buffer.element_type, buffer.element_count,
+            root, GpuCollectives::On(stream, event), /*is_rma=*/false);
+      });
 }
 
 }  // namespace xla::gpu

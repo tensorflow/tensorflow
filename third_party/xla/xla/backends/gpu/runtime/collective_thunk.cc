@@ -26,6 +26,7 @@ limitations under the License.
 
 #include "absl/algorithm/container.h"
 #include "absl/base/call_once.h"
+#include "absl/base/casts.h"
 #include "absl/functional/function_ref.h"
 #include "absl/log/check.h"
 #include "absl/status/status.h"
@@ -36,6 +37,7 @@ limitations under the License.
 #include "absl/time/time.h"
 #include "absl/types/span.h"
 #include "xla/backends/gpu/collectives/gpu_clique_key.h"
+#include "xla/backends/gpu/collectives/gpu_communicator.h"
 #include "xla/backends/gpu/runtime/annotation.h"
 #include "xla/backends/gpu/runtime/buffer_allocations.h"
 #include "xla/backends/gpu/runtime/collective_execution.h"
@@ -63,6 +65,7 @@ limitations under the License.
 #include "xla/shape_util.h"
 #include "xla/status_macros.h"
 #include "xla/stream_executor/command_buffer.h"
+#include "xla/stream_executor/event.h"
 #include "xla/stream_executor/platform.h"
 #include "xla/stream_executor/stream.h"
 #include "xla/stream_executor/stream_executor.h"
@@ -508,8 +511,10 @@ absl::StatusOr<const se::CommandBuffer::Command*> CollectiveThunk::Record(
                       std::holds_alternative<RecordUpdate>(record_action)
                           ? GetInstructionAnnotation(profile_annotation())
                           : std::nullopt;
-                  return RunCollective(execute_params, clique_key, *stream,
-                                       comm);
+                  ExecuteParams record_execute_params = execute_params;
+                  record_execute_params.launch_ordering = nullptr;
+                  return RunCollective(record_execute_params, clique_key,
+                                       *stream, comm);
                 }));
         return absl::OkStatus();
       }));
@@ -570,6 +575,72 @@ absl::Status IsValidOperand(Shape shape, Thunk::Kind reduction_op) {
         primitive_util::LowercasePrimitiveTypeName(shape.element_type())));
   }
   return absl::OkStatus();
+}
+
+absl::StatusOr<bool> CollectiveThunk::CommSupportsLaunchCompletion(
+    const ExecuteParams& params, absl::Span<const Buffer> buffers) const {
+  if (absl::c_none_of(buffers,
+                      [](const Buffer& b) { return b.element_count > 0; })) {
+    return false;
+  }
+  ABSL_ASSIGN_OR_RETURN(GpuCliqueKey clique_key, GetCliqueKey(params));
+  ABSL_ASSIGN_OR_RETURN(Communicator * comm,
+                   params.collective_cliques->GetComm(
+                       clique_key, params.collective_params->global_device_id));
+  auto* gpu_comm = absl::down_cast<GpuCommunicator*>(comm);
+  ABSL_ASSIGN_OR_RETURN(int32_t num_ranks, comm->NumRanks());
+  return num_ranks > 1 && gpu_comm->SupportsLaunchCompletion();
+}
+
+// The event must record after the last launch of this thunk. The launch order
+// inside one group is not the call order, so the event goes on one call that
+// launches alone after the group of the other calls.
+absl::Status LaunchInGroups(
+    GpuCommunicator& comm, absl::Span<const DeviceBufferPair> buffers,
+    absl::FunctionRef<absl::StatusOr<stream_executor::Event*>()>
+        take_launch_event,
+    absl::FunctionRef<absl::Status(int64_t, stream_executor::Event*)> launch) {
+  std::optional<int64_t> alone;  // the call that runs alone, with the event
+  auto others = [&]() -> absl::Status {
+    for (int64_t i = 0; i < buffers.size(); ++i) {
+      if (i != alone) {
+        ABSL_RETURN_IF_ERROR(launch(i, nullptr));
+      }
+    }
+    return absl::OkStatus();
+  };
+  if (buffers.empty()) {
+    return comm.GroupExecute(others).Await();
+  }
+  auto by_size = [](const DeviceBufferPair& a, const DeviceBufferPair& b) {
+    // Prefer non-zero-element buffers so `alone` never selects a zero-count
+    // call that NCCL skips without recording a launch-completion event.
+    if ((a.element_count > 0) != (b.element_count > 0)) {
+      return a.element_count == 0;
+    }
+    return a.source_buffer.size() < b.source_buffer.size();
+  };
+  int64_t max_idx = absl::c_max_element(buffers, by_size) - buffers.begin();
+  if (buffers[max_idx].element_count == 0) {
+    return comm.GroupExecute(others).Await();
+  }
+  ABSL_ASSIGN_OR_RETURN(int32_t num_ranks, comm.NumRanks());
+  if (num_ranks <= 1 || !comm.SupportsLaunchCompletion()) {
+    return comm.GroupExecute(others).Await();
+  }
+  ABSL_ASSIGN_OR_RETURN(stream_executor::Event * launch_event, take_launch_event());
+  // No event, launch the group directly.
+  if (launch_event == nullptr) {
+    return comm.GroupExecute(others).Await();
+  }
+  alone = max_idx;
+  // The other calls go first in their own group, skipped the alone call.
+  if (buffers.size() > 1) {
+    ABSL_RETURN_IF_ERROR(comm.GroupExecute(others).Await());
+  }
+  // The largest call goes alone.
+  return comm.GroupExecute([&] { return launch(*alone, launch_event); })
+      .Await();
 }
 
 }  // namespace xla::gpu

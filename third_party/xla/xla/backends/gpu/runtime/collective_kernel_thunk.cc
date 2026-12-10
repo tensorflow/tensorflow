@@ -70,6 +70,7 @@ limitations under the License.*/
 #include "xla/stream_executor/command_buffer.h"
 #include "xla/stream_executor/device_address.h"
 #include "xla/stream_executor/device_address_handle.h"
+#include "xla/stream_executor/event.h"
 #include "xla/stream_executor/gpu/all_reduce_kernel.h"
 #include "xla/stream_executor/gpu/collective_kernel_metadata.h"
 #include "xla/stream_executor/kernel.h"
@@ -1036,8 +1037,10 @@ absl::Status CollectiveKernelThunk::ExecuteOnStream(
     ABSL_RETURN_IF_ERROR(
         params.stream->Memcpy(plan.copy_dst, plan.copy_src, plan.copy_size));
   }
+  ABSL_ASSIGN_OR_RETURN(se::Event * launch_event,
+                   params.TakeLaunchEvent(this, params.stream));
   return ExecuteKernelOnStream(*plan.kernel, plan.kernel_args,
-                               launch_dimensions_, params.stream);
+                               launch_dimensions_, params.stream, launch_event);
 }
 
 absl::StatusOr<const se::CommandBuffer::Command*> CollectiveKernelThunk::Record(

@@ -22,6 +22,7 @@ limitations under the License.
 #include <vector>
 
 #include "absl/base/casts.h"
+#include "absl/functional/function_ref.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
@@ -38,12 +39,12 @@ limitations under the License.
 #include "xla/core/collectives/communicator.h"
 #include "xla/core/collectives/rank_id.h"
 #include "xla/core/collectives/reduction_kind.h"
-#include "xla/future.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/service/buffer_allocation.h"
 #include "xla/service/collective_ops_utils.h"
 #include "xla/stream_executor/device_address.h"
+#include "xla/stream_executor/event.h"
 #include "xla/stream_executor/memory_allocation.h"
 #include "xla/stream_executor/stream.h"
 #include "xla/stream_executor/stream_executor.h"
@@ -121,6 +122,16 @@ absl::Status CollectiveReduceThunk::Initialize(const InitializeParams& params) {
       });
 }
 
+absl::StatusOr<bool> CollectiveReduceThunk::SupportsLaunchCompletion(
+    const ExecuteParams& params) const {
+  CollectiveReduceMetadata* metadata =
+      per_device_metadata_.Find(params.stream->parent()->device_ordinal());
+  const int64_t num_reduces =
+      (has_dynamic_root_ && metadata) ? buffers().size() - 1 : buffers().size();
+  return CommSupportsLaunchCompletion(
+      params, absl::MakeConstSpan(buffers()).subspan(0, num_reduces));
+}
+
 absl::Status CollectiveReduceThunk::RunCollective(
     const ExecuteParams& params, const GpuCliqueKey& clique_key,
     se::Stream& stream, Communicator& comm) {
@@ -129,8 +140,9 @@ absl::Status CollectiveReduceThunk::RunCollective(
                                           config_.config.operand_element_type));
   CollectiveReduceMetadata* metadata =
       per_device_metadata_.Find(stream.parent()->device_ordinal());
-  return RunCollectiveReduce(config_.reduction_kind, device_buffers, stream,
-                             comm, metadata, has_dynamic_root_);
+  return RunCollectiveReduce(
+      config_.reduction_kind, device_buffers, stream, comm, metadata,
+      has_dynamic_root_, [&] { return params.TakeLaunchEvent(this, &stream); });
 }
 
 absl::StatusOr<std::unique_ptr<CollectiveReduceThunk>>
@@ -176,11 +188,11 @@ absl::StatusOr<ThunkProto> CollectiveReduceThunk::ToProto() const {
   return proto;
 }
 
-absl::Status RunCollectiveReduce(ReductionKind reduction_kind,
-                                 std::vector<DeviceBufferPair>& buffers,
-                                 se::Stream& stream, Communicator& comm,
-                                 CollectiveReduceMetadata* metadata,
-                                 bool has_dynamic_root) {
+absl::Status RunCollectiveReduce(
+    ReductionKind reduction_kind, std::vector<DeviceBufferPair>& buffers,
+    se::Stream& stream, Communicator& comm, CollectiveReduceMetadata* metadata,
+    bool has_dynamic_root,
+    absl::FunctionRef<absl::StatusOr<se::Event*>()> take_launch_event) {
   int device_ordinal = stream.parent()->device_ordinal();
   XLA_VLOG_DEVICE(3, device_ordinal) << "Performing collective-reduce";
 
@@ -219,24 +231,22 @@ absl::Status RunCollectiveReduce(ReductionKind reduction_kind,
     }
   }
 
-  Future<> future = gpu_comm->GroupExecute([&]() -> absl::Status {
-    RankId root(0);
-    for (int64_t i = 0; i < num_reduces; ++i) {
-      DeviceBufferPair& buffer = buffers[i];
-      if (has_dynamic_root && metadata) {
-        int32_t* roots_ptr = reinterpret_cast<int32_t*>(
-            metadata->reduce_roots->address().opaque());
-        root = RankId(roots_ptr[i]);
-      }
-      // Reduce does not support RMA kernels currently.
-      ABSL_RETURN_IF_ERROR(gpu_comm->LaunchReduce(
-          buffer.source_buffer, buffer.destination_buffer, buffer.element_type,
-          buffer.element_count, reduction_kind, root,
-          GpuCollectives::On(stream), /*is_rma=*/false));
-    }
-    return absl::OkStatus();
-  });
-  ABSL_RETURN_IF_ERROR(future.Await());
+  ABSL_RETURN_IF_ERROR(LaunchInGroups(
+      *gpu_comm, absl::MakeConstSpan(buffers.data(), num_reduces),
+      take_launch_event, [&](int64_t i, se::Event* event) -> absl::Status {
+        DeviceBufferPair& buffer = buffers[i];
+        RankId root(0);
+        if (has_dynamic_root && metadata) {
+          int32_t* roots_ptr = reinterpret_cast<int32_t*>(
+              metadata->reduce_roots->address().opaque());
+          root = RankId(roots_ptr[i]);
+        }
+        // Reduce does not support RMA kernels currently.
+        return gpu_comm->LaunchReduce(
+            buffer.source_buffer, buffer.destination_buffer,
+            buffer.element_type, buffer.element_count, reduction_kind, root,
+            GpuCollectives::On(stream, event), /*is_rma=*/false);
+      }));
   XLA_VLOG_DEVICE(3, device_ordinal) << "Done performing collective-reduce";
   return absl::OkStatus();
 }

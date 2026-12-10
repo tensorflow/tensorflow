@@ -30,6 +30,7 @@ limitations under the License.
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
 #include "xla/backends/gpu/collectives/gpu_clique_key.h"
+#include "xla/backends/gpu/collectives/gpu_communicator.h"
 #include "xla/backends/gpu/runtime/buffer_allocations.h"
 #include "xla/backends/gpu/runtime/collective_clique_requests.h"
 #include "xla/backends/gpu/runtime/collective_params.h"
@@ -48,6 +49,7 @@ limitations under the License.
 #include "xla/shape.h"
 #include "xla/stream_executor/command_buffer.h"
 #include "xla/stream_executor/device_address.h"
+#include "xla/stream_executor/event.h"
 #include "xla/stream_executor/stream.h"
 #include "xla/xla.pb.h"
 #include "xla/xla_data.pb.h"
@@ -104,6 +106,11 @@ class CollectiveThunk : public Command {
     int64_t source_memory_space;
     int64_t destination_memory_space;
 
+    bool IsRMA() const {
+      return source_memory_space == Layout::kCollectiveMemorySpace &&
+             destination_memory_space == Layout::kCollectiveMemorySpace;
+    }
+
     absl::StatusOr<CollectiveBufferProto> ToProto() const;
     static absl::StatusOr<Buffer> FromProto(
         const CollectiveBufferProto& buffer_proto,
@@ -149,6 +156,13 @@ class CollectiveThunk : public Command {
   bool use_symmetric_memory() const;
   bool use_peer_memory() const;
 
+  // Returns true if RunCollective records a launch-completion event when
+  // executed with `params`.
+  virtual absl::StatusOr<bool> SupportsLaunchCompletion(
+      const ExecuteParams& params) const {
+    return false;
+  }
+
  protected:
   // Returns true if the first call to this collective operation has to be
   // guarded with a rendezvous synchronization with other local participants
@@ -188,6 +202,12 @@ class CollectiveThunk : public Command {
   virtual const CollectiveConfig& config() const = 0;
 
   virtual bool CanUseSymmetricBuffer() const { return false; }
+
+  // Returns true when at least one buffer in `buffers` has non-zero elements,
+  // the collective clique has more than one rank, and the communicator
+  // supports launch-completion events.
+  absl::StatusOr<bool> CommSupportsLaunchCompletion(
+      const ExecuteParams& params, absl::Span<const Buffer> buffers) const;
 
   const absl::StatusOr<std::vector<std::vector<GlobalDeviceId>>>&
   device_groups() const {
@@ -298,6 +318,14 @@ absl::StatusOr<std::vector<DeviceBufferPair>> ConvertToDeviceBuffers(
 absl::StatusOr<std::vector<CollectiveThunk::Buffer>> GetCollectiveBuffers(
     const BufferAssignment& buffer_assignment, const HloInstruction* inst,
     Thunk::Kind kind, bool has_dynamic_root);
+
+// One call per buffer, the largest alone with the event after the other calls.
+// Takes the launch event only if there is at least one launch that records it.
+absl::Status LaunchInGroups(
+    GpuCommunicator& comm, absl::Span<const DeviceBufferPair> buffers,
+    absl::FunctionRef<absl::StatusOr<stream_executor::Event*>()>
+        take_launch_event,
+    absl::FunctionRef<absl::Status(int64_t, stream_executor::Event*)> launch);
 
 }  // namespace xla::gpu
 

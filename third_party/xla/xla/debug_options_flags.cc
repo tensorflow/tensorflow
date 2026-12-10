@@ -590,6 +590,7 @@ DebugOptions DefaultDebugOptionsIgnoringFlags() {
   opts.set_xla_gpu_allow_ragged_all_to_all_nccl_send_recv_fallback(false);
   opts.set_xla_gpu_experimental_use_ragged_dot_grouped_gemm(true);
   opts.set_xla_gpu_native_emitter_tune_unroll_factor_for_loops(false);
+  opts.set_xla_gpu_experimental_explicit_launch_ordering(false);
   opts.set_xla_gpu_experimental_use_ragged_dot_fusion(true);
 
 #if defined(ABSL_HAVE_ADDRESS_SANITIZER) ||   \
@@ -4136,6 +4137,13 @@ void MakeDebugOptionsFlags(std::vector<tsl::Flag>* flag_list,
         debug_options->xla_gpu_native_emitter_tune_unroll_factor_for_loops(),
         "Experimental: If set, autotune the unroll factor for loop fusions in "
         "native emitter."));
+    flag_list->push_back(tsl::Flag(
+        "xla_gpu_experimental_explicit_launch_ordering",
+        bool_setter_for(
+            &DebugOptions::set_xla_gpu_experimental_explicit_launch_ordering),
+        debug_options->xla_gpu_experimental_explicit_launch_ordering(),
+        "If true, kernels issued after a collective wait until the collective "
+        "kernel is dispatched. Needs NCCL 2.32 and CUDA driver 12.3."));
     flag_list->push_back(tsl::Flag(
         "xla_gpu_experimental_use_ragged_dot_fusion",
         bool_setter_for(

@@ -149,6 +149,7 @@ class MockGpuCommunicator : public GpuCommunicator {
   MOCK_METHOD(PlatformCommunicatorHandle, platform_comm, (), (const, override));
   MOCK_METHOD(bool, SupportsDeviceComm, (), (const, override));
   MOCK_METHOD(bool, SupportsGin, (), (const, override));
+  MOCK_METHOD(bool, SupportsLaunchCompletion, (), (const, override));
   MOCK_METHOD(std::optional<int>, LsaSize, (), (const, override));
   MOCK_METHOD(se::StreamExecutor*, stream_executor, (), (const, override));
   MOCK_METHOD(GxlCommunicator*, gxl_communicator, (), (const, override));

@@ -15,6 +15,7 @@ limitations under the License.
 
 #include "xla/backends/gpu/runtime/thunk_executor.h"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -29,10 +30,12 @@ limitations under the License.
 #include "absl/strings/ascii.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
+#include "absl/synchronization/notification.h"
 #include "absl/types/span.h"
 #include "xla/backends/gpu/runtime/buffer_allocations.h"
 #include "xla/backends/gpu/runtime/command_buffer_thunk.h"
 #include "xla/backends/gpu/runtime/command_executor.h"
+#include "xla/backends/gpu/runtime/launch_ordering.h"
 #include "xla/backends/gpu/runtime/memset_thunk.h"
 #include "xla/backends/gpu/runtime/sequential_thunk.h"
 #include "xla/backends/gpu/runtime/thunk.h"
@@ -45,6 +48,7 @@ limitations under the License.
 #include "xla/service/shaped_slice.h"
 #include "xla/shape.h"
 #include "xla/stream_executor/device_address.h"
+#include "xla/stream_executor/event.h"
 #include "xla/stream_executor/platform.h"
 #include "xla/stream_executor/platform_manager.h"
 #include "xla/stream_executor/stream.h"
@@ -67,6 +71,125 @@ static Thunk::ThunkInfo ThunkInfo(absl::string_view name) {
   info.profile_annotation = name;
   return info;
 };
+
+TEST(ThunkExecutorTest, LaunchOrderingHoldsOtherStreams) {
+  ASSERT_OK_AND_ASSIGN(se::StreamExecutor * executor, GpuExecutor());
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<se::Stream> producer_stream,
+                       executor->CreateStream());
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<se::Stream> consumer_stream,
+                       executor->CreateStream());
+  LaunchOrdering ordering(
+      executor->GetOrConstructResource<LaunchEventPool>(executor));
+
+  // Hold the producer stream, so its event stays pending.
+  absl::Notification release;
+  ASSERT_OK(
+      producer_stream->DoHostCallback([&] { release.WaitForNotification(); }));
+  ASSERT_OK_AND_ASSIGN(
+      se::Event * event,
+      ordering.TakeLaunchEvent(producer_stream.get(), "producer"));
+  ASSERT_OK(producer_stream->RecordEvent(event));
+
+  // The consumer stream holds until the producer launches.
+  ASSERT_OK(ordering.WaitForLaunchEvents(consumer_stream.get(), "consumer"));
+  std::atomic<bool> consumer_ran = false;
+  ASSERT_OK(consumer_stream->DoHostCallback(
+      [&] { consumer_ran.store(true, std::memory_order_release); }));
+  EXPECT_EQ(event->PollForStatus(), se::Event::Status::kPending);
+  EXPECT_FALSE(consumer_ran.load(std::memory_order_acquire));
+
+  release.Notify();
+  ASSERT_OK(consumer_stream->BlockHostUntilDone());
+  EXPECT_TRUE(consumer_ran.load(std::memory_order_acquire));
+}
+
+TEST(ThunkExecutorTest, LaunchOrderingRetainsSupersededEvents) {
+  ASSERT_OK_AND_ASSIGN(se::StreamExecutor * executor, GpuExecutor());
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<se::Stream> producer_stream,
+                       executor->CreateStream());
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<se::Stream> other_stream,
+                       executor->CreateStream());
+  LaunchEventPool* pool =
+      executor->GetOrConstructResource<LaunchEventPool>(executor);
+  LaunchOrdering ordering(pool);
+
+  ASSERT_OK_AND_ASSIGN(
+      se::Event * first,
+      ordering.TakeLaunchEvent(producer_stream.get(), "producer_0"));
+  ASSERT_OK_AND_ASSIGN(
+      se::Event * second,
+      ordering.TakeLaunchEvent(producer_stream.get(), "producer_1"));
+  ASSERT_OK_AND_ASSIGN(se::Event * third,
+                       ordering.TakeLaunchEvent(other_stream.get(), "other"));
+
+  EXPECT_NE(first, second);
+  EXPECT_NE(first, third);
+  EXPECT_NE(second, third);
+  ASSERT_OK(ordering.Retire());
+  ASSERT_OK(producer_stream->BlockHostUntilDone());
+  ASSERT_OK(other_stream->BlockHostUntilDone());
+}
+
+TEST(ThunkExecutorTest, LaunchOrderingRetireDelaysReuseUntilStreamsComplete) {
+  ASSERT_OK_AND_ASSIGN(se::StreamExecutor * executor, GpuExecutor());
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<se::Stream> producer_stream,
+                       executor->CreateStream());
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<se::Stream> consumer_stream,
+                       executor->CreateStream());
+  LaunchEventPool* pool =
+      executor->GetOrConstructResource<LaunchEventPool>(executor);
+
+  absl::Notification release;
+  se::Event* first_event = nullptr;
+  {
+    LaunchOrdering ordering(pool);
+    ASSERT_OK(producer_stream->DoHostCallback(
+        [&] { release.WaitForNotification(); }));
+    ASSERT_OK_AND_ASSIGN(first_event,
+                         ordering.TakeLaunchEvent(producer_stream.get(), "p0"));
+    ASSERT_OK(producer_stream->RecordEvent(first_event));
+    ASSERT_OK(ordering.WaitForLaunchEvents(consumer_stream.get(), "c0"));
+    ASSERT_OK(ordering.Retire());
+  }
+
+  // While producer_stream is still blocked, the retired event must not be
+  // reused by another execution.
+  LaunchOrdering next_ordering(pool);
+  ASSERT_OK_AND_ASSIGN(
+      se::Event * second_event,
+      next_ordering.TakeLaunchEvent(consumer_stream.get(), "p1"));
+  EXPECT_NE(second_event, first_event);
+
+  release.Notify();
+  ASSERT_OK(producer_stream->BlockHostUntilDone());
+  ASSERT_OK(consumer_stream->BlockHostUntilDone());
+  ASSERT_OK(next_ordering.Retire());
+  ASSERT_OK(consumer_stream->BlockHostUntilDone());
+
+  // After the streams complete, retired events become available again.
+  LaunchOrdering third_ordering(pool);
+  ASSERT_OK_AND_ASSIGN(
+      se::Event * reused_event,
+      third_ordering.TakeLaunchEvent(producer_stream.get(), "p2"));
+  EXPECT_TRUE(reused_event == first_event || reused_event == second_event);
+  ASSERT_OK(third_ordering.Retire());
+  ASSERT_OK(producer_stream->BlockHostUntilDone());
+}
+
+TEST(ThunkExecutorTest, LaunchEventPoolAbandonPreventsReuseUntilDestruction) {
+  ASSERT_OK_AND_ASSIGN(se::StreamExecutor * executor, GpuExecutor());
+  LaunchEventPool pool(executor);
+
+  ASSERT_OK_AND_ASSIGN(LaunchEventPool::Event abandoned,
+                       pool.GetOrCreateEvent());
+  se::Event* abandoned_raw = abandoned->get();
+  std::vector<LaunchEventPool::Event> events;
+  events.push_back(std::move(abandoned));
+  pool.Abandon(std::move(events));
+
+  ASSERT_OK_AND_ASSIGN(LaunchEventPool::Event next, pool.GetOrCreateEvent());
+  EXPECT_NE(next->get(), abandoned_raw);
+}
 
 TEST(ThunkExecutorDefinitionTrackerTest, InvokesCallbackAfterLastUse) {
   ASSERT_OK_AND_ASSIGN(se::StreamExecutor * stream_executor, GpuExecutor());

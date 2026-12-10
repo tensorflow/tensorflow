@@ -20,6 +20,7 @@ limitations under the License.
 #include <memory>
 #include <vector>
 
+#include "absl/functional/function_ref.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
@@ -31,6 +32,7 @@ limitations under the License.
 #include "xla/core/collectives/reduction_kind.h"
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/service/buffer_allocation.h"
+#include "xla/stream_executor/event.h"
 #include "xla/stream_executor/stream.h"
 #include "xla/xla_data.pb.h"
 
@@ -54,6 +56,9 @@ class AllReduceReduceScatterThunkBase : public CollectiveThunk {
 
   const CollectiveConfig& config() const override { return config_.config; }
   ReductionKind reduction_kind() const { return config_.reduction_kind; }
+
+  absl::StatusOr<bool> SupportsLaunchCompletion(
+      const ExecuteParams& params) const override;
 
  protected:
   const AllReduceConfig config_;
@@ -134,13 +139,18 @@ class ReduceScatterThunk : public AllReduceReduceScatterThunkBase {
 
 // -----------------------------------------------------------------------------
 
-absl::Status RunAllReduce(ReductionKind reduction_kind,
-                          std::vector<DeviceBufferPair>& buffers,
-                          se::Stream& stream, Communicator& comm);
+// Takes the launch event only if there is at least one launch that records it.
+absl::Status RunAllReduce(
+    ReductionKind reduction_kind, std::vector<DeviceBufferPair>& buffers,
+    se::Stream& stream, Communicator& comm,
+    absl::FunctionRef<absl::StatusOr<se::Event*>()> take_launch_event =
+        []() -> absl::StatusOr<se::Event*> { return nullptr; });
 
-absl::Status RunReduceScatter(ReductionKind reduction_kind,
-                              std::vector<DeviceBufferPair>& buffers,
-                              se::Stream& stream, Communicator& comm);
+absl::Status RunReduceScatter(
+    ReductionKind reduction_kind, std::vector<DeviceBufferPair>& buffers,
+    se::Stream& stream, Communicator& comm,
+    absl::FunctionRef<absl::StatusOr<se::Event*>()> take_launch_event =
+        []() -> absl::StatusOr<se::Event*> { return nullptr; });
 
 }  // namespace gpu
 }  // namespace xla

@@ -463,8 +463,9 @@ class GpuExecutable : public HloModuleExecutable {
   std::unique_ptr<GpuAliasInfo> alias_info_;
 
   // The DebugOptions used at run time. These are the compile-time options from
-  // the module config, with `xla_dump_to` and
-  // `xla_gpu_experimental_nccl_window_symmetric` taken from the load-time
+  // the module config, with `xla_dump_to`,
+  // `xla_gpu_experimental_nccl_window_symmetric`, and
+  // `xla_gpu_experimental_explicit_launch_ordering` taken from the load-time
   // options for loaded executables (see `FromProto`). If the executable has no
   // module config at all, these are the options passed to `Create`.
   //

@@ -268,7 +268,9 @@ absl::StatusOr<const se::CommandBuffer::Command*> AsyncStartThunk::Record(
   }
 
   auto trace = [&](se::Stream* capture_stream) {
-    return ExecuteNestedOnStream(execute_params, capture_stream,
+    Thunk::ExecuteParams record_execute_params = execute_params;
+    record_execute_params.launch_ordering = nullptr;
+    return ExecuteNestedOnStream(record_execute_params, capture_stream,
                                  /*track_execution=*/false);
   };
   se::CommandBuffer* child = nullptr;

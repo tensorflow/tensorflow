@@ -20,6 +20,7 @@ limitations under the License.
 #include <memory>
 #include <vector>
 
+#include "absl/functional/function_ref.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
@@ -32,6 +33,7 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/service/buffer_allocation.h"
+#include "xla/stream_executor/event.h"
 #include "xla/stream_executor/memory_allocation.h"
 #include "xla/stream_executor/stream.h"
 #include "xla/xla_data.pb.h"
@@ -75,6 +77,9 @@ class CollectiveBroadcastThunk : public CollectiveThunk {
 
   absl::StatusOr<ThunkProto> ToProto() const override;
 
+  absl::StatusOr<bool> SupportsLaunchCompletion(
+      const ExecuteParams& params) const override;
+
  protected:
   bool RequiresRendezvous() const override { return true; }
 
@@ -88,10 +93,13 @@ class CollectiveBroadcastThunk : public CollectiveThunk {
   bool has_dynamic_root_;
 };
 
-absl::Status RunCollectiveBroadcast(std::vector<DeviceBufferPair>& buffers,
-                                    se::Stream& stream, Communicator& comm,
-                                    CollectiveBroadcastMetadata* cb_metadata,
-                                    bool has_dynamic_root = false);
+// Takes the launch event only if there is at least one launch that records it.
+absl::Status RunCollectiveBroadcast(
+    std::vector<DeviceBufferPair>& buffers, se::Stream& stream,
+    Communicator& comm, CollectiveBroadcastMetadata* cb_metadata,
+    bool has_dynamic_root = false,
+    absl::FunctionRef<absl::StatusOr<se::Event*>()> take_launch_event =
+        []() -> absl::StatusOr<se::Event*> { return nullptr; });
 
 }  // namespace xla::gpu
 

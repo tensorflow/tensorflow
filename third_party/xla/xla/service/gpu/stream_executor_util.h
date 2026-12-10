@@ -34,7 +34,9 @@ limitations under the License.
 #include "xla/service/hlo_module_config.h"
 #include "xla/stream_executor/device_address.h"
 #include "xla/stream_executor/dnn.h"
+#include "xla/stream_executor/event.h"
 #include "xla/stream_executor/kernel.h"
+#include "xla/stream_executor/kernel_args.h"
 #include "xla/stream_executor/stream.h"
 #include "xla/stream_executor/stream_executor.h"
 #include "xla/tsl/protobuf/dnn.pb.h"
@@ -44,7 +46,6 @@ limitations under the License.
 
 namespace xla {
 namespace gpu {
-
 
 // Returns (input, filter, output) XLA Layout protos given the StreamExecutor
 // layouts.
@@ -103,10 +104,10 @@ absl::StatusOr<std::unique_ptr<se::Kernel>> CreateKernel(
     uint32_t shared_mem_bytes = 0, bool use_pdl = false);
 
 // Runs loaded kernel on the stream with the provided arguments.
-absl::Status ExecuteKernelOnStream(se::Kernel& kernel,
-                                   absl::Span<const se::KernelArg> args,
-                                   const LaunchDimensions& dims,
-                                   se::Stream* stream);
+absl::Status ExecuteKernelOnStream(
+    se::Kernel& kernel, absl::Span<const se::KernelArg> args,
+    const LaunchDimensions& dims, se::Stream* stream,
+    se::Event* launch_completion_event = nullptr);
 
 // Initializes `buffer` with random data on `stream`.
 // `rng_state` is an inout parameter for the pseudorandom generator state.

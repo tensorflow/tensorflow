@@ -22,6 +22,7 @@ limitations under the License.
 
 #include "absl/base/call_once.h"
 #include "absl/container/node_hash_map.h"
+#include "absl/functional/function_ref.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/types/span.h"
@@ -33,6 +34,7 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/service/buffer_allocation.h"
 #include "xla/stream_executor/device_address.h"
+#include "xla/stream_executor/event.h"
 #include "xla/stream_executor/stream.h"
 #include "xla/xla.pb.h"
 #include "xla/xla_data.pb.h"
@@ -78,6 +80,9 @@ class AllGatherThunk : public CollectiveThunk {
 
   absl::StatusOr<ThunkProto> ToProto() const override;
 
+  absl::StatusOr<bool> SupportsLaunchCompletion(
+      const ExecuteParams& params) const override;
+
  protected:
   bool RequiresRendezvous() const override { return true; }
 
@@ -94,8 +99,12 @@ class AllGatherThunk : public CollectiveThunk {
   const AllGatherConfig config_;
 };
 
-absl::Status RunAllGather(std::vector<DeviceBufferPair>& buffers,
-                          se::Stream& stream, Communicator& comm);
+// Takes the launch event only if there is at least one launch that records it.
+absl::Status RunAllGather(
+    std::vector<DeviceBufferPair>& buffers, se::Stream& stream,
+    Communicator& comm,
+    absl::FunctionRef<absl::StatusOr<se::Event*>()> take_launch_event =
+        []() -> absl::StatusOr<se::Event*> { return nullptr; });
 
 }  // namespace xla::gpu
 

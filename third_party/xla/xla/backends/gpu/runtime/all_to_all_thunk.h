@@ -20,6 +20,7 @@ limitations under the License.
 #include <memory>
 #include <vector>
 
+#include "absl/functional/function_ref.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
@@ -80,6 +81,9 @@ class AllToAllThunk : public CollectiveThunk {
   const CollectiveConfig& config() const override { return config_.config; }
   bool has_split_dimension() const { return config_.has_split_dimension; }
 
+  absl::StatusOr<bool> SupportsLaunchCompletion(
+      const ExecuteParams& params) const override;
+
  protected:
   // No rendezvous needed when using P2P memcpy in local mode instead of NCCL.
   bool RequiresRendezvous() const override { return !p2p_memcpy_enabled_; }
@@ -111,9 +115,12 @@ class AllToAllThunk : public CollectiveThunk {
   PerDeviceState<DeviceState> per_device_states_;
 };
 
-absl::Status RunAllToAll(bool has_split_dimension,
-                         std::vector<DeviceBufferPair>& buffers,
-                         se::Stream& stream, Communicator& comm);
+// Takes the launch event only if the launch records it.
+absl::Status RunAllToAll(
+    bool has_split_dimension, std::vector<DeviceBufferPair>& buffers,
+    se::Stream& stream, Communicator& comm,
+    absl::FunctionRef<absl::StatusOr<se::Event*>()> take_launch_event =
+        []() -> absl::StatusOr<se::Event*> { return nullptr; });
 
 absl::Status RunMemCpyAllToAll(bool has_split_dimension,
                                std::vector<DeviceBufferPair>& buffers,

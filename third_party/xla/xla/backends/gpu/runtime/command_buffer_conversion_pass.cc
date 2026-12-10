@@ -179,6 +179,12 @@ CommandBufferConfig GetCommandBufferConfig(
   if (device_info.gpu_compute_capability().IsRocm()) {
     erase(kRequireConditionals);  // on-device control flow
   }
+  if (debug_options.xla_gpu_experimental_explicit_launch_ordering() &&
+      config.enabled_commands.erase(DebugOptions::COLLECTIVES_KERNEL)) {
+    VLOG(1) << "Removed command buffer support for COLLECTIVES_KERNEL as it "
+               "is not compatible with "
+               "xla_gpu_experimental_explicit_launch_ordering.";
+  }
 
   return config;
 }

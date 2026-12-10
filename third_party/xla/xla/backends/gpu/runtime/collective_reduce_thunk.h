@@ -20,6 +20,7 @@ limitations under the License.
 #include <memory>
 #include <vector>
 
+#include "absl/functional/function_ref.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
@@ -33,6 +34,7 @@ limitations under the License.
 #include "xla/core/collectives/reduction_kind.h"
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/service/buffer_allocation.h"
+#include "xla/stream_executor/event.h"
 #include "xla/stream_executor/memory_allocation.h"
 #include "xla/stream_executor/stream.h"
 #include "xla/xla_data.pb.h"
@@ -81,6 +83,9 @@ class CollectiveReduceThunk : public AllReduceReduceScatterThunkBase {
 
   absl::Status Initialize(const InitializeParams& params) override;
 
+  absl::StatusOr<bool> SupportsLaunchCompletion(
+      const ExecuteParams& params) const override;
+
  protected:
   bool RequiresRendezvous() const override { return true; }
 
@@ -96,11 +101,13 @@ class CollectiveReduceThunk : public AllReduceReduceScatterThunkBase {
 // Runs a reduce over `buffers` on `stream`. When `has_dynamic_root` is set the
 // last entry of `buffers` is the S32 root vector (not itself reduced) and
 // `metadata` provides the host staging buffer for the root ranks.
-absl::Status RunCollectiveReduce(ReductionKind reduction_kind,
-                                 std::vector<DeviceBufferPair>& buffers,
-                                 se::Stream& stream, Communicator& comm,
-                                 CollectiveReduceMetadata* metadata = nullptr,
-                                 bool has_dynamic_root = false);
+// Takes the launch event only if there is at least one launch that records it.
+absl::Status RunCollectiveReduce(
+    ReductionKind reduction_kind, std::vector<DeviceBufferPair>& buffers,
+    se::Stream& stream, Communicator& comm,
+    CollectiveReduceMetadata* metadata = nullptr, bool has_dynamic_root = false,
+    absl::FunctionRef<absl::StatusOr<se::Event*>()> take_launch_event =
+        []() -> absl::StatusOr<se::Event*> { return nullptr; });
 
 }  // namespace gpu
 }  // namespace xla

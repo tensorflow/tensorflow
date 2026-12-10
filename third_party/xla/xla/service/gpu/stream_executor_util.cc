@@ -56,6 +56,7 @@ limitations under the License.
 #include "xla/stream_executor/data_type.h"
 #include "xla/stream_executor/device_address.h"
 #include "xla/stream_executor/dnn.h"
+#include "xla/stream_executor/event.h"
 #include "xla/stream_executor/gpu/gpu_kernel_registry.h"
 #include "xla/stream_executor/gpu/repeat_buffer_kernel.h"
 #include "xla/stream_executor/kernel.h"
@@ -397,7 +398,8 @@ absl::StatusOr<std::unique_ptr<se::Kernel>> CreateKernel(
 absl::Status ExecuteKernelOnStream(se::Kernel& kernel,
                                    absl::Span<const se::KernelArg> args,
                                    const LaunchDimensions& dims,
-                                   se::Stream* stream) {
+                                   se::Stream* stream,
+                                   se::Event* launch_completion_event) {
   TraceMe trace([] { return TraceMeEncode("ExecuteKernelOnStream", {}); },
                 /*level=*/TraceMeLevel::kVerbose);
 
@@ -411,8 +413,13 @@ absl::Status ExecuteKernelOnStream(se::Kernel& kernel,
     ABSL_ASSIGN_OR_RETURN(kernel_args, se::PackKernelArgs(args, kernel.metadata()));
   }
 
-  return kernel.Launch(dims.thread_counts_per_block(), dims.block_counts(),
-                       dims.cluster_dims(), stream, *kernel_args);
+  if (launch_completion_event == nullptr) {
+    return kernel.Launch(dims.thread_counts_per_block(), dims.block_counts(),
+                         dims.cluster_dims(), stream, *kernel_args);
+  }
+  return kernel.LaunchWithCompletionEvent(
+      dims.thread_counts_per_block(), dims.block_counts(), dims.cluster_dims(),
+      stream, *kernel_args, launch_completion_event);
 }
 
 // Unimplemented for integers yet.

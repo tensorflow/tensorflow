@@ -139,6 +139,10 @@ class NcclCommunicator : public GpuCommunicator {
 
   bool SupportsDeviceComm() const final;
   bool SupportsGin() const final;
+  bool SupportsLaunchCompletion() const final;
+  bool AllToAllSupportsLaunchCompletion(
+      absl::Span<const se::DeviceAddressBase> send_buffers,
+      absl::Span<const se::DeviceAddressBase> recv_buffers) const final;
   std::optional<int> LsaSize() const final;
 
   GxlCommunicator* gxl_communicator() const final {

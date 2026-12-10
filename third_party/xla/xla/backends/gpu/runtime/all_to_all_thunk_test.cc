@@ -26,25 +26,40 @@ limitations under the License.
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include "absl/base/casts.h"
 #include "absl/container/btree_map.h"
 #include "absl/container/inlined_vector.h"
+#include "absl/functional/any_invocable.h"
+#include "absl/functional/function_ref.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/ascii.h"
+#include "absl/strings/str_cat.h"
 #include "absl/types/span.h"
 #include "xla/backends/gpu/collectives/cancellation_token.h"
 #include "xla/backends/gpu/collectives/gpu_clique.h"
 #include "xla/backends/gpu/collectives/gpu_clique_key.h"
 #include "xla/backends/gpu/collectives/gpu_cliques.h"
+#include "xla/backends/gpu/collectives/gpu_collectives.h"
 #include "xla/backends/gpu/collectives/gpu_communicator.h"
+#include "xla/backends/gpu/collectives/mock_gpu_collectives.h"
+#include "xla/backends/gpu/collectives/mock_gpu_communicator.h"
+#include "xla/backends/gpu/runtime/all_gather_thunk.h"
+#include "xla/backends/gpu/runtime/all_reduce_thunk.h"
 #include "xla/backends/gpu/runtime/buffer_allocations.h"
 #include "xla/backends/gpu/runtime/collective_cliques.h"
 #include "xla/backends/gpu/runtime/collective_execution.h"
+#include "xla/backends/gpu/runtime/collective_group_thunk.h"
 #include "xla/backends/gpu/runtime/collective_params.h"
+#include "xla/backends/gpu/runtime/collective_reduce_thunk.h"
 #include "xla/backends/gpu/runtime/collective_thunk.h"
 #include "xla/backends/gpu/runtime/command.h"
 #include "xla/backends/gpu/runtime/command_state.h"
+#include "xla/backends/gpu/runtime/launch_ordering.h"
+#include "xla/backends/gpu/runtime/p2p_thunk_common.h"
+#include "xla/backends/gpu/runtime/recv_thunk.h"
+#include "xla/backends/gpu/runtime/send_thunk.h"
 #include "xla/backends/gpu/runtime/thunk.h"
 #include "xla/backends/gpu/runtime/thunk.pb.h"
 #include "xla/backends/gpu/runtime/thunk_test_utils.h"
@@ -63,6 +78,7 @@ limitations under the License.
 #include "xla/stream_executor/command_buffer.h"
 #include "xla/stream_executor/device_address.h"
 #include "xla/stream_executor/device_address_handle.h"
+#include "xla/stream_executor/event.h"
 #include "xla/stream_executor/platform.h"
 #include "xla/stream_executor/platform_manager.h"
 #include "xla/stream_executor/semantic_version.h"
@@ -70,6 +86,7 @@ limitations under the License.
 #include "xla/stream_executor/stream_executor_address_allocator.h"
 #include "xla/tsl/util/proto/parse_text_proto.h"
 #include "xla/tsl/util/proto/proto_matchers.h"
+#include "xla/xla.pb.h"
 #include "xla/xla_data.pb.h"
 
 namespace xla::gpu {
@@ -515,6 +532,532 @@ TEST(AllToAllThunkTest, RunAllToAllSetsIsRmaFromBufferMemorySpace) {
   EXPECT_OK(RunAllToAll(/*has_split_dimension=*/false, collective_space_buffers,
                         *stream, comm));
   EXPECT_EQ(comm.last_is_rma(), true);
+}
+
+// With launch ordering the largest collective that is not a send or a receive
+// launches alone after the group of the others, and it alone has the event.
+TEST(CollectiveGroupThunkTest, LaunchOrderingLaunchesLargestCollectiveAlone) {
+  using ::testing::_;
+  using ::testing::ElementsAre;
+  using ::testing::NiceMock;
+  se::StreamExecutor* executor = GpuExecutor();
+  ASSERT_OK_AND_ASSIGN(auto stream, executor->CreateStream());
+
+  DeviceAssignment device_assignment(/*replica_count=*/1,
+                                     /*computation_count=*/1);
+  device_assignment(0, 0) = 0;
+  ServiceExecutableRunOptions run_options;
+  run_options.mutable_run_options()->set_stream(stream.get());
+  run_options.mutable_run_options()->set_device_assignment(&device_assignment);
+  ASSERT_OK_AND_ASSIGN(
+      CollectiveParams collective_params,
+      CollectiveParams::Create(run_options,
+                               /*async_streams=*/{}, LocalDeviceId(0)));
+
+  // The calls of one group come between the entries group and end.
+  std::vector<std::string> launches;
+  int depth = 0;
+  auto in_group = [&](absl::FunctionRef<absl::Status()> calls) {
+    if (depth++ == 0) {
+      launches.push_back("group");
+    }
+    absl::Status status = calls();
+    if (--depth == 0) {
+      launches.push_back("end");
+    }
+    return status;
+  };
+  auto record = [&](const char* call) {
+    return [&launches, call]() -> Future<> {
+      launches.push_back(call);
+      return absl::OkStatus();
+    };
+  };
+  NiceMock<MockGpuCollectives> collectives;
+  ON_CALL(collectives, GroupLaunch(_, _))
+      .WillByDefault([&](absl::Span<const GpuCommunicator* const>,
+                         absl::FunctionRef<absl::Status()> calls) {
+        return in_group(calls);
+      });
+  collective_params.collectives = &collectives;
+
+  ReplicaGroup replica_group;
+  replica_group.add_replica_ids(0);
+  P2PConfig config;
+  config.config.operand_element_type = {F32};
+  config.config.replica_groups = {replica_group};
+  config.config.group_mode = COLLECTIVE_OP_GROUP_MODE_CROSS_REPLICA;
+  config.id_to_source_target[0] = {.source = 0, .target = 0};
+
+  // Sends and receives use the communicator with id 1, the others id 0.
+  std::vector<std::shared_ptr<LockableGpuClique>> cliques;
+  AcquiredCliquesMap cliques_map;
+  for (int id : {0, 1}) {
+    auto communicator = std::make_unique<NiceMock<MockGpuCommunicator>>();
+    ON_CALL(*communicator, NumRanks()).WillByDefault(::testing::Return(2));
+    ON_CALL(*communicator, SupportsLaunchCompletion())
+        .WillByDefault(::testing::Return(true));
+    ON_CALL(*communicator, GroupExecute(_))
+        .WillByDefault(
+            [&](absl::AnyInvocable<absl::Status() &&> calls) -> Future<> {
+              return in_group([&] { return std::move(calls)(); });
+            });
+    ON_CALL(*communicator, Send(_, _, _, _, _)).WillByDefault(record("send"));
+    ON_CALL(*communicator, Recv(_, _, _, _, _)).WillByDefault(record("recv"));
+    ON_CALL(*communicator, LaunchAllGather(_, _, _, _, _, _))
+        .WillByDefault([&](se::DeviceAddressBase, se::DeviceAddressBase,
+                           PrimitiveType, size_t count,
+                           const Communicator::Executor& on, bool) {
+          bool event = absl::down_cast<const GpuCollectives::Executor&>(on)
+                           .launch_event() != nullptr;
+          launches.push_back(
+              absl::StrCat("all-gather ", count, event ? " with event" : ""));
+          return absl::OkStatus();
+        });
+    ASSERT_OK_AND_ASSIGN(
+        GpuCliqueKey clique_key,
+        GetGpuCliqueKey(collective_params, config.config.replica_groups,
+                        config.config.group_mode, CommunicationId(id)));
+    absl::btree_map<RankId, std::unique_ptr<Communicator>> communicators;
+    communicators.emplace(RankId(0), std::move(communicator));
+    cliques.push_back(std::make_shared<LockableGpuClique>(
+        clique_key, std::nullopt, std::move(communicators),
+        /*peer_access_enabled=*/true, std::make_shared<CancellationToken>()));
+    cliques_map.emplace(clique_key, std::make_shared<LockableGpuClique::Lock>(
+                                        cliques.back()->Acquire()));
+  }
+  CollectiveCliques collective_cliques(std::move(cliques_map));
+
+  // The send and the receive hold the largest buffers of the group.
+  BufferAllocation allocation(/*index=*/0, 16 * sizeof(float), /*color=*/0);
+  auto buffer = [&](int64_t elements) {
+    ShapedSlice slice{
+        BufferAllocation::Slice(&allocation, 0, elements * sizeof(float)),
+        ShapeUtil::MakeShape(F32, {elements})};
+    return CollectiveThunk::Buffer{.element_count = elements,
+                                   .source_buffer = slice,
+                                   .destination_buffer = slice,
+                                   .source_memory_space = 0,
+                                   .destination_memory_space = 0};
+  };
+  ThunkSequence thunks;
+  CollectiveConfig two_operands = config.config;
+  two_operands.operand_element_type = {F32, F32};
+  thunks.Emplace<AllGatherThunk>(
+      Thunk::ThunkInfo(), two_operands,
+      std::vector<CollectiveThunk::Buffer>{buffer(4), buffer(8)});
+  thunks.Emplace<SendThunk>(Thunk::ThunkInfo(), config, buffer(16), "send");
+  thunks.Emplace<RecvThunk>(Thunk::ThunkInfo(), config, buffer(16), "recv");
+  thunks.Emplace<AllGatherThunk>(
+      Thunk::ThunkInfo(), config.config,
+      std::vector<CollectiveThunk::Buffer>{buffer(2)});
+  CollectiveGroupThunk group(Thunk::ThunkInfo(), Thunk::kGroup,
+                             std::move(thunks));
+
+  se::DeviceAddress<float> memory = executor->AllocateArray<float>(16, 0);
+  se::StreamExecutorAddressAllocator allocator(executor);
+  BufferAllocations allocations({memory}, 0, &allocator);
+  Thunk::ExecuteParams params = Thunk::ExecuteParams::Create(
+      run_options, allocations, stream.get(),
+      /*command_buffer_trace_stream=*/stream.get(), &collective_params,
+      &collective_cliques, /*collective_memory=*/nullptr);
+  LaunchOrdering ordering(
+      executor->GetOrConstructResource<LaunchEventPool>(executor));
+  params.launch_ordering = &ordering;
+
+  ASSERT_OK(group.ExecuteOnStream(params));
+  EXPECT_THAT(launches, ElementsAre("group", "send", "recv", "all-gather 2",
+                                    "end", "group", "all-gather 4", "end",
+                                    "group", "all-gather 8 with event", "end"));
+}
+
+// Non-event-recording collectives must not be picked as `alone` over an
+// eligible smaller collective.
+TEST(CollectiveGroupThunkTest,
+     LaunchOrderingSkipsNonEventRecordingCollectives) {
+  using ::testing::_;
+  using ::testing::ElementsAre;
+  using ::testing::NiceMock;
+  se::StreamExecutor* executor = GpuExecutor();
+  ASSERT_OK_AND_ASSIGN(auto stream, executor->CreateStream());
+
+  DeviceAssignment device_assignment(/*replica_count=*/1,
+                                     /*computation_count=*/1);
+  device_assignment(0, 0) = 0;
+  ServiceExecutableRunOptions run_options;
+  run_options.mutable_run_options()->set_stream(stream.get());
+  run_options.mutable_run_options()->set_device_assignment(&device_assignment);
+  ASSERT_OK_AND_ASSIGN(
+      CollectiveParams collective_params,
+      CollectiveParams::Create(run_options,
+                               /*async_streams=*/{}, LocalDeviceId(0)));
+
+  std::vector<std::string> launches;
+  int depth = 0;
+  auto in_group = [&](absl::FunctionRef<absl::Status()> calls) {
+    if (depth++ == 0) {
+      launches.push_back("group");
+    }
+    absl::Status status = calls();
+    if (--depth == 0) {
+      launches.push_back("end");
+    }
+    return status;
+  };
+  NiceMock<MockGpuCollectives> collectives;
+  collective_params.collectives = &collectives;
+
+  ReplicaGroup replica_group;
+  replica_group.add_replica_ids(0);
+  CollectiveConfig config;
+  config.operand_element_type = {F32};
+  config.replica_groups = {replica_group};
+  config.group_mode = COLLECTIVE_OP_GROUP_MODE_CROSS_REPLICA;
+
+  auto communicator = std::make_unique<NiceMock<MockGpuCommunicator>>();
+  ON_CALL(*communicator, NumRanks()).WillByDefault(::testing::Return(2));
+  ON_CALL(*communicator, SupportsLaunchCompletion())
+      .WillByDefault(::testing::Return(true));
+  ON_CALL(*communicator, GroupExecute(_))
+      .WillByDefault(
+          [&](absl::AnyInvocable<absl::Status() &&> calls) -> Future<> {
+            return in_group([&] { return std::move(calls)(); });
+          });
+  // MockGpuCommunicator inherits AllToAllSupportsLaunchCompletion() -> false.
+  ON_CALL(*communicator, LaunchAllToAll(_, _, _, _, _, _))
+      .WillByDefault([&](absl::InlinedVector<se::DeviceAddressBase, 4>,
+                         absl::InlinedVector<se::DeviceAddressBase, 4>,
+                         PrimitiveType, size_t count,
+                         const Communicator::Executor& on, bool) {
+        bool event = absl::down_cast<const GpuCollectives::Executor&>(on)
+                         .launch_event() != nullptr;
+        launches.push_back(
+            absl::StrCat("all-to-all ", count, event ? " with event" : ""));
+        return absl::OkStatus();
+      });
+  ON_CALL(*communicator, LaunchAllGather(_, _, _, _, _, _))
+      .WillByDefault([&](se::DeviceAddressBase, se::DeviceAddressBase,
+                         PrimitiveType, size_t count,
+                         const Communicator::Executor& on, bool) {
+        bool event = absl::down_cast<const GpuCollectives::Executor&>(on)
+                         .launch_event() != nullptr;
+        launches.push_back(
+            absl::StrCat("all-gather ", count, event ? " with event" : ""));
+        return absl::OkStatus();
+      });
+
+  ASSERT_OK_AND_ASSIGN(GpuCliqueKey clique_key,
+                       GetGpuCliqueKey(collective_params, config.replica_groups,
+                                       config.group_mode, CommunicationId(0)));
+  absl::btree_map<RankId, std::unique_ptr<Communicator>> communicators;
+  communicators.emplace(RankId(0), std::move(communicator));
+  auto clique = std::make_shared<LockableGpuClique>(
+      clique_key, std::nullopt, std::move(communicators),
+      /*peer_access_enabled=*/true, std::make_shared<CancellationToken>());
+  AcquiredCliquesMap cliques_map;
+  cliques_map.emplace(
+      clique_key, std::make_shared<LockableGpuClique::Lock>(clique->Acquire()));
+  CollectiveCliques collective_cliques(std::move(cliques_map));
+
+  BufferAllocation allocation(/*index=*/0, 16 * sizeof(float), /*color=*/0);
+  auto buffer = [&](int64_t elements) {
+    ShapedSlice slice{
+        BufferAllocation::Slice(&allocation, 0, elements * sizeof(float)),
+        ShapeUtil::MakeShape(F32, {elements})};
+    return CollectiveThunk::Buffer{.element_count = elements,
+                                   .source_buffer = slice,
+                                   .destination_buffer = slice,
+                                   .source_memory_space = 0,
+                                   .destination_memory_space = 0};
+  };
+
+  ThunkSequence thunks;
+  thunks.Emplace<AllToAllThunk>(
+      Thunk::ThunkInfo(), AllToAllConfig{config, /*has_split_dimension=*/false},
+      std::vector<CollectiveThunk::Buffer>{buffer(16)},
+      /*p2p_memcpy_enabled=*/false, /*devices_per_host=*/1);
+  thunks.Emplace<AllGatherThunk>(
+      Thunk::ThunkInfo(), config,
+      std::vector<CollectiveThunk::Buffer>{buffer(16)},
+      DebugOptions::COLLECTIVES_SYMMETRIC_MEMORY);
+  thunks.Emplace<AllGatherThunk>(
+      Thunk::ThunkInfo(), config,
+      std::vector<CollectiveThunk::Buffer>{buffer(4)});
+  CollectiveGroupThunk group(Thunk::ThunkInfo(), Thunk::kGroup,
+                             std::move(thunks));
+
+  se::DeviceAddress<float> memory = executor->AllocateArray<float>(16, 0);
+  se::StreamExecutorAddressAllocator allocator(executor);
+  BufferAllocations allocations({memory}, 0, &allocator);
+  Thunk::ExecuteParams params = Thunk::ExecuteParams::Create(
+      run_options, allocations, stream.get(),
+      /*command_buffer_trace_stream=*/stream.get(), &collective_params,
+      &collective_cliques, /*collective_memory=*/nullptr);
+  LaunchOrdering ordering(
+      executor->GetOrConstructResource<LaunchEventPool>(executor));
+  params.launch_ordering = &ordering;
+
+  ASSERT_OK(group.ExecuteOnStream(params));
+  EXPECT_THAT(launches, ElementsAre("group", "all-to-all 16", "end", "group",
+                                    "all-gather 4 with event", "end"));
+}
+
+TEST(CollectiveGroupThunkTest, LaunchInGroupsSkipsLaunchEventWhenBuffersEmpty) {
+  using ::testing::_;
+  using ::testing::NiceMock;
+  NiceMock<MockGpuCommunicator> communicator;
+  ON_CALL(communicator, GroupExecute(_))
+      .WillByDefault(
+          [](absl::AnyInvocable<absl::Status() &&> calls) -> Future<> {
+            return std::move(calls)();
+          });
+
+  bool took_launch_event = false;
+  bool launched = false;
+  ASSERT_OK(LaunchInGroups(
+      communicator, /*buffers=*/{},
+      [&]() -> absl::StatusOr<se::Event*> {
+        took_launch_event = true;
+        return nullptr;
+      },
+      [&](int64_t, se::Event*) {
+        launched = true;
+        return absl::OkStatus();
+      }));
+  EXPECT_FALSE(took_launch_event);
+  EXPECT_FALSE(launched);
+}
+
+TEST(CollectiveGroupThunkTest, CollectiveReduceTakesLaunchEvent) {
+  using ::testing::_;
+  using ::testing::NiceMock;
+  se::StreamExecutor* executor = GpuExecutor();
+  ASSERT_OK_AND_ASSIGN(auto stream, executor->CreateStream());
+  ASSERT_OK_AND_ASSIGN(auto event, executor->CreateEvent());
+
+  NiceMock<MockGpuCommunicator> communicator;
+  ON_CALL(communicator, NumRanks()).WillByDefault(::testing::Return(2));
+  ON_CALL(communicator, SupportsLaunchCompletion())
+      .WillByDefault(::testing::Return(true));
+  ON_CALL(communicator, GroupExecute(_))
+      .WillByDefault(
+          [](absl::AnyInvocable<absl::Status() &&> calls) -> Future<> {
+            return std::move(calls)();
+          });
+  se::Event* seen_event = nullptr;
+  ON_CALL(communicator, LaunchReduce(_, _, _, _, _, _, _, _))
+      .WillByDefault([&](se::DeviceAddressBase, se::DeviceAddressBase,
+                         PrimitiveType, size_t, ReductionKind, RankId,
+                         const Communicator::Executor& on, bool) {
+        seen_event =
+            absl::down_cast<const GpuCollectives::Executor&>(on).launch_event();
+        return absl::OkStatus();
+      });
+
+  se::DeviceAddress<float> mem = executor->AllocateArray<float>(4, 0);
+  std::vector<DeviceBufferPair> buffers = {
+      DeviceBufferPair{F32, 4, mem, mem, 0, 0}};
+  bool took_event = false;
+  ASSERT_OK(
+      RunCollectiveReduce(ReductionKind::SUM, buffers, *stream, communicator,
+                          /*metadata=*/nullptr, /*has_dynamic_root=*/false,
+                          [&]() -> absl::StatusOr<se::Event*> {
+                            took_event = true;
+                            return event.get();
+                          }));
+  EXPECT_TRUE(took_event);
+  EXPECT_EQ(seen_event, event.get());
+}
+
+TEST(CollectiveGroupThunkTest, RmaCollectivesSkipLaunchEvent) {
+  using ::testing::_;
+  using ::testing::NiceMock;
+  se::StreamExecutor* executor = GpuExecutor();
+  ASSERT_OK_AND_ASSIGN(auto stream, executor->CreateStream());
+  ASSERT_OK_AND_ASSIGN(auto event, executor->CreateEvent());
+
+  auto communicator = std::make_unique<NiceMock<MockGpuCommunicator>>();
+  ON_CALL(*communicator, NumRanks()).WillByDefault(::testing::Return(2));
+  ON_CALL(*communicator, SupportsLaunchCompletion())
+      .WillByDefault(::testing::Return(true));
+  ON_CALL(*communicator, GroupExecute(_))
+      .WillByDefault(
+          [](absl::AnyInvocable<absl::Status() &&> calls) -> Future<> {
+            return std::move(calls)();
+          });
+
+  se::DeviceAddress<float> mem = executor->AllocateArray<float>(4, 0);
+  std::vector<DeviceBufferPair> rma_buffers = {
+      DeviceBufferPair{F32, 4, mem, mem, Layout::kCollectiveMemorySpace,
+                       Layout::kCollectiveMemorySpace}};
+  bool took_event = false;
+  auto take_event = [&]() -> absl::StatusOr<se::Event*> {
+    took_event = true;
+    return event.get();
+  };
+  ASSERT_OK(RunAllGather(rma_buffers, *stream, *communicator, take_event));
+  EXPECT_FALSE(took_event);
+  ASSERT_OK(RunAllToAll(/*has_split_dimension=*/true, rma_buffers, *stream,
+                        *communicator, take_event));
+  EXPECT_FALSE(took_event);
+  ASSERT_OK(RunAllReduce(ReductionKind::SUM, rma_buffers, *stream,
+                         *communicator, take_event));
+  EXPECT_FALSE(took_event);
+  ASSERT_OK(RunReduceScatter(ReductionKind::SUM, rma_buffers, *stream,
+                             *communicator, take_event));
+  EXPECT_FALSE(took_event);
+
+  DeviceAssignment device_assignment(/*replica_count=*/1,
+                                     /*computation_count=*/1);
+  device_assignment(0, 0) = 0;
+  ServiceExecutableRunOptions run_options;
+  run_options.mutable_run_options()->set_stream(stream.get());
+  run_options.mutable_run_options()->set_device_assignment(&device_assignment);
+  ASSERT_OK_AND_ASSIGN(
+      CollectiveParams collective_params,
+      CollectiveParams::Create(run_options,
+                               /*async_streams=*/{}, LocalDeviceId(0)));
+  ReplicaGroup replica_group;
+  replica_group.add_replica_ids(0);
+  CollectiveConfig config;
+  config.operand_element_type = {F32};
+  config.replica_groups = {replica_group};
+  config.group_mode = COLLECTIVE_OP_GROUP_MODE_CROSS_REPLICA;
+
+  ASSERT_OK_AND_ASSIGN(GpuCliqueKey clique_key,
+                       GetGpuCliqueKey(collective_params, config.replica_groups,
+                                       config.group_mode, CommunicationId(0)));
+  absl::btree_map<RankId, std::unique_ptr<Communicator>> communicators;
+  communicators.emplace(RankId(0), std::move(communicator));
+  auto clique = std::make_shared<LockableGpuClique>(
+      clique_key, std::nullopt, std::move(communicators),
+      /*peer_access_enabled=*/true, std::make_shared<CancellationToken>());
+  AcquiredCliquesMap cliques_map;
+  cliques_map.emplace(
+      clique_key, std::make_shared<LockableGpuClique::Lock>(clique->Acquire()));
+  CollectiveCliques collective_cliques(std::move(cliques_map));
+
+  BufferAllocation allocation(/*index=*/0, 4 * sizeof(float), /*color=*/0);
+  auto make_buffer = [&](int64_t memory_space) {
+    ShapedSlice slice{
+        BufferAllocation::Slice(&allocation, 0, 4 * sizeof(float)),
+        ShapeUtil::MakeShape(F32, {4})};
+    return CollectiveThunk::Buffer{.element_count = 4,
+                                   .source_buffer = slice,
+                                   .destination_buffer = slice,
+                                   .source_memory_space = memory_space,
+                                   .destination_memory_space = memory_space};
+  };
+  AllReduceConfig ar_config{config, ReductionKind::SUM};
+  AllReduceThunk ar_rma(Thunk::ThunkInfo(), ar_config,
+                        {make_buffer(Layout::kCollectiveMemorySpace)});
+  AllReduceThunk ar_normal(Thunk::ThunkInfo(), ar_config, {make_buffer(0)});
+  ReduceScatterThunk rs_rma(Thunk::ThunkInfo(), ar_config,
+                            {make_buffer(Layout::kCollectiveMemorySpace)});
+  ReduceScatterThunk rs_normal(Thunk::ThunkInfo(), ar_config, {make_buffer(0)});
+
+  se::StreamExecutorAddressAllocator allocator(executor);
+  BufferAllocations allocations({mem}, 0, &allocator);
+  Thunk::ExecuteParams params = Thunk::ExecuteParams::Create(
+      run_options, allocations, stream.get(),
+      /*command_buffer_trace_stream=*/stream.get(), &collective_params,
+      &collective_cliques, /*collective_memory=*/nullptr);
+  ASSERT_OK_AND_ASSIGN(bool ar_rma_supports,
+                       ar_rma.SupportsLaunchCompletion(params));
+  EXPECT_FALSE(ar_rma_supports);
+  ASSERT_OK_AND_ASSIGN(bool ar_normal_supports,
+                       ar_normal.SupportsLaunchCompletion(params));
+  EXPECT_TRUE(ar_normal_supports);
+  ASSERT_OK_AND_ASSIGN(bool rs_rma_supports,
+                       rs_rma.SupportsLaunchCompletion(params));
+  EXPECT_FALSE(rs_rma_supports);
+  ASSERT_OK_AND_ASSIGN(bool rs_normal_supports,
+                       rs_normal.SupportsLaunchCompletion(params));
+  EXPECT_TRUE(rs_normal_supports);
+}
+
+TEST(CollectiveGroupThunkTest,
+     LaunchInGroupsSkipsLaunchEventForSingleRankZeroElementsAndUnsupported) {
+  using ::testing::_;
+  using ::testing::NiceMock;
+  se::StreamExecutor* executor = GpuExecutor();
+  ASSERT_OK_AND_ASSIGN(auto stream, executor->CreateStream());
+  ASSERT_OK_AND_ASSIGN(auto event, executor->CreateEvent());
+  se::DeviceAddress<float> mem = executor->AllocateArray<float>(4, 0);
+
+  NiceMock<MockGpuCommunicator> communicator;
+  ON_CALL(communicator, GroupExecute(_))
+      .WillByDefault(
+          [](absl::AnyInvocable<absl::Status() &&> calls) -> Future<> {
+            return std::move(calls)();
+          });
+
+  bool took_event = false;
+  auto take_event = [&]() -> absl::StatusOr<se::Event*> {
+    took_event = true;
+    return event.get();
+  };
+
+  // Single-rank communicators never take a launch event.
+  ON_CALL(communicator, NumRanks()).WillByDefault(::testing::Return(1));
+  ON_CALL(communicator, SupportsLaunchCompletion())
+      .WillByDefault(::testing::Return(true));
+  std::vector<DeviceBufferPair> non_empty = {
+      DeviceBufferPair{F32, 4, mem, mem, 0, 0}};
+  ASSERT_OK(LaunchInGroups(communicator, non_empty, take_event,
+                           [](int64_t, se::Event* e) {
+                             EXPECT_EQ(e, nullptr);
+                             return absl::OkStatus();
+                           }));
+  EXPECT_FALSE(took_event);
+  ASSERT_OK(RunAllToAll(/*has_split_dimension=*/true, non_empty, *stream,
+                        communicator, take_event));
+  EXPECT_FALSE(took_event);
+
+  // Zero-element collectives never take a launch event even on multi-rank
+  // communicators.
+  ON_CALL(communicator, NumRanks()).WillByDefault(::testing::Return(2));
+  std::vector<DeviceBufferPair> zero_buffers = {
+      DeviceBufferPair{F32, 0, mem, mem, 0, 0}};
+  ASSERT_OK(LaunchInGroups(communicator, zero_buffers, take_event,
+                           [](int64_t, se::Event* e) {
+                             EXPECT_EQ(e, nullptr);
+                             return absl::OkStatus();
+                           }));
+  EXPECT_FALSE(took_event);
+  ASSERT_OK(RunAllToAll(/*has_split_dimension=*/true, zero_buffers, *stream,
+                        communicator, take_event));
+  EXPECT_FALSE(took_event);
+
+  // When mixed with a zero-element buffer, `alone` must select the non-zero
+  // buffer even if the zero-element entry had a non-zero byte span.
+  std::vector<DeviceBufferPair> mixed_zero = {
+      DeviceBufferPair{F32, 0, mem, mem, 0, 0},
+      DeviceBufferPair{F32, 1, mem.GetByteSlice(0, sizeof(float)),
+                       mem.GetByteSlice(0, sizeof(float)), 0, 0},
+  };
+  int64_t event_idx = -1;
+  ASSERT_OK(LaunchInGroups(communicator, mixed_zero, take_event,
+                           [&](int64_t i, se::Event* e) {
+                             if (e != nullptr) {
+                               event_idx = i;
+                             }
+                             return absl::OkStatus();
+                           }));
+  EXPECT_TRUE(took_event);
+  EXPECT_EQ(event_idx, 1);
+
+  // Unsupported communicators (e.g., old driver/NCCL or NCCL_CTA_POLICY=zero)
+  // never take a launch event.
+  took_event = false;
+  ON_CALL(communicator, SupportsLaunchCompletion())
+      .WillByDefault(::testing::Return(false));
+  ASSERT_OK(LaunchInGroups(communicator, non_empty, take_event,
+                           [](int64_t, se::Event* e) {
+                             EXPECT_EQ(e, nullptr);
+                             return absl::OkStatus();
+                           }));
+  EXPECT_FALSE(took_event);
 }
 
 }  // namespace

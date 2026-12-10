@@ -48,14 +48,19 @@ limitations under the License.
 #include "xla/backends/gpu/collectives/gpu_cliques.h"
 #include "xla/backends/gpu/collectives/loopback_collectives.h"
 #include "xla/backends/gpu/core/launch_dimensions.h"
+#include "xla/backends/gpu/hlo/transforms/dynamic_slice_fusion.h"
+#include "xla/backends/gpu/runtime/all_reduce_thunk.h"
 #include "xla/backends/gpu/runtime/async_thunk.h"
 #include "xla/backends/gpu/runtime/buffer_allocations.h"
 #include "xla/backends/gpu/runtime/collective_clique_requests.h"
+#include "xla/backends/gpu/runtime/collective_thunk.h"
+#include "xla/backends/gpu/runtime/command.h"
 #include "xla/backends/gpu/runtime/command_buffer_cmd_emitter.h"
 #include "xla/backends/gpu/runtime/command_buffer_thunk.h"
 #include "xla/backends/gpu/runtime/command_executor.h"
 #include "xla/backends/gpu/runtime/custom_kernel_thunk.h"
 #include "xla/backends/gpu/runtime/device_to_device_copy_thunk.h"
+#include "xla/backends/gpu/runtime/dynamic_slice_fusion_v2_thunk.h"
 #include "xla/backends/gpu/runtime/gpu_executable_buffer_allocator.h"
 #include "xla/backends/gpu/runtime/gpu_executable_run_options.h"
 #include "xla/backends/gpu/runtime/gpu_module_globals.h"
@@ -2840,6 +2845,107 @@ TEST_F(GpuExecutableTest,
   CheckRngGetAndUpdateStateProtoRoundTrip(device_description(),
                                           stream_executor_platform_id(),
                                           /*include_gpu_topology=*/false);
+}
+
+TEST_F(GpuExecutableTest,
+       ExplicitLaunchOrderingExcludesCollectiveKernelInFromProto) {
+  const auto proto = ParseTextProtoOrDie<GpuExecutableProto>(R"pb(
+    module_name: "test_module"
+    buffer_assignment {}
+    buffer_allocations_debug_summary: "dummy"
+    gpu_compute_capability: {
+      cuda_compute_capability: { major: 9 minor: 0 feature_extension: NONE }
+    }
+    hlo_module_with_config {
+      config {
+        debug_options { xla_gpu_experimental_explicit_launch_ordering: true }
+      }
+    }
+    thunks {
+      thunk_info { thunk_id: 1 }
+      collective_kernel_thunk {
+        collective_config {}
+        kernel_spec {}
+        launch_dimensions {
+          block_counts { coordinates { x: 1 y: 1 z: 1 } }
+          thread_counts_per_block { coordinates { x: 1 y: 1 z: 1 } }
+        }
+        collective_kernel_enabled: true
+        kernel_name: "k"
+      }
+    }
+  )pb");
+
+  se::DeviceDescription device_desc;
+  device_desc.set_gpu_compute_capability(
+      se::GpuComputeCapability{se::CudaComputeCapability::Hopper()});
+  device_desc.set_driver_version({12, 3, 0});
+  device_desc.set_runtime_version({12, 3, 0});
+
+  DebugOptions load_time_debug_options = GetDebugOptionsFromFlags();
+  load_time_debug_options.set_xla_gpu_graph_min_graph_size(1);
+
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<GpuExecutable> executable,
+      GpuExecutable::FromProto(proto, device_desc, "CUDA",
+                               load_time_debug_options, std::nullopt));
+  for (const std::unique_ptr<Thunk>& thunk :
+       executable->thunk_executor().thunks()) {
+    EXPECT_NE(thunk->kind(), Thunk::kCommandBuffer);
+  }
+}
+
+TEST_F(GpuExecutableTest,
+       ExplicitLaunchOrderingRejectsDynamicSliceCollectiveInCommandBuffer) {
+  using ::testing::HasSubstr;
+  DebugOptions debug_options = GetDebugOptionsFromFlags();
+  debug_options.set_xla_gpu_experimental_explicit_launch_ordering(true);
+
+  BufferAllocation alloc(0, 1024, 0);
+  ThunkSequence embedded_thunks;
+  embedded_thunks.Emplace<AllReduceThunk>(
+      Thunk::ThunkInfo(), AllReduceConfig{},
+      std::vector<CollectiveThunk::Buffer>{});
+  ThunkSequence cmd_thunks;
+  cmd_thunks.Emplace<DynamicSliceFusionV2Thunk>(
+      Thunk::ThunkInfo(),
+      /*parameters=*/std::vector<DynamicSliceFusion::Parameter>{},
+      /*results=*/std::vector<DynamicSliceFusion::Result>{},
+      /*parameter_buffers=*/std::vector<BufferAllocation::Slice>{},
+      /*result_buffers=*/std::vector<BufferAllocation::Slice>{},
+      /*embedded_allocations=*/std::vector<BufferAllocation>{},
+      std::move(embedded_thunks));
+
+  ASSERT_OK_AND_ASSIGN(
+      CommandExecutor cmd_executor,
+      CommandExecutor::Create(
+          CommandSequence{}, CommandExecutor::SynchronizationMode::kSerialize));
+  ThunkSequence top_thunks;
+  top_thunks.Emplace<CommandBufferThunk>(
+      std::move(cmd_executor), Thunk::ThunkInfo(),
+      /*devices_in_process=*/1,
+      std::make_unique<SequentialThunk>(Thunk::ThunkInfo(),
+                                        std::move(cmd_thunks)));
+
+  GpuExecutable::Params params;
+  params.executable = std::make_unique<ThunkExecutor>(std::move(top_thunks));
+  params.debug_options = debug_options;
+  SetDummyBufferAssignment(params);
+  params.module_name = "test_dynamic_slice_collective_in_cmd_buffer";
+  se::DeviceDescription device_description;
+  device_description.set_gpu_compute_capability(
+      se::GpuComputeCapability{se::CudaComputeCapability::Hopper()});
+  device_description.set_driver_version({12, 3, 0});
+  device_description.set_runtime_version({12, 3, 0});
+  params.device_description = device_description;
+  params.enable_debug_info_manager = false;
+  params.debug_module =
+      std::make_unique<HloModule>(params.module_name, HloModuleConfig());
+  params.debug_module->mutable_config().set_debug_options(debug_options);
+
+  EXPECT_THAT(GpuExecutable::Create(std::move(params)),
+              absl_testing::StatusIs(absl::StatusCode::kInvalidArgument,
+                                     HasSubstr("command buffers")));
 }
 
 int64_t BufferSizeBytes(const BufferValue& buffer) {

@@ -27,6 +27,7 @@ limitations under the License.
 #include "xla/core/collectives/symmetric_memory.h"
 #include "xla/stream_executor/command_buffer.h"
 #include "xla/stream_executor/device_address.h"
+#include "xla/stream_executor/event.h"
 #include "xla/stream_executor/gpu/ragged_all_to_all_kernel.h"
 #include "xla/stream_executor/launch_dim.h"
 #include "xla/stream_executor/stream.h"
@@ -87,7 +88,7 @@ absl::Status RunRaggedAllToAllKernel(
     se::DeviceAddressBase send_sizes_buffer,
     se::DeviceAddressBase output_offsets_buffer, int64_t num_outputs,
     int64_t num_updates_per_output, int64_t num_input_rows,
-    int64_t num_row_elements);
+    int64_t num_row_elements, se::Event* launch_completion_event = nullptr);
 
 absl::Status RunRaggedAllToAllWithSymmetricMemoryKernel(
     se::Stream* stream, RaggedAllToAllWithSymmetricMemoryKernelType& kernel,
@@ -97,7 +98,7 @@ absl::Status RunRaggedAllToAllWithSymmetricMemoryKernel(
     se::DeviceAddressBase send_sizes_buffer,
     se::DeviceAddressBase output_offsets_buffer, int64_t num_outputs,
     int64_t num_updates_per_output, int64_t num_input_rows,
-    int64_t num_row_elements);
+    int64_t num_row_elements, se::Event* launch_completion_event = nullptr);
 
 absl::StatusOr<const se::CommandBuffer::Command*>
 RecordRaggedAllToAllWithSymmetricMemoryKernel(
@@ -122,7 +123,8 @@ absl::Status RunDeviceRaggedAllToAllKernel(
     int64_t num_updates_per_replica, int64_t num_row_elements,
     int64_t cta_count, int64_t input_buffer_offset_bytes,
     int64_t output_buffer_offset_bytes, int32_t local_write_cost,
-    int32_t remote_write_cost, bool cft_granted);
+    int32_t remote_write_cost, bool cft_granted,
+    se::Event* launch_completion_event = nullptr);
 
 }  // namespace xla::gpu
 

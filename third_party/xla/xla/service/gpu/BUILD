@@ -620,6 +620,7 @@ cc_library(
         "//xla/stream_executor:data_type",
         "//xla/stream_executor:device_address",
         "//xla/stream_executor:dnn",
+        "//xla/stream_executor:event",
         "//xla/stream_executor:kernel",
         "//xla/stream_executor:kernel_args",
         "//xla/stream_executor:kernel_metadata",
