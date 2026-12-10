@@ -5,12 +5,6 @@ load("@bazel_skylib//rules:common_settings.bzl", "bool_flag")
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
 load("//xla:xla.default.bzl", "xla_cc_test")
 load(
-    "//xla/tests:build_defs.bzl",
-    "AMD_GPU_ANY_BACKEND",
-    "GPU_DEFAULT_BACKENDS",
-    "xla_test",
-)
-load(
     "//xla/tsl:tsl.bzl",
     "if_google",
     "internal_visibility",
@@ -142,63 +136,6 @@ tf_proto_library(
     srcs = ["launch_dimensions.proto"],
     exports = ["//xla/backends/gpu/core:launch_dimensions_proto"],
     deps = ["//xla/backends/gpu/core:launch_dimensions_proto"],
-)
-
-xla_test(
-    name = "custom_call_test",
-    srcs = ["custom_call_test.cc"],
-    backends = GPU_DEFAULT_BACKENDS,
-    tags = [
-        # TODO(intel-tf): Remove it when macro substitutions for SYCL are available in xla/stream_executor/sycl/*.
-        "no-oneapi",
-    ],
-    deps = [
-        "//xla:array",
-        "//xla:literal",
-        "//xla:literal_util",
-        "//xla:shape_util",
-        "//xla:xla_data_proto_cc",
-        "//xla/backends/gpu/ffi",
-        "//xla/ffi",
-        "//xla/ffi:execution_context",
-        "//xla/ffi:ffi_api",
-        "//xla/ffi:invoke",
-        "//xla/hlo/builder:xla_builder",
-        "//xla/hlo/builder/lib:constants",
-        "//xla/hlo/ir:hlo",
-        "//xla/hlo/parser:hlo_parser",
-        "//xla/service:custom_call_status",
-        "//xla/service:custom_call_target_registry",
-        "//xla/service:hlo_module_config",
-        "//xla/service:hlo_proto_cc",
-        "//xla/service:hlo_runner_interface",
-        "//xla/service:platform_util",
-        "//xla/stream_executor:device_address",
-        "//xla/stream_executor:device_description",
-        "//xla/stream_executor:platform",
-        "//xla/stream_executor:scratch_allocator",
-        "//xla/stream_executor:stream",
-        "//xla/stream_executor/cuda:cuda_compute_capability",
-        "//xla/tests:client_library_test_runner_mixin",
-        "//xla/tests:hlo_pjrt_interpreter_reference_mixin",
-        "//xla/tests:hlo_pjrt_test_base",
-        "//xla/tsl/lib/core:status_test_util",
-        "//xla/tsl/platform:errors",
-        "//xla/tsl/platform:statusor",
-        "@com_google_absl//absl/base:core_headers",
-        "@com_google_absl//absl/base:no_destructor",
-        "@com_google_absl//absl/container:flat_hash_map",
-        "@com_google_absl//absl/log",
-        "@com_google_absl//absl/status",
-        "@com_google_absl//absl/status:status_macros",
-        "@com_google_absl//absl/status:status_matchers",
-        "@com_google_absl//absl/status:statusor",
-        "@com_google_absl//absl/strings",
-        "@com_google_absl//absl/strings:str_format",
-        "@com_google_absl//absl/synchronization",
-        "@com_google_absl//absl/types:span",
-        "@com_google_googletest//:gtest_main",
-    ],
 )
 
 bool_flag(
@@ -526,28 +463,6 @@ xla_cc_test(
         "@com_google_absl//absl/synchronization",
         "@com_google_absl//absl/time",
         "@com_google_googletest//:gtest_main",
-    ],
-)
-
-xla_test(
-    name = "float_support_test",
-    srcs = ["float_support_test.cc"],
-    backends = [
-        "a100",
-        "h100",
-        "b200",
-        AMD_GPU_ANY_BACKEND,
-    ],
-    deps = [
-        "//xla:error_spec",
-        "//xla:xla_proto_cc",
-        "//xla/backends/gpu/tests:hlo_pjrt_gpu_test_base",
-        "//xla/stream_executor:device_description",
-        "//xla/stream_executor/cuda:cuda_compute_capability",
-        "//xla/tests:hlo_pjrt_interpreter_reference_mixin",
-        "//xla/tests:xla_internal_test_main",
-        "@com_google_absl//absl/strings",
-        "@com_google_googletest//:gtest",
     ],
 )
 
