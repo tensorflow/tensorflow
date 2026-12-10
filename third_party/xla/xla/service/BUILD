@@ -2632,7 +2632,6 @@ cc_library(
     name = "copy_insertion",
     hdrs = [
         "copy_insertion.h",
-        "copy_removal.h",
     ],
     tags = if_google(["avoid_dep"]),
     deps = [
@@ -3620,12 +3619,6 @@ cc_library(
         "//xla/hlo/transforms:nullary_function_wrap_inliner",
     ],
     alwayslink = True,
-)
-
-cc_library(
-    name = "global_device_id",
-    hdrs = ["global_device_id.h"],
-    deps = ["//xla/runtime:device_id"],
 )
 
 cc_library(

@@ -463,7 +463,6 @@ cc_library(
 
 cc_library(
     name = "gpu_transfer_manager",
-    hdrs = ["gpu_transfer_manager.h"],
     tags = if_google(["avoid_dep"]),
     deps = ["//xla/backends/gpu/runtime/transfer_manager:gpu_transfer_manager"],
 )
@@ -485,23 +484,6 @@ cc_library(
         "@com_google_absl//absl/log",
         "@com_google_absl//absl/log:check",
     ],
-)
-
-cc_library(
-    name = "xfeed_queue",
-    hdrs = ["xfeed_queue.h"],
-    tags = if_google(["avoid_dep"]),
-    deps = ["//xla/backends/gpu/runtime/transfer_manager:xfeed_queue"],
-)
-
-cc_library(
-    name = "io_feed_manager",
-    hdrs = [
-        "infeed_manager.h",
-        "outfeed_manager.h",
-    ],
-    tags = if_google(["avoid_dep"]),
-    deps = ["//xla/backends/gpu/runtime/transfer_manager:io_feed_manager"],
 )
 
 xla_cc_test(
