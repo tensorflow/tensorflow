@@ -606,6 +606,15 @@ cc_library(
     ],
 )
 
+xla_cc_test(
+    name = "gpu_communicator_test",
+    srcs = ["gpu_communicator_test.cc"],
+    deps = [
+        ":mock_gpu_communicator",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
 cc_library(
     name = "mock_gpu_communicator",
     testonly = True,

@@ -16,6 +16,7 @@ limitations under the License.
 #ifndef XLA_BACKENDS_GPU_COLLECTIVES_GPU_COMMUNICATOR_H_
 #define XLA_BACKENDS_GPU_COLLECTIVES_GPU_COMMUNICATOR_H_
 
+#include <atomic>
 #include <compare>
 #include <cstddef>
 #include <cstdint>
@@ -389,10 +390,23 @@ class GpuCommunicator : public Communicator {
 
   virtual bool IsCliqueSemaphoreInitialized() const { return false; }
 
+  // Returns a process-unique id of this communicator. Unlike the object
+  // address, ids are never reused, so they can be used to detect that a
+  // communicator was destroyed and re-created.
+  uint64_t id() const { return id_; }
+
   template <typename Sink>
   friend void AbslStringify(Sink& sink, const GpuCommunicator& comm) {
     absl::Format(&sink, "%s", comm.ToString());
   }
+
+ private:
+  static uint64_t NextId() {
+    static std::atomic<uint64_t> next_id{1};
+    return next_id.fetch_add(1, std::memory_order_relaxed);
+  }
+
+  const uint64_t id_ = NextId();
 };
 
 }  // namespace xla::gpu
