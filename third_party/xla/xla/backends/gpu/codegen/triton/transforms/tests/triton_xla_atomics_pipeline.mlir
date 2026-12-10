@@ -62,15 +62,15 @@ tt.func @atomic_spin_wait_64_ranks(%base : !tt.ptr<i32>, %expected : i32, %mask_
 
 // CHECK-LABEL: llvm.func @xtile_barrier_pipeline
 // CHECK-NOT: ld.volatile
+// CHECK-NOT: atomic syncscope("device") monotonic
 // CHECK: nvvm.barrier
-// CHECK: llvm.store {{.*}} atomic syncscope("device") monotonic <alignment = 4> : i32, !llvm.ptr<1>
-// CHECK: nvvm.barrier
+// CHECK-NOT: atomic syncscope("device") monotonic
 // CHECK: llvm.store {{.*}} atomic release <alignment = 4> : i32, !llvm.ptr<1>
 // CHECK: llvm.load {{.*}} atomic acquire <alignment = 4> : !llvm.ptr<1> -> i32
 xtile.entry_func @xtile_barrier_pipeline(
     %signal_buffers: memref<2xi64>, %rank: index, %tile_id: index)
     attributes {has_rank, has_signal_buffer} {
-  %epoch = xtile.kernel_epoch %signal_buffers, %rank, %tile_id : memref<2xi64>
+  %epoch = xtile.kernel_epoch %signal_buffers, %rank, %tile_id <read_barrier_slot> : memref<2xi64>
   xtile.barrier %signal_buffers, %rank, %epoch <barrier_mode = symmetric, barrier_index = 0> : memref<2xi64>
   xtile.return
 }

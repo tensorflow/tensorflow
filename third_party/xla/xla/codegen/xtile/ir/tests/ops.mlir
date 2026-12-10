@@ -522,6 +522,14 @@ xtile.entry_func @kernel_epoch(%signal: memref<2xi64>, %rank: index, %tile_id: i
 
 // -----
 
+xtile.entry_func @kernel_epoch_read_barrier_slot(%signal: memref<2xi64>, %rank: index, %tile_id: index)
+    attributes {has_rank, has_signal_buffer} {
+  %epoch = xtile.kernel_epoch %signal, %rank, %tile_id <read_barrier_slot> : memref<2xi64>
+  xtile.return
+}
+
+// -----
+
 func.func @kernel_epoch_outside_entry_func(%signal: memref<2xi64>, %rank: index) -> index {
   // expected-error@+1 {{expects parent op 'xtile.entry_func'}}
   %epoch = xtile.kernel_epoch %signal, %rank, %rank : memref<2xi64>
@@ -599,7 +607,7 @@ xtile.entry_func @duplicate_kernel_epoch(%signal: memref<2xi64>,
 // -----
 
 xtile.entry_func @barrier_symmetric_and_producer(%s: memref<2xi64>, %r: index, %p: index) attributes {has_rank, has_signal_buffer} {
-  %e = xtile.kernel_epoch %s, %r, %p : memref<2xi64>
+  %e = xtile.kernel_epoch %s, %r, %p <read_barrier_slot> : memref<2xi64>
   xtile.barrier %s, %r, %e <barrier_mode = symmetric, barrier_index = 0> : memref<2xi64>
   xtile.barrier %s, %r, %e, %p <barrier_mode = producer_symmetric, signal_stride = 8, barrier_index = 1> : memref<2xi64>
   xtile.return }
@@ -683,7 +691,7 @@ xtile.entry_func @barrier_mismatched_stride(%s: memref<2xi64>, %r: index, %p: in
 xtile.entry_func @phase(%input: memref<64xf32>, %output: memref<64xf32>,
     %signal: memref<2xi64>, %rank: index, %tile_id: index)
     attributes {has_rank, has_signal_buffer} {
-  %epoch = xtile.kernel_epoch %signal, %rank, %tile_id : memref<2xi64>
+  %epoch = xtile.kernel_epoch %signal, %rank, %tile_id <read_barrier_slot> : memref<2xi64>
   xtile.phase <pid_offset = 0, num_pids = 4, output_tiles = [array<i64: 16>], num_tiles_per_pid = 1> {
   ^bb0(%local_pid: index):
     %tile = xtile.extract %input[%local_pid][16][1] : memref<64xf32> -> tensor<16xf32>
