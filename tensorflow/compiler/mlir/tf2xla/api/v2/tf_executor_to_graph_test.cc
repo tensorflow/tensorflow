@@ -37,7 +37,9 @@ limitations under the License.
 #include "tensorflow/core/framework/graph.pb.h"
 #include "tensorflow/core/framework/op.h"
 #include "tensorflow/core/graph/graph.h"
+#include "tensorflow/core/platform/byte_order.h"
 #include "tensorflow/core/platform/resource_loader.h"
+#include "tensorflow/core/util/tensor_bundle/byte_swap_tensor.h"
 #include "tsl/platform/protobuf.h"
 
 namespace tensorflow {
@@ -78,6 +80,11 @@ class TfExecutorToGraphTest : public ::testing::Test {
       return graph_def;
     }
     tsl::protobuf::TextFormat::ParseFromString(contents, &graph_def);
+    // GraphDef test data is little-endian; convert tensor_content to host
+    // byte order to match the exported graph.
+    if (!port::kLittleEndian) {
+      TF_CHECK_OK(ByteSwapTensorContentInGraphDef(&graph_def));
+    }
     return graph_def;
   }
 

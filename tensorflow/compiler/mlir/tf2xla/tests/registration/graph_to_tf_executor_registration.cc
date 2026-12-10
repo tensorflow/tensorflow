@@ -43,6 +43,8 @@ limitations under the License.
 #include "tensorflow/core/framework/graph.pb.h"
 #include "tensorflow/core/framework/op.h"
 #include "tensorflow/core/framework/types.h"
+#include "tensorflow/core/platform/byte_order.h"
+#include "tensorflow/core/util/tensor_bundle/byte_swap_tensor.h"
 #include "tsl/platform/protobuf.h"
 
 namespace tensorflow {
@@ -177,6 +179,16 @@ static llvm::LogicalResult MlirToGraphdefTranslateFunction(
 
   tensorflow::GraphDef graphdef;
   graph->ToGraphDef(&graphdef);
+  // GraphDef files are little-endian; mirror the byte swap done on import in
+  // GraphdefToMlirImport so the emitted tensor_content is host independent.
+  if (!tensorflow::port::kLittleEndian) {
+    absl::Status swap_status =
+        tensorflow::ByteSwapTensorContentInGraphDef(&graphdef);
+    if (!swap_status.ok()) {
+      LOG(ERROR) << "Byte swapping GraphDef failed: " << swap_status;
+      return mlir::failure();
+    }
+  }
   output << tsl::LegacyUnredactedDebugString(graphdef);
   return mlir::success();
 }
