@@ -19,9 +19,11 @@ limitations under the License.
 
 #include "tensorflow/core/kernels/bincount_op.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <limits>
+#include <new>
 #include <type_traits>
 
 #include "absl/status/status.h"
@@ -46,6 +48,14 @@ typedef Eigen::GpuDevice GPUDevice;
 constexpr int64_t kMaxGpuHistogramBins =
     std::numeric_limits<int32_t>::max() - 1024;
 
+// Matches Eigen::TensorCostModel::kStartupCycles / Adaptive(8) cost so we
+// stay single-threaded when Eigen would not parallelize anyway.
+constexpr int64_t kMinParallelBincountElements = 12500;
+// Matches Eigen::TensorCostModel::kPerThreadCycles / Adaptive(8) cost so each
+// Fixed(1) shard performs enough work to amortize scheduling and merge cost.
+constexpr int64_t kMinBincountElementsPerShard =
+    kMinParallelBincountElements / 2;
+
 namespace functor {
 
 template <typename Tidx, typename T>
@@ -64,31 +74,64 @@ struct BincountFunctor<CPUDevice, Tidx, T, true> {
       return absl::InvalidArgumentError("Input arr must be non-negative!");
     }
 
-    // Allocate partial output bin sums for each worker thread. Worker ids in
-    // ParallelForWithWorkerId range from 0 to NumThreads() inclusive.
+    if (num_bins == 0) {
+      return absl::OkStatus();
+    }
+
     ThreadPool* thread_pool =
         context->device()->tensorflow_cpu_worker_threads()->workers;
-    const int64_t num_threads = thread_pool->NumThreads() + 1;
-    Tensor partial_bins_t;
+    const Tidx* arr_data = arr.data();
+    const int64_t arr_size = arr.size();
+    T* output_data = output.data();
+
+    // ThreadPoolInterface implementations like UnboundedThreadPool may report
+    // NumThreads() == -1, and small/sparse inputs do not benefit from extra
+    // parallel buffers.
+    if (thread_pool->NumThreads() <= 1 ||
+        arr_size < kMinParallelBincountElements ||
+        arr_size <= static_cast<int64_t>(num_bins)) {
+      output.setZero();
+      for (int64_t i = 0; i < arr_size; ++i) {
+        const Tidx value = arr_data[i];
+        if (value < num_bins) {
+          output_data[value] = T(1);
+        }
+      }
+      return absl::OkStatus();
+    }
+
+    static_assert(
+        sizeof(std::atomic<uint8_t>) == sizeof(uint8_t) &&
+            alignof(std::atomic<uint8_t>) == alignof(uint8_t) &&
+            std::is_trivially_destructible_v<std::atomic<uint8_t>>,
+        "std::atomic<uint8_t> must be layout-compatible with uint8_t");
+    Tensor seen_t;
     TF_RETURN_IF_ERROR(context->allocate_temp(
-        DT_BOOL, TensorShape({num_threads, num_bins}), &partial_bins_t));
-    auto partial_bins = partial_bins_t.matrix<bool>();
-    partial_bins.setZero();
-    thread_pool->ParallelForWithWorkerId(
-        arr.size(), thread::ThreadPool::SchedulingParams::Adaptive(8),
-        [&](int64_t start_ind, int64_t limit_ind, int64_t worker_id) {
-          for (int64_t i = start_ind; i < limit_ind; i++) {
-            Tidx value = arr(i);
+        DT_UINT8, TensorShape({static_cast<int64_t>(num_bins)}), &seen_t));
+    uint8_t* seen_raw = seen_t.flat<uint8_t>().data();
+    for (Tidx b = 0; b < num_bins; ++b) {
+      new (seen_raw + b) std::atomic<uint8_t>(0);
+    }
+    auto seen_at = [seen_raw](Tidx idx) -> std::atomic<uint8_t>& {
+      return *std::launder(
+          reinterpret_cast<std::atomic<uint8_t>*>(seen_raw + idx));
+    };
+    thread_pool->ParallelFor(
+        arr_size, thread::ThreadPool::SchedulingParams::Adaptive(8),
+        [&](int64_t start_ind, int64_t limit_ind) {
+          for (int64_t i = start_ind; i < limit_ind; ++i) {
+            const Tidx value = arr_data[i];
             if (value < num_bins) {
-              partial_bins(worker_id, value) = true;
+              auto& slot = seen_at(value);
+              if (slot.load(std::memory_order_relaxed) == 0) {
+                slot.store(1, std::memory_order_relaxed);
+              }
             }
           }
         });
-
-    // Sum the partial bins along the 0th axis.
-    Eigen::array<int, 1> reduce_dim{0};
-    output.device(context->eigen_cpu_device()) =
-        partial_bins.any(reduce_dim).cast<T>();
+    for (Tidx b = 0; b < num_bins; ++b) {
+      output_data[b] = seen_at(b).load(std::memory_order_relaxed) ? T(1) : T(0);
+    }
     return absl::OkStatus();
   }
 };
@@ -109,30 +152,42 @@ struct BincountFunctor<CPUDevice, Tidx, T, false> {
       return absl::InvalidArgumentError("Input arr must be non-negative!");
     }
 
-    // Allocate partial output bin sums for each worker thread. Worker ids in
-    // ParallelForWithWorkerId range from 0 to NumThreads() inclusive.
     ThreadPool* thread_pool =
         context->device()->tensorflow_cpu_worker_threads()->workers;
-    const int64_t num_threads = thread_pool->NumThreads() + 1;
     const Tidx* arr_data = arr.data();
-    const std::ptrdiff_t arr_size = arr.size();
+    const int64_t arr_size = arr.size();
     const T* weight_data = weights.data();
     if (weights.size() && weights.size() != arr_size) {
       return absl::InvalidArgumentError(
           "Input indices and weights must have the same size.");
     }
-    if (num_threads == 1) {
+    if (num_bins == 0) {
+      return absl::OkStatus();
+    }
+
+    const int64_t num_threads = thread_pool->NumThreads();
+    const int64_t num_bins_i64 = static_cast<int64_t>(num_bins);
+    // Do not rely on CurrentThreadId() (some pools return -1 for all workers),
+    // treat NumThreads() <= 1 (including -1) as single-threaded, and cap shard
+    // count by per-shard work and arr_size / num_bins to avoid excess scratch
+    // memory and merge overhead on small or sparse inputs.
+    const int64_t num_shards =
+        (num_threads <= 1)
+            ? 1
+            : std::min({num_threads, arr_size / kMinBincountElementsPerShard,
+                        arr_size / num_bins_i64});
+    if (num_shards <= 1) {
       output.setZero();
       T* output_data = output.data();
       if (weights.size()) {
-        for (int64_t i = 0; i < arr_size; i++) {
+        for (int64_t i = 0; i < arr_size; ++i) {
           const Tidx value = arr_data[i];
           if (value < num_bins) {
             output_data[value] += weight_data[i];
           }
         }
       } else {
-        for (int64_t i = 0; i < arr_size; i++) {
+        for (int64_t i = 0; i < arr_size; ++i) {
           const Tidx value = arr_data[i];
           if (value < num_bins) {
             // Complex numbers don't support "++".
@@ -140,38 +195,68 @@ struct BincountFunctor<CPUDevice, Tidx, T, false> {
           }
         }
       }
-    } else {
-      Tensor partial_bins_t;
-      TF_RETURN_IF_ERROR(context->allocate_temp(
-          DataTypeToEnum<T>::value, TensorShape({num_threads, num_bins}),
-          &partial_bins_t));
-      auto partial_bins = partial_bins_t.matrix<T>();
-      partial_bins.setZero();
-      thread_pool->ParallelForWithWorkerId(
-          arr_size, thread::ThreadPool::SchedulingParams::Adaptive(8),
-          [&](int64_t start_ind, int64_t limit_ind, int64_t worker_id) {
-            if (weights.size()) {
-              for (int64_t i = start_ind; i < limit_ind; i++) {
-                Tidx value = arr_data[i];
+      return absl::OkStatus();
+    }
+
+    TensorShape partial_bins_shape;
+    TF_RETURN_IF_ERROR(TensorShape::BuildTensorShape({num_shards, num_bins_i64},
+                                                     &partial_bins_shape));
+    Tensor partial_bins_t;
+    TF_RETURN_IF_ERROR(context->allocate_temp(
+        DataTypeToEnum<T>::value, partial_bins_shape, &partial_bins_t));
+    T* partial_bins_data = partial_bins_t.flat<T>().data();
+
+    const bool has_weights = weights.size() > 0;
+    const int64_t base_chunk = arr_size / num_shards;
+    const int64_t remainder = arr_size % num_shards;
+
+    thread_pool->ParallelFor(
+        num_shards, thread::ThreadPool::SchedulingParams::Fixed(1),
+        [&](int64_t start_shard, int64_t limit_shard) {
+          for (int64_t shard = start_shard; shard < limit_shard; ++shard) {
+            T* local_data = partial_bins_data + shard * num_bins_i64;
+            std::fill_n(local_data, num_bins_i64, T(0));
+            const int64_t start_ind =
+                shard * base_chunk + std::min(shard, remainder);
+            const int64_t limit_ind =
+                start_ind + base_chunk + (shard < remainder ? 1 : 0);
+            if (has_weights) {
+              for (int64_t i = start_ind; i < limit_ind; ++i) {
+                const Tidx value = arr_data[i];
                 if (value < num_bins) {
-                  partial_bins(worker_id, value) += weight_data[i];
+                  local_data[value] += weight_data[i];
                 }
               }
             } else {
-              for (int64_t i = start_ind; i < limit_ind; i++) {
-                Tidx value = arr_data[i];
+              for (int64_t i = start_ind; i < limit_ind; ++i) {
+                const Tidx value = arr_data[i];
                 if (value < num_bins) {
                   // Complex numbers don't support "++".
-                  partial_bins(worker_id, value) += T(1);
+                  local_data[value] += T(1);
                 }
               }
             }
-          });
+          }
+        });
 
-      // Sum the partial bins along the 0th axis.
-      Eigen::array<int, 1> reduce_dim{0};
-      output.device(context->eigen_cpu_device()) = partial_bins.sum(reduce_dim);
-    }
+    // Reduce partial bins across bins in parallel, preserving shard summation
+    // order for deterministic floating-point results.
+    T* output_data = output.data();
+    thread_pool->ParallelFor(
+        num_bins_i64,
+        thread::ThreadPool::SchedulingParams::Adaptive(num_shards * 4),
+        [&](int64_t start_bin, int64_t limit_bin) {
+          const T* first_row = partial_bins_data;
+          for (int64_t b = start_bin; b < limit_bin; ++b) {
+            output_data[b] = first_row[b];
+          }
+          for (int64_t shard = 1; shard < num_shards; ++shard) {
+            const T* row = partial_bins_data + shard * num_bins_i64;
+            for (int64_t b = start_bin; b < limit_bin; ++b) {
+              output_data[b] += row[b];
+            }
+          }
+        });
     return absl::OkStatus();
   }
 };
@@ -183,19 +268,19 @@ struct BincountReduceFunctor<CPUDevice, Tidx, T, binary_output> {
                               const typename TTypes<T, 2>::ConstTensor& weights,
                               typename TTypes<T, 2>::Tensor& out,
                               const Tidx num_bins) {
-    std::atomic<int> err_neg_val = 0;
-    const int num_rows = out.dimension(0);
-    const int num_cols = in.dimension(1);
+    std::atomic<Tidx> err_neg_val{0};
+    const int64_t num_rows = out.dimension(0);
+    const int64_t num_cols = in.dimension(1);
     ThreadPool* thread_pool =
         context->device()->tensorflow_cpu_worker_threads()->workers;
-    thread_pool->ParallelForWithWorkerId(
+    thread_pool->ParallelFor(
         num_rows, thread::ThreadPool::SchedulingParams::Adaptive(8),
-        [&](int64_t start_row, int64_t end_row, int64_t worker_id) {
+        [&](int64_t start_row, int64_t end_row) {
           for (int64_t i = start_row; i < end_row; ++i) {
             for (int64_t j = 0; j < num_cols; ++j) {
               Tidx value = in(i, j);
               if (value < 0) {
-                err_neg_val = value;
+                err_neg_val.store(value, std::memory_order_relaxed);
               } else if (value < num_bins) {
                 if (binary_output) {
                   out(i, value) = T(1);
@@ -211,10 +296,11 @@ struct BincountReduceFunctor<CPUDevice, Tidx, T, binary_output> {
           }
         });
 
-    if (err_neg_val < 0) {
+    const Tidx neg_val = err_neg_val.load(std::memory_order_relaxed);
+    if (neg_val < 0) {
       return absl::InvalidArgumentError(absl::StrCat(
           "Input 'in' must be non-negative! Negative input value found: ",
-          static_cast<int>(err_neg_val)));
+          neg_val));
     }
 
     return absl::OkStatus();
