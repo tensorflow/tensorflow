@@ -420,17 +420,6 @@ xla_cc_test(
 )
 
 cc_library(
-    name = "metrics",
-    srcs = ["metrics.cc"],
-    hdrs = ["metrics.h"],
-    deps = [
-        "//xla/tsl/lib/monitoring:counter",
-        "//xla/tsl/lib/monitoring:gauge",
-        "//xla/tsl/lib/monitoring:sampler",
-    ],
-)
-
-cc_library(
     name = "gpu_symbol_repository",
     hdrs = ["gpu_symbol_repository.h"],
     compatible_with = get_compatible_with_portable(),

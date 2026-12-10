@@ -13,8 +13,8 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#ifndef XLA_SERVICE_GPU_METRICS_H_
-#define XLA_SERVICE_GPU_METRICS_H_
+#ifndef XLA_BACKENDS_GPU_CORE_METRICS_H_
+#define XLA_BACKENDS_GPU_CORE_METRICS_H_
 
 #include <cstdint>
 
@@ -50,4 +50,4 @@ void RecordXlaDeviceBinarySize(int64_t size);
 
 }  // namespace xla
 
-#endif  // XLA_SERVICE_GPU_METRICS_H_
+#endif  // XLA_BACKENDS_GPU_CORE_METRICS_H_
