@@ -170,6 +170,19 @@ class SharedBatchScheduler
     // requested.
     bool use_global_scheduler = false;
 
+    // If non-empty, Create() will return the instance shared by all callers
+    // that pass the same key, creating it on first use. The options of the
+    // creating call are used, except that `num_batch_threads` and
+    // `num_warmup_batch_threads` grow to the largest values requested.
+    // Create() fails with InvalidArgument if `rank_queues` or `env` differs
+    // from that of the existing instance, or if `use_global_scheduler` is also
+    // set. The `env` must outlive every caller and queue that uses the key.
+    // Unlike the global scheduler, the instance is kept alive only by caller
+    // references and live or draining queues; once all callers and queues have
+    // released it, a subsequent Create() with the same key creates a new
+    // instance (even if the previous destructor is still joining its threads).
+    std::string shared_scheduler_key;
+
     // The startup delay for the batch threads. Useful for testing.
     int64_t batch_threads_startup_delay_micros = 0;
   };
@@ -285,6 +298,15 @@ class SharedBatchScheduler
     // See the documentation for kPadUpPolicy for details.
     std::string batch_padding_policy = std::string(kPadUpPolicy);
 
+    // If positive, the queue declines to schedule a batch while this many of
+    // its batches are being processed by batch threads. Batches processed by
+    // warmup threads do not count towards the limit (when
+    // `num_warmup_batch_threads` is 0, warmup tasks run on batch threads and
+    // do count). If zero, the number of batches being processed is limited only
+    // by the number of batch threads. Negative values are rejected with
+    // InvalidArgument at queue creation time.
+    int max_in_flight_batches = 0;
+
     // A pointer to a ModelBatchStats instance for this model. To be used for
     // cost-based padding policy selection.
     //
@@ -387,6 +409,16 @@ class SharedBatchScheduler
       const QueueOptions& options, ProcessBatchCallback process_batch_callback,
       std::unique_ptr<BatchScheduler<TaskType>>* queue);
 
+  // Called by `Create` when `options.shared_scheduler_key` is non-empty. Sets
+  // `scheduler` to the scheduler of the key, creating it if there is none.
+  // Returns InvalidArgument, leaving `scheduler` unchanged, if the scheduler
+  // exists with a different `rank_queues` or `env`.
+  static absl::Status GetOrCreateSharedScheduler(
+      const Options& options,
+      std::shared_ptr<SharedBatchScheduler<TaskType>>* scheduler);
+
+  // Grows `batch_threads_` and `warmup_threads_` up to the counts specified in
+  // `options` if they exceed the current thread pool sizes.
   void MaybeGrowThreads(const Options& options);
 
   static bool BatchExists(const BatchTaskUniquePtr& batch_to_process);
@@ -1008,6 +1040,9 @@ class Queue {
   void ProcessBatch(std::unique_ptr<Batch<TaskType>> batch,
                     std::vector<std::unique_ptr<TaskType>> padding_task);
 
+  // Processes a batch that has been returned earlier by ScheduleWarmupBatch().
+  void ProcessWarmupBatch(std::unique_ptr<Batch<TaskType>> batch);
+
   // Determines whether the queue is empty, i.e. has no tasks waiting or being
   // processed.
   bool IsEmpty() const;
@@ -1048,6 +1083,18 @@ class Queue {
   // empty.
   void NotifyIfEmpty() TF_EXCLUSIVE_LOCKS_REQUIRED(mu_);
 
+  // Returns true iff `max_in_flight_batches` is set and this queue already has
+  // that many batches being processed by batch threads.
+  bool IsAtInFlightBatchLimit() const TF_EXCLUSIVE_LOCKS_REQUIRED(mu_) {
+    return options_.max_in_flight_batches > 0 &&
+           num_batches_being_processed_ >= options_.max_in_flight_batches;
+  }
+
+  // Invokes `process_batch_callback_` on `batch`.
+  void InvokeProcessBatchCallback(
+      std::unique_ptr<Batch<TaskType>> batch,
+      std::vector<std::unique_ptr<TaskType>> padding_task);
+
   // Returns true iff the task is a low priority task based on the queue option.
   bool IsLowPriorityTask(std::unique_ptr<TaskType>* task);
 
@@ -1074,9 +1121,11 @@ class Queue {
       std::vector<std::unique_ptr<TaskType>>* output_tasks)
       TF_EXCLUSIVE_LOCKS_REQUIRED(mu_);
 
-  // Determines whether the open batch residing at the back of
-  // 'high_priority_batches_' is currently schedulable.
-  bool IsOpenBatchSchedulable() const TF_EXCLUSIVE_LOCKS_REQUIRED(mu_);
+  // Returns whether PeekBatchPriorityImpl() returns a priority: the queue is
+  // below `max_in_flight_batches`, and either the priority-aware queue is
+  // schedulable or a legacy closed/open batch is schedulable. Does not cover
+  // standalone low-priority batches from ScheduleLowPriorityBatch().
+  bool HasSchedulableBatch() const TF_EXCLUSIVE_LOCKS_REQUIRED(mu_);
 
   std::optional<BatchPriorityKey> PeekBatchPriorityImpl() const
       TF_EXCLUSIVE_LOCKS_REQUIRED(mu_);
@@ -1144,8 +1193,8 @@ class Queue {
   // `GetMaxExecutionBatchSize` for more details on what it means.
   const size_t max_execution_batch_size_;
 
-  // A callback invoked to processes a batch of work units. Always invoked
-  // from a batch thread.
+  // A callback invoked to process a batch of work units. Always invoked from
+  // a batch or warmup thread.
   ProcessBatchCallback process_batch_callback_;
 
   // A callback invoked to notify the scheduler that a new batch has become
@@ -1198,6 +1247,11 @@ class Queue {
   // Incremented in ScheduleBatch() and decremented in ProcessBatch().
   int num_batches_being_processed_ TF_GUARDED_BY(mu_) = 0;
 
+  // The number of batches currently being processed by warmup threads.
+  // Incremented in ScheduleWarmupBatch() and decremented in
+  // ProcessWarmupBatch().
+  int num_warmup_batches_being_processed_ TF_GUARDED_BY(mu_) = 0;
+
   // Used by CloseAndWaitUntilEmpty() to wait until the queue is empty, for
   // the case in which the queue is not empty when CloseAndWaitUntilEmpty()
   // starts. NotifyIfEmpty() notifies and resets it once the queue is empty.
@@ -1249,6 +1303,13 @@ absl::Status SharedBatchScheduler<TaskType>::Create(
                                    options.num_batch_threads);
   }
 
+  if (options.use_global_scheduler && !options.shared_scheduler_key.empty()) {
+    return absl::InvalidArgumentError(absl::StrFormat(
+        "use_global_scheduler and shared_scheduler_key must not both be set; "
+        "shared_scheduler_key was '%s'",
+        options.shared_scheduler_key));
+  }
+
   if (options.use_global_scheduler) {
     static std::shared_ptr<SharedBatchScheduler<TaskType>>* global_scheduler =
         [&]() {
@@ -1260,7 +1321,63 @@ absl::Status SharedBatchScheduler<TaskType>::Create(
     return absl::OkStatus();
   }
 
+  if (!options.shared_scheduler_key.empty()) {
+    return GetOrCreateSharedScheduler(options, scheduler);
+  }
+
   scheduler->reset(new SharedBatchScheduler<TaskType>(options));
+  return absl::OkStatus();
+}
+
+template <typename TaskType>
+absl::Status SharedBatchScheduler<TaskType>::GetOrCreateSharedScheduler(
+    const Options& options,
+    std::shared_ptr<SharedBatchScheduler<TaskType>>* scheduler) {
+  // The registry holds only weak references, so a shared scheduler is
+  // destroyed (joining its threads) when its last user releases it, and never
+  // while `registry->mu` is held.
+  struct Registry {
+    mutex mu;
+    absl::flat_hash_map<std::string,
+                        std::weak_ptr<SharedBatchScheduler<TaskType>>>
+        schedulers TF_GUARDED_BY(mu);
+  };
+  static auto* registry = new Registry();
+
+  std::shared_ptr<SharedBatchScheduler<TaskType>> shared_scheduler;
+  bool created = false;
+  {
+    mutex_lock l(registry->mu);
+    absl::erase_if(registry->schedulers,
+                   [](const auto& entry) { return entry.second.expired(); });
+    std::weak_ptr<SharedBatchScheduler<TaskType>>& entry =
+        registry->schedulers[options.shared_scheduler_key];
+    shared_scheduler = entry.lock();
+    if (shared_scheduler == nullptr) {
+      shared_scheduler.reset(new SharedBatchScheduler<TaskType>(options));
+      entry = shared_scheduler;
+      created = true;
+    }
+  }
+  if (!created) {
+    // The existing scheduler keeps its options, so a caller that needs other
+    // ones cannot share it.
+    if (options.rank_queues != shared_scheduler->options_.rank_queues) {
+      return absl::InvalidArgumentError(absl::StrFormat(
+          "Shared batch scheduler '%s' already exists with rank_queues=%s; "
+          "rank_queues was %s",
+          options.shared_scheduler_key,
+          shared_scheduler->options_.rank_queues ? "true" : "false",
+          options.rank_queues ? "true" : "false"));
+    }
+    if (options.env != shared_scheduler->options_.env) {
+      return absl::InvalidArgumentError(absl::StrFormat(
+          "Shared batch scheduler '%s' already exists with a different env",
+          options.shared_scheduler_key));
+    }
+    shared_scheduler->MaybeGrowThreads(options);
+  }
+  *scheduler = std::move(shared_scheduler);
   return absl::OkStatus();
 }
 
@@ -1279,7 +1396,8 @@ SharedBatchScheduler<TaskType>::~SharedBatchScheduler() {
     options_.env->SleepForMicroseconds(kSleepTimeMicros);
   }
   // Delete the batch threads before allowing state the threads may access (e.g.
-  // 'mu_') to be deleted.
+  // 'mu_') to be deleted. The threads are moved out under the lock and joined
+  // outside it, since they acquire 'mu_'.
   std::vector<std::unique_ptr<PeriodicFunction>> batch_threads;
   std::vector<std::unique_ptr<PeriodicFunction>> warmup_threads;
   {
@@ -1338,6 +1456,11 @@ absl::Status SharedBatchScheduler<TaskType>::AddQueueAfterRewritingOptions(
     return errors::InvalidArgument(
         "max_enqueued_batches must be positive; was ",
         options.max_enqueued_batches);
+  }
+  if (options.max_in_flight_batches < 0) {
+    return absl::InvalidArgumentError(
+        absl::StrFormat("max_in_flight_batches must be non-negative; was %d",
+                        options.max_in_flight_batches));
   }
 
   if (options.enable_large_batch_splitting &&
@@ -1407,20 +1530,19 @@ absl::Status SharedBatchScheduler<TaskType>::AddQueueAfterRewritingOptions(
     mutex_lock l(mu_);
     warmup_scheduler_cv_.notify_one();
   };
-  bool enable_warmup_queue = false;
-  {
-    mutex_lock l(mu_);
-    enable_warmup_queue = !warmup_threads_.empty();
-  }
   auto internal_queue =
       std::unique_ptr<internal::Queue<TaskType>>(new internal::Queue<TaskType>(
-          options, options_.env, enable_warmup_queue, process_batch_callback,
-          schedulable_batch_callback, schedulable_warmup_batch_callback));
+          options, options_.env, /*enable_warmup_queue=*/false,
+          process_batch_callback, schedulable_batch_callback,
+          schedulable_warmup_batch_callback));
   auto handle = std::unique_ptr<BatchScheduler<TaskType>>(
       new internal::QueueHandle<TaskType>(this->shared_from_this(),
                                           internal_queue.get()));
   {
     mutex_lock l(mu_);
+    if (!warmup_threads_.empty()) {
+      internal_queue->EnableWarmupQueue();
+    }
     queues_.push_back(std::move(internal_queue));
     if (next_queue_to_schedule_ == queues_.end()) {
       next_queue_to_schedule_ = queues_.begin();
@@ -1439,28 +1561,39 @@ SharedBatchScheduler<TaskType>::SharedBatchScheduler(const Options& options)
 template <typename TaskType>
 void SharedBatchScheduler<TaskType>::MaybeGrowThreads(const Options& options) {
   mutex_lock l(mu_);
+  const size_t old_num_batch_threads = batch_threads_.size();
+  const size_t old_num_warmup_threads = warmup_threads_.size();
   PeriodicFunction::Options periodic_fn_options;
   periodic_fn_options.thread_name_prefix =
       strings::StrCat(options_.thread_pool_name, "_");
   periodic_fn_options.startup_delay_micros =
       options_.batch_threads_startup_delay_micros;
   periodic_fn_options.env = options_.env;
-  // MaybeGrowThreads() may be called multiple times for the global scheduler;
-  // start from the current pool size so only additional threads are spawned.
-  for (int i = batch_threads_.size(); i < options.num_batch_threads; ++i) {
+  // MaybeGrowThreads() may be called multiple times for global or keyed
+  // schedulers; start from the current pool size so only additional threads are
+  // spawned.
+  for (int i = static_cast<int>(old_num_batch_threads);
+       i < options.num_batch_threads; ++i) {
     auto thread = std::make_unique<PeriodicFunction>(
         [this] { this->ThreadLogic(); },
         0 /* function invocation interval time */, periodic_fn_options);
     batch_threads_.push_back(std::move(thread));
   }
-  const int old_num_warmup_threads = warmup_threads_.size();
   int num_warmup_batch_threads =
       std::min(options.num_warmup_batch_threads, port::MaxParallelism());
-  for (int i = old_num_warmup_threads; i < num_warmup_batch_threads; ++i) {
+  for (int i = static_cast<int>(old_num_warmup_threads);
+       i < num_warmup_batch_threads; ++i) {
     auto thread = std::make_unique<PeriodicFunction>(
         [this] { this->WarmupThreadLogic(); },
         0 /* function invocation interval time */, periodic_fn_options);
     warmup_threads_.push_back(std::move(thread));
+  }
+  if (!options_.shared_scheduler_key.empty() &&
+      (batch_threads_.size() > old_num_batch_threads ||
+       warmup_threads_.size() > old_num_warmup_threads)) {
+    LOG(INFO) << "Shared batch scheduler '" << options_.shared_scheduler_key
+              << "' now has " << batch_threads_.size() << " batch threads and "
+              << warmup_threads_.size() << " warmup threads.";
   }
   if (old_num_warmup_threads == 0 && !warmup_threads_.empty()) {
     for (auto& queue : queues_) {
@@ -1489,10 +1622,12 @@ void SharedBatchScheduler<TaskType>::GetNextWorkItem_Locked(
        ++num_queues_tried) {
     DCHECK(next_queue_to_schedule_ != queues_.end());
 
-    // If a closed queue responds to ScheduleBatch() with nullptr, the queue
-    // will never yield any further batches so we can drop it. To avoid a
-    // race, we take a snapshot of the queue's closedness state *before*
-    // calling ScheduleBatch().
+    // If a closed queue has no batch to schedule and is empty, it will never
+    // yield any further batches so we can drop it. (A closed queue at its
+    // `max_in_flight_batches` limit also has no batch to schedule, but it is
+    // not empty while its batches are being processed.) To avoid a race, we
+    // take a snapshot of the queue's closedness state *before* calling
+    // ScheduleBatch().
     const bool queue_closed = (*next_queue_to_schedule_)->closed();
 
     bool queue_has_work = false;
@@ -1590,8 +1725,7 @@ void SharedBatchScheduler<TaskType>::WarmupThreadLogic() {
     }
   }
 
-  queue_for_batch->ProcessBatch(std::move(batch_to_process),
-                                /*padding_task=*/{});
+  queue_for_batch->ProcessWarmupBatch(std::move(batch_to_process));
 }
 
 namespace internal {
@@ -1814,20 +1948,16 @@ absl::Status Queue<TaskType>::Schedule(std::unique_ptr<TaskType>* task) {
       }
       warmup_tasks_.AddTask(std::move(*task), env_->NowMicros());
       notify_of_schedulable_warmup_batch = true;
-    } else if (options_.enable_priority_aware_batch_scheduler) {
-      if ((*task)->size() > options_.input_batch_size_limit) {
-        return absl::InvalidArgumentError(absl::StrFormat(
-            "Task size %d is larger than maximum input batch size %d",
-            (*task)->size(), options_.input_batch_size_limit));
-      }
-      TF_RETURN_IF_ERROR(
-          tasks_priority_queue_.AddTask(task, env_->NowMicros()));
-      if (!schedulable_batch_ && IsOpenBatchSchedulable()) {
-        schedulable_batch_ = true;
-        notify_of_schedulable_batch = true;
-      }
     } else {
-      if (IsLowPriorityTask(task)) {
+      if (options_.enable_priority_aware_batch_scheduler) {
+        if ((*task)->size() > options_.input_batch_size_limit) {
+          return absl::InvalidArgumentError(absl::StrFormat(
+              "Task size %d is larger than maximum input batch size %d",
+              (*task)->size(), options_.input_batch_size_limit));
+        }
+        TF_RETURN_IF_ERROR(
+            tasks_priority_queue_.AddTask(task, env_->NowMicros()));
+      } else if (IsLowPriorityTask(task)) {
         // Insert the task to the low priority task queue instead of the high
         // priority batch queue below.
         TF_RETURN_IF_ERROR(ValidateLowPriorityTaskQueueCapacity(**task));
@@ -1837,12 +1967,10 @@ absl::Status Queue<TaskType>::Schedule(std::unique_ptr<TaskType>* task) {
       }
 
       // Check if the batch queue has a schedulable batch and mark it
-      // schedulable if it not already marked.
-      if (!schedulable_batch_) {
-        if (GetBatches().size() > 1 || IsOpenBatchSchedulable()) {
-          schedulable_batch_ = true;
-          notify_of_schedulable_batch = true;
-        }
+      // schedulable if it is not already marked.
+      if (!schedulable_batch_ && HasSchedulableBatch()) {
+        schedulable_batch_ = true;
+        notify_of_schedulable_batch = true;
       }
     }
   }
@@ -2003,13 +2131,20 @@ Queue<TaskType>::ScheduleBatch() {
   {
     mutex_lock l(mu_);
 
+    if (IsAtInFlightBatchLimit()) {
+      // ProcessBatch() notifies the scheduler once a batch finishes, if this
+      // queue still has a schedulable batch.
+      schedulable_batch_ = false;
+      return nullptr;
+    }
+
     if (options_.enable_priority_aware_batch_scheduler) {
       batch_to_schedule = tasks_priority_queue_.ScheduleBatch();
     } else {
       std::deque<std::unique_ptr<Batch<TaskType>>>& batches = GetBatches();
 
       // Consider closing the open batch at this time, to schedule it.
-      if (batches.size() == 1 && IsOpenBatchSchedulable()) {
+      if (batches.size() == 1 && HasSchedulableBatch()) {
         // Just in time merging of low priority tasks into the open batch.
         PadOpenBatchWithLowPriorityTasks();
         // Support BatchPaddingPolicy::kBatchDown and
@@ -2128,7 +2263,7 @@ Queue<TaskType>::GetLowPriorityTasksForPadding(size_t batch_size) {
 }
 
 template <typename TaskType>
-void Queue<TaskType>::ProcessBatch(
+void Queue<TaskType>::InvokeProcessBatchCallback(
     std::unique_ptr<Batch<TaskType>> batch,
     std::vector<std::unique_ptr<TaskType>> padding_task) {
   tsl::profiler::TraceMeConsumer trace_me(
@@ -2148,12 +2283,45 @@ void Queue<TaskType>::ProcessBatch(
     std::get<ProcessBatchCallbackWithPaddingTasks>(process_batch_callback_)(
         std::move(batch), std::move(padding_task));
   }
+}
 
+template <typename TaskType>
+void Queue<TaskType>::ProcessBatch(
+    std::unique_ptr<Batch<TaskType>> batch,
+    std::vector<std::unique_ptr<TaskType>> padding_task) {
+  InvokeProcessBatchCallback(std::move(batch), std::move(padding_task));
+
+  // Copied under the lock so that this queue, which may be deleted once the
+  // lock is released, is not accessed afterwards.
+  SchedulableBatchCallback schedulable_batch_callback;
   {
     mutex_lock l(mu_);
+    const bool was_at_in_flight_batch_limit = IsAtInFlightBatchLimit();
     --num_batches_being_processed_;
+    // While at its in-flight batch limit, the queue reports no schedulable
+    // batch, so newly enqueued tasks did not notify the scheduler. Notify it
+    // now that the queue can schedule a batch again.
+    if (was_at_in_flight_batch_limit) {
+      schedulable_batch_ = HasSchedulableBatch();
+      if (schedulable_batch_) {
+        schedulable_batch_callback = schedulable_batch_callback_;
+      }
+    }
     NotifyIfEmpty();
   }
+  if (schedulable_batch_callback) {
+    schedulable_batch_callback();
+  }
+}
+
+template <typename TaskType>
+void Queue<TaskType>::ProcessWarmupBatch(
+    std::unique_ptr<Batch<TaskType>> batch) {
+  InvokeProcessBatchCallback(std::move(batch), /*padding_task=*/{});
+
+  mutex_lock l(mu_);
+  --num_warmup_batches_being_processed_;
+  NotifyIfEmpty();
 }
 
 template <typename TaskType>
@@ -2181,11 +2349,13 @@ void Queue<TaskType>::CloseAndWaitUntilEmpty() {
 template <typename TaskType>
 bool Queue<TaskType>::IsEmptyInternal() const {
   if (options_.enable_priority_aware_batch_scheduler) {
-    return num_batches_being_processed_ == 0 && tasks_priority_queue_.empty() &&
-           warmup_tasks_.empty();
+    return num_batches_being_processed_ == 0 &&
+           num_warmup_batches_being_processed_ == 0 &&
+           tasks_priority_queue_.empty() && warmup_tasks_.empty();
   }
   const std::deque<std::unique_ptr<Batch<TaskType>>>& batches = GetBatches();
-  return num_batches_being_processed_ == 0 && batches.size() == 1 &&
+  return num_batches_being_processed_ == 0 &&
+         num_warmup_batches_being_processed_ == 0 && batches.size() == 1 &&
          batches.back()->empty() && low_priority_tasks_.empty() &&
          warmup_tasks_.empty();
 }
@@ -2218,7 +2388,7 @@ absl::Status Queue<TaskType>::SplitInputBatchIntoSubtasks(
 }
 
 template <typename TaskType>
-bool Queue<TaskType>::IsOpenBatchSchedulable() const {
+bool Queue<TaskType>::HasSchedulableBatch() const {
   return PeekBatchPriorityImpl().has_value();
 }
 
@@ -2234,6 +2404,9 @@ Queue<TaskType>::PeekBatchPriority() const {
 template <typename TaskType>
 std::optional<typename Queue<TaskType>::BatchPriorityKey>
 Queue<TaskType>::PeekBatchPriorityImpl() const {
+  if (IsAtInFlightBatchLimit()) {
+    return std::nullopt;
+  }
   if (options_.enable_priority_aware_batch_scheduler) {
     if (!tasks_priority_queue_.IsSchedulable()) {
       return std::nullopt;
@@ -2343,7 +2516,7 @@ std::unique_ptr<Batch<TaskType>> Queue<TaskType>::ScheduleWarmupBatch() {
     batch_to_schedule = std::make_unique<Batch<TaskType>>();
     batch_to_schedule->AddTask(std::move(task), env_->NowMicros());
     batch_to_schedule->Close();
-    ++num_batches_being_processed_;
+    ++num_warmup_batches_being_processed_;
   }
   return batch_to_schedule;
 }
