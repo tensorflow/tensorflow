@@ -31,11 +31,11 @@ limitations under the License.
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
 #include "Eigen/Core"
+#include "xla/backends/gpu/libraries/cudnn/cudnn_support_utils.h"
 #include "xla/backends/gpu/runtime/gpu_conv_runner.pb.h"
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/service/gpu/backend_configs.pb.h"
 #include "xla/service/gpu/cublas_cudnn.h"
-#include "xla/service/gpu/stream_executor_util.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
 #include "xla/stream_executor/device_address.h"
@@ -60,6 +60,122 @@ using se::dnn::DataLayout;
 using se::dnn::DimIndex;
 using se::dnn::FilterDescriptor;
 using se::dnn::FilterLayout;
+
+absl::StatusOr<std::tuple<DataLayout, FilterLayout, DataLayout>>
+XlaConvShapesToStreamExecutorLayouts(const ConvolutionDimensionNumbers& dnums,
+                                     const Shape& input, const Shape& filter,
+                                     const Shape& output) {
+  CHECK(input.has_layout());
+  CHECK(filter.has_layout());
+  CHECK(output.has_layout());
+
+  Layout nchw_input, nchw_filter, nchw_output;
+  std::tie(nchw_input, nchw_filter, nchw_output) =
+      StreamExecutorConvLayoutsToXlaLayouts(dnums, DataLayout::kBatchDepthYX,
+                                            FilterLayout::kOutputInputYX,
+                                            DataLayout::kBatchDepthYX)
+          .value();
+
+  // NCHW4 and NCHW32 have the same Layout; we disambiguate them below.
+  Layout nchw_vect_input, nchw_vect_filter, nchw_vect_output;
+  std::tie(nchw_vect_input, nchw_vect_filter, nchw_vect_output) =
+      StreamExecutorConvLayoutsToXlaLayouts(dnums, DataLayout::kBatchDepthYX4,
+                                            FilterLayout::kOutputInputYX4,
+                                            DataLayout::kBatchDepthYX4)
+          .value();
+
+  Layout nhwc_input, nhwc_filter, nhwc_output;
+  std::tie(nhwc_input, nhwc_filter, nhwc_output) =
+      StreamExecutorConvLayoutsToXlaLayouts(dnums, DataLayout::kBatchYXDepth,
+                                            FilterLayout::kOutputYXInput,
+                                            DataLayout::kBatchYXDepth)
+          .value();
+
+  constexpr auto layout_equal = [](const Layout& a, const Layout& b) {
+    return Layout::Equal().IgnoreMemorySpace()(a, b);
+  };
+
+  DataLayout input_layout;
+  if (layout_equal(input.layout(), nchw_input)) {
+    input_layout = DataLayout::kBatchDepthYX;
+  } else if (layout_equal(input.layout(), nchw_vect_input)) {
+    // Differentiate between VECT_4 and VECT_32 by looking at the input shape.
+    int64_t vect_size = input.dimensions(input.layout().minor_to_major(0));
+    if (vect_size == 4) {
+      input_layout = DataLayout::kBatchDepthYX4;
+    } else if (vect_size == 32) {
+      input_layout = DataLayout::kBatchDepthYX32;
+    } else {
+      return Internal(
+          "Invalid input shape %s for conv with dnums %s.  Most-minor dim "
+          "should be 4 or 32, but was %d.",
+          ShapeUtil::HumanStringWithLayout(input),
+          ConvolutionDimensionNumbersToString(dnums), vect_size);
+    }
+  } else if (layout_equal(input.layout(), nhwc_input)) {
+    input_layout = DataLayout::kBatchYXDepth;
+  } else {
+    return Internal(
+        "Invalid input layout %s for conv with dnums %s; expected one of (%s, "
+        "%s, %s)",
+        LayoutUtil::HumanString(input.layout()),
+        ConvolutionDimensionNumbersToString(dnums), nchw_input.ToString(),
+        nchw_vect_input.ToString(), nhwc_input.ToString());
+  }
+
+  FilterLayout filter_layout;
+  if (layout_equal(filter.layout(), nchw_filter)) {
+    filter_layout = FilterLayout::kOutputInputYX;
+  } else if (layout_equal(filter.layout(), nchw_vect_filter)) {
+    int64_t vect_size = filter.dimensions(filter.layout().minor_to_major(0));
+    if (vect_size == 4) {
+      filter_layout = FilterLayout::kOutputInputYX4;
+    } else if (vect_size == 32) {
+      filter_layout = FilterLayout::kOutputInputYX32;
+    } else {
+      return Internal(
+          "Invalid filter shape %s for conv with dnums %s.  Most-minor dim "
+          "should be 4 or 32, but was %d.",
+          ShapeUtil::HumanStringWithLayout(filter),
+          ConvolutionDimensionNumbersToString(dnums), vect_size);
+    }
+  } else if (layout_equal(filter.layout(), nhwc_filter)) {
+    filter_layout = FilterLayout::kOutputYXInput;
+  } else {
+    return Internal(
+        "Invalid filter layout %s for conv with dnums %s, expected one of (%s, "
+        "%s, %s)",
+        LayoutUtil::HumanString(filter.layout()),
+        ConvolutionDimensionNumbersToString(dnums), nchw_filter.ToString(),
+        nchw_vect_filter.ToString(), nhwc_filter.ToString());
+  }
+
+  DataLayout output_layout;
+  if (layout_equal(output.layout(), nchw_output)) {
+    output_layout = DataLayout::kBatchDepthYX;
+  } else if (layout_equal(output.layout(), nchw_vect_output)) {
+    int64_t vect_size = output.dimensions(output.layout().minor_to_major(0));
+    if (vect_size == 4) {
+      output_layout = DataLayout::kBatchDepthYX4;
+    } else if (vect_size == 32) {
+      output_layout = DataLayout::kBatchDepthYX32;
+    } else {
+      return Internal(
+          "Invalid output shape %s for conv with dnums %s.  Most-minor dim "
+          "should be 4 or 32, but was %d.",
+          ShapeUtil::HumanStringWithLayout(output),
+          ConvolutionDimensionNumbersToString(dnums), vect_size);
+    }
+  } else if (layout_equal(output.layout(), nhwc_output)) {
+    output_layout = DataLayout::kBatchYXDepth;
+  } else {
+    return Internal("Invalid output layout %s for conv with dnums %s",
+                    LayoutUtil::HumanString(output.layout()),
+                    ConvolutionDimensionNumbersToString(dnums));
+  }
+
+  return std::make_tuple(input_layout, filter_layout, output_layout);
+}
 
 template <typename ElementType, typename OutputType>
 absl::Status RunGpuConvUnfused(const GpuConvParams& params, se::Stream* stream,

@@ -13,69 +13,31 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#ifndef XLA_SERVICE_GPU_STREAM_EXECUTOR_UTIL_H_
-#define XLA_SERVICE_GPU_STREAM_EXECUTOR_UTIL_H_
+#ifndef XLA_BACKENDS_GPU_RUNTIME_STREAM_EXECUTOR_UTIL_H_
+#define XLA_BACKENDS_GPU_RUNTIME_STREAM_EXECUTOR_UTIL_H_
 
 #include <cstdint>
 #include <memory>
-#include <optional>
 #include <string>
-#include <tuple>
 
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/mutex.h"
 #include "absl/types/span.h"
-#include "xla/autotuning.pb.h"
 #include "xla/backends/gpu/core/launch_dimensions.h"
-#include "xla/layout.h"
-#include "xla/service/gpu/cublas_cudnn.h"
-#include "xla/service/hlo_module_config.h"
 #include "xla/stream_executor/device_address.h"
-#include "xla/stream_executor/dnn.h"
 #include "xla/stream_executor/event.h"
 #include "xla/stream_executor/kernel.h"
 #include "xla/stream_executor/kernel_args.h"
 #include "xla/stream_executor/stream.h"
 #include "xla/stream_executor/stream_executor.h"
-#include "xla/tsl/protobuf/dnn.pb.h"
 #include "xla/xla_data.pb.h"
 
 // Helper functions for interacting with StreamExecutor.
 
 namespace xla {
 namespace gpu {
-
-// Returns (input, filter, output) XLA Layout protos given the StreamExecutor
-// layouts.
-absl::StatusOr<std::tuple<Layout, Layout, Layout>>
-StreamExecutorConvLayoutsToXlaLayouts(const ConvolutionDimensionNumbers& dnums,
-                                      se::dnn::DataLayout input,
-                                      se::dnn::FilterLayout filter,
-                                      se::dnn::DataLayout output);
-
-// Returns (input, filter, output) StreamExecutor layouts given the XLA layouts.
-absl::StatusOr<
-    std::tuple<se::dnn::DataLayout, se::dnn::FilterLayout, se::dnn::DataLayout>>
-XlaConvShapesToStreamExecutorLayouts(const ConvolutionDimensionNumbers& dnums,
-                                     const Shape& input, const Shape& filter,
-                                     const Shape& output);
-
-// Finds the VECT_C dimension in input/filter/output, if present.
-//
-// A cudnn convolution may have layout NCHW_VECT_C, which means instead of
-// [N,C,H,W], the layout is [N,C/k,H,W,k] for some k (usually 4 or 32).
-//
-// ConvolutionDimensionNumbers doesn't explicitly store which is the `k`
-// dimension, because only cudnn convolutions have this feature; it's not
-// applicable elsewhere.  We find it by finding a dimension in the
-// input/filter/output shape that is *not* in dnums.
-std::tuple<std::optional<int64_t>, std::optional<int64_t>,
-           std::optional<int64_t>>
-FindVectorizedFeatureDims(const ConvolutionDimensionNumbers& dnums,
-                          const Shape& input, const Shape& filter,
-                          const Shape& output);
 
 // Generates and returns a unique lock per the provided executor.
 // Guarantees that blocks of code running for the same provided
@@ -118,31 +80,7 @@ absl::Status ExecuteKernelOnStream(
 void InitializeBuffer(se::Stream* stream, PrimitiveType buffer_type,
                       int64_t* rng_state, se::DeviceAddressBase buffer);
 
-// Converts the C++ enum `CudnnConvKind`, to the proto enum version
-// `ConvolutionKind`.
-se::dnn::ConvolutionKind CudnnConvKindToProto(CudnnConvKind kind);
-
-// Converts the proto enum `ConvolutionKind`, to the C++ enum `CudnnConvKind`.
-absl::StatusOr<CudnnConvKind> CudnnConvKindFromProto(
-    se::dnn::ConvolutionKind kind);
-
-absl::StatusOr<se::dnn::FMHAMaskKind> GetDNNFmhaMaskKindFromCudnnFmhaMaskKind(
-    CudnnfMHAMaskKind kind);
-
-absl::StatusOr<se::dnn::DataType> GetDNNDataTypeFromPrimitiveType(
-    PrimitiveType type);
-
-// Returns result with the smallest time which has not failed.
-// If deterministic output is requested, returns first (not failing) result.
-absl::StatusOr<AutotuneResult> PickBestResult(
-    absl::Span<AutotuneResult const> profile_results,
-    std::optional<absl::string_view> instr_str,
-    HloModuleConfig hlo_module_config);
-
-// Returns whether determinism is required.
-bool RequireDeterminism(const HloModuleConfig& config);
-
 }  // namespace gpu
 }  // namespace xla
 
-#endif  // XLA_SERVICE_GPU_STREAM_EXECUTOR_UTIL_H_
+#endif  // XLA_BACKENDS_GPU_RUNTIME_STREAM_EXECUTOR_UTIL_H_

@@ -17,6 +17,7 @@ limitations under the License.
 #define XLA_BACKENDS_GPU_LIBRARIES_CUDNN_CUDNN_SUPPORT_UTILS_H_
 
 #include <string>
+#include <tuple>
 
 #include "absl/base/nullability.h"
 #include "absl/status/status.h"
@@ -25,10 +26,13 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/ir/hlo_module.h"
+#include "xla/layout.h"
 #include "xla/stream_executor/dnn.h"
 #include "xla/stream_executor/semantic_version.h"
 #include "xla/stream_executor/stream_executor.h"
+#include "xla/tsl/protobuf/dnn.pb.h"
 #include "xla/xla.pb.h"
+#include "xla/xla_data.pb.h"
 
 namespace xla {
 namespace gpu {
@@ -97,6 +101,25 @@ absl::StatusOr<CudnnConvKind> GetCudnnConvKind(
 
 // Converts a CudnnConvKind value to a string.
 std::string CudnnConvKindToString(CudnnConvKind kind);
+
+// Converts the C++ enum `CudnnConvKind` to the proto enum version
+// `ConvolutionKind`.
+stream_executor::dnn::ConvolutionKind CudnnConvKindToProto(CudnnConvKind kind);
+
+// Converts the proto enum `ConvolutionKind` to the C++ enum `CudnnConvKind`.
+absl::StatusOr<CudnnConvKind> CudnnConvKindFromProto(
+    stream_executor::dnn::ConvolutionKind kind);
+
+// Returns (input, filter, output) XLA Layout protos given the StreamExecutor
+// layouts.
+absl::StatusOr<std::tuple<Layout, Layout, Layout>>
+StreamExecutorConvLayoutsToXlaLayouts(const ConvolutionDimensionNumbers& dnums,
+                                      stream_executor::dnn::DataLayout input,
+                                      stream_executor::dnn::FilterLayout filter,
+                                      stream_executor::dnn::DataLayout output);
+
+absl::StatusOr<stream_executor::dnn::DataType> GetDNNDataTypeFromPrimitiveType(
+    PrimitiveType type);
 
 // A call to cuDNN for convolution (forward, backward filter, or backward input)
 // is represented as a CustomCall HLO with a call target equal to one of these

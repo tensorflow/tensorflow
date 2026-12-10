@@ -23,6 +23,7 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include "absl/algorithm/container.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
@@ -37,7 +38,6 @@ limitations under the License.
 #include "xla/literal_util.h"
 #include "xla/primitive_util.h"
 #include "xla/service/gpu/cublas_cudnn.h"
-#include "xla/service/gpu/stream_executor_util.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
@@ -49,6 +49,55 @@ limitations under the License.
 
 namespace xla {
 namespace gpu {
+namespace {
+
+// Given unique integers D = {d0, d1, ds...}, finds the first integer less than
+// `rank` which is not in D.  If there is no such number (because all the values
+// in [0, rank) appear), returns nullopt.
+//
+// When D is the set of dimensions in a ConvolutionDimensionNumbers, this finds
+// the dimension number that corresponds to the vectorized-features dimension in
+// the convolution.
+std::optional<int64_t> FindVectorizedDim(int64_t rank, int64_t d0, int64_t d1,
+                                         absl::Span<const int64_t> ds) {
+  for (int64_t i = 0; i < rank; i++) {
+    if (i == d0 || i == d1 || absl::c_linear_search(ds, i)) {
+      continue;
+    }
+    return i;
+  }
+  return std::nullopt;
+}
+
+// Finds the VECT_C dimension in input/filter/output, if present.
+//
+// A cudnn convolution may have layout NCHW_VECT_C, which means instead of
+// [N,C,H,W], the layout is [N,C/k,H,W,k] for some k (usually 4 or 32).
+//
+// ConvolutionDimensionNumbers doesn't explicitly store which is the `k`
+// dimension, because only cudnn convolutions have this feature; it's not
+// applicable elsewhere.  We find it by finding a dimension in the
+// input/filter/output shape that is *not* in dnums.
+std::tuple<std::optional<int64_t>, std::optional<int64_t>,
+           std::optional<int64_t>>
+FindVectorizedFeatureDims(const ConvolutionDimensionNumbers& dnums,
+                          const Shape& input, const Shape& filter,
+                          const Shape& output) {
+  return {
+      FindVectorizedDim(
+          input.dimensions().size(), dnums.input_batch_dimension(),
+          dnums.input_feature_dimension(), dnums.input_spatial_dimensions()),
+      FindVectorizedDim(filter.dimensions().size(),
+                        dnums.kernel_input_feature_dimension(),
+                        dnums.kernel_output_feature_dimension(),
+                        dnums.kernel_spatial_dimensions()),
+      FindVectorizedDim(
+          output.dimensions().size(), dnums.output_batch_dimension(),
+          dnums.output_feature_dimension(), dnums.output_spatial_dimensions()),
+  };
+}
+
+}  // namespace
 
 absl::StatusOr<bool> CudnnSupportsOptimizedIntegerConvolution(
     const se::CudaComputeCapability& compute_capability,

@@ -93,6 +93,15 @@ cc_library(
 )
 
 cc_library(
+    name = "determinism",
+    srcs = ["determinism.cc"],
+    hdrs = ["determinism.h"],
+    deps = [
+        "//xla/service:hlo_module_config",
+    ],
+)
+
+cc_library(
     name = "flag_utils",
     hdrs = ["flag_utils.h"],
     deps = [

@@ -15,28 +15,89 @@ limitations under the License.
 
 #include "xla/backends/gpu/libraries/cudnn/cudnn_support_utils.h"
 
+#include <cstdint>
 #include <string>
+#include <tuple>
+#include <vector>
 
+#include "absl/algorithm/container.h"
 #include "absl/base/nullability.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
+#include "absl/types/span.h"
+#include "Eigen/Core"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_opcode.h"
+#include "xla/layout.h"
+#include "xla/layout_util.h"
 #include "xla/service/gpu/backend_configs.pb.h"
 #include "xla/stream_executor/dnn.h"
 #include "xla/stream_executor/semantic_version.h"
 #include "xla/stream_executor/stream_executor.h"
+#include "xla/tsl/protobuf/dnn.pb.h"
 #include "xla/util.h"
 #include "xla/xla.pb.h"
+#include "xla/xla_data.pb.h"
+#include "tsl/platform/ml_dtypes.h"
 
 namespace xla {
 namespace gpu {
 namespace {
 constexpr absl::string_view kCuDnnFusionKind = "__cudnn$fusion";
+
+// Returns the smallest integer >= 0 that's not in the given set of numbers.
+//
+// For example, FindMissingDnum({1, 0, 3, 4}) returns 2.
+//
+// This is useful for handling DataLayout::kBatchDepthYX4, which repesents a
+// layout [N, C/k, H, W, k] for some constant k, usually 4 or 32.
+// ConvolutionDimensionNumbers doesn't explicitly say which dimension is `k`,
+// but we can infer it by finding the first dnum that isn't otherwise mentioned
+// in the dnums.
+int64_t FindMissingDnum(absl::Span<const int64_t> vals) {
+  for (int i = 0; i < vals.size(); i++) {
+    if (!absl::c_linear_search(vals, i)) {
+      return i;
+    }
+  }
+  return vals.size();
+}
+
+absl::StatusOr<Layout> DataLayoutToXlaLayout(
+    stream_executor::dnn::DataLayout data_layout, int64_t batch_dimension,
+    int64_t feature_dimension, absl::Span<int64_t const> spatial_dimensions) {
+  std::vector<int64_t> layout;
+  switch (data_layout) {
+    case stream_executor::dnn::DataLayout::kBatchDepthYX:  // NCHW
+      layout.push_back(batch_dimension);
+      layout.push_back(feature_dimension);
+      layout.insert(layout.end(), spatial_dimensions.begin(),
+                    spatial_dimensions.end());
+      break;
+    case stream_executor::dnn::DataLayout::kBatchDepthYX4:   // NCHW_VECT_C
+    case stream_executor::dnn::DataLayout::kBatchDepthYX32:  // NCHW_VECT_C
+      layout.push_back(batch_dimension);
+      layout.push_back(feature_dimension);
+      layout.insert(layout.end(), spatial_dimensions.begin(),
+                    spatial_dimensions.end());
+      layout.push_back(FindMissingDnum(layout));
+      break;
+    case stream_executor::dnn::DataLayout::kBatchYXDepth:  // NHWC
+      layout.push_back(batch_dimension);
+      layout.insert(layout.end(), spatial_dimensions.begin(),
+                    spatial_dimensions.end());
+      layout.push_back(feature_dimension);
+      break;
+    default:
+      return Internal("Invalid layout %s",
+                      stream_executor::dnn::DataLayoutString(data_layout));
+  }
+  return LayoutUtil::MakeLayoutFromMajorToMinor(layout);
+}
 }  // namespace
 
 absl::StatusOr<stream_executor::dnn::DnnSupport* absl_nullable>
@@ -200,6 +261,119 @@ std::string CudnnConvKindToString(CudnnConvKind kind) {
     case CudnnConvKind::kForwardGraph:
       return "forward with pointwise operations";
   }
+}
+
+stream_executor::dnn::ConvolutionKind CudnnConvKindToProto(CudnnConvKind kind) {
+  switch (kind) {
+    case CudnnConvKind::kBackwardFilter:
+      return stream_executor::dnn::BACKWARD_FILTER;
+    case CudnnConvKind::kBackwardInput:
+      return stream_executor::dnn::BACKWARD_DATA;
+    case CudnnConvKind::kForward:
+      return stream_executor::dnn::FORWARD;
+    case CudnnConvKind::kForwardActivation:
+      return stream_executor::dnn::FORWARD_BIAS_ACTIVATION;
+    case CudnnConvKind::kForwardGraph:
+      return stream_executor::dnn::FORWARD_GRAPH;
+      // No default case to ensure that all cases are handled at compile time.
+  }
+}
+
+absl::StatusOr<CudnnConvKind> CudnnConvKindFromProto(
+    stream_executor::dnn::ConvolutionKind kind) {
+  switch (kind) {
+    case stream_executor::dnn::BACKWARD_FILTER:
+      return CudnnConvKind::kBackwardFilter;
+    case stream_executor::dnn::BACKWARD_DATA:
+      return CudnnConvKind::kBackwardInput;
+    case stream_executor::dnn::FORWARD:
+      return CudnnConvKind::kForward;
+    case stream_executor::dnn::FORWARD_BIAS_ACTIVATION:
+      return CudnnConvKind::kForwardActivation;
+    case stream_executor::dnn::FORWARD_GRAPH:
+      return CudnnConvKind::kForwardGraph;
+    default:
+      break;
+  }
+  return Internal("Unexpected convolution kind");
+}
+
+absl::StatusOr<std::tuple<Layout, Layout, Layout>>
+StreamExecutorConvLayoutsToXlaLayouts(const ConvolutionDimensionNumbers& dnums,
+                                      stream_executor::dnn::DataLayout input,
+                                      stream_executor::dnn::FilterLayout filter,
+                                      stream_executor::dnn::DataLayout output) {
+  ABSL_ASSIGN_OR_RETURN(Layout input_layout,
+                   DataLayoutToXlaLayout(input, dnums.input_batch_dimension(),
+                                         dnums.input_feature_dimension(),
+                                         dnums.input_spatial_dimensions()));
+  ABSL_ASSIGN_OR_RETURN(Layout output_layout,
+                   DataLayoutToXlaLayout(output, dnums.output_batch_dimension(),
+                                         dnums.output_feature_dimension(),
+                                         dnums.output_spatial_dimensions()));
+
+  std::vector<int64_t> filter_layout;
+  switch (filter) {
+    case stream_executor::dnn::FilterLayout::kOutputInputYX:  // OIHW
+      filter_layout.push_back(dnums.kernel_output_feature_dimension());
+      filter_layout.push_back(dnums.kernel_input_feature_dimension());
+      filter_layout.insert(filter_layout.end(),
+                           dnums.kernel_spatial_dimensions().begin(),
+                           dnums.kernel_spatial_dimensions().end());
+      break;
+    case stream_executor::dnn::FilterLayout::kOutputInputYX4:  // OIHW_VECT_C
+      filter_layout.push_back(dnums.kernel_output_feature_dimension());
+      filter_layout.push_back(dnums.kernel_input_feature_dimension());
+      filter_layout.insert(filter_layout.end(),
+                           dnums.kernel_spatial_dimensions().begin(),
+                           dnums.kernel_spatial_dimensions().end());
+      filter_layout.push_back(FindMissingDnum(filter_layout));
+      break;
+    case stream_executor::dnn::FilterLayout::kOutputYXInput:  // OHWI
+      filter_layout.push_back(dnums.kernel_output_feature_dimension());
+      filter_layout.insert(filter_layout.end(),
+                           dnums.kernel_spatial_dimensions().begin(),
+                           dnums.kernel_spatial_dimensions().end());
+      filter_layout.push_back(dnums.kernel_input_feature_dimension());
+      break;
+    default:
+      return Internal("Invalid filter layout %s for conv with dnums %s,",
+                      stream_executor::dnn::FilterLayoutString(filter),
+                      ConvolutionDimensionNumbersToString(dnums));
+  }
+
+  return std::make_tuple(input_layout,
+                         LayoutUtil::MakeLayoutFromMajorToMinor(filter_layout),
+                         output_layout);
+}
+
+absl::StatusOr<stream_executor::dnn::DataType> GetDNNDataTypeFromPrimitiveType(
+    PrimitiveType type) {
+  switch (type) {
+    case F16:
+      return stream_executor::dnn::ToDataType<Eigen::half>::value;
+    case F32:
+      return stream_executor::dnn::ToDataType<float>::value;
+    case F64:
+      return stream_executor::dnn::ToDataType<double>::value;
+    case S8:
+      return stream_executor::dnn::ToDataType<int8_t>::value;
+    case S32:
+      return stream_executor::dnn::ToDataType<int32_t>::value;
+    case BF16:
+      return stream_executor::dnn::ToDataType<Eigen::bfloat16>::value;
+    case F8E4M3FN:
+      return stream_executor::dnn::ToDataType<tsl::float8_e4m3fn>::value;
+    case F8E5M2:
+      return stream_executor::dnn::ToDataType<tsl::float8_e5m2>::value;
+    case F4E2M1FN:
+      return stream_executor::dnn::ToDataType<tsl::float4_e2m1fn>::value;
+    case F8E8M0FNU:
+      return stream_executor::dnn::ToDataType<tsl::float8_e8m0fnu>::value;
+    default:
+      break;
+  }
+  return Internal("Unsupported datatype");
 }
 
 absl::StatusOr<CudnnfMHAKind> GetCudnnfMHAKind(

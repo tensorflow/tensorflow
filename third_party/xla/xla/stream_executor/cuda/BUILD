@@ -687,8 +687,8 @@ cc_library(
     ],
     deps = [
         "//xla:xla_data_proto_cc",
+        "//xla/backends/gpu/libraries/cudnn:cudnn_support_utils",
         "//xla/hlo/ir:hlo",
-        "//xla/service/gpu:stream_executor_util",
         "//xla/stream_executor:dnn",
         "//xla/tsl/protobuf:dnn_proto_cc",
         "@com_google_absl//absl/container:flat_hash_map",
@@ -2137,7 +2137,7 @@ xla_test(
         ":cuda_platform_id",
         ":cuda_stream",
         "//xla/backends/gpu/core:launch_dimensions",
-        "//xla/service/gpu:stream_executor_util",
+        "//xla/backends/gpu/runtime:stream_executor_util",
         "//xla/stream_executor:kernel",
         "//xla/stream_executor:platform",
         "//xla/stream_executor:platform_manager",

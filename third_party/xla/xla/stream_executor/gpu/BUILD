@@ -412,7 +412,7 @@ cc_library(
         ":gpu_kernel_registry",
         ":redzone_allocator_kernel",
         "//xla:shape_util",
-        "//xla/service/gpu:stream_executor_util",
+        "//xla/backends/gpu/runtime:stream_executor_util",
         "//xla/stream_executor:device_address",
         "//xla/stream_executor:device_address_allocator",
         "//xla/stream_executor:device_address_handle",

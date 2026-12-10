@@ -327,8 +327,8 @@ cc_library(
         "//xla/backends/gpu:gpu_compiler",
         "//xla/backends/gpu/runtime:gpu_executable",
         "//xla/backends/gpu/runtime:gpu_executable_buffer_allocator",
+        "//xla/backends/gpu/runtime:stream_executor_util",
         "//xla/backends/gpu/runtime:thunk_executor",
-        "//xla/service/gpu:stream_executor_util",
     ]) + if_cuda([
         # keep sorted
         "//xla/stream_executor/cuda:cuda_compute_capability",
@@ -339,8 +339,8 @@ cc_library(
         "//xla/backends/gpu:gpu_compiler",
         "//xla/backends/gpu/runtime:gpu_executable",
         "//xla/backends/gpu/runtime:gpu_executable_buffer_allocator",
+        "//xla/backends/gpu/runtime:stream_executor_util",
         "//xla/backends/gpu/runtime:thunk_executor",
-        "//xla/service/gpu:stream_executor_util",
         "@local_config_sycl//sycl:sycl_headers",
     ]),
 )
@@ -1263,6 +1263,7 @@ xla_test(
     deps = [
         "//xla/backends/gpu/core:launch_dimensions",
         "//xla/backends/gpu/ffi",
+        "//xla/backends/gpu/runtime:stream_executor_util",
         "//xla/ffi",
         "//xla/hlo/builder:xla_computation",
         "//xla/hlo/ir:hlo",
@@ -1272,7 +1273,6 @@ xla_test(
         "//xla/pjrt/plugin/xla_gpu:xla_gpu_client_options",
         "//xla/pjrt/plugin/xla_gpu:xla_gpu_pjrt_client",
         "//xla/service:hlo_module_config",
-        "//xla/service/gpu:stream_executor_util",
         "//xla/stream_executor:kernel",
         "//xla/stream_executor:stream",
         "//xla/tsl/lib/core:status_test_util",
