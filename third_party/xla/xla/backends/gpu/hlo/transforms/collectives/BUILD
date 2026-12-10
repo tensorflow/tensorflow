@@ -989,3 +989,41 @@ xla_cc_test(
         "@com_google_googletest//:gtest_main",
     ],
 )
+
+cc_library(
+    name = "collective_to_peer_ops_rewriter",
+    srcs = ["collective_to_peer_ops_rewriter.cc"],
+    hdrs = ["collective_to_peer_ops_rewriter.h"],
+    deps = [
+        ":collective_ops_utils",
+        "//xla:shape_util",
+        "//xla:xla_data_proto_cc",
+        "//xla/codegen/xtile:peer_ops",
+        "//xla/codegen/xtile:xtile_config_proto_cc",
+        "//xla/hlo/ir:hlo",
+        "@com_google_absl//absl/algorithm:container",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/types:span",
+    ],
+)
+
+xla_cc_test(
+    name = "collective_to_peer_ops_rewriter_test",
+    srcs = ["collective_to_peer_ops_rewriter_test.cc"],
+    deps = [
+        ":collective_to_peer_ops_rewriter",
+        "//xla:xla_data_proto_cc",
+        "//xla/codegen/xtile:peer_ops",
+        "//xla/codegen/xtile:xtile_config_proto_cc",
+        "//xla/hlo/ir:hlo",
+        "//xla/hlo/testlib:filecheck",
+        "//xla/hlo/testlib:hlo_hardware_independent_test_base",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
