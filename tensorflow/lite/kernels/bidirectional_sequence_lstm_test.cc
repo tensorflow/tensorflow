@@ -14,7 +14,9 @@ limitations under the License.
 ==============================================================================*/
 // Unit test for TFLite Bidirectional LSTM op.
 
+#include <array>
 #include <cstdint>
+#include <optional>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -30,6 +32,13 @@ namespace {
 
 using ::testing::ElementsAreArray;
 
+struct AuxInputTensorTypes {
+  TensorType aux_input = TensorType_FLOAT32;
+  // Optional per-gate overrides in order: fw_{input,forget,cell,output},
+  // bw_{input,forget,cell,output}. std::nullopt uses the model's weight_type.
+  std::array<std::optional<TensorType>, 8> aux_weight_types;
+};
+
 class BidirectionalLSTMOpModel : public SingleOpModel {
  public:
   BidirectionalLSTMOpModel(int n_batch, int n_input, int n_cell, int n_output,
@@ -40,7 +49,9 @@ class BidirectionalLSTMOpModel : public SingleOpModel {
                            bool quantize_weights, bool time_major,
                            const std::vector<std::vector<int>>& input_shapes,
                            bool asymmetric_quantize_inputs = false,
-                           bool use_aux_input_weights = true)
+                           bool use_aux_input_weights = true,
+                           const AuxInputTensorTypes& aux_types = {},
+                           bool allocate_and_delegate = true)
       : n_batch_(n_batch),
         n_input_(n_input),
         n_fw_cell_(n_cell),
@@ -182,16 +193,19 @@ class BidirectionalLSTMOpModel : public SingleOpModel {
     }
 
     if (use_aux_input) {
-      aux_input_ = AddInput(TensorType_FLOAT32);
+      aux_input_ = AddInput(aux_types.aux_input);
       if (use_aux_input_weights) {
-        fw_aux_input_to_input_weights_ = AddInput(weight_type);
-        fw_aux_input_to_forget_weights_ = AddInput(weight_type);
-        fw_aux_input_to_cell_weights_ = AddInput(weight_type);
-        fw_aux_input_to_output_weights_ = AddInput(weight_type);
-        bw_aux_input_to_input_weights_ = AddInput(weight_type);
-        bw_aux_input_to_forget_weights_ = AddInput(weight_type);
-        bw_aux_input_to_cell_weights_ = AddInput(weight_type);
-        bw_aux_input_to_output_weights_ = AddInput(weight_type);
+        auto aux_weight_type = [&](int index) {
+          return aux_types.aux_weight_types[index].value_or(weight_type);
+        };
+        fw_aux_input_to_input_weights_ = AddInput(aux_weight_type(0));
+        fw_aux_input_to_forget_weights_ = AddInput(aux_weight_type(1));
+        fw_aux_input_to_cell_weights_ = AddInput(aux_weight_type(2));
+        fw_aux_input_to_output_weights_ = AddInput(aux_weight_type(3));
+        bw_aux_input_to_input_weights_ = AddInput(aux_weight_type(4));
+        bw_aux_input_to_forget_weights_ = AddInput(aux_weight_type(5));
+        bw_aux_input_to_cell_weights_ = AddInput(aux_weight_type(6));
+        bw_aux_input_to_output_weights_ = AddInput(aux_weight_type(7));
       } else {
         fw_aux_input_to_input_weights_ = AddNullInput();
         fw_aux_input_to_forget_weights_ = AddNullInput();
@@ -221,7 +235,9 @@ class BidirectionalLSTMOpModel : public SingleOpModel {
             builder_, ActivationFunctionType_TANH, cell_clip, proj_clip,
             merge_outputs, time_major, asymmetric_quantize_inputs)
             .Union());
-    BuildInterpreter(input_shapes);
+    BuildInterpreter(input_shapes, /*num_threads=*/-1,
+                     /*allow_fp32_relax_to_fp16=*/false,
+                     /*apply_delegate=*/true, allocate_and_delegate);
   }
 
   void PopulateWeightTensor(int tensor_id, const std::vector<float>& f) {
@@ -3285,8 +3301,8 @@ TEST_P(LSTMOpTest, TestWithAuxInputInvalidDimensions) {
 }
 
 // Test aux_input without aux input weights (has_aux_input = false),
-// which exercises the dimension validation in CheckAuxInputTensorDimensions
-// when no aux weights are present.
+// which exercises the dimension validation in
+// CheckAuxInputTensorDimensionsAndTypes when no aux weights are present.
 TEST_P(LSTMOpTest, BlackBoxTestWithAuxInputNoAuxWeights) {
   const int n_batch = 1;
   const int n_input = 2;
@@ -3730,6 +3746,167 @@ TEST(LSTMOpTest, RankZeroInputToOutputWeightsFailsPrepare) {
             /*cell_clip=*/0.0, /*proj_clip=*/0.0, /*quantize_weights=*/false,
             /*time_major=*/true, input_shapes),
         "Cannot allocate tensors");
+  }
+}
+
+std::vector<std::vector<int>> MakeAuxInputShapes(int n_batch, int n_input,
+                                                 int n_aux_input, int n_cell,
+                                                 int n_output,
+                                                 int sequence_length,
+                                                 bool include_aux_weights) {
+  std::vector<std::vector<int>> shapes = {
+      {sequence_length, n_batch, n_input},  // input tensor
+
+      // Forward cell
+      {n_cell, n_input},  // input_to_input_weight tensor
+      {n_cell, n_input},  // input_to_forget_weight tensor
+      {n_cell, n_input},  // input_to_cell_weight tensor
+      {n_cell, n_input},  // input_to_output_weight tensor
+
+      {n_cell, n_output},  // recurrent_to_input_weight tensor
+      {n_cell, n_output},  // recurrent_to_forget_weight tensor
+      {n_cell, n_output},  // recurrent_to_cell_weight tensor
+      {n_cell, n_output},  // recurrent_to_output_weight tensor
+
+      {0},  // cell_to_input_weight tensor
+      {0},  // cell_to_forget_weight tensor
+      {0},  // cell_to_output_weight tensor
+
+      {n_cell},  // input_gate_bias tensor
+      {n_cell},  // forget_gate_bias tensor
+      {n_cell},  // cell_gate_bias tensor
+      {n_cell},  // output_gate_bias tensor
+
+      {0, 0},  // projection_weight tensor
+      {0},     // projection_bias tensor
+
+      // Backward cell
+      {n_cell, n_input},  // input_to_input_weight tensor
+      {n_cell, n_input},  // input_to_forget_weight tensor
+      {n_cell, n_input},  // input_to_cell_weight tensor
+      {n_cell, n_input},  // input_to_output_weight tensor
+
+      {n_cell, n_output},  // recurrent_to_input_weight tensor
+      {n_cell, n_output},  // recurrent_to_forget_weight tensor
+      {n_cell, n_output},  // recurrent_to_cell_weight tensor
+      {n_cell, n_output},  // recurrent_to_output_weight tensor
+
+      {0},  // cell_to_input_weight tensor
+      {0},  // cell_to_forget_weight tensor
+      {0},  // cell_to_output_weight tensor
+
+      {n_cell},  // input_gate_bias tensor
+      {n_cell},  // forget_gate_bias tensor
+      {n_cell},  // cell_gate_bias tensor
+      {n_cell},  // output_gate_bias tensor
+
+      {0, 0},  // projection_weight tensor
+      {0},     // projection_bias tensor
+
+      {n_batch, n_output},  // activation_state tensor
+      {n_batch, n_cell},    // cell_state tensor
+
+      {n_batch, n_output},  // activation_state tensor
+      {n_batch, n_cell},    // cell_state tensor
+
+      {sequence_length, n_batch, n_aux_input},  // aux_input tensor
+  };
+  if (include_aux_weights) {
+    for (int i = 0; i < 8; ++i) {
+      shapes.push_back({n_cell, n_aux_input});
+    }
+  }
+  return shapes;
+}
+
+// Prepare must reject non-float32 aux_input both with and without auxiliary
+// weights.
+TEST_P(LSTMOpTest, TestWithAuxInputInvalidType) {
+  const int n_batch = 1;
+  const int n_input = 2;
+  const int n_cell = 4;
+  const int n_output = 4;
+  const int sequence_length = 3;
+  const auto [quantize_weights, asymmetric_quantize_inputs] = GetParam();
+
+  for (const bool use_aux_input_weights : {true, false}) {
+    SCOPED_TRACE(use_aux_input_weights ? "with aux weights"
+                                       : "without aux weights");
+    const int n_aux_input = use_aux_input_weights ? 1 : n_input;
+    const std::vector<std::vector<int>> shapes =
+        MakeAuxInputShapes(n_batch, n_input, n_aux_input, n_cell, n_output,
+                           sequence_length, use_aux_input_weights);
+
+    BidirectionalLSTMOpModel valid_lstm(
+        n_batch, n_input, n_cell, n_output, sequence_length, /*use_cifg=*/false,
+        /*use_peephole=*/false, /*use_projection_weights=*/false,
+        /*use_projection_bias=*/false, /*merge_outputs=*/false,
+        /*use_aux_input=*/true, /*cell_clip=*/0.0, /*proj_clip=*/0.0,
+        quantize_weights, /*time_major=*/true, shapes,
+        asymmetric_quantize_inputs, use_aux_input_weights,
+        AuxInputTensorTypes{}, /*allocate_and_delegate=*/false);
+    ASSERT_EQ(valid_lstm.AllocateTensors(), kTfLiteOk);
+
+    AuxInputTensorTypes invalid_types;
+    invalid_types.aux_input = TensorType_INT8;
+    BidirectionalLSTMOpModel invalid_lstm(
+        n_batch, n_input, n_cell, n_output, sequence_length, /*use_cifg=*/false,
+        /*use_peephole=*/false, /*use_projection_weights=*/false,
+        /*use_projection_bias=*/false, /*merge_outputs=*/false,
+        /*use_aux_input=*/true, /*cell_clip=*/0.0, /*proj_clip=*/0.0,
+        quantize_weights, /*time_major=*/true, shapes,
+        asymmetric_quantize_inputs, use_aux_input_weights, invalid_types,
+        /*allocate_and_delegate=*/false);
+    EXPECT_EQ(invalid_lstm.AllocateTensors(), kTfLiteError);
+  }
+}
+
+// Prepare must reject any auxiliary weight tensor whose type does not match
+// the primary input-to-output weight type.
+TEST_P(LSTMOpTest, TestWithAuxInputWeightsInvalidType) {
+  const int n_batch = 1;
+  const int n_input = 2;
+  const int n_aux_input = 1;
+  const int n_cell = 4;
+  const int n_output = 4;
+  const int sequence_length = 3;
+  const auto [quantize_weights, asymmetric_quantize_inputs] = GetParam();
+  const std::vector<std::vector<int>> shapes = MakeAuxInputShapes(
+      n_batch, n_input, n_aux_input, n_cell, n_output, sequence_length,
+      /*include_aux_weights=*/true);
+
+  BidirectionalLSTMOpModel valid_lstm(
+      n_batch, n_input, n_cell, n_output, sequence_length, /*use_cifg=*/false,
+      /*use_peephole=*/false, /*use_projection_weights=*/false,
+      /*use_projection_bias=*/false, /*merge_outputs=*/false,
+      /*use_aux_input=*/true, /*cell_clip=*/0.0, /*proj_clip=*/0.0,
+      quantize_weights, /*time_major=*/true, shapes, asymmetric_quantize_inputs,
+      /*use_aux_input_weights=*/true, AuxInputTensorTypes{},
+      /*allocate_and_delegate=*/false);
+  ASSERT_EQ(valid_lstm.AllocateTensors(), kTfLiteOk);
+
+  // BidirectionalLSTMOpModel uses UINT8 when quantize_weights is true.
+  const std::vector<TensorType> mismatched_types =
+      quantize_weights
+          ? std::vector<TensorType>{TensorType_INT4, TensorType_INT8,
+                                    TensorType_FLOAT32}
+          : std::vector<TensorType>{TensorType_INT8, TensorType_INT4};
+  for (const TensorType mismatched_type : mismatched_types) {
+    SCOPED_TRACE(EnumNameTensorType(mismatched_type));
+    for (int aux_weight_index = 0; aux_weight_index < 8; ++aux_weight_index) {
+      SCOPED_TRACE(aux_weight_index);
+      AuxInputTensorTypes invalid_types;
+      invalid_types.aux_weight_types[aux_weight_index] = mismatched_type;
+      BidirectionalLSTMOpModel invalid_lstm(
+          n_batch, n_input, n_cell, n_output, sequence_length,
+          /*use_cifg=*/false, /*use_peephole=*/false,
+          /*use_projection_weights=*/false, /*use_projection_bias=*/false,
+          /*merge_outputs=*/false, /*use_aux_input=*/true, /*cell_clip=*/0.0,
+          /*proj_clip=*/0.0, quantize_weights, /*time_major=*/true, shapes,
+          asymmetric_quantize_inputs, /*use_aux_input_weights=*/true,
+          invalid_types, /*allocate_and_delegate=*/false);
+      EXPECT_EQ(invalid_lstm.AllocateTensors(), kTfLiteError);
+    }
   }
 }
 

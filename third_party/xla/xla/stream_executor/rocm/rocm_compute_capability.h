@@ -100,6 +100,19 @@ class RocmComputeCapability {
       "gfx1250",  // MI450
       "gfx1250-strict",
   };
+  static constexpr absl::string_view kRdnaGfxVersions[]{
+      "gfx1030",  // RX68xx / RX69xx
+      "gfx1100",  // RX7900
+      "gfx1101",  // RX7700 / RX7800
+      "gfx1102",  // RX7600
+      "gfx1103",  // Radeon 780M
+      "gfx1150",  // Radeon 890M
+      "gfx1151",  // Radeon 8060S
+      "gfx1152",  // Radeon 860M
+      "gfx1153",  // Radeon 820M
+      "gfx1200",  // RX9060
+      "gfx1201",  // RX9070
+  };
 
   bool is_supported_gfx_version() const {
     return IsThisGfxInAnyList(kSupportedGfxVersions);
@@ -162,6 +175,8 @@ class RocmComputeCapability {
 
   static constexpr absl::string_view kGfx1250[] = {"gfx1250", "gfx1250-strict"};
   bool gfx1250() const { return IsThisGfxInAnyList(kGfx1250); }
+
+  bool rdna() const { return IsThisGfxInAnyList(kRdnaGfxVersions); }
 
   bool has_nhwc_layout_support() const { return gfx9_mi100_or_later(); }
 
