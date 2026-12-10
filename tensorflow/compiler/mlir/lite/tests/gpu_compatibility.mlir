@@ -91,14 +91,14 @@ module {
     func.return %3 : tensor<25x1x1x1xf32>
   }
 
-  func.func @test_fuse_dequantize_fc(%arg0: tensor<1x16x384xf32>, %arg1: tensor<1536x384x!quant.uniform<i4:f32:0, {1.0}>>) -> tensor<1x16x1536xf32> {
+  func.func @test_fuse_dequantize_fc(%arg0: tensor<1x16x384xf32>, %arg1: tensor<1536x384x!quant.uniform<i4:f32, 1.0>>) -> tensor<1x16x1536xf32> {
     // CHECK-LABEL: func.func @test_fuse_dequantize_fc
     // CHECK: %[[CST:.*]] = "tfl.no_value"()
     // CHECK: %[[FC:.*]] = "tfl.fully_connected"(%arg0, %arg1, %[[CST]])
     // CHECK-SAME: asymmetric_quantize_inputs = false, fused_activation_function = "NONE", keep_num_dims = true, weights_format = "DEFAULT"
     // CHECK-NEXT: return %[[FC]]
     %cst = "tfl.no_value"() {value} : () -> none
-    %0 = "tfl.dequantize"(%arg1) : (tensor<1536x384x!quant.uniform<i4:f32:0, {1.0}>>) -> tensor<1536x384xf32>
+    %0 = "tfl.dequantize"(%arg1) : (tensor<1536x384x!quant.uniform<i4:f32, 1.0>>) -> tensor<1536x384xf32>
     %1 = "tfl.fully_connected"(%arg0, %0, %cst) <{asymmetric_quantize_inputs = false, fused_activation_function = "NONE", keep_num_dims = true, weights_format = "DEFAULT"}> : (tensor<1x16x384xf32>, tensor<1536x384xf32>, none) -> tensor<1x16x1536xf32>
     return %1 : tensor<1x16x1536xf32>
   }
