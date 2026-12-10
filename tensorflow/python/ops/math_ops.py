@@ -1185,16 +1185,10 @@ def saturate_cast(value, dtype, name=None):
     # op.
     np_dtype = in_dtype.as_numpy_dtype
 
-    # We promote types *before* comparison in order to not lose precision.
-    # The Try/Except block is mostly to work around bfloat16 types which are
-    # not numpy dtypes.
-    try:
-      promoted_type = np.promote_types(np_dtype, out_real_dtype.as_numpy_dtype)
-    except TypeError:
-      # On newer numpy versions this is DTypePromotionError.
-      # Fall back to just floats. This should be sufficient in most cases
-      # since we only expect to hit this error in cases of bloat16.
-      promoted_type = float
+    if out_real_dtype.is_integer:
+      out_min, out_max = int(out_real_dtype.min), int(out_real_dtype.max)
+    else:
+      out_min, out_max = float(out_real_dtype.min), float(out_real_dtype.max)
 
     if in_dtype.is_integer:
       # Compare as Python integers, which are exact. Going through float rounds
@@ -1203,24 +1197,19 @@ def saturate_cast(value, dtype, name=None):
       # INT64_MIN, which would clamp every value to it. The same goes for int()
       # on bfloat16, which converts through a C long, so float limits go through
       # float first.
-      if out_real_dtype.is_integer:
-        out_min, out_max = int(out_real_dtype.min), int(out_real_dtype.max)
-      else:
-        out_min = int(float(out_real_dtype.min))
-        out_max = int(float(out_real_dtype.max))
-      min_limit = np_dtype(max(int(in_dtype.min), out_min))
-      max_limit = np_dtype(min(int(in_dtype.max), out_max))
+      min_limit = np_dtype(max(int(in_dtype.min), int(out_min)))
+      max_limit = np_dtype(min(int(in_dtype.max), int(out_max)))
     else:
-      min_limit = np_dtype(np.maximum(in_dtype.min, out_real_dtype.min))
-      promoted = np.array([min_limit, out_real_dtype.min], dtype=promoted_type)
-      if promoted[0] < promoted[1]:
+      # Compare using exact Python float/int arithmetic rather than a NumPy
+      # promoted dtype. Promoting to float64 rounds int64 and uint64 max up to
+      # 2**63 and 2**64, hiding the out-of-range limit from the nextafter check.
+      in_min, in_max = float(in_dtype.min), float(in_dtype.max)
+      min_limit = np_dtype(float(max(in_min, out_min)))
+      if float(min_limit) < out_min:
         min_limit = np.nextafter(min_limit, np_dtype(0), dtype=np_dtype)
 
-      max_limit = np_dtype(
-          np.minimum(float(in_dtype.max), float(out_real_dtype.max))
-      )
-      promoted = np.array([max_limit, out_real_dtype.max], dtype=promoted_type)
-      if promoted[0] > promoted[1]:
+      max_limit = np_dtype(float(min(in_max, out_max)))
+      if float(max_limit) > out_max:
         max_limit = np.nextafter(max_limit, np_dtype(0), dtype=np_dtype)
 
     min_limit = ops.convert_to_tensor(min_limit, dtype=in_dtype)
