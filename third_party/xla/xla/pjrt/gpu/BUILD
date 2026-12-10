@@ -816,8 +816,8 @@ xla_test(
     backend_tags = {"h100": ["full"]},
     backends = GPU_DEFAULT_BACKENDS,
     data = [
-        "//xla/tools:benchmarks/hlo/hlo_gemma4_2b_bf16.hlo",
-        "//xla/tools:benchmarks/hlo/nv_maxtext_1n1g_jit_train_step_before_optimization.hlo",
+        "//xla/tools/benchmarks:hlo/hlo_gemma4_2b_bf16.hlo",
+        "//xla/tools/benchmarks:hlo/nv_maxtext_1n1g_jit_train_step_before_optimization.hlo",
     ],
     deps = [
         ":allocator_config",

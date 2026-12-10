@@ -18,14 +18,18 @@ See .github/workflows/benchmarks for more details.
 """
 
 import argparse
+import contextlib
+import itertools
 import json
 import os
 import sys
 import time
 
-from tensorboard.compat.proto import event_pb2
-from tensorboard.compat.proto import summary_pb2
-from tensorboard.summary.writer.event_file_writer import EventFileWriter
+from tensorboardX import event_file_writer
+from tensorboardX.proto import event_pb2
+from tensorboardX.proto import summary_pb2
+
+_EVENT_FILE_COUNTER = itertools.count()
 
 
 def main():
@@ -76,35 +80,40 @@ def main():
   print(f"Writing TensorBoard events to {output_dir}...")
 
   try:
-    writer = EventFileWriter(output_dir)
-
     # Use current time for wall_time
     wall_time = time.time()
     step = args.step
-
     written_count = 0
 
-    for metric_name, metric_data in metrics.items():
-      val = metric_data.get("value")
+    with contextlib.closing(
+        event_file_writer.EventsWriter(
+            os.path.join(output_dir, "events"),
+            filename_suffix=f".{os.getpid()}.{next(_EVENT_FILE_COUNTER)}",
+        )
+    ) as writer:
+      for metric_name, metric_data in metrics.items():
+        val = metric_data.get("value")
 
-      if val is None:
-        continue
+        if val is None:
+          continue
 
-      try:
-        val = float(val)
-      except (ValueError, TypeError):
-        print(f"::warning::Skipping non-numeric metric '{metric_name}': {val}")
-        continue
+        try:
+          val = float(val)
+        except (ValueError, TypeError):
+          print(
+              f"::warning::Skipping non-numeric metric '{metric_name}': {val}"
+          )
+          continue
 
-      summary = summary_pb2.Summary(
-          value=[summary_pb2.Summary.Value(tag=metric_name, simple_value=val)]
-      )
-      event = event_pb2.Event(wall_time=wall_time, step=step, summary=summary)
-      writer.add_event(event)
+        summary = summary_pb2.Summary(
+            value=[
+                summary_pb2.Summary.Value(tag=metric_name, simple_value=val)
+            ]
+        )
+        event = event_pb2.Event(wall_time=wall_time, step=step, summary=summary)
+        writer.write_event(event)
+        written_count += 1
 
-      written_count += 1
-
-    writer.close()
     print(f"Successfully wrote {written_count} metrics to TensorBoard.")
 
   except (IOError, OSError, ValueError) as e:
