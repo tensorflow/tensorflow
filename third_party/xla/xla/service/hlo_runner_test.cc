@@ -155,7 +155,7 @@ class FakeClient : public PjRtClient {
 
   class LoadedExecutable : public PjRtLoadedExecutable {
    public:
-    LoadedExecutable(std::shared_ptr<PjRtExecutable> executable,
+    LoadedExecutable(PjRtExecutableRef executable,
                      ExecuteShardedFn execute_sharded_fn)
         : executable_(std::move(executable)),
           execute_sharded_fn_(std::move(execute_sharded_fn)) {}
@@ -195,7 +195,7 @@ class FakeClient : public PjRtClient {
     bool IsDeleted() const override { return false; }
 
    private:
-    std::shared_ptr<PjRtExecutable> executable_;
+    PjRtExecutableRef executable_;
     ExecuteShardedFn execute_sharded_fn_;
     DeviceAssignment device_assignment_;
   };
@@ -262,8 +262,7 @@ class FakeClient : public PjRtClient {
   }
 
   absl::StatusOr<std::unique_ptr<PjRtLoadedExecutable>> Load(
-      std::shared_ptr<PjRtExecutable> executable,
-      const LoadOptions& load_options) override {
+      PjRtExecutableRef executable, const LoadOptions& load_options) override {
     return std::make_unique<LoadedExecutable>(std::move(executable),
                                               execute_sharded_fn_);
   }

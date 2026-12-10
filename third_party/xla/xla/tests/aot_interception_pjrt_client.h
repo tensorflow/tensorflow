@@ -166,8 +166,7 @@ class AOTInterceptionPjrtClient : public PjRtClient {
       std::optional<CompileOptions> options) override;
 
   absl::StatusOr<std::unique_ptr<PjRtLoadedExecutable>> Load(
-      std::shared_ptr<PjRtExecutable> executable,
-      const LoadOptions& load_options) override;
+      PjRtExecutableRef executable, const LoadOptions& load_options) override;
 
  private:
   absl::Status VerifyAgainstGolden(const PjRtExecutable& fresh_executable);

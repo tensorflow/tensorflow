@@ -678,7 +678,7 @@ AOTInterceptionPjrtClient::DeserializeExecutable(
 }
 
 absl::StatusOr<std::unique_ptr<PjRtLoadedExecutable>>
-AOTInterceptionPjrtClient::Load(std::shared_ptr<PjRtExecutable> executable,
+AOTInterceptionPjrtClient::Load(PjRtExecutableRef executable,
                                 const LoadOptions& load_options) {
   return inner_client_->Load(std::move(executable), load_options);
 }
