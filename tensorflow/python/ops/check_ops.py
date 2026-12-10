@@ -2007,7 +2007,12 @@ def is_non_decreasing(x, name=None):
 
   Elements of `x` are compared in row-major order.  The tensor `[x[0],...]`
   is non-decreasing if for every adjacent pair we have `x[i] <= x[i+1]`.
-  If `x` has less than two elements, it is trivially non-decreasing.
+  If `x` has less than two elements, it is trivially non-decreasing and `True`
+  is returned without comparing any elements.
+
+  The comparison uses `tf.math.greater_equal`, so when `x` has two or more
+  elements its dtype must support ordered comparison. Complex dtypes have no
+  ordering and raise an error in that case.
 
   See also:  `is_strictly_increasing`
 
@@ -2019,7 +2024,8 @@ def is_non_decreasing(x, name=None):
   <tf.Tensor: shape=(), dtype=bool, numpy=False>
 
   Args:
-    x: Numeric `Tensor`.
+    x: Numeric `Tensor`. If `x` has two or more elements, its dtype must be
+      real (not complex).
     name: A name for this operation (optional).  Defaults to "is_non_decreasing"
 
   Returns:
@@ -2048,7 +2054,12 @@ def is_strictly_increasing(x, name=None):
 
   Elements of `x` are compared in row-major order.  The tensor `[x[0],...]`
   is strictly increasing if for every adjacent pair we have `x[i] < x[i+1]`.
-  If `x` has less than two elements, it is trivially strictly increasing.
+  If `x` has less than two elements, it is trivially strictly increasing and
+  `True` is returned without comparing any elements.
+
+  The comparison uses `tf.math.greater`, so when `x` has two or more elements
+  its dtype must support ordered comparison. Complex dtypes have no ordering
+  and raise an error in that case.
 
   See also:  `is_non_decreasing`
 
@@ -2060,7 +2071,8 @@ def is_strictly_increasing(x, name=None):
   <tf.Tensor: shape=(), dtype=bool, numpy=False>
 
   Args:
-    x: Numeric `Tensor`.
+    x: Numeric `Tensor`. If `x` has two or more elements, its dtype must be
+      real (not complex).
     name: A name for this operation (optional).
       Defaults to "is_strictly_increasing"
 
