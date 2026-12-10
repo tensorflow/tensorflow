@@ -15,6 +15,7 @@ limitations under the License.
 
 #include "tensorflow/core/common_runtime/direct_session.h"
 
+#include <cstdlib>
 #include <map>
 #include <memory>
 #include <random>
@@ -53,6 +54,7 @@ limitations under the License.
 #include "tensorflow/core/lib/core/status_test_util.h"
 #include "tensorflow/core/lib/core/threadpool.h"
 #include "tensorflow/core/lib/strings/str_util.h"
+#include "tensorflow/core/platform/env.h"
 #include "tensorflow/core/platform/protobuf.h"
 #include "tensorflow/core/platform/stacktrace.h"
 #include "tensorflow/core/platform/test.h"
@@ -73,6 +75,10 @@ limitations under the License.
 
 namespace tensorflow {
 namespace {
+
+using ::absl_testing::StatusIs;
+using ::testing::AllOf;
+using ::testing::HasSubstr;
 
 CallableOptions MakeCallableOptions(absl::Span<const std::string> feeds,
                                     absl::Span<const std::string> fetches,
@@ -272,6 +278,200 @@ TEST_F(DirectSessionMinusAXTest,
   EXPECT_TRUE(absl::IsInvalidArgument(s));
   EXPECT_TRUE(
       absl::StrContains(s.message(), "disable_output_partition_graphs"));
+}
+
+TEST_F(DirectSessionMinusAXTest, RunSimpleNetworkLazyOutputPartitionGraphs) {
+  // Initialize 2x2 matrix A = [[3, 2], [-1, 0]] so y = A * [1, 1]^T = [5,
+  // -1]^T.
+  Initialize({3, 2, -1, 0});
+  std::unique_ptr<Session> session = CreateSession();
+  ASSERT_TRUE(session != nullptr);
+  TF_ASSERT_OK(session->Create(def_));
+  std::vector<std::pair<std::string, Tensor>> inputs;
+  std::vector<std::string> output_names = {y_ + ":0"};
+  std::vector<std::string> target_nodes = {y_neg_};
+  std::vector<Tensor> outputs;
+
+  // First Run() without output_partition_graphs (dominant production path).
+  TF_ASSERT_OK(session->Run(inputs, output_names, target_nodes, &outputs));
+  ASSERT_EQ(1, outputs.size());
+  EXPECT_FLOAT_EQ(5.0, outputs[0].matrix<float>()(0, 0));
+
+  // Subsequent Run() on the same cached subgraph with output_partition_graphs
+  // rebuilds partition graphs on demand.
+  RunOptions run_options;
+  run_options.set_output_partition_graphs(true);
+  RunMetadata lazy_metadata;
+  TF_ASSERT_OK(session->Run(run_options, inputs, output_names, target_nodes,
+                            &outputs, &lazy_metadata));
+  ASSERT_EQ(1, outputs.size());
+  EXPECT_FLOAT_EQ(5.0, outputs[0].matrix<float>()(0, 0));
+  ASSERT_GT(lazy_metadata.partition_graphs_size(), 0);
+  EXPECT_GT(lazy_metadata.partition_graphs(0).node_size(), 0);
+
+  // Compare against a session whose first Run() requests
+  // output_partition_graphs directly.
+  std::unique_ptr<Session> eager_session = CreateSession();
+  ASSERT_TRUE(eager_session != nullptr);
+  TF_ASSERT_OK(eager_session->Create(def_));
+  RunMetadata eager_metadata;
+  TF_ASSERT_OK(eager_session->Run(run_options, inputs, output_names,
+                                  target_nodes, &outputs, &eager_metadata));
+  ASSERT_EQ(lazy_metadata.partition_graphs_size(),
+            eager_metadata.partition_graphs_size());
+  EXPECT_EQ(lazy_metadata.partition_graphs(0).node_size(),
+            eager_metadata.partition_graphs(0).node_size());
+}
+
+TEST_F(DirectSessionMinusAXTest,
+       RunSimpleNetworkLazyOutputPartitionGraphsCallableAndFinalize) {
+  // Initialize 2x2 matrix A = [[3, 2], [-1, 0]] so y = A * [1, 1]^T = [5,
+  // -1]^T.
+  Initialize({3, 2, -1, 0});
+  std::unique_ptr<Session> session = CreateSession();
+  ASSERT_TRUE(session != nullptr);
+  TF_ASSERT_OK(session->Create(def_));
+
+  CallableOptions callable_options =
+      MakeCallableOptions({}, {y_ + ":0"}, {y_neg_});
+  callable_options.mutable_run_options()->set_output_partition_graphs(true);
+  Session::CallableHandle handle;
+  TF_ASSERT_OK(session->MakeCallable(callable_options, &handle));
+  TF_ASSERT_OK(session->Finalize());
+
+  std::vector<Tensor> outputs;
+  RunMetadata run_metadata;
+  TF_ASSERT_OK(session->RunCallable(handle, {}, &outputs, &run_metadata));
+  ASSERT_EQ(1, outputs.size());
+  EXPECT_FLOAT_EQ(5.0, outputs[0].matrix<float>()(0, 0));
+  ASSERT_GT(run_metadata.partition_graphs_size(), 0);
+  EXPECT_GT(run_metadata.partition_graphs(0).node_size(), 0);
+  TF_ASSERT_OK(session->ReleaseCallable(handle));
+}
+
+TEST_F(DirectSessionMinusAXTest,
+       RunSimpleNetworkLazyOutputPartitionGraphsEnvVarOff) {
+  struct ScopedEnvVar {
+    const char* name;
+    std::string prev;
+    bool had_prev;
+    ScopedEnvVar(const char* n, const char* val) : name(n) {
+      const char* existing = std::getenv(name);
+      had_prev = existing != nullptr;
+      if (had_prev) prev = existing;
+      setenv(name, val, /*overwrite=*/1);
+    }
+    ~ScopedEnvVar() {
+      if (had_prev) {
+        setenv(name, prev.c_str(), /*overwrite=*/1);
+      } else {
+        unsetenv(name);
+      }
+    }
+  };
+  ScopedEnvVar env_guard("TF_LAZY_OUTPUT_PARTITION_GRAPHS", "0");
+
+  // Initialize 2x2 matrix A = [[3, 2], [-1, 0]] so y = A * [1, 1]^T = [5,
+  // -1]^T.
+  Initialize({3, 2, -1, 0});
+  std::unique_ptr<Session> session = CreateSession();
+  ASSERT_TRUE(session != nullptr);
+  TF_ASSERT_OK(session->Create(def_));
+  std::vector<std::pair<std::string, Tensor>> inputs;
+  std::vector<std::string> output_names = {y_ + ":0"};
+  std::vector<std::string> target_nodes = {y_neg_};
+  std::vector<Tensor> outputs;
+  TF_ASSERT_OK(session->Run(inputs, output_names, target_nodes, &outputs));
+  TF_ASSERT_OK(session->Finalize());
+
+  RunOptions run_options;
+  run_options.set_output_partition_graphs(true);
+  RunMetadata run_metadata;
+  TF_ASSERT_OK(session->Run(run_options, inputs, output_names, target_nodes,
+                            &outputs, &run_metadata));
+  ASSERT_GT(run_metadata.partition_graphs_size(), 0);
+  EXPECT_GT(run_metadata.partition_graphs(0).node_size(), 0);
+}
+
+TEST_F(DirectSessionMinusAXTest,
+       RunSimpleNetworkLazyOutputPartitionGraphsCostModel) {
+  // Initialize 2x2 matrix A = [[3, 2], [-1, 0]] so y = A * [1, 1]^T = [5,
+  // -1]^T.
+  Initialize({3, 2, -1, 0});
+  SessionOptions options(DefaultSessionOptions());
+  options.config.mutable_graph_options()->set_build_cost_model(1);
+  std::unique_ptr<Session> session = absl::WrapUnique(NewSession(options));
+  ASSERT_TRUE(session != nullptr);
+  TF_ASSERT_OK(session->Create(def_));
+
+  std::vector<std::pair<std::string, Tensor>> inputs;
+  std::vector<std::string> output_names = {y_ + ":0"};
+  std::vector<std::string> target_nodes = {y_neg_};
+  std::vector<Tensor> outputs;
+  RunOptions run_options;
+  RunMetadata run_metadata;
+  TF_ASSERT_OK(session->Run(run_options, inputs, output_names, target_nodes,
+                            &outputs, &run_metadata));
+  ASSERT_EQ(1, outputs.size());
+  EXPECT_FLOAT_EQ(5.0, outputs[0].matrix<float>()(0, 0));
+  EXPECT_GT(run_metadata.cost_graph().node_size(), 0);
+}
+
+TEST(DirectSessionTest, RunLazyOutputPartitionGraphsAfterFinalize) {
+  Graph g(OpRegistry::Global());
+  Node* val = nullptr;
+  TF_ASSERT_OK(NodeBuilder(g.NewName("Placeholder"), "Placeholder")
+                   .Attr("shape", TensorShape())
+                   .Attr("dtype", DT_FLOAT)
+                   .Finalize(&g, &val));
+  Node* var = test::graph::Var(&g, DT_FLOAT, {});
+  Node* var_assign = test::graph::Assign(&g, var, val);
+  GraphDef def;
+  g.ToGraphDef(&def);
+
+  std::unique_ptr<Session> session = CreateSession();
+  ASSERT_TRUE(session != nullptr);
+  TF_ASSERT_OK(session->Create(def));
+
+  Tensor one(DT_FLOAT, TensorShape({}));
+  one.scalar<float>()() = 1.0f;
+  // First Run() without output_partition_graphs caches the signature lazily.
+  TF_ASSERT_OK(
+      session->Run({{val->name(), one}}, {}, {var_assign->name()}, nullptr));
+  std::vector<Tensor> outputs;
+  TF_ASSERT_OK(session->Run({}, {var->name() + ":0"}, {}, &outputs));
+  ASSERT_EQ(outputs.size(), 1);
+  EXPECT_FLOAT_EQ(outputs[0].scalar<float>()(), 1.0f);
+
+  TF_ASSERT_OK(session->Finalize());
+
+  // Requesting output_partition_graphs after Finalize() on a lazily-cached
+  // signature fails before executing the step or mutating stateful ops.
+  Tensor two(DT_FLOAT, TensorShape({}));
+  two.scalar<float>()() = 2.0f;
+  RunOptions run_options;
+  run_options.set_output_partition_graphs(true);
+  RunMetadata run_metadata;
+  EXPECT_THAT(session->Run(run_options, {{val->name(), two}}, {},
+                           {var_assign->name()}, nullptr, &run_metadata),
+              StatusIs(absl::StatusCode::kFailedPrecondition,
+                       AllOf(HasSubstr("Finalize"),
+                             HasSubstr("TF_LAZY_OUTPUT_PARTITION_GRAPHS=0"))));
+  EXPECT_EQ(run_metadata.partition_graphs_size(), 0);
+
+  // Confirm the stateful Assign did not execute.
+  outputs.clear();
+  TF_ASSERT_OK(session->Run({}, {var->name() + ":0"}, {}, &outputs));
+  ASSERT_EQ(outputs.size(), 1);
+  EXPECT_FLOAT_EQ(outputs[0].scalar<float>()(), 1.0f);
+
+  // Regular Run() without output_partition_graphs still works after Finalize().
+  TF_ASSERT_OK(
+      session->Run({{val->name(), two}}, {}, {var_assign->name()}, nullptr));
+  outputs.clear();
+  TF_ASSERT_OK(session->Run({}, {var->name() + ":0"}, {}, &outputs));
+  ASSERT_EQ(outputs.size(), 1);
+  EXPECT_FLOAT_EQ(outputs[0].scalar<float>()(), 2.0f);
 }
 
 TEST_F(DirectSessionMinusAXTest, RunSimpleNetwork_FinalizeWithCallables) {
@@ -1585,8 +1785,7 @@ class ExpensiveNoopOp : public OpKernel {
     const std::string process_method = "ExecutorState::Process()";
     size_t pos = 0;
     int frame_count = 0;
-    while ((pos = stack_trace.find("ExecutorState::Process()", pos)) !=
-           std::string::npos) {
+    while ((pos = stack_trace.find(process_method, pos)) != std::string::npos) {
       ++frame_count;
       ++pos;
     }
