@@ -98,8 +98,9 @@ absl::Status InitializeMissingFieldsFromXLAFlags(
           "Flag %s is set in both XLA_FLAGS env var and "
           "GpuCompilationEnvironment.",
           field->name());
-    } else if (!reflection->HasField(env, field) &&
-               !reflection_from_env->HasField(from_env, field)) {
+    }
+    if (!reflection->HasField(env, field) &&
+        !reflection_from_env->HasField(from_env, field)) {
       missing_fields.push_back(field);
     }
   }
