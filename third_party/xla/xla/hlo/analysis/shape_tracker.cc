@@ -678,6 +678,28 @@ absl::Status ShapeTracker::AppendBitcast(const xla::Shape& src_shape,
   return AppendTranspose(InversePermutation(dst_major_to_minor));
 }
 
+absl::Status ShapeTracker::AppendLogicalToPhysical(const xla::Shape& shape) {
+  if (!ShapeUtil::SameDimensions(shape, output_shape_)) {
+    return absl::InvalidArgumentError(
+        "Shape dimensions do not match current output shape");
+  }
+  if (!shape.has_layout()) {
+    return absl::OkStatus();
+  }
+  return AppendTranspose(MajorToMinor(shape));
+}
+
+absl::Status ShapeTracker::PrependPhysicalToLogical(const xla::Shape& shape) {
+  if (!ShapeUtil::SameDimensions(shape, input_shape_)) {
+    return absl::InvalidArgumentError(
+        "Shape dimensions do not match current input shape");
+  }
+  if (!shape.has_layout()) {
+    return absl::OkStatus();
+  }
+  return PrependTranspose(InversePermutation(MajorToMinor(shape)));
+}
+
 absl::Status ShapeTracker::AppendBroadcast(
     absl::Span<const int64_t> dimensions,
     absl::Span<const int64_t> broadcast_dimensions) {

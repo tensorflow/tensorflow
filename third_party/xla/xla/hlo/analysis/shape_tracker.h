@@ -170,6 +170,9 @@ class ShapeTracker {
                                absl::Span<const int64_t> broadcast_dimensions);
   // Collapses the specified output dimensions (formal inverse of broadcast).
   absl::Status AppendReduce(absl::Span<const int64_t> dimensions_to_reduce);
+  // Appends a transpose from the logical order of `shape` to its physical
+  // major-to-minor order. No-op if `shape` has no layout.
+  absl::Status AppendLogicalToPhysical(const xla::Shape& shape);
 
   // Appends operation represented by the HLO instruction.
   // Supports transpose, reshape, bitcast, and broadcast.
@@ -192,6 +195,9 @@ class ShapeTracker {
   // whose result matches the current `input_shape()`.
   absl::Status PrependReduce(absl::Span<const int64_t> dimensions,
                              absl::Span<const int64_t> dimensions_to_reduce);
+  // Prepends a transpose from the physical major-to-minor order of `shape` to
+  // its logical order. No-op if `shape` has no layout.
+  absl::Status PrependPhysicalToLogical(const xla::Shape& shape);
 
   // Concatenates another ShapeTracker to this one.
   absl::Status ConcatenateFrom(const ShapeTracker& other);

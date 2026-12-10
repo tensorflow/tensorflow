@@ -2838,6 +2838,122 @@ ENTRY e {
       GmockMatch(m::Fusion(m::AllToAll(m::Parameter()), m::Parameter())));
 }
 
+TEST_F(GemmFusionTest, DoNotFuseNonDefaultLayoutSplitContractingTranspose) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(R"(
+HloModule m
+
+ENTRY e {
+  p0 = f16[5,8]{1,0} parameter(0)
+  p1 = s8[3,2,4]{2,0,1} parameter(1)  // physical: s8[2,3,4]
+  t = s8[2,3,4]{2,0,1} transpose(p1), dimensions={1,0,2}  // physical: s8[3,2,4]
+  b = s8[3,8]{1,0} bitcast(t)
+  c = f16[3,8]{1,0} convert(b)
+  ROOT d = f16[5,3]{1,0} dot(p0, c),
+    lhs_contracting_dims={1}, rhs_contracting_dims={1}
+})"));
+  ASSERT_THAT(GemmFusion(device_info_).Run(module.get()), IsOkAndHolds(true));
+  EXPECT_THAT(module->entry_computation()->root_instruction(),
+              GmockMatch(m::Fusion(m::Parameter(0),
+                                   m::Bitcast(m::Transpose(m::Parameter(1))))));
+}
+
+TEST_F(GemmFusionTest, DoNotFuseNonDefaultLayoutSplitOutputTranspose) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(R"(
+HloModule m
+
+ENTRY e {
+  p0 = f16[8,16]{1,0} parameter(0)
+  p1 = f16[16,3]{1,0} parameter(1)
+  d = f16[8,3]{1,0} dot(p0, p1),
+    lhs_contracting_dims={1}, rhs_contracting_dims={0}
+  b = f16[2,4,3]{2,1,0} bitcast(d)
+  ROOT t = f16[4,2,3]{0,2,1} transpose(b), dimensions={1,0,2}  // physical: f16[2,3,4]
+})"));
+  ASSERT_THAT(GemmFusion(device_info_).Run(module.get()), IsOkAndHolds(true));
+  EXPECT_THAT(module->entry_computation()->root_instruction(),
+              GmockMatch(m::Transpose(
+                  m::Bitcast(m::Fusion(m::Parameter(0), m::Parameter(1))))));
+}
+
+TEST_F(GemmFusionTest, FuseNonDefaultLayoutContiguousContractingTranspose) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(R"(
+HloModule m
+
+ENTRY e {
+  p0 = f16[5,8]{1,0} parameter(0)
+  p1 = s8[2,3,4]{1,2,0} parameter(1)  // physical: s8[2,4,3]
+  t = s8[3,2,4]{2,1,0} transpose(p1), dimensions={1,0,2}
+  b = s8[3,8]{1,0} bitcast(t)
+  c = f16[3,8]{1,0} convert(b)
+  ROOT d = f16[5,3]{1,0} dot(p0, c),
+    lhs_contracting_dims={1}, rhs_contracting_dims={1}
+})"));
+  ASSERT_THAT(GemmFusion(device_info_).Run(module.get()), IsOkAndHolds(true));
+  EXPECT_THAT(module->entry_computation()->root_instruction(),
+              GmockMatch(m::Fusion(m::Parameter(0), m::Parameter(1))));
+}
+
+TEST_F(GemmFusionTest, FuseNonDefaultLayoutContiguousOutputTranspose) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(R"(
+HloModule m
+
+ENTRY e {
+  p0 = f16[8,16]{1,0} parameter(0)
+  p1 = f16[16,3]{1,0} parameter(1)
+  d = f16[8,3]{1,0} dot(p0, p1),
+    lhs_contracting_dims={1}, rhs_contracting_dims={0}
+  b = f16[2,4,3]{2,1,0} bitcast(d)
+  ROOT t = f16[2,3,4]{2,0,1} transpose(b), dimensions={0,2,1}  // physical: f16[3,2,4]
+})"));
+  ASSERT_THAT(GemmFusion(device_info_).Run(module.get()), IsOkAndHolds(true));
+  EXPECT_THAT(module->entry_computation()->root_instruction(),
+              GmockMatch(m::Fusion(m::Parameter(0), m::Parameter(1))));
+}
+
+TEST_F(GemmFusionTest, DoNotFuseTransposeThroughLayoutChangingElementwise) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(R"(
+HloModule m
+
+ENTRY e {
+  p0 = f16[5,8]{1,0} parameter(0)
+  p1 = s8[3,2,4]{2,0,1} parameter(1)  // physical: s8[2,3,4]
+  t = s8[2,3,4]{2,1,0} transpose(p1), dimensions={1,0,2}
+  c = f16[2,3,4]{2,0,1} convert(t)  // physical: f16[3,2,4]
+  b = f16[3,8]{1,0} bitcast(c)
+  ROOT d = f16[5,3]{1,0} dot(p0, b),
+    lhs_contracting_dims={1}, rhs_contracting_dims={1}
+})"));
+  ASSERT_THAT(GemmFusion(device_info_).Run(module.get()), IsOkAndHolds(true));
+  EXPECT_THAT(
+      module->entry_computation()->root_instruction(),
+      GmockMatch(m::Fusion(m::Parameter(0), m::Transpose(m::Parameter(1)))));
+}
+
+TEST_F(GemmFusionTest, DoNotFuseOutputTransposeAfterLayoutChangingElementwise) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(R"(
+HloModule m
+
+ENTRY e {
+  p0 = f16[8,16]{1,0} parameter(0)
+  p1 = f16[16,3]{1,0} parameter(1)
+  d = f16[8,3]{1,0} dot(p0, p1),
+    lhs_contracting_dims={1}, rhs_contracting_dims={0}
+  b = f16[2,4,3]{2,1,0} bitcast(d)
+  c = f32[2,4,3]{2,0,1} convert(b)  // physical: f32[4,2,3]
+  ROOT t = f32[4,2,3]{0,2,1} transpose(c), dimensions={1,0,2}  // physical: f32[2,3,4]
+})"));
+  ASSERT_THAT(GemmFusion(device_info_).Run(module.get()), IsOkAndHolds(true));
+  EXPECT_THAT(
+      module->entry_computation()->root_instruction(),
+      GmockMatch(m::Transpose(m::Fusion(m::Parameter(0), m::Parameter(1)))));
+}
+
 }  // namespace
 }  // namespace gpu
 }  // namespace xla

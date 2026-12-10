@@ -2673,5 +2673,36 @@ TEST(ShapeTrackerTryGetStridedViewTest, ZeroElementsIsNotAStridedView) {
   EXPECT_EQ(tracker.TryGetStridedView(), std::nullopt);
 }
 
+TEST(ShapeTrackerTest, AppendLogicalToPhysical) {
+  // Layout {0,2,1} has physical major-to-minor order {1,2,0} -> [3,4,2].
+  Shape shape = ShapeUtil::MakeShapeWithDenseLayout(F32, {2, 3, 4}, {0, 2, 1});
+  ShapeTracker tracker(shape);
+  EXPECT_THAT(
+      tracker.AppendLogicalToPhysical(
+          ShapeUtil::MakeShapeWithDenseLayout(F32, {4, 3, 2}, {0, 2, 1})),
+      absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
+  ASSERT_OK(tracker.AppendLogicalToPhysical(shape));
+  EXPECT_EQ(tracker.output_shape().dimensions(),
+            (absl::Span<const int64_t>{3, 4, 2}));
+  EXPECT_THAT(tracker.GetSteps(),
+              ::testing::ElementsAre(ShapeTracker::Transpose{{1, 2, 0}}));
+}
+
+TEST(ShapeTrackerTest, PrependPhysicalToLogical) {
+  // Layout {0,2,1} has physical major-to-minor order {1,2,0} -> [3,4,2].
+  // Physical-to-logical permutation is Inverse({1,2,0}) = {2,0,1}.
+  Shape shape = ShapeUtil::MakeShapeWithDenseLayout(F32, {2, 3, 4}, {0, 2, 1});
+  ShapeTracker tracker(shape);
+  EXPECT_THAT(
+      tracker.PrependPhysicalToLogical(
+          ShapeUtil::MakeShapeWithDenseLayout(F32, {4, 3, 2}, {0, 2, 1})),
+      absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
+  ASSERT_OK(tracker.PrependPhysicalToLogical(shape));
+  EXPECT_EQ(tracker.input_shape().dimensions(),
+            (absl::Span<const int64_t>{3, 4, 2}));
+  EXPECT_THAT(tracker.GetSteps(),
+              ::testing::ElementsAre(ShapeTracker::Transpose{{2, 0, 1}}));
+}
+
 }  // namespace
 }  // namespace xla

@@ -2782,5 +2782,65 @@ ENTRY e {
   )");
 }
 
+class TritonGemmWithoutLayoutNormalizationTest : public TritonGemmTest {
+ public:
+  DebugOptions GetDebugOptionsForTest() const override {
+    DebugOptions debug_options = TritonGemmTest::GetDebugOptionsForTest();
+    debug_options.set_xla_gpu_disable_layout_normalization(true);
+    return debug_options;
+  }
+};
+
+TEST_F(TritonGemmWithoutLayoutNormalizationTest,
+       FuseNonDefaultLayoutContiguousContractingTranspose) {
+  constexpr absl::string_view kHloText = R"(
+HloModule m, entry_computation_layout={(f16[5,8]{1,0}, s8[2,3,4]{1,2,0})->f16[5,3]{1,0}}
+
+ENTRY e {
+  p0 = f16[5,8]{1,0} parameter(0)
+  p1 = s8[2,3,4]{1,2,0} parameter(1)  // physical: s8[2,4,3]
+  t = s8[3,2,4]{2,1,0} transpose(p1), dimensions={1,0,2}
+  b = s8[3,8]{1,0} reshape(t)
+  c = f16[3,8]{1,0} convert(b)
+  ROOT d = f16[5,3]{1,0} dot(p0, c),
+    lhs_contracting_dims={1}, rhs_contracting_dims={1}
+})";
+
+  MatchOptimizedHlo(kHloText, R"(
+; CHECK: ENTRY
+; CHECK-NOT: transpose
+; CHECK-NOT: kind=kLoop
+; CHECK: fusion(
+; CHECK-SAME: kind=kCustom
+; CHECK-SAME: __triton_nested_gemm_fusion
+  )");
+  EXPECT_TRUE(RunAndCompare(kHloText, ErrorSpec{/*aabs=*/1e-3, /*arel=*/1e-3}));
+}
+
+TEST_F(TritonGemmWithoutLayoutNormalizationTest,
+       FuseNonDefaultLayoutContiguousOutputTranspose) {
+  constexpr absl::string_view kHloText = R"(
+HloModule m, entry_computation_layout={(f16[8,16]{1,0}, f16[16,3]{1,0})->f16[2,3,4]{2,0,1}}
+
+ENTRY e {
+  p0 = f16[8,16]{1,0} parameter(0)
+  p1 = f16[16,3]{1,0} parameter(1)
+  d = f16[8,3]{1,0} dot(p0, p1),
+    lhs_contracting_dims={1}, rhs_contracting_dims={0}
+  b = f16[2,4,3]{2,1,0} reshape(d)
+  ROOT t = f16[2,3,4]{2,0,1} transpose(b), dimensions={0,2,1}  // physical: f16[3,2,4]
+})";
+
+  MatchOptimizedHlo(kHloText, R"(
+; CHECK: ENTRY
+; CHECK-NOT: transpose
+; CHECK-NOT: kind=kLoop
+; CHECK: fusion(
+; CHECK-SAME: kind=kCustom
+; CHECK-SAME: __triton_nested_gemm_fusion
+  )");
+  EXPECT_TRUE(RunAndCompare(kHloText, ErrorSpec{/*aabs=*/1e-3, /*arel=*/1e-3}));
+}
+
 }  // namespace
 }  // namespace xla::gpu

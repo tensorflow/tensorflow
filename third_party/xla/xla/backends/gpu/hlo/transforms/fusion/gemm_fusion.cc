@@ -965,30 +965,27 @@ FusionDecision ShouldFuseConcat(const HloInstruction& concat,
 // Returns true if the specified dimensions map to the parameter such that their
 // minor-most physical dimension has stride 1 and a size that is at least 16
 // bytes (128 bits) and 16-byte aligned for vectorized and coalesced memory
-// loads.
-bool HasCoalescedMinorDimension(const ShapeTracker& inverted_tracker,
-                                const Shape& operand_shape,
+// loads. Expects `physical_tracker.output_shape()` to be in physical
+// major-to-minor order.
+bool HasCoalescedMinorDimension(const ShapeTracker& physical_tracker,
                                 absl::Span<const int64_t> dims) {
   std::optional<std::vector<int64_t>> mapped_dims =
-      inverted_tracker.MapInputDimensionsToOutputUnordered(dims);
+      physical_tracker.MapInputDimensionsToOutputUnordered(dims);
   if (!mapped_dims.has_value() || mapped_dims->empty()) {
     return false;
   }
 
-  absl::Span<const int64_t> minor_to_major =
-      operand_shape.layout().minor_to_major();
-  auto minor_dim = absl::c_find_if(minor_to_major, [&](int64_t dim) {
-    return operand_shape.dimensions(dim) != 1;
-  });
-  if (minor_dim == minor_to_major.end()) {
-    return false;
-  }
-  if (!absl::c_linear_search(*mapped_dims, *minor_dim)) {
+  const Shape& physical_shape = physical_tracker.output_shape();
+  absl::Span<const int64_t> physical_dims = physical_shape.dimensions();
+  int64_t minor_dim = physical_dims.rend() - 1 -
+                      std::find_if(physical_dims.rbegin(), physical_dims.rend(),
+                                   [](int64_t size) { return size != 1; });
+  if (minor_dim < 0 || !absl::c_linear_search(*mapped_dims, minor_dim)) {
     return false;
   }
 
-  int64_t minor_bits = operand_shape.dimensions(*minor_dim) *
-                       primitive_util::BitWidth(operand_shape.element_type());
+  int64_t minor_bits = physical_shape.dimensions(minor_dim) *
+                       primitive_util::BitWidth(physical_shape.element_type());
   return minor_bits >= 128 && minor_bits % 128 == 0;
 }
 
@@ -1026,6 +1023,12 @@ FusionDecision ShouldFuseTranspose(const HloInstruction& transpose,
         absl::StrCat("Failed to invert shape tracker: ",
                      inverted_tracker.status().message()));
   }
+  if (absl::Status layout_status = inverted_tracker->AppendLogicalToPhysical(
+          transpose.operand(0)->shape());
+      !layout_status.ok()) {
+    return FusionDecision::Forbid(absl::StrCat(
+        "Failed to apply operand layout: ", layout_status.message()));
+  }
 
   absl::Span<const int64_t> contracting =
       tracker.dims.Indices(DotOperandDims::kContracting);
@@ -1042,8 +1045,7 @@ FusionDecision ShouldFuseTranspose(const HloInstruction& transpose,
   }
   if (operand_index == 1 &&
       !inverted_tracker->MapsToOneStride(non_contracting) &&
-      !HasCoalescedMinorDimension(
-          *inverted_tracker, transpose.operand(0)->shape(), non_contracting)) {
+      !HasCoalescedMinorDimension(*inverted_tracker, non_contracting)) {
     return FusionDecision::Forbid(
         "Non-contracting RHS dimension has non-contiguous section.");
   }
@@ -1184,6 +1186,9 @@ FusionDecision ShouldFuseUserTranspose(const HloInstruction& transpose,
   ShapeTracker transpose_tracker = tracker;
   if (!transpose_tracker.AppendInstruction(&transpose).ok()) {
     return FusionDecision::Forbid("Failed to append transpose to tracker.");
+  }
+  if (!transpose_tracker.AppendLogicalToPhysical(transpose.shape()).ok()) {
+    return FusionDecision::Forbid("Failed to apply transpose output layout.");
   }
 
   for (auto& dim : {batch_dims, lhs_nc_dims, rhs_nc_dims}) {
