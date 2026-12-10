@@ -16,25 +16,39 @@ limitations under the License.
 #include "xla/backends/gpu/hlo/transforms/collectives/collective_to_peer_ops_rewriter.h"
 
 #include <cstdint>
+#include <memory>
 #include <numeric>
 #include <vector>
 
 #include "absl/algorithm/container.h"
+#include "absl/container/flat_hash_set.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
+#include "absl/strings/string_view.h"
 #include "absl/types/span.h"
+#include "xla/backends/gpu/codegen/triton/collective_emitter.h"
 #include "xla/backends/gpu/hlo/transforms/collectives/collective_ops_utils.h"
+#include "xla/backends/gpu/runtime/collective_params.h"
+#include "xla/backends/gpu/runtime/collective_types.pb.h"
 #include "xla/codegen/xtile/peer_ops.h"
 #include "xla/codegen/xtile/xtile_config.pb.h"
+#include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
+#include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_opcode.h"
+#include "xla/hlo/ir/replica_group.h"
 #include "xla/layout_util.h"
+#include "xla/service/collective_ops_utils.h"
+#include "xla/service/device_assignment.h"
+#include "xla/service/gpu/backend_configs.pb.h"
+#include "xla/service/hlo_module_config.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
+#include "xla/status_macros.h"
 #include "xla/xla_data.pb.h"
 
 namespace xla::gpu {
@@ -159,6 +173,75 @@ absl::Status ReplaceAllGather(HloAllGatherInstruction* ag,
   return comp->RemoveInstruction(ag);
 }
 
+// Returns the all-gather to rewrite in fusion, or null if the fusion should be
+// skipped.
+absl::StatusOr<HloAllGatherInstruction*> FindAllGatherToRewrite(
+    HloFusionInstruction* fusion) {
+  ABSL_ASSIGN_OR_RETURN(const bool already_peer_ops, IsPeerOpsFusion(*fusion));
+  if (already_peer_ops) {
+    return nullptr;
+  }
+  HloInstruction* hero =
+      GetMutableCollectiveHero(fusion->fused_instructions_computation());
+  if (hero == nullptr || hero->opcode() != HloOpcode::kAllGather) {
+    return nullptr;
+  }
+  auto* ag = Cast<HloAllGatherInstruction>(hero);
+  if (IsTritonTwoShotAllGather(*ag) || HasControlDeps(*ag) ||
+      !LayoutUtil::HasLayout(ag->shape())) {
+    return nullptr;
+  }
+  return ag;
+}
+
+// Converts ag's groups to flattened device IDs in an AllToAllConfig.
+// Example: replica_count=2, num_partitions=2, {{0,1}}
+// cross-replica-and-partition -> {{0,1,2,3}} FLATTENED_ID.
+absl::StatusOr<xtile::AllToAllConfig> MakeAllToAllConfig(
+    const HloAllGatherInstruction& ag) {
+  ABSL_ASSIGN_OR_RETURN(const CollectiveOpGroupMode group_mode,
+                   GetCollectiveOpGroupMode(&ag));
+  const HloModuleConfig& module_config = ag.GetModule()->config();
+  ABSL_ASSIGN_OR_RETURN(
+      std::unique_ptr<CollectiveDeviceListBase> flattened,
+      GetParticipatingFlattenedIdGroups(*ag.device_list(), group_mode,
+                                        module_config.replica_count(),
+                                        module_config.num_partitions()));
+  xtile::AllToAllConfig groups;
+  const std::vector<ReplicaGroup>& flattened_groups =
+      flattened->replica_groups();
+  groups.mutable_device_list()->mutable_replica_groups()->Assign(
+      flattened_groups.begin(), flattened_groups.end());
+  groups.set_group_mode(COLLECTIVE_OP_GROUP_MODE_FLATTENED_ID);
+  return groups;
+}
+
+// Rewrites fusion into peer ops if it holds a one-shot all-gather.
+// - Returns true if it rewrote it, false if it skipped it.
+absl::StatusOr<bool> RewriteCollectiveFusion(
+    HloFusionInstruction* fusion, const GpuTopology& gpu_topology,
+    const DeviceAssignment* device_assignment) {
+  ABSL_ASSIGN_OR_RETURN(HloAllGatherInstruction * ag,
+                   FindAllGatherToRewrite(fusion));
+  if (ag == nullptr) {
+    return false;
+  }
+  ABSL_ASSIGN_OR_RETURN(GpuBackendConfig gpu_cfg,
+                   fusion->backend_config<GpuBackendConfig>());
+  TF_RET_CHECK(gpu_cfg.fusion_backend_config().has_block_level_fusion_config());
+  ABSL_ASSIGN_OR_RETURN(
+      const SymmetricMemoryType sym_type,
+      GetSymmetricMemoryType(gpu_topology, *fusion, device_assignment));
+  ABSL_ASSIGN_OR_RETURN(const xtile::AllToAllConfig groups, MakeAllToAllConfig(*ag));
+  ABSL_RETURN_IF_ERROR(RewriteOneShotAllGather(ag, groups));
+  gpu_cfg.mutable_fusion_backend_config()
+      ->mutable_collective_peer_ops_config()
+      ->set_symmetric_memory_type(
+          static_cast<SymmetricMemoryTypeProto>(sym_type));
+  ABSL_RETURN_IF_ERROR(fusion->set_backend_config(gpu_cfg));
+  return true;
+}
+
 }  // namespace
 
 absl::Status RewriteOneShotAllGather(HloAllGatherInstruction* ag,
@@ -184,6 +267,31 @@ absl::Status RewriteOneShotAllGather(HloAllGatherInstruction* ag,
     loads.push_back(load);
   }
   return ReplaceAllGather(ag, loads);
+}
+
+absl::StatusOr<bool> CollectiveToPeerOpsRewriter::RunImpl(
+    HloModule* module,
+    const absl::flat_hash_set<absl::string_view>& execution_threads) {
+  const DeviceAssignment* device_assignment =
+      module->config().has_static_device_assignment()
+          ? &module->config().static_device_assignment()
+          : nullptr;
+  bool changed = false;
+  for (HloComputation* comp :
+       module->MakeNonfusionComputations(execution_threads)) {
+    for (HloInstruction* instr : comp->instructions()) {
+      if (instr->opcode() != HloOpcode::kFusion ||
+          !IsCollectiveFusion(*instr)) {
+        continue;
+      }
+      ABSL_ASSIGN_OR_RETURN(
+          bool fusion_changed,
+          RewriteCollectiveFusion(Cast<HloFusionInstruction>(instr),
+                                  gpu_topology_, device_assignment));
+      changed |= fusion_changed;
+    }
+  }
+  return changed;
 }
 
 }  // namespace xla::gpu
