@@ -21,50 +21,70 @@ limitations under the License.
 #include "absl/base/call_once.h"
 #include "absl/log/log.h"
 #include "hwloc.h"
+#include "hwloc/bitmap.h"
 #include "tsl/platform/mem.h"
 #include "tsl/platform/numa.h"
 
 namespace tsl {
 namespace port {
 
+bool ConfigureHWLocTopology(hwloc_topology_t topology) {
+  if (hwloc_topology_set_flags(topology,
+                               HWLOC_TOPOLOGY_FLAG_DONT_CHANGE_BINDING)) {
+    LOG_FIRST_N(ERROR, 1) << "Call to hwloc_topology_set_flags() failed";
+    return false;
+  }
+  if (hwloc_topology_set_all_types_filter(topology,
+                                          HWLOC_TYPE_FILTER_KEEP_NONE)) {
+    LOG_FIRST_N(ERROR, 1)
+        << "Call to hwloc_topology_set_all_types_filter() failed";
+    return false;
+  }
+  // hwloc 2.x derives each NUMANODE's cpuset from its normal parent. With
+  // Package/Die filtered out, hwloc creates a synthetic Group to preserve the
+  // node's cpuset; filtering Group to KEEP_NONE collapses every node onto
+  // Machine with the full machine cpuset.
+  if (hwloc_topology_set_type_filter(topology, HWLOC_OBJ_GROUP,
+                                     HWLOC_TYPE_FILTER_KEEP_STRUCTURE)) {
+    LOG_FIRST_N(ERROR, 1)
+        << "Call to hwloc_topology_set_type_filter(HWLOC_OBJ_GROUP) failed";
+    return false;
+  }
+  if (hwloc_topology_set_components(
+          topology, HWLOC_TOPOLOGY_COMPONENTS_FLAG_BLACKLIST, "linuxio")) {
+    LOG_FIRST_N(ERROR, 1)
+        << "Call to hwloc_topology_set_components(linuxio) failed";
+    return false;
+  }
+  if (hwloc_topology_set_components(
+          topology, HWLOC_TOPOLOGY_COMPONENTS_FLAG_BLACKLIST, "x86") &&
+      errno != EINVAL) {
+    LOG_FIRST_N(ERROR, 1)
+        << "Call to hwloc_topology_set_components(x86) failed";
+    return false;
+  }
+  return true;
+}
+
 hwloc_topology_t GetHWLocTopology() {
   static absl::once_flag init_once;
   static hwloc_topology_t hwloc_topology_handle = nullptr;
   absl::call_once(init_once, [] {
-    if (hwloc_topology_init(&hwloc_topology_handle)) {
+    hwloc_topology_t topology = nullptr;
+    if (hwloc_topology_init(&topology)) {
       LOG_FIRST_N(ERROR, 1) << "Call to hwloc_topology_init() failed";
       return;
     }
-    if (hwloc_topology_set_flags(hwloc_topology_handle,
-                                 HWLOC_TOPOLOGY_FLAG_DONT_CHANGE_BINDING)) {
-      LOG_FIRST_N(ERROR, 1) << "Call to hwloc_topology_set_flags() failed";
+    if (!ConfigureHWLocTopology(topology)) {
+      hwloc_topology_destroy(topology);
       return;
     }
-    if (hwloc_topology_set_all_types_filter(hwloc_topology_handle,
-                                            HWLOC_TYPE_FILTER_KEEP_NONE)) {
-      LOG_FIRST_N(ERROR, 1)
-          << "Call to hwloc_topology_set_all_types_filter() failed";
-      return;
-    }
-    if (hwloc_topology_set_components(hwloc_topology_handle,
-                                      HWLOC_TOPOLOGY_COMPONENTS_FLAG_BLACKLIST,
-                                      "linuxio")) {
-      LOG_FIRST_N(ERROR, 1)
-          << "Call to hwloc_topology_set_components(linuxio) failed";
-      return;
-    }
-    if (hwloc_topology_set_components(hwloc_topology_handle,
-                                      HWLOC_TOPOLOGY_COMPONENTS_FLAG_BLACKLIST,
-                                      "x86") &&
-        errno != EINVAL) {
-      LOG_FIRST_N(ERROR, 1)
-          << "Call to hwloc_topology_set_components(x86) failed";
-      return;
-    }
-    if (hwloc_topology_load(hwloc_topology_handle)) {
+    if (hwloc_topology_load(topology)) {
       LOG_FIRST_N(ERROR, 1) << "Call to hwloc_topology_load() failed";
+      hwloc_topology_destroy(topology);
       return;
     }
+    hwloc_topology_handle = topology;
   });
   return hwloc_topology_handle;
 }
@@ -170,6 +190,11 @@ int NUMAGetThreadNodeAffinity() {
     return kNUMANoAffinity;
   }
 
+  // hwloc_bitmap_isincluded treats an empty bitmap as included in every set.
+  if (hwloc_bitmap_iszero(thread_cpuset.get())) {
+    return kNUMANoAffinity;
+  }
+
   hwloc_obj_t obj = nullptr;
   // Return the first NUMA node whose cpuset is a (non-proper) superset of
   // that of the current thread.
@@ -224,6 +249,12 @@ int NUMAGetMemAffinity(const void* ptr) {
   if (hwloc_get_area_memlocation(topology, ptr, 4, nodeset.get(),
                                  HWLOC_MEMBIND_BYNODESET)) {
     LOG_FIRST_N(ERROR, 1) << "Failed call to hwloc_get_area_memlocation.";
+    return kNUMANoAffinity;
+  }
+
+  // An unfaulted page yields an empty nodeset, which hwloc_bitmap_isincluded
+  // would otherwise report as included in node 0.
+  if (hwloc_bitmap_iszero(nodeset.get())) {
     return kNUMANoAffinity;
   }
 

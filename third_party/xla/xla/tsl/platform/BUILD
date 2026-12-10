@@ -632,6 +632,9 @@ tsl_cc_test(
     }),
     deps = [
         ":test",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/strings",
         "@com_google_googletest//:gtest_main",
     ] + select({
         "//xla/tsl:with_numa_support": [
