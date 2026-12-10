@@ -88,7 +88,6 @@ static void MakeTTGIR(mlir::OpPassManager* pm,
   pm->addPass(mt::gpu::intel::createTritonIntelGPUMaterializeBlockPointer());
   pm->addPass(mt::gpu::intel::createTritonIntelGPURemoveLayoutConversions());
   pm->addPass(mt::gpu::intel::createTritonIntelGPUFoldFpToFp());
-  pm->addPass(mt::gpu::intel::createTritonIntelGPUOptimizeDotOperands());
   pm->addPass(mt::gpu::intel::createTritonIntelGPUHoistLayoutConversions());
   mt::gpu::intel::TritonIntelGPUPipelineOptions pipeline_options;
   pipeline_options.numStages = num_stages;
