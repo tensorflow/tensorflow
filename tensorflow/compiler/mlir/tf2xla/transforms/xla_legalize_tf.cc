@@ -44,7 +44,6 @@ limitations under the License.
 #include "stablehlo/dialect/StablehloOps.h"  // from @stablehlo
 #include "stablehlo/transforms/Passes.h"  // from @stablehlo
 #include "tensorflow/compiler/mlir/tensorflow/transforms/lower_tf.h"
-#include "tensorflow/compiler/mlir/tf2xla/transforms/legalization_op_config.h"
 #include "tensorflow/compiler/mlir/tf2xla/transforms/legalize_tf_with_tf2xla_passes.h"
 #include "tensorflow/compiler/mlir/tf2xla/transforms/passes.h"
 #include "tensorflow/compiler/mlir/tf2xla/transforms/xla_legalize_targets.h"
@@ -71,15 +70,9 @@ auto *mlir_failed_legalization_count = tensorflow::monitoring::Counter<2>::New(
 
 class LegalizeTF : public impl::LegalizeTFBase<LegalizeTF> {
  public:
-  explicit LegalizeTF(bool legalize_chlo,
-                      std::optional<StringRef> tf2xla_fallback_device_type,
-                      bool prefer_tf2xla) {
+  explicit LegalizeTF(bool legalize_chlo, StringRef device_type) {
     legalize_chlo_ = legalize_chlo;
-    prefer_tf2xla_ = prefer_tf2xla;
-    use_tf2xla_fallback_ = tf2xla_fallback_device_type.has_value();
-    if (tf2xla_fallback_device_type.has_value()) {
-      device_type_ = tf2xla_fallback_device_type.value().str();
-    }
+    device_type_ = device_type.str();
   }
   /// Performs the lowering to XLA dialect.
   void runOnOperation() override;
@@ -87,28 +80,6 @@ class LegalizeTF : public impl::LegalizeTFBase<LegalizeTF> {
 
 #define GEN_PASS_DEF_LEGALIZETFMODULEPASS
 #include "tensorflow/compiler/mlir/tf2xla/transforms/xla_legalize_tf_passes.h.inc"
-
-// Patterns whose root op is in the set `include_ops` are moved from the set
-// `from` to the returned set. This is used to partition patterns by op so they
-// can be cleanly migrated from the old bridge to the MLIR bridge.
-RewritePatternSet PatternsIncludeOps(RewritePatternSet &from) {
-  RewritePatternSet to(from.getContext());
-  // Filter NativePatterns.
-  for (auto &pattern : from.getNativePatterns()) {
-    std::optional<OperationName> pat_op_name = pattern->getRootKind();
-    // If the pattern does not have a specific operation, always include it,
-    // If the pattern is in include_ops then include it.
-    bool include =
-        !pat_op_name || hlo::IsTypeLegalizedWithMlir(
-                            pat_op_name->getRegisteredInfo()->getTypeID());
-    if (include) to.add(std::move(pattern));
-  }
-
-  // Don't filter PDLPatterns.
-  to.add(std::move(from.getPDLPatterns()));
-
-  return to;
-}
 
 std::string OperationLegalityString(Operation *op,
                                     const ConversionTarget &target) {
@@ -173,15 +144,12 @@ mlir::LogicalResult StablehloToMhlo(Operation *op) {
   return success();
 }
 
-/// When `tf2xla_fallback_device_type` is not `None`, also uses legalization
-/// patterns from TF2XLA fallback for provided device type (see
-/// legalize_tf_with_tf2xla.cc for details). By default, TF2XLA fallback is
-/// not used.
-LogicalResult legalizeTF(Operation *op, bool legalize_chlo,
-                         std::optional<StringRef> tf2xla_fallback_device_type,
-                         bool prefer_tf2xla) {
+/// Uses legalization patterns from TF2XLA fallback for `device_type` (see
+/// legalize_tf_with_tf2xla.cc for details).
+LogicalResult legalizeTF(Operation* op, bool legalize_chlo,
+                         StringRef device_type) {
   MLIRContext *context = op->getContext();
-  RewritePatternSet legalize_lower_patterns(context);
+  RewritePatternSet patterns(context);
   // Note that the `OperationConverter` orders patterns lexicographically by:
   // 1) Ascending legalization depth (i.e., minimum number of patterns
   // necessary
@@ -193,36 +161,19 @@ LogicalResult legalizeTF(Operation *op, bool legalize_chlo,
   // 3) Op specific patterns over patterns with MatchAnyOpTypeTag.
   // 4) Order of patterns in `RewritePatternSet`.
 
-  // Add TF->HLO legalization patterns.
-  hlo::PopulateLegalizeTfPatterns(context, &legalize_lower_patterns);
+  // Add legacy MLIR TF->HLO rewrite patterns.
+  hlo::PopulateLegalizeTfPatterns(context, &patterns);
 
-  // Add TF->TF lowering patterns.
-  TF::PopulateTFLoweringBeforeHLOPatterns(context, &legalize_lower_patterns);
-
-  if (tf2xla_fallback_device_type && prefer_tf2xla) {
-    VLOG(1) << "TF to XLA legalization patterns are partitioned by op into "
-               "either native MLIR legalization, or TF2XLA fallback "
-               "legalzation, with a preference toward TF2XLA.";
-  } else if (tf2xla_fallback_device_type) {
-    VLOG(1) << "TF to XLA legalization patterns include all native patterns "
-               "and TF2XLA fallback patterns.";
-  } else {
-    VLOG(1) << "TF to XLA legalization patterns are native patterns only.";
-  }
-
-  // Set patterns to legalize_lower_patterns to check whether they should use
-  // MLIR or TF2XLA lowering patterns.
-  RewritePatternSet patterns = (tf2xla_fallback_device_type && prefer_tf2xla)
-                                   ? PatternsIncludeOps(legalize_lower_patterns)
-                                   : std::move(legalize_lower_patterns);
+  // Add TF->TF decomposition patterns run before HLO lowering.
+  TF::PopulateTFLoweringBeforeHLOPatterns(context, &patterns);
 
   Tf2XlaTypeConverter converter;
-  if (tf2xla_fallback_device_type) {
-    // Add TF->HLO legalization patterns via TF2XLA fallback.
-    PopulateLegalizeTfWithTf2XlaPatterns(tf2xla_fallback_device_type.value(),
-                                         patterns, context, converter,
-                                         prefer_tf2xla);
-  }
+  VLOG(1) << "TF to XLA legalization patterns include MLIR patterns "
+             "and TF2XLA kernel lowering for device "
+          << device_type.str();
+  // Add TF->HLO lowering via registered XLA op kernels (TF2XLA).
+  PopulateLegalizeTfWithTf2XlaPatterns(device_type, patterns, context,
+                                       converter);
 
   // Populate with CHLO->HLO lowerings to account for TF ops legalized to
   // CHLO first.
@@ -249,16 +200,11 @@ LogicalResult legalizeTF(Operation *op, bool legalize_chlo,
 void LegalizeTF::runOnOperation() {
   auto op = getOperation();
   VLOG(3) << "LegalizeTF(legalize_chlo=" << legalize_chlo_
-          << ", prefer_tf2xla=" << prefer_tf2xla_ << ") on module:\n"
+          << ", device_type=" << device_type_ << ") on module:\n"
           << mlir::debugString(*op);
   auto op_name = op->getName().getStringRef().str();
   mlir_legalization_count->GetCell(op_name)->IncrementBy(1);
-  std::optional<StringRef> tf2xla_fallback_device_type = std::nullopt;
-  if (use_tf2xla_fallback_) {
-    tf2xla_fallback_device_type = device_type_;
-  }
-  if (failed(legalizeTF(op, legalize_chlo_, tf2xla_fallback_device_type,
-                        prefer_tf2xla_))) {
+  if (failed(legalizeTF(op, legalize_chlo_, device_type_))) {
     signalPassFailure();
   }
 }
@@ -266,10 +212,8 @@ void LegalizeTF::runOnOperation() {
 }  // end namespace
 
 std::unique_ptr<OperationPass<ModuleOp>> createLegalizeTFPass(
-    bool legalize_chlo, std::optional<StringRef> tf2xla_fallback_device_type,
-    bool prefer_tf2xla) {
-  return std::make_unique<LegalizeTF>(
-      legalize_chlo, tf2xla_fallback_device_type, prefer_tf2xla);
+    bool legalize_chlo, StringRef device_type) {
+  return std::make_unique<LegalizeTF>(legalize_chlo, device_type);
 }
 
 }  // end namespace mhlo

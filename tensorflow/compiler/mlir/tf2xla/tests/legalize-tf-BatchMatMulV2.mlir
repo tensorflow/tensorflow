@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 // ==============================================================================
-// RUN: tf-opt -xla-legalize-tf %s | FileCheck %s
+// RUN: tf-opt "-xla-legalize-tf=device-type=" %s | FileCheck %s
 
 //===----------------------------------------------------------------------===//
 // tf.BatchMatMulV2 op legalizations.

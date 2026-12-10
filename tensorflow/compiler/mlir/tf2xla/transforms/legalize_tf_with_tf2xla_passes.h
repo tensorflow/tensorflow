@@ -46,16 +46,12 @@ class Tf2XlaTypeConverter : public TypeConverter {
   Tf2XlaTypeConverter();
 };
 
-/// Adds the TF to XLA via TF2XLA rewrite patterns to the pattern list.
-/// `prefer_tf2xla` means an op will be included iff it is not in
-/// `MlirLegalizedUnderPreferTf2XlaSet`. `!prefer_tf2xla` mean an op will be
-/// included if there is no native MLIR legalization for the op.
+/// Adds the TF to XLA via TF2XLA rewrite patterns to the pattern list for ops
+/// that do not have MLIR legalization patterns.
 void PopulateLegalizeTfWithTf2XlaPatterns(llvm::StringRef device_type,
                                           RewritePatternSet& patterns,
                                           MLIRContext* ctx,
-                                          Tf2XlaTypeConverter& converter,
-                                          bool prefer_tf2xla = false);
-
+                                          Tf2XlaTypeConverter& converter);
 
 }  // namespace mhlo
 }  // namespace mlir

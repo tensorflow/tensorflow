@@ -15,18 +15,19 @@ limitations under the License.
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <string>
 
 #include <gtest/gtest.h>
+#include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
 #include "llvm/ADT/StringRef.h"
-#include "mlir/Dialect/Func/IR/FuncOps.h"  // from @llvm-project
+#include "llvm/Support/raw_ostream.h"
 #include "mlir/IR/BuiltinOps.h"  // from @llvm-project
 #include "mlir/IR/DialectRegistry.h"  // from @llvm-project
 #include "mlir/IR/MLIRContext.h"  // from @llvm-project
 #include "mlir/IR/OwningOpRef.h"  // from @llvm-project
 #include "mlir/Pass/PassManager.h"  // from @llvm-project
-#include "mlir/Transforms/DialectConversion.h"  // from @llvm-project
 #include "tensorflow/compiler/mlir/tensorflow/dialect_registration.h"
 #include "tensorflow/compiler/mlir/tensorflow/utils/deserialize_mlir_module_utils.h"
 #include "tensorflow/compiler/mlir/tf2xla/transforms/passes.h"
@@ -76,9 +77,37 @@ bool BuildAndRunPipeline(absl::string_view module_string,
 std::function<void(PassManager*)> legalizeTFPasses() {
   return [](PassManager* pm) {
     pm->addPass(mlir::mhlo::createLegalizeTFPass(
-        /* legalize_chlo=*/true, llvm::StringRef("gpu/xpu"),
-        /* prefer_tf2xla=*/false));
+        /*legalize_chlo=*/true, llvm::StringRef("gpu/xpu")));
   };
+}
+
+std::function<void(PassManager*)> legalizeTFPassesForCpuJit() {
+  return [](PassManager* pm) {
+    pm->addPass(mlir::mhlo::createLegalizeTFPass(
+        /*legalize_chlo=*/true, llvm::StringRef("XLA_CPU_JIT")));
+  };
+}
+
+absl::StatusOr<std::string> RunLegalizeAndSerialize(
+    absl::string_view module_string,
+    const std::function<void(PassManager*)>& passes) {
+  mlir::registerPassManagerCLOptions();
+  MLIRContext context;
+  TF_ASSIGN_OR_RETURN(OwningOpRef<ModuleOp> module,
+                      GetMlirModuleFromString(module_string, &context));
+
+  PassManager pm(&context);
+  if (mlir::failed(mlir::applyPassManagerCLOptions(pm))) {
+    return absl::InternalError("Failed to apply pass manager CL options");
+  }
+  passes(&pm);
+  if (mlir::failed(pm.run(module.get()))) {
+    return absl::InternalError("Legalization pass failed");
+  }
+  std::string serialized;
+  llvm::raw_string_ostream os(serialized);
+  module->print(os);
+  return serialized;
 }
 
 TEST(XlaLegalizeTest, IllegalOp) {
@@ -111,6 +140,72 @@ TEST(XlaLegalizeTest, LegalOp) {
 
   EXPECT_TRUE(status);
   EXPECT_EQ(legalize_failure_count.Read("tf.InfeedDequeueTuple", "Unknown"), 1);
+}
+
+TEST(XlaLegalizeTest, LegalizesOpWithRegisteredXlaKernel) {
+  static constexpr char kXlaKernelOpStr[] = R"(
+  module attributes {tf.versions = {bad_consumers = [], min_consumer = 0 : i32, producer = 1442 : i32}} {
+    func.func @main(%arg0: tensor<2xf32>, %arg1: tensor<2xf32>) -> tensor<2xf32> {
+      %0 = "tf.TruncateMod"(%arg0, %arg1) : (tensor<2xf32>, tensor<2xf32>) -> tensor<2xf32>
+      func.return %0 : tensor<2xf32>
+    }
+  })";
+
+  absl::StatusOr<std::string> serialized =
+      RunLegalizeAndSerialize(kXlaKernelOpStr, legalizeTFPassesForCpuJit());
+  ASSERT_TRUE(serialized.ok()) << serialized.status();
+  EXPECT_EQ(serialized->find("tf.TruncateMod"), std::string::npos);
+  EXPECT_NE(serialized->find("mhlo.remainder"), std::string::npos);
+}
+
+TEST(XlaLegalizeTest, LegalizesOpWithMlirPattern) {
+  static constexpr char kMlirPatternOpStr[] = R"(
+  module attributes {tf.versions = {bad_consumers = [], min_consumer = 0 : i32, producer = 1442 : i32}} {
+    func.func @main(%arg0: tensor<2xf32>, %arg1: tensor<2xf32>) -> tensor<2xf32> {
+      %0 = "tf.Mod"(%arg0, %arg1) : (tensor<2xf32>, tensor<2xf32>) -> tensor<2xf32>
+      func.return %0 : tensor<2xf32>
+    }
+  })";
+
+  absl::StatusOr<std::string> serialized =
+      RunLegalizeAndSerialize(kMlirPatternOpStr, legalizeTFPassesForCpuJit());
+  ASSERT_TRUE(serialized.ok()) << serialized.status();
+  EXPECT_EQ(serialized->find("tf.Mod"), std::string::npos);
+  EXPECT_NE(serialized->find("mhlo.remainder"), std::string::npos);
+}
+
+TEST(XlaLegalizeTest, FallsBackToXlaKernelWhenMlirPatternDeclines) {
+  static constexpr char kPartialMlirOpStr[] = R"(
+  module attributes {tf.versions = {bad_consumers = [], min_consumer = 0 : i32, producer = 1442 : i32}} {
+    func.func @main(%arg0: tensor<2xf32>) -> tensor<2xbf16> {
+      %0 = "tf.Cast"(%arg0) {Truncate = true} : (tensor<2xf32>) -> tensor<2xbf16>
+      func.return %0 : tensor<2xbf16>
+    }
+  })";
+
+  absl::StatusOr<std::string> serialized =
+      RunLegalizeAndSerialize(kPartialMlirOpStr, legalizeTFPassesForCpuJit());
+  ASSERT_TRUE(serialized.ok()) << serialized.status();
+  EXPECT_EQ(serialized->find("tf.Cast"), std::string::npos);
+}
+
+TEST(XlaLegalizeTest, SkipsCompilerDependentXlaOpsWithoutCrashing) {
+  static constexpr char kCompilerDependentOpStr[] = R"(
+  module attributes {tf.versions = {bad_consumers = [], min_consumer = 0 : i32, producer = 1442 : i32}} {
+    func.func @main(%arg0: tensor<2xf32>) {
+      %0 = "tf._Arg"() {index = 0 : i32} : () -> tensor<2xf32>
+      "tf._Retval"(%0) {index = 0 : i32} : (tensor<2xf32>) -> ()
+      "tf.XlaSend"(%arg0) {tensor_name = "t"} : (tensor<2xf32>) -> ()
+      func.return
+    }
+  })";
+
+  absl::StatusOr<std::string> serialized = RunLegalizeAndSerialize(
+      kCompilerDependentOpStr, legalizeTFPassesForCpuJit());
+  ASSERT_TRUE(serialized.ok()) << serialized.status();
+  EXPECT_NE(serialized->find("tf._Arg"), std::string::npos);
+  EXPECT_NE(serialized->find("tf._Retval"), std::string::npos);
+  EXPECT_NE(serialized->find("tf.XlaSend"), std::string::npos);
 }
 }  // namespace
 
