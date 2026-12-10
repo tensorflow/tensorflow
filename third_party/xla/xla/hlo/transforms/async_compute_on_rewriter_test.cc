@@ -781,5 +781,62 @@ TEST_F(AsyncComputeOnRewriterTest, StartAndDoneSplitAcrossSiblingCalls) {
   EXPECT_THAT(RunFileCheck(module->ToString(), hlo_string), IsOkAndHolds(true));
 }
 
+TEST_F(AsyncComputeOnRewriterTest, SkipsMultiSlotPipelinedWhileLoop) {
+  constexpr absl::string_view hlo_string = R"(
+    HloModule MultiSlotWhile
+
+    %offload_comp (param: f32[8]) -> f32[8] {
+      %param = f32[8] parameter(0)
+      ROOT %neg = f32[8] negate(%param)
+    }
+
+    %body (p: (f32[8], f32[8], s32[])) -> (f32[8], f32[8], s32[]) {
+      %p = (f32[8], f32[8], s32[]) parameter(0)
+      %slot0 = f32[8] get-tuple-element(%p), index=0
+      %slot1 = f32[8] get-tuple-element(%p), index=1
+      %i = s32[] get-tuple-element(%p), index=2
+      %done_call = f32[8] custom-call(%slot0),
+          custom_call_target="compute-on-done"
+      %start_call = f32[8] custom-call(%done_call),
+          custom_call_target="compute-on-start",
+          called_computations={%offload_comp}
+      %one = s32[] constant(1)
+      %next_i = s32[] add(%i, %one)
+      ROOT %t = (f32[8], f32[8], s32[]) tuple(%slot1, %start_call, %next_i)
+    }
+
+    %cond (p: (f32[8], f32[8], s32[])) -> pred[] {
+      %p = (f32[8], f32[8], s32[]) parameter(0)
+      %i = s32[] get-tuple-element(%p), index=2
+      %n = s32[] constant(4)
+      ROOT %lt = pred[] compare(%i, %n), direction=LT
+    }
+
+    ENTRY %main (x0: f32[8], x1: f32[8]) -> f32[8] {
+      %x0 = f32[8] parameter(0)
+      %x1 = f32[8] parameter(1)
+      %zero = s32[] constant(0)
+      %init0 = f32[8] custom-call(%x0),
+          custom_call_target="compute-on-start",
+          called_computations={%offload_comp}
+      %init1 = f32[8] custom-call(%x1),
+          custom_call_target="compute-on-start",
+          called_computations={%offload_comp}
+      %init = (f32[8], f32[8], s32[]) tuple(%init0, %init1, %zero)
+      %w = (f32[8], f32[8], s32[]) while(%init), condition=%cond, body=%body
+      %epi_slot0 = f32[8] get-tuple-element(%w), index=0
+      ROOT %epi_done = f32[8] custom-call(%epi_slot0),
+          custom_call_target="compute-on-done"
+    }
+  )";
+
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+  AsyncComputeOnRewriter rewriter(/*use_legacy_collectives=*/false);
+  EXPECT_THAT(rewriter.Run(module.get()), IsOkAndHolds(false));
+  EXPECT_NE(FindInstruction(module.get(), "start_call"), nullptr);
+  EXPECT_NE(FindInstruction(module.get(), "done_call"), nullptr);
+  EXPECT_NE(FindInstruction(module.get(), "epi_done"), nullptr);
+}
+
 }  // namespace
 }  // namespace xla

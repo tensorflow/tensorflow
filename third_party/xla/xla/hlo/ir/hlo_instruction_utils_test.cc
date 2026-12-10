@@ -26,6 +26,7 @@ limitations under the License.
 #include <gtest/gtest.h>
 #include "absl/status/status.h"
 #include "absl/status/status_matchers.h"
+#include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "xla/comparison_util.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
@@ -36,6 +37,7 @@ limitations under the License.
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
 #include "xla/hlo/utils/hlo_query.h"
 #include "xla/literal_util.h"
+#include "xla/shape.h"
 #include "xla/shape_util.h"
 #include "xla/tsl/platform/statusor.h"
 #include "xla/xla_data.pb.h"
@@ -48,6 +50,10 @@ namespace {
 
 using ::absl_testing::IsOkAndHolds;
 using ::absl_testing::StatusIs;
+using ::testing::ElementsAre;
+using ::testing::FieldsAre;
+using ::testing::HasSubstr;
+using ::testing::IsEmpty;
 using ::testing::Pair;
 using ::testing::UnorderedElementsAre;
 
@@ -1081,6 +1087,708 @@ ENTRY main {
   EXPECT_EQ(async::FindAsyncStart(big_done), big);
   EXPECT_EQ(async::FindAsyncDone(big), big_done);
   EXPECT_EQ(async::FindAsyncDone(small), small_done);
+}
+
+TEST_F(HloInstructionUtilsTest, TraceAsyncDataflowMemoizesDeepWhileDiamond) {
+  // Keep depth small enough that a memoization regression fails fast on the
+  // visit-count bound (~2^16 paths) instead of hitting the test timeout.
+  constexpr int kDepth = 16;
+  std::string hlo = R"(
+HloModule test
+
+async_comp {
+  p0 = f32[] parameter(0)
+  ROOT r = f32[] copy(p0)
+}
+
+cond {
+  p = (s32[], f32[]) parameter(0)
+  i = s32[] get-tuple-element(p), index=0
+  n = s32[] constant(4)
+  ROOT lt = pred[] compare(i, n), direction=LT
+}
+)";
+  for (int i = 0; i < kDepth; ++i) {
+    absl::StrAppend(&hlo, "\nbody_", i, R"( {
+  p = (s32[], f32[]) parameter(0)
+  idx = s32[] get-tuple-element(p), index=0
+  val = f32[] get-tuple-element(p), index=1
+  ROOT r = (s32[], f32[]) tuple(idx, val)
+}
+)");
+  }
+  absl::StrAppend(&hlo, R"(
+ENTRY main {
+  p0 = f32[] parameter(0)
+  zero = s32[] constant(0)
+  start = ((f32[]), f32[], s32[]) async-start(p0), calls=async_comp
+  start_ops = (f32[]) get-tuple-element(start), index=0
+  w_init = (s32[], f32[]) tuple(zero, p0)
+)");
+  for (int i = 0; i < kDepth; ++i) {
+    const std::string prev = (i == 0) ? "w_init" : absl::StrCat("w_", i - 1);
+    absl::StrAppend(&hlo, "  w_", i, " = (s32[], f32[]) while(", prev,
+                    "), condition=cond, body=body_", i, "\n");
+  }
+  absl::StrAppend(&hlo, "  dead_val = f32[] get-tuple-element(w_", kDepth - 1,
+                  R"(), index=1
+  ctx = ((f32[]), f32[], s32[]) tuple(start_ops, dead_val, zero)
+  done = f32[] async-done(ctx)
+  ROOT r = f32[] copy(done)
+}
+)");
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(hlo));
+  HloInstruction* start = FindInstruction(module.get(), "start");
+  HloInstruction* start_ops = FindInstruction(module.get(), "start_ops");
+  HloInstruction* dead_val = FindInstruction(module.get(), "dead_val");
+  HloInstruction* ctx = FindInstruction(module.get(), "ctx");
+
+  int dead_visits = 0;
+  auto count_and_match_start = [&](int& counter) {
+    return [&counter](const HloInstruction* node) {
+      ++counter;
+      return node->IsAsyncStart();
+    };
+  };
+  std::vector<async::AsyncTraceStep> dead_steps;
+  EXPECT_EQ(async::TraceAsyncDataflow(
+                dead_val, count_and_match_start(dead_visits), &dead_steps),
+            nullptr);
+  EXPECT_THAT(dead_steps, IsEmpty());
+  // Each while loop has 6 instructions; permanent memoization bounds visits
+  // linearly in `kDepth` instead of exploring 2^kDepth paths.
+  EXPECT_LE(dead_visits, 10 * kDepth);
+
+  int ctx_visits = 0;
+  std::vector<async::AsyncTraceStep> steps;
+  EXPECT_EQ(
+      async::TraceAsyncDataflow(ctx, count_and_match_start(ctx_visits), &steps),
+      start);
+  EXPECT_LE(ctx_visits, 10 * kDepth);
+  EXPECT_THAT(steps, ElementsAre(FieldsAre(ctx, 0), FieldsAre(start_ops, 0)));
+  EXPECT_EQ(async::FindAsyncProducer(ctx), start);
+}
+
+TEST_F(HloInstructionUtilsTest, IsValidReverseShapeIndex) {
+  const Shape scalar = ShapeUtil::MakeShape(F32, {});
+  const Shape empty_tuple = ShapeUtil::MakeTupleShape({});
+  const Shape flat_tuple =
+      ShapeUtil::MakeTupleShape({scalar, ShapeUtil::MakeShape(S32, {})});
+  const Shape asymmetric = ShapeUtil::MakeTupleShape({scalar, flat_tuple});
+
+  EXPECT_TRUE(async::async_detail::IsValidReverseShapeIndex(scalar, {}));
+  EXPECT_TRUE(async::async_detail::IsValidReverseShapeIndex(empty_tuple, {}));
+  EXPECT_TRUE(async::async_detail::IsValidReverseShapeIndex(flat_tuple, {}));
+  EXPECT_FALSE(async::async_detail::IsValidReverseShapeIndex(scalar, {0}));
+  EXPECT_FALSE(async::async_detail::IsValidReverseShapeIndex(empty_tuple, {0}));
+  EXPECT_FALSE(async::async_detail::IsValidReverseShapeIndex(flat_tuple, {-1}));
+  EXPECT_FALSE(async::async_detail::IsValidReverseShapeIndex(flat_tuple, {2}));
+
+  // LIFO stack `{0, 1}` means outer index 1 (`flat_tuple`), then inner index 0.
+  EXPECT_TRUE(
+      async::async_detail::IsValidReverseShapeIndex(asymmetric, {0, 1}));
+  EXPECT_TRUE(
+      async::async_detail::IsValidReverseShapeIndex(asymmetric, {1, 1}));
+  EXPECT_FALSE(
+      async::async_detail::IsValidReverseShapeIndex(asymmetric, {2, 1}));
+  EXPECT_FALSE(
+      async::async_detail::IsValidReverseShapeIndex(asymmetric, {-1, 1}));
+  // `{1, 0}` means outer index 0 (`scalar`), which is not a tuple.
+  EXPECT_FALSE(
+      async::async_detail::IsValidReverseShapeIndex(asymmetric, {1, 0}));
+}
+
+TEST_F(HloInstructionUtilsTest,
+       TraceAsyncDataflowThroughAsymmetricNestedTuple) {
+  constexpr absl::string_view kHlo = R"(
+HloModule test
+
+async_comp {
+  p0 = f32[] parameter(0)
+  ROOT r = f32[] copy(p0)
+}
+
+ENTRY main {
+  p0 = f32[] parameter(0)
+  zero = s32[] constant(0)
+  start = ((f32[]), f32[], s32[]) async-start(p0), calls=async_comp
+  pair = (((f32[]), f32[], s32[]), s32[]) tuple(start, zero)
+  outer = (f32[], (((f32[]), f32[], s32[]), s32[])) tuple(p0, pair)
+  inner = (((f32[]), f32[], s32[]), s32[]) get-tuple-element(outer), index=1
+  leaf = ((f32[]), f32[], s32[]) get-tuple-element(inner), index=0
+  ROOT done = f32[] async-done(leaf)
+}
+)";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  HloInstruction* start = FindInstruction(module.get(), "start");
+  HloInstruction* pair = FindInstruction(module.get(), "pair");
+  HloInstruction* outer = FindInstruction(module.get(), "outer");
+  HloInstruction* inner = FindInstruction(module.get(), "inner");
+  HloInstruction* leaf = FindInstruction(module.get(), "leaf");
+
+  std::vector<async::AsyncTraceStep> steps;
+  EXPECT_EQ(async::TraceAsyncDataflow(leaf, start, &steps), start);
+  EXPECT_THAT(steps, ElementsAre(FieldsAre(leaf, 0), FieldsAre(inner, 0),
+                                 FieldsAre(outer, 1), FieldsAre(pair, 0)));
+  EXPECT_EQ(async::FindAsyncProducer(leaf), start);
+}
+
+TEST_F(HloInstructionUtilsTest, TraceAsyncDataflowMemoizesDistinctTupleSlots) {
+  // Rebuilt context tuple `ctx` visits operand 1 (`from_slot1`) before operand
+  // 0 (`from_slot0`). Permanent memoization must key on `(instr, ShapeIndex)`
+  // so failing at `(shared, {1})` does not block `(shared, {0})`.
+  constexpr absl::string_view kHlo = R"(
+HloModule test
+
+async_comp {
+  p0 = f32[] parameter(0)
+  ROOT r = f32[] copy(p0)
+}
+
+ENTRY main {
+  p0 = f32[] parameter(0)
+  zero = s32[] constant(0)
+  start = ((f32[]), f32[], s32[]) async-start(p0), calls=async_comp
+  start_ops = (f32[]) get-tuple-element(start), index=0
+  shared = ((f32[]), f32[]) tuple(start_ops, p0)
+  from_slot0 = (f32[]) get-tuple-element(shared), index=0
+  from_slot1 = f32[] get-tuple-element(shared), index=1
+  ctx = ((f32[]), f32[], s32[]) tuple(from_slot0, from_slot1, zero)
+  ROOT done = f32[] async-done(ctx)
+}
+)";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  HloInstruction* start = FindInstruction(module.get(), "start");
+  HloInstruction* start_ops = FindInstruction(module.get(), "start_ops");
+  HloInstruction* shared = FindInstruction(module.get(), "shared");
+  HloInstruction* from_slot0 = FindInstruction(module.get(), "from_slot0");
+  HloInstruction* ctx = FindInstruction(module.get(), "ctx");
+
+  std::vector<async::AsyncTraceStep> steps;
+  EXPECT_EQ(async::TraceAsyncDataflow(
+                ctx, [](const HloInstruction* n) { return n->IsAsyncStart(); },
+                &steps),
+            start);
+  EXPECT_THAT(steps,
+              ElementsAre(FieldsAre(ctx, 0), FieldsAre(from_slot0, 0),
+                          FieldsAre(shared, 0), FieldsAre(start_ops, 0)));
+  EXPECT_EQ(async::FindAsyncProducer(ctx), start);
+}
+
+TEST_F(HloInstructionUtilsTest,
+       TraceAsyncDataflowRollsBackFailedWhileBodyBranch) {
+  constexpr absl::string_view kHlo = R"(
+HloModule test
+
+async_comp {
+  p0 = f32[] parameter(0)
+  ROOT r = f32[] copy(p0)
+}
+
+body {
+  p = (((f32[]), f32[], s32[]), s32[]) parameter(0)
+  state = ((f32[]), f32[], s32[]) get-tuple-element(p), index=0
+  i = s32[] get-tuple-element(p), index=1
+  one = s32[] constant(1)
+  next_i = s32[] add(i, one)
+  dead = f32[] constant(0.0)
+  dead_ops = (f32[]) tuple(dead)
+  dead_ctx = ((f32[]), f32[], s32[]) tuple(dead_ops, dead, one)
+  ROOT t = (((f32[]), f32[], s32[]), s32[]) tuple(dead_ctx, next_i)
+}
+
+cond {
+  p = (((f32[]), f32[], s32[]), s32[]) parameter(0)
+  i = s32[] get-tuple-element(p), index=1
+  n = s32[] constant(4)
+  ROOT lt = pred[] compare(i, n), direction=LT
+}
+
+ENTRY main {
+  p0 = f32[] parameter(0)
+  zero = s32[] constant(0)
+  start = ((f32[]), f32[], s32[]) async-start(p0), calls=async_comp
+  init = (((f32[]), f32[], s32[]), s32[]) tuple(start, zero)
+  w = (((f32[]), f32[], s32[]), s32[]) while(init), condition=cond, body=body
+  epi = ((f32[]), f32[], s32[]) get-tuple-element(w), index=0
+  ROOT done = f32[] async-done(epi)
+}
+)";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  HloInstruction* start = FindInstruction(module.get(), "start");
+  HloInstruction* init = FindInstruction(module.get(), "init");
+  HloInstruction* w = FindInstruction(module.get(), "w");
+  HloInstruction* epi = FindInstruction(module.get(), "epi");
+
+  std::vector<async::AsyncTraceStep> steps;
+  EXPECT_EQ(async::TraceAsyncDataflow(epi, start, &steps), start);
+  // The failed `w -> body ROOT t -> dead_ctx` branch must leave no stale steps.
+  EXPECT_THAT(steps, ElementsAre(FieldsAre(epi, 0), FieldsAre(w, 0),
+                                 FieldsAre(init, 0)));
+}
+
+TEST_F(HloInstructionUtilsTest, TraceAsyncDataflowThroughLoopCarriedSlotShift) {
+  constexpr absl::string_view kHlo = R"(
+HloModule test
+
+async_comp {
+  p0 = f32[2,4] parameter(0)
+  ROOT r = f32[2,4] copy(p0)
+}
+
+body {
+  p = (((f32[2,4]), f32[2,4], s32[]), ((f32[2,4]), f32[2,4], s32[]), s32[]) parameter(0)
+  slot0 = ((f32[2,4]), f32[2,4], s32[]) get-tuple-element(p), index=0
+  slot1 = ((f32[2,4]), f32[2,4], s32[]) get-tuple-element(p), index=1
+  i = s32[] get-tuple-element(p), index=2
+  done = f32[2,4] async-done(slot0)
+  next_start = ((f32[2,4]), f32[2,4], s32[]) async-start(done), calls=async_comp
+  one = s32[] constant(1)
+  next_i = s32[] add(i, one)
+  ROOT t = (((f32[2,4]), f32[2,4], s32[]), ((f32[2,4]), f32[2,4], s32[]), s32[]) tuple(slot1, next_start, next_i)
+}
+
+cond {
+  p = (((f32[2,4]), f32[2,4], s32[]), ((f32[2,4]), f32[2,4], s32[]), s32[]) parameter(0)
+  i = s32[] get-tuple-element(p), index=2
+  n = s32[] constant(4)
+  ROOT lt = pred[] compare(i, n), direction=LT
+}
+
+ENTRY main {
+  buf0 = f32[2,4] parameter(0)
+  buf1 = f32[2,4] parameter(1)
+  zero = s32[] constant(0)
+  init_start0 = ((f32[2,4]), f32[2,4], s32[]) async-start(buf0), calls=async_comp
+  init_start1 = ((f32[2,4]), f32[2,4], s32[]) async-start(buf1), calls=async_comp
+  init = (((f32[2,4]), f32[2,4], s32[]), ((f32[2,4]), f32[2,4], s32[]), s32[]) tuple(init_start0, init_start1, zero)
+  w = (((f32[2,4]), f32[2,4], s32[]), ((f32[2,4]), f32[2,4], s32[]), s32[]) while(init), condition=cond, body=body
+  epi_slot0 = ((f32[2,4]), f32[2,4], s32[]) get-tuple-element(w), index=0
+  epi_slot1 = ((f32[2,4]), f32[2,4], s32[]) get-tuple-element(w), index=1
+  ROOT epi_done = f32[2,4] async-done(epi_slot1)
+}
+)";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  HloInstruction* p = FindInstruction(module.get(), "p");
+  HloInstruction* slot0 = FindInstruction(module.get(), "slot0");
+  HloInstruction* slot1 = FindInstruction(module.get(), "slot1");
+  HloInstruction* t = FindInstruction(module.get(), "t");
+  HloInstruction* init = FindInstruction(module.get(), "init");
+  HloInstruction* init_start0 = FindInstruction(module.get(), "init_start0");
+  HloInstruction* init_start1 = FindInstruction(module.get(), "init_start1");
+  HloInstruction* next_start = FindInstruction(module.get(), "next_start");
+  HloInstruction* epi_slot0 = FindInstruction(module.get(), "epi_slot0");
+  HloInstruction* epi_slot1 = FindInstruction(module.get(), "epi_slot1");
+  HloInstruction* epi_done = FindInstruction(module.get(), "epi_done");
+  HloInstruction* w = FindInstruction(module.get(), "w");
+
+  EXPECT_EQ(async::FindAsyncProducer(slot0), init_start0);
+  EXPECT_EQ(async::FindAsyncProducer(epi_slot0), init_start1);
+
+  // Targeting `init_start1` from `slot0` fails on `init{0}` (rolling back that
+  // branch), follows the `kParameter -> body ROOT` back-edge without adding a
+  // synthetic step, and revisits `p` at `{1}`.
+  std::vector<async::AsyncTraceStep> steps;
+  EXPECT_EQ(async::TraceAsyncDataflow(slot0, init_start1, &steps), init_start1);
+  EXPECT_THAT(steps, ElementsAre(FieldsAre(slot0, 0), FieldsAre(t, 0),
+                                 FieldsAre(slot1, 0), FieldsAre(p, 0),
+                                 FieldsAre(init, 1)));
+
+  // `TraceDataflowPath` evaluates `is_target` before stopping at `kWhile`.
+  EXPECT_THAT(async::TraceDataflowPath(epi_done, w),
+              ::testing::Optional(ElementsAre(FieldsAre(epi_slot1, 0))));
+
+  // Forward chain lookup does not enter while bodies, so `init_start1` has no
+  // matched async-done even though `epi_slot0` / `slot0` trace back to it.
+  EXPECT_EQ(async::FindAsyncDone(init_start1), nullptr);
+  EXPECT_EQ(async::FindAsyncProducer(epi_slot1), next_start);
+}
+
+TEST_F(HloInstructionUtilsTest,
+       TraceAsyncDataflowSlotShiftNonAsyncInitAndSyncReject) {
+  // Pins verifier behavior when both loop init slots are non-async: consistent
+  // with single-slot loops, HloVerifier accepts the module because `slot0`
+  // reaches `next_start` via the rotating back-edge `{0} -> {1}`.
+  constexpr absl::string_view kHlo = R"(
+HloModule test
+
+async_comp {
+  p0 = f32[2,4] parameter(0)
+  ROOT r = f32[2,4] copy(p0)
+}
+
+body {
+  p = (((f32[2,4]), f32[2,4], s32[]), ((f32[2,4]), f32[2,4], s32[]), s32[]) parameter(0)
+  slot0 = ((f32[2,4]), f32[2,4], s32[]) get-tuple-element(p), index=0
+  slot1 = ((f32[2,4]), f32[2,4], s32[]) get-tuple-element(p), index=1
+  i = s32[] get-tuple-element(p), index=2
+  done = f32[2,4] async-done(slot0)
+  next_start = ((f32[2,4]), f32[2,4], s32[]) async-start(done), calls=async_comp
+  one = s32[] constant(1)
+  next_i = s32[] add(i, one)
+  ROOT t = (((f32[2,4]), f32[2,4], s32[]), ((f32[2,4]), f32[2,4], s32[]), s32[]) tuple(slot1, next_start, next_i)
+}
+
+cond {
+  p = (((f32[2,4]), f32[2,4], s32[]), ((f32[2,4]), f32[2,4], s32[]), s32[]) parameter(0)
+  i = s32[] get-tuple-element(p), index=2
+  n = s32[] constant(4)
+  ROOT lt = pred[] compare(i, n), direction=LT
+}
+
+ENTRY main {
+  dummy0 = ((f32[2,4]), f32[2,4], s32[]) parameter(0)
+  dummy1 = ((f32[2,4]), f32[2,4], s32[]) parameter(1)
+  zero = s32[] constant(0)
+  init = (((f32[2,4]), f32[2,4], s32[]), ((f32[2,4]), f32[2,4], s32[]), s32[]) tuple(dummy0, dummy1, zero)
+  w = (((f32[2,4]), f32[2,4], s32[]), ((f32[2,4]), f32[2,4], s32[]), s32[]) while(init), condition=cond, body=body
+  ROOT epi_slot0 = ((f32[2,4]), f32[2,4], s32[]) get-tuple-element(w), index=0
+}
+)";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  HloComputation* body = module->GetComputationWithName("body");
+  ASSERT_NE(body, nullptr);
+  HloInstruction* p = FindInstruction(module.get(), "p");
+  HloInstruction* slot0 = FindInstruction(module.get(), "slot0");
+  HloInstruction* slot1 = FindInstruction(module.get(), "slot1");
+  HloInstruction* done = FindInstruction(module.get(), "done");
+  HloInstruction* next_start = FindInstruction(module.get(), "next_start");
+  HloInstruction* t = FindInstruction(module.get(), "t");
+  HloInstruction* epi_slot0 = FindInstruction(module.get(), "epi_slot0");
+
+  EXPECT_EQ(async::FindAsyncProducer(slot0), next_start);
+  EXPECT_EQ(async::FindAsyncProducer(epi_slot0), next_start);
+
+  // Direct TraceAsyncDataflow follows the rotating back-edge without recording
+  // `kParameter -> body ROOT` steps, so the reversed path repeats `t` and
+  // PropagateDataflow rejects it without mutating `t`/`slot1`.
+  std::vector<async::AsyncTraceStep> backward_steps;
+  EXPECT_EQ(async::TraceAsyncDataflow(done->mutable_operand(0), next_start,
+                                      &backward_steps),
+            next_start);
+  std::vector<async::AsyncTraceStep> forward_steps(backward_steps.rbegin(),
+                                                   backward_steps.rend());
+  EXPECT_THAT(forward_steps, ElementsAre(FieldsAre(t, 1), FieldsAre(slot1, 0),
+                                         FieldsAre(t, 0), FieldsAre(slot0, 0)));
+  EXPECT_THAT(async::PropagateDataflow(forward_steps, next_start),
+              StatusIs(absl::StatusCode::kInternal, HasSubstr("Non-simple")));
+
+  // TraceDataflowPath does not cross `kParameter`/`kWhile` loop boundaries, so
+  // rewriters skip loop-carried pairs cleanly and ReplaceWithSyncVariant fails
+  // without mutating `t`/`slot1` or introducing a cycle in `body`.
+  EXPECT_EQ(async::TraceDataflowPath(done, next_start), std::nullopt);
+  EXPECT_THAT(async::TraceDataflowPath(done, p),
+              ::testing::Optional(ElementsAre(FieldsAre(slot0, 0))));
+  EXPECT_THAT(
+      body->ReplaceWithSyncVariant(next_start, done),
+      StatusIs(absl::StatusCode::kInternal, HasSubstr("Could not trace")));
+  EXPECT_EQ(t->operand(0), slot1);
+  EXPECT_EQ(t->operand(1), next_start);
+  EXPECT_EQ(slot1->operand(0), p);
+  EXPECT_EQ(slot0->operand(0), p);
+  EXPECT_EQ(body->MakeInstructionPostOrder().size(), body->instruction_count());
+}
+
+TEST_F(HloInstructionUtilsTest,
+       PropagateDataflowRejectsNonSimpleAndCrossComputationPaths) {
+  constexpr absl::string_view kHlo = R"(
+HloModule test
+
+other {
+  p = f32[] parameter(0)
+  ROOT c = f32[] copy(p)
+}
+
+ENTRY main {
+  p0 = f32[] parameter(0)
+  p1 = f32[2] parameter(1)
+  c0 = f32[] copy(p0)
+  t = (f32[], f32[]) tuple(c0, p0)
+  g = f32[] get-tuple-element(t), index=0
+  call_res = f32[] call(p0), to_apply=other
+  ROOT out = (f32[], f32[]) tuple(g, call_res)
+}
+)";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  HloInstruction* p0 = FindInstruction(module.get(), "p0");
+  HloInstruction* p1 = FindInstruction(module.get(), "p1");
+  HloInstruction* c0 = FindInstruction(module.get(), "c0");
+  HloInstruction* t = FindInstruction(module.get(), "t");
+  HloInstruction* g = FindInstruction(module.get(), "g");
+  HloInstruction* other_copy = FindInstruction(module.get(), "c");
+
+  // Duplicate instruction in path (even with a valid step preceding it).
+  std::vector<async::AsyncTraceStep> dup_path = {{t, 0}, {g, 0}, {t, 1}};
+  EXPECT_THAT(async::PropagateDataflow(dup_path, p1),
+              StatusIs(absl::StatusCode::kInternal, HasSubstr("Non-simple")));
+  EXPECT_EQ(t->operand(0), c0);
+  EXPECT_EQ(t->shape().tuple_shapes(0), ShapeUtil::MakeShape(F32, {}));
+
+  // Source revisited inside forward path.
+  std::vector<async::AsyncTraceStep> source_cycle = {{c0, 0}};
+  EXPECT_THAT(async::PropagateDataflow(source_cycle, c0),
+              StatusIs(absl::StatusCode::kInternal, HasSubstr("Non-simple")));
+
+  // Step from a different computation.
+  std::vector<async::AsyncTraceStep> cross_comp = {{c0, 0}, {other_copy, 0}};
+  EXPECT_THAT(async::PropagateDataflow(cross_comp, p1),
+              StatusIs(absl::StatusCode::kInternal,
+                       HasSubstr("different computation")));
+  EXPECT_EQ(c0->operand(0), p0);
+  EXPECT_EQ(c0->shape(), ShapeUtil::MakeShape(F32, {}));
+}
+
+TEST_F(HloInstructionUtilsTest,
+       PropagateDataflowRejectsOutOfBoundsAndShapeIncompatibleSteps) {
+  constexpr absl::string_view kHlo = R"(
+HloModule test
+
+async_comp {
+  ap0 = f32[] parameter(0)
+  ROOT r = f32[] copy(ap0)
+}
+
+ENTRY main {
+  p0 = f32[] parameter(0)
+  p1 = f32[2] parameter(1)
+  small_tup = (f32[]) tuple(p0)
+  zero = s32[] constant(0)
+  c0 = f32[] copy(p0)
+  t = (f32[], f32[]) tuple(c0, p0)
+  g0 = f32[] get-tuple-element(t), index=0
+  g1 = f32[] get-tuple-element(t), index=1
+  t_nested = ((f32[])) tuple(small_tup)
+  g_outer = (f32[]) get-tuple-element(t_nested), index=0
+  g_inner = f32[] get-tuple-element(g_outer), index=0
+  zero_cc = f32[] custom-call(), custom_call_target="Sharding"
+  start = ((f32[]), f32[], s32[]) async-start(p0), calls=async_comp
+  start_ops = (f32[]) get-tuple-element(start), index=0
+  ctx = ((f32[]), f32[], s32[]) tuple(start_ops, p0, zero)
+  done = f32[] async-done(ctx)
+  ROOT out = (f32[], f32[], f32[], f32[], f32[]) tuple(g0, g1, g_inner, zero_cc, done)
+}
+)";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  HloInstruction* p0 = FindInstruction(module.get(), "p0");
+  HloInstruction* p1 = FindInstruction(module.get(), "p1");
+  HloInstruction* small_tup = FindInstruction(module.get(), "small_tup");
+  HloInstruction* c0 = FindInstruction(module.get(), "c0");
+  HloInstruction* t = FindInstruction(module.get(), "t");
+  HloInstruction* g0 = FindInstruction(module.get(), "g0");
+  HloInstruction* g1 = FindInstruction(module.get(), "g1");
+  HloInstruction* t_nested = FindInstruction(module.get(), "t_nested");
+  HloInstruction* g_outer = FindInstruction(module.get(), "g_outer");
+  HloInstruction* g_inner = FindInstruction(module.get(), "g_inner");
+  HloInstruction* zero_cc = FindInstruction(module.get(), "zero_cc");
+  HloInstruction* start = FindInstruction(module.get(), "start");
+  HloInstruction* start_ops = FindInstruction(module.get(), "start_ops");
+  HloInstruction* ctx = FindInstruction(module.get(), "ctx");
+  HloInstruction* done = FindInstruction(module.get(), "done");
+  const Shape scalar = ShapeUtil::MakeShape(F32, {});
+
+  // Out-of-bounds operand indices on kTuple.
+  EXPECT_THAT(
+      async::PropagateDataflow({{c0, 0}, {t, 2}}, p1),
+      StatusIs(absl::StatusCode::kInternal, HasSubstr("out of bounds")));
+  EXPECT_THAT(
+      async::PropagateDataflow({{c0, 0}, {t, -1}}, p1),
+      StatusIs(absl::StatusCode::kInternal, HasSubstr("out of bounds")));
+  EXPECT_EQ(c0->operand(0), p0);
+  EXPECT_EQ(c0->shape(), scalar);
+
+  // Unary step with zero operands.
+  EXPECT_THAT(async::PropagateDataflow({{c0, 0}, {zero_cc, 0}}, p1),
+              StatusIs(absl::StatusCode::kInternal, HasSubstr("no operands")));
+  EXPECT_EQ(c0->operand(0), p0);
+  EXPECT_EQ(c0->shape(), scalar);
+
+  // Non-tuple and too-small tuple shapes flowing into kGetTupleElement.
+  EXPECT_THAT(
+      async::PropagateDataflow({{c0, 0}, {g0, 0}}, p1),
+      StatusIs(absl::StatusCode::kInternal, HasSubstr("Incompatible shape")));
+  EXPECT_THAT(
+      async::PropagateDataflow({{c0, 0}, {g1, 0}}, small_tup),
+      StatusIs(absl::StatusCode::kInternal, HasSubstr("Incompatible shape")));
+  EXPECT_EQ(c0->operand(0), p0);
+  EXPECT_EQ(c0->shape(), scalar);
+  EXPECT_EQ(g0->operand(0), t);
+  EXPECT_EQ(g1->operand(0), t);
+
+  // Simulated nested tuple update catches downstream GTE shape mismatch before
+  // mutating earlier steps.
+  EXPECT_THAT(
+      async::PropagateDataflow({{t_nested, 0}, {g_outer, 0}, {g_inner, 0}}, p1),
+      StatusIs(absl::StatusCode::kInternal, HasSubstr("Incompatible shape")));
+  EXPECT_EQ(t_nested->operand(0), small_tup);
+  EXPECT_EQ(g_outer->operand(0), t_nested);
+  EXPECT_EQ(g_inner->operand(0), g_outer);
+
+  // ReplaceWithSyncVariant on a rebuilt context tuple rejects non-tuple sync
+  // replacement flowing into `start_ops = gte(start, 0)` without mutating it.
+  EXPECT_THAT(
+      module->entry_computation()->ReplaceWithSyncVariant(start, done),
+      StatusIs(absl::StatusCode::kInternal, HasSubstr("Incompatible shape")));
+  EXPECT_EQ(start_ops->operand(0), start);
+  EXPECT_EQ(ctx->operand(0), start_ops);
+
+  // Unverified kTuple whose shape is narrower than operand_count() or non-tuple
+  // is also rejected before mutating earlier steps.
+  const Shape orig_t_shape = t->shape();
+  *t->mutable_shape() = ShapeUtil::MakeTupleShape({scalar});
+  EXPECT_THAT(
+      async::PropagateDataflow({{c0, 0}, {t, 1}}, p1),
+      StatusIs(absl::StatusCode::kInternal, HasSubstr("out of bounds")));
+  *t->mutable_shape() = scalar;
+  EXPECT_THAT(
+      async::PropagateDataflow({{c0, 0}, {t, 0}}, p1),
+      StatusIs(absl::StatusCode::kInternal, HasSubstr("Expected tuple shape")));
+  *t->mutable_shape() = orig_t_shape;
+  EXPECT_EQ(c0->operand(0), p0);
+  EXPECT_EQ(c0->shape(), scalar);
+}
+
+TEST_F(HloInstructionUtilsTest,
+       TraceAsyncDataflowTerminatesOnMalformedCyclicWhile) {
+  // Guards the IsValidReverseShapeIndex termination bound against unbounded
+  // LIFO ShapeIndex growth under `(instr, ShapeIndex)` memoization on
+  // unverified cyclic while bodies with mismatched tuple depths.
+  constexpr absl::string_view kHlo = R"(
+HloModule test
+
+body {
+  p = ((f32[])) parameter(0)
+  ROOT r = (f32[]) get-tuple-element(p), index=0
+}
+
+cond {
+  p = ((f32[])) parameter(0)
+  ROOT c = pred[] constant(false)
+}
+
+ENTRY main {
+  init = ((f32[])) parameter(0)
+  ROOT w = ((f32[])) while(init), condition=cond, body=body
+}
+)";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnUnverifiedModule(kHlo));
+  HloInstruction* root = FindInstruction(module.get(), "r");
+  EXPECT_EQ(async::FindAsyncProducer(root), nullptr);
+}
+
+TEST_F(HloInstructionUtilsTest,
+       FindAsyncStartTerminatesOnRotatingWhileAsyncUpdateCycle) {
+  // With `(instr, ShapeIndex)` memoization, a rotating `while` body with
+  // non-async init slots traces `slot0` back to `u0` itself. `FindAsyncStart`
+  // must detect repeated `async-update` producers and return nullptr.
+  constexpr absl::string_view kSelfLoopHlo = R"(
+HloModule test
+
+async_comp {
+  p0 = f32[2,4] parameter(0)
+  ROOT r = f32[2,4] copy(p0)
+}
+
+body {
+  p = (((f32[2,4]), f32[2,4], s32[]), ((f32[2,4]), f32[2,4], s32[]), s32[]) parameter(0)
+  slot0 = ((f32[2,4]), f32[2,4], s32[]) get-tuple-element(p), index=0
+  slot1 = ((f32[2,4]), f32[2,4], s32[]) get-tuple-element(p), index=1
+  i = s32[] get-tuple-element(p), index=2
+  u0 = ((f32[2,4]), f32[2,4], s32[]) async-update(slot0), calls=async_comp
+  one = s32[] constant(1)
+  next_i = s32[] add(i, one)
+  ROOT t = (((f32[2,4]), f32[2,4], s32[]), ((f32[2,4]), f32[2,4], s32[]), s32[]) tuple(slot1, u0, next_i)
+}
+
+cond {
+  p = (((f32[2,4]), f32[2,4], s32[]), ((f32[2,4]), f32[2,4], s32[]), s32[]) parameter(0)
+  i = s32[] get-tuple-element(p), index=2
+  n = s32[] constant(4)
+  ROOT lt = pred[] compare(i, n), direction=LT
+}
+
+ENTRY main {
+  dummy0 = ((f32[2,4]), f32[2,4], s32[]) parameter(0)
+  dummy1 = ((f32[2,4]), f32[2,4], s32[]) parameter(1)
+  zero = s32[] constant(0)
+  init = (((f32[2,4]), f32[2,4], s32[]), ((f32[2,4]), f32[2,4], s32[]), s32[]) tuple(dummy0, dummy1, zero)
+  w = (((f32[2,4]), f32[2,4], s32[]), ((f32[2,4]), f32[2,4], s32[]), s32[]) while(init), condition=cond, body=body
+  ROOT epi_slot0 = ((f32[2,4]), f32[2,4], s32[]) get-tuple-element(w), index=0
+}
+)";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> self_loop_module,
+                       ParseAndReturnVerifiedModule(kSelfLoopHlo));
+  HloInstruction* slot0 = FindInstruction(self_loop_module.get(), "slot0");
+  HloInstruction* u0 = FindInstruction(self_loop_module.get(), "u0");
+  const HloInstruction* const_u0 = u0;
+  EXPECT_EQ(async::FindAsyncProducer(slot0), u0);
+  EXPECT_EQ(async::FindAsyncStart(u0), nullptr);
+  EXPECT_EQ(async::FindAsyncStart(const_u0), nullptr);
+
+  // Two-update rotating cycle (`upd0 -> upd1 -> upd0`) with a downstream
+  // `async-done` lasso also terminates with nullptr.
+  constexpr absl::string_view kTwoCycleHlo = R"(
+HloModule test
+
+async_comp {
+  p0 = f32[2,4] parameter(0)
+  ROOT r = f32[2,4] copy(p0)
+}
+
+body {
+  p = (((f32[2,4]), f32[2,4], s32[]), ((f32[2,4]), f32[2,4], s32[]), s32[]) parameter(0)
+  slot0 = ((f32[2,4]), f32[2,4], s32[]) get-tuple-element(p), index=0
+  slot1 = ((f32[2,4]), f32[2,4], s32[]) get-tuple-element(p), index=1
+  i = s32[] get-tuple-element(p), index=2
+  upd0 = ((f32[2,4]), f32[2,4], s32[]) async-update(slot0), calls=async_comp
+  upd1 = ((f32[2,4]), f32[2,4], s32[]) async-update(slot1), calls=async_comp
+  done = f32[2,4] async-done(upd0)
+  one = s32[] constant(1)
+  next_i = s32[] add(i, one)
+  ROOT t = (((f32[2,4]), f32[2,4], s32[]), ((f32[2,4]), f32[2,4], s32[]), s32[]) tuple(upd1, upd0, next_i)
+}
+
+cond {
+  p = (((f32[2,4]), f32[2,4], s32[]), ((f32[2,4]), f32[2,4], s32[]), s32[]) parameter(0)
+  i = s32[] get-tuple-element(p), index=2
+  n = s32[] constant(4)
+  ROOT lt = pred[] compare(i, n), direction=LT
+}
+
+ENTRY main {
+  dummy0 = ((f32[2,4]), f32[2,4], s32[]) parameter(0)
+  dummy1 = ((f32[2,4]), f32[2,4], s32[]) parameter(1)
+  zero = s32[] constant(0)
+  init = (((f32[2,4]), f32[2,4], s32[]), ((f32[2,4]), f32[2,4], s32[]), s32[]) tuple(dummy0, dummy1, zero)
+  w = (((f32[2,4]), f32[2,4], s32[]), ((f32[2,4]), f32[2,4], s32[]), s32[]) while(init), condition=cond, body=body
+  ROOT epi_slot0 = ((f32[2,4]), f32[2,4], s32[]) get-tuple-element(w), index=0
+}
+)";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> two_cycle_module,
+                       ParseAndReturnUnverifiedModule(kTwoCycleHlo));
+  HloInstruction* cycle_upd0 = FindInstruction(two_cycle_module.get(), "upd0");
+  HloInstruction* cycle_done = FindInstruction(two_cycle_module.get(), "done");
+  EXPECT_EQ(async::FindAsyncStart(cycle_upd0), nullptr);
+  EXPECT_EQ(async::FindAsyncStart(cycle_done), nullptr);
 }
 
 }  // namespace

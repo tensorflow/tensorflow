@@ -264,5 +264,113 @@ TEST_F(AsyncCollectiveCustomCallRewriterTest,
                 ::testing::UnorderedElementsAreArray(done_attrs.map()));
   }
 }
+
+TEST_F(AsyncCollectiveCustomCallRewriterTest,
+       SkipsMultiSlotPipelinedWhileLoop) {
+  constexpr absl::string_view hlo_string = R"(
+    HloModule MultiSlotWhile
+
+    body {
+      p = (f32[32,10], f32[32,10], f32[16,10], s32[]) parameter(0)
+      slot0 = f32[32,10] get-tuple-element(p), index=0
+      slot1 = f32[32,10] get-tuple-element(p), index=1
+      src = f32[16,10] get-tuple-element(p), index=2
+      i = s32[] get-tuple-element(p), index=3
+      done_call = f32[32,10] custom-call(slot0),
+          custom_call_target="all-gather-done"
+      start_call = f32[32,10] custom-call(src),
+          custom_call_target="all-gather-start",
+          frontend_attributes={async_collective_config="{\"all_gather_dimension\":0,\"replica_groups\":[[0,1]]}"}
+      one = s32[] constant(1)
+      next_i = s32[] add(i, one)
+      ROOT t = (f32[32,10], f32[32,10], f32[16,10], s32[]) tuple(slot1, start_call, src, next_i)
+    }
+
+    cond {
+      p = (f32[32,10], f32[32,10], f32[16,10], s32[]) parameter(0)
+      i = s32[] get-tuple-element(p), index=3
+      n = s32[] constant(4)
+      ROOT lt = pred[] compare(i, n), direction=LT
+    }
+
+    ENTRY main {
+      p0 = f32[16,10] parameter(0)
+      zero = s32[] constant(0)
+      init0 = f32[32,10] custom-call(p0),
+          custom_call_target="all-gather-start",
+          frontend_attributes={async_collective_config="{\"all_gather_dimension\":0,\"replica_groups\":[[0,1]]}"}
+      init1 = f32[32,10] custom-call(p0),
+          custom_call_target="all-gather-start",
+          frontend_attributes={async_collective_config="{\"all_gather_dimension\":0,\"replica_groups\":[[0,1]]}"}
+      init = (f32[32,10], f32[32,10], f32[16,10], s32[]) tuple(init0, init1, p0, zero)
+      w = (f32[32,10], f32[32,10], f32[16,10], s32[]) while(init), condition=cond, body=body
+      epi_slot0 = f32[32,10] get-tuple-element(w), index=0
+      ROOT epi_done = f32[32,10] custom-call(epi_slot0),
+          custom_call_target="all-gather-done"
+    }
+  )";
+
+  for (bool use_legacy_collectives : {true, false}) {
+    SCOPED_TRACE(use_legacy_collectives ? "use_legacy_collectives=true"
+                                        : "use_legacy_collectives=false");
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         ParseAndReturnUnverifiedModule(hlo_string));
+    AsyncCollectiveCustomCallRewriter rewriter(use_legacy_collectives);
+    ASSERT_OK_AND_ASSIGN(bool changed, rewriter.Run(module.get()));
+    EXPECT_FALSE(changed);
+    EXPECT_NE(FindInstruction(module.get(), "start_call"), nullptr);
+    EXPECT_NE(FindInstruction(module.get(), "done_call"), nullptr);
+    EXPECT_NE(FindInstruction(module.get(), "epi_done"), nullptr);
+  }
+}
+
+TEST_F(AsyncCollectiveCustomCallRewriterTest,
+       SkipsSingleSlotPipelinedWhileLoop) {
+  constexpr absl::string_view hlo_string = R"(
+    HloModule SingleSlotWhile
+
+    body {
+      p = (f32[32,10], s32[]) parameter(0)
+      slot0 = f32[32,10] get-tuple-element(p), index=0
+      i = s32[] get-tuple-element(p), index=1
+      one = s32[] constant(1)
+      next_i = s32[] add(i, one)
+      ROOT t = (f32[32,10], s32[]) tuple(slot0, next_i)
+    }
+
+    cond {
+      p = (f32[32,10], s32[]) parameter(0)
+      i = s32[] get-tuple-element(p), index=1
+      n = s32[] constant(4)
+      ROOT lt = pred[] compare(i, n), direction=LT
+    }
+
+    ENTRY main {
+      p0 = f32[16,10] parameter(0)
+      zero = s32[] constant(0)
+      start = f32[32,10] custom-call(p0),
+          custom_call_target="all-gather-start",
+          frontend_attributes={async_collective_config="{\"all_gather_dimension\":0,\"replica_groups\":[[0,1]]}"}
+      init = (f32[32,10], s32[]) tuple(start, zero)
+      w = (f32[32,10], s32[]) while(init), condition=cond, body=body
+      epi = f32[32,10] get-tuple-element(w), index=0
+      ROOT done = f32[32,10] custom-call(epi),
+          custom_call_target="all-gather-done"
+    }
+  )";
+
+  for (bool use_legacy_collectives : {true, false}) {
+    SCOPED_TRACE(use_legacy_collectives ? "use_legacy_collectives=true"
+                                        : "use_legacy_collectives=false");
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         ParseAndReturnVerifiedModule(hlo_string));
+    AsyncCollectiveCustomCallRewriter rewriter(use_legacy_collectives);
+    ASSERT_OK_AND_ASSIGN(bool changed, rewriter.Run(module.get()));
+    EXPECT_FALSE(changed);
+    EXPECT_TRUE(HloVerifier(HloVerifierOpts{}).Run(module.get()).status().ok());
+    EXPECT_NE(FindInstruction(module.get(), "start"), nullptr);
+    EXPECT_NE(FindInstruction(module.get(), "done"), nullptr);
+  }
+}
 }  // namespace
 }  // namespace xla
