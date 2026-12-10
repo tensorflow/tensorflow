@@ -21,6 +21,7 @@ limitations under the License.
 #include <limits>
 #include <optional>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "absl/algorithm/container.h"
@@ -46,12 +47,14 @@ limitations under the License.
 #include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
+#include "mlir/Dialect/Utils/StaticValueUtils.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/BuiltinTypeInterfaces.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/Location.h"
+#include "mlir/IR/OpDefinition.h"
 #include "mlir/IR/Operation.h"
 #include "mlir/IR/TypeUtilities.h"
 #include "mlir/IR/Types.h"
@@ -1436,6 +1439,147 @@ absl::StatusOr<Value> ComputePeerScratchOffset(
     }
   }
   return xla::ApplyIndexingOp::create(b, used, imap).getResult(0);
+}
+
+namespace {
+
+absl::StatusOr<Value> CastPreloadedScratch(mlir::ImplicitLocOpBuilder& b,
+                                           Value buffer,
+                                           mlir::MemRefType buf_memref_ty,
+                                           Value buf_offset) {
+  if (!buf_offset && buffer.getType() == buf_memref_ty) {
+    return buffer;
+  }
+  SmallVector<int64_t> strides;
+  int64_t static_offset = 0;
+  TF_RET_CHECK(mlir::succeeded(
+      buf_memref_ty.getStridesAndOffset(strides, static_offset)));
+  mlir::OpFoldResult off = buf_offset ? mlir::OpFoldResult(buf_offset)
+                                      : mlir::OpFoldResult(b.getIndexAttr(0));
+  auto cast_ty = mlir::MemRefType::get(
+      buf_memref_ty.getShape(), buf_memref_ty.getElementType(),
+      mlir::StridedLayoutAttr::get(
+          b.getContext(), buf_offset ? mlir::ShapedType::kDynamic : 0, strides),
+      buf_memref_ty.getMemorySpace());
+  return mlir::memref::ReinterpretCastOp::create(
+             b, cast_ty, buffer, off,
+             mlir::getAsIndexOpFoldResult(b.getContext(),
+                                          buf_memref_ty.getShape()),
+             mlir::getAsIndexOpFoldResult(b.getContext(), strides))
+      .getResult();
+}
+
+Value SelectFlatScratchBuffer(mlir::ImplicitLocOpBuilder& b,
+                              xtile::EntryFuncOp fn,
+                              const FlatScratchTable& flat,
+                              mlir::MemRefType buf_memref_ty, Value peer,
+                              int64_t world_size, Value buf_offset) {
+  Value ws = mlir::arith::ConstantIndexOp::create(b, world_size);
+  Value slot =
+      flat.dynamic_slot_offset.has_value()
+          ? (flat.slot == 0
+                 ? *flat.dynamic_slot_offset
+                 : Value(mlir::arith::AddIOp::create(
+                       b, mlir::arith::ConstantIndexOp::create(b, flat.slot),
+                       *flat.dynamic_slot_offset)))
+          : Value(mlir::arith::ConstantIndexOp::create(b, flat.slot));
+  Value table_idx = mlir::arith::AddIOp::create(
+      b, peer, mlir::arith::MulIOp::create(b, slot, ws));
+  return xtile::SelectBufferOp::create(
+      b, buf_memref_ty, fn.getScratchBuffers()[0], table_idx, buf_offset);
+}
+
+absl::Status Verify(xtile::EntryFuncOp fn, const PeerTile& tile) {
+  TF_RET_CHECK(fn.getHasRank()) << "Entry func must have has_rank";
+  const Shape& shape = tile.shape;
+  TF_RET_CHECK(shape.IsArray() && shape.is_static() &&
+               !shape.dimensions().empty() && shape.dimensions(0) > 0)
+      << "Shape must be a non-empty static array: " << shape.ToString();
+  const int64_t rank = static_cast<int64_t>(shape.dimensions().size());
+  TF_RET_CHECK(tile.tile_type && tile.tile_type.getRank() == rank)
+      << "Tile must match buffer rank " << rank << ", got " << tile.tile_type;
+  TF_RET_CHECK(tile.tile_type.getDimSize(0) == 1)
+      << "Tile must cover 1 GPU on dim 0, got " << tile.tile_type;
+  TF_RET_CHECK(static_cast<int64_t>(tile.tile_offsets.size()) == rank)
+      << "Expected " << rank << " tile offsets";
+  TF_RET_CHECK(static_cast<int64_t>(tile.tile_strides.size()) == rank)
+      << "Expected " << rank << " tile strides";
+  TF_RET_CHECK(!tile.kernel_epoch.has_value() ||
+               tile.scratch_buffer_alignment_bytes > 0);
+  const int64_t world_size = shape.dimensions(0);
+  mlir::Value sig = fn.getSignalBuffer();
+  auto sig_ty = sig ? mlir::dyn_cast<mlir::MemRefType>(sig.getType())
+                    : mlir::MemRefType{};
+  TF_RET_CHECK(sig_ty && sig_ty.getRank() == 1 &&
+               sig_ty.getDimSize(0) == world_size)
+      << "Entry func signal buffer dim 0 must match world_size " << world_size;
+  return absl::OkStatus();
+}
+
+absl::StatusOr<std::pair<Value, SmallVector<Value>>> PreparePeerScratch(
+    mlir::ImplicitLocOpBuilder& b, xtile::EntryFuncOp fn, const PeerTile& tile,
+    const ScratchSource& source, bool is_send) {
+  ABSL_RETURN_IF_ERROR(Verify(fn, tile));
+  const Shape& shape = tile.shape;
+  const int64_t world_size = shape.dimensions(0);
+  const bool dim0_major = IsDim0Major(shape);
+  Value peer = is_send ? tile.tile_offsets[0] : fn.getRank();
+  Value block_index = is_send ? Value(fn.getRank()) : tile.tile_offsets[0];
+  Shape view_shape = shape;
+  SmallVector<Value> buf_offsets{
+      dim0_major ? Value(mlir::arith::ConstantIndexOp::create(b, 0))
+                 : block_index};
+  buf_offsets.append(tile.tile_offsets.begin() + 1, tile.tile_offsets.end());
+  if (dim0_major) {
+    view_shape.set_dimensions(0, 1);
+  }
+  ABSL_ASSIGN_OR_RETURN(
+      Value buf_offset,
+      ComputePeerScratchOffset(b, {.shape = shape,
+                                   .block_index = block_index,
+                                   .kernel_epoch = tile.kernel_epoch,
+                                   .scratch_buffer_alignment_bytes =
+                                       tile.scratch_buffer_alignment_bytes}));
+  ABSL_ASSIGN_OR_RETURN(mlir::MemRefType buf_memref_ty,
+                   GetMemRefType(view_shape, tile.tile_type.getElementType()));
+  Value target_memref;
+  if (const auto* pre = std::get_if<PreloadedScratch>(&source)) {
+    ABSL_ASSIGN_OR_RETURN(
+        target_memref,
+        CastPreloadedScratch(b, pre->buffer, buf_memref_ty, buf_offset));
+  } else if (const auto* tbl = std::get_if<ScratchTable>(&source)) {
+    target_memref = xtile::SelectBufferOp::create(
+        b, buf_memref_ty, fn.getScratchBuffers()[tbl->slot], peer, buf_offset);
+  } else {
+    target_memref =
+        SelectFlatScratchBuffer(b, fn, std::get<FlatScratchTable>(source),
+                                buf_memref_ty, peer, world_size, buf_offset);
+  }
+  return std::make_pair(target_memref, std::move(buf_offsets));
+}
+
+}  // namespace
+
+absl::Status EmitPeerSend(mlir::ImplicitLocOpBuilder& b, xtile::EntryFuncOp fn,
+                          const PeerTile& tile, const ScratchSource& source,
+                          TensorValue value) {
+  ABSL_ASSIGN_OR_RETURN(auto access,
+                   PreparePeerScratch(b, fn, tile, source, /*is_send=*/true));
+  xtile::InsertTileOp::create(b, value, access.first, access.second,
+                              tile.tile_type.getShape(), tile.tile_strides);
+  return absl::OkStatus();
+}
+
+absl::StatusOr<TensorValue> EmitPeerReceive(mlir::ImplicitLocOpBuilder& b,
+                                            xtile::EntryFuncOp fn,
+                                            const PeerTile& tile,
+                                            const ScratchSource& source) {
+  ABSL_ASSIGN_OR_RETURN(auto access,
+                   PreparePeerScratch(b, fn, tile, source, /*is_send=*/false));
+  return xtile::ExtractTileOp::create(b, tile.tile_type, access.first,
+                                      access.second, tile.tile_type.getShape(),
+                                      tile.tile_strides)
+      .getResult();
 }
 
 }  // namespace xla::xtile

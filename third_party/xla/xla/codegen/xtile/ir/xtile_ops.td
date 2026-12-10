@@ -88,8 +88,8 @@ def EntryFuncOp : XTile_Op<"entry_func", [
       `(io_buffers..., scratch_buffers..., signal_buffer, rank, tile_id)`
     For example, on 2 GPUs with 1 input, 1 output, and 1 scratch table:
       `(%in: memref<8xf32>, %out: memref<8xf32>, %scratch: memref<2xi64>, %signal: memref<2xi64>, %rank: index, %tile_id: index)`
-    Here `%scratch` and `%signal` are `memref<2xi64>` tables holding one
-    64-bit device address per GPU. `signal_buffer` and `rank` always come
+    Here `%signal` holds 2 GPU addresses (`memref<2xi64>`); `%scratch` holds
+    2 or `k * 2` entries (flat tables). `signal_buffer` and `rank` always come
     together, and `scratch_buffers` are only allowed when both are present.
   }];
 
@@ -172,7 +172,7 @@ def EntryFuncOp : XTile_Op<"entry_func", [
       return sliceInputOutputBuffers(getArgumentTypes());
     }
 
-    // Peer scratch pointer tables (one memref<Nxi64> per scratch workspace).
+    // Peer scratch tables (memref<Nxi64> or memref<k*Nxi64> flat tables).
     mlir::ArrayRef<mlir::BlockArgument> getScratchBuffers() {
       return sliceScratchBuffers<mlir::BlockArgument>(getBody().getArguments());
     }

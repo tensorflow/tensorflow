@@ -20,6 +20,7 @@ limitations under the License.
 #include <cstdint>
 #include <optional>
 #include <utility>
+#include <variant>
 
 #include "absl/container/flat_hash_map.h"
 #include "absl/log/check.h"
@@ -37,6 +38,7 @@ limitations under the License.
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinTypeInterfaces.h"
+#include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/Location.h"
 #include "mlir/IR/Operation.h"
 #include "mlir/IR/TypeUtilities.h"
@@ -629,6 +631,61 @@ struct PeerScratchOffsetParams {
 //  - Returns null Value when both GPU-slice and copy terms are 0.
 absl::StatusOr<mlir::Value> ComputePeerScratchOffset(
     mlir::ImplicitLocOpBuilder& b, const PeerScratchOffsetParams& params);
+
+// Tile shape and indexing inputs shared by send and receive.
+struct PeerTile {
+  const Shape& shape;                // Full scratch buffer shape, rank >= 1.
+  mlir::RankedTensorType tile_type;  // Tile shape (dim 0 == 1) and dtype.
+  mlir::ValueRange tile_offsets;     // [0] is peer GPU on send / src on read.
+  llvm::ArrayRef<int64_t> tile_strides;
+  std::optional<mlir::Value> kernel_epoch;  // Launch counter if two copies.
+  int64_t scratch_buffer_alignment_bytes;
+};
+
+// Where EmitPeerOp gets the scratch buffer pointer from.
+// Example: 4 GPUs, 2 exchanges (slots 0 and 1).
+//
+// - ScratchTable: one kernel argument per exchange, each a table of 4
+//   pointers, one per GPU.
+//     (%tbl0: memref<4xi64>, %tbl1: memref<4xi64>, ...)
+//     slot 1, GPU 2 -> select_buffer %tbl1[2]
+//
+// - FlatScratchTable: one kernel argument holds every table back to back.
+//     (%tbl: memref<8xi64>, ...)   // [slot 0: gpu 0..3][slot 1: gpu 0..3]
+//     slot 1, GPU 2 -> select_buffer %tbl[1 * 4 + 2]
+//   dynamic_slot_offset is set when one loop handles many same-shaped ops,
+//   so the slot is only known at run time.
+//
+// - PreloadedScratch: not a kernel argument. The scratch pointer was loaded
+//   once at kernel start, so no pointer load is needed here. Used when the
+//   pointer is fixed for the whole block. Not used when one block sends to
+//   several peers, or in same-shape loops.
+struct PreloadedScratch {
+  mlir::Value buffer;
+};
+struct ScratchTable {
+  int64_t slot;
+};
+struct FlatScratchTable {
+  int64_t slot;
+  // Loop variable added to slot when one loop handles many same-shaped ops.
+  std::optional<mlir::Value> dynamic_slot_offset;
+};
+using ScratchSource =
+    std::variant<PreloadedScratch, ScratchTable, FlatScratchTable>;
+
+// Writes value into the peer GPU's scratch buffer (first half of @all_to_all).
+// Example: on 2 GPUs, GPU 0 writes its 1x16x16 tile into slot 0 on GPU 1.
+absl::Status EmitPeerSend(mlir::ImplicitLocOpBuilder& b, xtile::EntryFuncOp fn,
+                          const PeerTile& tile, const ScratchSource& source,
+                          TensorValue value);
+
+// Reads a tile from this GPU's own scratch buffer after the barrier.
+// Example: after the barrier, GPU 1 reads peer 0's 1x16x16 tile from slot 0.
+absl::StatusOr<TensorValue> EmitPeerReceive(mlir::ImplicitLocOpBuilder& b,
+                                            xtile::EntryFuncOp fn,
+                                            const PeerTile& tile,
+                                            const ScratchSource& source);
 }  // namespace xla::xtile
 
 #endif  // XLA_CODEGEN_XTILE_CODEGEN_EMITTER_HELPERS_H_

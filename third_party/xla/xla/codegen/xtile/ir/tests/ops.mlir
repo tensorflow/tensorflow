@@ -117,9 +117,19 @@ xtile.entry_func @signal_buffer_world_size_overflows_i32(
 
 // -----
 
-// expected-error@+1 {{scratch buffer must be a static contiguous 1D i64 memref matching signal buffer size}}
+// expected-error@+1 {{scratch buffer must be a static contiguous 1D i64 memref with size a multiple of signal buffer size}}
 xtile.entry_func @scratch_signal_world_size_mismatch(
-  %input: memref<1024xf32>, %scratch: memref<4xi64>, %signal: memref<2xi64>,
+  %input: memref<1024xf32>, %scratch: memref<3xi64>, %signal: memref<2xi64>,
+  %rank: index, %tile_id: index)
+  attributes {has_rank, has_signal_buffer, num_scratch_buffers = 1 : i32} {
+  xtile.return
+}
+
+// -----
+
+// Flattened scratch table (multiple of signal buffer size) is accepted.
+xtile.entry_func @scratch_flattened_table(
+  %input: memref<2xi64>, %scratch: memref<4xi64>, %signal: memref<2xi64>,
   %rank: index, %tile_id: index)
   attributes {has_rank, has_signal_buffer, num_scratch_buffers = 1 : i32} {
   xtile.return
