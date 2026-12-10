@@ -51,7 +51,11 @@ void AppendPreSPMDPartitionerPasses(
   pipeline.AppendPass("conditional-canonicalizer");
   // The TopkDecomposer generates a compare op with order=TOTAL and must
   // run before the ComparisonExpander which rewrites such comparisons.
-  pipeline.AppendPass("topk-decomposer", {{"only_topk_op", true}});
+  // Disable packed BF16 S32 sorting here so TopkRewriter and TopkSpecializer
+  // can specialize BF16 TopK (N < 65536); unspecialized shapes still fall back
+  // to packed sort(s32) in the post-TopkSpecializer TopkDecomposer pass.
+  pipeline.AppendPass("topk-decomposer", {{"only_topk_op", true},
+                                          {"enable_packed_bf16_sort", false}});
   // The SPMD partitioner would mess up the sort+slice structure, so we need to
   // rewrite Topk before that happens.
   pipeline.AppendPass("topk-rewriter");

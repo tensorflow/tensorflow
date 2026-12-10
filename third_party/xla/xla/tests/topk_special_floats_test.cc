@@ -14,6 +14,7 @@ limitations under the License.
 ==============================================================================*/
 
 #include <cstdint>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -157,69 +158,127 @@ TEST_F(TopkTest, TopKWithSpecialFloats) {
 
 bfloat16 ToBfloat16(uint16_t x) { return absl::bit_cast<bfloat16>(x); }
 
-TEST_F(TopkTest, TopKWithSpecialBFloat16) {
-  // Regression test for TopK TotalOrder with special float values
-  // (NaN, +-Inf, +-0).
-  bfloat16 neg_qnan0 = ToBfloat16(0xFFC0u);
-  bfloat16 neg_qnan1 = ToBfloat16(0xFFE0u);
-  bfloat16 neg_qnan2 = ToBfloat16(0xFFE1u);
-  bfloat16 neg_smallest_qnan = ToBfloat16(0xFFFFu);
-  bfloat16 pos_qnan0 = ToBfloat16(0x7FC0u);
-  bfloat16 pos_qnan1 = ToBfloat16(0x7FE0u);
-  bfloat16 pos_qnan2 = ToBfloat16(0x7FE1u);
+Literal BuildSpecialBFloat16Input(int batch, int n,
+                                  bool test_tail_indices_on_odd_rows) {
+  const bfloat16 neg_qnan0 = ToBfloat16(0xFFC0u);
+  const bfloat16 neg_qnan1 = ToBfloat16(0xFFE0u);
+  const bfloat16 neg_qnan2 = ToBfloat16(0xFFE1u);
+  const bfloat16 neg_smallest_qnan = ToBfloat16(0xFFFFu);
+  const bfloat16 pos_qnan0 = ToBfloat16(0x7FC0u);
+  const bfloat16 pos_qnan1 = ToBfloat16(0x7FE0u);
+  const bfloat16 pos_qnan2 = ToBfloat16(0x7FE1u);
 
-  bfloat16 pos_inf = ToBfloat16(0x7F80u);
-  bfloat16 neg_inf = ToBfloat16(0xFF80u);
-  bfloat16 pos_zero = ToBfloat16(0x0000u);
-  bfloat16 neg_zero = ToBfloat16(0x8000u);
+  const bfloat16 pos_inf = ToBfloat16(0x7F80u);
+  const bfloat16 neg_inf = ToBfloat16(0xFF80u);
+  const bfloat16 pos_zero = ToBfloat16(0x0000u);
+  const bfloat16 neg_zero = ToBfloat16(0x8000u);
 
-  bfloat16 pos_dnrm_1e38 = ToBfloat16(0x0070u);  // 1.028e-38
-  bfloat16 pos_dnrm_1e40 = ToBfloat16(0x0002u);  // 1.836e-40
-  bfloat16 neg_dnrm_1e39 = ToBfloat16(0x8010u);  // -1.469e-39
-  bfloat16 neg_dnrm_9e41 = ToBfloat16(0x8001u);  // -9.183e-41
+  const bfloat16 pos_dnrm_1e38 = ToBfloat16(0x0070u);  // 1.028e-38
+  const bfloat16 pos_dnrm_1e40 = ToBfloat16(0x0002u);  // 1.836e-40
+  const bfloat16 neg_dnrm_1e39 = ToBfloat16(0x8010u);  // -1.469e-39
+  const bfloat16 neg_dnrm_9e41 = ToBfloat16(0x8001u);  // -9.183e-41
 
-  bfloat16 pos_64_5 = ToBfloat16(0x4281u);
-  bfloat16 pos_0_0125 = ToBfloat16(0x3C4du);
-  bfloat16 neg_64_5 = ToBfloat16(0xC281u);
+  const bfloat16 pos_64_5 = ToBfloat16(0x4281u);
+  const bfloat16 pos_0_0125 = ToBfloat16(0x3C4du);
+  const bfloat16 neg_64_5 = ToBfloat16(0xC281u);
 
-  std::vector<bfloat16> input_row_start = {
+  const std::vector<bfloat16> input_row_start = {
       neg_inf,    pos_inf,       neg_dnrm_1e39, pos_zero,      pos_qnan0,
       pos_qnan2,  neg_zero,      neg_64_5,      pos_inf,       neg_qnan0,
       neg_qnan2,  neg_64_5,      neg_zero,      pos_dnrm_1e40, neg_dnrm_9e41,
       neg_qnan1,  pos_zero,      neg_inf,       pos_64_5,      pos_qnan1,
       pos_0_0125, pos_dnrm_1e38, neg_dnrm_1e39, pos_dnrm_1e40, neg_dnrm_9e41};
 
-  std::vector<bfloat16> expected_values_64 = {
+  // Fill every row with neg_smallest_qnan (0xFFFF). At n = 65535, index 65534
+  // packs to U32 key 0x00000001, exercising the exact boundary above RAFT
+  // WarpSort's kDummy = 0 sentinel.
+  Array2D<bfloat16> input(batch, n, neg_smallest_qnan);
+  for (int row = 0; row < batch; ++row) {
+    if (test_tail_indices_on_odd_rows && row % 2 == 1) {
+      // Place -0.0 and duplicate +0.0 at the highest indices (n-3, n-2, n-1)
+      // so the maximum indices win into top-k under TOTAL order (+0.0 > -0.0)
+      // and tie-break in ascending index order.
+      input(row, n - 3) = neg_zero;
+      input(row, n - 2) = pos_zero;
+      input(row, n - 1) = pos_zero;
+    } else {
+      for (int col = 0; col < static_cast<int>(input_row_start.size()); ++col) {
+        input(row, col) = input_row_start[col];
+      }
+    }
+  }
+  return LiteralUtil::CreateR2FromArray2D<bfloat16>(input);
+}
+
+Literal BuildSpecialBFloat16Expected(int batch, int n, int k,
+                                     bool test_tail_indices_on_odd_rows) {
+  const bfloat16 neg_qnan0 = ToBfloat16(0xFFC0u);
+  const bfloat16 pos_qnan0 = ToBfloat16(0x7FC0u);
+  const bfloat16 pos_inf = ToBfloat16(0x7F80u);
+  const bfloat16 neg_inf = ToBfloat16(0xFF80u);
+  const bfloat16 pos_zero = ToBfloat16(0x0000u);
+  const bfloat16 neg_zero = ToBfloat16(0x8000u);
+  const bfloat16 pos_dnrm_1e38 = ToBfloat16(0x0070u);  // 1.028e-38
+  const bfloat16 pos_dnrm_1e40 = ToBfloat16(0x0002u);  // 1.836e-40
+  const bfloat16 neg_dnrm_1e39 = ToBfloat16(0x8010u);  // -1.469e-39
+  const bfloat16 neg_dnrm_9e41 = ToBfloat16(0x8001u);  // -9.183e-41
+  const bfloat16 pos_64_5 = ToBfloat16(0x4281u);
+  const bfloat16 pos_0_0125 = ToBfloat16(0x3C4du);
+  const bfloat16 neg_64_5 = ToBfloat16(0xC281u);
+
+  const std::vector<bfloat16> expected_values_prefix = {
       pos_qnan0,     pos_qnan0,     pos_qnan0,     pos_inf,       pos_inf,
       pos_64_5,      pos_0_0125,    pos_dnrm_1e38, pos_dnrm_1e40, pos_dnrm_1e40,
       pos_zero,      pos_zero,      neg_zero,      neg_zero,      neg_dnrm_9e41,
       neg_dnrm_9e41, neg_dnrm_1e39, neg_dnrm_1e39, neg_64_5,      neg_64_5,
-      neg_inf,       neg_inf,       neg_qnan0,     neg_qnan0,     neg_qnan0,
-      neg_qnan0,     neg_qnan0,     neg_qnan0,     neg_qnan0,     neg_qnan0,
-      neg_qnan0,     neg_qnan0,     neg_qnan0,     neg_qnan0,     neg_qnan0,
-      neg_qnan0,     neg_qnan0,     neg_qnan0,     neg_qnan0,     neg_qnan0,
-      neg_qnan0,     neg_qnan0,     neg_qnan0,     neg_qnan0,     neg_qnan0,
-      neg_qnan0,     neg_qnan0,     neg_qnan0,     neg_qnan0,     neg_qnan0,
-      neg_qnan0,     neg_qnan0,     neg_qnan0,     neg_qnan0,     neg_qnan0,
-      neg_qnan0,     neg_qnan0,     neg_qnan0,     neg_qnan0,     neg_qnan0,
-      neg_qnan0,     neg_qnan0,     neg_qnan0,     neg_qnan0};
+      neg_inf,       neg_inf,       neg_qnan0,     neg_qnan0,     neg_qnan0};
 
-  std::vector<int32_t> expected_indices_64 = {
-      5,  19, 4,  1,  8,  18, 20, 21, 13, 23, 3,  16, 6,  12, 14, 24,
-      2,  22, 7,  11, 0,  17, 9,  15, 10, 25, 26, 27, 28, 29, 30, 31,
-      32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
-      48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63};
+  const std::vector<int32_t> expected_indices_prefix = {
+      5,  19, 4,  1, 8,  18, 20, 21, 13, 23, 3,  16, 6,
+      12, 14, 24, 2, 22, 7,  11, 0,  17, 9,  15, 10};
 
-  for (int batch : {1, 8}) {
-    for (int n : {512, 1024, 4096, 32768, 65536 + 4096}) {
-      Array2D<bfloat16> input(batch, n, neg_smallest_qnan);
-      for (int i = 0; i < input_row_start.size(); ++i) {
-        for (int j = 0; j < batch; ++j) {
-          input(j, i) = input_row_start[i];
+  Array2D<bfloat16> expected_vals_arr(batch, k);
+  Array2D<int32_t> expected_idxs_arr(batch, k);
+  for (int row = 0; row < batch; ++row) {
+    if (test_tail_indices_on_odd_rows && row % 2 == 1) {
+      expected_vals_arr(row, 0) = pos_zero;
+      expected_idxs_arr(row, 0) = n - 2;
+      expected_vals_arr(row, 1) = pos_zero;
+      expected_idxs_arr(row, 1) = n - 1;
+      expected_vals_arr(row, 2) = neg_zero;
+      expected_idxs_arr(row, 2) = n - 3;
+      for (int col = 3; col < k; ++col) {
+        expected_vals_arr(row, col) = neg_qnan0;
+        expected_idxs_arr(row, col) = col - 3;
+      }
+    } else {
+      for (int col = 0; col < k; ++col) {
+        if (col < static_cast<int>(expected_values_prefix.size())) {
+          expected_vals_arr(row, col) = expected_values_prefix[col];
+          expected_idxs_arr(row, col) = expected_indices_prefix[col];
+        } else {
+          expected_vals_arr(row, col) = neg_qnan0;
+          expected_idxs_arr(row, col) = col;
         }
       }
+    }
+  }
 
-      auto literal = LiteralUtil::CreateR2FromArray2D<bfloat16>(input);
+  Literal expected_vals_literal =
+      LiteralUtil::CreateR2FromArray2D<bfloat16>(expected_vals_arr);
+  Literal expected_idxs_literal =
+      LiteralUtil::CreateR2FromArray2D<int32_t>(expected_idxs_arr);
+  return LiteralUtil::MakeTuple(
+      {&expected_vals_literal, &expected_idxs_literal});
+}
+
+TEST_F(TopkTest, TopKWithSpecialBFloat16) {
+  // Regression test for TopK TotalOrder with special float values
+  // (NaN, +-Inf, +-0).
+  for (int batch : {1, 8}) {
+    for (int n : {512, 1024, 4096, 32768, 65535, 65536 + 4096}) {
+      Literal literal = BuildSpecialBFloat16Input(
+          batch, n, /*test_tail_indices_on_odd_rows=*/false);
 
       for (int k : {2, 4, 8, 16, 32, 64}) {
         const auto hlo_text_module = absl::StrFormat(
@@ -236,21 +295,8 @@ TEST_F(TopkTest, TopKWithSpecialBFloat16) {
         ASSERT_OK_AND_ASSIGN(auto module,
                              ParseAndReturnVerifiedModule(hlo_text_module));
 
-        Array2D<bfloat16> expected_vals_arr(batch, k);
-        Array2D<int32_t> expected_idxs_arr(batch, k);
-        for (int i = 0; i < batch; ++i) {
-          for (int j = 0; j < k; ++j) {
-            expected_vals_arr(i, j) = expected_values_64[j];
-            expected_idxs_arr(i, j) = expected_indices_64[j];
-          }
-        }
-
-        auto expected_vals_literal =
-            LiteralUtil::CreateR2FromArray2D<bfloat16>(expected_vals_arr);
-        auto expected_idxs_literal =
-            LiteralUtil::CreateR2FromArray2D<int32_t>(expected_idxs_arr);
-        auto expected_tuple = LiteralUtil::MakeTuple(
-            {&expected_vals_literal, &expected_idxs_literal});
+        Literal expected_tuple = BuildSpecialBFloat16Expected(
+            batch, n, k, /*test_tail_indices_on_odd_rows=*/false);
 
         ASSERT_OK_AND_ASSIGN(Literal actual_tuple,
                              Execute(std::move(module), {&literal}));
@@ -261,6 +307,83 @@ TEST_F(TopkTest, TopKWithSpecialBFloat16) {
     }
   }
 }
+
+struct TopkShape {
+  int batch;
+  int n;
+  int k;
+};
+
+class TopkSpecialBFloat16Test
+    : public TopkTest,
+      public ::testing::WithParamInterface<TopkShape> {};
+
+TEST_P(TopkSpecialBFloat16Test, SpecialBFloat16Values) {
+  const TopkShape& shape = GetParam();
+  ASSERT_GE(shape.n, 28);
+  ASSERT_GE(shape.k, 3);
+  ASSERT_LE(shape.k, shape.n);
+
+  const std::string hlo_text_module = absl::StrFormat(
+      R"(
+    HloModule topk
+
+    ENTRY TopK {
+      x = bf16[%d,%d]{1,0} parameter(0)
+      ROOT topk = (bf16[%d,%d]{1,0}, s32[%d,%d]{1,0}) topk(x), k=%d, largest=true
+    }
+  )",
+      shape.batch, shape.n, shape.batch, shape.k, shape.batch, shape.k,
+      shape.k);
+
+  ASSERT_OK_AND_ASSIGN(auto module,
+                       ParseAndReturnVerifiedModule(hlo_text_module));
+
+  Literal input = BuildSpecialBFloat16Input(
+      shape.batch, shape.n, /*test_tail_indices_on_odd_rows=*/true);
+  Literal expected_tuple = BuildSpecialBFloat16Expected(
+      shape.batch, shape.n, shape.k, /*test_tail_indices_on_odd_rows=*/true);
+
+  ASSERT_OK_AND_ASSIGN(Literal actual_tuple,
+                       Execute(std::move(module), {&input}));
+  EXPECT_TRUE(LiteralTestUtil::Near(expected_tuple, actual_tuple,
+                                    xla::ErrorSpec{0, 0}));
+
+  // Verify +/-0.0 sign bits are preserved on odd rows (LiteralTestUtil::Near
+  // compares +0.0 == -0.0 as equal floats).
+  for (int row = 1; row < shape.batch; row += 2) {
+    SCOPED_TRACE(absl::StrFormat("row=%d", row));
+    EXPECT_EQ(
+        absl::bit_cast<uint16_t>(actual_tuple.Get<bfloat16>({row, 0}, {0})),
+        uint16_t{0x0000u});
+    EXPECT_EQ(
+        absl::bit_cast<uint16_t>(actual_tuple.Get<bfloat16>({row, 1}, {0})),
+        uint16_t{0x0000u});
+    EXPECT_EQ(
+        absl::bit_cast<uint16_t>(actual_tuple.Get<bfloat16>({row, 2}, {0})),
+        uint16_t{0x8000u});
+  }
+}
+
+std::string TopkShapeTestName(const ::testing::TestParamInfo<TopkShape>& info) {
+  return absl::StrFormat("b%d_n%d_k%d", info.param.batch, info.param.n,
+                         info.param.k);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    TopkSpecialBFloat16Tests, TopkSpecialBFloat16Test,
+    ::testing::Values(
+        // Max 16-bit index boundary (n = 65535, kDummy = 0 safety) via RAFT
+        // U32 WarpDistributedShm and WarpFiltered on GPU.
+        TopkShape{/*batch=*/2, /*n=*/65535, /*k=*/64},
+        TopkShape{/*batch=*/2, /*n=*/65535, /*k=*/96},
+        // RAFT U32 Radix11bits on GPU.
+        TopkShape{/*batch=*/32, /*n=*/8192, /*k=*/512},
+        // Heuristic-rejected shapes exercising the late packed sort(s32)
+        // fallback (LLVM bitonic sort and CUB segmented radix sort on GPU).
+        TopkShape{/*batch=*/8, /*n=*/4096, /*k=*/128},
+        TopkShape{/*batch=*/64, /*n=*/32768, /*k=*/256}),
+    TopkShapeTestName);
 
 }  // namespace
 }  // namespace xla
