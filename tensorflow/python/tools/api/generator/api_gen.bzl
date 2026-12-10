@@ -153,6 +153,7 @@ def gen_api_init_files(
             "//tensorflow/python/util:module_wrapper",
             "//tensorflow/python/tools/api/generator:doc_srcs",
         ],
+        type_checking = False,
     )
     if proxy_module_root != None:
         # Avoid conflicts between the __init__.py file of TensorFlow and proxy module.

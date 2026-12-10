@@ -471,6 +471,7 @@ def flatbuffer_py_library(
             "@flatbuffers//:runtime_py",
         ],
         visibility = visibility,
+        type_checking = False,
     )
 
 def flatbuffer_java_library(

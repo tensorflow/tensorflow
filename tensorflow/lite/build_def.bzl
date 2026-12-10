@@ -540,6 +540,7 @@ def gen_model_coverage_test(
                 "notsan",
             ] + tags + coverage_tags,
             deps = full_deps,
+            type_checking = False,
         )
 
 def tflite_custom_cc_library(
