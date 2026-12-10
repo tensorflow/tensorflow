@@ -23,6 +23,7 @@ limitations under the License.
 #include "xla/backends/gpu/tests/hlo_pjrt_gpu_test_base.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/primitive_util.h"
+#include "xla/service/algorithm_util.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/stream_executor/device_description.h"
 #include "xla/xla.pb.h"
@@ -180,15 +181,17 @@ TEST_P(DotAlgorithmSupportTest, AlgorithmIsSupportedFromCudaCapability) {
       is_algorithm_supported = false;
     }
   } else if (const auto* rcc = gpu_cc.rocm_compute_capability()) {
-    is_algorithm_supported = rcc->gfx9_mi100_or_later();
+    is_algorithm_supported = xla::algorithm_util::IsSupportedDotAlgorithmOnGpu(
+        params.algorithm, gpu_cc, params.lhs_storage_type,
+        params.rhs_storage_type, params.output_storage_type);
     if (params.backend_restriction == BackendRestriction::kTritonOnly) {
       GTEST_SKIP() << "TODO: Triton unsupported in ROCm";
     }
-    if (rcc->gfx9_mi200() &&
+    if ((rcc->gfx9_mi200() || rcc->rdna()) &&
         (params.algorithm == PrecisionConfig::ALG_DOT_BF16_BF16_F32_X6 ||
          params.algorithm == PrecisionConfig::ALG_DOT_BF16_BF16_F32_X9)) {
       GTEST_SKIP() << AlgorithmToString(params.algorithm)
-                   << " not supported on MI200.";
+                   << " not supported on " << rcc->gfx_version() << ".";
     }
     // FNUZ types are only supported on MI300 series
     if (!rcc->has_nanoo_fp8_support() && uses_fnuz) {
