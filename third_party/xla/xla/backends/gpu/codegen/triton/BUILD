@@ -741,6 +741,7 @@ cc_library(
         "//xla/backends/gpu/runtime:reduce_scatter",
         "//xla/codegen/emitters:kernel_arguments",
         "//xla/codegen/emitters/ir:xla",
+        "//xla/codegen/xtile:peer_ops",
         "//xla/codegen/xtile:xtile_config_proto_cc",
         "//xla/codegen/xtile/codegen:emitter_helpers",
         "//xla/codegen/xtile/ir:xtile",

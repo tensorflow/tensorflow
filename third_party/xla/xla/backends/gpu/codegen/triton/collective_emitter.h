@@ -56,6 +56,11 @@ GetCollectiveBlockLevelFusionConfig(
     const GpuTopology& gpu_topology, const HloFusionInstruction* fusion_instr,
     const DeviceAssignment* device_assignment = nullptr);
 
+// Returns true if `fusion` contains @all_to_all custom calls and no collective
+// hero. Returns an error if both a collective and @all_to_all custom calls
+// appear in the same fusion.
+absl::StatusOr<bool> IsPeerOpsFusion(const HloFusionInstruction& fusion);
+
 // Sets the BlockLevelFusionConfig for a collective op inside the
 // GpuBackendConfig for the fusion instruction.
 // Returns an error in case the collective configuration cannot be set.

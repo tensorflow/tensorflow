@@ -417,6 +417,17 @@ TEST(DebugOptions, CollectiveKernelsFlagIncrementalRemove) {
               ElementsAre(DebugOptions::COLLECTIVE_KERNEL_ALL_GATHER));
 }
 
+TEST(DebugOptions, CollectivePeerOpRewritesFlagDefaultAndParsing) {
+  DebugOptions opts = DefaultDebugOptionsIgnoringFlags();
+  EXPECT_FALSE(opts.xla_gpu_experimental_collective_peer_op_rewrites());
+  std::vector<tsl::Flag> flags;
+  MakeDebugOptionsFlags(&flags, &opts);
+  std::vector<std::string> flag_args = {
+      "--xla_gpu_experimental_collective_peer_op_rewrites=true"};
+  EXPECT_TRUE(tsl::Flags::Parse(flag_args, flags));
+  EXPECT_TRUE(opts.xla_gpu_experimental_collective_peer_op_rewrites());
+}
+
 TEST(DebugOptions, CollectiveKernelsFlagNoDuplicates) {
   // Parsing the same value twice should not produce duplicates.
   DebugOptions opts;

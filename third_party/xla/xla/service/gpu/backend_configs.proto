@@ -18,6 +18,7 @@ syntax = "proto3";
 package xla.gpu;
 
 import "xla/autotuning.proto";
+import "xla/backends/gpu/runtime/collective_types.proto";
 import "xla/codegen/xtile/xtile_config.proto";
 import "xla/stream_executor/gpu/blas_lt_matmul_algorithm.proto";
 import "xla/tsl/protobuf/dnn.proto";
@@ -295,7 +296,15 @@ message DynamicSliceConfig {
   }
 }
 
-// Next id: 9
+// Facts preserved from a collective fusion after CollectiveToPeerOpsRewriter
+// replaces the collective instruction inside the fusion with peer custom calls.
+message CollectivePeerOpsConfig {
+  // Symmetric memory mode chosen from the topology and static device
+  // assignment before the collective was removed.
+  SymmetricMemoryTypeProto symmetric_memory_type = 1;
+}
+
+// Next id: 10
 message FusionBackendConfig {
   // kLoop, kInput, or kOutput (from HloInstruction::FusionKind), or your own
   // custom string.
@@ -326,6 +335,10 @@ message FusionBackendConfig {
   // Only valid when kind == "__tensorir". Code generation of such fusions
   // will fail if this field is not set.
   TensorIrFusionConfig tensor_ir_fusion_config = 8;
+
+  // Set by CollectiveToPeerOpsRewriter when a collective fusion has been
+  // lowered into peer custom calls.
+  CollectivePeerOpsConfig collective_peer_ops_config = 9;
 
   reserved 3, 7;
   reserved "dynamic_memcpy_config";

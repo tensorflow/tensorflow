@@ -1058,6 +1058,10 @@ message DebugOptions {
   // Specifies the distance threshold in ScheduleAwareCollectiveOpsCSE
   optional int64 xla_gpu_experimental_collective_cse_distance_threshold = 374;
 
+  // Experimental: rewrite supported Triton collective fusions into generic peer
+  // ops. Temporary; removed once the chain lands.
+  optional bool xla_gpu_experimental_collective_peer_op_rewrites = 596;
+
   // Path to experimental collective perf tables.
   optional string xla_gpu_experimental_collective_perf_table_path = 377;
 
@@ -2164,7 +2168,7 @@ message DebugOptions {
   // buffers.
   optional bool xla_gpu_experimental_explicit_launch_ordering = 595;
 
-  // Next id: 596
+  // Next id: 597
 
   // Extra options to pass to the compilation backend (e.g. LLVM); specific
   // interpretation of these values is left to the backend.

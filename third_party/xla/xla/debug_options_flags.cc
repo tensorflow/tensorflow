@@ -403,6 +403,7 @@ DebugOptions DefaultDebugOptionsIgnoringFlags() {
       DebugOptions::PIPELINE_PARALLELISM_OPT_LEVEL_DISABLE);
 
   opts.set_xla_gpu_experimental_collective_cse_distance_threshold(0);
+  opts.set_xla_gpu_experimental_collective_peer_op_rewrites(false);
 
   opts.set_xla_gpu_experimental_enable_subchannel_dequantisation_fusion(false);
   opts.set_xla_partitioning_algorithm(
@@ -3705,6 +3706,14 @@ void MakeDebugOptionsFlags(std::vector<tsl::Flag>* flag_list,
         "+ALL_REDUCE,-ALL_GATHER). The deprecated "
         "--xla_gpu_unsupported_use_all_reduce_one_shot_kernel flag also adds "
         "ALL_REDUCE to this filter for legacy compatibility."));
+    flag_list->push_back(tsl::Flag(
+        "xla_gpu_experimental_collective_peer_op_rewrites",
+        bool_setter_for(
+            &DebugOptions::
+                set_xla_gpu_experimental_collective_peer_op_rewrites),
+        debug_options->xla_gpu_experimental_collective_peer_op_rewrites(),
+        "Experimental: rewrite supported Triton collective fusions into "
+        "generic peer ops."));
     flag_list->push_back(tsl::Flag(
         "xla_gpu_experimental_parallel_collective_overlap_limit",
         int32_setter_for(

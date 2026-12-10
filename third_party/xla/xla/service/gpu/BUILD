@@ -45,6 +45,7 @@ tf_proto_library(
         "//xla:autotuning_proto",
         "//xla:xla_data_proto",
         "//xla:xla_proto",
+        "//xla/backends/gpu/runtime:collective_types_proto",
         "//xla/codegen/xtile:xtile_config_proto",
         "//xla/stream_executor/gpu:blas_lt_matmul_algorithm_proto",
         "//xla/tsl/protobuf:dnn_proto",
