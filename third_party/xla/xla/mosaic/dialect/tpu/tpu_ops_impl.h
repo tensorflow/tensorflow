@@ -25,6 +25,7 @@ limitations under the License.
 
 #include "absl/algorithm/container.h"
 #include "absl/log/check.h"
+#include "absl/numeric/int128.h"
 #include "absl/strings/str_format.h"
 #include "absl/strings/str_join.h"
 #include "llvm/ADT/ArrayRef.h"
@@ -1725,11 +1726,11 @@ struct OpVerifiers : private DialectBindings {
       if (lhs_dil <= 0 || rhs_dil <= 0) {
         return op.emitOpError("Expected dilations to be positive");
       }
-      const int64_t dilated_input =
-          in_size == 0 ? 0 : (in_size - 1) * lhs_dil + 1;
-      const int64_t dilated_kernel =
-          kernel_size == 0 ? 0 : (kernel_size - 1) * rhs_dil + 1;
-      const int64_t padded_input = dilated_input + pad_low + pad_high;
+      const absl::int128 dilated_input =
+          absl::int128{in_size - 1} * lhs_dil + 1;
+      const absl::int128 dilated_kernel =
+          absl::int128{kernel_size - 1} * rhs_dil + 1;
+      const absl::int128 padded_input = dilated_input + pad_low + pad_high;
       if (padded_input < dilated_kernel) {
         return op.emitOpError(
             absl::StrFormat("Padded input spatial size (%d) must be at least "
@@ -1737,7 +1738,7 @@ struct OpVerifiers : private DialectBindings {
                             "(%d) for spatial dimension %d",
                             padded_input, dilated_kernel, i));
       }
-      const int64_t expected_out_size =
+      const absl::int128 expected_out_size =
           (padded_input - dilated_kernel) / stride + 1;
       if (acc_ty.getDimSize(out_dim) != expected_out_size) {
         return op.emitOpError(absl::StrFormat(
