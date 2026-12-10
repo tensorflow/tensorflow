@@ -39,6 +39,7 @@ py_library(
     srcs = ["zero_out_op_1.py"],
     data = [":zero_out_op_kernel_1.so"],
     strict_deps = True,
+    type_checking = False,
     deps = ["//tensorflow:tensorflow_py"],
 )
 
@@ -52,6 +53,7 @@ py_library(
     srcs = ["zero_out_op_2.py"],
     data = [":zero_out_op_kernel_2.so"],
     strict_deps = True,
+    type_checking = False,
     deps = ["//tensorflow:tensorflow_py"],
 )
 
@@ -65,6 +67,7 @@ py_library(
     srcs = ["zero_out_op_3.py"],
     data = [":zero_out_op_kernel_3.so"],
     strict_deps = True,
+    type_checking = False,
     deps = ["//tensorflow:tensorflow_py"],
 )
 
@@ -72,6 +75,7 @@ py_library(
     name = "zero_out_grad_2",
     srcs = ["zero_out_grad_2.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow/python/framework:ops",
         "//tensorflow/python/ops:array_ops",
@@ -87,6 +91,7 @@ py_test(
     tags = [
         "notap",
     ],
+    type_checking = False,
     deps = [
         ":zero_out_op_1",
         # copybara:uncomment "//third_party/py/google/protobuf:use_fast_cpp_protos",
@@ -102,6 +107,7 @@ py_test(
     tags = [
         "notap",
     ],
+    type_checking = False,
     deps = [
         ":zero_out_grad_2",
         ":zero_out_op_2",
@@ -118,6 +124,7 @@ py_test(
     tags = [
         "notap",
     ],
+    type_checking = False,
     deps = [
         ":zero_out_op_3",
         # copybara:uncomment "//third_party/py/google/protobuf:use_fast_cpp_protos",
@@ -136,6 +143,7 @@ py_library(
     srcs = ["cuda_op.py"],
     data = [":cuda_op_kernel.so"],
     strict_deps = True,
+    type_checking = False,
     deps = ["//tensorflow:tensorflow_py"],
 )
 
@@ -148,6 +156,7 @@ py_test(
     tags = tf_cuda_tests_tags() + [
         "notap",
     ],
+    type_checking = False,
     deps = [
         ":cuda_op",
         # copybara:uncomment "//third_party/py/google/protobuf:use_fast_cpp_protos",
@@ -160,6 +169,7 @@ py_test(
     size = "small",
     srcs = ["fact_test.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         # copybara:uncomment "//third_party/py/google/protobuf:use_fast_cpp_protos",
         "//tensorflow:tensorflow_py",

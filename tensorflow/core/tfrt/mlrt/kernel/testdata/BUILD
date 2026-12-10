@@ -36,6 +36,7 @@ py_binary(
     name = "gen_checkpoint",
     srcs = ["gen_checkpoint.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow/python/compat:v2_compat",
         "//tensorflow/python/eager/polymorphic_function",

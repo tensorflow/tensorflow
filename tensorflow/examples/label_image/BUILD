@@ -82,6 +82,7 @@ py_binary(
     srcs = ["label_image.py"],
     main = "label_image.py",
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow:tensorflow_py",
         "//third_party/py/numpy",
