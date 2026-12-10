@@ -1,0 +1,123 @@
+--- a/python/src/llvm.cc
++++ b/python/src/llvm.cc
+@@ -591,32 +591,56 @@
+ #endif
+   });
+ 
++  auto createDataLayout = [](const std::string& triple, const std::string& proc,
++                             const std::string& features,
++                             const std::vector<std::string>& flags,
++                             const std::string& abi) {
++    LLVMOptionSettings options;
++    options.enable(flags);
++    options.enableFlagsFromDisableLLVMOptEnv();
++    options.enablePrintAfterAllIfRequested();
++    ScopedLLVMOptions optionScope(options.settings);
++
++    std::string error;
++    llvm::Triple targetTriple(triple);
++    auto target = llvm::TargetRegistry::lookupTarget(targetTriple, error);
++    if (!target) {
++      throw std::runtime_error("target lookup error: " + error);
++    }
++    llvm::TargetOptions opt;
++    opt.MCOptions.ABIName = abi;
++    opt.MCOptions.LibraryOptions = &ScopedLLVMOptions::getLibraryOptions();
++    // Target machine is only used to create the data layout.
++    std::unique_ptr<llvm::TargetMachine> machine{target->createTargetMachine(
++        targetTriple, proc, features, opt, llvm::Reloc::PIC_, std::nullopt,
++        llvm::CodeGenOptLevel::None)};
++    return machine->createDataLayout();
++  };
++
+   m.def(
+       "attach_datalayout",
+-      [](llvm::Module *mod, const std::string triple, const std::string proc,
+-         const std::string features, const std::vector<std::string> &flags,
+-         const std::string &abi) {
+-        LLVMOptionSettings options;
+-        options.enable(flags);
+-        options.enableFlagsFromDisableLLVMOptEnv();
+-        options.enablePrintAfterAllIfRequested();
+-        ScopedLLVMOptions optionScope(options.settings);
+-
+-        std::string error;
+-        llvm::Triple targetTriple(triple);
+-        auto target = llvm::TargetRegistry::lookupTarget(targetTriple, error);
+-        if (!target) {
+-          throw std::runtime_error("target lookup error: " + error);
+-        }
+-        llvm::TargetOptions opt;
+-        opt.MCOptions.ABIName = abi;
+-        opt.MCOptions.LibraryOptions = &ScopedLLVMOptions::getLibraryOptions();
+-        // Target machine is only used to create the data layout.
+-        std::unique_ptr<llvm::TargetMachine> machine{
+-            target->createTargetMachine(targetTriple, proc, features, opt,
+-                                        llvm::Reloc::PIC_, std::nullopt,
+-                                        llvm::CodeGenOptLevel::None)};
+-        mod->setDataLayout(machine->createDataLayout());
++      [createDataLayout](llvm::Module* mod, const std::string triple,
++                         const std::string proc, const std::string features,
++                         const std::vector<std::string>& flags,
++                         const std::string& abi) {
++        mod->setDataLayout(
++            createDataLayout(triple, proc, features, flags, abi));
++      },
++      py::arg("mod"), py::arg("triple"), py::arg("proc"), py::arg("features"),
++      py::arg("flags") = std::vector<std::string>{}, py::arg("abi") = "",
++      py::call_guard<py::gil_scoped_release>());
++
++  m.def(
++      "attach_datalayout",
++      [createDataLayout](mlir::ModuleOp& mod, const std::string triple,
++                         const std::string proc, const std::string features,
++                         const std::vector<std::string>& flags,
++                         const std::string& abi) {
++        llvm::DataLayout dl =
++            createDataLayout(triple, proc, features, flags, abi);
++        mod->setAttr("llvm.data_layout",
++                     mlir::StringAttr::get(mod.getContext(),
++                                           dl.getStringRepresentation()));
+       },
+       py::arg("mod"), py::arg("triple"), py::arg("proc"), py::arg("features"),
+       py::arg("flags") = std::vector<std::string>{}, py::arg("abi") = "",
+
+--- a/third_party/amd/backend/compiler.py
++++ b/third_party/amd/backend/compiler.py
+@@ -735,13 +735,13 @@
+         # LLVM-IR (MLIR) -> LLVM-IR (LLVM)
+         llvm.init_targets()
+         context = llvm.context()
+-        llvm_mod = llvm.to_module(mod, context)
+         target_triple = amd.get_target_triple(options.arch)
+-        amd.attach_target_triple(llvm_mod, options.arch)
+         target_features = ''
+         if knobs.compilation.enable_asan:
+             target_features = '+xnack'
+-        llvm.attach_datalayout(llvm_mod, target_triple, options.arch, target_features, get_llvm_flags(options))
++        llvm.attach_datalayout(mod, target_triple, options.arch, target_features, get_llvm_flags(options))
++        llvm_mod = llvm.to_module(mod, context)
++        amd.attach_target_triple(llvm_mod, options.arch)
+ 
+         # Set various control constants on the LLVM module so that device
+         # libraries can resolve references to them.
+
+--- a/third_party/nvidia/backend/compiler.py
++++ b/third_party/nvidia/backend/compiler.py
+@@ -498,13 +498,12 @@
+         if knobs.compilation.enable_asan:
+             raise RuntimeError(
+                 "Address Sanitizer Error: Address sanitizer is currently only supported on the AMD backend")
+-        llvm_mod = llvm.to_module(mod, context)
+-
+         proc = sm_arch_from_capability(capability)
+         features = get_features(options, capability)
+         triple = 'nvptx64-nvidia-cuda'
+         flags = get_llvm_flags()
+-        llvm.attach_datalayout(llvm_mod, triple, proc, features, flags, abi="shortptr")
++        llvm.attach_datalayout(mod, triple, proc, features, flags, abi="shortptr")
++        llvm_mod = llvm.to_module(mod, context)
+         if options.enable_reflect_ftz:
+             nvidia.set_nvvm_reflect_ftz(llvm_mod)
+ 
+

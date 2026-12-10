@@ -46,9 +46,11 @@
 // CHECK:         %[[SRC_D1_MUL:.*]] = mul i32 %[[D1]], 4
 // CHECK:         %[[SRC_OFF0:.*]] = add i32 %[[SRC_D0_MUL]], %[[SRC_D1_MUL]]
 // CHECK:         %[[SRC_OFF:.*]] = add i32 %[[SRC_OFF0]], %[[D2]]
-// CHECK:         %[[SRC_PTR:.*]] = getelementptr inbounds [8 x i32], ptr %[[SRC]], i32 0, i32 %[[SRC_OFF]]
+// CHECK:         %[[SRC_OFF_EXT:.*]] = sext i32 %[[SRC_OFF]] to i64
+// CHECK:         %[[SRC_PTR:.*]] = getelementptr inbounds [4 x i8], ptr %[[SRC]], i64 %[[SRC_OFF_EXT]]
 // CHECK:         %[[VAL:.*]] = load i32, ptr %[[SRC_PTR]], align 4
-// CHECK:         %[[OUT_PTR:.*]] = getelementptr inbounds [8 x i32], ptr %[[OUT]], i32 0, i32 %[[LIN]]
+// CHECK:         %[[LIN_EXT:.*]] = sext i32 %[[LIN]] to i64
+// CHECK:         %[[OUT_PTR:.*]] = getelementptr inbounds [4 x i8], ptr %[[OUT]], i64 %[[LIN_EXT]]
 // CHECK:         store i32 %[[VAL]], ptr %[[OUT_PTR]], align 4
 // CHECK:         br label %[[EXIT_BB]]
 // CHECK:       [[EXIT_BB]]:

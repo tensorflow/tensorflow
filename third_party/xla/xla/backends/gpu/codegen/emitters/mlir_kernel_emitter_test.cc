@@ -215,9 +215,10 @@ TEST_F(MlirKernelFusionTest, CreateLLVMModule) {
                    R"(
     // CHECK: define void @fusion(ptr noalias %[[IN:.*]], ptr noalias %[[OUT:.*]])
     // CHECK:   %[[TID:.*]] = call i32 TIDX()
-    // CHECK:   %[[IN_PTR:.*]] = getelementptr inbounds [100 x float], ptr %[[IN]], i32 0, i32 %[[TID]]
+    // CHECK:   %[[TID_EXT:.*]] = sext i32 %[[TID]] to i64
+    // CHECK:   %[[IN_PTR:.*]] = getelementptr inbounds [4 x i8], ptr %[[IN]], i64 %[[TID_EXT]]
     // CHECK:   %[[VAL:.*]] = load float, ptr %[[IN_PTR]], align 4
-    // CHECK:   %[[OUT_PTR:.*]] = getelementptr inbounds [100 x float], ptr %[[OUT]], i32 0, i32 %[[TID]]
+    // CHECK:   %[[OUT_PTR:.*]] = getelementptr inbounds [4 x i8], ptr %[[OUT]], i64 %{{.*}}
     // CHECK:   store float %[[VAL]], ptr %[[OUT_PTR]], align 4
     // CHECK:   ret void
   )",

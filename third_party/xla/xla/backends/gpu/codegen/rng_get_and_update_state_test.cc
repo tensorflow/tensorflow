@@ -166,9 +166,9 @@ TEST_F(RngGetAndUpdateStateTest, CreateAndLowerMlirModule) {
       CHECK-NOT: i128
       CHECK-NOT: @rng_state
       CHECK: define void @rng(ptr align 256 dereferenceable(16) %[[STATE:[^,]*]], ptr align 256 dereferenceable(16) %{{[^,]*}}, ptr noalias align 256 dereferenceable(16) %[[OUT:[^)]*]])
-      CHECK:   %[[S_PTR0:.*]] = getelementptr inbounds [2 x i64], ptr %[[STATE]], i32 0, i32 0
+      CHECK:   %[[S_PTR0:.*]] = getelementptr inbounds i8, ptr %[[STATE]], i64 0
       CHECK:   %[[LO:.*]] = load i64, ptr %[[S_PTR0]]
-      CHECK:   %[[S_PTR1:.*]] = getelementptr inbounds [2 x i64], ptr %[[STATE]], i32 0, i32 1
+      CHECK:   %[[S_PTR1:.*]] = getelementptr inbounds i8, ptr %[[STATE]], i64 8
       CHECK:   %[[HI:.*]] = load i64, ptr %[[S_PTR1]]
       CHECK:   %[[ADD_RES:.*]] = call { i64, i1 } @llvm.uadd.with.overflow.i64(i64 %[[LO]], i64 131072)
       CHECK:   %[[NEW_LO:.*]] = extractvalue { i64, i1 } %[[ADD_RES]], 0
@@ -180,7 +180,7 @@ TEST_F(RngGetAndUpdateStateTest, CreateAndLowerMlirModule) {
       CHECK:   %[[V0:.*]] = insertelement <2 x i64> poison, i64 %[[NEW_LO]], i32 0
       CHECK:   %[[NEW:.*]] = insertelement <2 x i64> %[[V0]], i64 %[[NEW_HI]], i32 1
       CHECK:   store <2 x i64> %[[NEW]], ptr %[[S_PTR0]], align 256
-      CHECK:   %[[O_PTR:.*]] = getelementptr inbounds [2 x i64], ptr %[[OUT]], i32 0, i32 0
+      CHECK:   %[[O_PTR:.*]] = getelementptr inbounds i8, ptr %[[OUT]], i64 0
       CHECK:   store <2 x i64> %[[OLD]], ptr %[[O_PTR]], align 256
       CHECK:   ret void
     )"),

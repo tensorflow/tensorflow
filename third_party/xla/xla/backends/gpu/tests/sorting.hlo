@@ -17,8 +17,10 @@ compare {
 // CHECK-GCN:     %[[CTAID:.*]] = call i32 @llvm.amdgcn.workgroup.id.x()
 // CHECK:         %[[BASE_CACHE:.*]] = mul i32 %[[TID]], 4
 // CHECK:         %[[BASE_KEYS:.*]] = mul i32 %[[CTAID]], 3
-// CHECK:         getelementptr inbounds [6 x float], ptr %{{.*}}, i32 0, i32 %[[BASE_KEYS]]
-// CHECK:         getelementptr inbounds [64 x float], ptr addrspacecast (ptr addrspace(3) @shared_0 to ptr), i32 0, i32 %[[BASE_CACHE]]
+// CHECK:         %[[BASE_KEYS_EXT:.*]] = sext i32 %[[BASE_KEYS]] to i64
+// CHECK:         getelementptr inbounds [4 x i8], ptr %{{.*}}, i64 %[[BASE_KEYS_EXT]]
+// CHECK:         %[[BASE_CACHE_EXT:.*]] = sext i32 %[[BASE_CACHE]] to i64
+// CHECK:         getelementptr inbounds [4 x i8], ptr addrspacecast (ptr addrspace(3) @shared_0 to ptr), i64 %[[BASE_CACHE_EXT]]
 // CHECK-PTX:     call void @llvm.nvvm.barrier.cta.sync.aligned.all(i32 0)
 // CHECK-GCN:     call void @llvm.amdgcn.s.barrier
 // CHECK:         call i8 @compare_lt(float %{{.*}}, float %{{.*}})
@@ -58,8 +60,8 @@ compare {
 // CHECK-GCN:     call i32 @llvm.amdgcn.workitem.id.x()
 // CHECK-PTX:     call i32 @llvm.nvvm.read.ptx.sreg.ctaid.x()
 // CHECK-GCN:     call i32 @llvm.amdgcn.workgroup.id.x()
-// CHECK:         getelementptr inbounds [64 x i32], ptr addrspacecast (ptr addrspace(3) @[[$SHARED_I32]] to ptr)
-// CHECK:         getelementptr inbounds [64 x float], ptr addrspacecast (ptr addrspace(3) @[[$SHARED_F32]] to ptr)
+// CHECK:         getelementptr inbounds [4 x i8], ptr addrspacecast (ptr addrspace(3) @[[$SHARED_I32]] to ptr)
+// CHECK:         getelementptr inbounds [4 x i8], ptr addrspacecast (ptr addrspace(3) @[[$SHARED_F32]] to ptr)
 // CHECK-PTX:     call void @llvm.nvvm.barrier.cta.sync.aligned.all(i32 0)
 // CHECK-GCN:     call void @llvm.amdgcn.s.barrier
 // CHECK:         call i8 @compare_lt(i32 %{{.*}}, i32 %{{.*}}, float %{{.*}}, float %{{.*}})

@@ -43,13 +43,15 @@
 // CHECK:         %[[Q1:.*]] = udiv i32 %[[LIN]], %[[DIM2]]
 // CHECK:         %[[D1:.*]] = urem i32 %[[Q1]], %[[DIM1]]
 // CHECK:         %[[D0:.*]] = udiv i32 %[[Q1]], %[[DIM1]]
-// CHECK:         %[[SRC_PTR:.*]] = getelementptr inbounds [8 x i32], ptr %[[SRC]], i32 0, i32 %[[LIN]]
+// CHECK:         %[[LIN_EXT:.*]] = sext i32 %[[LIN]] to i64
+// CHECK:         %[[SRC_PTR:.*]] = getelementptr inbounds [4 x i8], ptr %[[SRC]], i64 %[[LIN_EXT]]
 // CHECK:         %[[VAL:.*]] = load i32, ptr %[[SRC_PTR]], align 4
 // CHECK:         %[[OUT_D0_MUL:.*]] = mul i32 %[[D0]], 4
 // CHECK:         %[[OUT_D1_MUL:.*]] = mul i32 %[[D1]], 2
 // CHECK:         %[[OUT_OFF0:.*]] = add i32 %[[OUT_D0_MUL]], %[[OUT_D1_MUL]]
 // CHECK:         %[[OUT_OFF:.*]] = add i32 %[[OUT_OFF0]], %[[D2]]
-// CHECK:         %[[OUT_PTR:.*]] = getelementptr inbounds [8 x i32], ptr %[[OUT]], i32 0, i32 %[[OUT_OFF]]
+// CHECK:         %[[OUT_OFF_EXT:.*]] = sext i32 %[[OUT_OFF]] to i64
+// CHECK:         %[[OUT_PTR:.*]] = getelementptr inbounds [4 x i8], ptr %[[OUT]], i64 %[[OUT_OFF_EXT]]
 // CHECK:         store i32 %[[VAL]], ptr %[[OUT_PTR]], align 4
 // CHECK:         br label %[[EXIT_BB]]
 // CHECK:       [[EXIT_BB]]:
