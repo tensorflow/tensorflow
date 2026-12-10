@@ -55,7 +55,8 @@ std::vector<uint8_t> MoeCustomData(
     const std::string& weight_type, const std::string& activation,
     float gate_softcap = 0.0f, float up_softcap = 0.0f,
     std::optional<float> swiglu_alpha = std::nullopt,
-    std::optional<float> swiglu_limit = std::nullopt) {
+    std::optional<float> swiglu_limit = std::nullopt,
+    int hidden_rot_q2_input_index = -1, int hidden_rot_q1_input_index = -1) {
   flexbuffers::Builder fbb;
   fbb.Map([&]() {
     fbb.Int("num_experts", kNumExperts);
@@ -72,6 +73,12 @@ std::vector<uint8_t> MoeCustomData(
     }
     if (up_softcap != 0.0f) {
       fbb.Float("up_softcap", up_softcap);
+    }
+    if (hidden_rot_q2_input_index >= 0) {
+      fbb.Int("hidden_rot_q2_input_index", hidden_rot_q2_input_index);
+    }
+    if (hidden_rot_q1_input_index >= 0) {
+      fbb.Int("hidden_rot_q1_input_index", hidden_rot_q1_input_index);
     }
   });
   fbb.Finish();
@@ -138,6 +145,38 @@ class MoeNodeBuilder {
         {kTfLiteNoQuantization, nullptr}, buffers_.back().data(),
         buffers_.back().size());
     inputs_.push_back(next_tensor_++);
+  }
+
+  int AddConstAuxFloatTensor(const std::vector<int>& shape,
+                             const std::vector<float>& values) {
+    buffers_.emplace_back(values.size() * sizeof(float));
+    std::memcpy(buffers_.back().data(), values.data(),
+                values.size() * sizeof(float));
+    interpreter_->AddTensors(1);
+    const int idx = next_tensor_++;
+    interpreter_->SetTensorParametersReadOnly(
+        idx, kTfLiteFloat32, "", shape, {kTfLiteNoQuantization, nullptr},
+        buffers_.back().data(), buffers_.back().size());
+    return idx;
+  }
+
+  void SetBlockwiseV2ZeroPoint(int weight_input_pos, int scale_input_pos,
+                               int zp_tensor_idx,
+                               const std::vector<int>& block_shape) {
+    TfLiteTensor* t = interpreter_->tensor(inputs_[weight_input_pos]);
+    auto* v2 = static_cast<TfLiteBlockwiseQuantizationV2*>(
+        malloc(sizeof(TfLiteBlockwiseQuantizationV2)));
+    v2->scale = inputs_[scale_input_pos];
+    v2->zero_point = zp_tensor_idx;
+    v2->blocksize = block_shape.back();
+    v2->quantized_dimension = 0;
+    v2->block_shape =
+        TfLiteIntArrayCreate(static_cast<int>(block_shape.size()));
+    for (size_t i = 0; i < block_shape.size(); ++i) {
+      v2->block_shape->data[i] = block_shape[i];
+    }
+    t->quantization.type = kTfLiteBlockwiseQuantizationV2;
+    t->quantization.params = v2;
   }
 
   void AddConstInt8Input(TfLiteType type, const std::vector<int>& shape,
@@ -672,12 +711,23 @@ std::pair<int, int> AddExpertWeight(MoeNodeBuilder& builder,
             -1};
   }
   const bool is_int8 = weight_type == "int8";
-  const int max_q = is_int8 ? 127 : 7;
-  std::vector<int8_t> weights(is_int8 ? count : (count + 1) / 2, 0);
+  const bool is_int2 = weight_type == "int2";
+  const int max_q = is_int8 ? 127 : (is_int2 ? 1 : 7);
+  std::vector<int8_t> weights(
+      is_int8 ? count : (is_int2 ? (count + 3) / 4 : (count + 1) / 2), 0);
   for (int i = 0; i < count; ++i) {
-    const int q = static_cast<int>(std::lround(Pattern(i, salt) * max_q));
+    const int q =
+        is_int2
+            ? std::clamp(
+                  static_cast<int>(std::lround(Pattern(i, salt) * 1.5f - 0.5f)),
+                  -2, 1)
+            : static_cast<int>(std::lround(Pattern(i, salt) * max_q));
     if (is_int8) {
       weights[i] = static_cast<int8_t>(q);
+    } else if (is_int2) {
+      weights[i / 4] =
+          static_cast<int8_t>(static_cast<uint8_t>(weights[i / 4]) |
+                              (static_cast<uint8_t>(q & 0x3) << (2 * (i % 4))));
     } else {
       weights[i / 2] =
           static_cast<int8_t>(weights[i / 2] | ((q & 0xF) << (4 * (i % 2))));
@@ -744,7 +794,7 @@ std::vector<float> RunMoe(const std::string& weight_type, Gate gate,
 // that the output depends on the gate at all.
 void ExpectGateIsFf1MatchesSeparateGate(
     const std::vector<int32_t>& top_indices) {
-  for (const char* weight_type : {"fp32", "int8", "int4"}) {
+  for (const char* weight_type : {"fp32", "int8", "int4", "int2"}) {
     SCOPED_TRACE(weight_type);
     const std::vector<float> separate =
         RunMoe(weight_type, Gate::kCopyOfFf1, top_indices);
@@ -1073,6 +1123,152 @@ TEST(MoeDelegateKernelInvokeTest, SwigluOaiVeryNegativeGateGivesZero) {
   EXPECT_EQ(out[0], 0.0f);
 }
 
+TEST(MoeDelegateKernelInvokeTest, ExecutesCenteredInt2SingleAndMultiToken) {
+  ASSERT_EQ(xnn_initialize(nullptr), xnn_status_success);
+
+  // Exercises both single-token (token 0 -> expert 0) and multi-token
+  // (tokens 1, 2 -> expert 1) paths with packed kTfLiteInt2 weights and
+  // kTfLiteBlockwiseQuantizationV2 float32 zero_point = -0.5 (centered int2:
+  // w = (q + 0.5) * scale), aligned with linear cint2.
+  constexpr int kTokens = 3;
+  MoeNodeBuilder builder;
+  builder.AddInput(kTfLiteFloat32, {1, 1, kTokens, kModelDim});
+  builder.AddInput(kTfLiteFloat32, {1, 1, kTokens, kNumActiveExperts});
+  builder.AddInput(kTfLiteInt32, {1, 1, kTokens, kNumActiveExperts});
+
+  // Pack q = 0 everywhere (0x00) -> centered value is +0.5 * scale.
+  // Override col 0 in out=0 for each expert to q = 1 -> centered +1.5 * scale.
+  std::vector<int8_t> gate_w((kGateFf1Rows * kModelDim) / 4, 0);
+  std::vector<int8_t> ff1_w((kGateFf1Rows * kModelDim) / 4, 0);
+  std::vector<int8_t> linear_w((kLinearRows * kHiddenDim) / 4, 0);
+  std::vector<float> gate_s(kGateFf1Rows, 0.0f);
+  std::vector<float> ff1_s(kGateFf1Rows, 0.0f);
+  std::vector<float> linear_s(kLinearRows, 0.0f);
+
+  for (int e = 0; e < kNumExperts; ++e) {
+    // Only out=0 has non-zero scale; col 0 has q=1 (+1.5), others q=0 (+0.5).
+    gate_w[(e * kModelDim) / 4] = 0x01;
+    gate_s[e] = 2.0f;  // col 0 = 3.0, others = 1.0
+
+    ff1_w[(e * kModelDim) / 4] = 0x02;  // q = -2 -> centered -1.5
+    ff1_s[e] = 2.0f;                    // col 0 = -3.0, others = 1.0
+
+    linear_w[(e * kHiddenDim) / 4] = 0x01;  // q = 1 -> centered +1.5
+    linear_s[e] = 2.0f / 3.0f;              // col 0 = 1.0
+  }
+
+  builder.AddConstInt8Input(kTfLiteInt2,
+                            {kHiddenDim, kNumExperts, 1, kModelDim}, gate_w);
+  builder.AddConstFloatInput({kHiddenDim, kNumExperts, 1, 1}, gate_s);
+  builder.AddConstInt8Input(kTfLiteInt2,
+                            {kHiddenDim, kNumExperts, 1, kModelDim}, ff1_w);
+  builder.AddConstFloatInput({kHiddenDim, kNumExperts, 1, 1}, ff1_s);
+  builder.AddConstInt8Input(kTfLiteInt2,
+                            {kModelDim, kNumExperts, 1, kHiddenDim}, linear_w);
+  builder.AddConstFloatInput({kModelDim, kNumExperts, 1, 1}, linear_s);
+  builder.AddConstFloatInput({kNumExperts}, {1.0f, 1.5f});
+
+  const int zp_tensor = builder.AddConstAuxFloatTensor({1, 1, 1, 1}, {-0.5f});
+  builder.SetBlockwiseV2ZeroPoint(/*weight_input_pos=*/3, /*scale_input_pos=*/4,
+                                  zp_tensor, {1, 1, 1, kModelDim});
+  builder.SetBlockwiseV2ZeroPoint(/*weight_input_pos=*/5, /*scale_input_pos=*/6,
+                                  zp_tensor, {1, 1, 1, kModelDim});
+  builder.SetBlockwiseV2ZeroPoint(/*weight_input_pos=*/7, /*scale_input_pos=*/8,
+                                  zp_tensor, {1, 1, 1, kHiddenDim});
+
+  builder.AddOutput(kTfLiteFloat32, {1, 1, kTokens, kModelDim});
+  builder.SetCustomData(MoeCustomData("int2", "silu"));
+  builder.Finish();
+
+  std::vector<float> src(kTokens * kModelDim, 0.0f);
+  src[0 * kModelDim + 0] = 1.0f;   // gate=3, ff1=-3
+  src[1 * kModelDim + 0] = -1.0f;  // gate=-3, ff1=3
+  src[2 * kModelDim + 0] = 0.5f;   // gate=1.5, ff1=-1.5
+
+  const std::vector<float> out =
+      builder.Run(src, /*top_weights=*/{1.0f, 0.5f, 2.0f},
+                  /*top_indices=*/{0, 1, 1});
+  auto silu = [](float x) { return x / (1.0f + std::exp(-x)); };
+  EXPECT_NEAR(out[0 * kModelDim + 0], silu(3.0f) * (-3.0f) * 1.0f * 1.0f,
+              1e-4f);
+  EXPECT_NEAR(out[1 * kModelDim + 0], silu(-3.0f) * 3.0f * 1.5f * 0.5f, 1e-4f);
+  EXPECT_NEAR(out[2 * kModelDim + 0], silu(1.5f) * (-1.5f) * 1.5f * 2.0f,
+              1e-4f);
+}
+TEST(MoeDelegateKernelInvokeTest,
+     ExecutesKroneckerHiddenRotationSingleAndMulti) {
+  ASSERT_EQ(xnn_initialize(nullptr), xnn_status_success);
+
+  // kHiddenDim = 4 = m(2) * d(2). Use swap permutations for both Q2 and Q1 so
+  // hidden = [h0, h1, h2, h3] -> stage1 (Q2 swap within pairs) [h1, h0, h3, h2]
+  // -> stage2 (Q1 swap pairs) [h3, h2, h1, h0].
+  constexpr int kTokens = 3;
+  MoeNodeBuilder builder;
+  builder.AddInput(kTfLiteFloat32, {1, 1, kTokens, kModelDim});
+  builder.AddInput(kTfLiteFloat32, {1, 1, kTokens, kNumActiveExperts});
+  builder.AddInput(kTfLiteInt32, {1, 1, kTokens, kNumActiveExperts});
+
+  std::vector<float> gate_w(kGateFf1Rows * kModelDim, 0.0f);
+  std::vector<float> ff1_w(kGateFf1Rows * kModelDim, 0.0f);
+  std::vector<float> linear_w(kLinearRows * kHiddenDim, 0.0f);
+  for (int e = 0; e < kNumExperts; ++e) {
+    // Only hidden[0] is non-zero; after Q1 (x) Q2 swap, it lands at hidden[3].
+    gate_w[(0 * kNumExperts + e) * kModelDim + 0] = 1.0f;
+    ff1_w[(0 * kNumExperts + e) * kModelDim + 0] = 2.0f;
+    // linear reads hidden[3] into out[0].
+    linear_w[(0 * kNumExperts + e) * kHiddenDim + 3] = 1.0f;
+  }
+  builder.AddConstFloatInput({kHiddenDim, kNumExperts, 1, kModelDim}, gate_w);
+  builder.AddConstFloatInput({kHiddenDim, kNumExperts, 1, kModelDim}, ff1_w);
+  builder.AddConstFloatInput({kModelDim, kNumExperts, 1, kHiddenDim}, linear_w);
+  builder.AddConstFloatInput({kNumExperts}, {1.0f, 1.5f});
+  // Q2^T (swap) and Q1 (swap).
+  builder.AddConstFloatInput({2, 2}, {0.0f, 1.0f, 1.0f, 0.0f});
+  builder.AddConstFloatInput({2, 2}, {0.0f, 1.0f, 1.0f, 0.0f});
+
+  builder.AddOutput(kTfLiteFloat32, {1, 1, kTokens, kModelDim});
+  builder.SetCustomData(MoeCustomData(
+      "fp32", "silu", /*gate_softcap=*/0.0f, /*up_softcap=*/0.0f,
+      /*swiglu_alpha=*/std::nullopt, /*swiglu_limit=*/std::nullopt,
+      /*hidden_rot_q2_input_index=*/7, /*hidden_rot_q1_input_index=*/8));
+  builder.Finish();
+
+  std::vector<float> src(kTokens * kModelDim, 0.0f);
+  src[0 * kModelDim + 0] = -1.0f;
+  src[1 * kModelDim + 0] = 1.0f;
+  src[2 * kModelDim + 0] = -2.0f;
+
+  const std::vector<float> out =
+      builder.Run(src, /*top_weights=*/{1.0f, 0.5f, 2.0f},
+                  /*top_indices=*/{0, 1, 1});
+  auto silu = [](float x) { return x / (1.0f + std::exp(-x)); };
+  EXPECT_NEAR(out[0 * kModelDim + 0], silu(-1.0f) * (-2.0f) * 1.0f * 1.0f,
+              1e-5f);
+  EXPECT_NEAR(out[1 * kModelDim + 0], silu(1.0f) * 2.0f * 1.5f * 0.5f, 1e-5f);
+  EXPECT_NEAR(out[2 * kModelDim + 0], silu(-2.0f) * (-4.0f) * 1.5f * 2.0f,
+              1e-5f);
+}
+
+TEST(MoeDelegateKernelIsSupportedTest,
+     RejectsUnindexedExtraInputWithoutHiddenRotOption) {
+  MoeNodeBuilder builder;
+  builder.AddInput(kTfLiteFloat32, {1, 1, kNumTokens, kModelDim});
+  builder.AddInput(kTfLiteFloat32, {1, 1, kNumTokens, kNumActiveExperts});
+  builder.AddInput(kTfLiteInt32, {1, 1, kNumTokens, kNumActiveExperts});
+  builder.AddConstFloatInput({kHiddenDim, kNumExperts, 1, kModelDim},
+                             std::vector<float>(kGateFf1Rows * kModelDim, 0.f));
+  builder.AddConstFloatInput({kHiddenDim, kNumExperts, 1, kModelDim},
+                             std::vector<float>(kGateFf1Rows * kModelDim, 0.f));
+  builder.AddConstFloatInput({kModelDim, kNumExperts, 1, kHiddenDim},
+                             std::vector<float>(kLinearRows * kHiddenDim, 0.f));
+  builder.AddConstFloatInput({kNumExperts}, {1.0f, 1.0f});
+  // Extra input at index 7 without hidden_rot_q2_input_index in custom_option.
+  builder.AddConstFloatInput({2, 2}, {1.0f, 0.0f, 0.0f, 1.0f});
+  builder.AddOutput(kTfLiteFloat32, {1, 1, kNumTokens, kModelDim});
+  builder.SetCustomData(MoeCustomData("fp32", "silu"));
+  builder.Finish();
+  EXPECT_EQ(builder.IsSupported(), kTfLiteError);
+}
 }  // namespace
 }  // namespace xnnpack
 }  // namespace tflite

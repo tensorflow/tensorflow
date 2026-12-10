@@ -362,6 +362,180 @@ inline float DotDequantizeExpertWeightRowInt4(const int8_t* src_row_packed,
   return total;
 }
 
+// Extracts signed 2-bit value at index `in` from packed int2 buffer (4 values
+// per byte, LSB first, two's complement in [-2, 1]).
+inline int8_t UnpackInt2Element(const int8_t* src_row_packed, size_t in) {
+  const uint8_t byte_val = static_cast<uint8_t>(src_row_packed[in >> 2]);
+  const unsigned shift = static_cast<unsigned>(6 - 2 * (in & 3));
+  return static_cast<int8_t>(static_cast<uint8_t>(byte_val << shift)) >> 6;
+}
+
+// Dequantizes a span `[in_begin, in_end)` of packed int2 weights (four 2-bit
+// signed values per byte, LSB first) as `(q - zero_point) * scale_val`.
+inline void DequantizeInt2Span(const int8_t* src_row_packed, size_t in_begin,
+                               size_t in_end, float scale_val, float zero_point,
+                               float* dst_row) {
+  if (in_begin >= in_end) {
+    return;
+  }
+  size_t in = in_begin;
+  while (in < in_end && (in & 3) != 0) {
+    const int8_t q = UnpackInt2Element(src_row_packed, in);
+    dst_row[in] = (static_cast<float>(q) - zero_point) * scale_val;
+    ++in;
+  }
+  const size_t byte_begin = in >> 2;
+  const size_t byte_end = in_end >> 2;
+  for (size_t b = byte_begin; b < byte_end; ++b) {
+    const uint8_t u = static_cast<uint8_t>(src_row_packed[b]);
+    const int8_t q0 = static_cast<int8_t>(static_cast<uint8_t>(u << 6)) >> 6;
+    const int8_t q1 = static_cast<int8_t>(static_cast<uint8_t>(u << 4)) >> 6;
+    const int8_t q2 = static_cast<int8_t>(static_cast<uint8_t>(u << 2)) >> 6;
+    const int8_t q3 = static_cast<int8_t>(u) >> 6;
+    dst_row[4 * b] = (static_cast<float>(q0) - zero_point) * scale_val;
+    dst_row[4 * b + 1] = (static_cast<float>(q1) - zero_point) * scale_val;
+    dst_row[4 * b + 2] = (static_cast<float>(q2) - zero_point) * scale_val;
+    dst_row[4 * b + 3] = (static_cast<float>(q3) - zero_point) * scale_val;
+  }
+  in = std::max(in, byte_end * 4);
+  while (in < in_end) {
+    const int8_t q = UnpackInt2Element(src_row_packed, in);
+    dst_row[in] = (static_cast<float>(q) - zero_point) * scale_val;
+    ++in;
+  }
+}
+
+// Dequantizes a single packed int2 row `src_row_packed` into `dst_row`.
+template <typename ScaleT>
+inline void CopyAndDequantizeExpertWeightRowInt2(const int8_t* src_row_packed,
+                                                 const ScaleT* row_scales,
+                                                 const BlockScaleLayout& layout,
+                                                 size_t input_channels,
+                                                 float zero_point,
+                                                 float* dst_row) {
+  if (layout.groups_per_row <= 1 || layout.group_size == 0) {
+    DequantizeInt2Span(src_row_packed, 0, input_channels,
+                       LoadMoeScale(row_scales, 0), zero_point, dst_row);
+    return;
+  }
+  const size_t num_groups = layout.groups_per_row;
+  const size_t group_size = layout.group_size;
+  size_t in = 0;
+  for (size_t g = 0; g + 1 < num_groups && in < input_channels; ++g) {
+    const size_t block_end = std::min(in + group_size, input_channels);
+    DequantizeInt2Span(src_row_packed, in, block_end,
+                       LoadMoeScale(row_scales, g), zero_point, dst_row);
+    in = block_end;
+  }
+  if (in < input_channels) {
+    DequantizeInt2Span(src_row_packed, in, input_channels,
+                       LoadMoeScale(row_scales, num_groups - 1), zero_point,
+                       dst_row);
+  }
+}
+
+// Dequantizes output channel range `[out_begin, out_end)` of packed int2
+// weights belonging to `expert` into `dst` (`[output_channels,
+// input_channels]`).
+template <typename ScaleT>
+inline void CopyAndDequantizeExpertWeightRowsInt2Range(
+    const int8_t* weight_i2_packed, const ScaleT* scale, size_t scale_elements,
+    size_t num_experts, size_t expert, size_t output_channels, size_t out_begin,
+    size_t out_end, size_t input_channels, float zero_point, float* dst) {
+  const size_t num_rows = output_channels * num_experts;
+  const BlockScaleLayout layout =
+      ResolveBlockScaleLayout(scale_elements, num_rows, input_channels);
+
+  for (size_t out = out_begin; out < out_end; ++out) {
+    const size_t row_idx = out * num_experts + expert;
+    const int8_t* src_row_packed =
+        weight_i2_packed + (row_idx * input_channels) / 4;
+    float* dst_row = dst + out * input_channels;
+    const ScaleT* row_scales = scale + row_idx * layout.groups_per_row;
+    CopyAndDequantizeExpertWeightRowInt2(src_row_packed, row_scales, layout,
+                                         input_channels, zero_point, dst_row);
+  }
+}
+
+// Computes the unscaled dot product of a span `[in_begin, in_end)` of packed
+// int2 weights `(q - zero_point)` with `input`.
+inline float DotInt2Span(const int8_t* src_row_packed, size_t in_begin,
+                         size_t in_end, float zero_point, const float* input) {
+  if (in_begin >= in_end) {
+    return 0.0f;
+  }
+  float sum0 = 0.0f;
+  float sum1 = 0.0f;
+  float sum2 = 0.0f;
+  float sum3 = 0.0f;
+  float x_sum = 0.0f;
+  size_t in = in_begin;
+  while (in < in_end && (in & 3) != 0) {
+    const int8_t q = UnpackInt2Element(src_row_packed, in);
+    sum0 += static_cast<float>(q) * input[in];
+    x_sum += input[in];
+    ++in;
+  }
+  const size_t byte_begin = in >> 2;
+  const size_t byte_end = in_end >> 2;
+  TFLITE_XNNPACK_MOE_VECTORIZE_LOOP
+  for (size_t b = byte_begin; b < byte_end; ++b) {
+    const uint8_t u = static_cast<uint8_t>(src_row_packed[b]);
+    const int8_t q0 = static_cast<int8_t>(static_cast<uint8_t>(u << 6)) >> 6;
+    const int8_t q1 = static_cast<int8_t>(static_cast<uint8_t>(u << 4)) >> 6;
+    const int8_t q2 = static_cast<int8_t>(static_cast<uint8_t>(u << 2)) >> 6;
+    const int8_t q3 = static_cast<int8_t>(u) >> 6;
+    const float x0 = input[4 * b];
+    const float x1 = input[4 * b + 1];
+    const float x2 = input[4 * b + 2];
+    const float x3 = input[4 * b + 3];
+    sum0 += static_cast<float>(q0) * x0;
+    sum1 += static_cast<float>(q1) * x1;
+    sum2 += static_cast<float>(q2) * x2;
+    sum3 += static_cast<float>(q3) * x3;
+    x_sum += (x0 + x1) + (x2 + x3);
+  }
+  in = std::max(in, byte_end * 4);
+  while (in < in_end) {
+    const int8_t q = UnpackInt2Element(src_row_packed, in);
+    sum0 += static_cast<float>(q) * input[in];
+    x_sum += input[in];
+    ++in;
+  }
+  return ((sum0 + sum1) + (sum2 + sum3)) - zero_point * x_sum;
+}
+
+// Computes the dot product of a single packed int2 weight row with `input`
+// (`[input_channels]`) without materializing a dequantized FP32 row buffer.
+template <typename ScaleT>
+inline float DotDequantizeExpertWeightRowInt2(const int8_t* src_row_packed,
+                                              const ScaleT* row_scales,
+                                              const BlockScaleLayout& layout,
+                                              size_t input_channels,
+                                              float zero_point,
+                                              const float* input) {
+  if (layout.groups_per_row <= 1 || layout.group_size == 0) {
+    return DotInt2Span(src_row_packed, 0, input_channels, zero_point, input) *
+           LoadMoeScale(row_scales, 0);
+  }
+  const size_t num_groups = layout.groups_per_row;
+  const size_t group_size = layout.group_size;
+  float total = 0.0f;
+  size_t in = 0;
+  for (size_t g = 0; g + 1 < num_groups && in < input_channels; ++g) {
+    const size_t block_end = std::min(in + group_size, input_channels);
+    total += DotInt2Span(src_row_packed, in, block_end, zero_point, input) *
+             LoadMoeScale(row_scales, g);
+    in = block_end;
+  }
+  if (in < input_channels) {
+    total +=
+        DotInt2Span(src_row_packed, in, input_channels, zero_point, input) *
+        LoadMoeScale(row_scales, num_groups - 1);
+  }
+  return total;
+}
+
 }  // namespace xnnpack
 }  // namespace tflite
 

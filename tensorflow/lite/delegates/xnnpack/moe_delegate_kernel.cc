@@ -54,6 +54,7 @@ struct MoeExpertsAttributes {
     kFp32,
     kInt8,
     kInt4,
+    kInt2,
   };
   enum class Activation {
     kGelu,
@@ -75,6 +76,11 @@ struct MoeExpertsAttributes {
   // Used by kSwigluOai only; the defaults are gpt-oss's.
   float swiglu_alpha = 1.702f;
   float swiglu_limit = 7.0f;
+  // Scalar weight zero point read from kTfLiteBlockwiseQuantizationV2 on int2
+  // weight tensors (e.g. -0.5f for centered int2).
+  float weight_zero_point = 0.0f;
+  int hidden_rot_q2_input_index = -1;
+  int hidden_rot_q1_input_index = -1;
 };
 
 struct MoeExpertsAssignment {
@@ -120,6 +126,8 @@ struct MoeScratchBuffers {
   std::vector<float> routed_src;
   std::vector<float> gate_up;
   std::vector<float> hidden;
+  std::vector<float> hidden_rot_tmp;
+  std::vector<float> hidden_rot_out;
   std::vector<float> down;
   std::vector<float> kernel_buffer;
   std::vector<char> workspace;
@@ -228,11 +236,26 @@ class MoeExpertsDelegateKernel::Impl {
     }
     const bool is_quantized =
         attr.weight_type == MoeExpertsAttributes::WeightType::kInt8 ||
-        attr.weight_type == MoeExpertsAttributes::WeightType::kInt4;
-    const int expected_inputs = is_quantized ? 10 : 7;
-    if (node->inputs->size != expected_inputs || node->outputs->size != 1) {
+        attr.weight_type == MoeExpertsAttributes::WeightType::kInt4 ||
+        attr.weight_type == MoeExpertsAttributes::WeightType::kInt2;
+    const int base_inputs = is_quantized ? 10 : 7;
+    const int num_inputs = node->inputs->size;
+    const int q2_idx = attr.hidden_rot_q2_input_index;
+    const int q1_idx = attr.hidden_rot_q1_input_index;
+    const int expected_inputs =
+        base_inputs + (q2_idx >= 0 ? 1 : 0) + (q1_idx >= 0 ? 1 : 0);
+    if (num_inputs != expected_inputs || node->outputs->size != 1) {
       TF_LITE_KERNEL_LOG(context, "%s node #%d expects %d inputs and 1 output",
                          kMoeCustomOp, node_index, expected_inputs);
+      return kTfLiteError;
+    }
+    if ((q2_idx >= 0 && (q2_idx < base_inputs || q2_idx >= num_inputs)) ||
+        (q1_idx >= 0 &&
+         (q1_idx < base_inputs || q1_idx >= num_inputs || q1_idx == q2_idx))) {
+      TF_LITE_KERNEL_LOG(
+          context,
+          "%s node #%d has out-of-range hidden_rot input indices (%d, %d)",
+          kMoeCustomOp, node_index, q2_idx, q1_idx);
       return kTfLiteError;
     }
     const TfLiteTensor* src = &context->tensors[node->inputs->data[0]];
@@ -249,6 +272,112 @@ class MoeExpertsDelegateKernel::Impl {
       return kTfLiteError;
     }
 
+    auto read_weight_zero_point = [&](const TfLiteTensor* t, const char* name,
+                                      float* out_zp) -> bool {
+      *out_zp = 0.0f;
+      if (t->quantization.type != kTfLiteBlockwiseQuantizationV2 ||
+          t->quantization.params == nullptr) {
+        return true;
+      }
+      const auto* v2 = static_cast<const TfLiteBlockwiseQuantizationV2*>(
+          t->quantization.params);
+      if (v2->zero_point == kTfLiteOptionalTensor) {
+        return true;
+      }
+      if (v2->zero_point < 0 ||
+          static_cast<size_t>(v2->zero_point) >= context->tensors_size) {
+        TF_LITE_KERNEL_LOG(
+            context, "%s node #%d %s zero_point tensor index out of range",
+            kMoeCustomOp, node_index, name);
+        return false;
+      }
+      const TfLiteTensor& zp = context->tensors[v2->zero_point];
+      if (zp.allocation_type != kTfLiteMmapRo || zp.dims == nullptr) {
+        TF_LITE_KERNEL_LOG(
+            context, "%s node #%d %s zero_point must be a constant tensor",
+            kMoeCustomOp, node_index, name);
+        return false;
+      }
+      const int num_elements = NumElements(&zp);
+      if (num_elements < 0) {
+        TF_LITE_KERNEL_LOG(context,
+                           "%s node #%d %s zero_point has invalid dimensions",
+                           kMoeCustomOp, node_index, name);
+        return false;
+      }
+      auto check_zp_buffer = [&](size_t elem_size) -> bool {
+        if (num_elements == 0) {
+          return true;
+        }
+        if (zp.data.raw == nullptr ||
+            zp.bytes < static_cast<size_t>(num_elements) * elem_size) {
+          TF_LITE_KERNEL_LOG(
+              context,
+              "%s node #%d %s zero_point tensor has null or truncated data",
+              kMoeCustomOp, node_index, name);
+          return false;
+        }
+        return true;
+      };
+      if (zp.type == kTfLiteInt8) {
+        if (!check_zp_buffer(sizeof(int8_t))) {
+          return false;
+        }
+        for (int i = 0; i < num_elements; ++i) {
+          if (zp.data.int8[i] != 0) {
+            TF_LITE_KERNEL_LOG(context,
+                               "%s node #%d %s non-zero int8 zero_point",
+                               kMoeCustomOp, node_index, name);
+            return false;
+          }
+        }
+        return true;
+      }
+      if (zp.type == kTfLiteInt32) {
+        if (!check_zp_buffer(sizeof(int32_t))) {
+          return false;
+        }
+        for (int i = 0; i < num_elements; ++i) {
+          if (zp.data.i32[i] != 0) {
+            TF_LITE_KERNEL_LOG(context,
+                               "%s node #%d %s non-zero int32 zero_point",
+                               kMoeCustomOp, node_index, name);
+            return false;
+          }
+        }
+        return true;
+      }
+      if (zp.type == kTfLiteFloat32 &&
+          attr.weight_type == MoeExpertsAttributes::WeightType::kInt2 &&
+          num_elements > 0) {
+        if (!check_zp_buffer(sizeof(float))) {
+          return false;
+        }
+        const float zp0 = zp.data.f[0];
+        if (!std::isfinite(zp0)) {
+          TF_LITE_KERNEL_LOG(context,
+                             "%s node #%d %s zero_point must be finite",
+                             kMoeCustomOp, node_index, name);
+          return false;
+        }
+        for (int i = 1; i < num_elements; ++i) {
+          if (zp.data.f[i] != zp0) {
+            TF_LITE_KERNEL_LOG(
+                context, "%s node #%d %s requires uniform scalar zero_point",
+                kMoeCustomOp, node_index, name);
+            return false;
+          }
+        }
+        *out_zp = zp0;
+        return true;
+      }
+      TF_LITE_KERNEL_LOG(context,
+                         "%s node #%d %s unsupported zero_point tensor type",
+                         kMoeCustomOp, node_index, name);
+      return false;
+    };
+
+    std::optional<float> expected_zp;
     auto check_weight_tensor = [&](int idx, size_t expected_elements,
                                    const char* name) -> bool {
       const TfLiteTensor* t = &context->tensors[node->inputs->data[idx]];
@@ -271,6 +400,13 @@ class MoeExpertsDelegateKernel::Impl {
                              kMoeCustomOp, node_index, name);
           return false;
         }
+      } else if (attr.weight_type == MoeExpertsAttributes::WeightType::kInt2) {
+        if (t->type != kTfLiteInt2 && t->type != kTfLiteInt8) {
+          TF_LITE_KERNEL_LOG(context,
+                             "%s node #%d %s requires int2 or int8 type",
+                             kMoeCustomOp, node_index, name);
+          return false;
+        }
       }
       if (t->allocation_type != kTfLiteMmapRo) {
         TF_LITE_KERNEL_LOG(
@@ -289,6 +425,9 @@ class MoeExpertsDelegateKernel::Impl {
           (t->type == kTfLiteInt8 &&
            attr.weight_type == MoeExpertsAttributes::WeightType::kInt4)
               ? static_cast<int>((expected_elements + 1) / 2)
+          : (t->type == kTfLiteInt8 &&
+             attr.weight_type == MoeExpertsAttributes::WeightType::kInt2)
+              ? static_cast<int>((expected_elements + 3) / 4)
               : static_cast<int>(expected_elements);
       if (count != expected_count) {
         TF_LITE_KERNEL_LOG(
@@ -296,6 +435,21 @@ class MoeExpertsDelegateKernel::Impl {
             "%s node #%d %s element count %d does not match expected %d",
             kMoeCustomOp, node_index, name, count, expected_count);
         return false;
+      }
+      if (is_quantized) {
+        float zp = 0.0f;
+        if (!read_weight_zero_point(t, name, &zp)) {
+          return false;
+        }
+        if (!expected_zp.has_value()) {
+          expected_zp = zp;
+        } else if (*expected_zp != zp) {
+          TF_LITE_KERNEL_LOG(context,
+                             "%s node #%d weight zero points must match across "
+                             "gate/ff1/linear",
+                             kMoeCustomOp, node_index);
+          return false;
+        }
       }
       return true;
     };
@@ -315,7 +469,8 @@ class MoeExpertsDelegateKernel::Impl {
       // multiple of the row count is blockwise, with that multiple being the
       // number of blocks along the input axis.
       if (attr.weight_type == MoeExpertsAttributes::WeightType::kInt8 ||
-          attr.weight_type == MoeExpertsAttributes::WeightType::kInt4) {
+          attr.weight_type == MoeExpertsAttributes::WeightType::kInt4 ||
+          attr.weight_type == MoeExpertsAttributes::WeightType::kInt2) {
         if (count <= 0 || (static_cast<size_t>(count) % num_rows != 0)) {
           TF_LITE_KERNEL_LOG(
               context,
@@ -344,6 +499,15 @@ class MoeExpertsDelegateKernel::Impl {
     const size_t hidden_dim = static_cast<size_t>(attr.hidden_dim);
     const size_t model_dim = static_cast<size_t>(attr.model_dim);
     const size_t num_experts = static_cast<size_t>(attr.num_experts);
+    if (attr.weight_type == MoeExpertsAttributes::WeightType::kInt2 &&
+        (model_dim % 4 != 0 || hidden_dim % 4 != 0)) {
+      TF_LITE_KERNEL_LOG(
+          context,
+          "%s node #%d int2 weights require model_dim (%zu) and hidden_dim "
+          "(%zu) to be multiples of 4",
+          kMoeCustomOp, node_index, model_dim, hidden_dim);
+      return kTfLiteError;
+    }
 
     const size_t gate_ff1_elements = hidden_dim * num_experts * model_dim;
     const size_t linear_elements = model_dim * num_experts * hidden_dim;
@@ -376,6 +540,49 @@ class MoeExpertsDelegateKernel::Impl {
     if (!check_per_expert_scale(idx++, per_expert_scales, "per_expert_scale")) {
       return kTfLiteError;
     }
+    if (q2_idx >= 0) {
+      const int q2_tensor_id = node->inputs->data[q2_idx];
+      if (q2_tensor_id < 0 ||
+          static_cast<size_t>(q2_tensor_id) >= context->tensors_size) {
+        TF_LITE_KERNEL_LOG(
+            context, "%s node #%d hidden_rot_q2 tensor index out of range",
+            kMoeCustomOp, node_index);
+        return kTfLiteError;
+      }
+      const TfLiteTensor* q2 = &context->tensors[q2_tensor_id];
+      if (!IsSupportedScaleType(q2->type) ||
+          q2->allocation_type != kTfLiteMmapRo || q2->dims == nullptr ||
+          q2->dims->size != 2 || q2->dims->data[0] != q2->dims->data[1] ||
+          q2->dims->data[0] <= 0 ||
+          hidden_dim % static_cast<size_t>(q2->dims->data[0]) != 0) {
+        TF_LITE_KERNEL_LOG(context, "%s node #%d invalid hidden_rot_q2 tensor",
+                           kMoeCustomOp, node_index);
+        return kTfLiteError;
+      }
+      const size_t d = static_cast<size_t>(q2->dims->data[0]);
+      if (q1_idx >= 0) {
+        const int q1_tensor_id = node->inputs->data[q1_idx];
+        if (q1_tensor_id < 0 ||
+            static_cast<size_t>(q1_tensor_id) >= context->tensors_size) {
+          TF_LITE_KERNEL_LOG(
+              context, "%s node #%d hidden_rot_q1 tensor index out of range",
+              kMoeCustomOp, node_index);
+          return kTfLiteError;
+        }
+        const TfLiteTensor* q1 = &context->tensors[q1_tensor_id];
+        const size_t expected_m = hidden_dim / d;
+        if (!IsSupportedScaleType(q1->type) ||
+            q1->allocation_type != kTfLiteMmapRo || q1->dims == nullptr ||
+            q1->dims->size != 2 ||
+            static_cast<size_t>(q1->dims->data[0]) != expected_m ||
+            static_cast<size_t>(q1->dims->data[1]) != expected_m) {
+          TF_LITE_KERNEL_LOG(context,
+                             "%s node #%d invalid hidden_rot_q1 tensor",
+                             kMoeCustomOp, node_index);
+          return kTfLiteError;
+        }
+      }
+    }
     return kTfLiteOk;
   }
 
@@ -402,6 +609,23 @@ class MoeExpertsDelegateKernel::Impl {
     if (!ReadAttributes(context, node, registration, node_index, &attr)) {
       return nullptr;
     }
+    if (attr.weight_type == MoeExpertsAttributes::WeightType::kInt2) {
+      const TfLiteTensor* gate_weight =
+          &context->tensors[node->inputs->data[3]];
+      if (gate_weight->quantization.type == kTfLiteBlockwiseQuantizationV2 &&
+          gate_weight->quantization.params != nullptr) {
+        const auto* v2 = static_cast<const TfLiteBlockwiseQuantizationV2*>(
+            gate_weight->quantization.params);
+        if (v2->zero_point != kTfLiteOptionalTensor && v2->zero_point >= 0 &&
+            static_cast<size_t>(v2->zero_point) < context->tensors_size) {
+          const TfLiteTensor& zp = context->tensors[v2->zero_point];
+          if (zp.type == kTfLiteFloat32 && NumElements(&zp) > 0 &&
+              zp.data.f != nullptr && zp.bytes >= sizeof(float)) {
+            attr.weight_zero_point = zp.data.f[0];
+          }
+        }
+      }
+    }
 
     XnnOperatorPtr gate_up_fc(nullptr, &xnn_delete_operator);
     XnnOperatorPtr linear_fc(nullptr, &xnn_delete_operator);
@@ -417,8 +641,11 @@ class MoeExpertsDelegateKernel::Impl {
     int linear_weight_id = kInvalidTensorId;
     int linear_scale_id = kInvalidTensorId;
     int per_expert_scale_id = kInvalidTensorId;
+    int hidden_rot_q2_id = kInvalidTensorId;
+    int hidden_rot_q1_id = kInvalidTensorId;
     if (attr.weight_type == MoeExpertsAttributes::WeightType::kInt8 ||
-        attr.weight_type == MoeExpertsAttributes::WeightType::kInt4) {
+        attr.weight_type == MoeExpertsAttributes::WeightType::kInt4 ||
+        attr.weight_type == MoeExpertsAttributes::WeightType::kInt2) {
       gate_weight_id = node->inputs->data[3];
       gate_scale_id = node->inputs->data[4];
       ff1_weight_id = node->inputs->data[5];
@@ -432,6 +659,12 @@ class MoeExpertsDelegateKernel::Impl {
       linear_weight_id = node->inputs->data[5];
       per_expert_scale_id = node->inputs->data[6];
     }
+    if (attr.hidden_rot_q2_input_index >= 0) {
+      hidden_rot_q2_id = node->inputs->data[attr.hidden_rot_q2_input_index];
+    }
+    if (attr.hidden_rot_q1_input_index >= 0) {
+      hidden_rot_q1_id = node->inputs->data[attr.hidden_rot_q1_input_index];
+    }
 
     const void* pool_key = params->delegate != nullptr
                                ? static_cast<const void*>(params->delegate)
@@ -439,12 +672,13 @@ class MoeExpertsDelegateKernel::Impl {
     std::shared_ptr<MoeScratchPool> scratch_pool =
         GetOrCreateScratchPool(pool_key);
 
-    return std::unique_ptr<Impl>(new Impl(
-        attr, node->inputs->data[0], node->inputs->data[1],
-        node->inputs->data[2], gate_weight_id, gate_scale_id, ff1_weight_id,
-        ff1_scale_id, linear_weight_id, linear_scale_id, per_expert_scale_id,
-        node->outputs->data[0], std::move(gate_up_fc), std::move(linear_fc),
-        threadpool, std::move(scratch_pool)));
+    return std::unique_ptr<Impl>(
+        new Impl(attr, node->inputs->data[0], node->inputs->data[1],
+                 node->inputs->data[2], gate_weight_id, gate_scale_id,
+                 ff1_weight_id, ff1_scale_id, linear_weight_id, linear_scale_id,
+                 per_expert_scale_id, hidden_rot_q2_id, hidden_rot_q1_id,
+                 node->outputs->data[0], std::move(gate_up_fc),
+                 std::move(linear_fc), threadpool, std::move(scratch_pool)));
   }
 
   TfLiteStatus Prepare(TfLiteContext* context) {
@@ -495,6 +729,15 @@ class MoeExpertsDelegateKernel::Impl {
     const MoeScaleView linear_scale = MakeScaleView(context, linear_scale_id_);
     const MoeScaleView per_expert_scale =
         MakeScaleView(context, per_expert_scale_id_);
+    const MoeScaleView hidden_rot_q2 =
+        MakeScaleView(context, hidden_rot_q2_id_);
+    const MoeScaleView hidden_rot_q1 =
+        MakeScaleView(context, hidden_rot_q1_id_);
+    const size_t hidden_rot_d =
+        hidden_rot_q2_id_ != kInvalidTensorId
+            ? static_cast<size_t>(
+                  context->tensors[hidden_rot_q2_id_].dims->data[0])
+            : 0;
     float* output = GetTensorData<float>(&output_tensor);
     if (src == nullptr || top_weights == nullptr || top_indices == nullptr ||
         gate_weight == nullptr || ff1_weight == nullptr ||
@@ -505,12 +748,23 @@ class MoeExpertsDelegateKernel::Impl {
       return kTfLiteError;
     }
     if ((attr_.weight_type == MoeExpertsAttributes::WeightType::kInt8 ||
-         attr_.weight_type == MoeExpertsAttributes::WeightType::kInt4) &&
+         attr_.weight_type == MoeExpertsAttributes::WeightType::kInt4 ||
+         attr_.weight_type == MoeExpertsAttributes::WeightType::kInt2) &&
         (gate_scale.data == nullptr || ff1_scale.data == nullptr ||
          linear_scale.data == nullptr)) {
       TF_LITE_KERNEL_LOG(context,
                          "%s quantized mode received null scale pointers",
                          kMoeCustomOp);
+      return kTfLiteError;
+    }
+
+    if ((hidden_rot_q2_id_ != kInvalidTensorId &&
+         hidden_rot_q2.data == nullptr) ||
+        (hidden_rot_q1_id_ != kInvalidTensorId &&
+         hidden_rot_q1.data == nullptr)) {
+      TF_LITE_KERNEL_LOG(
+          context, "%s hidden rotation mode received null rotation pointers",
+          kMoeCustomOp);
       return kTfLiteError;
     }
 
@@ -534,7 +788,8 @@ class MoeExpertsDelegateKernel::Impl {
       if (!RunExpert(context, expert, scratch->assignments.data() + begin,
                      routed_tokens, src, top_weights, gate_weight, gate_scale,
                      ff1_weight, ff1_scale, linear_weight, linear_scale,
-                     per_expert_scale, output, scratch)) {
+                     per_expert_scale, hidden_rot_q2, hidden_rot_q1,
+                     hidden_rot_d, output, scratch)) {
         return kTfLiteError;
       }
     }
@@ -545,9 +800,10 @@ class MoeExpertsDelegateKernel::Impl {
   Impl(MoeExpertsAttributes attr, int src_id, int top_weights_id,
        int top_indices_id, int gate_weight_id, int gate_scale_id,
        int ff1_weight_id, int ff1_scale_id, int linear_weight_id,
-       int linear_scale_id, int per_expert_scale_id, int output_id,
-       XnnOperatorPtr gate_up_fc, XnnOperatorPtr linear_fc,
-       pthreadpool_t threadpool, std::shared_ptr<MoeScratchPool> scratch_pool)
+       int linear_scale_id, int per_expert_scale_id, int hidden_rot_q2_id,
+       int hidden_rot_q1_id, int output_id, XnnOperatorPtr gate_up_fc,
+       XnnOperatorPtr linear_fc, pthreadpool_t threadpool,
+       std::shared_ptr<MoeScratchPool> scratch_pool)
       : attr_(attr),
         src_id_(src_id),
         top_weights_id_(top_weights_id),
@@ -559,6 +815,8 @@ class MoeExpertsDelegateKernel::Impl {
         linear_weight_id_(linear_weight_id),
         linear_scale_id_(linear_scale_id),
         per_expert_scale_id_(per_expert_scale_id),
+        hidden_rot_q2_id_(hidden_rot_q2_id),
+        hidden_rot_q1_id_(hidden_rot_q1_id),
         output_id_(output_id),
         gate_up_fc_(std::move(gate_up_fc)),
         linear_fc_(std::move(linear_fc)),
@@ -625,6 +883,8 @@ class MoeExpertsDelegateKernel::Impl {
       attr->weight_type = MoeExpertsAttributes::WeightType::kInt8;
     } else if (weight_type == "int4") {
       attr->weight_type = MoeExpertsAttributes::WeightType::kInt4;
+    } else if (weight_type == "int2") {
+      attr->weight_type = MoeExpertsAttributes::WeightType::kInt2;
     } else {
       TF_LITE_KERNEL_LOG(context,
                          "%s node #%d has unsupported weight_type '%s'",
@@ -682,6 +942,22 @@ class MoeExpertsDelegateKernel::Impl {
     }
     if (!(*map)["up_softcap"].IsNull()) {
       attr->up_softcap = (*map)["up_softcap"].AsFloat();
+    }
+    if (!(*map)["hidden_rot_q2_input_index"].IsNull()) {
+      attr->hidden_rot_q2_input_index =
+          (*map)["hidden_rot_q2_input_index"].AsInt32();
+    }
+    if (!(*map)["hidden_rot_q1_input_index"].IsNull()) {
+      attr->hidden_rot_q1_input_index =
+          (*map)["hidden_rot_q1_input_index"].AsInt32();
+    }
+    if (attr->hidden_rot_q1_input_index >= 0 &&
+        attr->hidden_rot_q2_input_index < 0) {
+      TF_LITE_KERNEL_LOG(context,
+                         "%s node #%d hidden_rot_q1_input_index requires "
+                         "hidden_rot_q2_input_index",
+                         kMoeCustomOp, node_index);
+      return false;
     }
     if (!std::isfinite(attr->gate_softcap) || attr->gate_softcap < 0.0f ||
         !std::isfinite(attr->up_softcap) || attr->up_softcap < 0.0f) {
@@ -882,6 +1158,23 @@ class MoeExpertsDelegateKernel::Impl {
     return sum;
   }
 
+  static void CopyAndDequantizeExpertWeightRowsInt2RangeDispatch(
+      const int8_t* weight, const MoeScaleView& scale, size_t num_experts,
+      size_t expert, size_t output_channels, size_t out_begin, size_t out_end,
+      size_t input_channels, float zero_point, float* dst) {
+    if (scale.type == kTfLiteFloat16) {
+      CopyAndDequantizeExpertWeightRowsInt2Range(
+          weight, static_cast<const uint16_t*>(scale.data), scale.elements,
+          num_experts, expert, output_channels, out_begin, out_end,
+          input_channels, zero_point, dst);
+    } else {
+      CopyAndDequantizeExpertWeightRowsInt2Range(
+          weight, static_cast<const float*>(scale.data), scale.elements,
+          num_experts, expert, output_channels, out_begin, out_end,
+          input_channels, zero_point, dst);
+    }
+  }
+
   static void CopyAndDequantizeExpertWeightRowsInt4RangeDispatch(
       const int8_t* weight, const MoeScaleView& scale, size_t num_experts,
       size_t expert, size_t output_channels, size_t out_begin, size_t out_end,
@@ -921,6 +1214,22 @@ class MoeExpertsDelegateKernel::Impl {
                            size_t expert, size_t out, size_t input_channels,
                            const float* input) const {
     const size_t row_idx = out * num_experts + expert;
+    if (attr_.weight_type == MoeExpertsAttributes::WeightType::kInt2) {
+      const int8_t* src_row_packed =
+          static_cast<const int8_t*>(weight) + (row_idx * input_channels) / 4;
+      if (scale.type == kTfLiteFloat16) {
+        const uint16_t* row_scales = static_cast<const uint16_t*>(scale.data) +
+                                     row_idx * layout.groups_per_row;
+        return DotDequantizeExpertWeightRowInt2(src_row_packed, row_scales,
+                                                layout, input_channels,
+                                                attr_.weight_zero_point, input);
+      }
+      const float* row_scales = static_cast<const float*>(scale.data) +
+                                row_idx * layout.groups_per_row;
+      return DotDequantizeExpertWeightRowInt2(src_row_packed, row_scales,
+                                              layout, input_channels,
+                                              attr_.weight_zero_point, input);
+    }
     if (attr_.weight_type == MoeExpertsAttributes::WeightType::kInt4) {
       const int8_t* src_row_packed =
           static_cast<const int8_t*>(weight) + (row_idx * input_channels) / 2;
@@ -968,7 +1277,20 @@ class MoeExpertsDelegateKernel::Impl {
     float* ff1_dst = gate_dst + hidden_dim * model_dim;
 
     constexpr size_t kRowTile = 16;
-    if (attr_.weight_type == MoeExpertsAttributes::WeightType::kInt4) {
+    if (attr_.weight_type == MoeExpertsAttributes::WeightType::kInt2) {
+      ParallelFor(threadpool_, hidden_dim, kRowTile,
+                  [&](size_t offset, size_t size) {
+                    const size_t out_end = offset + size;
+                    CopyAndDequantizeExpertWeightRowsInt2RangeDispatch(
+                        static_cast<const int8_t*>(gate_weight), gate_scale,
+                        num_experts, expert, hidden_dim, offset, out_end,
+                        model_dim, attr_.weight_zero_point, gate_dst);
+                    CopyAndDequantizeExpertWeightRowsInt2RangeDispatch(
+                        static_cast<const int8_t*>(ff1_weight), ff1_scale,
+                        num_experts, expert, hidden_dim, offset, out_end,
+                        model_dim, attr_.weight_zero_point, ff1_dst);
+                  });
+    } else if (attr_.weight_type == MoeExpertsAttributes::WeightType::kInt4) {
       ParallelFor(threadpool_, hidden_dim, kRowTile,
                   [&](size_t offset, size_t size) {
                     const size_t out_end = offset + size;
@@ -1015,7 +1337,15 @@ class MoeExpertsDelegateKernel::Impl {
     EnsureSize(&scratch->kernel_buffer, output_channels * input_channels);
     float* dst = scratch->kernel_buffer.data();
     constexpr size_t kRowTile = 16;
-    if (attr_.weight_type == MoeExpertsAttributes::WeightType::kInt4) {
+    if (attr_.weight_type == MoeExpertsAttributes::WeightType::kInt2) {
+      ParallelFor(threadpool_, output_channels, kRowTile,
+                  [&](size_t offset, size_t size) {
+                    CopyAndDequantizeExpertWeightRowsInt2RangeDispatch(
+                        static_cast<const int8_t*>(weight), scale, num_experts,
+                        expert, output_channels, offset, offset + size,
+                        input_channels, attr_.weight_zero_point, dst);
+                  });
+    } else if (attr_.weight_type == MoeExpertsAttributes::WeightType::kInt4) {
       ParallelFor(threadpool_, output_channels, kRowTile,
                   [&](size_t offset, size_t size) {
                     CopyAndDequantizeExpertWeightRowsInt4RangeDispatch(
@@ -1082,6 +1412,56 @@ class MoeExpertsDelegateKernel::Impl {
     return true;
   }
 
+  // Applies optional Kronecker rotation `R = Q1 (x) Q2` to a single token's
+  // `hidden` vector (`[hidden_dim]`, reshaped as `[m, d]`). `hidden_rot_q2`
+  // stores `Q2^T` (`[d, d]` row-major) and `hidden_rot_q1` stores `Q1`
+  // (`[m, m]` row-major). Writes the rotated vector into `out` (`[hidden_dim]`,
+  // which may alias `hidden`), using `tmp` (`[hidden_dim]`) as scratch.
+  static void ApplyHiddenRotationToken(const float* hidden, size_t hidden_dim,
+                                       const MoeScaleView& hidden_rot_q2,
+                                       const MoeScaleView& hidden_rot_q1,
+                                       size_t d, float* tmp, float* out) {
+    const size_t m = hidden_dim / d;
+    float* stage1_dst = (hidden_rot_q1.data != nullptr) ? tmp : out;
+    for (size_t b = 0; b < m; ++b) {
+      const float* x_blk = hidden + b * d;
+      float* y_blk = stage1_dst + b * d;
+      for (size_t o = 0; o < d; ++o) {
+        float sum = 0.0f;
+        const size_t q2_row = o * d;
+        if (hidden_rot_q2.type == kTfLiteFloat32) {
+          const float* q2_ptr =
+              static_cast<const float*>(hidden_rot_q2.data) + q2_row;
+          TFLITE_XNNPACK_MOE_VECTORIZE_LOOP
+          for (size_t i = 0; i < d; ++i) {
+            sum += x_blk[i] * q2_ptr[i];
+          }
+        } else {
+          for (size_t i = 0; i < d; ++i) {
+            sum += x_blk[i] * ReadMoeScale(hidden_rot_q2, q2_row + i);
+          }
+        }
+        y_blk[o] = sum;
+      }
+    }
+    if (hidden_rot_q1.data == nullptr) {
+      return;
+    }
+    for (size_t o = 0; o < m; ++o) {
+      float* out_blk = out + o * d;
+      std::fill(out_blk, out_blk + d, 0.0f);
+      const size_t q1_row = o * m;
+      for (size_t k = 0; k < m; ++k) {
+        const float coeff = ReadMoeScale(hidden_rot_q1, q1_row + k);
+        const float* tmp_blk = tmp + k * d;
+        TFLITE_XNNPACK_MOE_VECTORIZE_LOOP
+        for (size_t j = 0; j < d; ++j) {
+          out_blk[j] += coeff * tmp_blk[j];
+        }
+      }
+    }
+  }
+
   // Fast path when a single token is routed to `expert` (e.g. decode). Computes
   // the gate/ff1 and linear projections directly from the (quantized) expert
   // rows without materializing or repacking a dense FP32 weight matrix.
@@ -1091,7 +1471,8 @@ class MoeExpertsDelegateKernel::Impl {
       const MoeScaleView& gate_scale, const void* ff1_weight,
       const MoeScaleView& ff1_scale, const void* linear_weight,
       const MoeScaleView& linear_scale, const MoeScaleView& per_expert_scale,
-      float* output, MoeScratchBuffers* scratch) {
+      const MoeScaleView& hidden_rot_q2, const MoeScaleView& hidden_rot_q1,
+      size_t hidden_rot_d, float* output, MoeScratchBuffers* scratch) {
     const size_t model_dim = static_cast<size_t>(attr_.model_dim);
     const size_t hidden_dim = static_cast<size_t>(attr_.hidden_dim);
     const size_t num_experts = static_cast<size_t>(attr_.num_experts);
@@ -1130,6 +1511,16 @@ class MoeExpertsDelegateKernel::Impl {
                   }
                 });
 
+    const float* down_input = hidden;
+    if (hidden_rot_q2.data != nullptr) {
+      EnsureSize(&scratch->hidden_rot_tmp, hidden_dim);
+      EnsureSize(&scratch->hidden_rot_out, hidden_dim);
+      ApplyHiddenRotationToken(hidden, hidden_dim, hidden_rot_q2, hidden_rot_q1,
+                               hidden_rot_d, scratch->hidden_rot_tmp.data(),
+                               scratch->hidden_rot_out.data());
+      down_input = scratch->hidden_rot_out.data();
+    }
+
     const size_t linear_rows = model_dim * num_experts;
     const BlockScaleLayout linear_layout =
         ResolveBlockScaleLayout(linear_scale.elements, linear_rows, hidden_dim);
@@ -1144,7 +1535,7 @@ class MoeExpertsDelegateKernel::Impl {
                   for (size_t out = offset; out < end; ++out) {
                     const float down_val = DotExpertWeightRow(
                         linear_weight, linear_scale, linear_layout, num_experts,
-                        expert, out, hidden_dim, hidden);
+                        expert, out, hidden_dim, down_input);
                     token_output[out] += down_val * route_scale;
                   }
                 });
@@ -1156,13 +1547,16 @@ class MoeExpertsDelegateKernel::Impl {
                  const void* gate_weight, const MoeScaleView& gate_scale,
                  const void* ff1_weight, const MoeScaleView& ff1_scale,
                  const void* linear_weight, const MoeScaleView& linear_scale,
-                 const MoeScaleView& per_expert_scale, float* output,
-                 MoeScratchBuffers* scratch) {
+                 const MoeScaleView& per_expert_scale,
+                 const MoeScaleView& hidden_rot_q2,
+                 const MoeScaleView& hidden_rot_q1, size_t hidden_rot_d,
+                 float* output, MoeScratchBuffers* scratch) {
     if (routed_tokens == 1) {
       RunExpertSingleToken(static_cast<size_t>(expert), expert_assignments[0],
                            src, top_weights, gate_weight, gate_scale,
                            ff1_weight, ff1_scale, linear_weight, linear_scale,
-                           per_expert_scale, output, scratch);
+                           per_expert_scale, hidden_rot_q2, hidden_rot_q1,
+                           hidden_rot_d, output, scratch);
       return true;
     }
 
@@ -1219,12 +1613,30 @@ class MoeExpertsDelegateKernel::Impl {
                   }
                 });
 
+    const float* down_input = scratch->hidden.data();
+    if (hidden_rot_q2.data != nullptr) {
+      EnsureSize(&scratch->hidden_rot_tmp, tokens * hidden_dim);
+      EnsureSize(&scratch->hidden_rot_out, tokens * hidden_dim);
+      ParallelFor(
+          threadpool_, tokens, kTokenTile, [&](size_t offset, size_t size) {
+            const size_t end = offset + size;
+            for (size_t token = offset; token < end; ++token) {
+              ApplyHiddenRotationToken(
+                  scratch->hidden.data() + token * hidden_dim, hidden_dim,
+                  hidden_rot_q2, hidden_rot_q1, hidden_rot_d,
+                  scratch->hidden_rot_tmp.data() + token * hidden_dim,
+                  scratch->hidden_rot_out.data() + token * hidden_dim);
+            }
+          });
+      down_input = scratch->hidden_rot_out.data();
+    }
+
     CopyExpertWeight(linear_weight, linear_scale, static_cast<size_t>(expert),
                      model_dim, hidden_dim, scratch);
-    if (!RunDynamicFullyConnected(
-            context, linear_fc_.get(), routed_tokens, attr_.hidden_dim,
-            attr_.model_dim, scratch->hidden.data(),
-            scratch->kernel_buffer.data(), scratch->down.data(), scratch)) {
+    if (!RunDynamicFullyConnected(context, linear_fc_.get(), routed_tokens,
+                                  attr_.hidden_dim, attr_.model_dim, down_input,
+                                  scratch->kernel_buffer.data(),
+                                  scratch->down.data(), scratch)) {
       return false;
     }
 
@@ -1257,6 +1669,8 @@ class MoeExpertsDelegateKernel::Impl {
   int linear_weight_id_ = kInvalidTensorId;
   int linear_scale_id_ = kInvalidTensorId;
   int per_expert_scale_id_ = kInvalidTensorId;
+  int hidden_rot_q2_id_ = kInvalidTensorId;
+  int hidden_rot_q1_id_ = kInvalidTensorId;
   int output_id_ = kInvalidTensorId;
   XnnOperatorPtr gate_up_fc_{nullptr, &xnn_delete_operator};
   XnnOperatorPtr linear_fc_{nullptr, &xnn_delete_operator};
