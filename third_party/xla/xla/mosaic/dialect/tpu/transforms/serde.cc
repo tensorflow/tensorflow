@@ -921,6 +921,14 @@ LogicalResult repeat_upgrade(Operation* op, int version, bool& erased) {
   return success();
 }
 
+LogicalResult alloca_union_downgrade(Operation* op, int version) {
+  if (version < 22) {
+    return op->emitOpError("Downgrade to version ")
+           << version << " unsupported";
+  }
+  return success();
+}
+
 const llvm::StringMap<UpgradeRuleType>& upgrade_rules() {
   static auto rules = new llvm::StringMap<UpgradeRuleType>{
       {EnqueueDMAOp::getOperationName(), enqueue_dma_upgrade},
@@ -945,6 +953,7 @@ const llvm::StringMap<UpgradeRuleType>& upgrade_rules() {
 
 const llvm::StringMap<DowngradeRuleType>& downgrade_rules() {
   static auto rules = new llvm::StringMap<DowngradeRuleType>{
+      {AllocaUnionOp::getOperationName(), alloca_union_downgrade},
       {EnqueueDMAOp::getOperationName(), enqueue_dma_downgrade},
       {WaitDMA2Op::getOperationName(), wait_dma2_downgrade},
       {WaitDMAOp::getOperationName(), wait_dma_downgrade},
