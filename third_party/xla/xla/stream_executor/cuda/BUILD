@@ -3791,6 +3791,54 @@ xla_cc_test(
 )
 
 cc_library(
+    name = "cudart_kernel_registry_internal",
+    srcs = ["cudart_kernel_registry_internal.cc"],
+    hdrs = ["cudart_kernel_registry_internal.h"],
+    tags = [
+        "cuda-only",
+        "gpu",
+    ],
+    visibility = ["//visibility:private"],
+    deps = [
+        ":cubin_bytes",
+        ":cuda_compute_capability",
+        ":cuda_elf_utils",
+        "@com_google_absl//absl/base:core_headers",
+        "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings:str_format",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/synchronization",
+        "@com_google_absl//absl/types:span",
+    ],
+)
+
+xla_cc_test(
+    name = "cudart_kernel_registry_internal_test",
+    srcs = ["cudart_kernel_registry_internal_test.cc"],
+    tags = [
+        "cuda-only",
+        "gpu",
+    ],
+    deps = [
+        ":cuda_compute_capability",
+        ":cuda_fatbin",
+        ":cudart_kernel_registry_internal",
+        "//xla/tsl/platform:env",
+        "@com_google_absl//absl/log:check",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/synchronization",
+        "@com_google_absl//absl/types:span",
+        "@com_google_googletest//:gtest_main",
+        "@net_zstd//:zstd",
+    ],
+)
+
+cc_library(
     name = "cudart_kernel_registry",
     srcs = ["cudart_kernel_registry.cc"],
     hdrs = ["cudart_kernel_registry.h"],
@@ -3803,18 +3851,33 @@ cc_library(
     deps = [
         ":cuda_compute_capability",
         ":cuda_elf_utils",
+        ":cudart_kernel_registry_internal",
         "//xla/stream_executor:kernel_spec",
         "@com_google_absl//absl/base",
-        "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/base:no_destructor",
-        "@com_google_absl//absl/container:flat_hash_map",
-        "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/status:statusor",
-        "@com_google_absl//absl/strings:str_format",
         "@com_google_absl//absl/strings:string_view",
-        "@com_google_absl//absl/synchronization",
         "@com_google_absl//absl/types:span",
+    ],
+)
+
+cc_library(
+    name = "cubin_bytes",
+    hdrs = ["cubin_bytes.h"],
+    deps = [
+        "@com_google_absl//absl/base:core_headers",
+        "@com_google_absl//absl/types:span",
+    ],
+)
+
+xla_cc_test(
+    name = "cubin_bytes_test",
+    srcs = ["cubin_bytes_test.cc"],
+    deps = [
+        ":cubin_bytes",
+        "@com_google_absl//absl/types:span",
+        "@com_google_googletest//:gtest_main",
     ],
 )
 
@@ -3836,15 +3899,20 @@ cc_library(
         "gpu",
     ],
     deps = [
+        ":cubin_bytes",
         ":cuda_compute_capability",
         ":cuda_fatbin",
+        "//xla/tsl/platform:lz4",
         "@com_google_absl//absl/algorithm:container",
+        "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:str_format",
         "@com_google_absl//absl/strings:string_view",
         "@com_google_absl//absl/types:span",
+        "@net_zstd//:zstd",
     ],
 )
 
@@ -3856,13 +3924,18 @@ xla_cc_test(
         "gpu",
     ],
     deps = [
+        ":cubin_bytes",
         ":cuda_compute_capability",
         ":cuda_elf_utils",
         ":cuda_fatbin",
+        "//xla/tsl/platform:lz4",
+        "@com_google_absl//absl/log:check",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/types:span",
         "@com_google_googletest//:gtest_main",
+        "@net_zstd//:zstd",
     ],
 )
 

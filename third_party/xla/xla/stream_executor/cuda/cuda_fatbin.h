@@ -29,48 +29,50 @@ namespace stream_executor::cuda {
 //  - GPU Ocelot FatBinaryContext: https://github.com/gtcasl/gpuocelot
 //  - How CUDA Binaries Work:
 //    https://thesoftwarefrontier.com/how-cuda-binaries-actually-work/
-constexpr uint32_t kFatbinMagicUncompressed = 0xba55d10a;
-constexpr uint32_t kFatbinMagicCompressed = 0xba55ed50;
+inline constexpr uint32_t kFatbinMagicUncompressed = 0xba55d10a;
+inline constexpr uint32_t kFatbinMagicCompressed = 0xba55ed50;
 
 // Relocatable CUDA fatbinary magic number (__fatBinC_Wrapper_t /
 // FATBINC_MAGIC).
-constexpr uint32_t kFatbinMagicRelocatable = 0x466243b1;
+inline constexpr uint32_t kFatbinMagicRelocatable = 0x466243b1;
 
 // Legacy/alternative CUDA Fatbinary payload header magic number.
-constexpr uint32_t kFatbinMagicLegacy = 0x00101001;
+inline constexpr uint32_t kFatbinMagicLegacy = 0x00101001;
 
 // Entry kinds within a CUDA fatbinary container.
-constexpr uint16_t kFatbinKindPtx = 0x0001;
-constexpr uint16_t kFatbinKindElf = 0x0002;
-constexpr uint16_t kFatbinKindElfAlt = 0x0010;
+inline constexpr uint16_t kFatbinKindPtx = 0x0001;
+inline constexpr uint16_t kFatbinKindElf = 0x0002;
+inline constexpr uint16_t kFatbinKindElfAlt = 0x0010;
+inline constexpr uint16_t kFatbinKindConcat = 0x0100;
 
 // Flags for FatEntryHeader.
-constexpr uint64_t kFatbinFlag64Bit = 0x00000001;
-constexpr uint64_t kFatbinFlagDebug = 0x00000002;
-constexpr uint64_t kFatbinFlagCompressed = 0x00002000;
-constexpr uint64_t kFatbinFlagAccelerated = 0x00100000;
-constexpr uint64_t kFatbinFlagFamilyCompatible = 0x00200000;
+inline constexpr uint64_t kFatbinFlag64Bit = 0x00000001;
+inline constexpr uint64_t kFatbinFlagDebug = 0x00000002;
+inline constexpr uint64_t kFatbinFlagCompressedLz4 = 0x00002000;
+inline constexpr uint64_t kFatbinFlagCompressedZstd = 0x00008000;
+inline constexpr uint64_t kFatbinFlagAccelerated = 0x00100000;
+inline constexpr uint64_t kFatbinFlagFamilyCompatible = 0x00200000;
 
 // NVIDIA CUDA ELF machine type (EM_CUDA). Not defined by every <elf.h>.
-constexpr uint16_t kElfMachineCuda = 190;
+inline constexpr uint16_t kElfMachineCuda = 190;
 
 // CUDA ELF ABI versions.
-constexpr uint8_t kCudaAbiVersionV1 = 7;
-constexpr uint8_t kCudaAbiVersionV2 = 8;
+inline constexpr uint8_t kCudaAbiVersionV1 = 7;
+inline constexpr uint8_t kCudaAbiVersionV2 = 8;
 
 // Bitmasks for e_flags in CUDA ELF headers.
 // ABI V1 (pre-Blackwell):
-constexpr uint32_t kCudaSmMaskV1 = 0xff;
-constexpr uint32_t kCudaAcceleratorMaskV1 = 0x800;
-constexpr uint32_t kCudaVirtualSmMaskV1 = 0xff0000;
-constexpr uint32_t kCudaVirtualSmShiftV1 = 16;
+inline constexpr uint32_t kCudaSmMaskV1 = 0xff;
+inline constexpr uint32_t kCudaAcceleratorMaskV1 = 0x800;
+inline constexpr uint32_t kCudaVirtualSmMaskV1 = 0xff0000;
+inline constexpr uint32_t kCudaVirtualSmShiftV1 = 16;
 
 // ABI V2 (Blackwell and later):
-constexpr uint32_t kCudaSmMaskV2 = 0xff00;
-constexpr uint32_t kCudaSmShiftV2 = 8;
-constexpr uint32_t kCudaAcceleratorMaskV2 = 0x8;
-constexpr uint32_t kCudaVirtualSmMaskV2 = 0xff0000;
-constexpr uint32_t kCudaVirtualSmShiftV2 = 16;
+inline constexpr uint32_t kCudaSmMaskV2 = 0xff00;
+inline constexpr uint32_t kCudaSmShiftV2 = 8;
+inline constexpr uint32_t kCudaAcceleratorMaskV2 = 0x8;
+inline constexpr uint32_t kCudaVirtualSmMaskV2 = 0xff0000;
+inline constexpr uint32_t kCudaVirtualSmShiftV2 = 16;
 
 // CUDA fatbin wrapper structure passed to __cudaRegisterFatBinary.
 //
@@ -122,7 +124,7 @@ struct FatEntryHeader {
   uint32_t arch;               // Target SM architecture (e.g. 70, 80, 90, 100)
   uint32_t obj_name_offset;    // Offset to object/symbol name
   uint32_t obj_name_len;       // Length of object/symbol name
-  uint64_t flags;              // Flags (bit 13 = compressed)
+  uint64_t flags;              // Flags (bit 13 = LZ4, bit 15 = Zstd)
   uint64_t zero;               // Reserved / padding
   uint64_t decompressed_size;  // Decompressed size (if compressed)
 };

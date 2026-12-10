@@ -24,7 +24,6 @@ load("@rules_cc//cc/common:cc_info.bzl", "CcInfo")
 load("@local_config_cuda//cuda:build_defs.bzl", "cuda_library")
 load("//xla/stream_executor:build_defs.bzl", "stream_executor_friends")
 load("//xla/tsl:package_groups.bzl", "DEFAULT_LOAD_VISIBILITY")
-load("//xla/tsl:tsl.bzl", "if_google", "if_oss")
 
 # Internally this loads a macro, but in OSS this is a function
 # buildifier: disable=out-of-order-load
@@ -224,21 +223,6 @@ def embeddable_cuda_library(name, register_with_cudart = True, **kwargs):
     else:
         link_deps = implicit_deps + deps
     kwargs["deps"] = link_deps
-
-    copts = kwargs.pop("copts", [])
-    no_compress_opts = if_oss(select({
-        "@local_config_cuda//:is_cuda_compiler_clang": [
-            "-Xcuda-fatbinary",
-            "--compress=false",
-        ],
-        "@local_config_cuda//:is_cuda_compiler_nvcc": [
-            "-no-compress",
-            "-Xcuda-fatbinary=--compress=false",
-        ],
-        "//conditions:default": [],
-    }))
-    kwargs["copts"] = copts + no_compress_opts
-    kwargs.update(if_google({"cuda_compress": False}, {}))
 
     features = kwargs.pop("features", []) + ["-thin_lto", "-cfi"]
 

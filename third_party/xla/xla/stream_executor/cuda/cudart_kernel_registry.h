@@ -51,12 +51,14 @@ absl::StatusOr<CudaRuntimeKernel> FindCudaRuntimeKernel(const void* host_fun);
 // kernel that has been registered in the CUDA runtime with the given host
 // function pointer, selecting the CUBIN for `compute_capability`.
 //
-// Only the CUBIN for the requested architecture is returned (a sub-span of the
-// captured fatbin), rather than the whole fatbin.
+// Only the CUBIN for the requested architecture is returned, rather than the
+// whole fatbin. Compressed fatbin entries (LZ4 or Zstd) are decompressed on
+// first lookup and cached for the lifetime of the process so the returned span
+// remains valid.
 //
 // Returns an error status if the kernel is not found, or if the captured fatbin
 // does not contain a CUBIN for the requested architecture (for example, because
-// it is PTX-only or was compressed; see embeddable_cuda_library).
+// it is PTX-only).
 //
 // Usage:
 // Assuming you would call a CUDA kernel like this:
