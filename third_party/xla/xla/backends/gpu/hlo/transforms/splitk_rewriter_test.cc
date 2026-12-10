@@ -16,10 +16,12 @@ limitations under the License.
 #include "xla/backends/gpu/hlo/transforms/splitk_rewriter.h"
 
 #include <memory>
+#include <vector>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include "absl/log/check.h"
+#include "absl/strings/string_view.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/pass/hlo_pass_interface.h"
 #include "xla/hlo/testlib/filecheck.h"
@@ -27,6 +29,7 @@ limitations under the License.
 #include "xla/service/gpu/gpu_device_info_for_tests.h"
 #include "xla/stream_executor/device_description.h"
 #include "xla/stream_executor/device_description.pb.h"
+#include "xla/stream_executor/rocm/rocm_compute_capability.h"
 #include "xla/tests/test_utils.h"
 
 namespace xla {
@@ -386,6 +389,104 @@ ENTRY test {
 CHECK: dot({{.*}}), lhs_batch_dims={1}, lhs_contracting_dims={2}, rhs_batch_dims={0}, rhs_contracting_dims={1}, frontend_attributes={_scheduling_group_id="1"}
   )")
                   .value_or(false));
+}
+
+constexpr absl::string_view kDecodeQkvDot = R"hlo(
+  HloModule module
+
+  ENTRY test {
+    lhs = bf16[1,4096]{1,0} parameter(0)
+    rhs = bf16[4096,6144]{1,0} parameter(1)
+    ROOT dot = bf16[1,6144]{1,0} dot(lhs, rhs),
+                                lhs_contracting_dims={1}, rhs_contracting_dims={0}
+  })hlo";
+
+std::vector<se::DeviceDescription> Mi300SeriesDevices() {
+  return {TestGpuDeviceInfo::AMDMI300DeviceInfo(),
+          TestGpuDeviceInfo::AMDMI350DeviceInfo()};
+}
+
+TEST_F(SplitkRewriterTest, Mi300SeriesUsesItsOwnCostWeights) {
+  for (const se::DeviceDescription& device : Mi300SeriesDevices()) {
+    SCOPED_TRACE(device.rocm_compute_capability().gfx_version());
+    SplitkRewriter rewriter(device);
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         ParseAndReturnVerifiedModule(kDecodeQkvDot));
+
+    ASSERT_OK_AND_ASSIGN(bool changed,
+                         rewriter.HloModulePass::Run(module.get()));
+    EXPECT_TRUE(changed);
+    EXPECT_TRUE(RunFileCheck(module->ToString(), R"(
+CHECK: f32[4,1,6144]{{.*}} dot(
+CHECK: f32[1,6144]{{.*}} reduce(
+  )")
+                    .value_or(false));
+  }
+}
+
+TEST_F(SplitkRewriterTest, Mi210KeepsTheDefaultCostWeights) {
+  SplitkRewriter rewriter(TestGpuDeviceInfo::AMDMI210DeviceInfo());
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kDecodeQkvDot));
+
+  ASSERT_OK_AND_ASSIGN(bool changed, rewriter.HloModulePass::Run(module.get()));
+  EXPECT_FALSE(changed);
+}
+
+TEST_F(SplitkRewriterTest, Mi300SeriesKeepsTinyDotsUnsplit) {
+  constexpr absl::string_view kHlo = R"hlo(
+  HloModule module
+
+  ENTRY test {
+    lhs = bf16[4,64]{1,0} parameter(0)
+    rhs = bf16[64,80]{1,0} parameter(1)
+    ROOT dot = bf16[4,80]{1,0} dot(lhs, rhs),
+                               lhs_contracting_dims={1}, rhs_contracting_dims={0}
+  })hlo";
+  for (const se::DeviceDescription& device : Mi300SeriesDevices()) {
+    SCOPED_TRACE(device.rocm_compute_capability().gfx_version());
+    SplitkRewriter rewriter(device);
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         ParseAndReturnVerifiedModule(kHlo));
+
+    ASSERT_OK_AND_ASSIGN(bool changed,
+                         rewriter.HloModulePass::Run(module.get()));
+    EXPECT_FALSE(changed);
+  }
+}
+
+TEST_F(SplitkRewriterTest, Mi300SeriesKeepsLargeAndBatchedDotsUnsplit) {
+  // An LM head whose output fills the GPU, a prefill projection and a batched
+  // attention dot.
+  constexpr absl::string_view kHlo = R"hlo(
+  HloModule module
+
+  ENTRY test {
+    h = bf16[8,8192]{1,0} parameter(0)
+    vocab = bf16[8192,128256]{1,0} parameter(1)
+    logits = bf16[8,128256]{1,0} dot(h, vocab), lhs_contracting_dims={1},
+             rhs_contracting_dims={0}
+    x = bf16[1024,4096]{1,0} parameter(2)
+    w = bf16[4096,4096]{1,0} parameter(3)
+    proj = bf16[1024,4096]{1,0} dot(x, w), lhs_contracting_dims={1},
+           rhs_contracting_dims={0}
+    q = bf16[16,64,192]{2,1,0} parameter(4)
+    k = bf16[16,192,64]{2,1,0} parameter(5)
+    scores = bf16[16,64,64]{2,1,0} dot(q, k), lhs_batch_dims={0},
+             lhs_contracting_dims={2}, rhs_batch_dims={0}, rhs_contracting_dims={1}
+    ROOT t = (bf16[8,128256], bf16[1024,4096], bf16[16,64,64]) tuple(logits,
+                                                                    proj, scores)
+  })hlo";
+  for (const se::DeviceDescription& device : Mi300SeriesDevices()) {
+    SCOPED_TRACE(device.rocm_compute_capability().gfx_version());
+    SplitkRewriter rewriter(device);
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         ParseAndReturnVerifiedModule(kHlo));
+
+    ASSERT_OK_AND_ASSIGN(bool changed,
+                         rewriter.HloModulePass::Run(module.get()));
+    EXPECT_FALSE(changed);
+  }
 }
 
 }  // namespace

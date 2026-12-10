@@ -47,6 +47,7 @@ limitations under the License.
 #include "xla/shape.h"
 #include "xla/shape_util.h"
 #include "xla/stream_executor/device_description.h"
+#include "xla/stream_executor/rocm/rocm_compute_capability.h"
 #include "xla/tsl/platform/errors.h"
 #include "xla/tsl/platform/statusor.h"
 #include "xla/util.h"
@@ -168,6 +169,11 @@ struct SplitKCostWeights {
 };
 
 SplitKCostWeights GetCostWeights(const se::DeviceDescription& device) {
+  const se::RocmComputeCapability* rocm_cc =
+      device.gpu_compute_capability().rocm_compute_capability();
+  if (rocm_cc != nullptr && rocm_cc->gfx9_mi300_series()) {
+    return {100.0, 0.0666955, 467.815, 1e+06};
+  }
   auto compute_capability = device.cuda_compute_capability();
   if (compute_capability.IsAtLeastBlackwell()) {
     return {100.0, 0.0848863, 189.711, 1.21563e+08};
@@ -245,18 +251,15 @@ double EstimateGemmCostAfterSplitK(const DotDimensions& gemm, int64_t splitk,
          reduction_cost;
 }
 
-size_t ChooseSplitK(const DotDimensions& dims,
-                    const se::DeviceDescription& device_description) {
+size_t ChooseSplitK(const DotDimensions& dims, int num_cores,
+                    const SplitKCostWeights& weights) {
   std::vector<int64_t> candidates = {1,  2,   4,   8,   16,   32,
                                      64, 128, 256, 512, 1024, 2048};
   std::vector<double> costs;
   costs.reserve(candidates.size());
 
-  SplitKCostWeights weights = GetCostWeights(device_description);
-
   absl::c_transform(candidates, std::back_inserter(costs), [&](int64_t splitk) {
-    return EstimateGemmCostAfterSplitK(
-        dims, splitk, device_description.core_count(), weights);
+    return EstimateGemmCostAfterSplitK(dims, splitk, num_cores, weights);
   });
   return candidates[absl::c_min_element(costs) - costs.begin()];
 }
@@ -432,7 +435,9 @@ class SplitkRewriterVisitor : public DfsHloRewriteVisitor {
                          .debug_options()
                          .xla_gpu_experimental_force_split_k();
     if (split_k == 0) {
-      split_k = ChooseSplitK(GetDotDimensions(dot), device_description_);
+      split_k =
+          ChooseSplitK(GetDotDimensions(dot), device_description_.core_count(),
+                       GetCostWeights(device_description_));
     }
     if (split_k == 1) {
       return absl::OkStatus();
