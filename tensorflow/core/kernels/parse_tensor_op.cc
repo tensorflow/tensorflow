@@ -15,7 +15,9 @@ limitations under the License.
 
 // See docs in ../ops/parsing_ops.cc.
 
+#include "absl/status/status.h"
 #include "absl/strings/escaping.h"
+#include "absl/strings/str_cat.h"
 #include "tensorflow/core/framework/op_kernel.h"
 #include "tensorflow/core/framework/register_types.h"
 #include "tensorflow/core/framework/tensor.h"
@@ -94,7 +96,11 @@ class SerializeTensorOp : public OpKernel {
     Tensor* proto_string = nullptr;
     OP_REQUIRES_OK(context,
                    context->allocate_output(0, TensorShape({}), &proto_string));
-    CHECK(SerializeToTString(proto, &proto_string->scalar<tstring>()()));
+    OP_REQUIRES(
+        context, SerializeToTString(proto, &proto_string->scalar<tstring>()()),
+        absl::InvalidArgumentError(absl::StrCat(
+            "Unable to serialize tensor of shape ",
+            tensor.shape().DebugString(), " to string.")));
   }
 };
 
