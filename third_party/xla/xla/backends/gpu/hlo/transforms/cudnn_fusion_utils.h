@@ -23,6 +23,7 @@ limitations under the License.
 
 #include "absl/container/flat_hash_map.h"
 #include "absl/functional/function_ref.h"
+#include "absl/strings/string_view.h"
 #include "xla/hlo/analysis/hlo_reachability.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
@@ -103,6 +104,12 @@ bool GrowFusionDFS(HloInstruction* hlo, HloReachabilityMap* reachability,
                    const se::DeviceDescription& device_info, bool is_nchw,
                    absl::FunctionRef<bool(const std::vector<HloInstruction*>&)>
                        is_outputs_valid);
+
+inline constexpr absl::string_view kWorkspaceAllocationCustomCallTarget =
+    "__nop";
+
+// Detects `ROOT tuple(..., custom-call())` used to allocate workspace buffers.
+bool IsWorkspaceAllocationRoot(const HloInstruction& root);
 
 }  // namespace gpu
 }  // namespace xla

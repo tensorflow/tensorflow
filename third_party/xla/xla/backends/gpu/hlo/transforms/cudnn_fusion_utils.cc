@@ -341,5 +341,12 @@ bool GrowFusionDFS(HloInstruction* hlo, HloReachabilityMap* reachability,
   return fusible_cache[hlo] = is_valid;
 }
 
+bool IsWorkspaceAllocationRoot(const HloInstruction& root) {
+  return root.IsRoot() && root.opcode() == HloOpcode::kTuple &&
+         root.operand(root.operand_count() - 1)
+             ->IsCustomCall(kWorkspaceAllocationCustomCallTarget) &&
+         root.operand(root.operand_count() - 1)->operand_count() == 0;
+}
+
 }  // namespace gpu
 }  // namespace xla

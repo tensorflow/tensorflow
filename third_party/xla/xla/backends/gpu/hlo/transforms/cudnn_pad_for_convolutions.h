@@ -19,12 +19,23 @@ limitations under the License.
 #include "absl/container/flat_hash_set.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
+#include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/pass/hlo_pass_interface.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/util.h"
 
 namespace xla {
 namespace gpu {
+
+// Indicates whether the `compute_capability` supports an optimized integer
+// implementation of the given `conv` operation vectorized to `vector_size`.
+//
+// This function does not guarantee that a convolution will be padded and/or
+// vectorized. It only checks that it is a valid candidate for such
+// optimization.
+absl::StatusOr<bool> CudnnSupportsOptimizedIntegerConvolution(
+    const se::CudaComputeCapability& compute_capability,
+    HloCustomCallInstruction& conv, int vector_size);
 
 // Two zero-paddings for CuDNN thunking are done in this transform: padding for
 // tensor cores and padding for integer convolutions.  This transform also

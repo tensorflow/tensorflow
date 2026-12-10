@@ -90,6 +90,11 @@ namespace {
 namespace fe = cudnn_frontend;
 namespace graph = fe::graph;
 
+bool IsAmaxRoot(const HloInstruction& root) {
+  return root.IsRoot() && root.opcode() == HloOpcode::kTuple &&
+         root.operand(1)->opcode() == HloOpcode::kReduce;
+}
+
 inline std::optional<fe::PointwiseMode_t> GetElementwiseMode(
     const HloInstruction& instruction, bool is_conv) {
   const HloOpcode opcode = instruction.opcode();

@@ -17,9 +17,19 @@ limitations under the License.
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include "absl/log/log.h"
+#include "absl/status/status.h"
+#include "absl/status/status_matchers.h"
+#include "absl/status/statusor.h"
+#include "absl/strings/string_view.h"
+#include "xla/hlo/ir/hlo_casting_utils.h"
+#include "xla/hlo/ir/hlo_computation.h"
+#include "xla/hlo/ir/hlo_instruction.h"
+#include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/parser/hlo_parser.h"
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
 #include "xla/hlo/testlib/pattern_matcher_gmock.h"
+#include "xla/hlo/testlib/verified_hlo_module.h"
 #include "xla/service/gpu/cublas_cudnn.h"
 #include "xla/service/pattern_matcher.h"
 #include "xla/xla_data.pb.h"
@@ -30,7 +40,32 @@ namespace {
 
 namespace m = xla::match;
 
-class CudnnPadForConvolutionsTest : public HloHardwareIndependentTestBase {};
+class CudnnPadForConvolutionsTest : public HloHardwareIndependentTestBase {
+ public:
+  // Gets the custom call with `target` from the `module`. Expects that there is
+  // one and only one matching call.
+  absl::StatusOr<HloCustomCallInstruction*> GetCustomCall(
+      xla::VerifiedHloModule* module, absl::string_view target) {
+    HloCustomCallInstruction* call = nullptr;
+    for (HloComputation* comp : module->MakeNonfusionComputations()) {
+      for (HloInstruction* inst : comp->instructions()) {
+        if (inst->IsCustomCall(target)) {
+          VLOG(1) << inst->ToString();
+          if (call != nullptr) {
+            return absl::FailedPreconditionError(
+                "Found more than one custom call.");
+          }
+          call = Cast<HloCustomCallInstruction>(inst);
+        }
+      }
+    }
+    if (call == nullptr) {
+      return absl::FailedPreconditionError(
+          "Did not find any matching custom call.");
+    }
+    return call;
+  }
+};
 
 TEST_F(CudnnPadForConvolutionsTest, DoNotPadF16ForwardConvWhenGrouped) {
   auto module = ParseAndReturnVerifiedModule(R"(
@@ -468,6 +503,258 @@ TEST_F(CudnnPadForConvolutionsTest,
                             m::Pad(m::Convert(m::Parameter(3)), m::Op()),
                             m::Pad(m::Parameter(2), m::Op())))),
                         m::Op()))));
+}
+
+TEST_F(CudnnPadForConvolutionsTest,
+       CudnnSupportsOptimizedIntegerConvolutionCheckVectorSize) {
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(R"(
+  HloModule TestModule
+
+  ENTRY TestComputation {
+    input = s8[8,10,10,128] parameter(0)
+    filter = s8[2,2,128,128] parameter(1)
+    ROOT result = (s8[8,10,10,128], u8[0]) custom-call(input, filter),
+                  window={size=2x2}, dim_labels=b01f_01io->b01f,
+                  custom_call_target="__cudnn$convForward"
+  })"));
+
+  HloCustomCallInstruction* conv;
+  ASSERT_OK_AND_ASSIGN(conv,
+                       GetCustomCall(module.get(), "__cudnn$convForward"));
+
+  EXPECT_THAT(CudnnSupportsOptimizedIntegerConvolution({7, 5}, *conv, 4),
+              absl_testing::IsOkAndHolds(true));
+  EXPECT_THAT(CudnnSupportsOptimizedIntegerConvolution({7, 5}, *conv, 32),
+              absl_testing::IsOkAndHolds(true));
+  EXPECT_THAT(CudnnSupportsOptimizedIntegerConvolution({7, 5}, *conv, 7),
+              absl_testing::IsOkAndHolds(false));
+  EXPECT_THAT(
+      CudnnSupportsOptimizedIntegerConvolution({7, 5}, *conv, 1),
+      absl_testing::IsOkAndHolds(false));  // 1 is not considered a vector size
+}
+
+TEST_F(CudnnPadForConvolutionsTest,
+       CudnnSupportsOptimizedIntegerConvolutionCheckComputeCapability) {
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(R"(
+  HloModule TestModule
+
+  ENTRY TestComputation {
+    input = s8[8,10,10,128] parameter(0)
+    filter = s8[2,2,128,128] parameter(1)
+    ROOT result = (s8[8,10,10,128], u8[0]) custom-call(input, filter),
+                  window={size=2x2}, dim_labels=b01f_01io->b01f,
+                  custom_call_target="__cudnn$convForward"
+  })"));
+
+  HloCustomCallInstruction* conv;
+  ASSERT_OK_AND_ASSIGN(conv,
+                       GetCustomCall(module.get(), "__cudnn$convForward"));
+
+  // cc6.1 allows for int8x4
+  EXPECT_THAT(CudnnSupportsOptimizedIntegerConvolution({6, 0}, *conv, 4),
+              absl_testing::IsOkAndHolds(false));
+  EXPECT_THAT(CudnnSupportsOptimizedIntegerConvolution({6, 1}, *conv, 4),
+              absl_testing::IsOkAndHolds(true));
+
+  // cc7.5+ allows for int8x32
+  EXPECT_THAT(CudnnSupportsOptimizedIntegerConvolution({7, 4}, *conv, 32),
+              absl_testing::IsOkAndHolds(false));
+  EXPECT_THAT(CudnnSupportsOptimizedIntegerConvolution({7, 5}, *conv, 32),
+              absl_testing::IsOkAndHolds(true));
+}
+
+TEST_F(CudnnPadForConvolutionsTest,
+       CudnnSupportsOptimizedIntegerConvolutionCheckKind) {
+  ASSERT_OK_AND_ASSIGN(auto moduleFwd, ParseAndReturnVerifiedModule(R"(
+  HloModule TestModule
+
+  ENTRY TestComputation {
+    input = s8[32,10,10,64] parameter(0)
+    filter = s8[2,2,64,128] parameter(1)
+    ROOT result = (s8[32,10,10,128], u8[0]) custom-call(input, filter),
+                  window={size=2x2}, dim_labels=b01f_01io->b01f,
+                  custom_call_target="__cudnn$convForward"
+  })"));
+
+  HloCustomCallInstruction* conv;
+  ASSERT_OK_AND_ASSIGN(conv,
+                       GetCustomCall(moduleFwd.get(), "__cudnn$convForward"));
+  EXPECT_THAT(CudnnSupportsOptimizedIntegerConvolution({7, 5}, *conv, 32),
+              absl_testing::IsOkAndHolds(true));
+
+  ASSERT_OK_AND_ASSIGN(auto moduleBwdFilter, ParseAndReturnVerifiedModule(R"(
+  HloModule TestModule
+
+  ENTRY TestComputation {
+    input = f16[10,20,30,41] parameter(0)
+    output = f16[10,20,30,40] parameter(1)
+    result = (f16[2,2,41,40], u8[0]) custom-call(input, output),
+              window={size=2x2}, dim_labels=b01f_01io->b01f,
+              custom_call_target="__cudnn$convBackwardFilter"
+    ROOT gte = f16[2,2,41,40] get-tuple-element(result), index=0
+  })"));
+
+  ASSERT_OK_AND_ASSIGN(
+      conv, GetCustomCall(moduleBwdFilter.get(), "__cudnn$convBackwardFilter"));
+  EXPECT_THAT(CudnnSupportsOptimizedIntegerConvolution({7, 5}, *conv, 32),
+              absl_testing::IsOkAndHolds(false));
+
+  ASSERT_OK_AND_ASSIGN(auto moduleBwdInput, ParseAndReturnVerifiedModule(R"(
+  HloModule TestModule
+
+  ENTRY TestComputation {
+    output = f16[10,20,30,40] parameter(0)
+    filter = f16[2,2,41,40] parameter(1)
+    result = (f16[10,20,30,41], u8[0]) custom-call(output, filter),
+              window={size=2x2}, dim_labels=b01f_01io->b01f,
+              custom_call_target="__cudnn$convBackwardInput"
+    ROOT gte = f16[10,20,30,41] get-tuple-element(result), index=0
+  })"));
+
+  ASSERT_OK_AND_ASSIGN(
+      conv, GetCustomCall(moduleBwdInput.get(), "__cudnn$convBackwardInput"));
+  EXPECT_THAT(CudnnSupportsOptimizedIntegerConvolution({7, 5}, *conv, 32),
+              absl_testing::IsOkAndHolds(false));
+}
+
+TEST_F(CudnnPadForConvolutionsTest,
+       CudnnSupportsOptimizedVectorizedIntegerConvolutionCheckTypes) {
+  ASSERT_OK_AND_ASSIGN(auto moduleS8InOut, ParseAndReturnVerifiedModule(R"(
+  HloModule TestModule
+
+  ENTRY TestComputation {
+    input = s8[32,10,10,64] parameter(0)
+    filter = s8[2,2,64,128] parameter(1)
+    ROOT result = (s8[32,10,10,128], u8[0]) custom-call(input, filter),
+                  window={size=2x2}, dim_labels=b01f_01io->b01f,
+                  custom_call_target="__cudnn$convForward"
+  })"));
+  HloCustomCallInstruction* conv;
+  ASSERT_OK_AND_ASSIGN(
+      conv, GetCustomCall(moduleS8InOut.get(), "__cudnn$convForward"));
+  EXPECT_THAT(CudnnSupportsOptimizedIntegerConvolution({7, 5}, *conv, 4),
+              absl_testing::IsOkAndHolds(true));
+  EXPECT_THAT(CudnnSupportsOptimizedIntegerConvolution({7, 5}, *conv, 32),
+              absl_testing::IsOkAndHolds(true));
+
+  ASSERT_OK_AND_ASSIGN(auto moduleS8InF32Out, ParseAndReturnVerifiedModule(R"(
+  HloModule TestModule
+
+  ENTRY TestComputation {
+    input = s8[32,10,10,64] parameter(0)
+    filter = s8[2,2,64,128] parameter(1)
+    ROOT result = (f32[32,10,10,128], u8[0]) custom-call(input, filter),
+                  window={size=2x2}, dim_labels=b01f_01io->b01f,
+                  custom_call_target="__cudnn$convForward"
+  })"));
+  ASSERT_OK_AND_ASSIGN(
+      conv, GetCustomCall(moduleS8InF32Out.get(), "__cudnn$convForward"));
+  EXPECT_THAT(CudnnSupportsOptimizedIntegerConvolution({7, 5}, *conv, 4),
+              absl_testing::IsOkAndHolds(true));
+  EXPECT_THAT(
+      CudnnSupportsOptimizedIntegerConvolution({7, 5}, *conv, 32),
+      absl_testing::IsOkAndHolds(false));  // imma output must also be int8_t
+
+  ASSERT_OK_AND_ASSIGN(auto moduleF32InF32Out, ParseAndReturnVerifiedModule(R"(
+  HloModule TestModule
+
+  ENTRY TestComputation {
+    input = f32[32,10,10,64] parameter(0)
+    filter = f32[2,2,64,128] parameter(1)
+    ROOT result = (f32[32,10,10,128], u8[0]) custom-call(input, filter),
+                  window={size=2x2}, dim_labels=b01f_01io->b01f,
+                  custom_call_target="__cudnn$convForward"
+  })"));
+  ASSERT_OK_AND_ASSIGN(
+      conv, GetCustomCall(moduleF32InF32Out.get(), "__cudnn$convForward"));
+  EXPECT_THAT(CudnnSupportsOptimizedIntegerConvolution({7, 5}, *conv, 4),
+              absl_testing::IsOkAndHolds(false));
+  EXPECT_THAT(CudnnSupportsOptimizedIntegerConvolution({7, 5}, *conv, 32),
+              absl_testing::IsOkAndHolds(false));
+}
+
+TEST_F(CudnnPadForConvolutionsTest,
+       CudnnSupportsOptimizedVectorizedIntegerConvolutionCheckDims) {
+  // This 3d conv should be rejected
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(R"(
+  HloModule TestModule
+
+  ENTRY TestComputation {
+    input = s8[32,10,10,10,64] parameter(0)
+    filter = s8[2,2,2,64,128] parameter(1)
+    ROOT result = (s8[32,10,10,10,128], u8[0]) custom-call(input, filter),
+                  window={size=2x2}, dim_labels=b012f_012io->b012f,
+                  custom_call_target="__cudnn$convForward"
+  })"));
+  HloCustomCallInstruction* conv;
+  ASSERT_OK_AND_ASSIGN(conv,
+                       GetCustomCall(module.get(), "__cudnn$convForward"));
+
+  EXPECT_THAT(CudnnSupportsOptimizedIntegerConvolution({7, 5}, *conv, 4),
+              absl_testing::IsOkAndHolds(false));
+  EXPECT_THAT(CudnnSupportsOptimizedIntegerConvolution({7, 5}, *conv, 32),
+              absl_testing::IsOkAndHolds(false));
+}
+
+TEST_F(CudnnPadForConvolutionsTest,
+       CudnnSupportsOptimizedVectorizedIntegerConvolutionCheckDilation) {
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(R"(
+  HloModule TestModule
+
+  ENTRY TestComputation {
+    input = s8[32,10,10,64] parameter(0)
+    filter = s8[2,2,64,128] parameter(1)
+    ROOT result = (s8[32,20,20,128], u8[0]) custom-call(input, filter),
+                  window={size=2x2 rhs_dilate=2x2}, dim_labels=b01f_01io->b01f,
+                  custom_call_target="__cudnn$convForward"
+  })"));
+  HloCustomCallInstruction* conv;
+  ASSERT_OK_AND_ASSIGN(conv,
+                       GetCustomCall(module.get(), "__cudnn$convForward"));
+  EXPECT_THAT(CudnnSupportsOptimizedIntegerConvolution({7, 5}, *conv, 4),
+              absl_testing::IsOkAndHolds(false));
+  EXPECT_THAT(CudnnSupportsOptimizedIntegerConvolution({7, 5}, *conv, 32),
+              absl_testing::IsOkAndHolds(false));
+}
+
+TEST_F(CudnnPadForConvolutionsTest,
+       CudnnSupportsOptimizedVectorizedIntegerConvolutionCheckAlgo1Dims) {
+  ASSERT_OK_AND_ASSIGN(auto moduleFilterCoversInput,
+                       ParseAndReturnVerifiedModule(R"(
+  HloModule TestModule
+
+  ENTRY TestComputation {
+    input = s8[32,2,2,64] parameter(0)
+    filter = s8[3,3,64,128] parameter(1)
+    ROOT result = (s8[32,2,2,128], u8[0]) custom-call(input, filter),
+                  window={size=3x3}, dim_labels=b01f_01io->b01f,
+                  custom_call_target="__cudnn$convForward"
+  })"));
+  HloCustomCallInstruction* conv;
+  ASSERT_OK_AND_ASSIGN(conv, GetCustomCall(moduleFilterCoversInput.get(),
+                                           "__cudnn$convForward"));
+  EXPECT_THAT(CudnnSupportsOptimizedIntegerConvolution({7, 5}, *conv, 4),
+              absl_testing::IsOkAndHolds(true));
+  EXPECT_THAT(CudnnSupportsOptimizedIntegerConvolution({7, 5}, *conv, 32),
+              absl_testing::IsOkAndHolds(false));
+
+  ASSERT_OK_AND_ASSIGN(auto moduleFilterAlmostCoversInput,
+                       ParseAndReturnVerifiedModule(R"(
+  HloModule TestModule
+
+  ENTRY TestComputation {
+    input = s8[32,3,3,64] parameter(0)
+    filter = s8[3,3,64,128] parameter(1)
+    ROOT result = (s8[32,3,3,128], u8[0]) custom-call(input, filter),
+                  window={size=3x3}, dim_labels=b01f_01io->b01f,
+                  custom_call_target="__cudnn$convForward"
+  })"));
+  ASSERT_OK_AND_ASSIGN(conv, GetCustomCall(moduleFilterAlmostCoversInput.get(),
+                                           "__cudnn$convForward"));
+  EXPECT_THAT(CudnnSupportsOptimizedIntegerConvolution({7, 5}, *conv, 4),
+              absl_testing::IsOkAndHolds(true));
+  EXPECT_THAT(CudnnSupportsOptimizedIntegerConvolution({7, 5}, *conv, 32),
+              absl_testing::IsOkAndHolds(true));
 }
 
 }  // anonymous namespace
