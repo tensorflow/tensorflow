@@ -84,7 +84,7 @@ struct BincountFunctor<GPUDevice, Tidx, T, false> {
     // The first HistogramEven is to obtain the temp storage size required
     // with d_temp_storage = NULL passed to the call.
     auto err = gpuprim::DeviceHistogram::HistogramEven(
-        /* d_temp_storage */ NULL,
+        /* d_temp_storage */ nullptr,
         /* temp_storage_bytes */ temp_storage_bytes,
         /* d_samples */ d_samples,
         /* d_histogram */ d_histogram,
