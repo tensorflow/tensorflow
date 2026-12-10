@@ -70,12 +70,12 @@ bazel_dep(name = "curl", version = "8.22.0")
 bazel_dep(name = "rules_webtesting", version = "0.4.1", dev_dependency = True, repo_name = "io_bazel_rules_webtesting")
 
 bazel_dep(name = "rules_closure", version = "0.15.0", repo_name = "io_bazel_rules_closure")
-bazel_dep(name = "grpc", version = "1.81.0")
+bazel_dep(name = "grpc", version = "1.83.2")
 single_version_override(
     module_name = "grpc",
     patch_strip = 1,
     patches = ["//third_party:grpc.patch"],
-    version = "1.81.0",
+    version = "1.83.2",
 )
 
 bazel_dep(name = "jsoncpp", version = "1.9.6.bcr.2", repo_name = "jsoncpp_git")
@@ -121,7 +121,7 @@ bazel_dep(name = "gflags", version = "2.2.2", repo_name = "com_github_gflags_gfl
 bazel_dep(name = "snappy", version = "1.2.2.bcr.3")
 bazel_dep(name = "zlib", version = "1.3.2")
 bazel_dep(name = "libpng", version = "1.6.50.bcr.1", repo_name = "png")
-bazel_dep(name = "boringssl", version = "0.20250818.0")
+bazel_dep(name = "boringssl", version = "0.20261105.0")
 bazel_dep(name = "highway", version = "1.4.0")
 single_version_override(
     module_name = "highway",
@@ -139,7 +139,7 @@ bazel_dep(name = "c-ares", version = "1.34.6.bcr.3", repo_name = None)
 bazel_dep(name = "eigen", version = "4.0.0-20241125.bcr.3", repo_name = None)
 
 # Fix transitive dependency graph error breaking `bazel mod show_repo --all_repos`:
-# grpc 1.81.0 -> envoy_api 0.0.0-20251216-6ef568c imports
+# grpc 1.83.2 -> envoy_api 0.0.0-20251216-6ef568c imports
 # com_google_googleapis_imports, which our googleapis doesn't generate.
 bazel_dep(name = "envoy_api", version = "0.0.0-20260130-84e8436", repo_name = None)
 bazel_dep(name = "grpc-java", version = "1.75.0", repo_name = None)
