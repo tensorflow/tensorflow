@@ -312,19 +312,27 @@ void SimplifyDimTiles(
   }
   TilingSpace::SimplificationResult result =
       space.SimplifyExpressions(expressions, constraints);
-  if (result.is_known_empty) {
-    // TODO(b/565301234): mark the tile as unreachable?
-    // The tile is never accessed, keep the expressions as they are.
-    return;
-  }
-  CHECK_EQ(result.expressions.size(), total_dim_tiles * 4);
   int idx = 0;
   for (auto& group : dim_tile_groups) {
     for (DimTile& dim_tile : group) {
-      dim_tile.offset = result.expressions[idx++];
-      dim_tile.size = result.expressions[idx++];
-      dim_tile.stride = result.expressions[idx++];
-      dim_tile.upper_bound = result.expressions[idx++];
+      // TODO(b/565301234): mark the tile as unreachable when result is known
+      // empty?
+      if (!result.is_known_empty) {
+        dim_tile.offset = result.expressions[idx++];
+        dim_tile.size = result.expressions[idx++];
+        dim_tile.stride = result.expressions[idx++];
+        dim_tile.upper_bound = result.expressions[idx++];
+      }
+      if (dim_tile.stride.GetType() == SymbolicExprType::kConstant) {
+        CHECK_GT(dim_tile.stride.GetValue(), 0) << dim_tile;
+      }
+      // A trivial tile accesses only a single element, so any stride is
+      // equivalent to stride 1.
+      if (dim_tile.size.GetType() == SymbolicExprType::kConstant &&
+          dim_tile.size.GetValue() <= 1) {
+        dim_tile.stride =
+            CreateSymbolicConstant(1, dim_tile.stride.GetContext());
+      }
     }
   }
 }

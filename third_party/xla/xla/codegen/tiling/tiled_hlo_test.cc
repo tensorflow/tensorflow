@@ -2314,7 +2314,29 @@ TEST_F(TiledHloTest,
   EXPECT_THAT(
       tilings.accepted,
       ElementsAre(ElementsAre(1, 1), ElementsAre(1, 2), ElementsAre(1, 4)));
-  EXPECT_THAT(tilings.candidates, IsSupersetOf(tilings.accepted));
+  EXPECT_EQ(tilings.candidates, tilings.accepted);
+}
+
+TEST_F(TiledHloTest,
+       StridedSliceOverAllToAllSymbolicTilingDoesNotOverConstrain) {
+  // A strided slice directly over all-to-all propagates stride=2 to the split
+  // dimension; symbolic mode records `size == 1 || stride == 1`, and concrete
+  // mode canonicalizes the stride to 1 when tile_size=1.
+  ASSERT_OK_AND_ASSIGN(ValidTilings tilings, EvaluateTilings(R"hlo(
+    HloModule m
+    f {
+      p0 = f32[8,4] parameter(0)
+      a2a = f32[8,4] all-to-all(p0), replica_groups={{0,1}}, dimensions={0}
+      ROOT sl = f32[4,4] slice(a2a), slice={[0:8:2], [0:4]}
+    }
+    ENTRY e {
+      p0 = f32[8,4] parameter(0)
+      ROOT fusion = f32[4,4] fusion(p0), kind=kCustom, calls=f
+    })hlo"));
+  EXPECT_THAT(
+      tilings.accepted,
+      ElementsAre(ElementsAre(1, 1), ElementsAre(1, 2), ElementsAre(1, 4)));
+  EXPECT_EQ(tilings.candidates, tilings.accepted);
 }
 
 TEST_F(TiledHloTest,
@@ -2343,7 +2365,7 @@ TEST_F(TiledHloTest,
   EXPECT_THAT(
       tilings.accepted,
       ElementsAre(ElementsAre(1, 1), ElementsAre(1, 2), ElementsAre(1, 4)));
-  EXPECT_THAT(tilings.candidates, IsSupersetOf(tilings.accepted));
+  EXPECT_EQ(tilings.candidates, tilings.accepted);
 }
 
 TEST_F(
@@ -2371,7 +2393,7 @@ TEST_F(
   EXPECT_THAT(
       tilings.accepted,
       ElementsAre(ElementsAre(1, 1), ElementsAre(1, 2), ElementsAre(1, 4)));
-  EXPECT_THAT(tilings.candidates, IsSupersetOf(tilings.accepted));
+  EXPECT_EQ(tilings.candidates, tilings.accepted);
 }
 
 TEST_F(TiledHloTest,

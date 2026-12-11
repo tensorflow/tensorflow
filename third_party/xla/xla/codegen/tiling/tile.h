@@ -96,6 +96,7 @@ struct DimTile {
 
   SymbolicExpr offset;
   SymbolicExpr size;
+  // Stride between consecutive elements in the tile. Always positive.
   SymbolicExpr stride;
   // The masking condition of the upper bound can be written as:
   // dimension_index < upper_bounds(tile IDs)[tile sizes]{runtime variables}

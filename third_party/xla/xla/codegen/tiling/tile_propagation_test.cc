@@ -714,9 +714,9 @@ TEST_F(TilePropagationTest, ReduceScatterRejectsNonUnitScatterStride) {
       std::unique_ptr<TilingSpace> tiling_space,
       TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
                           &mlir_context_));
-  // GetTestTile assigns stride = index + 1 = 2 on dimension 1.
-  // Symbolic propagation defers the non-unit stride check because the stride
-  // may simplify to 1 once concrete tile sizes are assigned.
+  // GetTestTile assigns stride = index + 1 = 2 on dimension 1. Symbolic
+  // propagation records `ts_1 == 1` and canonicalizes the scatter dimension's
+  // stride to 1, since any valid tiling under that constraint has unit stride.
   EXPECT_THAT(PropagateTileToInput(
                   *tiling_space, *root,
                   GetTestTile(*tiling_space, root->shape().dimensions()), 0),
@@ -724,19 +724,245 @@ TEST_F(TilePropagationTest, ReduceScatterRejectsNonUnitScatterStride) {
     0) (tid_0, tid_1, tid_2)
       -> offsets [tid_0 * ts_0, -tid_2 * ts_1 + tid_1 * ts_1 + tid_2 * 128]
          sizes [ts_0, ts_1 * 2]
-         strides [1, 2]
+         strides [1, 1]
          upper bounds [128, 256]
   )")));
+  // Symbolic propagation records `ts_1 == 1` for constant stride 2.
+  EXPECT_TRUE(tiling_space->IsSatisfiedBy({128, 1}));
+  EXPECT_FALSE(tiling_space->IsSatisfiedBy({128, 64}));
 
-  ASSERT_OK(tiling_space->AssignTileSizes({128, 64}));
-  Tile strided_tile = tiling_space->tiled_roots()[0];
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<TilingSpace> concrete_space,
+      TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
+                          &mlir_context_));
+  ASSERT_OK(concrete_space->AssignTileSizes({128, 64}));
+  Tile strided_tile = concrete_space->tiled_roots()[0];
   SmallVector<DimTile> dim_tiles(strided_tile.dim_tiles());
   dim_tiles[1].stride = CreateSymbolicConstant(2, &mlir_context_);
   EXPECT_THAT(
-      PropagateTileToInput(*tiling_space, *root,
+      PropagateTileToInput(*concrete_space, *root,
                            strided_tile.CloneWithNewDims(std::move(dim_tiles)),
                            0),
       StatusIs(absl::StatusCode::kUnimplemented, HasSubstr("Non-unit stride")));
+}
+
+TEST_F(TilePropagationTest, ReduceScatterCanonicalizesStrideForSizeOneTile) {
+  HloInstruction* root = ParseAndGetRoot(R"(
+    HloModule m
+    add {
+      lhs = f32[] parameter(0)
+      rhs = f32[] parameter(1)
+      ROOT add = f32[] add(lhs, rhs)
+    }
+    ENTRY e {
+      p0 = f32[128,256] parameter(0)
+      ROOT reduce_scatter = f32[128,128] reduce-scatter(p0), replica_groups={{0,1}}, dimensions={1}, to_apply=add
+    }
+  )");
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<TilingSpace> tiling_space,
+      TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
+                          &mlir_context_));
+  ASSERT_OK(tiling_space->AssignTileSizes({128, 1}));
+  Tile tile = tiling_space->tiled_roots()[0];
+
+  // Positive stride > 1 on a size-1 tile is canonicalized to 1 before scaling
+  // size to num_replicas.
+  SmallVector<DimTile> strided_dims(tile.dim_tiles());
+  strided_dims[1].stride = CreateSymbolicConstant(2, &mlir_context_);
+  EXPECT_THAT(
+      PropagateTileToInput(*tiling_space, *root,
+                           tile.CloneWithNewDims(std::move(strided_dims)), 0),
+      IsOkAndHolds(MatchToString(R"(
+    0) (tid_0, tid_1, tid_2)
+      -> offsets [0, tid_1 * 2 + tid_2 * 128]
+         sizes [128, 2]
+         strides [1, 1]
+         upper bounds [128, 256]
+  )")));
+}
+
+TEST_F(TilePropagationTest,
+       ReduceScatterSingleReplicaCanonicalizesStrideForSizeOneTile) {
+  HloInstruction* root = ParseAndGetRoot(R"(
+    HloModule m
+    add {
+      lhs = f32[] parameter(0)
+      rhs = f32[] parameter(1)
+      ROOT add = f32[] add(lhs, rhs)
+    }
+    ENTRY e {
+      p0 = f32[128,128] parameter(0)
+      ROOT reduce_scatter = f32[128,128] reduce-scatter(p0), replica_groups={{0}}, dimensions={1}, to_apply=add
+    }
+  )");
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<TilingSpace> tiling_space,
+      TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
+                          &mlir_context_));
+  ASSERT_OK(tiling_space->AssignTileSizes({128, 1}));
+  Tile tile = tiling_space->tiled_roots()[0];
+  SmallVector<DimTile> strided_dims(tile.dim_tiles());
+  strided_dims[1].stride = CreateSymbolicConstant(2, &mlir_context_);
+  EXPECT_THAT(
+      PropagateTileToInput(*tiling_space, *root,
+                           tile.CloneWithNewDims(std::move(strided_dims)), 0),
+      IsOkAndHolds(MatchToString(R"(
+    0) (tid_0, tid_1)
+      -> offsets [0, tid_1]
+         sizes [128, 1]
+         strides [1, 1]
+         upper bounds [128, 128]
+  )")));
+}
+
+TEST_F(TilePropagationTest,
+       ReduceScatterSymbolicStrideAddsSizeOneOrStrideOneConstraint) {
+  HloInstruction* root = ParseAndGetRoot(R"(
+    HloModule m
+    add {
+      lhs = f32[] parameter(0)
+      rhs = f32[] parameter(1)
+      ROOT add = f32[] add(lhs, rhs)
+    }
+    ENTRY e {
+      p0 = f32[128,256] parameter(0)
+      ROOT reduce_scatter = f32[128,128] reduce-scatter(p0), replica_groups={{0,1}}, dimensions={1}, to_apply=add
+    }
+  )");
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<TilingSpace> tiling_space,
+      TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
+                          &mlir_context_));
+  Tile tile = tiling_space->tiled_roots()[0];
+  SmallVector<DimTile> dim_tiles(tile.dim_tiles());
+  // Use `ts_0` as a symbolic stride on the scatter dimension (whose size is
+  // `ts_1`).
+  dim_tiles[1].stride = CreateSymbolExpr(
+      /*symbol_id=*/0,
+      /*num_dims=*/tiling_space->num_dimensions(), &mlir_context_);
+  EXPECT_THAT(
+      PropagateTileToInput(*tiling_space, *root,
+                           tile.CloneWithNewDims(std::move(dim_tiles)), 0),
+      IsOkAndHolds(MatchToString(R"(
+    0) (tid_0, tid_1, tid_2)
+      -> offsets [tid_0 * ts_0, tid_1 * ts_1 * 2 + tid_2 * 128]
+         sizes [ts_0, ts_1 * 2]
+         strides [1, 1]
+         upper bounds [128, 256]
+  )")));
+
+  EXPECT_TRUE(tiling_space->IsSatisfiedBy({1, 64}));
+  EXPECT_TRUE(tiling_space->IsSatisfiedBy({2, 1}));
+  EXPECT_FALSE(tiling_space->IsSatisfiedBy({2, 64}));
+}
+
+TEST_F(TilePropagationTest,
+       ReduceScatterSymbolicCanonicalizesStrideForSizeOneTile) {
+  HloInstruction* root = ParseAndGetRoot(R"(
+    HloModule m
+    add {
+      lhs = f32[] parameter(0)
+      rhs = f32[] parameter(1)
+      ROOT add = f32[] add(lhs, rhs)
+    }
+    ENTRY e {
+      p0 = f32[128,256] parameter(0)
+      ROOT reduce_scatter = f32[128,128] reduce-scatter(p0), replica_groups={{0,1}}, dimensions={1}, to_apply=add
+    }
+  )");
+  // Constant size == 1 with constant stride > 1 canonicalizes stride to 1
+  // before scaling size to num_replicas, without adding any constraint.
+  {
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<TilingSpace> tiling_space,
+        TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
+                            &mlir_context_));
+    Tile tile = tiling_space->tiled_roots()[0];
+    SmallVector<DimTile> dim_tiles(tile.dim_tiles());
+    dim_tiles[1].size = CreateSymbolicConstant(1, &mlir_context_);
+    dim_tiles[1].stride = CreateSymbolicConstant(2, &mlir_context_);
+    EXPECT_THAT(
+        PropagateTileToInput(*tiling_space, *root,
+                             tile.CloneWithNewDims(std::move(dim_tiles)), 0),
+        IsOkAndHolds(MatchToString(R"(
+      0) (tid_0, tid_1, tid_2)
+        -> offsets [tid_0 * ts_0, tid_1 * ts_1 * 2 + tid_2 * ts_1 + tid_2 * 127]
+           sizes [ts_0, 2]
+           strides [1, 1]
+           upper bounds [128, 256]
+    )")));
+    EXPECT_TRUE(tiling_space->IsSatisfiedBy({128, 64}));
+  }
+  // Constant size == 1 with non-remappable stride (depends on tid_0) also
+  // canonicalizes stride to 1 without adding any constraint.
+  {
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<TilingSpace> tiling_space,
+        TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
+                            &mlir_context_));
+    Tile tile = tiling_space->tiled_roots()[0];
+    SmallVector<DimTile> dim_tiles(tile.dim_tiles());
+    dim_tiles[1].size = CreateSymbolicConstant(1, &mlir_context_);
+    dim_tiles[1].stride = CreateDimExpr(0, &mlir_context_);
+    EXPECT_THAT(
+        PropagateTileToInput(*tiling_space, *root,
+                             tile.CloneWithNewDims(std::move(dim_tiles)), 0),
+        IsOkAndHolds(MatchToString(R"(
+      0) (tid_0, tid_1, tid_2)
+        -> offsets [tid_0 * ts_0, tid_1 * ts_1 * 2 + tid_2 * ts_1 + tid_2 * 127]
+           sizes [ts_0, 2]
+           strides [1, 1]
+           upper bounds [128, 256]
+    )")));
+    EXPECT_TRUE(tiling_space->IsSatisfiedBy({128, 64}));
+  }
+}
+
+TEST_F(TilePropagationTest,
+       ReduceScatterSymbolicSkipsConstraintForNonRemappableExprs) {
+  HloInstruction* root = ParseAndGetRoot(R"(
+    HloModule m
+    add {
+      lhs = f32[] parameter(0)
+      rhs = f32[] parameter(1)
+      ROOT add = f32[] add(lhs, rhs)
+    }
+    ENTRY e {
+      p0 = f32[128,256] parameter(0)
+      ROOT reduce_scatter = f32[128,128] reduce-scatter(p0), replica_groups={{0,1}}, dimensions={1}, to_apply=add
+    }
+  )");
+  // Non-remappable size (depends on tid_0) with remappable stride (ts_0):
+  // no constraint is added.
+  {
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<TilingSpace> tiling_space,
+        TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
+                            &mlir_context_));
+    Tile tile = tiling_space->tiled_roots()[0];
+    SmallVector<DimTile> dim_tiles(tile.dim_tiles());
+    dim_tiles[1].size = CreateDimExpr(0, &mlir_context_);
+    dim_tiles[1].stride = CreateSymbolExpr(
+        /*symbol_id=*/0,
+        /*num_dims=*/tiling_space->num_dimensions(), &mlir_context_);
+    ASSERT_OK(PropagateTileToInput(
+        *tiling_space, *root, tile.CloneWithNewDims(std::move(dim_tiles)), 0));
+    EXPECT_TRUE(tiling_space->IsSatisfiedBy({2, 64}));
+  }
+  // Non-remappable stride (depends on tid_0): no constraint is added.
+  {
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<TilingSpace> tiling_space,
+        TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
+                            &mlir_context_));
+    Tile tile = tiling_space->tiled_roots()[0];
+    SmallVector<DimTile> dim_tiles(tile.dim_tiles());
+    dim_tiles[1].stride = CreateDimExpr(0, &mlir_context_);
+    ASSERT_OK(PropagateTileToInput(
+        *tiling_space, *root, tile.CloneWithNewDims(std::move(dim_tiles)), 0));
+    EXPECT_TRUE(tiling_space->IsSatisfiedBy({128, 64}));
+  }
 }
 
 TEST_F(TilePropagationTest, ReduceScatterRejectsTileCrossingShards) {
@@ -1941,9 +2167,9 @@ TEST_F(TilePropagationTest, AllToAllRejectsNonUnitSplitStride) {
       std::unique_ptr<TilingSpace> tiling_space,
       TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
                           &mlir_context_));
-  // GetTestTile assigns stride = index + 1 = 2 on dimension 1.
-  // Symbolic propagation defers the non-unit stride check because the stride
-  // may simplify to 1 once concrete tile sizes are assigned.
+  // GetTestTile assigns stride = index + 1 = 2 on dimension 1. Symbolic
+  // propagation records `ts_1 == 1` and canonicalizes the split dimension's
+  // stride to 1, since any valid tiling under that constraint has unit stride.
   EXPECT_THAT(PropagateTileToInput(
                   *tiling_space, *root,
                   GetTestTile(*tiling_space, root->shape().dimensions()), 0),
@@ -1951,7 +2177,7 @@ TEST_F(TilePropagationTest, AllToAllRejectsNonUnitSplitStride) {
     0) (tid_0, tid_1, tid_2)
       -> offsets [tid_0 * ts_0, (tid_1 * ts_1) mod 32, tid_2 * ts_2]
          sizes [ts_0, ts_1, ts_2]
-         strides [1, 2, 3]
+         strides [1, 1, 3]
          upper bounds [10, 32, 5]
          replica ids {
            offsets [(tid_1 * ts_1) / 32]
@@ -1960,16 +2186,94 @@ TEST_F(TilePropagationTest, AllToAllRejectsNonUnitSplitStride) {
            upper bounds [2]
          }
   )")));
+  // Symbolic propagation records `ts_1 == 1` for constant stride 2.
+  EXPECT_TRUE(tiling_space->IsSatisfiedBy({10, 1, 5}));
+  EXPECT_FALSE(tiling_space->IsSatisfiedBy({10, 16, 5}));
 
-  ASSERT_OK(tiling_space->AssignTileSizes({10, 16, 5}));
-  Tile strided_tile = tiling_space->tiled_roots()[0];
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<TilingSpace> concrete_space,
+      TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
+                          &mlir_context_));
+  ASSERT_OK(concrete_space->AssignTileSizes({10, 16, 5}));
+  Tile strided_tile = concrete_space->tiled_roots()[0];
   SmallVector<DimTile> dim_tiles(strided_tile.dim_tiles());
   dim_tiles[1].stride = CreateSymbolicConstant(2, &mlir_context_);
   EXPECT_THAT(
-      PropagateTileToInput(*tiling_space, *root,
+      PropagateTileToInput(*concrete_space, *root,
                            strided_tile.CloneWithNewDims(std::move(dim_tiles)),
                            0),
       StatusIs(absl::StatusCode::kUnimplemented, HasSubstr("Non-unit stride")));
+}
+
+TEST_F(TilePropagationTest, AllToAllCanonicalizesStrideForSizeOneTile) {
+  HloInstruction* root = ParseAndGetRoot(R"(
+    HloModule m
+    ENTRY e {
+      p0 = f32[10, 64, 5] parameter(0)
+      ROOT all_to_all = f32[10, 64, 5] all-to-all(p0), replica_groups={{0,1}}, dimensions={1}
+    }
+  )");
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<TilingSpace> tiling_space,
+      TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
+                          &mlir_context_));
+  ASSERT_OK(tiling_space->AssignTileSizes({10, 1, 5}));
+  Tile tile = tiling_space->tiled_roots()[0];
+
+  // Positive stride > 1 on a size-1 tile is canonicalized to 1.
+  SmallVector<DimTile> strided_dims(tile.dim_tiles());
+  strided_dims[1].stride = CreateSymbolicConstant(2, &mlir_context_);
+  EXPECT_THAT(
+      PropagateTileToInput(*tiling_space, *root,
+                           tile.CloneWithNewDims(std::move(strided_dims)), 0),
+      IsOkAndHolds(MatchToString(R"(
+    0) (tid_0, tid_1, tid_2)
+      -> offsets [0, tid_1 mod 32, 0]
+         sizes [10, 1, 5]
+         strides [1, 1, 1]
+         upper bounds [10, 32, 5]
+         replica ids {
+           offsets [tid_1 / 32]
+           sizes [1]
+           strides [1]
+           upper bounds [2]
+         }
+  )")));
+}
+
+TEST_F(TilePropagationTest, AllToAllSymbolicCanonicalizesStrideForSizeOneTile) {
+  HloInstruction* root = ParseAndGetRoot(R"(
+    HloModule m
+    ENTRY e {
+      p0 = f32[10, 64, 5] parameter(0)
+      ROOT all_to_all = f32[10, 64, 5] all-to-all(p0), replica_groups={{0,1}}, dimensions={1}
+    }
+  )");
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<TilingSpace> tiling_space,
+      TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
+                          &mlir_context_));
+  Tile tile = tiling_space->tiled_roots()[0];
+  SmallVector<DimTile> strided_dims(tile.dim_tiles());
+  strided_dims[1].size = CreateSymbolicConstant(1, &mlir_context_);
+  strided_dims[1].stride = CreateSymbolicConstant(2, &mlir_context_);
+  EXPECT_THAT(
+      PropagateTileToInput(*tiling_space, *root,
+                           tile.CloneWithNewDims(std::move(strided_dims)), 0),
+      IsOkAndHolds(MatchToString(R"(
+    0) (tid_0, tid_1, tid_2)
+      -> offsets [tid_0 * ts_0, (tid_1 * ts_1) mod 32, tid_2 * ts_2]
+         sizes [ts_0, 1, ts_2]
+         strides [1, 1, 1]
+         upper bounds [10, 32, 5]
+         replica ids {
+           offsets [(tid_1 * ts_1) / 32]
+           sizes [1]
+           strides [1]
+           upper bounds [2]
+         }
+  )")));
+  EXPECT_TRUE(tiling_space->IsSatisfiedBy({10, 16, 5}));
 }
 
 TEST_F(TilePropagationTest, AllToAllRejectsTileCrossingShards) {

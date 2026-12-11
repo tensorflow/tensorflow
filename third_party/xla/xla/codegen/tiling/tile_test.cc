@@ -30,7 +30,10 @@ limitations under the License.
 #include "xla/hlo/analysis/interval.h"
 #include "xla/hlo/analysis/symbolic_expr.h"
 #include "xla/hlo/analysis/symbolic_map.h"
+#include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
+#include "xla/hlo/testlib/verified_hlo_module.h"
+#include "xla/hlo/utils/hlo_traversal.h"
 
 namespace xla::gpu {
 namespace {
@@ -249,6 +252,80 @@ TEST_F(TileTest, ConvertTileExprToTileSizeExpr) {
   EXPECT_EQ(ConvertTileExprToTileSizeExpr(tid0 * ts0, *space), std::nullopt);
   EXPECT_EQ(ConvertTileExprToTileSizeExpr(rt0, *space), std::nullopt);
   EXPECT_EQ(ConvertTileExprToTileSizeExpr(ts0 + rt0, *space), std::nullopt);
+}
+
+TEST_F(TileTest, SimplifyCanonicalizesStrideForSizeOne) {
+  std::unique_ptr<TilingSpace> space =
+      GetFakeTilingSpace(/*num_dims=*/1, /*num_rt_vars=*/0);
+  SymbolicExpr tid0 = CreateDimExpr(0, &mlir_context_);
+  SymbolicExpr ts0 = CreateSymbolExpr(0, /*num_dims=*/1, &mlir_context_);
+  SymbolicExpr c0 = CreateSymbolicConstant(0, &mlir_context_);
+  SymbolicExpr c1 = CreateSymbolicConstant(1, &mlir_context_);
+  SymbolicExpr c2 = CreateSymbolicConstant(2, &mlir_context_);
+  SymbolicExpr c4 = CreateSymbolicConstant(4, &mlir_context_);
+  SymbolicExpr c16 = CreateSymbolicConstant(16, &mlir_context_);
+
+  // DimTile::Simplify normalizes positive stride > 1 to 1 when size == 1.
+  DimTile dim_tile{tid0 * c2, c1, c4, c16};
+  dim_tile.Simplify(*space);
+  EXPECT_EQ(dim_tile.offset, tid0 * c2);
+  EXPECT_EQ(dim_tile.size, c1);
+  EXPECT_EQ(dim_tile.stride, c1);
+  EXPECT_EQ(dim_tile.upper_bound, c16);
+
+  // Tile::Simplify normalizes both positive constant and symbolic strides to 1
+  // when size == 1, and preserves stride when size > 1 or size is symbolic.
+  Tile tile{*space,
+            {
+                DimTile{c0, c1, c4, c16},
+                DimTile{c0, c1, ts0, c16},
+                DimTile{c0, c2, c4, c16},
+                DimTile{c0, ts0, c4, c16},
+            }};
+  tile.Simplify();
+  EXPECT_EQ(tile.dim_tiles()[0].stride, c1);
+  EXPECT_EQ(tile.dim_tiles()[1].stride, c1);
+  EXPECT_EQ(tile.dim_tiles()[2].stride, c4);
+  EXPECT_EQ(tile.dim_tiles()[3].stride, c4);
+}
+
+TEST_F(TileTest, SimplifyCanonicalizesStrideForSizeOneWhenDomainIsEmpty) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(R"(
+    HloModule m
+    ENTRY e {
+      p0 = f32[16] parameter(0)
+      ROOT neg = f32[16] negate(p0)
+    }
+  )"));
+  HloInstruction* root = module->entry_computation()->root_instruction();
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<TilingSpace> space,
+      TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
+                          &mlir_context_));
+  // Concrete tiling space: tid_0 is in [0, 3].
+  ASSERT_OK(space->AssignTileSizes({4}));
+
+  SymbolicExpr tid0 = CreateDimExpr(0, &mlir_context_);
+  SymbolicExpr c1 = CreateSymbolicConstant(1, &mlir_context_);
+  SymbolicExpr c2 = CreateSymbolicConstant(2, &mlir_context_);
+  SymbolicExpr c4 = CreateSymbolicConstant(4, &mlir_context_);
+  SymbolicExpr c16 = CreateSymbolicConstant(16, &mlir_context_);
+
+  // Constraint `tid_0 in [10, 20]` is infeasible with `tid_0 in [0, 3]`, so
+  // `SimplifyExpressions` returns `is_known_empty == true` and leaves
+  // expressions unsimplified. Stride must still be canonicalized to 1 for
+  // size-1 tiles.
+  Tile tile{*space, {DimTile{tid0 * c2, c1, c4, c16}}};
+  tile.AddConstraint(tid0, Interval{10, 20});
+  ASSERT_TRUE(space->SimplifyExpressions({tid0 * c2}, tile.constraints())
+                  .is_known_empty);
+
+  tile.Simplify();
+  EXPECT_EQ(tile.dim_tiles()[0].offset, tid0 * c2);
+  EXPECT_EQ(tile.dim_tiles()[0].size, c1);
+  EXPECT_EQ(tile.dim_tiles()[0].stride, c1);
+  EXPECT_EQ(tile.dim_tiles()[0].upper_bound, c16);
 }
 
 }  // namespace
