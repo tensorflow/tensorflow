@@ -17,14 +17,88 @@ limitations under the License.
 #define XLA_TSL_UTIL_SORTED_RANGE_INTERNAL_H_
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
+#include <functional>
 #include <iterator>
+#include <memory>
+#include <optional>
+#include <tuple>
+#include <type_traits>
 #include <utility>
+#include <variant>
+#include <vector>
 
 #include "absl/container/fixed_array.h"
 
 namespace tsl {
 namespace internal_sorted_range {
+
+template <typename Range>
+using RangeValueType =
+    std::remove_cvref_t<decltype(*std::begin(std::declval<Range&>()))>;
+
+template <typename Range>
+using RangeKeyType =
+    std::remove_cvref_t<decltype((*std::begin(std::declval<Range&>())).first)>;
+
+template <typename T>
+concept PairLike = requires(const T& t) {
+  t.first;
+  t.second;
+};
+
+template <typename T>
+inline constexpr bool kContainsPointerLikeImpl = std::is_pointer_v<T>;
+
+template <typename T>
+inline constexpr bool kContainsPointerLike =
+    kContainsPointerLikeImpl<std::remove_cvref_t<T>>;
+
+template <typename T, typename Deleter>
+inline constexpr bool kContainsPointerLikeImpl<std::unique_ptr<T, Deleter>> =
+    true;
+
+template <typename T>
+inline constexpr bool kContainsPointerLikeImpl<std::shared_ptr<T>> = true;
+
+template <typename T>
+inline constexpr bool kContainsPointerLikeImpl<std::optional<T>> =
+    kContainsPointerLike<T>;
+
+template <typename T, size_t N>
+inline constexpr bool kContainsPointerLikeImpl<std::array<T, N>> =
+    kContainsPointerLike<T>;
+
+template <typename T, typename Alloc>
+inline constexpr bool kContainsPointerLikeImpl<std::vector<T, Alloc>> =
+    kContainsPointerLike<T>;
+
+template <typename... Ts>
+inline constexpr bool kContainsPointerLikeImpl<std::tuple<Ts...>> =
+    (kContainsPointerLike<Ts> || ...);
+
+template <typename... Ts>
+inline constexpr bool kContainsPointerLikeImpl<std::variant<Ts...>> =
+    (kContainsPointerLike<Ts> || ...);
+
+template <PairLike T>
+inline constexpr bool kContainsPointerLikeImpl<T> =
+    kContainsPointerLike<decltype(std::declval<const T&>().first)> ||
+    kContainsPointerLike<decltype(std::declval<const T&>().second)>;
+
+template <typename Compare>
+inline constexpr bool kIsStandardOrderingComparatorImpl = false;
+
+template <typename T>
+inline constexpr bool kIsStandardOrderingComparatorImpl<std::less<T>> = true;
+
+template <typename T>
+inline constexpr bool kIsStandardOrderingComparatorImpl<std::greater<T>> = true;
+
+template <typename Compare>
+inline constexpr bool kIsStandardOrderingComparator =
+    kIsStandardOrderingComparatorImpl<std::remove_cvref_t<Compare>>;
 
 template <typename Range, typename Compare>
 class SortedRangeImpl {

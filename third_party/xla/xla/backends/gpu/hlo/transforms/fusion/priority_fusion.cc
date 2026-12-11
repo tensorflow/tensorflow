@@ -517,7 +517,8 @@ class PriorityFusionQueue {
     // Revisit costs of all updated fusion ops. Unmodified operands in
     // `to_update_priority_` only had their consumers updated; their own HLO
     // costs and standalone runtime estimates have not changed.
-    for (HloInstruction* instruction : tsl::SortedRange(updated_fusions_)) {
+    for (HloInstruction* instruction :
+         tsl::SortedRange(updated_fusions_, HloPtrComparator{})) {
       ABSL_RETURN_IF_ERROR(cost_analysis_->RevisitInstruction(instruction));
       ABSL_RETURN_IF_ERROR(UpdatePerformanceModelCache(instruction));
     }

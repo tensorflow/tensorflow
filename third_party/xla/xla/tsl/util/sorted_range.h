@@ -26,6 +26,12 @@ namespace tsl {
 // own any of the data from the underlying sized range, and is only valid while
 // that sized range remains in scope and unmodified.
 //
+// Pointer-like elements (including smart pointers and containers/tuples/pairs
+// holding them) are rejected at compile time under standard comparators
+// (`std::less`/`std::greater`) because pointer address ordering is
+// non-deterministic. Pass an explicit deterministic comparator, or use
+// `KeySortedRange` for maps with non-pointer keys.
+//
 // Example usage:
 //   std::vector<int> v = {3, 1, 4, 1, 5};
 //   for (int x : SortedRange(v)) {
@@ -33,6 +39,14 @@ namespace tsl {
 //   }
 template <typename Range, typename Compare = std::less<>>
 auto SortedRange(Range& range, Compare cmp = Compare()) {
+  static_assert(
+      !(internal_sorted_range::kIsStandardOrderingComparator<Compare> &&
+        internal_sorted_range::kContainsPointerLike<
+            internal_sorted_range::RangeValueType<Range>>),
+      "tsl::SortedRange cannot sort pointer types with a standard comparator "
+      "because address ordering is non-deterministic. Pass an explicit "
+      "deterministic comparator (e.g., comparing stable IDs or names), or use "
+      "tsl::KeySortedRange for maps with non-pointer keys and pointer values.");
   return internal_sorted_range::SortedRangeImpl<Range, Compare>(range, cmp);
 }
 
@@ -40,6 +54,9 @@ auto SortedRange(Range& range, Compare cmp = Compare()) {
 // (e.g. a map) sorted by key. It does not copy or own any of the data from the
 // underlying container, and is only valid while that container remains in scope
 // and unmodified.
+//
+// Pointer-like keys are rejected at compile time because address ordering is
+// non-deterministic; pointer values are permitted.
 //
 // This is a simpler but less versatile OSS friendly version of the internal
 // KeySortedRange.
@@ -53,6 +70,12 @@ auto SortedRange(Range& range, Compare cmp = Compare()) {
 //   }
 template <typename Range>
 auto KeySortedRange(Range& range) {
+  static_assert(
+      !internal_sorted_range::kContainsPointerLike<
+          internal_sorted_range::RangeKeyType<Range>>,
+      "tsl::KeySortedRange cannot sort pointer keys because address ordering "
+      "is non-deterministic. Use tsl::SortedRange with an explicit "
+      "deterministic comparator instead.");
   auto cmp = [](const auto& a, const auto& b) { return a.first < b.first; };
   return internal_sorted_range::SortedRangeImpl<Range, decltype(cmp)>(range,
                                                                       cmp);

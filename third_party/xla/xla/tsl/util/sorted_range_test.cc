@@ -17,7 +17,12 @@ limitations under the License.
 
 #include <array>
 #include <functional>
+#include <memory>
+#include <optional>
 #include <string>
+#include <tuple>
+#include <utility>
+#include <variant>
 #include <vector>
 
 #include "absl/container/btree_map.h"
@@ -25,6 +30,7 @@ limitations under the License.
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
 #include "xla/tsl/platform/test.h"
+#include "xla/tsl/util/sorted_range_internal.h"
 
 namespace tsl {
 namespace {
@@ -151,6 +157,162 @@ TEST(SortedRangeTest, BTreeMapByKey) {
 
   EXPECT_EQ(keys, std::vector<std::string>({"a", "b", "c"}));
   EXPECT_EQ(values, std::vector<int>({1, 2, 3}));
+}
+
+TEST(SortedRangeTest, PointerLikeTraits) {
+  struct PairLikeWithPointer {
+    int first;
+    const int* second;
+  };
+  struct PairLikeWithoutPointer {
+    int first;
+    std::string second;
+  };
+  struct CustomComparator {
+    bool operator()(const int* a, const int* b) const { return *a < *b; }
+  };
+  struct CustomDeleter {
+    void operator()(int* p) const { delete p; }
+  };
+
+  static_assert(internal_sorted_range::kContainsPointerLike<int*>);
+  static_assert(internal_sorted_range::kContainsPointerLike<const int*>);
+  static_assert(internal_sorted_range::kContainsPointerLike<int* const>);
+  static_assert(internal_sorted_range::kContainsPointerLike<const int* const&>);
+  static_assert(internal_sorted_range::kContainsPointerLike<void*>);
+  static_assert(
+      internal_sorted_range::kContainsPointerLike<std::unique_ptr<int>>);
+  static_assert(internal_sorted_range::kContainsPointerLike<
+                std::unique_ptr<int, CustomDeleter>>);
+  static_assert(
+      internal_sorted_range::kContainsPointerLike<std::shared_ptr<int>>);
+  static_assert(
+      internal_sorted_range::kContainsPointerLike<std::optional<int*>>);
+  static_assert(
+      internal_sorted_range::kContainsPointerLike<std::array<const int*, 2>>);
+  static_assert(
+      internal_sorted_range::kContainsPointerLike<std::vector<const int*>>);
+  static_assert(internal_sorted_range::kContainsPointerLike<
+                std::variant<int, const int*>>);
+  static_assert(
+      internal_sorted_range::kContainsPointerLike<std::pair<int*, int>>);
+  static_assert(
+      internal_sorted_range::kContainsPointerLike<std::pair<const int*, int>>);
+  static_assert(
+      internal_sorted_range::kContainsPointerLike<std::pair<int, int*>>);
+  static_assert(internal_sorted_range::kContainsPointerLike<
+                std::pair<int, std::optional<std::unique_ptr<int>>>>);
+  static_assert(internal_sorted_range::kContainsPointerLike<
+                std::pair<std::vector<const int*>, int>>);
+  static_assert(
+      internal_sorted_range::kContainsPointerLike<PairLikeWithPointer>);
+  static_assert(internal_sorted_range::kContainsPointerLike<
+                std::tuple<int, std::string, const int*>>);
+
+  static_assert(!internal_sorted_range::kContainsPointerLike<int>);
+  static_assert(!internal_sorted_range::kContainsPointerLike<const int&>);
+  static_assert(!internal_sorted_range::kContainsPointerLike<std::string>);
+  static_assert(
+      !internal_sorted_range::kContainsPointerLike<std::optional<int>>);
+  static_assert(
+      !internal_sorted_range::kContainsPointerLike<std::array<int, 2>>);
+  static_assert(!internal_sorted_range::kContainsPointerLike<std::vector<int>>);
+  static_assert(!internal_sorted_range::kContainsPointerLike<
+                std::variant<int, std::string>>);
+  static_assert(!internal_sorted_range::kContainsPointerLike<
+                std::pair<int, std::string>>);
+  static_assert(!internal_sorted_range::kContainsPointerLike<
+                std::pair<const std::string, int>>);
+  static_assert(
+      !internal_sorted_range::kContainsPointerLike<PairLikeWithoutPointer>);
+  static_assert(!internal_sorted_range::kContainsPointerLike<
+                std::tuple<int, std::string>>);
+  static_assert(!internal_sorted_range::kContainsPointerLike<std::tuple<>>);
+
+  static_assert(internal_sorted_range::kContainsPointerLike<
+                internal_sorted_range::RangeValueType<
+                    absl::flat_hash_set<const int*>>>);
+  static_assert(internal_sorted_range::kContainsPointerLike<
+                internal_sorted_range::RangeValueType<
+                    absl::flat_hash_map<int*, int>>>);
+  static_assert(
+      internal_sorted_range::kContainsPointerLike<
+          internal_sorted_range::RangeKeyType<absl::flat_hash_map<int*, int>>>);
+  static_assert(internal_sorted_range::kContainsPointerLike<
+                internal_sorted_range::RangeValueType<
+                    const absl::flat_hash_map<int, int*>>>);
+  static_assert(!internal_sorted_range::kContainsPointerLike<
+                internal_sorted_range::RangeKeyType<
+                    const absl::flat_hash_map<int, int*>>>);
+  static_assert(internal_sorted_range::kContainsPointerLike<
+                internal_sorted_range::RangeKeyType<
+                    absl::flat_hash_map<std::pair<int, int*>, int>>>);
+  static_assert(internal_sorted_range::kContainsPointerLike<
+                internal_sorted_range::RangeKeyType<
+                    absl::flat_hash_map<std::vector<const int*>, int>>>);
+  static_assert(!internal_sorted_range::kContainsPointerLike<
+                internal_sorted_range::RangeValueType<
+                    const absl::flat_hash_map<std::string, int>>>);
+
+  static_assert(
+      internal_sorted_range::kIsStandardOrderingComparator<std::less<>>);
+  static_assert(
+      internal_sorted_range::kIsStandardOrderingComparator<std::less<int*>>);
+  static_assert(
+      internal_sorted_range::kIsStandardOrderingComparator<const std::less<>&>);
+  static_assert(
+      internal_sorted_range::kIsStandardOrderingComparator<std::greater<>>);
+  static_assert(internal_sorted_range::kIsStandardOrderingComparator<
+                std::greater<const int*>>);
+  static_assert(
+      !internal_sorted_range::kIsStandardOrderingComparator<CustomComparator>);
+}
+
+TEST(SortedRangeTest, SortedRangePointersWithCustomComparator) {
+  int a = 30;
+  int b = 10;
+  int c = 20;
+  absl::flat_hash_set<const int*> s = {&a, &b, &c};
+  std::vector<int> values;
+  for (const int* ptr : SortedRange(
+           s, [](const int* lhs, const int* rhs) { return *lhs < *rhs; })) {
+    values.push_back(*ptr);
+  }
+  EXPECT_EQ(values, std::vector<int>({10, 20, 30}));
+}
+
+TEST(SortedRangeTest, KeySortedRangeWithPointerValues) {
+  int a = 10;
+  int b = 20;
+  int c = 30;
+  const absl::flat_hash_map<int, int*> m = {{3, &c}, {1, &a}, {2, &b}};
+  std::vector<int> keys;
+  std::vector<int*> values;
+  for (const auto& [key, value] : KeySortedRange(m)) {
+    keys.push_back(key);
+    values.push_back(value);
+  }
+  EXPECT_EQ(keys, std::vector<int>({1, 2, 3}));
+  EXPECT_EQ(values, std::vector<int*>({&a, &b, &c}));
+}
+
+TEST(SortedRangeTest, SortedRangePointerKeyMapWithCustomComparator) {
+  int k1 = 1;
+  int k2 = 2;
+  int k3 = 3;
+  absl::flat_hash_map<const int*, std::string> m = {
+      {&k3, "c"}, {&k1, "a"}, {&k2, "b"}};
+  std::vector<int> keys;
+  std::vector<std::string> values;
+  for (const auto& [key, value] :
+       SortedRange(m, [](const auto& lhs, const auto& rhs) {
+         return *lhs.first < *rhs.first;
+       })) {
+    keys.push_back(*key);
+    values.push_back(value);
+  }
+  EXPECT_EQ(keys, std::vector<int>({1, 2, 3}));
+  EXPECT_EQ(values, std::vector<std::string>({"a", "b", "c"}));
 }
 
 }  // namespace
