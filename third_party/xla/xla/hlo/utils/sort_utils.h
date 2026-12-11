@@ -29,10 +29,12 @@ namespace xla {
 // Returns the parameter numbers (index0, index1) used in a simple comparator
 // (compare(param0, param1) with PARTIAL or TOTAL order). Excludes WEAK order,
 // which is matched by MatchNumpySortComparator instead.
-// Note: TOTAL order is always used for integer comparisons, and on floats it
-// matches GPU CUB radix sort's native kDefaultOrder (IEEE-754 totalOrder).
-// Callers that map simple float comparators to NumPy order (such as CPU
-// SortThunk) must explicitly reject TOTAL order on floating-point types.
+// Note: TOTAL order is always used for integer comparisons. Callers whose
+// backend does not natively implement IEEE-754 totalOrder on floats must handle
+// TOTAL order explicitly: GPU SortRewriter encodes float types with negative
+// zero because radix sort equates +0.0 and -0.0, while callers mapping simple
+// float comparators to NumPy order (e.g., CPU SortThunk) must reject TOTAL
+// order on all floating-point types (NumPy order also places -NaN last).
 // Returns (-1, -1) if not matched.
 std::pair<int64_t, int64_t> MatchSimpleSortComparator(
     const HloCompareInstruction* compare);

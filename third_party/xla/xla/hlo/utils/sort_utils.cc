@@ -150,8 +150,8 @@ std::pair<int64_t, int64_t> MatchNumpySortComparator(
 std::pair<int64_t, int64_t> MatchSimpleSortComparator(
     const HloCompareInstruction* compare) {
   // WEAK order is handled by MatchNumpySortComparator. TOTAL order is kept
-  // here because integer comparisons always use TOTAL order and GPU CUB radix
-  // sort natively implements IEEE-754 totalOrder for kDefaultOrder on floats.
+  // here because integer comparisons always use TOTAL order and callers (such
+  // as GPU SortRewriter) handle float TOTAL order explicitly.
   if (compare == nullptr || compare->order() == ComparisonOrder::kWeak) {
     return {-1, -1};
   }

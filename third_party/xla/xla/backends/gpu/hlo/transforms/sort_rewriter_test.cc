@@ -44,9 +44,8 @@ limitations under the License.
 #include "xla/service/pattern_matcher.h"
 #include "xla/stream_executor/device_description.h"
 #include "xla/stream_executor/gpu_device_info_for_tests.h"
-#include "xla/tests/hlo_pjrt_interpreter_reference_mixin.h"
-#include "xla/tests/hlo_pjrt_test_base.h"
-#include "xla/tsl/platform/statusor.h"
+#include "xla/tests/hlo_interpreter_reference_mixin.h"
+#include "xla/tests/hlo_test_base.h"
 #include "xla/xla_data.pb.h"
 
 namespace xla {
@@ -336,8 +335,8 @@ ENTRY %main {
   EXPECT_FALSE(RunModuleAndPass(module.get()));
 }
 
-// ROCm rewrites a plain float total-order sort onto signed integer keys.
-// CUDA rewrites the float keys.
+// Plain float total-order sorts are rewritten onto signed integer keys so GPU
+// radix sort backends preserve -0.0 < +0.0.
 TEST_F(SortRewriterTest, FloatTotalOrder) {
   constexpr char kHlo[] = R"(
 HloModule TestModule
@@ -355,19 +354,13 @@ ENTRY %main {
 
   ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
   EXPECT_TRUE(RunModuleAndPass(module.get()));
-  const PrimitiveType expected_key_type =
-      TestGpuDeviceInfo::CudaOrRocmDeviceInfo()
-              .gpu_compute_capability()
-              .IsRocm()
-          ? S32
-          : F32;
   bool found_expected_key = false;
   for (const HloInstruction* inst :
        module->entry_computation()->instructions()) {
     if (inst->opcode() == HloOpcode::kCustomCall &&
         inst->custom_call_target() ==
             kCubDeviceRadixSortUnassignedScratchSizeTarget) {
-      EXPECT_EQ(inst->operand(0)->shape().element_type(), expected_key_type);
+      EXPECT_EQ(inst->operand(0)->shape().element_type(), S32);
       found_expected_key = true;
     }
   }
@@ -389,9 +382,18 @@ void ExpectEncodedTotalOrderKey(const HloInstruction* custom_call,
                   m::Parameter(value_parameter))));
 }
 
+struct TotalOrderDeviceTestParam {
+  std::string name;
+  se::DeviceDescription device_description;
+};
+
+class SortRewriterTotalOrderPairTest
+    : public SortRewriterTestBase,
+      public ::testing::WithParamInterface<TotalOrderDeviceTestParam> {};
+
 // Key is operand 0. The result tuple keeps that order, and the key is
 // bitcast back to f32 after the integer sort.
-TEST_F(SortRewriterTest, FloatTotalOrderPairKeyAtOperand0) {
+TEST_P(SortRewriterTotalOrderPairTest, FloatTotalOrderPairKeyAtOperand0) {
   constexpr char kHlo[] = R"(
 HloModule TestModule
 
@@ -411,7 +413,7 @@ ENTRY %main {
 })";
 
   ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
-  SortRewriter pass(TestGpuDeviceInfo::AMDMI210DeviceInfo());
+  SortRewriter pass(GetParam().device_description);
   ASSERT_OK_AND_ASSIGN(bool changed, RunHloPass(&pass, module.get()));
   EXPECT_TRUE(changed);
   const HloInstruction* custom_call = nullptr;
@@ -428,7 +430,7 @@ ENTRY %main {
 }
 
 // Key is operand 1. PairInOperandOrder swaps the tuple back to operand order.
-TEST_F(SortRewriterTest, FloatTotalOrderPairKeyAtOperand1) {
+TEST_P(SortRewriterTotalOrderPairTest, FloatTotalOrderPairKeyAtOperand1) {
   constexpr char kHlo[] = R"(
 HloModule TestModule
 
@@ -448,7 +450,7 @@ ENTRY %main {
 })";
 
   ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
-  SortRewriter pass(TestGpuDeviceInfo::AMDMI210DeviceInfo());
+  SortRewriter pass(GetParam().device_description);
   ASSERT_OK_AND_ASSIGN(bool changed, RunHloPass(&pass, module.get()));
   EXPECT_TRUE(changed);
   const HloInstruction* custom_call = nullptr;
@@ -464,13 +466,21 @@ ENTRY %main {
                              /*value_parameter=*/0);
 }
 
+INSTANTIATE_TEST_SUITE_P(
+    SortRewriterTotalOrderPair, SortRewriterTotalOrderPairTest,
+    ::testing::Values(
+        TotalOrderDeviceTestParam{"H100",
+                                  TestGpuDeviceInfo::H100SXMDeviceInfo()},
+        TotalOrderDeviceTestParam{"AMDMI210",
+                                  TestGpuDeviceInfo::AMDMI210DeviceInfo()}),
+    [](const ::testing::TestParamInfo<TotalOrderDeviceTestParam>& info) {
+      return info.param.name;
+    });
+
 // Random RunAndCompare inputs almost never contain both -0 and +0. The keys
 // interleave -0 and +0, so a sort that treats them as equal keeps the input
 // order and fails in both directions. The distinct values expose the order.
 TEST_F(SortRewriterTest, FloatTotalOrderSpecialValues) {
-  if (!test_runner().HasProperty(HloRunnerPropertyTag::kUsingGpuRocm)) {
-    GTEST_SKIP() << "Total-order float key encoding is only enabled on ROCm.";
-  }
   constexpr char kHloTemplate[] = R"(
 HloModule TestModule
 
@@ -583,6 +593,45 @@ ENTRY %main {
   ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
   EXPECT_FALSE(RunModuleAndPass(module.get()));
 }
+
+class SortRewriterUnsupportedTotalOrderFloatTest
+    : public SortRewriterTestBase,
+      public ::testing::WithParamInterface<PrimitiveType> {};
+
+// Total-order float key encoding maps 8-bit float types with negative zero to
+// S8, which CUB keys-only sort supports, so unsupported float types such as FP8
+// must still be rejected based on their original key type.
+TEST_P(SortRewriterUnsupportedTotalOrderFloatTest,
+       NoRewriteUnsupportedTotalOrderFloatType) {
+  constexpr absl::string_view kHloTemplate = R"(
+HloModule TestModule
+
+%compare {
+  %lhs = $0[] parameter(0)
+  %rhs = $0[] parameter(1)
+  ROOT %lt = pred[] compare(%lhs, %rhs), direction=LT, order=TOTAL
+}
+
+ENTRY %main {
+  %input = $0[1000] parameter(0)
+  ROOT %sort = $0[1000] sort(%input), dimensions={0}, is_stable=true, to_apply=%compare
+})";
+
+  const std::string type =
+      primitive_util::LowercasePrimitiveTypeName(GetParam());
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<VerifiedHloModule> module,
+      ParseAndReturnVerifiedModule(absl::Substitute(kHloTemplate, type)));
+  EXPECT_FALSE(RunModuleAndPass(module.get()));
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    SortRewriterUnsupportedTotalOrderFloat,
+    SortRewriterUnsupportedTotalOrderFloatTest,
+    ::testing::Values(F8E5M2, F8E4M3FN),
+    [](const ::testing::TestParamInfo<PrimitiveType>& info) {
+      return primitive_util::LowercasePrimitiveTypeName(info.param);
+    });
 
 // Comparer must be a simple function.
 TEST_F(SortRewriterTest, NoRewriteComplexComparer) {
@@ -712,7 +761,7 @@ ENTRY %main {
           {TestGpuDeviceInfo::B200SXMDeviceInfo(), {"f16", "0,4096", 1}},
           {TestGpuDeviceInfo::B200SXMDeviceInfo(), {"f64", "0,16384", 1}},
           {TestGpuDeviceInfo::AMDMI210DeviceInfo(), {"f32", "20000,1", 1}},
-      };
+  };
 
   for (const auto& [device_info, shape_case] : cases) {
     const auto& [type, dims, sort_dim] = shape_case;
@@ -1079,8 +1128,8 @@ ENTRY main {
       << module->ToString();
 }
 
-// ROCm sorts total-order float keys as signed integers of the same width.
-// CUDA sorts the float keys directly.
+// Total-order float keys are sorted as signed integers of the same width on
+// all GPU backends so +0.0 and -0.0 stay distinct.
 TEST_P(SortRewriterTest, SortTotalOrder) {
   auto [dtype, direction] = GetParam();
   std::string type_name = primitive_util::LowercasePrimitiveTypeName(dtype);
@@ -1102,12 +1151,8 @@ ENTRY main {
   ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_str));
   EXPECT_TRUE(RunModuleAndPass(module.get())) << module->ToString();
   const PrimitiveType expected_key_type =
-      TestGpuDeviceInfo::CudaOrRocmDeviceInfo()
-              .gpu_compute_capability()
-              .IsRocm()
-          ? primitive_util::SignedIntegralTypeForBitWidth(
-                primitive_util::BitWidth(dtype))
-          : dtype;
+      primitive_util::SignedIntegralTypeForBitWidth(
+          primitive_util::BitWidth(dtype));
   bool found_expected_key = false;
   for (const HloInstruction* inst :
        module->entry_computation()->instructions()) {

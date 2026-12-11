@@ -45,21 +45,16 @@ limitations under the License.
 #include "xla/literal_util.h"
 #include "xla/primitive_util.h"
 #include "xla/service/gpu/cublas_cudnn.h"
-#include "xla/service/pattern_matcher.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/stream_executor/device_description.h"
-#include "xla/tsl/platform/errors.h"
 #include "xla/tsl/platform/logging.h"
-#include "xla/tsl/platform/statusor.h"
 #include "xla/util.h"
 #include "xla/xla_data.pb.h"
 
 namespace xla::gpu {
 namespace {
-
-namespace m = match;
 
 // Floating point numbers can be sorted in two ways:
 // * Default order (aka total order):
@@ -221,10 +216,38 @@ std::optional<SortComputationAnalysis> AnalyzeSortOp(
                                  sort_value_type};
 }
 
+// Returns whether a plain total-order float key must be bit-encoded into a
+// signed integer before radix sorting. Both CUB (ProcessFloatMinusZero) and
+// rocPRIM equate +0.0 and -0.0 on floating-point keys; applying the encoding
+// across all GPU backends (including SYCL/oneDPL, which supports the encoded
+// signed-integer key types) preserves -0.0 < +0.0 uniformly.
+bool ShouldEncodeTotalOrderFloatKey(
+    const SortComputationAnalysis& sort_analysis) {
+  return sort_analysis.sort_order == SortOrderType::kDefaultOrder &&
+         sort_analysis.is_total_order &&
+         primitive_util::HasNegativeZero(sort_analysis.key_type);
+}
+
+// Returns the key type passed to the GPU radix-sort custom call after any
+// total-order float encoding.
+PrimitiveType EffectiveCubKeyType(
+    const SortComputationAnalysis& sort_analysis) {
+  if (ShouldEncodeTotalOrderFloatKey(sort_analysis)) {
+    return primitive_util::SignedIntegralTypeForBitWidth(
+        primitive_util::BitWidth(sort_analysis.key_type));
+  }
+  return sort_analysis.key_type;
+}
+
 // Returns whether the sort operation is supported by CUB.
 bool AreOperandTypesSupportedByCub(
     const SortComputationAnalysis& sort_analysis) {
-  return IsCubSortSupported(sort_analysis.key_type, sort_analysis.value_type);
+  if (!IsCubSortSupported(sort_analysis.key_type, sort_analysis.value_type)) {
+    return false;
+  }
+  PrimitiveType effective_key_type = EffectiveCubKeyType(sort_analysis);
+  return effective_key_type == sort_analysis.key_type ||
+         IsCubSortSupported(effective_key_type, sort_analysis.value_type);
 }
 
 // Build the sort result in operand order. The radix sort stores the key first,
@@ -665,8 +688,9 @@ bool IsCubCompatibleSort(const se::DeviceDescription& device_description,
     if (const auto* cuda_cc = device_description.gpu_compute_capability()
                                   .cuda_compute_capability()) {
       absl::StatusOr<int64_t> max_segment_size =
-          MaxCudaCubSortSegmentedSegmentSize(*cuda_cc, sort_analysis->key_type,
-                                             sort_analysis->value_type);
+          MaxCudaCubSortSegmentedSegmentSize(
+              *cuda_cc, EffectiveCubKeyType(*sort_analysis),
+              sort_analysis->value_type);
       if (!max_segment_size.ok() || segment_size > *max_segment_size) {
         VLOG(2) << "Batched CUDA CUB sort segment size (" << segment_size
                 << ") exceeds planner limit ("
@@ -799,17 +823,12 @@ absl::StatusOr<bool> SortRewriter::RunOnInstruction(
     values = packed.second;
   }
 
-  // rocprim's float radix sort equates +0 and -0. On ROCm, convert a plain
-  // total-order float key to signed-integer order, sort that key, then
-  // convert the sorted keys back.
-  bool encode_total_order = false;
-  PrimitiveType original_key_type = keys->shape().element_type();
-  // kDefaultOrder is any plain compare. is_total_order selects order=TOTAL.
-  if (device_description_.gpu_compute_capability().IsRocm() &&
-      primitive_util::HasNegativeZero(original_key_type) &&
-      sort_analysis.sort_order == SortOrderType::kDefaultOrder &&
-      sort_analysis.is_total_order) {
-    encode_total_order = true;
+  // Both CUB (ProcessFloatMinusZero) and rocPRIM equate +0.0 and -0.0 in float
+  // radix sort. Convert plain total-order float keys to signed-integer order
+  // across all GPU backends (including SYCL/oneDPL), sort, then convert back.
+  const bool encode_total_order = ShouldEncodeTotalOrderFloatKey(sort_analysis);
+  const PrimitiveType original_key_type = keys->shape().element_type();
+  if (encode_total_order) {
     keys = OrderedIntegralFromFloat(sort_op, keys);
   }
 

@@ -13,9 +13,12 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
+#include <limits>
 #include <memory>
 #include <string>
 #include <tuple>
+#include <utility>
+#include <vector>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
@@ -24,17 +27,27 @@ limitations under the License.
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "absl/strings/substitute.h"
+#include "absl/types/span.h"
+#include "Eigen/Core"
 #include "xla/backends/gpu/hlo/transforms/sort_rewriter.h"
 #include "xla/backends/gpu/tests/hlo_pjrt_gpu_test_base.h"
+#include "xla/bit_cast.h"
 #include "xla/error_spec.h"
 #include "xla/hlo/ir/hlo_module.h"
+#include "xla/hlo/testlib/verified_hlo_module.h"
+#include "xla/literal.h"
+#include "xla/literal_util.h"
 #include "xla/primitive_util.h"
 #include "xla/tests/hlo_interpreter_reference_mixin.h"
+#include "xla/types.h"
+#include "xla/util.h"
 #include "xla/xla_data.pb.h"
 
 namespace xla {
 namespace gpu {
 namespace {
+
+using ::testing::ElementsAre;
 
 constexpr int kTestDataSize = 10000;
 
@@ -132,31 +145,180 @@ ENTRY main {
   EXPECT_TRUE(RunAndCompare(kHlo, ErrorSpec{0, 0}));
 }
 
-// Verify that Cub Device Radix sort honors XLA's total order semantics:
-// -NaN < -Inf < -Finite < -0 < +0 < +Finite < +Inf < +NaN
-// https://openxla.org/xla/operation_semantics#element-wise_comparison_operations
-//
-// Starting with release 1.12.0, Cub Device Radix sort treats +0.0 and -0.0
-// equivalently. See https://github.com/NVIDIA/cub/releases/tag/1.12.0
-// This test may break when upgrading to a newer version of Cub.
-TEST_F(CubSortKeysTest, CompareToReferenceTotalOrderLt) {
-  constexpr char kHlo[] = R"(
+template <typename FloatT>
+constexpr UnsignedIntegerTypeForSizeType<sizeof(FloatT)> kFloatSignBit =
+    UnsignedIntegerTypeForSizeType<sizeof(FloatT)>{1}
+    << (sizeof(FloatT) * 8 - 1);
+
+template <typename FloatT>
+bool HasNegativeSignBit(FloatT value) {
+  return (BitCast<UnsignedIntegerTypeForSizeType<sizeof(FloatT)>>(value) &
+          kFloatSignBit<FloatT>) != 0;
+}
+
+std::string MakeTotalOrderKeysHlo(PrimitiveType type,
+                                  absl::string_view direction) {
+  constexpr absl::string_view kHloTpl = R"(
 compare {
-  lhs = f32[] parameter(0)
-  rhs = f32[] parameter(1)
-  ROOT comp = pred[] compare(lhs, rhs), direction=LT, order=TOTAL
+  lhs = $0[] parameter(0)
+  rhs = $0[] parameter(1)
+  ROOT comp = pred[] compare(lhs, rhs), direction=$1, order=TOTAL
 }
 
 ENTRY main {
-  p = f32[8] parameter(0)
-  nans_and_zeros = f32[8] constant({nan, -nan, nan, -nan, 0.0, -0.0, 0.0, -0.0})
-  values = f32[16] concatenate(p, nans_and_zeros), dimensions={0}
-  ROOT sort = f32[16] sort(values), dimensions={0}, is_stable=true, to_apply=compare
+  p = $0[8] parameter(0)
+  nans_and_zeros = $0[8] constant({nan, -nan, nan, -nan, 0.0, -0.0, 0.0, -0.0})
+  values = $0[16] concatenate(p, nans_and_zeros), dimensions={0}
+  ROOT sort = $0[16] sort(values), dimensions={0}, is_stable=true, to_apply=compare
 })";
-  ASSERT_OK_AND_ASSIGN(bool rewritten, IsRewrittenToUseCubSort(kHlo));
-  EXPECT_TRUE(rewritten);
+  return absl::Substitute(
+      kHloTpl, primitive_util::LowercasePrimitiveTypeName(type), direction);
+}
 
-  EXPECT_TRUE(RunAndCompare(kHlo, ErrorSpec{0, 0}));
+template <typename FloatT>
+Literal MakeTotalOrderDeterministicInput() {
+  using UintT = UnsignedIntegerTypeForSizeType<sizeof(FloatT)>;
+  const FloatT pos_inf = std::numeric_limits<FloatT>::infinity();
+  const FloatT neg_inf = BitCast<FloatT>(
+      static_cast<UintT>(BitCast<UintT>(pos_inf) | kFloatSignBit<FloatT>));
+  const FloatT pos_zero = BitCast<FloatT>(UintT{0});
+  const FloatT neg_zero = BitCast<FloatT>(kFloatSignBit<FloatT>);
+  return LiteralUtil::CreateR1<FloatT>(
+      {pos_inf, static_cast<FloatT>(1.0f), static_cast<FloatT>(-1.0f), neg_inf,
+       pos_zero, neg_zero, static_cast<FloatT>(2.0f),
+       static_cast<FloatT>(-2.0f)});
+}
+
+// Verify that CUB-rewritten sorts honor XLA's total order semantics:
+// -NaN < -Inf < -Finite < -0 < +0 < +Finite < +Inf < +NaN
+// https://openxla.org/xla/operation_semantics#element-wise_comparison_operations
+//
+// CUB Device Radix sort treats +0.0 and -0.0 equivalently (since CUB 1.12.0),
+// so SortRewriter encodes total-order float keys as signed integers to keep
+// -0.0 ordered before +0.0.
+template <typename T>
+class CubSortTotalOrderFloatKeysTest : public CubSortTestBase {
+ protected:
+  absl::StatusOr<Literal> ExecuteDeterministicTotalOrderSort(
+      absl::string_view hlo) {
+    const Literal input = MakeTotalOrderDeterministicInput<T>();
+    ABSL_ASSIGN_OR_RETURN(std::unique_ptr<VerifiedHloModule> module,
+                     ParseAndReturnVerifiedModule(hlo));
+    return Execute(std::move(module), {&input});
+  }
+};
+
+using CubSortTotalOrderFloatTypes =
+    ::testing::Types<half, bfloat16, float, double>;
+
+struct FloatTypeNames {
+  template <typename T>
+  static std::string GetName(int) {
+    return primitive_util::LowercasePrimitiveTypeName(
+        primitive_util::NativeToPrimitiveType<T>());
+  }
+};
+
+TYPED_TEST_SUITE(CubSortTotalOrderFloatKeysTest, CubSortTotalOrderFloatTypes,
+                 FloatTypeNames);
+
+TYPED_TEST(CubSortTotalOrderFloatKeysTest, CompareToReferenceTotalOrderLt) {
+  using FloatT = TypeParam;
+  using UintT = UnsignedIntegerTypeForSizeType<sizeof(FloatT)>;
+  const std::string hlo = MakeTotalOrderKeysHlo(
+      primitive_util::NativeToPrimitiveType<FloatT>(), "LT");
+
+  ASSERT_OK_AND_ASSIGN(bool rewritten, this->IsRewrittenToUseCubSort(hlo));
+  EXPECT_TRUE(rewritten);
+  EXPECT_TRUE(this->RunAndCompare(hlo, ErrorSpec{0, 0}));
+
+  // RunAndCompare with ErrorSpec{0, 0} treats +0.0 and -0.0 as equal, so also
+  // execute with a deterministic input and verify the exact bit-level ordering
+  // of -0.0 before +0.0 and signed NaNs/Infs.
+  ASSERT_OK_AND_ASSIGN(Literal result,
+                       this->ExecuteDeterministicTotalOrderSort(hlo));
+
+  // Input concatenates MakeTotalOrderDeterministicInput (+-Inf, +-2, +-1, +-0)
+  // with nans_and_zeros (2x +NaN, 2x -NaN, 2x +0.0, 2x -0.0): 16 elements,
+  // yielding 2x -NaN, 12 non-NaNs (including 3x -0.0 then 3x +0.0), 2x +NaN.
+  const absl::Span<const FloatT> sorted = result.data<FloatT>();
+  ASSERT_EQ(sorted.size(), 16);
+  EXPECT_TRUE(Eigen::numext::isnan(sorted[0]));
+  EXPECT_TRUE(HasNegativeSignBit(sorted[0]));
+  EXPECT_TRUE(Eigen::numext::isnan(sorted[1]));
+  EXPECT_TRUE(HasNegativeSignBit(sorted[1]));
+
+  const UintT pos_inf_bits =
+      BitCast<UintT>(std::numeric_limits<FloatT>::infinity());
+  const UintT neg_inf_bits =
+      static_cast<UintT>(pos_inf_bits | kFloatSignBit<FloatT>);
+  constexpr UintT kNegZeroBits = kFloatSignBit<FloatT>;
+  constexpr UintT kPosZeroBits = 0;
+  std::vector<UintT> non_nan_bits;
+  non_nan_bits.reserve(12);
+  for (int i = 2; i <= 13; ++i) {
+    non_nan_bits.push_back(BitCast<UintT>(sorted[i]));
+  }
+  EXPECT_THAT(
+      non_nan_bits,
+      ElementsAre(neg_inf_bits, BitCast<UintT>(static_cast<FloatT>(-2.0f)),
+                  BitCast<UintT>(static_cast<FloatT>(-1.0f)), kNegZeroBits,
+                  kNegZeroBits, kNegZeroBits, kPosZeroBits, kPosZeroBits,
+                  kPosZeroBits, BitCast<UintT>(static_cast<FloatT>(1.0f)),
+                  BitCast<UintT>(static_cast<FloatT>(2.0f)), pos_inf_bits));
+
+  EXPECT_TRUE(Eigen::numext::isnan(sorted[14]));
+  EXPECT_FALSE(HasNegativeSignBit(sorted[14]));
+  EXPECT_TRUE(Eigen::numext::isnan(sorted[15]));
+  EXPECT_FALSE(HasNegativeSignBit(sorted[15]));
+}
+
+TYPED_TEST(CubSortTotalOrderFloatKeysTest, CompareToReferenceTotalOrderGt) {
+  using FloatT = TypeParam;
+  using UintT = UnsignedIntegerTypeForSizeType<sizeof(FloatT)>;
+  const std::string hlo = MakeTotalOrderKeysHlo(
+      primitive_util::NativeToPrimitiveType<FloatT>(), "GT");
+
+  ASSERT_OK_AND_ASSIGN(bool rewritten, this->IsRewrittenToUseCubSort(hlo));
+  EXPECT_TRUE(rewritten);
+  EXPECT_TRUE(this->RunAndCompare(hlo, ErrorSpec{0, 0}));
+
+  ASSERT_OK_AND_ASSIGN(Literal result,
+                       this->ExecuteDeterministicTotalOrderSort(hlo));
+
+  // Concatenating MakeTotalOrderDeterministicInput with nans_and_zeros yields
+  // 16 elements in descending order: 2x +NaN, 12 non-NaNs (including 3x +0.0
+  // then 3x -0.0), and 2x -NaN.
+  const absl::Span<const FloatT> sorted = result.data<FloatT>();
+  ASSERT_EQ(sorted.size(), 16);
+  EXPECT_TRUE(Eigen::numext::isnan(sorted[0]));
+  EXPECT_FALSE(HasNegativeSignBit(sorted[0]));
+  EXPECT_TRUE(Eigen::numext::isnan(sorted[1]));
+  EXPECT_FALSE(HasNegativeSignBit(sorted[1]));
+
+  const UintT pos_inf_bits =
+      BitCast<UintT>(std::numeric_limits<FloatT>::infinity());
+  const UintT neg_inf_bits =
+      static_cast<UintT>(pos_inf_bits | kFloatSignBit<FloatT>);
+  constexpr UintT kNegZeroBits = kFloatSignBit<FloatT>;
+  constexpr UintT kPosZeroBits = 0;
+  std::vector<UintT> non_nan_bits;
+  non_nan_bits.reserve(12);
+  for (int i = 2; i <= 13; ++i) {
+    non_nan_bits.push_back(BitCast<UintT>(sorted[i]));
+  }
+  EXPECT_THAT(
+      non_nan_bits,
+      ElementsAre(pos_inf_bits, BitCast<UintT>(static_cast<FloatT>(2.0f)),
+                  BitCast<UintT>(static_cast<FloatT>(1.0f)), kPosZeroBits,
+                  kPosZeroBits, kPosZeroBits, kNegZeroBits, kNegZeroBits,
+                  kNegZeroBits, BitCast<UintT>(static_cast<FloatT>(-1.0f)),
+                  BitCast<UintT>(static_cast<FloatT>(-2.0f)), neg_inf_bits));
+
+  EXPECT_TRUE(Eigen::numext::isnan(sorted[14]));
+  EXPECT_TRUE(HasNegativeSignBit(sorted[14]));
+  EXPECT_TRUE(Eigen::numext::isnan(sorted[15]));
+  EXPECT_TRUE(HasNegativeSignBit(sorted[15]));
 }
 
 // This test verifies an issue where sort was launched on the wrong stream,

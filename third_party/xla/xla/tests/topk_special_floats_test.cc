@@ -13,19 +13,25 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
+#include <cmath>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
 
-#include "xla/tests/xla_test_backend_predicates.h"
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include "absl/base/casts.h"
+#include "absl/status/status.h"
+#include "absl/status/status_matchers.h"
 #include "absl/strings/str_format.h"
 #include "xla/array2d.h"
 #include "xla/error_spec.h"
+#include "xla/hlo/testlib/verified_hlo_module.h"
 #include "xla/literal.h"
 #include "xla/literal_util.h"
+#include "xla/shape.h"
 #include "xla/tests/hlo_interpreter_reference_mixin.h"
 #include "xla/tests/hlo_test_base.h"
 #include "xla/tests/literal_test_util.h"
@@ -35,90 +41,98 @@ limitations under the License.
 namespace xla {
 namespace {
 
+using ::absl_testing::IsOk;
 using TopkTest = HloInterpreterReferenceMixin<HloTestBase>;
 
-TEST_F(TopkTest, TopKWithSpecialFloats) {
-  // Regression test for TopK TotalOrder with special float values
-  // (NaN, +-Inf, +-0).
-  float neg_qnan0 = absl::bit_cast<float>(0xFFC00000u);
-  float neg_qnan1 = absl::bit_cast<float>(0xFFE00000u);
-  float neg_qnan2 = absl::bit_cast<float>(0xFFE00001u);
-  float neg_smallest_qnan = absl::bit_cast<float>(0xFFFFFFFFu);
-  float pos_qnan0 = absl::bit_cast<float>(0x7FC00000u);
-  float pos_qnan1 = absl::bit_cast<float>(0x7FE00000u);
-  float pos_qnan2 = absl::bit_cast<float>(0x7FE00001u);
+struct SpecialFloatData {
+  float fill_value;
+  std::vector<float> input_row_start;
+  std::vector<float> expected_values_start;
+  std::vector<int32_t> expected_indices_start;
+};
 
-  float pos_inf = absl::bit_cast<float>(0x7F800000u);
-  float neg_inf = absl::bit_cast<float>(0xFF800000u);
-  float pos_zero = absl::bit_cast<float>(0x00000000u);
-  float neg_zero = absl::bit_cast<float>(0x80000000u);
+SpecialFloatData GetSpecialFloatData() {
+  const float neg_qnan0 = absl::bit_cast<float>(0xFFC00000u);
+  const float neg_qnan1 = absl::bit_cast<float>(0xFFE00000u);
+  const float neg_qnan2 = absl::bit_cast<float>(0xFFE00001u);
+  const float neg_smallest_qnan = absl::bit_cast<float>(0xFFFFFFFFu);
+  const float pos_qnan0 = absl::bit_cast<float>(0x7FC00000u);
+  const float pos_qnan1 = absl::bit_cast<float>(0x7FE00000u);
+  const float pos_qnan2 = absl::bit_cast<float>(0x7FE00001u);
 
-  float pos_dnrm_1e38 = absl::bit_cast<float>(0x00700000u);  // 1.028e-38
-  float pos_dnrm_1e40 = absl::bit_cast<float>(0x00020000u);  // 1.836e-40
-  float neg_dnrm_1e39 = absl::bit_cast<float>(0x80100000u);  // -1.469e-39
-  float neg_dnrm_9e41 = absl::bit_cast<float>(0x80010000u);  // -9.183e-41
+  const float pos_inf = absl::bit_cast<float>(0x7F800000u);
+  const float neg_inf = absl::bit_cast<float>(0xFF800000u);
+  const float pos_zero = absl::bit_cast<float>(0x00000000u);
+  const float neg_zero = absl::bit_cast<float>(0x80000000u);
 
-  float pos_64_5 = absl::bit_cast<float>(0x42810000u);
-  float pos_0_0125 = absl::bit_cast<float>(0x3C4d0000u);
-  float neg_64_5 = absl::bit_cast<float>(0xC2810000u);
+  const float pos_dnrm_1e38 = absl::bit_cast<float>(0x00700000u);  // 1.028e-38
+  const float pos_dnrm_1e40 = absl::bit_cast<float>(0x00020000u);  // 1.836e-40
+  const float neg_dnrm_1e39 = absl::bit_cast<float>(0x80100000u);  // -1.469e-39
+  const float neg_dnrm_9e41 = absl::bit_cast<float>(0x80010000u);  // -9.183e-41
 
-  std::vector<float> input_row_start = {
-      neg_inf,    pos_inf,       neg_dnrm_1e39, pos_zero,      pos_qnan0,
-      pos_qnan2,  neg_zero,      neg_64_5,      pos_inf,       neg_qnan0,
-      neg_qnan2,  neg_64_5,      neg_zero,      pos_dnrm_1e40, neg_dnrm_9e41,
-      neg_qnan1,  pos_zero,      neg_inf,       pos_64_5,      pos_qnan1,
-      pos_0_0125, pos_dnrm_1e38, neg_dnrm_1e39, pos_dnrm_1e40, neg_dnrm_9e41};
+  const float pos_64_5 = absl::bit_cast<float>(0x42810000u);
+  const float pos_0_0125 = absl::bit_cast<float>(0x3C4d0000u);
+  const float neg_64_5 = absl::bit_cast<float>(0xC2810000u);
 
-  std::vector<float> expected_values_64 = {
-      pos_qnan2,         pos_qnan1,         pos_qnan0,
-      pos_inf,           pos_inf,           pos_64_5,
-      pos_0_0125,        pos_dnrm_1e38,     pos_dnrm_1e40,
-      pos_dnrm_1e40,     pos_zero,          pos_zero,
-      neg_zero,          neg_zero,          neg_dnrm_9e41,
-      neg_dnrm_9e41,     neg_dnrm_1e39,     neg_dnrm_1e39,
-      neg_64_5,          neg_64_5,          neg_inf,
-      neg_inf,           neg_qnan0,         neg_qnan1,
-      neg_qnan2,         neg_smallest_qnan, neg_smallest_qnan,
-      neg_smallest_qnan, neg_smallest_qnan, neg_smallest_qnan,
-      neg_smallest_qnan, neg_smallest_qnan, neg_smallest_qnan,
-      neg_smallest_qnan, neg_smallest_qnan, neg_smallest_qnan,
-      neg_smallest_qnan, neg_smallest_qnan, neg_smallest_qnan,
-      neg_smallest_qnan, neg_smallest_qnan, neg_smallest_qnan,
-      neg_smallest_qnan, neg_smallest_qnan, neg_smallest_qnan,
-      neg_smallest_qnan, neg_smallest_qnan, neg_smallest_qnan,
-      neg_smallest_qnan, neg_smallest_qnan, neg_smallest_qnan,
-      neg_smallest_qnan, neg_smallest_qnan, neg_smallest_qnan,
-      neg_smallest_qnan, neg_smallest_qnan, neg_smallest_qnan,
-      neg_smallest_qnan, neg_smallest_qnan, neg_smallest_qnan,
-      neg_smallest_qnan, neg_smallest_qnan, neg_smallest_qnan,
-      neg_smallest_qnan};
+  return SpecialFloatData{
+      /*fill_value=*/neg_smallest_qnan,
+      /*input_row_start=*/
+      {neg_inf,    pos_inf,       neg_dnrm_1e39, pos_zero,      pos_qnan0,
+       pos_qnan2,  neg_zero,      neg_64_5,      pos_inf,       neg_qnan0,
+       neg_qnan2,  neg_64_5,      neg_zero,      pos_dnrm_1e40, neg_dnrm_9e41,
+       neg_qnan1,  pos_zero,      neg_inf,       pos_64_5,      pos_qnan1,
+       pos_0_0125, pos_dnrm_1e38, neg_dnrm_1e39, pos_dnrm_1e40, neg_dnrm_9e41},
+      /*expected_values_start=*/
+      {pos_qnan2,     pos_qnan1,     pos_qnan0,     pos_inf,
+       pos_inf,       pos_64_5,      pos_0_0125,    pos_dnrm_1e38,
+       pos_dnrm_1e40, pos_dnrm_1e40, pos_zero,      pos_zero,
+       neg_zero,      neg_zero,      neg_dnrm_9e41, neg_dnrm_9e41,
+       neg_dnrm_1e39, neg_dnrm_1e39, neg_64_5,      neg_64_5,
+       neg_inf,       neg_inf,       neg_qnan0,     neg_qnan1,
+       neg_qnan2},
+      /*expected_indices_start=*/
+      {5,  19, 4,  1, 8,  18, 20, 21, 13, 23, 3,  16, 6,
+       12, 14, 24, 2, 22, 7,  11, 0,  17, 9,  15, 10},
+  };
+}
 
-  std::vector<int32_t> expected_indices_64 = {
-      5,  19, 4,  1,  8,  18, 20, 21, 13, 23, 3,  16, 6,  12, 14, 24,
-      2,  22, 7,  11, 0,  17, 9,  15, 10, 25, 26, 27, 28, 29, 30, 31,
-      32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
-      48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63};
+Literal BuildSpecialFloatInput(const SpecialFloatData& data, int batch, int n) {
+  Array2D<float> input(batch, n, data.fill_value);
+  const int num_special = static_cast<int>(data.input_row_start.size());
+  for (int b = 0; b < batch; ++b) {
+    for (int i = 0; i < num_special; ++i) {
+      input(b, i) = data.input_row_start[i];
+    }
+  }
+  return LiteralUtil::CreateR2FromArray2D<float>(input);
+}
 
-  for (int batch : {1, 8}) {
-    for (int n : {512, 1024, 4096, 32768, 65536 + 4096}) {
-      Array2D<float> input(batch, n, neg_smallest_qnan);
-      for (int i = 0; i < input_row_start.size(); ++i) {
-        for (int j = 0; j < batch; ++j) {
-          input(j, i) = input_row_start[i];
-        }
+Literal BuildSpecialFloatExpected(const SpecialFloatData& data, int batch,
+                                  int k) {
+  const int num_special = static_cast<int>(data.expected_values_start.size());
+  Array2D<float> expected_vals_arr(batch, k, data.fill_value);
+  Array2D<int32_t> expected_idxs_arr(batch, k);
+  for (int b = 0; b < batch; ++b) {
+    for (int j = 0; j < k; ++j) {
+      if (j < num_special) {
+        expected_vals_arr(b, j) = data.expected_values_start[j];
+        expected_idxs_arr(b, j) = data.expected_indices_start[j];
+      } else {
+        expected_idxs_arr(b, j) = j;
       }
+    }
+  }
+  Literal expected_vals_literal =
+      LiteralUtil::CreateR2FromArray2D<float>(expected_vals_arr);
+  Literal expected_idxs_literal =
+      LiteralUtil::CreateR2FromArray2D<int32_t>(expected_idxs_arr);
+  return LiteralUtil::MakeTuple(
+      {&expected_vals_literal, &expected_idxs_literal});
+}
 
-      auto literal = LiteralUtil::CreateR2FromArray2D<float>(input);
-
-      for (int k : {2, 4, 8, 16, 32, 64}) {
-        // CUB radix sort mis-orders +0 and -0 (b/572311831). Skip those
-        // shapes on GPU. amdgpu runs them.
-        if (test::DeviceTypeIs(test::kGpu) && !test::DeviceIs("amdgpu") &&
-            batch == 1 && n >= 4096 && k > 16) {
-          continue;
-        }
-        const auto hlo_text_module = absl::StrFormat(
-            R"(
+std::string BuildFloatTopkHlo(int batch, int n, int k) {
+  return absl::StrFormat(
+      R"(
       HloModule topk
 
       ENTRY TopK {
@@ -126,35 +140,134 @@ TEST_F(TopkTest, TopKWithSpecialFloats) {
         ROOT topk = (f32[%d,%d]{1,0}, s32[%d,%d]{1,0}) topk(x), k=%d, largest=true
       }
     )",
-            batch, n, batch, k, batch, k, k);
+      batch, n, batch, k, batch, k, k);
+}
 
-        ASSERT_OK_AND_ASSIGN(auto module,
-                             ParseAndReturnVerifiedModule(hlo_text_module));
-
-        Array2D<float> expected_vals_arr(batch, k);
-        Array2D<int32_t> expected_idxs_arr(batch, k);
-        for (int i = 0; i < batch; ++i) {
-          for (int j = 0; j < k; ++j) {
-            expected_vals_arr(i, j) = expected_values_64[j];
-            expected_idxs_arr(i, j) = expected_indices_64[j];
-          }
+// Verifies exact bit representation for non-NaN TopK output values (such as
+// +0.0 vs -0.0) and sign bits for NaN outputs, which LiteralTestUtil::Near
+// treats as equivalent under ErrorSpec{0, 0}.
+absl::Status VerifySpecialFloatBits(const Literal& expected_tuple,
+                                    const Literal& actual_tuple) {
+  if (!expected_tuple.shape().IsTuple() ||
+      expected_tuple.shape().tuple_shapes().size() != 2) {
+    return absl::InvalidArgumentError(
+        absl::StrFormat("Expected 2-element expected tuple, got %s",
+                        expected_tuple.shape().ToString()));
+  }
+  if (!actual_tuple.shape().IsTuple() ||
+      actual_tuple.shape().tuple_shapes().size() != 2) {
+    return absl::InvalidArgumentError(
+        absl::StrFormat("Expected 2-element actual tuple, got %s",
+                        actual_tuple.shape().ToString()));
+  }
+  const Shape& expected_vals_shape = expected_tuple.shape().tuple_shapes(0);
+  const Shape& actual_vals_shape = actual_tuple.shape().tuple_shapes(0);
+  if (expected_vals_shape.dimensions().size() != 2 ||
+      actual_vals_shape.element_type() != expected_vals_shape.element_type() ||
+      actual_vals_shape.dimensions() != expected_vals_shape.dimensions()) {
+    return absl::InvalidArgumentError(absl::StrFormat(
+        "Unexpected values shape %s, expected 2D shape %s",
+        actual_vals_shape.ToString(), expected_vals_shape.ToString()));
+  }
+  for (int64_t b = 0; b < expected_vals_shape.dimensions(0); ++b) {
+    for (int64_t j = 0; j < expected_vals_shape.dimensions(1); ++j) {
+      const float actual = actual_tuple.Get<float>({b, j}, {0});
+      const float expected = expected_tuple.Get<float>({b, j}, {0});
+      if (std::isnan(expected)) {
+        if (!std::isnan(actual) ||
+            std::signbit(actual) != std::signbit(expected)) {
+          return absl::InvalidArgumentError(absl::StrFormat(
+              "NaN/sign mismatch at (%d, %d): got 0x%08x, expected 0x%08x", b,
+              j, absl::bit_cast<uint32_t>(actual),
+              absl::bit_cast<uint32_t>(expected)));
         }
+      } else if (absl::bit_cast<uint32_t>(actual) !=
+                 absl::bit_cast<uint32_t>(expected)) {
+        return absl::InvalidArgumentError(absl::StrFormat(
+            "Bit mismatch at (%d, %d): got 0x%08x, expected 0x%08x", b, j,
+            absl::bit_cast<uint32_t>(actual),
+            absl::bit_cast<uint32_t>(expected)));
+      }
+    }
+  }
+  return absl::OkStatus();
+}
 
-        auto expected_vals_literal =
-            LiteralUtil::CreateR2FromArray2D<float>(expected_vals_arr);
-        auto expected_idxs_literal =
-            LiteralUtil::CreateR2FromArray2D<int32_t>(expected_idxs_arr);
-        auto expected_tuple = LiteralUtil::MakeTuple(
-            {&expected_vals_literal, &expected_idxs_literal});
+TEST_F(TopkTest, TopKWithSpecialFloats) {
+  // Regression test for TopK TotalOrder with special float values
+  // (NaN, +-Inf, +-0).
+  const SpecialFloatData data = GetSpecialFloatData();
+
+  for (int batch : {1, 8}) {
+    for (int n : {512, 1024, 4096, 32768, 65536 + 4096}) {
+      Literal literal = BuildSpecialFloatInput(data, batch, n);
+
+      for (int k : {2, 4, 8, 16, 32, 64}) {
+        SCOPED_TRACE(absl::StrFormat("batch=%d n=%d k=%d", batch, n, k));
+        ASSERT_OK_AND_ASSIGN(
+            std::unique_ptr<VerifiedHloModule> module,
+            ParseAndReturnVerifiedModule(BuildFloatTopkHlo(batch, n, k)));
+        Literal expected_tuple = BuildSpecialFloatExpected(data, batch, k);
 
         ASSERT_OK_AND_ASSIGN(Literal actual_tuple,
                              Execute(std::move(module), {&literal}));
         EXPECT_TRUE(LiteralTestUtil::Near(expected_tuple, actual_tuple,
                                           xla::ErrorSpec{0, 0}));
+        EXPECT_THAT(VerifySpecialFloatBits(expected_tuple, actual_tuple),
+                    IsOk());
       }
     }
   }
 }
+
+struct TopkShape {
+  int batch;
+  int n;
+  int k;
+};
+
+std::string TopkShapeTestName(const ::testing::TestParamInfo<TopkShape>& info) {
+  return absl::StrFormat("b%d_n%d_k%d", info.param.batch, info.param.n,
+                         info.param.k);
+}
+
+class TopkSpecialFloatsCubSortTest
+    : public TopkTest,
+      public ::testing::WithParamInterface<TopkShape> {};
+
+// Regression test for https://github.com/openxla/xla/issues/50426: f32 TopK
+// shapes that bypass RAFT select_k and lower through TopkDecomposer +
+// SortRewriter to cub_sort_pairs on NVIDIA GPUs (n >= 4096 on B200, n > 22000
+// on H100, n > 32768 on A100, and batched segmented sort for batch=97,
+// n=12288).
+TEST_P(TopkSpecialFloatsCubSortTest, TopKWithSpecialFloatsCubSort) {
+  const TopkShape& shape = GetParam();
+  const SpecialFloatData data = GetSpecialFloatData();
+  const int num_special = static_cast<int>(data.input_row_start.size());
+  ASSERT_GE(shape.k, num_special);
+  ASSERT_GE(shape.n, shape.k);
+
+  Literal literal = BuildSpecialFloatInput(data, shape.batch, shape.n);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(
+                           BuildFloatTopkHlo(shape.batch, shape.n, shape.k)));
+  Literal expected_tuple =
+      BuildSpecialFloatExpected(data, shape.batch, shape.k);
+
+  ASSERT_OK_AND_ASSIGN(Literal actual_tuple,
+                       Execute(std::move(module), {&literal}));
+  EXPECT_TRUE(LiteralTestUtil::Near(expected_tuple, actual_tuple,
+                                    xla::ErrorSpec{0, 0}));
+  EXPECT_THAT(VerifySpecialFloatBits(expected_tuple, actual_tuple), IsOk());
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    TopkSpecialFloatsCubSort, TopkSpecialFloatsCubSortTest,
+    ::testing::Values(TopkShape{/*batch=*/1, /*n=*/4096, /*k=*/128},
+                      TopkShape{/*batch=*/1, /*n=*/32768, /*k=*/128},
+                      TopkShape{/*batch=*/1, /*n=*/65536, /*k=*/128},
+                      TopkShape{/*batch=*/97, /*n=*/12288, /*k=*/128}),
+    TopkShapeTestName);
 
 bfloat16 ToBfloat16(uint16_t x) { return absl::bit_cast<bfloat16>(x); }
 
@@ -308,12 +421,6 @@ TEST_F(TopkTest, TopKWithSpecialBFloat16) {
   }
 }
 
-struct TopkShape {
-  int batch;
-  int n;
-  int k;
-};
-
 class TopkSpecialBFloat16Test
     : public TopkTest,
       public ::testing::WithParamInterface<TopkShape> {};
@@ -363,11 +470,6 @@ TEST_P(TopkSpecialBFloat16Test, SpecialBFloat16Values) {
         absl::bit_cast<uint16_t>(actual_tuple.Get<bfloat16>({row, 2}, {0})),
         uint16_t{0x8000u});
   }
-}
-
-std::string TopkShapeTestName(const ::testing::TestParamInfo<TopkShape>& info) {
-  return absl::StrFormat("b%d_n%d_k%d", info.param.batch, info.param.n,
-                         info.param.k);
 }
 
 INSTANTIATE_TEST_SUITE_P(
