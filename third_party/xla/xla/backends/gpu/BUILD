@@ -99,6 +99,7 @@ cc_library(
         "//xla/backends/gpu/hlo:gpu_pipeline",
         "//xla/backends/gpu/hlo:gpu_pipeline_passes",  # keep -- buildcleaner: keep: links HloPassRegistry factories
         "//xla/backends/gpu/hlo/analysis:alias_info",
+        "//xla/backends/gpu/hlo/analysis:gpu_memory_space_assignment",
         "//xla/backends/gpu/hlo/analysis:reduction_utils",
         "//xla/backends/gpu/hlo/transforms:add_tracking_suffix_to_instruction_names",
         "//xla/backends/gpu/hlo/transforms:algebraic_simplifier",
@@ -340,7 +341,6 @@ cc_library(
         "//xla/service/gpu:dense_data_intermediate",
         "//xla/service/gpu:gpu_executable_proto_cc",
         "//xla/service/gpu:gpu_float_support",
-        "//xla/service/gpu:gpu_memory_space_assignment",
         "//xla/service/gpu:ir_emission_utils",
         "//xla/service/llvm_ir:error_handler",
         "//xla/service/llvm_ir:llvm_command_line_options",

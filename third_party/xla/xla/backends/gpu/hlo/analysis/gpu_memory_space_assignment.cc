@@ -13,7 +13,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "xla/service/gpu/gpu_memory_space_assignment.h"
+#include "xla/backends/gpu/hlo/analysis/gpu_memory_space_assignment.h"
 
 #include <cstdint>
 #include <optional>
