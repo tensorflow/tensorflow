@@ -3122,5 +3122,96 @@ TEST(HloModuleTest, MakeComputationPostOrderDfsSingleInstructionNestedCallee) {
                           Property(&HloComputation::name, "main")));
 }
 
+TEST(HloModuleTest, SortComputationsByContentPreservesEqualFingerprintOrder) {
+  // Swapping two small computations of different sizes at the start of post
+  // order must not scramble the relative order of later equal fingerprint
+  // computations (for example repeated transformer layers).
+  auto make_module = [](bool swap_small) {
+    std::string hlo = "HloModule stable_content_sort\n";
+    const std::string small_a = R"hlo(
+      small_a {
+        p = f32[4] parameter(0)
+        a = f32[4] add(p, p)
+        b = f32[4] multiply(a, p)
+        c = f32[4] negate(b)
+        ROOT d = f32[4] abs(c)
+      }
+    )hlo";
+    const std::string small_b = R"hlo(
+      small_b {
+        p = f32[4] parameter(0)
+        ROOT a = f32[4] negate(p)
+      }
+    )hlo";
+    for (int i = 0; i < 32; ++i) {
+      absl::StrAppend(&hlo, "layer_", i, R"hlo( {
+        p = f32[4] parameter(0)
+        n = f32[4] negate(p)
+        ROOT r = f32[4] add(n, p)
+      }
+      )hlo");
+      absl::StrAppend(&hlo, "big_", i, R"hlo( {
+        p = f32[4] parameter(0)
+        a = f32[4] add(p, p)
+        b = f32[4] multiply(a, p)
+        c = f32[4] negate(b)
+        ROOT d = f32[4] abs(c)
+      }
+      )hlo");
+      absl::StrAppend(&hlo, "tiny_", i, R"hlo( {
+        p = f32[4] parameter(0)
+        ROOT r = f32[4] abs(p)
+      }
+      )hlo");
+    }
+    absl::StrAppend(&hlo, small_a, small_b,
+                    "ENTRY main {\n  x = f32[4] parameter(0)\n");
+    if (swap_small) {
+      absl::StrAppend(&hlo, "  c0 = f32[4] call(x), to_apply=small_b\n");
+      absl::StrAppend(&hlo, "  c1 = f32[4] call(c0), to_apply=small_a\n");
+    } else {
+      absl::StrAppend(&hlo, "  c0 = f32[4] call(x), to_apply=small_a\n");
+      absl::StrAppend(&hlo, "  c1 = f32[4] call(c0), to_apply=small_b\n");
+    }
+    std::string cur = "c1";
+    for (int i = 0; i < 32; ++i) {
+      std::string n1 = absl::StrCat("b", i);
+      std::string n2 = absl::StrCat("l", i);
+      std::string n3 = absl::StrCat("t", i);
+      absl::StrAppend(&hlo, "  ", n1, " = f32[4] call(", cur,
+                      "), to_apply=big_", i, "\n");
+      absl::StrAppend(&hlo, "  ", n2, " = f32[4] call(", n1,
+                      "), to_apply=layer_", i, "\n");
+      absl::StrAppend(&hlo, "  ", n3, " = f32[4] call(", n2,
+                      "), to_apply=tiny_", i, "\n");
+      cur = n3;
+    }
+    absl::StrAppend(&hlo, "  ROOT out = f32[4] copy(", cur, ")\n}\n");
+    return ParseAndReturnUnverifiedModule(hlo);
+  };
+
+  auto layer_order = [](const HloModule& module, bool sorted) {
+    std::vector<std::string> names;
+    const auto comps = sorted ? module.MakeComputationSorted()
+                              : module.MakeComputationPostOrder();
+    for (const HloComputation* comp : comps) {
+      if (absl::StartsWith(comp->name(), "layer_")) {
+        names.push_back(std::string(comp->name()));
+      }
+    }
+    return names;
+  };
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> mod_a, make_module(false));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> mod_b, make_module(true));
+  mod_a->mutable_config().set_content_aware_computation_sorting(true);
+  mod_b->mutable_config().set_content_aware_computation_sorting(true);
+  const std::vector<std::string> expected_post_order =
+      layer_order(*mod_a, /*sorted=*/false);
+  ASSERT_EQ(expected_post_order.size(), 32);
+  EXPECT_EQ(layer_order(*mod_a, /*sorted=*/true), expected_post_order);
+  EXPECT_EQ(layer_order(*mod_b, /*sorted=*/true), expected_post_order);
+}
+
 }  // namespace
 }  // namespace xla
