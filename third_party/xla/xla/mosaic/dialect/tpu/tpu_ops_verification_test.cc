@@ -2684,6 +2684,45 @@ TEST_F(TpuOpsVerificationTest, ConvOpSpatialOutputMismatch) {
                                     "expected 6, got 5")));
 }
 
+TEST_F(TpuOpsVerificationTest, ConvOpSpatialExtentOverflow) {
+  constexpr int64_t kMax = std::numeric_limits<int64_t>::max();
+  constexpr int64_t kMin = std::numeric_limits<int64_t>::min();
+  Value lhs = ConstantF32Vector({1, 3, 128}, {1.0f});
+  Value rhs = ConstantF32Vector({3, 128, 128}, {1.0f});
+  Value acc = ConstantF32Vector({1, 1, 128}, {1.0f});
+  auto dnums = ConvDimensionNumbersAttr::get(
+      builder().getContext(),
+      /*input_batch_dimension=*/0, /*input_feature_dimension=*/2,
+      /*input_spatial_dimensions=*/{1},
+      /*kernel_input_feature_dimension=*/1,
+      /*kernel_output_feature_dimension=*/2,
+      /*kernel_spatial_dimensions=*/{0},
+      /*output_batch_dimension=*/0, /*output_feature_dimension=*/2,
+      /*output_spatial_dimensions=*/{1});
+  auto make_conv = [&](int64_t pad_low, int64_t pad_high, int64_t lhs_dil,
+                       int64_t rhs_dil) {
+    return Create<ConvOp>(acc.getType(), lhs, rhs, acc, dnums,
+                          /*window_strides=*/ArrayRef<int64_t>{1},
+                          /*padding=*/ArrayRef<int64_t>{pad_low, pad_high},
+                          /*lhs_dilation=*/ArrayRef<int64_t>{lhs_dil},
+                          /*rhs_dilation=*/ArrayRef<int64_t>{rhs_dil},
+                          /*window_reversal=*/ArrayRef<bool>{false},
+                          /*feature_group_count=*/1, /*batch_group_count=*/1,
+                          /*precision=*/nullptr);
+  };
+  EXPECT_THAT(
+      VerifyOp(make_conv(0, 0, kMax, 1)),
+      StatusIs(_, HasSubstr("Output spatial dimension 1 size mismatch")));
+  EXPECT_THAT(VerifyOp(make_conv(0, 0, 1, kMax)),
+              StatusIs(_, HasSubstr("Padded input spatial size")));
+  EXPECT_THAT(
+      VerifyOp(make_conv(kMax, 0, 1, 1)),
+      StatusIs(_, HasSubstr("Output spatial dimension 1 size mismatch")));
+  EXPECT_THAT(VerifyOp(make_conv(kMin, kMin, 1, 1)),
+              StatusIs(_, HasSubstr("Padded input spatial size")));
+  EXPECT_OK(VerifyOp(make_conv(kMax, -kMax, 1, 1)));
+}
+
 TEST_F(TpuOpsVerificationTest, AnnotateOpVerification) {
   Value vmem_ref = AllocaI32({8, 128}, MemorySpace::kVmem);
   Value smem_ref = AllocaI32({8, 128}, MemorySpace::kSmem);
