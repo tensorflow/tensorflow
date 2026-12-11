@@ -14,7 +14,8 @@ limitations under the License.
 ==============================================================================*/
 #include <Python.h>
 
-#include <array>
+#include <cstddef>
+#include <new>
 #include <vector>
 
 // clang-format off
@@ -31,48 +32,38 @@ limitations under the License.
 
 namespace py = pybind11;
 
-#if PY_VERSION_HEX >= 0x030F0000
-#ifdef Py_GIL_DISABLED
-constexpr int PY_MODULE_TYPE_TP_BASIC_SIZE = 120;  // Under Python 3.15t
-#else                                              // Py_GIL_DISABLED
-constexpr int PY_MODULE_TYPE_TP_BASIC_SIZE = 104;  // Under Python 3.15
-#endif                                             // Py_GIL_DISABLED
-#else  // PY_VERSION_HEX < 0x030F0000
-#ifdef Py_GIL_DISABLED
-constexpr int PY_MODULE_TYPE_TP_BASIC_SIZE = 80;  // Under Python 3.13t/3.14t
-#else   // Py_GIL_DISABLED
-constexpr int PY_MODULE_TYPE_TP_BASIC_SIZE = 56;
-#endif  // Py_GIL_DISABLED
-#endif  // PY_VERSION_HEX >= 0x030F0000
+// Byte offset of FastModuleFields within a FastModuleObject, computed at
+// module initialization from PyModule_Type.tp_basicsize so it adapts to
+// PyModuleObject layout changes across Python versions and build modes.
+static size_t fast_module_fields_offset = 0;
 
-struct FastModuleObject {
-  // A dummy array that ensures enough size is reserved for FastModuleObject,
-  // because it's inherited from PyModuleObject.
-  const std::array<char, PY_MODULE_TYPE_TP_BASIC_SIZE> opaque_base_fields;
+struct FastModuleFields {
   // A cache that helps reduce attribute lookup overhead.
   absl::flat_hash_map<PyObject*, PyObject*> attr_map ABSL_GUARDED_BY(mutex);
   // pointer to the external getattribute function
-  PyObject *cb_getattribute;
+  PyObject* cb_getattribute = nullptr;
   // pointer to the external getattr function
-  PyObject *cb_getattr;
+  PyObject* cb_getattr = nullptr;
   // mutex to protect attr_map
   absl::Mutex mutex;
-  // static PyTypeObject type;
+};
 
+struct FastModuleObject {
   FastModuleObject() = delete;
   ~FastModuleObject() = delete;
   static FastModuleObject *UncheckedCast(PyObject *obj);
+  FastModuleFields* fields() {
+    return std::launder(reinterpret_cast<FastModuleFields*>(
+        reinterpret_cast<char*>(this) + fast_module_fields_offset));
+  }
 };
 
 static PyObject *FastModule_new(PyTypeObject *subtype, PyObject *args,
                                 PyObject *kwds) {
-  DCHECK_EQ(PY_MODULE_TYPE_TP_BASIC_SIZE, PyModule_Type.tp_basicsize);
   PyObject *obj = PyModule_Type.tp_new(subtype, args, kwds);
-  FastModuleObject *self = reinterpret_cast<FastModuleObject *>(obj);
-  new (&(self->attr_map)) absl::flat_hash_map<PyObject *, PyObject *>();
-  new (&(self->mutex)) absl::Mutex();
-  self->cb_getattribute = nullptr;
-  self->cb_getattr = nullptr;
+  if (obj == nullptr) return nullptr;
+  new (reinterpret_cast<char*>(obj) + fast_module_fields_offset)
+      FastModuleFields();
   return obj;
 }
 
@@ -80,16 +71,16 @@ static int FastModule_traverse(PyObject *self, visitproc visit, void *arg) {
   if (int super_result = PyModule_Type.tp_traverse(self, visit, arg) != 0) {
     return super_result;
   }
-  FastModuleObject* fast_module = FastModuleObject::UncheckedCast(self);
+  FastModuleFields* fields = FastModuleObject::UncheckedCast(self)->fields();
   {
-    absl::MutexLock lock(fast_module->mutex);
-    for (auto& it : fast_module->attr_map) {
+    absl::MutexLock lock(fields->mutex);
+    for (auto& it : fields->attr_map) {
       Py_VISIT(it.first);
       Py_VISIT(it.second);
     }
     // Visit the callbacks to ensure the GC tracks them and detects cycles.
-    Py_VISIT(fast_module->cb_getattribute);
-    Py_VISIT(fast_module->cb_getattr);
+    Py_VISIT(fields->cb_getattribute);
+    Py_VISIT(fields->cb_getattr);
   }
   return 0;
 }
@@ -111,12 +102,12 @@ static PyObject *ParseFunc(PyObject *args) {
 static PyObject *SetGetattributeCallback(PyObject *self, PyObject *args) {
   PyObject *func = ParseFunc(args);
   if (func == nullptr) return nullptr;
-  FastModuleObject* fast_module = FastModuleObject::UncheckedCast(self);
+  FastModuleFields* fields = FastModuleObject::UncheckedCast(self)->fields();
   PyObject* old_func = nullptr;
   {
-    absl::MutexLock lock(fast_module->mutex);
-    old_func = fast_module->cb_getattribute;
-    fast_module->cb_getattribute = func;
+    absl::MutexLock lock(fields->mutex);
+    old_func = fields->cb_getattribute;
+    fields->cb_getattribute = func;
   }
   Py_XDECREF(old_func);
   Py_RETURN_NONE;
@@ -127,12 +118,12 @@ static PyObject *SetGetattributeCallback(PyObject *self, PyObject *args) {
 static PyObject *SetGetattrCallback(PyObject *self, PyObject *args) {
   PyObject *func = ParseFunc(args);
   if (func == nullptr) return nullptr;
-  FastModuleObject* fast_module = FastModuleObject::UncheckedCast(self);
+  FastModuleFields* fields = FastModuleObject::UncheckedCast(self)->fields();
   PyObject* old_func = nullptr;
   {
-    absl::MutexLock lock(fast_module->mutex);
-    old_func = fast_module->cb_getattr;
-    fast_module->cb_getattr = func;
+    absl::MutexLock lock(fields->mutex);
+    old_func = fields->cb_getattr;
+    fields->cb_getattr = func;
   }
   Py_XDECREF(old_func);
   Py_RETURN_NONE;
@@ -146,11 +137,12 @@ static PyObject *FastDictInsert(FastModuleObject *self, PyObject *args) {
     PyErr_SetString(PyExc_TypeError, "_fastdict_insert: incorrect inputs");
     return nullptr;
   }
+  FastModuleFields* fields = self->fields();
   Py_INCREF(value);
   PyObject* to_decref = nullptr;
   {
-    absl::MutexLock lock(self->mutex);
-    auto& attr_map = self->attr_map;
+    absl::MutexLock lock(fields->mutex);
+    auto& attr_map = fields->attr_map;
     if (auto [it, inserted] = attr_map.emplace(name, value); inserted) {
       Py_INCREF(name);
     } else {
@@ -172,9 +164,10 @@ static PyObject *FastDictGet(FastModuleObject *self, PyObject *args) {
     PyErr_SetString(PyExc_TypeError, "_fastdict_get: incorrect inputs");
     return nullptr;
   }
+  FastModuleFields* fields = self->fields();
   {
-    absl::MutexLock lock(self->mutex);
-    auto& attr_map = self->attr_map;
+    absl::MutexLock lock(fields->mutex);
+    auto& attr_map = fields->attr_map;
     if (auto it = attr_map.find(name); it != attr_map.end()) {
       Py_INCREF(it->second);
       return it->second;
@@ -193,11 +186,12 @@ static PyObject *FastDictPop(FastModuleObject *self, PyObject *args) {
     PyErr_SetString(PyExc_TypeError, "_fastdict_pop: incorrect inputs");
     return nullptr;
   }
+  FastModuleFields* fields = self->fields();
   PyObject* key_to_decref = nullptr;
   PyObject* value = nullptr;
   {
-    absl::MutexLock lock(self->mutex);
-    auto& attr_map = self->attr_map;
+    absl::MutexLock lock(fields->mutex);
+    auto& attr_map = fields->attr_map;
     if (auto it = attr_map.find(name); it != attr_map.end()) {
       key_to_decref = it->first;
       value = it->second;
@@ -222,10 +216,11 @@ static PyObject *FastDictContains(FastModuleObject *self, PyObject *args) {
     PyErr_SetString(PyExc_TypeError, "_fastdict_key_in: incorrect inputs");
     return nullptr;
   }
+  FastModuleFields* fields = self->fields();
   bool result;
   {
-    absl::MutexLock lock(self->mutex);
-    const auto& attr_map = self->attr_map;
+    absl::MutexLock lock(fields->mutex);
+    const auto& attr_map = fields->attr_map;
     result = attr_map.contains(name);
   }
   if (result) {
@@ -278,9 +273,10 @@ static PyMethodDef FastModule_methods[] = {
 // or the default 'tp_getattro' function to look for the attribute.
 static PyObject *FastTpGetattro(PyObject *module, PyObject *name) {
   FastModuleObject *fast_module = FastModuleObject::UncheckedCast(module);
+  FastModuleFields* fields = fast_module->fields();
   {
-    absl::MutexLock lock(fast_module->mutex);
-    auto& attr_map = fast_module->attr_map;
+    absl::MutexLock lock(fields->mutex);
+    auto& attr_map = fields->attr_map;
     // If the attribute lookup is successful in the cache, directly return it.
     if (auto it = attr_map.find(name); it != attr_map.end()) {
       PyObject* value = it->second;
@@ -292,8 +288,8 @@ static PyObject *FastTpGetattro(PyObject *module, PyObject *name) {
   PyObject *result;
   PyObject* cb_getattribute = nullptr;
   {
-    absl::MutexLock lock(fast_module->mutex);
-    cb_getattribute = fast_module->cb_getattribute;
+    absl::MutexLock lock(fields->mutex);
+    cb_getattribute = fields->cb_getattribute;
     Py_XINCREF(cb_getattribute);
   }
   // Prefer the customized callback function over the default function.
@@ -313,8 +309,8 @@ static PyObject *FastTpGetattro(PyObject *module, PyObject *name) {
   auto is_error = PyErr_Occurred();
   PyObject* cb_getattr = nullptr;
   if (is_error && PyErr_ExceptionMatches(PyExc_AttributeError)) {
-    absl::MutexLock lock(fast_module->mutex);
-    cb_getattr = fast_module->cb_getattr;
+    absl::MutexLock lock(fields->mutex);
+    cb_getattr = fields->cb_getattr;
     Py_XINCREF(cb_getattr);
   }
   if (cb_getattr != nullptr) {
@@ -330,30 +326,32 @@ static PyObject *FastTpGetattro(PyObject *module, PyObject *name) {
 // Customized destructor for FastModuleType.tp_dealloc
 // In addition to default behavior it also clears up the contents in attr_map.
 static void FastModuleObjectDealloc(PyObject *module) {
-  FastModuleObject *fast_module = FastModuleObject::UncheckedCast(module);
+  FastModuleFields* fields = FastModuleObject::UncheckedCast(module)->fields();
   std::vector<std::pair<PyObject*, PyObject*>> items;
   {
-    absl::MutexLock lock(fast_module->mutex);
-    items.reserve(fast_module->attr_map.size());
-    for (auto [key, value] : fast_module->attr_map) {
+    absl::MutexLock lock(fields->mutex);
+    items.reserve(fields->attr_map.size());
+    for (auto [key, value] : fields->attr_map) {
       items.push_back({key, value});
     }
-    fast_module->attr_map.~flat_hash_map<PyObject*, PyObject*>();
+    fields->attr_map.~flat_hash_map<PyObject*, PyObject*>();
   }
   for (auto [key, value] : items) {
     Py_DECREF(key);
     Py_DECREF(value);
   }
-  fast_module->mutex.~Mutex();
-  Py_XDECREF(fast_module->cb_getattribute);
-  Py_XDECREF(fast_module->cb_getattr);
+  fields->mutex.~Mutex();
+  Py_XDECREF(fields->cb_getattribute);
+  Py_XDECREF(fields->cb_getattr);
   Py_TYPE(module)->tp_free(module);
 }
 
 static PyTypeObject FastModuleType = []() {
   PyTypeObject obj = {PyVarObject_HEAD_INIT(&PyType_Type, 0)};
   obj.tp_name = "fast_module_type.FastModuleType";
-  obj.tp_basicsize = sizeof(FastModuleObject);
+  // Set dynamically in PYBIND11_MODULE once PyModule_Type.tp_basicsize is
+  // known.
+  obj.tp_basicsize = 0;
   obj.tp_itemsize = 0;
   obj.tp_dealloc = FastModuleObjectDealloc;
   obj.tp_getattro = FastTpGetattro;
@@ -386,17 +384,23 @@ FastModuleObject *FastModuleObject::UncheckedCast(PyObject *obj) {
 }
 
 PYBIND11_MODULE(fast_module_type, m) {
+  constexpr size_t kAlign = alignof(FastModuleFields);
+  const size_t base_size = static_cast<size_t>(PyModule_Type.tp_basicsize);
+  fast_module_fields_offset = (base_size + kAlign - 1) & ~(kAlign - 1);
+  FastModuleType.tp_basicsize = static_cast<Py_ssize_t>(
+      fast_module_fields_offset + sizeof(FastModuleFields));
   FastModuleType.tp_base = &PyModule_Type;
   FastModuleType.tp_setattro = [](PyObject* module, PyObject* name,
                                   PyObject* value) -> int {
-    auto* fast_module = FastModuleObject::UncheckedCast(module);
+    FastModuleFields* fields =
+        FastModuleObject::UncheckedCast(module)->fields();
     PyObject* to_decref = nullptr;
 
     if (value == nullptr) {
       PyObject* key_to_decref = nullptr;
       {
-        absl::MutexLock lock(fast_module->mutex);
-        auto& attr_map = fast_module->attr_map;
+        absl::MutexLock lock(fields->mutex);
+        auto& attr_map = fields->attr_map;
         if (auto it = attr_map.find(name); it != attr_map.end()) {
           key_to_decref = it->first;
           to_decref = it->second;
@@ -410,8 +414,8 @@ PYBIND11_MODULE(fast_module_type, m) {
 
     Py_INCREF(value);
     {
-      absl::MutexLock lock(fast_module->mutex);
-      auto& attr_map = fast_module->attr_map;
+      absl::MutexLock lock(fields->mutex);
+      auto& attr_map = fields->attr_map;
       if (auto [it, inserted] = attr_map.emplace(name, value); inserted) {
         Py_INCREF(name);
       } else {
@@ -425,8 +429,8 @@ PYBIND11_MODULE(fast_module_type, m) {
       PyObject* key_to_decref = nullptr;
       PyObject* val_to_decref = nullptr;
       {
-        absl::MutexLock lock(fast_module->mutex);
-        auto& attr_map = fast_module->attr_map;
+        absl::MutexLock lock(fields->mutex);
+        auto& attr_map = fields->attr_map;
         if (auto it = attr_map.find(name); it != attr_map.end()) {
           key_to_decref = it->first;
           val_to_decref = it->second;

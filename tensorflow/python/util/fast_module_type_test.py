@@ -14,9 +14,16 @@
 # ==============================================================================
 """Tests for tensorflow.python.util.fast_module_type."""
 
+import gc
+import weakref
+
 from tensorflow.python.platform import test
 from tensorflow.python.util import fast_module_type
 FastModuleType = fast_module_type.get_fast_module_type_class()
+
+
+class _Trackable:
+  """Simple weak-referenceable object for verifying reference cleanup."""
 
 
 class ChildFastModule(FastModuleType):
@@ -107,7 +114,207 @@ class FastModuleTypeTest(test.TestCase):
     module._fastdict_insert("bar", 1)
     # After _fastdict_insert() the attribute is added.
     self.assertTrue(module._fastdict_key_in("bar"))
+    self.assertEqual(1, module._fastdict_get("bar"))
     self.assertEqual(1, module.bar)
+
+  def testFastdictOverwriteAndPop(self):
+    module = ChildFastModule("test")
+    val1 = _Trackable()
+    ref1 = weakref.ref(val1)
+    val2 = _Trackable()
+
+    module._fastdict_insert("bar", val1)
+    self.assertIs(val1, module._fastdict_get("bar"))
+
+    # Overwriting an existing cache entry replaces and releases the old value.
+    del val1
+    module._fastdict_insert("bar", val2)
+    gc.collect()
+    self.assertIs(val2, module._fastdict_get("bar"))
+    self.assertIs(val2, module.bar)
+    self.assertIsNone(ref1())
+
+    # Popping returns the cached value and removes it from the fastdict.
+    popped = module._fastdict_pop("bar")
+    self.assertIs(val2, popped)
+    self.assertFalse(module._fastdict_key_in("bar"))
+
+    with self.assertRaisesRegex(KeyError, "module has no attribute 'bar'"):
+      module._fastdict_get("bar")
+    with self.assertRaisesRegex(KeyError, "module has no attribute 'bar'"):
+      module._fastdict_pop("bar")
+
+  def testFastdictInvalidArguments(self):
+    module = ChildFastModule("test")
+    with self.assertRaisesRegex(
+        TypeError, "_fastdict_insert: incorrect inputs"
+    ):
+      module._fastdict_insert("only_key")
+    with self.assertRaisesRegex(TypeError, "_fastdict_get: incorrect inputs"):
+      module._fastdict_get()
+    with self.assertRaisesRegex(TypeError, "_fastdict_pop: incorrect inputs"):
+      module._fastdict_pop()
+    with self.assertRaisesRegex(
+        TypeError, "_fastdict_key_in: incorrect inputs"
+    ):
+      module._fastdict_key_in()
+
+  def testAttributeOverwriteReleasesPreviousValue(self):
+    module = ChildFastModule("test")
+    val1 = _Trackable()
+    ref1 = weakref.ref(val1)
+    val2 = _Trackable()
+
+    module.foo = val1
+    del val1
+    module.foo = val2
+    gc.collect()
+
+    self.assertIs(val2, module.foo)
+    self.assertIs(val2, module._fastdict_get("foo"))
+    self.assertIsNone(ref1())
+
+  def testReplacingCallbacksReleasesOldCallbacks(self):
+    module = ChildFastModule("test")
+
+    def old_getattribute(self, name):
+      del self
+      raise AttributeError(name)
+
+    def old_getattr(self, name):
+      del self, name
+      return 10
+
+    ref_old_getattribute = weakref.ref(old_getattribute)
+    ref_old_getattr = weakref.ref(old_getattr)
+    FastModuleType.set_getattribute_callback(module, old_getattribute)
+    FastModuleType.set_getattr_callback(module, old_getattr)
+    del old_getattribute, old_getattr
+
+    self.assertEqual(10, module.missing)
+
+    def new_getattribute(self, name):
+      del self
+      raise AttributeError(name)
+
+    def new_getattr(self, name):
+      del self, name
+      return 20
+
+    FastModuleType.set_getattribute_callback(module, new_getattribute)
+    FastModuleType.set_getattr_callback(module, new_getattr)
+    gc.collect()
+
+    self.assertEqual(20, module.missing)
+    self.assertIsNone(ref_old_getattribute())
+    self.assertIsNone(ref_old_getattr())
+
+  def testGetattributeNonAttributeErrorPropagates(self):
+    module = ChildFastModule("test")
+
+    def failing_getattribute(self, name):
+      del self
+      raise RuntimeError(f"boom: {name}")
+
+    FastModuleType.set_getattribute_callback(module, failing_getattribute)
+    FastModuleType.set_getattr_callback(module, ChildFastModule._getattr)
+
+    with self.assertRaisesRegex(RuntimeError, "boom: foo"):
+      _ = module.foo
+
+  def testGcTraverseVisitsCachedAttributesAndCallbacks(self):
+    empty_module = ChildFastModule("empty")
+    self.assertIsInstance(gc.get_referents(empty_module), list)
+
+    module = ChildFastModule("populated")
+    key1 = "".join(["cached", "_key_", "1"])
+    key2 = "".join(["cached", "_key_", "2"])
+    val1 = _Trackable()
+    val2 = _Trackable()
+    module._fastdict_insert(key1, val1)
+    module._fastdict_insert(key2, val2)
+
+    def custom_getattribute(self, name):
+      del self
+      raise AttributeError(name)
+
+    def custom_getattr(self, name):
+      del self, name
+      return 99
+
+    FastModuleType.set_getattribute_callback(module, custom_getattribute)
+    FastModuleType.set_getattr_callback(module, custom_getattr)
+
+    referents = gc.get_referents(module)
+    self.assertIn(key1, referents)
+    self.assertIn(key2, referents)
+    self.assertIn(val1, referents)
+    self.assertIn(val2, referents)
+    self.assertIn(custom_getattribute, referents)
+    self.assertIn(custom_getattr, referents)
+    gc.collect()
+
+  def testDeallocReleasesCachedAttributesAndCallbacks(self):
+    # Deallocate an empty module with no callbacks.
+    empty_module = ChildFastModule("empty")
+    del empty_module
+    gc.collect()
+
+    # Deallocate a populated module with sole references to cached values
+    # and callbacks.
+    val1 = _Trackable()
+    val2 = _Trackable()
+    ref1 = weakref.ref(val1)
+    ref2 = weakref.ref(val2)
+
+    def cb_getattribute(self, name):
+      del self
+      raise AttributeError(name)
+
+    def cb_getattr(self, name):
+      del self, name
+      return 7
+
+    ref_cb_getattribute = weakref.ref(cb_getattribute)
+    ref_cb_getattr = weakref.ref(cb_getattr)
+
+    module = ChildFastModule("populated")
+    module._fastdict_insert("attr1", val1)
+    module._fastdict_insert("attr2", val2)
+    FastModuleType.set_getattribute_callback(module, cb_getattribute)
+    FastModuleType.set_getattr_callback(module, cb_getattr)
+    self.assertIs(val1, module.attr1)
+    self.assertEqual(7, module.missing)
+
+    del val1, val2, cb_getattribute, cb_getattr, module
+    gc.collect()
+
+    self.assertIsNone(ref1())
+    self.assertIsNone(ref2())
+    self.assertIsNone(ref_cb_getattribute())
+    self.assertIsNone(ref_cb_getattr())
+
+  def testGcCollectsReferenceCycleWithFastModule(self):
+    val = _Trackable()
+    ref_val = weakref.ref(val)
+
+    def cb_getattr(self, name):
+      del self, name
+      return 123
+
+    ref_cb = weakref.ref(cb_getattr)
+
+    module = ChildFastModule("cyclic")
+    module._fastdict_insert("cached_val", val)
+    FastModuleType.set_getattr_callback(module, cb_getattr)
+    holder = [module]
+    module.holder = holder
+
+    del val, cb_getattr, holder, module
+    gc.collect()
+
+    self.assertIsNone(ref_val())
+    self.assertIsNone(ref_cb())
 
   def testAttributeDeletion(self):
     module = ChildFastModule("test")

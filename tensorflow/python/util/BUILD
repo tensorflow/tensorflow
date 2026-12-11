@@ -1237,6 +1237,9 @@ tf_python_pybind_extension(
 tf_py_strict_test(
     name = "fast_module_type_test",
     srcs = ["fast_module_type_test.py"],
+    # Run atexit handlers so gcov flushes coverage from the fast_module_type
+    # extension .so on exit.
+    # copybara:uncomment args = ["--googletest_use_os_exit=false"],
     deps = [
         ":fast_module_type",
         "//tensorflow/python/platform:client_testlib",
