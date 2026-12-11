@@ -2886,6 +2886,14 @@ func.func @testDensify(%arg0: tensor<? x f32>) -> tensor<? x f32> {
 
 // -----
 
+func.func @testDensifyShapeMismatch(%arg0: tensor<2xf32>) -> tensor<4xf32> {
+  // expected-error @+1 {{'tfl.densify' op requires the same shape for all operands and results}}
+  %0 = "tfl.densify"(%arg0): (tensor<2xf32>) -> tensor<4xf32>
+  func.return %0 : tensor<4xf32>
+}
+
+// -----
+
 func.func @WhileOp_cond(%arg0: tensor<*xi32>, %arg1: tensor<*xf32>) -> tensor<i1> {
   %cst = arith.constant dense<0> : tensor<i32> loc("Const")
   %0 = "tfl.greater"(%arg0, %cst) : (tensor<*xi32>, tensor<i32>) -> tensor<i1>
