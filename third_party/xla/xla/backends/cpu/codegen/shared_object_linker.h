@@ -70,16 +70,26 @@ struct SharedObject {
   std::vector<std::string> imports;
 };
 
+// Whether `LinkSharedObject` allows undefined `__msan_*` sanitizer runtime
+// symbols in the linked image (left undefined for `dlopen` to bind from an
+// MSan-instrumented host process instead of going through the import table).
+enum class MsanSymbols {
+  kDisallow,
+  kAllow,
+};
+
 // Links `object_files` into a shared object for `target_triple` with lld. Only
 // `exported_symbols`, and the `kImportTableSymbol` is exported.
 //
 // `object_files` must be ELF objects compiled as PIC with the small code
-// model, and must not contain any undefined symbols aside from the builtins.
-// `target_triple` must be a valid LLVM target triple.
+// model, and must not contain any undefined symbols aside from the builtins
+// (plus `__msan_*` helpers when `msan_symbols == MsanSymbols::kAllow`, which
+// are left undefined in the image for `dlopen` to bind from the MSan host
+// process). `target_triple` must be a valid LLVM target triple.
 absl::StatusOr<SharedObject> LinkSharedObject(
     absl::Span<const ObjFileProto> object_files,
     absl::Span<const std::string> exported_symbols,
-    absl::string_view target_triple);
+    absl::string_view target_triple, MsanSymbols msan_symbols);
 
 }  // namespace xla::cpu
 

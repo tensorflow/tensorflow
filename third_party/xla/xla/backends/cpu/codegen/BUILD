@@ -903,6 +903,7 @@ xla_cc_test(
     deps = [
         ":builtin_symbols",
         ":ir_compiler",
+        ":kernel_api_ir_builder",
         ":shared_object_linker",
         "//xla/backends/cpu:target_machine_options",
         "//xla/service/cpu:executable_proto_cc",

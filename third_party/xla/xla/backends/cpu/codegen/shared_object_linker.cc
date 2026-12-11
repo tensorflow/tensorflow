@@ -302,13 +302,24 @@ absl::StatusOr<std::string> RunLld(absl::Span<const std::string> args) {
 absl::StatusOr<SharedObject> LinkSharedObject(
     absl::Span<const ObjFileProto> object_files,
     absl::Span<const std::string> exported_symbols,
-    absl::string_view target_triple) {
+    absl::string_view target_triple, MsanSymbols msan_symbols) {
   ABSL_ASSIGN_OR_RETURN(ScannedSymbols symbols, ScanSymbols(object_files));
 
   for (const std::string& symbol : exported_symbols) {
     if (!symbols.defined.contains(symbol)) {
       return InvalidArgument("Exported symbol %s is not defined", symbol);
     }
+  }
+
+  // Leave `__msan_*` symbols undefined in the shared object so `dlopen` binds
+  // them directly from the MSan host process instead of going through
+  // `xla_cpu_import_table` trampolines.
+  bool has_msan_symbols = false;
+  if (msan_symbols == MsanSymbols::kAllow) {
+    has_msan_symbols =
+        absl::erase_if(symbols.undefined, [](absl::string_view symbol) {
+          return absl::StartsWith(symbol, "__msan_");
+        }) > 0;
   }
 
   absl::btree_set<std::string> unknown = symbols.undefined;
@@ -347,10 +358,6 @@ absl::StatusOr<SharedObject> LinkSharedObject(
       "ld.lld",
       "--threads=1",
       "-shared",
-      // Fail the link on undefined symbols, which lld would otherwise leave
-      // for `dlopen` to bind.
-      "-z",
-      "defs",
       // Bind everything at `dlopen`, so a stray lazy binding fails there
       // rather than at the first call.
       "-z",
@@ -366,6 +373,13 @@ absl::StatusOr<SharedObject> LinkSharedObject(
       "-o",
       "-",
   };
+  if (!has_msan_symbols) {
+    // Fail the link on undefined symbols, which lld would otherwise leave for
+    // `dlopen` to bind. Omitted when `__msan_*` symbols are intentionally left
+    // undefined for `dlopen` to bind from the MSan host process.
+    args.push_back("-z");
+    args.push_back("defs");
+  }
   for (size_t i = 0; i < object_files.size(); ++i) {
     std::string input =
         tsl::io::JoinPath(dir.str(), absl::StrCat("object_", i, ".o"));
