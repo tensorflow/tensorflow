@@ -26,7 +26,9 @@ limitations under the License.
 #include "absl/container/flat_hash_set.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
+#include "absl/status/status.h"
 #include "absl/status/status_macros.h"
+#include "absl/status/statusor.h"
 #include "absl/synchronization/mutex.h"
 #include "absl/types/span.h"
 #include "xla/future.h"
@@ -34,11 +36,29 @@ limitations under the License.
 #include "xla/runtime/device_id.h"
 
 namespace xla {
+namespace {
+
+absl::Status WrapBuffers(TfPjRtClient* client,
+                         std::vector<std::unique_ptr<PjRtBuffer>>& buffers) {
+  absl::Status status;
+  for (std::unique_ptr<PjRtBuffer>& buffer : buffers) {
+    absl::StatusOr<std::unique_ptr<PjRtBuffer>> wrapped =
+        client->WrapBuffer(std::move(buffer));
+    if (!wrapped.ok()) {
+      status.Update(wrapped.status());
+    } else {
+      buffer = std::move(*wrapped);
+    }
+  }
+  return status;
+}
+
+}  // namespace
 
 TfPjRtBuffer::TfPjRtBuffer(TfPjRtClient* client,
                            std::unique_ptr<PjRtBuffer> wrapped)
     : client_(client), wrapped_(std::move(wrapped)) {
-  client_->TrackBuffer(this);
+  tracked_ = client_->TryTrackBuffer(this);
 }
 
 TfPjRtBuffer::~TfPjRtBuffer() { client_->UntrackAndDestroyBuffer(this); }
@@ -52,10 +72,7 @@ PjRtClient* TfPjRtExecutable::client() const { return client_; }
 
 absl::StatusOr<std::unique_ptr<PjRtBuffer>> TfPjRtBuffer::CopyToMemorySpace(
     PjRtMemorySpace* dst_memory_space) {
-  ABSL_ASSIGN_OR_RETURN(std::unique_ptr<PjRtBuffer> result,
-                   wrapped_->CopyToMemorySpace(dst_memory_space));
-  return std::unique_ptr<PjRtBuffer>(
-      std::make_unique<TfPjRtBuffer>(client_, std::move(result)));
+  return client_->WrapBuffer(wrapped_->CopyToMemorySpace(dst_memory_space));
 }
 
 TfPjRtExecutable::TfPjRtExecutable(
@@ -80,11 +97,11 @@ TfPjRtExecutable::Execute(
   }
   ABSL_ASSIGN_OR_RETURN(auto out, wrapped_->Execute(unwrapped_argument_handles,
                                                options, returned_futures));
+  absl::Status status;
   for (auto& buffer_list : out) {
-    for (std::unique_ptr<PjRtBuffer>& buffer : buffer_list) {
-      buffer = std::make_unique<TfPjRtBuffer>(client_, std::move(buffer));
-    }
+    status.Update(WrapBuffers(client_, buffer_list));
   }
+  ABSL_RETURN_IF_ERROR(status);
   return out;
 }
 
@@ -100,11 +117,15 @@ TfPjRtExecutable::ExecuteSharded(absl::Span<PjRtBuffer* const> argument_handles,
     unwrapped_argument_handles.push_back(
         absl::down_cast<TfPjRtBuffer*>(buffer)->wrapped());
   }
-  ABSL_ASSIGN_OR_RETURN(auto out, wrapped_->ExecuteSharded(
-                                 unwrapped_argument_handles, device, options,
-                                 returned_future, fill_future));
-  for (std::unique_ptr<PjRtBuffer>& buffer : out) {
-    buffer = std::make_unique<TfPjRtBuffer>(client_, std::move(buffer));
+  // Only fill `returned_future` once wrapping has succeeded, so that it is left
+  // unmodified on error.
+  std::optional<Future<>> future;
+  ABSL_ASSIGN_OR_RETURN(auto out,
+                   wrapped_->ExecuteSharded(unwrapped_argument_handles, device,
+                                            options, future, fill_future));
+  ABSL_RETURN_IF_ERROR(WrapBuffers(client_, out));
+  if (fill_future) {
+    returned_future = std::move(future);
   }
   return out;
 }
@@ -119,11 +140,15 @@ TfPjRtExecutable::ExecutePortable(
     unwrapped_argument_handles.push_back(
         absl::down_cast<TfPjRtBuffer*>(buffer)->wrapped());
   }
-  ABSL_ASSIGN_OR_RETURN(auto out, wrapped_->ExecutePortable(
-                                 unwrapped_argument_handles, device, options,
-                                 returned_future, fill_future));
-  for (std::unique_ptr<PjRtBuffer>& buffer : out) {
-    buffer = std::make_unique<TfPjRtBuffer>(client_, std::move(buffer));
+  // Only fill `returned_future` once wrapping has succeeded, so that it is left
+  // unmodified on error.
+  std::optional<Future<>> future;
+  ABSL_ASSIGN_OR_RETURN(auto out,
+                   wrapped_->ExecutePortable(unwrapped_argument_handles, device,
+                                             options, future, fill_future));
+  ABSL_RETURN_IF_ERROR(WrapBuffers(client_, out));
+  if (fill_future) {
+    returned_future = std::move(future);
   }
   return out;
 }
@@ -144,8 +169,15 @@ TfPjRtClient::~TfPjRtClient() { LOG(INFO) << "TfPjRtClient destroyed."; }
 absl::StatusOr<std::unique_ptr<PjRtBuffer>> TfPjRtClient::WrapBuffer(
     absl::StatusOr<std::unique_ptr<PjRtBuffer>> to_wrap) {
   ABSL_ASSIGN_OR_RETURN(std::unique_ptr<PjRtBuffer> buffer, std::move(to_wrap));
-  return std::unique_ptr<PjRtBuffer>(
-      std::make_unique<TfPjRtBuffer>(this, std::move(buffer)));
+  if (buffer == nullptr) {
+    return absl::InternalError("Wrapped PJRT buffer in TfPjRtClient is null.");
+  }
+  auto wrapped = std::make_unique<TfPjRtBuffer>(this, std::move(buffer));
+  if (!wrapped->tracked_) {
+    return absl::InternalError(
+        "Wrapped PJRT client in TfPjRtClient is already destroyed.");
+  }
+  return wrapped;
 }
 
 absl::StatusOr<std::unique_ptr<PjRtLoadedExecutable>>
@@ -175,12 +207,18 @@ static size_t GetThreadShardIndex(size_t num_shards) {
   return shard % num_shards;
 }
 
-void TfPjRtClient::TrackBuffer(TfPjRtBuffer* buffer) {
-  if (buffer->wrapped_ == nullptr || alive_buffers_.empty()) {
-    return;
+void TfPjRtClient::TrackBuffer(TfPjRtBuffer* buffer) { TryTrackBuffer(buffer); }
+
+bool TfPjRtClient::TryTrackBuffer(TfPjRtBuffer* buffer) {
+  if (buffer->wrapped_ == nullptr) {
+    return false;
+  }
+  if (alive_buffers_.empty()) {
+    return true;
   }
   int destroy_shard = -1;
   std::unique_ptr<PjRtBuffer> to_destroy;
+  bool tracked = false;
   {
     DeviceBuffers& gate =
         alive_buffers_[GetThreadShardIndex(alive_buffers_.size())];
@@ -200,6 +238,7 @@ void TfPjRtClient::TrackBuffer(TfPjRtBuffer* buffer) {
       } else {
         buffer->mutex_id_ = mutex_id;
         shard.alive_buffers.insert(buffer);
+        tracked = true;
       }
     }
   }
@@ -214,6 +253,7 @@ void TfPjRtClient::TrackBuffer(TfPjRtBuffer* buffer) {
       --shard.active_destroys;
     }
   }
+  return tracked;
 }
 
 void TfPjRtClient::UntrackBuffer(const TfPjRtBuffer* buffer) {

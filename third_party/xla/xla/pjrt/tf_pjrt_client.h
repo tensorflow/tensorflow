@@ -126,6 +126,7 @@ class TfPjRtBuffer : public PjRtBuffer {
   TfPjRtClient* client_;
   std::unique_ptr<PjRtBuffer> wrapped_;
   int mutex_id_ = -1;
+  bool tracked_ = false;
 };
 
 // Wrapper for PjRtLoadedExecutable that wraps and unwraps argument and result
@@ -362,6 +363,7 @@ class TfPjRtClient : public PjRtClient {
       absl::StatusOr<std::unique_ptr<PjRtLoadedExecutable>> to_wrap);
 
   friend class TfPjRtBuffer;
+  bool TryTrackBuffer(TfPjRtBuffer* buffer);
   void UntrackAndDestroyBuffer(TfPjRtBuffer* buffer);
 
   std::unique_ptr<PjRtClient> wrapped_;

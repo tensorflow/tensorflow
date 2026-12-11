@@ -25,8 +25,11 @@ limitations under the License.
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include "absl/base/casts.h"
+#include "absl/status/status.h"
+#include "absl/status/status_matchers.h"
 #include "absl/synchronization/notification.h"
 #include "absl/time/time.h"
+#include "xla/future.h"
 #include "xla/hlo/builder/xla_computation.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/parser/hlo_parser.h"
@@ -432,6 +435,136 @@ TEST(TfClientTest, ConcurrentDestroyAndTeardown) {
 
   start.Notify();
   threads.clear();
+  EXPECT_EQ(client->wrapped(), nullptr);
+}
+
+TEST(TfClientTest, WrapBufferReturnsErrorForNullAndPostTeardown) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> cpu_client,
+                       xla::GetXlaPjrtCpuClient(xla::CpuClientOptions{}));
+  std::unique_ptr<TfPjRtClient> client =
+      TfPjRtClient::CreateTfPjRtClient(std::move(cpu_client));
+
+  EXPECT_THAT(client->WrapBuffer(std::unique_ptr<PjRtBuffer>(nullptr)),
+              absl_testing::StatusIs(absl::StatusCode::kInternal));
+
+  client->DestroyWrappedBuffersAndClient();
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> other_client,
+                       xla::GetXlaPjrtCpuClient(xla::CpuClientOptions{}));
+  alignas(64) std::array<float, 4> data = {1.0f, 2.0f, 3.0f, 4.0f};
+  Shape shape = ShapeUtil::MakeShape(F32, {2, 2});
+  absl::Notification deleted;
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> raw_buffer,
+                       other_client->CreateViewOfDeviceBuffer(
+                           data.data(), shape, other_client->memory_spaces()[0],
+                           [&]() { deleted.Notify(); }, /*stream=*/std::nullopt,
+                           /*is_mutable=*/true));
+
+  EXPECT_THAT(client->WrapBuffer(std::move(raw_buffer)),
+              absl_testing::StatusIs(absl::StatusCode::kInternal));
+  EXPECT_TRUE(deleted.HasBeenNotified());
+}
+
+TEST(TfClientTest, BufferCreationAndExecuteReturnErrorDuringTeardown) {
+  constexpr char kConstProgram[] = R"hlo(
+    HloModule const_out
+    ENTRY const_out {
+      a = f32[2] constant({1.0, 2.0})
+      b = f32[2] constant({3.0, 4.0})
+      ROOT out = (f32[2], f32[2]) tuple(a, b)
+    }
+  )hlo";
+
+  xla::CpuClientOptions cpu_options{.asynchronous = true,
+                                    .cpu_device_count = 2};
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> cpu_client,
+                       xla::GetXlaPjrtCpuClient(cpu_options));
+  std::unique_ptr<TfPjRtClient> client =
+      TfPjRtClient::CreateTfPjRtClient(std::move(cpu_client));
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> hlo_module,
+                       ParseAndReturnUnverifiedModule(kConstProgram, {}));
+  XlaComputation computation(hlo_module->ToProto());
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtLoadedExecutable> executable,
+                       client->CompileAndLoad(computation, {}));
+  CompileOptions portable_options;
+  portable_options.compile_portable_executable = true;
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtLoadedExecutable> portable_executable,
+      client->CompileAndLoad(computation, portable_options));
+
+  PjRtDevice* device = client->addressable_devices()[0];
+  ASSERT_OK_AND_ASSIGN(PjRtMemorySpace * memory_space,
+                       device->default_memory_space());
+  PjRtMemorySpace* dst_memory_space = client->memory_spaces()[1];
+  alignas(64) std::array<float, 4> data = {1.0f, 2.0f, 3.0f, 4.0f};
+  Shape shape = ShapeUtil::MakeShape(F32, {2, 2});
+
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> src_buffer,
+      client->BufferFromHostBuffer(
+          data.data(), shape.element_type(), shape.dimensions(),
+          /*byte_strides=*/std::nullopt,
+          PjRtClient::HostBufferSemantics::kImmutableOnlyDuringCall, nullptr,
+          memory_space, /*device_layout=*/nullptr));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> copied_buffer,
+                       src_buffer->CopyToMemorySpace(dst_memory_space));
+  EXPECT_NE(absl::down_cast<TfPjRtBuffer*>(copied_buffer.get())->wrapped(),
+            nullptr);
+
+  // Before teardown, execution succeeds and fills the returned future.
+  std::optional<Future<>> returned_future;
+  ASSERT_THAT(executable->ExecuteSharded(/*argument_handles=*/{}, device,
+                                         /*options=*/{}, returned_future),
+              absl_testing::IsOk());
+  EXPECT_TRUE(returned_future.has_value());
+  returned_future.reset();
+  ASSERT_THAT(
+      portable_executable->ExecutePortable(
+          /*argument_handles=*/{}, device, /*options=*/{}, returned_future),
+      absl_testing::IsOk());
+  EXPECT_TRUE(returned_future.has_value());
+  returned_future.reset();
+
+  absl::Notification in_teardown;
+  absl::Notification allow_teardown_finish;
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> sentinel_buffer,
+                       client->CreateViewOfDeviceBuffer(
+                           data.data(), shape, dst_memory_space,
+                           [&]() {
+                             // Runs after shards are marked destroyed while
+                             // client->wrapped() is still alive.
+                             in_teardown.Notify();
+                             allow_teardown_finish.WaitForNotification();
+                           },
+                           /*stream=*/std::nullopt, /*is_mutable=*/true));
+
+  std::unique_ptr<tsl::Thread> teardown_thread(tsl::Env::Default()->StartThread(
+      {}, "teardown_client",
+      [&]() { client->DestroyWrappedBuffersAndClient(); }));
+  in_teardown.WaitForNotification();
+
+  EXPECT_THAT(client->BufferFromHostBuffer(
+                  data.data(), shape.element_type(), shape.dimensions(),
+                  /*byte_strides=*/std::nullopt,
+                  PjRtClient::HostBufferSemantics::kImmutableOnlyDuringCall,
+                  nullptr, memory_space, /*device_layout=*/nullptr),
+              absl_testing::StatusIs(absl::StatusCode::kInternal));
+  EXPECT_THAT(executable->Execute(/*argument_handles=*/{{}}, /*options=*/{}),
+              absl_testing::StatusIs(absl::StatusCode::kInternal));
+  // During teardown, the returned future is left unmodified on error.
+  EXPECT_THAT(executable->ExecuteSharded(/*argument_handles=*/{}, device,
+                                         /*options=*/{}, returned_future),
+              absl_testing::StatusIs(absl::StatusCode::kInternal));
+  EXPECT_FALSE(returned_future.has_value());
+  EXPECT_THAT(
+      portable_executable->ExecutePortable(
+          /*argument_handles=*/{}, device, /*options=*/{}, returned_future),
+      absl_testing::StatusIs(absl::StatusCode::kInternal));
+  EXPECT_FALSE(returned_future.has_value());
+
+  allow_teardown_finish.Notify();
+  teardown_thread.reset();
   EXPECT_EQ(client->wrapped(), nullptr);
 }
 
