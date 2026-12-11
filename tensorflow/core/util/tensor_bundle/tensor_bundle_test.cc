@@ -28,6 +28,9 @@ limitations under the License.
 
 #if defined(_WIN32)
 #include <windows.h>
+// <windows.h> redefines DeleteFile as DeleteFileA/W after env.h undefined it.
+// Undefine it again so the Env::DeleteFile calls below compile.
+#undef DeleteFile
 #endif  // _WIN32
 
 #include "absl/status/status.h"
