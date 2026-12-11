@@ -311,9 +311,14 @@ class ThunkSequenceKernelEmitterTest : public ::testing::Test {
     return Run(thunks, ir, Parameters(thunks));
   }
 
-  ABSL_ATTRIBUTE_NO_SANITIZE_CFI absl::StatusOr<bool> Run(
-      const ThunkSequence& thunks, absl::Span<const absl::string_view> ir,
-      const KernelSpec::Buffers& parameters) {
+  ABSL_ATTRIBUTE_NO_SANITIZE_CFI static XLA_CPU_KernelError* CallKernel(
+      FunctionLibrary::Kernel* kernel, XLA_CPU_KernelCallFrame* frame) {
+    return (*kernel)(frame);
+  }
+
+  absl::StatusOr<bool> Run(const ThunkSequence& thunks,
+                           absl::Span<const absl::string_view> ir,
+                           const KernelSpec::Buffers& parameters) {
     std::vector<LlvmKernelSource> sources;
     absl::flat_hash_set<std::string> names;
     for (absl::string_view kernel : ir) {
@@ -360,7 +365,7 @@ class ThunkSequenceKernelEmitterTest : public ::testing::Test {
     XLA_CPU_WorkGroupId workgroup_id = {0, 0, 0};
     XLA_CPU_KernelCallFrame frame = {&num_workgroups, &workgroup_id,
                                      args.size(), args.data()};
-    return (*kernel)(&frame) != nullptr;
+    return CallKernel(kernel, &frame) != nullptr;
   }
 
   uint8_t* Bytes() {
