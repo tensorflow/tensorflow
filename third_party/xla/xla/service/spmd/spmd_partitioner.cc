@@ -5303,7 +5303,8 @@ absl::StatusOr<HloInstruction*> SpmdPartitioningVisitor::ProcessUpdatePiece(
           operand->operand(0) == input_tensor) {
         bool is_self_update = true;
         for (int64_t i = 0; i < hlo->shape().dimensions().size(); ++i) {
-          if (operand->slice_starts(i) != piece_dus_starts[i]) {
+          if (operand->slice_starts(i) != piece_dus_starts[i] ||
+              operand->slice_strides(i) != 1) {
             is_self_update = false;
             break;
           }

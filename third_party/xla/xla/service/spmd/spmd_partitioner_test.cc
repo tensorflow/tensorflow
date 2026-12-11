@@ -22983,6 +22983,113 @@ TEST_P(SpmdPartitioningTest, DusOfNestedDusOverPadWithEnzymeOpt) {
                           op::Shape("f32[24,32]")));
 }
 
+TEST_P(SpmdPartitioningTest,
+       DusOfConcatWithStridedSelfSliceOnShardedDimWithEnzymeOpt) {
+  absl::string_view hlo_string = R"hlo(
+  HloModule module
+
+  ENTRY entry {
+    %x = f32[16,8] parameter(0), sharding={devices=[4,1]<=[4]}
+    %y = f32[4,4] parameter(1), sharding={devices=[4,1]<=[4]}
+    %sl = f32[4,4] slice(%x), slice={[0:8:2], [0:4:1]}, sharding={devices=[4,1]<=[4]}
+    %cat = f32[4,8] concatenate(%sl, %y), dimensions={1}, sharding={devices=[4,1]<=[4]}
+    %c0 = s32[] constant(0)
+    ROOT %dus = f32[16,8] dynamic-update-slice(%x, %cat, %c0, %c0), sharding={devices=[4,1]<=[4]}
+  }
+)hlo";
+  ASSERT_OK_AND_ASSIGN(auto module,
+                       PartitionComputation(hlo_string, /*num_devices=*/4,
+                                            SpmdPartitionerOptions(),
+                                            /*enable_enzyme_opt=*/true));
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  EXPECT_THAT(root, AllOf(op::Select(_, op::Select(_, op::Parameter(0), _), _),
+                          op::Shape("f32[4,8]")));
+  EXPECT_TRUE(absl::c_any_of(module->entry_computation()->instructions(),
+                             [](const HloInstruction* instr) {
+                               return instr->opcode() == HloOpcode::kSlice &&
+                                      instr->slice_strides(0) == 2;
+                             }));
+}
+
+TEST_P(SpmdPartitioningTest,
+       DusOfConcatWithStridedSelfSliceOnUnshardedDimWithEnzymeOpt) {
+  absl::string_view hlo_string = R"hlo(
+  HloModule module
+
+  ENTRY entry {
+    %x = f32[16,8] parameter(0), sharding={devices=[4,1]<=[4]}
+    %y = f32[4,4] parameter(1), sharding={devices=[4,1]<=[4]}
+    %sl = f32[4,4] slice(%x), slice={[0:4:1], [0:8:2]}, sharding={devices=[4,1]<=[4]}
+    %cat = f32[4,8] concatenate(%sl, %y), dimensions={1}, sharding={devices=[4,1]<=[4]}
+    %c0 = s32[] constant(0)
+    ROOT %dus = f32[16,8] dynamic-update-slice(%x, %cat, %c0, %c0), sharding={devices=[4,1]<=[4]}
+  }
+)hlo";
+  ASSERT_OK_AND_ASSIGN(auto module,
+                       PartitionComputation(hlo_string, /*num_devices=*/4,
+                                            SpmdPartitionerOptions(),
+                                            /*enable_enzyme_opt=*/true));
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  EXPECT_THAT(root, AllOf(op::Select(_, op::Select(_, op::Parameter(0), _), _),
+                          op::Shape("f32[4,8]")));
+  EXPECT_TRUE(absl::c_any_of(module->entry_computation()->instructions(),
+                             [](const HloInstruction* instr) {
+                               return instr->opcode() == HloOpcode::kSlice &&
+                                      instr->slice_strides(1) == 2;
+                             }));
+}
+
+TEST_P(SpmdPartitioningTest,
+       DusOfConcatSecondPieceStridedSelfSliceWithEnzymeOpt) {
+  absl::string_view hlo_string = R"hlo(
+  HloModule module
+
+  ENTRY entry {
+    %x = f32[16,8] parameter(0), sharding={devices=[4,1]<=[4]}
+    %y = f32[4,4] parameter(1), sharding={devices=[4,1]<=[4]}
+    %sl = f32[4,4] slice(%x), slice={[4:12:2], [4:8:1]}, sharding={devices=[4,1]<=[4]}
+    %cat = f32[4,8] concatenate(%y, %sl), dimensions={1}, sharding={devices=[4,1]<=[4]}
+    %c4 = s32[] constant(4)
+    %c0 = s32[] constant(0)
+    ROOT %dus = f32[16,8] dynamic-update-slice(%x, %cat, %c4, %c0), sharding={devices=[4,1]<=[4]}
+  }
+)hlo";
+  ASSERT_OK_AND_ASSIGN(auto module,
+                       PartitionComputation(hlo_string, /*num_devices=*/4,
+                                            SpmdPartitionerOptions(),
+                                            /*enable_enzyme_opt=*/true));
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  EXPECT_THAT(root, AllOf(op::Select(_, op::Select(_, op::Parameter(0), _), _),
+                          op::Shape("f32[4,8]")));
+}
+
+TEST_P(SpmdPartitioningTest,
+       DusOfConcatWithUnitStrideSelfSliceControlWithEnzymeOpt) {
+  absl::string_view hlo_string = R"hlo(
+  HloModule module
+
+  ENTRY entry {
+    %x = f32[16,8] parameter(0), sharding={devices=[4,1]<=[4]}
+    %y = f32[4,4] parameter(1), sharding={devices=[4,1]<=[4]}
+    %sl = f32[4,4] slice(%x), slice={[0:4:1], [0:4:1]}, sharding={devices=[4,1]<=[4]}
+    %cat = f32[4,8] concatenate(%sl, %y), dimensions={1}, sharding={devices=[4,1]<=[4]}
+    %c0 = s32[] constant(0)
+    ROOT %dus = f32[16,8] dynamic-update-slice(%x, %cat, %c0, %c0), sharding={devices=[4,1]<=[4]}
+  }
+)hlo";
+  ASSERT_OK_AND_ASSIGN(auto module,
+                       PartitionComputation(hlo_string, /*num_devices=*/4,
+                                            SpmdPartitionerOptions(),
+                                            /*enable_enzyme_opt=*/true));
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  EXPECT_THAT(root,
+              AllOf(op::Select(_, op::Parameter(0), _), op::Shape("f32[4,8]")));
+  EXPECT_FALSE(absl::c_any_of(module->entry_computation()->instructions(),
+                              [](const HloInstruction* instr) {
+                                return instr->opcode() == HloOpcode::kSlice;
+                              }));
+}
+
 TEST_P(SpmdPartitioningTest, AddBroadcastWithEnzymeOpt) {
   absl::string_view hlo_string = R"hlo(
   HloModule module
