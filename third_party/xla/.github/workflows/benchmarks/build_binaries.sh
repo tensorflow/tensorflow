@@ -17,7 +17,7 @@
 # Builds HLO runner and stats computation binaries using build.py.
 # Expects HARDWARE_CATEGORY (matching enum values like CPU_X86, GPU_L4, etc.)
 # and OUTPUT_DIR environment variables to be set.
-# Outputs: runner_binary, stats_binary, device_type_flag to GITHUB_OUTPUT
+# Outputs: runner_binary, stats_binary, tensorboard_binary, device_type_flag to GITHUB_OUTPUT
 #!/bin/bash
 set -e # Exit immediately if a command exits with a non-zero status.
 set -u # Treat unset variables as an error when substituting.
@@ -64,6 +64,7 @@ configure_backend() {
 declare BAZEL_BIN_DIR="bazel-bin"
 declare runner_binary_path=""
 declare stats_binary_path=""
+declare tensorboard_binary_path="./$BAZEL_BIN_DIR/xla/tools/benchmarks/json_to_tensorboard"
 declare device_type_flag_value=""
 
 configure_backend
@@ -120,16 +121,22 @@ if [ -z "$stats_binary_path" ] || [ ! -f "$stats_binary_path" ]; then
   echo "::error::Stats binary path not set or binary '$stats_binary_path' not found after build for $HARDWARE_CATEGORY!"
   exit 1
 fi
-echo "Binaries verified: $runner_binary_path, $stats_binary_path"
+if [ -z "$tensorboard_binary_path" ] || [ ! -f "$tensorboard_binary_path" ]; then
+  echo "::error::TensorBoard converter binary path not set or binary '$tensorboard_binary_path' not found after build for $HARDWARE_CATEGORY!"
+  exit 1
+fi
+echo "Binaries verified: $runner_binary_path, $stats_binary_path, $tensorboard_binary_path"
 
 echo "Setting step outputs..."
 {
   echo "runner_binary=$runner_binary_path"
   echo "stats_binary=$stats_binary_path"
+  echo "tensorboard_binary=$tensorboard_binary_path"
   echo "device_type_flag=$device_type_flag_value"
 } >> "$GITHUB_OUTPUT"
 
 echo "  Runner binary: $runner_binary_path"
 echo "  Stats binary: $stats_binary_path"
+echo "  TensorBoard binary: $tensorboard_binary_path"
 echo "  Device type flag: $device_type_flag_value"
 echo "--- Build Script Finished ---"

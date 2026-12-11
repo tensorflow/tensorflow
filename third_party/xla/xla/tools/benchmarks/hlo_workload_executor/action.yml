@@ -133,18 +133,12 @@ runs:
       working-directory: ${{ steps.resolve_xla_source_path.outputs.xla_src_path }}
       env:
         OUTPUT_DIR: ${{ env.WORKLOAD_ARTIFACTS_DIR }}
+        TENSORBOARD_BINARY: ${{ steps.build_binaries.outputs.tensorboard_binary }}
       run: |
         echo "::group::Convert results to TB event files"
         set -euo pipefail
 
-        # Install tensorboard pypi package.
-        # Temporary fix until Bazel BUILD is added.
-        python3 -m pip install \
-          -q \
-          --root-user-action=ignore \
-          tensorboard==2.18.0
-
-        python3 xla/tools/benchmarks/json_to_tensorboard.py \
+        "$TENSORBOARD_BINARY" \
           --results-json="${OUTPUT_DIR}/results.json" \
           --step=0
 

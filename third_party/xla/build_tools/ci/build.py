@@ -73,10 +73,12 @@ _XLA_DEFAULT_TARGET_PATTERNS = (
 _XLA_CPU_PRESUBMIT_BENCHMARKS_DEFAULT_TARGET_PATTERNS = (
     "//xla/tools/multihost_hlo_runner:hlo_runner_main",
     "//xla/tools:compute_xspace_stats_main",
+    "//xla/tools/benchmarks:json_to_tensorboard",
 )
 _XLA_GPU_PRESUBMIT_BENCHMARKS_DEFAULT_TARGET_PATTERNS = (
     "//xla/tools/multihost_hlo_runner:hlo_runner_main_gpu",
     "//xla/tools:compute_xspace_stats_main_gpu",
+    "//xla/tools/benchmarks:json_to_tensorboard",
 )
 _GITHUB_WORKSPACE = os.environ.get("GITHUB_WORKSPACE", "$GITHUB_WORKSPACE")
 _WINDOWS_BAZEL_DNS_SECURITY_PROPERTIES = (
@@ -676,7 +678,9 @@ Build(
     ),
     test_tag_filters=nvidia_single_gpu_test_filters
     + _tag_filters_for_compute_capability(compute_capability=89),
-    build_tag_filters=nvidia_single_gpu_build_filters,
+    # Explicit target list includes untagged json_to_tensorboard; do not filter
+    # out non-GPU targets here.
+    build_tag_filters=(),
     options={
         "run_under": "//build_tools/ci:parallel_gpu_execute",
         "//xla/tsl:ci_build": True,
@@ -703,7 +707,9 @@ Build(
     target_patterns=_XLA_GPU_PRESUBMIT_BENCHMARKS_DEFAULT_TARGET_PATTERNS,
     test_tag_filters=nvidia_single_gpu_test_filters
     + _tag_filters_for_compute_capability(compute_capability=100),
-    build_tag_filters=nvidia_single_gpu_build_filters,
+    # Explicit target list includes untagged json_to_tensorboard; do not filter
+    # out non-GPU targets here.
+    build_tag_filters=(),
     options={
         "run_under": "//build_tools/ci:parallel_gpu_execute",
         "//xla/tsl:ci_build": True,
