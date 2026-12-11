@@ -424,9 +424,10 @@ absl::StatusOr<bool> MoveAnnotationsToCallerTuple(
     CHECK_EQ(root_operand->operand_count(), 1)
         << "A device placement annotation must have exactly one operand.";
 
-    // Clone the annotation to each of the callers.
-    for (HloInstruction* caller_instruction :
-         host_computation->caller_instructions()) {
+    // Clone the annotation to each of the callers in deterministic order.
+    auto callers = host_computation->caller_instructions();
+    absl::c_sort(callers, HloPtrComparator{});
+    for (HloInstruction* caller_instruction : callers) {
       HloComputation* caller_computation = caller_instruction->parent();
       for (HloInstruction* caller_user_gte : caller_instruction->users()) {
         if (caller_user_gte->opcode() != HloOpcode::kGetTupleElement) {
@@ -466,9 +467,10 @@ absl::StatusOr<bool> MoveAnnotationToCallerNonTuple(
   CHECK_EQ(root_instr->operand_count(), 1)
       << "A device placement annotation must have exactly one operand.";
 
-  // Clone the annotation to each of the callers.
-  for (HloInstruction* caller_instruction :
-       host_computation->caller_instructions()) {
+  // Clone the annotation to each of the callers in deterministic order.
+  auto callers = host_computation->caller_instructions();
+  absl::c_sort(callers, HloPtrComparator{});
+  for (HloInstruction* caller_instruction : callers) {
     HloComputation* caller_computation = caller_instruction->parent();
     ABSL_RETURN_IF_ERROR(CloneAnnotationToDestination(caller_computation,
                                                  caller_instruction, root_instr,
