@@ -175,10 +175,12 @@ py_library(
     name = "generate_hlo_test_checks_lib",
     srcs = ["generate_hlo_test_checks.py"],
     strict_deps = True,
+    type_checking = False,
 )
 
 py_binary(
     name = "generate_hlo_test_checks",
     srcs = ["generate_hlo_test_checks.py"],
     strict_deps = True,
+    type_checking = False,
 )

@@ -237,6 +237,7 @@ py_test(
     tags = [
         "no_oss",
     ],
+    type_checking = False,
     deps = [
         ":testlib",
         "//third_party/py/numpy",

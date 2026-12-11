@@ -299,12 +299,14 @@ py_library(
     name = "composite",
     srcs = ["python/composite.py"],
     strict_deps = True,
+    type_checking = False,
 )
 
 py_library(
     name = "tfr_gen",
     srcs = ["python/tfr_gen.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":tfr_wrapper",
         "//tensorflow:tensorflow_py",  # buildcleaner: keep
@@ -352,6 +354,7 @@ py_library(
     name = "op_reg_gen",
     srcs = ["python/op_reg_gen.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow:tensorflow_py",
         "//tensorflow/python/autograph/pyct:transformer",
@@ -378,6 +381,7 @@ py_library(
     name = "test_utils",
     srcs = ["python/test_utils.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow:tensorflow_py",
         "//tensorflow/python/eager:backprop",

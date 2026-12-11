@@ -45,6 +45,7 @@ py_binary(
     name = "gen_quantized_function_library",
     srcs = ["gen_quantized_function_library.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "@absl_py//absl:app",
         "@absl_py//absl/flags",

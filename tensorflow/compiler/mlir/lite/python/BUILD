@@ -475,6 +475,7 @@ py_library(
         "wrap_converter.py",
     ],
     strict_deps = True,
+    type_checking = False,
     visibility = ["//visibility:public"],
     deps = [
         ":_pywrap_converter_api",

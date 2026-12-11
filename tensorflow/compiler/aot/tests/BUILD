@@ -83,6 +83,7 @@ py_binary(
     testonly = 1,
     srcs = ["make_test_graphs.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow/core:protos_all_py",
         "//tensorflow/python/client:session",

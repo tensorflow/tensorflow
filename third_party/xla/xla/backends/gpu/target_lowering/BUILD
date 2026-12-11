@@ -127,6 +127,7 @@ py_binary(
     name = "generate_amdgpu_device_lib_data_tool",
     srcs = ["generate_amdgpu_device_lib_data_tool.py"],
     strict_deps = True,
+    type_checking = False,
 )
 
 genrule(
