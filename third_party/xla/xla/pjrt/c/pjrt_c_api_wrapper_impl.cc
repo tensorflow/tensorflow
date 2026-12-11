@@ -86,6 +86,7 @@ limitations under the License.
 #include "xla/tsl/framework/allocator.h"
 #include "xla/tsl/platform/errors.h"
 #include "xla/tsl/platform/statusor.h"
+#include "xla/tsl/util/no_cfi_call.h"
 #include "xla/util.h"
 #include "xla/xla.pb.h"
 #include "xla/xla_data.pb.h"
@@ -109,7 +110,6 @@ static PJRT_Device* GetCDevice(const PJRT_Client* client,
 }
 static char kLocalStateKey = 0;
 
-ABSL_ATTRIBUTE_NO_SANITIZE_CFI
 static PJRT_Memory_LocalState* GetLocalState(PJRT_Memory* memory) {
   if (!memory || !memory->vtable || !memory->vtable->get_user_data) {
     return nullptr;
@@ -444,7 +444,6 @@ class CApiKeyValueStore : public xla::KeyValueStoreInterface {
         c_put_callback_(c_put_callback),
         put_user_arg_(put_user_arg) {}
 
-  ABSL_ATTRIBUTE_NO_SANITIZE_CFI
   absl::StatusOr<std::string> Get(absl::string_view key,
                                   absl::Duration timeout) override {
     PJRT_CallbackError callback_error =
@@ -459,16 +458,15 @@ class CApiKeyValueStore : public xla::KeyValueStoreInterface {
     args.timeout_in_ms = timeout / absl::Milliseconds(1);
     args.callback_error = &callback_error;
     args.user_arg = get_user_arg_;
-    PJRT_Error* error = c_get_callback_(&args);
+    PJRT_Error* error = tsl::NoCfiCall(c_get_callback_, &args);
     if (error != nullptr) {
       return PjrtErrorToStatus(error);
     }
     auto result = std::string(args.value, args.value_size);
-    args.value_deleter_callback(args.value);
+    tsl::NoCfiCall(args.value_deleter_callback, args.value);
     return result;
   }
 
-  ABSL_ATTRIBUTE_NO_SANITIZE_CFI
   absl::StatusOr<std::string> TryGet(absl::string_view key) override {
     PJRT_CallbackError callback_error =
         [](PJRT_Error_Code code, const char* message, size_t message_size) {
@@ -481,12 +479,12 @@ class CApiKeyValueStore : public xla::KeyValueStoreInterface {
     args.key_size = key.size();
     args.callback_error = &callback_error;
     args.user_arg = try_get_user_arg_;
-    PJRT_Error* error = c_try_get_callback_(&args);
+    PJRT_Error* error = tsl::NoCfiCall(c_try_get_callback_, &args);
     if (error != nullptr) {
       return PjrtErrorToStatus(error);
     }
     auto result = std::string(args.value, args.value_size);
-    args.value_deleter_callback(args.value);
+    tsl::NoCfiCall(args.value_deleter_callback, args.value);
     return result;
   }
 
@@ -499,7 +497,6 @@ class CApiKeyValueStore : public xla::KeyValueStoreInterface {
     return nullptr;
   }
 
-  ABSL_ATTRIBUTE_NO_SANITIZE_CFI
   absl::Status Set(absl::string_view key, absl::string_view value) override {
     PJRT_CallbackError callback_error =
         [](PJRT_Error_Code code, const char* message, size_t message_size) {
@@ -514,7 +511,7 @@ class CApiKeyValueStore : public xla::KeyValueStoreInterface {
     args.value_size = value.size();
     args.callback_error = &callback_error;
     args.user_arg = put_user_arg_;
-    PJRT_Error* error = c_put_callback_(&args);
+    PJRT_Error* error = tsl::NoCfiCall(c_put_callback_, &args);
     if (error != nullptr) {
       return PjrtErrorToStatus(error);
     }
@@ -550,7 +547,6 @@ std::shared_ptr<xla::KeyValueStoreInterface> ToCppKeyValueStore(
 
 // ---------------------------------- Errors -----------------------------------
 
-ABSL_ATTRIBUTE_NO_SANITIZE_CFI
 void PJRT_Error_Destroy(PJRT_Error_Destroy_Args* args) {
   absl::Status struct_size_check = ActualStructSizeIsGreaterOrEqual(
       "PJRT_Error_Destroy_Args", PJRT_Error_Destroy_Args_STRUCT_SIZE,
@@ -564,7 +560,6 @@ void PJRT_Error_Destroy(PJRT_Error_Destroy_Args* args) {
   }
 }
 
-ABSL_ATTRIBUTE_NO_SANITIZE_CFI
 void PJRT_Error_Message(PJRT_Error_Message_Args* args) {
   absl::Status struct_size_check = ActualStructSizeIsGreaterOrEqual(
       "PJRT_Error_Message_Args", PJRT_Error_Message_Args_STRUCT_SIZE,
@@ -578,7 +573,6 @@ void PJRT_Error_Message(PJRT_Error_Message_Args* args) {
   }
 }
 
-ABSL_ATTRIBUTE_NO_SANITIZE_CFI
 PJRT_Error* PJRT_Error_GetCode(PJRT_Error_GetCode_Args* args) {
   PJRT_RETURN_IF_ERROR(ActualStructSizeIsGreaterOrEqual(
       "PJRT_Error_GetCode_Args", PJRT_Error_GetCode_Args_STRUCT_SIZE,
@@ -587,7 +581,6 @@ PJRT_Error* PJRT_Error_GetCode(PJRT_Error_GetCode_Args* args) {
   return nullptr;
 }
 
-ABSL_ATTRIBUTE_NO_SANITIZE_CFI
 PJRT_Error* PJRT_Error_ForEachPayload(PJRT_Error_ForEachPayload_Args* args) {
   PJRT_RETURN_IF_ERROR(ActualStructSizeIsGreaterOrEqual(
       "PJRT_Error_ForEachPayload_Args",
@@ -1562,8 +1555,8 @@ PJRT_Error* PJRT_Client_CreateViewOfDeviceBuffer(
       decltype(args->on_delete_callback) callback;
       void* user_arg;
       void* device_buffer_ptr;
-      ABSL_ATTRIBUTE_NO_SANITIZE_CFI void operator()() const {
-        callback(device_buffer_ptr, user_arg);
+      void operator()() const {
+        tsl::NoCfiCall(callback, device_buffer_ptr, user_arg);
       }
     };
     on_delete_callback =
@@ -2199,9 +2192,9 @@ static xla::SendCallback CSendCallbackToCpp(
   struct SendCallback {
     void* user_arg;
     decltype(c_callback.send_callback) callback;
-    ABSL_ATTRIBUTE_NO_SANITIZE_CFI absl::Status operator()(
-        const xla::PjRtTransferMetadata& unused_metadata, xla::PjRtChunk input,
-        size_t total_size_in_bytes, bool done) const {
+    absl::Status operator()(const xla::PjRtTransferMetadata& unused_metadata,
+                            xla::PjRtChunk input, size_t total_size_in_bytes,
+                            bool done) const {
       PJRT_Chunk c_chunk = ConvertFromCppChunk(std::move(input));
       // PJRT_CallbackError creates PJRT_Error in the implementation, but
       // using the caller's callback status code & message. This way, the
@@ -2214,8 +2207,9 @@ static xla::SendCallback CSendCallbackToCpp(
                              std::string(message, message_size)));
           };
 
-      return PjrtErrorToStatus(callback(&c_chunk, &c_callback_error,
-                                        total_size_in_bytes, done, user_arg));
+      return PjrtErrorToStatus(
+          tsl::NoCfiCall(callback, &c_chunk, &c_callback_error,
+                         total_size_in_bytes, done, user_arg));
     }
   };
   return xla::SendCallback{
@@ -2245,14 +2239,13 @@ static xla::RecvCallback CRecvCallbackToCpp(
   struct RecvCallback {
     void* user_arg;
     decltype(c_callback.recv_callback) callback;
-    ABSL_ATTRIBUTE_NO_SANITIZE_CFI void operator()(
-        const xla::PjRtTransferMetadata& unused_metadata,
-        std::unique_ptr<xla::CopyToDeviceStream> stream) const {
+    void operator()(const xla::PjRtTransferMetadata& unused_metadata,
+                    std::unique_ptr<xla::CopyToDeviceStream> stream) const {
       auto c_stream = std::make_unique<PJRT_CopyToDeviceStream>();
       c_stream->stream = std::move(stream);
       // The callback takes the ownership of the stream and will be
       // responsible for calling its deleter.
-      callback(c_stream.release(), user_arg);
+      tsl::NoCfiCall(callback, c_stream.release(), user_arg);
     }
   };
   return xla::RecvCallback{
@@ -2280,20 +2273,22 @@ static xla::HloOutputCallback CHloOutputCallbackToCpp(
   struct HloOutputCallback {
     void* user_arg;
     decltype(c_callback.callback) callback;
-    ABSL_ATTRIBUTE_NO_SANITIZE_CFI void operator()(
+    void operator()(
         int64_t replica_id, int64_t partition_id,
         absl::Span<std::shared_ptr<const xla::Literal> const> literals) const {
       for (int i = 0; i < literals.size(); ++i) {
         const auto lit = literals[i];
         if (lit != nullptr) {
           absl::Span<const int64_t> dims = lit->shape().dimensions();
-          callback(replica_id, partition_id, lit->untyped_data(), dims.data(),
-                   dims.size(),
-                   pjrt::ConvertToPjRtBufferType(lit->shape().element_type()),
-                   i, user_arg);
+          tsl::NoCfiCall(
+              callback, replica_id, partition_id, lit->untyped_data(),
+              dims.data(), dims.size(),
+              pjrt::ConvertToPjRtBufferType(lit->shape().element_type()), i,
+              user_arg);
         } else {
-          callback(replica_id, partition_id, nullptr, nullptr, 0,
-                   PJRT_Buffer_Type::PJRT_Buffer_Type_INVALID, i, user_arg);
+          tsl::NoCfiCall(callback, replica_id, partition_id, nullptr, nullptr,
+                         0, PJRT_Buffer_Type::PJRT_Buffer_Type_INVALID, i,
+                         user_arg);
         }
       }
     }
@@ -3226,12 +3221,12 @@ PJRT_Error* PJRT_Event_OnReady(PJRT_Event_OnReady_Args* args) {
   struct OnReadyCallback {
     PJRT_Event_OnReadyCallback callback;
     void* user_arg;
-    ABSL_ATTRIBUTE_NO_SANITIZE_CFI void operator()(absl::Status status) const {
+    void operator()(absl::Status status) const {
       PJRT_Error* error = nullptr;
       if (!status.ok()) {
         error = StatusToPjRtError(status);
       }
-      callback(error, user_arg);
+      tsl::NoCfiCall(callback, error, user_arg);
     }
   };
   args->event->future.OnReady(OnReadyCallback{args->callback, args->user_arg});
@@ -3683,7 +3678,6 @@ static void PopulatePjrtClientDevices(PJRT_Client* c_client) {
            c_client->client->addressable_device_count());
 }
 
-ABSL_ATTRIBUTE_NO_SANITIZE_CFI
 static void PopulatePjrtClientMemories(PJRT_Client* c_client) {
   absl::Span<xla::PjRtMemorySpace* const> memory_spaces =
       c_client->client->memory_spaces();

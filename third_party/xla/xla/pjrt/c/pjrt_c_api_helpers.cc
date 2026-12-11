@@ -25,7 +25,6 @@ limitations under the License.
 #include <variant>
 #include <vector>
 
-#include "absl/base/attributes.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/inlined_vector.h"
 #include "absl/functional/any_invocable.h"
@@ -694,8 +693,8 @@ xla::PjRtChunk ConvertToCppChunk(const PJRT_Chunk& chunk) {
   struct Deleter {
     void* deleter_arg;
     decltype(chunk.deleter) deleter;
-    ABSL_ATTRIBUTE_NO_SANITIZE_CFI void operator()(void* data) const {
-      deleter(data, deleter_arg);
+    void operator()(void* data) const {
+      tsl::NoCfiCall(deleter, data, deleter_arg);
     }
   };
   return xla::PjRtChunk(chunk.data, chunk.size,
