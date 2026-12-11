@@ -18,6 +18,7 @@ limitations under the License.
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <memory>
 #include <numeric>
 #include <optional>
@@ -34,14 +35,18 @@ limitations under the License.
 #include "absl/status/status.h"
 #include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
+#include "absl/strings/string_view.h"
 #include "absl/synchronization/mutex.h"
 #include "absl/synchronization/notification.h"
 #include "absl/time/time.h"
 #include "riegeli/base/any.h"
 #include "riegeli/bytes/reader.h"
+#include "riegeli/bytes/string_reader.h"
 #include "xla/backends/cpu/target_machine_options.h"
 #include "xla/client/client_library.h"
+#include "xla/client/executable_build_options.h"
 #include "xla/client/local_client.h"
 #include "xla/debug_options_flags.h"
 #include "xla/future.h"
@@ -50,6 +55,7 @@ limitations under the License.
 #include "xla/literal.h"
 #include "xla/literal_comparison.h"
 #include "xla/literal_util.h"
+#include "xla/parse_flags_from_env.h"
 #include "xla/pjrt/abstract_tracked_device_buffer.h"
 #include "xla/pjrt/common_pjrt_client.h"
 #include "xla/pjrt/host_memory_allocator.h"
@@ -59,6 +65,7 @@ limitations under the License.
 #include "xla/pjrt/pjrt_executable.h"
 #include "xla/pjrt/plugin/xla_cpu/cpu_topology.h"
 #include "xla/pjrt/plugin/xla_cpu/cpu_topology_description.h"
+#include "xla/pjrt/proto/compile_options.pb.h"
 #include "xla/pjrt/se/local_device_state.h"
 #include "xla/pjrt/se/stream_executor_executable.h"
 #include "xla/pjrt/se/stream_executor_platform_id_mapping.h"
@@ -77,6 +84,8 @@ limitations under the License.
 #include "xla/tsl/lib/core/status_test_util.h"
 #include "xla/tsl/platform/env.h"
 #include "xla/tsl/platform/statusor.h"
+#include "xla/tsl/util/proto/proto_matchers.h"
+#include "xla/xla.pb.h"
 #include "xla/xla_data.pb.h"
 #include "tsl/platform/casts.h"
 #include "tsl/platform/path.h"
@@ -145,6 +154,7 @@ namespace {
 
 using ::absl_testing::StatusIs;
 using ::testing::HasSubstr;
+using ::tsl::proto_testing::EqualsProto;
 
 std::shared_ptr<const xla::PjRtTopologyDescription>
 CreateCpuTopologyDescription(size_t cpu_device_count) {
@@ -534,6 +544,268 @@ TEST(PjRtStreamExecutorClientTest, DeserializeAndDump) {
                                        &deserialize_dump_contents));
   }
   EXPECT_EQ(compile_dump_contents, deserialize_dump_contents);
+}
+
+// Appends extra flags to any pre-existing `XLA_FLAGS` (such as
+// `--xla_force_host_platform_device_count=2`) and restores the previous value
+// on scope exit.
+class ScopedXlaFlags {
+ public:
+  explicit ScopedXlaFlags(absl::string_view extra_flags) {
+    if (const char* existing = std::getenv("XLA_FLAGS"); existing != nullptr) {
+      previous_ = existing;
+    }
+    std::string combined = absl::StrCat(
+        previous_.value_or(""), previous_.has_value() ? " " : "", extra_flags);
+    Apply(combined);
+  }
+
+  ~ScopedXlaFlags() { Apply(previous_); }
+
+  ScopedXlaFlags(const ScopedXlaFlags&) = delete;
+  ScopedXlaFlags& operator=(const ScopedXlaFlags&) = delete;
+  ScopedXlaFlags(ScopedXlaFlags&&) = delete;
+  ScopedXlaFlags& operator=(ScopedXlaFlags&&) = delete;
+
+ private:
+  static void Apply(std::optional<absl::string_view> value) {
+    ResetFlagValues();
+    if (value.has_value()) {
+      tsl::setenv("XLA_FLAGS", std::string(*value).c_str(), /*overwrite=*/1);
+    } else {
+      tsl::unsetenv("XLA_FLAGS");
+    }
+    int* pargc = nullptr;
+    std::vector<char*>* pargv = nullptr;
+    ResetFlagsFromEnvForTesting("XLA_FLAGS", &pargc, &pargv);
+    ParseDebugOptionFlagsFromEnv(/*reset_envvar=*/true);
+  }
+
+  std::optional<std::string> previous_;
+};
+
+TEST(PjRtStreamExecutorClientTest,
+     DeserializeAndGetOrLoadExecutableAppliesRuntimeFlags) {
+  tsl::Env* env = tsl::Env::Default();
+  std::string compile_dump_dir;
+  std::string compile_env_dump_dir;
+  std::string serve_dump_dir;
+  ASSERT_TRUE(env->LocalTempFilename(&compile_dump_dir));
+  ASSERT_TRUE(env->LocalTempFilename(&compile_env_dump_dir));
+  ASSERT_TRUE(env->LocalTempFilename(&serve_dump_dir));
+
+  Shape shape = xla::ShapeUtil::MakeScalarShape(F32);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<CommonPjRtClient> client, GetClient());
+  ASSERT_OK_AND_ASSIGN(const PjRtTopologyDescription* topology,
+                       client->GetTopologyDescription());
+
+  CompileOptions compile_options;
+  DebugOptions* build_debug_options =
+      compile_options.executable_build_options.mutable_debug_options();
+  build_debug_options->set_xla_dump_to(compile_dump_dir);
+  build_debug_options->set_xla_gpu_experimental_nccl_window_symmetric(false);
+  build_debug_options->set_xla_gpu_experimental_explicit_launch_ordering(false);
+  build_debug_options->set_xla_gpu_execution_warn_stuck_timeout("45s");
+  build_debug_options->set_xla_gpu_execution_terminate_timeout("123s");
+  build_debug_options->set_xla_gpu_device_execution_warn_stuck_timeout("90s");
+  build_debug_options->set_xla_gpu_device_execution_terminate_timeout("456s");
+  build_debug_options->set_xla_gpu_execution_progress_tracking(7);
+  build_debug_options->set_xla_gpu_executable_warn_stuck_timeout_seconds(99);
+  build_debug_options->set_xla_gpu_executable_terminate_timeout_seconds(199);
+  // Mirror real AOT compilation where `env_option_overrides` remain serialized
+  // alongside `debug_options`.
+  compile_options.env_option_overrides = {
+      {"xla_llvm_enable_alias_scope_metadata", false},
+      {"xla_dump_to", compile_env_dump_dir},
+      {"xla_gpu_experimental_nccl_window_symmetric", false},
+      {"xla_gpu_experimental_explicit_launch_ordering", false},
+      {"xla_gpu_execution_warn_stuck_timeout", std::string("65s")},
+      {"xla_gpu_execution_terminate_timeout", std::string("789s")},
+      {"xla_gpu_device_execution_warn_stuck_timeout", std::string("110s")},
+      {"xla_gpu_device_execution_terminate_timeout", std::string("890s")},
+      {"xla_gpu_execution_progress_tracking", int64_t{42}},
+      {"xla_gpu_executable_warn_stuck_timeout_seconds", int64_t{77}},
+      {"xla_gpu_executable_terminate_timeout_seconds", int64_t{177}},
+  };
+  ASSERT_THAT(compile_options.ApplyAllOptionOverrides(), absl_testing::IsOk());
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtLoadedExecutable> executable,
+      ToyExecutable(
+          *client, shape, [](XlaBuilder& builder) {}, compile_options));
+  ASSERT_OK_AND_ASSIGN(std::string serialized,
+                       executable->SerializeExecutable());
+
+  // Overlay serving flags, enabling sticky-enable flags and omitting
+  // `xla_gpu_device_execution_terminate_timeout` so it takes the serving
+  // default (`"inf"`).
+  ScopedXlaFlags scoped_flags(
+      absl::StrCat("--xla_dump_to=", serve_dump_dir,
+                   " --xla_gpu_experimental_nccl_window_symmetric=true"
+                   " --xla_gpu_experimental_explicit_launch_ordering=true"
+                   " --xla_gpu_execution_warn_stuck_timeout=150s"
+                   " --xla_gpu_execution_terminate_timeout=300s"
+                   " --xla_gpu_device_execution_warn_stuck_timeout=250s"
+                   " --xla_gpu_execution_progress_tracking=5"
+                   " --xla_gpu_executable_warn_stuck_timeout=15"
+                   " --xla_gpu_executable_terminate_timeout=45"));
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<StreamExecutorExecutable> deserialized,
+                       StreamExecutorExecutable::Deserialize(
+                           riegeli::StringReader<>(serialized), *topology,
+                           /*options=*/std::nullopt));
+
+  // Serialize -> Deserialize(std::nullopt) -> Serialize preserves the
+  // serialized compile options and `env_option_overrides` unchanged.
+  ASSERT_OK_AND_ASSIGN(std::string reserialized,
+                       deserialized->SerializeExecutable());
+  ASSERT_OK_AND_ASSIGN(ExecutableAndOptionsProto serialized_proto,
+                       SerializedGpuExecutableFromString(serialized));
+  ASSERT_OK_AND_ASSIGN(ExecutableAndOptionsProto reserialized_proto,
+                       SerializedGpuExecutableFromString(reserialized));
+  EXPECT_THAT(reserialized_proto.compile_options(),
+              EqualsProto(serialized_proto.compile_options()));
+
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<LocalExecutable> local_executable,
+                       deserialized->GetOrLoadExecutable(
+                           xla::ClientLibrary::LocalClientOrDie()));
+  // Stored `compile_options_` retain the serialized compile-time values.
+  EXPECT_EQ(deserialized->compile_options()
+                .executable_build_options.debug_options()
+                .xla_gpu_execution_terminate_timeout(),
+            "789s");
+
+  // Loaded build options apply serving flags while preserving non-runtime
+  // compile-time overrides.
+  const DebugOptions& load_debug_options =
+      local_executable->build_options().debug_options();
+  EXPECT_FALSE(load_debug_options.xla_llvm_enable_alias_scope_metadata());
+  EXPECT_EQ(load_debug_options.xla_dump_to(), serve_dump_dir);
+  EXPECT_TRUE(load_debug_options.xla_gpu_experimental_nccl_window_symmetric());
+  EXPECT_TRUE(
+      load_debug_options.xla_gpu_experimental_explicit_launch_ordering());
+  EXPECT_EQ(load_debug_options.xla_gpu_execution_warn_stuck_timeout(), "150s");
+  EXPECT_EQ(load_debug_options.xla_gpu_execution_terminate_timeout(), "300s");
+  EXPECT_EQ(load_debug_options.xla_gpu_device_execution_warn_stuck_timeout(),
+            "250s");
+  EXPECT_EQ(load_debug_options.xla_gpu_device_execution_terminate_timeout(),
+            "inf");
+  EXPECT_EQ(load_debug_options.xla_gpu_execution_progress_tracking(), 5);
+  EXPECT_EQ(load_debug_options.xla_gpu_executable_warn_stuck_timeout_seconds(),
+            15);
+  EXPECT_EQ(load_debug_options.xla_gpu_executable_terminate_timeout_seconds(),
+            45);
+}
+
+TEST(PjRtStreamExecutorClientTest,
+     DeserializeWithoutBuildDebugOptionsAppliesRuntimeFlags) {
+  Shape shape = xla::ShapeUtil::MakeScalarShape(F32);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<CommonPjRtClient> client, GetClient());
+  ASSERT_OK_AND_ASSIGN(const PjRtTopologyDescription* topology,
+                       client->GetTopologyDescription());
+
+  // 1) Neither `debug_options` nor `env_option_overrides` serialized: stored
+  // `debug_options` stays unset and `LocalClient::Load` reads serving flags.
+  CompileOptions empty_options;
+  ASSERT_FALSE(empty_options.executable_build_options.has_debug_options());
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtLoadedExecutable> empty_exec,
+      ToyExecutable(*client, shape, [](XlaBuilder& builder) {}, empty_options));
+  ASSERT_OK_AND_ASSIGN(std::string serialized_empty,
+                       empty_exec->SerializeExecutable());
+
+  // 2) Only `env_option_overrides` serialized (no `debug_options`): non-runtime
+  // overrides stay intact while timeout/progress fields come from serving
+  // flags.
+  CompileOptions env_only_options;
+  env_only_options.env_option_overrides = {
+      {"xla_llvm_enable_alias_scope_metadata", false},
+      {"xla_gpu_execution_terminate_timeout", std::string("789s")},
+      {"xla_gpu_execution_progress_tracking", int64_t{42}},
+  };
+  ASSERT_FALSE(env_only_options.executable_build_options.has_debug_options());
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtLoadedExecutable> env_only_exec,
+      ToyExecutable(
+          *client, shape, [](XlaBuilder& builder) {}, env_only_options));
+  ASSERT_OK_AND_ASSIGN(std::string serialized_env_only,
+                       env_only_exec->SerializeExecutable());
+
+  ScopedXlaFlags scoped_flags("--xla_gpu_execution_terminate_timeout=240s");
+
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<StreamExecutorExecutable> deserialized_empty,
+      StreamExecutorExecutable::Deserialize(
+          riegeli::StringReader<>(serialized_empty), *topology,
+          /*options=*/std::nullopt));
+  EXPECT_FALSE(deserialized_empty->compile_options()
+                   .executable_build_options.has_debug_options());
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<LocalExecutable> loaded_empty,
+                       deserialized_empty->GetOrLoadExecutable(
+                           xla::ClientLibrary::LocalClientOrDie()));
+  EXPECT_FALSE(loaded_empty->build_options().has_debug_options());
+
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<StreamExecutorExecutable> deserialized_env_only,
+      StreamExecutorExecutable::Deserialize(
+          riegeli::StringReader<>(serialized_env_only), *topology,
+          /*options=*/std::nullopt));
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<LocalExecutable> loaded_env_only,
+                       deserialized_env_only->GetOrLoadExecutable(
+                           xla::ClientLibrary::LocalClientOrDie()));
+  ASSERT_TRUE(loaded_env_only->build_options().has_debug_options());
+  const DebugOptions& loaded_env_debug_options =
+      loaded_env_only->build_options().debug_options();
+  EXPECT_FALSE(loaded_env_debug_options.xla_llvm_enable_alias_scope_metadata());
+  EXPECT_EQ(loaded_env_debug_options.xla_gpu_execution_terminate_timeout(),
+            "240s");
+  EXPECT_EQ(loaded_env_debug_options.xla_gpu_execution_progress_tracking(), 0);
+}
+
+TEST(PjRtStreamExecutorClientTest,
+     DeserializeWithExplicitOptionsAppliesRuntimeFlags) {
+  Shape shape = xla::ShapeUtil::MakeScalarShape(F32);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<CommonPjRtClient> client, GetClient());
+  ASSERT_OK_AND_ASSIGN(const PjRtTopologyDescription* topology,
+                       client->GetTopologyDescription());
+
+  CompileOptions compile_options;
+  compile_options.executable_build_options.mutable_debug_options()
+      ->set_xla_gpu_execution_terminate_timeout("123s");
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtLoadedExecutable> executable,
+      ToyExecutable(
+          *client, shape, [](XlaBuilder& builder) {}, compile_options));
+  ASSERT_OK_AND_ASSIGN(std::string serialized,
+                       executable->SerializeExecutable());
+
+  ScopedXlaFlags scoped_flags(
+      "--xla_gpu_execution_terminate_timeout=999s "
+      "--xla_gpu_execution_progress_tracking=9");
+
+  CompileOptions load_options;
+  load_options.env_option_overrides = {
+      {"xla_llvm_enable_alias_scope_metadata", false},
+      {"xla_gpu_execution_terminate_timeout", std::string("300s")},
+      {"xla_gpu_execution_progress_tracking", int64_t{5}},
+  };
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<StreamExecutorExecutable> deserialized,
+                       StreamExecutorExecutable::Deserialize(
+                           riegeli::StringReader<>(serialized), *topology,
+                           std::move(load_options)));
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<LocalExecutable> local_executable,
+                       deserialized->GetOrLoadExecutable(
+                           xla::ClientLibrary::LocalClientOrDie()));
+  // Stored `compile_options_` retain the passed-in values while loaded build
+  // options uniformly overlay runtime flags.
+  EXPECT_EQ(deserialized->compile_options()
+                .executable_build_options.debug_options()
+                .xla_gpu_execution_terminate_timeout(),
+            "300s");
+  const DebugOptions& load_debug_options =
+      local_executable->build_options().debug_options();
+  EXPECT_FALSE(load_debug_options.xla_llvm_enable_alias_scope_metadata());
+  EXPECT_EQ(load_debug_options.xla_gpu_execution_terminate_timeout(), "999s");
+  EXPECT_EQ(load_debug_options.xla_gpu_execution_progress_tracking(), 9);
 }
 
 TEST(PjRtStreamExecutorClientTest, ExecutePortableRemoteDevice) {

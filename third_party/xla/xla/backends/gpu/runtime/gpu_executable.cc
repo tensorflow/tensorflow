@@ -1982,17 +1982,8 @@ GpuExecutable::ModuleConfigMetadataFromProto(
                                ? config.debug_options()
                                : DefaultDebugOptionsIgnoringFlags();
   // Same overrides as `FromProto` applies to the deserialized module.
-  if (load_time_debug_options.has_xla_dump_to()) {
-    metadata.debug_options.set_xla_dump_to(
-        load_time_debug_options.xla_dump_to());
-  }
-  if (load_time_debug_options.xla_gpu_experimental_nccl_window_symmetric()) {
-    metadata.debug_options.set_xla_gpu_experimental_nccl_window_symmetric(true);
-  }
-  if (load_time_debug_options.xla_gpu_experimental_explicit_launch_ordering()) {
-    metadata.debug_options.set_xla_gpu_experimental_explicit_launch_ordering(
-        true);
-  }
+  ApplyLoadTimeDebugOptionsOverrides(load_time_debug_options,
+                                     metadata.debug_options);
 
   metadata.slice_size = config.partition_size();
 
@@ -2042,25 +2033,14 @@ absl::StatusOr<std::unique_ptr<GpuExecutable>> GpuExecutable::FromProto(
                                               proto.hlo_module_with_config()));
   }
   if (params.debug_module != nullptr) {
-    // The HLO module deserialized from the proto carries xla_dump_to from the
-    // process that originally compiled it. Override with the current process's
-    // dump path so that runtime dumps (checksum logs, etc.) land in the correct
-    // per-process directory.
-    if (params.debug_options.has_xla_dump_to()) {
-      params.debug_module->mutable_config()
-          .mutable_debug_options()
-          .set_xla_dump_to(params.debug_options.xla_dump_to());
-    }
-    if (params.debug_options.xla_gpu_experimental_nccl_window_symmetric()) {
-      params.debug_module->mutable_config()
-          .mutable_debug_options()
-          .set_xla_gpu_experimental_nccl_window_symmetric(true);
-    }
-    if (params.debug_options.xla_gpu_experimental_explicit_launch_ordering()) {
-      params.debug_module->mutable_config()
-          .mutable_debug_options()
-          .set_xla_gpu_experimental_explicit_launch_ordering(true);
-    }
+    // The HLO module deserialized from the proto carries DebugOptions from the
+    // process that originally compiled it. Override runtime-configurable
+    // options (such as dump paths and execution timeouts) from the current
+    // process's DebugOptions so serving flags take effect on loaded
+    // executables.
+    ApplyLoadTimeDebugOptionsOverrides(
+        params.debug_options,
+        params.debug_module->mutable_config().mutable_debug_options());
   }
 
   // Read the runtime metadata straight from the config proto, so that it

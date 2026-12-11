@@ -4533,6 +4533,103 @@ xla::DebugOptions GetDebugOptionsFromFlags() {
   return *flag_values;
 }
 
+void ApplyLoadTimeDebugOptionsOverrides(
+    const DebugOptions& load_time_debug_options,
+    DebugOptions& target_debug_options) {
+  // Any field overridden here must also be registered in `kRuntimeFields` in
+  // `debug_options_runtime_fields.cc`.
+  // Skip redundant writes when `target_debug_options` already matches
+  // `load_time_debug_options` to avoid mutating shared `HloModule` configs on
+  // default-to-default loads.
+
+  // `xla_dump_to` is left unset by `DefaultDebugOptionsIgnoringFlags()`, so it
+  // only overrides when explicitly configured.
+  if (load_time_debug_options.has_xla_dump_to() &&
+      (!target_debug_options.has_xla_dump_to() ||
+       target_debug_options.xla_dump_to() !=
+           load_time_debug_options.xla_dump_to())) {
+    target_debug_options.set_xla_dump_to(load_time_debug_options.xla_dump_to());
+  }
+
+  // Only enable when true so a default `false` does not disable an AOT-compiled
+  // `true` value.
+  if (load_time_debug_options.xla_gpu_experimental_nccl_window_symmetric() &&
+      !target_debug_options.xla_gpu_experimental_nccl_window_symmetric()) {
+    target_debug_options.set_xla_gpu_experimental_nccl_window_symmetric(true);
+  }
+  if (load_time_debug_options.xla_gpu_experimental_explicit_launch_ordering() &&
+      !target_debug_options.xla_gpu_experimental_explicit_launch_ordering()) {
+    target_debug_options.set_xla_gpu_experimental_explicit_launch_ordering(
+        true);
+  }
+
+  // Override the remaining timeout and progress-tracking fields whenever
+  // present in `load_time_debug_options` (which is always true for
+  // flag-derived options from `GetDebugOptionsFromFlags()` /
+  // `DefaultDebugOptionsIgnoringFlags()`).
+  if (load_time_debug_options.has_xla_gpu_execution_warn_stuck_timeout() &&
+      (!target_debug_options.has_xla_gpu_execution_warn_stuck_timeout() ||
+       target_debug_options.xla_gpu_execution_warn_stuck_timeout() !=
+           load_time_debug_options.xla_gpu_execution_warn_stuck_timeout())) {
+    target_debug_options.set_xla_gpu_execution_warn_stuck_timeout(
+        load_time_debug_options.xla_gpu_execution_warn_stuck_timeout());
+  }
+  if (load_time_debug_options.has_xla_gpu_execution_terminate_timeout() &&
+      (!target_debug_options.has_xla_gpu_execution_terminate_timeout() ||
+       target_debug_options.xla_gpu_execution_terminate_timeout() !=
+           load_time_debug_options.xla_gpu_execution_terminate_timeout())) {
+    target_debug_options.set_xla_gpu_execution_terminate_timeout(
+        load_time_debug_options.xla_gpu_execution_terminate_timeout());
+  }
+  if (load_time_debug_options
+          .has_xla_gpu_device_execution_warn_stuck_timeout() &&
+      (!target_debug_options
+            .has_xla_gpu_device_execution_warn_stuck_timeout() ||
+       target_debug_options.xla_gpu_device_execution_warn_stuck_timeout() !=
+           load_time_debug_options
+               .xla_gpu_device_execution_warn_stuck_timeout())) {
+    target_debug_options.set_xla_gpu_device_execution_warn_stuck_timeout(
+        load_time_debug_options.xla_gpu_device_execution_warn_stuck_timeout());
+  }
+  if (load_time_debug_options
+          .has_xla_gpu_device_execution_terminate_timeout() &&
+      (!target_debug_options.has_xla_gpu_device_execution_terminate_timeout() ||
+       target_debug_options.xla_gpu_device_execution_terminate_timeout() !=
+           load_time_debug_options
+               .xla_gpu_device_execution_terminate_timeout())) {
+    target_debug_options.set_xla_gpu_device_execution_terminate_timeout(
+        load_time_debug_options.xla_gpu_device_execution_terminate_timeout());
+  }
+  if (load_time_debug_options.has_xla_gpu_execution_progress_tracking() &&
+      (!target_debug_options.has_xla_gpu_execution_progress_tracking() ||
+       target_debug_options.xla_gpu_execution_progress_tracking() !=
+           load_time_debug_options.xla_gpu_execution_progress_tracking())) {
+    target_debug_options.set_xla_gpu_execution_progress_tracking(
+        load_time_debug_options.xla_gpu_execution_progress_tracking());
+  }
+  if (load_time_debug_options
+          .has_xla_gpu_executable_warn_stuck_timeout_seconds() &&
+      (!target_debug_options
+            .has_xla_gpu_executable_warn_stuck_timeout_seconds() ||
+       target_debug_options.xla_gpu_executable_warn_stuck_timeout_seconds() !=
+           load_time_debug_options
+               .xla_gpu_executable_warn_stuck_timeout_seconds())) {
+    target_debug_options.set_xla_gpu_executable_warn_stuck_timeout_seconds(
+        load_time_debug_options
+            .xla_gpu_executable_warn_stuck_timeout_seconds());
+  }
+  if (load_time_debug_options
+          .has_xla_gpu_executable_terminate_timeout_seconds() &&
+      (!target_debug_options
+            .has_xla_gpu_executable_terminate_timeout_seconds() ||
+       target_debug_options.xla_gpu_executable_terminate_timeout_seconds() !=
+           load_time_debug_options
+               .xla_gpu_executable_terminate_timeout_seconds())) {
+    target_debug_options.set_xla_gpu_executable_terminate_timeout_seconds(
+        load_time_debug_options.xla_gpu_executable_terminate_timeout_seconds());
+  }
+}
+
 DebugOptions GetDebugOptionsFromProtoAndFlags(
     DebugOptions* proto_debug_options) {
   if (proto_debug_options != nullptr) {

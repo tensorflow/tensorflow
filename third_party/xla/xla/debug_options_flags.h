@@ -92,6 +92,21 @@ DebugOptions GetDebugOptionsFromFlags();
 // Gets a DebugOptions proto that reflects the defaults as if no flags were set.
 DebugOptions DefaultDebugOptionsIgnoringFlags();
 
+// Copies runtime-configurable load-time options from `load_time_debug_options`
+// onto `target_debug_options`:
+//   - `xla_dump_to` is copied when present (unset by
+//     `DefaultDebugOptionsIgnoringFlags()`).
+//   - Sticky-enable flags (`xla_gpu_experimental_nccl_window_symmetric`,
+//     `xla_gpu_experimental_explicit_launch_ordering`) are copied only when
+//     true so a default `false` does not disable an AOT-compiled `true` value.
+//   - GPU execution timeout and progress-tracking fields are copied whenever
+//     present (so flag-derived options from `GetDebugOptionsFromFlags()` /
+//     `DefaultDebugOptionsIgnoringFlags()` replace compile-time values, while a
+//     bare `DebugOptions()` leaves them unchanged).
+void ApplyLoadTimeDebugOptionsOverrides(
+    const DebugOptions& load_time_debug_options,
+    DebugOptions& target_debug_options);
+
 // Processes DebugOptions by starting with options from a proto (if provided) or
 // default options, and then applying overrides from the XLA_FLAGS environment
 // variable.

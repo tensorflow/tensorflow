@@ -37,7 +37,9 @@ limitations under the License.
 #include "riegeli/bytes/string_writer.h"
 #include "riegeli/bytes/wrapping_reader.h"
 #include "riegeli/messages/parse_message.h"
+#include "xla/client/executable_build_options.h"
 #include "xla/client/local_client.h"
+#include "xla/debug_options_flags.h"
 #include "xla/layout.h"
 #include "xla/pjrt/compiled_memory_stats.h"
 #include "xla/pjrt/host_memory_spaces.h"
@@ -357,9 +359,18 @@ StreamExecutorExecutable::GetOrLoadExecutable(LocalClient* client) {
     if (aot_executable == nullptr) {
       return absl::InternalError("No local executable");
     }
+    ExecutableBuildOptions build_options =
+        compile_options_.executable_build_options;
+    // Overlay runtime-configurable load-time flags onto a copy so stored
+    // `compile_options_` and round-trip serialization remain untouched. When
+    // `debug_options` is absent, `LocalClient::LoadInternal` already reads
+    // `GetDebugOptionsFromFlags()` directly.
+    if (build_options.has_debug_options()) {
+      ApplyLoadTimeDebugOptionsOverrides(
+          GetDebugOptionsFromFlags(), *build_options.mutable_debug_options());
+    }
     ABSL_ASSIGN_OR_RETURN(auto local_executable,
-                     client->Load(std::move(aot_executable),
-                                  compile_options_.executable_build_options));
+                     client->Load(std::move(aot_executable), build_options));
     std::shared_ptr<LocalExecutable> shared_exec = std::move(local_executable);
     executables_ = shared_exec;
     local_client_ = client;

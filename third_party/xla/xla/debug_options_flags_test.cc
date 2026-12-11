@@ -753,5 +753,93 @@ TEST(DebugOptions, DefaultToAlgDotBf16ExplicitlySetIndicator) {
   tsl::unsetenv("XLA_FLAGS");
   ResetFlagsFromEnvForTesting("XLA_FLAGS", &pargc, &pargv);
 }
+
+TEST(DebugOptions, ApplyLoadTimeDebugOptionsOverrides) {
+  DebugOptions target = DefaultDebugOptionsIgnoringFlags();
+  target.set_xla_llvm_enable_alias_scope_metadata(false);
+  target.set_xla_dump_to("/compile/dump");
+  target.set_xla_gpu_experimental_nccl_window_symmetric(false);
+  target.set_xla_gpu_experimental_explicit_launch_ordering(false);
+  target.set_xla_gpu_execution_warn_stuck_timeout("45s");
+  target.set_xla_gpu_execution_terminate_timeout("123s");
+  target.set_xla_gpu_device_execution_warn_stuck_timeout("90s");
+  target.set_xla_gpu_device_execution_terminate_timeout("456s");
+  target.set_xla_gpu_execution_progress_tracking(7);
+  target.set_xla_gpu_executable_warn_stuck_timeout_seconds(99);
+  target.set_xla_gpu_executable_terminate_timeout_seconds(199);
+
+  // Bare DebugOptions leaves every target field untouched.
+  ApplyLoadTimeDebugOptionsOverrides(DebugOptions(), target);
+  EXPECT_FALSE(target.xla_llvm_enable_alias_scope_metadata());
+  EXPECT_EQ(target.xla_dump_to(), "/compile/dump");
+  EXPECT_FALSE(target.xla_gpu_experimental_nccl_window_symmetric());
+  EXPECT_FALSE(target.xla_gpu_experimental_explicit_launch_ordering());
+  EXPECT_EQ(target.xla_gpu_execution_warn_stuck_timeout(), "45s");
+  EXPECT_EQ(target.xla_gpu_execution_terminate_timeout(), "123s");
+  EXPECT_EQ(target.xla_gpu_device_execution_warn_stuck_timeout(), "90s");
+  EXPECT_EQ(target.xla_gpu_device_execution_terminate_timeout(), "456s");
+  EXPECT_EQ(target.xla_gpu_execution_progress_tracking(), 7);
+  EXPECT_EQ(target.xla_gpu_executable_warn_stuck_timeout_seconds(), 99);
+  EXPECT_EQ(target.xla_gpu_executable_terminate_timeout_seconds(), 199);
+
+  // Explicit values overwrite all 10 load-time fields without touching others.
+  DebugOptions load_time;
+  load_time.set_xla_llvm_enable_alias_scope_metadata(true);
+  load_time.set_xla_dump_to("/serve/dump");
+  load_time.set_xla_gpu_experimental_nccl_window_symmetric(true);
+  load_time.set_xla_gpu_experimental_explicit_launch_ordering(true);
+  load_time.set_xla_gpu_execution_warn_stuck_timeout("150s");
+  load_time.set_xla_gpu_execution_terminate_timeout("300s");
+  load_time.set_xla_gpu_device_execution_warn_stuck_timeout("450s");
+  load_time.set_xla_gpu_device_execution_terminate_timeout("600s");
+  load_time.set_xla_gpu_execution_progress_tracking(5);
+  load_time.set_xla_gpu_executable_warn_stuck_timeout_seconds(15);
+  load_time.set_xla_gpu_executable_terminate_timeout_seconds(45);
+  ApplyLoadTimeDebugOptionsOverrides(load_time, target);
+
+  EXPECT_FALSE(target.xla_llvm_enable_alias_scope_metadata());
+  EXPECT_EQ(target.xla_dump_to(), "/serve/dump");
+  EXPECT_TRUE(target.xla_gpu_experimental_nccl_window_symmetric());
+  EXPECT_TRUE(target.xla_gpu_experimental_explicit_launch_ordering());
+  EXPECT_EQ(target.xla_gpu_execution_warn_stuck_timeout(), "150s");
+  EXPECT_EQ(target.xla_gpu_execution_terminate_timeout(), "300s");
+  EXPECT_EQ(target.xla_gpu_device_execution_warn_stuck_timeout(), "450s");
+  EXPECT_EQ(target.xla_gpu_device_execution_terminate_timeout(), "600s");
+  EXPECT_EQ(target.xla_gpu_execution_progress_tracking(), 5);
+  EXPECT_EQ(target.xla_gpu_executable_warn_stuck_timeout_seconds(), 15);
+  EXPECT_EQ(target.xla_gpu_executable_terminate_timeout_seconds(), 45);
+
+  // Sticky-enable flags are copied only when true (explicit `false` does not
+  // clear `true`).
+  DebugOptions disable_sticky;
+  disable_sticky.set_xla_gpu_experimental_nccl_window_symmetric(false);
+  disable_sticky.set_xla_gpu_experimental_explicit_launch_ordering(false);
+  ApplyLoadTimeDebugOptionsOverrides(disable_sticky, target);
+  EXPECT_TRUE(target.xla_gpu_experimental_nccl_window_symmetric());
+  EXPECT_TRUE(target.xla_gpu_experimental_explicit_launch_ordering());
+
+  // DefaultDebugOptionsIgnoringFlags() populates the 7 timeout/progress fields
+  // (replacing target values with defaults) while leaving `xla_dump_to` unset
+  // and sticky-enable flags unchanged when false.
+  const DebugOptions defaults = DefaultDebugOptionsIgnoringFlags();
+  ApplyLoadTimeDebugOptionsOverrides(defaults, target);
+  EXPECT_EQ(target.xla_dump_to(), "/serve/dump");
+  EXPECT_TRUE(target.xla_gpu_experimental_nccl_window_symmetric());
+  EXPECT_TRUE(target.xla_gpu_experimental_explicit_launch_ordering());
+  EXPECT_EQ(target.xla_gpu_execution_warn_stuck_timeout(),
+            defaults.xla_gpu_execution_warn_stuck_timeout());
+  EXPECT_EQ(target.xla_gpu_execution_terminate_timeout(),
+            defaults.xla_gpu_execution_terminate_timeout());
+  EXPECT_EQ(target.xla_gpu_device_execution_warn_stuck_timeout(),
+            defaults.xla_gpu_device_execution_warn_stuck_timeout());
+  EXPECT_EQ(target.xla_gpu_device_execution_terminate_timeout(),
+            defaults.xla_gpu_device_execution_terminate_timeout());
+  EXPECT_EQ(target.xla_gpu_execution_progress_tracking(),
+            defaults.xla_gpu_execution_progress_tracking());
+  EXPECT_EQ(target.xla_gpu_executable_warn_stuck_timeout_seconds(),
+            defaults.xla_gpu_executable_warn_stuck_timeout_seconds());
+  EXPECT_EQ(target.xla_gpu_executable_terminate_timeout_seconds(),
+            defaults.xla_gpu_executable_terminate_timeout_seconds());
+}
 }  // namespace
 }  // namespace xla

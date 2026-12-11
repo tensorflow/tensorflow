@@ -28,6 +28,7 @@ limitations under the License.
 #include <gtest/gtest.h>
 #include "absl/base/log_severity.h"
 #include "absl/cleanup/cleanup.h"
+#include "absl/functional/any_invocable.h"
 #include "absl/log/scoped_mock_log.h"
 #include "absl/numeric/int128.h"
 #include "absl/status/status.h"
@@ -132,10 +133,12 @@ limitations under the License.
 
 namespace xla::gpu {
 namespace {
+using ::testing::_;
 using ::testing::ElementsAre;
 using ::testing::ElementsAreArray;
 using ::testing::Field;
 using ::testing::FieldsAre;
+using ::testing::HasSubstr;
 using ::testing::Optional;
 using ::testing::Pair;
 using ::testing::Pointee;
@@ -2946,6 +2949,241 @@ TEST_F(GpuExecutableTest,
   EXPECT_THAT(GpuExecutable::Create(std::move(params)),
               absl_testing::StatusIs(absl::StatusCode::kInvalidArgument,
                                      HasSubstr("command buffers")));
+}
+
+TEST_F(GpuExecutableTest,
+       FromProtoPropagatesExecutionTimeoutsWithAndWithoutEmbeddedModule) {
+  ASSERT_OK_AND_ASSIGN(
+      se::Platform * platform,
+      se::PlatformManager::PlatformWithId(stream_executor_platform_id()));
+
+  constexpr absl::string_view kHloText = R"hlo(
+    HloModule test_module
+    ENTRY comp {
+      ROOT c = f32[] constant(1.0)
+    })hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> compile_time_module,
+                       ParseAndReturnUnverifiedModule(kHloText));
+  DebugOptions& compile_time_options =
+      compile_time_module->mutable_config().mutable_debug_options();
+  compile_time_options.set_xla_dump_to("/compile/dump");
+  compile_time_options.set_xla_gpu_experimental_nccl_window_symmetric(true);
+  compile_time_options.set_xla_gpu_execution_warn_stuck_timeout("inf");
+  compile_time_options.set_xla_gpu_execution_terminate_timeout("inf");
+  compile_time_options.set_xla_gpu_device_execution_warn_stuck_timeout("inf");
+  compile_time_options.set_xla_gpu_device_execution_terminate_timeout("inf");
+  compile_time_options.set_xla_gpu_execution_progress_tracking(0);
+  compile_time_options.set_xla_gpu_executable_warn_stuck_timeout_seconds(10);
+  compile_time_options.set_xla_gpu_executable_terminate_timeout_seconds(30);
+
+  GpuExecutable::Params params;
+  params.module_name = "test_module";
+  params.executable = std::make_unique<ThunkExecutor>(ThunkSequence{});
+  params.device_description = device_description();
+  params.enable_debug_info_manager = false;
+  params.debug_module = std::move(compile_time_module);
+  SetDummyBufferAssignment(params);
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<GpuExecutable> reference_executable,
+                       GpuExecutable::Create(std::move(params)));
+  ASSERT_OK_AND_ASSIGN(GpuExecutableProto proto_with_module,
+                       reference_executable->ToProto());
+  ASSERT_TRUE(proto_with_module.has_hlo_module_with_config());
+
+  // Unset load-time options preserve serialized compile-time values.
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<GpuExecutable> exec_with_unset_load_options,
+      GpuExecutable::FromProto(proto_with_module, device_description(),
+                               "TEST_PLATFORM", DebugOptions()));
+  const DebugOptions& preserved_options =
+      exec_with_unset_load_options->runtime_debug_options();
+  EXPECT_EQ(preserved_options.xla_dump_to(), "/compile/dump");
+  EXPECT_TRUE(preserved_options.xla_gpu_experimental_nccl_window_symmetric());
+  EXPECT_EQ(preserved_options.xla_gpu_execution_warn_stuck_timeout(), "inf");
+  EXPECT_EQ(preserved_options.xla_gpu_execution_terminate_timeout(), "inf");
+  EXPECT_EQ(preserved_options.xla_gpu_device_execution_warn_stuck_timeout(),
+            "inf");
+  EXPECT_EQ(preserved_options.xla_gpu_device_execution_terminate_timeout(),
+            "inf");
+  EXPECT_EQ(preserved_options.xla_gpu_execution_progress_tracking(), 0);
+  EXPECT_EQ(preserved_options.xla_gpu_executable_warn_stuck_timeout_seconds(),
+            10);
+  EXPECT_EQ(preserved_options.xla_gpu_executable_terminate_timeout_seconds(),
+            30);
+
+  // Sticky-enable transitions `xla_gpu_experimental_nccl_window_symmetric` from
+  // serialized `false` to load-time `true`.
+  GpuExecutableProto proto_symmetric_false = proto_with_module;
+  proto_symmetric_false.mutable_hlo_module_with_config()
+      ->mutable_config()
+      ->mutable_debug_options()
+      ->set_xla_gpu_experimental_nccl_window_symmetric(false);
+  DebugOptions enable_symmetric = DefaultDebugOptionsIgnoringFlags();
+  enable_symmetric.set_xla_gpu_experimental_nccl_window_symmetric(true);
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<GpuExecutable> exec_with_symmetric_enabled,
+      GpuExecutable::FromProto(proto_symmetric_false, device_description(),
+                               "TEST_PLATFORM", enable_symmetric));
+  EXPECT_TRUE(exec_with_symmetric_enabled->runtime_debug_options()
+                  .xla_gpu_experimental_nccl_window_symmetric());
+
+  GpuExecutableProto proto_with_config_only = proto_with_module;
+  proto_with_config_only.mutable_hlo_module_with_config()->clear_hlo_module();
+
+  GpuExecutableProto proto_without_module_or_config = proto_with_module;
+  proto_without_module_or_config.clear_hlo_module_with_config();
+
+  se::MockStreamExecutor executor;
+  se::MockStream stream;
+  const se::GpuComputeCapability& compute_capability =
+      device_description().gpu_compute_capability();
+  EXPECT_CALL(executor, GetPlatform()).WillRepeatedly(Return(platform));
+  EXPECT_CALL(executor, device_ordinal()).WillRepeatedly(Return(0));
+  EXPECT_CALL(executor, SynchronizeAllActivity()).WillRepeatedly(Return(true));
+  EXPECT_CALL(executor, Activate()).WillRepeatedly([]() { return nullptr; });
+  EXPECT_CALL(stream, parent()).WillRepeatedly(Return(&executor));
+  EXPECT_CALL(stream, DoHostCallbackWithStatus(_))
+      .WillRepeatedly([](absl::AnyInvocable<absl::Status() &&> callback) {
+        return std::move(callback)();
+      });
+  if (const se::CudaComputeCapability* cuda_cc =
+          compute_capability.cuda_compute_capability()) {
+    EXPECT_CALL(stream, GetCudaComputeCapability())
+        .WillRepeatedly(Return(*cuda_cc));
+  }
+  if (const se::RocmComputeCapability* rocm_cc =
+          compute_capability.rocm_compute_capability()) {
+    EXPECT_CALL(stream, GetRocmComputeCapability())
+        .WillRepeatedly(Return(*rocm_cc));
+  }
+
+  DeviceAssignment device_assn(/*replica_count=*/1, /*computation_count=*/1);
+  device_assn.FillIota(0);
+  LoopbackCollectives loopback_collectives;
+  GpuExecutableRunOptions gpu_opts;
+  gpu_opts.set_collectives(&loopback_collectives);
+  FakeDeviceAddressAllocator allocator(platform);
+
+  auto execute_with_options =
+      [&](const GpuExecutableProto& proto,
+          const DebugOptions& load_time_options) -> absl::Status {
+    ABSL_ASSIGN_OR_RETURN(
+        std::unique_ptr<GpuExecutable> exec,
+        GpuExecutable::FromProto(proto, device_description(), "TEST_PLATFORM",
+                                 load_time_options));
+    const DebugOptions& exec_runtime_options = exec->runtime_debug_options();
+    EXPECT_EQ(exec_runtime_options.xla_dump_to(),
+              load_time_options.xla_dump_to());
+    EXPECT_EQ(exec_runtime_options.xla_gpu_execution_warn_stuck_timeout(),
+              load_time_options.xla_gpu_execution_warn_stuck_timeout());
+    EXPECT_EQ(exec_runtime_options.xla_gpu_execution_terminate_timeout(),
+              load_time_options.xla_gpu_execution_terminate_timeout());
+    EXPECT_EQ(
+        exec_runtime_options.xla_gpu_device_execution_warn_stuck_timeout(),
+        load_time_options.xla_gpu_device_execution_warn_stuck_timeout());
+    EXPECT_EQ(exec_runtime_options.xla_gpu_device_execution_terminate_timeout(),
+              load_time_options.xla_gpu_device_execution_terminate_timeout());
+    EXPECT_EQ(exec_runtime_options.xla_gpu_execution_progress_tracking(),
+              load_time_options.xla_gpu_execution_progress_tracking());
+    EXPECT_EQ(
+        exec_runtime_options.xla_gpu_executable_warn_stuck_timeout_seconds(),
+        load_time_options.xla_gpu_executable_warn_stuck_timeout_seconds());
+    EXPECT_EQ(
+        exec_runtime_options.xla_gpu_executable_terminate_timeout_seconds(),
+        load_time_options.xla_gpu_executable_terminate_timeout_seconds());
+
+    if (proto.has_hlo_module_with_config()) {
+      EXPECT_TRUE(
+          exec_runtime_options.xla_gpu_experimental_nccl_window_symmetric());
+      if (proto.hlo_module_with_config().has_hlo_module()) {
+        EXPECT_TRUE(exec->has_module());
+        EXPECT_THAT(exec_runtime_options,
+                    EqualsProto(exec->module_config().debug_options()));
+      } else {
+        EXPECT_FALSE(exec->has_module());
+      }
+    } else {
+      EXPECT_FALSE(exec->has_module());
+    }
+
+    ExecutableRunOptions exec_run_options;
+    exec_run_options.set_stream(&stream);
+    exec_run_options.set_allocator(&allocator);
+    exec_run_options.set_device_assignment(&device_assn);
+    exec_run_options.set_gpu_executable_run_options(&gpu_opts);
+    exec_run_options.set_run_id(RunId(1));
+    ServiceExecutableRunOptions run_opts(exec_run_options);
+    return exec->ExecuteAsyncOnStream(&run_opts, std::vector<ExecutionInput>{})
+        .status();
+  };
+
+  struct ProtoVariant {
+    absl::string_view label;
+    const GpuExecutableProto* proto;
+  };
+  for (const ProtoVariant& variant :
+       {ProtoVariant{"with_module", &proto_with_module},
+        ProtoVariant{"with_config_only", &proto_with_config_only},
+        ProtoVariant{"without_module_or_config",
+                     &proto_without_module_or_config}}) {
+    SCOPED_TRACE(variant.label);
+    DebugOptions valid_options = DefaultDebugOptionsIgnoringFlags();
+    valid_options.set_xla_dump_to("/serve/dump");
+    valid_options.set_xla_gpu_experimental_nccl_window_symmetric(false);
+    valid_options.set_xla_gpu_execution_warn_stuck_timeout("150s");
+    valid_options.set_xla_gpu_execution_terminate_timeout("300s");
+    valid_options.set_xla_gpu_device_execution_warn_stuck_timeout("450s");
+    valid_options.set_xla_gpu_device_execution_terminate_timeout("600s");
+    valid_options.set_xla_gpu_execution_progress_tracking(5);
+    valid_options.set_xla_gpu_executable_warn_stuck_timeout_seconds(15);
+    valid_options.set_xla_gpu_executable_terminate_timeout_seconds(45);
+    EXPECT_THAT(execute_with_options(*variant.proto, valid_options),
+                absl_testing::IsOk());
+
+    DebugOptions invalid_host_warn_options = valid_options;
+    invalid_host_warn_options.set_xla_gpu_execution_warn_stuck_timeout(
+        "not_a_duration");
+    EXPECT_THAT(
+        execute_with_options(*variant.proto, invalid_host_warn_options),
+        absl_testing::StatusIs(
+            absl::StatusCode::kInternal,
+            HasSubstr(
+                "Failed to parse non-negative XLA host execution warn stuck "
+                "timeout")));
+
+    DebugOptions invalid_host_timeout_options = valid_options;
+    invalid_host_timeout_options.set_xla_gpu_execution_terminate_timeout(
+        "not_a_duration");
+    EXPECT_THAT(
+        execute_with_options(*variant.proto, invalid_host_timeout_options),
+        absl_testing::StatusIs(
+            absl::StatusCode::kInternal,
+            HasSubstr(
+                "Failed to parse non-negative XLA host execution terminate "
+                "timeout")));
+
+    DebugOptions invalid_device_warn_options = valid_options;
+    invalid_device_warn_options.set_xla_gpu_device_execution_warn_stuck_timeout(
+        "not_a_duration");
+    EXPECT_THAT(
+        execute_with_options(*variant.proto, invalid_device_warn_options),
+        absl_testing::StatusIs(
+            absl::StatusCode::kInternal,
+            HasSubstr(
+                "Failed to parse non-negative XLA device execution warn stuck "
+                "timeout")));
+
+    DebugOptions invalid_device_timeout_options = valid_options;
+    invalid_device_timeout_options
+        .set_xla_gpu_device_execution_terminate_timeout("not_a_duration");
+    EXPECT_THAT(
+        execute_with_options(*variant.proto, invalid_device_timeout_options),
+        absl_testing::StatusIs(
+            absl::StatusCode::kInternal,
+            HasSubstr(
+                "Failed to parse non-negative XLA device execution terminate "
+                "timeout")));
+  }
 }
 
 int64_t BufferSizeBytes(const BufferValue& buffer) {

@@ -7069,6 +7069,7 @@ xla_test(
         "//xla/util/split_proto:split_proto_reader",
         "@com_google_absl//absl/base:log_severity",
         "@com_google_absl//absl/cleanup",
+        "@com_google_absl//absl/functional:any_invocable",
         "@com_google_absl//absl/log:scoped_mock_log",
         "@com_google_absl//absl/numeric:int128",
         "@com_google_absl//absl/status",
