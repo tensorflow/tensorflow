@@ -58,6 +58,7 @@ namespace sdy {
 namespace {
 
 constexpr char kInspectShardingTargetName[] = "InspectSharding";
+constexpr llvm::StringLiteral kDceSinkTargetName = "dce_sink";
 
 // Resolves the input sharding of an `@InspectSharding` custom call and converts
 // it to an `xla::HloSharding`. If `operand(0)` is a `BlockArgument` whose
@@ -362,10 +363,12 @@ struct CustomCallShardingRuleOpInterface
         xla::GetCustomCallPartitioner(
             absl::string_view(callTargetName.data(), callTargetName.size()));
     if (callTargetName == kCustomSPMDPartitioningTargetName ||
+        callTargetName == kDceSinkTargetName ||
         (partitioner != nullptr && partitioner->SupportsMlirPartitioning())) {
       // Return no static rule without warning: JAX attaches
-      // `sdy.sharding_rule` directly when provided, and MLIR-capable custom
-      // call partitioners lower during export.
+      // `sdy.sharding_rule` directly when provided, MLIR-capable custom call
+      // partitioners lower during export, and `dce_sink` preserves operand
+      // shardings without explicit reshards.
       return mlir::sdy::OpShardingRuleAttr();
     }
     // TODO(b/327191011): output unregistered op stats instead.

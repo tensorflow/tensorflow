@@ -26615,6 +26615,140 @@ ENTRY entry {
   EXPECT_EQ(shifted_num_add->operand(1)->literal().GetFirstInteger(), 2);
 }
 
+TEST_P(SpmdPartitioningTest, DceSinkWithShardedOperandAndLayoutConstraints) {
+  absl::string_view hlo_string = R"(
+HloModule module
+
+ENTRY entry {
+  %param = f32[8,4]{1,0} parameter(0), sharding={devices=[2,2]<=[4]}
+  %add = f32[8,4]{1,0} add(%param, %param), sharding={devices=[2,2]<=[4]},
+    frontend_attributes={_xla_other_attribute="operand_attr"}
+  %sink = () custom-call(%add), custom_call_target="dce_sink",
+    operand_layout_constraints={f32[8,4]{0,1}},
+    custom_call_has_side_effect=true,
+    api_version=API_VERSION_TYPED_FFI,
+    frontend_attributes={_xla_other_attribute="sink_attr"}
+  ROOT %out = f32[8,4]{1,0} copy(%param), sharding={devices=[2,2]<=[4]}
+})";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       PartitionComputation(hlo_string, /*num_devices=*/4));
+  VerifyNoCollectives(module.get());
+
+  HloInstruction* sink = FindInstruction(module.get(), HloOpcode::kCustomCall);
+  ASSERT_NE(sink, nullptr) << module->ToString();
+  const auto* custom_call = Cast<HloCustomCallInstruction>(sink);
+  EXPECT_EQ(custom_call->custom_call_target(), "dce_sink");
+  EXPECT_TRUE(custom_call->custom_call_has_side_effect());
+  EXPECT_EQ(custom_call->api_version(), API_VERSION_TYPED_FFI);
+  EXPECT_EQ(custom_call->get_frontend_attribute("_xla_other_attribute"),
+            "sink_attr");
+  EXPECT_TRUE(ShapeUtil::IsEmptyTuple(custom_call->shape()));
+  EXPECT_THAT(custom_call->operand(0), AllOf(op::Add(), op::Shape("f32[4,2]")));
+  EXPECT_EQ(
+      custom_call->operand(0)->get_frontend_attribute("_xla_other_attribute"),
+      "operand_attr");
+  ASSERT_TRUE(custom_call->layout_constrained());
+  ASSERT_EQ(custom_call->operand_shapes_with_layout().size(), 1);
+  EXPECT_EQ(custom_call->operand_shapes_with_layout()[0],
+            ShapeUtil::MakeShapeWithDenseLayout(F32, {4, 2}, {0, 1}));
+}
+
+TEST_P(SpmdPartitioningTest, DceSinkWithReplicatedAndMultipleOperands) {
+  absl::string_view hlo_string = R"(
+HloModule module
+
+ENTRY entry {
+  %scalar = f32[] parameter(0), sharding={replicated}
+  %sharded = f32[8]{0} parameter(1), sharding={devices=[2]<=[2]}
+  ROOT %sink = () custom-call(%scalar, %sharded), custom_call_target="dce_sink",
+    operand_layout_constraints={f32[], f32[8]{0}},
+    custom_call_has_side_effect=true,
+    api_version=API_VERSION_TYPED_FFI,
+    sharding={replicated}
+})";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       PartitionComputation(hlo_string, /*num_devices=*/2));
+  VerifyNoCollectives(module.get());
+
+  HloInstruction* sink = module->entry_computation()->root_instruction();
+  ASSERT_EQ(sink->opcode(), HloOpcode::kCustomCall);
+  const auto* custom_call = Cast<HloCustomCallInstruction>(sink);
+  EXPECT_EQ(custom_call->custom_call_target(), "dce_sink");
+  EXPECT_TRUE(ShapeUtil::IsEmptyTuple(custom_call->shape()));
+  ASSERT_EQ(custom_call->operand_count(), 2);
+  EXPECT_THAT(custom_call->operand(0), op::Shape("f32[]"));
+  EXPECT_THAT(custom_call->operand(1), op::Shape("f32[4]"));
+  ASSERT_TRUE(custom_call->layout_constrained());
+  EXPECT_THAT(custom_call->operand_shapes_with_layout(),
+              ElementsAre(ShapeUtil::MakeShape(F32, {}),
+                          ShapeUtil::MakeShapeWithDenseLayout(F32, {4}, {0})));
+}
+
+TEST_P(SpmdPartitioningTest, DceSinkWithoutLayoutConstraints) {
+  absl::string_view hlo_string = R"(
+HloModule module
+
+ENTRY entry {
+  %param = f32[8,4]{1,0} parameter(0), sharding={devices=[2,2]<=[4]}
+  ROOT %sink = () custom-call(%param), custom_call_target="dce_sink",
+    custom_call_has_side_effect=true,
+    api_version=API_VERSION_TYPED_FFI
+})";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       PartitionComputation(hlo_string, /*num_devices=*/4));
+  VerifyNoCollectives(module.get());
+
+  HloInstruction* sink = module->entry_computation()->root_instruction();
+  ASSERT_EQ(sink->opcode(), HloOpcode::kCustomCall);
+  const auto* custom_call = Cast<HloCustomCallInstruction>(sink);
+  EXPECT_EQ(custom_call->custom_call_target(), "dce_sink");
+  EXPECT_FALSE(custom_call->layout_constrained());
+  EXPECT_THAT(custom_call->operand(0), op::Shape("f32[4,2]"));
+}
+
+TEST_P(SpmdPartitioningTest, DceSinkGspmdShardingPropagationAndPartitioning) {
+  absl::string_view hlo_string = R"(
+HloModule module
+
+ENTRY entry {
+  %param = f32[8]{0} parameter(0), sharding={devices=[2]<=[2]}
+  %add = f32[8]{0} add(%param, %param),
+    frontend_attributes={_xla_other_attribute="keep_me"}
+  %sink = () custom-call(%add), custom_call_target="dce_sink",
+    operand_layout_constraints={f32[8]{0}},
+    custom_call_has_side_effect=true,
+    api_version=API_VERSION_TYPED_FFI
+  ROOT %out = f32[8]{0} copy(%param), sharding={devices=[2]<=[2]}
+})";
+  HloModuleConfig config =
+      GetModuleConfigForTest(/*replica_count=*/1, /*num_partitions=*/2);
+  config.set_use_spmd_partitioning(true);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(hlo_string, config));
+
+  HloPassPipeline pass("gspmd-partitioning");
+  pass.AddPass<ShardingPropagation>(/*is_spmd=*/true);
+  pass.AddPass<SpmdPartitioner>(
+      /*num_partitions=*/2, /*num_replicas=*/1, SpmdPartitionerOptions{},
+      GetDefaultCollectiveOpsCreator(/*num_partitions=*/2, /*num_replicas=*/1));
+  pass.AddPass<HloVerifier>(/*layout_sensitive=*/false,
+                            /*allow_mixed_precision=*/false);
+  ASSERT_OK(pass.Run(module.get()).status());
+  VerifyNoCollectives(module.get());
+
+  HloInstruction* sink = FindInstruction(module.get(), HloOpcode::kCustomCall);
+  ASSERT_NE(sink, nullptr) << module->ToString();
+  const auto* custom_call = Cast<HloCustomCallInstruction>(sink);
+  EXPECT_EQ(custom_call->custom_call_target(), "dce_sink");
+  EXPECT_THAT(custom_call->operand(0), AllOf(op::Add(), op::Shape("f32[4]")));
+  EXPECT_EQ(
+      custom_call->operand(0)->get_frontend_attribute("_xla_other_attribute"),
+      "keep_me");
+  ASSERT_TRUE(custom_call->layout_constrained());
+  EXPECT_THAT(custom_call->operand_shapes_with_layout(),
+              ElementsAre(ShapeUtil::MakeShapeWithDenseLayout(F32, {4}, {0})));
+}
+
 }  // namespace
 }  // namespace spmd
 }  // namespace xla

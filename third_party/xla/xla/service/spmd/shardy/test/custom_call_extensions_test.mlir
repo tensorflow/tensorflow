@@ -391,3 +391,13 @@ func.func @unknown_custom_op(%arg0: tensor<8x2xui32>, %arg1: tensor<8x2xui32>) -
   %0 = stablehlo.custom_call @unknown_custom_op(%arg0, %arg1) : (tensor<8x2xui32>, tensor<8x2xui32>) -> tensor<8x2xui64>
   return %0 : tensor<8x2xui64>
 }
+
+// CHECK-LABEL: func @custom_call_dce_sink_sharded
+// CHECK-SAME: (%[[ARG0:.*]]: tensor<8x4xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}, {"y"}]>})
+func.func @custom_call_dce_sink_sharded(%arg0: tensor<8x4xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}, {"y"}]>}) {
+  // CHECK-NOT: sdy.reshard
+  // CHECK-NEXT: stablehlo.custom_call @dce_sink(%[[ARG0]]) {api_version = 4 : i32, has_side_effect = true, operand_layouts = [dense<[0, 1]> : tensor<2xindex>], result_layouts = []} : (tensor<8x4xf32>) -> ()
+  // CHECK-NEXT: return
+  stablehlo.custom_call @dce_sink(%arg0) {api_version = 4 : i32, has_side_effect = true, operand_layouts = [dense<[0, 1]> : tensor<2xindex>], result_layouts = []} : (tensor<8x4xf32>) -> ()
+  return
+}

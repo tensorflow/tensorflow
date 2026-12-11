@@ -20,6 +20,7 @@ limitations under the License.
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -46,6 +47,7 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_sharding.h"
 #include "xla/hlo/parser/hlo_lexer.h"
 #include "xla/hlo/utils/hlo_sharding_util.h"
+#include "xla/layout_util.h"
 #include "xla/literal_util.h"
 #include "xla/service/custom_call_sharding_helper.h"
 #include "xla/service/dot_as_convolution_util.h"
@@ -1453,6 +1455,84 @@ absl::Status SpmdPartitioningVisitor::HandleCustomCall(HloInstruction* hlo) {
 
   return DefaultAction(hlo);
 }
+
+namespace {
+
+constexpr absl::string_view kDceSinkCustomCallTarget = "dce_sink";
+
+// Partitions `dce_sink` custom calls by consuming each operand's local shard
+// directly without introducing resharding collectives.
+class DceSinkCustomCallPartitioner : public CustomCallPartitioner {
+ public:
+  bool IsCustomCallShardable(const HloInstruction* instruction) const override {
+    return ShapeUtil::IsEmptyTuple(instruction->shape());
+  }
+
+  bool CanPropagateShardingToOperands(
+      const HloInstruction* instruction) const override {
+    return false;
+  }
+
+  bool CanSideEffectingHaveReplicatedSharding() const override { return true; }
+
+  std::optional<HloSharding> InferShardingFromOperands(
+      const HloInstruction* instruction) const override {
+    return HloSharding::Single(instruction->shape(), HloSharding::Replicate());
+  }
+
+  absl::Status Partition(spmd::SpmdPartitioningVisitor* partitioner,
+                         HloInstruction* hlo) const override {
+    TF_RET_CHECK(ShapeUtil::IsEmptyTuple(hlo->shape()))
+        << "Expected empty-tuple result for dce_sink: " << hlo->ToString();
+    auto* custom_call = Cast<HloCustomCallInstruction>(hlo);
+    std::vector<HloInstruction*> partitioned_operands;
+    partitioned_operands.reserve(hlo->operand_count());
+    for (HloInstruction* operand : hlo->operands()) {
+      partitioned_operands.push_back(
+          partitioner->GetPartitionedHlo(operand).hlo());
+    }
+
+    std::unique_ptr<HloInstruction> cloned =
+        hlo->CloneWithNewOperands(hlo->shape(), partitioned_operands);
+    if (custom_call->layout_constrained()) {
+      std::vector<Shape> operand_shapes_with_layout;
+      operand_shapes_with_layout.reserve(partitioned_operands.size());
+      for (int64_t i = 0; i < partitioned_operands.size(); ++i) {
+        Shape operand_shape = partitioned_operands[i]->shape();
+        ABSL_RETURN_IF_ERROR(LayoutUtil::CopyLayoutBetweenShapes(
+            custom_call->operand_shapes_with_layout()[i], &operand_shape));
+        operand_shapes_with_layout.push_back(std::move(operand_shape));
+      }
+      Cast<HloCustomCallInstruction>(cloned.get())
+          ->set_operand_shapes_with_layout(
+              std::move(operand_shapes_with_layout));
+    }
+
+    HloInstruction* partitioned_hlo =
+        partitioner->builder()->AddInstruction(std::move(cloned));
+    const HloSharding sharding =
+        hlo->has_sharding()
+            ? hlo->sharding().NormalizeTupleSharding(hlo->shape())
+            : HloSharding::Single(hlo->shape(), HloSharding::Replicate());
+    partitioned_hlo->set_sharding(sharding);
+    partitioner->SetPartitionedHlo(
+        hlo, PartitionedHlo(partitioned_hlo, hlo->shape(),
+                            partitioner->MakePartitioningState()));
+    return absl::OkStatus();
+  }
+};
+
+struct DceSinkPartitionerRegisterer {
+  DceSinkPartitionerRegisterer() {
+    RegisterCustomCallPartitioner(
+        kDceSinkCustomCallTarget,
+        std::make_unique<DceSinkCustomCallPartitioner>());
+  }
+};
+
+const DceSinkPartitionerRegisterer kDceSinkPartitionerRegisterer;
+
+}  // namespace
 
 }  // namespace spmd
 }  // namespace xla

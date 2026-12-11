@@ -3368,6 +3368,46 @@ TEST_P(ShardyXLATest, ConvertGlobalToLocalComplexReduceScatterAndPredConvert) {
   EXPECT_THAT(root->operand(1), op::Compare());
 }
 
+TEST_P(ShardyXLATest, DceSinkPreservesOperandShardingAndAttributes) {
+  const char* const hloString = R"(
+    HloModule dce_sink_module, num_partitions=4,
+      frontend_attributes={xla.sdy.meshes={mesh = #sdy.mesh<["x"=2, "y"=2]>}}
+
+    ENTRY %main {
+      %p0 = f32[8,4]{1,0} parameter(0),
+        frontend_attributes={xla.sdy.sharding="#sdy.sharding<@mesh, [{\"x\"}, {\"y\"}]>"}
+      %add = f32[8,4]{1,0} add(%p0, %p0),
+        frontend_attributes={_xla_other_attribute="keep_me"}
+      %sink = () custom-call(%add), custom_call_target="dce_sink",
+        operand_layout_constraints={f32[8,4]{0,1}},
+        custom_call_has_side_effect=true,
+        api_version=API_VERSION_TYPED_FFI
+      ROOT %out = f32[8,4]{1,0} copy(%p0),
+        frontend_attributes={xla.sdy.sharding="#sdy.sharding<@mesh, [{\"x\"}, {\"y\"}]>"}
+    })";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(hloString));
+  runShardyWithSdyImport(module.get());
+
+  const HloInstruction* sink = nullptr;
+  for (const HloInstruction* inst :
+       module->entry_computation()->instructions()) {
+    if (inst->IsCustomCall("dce_sink")) {
+      sink = inst;
+    } else {
+      EXPECT_FALSE(inst->IsCustomCall("Sharding")) << inst->ToString();
+    }
+  }
+  ASSERT_NE(sink, nullptr);
+  const HloInstruction* add = sink->operand(0);
+  EXPECT_EQ(add->opcode(), HloOpcode::kAdd);
+  EXPECT_TRUE(add->has_sharding());
+  const HloInstruction* out = module->entry_computation()->root_instruction();
+  EXPECT_TRUE(out->has_sharding());
+  EXPECT_EQ(add->sharding(), out->sharding());
+  EXPECT_EQ(add->get_frontend_attribute("_xla_other_attribute"), "keep_me");
+}
+
 // NOLINTEND(misc-override-with-different-visibility)
 
 INSTANTIATE_TEST_SUITE_P(
