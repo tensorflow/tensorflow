@@ -55,6 +55,14 @@ struct Schedule {
   // block's index counted from the phase's first block.
   SymbolicExpr first_tile_for_pid_expr;
 
+  // First tile inside the block's group (equals first_tile_for_pid_expr when
+  // num_groups == 1).
+  SymbolicExpr first_tile_in_group_expr;
+
+  // Number of tiles handled by each group (equals num_tiles when
+  // num_groups == 1).
+  int64_t tiles_per_group = 0;
+
   // How many tiles a block handles for this computation, as a function of the
   // block's index counted from the phase's first block.
   SymbolicExpr num_tiles_for_pid_expr;
@@ -75,6 +83,9 @@ struct Schedule {
   SymbolicExpr GetFirstTileForPidExpr() const {
     return first_tile_for_pid_expr;
   }
+  SymbolicExpr GetFirstTileInGroupExpr() const {
+    return first_tile_in_group_expr;
+  }
   SymbolicExpr GetNumTilesForPidExpr() const { return num_tiles_for_pid_expr; }
 
   std::string ToString() const;
@@ -85,44 +96,25 @@ absl::StatusOr<Schedule> GetSchedule(
     const TiledHloComputation& tiled_computation,
     int32_t num_tiles_per_pid = 1);
 
-// Several tiled computations can share the same blocks, with their tiles
-// placed one after another. A tiled computation here is one output and the
-// ops that produce it, e.g. one output of a variadic all-gather.
-//
-// Example: computations A and B share 8 blocks, in 2 groups of 4 (one group
-// per peer GPU). Each block handles 4 tiles in total. A has 5 tiles per group
-// and B has 10. Group 0 (group 1 looks the same):
-//
-//   block 0:  [A A A A]
-//   block 1:  [A B B B]
-//   block 2:  [B B B B]
-//   block 3:  [B B B .]
-//
-//   A: num_preceding_tiles 0, blocks get 4, 1, 0, 0 tiles
-//   B: num_preceding_tiles 5, blocks get 0, 3, 4, 3 tiles
-//   (If B had 6 tiles, blocks would get 0, 3, 3, 0.)
+// How to spread a computation's tiles over blocks: each block gets one
+// unbroken run of tiles, and runs differ in length by at most one tile.
+// Example: 10 tiles on 4 blocks -> 3, 3, 2, 2; start_block = 3 -> blocks 3, 0
+// get 3.
+//  - num_pids: number of blocks, > 0.
+//  - num_groups: blocks are split into this many equal groups (one per GPU in
+//    a collective), each spreading its own share of the tiles. > 0 and divides
+//    num_pids.
 struct BlockRangeScheduleOptions {
-  // The number of blocks in the phase: 8 in the example.
   int32_t num_pids = 1;
-
-  // How many tiles each block handles in total, across all computations that
-  // share the blocks: 4 in the example. A block can handle fewer of this
-  // computation's tiles, or none.
-  int32_t num_tiles_per_pid = 1;
-
-  // How many tiles of earlier computations come before this one in each
-  // group: 5 for B in the example (A's 5 tiles). 0 for the first computation.
-  int64_t num_preceding_tiles = 0;
-
-  // Number of block groups: 2 in the example. All computations share the
-  // same groups, so 2 peers means 2 groups however many computations there
-  // are. Groups have the same size because block 1 of group 0 on one GPU
-  // pairs up with block 1 of group 1 on the peer GPU.
   int32_t num_groups = 1;
+  // Block inside each group that gets the group's first tile, in
+  // [0, num_pids / num_groups). If tiles don't divide evenly, the extra tiles
+  // go to start_block and the blocks after it, wrapping around.
+  int32_t start_block = 0;
 };
 
-// Builds the Schedule of one tiled computation (A or B in the example above)
-// on `options.num_pids` blocks split into `options.num_groups` groups.
+// Builds the Schedule of one tiled computation on options.num_pids blocks
+// split into options.num_groups groups.
 absl::StatusOr<Schedule> GetScheduleForNumPids(
     const TiledHloComputation& tiled_computation,
     const BlockRangeScheduleOptions& options);

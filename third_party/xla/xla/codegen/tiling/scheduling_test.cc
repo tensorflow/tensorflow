@@ -15,6 +15,7 @@ limitations under the License.
 
 #include "xla/codegen/tiling/scheduling.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -27,7 +28,10 @@ limitations under the License.
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/status_matchers.h"
+#include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
+#include "absl/strings/str_join.h"
+#include "absl/strings/str_split.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
 #include "mlir/IR/MLIRContext.h"
@@ -840,23 +844,71 @@ ENTRY main {
                          shape);
 }
 
+// Negate fusion whose shape equals `tile_counts` so all-1 tiles keep that
+// grid. Example: {2, 4} -> f32[2,4]{1,0}.
+std::string MakeAllOnesNegateHlo(absl::Span<const int64_t> tile_counts) {
+  std::vector<int64_t> layout;
+  layout.reserve(tile_counts.size());
+  for (int64_t i = static_cast<int64_t>(tile_counts.size()) - 1; i >= 0; --i) {
+    layout.push_back(i);
+  }
+  std::string shape =
+      absl::StrFormat("f32[%s]{%s}", absl::StrJoin(tile_counts, ","),
+                      absl::StrJoin(layout, ","));
+  return absl::StrFormat(R"hlo(
+  fusion {
+    p0 = %1$s parameter(0)
+    ROOT negate = %1$s negate(p0)
+  }
+
+  ENTRY main {
+    p0 = %1$s parameter(0)
+    ROOT fusion = %1$s fusion(p0), kind=kLoop, calls=fusion
+  })hlo",
+                         shape);
+}
+
+// Evaluates which tiles each block visits in order, e.g. "(0,0) (0,1)".
+// Example: 2 blocks, 2 tiles each -> {"(0,0) (0,1)", "(1,0) (1,1)"}.
+std::vector<std::string> TilesPerBlock(const Schedule& schedule, int64_t rank) {
+  SymbolicExpr count_expr = schedule.GetNumTilesForPidExpr();
+  std::vector<SymbolicExpr> dim_exprs;
+  dim_exprs.reserve(rank);
+  for (int64_t d = 0; d < rank; ++d) {
+    dim_exprs.push_back(schedule.GetPidExpr(d));
+  }
+  std::vector<std::string> result;
+  result.reserve(schedule.num_pids);
+  for (int64_t pid = 0; pid < schedule.num_pids; ++pid) {
+    const int64_t count = count_expr.Evaluate({pid});
+    std::vector<std::string> tiles;
+    tiles.reserve(count);
+    for (int64_t tid = 0; tid < count; ++tid) {
+      std::vector<int64_t> coords;
+      coords.reserve(rank);
+      for (int64_t d = 0; d < rank; ++d) {
+        coords.push_back(dim_exprs[d].Evaluate({pid, tid}));
+      }
+      tiles.push_back(absl::StrCat("(", absl::StrJoin(coords, ","), ")"));
+    }
+    result.push_back(absl::StrJoin(tiles, " "));
+  }
+  return result;
+}
+
 struct ScheduleForNumPidsCase {
   std::string name;
-  int64_t rows;
-  int64_t cols;
-  int32_t num_pids;
-  int32_t tiles_per_block;
-  int64_t num_preceding_tiles = 0;
-  int32_t num_groups = 1;
-  std::vector<int64_t> expected_counts;
+  std::vector<int64_t> tile_counts;  // Tiles per dim, e.g. {2, 4}.
+  BlockRangeScheduleOptions options;
+  // Tiles each block visits, in order. Example: "(0,0) (0,1)".
+  std::vector<std::string> expected_tiles;
 };
 
 struct InvalidScheduleArgsCase {
   std::string name;
   int32_t num_pids;
-  int32_t num_tiles_per_pid;
-  int64_t num_preceding_tiles = 0;
   int32_t num_groups = 1;
+  int32_t start_block = 0;
   std::string expected_error;
 };
 
@@ -864,101 +916,82 @@ struct InvalidScheduleArgsCase {
 
 class ScheduleForNumPidsTest
     : public SchedulingTest,
-      public testing::WithParamInterface<ScheduleForNumPidsCase> {};
+      public testing::WithParamInterface<ScheduleForNumPidsCase> {
+ protected:
+  absl::StatusOr<TiledHloComputation> ParseAndTileOnes(
+      absl::Span<const int64_t> tile_counts) {
+    return ParseAndTile(MakeAllOnesNegateHlo(tile_counts),
+                        std::vector<int64_t>(tile_counts.size(), 1));
+  }
+};
 
 TEST_P(ScheduleForNumPidsTest, SplitsTilesOverAllBlocks) {
   const ScheduleForNumPidsCase& tc = GetParam();
   ASSERT_OK_AND_ASSIGN(const TiledHloComputation tiled,
-                       ParseAndTile(MakeNegateHlo(tc.rows, tc.cols), {1, 32}));
-  ASSERT_OK_AND_ASSIGN(
-      const Schedule schedule,
-      GetScheduleForNumPids(tiled,
-                            {.num_pids = tc.num_pids,
-                             .num_tiles_per_pid = tc.tiles_per_block,
-                             .num_preceding_tiles = tc.num_preceding_tiles,
-                             .num_groups = tc.num_groups}));
-  EXPECT_EQ(schedule.num_pids, tc.num_pids);
-  EXPECT_EQ(schedule.num_tiles, tc.rows * tc.cols);
-  EXPECT_EQ(schedule.GetNumTilesPerPid(), tc.tiles_per_block);
+                       ParseAndTileOnes(tc.tile_counts));
+  ASSERT_OK_AND_ASSIGN(const Schedule schedule,
+                       GetScheduleForNumPids(tiled, tc.options));
+  EXPECT_THAT(TilesPerBlock(schedule, tc.tile_counts.size()),
+              ElementsAreArray(tc.expected_tiles));
+  const int64_t pids_per_group = schedule.num_pids / tc.options.num_groups;
   SymbolicExpr first_tile_expr = schedule.GetFirstTileForPidExpr();
-  SymbolicExpr count_expr = schedule.GetNumTilesForPidExpr();
-  SymbolicExpr row = schedule.GetPidExpr(0);
-  SymbolicExpr col = schedule.GetPidExpr(1);
-  std::vector<int64_t> counts;
-  int64_t next_tile = 0;
+  SymbolicExpr first_in_group_expr = schedule.GetFirstTileInGroupExpr();
   for (int64_t pid = 0; pid < schedule.num_pids; ++pid) {
-    counts.push_back(count_expr.Evaluate({pid}));
-    if (counts.back() > 0) {
-      EXPECT_EQ(first_tile_expr.Evaluate({pid}), next_tile);
-    }
-    for (int64_t tid = 0; tid < counts.back(); ++tid) {
-      EXPECT_EQ(row.Evaluate({pid, tid}), next_tile / tc.cols);
-      EXPECT_EQ(col.Evaluate({pid, tid}), next_tile % tc.cols);
-      ++next_tile;
-    }
+    EXPECT_EQ(first_in_group_expr.Evaluate({pid}),
+              first_tile_expr.Evaluate({pid}) -
+                  (pid / pids_per_group) * schedule.tiles_per_group);
   }
-  EXPECT_THAT(counts, ElementsAreArray(tc.expected_counts));
-  EXPECT_EQ(next_tile, tc.rows * tc.cols);
+  int64_t longest = 0;
+  for (absl::string_view block_tiles : tc.expected_tiles) {
+    std::vector<absl::string_view> tokens =
+        absl::StrSplit(block_tiles, ' ', absl::SkipEmpty());
+    longest = std::max(longest, static_cast<int64_t>(tokens.size()));
+  }
+  EXPECT_EQ(schedule.GetNumTilesPerPid(), longest);
+  int64_t num_tiles = 1;
+  for (int64_t count : tc.tile_counts) {
+    num_tiles *= count;
+  }
+  EXPECT_EQ(schedule.num_tiles, num_tiles);
 }
 
 INSTANTIATE_TEST_SUITE_P(
     ScheduleForNumPidsTests, ScheduleForNumPidsTest,
     testing::ValuesIn<ScheduleForNumPidsCase>({
         {.name = "SingleBlock",
-         .rows = 3,
-         .cols = 3,
-         .num_pids = 1,
-         .tiles_per_block = 9,
-         .expected_counts = {9}},
-        {.name = "FourBlocksWithIdleTail",
-         .rows = 3,
-         .cols = 3,
-         .num_pids = 4,
-         .tiles_per_block = 3,
-         .expected_counts = {3, 3, 3, 0}},
-        {.name = "EightBlocksPartialTail",
-         .rows = 3,
-         .cols = 3,
-         .num_pids = 8,
-         .tiles_per_block = 2,
-         .expected_counts = {2, 2, 2, 2, 1, 0, 0, 0}},
-        {.name = "OneTilePerBlock",
-         .rows = 3,
-         .cols = 3,
-         .num_pids = 9,
-         .tiles_per_block = 1,
-         .expected_counts = {1, 1, 1, 1, 1, 1, 1, 1, 1}},
-        {.name = "MoreBlocksThanTiles",
-         .rows = 3,
-         .cols = 3,
-         .num_pids = 11,
-         .tiles_per_block = 1,
-         .expected_counts = {1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0}},
-        // 10 tiles after 3 preceding tiles, 4 blocks of 4: 1, 4, 4, 1.
-        {.name = "PrecedingTilesSingleGroup",
-         .rows = 2,
-         .cols = 5,
-         .num_pids = 4,
-         .tiles_per_block = 4,
-         .num_preceding_tiles = 3,
-         .expected_counts = {1, 4, 4, 1}},
-        // 2 groups of 3 blocks, 6 tiles each: 2 per block.
-        {.name = "TwoGroupsNoPreceding",
-         .rows = 4,
-         .cols = 3,
-         .num_pids = 6,
-         .tiles_per_block = 2,
-         .num_groups = 2,
-         .expected_counts = {2, 2, 2, 2, 2, 2}},
-        // Computation B from the example above BlockRangeScheduleOptions.
-        {.name = "TwoGroupsWithPreceding",
-         .rows = 4,
-         .cols = 5,
-         .num_pids = 8,
-         .tiles_per_block = 4,
-         .num_preceding_tiles = 5,
-         .num_groups = 2,
-         .expected_counts = {0, 3, 4, 3, 0, 3, 4, 3}},
+         .tile_counts = {2, 3},
+         .options = {.num_pids = 1},
+         .expected_tiles = {"(0,0) (0,1) (0,2) (1,0) (1,1) (1,2)"}},
+        {.name = "EvenUnrotated",
+         .tile_counts = {2, 4},
+         .options = {.num_pids = 4},
+         .expected_tiles = {"(0,0) (0,1)", "(0,2) (0,3)", "(1,0) (1,1)",
+                            "(1,2) (1,3)"}},
+        {.name = "EvenRotated",
+         .tile_counts = {2, 4},
+         .options = {.num_pids = 4, .start_block = 3},
+         .expected_tiles = {"(0,2) (0,3)", "(1,0) (1,1)", "(1,2) (1,3)",
+                            "(0,0) (0,1)"}},
+        {.name = "RemainderFewerThanBlocks",
+         .tile_counts = {1, 2},
+         .options = {.num_pids = 3},
+         .expected_tiles = {"(0,0)", "(0,1)", ""}},
+        {.name = "RotatedFewerThanBlocks",
+         .tile_counts = {1, 2},
+         .options = {.num_pids = 4, .start_block = 3},
+         .expected_tiles = {"(0,1)", "", "", "(0,0)"}},
+        // 10 tiles on 4 blocks, block 3 goes first: blocks 3 and 0 get 3 tiles.
+        {.name = "RotatedWithRemainder",
+         .tile_counts = {2, 5},
+         .options = {.num_pids = 4, .start_block = 3},
+         .expected_tiles = {"(0,3) (0,4) (1,0)", "(1,1) (1,2)", "(1,3) (1,4)",
+                            "(0,0) (0,1) (0,2)"}},
+        // 2 groups of 4 blocks, 5 tiles each, block 2 goes first in each group.
+        {.name = "MultiGroupRotatedWithRemainder",
+         .tile_counts = {2, 5},
+         .options = {.num_pids = 8, .num_groups = 2, .start_block = 2},
+         .expected_tiles = {"(0,3)", "(0,4)", "(0,0) (0,1)", "(0,2)", "(1,3)",
+                            "(1,4)", "(1,0) (1,1)", "(1,2)"}},
     }),
     [](const auto& info) { return info.param.name; });
 
@@ -967,6 +1000,7 @@ TEST_F(SchedulingTest, GetSchedulePreservesNumTilesPerPidForTileCounts) {
                        ParseAndTile(MakeNegateHlo(1, 5), {1, 32}));
   ASSERT_OK_AND_ASSIGN(const Schedule schedule, GetSchedule(tiled, 4));
   EXPECT_EQ(schedule.GetNumTilesPerPid(), 4);
+  EXPECT_EQ(schedule.tiles_per_group, 5);
   SymbolicExpr first_tile_expr = schedule.GetFirstTileForPidExpr();
   SymbolicExpr count_expr = schedule.GetNumTilesForPidExpr();
   SymbolicExpr row = schedule.GetPidExpr(0);
@@ -976,6 +1010,7 @@ TEST_F(SchedulingTest, GetSchedulePreservesNumTilesPerPidForTileCounts) {
   for (int64_t pid = 0; pid < schedule.num_pids; ++pid) {
     counts.push_back(count_expr.Evaluate({pid}));
     EXPECT_EQ(first_tile_expr.Evaluate({pid}), next_tile);
+    EXPECT_EQ(schedule.first_tile_in_group_expr.Evaluate({pid}), next_tile);
     for (int64_t tid = 0; tid < counts.back(); ++tid) {
       EXPECT_EQ(row.Evaluate({pid, tid}), 0);
       EXPECT_EQ(col.Evaluate({pid, tid}), next_tile);
@@ -986,8 +1021,7 @@ TEST_F(SchedulingTest, GetSchedulePreservesNumTilesPerPidForTileCounts) {
   EXPECT_EQ(next_tile, 5);
 }
 
-// 2 peers x 3 tiles/peer = 6 tiles across 2 groups of 2 blocks (3 tiles/block)
-// after 1 preceding tile: each group gets 2 tiles on block 0 and 1 on block 1.
+// 2 peers x 3 tiles/peer = 6 tiles across 4 blocks: pids 0,1 get 2; 2,3 get 1.
 TEST_F(SchedulingTest, GetScheduleForNumPidsVariadicAllGather) {
   ASSERT_OK_AND_ASSIGN(const TiledHloComputation tiled,
                        ParseAndTile(R"(
@@ -1007,10 +1041,7 @@ TEST_F(SchedulingTest, GetScheduleForNumPidsVariadicAllGather) {
     })",
                                     {1, 1, 1}));
   ASSERT_OK_AND_ASSIGN(const Schedule schedule,
-                       GetScheduleForNumPids(tiled, {.num_pids = 4,
-                                                     .num_tiles_per_pid = 3,
-                                                     .num_preceding_tiles = 1,
-                                                     .num_groups = 2}));
+                       GetScheduleForNumPids(tiled, {.num_pids = 4}));
   EXPECT_EQ(schedule.num_tiles, 6);
   std::vector<int64_t> counts;
   int64_t next_tile = 0;
@@ -1026,17 +1057,15 @@ TEST_F(SchedulingTest, GetScheduleForNumPidsVariadicAllGather) {
       ++next_tile;
     }
   }
-  EXPECT_THAT(counts, ElementsAreArray({2, 1, 2, 1}));
+  EXPECT_THAT(counts, ElementsAreArray({2, 2, 1, 1}));
 }
 
 TEST_F(SchedulingTest, GetScheduleForNumPidsHandlesMoreThanInt32MaxTiles) {
   ASSERT_OK_AND_ASSIGN(
       const TiledHloComputation tiled,
       ParseAndTile(MakeNegateHlo(/*rows=*/65536, /*cols=*/65536), {1, 32}));
-  ASSERT_OK_AND_ASSIGN(
-      const Schedule schedule,
-      GetScheduleForNumPids(
-          tiled, {.num_pids = 1 << 20, .num_tiles_per_pid = 1 << 12}));
+  ASSERT_OK_AND_ASSIGN(const Schedule schedule,
+                       GetScheduleForNumPids(tiled, {.num_pids = 1 << 20}));
   EXPECT_EQ(schedule.num_pids, 1 << 20);
   EXPECT_EQ(schedule.num_tiles, int64_t{65536} * 65536);
   EXPECT_EQ(schedule.GetNumTilesPerPid(), 1 << 12);
@@ -1045,11 +1074,10 @@ TEST_F(SchedulingTest, GetScheduleForNumPidsHandlesMoreThanInt32MaxTiles) {
   EXPECT_EQ(schedule.GetNumTilesForPidExpr().Evaluate({last_pid}), 1 << 12);
   EXPECT_EQ(schedule.GetPidExpr(0).Evaluate({last_pid, last_tid}), 65535);
   EXPECT_EQ(schedule.GetPidExpr(1).Evaluate({last_pid, last_tid}), 65535);
-  // Too few blocks returns InvalidArgumentError instead of crashing.
-  EXPECT_THAT(
-      GetScheduleForNumPids(tiled, {.num_pids = 1, .num_tiles_per_pid = 1}),
-      StatusIs(absl::StatusCode::kInvalidArgument,
-               HasSubstr("Tiles do not fit")));
+  // Too few blocks (> INT32_MAX tiles per pid) returns InvalidArgumentError.
+  EXPECT_THAT(GetScheduleForNumPids(tiled, {.num_pids = 1}),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("exceeds INT32_MAX")));
 }
 
 class ScheduleForNumPidsRejectsInvalidArgsTest
@@ -1060,11 +1088,9 @@ TEST_P(ScheduleForNumPidsRejectsInvalidArgsTest, RejectsInvalidArgs) {
   const InvalidScheduleArgsCase& tc = GetParam();
   ASSERT_OK_AND_ASSIGN(const TiledHloComputation tiled,
                        ParseAndTile(MakeNegateHlo(3, 3), {1, 32}));
-  EXPECT_THAT(GetScheduleForNumPids(
-                  tiled, {.num_pids = tc.num_pids,
-                          .num_tiles_per_pid = tc.num_tiles_per_pid,
-                          .num_preceding_tiles = tc.num_preceding_tiles,
-                          .num_groups = tc.num_groups}),
+  EXPECT_THAT(GetScheduleForNumPids(tiled, {.num_pids = tc.num_pids,
+                                            .num_groups = tc.num_groups,
+                                            .start_block = tc.start_block}),
               StatusIs(absl::StatusCode::kInvalidArgument,
                        HasSubstr(tc.expected_error)));
 }
@@ -1075,41 +1101,28 @@ INSTANTIATE_TEST_SUITE_P(
     testing::ValuesIn<InvalidScheduleArgsCase>({
         {.name = "ZeroBlocks",
          .num_pids = 0,
-         .num_tiles_per_pid = 1,
-         .expected_error = "Expected positive"},
-        {.name = "ZeroTilesPerBlock",
-         .num_pids = 4,
-         .num_tiles_per_pid = 0,
-         .expected_error = "Expected positive"},
-        {.name = "NegativePrecedingTiles",
-         .num_pids = 4,
-         .num_tiles_per_pid = 3,
-         .num_preceding_tiles = -1,
          .expected_error = "Expected positive"},
         {.name = "ZeroGroups",
          .num_pids = 4,
-         .num_tiles_per_pid = 3,
          .num_groups = 0,
          .expected_error = "Expected positive"},
+        {.name = "NegativeStartBlock",
+         .num_pids = 4,
+         .start_block = -1,
+         .expected_error = "Expected positive"},
+        {.name = "StartBlockOutOfRange",
+         .num_pids = 4,
+         .num_groups = 2,
+         .start_block = 2,
+         .expected_error = "start_block (2) must be less than pids_per_group"},
         {.name = "BlocksNotDivisibleByGroups",
          .num_pids = 5,
-         .num_tiles_per_pid = 3,
          .num_groups = 3,
          .expected_error = "num_pids (5) must be divisible by num_groups (3)"},
         {.name = "TilesNotDivisibleByGroups",
          .num_pids = 4,
-         .num_tiles_per_pid = 3,
          .num_groups = 2,
          .expected_error = "num_tiles (9) must be divisible by num_groups (2)"},
-        {.name = "InsufficientCapacity",
-         .num_pids = 2,
-         .num_tiles_per_pid = 4,
-         .expected_error = "Tiles do not fit"},
-        {.name = "PrecedingTilesExceedCapacity",
-         .num_pids = 3,
-         .num_tiles_per_pid = 4,
-         .num_preceding_tiles = 4,
-         .expected_error = "Tiles do not fit"},
     }),
     [](const auto& info) { return info.param.name; });
 
