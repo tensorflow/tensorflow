@@ -39,50 +39,36 @@ def _run_protoc_impl(ctx):
 
     proto_descriptor_sets = _descriptor_set_list(ctx.attr.deps, ctx.file.descriptor_set)
 
-    descriptor_set_in = ("--descriptor_set_in=%s" %
-                         ":".join([file.path for file in proto_descriptor_sets]))
-
     if len(ctx.outputs.outs) != 1:
         fail("Expected exactly one output")
     out = ctx.outputs.outs[0]
 
-    protoc_args = [
-        "--encode=%s" % ctx.attr.proto_name,
-        "--deterministic_output",
-        descriptor_set_in,
-    ]
-    redirect = [
-        "< %s" % ctx.file.src.path,
-        "> %s" % out.path,
-    ]
+    shell_args = ctx.actions.args()
+    shell_args.add(ctx.executable._tool)
+    shell_args.add(ctx.file.src)
+    shell_args.add(out)
 
-    # If command line will be long, use flag file
-    if len(descriptor_set_in) > 20000:
-        # Unfortunately, we can't use Starlark's flag file support,
-        # because we're not using the Args object (because we need
-        # to specify redirection using some of the "args")
-        flagfile = ctx.actions.declare_file(ctx.attr.name + ".flagfile")
-        ctx.actions.write(flagfile, "\n".join(protoc_args))
+    protoc_args = ctx.actions.args()
+    protoc_args.set_param_file_format("multiline")
+    protoc_args.use_param_file("@%s")
+    protoc_args.add("--encode=%s" % ctx.attr.proto_name)
+    protoc_args.add("--deterministic_output")
+    protoc_args.add_joined(
+        proto_descriptor_sets,
+        join_with = ctx.configuration.host_path_separator,
+        format_joined = "--descriptor_set_in=%s",
+        omit_if_empty = False,
+    )
 
-        ctx.actions.run_shell(
-            outputs = ctx.outputs.outs,
-            inputs = [ctx.file.src, flagfile] + proto_descriptor_sets,
-            tools = [ctx.executable._tool],
-            command = " ".join([ctx.executable._tool.path, "@%s" % flagfile.path] + redirect),
-            mnemonic = "ProtoDataCompilerFlagfile",
-            use_default_shell_env = False,
-        )
-
-    else:
-        # No flag file necessary
-        ctx.actions.run_shell(
-            outputs = ctx.outputs.outs,
-            inputs = [ctx.file.src] + proto_descriptor_sets,
-            tools = [ctx.executable._tool],
-            command = " ".join([ctx.executable._tool.path] + protoc_args + redirect),
-            mnemonic = "ProtoDataCompiler",
-            use_default_shell_env = False,
-        )
+    ctx.actions.run_shell(
+        outputs = ctx.outputs.outs,
+        inputs = [ctx.file.src] + proto_descriptor_sets,
+        tools = [ctx.executable._tool],
+        arguments = [shell_args, protoc_args],
+        command = 'tool="$1"; src="$2"; out="$3"; shift 3; "$tool" "$@" < "$src" > "$out"',
+        mnemonic = "ProtoDataCompiler",
+        use_default_shell_env = False,
+    )
 
     return DefaultInfo(runfiles = ctx.runfiles(files = ctx.outputs.outs))
 
