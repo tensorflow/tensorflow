@@ -140,6 +140,10 @@ TYPED_TEST(CheckedIntTypedTest, BasicArithmetic) {
   CheckedInt div = a / b;
   EXPECT_EQ(div.Value(), 5);
   EXPECT_FALSE(div.Overflow());
+
+  CheckedInt mod = a % CheckedInt<T2>(3);
+  EXPECT_EQ(mod.Value(), 1);
+  EXPECT_FALSE(mod.Overflow());
 }
 
 TYPED_TEST(CheckedIntTypedTest, WorkingMultiplication) {
@@ -186,6 +190,7 @@ TYPED_TEST(CheckedIntTypedTest, OverflowPropagation) {
   EXPECT_TRUE((a - b).Overflow());
   EXPECT_TRUE((a * b).Overflow());
   EXPECT_TRUE((a / b).Overflow());
+  EXPECT_TRUE((a % b).Overflow());
 
   // Check overflow propagation from rhs.
   CheckedInt<T1> c(10);
@@ -198,6 +203,7 @@ TYPED_TEST(CheckedIntTypedTest, OverflowPropagation) {
   EXPECT_TRUE((c - d).Overflow());
   EXPECT_TRUE((c * d).Overflow());
   EXPECT_TRUE((c / d).Overflow());
+  EXPECT_TRUE((c % d).Overflow());
 }
 
 TYPED_TEST(CheckedIntTypedTest, AdditionOverflow) {
@@ -321,6 +327,33 @@ TYPED_TEST(CheckedIntTypedTest, DivisionOverflowIsDetected) {
   }
 }
 
+TYPED_TEST(CheckedIntTypedTest, ModuloByZeroOverflows) {
+  using T1 = typename TypeParam::first_type;
+  using T2 = typename TypeParam::second_type;
+
+  CheckedInt<T1> a(10);
+  CheckedInt<T2> b(0);
+  EXPECT_TRUE((a % b).Overflow());
+}
+
+// The exact result of `lowest() % -1` is 0, even though computing it directly
+// traps on x86.
+TYPED_TEST(CheckedIntTypedTest, ModuloOfLowestByMinusOneIsZero) {
+  using T1 = typename TypeParam::first_type;
+  using T2 = typename TypeParam::second_type;
+  using C = std::common_type_t<T1, T2>;
+
+  if constexpr (std::is_signed_v<T1> && std::is_signed_v<T2>) {
+    CheckedInt<T1> a(std::numeric_limits<T1>::lowest());
+    CheckedInt<T2> b(-1);
+    const CheckedInt<C> mod = a % b;
+    EXPECT_FALSE(mod.Overflow());
+    EXPECT_EQ(mod.Value(), 0);
+  } else {
+    GTEST_SUCCEED();
+  }
+}
+
 TYPED_TEST(CheckedIntTypedTest, MixedWithStandardIntegralTypesCompiles) {
   using T1 = typename TypeParam::first_type;
 
@@ -362,6 +395,14 @@ TYPED_TEST(CheckedIntTypedTest, MixedWithStandardIntegralTypesCompiles) {
   auto div2 = b / a;
   EXPECT_EQ(div2.Value(), 0);
   EXPECT_FALSE(div2.Overflow());
+
+  auto mod1 = a % b;
+  EXPECT_EQ(mod1.Value(), 0);
+  EXPECT_FALSE(mod1.Overflow());
+
+  auto mod2 = b % a;
+  EXPECT_EQ(mod2.Value(), 5);
+  EXPECT_FALSE(mod2.Overflow());
 }
 
 TYPED_TEST(CheckedIntTypedTest, CompoundAssignmentOperators) {
@@ -402,6 +443,14 @@ TYPED_TEST(CheckedIntTypedTest, CompoundAssignmentOperators) {
 
   a /= c;
   EXPECT_EQ(a.Value(), 10);
+  EXPECT_FALSE(a.Overflow());
+
+  a %= CheckedInt<T2>(4);
+  EXPECT_EQ(a.Value(), 2);
+  EXPECT_FALSE(a.Overflow());
+
+  a %= c;
+  EXPECT_EQ(a.Value(), 0);
   EXPECT_FALSE(a.Overflow());
 }
 
@@ -552,6 +601,18 @@ TEST(CheckedIntSpecificTest, MixedTypesUseTheExactResult) {
   EXPECT_TRUE((CheckedInt<int64_t>(std::numeric_limits<int64_t>::lowest()) /
                int32_t{-1})
                   .Overflow());
+
+  // The remainder has the sign of the left operand.
+  EXPECT_TRUE((minus_one % four).Overflow());
+
+  const CheckedInt<uint32_t> remainder = CheckedInt<uint32_t>(7u) % int32_t{-4};
+  EXPECT_FALSE(remainder.Overflow());
+  EXPECT_EQ(remainder.Value(), 3u);
+
+  const CheckedInt<int64_t> zero =
+      CheckedInt<int64_t>(std::numeric_limits<int64_t>::lowest()) % int32_t{-1};
+  EXPECT_FALSE(zero.Overflow());
+  EXPECT_EQ(zero.Value(), 0);
 }
 
 #if defined(__SIZEOF_INT128__)
@@ -601,6 +662,21 @@ void ExpectExactMixedResults() {
           EXPECT_EQ(results[op].Value(), static_cast<C>(exact[op]))
               << "op " << op;
         }
+      }
+      if (b == 0) {
+        EXPECT_TRUE((x / y).Overflow());
+        EXPECT_TRUE((x % y).Overflow());
+        continue;
+      }
+      const __int128 quotient = __int128{a} / __int128{b};
+      EXPECT_EQ((x / y).Overflow(), !fits(quotient));
+      if (fits(quotient)) {
+        EXPECT_EQ((x / y).Value(), static_cast<C>(quotient));
+      }
+      const __int128 remainder = __int128{a} % __int128{b};
+      EXPECT_EQ((x % y).Overflow(), !fits(remainder));
+      if (fits(remainder)) {
+        EXPECT_EQ((x % y).Value(), static_cast<C>(remainder));
       }
     }
   }
