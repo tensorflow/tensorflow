@@ -13,6 +13,8 @@
 // the License.
 // ==============================================================================
 
+#include <cstdint>
+
 #include "tensorflow/core/common_runtime/kernel_benchmark_testlib.h"
 #include "tensorflow/core/framework/tensor.h"
 #include "tensorflow/core/framework/types.pb.h"
