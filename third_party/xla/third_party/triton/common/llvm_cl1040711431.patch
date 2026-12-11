@@ -1,0 +1,24 @@
+--- a/python/test/unit/test_stages_inspection.py
++++ b/python/test/unit/test_stages_inspection.py
+@@ -3,6 +3,7 @@
+ import os
+ import pathlib
+ import hashlib
++import re
+ import pytest
+ from triton._internal_testing import is_cuda
+ from triton._instrumentation import instrument, is_enabled, register_instrumentation, unregister_instrumentation
+@@ -86,5 +87,10 @@
+     assert os.path.exists(curr_repro_path)
+     hook_repro = curr_repro_path.read_text()
+ 
+-    # Check that repros match
+-    assert golden_repro.replace('k1', 'dummy') == hook_repro.replace('k2', 'dummy')
++    # Check that repros match (normalize source line/column in MLIR debug
++    # locations)
++    def normalize_repro(repro: str, kernel_name: str) -> str:
++        repro = repro.replace(kernel_name, 'dummy')
++        return re.sub(r'test_stages_inspection\.py":\d+:\d+', 'test_stages_inspection.py":0:0', repro)
++
++    assert normalize_repro(golden_repro, 'k1') == normalize_repro(hook_repro, 'k2')
+

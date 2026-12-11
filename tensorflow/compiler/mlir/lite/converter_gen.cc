@@ -159,8 +159,8 @@ static void EmitOptionBuilders(const RecordKeeper& record_keeper,
     }
 
     // Add options due to derived attributes.
-    for (const auto& val : def->getValues()) {
-      if (auto* record = dyn_cast<RecordRecTy>(val.getType())) {
+    for (const auto* val : def->getAllValues()) {
+      if (auto* record = dyn_cast<RecordRecTy>(val->getType())) {
         if (record->isSubClassOf(attr_type)) {
           if (record->getClasses().size() != 1) {
             PrintFatalError(
@@ -169,9 +169,9 @@ static void EmitOptionBuilders(const RecordKeeper& record_keeper,
           }
           os << formatv(
               "  auto {0} = Convert{1}ForOptionWriter(op.{2}(), fbb);\n",
-              val.getName(), record->getClasses()[0]->getName(),
-              op.getGetterName(val.getName()));
-          options.push_back(std::string(val.getName()));
+              val->getName(), record->getClasses()[0]->getName(),
+              op.getGetterName(val->getName()));
+          options.push_back(std::string(val->getName()));
         }
       }
     }
@@ -452,8 +452,8 @@ static void EmitBuiltinOptionsToAttributes(
       }
     }
 
-    for (const auto& val : def->getValues()) {
-      if (auto* record = dyn_cast<RecordRecTy>(val.getType())) {
+    for (const auto* val : def->getAllValues()) {
+      if (auto* record = dyn_cast<RecordRecTy>(val->getType())) {
         if (record->isSubClassOf(attr_type) &&
             record->getClasses().size() == 1 &&
             record->getClasses()[0]->getName() == "DerivedQuantSpecAttr") {
@@ -462,7 +462,7 @@ static void EmitBuiltinOptionsToAttributes(
               "builder))\n"
               "      attributes.emplace_back(builder.getNamedAttr("
               "mlir::TFL::kQuantSpecAttrName, attr));\n",
-              val.getName());
+              val->getName());
         }
       }
     }
