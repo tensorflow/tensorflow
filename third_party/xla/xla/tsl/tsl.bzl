@@ -446,23 +446,19 @@ CollectedDepsInfo = provider("CollectedDepsInfo", fields = ["tf_collected_deps"]
 # target and return a struct with one field called 'tf_collected_deps'.
 # tf_collected_deps will be the union of the deps of the current target
 # and the tf_collected_deps of the dependencies of this target.
+_COLLECT_DEPS_ATTR_ASPECTS = ["deps", "implementation_deps", "data", "roots"]
+
 def _collect_deps_aspect_impl(target, ctx):  # buildifier: disable=unused-variable
     direct, transitive = [], []
-    all_deps = []
-    if hasattr(ctx.rule.attr, "deps"):
-        all_deps += ctx.rule.attr.deps
-    if hasattr(ctx.rule.attr, "data"):
-        all_deps += ctx.rule.attr.data
-    if hasattr(ctx.rule.attr, "roots"):
-        all_deps += ctx.rule.attr.roots
-    for dep in all_deps:
-        direct.append(dep.label)
-        if CollectedDepsInfo in dep:
-            transitive.append(dep[CollectedDepsInfo].tf_collected_deps)
+    for attr in _COLLECT_DEPS_ATTR_ASPECTS:
+        for dep in getattr(ctx.rule.attr, attr, []):
+            direct.append(dep.label)
+            if CollectedDepsInfo in dep:
+                transitive.append(dep[CollectedDepsInfo].tf_collected_deps)
     return CollectedDepsInfo(tf_collected_deps = depset(direct = direct, transitive = transitive))
 
 collect_deps_aspect = aspect(
-    attr_aspects = ["deps", "data", "roots"],
+    attr_aspects = _COLLECT_DEPS_ATTR_ASPECTS,
     implementation = _collect_deps_aspect_impl,
 )
 
