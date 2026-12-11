@@ -1984,7 +1984,7 @@ diff --git b/python/tutorials/BUILD b/python/tutorials/BUILD
 new file mode 100644
 --- /dev/null
 +++ b/python/tutorials/BUILD
-@@ -0,0 +1,192 @@
+@@ -0,0 +1,204 @@
 +load("@rules_python//python:defs.bzl", "py_library")
 +load("@rules_python//python:defs.bzl", "py_test")
 +
@@ -2020,6 +2020,7 @@ new file mode 100644
 +        "10-block-scaled-matmul.py",
 +    ],
 +    strict_deps = False,
++    type_checking = False,
 +    visibility = ["//third_party/py/triton:__subpackages__"],
 +    deps = [
 +        "//third_party/py/pytest",
@@ -2035,6 +2036,7 @@ new file mode 100644
 +    strict_deps = False,
 +    tags = _requires_gpu_sm90,
 +    target_compatible_with = _requires_config_cuda,
++    type_checking = False,
 +    deps = [
 +        "//third_party/py/torch:pytorch",
 +        "//third_party/py/triton",
@@ -2047,6 +2049,7 @@ new file mode 100644
 +    strict_deps = False,
 +    tags = _requires_gpu_sm90,
 +    target_compatible_with = _requires_config_cuda,
++    type_checking = False,
 +    deps = [
 +        "//third_party/py/torch:pytorch",
 +        "//third_party/py/triton",
@@ -2059,6 +2062,7 @@ new file mode 100644
 +    strict_deps = False,
 +    tags = _requires_gpu_sm90,
 +    target_compatible_with = _requires_config_cuda,
++    type_checking = False,
 +    deps = [
 +        "//third_party/py/torch:pytorch",
 +        "//third_party/py/triton",
@@ -2071,6 +2075,7 @@ new file mode 100644
 +    strict_deps = False,
 +    tags = _requires_gpu_sm90,
 +    target_compatible_with = _requires_config_cuda,
++    type_checking = False,
 +    deps = [
 +        "//third_party/py/torch:pytorch",
 +        "//third_party/py/triton",
@@ -2083,6 +2088,7 @@ new file mode 100644
 +    strict_deps = False,
 +    tags = _requires_gpu_sm90,
 +    target_compatible_with = _requires_config_cuda,
++    type_checking = False,
 +    deps = [
 +        "//third_party/py/torch:pytorch",
 +        "//third_party/py/triton",
@@ -2096,6 +2102,7 @@ new file mode 100644
 +    strict_deps = False,
 +    tags = _requires_gpu_sm90,
 +    target_compatible_with = _requires_config_cuda,
++    type_checking = False,
 +    deps = [
 +        "//third_party/py/pytest",
 +        "//third_party/py/torch:pytorch",
@@ -2113,6 +2120,7 @@ new file mode 100644
 +        "notap",
 +    ],
 +    target_compatible_with = _requires_config_cuda,
++    type_checking = False,
 +    deps = [
 +        "//third_party/py/torch:pytorch",
 +        "//third_party/py/triton",
@@ -2125,6 +2133,7 @@ new file mode 100644
 +    strict_deps = False,
 +    tags = _requires_gpu_sm90,
 +    target_compatible_with = _requires_config_cuda,
++    type_checking = False,
 +    deps = [
 +        "//third_party/py/torch:pytorch",
 +        "//third_party/py/triton",
@@ -2138,6 +2147,7 @@ new file mode 100644
 +    strict_deps = False,
 +    tags = _requires_gpu_sm90,
 +    target_compatible_with = _requires_config_cuda,
++    type_checking = False,
 +    deps = [
 +        "//third_party/py/torch:pytorch",
 +        "//third_party/py/triton",
@@ -2151,6 +2161,7 @@ new file mode 100644
 +    strict_deps = False,
 +    tags = _requires_gpu_sm100,
 +    target_compatible_with = _requires_config_cuda,
++    type_checking = False,
 +    deps = [
 +        "//third_party/py/torch:pytorch",
 +        "//third_party/py/triton",
@@ -2164,6 +2175,7 @@ new file mode 100644
 +    strict_deps = False,
 +    tags = _requires_gpu_sm90,
 +    target_compatible_with = _requires_config_cuda,
++    type_checking = False,
 +    deps = [
 +        "//third_party/py/torch:pytorch",
 +        "//third_party/py/triton",
