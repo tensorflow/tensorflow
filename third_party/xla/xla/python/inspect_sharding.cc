@@ -34,6 +34,21 @@ limitations under the License.
 
 namespace jax {
 
+namespace {
+
+ABSL_ATTRIBUTE_NO_SANITIZE_CFI void CallInspectSharding(
+    const JAX_InspectSharding_Callback& cb,
+    JAX_InspectSharding_Callback_Args* args) {
+  cb.call(cb.data, args);
+}
+
+ABSL_ATTRIBUTE_NO_SANITIZE_CFI void FreeInspectShardingError(
+    JAX_InspectSharding_Callback_Args* args) {
+  args->free_error(args);
+}
+
+}  // namespace
+
 using xla::HloInstruction;
 using xla::HloSharding;
 
@@ -69,7 +84,7 @@ std::optional<xla::HloSharding> InspectShardingReadArgs(
 
 class InspectShardingCallPartitioner : public xla::CustomCallPartitioner {
  public:
-  ABSL_ATTRIBUTE_NO_SANITIZE_CFI absl::Status InspectSharding(
+  absl::Status InspectSharding(
       const HloSharding& sharding,
       absl::string_view backend_config) const override {
     std::string sharding_spec = sharding.ToProto().SerializeAsString();
@@ -81,12 +96,12 @@ class InspectShardingCallPartitioner : public xla::CustomCallPartitioner {
     }
     JAX_InspectSharding_Callback cb;
     memcpy(&cb, backend_config.data(), sizeof(JAX_InspectSharding_Callback));
-    cb.call(cb.data, &args);
+    CallInspectSharding(cb, &args);
     if (args.error_txt) {
       absl::Status result =
           xla::Internal("Error calling inspect_sharding: %s", args.error_txt);
       if (args.free_error != nullptr) {
-        args.free_error(&args);
+        FreeInspectShardingError(&args);
       }
       return result;
     }
