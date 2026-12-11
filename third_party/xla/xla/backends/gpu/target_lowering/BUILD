@@ -69,6 +69,11 @@ cc_library(
 )
 
 cc_library(
+    name = "target_constants",
+    hdrs = ["target_constants.h"],
+)
+
+cc_library(
     name = "ptx_version_util",
     srcs = ["ptx_version_util.cc"],
     hdrs = ["ptx_version_util.h"],

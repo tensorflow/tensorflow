@@ -178,8 +178,8 @@ cc_library(
         "@llvm-project//mlir:VectorToLLVM",
         "@xla//xla:debug_options_flags",
         "@xla//xla:xla_proto_cc",
+        "@xla//xla/backends/gpu/target_lowering:target_constants",
         "@xla//xla/mlir_hlo",
-        "@xla//xla/service/gpu:target_constants",
         "@xla//xla/stream_executor:device_description",
     ] + if_cuda_is_configured([
         "@xla//xla/backends/gpu/target_lowering:nvptx_backend",

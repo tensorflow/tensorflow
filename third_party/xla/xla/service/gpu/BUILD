@@ -259,11 +259,6 @@ cc_library(
 )
 
 cc_library(
-    name = "target_constants",
-    hdrs = ["target_constants.h"],
-)
-
-cc_library(
     name = "gpu_transfer_manager",
     tags = if_google(["avoid_dep"]),
     deps = ["//xla/backends/gpu/runtime/transfer_manager:gpu_transfer_manager"],
