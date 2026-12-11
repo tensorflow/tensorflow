@@ -32,6 +32,7 @@ py_library(
     name = "python_fuzzing",
     srcs = ["python_fuzzing.py"],
     strict_deps = True,
+    type_checking = False,
     deps = ["//tensorflow:tensorflow_py_no_contrib"],
 )
 

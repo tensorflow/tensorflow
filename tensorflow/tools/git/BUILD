@@ -34,4 +34,5 @@ py_binary(
     srcs = ["gen_git_source.py"],
     strict_deps = True,
     tags = if_oss(["no-remote-exec"]),
+    type_checking = False,
 )

@@ -40,6 +40,7 @@ py_library(
     name = "ops",
     srcs = ["user_ops.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":user_ops_gen",
         "//tensorflow/python/util:tf_export",

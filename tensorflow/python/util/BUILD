@@ -57,6 +57,7 @@ package(
 py_library(
     name = "core",
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":tf_contextlib",
         ":tf_decorator_py",
@@ -420,6 +421,7 @@ py_library(
     srcs = ["tf_decorator.py"],
     compatible_with = get_compatible_with_portable(),
     strict_deps = True,
+    type_checking = False,
     visibility = [
         "//learning/deepmind/research/language/translation/lm:__subpackages__",
         "//tensorflow:__pkg__",
@@ -454,6 +456,7 @@ py_library(
     name = "tf_stack",
     srcs = ["tf_stack.py"],
     strict_deps = True,
+    type_checking = False,
     # TODO(mdan): Remove public visibility.
     visibility = ["//visibility:public"],
     deps = [
@@ -648,6 +651,7 @@ py_library(
     testonly = True,
     srcs = ["nest_test.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":nest",
         ":nest_util",
@@ -715,6 +719,7 @@ py_library(
     name = "tf_should_use",
     srcs = ["tf_should_use.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":tf_decorator_py",
         "//tensorflow/python/eager:context",
@@ -754,6 +759,7 @@ py_library(
     name = "example_parser_configuration",
     srcs = ["example_parser_configuration.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = ["//visibility:public"],
     deps = [
         "//tensorflow/core:protos_all_py",
@@ -766,6 +772,7 @@ py_library(
     name = "deprecation",
     srcs = ["deprecation.py"],
     strict_deps = True,
+    type_checking = False,
     # copybara:uncomment_begin(google-only)
     # visibility = util_subpackage_visibility,
     # copybara:uncomment_end_and_comment_begin
@@ -794,6 +801,7 @@ py_library(
     srcs = ["type_annotations.py"],
     compatible_with = get_compatible_with_portable(),
     strict_deps = True,
+    type_checking = False,
     visibility = util_subpackage_visibility,
     deps = [
         # global_test_configuration is added here because all major tests depend on this
@@ -807,6 +815,7 @@ py_library(
     name = "nest_util",
     srcs = ["nest_util.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = util_subpackage_visibility,
     deps = [
         ":__init__",
@@ -828,6 +837,7 @@ py_library(
     srcs = ["tf_inspect.py"],
     compatible_with = get_compatible_with_portable(),
     strict_deps = True,
+    type_checking = False,
     visibility = util_subpackage_visibility,
     deps = [
         ":tf_decorator_py",
@@ -842,6 +852,7 @@ py_library(
     name = "deprecated_module",
     srcs = ["deprecated_module.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = util_subpackage_visibility,
     deps = [
         ":deprecated_module_new",
@@ -857,6 +868,7 @@ py_library(
     name = "lazy_loader",
     srcs = ["lazy_loader.py"],
     strict_deps = True,
+    type_checking = False,
     # copybara:uncomment_begin(google-only)
     # visibility = util_subpackage_visibility,
     # copybara:uncomment_end_and_comment_begin
@@ -890,6 +902,7 @@ py_library(
     srcs = ["decorator_utils.py"],
     compatible_with = get_compatible_with_portable(),
     strict_deps = True,
+    type_checking = False,
     visibility = util_subpackage_visibility,
     deps = [
         # global_test_configuration is added here because all major tests depend on this
@@ -904,6 +917,7 @@ py_library(
     srcs = ["__init__.py"],
     compatible_with = get_compatible_with_portable(),
     strict_deps = True,
+    type_checking = False,
     visibility = util_subpackage_visibility,
     deps = [
         # global_test_configuration is added here because all major tests depend on this
@@ -917,6 +931,7 @@ py_library(
     name = "variable_utils",
     srcs = ["variable_utils.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = util_subpackage_visibility,
     deps = [
         ":__init__",
@@ -936,6 +951,7 @@ py_library(
     srcs = ["compat.py"],
     compatible_with = get_compatible_with_portable(),
     strict_deps = True,
+    type_checking = False,
     # copybara:uncomment_begin(google-only)
     # visibility = util_subpackage_visibility,
     # copybara:uncomment_end_and_comment_begin
@@ -958,6 +974,7 @@ py_library(
     srcs = ["numpy_compat.py"],
     compatible_with = get_compatible_with_portable(),
     strict_deps = True,
+    type_checking = False,
     visibility = util_subpackage_visibility,
     deps = [
         # global_test_configuration is added here because all major tests depend on this
@@ -973,6 +990,7 @@ py_library(
     srcs = ["object_identity.py"],
     compatible_with = get_compatible_with_portable(),
     strict_deps = True,
+    type_checking = False,
     visibility = util_subpackage_visibility,
     deps = [
         ":compat",
@@ -988,6 +1006,7 @@ py_library(
     srcs = ["keyword_args.py"],
     compatible_with = get_compatible_with_portable(),
     strict_deps = True,
+    type_checking = False,
     visibility = util_subpackage_visibility,
     deps = [
         ":decorator_utils",
@@ -1002,6 +1021,7 @@ py_library(
     name = "serialization",
     srcs = ["serialization.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = util_subpackage_visibility + [
         "//tensorflow_kfac/python/kernel_tests:__subpackages__",
     ],
@@ -1023,6 +1043,7 @@ py_library(
     srcs = ["traceback_utils.py"],
     compatible_with = get_compatible_with_portable(),
     strict_deps = True,
+    type_checking = False,
     visibility = util_subpackage_visibility,
     deps = [
         ":tf_decorator_py",
@@ -1039,6 +1060,7 @@ py_library(
     srcs = ["module_wrapper.py"],
     lazy_imports = True,
     strict_deps = True,
+    type_checking = False,
     visibility = util_subpackage_visibility,
     deps = [
         ":__init__",
@@ -1059,6 +1081,7 @@ py_library(
     name = "function_utils",
     srcs = ["function_utils.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = util_subpackage_visibility,
     deps = [
         ":tf_decorator_py",
@@ -1076,6 +1099,7 @@ py_library(
     srcs = ["lock_util.py"],
     compatible_with = get_compatible_with_portable(),
     strict_deps = True,
+    type_checking = False,
     visibility = util_subpackage_visibility,
     deps = [
         # global_test_configuration is added here because all major tests depend on this
@@ -1090,6 +1114,7 @@ py_library(
     srcs = ["is_in_graph_mode.py"],
     compatible_with = get_compatible_with_portable(),
     strict_deps = True,
+    type_checking = False,
     visibility = util_subpackage_visibility,
     deps = [
         # global_test_configuration is added here because all major tests depend on this
@@ -1103,6 +1128,7 @@ py_library(
     name = "dispatch",
     srcs = ["dispatch.py"],
     strict_deps = True,
+    type_checking = False,
     # copybara:uncomment_begin(google-only)
     # visibility = util_subpackage_visibility,
     # copybara:uncomment_end_and_comment_begin
@@ -1130,6 +1156,7 @@ py_library(
     srcs = ["keras_deps.py"],
     compatible_with = get_compatible_with_portable(),
     strict_deps = True,
+    type_checking = False,
     # copybara:uncomment_begin(google-only)
     # visibility = util_subpackage_visibility,
     # copybara:uncomment_end_and_comment_begin
@@ -1150,6 +1177,7 @@ py_library(
     name = "nest",
     srcs = ["nest.py"],
     strict_deps = True,
+    type_checking = False,
     # copybara:uncomment_begin(google-only)
     # visibility = util_subpackage_visibility,
     # copybara:uncomment_end_and_comment_begin
@@ -1175,6 +1203,7 @@ py_library(
     srcs = ["deprecated_module_new.py"],
     compatible_with = get_compatible_with_portable(),
     strict_deps = True,
+    type_checking = False,
     visibility = util_subpackage_visibility,
     deps = [
         # global_test_configuration is added here because all major tests depend on this
@@ -1189,6 +1218,7 @@ py_library(
     srcs = ["all_util.py"],
     compatible_with = get_compatible_with_portable(),
     strict_deps = True,
+    type_checking = False,
     # copybara:uncomment_begin(google-only)
     # visibility = util_subpackage_visibility,
     # copybara:uncomment_end_and_comment_begin
@@ -1366,6 +1396,7 @@ py_library(
     name = "tf_decorator_export",
     srcs = ["tf_decorator_export.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":tf_decorator_py",
         ":tf_export",
@@ -1376,4 +1407,5 @@ py_library(
     name = "custom_nest_protocol",
     srcs = ["custom_nest_protocol.py"],
     strict_deps = True,
+    type_checking = False,
 )

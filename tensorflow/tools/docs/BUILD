@@ -53,6 +53,7 @@ py_library(
     name = "tf_doctest_lib",
     srcs = ["tf_doctest_lib.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = [
         "//tensorflow:__subpackages__",
         "//tensorflow_text/google:__pkg__",
@@ -75,6 +76,7 @@ py_test(
         "no_windows",  # numpy prints differently on windows.
         "noasan",
     ],
+    type_checking = False,
     deps = [
         ":tf_doctest_lib",
         "//tensorflow:tensorflow_py",
@@ -124,6 +126,7 @@ py_test(
         "nomsan",
         "notsan",
     ] + tf_gpu_tests_tags(),
+    type_checking = False,
     deps = [
         ":tf_doctest_lib",
         "//tensorflow:tensorflow_py",
@@ -140,6 +143,7 @@ py_test(
     srcs = ["tf_doctest_test.py"],
     strict_deps = True,
     tags = ["no_pip"],
+    type_checking = False,
     deps = [
         ":tf_doctest_lib",
         "@absl_py//absl/testing:absltest",
@@ -151,6 +155,7 @@ py_library(
     name = "fenced_doctest_lib",
     srcs = ["fenced_doctest_lib.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":tf_doctest_lib",
         "@pypi//astor",
@@ -165,6 +170,7 @@ py_test(
         "no_oss",
         "no_pip",
     ],
+    type_checking = False,
     deps = [
         ":fenced_doctest_lib",
         "@absl_py//absl/testing:absltest",
@@ -177,6 +183,7 @@ py_library(
     srcs = ["doc_controls.py"],
     compatible_with = get_compatible_with_portable(),
     strict_deps = True,
+    type_checking = False,
     visibility = ["//visibility:public"],
 )
 
@@ -189,6 +196,7 @@ py_test(
         "manual",
         "optonly",
     ],
+    type_checking = False,
     deps = [
         ":generate2_lib",
         "//tensorflow:tensorflow_py",
@@ -201,6 +209,7 @@ py_binary(
     name = "generate2",
     srcs = ["generate2.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":generate2_lib",
     ],
@@ -211,6 +220,7 @@ py_library(
     name = "base_dir_oss",
     srcs = ["base_dir.py"],
     strict_deps = False,
+    type_checking = False,
     deps = [],
 )
 
@@ -218,6 +228,7 @@ py_library(
     name = "generate2_lib",
     srcs = ["generate2.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":base_dir_oss",
         "//tensorflow:tensorflow_py_no_contrib",
@@ -235,6 +246,7 @@ py_binary(
     name = "build_cc_api_headers",
     srcs = ["build_cc_api_headers.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "@absl_py//absl:app",
         "@absl_py//absl/flags",
@@ -245,6 +257,7 @@ py_binary(
     name = "build_java_api_docs",
     srcs = ["build_java_api_docs.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "@absl_py//absl:app",
         "@absl_py//absl/flags",

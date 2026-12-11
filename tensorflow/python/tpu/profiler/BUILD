@@ -28,6 +28,7 @@ py_library(
     name = "profiler",
     srcs = ["__init__.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow/core/profiler:profiler_analysis_proto_py",
         "//tensorflow/python/util:all_util",
@@ -39,6 +40,7 @@ py_library(
     name = "profiler_analysis_pb2_grpc",
     srcs = ["profiler_analysis_pb2_grpc.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = ["//visibility:public"],
     deps = ["//tensorflow/core/profiler:profiler_analysis_proto_py"],
 )
@@ -50,6 +52,7 @@ py_library(
         "version.py",
     ],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow/python/distribute/cluster_resolver:tpu_cluster_resolver_py",
         "//tensorflow/python/framework:errors",
@@ -69,6 +72,7 @@ py_binary(
     srcs = ["capture_tpu_profile.py"],
     main = "capture_tpu_profile.py",
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":capture_tpu_profile_lib",
         "@absl_py//absl/flags",

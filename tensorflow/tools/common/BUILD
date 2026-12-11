@@ -33,6 +33,7 @@ py_library(
     name = "public_api",
     srcs = ["public_api.py"],
     strict_deps = True,
+    type_checking = False,
     deps = ["//tensorflow/python/util:tf_inspect"],
 )
 
@@ -47,6 +48,7 @@ py_test(
         }),
     ),
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":public_api",
         # copybara:uncomment "//third_party/py/google/protobuf:use_fast_cpp_protos",
@@ -58,6 +60,7 @@ py_library(
     name = "traverse",
     srcs = ["traverse.py"],
     strict_deps = True,
+    type_checking = False,
     deps = ["//tensorflow/python/util:tf_inspect"],
 )
 
@@ -72,6 +75,7 @@ py_test(
         }),
     ),
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":test_module1",
         ":test_module2",
@@ -85,6 +89,7 @@ py_library(
     name = "test_module1",
     srcs = ["test_module1.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":test_module2",
     ],
@@ -94,4 +99,5 @@ py_library(
     name = "test_module2",
     srcs = ["test_module2.py"],
     strict_deps = True,
+    type_checking = False,
 )

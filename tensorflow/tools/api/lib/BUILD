@@ -41,6 +41,7 @@ py_library(
     name = "python_object_to_proto_visitor",
     srcs = ["python_object_to_proto_visitor.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":api_objects_proto_py",
         "//tensorflow/python/platform:tf_logging",
@@ -54,6 +55,7 @@ py_test(
     name = "python_object_to_proto_visitor_test",
     srcs = ["python_object_to_proto_visitor_test.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":api_objects_proto_py",
         ":python_object_to_proto_visitor",

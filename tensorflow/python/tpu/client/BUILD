@@ -33,6 +33,7 @@ py_library(
         "version.py",
     ],
     strict_deps = True,
+    type_checking = False,
     deps = ["@absl_py//absl/flags"],
 )
 
@@ -42,6 +43,7 @@ py_library(
         "__init__.py",
     ],
     strict_deps = True,
+    type_checking = False,
     deps = [":client"],
 )
 

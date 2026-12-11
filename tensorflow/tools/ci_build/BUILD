@@ -26,6 +26,7 @@ py_binary(
     srcs = ["calculate_full_version.py"],
     args = ["--wheel-version={}".format(TF_VERSION)],
     strict_deps = True,
+    type_checking = False,
 )
 
 exports_files(

@@ -25,6 +25,7 @@ py_binary(
     name = "generate_v2_renames_map",
     srcs = ["generate_v2_renames_map.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow:tensorflow_py",
         "//tensorflow/python:modules_with_exports",
@@ -43,6 +44,7 @@ py_binary(
     name = "generate_v2_reorders_map",
     srcs = ["generate_v2_reorders_map.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow:tensorflow_py",
         "//tensorflow/python:no_contrib",

@@ -83,6 +83,7 @@ py_library(
     ),
     compatible_with = get_compatible_with_portable(),
     strict_deps = True,
+    type_checking = False,
     visibility = visibility + [
         "//tensorflow:__pkg__",
         "//third_party/py/tensorflow_core:__subpackages__",

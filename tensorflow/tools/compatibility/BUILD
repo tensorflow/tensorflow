@@ -31,12 +31,14 @@ py_library(
     name = "ipynb",
     srcs = ["ipynb.py"],
     strict_deps = True,
+    type_checking = False,
 )
 
 py_library(
     name = "ast_edits",
     srcs = ["ast_edits.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "@pypi//google_pasta",
         "@six_archive//:six",  # buildcleaner: keep
@@ -47,6 +49,7 @@ py_test(
     name = "ast_edits_test",
     srcs = ["ast_edits_test.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":ast_edits",
         # copybara:uncomment "//third_party/py/google/protobuf:use_fast_cpp_protos",
@@ -60,6 +63,7 @@ py_binary(
     name = "tf_upgrade",
     srcs = ["tf_upgrade.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":tf_upgrade_lib",
         "@six_archive//:six",
@@ -70,6 +74,7 @@ py_library(
     name = "tf_upgrade_lib",
     srcs = ["tf_upgrade.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [":ast_edits"],
 )
 
@@ -80,6 +85,7 @@ py_test(
     tags = [
         "no_pip",
     ],
+    type_checking = False,
     deps = [
         ":ast_edits",
         ":tf_upgrade_lib",
@@ -94,6 +100,7 @@ py_library(
     srcs = ["renames_v2.py"],
     compatible_with = get_compatible_with_portable(),
     strict_deps = True,
+    type_checking = False,
     visibility = ["//tensorflow:internal"],
 )
 
@@ -101,6 +108,7 @@ py_library(
     name = "reorders_v2",
     srcs = ["reorders_v2.py"],
     strict_deps = True,
+    type_checking = False,
 )
 
 py_library(
@@ -108,6 +116,7 @@ py_library(
     srcs = ["all_renames_v2.py"],
     compatible_with = get_compatible_with_portable(),
     strict_deps = True,
+    type_checking = False,
     visibility = ["//tensorflow:__subpackages__"],
     deps = [":renames_v2"],
 )
@@ -116,6 +125,7 @@ py_test(
     name = "all_renames_v2_test",
     srcs = ["all_renames_v2_test.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":all_renames_v2",
         # copybara:uncomment "//third_party/py/google/protobuf:use_fast_cpp_protos",
@@ -128,6 +138,7 @@ py_library(
     name = "module_deprecations_v2",
     srcs = ["module_deprecations_v2.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [":ast_edits"],
 )
 
@@ -135,6 +146,7 @@ py_library(
     name = "tf_upgrade_v2_lib",
     srcs = ["tf_upgrade_v2.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":all_renames_v2",
         ":ast_edits",
@@ -148,6 +160,7 @@ py_library(
     name = "tf_upgrade_v2_safety_lib",
     srcs = ["tf_upgrade_v2_safety.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":all_renames_v2",
         ":ast_edits",
@@ -160,6 +173,7 @@ py_binary(
     srcs = ["tf_upgrade_v2_main.py"],
     main = "tf_upgrade_v2_main.py",
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":ast_edits",
         ":ipynb",
@@ -177,6 +191,7 @@ py_test(
         "no_windows",
         "v1only",
     ],
+    type_checking = False,
     deps = [
         ":ast_edits",
         ":tf_upgrade_v2_lib",
@@ -200,6 +215,7 @@ py_test(
     name = "tf_upgrade_v2_safety_test",
     srcs = ["tf_upgrade_v2_safety_test.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":ast_edits",
         ":tf_upgrade_v2_safety_lib",
@@ -240,6 +256,7 @@ py_test(
     size = "medium",
     srcs = ["test_file_v1_0.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow:tensorflow_py",
         "//tensorflow/python/framework:test_lib",
@@ -273,6 +290,7 @@ py_test(
         "no_windows",
         "v1only",
     ],
+    type_checking = False,
     deps = [
         "//tensorflow:tensorflow_py_no_contrib",
         "//tensorflow/python/framework:test_lib",
@@ -285,6 +303,7 @@ py_test(
     size = "medium",
     srcs = ["test_file_v2_0.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow:tensorflow_py",
         "//tensorflow/python/framework:test_lib",

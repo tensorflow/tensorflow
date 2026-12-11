@@ -31,6 +31,7 @@ py_library(
     name = "checkpoint_options",
     srcs = ["checkpoint_options.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow/python/checkpoint:checkpoint_options",
         "//tensorflow/python/util:deprecation",
@@ -41,6 +42,7 @@ py_library(
     name = "functional_saver",
     srcs = ["functional_saver.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow/python/checkpoint:functional_saver",
         "//tensorflow/python/util:deprecation",
@@ -51,12 +53,14 @@ py_library(
     name = "saveable_object",
     srcs = ["saveable_object.py"],
     strict_deps = True,
+    type_checking = False,
 )
 
 py_library(
     name = "saveable_object_util",
     srcs = ["saveable_object_util.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":saveable_object",
         "//tensorflow/python/checkpoint:saveable_compat",
@@ -91,6 +95,7 @@ py_library(
     name = "trace_saveable_util",
     srcs = ["trace_saveable_util.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":saveable_object",
         ":saveable_object_util",

@@ -22,6 +22,7 @@ py_library(
     name = "annotation_types",
     srcs = ["annotation_types.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = ["//tensorflow/python/framework:__pkg__"],
     deps = ["//tensorflow/python/framework:dtypes"],
 )

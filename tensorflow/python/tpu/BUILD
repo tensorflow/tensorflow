@@ -59,6 +59,7 @@ py_library(
     name = "tpu_test_wrapper",
     srcs = ["tpu_test_wrapper.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow/python/platform:flags",
         "//tensorflow/python/util:tf_inspect",
@@ -69,6 +70,7 @@ py_library(
     name = "embedding_context_utils",
     srcs = ["embedding_context_utils.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "@absl_py//absl/logging",
     ],
@@ -83,6 +85,7 @@ py_test(
         "no_oss_py35",
         "no_pip",
     ],
+    type_checking = False,
     deps = [
         ":tpu_test_wrapper",
         "//tensorflow/python/platform:client_testlib",
@@ -204,6 +207,7 @@ py_library(
     name = "tpu_replication",
     srcs = ["tpu_replication.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":device_assignment",
         "//tensorflow/core:protos_all_py",
@@ -228,6 +232,7 @@ py_library(
     name = "functional",
     srcs = ["functional.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = [
         "//visibility:public",
     ],
@@ -254,6 +259,7 @@ py_library(
         "__init__.py",
     ],
     strict_deps = True,
+    type_checking = False,
     deps = ["//tensorflow/python/framework:versions"],
 )
 
@@ -264,6 +270,7 @@ py_library(
         "api.py",
     ],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":feature_column_v2",
         ":tpu_embedding_for_serving",
@@ -653,6 +660,7 @@ py_library(
     name = "tpu_name_util",
     srcs = ["tpu_name_util.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow/python/util:tf_export",
     ],
@@ -1034,6 +1042,7 @@ tpu_py_strict_test(
 py_library(
     name = "tpu_test_deps",
     strict_deps = True,
+    type_checking = False,
     visibility = ["//visibility:public"],
     deps = [
         "//tensorflow/python/platform:client_testlib",
@@ -1108,6 +1117,7 @@ py_library(
     name = "tpu_embedding_v3",
     srcs = ["tpu_embedding_v3.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":_pywrap_sparse_core_layout",  # buildcleaner: keep
         ":_pywrap_tpu_embedding",  # buildcleaner: keep

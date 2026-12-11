@@ -50,6 +50,7 @@ py_test(
         "no_rocm",
         "no_windows",  # Bugs due to some paths.
     ],
+    type_checking = False,
     deps = [
         # copybara:uncomment #"//third_party/py/google/protobuf:use_fast_cpp_protos",
         "//tensorflow:tensorflow_py",
@@ -71,6 +72,7 @@ py_test(
     tags = [
         "no_windows",  # Failing due to missing API symbols.
     ],
+    type_checking = False,
     deps = [
         # copybara:uncomment "//third_party/py/google/protobuf:use_fast_cpp_protos",
         "//tensorflow:tensorflow_py",
