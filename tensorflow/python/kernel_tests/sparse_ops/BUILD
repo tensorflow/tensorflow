@@ -379,6 +379,7 @@ py_library(
     name = "sparse_xent_op_test_base",
     srcs = ["sparse_xent_op_test_base.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow/python/eager:backprop",
         "//tensorflow/python/eager:context",

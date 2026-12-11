@@ -262,6 +262,7 @@ py_library(
     name = "for_generated_wrappers",
     strict_deps = True,
     tags = ["avoid_dep"],
+    type_checking = False,
     visibility = ["//visibility:public"],
     deps = [
         ":byte_swap_tensor",
@@ -287,6 +288,7 @@ py_library(
     name = "for_generated_wrappers_v2",
     strict_deps = True,
     tags = ["avoid_dep"],
+    type_checking = False,
     visibility = ["//visibility:public"],
     deps = [
         ":byte_swap_tensor",
@@ -313,6 +315,7 @@ py_library(
     name = "subscribe",
     srcs = ["subscribe.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":ops",
         ":tensor",
@@ -326,6 +329,7 @@ py_library(
     name = "byte_swap_tensor",
     srcs = ["byte_swap_tensor.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = ["//visibility:public"],
     deps = [
         ":dtypes",
@@ -337,6 +341,7 @@ py_library(
     name = "c_api_util",
     srcs = ["c_api_util.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = visibility + ["//tensorflow:internal"],
     deps = [
         "//tensorflow/core:protos_all_py",
@@ -350,6 +355,7 @@ py_library(
     name = "common_shapes",
     srcs = ["common_shapes.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":tensor_shape",
     ],
@@ -363,6 +369,7 @@ py_library(
     ],
     lazy_imports = True,
     strict_deps = True,
+    type_checking = False,
     visibility = visibility + [
         "//tensorflow:internal",
         "//third_party/py/tf_slim:__subpackages__",
@@ -388,6 +395,7 @@ py_library(
     name = "device_spec",
     srcs = ["device_spec.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = visibility + ["//third_party/py/tf_slim:__subpackages__"],
     deps = [
         "//tensorflow/python:pywrap_tfe",
@@ -399,6 +407,7 @@ py_library(
     name = "device",
     srcs = ["device.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = visibility + ["//tensorflow:internal"],
     deps = [
         ":device_spec",
@@ -427,6 +436,7 @@ py_library(
     srcs = ["dtypes.py"],
     lazy_imports = True,
     strict_deps = True,
+    type_checking = False,
     # copybara:uncomment_begin(google-only)
     # visibility = visibility + [
     # "//ads/adsml/ab:atls_configs",
@@ -465,6 +475,7 @@ py_library(
         "errors_impl.py",
     ],
     strict_deps = True,
+    type_checking = False,
     # copybara:uncomment_begin(google-only)
     # visibility = visibility + [
     # "//third_party/cloud_tpu/convergence_tools:__subpackages__",
@@ -494,6 +505,7 @@ py_library(
         "error_interpolation.py",
     ],
     strict_deps = True,
+    type_checking = False,
     visibility = ["//visibility:public"],
     deps = [
         "//tensorflow/core:protos_all_py",
@@ -512,6 +524,7 @@ py_library(
     srcs = ["function.py"],
     data = [":_native_proto_caster"],  # copybara:comment
     strict_deps = True,
+    type_checking = False,
     visibility = visibility + [
         "//tensorflow:internal",
         "//tensorflow_models:__subpackages__",
@@ -542,6 +555,7 @@ py_library(
     name = "graph_to_function_def",
     srcs = ["graph_to_function_def.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":op_def_registry",
         "//tensorflow/core:protos_all_py",
@@ -552,6 +566,7 @@ py_library(
     name = "function_def_to_graph",
     srcs = ["function_def_to_graph.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = visibility,
     deps = [
         ":cpp_shape_inference_proto_py",
@@ -605,6 +620,7 @@ py_library(
         "graph_util_impl.py",
     ],
     strict_deps = True,
+    type_checking = False,
     # copybara:uncomment_begin(google-only)
     # visibility = visibility + ["//tensorflow:internal"],
     # copybara:uncomment_end_and_comment_begin
@@ -628,6 +644,7 @@ py_library(
         "convert_to_constants.py",
     ],
     strict_deps = True,
+    type_checking = False,
     # copybara:uncomment_begin(google-only)
     # visibility = visibility + [
     # "//learning/deepmind/deepfunc:__subpackages__",
@@ -666,6 +683,7 @@ py_library(
         "kernels.py",
     ],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow/core:protos_all_py",
         "//tensorflow/python/client:pywrap_tf_session",
@@ -677,6 +695,7 @@ py_library(
     name = "op_def_library",
     srcs = ["op_def_library.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":dtypes",
         ":op_callbacks",
@@ -750,6 +769,7 @@ py_library(
     name = "op_def_registry",
     srcs = ["op_def_registry.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = visibility + ["//tensorflow:internal"],
     deps = [
         ":_op_def_registry",
@@ -762,6 +782,7 @@ py_library(
     name = "override_binary_operator",
     srcs = ["override_binary_operator.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":dtypes",
         ":ops",
@@ -1344,6 +1365,7 @@ py_library(
     name = "op_callbacks",
     srcs = ["op_callbacks.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = visibility + ["//third_party/cloud_tpu/convergence_tools:__subpackages__"],
     deps = [
         "//tensorflow/python/eager:context",
@@ -1381,6 +1403,7 @@ py_library(
     name = "indexed_slices",
     srcs = ["indexed_slices.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = visibility + [
         "//tensorflow:internal",
         "//third_party/py/tf_slim:__subpackages__",
@@ -1436,6 +1459,7 @@ py_library(
     srcs = ["tensor_conversion_registry.py"],
     lazy_imports = True,
     strict_deps = True,
+    type_checking = False,
     # TODO(b/266747022): remove extra visibility
     visibility = visibility + ["//learning/brain/experimental:__subpackages__"],
     deps = [
@@ -1450,6 +1474,7 @@ py_library(
     name = "func_graph",
     srcs = ["func_graph.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":auto_control_deps",
         ":composite_tensor",
@@ -1486,6 +1511,7 @@ py_library(
     name = "auto_control_deps",
     srcs = ["auto_control_deps.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":auto_control_deps_utils",
         ":dtypes",
@@ -1510,6 +1536,7 @@ py_library(
     name = "auto_control_deps_utils",
     srcs = ["auto_control_deps_utils.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":dtypes",
         "//tensorflow/python/util:object_identity",
@@ -1550,6 +1577,7 @@ py_library(
     name = "config",
     srcs = ["config.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = visibility + ["//tensorflow:internal"],
     deps = [
         ":errors",
@@ -1630,6 +1658,7 @@ py_library(
     name = "random_seed",
     srcs = ["random_seed.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = visibility + [
         "//tensorflow:internal",
         "//third_party/py/tf_slim:__subpackages__",
@@ -1647,6 +1676,7 @@ py_library(
     name = "registry",
     srcs = ["registry.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow/python/platform:tf_logging",
         "//tensorflow/python/util:compat",
@@ -1657,6 +1687,7 @@ py_library(
     name = "smart_cond",
     srcs = ["smart_cond.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = visibility + ["//tensorflow_model_optimization:__subpackages__"],
     deps = [
         ":tensor",
@@ -1689,6 +1720,7 @@ py_library(
     name = "sparse_tensor",
     srcs = ["sparse_tensor.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = visibility + [
         "//tensorflow:internal",
         "//tensorflow_models:__subpackages__",
@@ -1767,6 +1799,7 @@ py_library(
     name = "composite_tensor",
     srcs = ["composite_tensor.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = visibility,
     deps = [
         "//tensorflow/python:pywrap_tensorflow",
@@ -1779,6 +1812,7 @@ py_library(
     name = "none_tensor",
     srcs = ["none_tensor.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = visibility + [
         "//learning/deepmind:__subpackages__",
         "//third_party/py/tf_keras:__subpackages__",
@@ -1796,6 +1830,7 @@ py_test(
     srcs = ["composite_tensor_test.py"],
     main = "composite_tensor_test.py",
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":composite_tensor",
         ":constant_op",
@@ -1816,6 +1851,7 @@ py_library(
     name = "composite_tensor_gradient",
     srcs = ["composite_tensor_gradient.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":composite_tensor",
         "//tensorflow/python/util:nest",
@@ -1827,6 +1863,7 @@ py_library(
     name = "extension_type",
     srcs = ["extension_type.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = visibility,
     deps = [
         ":composite_tensor",
@@ -1856,6 +1893,7 @@ py_library(
     name = "extension_type_field",
     srcs = ["extension_type_field.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":composite_tensor",
         ":dtypes",
@@ -1872,6 +1910,7 @@ py_library(
     name = "immutable_dict",
     srcs = ["immutable_dict.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [],
 )
 
@@ -1879,6 +1918,7 @@ py_library(
     name = "tensor_shape",
     srcs = ["tensor_shape.py"],
     strict_deps = True,
+    type_checking = False,
     # copybara:uncomment_begin(google-only)
     # visibility = [
     # "//third_party/py/reverb:__subpackages__",
@@ -2105,6 +2145,7 @@ py_library(
     name = "tensor",
     srcs = ["tensor.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = visibility + [
         "//tensorflow:internal",
         "//tensorflow_models:__subpackages__",
@@ -2145,6 +2186,7 @@ py_library(
     name = "tensor_spec",
     srcs = ["tensor_spec.py"],
     strict_deps = True,
+    type_checking = False,
     # copybara:uncomment_begin(google-only)
     # visibility = visibility + [
     # "//third_party/py/reverb:__subpackages__",
@@ -2165,6 +2207,7 @@ py_library(
     name = "tensor_util",
     srcs = ["tensor_util.py"],
     strict_deps = True,
+    type_checking = False,
     # copybara:uncomment_begin(google-only)
     # visibility = visibility + [
     # "//third_party/py/tf_slim:__subpackages__",
@@ -2206,6 +2249,7 @@ py_library(
     name = "versions",
     srcs = ["versions.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = ["//visibility:public"],
     deps = [
         "//tensorflow/python/client:pywrap_tf_session",
@@ -2217,6 +2261,7 @@ py_library(
     name = "gpu_util",
     srcs = ["gpu_util.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [],
 )
 
@@ -2306,6 +2351,7 @@ py_library(
     name = "is_xla_test_true",
     srcs = ["is_xla_test_true.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = visibility + [
         "//tensorflow:internal",
         "//tensorflow_models:__subpackages__",
@@ -2320,6 +2366,7 @@ py_library(
     name = "is_mlir_bridge_test_true",
     srcs = ["is_mlir_bridge_test_true.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = visibility + ["//tensorflow:internal"],
 )
 
@@ -2329,6 +2376,7 @@ py_library(
     name = "is_mlir_bridge_test_false",
     srcs = ["is_mlir_bridge_test_false.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = visibility,
 )
 
@@ -2336,12 +2384,14 @@ py_library(
     name = "tfrt_utils",
     srcs = ["tfrt_utils.py"],
     strict_deps = True,
+    type_checking = False,
 )
 
 py_library(
     name = "combinations",
     srcs = ["combinations.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = visibility + ["//tensorflow:internal"],
     deps = [
         ":ops",
@@ -2356,6 +2406,7 @@ py_library(
     name = "test_combinations_lib",
     srcs = ["test_combinations.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow/python/util:tf_export",
         "//tensorflow/python/util:tf_inspect",
@@ -2367,6 +2418,7 @@ py_test(
     name = "test_combinations_test",
     srcs = ["test_combinations_test.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":test_combinations_lib",
         "//tensorflow/python/eager:test",
@@ -2381,6 +2433,7 @@ py_library(
         "python_memory_checker.py",
     ],
     strict_deps = True,
+    type_checking = False,
     visibility = visibility + ["//tensorflow:internal"],
     deps = [
         ":_python_memory_checker_helper",
@@ -3346,6 +3399,7 @@ py_test(
     name = "tf2_test",
     srcs = ["tf2_test.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":combinations",
         "//tensorflow/python:tf2",
@@ -3364,6 +3418,7 @@ py_test(
     tags = [
         "no_windows",  # TODO(b/286939592): Enable this test on Windows.
     ],
+    type_checking = False,
     deps = [
         ":constant_op",
         ":dtypes",
@@ -3407,6 +3462,7 @@ py_library(
     testonly = True,
     srcs = ["summary_test_util.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow/core:protos_all_py",
         "//tensorflow/python/lib/io:tf_record",

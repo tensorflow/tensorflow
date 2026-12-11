@@ -34,6 +34,7 @@ py_library(
     name = "tpu_cluster_resolver_py",
     srcs = ["tpu_cluster_resolver.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow/core/protobuf/tpu:topology_proto_py",
         "//tensorflow/python/distribute/cluster_resolver:base_cluster_resolver_py",

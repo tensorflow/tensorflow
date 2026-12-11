@@ -66,6 +66,7 @@ py_library(
         "all_reduce.py",
     ],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow/python/framework:device",
         "//tensorflow/python/framework:ops",

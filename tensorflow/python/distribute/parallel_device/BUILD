@@ -31,6 +31,7 @@ py_library(
     name = "parallel_device",
     srcs = ["parallel_device.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = [
         "//tensorflow:internal",
         "//third_party/py/tensorflow_numerics/extensions:__pkg__",

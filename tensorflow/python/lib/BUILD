@@ -31,6 +31,7 @@ py_library(
     name = "__init__",
     srcs = ["__init__.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = ["//tensorflow:__subpackages__"],
     deps = [],
 )

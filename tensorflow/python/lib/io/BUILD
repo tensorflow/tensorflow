@@ -82,6 +82,7 @@ py_library(
     name = "file_io",
     srcs = ["file_io.py"],
     strict_deps = True,
+    type_checking = False,
     # copybara:uncomment_begin(google-only)
     # visibility = [
     # "//third_party/cloud_tpu/convergence_tools:__subpackages__",
@@ -108,6 +109,7 @@ py_library(
     name = "tf_record",
     srcs = ["tf_record.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = [
         "//tensorflow:__subpackages__",
         "//tensorflow:internal",
@@ -125,6 +127,7 @@ py_library(
     name = "python_io",
     srcs = ["python_io.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = [
         "//tensorflow:__subpackages__",
         "//tensorflow:internal",

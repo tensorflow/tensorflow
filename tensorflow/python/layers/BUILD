@@ -34,6 +34,7 @@ py_library(
         "base.py",
     ],
     strict_deps = True,
+    type_checking = False,
     visibility = visibility + [
         "//tensorflow:internal",
         "//tensorflow_models:__subpackages__",
@@ -49,6 +50,7 @@ py_library(
         "utils.py",
     ],
     strict_deps = True,
+    type_checking = False,
     visibility = ["//tensorflow:internal"],
     deps = [
         "//tensorflow/python/framework:smart_cond",
@@ -67,6 +69,7 @@ py_library(
         "pooling.py",
     ],
     strict_deps = True,
+    type_checking = False,
     # copybara:uncomment_begin(google-only)
     # visibility = [
     # "//third_party/cloud_tpu/convergence_tools:__subpackages__",

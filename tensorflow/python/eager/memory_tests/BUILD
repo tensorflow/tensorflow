@@ -29,6 +29,7 @@ py_library(
     name = "memory_test_util",
     srcs = ["memory_test_util.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = ["//tensorflow:internal"],
     deps = ["//tensorflow/python/eager:context"],
 )

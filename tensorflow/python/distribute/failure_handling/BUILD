@@ -30,6 +30,7 @@ py_library(
         "failure_handling.py",
     ],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":check_preemption_py",
         ":failure_handling_util",
@@ -59,6 +60,7 @@ py_library(
         "failure_handling_util.py",
     ],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow/python/eager:context",
         "//tensorflow/python/platform:tf_logging",
@@ -71,6 +73,7 @@ py_library(
     name = "preemption_watcher",
     srcs = ["preemption_watcher.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":failure_handling_util",
         "//tensorflow/python/eager:context",

@@ -26,6 +26,7 @@ py_library(
     name = "test_util",
     srcs = ["test_util.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow/core:protos_all_py",
         "//tensorflow/python/grappler:tf_optimizer",

@@ -26,6 +26,7 @@ py_library(
     name = "dlpack",
     srcs = ["dlpack.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = ["//tensorflow:__subpackages__"],
     deps = [
         "//tensorflow/python:pywrap_tfe",

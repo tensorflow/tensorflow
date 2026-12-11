@@ -71,6 +71,7 @@ py_library(
     testonly = 1,
     srcs = ["proto_op_test_base.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":test_example_proto_py",
         "//tensorflow/core:protos_all_py",
@@ -83,6 +84,7 @@ py_library(
     testonly = 1,
     srcs = ["decode_proto_op_test_base.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":proto_op_test_base",
         ":test_example_proto_py",
@@ -98,6 +100,7 @@ py_library(
     testonly = 1,
     srcs = ["encode_proto_op_test_base.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":proto_op_test_base",
         ":test_example_proto_py",
@@ -113,6 +116,7 @@ py_library(
 py_library(
     name = "py_test_deps",
     strict_deps = True,
+    type_checking = False,
 )
 
 tf_proto_library(
@@ -145,6 +149,7 @@ py_library(
     testonly = 1,
     srcs = ["descriptor_source_test_base.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":proto_op_test_base",
         "//tensorflow/python/framework:dtypes",

@@ -116,6 +116,7 @@ py_library(
     name = "bias_op_base",
     srcs = ["bias_op_base.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow/python/eager:backprop",
         "//tensorflow/python/eager:context",
@@ -403,6 +404,7 @@ py_library(
     name = "cudnn_deterministic_base",
     srcs = ["cudnn_deterministic_base.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow/python/eager:backprop",
         "//tensorflow/python/framework:constant_op",
@@ -448,6 +450,7 @@ py_library(
     name = "depthwise_conv_op_base",
     srcs = ["depthwise_conv_op_base.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow/python/eager:def_function",
         "//tensorflow/python/framework:constant_op",
@@ -944,6 +947,7 @@ py_library(
     name = "xent_op_test_base",
     srcs = ["xent_op_test_base.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow/python/eager:backprop",
         "//tensorflow/python/framework:config",

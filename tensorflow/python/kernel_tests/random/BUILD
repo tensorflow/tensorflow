@@ -333,6 +333,7 @@ py_library(
     name = "util",
     srcs = ["util.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow/python/ops/distributions:special_math",
         "//third_party/py/numpy",

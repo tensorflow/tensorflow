@@ -79,6 +79,7 @@ py_library(
     name = "mwms_peer_failure_test_lib",
     srcs = ["mwms_peer_failure_test.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = ["//learning/brain/runtime/python:__pkg__"],
     deps = [
         "//tensorflow:tensorflow_py",
