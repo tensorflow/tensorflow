@@ -336,8 +336,7 @@ static FusionCompiler::Options FusionCompilerOptions(
       debug_options.xla_cpu_enable_fast_min_max(),
       llvm_ir::GetCpuFastMathFlags(config),
       target_machine_features.get_target_feature_string(),
-      target_machine_features.cpu_device_spec(),
-      options::IsMsanEnabled(config)};
+      target_machine_features.cpu_device_spec()};
 }
 
 static FusionCompiler FusionCompilerFactory(
