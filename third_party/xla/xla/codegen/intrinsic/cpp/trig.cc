@@ -446,25 +446,10 @@ inline T AcosF32(T x) {
 
 }  // namespace
 
-float sinh_f32(float x) { return SinhF32(x); }
 Vec4f sinh_v4f32(Vec4f x) { return SinhF32(x); }
-Vec8f sinh_v8f32(Vec8f x) { return SinhF32(x); }
-Vec16f sinh_v16f32(Vec16f x) { return SinhF32(x); }
-
-float cosh_f32(float x) { return CoshF32(x); }
 Vec4f cosh_v4f32(Vec4f x) { return CoshF32(x); }
-Vec8f cosh_v8f32(Vec8f x) { return CoshF32(x); }
-Vec16f cosh_v16f32(Vec16f x) { return CoshF32(x); }
-
-float asin_f32(float x) { return AsinF32(x); }
 Vec4f asin_v4f32(Vec4f x) { return AsinF32(x); }
-Vec8f asin_v8f32(Vec8f x) { return AsinF32(x); }
-Vec16f asin_v16f32(Vec16f x) { return AsinF32(x); }
-
-float acos_f32(float x) { return AcosF32(x); }
 Vec4f acos_v4f32(Vec4f x) { return AcosF32(x); }
-Vec8f acos_v8f32(Vec8f x) { return AcosF32(x); }
-Vec16f acos_v16f32(Vec16f x) { return AcosF32(x); }
 
 }  // namespace xla::codegen
 

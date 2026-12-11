@@ -123,17 +123,15 @@ ENTRY broadcast_subtract_exp {
 
 HloTestSpec HloTestCases[] = {
     // TODO(b/495870398): The loop should be vectorized here. Each element goes
-    // through the scalar exp kernel instead, in one lane of a <4 x float>.
+    // through the scalar exp kernel instead.
     HloTestSpec{
         /*name=*/"BroadcastSubtractExp",
         /*hlo_text=*/kBroadcastSubtractExpHlo,
         /*match_optimized_ir=*/true,
         /*triple=*/"aarch64-unknown-linux-gnu",
         /*features=*/"+neon,+sve2",
-        // Check if it still vectorizes
         /*check_lines=*/R"(
-CHECK: insertelement <4 x float> <float poison, float 0.000000e+00, float 0.000000e+00, float 0.000000e+00>
-CHECK: fmul <4 x float> {{.*}}splat (float f0x3FB8AA3B)
+CHECK: fmul float {{.*}}, f0x3FB8AA3B
 )",
     },
     HloTestSpec{
@@ -147,8 +145,6 @@ CHECK: fmul <4 x float> {{.*}}splat (float f0x3FB8AA3B)
 CHECK: fmul <8 x float>
 )",
     },
-    // TODO(b/495870398): The loop should be vectorized here. Each element goes
-    // through the scalar exp kernel instead, in one lane of a <4 x float>.
     HloTestSpec{
         /*name=*/"SoftmaxFusion",
         /*hlo_text=*/kSoftmaxFusionHlo,
@@ -156,8 +152,7 @@ CHECK: fmul <8 x float>
         /*triple=*/"aarch64-unknown-linux-gnu",
         /*features=*/"+neon,+sve2",
         /*check_lines=*/R"(
-CHECK: insertelement <4 x float> <float poison, float 0.000000e+00, float 0.000000e+00, float 0.000000e+00>
-CHECK: fmul <4 x float> {{.*}}splat (float f0x3FB8AA3B)
+CHECK: fmul <8 x float> {{.*}}splat (float f0x3FB8AA3B)
 )",
     },
 };

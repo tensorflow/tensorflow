@@ -69,17 +69,8 @@ inline T Atan(const T x_in) {
 // XLA entrypoints, renamed with asm in header file.
 //===--------------------------------------------------------------------===//
 
-// Single precision
-float atan_f32(float x) { return Atan(x); }
 Vec4f atan_v4f32(Vec4f x) { return Atan(x); }
-Vec8f atan_v8f32(Vec8f x) { return Atan(x); }
-Vec16f atan_v16f32(Vec16f x) { return Atan(x); }
-
-// Double precision
-double atan_f64(double x) { return Atan(x); }
 Vec2d atan_v2f64(Vec2d x) { return Atan(x); }
-Vec4d atan_v4f64(Vec4d x) { return Atan(x); }
-Vec8d atan_v8f64(Vec8d x) { return Atan(x); }
 
 }  // namespace xla::codegen
 #endif  // defined(__has_attribute) && __has_attribute(ext_vector_type) &&

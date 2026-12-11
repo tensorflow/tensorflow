@@ -39,6 +39,21 @@ namespace {
 using ::testing::ContainsRegex;
 using ::xla::codegen::intrinsic::NearUlps;
 
+float sinh_f32(float x) { return sinh_v4f32(Vec4f{x, 0.0f, 0.0f, 0.0f})[0]; }
+float cosh_f32(float x) { return cosh_v4f32(Vec4f{x, 0.0f, 0.0f, 0.0f})[0]; }
+float asin_f32(float x) { return asin_v4f32(Vec4f{x, 0.0f, 0.0f, 0.0f})[0]; }
+float acos_f32(float x) { return acos_v4f32(Vec4f{x, 0.0f, 0.0f, 0.0f})[0]; }
+
+std::string TrigBitcodeIr() {
+  llvm::LLVMContext context;
+  std::unique_ptr<llvm::Module> module =
+      ParseEmbeddedBitcode(context, llvm_ir::kTrigLlIr);
+  std::string ir;
+  llvm::raw_string_ostream stream(ir);
+  module->print(stream, nullptr);
+  return ir;
+}
+
 TEST(TrigTest, SinhF32IsCorrect) {
   double max_ulp_error = 0.0;
   float worst_x = 0.0f;
@@ -126,36 +141,12 @@ TEST(TrigTest, SinhF32VectorWidthsAreCorrect) {
         y4[i],
         NearUlps(static_cast<float>(std::sinh(static_cast<double>(x4[i]))), 1));
   }
-
-  Vec8f x8 = {-50.0f, -10.0f, -1.0f, -0.1f, 0.1f, 1.0f, 10.0f, 50.0f};
-  Vec8f y8 = sinh_v8f32(x8);
-  for (int i = 0; i < 8; ++i) {
-    EXPECT_THAT(
-        y8[i],
-        NearUlps(static_cast<float>(std::sinh(static_cast<double>(x8[i]))), 1));
-  }
-
-  Vec16f x16 = {-80.0f, -50.0f, -20.0f, -5.0f, -1.5f, -0.5f, -0.01f, -0.0f,
-                0.0f,   0.01f,  0.5f,   1.5f,  5.0f,  20.0f, 50.0f,  80.0f};
-  Vec16f y16 = sinh_v16f32(x16);
-  for (int i = 0; i < 16; ++i) {
-    EXPECT_THAT(
-        y16[i],
-        NearUlps(static_cast<float>(std::sinh(static_cast<double>(x16[i]))),
-                 1));
-  }
 }
 
 TEST(TrigTest, SinhIsVectorized) {
-  llvm::LLVMContext context;
-  std::unique_ptr<llvm::Module> module =
-      ParseEmbeddedBitcode(context, llvm_ir::kTrigLlIr);
-
-  std::string ir;
-  llvm::raw_string_ostream stream(ir);
-  module->print(stream, nullptr);
-  EXPECT_THAT(ir, ContainsRegex("xla.sinh.v16f32"));
-  EXPECT_THAT(ir, ContainsRegex("fmul.*<16 x float>"));
+  std::string ir = TrigBitcodeIr();
+  EXPECT_THAT(ir, ContainsRegex("xla.sinh.v4f32"));
+  EXPECT_THAT(ir, ContainsRegex("fmul.*<4 x float>"));
 }
 
 TEST(TrigTest, CoshF32IsCorrect) {
@@ -248,36 +239,12 @@ TEST(TrigTest, CoshF32VectorWidthsAreCorrect) {
         y4[i],
         NearUlps(static_cast<float>(std::cosh(static_cast<double>(x4[i]))), 1));
   }
-
-  Vec8f x8 = {-50.0f, -10.0f, -1.0f, -0.1f, 0.1f, 1.0f, 10.0f, 50.0f};
-  Vec8f y8 = cosh_v8f32(x8);
-  for (int i = 0; i < 8; ++i) {
-    EXPECT_THAT(
-        y8[i],
-        NearUlps(static_cast<float>(std::cosh(static_cast<double>(x8[i]))), 1));
-  }
-
-  Vec16f x16 = {-80.0f, -50.0f, -20.0f, -5.0f, -1.5f, -0.5f, -0.01f, -0.0f,
-                0.0f,   0.01f,  0.5f,   1.5f,  5.0f,  20.0f, 50.0f,  80.0f};
-  Vec16f y16 = cosh_v16f32(x16);
-  for (int i = 0; i < 16; ++i) {
-    EXPECT_THAT(
-        y16[i],
-        NearUlps(static_cast<float>(std::cosh(static_cast<double>(x16[i]))),
-                 1));
-  }
 }
 
 TEST(TrigTest, CoshIsVectorized) {
-  llvm::LLVMContext context;
-  std::unique_ptr<llvm::Module> module =
-      ParseEmbeddedBitcode(context, llvm_ir::kTrigLlIr);
-
-  std::string ir;
-  llvm::raw_string_ostream stream(ir);
-  module->print(stream, nullptr);
-  EXPECT_THAT(ir, ContainsRegex("xla.cosh.v16f32"));
-  EXPECT_THAT(ir, ContainsRegex("fmul.*<16 x float>"));
+  std::string ir = TrigBitcodeIr();
+  EXPECT_THAT(ir, ContainsRegex("xla.cosh.v4f32"));
+  EXPECT_THAT(ir, ContainsRegex("fmul.*<4 x float>"));
 }
 
 TEST(TrigTest, AsinF32IsCorrect) {
@@ -369,38 +336,12 @@ TEST(TrigTest, AsinF32VectorWidthsAreCorrect) {
         y4[i],
         NearUlps(static_cast<float>(std::asin(static_cast<double>(x4[i]))), 1));
   }
-
-  Vec8f x8 = {-1.0f, -0.9f, -0.5f, -0.1f, 0.1f, 0.5f, 0.9f, 1.0f};
-  Vec8f y8 = asin_v8f32(x8);
-  for (int i = 0; i < 8; ++i) {
-    EXPECT_THAT(
-        y8[i],
-        NearUlps(static_cast<float>(std::asin(static_cast<double>(x8[i]))), 1));
-  }
-
-  Vec16f x16 = {-2.0f, -1.0f, -0.99f, -0.75f, -0.5f, -0.25f, -0.01f, -0.0f,
-                0.0f,  0.01f, 0.25f,  0.5f,   0.75f, 0.99f,  1.0f,   2.0f};
-  Vec16f y16 = asin_v16f32(x16);
-  EXPECT_TRUE(std::isnan(y16[0]));
-  EXPECT_TRUE(std::isnan(y16[15]));
-  for (int i = 1; i < 15; ++i) {
-    EXPECT_THAT(
-        y16[i],
-        NearUlps(static_cast<float>(std::asin(static_cast<double>(x16[i]))),
-                 1));
-  }
 }
 
 TEST(TrigTest, AsinIsVectorized) {
-  llvm::LLVMContext context;
-  std::unique_ptr<llvm::Module> module =
-      ParseEmbeddedBitcode(context, llvm_ir::kTrigLlIr);
-
-  std::string ir;
-  llvm::raw_string_ostream stream(ir);
-  module->print(stream, nullptr);
-  EXPECT_THAT(ir, ContainsRegex("xla.asin.v16f32"));
-  EXPECT_THAT(ir, ContainsRegex("fmul.*<16 x float>"));
+  std::string ir = TrigBitcodeIr();
+  EXPECT_THAT(ir, ContainsRegex("xla.asin.v4f32"));
+  EXPECT_THAT(ir, ContainsRegex("fmul.*<4 x float>"));
 }
 
 TEST(TrigTest, AcosF32IsCorrect) {
@@ -487,38 +428,12 @@ TEST(TrigTest, AcosF32VectorWidthsAreCorrect) {
         y4[i],
         NearUlps(static_cast<float>(std::acos(static_cast<double>(x4[i]))), 1));
   }
-
-  Vec8f x8 = {-1.0f, -0.9f, -0.5f, -0.1f, 0.1f, 0.5f, 0.9f, 1.0f};
-  Vec8f y8 = acos_v8f32(x8);
-  for (int i = 0; i < 8; ++i) {
-    EXPECT_THAT(
-        y8[i],
-        NearUlps(static_cast<float>(std::acos(static_cast<double>(x8[i]))), 1));
-  }
-
-  Vec16f x16 = {-2.0f, -1.0f, -0.99f, -0.75f, -0.5f, -0.25f, -0.01f, -0.0f,
-                0.0f,  0.01f, 0.25f,  0.5f,   0.75f, 0.99f,  1.0f,   2.0f};
-  Vec16f y16 = acos_v16f32(x16);
-  EXPECT_TRUE(std::isnan(y16[0]));
-  EXPECT_TRUE(std::isnan(y16[15]));
-  for (int i = 1; i < 15; ++i) {
-    EXPECT_THAT(
-        y16[i],
-        NearUlps(static_cast<float>(std::acos(static_cast<double>(x16[i]))),
-                 1));
-  }
 }
 
 TEST(TrigTest, AcosIsVectorized) {
-  llvm::LLVMContext context;
-  std::unique_ptr<llvm::Module> module =
-      ParseEmbeddedBitcode(context, llvm_ir::kTrigLlIr);
-
-  std::string ir;
-  llvm::raw_string_ostream stream(ir);
-  module->print(stream, nullptr);
-  EXPECT_THAT(ir, ContainsRegex("xla.acos.v16f32"));
-  EXPECT_THAT(ir, ContainsRegex("fmul.*<16 x float>"));
+  std::string ir = TrigBitcodeIr();
+  EXPECT_THAT(ir, ContainsRegex("xla.acos.v4f32"));
+  EXPECT_THAT(ir, ContainsRegex("fmul.*<4 x float>"));
 }
 
 }  // namespace

@@ -28,24 +28,31 @@ limitations under the License.
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "absl/strings/substitute.h"
 #include "llvm/Bitcode/BitcodeWriter.h"
 #include "llvm/IR/Attributes.h"
+#include "llvm/IR/DataLayout.h"
 #include "llvm/IR/DerivedTypes.h"
 #include "llvm/IR/Function.h"
+#include "llvm/IR/Instruction.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/Type.h"
 #include "llvm/IR/Verifier.h"
+#include "llvm/Support/Alignment.h"
 #include "llvm/Support/Casting.h"
 #include "llvm/Support/TypeSize.h"
 #include "llvm/Support/raw_ostream.h"
-#include "llvm/TargetParser/Triple.h"
 #include "xla/codegen/intrinsic/cpp/atan_ll.h"
 #include "xla/codegen/intrinsic/cpp/custom_cpp_intrinsics_ll.h"
+#include "xla/codegen/intrinsic/cpp/exp2_ll.h"
+#include "xla/codegen/intrinsic/cpp/expm1_ll.h"
+#include "xla/codegen/intrinsic/cpp/trig_ll.h"
+#include "xla/codegen/intrinsic/cpp/ynnpack_unary_ll.h"
 #include "xla/codegen/intrinsic/intrinsic_compiler_lib.h"
 #include "xla/codegen/intrinsic/simple_jit_runner.h"
 #include "xla/codegen/intrinsic/test_matchers.h"
@@ -183,21 +190,17 @@ void ExpectAtanNearStd(const std::vector<T>& xs) {
   }
 }
 
-// x86-64 SysV without AVX-512 and AArch64 pass 512-bit vectors indirectly, so
-// these go through CreateDirectAdapter. The Windows x64 ABI that clang-cl emits
-// IR for passes them by value, so there is nothing to adapt there.
-TEST(CppGenIntrinsicsTest, WideAtanIsAdaptedFromLibraryIr) {
+// Wide atan widths (v16f32, v8f64) are synthesized directly from the 128-bit
+// canonical bitcode templates with value signatures.
+TEST(CppGenIntrinsicsTest, WideAtanIsResizedFromLibraryIr) {
   {
     llvm::LLVMContext context;
     std::unique_ptr<llvm::Module> module =
         ParseEmbeddedBitcode(context, ::llvm_ir::kAtanLlIr);
-    if (!module->getTargetTriple().isOSWindows()) {
-      for (const char* name : {"xla.atan.v16f32", "xla.atan.v8f64"}) {
-        EXPECT_TRUE(
-            module->getFunction(name)->getArg(0)->getType()->isPointerTy())
-            << name;
-      }
-    }
+    EXPECT_EQ(module->getFunction("xla.atan.v16f32"), nullptr);
+    EXPECT_EQ(module->getFunction("xla.atan.v8f64"), nullptr);
+    EXPECT_NE(module->getFunction("xla.atan.v4f32"), nullptr);
+    EXPECT_NE(module->getFunction("xla.atan.v2f64"), nullptr);
   }
   ExpectAtanNearStd<float, 16>({0.0f, 0.5f, -1.0f, 1.5f, -2.0f, 3.0f, 0.1f,
                                 -0.25f, 10.0f, -40.0f, 1e-4f, -0.9f, 7.0f,
@@ -781,6 +784,454 @@ TEST(CppGenIntrinsicsTest,
   }
   ASSERT_NE(lib_helper, nullptr);
   EXPECT_TRUE(lib_helper->hasFnAttribute(xla::llvm_ir::kNoFpContractAttr));
+}
+
+// Links the scalar and 8-lane widths of `op`, which are both synthesized from
+// the 128-bit template, and compares JIT results against `reference`.
+template <typename T>
+void ExpectResizedKernelMatchesReference(absl::string_view bitcode,
+                                         absl::string_view op,
+                                         double (*reference)(double),
+                                         int ulps) {
+  constexpr bool kIsF32 = sizeof(T) == sizeof(float);
+  const absl::string_view ir_type = kIsF32 ? "float" : "double";
+  const absl::string_view suffix = kIsF32 ? "f32" : "f64";
+  const std::string scalar_name = absl::StrCat("xla.", op, ".", suffix);
+  const std::string wide_name = absl::StrCat("xla.", op, ".v8", suffix);
+  SCOPED_TRACE(scalar_name);
+
+  auto context = std::make_unique<llvm::LLVMContext>();
+  std::unique_ptr<llvm::Module> module = ParseEmbeddedBitcode(
+      *context, absl::Substitute(R"(
+        declare $0 @$1($0)
+        declare <8 x $0> @$2(<8 x $0>)
+        define $0 @run_scalar($0 %x) {
+          %r = call $0 @$1($0 %x)
+          ret $0 %r
+        }
+        define <8 x $0> @run_wide(<8 x $0> %x) {
+          %r = call <8 x $0> @$2(<8 x $0> %x)
+          ret <8 x $0> %r
+        }
+      )",
+                                 ir_type, scalar_name, wide_name));
+  CppGenIntrinsicLibrary(bitcode, "lib")
+      .LinkFunctionsIntoModule(*module, {scalar_name, wide_name});
+
+  EXPECT_FALSE(llvm::verifyModule(*module, &llvm::errs()));
+  EXPECT_EQ(module->getFunction(
+                absl::StrCat("xla.", op, kIsF32 ? ".v4f32" : ".v2f64")),
+            nullptr);
+  intrinsic::RunInlineAndOptPasses(*module);
+  EXPECT_FALSE(llvm::verifyModule(*module, &llvm::errs()));
+
+  JitRunner jit(std::move(module), std::move(context));
+  auto run_scalar = jit.GetScalarFn<T(T)>("run_scalar");
+  auto run_wide = jit.GetVectorizedFn<8, T, T>("run_wide");
+  // (0, 1) is inside the domain of every migrated kernel.
+  std::array<T, 8> xs = {0.05, 0.1, 0.25, 0.4, 0.5, 0.6, 0.75, 0.95};
+  std::array<T, 8> ys = run_wide(xs);
+  for (int i = 0; i < 8; ++i) {
+    const T expected = static_cast<T>(reference(static_cast<double>(xs[i])));
+    EXPECT_THAT(run_scalar(xs[i]), NearUlps(expected, ulps)) << "x=" << xs[i];
+    EXPECT_THAT(ys[i], NearUlps(expected, ulps)) << "lane " << i;
+  }
+}
+
+TEST(CppGenIntrinsicsTest, ResizedKernelsMatchReferenceInAllMigratedLibraries) {
+  if (!AreCppGenIntrinsicsAvailable()) {
+    GTEST_SKIP();
+  }
+  struct Kernel {
+    absl::string_view bitcode;
+    absl::string_view op;
+    bool has_f64;
+    double (*reference)(double);
+    int ulps;
+  };
+  const Kernel kKernels[] = {
+      {::llvm_ir::kAtanLlIr, "atan", true,
+       [](double x) { return std::atan(x); }, kAtanUlps},
+      {::llvm_ir::kExp2LlIr, "exp2", true,
+       [](double x) { return std::exp2(x); }, 1},
+      {::llvm_ir::kExpm1LlIr, "expm1", true,
+       [](double x) { return std::expm1(x); }, 1},
+      {::llvm_ir::kTrigLlIr, "sinh", false,
+       [](double x) { return std::sinh(x); }, 1},
+      {::llvm_ir::kTrigLlIr, "cosh", false,
+       [](double x) { return std::cosh(x); }, 1},
+      {::llvm_ir::kTrigLlIr, "asin", false,
+       [](double x) { return std::asin(x); }, 1},
+      {::llvm_ir::kTrigLlIr, "acos", false,
+       [](double x) { return std::acos(x); }, 1},
+      {::llvm_ir::kYnnpackUnaryLlIr, "exp", true,
+       [](double x) { return std::exp(x); }, 1},
+      {::llvm_ir::kYnnpackUnaryLlIr, "log", true,
+       [](double x) { return std::log(x); }, 2},
+      {::llvm_ir::kYnnpackUnaryLlIr, "log1p", true,
+       [](double x) { return std::log1p(x); }, 2},
+  };
+  for (const Kernel& kernel : kKernels) {
+    if (kernel.bitcode.empty()) {
+      continue;  // ynnpack_unary is not built on every platform.
+    }
+    ExpectResizedKernelMatchesReference<float>(kernel.bitcode, kernel.op,
+                                               kernel.reference, kernel.ulps);
+    if (kernel.has_f64) {
+      ExpectResizedKernelMatchesReference<double>(
+          kernel.bitcode, kernel.op, kernel.reference, kernel.ulps);
+    }
+  }
+}
+
+// A scalar remainder loop next to a 128-bit vector loop requests a template
+// and a width synthesized from it in the same call.
+TEST(CppGenIntrinsicsTest,
+     LinkFunctionsIntoModuleMixesTemplateAndResizedWidths) {
+  if (!AreCppGenIntrinsicsAvailable()) {
+    GTEST_SKIP();
+  }
+  constexpr absl::string_view kKernel = R"(
+    declare float @xla.atan.f32(float)
+    declare <4 x float> @xla.atan.v4f32(<4 x float>)
+    define float @run_scalar(float %x) {
+      %r = call float @xla.atan.f32(float %x)
+      ret float %r
+    }
+    define <4 x float> @run_v4(<4 x float> %x) {
+      %r = call <4 x float> @xla.atan.v4f32(<4 x float> %x)
+      ret <4 x float> %r
+    }
+  )";
+  const std::vector<absl::string_view> kOrders[] = {
+      {"xla.atan.v4f32", "xla.atan.f32"}, {"xla.atan.f32", "xla.atan.v4f32"}};
+  for (const std::vector<absl::string_view>& names : kOrders) {
+    SCOPED_TRACE(names.front());
+    auto context = std::make_unique<llvm::LLVMContext>();
+    std::unique_ptr<llvm::Module> module =
+        ParseEmbeddedBitcode(*context, kKernel);
+    CppGenIntrinsicLibrary(::llvm_ir::kAtanLlIr, "atan")
+        .LinkFunctionsIntoModule(*module, names);
+    EXPECT_FALSE(llvm::verifyModule(*module, &llvm::errs()));
+    intrinsic::RunInlineAndOptPasses(*module);
+    EXPECT_FALSE(llvm::verifyModule(*module, &llvm::errs()));
+
+    JitRunner jit(std::move(module), std::move(context));
+    EXPECT_THAT(jit.GetScalarFn<float(float)>("run_scalar")(0.5f),
+                NearUlps(std::atan(0.5f), kAtanUlps));
+    std::array<float, 4> xs = {-1.5f, 0.25f, 0.5f, 3.0f};
+    std::array<float, 4> ys =
+        jit.GetVectorizedFn<4, float, float>("run_v4")(xs);
+    for (int i = 0; i < 4; ++i) {
+      EXPECT_THAT(ys[i], NearUlps(std::atan(xs[i]), kAtanUlps)) << "lane " << i;
+    }
+  }
+}
+
+TEST(CppGenIntrinsicsTest, GetCppGenFunctionDefinesDeclaredResizedWidth) {
+  constexpr absl::string_view kLib = R"(
+    define <4 x float> @xla.twice.v4f32(<4 x float> %x) {
+      %y = fadd <4 x float> %x, %x
+      ret <4 x float> %y
+    }
+  )";
+  constexpr absl::string_view kKernel = R"(
+    declare <8 x float> @xla.twice.v8f32(<8 x float>)
+    define <8 x float> @kernel(<8 x float> %x) {
+      %r = call <8 x float> @xla.twice.v8f32(<8 x float> %x)
+      ret <8 x float> %r
+    }
+  )";
+  auto context = std::make_unique<llvm::LLVMContext>();
+  std::unique_ptr<llvm::Module> module =
+      ParseEmbeddedBitcode(*context, kKernel);
+  CppGenIntrinsicLibrary(kLib, "lib").LinkIntoModule(*module);
+
+  auto* v8f32 = llvm::FixedVectorType::get(llvm::Type::getFloatTy(*context), 8);
+  llvm::Function* fn =
+      GetCppGenFunction(module.get(), "xla.twice.v8f32",
+                        llvm::FunctionType::get(v8f32, {v8f32}, false));
+  ASSERT_FALSE(fn->isDeclaration());
+  EXPECT_FALSE(llvm::verifyModule(*module, &llvm::errs()));
+  intrinsic::RunInlineAndOptPasses(*module);
+
+  JitRunner jit(std::move(module), std::move(context));
+  std::array<float, 8> xs = {0.0f, 1.0f, -2.0f, 3.0f, 4.0f, -5.0f, 6.0f, 7.0f};
+  std::array<float, 8> ys = jit.GetVectorizedFn<8, float, float>("kernel")(xs);
+  for (int i = 0; i < 8; ++i) {
+    EXPECT_FLOAT_EQ(ys[i], 2.0f * xs[i]) << "lane " << i;
+  }
+}
+
+TEST(CppGenIntrinsicsTest, ResizeIndirectAbiSretAndByvalTemplate) {
+  constexpr absl::string_view kLib = R"(
+    define void @xla.scale.v4f32(ptr sret(<4 x float>) align 16 %out,
+                                 ptr byval(<4 x float>) align 16 %in) {
+      %x = load <4 x float>, ptr %in, align 16
+      %y = fmul <4 x float> %x, splat (float 2.500000e+00)
+      store <4 x float> %y, ptr %out, align 16
+      ret void
+    }
+  )";
+  constexpr absl::string_view kKernel = R"(
+    declare float @xla.scale.f32(float)
+    declare <8 x float> @xla.scale.v8f32(<8 x float>)
+    define float @run_f32(float %x) {
+      %r = call float @xla.scale.f32(float %x)
+      ret float %r
+    }
+    define <8 x float> @run_v8f32(<8 x float> %x) {
+      %r = call <8 x float> @xla.scale.v8f32(<8 x float> %x)
+      ret <8 x float> %r
+    }
+  )";
+  auto context = std::make_unique<llvm::LLVMContext>();
+  std::unique_ptr<llvm::Module> module =
+      ParseEmbeddedBitcode(*context, kKernel);
+  CppGenIntrinsicLibrary(kLib, "lib")
+      .LinkFunctionsIntoModule(*module, {"xla.scale.f32", "xla.scale.v8f32"});
+
+  EXPECT_FALSE(llvm::verifyModule(*module, &llvm::errs()));
+  intrinsic::RunInlineAndOptPasses(*module);
+  EXPECT_FALSE(llvm::verifyModule(*module, &llvm::errs()));
+
+  JitRunner jit(std::move(module), std::move(context));
+  auto run_f32 = jit.GetScalarFn<float(float)>("run_f32");
+  auto run_v8f32 = jit.GetVectorizedFn<8, float, float>("run_v8f32");
+  EXPECT_FLOAT_EQ(run_f32(3.0f), 7.5f);
+  std::array<float, 8> xs = {0.0f, 1.0f, -2.0f, 3.0f, 4.0f, -5.0f, 6.0f, 7.0f};
+  std::array<float, 8> ys = run_v8f32(xs);
+  for (int i = 0; i < 8; ++i) {
+    EXPECT_FLOAT_EQ(ys[i], xs[i] * 2.5f) << "lane " << i;
+  }
+}
+
+TEST(CppGenIntrinsicsTest, ResizeRaisesAllocaAlignAndNeverPromotesLoadStore) {
+  constexpr absl::string_view kLib = R"(
+    define <4 x float> @xla.mem.v4f32(<4 x float> %x) {
+      %slot = alloca <4 x float>, align 16
+      store <4 x float> %x, ptr %slot, align 1
+      %v = load <4 x float>, ptr %slot, align 16
+      ret <4 x float> %v
+    }
+  )";
+  llvm::LLVMContext context;
+  std::unique_ptr<llvm::Module> module = ParseEmbeddedBitcode(context, kLib);
+
+  auto* f32 = llvm::Type::getFloatTy(context);
+  auto* v8f32 = llvm::FixedVectorType::get(f32, 8);
+  llvm::Function* scalar_fn = GetCppGenFunction(
+      module.get(), "xla.mem.f32", llvm::FunctionType::get(f32, {f32}, false));
+  llvm::Function* wide_fn =
+      GetCppGenFunction(module.get(), "xla.mem.v8f32",
+                        llvm::FunctionType::get(v8f32, {v8f32}, false));
+  ASSERT_NE(scalar_fn, nullptr);
+  ASSERT_NE(wide_fn, nullptr);
+
+  const llvm::DataLayout& dl = module->getDataLayout();
+  for (llvm::Instruction& inst : wide_fn->getEntryBlock()) {
+    if (auto* alloca = llvm::dyn_cast<llvm::AllocaInst>(&inst)) {
+      EXPECT_GE(alloca->getAlign(), dl.getABITypeAlign(v8f32));
+    } else if (auto* store = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
+      EXPECT_EQ(store->getAlign(), llvm::Align(1));
+    } else if (auto* load = llvm::dyn_cast<llvm::LoadInst>(&inst)) {
+      EXPECT_EQ(load->getAlign(), llvm::Align(16));
+    }
+  }
+  for (llvm::Instruction& inst : scalar_fn->getEntryBlock()) {
+    if (auto* store = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
+      EXPECT_EQ(store->getAlign(), llvm::Align(1));
+    } else if (auto* load = llvm::dyn_cast<llvm::LoadInst>(&inst)) {
+      EXPECT_EQ(load->getAlign(), dl.getABITypeAlign(f32));
+    }
+  }
+}
+
+TEST(CppGenIntrinsicsTest, ResizeDropsStalePointerByteBoundsAndAlign) {
+  constexpr absl::string_view kLib = R"(
+    define void @xla.copy.v4f32(
+        ptr sret(<4 x float>) align 16 dereferenceable(16)
+            initializes((0, 16)) %out,
+        ptr align 16 dereferenceable_or_null(16) dead_on_return %in) {
+      %x = load <4 x float>, ptr %in, align 16
+      store <4 x float> %x, ptr %out, align 16
+      ret void
+    }
+  )";
+  llvm::LLVMContext context;
+  std::unique_ptr<llvm::Module> module = ParseEmbeddedBitcode(context, kLib);
+  const llvm::DataLayout& dl = module->getDataLayout();
+
+  auto* f32 = llvm::Type::getFloatTy(context);
+  for (unsigned width : {1u, 16u}) {
+    llvm::Type* ty = width == 1 ? f32 : llvm::FixedVectorType::get(f32, width);
+    std::string name =
+        absl::StrCat("xla.copy.", width == 1 ? "" : "v16", "f32");
+    SCOPED_TRACE(name);
+    GetCppGenFunction(module.get(), name,
+                      llvm::FunctionType::get(ty, {ty}, false));
+    llvm::Function* body = module->getFunction(name + ".body");
+    ASSERT_NE(body, nullptr);
+    EXPECT_EQ(body->getParamDereferenceableBytes(0), 0u);
+    EXPECT_EQ(body->getParamAlign(0).valueOrOne(), dl.getABITypeAlign(ty));
+    EXPECT_EQ(body->getParamDereferenceableOrNullBytes(1), 0u);
+    EXPECT_FALSE(body->getParamAlign(1).has_value());
+    EXPECT_FALSE(body->hasParamAttribute(0, llvm::Attribute::Initializes));
+    EXPECT_FALSE(body->hasParamAttribute(1, llvm::Attribute::DeadOnReturn));
+  }
+  EXPECT_FALSE(llvm::verifyModule(*module, &llvm::errs()));
+}
+
+// Guards against Clang codegen changes that make a template non-resizable
+// (lane-dependent instructions, non-splat constants, non-intrinsic calls).
+TEST(CppGenIntrinsicsTest, EveryMigratedTemplateResizesToEverySupportedWidth) {
+  if (!AreCppGenIntrinsicsAvailable()) {
+    GTEST_SKIP();
+  }
+  const absl::string_view kLibs[] = {
+      ::llvm_ir::kAtanLlIr, ::llvm_ir::kExp2LlIr, ::llvm_ir::kExpm1LlIr,
+      ::llvm_ir::kTrigLlIr, ::llvm_ir::kYnnpackUnaryLlIr};
+  for (absl::string_view bitcode : kLibs) {
+    if (bitcode.empty()) {
+      continue;
+    }
+    llvm::LLVMContext context;
+    std::unique_ptr<llvm::Module> module =
+        ParseEmbeddedBitcode(context, bitcode);
+    std::vector<std::string> templates;
+    for (const llvm::Function& fn : *module) {
+      if (!fn.isDeclaration() && fn.getName().starts_with("xla.")) {
+        templates.push_back(fn.getName().str());
+      }
+    }
+    EXPECT_FALSE(templates.empty());
+    for (const std::string& tmpl : templates) {
+      const bool is_f32 = absl::EndsWith(tmpl, ".v4f32");
+      ASSERT_TRUE(is_f32 || absl::EndsWith(tmpl, ".v2f64")) << tmpl;
+      const unsigned src_width = is_f32 ? 4 : 2;
+      const unsigned bits = is_f32 ? 32 : 64;
+      llvm::Type* elem = is_f32 ? llvm::Type::getFloatTy(context)
+                                : llvm::Type::getDoubleTy(context);
+      absl::string_view base = absl::string_view(tmpl).substr(
+          0, tmpl.size() - absl::string_view("v4f32").size());
+      for (unsigned width : {1u, 2u, 4u, 8u, 16u}) {
+        if (width == src_width || width * bits > 512) {
+          continue;
+        }
+        std::string name =
+            absl::StrCat(base, width == 1 ? "" : absl::StrCat("v", width),
+                         is_f32 ? "f32" : "f64");
+        SCOPED_TRACE(name);
+        llvm::Type* ty =
+            width == 1 ? elem : llvm::FixedVectorType::get(elem, width);
+        llvm::FunctionType* fn_ty = llvm::FunctionType::get(ty, {ty}, false);
+        llvm::Function* fn = GetCppGenFunction(module.get(), name, fn_ty);
+        EXPECT_FALSE(fn->isDeclaration());
+        EXPECT_EQ(fn->getFunctionType(), fn_ty);
+      }
+    }
+    EXPECT_FALSE(llvm::verifyModule(*module, &llvm::errs()));
+  }
+}
+
+TEST(CppGenIntrinsicsTest, ResizeUsesBodyOfAlreadyAdaptedTemplate) {
+  constexpr absl::string_view kLib = R"(
+    define void @xla.scale.v4f32(ptr sret(<4 x float>) align 16 %out,
+                                 ptr byval(<4 x float>) align 16 %in) {
+      %x = load <4 x float>, ptr %in, align 16
+      %y = fmul <4 x float> %x, splat (float 2.500000e+00)
+      store <4 x float> %y, ptr %out, align 16
+      ret void
+    }
+  )";
+  llvm::LLVMContext context;
+  std::unique_ptr<llvm::Module> module = ParseEmbeddedBitcode(context, kLib);
+  auto* f32 = llvm::Type::getFloatTy(context);
+  auto* v4f32 = llvm::FixedVectorType::get(f32, 4);
+  auto* v8f32 = llvm::FixedVectorType::get(f32, 8);
+  // Wraps the template in an adapter and renames the template to `.body`.
+  GetCppGenFunction(module.get(), "xla.scale.v4f32",
+                    llvm::FunctionType::get(v4f32, {v4f32}, false));
+  ASSERT_NE(module->getFunction("xla.scale.v4f32.body"), nullptr);
+
+  llvm::Function* wide =
+      GetCppGenFunction(module.get(), "xla.scale.v8f32",
+                        llvm::FunctionType::get(v8f32, {v8f32}, false));
+  EXPECT_FALSE(wide->isDeclaration());
+  EXPECT_FALSE(llvm::verifyModule(*module, &llvm::errs()));
+}
+
+TEST(CppGenIntrinsicsDeathTest, ResizeRejectsFixedByteSizeIntrinsics) {
+  constexpr absl::string_view kLib = R"(
+    declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)
+    define <4 x float> @xla.copy.v4f32(<4 x float> %x) {
+      %a = alloca <4 x float>, align 16
+      %b = alloca <4 x float>, align 16
+      store <4 x float> %x, ptr %a, align 16
+      call void @llvm.memcpy.p0.p0.i64(ptr %b, ptr %a, i64 16, i1 false)
+      %v = load <4 x float>, ptr %b, align 16
+      ret <4 x float> %v
+    }
+  )";
+  llvm::LLVMContext context;
+  std::unique_ptr<llvm::Module> module = ParseEmbeddedBitcode(context, kLib);
+  auto* v8f32 = llvm::FixedVectorType::get(llvm::Type::getFloatTy(context), 8);
+  EXPECT_DEATH(
+      GetCppGenFunction(module.get(), "xla.copy.v8f32",
+                        llvm::FunctionType::get(v8f32, {v8f32}, false)),
+      "Cannot resize");
+}
+
+TEST(CppGenIntrinsicsDeathTest, ResizeRejectsGlobalsInsideConstantExpressions) {
+  constexpr absl::string_view kLib = R"(
+    @table = internal constant [8 x float] zeroinitializer
+    define <4 x float> @xla.lookup.v4f32(<4 x float> %x) {
+      %t = load <4 x float>, ptr getelementptr inbounds
+          ([8 x float], ptr @table, i64 0, i64 4), align 4
+      %y = fadd <4 x float> %x, %t
+      ret <4 x float> %y
+    }
+  )";
+  llvm::LLVMContext context;
+  std::unique_ptr<llvm::Module> module = ParseEmbeddedBitcode(context, kLib);
+  auto* v8f32 = llvm::FixedVectorType::get(llvm::Type::getFloatTy(context), 8);
+  EXPECT_DEATH(
+      GetCppGenFunction(module.get(), "xla.lookup.v8f32",
+                        llvm::FunctionType::get(v8f32, {v8f32}, false)),
+      "Cannot resize");
+}
+
+TEST(CppGenIntrinsicsTest, LinkResizesWidthThatLibraryOnlyDeclares) {
+  // The call keeps the declaration alive when the library is parsed.
+  constexpr absl::string_view kLib = R"(
+    declare <8 x float> @xla.scale.v8f32(<8 x float>)
+    define <8 x float> @xla.twice.v8f32(<8 x float> %x) {
+      %y = call <8 x float> @xla.scale.v8f32(<8 x float> %x)
+      ret <8 x float> %y
+    }
+    define <4 x float> @xla.scale.v4f32(<4 x float> %x) {
+      %y = fmul <4 x float> %x, splat (float 2.500000e+00)
+      ret <4 x float> %y
+    }
+  )";
+  llvm::LLVMContext context;
+  llvm::Module module("dst", context);
+  CppGenIntrinsicLibrary(kLib, "scale")
+      .LinkFunctionsIntoModule(module, {"xla.scale.v8f32"});
+  llvm::Function* wide = module.getFunction("xla.scale.v8f32");
+  ASSERT_NE(wide, nullptr);
+  EXPECT_FALSE(wide->isDeclaration());
+  EXPECT_FALSE(llvm::verifyModule(module, &llvm::errs()));
+}
+
+TEST(CppGenIntrinsicsTest, ParseEmbeddedBitcodeAcceptsNonNullTerminatedSlice) {
+  std::string padded = "define float @id(float %x) { ret float %x }TRAILING";
+  absl::string_view slice =
+      absl::string_view(padded).substr(0, padded.size() - 8);
+  llvm::LLVMContext context;
+  std::unique_ptr<llvm::Module> module = ParseEmbeddedBitcode(context, slice);
+  ASSERT_NE(module, nullptr);
+  EXPECT_NE(module->getFunction("id"), nullptr);
 }
 
 }  // namespace

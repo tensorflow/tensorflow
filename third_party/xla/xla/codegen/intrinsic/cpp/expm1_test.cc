@@ -40,6 +40,9 @@ using ::testing::AllOf;
 using ::testing::ContainsRegex;
 using ::testing::Not;
 
+float Expm1F32(float x) { return expm1_v4f32(Vec4f{x, 0.0f, 0.0f, 0.0f})[0]; }
+double Expm1F64(double x) { return expm1_v2f64(Vec2d{x, 0.0})[0]; }
+
 TEST(Expm1Test, BitcodeIsVectorizedAndPortable) {
   llvm::LLVMContext context;
   std::unique_ptr<llvm::Module> module =
@@ -50,15 +53,10 @@ TEST(Expm1Test, BitcodeIsVectorizedAndPortable) {
 
   EXPECT_THAT(
       ir,
-      AllOf(ContainsRegex("define .*@xla.expm1.f32\\(float"),
-            ContainsRegex("define .*@xla.expm1.v4f32\\(<4 x float>"),
-            ContainsRegex("define .*@xla.expm1.v8f32\\(.*<8 x float>"),
-            ContainsRegex("define .*@xla.expm1.v16f32\\(.*<16 x float>"),
-            ContainsRegex("define .*@xla.expm1.f64\\(double"),
-            ContainsRegex("define .*@xla.expm1.v4f64\\(.*<4 x double>"),
-            ContainsRegex("define .*@xla.expm1.v8f64\\(.*<8 x double>"),
+      AllOf(ContainsRegex("define .*@xla.expm1.v4f32\\(<4 x float>"),
+            ContainsRegex("define .*@xla.expm1.v2f64\\(<2 x double>"),
             ContainsRegex("fmul <4 x float>"),
-            ContainsRegex("fmul <4 x double>"), ContainsRegex("llvm.fmuladd"),
+            ContainsRegex("fmul <2 x double>"), ContainsRegex("llvm.fmuladd"),
             Not(ContainsRegex("llvm\\.fma")), Not(ContainsRegex("llvm\\.x86")),
             Not(ContainsRegex("llvm\\.aarch64"))));
 }
@@ -140,7 +138,7 @@ TEST(Expm1Test, ScalarF32AccuracyAndSpecialCases) {
       -1e-7f,
   };
   for (float x : special_inputs) {
-    float actual = expm1_f32(x);
+    float actual = Expm1F32(x);
     double expected = std::expm1(static_cast<double>(x));
     EXPECT_LE(ComputeUlpErrorF32(actual, expected), 1.0f)
         << "x = " << x << ", actual = " << actual
@@ -149,7 +147,7 @@ TEST(Expm1Test, ScalarF32AccuracyAndSpecialCases) {
 
   for (int i = -10000; i <= 10000; ++i) {
     float x = static_cast<float>(i) * 0.01f;
-    float actual = expm1_f32(x);
+    float actual = Expm1F32(x);
     double expected = std::expm1(static_cast<double>(x));
     EXPECT_LE(ComputeUlpErrorF32(actual, expected), 1.0f)
         << "x = " << x << ", actual = " << actual
@@ -162,15 +160,6 @@ TEST(Expm1Test, VectorF32MatchesScalar) {
   Vec4f r4 = expm1_v4f32(v4);
   for (int i = 0; i < 4; ++i) {
     EXPECT_LE(ComputeUlpErrorF32(r4[i], std::expm1(static_cast<double>(v4[i]))),
-              1.0f);
-  }
-
-  Vec8f v8 = {0.0f,        -0.0f, -0.69314718f,
-              0.69314718f, 1e-5f, std::numeric_limits<float>::quiet_NaN(),
-              -20.0f,      89.0f};
-  Vec8f r8 = expm1_v8f32(v8);
-  for (int i = 0; i < 8; ++i) {
-    EXPECT_LE(ComputeUlpErrorF32(r8[i], std::expm1(static_cast<double>(v8[i]))),
               1.0f);
   }
 }
@@ -203,7 +192,7 @@ TEST(Expm1Test, ScalarF64AccuracyAndSpecialCases) {
       -1e-15,
   };
   for (double x : special_inputs) {
-    double actual = expm1_f64(x);
+    double actual = Expm1F64(x);
     double expected = std::expm1(x);
     EXPECT_LE(ComputeUlpErrorF64(actual, expected), 1.0)
         << "x = " << x << ", actual = " << actual
@@ -212,7 +201,7 @@ TEST(Expm1Test, ScalarF64AccuracyAndSpecialCases) {
 
   for (int i = -10000; i <= 10000; ++i) {
     double x = static_cast<double>(i) * 0.07;
-    double actual = expm1_f64(x);
+    double actual = Expm1F64(x);
     double expected = std::expm1(x);
     EXPECT_LE(ComputeUlpErrorF64(actual, expected), 1.0)
         << "x = " << x << ", actual = " << actual
@@ -221,23 +210,10 @@ TEST(Expm1Test, ScalarF64AccuracyAndSpecialCases) {
 }
 
 TEST(Expm1Test, VectorF64MatchesScalar) {
-  Vec4d v4 = {0.0, -0.6931471805599453, 1.5, 710.0};
-  Vec4d r4 = expm1_v4f64(v4);
-  for (int i = 0; i < 4; ++i) {
-    EXPECT_LE(ComputeUlpErrorF64(r4[i], std::expm1(v4[i])), 1.0);
-  }
-
-  Vec8d v8 = {0.0,
-              -0.0,
-              -0.6931471805599453,
-              0.6931471805599453,
-              1e-9,
-              std::numeric_limits<double>::quiet_NaN(),
-              -40.0,
-              710.0};
-  Vec8d r8 = expm1_v8f64(v8);
-  for (int i = 0; i < 8; ++i) {
-    EXPECT_LE(ComputeUlpErrorF64(r8[i], std::expm1(v8[i])), 1.0);
+  Vec2d v2 = {0.0, -0.6931471805599453};
+  Vec2d r2 = expm1_v2f64(v2);
+  for (int i = 0; i < 2; ++i) {
+    EXPECT_LE(ComputeUlpErrorF64(r2[i], std::expm1(v2[i])), 1.0);
   }
 }
 
@@ -245,7 +221,7 @@ TEST(Expm1Test, ExhaustiveF16AndBF16ZeroUlpViaF32) {
   for (uint32_t bits = 0; bits <= 0xFFFF; ++bits) {
     xla::half h = absl::bit_cast<xla::half>(static_cast<uint16_t>(bits));
     float xf = static_cast<float>(h);
-    xla::half actual = static_cast<xla::half>(expm1_f32(xf));
+    xla::half actual = static_cast<xla::half>(Expm1F32(xf));
     if (std::isnan(xf)) {
       EXPECT_TRUE(std::isnan(static_cast<float>(actual)));
       continue;
@@ -265,7 +241,7 @@ TEST(Expm1Test, ExhaustiveF16AndBF16ZeroUlpViaF32) {
     xla::bfloat16 bf =
         absl::bit_cast<xla::bfloat16>(static_cast<uint16_t>(bits));
     float xbf = static_cast<float>(bf);
-    xla::bfloat16 actual_bf = static_cast<xla::bfloat16>(expm1_f32(xbf));
+    xla::bfloat16 actual_bf = static_cast<xla::bfloat16>(Expm1F32(xbf));
     if (std::isnan(xbf)) {
       EXPECT_TRUE(std::isnan(static_cast<float>(actual_bf)));
       continue;

@@ -156,17 +156,8 @@ inline T Exp2F64Impl(T input_x) {
 // XLA entry points, renamed with asm in header file.
 //===--------------------------------------------------------------------===//
 
-// Single precision
-float exp2_f32(float x) { return Exp2F32Impl(x); }
 Vec4f exp2_v4f32(Vec4f x) { return Exp2F32Impl(x); }
-Vec8f exp2_v8f32(Vec8f x) { return Exp2F32Impl(x); }
-Vec16f exp2_v16f32(Vec16f x) { return Exp2F32Impl(x); }
-
-// Double precision
-double exp2_f64(double x) { return Exp2F64Impl(x); }
 Vec2d exp2_v2f64(Vec2d x) { return Exp2F64Impl(x); }
-Vec4d exp2_v4f64(Vec4d x) { return Exp2F64Impl(x); }
-Vec8d exp2_v8f64(Vec8d x) { return Exp2F64Impl(x); }
 
 }  // namespace xla::codegen
 #endif  // defined(__has_attribute) && __has_attribute(ext_vector_type) &&

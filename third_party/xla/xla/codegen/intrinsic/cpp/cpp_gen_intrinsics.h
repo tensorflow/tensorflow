@@ -27,7 +27,6 @@ limitations under the License.
 #include "llvm/IR/Function.h"
 #include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/Module.h"
-#include "llvm/IRReader/IRReader.h"
 #include "llvm/Target/TargetMachine.h"
 #include "llvm/Transforms/Utils/Cloning.h"
 #include "llvm/Transforms/Utils/ValueMapper.h"
@@ -35,8 +34,7 @@ limitations under the License.
 
 namespace xla::codegen {
 
-// Helper to parse embedded bitcode into a module.
-// Wraps llvm::parseIR and handles initialization of MemoryBuffer.
+// Parses embedded bitcode or textual LLVM IR into a module.
 std::unique_ptr<llvm::Module> ParseEmbeddedBitcode(
     llvm::LLVMContext& context, absl::string_view bitcode,
     absl::string_view source_name = "embedded_module");

@@ -45,46 +45,14 @@ inline VecType VectorLog1p(VecType x) {
 
 }  // namespace
 
-float xla_exp_f32(float x) {
-  return VectorExp<float, 4>(Vec4f{x, 0.0f, 0.0f, 0.0f})[0];
-}
-Vec2f xla_exp_v2f32(Vec2f x) { return VectorExp<float, 2>(x); }
 Vec4f xla_exp_v4f32(Vec4f x) { return VectorExp<float, 4>(x); }
-Vec8f xla_exp_v8f32(Vec8f x) { return VectorExp<float, 8>(x); }
-Vec16f xla_exp_v16f32(Vec16f x) { return VectorExp<float, 16>(x); }
-
-double xla_exp_f64(double x) { return VectorExp<double, 2>(Vec2d{x, 0.0})[0]; }
 Vec2d xla_exp_v2f64(Vec2d x) { return VectorExp<double, 2>(x); }
-Vec4d xla_exp_v4f64(Vec4d x) { return VectorExp<double, 4>(x); }
-Vec8d xla_exp_v8f64(Vec8d x) { return VectorExp<double, 8>(x); }
 
-float xla_log_f32(float x) {
-  return VectorLog<float, 4>(Vec4f{x, 0.0f, 0.0f, 0.0f})[0];
-}
-Vec2f xla_log_v2f32(Vec2f x) { return VectorLog<float, 2>(x); }
 Vec4f xla_log_v4f32(Vec4f x) { return VectorLog<float, 4>(x); }
-Vec8f xla_log_v8f32(Vec8f x) { return VectorLog<float, 8>(x); }
-Vec16f xla_log_v16f32(Vec16f x) { return VectorLog<float, 16>(x); }
-
-double xla_log_f64(double x) { return VectorLog<double, 2>(Vec2d{x, 0.0})[0]; }
 Vec2d xla_log_v2f64(Vec2d x) { return VectorLog<double, 2>(x); }
-Vec4d xla_log_v4f64(Vec4d x) { return VectorLog<double, 4>(x); }
-Vec8d xla_log_v8f64(Vec8d x) { return VectorLog<double, 8>(x); }
 
-float xla_log1p_f32(float x) {
-  return VectorLog1p<float, 4>(Vec4f{x, 0.0f, 0.0f, 0.0f})[0];
-}
-Vec2f xla_log1p_v2f32(Vec2f x) { return VectorLog1p<float, 2>(x); }
 Vec4f xla_log1p_v4f32(Vec4f x) { return VectorLog1p<float, 4>(x); }
-Vec8f xla_log1p_v8f32(Vec8f x) { return VectorLog1p<float, 8>(x); }
-Vec16f xla_log1p_v16f32(Vec16f x) { return VectorLog1p<float, 16>(x); }
-
-double xla_log1p_f64(double x) {
-  return VectorLog1p<double, 2>(Vec2d{x, 0.0})[0];
-}
 Vec2d xla_log1p_v2f64(Vec2d x) { return VectorLog1p<double, 2>(x); }
-Vec4d xla_log1p_v4f64(Vec4d x) { return VectorLog1p<double, 4>(x); }
-Vec8d xla_log1p_v8f64(Vec8d x) { return VectorLog1p<double, 8>(x); }
 
 }  // namespace xla::codegen
 #endif  // defined(__has_attribute) && __has_attribute(ext_vector_type) &&

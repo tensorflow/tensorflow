@@ -28,6 +28,7 @@ limitations under the License.
 #include "llvm/IR/Module.h"
 #include "llvm/Support/raw_ostream.h"
 #include "xla/codegen/intrinsic/cpp/cpp_gen_intrinsics.h"
+#include "xla/codegen/intrinsic/cpp/vector_ops.h"
 #include "xla/codegen/intrinsic/cpp/ynnpack_unary_ll.h"
 #include "xla/codegen/intrinsic/test_matchers.h"
 
@@ -47,11 +48,12 @@ TEST(YnnpackUnaryTest, BitcodeIsTargetIndependentAndVectorized) {
   llvm::raw_string_ostream stream(ir);
   module->print(stream, nullptr);
 
-  EXPECT_THAT(ir, HasSubstr("xla.exp.v16f32"));
-  EXPECT_THAT(ir, HasSubstr("xla.exp.v8f64"));
-  EXPECT_THAT(ir, HasSubstr("xla.log.v16f32"));
-  EXPECT_THAT(ir, HasSubstr("xla.log.v8f64"));
-  EXPECT_THAT(ir, HasSubstr("xla.log1p.v8f64"));
+  EXPECT_THAT(ir, HasSubstr("xla.exp.v4f32"));
+  EXPECT_THAT(ir, HasSubstr("xla.exp.v2f64"));
+  EXPECT_THAT(ir, HasSubstr("xla.log.v4f32"));
+  EXPECT_THAT(ir, HasSubstr("xla.log.v2f64"));
+  EXPECT_THAT(ir, HasSubstr("xla.log1p.v4f32"));
+  EXPECT_THAT(ir, HasSubstr("xla.log1p.v2f64"));
   EXPECT_THAT(ir, Not(HasSubstr("llvm.x86")));
   EXPECT_THAT(ir, Not(HasSubstr("llvm.aarch64")));
 }
@@ -60,6 +62,11 @@ TEST(YnnpackUnaryTest, BitcodeIsTargetIndependentAndVectorized) {
     defined(__has_builtin) && __has_builtin(__builtin_vectorelements)
 
 using ::xla::codegen::intrinsic::NearUlps;
+
+float xla_exp_f32(float x) {
+  return xla_exp_v4f32(Vec4f{x, 0.0f, 0.0f, 0.0f})[0];
+}
+double xla_exp_f64(double x) { return xla_exp_v2f64(Vec2d{x, 0.0})[0]; }
 
 // The float32 result rounded from the double-precision libm result.
 float RefExpF32(float x) {

@@ -788,7 +788,8 @@ TEST(IrCompilerTest, DataFlowSanitizerInstrumentsIntrinsics) {
 
   auto ir = llvm_ir::DumpToString(ir_module.get());
   EXPECT_THAT(ir, HasSubstr("@test_exp.dfsan"));
-  EXPECT_THAT(ir, HasSubstr("fmul <4 x float>"));
+  EXPECT_THAT(ir, HasSubstr("fmul float"));
+  EXPECT_THAT(ir, Not(HasSubstr("xla.exp")));
   EXPECT_THAT(ir, ContainsRegex("store i8 %[0-9]+, ptr @__dfsan_retval_tls"));
 }
 

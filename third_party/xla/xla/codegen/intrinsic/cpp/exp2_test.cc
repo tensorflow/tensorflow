@@ -38,6 +38,9 @@ using ::testing::ContainsRegex;
 using ::testing::Not;
 using ::xla::codegen::intrinsic::NearUlps;
 
+float Exp2F32(float x) { return exp2_v4f32(Vec4f{x, 0.0f, 0.0f, 0.0f})[0]; }
+double Exp2F64(double x) { return exp2_v2f64(Vec2d{x, 0.0})[0]; }
+
 TEST(Exp2Test, BitcodeIsVectorizedAndPortable) {
   llvm::LLVMContext context;
   std::unique_ptr<llvm::Module> module =
@@ -48,16 +51,10 @@ TEST(Exp2Test, BitcodeIsVectorizedAndPortable) {
 
   EXPECT_THAT(
       ir,
-      AllOf(ContainsRegex("define .*@xla\\.exp2\\.f32\\(float"),
-            ContainsRegex("define .*@xla\\.exp2\\.v4f32\\(<4 x float>"),
-            ContainsRegex("define .*@xla\\.exp2\\.v8f32\\(.*<8 x float>"),
-            ContainsRegex("define .*@xla\\.exp2\\.v16f32\\(.*<16 x float>"),
-            ContainsRegex("define .*@xla\\.exp2\\.f64\\(double"),
+      AllOf(ContainsRegex("define .*@xla\\.exp2\\.v4f32\\(<4 x float>"),
             ContainsRegex("define .*@xla\\.exp2\\.v2f64\\(<2 x double>"),
-            ContainsRegex("define .*@xla\\.exp2\\.v4f64\\(.*<4 x double>"),
-            ContainsRegex("define .*@xla\\.exp2\\.v8f64\\(.*<8 x double>"),
             ContainsRegex("fmul <4 x float>"),
-            ContainsRegex("fmul <4 x double>"), ContainsRegex("llvm.fmuladd"),
+            ContainsRegex("fmul <2 x double>"), ContainsRegex("llvm.fmuladd"),
             Not(ContainsRegex("llvm\\.fma")), Not(ContainsRegex("llvm\\.x86")),
             Not(ContainsRegex("llvm\\.aarch64")),
             Not(ContainsRegex("llvm\\.rint"))));
@@ -94,48 +91,19 @@ TEST(Exp2Test, ScalarAndVectorF32AccuracyAndSpecialCases) {
       -200.0f,
   };
   for (float x : special_inputs) {
-    EXPECT_THAT(exp2_f32(x), NearUlps(ref_exp2(x), 1)) << "x = " << x;
+    EXPECT_THAT(Exp2F32(x), NearUlps(ref_exp2(x), 1)) << "x = " << x;
   }
-  EXPECT_FALSE(std::signbit(exp2_f32(-std::numeric_limits<float>::infinity())));
+  EXPECT_FALSE(std::signbit(Exp2F32(-std::numeric_limits<float>::infinity())));
 
   for (int i = -15200; i <= 12900; ++i) {
     float x = static_cast<float>(i) * 0.01f;
-    EXPECT_THAT(exp2_f32(x), NearUlps(ref_exp2(x), 1)) << "x = " << x;
+    EXPECT_THAT(Exp2F32(x), NearUlps(ref_exp2(x), 1)) << "x = " << x;
   }
 
   Vec4f v4 = {0.0f, -0.5f, 1.5f, 128.0f};
   Vec4f r4 = exp2_v4f32(v4);
   for (int i = 0; i < 4; ++i) {
     EXPECT_THAT(r4[i], NearUlps(ref_exp2(v4[i]), 1));
-  }
-
-  Vec8f v8 = {0.0f,    -0.0f, -149.0f,
-              -126.5f, 0.25f, std::numeric_limits<float>::quiet_NaN(),
-              -151.0f, 128.0f};
-  Vec8f r8 = exp2_v8f32(v8);
-  for (int i = 0; i < 8; ++i) {
-    EXPECT_THAT(r8[i], NearUlps(ref_exp2(v8[i]), 1));
-  }
-
-  Vec16f v16 = {0.0f,
-                -0.0f,
-                1.0f,
-                -1.0f,
-                0.5f,
-                -0.5f,
-                127.5f,
-                128.0f,
-                -126.0f,
-                -140.0f,
-                -149.0f,
-                -151.0f,
-                1e-6f,
-                -1e-6f,
-                std::numeric_limits<float>::infinity(),
-                -std::numeric_limits<float>::infinity()};
-  Vec16f r16 = exp2_v16f32(v16);
-  for (int i = 0; i < 16; ++i) {
-    EXPECT_THAT(r16[i], NearUlps(ref_exp2(v16[i]), 1));
   }
 }
 
@@ -168,34 +136,19 @@ TEST(Exp2Test, ScalarAndVectorF64AccuracyAndSpecialCases) {
       -2000.0,
   };
   for (double x : special_inputs) {
-    EXPECT_THAT(exp2_f64(x), NearUlps(ref_exp2(x), 1)) << "x = " << x;
+    EXPECT_THAT(Exp2F64(x), NearUlps(ref_exp2(x), 1)) << "x = " << x;
   }
-  EXPECT_FALSE(
-      std::signbit(exp2_f64(-std::numeric_limits<double>::infinity())));
+  EXPECT_FALSE(std::signbit(Exp2F64(-std::numeric_limits<double>::infinity())));
 
   for (int i = -10770; i <= 10250; ++i) {
     double x = static_cast<double>(i) * 0.1;
-    EXPECT_THAT(exp2_f64(x), NearUlps(ref_exp2(x), 1)) << "x = " << x;
+    EXPECT_THAT(Exp2F64(x), NearUlps(ref_exp2(x), 1)) << "x = " << x;
   }
 
   Vec2d v2 = {-1074.0, 1023.5};
   Vec2d r2 = exp2_v2f64(v2);
   for (int i = 0; i < 2; ++i) {
     EXPECT_THAT(r2[i], NearUlps(ref_exp2(v2[i]), 1));
-  }
-
-  Vec4d v4 = {0.0, -0.5, 1.5, 1024.0};
-  Vec4d r4 = exp2_v4f64(v4);
-  for (int i = 0; i < 4; ++i) {
-    EXPECT_THAT(r4[i], NearUlps(ref_exp2(v4[i]), 1));
-  }
-
-  Vec8d v8 = {0.0,     -0.0,  -1074.0,
-              -1022.5, 0.25,  std::numeric_limits<double>::quiet_NaN(),
-              -1076.0, 1024.0};
-  Vec8d r8 = exp2_v8f64(v8);
-  for (int i = 0; i < 8; ++i) {
-    EXPECT_THAT(r8[i], NearUlps(ref_exp2(v8[i]), 1));
   }
 }
 

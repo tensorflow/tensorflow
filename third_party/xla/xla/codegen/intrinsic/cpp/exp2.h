@@ -22,17 +22,8 @@ limitations under the License.
 
 namespace xla::codegen {
 
-// Single precision (float32) exp2 entry points.
-float exp2_f32(float x) asm("xla.exp2.f32");
 Vec4f exp2_v4f32(Vec4f x) asm("xla.exp2.v4f32");
-Vec8f exp2_v8f32(Vec8f x) asm("xla.exp2.v8f32");
-Vec16f exp2_v16f32(Vec16f x) asm("xla.exp2.v16f32");
-
-// Double precision (float64) exp2 entry points.
-double exp2_f64(double x) asm("xla.exp2.f64");
 Vec2d exp2_v2f64(Vec2d x) asm("xla.exp2.v2f64");
-Vec4d exp2_v4f64(Vec4d x) asm("xla.exp2.v4f64");
-Vec8d exp2_v8f64(Vec8d x) asm("xla.exp2.v8f64");
 
 }  // namespace xla::codegen
 
