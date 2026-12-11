@@ -27,6 +27,7 @@ py_library(
         "converter_testing.py",
     ],
     strict_deps = True,
+    type_checking = False,
     visibility = ["//tensorflow:__subpackages__"],
     deps = [
         ":config",
@@ -41,6 +42,7 @@ py_library(
     name = "ag_ctx",
     srcs = ["ag_ctx.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = ["//tensorflow:__subpackages__"],
     deps = [
         "//tensorflow/python/autograph/utils:ag_logging",
@@ -52,6 +54,7 @@ py_library(
     name = "unsupported_features_checker",
     srcs = ["unsupported_features_checker.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = ["//tensorflow:__subpackages__"],
     deps = [
         "//tensorflow/python/autograph/pyct:errors",
@@ -63,6 +66,7 @@ py_library(
     name = "config",
     srcs = ["config.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = ["//tensorflow:__subpackages__"],
     deps = [":config_lib"],
 )
@@ -71,6 +75,7 @@ py_library(
     name = "config_lib",
     srcs = ["config_lib.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = ["//visibility:private"],
 )
 
@@ -78,6 +83,7 @@ py_library(
     name = "function_wrappers",
     srcs = ["function_wrappers.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = ["//tensorflow:__subpackages__"],
     deps = [
         ":ag_ctx",
@@ -94,6 +100,7 @@ py_library(
     name = "converter",
     srcs = ["converter.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = ["//tensorflow:__subpackages__"],
     deps = [
         "//tensorflow/python/autograph/pyct:anno",

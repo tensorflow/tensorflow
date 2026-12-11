@@ -24,6 +24,7 @@ py_library(
     name = "reference_tests",
     srcs = ["reference_test_base.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow:tensorflow_py",
         "//third_party/py/numpy",
