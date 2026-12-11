@@ -72,6 +72,17 @@ struct BackendVisitor {
     };
   }
 };
+
+ABSL_ATTRIBUTE_NO_SANITIZE_CFI absl::StatusOr<XLA_FFI_Error*> CallFfiHandler(
+    XLA_FFI_Handler* handler, XLA_FFI_CallFrame* call_frame,
+    const char* error_context) {
+  try {
+    return (*handler)(call_frame);
+  } catch (std::exception& e) {
+    return Unknown("%s: %s", error_context, e.what());
+  }
+}
+
 }  // namespace
 
 static XLA_FFI_InvokeContext CreateExecutionContext(
@@ -91,9 +102,11 @@ static XLA_FFI_InvokeContext CreateExecutionContext(
 }
 
 template <typename Handler>
-ABSL_ATTRIBUTE_NO_SANITIZE_CFI static absl::StatusOr<XLA_FFI_Future*> Invoke(
-    const XLA_FFI_Api* api, Handler& handler, CallFrame& call_frame,
-    const InvokeContext& context, ExecutionStage stage) {
+static absl::StatusOr<XLA_FFI_Future*> Invoke(const XLA_FFI_Api* api,
+                                              Handler& handler,
+                                              CallFrame& call_frame,
+                                              const InvokeContext& context,
+                                              ExecutionStage stage) {
   XLA_FFI_InvokeContext ctx = CreateExecutionContext(context);
 
   XLA_FFI_CallFrame ffi_call_frame =
@@ -103,16 +116,17 @@ ABSL_ATTRIBUTE_NO_SANITIZE_CFI static absl::StatusOr<XLA_FFI_Future*> Invoke(
 
   // FFI handlers might be defined in external libraries and use exceptions, so
   // take extra care to catch them and convert to a status.
-  try {
-    if constexpr (std::is_same_v<Handler, Ffi>) {
+  if constexpr (std::is_same_v<Handler, Ffi>) {
+    try {
       error = handler.Call(&ffi_call_frame);
-    } else if constexpr (std::is_same_v<Handler, XLA_FFI_Handler*>) {
-      error = (*handler)(&ffi_call_frame);
-    } else {
-      static_assert(sizeof(Handler) == 0, "Unsupported handler type");
+    } catch (std::exception& e) {
+      return Unknown("XLA FFI call failed: %s", e.what());
     }
-  } catch (std::exception& e) {
-    return Unknown("XLA FFI call failed: %s", e.what());
+  } else if constexpr (std::is_same_v<Handler, XLA_FFI_Handler*>) {
+    ABSL_ASSIGN_OR_RETURN(
+        error, CallFfiHandler(handler, &ffi_call_frame, "XLA FFI call failed"));
+  } else {
+    static_assert(sizeof(Handler) == 0, "Unsupported handler type");
   }
 
   // If FFI handler returned synchronous error, it must not launch any
@@ -218,17 +232,14 @@ absl::StatusOr<XLA_FFI_Metadata> GetMetadata(const XLA_FFI_Api* api,
   return metadata;
 }
 
-ABSL_ATTRIBUTE_NO_SANITIZE_CFI absl::StatusOr<XLA_FFI_Metadata> GetMetadata(
-    const XLA_FFI_Api* api, XLA_FFI_Handler* handler) {
+absl::StatusOr<XLA_FFI_Metadata> GetMetadata(const XLA_FFI_Api* api,
+                                             XLA_FFI_Handler* handler) {
   XLA_FFI_Metadata metadata = PrepareMetadata();
   XLA_FFI_Metadata_Extension extension = PrepareMetadataExtension(&metadata);
   XLA_FFI_CallFrame call_frame = PrepareMetadataCallFrame(api, &extension);
-  XLA_FFI_Error* error = nullptr;
-  try {
-    error = (*handler)(&call_frame);
-  } catch (std::exception& e) {
-    return Unknown("Fetching XLA FFI metadata failed: %s", e.what());
-  }
+  ABSL_ASSIGN_OR_RETURN(
+      XLA_FFI_Error * error,
+      CallFfiHandler(handler, &call_frame, "Fetching XLA FFI metadata failed"));
   if (error != nullptr) {
     return TakeError(error);
   }
