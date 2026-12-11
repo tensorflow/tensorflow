@@ -625,5 +625,49 @@ TEST(CheckedIntSpecificTest, MixedSignednessMatchesTheExactResult) {
 #endif
 }
 
+// These operations wrap unsigned values on purpose.
+//
+// We do some intended wrapping of unsigned int, which may be reported by some
+// sanitizers. The `checked_int_internal::Wrapping*` helpers are used to silence
+// the warnings in the specific places where we intend to do this.
+//
+// This test serves as a canary for unsuppressed sanitizers.
+TEST(CheckedIntSpecificTest, IntendedWrapsAreNotReported) {
+  constexpr int32_t kInt32Min = std::numeric_limits<int32_t>::lowest();
+
+  // Operands of different types, with an unsigned common type.
+  const CheckedInt<uint32_t> sum = CheckedInt<uint32_t>(5u) + int32_t{-3};
+  EXPECT_FALSE(sum.Overflow());
+  EXPECT_EQ(sum.Value(), 2u);
+
+  const CheckedInt<uint32_t> difference =
+      CheckedInt<uint32_t>(5u) - int32_t{-3};
+  EXPECT_FALSE(difference.Overflow());
+  EXPECT_EQ(difference.Value(), 8u);
+
+  EXPECT_TRUE(
+      (CheckedInt<int32_t>(kInt32Min) - CheckedInt<uint32_t>(0x80000001u))
+          .Overflow());
+
+  EXPECT_TRUE((CheckedInt<uint32_t>(5u) * int32_t{-3}).Overflow());
+
+  EXPECT_TRUE((CheckedInt<uint32_t>(7u) / int32_t{-2}).Overflow());
+  const CheckedInt<uint32_t> zero_quotient =
+      CheckedInt<uint32_t>(1u) / int32_t{-2};
+  EXPECT_FALSE(zero_quotient.Overflow());
+  EXPECT_EQ(zero_quotient.Value(), 0u);
+
+  EXPECT_TRUE((CheckedInt<int32_t>(-7) / CheckedInt<uint32_t>(2u)).Overflow());
+
+  // Operands of the same type (wraps without the builtins).
+  EXPECT_TRUE((CheckedInt<uint32_t>(5u) - CheckedInt<uint32_t>(7u)).Overflow());
+  EXPECT_TRUE((CheckedInt<uint64_t>(std::numeric_limits<uint64_t>::max()) +
+               CheckedInt<uint64_t>(1u))
+                  .Overflow());
+  EXPECT_EQ((CheckedInt<int64_t>(-1) + CheckedInt<int64_t>(-1)).Value(), -2);
+  EXPECT_EQ((CheckedInt<int64_t>(1) - CheckedInt<int64_t>(2)).Value(), -1);
+  EXPECT_EQ((CheckedInt<int64_t>(-2) * CheckedInt<int64_t>(3)).Value(), -6);
+}
+
 }  // namespace
 }  // namespace tflite
