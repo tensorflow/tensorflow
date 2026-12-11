@@ -20,8 +20,8 @@ limitations under the License.
 
 #include "mlir/IR/MLIRContext.h"
 #include "xla/backends/core/mlir_context_pool.h"
-#include "xla/backends/gpu/cost_model/gpu_hlo_cost_analysis.h"
 #include "xla/backends/gpu/hlo/analysis/alias_info.h"
+#include "xla/backends/gpu/hlo/analysis/cost_model/gpu_hlo_cost_analysis.h"
 #include "xla/backends/gpu/hlo/transforms/config_aware_cse.h"
 #include "xla/backends/gpu/hlo/transforms/conv_canonicalizer.h"
 #include "xla/backends/gpu/hlo/transforms/fusion/conv_fusion_rewriter.h"

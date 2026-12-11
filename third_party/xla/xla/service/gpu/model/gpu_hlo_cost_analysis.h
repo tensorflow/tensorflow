@@ -16,7 +16,7 @@ limitations under the License.
 #ifndef XLA_SERVICE_GPU_MODEL_GPU_HLO_COST_ANALYSIS_H_
 #define XLA_SERVICE_GPU_MODEL_GPU_HLO_COST_ANALYSIS_H_
 
-// IWYU pragma: private, include "xla/backends/gpu/cost_model/gpu_hlo_cost_analysis.h"
-#include "xla/backends/gpu/cost_model/gpu_hlo_cost_analysis.h"  // IWYU pragma: export // INLINER_FORWARD_TO
+// IWYU pragma: private, include "xla/backends/gpu/hlo/analysis/cost_model/gpu_hlo_cost_analysis.h"
+#include "xla/backends/gpu/hlo/analysis/cost_model/gpu_hlo_cost_analysis.h"  // IWYU pragma: export // INLINER_FORWARD_TO
 
 #endif  // XLA_SERVICE_GPU_MODEL_GPU_HLO_COST_ANALYSIS_H_

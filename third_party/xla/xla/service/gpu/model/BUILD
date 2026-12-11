@@ -1,7 +1,7 @@
-# Forwarding targets for libraries moved to //xla/backends/gpu/cost_model.
+# Forwarding targets for libraries moved to //xla/backends/gpu/hlo/analysis/cost_model.
 #
 # TODO: Remove once all external users (e.g. XProf OSS, which pins an XLA
-# commit) have migrated to //xla/backends/gpu/cost_model.
+# commit) have migrated to //xla/backends/gpu/hlo/analysis/cost_model.
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
 load(
     "//xla/tsl:tsl.bzl",
@@ -29,6 +29,6 @@ cc_library(
     compatible_with = get_compatible_with_portable(),
     tags = if_google(["avoid_dep"]),
     deps = [
-        "//xla/backends/gpu/cost_model:gpu_hlo_cost_analysis",
+        "//xla/backends/gpu/hlo/analysis/cost_model:gpu_hlo_cost_analysis",
     ],
 )
