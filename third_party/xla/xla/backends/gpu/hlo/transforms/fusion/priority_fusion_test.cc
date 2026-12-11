@@ -32,7 +32,7 @@ limitations under the License.
 #include "mlir/IR/MLIRContext.h"
 #include "xla/backends/core/mlir_context_pool.h"
 #include "xla/backends/gpu/codegen/emitters/mlir_kernel_emitter.h"
-#include "xla/backends/gpu/cost_model/gpu_hlo_cost_analysis.h"
+#include "xla/backends/gpu/hlo/analysis/cost_model/gpu_hlo_cost_analysis.h"
 #include "xla/backends/gpu/hlo/analysis/gpu_fusible.h"
 #include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
 #include "xla/backends/gpu/hlo/transforms/fusion/hoist_fusion_boundary_bitcasts.h"

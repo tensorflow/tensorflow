@@ -21,8 +21,8 @@ limitations under the License.
 #include <gtest/gtest.h>
 #include "absl/log/log.h"
 #include "absl/strings/string_view.h"
-#include "xla/backends/gpu/cost_model/hlo_op_profile.pb.h"
-#include "xla/backends/gpu/cost_model/hlo_op_profiles.h"
+#include "xla/backends/gpu/hlo/analysis/cost_model/hlo_op_profile.pb.h"
+#include "xla/backends/gpu/hlo/analysis/cost_model/hlo_op_profiles.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/ir/replica_group.h"
 #include "xla/hlo/testlib/filecheck.h"

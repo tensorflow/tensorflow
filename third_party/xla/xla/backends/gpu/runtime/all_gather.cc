@@ -30,7 +30,7 @@ limitations under the License.
 #include "llvm/ADT/bit.h"
 #include "xla/backends/gpu/codegen/triton/support.h"
 #include "xla/backends/gpu/core/launch_dimensions.h"
-#include "xla/backends/gpu/cost_model/triton_emitter_constraints.h"
+#include "xla/backends/gpu/hlo/analysis/cost_model/triton_emitter_constraints.h"
 #include "xla/backends/gpu/hlo/transforms/collectives/collective_ops_utils.h"
 #include "xla/backends/gpu/runtime/collective_params.h"
 #include "xla/backends/gpu/runtime/gpu_constants.h"

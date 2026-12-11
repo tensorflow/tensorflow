@@ -38,7 +38,7 @@ limitations under the License.
 #include "xla/backends/core/autotuner/hlo_extractor.h"
 #include "xla/backends/core/autotuner/profiler.h"
 #include "xla/backends/core/mlir_context_pool.h"
-#include "xla/backends/gpu/cost_model/gpu_indexing_performance_model.h"
+#include "xla/backends/gpu/hlo/analysis/cost_model/gpu_indexing_performance_model.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/pass/hlo_pass_interface.h"
 #include "xla/pjrt/distributed/key_value_store_interface.h"

@@ -52,7 +52,7 @@ limitations under the License.
 #include "xla/backends/gpu/core/autotuner/gpu_default_backend_policy.h"
 #include "xla/backends/gpu/core/autotuner/gpu_profiler.h"
 #include "xla/backends/gpu/core/autotuner/legacy_cache.h"
-#include "xla/backends/gpu/cost_model/gpu_indexing_performance_model.h"
+#include "xla/backends/gpu/hlo/analysis/cost_model/gpu_indexing_performance_model.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"

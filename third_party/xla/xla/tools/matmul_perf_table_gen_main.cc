@@ -27,7 +27,7 @@ limitations under the License.
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_split.h"
 #include "absl/strings/string_view.h"
-#include "xla/backends/gpu/cost_model/hlo_op_profile.pb.h"
+#include "xla/backends/gpu/hlo/analysis/cost_model/hlo_op_profile.pb.h"
 #include "xla/backends/gpu/target_config/target_config.h"
 #include "xla/pjrt/gpu/allocator_config.h"
 #include "xla/pjrt/pjrt_client.h"
