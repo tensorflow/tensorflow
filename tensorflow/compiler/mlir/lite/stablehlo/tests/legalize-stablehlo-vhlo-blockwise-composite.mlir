@@ -150,3 +150,136 @@ func.func private @test.srq.impl(%arg0: tensor<2x4xf32>, %arg1: tensor<4x4xf32>,
   %dq_out = "tfl.dequantize"(%q_out) : (tensor<2x4x!quant.uniform<i8:f32, 0.125>>) -> tensor<2x4xf32>
   return %dq_out : tensor<2x4xf32>
 }
+
+// -----
+
+// DRQ `tfl.fully_connected` in the decomposition function fuses the sunk
+// `!tfl.blockwise_quant` weight and unwraps the DRQ `quant.fake_quant`
+// (`stablehlo.custom_call` or `stablehlo.composite`) on the activation input.
+
+// CHECK-LABEL: func.func @fuse_drq_fc_in_decomposition(
+// CHECK-SAME:    %[[ARG0:.*]]: tensor<2x4xf32>) -> tensor<2x4xf32> {
+// CHECK:         %[[FC_W:.*]] = "tfl.pseudo_qconst"()
+// CHECK-NOT:     tfl.dequantize
+// CHECK:         %[[RES:.*]] = "vhlo.composite_v1"(%[[ARG0]], %[[FC_W]])
+// CHECK:         return %[[RES]] : tensor<2x4xf32>
+// CHECK:       }
+// CHECK-LABEL: func.func private @test.drq.impl(
+// CHECK-SAME:    %[[D_X:.*]]: tensor<2x4xf32>,
+// CHECK-SAME:    %[[D_FC_W:.*]]: tensor<4x4x!tfl.blockwise_quant<{{.*}}>>) -> tensor<2x4xf32> {
+// CHECK:         %[[NONE:.*]] = "tfl.no_value"()
+// CHECK-NOT:     vhlo.custom_call_v1
+// CHECK-NOT:     tfl.dequantize
+// CHECK:         %[[FC:.*]] = "tfl.fully_connected"(%[[D_X]], %[[D_FC_W]], %[[NONE]]) <{asymmetric_quantize_inputs = true, fused_activation_function = "NONE", keep_num_dims = true, weights_format = "DEFAULT"}> : (tensor<2x4xf32>, tensor<4x4x!tfl.blockwise_quant<{{.*}}>>, none) -> tensor<2x4xf32>
+// CHECK:         return %[[FC]] : tensor<2x4xf32>
+// CHECK:       }
+func.func @fuse_drq_fc_in_decomposition(%arg0: tensor<2x4xf32>) -> tensor<2x4xf32> {
+  %fc_w = "tfl.pseudo_qconst"() {qtype = tensor<4x4x!tfl.blockwise_quant<i2 -> f32, block_shape = [1, 4], scales = dense<0.5> : tensor<4x1xf32>, zero_points = dense<-0.5> : tensor<1x1xf32>>>, value = dense<1> : tensor<4x4xi2>} : () -> tensor<4x4x!tfl.blockwise_quant<i2 -> f32, block_shape = [1, 4], scales = dense<0.5> : tensor<4x1xf32>, zero_points = dense<-0.5> : tensor<1x1xf32>>>
+  %fc_dq = "tfl.dequantize"(%fc_w) : (tensor<4x4x!tfl.blockwise_quant<i2 -> f32, block_shape = [1, 4], scales = dense<0.5> : tensor<4x1xf32>, zero_points = dense<-0.5> : tensor<1x1xf32>>>) -> tensor<4x4xf32>
+  %0 = stablehlo.composite "odml.test_drq" %arg0, %fc_dq {decomposition = @test.drq.impl} : (tensor<2x4xf32>, tensor<4x4xf32>) -> tensor<2x4xf32>
+  return %0 : tensor<2x4xf32>
+}
+func.func private @test.drq.impl(%arg0: tensor<2x4xf32>, %arg1: tensor<4x4xf32>) -> tensor<2x4xf32> {
+  %none = "tfl.no_value"() {value} : () -> none
+  %drq = stablehlo.custom_call @quant.fake_quant(%arg0) {dtype = "i8", narrow_range = false} : (tensor<2x4xf32>) -> tensor<2x4xf32>
+  %fc = "tfl.fully_connected"(%drq, %arg1, %none) {fused_activation_function = "NONE", keep_num_dims = true, weights_format = "DEFAULT"} : (tensor<2x4xf32>, tensor<4x4xf32>, none) -> tensor<2x4xf32>
+  return %fc : tensor<2x4xf32>
+}
+
+// -----
+
+// Narrow-range DRQ `quant.fake_quant` is NOT fused into hybrid
+// `tfl.fully_connected` (falls back to inserting `tfl.dequantize`).
+
+// CHECK-LABEL: func.func @drq_narrow_range_not_fused(
+// CHECK:         %[[FC_W:.*]] = "tfl.pseudo_qconst"()
+// CHECK:         %[[RES:.*]] = "vhlo.composite_v1"(%{{.*}}, %[[FC_W]])
+// CHECK:         return %[[RES]] : tensor<2x4xf32>
+// CHECK:       }
+// CHECK-LABEL: func.func private @test.drq_narrow.impl(
+// CHECK:         %[[DQ:.*]] = "tfl.dequantize"(%{{.*}})
+// CHECK:         %[[DRQ:.*]] = "vhlo.custom_call_v1"(%{{.*}})
+// CHECK:         %[[FC:.*]] = "tfl.fully_connected"(%[[DRQ]], %[[DQ]], %{{.*}})
+// CHECK:         return %[[FC]] : tensor<2x4xf32>
+// CHECK:       }
+func.func @drq_narrow_range_not_fused(%arg0: tensor<2x4xf32>) -> tensor<2x4xf32> {
+  %fc_w = "tfl.pseudo_qconst"() {qtype = tensor<4x4x!tfl.blockwise_quant<i2 -> f32, block_shape = [1, 4], scales = dense<0.5> : tensor<4x1xf32>, zero_points = dense<-0.5> : tensor<1x1xf32>>>, value = dense<1> : tensor<4x4xi2>} : () -> tensor<4x4x!tfl.blockwise_quant<i2 -> f32, block_shape = [1, 4], scales = dense<0.5> : tensor<4x1xf32>, zero_points = dense<-0.5> : tensor<1x1xf32>>>
+  %fc_dq = "tfl.dequantize"(%fc_w) : (tensor<4x4x!tfl.blockwise_quant<i2 -> f32, block_shape = [1, 4], scales = dense<0.5> : tensor<4x1xf32>, zero_points = dense<-0.5> : tensor<1x1xf32>>>) -> tensor<4x4xf32>
+  %0 = stablehlo.composite "odml.test_drq_narrow" %arg0, %fc_dq {decomposition = @test.drq_narrow.impl} : (tensor<2x4xf32>, tensor<4x4xf32>) -> tensor<2x4xf32>
+  return %0 : tensor<2x4xf32>
+}
+func.func private @test.drq_narrow.impl(%arg0: tensor<2x4xf32>, %arg1: tensor<4x4xf32>) -> tensor<2x4xf32> {
+  %none = "tfl.no_value"() {value} : () -> none
+  %drq = stablehlo.custom_call @quant.fake_quant(%arg0) {dtype = "i8", narrow_range = true} : (tensor<2x4xf32>) -> tensor<2x4xf32>
+  %fc = "tfl.fully_connected"(%drq, %arg1, %none) {fused_activation_function = "NONE", keep_num_dims = true, weights_format = "DEFAULT"} : (tensor<2x4xf32>, tensor<4x4xf32>, none) -> tensor<2x4xf32>
+  return %fc : tensor<2x4xf32>
+}
+
+// -----
+
+// DRQ `stablehlo.composite "quant.fake_quant"` in the decomposition function
+// also fuses into hybrid `tfl.fully_connected`.
+
+// CHECK-LABEL: func.func @fuse_drq_composite_fc_in_decomposition(
+// CHECK-SAME:    %[[ARG0:.*]]: tensor<2x4xf32>) -> tensor<2x4xf32> {
+// CHECK:         %[[FC_W:.*]] = "tfl.pseudo_qconst"()
+// CHECK-NOT:     tfl.dequantize
+// CHECK:         %[[RES:.*]] = "vhlo.composite_v1"(%[[ARG0]], %[[FC_W]])
+// CHECK:         return %[[RES]] : tensor<2x4xf32>
+// CHECK:       }
+// CHECK-LABEL: func.func private @test.drq_comp.impl(
+// CHECK-SAME:    %[[D_X:.*]]: tensor<2x4xf32>,
+// CHECK-SAME:    %[[D_FC_W:.*]]: tensor<4x4x!tfl.blockwise_quant<{{.*}}>>) -> tensor<2x4xf32> {
+// CHECK:         %[[NONE:.*]] = "tfl.no_value"()
+// CHECK-NOT:     vhlo.composite_v1
+// CHECK-NOT:     tfl.dequantize
+// CHECK:         %[[FC:.*]] = "tfl.fully_connected"(%[[D_X]], %[[D_FC_W]], %[[NONE]]) <{asymmetric_quantize_inputs = true, fused_activation_function = "NONE", keep_num_dims = true, weights_format = "DEFAULT"}> : (tensor<2x4xf32>, tensor<4x4x!tfl.blockwise_quant<{{.*}}>>, none) -> tensor<2x4xf32>
+// CHECK:         return %[[FC]] : tensor<2x4xf32>
+// CHECK:       }
+func.func @fuse_drq_composite_fc_in_decomposition(%arg0: tensor<2x4xf32>) -> tensor<2x4xf32> {
+  %fc_w = "tfl.pseudo_qconst"() {qtype = tensor<4x4x!tfl.blockwise_quant<i2 -> f32, block_shape = [1, 4], scales = dense<0.5> : tensor<4x1xf32>, zero_points = dense<-0.5> : tensor<1x1xf32>>>, value = dense<1> : tensor<4x4xi2>} : () -> tensor<4x4x!tfl.blockwise_quant<i2 -> f32, block_shape = [1, 4], scales = dense<0.5> : tensor<4x1xf32>, zero_points = dense<-0.5> : tensor<1x1xf32>>>
+  %fc_dq = "tfl.dequantize"(%fc_w) : (tensor<4x4x!tfl.blockwise_quant<i2 -> f32, block_shape = [1, 4], scales = dense<0.5> : tensor<4x1xf32>, zero_points = dense<-0.5> : tensor<1x1xf32>>>) -> tensor<4x4xf32>
+  %0 = stablehlo.composite "odml.test_drq_comp" %arg0, %fc_dq {decomposition = @test.drq_comp.impl} : (tensor<2x4xf32>, tensor<4x4xf32>) -> tensor<2x4xf32>
+  return %0 : tensor<2x4xf32>
+}
+func.func private @test.drq_comp.impl(%arg0: tensor<2x4xf32>, %arg1: tensor<4x4xf32>) -> tensor<2x4xf32> {
+  %none = "tfl.no_value"() {value} : () -> none
+  %drq = stablehlo.composite "quant.fake_quant" %arg0 {composite_attributes = {dtype = "i8", narrow_range = false}, decomposition = @quant.fake_quant.impl} : (tensor<2x4xf32>) -> tensor<2x4xf32>
+  %fc = "tfl.fully_connected"(%drq, %arg1, %none) {fused_activation_function = "NONE", keep_num_dims = true, weights_format = "DEFAULT"} : (tensor<2x4xf32>, tensor<4x4xf32>, none) -> tensor<2x4xf32>
+  return %fc : tensor<2x4xf32>
+}
+func.func private @quant.fake_quant.impl(%arg0: tensor<2x4xf32>) -> tensor<2x4xf32> {
+  return %arg0 : tensor<2x4xf32>
+}
+
+// -----
+
+// `quant.fake_quant` with a non-empty static `scale` attribute is NOT fused
+// as DRQ (falls back to inserting `tfl.dequantize`).
+
+// CHECK-LABEL: func.func @static_scale_fake_quant_not_fused_as_drq(
+// CHECK:         %[[FC_W:.*]] = "tfl.pseudo_qconst"()
+// CHECK:         %[[RES:.*]] = "vhlo.composite_v1"(%{{.*}}, %[[FC_W]])
+// CHECK:         return %[[RES]] : tensor<2x4xf32>
+// CHECK:       }
+// CHECK-LABEL: func.func private @test.static_scale.impl(
+// CHECK:         %[[DQ:.*]] = "tfl.dequantize"(%{{.*}})
+// CHECK:         %[[FQ:.*]] = "vhlo.composite_v1"(%{{.*}})
+// CHECK:         %[[FC:.*]] = "tfl.fully_connected"(%[[FQ]], %[[DQ]], %{{.*}})
+// CHECK:         return %[[FC]] : tensor<2x4xf32>
+// CHECK:       }
+func.func @static_scale_fake_quant_not_fused_as_drq(%arg0: tensor<2x4xf32>) -> tensor<2x4xf32> {
+  %fc_w = "tfl.pseudo_qconst"() {qtype = tensor<4x4x!tfl.blockwise_quant<i2 -> f32, block_shape = [1, 4], scales = dense<0.5> : tensor<4x1xf32>, zero_points = dense<-0.5> : tensor<1x1xf32>>>, value = dense<1> : tensor<4x4xi2>} : () -> tensor<4x4x!tfl.blockwise_quant<i2 -> f32, block_shape = [1, 4], scales = dense<0.5> : tensor<4x1xf32>, zero_points = dense<-0.5> : tensor<1x1xf32>>>
+  %fc_dq = "tfl.dequantize"(%fc_w) : (tensor<4x4x!tfl.blockwise_quant<i2 -> f32, block_shape = [1, 4], scales = dense<0.5> : tensor<4x1xf32>, zero_points = dense<-0.5> : tensor<1x1xf32>>>) -> tensor<4x4xf32>
+  %0 = stablehlo.composite "odml.test_static_scale" %arg0, %fc_dq {decomposition = @test.static_scale.impl} : (tensor<2x4xf32>, tensor<4x4xf32>) -> tensor<2x4xf32>
+  return %0 : tensor<2x4xf32>
+}
+func.func private @test.static_scale.impl(%arg0: tensor<2x4xf32>, %arg1: tensor<4x4xf32>) -> tensor<2x4xf32> {
+  %none = "tfl.no_value"() {value} : () -> none
+  %fq = stablehlo.composite "quant.fake_quant" %arg0 {composite_attributes = {dtype = "i8", narrow_range = false, scale = dense<[0.5]> : tensor<1xf32>}, decomposition = @quant.fake_quant.static.impl} : (tensor<2x4xf32>) -> tensor<2x4xf32>
+  %fc = "tfl.fully_connected"(%fq, %arg1, %none) {fused_activation_function = "NONE", keep_num_dims = true, weights_format = "DEFAULT"} : (tensor<2x4xf32>, tensor<4x4xf32>, none) -> tensor<2x4xf32>
+  return %fc : tensor<2x4xf32>
+}
+func.func private @quant.fake_quant.static.impl(%arg0: tensor<2x4xf32>) -> tensor<2x4xf32> {
+  return %arg0 : tensor<2x4xf32>
+}

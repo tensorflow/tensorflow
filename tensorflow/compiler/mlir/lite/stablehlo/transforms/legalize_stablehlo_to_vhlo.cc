@@ -349,6 +349,122 @@ bool TryFuseSrqBlockwiseConsumer(OpOperand& use, Type qconst_type) {
   return true;
 }
 
+Attribute GetVhloQuantAttr(Operation* op, llvm::StringRef name) {
+  if (auto comp = mlir::dyn_cast<vhlo::CompositeOpV1>(op)) {
+    auto dict = mlir::dyn_cast_or_null<vhlo::DictionaryV1Attr>(
+        comp.getCompositeAttributes());
+    if (!dict) return {};
+    for (const auto& [k, v] : dict.getValue()) {
+      if (auto ks = mlir::dyn_cast<vhlo::StringV1Attr>(k);
+          ks && ks.getValue() == name) {
+        return v;
+      }
+    }
+    return {};
+  }
+  return op->getAttr(name);
+}
+
+Value StripUnrealizedCasts(Value value) {
+  while (auto uc = value.getDefiningOp<UnrealizedConversionCastOp>()) {
+    if (uc.getNumOperands() != 1) break;
+    value = uc.getOperand(0);
+  }
+  return value;
+}
+
+Value GetFullRangeInt8DrqInput(Value value) {
+  Operation* op = StripUnrealizedCasts(value).getDefiningOp();
+  if (!op || op->getNumOperands() == 0) return {};
+
+  Value input;
+  if (auto comp = mlir::dyn_cast<vhlo::CompositeOpV1>(op)) {
+    auto name = mlir::dyn_cast_or_null<vhlo::StringV1Attr>(comp.getName());
+    if (!name || name.getValue() != "quant.fake_quant") return {};
+    input = comp.getOperand(0);
+  } else if (auto cc = mlir::dyn_cast<vhlo::CustomCallOpV1>(op)) {
+    auto target =
+        mlir::dyn_cast_or_null<vhlo::StringV1Attr>(cc.getCallTargetName());
+    if (!target || target.getValue() != "quant.fake_quant") return {};
+    input = cc.getOperand(cc.getNumOperands() - 1);
+  } else {
+    return {};
+  }
+  input = StripUnrealizedCasts(input);
+
+  if (GetVhloQuantAttr(op, "block_shape")) return {};
+
+  if (Attribute scale = GetVhloQuantAttr(op, "scale")) {
+    if (auto t = mlir::dyn_cast<vhlo::TensorV1Attr>(scale)) {
+      if (!t.getData().empty()) return {};
+    } else if (auto d = mlir::dyn_cast<DenseElementsAttr>(scale)) {
+      if (!d.empty()) return {};
+    } else if (auto a = mlir::dyn_cast<vhlo::ArrayV1Attr>(scale)) {
+      if (!a.getValue().empty()) return {};
+    } else {
+      return {};
+    }
+  }
+
+  Attribute dtype_attr = GetVhloQuantAttr(op, "dtype");
+  llvm::StringRef dtype;
+  if (auto s = mlir::dyn_cast_or_null<vhlo::StringV1Attr>(dtype_attr)) {
+    dtype = s.getValue();
+  } else if (auto s = mlir::dyn_cast_or_null<StringAttr>(dtype_attr)) {
+    dtype = s.getValue();
+  }
+  if (dtype != "i8") return {};
+
+  if (Attribute nr_attr = GetVhloQuantAttr(op, "narrow_range")) {
+    if (auto b = mlir::dyn_cast<vhlo::BooleanV1Attr>(nr_attr)) {
+      if (b.getValue()) return {};
+    } else if (auto b = mlir::dyn_cast<BoolAttr>(nr_attr)) {
+      if (b.getValue()) return {};
+    } else {
+      return {};
+    }
+  }
+
+  if (!getElementTypeOrSelf(input.getType()).isF32()) return {};
+  return input;
+}
+
+bool TryFuseDrqBlockwiseConsumer(OpOperand& use, Type qconst_type) {
+  if (use.getOperandNumber() != 1) return false;
+  auto fc = mlir::dyn_cast<TFL::FullyConnectedOp>(use.getOwner());
+  if (!fc) return false;
+  auto ranked = mlir::dyn_cast<RankedTensorType>(qconst_type);
+  if (!ranked || ranked.getRank() != 2 || fc.getWeightsFormat() != "DEFAULT") {
+    return false;
+  }
+  llvm::StringRef act = fc.getFusedActivationFunction();
+  if (act != "NONE" && act != "RELU" && act != "RELU_N1_TO_1" &&
+      act != "RELU6") {
+    return false;
+  }
+  if (!getElementTypeOrSelf(fc.getResult(0).getType()).isF32()) return false;
+  Value bias = fc.getBias();
+  if (!mlir::isa<NoneType>(bias.getType()) &&
+      !getElementTypeOrSelf(bias.getType()).isF32()) {
+    return false;
+  }
+  Value orig_in = fc.getInput();
+  Value drq_input = GetFullRangeInt8DrqInput(orig_in);
+  if (!drq_input) return false;
+
+  fc.getInputMutable().assign(drq_input);
+  fc.setAsymmetricQuantizeInputsAttr(BoolAttr::get(fc.getContext(), true));
+  for (Value cur = orig_in; cur && cur != drq_input && cur.use_empty();) {
+    Operation* def = cur.getDefiningOp();
+    if (!def || !def->use_empty() || def->getNumOperands() == 0) break;
+    cur = mlir::isa<vhlo::CompositeOpV1>(def)
+              ? def->getOperand(0)
+              : def->getOperand(def->getNumOperands() - 1);
+    def->erase();
+  }
+  return true;
+}
+
 void SinkBlockwiseDequantizeIntoVhloComposite(ModuleOp module) {
   SymbolTable symbol_table(module);
   module->walk([&](vhlo::CompositeOpV1 composite) {
@@ -364,11 +480,7 @@ void SinkBlockwiseDequantizeIntoVhloComposite(ModuleOp module) {
 
     for (unsigned i = 0; i < composite.getNumOperands(); ++i) {
       Value operand = composite.getOperand(i);
-      Value base = operand;
-      while (auto uc = base.getDefiningOp<UnrealizedConversionCastOp>()) {
-        if (uc.getNumOperands() != 1) break;
-        base = uc.getOperand(0);
-      }
+      Value base = StripUnrealizedCasts(operand);
       auto cast_op = base.getDefiningOp<TFL::CastOp>();
       if (cast_op &&
           !mlir::isa<FloatType>(getElementTypeOrSelf(cast_op.getType()))) {
@@ -398,7 +510,8 @@ void SinkBlockwiseDequantizeIntoVhloComposite(ModuleOp module) {
         }
         SmallVector<OpOperand*> unfused_uses;
         for (OpOperand* use : uses) {
-          if (!TryFuseSrqBlockwiseConsumer(*use, qconst.getType())) {
+          if (!TryFuseSrqBlockwiseConsumer(*use, qconst.getType()) &&
+              !TryFuseDrqBlockwiseConsumer(*use, qconst.getType())) {
             unfused_uses.push_back(use);
           }
         }
