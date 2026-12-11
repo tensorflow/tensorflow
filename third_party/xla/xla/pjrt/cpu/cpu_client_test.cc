@@ -1883,8 +1883,9 @@ TEST(PjRtCpuClientTest, PjRtBufferCopySliceSingleChunk) {
     ASSERT_EQ(gather.chunk_size(), 16);
 
     Shape dst_shape = ShapeUtil::MakeShape(S32, {4});
-    ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> sliced_buffer,
-                         src_buffer->CopySlice(gather, dst_shape));
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<PjRtBuffer> sliced_buffer,
+        src_buffer->CopySlice(gather, dst_shape, memory_space));
     EXPECT_EQ(sliced_buffer->on_device_shape(), dst_shape);
     EXPECT_EQ(sliced_buffer->memory_space(), memory_space);
 
@@ -1929,8 +1930,9 @@ TEST(PjRtCpuClientTest, PjRtBufferCopySliceMultiChunkWithTranspose) {
     ASSERT_GT(gather.num_chunks(), 1);
 
     Shape dst_shape = ShapeUtil::MakeShape(S32, {2, 2});
-    ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> sliced_buffer,
-                         src_buffer->CopySlice(gather, dst_shape));
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<PjRtBuffer> sliced_buffer,
+        src_buffer->CopySlice(gather, dst_shape, memory_space));
     EXPECT_EQ(sliced_buffer->on_device_shape(), dst_shape);
     EXPECT_EQ(sliced_buffer->memory_space(), memory_space);
 
@@ -1967,7 +1969,7 @@ TEST(PjRtCpuClientTest, PjRtBufferCopySliceZeroSizedGather) {
 
   Shape dst_shape = ShapeUtil::MakeShape(S32, {0});
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> sliced_buffer,
-                       src_buffer->CopySlice(gather, dst_shape));
+                       src_buffer->CopySlice(gather, dst_shape, pinned_space));
   EXPECT_EQ(sliced_buffer->on_device_shape(), dst_shape);
   ASSERT_OK_AND_ASSIGN(std::shared_ptr<Literal> result_literal,
                        sliced_buffer->ToLiteral().Await());
@@ -2002,8 +2004,9 @@ TEST(PjRtCpuClientTest, PjRtBufferCopySliceDelayedReadiness) {
   StridedGather gather(spec);
 
   Shape dst_shape = ShapeUtil::MakeShape(S32, {2});
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> sliced_buffer,
-                       blocked_buffer->CopySlice(gather, dst_shape));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> sliced_buffer,
+      blocked_buffer->CopySlice(gather, dst_shape, pinned_space));
 
   Future<> ready_future = sliced_buffer->GetReadyFuture();
   EXPECT_FALSE(ready_future.IsReady());
@@ -2044,8 +2047,9 @@ TEST(PjRtCpuClientTest, PjRtBufferCopySliceControlDependencyError) {
   StridedGather gather(spec);
 
   Shape dst_shape = ShapeUtil::MakeShape(S32, {2});
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> sliced_buffer,
-                       blocked_buffer->CopySlice(gather, dst_shape));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> sliced_buffer,
+      blocked_buffer->CopySlice(gather, dst_shape, pinned_space));
 
   Future<> ready_future = sliced_buffer->GetReadyFuture();
   EXPECT_FALSE(ready_future.IsReady());
@@ -2083,7 +2087,7 @@ TEST(PjRtCpuClientTest, PjRtBufferCopySliceInvalidArgument) {
     };
     StridedGather gather(spec);
     Shape dst_shape = ShapeUtil::MakeShape(S32, {1});
-    EXPECT_THAT(buffer->CopySlice(gather, dst_shape),
+    EXPECT_THAT(buffer->CopySlice(gather, dst_shape, pinned_space),
                 ::absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
   }
 
@@ -2098,7 +2102,7 @@ TEST(PjRtCpuClientTest, PjRtBufferCopySliceInvalidArgument) {
     };
     StridedGather gather(spec);
     Shape dst_shape = ShapeUtil::MakeShape(S32, {1});
-    EXPECT_THAT(buffer->CopySlice(gather, dst_shape),
+    EXPECT_THAT(buffer->CopySlice(gather, dst_shape, pinned_space),
                 ::absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
   }
 
@@ -2114,7 +2118,7 @@ TEST(PjRtCpuClientTest, PjRtBufferCopySliceInvalidArgument) {
     StridedGather gather(spec);
     Shape mismatched_dst_shape =
         ShapeUtil::MakeShape(S32, {2});  // 8 bytes != 4 bytes
-    EXPECT_THAT(buffer->CopySlice(gather, mismatched_dst_shape),
+    EXPECT_THAT(buffer->CopySlice(gather, mismatched_dst_shape, pinned_space),
                 ::absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
   }
 
@@ -2130,9 +2134,64 @@ TEST(PjRtCpuClientTest, PjRtBufferCopySliceInvalidArgument) {
     };
     StridedGather gather(spec);
     Shape dst_shape = ShapeUtil::MakeShape(S32, {1});
-    EXPECT_THAT(buffer->CopySlice(gather, dst_shape),
+    EXPECT_THAT(buffer->CopySlice(gather, dst_shape, pinned_space),
                 ::absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
   }
+}
+
+TEST(PjRtCpuClientTest, CopySliceWithNullMemorySpaceReturnsInvalidArgument) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client,
+                       GetPjRtCpuClient(CpuClientOptions()));
+  ASSERT_OK_AND_ASSIGN(
+      PjRtMemorySpace * pinned_space,
+      client->addressable_devices().front()->memory_space_by_kind(
+          PinnedHostMemorySpace::kKind));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> buffer,
+                       client->CreateUninitializedBuffer(
+                           ShapeUtil::MakeShape(S32, {4}), pinned_space));
+  StridedGather::Spec spec = {
+      .element_size = 4,
+      .counts = {1},
+      .src_byte_offset = 0,
+      .src_byte_size = 16,
+      .src_byte_strides = {4},
+  };
+
+  EXPECT_THAT(
+      buffer->CopySlice(StridedGather(spec), ShapeUtil::MakeShape(S32, {1}),
+                        /*dst_memory_space=*/nullptr),
+      StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("null")));
+}
+
+TEST(PjRtCpuClientTest,
+     CopySliceWithCrossClientMemorySpaceReturnsInvalidArgument) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client,
+                       GetPjRtCpuClient(CpuClientOptions()));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> other_client,
+                       GetPjRtCpuClient(CpuClientOptions()));
+  ASSERT_OK_AND_ASSIGN(
+      PjRtMemorySpace * pinned_space,
+      client->addressable_devices().front()->memory_space_by_kind(
+          PinnedHostMemorySpace::kKind));
+  ASSERT_OK_AND_ASSIGN(
+      PjRtMemorySpace * other_pinned_space,
+      other_client->addressable_devices().front()->memory_space_by_kind(
+          PinnedHostMemorySpace::kKind));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> buffer,
+                       client->CreateUninitializedBuffer(
+                           ShapeUtil::MakeShape(S32, {4}), pinned_space));
+  StridedGather::Spec spec = {
+      .element_size = 4,
+      .counts = {1},
+      .src_byte_offset = 0,
+      .src_byte_size = 16,
+      .src_byte_strides = {4},
+  };
+
+  EXPECT_THAT(
+      buffer->CopySlice(StridedGather(spec), ShapeUtil::MakeShape(S32, {1}),
+                        other_pinned_space),
+      StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("same client")));
 }
 
 TEST(PjRtCpuClientTest, PjRtBufferUpdateSliceSingleChunk) {

@@ -2639,8 +2639,9 @@ TEST(StreamExecutorGpuClientTest, PjRtBufferCopySlicePinnedHostSingleChunk) {
   ASSERT_EQ(gather.chunk_size(), 16);
 
   Shape dst_shape = ShapeUtil::MakeShape(S32, {4});
-  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> sliced_buffer,
-                          src_buffer->CopySlice(gather, dst_shape));
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> sliced_buffer,
+      src_buffer->CopySlice(gather, dst_shape, pinned_space));
   EXPECT_TRUE(
       ShapeUtil::Compatible(sliced_buffer->on_device_shape(), dst_shape));
   EXPECT_EQ(sliced_buffer->memory_space()->kind(), "pinned_host");
@@ -2686,8 +2687,9 @@ TEST(StreamExecutorGpuClientTest,
   ASSERT_GT(gather.num_chunks(), 1);
 
   Shape dst_shape = ShapeUtil::MakeShape(S32, {2, 2});
-  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> sliced_buffer,
-                          src_buffer->CopySlice(gather, dst_shape));
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> sliced_buffer,
+      src_buffer->CopySlice(gather, dst_shape, pinned_space));
   EXPECT_TRUE(
       ShapeUtil::Compatible(sliced_buffer->on_device_shape(), dst_shape));
   EXPECT_EQ(sliced_buffer->memory_space()->kind(), "pinned_host");
@@ -2805,8 +2807,9 @@ TEST(StreamExecutorGpuClientTest,
   };
   StridedGather gather(spec);
   Shape dst_shape = ShapeUtil::MakeShape(S32, {1});
-  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> sliced_buffer,
-                          buffer->CopySlice(gather, dst_shape));
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> sliced_buffer,
+      buffer->CopySlice(gather, dst_shape, device_memory_space));
   EXPECT_THAT(sliced_buffer->GetReadyFuture().Await(),
               ::absl_testing::StatusIs(absl::StatusCode::kUnimplemented));
 }

@@ -5986,17 +5986,32 @@ CommonPjRtBufferImpl::DirectCopyToMemorySpace(PjRtBuffer* donated_dst) {
 }
 
 absl::StatusOr<std::unique_ptr<PjRtBuffer>> CommonPjRtBufferImpl::CopySlice(
-    const StridedGather& gather, const xla::Shape& dst_shape) {
+    const StridedGather& gather, const xla::Shape& dst_shape,
+    PjRtMemorySpace* dst_memory_space) {
   tsl::profiler::TraceMe traceme("CommonPjRtBufferImpl::CopySlice");
+  if (dst_memory_space == nullptr) {
+    return absl::InvalidArgumentError("dst_memory_space cannot be null.");
+  }
+  if (dst_memory_space->client() != client()) {
+    return absl::InvalidArgumentError(
+        "CopySlice requires source and destination memory spaces to belong to "
+        "the same client.");
+  }
+  if (dst_memory_space != memory_space()) {
+    return absl::UnimplementedError(absl::StrFormat(
+        "Cross-memory-space CopySlice is not yet supported "
+        "(src_memory_space: %s, dst_memory_space: %s).",
+        memory_space()->DebugString(), dst_memory_space->DebugString()));
+  }
   ABSL_ASSIGN_OR_RETURN(const size_t src_bytes, GetOnDeviceSizeInBytes());
   ABSL_RETURN_IF_ERROR(gather.ValidateBounds(static_cast<int64_t>(src_bytes)));
   ABSL_ASSIGN_OR_RETURN(Shape new_on_device_shape,
                    client()->MakeDefaultShapeForMemorySpace(
-                       memory_space(), dst_shape,
+                       dst_memory_space, dst_shape,
                        dst_shape.has_layout() ? &dst_shape.layout() : nullptr));
   ABSL_ASSIGN_OR_RETURN(
       const int64_t dst_bytes,
-      client()->GetOnDeviceBytesCount(memory_space(), new_on_device_shape));
+      client()->GetOnDeviceBytesCount(dst_memory_space, new_on_device_shape));
   const int64_t slice_size = gather.num_chunks() * gather.chunk_size();
   if (dst_bytes != slice_size) {
     return absl::InvalidArgumentError(absl::StrFormat(
@@ -6014,7 +6029,7 @@ absl::StatusOr<std::unique_ptr<PjRtBuffer>> CommonPjRtBufferImpl::CopySlice(
   PjRtDeviceEventRefVector definition_events;
   ::tsl::AsyncValueRef<bool> allocation_event;
   ABSL_RETURN_IF_ERROR(CommonCopyToMemorySpace(
-      this, memory_space(), shared_dst_shape, definition_event_promise,
+      this, dst_memory_space, shared_dst_shape, definition_event_promise,
       src_usage_event_promise, src_raw_buffer, dst_raw_buffer, dst_buffer,
       definition_events, allocation_event));
   if (src_raw_buffer) {

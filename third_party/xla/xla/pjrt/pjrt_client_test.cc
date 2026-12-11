@@ -1978,7 +1978,7 @@ TEST(PjRtClientTest, SwapMemorySpaceCopySliceAndUpdateSlice) {
   });
   Shape slice_shape = ShapeUtil::MakeShape(S32, {kSliceElems});
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> copied_slice,
-                       swap_buf->CopySlice(gather, slice_shape));
+                       swap_buf->CopySlice(gather, slice_shape, *swap_space));
   EXPECT_EQ(copied_slice->memory_space(), *swap_space);
   ASSERT_OK_AND_ASSIGN(std::shared_ptr<Literal> copied_literal,
                        copied_slice->ToLiteral().Await());
