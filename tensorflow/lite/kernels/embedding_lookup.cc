@@ -34,7 +34,14 @@ limitations under the License.
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <memory>
+#include <new>
 #include <vector>
+
+#if defined(__APPLE__) || defined(__linux__)
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 #include "tensorflow/lite/c/c_api_types.h"
 #include "tensorflow/lite/core/c/common.h"
@@ -63,6 +70,89 @@ TfLiteStatus ValidateLookupIndex(TfLiteContext* context, int32_t idx,
   }
   return kTfLiteOk;
 }
+
+#if defined(__APPLE__) || defined(__linux__)
+struct PageRequests {
+  const char* data = nullptr;
+  size_t bytes = 0;
+  std::unique_ptr<uint8_t[]> requested;
+
+  bool WasRequested(size_t page) const {
+    return requested[page / 8] & (1u << (page % 8));
+  }
+
+  void MarkRequested(size_t page) { requested[page / 8] |= 1u << (page % 8); }
+};
+
+struct OpData {
+  PageRequests values;
+  PageRequests scales;
+};
+
+void* Init(TfLiteContext*, const char*, size_t) {
+  return new (std::nothrow) OpData;
+}
+
+void Free(TfLiteContext*, void* buffer) { delete static_cast<OpData*>(buffer); }
+
+// Request mapped rows ahead of the first read so the OS can read them together.
+// Small tables are left alone because the system calls would cost more than
+// they save.
+void RequestRows(const TfLiteTensor& table, size_t row_bytes,
+                 const int32_t* lookup, int count, int row_count,
+                 PageRequests& requests) {
+  if (requests.data != table.data.raw_const || requests.bytes != table.bytes) {
+    requests.data = table.data.raw_const;
+    requests.bytes = table.bytes;
+    requests.requested.reset();
+  }
+  constexpr size_t kMinBytes = size_t{64} << 20;
+  if (table.allocation_type != kTfLiteMmapRo || table.bytes < kMinBytes ||
+      row_bytes == 0 || count < 2 || table.data.raw_const == nullptr ||
+      row_bytes > table.bytes) {
+    return;
+  }
+  static const int page_shift = [] {
+    const int64_t page_size = sysconf(_SC_PAGESIZE);
+    if (page_size <= 0 || (page_size & (page_size - 1)) != 0) return -1;
+    return __builtin_ctzll(static_cast<uint64_t>(page_size));
+  }();
+  if (page_shift < 0) return;
+  const uintptr_t page_size = uintptr_t{1} << page_shift;
+  const uintptr_t base = reinterpret_cast<uintptr_t>(table.data.raw_const);
+  if (table.bytes - 1 > UINTPTR_MAX - base) return;
+  const uintptr_t page_base = base & ~(page_size - 1);
+  const size_t base_offset = base - page_base;
+  if (!requests.requested) {
+    const size_t last_page = (base_offset + (table.bytes - 1)) >> page_shift;
+    requests.requested.reset(new (std::nothrow) uint8_t[last_page / 8 + 1]());
+    if (!requests.requested) return;
+  }
+  const size_t last_row = (table.bytes - row_bytes) / row_bytes;
+  for (int i = 0; i < count; ++i) {
+    const int32_t idx = lookup[i];
+    if (idx < 0 || idx >= row_count || static_cast<size_t>(idx) > last_row) {
+      continue;
+    }
+    const size_t begin = base_offset + static_cast<size_t>(idx) * row_bytes;
+    const size_t last = (begin + (row_bytes - 1)) >> page_shift;
+    size_t first = begin >> page_shift;
+    while (first <= last) {
+      if (requests.WasRequested(first)) {
+        ++first;
+        continue;
+      }
+      size_t end = first + 1;
+      while (end <= last && !requests.WasRequested(end)) ++end;
+      // Request consecutive new pages together. Record the attempt even if the
+      // OS declines, since the rows can still be read on demand.
+      madvise(reinterpret_cast<void*>(page_base + (first << page_shift)),
+              (end - first) << page_shift, MADV_WILLNEED);
+      for (; first < end; ++first) requests.MarkRequested(first);
+    }
+  }
+}
+#endif
 
 }  // namespace
 
@@ -272,6 +362,18 @@ TfLiteStatus EvalBlockwise(TfLiteContext* context, TfLiteNode* node,
     return kTfLiteError;
   }
   const size_t num_blocks = col_size / blocksize;
+#if defined(__APPLE__) || defined(__linux__)
+  // Direct callers may invoke without Init. The reads still work without hints.
+  if (auto* data = static_cast<OpData*>(node->user_data)) {
+    // A row starts on a byte only when its width is a whole number of bytes.
+    const size_t per_byte = value->type == kTfLiteInt2 ? 4 : 2;
+    const size_t row_bytes = col_size % per_byte == 0 ? col_size / per_byte : 0;
+    RequestRows(*value, row_bytes, lookup_data, dimension_size, row_size,
+                data->values);
+    RequestRows(scale, num_blocks * sizeof(half), lookup_data, dimension_size,
+                row_size, data->scales);
+  }
+#endif
   for (int i = 0; i < dimension_size; i++) {
     const int32_t idx = lookup_data[i];
     TF_LITE_ENSURE_OK(context, ValidateLookupIndex(context, idx, row_size));
@@ -545,8 +647,14 @@ TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
 }  // namespace embedding_lookup
 
 TfLiteRegistration* Register_EMBEDDING_LOOKUP() {
+#if defined(__APPLE__) || defined(__linux__)
+  static TfLiteRegistration r = {embedding_lookup::Init, embedding_lookup::Free,
+                                 embedding_lookup::Prepare,
+                                 embedding_lookup::Eval};
+#else
   static TfLiteRegistration r = {nullptr, nullptr, embedding_lookup::Prepare,
                                  embedding_lookup::Eval};
+#endif
   return &r;
 }
 

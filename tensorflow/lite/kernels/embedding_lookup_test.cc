@@ -19,6 +19,7 @@ License.
 #include <sys/mman.h>
 #endif
 
+#include <algorithm>
 #include <cstddef>
 #include <functional>
 #include <initializer_list>
@@ -1177,6 +1178,118 @@ TEST(EmbeddingLookupKernelSanitizationTest, LargeInt4TableRowOffsetSucceeds) {
   EXPECT_FLOAT_EQ(output_data[1], 1.0f);
 
   munmap(data, bytes);
+}
+
+TEST(EmbeddingLookupKernelSanitizationTest, LargeMappedBlockwiseInt4Lookup) {
+  constexpr size_t kTableBytes = size_t{64} << 20;
+  constexpr int kCols = 256;
+  constexpr int kBlockSize = 128;
+  constexpr int kBlocksPerRow = kCols / kBlockSize;
+  constexpr int kRowBytes = kCols / 2;
+  constexpr int kRows = kTableBytes / kRowBytes;
+  constexpr int kLookupCount = 3;
+  constexpr int kScaleTensor = 3;
+  constexpr int kNewRow = kRows / 2;
+  constexpr int kOutputSize = kLookupCount * kCols;
+  TfLiteBlockwiseQuantization quantization{};
+  quantization.scale = kScaleTensor;
+  quantization.blocksize = kBlockSize;
+  std::vector<half> scales(kRows * kBlocksPerRow, half(0.0f));
+
+  void* data = mmap(nullptr, kTableBytes, PROT_READ | PROT_WRITE,
+                    MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+  ASSERT_NE(data, MAP_FAILED);
+  auto unmap = [](void* ptr) { munmap(ptr, kTableBytes); };
+  std::unique_ptr<void, decltype(unmap)> mapping(data, unmap);
+  auto* packed = static_cast<int8_t*>(mapping.get());
+  constexpr int kBlockBytes = kBlockSize / 2;
+  constexpr size_t kLastRowOffset = kTableBytes - kRowBytes;
+  constexpr size_t kNewRowOffset = size_t{kNewRow} * kRowBytes;
+  // Set the first two INT4 elements of each block, low nibble first.
+  packed[0] = 0x12;
+  packed[kBlockBytes] = static_cast<int8_t>(0x8F);
+  packed[kRowBytes] = static_cast<int8_t>(0xE3);
+  packed[kRowBytes + kBlockBytes] = 0x41;
+  packed[kLastRowOffset] = 0x7C;
+  packed[kLastRowOffset + kBlockBytes] = 0x2D;
+  packed[kNewRowOffset] = 0x52;
+  packed[kNewRowOffset + kBlockBytes] = 0x64;
+  scales[0] = 0.5f;
+  scales[1] = 0.25f;
+  scales[kBlocksPerRow] = 2.0f;
+  scales[kBlocksPerRow + 1] = 0.5f;
+  scales[scales.size() - 2] = 0.25f;
+  scales[scales.size() - 1] = 4.0f;
+  scales[kNewRow * kBlocksPerRow] = 2.0f;
+  scales[kNewRow * kBlocksPerRow + 1] = 0.25f;
+
+  Interpreter interpreter;
+  ASSERT_EQ(interpreter.AddTensors(4), kTfLiteOk);
+  ASSERT_EQ(interpreter.SetInputs({0}), kTfLiteOk);
+  ASSERT_EQ(interpreter.SetOutputs({2}), kTfLiteOk);
+  const TfLiteQuantization no_quantization{kTfLiteNoQuantization, nullptr};
+  ASSERT_EQ(interpreter.SetTensorParametersReadWrite(
+                0, kTfLiteInt32, "indices", {kLookupCount}, no_quantization),
+            kTfLiteOk);
+  TfLiteQuantization value_quantization =
+      TfLiteQuantizationClone({kTfLiteBlockwiseQuantization, &quantization});
+  ASSERT_NE(value_quantization.params, nullptr);
+  ASSERT_EQ(interpreter.SetTensorParametersReadOnly(
+                1, kTfLiteInt4, "values", {kRows, kCols}, value_quantization,
+                reinterpret_cast<const char*>(packed), kTableBytes),
+            kTfLiteOk);
+  ASSERT_EQ(
+      interpreter.SetTensorParametersReadWrite(
+          2, kTfLiteFloat32, "output", {kLookupCount, kCols}, no_quantization),
+      kTfLiteOk);
+  ASSERT_EQ(interpreter.SetTensorParametersReadOnly(
+                kScaleTensor, kTfLiteFloat16, "scales", {kRows, kBlocksPerRow},
+                no_quantization, reinterpret_cast<const char*>(scales.data()),
+                scales.size() * sizeof(half)),
+            kTfLiteOk);
+  TfLiteRegistration registration = *ops::builtin::Register_EMBEDDING_LOOKUP();
+  registration.builtin_code = BuiltinOperator_EMBEDDING_LOOKUP;
+  ASSERT_EQ(interpreter.AddNodeWithParameters({0, 1}, {2}, nullptr, 0, nullptr,
+                                              &registration),
+            kTfLiteOk);
+  ASSERT_EQ(interpreter.AllocateTensors(), kTfLiteOk);
+  auto* indices = interpreter.typed_input_tensor<int32_t>(0);
+  // The first two lookups share a page, and the last is at the end of the map.
+  indices[0] = 1;
+  indices[1] = 0;
+  indices[2] = kRows - 1;
+
+  // Rows 1, 0, and the last row, with each pair multiplied by its block scale.
+  float expected[kOutputSize] = {};
+  expected[0] = 6.0f;
+  expected[1] = -4.0f;
+  expected[kBlockSize] = 0.5f;
+  expected[kBlockSize + 1] = 2.0f;
+  expected[kCols] = 1.0f;
+  expected[kCols + 1] = 0.5f;
+  expected[kCols + kBlockSize] = -0.25f;
+  expected[kCols + kBlockSize + 1] = -2.0f;
+  expected[2 * kCols] = -1.0f;
+  expected[2 * kCols + 1] = 1.75f;
+  expected[2 * kCols + kBlockSize] = -12.0f;
+  expected[2 * kCols + kBlockSize + 1] = 8.0f;
+  auto expect_lookup = [&] {
+    float* output = interpreter.typed_output_tensor<float>(0);
+    std::fill_n(output, kOutputSize, 99.0f);
+    ASSERT_EQ(interpreter.Invoke(), kTfLiteOk);
+    EXPECT_THAT(std::vector<float>(output, output + kOutputSize),
+                ElementsAreArray(expected));
+  };
+  ASSERT_NO_FATAL_FAILURE(expect_lookup());
+  ASSERT_NO_FATAL_FAILURE(expect_lookup());
+
+  // Replace one index with a row on a different page of the same mapping.
+  indices[0] = kNewRow;
+  expected[0] = 4.0f;
+  expected[1] = 10.0f;
+  expected[kBlockSize] = 1.0f;
+  expected[kBlockSize + 1] = 1.5f;
+  ASSERT_NO_FATAL_FAILURE(expect_lookup());
 }
 #endif
 
