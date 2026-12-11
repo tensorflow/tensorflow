@@ -29,6 +29,7 @@ py_library(
         "free_vars_detect.py",
     ],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow/python/autograph/pyct:anno",
         "//tensorflow/python/autograph/pyct:inspect_utils",
@@ -104,6 +105,7 @@ py_library(
     name = "restore_captures",
     srcs = ["restore_captures.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = ["//tensorflow:internal"],
     deps = [
         "//tensorflow/core/function/polymorphism:function_type",

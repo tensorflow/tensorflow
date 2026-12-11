@@ -203,7 +203,7 @@ cc_library(
     hdrs = ["fusion_emitter.h"],
     visibility = [
         "//xla/backends/gpu/codegen:__subpackages__",
-        "//xla/backends/gpu/cost_model:__subpackages__",
+        "//xla/backends/gpu/hlo/analysis/cost_model:__subpackages__",
         "//xla/backends/gpu/hlo/transforms:__subpackages__",
         "//xla/backends/gpu/thunk_emitter:__subpackages__",
         "//xla/service/gpu:__subpackages__",
@@ -259,7 +259,7 @@ cc_library(
     hdrs = ["fusions.h"],
     visibility = [
         "//xla/backends/gpu/codegen:__subpackages__",
-        "//xla/backends/gpu/cost_model:__subpackages__",
+        "//xla/backends/gpu/hlo/analysis/cost_model:__subpackages__",
         "//xla/backends/gpu/hlo/transforms:__subpackages__",
         "//xla/backends/gpu/thunk_emitter:__subpackages__",
         "//xla/service/gpu:__subpackages__",

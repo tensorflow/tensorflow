@@ -35,7 +35,7 @@ limitations under the License.
 #include "absl/strings/str_split.h"
 #include "absl/strings/string_view.h"
 #include "absl/strings/substitute.h"
-#include "xla/backends/gpu/cost_model/hlo_op_profile.pb.h"
+#include "xla/backends/gpu/hlo/analysis/cost_model/hlo_op_profile.pb.h"
 #include "xla/primitive_util.h"
 #include "xla/tools/collective_perf_table_gen.h"
 #include "xla/tsl/util/command_line_flags.h"

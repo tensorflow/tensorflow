@@ -26,6 +26,7 @@ py_library(
         "__init__.py",
     ],
     strict_deps = True,
+    type_checking = False,
     visibility = ["//visibility:public"],
     deps = [
         "//tensorflow/python/autograph/core:converter",

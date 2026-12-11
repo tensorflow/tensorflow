@@ -25,6 +25,7 @@ py_library(
     name = "directives",
     srcs = ["directives.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = ["//tensorflow:__subpackages__"],
     deps = [
         "//tensorflow/python/util:tf_export",
@@ -35,6 +36,7 @@ py_library(
     name = "special_functions",
     srcs = ["special_functions.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = ["//tensorflow:__subpackages__"],
     deps = [
         "//tensorflow/python/autograph/operators:data_structures",

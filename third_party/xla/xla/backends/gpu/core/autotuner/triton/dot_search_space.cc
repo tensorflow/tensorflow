@@ -30,7 +30,7 @@ limitations under the License.
 #include "llvm/ADT/STLExtras.h"
 #include "google/protobuf/repeated_field.h"
 #include "xla/backends/gpu/codegen/triton/tma_utils.h"
-#include "xla/backends/gpu/cost_model/gpu_performance_model_base.h"
+#include "xla/backends/gpu/hlo/analysis/cost_model/gpu_performance_model_base.h"
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_opcode.h"

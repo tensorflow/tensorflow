@@ -25,6 +25,7 @@ py_library(
     name = "api",
     srcs = ["api.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = ["//tensorflow:__subpackages__"],
     deps = [
         ":conversion",
@@ -73,6 +74,7 @@ py_library(
     name = "conversion",
     srcs = ["conversion.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = ["//visibility:private"],
     deps = [
         "//tensorflow/python/autograph/core:config",

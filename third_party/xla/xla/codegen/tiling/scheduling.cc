@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <algorithm>
 #include <cstdint>
+#include <limits>
 #include <numeric>
 #include <optional>
 #include <set>
@@ -638,6 +639,63 @@ absl::StatusOr<Schedule> GetScheduleForTileId(
   return schedule;
 }
 
+absl::Status ValidateNumPidsOptions(const BlockRangeScheduleOptions& options) {
+  if (options.num_pids <= 0 || options.num_groups <= 0 ||
+      options.start_block < 0) {
+    return absl::InvalidArgumentError(absl::StrFormat(
+        "Expected positive num_pids/num_groups and non-negative start_block, "
+        "got num_pids=%d, num_groups=%d, start_block=%d.",
+        options.num_pids, options.num_groups, options.start_block));
+  }
+  if (options.num_pids % options.num_groups != 0) {
+    return absl::InvalidArgumentError(
+        absl::StrFormat("num_pids (%d) must be divisible by num_groups (%d).",
+                        options.num_pids, options.num_groups));
+  }
+  const int64_t pids_per_group = options.num_pids / options.num_groups;
+  if (options.start_block >= pids_per_group) {
+    return absl::InvalidArgumentError(absl::StrFormat(
+        "start_block (%d) must be less than pids_per_group (%d).",
+        options.start_block, pids_per_group));
+  }
+  return absl::OkStatus();
+}
+
+struct BlockTileRange {
+  SymbolicExpr first_tile;
+  SymbolicExpr num_tiles;
+  int32_t max_tiles;
+};
+
+// Example: 10 tiles, 4 blocks, start 1 -> blocks 1,2 get 3 tiles; 3,0 get 2.
+absl::StatusOr<BlockTileRange> BalanceTilesInGroup(SymbolicExpr index_in_group,
+                                                   int64_t pids_per_group,
+                                                   int64_t tiles_per_group,
+                                                   int64_t start_block,
+                                                   mlir::MLIRContext* ctx) {
+  const int64_t q = tiles_per_group / pids_per_group;
+  const int64_t rem = tiles_per_group % pids_per_group;
+  const int64_t max_tiles = q + (rem > 0 ? 1 : 0);
+  if (max_tiles > std::numeric_limits<int32_t>::max()) {
+    return absl::InvalidArgumentError(
+        absl::StrFormat("Tiles per pid (%d) exceeds INT32_MAX.", max_tiles));
+  }
+  // Adding (pids_per_group - start_block) keeps the dividend non-negative.
+  SymbolicExpr rotated =
+      start_block == 0
+          ? index_in_group
+          : (index_in_group + (pids_per_group - start_block)) % pids_per_group;
+  SymbolicExpr first_tile =
+      rem == 0 ? rotated * q : rotated * q + rotated.min(rem);
+  SymbolicExpr num_tiles =
+      rem == 0 ? CreateSymbolicConstant(q, ctx)
+               : CreateSymbolicConstant(q, ctx) +
+                     (CreateSymbolicConstant(rem, ctx) - rotated).max(0).min(1);
+  return BlockTileRange{.first_tile = first_tile,
+                        .num_tiles = num_tiles,
+                        .max_tiles = static_cast<int32_t>(max_tiles)};
+}
+
 }  // namespace
 
 absl::StatusOr<Schedule> GetSchedule(
@@ -655,6 +713,8 @@ absl::StatusOr<Schedule> GetSchedule(
   SymbolicExpr end =
       ((program_id + 1) * num_tiles_per_pid).min(schedule.num_tiles);
   schedule.first_tile_for_pid_expr = first_tile;
+  schedule.first_tile_in_group_expr = first_tile;
+  schedule.tiles_per_group = schedule.num_tiles;
   schedule.num_tiles_for_pid_expr = (end - first_tile).max(0);
   return schedule;
 }
@@ -662,20 +722,8 @@ absl::StatusOr<Schedule> GetSchedule(
 absl::StatusOr<Schedule> GetScheduleForNumPids(
     const TiledHloComputation& tiled_computation,
     const BlockRangeScheduleOptions& options) {
-  if (options.num_pids <= 0 || options.num_tiles_per_pid <= 0 ||
-      options.num_preceding_tiles < 0 || options.num_groups <= 0) {
-    return absl::InvalidArgumentError(absl::StrFormat(
-        "Expected positive num_pids/num_tiles_per_pid/num_groups and "
-        "non-negative num_preceding_tiles, got num_pids=%d, "
-        "num_tiles_per_pid=%d, num_preceding_tiles=%d, num_groups=%d.",
-        options.num_pids, options.num_tiles_per_pid,
-        options.num_preceding_tiles, options.num_groups));
-  }
-  if (options.num_pids % options.num_groups != 0) {
-    return absl::InvalidArgumentError(
-        absl::StrFormat("num_pids (%d) must be divisible by num_groups (%d).",
-                        options.num_pids, options.num_groups));
-  }
+  ABSL_RETURN_IF_ERROR(ValidateNumPidsOptions(options));
+  const int64_t pids_per_group = options.num_pids / options.num_groups;
   mlir::MLIRContext* ctx = tiled_computation.GetMLIRContext();
   SymbolicExpr local_pid = CreateDimExpr(0, ctx);
   // Build the schedule in terms of a single tile index `d0` first, then
@@ -687,42 +735,29 @@ absl::StatusOr<Schedule> GetScheduleForNumPids(
         absl::StrFormat("num_tiles (%d) must be divisible by num_groups (%d).",
                         schedule.num_tiles, options.num_groups));
   }
-  const int32_t pids_per_group = options.num_pids / options.num_groups;
   const int64_t tiles_per_group = schedule.num_tiles / options.num_groups;
-  const int64_t group_capacity =
-      int64_t{pids_per_group} * options.num_tiles_per_pid;
-  if (tiles_per_group > group_capacity - options.num_preceding_tiles) {
-    return absl::InvalidArgumentError(absl::StrFormat(
-        "Tiles do not fit: %d preceding + %d tiles is more than %d blocks "
-        "x %d tiles per block.",
-        options.num_preceding_tiles, tiles_per_group, pids_per_group,
-        options.num_tiles_per_pid));
-  }
   SymbolicExpr index_in_group =
       options.num_groups == 1 ? local_pid : local_pid % pids_per_group;
-  SymbolicExpr group_tile_start = index_in_group * options.num_tiles_per_pid;
-  if (options.num_preceding_tiles > 0) {
-    group_tile_start = (group_tile_start - options.num_preceding_tiles).max(0);
-  }
-  SymbolicExpr group_tile_end =
-      ((index_in_group + 1) * options.num_tiles_per_pid -
-       options.num_preceding_tiles)
-          .min(tiles_per_group);
-  SymbolicExpr first_tile = group_tile_start;
-  if (options.num_groups > 1) {
-    first_tile =
-        local_pid.floorDiv(pids_per_group) * tiles_per_group + group_tile_start;
-  }
-  SymbolicExpr global_tile_id = options.num_tiles_per_pid > 1
-                                    ? first_tile + CreateDimExpr(1, ctx)
-                                    : first_tile;
+  ABSL_ASSIGN_OR_RETURN(
+      BlockTileRange range,
+      BalanceTilesInGroup(index_in_group, pids_per_group, tiles_per_group,
+                          options.start_block, ctx));
+  SymbolicExpr first_tile =
+      options.num_groups > 1
+          ? local_pid.floorDiv(pids_per_group) * tiles_per_group +
+                range.first_tile
+          : range.first_tile;
+  SymbolicExpr global_tile_id =
+      range.max_tiles > 1 ? first_tile + CreateDimExpr(1, ctx) : first_tile;
   for (auto& [dim_id, expr] : schedule.dim_id_to_pid_expr) {
     expr = expr.ReplaceVariables({global_tile_id});
   }
   schedule.num_pids = options.num_pids;
-  schedule.num_tiles_per_pid = options.num_tiles_per_pid;
+  schedule.num_tiles_per_pid = range.max_tiles;
   schedule.first_tile_for_pid_expr = first_tile;
-  schedule.num_tiles_for_pid_expr = (group_tile_end - group_tile_start).max(0);
+  schedule.first_tile_in_group_expr = range.first_tile;
+  schedule.tiles_per_group = tiles_per_group;
+  schedule.num_tiles_for_pid_expr = range.num_tiles;
   return schedule;
 }
 
