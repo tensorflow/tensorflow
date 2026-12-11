@@ -353,9 +353,9 @@ TYPED_TEST(DotOperationTest_F16F32F64CF64, FusedDot) {
       {{1.0f, 2.0f, 3.0f, 4.0f}, {-1.0f, -2.0f, -3.0f, -4.0f}});
   Literal rhs_handle =
       LiteralUtil::CreateR2FromArray2D<T>({{1.0f}, {2.0f}, {3.0f}, {4.0f}});
-  if (std::is_same<Eigen::half, T>::value) {
+  if (std::is_same_v<Eigen::half, T>) {
     this->error_spec_ = ErrorSpec{0.001, 0.003};
-  } else if (std::is_same<float, T>::value) {
+  } else if (std::is_same_v<float, T>) {
     this->error_spec_ = ErrorSpec{0.001, 0.002};
   }
 
@@ -837,7 +837,7 @@ TYPED_TEST(DotOperationTestForBatchMatMul, Types) {
       {{{{1.0f, 2.0f}, {3.0f, 4.0f}}, {{5.0f, 6.0f}, {7.0f, 8.0f}}},
        {{{11.0f, 22.0f}, {33.0f, 44.0f}}, {{55.0f, 66.0f}, {77.0f, 88.0f}}}});
 
-  if (std::is_same<Eigen::half, T>::value) {
+  if (std::is_same_v<Eigen::half, T>) {
     this->error_spec_ = ErrorSpec{0.0001, 1e-3};
   }
   this->template ComputeAndCompareR4<T>(
