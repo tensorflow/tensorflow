@@ -257,6 +257,13 @@ class AlgebraicSimplifierVisitor : public DfsHloRewriteVisitor {
     return ShapeUtil::ReshapeIsBitcast(from_shape, to_shape);
   }
 
+  // Platform-dependent hook to determine if `outer` (`reshape(inner)`) may be
+  // merged with `inner` (`reshape(x)`) into `reshape(x)`.
+  virtual bool CanMergeReshapes(const HloInstruction* outer,
+                                const HloInstruction* inner) const {
+    return true;
+  }
+
   // Platform-dependent hook to determine if convolution `conv` is lowerable.
   virtual bool ConvIsLowerable(HloInstruction* conv) const { return true; }
 
