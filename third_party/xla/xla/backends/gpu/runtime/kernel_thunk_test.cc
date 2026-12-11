@@ -213,7 +213,6 @@ TEST(KernelThunkTest, ToProto) {
             thread_counts_per_block { coordinates { x: 256 y: 255 z: 254 } }
             cluster_dims { coordinates { x: 8 y: 7 z: 6 } }
           }
-          cluster_dim { coordinates { x: 8 y: 7 z: 6 } }
           shmem_bytes: 1024
           use_pdl: true
           tma_metadata {

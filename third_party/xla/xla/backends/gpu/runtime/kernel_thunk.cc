@@ -96,12 +96,6 @@ absl::StatusOr<ThunkProto> KernelThunk::ToProto() const {
   }
   kernel_proto->set_kernel_name(kernel_name_);
   *kernel_proto->mutable_launch_dimensions() = launch_dimensions_.ToProto();
-  // Forward-compatibility dual-write for runtimes up to 2 weeks older.
-  // TODO(akuegel): Remove after December 3, 2026.
-  if (launch_dimensions_.cluster_dims().has_value()) {
-    *kernel_proto->mutable_cluster_dim() =
-        launch_dimensions_.cluster_dims()->ToProto();
-  }
   kernel_proto->set_shmem_bytes(shmem_bytes_);
   kernel_proto->set_use_pdl(use_pdl_);
   *kernel_proto->mutable_tma_metadata() = tma_metadata_.ToProto();

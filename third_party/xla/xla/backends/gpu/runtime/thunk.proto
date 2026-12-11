@@ -103,7 +103,7 @@ message KernelThunkProto {
   // Deprecated: cluster dimensions are now stored in
   // LaunchDimensionsProto.cluster_dims. Kept for AOT compatibility; can be
   // removed and reserved in June 2027.
-  optional stream_executor.ClusterDimProto cluster_dim = 5;
+  optional stream_executor.ClusterDimProto cluster_dim = 5 [deprecated = true];
   int64 shmem_bytes = 6;
   optional stream_executor.gpu.TmaMetadataProto tma_metadata = 7;
   repeated int64 zeroed_output_buffer_indices = 9;
