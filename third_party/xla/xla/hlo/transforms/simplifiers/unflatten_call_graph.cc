@@ -30,6 +30,7 @@ limitations under the License.
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
+#include "absl/types/span.h"
 #include "highwayhash/arch_specific.h"
 #include "highwayhash/hh_types.h"
 #include "highwayhash/highwayhash.h"
@@ -51,6 +52,7 @@ UnflattenCallGraph::HloCalls UnflattenCallGraph::CollectHloCalls(
   std::unique_ptr<CallGraph> call_graph =
       CallGraph::Build(module, execution_threads);
   HloCalls calls;
+  absl::flat_hash_set<const HloComputation*> seen_targets;
   absl::flat_hash_map<uint64_t, uint64_t> count_num_instructions,
       count_num_params;
 
@@ -59,9 +61,10 @@ UnflattenCallGraph::HloCalls UnflattenCallGraph::CollectHloCalls(
       if (callsite.instruction()->opcode() == HloOpcode::kCall &&
           (!should_unflatten_call_ ||
            should_unflatten_call_(callsite.instruction()))) {
-        calls.call_sites.insert(callsite.instruction());
+        calls.call_sites.push_back(callsite.instruction());
         HloComputation* target = callsite.instruction()->to_apply();
-        if (calls.targets.insert(target).second) {
+        if (seen_targets.insert(target).second) {
+          calls.targets.push_back(target);
           ++count_num_instructions[target->instruction_count()];
           ++count_num_params[target->num_parameters()];
         }
@@ -72,23 +75,20 @@ UnflattenCallGraph::HloCalls UnflattenCallGraph::CollectHloCalls(
   // Remove computations that cannot be duplicates: if a computation is unique
   // in terms of instruction count or parameter count it implies it cannot be
   // identical to any other computation.
-  for (auto it = calls.call_sites.begin(), end = calls.call_sites.end();
-       it != end;) {
-    // `erase()` will invalidate `it`, so advance `it` first.
-    auto copy_it = it++;
-    HloComputation* computation = (*copy_it)->to_apply();
-    if (count_num_instructions[computation->instruction_count()] == 1 ||
-        count_num_params[computation->num_parameters()] == 1) {
-      calls.targets.erase(computation);
-      calls.call_sites.erase(copy_it);
-    }
-  }
+  auto is_unique = [&](const HloComputation* computation) {
+    return count_num_instructions[computation->instruction_count()] == 1 ||
+           count_num_params[computation->num_parameters()] == 1;
+  };
+  std::erase_if(calls.targets, is_unique);
+  std::erase_if(calls.call_sites, [&](const HloInstruction* call_site) {
+    return is_unique(call_site->to_apply());
+  });
   return calls;
 }
 
 absl::StatusOr<std::vector<UnflattenCallGraph::ComputationHashResult>>
 UnflattenCallGraph::HashComputations(
-    const absl::flat_hash_set<HloComputation*>& called_computations) {
+    absl::Span<HloComputation* const> called_computations) {
   auto hash_computation =
       [&](HloComputation* computation) -> ComputationHashResult {
     // Secret key used for hashing. Since we're not worried about attackers,

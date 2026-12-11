@@ -794,5 +794,58 @@ TEST_F(UnflattenCallGraphTest, DifferentTupleConstantsNotMerged) {
             FindInstruction(module.get(), "call.1")->to_apply());
 }
 
+TEST_F(UnflattenCallGraphTest, DeterministicCanonicalSelection) {
+  const std::string hlo_string = R"(
+  HloModule DeterministicCanonicalSelection
+
+  %dup_0 (x: f32[]) -> f32[] {
+    %x = f32[] parameter(0)
+    ROOT %neg = f32[] negate(%x)
+  }
+
+  %dup_1 (x: f32[]) -> f32[] {
+    %x = f32[] parameter(0)
+    ROOT %neg = f32[] negate(%x)
+  }
+
+  %dup_2 (x: f32[]) -> f32[] {
+    %x = f32[] parameter(0)
+    ROOT %neg = f32[] negate(%x)
+  }
+
+  %dup_3 (x: f32[]) -> f32[] {
+    %x = f32[] parameter(0)
+    ROOT %neg = f32[] negate(%x)
+  }
+
+  ENTRY %main (a: f32[]) -> (f32[], f32[], f32[], f32[]) {
+    %a = f32[] parameter(0)
+    %call.0 = f32[] call(%a), to_apply=%dup_0
+    %call.1 = f32[] call(%a), to_apply=%dup_1
+    %call.2 = f32[] call(%a), to_apply=%dup_2
+    %call.3 = f32[] call(%a), to_apply=%dup_3
+    ROOT %t = (f32[], f32[], f32[], f32[]) tuple(%call.0, %call.1, %call.2, %call.3)
+  }
+  )";
+
+  std::string expected_hlo;
+  for (int i = 0; i < 20; ++i) {
+    TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                            ParseAndReturnVerifiedModule(hlo_string));
+    TF_ASSERT_OK_AND_ASSIGN(bool changed, RunUnflattenCallGraph(module.get()));
+    ASSERT_TRUE(changed);
+    ASSERT_EQ(module->computation_count(), 2);
+    EXPECT_NE(FindComputation(module.get(), "dup_0"), nullptr);
+    EXPECT_EQ(FindComputation(module.get(), "dup_1"), nullptr);
+    EXPECT_EQ(FindComputation(module.get(), "dup_2"), nullptr);
+    EXPECT_EQ(FindComputation(module.get(), "dup_3"), nullptr);
+    if (i == 0) {
+      expected_hlo = module->ToString();
+    } else {
+      EXPECT_EQ(module->ToString(), expected_hlo);
+    }
+  }
+}
+
 }  // namespace
 }  // namespace xla

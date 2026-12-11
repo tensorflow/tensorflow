@@ -27,6 +27,7 @@ limitations under the License.
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
+#include "absl/types/span.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_module.h"
@@ -63,8 +64,8 @@ class UnflattenCallGraph : public HloModulePass {
   // Struct to hold all call instructions and called computations in a module.
   struct HloCalls {
     // All callsites are guaranteed to be `kCall` instructions.
-    absl::flat_hash_set<HloInstruction*> call_sites;
-    absl::flat_hash_set<HloComputation*> targets;
+    std::vector<HloInstruction*> call_sites;
+    std::vector<HloComputation*> targets;
   };
 
   // Iterates through all instructions in the module's computations and
@@ -94,7 +95,7 @@ class UnflattenCallGraph : public HloModulePass {
   // Hashes computations to produce a fingerprint and hash value.
   // Uses canonical HLO text without IDs for stable, content-based hashing.
   absl::StatusOr<std::vector<ComputationHashResult>> HashComputations(
-      const absl::flat_hash_set<HloComputation*>& called_computations);
+      absl::Span<HloComputation* const> called_computations);
 
   // Verifies that computations with the same hash are identical to prevent
   // incorrect merging due to hash collisions, using progressively more
