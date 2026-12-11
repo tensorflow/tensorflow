@@ -109,6 +109,7 @@ py_test(
         "no_mac",  # b/291933687
         "no_windows",  # b/291001524
     ],
+    type_checking = False,
     deps = [
         ":chunk_proto_py",
         ":split",
@@ -149,6 +150,7 @@ py_test(
         "no_mac",  # b/291933687
         "no_windows",  # b/291001524
     ],
+    type_checking = False,
     deps = [
         ":chunk_proto_py",
         ":constants",
@@ -172,6 +174,7 @@ py_test(
     name = "util_test",
     srcs = ["util_test.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":util",
         #internal proto upb dep

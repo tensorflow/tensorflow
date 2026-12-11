@@ -49,6 +49,7 @@ py_test(
         "no_mac",  # b/291933687
         "no_windows",  # b/291001524
     ],
+    type_checking = False,
     deps = [
         ":saved_model",
         ":test_util",
@@ -75,6 +76,7 @@ py_test(
     name = "test_util_test",
     srcs = ["test_util_test.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         #internal proto upb dep
         "//tensorflow/python/framework:dtypes",
