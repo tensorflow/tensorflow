@@ -853,6 +853,23 @@ class MakeCsvDatasetTest(test_base.DatasetTestBase, parameterized.TestCase):
 
     self.assertEqual(result, sorted(result))
 
+  @combinations.generate(test_base.default_test_combinations())
+  def testDuplicateSelectColumns(self):
+    column_names = ["col%d" % i for i in range(5)]
+    inputs = [[",".join(column_names), "0,1,2,3,4"]]
+    filenames = self._setup_files(inputs)
+    with self.assertRaisesRegex(
+        ValueError, r"contains duplicate columns: \{1\}"
+    ):
+      self._make_csv_dataset(
+          filenames,
+          batch_size=1,
+          column_defaults=[[0]],
+          column_names=column_names,
+          label_name=None,
+          select_columns=["col1", "col1"],
+      )
+
 
 if __name__ == "__main__":
   test.main()
