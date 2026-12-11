@@ -820,7 +820,7 @@ std::string FilenameFor(int unique_id, string_view module_name,
     return FilenameFor(unique_id, "", prefix, suffix);
   }
 
-  return filename;
+  return SanitizeFileName(std::move(filename));
 }
 
 std::string FilenameFor(const HloModule& module, string_view prefix,

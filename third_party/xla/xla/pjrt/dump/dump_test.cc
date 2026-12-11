@@ -123,6 +123,65 @@ TEST(DumpTest, GetDumpSubdirPathEmptyPath) {
   EXPECT_EQ(dump_subdir, "");
 }
 
+TEST(DumpTest, GetDumpSubdirPathSanitizesModuleName) {
+  const std::string outer_dir = tsl::io::JoinPath(
+      tsl::testing::TmpDir(),
+      absl::StrCat("sanitize_subdir_", absl::ToUnixMillis(absl::Now())));
+  const std::string dump_root = tsl::io::JoinPath(outer_dir, "nested", "dumps");
+  TF_ASSERT_OK(tsl::Env::Default()->RecursivelyCreateDir(dump_root));
+
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::string dump_subdir,
+      pjrt::GetDumpSubdirPath(dump_root, "/../../evil_subdir", 0));
+  EXPECT_EQ(tsl::io::Dirname(dump_subdir), dump_root);
+  EXPECT_THAT(tsl::Env::Default()->IsDirectory(dump_subdir), IsOk());
+  EXPECT_FALSE(tsl::Env::Default()
+                   ->IsDirectory(tsl::io::JoinPath(outer_dir, "evil_subdir"))
+                   .ok());
+}
+
+TEST(DumpTest, DumpCompileInputsSanitizesModuleName) {
+  const std::string outer_dir = tsl::io::JoinPath(
+      tsl::testing::TmpDir(),
+      absl::StrCat("compile_dump_sanitize_", absl::ToUnixMillis(absl::Now())));
+  const std::string dump_root = tsl::io::JoinPath(outer_dir, "nested", "dumps");
+  TF_ASSERT_OK(tsl::Env::Default()->RecursivelyCreateDir(dump_root));
+
+  xla::CompileOptions compile_options;
+  mlir::MLIRContext context;
+  mlir::OpBuilder builder(&context);
+  mlir::OwningOpRef<mlir::ModuleOp> module =
+      xla::llvm_ir::CreateMlirModuleOp(builder.getUnknownLoc());
+  module->setName("/../../evil_compile_dump");
+  auto topology = std::make_unique<TestTopology>();
+
+  compile_options.executable_build_options.mutable_debug_options()
+      ->set_xla_dump_to(dump_root);
+
+  TF_ASSERT_OK(pjrt::DumpCompileInputs(dump_root, compile_options, *module,
+                                       *topology, 0));
+
+  EXPECT_FALSE(
+      tsl::Env::Default()
+          ->IsDirectory(tsl::io::JoinPath(outer_dir, "evil_compile_dump"))
+          .ok());
+
+  std::vector<std::string> files;
+  TF_ASSERT_OK(tsl::Env::Default()->GetMatchingPaths(
+      tsl::io::JoinPath(dump_root, "*"), &files));
+  ASSERT_EQ(files.size(), 1);
+  EXPECT_EQ(tsl::io::Dirname(files[0]), dump_root);
+  EXPECT_THAT(tsl::Env::Default()->IsDirectory(files[0]), IsOk());
+
+  std::vector<std::string> dump_files;
+  TF_ASSERT_OK(tsl::Env::Default()->GetMatchingPaths(
+      tsl::io::JoinPath(files[0], "*"), &dump_files));
+  EXPECT_THAT(dump_files, testing::UnorderedElementsAre(
+                              HasSubstr("module.mlir"),
+                              HasSubstr("compile_options.textproto"),
+                              HasSubstr("topology.textproto")));
+}
+
 TEST(DumpTest, DumpCompileInputs) {
   const std::string temp_test_dir = tsl::testing::TmpDir();
   const std::string temp_test_subdir =
