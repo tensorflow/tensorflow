@@ -49,6 +49,7 @@ py_library(
     ],
     srcs_version = "PY3",
     strict_deps = False,
+    type_checking = False,
     deps = [
         "//tensorflow/python/checkpoint:graph_view",
         "//tensorflow/python/eager:def_function",

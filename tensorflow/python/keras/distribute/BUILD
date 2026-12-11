@@ -45,6 +45,7 @@ py_library(
     ],
     srcs_version = "PY3",
     strict_deps = False,
+    type_checking = False,
     deps = [
         ":distribute_coordinator_utils",
         "//tensorflow/python/data",
@@ -79,6 +80,7 @@ py_library(
     srcs = ["optimizer_combinations.py"],
     srcs_version = "PY3",
     strict_deps = False,
+    type_checking = False,
     deps = [
         "//tensorflow/python/distribute:combinations",
         "//tensorflow/python/distribute:strategy_combinations",
@@ -94,6 +96,7 @@ py_library(
     ],
     srcs_version = "PY3",
     strict_deps = False,
+    type_checking = False,
     deps = [
         ":distributed_file_utils",
         "//tensorflow/python/checkpoint",
@@ -115,6 +118,7 @@ py_library(
     ],
     srcs_version = "PY3",
     strict_deps = False,
+    type_checking = False,
     deps = [
         "//tensorflow/python/distribute:distribute_lib",
         "//tensorflow/python/lib/io:file_io",
@@ -128,6 +132,7 @@ py_library(
     ],
     srcs_version = "PY3",
     strict_deps = False,
+    type_checking = False,
     deps = [
         "//tensorflow/core:protos_all_py",
         "//tensorflow/python/client:session",

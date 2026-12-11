@@ -49,6 +49,7 @@ py_library(
     ],
     srcs_version = "PY3",
     strict_deps = False,
+    type_checking = False,
     deps = [
         ":advanced_activations",
         ":convolutional",
@@ -70,6 +71,7 @@ py_library(
     srcs = ["advanced_activations.py"],
     srcs_version = "PY3",
     strict_deps = False,
+    type_checking = False,
     deps = [
         "//tensorflow/python/keras:backend",
         "//tensorflow/python/keras:base_layer",
@@ -88,6 +90,7 @@ py_library(
     srcs = ["convolutional.py"],
     srcs_version = "PY3",
     strict_deps = False,
+    type_checking = False,
     deps = [
         ":pooling",
         "//tensorflow/python/eager:context",
@@ -113,6 +116,7 @@ py_library(
     srcs = ["convolutional_recurrent.py"],
     srcs_version = "PY3",
     strict_deps = False,
+    type_checking = False,
     deps = [
         ":recurrent",
         "//tensorflow/python/keras:activations",
@@ -136,6 +140,7 @@ py_library(
     srcs = ["core.py"],
     srcs_version = "PY3",
     strict_deps = False,
+    type_checking = False,
     deps = [
         "//tensorflow/python/eager:backprop",
         "//tensorflow/python/eager:context",
@@ -177,6 +182,7 @@ py_library(
     srcs = ["dense_attention.py"],
     srcs_version = "PY3",
     strict_deps = False,
+    type_checking = False,
     deps = [
         "//tensorflow/python/framework:dtypes",
         "//tensorflow/python/framework:ops",
@@ -198,6 +204,7 @@ py_library(
     srcs = ["embeddings.py"],
     srcs_version = "PY3",
     strict_deps = False,
+    type_checking = False,
     deps = [
         "//tensorflow/python/eager:context",
         "//tensorflow/python/framework:ops",
@@ -218,6 +225,7 @@ py_library(
     srcs = ["merge.py"],
     srcs_version = "PY3",
     strict_deps = False,
+    type_checking = False,
     deps = [
         "//tensorflow/python/keras:backend",
         "//tensorflow/python/keras:base_layer",
@@ -234,6 +242,7 @@ py_library(
     srcs = ["pooling.py"],
     srcs_version = "PY3",
     strict_deps = False,
+    type_checking = False,
     deps = [
         "//tensorflow/python/framework:tensor_shape",
         "//tensorflow/python/keras:backend",
@@ -252,6 +261,7 @@ py_library(
     srcs = ["recurrent.py"],
     srcs_version = "PY3",
     strict_deps = False,
+    type_checking = False,
     deps = [
         "//tensorflow/python/distribute:distribute_lib",
         "//tensorflow/python/eager:context",
@@ -285,6 +295,7 @@ py_library(
     srcs = ["rnn_cell_wrapper_v2.py"],
     srcs_version = "PY3",
     strict_deps = False,
+    type_checking = False,
     deps = [
         ":recurrent",
         "//tensorflow/python/keras/layers/legacy_rnn:rnn_cell_wrapper_impl",

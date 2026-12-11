@@ -42,6 +42,7 @@ py_library(
         "__init__.py",
     ],
     strict_deps = False,
+    type_checking = False,
     deps = [
         ":all_utils",
     ],
@@ -53,6 +54,7 @@ py_library(
         "all_utils.py",
     ],
     strict_deps = False,
+    type_checking = False,
     deps = [
         ":control_flow_util",
         ":engine_utils",
@@ -67,6 +69,7 @@ py_library(
     name = "control_flow_util",
     srcs = ["control_flow_util.py"],
     strict_deps = False,
+    type_checking = False,
     deps = [],
 )
 
@@ -74,6 +77,7 @@ py_library(
     name = "data_utils",
     srcs = ["data_utils.py"],
     strict_deps = False,
+    type_checking = False,
     deps = [
         ":generic_utils",
         ":io_utils",
@@ -90,6 +94,7 @@ py_library(
         "losses_utils.py",
     ],
     strict_deps = False,
+    type_checking = False,
     deps = [
         ":data_utils",
         ":io_utils",
@@ -102,12 +107,14 @@ py_library(
     name = "io_utils",
     srcs = ["io_utils.py"],
     strict_deps = False,
+    type_checking = False,
 )
 
 py_library(
     name = "tf_utils",
     srcs = ["tf_utils.py"],
     strict_deps = False,
+    type_checking = False,
     deps = [
         ":object_identity",
         "//tensorflow/python/distribute/coordinator:cluster_coordinator",
@@ -129,6 +136,7 @@ py_library(
         "generic_utils.py",
     ],
     strict_deps = False,
+    type_checking = False,
     deps = [
         ":tf_contextlib",
         ":tf_inspect",
@@ -144,6 +152,7 @@ py_library(
         "mode_keys.py",
     ],
     strict_deps = False,
+    type_checking = False,
     deps = [
         "//tensorflow/python/saved_model/model_utils:mode_keys",
     ],
@@ -156,6 +165,7 @@ py_library(
         "layer_utils.py",
     ],
     strict_deps = False,
+    type_checking = False,
     deps = [
         ":engine_utils",
         "//tensorflow/python/keras:backend",
@@ -170,6 +180,7 @@ py_library(
         "metrics_utils.py",
     ],
     strict_deps = False,
+    type_checking = False,
     deps = [
         ":engine_utils",
         ":generic_utils",
@@ -199,6 +210,7 @@ py_library(
         "version_utils.py",
     ],
     strict_deps = False,
+    type_checking = False,
     deps = [
         "//tensorflow/python/framework:ops",
     ],
@@ -210,6 +222,7 @@ py_library(
         "np_utils.py",
     ],
     strict_deps = False,
+    type_checking = False,
     deps = [
         "//third_party/py/numpy",
     ],
@@ -219,6 +232,7 @@ py_library(
     name = "object_identity",
     srcs = ["object_identity.py"],
     strict_deps = False,
+    type_checking = False,
     deps = [],
 )
 
@@ -226,6 +240,7 @@ py_library(
     name = "tf_contextlib",
     srcs = ["tf_contextlib.py"],
     strict_deps = False,
+    type_checking = False,
     deps = [
         "//tensorflow/python/util:tf_decorator_py",
     ],
@@ -235,6 +250,7 @@ py_library(
     name = "tf_inspect",
     srcs = ["tf_inspect.py"],
     strict_deps = False,
+    type_checking = False,
     deps = [
         "//tensorflow/python/util:tf_decorator_py",
     ],
@@ -246,6 +262,7 @@ py_library(
         "vis_utils.py",
     ],
     strict_deps = False,
+    type_checking = False,
     deps = [
         "//tensorflow/python/util:nest",
     ],
@@ -257,6 +274,7 @@ py_library(
         "dataset_creator.py",
     ],
     strict_deps = False,
+    type_checking = False,
     deps = [
         "//tensorflow/python/types:data",
         "//tensorflow/python/util:tf_export",

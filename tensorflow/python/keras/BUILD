@@ -46,6 +46,7 @@ py_library(
     ],
     srcs_version = "PY3",
     strict_deps = False,
+    type_checking = False,
     deps = [
         ":backend",
         ":engine",
@@ -69,6 +70,7 @@ py_library(
     srcs = ["backend.py"],
     srcs_version = "PY3",
     strict_deps = False,
+    type_checking = False,
     deps = [
         ":backend_config",
         "//tensorflow/core:protos_all_py",
@@ -127,6 +129,7 @@ py_library(
     srcs = ["backend_config.py"],
     srcs_version = "PY3",
     strict_deps = False,
+    type_checking = False,
     deps = [
         "//tensorflow/python/util:dispatch",
         "//tensorflow/python/util:tf_export",
@@ -142,6 +145,7 @@ py_library(
     ],
     srcs_version = "PY3",
     strict_deps = False,
+    type_checking = False,
     deps = [
         "//tensorflow/python/keras/engine",
     ],
@@ -154,6 +158,7 @@ py_library(
     ],
     srcs_version = "PY3",
     strict_deps = False,
+    type_checking = False,
     deps = [
         ":backend",
         "//tensorflow/python/keras/layers:advanced_activations",
@@ -169,6 +174,7 @@ py_library(
     srcs = [],
     srcs_version = "PY3",
     strict_deps = False,
+    type_checking = False,
     deps = [
         "//tensorflow/python/keras/engine:base_layer",
     ],
@@ -181,6 +187,7 @@ py_library(
     ],
     srcs_version = "PY3",
     strict_deps = False,
+    type_checking = False,
     deps = [
         ":backend",
         "//tensorflow/python/framework:errors",
@@ -207,6 +214,7 @@ py_library(
     ],
     srcs_version = "PY3",
     strict_deps = False,
+    type_checking = False,
     deps = [
         ":testing_utils",
         "//tensorflow/python:tf2",
@@ -222,6 +230,7 @@ py_library(
     ],
     srcs_version = "PY3",
     strict_deps = False,
+    type_checking = False,
     deps = [
         ":backend",
         "//tensorflow/python/framework:errors",
@@ -239,6 +248,7 @@ py_library(
     ],
     srcs_version = "PY3",
     strict_deps = False,
+    type_checking = False,
     deps = [
         ":backend",
         "//tensorflow/python/keras/utils:engine_utils",
@@ -253,6 +263,7 @@ py_library(
     ],
     srcs_version = "PY3",
     strict_deps = False,
+    type_checking = False,
     deps = [
         ":backend",
         "//tensorflow/python/framework:tensor_conversion",
@@ -269,6 +280,7 @@ py_library(
     ],
     srcs_version = "PY3",
     strict_deps = False,
+    type_checking = False,
     deps = [
         ":activations",
         ":backend",
@@ -311,6 +323,7 @@ py_library(
     ],
     srcs_version = "PY3",
     strict_deps = False,
+    type_checking = False,
     deps = [
         ":backend",
         ":metrics",
@@ -334,6 +347,7 @@ py_library(
     ],
     srcs_version = "PY3",
     strict_deps = False,
+    type_checking = False,
     deps = [
         ":backend",
         "//tensorflow/python/keras/optimizer_v2",
@@ -350,6 +364,7 @@ py_library(
     ],
     srcs_version = "PY3",
     strict_deps = False,
+    type_checking = False,
     deps = [
         ":backend",
         "//tensorflow/python/keras/utils:engine_utils",
@@ -364,6 +379,7 @@ py_library(
 #     srcs = ["google/url_utils.py"],
 #     srcs_version = "PY3",
 #     strict_deps = False,
+#     type_checking = False,
 #     deps = ["//pyglib/contrib/google_ssl"],
 # )
 # copybara:uncomment_end
@@ -375,6 +391,7 @@ py_library(
     ],
     srcs_version = "PY3",
     strict_deps = False,
+    type_checking = False,
     deps = [
         ":backend",
         ":models",

@@ -38,6 +38,7 @@ py_library(
     srcs = ["rnn_cell_impl.py"],
     srcs_version = "PY3",
     strict_deps = False,
+    type_checking = False,
     deps = [
         ":rnn_cell_wrapper_impl",
         "//tensorflow/python/eager:context",
@@ -75,6 +76,7 @@ py_library(
     srcs = ["rnn_cell_wrapper_impl.py"],
     srcs_version = "PY3",
     strict_deps = False,
+    type_checking = False,
     deps = [
         "//tensorflow/python/framework:ops",
         "//tensorflow/python/framework:tensor_conversion",

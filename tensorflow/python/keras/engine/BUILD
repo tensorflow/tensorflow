@@ -56,6 +56,7 @@ py_library(
     ],
     srcs_version = "PY3",
     strict_deps = False,
+    type_checking = False,
     deps = [
         ":base_layer",
         ":base_preprocessing_layer",
@@ -121,6 +122,7 @@ py_library(
     srcs = ["base_layer_utils.py"],
     srcs_version = "PY3",
     strict_deps = False,
+    type_checking = False,
     deps = [
         "//tensorflow/python:tf2",
         "//tensorflow/python/distribute:distribute_lib",
@@ -148,6 +150,7 @@ py_library(
     ],
     srcs_version = "PY3",
     strict_deps = False,
+    type_checking = False,
     deps = [
         ":base_layer_utils",
         ":input_spec",
@@ -211,6 +214,7 @@ py_library(
     srcs = ["data_adapter.py"],
     srcs_version = "PY3",
     strict_deps = False,
+    type_checking = False,
     deps = [
         "//tensorflow/python/data/ops:dataset_ops",
         "//tensorflow/python/framework:tensor",
@@ -231,6 +235,7 @@ py_library(
     srcs = ["input_spec.py"],
     srcs_version = "PY3",
     strict_deps = False,
+    type_checking = False,
     deps = [
         "//tensorflow/python/framework:dtypes",
         "//tensorflow/python/framework:tensor_shape",
@@ -246,6 +251,7 @@ py_library(
     srcs = ["keras_tensor.py"],
     srcs_version = "PY3",
     strict_deps = False,
+    type_checking = False,
     deps = [
         "//tensorflow/python/framework:dtypes",
         "//tensorflow/python/framework:tensor",
@@ -262,6 +268,7 @@ py_library(
     ],
     srcs_version = "PY3",
     strict_deps = False,
+    type_checking = False,
     deps = [
         ":base_layer",
         "//tensorflow/python/data",
@@ -277,6 +284,7 @@ py_library(
     srcs = ["node.py"],
     srcs_version = "PY3",
     strict_deps = False,
+    type_checking = False,
     deps = [
         ":base_layer_utils",
         "//tensorflow/python/framework:ops",

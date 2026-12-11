@@ -54,6 +54,7 @@ py_library(
     ],
     srcs_version = "PY3",
     strict_deps = False,
+    type_checking = False,
     deps = [
         ":learning_rate_schedule",
         "//tensorflow/python/distribute:central_storage_strategy",
@@ -89,6 +90,7 @@ py_library(
     ],
     srcs_version = "PY3",
     strict_deps = False,
+    type_checking = False,
     deps = [
         "//tensorflow/python/framework:constant_op",
         "//tensorflow/python/framework:ops",
@@ -107,6 +109,7 @@ py_library(
     srcs = ["legacy_learning_rate_decay.py"],
     srcs_version = "PY3",
     strict_deps = False,
+    type_checking = False,
     deps = [
         ":learning_rate_schedule",
         "//tensorflow/python/eager:context",

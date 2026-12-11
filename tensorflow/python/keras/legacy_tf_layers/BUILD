@@ -42,6 +42,7 @@ py_library(
     ],
     srcs_version = "PY3",
     strict_deps = False,
+    type_checking = False,
     deps = [
         "//tensorflow/python/eager:context",
         "//tensorflow/python/framework:dtypes",
@@ -63,6 +64,7 @@ py_library(
     srcs = ["convolutional.py"],
     srcs_version = "PY3",
     strict_deps = False,
+    type_checking = False,
     deps = [
         ":layers_base",
         "//tensorflow/python/keras/layers",
@@ -76,6 +78,7 @@ py_library(
     srcs = ["core.py"],
     srcs_version = "PY3",
     strict_deps = False,
+    type_checking = False,
     deps = [
         ":layers_base",
         "//tensorflow/python/keras/layers",
@@ -89,6 +92,7 @@ py_library(
     srcs = ["pooling.py"],
     srcs_version = "PY3",
     strict_deps = False,
+    type_checking = False,
     deps = [
         ":layers_base",
         "//tensorflow/python/keras/layers",

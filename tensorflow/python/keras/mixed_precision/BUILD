@@ -41,6 +41,7 @@ py_library(
     srcs = ["__init__.py"],
     srcs_version = "PY3",
     strict_deps = False,
+    type_checking = False,
     deps = [
         ":get_layer_policy",
         ":loss_scale_optimizer",
@@ -55,6 +56,7 @@ py_library(
     ],
     srcs_version = "PY3",
     strict_deps = False,
+    type_checking = False,
     deps = [
         ":device_compatibility_check",
         "//tensorflow/python/framework:dtypes",
@@ -68,6 +70,7 @@ py_library(
     srcs = ["device_compatibility_check.py"],
     srcs_version = "PY3",
     strict_deps = False,
+    type_checking = False,
     deps = [
         "//tensorflow/python/framework:config",
     ],
@@ -78,6 +81,7 @@ py_library(
     srcs = ["get_layer_policy.py"],
     srcs_version = "PY3",
     strict_deps = False,
+    type_checking = False,
     deps = [
         "//tensorflow/python/keras/engine:base_layer",
     ],
@@ -90,6 +94,7 @@ py_library(
     ],
     srcs_version = "PY3",
     strict_deps = False,
+    type_checking = False,
     deps = [
         "//tensorflow/python/distribute:distribute_utils",
         "//tensorflow/python/distribute:ps_values",
@@ -111,6 +116,7 @@ py_library(
     srcs = ["loss_scale.py"],
     srcs_version = "PY3",
     strict_deps = False,
+    type_checking = False,
     deps = [
         "//tensorflow/python/keras/utils:generic_utils",
         "//tensorflow/python/training/experimental:loss_scale",
@@ -122,6 +128,7 @@ py_library(
     srcs = ["loss_scale_optimizer.py"],
     srcs_version = "PY3",
     strict_deps = False,
+    type_checking = False,
     deps = [
         ":loss_scale",
         "//tensorflow/python/distribute:collective_all_reduce_strategy",
@@ -143,6 +150,7 @@ py_library(
     srcs = ["test_util.py"],
     srcs_version = "PY3",
     strict_deps = False,
+    type_checking = False,
     deps = [
         "//tensorflow/python/framework:dtypes",
         "//tensorflow/python/framework:ops",
