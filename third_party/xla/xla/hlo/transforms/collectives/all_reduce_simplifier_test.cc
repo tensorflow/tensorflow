@@ -29,6 +29,7 @@ limitations under the License.
 #include "xla/hlo/testlib/test.h"
 #include "xla/service/hlo_module_config.h"
 #include "xla/service/pattern_matcher.h"
+#include "xla/xla_data.pb.h"
 
 namespace xla {
 namespace {
