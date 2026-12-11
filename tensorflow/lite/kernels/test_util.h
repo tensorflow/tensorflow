@@ -325,6 +325,23 @@ struct TensorData {
   std::vector<int> scale_shape;
 };
 
+// N-D blockwise quantization parameters (`BlockwiseQuantization` with a
+// `block_shape`, parsed as `kTfLiteBlockwiseQuantizationV2`) for
+// `SingleOpModel::AddConstBlockwiseInput()`. The scales and
+// the optional zero points are constant tensors shaped like the block grid (an
+// extent of 1 broadcasts along that axis), given as the raw bytes of
+// `scale_type` and `zero_point_type` values.
+struct BlockShapeQuantization {
+  std::vector<int> block_shape;
+  TensorType scale_type = TensorType_FLOAT32;
+  std::vector<int> scale_shape;
+  std::vector<uint8_t> scale_data;
+  // The zero points are 0 if `zero_point_shape` is empty.
+  TensorType zero_point_type = TensorType_INT32;
+  std::vector<int> zero_point_shape;
+  std::vector<uint8_t> zero_point_data;
+};
+
 class SingleOpResolver : public OpResolver {
  public:
   SingleOpResolver(const BuiltinOperator op, TfLiteRegistration* registration,
@@ -394,6 +411,14 @@ class SingleOpModel {
 
   // Add a TensorType input tensor and return its index.
   int AddInput(const TensorData& t);
+
+  // Adds a constant input of `type` and `shape`, holding `data` (raw bytes, so
+  // that sub-byte types are passed packed) quantized with N-D blockwise
+  // quantization. The scales and zero points are added as constant tensors
+  // right after the input. Returns the id of the input.
+  int AddConstBlockwiseInput(TensorType type, const std::vector<int>& shape,
+                             const std::vector<uint8_t>& data,
+                             const BlockShapeQuantization& quantization);
   int AddVariableInput(const TensorData& t);
 
   int AddIntermediate(TensorType type, const std::vector<float>& scale,
