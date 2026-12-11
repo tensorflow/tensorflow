@@ -144,6 +144,23 @@ class GroupByReducerTest(test_base.DatasetTestBase, parameterized.TestCase):
       dataset.apply(
           grouping.group_by_reducer(lambda _: np.int64(0), reducer))
 
+  @combinations.generate(test_base.default_test_combinations())
+  def testInvalidOutputClass(self):
+    sparse = sparse_tensor.SparseTensorValue(
+        indices=np.array([[0, 0]]),
+        values=np.array([1], dtype=np.int64),
+        dense_shape=np.array([1, 1]))
+    reducer = grouping.Reducer(
+        init_func=lambda x: np.int64(0),
+        reduce_func=lambda x, y: sparse,
+        finalize_func=lambda x: x)
+
+    dataset = dataset_ops.Dataset.range(10)
+    with self.assertRaisesRegex(
+        TypeError, "does not match the class of the reduce state"):
+      dataset.apply(
+          grouping.group_by_reducer(lambda _: np.int64(0), reducer))
+
   # TODO(b/78665031): Remove once non-scalar keys are supported.
   @combinations.generate(test_base.default_test_combinations())
   def testInvalidKeyShape(self):

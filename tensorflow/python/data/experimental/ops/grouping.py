@@ -327,7 +327,7 @@ class _GroupByReducerDataset(dataset_ops.UnaryDataset):
               f"Invalid `reducer`. The output class of the "
               f"`reducer.reduce_func` {wrapped_func.output_classes}, "
               f"does not match the class of the reduce state "
-              f"{self._state_classes}.")
+              f"{state_classes}.")
 
       # Extract and validate type information from the returned values.
       for new_state_type, state_type in zip(
