@@ -1682,6 +1682,7 @@ py_library(
     srcs = [
         "gradients_impl.py",
     ],
+    lazy_imports = True,
     strict_deps = True,
     type_checking = False,
     deps = [
