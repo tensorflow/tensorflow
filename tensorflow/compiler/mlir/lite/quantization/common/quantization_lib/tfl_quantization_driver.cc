@@ -1021,8 +1021,7 @@ bool QuantizationDriver::PropagateParamsAndReturnIfChanged() {
       // and TFL_ReshapeOp. And the output q-dq propagation for this Op is
       // performed in `PropagateTransposedPerAxisQuantDim` and
       // `PropagateReshapedPerAxisQuantDim` respectively.
-      if (qdq_conversion_mode_ != QDQConversionMode::kQDQNone &&
-          !scale_spec->required_same_quantized_axes_func()) {
+      if (!scale_spec->required_same_quantized_axes_func()) {
         if (HasPerAxisQuantizedOperand(op)) continue;
       }
 

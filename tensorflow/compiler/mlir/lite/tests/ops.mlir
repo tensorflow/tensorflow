@@ -360,6 +360,33 @@ func.func @testDequantizeF16(tensor<? x !quant.uniform<i8:f16, 0.1>>) -> tensor<
 
 // -----
 
+// CHECK-LABEL: testDequantizePerAxis
+func.func @testDequantizePerAxis(%arg0: tensor<2x3x!quant.uniform<i8:f32:1, {1.0,2.0,3.0}>>, %arg1: tensor<?x!quant.uniform<i8:f32:0, {1.0,2.0}>>) -> (tensor<2x3xf32>, tensor<?xf32>) {
+  // CHECK: "tfl.dequantize"(%arg0)
+  %0 = "tfl.dequantize"(%arg0) : (tensor<2x3x!quant.uniform<i8:f32:1, {1.0,2.0,3.0}>>) -> tensor<2x3xf32>
+  // CHECK: "tfl.dequantize"(%arg1)
+  %1 = "tfl.dequantize"(%arg1) : (tensor<?x!quant.uniform<i8:f32:0, {1.0,2.0}>>) -> tensor<?xf32>
+  func.return %0, %1 : tensor<2x3xf32>, tensor<?xf32>
+}
+
+// -----
+
+func.func @testDequantizePerAxisScalesMismatch(%arg0: tensor<8x!quant.uniform<i8:f32:0, {1.0,2.0}>>) -> tensor<8xf32> {
+  // expected-error @+1 {{'tfl.dequantize' op expects 2 scales and zero points to match dimension 0 of input}}
+  %0 = "tfl.dequantize"(%arg0) : (tensor<8x!quant.uniform<i8:f32:0, {1.0,2.0}>>) -> tensor<8xf32>
+  func.return %0 : tensor<8xf32>
+}
+
+// -----
+
+func.func @testDequantizePerAxisQuantizedDimensionOutOfRank(%arg0: tensor<2x!quant.uniform<i8:f32:1, {1.0,2.0}>>) -> tensor<2xf32> {
+  // expected-error @+1 {{'tfl.dequantize' op expects 2 scales and zero points to match dimension 1 of input}}
+  %0 = "tfl.dequantize"(%arg0) : (tensor<2x!quant.uniform<i8:f32:1, {1.0,2.0}>>) -> tensor<2xf32>
+  func.return %0 : tensor<2xf32>
+}
+
+// -----
+
 func.func @testDequantizeWrongResultType(tensor<? x !quant.uniform<i8:bf16, 0.1>>) -> tensor<? x bf16> {
 ^bb0(%arg0: tensor<? x !quant.uniform<i8:bf16, 0.1>>):
   // expected-error @+1 {{'tfl.dequantize' op result #0 must be tensor of 32-bit float or 16-bit float values}}
@@ -2882,6 +2909,14 @@ func.func @testDensify(%arg0: tensor<? x f32>) -> tensor<? x f32> {
   // CHECK: "tfl.densify"(%arg0) : (tensor<?xf32>) -> tensor<?xf32>
   %0 = "tfl.densify"(%arg0): (tensor<? x f32>) -> tensor<? x f32>
   func.return %0 : tensor<? x f32>
+}
+
+// -----
+
+func.func @testDensifyShapeMismatch(%arg0: tensor<2xf32>) -> tensor<4xf32> {
+  // expected-error @+1 {{'tfl.densify' op requires the same shape for all operands and results}}
+  %0 = "tfl.densify"(%arg0): (tensor<2xf32>) -> tensor<4xf32>
+  func.return %0 : tensor<4xf32>
 }
 
 // -----
