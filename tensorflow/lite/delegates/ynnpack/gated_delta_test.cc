@@ -609,8 +609,8 @@ TEST(GatedDeltaTest, UpdateGqaDecodeAndPrefill) {
       {/*b=*/2, /*h_k=*/4, /*h_v=*/16, /*t=*/64, /*d_k=*/32, /*d_v=*/64}, 502u,
       opts);
   // Single-head edge cases (`B * H_v == 1`): single-window Update (T=64),
-  // multi-window host-looped Update (T=128), and single-window multi-chunk
-  // Block (T=128 -> `N == 2` inside `RunInterChunkRecurrence` with `bh == 1`).
+  // multi-window host-looped Update (T=128), and multi-window host-looped
+  // Block (T=128).
   opts.num_threads = 1;
   RunAndVerifyUpdate(
       {/*b=*/1, /*h_k=*/1, /*h_v=*/1, /*t=*/64, /*d_k=*/32, /*d_v=*/32}, 503u,
@@ -1099,8 +1099,8 @@ TEST(GatedDeltaTest, BlockNegativeDelegationCases) {
 // -----------------------------------------------------------------------------
 
 TEST(GatedDeltaTest, BlockMultiWindowWithoutValidMaskTailProtection) {
-  // Multi-window `odml.gated_delta_block` (W=4, T_win=256) WITHOUT user
-  // `valid_mask`: T=273 (2 windows, 17-token tail) and T=530 (3 windows,
+  // Multi-window `odml.gated_delta_block` (W=1, T_win=64) WITHOUT user
+  // `valid_mask`: T=273 (5 windows, 17-token tail) and T=530 (9 windows,
   // 18-token tail) with strongly positive `dt_bias` so any unmasked tail would
   // corrupt `new_state` via `sigmoid(0)` / `softplus(dt_bias)`.
   uint32_t seed = 3600u;
@@ -1146,8 +1146,8 @@ TEST(GatedDeltaTest, BlockMultiWindowWithValidMaskSkippedAndZeroActive) {
     }
   }
 
-  // 2. Skipped all-zero middle window at T=530 (`[0..255]` active, `[256..511]`
-  //    all-zero -> skipped, `[512..529]` active tail).
+  // 2. Skipped all-zero middle windows at T=530 (`[0..255]` active,
+  //    `[256..511]` all-zero -> skipped, `[512..529]` active tail).
   auto run_skipped_mid =
       [](int B, bool bool_1d,
          const std::vector<std::vector<std::pair<int, int>>>& ranges,
@@ -1195,7 +1195,7 @@ TEST(GatedDeltaTest, MultiWindowFp16AndBf16UpdateAndBlock) {
                           /*d_v=*/8},
                          3801u, opts);
     }
-    // Multi-window Block (W=4, T_win=256): T=273 -> 1 contiguous full window +
+    // Multi-window Block (W=1, T_win=64): T=273 -> 4 contiguous full windows +
     // 17-token partial tail scratch, both without and with `valid_mask`.
     for (bool with_mask : {false, true}) {
       GatedDeltaBlockModelOptions opts;
@@ -1404,9 +1404,9 @@ TEST(GatedDeltaTest, DynamicResizeAcrossWindowBoundariesUpdateAndBlock) {
 
   // 2. `odml.gated_delta_block`: single-window (16) -> decode (1) ->
   //    single-chunk padded (37) -> multi-window with partial tail (273) ->
-  //    single-window (128) -> invalid (0), both with and without `valid_mask`
-  //    (testing dynamic synthetic `tail_mask` addition/removal across
-  //    rebuilds).
+  //    multi-window exact (128) -> invalid (0), both with and without
+  //    `valid_mask` (testing dynamic synthetic `tail_mask` addition/removal
+  //    across rebuilds).
   for (bool with_mask : {true, false}) {
     GatedDeltaBlockInputs const_weights =
         MakeRandomBlockInputs(with_t(16), with_mask ? 4100u : 4200u);
@@ -1436,8 +1436,8 @@ TEST(GatedDeltaTest, AliasedStateInOutChunkedUpdateAndBlock) {
     ~AlignedBuffer() { ::operator delete(data, kAlign); }
   };
 
-  // 1. `odml.gated_delta_block` (W=4, T_win=256, T=1024): bind `state` and
-  //    `new_state` to the same host buffer across 0, 1, 2, 3, and 4 active
+  // 1. `odml.gated_delta_block` (W=1, T_win=64, T=1024): bind `state` and
+  //    `new_state` to the same host buffer across 0, 3, 7, 11, and 16 active
   //    windows.
   {
     const GatedDeltaShape shape{/*b=*/1,    /*h_k=*/2,  /*h_v=*/4,

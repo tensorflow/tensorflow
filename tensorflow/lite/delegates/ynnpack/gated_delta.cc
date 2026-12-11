@@ -94,7 +94,7 @@ limitations under the License.
 //    - `gated_delta_update` (`W = 1`, `T_win = 64`): native 4D layout with
 //      zero `make_reshape` barriers, binding full windows zero-copy via
 //      `ynn_set_external_value_data_v2` for any `B >= 1`.
-//    - `odml.gated_delta_block` (`W = 4`, `T_win = 256`): zero-copy for full
+//    - `odml.gated_delta_block` (`W = 1`, `T_win = 64`): zero-copy for full
 //      `B == 1` windows, dense scratch for `B > 1` or partial tails (with a
 //      synthetic `[1, T_win]` `tail_mask` when no user `valid_mask` exists).
 //    - Skips fully-masked windows on the host and ping-pongs state without
@@ -126,7 +126,7 @@ constexpr int kMaxUnrolledSeqLen = 8192;
 
 constexpr size_t kChunkSize = 64;
 constexpr size_t kUpdateChunksPerWindow = 1;
-constexpr size_t kBlockChunksPerWindow = 4;
+constexpr size_t kBlockChunksPerWindow = 1;
 static_assert(kUpdateChunksPerWindow == 1,
               "Update chunked dispatch assumes W = 1 strided 4D I/O.");
 
