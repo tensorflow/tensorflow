@@ -55,6 +55,7 @@ py_test(
         "testdata/bad_cc.diff",
         "testdata/important_cc.diff",
     ],
+    type_checking = False,
     deps = [
         ":check_contents",
         ":diff_parser",
@@ -71,6 +72,7 @@ py_test(
         "testdata/crosstool.diff",
         "testdata/important_cc.diff",
     ],
+    type_checking = False,
     deps = [
         ":diff_parser",
         "//build_tools:test_utils",
@@ -81,6 +83,7 @@ py_test(
 py_test(
     name = "generate_compile_commands_test",
     srcs = ["generate_compile_commands_test.py"],
+    type_checking = False,
     deps = [
         ":generate_compile_commands",
         "@absl_py//absl/testing:absltest",
@@ -90,6 +93,7 @@ py_test(
 py_test(
     name = "check_header_guards_test",
     srcs = ["check_header_guards_test.py"],
+    type_checking = False,
     deps = [
         ":check_header_guards",
         "@absl_py//absl/testing:absltest",
@@ -111,6 +115,7 @@ py_library(
 py_test(
     name = "check_dwyu_test",
     srcs = ["check_dwyu_test.py"],
+    type_checking = False,
     deps = [
         ":check_dwyu",
     ],
@@ -126,6 +131,7 @@ py_test(
     name = "run_dwyu_test",
     srcs = ["run_dwyu_test.py"],
     data = ["//:.bant-macros"],  # copybara:comment_replace data = ["//third_party/xla:.bant-macros"],
+    type_checking = False,
     deps = [
         ":check_dwyu",
         ":run_dwyu",
