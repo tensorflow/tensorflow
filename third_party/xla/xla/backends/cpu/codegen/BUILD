@@ -866,6 +866,7 @@ cc_library(
     srcs = ["shared_object_linker.cc"],
     hdrs = ["shared_object_linker.h"],
     compatible_with = [],
+    visibility = internal_visibility([":friends"]),
     deps = [
         ":builtin_symbols",
         ":ir_compiler",
@@ -884,6 +885,7 @@ cc_library(
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:string_view",
         "@com_google_absl//absl/synchronization",
+        "@com_google_absl//absl/types:any_span",
         "@com_google_absl//absl/types:span",
         "@llvm-project//lld:Common",
         "@llvm-project//lld:ELF",  # buildcleaner: keep

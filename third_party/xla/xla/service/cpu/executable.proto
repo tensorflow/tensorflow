@@ -36,6 +36,45 @@ message ObjFileProto {
   string name = 2;
 }
 
+// A self-contained ELF shared object linked from all object files of the
+// compilation result: it has no undefined symbols and no DT_NEEDED, so `dlopen`
+// never binds anything on its behalf.
+//
+// The linked code still calls builtins (libm, compiler-rt conversions, ...).
+// Those calls bind to hidden trampolines inside the image, one per builtin,
+// each of which jumps to the address stored in its slot of
+// `xla_cpu_import_table`. For `compiled_symbols` = `{"kernel"}` and
+// `imports = {"expf", "memcpy"}`:
+//
+//    contents
+//   +------------------------------------------+
+//   | .dynsym  (everything the image exports)  |
+//   |   kernel                                 |
+//   |   xla_cpu_import_table                   |
+//   +------------------------------------------+
+//   | .text                                    |
+//   |   kernel:  call expf ----.               |
+//   |                          v               |
+//   |   expf:    jmp *slot[0]      (hidden)    |
+//   |   memcpy:  jmp *slot[1]      (hidden)    |
+//   +------------------------------------------+
+//   | .data  (writable, zero-initialized)      |      loading process
+//   |   xla_cpu_import_table:                  |
+//   |     slot[0]  -------------------------------->  expf    (imports[0])
+//   |     slot[1]  -------------------------------->  memcpy  (imports[1])
+//   +------------------------------------------+
+//
+// The table is a `void*[max(imports.size(), 1)]`. After `dlopen`, the loader
+// must set slot `i` to `FindBuiltinSymbol(imports[i])` before calling into the
+// image. That way the image uses the same builtins as the ORC loader, instead
+// of whatever the dynamic loader would find (e.g. the system libm).
+message SharedObjectProto {
+  bytes contents = 1;
+
+  // Builtin symbol names in `xla_cpu_import_table` slot order.
+  repeated string imports = 2;
+}
+
 message TargetMachineOptionsProto {
   string triple = 1;
   string cpu = 2;
@@ -66,4 +105,8 @@ message CompilationResultProto {
   repeated ObjFileProto object_files = 8;
   TargetMachineOptionsProto target_machine_options = 9;
   string data_layout = 10;
+
+  // Set when compiled with `xla_cpu_aot_emit_shared_object`. The `object_files`
+  // are still populated, for loaders that don't support shared objects.
+  SharedObjectProto shared_object = 12;
 }

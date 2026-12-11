@@ -17,11 +17,10 @@ limitations under the License.
 #define XLA_BACKENDS_CPU_CODEGEN_SHARED_OBJECT_LINKER_H_
 
 #include <string>
-#include <vector>
 
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
-#include "absl/types/span.h"
+#include "absl/types/any_span.h"
 #include "xla/service/cpu/executable.pb.h"
 
 namespace xla::cpu {
@@ -30,66 +29,22 @@ namespace xla::cpu {
 // the builtin symbols (see `FindBuiltinSymbol`).
 inline constexpr absl::string_view kImportTableSymbol = "xla_cpu_import_table";
 
-// A self-contained ELF shared object: it has no undefined symbols and no
-// DT_NEEDED, so `dlopen` never binds anything on its behalf.
-//
-// The linked code still calls builtins (libm, compiler-rt conversions, ...).
-// Those calls bind to hidden trampolines inside the image, one per builtin,
-// each of which jumps to the address stored in its slot of
-// `xla_cpu_import_table`. For `exported_symbols = {"kernel"}` and
-// `imports = {"expf", "memcpy"}`:
-//
-//    SharedObject::contents
-//   +------------------------------------------+
-//   | .dynsym  (everything the image exports)  |
-//   |   kernel                                 |
-//   |   xla_cpu_import_table                   |
-//   +------------------------------------------+
-//   | .text                                    |
-//   |   kernel:  call expf ----.               |
-//   |                          v               |
-//   |   expf:    jmp *slot[0]      (hidden)    |
-//   |   memcpy:  jmp *slot[1]      (hidden)    |
-//   +------------------------------------------+
-//   | .data  (writable, zero-initialized)      |      loading process
-//   |   xla_cpu_import_table:                  |
-//   |     slot[0]  -------------------------------->  expf    (imports[0])
-//   |     slot[1]  -------------------------------->  memcpy  (imports[1])
-//   +------------------------------------------+
-//
-// The table is a `void*[max(imports.size(), 1)]`. After `dlopen`, the loader
-// must set slot `i` to `FindBuiltinSymbol(imports[i])` before calling into the
-// image. That way the image uses the same builtins as the ORC loader, instead
-// of whatever the dynamic loader would find (e.g. the system libm).
-struct SharedObject {
-  // The ELF image.
-  std::string contents;
-  // Names of the builtins the image calls. `imports[i]` belongs to slot `i`.
-  // e.g. in the example above:
-  // `imports[0] == "expf"`, `imports[1] == "memcpy"`.
-  std::vector<std::string> imports;
-};
-
-// Whether `LinkSharedObject` allows undefined `__msan_*` sanitizer runtime
-// symbols in the linked image (left undefined for `dlopen` to bind from an
-// MSan-instrumented host process instead of going through the import table).
-enum class MsanSymbols {
-  kDisallow,
-  kAllow,
-};
-
-// Links `object_files` into a shared object for `target_triple` with lld. Only
-// `exported_symbols`, and the `kImportTableSymbol` is exported.
+// Links `object_files` into a self-contained `SharedObjectProto` for
+// `target_triple` with lld, exporting only `exported_symbols` and
+// `kImportTableSymbol` with builtin calls routed through import trampolines.
+// See `SharedObjectProto` for the linked image layout and
+// `xla_cpu_import_table` loader contract.
 //
 // `object_files` must be ELF objects compiled as PIC with the small code
-// model, and must not contain any undefined symbols aside from the builtins
-// (plus `__msan_*` helpers when `msan_symbols == MsanSymbols::kAllow`, which
-// are left undefined in the image for `dlopen` to bind from the MSan host
-// process). `target_triple` must be a valid LLVM target triple.
-absl::StatusOr<SharedObject> LinkSharedObject(
-    absl::Span<const ObjFileProto> object_files,
-    absl::Span<const std::string> exported_symbols,
-    absl::string_view target_triple, MsanSymbols msan_symbols);
+// model, and must not contain any undefined symbols aside from builtins
+// recognized by `FindBuiltinSymbol` (plus `__msan_*` helpers when
+// `allow_msan_symbols` is true, which are left undefined in the image for
+// `dlopen` to bind from the MSan host process). `target_triple` must be a valid
+// LLVM target triple.
+absl::StatusOr<SharedObjectProto> LinkSharedObject(
+    absl::AnySpan<const ObjFileProto> object_files,
+    absl::AnySpan<const std::string> exported_symbols,
+    absl::string_view target_triple, bool allow_msan_symbols);
 
 }  // namespace xla::cpu
 

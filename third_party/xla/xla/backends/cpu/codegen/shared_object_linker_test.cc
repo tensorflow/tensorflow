@@ -244,7 +244,7 @@ class SharedObjectLinkerTest
   }
 
   // Compiles each IR module to its own object file and links them.
-  absl::StatusOr<SharedObject> CompileAndLink(
+  absl::StatusOr<SharedObjectProto> CompileAndLink(
       absl::Span<const absl::string_view> irs,
       absl::Span<const std::string> exported_symbols) {
     std::vector<ObjFileProto> objects;
@@ -253,7 +253,7 @@ class SharedObjectLinkerTest
                        CompileIrToObject(ir, GetParam()));
     }
     return LinkSharedObject(objects, exported_symbols, GetParam(),
-                            MsanSymbols::kDisallow);
+                            /*allow_msan_symbols=*/false);
   }
 };
 
@@ -273,11 +273,11 @@ TEST_P(SharedObjectLinkerTest, ProducesSelfContainedSharedObject) {
       ret float %e
     }
   )";
-  ASSERT_OK_AND_ASSIGN(SharedObject so, CompileAndLink({kIr}, {"kernel"}));
+  ASSERT_OK_AND_ASSIGN(SharedObjectProto so, CompileAndLink({kIr}, {"kernel"}));
 
-  EXPECT_THAT(so.imports, ElementsAre("expf", "memcpy"));
+  EXPECT_THAT(so.imports(), ElementsAre("expf", "memcpy"));
 
-  ASSERT_OK_AND_ASSIGN(ImageInfo info, Inspect(so.contents));
+  ASSERT_OK_AND_ASSIGN(ImageInfo info, Inspect(so.contents()));
   EXPECT_EQ(info.type, llvm::ELF::ET_DYN);
   EXPECT_EQ(info.machine, GetParam() == kX86_64 ? llvm::ELF::EM_X86_64
                                                 : llvm::ELF::EM_AARCH64);
@@ -310,13 +310,13 @@ TEST_P(SharedObjectLinkerTest, ExportsOnlyRequestedSymbolsAndImportTable) {
     }
   )";
   ASSERT_OK_AND_ASSIGN(
-      SharedObject so,
+      SharedObjectProto so,
       CompileAndLink({kKernelsIr, kHelperIr}, {"kernel_a", "kernel_b"}));
 
   // `helper` resolves to the other object, so it's neither imported nor
   // exported.
-  EXPECT_THAT(so.imports, IsEmpty());
-  ASSERT_OK_AND_ASSIGN(ImageInfo info, Inspect(so.contents));
+  EXPECT_THAT(so.imports(), IsEmpty());
+  ASSERT_OK_AND_ASSIGN(ImageInfo info, Inspect(so.contents()));
   EXPECT_THAT(info.defined_symbol_sizes,
               UnorderedElementsAre(Pair("kernel_a", _), Pair("kernel_b", _),
                                    Pair(kImportTableSymbol, sizeof(void*))));
@@ -324,11 +324,11 @@ TEST_P(SharedObjectLinkerTest, ExportsOnlyRequestedSymbolsAndImportTable) {
 
 TEST_P(SharedObjectLinkerTest, NoObjectFilesGivesImageWithOnlyImportTable) {
   ASSERT_OK_AND_ASSIGN(
-      SharedObject so,
-      LinkSharedObject({}, {}, GetParam(), MsanSymbols::kDisallow));
+      SharedObjectProto so,
+      LinkSharedObject({}, {}, GetParam(), /*allow_msan_symbols=*/false));
 
-  EXPECT_THAT(so.imports, IsEmpty());
-  ASSERT_OK_AND_ASSIGN(ImageInfo info, Inspect(so.contents));
+  EXPECT_THAT(so.imports(), IsEmpty());
+  ASSERT_OK_AND_ASSIGN(ImageInfo info, Inspect(so.contents()));
   EXPECT_EQ(info.type, llvm::ELF::ET_DYN);
   EXPECT_THAT(info.defined_symbol_sizes,
               UnorderedElementsAre(Pair(kImportTableSymbol, sizeof(void*))));
@@ -357,14 +357,14 @@ TEST_P(SharedObjectLinkerTest, AllowsMsanSymbolsOnlyWhenEnabled) {
   )";
   ASSERT_OK_AND_ASSIGN(ObjFileProto object, CompileIrToObject(kIr, GetParam()));
   EXPECT_THAT(LinkSharedObject({object}, {"kernel"}, GetParam(),
-                               MsanSymbols::kDisallow),
+                               /*allow_msan_symbols=*/false),
               StatusIs(absl::StatusCode::kInvalidArgument,
                        HasSubstr("__msan_warning_noreturn")));
-  ASSERT_OK_AND_ASSIGN(
-      SharedObject so,
-      LinkSharedObject({object}, {"kernel"}, GetParam(), MsanSymbols::kAllow));
-  EXPECT_THAT(so.imports, IsEmpty());
-  ASSERT_OK_AND_ASSIGN(ImageInfo info, Inspect(so.contents));
+  ASSERT_OK_AND_ASSIGN(SharedObjectProto so,
+                       LinkSharedObject({object}, {"kernel"}, GetParam(),
+                                        /*allow_msan_symbols=*/true));
+  EXPECT_THAT(so.imports(), IsEmpty());
+  ASSERT_OK_AND_ASSIGN(ImageInfo info, Inspect(so.contents()));
   EXPECT_THAT(info.undefined_symbols, ElementsAre("__msan_warning_noreturn"));
 }
 
@@ -390,12 +390,12 @@ TEST_P(SharedObjectLinkerTest, Links32Objects) {
     ASSERT_OK_AND_ASSIGN(objects.emplace_back(),
                          CompileIrToObject(ir, GetParam()));
   }
-  ASSERT_OK_AND_ASSIGN(
-      SharedObject so,
-      LinkSharedObject(objects, kernels, GetParam(), MsanSymbols::kDisallow));
+  ASSERT_OK_AND_ASSIGN(SharedObjectProto so,
+                       LinkSharedObject(objects, kernels, GetParam(),
+                                        /*allow_msan_symbols=*/false));
 
-  EXPECT_THAT(so.imports, ElementsAre("expf"));
-  ASSERT_OK_AND_ASSIGN(ImageInfo info, Inspect(so.contents));
+  EXPECT_THAT(so.imports(), ElementsAre("expf"));
+  ASSERT_OK_AND_ASSIGN(ImageInfo info, Inspect(so.contents()));
   for (const std::string& kernel : kernels) {
     EXPECT_TRUE(info.defined_symbol_sizes.contains(kernel)) << kernel;
   }
@@ -409,15 +409,15 @@ TEST_P(SharedObjectLinkerTest, DuplicateSymbolIsError) {
 
 TEST_P(SharedObjectLinkerTest, NonRelocatableObjectIsError) {
   ASSERT_OK_AND_ASSIGN(
-      SharedObject so,
-      LinkSharedObject({}, {}, GetParam(), MsanSymbols::kDisallow));
+      SharedObjectProto so,
+      LinkSharedObject({}, {}, GetParam(), /*allow_msan_symbols=*/false));
   ObjFileProto shared_object;
   shared_object.set_name("shared.so");
-  shared_object.set_contents(so.contents);
-  EXPECT_THAT(
-      LinkSharedObject({shared_object}, {}, GetParam(), MsanSymbols::kDisallow),
-      StatusIs(absl::StatusCode::kInvalidArgument,
-               HasSubstr("not a relocatable ELF object")));
+  shared_object.set_contents(so.contents());
+  EXPECT_THAT(LinkSharedObject({shared_object}, {}, GetParam(),
+                               /*allow_msan_symbols=*/false),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("not a relocatable ELF object")));
 }
 
 INSTANTIATE_TEST_SUITE_P(Targets, SharedObjectLinkerTest,
@@ -441,31 +441,31 @@ TEST(SharedObjectLinkerX86Test, NonPicInputIsError) {
   )";
   ASSERT_OK_AND_ASSIGN(ObjFileProto object,
                        CompileIrToObject(kIr, kX86_64, /*pic=*/false));
-  EXPECT_THAT(
-      LinkSharedObject({object}, {"kernel"}, kX86_64, MsanSymbols::kDisallow),
-      StatusIs(absl::StatusCode::kInvalidArgument,
-               HasSubstr("xla_cpu_aot_emit_shared_object")));
+  EXPECT_THAT(LinkSharedObject({object}, {"kernel"}, kX86_64,
+                               /*allow_msan_symbols=*/false),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("xla_cpu_aot_emit_shared_object")));
 }
 
 TEST(SharedObjectLinkerErrorTest, InvalidObjectFileIsError) {
   ObjFileProto invalid_object;
   invalid_object.set_name("corrupt.o");
   invalid_object.set_contents("not an elf object");
-  EXPECT_THAT(
-      LinkSharedObject({invalid_object}, {}, kX86_64, MsanSymbols::kDisallow),
-      StatusIs(absl::StatusCode::kInvalidArgument,
-               HasSubstr("Failed to parse object file corrupt.o")));
+  EXPECT_THAT(LinkSharedObject({invalid_object}, {}, kX86_64,
+                               /*allow_msan_symbols=*/false),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("Failed to parse object file corrupt.o")));
 }
 
 TEST(SharedObjectLinkerErrorTest, UnsupportedTargetIsError) {
   EXPECT_THAT(LinkSharedObject({}, {}, "riscv64-unknown-linux-gnu",
-                               MsanSymbols::kDisallow),
+                               /*allow_msan_symbols=*/false),
               StatusIs(absl::StatusCode::kUnimplemented, HasSubstr("riscv64")));
-  EXPECT_THAT(
-      LinkSharedObject({}, {}, "x86_64-apple-darwin", MsanSymbols::kDisallow),
-      StatusIs(absl::StatusCode::kUnimplemented, HasSubstr("darwin")));
+  EXPECT_THAT(LinkSharedObject({}, {}, "x86_64-apple-darwin",
+                               /*allow_msan_symbols=*/false),
+              StatusIs(absl::StatusCode::kUnimplemented, HasSubstr("darwin")));
   EXPECT_THAT(LinkSharedObject({}, {}, "x86_64-unknown-linux-gnux32",
-                               MsanSymbols::kDisallow),
+                               /*allow_msan_symbols=*/false),
               StatusIs(absl::StatusCode::kUnimplemented, HasSubstr("gnux32")));
 }
 
@@ -511,13 +511,14 @@ TEST_F(SharedObjectLinkerHostTest, ImportsResolveThroughTable) {
     }
   )";
   ASSERT_OK_AND_ASSIGN(ObjFileProto object, CompileIrToObject(kIr, triple_));
-  ASSERT_OK_AND_ASSIGN(SharedObject so,
-                       LinkSharedObject({object}, {"call_expf", "call_sinf"},
-                                        triple_, MsanSymbols::kDisallow));
-  ASSERT_THAT(so.imports, ElementsAre("expf", "sinf"));
+  ASSERT_OK_AND_ASSIGN(
+      SharedObjectProto so,
+      LinkSharedObject({object}, {"call_expf", "call_sinf"}, triple_,
+                       /*allow_msan_symbols=*/false));
+  ASSERT_THAT(so.imports(), ElementsAre("expf", "sinf"));
 
   std::string path = absl::StrCat(::testing::TempDir(), "/imports.so");
-  ASSERT_OK(tsl::WriteStringToFile(tsl::Env::Default(), path, so.contents));
+  ASSERT_OK(tsl::WriteStringToFile(tsl::Env::Default(), path, so.contents()));
   void* handle = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
   ASSERT_NE(handle, nullptr) << dlerror();
   absl::Cleanup close_handle = [&] { EXPECT_EQ(dlclose(handle), 0); };
@@ -535,8 +536,8 @@ TEST_F(SharedObjectLinkerHostTest, ImportsResolveThroughTable) {
   EXPECT_EQ(CallUnaryFloatFn(call_expf, 1.5f), 42.0f);
   EXPECT_EQ(CallUnaryFloatFn(call_sinf, 1.5f), 100.0f);
 
-  table[0] = FindBuiltinSymbol(so.imports[0]);
-  table[1] = FindBuiltinSymbol(so.imports[1]);
+  table[0] = FindBuiltinSymbol(so.imports(0));
+  table[1] = FindBuiltinSymbol(so.imports(1));
   ASSERT_NE(table[0], nullptr);
   ASSERT_NE(table[1], nullptr);
   EXPECT_EQ(CallUnaryFloatFn(call_expf, 1.5f),
@@ -555,16 +556,16 @@ TEST_F(SharedObjectLinkerHostTest, MsanInstrumentedObjectLinksAndLoads) {
   ASSERT_OK_AND_ASSIGN(
       ObjFileProto object,
       CompileIrToObject(kIr, triple_, /*pic=*/true, /*msan=*/true));
-  ASSERT_OK_AND_ASSIGN(
-      SharedObject so,
-      LinkSharedObject({object}, {"kernel"}, triple_, MsanSymbols::kAllow));
-  EXPECT_THAT(so.imports, Not(Contains(HasSubstr("__msan_"))));
-  ASSERT_OK_AND_ASSIGN(ImageInfo info, Inspect(so.contents));
+  ASSERT_OK_AND_ASSIGN(SharedObjectProto so,
+                       LinkSharedObject({object}, {"kernel"}, triple_,
+                                        /*allow_msan_symbols=*/true));
+  EXPECT_THAT(so.imports(), Not(Contains(HasSubstr("__msan_"))));
+  ASSERT_OK_AND_ASSIGN(ImageInfo info, Inspect(so.contents()));
   EXPECT_THAT(info.undefined_symbols, Contains(HasSubstr("__msan_")));
 
   if (IrCompiler::HostMsanEnabled()) {
     std::string path = absl::StrCat(::testing::TempDir(), "/msan.so");
-    ASSERT_OK(tsl::WriteStringToFile(tsl::Env::Default(), path, so.contents));
+    ASSERT_OK(tsl::WriteStringToFile(tsl::Env::Default(), path, so.contents()));
     void* handle = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
     ASSERT_NE(handle, nullptr) << dlerror();
     absl::Cleanup close_handle = [&] { EXPECT_EQ(dlclose(handle), 0); };
@@ -572,7 +573,7 @@ TEST_F(SharedObjectLinkerHostTest, MsanInstrumentedObjectLinksAndLoads) {
     auto* slot = static_cast<void**>(
         dlsym(handle, std::string(kImportTableSymbol).c_str()));
     ASSERT_NE(slot, nullptr);
-    for (const std::string& import : so.imports) {
+    for (const std::string& import : so.imports()) {
       *slot = FindBuiltinSymbol(import);
       ASSERT_NE(*slot++, nullptr) << import;
     }

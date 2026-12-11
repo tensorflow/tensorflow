@@ -40,6 +40,7 @@ limitations under the License.
 #include "absl/strings/str_replace.h"
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/mutex.h"
+#include "absl/types/any_span.h"
 #include "absl/types/span.h"
 #include "lld/Common/Driver.h"
 #include "llvm/ADT/SmallString.h"
@@ -95,7 +96,7 @@ struct ScannedSymbols {
 // We check exported symbols against the former and build the import table
 // from the latter, which must all be builtins.
 absl::StatusOr<ScannedSymbols> ScanSymbols(
-    absl::Span<const ObjFileProto> object_files) {
+    absl::AnySpan<const ObjFileProto> object_files) {
   ScannedSymbols symbols;
   for (const ObjFileProto& object_file : object_files) {
     llvm::MemoryBufferRef buffer(object_file.contents(), object_file.name());
@@ -250,7 +251,7 @@ constexpr absl::string_view kVersionScriptTemplate = R"({
 
 // Exports exactly `symbols` and `kImportTableSymbol` (quoted, so they're not
 // glob patterns).
-std::string VersionScript(absl::Span<const std::string> symbols) {
+std::string VersionScript(absl::AnySpan<const std::string> symbols) {
   std::string symbols_block;
   for (const std::string& symbol : symbols) {
     absl::StrAppend(&symbols_block, "    \"", symbol, "\";\n");
@@ -299,10 +300,10 @@ absl::StatusOr<std::string> RunLld(absl::Span<const std::string> args) {
 
 }  // namespace
 
-absl::StatusOr<SharedObject> LinkSharedObject(
-    absl::Span<const ObjFileProto> object_files,
-    absl::Span<const std::string> exported_symbols,
-    absl::string_view target_triple, MsanSymbols msan_symbols) {
+absl::StatusOr<SharedObjectProto> LinkSharedObject(
+    absl::AnySpan<const ObjFileProto> object_files,
+    absl::AnySpan<const std::string> exported_symbols,
+    absl::string_view target_triple, bool allow_msan_symbols) {
   ABSL_ASSIGN_OR_RETURN(ScannedSymbols symbols, ScanSymbols(object_files));
 
   for (const std::string& symbol : exported_symbols) {
@@ -315,7 +316,7 @@ absl::StatusOr<SharedObject> LinkSharedObject(
   // them directly from the MSan host process instead of going through
   // `xla_cpu_import_table` trampolines.
   bool has_msan_symbols = false;
-  if (msan_symbols == MsanSymbols::kAllow) {
+  if (allow_msan_symbols) {
     has_msan_symbols =
         absl::erase_if(symbols.undefined, [](absl::string_view symbol) {
           return absl::StartsWith(symbol, "__msan_");
@@ -331,11 +332,10 @@ absl::StatusOr<SharedObject> LinkSharedObject(
         absl::StrJoin(unknown, ", "));
   }
 
-  SharedObject shared_object;
-  shared_object.imports.assign(symbols.undefined.begin(),
-                               symbols.undefined.end());
+  std::vector<std::string> imports(symbols.undefined.begin(),
+                                   symbols.undefined.end());
   ABSL_ASSIGN_OR_RETURN(std::string trampolines,
-                   EmitImportTrampolines(shared_object.imports, target_triple));
+                   EmitImportTrampolines(imports, target_triple));
 
   llvm::SmallString<128> dir;
   if (std::error_code ec =
@@ -392,7 +392,12 @@ absl::StatusOr<SharedObject> LinkSharedObject(
   ABSL_RETURN_IF_ERROR(tsl::WriteStringToFile(env, trampolines_path, trampolines));
   args.push_back(trampolines_path);
 
-  ABSL_ASSIGN_OR_RETURN(shared_object.contents, RunLld(args));
+  ABSL_ASSIGN_OR_RETURN(std::string contents, RunLld(args));
+  SharedObjectProto shared_object;
+  shared_object.set_contents(std::move(contents));
+  for (std::string& imp : imports) {
+    shared_object.add_imports(std::move(imp));
+  }
   return shared_object;
 }
 
