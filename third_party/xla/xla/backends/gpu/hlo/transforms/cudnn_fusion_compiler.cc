@@ -555,11 +555,13 @@ class ConvDimensionAdapter {
     return nullptr;
   };
 
+  int64_t CudnnRank() const {
+    return std::max<int64_t>(2, dums_.input_spatial_dimensions_size()) + 2;
+  }
+
   std::optional<CudnnTensorLayout> DimensionsAndStrides(
       const HloInstruction& hlo) {
-    int64_t spatial_dims =
-        std::max<int64_t>(2, dums_.input_spatial_dimensions_size());
-    int64_t cudnn_rank = spatial_dims + 2;
+    int64_t cudnn_rank = CudnnRank();
 
     if (ShapeUtil::IsScalar(hlo.shape())) {
       CudnnTensorLayout result;
@@ -692,6 +694,117 @@ HandleConstantHloToCudnnGraph(const HloInstruction& hlo, graph::Graph& graph,
           "Unsupported constant type: ", PrimitiveType_Name(constant_type),
           " in instruction: ", hlo.ToString()));
   }
+}
+
+bool IsPredConvert(const HloInstruction& hlo) {
+  if (hlo.opcode() != HloOpcode::kConvert) {
+    return false;
+  }
+  const PrimitiveType from_type = hlo.operand(0)->shape().element_type();
+  const PrimitiveType to_type = hlo.shape().element_type();
+  return from_type != to_type && (from_type == PRED || to_type == PRED);
+}
+
+absl::StatusOr<std::shared_ptr<graph::Tensor_attributes>>
+CreateZeroScalarTensor(graph::Graph& graph, PrimitiveType type, int64_t rank,
+                       bool is_gemm_or_conv, absl::string_view name) {
+  auto make_tensor = [&](auto value) {
+    return is_gemm_or_conv
+               ? graph.tensor(value)
+               : graph.tensor(value, graph::ScalarType::COMPILE_TIME_CONST);
+  };
+  std::shared_ptr<graph::Tensor_attributes> tensor;
+  switch (type) {
+    case F16:
+      tensor = make_tensor(__half(0.0f));
+      break;
+    case BF16:
+      tensor = make_tensor(__nv_bfloat16(0.0f));
+      break;
+    case F32:
+      tensor = make_tensor(0.0f);
+      break;
+#if CUDNN_FRONTEND_VERSION >= 12300
+    case F64:
+      tensor = make_tensor(0.0);
+      break;
+#endif
+    case S32:
+    case S8:
+    case PRED:
+      // cudnn_frontend has no int8_t scalar overload; store 0 as int32_t and
+      // override the tensor data type to INT8 below (little-endian).
+      tensor = make_tensor(int32_t{0});
+      break;
+    case S64:
+      tensor = make_tensor(int64_t{0});
+      break;
+    default:
+      return absl::UnimplementedError(absl::StrCat(
+          "Unsupported zero scalar type: ", PrimitiveType_Name(type)));
+  }
+  const std::optional<fe::DataType_t> data_type = ToCudnnDataType(type);
+  TF_RET_CHECK(data_type.has_value());
+  tensor->set_data_type(*data_type)
+      .set_dim(std::vector<int64_t>(rank, 1))
+      .set_stride(std::vector<int64_t>(rank, 1))
+      .set_name(std::string(name));
+  return tensor;
+}
+
+// Lowers conversions between PRED and another type via CMP_NEQ against 0.
+// cuDNN represents PRED as INT8, so IDENTITY would neither normalize non-0/1
+// PRED bytes (for PRED -> T) nor apply XLA/StableHLO's x != 0 semantics (for
+// T -> PRED, e.g. 0.5f, NaN, or 256).
+absl::StatusOr<std::shared_ptr<graph::Tensor_attributes>>
+HandlePredConvertToCudnnGraph(
+    const HloInstruction& hlo, graph::Graph& graph,
+    const std::shared_ptr<graph::Tensor_attributes>& input, int64_t rank,
+    bool is_gemm_or_conv, fe::DataType_t dst_compute_dtype,
+    const std::vector<int64_t>* absl_nullable gemm_broadcast_sizes) {
+  CHECK(IsPredConvert(hlo)) << hlo.ToShortString();
+  const PrimitiveType from_type = hlo.operand(0)->shape().element_type();
+  const PrimitiveType to_type = hlo.shape().element_type();
+
+  // cuDNN's CUDNN_ATTR_TENSOR_CONSTANT_VALUE rejects INT8, so widen S8/PRED
+  // zero comparisons to INT32 for compile-time constants in non-GEMM fusions.
+  const PrimitiveType zero_type =
+      (!is_gemm_or_conv && (from_type == PRED || from_type == S8)) ? S32
+                                                                   : from_type;
+  const std::optional<fe::DataType_t> cmp_compute_dtype =
+      is_gemm_or_conv ? GetComputeDataType(from_type)
+                      : ToCudnnDataType(zero_type);
+  if (!cmp_compute_dtype.has_value()) {
+    return absl::UnimplementedError(absl::StrCat(
+        "Unsupported compute data type for: ", PrimitiveType_Name(from_type),
+        " in instruction: ", hlo.ToString()));
+  }
+  ABSL_ASSIGN_OR_RETURN(
+      std::shared_ptr<graph::Tensor_attributes> zero,
+      CreateZeroScalarTensor(graph, zero_type, rank, is_gemm_or_conv,
+                             absl::StrCat(hlo.name(), "_zero")));
+  const auto cmp_attrs = graph::Pointwise_attributes()
+                             .set_mode(fe::PointwiseMode_t::CMP_NEQ)
+                             .set_compute_data_type(*cmp_compute_dtype);
+  std::shared_ptr<graph::Tensor_attributes> cmp =
+      graph.pointwise(input, zero, cmp_attrs);
+  TF_RET_CHECK(cmp != nullptr);
+  if (gemm_broadcast_sizes != nullptr) {
+    cmp->set_dim(*gemm_broadcast_sizes);
+  }
+  if (to_type == PRED || to_type == S8) {
+    return cmp;
+  }
+  cmp->set_data_type(fe::DataType_t::INT8)
+      .set_name(absl::StrCat(hlo.name(), "_pred_norm"));
+  if (!is_gemm_or_conv) {
+    const CudnnTensorLayout dims = DimensionsAndStrides(hlo.shape());
+    cmp->set_dim(dims.sizes).set_stride(dims.strides);
+  }
+  const auto identity_attrs = graph::Pointwise_attributes()
+                                  .set_mode(fe::PointwiseMode_t::IDENTITY)
+                                  .set_compute_data_type(dst_compute_dtype);
+  return graph.pointwise(cmp, identity_attrs);
 }
 
 absl::StatusOr<std::shared_ptr<graph::Tensor_attributes>>
@@ -903,7 +1016,8 @@ absl::StatusOr<se::gpu::CudnnGraph> HloFusionToCuDnnGraph(
       return hlo_to_cudnn[hlo->operand(i)];
     };
 
-    if (HloPredicateIsOp<HloOpcode::kConvert>(hlo) && hlo->user_count() == 1 &&
+    if (HloPredicateIsOp<HloOpcode::kConvert>(hlo) && !IsPredConvert(*hlo) &&
+        hlo->user_count() == 1 &&
         HloPredicateIsOp<HloOpcode::kConvolution>(hlo->users()[0])) {
       // consume converts of inputs to conv, conv can do fp32 = conv(fp8, fp8)
       // and int32 = conv(int8, int8)
@@ -1041,6 +1155,28 @@ absl::StatusOr<se::gpu::CudnnGraph> HloFusionToCuDnnGraph(
         ABSL_ASSIGN_OR_RETURN(hlo_to_cudnn[hlo],
                          HandleMaximumToCudnnGraph(*hlo, graph, hlo_to_cudnn,
                                                    compute_dtype.value()));
+      } else if (IsPredConvert(*hlo)) {
+        int64_t rank = 0;
+        const std::vector<int64_t>* gemm_broadcast_sizes = nullptr;
+        if (conv_adapter.has_value()) {
+          rank = conv_adapter->CudnnRank();
+        } else if (ragged_dot_adapter.has_value()) {
+          rank = 3;
+        } else if (gemm_adapter.has_value()) {
+          const std::vector<int64_t>* sizes =
+              gemm_adapter->CanonicalSizes(*hlo);
+          TF_RET_CHECK(sizes != nullptr);
+          rank = sizes->size();
+          if (hlo->operand(0)->opcode() == HloOpcode::kBroadcast) {
+            gemm_broadcast_sizes = sizes;
+          }
+        } else {
+          rank = DimensionsAndStrides(hlo->shape()).sizes.size();
+        }
+        ABSL_ASSIGN_OR_RETURN(hlo_to_cudnn[hlo],
+                         HandlePredConvertToCudnnGraph(
+                             *hlo, graph, operand(0), rank, is_gemm_or_conv,
+                             compute_dtype.value(), gemm_broadcast_sizes));
       } else {
         const auto mode = GetElementwiseMode(*hlo, conv_adapter.has_value());
         if (!mode.has_value()) {

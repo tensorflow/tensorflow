@@ -1239,15 +1239,21 @@ xla_test(
         "//xla/backends/gpu/tests:hlo_pjrt_gpu_test_base",
         "//xla/hlo/ir:hlo",
         "//xla/service/gpu:ir_emission_utils",
+        "//xla/stream_executor:device_description",
         "//xla/stream_executor:platform_manager",
+        "//xla/stream_executor:semantic_version",
         "//xla/stream_executor:stream_executor_h",
+        "//xla/stream_executor/cuda:cuda_compute_capability",
         "@com_google_absl//absl/log:check",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_matchers",
         "@com_google_absl//absl/strings",
         "@com_google_googletest//:gtest_main",
         "@cudnn_frontend_archive//:cudnn_frontend",
-    ],
+    ] + if_google([
+        # For non-GEMM cuDNN fusions.
+        "@local_config_cuda//cuda:cudnn_engines_tensor_ir",
+    ]),
 )
 
 xla_test(
