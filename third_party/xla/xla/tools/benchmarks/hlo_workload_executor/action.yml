@@ -137,12 +137,13 @@ runs:
         echo "::group::Convert results to TB event files"
         set -euo pipefail
 
-        # Install tensorboard pypi package.
-        # Temporary fix until Bazel BUILD is added.
+        # Install tensorboardx pypi package.
+        # Keep standalone pip install so this step does not require rebuilding
+        # with matching Bazel config flags from build_binaries.sh.
         python3 -m pip install \
           -q \
           --root-user-action=ignore \
-          tensorboard==2.18.0
+          tensorboardx==2.6.5
 
         python3 xla/tools/benchmarks/json_to_tensorboard.py \
           --results-json="${OUTPUT_DIR}/results.json" \
