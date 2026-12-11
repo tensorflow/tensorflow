@@ -1581,6 +1581,12 @@ tsl::Future<TopKTiledRunTimeDataOrError> TryFindTopKBestTilingsWithTilingSpace(
   // `sequential_tile_sizes` has one entry per sequential dimension, and
   // `SelectReductionTileSizes` only handles reductions over one dimension.
   // TODO(b/534676634): Support multi-dimension reductions.
+  // TODO(b/595136591): Properly bound the reduction tiling search space. For
+  // now, cap the number of independently tiled reductions as a workaround to
+  // guard against unbounded 2^N search space growth in `GetCandidateTilings`,
+  // where N is the number of reductions in the fusion that qualify for tiling
+  // (see b/592705587#comment11).
+  constexpr int kMaxTiledReductions = 3;
   const bool tile_reduction_dims =
       ShouldTileReductionDimensions(fusion_adaptor) &&
       absl::c_all_of(
@@ -1589,7 +1595,13 @@ tsl::Future<TopKTiledRunTimeDataOrError> TryFindTopKBestTilingsWithTilingSpace(
             return dim.type != TilingSpace::DimensionSemantics::kSequential ||
                    (dim.hlo->opcode() == HloOpcode::kReduce &&
                     dim.hlo->dimensions().size() == 1);
-          });
+          }) &&
+      absl::c_count_if(
+          base->tiling_space->dimensions(),
+          [](const TilingSpace::DimensionInfo& dim) {
+            return dim.type == TilingSpace::DimensionSemantics::kSequential &&
+                   SelectReductionTileSizes(dim).size() > 1;
+          }) <= kMaxTiledReductions;
   ABSL_ASSIGN_OR_RETURN(
       auto tilings,
       candidate_tiling_space.GetCandidateTilings(

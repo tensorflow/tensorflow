@@ -3336,6 +3336,50 @@ ENTRY main {
   EXPECT_THAT(multiple, Contains(seq_tiles_are(ElementsAre(128, 16, 128))));
   EXPECT_THAT(multiple, Contains(seq_tiles_are(ElementsAre(128, 256, 8))));
   EXPECT_THAT(multiple, Contains(seq_tiles_are(IsEmpty())));
+
+  auto get_top_k_four_reductions = [&](absl::string_view p3_shape,
+                                       int64_t r3_dim) {
+    return get_top_k_for_hlo(absl::Substitute(
+        R"(
+HloModule m
+add {
+  p0 = f32[] parameter(0)
+  p1 = f32[] parameter(1)
+  ROOT add = f32[] add(p0, p1)
+}
+fused {
+  p0 = f32[128,32]{1,0} parameter(0)
+  p1 = f32[128,32]{1,0} parameter(1)
+  p2 = f32[128,32]{1,0} parameter(2)
+  p3 = f32[$0]{1,0} parameter(3)
+  c0 = f32[] constant(0)
+  r0 = f32[32]{0} reduce(p0, c0), dimensions={0}, to_apply=add
+  r1 = f32[32]{0} reduce(p1, c0), dimensions={0}, to_apply=add
+  r2 = f32[32]{0} reduce(p2, c0), dimensions={0}, to_apply=add
+  r3 = f32[32]{0} reduce(p3, c0), dimensions={$1}, to_apply=add
+  sum0 = f32[32]{0} add(r0, r1)
+  sum1 = f32[32]{0} add(sum0, r2)
+  ROOT root = f32[32]{0} add(sum1, r3)
+}
+ENTRY main {
+  p0 = f32[128,32]{1,0} parameter(0)
+  p1 = f32[128,32]{1,0} parameter(1)
+  p2 = f32[128,32]{1,0} parameter(2)
+  p3 = f32[$0]{1,0} parameter(3)
+  ROOT fusion = f32[32]{0} fusion(p0, p1, p2, p3), kind=kCustom, calls=fused
+})",
+        p3_shape, r3_dim));
+  };
+
+  // Up to 3 qualifying reductions are tiled (non-qualifying contiguous
+  // reductions do not count toward the limit).
+  EXPECT_THAT(get_top_k_four_reductions("32,128", /*r3_dim=*/1),
+              Contains(seq_tiles_are(ElementsAre(128, 8, 8, 8))));
+
+  // More than 3 qualifying reductions fall back to untiled.
+  auto four_qualifying = get_top_k_four_reductions("128,32", /*r3_dim=*/0);
+  EXPECT_THAT(four_qualifying, Not(IsEmpty()));
+  EXPECT_THAT(four_qualifying, Each(seq_tiles_are(IsEmpty())));
 }
 
 TEST_F(GpuIndexingPerformanceModelTest,
