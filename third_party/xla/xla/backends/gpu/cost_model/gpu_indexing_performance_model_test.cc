@@ -3497,6 +3497,256 @@ ENTRY main {
       symbolic_computation, /*tile_sizes=*/{32, 32}, device_info));
 }
 
+constexpr absl::string_view kArgmaxWithS64IndexFusion = R"(
+HloModule m
+
+argmax {
+  acc_v = f32[] parameter(0)
+  acc_i = s64[] parameter(1)
+  v = f32[] parameter(2)
+  i = s64[] parameter(3)
+  ge = pred[] compare(acc_v, v), direction=GE
+  best_v = f32[] select(ge, acc_v, v)
+  best_i = s64[] select(ge, acc_i, i)
+  ROOT r = (f32[], s64[]) tuple(best_v, best_i)
+}
+
+fused_computation {
+  p0 = f32[256,512] parameter(0)
+  idx = s64[256,512] iota(), iota_dimension=1
+  c0 = f32[] constant(-inf)
+  c1 = s64[] constant(0)
+  ROOT r = (f32[256], s64[256]) reduce(p0, idx, c0, c1), dimensions={1}, to_apply=argmax
+}
+
+ENTRY main {
+  p0 = f32[256,512] parameter(0)
+  ROOT fusion = (f32[256], s64[256]) fusion(p0), kind=kCustom, calls=fused_computation
+}
+)";
+
+TEST_F(GpuIndexingPerformanceModelTest,
+       VariadicReduceCountsAllOutputsForSharedMemory) {
+  ASSERT_OK_AND_ASSIGN(auto module,
+                       ParseAndReturnVerifiedModule(kArgmaxWithS64IndexFusion));
+  auto fusion_adaptor = HloFusionAdaptor::ForInstruction(
+      module->entry_computation()->root_instruction());
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<TilingSpace> tiling_space,
+                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK(tiling_space->AssignTileSizes({16, 64}));
+  ASSERT_OK_AND_ASSIGN(
+      TiledHloComputation tiled_computation,
+      TiledHloComputation::Tile(*fusion_adaptor, std::move(tiling_space)));
+
+  // The output tile holds 16 elements of each output: 16 * (4 + 8) = 192
+  // bytes, not the 64 bytes of the first output alone. The reduced tile size
+  // (64) is larger than a warp, and the largest live tile (16 * 64 = 1024)
+  // needs 2 warps that each store their partial output tile: 2 * 192 bytes.
+  EXPECT_EQ(internal::EstimateSharedMemoryUsagePerBlock(tiled_computation,
+                                                        device_info_),
+            384);
+}
+
+TEST_F(GpuIndexingPerformanceModelTest,
+       VariadicReduceCountsAllOutputsForRegisters) {
+  ASSERT_OK_AND_ASSIGN(auto module,
+                       ParseAndReturnVerifiedModule(kArgmaxWithS64IndexFusion));
+  auto fusion_adaptor = HloFusionAdaptor::ForInstruction(
+      module->entry_computation()->root_instruction());
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<TilingSpace> tiling_space,
+                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK_AND_ASSIGN(
+      TiledHloComputation symbolic_computation,
+      TiledHloComputation::Tile(*fusion_adaptor, std::move(tiling_space)));
+
+  // Roots, operands and iotas may use 40% of the registers: 320.
+  se::DeviceDescription device_info = device_info_;
+  device_info.set_registers_per_block_limit(800);
+  // The parameter tile takes 4 * 32 = 128 registers, the 64-bit iota tile
+  // 2 * 128 = 256, and the reduce tile 4 elements * (1 + 2) = 12.
+  EXPECT_TRUE(
+      internal::DoesTilingFitInRegisters(*fusion_adaptor, symbolic_computation,
+                                         /*tile_sizes=*/{4, 32}, device_info));
+  // The input tiles still take 128 and 256 registers. The reduce tile takes
+  // 128 elements * (1 + 2) = 384 registers, which is over the limit. Twice
+  // the first output (256 registers) would fit.
+  EXPECT_FALSE(
+      internal::DoesTilingFitInRegisters(*fusion_adaptor, symbolic_computation,
+                                         /*tile_sizes=*/{128, 1}, device_info));
+}
+
+TEST_F(GpuIndexingPerformanceModelTest,
+       RegistersOfEachOutputAreCountedWithItsOwnTileSize) {
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(R"(
+HloModule m
+
+fused_computation {
+  p0 = f32[16,512] parameter(0)
+  p1 = s64[16,256] parameter(1)
+  p2 = s64[16,256] parameter(2)
+  ag = (f32[32,512], s64[32,256], s64[32,256]) all-gather(p0, p1, p2), replica_groups={{0,1}}, dimensions={0}
+  gte0 = f32[32,512] get-tuple-element(ag), index=0
+  gte1 = s64[32,256] get-tuple-element(ag), index=1
+  gte2 = s64[32,256] get-tuple-element(ag), index=2
+  ROOT t = (f32[32,512], s64[32,256], s64[32,256]) tuple(gte0, gte1, gte2)
+}
+
+ENTRY main {
+  p0 = f32[16,512] parameter(0)
+  p1 = s64[16,256] parameter(1)
+  p2 = s64[16,256] parameter(2)
+  ROOT fusion = (f32[32,512], s64[32,256], s64[32,256]) fusion(p0, p1, p2), kind=kCustom, calls=fused_computation
+}
+)"));
+  auto fusion_adaptor = HloFusionAdaptor::ForInstruction(
+      module->entry_computation()->root_instruction());
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<TilingSpace> tiling_space,
+                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK_AND_ASSIGN(
+      TiledHloComputation symbolic_computation,
+      TiledHloComputation::Tile(*fusion_adaptor, std::move(tiling_space)));
+
+  // Roots and operands may use 40% of the registers (516), the all-gather all
+  // of them (1290).
+  se::DeviceDescription device_info = device_info_;
+  device_info.set_registers_per_block_limit(1290);
+  // Outputs use 512 + 2 * 256 + 2 * 8 = 1040 registers (fits). Reusing tile 0
+  // (2560) or pairing an s64 output with tile 0 (>= 1296) would exceed 1290.
+  EXPECT_TRUE(internal::DoesTilingFitInRegisters(
+      *fusion_adaptor, symbolic_computation,
+      /*tile_sizes=*/{1, 512, 1, 256, 1, 8}, device_info));
+  // Each root and operand uses 512 registers (<= 516), while all three outputs
+  // of the all-gather together use 512 + 512 + 512 = 1536 > 1290. Ignoring any
+  // output or reusing tile 2 (1280) would wrongly fit.
+  EXPECT_FALSE(internal::DoesTilingFitInRegisters(
+      *fusion_adaptor, symbolic_computation,
+      /*tile_sizes=*/{1, 512, 1, 256, 1, 256}, device_info));
+}
+
+TEST_F(GpuIndexingPerformanceModelTest,
+       VariadicReduceWritesEachOutputAtItsOwnRate) {
+  ASSERT_OK_AND_ASSIGN(auto module,
+                       ParseAndReturnVerifiedModule(kArgmaxWithS64IndexFusion));
+  auto fusion_adaptor = HloFusionAdaptor::ForInstruction(
+      module->entry_computation()->root_instruction());
+
+  ASSERT_OK_AND_ASSIGN(
+      EstimateRunTimeData result,
+      indexing_cost_model_.EstimateRunTimeForTiledFusion(
+          *fusion_adaptor, BlockLevelParameters{/*output_tile_sizes=*/{{4}},
+                                                /*num_warps=*/1}));
+
+  // A tile of 4 elements is 16 bytes of f32 (0.25 of a 64-byte transaction)
+  // and 32 bytes of s64 (0.5 of a 64-byte transaction).
+  ASSERT_EQ(device_info_.dram_to_l2_transaction_size_bytes(), 64);
+  const double peak_bw = device_info_.memory_bandwidth();
+  EXPECT_NEAR(
+      absl::ToDoubleNanoseconds(result.write_time),
+      absl::ToDoubleNanoseconds(absl::Seconds(256 * 4 / (0.25 * peak_bw)) +
+                                absl::Seconds(256 * 8 / (0.5 * peak_bw))),
+      1.0);
+}
+
+TEST_F(GpuIndexingPerformanceModelTest, ScanRootWriteTimeIncludesUntiledCarry) {
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(R"(
+HloModule m
+
+add {
+  p0 = f32[4096] parameter(0)
+  p1 = f32[4096] parameter(1)
+  sum = f32[4096] add(p0, p1)
+  ROOT tuple = (f32[4096], f32[4096]) tuple(sum, sum)
+}
+
+scan_fusion {
+  p0 = f32[4096,16] parameter(0)
+  init = f32[4096] parameter(1)
+  ROOT scan = (f32[4096,16], f32[4096]) scan(p0, init), dimensions={1},
+    num_carries=1, is_associative=true, to_apply=add
+}
+
+ENTRY main {
+  p0 = f32[4096,16] parameter(0)
+  init = f32[4096] parameter(1)
+  ROOT fusion = (f32[4096,16], f32[4096]) fusion(p0, init), kind=kCustom, calls=scan_fusion
+}
+)"));
+  ASSERT_EQ(device_info_.dram_to_l2_transaction_size_bytes(), 64);
+  auto fusion_adaptor = HloFusionAdaptor::ForInstruction(
+      module->entry_computation()->root_instruction());
+
+  BlockLevelParameters params;
+  params.output_tile_sizes = {{1}};
+  params.sequential_tile_sizes = {16};
+  params.num_warps = 1;
+  ASSERT_OK_AND_ASSIGN(EstimateRunTimeData result,
+                       indexing_cost_model_.EstimateRunTimeForTiledFusion(
+                           *fusion_adaptor, params));
+
+  // Output 0's tile is 16 f32 elements (64 bytes = full transaction). The
+  // untiled carry (4096 f32 elements) must still be included in write_time.
+  const int64_t total_bytes = (4096 * 16 + 4096) * 4;
+  EXPECT_EQ(result.bytes_written, total_bytes);
+  EXPECT_NEAR(
+      absl::ToDoubleNanoseconds(result.write_time),
+      absl::ToDoubleNanoseconds(absl::Seconds(static_cast<double>(total_bytes) /
+                                              device_info_.memory_bandwidth())),
+      1.0);
+}
+
+TEST_F(GpuIndexingPerformanceModelTest,
+       VariadicReduceCountsAllOutputsForOccupancy) {
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(R"(
+HloModule m
+
+add {
+  acc0 = f32[] parameter(0)
+  acc1 = s64[] parameter(1)
+  x0 = f32[] parameter(2)
+  x1 = s64[] parameter(3)
+  sum0 = f32[] add(acc0, x0)
+  sum1 = s64[] add(acc1, x1)
+  ROOT r = (f32[], s64[]) tuple(sum0, sum1)
+}
+
+fused_computation {
+  p0 = f32[3145728,16] parameter(0)
+  p1 = s64[3145728,16] parameter(1)
+  c0 = f32[] constant(0)
+  c1 = s64[] constant(0)
+  ROOT r = (f32[3145728], s64[3145728]) reduce(p0, p1, c0, c1), dimensions={1}, to_apply=add
+}
+
+ENTRY main {
+  p0 = f32[3145728,16] parameter(0)
+  p1 = s64[3145728,16] parameter(1)
+  ROOT fusion = (f32[3145728], s64[3145728]) fusion(p0, p1), kind=kCustom, calls=fused_computation
+}
+)"));
+  auto fusion_adaptor = HloFusionAdaptor::ForInstruction(
+      module->entry_computation()->root_instruction());
+
+  BlockLevelParameters params;
+  params.output_tile_sizes = {{8192}};
+  params.sequential_tile_sizes = {1};
+  params.num_warps = 8;
+  ASSERT_OK_AND_ASSIGN(EstimateRunTimeData data,
+                       indexing_cost_model_.EstimateRunTimeForTiledFusion(
+                           *fusion_adaptor, params));
+
+  const absl::Duration memory_time = data.read_time + data.write_time;
+  const absl::Duration fully_overlapped =
+      GpuPerformanceModelBase::CombineComputeAndMemoryAccessTime(
+          data.compute_time, memory_time);
+  const double lost_overlap_fraction =
+      absl::FDivDuration(data.exec_time - fully_overlapped,
+                         data.compute_time + memory_time - fully_overlapped);
+  // Counting both outputs gives the reduce tile 8192 * (1 + 2) = 24576
+  // registers (vs 16384 for p1), limiting each 65536-register core to 2
+  // resident blocks instead of 4.
+  EXPECT_NEAR(lost_overlap_fraction, 1.0 / 2, 1e-4);
+}
+
 TEST_F(GpuIndexingPerformanceModelTest,
        DoesTilingFitInSharedMemory_IgnoresUnfusedProducerOperands) {
   ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(R"(

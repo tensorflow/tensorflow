@@ -709,7 +709,8 @@ ENTRY main {
   ASSERT_EQ(device_info_.dram_to_l2_transaction_size_bytes(),
             kExpectedDramToL2TransactionSize);
 
-  auto root_utilization = [&](absl::Span<const int64_t> tile_sizes) {
+  auto root_utilization = [&](absl::Span<const int64_t> tile_sizes,
+                              int64_t output_index) {
     auto fusion_adaptor = HloFusionAdaptor::ForInstruction(
         module->entry_computation()->root_instruction());
     absl::StatusOr<std::unique_ptr<TilingSpace>> tiling_space =
@@ -720,14 +721,18 @@ ENTRY main {
         TiledHloComputation::Tile(*fusion_adaptor, std::move(*tiling_space));
     CHECK_OK(tiled_computation);
     return BandwidthUtilizationRateHeuristicForTiledMemoryAccess(
-        *tiled_computation->roots()[0], device_info_);
+        *tiled_computation->roots()[0], device_info_, output_index);
   };
 
-  // The first output decides: a tile of 4 f32 elements uses 16 bytes of a
-  // transaction, and a tile of 16 f32 elements uses a full one.
-  EXPECT_DOUBLE_EQ(root_utilization({4, 32}),
+  // A tile of 4 elements uses 16 bytes of a transaction for f32 and 32 bytes
+  // for s64.
+  EXPECT_DOUBLE_EQ(root_utilization({4, 32}, 0),
                    16.0 / kExpectedDramToL2TransactionSize);
-  EXPECT_DOUBLE_EQ(root_utilization({16, 32}), 1.0);
+  EXPECT_DOUBLE_EQ(root_utilization({4, 32}, 1),
+                   32.0 / kExpectedDramToL2TransactionSize);
+  // A tile of 16 elements uses full transactions for both.
+  EXPECT_DOUBLE_EQ(root_utilization({16, 32}, 0), 1.0);
+  EXPECT_DOUBLE_EQ(root_utilization({16, 32}, 1), 1.0);
 }
 
 TEST_F(CoalescingTest, TransposeLargeOuterDimExceedingInt32Max) {

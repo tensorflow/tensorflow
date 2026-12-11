@@ -115,17 +115,15 @@ bool IsReadCoalescedHeuristic(HloFusionAnalysis::EmitterFusionKind fusion_kind,
 
 double BandwidthUtilizationRateHeuristicForTiledMemoryAccess(
     const TiledHloInstruction& hbm_access_instr,
-    const se::DeviceDescription& device_info) {
-  const HloInstruction* hlo = hbm_access_instr.hlo();
-  // A tuple-shaped instruction is approximated by its first output. The other
-  // outputs can differ in element type and layout.
-  const Shape& shape = GetFirstShape(hlo);
+    const se::DeviceDescription& device_info, int64_t output_index) {
+  const Tile& tile = hbm_access_instr.tile(output_index);
+  const Shape& shape = GetFirstShape(hbm_access_instr.hlo(), output_index);
 
   absl::StatusOr<llvm::SmallVector<int64_t>> tile_sizes =
-      hbm_access_instr.tile(0).GetStaticTileSizes();
+      tile.GetStaticTileSizes();
   CHECK_OK(tile_sizes);
   absl::StatusOr<llvm::SmallVector<int64_t>> tile_strides =
-      hbm_access_instr.tile(0).GetStaticTileStrides();
+      tile.GetStaticTileStrides();
   CHECK_OK(tile_strides);
 
   // Compute the number of elements in the contiguous part of the tile.
