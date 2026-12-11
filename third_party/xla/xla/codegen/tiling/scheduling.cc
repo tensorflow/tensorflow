@@ -589,15 +589,108 @@ std::string Schedule::ToString() const {
 
 namespace {
 
+absl::Status ValidateGroupDim(absl::Span<const int64_t> parallel_counts,
+                              int32_t num_groups, int64_t group_dim) {
+  if (num_groups <= 1) {
+    return absl::OkStatus();
+  }
+  const int64_t num_parallel = parallel_counts.size();
+  if (group_dim < 0 || group_dim >= num_parallel) {
+    return absl::InvalidArgumentError(absl::StrFormat(
+        "group_dim (%d) must be in [0, %d).", group_dim, num_parallel));
+  }
+  if (parallel_counts[group_dim] % num_groups != 0) {
+    return absl::InvalidArgumentError(absl::StrFormat(
+        "Parallel group_dim %d tile count (%d) must be divisible by "
+        "num_groups (%d).",
+        group_dim, parallel_counts[group_dim], num_groups));
+  }
+  return absl::OkStatus();
+}
+
+// Returns true when plain row-major order would mix the groups.
+// No tiles (a dim of size 0) -> false.
+// Example: all-gather of 2 GPUs with gather dim 1, 2x4 tiles.
+// group_dim = 1: columns 0-1 are GPU 0's data (group 0), columns 2-3 are
+// GPU 1's (group 1). Row-major order is row 0, then row 1, so the first half
+// (group 0) would get all of row 0 instead of columns 0-1. With 1x4 tiles,
+// row-major order already works.
+bool NeedsGroupSplit(absl::Span<const int64_t> parallel_counts,
+                     int32_t num_groups, int64_t group_dim) {
+  return Product(parallel_counts) > 0 && num_groups > 1 && group_dim > 0 &&
+         absl::c_any_of(parallel_counts.first(group_dim),
+                        [](int64_t n) { return n != 1; });
+}
+
+Schedule MakeRowMajorSchedule(
+    const TiledHloComputation& tiled_computation,
+    llvm::SmallVector<int64_t, 4> block_counts,
+    llvm::SmallVector<int64_t, 4> dim_ids,
+    llvm::SmallVector<int64_t, 4> parallel_dim_block_counts,
+    llvm::SmallVector<int64_t, 4> parallel_dim_ids, SymbolicExpr global_tile_id,
+    bool use_dot_permutation) {
+  if (use_dot_permutation) {
+    llvm::SmallVector<int64_t> permutation =
+        GetParallelDimensionsPermutation(tiled_computation);
+    if (!permutation.empty()) {
+      parallel_dim_block_counts = llvm::to_vector<4>(
+          xla::Permute(parallel_dim_block_counts, permutation));
+      parallel_dim_ids =
+          llvm::to_vector<4>(xla::Permute(parallel_dim_ids, permutation));
+    }
+  }
+  block_counts.append(parallel_dim_block_counts);
+  dim_ids.append(parallel_dim_ids);
+  llvm::SmallVector<SymbolicExpr, 4> delinearized_pid = DelinearizeIndex(
+      block_counts, global_tile_id, tiled_computation.GetMLIRContext());
+  Schedule schedule;
+  for (const auto& [dim_id, expr] : llvm::zip(dim_ids, delinearized_pid)) {
+    schedule.dim_id_to_pid_expr[dim_id] = expr;
+  }
+  schedule.num_tiles = Product(block_counts);
+  return schedule;
+}
+
+// Numbers the tiles group by group, row-major inside each group.
+// Example: all-gather of 2 GPUs with gather dim 1, 2x4 tiles.
+// group_dim = 1: columns 0-1 are GPU 0's data (group 0), columns 2-3 are
+// GPU 1's (group 1).
+//   tile:    0     1     2     3   |   4     5     6     7
+//   (r, c): (0,0) (0,1) (1,0) (1,1) | (0,2) (0,3) (1,2) (1,3)
+Schedule MakeGroupedSchedule(
+    absl::Span<const int64_t> parallel_dim_block_counts,
+    absl::Span<const int64_t> parallel_dim_ids, SymbolicExpr global_tile_id,
+    int32_t num_groups, int64_t group_dim, mlir::MLIRContext* ctx) {
+  const int64_t num_parallel = parallel_dim_block_counts.size();
+  const int64_t inner_group_tiles =
+      parallel_dim_block_counts[group_dim] / num_groups;
+  llvm::SmallVector<int64_t, 4> block_counts = {num_groups};
+  for (int64_t d = 0; d < num_parallel; ++d) {
+    block_counts.push_back(d == group_dim ? inner_group_tiles
+                                          : parallel_dim_block_counts[d]);
+  }
+  llvm::SmallVector<SymbolicExpr, 4> delinearized_pid =
+      DelinearizeIndex(block_counts, global_tile_id, ctx);
+  Schedule schedule;
+  const SymbolicExpr group_expr = delinearized_pid[0];
+  for (int64_t d = 0; d < num_parallel; ++d) {
+    const SymbolicExpr intra_expr = delinearized_pid[1 + d];
+    schedule.dim_id_to_pid_expr[parallel_dim_ids[d]] =
+        d == group_dim ? (inner_group_tiles == 1
+                              ? group_expr
+                              : group_expr * inner_group_tiles + intra_expr)
+                       : intra_expr;
+  }
+  schedule.num_tiles = Product(block_counts);
+  return schedule;
+}
+
 absl::StatusOr<Schedule> GetScheduleForTileId(
-    const TiledHloComputation& tiled_computation, SymbolicExpr global_tile_id) {
+    const TiledHloComputation& tiled_computation, SymbolicExpr global_tile_id,
+    int32_t num_groups, int64_t group_dim, bool use_dot_permutation) {
   mlir::MLIRContext* ctx = tiled_computation.GetMLIRContext();
   ABSL_ASSIGN_OR_RETURN(IndexWiseVariadicInfo variadic_info,
                    BuildIndexWiseVariadicInfo(tiled_computation));
-  if (!variadic_info.instructions.empty()) {
-    return GetIndexWiseVariadicSchedule(tiled_computation, variadic_info,
-                                        global_tile_id);
-  }
 
   // Compute the block counts for each replica and parallel dimension.
   // Replica dimensions are placed outermost so each contiguous group of
@@ -618,25 +711,27 @@ absl::StatusOr<Schedule> GetScheduleForTileId(
     }
   }
 
-  llvm::SmallVector<int64_t> permutation =
-      GetParallelDimensionsPermutation(tiled_computation);
-  if (!permutation.empty()) {
-    parallel_dim_block_counts = llvm::to_vector<4>(
-        xla::Permute(parallel_dim_block_counts, permutation));
-    parallel_dim_ids =
-        llvm::to_vector<4>(xla::Permute(parallel_dim_ids, permutation));
+  // TODO(b/579307586): Remove with the index-wise variadic branch.
+  if (num_groups > 1 &&
+      (!variadic_info.instructions.empty() || !dim_ids.empty())) {
+    return absl::UnimplementedError(
+        "Block groups are not supported on collective instructions.");
   }
-  block_counts.append(parallel_dim_block_counts);
-  dim_ids.append(parallel_dim_ids);
+  if (!variadic_info.instructions.empty()) {
+    return GetIndexWiseVariadicSchedule(tiled_computation, variadic_info,
+                                        global_tile_id);
+  }
 
-  llvm::SmallVector<SymbolicExpr, 4> delinearized_pid =
-      DelinearizeIndex(block_counts, global_tile_id, ctx);
-  Schedule schedule;
-  for (const auto& [dim_id, expr] : llvm::zip(dim_ids, delinearized_pid)) {
-    schedule.dim_id_to_pid_expr[dim_id] = expr;
+  ABSL_RETURN_IF_ERROR(
+      ValidateGroupDim(parallel_dim_block_counts, num_groups, group_dim));
+  if (NeedsGroupSplit(parallel_dim_block_counts, num_groups, group_dim)) {
+    return MakeGroupedSchedule(parallel_dim_block_counts, parallel_dim_ids,
+                               global_tile_id, num_groups, group_dim, ctx);
   }
-  schedule.num_tiles = Product(block_counts);
-  return schedule;
+  return MakeRowMajorSchedule(
+      tiled_computation, std::move(block_counts), std::move(dim_ids),
+      std::move(parallel_dim_block_counts), std::move(parallel_dim_ids),
+      global_tile_id, use_dot_permutation);
 }
 
 absl::Status ValidateNumPidsOptions(const BlockRangeScheduleOptions& options) {
@@ -706,7 +801,9 @@ absl::StatusOr<Schedule> GetSchedule(
   SymbolicExpr global_tile_id =
       num_tiles_per_pid > 1 ? first_tile + CreateDimExpr(1, ctx) : first_tile;
   ABSL_ASSIGN_OR_RETURN(Schedule schedule,
-                   GetScheduleForTileId(tiled_computation, global_tile_id));
+                   GetScheduleForTileId(tiled_computation, global_tile_id,
+                                        /*num_groups=*/1, /*group_dim=*/0,
+                                        /*use_dot_permutation=*/true));
   schedule.num_pids =
       CeilOfRatio<int64_t>(schedule.num_tiles, num_tiles_per_pid);
   schedule.num_tiles_per_pid = num_tiles_per_pid;
@@ -728,13 +825,15 @@ absl::StatusOr<Schedule> GetScheduleForNumPids(
   SymbolicExpr local_pid = CreateDimExpr(0, ctx);
   // Build the schedule in terms of a single tile index `d0` first, then
   // substitute each block's tile expression below.
-  ABSL_ASSIGN_OR_RETURN(Schedule schedule,
-                   GetScheduleForTileId(tiled_computation, local_pid));
-  if (schedule.num_tiles % options.num_groups != 0) {
-    return absl::InvalidArgumentError(
-        absl::StrFormat("num_tiles (%d) must be divisible by num_groups (%d).",
-                        schedule.num_tiles, options.num_groups));
-  }
+  // No dot traversal swap:
+  //  - every piece of code in a phase uses the same tile numbers, so the tile
+  //    order must not depend on each piece's root op;
+  //  - TODO(b/579307586): when a matmul is fused with a collective, decide the
+  //    dot swap once per phase and pass that choice to every schedule in it.
+  ABSL_ASSIGN_OR_RETURN(
+      Schedule schedule,
+      GetScheduleForTileId(tiled_computation, local_pid, options.num_groups,
+                           options.group_dim, /*use_dot_permutation=*/false));
   const int64_t tiles_per_group = schedule.num_tiles / options.num_groups;
   SymbolicExpr index_in_group =
       options.num_groups == 1 ? local_pid : local_pid % pids_per_group;

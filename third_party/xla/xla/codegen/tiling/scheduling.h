@@ -104,6 +104,8 @@ absl::StatusOr<Schedule> GetSchedule(
 //  - num_groups: blocks are split into this many equal groups (one per GPU in
 //    a collective), each spreading its own share of the tiles. > 0 and divides
 //    num_pids.
+//  - With num_groups > 1, each group gets an equal slice of group_dim:
+//    4 columns, 2 groups -> group 0 gets columns 0-1, group 1 columns 2-3.
 struct BlockRangeScheduleOptions {
   int32_t num_pids = 1;
   int32_t num_groups = 1;
@@ -111,6 +113,9 @@ struct BlockRangeScheduleOptions {
   // [0, num_pids / num_groups). If tiles don't divide evenly, the extra tiles
   // go to start_block and the blocks after it, wrapping around.
   int32_t start_block = 0;
+  // Which dim is split between groups, counted among parallel dims only.
+  // Unused when num_groups == 1.
+  int64_t group_dim = 0;
 };
 
 // Builds the Schedule of one tiled computation on options.num_pids blocks

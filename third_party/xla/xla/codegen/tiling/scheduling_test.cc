@@ -906,9 +906,15 @@ struct ScheduleForNumPidsCase {
 
 struct InvalidScheduleArgsCase {
   std::string name;
+  int64_t rows = 3;
+  int64_t cols = 3;
+  std::string hlo = "";
+  std::vector<int64_t> tile_sizes = {1, 32};
   int32_t num_pids;
   int32_t num_groups = 1;
   int32_t start_block = 0;
+  int64_t group_dim = 0;
+  absl::StatusCode expected_code = absl::StatusCode::kInvalidArgument;
   std::string expected_error;
 };
 
@@ -992,6 +998,40 @@ INSTANTIATE_TEST_SUITE_P(
          .options = {.num_pids = 8, .num_groups = 2, .start_block = 2},
          .expected_tiles = {"(0,3)", "(0,4)", "(0,0) (0,1)", "(0,2)", "(1,3)",
                             "(1,4)", "(1,0) (1,1)", "(1,2)"}},
+        // Split along col dim: group 0 gets col 0, group 1 gets col 1.
+        {.name = "GroupDim1InnerTilePerGroup",
+         .tile_counts = {2, 2},
+         .options = {.num_pids = 4, .num_groups = 2, .group_dim = 1},
+         .expected_tiles = {"(0,0)", "(1,0)", "(0,1)", "(1,1)"}},
+        // Leading dim is 1, so split along col dim keeps row-major order.
+        {.name = "GroupDim1UnitLeadingDim",
+         .tile_counts = {1, 4},
+         .options = {.num_pids = 4, .num_groups = 2, .group_dim = 1},
+         .expected_tiles = {"(0,0)", "(0,1)", "(0,2)", "(0,3)"}},
+        // Split along col dim with 2 cols per group.
+        {.name = "GroupDim1MultiInnerTiles",
+         .tile_counts = {2, 4},
+         .options = {.num_pids = 4, .num_groups = 2, .group_dim = 1},
+         .expected_tiles = {"(0,0) (0,1)", "(1,0) (1,1)", "(0,2) (0,3)",
+                            "(1,2) (1,3)"}},
+        // Zero tiles: skips group-split math and gives every block 0 tiles.
+        {.name = "ZeroLeadingDimWithGroups",
+         .tile_counts = {0, 4},
+         .options = {.num_pids = 4, .num_groups = 2, .group_dim = 1},
+         .expected_tiles = {"", "", "", ""}},
+        // Single group ignores group_dim even when out of range.
+        {.name = "SingleGroupIgnoresGroupDim",
+         .tile_counts = {2, 4},
+         .options = {.num_pids = 4, .num_groups = 1, .group_dim = 5},
+         .expected_tiles = {"(0,0) (0,1)", "(0,2) (0,3)", "(1,0) (1,1)",
+                            "(1,2) (1,3)"}},
+        // 3D split along middle dim: group 0 gets index 0, group 1 gets
+        // index 1.
+        {.name = "ThreeDMiddleGroupDim",
+         .tile_counts = {2, 2, 2},
+         .options = {.num_pids = 4, .num_groups = 2, .group_dim = 1},
+         .expected_tiles = {"(0,0,0) (0,0,1)", "(1,0,0) (1,0,1)",
+                            "(0,1,0) (0,1,1)", "(1,1,0) (1,1,1)"}},
     }),
     [](const auto& info) { return info.param.name; });
 
@@ -1021,10 +1061,7 @@ TEST_F(SchedulingTest, GetSchedulePreservesNumTilesPerPidForTileCounts) {
   EXPECT_EQ(next_tile, 5);
 }
 
-// 2 peers x 3 tiles/peer = 6 tiles across 4 blocks: pids 0,1 get 2; 2,3 get 1.
-TEST_F(SchedulingTest, GetScheduleForNumPidsVariadicAllGather) {
-  ASSERT_OK_AND_ASSIGN(const TiledHloComputation tiled,
-                       ParseAndTile(R"(
+constexpr absl::string_view kVariadicAllGatherHlo = R"(
     f {
       p0 = s32[1,3] parameter(0)
       p1 = s32[1] parameter(1)
@@ -1038,8 +1075,12 @@ TEST_F(SchedulingTest, GetScheduleForNumPidsVariadicAllGather) {
       p0 = s32[1,3] parameter(0)
       p1 = s32[1] parameter(1)
       ROOT fusion = (s32[2,3], s32[2]) fusion(p0, p1), kind=kCustom, calls=f
-    })",
-                                    {1, 1, 1}));
+    })";
+
+// 2 peers x 3 tiles/peer = 6 tiles across 4 blocks: pids 0,1 get 2; 2,3 get 1.
+TEST_F(SchedulingTest, GetScheduleForNumPidsVariadicAllGather) {
+  ASSERT_OK_AND_ASSIGN(const TiledHloComputation tiled,
+                       ParseAndTile(kVariadicAllGatherHlo, {1, 1, 1}));
   ASSERT_OK_AND_ASSIGN(const Schedule schedule,
                        GetScheduleForNumPids(tiled, {.num_pids = 4}));
   EXPECT_EQ(schedule.num_tiles, 6);
@@ -1080,19 +1121,37 @@ TEST_F(SchedulingTest, GetScheduleForNumPidsHandlesMoreThanInt32MaxTiles) {
                        HasSubstr("exceeds INT32_MAX")));
 }
 
+TEST_F(SchedulingTest, GetScheduleForNumPidsKeepsDotTileOrder) {
+  // Even when LHS < RHS (where GetSchedule swaps m/n), GetScheduleForNumPids
+  // keeps natural [0, 1] parallel order.
+  ASSERT_OK_AND_ASSIGN(const TiledHloComputation dot_tiled,
+                       ParseAndTile(R"(
+        f { a = f32[32,16] parameter(0) b = f32[16,64] parameter(1)
+            ROOT d = f32[32,64] dot(a, b), lhs_contracting_dims={1}, rhs_contracting_dims={0} }
+        ENTRY e { a = f32[32,16] parameter(0) b = f32[16,64] parameter(1)
+            ROOT f = f32[32,64] fusion(a, b), kind=kCustom, calls=f })",
+                                    {16, 16, 16}));
+  ASSERT_OK_AND_ASSIGN(const Schedule dot_sched,
+                       GetScheduleForNumPids(dot_tiled, {.num_pids = 8}));
+  EXPECT_EQ(dot_sched.GetPidExpr(0).Evaluate({1}), 0);
+  EXPECT_EQ(dot_sched.GetPidExpr(1).Evaluate({1}), 1);
+}
+
 class ScheduleForNumPidsRejectsInvalidArgsTest
     : public SchedulingTest,
       public testing::WithParamInterface<InvalidScheduleArgsCase> {};
 
 TEST_P(ScheduleForNumPidsRejectsInvalidArgsTest, RejectsInvalidArgs) {
   const InvalidScheduleArgsCase& tc = GetParam();
+  const std::string hlo =
+      tc.hlo.empty() ? MakeNegateHlo(tc.rows, tc.cols) : tc.hlo;
   ASSERT_OK_AND_ASSIGN(const TiledHloComputation tiled,
-                       ParseAndTile(MakeNegateHlo(3, 3), {1, 32}));
+                       ParseAndTile(hlo, tc.tile_sizes));
   EXPECT_THAT(GetScheduleForNumPids(tiled, {.num_pids = tc.num_pids,
                                             .num_groups = tc.num_groups,
-                                            .start_block = tc.start_block}),
-              StatusIs(absl::StatusCode::kInvalidArgument,
-                       HasSubstr(tc.expected_error)));
+                                            .start_block = tc.start_block,
+                                            .group_dim = tc.group_dim}),
+              StatusIs(tc.expected_code, HasSubstr(tc.expected_error)));
 }
 
 INSTANTIATE_TEST_SUITE_P(
@@ -1122,7 +1181,49 @@ INSTANTIATE_TEST_SUITE_P(
         {.name = "TilesNotDivisibleByGroups",
          .num_pids = 4,
          .num_groups = 2,
-         .expected_error = "num_tiles (9) must be divisible by num_groups (2)"},
+         .expected_error =
+             "Parallel group_dim 0 tile count (3) must be divisible by "
+             "num_groups (2)"},
+        {.name = "GroupDimNotDivisibleByGroups",
+         .rows = 2,
+         .cols = 3,
+         .num_pids = 4,
+         .num_groups = 2,
+         .group_dim = 1,
+         .expected_error =
+             "Parallel group_dim 1 tile count (3) must be divisible by "
+             "num_groups (2)"},
+        {.name = "NegativeGroupDim",
+         .num_pids = 4,
+         .num_groups = 2,
+         .group_dim = -1,
+         .expected_error = "group_dim (-1) must be in [0, 2)"},
+        {.name = "GroupDimTooLarge",
+         .num_pids = 4,
+         .num_groups = 2,
+         .group_dim = 2,
+         .expected_error = "group_dim (2) must be in [0, 2)"},
+        {.name = "RejectsVariadicAllGatherWithGroups",
+         .hlo = std::string(kVariadicAllGatherHlo),
+         .tile_sizes = {1, 1, 1},
+         .num_pids = 4,
+         .num_groups = 2,
+         .expected_code = absl::StatusCode::kUnimplemented,
+         .expected_error =
+             "Block groups are not supported on collective instructions."},
+        {.name = "RejectsTwoShotAllGatherWithGroups",
+         .hlo = R"(
+            f { p0 = f32[6,2] parameter(0)
+                ROOT ag = f32[6,8] all-gather(p0), replica_groups={{0,1,2,3}},
+                  dimensions={1}, backend_config={"collective_backend_config":{"kernel_strategy":"KERNEL_STRATEGY_TRITON_TWO_SHOT"}} }
+            ENTRY e { p0 = f32[6,2] parameter(0)
+                      ROOT fusion = f32[6,8] fusion(p0), kind=kCustom, calls=f })",
+         .tile_sizes = {2, 1},
+         .num_pids = 4,
+         .num_groups = 2,
+         .expected_code = absl::StatusCode::kUnimplemented,
+         .expected_error =
+             "Block groups are not supported on collective instructions."},
     }),
     [](const auto& info) { return info.param.name; });
 
