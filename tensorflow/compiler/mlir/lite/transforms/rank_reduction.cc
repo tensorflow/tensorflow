@@ -17,6 +17,7 @@ limitations under the License.
 #include <memory>
 #include <utility>
 
+#include "llvm/ADT/APInt.h"
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/Support/MathExtras.h"
@@ -196,12 +197,16 @@ bool canLiftThroughSlice(SliceOp slice_op, ArrayRef<int> squeezed_indices) {
   auto size_attr = getIterativeConstantValue(slice_op.getSize());
   if (!begin_attr || !size_attr) return false;
 
-  auto begin_values = begin_attr.getValues<int32_t>();
-  auto size_values = size_attr.getValues<int32_t>();
+  // `begin` and `size` may be i32 or i64; read them width-agnostically.
+  auto begin_values = begin_attr.getValues<APInt>();
+  auto size_values = size_attr.getValues<APInt>();
 
   auto slice_input_ty = cast<RankedTensorType>(slice_op.getInput().getType());
   for (int i : squeezed_indices) {
-    if (begin_values[i] != 0 || size_values[i] != 1) return false;
+    if (begin_values[i].getSExtValue() != 0 ||
+        size_values[i].getSExtValue() != 1) {
+      return false;
+    }
     if (slice_input_ty.getDimSize(i) != 1) return false;
   }
   return true;
