@@ -31,6 +31,7 @@ py_binary(
         "//tensorflow/tools/tensorflow_builder/config_detector/data/golden:cuda_cc_golden",
     ],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":cuda_compute_capability_lib",
         "@absl_py//absl:app",
@@ -42,6 +43,7 @@ py_binary(
     name = "cuda_compute_capability",
     srcs = ["data/cuda_compute_capability.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "@absl_py//absl:app",
         "@absl_py//absl/flags",
@@ -53,6 +55,7 @@ py_library(
     name = "cuda_compute_capability_lib",
     srcs = ["data/cuda_compute_capability.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "@absl_py//absl:app",
         "@absl_py//absl/flags",

@@ -32,6 +32,7 @@ py_library(
     name = "compat_checker",
     srcs = ["compat_checker.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow/python/platform:tf_logging",
         "//tensorflow/python/util:tf_inspect",
@@ -46,6 +47,7 @@ py_test(
     ],
     strict_deps = True,
     tags = ["no_pip"],
+    type_checking = False,
     deps = [
         ":compat_checker",
         # copybara:uncomment "//third_party/py/google/protobuf:use_fast_cpp_protos",

@@ -39,6 +39,7 @@ py_library(
     name = "system_info_lib",
     srcs = ["system_info_lib.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":gpu_info_lib",
         "//tensorflow:tensorflow_py",
@@ -54,6 +55,7 @@ py_library(
     name = "gpu_info_lib",
     srcs = ["gpu_info_lib.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow:tensorflow_py",
         "//tensorflow/core:protos_all_py",
@@ -67,6 +69,7 @@ py_binary(
     name = "system_info",
     srcs = ["system_info.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":system_info_lib",
         "@absl_py//absl:app",
@@ -79,6 +82,7 @@ py_library(
         "run_and_gather_logs_lib.py",
     ],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":gpu_info_lib",
         ":system_info_lib",
@@ -93,6 +97,7 @@ py_binary(
     name = "run_and_gather_logs",
     srcs = ["run_and_gather_logs.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = ["//visibility:public"],
     deps = [
         ":run_and_gather_logs_main_lib",
@@ -104,6 +109,7 @@ py_library(
     name = "run_and_gather_logs_main_lib",
     srcs = ["run_and_gather_logs.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = ["//visibility:public"],
     deps = [
         ":run_and_gather_logs_lib",

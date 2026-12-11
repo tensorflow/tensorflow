@@ -345,6 +345,7 @@ py_library(
     name = "transform_graph_py",
     srcs = ["__init__.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow/core:protos_all_py",
         "//tensorflow/python/util:_pywrap_transform_graph",
