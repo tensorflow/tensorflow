@@ -35,6 +35,21 @@ from tensorflow.python.util import nest
 from tensorflow.python.util import tf_decorator
 
 _GLOBAL_CUSTOM_OBJECTS = {}
+_THREAD_LOCAL_SAFE_MODE = threading.local()
+
+
+def in_safe_mode():
+  return getattr(_THREAD_LOCAL_SAFE_MODE, "safe_mode", True)
+
+
+@tf_contextlib.contextmanager
+def safe_mode_scope(safe_mode=True):
+  prev = in_safe_mode()
+  _THREAD_LOCAL_SAFE_MODE.safe_mode = safe_mode
+  try:
+    yield
+  finally:
+    _THREAD_LOCAL_SAFE_MODE.safe_mode = prev
 _GLOBAL_CUSTOM_NAMES = {}
 
 # Flag that determines whether to skip the NotImplementedError when calling

@@ -151,7 +151,8 @@ def save_model(model,
                             signatures, options, save_traces)
 
 
-def load_model(filepath, custom_objects=None, compile=True, options=None):  # pylint: disable=redefined-builtin
+def load_model(  # pylint: disable=redefined-builtin
+    filepath, custom_objects=None, compile=True, options=None, safe_mode=True):
   """Loads a model saved via `model.save()`.
 
   Usage:
@@ -180,6 +181,11 @@ def load_model(filepath, custom_objects=None, compile=True, options=None):  # py
           after loading.
       options: Optional `tf.saved_model.LoadOptions` object that specifies
         options for loading from SavedModel.
+      safe_mode: Boolean, whether to disallow unsafe `Lambda` layer
+        deserialization (Python bytecode). Defaults to `True`. Setting
+        `safe_mode=False` allows loading `Lambda` layers with arbitrary Python
+        bytecode, which can execute arbitrary code and should only be used
+        with trusted models.
 
   Returns:
       A Keras model instance. If the original model was compiled, and saved with
@@ -192,17 +198,18 @@ def load_model(filepath, custom_objects=None, compile=True, options=None):  # py
       ImportError: if loading from an hdf5 file and h5py is not available.
       IOError: In case of an invalid savefile.
   """
-  with generic_utils.SharedObjectLoadingScope():
-    with generic_utils.CustomObjectScope(custom_objects or {}):
-      with load_context.load_context(options):
-        if (h5py is not None and
-            (isinstance(filepath, h5py.File) or h5py.is_hdf5(filepath))):
-          return hdf5_format.load_model_from_hdf5(filepath, custom_objects,
-                                                  compile)
+  with generic_utils.safe_mode_scope(safe_mode):
+    with generic_utils.SharedObjectLoadingScope():
+      with generic_utils.CustomObjectScope(custom_objects or {}):
+        with load_context.load_context(options):
+          if (h5py is not None and
+              (isinstance(filepath, h5py.File) or h5py.is_hdf5(filepath))):
+            return hdf5_format.load_model_from_hdf5(filepath, custom_objects,
+                                                    compile)
 
-        filepath = path_to_string(filepath)
-        if isinstance(filepath, str):
-          return saved_model_load.load(filepath, compile, options)
+          filepath = path_to_string(filepath)
+          if isinstance(filepath, str):
+            return saved_model_load.load(filepath, compile, options)
 
   raise IOError(
       'Unable to load model. Filepath is not an hdf5 file (or h5py is not '
