@@ -57,6 +57,7 @@ py_binary(
     name = "upgrade_schema",
     srcs = ["upgrade_schema.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [":upgrade_schema_main_lib"],
 )
 
@@ -73,6 +74,7 @@ py_library(
         "@flatbuffers//:flatc",
     ],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow:tensorflow_py",
         "//tensorflow/python/platform:resource_loader",
