@@ -533,6 +533,7 @@ py_binary(
     testonly = True,
     srcs = ["filewrapper_testdata_generator.py"],
     compatible_with = get_compatible_with_portable(),
+    type_checking = False,
     deps = [
         "@absl_py//absl:app",
         "@absl_py//absl/flags",

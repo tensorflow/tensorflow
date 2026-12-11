@@ -719,6 +719,7 @@ py_test(
     name = "zip_writer_integration_test",
     srcs = ["zip_writer_integration_test.py"],
     data = [":zip_generator"],
+    type_checking = False,
     deps = [
         "@absl_py//absl/testing:absltest",
     ],

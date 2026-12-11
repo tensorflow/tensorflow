@@ -38,6 +38,7 @@ py_test(
     name = "checksum_mismatch_report_test",
     srcs = ["checksum_mismatch_report_test.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":checksum_mismatch_report",
         "//xla/backends/gpu/runtime:buffer_debug_log_proto_py",
