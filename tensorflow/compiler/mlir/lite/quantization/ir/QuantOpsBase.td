@@ -27,6 +27,8 @@ include "mlir/IR/OpBase.td"
 def QuantizationFork_Dialect : Dialect {
   let name = "quantfork";
   let cppNamespace = "::mlir::quantfork";
+  let useDefaultOperationRegistration = 1;
+  let hasInitializer = 0;
 }
 
 #endif // QUANT_FORK_BASE

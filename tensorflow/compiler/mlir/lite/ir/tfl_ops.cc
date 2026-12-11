@@ -907,10 +907,6 @@ Type TFLDialect::parseType(DialectAsmParser& parser) const {
 }
 
 void TFLDialect::initialize() {
-  addOperations<
-#define GET_OP_LIST
-#include "tensorflow/compiler/mlir/lite/ir/tfl_ops.cc.inc"
-      >();
   addAttributes<
 #define GET_ATTRDEF_LIST
 #include "tensorflow/compiler/mlir/lite/ir/tfl_ops_attrdefs.cc.inc"
