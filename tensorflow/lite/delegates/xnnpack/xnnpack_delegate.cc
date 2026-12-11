@@ -8134,6 +8134,43 @@ TfLiteIntArray* Delegate::PrepareOpsToDelegate(
   if (moe_nodes_to_delegate != nullptr) {
     moe_nodes_to_delegate->size = 0;
   }
+  // Recursively removes static-unpack producers feeding `consumer` (e.g.,
+  // DENSIFY -> DEQUANTIZE) from `static_unpack_nodes_` so TFLite keeps
+  // executing the full unpack chain for any consumer that reads from TFLite
+  // tensors rather than the XNNPACK subgraph.
+  auto erase_static_unpack_producers = [&](const TfLiteNode* consumer) {
+    if (consumer == nullptr || consumer->inputs == nullptr) {
+      return;
+    }
+    std::vector<int> worklist;
+    worklist.reserve(consumer->inputs->size);
+    for (int j = 0; j < consumer->inputs->size; j++) {
+      worklist.push_back(consumer->inputs->data[j]);
+    }
+    while (!worklist.empty()) {
+      const int tensor_id = worklist.back();
+      worklist.pop_back();
+      const auto it = quasi_static_tensors_producers.find(tensor_id);
+      if (it == quasi_static_tensors_producers.end()) {
+        continue;
+      }
+      const int producer_index = it->second;
+      if (static_unpack_nodes_.erase(producer_index) == 0) {
+        continue;
+      }
+      TfLiteNode* producer_node = nullptr;
+      TfLiteRegistration* producer_registration = nullptr;
+      if (context->GetNodeAndRegistration(
+              context, producer_index, &producer_node,
+              &producer_registration) == kTfLiteOk &&
+          producer_node != nullptr && producer_node->inputs != nullptr) {
+        for (int k = 0; k < producer_node->inputs->size; k++) {
+          worklist.push_back(producer_node->inputs->data[k]);
+        }
+      }
+    }
+  };
+
   for (int i = 0; i < execution_plan->size; ++i) {
     const int node_index = execution_plan->data[i];
 
@@ -8151,6 +8188,10 @@ TfLiteIntArray* Delegate::PrepareOpsToDelegate(
     if (moe_nodes_to_delegate != nullptr && registration != nullptr &&
         node != nullptr &&
         MoeExpertsDelegateKernel::IsMoeExpertsNode(registration, node)) {
+      // Both the singleton MoE kernel and the builtin fallback read their
+      // inputs from TFLite tensors, so producers of quasi-static inputs must
+      // still run.
+      erase_static_unpack_producers(node);
       if (MoeExpertsDelegateKernel::IsSupported(context, node, registration,
                                                 node_index) == kTfLiteOk) {
         moe_nodes_to_delegate->data[moe_nodes_to_delegate->size++] = node_index;
@@ -8165,15 +8206,7 @@ TfLiteIntArray* Delegate::PrepareOpsToDelegate(
                                        node_index) == kTfLiteOk) {
       // The QSA kernel reads its inputs from TFLite tensors, so producers of
       // quasi-static inputs must still run.
-      if (node->inputs != nullptr) {
-        for (int j = 0; j < node->inputs->size; j++) {
-          const auto it =
-              quasi_static_tensors_producers.find(node->inputs->data[j]);
-          if (it != quasi_static_tensors_producers.end()) {
-            static_unpack_nodes_.erase(it->second);
-          }
-        }
-      }
+      erase_static_unpack_producers(node);
       moe_nodes_to_delegate->data[moe_nodes_to_delegate->size++] = node_index;
       continue;
     }
@@ -8197,14 +8230,15 @@ TfLiteIntArray* Delegate::PrepareOpsToDelegate(
           is_supported_int8_tensor = false;
         }
       }
-      if (input_tensor.sparsity == nullptr &&
+      const int input_id = node->inputs->data[0];
+      const int output_id = node->outputs->data[0];
+      if (node_ids_for_input_tensor.find(output_id) !=
+              node_ids_for_input_tensor.end() &&
+          input_tensor.sparsity == nullptr &&
           (input_tensor.allocation_type == kTfLiteMmapRo ||
-           quasi_static_tensors.count(node->inputs->data[0]) != 0) &&
+           quasi_static_tensors.count(input_id) != 0) &&
           (input_tensor.type == kTfLiteFloat16 || is_supported_int8_tensor) &&
           output_tensor.type == kTfLiteFloat32) {
-        const int input_id = node->inputs->data[0];
-        const int output_id = node->outputs->data[0];
-
         // Mark any `f16`->`f32` that feed into GEMMs as "skipped".
         if (input_tensor.type == kTfLiteFloat16) {
           bool skip_this_node = true;
@@ -8242,10 +8276,6 @@ TfLiteIntArray* Delegate::PrepareOpsToDelegate(
         quasi_static_tensors_producers[output_id] = node_index;
         quasi_static_tensors.insert(output_id);
 
-        if (input_tensor.allocation_type != kTfLiteMmapRo) {
-          quasi_static_tensors_to_unpack.insert(input_id);
-        }
-
         // If dequantized input is sparse, so is its output
         if (static_sparse_weights_.count(input_id) != 0) {
           static_sparse_weights_.insert(output_id);
@@ -8268,17 +8298,20 @@ TfLiteIntArray* Delegate::PrepareOpsToDelegate(
           context->tensors[node->inputs->data[0]];
       const TfLiteTensor& output_tensor =
           context->tensors[node->outputs->data[0]];
+      const int output_id = node->outputs->data[0];
 
-      if (input_tensor.allocation_type == kTfLiteMmapRo &&
+      if (node_ids_for_input_tensor.find(output_id) !=
+              node_ids_for_input_tensor.end() &&
+          input_tensor.allocation_type == kTfLiteMmapRo &&
           input_tensor.sparsity != nullptr &&
           (input_tensor.type == kTfLiteFloat16 ||
            input_tensor.type == kTfLiteInt8 ||
            input_tensor.type == kTfLiteFloat32) &&
           output_tensor.type == input_tensor.type) {
         static_unpack_nodes_.insert(node_index);
-        quasi_static_tensors_producers[node->outputs->data[0]] = node_index;
-        quasi_static_tensors.insert(node->outputs->data[0]);
-        static_sparse_weights_.insert(node->outputs->data[0]);
+        quasi_static_tensors_producers[output_id] = node_index;
+        quasi_static_tensors.insert(output_id);
+        static_sparse_weights_.insert(output_id);
 
         // Skip this node for now. If output of the node is consumed only by
         // delegated nodes, it will be added to nodes_to_delegate in the end.
@@ -8293,14 +8326,9 @@ TfLiteIntArray* Delegate::PrepareOpsToDelegate(
             /*fp32_weight_tensors=*/{},
             /*enable_fp16=*/force_fp16()) != kTfLiteOk) {
       // If a non-delegated node consumes output of a node that unpacks static
-      // data, that node shouldn't be delegated.
-      for (int j = 0; j < node->inputs->size; j++) {
-        const auto it =
-            quasi_static_tensors_producers.find(node->inputs->data[j]);
-        if (it != quasi_static_tensors_producers.end()) {
-          static_unpack_nodes_.erase(it->second);
-        }
-      }
+      // data, that node and any upstream static-unpack producers shouldn't be
+      // delegated.
+      erase_static_unpack_producers(node);
 
       // Non-delegable node is not an error.
       continue;
@@ -8321,6 +8349,35 @@ TfLiteIntArray* Delegate::PrepareOpsToDelegate(
       // We can delegate this value.
       nodes_to_delegate->data[nodes_to_delegate->size++] =
           i.second.GetVarHandleNodeIndex();
+    }
+  }
+
+  // Transitively include any upstream quasi-static tensors (e.g., DENSIFY
+  // outputs feeding a DEQUANTIZE tensor consumed by a delegated node) so they
+  // are unpacked only when actually consumed by delegated nodes.
+  std::vector<int> unpack_worklist(quasi_static_tensors_to_unpack.cbegin(),
+                                   quasi_static_tensors_to_unpack.cend());
+  while (!unpack_worklist.empty()) {
+    const int tensor_id = unpack_worklist.back();
+    unpack_worklist.pop_back();
+    const auto producer_it = quasi_static_tensors_producers.find(tensor_id);
+    if (producer_it == quasi_static_tensors_producers.end()) {
+      continue;
+    }
+    TfLiteNode* producer_node = nullptr;
+    TfLiteRegistration* producer_registration = nullptr;
+    if (context->GetNodeAndRegistration(context, producer_it->second,
+                                        &producer_node,
+                                        &producer_registration) != kTfLiteOk ||
+        producer_node == nullptr || producer_node->inputs == nullptr) {
+      continue;
+    }
+    for (int k = 0; k < producer_node->inputs->size; k++) {
+      const int producer_input = producer_node->inputs->data[k];
+      if (quasi_static_tensors.count(producer_input) != 0 &&
+          quasi_static_tensors_to_unpack.insert(producer_input).second) {
+        unpack_worklist.push_back(producer_input);
+      }
     }
   }
 
