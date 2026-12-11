@@ -4355,7 +4355,8 @@ class ConvertAllOp : public GenericConvertReductionOp<ConvertAllOp, TF::AllOp,
   using GenericConvertReductionOp::GenericConvertReductionOp;
   static Value GetInitialValue(Type reduce_element_type, Location loc,
                                PatternRewriter *rewriter) {
-    return GetScalarConstOfType(reduce_element_type, loc, 1, rewriter);
+    return stablehlo::ConstantOp::create(*rewriter, loc,
+                                         rewriter->getBoolAttr(true));
   }
 };
 
