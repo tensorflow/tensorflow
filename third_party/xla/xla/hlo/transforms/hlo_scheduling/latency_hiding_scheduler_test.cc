@@ -41,7 +41,6 @@ limitations under the License.
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
-#include "absl/strings/substitute.h"
 #include "absl/types/span.h"
 #include "xla/debug_options_flags.h"
 #include "xla/frontend_attributes.h"
@@ -4013,51 +4012,15 @@ ENTRY main {
             GetIndex(new_instruction_sequence, "copy-done.0"));
 }
 
-// One offload copies `x` and the other copies `layer1` computed from `x`. Start
-// available values (`parameter`, `get-tuple-element(parameter)`,
-// `broadcast(constant)`, and zero operand `fusion`) do not order the transfers,
-// so the copy dones keep their original order. Nops over produced data and ops
-// pinned by control predecessors still order the copy dones by dependency.
-TEST_F(LatencyHidingSchedulerTest, OffloadDoneOrderIgnoresStartAvailableData) {
-  struct TestCase {
-    absl::string_view name;
-    absl::string_view x_setup;
-    bool expect_dependency_order;
-  };
-  static constexpr TestCase kCases[] = {
-      {"parameter", "x = f32[16,16]{1,0} parameter(1)", false},
-      {"gte_parameter",
-       "p = (f32[16,16]{1,0}) parameter(1)\n"
-       "  x = f32[16,16]{1,0} get-tuple-element(p), index=0",
-       false},
-      {"broadcast_constant",
-       "c = f32[] constant(1.0)\n"
-       "  x = f32[16,16]{1,0} broadcast(c), dimensions={}",
-       false},
-      {"zero_operand_fusion",
-       "x = f32[16,16]{1,0} fusion(), kind=kLoop, calls=zero_op_fusion", false},
-      {"bitcast_of_produced",
-       "p = f32[16,16]{1,0} parameter(1)\n"
-       "  pre = f32[16,16]{1,0} convolution(p, w), dim_labels=bf_io->bf\n"
-       "  x = f32[16,16]{1,0} bitcast(pre)",
-       true},
-      {"control_predecessor_iota",
-       "p = f32[16,16]{1,0} parameter(1)\n"
-       "  pre = f32[16,16]{1,0} convolution(p, w), dim_labels=bf_io->bf\n"
-       "  x = f32[16,16]{1,0} iota(), iota_dimension=0, "
-       "control-predecessors={pre}",
-       true},
-  };
-  constexpr absl::string_view kHloTemplate = R"hlo(
-HloModule OffloadDoneOrder, is_scheduled=true
-
-zero_op_fusion {
-  ROOT r = f32[16,16]{1,0} iota(), iota_dimension=0
-}
-
+// One offload copies a parameter and the other copies a layer computed from the
+// same parameter. A parameter is available from the start, so it does not
+// order the transfers: the copy-dones keep their original relative order.
+TEST_F(LatencyHidingSchedulerTest, ParameterOffloadDoesNotOrderDones) {
+  absl::string_view hlo_string = R"(
+HloModule ParameterOffload, is_scheduled=true
 ENTRY main {
-  w = f32[16,16]{1,0} parameter(0)
-  $0
+  x = f32[16,16]{1,0} parameter(0)
+  w = f32[16,16]{1,0} parameter(1)
   copy-start.0 = (f32[16,16]{1,0:S(5)}, f32[16,16]{1,0}, u32[]) copy-start(x)
   layer1 = f32[16,16]{1,0} convolution(x, w), dim_labels=bf_io->bf
   copy-start.1 = (f32[16,16]{1,0:S(5)}, f32[16,16]{1,0}, u32[]) copy-start(layer1)
@@ -4065,23 +4028,18 @@ ENTRY main {
   copy-done.0 = f32[16,16]{1,0:S(5)} copy-done(copy-start.0)
   ROOT t = (f32[16,16]{1,0:S(5)}, f32[16,16]{1,0:S(5)}) tuple(copy-done.0, copy-done.1)
 }
-)hlo";
+)";
 
-  for (const TestCase& tc : kCases) {
-    SCOPED_TRACE(tc.name);
-    ASSERT_OK_AND_ASSIGN(
-        std::unique_ptr<HloModule> hlo_module,
-        ParseHloText(absl::Substitute(kHloTemplate, tc.x_setup)));
-    ASSERT_OK(RunScheduler(hlo_module.get(), GetDefaultSchedConfig()));
-    const std::vector<HloInstruction*>& new_instruction_sequence =
-        hlo_module->schedule()
-            .sequence(hlo_module->entry_computation())
-            .instructions();
-    XLA_VLOG_LINES(1, hlo_module->ToString());
-    EXPECT_EQ(GetIndex(new_instruction_sequence, "copy-done.0") <
-                  GetIndex(new_instruction_sequence, "copy-done.1"),
-              tc.expect_dependency_order);
-  }
+  ASSERT_OK_AND_ASSIGN(auto hlo_module, ParseHloText(hlo_string));
+  HloSchedule& module_schedule = hlo_module->schedule();
+  HloComputation* entry_computation = hlo_module->entry_computation();
+  EXPECT_OK(RunScheduler(hlo_module.get(), GetDefaultSchedConfig()));
+  std::vector<HloInstruction*> new_instruction_sequence =
+      module_schedule.sequence(entry_computation).instructions();
+  XLA_VLOG_LINES(1, hlo_module->ToString());
+
+  EXPECT_LT(GetIndex(new_instruction_sequence, "copy-done.1"),
+            GetIndex(new_instruction_sequence, "copy-done.0"));
 }
 
 // Same as DependentLayerOffloadDonesOrderedByDependency, but each offload runs

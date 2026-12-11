@@ -722,9 +722,6 @@ class DefaultSchedulerCore : public SchedulerCore {
     // If this set is not empty it means that we shouldn't schedule any more
     // annotated nodes until empty.
     absl::flat_hash_set<HloGraphNode*> nodes_holding_annotations;
-    // Instructions available from the start of the computation without waiting
-    // for produced data; see ComputeAvailableFromStart.
-    absl::flat_hash_set<const HloInstruction*> available_from_start;
     // Reference to this scheduler run configuration.
     const SchedulerConfig& config;
     void Reset() override;
@@ -733,7 +730,13 @@ class DefaultSchedulerCore : public SchedulerCore {
         const HloInstructionSequence* instr_sequence,
         std::shared_ptr<const SchedulingContext>& scheduling_context,
         const MemoryPressureMetadata* pressure_metadata,
-        const SchedulerConfig& config, std::unique_ptr<HloScheduleGraph> graph);
+        const SchedulerConfig& config, std::unique_ptr<HloScheduleGraph> graph)
+        : sched_graph(std::move(graph)),
+          latency_estimator(scheduling_context->GetLatencyEstimator().get()),
+          async_tracker(scheduling_context->GetAsyncTracker().get()),
+          pressure_metadata(pressure_metadata),
+          memory_pressure_tracker(pressure_metadata),
+          config(config) {}
   };
 
   using OverlapLimitRule =
