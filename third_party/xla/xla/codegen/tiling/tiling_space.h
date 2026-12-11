@@ -63,7 +63,7 @@ inline constexpr int64_t kMaxRowLocalScanDimSize = 128;
 // TilePropagation.
 class TilingSpace {
  public:
-  TilingSpace() : constraint_(ConstraintExpression::GetAlwaysSatisfied()) {}
+  TilingSpace() = default;
 
   // Disable copy constructor and assignment to prevent dangling pointers
   // inside hlo_to_dimension_.
@@ -211,11 +211,17 @@ class TilingSpace {
   // Variable IDs in `constraint` are 0-based tile-size variables matching
   // `DimensionInfo::id` (i.e. `0 .. num_dimensions() - 1`).
   void AddConstraint(const ConstraintExpression& constraint);
-  const ConstraintExpression& constraint() const { return constraint_; }
+
+  // Returns the conjunction of simplified, non-trivial tile-size constraint
+  // factors. An empty span means the tiling space is unconstrained (always
+  // satisfied).
+  absl::Span<const ConstraintExpression> constraints() const {
+    return constraints_;
+  }
 
   // Returns true if assigning `tile_sizes` (in the same order as
-  // `AssignTileSizes`, excluding `kReplica` dimensions) satisfies
-  // `constraint_`.
+  // `AssignTileSizes`, excluding `kReplica` dimensions) satisfies all
+  // `constraints_`.
   bool IsSatisfiedBy(absl::Span<const int64_t> tile_sizes) const;
 
   mlir::MLIRContext* mlir_context() const { return mlir_context_; }
@@ -321,6 +327,15 @@ class TilingSpace {
   DimTile GetDefaultRootDimTile(const DimensionInfo& dim_info,
                                 int64_t dim_size) const;
 
+  // Returns true if no tile-size constraints have been added (constraints are
+  // always satisfied).
+  bool IsUnconstrained() const { return constraints_.empty(); }
+
+  // Returns true if `constraints_` can never be satisfied.
+  bool IsKnownUnsatisfiable() const {
+    return !constraints_.empty() && !constraints_[0].is_satisfiable();
+  }
+
   // Maps from (hlo, dim_position) to the dimension info.
   absl::flat_hash_map<std::pair<const HloInstruction*, int64_t>,
                       const DimensionInfo*>
@@ -340,9 +355,23 @@ class TilingSpace {
   // there will be only one symbolic tile.
   llvm::SmallVector<Tile, 2> tiled_roots_;
 
-  // Constraint for tile sizes. Uses 0-based variable IDs matching
-  // `DimensionInfo::id` (`0 .. num_dimensions() - 1`).
-  ConstraintExpression constraint_;
+  // Conjunction of independent `ConstraintExpression`s for tile sizes.
+  // Storing a conjunction of `ConstraintExpression`s avoids the exponential
+  // blow-up of converting repeated `AND`s to DNF inside a single
+  // `ConstraintExpression`.
+  // Uses 0-based variable IDs matching `DimensionInfo::id`
+  // (`0 .. num_dimensions() - 1`).
+  //
+  // Invariants maintained by `AddConstraint`:
+  // - Empty means unconstrained (always satisfied).
+  // - If any added factor or the merged single-clause factor simplifies to
+  //   unsatisfiable, the entire vector is replaced by a single sentinel
+  //   element `{ConstraintExpression::GetUnsatisfiable()}`.
+  // - Otherwise, every entry is simplified and non-trivial. All single-clause
+  //   factors are merged into `constraints_[0]` (when present) so intervals
+  //   on the same expression intersect and cheap single-clause checks run
+  //   first; multi-clause factors follow.
+  llvm::SmallVector<ConstraintExpression, 4> constraints_;
 
   mlir::MLIRContext* mlir_context_;
 

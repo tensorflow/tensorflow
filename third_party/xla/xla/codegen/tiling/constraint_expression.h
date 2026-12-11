@@ -95,6 +95,17 @@ class ConstraintExpression {
     return is_satisfiable_ && disjoint_conjoint_constraints_.empty();
   }
 
+  // Returns the number of disjoint conjunction clauses in this expression.
+  size_t num_clauses() const { return disjoint_conjoint_constraints_.size(); }
+
+  // Returns `true` if `lhs` and `rhs` have the exact same satisfiability and
+  // structural clause representation (order-sensitive). Call `Simplify()` on
+  // both operands first to compare structurally identical expressions
+  // regardless of clause order. Requires both expressions to use the same
+  // `MLIRContext`.
+  friend bool operator==(const ConstraintExpression& lhs,
+                         const ConstraintExpression& rhs) = default;
+
   // Returns `true` if the constraint expression is satisfied by the provided
   // `dim_values`, and `false` otherwise. Constraints whose evaluation is
   // undefined (e.g., division/modulo by zero or overflow) are treated as
@@ -133,7 +144,10 @@ class ConstraintExpression {
   void Print(std::ostream& out,
              std::optional<int64_t> num_dims = std::nullopt) const;
 
-  // Simplifies the constraint expression.
+  // Simplifies the constraint expression and sorts both constraints within each
+  // conjunction and the disjunction clauses into a canonical order so that
+  // structurally identical simplified expressions compare equal via
+  // `operator==`.
   //
   // We remove conjunctions that are always satisfied, and we remove
   // disjunctions that are unsatisfiable. If we can deduce that the whole
@@ -150,20 +164,6 @@ class ConstraintExpression {
   template <typename Sink>
   friend void AbslStringify(Sink& sink, const ConstraintExpression& expr) {
     sink.Append(expr.ToString());
-  }
-
-  template <typename H>
-  friend H AbslHashValue(H h, const Constraint& constraint) {
-    size_t expr_hash = hash_value(constraint.expr);
-    return H::combine(std::move(h), expr_hash, constraint.interval);
-  }
-
-  template <typename H>
-  friend H AbslHashValue(H h, const ConjointConstraints& conjoint_constraints) {
-    for (const auto& constraint : conjoint_constraints) {
-      h = H::combine(std::move(h), constraint);
-    }
-    return h;
   }
 
   // When this is set to `false`, disjoint_conjoint_constraints_ must be empty.

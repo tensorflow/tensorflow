@@ -27,7 +27,6 @@ limitations under the License.
 #include <vector>
 
 #include "absl/algorithm/container.h"
-#include "absl/container/flat_hash_set.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/strings/str_cat.h"
@@ -315,10 +314,10 @@ void ConstraintExpression::Print(std::ostream& out,
       constraint_strings.push_back(
           absl::StrCat(expr.ToString(num_dims), " in ", interval.ToString()));
     }
-    std::sort(constraint_strings.begin(), constraint_strings.end());
+    absl::c_sort(constraint_strings);
     conjunction_strings.push_back(absl::StrJoin(constraint_strings, " && "));
   }
-  std::sort(conjunction_strings.begin(), conjunction_strings.end());
+  absl::c_sort(conjunction_strings);
   out << absl::StrJoin(conjunction_strings, " || ") << "\n";
 }
 
@@ -344,6 +343,33 @@ bool IsConstraintUnsatisfiable(SymbolicExpr expr, Interval interval) {
 struct Unsatisfiable {};
 struct AlwaysSatisfied {};
 
+// A comparator to canonicalize the order of constraints, so we can easily
+// check if two ConjointConstraints are equal. The order is arbitrary (doesn't
+// depend on the structure of the constraints) and can change between runs,
+// but is stable during a single execution. The printed version of the
+// constraints relies on sorting strings, so string representation will be
+// always the same.
+bool ConstraintLess(const Constraint& a, const Constraint& b) {
+  if (a.expr != b.expr) {
+    // SymbolicExpr are deduplicated. Comparing pointers gives us a fast and
+    // easy way to get stable ordering.
+    CHECK_EQ(a.expr.GetContext(), b.expr.GetContext())
+        << "SymbolicExpr should be from the same MLIRContext.";
+    return a.expr.GetImpl() < b.expr.GetImpl();
+  }
+
+  // Default comparison for intervals will return nullopt if intervals are
+  // overlapping. Here we do strict ordering by comparing lower bounds first
+  // and then upper bounds.
+  return std::make_pair(a.interval.lower, a.interval.upper) <
+         std::make_pair(b.interval.lower, b.interval.upper);
+}
+
+bool ConjointConstraintsLess(const ConjointConstraints& a,
+                             const ConjointConstraints& b) {
+  return absl::c_lexicographical_compare(a, b, ConstraintLess);
+}
+
 std::variant<Unsatisfiable, AlwaysSatisfied, ConjointConstraints>
 SimplifyConjointConstraints(const ConjointConstraints& conjunction) {
   ConjointConstraints result;
@@ -360,30 +386,8 @@ SimplifyConjointConstraints(const ConjointConstraints& conjunction) {
     return AlwaysSatisfied{};
   }
 
-  // A comparator to canonicalize the order of constraints, so we can easily
-  // check if two ConjointConstraints are equal. The order is arbitrary (doesn't
-  // depend on the structure of the constraints) and can change between runs,
-  // but is stable during a single execution. The printed version of the
-  // constraints relies on sorting strings, so string representation will be
-  // always the same.
-  auto comp = [](const Constraint& a, const Constraint& b) {
-    if (a.expr != b.expr) {
-      // SymbolicExpr are deduplicated. Comparing pointers gives us a fast and
-      // easy way to get stable ordering.
-      CHECK_EQ(a.expr.GetContext(), b.expr.GetContext())
-          << "SymbolicExpr should be from the same MLIRContext.";
-      return a.expr.GetImpl() < b.expr.GetImpl();
-    }
-
-    // Default comparison for intervals will return nullopt if intervals are
-    // overlapping. Here we do strict ordering by comparing lower bounds first
-    // and then upper bounds.
-    return std::make_pair(a.interval.lower, a.interval.upper) <
-           std::make_pair(b.interval.lower, b.interval.upper);
-  };
-
   // Canonicalize constraints order and remove duplicates.
-  std::sort(result.begin(), result.end(), comp);
+  absl::c_sort(result, ConstraintLess);
   result.erase(std::unique(result.begin(), result.end()), result.end());
 
   return result;
@@ -396,8 +400,10 @@ void ConstraintExpression::Simplify() {
     return;  // unsatisfiable or always satisfied.
   }
 
-  // Find and remove redundant constraints.
-  absl::flat_hash_set<ConjointConstraints> unique_conjunctions;
+  // Find and remove redundant constraints, and canonicalize clause order so
+  // structurally identical expressions compare equal.
+  llvm::SmallVector<ConjointConstraints, 2> simplified_conjunctions;
+  simplified_conjunctions.reserve(disjoint_conjoint_constraints_.size());
   for (const auto& conjunction : disjoint_conjoint_constraints_) {
     auto simplified_conjunction = SimplifyConjointConstraints(conjunction);
     if (std::holds_alternative<Unsatisfiable>(simplified_conjunction)) {
@@ -406,11 +412,14 @@ void ConstraintExpression::Simplify() {
     if (std::holds_alternative<AlwaysSatisfied>(simplified_conjunction)) {
       return disjoint_conjoint_constraints_.clear();
     }
-    unique_conjunctions.insert(
-        std::get<ConjointConstraints>(simplified_conjunction));
+    simplified_conjunctions.push_back(
+        std::move(std::get<ConjointConstraints>(simplified_conjunction)));
   }
-  disjoint_conjoint_constraints_.assign(unique_conjunctions.begin(),
-                                        unique_conjunctions.end());
+  absl::c_sort(simplified_conjunctions, ConjointConstraintsLess);
+  simplified_conjunctions.erase(std::unique(simplified_conjunctions.begin(),
+                                            simplified_conjunctions.end()),
+                                simplified_conjunctions.end());
+  disjoint_conjoint_constraints_ = std::move(simplified_conjunctions);
   // If all the conjunctions are unsatisfiable, the result is unsatisfiable.
   is_satisfiable_ = !disjoint_conjoint_constraints_.empty();
 }

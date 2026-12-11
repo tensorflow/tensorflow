@@ -35,6 +35,7 @@ limitations under the License.
 #include "absl/strings/str_format.h"
 #include "absl/strings/str_join.h"
 #include "absl/strings/string_view.h"
+#include "absl/strings/strip.h"
 #include "absl/types/span.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/STLExtras.h"
@@ -70,6 +71,23 @@ namespace {
 
 std::string HloPtrToString(const HloInstruction* hlo) {
   return hlo == nullptr ? "nullptr" : hlo->ToString();
+}
+
+std::string FormatConstraints(
+    absl::Span<const ConstraintExpression> constraints) {
+  if (constraints.empty()) {
+    return "always satisfied";
+  }
+  return absl::StrJoin(constraints, " && ",
+                       [&](std::string* out, const ConstraintExpression& c) {
+                         std::string s = c.ToString();
+                         absl::string_view sv = absl::StripSuffix(s, "\n");
+                         if (constraints.size() > 1 && c.num_clauses() > 1) {
+                           absl::StrAppend(out, "(", sv, ")");
+                         } else {
+                           absl::StrAppend(out, sv);
+                         }
+                       });
 }
 
 bool HasIndexWiseVariadic(const HloFusionAdaptor& fusion) {
@@ -551,8 +569,8 @@ std::string TilingSpace::ToString() const {
     ss << index << " root tile: " << tile.ToString(/*print_variables=*/false)
        << "\n";
   }
-  if (!constraint_.IsAlwaysSatisfied()) {
-    ss << "Constraints:\n" << constraint_.ToString() << "\n";
+  if (!IsUnconstrained()) {
+    ss << "Constraints:\n" << FormatConstraints(constraints_) << "\n";
   }
   return ss.str();
 }
@@ -598,10 +616,15 @@ absl::Status TilingSpace::AssignTileSizes(
     return absl::InternalError(
         "Tile sizes have already been assigned to this tiling space.");
   }
+  if (absl::c_any_of(tile_sizes, [](int64_t ts) { return ts <= 0; })) {
+    return absl::InvalidArgumentError(
+        absl::StrFormat("Tile sizes must be positive, got: %s",
+                        absl::StrJoin(tile_sizes, ",")));
+  }
   if (!IsSatisfiedBy(tile_sizes)) {
     return absl::InvalidArgumentError(absl::StrFormat(
-        "Tile sizes %s do not satisfy constraint %s",
-        absl::StrJoin(tile_sizes, ","), constraint_.ToString()));
+        "Tile sizes %s do not satisfy constraints: %s",
+        absl::StrJoin(tile_sizes, ","), FormatConstraints(constraints_)));
   }
   is_symbolic_ = false;
 
@@ -767,7 +790,7 @@ std::unique_ptr<TilingSpace> TilingSpace::Clone(
     // must be trivial.
     CHECK(is_symbolic_) << "Cloning into another MLIRContext is only "
                            "supported for a symbolic TilingSpace.";
-    CHECK(constraint_.IsAlwaysSatisfied())
+    CHECK(IsUnconstrained())
         << "Cloning a TilingSpace with constraints into another MLIRContext is "
            "not supported.";
     RegisterSymbolicExprStorage(target_context);
@@ -776,7 +799,7 @@ std::unique_ptr<TilingSpace> TilingSpace::Clone(
   auto cloned = std::make_unique<TilingSpace>();
   cloned->mlir_context_ = rebind ? target_context : mlir_context_;
   cloned->is_symbolic_ = is_symbolic_;
-  cloned->constraint_ = constraint_;
+  cloned->constraints_ = constraints_;
 
   cloned->dimensions_ = dimensions_;
   cloned->hlo_to_dimension_.reserve(hlo_to_dimension_.size());
@@ -943,16 +966,50 @@ TilingSpace::SimplificationResult TilingSpace::SimplifyExpressions(
 }
 
 void TilingSpace::AddConstraint(const ConstraintExpression& constraint) {
-  constraint_ = constraint_ && constraint;
-  constraint_.Simplify();
+  if (IsKnownUnsatisfiable()) {
+    return;
+  }
+  ConstraintExpression simplified = constraint;
+  simplified.Simplify();
+  if (!simplified.is_satisfiable()) {
+    constraints_.assign({ConstraintExpression::GetUnsatisfiable()});
+    return;
+  }
+  if (simplified.IsAlwaysSatisfied()) {
+    return;
+  }
+  // We store constraints as a conjunction of expressions to avoid
+  // exponential blowup when converting (A||B) && (C||D) to
+  // A&&C || A&&D || B&&C || B&&D.
+  // Invariant: at most one single-clause factor exists in `constraints_`, and
+  // when present it is always stored at index 0; multi-clause factors are
+  // appended after it in insertion order.
+  if (simplified.num_clauses() == 1) {
+    if (!constraints_.empty() && constraints_[0].num_clauses() == 1) {
+      constraints_[0] = constraints_[0] && simplified;
+      constraints_[0].Simplify();
+      if (!constraints_[0].is_satisfiable()) {
+        constraints_.assign({ConstraintExpression::GetUnsatisfiable()});
+      }
+    } else {
+      constraints_.insert(constraints_.begin(), std::move(simplified));
+    }
+    return;
+  }
+  if (!absl::c_linear_search(constraints_, simplified)) {
+    constraints_.push_back(std::move(simplified));
+  }
 }
 
 bool TilingSpace::IsSatisfiedBy(absl::Span<const int64_t> tile_sizes) const {
   if (absl::c_any_of(tile_sizes, [](int64_t ts) { return ts <= 0; })) {
     return false;
   }
-  if (constraint_.IsAlwaysSatisfied()) {
+  if (IsUnconstrained()) {
     return true;
+  }
+  if (IsKnownUnsatisfiable()) {
+    return false;
   }
   llvm::SmallVector<int64_t, 4> full_tile_sizes;
   full_tile_sizes.reserve(dimensions_.size());
@@ -966,7 +1023,9 @@ bool TilingSpace::IsSatisfiedBy(absl::Span<const int64_t> tile_sizes) const {
     full_tile_sizes.push_back(ts);
   }
   CHECK_EQ(tile_size_index, tile_sizes.size());
-  return constraint_.IsSatisfiedBy(full_tile_sizes);
+  return absl::c_all_of(constraints_, [&](const ConstraintExpression& factor) {
+    return factor.IsSatisfiedBy(full_tile_sizes);
+  });
 }
 
 absl::StatusOr<std::vector<int64_t>> GetPowerOf2TileSizesInRange(
@@ -996,7 +1055,7 @@ absl::StatusOr<std::vector<int64_t>> GetPowerOf2TileSizesInRange(
 absl::StatusOr<std::vector<llvm::SmallVector<int64_t, 4>>>
 TilingSpace::GetCandidateTilings(
     TileSizesForDimFn get_tile_sizes_for_dim) const {
-  if (!constraint_.is_satisfiable()) {
+  if (IsKnownUnsatisfiable()) {
     return std::vector<llvm::SmallVector<int64_t, 4>>{};
   }
   std::vector<llvm::SmallVector<int64_t, 4>> candidates = {{}};
@@ -1013,19 +1072,23 @@ TilingSpace::GetCandidateTilings(
     llvm::erase_if(possible_tile_sizes, [&](int64_t tile_size) {
       return tile_size < min_tile_size;
     });
-    // Prune values of this variable that cannot satisfy the constraints before
-    // adding it to the cartesian product.
-    if (!possible_tile_sizes.empty() && !constraint_.IsAlwaysSatisfied()) {
-      if (ConstraintExpression dim_constraint =
-              constraint_.ExtractNecessaryConstraintsForVar(dim.id.value());
-          !dim_constraint.IsAlwaysSatisfied()) {
-        llvm::erase_if(possible_tile_sizes, [&](int64_t tile_size) {
-          return !dim_constraint.IsSatisfiedBy({tile_size});
-        });
-      }
-    }
     if (possible_tile_sizes.empty()) {
       return std::vector<llvm::SmallVector<int64_t, 4>>{};
+    }
+    // Prune values of this variable that cannot satisfy the constraints before
+    // adding it to the cartesian product.
+    for (const ConstraintExpression& factor : constraints_) {
+      ConstraintExpression dim_constraint =
+          factor.ExtractNecessaryConstraintsForVar(dim.id.value());
+      if (dim_constraint.IsAlwaysSatisfied()) {
+        continue;
+      }
+      llvm::erase_if(possible_tile_sizes, [&](int64_t tile_size) {
+        return !dim_constraint.IsSatisfiedBy({tile_size});
+      });
+      if (possible_tile_sizes.empty()) {
+        return std::vector<llvm::SmallVector<int64_t, 4>>{};
+      }
     }
     std::vector<llvm::SmallVector<int64_t, 4>> extended_tilings;
     extended_tilings.reserve(candidates.size() * possible_tile_sizes.size());
@@ -1038,7 +1101,7 @@ TilingSpace::GetCandidateTilings(
     }
     candidates = std::move(extended_tilings);
   }
-  if (!constraint_.IsAlwaysSatisfied()) {
+  if (!IsUnconstrained()) {
     llvm::erase_if(candidates,
                    [this](const llvm::SmallVector<int64_t, 4>& tiling) {
                      return !IsSatisfiedBy(tiling);

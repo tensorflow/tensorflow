@@ -304,6 +304,30 @@ TEST_F(ConstraintExpressionTest, SimplifyRemovesRedundantConstraints) {
           "v0 in [0, 0] || v0 in [0, 0] && v1 in [1, 1]"));
 }
 
+TEST_F(ConstraintExpressionTest, NumClausesAndEqualityAfterSimplify) {
+  EXPECT_EQ(ConstraintExpression::GetAlwaysSatisfied().num_clauses(), 0);
+  EXPECT_EQ(ConstraintExpression::GetUnsatisfiable().num_clauses(), 0);
+  EXPECT_EQ(ConstraintExpression::GetAlwaysSatisfied(),
+            ConstraintExpression::GetAlwaysSatisfied());
+  EXPECT_EQ(ConstraintExpression::GetUnsatisfiable(),
+            ConstraintExpression::GetUnsatisfiable());
+  EXPECT_NE(ConstraintExpression::GetAlwaysSatisfied(),
+            ConstraintExpression::GetUnsatisfiable());
+
+  Constraint c0 = GetConstraint("v0", 0, 1);
+  Constraint c1 = GetConstraint("v1", 2, 3);
+  Constraint c2 = GetConstraint("v2", 4, 5);
+
+  ConstraintExpression single = Simplify(c0 && c1);
+  EXPECT_EQ(single.num_clauses(), 1);
+
+  ConstraintExpression lhs = Simplify((c0 && c1) || c2);
+  ConstraintExpression rhs = Simplify(c2 || (c1 && c0));
+  EXPECT_EQ(lhs.num_clauses(), 2);
+  EXPECT_EQ(lhs, rhs);
+  EXPECT_NE(lhs, single);
+}
+
 TEST_F(ConstraintExpressionTest, ConstraintSatisfactionIsEvaluatedCorrectly) {
   Constraint c0 = GetConstraint("v0 mod 6", 0, 0);
   Constraint c1 = GetConstraint("v1 mod 8", 0, 0);
