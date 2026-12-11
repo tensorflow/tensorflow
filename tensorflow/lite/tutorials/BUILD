@@ -26,6 +26,7 @@ py_binary(
     name = "mnist_tflite",
     srcs = ["mnist_tflite.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":dataset",
         "//tensorflow:tensorflow_py",
@@ -38,6 +39,7 @@ py_library(
     name = "dataset",
     srcs = ["dataset.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow:tensorflow_py",
         "//third_party/py/numpy",

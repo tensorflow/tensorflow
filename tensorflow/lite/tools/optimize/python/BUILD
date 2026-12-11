@@ -30,6 +30,7 @@ py_binary(
     name = "modify_model_interface",
     srcs = ["modify_model_interface.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":modify_model_interface_constants",
         ":modify_model_interface_lib",
@@ -42,6 +43,7 @@ py_library(
     name = "modify_model_interface_lib",
     srcs = ["modify_model_interface_lib.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":_pywrap_modify_model_interface",
         ":modify_model_interface_constants",
@@ -54,6 +56,7 @@ py_test(
     name = "modify_model_interface_lib_test",
     srcs = ["modify_model_interface_lib_test.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":modify_model_interface_lib",
         #internal proto upb dep
@@ -69,6 +72,7 @@ py_library(
     name = "modify_model_interface_constants",
     srcs = ["modify_model_interface_constants.py"],
     strict_deps = True,
+    type_checking = False,
     deps = ["//tensorflow/python/framework:dtypes"],
 )
 

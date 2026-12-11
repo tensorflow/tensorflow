@@ -106,6 +106,7 @@ py_library(
     name = "signature_def_utils",
     srcs = ["signature_def_utils.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":_pywrap_signature_def_util_wrapper",
         "//tensorflow/core:protos_all_py",
@@ -121,6 +122,7 @@ py_test(
         "no_mac",
         "no_oss",
     ],
+    type_checking = False,
     visibility = ["//visibility:public"],
     deps = [
         ":signature_def_utils",

@@ -28,6 +28,7 @@ py_test(
     ],
     exec_properties = {"cpp_link.mem": "16g"},
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":debugger",
         "@absl_py//absl/testing:parameterized",
