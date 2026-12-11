@@ -251,6 +251,7 @@ xla_test(
         "//xla/stream_executor/cuda:cuda_elf_utils",
         "//xla/stream_executor/cuda:cuda_fatbin",
         "//xla/stream_executor/cuda:cuda_platform",
+        "//xla/tsl/util:maybe_owning_span",
         "@com_google_absl//absl/algorithm:container",
         "@com_google_absl//absl/base",
         "@com_google_absl//absl/status",

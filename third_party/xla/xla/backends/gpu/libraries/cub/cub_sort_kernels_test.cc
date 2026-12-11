@@ -57,6 +57,7 @@ limitations under the License.
 #include "xla/stream_executor/stream_executor.h"
 #include "xla/stream_executor/stream_executor_address_allocator.h"
 #include "xla/stream_executor/typed_kernel_factory.h"
+#include "xla/tsl/util/maybe_owning_span.h"
 #include "xla/types.h"
 #include "xla/util.h"
 #include "xla/xla_data.pb.h"
@@ -1268,14 +1269,20 @@ TEST_F(CubSortKernelsTest, SingleArchCubinExtractionAndUnsupportedArchError) {
   ASSERT_TRUE(spec.cuda_cubin_in_memory().has_value());
   // Uncompressed builds extract a single-arch CUBIN ELF for natively
   // compiled archs (SM <= 10.x). Compressed-CUBIN or PTX-JIT builds fall back
-  // to the full fatbinary, which must not have an extractable CUBIN and must
-  // pass fatbinary fallback policy-tier validation for `cc_`.
+  // to the full fatbinary (until registry caching lands in the next change),
+  // so FindCubinForArch must either return an owned decompressed CUBIN or
+  // kNotFound, and the fatbinary must pass policy-tier validation for `cc_`.
   const absl::Span<const uint8_t> bytes =
       spec.cuda_cubin_in_memory()->cubin_bytes;
   if (cc_.major <= 10 && !se::cuda::IsCudaElf(bytes)) {
     ASSERT_TRUE(se::cuda::IsFatbin(bytes));
-    EXPECT_THAT(se::cuda::FindCubinForArch(bytes, cc_),
-                StatusIs(absl::StatusCode::kNotFound));
+    absl::StatusOr<tsl::MaybeOwningSpan<uint8_t>> extracted =
+        se::cuda::FindCubinForArch(bytes, cc_);
+    if (extracted.ok()) {
+      EXPECT_TRUE(extracted->is_owned());
+    } else {
+      EXPECT_THAT(extracted.status(), StatusIs(absl::StatusCode::kNotFound));
+    }
     EXPECT_THAT(internal::ValidateFatbinFallbackPolicyTier(bytes, cc_), IsOk());
   }
 

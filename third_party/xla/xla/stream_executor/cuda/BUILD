@@ -3808,6 +3808,7 @@ cc_library(
         ":cuda_compute_capability",
         ":cuda_elf_utils",
         "//xla/stream_executor:kernel_spec",
+        "//xla/tsl/util:maybe_owning_span",
         "@com_google_absl//absl/base",
         "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/base:no_destructor",
@@ -3842,13 +3843,18 @@ cc_library(
     deps = [
         ":cuda_compute_capability",
         ":cuda_fatbin",
+        "//xla/tsl/platform:lz4",
+        "//xla/tsl/util:maybe_owning_span",
         "@com_google_absl//absl/algorithm:container",
+        "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:str_format",
         "@com_google_absl//absl/strings:string_view",
         "@com_google_absl//absl/types:span",
+        "@net_zstd//:zstd",
     ],
 )
 
@@ -3863,10 +3869,15 @@ xla_cc_test(
         ":cuda_compute_capability",
         ":cuda_elf_utils",
         ":cuda_fatbin",
+        "//xla/tsl/platform:lz4",
+        "//xla/tsl/util:maybe_owning_span",
+        "@com_google_absl//absl/log:check",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/types:span",
         "@com_google_googletest//:gtest_main",
+        "@net_zstd//:zstd",
     ],
 )
 
