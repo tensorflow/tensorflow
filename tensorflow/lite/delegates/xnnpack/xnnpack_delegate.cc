@@ -1286,7 +1286,9 @@ class Subgraph {
     std::unordered_map<int, uint32_t> execution_map;
     std::unordered_map<int, uint32_t> fp32_weight_tensors;
     std::vector<int> external_inputs;
+    std::vector<TfLiteType> external_input_types;
     std::vector<int> external_outputs;
+    std::vector<TfLiteType> external_output_types;
     uint32_t current_external_id = 0;
 
     bool enable_fp16 = delegate.force_fp16();
@@ -1390,11 +1392,13 @@ class Subgraph {
           flags |= XNN_VALUE_FLAG_EXTERNAL_INPUT;
           externals.insert(t);
           external_inputs.push_back(t);
+          external_input_types.push_back(tensor->type);
           is_external_input = true;
         }
         if (outputs.count(t) != 0) {
           flags |= XNN_VALUE_FLAG_EXTERNAL_OUTPUT;
           external_outputs.push_back(t);
+          external_output_types.push_back(tensor->type);
           is_external_output = true;
         }
       }
@@ -1614,9 +1618,10 @@ class Subgraph {
       return nullptr;
     }
 
-    return new Subgraph(delegate, runtime_ptr, externals,
-                        std::move(external_inputs), std::move(external_outputs),
-                        std::move(tflite_tensor_to_xnnpack));
+    return new Subgraph(
+        delegate, runtime_ptr, externals, std::move(external_inputs),
+        std::move(external_input_types), std::move(external_outputs),
+        std::move(external_output_types), std::move(tflite_tensor_to_xnnpack));
   }
 
   TfLiteStatus Prepare(TfLiteContext* context, TfLiteNode* node,
@@ -1635,6 +1640,33 @@ class Subgraph {
     }
     tflite::Subgraph* this_subgraph =
         reinterpret_cast<tflite::Subgraph*>(context->impl_);
+
+    // Verify that no upstream non-delegated op's Prepare() mutated an external
+    // tensor's type after SubgraphInit compiled the XNNPACK runtime.
+    for (size_t i = 0; i < inputs_.size(); ++i) {
+      const TfLiteTensor* tensor = &context->tensors[inputs_[i]];
+      if (tensor->type != input_types_[i]) {
+        TF_LITE_KERNEL_LOG(
+            context,
+            "XNNPack delegate input tensor %d type changed from %s to %s "
+            "between Init and Prepare",
+            inputs_[i], TfLiteTypeGetName(input_types_[i]),
+            TfLiteTypeGetName(tensor->type));
+        return kTfLiteError;
+      }
+    }
+    for (size_t i = 0; i < outputs_.size(); ++i) {
+      const TfLiteTensor* tensor = &context->tensors[outputs_[i]];
+      if (tensor->type != output_types_[i]) {
+        TF_LITE_KERNEL_LOG(
+            context,
+            "XNNPack delegate output tensor %d type changed from %s to %s "
+            "between Init and Prepare",
+            outputs_[i], TfLiteTypeGetName(output_types_[i]),
+            TfLiteTypeGetName(tensor->type));
+        return kTfLiteError;
+      }
+    }
 
     if (enable_subgraph_reshaping) {
       xnn_status status = xnn_status_invalid_state;
@@ -7994,12 +8026,15 @@ class Subgraph {
  private:
   Subgraph(Delegate& delegate, xnn_runtime_t runtime,
            const std::unordered_set<int>& externals, std::vector<int> inputs,
-           std::vector<int> outputs,
+           std::vector<TfLiteType> input_types, std::vector<int> outputs,
+           std::vector<TfLiteType> output_types,
            std::unordered_map<int, uint32_t> tflite_tensor_to_xnnpack)
       : allocated_scales_(delegate.TransferTempAllocatedScales()),
         runtime_(runtime, &xnn_delete_runtime),
         inputs_(std::move(inputs)),
+        input_types_(std::move(input_types)),
         outputs_(std::move(outputs)),
+        output_types_(std::move(output_types)),
         tflite_tensor_to_xnnpack_(std::move(tflite_tensor_to_xnnpack)),
         resources_(delegate.local_id_to_resources_),
         enable_subgraph_reshaping_(delegate.enable_subgraph_reshaping()),
@@ -8043,9 +8078,13 @@ class Subgraph {
   // The input tensors to the XNNPack partition. Not all node input tensors
   // are consumed by XNNPack.
   std::vector<int> inputs_;
+  // Expected TfLiteType of each tensor in `inputs_` as observed during Init.
+  std::vector<TfLiteType> input_types_;
   // The output tensors to the XNNPack partition. Not all node output tensors
   // are consumed by XNNPack.
   std::vector<int> outputs_;
+  // Expected TfLiteType of each tensor in `outputs_` as observed during Init.
+  std::vector<TfLiteType> output_types_;
   // Mapping from TFLite Tensor IDs for tensors in the delegated subgraph to
   // the XNNPACK ID.
   std::unordered_map<int, uint32_t> tflite_tensor_to_xnnpack_;
@@ -8111,6 +8150,13 @@ TfLiteIntArray* Delegate::PrepareOpsToDelegate(
   std::unordered_set<int> quasi_static_tensors;
   // Set of quasi-static tensors consumed by the delegated nodes.
   std::unordered_set<int> quasi_static_tensors_to_unpack;
+  // Tensors whose flatbuffer type is non-FP32 (e.g. FLOAT16) but will be
+  // overwritten to kTfLiteFloat32 during AllocateTensors() by a non-delegated
+  // TFLite DEQUANTIZE kernel's Prepare() (dequantize.cc unconditionally sets
+  // output->type = kTfLiteFloat32), plus any outputs of downstream
+  // non-delegated ops that propagate input->type. Consumers of these tensors
+  // must not be delegated with the stale pre-Prepare type.
+  std::unordered_set<int> mutated_to_fp32_tensors;
 
   TfLiteIntArray* nodes_to_delegate =
       TfLiteIntArrayCreate(execution_plan->size);
@@ -8286,7 +8332,24 @@ TfLiteIntArray* Delegate::PrepareOpsToDelegate(
       }
     }
 
-    if (Subgraph::VisitNode(
+    bool has_mutated_type_input = false;
+    TfLiteType mutated_input_type = kTfLiteNoType;
+    if (!mutated_to_fp32_tensors.empty() && node->inputs != nullptr) {
+      for (int j = 0; j < node->inputs->size; j++) {
+        const int input_id = node->inputs->data[j];
+        if (mutated_to_fp32_tensors.count(input_id) != 0) {
+          has_mutated_type_input = true;
+          if (input_id >= 0 &&
+              static_cast<size_t>(input_id) < context->tensors_size) {
+            mutated_input_type = context->tensors[input_id].type;
+          }
+          break;
+        }
+      }
+    }
+
+    if (has_mutated_type_input ||
+        Subgraph::VisitNode(
             /*subgraph=*/nullptr, /*delegate=*/*this, context, registration,
             node, node_index, quasi_static_tensors,
             /*input_output_tensors=*/{},
@@ -8299,6 +8362,36 @@ TfLiteIntArray* Delegate::PrepareOpsToDelegate(
             quasi_static_tensors_producers.find(node->inputs->data[j]);
         if (it != quasi_static_tensors_producers.end()) {
           static_unpack_nodes_.erase(it->second);
+        }
+      }
+
+      // TFLite's built-in DEQUANTIZE Prepare() unconditionally overwrites
+      // output->type = kTfLiteFloat32. Track non-FP32 outputs of non-delegated
+      // DEQUANTIZE nodes (and outputs of non-delegated type-propagating ops
+      // consuming them) so downstream XNNPACK partitions are not compiled
+      // against the stale flatbuffer type.
+      if (node->outputs != nullptr) {
+        if (registration->builtin_code == kTfLiteBuiltinDequantize) {
+          for (int j = 0; j < node->outputs->size; j++) {
+            const int output_id = node->outputs->data[j];
+            if (output_id >= 0 &&
+                static_cast<size_t>(output_id) < context->tensors_size &&
+                context->tensors[output_id].type != kTfLiteFloat32) {
+              mutated_to_fp32_tensors.insert(output_id);
+            }
+          }
+        } else if (has_mutated_type_input &&
+                   registration->builtin_code != kTfLiteBuiltinCast &&
+                   registration->builtin_code != kTfLiteBuiltinQuantize) {
+          for (int j = 0; j < node->outputs->size; j++) {
+            const int output_id = node->outputs->data[j];
+            if (output_id >= 0 &&
+                static_cast<size_t>(output_id) < context->tensors_size &&
+                context->tensors[output_id].type != kTfLiteFloat32 &&
+                context->tensors[output_id].type == mutated_input_type) {
+              mutated_to_fp32_tensors.insert(output_id);
+            }
+          }
         }
       }
 
