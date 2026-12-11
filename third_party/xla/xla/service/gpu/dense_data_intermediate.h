@@ -16,71 +16,7 @@ limitations under the License.
 #ifndef XLA_SERVICE_GPU_DENSE_DATA_INTERMEDIATE_H_
 #define XLA_SERVICE_GPU_DENSE_DATA_INTERMEDIATE_H_
 
-#include <cstdint>
-#include <utility>
-#include <variant>
-#include <vector>
-
-#include "absl/status/statusor.h"
-#include "absl/types/span.h"
-#include "xla/literal.h"
-#include "xla/service/gpu/dense_data_intermediate.pb.h"
-
-namespace xla {
-namespace gpu {
-
-// This class stores either a non-owning reference or owns data that represents
-// a dense array in XLA format. It is used for intermediate storage during IR
-// constant emission.
-class DenseDataIntermediate {
- public:
-  // Creates an instance of DenseDataIntermediate that owns the provided vector.
-  static DenseDataIntermediate Own(std::vector<uint8_t> owned) {
-    DenseDataIntermediate di;
-    di.data_ = std::move(owned);
-    return di;
-  }
-
-  // Creates an instance of DenseDataIntermediate that aliases the input.
-  static DenseDataIntermediate Alias(absl::Span<const uint8_t> aliased) {
-    DenseDataIntermediate di;
-    di.data_ = aliased;
-    return di;
-  }
-
-  // Returns a reference to the data this object represents.
-  absl::Span<const uint8_t> span() const {
-    return data_.index() == 0 ? absl::Span<const uint8_t>(std::get<0>(data_))
-                              : std::get<1>(data_);
-  }
-
-  // Returns a data-owning instance of DenseDataIntermediate. Aliased data gets
-  // copied, owned data gets moved without copying it.
-  DenseDataIntermediate ToOwned() && {
-    if (const auto* aliased = std::get_if<absl::Span<const uint8_t>>(&data_)) {
-      return Own(std::vector<uint8_t>(aliased->begin(), aliased->end()));
-    }
-    return std::move(*this);
-  }
-
-  // Converts `this` into its protobuf representation.
-  // Note that the protobuf message will always contain a copy of the data -
-  // also for non-owning instances of DenseDataIntermediate.
-  DenseDataIntermediateProto ToProto() const;
-
-  // Constructs a data-owning instance of DenseDataIntermediate from its
-  // protobuf representation.
-  static DenseDataIntermediate FromProto(
-      const DenseDataIntermediateProto& proto);
-
- private:
-  std::variant<std::vector<uint8_t>, absl::Span<const uint8_t>> data_;
-};
-
-absl::StatusOr<DenseDataIntermediate> LiteralToXlaFormat(
-    const Literal& literal);
-
-}  // namespace gpu
-}  // namespace xla
+// IWYU pragma: private, include "xla/backends/gpu/executable/dense_data_intermediate.h"
+#include "xla/backends/gpu/executable/dense_data_intermediate.h"  // IWYU pragma: export // INLINER_FORWARD_TO
 
 #endif  // XLA_SERVICE_GPU_DENSE_DATA_INTERMEDIATE_H_

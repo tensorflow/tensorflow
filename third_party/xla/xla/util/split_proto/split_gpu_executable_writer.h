@@ -20,7 +20,7 @@ limitations under the License.
 
 #include "absl/status/status.h"
 #include "riegeli/bytes/writer.h"
-#include "xla/service/gpu/gpu_executable.pb.h"
+#include "xla/backends/gpu/executable/gpu_executable.pb.h"
 
 namespace xla {
 

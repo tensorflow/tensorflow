@@ -24,8 +24,8 @@ limitations under the License.
 #include "absl/status/status_matchers.h"
 #include "riegeli/bytes/string_writer.h"
 #include "riegeli/records/record_writer.h"
+#include "xla/backends/gpu/executable/gpu_executable.pb.h"
 #include "xla/pjrt/proto/compile_options.pb.h"
-#include "xla/service/gpu/gpu_executable.pb.h"
 #include "xla/tsl/util/proto/parse_text_proto.h"
 
 namespace xla {

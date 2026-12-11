@@ -15,8 +15,9 @@ limitations under the License.
 
 syntax = "proto3";
 
-package xla.gpu;
+// Forwarding proto kept temporarily for downstream consumers (e.g. JAX).
+// Use a dummy package to avoid generated-code collisions with
+// xla/backends/gpu/executable/dense_data_intermediate.proto.
+package xla.gpu.dummy;
 
-message DenseDataIntermediateProto {
-  bytes data = 1;
-}
+import public "xla/backends/gpu/executable/dense_data_intermediate.proto";

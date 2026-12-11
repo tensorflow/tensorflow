@@ -91,53 +91,22 @@ bool_flag(
 tf_proto_library(
     name = "gpu_executable_proto",
     srcs = ["gpu_executable.proto"],
-    deps = [
-        ":dense_data_intermediate_proto",
-        "//xla:shape_util_proto",
-        "//xla:xla_data_proto",
-        "//xla:xla_proto",
-        "//xla/backends/gpu/runtime:thunk_proto",
-        "//xla/service:gpu_topology_proto",
-        "//xla/service:hlo_proto",
-        "//xla/service/cpu:executable_proto",
-        "//xla/stream_executor:device_description_proto",
-        "//xla/stream_executor/abi:executable_abi_version_proto",
-    ],
+    exports = ["//xla/backends/gpu/executable:gpu_executable_proto"],
+    deps = ["//xla/backends/gpu/executable:gpu_executable_proto"],
 )
 
 cc_library(
     name = "dense_data_intermediate",
-    srcs = ["dense_data_intermediate.cc"],
     hdrs = ["dense_data_intermediate.h"],
     compatible_with = get_compatible_with_portable(),
-    deps = [
-        ":dense_data_intermediate_proto_cc",
-        "//xla:literal",
-        "//xla:shape_util",
-        "//xla:util",
-        "//xla:xla_data_proto_cc",
-        "@com_google_absl//absl/status:statusor",
-        "@com_google_absl//absl/types:span",
-    ],
+    deps = ["//xla/backends/gpu/executable:dense_data_intermediate"],
 )
 
 tf_proto_library(
     name = "dense_data_intermediate_proto",
     srcs = ["dense_data_intermediate.proto"],
-)
-
-xla_cc_test(
-    name = "dense_data_intermediate_test",
-    srcs = ["dense_data_intermediate_test.cc"],
-    deps = [
-        ":dense_data_intermediate",
-        ":dense_data_intermediate_proto_cc",
-        "//xla:literal",
-        "//xla:literal_util",
-        "//xla:types",
-        "//xla/tests:xla_internal_test_main",
-        "@com_google_googletest//:gtest",
-    ],
+    exports = ["//xla/backends/gpu/executable:dense_data_intermediate_proto"],
+    deps = ["//xla/backends/gpu/executable:dense_data_intermediate_proto"],
 )
 
 cc_library(

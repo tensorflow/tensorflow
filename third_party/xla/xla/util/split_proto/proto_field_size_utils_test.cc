@@ -22,7 +22,7 @@ limitations under the License.
 #include "absl/status/status.h"
 #include "absl/status/status_matchers.h"
 #include "absl/strings/cord.h"
-#include "xla/service/gpu/gpu_executable.pb.h"
+#include "xla/backends/gpu/executable/gpu_executable.pb.h"
 #include "xla/service/hlo.pb.h"
 #include "xla/xla.pb.h"
 

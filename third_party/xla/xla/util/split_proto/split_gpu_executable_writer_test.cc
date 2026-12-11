@@ -24,7 +24,7 @@ limitations under the License.
 #include "riegeli/base/maker.h"
 #include "riegeli/bytes/string_reader.h"
 #include "riegeli/bytes/string_writer.h"
-#include "xla/service/gpu/gpu_executable.pb.h"
+#include "xla/backends/gpu/executable/gpu_executable.pb.h"
 #include "xla/service/hlo.pb.h"
 #include "xla/tsl/util/proto/parse_text_proto.h"
 #include "xla/tsl/util/proto/proto_matchers.h"

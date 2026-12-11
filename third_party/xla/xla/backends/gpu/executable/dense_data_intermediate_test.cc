@@ -13,7 +13,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "xla/service/gpu/dense_data_intermediate.h"
+#include "xla/backends/gpu/executable/dense_data_intermediate.h"
 
 #include <array>
 #include <cstdint>
@@ -22,9 +22,9 @@ limitations under the License.
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include "xla/backends/gpu/executable/dense_data_intermediate.pb.h"
 #include "xla/literal.h"
 #include "xla/literal_util.h"
-#include "xla/service/gpu/dense_data_intermediate.pb.h"
 #include "xla/types.h"
 
 namespace xla {

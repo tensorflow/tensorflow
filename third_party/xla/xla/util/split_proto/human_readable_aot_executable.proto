@@ -17,9 +17,9 @@ syntax = "proto3";
 
 package xla;
 
+import "xla/backends/gpu/executable/gpu_executable.proto";
 import "xla/pjrt/proto/compile_options.proto";
 import "xla/service/cpu/executable.proto";
-import "xla/service/gpu/gpu_executable.proto";
 
 option java_outer_classname = "HumanReadableAotExecutableProto";
 option java_multiple_files = true;
