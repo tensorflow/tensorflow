@@ -24,7 +24,7 @@ load(
     "rocm_version_number",
 )
 load("//xla:xla.default.bzl", "xla_cc_test")
-load("//xla/service/gpu:build_defs.bzl", "get_cub_sort_kernel_types")
+load("//xla/backends/gpu/libraries/cub:build_defs.bzl", "get_cub_sort_kernel_types")
 load(
     "//xla/stream_executor:build_defs.bzl",
     "stream_executor_friends",

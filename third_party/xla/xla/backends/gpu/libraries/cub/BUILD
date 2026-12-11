@@ -14,7 +14,7 @@
 # ==============================================================================
 
 load("//xla:xla.default.bzl", "xla_cc_test")
-load("//xla/service/gpu:build_defs.bzl", "get_cub_sort_kernel_types")
+load("//xla/backends/gpu/libraries/cub:build_defs.bzl", "get_cub_sort_kernel_types")
 load("//xla/stream_executor/cuda:build_defs.bzl", "embeddable_cuda_library")
 load("//xla/tests:build_defs.bzl", "NVIDIA_GPU_DEFAULT_BACKENDS", "xla_test")
 load("//xla/tsl:tsl.bzl", "internal_visibility")

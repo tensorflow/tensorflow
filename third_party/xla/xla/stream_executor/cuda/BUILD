@@ -21,7 +21,7 @@ load(
     "xla_cc_test",
 )
 load(
-    "//xla/service/gpu:build_defs.bzl",
+    "//xla/backends/gpu/libraries/cub:build_defs.bzl",
     "get_cub_sort_kernel_types",
 )
 load(
