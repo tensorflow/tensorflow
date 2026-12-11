@@ -22,7 +22,6 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
-#include "absl/base/attributes.h"
 #include "absl/base/casts.h"
 #include "absl/base/thread_annotations.h"
 #include "absl/container/flat_hash_map.h"
@@ -46,6 +45,7 @@ limitations under the License.
 #include "xla/service/hlo_cost_analysis.h"
 #include "xla/shape_util.h"
 #include "xla/tsl/platform/statusor.h"
+#include "xla/tsl/util/no_cfi_call.h"
 #include "xla/util.h"
 #include "xla/xla_data.pb.h"
 #include "tsl/platform/errors.h"
@@ -63,10 +63,9 @@ PjRtMemorySpace* PjRtMemorySpace::FromC(PJRT_Memory* c_space) {
 
 namespace {
 
-ABSL_ATTRIBUTE_NO_SANITIZE_CFI void InvokeUserDataDtor(void (*dtor)(void*),
-                                                       void* data) {
+void InvokeUserDataDtor(void (*dtor)(void*), void* data) {
   if (dtor != nullptr && data != nullptr) {
-    dtor(data);
+    tsl::NoCfiCall(dtor, data);
   }
 }
 

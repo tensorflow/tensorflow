@@ -21,7 +21,6 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
-#include "absl/base/attributes.h"
 #include "absl/functional/any_invocable.h"
 #include "absl/status/status.h"
 #include "absl/strings/string_view.h"
@@ -33,6 +32,7 @@ limitations under the License.
 #include "xla/tsl/concurrency/async_value.h"
 #include "xla/tsl/concurrency/async_value_ref.h"
 #include "xla/tsl/concurrency/ref_count.h"
+#include "xla/tsl/util/no_cfi_call.h"
 
 namespace xla {
 
@@ -43,11 +43,6 @@ const PJRT_DeviceEventPromise_FunctionTable*
 GetBuiltinDeviceEventPromiseCApiFunctionTable();
 
 PJRT_DeviceEvent_State ToPjrtDeviceEventState(tsl::AsyncValue::State state);
-
-ABSL_ATTRIBUTE_NO_SANITIZE_CFI inline void InvokeDeviceEventAndThen(
-    PJRT_DeviceEvent_AndThen callback, void* user_arg) {
-  callback(user_arg);
-}
 
 template <typename T>
 PJRT_DeviceEvent_FunctionTable BuildBuiltinDeviceEventCApiFunctionTable() {
@@ -66,9 +61,8 @@ PJRT_DeviceEvent_FunctionTable BuildBuiltinDeviceEventCApiFunctionTable() {
       +[](void* device_event, PJRT_DeviceEvent_AndThen callback,
           void* user_arg) {
         reinterpret_cast<tsl::AsyncValue*>(device_event)
-            ->AndThen([callback, user_arg]() {
-              InvokeDeviceEventAndThen(callback, user_arg);
-            });
+            ->AndThen(
+                [callback, user_arg]() { tsl::NoCfiCall(callback, user_arg); });
       },
       /*get_error_if_present=*/
       +[](void* device_event, PJRT_Error_Code* code, const char** message,
@@ -125,7 +119,7 @@ class PjRtDeviceEventPtr {
 
   // Runs a callback when the event becomes ready.
   template <typename Waiter>
-  ABSL_ATTRIBUTE_NO_SANITIZE_CFI void AndThen(Waiter&& cb) const {
+  void AndThen(Waiter&& cb) const {
     if (event_.device_event == nullptr || event_.vtable == nullptr) {
       return;
     }
@@ -144,17 +138,17 @@ class PjRtDeviceEventPtr {
       delete waiter;
     };
 
-    event_.vtable->and_then(event_.device_event, c_callback, waiter_ptr);
+    tsl::NoCfiCall(event_.vtable->and_then, event_.device_event, c_callback,
+                   waiter_ptr);
   }
 
   template <typename T>
-  ABSL_ATTRIBUTE_NO_SANITIZE_CFI void DeleteWhenReady(
-      const tsl::RCReference<T>& ref) {
+  void DeleteWhenReady(const tsl::RCReference<T>& ref) {
     if (event_.device_event == nullptr || event_.vtable == nullptr) {
       return;
     }
-    event_.vtable->and_then(
-        event_.device_event,
+    tsl::NoCfiCall(
+        event_.vtable->and_then, event_.device_event,
         +[](void* user_arg) { static_cast<T*>(user_arg)->DropRef(); },
         tsl::RCReference<T>(ref).release());
   }
