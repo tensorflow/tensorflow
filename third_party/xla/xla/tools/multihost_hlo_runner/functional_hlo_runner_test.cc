@@ -2274,6 +2274,100 @@ TEST_F(FunctionalHloRunnerTest,
   EXPECT_THAT(events, ElementsAre("AfterArgumentsReady:0"));
 }
 
+// Verifies that `sync_before_repeat_launch_callback` is invoked before every
+// repeat even when `recreate_buffers_between_repeats` is false (unlike
+// `after_arguments_ready_callback`), runs after
+// `after_arguments_ready_callback` when both are set, and runs before profiling
+// and device execution.
+TEST_F(FunctionalHloRunnerTest,
+       SyncBeforeRepeatLaunchCallbackRunsBeforeEveryRepeat) {
+  ScopedFakeArgumentCacheReset cache_reset;
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<xla::PjRtClient> real_client,
+                       CreateHostClient(/*cpu_device_count=*/1));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtLoadedExecutable> real_exec,
+      CompileStablehloModule(*real_client, kFourLargeArgsStablehlo,
+                             /*num_replicas=*/1));
+
+  std::vector<std::string> events;
+  EventLoggingLoadedExecutable wrapped_exec(real_exec.get(), &events);
+  EventLoggingProfiler profiler(&events);
+
+  FunctionalHloRunner::RunningOptions running_options;
+  running_options.module_argument_mode =
+      FunctionalHloRunner::ModuleArgumentMode::kUseZerosAsInput;
+  running_options.module_output_mode =
+      FunctionalHloRunner::ModuleOutputMode::kNotReturnOutputs;
+  running_options.num_repeats = 3;
+  running_options.num_repeats_with_profiler = 1;
+  running_options.recreate_buffers_between_repeats = false;
+  running_options.profiler = &profiler;
+  running_options.after_arguments_ready_callback =
+      [&](size_t step) -> absl::Status {
+    events.push_back(absl::StrCat("AfterArgumentsReady:", step));
+    return absl::OkStatus();
+  };
+  int sync_call_count = 0;
+  running_options.sync_before_repeat_launch_callback = [&]() -> absl::Status {
+    events.push_back(
+        absl::StrCat("SyncBeforeRepeatLaunch:", sync_call_count++));
+    return absl::OkStatus();
+  };
+
+  ASSERT_THAT(FunctionalHloRunner::Run(*real_client, &wrapped_exec,
+                                       /*arguments=*/{}, running_options),
+              absl_testing::IsOk());
+  EXPECT_THAT(events,
+              ElementsAre("AfterArgumentsReady:0", "SyncBeforeRepeatLaunch:0",
+                          "Execute", "SyncBeforeRepeatLaunch:1", "Execute",
+                          "SyncBeforeRepeatLaunch:2", "CreateSession",
+                          "Execute", "UploadSession"));
+}
+
+// Verifies that an error returned by `sync_before_repeat_launch_callback`
+// aborts `Run`, propagates the error, and skips profiling and execution for the
+// failing repeat and any subsequent repeats.
+TEST_F(FunctionalHloRunnerTest,
+       SyncBeforeRepeatLaunchCallbackErrorAbortsRunAndPropagatesError) {
+  ScopedFakeArgumentCacheReset cache_reset;
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<xla::PjRtClient> real_client,
+                       CreateHostClient(/*cpu_device_count=*/1));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtLoadedExecutable> real_exec,
+      CompileStablehloModule(*real_client, kFourLargeArgsStablehlo,
+                             /*num_replicas=*/1));
+
+  std::vector<std::string> events;
+  EventLoggingLoadedExecutable wrapped_exec(real_exec.get(), &events);
+  EventLoggingProfiler profiler(&events);
+
+  FunctionalHloRunner::RunningOptions running_options;
+  running_options.module_argument_mode =
+      FunctionalHloRunner::ModuleArgumentMode::kUseZerosAsInput;
+  running_options.module_output_mode =
+      FunctionalHloRunner::ModuleOutputMode::kNotReturnOutputs;
+  running_options.num_repeats = 3;
+  running_options.num_repeats_with_profiler = 2;
+  running_options.recreate_buffers_between_repeats = false;
+  running_options.profiler = &profiler;
+  int sync_call_count = 0;
+  running_options.sync_before_repeat_launch_callback = [&]() -> absl::Status {
+    const int call_index = sync_call_count++;
+    events.push_back(absl::StrCat("SyncBeforeRepeatLaunch:", call_index));
+    if (call_index == 1) {
+      return absl::AbortedError("global barrier failed");
+    }
+    return absl::OkStatus();
+  };
+
+  EXPECT_THAT(FunctionalHloRunner::Run(*real_client, &wrapped_exec,
+                                       /*arguments=*/{}, running_options),
+              absl_testing::StatusIs(absl::StatusCode::kAborted,
+                                     HasSubstr("global barrier failed")));
+  EXPECT_THAT(events, ElementsAre("SyncBeforeRepeatLaunch:0", "Execute",
+                                  "SyncBeforeRepeatLaunch:1"));
+}
+
 // Verifies that `CanCloneArgumentBuffer` checks element types in addition to
 // raw byte sizes and payloads, preventing an `f16` zero buffer from being
 // cloned for a `bf16` parameter of the same dimensions.

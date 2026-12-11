@@ -671,6 +671,9 @@ absl::StatusOr<PerDeviceLiteralVecType> RunInternal(
 
     VLOG(1) << "FunctionalHloRunner: ExecuteOnDevices started (repeat = "
             << repeat << ").";
+    if (running_options.sync_before_repeat_launch_callback) {
+      ABSL_RETURN_IF_ERROR(running_options.sync_before_repeat_launch_callback());
+    }
     {
       XLA_SCOPED_LOGGING_TIMER("FunctionalHloRunner::ExecuteOnDevices");
       execute_options.launch_id = repeat + 1 + running_options.base_run_id;
