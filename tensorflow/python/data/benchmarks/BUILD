@@ -29,6 +29,7 @@ py_library(
     name = "benchmark_base",
     srcs = ["benchmark_base.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow/python/client:session",
         "//tensorflow/python/data/ops:dataset_ops",

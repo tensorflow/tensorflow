@@ -26,6 +26,7 @@ py_library(
     name = "mlir",
     srcs = ["mlir.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow/python:pywrap_mlir",
         "//tensorflow/python/util:tf_export",
@@ -43,6 +44,7 @@ py_test(
         "no_mac",  # TODO(b/291995580): Reenable.
         "no_pip",
     ],
+    type_checking = False,
     deps = [
         ":mlir",
         # copybara:uncomment "//third_party/py/google/protobuf:use_fast_cpp_protos",

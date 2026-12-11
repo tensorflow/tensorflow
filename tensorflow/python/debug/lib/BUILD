@@ -28,12 +28,14 @@ py_library(
     name = "op_callbacks_common",
     srcs = ["op_callbacks_common.py"],
     strict_deps = True,
+    type_checking = False,
 )
 
 py_library(
     name = "check_numerics_callback",
     srcs = ["check_numerics_callback.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":op_callbacks_common",
         ":source_utils",
@@ -55,6 +57,7 @@ py_library(
     name = "dumping_callback",
     srcs = ["dumping_callback.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":debug_events_writer",
         ":op_callbacks_common",
@@ -80,6 +83,7 @@ py_library(
     name = "dumping_callback_test_lib",
     srcs = ["dumping_callback_test_lib.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":check_numerics_callback",
         ":debug_events_reader",
@@ -93,12 +97,14 @@ py_library(
     name = "common",
     srcs = ["common.py"],
     strict_deps = True,
+    type_checking = False,
 )
 
 py_library(
     name = "debug_events_reader",
     srcs = ["debug_events_reader.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow/core:protos_all_py",
         "//tensorflow/python/framework:errors",
@@ -113,6 +119,7 @@ py_library(
     name = "debug_events_monitors",
     srcs = ["debug_events_monitors.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow/core:protos_all_py",
         "//third_party/py/numpy",
@@ -123,6 +130,7 @@ py_library(
     name = "debug_events_writer",
     srcs = ["debug_events_writer.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow/core:protos_all_py",
         "//tensorflow/python/client:_pywrap_debug_events_writer",
@@ -133,6 +141,7 @@ py_library(
     name = "debug_graphs",
     srcs = ["debug_graphs.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow/core:protos_all_py",
         "//tensorflow/python/framework:op_def_registry",
@@ -144,6 +153,7 @@ py_library(
     name = "debug_data",
     srcs = ["debug_data.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = [
         "//tensorflow:internal",
         "//third_party/py/tf_slim:__subpackages__",
@@ -166,6 +176,7 @@ py_library(
     name = "debug_gradients",
     srcs = ["debug_gradients.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":debug_data",
         ":debug_graphs",
@@ -180,12 +191,14 @@ py_library(
     name = "debug_utils",
     srcs = ["debug_utils.py"],
     strict_deps = True,
+    type_checking = False,
 )
 
 py_binary(
     name = "grpc_tensorflow_server",
     srcs = ["grpc_tensorflow_server.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":grpc_tensorflow_server_lib",
         "//tensorflow/python/training:server_lib",
@@ -198,6 +211,7 @@ py_library(
         "grpc_tensorflow_server.py",
     ],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow/core:protos_all_py",
         "//tensorflow/python/platform:tf_logging",
@@ -210,6 +224,7 @@ py_library(
     name = "source_utils",
     srcs = ["source_utils.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":profiling",
         "//third_party/py/numpy",
@@ -221,6 +236,7 @@ py_library(
     name = "source_remote",
     srcs = ["source_remote.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":common",
         ":debug_service_pb2_grpc",
@@ -236,6 +252,7 @@ py_library(
     name = "profiling",
     srcs = ["profiling.py"],
     strict_deps = True,
+    type_checking = False,
 )
 
 py_test(
@@ -243,6 +260,7 @@ py_test(
     size = "small",
     srcs = ["common_test.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":common",
         "//tensorflow/python/framework:constant_op",
@@ -259,6 +277,7 @@ py_test(
     tags = [
         "no_windows",  # b/142475891
     ],
+    type_checking = False,
     deps = [
         ":debug_events_monitors",
         ":debug_events_reader",
@@ -287,6 +306,7 @@ py_test(
     tags = [
         "no_windows",  # b/142475891
     ],
+    type_checking = False,
     deps = [
         ":debug_events_reader",
         ":debug_events_writer",
@@ -305,6 +325,7 @@ py_test(
     size = "small",
     srcs = ["debug_graphs_test.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":debug_graphs",
         "//tensorflow/python/framework:test_lib",
@@ -318,6 +339,7 @@ py_test(
     srcs = ["debug_data_test.py"],
     strict_deps = True,
     tags = ["no_windows"],  # TODO(b/184424727): Enable this test on Windows.
+    type_checking = False,
     deps = [
         ":debug_data",
         "//tensorflow/core:protos_all_py",
@@ -447,6 +469,7 @@ py_test(
     size = "small",
     srcs = ["debug_utils_test.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":debug_utils",
         "//tensorflow/core:protos_all_py",
@@ -469,6 +492,7 @@ py_test(
     tags = [
         "no_windows",
     ],
+    type_checking = False,
     deps = [
         ":debug_data",
         ":debug_utils",
@@ -498,6 +522,7 @@ py_test(
         "no_windows",
         "oss_serial",
     ],
+    type_checking = False,
     deps = [
         ":grpc_debug_test_server",
         ":source_remote",
@@ -520,6 +545,7 @@ py_test(
     size = "small",
     srcs = ["profiling_test.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":profiling",
         "//tensorflow/core:protos_all_py",
@@ -532,6 +558,7 @@ py_library(
     name = "session_debug_testlib",
     srcs = ["session_debug_testlib.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":debug_data",
         ":debug_graphs",
@@ -567,6 +594,7 @@ py_library(
     name = "debug_service_pb2_grpc",
     srcs = ["debug_service_pb2_grpc.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow/core:protos_all_py",
         "//tensorflow/core/debug:debug_service_proto_py",
@@ -577,6 +605,7 @@ py_library(
     name = "grpc_debug_server",
     srcs = ["grpc_debug_server.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = ["//visibility:public"],
     deps = [
         ":debug_graphs",
@@ -592,6 +621,7 @@ py_library(
     name = "grpc_debug_test_server",
     srcs = ["grpc_debug_test_server.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":debug_data",
         ":debug_utils",

@@ -28,4 +28,5 @@ py_library(
     name = "compiler",
     srcs = ["__init__.py"],
     strict_deps = True,
+    type_checking = False,
 )

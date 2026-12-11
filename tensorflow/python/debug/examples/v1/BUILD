@@ -25,6 +25,7 @@ py_binary(
     name = "debug_fibonacci",
     srcs = ["debug_fibonacci.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow:tensorflow_py",
         "//tensorflow/python/debug:debug_py",
@@ -36,6 +37,7 @@ py_binary(
     name = "debug_errors",
     srcs = ["debug_errors.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow:tensorflow_py",
         "//tensorflow/python/debug:debug_py",
@@ -47,6 +49,7 @@ py_binary(
     name = "debug_keras",
     srcs = ["debug_keras.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow:tensorflow_py",
         "//tensorflow/python/debug:debug_py",
@@ -59,6 +62,7 @@ py_binary(
     srcs = ["debug_mnist_v1.py"],
     main = "debug_mnist_v1.py",
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow:tensorflow_py",
         "//tensorflow/python/debug:debug_py",

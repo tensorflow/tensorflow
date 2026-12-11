@@ -26,6 +26,7 @@ py_library(
     name = "framework",
     srcs = ["framework.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow/core:protos_all_py",
         "//tensorflow/python/client:session",
@@ -43,6 +44,7 @@ py_library(
     name = "dumping_wrapper",
     srcs = ["dumping_wrapper.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = ["//tensorflow:internal"],
     deps = [
         ":framework",
@@ -56,6 +58,7 @@ py_library(
     name = "grpc_wrapper",
     srcs = ["grpc_wrapper.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":framework",
         "//tensorflow/python/debug/lib:common",
@@ -67,6 +70,7 @@ py_library(
     name = "local_cli_wrapper",
     srcs = ["local_cli_wrapper.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":framework",
         "//tensorflow/python/debug/cli:analyzer_cli",
@@ -86,6 +90,7 @@ py_library(
     name = "hooks",
     srcs = ["hooks.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = [
         "//tensorflow:internal",
         "//third_party/py/tf_slim:__subpackages__",
@@ -109,6 +114,7 @@ py_test(
     tags = [
         "no_rocm",
     ],
+    type_checking = False,
     deps = [
         ":framework",
         # copybara:uncomment "//third_party/py/google/protobuf:use_fast_cpp_protos",
@@ -136,6 +142,7 @@ py_test(
     size = "small",
     srcs = ["dumping_wrapper_test.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":dumping_wrapper",
         ":framework",
@@ -161,6 +168,7 @@ py_test(
     size = "small",
     srcs = ["local_cli_wrapper_test.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":local_cli_wrapper",
         # copybara:uncomment "//third_party/py/google/protobuf:use_fast_cpp_protos",
@@ -195,6 +203,7 @@ py_test(
     size = "small",
     srcs = ["disk_usage_test.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":dumping_wrapper",
         ":hooks",

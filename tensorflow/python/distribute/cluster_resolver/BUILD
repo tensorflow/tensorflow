@@ -31,6 +31,7 @@ py_library(
         "__init__.py",
     ],
     strict_deps = True,
+    type_checking = False,
     visibility = ["//visibility:public"],
     deps = [
         ":base_cluster_resolver_py",
@@ -47,6 +48,7 @@ py_library(
     name = "base_cluster_resolver_py",
     srcs = ["cluster_resolver.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow/python/client:session",
         "//tensorflow/python/eager:context",
@@ -62,6 +64,7 @@ py_library(
     name = "gce_cluster_resolver_py",
     srcs = ["gce_cluster_resolver.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":base_cluster_resolver_py",
         "//tensorflow/python/training:server_lib",
@@ -73,6 +76,7 @@ py_library(
     name = "tfconfig_cluster_resolver_py",
     srcs = ["tfconfig_cluster_resolver.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":base_cluster_resolver_py",
         "//tensorflow/python/training:server_lib",
@@ -84,6 +88,7 @@ py_library(
     name = "sagemaker_cluster_resolver_py",
     srcs = ["sagemaker_cluster_resolver.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":base_cluster_resolver_py",
         "//tensorflow/python/training:server_lib",
@@ -95,6 +100,7 @@ py_library(
     name = "tpu_cluster_resolver_py",
     srcs = ["tpu_cluster_resolver.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow/python/distribute/cluster_resolver/tpu:tpu_cluster_resolver_py",
         "//tensorflow/python/util:tf_export",
@@ -105,6 +111,7 @@ py_library(
     name = "slurm_cluster_resolver_py",
     srcs = ["slurm_cluster_resolver.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":base_cluster_resolver_py",
         "//tensorflow/python/training:server_lib",
@@ -116,6 +123,7 @@ py_library(
     name = "kubernetes_cluster_resolver_py",
     srcs = ["kubernetes_cluster_resolver.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":base_cluster_resolver_py",
         "//tensorflow/python/training:server_lib",

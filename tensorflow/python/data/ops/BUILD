@@ -25,6 +25,7 @@ py_library(
     name = "structured_function",
     srcs = ["structured_function.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":debug_mode",
         "//tensorflow/python/autograph/core:ag_ctx",
@@ -46,6 +47,7 @@ py_library(
     name = "debug_mode",
     srcs = ["debug_mode.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow/python/eager:context",
         "//tensorflow/python/util:tf_export",
@@ -56,6 +58,7 @@ py_library(
     name = "test_mode",
     srcs = ["test_mode.py"],
     strict_deps = True,
+    type_checking = False,
 )
 
 py_library(
@@ -105,6 +108,7 @@ py_library(
     ],
     lazy_imports = True,
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":debug_mode",
         ":iterator_ops",
@@ -189,6 +193,7 @@ py_library(
         "iterator_ops.py",
     ],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":optional_ops",
         ":options",
@@ -232,6 +237,7 @@ py_library(
     name = "multi_device_iterator_ops",
     srcs = ["multi_device_iterator_ops.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":dataset_ops",
         ":iterator_ops",
@@ -258,6 +264,7 @@ py_library(
     name = "optional_ops",
     srcs = ["optional_ops.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow/core:protos_all_py",
         "//tensorflow/python/data/util:structure",
@@ -277,6 +284,7 @@ py_library(
     name = "options",
     srcs = ["options.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":test_mode",
         "//tensorflow/core:protos_all_py",
@@ -291,6 +299,7 @@ py_library(
     name = "readers",
     srcs = ["readers.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":dataset_ops",
         ":structured_function",

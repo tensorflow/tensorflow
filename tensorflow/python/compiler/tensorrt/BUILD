@@ -39,6 +39,7 @@ py_library(
     name = "init_py",
     srcs = ["__init__.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":tf_trt_integration_test_base",  # build_cleaner: keep
         ":trt_convert_py",
@@ -49,6 +50,7 @@ py_library(
     name = "trt_convert_py",
     srcs = ["trt_convert.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":utils",
         "//tensorflow/compiler/tf2tensorrt:_pywrap_py_utils",
@@ -90,6 +92,7 @@ py_library(
     name = "utils",
     srcs = ["utils.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow/compiler/tf2tensorrt:_pywrap_py_utils",
         "//tensorflow/core:protos_all_py",
@@ -101,6 +104,7 @@ py_library(
 py_library(
     name = "tf_trt_integration_test_base",
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":trt_convert_py",
         ":utils",

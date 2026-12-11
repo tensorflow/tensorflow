@@ -29,6 +29,7 @@ py_library(
         "jit.py",
     ],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":xla",
         "//tensorflow/core:protos_all_py",
@@ -69,6 +70,7 @@ py_library(
     name = "xla",
     srcs = ["xla.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow/compiler/jit:xla_ops_py",
         "//tensorflow/compiler/jit/ops:xla_ops_grad",

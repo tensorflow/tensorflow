@@ -24,6 +24,7 @@ py_library(
     name = "data",
     srcs = ["__init__.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = ["//tensorflow:internal"],
     deps = [
         "//tensorflow/python/data/experimental",

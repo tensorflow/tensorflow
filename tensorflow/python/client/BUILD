@@ -37,6 +37,7 @@ py_library(
     name = "pywrap_tf_session",
     srcs = ["pywrap_tf_session.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = ["//visibility:public"],
     deps = [
         ":_pywrap_tf_session",
@@ -219,6 +220,7 @@ py_library(
     name = "client",
     srcs = ["client_lib.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":_pywrap_device_lib",
         ":session",
@@ -251,6 +253,7 @@ py_library(
     name = "device_lib",
     srcs = ["device_lib.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = [
         "//tensorflow:internal",
         "//third_party/py/cleverhans:__subpackages__",
@@ -360,6 +363,7 @@ py_library(
     name = "session",
     srcs = ["session.py"],
     strict_deps = True,
+    type_checking = False,
     # copybara:uncomment_begin(google-only)
     # visibility = [
     # "//third_party/cloud_tpu/convergence_tools:__subpackages__",
@@ -401,6 +405,7 @@ py_library(
     name = "timeline",
     srcs = ["timeline.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = ["//visibility:public"],
     deps = [
         "//tensorflow/core:protos_all_py",

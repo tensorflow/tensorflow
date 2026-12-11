@@ -36,6 +36,7 @@ py_library(
     srcs = ["__init__.py"],
     strict_deps = True,
     tags = ["keep_dep"],  # Generated files need dependencies that build_cleaner would remove
+    type_checking = False,
     visibility = ["//visibility:public"],
     deps = [
         "//tensorflow/python/debug/lib:check_numerics_callback",
@@ -63,6 +64,7 @@ py_library(
     name = "debug_pip",
     data = ["//tensorflow/python/debug/lib:grpc_tensorflow_server"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":debug_py",
         "//tensorflow/python/debug/cli:cli_test_utils",

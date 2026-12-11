@@ -34,6 +34,7 @@ py_library(
     name = "model_handler",
     srcs = ["model_handler.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow/core:protos_all_py",
         "//tensorflow/python/client:session",
@@ -57,6 +58,7 @@ py_library(
     name = "result_analyzer",
     srcs = ["result_analyzer.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":model_handler",
         "//tensorflow/python/compiler/tensorrt:trt_convert_py",
@@ -70,6 +72,7 @@ py_binary(
     srcs = ["run_models.py"],
     data = ["sample_model/saved_model.pb"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":model_handler",
         ":result_analyzer",

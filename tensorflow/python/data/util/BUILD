@@ -26,6 +26,7 @@ py_library(
     name = "nest",
     srcs = ["nest.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow/python/util:nest_util",
     ],
@@ -36,6 +37,7 @@ py_test(
     size = "small",
     srcs = ["nest_test.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":nest",
         "//tensorflow/python/data/kernel_tests:test_base",
@@ -56,6 +58,7 @@ py_library(
     name = "sparse",
     srcs = ["sparse.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":nest",
         "//tensorflow/python/framework:dtypes",
@@ -71,6 +74,7 @@ py_test(
     size = "small",
     srcs = ["sparse_test.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":nest",
         ":sparse",
@@ -90,6 +94,7 @@ py_library(
     name = "structure",
     srcs = ["structure.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":nest",
         "//tensorflow/python/framework:composite_tensor",
@@ -117,6 +122,7 @@ py_test(
     size = "small",
     srcs = ["structure_test.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":nest",
         ":structure",
@@ -146,6 +152,7 @@ py_library(
     name = "options",
     srcs = ["options.py"],
     strict_deps = True,
+    type_checking = False,
     deps = ["@absl_py//absl/logging"],
 )
 
@@ -154,6 +161,7 @@ py_test(
     size = "small",
     srcs = ["options_test.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":options",
         "//tensorflow/python/data/kernel_tests:test_base",
@@ -167,6 +175,7 @@ py_library(
     name = "convert",
     srcs = ["convert.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow/python/framework:constant_op",
         "//tensorflow/python/framework:dtypes",
@@ -180,6 +189,7 @@ py_test(
     size = "small",
     srcs = ["convert_test.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":convert",
         "//tensorflow/python/data/kernel_tests:test_base",
@@ -196,6 +206,7 @@ py_library(
     name = "random_seed",
     srcs = ["random_seed.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow/python/framework:constant_op",
         "//tensorflow/python/framework:dtypes",
@@ -211,6 +222,7 @@ py_test(
     size = "medium",
     srcs = ["random_seed_test.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":random_seed",
         "//tensorflow/python/data/kernel_tests:test_base",
@@ -227,6 +239,7 @@ py_library(
     name = "traverse",
     srcs = ["traverse.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow/python/framework:dtypes",
     ],
@@ -237,6 +250,7 @@ py_test(
     size = "small",
     srcs = ["traverse_test.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":traverse",
         "//tensorflow/python/compat",

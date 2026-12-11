@@ -35,12 +35,14 @@ py_library(
     name = "test_utils",
     srcs = ["test_utils.py"],
     strict_deps = True,
+    type_checking = False,
 )
 
 py_library(
     name = "tf_trt_integration_test_base_srcs",
     srcs = ["tf_trt_integration_test_base.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = ["//tensorflow/python/compiler/tensorrt:__pkg__"],
     deps = [
         "//tensorflow/compiler/tf2tensorrt:_pywrap_py_utils",

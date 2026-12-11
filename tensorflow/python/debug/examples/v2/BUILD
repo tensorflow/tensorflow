@@ -25,6 +25,7 @@ py_binary(
     name = "debug_fibonacci_v2",
     srcs = ["debug_fibonacci_v2.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow:tensorflow_py",
         "//tensorflow/python/debug:debug_py",
@@ -37,6 +38,7 @@ py_binary(
     name = "debug_mnist_v2",
     srcs = ["debug_mnist_v2.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow:tensorflow_py",
         "//tensorflow/python/debug:debug_py",
