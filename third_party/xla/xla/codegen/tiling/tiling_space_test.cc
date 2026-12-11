@@ -1690,78 +1690,79 @@ TEST_F(TilingSpaceTest, InteriorVariadicReduceWindowIsSupported) {
   )"));
 }
 
-class TilingSpaceConstraintsTest : public TilingSpaceTest {
- public:
-  void SetUp() override {
-    TilingSpaceTest::SetUp();
-    HloInstruction* root = ParseAndGetRoot(R"hlo(
-      HloModule m
-      add {
-        p0 = f32[] parameter(0)
-        p1 = f32[] parameter(1)
-        ROOT res = f32[] add(p0, p1)
-      }
-      ENTRY e {
-        p0 = f32[2,12] parameter(0)
-        c0 = f32[] constant(0)
-        ROOT r = f32[2] reduce(p0, c0), dimensions={1}, to_apply=add
-      }
-    )hlo");
-    auto fusion_adaptor = HloFusionAdaptor::ForInstruction(root);
-    absl::StatusOr<std::unique_ptr<TilingSpace>> tiling_space =
-        TilingSpace::Create(*fusion_adaptor, &mlir_context_);
-    CHECK_OK(tiling_space);
-    tiling_space_ = *std::move(tiling_space);
-    reduce_dim_id_ = tiling_space_->GetDimensionInfo(*root, 1).id;
-  }
-
-  // Constrains the reduction dimension (size 12) to divide both 24 and 40
-  // (gcd = 8), leaving {1, 2, 4, 8} and excluding 12.
-  void AddReduceDimDivisibilityConstraints() {
-    SymbolicExpr v_r = CreateDimExpr(reduce_dim_id_.value(), &mlir_context_);
-    tiling_space_->AddConstraint(ConstraintExpression(
-        {CreateSymbolicConstant(24, &mlir_context_) % v_r, Interval{0, 0}}));
-    tiling_space_->AddConstraint(ConstraintExpression(
-        {CreateSymbolicConstant(40, &mlir_context_) % v_r, Interval{0, 0}}));
-  }
-
-  std::unique_ptr<TilingSpace> tiling_space_;
-  TiledDimId reduce_dim_id_{0};
-};
-
-TEST_F(TilingSpaceConstraintsTest, IsSatisfiedByRejectsNonPositiveTileSizes) {
-  EXPECT_TRUE(tiling_space_->IsSatisfiedBy({2, 8}));
-  EXPECT_TRUE(tiling_space_->IsSatisfiedBy({2, 12}));
-  EXPECT_FALSE(tiling_space_->IsSatisfiedBy({2, 0}));
-  EXPECT_FALSE(tiling_space_->IsSatisfiedBy({2, -4}));
+TEST_F(TilingSpaceTest, IsSatisfiedByRejectsNonPositiveTileSizes) {
+  ASSERT_OK_AND_ASSIGN(auto tiling_space, CreateTilingSpace(R"hlo(
+    HloModule m
+    ENTRY e {
+      p0 = f32[2,12] parameter(0)
+      ROOT exp = f32[2,12] exponential(p0)
+    }
+  )hlo"));
+  EXPECT_TRUE(tiling_space->IsSatisfiedBy({2, 8}));
+  EXPECT_TRUE(tiling_space->IsSatisfiedBy({2, 12}));
+  EXPECT_FALSE(tiling_space->IsSatisfiedBy({2, 0}));
+  EXPECT_FALSE(tiling_space->IsSatisfiedBy({2, -4}));
 }
 
-TEST_F(TilingSpaceConstraintsTest, IsSatisfiedByChecksAddedConstraints) {
-  AddReduceDimDivisibilityConstraints();
-  ASSERT_FALSE(tiling_space_->constraint().IsAlwaysSatisfied());
+TEST_F(TilingSpaceTest, IsSatisfiedByChecksAddedConstraints) {
+  ASSERT_OK_AND_ASSIGN(auto tiling_space, CreateTilingSpace(R"hlo(
+    HloModule m
+    ENTRY e {
+      p0 = f32[2,12] parameter(0)
+      ROOT exp = f32[2,12] exponential(p0)
+    }
+  )hlo"));
+  SymbolicExpr v1 = CreateDimExpr(1, &mlir_context_);
+  tiling_space->AddConstraint(ConstraintExpression(
+      {CreateSymbolicConstant(24, &mlir_context_) % v1, Interval{0, 0}}));
+  tiling_space->AddConstraint(ConstraintExpression(
+      {CreateSymbolicConstant(40, &mlir_context_) % v1, Interval{0, 0}}));
+  ASSERT_FALSE(tiling_space->constraint().IsAlwaysSatisfied());
 
-  EXPECT_TRUE(tiling_space_->IsSatisfiedBy({2, 8}));
-  EXPECT_FALSE(tiling_space_->IsSatisfiedBy({2, 12}));
+  EXPECT_TRUE(tiling_space->IsSatisfiedBy({2, 8}));
+  EXPECT_FALSE(tiling_space->IsSatisfiedBy({2, 12}));
   // Guards against modulo by zero for non-positive tile sizes.
-  EXPECT_FALSE(tiling_space_->IsSatisfiedBy({2, 0}));
-  EXPECT_FALSE(tiling_space_->IsSatisfiedBy({2, -4}));
+  EXPECT_FALSE(tiling_space->IsSatisfiedBy({2, 0}));
+  EXPECT_FALSE(tiling_space->IsSatisfiedBy({2, -4}));
 }
 
-TEST_F(TilingSpaceConstraintsTest, GetCandidateTilingsFiltersByConstraints) {
-  AddReduceDimDivisibilityConstraints();
+TEST_F(TilingSpaceTest, GetCandidateTilingsFiltersByConstraints) {
+  ASSERT_OK_AND_ASSIGN(auto tiling_space, CreateTilingSpace(R"hlo(
+    HloModule m
+    ENTRY e {
+      p0 = f32[2,12] parameter(0)
+      ROOT exp = f32[2,12] exponential(p0)
+    }
+  )hlo"));
+  SymbolicExpr v1 = CreateDimExpr(1, &mlir_context_);
+  // v1 must divide both 24 and 40 (gcd = 8), leaving {1, 2, 4, 8}.
+  tiling_space->AddConstraint(ConstraintExpression(
+      {CreateSymbolicConstant(24, &mlir_context_) % v1, Interval{0, 0}}));
+  tiling_space->AddConstraint(ConstraintExpression(
+      {CreateSymbolicConstant(40, &mlir_context_) % v1, Interval{0, 0}}));
 
-  EXPECT_THAT(tiling_space_->GetCandidateTilings(),
+  EXPECT_THAT(tiling_space->GetCandidateTilings(),
               IsOkAndHolds(ElementsAre(ElementsAre(1, 1), ElementsAre(1, 2),
                                        ElementsAre(1, 4), ElementsAre(1, 8),
                                        ElementsAre(2, 1), ElementsAre(2, 2),
                                        ElementsAre(2, 4), ElementsAre(2, 8))));
 }
 
-TEST_F(TilingSpaceConstraintsTest,
-       GetCandidateTilingsWithCallbackFiltersByConstraints) {
-  AddReduceDimDivisibilityConstraints();
+TEST_F(TilingSpaceTest, GetCandidateTilingsWithCallbackFiltersByConstraints) {
+  ASSERT_OK_AND_ASSIGN(auto tiling_space, CreateTilingSpace(R"hlo(
+    HloModule m
+    ENTRY e {
+      p0 = f32[2,12] parameter(0)
+      ROOT exp = f32[2,12] exponential(p0)
+    }
+  )hlo"));
+  SymbolicExpr v1 = CreateDimExpr(1, &mlir_context_);
+  tiling_space->AddConstraint(ConstraintExpression(
+      {CreateSymbolicConstant(24, &mlir_context_) % v1, Interval{0, 0}}));
+  tiling_space->AddConstraint(ConstraintExpression(
+      {CreateSymbolicConstant(40, &mlir_context_) % v1, Interval{0, 0}}));
 
-  EXPECT_THAT(tiling_space_->GetCandidateTilings(
+  EXPECT_THAT(tiling_space->GetCandidateTilings(
                   [](const TilingSpace::DimensionInfo& dim) {
                     return GetPowerOf2TileSizesInRange(dim.dimension_size,
                                                        /*min_tile_size=*/2);
@@ -1770,23 +1771,44 @@ TEST_F(TilingSpaceConstraintsTest,
                                        ElementsAre(2, 8))));
 }
 
-TEST_F(TilingSpaceConstraintsTest,
-       AssignTileSizesRejectsInvalidTilingsWithoutMutating) {
-  AddReduceDimDivisibilityConstraints();
+TEST_F(TilingSpaceTest, AssignTileSizesRejectsInvalidTilingsWithoutMutating) {
+  ASSERT_OK_AND_ASSIGN(auto tiling_space, CreateTilingSpace(R"hlo(
+    HloModule m
+    ENTRY e {
+      p0 = f32[2,12] parameter(0)
+      ROOT exp = f32[2,12] exponential(p0)
+    }
+  )hlo"));
+  SymbolicExpr v1 = CreateDimExpr(1, &mlir_context_);
+  tiling_space->AddConstraint(ConstraintExpression(
+      {CreateSymbolicConstant(24, &mlir_context_) % v1, Interval{0, 0}}));
+  tiling_space->AddConstraint(ConstraintExpression(
+      {CreateSymbolicConstant(40, &mlir_context_) % v1, Interval{0, 0}}));
 
-  EXPECT_THAT(tiling_space_->AssignTileSizes({2, 0}),
+  EXPECT_THAT(tiling_space->AssignTileSizes({2, 0}),
               StatusIs(absl::StatusCode::kInvalidArgument));
-  EXPECT_TRUE(tiling_space_->IsSymbolic());
-  EXPECT_THAT(tiling_space_->AssignTileSizes({2, 12}),
+  EXPECT_TRUE(tiling_space->IsSymbolic());
+  EXPECT_THAT(tiling_space->AssignTileSizes({2, 12}),
               StatusIs(absl::StatusCode::kInvalidArgument));
-  EXPECT_TRUE(tiling_space_->IsSymbolic());
-  EXPECT_OK(tiling_space_->AssignTileSizes({2, 8}));
+  EXPECT_TRUE(tiling_space->IsSymbolic());
+  EXPECT_OK(tiling_space->AssignTileSizes({2, 8}));
 }
 
-TEST_F(TilingSpaceConstraintsTest, ClonePreservesConstraints) {
-  AddReduceDimDivisibilityConstraints();
+TEST_F(TilingSpaceTest, ClonePreservesConstraints) {
+  ASSERT_OK_AND_ASSIGN(auto tiling_space, CreateTilingSpace(R"hlo(
+    HloModule m
+    ENTRY e {
+      p0 = f32[2,12] parameter(0)
+      ROOT exp = f32[2,12] exponential(p0)
+    }
+  )hlo"));
+  SymbolicExpr v1 = CreateDimExpr(1, &mlir_context_);
+  tiling_space->AddConstraint(ConstraintExpression(
+      {CreateSymbolicConstant(24, &mlir_context_) % v1, Interval{0, 0}}));
+  tiling_space->AddConstraint(ConstraintExpression(
+      {CreateSymbolicConstant(40, &mlir_context_) % v1, Interval{0, 0}}));
 
-  auto cloned = tiling_space_->Clone();
+  auto cloned = tiling_space->Clone();
   EXPECT_TRUE(cloned->IsSatisfiedBy({2, 8}));
   EXPECT_FALSE(cloned->IsSatisfiedBy({2, 12}));
   EXPECT_THAT(cloned->AssignTileSizes({2, 12}),
