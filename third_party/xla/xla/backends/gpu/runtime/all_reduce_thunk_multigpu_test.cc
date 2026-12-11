@@ -326,12 +326,11 @@ static absl::Status RunUpdate(int d, DeviceTestSlot* slots,
 // Tests
 //===----------------------------------------------------------------------===//
 
-static absl::Status RunWithLaunchEvent(
-    int d, DeviceTestSlot* slots, DirectAllReduceThunk* thunk,
-    const DeviceAssignment* device_assignment) {
+// Runs the all-reduce with a launch ordering on a device that is already set
+// up.
+static absl::Status RunWithLaunchEvent(int d, DeviceTestSlot* slots,
+                                       DirectAllReduceThunk* thunk) {
   DeviceTestSlot& slot = slots[d];
-  ABSL_RETURN_IF_ERROR(SetupDeviceSlot(d, slot, *thunk, *device_assignment,
-                                  CollectiveTestKind::kAllReduce));
   ABSL_RETURN_IF_ERROR(FillDeviceBuffer(
       *slot.stream, slot.create_buffers[0],
       InputValues(CollectiveTestKind::kAllReduce, d, /*phase_scale=*/1.0f)));
@@ -368,8 +367,28 @@ TEST(AllReduceThunkMultiGpuTest, LaunchOrderingPreservesResults) {
 
   std::vector<DeviceTestSlot> slots(kNumDevices);
 
+  // Setup runs first on all devices so that the test can be skipped before any
+  // device enters the all-reduce.
+  ASSERT_OK(RunOnDevices(kNumDevices, "allreduce_launch_setup", [&](int d) {
+    return SetupDeviceSlot(d, slots[d], thunk, device_assignment,
+                           CollectiveTestKind::kAllReduce);
+  }));
+
+  // Like GpuExecutable, order launches only if the cliques record
+  // launch-completion events.
+  for (const DeviceTestSlot& slot : slots) {
+    absl::StatusOr<bool> supported =
+        slot.collective_cliques.SupportsLaunchCompletion(
+            slot.collective_params->global_device_id);
+    ASSERT_OK(supported);
+    if (!*supported) {
+      GTEST_SKIP() << "The communicator does not support launch-completion "
+                      "events";
+    }
+  }
+
   ASSERT_OK(RunOnDevices(kNumDevices, "allreduce_launch_event", [&](int d) {
-    return RunWithLaunchEvent(d, slots.data(), &thunk, &device_assignment);
+    return RunWithLaunchEvent(d, slots.data(), &thunk);
   }));
 }
 
