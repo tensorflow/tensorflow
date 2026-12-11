@@ -532,5 +532,84 @@ TEST_F(ExportTest, ReportsUnsupportedOps) {
   EXPECT_THAT(diagnostics, HasSubstr("'func.call' op is not supported"));
 }
 
+TEST_F(ExportTest, DeduplicatesEntryFunctionTensorNamesAcrossSignatures) {
+  const std::string file = ExportOrDie(R"mlir(
+    module attributes {tf_saved_model.semantics} {
+      func.func @prefill(%x: tensor<4xf32> {tf_saved_model.index_path = ["x"]})
+          -> (tensor<4xf32> {tf_saved_model.index_path = ["y"]})
+          attributes {tf.entry_function = {inputs = "x", outputs = "y"},
+                      tf_saved_model.exported_names = ["prefill"]} {
+        %0 = "tfl.relu"(%x) : (tensor<4xf32>) -> tensor<4xf32>
+        func.return %0 : tensor<4xf32>
+      }
+      func.func @decode(%x: tensor<4xf32> {tf_saved_model.index_path = ["x"]})
+          -> (tensor<4xf32> {tf_saved_model.index_path = ["y"]})
+          attributes {tf.entry_function = {inputs = "x", outputs = "y"},
+                      tf_saved_model.exported_names = ["decode"]} {
+        %0 = "tfl.relu"(%x) : (tensor<4xf32>) -> tensor<4xf32>
+        func.return %0 : tensor<4xf32>
+      }
+    }
+  )mlir");
+  const tflite::Model* model = tflite::GetModel(file.data());
+
+  ASSERT_EQ(model->subgraphs()->size(), 2);
+  const tflite::SubGraph* prefill = model->subgraphs()->Get(0);
+  const tflite::SubGraph* decode = model->subgraphs()->Get(1);
+  EXPECT_EQ(prefill->tensors()->Get(0)->name()->str(), "x");
+  EXPECT_EQ(prefill->tensors()->Get(1)->name()->str(), "y");
+  EXPECT_EQ(decode->tensors()->Get(0)->name()->str(), "x1");
+  EXPECT_EQ(decode->tensors()->Get(1)->name()->str(), "y1");
+
+  // SignatureDef keys stay untouched because they map to tensor indices.
+  ASSERT_EQ(model->signature_defs()->size(), 2);
+  EXPECT_EQ(model->signature_defs()->Get(0)->inputs()->Get(0)->name()->str(),
+            "x");
+  EXPECT_EQ(model->signature_defs()->Get(0)->outputs()->Get(0)->name()->str(),
+            "y");
+  EXPECT_EQ(model->signature_defs()->Get(1)->inputs()->Get(0)->name()->str(),
+            "x");
+  EXPECT_EQ(model->signature_defs()->Get(1)->outputs()->Get(0)->name()->str(),
+            "y");
+}
+
+TEST_F(ExportTest, DeduplicatesNonEntryArgumentsAgainstOpTensors) {
+  const std::string file = ExportOrDie(R"mlir(
+    func.func @main(%arg0: tensor<2xf32>) -> tensor<2xf32> {
+      %0 = "tfl.relu"(%arg0) : (tensor<2xf32>) -> tensor<2xf32> loc("arg0")
+      func.return %0 : tensor<2xf32>
+    }
+  )mlir");
+  const tflite::Model* model = tflite::GetModel(file.data());
+
+  const tflite::SubGraph* subgraph = model->subgraphs()->Get(0);
+  ASSERT_EQ(subgraph->tensors()->size(), 2);
+  EXPECT_EQ(subgraph->tensors()->Get(0)->name()->str(), "arg0");
+  EXPECT_EQ(subgraph->tensors()->Get(1)->name()->str(), "arg01");
+}
+
+TEST_F(ExportTest, DeduplicatesBlockwiseSideTensorNames) {
+  const std::string file = ExportOrDie(R"mlir(
+    func.func @main(%arg0: tensor<4x4xf32>) -> tensor<4x4xf32> {
+      %other = "tfl.relu"(%arg0) : (tensor<4x4xf32>) -> tensor<4x4xf32> loc("w_scales")
+      %w = "tfl.pseudo_qconst"() {qtype = tensor<4x4x!tfl.blockwise_quant<i8 -> f32, block_shape = [2, 4], scales = dense<[[0.5], [0.25]]> : tensor<2x1xf32>>>, value = dense<1> : tensor<4x4xi8>} : () -> tensor<4x4x!tfl.blockwise_quant<i8 -> f32, block_shape = [2, 4], scales = dense<[[0.5], [0.25]]> : tensor<2x1xf32>>> loc("w")
+      %dq = "tfl.dequantize"(%w) : (tensor<4x4x!tfl.blockwise_quant<i8 -> f32, block_shape = [2, 4], scales = dense<[[0.5], [0.25]]> : tensor<2x1xf32>>>) -> tensor<4x4xf32>
+      %sum = "tfl.add"(%other, %dq) {fused_activation_function = "NONE"} : (tensor<4x4xf32>, tensor<4x4xf32>) -> tensor<4x4xf32>
+      func.return %sum : tensor<4x4xf32>
+    }
+  )mlir");
+  const tflite::Model* model = tflite::GetModel(file.data());
+
+  const tflite::SubGraph* subgraph = model->subgraphs()->Get(0);
+  const tflite::Tensor* other = subgraph->tensors()->Get(1);
+  const tflite::Tensor* weight = subgraph->tensors()->Get(2);
+  const tflite::BlockwiseQuantization* blockwise =
+      weight->quantization()->details_as_BlockwiseQuantization();
+  ASSERT_NE(blockwise, nullptr);
+  const tflite::Tensor* scales = subgraph->tensors()->Get(blockwise->scales());
+  EXPECT_EQ(other->name()->str(), "w_scales");
+  EXPECT_EQ(scales->name()->str(), "w_scales1");
+}
+
 }  // namespace
 }  // namespace mlir::TFL

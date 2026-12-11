@@ -322,15 +322,13 @@ std::optional<ModelBuilder::Subgraph> ModelBuilder::BuildSubgraph(
 
   const bool has_input_names = function && NameEntryFunctionTensors(function);
   for (BlockArgument arg : block.getArguments()) {
-    std::string tensor_name;
-    if (has_input_names) {
-      tensor_name = namer_.GetName(arg).str();
-    } else if (name == "main") {
-      tensor_name = absl::StrCat("arg", arg.getArgNumber());
-    } else {
-      tensor_name = absl::StrCat(name.str(), "_arg", arg.getArgNumber());
+    if (!has_input_names) {
+      const std::string default_name =
+          name == "main" ? absl::StrCat("arg", arg.getArgNumber())
+                         : absl::StrCat(name.str(), "_arg", arg.getArgNumber());
+      namer_.SetName(arg, default_name);
     }
-    if (!AddTensor(arg, tensor_name, subgraph)) return std::nullopt;
+    if (!AddTensor(arg, namer_.GetName(arg), subgraph)) return std::nullopt;
     subgraph.inputs.push_back(subgraph.tensor_indices.at(arg));
   }
 
@@ -526,9 +524,11 @@ ModelBuilder::BuildQuantization(
                                   absl::string_view suffix) {
     const int32_t index = tensor_index + 1 + side_tensors.size();
     const int buffer = AddBytesBuffer(parameter.data);
+    const StringRef param_name =
+        namer_.MakeUnique(absl::StrCat(tensor_name.str(), suffix));
     side_tensors.push_back(tflite::CreateTensor(
         fbb_, fbb_.CreateVector(parameter.shape), parameter.type, buffer,
-        fbb_.CreateString(absl::StrCat(tensor_name.str(), suffix)),
+        fbb_.CreateString(param_name.str()),
         /*quantization=*/0, /*is_variable=*/false, /*sparsity=*/0,
         /*shape_signature=*/0, /*has_rank=*/true));
     return index;
