@@ -18,6 +18,7 @@ limitations under the License.
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <gmock/gmock.h>
@@ -147,8 +148,11 @@ TEST(TfEventsWriterTest, InitWithSuffixAndReopenOnDelete) {
   ASSERT_OK(writer.Init(".custom_suffix"));
   EXPECT_EQ(writer.FileName(), first_filename);
 
-  // If the file disappears, a subsequent write re-initializes cleanly.
+  // If the file disappears, a subsequent Init() re-initializes to a distinct
+  // filename.
   ASSERT_OK(Env::Default()->DeleteFile(first_filename));
+  ASSERT_OK(writer.Init(".custom_suffix"));
+  EXPECT_NE(writer.FileName(), first_filename);
   ASSERT_OK(writer.WriteScalar(/*wall_time=*/absl::FromUnixSeconds(200),
                                /*step=*/5, "metric", 3.5f));
   ASSERT_OK(writer.Close());
@@ -160,6 +164,62 @@ TEST(TfEventsWriterTest, InitWithSuffixAndReopenOnDelete) {
   EXPECT_EQ(events[1].step(), 5);
   ASSERT_THAT(events[1].summary().value(), SizeIs(1));
   EXPECT_THAT(events[1].summary().value(0).simple_value(), FloatEq(3.5f));
+}
+
+TEST(TfEventsWriterTest, WriteScalarDoesNotCallFileExistsAndInitHandlesErrors) {
+  class StubEnv : public EnvWrapper {
+   public:
+    explicit StubEnv(Env* target) : EnvWrapper(target) {}
+
+    absl::Status GetFileSystemForFile(absl::string_view fname,
+                                      FileSystem** result) override {
+      ++get_fs_calls_;
+      if (!override_status_.ok()) {
+        return override_status_;
+      }
+      return EnvWrapper::GetFileSystemForFile(fname, result);
+    }
+
+    int get_fs_calls() const { return get_fs_calls_; }
+    void set_override_status(absl::Status status) {
+      override_status_ = std::move(status);
+    }
+
+   private:
+    int get_fs_calls_ = 0;
+    absl::Status override_status_ = absl::OkStatus();
+  };
+
+  StubEnv env(Env::Default());
+  std::string prefix = TestPrefix("no_file_exists_on_write");
+  TfEventsWriter writer(prefix, &env);
+
+  ASSERT_OK(writer.WriteScalar(/*wall_time=*/absl::FromUnixSeconds(10),
+                               /*step=*/0, "tag", 1.0f));
+  int calls_after_open = env.get_fs_calls();
+
+  // Subsequent WriteScalar calls must not invoke FileExists (nor re-open/
+  // overwrite the file even if FileExists would return NotFound).
+  env.set_override_status(absl::NotFoundError("not visible until close"));
+  ASSERT_OK(writer.WriteScalar(/*wall_time=*/absl::FromUnixSeconds(10),
+                               /*step=*/1, "tag", 2.0f));
+  EXPECT_EQ(env.get_fs_calls(), calls_after_open);
+
+  // Explicit Init() propagates non-NotFound errors without resetting the file.
+  env.set_override_status(absl::UnavailableError("transient rpc error"));
+  EXPECT_THAT(writer.Init(), StatusIs(absl::StatusCode::kUnavailable));
+  EXPECT_EQ(env.get_fs_calls(), calls_after_open + 1);
+
+  ASSERT_OK(writer.WriteScalar(/*wall_time=*/absl::FromUnixSeconds(10),
+                               /*step=*/2, "tag", 3.0f));
+  ASSERT_OK(writer.Close());
+
+  ASSERT_OK_AND_ASSIGN(std::vector<TfEvent> events,
+                       ReadEvents(writer.FileName()));
+  ASSERT_THAT(events, SizeIs(4));
+  EXPECT_EQ(events[1].step(), 0);
+  EXPECT_EQ(events[2].step(), 1);
+  EXPECT_EQ(events[3].step(), 2);
 }
 
 TEST(TfEventsWriterTest, FailsOnMissingDirectory) {

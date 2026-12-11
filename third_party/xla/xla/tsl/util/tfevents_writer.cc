@@ -55,8 +55,12 @@ absl::Status TfEventsWriter::Init(absl::string_view suffix) {
 absl::Status TfEventsWriter::InitIfNeeded() {
   if (recordio_writer_ != nullptr) {
     CHECK(!filename_.empty());
-    if (env_->FileExists(filename_).ok()) {
+    absl::Status exists = env_->FileExists(filename_);
+    if (exists.ok()) {
       return absl::OkStatus();
+    }
+    if (!absl::IsNotFound(exists)) {
+      return exists;
     }
     if (num_outstanding_events_ > 0) {
       LOG(WARNING) << "Re-initialization, attempting to open a new file, "
@@ -69,6 +73,13 @@ absl::Status TfEventsWriter::InitIfNeeded() {
   std::string new_filename = absl::StrFormat(
       "%s.out.tfevents.%010lld.%s%s", file_prefix_,
       static_cast<long long>(time_in_seconds), port::Hostname(), file_suffix_);
+  if (new_filename == filename_) {
+    // Avoid colliding with the previous file if re-opening in the same second.
+    ++time_in_seconds;
+    new_filename = absl::StrFormat("%s.out.tfevents.%010lld.%s%s", file_prefix_,
+                                   static_cast<long long>(time_in_seconds),
+                                   port::Hostname(), file_suffix_);
+  }
 
   // Reset writer before file so its destructor can flush if needed.
   recordio_writer_.reset();
@@ -104,7 +115,9 @@ absl::Status TfEventsWriter::InitIfNeeded() {
 
 absl::Status TfEventsWriter::WriteScalar(absl::Time wall_time, int64_t step,
                                          absl::string_view tag, float value) {
-  ABSL_RETURN_IF_ERROR(InitIfNeeded());
+  if (recordio_writer_ == nullptr) {
+    ABSL_RETURN_IF_ERROR(InitIfNeeded());
+  }
   TfEvent event;
   event.set_wall_time(absl::ToDoubleSeconds(wall_time - absl::UnixEpoch()));
   event.set_step(step);

@@ -742,7 +742,7 @@ tf_proto_library(
     create_go_proto = False,
     create_java_proto = False,
     create_kotlin_proto = False,
-    visibility = internal_visibility(["//tensorflow/core/util:__pkg__"]),
+    visibility = ["//visibility:public"],
 )
 
 cc_library(

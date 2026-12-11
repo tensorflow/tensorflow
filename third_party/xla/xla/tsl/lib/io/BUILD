@@ -177,6 +177,7 @@ cc_library(
     name = "record_reader",
     srcs = ["record_reader.cc"],
     hdrs = ["record_reader.h"],
+    visibility = ["//visibility:public"],
     deps = [
         ":buffered_inputstream",
         ":compression",
