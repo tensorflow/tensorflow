@@ -28,6 +28,7 @@ py_library(
     name = "profiler",
     srcs = ["profiler.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = ["//visibility:public"],
     deps = [
         ":model_analyzer",
@@ -42,6 +43,7 @@ py_library(
     name = "profiler_client",
     srcs = ["profiler_client.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow/python/framework:errors",
         "//tensorflow/python/profiler/internal:_pywrap_profiler_plugin",
@@ -67,6 +69,7 @@ py_library(
     name = "profiler_v2",
     srcs = ["profiler_v2.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = ["//tensorflow:internal"],
     deps = [
         "//tensorflow/python/framework:errors",
@@ -97,6 +100,7 @@ py_library(
     name = "option_builder",
     srcs = ["option_builder.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":tfprof_logger",
         "//tensorflow/python/util:tf_export",
@@ -107,6 +111,7 @@ py_library(
     name = "model_analyzer",
     srcs = ["model_analyzer.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":option_builder",
         ":tfprof_logger",
@@ -172,6 +177,7 @@ py_library(
     name = "tfprof_logger",
     srcs = ["tfprof_logger.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow/core/profiler:protos_all_py",
         "//tensorflow/python/eager:context",
@@ -200,6 +206,7 @@ py_library(
     name = "profile_context",
     srcs = ["profile_context.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":model_analyzer",
         "//tensorflow/core:protos_all_py",
@@ -237,6 +244,7 @@ py_library(
     name = "pprof_profiler",
     srcs = ["pprof_profiler.py"],
     strict_deps = True,
+    type_checking = False,
     deps = ["@com_google_pprof//:pprof_proto_py"],
 )
 
@@ -247,6 +255,7 @@ py_test(
     main = "pprof_profiler_test.py",
     strict_deps = True,
     tags = ["no_pip"],  # TODO(annarev): get it working with pip.
+    type_checking = False,
     deps = [
         ":pprof_profiler",
         "//tensorflow/core:protos_all_py",
@@ -263,6 +272,7 @@ py_library(
     name = "trace",
     srcs = ["trace.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = [
         "//perftools/accelerators/xprof/xprofilez/integration_tests:__pkg__",
         "//tensorflow:internal",

@@ -38,6 +38,7 @@ py_library(
     name = "create_python_api",
     srcs = ["create_python_api.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = ["//visibility:public"],
     deps = [
         ":doc_srcs",
@@ -50,6 +51,7 @@ py_library(
     name = "doc_srcs",
     srcs = ["doc_srcs.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = ["//visibility:public"],
     deps = [
         "//tensorflow/python/util:tf_export",
@@ -60,6 +62,7 @@ py_test(
     name = "create_python_api_test",
     srcs = ["create_python_api_test.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":create_python_api",
         # copybara:uncomment "//third_party/py/google/protobuf:use_fast_cpp_protos",
@@ -78,6 +81,7 @@ py_test(
     ] + KERAS_API_INIT_FILES + KERAS_API_INIT_FILES_V1 + TENSORFLOW_API_INIT_FILES + TENSORFLOW_API_INIT_FILES_V1,
     main = "doc_srcs_test.py",
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":doc_srcs",
         # copybara:uncomment "//third_party/py/google/protobuf:use_fast_cpp_protos",
@@ -100,6 +104,7 @@ py_test(
     tags = [
         "no_pip",
     ],
+    type_checking = False,
     deps = [
         # copybara:uncomment "//third_party/py/google/protobuf:use_fast_cpp_protos",
         "//tensorflow/dtensor/python:dtensor",

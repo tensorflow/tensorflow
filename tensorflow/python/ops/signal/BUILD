@@ -25,6 +25,7 @@ py_library(
     name = "dct_ops",
     srcs = ["dct_ops.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":fft_ops",
         "//tensorflow/python/framework:dtypes",
@@ -42,12 +43,14 @@ py_library(
     name = "__init__",
     srcs = ["__init__.py"],
     strict_deps = True,
+    type_checking = False,
 )
 
 py_library(
     name = "fft_ops",
     srcs = ["fft_ops.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow/python/framework:dtypes",
         "//tensorflow/python/framework:ops",
@@ -67,6 +70,7 @@ py_library(
     name = "mel_ops",
     srcs = ["mel_ops.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":shape_ops",
         "//tensorflow/python/framework:dtypes",
@@ -84,6 +88,7 @@ py_library(
     name = "mfcc_ops",
     srcs = ["mfcc_ops.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":dct_ops",
         "//tensorflow/python/framework:ops",
@@ -98,6 +103,7 @@ py_library(
     name = "reconstruction_ops",
     srcs = ["reconstruction_ops.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow/python/framework:dtypes",
         "//tensorflow/python/framework:ops",
@@ -113,6 +119,7 @@ py_library(
     name = "shape_ops",
     srcs = ["shape_ops.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":util_ops",
         "//tensorflow/python/framework:constant_op",
@@ -130,6 +137,7 @@ py_library(
     name = "signal",
     srcs = ["signal.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":__init__",
         ":dct_ops",
@@ -147,6 +155,7 @@ py_library(
     name = "spectral_ops",
     srcs = ["spectral_ops.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":dct_ops",
         ":fft_ops",
@@ -169,6 +178,7 @@ py_library(
     name = "util_ops",
     srcs = ["util_ops.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow/python/framework:ops",
         "//tensorflow/python/framework:tensor_util",
@@ -182,6 +192,7 @@ py_library(
     name = "window_ops",
     srcs = ["window_ops.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = ["//visibility:public"],
     deps = [
         "//tensorflow/python/framework:constant_op",

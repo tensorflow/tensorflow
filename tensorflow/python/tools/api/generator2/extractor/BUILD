@@ -51,6 +51,7 @@ py_test(
     srcs = ["extractor_test.py"],
     strict_deps = True,
     tags = ["no_pip"],
+    type_checking = False,
     deps = [
         ":extractor",
         "@absl_py//absl/testing:absltest",

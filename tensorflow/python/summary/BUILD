@@ -25,6 +25,7 @@ py_library(
     name = "plugin_asset",
     srcs = ["plugin_asset.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = ["//visibility:public"],
     deps = [
         "//tensorflow/python/framework:ops",
@@ -35,6 +36,7 @@ py_library(
     name = "__init__",
     srcs = ["__init__.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = ["//visibility:public"],
 )
 
@@ -42,6 +44,7 @@ py_library(
     name = "summary_iterator",
     srcs = ["summary_iterator.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = ["//visibility:public"],
     deps = [
         "//tensorflow/core:protos_all_py",
@@ -54,6 +57,7 @@ py_library(
     name = "summary_py",
     srcs = ["summary.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = ["//visibility:public"],
     deps = [
         ":tb_summary",
@@ -145,6 +149,7 @@ py_library(
     name = "tb_summary",
     srcs = ["tb_summary.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = ["//tensorflow:internal"],
     deps = ["//tensorflow/python/util:tf_export"],
 )

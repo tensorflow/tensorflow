@@ -24,6 +24,7 @@ py_test(
     name = "public_symbol_test",
     srcs = ["public_symbol_test.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow:tensorflow_py",
         "//third_party/py/numpy",

@@ -37,6 +37,7 @@ py_library(
         "//tensorflow/tools/compatibility:tf_upgrade_v2",
     ],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":saved_model_aot_compile",
         ":saved_model_utils",
@@ -61,6 +62,7 @@ py_library(
     name = "saved_model_utils",
     srcs = ["saved_model_utils.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow/core:protos_all_py",
         "//tensorflow/python/lib/io:file_io",
@@ -75,6 +77,7 @@ py_test(
     srcs = ["saved_model_utils_test.py"],
     strict_deps = True,
     tags = ["no_windows"],  # TODO: needs investigation on Windows
+    type_checking = False,
     visibility = ["//visibility:private"],
     deps = [
         ":saved_model_utils",
@@ -93,6 +96,7 @@ py_library(
     name = "freeze_graph_lib",
     srcs = ["freeze_graph.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":saved_model_utils",
         "//tensorflow/core:protos_all_py",
@@ -113,6 +117,7 @@ py_binary(
     name = "freeze_graph",
     srcs = ["freeze_graph.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [":freeze_graph_lib"] + if_pywrap(
         if_true = ["//tensorflow/python:_pywrap_tensorflow"],
     ),
@@ -122,6 +127,7 @@ py_binary(
     name = "import_pb_to_tensorboard",
     srcs = ["import_pb_to_tensorboard.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [":import_pb_to_tensorboard_lib"],
 )
 
@@ -129,6 +135,7 @@ py_library(
     name = "import_pb_to_tensorboard_lib",
     srcs = ["import_pb_to_tensorboard.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":saved_model_utils",
         "//tensorflow/python/client:session",
@@ -143,6 +150,7 @@ py_binary(
     name = "tf_import_time",
     srcs = ["tf_import_time.py"],
     strict_deps = True,
+    type_checking = False,
     deps = ["//tensorflow:tensorflow_py"],
 )
 
@@ -151,6 +159,7 @@ py_test(
     size = "small",
     srcs = ["freeze_graph_test.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":freeze_graph_lib",
         # copybara:uncomment "//third_party/py/google/protobuf:use_fast_cpp_protos",
@@ -183,6 +192,7 @@ py_binary(
     name = "inspect_checkpoint",
     srcs = ["inspect_checkpoint.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [":inspect_checkpoint_lib"],
 )
 
@@ -190,6 +200,7 @@ py_library(
     name = "inspect_checkpoint_lib",
     srcs = ["inspect_checkpoint.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow/python/framework:errors",
         "//tensorflow/python/platform:flags",
@@ -203,6 +214,7 @@ py_library(
     name = "strip_unused_lib",
     srcs = ["strip_unused_lib.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow/core:protos_all_py",
         "//tensorflow/python/framework:graph_util",
@@ -214,12 +226,14 @@ py_library(
     name = "module_util",
     srcs = ["module_util.py"],
     strict_deps = True,
+    type_checking = False,
 )
 
 py_binary(
     name = "strip_unused",
     srcs = ["strip_unused.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":strip_unused_lib",
         "//tensorflow/python/framework:for_generated_wrappers",
@@ -233,6 +247,7 @@ py_test(
     srcs = ["strip_unused_test.py"],
     strict_deps = True,
     tags = ["notap"],
+    type_checking = False,
     deps = [
         ":strip_unused_lib",
         # copybara:uncomment "//third_party/py/google/protobuf:use_fast_cpp_protos",
@@ -253,6 +268,7 @@ py_library(
     name = "optimize_for_inference_lib",
     srcs = ["optimize_for_inference_lib.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":strip_unused_lib",
         "//tensorflow/core:protos_all_py",
@@ -270,6 +286,7 @@ py_binary(
     name = "optimize_for_inference",
     srcs = ["optimize_for_inference.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [":optimize_for_inference_main_lib"],
 )
 
@@ -277,6 +294,7 @@ py_library(
     name = "optimize_for_inference_main_lib",
     srcs = ["optimize_for_inference.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":optimize_for_inference_lib",
         "//tensorflow/core:protos_all_py",
@@ -292,6 +310,7 @@ py_test(
     size = "small",
     srcs = ["optimize_for_inference_test.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":optimize_for_inference_lib",
         # copybara:uncomment "//third_party/py/google/protobuf:use_fast_cpp_protos",
@@ -317,6 +336,7 @@ py_library(
     name = "selective_registration_header_lib",
     srcs = ["selective_registration_header_lib.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = ["//visibility:public"],
     deps = [
         # copybara:comment_begin(oss-only)
@@ -333,6 +353,7 @@ py_binary(
     name = "print_selective_registration_header",
     srcs = ["print_selective_registration_header.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = ["//visibility:public"],
     deps = [":print_selective_registration_header_lib"],
 )
@@ -341,6 +362,7 @@ py_library(
     name = "print_selective_registration_header_lib",
     srcs = ["print_selective_registration_header.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = ["//visibility:public"],
     deps = [
         ":selective_registration_header_lib",
@@ -352,6 +374,7 @@ py_test(
     name = "print_selective_registration_header_test",
     srcs = ["print_selective_registration_header_test.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":selective_registration_header_lib",
         # copybara:uncomment "//third_party/py/google/protobuf:use_fast_cpp_protos",
@@ -365,6 +388,7 @@ py_binary(
     name = "saved_model_cli",
     srcs = ["saved_model_cli.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [":saved_model_cli_lib"] + if_pywrap(
         if_true = ["//tensorflow/python:_pywrap_tensorflow"],
     ),
@@ -374,6 +398,7 @@ py_library(
     name = "saved_model_cli_lib",
     srcs = ["saved_model_cli.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         # Note: if you make any changes here, make corresponding changes to the
         # deps of the "tools_pip" target in this file.  Otherwise release builds
@@ -416,6 +441,7 @@ py_library(
     name = "saved_model_aot_compile",
     srcs = ["saved_model_aot_compile.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow/compiler/tf2xla:tf2xla_proto_py",
         "//tensorflow/core:protos_all_py",
@@ -446,6 +472,7 @@ py_test(
         "noasan",  # TODO(b/222716501)
         "notap",  # b/456542868
     ],
+    type_checking = False,
     deps = [
         ":saved_model_cli_lib",
         # copybara:uncomment "//third_party/py/google/protobuf:use_fast_cpp_protos",
@@ -475,6 +502,7 @@ py_binary(
     name = "make_aot_compile_models",
     srcs = ["make_aot_compile_models.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow/python/eager:def_function",
         "//tensorflow/python/framework:dtypes",

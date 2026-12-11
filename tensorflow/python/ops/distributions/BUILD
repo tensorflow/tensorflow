@@ -32,6 +32,7 @@ py_library(
                    "early 2019. You should update all usage of " +
                    "`tf.distributions` to `tfp.distributions`."),
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":distributions_py",
     ],
@@ -41,6 +42,7 @@ py_library(
     name = "distributions_py",
     srcs = ["distributions.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":bernoulli",
         ":beta",
@@ -64,6 +66,7 @@ py_library(
     name = "util",
     srcs = ["util.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow/python/framework:constant_op",
         "//tensorflow/python/framework:for_generated_wrappers",
@@ -85,6 +88,7 @@ py_library(
     name = "kullback_leibler",
     srcs = ["kullback_leibler.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow/python/framework:for_generated_wrappers",
         "//tensorflow/python/ops:array_ops",
@@ -100,6 +104,7 @@ py_library(
     name = "laplace",
     srcs = ["laplace.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":distribution",
         ":special_math",
@@ -120,6 +125,7 @@ py_library(
     name = "dirichlet",
     srcs = ["dirichlet.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":distribution",
         ":kullback_leibler",
@@ -141,6 +147,7 @@ py_library(
     name = "beta",
     srcs = ["beta.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":distribution",
         ":kullback_leibler",
@@ -163,6 +170,7 @@ py_library(
     name = "bernoulli",
     srcs = ["bernoulli.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":distribution",
         ":kullback_leibler",
@@ -181,6 +189,7 @@ py_library(
     name = "uniform",
     srcs = ["uniform.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":distribution",
         "//tensorflow/python/framework:constant_op",
@@ -198,6 +207,7 @@ py_library(
     name = "special_math",
     srcs = ["special_math.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow/python/framework:constant_op",
         "//tensorflow/python/framework:for_generated_wrappers",
@@ -211,6 +221,7 @@ py_library(
     name = "bijector_impl",
     srcs = ["bijector_impl.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":util",
         "//tensorflow/python/framework:for_generated_wrappers",
@@ -227,6 +238,7 @@ py_library(
     name = "normal",
     srcs = ["normal.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":distribution",
         ":kullback_leibler",
@@ -247,6 +259,7 @@ py_library(
     name = "dirichlet_multinomial",
     srcs = ["dirichlet_multinomial.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":distribution",
         ":util",
@@ -266,6 +279,7 @@ py_library(
     name = "distribution",
     srcs = ["distribution.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":kullback_leibler",
         ":util",
@@ -285,6 +299,7 @@ py_library(
     name = "identity_bijector",
     srcs = ["identity_bijector.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":bijector",
         "//tensorflow/python/framework:constant_op",
@@ -296,6 +311,7 @@ py_library(
     name = "categorical",
     srcs = ["categorical.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":distribution",
         ":kullback_leibler",
@@ -315,6 +331,7 @@ py_library(
     name = "bijector_test_util",
     srcs = ["bijector_test_util.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":uniform",
         "//tensorflow/python/framework:for_generated_wrappers",
@@ -327,6 +344,7 @@ py_library(
     name = "bijector",
     srcs = ["bijector.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [":bijector_impl"],
 )
 
@@ -334,6 +352,7 @@ py_library(
     name = "exponential",
     srcs = ["exponential.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":gamma",
         "//tensorflow/python/framework:for_generated_wrappers",
@@ -351,6 +370,7 @@ py_library(
     name = "gamma",
     srcs = ["gamma.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":distribution",
         ":kullback_leibler",
@@ -373,6 +393,7 @@ py_library(
     name = "multinomial",
     srcs = ["multinomial.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":distribution",
         ":util",
@@ -393,6 +414,7 @@ py_library(
     name = "transformed_distribution",
     srcs = ["transformed_distribution.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":distribution",
         ":identity_bijector",
@@ -414,6 +436,7 @@ py_library(
     name = "student_t",
     srcs = ["student_t.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":distribution",
         ":util",

@@ -43,6 +43,7 @@ py_library(
     name = "sparse_py",
     srcs = ["sparse.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":conjugate_gradient",
         ":sparse_csr_matrix_grad",
@@ -54,6 +55,7 @@ py_library(
     name = "sparse_csr_matrix_grad",
     srcs = ["sparse_csr_matrix_grad.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":sparse_csr_matrix_ops",
         "//tensorflow/python/framework:ops",
@@ -69,6 +71,7 @@ py_library(
     name = "__init__",
     srcs = ["__init__.py"],
     strict_deps = True,
+    type_checking = False,
 )
 
 py_library(
@@ -92,6 +95,7 @@ py_library(
     name = "sparse_csr_matrix_ops",
     srcs = ["sparse_csr_matrix_ops.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":gen_sparse_csr_matrix_ops",
         "//tensorflow/python/eager:context",

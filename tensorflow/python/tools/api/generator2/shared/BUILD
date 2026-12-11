@@ -33,6 +33,7 @@ py_test(
     srcs = ["exported_api_test.py"],
     strict_deps = True,
     tags = ["no_pip"],
+    type_checking = False,
     deps = [
         ":exported_api",
         # copybara:uncomment "//third_party/py/google/protobuf:use_fast_cpp_protos",

@@ -51,6 +51,7 @@ py_test(
     srcs = ["generator_test.py"],
     strict_deps = True,
     tags = ["no_pip"],
+    type_checking = False,
     deps = [
         ":generator",
         "@absl_py//absl/testing:absltest",

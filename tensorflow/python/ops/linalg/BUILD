@@ -25,6 +25,7 @@ py_library(
     name = "linalg_impl",
     srcs = ["linalg_impl.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow/python/framework:constant_op",
         "//tensorflow/python/framework:dtypes",
@@ -52,6 +53,7 @@ py_library(
     name = "linear_operator_util",
     srcs = ["linear_operator_util.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow/python/framework:dtypes",
         "//tensorflow/python/framework:ops",
@@ -72,6 +74,7 @@ py_library(
     name = "linear_operator_low_rank_update",
     srcs = ["linear_operator_low_rank_update.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":linear_operator",
         ":linear_operator_diag",
@@ -91,6 +94,7 @@ py_library(
     name = "linear_operator_circulant",
     srcs = ["linear_operator_circulant.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":linalg_impl",
         ":linear_operator",
@@ -115,6 +119,7 @@ py_library(
     name = "linear_operator_identity",
     srcs = ["linear_operator_identity.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":linalg_impl",
         ":linear_operator",
@@ -140,6 +145,7 @@ py_library(
     name = "linear_operator_kronecker",
     srcs = ["linear_operator_kronecker.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":linalg_impl",
         ":linear_operator",
@@ -161,12 +167,14 @@ py_library(
     name = "property_hint_util",
     srcs = ["property_hint_util.py"],
     strict_deps = True,
+    type_checking = False,
 )
 
 py_library(
     name = "linear_operator_block_lower_triangular",
     srcs = ["linear_operator_block_lower_triangular.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":linalg_impl",
         ":linear_operator",
@@ -199,6 +207,7 @@ py_library(
         "linear_operator_lower_triangular.py",
     ],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":linalg_impl",
         ":linear_operator_util",
@@ -239,6 +248,7 @@ py_library(
     name = "linear_operator_tridiag",
     srcs = ["linear_operator_tridiag.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":linalg_impl",
         ":linear_operator",
@@ -260,6 +270,7 @@ py_library(
     name = "linear_operator_toeplitz",
     srcs = ["linear_operator_toeplitz.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":linalg_impl",
         ":linear_operator",
@@ -279,6 +290,7 @@ py_library(
     name = "linear_operator_block_diag",
     srcs = ["linear_operator_block_diag.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":linear_operator",
         ":linear_operator_util",
@@ -300,6 +312,7 @@ py_library(
     name = "linear_operator_test_util",
     srcs = ["linear_operator_test_util.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":linalg_impl",
         ":linear_operator_util",
@@ -333,6 +346,7 @@ py_library(
     name = "linear_operator_permutation",
     srcs = ["linear_operator_permutation.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":linalg_impl",
         ":linear_operator",
@@ -353,6 +367,7 @@ py_library(
     name = "linalg",
     srcs = ["linalg.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":linalg_impl",
         ":linear_operator",
@@ -376,6 +391,7 @@ py_library(
     name = "linear_operator_full_matrix",
     srcs = ["linear_operator_full_matrix.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":linear_operator",
         ":linear_operator_util",
@@ -391,6 +407,7 @@ py_library(
     name = "linear_operator_householder",
     srcs = ["linear_operator_householder.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":linalg_impl",
         ":linear_operator",
@@ -410,6 +427,7 @@ py_library(
     name = "slicing",
     srcs = ["slicing.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow/python/framework:for_generated_wrappers",
         "//tensorflow/python/framework:tensor_util",
@@ -423,6 +441,7 @@ py_library(
     name = "linear_operator_zeros",
     srcs = ["linear_operator_zeros.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":linalg_impl",
         ":linear_operator",
@@ -444,6 +463,7 @@ py_library(
     name = "linear_operator_diag",
     srcs = ["linear_operator_diag.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":linalg_impl",
         ":linear_operator",
@@ -462,6 +482,7 @@ py_library(
     name = "linear_operator_addition",
     srcs = ["linear_operator_addition.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":linear_operator",
         ":linear_operator_diag",

@@ -26,6 +26,7 @@ py_library(
     name = "losses",
     srcs = ["losses.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = ["//visibility:public"],
     deps = [
         ":losses_impl",
@@ -37,6 +38,7 @@ py_library(
     name = "util",
     srcs = ["util.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow/python/eager:context",
         "//tensorflow/python/framework:constant_op",
@@ -55,6 +57,7 @@ py_library(
     name = "losses_impl",
     srcs = ["losses_impl.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":util",
         "//tensorflow/python/eager:context",
@@ -78,6 +81,7 @@ py_test(
     size = "small",
     srcs = ["util_test.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":util",
         # copybara:uncomment "//third_party/py/google/protobuf:use_fast_cpp_protos",

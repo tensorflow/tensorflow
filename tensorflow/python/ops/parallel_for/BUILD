@@ -31,6 +31,7 @@ py_library(
         "__init__.py",
     ],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":control_flow_ops",
         ":gradients",
@@ -41,6 +42,7 @@ py_library(
     name = "pfor_lib",
     srcs = ["pfor.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow/compiler/tf2xla/python:xla",
         "//tensorflow/core:protos_all_py",
@@ -99,6 +101,7 @@ py_library(
     name = "control_flow_ops",
     srcs = ["control_flow_ops.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = ["//visibility:public"],
     deps = [
         ":pfor_lib",
@@ -132,6 +135,7 @@ py_library(
     name = "test_util",
     srcs = ["test_util.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":control_flow_ops",
         "//tensorflow/python/ops:variables",
@@ -296,6 +300,7 @@ py_library(
     name = "gradients",
     srcs = ["gradients.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":control_flow_ops",
         "//tensorflow/python/framework:ops",
@@ -342,6 +347,7 @@ py_test(
     name = "pfor_test",
     srcs = ["pfor_test.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":pfor_lib",
         "//tensorflow/python/framework:constant_op",

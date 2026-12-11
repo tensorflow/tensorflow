@@ -31,6 +31,7 @@ py_library(
     name = "flops_registry",
     srcs = ["flops_registry.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow/python/framework:graph_util",
         "//tensorflow/python/framework:ops",
@@ -42,6 +43,7 @@ py_test(
     name = "flops_registry_test",
     srcs = ["flops_registry_test.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":flops_registry",
         "//tensorflow/python/framework:ops",
@@ -57,6 +59,7 @@ py_library(
     name = "model_analyzer_testlib",
     srcs = ["model_analyzer_testlib.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = ["//visibility:public"],
     deps = [
         "//tensorflow/python/framework:for_generated_wrappers",
@@ -80,6 +83,7 @@ py_test(
     name = "print_model_analysis_test",
     srcs = ["print_model_analysis_test.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow/python/framework:for_generated_wrappers",
         "//tensorflow/python/ops:array_ops",

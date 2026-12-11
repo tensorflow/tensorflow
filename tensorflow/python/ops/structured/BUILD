@@ -32,6 +32,7 @@ py_library(
     srcs = ["__init__.py"],
     strict_deps = True,
     tags = ["nofixdeps"],
+    type_checking = False,
     deps = [
         ":structured_ops",
     ],
@@ -41,6 +42,7 @@ py_library(
     name = "structured_ops",
     srcs = ["structured_ops.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":structured_array_ops",
         ":structured_tensor",
@@ -51,6 +53,7 @@ py_library(
     name = "structured_tensor",
     srcs = ["structured_tensor.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow/python/framework:constant_op",
         "//tensorflow/python/framework:dtypes",
@@ -80,6 +83,7 @@ py_library(
         "structured_tensor_dynamic.py",
     ],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":structured_tensor",
         "//tensorflow/python/framework:tensor",
@@ -95,6 +99,7 @@ py_library(
         "structured_array_ops.py",
     ],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":structured_tensor",
         "//tensorflow/core/config:flags_py",
@@ -117,6 +122,7 @@ py_test(
     name = "structured_tensor_test",
     srcs = ["structured_tensor_test.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":structured_array_ops",
         ":structured_tensor",
@@ -147,6 +153,7 @@ py_test(
     name = "structured_tensor_spec_test",
     srcs = ["structured_tensor_spec_test.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":structured_tensor",
         "@absl_py//absl/testing:parameterized",
@@ -171,6 +178,7 @@ py_test(
     name = "structured_array_ops_test",
     srcs = ["structured_array_ops_test.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":structured_array_ops",
         ":structured_tensor",
@@ -198,6 +206,7 @@ py_test(
     name = "structured_tensor_slice_test",
     srcs = ["structured_tensor_slice_test.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":structured_tensor",
         "@absl_py//absl/testing:parameterized",

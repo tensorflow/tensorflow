@@ -25,6 +25,7 @@ py_binary(
     name = "micro_benchmarks",
     srcs = ["micro_benchmarks.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":numpy_mlp",
         ":tf_numpy_mlp",
@@ -40,6 +41,7 @@ py_library(
     name = "numpy_mlp",
     srcs = ["numpy_mlp.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//third_party/py/numpy",
     ],
@@ -49,5 +51,6 @@ py_library(
     name = "tf_numpy_mlp",
     srcs = ["tf_numpy_mlp.py"],
     strict_deps = True,
+    type_checking = False,
     deps = ["//tensorflow:tensorflow_py_no_contrib"],
 )

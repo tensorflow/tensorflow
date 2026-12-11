@@ -29,6 +29,7 @@ py_library(
     name = "numpy",
     srcs = ["__init__.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":np_array_ops",
         ":np_arrays",
@@ -48,6 +49,7 @@ py_library(
     tags = [
         "ignore_for_dep=third_party.py.requests",
     ],
+    type_checking = False,
     deps = [
         ":np_arrays",
         ":np_dtypes",
@@ -70,6 +72,7 @@ py_library(
     name = "np_array_ops",
     srcs = ["np_array_ops.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":np_arrays",
         ":np_dtypes",
@@ -98,6 +101,7 @@ py_library(
     name = "np_config",
     srcs = ["np_config.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":np_dtypes",
         ":np_math_ops",
@@ -112,6 +116,7 @@ py_library(
     name = "np_dtypes",
     srcs = ["np_dtypes.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow/python/framework:dtypes",
         "//tensorflow/python/util:tf_export",
@@ -123,6 +128,7 @@ py_library(
     name = "np_random",
     srcs = ["np_random.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":np_array_ops",
         ":np_dtypes",
@@ -139,6 +145,7 @@ py_library(
     name = "np_math_ops",
     srcs = ["np_math_ops.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":np_array_ops",
         ":np_arrays",
@@ -169,6 +176,7 @@ py_library(
     name = "np_arrays",
     srcs = ["np_arrays.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":np_dtypes",
         "//tensorflow/python/framework:dtypes",
