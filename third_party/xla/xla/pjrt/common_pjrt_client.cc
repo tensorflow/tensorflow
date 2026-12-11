@@ -1306,6 +1306,14 @@ CommonPjRtClient::LoadInternal(
   ABSL_ASSIGN_OR_RETURN(PjRtExecutableLoadStateRef load_state,
                    raw_client()->MakeLoadState(load_options));
   ABSL_RETURN_IF_ERROR(load_state->Preload(executable.get()));
+  const bool is_multi_slice =
+      compile_options.multi_slice_config != nullptr ||
+      !compile_options.serialized_multi_slice_config.empty();
+  if (load_options.multi_slice_config != nullptr && is_multi_slice &&
+      !addressable_devices.empty()) {
+    ABSL_RETURN_IF_ERROR(load_state->SetupMultiSliceConfig(
+        executable.get(), load_options.multi_slice_config));
+  }
   const auto& ex_options = compile_options.executable_build_options;
   const bool xla_dump_hlo_unoptimized_snapshots =
       ex_options.has_debug_options() &&
