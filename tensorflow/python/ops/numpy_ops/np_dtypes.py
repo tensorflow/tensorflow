@@ -123,9 +123,9 @@ tf_export.tf_export('experimental.numpy.iinfo', v1=[]).export_constant(
 )
 
 
-issubdtype = tf_export.tf_export('experimental.numpy.issubdtype', v1=[])(
-    np.issubdtype
-)
+@tf_export.tf_export('experimental.numpy.issubdtype', v1=[])
+def issubdtype(arg1, arg2):
+  return np.issubdtype(arg1, arg2)
 
 
 _to_float32 = {
