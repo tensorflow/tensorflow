@@ -22,19 +22,23 @@ limitations under the License.
 #include <memory>
 #include <optional>
 #include <thread>  // NOLINT
+#include <utility>
 #include <vector>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include "absl/base/casts.h"
+#include "absl/cleanup/cleanup.h"
 #include "absl/log/log_entry.h"
 #include "absl/log/log_sink.h"
 #include "absl/log/log_sink_registry.h"
 #include "absl/status/status.h"
 #include "absl/status/status_matchers.h"
+#include "absl/status/statusor.h"
 #include "absl/strings/ascii.h"
 #include "absl/strings/match.h"
 #include "absl/strings/string_view.h"
+#include "absl/synchronization/notification.h"
 #include "absl/types/span.h"
 #include "third_party/cudnn_frontend/include/cudnn_frontend.h"  // IWYU pragma: keep - cudnn frontend headers are not hermetic
 #include "third_party/cudnn_frontend/include/cudnn_frontend/graph_interface.h"
@@ -67,9 +71,11 @@ limitations under the License.
 namespace stream_executor::cuda {
 namespace {
 
+using ::absl_testing::IsOk;
 using ::absl_testing::IsOkAndHolds;
 using ::absl_testing::StatusIs;
 using ::testing::Each;
+using ::testing::FloatEq;
 using ::testing::NotNull;
 
 static Platform* CudaPlatform() {
@@ -609,6 +615,190 @@ TEST_F(CudaCommandBufferTest, HelperKernelLoaderSpecsAreCubinsInMemory) {
   ASSERT_OK(cmd_buffer->Finalize());
   ASSERT_OK(cmd_buffer->Submit(stream.get()));
   ASSERT_OK(stream->BlockHostUntilDone());
+}
+
+TEST_F(CudaCommandBufferTest, ConcurrentCudnnGraphCaptureAndExecution) {
+  Platform* platform = CudaPlatform();
+  ASSERT_OK_AND_ASSIGN(StreamExecutor * executor,
+                       platform->ExecutorForDevice(0));
+  dnn::DnnSupport* dnn_support = executor->AsDnn();
+  ASSERT_NE(dnn_support, nullptr);
+
+  constexpr int64_t kChannels = 4;  // 4 groups x 1 channel/group (3D grouped).
+  constexpr int64_t kInputD = 4;
+  constexpr int64_t kKernel = 3;
+  constexpr int64_t kOutputD = kInputD - kKernel + 1;
+  constexpr int64_t kInputSize = kChannels * kInputD * kInputD * kInputD;
+  constexpr int64_t kFilterSize = kChannels * 1 * kKernel * kKernel * kKernel;
+  constexpr int64_t kOutputSize = kChannels * kOutputD * kOutputD * kOutputD;
+  constexpr float kExpected = static_cast<float>(kKernel * kKernel * kKernel);
+
+  // 3D grouped convolution selects cuDNN's grouped-direct engine
+  // (convNd_grouped_direct_generic), which forks internal streams via
+  // cudnn::ops::ForkInternalStreams().
+  stream_executor::gpu::CudnnGraph graph([]() {
+    cudnn_frontend::graph::Graph g;
+    g.set_compute_data_type(cudnn_frontend::DataType_t::FLOAT);
+    auto x = g.tensor(cudnn_frontend::graph::Tensor_attributes()
+                          .set_dim({1, kChannels, kInputD, kInputD, kInputD})
+                          .set_stride({kInputSize, kInputD * kInputD * kInputD,
+                                       kInputD * kInputD, kInputD, 1})
+                          .set_data_type(cudnn_frontend::DataType_t::FLOAT)
+                          .set_uid(1));
+    auto w = g.tensor(cudnn_frontend::graph::Tensor_attributes()
+                          .set_dim({kChannels, 1, kKernel, kKernel, kKernel})
+                          .set_stride({kKernel * kKernel * kKernel,
+                                       kKernel * kKernel * kKernel,
+                                       kKernel * kKernel, kKernel, 1})
+                          .set_data_type(cudnn_frontend::DataType_t::FLOAT)
+                          .set_uid(2));
+    g.conv_fprop(x, w,
+                 cudnn_frontend::graph::Conv_fprop_attributes()
+                     .set_padding({0, 0, 0})
+                     .set_stride({1, 1, 1})
+                     .set_dilation({1, 1, 1})
+                     .set_compute_data_type(cudnn_frontend::DataType_t::FLOAT))
+        ->set_output(true)
+        .set_dim({1, kChannels, kOutputD, kOutputD, kOutputD})
+        .set_stride({kOutputSize, kOutputD * kOutputD * kOutputD,
+                     kOutputD * kOutputD, kOutputD, 1})
+        .set_data_type(cudnn_frontend::DataType_t::FLOAT)
+        .set_uid(3);
+    return g;
+  }());
+
+  ASSERT_OK(graph.Prepare(dnn_support, executor->GetDeviceDescription(),
+                          EngineOptions{/*require_determinism=*/false,
+                                        /*allow_tf32=*/false,
+                                        /*require_command_buffer=*/false}));
+  ASSERT_OK(graph.Build(dnn_support, executor->GetDeviceDescription(),
+                        /*plan_id=*/std::nullopt));
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<Stream> setup_stream,
+                       executor->CreateStream());
+  std::vector<float> host_input(kInputSize, 1.0f);
+  std::vector<float> host_filter(kFilterSize, 1.0f);
+  DeviceAddress<float> input = executor->AllocateArray<float>(kInputSize);
+  DeviceAddress<float> filter = executor->AllocateArray<float>(kFilterSize);
+  const int64_t workspace_size = graph.Graph().get_workspace_size();
+
+  // Four independent output/workspace slots: capture 1, capture 2,
+  // non-capturing exec, and recycled-stream exec.
+  std::array<DeviceAddress<float>, 4> outputs;
+  std::array<DeviceAddressBase, 4> workspaces;
+  std::array<std::vector<DeviceAddressBase>, 4> operands;
+  for (int i = 0; i < 4; ++i) {
+    outputs[i] = executor->AllocateArray<float>(kOutputSize);
+    operands[i] = {input, filter, outputs[i]};
+    if (workspace_size > 0) {
+      workspaces[i] = executor->Allocate(workspace_size);
+      operands[i].push_back(workspaces[i]);
+    }
+  }
+  absl::Cleanup free_buffers = [&]() {
+    executor->Deallocate(&input);
+    executor->Deallocate(&filter);
+    for (int i = 0; i < 4; ++i) {
+      executor->Deallocate(&outputs[i]);
+      if (!workspaces[i].is_null()) {
+        executor->Deallocate(&workspaces[i]);
+      }
+    }
+  };
+
+  ASSERT_OK(setup_stream->Memcpy(&input, host_input.data(), input.size()));
+  ASSERT_OK(setup_stream->Memcpy(&filter, host_filter.data(), filter.size()));
+  // Run once on setup_stream so cuDNN's handle already has a non-null stream
+  // (causing subsequent cudnnSetStream() calls to record its internal sync
+  // event on the capturing stream).
+  ASSERT_OK(graph.Execute(*setup_stream, absl::MakeSpan(operands[0]),
+                          /*local_device_ordinal=*/0));
+  for (DeviceAddress<float>& output : outputs) {
+    ASSERT_OK(setup_stream->MemZero(&output, output.size()));
+  }
+  ASSERT_OK(setup_stream->BlockHostUntilDone());
+  // Release setup_stream so its handle is returned to free_handles_ and
+  // recycled into cmd_buffer1's capturing stream under relaxed capture mode.
+  setup_stream.reset();
+
+  // Hold thread 1 between CudnnGraph::Execute() and cuStreamEndCapture().
+  absl::Notification thread1_executed;
+  absl::Notification thread2_done;
+  absl::StatusOr<std::unique_ptr<CommandBuffer>> cmd_buffer1;
+
+  std::thread capture_thread([&]() {
+    absl::Cleanup notify_executed = [&]() {
+      if (!thread1_executed.HasBeenNotified()) {
+        thread1_executed.Notify();
+      }
+    };
+    cmd_buffer1 = TraceCommandBufferFactory::Create(
+        executor,
+        [&](Stream* capture_stream) -> absl::Status {
+          absl::Status status =
+              graph.Execute(*capture_stream, absl::MakeSpan(operands[0]),
+                            /*local_device_ordinal=*/0);
+          thread1_executed.Notify();
+          thread2_done.WaitForNotification();
+          return status;
+        },
+        primary);
+  });
+  absl::Cleanup join_capture_thread = [&]() {
+    if (!thread2_done.HasBeenNotified()) {
+      thread2_done.Notify();
+    }
+    capture_thread.join();
+  };
+
+  thread1_executed.WaitForNotification();
+
+  // 1) Concurrent capture (exercises lazy cudnnCreate under active capture).
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<CommandBuffer> cmd_buffer2,
+                       TraceCommandBufferFactory::Create(
+                           executor,
+                           [&](Stream* capture_stream) -> absl::Status {
+                             return graph.Execute(*capture_stream,
+                                                  absl::MakeSpan(operands[1]),
+                                                  /*local_device_ordinal=*/0);
+                           },
+                           primary));
+
+  // 2) Concurrent non-capturing execution on another stream.
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<Stream> exec_stream,
+                       executor->CreateStream());
+  ASSERT_OK(graph.Execute(*exec_stream, absl::MakeSpan(operands[2]),
+                          /*local_device_ordinal=*/0));
+
+  // 3) Stream destruction (handle recycling) and reuse while still capturing.
+  {
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<Stream> ephemeral_stream,
+                         executor->CreateStream());
+    ASSERT_OK(graph.Execute(*ephemeral_stream, absl::MakeSpan(operands[3]),
+                            /*local_device_ordinal=*/0));
+    ASSERT_OK(ephemeral_stream->BlockHostUntilDone());
+  }
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<Stream> reused_stream,
+                       executor->CreateStream());
+  ASSERT_OK(reused_stream->MemZero(&outputs[3], outputs[3].size()));
+  ASSERT_OK(graph.Execute(*reused_stream, absl::MakeSpan(operands[3]),
+                          /*local_device_ordinal=*/0));
+  ASSERT_OK(reused_stream->BlockHostUntilDone());
+
+  thread2_done.Notify();
+  std::move(join_capture_thread).Invoke();
+  ASSERT_THAT(cmd_buffer1, IsOk());
+
+  ASSERT_OK((*cmd_buffer1)->Submit(exec_stream.get()));
+  ASSERT_OK(cmd_buffer2->Submit(exec_stream.get()));
+  ASSERT_OK(exec_stream->BlockHostUntilDone());
+
+  std::vector<float> host_output(kOutputSize, 0.0f);
+  for (const DeviceAddress<float>& output : outputs) {
+    ASSERT_OK(exec_stream->Memcpy(host_output.data(), output, output.size()));
+    ASSERT_OK(exec_stream->BlockHostUntilDone());
+    EXPECT_THAT(host_output, Each(FloatEq(kExpected)));
+  }
 }
 }  // namespace
 }  // namespace stream_executor::cuda
