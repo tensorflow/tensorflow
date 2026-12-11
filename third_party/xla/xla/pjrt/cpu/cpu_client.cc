@@ -1502,7 +1502,7 @@ CpuExecutableLoadState::GetDeviceAssignment(PjRtExecutable* pjrt_executable,
   if (device_assignment_.has_value()) {
     return *device_assignment_;
   }
-  auto* executable = absl::down_cast<PjRtCpuExecutable*>(pjrt_executable);
+  auto* executable = pjrt_executable->down_cast<PjRtCpuExecutable>();
   CompileOptions compile_options = executable->compile_options();
   ABSL_RETURN_IF_ERROR(compile_options.ApplyAllOptionOverrides());
 
@@ -1527,7 +1527,7 @@ CpuExecutableLoadState::LoadRawExecutable(
     const ExecuteOptions& options, size_t host_callback_idx, xla::RunId run_id,
     DeviceAndAssignment device_and_assign, int attempt) {
   auto result = std::make_unique<CpuPjRtRawLoadedExecutable>(run_id);
-  result->executable_ = absl::down_cast<PjRtCpuExecutable*>(&executable.get());
+  result->executable_ = executable.get().down_cast<PjRtCpuExecutable>();
   result->raw_client_ = raw_client_;
   result->logical_device_id_ = {device_and_assign.replica,
                                 device_and_assign.partition};

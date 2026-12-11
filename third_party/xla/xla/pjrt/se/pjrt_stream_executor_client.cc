@@ -2175,7 +2175,7 @@ absl::StatusOr<PjRtExecutableRef> PjRtStreamExecutorRawClient::CrossCompile(
 
 absl::Status PjRtStreamExecutorExecutableLoadState::Preload(
     PjRtExecutable* executable) {
-  return absl::down_cast<StreamExecutorExecutable*>(executable)
+  return executable->down_cast<StreamExecutorExecutable>()
       ->GetOrLoadExecutable(raw_client_->client())
       .status();
 }
