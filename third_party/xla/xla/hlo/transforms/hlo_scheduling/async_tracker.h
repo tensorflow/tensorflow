@@ -17,7 +17,9 @@ limitations under the License.
 #define XLA_HLO_TRANSFORMS_HLO_SCHEDULING_ASYNC_TRACKER_H_
 
 #include <cstdint>
+#include <functional>
 #include <memory>
+#include <optional>
 #include <type_traits>
 #include <utility>
 
@@ -33,12 +35,56 @@ limitations under the License.
 #include "xla/hlo/transforms/hlo_scheduling/latency_estimator.h"
 #include "xla/hlo/transforms/hlo_scheduling/scheduler_config.h"  // IWYU pragma: export
 #include "xla/hlo/transforms/hlo_scheduling/scheduler_core.h"  // IWYU pragma: export
+#include "xla/shape.h"
 
 namespace xla {
 
 // Defined in hlo_schedule_graph.h, which includes this header.
 // `AsyncTracker` only uses it by pointer.
 class HloScheduleGraph;
+class HloAliasAnalysis;
+class HloModule;
+
+// Target-specific tracker for temporary memory held live across
+// [async-start, async-done] intervals.
+//
+// Kept orthogonal to MemoryPressureTracker's additive HLO buffer tracking
+// because hardware accelerators may share temporary allocations across
+// overlapping ops (for example, operations serialized on the same core reuse
+// one temporary stack allocation rather than summing).
+class AsyncTempMemoryTracker {
+ public:
+  virtual ~AsyncTempMemoryTracker() = default;
+
+  // Returns a non-negative dense op ID if `async_start` is tracked, or
+  // std::nullopt to use default called-computation accounting. Returning an ID
+  // (even when HasNonZeroBytes(op_id) is false) suppresses
+  // MemoryPressureTracker's default instantaneous called-computation peak on
+  // `async_start` to avoid double counting.
+  virtual std::optional<int32_t> GetTrackedOpId(
+      const HloInstruction& async_start) const = 0;
+
+  // Returns whether `op_id` can contribute non-zero temporary bytes.
+  virtual bool HasNonZeroBytes(int32_t op_id) const = 0;
+
+  // Clones active in-flight state (sharing the immutable per-module table).
+  virtual std::unique_ptr<AsyncTempMemoryTracker> Clone() const = 0;
+
+  // Resets active state to match `source`, or clears it if `source` is nullptr.
+  virtual void Reset(const AsyncTempMemoryTracker* source) = 0;
+
+  // Transitions `op_id` into or out of the active in-flight set. Across a
+  // kWhile boundary, all Exit calls precede all Enter calls.
+  virtual void Enter(int32_t op_id) = 0;
+  virtual void Exit(int32_t op_id) = 0;
+
+  // Returns the net byte change if `op_id` were entered or exited, without
+  // mutating state.
+  virtual int64_t DeltaIfEnter(int32_t op_id) const = 0;
+  virtual int64_t DeltaIfExit(int32_t op_id) const = 0;
+
+  virtual int64_t CurrentBytes() const = 0;
+};
 
 enum class ResourceType {
   kNoResource = 0,
@@ -228,6 +274,15 @@ class AsyncTracker {
   // scheduler to reschedule with a different schedule-by-structure setting.
   void SetEnableCpdForSyncCollective(bool enable) {
     config_.enable_cpd_for_sync_collective = enable;
+  }
+
+  // Creates a prototype tracker for temporary memory held across
+  // [async-start, async-done] intervals, or returns nullptr if disabled or
+  // unsupported by this target.
+  virtual std::unique_ptr<AsyncTempMemoryTracker> CreateAsyncTempMemoryTracker(
+      const HloModule& module, const HloAliasAnalysis& alias_analysis,
+      const std::function<int64_t(const Shape&)>& shape_size_bytes) const {
+    return nullptr;
   }
 
   // Clears the cache of per-computation resource maps. This is needed when,

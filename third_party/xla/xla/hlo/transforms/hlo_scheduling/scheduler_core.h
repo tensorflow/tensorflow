@@ -30,6 +30,7 @@ limitations under the License.
 
 namespace xla {
 
+class AsyncTempMemoryTracker;
 class HloScheduleGraph;
 
 // Base class for the core scheduling algorithm.
@@ -83,6 +84,17 @@ class SchedulerCore {
 
   virtual ~SchedulerCore() = default;
   virtual int64_t GetMemoryPeak() = 0;
+  // Returns the additional peak memory attributable to tracked in-flight async
+  // temporary memory (peak_with_async_temp - peak_without_async_temp, >= 0).
+  virtual int64_t GetAsyncTempMemoryPeakContribution() const { return 0; }
+  // Returns the immutable module-level async temporary memory tracker, or
+  // nullptr if async temporary memory tracking is disabled.
+  virtual const AsyncTempMemoryTracker* GetAsyncTempMemoryTracker() const {
+    return nullptr;
+  }
+  // Recomputes cached per-computation memory pressure states against the
+  // current module schedule.
+  virtual void RefreshMemoryPressureStates() {}
   virtual void SetMemoryLimit(uint64_t new_limit) = 0;
   virtual uint64_t GetMemoryLimit() = 0;
   virtual int64_t GetRerunTimes() = 0;

@@ -123,7 +123,32 @@ class BufferInfoTracker {
 // MemoryPressureMetadata and MemoryPressureTracker)
 struct MemoryPressureState {
   int64_t memory_peak = 0;
+  int64_t memory_peak_without_async_temp = 0;
   absl::flat_hash_set<HloBuffer::Id> live_ids_at_bottom;
+  std::unique_ptr<AsyncTempMemoryTracker> live_async_temp_at_bottom;
+
+  MemoryPressureState() = default;
+  MemoryPressureState(const MemoryPressureState& other)
+      : memory_peak(other.memory_peak),
+        memory_peak_without_async_temp(other.memory_peak_without_async_temp),
+        live_ids_at_bottom(other.live_ids_at_bottom),
+        live_async_temp_at_bottom(other.live_async_temp_at_bottom != nullptr
+                                      ? other.live_async_temp_at_bottom->Clone()
+                                      : nullptr) {}
+  MemoryPressureState& operator=(const MemoryPressureState& other) {
+    if (this == &other) {
+      return *this;
+    }
+    memory_peak = other.memory_peak;
+    memory_peak_without_async_temp = other.memory_peak_without_async_temp;
+    live_ids_at_bottom = other.live_ids_at_bottom;
+    live_async_temp_at_bottom = other.live_async_temp_at_bottom != nullptr
+                                    ? other.live_async_temp_at_bottom->Clone()
+                                    : nullptr;
+    return *this;
+  }
+  MemoryPressureState(MemoryPressureState&&) = default;
+  MemoryPressureState& operator=(MemoryPressureState&&) = default;
 };
 
 using LiveBufferSet = absl::flat_hash_set<HloBuffer::Id>;
@@ -131,16 +156,23 @@ using LiveBufferSet = absl::flat_hash_set<HloBuffer::Id>;
 // Holds precomputed metadata for memory pressure tracking.
 class MemoryPressureMetadata {
  public:
+  struct TempMemoryEvent {
+    int32_t op_id = -1;
+    bool is_enter = false;
+  };
+
   MemoryPressureMetadata(
       const HloAliasAnalysis* hlo_alias_analysis,
       const BufferInfoTracker& buffer_tracker,
       const absl::flat_hash_map<const HloComputation*, MemoryPressureState>&
           pressure_state_cache,
-      bool top_down_scheduling = false)
+      bool top_down_scheduling = false,
+      const AsyncTempMemoryTracker* async_temp_memory_tracker = nullptr)
       : hlo_alias_analysis_(hlo_alias_analysis),
         buffer_tracker_(buffer_tracker),
         pressure_state_cache_(pressure_state_cache),
-        top_down_scheduling_(top_down_scheduling) {}
+        top_down_scheduling_(top_down_scheduling),
+        async_temp_memory_tracker_(async_temp_memory_tracker) {}
   // Initialize object to be ready to start tracking of computation, this
   // should be called once per computation.
   void Initialize(const HloComputation* computation);
@@ -192,6 +224,28 @@ class MemoryPressureMetadata {
   pressure_state_cache() const {
     return pressure_state_cache_;
   }
+  const AsyncTempMemoryTracker* async_temp_memory_tracker() const {
+    return async_temp_memory_tracker_;
+  }
+
+  absl::Span<const TempMemoryEvent> GetTempMemoryEvents(
+      const HloInstruction* i) const {
+    if (temp_memory_event_spans_.empty()) {
+      return {};
+    }
+    const auto [start, count] = temp_memory_event_spans_[GetInstructionId(i)];
+    if (count == 0) {
+      return {};
+    }
+    return absl::MakeConstSpan(temp_memory_events_).subspan(start, count);
+  }
+
+  bool SkipsCalledCompPeak(const HloInstruction* i) const {
+    if (skip_called_comp_peak_.empty()) {
+      return false;
+    }
+    return skip_called_comp_peak_[GetInstructionId(i)] != 0;
+  }
 
  private:
   // Append to *dst the list of buffer ids allocated by instruction whose
@@ -203,6 +257,11 @@ class MemoryPressureMetadata {
   // memory usage should be tracked. Returns number of ids added.
   int32_t ComputeBufferReleases(const HloInstruction* instruction,
                                 std::vector<HloBuffer::Id>* dst);
+
+  // Populates async temporary memory events and called computation peak
+  // suppression flags for `computation`.
+  void InitializeAsyncTempMemory(const HloComputation* computation,
+                                 int32_t num_instructions);
 
   static bool ShouldSkipBufferAllocations(
       const HloInstruction* instruction, const ShapeIndex& idx,
@@ -279,6 +338,16 @@ class MemoryPressureMetadata {
   const absl::flat_hash_map<const HloComputation*, MemoryPressureState>&
       pressure_state_cache_;
   bool top_down_scheduling_;
+  const AsyncTempMemoryTracker* async_temp_memory_tracker_ = nullptr;
+  struct TempMemoryEventSpan {
+    int32_t start = 0;
+    int32_t count = 0;
+  };
+  // Per-instruction spans into temp_memory_events_; empty when no instruction
+  // in the computation uses tracked async temporary memory.
+  std::vector<TempMemoryEvent> temp_memory_events_;
+  std::vector<TempMemoryEventSpan> temp_memory_event_spans_;
+  std::vector<int8_t> skip_called_comp_peak_;
 };
 
 // Used to track and maintain dynamic memory pressure during scheduling.
@@ -295,20 +364,31 @@ class MemoryPressureTracker {
   //
   // These trackers are intended to be ephemeral objects, used in a single
   // scheduling attempt.
-  explicit MemoryPressureTracker(const MemoryPressureMetadata* metadata,
-                                 const LiveBufferSet& initial_live_buffers = {})
+  explicit MemoryPressureTracker(
+      const MemoryPressureMetadata* metadata,
+      const LiveBufferSet& initial_live_buffers = {},
+      const AsyncTempMemoryTracker* initial_async_temp = nullptr)
       : metadata_(metadata),
         live_buffers_(metadata ? metadata->num_buffers() : 0),
         live_memory_usage_(0),
-        initial_memory_pressure_(0) {
+        live_buffer_memory_usage_(0),
+        initial_memory_pressure_(0),
+        initial_async_temp_bytes_(0),
+        current_async_temp_delta_(0),
+        async_temp_tracker_(metadata != nullptr &&
+                                    metadata->async_temp_memory_tracker() !=
+                                        nullptr
+                                ? metadata->async_temp_memory_tracker()->Clone()
+                                : nullptr) {
     if (metadata) {
-      Reset(nullptr, initial_live_buffers);
+      Reset(nullptr, initial_live_buffers, initial_async_temp);
     }
   }
 
   // Reset the memory pressure tracker to the initialized state.
   void Reset(const HloComputation* /*computation*/,
-             const LiveBufferSet& initial_live_buffers);
+             const LiveBufferSet& initial_live_buffers,
+             const AsyncTempMemoryTracker* initial_async_temp = nullptr);
 
   // After an instruction is scheduled, update the memory pressure effect on
   // other instructions.
@@ -341,6 +421,9 @@ class MemoryPressureTracker {
 
   // Returns pressure state object for this MemoryPressureTracker object.
   const MemoryPressureState& pressure_state() const { return pressure_state_; }
+  const AsyncTempMemoryTracker* active_async_temp_tracker() const {
+    return async_temp_tracker_.get();
+  }
 
  private:
   // Metadata for the computation containing schedule-independent information
@@ -355,10 +438,16 @@ class MemoryPressureTracker {
   std::vector<int8_t> live_buffers_;
   // Set of live buffer ids.
   LiveBufferSet live_buffers_set_;
-  // Current memory usage delta from the initial memory of the computation.
+  // Current memory usage delta from the initial memory of the computation
+  // (HLO buffers + active async temporary memory delta).
   int64_t live_memory_usage_;
-  // Initial memory pressure at the bottom of the computation.
+  // Current HLO buffer delta excluding in-flight async temporary memory.
+  int64_t live_buffer_memory_usage_;
+  // Initial memory pressure at the boundary of the computation.
   int64_t initial_memory_pressure_;
+  int64_t initial_async_temp_bytes_;
+  int64_t current_async_temp_delta_;
+  std::unique_ptr<AsyncTempMemoryTracker> async_temp_tracker_;
   MemoryPressureState pressure_state_;
 };
 
@@ -372,11 +461,18 @@ class ModulePressureState {
   ModulePressureState(
       const HloModule* module, const HloAliasAnalysis* hlo_alias_analysis,
       const HloCostAnalysis::ShapeSizeFunction& shape_size_bytes,
-      bool top_down_scheduling = false)
+      bool top_down_scheduling = false,
+      const AsyncTracker* async_tracker = nullptr)
       : module_(module),
         hlo_alias_analysis_(hlo_alias_analysis),
         buffer_tracker_(module, hlo_alias_analysis, shape_size_bytes),
-        top_down_scheduling_(top_down_scheduling) {}
+        top_down_scheduling_(top_down_scheduling),
+        async_temp_memory_tracker_(
+            async_tracker != nullptr &&
+                    async_tracker->GetConfig().enable_async_temp_memory_tracking
+                ? async_tracker->CreateAsyncTempMemoryTracker(
+                      *module, *hlo_alias_analysis, shape_size_bytes)
+                : nullptr) {}
   // Initializes the pressure states for all computations in the module, only
   // needs to be called once at the beginning of the scheduling process.
   void InitializePressureStates();
@@ -397,18 +493,33 @@ class ModulePressureState {
   // Updates the memory pressure state cache.
   void UpdatePressureStateForComputation(const HloComputation* comp,
                                          MemoryPressureState state) {
-    auto [it, inserted] = memory_pressure_states_.insert_or_assign(comp, state);
+    auto [it, inserted] =
+        memory_pressure_states_.insert_or_assign(comp, std::move(state));
 
     if (!inserted) {
       // Rescheduling computation that has already been scheduled
       // can only happen during preference/heuristic rescheduling.
-      // Recalculate memory peak.
+      // Recalculate memory peaks.
       memory_peak_ = 0;
-      for (auto& memory_state : memory_pressure_states_) {
-        memory_peak_ = std::max(memory_peak_, memory_state.second.memory_peak);
+      memory_peak_without_async_temp_ = 0;
+      for (const HloComputation* computation : module_->computations()) {
+        if (computation->IsFusionComputation()) {
+          continue;
+        }
+        auto state_it = memory_pressure_states_.find(computation);
+        if (state_it == memory_pressure_states_.end()) {
+          continue;
+        }
+        memory_peak_ = std::max(memory_peak_, state_it->second.memory_peak);
+        memory_peak_without_async_temp_ =
+            std::max(memory_peak_without_async_temp_,
+                     state_it->second.memory_peak_without_async_temp);
       }
     } else {
-      memory_peak_ = std::max(memory_peak_, state.memory_peak);
+      memory_peak_ = std::max(memory_peak_, it->second.memory_peak);
+      memory_peak_without_async_temp_ =
+          std::max(memory_peak_without_async_temp_,
+                   it->second.memory_peak_without_async_temp);
     }
   }
   // Returns the underlying pressure state cache object
@@ -418,22 +529,35 @@ class ModulePressureState {
   // Returns the buffer tracker object.
   const BufferInfoTracker& buffer_tracker() const { return buffer_tracker_; }
   int64_t GetMemoryPeak() { return memory_peak_; }
-  void SetMemoryPeak(int64_t peak) { memory_peak_ = peak; }
+  int64_t GetAsyncTempMemoryPeakContribution() const {
+    return std::max<int64_t>(0, memory_peak_ - memory_peak_without_async_temp_);
+  }
+  const AsyncTempMemoryTracker* async_temp_memory_tracker() const {
+    return async_temp_memory_tracker_.get();
+  }
+  void SetMemoryPeak(int64_t peak) {
+    memory_peak_ = peak;
+    memory_peak_without_async_temp_ = peak;
+  }
   const MemoryPressureMetadata* GetOrCreatePressureMetadata(
       const HloComputation* comp) const;
 
  private:
   const HloModule* module_;
   const HloAliasAnalysis* hlo_alias_analysis_;
+  BufferInfoTracker buffer_tracker_;
+  bool top_down_scheduling_ = false;
+  // Declared before memory_pressure_states_ and pressure_metadata_cache_ so
+  // cloned trackers and metadata pointers are destroyed before the prototype.
+  std::unique_ptr<AsyncTempMemoryTracker> async_temp_memory_tracker_;
   absl::flat_hash_map<const HloComputation*, MemoryPressureState>
       memory_pressure_states_;
   mutable absl::Mutex pressure_metadata_cache_mu_;
   mutable absl::flat_hash_map<const HloComputation*,
                               std::unique_ptr<MemoryPressureMetadata>>
       pressure_metadata_cache_ ABSL_GUARDED_BY(pressure_metadata_cache_mu_);
-  BufferInfoTracker buffer_tracker_;
   int64_t memory_peak_ = 0;
-  bool top_down_scheduling_ = false;
+  int64_t memory_peak_without_async_temp_ = 0;
 };
 
 // Light data structure containing information on the schedule of a computation,
@@ -676,6 +800,15 @@ class DefaultSchedulerCore : public SchedulerCore {
       const SchedulingState& sched_state, const HloGraphNode* node);
   int64_t GetMemoryPeak() override {
     return module_pressure_state_->GetMemoryPeak();
+  }
+  int64_t GetAsyncTempMemoryPeakContribution() const override {
+    return module_pressure_state_->GetAsyncTempMemoryPeakContribution();
+  }
+  const AsyncTempMemoryTracker* GetAsyncTempMemoryTracker() const override {
+    return module_pressure_state_->async_temp_memory_tracker();
+  }
+  void RefreshMemoryPressureStates() override {
+    module_pressure_state_->ResetPressureStates();
   }
   int64_t GetMemoryPeakForComputation(const HloComputation* computation) const {
     return module_pressure_state_->GetPressureStateForComputation(computation)

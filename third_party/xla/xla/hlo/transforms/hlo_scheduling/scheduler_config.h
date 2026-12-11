@@ -75,6 +75,9 @@ struct SchedulerConfig {
   // collectives are used as schedule anchors by the target-specific
   // schedule-by-structure (critical path depth) heuristic.
   bool enable_cpd_for_sync_collective = true;
+  // If true, MemoryPressureTracker accounts for target-reported temporary
+  // memory held across [async-start, async-done].
+  bool enable_async_temp_memory_tracking = false;
   // If set, only log computations that match the given regular expression.
   std::string log_computation_re;
 };
