@@ -120,7 +120,6 @@ cc_library(
         "@com_google_absl//absl/synchronization",
         "@xla//xla/client:local_client",
         "@xla//xla/pjrt:host_memory_allocator",
-        "@xla//xla/pjrt:local_device_state",
         "@xla//xla/pjrt:pjrt_client",
         "@xla//xla/pjrt:tf_pjrt_client",
         "@xla//xla/pjrt/se:local_device_state",
