@@ -434,6 +434,7 @@ cc_library(
     visibility = [
         "//xla/backends/profiler/plugin:__pkg__",
         "//xla/megascale/c_api_client:__pkg__",
+        "//xla/pjrt:__pkg__",
         "//xla/pjrt/c:__pkg__",
     ],
     deps = ["@com_google_absl//absl/base:core_headers"],

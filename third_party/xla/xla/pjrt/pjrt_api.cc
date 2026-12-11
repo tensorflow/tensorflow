@@ -20,7 +20,6 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
-#include "absl/base/attributes.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
@@ -32,6 +31,7 @@ limitations under the License.
 #include "xla/pjrt/c/pjrt_c_api.h"
 #include "xla/pjrt/c/pjrt_c_api_status_utils.h"
 #include "xla/tsl/platform/errors.h"
+#include "xla/tsl/util/no_cfi_call.h"
 
 #if !defined(PLATFORM_WINDOWS)
 #include <dlfcn.h>
@@ -99,8 +99,8 @@ absl::Status SetPjrtApi(absl::string_view device_type, const PJRT_Api* api) {
 }
 
 typedef const PJRT_Api* (*PjrtApiInitFn)();
-ABSL_ATTRIBUTE_NO_SANITIZE_CFI absl::StatusOr<const PJRT_Api*> LoadPjrtPlugin(
-    absl::string_view device_type, absl::string_view library_path) {
+absl::StatusOr<const PJRT_Api*> LoadPjrtPlugin(absl::string_view device_type,
+                                               absl::string_view library_path) {
 #ifdef PLATFORM_WINDOWS
   return absl::UnimplementedError(
       "LoadPjrtPlugin is not implemented on windows yet.");
@@ -119,7 +119,7 @@ ABSL_ATTRIBUTE_NO_SANITIZE_CFI absl::StatusOr<const PJRT_Api*> LoadPjrtPlugin(
   }
   LOG(INFO) << "GetPjrtApi was found for " << device_type << " at "
             << library_path;
-  const PJRT_Api* api = init_fn();
+  const PJRT_Api* api = tsl::NoCfiCall(init_fn);
   ABSL_RETURN_IF_ERROR(SetPjrtApi(device_type, api));
   return api;
 #endif
@@ -151,8 +151,7 @@ static bool IsPjRtCompatibilityEnabled() {
   return enabled;
 }
 
-ABSL_ATTRIBUTE_NO_SANITIZE_CFI absl::Status InitializePjrtPlugin(
-    absl::string_view device_type) {
+absl::Status InitializePjrtPlugin(absl::string_view device_type) {
   std::string canonicalize_device_type = CanonicalizeDeviceType(device_type);
   auto iter = pjrt_apis->find(canonicalize_device_type);
   if (iter == pjrt_apis->end()) {
@@ -202,8 +201,8 @@ ABSL_ATTRIBUTE_NO_SANITIZE_CFI absl::Status InitializePjrtPlugin(
   PJRT_Plugin_Initialize_Args args;
   args.struct_size = PJRT_Plugin_Initialize_Args_STRUCT_SIZE;
   args.extension_start = nullptr;
-  RETURN_STATUS_IF_PJRT_ERROR(pjrt_api->PJRT_Plugin_Initialize(&args),
-                              pjrt_api);
+  RETURN_STATUS_IF_PJRT_ERROR(
+      tsl::NoCfiCall(pjrt_api->PJRT_Plugin_Initialize, &args), pjrt_api);
   iter->second.second = true;
   return absl::OkStatus();
 }

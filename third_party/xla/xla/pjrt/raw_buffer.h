@@ -23,7 +23,6 @@ limitations under the License.
 #include <string>
 #include <vector>
 
-#include "absl/base/attributes.h"
 #include "absl/functional/any_invocable.h"
 #include "absl/functional/function_ref.h"
 #include "absl/status/status.h"
@@ -40,6 +39,7 @@ limitations under the License.
 #include "xla/tsl/concurrency/async_value.h"
 #include "xla/tsl/concurrency/async_value_ref.h"
 #include "xla/tsl/concurrency/ref_count.h"
+#include "xla/tsl/util/no_cfi_call.h"
 
 namespace xla {
 
@@ -56,8 +56,8 @@ class PjRtRawBufferInterface : public PJRT_RawBuffer {
   void DropRef();
 
   PjRtMemorySpace* memory_space() const;
-  ABSL_ATTRIBUTE_NO_SANITIZE_CFI PJRT_Memory* c_memory_space() const {
-    return vtable->get_memory_space(this);
+  PJRT_Memory* c_memory_space() const {
+    return tsl::NoCfiCall(vtable->get_memory_space, this);
   }
   void* GetHostPointer() const;
   size_t GetOnDeviceSizeInBytes() const;
