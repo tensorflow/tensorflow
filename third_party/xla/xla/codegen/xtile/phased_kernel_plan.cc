@@ -23,6 +23,7 @@ limitations under the License.
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/str_cat.h"
 #include "absl/types/span.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
@@ -32,21 +33,84 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
+#include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_opcode.h"
+#include "xla/service/hlo_module_config.h"
 #include "xla/shape.h"
+#include "xla/shape_util.h"
+#include "xla/xla_data.pb.h"
 
 namespace xla::xtile {
 namespace {
+
+// Example: cross-replica-and-partition with group {0, 1}, 2 partitions -> 2.
+//  - One id is a replica that runs one GPU per partition; other modes return 1.
+int64_t PartitionsPerId(const AllToAllConfig& config,
+                        const HloFusionInstruction& fusion) {
+  return config.group_mode() ==
+                 COLLECTIVE_OP_GROUP_MODE_CROSS_REPLICA_AND_PARTITION
+             ? fusion.GetModule()->config().num_partitions()
+             : 1;
+}
+
+bool SameGroups(const AllToAllConfig& a, const AllToAllConfig& b) {
+  return a.group_mode() == b.group_mode() &&
+         absl::c_equal(a.device_list().replica_groups(),
+                       b.device_list().replica_groups(),
+                       [](const ReplicaGroup& x, const ReplicaGroup& y) {
+                         return absl::c_equal(x.replica_ids(), y.replica_ids());
+                       });
+}
+
+// Returns the config of @all_to_all `op`, or InvalidArgumentError if the op
+// can't be exchanged.
+// Example: groups of 2 GPUs, but op = f32[4,8] (4 rows, one per GPU) -> error.
+//  - op has one input with the same shape as its output, and dim 0 > 0.
+//  - The config sets group_mode and lists at least one group.
+//  - Every group has dim 0 GPUs (counting partitions in
+//    cross-replica-and-partition mode).
+absl::StatusOr<AllToAllConfig> GetValidAllToAllConfig(
+    const HloInstruction& op, const HloFusionInstruction& fusion) {
+  absl::StatusOr<AllToAllConfig> cfg = op.backend_config<AllToAllConfig>();
+  if (!cfg.ok()) {
+    return absl::InvalidArgumentError(
+        absl::StrCat("Invalid all-to-all ", op.name()));
+  }
+  const AllToAllConfig& config = *cfg;
+  if (op.operand_count() != 1 || !op.shape().IsArray() ||
+      op.shape().dimensions().empty() || op.shape().dimensions(0) <= 0 ||
+      !ShapeUtil::Equal(op.operand(0)->shape(), op.shape()) ||
+      !config.has_group_mode() ||
+      config.device_list().replica_groups().empty() ||
+      !absl::c_all_of(
+          config.device_list().replica_groups(), [&](const ReplicaGroup& g) {
+            return g.replica_ids_size() * PartitionsPerId(config, fusion) ==
+                   op.shape().dimensions(0);
+          })) {
+    return absl::InvalidArgumentError(
+        absl::StrCat("Invalid all-to-all ", op.name()));
+  }
+  return *std::move(cfg);
+}
 
 // Adds the send node of @all_to_all `op` and records `op` as an exchange.
 // Example: x = @all_to_all(p0) on 2 GPUs -> nodes gets {root = x},
 // exchanges gets x, world_size = 2.
 absl::Status AddSendNode(
-    const HloInstruction* op, PeerOpGraph& graph,
+    const HloInstruction* op, const HloFusionInstruction& fusion,
+    PeerOpGraph& graph,
     llvm::DenseMap<const HloInstruction*, int32_t>& sender_of) {
-  ABSL_ASSIGN_OR_RETURN(AllToAllConfig cfg, op->backend_config<AllToAllConfig>());
+  ABSL_ASSIGN_OR_RETURN(AllToAllConfig config, GetValidAllToAllConfig(*op, fusion));
   const int64_t w = op->shape().dimensions(0);
-  graph.groups = std::move(cfg);
+  if (graph.world_size != 0 && graph.world_size != w) {
+    return absl::InvalidArgumentError("Mismatched world_size across ops.");
+  }
+  if (!graph.exchanges.empty() && !SameGroups(graph.groups, config)) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "All all-to-all ops in a fusion must use the same GPU groups: ",
+        op->name()));
+  }
+  graph.groups = std::move(config);
   graph.world_size = static_cast<int32_t>(w);
   sender_of[op] = static_cast<int32_t>(graph.nodes.size());
   graph.exchanges.push_back(op);
@@ -99,10 +163,16 @@ absl::StatusOr<PeerOpGraph> BuildPeerOpGraph(
       root->opcode() == HloOpcode::kTuple
           ? absl::MakeConstSpan(root->operands())
           : absl::MakeConstSpan(&const_root, 1);
+  if (outputs.empty()) {
+    return absl::InvalidArgumentError("Fusion has no outputs.");
+  }
 
   llvm::DenseMap<const HloInstruction*, int64_t> out_idx;
   for (int64_t i = 0; i < static_cast<int64_t>(outputs.size()); ++i) {
-    out_idx.try_emplace(outputs[i], i);
+    if (!out_idx.try_emplace(outputs[i], i).second) {
+      return absl::InvalidArgumentError(
+          absl::StrCat("Duplicate fusion output ", outputs[i]->name()));
+    }
   }
 
   // 1. Cut at every @all_to_all (its send side) and fusion output in
@@ -114,7 +184,7 @@ absl::StatusOr<PeerOpGraph> BuildPeerOpGraph(
        fusion.fused_instructions_computation()->MakeInstructionPostOrderFrom(
            *root)) {
     if (IsXTileAllToAll(cur)) {
-      ABSL_RETURN_IF_ERROR(AddSendNode(cur, graph, sender_of));
+      ABSL_RETURN_IF_ERROR(AddSendNode(cur, fusion, graph, sender_of));
     }
     if (auto it = out_idx.find(cur); it != out_idx.end()) {
       graph.output_node_ids[it->second] =
@@ -127,6 +197,9 @@ absl::StatusOr<PeerOpGraph> BuildPeerOpGraph(
   graph.incoming_edges.resize(graph.nodes.size());
   for (int32_t id = 0; id < static_cast<int32_t>(graph.nodes.size()); ++id) {
     AddIncomingEdges(id, sender_of, graph);
+  }
+  if (graph.world_size == 0) {
+    return absl::InvalidArgumentError("Fusion contains no peer ops.");
   }
   return graph;
 }

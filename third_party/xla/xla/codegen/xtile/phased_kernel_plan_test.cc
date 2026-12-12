@@ -26,6 +26,8 @@ limitations under the License.
 #include <gtest/gtest.h>
 #include "absl/algorithm/container.h"
 #include "absl/log/check.h"
+#include "absl/status/status.h"
+#include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
@@ -44,8 +46,9 @@ limitations under the License.
 namespace xla::xtile {
 namespace {
 
+using ::absl_testing::StatusIs;
 using ::testing::ElementsAre;
-
+using ::testing::HasSubstr;
 // Returns an AllToAllConfig in JSON with one group of GPUs 0..w-1.
 std::string GroupsJson(int64_t w, absl::string_view mode) {
   std::vector<int64_t> ids(w);
@@ -62,6 +65,14 @@ std::string PeerHlo(const absl::FormatSpec<std::string, std::string>& hlo,
                     int64_t w) {
   return absl::StrFormat(hlo, std::string(kXTileAllToAllCustomCallTarget),
                          GroupsJson(w, "CROSS_REPLICA"));
+}
+
+// Fills %1$s, %2$s as above, and %3$s with `extra`. Example: a second config.
+std::string PeerHlo(
+    const absl::FormatSpec<std::string, std::string, std::string>& hlo,
+    int64_t w, absl::string_view extra) {
+  return absl::StrFormat(hlo, std::string(kXTileAllToAllCustomCallTarget),
+                         GroupsJson(w, "CROSS_REPLICA"), std::string(extra));
 }
 
 std::string JoinNames(absl::Span<const HloInstruction* const> instrs) {
@@ -114,17 +125,53 @@ std::vector<std::string> DescribeIncomingEdges(const PeerOpGraph& g) {
 
 class PhasedKernelPlanTest : public HloHardwareIndependentTestBase {
  protected:
-  const HloFusionInstruction* ParseFusion(absl::string_view hlo) {
+  const HloFusionInstruction* ParseFusion(absl::string_view hlo,
+                                          int64_t replica_count,
+                                          int64_t num_partitions) {
     absl::StatusOr<std::unique_ptr<VerifiedHloModule>> module =
-        ParseAndReturnVerifiedModule(hlo);
+        ParseAndReturnVerifiedModule(hlo, replica_count, num_partitions);
     CHECK_OK(module);
     modules_.push_back(*std::move(module));
     return Cast<HloFusionInstruction>(
         modules_.back()->entry_computation()->root_instruction());
   }
 
+  const HloFusionInstruction* ParseFusion(absl::string_view hlo) {
+    return ParseFusion(hlo, /*replica_count=*/1, /*num_partitions=*/1);
+  }
+
   std::vector<std::unique_ptr<HloModule>> modules_;
 };
+
+constexpr absl::string_view kCrossReplicaAndPartitionConfig =
+    R"({"device_list":{"replica_groups":[{"replica_ids":[0,1]}]},)"
+    R"("group_mode":"COLLECTIVE_OP_GROUP_MODE_CROSS_REPLICA_AND_PARTITION"})";
+
+constexpr char kSingleExchangeHlo[] = R"(
+  HloModule m
+  f {
+    p0 = %3$s parameter(0)
+    ROOT x = %3$s custom-call(p0), custom_call_target="%1$s", backend_config=%2$s
+  }
+  ENTRY e {
+    p0 = %3$s parameter(0)
+    ROOT f = %3$s fusion(p0), kind=kCustom, calls=f
+  })";
+
+constexpr char kTwoExchangesHlo[] = R"(
+  HloModule m
+  f {
+    p0 = f32[2,8] parameter(0)
+    p1 = f32[2,8] parameter(1)
+    ld0 = f32[2,8] custom-call(p0), custom_call_target="%1$s", backend_config=%2$s
+    ld1 = f32[2,8] custom-call(p1), custom_call_target="%1$s", backend_config=%3$s
+    ROOT t = (f32[2,8], f32[2,8]) tuple(ld0, ld1)
+  }
+  ENTRY e {
+    p0 = f32[2,8] parameter(0)
+    p1 = f32[2,8] parameter(1)
+    ROOT f = (f32[2,8], f32[2,8]) fusion(p0, p1), kind=kCustom, calls=f
+  })";
 
 TEST_F(PhasedKernelPlanTest, BuildsGraphForDiamondAndTwoStageChain) {
   constexpr char kHlo[] = R"(
@@ -161,6 +208,18 @@ TEST_F(PhasedKernelPlanTest, BuildsGraphForDiamondAndTwoStageChain) {
   ASSERT_EQ(graph.groups.device_list().replica_groups_size(), 1);
   EXPECT_THAT(graph.groups.device_list().replica_groups(0).replica_ids(),
               ElementsAre(0, 1));
+}
+
+TEST_F(PhasedKernelPlanTest, CountsPartitionsInCrossReplicaAndPartitionMode) {
+  // Each id is a replica running one GPU per partition: group {0, 1} with 2
+  // partitions is 4 GPUs.
+  ASSERT_OK_AND_ASSIGN(
+      PeerOpGraph graph,
+      BuildPeerOpGraph(*ParseFusion(
+          absl::StrFormat(kSingleExchangeHlo, kXTileAllToAllCustomCallTarget,
+                          kCrossReplicaAndPartitionConfig, "f32[4,8]"),
+          /*replica_count=*/2, /*num_partitions=*/2)));
+  EXPECT_EQ(graph.world_size, 4);
 }
 
 TEST_F(PhasedKernelPlanTest, BuildsGraphForTupleRootWithIndependentOutput) {
@@ -235,6 +294,153 @@ TEST_F(PhasedKernelPlanTest, NodeReadsSameExchangeTwiceDeduplicatesEdge) {
   EXPECT_THAT(DescribeEdges(graph), ElementsAre("0->1"));
   EXPECT_THAT(DescribeIncomingEdges(graph), ElementsAre("0: {}", "1: {0}"));
 }
+
+struct InvalidGraphCase {
+  std::string name;
+  std::string hlo;
+  std::string err;
+  int64_t replica_count = 1;
+  int64_t num_partitions = 1;
+};
+class InvalidPeerOpGraphTest
+    : public PhasedKernelPlanTest,
+      public testing::WithParamInterface<InvalidGraphCase> {};
+
+TEST_P(InvalidPeerOpGraphTest, RejectsInvalidPeerOps) {
+  const InvalidGraphCase& tc = GetParam();
+  EXPECT_THAT(BuildPeerOpGraph(
+                  *ParseFusion(tc.hlo, tc.replica_count, tc.num_partitions)),
+              StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr(tc.err)));
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    InvalidPeerOpGraphTests, InvalidPeerOpGraphTest,
+    testing::ValuesIn<InvalidGraphCase>({
+        {.name = "EmptyTupleRoot",
+         .hlo = R"(
+           HloModule m
+           f {
+             ROOT t = () tuple()
+           }
+           ENTRY e {
+             ROOT f = () fusion(), kind=kCustom, calls=f
+           })",
+         .err = "Fusion has no outputs."},
+        {.name = "NoPeerOps",
+         .hlo = R"(
+           HloModule m
+           f {
+             p0 = f32[2,8] parameter(0)
+             ROOT r = f32[2,8] negate(p0)
+           }
+           ENTRY e {
+             p0 = f32[2,8] parameter(0)
+             ROOT f = f32[2,8] fusion(p0), kind=kCustom, calls=f
+           })",
+         .err = "no peer ops"},
+        {.name = "DuplicateOutput",
+         .hlo = PeerHlo(R"(
+           HloModule m
+           f {
+             p0 = f32[2,8] parameter(0)
+             ld = f32[2,8] custom-call(p0), custom_call_target="%1$s", backend_config=%2$s
+             ROOT t = (f32[2,8], f32[2,8]) tuple(ld, ld)
+           }
+           ENTRY e {
+             p0 = f32[2,8] parameter(0)
+             ROOT f = (f32[2,8], f32[2,8]) fusion(p0), kind=kCustom, calls=f
+           })",
+                        2),
+         .err = "Duplicate fusion output"},
+        {.name = "ShapeChangingAllToAll",
+         .hlo = PeerHlo(R"(
+           HloModule m
+           f {
+             p0 = f32[2,8] parameter(0)
+             ROOT x = f32[2,4] custom-call(p0), custom_call_target="%1$s", backend_config=%2$s
+           }
+           ENTRY e {
+             p0 = f32[2,8] parameter(0)
+             ROOT f = f32[2,4] fusion(p0), kind=kCustom, calls=f
+           })",
+                        2),
+         .err = "Invalid all-to-all"},
+        {.name = "LayoutChangingAllToAll",
+         .hlo = PeerHlo(R"(
+           HloModule m
+           f {
+             p0 = f32[2,8]{0,1} parameter(0)
+             ROOT x = f32[2,8]{1,0} custom-call(p0), custom_call_target="%1$s", backend_config=%2$s
+           }
+           ENTRY e {
+             p0 = f32[2,8]{0,1} parameter(0)
+             ROOT f = f32[2,8]{1,0} fusion(p0), kind=kCustom, calls=f
+           })",
+                        2),
+         .err = "Invalid all-to-all"},
+        {.name = "GroupSizeIsNotWorldSize",
+         .hlo = PeerHlo(kSingleExchangeHlo, 4, absl::string_view("f32[2,8]")),
+         .err = "Invalid all-to-all"},
+        {.name = "MissingGroups",
+         .hlo = absl::StrFormat(R"(
+           HloModule m
+           f {
+             p0 = f32[2,8] parameter(0)
+             ROOT x = f32[2,8] custom-call(p0), custom_call_target="%1$s"
+           }
+           ENTRY e {
+             p0 = f32[2,8] parameter(0)
+             ROOT f = f32[2,8] fusion(p0), kind=kCustom, calls=f
+           })",
+                                kXTileAllToAllCustomCallTarget),
+         .err = "Invalid all-to-all"},
+        {.name = "MissingGroupMode",
+         .hlo = absl::StrFormat(
+             kSingleExchangeHlo, kXTileAllToAllCustomCallTarget,
+             R"({"device_list":{"replica_groups":[{"replica_ids":[0,1]}]}})",
+             "f32[2,8]"),
+         .err = "Invalid all-to-all"},
+        {.name = "EmptyGroups",
+         .hlo = absl::StrFormat(
+             kSingleExchangeHlo, kXTileAllToAllCustomCallTarget,
+             R"({"group_mode":"COLLECTIVE_OP_GROUP_MODE_CROSS_REPLICA"})",
+             "f32[2,8]"),
+         .err = "Invalid all-to-all"},
+        {.name = "MismatchedGroups",
+         .hlo = PeerHlo(kTwoExchangesHlo, 2, GroupsJson(2, "FLATTENED_ID")),
+         .err = "same GPU groups"},
+        {.name = "MismatchedGroupIds",
+         .hlo = PeerHlo(
+             kTwoExchangesHlo, 2,
+             R"({"device_list":{"replica_groups":[{"replica_ids":[1,0]}]},)"
+             R"("group_mode":"COLLECTIVE_OP_GROUP_MODE_CROSS_REPLICA"})"),
+         .err = "same GPU groups"},
+        {.name = "MismatchedWorldSize",
+         .hlo = PeerHlo(R"(
+           HloModule m
+           f {
+             p0 = f32[2,8] parameter(0)
+             p1 = f32[4,8] parameter(1)
+             ld0 = f32[2,8] custom-call(p0), custom_call_target="%1$s", backend_config=%2$s
+             ld1 = f32[4,8] custom-call(p1), custom_call_target="%1$s", backend_config=%3$s
+             ROOT t = (f32[2,8], f32[4,8]) tuple(ld0, ld1)
+           }
+           ENTRY e {
+             p0 = f32[2,8] parameter(0)
+             p1 = f32[4,8] parameter(1)
+             ROOT f = (f32[2,8], f32[4,8]) fusion(p0, p1), kind=kCustom, calls=f
+           })",
+                        2, GroupsJson(4, "CROSS_REPLICA")),
+         .err = "Mismatched world_size"},
+        {.name = "CrossReplicaAndPartitionGroupSize",
+         .hlo = absl::StrFormat(kSingleExchangeHlo,
+                                kXTileAllToAllCustomCallTarget,
+                                kCrossReplicaAndPartitionConfig, "f32[2,8]"),
+         .err = "Invalid all-to-all",
+         .replica_count = 2,
+         .num_partitions = 2},
+    }),
+    [](const auto& info) { return info.param.name; });
 
 }  // namespace
 }  // namespace xla::xtile
