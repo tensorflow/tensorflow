@@ -3057,6 +3057,12 @@ bool NNAPIDelegateKernel::Validate(
       Expect(node->inputs->size == 5,
              NNAPIValidationFailureType::kUnsupportedOperandRank,
              "Expected input of rank 5", &val_ctx);
+      if (node->inputs->size >= 1) {
+        Expect(context->tensors[node->inputs->data[/*kInputTensor*/ 0]]
+                       .dims->size == 2,
+               NNAPIValidationFailureType::kUnsupportedOperandRank,
+               "NNAPI SVDF only supports rank 2 inputs.", &val_ctx);
+      }
       if (node->inputs->size >= 2) {
         Expect(
             context->tensors[node->inputs->data[/*kWeightsTensor*/ 1]].type ==

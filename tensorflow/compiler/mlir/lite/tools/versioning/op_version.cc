@@ -330,6 +330,10 @@ int GetBuiltinOperatorVersion(const OpSignature& op_sig) {
     }
 
     case BuiltinOperator_SVDF: {
+      // Rank-3 sequence input SVDF is version 5.
+      if (!op_sig.inputs.empty() && op_sig.inputs.at(0).dims.size() == 3) {
+        return 5;
+      }
       // Fully integer SVDF has int8 as input and is of version 3.
       if (op_sig.inputs.at(0).type == kTfLiteInt8) {
         return 3;
