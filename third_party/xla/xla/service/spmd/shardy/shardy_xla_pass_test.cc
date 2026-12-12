@@ -2190,11 +2190,102 @@ TEST_P(ShardyXLATest, PartialReduceConvertGlobalToLocal) {
   EXPECT_THAT(stageOneCall->raw_backend_config_string(),
               HasSubstr("\"log2_reduction\":5"));
   EXPECT_NE(FindInstruction(module.get(), xla::HloOpcode::kAllGather), nullptr);
-  EXPECT_NE(FindInstruction(module.get(), xla::HloOpcode::kReduce), nullptr);
+  const HloInstruction* reduce =
+      FindInstruction(module.get(), xla::HloOpcode::kReduce);
+  ASSERT_NE(reduce, nullptr);
+  const auto isPickLhs =
+      op::And(op::Not(op::And(op::Eq(op::Parameter(0), op::Constant()),
+                              op::Eq(op::Parameter(1), op::Constant()))),
+              op::Or(op::And(op::Eq(op::Parameter(2), op::Constant()),
+                             op::Eq(op::Parameter(3), op::Constant())),
+                     op::Gt(op::Parameter(0), op::Parameter(2))));
+  EXPECT_THAT(
+      reduce->to_apply()->root_instruction(),
+      op::Tuple(op::Select(isPickLhs, op::Parameter(0), op::Parameter(2)),
+                op::Select(isPickLhs, op::Parameter(1), op::Parameter(3))));
   EXPECT_TRUE(ShapeUtil::Compatible(
       module->entry_computation()->root_instruction()->shape(),
       ShapeUtil::MakeTupleShape({ShapeUtil::MakeShape(F32, {4, 384}),
                                  ShapeUtil::MakeShape(S32, {4, 384})})));
+}
+
+TEST_P(ShardyXLATest, PartialReduceComparatorNanAndNonConstInit) {
+  mlir::sdy::PropagationOptions propagationOptions;
+  propagationOptions.partitionerStage =
+      mlir::sdy::PartitionerStage::kConvertGlobalToLocal;
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> nanModule,
+                       ParseAndReturnVerifiedModule(R"(
+    HloModule main, num_partitions=8, allow_spmd_sharding_propagation_to_output={true}
+
+    %gt_comparator (lv: f32[], rv: f32[], li: s32[], ri: s32[]) -> pred[] {
+      %lv = f32[] parameter(0)
+      %rv = f32[] parameter(1)
+      %li = s32[] parameter(2)
+      %ri = s32[] parameter(3)
+      ROOT %cmp = pred[] compare(%lv, %rv), direction=GT
+    }
+
+    ENTRY %main {
+      %scores = f32[4,1000] parameter(0), sharding={devices=[1,8]<=[8]}
+      %iota = s32[4,1000] iota(), iota_dimension=1, sharding={devices=[1,8]<=[8]}
+      %init_val = f32[] constant(nan)
+      %init_idx = s32[] constant(-1)
+      ROOT %pr = (f32[4,256]{1,0:T(4,128)}, s32[4,256]{1,0:T(4,128)}) custom-call(%scores, %iota, %init_val, %init_idx),
+        custom_call_target="PartialReduce",
+        called_computations={%gt_comparator},
+        backend_config="{\"log2_reduction\": 2, \"reduction_dim\": 1, \"to_apply_type\": \"comparator\", \"top_k\": 10, \"recall_target\": 0.95}"
+    })"));
+  runShardyWithStablehloImport(nanModule.get(),
+                               /*runSdyShardingPropagation=*/true,
+                               /*expectChanged=*/true, propagationOptions);
+  const HloInstruction* nanReduce =
+      FindInstruction(nanModule.get(), xla::HloOpcode::kReduce);
+  ASSERT_NE(nanReduce, nullptr);
+  const auto isNanPickLhs =
+      op::And(op::Not(op::And(op::Ne(op::Parameter(0), op::Parameter(0)),
+                              op::Eq(op::Parameter(1), op::Constant()))),
+              op::Or(op::And(op::Ne(op::Parameter(2), op::Parameter(2)),
+                             op::Eq(op::Parameter(3), op::Constant())),
+                     op::Gt(op::Parameter(0), op::Parameter(2))));
+  EXPECT_THAT(
+      nanReduce->to_apply()->root_instruction(),
+      op::Tuple(op::Select(isNanPickLhs, op::Parameter(0), op::Parameter(2)),
+                op::Select(isNanPickLhs, op::Parameter(1), op::Parameter(3))));
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> nonConstModule,
+                       ParseAndReturnVerifiedModule(R"(
+    HloModule main, num_partitions=8, allow_spmd_sharding_propagation_to_output={true}
+
+    %gt_comparator (lv: f32[], rv: f32[], li: s32[], ri: s32[]) -> pred[] {
+      %lv = f32[] parameter(0)
+      %rv = f32[] parameter(1)
+      %li = s32[] parameter(2)
+      %ri = s32[] parameter(3)
+      ROOT %cmp = pred[] compare(%lv, %rv), direction=GT
+    }
+
+    ENTRY %main {
+      %scores = f32[4,1000] parameter(0), sharding={devices=[1,8]<=[8]}
+      %init_val = f32[] parameter(1), sharding={replicated}
+      %iota = s32[4,1000] iota(), iota_dimension=1, sharding={devices=[1,8]<=[8]}
+      %init_idx = s32[] constant(-1)
+      ROOT %pr = (f32[4,256]{1,0:T(4,128)}, s32[4,256]{1,0:T(4,128)}) custom-call(%scores, %iota, %init_val, %init_idx),
+        custom_call_target="PartialReduce",
+        called_computations={%gt_comparator},
+        backend_config="{\"log2_reduction\": 2, \"reduction_dim\": 1, \"to_apply_type\": \"comparator\", \"top_k\": 10, \"recall_target\": 0.95}"
+    })"));
+  runShardyWithStablehloImport(nonConstModule.get(),
+                               /*runSdyShardingPropagation=*/true,
+                               /*expectChanged=*/true, propagationOptions);
+  const HloInstruction* fallbackReduce =
+      FindInstruction(nonConstModule.get(), xla::HloOpcode::kReduce);
+  ASSERT_NE(fallbackReduce, nullptr);
+  const auto rawCmp = op::Gt(op::Parameter(0), op::Parameter(2));
+  EXPECT_THAT(
+      fallbackReduce->to_apply()->root_instruction(),
+      op::Tuple(op::Select(rawCmp, op::Parameter(0), op::Parameter(2)),
+                op::Select(rawCmp, op::Parameter(1), op::Parameter(3))));
 }
 
 TEST_P(ShardyXLATest, InvertDiagBlocksAndCompactWyConvertGlobalToLocal) {

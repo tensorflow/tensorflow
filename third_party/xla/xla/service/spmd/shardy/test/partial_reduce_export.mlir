@@ -100,9 +100,20 @@ func.func @partial_reduce_db_sharded_has_stage_one_comparator(
   // CHECK: %[[RED:.*]]:2 = stablehlo.reduce(%[[RESHAPE0]] init: %[[NEG_INF]]), (%[[RESHAPE1]] init: %[[NEG_ONE]]) across dimensions = [1]
   // CHECK-SAME: : (tensor<4x2x384xf32>, tensor<4x2x384xi32>, tensor<f32>, tensor<i32>) -> (tensor<4x384xf32>, tensor<4x384xi32>)
   // CHECK:   %[[CMP:.*]] = stablehlo.compare GT, %arg2, %arg4
-  // CHECK:   %[[SEL0:.*]] = stablehlo.select %[[CMP]], %arg2, %arg4 : tensor<i1>, tensor<f32>
-  // CHECK:   %[[SEL1:.*]] = stablehlo.select %[[CMP]], %arg3, %arg5 : tensor<i1>, tensor<i32>
-  // CHECK:   stablehlo.return %[[SEL0]], %[[SEL1]] : tensor<f32>, tensor<i32>
+  // CHECK-NEXT:   %[[C_VAL:.*]] = stablehlo.constant dense<0xFF800000> : tensor<f32>
+  // CHECK-NEXT:   %[[L_VAL_EQ:.*]] = stablehlo.compare EQ, %arg2, %[[C_VAL]]
+  // CHECK-NEXT:   %[[R_VAL_EQ:.*]] = stablehlo.compare EQ, %arg4, %[[C_VAL]]
+  // CHECK-NEXT:   %[[C_IDX:.*]] = stablehlo.constant dense<-1> : tensor<i32>
+  // CHECK-NEXT:   %[[L_IDX_EQ:.*]] = stablehlo.compare EQ, %arg3, %[[C_IDX]]
+  // CHECK-NEXT:   %[[L_INIT:.*]] = stablehlo.and %[[L_VAL_EQ]], %[[L_IDX_EQ]]
+  // CHECK-NEXT:   %[[R_IDX_EQ:.*]] = stablehlo.compare EQ, %arg5, %[[C_IDX]]
+  // CHECK-NEXT:   %[[R_INIT:.*]] = stablehlo.and %[[R_VAL_EQ]], %[[R_IDX_EQ]]
+  // CHECK-NEXT:   %[[NOT_L_INIT:.*]] = stablehlo.not %[[L_INIT]]
+  // CHECK-NEXT:   %[[R_OR_CMP:.*]] = stablehlo.or %[[R_INIT]], %[[CMP]]
+  // CHECK-NEXT:   %[[PICK_LHS:.*]] = stablehlo.and %[[NOT_L_INIT]], %[[R_OR_CMP]]
+  // CHECK-NEXT:   %[[SEL0:.*]] = stablehlo.select %[[PICK_LHS]], %arg2, %arg4 : tensor<i1>, tensor<f32>
+  // CHECK-NEXT:   %[[SEL1:.*]] = stablehlo.select %[[PICK_LHS]], %arg3, %arg5 : tensor<i1>, tensor<i32>
+  // CHECK-NEXT:   stablehlo.return %[[SEL0]], %[[SEL1]] : tensor<f32>, tensor<i32>
   // CHECK: return %[[RED]]#0, %[[RED]]#1 : tensor<4x384xf32>, tensor<4x384xi32>
   %init_val = stablehlo.constant dense<0xFF800000> : tensor<f32>
   %init_idx = stablehlo.constant dense<-1> : tensor<i32>
@@ -345,4 +356,34 @@ func.func @partial_reduce_batch_sharded_only_strips_xla_shape(
     sdy.sharding = #sdy.sharding_per_value<[<@mesh_b2, [{"b"}, {}]>, <@mesh_b2, [{"b"}, {}]>]>
   } : (tensor<8x2048xf32>, tensor<8x2048xi32>, tensor<f32>, tensor<i32>) -> (tensor<8x256xf32>, tensor<8x256xi32>)
   return %0#0, %0#1 : tensor<8x256xf32>, tensor<8x256xi32>
+}
+
+func.func private @gt_quant_cmp(%a: tensor<!quant.uniform<i8:f32, 0.5:0>>, %b: tensor<!quant.uniform<i8:f32, 0.5:0>>) -> tensor<i1> {
+  %cmp = stablehlo.compare GT, %a, %b : (tensor<!quant.uniform<i8:f32, 0.5:0>>, tensor<!quant.uniform<i8:f32, 0.5:0>>) -> tensor<i1>
+  return %cmp : tensor<i1>
+}
+
+// Quantized constant initVals keep their quantized type on the guard constant.
+// CHECK-LABEL: func.func @partial_reduce_comparator_quantized_init(
+func.func @partial_reduce_comparator_quantized_init(%arg0: tensor<4x1000x!quant.uniform<i8:f32, 0.5:0>> {sdy.sharding = #sdy.sharding<@mesh_d8, [{}, {"d"}]>}) -> tensor<4x256x!quant.uniform<i8:f32, 0.5:0>> {
+  // CHECK: stablehlo.reduce
+  // CHECK:   stablehlo.compare GT, %arg1, %arg2
+  // CHECK-NEXT:   %[[Q_INIT:.*]] = stablehlo.constant() <{value = dense<-128> : tensor<i8>}> : () -> tensor<!quant.uniform<i8:f32, 5.000000e-01>>
+  // CHECK-NEXT:   stablehlo.compare EQ, %arg1, %[[Q_INIT]]
+  %init = "stablehlo.constant"() {value = dense<-128> : tensor<i8>} : () -> tensor<!quant.uniform<i8:f32, 0.5:0>>
+  %0 = stablehlo.custom_call @PartialReduce(%arg0, %init) {api_version = 1 : i32, backend_config = "{\"log2_reduction\": 0, \"reduction_dim\": 1, \"to_apply_type\": \"comparator\", \"top_k\": 10, \"recall_target\": 0.95}", called_computations = [@gt_quant_cmp], xla_shape = "s8[4,256]{1,0}", sdy.sharding = #sdy.sharding_per_value<[<@mesh_d8, [{}, {}]>]>} : (tensor<4x1000x!quant.uniform<i8:f32, 0.5:0>>, tensor<!quant.uniform<i8:f32, 0.5:0>>) -> tensor<4x256x!quant.uniform<i8:f32, 0.5:0>>
+  return %0 : tensor<4x256x!quant.uniform<i8:f32, 0.5:0>>
+}
+
+// Non dense float constant initVals bypass the guard.
+// CHECK-LABEL: func.func @partial_reduce_comparator_dense_resource_init_fallback(
+func.func @partial_reduce_comparator_dense_resource_init_fallback(%arg0: tensor<4x1000xf32> {sdy.sharding = #sdy.sharding<@mesh_d8, [{}, {"d"}]>}, %arg1: tensor<4x1000xi32> {sdy.sharding = #sdy.sharding<@mesh_d8, [{}, {"d"}]>}) -> (tensor<4x256xf32>, tensor<4x256xi32>) {
+  // CHECK: stablehlo.reduce
+  // CHECK:   %[[CMP:.*]] = stablehlo.compare GT, %arg2, %arg4
+  // CHECK-NEXT:   stablehlo.select %[[CMP]], %arg2, %arg4
+  // CHECK-NEXT:   stablehlo.select %[[CMP]], %arg3, %arg5
+  %init_val = stablehlo.constant dense_resource<__elided__> : tensor<f32>
+  %init_idx = stablehlo.constant dense<-1> : tensor<i32>
+  %0:2 = stablehlo.custom_call @PartialReduce(%arg0, %arg1, %init_val, %init_idx) {api_version = 1 : i32, backend_config = "{\"log2_reduction\": 0, \"reduction_dim\": 1, \"to_apply_type\": \"comparator\", \"top_k\": 10, \"recall_target\": 0.95}", called_computations = [@gt_comparator], xla_shape = "(f32[4,256]{1,0}, s32[4,256]{1,0})", sdy.sharding = #sdy.sharding_per_value<[<@mesh_d8, [{}, {}]>, <@mesh_d8, [{}, {}]>]>} : (tensor<4x1000xf32>, tensor<4x1000xi32>, tensor<f32>, tensor<i32>) -> (tensor<4x256xf32>, tensor<4x256xi32>)
+  return %0#0, %0#1 : tensor<4x256xf32>, tensor<4x256xi32>
 }

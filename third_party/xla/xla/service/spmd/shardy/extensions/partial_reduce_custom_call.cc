@@ -978,7 +978,8 @@ llvm::SmallVector<mlir::Value> emitStageOneAndAllGather(
 }
 
 // Emits `stablehlo.select` across all `ctx.sig.numInputs` pairs using a
-// `"comparator"` computation's scalar `tensor<i1>` predicate and terminates
+// `"comparator"` computation's scalar `tensor<i1>` predicate (guarded so
+// constant `ctx.sig.initVals` form a two sided identity) and terminates
 // `reduceBlock` (`validateToApplyFunction` has already verified the signature).
 void emitComparatorSelectReturn(const PartialReduceLoweringContext& ctx,
                                 mlir::Block& reduceBlock,
@@ -987,15 +988,50 @@ void emitComparatorSelectReturn(const PartialReduceLoweringContext& ctx,
                                 mlir::IRRewriter& rewriter) {
   const int64_t numInputs = ctx.sig.numInputs;
   mlir::Value pred = mapping.lookupOrDefault(terminator->getOperand(0));
+  // Guard `pred` with `!lhsIsInit && (rhsIsInit || pred)` for dense int/fp
+  // constant `initVals` so they act as a two sided identity in Stage 2.
+  namespace hlo = ::mlir::stablehlo;
+  if (numInputs > 0 && llvm::all_of(ctx.sig.initVals, [](mlir::Value initVal) {
+        mlir::Operation* def = initVal.getDefiningOp();
+        return llvm::isa_and_nonnull<mlir::sdy::ConstantOp, hlo::ConstantOp>(
+                   def) &&
+               llvm::isa<mlir::DenseIntElementsAttr, mlir::DenseFPElementsAttr>(
+                   def->getAttr("value"));
+      })) {
+    mlir::Value lhsIsInit;
+    mlir::Value rhsIsInit;
+    for (int64_t i = 0; i < numInputs; ++i) {
+      mlir::Operation* def = ctx.sig.initVals[i].getDefiningOp();
+      auto initAttr = llvm::cast<mlir::ElementsAttr>(def->getAttr("value"));
+      auto fpAttr = llvm::dyn_cast<mlir::DenseFPElementsAttr>(initAttr);
+      const bool isNaN = fpAttr && (*fpAttr.begin()).isNaN();
+      mlir::Value initConst =
+          isNaN ? mlir::Value()
+                : hlo::ConstantOp::create(
+                      rewriter, ctx.loc, def->getResult(0).getType(), initAttr);
+      auto andEqInit = [&](mlir::Value arg, mlir::Value acc) -> mlir::Value {
+        mlir::Value cmp = hlo::CompareOp::create(
+            rewriter, ctx.loc, arg, isNaN ? arg : initConst,
+            isNaN ? hlo::ComparisonDirection::NE
+                  : hlo::ComparisonDirection::EQ);
+        return acc ? hlo::AndOp::create(rewriter, ctx.loc, acc, cmp) : cmp;
+      };
+      lhsIsInit = andEqInit(reduceBlock.getArgument(i), lhsIsInit);
+      rhsIsInit = andEqInit(reduceBlock.getArgument(numInputs + i), rhsIsInit);
+    }
+    pred = hlo::AndOp::create(
+        rewriter, ctx.loc, hlo::NotOp::create(rewriter, ctx.loc, lhsIsInit),
+        hlo::OrOp::create(rewriter, ctx.loc, rhsIsInit, pred));
+  }
   llvm::SmallVector<mlir::Value> selectedVals;
   selectedVals.reserve(numInputs);
   for (int64_t i = 0; i < numInputs; ++i) {
     mlir::Value lhs = reduceBlock.getArgument(i);
     mlir::Value rhs = reduceBlock.getArgument(numInputs + i);
-    selectedVals.push_back(mlir::stablehlo::SelectOp::create(
+    selectedVals.push_back(hlo::SelectOp::create(
         rewriter, ctx.loc, lhs.getType(), pred, lhs, rhs));
   }
-  mlir::stablehlo::ReturnOp::create(rewriter, ctx.loc, selectedVals);
+  hlo::ReturnOp::create(rewriter, ctx.loc, selectedVals);
 }
 
 // Unpacks a `"combiner"` computation's `ctx.sig.numInputs` scalar return values
