@@ -22389,8 +22389,7 @@ ENTRY entry {
   EXPECT_NE(module->entry_computation()->root_instruction(), nullptr);
 }
 
-TEST_P(SpmdPartitioningTest,
-       ScatterUnevenUnsignedIndicesClearsIndicesAreSorted) {
+TEST_P(SpmdPartitioningTest, ScatterUnevenIndicesClearsIndicesAreSorted) {
   static constexpr std::tuple<absl::string_view, absl::string_view, bool,
                               PrimitiveType>
       kCases[] = {
@@ -22408,11 +22407,23 @@ add { %a = f32[] parameter(0)  %b = f32[] parameter(1)  ROOT %s = f32[] add(%a, 
            true, U32},
           {"s32_uneven", R"hlo(HloModule sorted_scatter_s32_uneven
 add { %a = f32[] parameter(0)  %b = f32[] parameter(1)  ROOT %s = f32[] add(%a, %b) }  ENTRY e { %op = f32[12,2] parameter(0), sharding={replicated}  %idx = s32[2,3,1] parameter(1), sharding={devices=[1,2,1]<=[2]}  %upd = f32[2,3,2] parameter(2), sharding={devices=[1,2,1]<=[2]}  ROOT %r = f32[12,2] scatter(%op, %idx, %upd), update_window_dims={2}, inserted_window_dims={0}, scatter_dims_to_operand_dims={0}, index_vector_dim=2, indices_are_sorted=true, to_apply=add, sharding={replicated} })hlo",
+           false, S32},
+          {"s16_uneven", R"hlo(HloModule sorted_scatter_s16_uneven
+add { %a = f32[] parameter(0)  %b = f32[] parameter(1)  ROOT %s = f32[] add(%a, %b) }  ENTRY e { %op = f32[12,2] parameter(0), sharding={replicated}  %idx = s16[2,3,1] parameter(1), sharding={devices=[1,2,1]<=[2]}  %upd = f32[2,3,2] parameter(2), sharding={devices=[1,2,1]<=[2]}  ROOT %r = f32[12,2] scatter(%op, %idx, %upd), update_window_dims={2}, inserted_window_dims={0}, scatter_dims_to_operand_dims={0}, index_vector_dim=2, indices_are_sorted=true, to_apply=add, sharding={replicated} })hlo",
+           false, S16},
+          {"s8_uneven", R"hlo(HloModule sorted_scatter_s8_uneven
+add { %a = f32[] parameter(0)  %b = f32[] parameter(1)  ROOT %s = f32[] add(%a, %b) }  ENTRY e { %op = f32[12,2] parameter(0), sharding={replicated}  %idx = s8[2,3,1] parameter(1), sharding={devices=[1,2,1]<=[2]}  %upd = f32[2,3,2] parameter(2), sharding={devices=[1,2,1]<=[2]}  ROOT %r = f32[12,2] scatter(%op, %idx, %upd), update_window_dims={2}, inserted_window_dims={0}, scatter_dims_to_operand_dims={0}, index_vector_dim=2, indices_are_sorted=true, to_apply=add, sharding={replicated} })hlo",
+           false, S8},
+          {"s32_even", R"hlo(HloModule sorted_scatter_s32_even
+add { %a = f32[] parameter(0)  %b = f32[] parameter(1)  ROOT %s = f32[] add(%a, %b) }  ENTRY e { %op = f32[12,2] parameter(0), sharding={replicated}  %idx = s32[2,4,1] parameter(1), sharding={devices=[1,2,1]<=[2]}  %upd = f32[2,4,2] parameter(2), sharding={devices=[1,2,1]<=[2]}  ROOT %r = f32[12,2] scatter(%op, %idx, %upd), update_window_dims={2}, inserted_window_dims={0}, scatter_dims_to_operand_dims={0}, index_vector_dim=2, indices_are_sorted=true, to_apply=add, sharding={replicated} })hlo",
            true, S32},
+          {"s32_uneven_1d", R"hlo(HloModule sorted_scatter_s32_uneven_1d
+add { %a = f32[] parameter(0)  %b = f32[] parameter(1)  ROOT %s = f32[] add(%a, %b) }  ENTRY e { %op = f32[12,2] parameter(0), sharding={replicated}  %idx = s32[3,1] parameter(1), sharding={devices=[2,1]<=[2]}  %upd = f32[3,2] parameter(2), sharding={devices=[2,1]<=[2]}  ROOT %r = f32[12,2] scatter(%op, %idx, %upd), update_window_dims={1}, inserted_window_dims={0}, scatter_dims_to_operand_dims={0}, index_vector_dim=1, indices_are_sorted=true, to_apply=add, sharding={replicated} })hlo",
+           false, S32},
           {"u8_widened_s64", R"hlo(HloModule sorted_scatter_u8_widened_s64
 add { %a = f32[] parameter(0)  %b = f32[] parameter(1)  ROOT %s = f32[] add(%a, %b) }  ENTRY e { %op = f32[300,2] parameter(0), sharding={replicated}  %idx = u8[2,3,1] parameter(1), sharding={devices=[1,2,1]<=[2]}  %upd = f32[2,3,2] parameter(2), sharding={devices=[1,2,1]<=[2]}  ROOT %r = f32[300,2] scatter(%op, %idx, %upd), update_window_dims={2}, inserted_window_dims={0}, scatter_dims_to_operand_dims={0}, index_vector_dim=2, indices_are_sorted=true, to_apply=add, sharding={replicated} })hlo",
-           true, S64},
-      };
+           false, S64},
+  };
   for (const auto& [name, hlo, expected_sorted, expected_type] : kCases) {
     for (bool resolve_conflicts : {false, true}) {
       SCOPED_TRACE(absl::StrCat(name, "_", resolve_conflicts));

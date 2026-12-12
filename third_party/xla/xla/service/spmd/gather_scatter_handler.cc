@@ -2260,24 +2260,20 @@ std::vector<decltype(PartitionScatter)*> ScatterPartitionMethodsOrderedByCost(
   return ordered_partition_methods;
 }
 
-// Clears `indices_are_sorted` when uneven padding on unsigned scatter indices
-// injects maximal unsigned sentinels ahead of valid local indices.
+// Clears `indices_are_sorted` when uneven padding on scatter indices injects
+// sentinel values (`-1` or maximal unsigned) that break lexicographical order
+// or split duplicate target indices across inner batch dimensions.
 bool IndicesStaySorted(const HloScatterInstruction* s, const Shape& sh) {
+  if (!s->indices_are_sorted()) {
+    return false;
+  }
   const Shape& orig = s->scatter_indices()->shape();
   for (int64_t i = 0; i < orig.dimensions().size(); ++i) {
     if (sh.dimensions(i) > 0 && orig.dimensions(i) % sh.dimensions(i) != 0) {
-      const HloInstruction* op = s->scatter_operands()[0];
-      const auto& d = s->scatter_dimension_numbers();
-      return s->indices_are_sorted() &&
-             (ShapeUtil::ElementIsSigned(orig) ||
-              (sh.element_type() == S64 &&
-               IndicesNeedWidenToS64(
-                   orig.element_type(), op->shape(),
-                   op->sharding_or_default(HloSharding::Replicate()),
-                   d.scatter_dims_to_operand_dims())));
+      return false;
     }
   }
-  return s->indices_are_sorted();
+  return true;
 }
 
 absl::StatusOr<HloInstruction*> PartitionScatter(
