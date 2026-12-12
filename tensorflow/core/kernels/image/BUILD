@@ -58,6 +58,14 @@ exports_files([
     "adjust_hue_op.h",
     "adjust_saturation_op.cc",
     "adjust_saturation_op.h",
+    "boundary_pad_op.cc",
+    "boundary_pad_op.h",
+    "boundary_pad_op_cpu_impl.h",
+    "boundary_pad_op_cpu_impl_1.cc",
+    "boundary_pad_op_cpu_impl_2.cc",
+    "boundary_pad_op_cpu_impl_3.cc",
+    "boundary_pad_op_cpu_impl_4.cc",
+    "boundary_pad_op_cpu_impl_5.cc",
     "crop_and_resize_op.cc",
     "crop_and_resize_op.h",
     "colorspace_op.cc",
@@ -118,6 +126,7 @@ cc_library(
         ":adjust_hue_op",
         ":adjust_saturation_op",
         ":attention_ops",
+        ":boundary_pad_op",
         ":colorspace_op",
         ":crop_and_resize_op",
         ":decode_image_op",
@@ -428,12 +437,23 @@ tf_kernel_library(
     ],
 )
 
+tf_kernel_library(
+    name = "boundary_pad_op",
+    prefix = "boundary_pad_op",
+    deps = IMAGE_DEPS + [
+        "@com_google_absl//absl/log:check",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/strings",
+    ],
+)
+
 # Tests ------------------------
 
 tf_cc_tests(
     name = "bonus_tests",
     srcs = [
         "adjust_contrast_op_test.cc",
+        "boundary_pad_op_test.cc",
         "colorspace_op_test.cc",
         "crop_and_resize_op_test.cc",
         "mirror_pad_op_test.cc",
@@ -447,6 +467,7 @@ tf_cc_tests(
         "//conditions:default": [],
     }),
     deps = [
+        ":boundary_pad_op",
         ":image",
         ":mirror_pad_op",
         ":sampling_kernels",
