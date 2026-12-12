@@ -329,6 +329,26 @@ func.func @QuantizeConcat(tensor<1x2xf32>, tensor<1x2xf32>) -> tensor<2x2x!quant
 
 // -----
 
+// CHECK-LABEL: QuantizeConcatInt16
+func.func @QuantizeConcatInt16(%arg0: tensor<1x2xf32>, %arg1: tensor<1x2xf32>) -> tensor<2x2xf32> {
+  %0 = "tfl.quantize"(%arg0) {qtype = tensor<1x2x!quant.uniform<i16:f32, 1.000000e-01>>} : (tensor<1x2xf32>) -> tensor<1x2x!quant.uniform<i16:f32, 1.000000e-01>>
+  %1 = "tfl.dequantize"(%0) : (tensor<1x2x!quant.uniform<i16:f32, 1.000000e-01>>) -> tensor<1x2xf32>
+  %2 = "tfl.quantize"(%arg1) {qtype = tensor<1x2x!quant.uniform<i16:f32, 1.000000e-01>>} : (tensor<1x2xf32>) -> tensor<1x2x!quant.uniform<i16:f32, 1.000000e-01>>
+  %3 = "tfl.dequantize"(%2) : (tensor<1x2x!quant.uniform<i16:f32, 1.000000e-01>>) -> tensor<1x2xf32>
+  %4 = "tfl.concatenation"(%1, %3) {axis = 0 : i32, fused_activation_function = "NONE"} : (tensor<1x2xf32>, tensor<1x2xf32>) -> tensor<2x2xf32>
+  %5 = "tfl.quantize"(%4) {qtype = tensor<2x2x!quant.uniform<i16:f32, 1.000000e-01>>} : (tensor<2x2xf32>) -> tensor<2x2x!quant.uniform<i16:f32, 1.000000e-01>>
+  %6 = "tfl.dequantize"(%5) : (tensor<2x2x!quant.uniform<i16:f32, 1.000000e-01>>) -> tensor<2x2xf32>
+  func.return %6 : tensor<2x2xf32>
+
+// CHECK: %[[q0:.*]] = "tfl.quantize"(%arg0) <{qtype = tensor<1x2x!quant.uniform<i16:f32, 1.000000e-01>>}>
+// CHECK: %[[q1:.*]] = "tfl.quantize"(%arg1) <{qtype = tensor<1x2x!quant.uniform<i16:f32, 1.000000e-01>>}>
+// CHECK: %[[cc:.*]] = "tfl.concatenation"(%[[q0]], %[[q1]]) <{axis = 0 : i32, fused_activation_function = "NONE"}> : (tensor<1x2x!quant.uniform<i16:f32, 1.000000e-01>>, tensor<1x2x!quant.uniform<i16:f32, 1.000000e-01>>) -> tensor<2x2x!quant.uniform<i16:f32, 1.000000e-01>>
+// CHECK: %[[dq:.*]] = "tfl.dequantize"(%[[cc]]) : (tensor<2x2x!quant.uniform<i16:f32, 1.000000e-01>>) -> tensor<2x2xf32>
+// CHECK: return %[[dq]] : tensor<2x2xf32>
+}
+
+// -----
+
 // CHECK-LABEL: QuantizeConcatRequantize
 func.func @QuantizeConcatRequantize(tensor<1x2x!quant.uniform<i8:f32, 2.0:128>>, tensor<1x2xf32>) -> tensor<2x2x!quant.uniform<i8:f32, 0.1:128>> {
 ^bb0(%arg0: tensor<1x2x!quant.uniform<i8:f32, 2.0:128>>, %arg1: tensor<1x2xf32>):
