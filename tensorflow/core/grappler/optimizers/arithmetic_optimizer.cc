@@ -2409,11 +2409,13 @@ class FoldTransposeIntoMatMul : public ArithmeticOptimizerStage {
   ~FoldTransposeIntoMatMul() override = default;
 
   bool IsSupported(const NodeDef* node) const override {
-    return IsAnyMatMul(*node) && !IsInPreserveSet(*node);
+    return IsAnyMatMul(*node) && HasValidMatMulInputs(*node) &&
+           !IsInPreserveSet(*node);
   }
 
   absl::Status TrySimplify(NodeDef* node,
                            std::string* simplified_node_name) override {
+    if (!HasValidMatMulInputs(*node)) return absl::OkStatus();
     const NodeScopeAndName matmul = ParseNodeScopeAndName(node->name());
     const std::string optimized_node_name = OptimizedNodeName(matmul);
     if (ctx().node_map->NodeExists(optimized_node_name))
@@ -2494,13 +2496,44 @@ class FoldTransposeIntoMatMul : public ArithmeticOptimizerStage {
     return perm[n - 1] == n - 2 && perm[n - 2] == n - 1;
   }
 
+  // True if `node` has exactly `regular` leading non-control inputs, optionally
+  // followed only by trailing control inputs.
+  static bool HasExactRegularInputs(const NodeDef& node, int regular) {
+    return NumNonControlInputs(node) == regular &&
+           NumControlInputs(node) == node.input_size() - regular;
+  }
+
+  // True if `node` has the leading non-control inputs required by its MatMul op
+  // definition (2 for MatMul, SparseMatMul, BatchMatMul and BatchMatMulV2; 6
+  // for QuantizedMatMul; and at least 2 for QuantizedMatMulV2), optionally
+  // followed only by trailing control inputs.
+  static bool HasValidMatMulInputs(const NodeDef& node) {
+    if (node.op() == "QuantizedMatMul") {
+      return HasExactRegularInputs(node, 6);
+    }
+    if (node.op() == "QuantizedMatMulV2") {
+      const int num_regular = NumNonControlInputs(node);
+      return num_regular >= 2 &&
+             num_regular + NumControlInputs(node) == node.input_size();
+    }
+    return HasExactRegularInputs(node, 2);
+  }
+
   bool IsInnerMatrixTransposeNode(const NodeDef& transpose_node,
                                   const NodeMap* node_map) {
-    if (transpose_node.op() != "Transpose" &&
-        transpose_node.op() != "ConjugateTranspose") {
+    if (node_map == nullptr || (transpose_node.op() != "Transpose" &&
+                                transpose_node.op() != "ConjugateTranspose")) {
+      return false;
+    }
+    // Transpose and ConjugateTranspose take two regular inputs (data and
+    // permutation), optionally followed only by trailing control inputs.
+    if (!HasExactRegularInputs(transpose_node, 2)) {
       return false;
     }
     const NodeDef* perm_node = node_map->GetNode(transpose_node.input(1));
+    if (perm_node == nullptr) {
+      return false;
+    }
     std::vector<int> perm32;
     if (ValuesFromConstNode(*perm_node, &perm32)) {
       return IsInnerMatrixTranspose(perm32);
