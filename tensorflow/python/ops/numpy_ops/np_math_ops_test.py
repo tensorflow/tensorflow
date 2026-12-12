@@ -96,6 +96,14 @@ class MathTest(test.TestCase, parameterized.TestCase):
     return self._testBinaryOp(
         np_math_ops.dot, np.dot, 'dot', extra_operands=extra_operands)
 
+  def testDotHalfPrecision(self):
+    # NumPy accumulates float16 dot products in float32 and narrows once.
+    # b comes from a fresh RandomState(0), so it equals a's first row and the
+    # first entry (~O(1000)) exposes the half-precision accumulation error.
+    a = np.random.RandomState(0).normal(size=(200, 1000)).astype(np.float16)
+    b = np.random.RandomState(0).normal(size=(1000,)).astype(np.float16)
+    self.assertAllClose(np_math_ops.dot(a, b), np.dot(a, b), rtol=2e-3, atol=0.)
+
   def testMinimum(self):
     # The numpy version has strange result type when promotion happens,
     # so set check_promotion_result_type to False.

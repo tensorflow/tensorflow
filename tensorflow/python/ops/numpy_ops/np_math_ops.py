@@ -70,18 +70,28 @@ _SIGN_BITCAST_DTYPES = {
 @np_utils.np_doc_only('dot')
 def dot(a, b):  # pylint: disable=missing-docstring
   def f(a, b):  # pylint: disable=missing-docstring
-    return np_utils.cond(
-        np_utils.logical_or(
-            math_ops.equal(array_ops.rank(a), 0),
-            math_ops.equal(array_ops.rank(b), 0),
-        ),
-        lambda: a * b,
-        lambda: np_utils.cond(  # pylint: disable=g-long-lambda
-            math_ops.equal(array_ops.rank(b), 1),
-            lambda: math_ops.tensordot(a, b, axes=[[-1], [-1]]),
-            lambda: math_ops.tensordot(a, b, axes=[[-1], [-2]]),
-        ),
-    )
+    def dot_inner(a, b):
+      return np_utils.cond(
+          np_utils.logical_or(
+              math_ops.equal(array_ops.rank(a), 0),
+              math_ops.equal(array_ops.rank(b), 0),
+          ),
+          lambda: a * b,
+          lambda: np_utils.cond(  # pylint: disable=g-long-lambda
+              math_ops.equal(array_ops.rank(b), 1),
+              lambda: math_ops.tensordot(a, b, axes=[[-1], [-1]]),
+              lambda: math_ops.tensordot(a, b, axes=[[-1], [-2]]),
+          ),
+      )
+
+    if a.dtype in (dtypes.float16, dtypes.bfloat16):
+      # NumPy accumulates half-precision dot products in float32 and narrows
+      # the result once; contract in float32 and cast back to the input dtype.
+      result = dot_inner(
+          math_ops.cast(a, dtypes.float32), math_ops.cast(b, dtypes.float32)
+      )
+      return math_ops.cast(result, a.dtype)
+    return dot_inner(a, b)
 
   return _bin_op(f, a, b)
 
