@@ -81,6 +81,19 @@ class DataServiceOpsTest(
     with self.assertRaisesRegex(ValueError, "Invalid `compression` argument"):
       self.make_distributed_range_dataset(10, cluster, compression="foo")
 
+  @combinations.generate(test_base.default_test_combinations())
+  def testDistributeMismatchedConsumerArgs(self):
+    cluster = self.make_test_cluster(num_workers=1)
+    msg = "Must either set both `consumer_index` and `num_consumers`"
+    with self.assertRaisesRegex(ValueError, msg):
+      self.make_distributed_range_dataset(
+          10, cluster, job_name="test", consumer_index=0
+      )
+    with self.assertRaisesRegex(ValueError, msg):
+      self.make_distributed_range_dataset(
+          10, cluster, job_name="test", num_consumers=2
+      )
+
   @combinations.generate(test_base.eager_only_combinations())
   def testDistributeSparse(self):
     cluster = self.make_test_cluster(num_workers=1)
