@@ -251,9 +251,11 @@ StatusOr<llvm::DenseMap<int, Layout>> UnpackSPMDExpander::ComputeLayoutBackward(
 
 namespace {
 
-absl::Status VerifyPaddedDimensionNotSharded(const Layout& layout,
-                                             mlir::Value pad_input,
-                                             mlir::Value pad_output) {
+enum class InputShapeSpace { kGlobal, kLocal };
+
+absl::Status VerifyPaddedDimensionNotSharded(
+    const Layout& layout, mlir::Value pad_input, mlir::Value pad_output,
+    InputShapeSpace input_shape_space) {
   auto input_type = mlir::dyn_cast<mlir::RankedTensorType>(pad_input.getType());
   auto output_type =
       mlir::dyn_cast<mlir::RankedTensorType>(pad_output.getType());
@@ -261,16 +263,33 @@ absl::Status VerifyPaddedDimensionNotSharded(const Layout& layout,
     return absl::InvalidArgumentError(
         "pad op input/output should have statically known shape for SPMD.");
 
-  const auto input_shape = input_type.getShape();
-  const auto output_shape = input_type.getShape();
+  const llvm::ArrayRef<int64_t> input_shape = input_type.getShape();
+  const llvm::ArrayRef<int64_t> output_shape = output_type.getShape();
+  if (input_shape.size() != layout.rank() ||
+      output_shape.size() != layout.rank()) {
+    return absl::InvalidArgumentError(
+        "pad op input/output rank must match layout rank for SPMD.");
+  }
   for (int index = 0; index < layout.rank(); ++index) {
-    const int input_shape_for_dim = input_shape[index];
-    const int output_shape_for_dim = output_shape[index];
-    if ((input_shape_for_dim == -1 || output_shape_for_dim == -1 ||
-         output_shape_for_dim != input_shape_for_dim) &&
-        layout.num_shards_for_dim(index) > 1) {
-      return absl::InvalidArgumentError(
-          "Padding over sharded dimension is not allowed.");
+    const int num_shards = layout.num_shards_for_dim(index);
+    if (num_shards <= 1) {
+      continue;
+    }
+    const int64_t input_shape_for_dim = input_shape[index];
+    const int64_t output_shape_for_dim = output_shape[index];
+    const bool has_dynamic_dim = IsDynamicSize(input_shape_for_dim) ||
+                                 IsDynamicSize(output_shape_for_dim);
+    const bool dim_mismatch =
+        !has_dynamic_dim &&
+        (input_shape_space == InputShapeSpace::kLocal
+             ? (output_shape_for_dim % num_shards != 0 ||
+                output_shape_for_dim / num_shards != input_shape_for_dim)
+             : (output_shape_for_dim != input_shape_for_dim));
+    if (has_dynamic_dim || dim_mismatch) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          "Padding over sharded dimension is not allowed. Dimension ", index,
+          " has input size ", input_shape_for_dim, ", output size ",
+          output_shape_for_dim, ", and num_shards ", num_shards, "."));
     }
   }
   return absl::OkStatus();
@@ -292,8 +311,8 @@ StatusOr<mlir::Operation*> PadSPMDExpander::ExpandOp(mlir::Operation* op) {
         "pad op with input layout different from op output layout is not yet "
         "supported.");
 
-  TF_RETURN_IF_ERROR(
-      VerifyPaddedDimensionNotSharded(*op_layout, pad_input, pad_output));
+  TF_RETURN_IF_ERROR(VerifyPaddedDimensionNotSharded(
+      *op_layout, pad_input, pad_output, InputShapeSpace::kLocal));
   return InferSPMDExpandedLocalShape(op);
 }
 
@@ -315,8 +334,8 @@ StatusOr<llvm::DenseMap<int, Layout>> PadSPMDExpander::ComputeLayoutForward(
     pad_input = pad_op.getInput();
   }
 
-  TF_RETURN_IF_ERROR(
-      VerifyPaddedDimensionNotSharded(input_layout, pad_input, pad_output));
+  TF_RETURN_IF_ERROR(VerifyPaddedDimensionNotSharded(
+      input_layout, pad_input, pad_output, InputShapeSpace::kGlobal));
   return llvm::DenseMap<int, Layout>({{0, input_layout}});
 }
 
@@ -343,8 +362,8 @@ StatusOr<llvm::DenseMap<int, Layout>> PadSPMDExpander::ComputeLayoutBackward(
 
   if (output_layouts.find(0) != output_layouts.end()) {
     const Layout output_layout = output_layouts.lookup(0);
-    TF_RETURN_IF_ERROR(
-        VerifyPaddedDimensionNotSharded(output_layout, pad_input, pad_output));
+    TF_RETURN_IF_ERROR(VerifyPaddedDimensionNotSharded(
+        output_layout, pad_input, pad_output, InputShapeSpace::kGlobal));
     // `input` operand
     input_layouts[0] = output_layout;
   }

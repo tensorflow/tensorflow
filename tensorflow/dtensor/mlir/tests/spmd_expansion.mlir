@@ -850,3 +850,73 @@ func.func @main(
   func.return
 }
 }
+
+// -----
+
+// Check that padding over a sharded dimension is rejected.
+module @test_spmd_error_on_pad_sharded_dim {
+func.func @main(
+  %arg0: tensor<4x4xf32> {tf._layout = "sharding_specs:x,unsharded, mesh:CPU|x=2,y=2|*CPU"},
+  %arg1: tensor<2x2xi32> {tf._layout = "sharding_specs:unsharded,unsharded, mesh:CPU|x=2,y=2|*CPU"}
+) -> (tensor<6x4xf32>) {
+  %0 = "tf_device.cluster"() ({
+    %1 = "tf.DTensorLayout"(%arg0) {global_shape = #tf_type.shape<4x4>, layout = #dtensor.layout<sharding_specs:x,unsharded, mesh:CPU|x=2,y=2|*CPU>} : (tensor<4x4xf32>) -> tensor<4x4xf32>
+    %2 = "tf.DTensorLayout"(%arg1) {global_shape = #tf_type.shape<2x2>, layout = #dtensor.layout<sharding_specs:unsharded,unsharded, mesh:CPU|x=2,y=2|*CPU>} : (tensor<2x2xi32>) -> tensor<2x2xi32>
+    // expected-error @+1 {{Padding over sharded dimension is not allowed.}}
+    %3 = "tf.Pad"(%1, %2) {_layout = ["sharding_specs:x,unsharded, mesh:CPU|x=2,y=2|*CPU"]} : (tensor<4x4xf32>, tensor<2x2xi32>) -> tensor<6x4xf32>
+    %4 = "tf.DTensorLayout"(%3) {global_shape = #tf_type.shape<6x4>, layout = #dtensor.layout<sharding_specs:x,unsharded, mesh:CPU|x=2,y=2|*CPU>} : (tensor<6x4xf32>) -> tensor<6x4xf32>
+    tf_device.return %4 : tensor<6x4xf32>
+  }) {_mesh = "CPU|x=2,y=2|*CPU"} : () -> (tensor<6x4xf32>)
+  return %0 : tensor<6x4xf32>
+}
+}
+
+// -----
+
+// Check that padding over a dynamic sharded dimension is rejected.
+module @test_spmd_error_on_pad_dynamic_sharded_dim {
+func.func @main(
+  %arg0: tensor<?x4xf32> {tf._layout = "sharding_specs:x,unsharded, mesh:CPU|x=2,y=2|*CPU"},
+  %arg1: tensor<2x2xi32> {tf._layout = "sharding_specs:unsharded,unsharded, mesh:CPU|x=2,y=2|*CPU"}
+) -> (tensor<?x4xf32>) {
+  %0 = "tf_device.cluster"() ({
+    %1 = "tf.DTensorLayout"(%arg0) {global_shape = #tf_type.shape<?x4>, layout = #dtensor.layout<sharding_specs:x,unsharded, mesh:CPU|x=2,y=2|*CPU>} : (tensor<?x4xf32>) -> tensor<?x4xf32>
+    %2 = "tf.DTensorLayout"(%arg1) {global_shape = #tf_type.shape<2x2>, layout = #dtensor.layout<sharding_specs:unsharded,unsharded, mesh:CPU|x=2,y=2|*CPU>} : (tensor<2x2xi32>) -> tensor<2x2xi32>
+    // expected-error @+1 {{Padding over sharded dimension is not allowed.}}
+    %3 = "tf.Pad"(%1, %2) {_layout = ["sharding_specs:x,unsharded, mesh:CPU|x=2,y=2|*CPU"]} : (tensor<?x4xf32>, tensor<2x2xi32>) -> tensor<?x4xf32>
+    %4 = "tf.DTensorLayout"(%3) {global_shape = #tf_type.shape<?x4>, layout = #dtensor.layout<sharding_specs:x,unsharded, mesh:CPU|x=2,y=2|*CPU>} : (tensor<?x4xf32>) -> tensor<?x4xf32>
+    tf_device.return %4 : tensor<?x4xf32>
+  }) {_mesh = "CPU|x=2,y=2|*CPU"} : () -> (tensor<?x4xf32>)
+  return %0 : tensor<?x4xf32>
+}
+}
+
+// -----
+
+// Check that padding an unsharded dimension of a sharded tensor succeeds and
+// produces the expected local sharded shape.
+// CHECK-LABEL: module @test_spmd_pad_unsharded_dim
+module @test_spmd_pad_unsharded_dim {
+// CHECK: func @main
+func.func @main(
+  %arg0: tensor<4x4xf32> {tf._global_shape = #tf_type.shape<4x4>, tf._layout = "sharding_specs:x,unsharded, mesh:CPU|x=2,y=2|*CPU"}
+) -> (tensor<4x6xf32>) {
+  // CHECK:   "tf_device.cluster"
+  // CHECK:     %[[PADDINGS:.*]] = "tf.Const"()
+  // CHECK:     "tf.Pad"(%arg0, %[[PADDINGS]])
+  // CHECK-SAME: _global_shape = [#tf_type.shape<4x6>]
+  // CHECK-SAME: _layout = ["sharding_specs:x,unsharded, mesh:CPU|x=2,y=2|
+  // CHECK-SAME: (tensor<2x4xf32>, tensor<2x2xi32>) -> tensor<2x6xf32>
+  // CHECK:     tf_device.return
+  // CHECK-SAME: : tensor<2x6xf32>
+  %0 = "tf_device.cluster"() ({
+    %paddings = "tf.Const"() {_global_shape = [#tf_type.shape<2x2>], value = dense<[[0, 0], [1, 1]]> : tensor<2x2xi32>} : () -> tensor<2x2xi32>
+    %1 = "tf.DTensorLayout"(%arg0) {global_shape = #tf_type.shape<4x4>, layout = #dtensor.layout<sharding_specs:x,unsharded, mesh:CPU|x=2,y=2|*CPU>} : (tensor<4x4xf32>) -> tensor<4x4xf32>
+    %2 = "tf.DTensorLayout"(%paddings) {global_shape = #tf_type.shape<2x2>, layout = #dtensor.layout<sharding_specs:unsharded,unsharded, mesh:CPU|x=2,y=2|*CPU>} : (tensor<2x2xi32>) -> tensor<2x2xi32>
+    %3 = "tf.Pad"(%1, %2) {_layout = ["sharding_specs:x,unsharded, mesh:CPU|x=2,y=2|*CPU"]} : (tensor<4x4xf32>, tensor<2x2xi32>) -> tensor<4x6xf32>
+    %4 = "tf.DTensorLayout"(%3) {global_shape = #tf_type.shape<4x6>, layout = #dtensor.layout<sharding_specs:x,unsharded, mesh:CPU|x=2,y=2|*CPU>} : (tensor<4x6xf32>) -> tensor<4x6xf32>
+    tf_device.return %4 : tensor<4x6xf32>
+  }) {_mesh = "CPU|x=2,y=2|*CPU"} : () -> (tensor<4x6xf32>)
+  return %0 : tensor<4x6xf32>
+}
+}
