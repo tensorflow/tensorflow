@@ -17,6 +17,7 @@ limitations under the License.
 #include "tensorflow/core/kernels/pooling_ops_3d.h"
 
 #include <array>
+#include <limits>
 
 #include "Eigen/Core"  // from @eigen_archive
 #include "unsupported/Eigen/CXX11/Tensor"  // from @eigen_archive
@@ -906,6 +907,27 @@ struct LaunchMaxPooling3dGradGradOp<GPUDevice, T> {
                      const Tensor& tensor_in, const Tensor& tensor_out,
                      const Tensor& tensor_top_diff,
                      Tensor* tensor_bottom_diff) {
+    // Guard 1: GPU kernel launch count is computed as int; reject overflow.
+    const int64_t num_kernels =
+        static_cast<int64_t>(params.tensor_in_batch) * params.depth *
+        params.out_plane * params.out_height * params.out_width;
+    OP_REQUIRES(
+        context, num_kernels <= std::numeric_limits<int32_t>::max(),
+        absl::InvalidArgumentError(absl::StrCat(
+            "MaxPool3DGradGrad GPU: pooled output element count (", num_kernels,
+            ") exceeds int32 limit for GPU kernel launch.")));
+
+    // Guard 2: Per-batch-element pointer offset is computed as int inside the
+    // GPU kernel; a product > INT32_MAX wraps and causes an OOB GPU read.
+    const int64_t in_total =
+        static_cast<int64_t>(params.tensor_in_batch) * params.depth *
+        params.tensor_in_planes * params.tensor_in_rows * params.tensor_in_cols;
+    OP_REQUIRES(
+        context, in_total <= std::numeric_limits<int32_t>::max(),
+        absl::InvalidArgumentError(absl::StrCat(
+            "MaxPool3DGradGrad GPU: input element count (", in_total,
+            ") exceeds int32 limit for GPU kernel index arithmetic.")));
+
     bool status = functor::MaxPool3dGradBackward<T>()(
         params.data_format, tensor_in.flat<T>().data(),
         tensor_out.flat<T>().data(), params.tensor_in_batch, params.out_plane,
