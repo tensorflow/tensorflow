@@ -1592,36 +1592,16 @@ diff --git b/python/test/BUILD b/python/test/BUILD
 new file mode 100644
 --- /dev/null
 +++ b/python/test/BUILD
-@@ -0,0 +1,386 @@
-+load("//third_party/py/pytest:pytest_defs.bzl", "pytest_multi_tests", "pytest_test")
+@@ -0,0 +1,224 @@
++load("//third_party/py/pytest:pytest_defs.bzl", "pytest_test")
++load(
++    "//third_party/py/triton/google:triton_test.bzl",
++    "triton_pytest_multi_tests",
++    "triton_pytest_test",
++)
 +
 +package(
 +    default_applicable_licenses = ["@triton//:license"],
-+)
-+
-+_requires_gpu_sm80 = [
-+    "config-cuda-only",
-+    "requires-gpu-sm80",
-+]
-+
-+_requires_gpu_sm90 = [
-+    "config-cuda-only",
-+    "requires-gpu-sm90",
-+]
-+
-+_requires_gpu_sm100 = [
-+    "config-cuda-only",
-+    "requires-gpu-sm100-only",
-+]
-+
-+_requires_gpu_sm100_full = [
-+    "config-cuda-only",
-+    "requires-gpu-sm100-full-only",
-+]
-+
-+_requires_config_cuda = select(
-+    {"@rules_cuda//cuda:is_enabled": []},
-+    no_match_error = "Requires --config=cuda",
 +)
 +
 +_conftest = [
@@ -1649,7 +1629,7 @@ new file mode 100644
 +
 +_asan_needs_extra_link_memory = select({
 +    "//tools/cpp:asan_build": {"cpp_link.mem": "20g"},
-+    "//conditions:default": None,
++    "//conditions:default": {},
 +})
 +
 +DEVICELESS_TARGETS = [
@@ -1704,101 +1684,85 @@ new file mode 100644
 +
 +test_suite(
 +    name = "a100_tests",
++    tags = ["manual"],
 +    tests = [
-+        ":ampere",
++        ":b200_full_gpu_tests_a100",
 +        ":unit/language/test_core_a100",
 +        ":unit/runtime/test_cache_determinism_a100",
 +        ":unit/runtime/test_driver_a100",
++        ":unit_tests_a100",
 +    ],
 +)
 +
 +test_suite(
 +    name = "h100_tests",
++    tags = ["manual"],
 +    tests = [
-+        ":hopper",
++        ":b200_full_gpu_tests_h100",
 +        ":unit/language/test_core_h100",
 +        ":unit/runtime/test_cache_determinism_h100",
 +        ":unit/runtime/test_driver_h100",
 +        ":unit/runtime/test_peer_access_h100_x2",
++        ":unit_tests_h100",
 +    ],
 +)
 +
 +test_suite(
 +    name = "b200_tests",
++    tags = ["manual"],
 +    tests = [
-+        ":blackwell",
-+        ":blackwell_full",
++        ":b200_full_gpu_tests_b200",
 +        ":unit/language/test_core_b200",
 +        ":unit/runtime/test_cache_determinism_b200",
 +        ":unit/runtime/test_driver_b200",
 +        ":unit/runtime/test_peer_access_b200_x2",
++        ":unit_tests_b200",
 +    ],
 +)
 +
-+# Runs all python tests on A100.
-+pytest_multi_tests(
-+    name = "ampere",
++# Runs all python tests across supported GPUs.
++triton_pytest_multi_tests(
++    name = "unit_tests",
 +    size = "large",
 +    srcs = _multi_test_srcs,
 +    exec_properties = _asan_needs_extra_link_memory,
 +    g3_multiprocessing = True,
-+    name_suffix = "_a100",
 +    shard_count = 10,
-+    tags = _requires_gpu_sm80,
-+    target_compatible_with = _requires_config_cuda,
 +    tests = glob(
 +        include = ["**/test_*.py"],
-+        exclude = EXCLUDE_TESTS,
++        exclude = EXCLUDE_TESTS + B200_FULL_GPU_ONLY_TESTS,
 +    ),
 +    deps = _multi_test_deps,
 +)
 +
-+# Runs all python tests on H100.
-+pytest_multi_tests(
-+    name = "hopper",
++# Tests that require a non-MIG full GPU on B200.
++triton_pytest_multi_tests(
++    name = "b200_full_gpu_tests",
 +    size = "large",
 +    srcs = _multi_test_srcs,
 +    exec_properties = _asan_needs_extra_link_memory,
 +    g3_multiprocessing = True,
-+    name_suffix = "_h100",
++    gpu_platform_overrides = {"b200": "b200_full"},
 +    shard_count = 10,
-+    tags = _requires_gpu_sm90,
-+    target_compatible_with = _requires_config_cuda,
 +    tests = glob(
-+        include = ["**/test_*.py"],
-+        exclude = EXCLUDE_TESTS,
++        include = B200_FULL_GPU_ONLY_TESTS,
 +    ),
 +    deps = _multi_test_deps,
 +)
 +
-+# Shard test_core more on H100, as it is otherwise very slow to run.
-+pytest_test(
-+    name = "unit/language/test_core_h100",
++# Shard test_core more, as it is otherwise very slow to run.
++triton_pytest_test(
++    name = "unit/language/test_core",
 +    size = "large",
 +    srcs = _conftest,
 +    exec_properties = _asan_needs_extra_link_memory,
 +    shard_count = 40,
-+    tags = _requires_gpu_sm90,
-+    target_compatible_with = _requires_config_cuda,
 +    tests = ["unit/language/test_core.py"],
 +    deps = _torch_triton_deps,
 +)
 +
-+# Shard test_core more on A100, as it is otherwise very slow to run.
-+pytest_test(
-+    name = "unit/language/test_core_a100",
-+    size = "large",
-+    srcs = _conftest,
-+    exec_properties = _asan_needs_extra_link_memory,
-+    shard_count = 40,
-+    tags = _requires_gpu_sm80,
-+    target_compatible_with = _requires_config_cuda,
-+    tests = ["unit/language/test_core.py"],
-+    deps = _torch_triton_deps,
-+)
-+
-+pytest_test(
-+    name = "unit/runtime/test_driver_a100",
++triton_pytest_test(
++    name = "unit/runtime/test_driver",
 +    size = "large",
 +    srcs = _conftest,
 +    exec_properties = _asan_needs_extra_link_memory,
@@ -1806,74 +1770,16 @@ new file mode 100644
 +    # Some of the test cases does not use the device and thus suite fails with go/forge-accel-or-fail.
 +    # We run it as a single shard to avoid this.
 +    shard_count = 1,
-+    tags = _requires_gpu_sm80,
-+    target_compatible_with = _requires_config_cuda,
 +    tests = ["unit/runtime/test_driver.py"],
 +    deps = _torch_triton_deps,
 +)
 +
-+pytest_test(
-+    name = "unit/runtime/test_driver_h100",
-+    size = "large",
-+    srcs = _conftest,
-+    exec_properties = _asan_needs_extra_link_memory,
-+    g3_multiprocessing = True,
-+    # Some of the test cases does not use the device and thus suite fails with go/forge-accel-or-fail.
-+    # We run it as a single shard to avoid this.
-+    shard_count = 1,
-+    tags = _requires_gpu_sm90,
-+    target_compatible_with = _requires_config_cuda,
-+    tests = ["unit/runtime/test_driver.py"],
-+    deps = _torch_triton_deps,
-+)
-+
-+pytest_test(
-+    name = "unit/runtime/test_driver_b200",
-+    size = "large",
-+    srcs = _conftest,
-+    exec_properties = _asan_needs_extra_link_memory,
-+    g3_multiprocessing = True,
-+    # Some of the test cases does not use the device and thus suite fails with go/forge-accel-or-fail.
-+    # We run it as a single shard to avoid this.
-+    shard_count = 1,
-+    tags = _requires_gpu_sm100,
-+    target_compatible_with = _requires_config_cuda,
-+    tests = ["unit/runtime/test_driver.py"],
-+    deps = _torch_triton_deps,
-+)
-+
-+pytest_test(
-+    name = "unit/runtime/test_cache_determinism_a100",
++triton_pytest_test(
++    name = "unit/runtime/test_cache_determinism",
 +    size = "large",
 +    srcs = _conftest,
 +    exec_properties = _asan_needs_extra_link_memory,
 +    shard_count = 1,
-+    tags = _requires_gpu_sm80,
-+    target_compatible_with = _requires_config_cuda,
-+    tests = ["unit/runtime/test_cache_determinism.py"],
-+    deps = _torch_triton_deps,
-+)
-+
-+pytest_test(
-+    name = "unit/runtime/test_cache_determinism_h100",
-+    size = "large",
-+    srcs = _conftest,
-+    exec_properties = _asan_needs_extra_link_memory,
-+    shard_count = 1,
-+    tags = _requires_gpu_sm90,
-+    target_compatible_with = _requires_config_cuda,
-+    tests = ["unit/runtime/test_cache_determinism.py"],
-+    deps = _torch_triton_deps,
-+)
-+
-+pytest_test(
-+    name = "unit/runtime/test_cache_determinism_b200",
-+    size = "large",
-+    srcs = _conftest,
-+    exec_properties = _asan_needs_extra_link_memory,
-+    shard_count = 1,
-+    tags = _requires_gpu_sm100,
-+    target_compatible_with = _requires_config_cuda,
 +    tests = ["unit/runtime/test_cache_determinism.py"],
 +    deps = _torch_triton_deps,
 +)
@@ -1890,84 +1796,16 @@ new file mode 100644
 +    ] + _torch_triton_deps,
 +)
 +
-+# Runs all python tests on B200.
-+pytest_multi_tests(
-+    name = "blackwell",
-+    size = "large",
-+    srcs = _multi_test_srcs,
-+    exec_properties = _asan_needs_extra_link_memory,
-+    g3_multiprocessing = True,
-+    name_suffix = "_b200",
-+    shard_count = 10,
-+    tags = _requires_gpu_sm100,
-+    target_compatible_with = _requires_config_cuda,
-+    tests = glob(
-+        include = ["**/test_*.py"],
-+        exclude = EXCLUDE_TESTS + B200_FULL_GPU_ONLY_TESTS,
-+    ),
-+    deps = _multi_test_deps,
-+)
-+
-+pytest_multi_tests(
-+    name = "blackwell_full",
-+    size = "large",
-+    srcs = _conftest + [
-+        "gsan/test_gsan.py",
-+        "gsan/test_gsan_failures.py",
-+        "unit/language/test_core.py",
-+        "unit/language/test_mxfp.py",
-+    ],
-+    exec_properties = _asan_needs_extra_link_memory,
-+    g3_multiprocessing = True,
-+    name_suffix = "_b200",
-+    shard_count = 10,
-+    tags = _requires_gpu_sm100_full,
-+    target_compatible_with = _requires_config_cuda,
-+    tests = glob(
-+        include = B200_FULL_GPU_ONLY_TESTS,
-+    ),
-+    deps = _torch_triton_deps,
-+)
-+
-+# Shard test_core more on B200, as it is otherwise very slow to run.
-+pytest_test(
-+    name = "unit/language/test_core_b200",
-+    size = "large",
-+    srcs = _conftest,
-+    exec_properties = _asan_needs_extra_link_memory,
-+    shard_count = 40,
-+    tags = _requires_gpu_sm100,
-+    target_compatible_with = _requires_config_cuda,
-+    tests = ["unit/language/test_core.py"],
-+    deps = _torch_triton_deps,
-+)
-+
 +# Requires 2 GPUs to run.
-+pytest_test(
-+    name = "unit/runtime/test_peer_access_h100_x2",
++triton_pytest_test(
++    name = "unit/runtime/test_peer_access",
 +    size = "large",
 +    srcs = _conftest,
 +    exec_properties = _asan_needs_extra_link_memory,
-+    tags = [
-+        "config-cuda-only",
-+        "requires-gpu-sm90-full:2",
++    gpus = [
++        "h100_x2",
++        "b200_x2",
 +    ],
-+    target_compatible_with = _requires_config_cuda,
-+    tests = ["unit/runtime/test_peer_access.py"],
-+    deps = _torch_triton_deps,
-+)
-+
-+# Requires 2 GPUs to run.
-+pytest_test(
-+    name = "unit/runtime/test_peer_access_b200_x2",
-+    size = "large",
-+    srcs = _conftest,
-+    exec_properties = _asan_needs_extra_link_memory,
-+    tags = [
-+        "config-cuda-only",
-+        "requires-gpu-sm100-full:2",
-+    ],
-+    target_compatible_with = _requires_config_cuda,
 +    tests = ["unit/runtime/test_peer_access.py"],
 +    deps = _torch_triton_deps,
 +)
@@ -1984,29 +1822,12 @@ diff --git b/python/tutorials/BUILD b/python/tutorials/BUILD
 new file mode 100644
 --- /dev/null
 +++ b/python/tutorials/BUILD
-@@ -0,0 +1,204 @@
+@@ -0,0 +1,180 @@
 +load("@rules_python//python:defs.bzl", "py_library")
-+load("@rules_python//python:defs.bzl", "py_test")
++load("//third_party/py/triton/google:triton_test.bzl", "triton_py_test")
 +
 +package(
 +    default_applicable_licenses = ["@triton//:license"],
-+)
-+
-+_requires_gpu_sm90 = [
-+    "config-cuda-only",
-+    "requires-gpu-sm90",
-+]
-+
-+_requires_gpu_sm100 = [
-+    "config-cuda-only",
-+    "requires-gpu-sm100-full",
-+    "notap",  # Blackwell support is experimental on Forge and requires special flags.
-+    "manual",  # Blackwell support is experimental on Forge and requires special flags.
-+]
-+
-+_requires_config_cuda = select(
-+    {"@rules_cuda//cuda:is_enabled": []},
-+    no_match_error = "Requires --config=cuda",
 +)
 +
 +# Package some of these tests that can be used as modules into a library, so we can use the kernel
@@ -2030,12 +1851,10 @@ new file mode 100644
 +    ],
 +)
 +
-+py_test(
++triton_py_test(
 +    name = "01-vector-add",
 +    srcs = ["01-vector-add.py"],
 +    strict_deps = False,
-+    tags = _requires_gpu_sm90,
-+    target_compatible_with = _requires_config_cuda,
 +    type_checking = False,
 +    deps = [
 +        "//third_party/py/torch:pytorch",
@@ -2043,12 +1862,10 @@ new file mode 100644
 +    ],
 +)
 +
-+py_test(
++triton_py_test(
 +    name = "02-fused-softmax",
 +    srcs = ["02-fused-softmax.py"],
 +    strict_deps = False,
-+    tags = _requires_gpu_sm90,
-+    target_compatible_with = _requires_config_cuda,
 +    type_checking = False,
 +    deps = [
 +        "//third_party/py/torch:pytorch",
@@ -2056,12 +1873,10 @@ new file mode 100644
 +    ],
 +)
 +
-+py_test(
++triton_py_test(
 +    name = "03-matrix-multiplication",
 +    srcs = ["03-matrix-multiplication.py"],
 +    strict_deps = False,
-+    tags = _requires_gpu_sm90,
-+    target_compatible_with = _requires_config_cuda,
 +    type_checking = False,
 +    deps = [
 +        "//third_party/py/torch:pytorch",
@@ -2069,12 +1884,10 @@ new file mode 100644
 +    ],
 +)
 +
-+py_test(
++triton_py_test(
 +    name = "04-low-memory-dropout",
 +    srcs = ["04-low-memory-dropout.py"],
 +    strict_deps = False,
-+    tags = _requires_gpu_sm90,
-+    target_compatible_with = _requires_config_cuda,
 +    type_checking = False,
 +    deps = [
 +        "//third_party/py/torch:pytorch",
@@ -2082,12 +1895,10 @@ new file mode 100644
 +    ],
 +)
 +
-+py_test(
++triton_py_test(
 +    name = "05-layer-norm",
 +    srcs = ["05-layer-norm.py"],
 +    strict_deps = False,
-+    tags = _requires_gpu_sm90,
-+    target_compatible_with = _requires_config_cuda,
 +    type_checking = False,
 +    deps = [
 +        "//third_party/py/torch:pytorch",
@@ -2095,13 +1906,13 @@ new file mode 100644
 +    ],
 +)
 +
-+py_test(
++triton_py_test(
 +    name = "06-fused-attention",
 +    timeout = "long",  # 900s
 +    srcs = ["06-fused-attention.py"],
++    # B200 runs extra warp-specialized causal configs and times out on 1/7 MIG.
++    gpu_platform_overrides = {"b200": "b200_full"},
 +    strict_deps = False,
-+    tags = _requires_gpu_sm90,
-+    target_compatible_with = _requires_config_cuda,
 +    type_checking = False,
 +    deps = [
 +        "//third_party/py/pytest",
@@ -2110,16 +1921,15 @@ new file mode 100644
 +    ],
 +)
 +
-+py_test(
++triton_py_test(
 +    name = "07-extern-functions",
 +    srcs = ["07-extern-functions.py"],
 +    strict_deps = False,
-+    tags = _requires_gpu_sm90 + [
++    tags = [
 +        # Can't find libdevice.10.bc
 +        "manual",
 +        "notap",
 +    ],
-+    target_compatible_with = _requires_config_cuda,
 +    type_checking = False,
 +    deps = [
 +        "//third_party/py/torch:pytorch",
@@ -2127,12 +1937,10 @@ new file mode 100644
 +    ],
 +)
 +
-+py_test(
++triton_py_test(
 +    name = "08-grouped-gemm",
 +    srcs = ["08-grouped-gemm.py"],
 +    strict_deps = False,
-+    tags = _requires_gpu_sm90,
-+    target_compatible_with = _requires_config_cuda,
 +    type_checking = False,
 +    deps = [
 +        "//third_party/py/torch:pytorch",
@@ -2140,13 +1948,11 @@ new file mode 100644
 +    ],
 +)
 +
-+py_test(
++triton_py_test(
 +    name = "09-persistent-matmul",
 +    timeout = "long",  # 900s
 +    srcs = ["09-persistent-matmul.py"],
 +    strict_deps = False,
-+    tags = _requires_gpu_sm90,
-+    target_compatible_with = _requires_config_cuda,
 +    type_checking = False,
 +    deps = [
 +        "//third_party/py/torch:pytorch",
@@ -2155,12 +1961,18 @@ new file mode 100644
 +    ],
 +)
 +
-+py_test(
++triton_py_test(
 +    name = "10-block-scaled-matmul",
++    timeout = "long",  # 900s
 +    srcs = ["10-block-scaled-matmul.py"],
++    gpu_platform_overrides = {"b200": "b200_full"},
++    gpus = ["b200"],
 +    strict_deps = False,
-+    tags = _requires_gpu_sm100,
-+    target_compatible_with = _requires_config_cuda,
++    tags = [
++        # Fails to dlopen libcublas.so (see unit/runtime/test_blaslt.py).
++        "manual",
++        "notap",
++    ],
 +    type_checking = False,
 +    deps = [
 +        "//third_party/py/torch:pytorch",
@@ -2169,12 +1981,14 @@ new file mode 100644
 +    ],
 +)
 +
-+py_test(
++triton_py_test(
 +    name = "11-programmatic-dependent-launch",
 +    srcs = ["11-programmatic-dependent-launch.py"],
++    gpus = [
++        "h100",
++        "b200",
++    ],
 +    strict_deps = False,
-+    tags = _requires_gpu_sm90,
-+    target_compatible_with = _requires_config_cuda,
 +    type_checking = False,
 +    deps = [
 +        "//third_party/py/torch:pytorch",
@@ -3868,20 +3682,15 @@ diff --git b/third_party/proton/test/BUILD b/third_party/proton/test/BUILD
 new file mode 100644
 --- /dev/null
 +++ b/third_party/proton/test/BUILD
-@@ -0,0 +1,40 @@
-+load("//third_party/py/pytest:pytest_defs.bzl", "pytest_multi_tests")
+@@ -0,0 +1,35 @@
++load("//third_party/py/triton/google:triton_test.bzl", "triton_pytest_multi_tests")
 +
 +package(
 +    default_applicable_licenses = ["@triton//:license"],
 +)
 +
-+pytest_multi_tests(
++triton_pytest_multi_tests(
 +    name = "all_tests",
-+    tags = ["requires-gpu-sm90"],
-+    target_compatible_with = select(
-+        {"@rules_cuda//cuda:is_enabled": []},
-+        no_match_error = "Requires --config=cuda",
-+    ),
 +    tests = glob(
 +        include = ["test_*.py"],
 +        exclude = [
