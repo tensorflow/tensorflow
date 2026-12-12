@@ -58,6 +58,7 @@ def gen_op_libraries(
         srcs_version = "PY3",
         python_version = "PY3",
         deps = py_deps,
+        type_checking = False,
     )
 
     registered_op = "registered_" + name
@@ -122,6 +123,7 @@ def gen_op_libraries(
         python_version = "PY3",
         srcs_version = "PY3",
         deps = py_deps + [":%s" % name],
+        type_checking = False,
     )
 
     native.genrule(
@@ -139,6 +141,7 @@ def gen_op_libraries(
         srcs = [src],
         srcs_version = "PY3",
         deps = py_deps,
+        type_checking = False,
     )
 
 def gen_op_bindings(name):
