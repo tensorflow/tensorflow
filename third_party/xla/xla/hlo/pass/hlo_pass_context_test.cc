@@ -15,7 +15,6 @@ limitations under the License.
 
 #include "xla/hlo/pass/hlo_pass_context.h"
 
-#include <type_traits>
 #include <utility>
 
 #include <gmock/gmock.h>
