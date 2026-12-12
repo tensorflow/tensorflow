@@ -647,6 +647,254 @@ TEST(CastTest, RejectsOptionalTensorIndices) {
   }
 }
 
+TEST(CastTest, DequantizeInt4ToFloat16ThenCastToFloat32NotCorrupted) {
+  // Regression test: TFLite's built-in DEQUANTIZE Prepare() unconditionally
+  // overwrites output->type = kTfLiteFloat32. When a non-delegated
+  // DEQUANTIZE(INT4 -> FLOAT16) feeds CAST(FLOAT16 -> FLOAT32), XNNPACK must
+  // not delegate the CAST against the stale pre-Prepare FLOAT16 type, while
+  // downstream FP32 ops after CAST can still be delegated.
+  ops::builtin::BuiltinOpResolverWithoutDefaultDelegates resolver;
+  flatbuffers::FlatBufferBuilder builder;
+  std::vector<flatbuffers::Offset<OperatorCode>> op_codes = {
+      CreateOperatorCode(builder, BuiltinOperator_DEQUANTIZE),
+      CreateOperatorCode(builder, BuiltinOperator_CAST),
+      CreateOperatorCode(builder, BuiltinOperator_ABS),
+      CreateOperatorCode(builder, BuiltinOperator_QUANTIZE),
+  };
+  std::vector<flatbuffers::Offset<Buffer>> buffers = {
+      CreateBuffer(builder, builder.CreateVector<uint8_t>({})),
+  };
+  auto quant_in = CreateQuantizationParameters(
+      builder, 0, 0, builder.CreateVector<float>({0.375f}),
+      builder.CreateVector<int64_t>({0}));
+  auto quant_out = CreateQuantizationParameters(
+      builder, 0, 0, builder.CreateVector<float>({0.375f}),
+      builder.CreateVector<int64_t>({0}));
+  auto shape = builder.CreateVector<int32_t>({2, 4});
+  std::vector<flatbuffers::Offset<Tensor>> tensors = {
+      // t0: INT4 input (8 elements packed into 4 bytes)
+      CreateTensor(builder, shape, TensorType_INT4, 0, 0, quant_in),
+      // t1: declared FLOAT16 in flatbuffer; overwritten to FLOAT32 by
+      // TFLite dequantize::Prepare()
+      CreateTensor(builder, shape, TensorType_FLOAT16, 0),
+      // t2: FLOAT32 output of CAST
+      CreateTensor(builder, shape, TensorType_FLOAT32, 0),
+      // t3: FLOAT32 output of ABS (delegable downstream op)
+      CreateTensor(builder, shape, TensorType_FLOAT32, 0),
+      // t4: INT4 output of QUANTIZE
+      CreateTensor(builder, shape, TensorType_INT4, 0, 0, quant_out),
+  };
+  std::vector<flatbuffers::Offset<Operator>> ops = {
+      CreateOperator(builder, 0, builder.CreateVector<int32_t>({0}),
+                     builder.CreateVector<int32_t>({1})),
+      CreateOperator(
+          builder, 1, builder.CreateVector<int32_t>({1}),
+          builder.CreateVector<int32_t>({2}), BuiltinOptions_CastOptions,
+          CreateCastOptions(builder, TensorType_FLOAT16, TensorType_FLOAT32)
+              .Union()),
+      CreateOperator(builder, 2, builder.CreateVector<int32_t>({2}),
+                     builder.CreateVector<int32_t>({3})),
+      CreateOperator(builder, 3, builder.CreateVector<int32_t>({3}),
+                     builder.CreateVector<int32_t>({4})),
+  };
+  auto sg = CreateSubGraph(builder, builder.CreateVector(tensors),
+                           builder.CreateVector<int32_t>({0}),
+                           builder.CreateVector<int32_t>({3, 4}),
+                           builder.CreateVector(ops));
+  auto model = FinishModel(builder, op_codes, {sg}, buffers);
+
+  auto delegate = MakeXnnpackDelegate();
+  auto interp = BuildInterpreter(model, resolver, delegate.get());
+  auto ref = BuildInterpreter(model, resolver, /*delegate=*/nullptr);
+  ASSERT_NE(interp, nullptr);
+  ASSERT_NE(ref, nullptr);
+  // DEQUANTIZE, CAST, and QUANTIZE(INT4) stay on TFLite; ABS is delegated.
+  EXPECT_EQ(CountXnnpackPartitions(*interp), 1);
+
+  // Pack signed 4-bit values: [-1, 0, 1, -2, 3, -4, 5, -7] (low nibble first).
+  const std::vector<uint8_t> packed_i4 = {0x0F, 0xE1, 0xC3, 0x95};
+  ASSERT_EQ(interp->input_tensor(0)->bytes, packed_i4.size());
+  std::memcpy(interp->input_tensor(0)->data.raw, packed_i4.data(),
+              packed_i4.size());
+  std::memcpy(ref->input_tensor(0)->data.raw, packed_i4.data(),
+              packed_i4.size());
+  ASSERT_EQ(interp->Invoke(), kTfLiteOk);
+  ASSERT_EQ(ref->Invoke(), kTfLiteOk);
+
+  const float* out_f32 = interp->typed_output_tensor<float>(0);
+  const float* exp_f32 = ref->typed_output_tensor<float>(0);
+  for (int i = 0; i < 8; ++i) {
+    EXPECT_FALSE(std::isnan(out_f32[i]));
+    EXPECT_FLOAT_EQ(out_f32[i], exp_f32[i]);
+  }
+  const uint8_t* out_i4 = interp->output_tensor(1)->data.uint8;
+  const uint8_t* exp_i4 = ref->output_tensor(1)->data.uint8;
+  for (size_t i = 0; i < packed_i4.size(); ++i) {
+    EXPECT_EQ(out_i4[i], exp_i4[i]);
+  }
+}
+
+TEST(CastTest, DequantizeInt4ToFloat16TransitiveConsumerNotDelegated) {
+  // Non-delegated DEQUANTIZE(INT4 -> FLOAT16) -> GATHER(FLOAT16 -> FLOAT16) ->
+  // CAST(FLOAT16 -> FLOAT32). GATHER::Prepare() propagates input->type
+  // (FLOAT32), so CAST must also stay non-delegated.
+  ops::builtin::BuiltinOpResolverWithoutDefaultDelegates resolver;
+  flatbuffers::FlatBufferBuilder builder;
+  std::vector<flatbuffers::Offset<OperatorCode>> op_codes = {
+      CreateOperatorCode(builder, BuiltinOperator_DEQUANTIZE),
+      CreateOperatorCode(builder, BuiltinOperator_GATHER),
+      CreateOperatorCode(builder, BuiltinOperator_CAST),
+  };
+  const std::vector<int32_t> indices = {1, 0};
+  std::vector<uint8_t> idx_bytes(indices.size() * sizeof(int32_t));
+  std::memcpy(idx_bytes.data(), indices.data(), idx_bytes.size());
+  std::vector<flatbuffers::Offset<Buffer>> buffers = {
+      CreateBuffer(builder, builder.CreateVector<uint8_t>({})),
+      CreateBuffer(builder, builder.CreateVector(idx_bytes)),
+  };
+  auto quant_in = CreateQuantizationParameters(
+      builder, 0, 0, builder.CreateVector<float>({0.5f}),
+      builder.CreateVector<int64_t>({0}));
+  auto shape = builder.CreateVector<int32_t>({2, 4});
+  auto idx_shape = builder.CreateVector<int32_t>({2});
+  std::vector<flatbuffers::Offset<Tensor>> tensors = {
+      CreateTensor(builder, shape, TensorType_INT4, 0, 0, quant_in),
+      CreateTensor(builder, shape, TensorType_FLOAT16, 0),
+      CreateTensor(builder, idx_shape, TensorType_INT32, 1),
+      CreateTensor(builder, shape, TensorType_FLOAT16, 0),
+      CreateTensor(builder, shape, TensorType_FLOAT32, 0),
+  };
+  std::vector<flatbuffers::Offset<Operator>> ops = {
+      CreateOperator(builder, 0, builder.CreateVector<int32_t>({0}),
+                     builder.CreateVector<int32_t>({1})),
+      CreateOperator(builder, 1, builder.CreateVector<int32_t>({1, 2}),
+                     builder.CreateVector<int32_t>({3}),
+                     BuiltinOptions_GatherOptions,
+                     CreateGatherOptions(builder, /*axis=*/0).Union()),
+      CreateOperator(
+          builder, 2, builder.CreateVector<int32_t>({3}),
+          builder.CreateVector<int32_t>({4}), BuiltinOptions_CastOptions,
+          CreateCastOptions(builder, TensorType_FLOAT16, TensorType_FLOAT32)
+              .Union()),
+  };
+  auto sg = CreateSubGraph(builder, builder.CreateVector(tensors),
+                           builder.CreateVector<int32_t>({0}),
+                           builder.CreateVector<int32_t>({4}),
+                           builder.CreateVector(ops));
+  auto model = FinishModel(builder, op_codes, {sg}, buffers);
+
+  auto delegate = MakeXnnpackDelegate();
+  auto interp = BuildInterpreter(model, resolver, delegate.get());
+  auto ref = BuildInterpreter(model, resolver, /*delegate=*/nullptr);
+  ASSERT_NE(interp, nullptr);
+  ASSERT_NE(ref, nullptr);
+  EXPECT_EQ(CountXnnpackPartitions(*interp), 0);
+
+  const std::vector<uint8_t> packed_i4 = {0x12, 0x34, 0xF5, 0xE6};
+  std::memcpy(interp->input_tensor(0)->data.raw, packed_i4.data(),
+              packed_i4.size());
+  std::memcpy(ref->input_tensor(0)->data.raw, packed_i4.data(),
+              packed_i4.size());
+  ASSERT_EQ(interp->Invoke(), kTfLiteOk);
+  ASSERT_EQ(ref->Invoke(), kTfLiteOk);
+
+  const float* out = interp->typed_output_tensor<float>(0);
+  const float* exp = ref->typed_output_tensor<float>(0);
+  for (int i = 0; i < 8; ++i) {
+    EXPECT_FLOAT_EQ(out[i], exp[i]);
+  }
+}
+
+TEST(CastTest, DequantizeInt8ToFloat16ThenCastToFloat32Merges) {
+  // Delegated DEQUANTIZE(INT8 -> FLOAT16) does not run TFLite's
+  // dequantize::Prepare(), so DEQUANTIZE + CAST should merge into a single
+  // XNNPACK partition.
+  ops::builtin::BuiltinOpResolverWithoutDefaultDelegates resolver;
+  flatbuffers::FlatBufferBuilder builder;
+  std::vector<flatbuffers::Offset<OperatorCode>> op_codes = {
+      CreateOperatorCode(builder, BuiltinOperator_DEQUANTIZE),
+      CreateOperatorCode(builder, BuiltinOperator_CAST),
+  };
+  std::vector<flatbuffers::Offset<Buffer>> buffers = {
+      CreateBuffer(builder, builder.CreateVector<uint8_t>({})),
+  };
+  auto quant_in = CreateQuantizationParameters(
+      builder, 0, 0, builder.CreateVector<float>({0.25f}),
+      builder.CreateVector<int64_t>({0}));
+  auto shape = builder.CreateVector<int32_t>({8});
+  std::vector<flatbuffers::Offset<Tensor>> tensors = {
+      CreateTensor(builder, shape, TensorType_INT8, 0, 0, quant_in),
+      CreateTensor(builder, shape, TensorType_FLOAT16, 0),
+      CreateTensor(builder, shape, TensorType_FLOAT32, 0),
+  };
+  std::vector<flatbuffers::Offset<Operator>> ops = {
+      CreateOperator(builder, 0, builder.CreateVector<int32_t>({0}),
+                     builder.CreateVector<int32_t>({1})),
+      CreateOperator(
+          builder, 1, builder.CreateVector<int32_t>({1}),
+          builder.CreateVector<int32_t>({2}), BuiltinOptions_CastOptions,
+          CreateCastOptions(builder, TensorType_FLOAT16, TensorType_FLOAT32)
+              .Union()),
+  };
+  auto sg = CreateSubGraph(builder, builder.CreateVector(tensors),
+                           builder.CreateVector<int32_t>({0}),
+                           builder.CreateVector<int32_t>({2}),
+                           builder.CreateVector(ops));
+  auto model = FinishModel(builder, op_codes, {sg}, buffers);
+
+  auto delegate = MakeXnnpackDelegate();
+  auto interp = BuildInterpreter(model, resolver, delegate.get());
+  auto ref = BuildInterpreter(model, resolver, /*delegate=*/nullptr);
+  ASSERT_NE(interp, nullptr);
+  ASSERT_NE(ref, nullptr);
+  EXPECT_TRUE(IsFullyDelegated(*interp));
+
+  const std::vector<int8_t> input = {-12, -3, -1, 0, 1, 2, 7, 15};
+  std::memcpy(interp->typed_input_tensor<int8_t>(0), input.data(),
+              input.size());
+  std::memcpy(ref->typed_input_tensor<int8_t>(0), input.data(), input.size());
+  ASSERT_EQ(interp->Invoke(), kTfLiteOk);
+  ASSERT_EQ(ref->Invoke(), kTfLiteOk);
+
+  const float* out = interp->typed_output_tensor<float>(0);
+  const float* exp = ref->typed_output_tensor<float>(0);
+  for (size_t i = 0; i < input.size(); ++i) {
+    EXPECT_NEAR(out[i], exp[i], 1e-2f);
+  }
+}
+
+void VerifyPrepareDetectsExternalTypeMutation(bool mutate_output,
+                                              TfLiteType mutated_type) {
+  ops::builtin::BuiltinOpResolverWithoutDefaultDelegates resolver;
+  auto model =
+      CreateSingleCastModel({4}, TensorType_FLOAT16, TensorType_FLOAT32);
+  auto fb =
+      FlatBufferModel::VerifyAndBuildFromBuffer(model.data(), model.size());
+  ASSERT_NE(fb, nullptr);
+  std::unique_ptr<Interpreter> interp;
+  ASSERT_EQ(InterpreterBuilder(*fb, resolver)(&interp), kTfLiteOk);
+  ASSERT_NE(interp, nullptr);
+  auto delegate = MakeXnnpackDelegate();
+  ASSERT_EQ(interp->ModifyGraphWithDelegate(delegate.get()), kTfLiteOk);
+  ASSERT_TRUE(IsFullyDelegated(*interp));
+  // Simulate an external tensor's type mutating after SubgraphInit has compiled
+  // the XNNPACK runtime.
+  TfLiteTensor* tensor =
+      mutate_output ? interp->output_tensor(0) : interp->input_tensor(0);
+  tensor->type = mutated_type;
+  EXPECT_EQ(interp->AllocateTensors(), kTfLiteError);
+}
+
+TEST(CastTest, ExternalInputTypeMutationDetectedInPrepare) {
+  VerifyPrepareDetectsExternalTypeMutation(/*mutate_output=*/false,
+                                           kTfLiteFloat32);
+}
+
+TEST(CastTest, ExternalOutputTypeMutationDetectedInPrepare) {
+  VerifyPrepareDetectsExternalTypeMutation(/*mutate_output=*/true,
+                                           kTfLiteFloat16);
+}
+
 }  // namespace
 }  // namespace xnnpack
 }  // namespace tflite
