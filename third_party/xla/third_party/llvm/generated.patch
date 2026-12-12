@@ -1,8 +1,183 @@
 Auto generated patch. Do not edit or delete it, even if empty.
+diff -ruN --strip-trailing-cr a/clang/lib/AST/Expr.cpp b/clang/lib/AST/Expr.cpp
+--- a/clang/lib/AST/Expr.cpp
++++ b/clang/lib/AST/Expr.cpp
+@@ -338,6 +338,8 @@
+ 
+   if (StorageKind == ConstantResultStorageKind::APValue)
+     ::new (getTrailingObjects<APValue>()) APValue();
++  else if (StorageKind == ConstantResultStorageKind::Int64)
++    ::new (getTrailingObjects<uint64_t>()) uint64_t(0);
+ }
+ 
+ ConstantExpr *ConstantExpr::Create(const ASTContext &Context, Expr *E,
+@@ -368,6 +370,8 @@
+ 
+   if (StorageKind == ConstantResultStorageKind::APValue)
+     ::new (getTrailingObjects<APValue>()) APValue();
++  else if (StorageKind == ConstantResultStorageKind::Int64)
++    ::new (getTrailingObjects<uint64_t>()) uint64_t(0);
+ }
+ 
+ ConstantExpr *ConstantExpr::CreateEmpty(const ASTContext &Context,
+diff -ruN --strip-trailing-cr a/clang/lib/Analysis/LifetimeSafety/Checker.cpp b/clang/lib/Analysis/LifetimeSafety/Checker.cpp
+--- a/clang/lib/Analysis/LifetimeSafety/Checker.cpp
++++ b/clang/lib/Analysis/LifetimeSafety/Checker.cpp
+@@ -50,7 +50,6 @@
+ struct PendingWarning {
+   SourceLocation ExpiryLoc; // Where the loan expired.
+   llvm::PointerUnion<const UseFact *, const OriginEscapesFact *> CausingFact;
+-  const Expr *MovedExpr;
+   const Expr *InvalidatedByExpr;
+   bool CausingFactDominatesExpiry;
+ };
+@@ -313,9 +312,6 @@
+             continue;
+           // HeldLoan is expired because its base or itself is expired.
+           PendingWarning &CurWarning = FinalWarningsMap[HeldLoan->getID()];
+-          const Expr *MovedExpr = nullptr;
+-          if (auto *ME = MovedLoans.getMovedLoans(EF).lookup(HeldLoanID))
+-            MovedExpr = *ME;
+           // Skip if we already have a dominating causing fact.
+           if (CurWarning.CausingFactDominatesExpiry)
+             continue;
+@@ -323,7 +319,6 @@
+             CurWarning.CausingFactDominatesExpiry = true;
+           CurWarning.CausingFact = LiveInfo.CausingFact;
+           CurWarning.ExpiryLoc = EF->getExpiryLoc();
+-          CurWarning.MovedExpr = MovedExpr;
+           CurWarning.InvalidatedByExpr = nullptr;
+         }
+       }
+@@ -363,7 +358,6 @@
+               FinalWarningsMap[LiveLoanID] = {
+                   /*ExpiryLoc=*/{},
+                   /*CausingFact=*/LiveInfo.CausingFact,
+-                  /*MovedExpr=*/nullptr,
+                   /*InvalidatedByExpr=*/IOF->getInvalidationExpr(),
+                   /*CausingFactDominatesExpiry=*/CurDomination};
+             }
+@@ -375,6 +369,14 @@
+     llvm::TimeTraceScope TimeTrace("IssuePendingWarnings");
+     if (!SemaHelper)
+       return;
++    // Query MovedLoans at the causing fact rather than at an individual
++    // ExpireFact, so converging paths (e.g. separate returns) automatically
++    // reuse MovedLoansAnalysis's may-move join.
++    auto GetMovedExpr = [this](ProgramPoint P, LoanID LID) -> const Expr * {
++      if (auto *ME = MovedLoans.getMovedLoans(P).lookup(LID))
++        return *ME;
++      return nullptr;
++    };
+     for (const auto &[LID, Warning] : FinalWarningsMap) {
+       const Loan *L = FactMgr.getLoanMgr().getLoan(LID);
+       const Expr *IssueExpr = L->getIssueExpr();
+@@ -384,7 +386,6 @@
+ 
+       llvm::PointerUnion<const UseFact *, const OriginEscapesFact *>
+           CausingFact = Warning.CausingFact;
+-      const Expr *MovedExpr = Warning.MovedExpr;
+       SourceLocation ExpiryLoc = Warning.ExpiryLoc;
+ 
+       if (const auto *UF = dyn_cast<const UseFact *>(CausingFact)) {
+@@ -403,13 +404,15 @@
+ 
+         } else
+           // Scope-based expiry (use-after-scope).
+-          SemaHelper->reportUseAfterScope(IssueExpr, Use, MovedExpr, ExpiryLoc,
+-                                          ExprChain);
++          SemaHelper->reportUseAfterScope(IssueExpr, Use, GetMovedExpr(UF, LID),
++                                          ExpiryLoc, ExprChain);
+ 
+       } else if (const auto *OEF =
+                      dyn_cast<const OriginEscapesFact *>(CausingFact)) {
+         llvm::SmallVector<const Expr *> ExprChain =
+             getExprChain(LoanPropagation.buildOriginFlowChain(OEF, LID, Cfg));
++        const Expr *MovedExpr =
++            Warning.InvalidatedByExpr ? nullptr : GetMovedExpr(OEF, LID);
+         if (Warning.InvalidatedByExpr) {
+           if (const auto *FieldEscape = dyn_cast<FieldEscapeFact>(OEF)) {
+             // Invalidated object escapes to a field.
+diff -ruN --strip-trailing-cr a/clang/test/Sema/LifetimeSafety/dangling-field.cpp b/clang/test/Sema/LifetimeSafety/dangling-field.cpp
+--- a/clang/test/Sema/LifetimeSafety/dangling-field.cpp
++++ b/clang/test/Sema/LifetimeSafety/dangling-field.cpp
+@@ -513,3 +513,46 @@
+ WithField<int> with_field; // escape-note {{in instantiation of member function}} \
+                            // escape-note {{in instantiation of template class}}
+ } // namespace GH236616
++
++namespace MovedAcrossMultipleReturns {
++struct S {
++  std::string_view view; // expected-note 3 {{this field dangles}}
++
++  bool early_return_then_move(std::string s, bool cond) {
++    view = s; // expected-warning-re {{stack memory associated with parameter 's' may escape to the field 'view' which will dangle. {{.*}} may have been moved}}
++    if (cond)
++      return false;
++    takeString(std::move(s)); // expected-note {{potentially moved here}}
++    return true;
++  }
++
++  bool move_then_early_return(std::string s, bool cond) {
++    view = s; // expected-warning-re {{stack memory associated with parameter 's' may escape to the field 'view' which will dangle. {{.*}} may have been moved}}
++    if (!cond) {
++      takeString(std::move(s)); // expected-note {{potentially moved here}}
++      return true;
++    }
++    return false;
++  }
++
++  bool two_moves_picks_earliest(std::string s, bool cond) {
++    view = s; // expected-warning-re {{stack memory associated with parameter 's' may escape to the field 'view' which will dangle. {{.*}} may have been moved}}
++    if (cond) {
++      takeString(std::move(s)); // expected-note {{potentially moved here}}
++      return true;
++    }
++    takeString(std::move(s));
++    return false;
++  }
++
++  std::string_view distinct_causing_fact_stays_unmoved(std::string s,
++                                                       bool cond) {
++    std::string_view sv = s; // expected-warning {{stack memory associated with parameter 's' is returned}}
++    if (cond)
++      return sv; // expected-note {{returned here}}
++    view = sv;
++    takeString(std::move(s));
++    return "";
++  }
++};
++} // namespace MovedAcrossMultipleReturns
+diff -ruN --strip-trailing-cr a/clang/test/Sema/LifetimeSafety/dangling-global.cpp b/clang/test/Sema/LifetimeSafety/dangling-global.cpp
+--- a/clang/test/Sema/LifetimeSafety/dangling-global.cpp
++++ b/clang/test/Sema/LifetimeSafety/dangling-global.cpp
+@@ -4,7 +4,7 @@
+ int *global; // expected-note 12 {{this global dangles}}
+ int *global_backup; // expected-note {{this global dangles}}
+ 
+-std::string_view global_view; // expected-note 2 {{this global dangles}}
++std::string_view global_view; // expected-note 3 {{this global dangles}}
+ void takeString(std::string&& s);
+ 
+ struct ObjWithStaticField {
+@@ -193,6 +193,13 @@
+   global_view = s; // expected-warning-re {{stack memory associated with parameter 's' may escape to the global variable 'global_view' which will dangle{{.*}} may have been moved}}
+   takeString(std::move(s)); //expected-note {{potentially moved here}}
+ }
++
++void store_local_in_global_early_return_then_move(std::string s, bool cond) {
++  global_view = s; // expected-warning-re {{stack memory associated with parameter 's' may escape to the global variable 'global_view' which will dangle{{.*}} may have been moved}}
++  if (cond)
++    return;
++  takeString(std::move(s)); // expected-note {{potentially moved here}}
++}
+ 
+ // The constant condition prunes the false edge, leaving a null predecessor.
+ void store_local_in_global_under_constant_condition() {
 diff -ruN --strip-trailing-cr a/llvm/docs/LangRef.md b/llvm/docs/LangRef.md
 --- a/llvm/docs/LangRef.md
 +++ b/llvm/docs/LangRef.md
-@@ -1565,9 +1565,7 @@
+@@ -1566,9 +1566,7 @@
  
      Additionally, it is possible to specify that some components are only
      captured in certain locations. Currently only the return value (`ret`)
@@ -29,137 +204,6 @@ diff -ruN --strip-trailing-cr a/llvm/include/llvm/IR/Attributes.h b/llvm/include
  } // end namespace AttributeFuncs
  
  } // end namespace llvm
-diff -ruN --strip-trailing-cr a/llvm/lib/CodeGen/ScheduleDAGInstrs.cpp b/llvm/lib/CodeGen/ScheduleDAGInstrs.cpp
---- a/llvm/lib/CodeGen/ScheduleDAGInstrs.cpp
-+++ b/llvm/lib/CodeGen/ScheduleDAGInstrs.cpp
-@@ -727,6 +727,13 @@
-   bool shouldUpdate(const UnanalyzableMemopFrontier &UF,
-                     const UnderlyingObjectsVector &Objs) const;
- 
-+  /// Sequence and prune the frontier \p F against the store \p SU.
-+  /// If \p PreserveNoAliasStores or \p PreserveNoAliasLoads is true, the
-+  /// corresponding memory operations in the frontier that do not alias with
-+  /// \p SU will be retained.
-+  void pruneFrontier(MemopFrontier &F, SUnit *SU, bool PreserveNoAliasStores,
-+                     bool PreserveNoAliasLoads);
-+
-   /// Promote the store \p SU to be a new sequencing store in the frontier \p F.
-   /// If \p PreserveNoAliasLoads is true, loads in the frontier that do not
-   /// alias with \p SU will be retained after promotion.
-@@ -846,59 +853,61 @@
-   MemopsInFlight = 0;
- }
- 
--void ScheduleDAGDependencyBuilder::updateSequencingStore(
--    MemopFrontier &F, SUnit *SU, bool PreserveNoAliasLoads) {
--  assert(SU->getInstr()->mayStore() &&
--         "Only store instructions should be used as sequencing stores");
--  LLVM_DEBUG(dbgs() << "Promoting " << *SU << " to sequencing store\n");
--
-+void ScheduleDAGDependencyBuilder::pruneFrontier(MemopFrontier &F, SUnit *SU,
-+                                                 bool PreserveNoAliasStores,
-+                                                 bool PreserveNoAliasLoads) {
-   // Discount the memops we plan to clear.
-   MemopsInFlight -= F.size();
- 
-   if (F.SequencingStore) {
-     F.SequencingStore->addPredBarrier(SU);
--  } else {
--    // Account for the new sequencing store.
--    ++MemopsInFlight;
-+    F.SequencingStore = nullptr;
-+    --MemopsInFlight;
-   }
- 
--  // Sequence all stores against the sequencing store and clear the map.
--  for (SUnit *S : F.Stores)
--    S->addPredBarrier(SU);
-+  auto Prune = [&](SUList &SUs, unsigned Latency, bool PreserveNoAlias) {
-+    if (PreserveNoAlias) {
-+      // If asked, rather than naively adding pred barriers and clearing the
-+      // list, we check whether each memop genuinely needs to sequence against
-+      // the new sequencing store. Wherever an edge is not required, we retain
-+      // the memop and avoid the spurious control dependency.
-+      SUs.remove_if(
-+          [&](SUnit *Entry) { return addChainDependency(SU, Entry, Latency); });
-+    } else {
-+      for (SUnit *Entry : SUs)
-+        Entry->addPredBarrier(SU);
-+      SUs.clear();
-+    }
-+  };
- 
--  F.Stores.clear();
-+  Prune(F.Stores, /*Latency=*/0, PreserveNoAliasStores);
-+  Prune(F.Loads, /*Latency=*/1, PreserveNoAliasLoads);
- 
--  if (PreserveNoAliasLoads) {
--    // If asked, for loads, we can do slightly better. Rather than naively
--    // adding pred barriers and clearing the map, we check whether each load
--    // genuinely needs to sequence against the new sequencing store. Wherever an
--    // edge is not required, we retain the load and avoid the spurious control
--    // dependency.
--    for (auto It = F.Loads.begin(); It != F.Loads.end();) {
--      if (addChainDependency(SU, *It, /*TrueMemOrderLatency=*/1)) {
--        It = F.Loads.erase(It);
--      } else {
--        ++It;
--      }
--    }
-+  // Re-account for the potentially remaining memops.
-+  MemopsInFlight += F.size();
-+}
- 
--    // Re-account for the potentially remaining loads.
--    MemopsInFlight += F.Loads.size();
--  } else {
--    // Sequence all loads against the sequencing store and clear the map.
--    for (SUnit *S : F.Loads)
--      S->addPredBarrier(SU);
-+void ScheduleDAGDependencyBuilder::updateSequencingStore(
-+    MemopFrontier &F, SUnit *SU, bool PreserveNoAliasLoads) {
-+  assert(SU->getInstr()->mayStore() &&
-+         "Only store instructions should be used as sequencing stores");
-+  LLVM_DEBUG(dbgs() << "Promoting " << *SU << " to sequencing store\n");
- 
--    F.Loads.clear();
--  }
-+  pruneFrontier(F, SU, /*PreserveNoAliasStores=*/false, PreserveNoAliasLoads);
- 
-   F.SequencingStore = SU;
-+  ++MemopsInFlight;
- }
- 
- void ScheduleDAGDependencyBuilder::updateSequencingStore(
-     UnanalyzableMemopFrontier &UF, SUnit *SU, UnderlyingObjectsVector &&Objs) {
-   assert(SU->getInstr()->mayStore() &&
-          "Only store instructions should be used as sequencing stores");
-+  AnalyzableFrontiers.remove_if([&](auto &Item) {
-+    pruneFrontier(Item.second, SU, /*PreserveNoAliasStores=*/true,
-+                  /*PreserveNoAliasLoads=*/true);
-+    return Item.second.size() == 0;
-+  });
-   // If the underlying MemopFrontier wants updating, we're over size and
-   // therefore shouldn't try to preserve no alias loads.
-   bool ShouldPreserveNoAliasLoads = !shouldUpdate(UF.Frontier);
-@@ -1097,13 +1106,13 @@
-     bool IsStore = MI.mayStore();
- 
-     if (!ObjsIdentified) {
--      // An unanalyzable memory operation depends on all analyzable frontiers.
--      for (auto &[_, AF] : AnalyzableFrontiers)
--        addChainDependencies(SU, AF, IsStore);
--
-       if (IsStore && shouldUpdate(UnanalyzableFrontier, Objs)) {
-         updateSequencingStore(UnanalyzableFrontier, SU, std::move(Objs));
-       } else {
-+        // An unanalyzable memory operation depends on all analyzable frontiers.
-+        for (auto &[_, AF] : AnalyzableFrontiers)
-+          addChainDependencies(SU, AF, IsStore);
-+
-         if (!IsStore && UnanalyzableFrontier.escapesBaseObjects(Objs))
-           UnanalyzableFrontier.SeenSequencingLoad = true;
-         addChainDependencies(SU, UnanalyzableFrontier.Frontier, IsStore);
 diff -ruN --strip-trailing-cr a/llvm/lib/IR/Attributes.cpp b/llvm/lib/IR/Attributes.cpp
 --- a/llvm/lib/IR/Attributes.cpp
 +++ b/llvm/lib/IR/Attributes.cpp
@@ -377,215 +421,6 @@ diff -ruN --strip-trailing-cr a/llvm/test/Assembler/captures.ll b/llvm/test/Asse
  }
  
  define void @test_address_and_ret_none(ptr captures(address, ret: none) %p) {
-diff -ruN --strip-trailing-cr a/llvm/test/CodeGen/AArch64/store-sequencing-thresholds.ll b/llvm/test/CodeGen/AArch64/store-sequencing-thresholds.ll
---- a/llvm/test/CodeGen/AArch64/store-sequencing-thresholds.ll
-+++ b/llvm/test/CodeGen/AArch64/store-sequencing-thresholds.ll
-@@ -341,3 +341,124 @@
-   store i32 8, ptr %p.gep.80
-   ret void
- }
-+
-+define void @test_promotion_clears_analyzable_sequencing_store(ptr noalias %a, ptr %p, i64 %i) {
-+; CHECK-LABEL: test_promotion_clears_analyzable_sequencing_store:%bb.0
-+; FRONTIER:       Promoting SU([[ASEQ:[0-9]+]]) to sequencing store
-+; FRONTIER:       Promoting SU([[P:[0-9]+]]) to sequencing store
-+; FRONTIER-NOT:   Promoting
-+; FRONTIER:       SU({{[0-9]+}}): STRWroX {{.*}} :: (store (s32) into %ir.a.gep.i)
-+; FRONTIER-NOT:   {{^}}SU(
-+; FRONTIER:       Successors:
-+; FRONTIER-NEXT:    SU([[A10:[0-9]+]]): Ord Latency=0 Memory
-+; FRONTIER-NEXT:    SU([[P]]): Ord Latency=0 Barrier
-+; FRONTIER-NOT:     Ord
-+; FRONTIER:       SU([[P]]): STRWui {{.*}} :: (store (s32) into %ir.p)
-+; FRONTIER-NOT:   {{^}}SU(
-+; FRONTIER:       Successors:
-+; FRONTIER-NEXT:    SU([[ASEQ]]): Ord Latency=0 Barrier
-+; FRONTIER-NOT:     Ord
-+; FRONTIER:       SU([[A10]]): STRWui {{.*}} :: (store (s32) into %ir.a.gep.10)
-+; FRONTIER-NOT:   {{^}}SU(
-+; FRONTIER:       Successors:
-+; FRONTIER-NEXT:    SU([[ASEQ]]): Ord Latency=0 Barrier
-+; FRONTIER-NOT:     Ord
-+; FRONTIER:       SU([[ASEQ]]): STRWui {{.*}} :: (store (s32) into %ir.a.gep.20)
-+; FRONTIER-NOT:   {{^}}SU(
-+; FRONTIER:       Successors:
-+; FRONTIER-NEXT:    SU({{[0-9]+}}): Ord Latency=0 Barrier
-+; FRONTIER-NEXT:    SU({{[0-9]+}}): Ord Latency=0 Barrier
-+; FRONTIER-NEXT:    SU({{[0-9]+}}): Ord Latency=0 Barrier
-+; FRONTIER-NOT:     Ord
-+; FRONTIER:       {{^}}SU(
-+  %a.gep.10 = getelementptr i32, ptr %a, i64 10
-+  %a.gep.20 = getelementptr i32, ptr %a, i64 20
-+  %a.gep.30 = getelementptr i32, ptr %a, i64 30
-+  %a.gep.40 = getelementptr i32, ptr %a, i64 40
-+  %a.gep.i = getelementptr i32, ptr %a, i64 %i
-+
-+  store i32 0, ptr %a.gep.i
-+  store i32 1, ptr %p
-+  store i32 2, ptr %a.gep.10
-+  store i32 3, ptr %a.gep.20
-+  store i32 4, ptr %a.gep.30
-+  store i32 5, ptr %a.gep.40
-+  store i32 6, ptr %a
-+  ret void
-+}
-+
-+define void @test_overflow_promotion_retains_non_aliasing_analyzable_store(ptr noalias %a, ptr %p, i64 %i) {
-+; CHECK-LABEL: test_overflow_promotion_retains_non_aliasing_analyzable_store:%bb.0
-+; FRONTIER:       Promoting SU([[S0:[0-9]+]]) to sequencing store
-+; FRONTIER:       Promoting SU([[S1:[0-9]+]]) to sequencing store
-+; FRONTIER-NOT:   Promoting
-+; FRONTIER:       SU({{[0-9]+}}): STRWroX {{.*}} :: (store (s32) into %ir.a.gep.i)
-+; FRONTIER-NOT:   {{^}}SU(
-+; FRONTIER:       Successors:
-+; FRONTIER-NEXT:    SU([[A:[0-9]+]]): Ord Latency=0 Memory
-+; FRONTIER-NEXT:    SU([[S1]]): Ord Latency=0 Barrier
-+; FRONTIER-NOT:     Ord
-+; FRONTIER:       SU([[S1]]): STRWui {{.*}} :: (store (s32) into %ir.p)
-+; FRONTIER-NOT:   {{^}}SU(
-+; FRONTIER:       Successors:
-+; FRONTIER-NEXT:    SU([[S0]]): Ord Latency=0 Barrier
-+; FRONTIER-NEXT:    SU({{[0-9]+}}): Ord Latency=0 Barrier
-+; FRONTIER-NEXT:    SU({{[0-9]+}}): Ord Latency=0 Barrier
-+; FRONTIER-NEXT:    SU({{[0-9]+}}): Ord Latency=0 Barrier
-+; FRONTIER-NOT:     Ord
-+; FRONTIER:       {{^}}SU(
-+; FRONTIER:       SU([[A]]): STRWui {{.*}} :: (store (s32) into %ir.a)
-+; FRONTIER:       SU([[S0]]): STRWui {{.*}} :: (store (s32) into %ir.p.gep.40)
-+  %a.gep.i = getelementptr i32, ptr %a, i64 %i
-+  %p.gep.10 = getelementptr i32, ptr %p, i64 10
-+  %p.gep.20 = getelementptr i32, ptr %p, i64 20
-+  %p.gep.30 = getelementptr i32, ptr %p, i64 30
-+  %p.gep.40 = getelementptr i32, ptr %p, i64 40
-+
-+  store i32 0, ptr %a.gep.i
-+  store i32 1, ptr %p
-+  store i32 2, ptr %p.gep.10
-+  store i32 3, ptr %p.gep.20
-+  store i32 4, ptr %p.gep.30
-+  store i32 5, ptr %a
-+  store i32 6, ptr %p.gep.40
-+  ret void
-+}
-+
-+define i32 @test_overflow_promotion_retains_non_aliasing_analyzable_load(ptr noalias %a, ptr %p, i64 %i) {
-+; CHECK-LABEL: test_overflow_promotion_retains_non_aliasing_analyzable_load:%bb.0
-+; FRONTIER:       Promoting SU([[S0:[0-9]+]]) to sequencing store
-+; FRONTIER:       Promoting SU([[S1:[0-9]+]]) to sequencing store
-+; FRONTIER-NOT:   Promoting
-+; FRONTIER:       SU({{[0-9]+}}): STRWroX {{.*}} :: (store (s32) into %ir.a.gep.i)
-+; FRONTIER-NOT:   {{^}}SU(
-+; FRONTIER:       Successors:
-+; FRONTIER-NEXT:    SU([[L:[0-9]+]]): Ord Latency=1 Memory
-+; FRONTIER-NEXT:    SU([[S1]]): Ord Latency=0 Barrier
-+; FRONTIER-NOT:     Ord
-+; FRONTIER:       SU([[S1]]): STRWui {{.*}} :: (store (s32) into %ir.p)
-+; FRONTIER-NOT:   {{^}}SU(
-+; FRONTIER:       Successors:
-+; FRONTIER-NEXT:    SU([[S0]]): Ord Latency=0 Barrier
-+; FRONTIER-NEXT:    SU({{[0-9]+}}): Ord Latency=0 Barrier
-+; FRONTIER-NEXT:    SU({{[0-9]+}}): Ord Latency=0 Barrier
-+; FRONTIER-NEXT:    SU({{[0-9]+}}): Ord Latency=0 Barrier
-+; FRONTIER-NOT:     Ord
-+; FRONTIER:       {{^}}SU(
-+; FRONTIER:       SU([[L]]): {{.*}} = LDRWui {{.*}} :: (load (s32) from %ir.a)
-+; FRONTIER:       SU([[S0]]): STRWui {{.*}} :: (store (s32) into %ir.p.gep.40)
-+  %a.gep.i = getelementptr i32, ptr %a, i64 %i
-+  %p.gep.10 = getelementptr i32, ptr %p, i64 10
-+  %p.gep.20 = getelementptr i32, ptr %p, i64 20
-+  %p.gep.30 = getelementptr i32, ptr %p, i64 30
-+  %p.gep.40 = getelementptr i32, ptr %p, i64 40
-+
-+  store i32 0, ptr %a.gep.i
-+  store i32 1, ptr %p
-+  store i32 2, ptr %p.gep.10
-+  store i32 3, ptr %p.gep.20
-+  store i32 4, ptr %p.gep.30
-+  %v = load i32, ptr %a
-+  store i32 6, ptr %p.gep.40
-+  ret i32 %v
-+}
-diff -ruN --strip-trailing-cr a/llvm/test/CodeGen/AArch64/unanalyzable-store-sequencing.ll b/llvm/test/CodeGen/AArch64/unanalyzable-store-sequencing.ll
---- a/llvm/test/CodeGen/AArch64/unanalyzable-store-sequencing.ll
-+++ b/llvm/test/CodeGen/AArch64/unanalyzable-store-sequencing.ll
-@@ -372,3 +372,77 @@
-   store i64 2, ptr %p.gep.1
-   ret void
- }
-+
-+@g = external global [2 x i32]
-+
-+define i32 @test_promotion_prunes_aliasing_analyzable_entries(ptr %p) {
-+; CHECK-LABEL: test_promotion_prunes_aliasing_analyzable_entries:%bb.0
-+; CHECK:       Promoting SU([[S:[0-9]+]]) to sequencing store
-+; CHECK-NOT:   Promoting
-+
-+; CHECK:       SU({{[0-9]+}}): STRWui $wzr, {{.*}} :: (store (s32) into %ir.p.gep.10)
-+; CHECK-NOT:   {{^}}SU(
-+; CHECK:       Successors:
-+; CHECK-NEXT:    SU([[S]]): Ord Latency=0 Barrier
-+; CHECK-NOT:     Ord
-+; CHECK:       SU([[S]]): STRWui $wzr, {{.*}} :: (store (s32) into %ir.p)
-+; CHECK-NOT:   {{^}}SU(
-+; CHECK:       Successors:
-+; CHECK-NEXT:    SU([[ST:[0-9]+]]): Ord Latency=0 Memory
-+; CHECK-NEXT:    SU([[L:[0-9]+]]): Ord Latency=1 Memory
-+; CHECK-NOT:     Ord
-+; CHECK:       SU([[ST]]): STRWui $wzr, {{.*}} :: (store (s32) into @g)
-+; CHECK:       SU([[L]]): {{.*}} = LDRWui {{.*}} :: (dereferenceable load (s32) from %ir.g.gep.1)
-+  %p.gep.10 = getelementptr i32, ptr %p, i64 10
-+  %g.gep.1 = getelementptr i32, ptr @g, i64 1
-+
-+  store i32 0, ptr %p.gep.10
-+  store i32 0, ptr %p
-+  store i32 0, ptr @g
-+  %v = load i32, ptr %g.gep.1
-+  ret i32 %v
-+}
-+
-+define void @test_promotion_retains_non_aliasing_analyzable_store(ptr noalias %a, ptr %p, i64 %i) {
-+; CHECK-LABEL: test_promotion_retains_non_aliasing_analyzable_store:%bb.0
-+; CHECK:       Promoting SU([[P:[0-9]+]]) to sequencing store
-+; CHECK-NOT:   Promoting
-+
-+; CHECK:       SU({{[0-9]+}}): STRWui $wzr, {{.*}} :: (store (s32) into %ir.a)
-+; CHECK-NOT:   {{^}}SU(
-+; CHECK:       Successors:
-+; CHECK-NEXT:    SU([[LATE:[0-9]+]]): Ord Latency=0 Memory
-+; CHECK-NEXT:    SU([[P]]): Ord Latency=0 Barrier
-+; CHECK-NOT:     Ord
-+; CHECK:       SU([[P]]): STRWui $wzr, {{.*}} :: (store (s32) into %ir.p)
-+; CHECK-NOT:   Successors:
-+; CHECK:       SU([[LATE]]): STRWroX $wzr, {{.*}} :: (store (s32) into %ir.a.gep.i)
-+  %a.gep.i = getelementptr i32, ptr %a, i64 %i
-+
-+  store i32 0, ptr %a
-+  store i32 0, ptr %p
-+  store i32 0, ptr %a.gep.i
-+  ret void
-+}
-+
-+define i32 @test_promotion_retains_non_aliasing_analyzable_load(ptr noalias %a, ptr %p, i64 %i) {
-+; CHECK-LABEL: test_promotion_retains_non_aliasing_analyzable_load:%bb.0
-+; CHECK:       Promoting SU([[P:[0-9]+]]) to sequencing store
-+; CHECK-NOT:   Promoting
-+
-+; CHECK:       SU({{[0-9]+}}): STRWui $wzr, {{.*}} :: (store (s32) into %ir.a)
-+; CHECK-NOT:   {{^}}SU(
-+; CHECK:       Successors:
-+; CHECK-NEXT:    SU([[LATE:[0-9]+]]): Ord Latency=1 Memory
-+; CHECK-NEXT:    SU([[P]]): Ord Latency=0 Barrier
-+; CHECK-NOT:     Ord
-+; CHECK:       SU([[P]]): STRWui $wzr, {{.*}} :: (store (s32) into %ir.p)
-+; CHECK-NOT:   Successors:
-+; CHECK:       SU([[LATE]]): {{.*}} = LDRWroX {{.*}} :: (load (s32) from %ir.a.gep.i)
-+  %a.gep.i = getelementptr i32, ptr %a, i64 %i
-+
-+  store i32 0, ptr %a
-+  store i32 0, ptr %p
-+  %v = load i32, ptr %a.gep.i
-+  ret i32 %v
-+}
 diff -ruN --strip-trailing-cr a/llvm/test/Transforms/DeadArgElim/captures-ret.ll b/llvm/test/Transforms/DeadArgElim/captures-ret.ll
 --- a/llvm/test/Transforms/DeadArgElim/captures-ret.ll
 +++ b/llvm/test/Transforms/DeadArgElim/captures-ret.ll
@@ -736,9 +571,9 @@ diff -ruN --strip-trailing-cr a/mlir/lib/Dialect/Affine/Transforms/AffineLoopInv
  #include "mlir/Interfaces/SideEffectInterfaces.h"
 -#include "mlir/Transforms/LoopInvariantCodeMotionUtils.h"
  
- namespace mlir {
- namespace affine {
-@@ -209,9 +208,6 @@
+ #define GEN_PASS_DEF_AFFINELOOPINVARIANTCODEMOTION
+ #include "mlir/Dialect/Affine/Transforms/Passes.h.inc"
+@@ -205,9 +204,6 @@
    for (auto *op : opsToMove) {
      op->moveBefore(forOp);
    }
@@ -1034,10 +869,13 @@ diff -ruN --strip-trailing-cr a/mlir/test/Dialect/Affine/affine-loop-invariant-c
  
  // -----
  
-@@ -1130,55 +1050,6 @@
- 
- // -----
- 
+@@ -1127,55 +1047,6 @@
+ // CHECK:      affine.for
+ // CHECK-NEXT:   affine.store
+ // CHECK-NEXT:   func.call @use
+-
+-// -----
+-
 -// The yields of a hoisted value stay in place.
 -
 -#set = affine_set<(d0) : (d0 - 4 >= 0)>
@@ -1084,11 +922,8 @@ diff -ruN --strip-trailing-cr a/mlir/test/Dialect/Affine/affine-loop-invariant-c
 -  }
 -  return
 -}
--
--// -----
--
- // A non-speculatable memory-effect-free op must not be hoisted across a
- // preceding op that may terminate execution.
+ 
+ // -----
  
 diff -ruN --strip-trailing-cr a/mlir/test/Dialect/SparseTensor/sparse_kernels_to_iterator.mlir b/mlir/test/Dialect/SparseTensor/sparse_kernels_to_iterator.mlir
 --- a/mlir/test/Dialect/SparseTensor/sparse_kernels_to_iterator.mlir
@@ -1253,10 +1088,12 @@ diff -ruN --strip-trailing-cr a/mlir/test/Transforms/loop-invariant-code-motion.
    // CHECK: arith.addi %{{.*}}, %[[IF]]
  
    return %sum_result : i32
-@@ -1593,224 +1584,6 @@
+@@ -1591,224 +1582,6 @@
+   }
+   func.return %final : vector<4x4xf32>
  }
- 
- // -----
+-
+-// -----
 -
 -// Invariant ops are hoisted out of regions of ops that stay in the loop.
 -
@@ -1473,8 +1310,60 @@ diff -ruN --strip-trailing-cr a/mlir/test/Transforms/loop-invariant-code-motion.
 -  %late = arith.addi %a, %a : i32
 -  return %late : i32
 -}
--
--// -----
  
- func.func private @consume(i32)
+ // -----
  
+diff -ruN --strip-trailing-cr a/utils/bazel/llvm-project-overlay/clang/BUILD.bazel b/utils/bazel/llvm-project-overlay/clang/BUILD.bazel
+--- a/utils/bazel/llvm-project-overlay/clang/BUILD.bazel
++++ b/utils/bazel/llvm-project-overlay/clang/BUILD.bazel
+@@ -3521,6 +3521,7 @@
+         "//mlir:DataLayoutInterfaces",
+         "//mlir:FuncDialect",
+         "//mlir:FuncToLLVM",
++        "//mlir:FunctionInterfaces",
+         "//mlir:IR",
+         "//mlir:LLVMCommonConversion",
+         "//mlir:LLVMDialect",
+diff -ruN --strip-trailing-cr a/utils/bazel/llvm-project-overlay/flang/lib/Optimizer/Passes/BUILD.bazel b/utils/bazel/llvm-project-overlay/flang/lib/Optimizer/Passes/BUILD.bazel
+--- a/utils/bazel/llvm-project-overlay/flang/lib/Optimizer/Passes/BUILD.bazel
++++ b/utils/bazel/llvm-project-overlay/flang/lib/Optimizer/Passes/BUILD.bazel
+@@ -24,6 +24,7 @@
+     ),
+     deps = [
+         "//flang:CommonHeaders",
++        "//flang:LowerHeaders",
+         "//flang:SupportHeaders",
+         "//flang/include/flang/Optimizer/Builder:BuilderHeaders",
+         "//flang/include/flang/Optimizer/CodeGen:CodeGenHeaders",
+diff -ruN --strip-trailing-cr a/utils/bazel/llvm-project-overlay/lldb/unittests/BUILD.bazel b/utils/bazel/llvm-project-overlay/lldb/unittests/BUILD.bazel
+--- a/utils/bazel/llvm-project-overlay/lldb/unittests/BUILD.bazel
++++ b/utils/bazel/llvm-project-overlay/lldb/unittests/BUILD.bazel
+@@ -596,7 +596,9 @@
+         "//lldb:Utility",
+         "//lldb/source/Plugins:PluginObjectFileELF",
+         "//lldb/source/Plugins:PluginPlatformLinux",
++        "//lldb/source/Plugins:PluginScriptInterpreterNone",
+         "//lldb/source/Plugins:PluginSymbolFileSymtab",
++        "//lldb/source/Plugins:PluginTypeSystemClang",
+         "//llvm:Support",
+         "//llvm:TestingSupport",
+         "//third-party/unittest:gmock",
+@@ -1118,6 +1120,7 @@
+     name = "SymbolFileNativePDBTests",
+     srcs = glob(["SymbolFile/NativePDB/*.cpp"]),
+     deps = [
++        ":lldbSymbolHelpers",
+         ":lldbUtilityHelpers",
+         "//lldb:Core",
+         "//lldb:Host",
+diff -ruN --strip-trailing-cr a/utils/bazel/llvm-project-overlay/mlir/BUILD.bazel b/utils/bazel/llvm-project-overlay/mlir/BUILD.bazel
+--- a/utils/bazel/llvm-project-overlay/mlir/BUILD.bazel
++++ b/utils/bazel/llvm-project-overlay/mlir/BUILD.bazel
+@@ -3499,6 +3499,7 @@
+         ":ShardIncGen",
+         ":SideEffectInterfaces",
+         ":Support",
++        ":UBDialect",
+         ":ViewLikeInterface",
+         "//llvm:Support",
+     ],
