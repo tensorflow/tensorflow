@@ -40,6 +40,7 @@ package_group(
 py_library(
     name = "empty",
     strict_deps = True,
+    type_checking = False,
 )
 
 alias(
