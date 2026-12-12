@@ -207,11 +207,10 @@ def _get_sorted_col_indices(select_columns, column_names):
       results.append(names_to_indices[v])
 
   # Sort and ensure there are no duplicates
-  results = sorted(set(results))
-  if len(results) != len(select_columns):
-    sorted_names = sorted(results)
+  results = sorted(results)
+  if len(set(results)) != len(select_columns):
     duplicate_columns = set([a for a, b in zip(
-        sorted_names[:-1], sorted_names[1:]) if a == b])
+        results[:-1], results[1:]) if a == b])
     raise ValueError("The `select_columns` argument contains duplicate "
                      f"columns: {duplicate_columns}.")
   return results
