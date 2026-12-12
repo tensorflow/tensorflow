@@ -327,6 +327,7 @@ class DecodeImageV2Op : public OpKernel {
     // Output tensor and the image buffer size.
     Tensor* output = nullptr;
     int buffer_size = 0;
+    std::unique_ptr<uint8_t[]> buffer_unique_ptr;
 
     // Decode JPEG. Directly allocate to the output buffer if data type is
     // uint8 (to save extra copying). Otherwise, allocate a new uint8 buffer
@@ -359,7 +360,8 @@ class DecodeImageV2Op : public OpKernel {
           if (data_type_ == DataType::DT_UINT8) {
             return output->flat<uint8_t>().data();
           } else {
-            return new uint8_t[buffer_size];
+            buffer_unique_ptr.reset(new uint8_t[buffer_size]);
+            return buffer_unique_ptr.get();
           }
         });
 
@@ -373,8 +375,6 @@ class DecodeImageV2Op : public OpKernel {
     if (data_type_ == DataType::DT_UINT8) {
       return;
     }
-    // Make sure we don't forget to deallocate `buffer`.
-    std::unique_ptr<uint8_t[]> buffer_unique_ptr(buffer);
 
     // Convert uint8 image data to desired data type.
     // Use eigen threadpooling to speed up the copy operation.
@@ -528,6 +528,7 @@ class DecodeImageV2Op : public OpKernel {
     // uint8 only.
     Tensor* output = nullptr;
     int64_t buffer_size = 0;
+    std::unique_ptr<uint8_t[]> buffer_unique_ptr;
     std::string error_string;
     uint8_t* buffer = gif::Decode(
         input.data(), input.size(),
@@ -581,7 +582,8 @@ class DecodeImageV2Op : public OpKernel {
           if (data_type_ == DataType::DT_UINT8) {
             return output->flat<uint8_t>().data();
           } else {
-            return new uint8_t[buffer_size];
+            buffer_unique_ptr.reset(new uint8_t[buffer_size]);
+            return buffer_unique_ptr.get();
           }
         },
         &error_string, expand_animations_);
@@ -596,8 +598,6 @@ class DecodeImageV2Op : public OpKernel {
     if (data_type_ == DataType::DT_UINT8) {
       return;
     }
-    // Make sure we don't forget to deallocate `buffer`.
-    std::unique_ptr<uint8_t[]> buffer_unique_ptr(buffer);
 
     // Convert the raw uint8 buffer to desired dtype.
     // Use eigen threadpooling to speed up the copy operation.

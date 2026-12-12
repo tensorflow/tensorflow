@@ -18,6 +18,7 @@ import os.path
 
 import numpy as np
 
+from tensorflow.python.framework import dtypes
 from tensorflow.python.framework import errors_impl
 from tensorflow.python.framework import test_util
 from tensorflow.python.ops import image_ops
@@ -160,6 +161,21 @@ class DecodeImageOpTest(test.TestCase):
         errors_impl.InvalidArgumentError, "Failed to decode JXL header"
     ):
       self.evaluate(image_ops.decode_image(data))
+
+  @test_util.run_in_graph_and_eager_modes
+  def testGifMissingColorMapUint16NoLeak(self):
+    # Minimal 1x1 GIF89a with neither a global nor local color map; fails
+    # after allocate_output() in DecodeGifV2 and must not leak buffer.
+    data = (
+        b"GIF89a"
+        b"\x01\x00\x01\x00\x00\x00\x00"
+        b"\x2c\x00\x00\x00\x00\x01\x00\x01\x00\x00"
+        b"\x02\x02\x4c\x01\x00\x3b"
+    )
+    with self.assertRaisesRegex(
+        errors_impl.InvalidArgumentError, "missing color map for frame 0"
+    ):
+      self.evaluate(image_ops.decode_image(data, dtype=dtypes.uint16))
 
 
 if __name__ == "__main__":
