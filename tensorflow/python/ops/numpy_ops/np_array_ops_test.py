@@ -1447,6 +1447,21 @@ class ArrayMethodsTest(test.TestCase):
     run_test([[[1], [2], [3]]], axis=(0, 2))
     run_test([[[1], [2], [3]]], axis=-1)
     run_test([[[1], [2], [3]]], axis=-3)
+    # An empty `axis` selects no axes to squeeze, so the input is returned
+    # unchanged. `tf.squeeze` instead removes every size-1 dimension for an
+    # empty sequence (its default `axis=[]` means "squeeze all"), so
+    # `np_array_ops.squeeze` must not forward one to it unchanged.
+    run_test([[[1], [2], [3]]], axis=())
+    # NumPy raises TypeError for `list` and `range` `axis` values (it only
+    # accepts `int` and `tuple of ints`), so compare those against the
+    # unchanged input instead of `np.squeeze`.
+    for axis in ([], range(0)):
+      for fn in self.array_transforms:
+        arg = fn([[[1], [2], [3]]])
+        self.match(
+            np_array_ops.squeeze(arg, axis=axis),
+            np.array(arg),
+            msg='squeeze(axis={!r})'.format(axis))
 
   def testTranspose(self):
 
