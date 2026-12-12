@@ -245,9 +245,23 @@ tf_kernel_library(
     deps = IMAGE_DEPS + [
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/types:span",
         "@tsl//tsl/profiler/lib:traceme",
         "@xla//xla/tsl/util:byte_swap_array",
     ],
+)
+
+tf_cc_test(
+    name = "decode_image_op_test",
+    size = "small",
+    srcs = ["decode_image_op_test.cc"],
+    deps = [
+        ":decode_image_op",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
+    ] + IMAGE_TEST_DEPS,
 )
 
 tf_kernel_library(
@@ -566,6 +580,7 @@ cc_library(
         "//tensorflow/core/platform:byte_order",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/types:span",
         "@tsl//tsl/profiler/lib:traceme",
         "@xla//xla/tsl/util:byte_swap_array",
     ],
