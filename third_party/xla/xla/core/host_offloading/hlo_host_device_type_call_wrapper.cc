@@ -582,6 +582,11 @@ HloHostDeviceTypeCallWrapper::RemoveTupleParameters(HloCallInstruction* call) {
               TupleUtil::GetTupleInstructionAtIndex(*called_comp_parameter,
                                                     operand_tuple_index);
 
+          if (called_comp_leaf_instr == nullptr) {
+            // Unused tuple element.
+            return absl::OkStatus();
+          }
+
           if (!operand_tuple_shape_tree.IsLeaf(operand_tuple_index)) {
             TF_RET_CHECK(absl::c_all_of(called_comp_leaf_instr->users(),
                                         [&](HloInstruction* user) -> bool {
@@ -591,11 +596,6 @@ HloHostDeviceTypeCallWrapper::RemoveTupleParameters(HloCallInstruction* call) {
                 << "Unsupported: Expected host tuple parameter to be "
                    "decomposed into GTEs"
                 << called_comp_leaf_instr->ToString();
-            return absl::OkStatus();
-          }
-
-          if (called_comp_leaf_instr == nullptr) {
-            // Unused tuple element.
             return absl::OkStatus();
           }
 
