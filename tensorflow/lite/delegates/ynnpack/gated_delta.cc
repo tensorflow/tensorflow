@@ -2247,13 +2247,17 @@ class GatedDeltaDelegateKernelImpl final : public GatedDeltaDelegateKernel {
         context, subgraph_, tensor_to_value_id_, &next_external_id,
         chunked_.has_value() ? &*chunked_ : nullptr, node_info_));
 
-    auto init_subgraph = [this, old_runtime = old_runtime.release()]() {
+    const uint32_t runtime_flags =
+        chunked_.has_value() ? YNN_RUNTIME_FLAG_RETAIN_MEMORY : 0;
+    auto init_subgraph = [this, old_runtime = old_runtime.release(),
+                          runtime_flags]() {
       ynn_threadpool_t ynn_tp =
           reinterpret_cast<ynn_threadpool_t>(thread_pool_);
       init_status_ = ynn_optimize_subgraph(subgraph_, ynn_tp, 0);
       ynn_delete_runtime(old_runtime);
       if (init_status_ == ynn_status_success) {
-        init_status_ = ynn_create_runtime(subgraph_, ynn_tp, 0, &runtime_);
+        init_status_ =
+            ynn_create_runtime(subgraph_, ynn_tp, runtime_flags, &runtime_);
       }
       ynn_delete_subgraph(subgraph_);
       subgraph_ = nullptr;
@@ -2351,6 +2355,10 @@ class GatedDeltaDelegateKernelImpl final : public GatedDeltaDelegateKernel {
       return kTfLiteOk;
     }
 
+    struct PoolGuard {
+      ynn_runtime_t runtime;
+      ~PoolGuard() { ynn_release_runtime_memory(runtime); }
+    } pool_guard{runtime_};
     const void* cur_state = state_in_tensor.data.raw;
     const bool state_aliased = (cur_state == s_ping);
     const bool use_strided = !c.is_block;
