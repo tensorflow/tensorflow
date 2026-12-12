@@ -30,6 +30,7 @@ limitations under the License.
 #include "absl/status/status.h"
 #include "absl/strings/str_format.h"
 #include "absl/types/span.h"
+#include "xla/pjrt/proto/strided_gather.pb.h"
 #include "xla/pjrt/transpose.h"
 #include "xla/util.h"
 
