@@ -53,10 +53,16 @@ class HloHostDeviceTypeCallWrapper : public HloModulePass {
   }
 
   // Materializes constants on the host computation to avoid unnecessary device
-  // to host transfers.
+  // to host transfers. Dead parameters are removed together with their call
+  // operands. If the called computation has multiple callers, clones it before
+  // mutating so other callers are unaffected. The clone shares its nested
+  // subcomputations (e.g., `while` bodies) with the original, so a caller that
+  // needs those to have a single caller must flatten the call graph afterwards.
   //
-  // Returns an an updated call instruction/computation that does not
-  // contain constant operands/parameters.
+  // Returns an updated call instruction/computation that does not contain
+  // constant operands/parameters. Returns `call` itself, without cloning, when
+  // there is nothing to materialize or remove. Otherwise, the returned call may
+  // target a clone, so callers must re-read `called_computation()` from it.
   static absl::StatusOr<HloCallInstruction*>
   MaterializeConstantsOnHostComputation(HloCallInstruction* call);
 
@@ -64,10 +70,15 @@ class HloHostDeviceTypeCallWrapper : public HloModulePass {
   // of a tuple parameter becomes a separate parameter of the called
   // computation. Parameters of the called computation that are dead (including
   // ones that were already dead before this transformation) are removed
-  // together with their call operands.
+  // together with their call operands. If the called computation has multiple
+  // callers, clones it before mutating so other callers are unaffected. The
+  // clone shares its nested subcomputations (e.g. `while` bodies) with the
+  // original, so a caller that needs those to have a single caller must flatten
+  // the call graph afterwards.
   //
   // Returns an updated call instruction/computation that does not contain
-  // tuple parameters/operands.
+  // tuple parameters/operands. The returned call may target a clone, so
+  // callers must re-read `called_computation()` from it.
   static absl::StatusOr<HloCallInstruction*> RemoveTupleParameters(
       HloCallInstruction* call);
 

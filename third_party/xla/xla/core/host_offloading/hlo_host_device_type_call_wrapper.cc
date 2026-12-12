@@ -36,6 +36,7 @@ limitations under the License.
 #include "xla/core/host_offloading/annotate_host_compute_offload.h"
 #include "xla/frontend_attributes.h"
 #include "xla/hlo/ir/hlo_computation.h"
+#include "xla/hlo/ir/hlo_computation_utils.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/ir/hlo_opcode.h"
@@ -537,6 +538,19 @@ absl::StatusOr<bool> RemoveDevicePlacementAnnotationsFromHostComputations(
   }
   return changed;
 }
+
+// Clones `call`'s called computation if it has multiple callers, rewiring
+// `call` to the clone so in-place parameter/body mutations cannot corrupt
+// sibling callers.
+HloComputation* CloneCalledComputationIfShared(HloCallInstruction* call) {
+  HloComputation* called_computation = call->called_computation();
+  if (called_computation->caller_instructions().size() > 1) {
+    called_computation =
+        hlo_computation_utils::CloneComputation(called_computation);
+    call->set_to_apply(called_computation);
+  }
+  return called_computation;
+}
 }  // namespace
 
 /*static*/ absl::StatusOr<HloCallInstruction*>
@@ -558,6 +572,8 @@ HloHostDeviceTypeCallWrapper::RemoveTupleParameters(HloCallInstruction* call) {
   TF_RET_CHECK(call->operand_count() == called_computation->num_parameters())
       << "Expected the number of operands of " << call->name()
       << " to match the number of parameters of " << called_computation->name();
+
+  called_computation = CloneCalledComputationIfShared(call);
 
   // The call operand feeding each parameter of the called computation, indexed
   // by parameter number. Operands of the leaf parameters created below are
@@ -660,24 +676,18 @@ HloHostDeviceTypeCallWrapper::RemoveTupleParameters(HloCallInstruction* call) {
 /*static*/ absl::StatusOr<HloCallInstruction*>
 HloHostDeviceTypeCallWrapper::MaterializeConstantsOnHostComputation(
     HloCallInstruction* call) {
-  std::vector<HloInstruction*> non_constant_operands;
   HloComputation* called_computation = call->called_computation();
+  // Defense in depth: reject malformed calls before the indexed parameter
+  // lookups below so a mismatch returns an error instead of aborting.
+  TF_RET_CHECK(call->operand_count() == called_computation->num_parameters())
+      << "Expected the number of operands of " << call->name()
+      << " to match the number of parameters of " << called_computation->name();
 
-  absl::flat_hash_set<int64_t> dead_param_indices;
-  for (HloInstruction* param : called_computation->parameter_instructions()) {
-    if (param->IsDead()) {
-      dead_param_indices.insert(param->parameter_number());
-    }
-  }
-  // Remove any existing dead parameters.
-  ABSL_RETURN_IF_ERROR(
-      called_computation->RemoveUnusedParametersFromAnyComputation());
-
-  int skipped_params = 0;
+  std::vector<HloInstruction*> non_constant_operands;
+  std::vector<std::pair<int64_t, HloInstruction*>> constant_param_replacements;
   for (int64_t operand_no = 0; operand_no < call->operand_count();
        ++operand_no) {
-    if (dead_param_indices.contains(operand_no)) {
-      ++skipped_params;
+    if (called_computation->parameter_instruction(operand_no)->IsDead()) {
       continue;
     }
     HloInstruction* operand = call->mutable_operand(operand_no);
@@ -693,13 +703,7 @@ HloHostDeviceTypeCallWrapper::MaterializeConstantsOnHostComputation(
     }
 
     if (constant_operand != nullptr) {
-      HloInstruction* cloned_constant =
-          called_computation->AddInstruction(constant_operand->Clone());
-      HloInstruction* called_computation_parameter =
-          called_computation->parameter_instruction(operand_no -
-                                                    skipped_params);
-      ABSL_RETURN_IF_ERROR(
-          called_computation_parameter->ReplaceAllUsesWith(cloned_constant));
+      constant_param_replacements.emplace_back(operand_no, constant_operand);
     } else {
       non_constant_operands.push_back(operand);
     }
@@ -709,7 +713,17 @@ HloHostDeviceTypeCallWrapper::MaterializeConstantsOnHostComputation(
     return call;
   }
 
-  // Remove any parameter that were constants and are now unused.
+  called_computation = CloneCalledComputationIfShared(call);
+  for (const auto& [param_no, constant_operand] : constant_param_replacements) {
+    HloInstruction* cloned_constant =
+        called_computation->AddInstruction(constant_operand->Clone());
+    ABSL_RETURN_IF_ERROR(
+        called_computation->parameter_instruction(param_no)->ReplaceAllUsesWith(
+            cloned_constant));
+  }
+
+  // Remove parameters that were already dead or became dead after constant
+  // materialization.
   ABSL_RETURN_IF_ERROR(
       called_computation->RemoveUnusedParametersFromAnyComputation());
 

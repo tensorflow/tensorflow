@@ -15,6 +15,8 @@ limitations under the License.
 
 #include "xla/core/host_offloading/host_compute_asyncifier.h"
 
+#include <vector>
+
 #include "absl/base/casts.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/log/check.h"
@@ -29,6 +31,7 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/ir/hlo_opcode.h"
+#include "xla/hlo/transforms/simplifiers/flatten_call_graph.h"
 #include "xla/hlo/transforms/simplifiers/hlo_dce.h"
 #include "xla/hlo/transforms/simplifiers/tuple_simplifier.h"
 #include "xla/layout.h"
@@ -73,6 +76,8 @@ absl::StatusOr<bool> HostComputeAsyncifier::RunImpl(
                backend_config_device_type_is_host_fn_(inst);
       },
       /*suffix=*/"host");
+  bool cloned_host_computation = false;
+  std::vector<HloComputation*> host_computations;
   for (HloComputation* computation :
        module->MakeNonfusionComputations(execution_threads)) {
     for (HloInstruction* call : computation->instructions()) {
@@ -85,22 +90,28 @@ absl::StatusOr<bool> HostComputeAsyncifier::RunImpl(
       VLOG(1) << "Host Call: " << call->name();
 
       HloComputation* parent_computation = call->parent();
-      HloComputation* host_computation = call->called_computations().front();
       HloCallInstruction* call_instr =
           absl::down_cast<HloCallInstruction*>(call);
       CHECK_NE(call_instr, nullptr);
+      HloComputation* original_host_computation =
+          call_instr->called_computation();
 
       ABSL_ASSIGN_OR_RETURN(
           HloCallInstruction * call_instr_no_tuple_operands,
           HloHostDeviceTypeCallWrapper::RemoveTupleParameters(call_instr));
       ABSL_RETURN_IF_ERROR(TupleSimplifier().Run(module).status());
       ABSL_ASSIGN_OR_RETURN(
-          HloInstruction * call_instr_no_constants,
+          HloCallInstruction * call_instr_no_constants,
           HloHostDeviceTypeCallWrapper::MaterializeConstantsOnHostComputation(
               call_instr_no_tuple_operands));
 
       VLOG(1) << "Call instruction without constants: "
               << call_instr_no_constants->name();
+
+      HloComputation* host_computation =
+          call_instr_no_constants->called_computation();
+      cloned_host_computation |=
+          (host_computation != original_host_computation);
 
       TF_RET_CHECK(call_instr_no_constants->operands().size() ==
                    host_computation->num_parameters())
@@ -134,13 +145,33 @@ absl::StatusOr<bool> HostComputeAsyncifier::RunImpl(
               << async_done->name();
       ABSL_RETURN_IF_ERROR(call_instr_no_constants->ReplaceAllUsesWith(async_done));
 
-      RemoveTilesAndMemorySpaces(host_computation);
+      host_computations.push_back(host_computation);
 
       modified = true;
     }
   }
 
   if (modified) {
+    // Strip tiles and memory spaces only after all host calls have been
+    // asyncified so an uncloned shared host callee still matches the layout of
+    // sibling callers visited later in the loop.
+    absl::flat_hash_set<HloComputation*> stripped_host_computations;
+    for (HloComputation* host_computation : host_computations) {
+      if (stripped_host_computations.insert(host_computation).second) {
+        RemoveTilesAndMemorySpaces(host_computation);
+      }
+    }
+    // HloComputation::Clone() reuses while/conditional subcomputations within
+    // the same module, so a cloned host computation shares them with the
+    // original. Re-flatten non-call subcomputations across the host thread;
+    // kCall callees intentionally stay shared. This runs over the whole host
+    // thread rather than only the cloned subtrees, and is gated so uncloned
+    // runs are unaffected.
+    if (cloned_host_computation) {
+      ABSL_RETURN_IF_ERROR(FlattenCallGraph(FlattenCallGraph::SkipCloningForCalls)
+                          .Run(module, {HloInstruction::kHostThread})
+                          .status());
+    }
     ABSL_RETURN_IF_ERROR(HloDCE().Run(module).status());
 
     if (module->has_schedule()) {
