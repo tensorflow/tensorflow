@@ -14,6 +14,7 @@ limitations under the License.
 ==============================================================================*/
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -154,6 +155,88 @@ TEST(TestDepthwiseConv, TestDepthwiseConv) {
   const int kTestsToRun = 10 * 1000;
   for (int i = 0; i < kTestsToRun; i++) {
     TestOneDepthwiseConv();
+  }
+}
+
+TEST(TestDepthwiseConv, Avx23x3EdgeCasesAndThreading) {
+  for (int depth : {1, 7, 15, 16, 17, 23, 24, 31, 32, 48}) {
+    for (int stride : {1, 2}) {
+      for (int dilation : {1, 2}) {
+        for (FusedActivationFunctionType ac :
+             {FusedActivationFunctionType::kNone,
+              FusedActivationFunctionType::kRelu,
+              FusedActivationFunctionType::kRelu1,
+              FusedActivationFunctionType::kRelu6}) {
+          for (PaddingType padding :
+               {PaddingType::kSame, PaddingType::kValid}) {
+            const int batch = 2;
+            const int in_h = 7;
+            const int in_w = 9;
+            RuntimeShape input_shape({batch, in_h, in_w, depth});
+            RuntimeShape output_shape;
+            int pad_w = 0, pad_h = 0;
+            if (!ComputeConvSizes(input_shape, depth, 3, 3, stride, dilation,
+                                  dilation, padding, &output_shape, &pad_w,
+                                  &pad_h)) {
+              continue;
+            }
+            RuntimeShape filter_shape({1, 3, 3, depth});
+            RuntimeShape bias_shape({1, 1, 1, depth});
+            std::vector<float> input_data(input_shape.FlatSize());
+            std::vector<float> filter_data(filter_shape.FlatSize());
+            std::vector<float> bias_data(depth);
+            FillRandom(&input_data, -1.f, 1.f);
+            FillRandom(&filter_data, -1.f, 1.f);
+            FillRandom(&bias_data, -2.f, 2.f);
+
+            DepthwiseParams params;
+            params.padding_type = padding;
+            params.padding_values.width = pad_w;
+            params.padding_values.height = pad_h;
+            params.stride_width = stride;
+            params.stride_height = stride;
+            params.dilation_width_factor = dilation;
+            params.dilation_height_factor = dilation;
+            params.depth_multiplier = 1;
+            GetActivationMinMax(ac, &params.float_activation_min,
+                                &params.float_activation_max);
+
+            std::vector<float> ref(output_shape.FlatSize());
+            reference_ops::DepthwiseConv(params, input_shape, input_data.data(),
+                                         filter_shape, filter_data.data(),
+                                         bias_shape, bias_data.data(),
+                                         output_shape, ref.data());
+
+            // Verify multithread slicing along batch (thread_dim = 0).
+            std::vector<float> out_batch(output_shape.FlatSize(), -999.f);
+            for (int b = 0; b < batch; ++b) {
+              optimized_ops::DepthwiseConvImpl(
+                  params, input_shape, input_data.data(), filter_shape,
+                  filter_data.data(), bias_shape, bias_data.data(),
+                  output_shape, out_batch.data(), CpuFlags(), b, b + 1,
+                  /*thread_dim=*/0);
+            }
+            // Verify multithread slicing along rows (thread_dim = 1).
+            std::vector<float> out_row(output_shape.FlatSize(), -999.f);
+            const int out_h = output_shape.Dims(1);
+            const int mid = out_h / 2;
+            optimized_ops::DepthwiseConvImpl(
+                params, input_shape, input_data.data(), filter_shape,
+                filter_data.data(), bias_shape, bias_data.data(), output_shape,
+                out_row.data(), CpuFlags(), 0, mid, /*thread_dim=*/1);
+            optimized_ops::DepthwiseConvImpl(
+                params, input_shape, input_data.data(), filter_shape,
+                filter_data.data(), bias_shape, bias_data.data(), output_shape,
+                out_row.data(), CpuFlags(), mid, out_h, /*thread_dim=*/1);
+
+            for (size_t i = 0; i < ref.size(); ++i) {
+              ASSERT_NEAR(out_batch[i], ref[i], 1e-5f);
+              ASSERT_NEAR(out_row[i], ref[i], 1e-5f);
+            }
+          }
+        }
+      }
+    }
   }
 }
 }  // namespace

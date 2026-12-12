@@ -16,6 +16,9 @@ limitations under the License.
 #define TENSORFLOW_LITE_KERNELS_INTERNAL_OPTIMIZED_DEPTHWISECONV_FLOAT_H_
 
 #include <algorithm>
+#ifdef __AVX2__
+#include <immintrin.h>
+#endif
 
 #include "ruy/profiler/instrumentation.h"  // from @ruy
 #include "tensorflow/lite/kernels/internal/optimized/cpu_check.h"
@@ -1034,6 +1037,62 @@ inline void DepthwiseConvImpl(
   for (int b = batch_start; b < batch_end; ++b) {
     for (int out_y = row_start; out_y < row_end; ++out_y) {
       const int in_y_origin = (out_y * stride_height) - pad_height;
+#ifdef __AVX2__
+      // AVX2 fast path for 3x3 filters with depth multiplier 1 and at least
+      // kChannelBlock channels. For each output pixel in this row, channels
+      // are processed kChannelBlock at a time in two 8-float registers: start
+      // from the bias, add input * filter for each of the 9 taps that falls
+      // inside the input, clamp, and store. Input, filter, and output are all
+      // channel-innermost, so every load and store is contiguous. A channel
+      // count that is not a multiple of kChannelBlock is handled by re-running
+      // the last kChannelBlock-wide window, which recomputes identical values.
+      // Multiply and add stay separate (no FMA), as in the generic path.
+      if (bias_data != nullptr && depth_multiplier == 1 && filter_height == 3 &&
+          filter_width == 3 && output_depth >= 16) {
+        constexpr size_t kFloatsPerVector = 8;
+        constexpr size_t kChannelBlock = 2 * kFloatsPerVector;
+        const size_t depth = output_depth;
+        const size_t row_stride = input_height_stride;
+        const float* input_batch = input_data + b * input_batch_stride;
+        const __m256 activation_min = _mm256_set1_ps(output_activation_min);
+        const __m256 activation_max = _mm256_set1_ps(output_activation_max);
+        for (int out_x = 0; out_x < output_width;
+             ++out_x, output_ptr += depth) {
+          const int in_x_origin = out_x * stride_width - pad_width;
+          for (size_t block = 0; block < depth; block += kChannelBlock) {
+            const size_t channel = std::min(block, depth - kChannelBlock);
+            __m256 acc[2] = {
+                _mm256_loadu_ps(bias_data + channel),
+                _mm256_loadu_ps(bias_data + channel + kFloatsPerVector)};
+            for (int tap = 0; tap < 9; ++tap) {
+              const int in_y = in_y_origin + (tap / 3) * dilation_height_factor;
+              const int in_x = in_x_origin + (tap % 3) * dilation_width_factor;
+              if (in_y < 0 || in_y >= input_height || in_x < 0 ||
+                  in_x >= input_width) {
+                continue;
+              }
+              const float* input_pixel =
+                  input_batch + in_y * row_stride + in_x * depth + channel;
+              const float* filter_tap = filter_data + tap * depth + channel;
+              for (size_t half = 0; half < 2; ++half) {
+                const size_t offset = half * kFloatsPerVector;
+                acc[half] = _mm256_add_ps(
+                    acc[half],
+                    _mm256_mul_ps(_mm256_loadu_ps(input_pixel + offset),
+                                  _mm256_loadu_ps(filter_tap + offset)));
+              }
+            }
+            for (size_t half = 0; half < 2; ++half) {
+              _mm256_storeu_ps(
+                  output_ptr + channel + half * kFloatsPerVector,
+                  _mm256_max_ps(activation_min,
+                                _mm256_min_ps(activation_max, acc[half])));
+            }
+          }
+        }
+        continue;
+      }
+#endif
       const int filter_y_start =
           std::max(0, (-in_y_origin + dilation_height_factor - 1) /
                           dilation_height_factor);
