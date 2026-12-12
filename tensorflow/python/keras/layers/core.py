@@ -1050,6 +1050,12 @@ class Lambda(Layer):
           custom_objects=custom_objects,
           printable_module_name='function in Lambda layer')
     elif function_type == 'lambda':
+      if generic_utils.in_safe_mode():
+        raise ValueError(
+            'Requested the deserialization of a `Lambda` layer in `safe_mode`. '
+            'This layer carries a Python bytecode block that can execute '
+            'arbitrary code when loaded. If you trust the source of the '
+            'model, you can pass `safe_mode=False` to `load_model()`.')
       # Unsafe deserialization from bytecode
       function = generic_utils.func_load(
           config[func_attr_name], globs=globs)
