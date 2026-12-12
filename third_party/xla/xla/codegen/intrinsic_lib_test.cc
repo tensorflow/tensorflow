@@ -135,7 +135,7 @@ TEST(IntrinsicLibTest, DefinesWideAtan) {
   )";
   auto context = std::make_unique<llvm::LLVMContext>();
   std::unique_ptr<llvm::Module> module =
-      ParseEmbeddedBitcode(*context, std::string(kKernel));
+      ParseEmbeddedBitcode(*context, kKernel);
   IntrinsicFunctionLib lib((IntrinsicOptions()));
   lib.Vectorizations();
   EXPECT_THAT(lib.DefineIntrinsicFunctions(*module),
