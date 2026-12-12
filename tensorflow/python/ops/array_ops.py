@@ -6183,8 +6183,10 @@ def searchsorted(sorted_sequence,
   values = ops.convert_to_tensor(values, name="values")
   values_shape = shape_internal(values)
 
+  search_values_shape = values_shape
   if values.shape.rank == 0:
     values = expand_dims(values, 0)
+    search_values_shape = shape_internal(values)
 
   sequence_outer = sorted_sequence.shape[:-1]
   values_outer = values.shape[:-1]
@@ -6192,7 +6194,6 @@ def searchsorted(sorted_sequence,
   if not sequence_outer.is_compatible_with(values_outer):
     raise ValueError(f"{message} Got {sequence_outer} and {values_outer}.")
 
-  search_values_shape = shape_internal(values)
   if not (sequence_outer.is_fully_defined() and values_outer.is_fully_defined()):
     sequence_outer_shape = sequence_shape[:-1]
     values_outer_shape = search_values_shape[:-1]
