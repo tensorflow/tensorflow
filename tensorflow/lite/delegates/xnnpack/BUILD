@@ -477,6 +477,7 @@ cc_library(
     testonly = 1,
     srcs = ["binary_elementwise_tester.cc"],
     hdrs = ["binary_elementwise_tester.h"],
+    features = ["-libcxx_bounded_iterator_assertions"],
     deps = [
         ":test_util",
         "//tensorflow/compiler/mlir/lite/schema:schema_conversion_utils",
@@ -825,6 +826,7 @@ cc_library(
     testonly = 1,
     srcs = ["quantized_binary_elementwise_tester.cc"],
     hdrs = ["quantized_binary_elementwise_tester.h"],
+    features = ["-libcxx_bounded_iterator_assertions"],
     deps = [
         "//tensorflow/compiler/mlir/lite/schema:schema_conversion_utils",
         "//tensorflow/lite:framework",
