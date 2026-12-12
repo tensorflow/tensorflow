@@ -62,6 +62,7 @@ tf_cc_test(
         "//tensorflow/compiler/mlir/lite/schema:schema_fbs",
         "//tensorflow/compiler/mlir/lite/schema:schema_fbs_with_mutable",
         "@com_google_googletest//:gtest_main",
+        "@flatbuffers",
     ],
 )
 
