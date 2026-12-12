@@ -24,6 +24,7 @@ limitations under the License.
 #include "absl/status/statusor.h"
 #include "absl/strings/ascii.h"
 #include "absl/strings/string_view.h"
+#include "xla/autotune_cache.pb.h"
 #include "xla/backends/core/autotuner/in_memory_store.h"
 #include "xla/backends/gpu/core/autotuner/autotuner_cache.h"
 #include "xla/backends/gpu/target_config/target_config.h"

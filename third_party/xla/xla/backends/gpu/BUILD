@@ -444,6 +444,7 @@ xla_test(
     srcs = ["gpu_compiler_cross_compilation_gb200_test.cc"],
     backends = ["gb200"],
     deps = [
+        "//xla:autotune_cache_proto_cc",
         "//xla:xla_proto_cc",
         "//xla/backends/core/autotuner:in_memory_store",
         "//xla/backends/gpu/core/autotuner:autotuner_cache",
