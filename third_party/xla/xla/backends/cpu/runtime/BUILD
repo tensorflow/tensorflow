@@ -192,6 +192,105 @@ xla_cc_test(
     ],
 )
 
+cc_library(
+    name = "shared_object_function_library_linux",
+    srcs = [
+        "shared_object_function_library.cc",
+        "shared_object_function_library_linux.cc",
+    ],
+    hdrs = ["shared_object_function_library.h"],
+    tags = if_google(["avoid_dep"]),
+    target_compatible_with = ["@platforms//os:linux"],
+    visibility = ["//visibility:private"],
+    # dlopen maps the image executable after startup, which Strict W^X forbids.
+    deps = [
+        ":function_library",
+        "//xla/backends/cpu/codegen:builtin_symbols",
+        "@com_google_absl//absl/cleanup",
+        "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/log",
+        "@com_google_absl//absl/memory",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:str_format",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/types:any_span",
+    ],
+)
+
+cc_library(
+    name = "shared_object_function_library_unsupported",
+    srcs = [
+        "shared_object_function_library.cc",
+        "shared_object_function_library_unsupported.cc",
+    ],
+    hdrs = ["shared_object_function_library.h"],
+    tags = if_google(["avoid_dep"]),
+    visibility = ["//visibility:private"],
+    deps = [
+        ":function_library",
+        "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings:str_format",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/types:any_span",
+    ],
+)
+
+# Must not depend on LLVM: it's the loader for runtimes that can't link LLVM.
+cc_library(
+    name = "shared_object_function_library",
+    hdrs = ["shared_object_function_library.h"],
+    deps = [
+        ":function_library",
+        "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/types:any_span",
+    ] + select({
+        "@platforms//os:linux": [
+            ":shared_object_function_library_linux",  # keep: implements shared_object_function_library.h
+        ],
+        "//conditions:default": [
+            ":shared_object_function_library_unsupported",  # keep: implements shared_object_function_library.h
+        ],
+    }),
+)
+
+xla_cc_test(
+    name = "shared_object_function_library_test",
+    srcs = ["shared_object_function_library_test.cc"],
+    tags = [
+        # Shared objects can only be linked and loaded on Linux.
+        "no_mac",
+        "no_windows",
+        # The loaded shared objects aren't MSan-instrumented.
+        "nomsan",
+    ],
+    deps = [
+        ":function_library",
+        ":kernel_c_api",
+        ":shared_object_function_library",
+        "//xla/backends/cpu/codegen:builtin_symbols",
+        "//xla/backends/cpu/codegen:shared_object_linker",
+        "//xla/backends/cpu/codegen:shared_object_test_util",
+        "//xla/service/cpu:executable_proto_cc",
+        "@com_google_absl//absl/base:core_headers",
+        "@com_google_absl//absl/log:check",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:str_format",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_googletest//:gtest_main",
+        "@llvm-project//llvm:TargetParser",
+    ],
+)
+
 tf_proto_library(
     name = "thunk_proto",
     srcs = ["thunk.proto"],
