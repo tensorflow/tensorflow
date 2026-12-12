@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
