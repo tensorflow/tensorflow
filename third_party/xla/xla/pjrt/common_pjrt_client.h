@@ -184,6 +184,12 @@ class CommonPjRtClient : public PjRtClient {
       std::optional<absl::Span<int64_t const>> host_byte_strides,
       const Shape& device_shape);
 
+  // Returns the work runner for host<->device linearization/delinearization on
+  // `memory_space`, routing to a per-NUMA-node worker pool when available and
+  // falling back to `async_work_runner()` otherwise.
+  AsyncWorkRunner* GetLinearizeWorkRunner(
+      const PjRtMemorySpace* memory_space) const;
+
   int64_t chunked_transfer_target_bytes() const {
     return chunked_transfer_target_bytes_;
   }
@@ -976,6 +982,7 @@ class CommonPjRtClient : public PjRtClient {
   AsyncWorkRunner* async_work_runner_ = nullptr;
   std::unique_ptr<HostMemoryAllocator> host_memory_allocator_;
   std::unique_ptr<LinearizeThrottler> linearize_throttler_;
+  std::vector<std::unique_ptr<AsyncWorkRunner>> linearize_work_runners_;
 
   bool allow_fallback_for_donation_ = false;
   bool supports_two_phase_launch_ = true;
