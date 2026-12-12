@@ -298,6 +298,32 @@ class SumReductionTest(BaseReductionTest):
       np_arr = self._makeIncremental((2,) * rank, dtypes.bfloat16)
       self._compareAllAxes(np_arr, rtol=1e-3, atol=5.)
 
+  def testFloat16Accumulation(self):
+    # float16 sums must accumulate in float32 like bfloat16; the half
+    # accumulator rounds intermediate sums (59970 instead of 60000 below).
+    x_np = np.full((3, 2), 10000.0, dtype=np.float16)
+    with ops.device("/cpu:0"):
+      res = self.evaluate(math_ops.reduce_sum(constant_op.constant(x_np)))
+    self.assertAllClose(float(res), 60000.0, rtol=1e-6, atol=0.0)
+
+    x_np = np.full((4096,), 0.1, dtype=np.float16)
+    with ops.device("/cpu:0"):
+      res = self.evaluate(math_ops.reduce_sum(constant_op.constant(x_np)))
+    self.assertAllClose(
+        float(res), float(x_np.astype(np.float64).sum()), rtol=1e-3, atol=0.0
+    )
+
+    x_np = np.transpose(
+        np.full((50, 50, 50), 0.1, dtype=np.float16)[::2, ::2, ::2], (2, 0, 1)
+    )
+    with ops.device("/cpu:0"):
+      res = self.evaluate(
+          math_ops.reduce_sum(constant_op.constant(x_np), axis=[0, 1])
+      )
+    self.assertAllClose(
+        res, x_np.astype(np.float64).sum(axis=(0, 1)), rtol=1e-3, atol=0.0
+    )
+
   @test_util.run_deprecated_v1
   def testFloat32(self):
     for rank in range(1, _MAX_RANK + 1):
