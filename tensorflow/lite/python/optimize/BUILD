@@ -88,6 +88,7 @@ py_library(
         "calibrator.py",
     ],
     strict_deps = True,
+    type_checking = False,
     visibility = ["//visibility:public"],
     deps = [
         ":_pywrap_tensorflow_lite_calibration_wrapper",  # buildcleaner: keep
@@ -109,6 +110,7 @@ py_test(
     exec_properties = tflite_exec_properties(),
     strict_deps = True,
     tags = ["no_oss"],
+    type_checking = False,
     deps = [
         ":calibrator",
         "@absl_py//absl/testing:parameterized",

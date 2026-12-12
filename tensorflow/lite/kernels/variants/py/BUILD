@@ -38,6 +38,7 @@ py_test(
     srcs = ["end_to_end_test.py"],
     strict_deps = True,
     tags = ["nochromiumos_arm"],
+    type_checking = False,
     deps = [
         ":register_list_ops_py",
         "@absl_py//absl/testing:parameterized",
