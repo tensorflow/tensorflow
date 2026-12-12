@@ -42,6 +42,19 @@ limitations under the License.
 namespace tensorflow {
 namespace gif {
 
+// Decodes the GIF data at `srcdata` (`datasize` bytes) into RGB frames.
+//
+// `allocate_output` provides the buffer for the frames (frame major, then row,
+// then pixel) and receives the number of frames, the width and height of the
+// largest frame and the channel count (3). The buffer is returned on success
+// and nullptr on failure, with the reason in `error_string`, which stays
+// empty when `allocate_output` returned nullptr.
+//
+// A frame is returned only if giflib could decode all of its pixels and the
+// data blocks that hold them end with the block terminator. If the data is
+// defective after at least one complete frame, for example a last frame that
+// is cut short or a missing trailer, the complete frames are still returned
+// and `error_string` describes the defect.
 uint8_t* Decode(
     const void* srcdata, int datasize,
     const std::function<uint8_t*(int, int, int, int)>& allocate_output,
