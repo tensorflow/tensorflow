@@ -675,7 +675,7 @@ cc_library(
         "@tsl//tsl/platform:env",
         "@xla//xla/python/ifrt",
         "@xla//xla/python/ifrt:test_util",
-        "@xla//xla/python/pjrt_ifrt:tfrt_cpu_client_test_lib",
+        "@xla//xla/python/pjrt_ifrt:pjrt_cpu_client_test_lib",
         "@xla//xla/tsl/framework/test_util:mock_serving_device_selector",
     ],
 )

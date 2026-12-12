@@ -82,7 +82,7 @@ tf_cc_test(
         "@xla//xla/python/ifrt",
         "@xla//xla/python/ifrt:test_util",
         "@xla//xla/python/pjrt_ifrt",
-        "@xla//xla/python/pjrt_ifrt:tfrt_cpu_client_test_lib",
+        "@xla//xla/python/pjrt_ifrt:pjrt_cpu_client_test_lib",
         "@xla//xla/tsl/framework:serving_device_selector",
         "@xla//xla/tsl/framework/test_util:mock_serving_device_selector",
         "@xla//xla/tsl/lib/core:status_test_util",
