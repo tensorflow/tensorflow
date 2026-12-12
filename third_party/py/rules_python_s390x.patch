@@ -1,0 +1,14 @@
+diff --git a/python/private/pypi/extension.bzl b/python/private/pypi/extension.bzl
+index cafe245e..cf659139 100644
+--- a/python/private/pypi/extension.bzl
++++ b/python/private/pypi/extension.bzl
+@@ -76,7 +76,7 @@ def default_platforms():
+     platforms = {}
+
+     # Linux platforms
+-    for cpu in ["x86_64", "aarch64"]:
++    for cpu in ["x86_64", "aarch64", "s390x"]:
+         for freethreaded in ["", "_freethreaded"]:
+             platform_name = "linux_{}{}".format(cpu, freethreaded)
+             platforms[platform_name] = {
+
