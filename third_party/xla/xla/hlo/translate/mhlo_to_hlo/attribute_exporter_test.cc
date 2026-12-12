@@ -26,10 +26,15 @@ limitations under the License.
 #include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
+#include "llvm/ADT/APInt.h"
 #include "llvm/ADT/ArrayRef.h"
+#include "llvm/ADT/SmallVector.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/IR/Attributes.h"
+#include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinOps.h"
+#include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/MLIRContext.h"
 #include "mlir/IR/OwningOpRef.h"
 #include "mlir/Parser/Parser.h"
@@ -55,6 +60,7 @@ namespace xla {
 namespace {
 
 using ::absl_testing::StatusIs;
+using ::testing::ElementsAre;
 using ::testing::HasSubstr;
 using ::testing::NotNull;
 using ::testing::Optional;
@@ -669,6 +675,209 @@ TEST_F(AttributeExporterTest, ProjectOriginalValueProtoEmptyLeaf) {
   ASSERT_EQ(projected_empty->elements_size(), 1);
   EXPECT_TRUE(projected_empty->elements(0).shape_index().empty());
   EXPECT_FALSE(projected_empty->elements(0).has_original_array());
+}
+
+TEST_F(AttributeExporterTest, ConvertInputOutputAliasValidAndEmpty) {
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::optional<xla::HloInputOutputAliasProto> empty_proto,
+      ConvertInputOutputAlias(llvm::ArrayRef<mlir::Attribute>()));
+  EXPECT_FALSE(empty_proto.has_value());
+
+  mlir::Builder builder(context_.get());
+  auto make_entry = [&](llvm::ArrayRef<int64_t> output_idx, int64_t param_num,
+                        llvm::ArrayRef<int64_t> param_idx,
+                        absl::string_view kind) -> mlir::Attribute {
+    mlir::NamedAttribute alias_fields[3] = {
+        builder.getNamedAttr("parameter_index",
+                             builder.getDenseI64ArrayAttr(param_idx)),
+        builder.getNamedAttr("parameter_number",
+                             builder.getI64IntegerAttr(param_num)),
+        builder.getNamedAttr("kind", builder.getStringAttr(kind)),
+    };
+    mlir::NamedAttribute entry_fields[2] = {
+        builder.getNamedAttr("output_index",
+                             builder.getDenseI64ArrayAttr(output_idx)),
+        builder.getNamedAttr("alias", builder.getDictionaryAttr(alias_fields)),
+    };
+    return builder.getDictionaryAttr(entry_fields);
+  };
+
+  llvm::SmallVector<mlir::Attribute> entries = {
+      make_entry({0, 1}, 2, {3}, "may_alias"),
+      make_entry({}, 0, {}, "must_alias"),
+      make_entry({1}, 1, {0, 2}, "undefined_alias"),
+  };
+
+  TF_ASSERT_OK_AND_ASSIGN(std::optional<xla::HloInputOutputAliasProto> proto,
+                          ConvertInputOutputAlias(entries));
+  ASSERT_TRUE(proto.has_value());
+  ASSERT_EQ(proto->entries_size(), 3);
+
+  EXPECT_THAT(proto->entries(0).output_shape_index(), ElementsAre(0, 1));
+  EXPECT_EQ(proto->entries(0).parameter_number(), 2);
+  EXPECT_THAT(proto->entries(0).parameter_shape_index(), ElementsAre(3));
+  EXPECT_EQ(proto->entries(0).kind(), xla::Kind::MAY_ALIAS);
+
+  EXPECT_TRUE(proto->entries(1).output_shape_index().empty());
+  EXPECT_EQ(proto->entries(1).parameter_number(), 0);
+  EXPECT_TRUE(proto->entries(1).parameter_shape_index().empty());
+  EXPECT_EQ(proto->entries(1).kind(), xla::Kind::MUST_ALIAS);
+
+  EXPECT_THAT(proto->entries(2).output_shape_index(), ElementsAre(1));
+  EXPECT_EQ(proto->entries(2).parameter_number(), 1);
+  EXPECT_THAT(proto->entries(2).parameter_shape_index(), ElementsAre(0, 2));
+  EXPECT_EQ(proto->entries(2).kind(), xla::Kind::UNDEFINED_ALIAS);
+}
+
+TEST_F(AttributeExporterTest,
+       ConvertInputOutputAliasMalformedReturnsInvalidArgument) {
+  mlir::Builder builder(context_.get());
+
+  auto make_alias = [&](mlir::Attribute param_idx, mlir::Attribute param_num,
+                        mlir::Attribute kind) {
+    mlir::NamedAttribute fields[3] = {
+        builder.getNamedAttr("parameter_index", param_idx),
+        builder.getNamedAttr("parameter_number", param_num),
+        builder.getNamedAttr("kind", kind),
+    };
+    return builder.getDictionaryAttr(fields);
+  };
+  auto make_valid_alias = [&]() {
+    return make_alias(builder.getDenseI64ArrayAttr({0}),
+                      builder.getI64IntegerAttr(0),
+                      builder.getStringAttr("may_alias"));
+  };
+  auto make_valid_entry = [&]() -> mlir::Attribute {
+    mlir::NamedAttribute entry_fields[2] = {
+        builder.getNamedAttr("output_index", builder.getDenseI64ArrayAttr({0})),
+        builder.getNamedAttr("alias", make_valid_alias()),
+    };
+    return builder.getDictionaryAttr(entry_fields);
+  };
+  auto expect_invalid = [&](llvm::ArrayRef<mlir::Attribute> attrs) {
+    EXPECT_THAT(ConvertInputOutputAlias(attrs),
+                StatusIs(absl::StatusCode::kInvalidArgument));
+  };
+
+  // Null or non-DictionaryAttr array elements.
+  expect_invalid({mlir::Attribute()});
+  expect_invalid({builder.getStringAttr("not_a_dict")});
+
+  // Missing or non-DictionaryAttr "alias".
+  expect_invalid({builder.getDictionaryAttr({})});
+  mlir::NamedAttribute bad_alias_entry[2] = {
+      builder.getNamedAttr("alias", builder.getStringAttr("bad")),
+      builder.getNamedAttr("output_index", builder.getDenseI64ArrayAttr({0})),
+  };
+  expect_invalid({builder.getDictionaryAttr(bad_alias_entry)});
+
+  // Type confusion on "output_index" (StringAttr instead of DenseI64ArrayAttr).
+  mlir::NamedAttribute bad_output_idx_entry[2] = {
+      builder.getNamedAttr("alias", make_valid_alias()),
+      builder.getNamedAttr("output_index", builder.getStringAttr("AAAAAAAA")),
+  };
+  expect_invalid({builder.getDictionaryAttr(bad_output_idx_entry)});
+
+  // Missing "output_index".
+  mlir::NamedAttribute missing_output_idx_entry[1] = {
+      builder.getNamedAttr("alias", make_valid_alias()),
+  };
+  expect_invalid({builder.getDictionaryAttr(missing_output_idx_entry)});
+
+  // Wrong types for inner "alias" fields.
+  auto expect_bad_alias = [&](mlir::Attribute param_idx,
+                              mlir::Attribute param_num, mlir::Attribute kind) {
+    mlir::NamedAttribute entry_fields[2] = {
+        builder.getNamedAttr("output_index", builder.getDenseI64ArrayAttr({0})),
+        builder.getNamedAttr("alias", make_alias(param_idx, param_num, kind)),
+    };
+    expect_invalid({builder.getDictionaryAttr(entry_fields)});
+  };
+  auto param_idx = builder.getDenseI64ArrayAttr({0});
+  auto i64_zero = builder.getI64IntegerAttr(0);
+  auto may_alias = builder.getStringAttr("may_alias");
+
+  expect_bad_alias(builder.getStringAttr("AAAAAAAA"), i64_zero, may_alias);
+  expect_bad_alias(param_idx, builder.getStringAttr("0"), may_alias);
+  expect_bad_alias(param_idx, i64_zero, i64_zero);
+
+  // BoolAttr (i1), non-64-bit, unsigned, >64-bit, or negative IntegerAttr for
+  // "parameter_number".
+  expect_bad_alias(param_idx, builder.getBoolAttr(true), may_alias);
+  expect_bad_alias(param_idx, builder.getI32IntegerAttr(0), may_alias);
+  expect_bad_alias(param_idx, builder.getI64IntegerAttr(-1), may_alias);
+
+  auto ui64_type =
+      mlir::IntegerType::get(context_.get(), 64, mlir::IntegerType::Unsigned);
+  expect_bad_alias(param_idx, mlir::IntegerAttr::get(ui64_type, 0), may_alias);
+
+  auto i128_type = mlir::IntegerType::get(context_.get(), 128);
+  auto i128_zero = mlir::IntegerAttr::get(i128_type, llvm::APInt(128, 0));
+  expect_bad_alias(param_idx, i128_zero, may_alias);
+
+  // Valid entry followed by malformed entry must reject the entire attribute.
+  expect_invalid({make_valid_entry(), builder.getDictionaryAttr({})});
+}
+
+TEST_F(AttributeExporterTest,
+       ConvertMlirHloToHloModuleRejectsMalformedInputOutputAlias) {
+  constexpr absl::string_view poc_mlir = R"mlir(
+    module attributes {
+      mhlo.input_output_alias = [
+        {
+          alias = {
+            parameter_index = 7 : i64,
+            parameter_number = 0 : i64,
+            kind = 0 : i64
+          },
+          output_index = "AAAAAAAA"
+        }
+      ]
+    } {
+      func.func @main() -> () {
+        return
+      }
+    }
+  )mlir";
+  TF_ASSERT_OK_AND_ASSIGN(mlir::OwningOpRef<mlir::ModuleOp> poc_module,
+                          ParseMlirModule(poc_mlir));
+  EXPECT_THAT(mlir::ConvertMlirHloToHloModule(*poc_module),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+
+  constexpr absl::string_view missing_keys_mlir = R"mlir(
+    module attributes { mhlo.input_output_alias = [ {} ] } {
+      func.func @main() -> () {
+        return
+      }
+    }
+  )mlir";
+  TF_ASSERT_OK_AND_ASSIGN(mlir::OwningOpRef<mlir::ModuleOp> missing_module,
+                          ParseMlirModule(missing_keys_mlir));
+  EXPECT_THAT(mlir::ConvertMlirHloToHloModule(*missing_module),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+
+  constexpr absl::string_view non_array_mlir = R"mlir(
+    module attributes { mhlo.input_output_alias = "invalid" } {
+      func.func @main() -> () {
+        return
+      }
+    }
+  )mlir";
+  TF_ASSERT_OK_AND_ASSIGN(mlir::OwningOpRef<mlir::ModuleOp> non_array_module,
+                          ParseMlirModule(non_array_mlir));
+  EXPECT_THAT(mlir::ConvertMlirHloToHloModule(*non_array_module),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+
+  constexpr absl::string_view empty_alias_mlir = R"mlir(
+    module attributes { mhlo.input_output_alias = [] } {
+      func.func @main() -> () {
+        return
+      }
+    }
+  )mlir";
+  TF_ASSERT_OK_AND_ASSIGN(mlir::OwningOpRef<mlir::ModuleOp> empty_module,
+                          ParseMlirModule(empty_alias_mlir));
+  EXPECT_OK(mlir::ConvertMlirHloToHloModule(*empty_module).status());
 }
 
 }  // namespace

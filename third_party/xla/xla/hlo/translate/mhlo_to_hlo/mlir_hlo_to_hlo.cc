@@ -6489,11 +6489,20 @@ absl::Status ConvertMlirHloToHlo(mlir::ModuleOp module,
       *hlo_module.mutable_spmd_output_sharding() = *std::move(sharding);
     }
   }
-  if (auto input_output_alias =
-          module->getAttrOfType<mlir::ArrayAttr>(xla::kMhloInputOutputAlias)) {
-    if (std::optional<xla::HloInputOutputAliasProto> input_output_alias_proto =
-            xla::ConvertInputOutputAlias(input_output_alias.getValue())) {
-      *hlo_module.mutable_input_output_alias() = *input_output_alias_proto;
+  if (auto input_output_alias_attr =
+          module->getAttr(xla::kMhloInputOutputAlias)) {
+    auto input_output_alias =
+        mlir::dyn_cast<mlir::ArrayAttr>(input_output_alias_attr);
+    if (!input_output_alias) {
+      return absl::InvalidArgumentError(
+          "mhlo.input_output_alias must be an array attribute");
+    }
+    ABSL_ASSIGN_OR_RETURN(
+        std::optional<xla::HloInputOutputAliasProto> input_output_alias_proto,
+        xla::ConvertInputOutputAlias(input_output_alias.getValue()));
+    if (input_output_alias_proto) {
+      *hlo_module.mutable_input_output_alias() =
+          *std::move(input_output_alias_proto);
     }
   }
   if (auto spmd_parameters_sharding = module->getAttrOfType<mlir::ArrayAttr>(

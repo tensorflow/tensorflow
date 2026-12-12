@@ -135,8 +135,8 @@ std::optional<xla::OriginalValueProto> ComposeOriginalValueProto(
 // shape, with empty original arrays.
 xla::OriginalValueProto CreateEmptyOriginalValueProto(const xla::Shape& shape);
 
-std::optional<xla::HloInputOutputAliasProto> ConvertInputOutputAlias(
-    llvm::ArrayRef<mlir::Attribute> aliasing);
+absl::StatusOr<std::optional<xla::HloInputOutputAliasProto>>
+ConvertInputOutputAlias(llvm::ArrayRef<mlir::Attribute> aliasing);
 
 template <typename OutputOperandAliasAttrTy>
 absl::StatusOr<

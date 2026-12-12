@@ -27,6 +27,7 @@ limitations under the License.
 #include "absl/algorithm/container.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
+#include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/escaping.h"
@@ -758,32 +759,69 @@ std::optional<xla::OriginalValueProto> ConvertOriginalValue(
   return original_value;
 }
 
-std::optional<xla::HloInputOutputAliasProto> ConvertInputOutputAlias(
-    llvm::ArrayRef<mlir::Attribute> aliasing) {
+absl::StatusOr<std::optional<xla::HloInputOutputAliasProto>>
+ConvertInputOutputAlias(llvm::ArrayRef<mlir::Attribute> aliasing) {
   if (aliasing.empty()) {
     return std::nullopt;
   }
 
   xla::HloInputOutputAliasProto input_output_alias_proto;
   for (auto attr : aliasing) {
-    auto entry_attr = mlir::cast<mlir::DictionaryAttr>(attr);
-    auto alias_attr = mlir::cast<mlir::DictionaryAttr>(entry_attr.get("alias"));
-    mlir::ArrayRef<int64_t> output_index =
-        mlir::cast<mlir::DenseI64ArrayAttr>(entry_attr.get("output_index"))
-            .asArrayRef();
-    mlir::ArrayRef<int64_t> parameter_index =
-        mlir::cast<mlir::DenseI64ArrayAttr>(alias_attr.get("parameter_index"))
-            .asArrayRef();
+    auto entry_attr = mlir::dyn_cast_or_null<mlir::DictionaryAttr>(attr);
+    if (!entry_attr) {
+      return absl::InvalidArgumentError(
+          "Expected DictionaryAttr entry in mhlo.input_output_alias.");
+    }
+    auto alias_attr =
+        mlir::dyn_cast_or_null<mlir::DictionaryAttr>(entry_attr.get("alias"));
+    if (!alias_attr) {
+      return absl::InvalidArgumentError(
+          "Expected DictionaryAttr for 'alias' in mhlo.input_output_alias.");
+    }
+    auto output_index_attr = mlir::dyn_cast_or_null<mlir::DenseI64ArrayAttr>(
+        entry_attr.get("output_index"));
+    if (!output_index_attr) {
+      return absl::InvalidArgumentError(
+          "Expected DenseI64ArrayAttr for 'output_index' in "
+          "mhlo.input_output_alias.");
+    }
+    auto parameter_index_attr = mlir::dyn_cast_or_null<mlir::DenseI64ArrayAttr>(
+        alias_attr.get("parameter_index"));
+    if (!parameter_index_attr) {
+      return absl::InvalidArgumentError(
+          "Expected DenseI64ArrayAttr for 'parameter_index' in "
+          "mhlo.input_output_alias.");
+    }
+    auto parameter_number_attr = mlir::dyn_cast_or_null<mlir::IntegerAttr>(
+        alias_attr.get("parameter_number"));
+    if (!parameter_number_attr ||
+        !parameter_number_attr.getType().isSignlessInteger(64)) {
+      return absl::InvalidArgumentError(
+          "Expected 64-bit signless IntegerAttr for 'parameter_number' in "
+          "mhlo.input_output_alias.");
+    }
+    int64_t parameter_number = parameter_number_attr.getInt();
+    if (parameter_number < 0) {
+      return absl::InvalidArgumentError(
+          "Expected non-negative 'parameter_number' in "
+          "mhlo.input_output_alias.");
+    }
+    auto kind_attr =
+        mlir::dyn_cast_or_null<mlir::StringAttr>(alias_attr.get("kind"));
+    if (!kind_attr) {
+      return absl::InvalidArgumentError(
+          "Expected StringAttr for 'kind' in mhlo.input_output_alias.");
+    }
+
+    mlir::ArrayRef<int64_t> output_index = output_index_attr.asArrayRef();
+    mlir::ArrayRef<int64_t> parameter_index = parameter_index_attr.asArrayRef();
     HloInputOutputAliasProto::AliasEntryProto entry;
     entry.mutable_output_shape_index()->Add(output_index.begin(),
                                             output_index.end());
-    entry.set_parameter_number(
-        mlir::cast<mlir::IntegerAttr>(alias_attr.get("parameter_number"))
-            .getInt());
+    entry.set_parameter_number(parameter_number);
     entry.mutable_parameter_shape_index()->Add(parameter_index.begin(),
                                                parameter_index.end());
-    mlir::StringRef kind =
-        mlir::cast<mlir::StringAttr>(alias_attr.get("kind")).getValue();
+    mlir::StringRef kind = kind_attr.getValue();
     if (kind == "may_alias") {
       entry.set_kind(xla::Kind::MAY_ALIAS);
     } else if (kind == "must_alias") {
