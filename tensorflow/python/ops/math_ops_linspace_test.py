@@ -123,6 +123,30 @@ class LinspaceTest(test_util.TensorFlowTestCase, parameterized.TestCase):
     self.assertEqual(np_dtype, actual.dtype)
     self.assertAllEqual([1.0, 4.0, 7.0, 10.0], actual.astype(np.float32))
 
+  @parameterized.parameters([
+      (dtypes.float16, 0.0, 100.0, 300),
+      (dtypes.bfloat16, 0.0, 1000.0, 216),
+  ])
+  def testLinspaceHalfAndBfloat16Precision(self, dtype, start, stop, num):
+    # tf.linspace is composed from other ops; it must interpolate half and
+    # bfloat16 in float32 like the LinSpace kernel, instead of accumulating
+    # rounding in the narrow dtype step and products.
+    np_dtype = dtype.as_numpy_dtype
+    actual = self.evaluate(
+        math_ops.linspace(
+            np.array(start, np_dtype), np.array(stop, np_dtype), num
+        )
+    )
+    start32 = np.float32(np_dtype(start))
+    stop32 = np.float32(np_dtype(stop))
+    step32 = (stop32 - start32) / np.float32(num - 1)
+    expected = start32 + step32 * np.arange(num, dtype=np.float32)
+    expected[0] = start32
+    expected[-1] = stop32
+    expected = expected.astype(np_dtype).astype(np.float32)
+    self.assertEqual(np_dtype, actual.dtype)
+    self.assertAllEqual(expected, actual.astype(np.float32))
+
 
 if __name__ == "__main__":
   googletest.main()
