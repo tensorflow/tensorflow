@@ -7148,6 +7148,26 @@ class DecodeImageTest(test_util.TensorFlowTestCase, parameterized.TestCase):
             crop_size=[1, 1])
         self.evaluate(op)
 
+  def testImageCropAndResizeOverflowNaN(self):
+    res = self.evaluate(
+        image_ops_impl.crop_and_resize_v2(
+            image=array_ops.ones((1, 5, 5, 1)),
+            boxes=[[0.0, 0.0, 1.0e+38, 1.0]],
+            box_indices=[0],
+            crop_size=[2, 2],
+            extrapolation_value=9.0))
+    self.assertAllEqual(res, [[[[9.0], [9.0]], [[9.0], [9.0]]]])
+
+  def testImageCropAndResizeFloatRoundingBounds(self):
+    res = self.evaluate(
+        image_ops_impl.crop_and_resize_v2(
+            image=array_ops.ones((1, 16777220, 1, 1)),
+            boxes=[[1.0, 0.0, 1.0, 1.0]],
+            box_indices=[0],
+            crop_size=[1, 1],
+            extrapolation_value=9.0))
+    self.assertAllEqual(res, [[[[9.0]]]])
+
   def testImageCropAndResizeWithInvalidInput(self):
     with self.session():
       with self.assertRaises((errors.InvalidArgumentError, ValueError)):
