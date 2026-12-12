@@ -19,14 +19,45 @@ limitations under the License.
 
 #include <string>
 
+#include "absl/strings/match.h"
+
 namespace tflite {
 namespace gpu {
 namespace metal {
 namespace {
+AppleInfo::Family GetAppleGpuFamily(id<MTLDevice> device, AppleInfo::Family default_family) {
+  if (@available(macOS 10.15, iOS 13.0, tvOS 13.0, *)) {
+    for (int family = static_cast<int>(AppleInfo::Family::kApple10);
+         family >= static_cast<int>(AppleInfo::Family::kApple1); --family) {
+      const MTLGPUFamily mtl_family =
+          static_cast<MTLGPUFamily>(static_cast<NSInteger>(MTLGPUFamilyApple1) + family - 1);
+      if ([device supportsFamily:mtl_family]) {
+        return static_cast<AppleInfo::Family>(family);
+      }
+    }
+  }
+  return default_family;
+}
+
 GpuInfo CreateGpuInfoFromMetalDevice(id<MTLDevice> device) {
-  std::string device_name = std::string([[device name] UTF8String]);
   GpuInfo gpu_info;
+  if (device == nil) {
+    gpu_info.gpu_api = GpuApi::kMetal;
+    return gpu_info;
+  }
+  const char* utf8_name = [[device name] UTF8String];
+  const std::string device_name = utf8_name != nullptr ? utf8_name : "";
   GetGpuInfoFromDeviceDescription(device_name, GpuApi::kMetal, &gpu_info);
+  gpu_info.metal_info.is_simulator = absl::StrContainsIgnoreCase(device_name, "simulator");
+  gpu_info.metal_info.is_paravirtual = absl::StrContainsIgnoreCase(device_name, "paravirtual");
+
+  // MTLSimDevice caps supportsFamily: at MTLGPUFamilyApple2, which routes
+  // TEXTURE_2D tensors through MTLStorageModeShared buffer-backed textures
+  // that Simulator forbids. Keeping the kApple4 default uses BUFFER storage.
+  if (gpu_info.IsApple() && gpu_info.apple_info.gpu_type == AppleGpu::kUnknown &&
+      !gpu_info.metal_info.is_simulator) {
+    gpu_info.apple_info.gpu_family = GetAppleGpuFamily(device, gpu_info.apple_info.gpu_family);
+  }
 
   if (gpu_info.apple_info.gpu_type == AppleGpu::kA15) {
     struct utsname system_info;
@@ -106,10 +137,7 @@ MetalDevice::MetalDevice(id<MTLDevice> device) : device_(device) {
 }
 
 bool MetalDevice::IsLanguageVersion2orHigher() const {
-  auto version = info_.metal_info.language_version;
-  return version != MetalLanguageVersion::kMetal1_0 &&
-         version != MetalLanguageVersion::kMetal1_1 &&
-         version != MetalLanguageVersion::kMetal1_2;
+  return info_.metal_info.IsMslVersionEqualOrHigher(2, 0);
 }
 
 }  // namespace metal

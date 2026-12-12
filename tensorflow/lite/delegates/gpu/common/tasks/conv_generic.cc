@@ -1251,10 +1251,9 @@ WorkGroupSizeOption CreateWorkGroupSizeOption(
   return wg;
 }
 
-ConvGeneric::ConvParams GetConvParamsForA7A8(const AppleInfo& apple_info,
-                                             bool x_kernel_is_1,
-                                             bool y_kernel_is_1, int src_slices,
-                                             const BHWC& dst_shape) {
+ConvGeneric::ConvParams GetConvParamsForA7A8(
+    const AppleInfo& apple_info, bool x_kernel_is_1, bool y_kernel_is_1,
+    bool different_weights_for_height, int src_slices, const BHWC& dst_shape) {
   const int dst_slices = DivideRoundUp(dst_shape.c, 4);
   int blk_total_size = GetRecommendedBlockSize(apple_info, dst_shape);
   int3 block_size = int3(1, 1, 1);
@@ -1302,25 +1301,27 @@ ConvGeneric::ConvParams GetConvParamsForA7A8(const AppleInfo& apple_info,
         {4, 2, 1}, WorkGroupSizeOption::ThreadMapping::kDefault, 1.25f,
         dst_shape, params.block_size));
   }
-  options.push_back(CreateWorkGroupSizeOption(
-      {32, 1, 1}, WorkGroupSizeOption::ThreadMapping::kLinearSpatial, 1.0f,
-      dst_shape, params.block_size));
-  if (!apple_info.IsFamilyApple1()) {
+  if (!different_weights_for_height) {
     options.push_back(CreateWorkGroupSizeOption(
-        {16, 1, 1}, WorkGroupSizeOption::ThreadMapping::kLinearSpatial, 1.01f,
+        {32, 1, 1}, WorkGroupSizeOption::ThreadMapping::kLinearSpatial, 1.0f,
         dst_shape, params.block_size));
-    options.push_back(CreateWorkGroupSizeOption(
-        {8, 1, 1}, WorkGroupSizeOption::ThreadMapping::kLinearSpatial, 1.25f,
-        dst_shape, params.block_size));
-    options.push_back(CreateWorkGroupSizeOption(
-        {32, 1, 1}, WorkGroupSizeOption::ThreadMapping::kLinearAll, 3.1 * 1.0f,
-        dst_shape, params.block_size));
-    options.push_back(CreateWorkGroupSizeOption(
-        {16, 1, 1}, WorkGroupSizeOption::ThreadMapping::kLinearAll, 3.1 * 1.01f,
-        dst_shape, params.block_size));
-    options.push_back(CreateWorkGroupSizeOption(
-        {8, 1, 1}, WorkGroupSizeOption::ThreadMapping::kLinearAll, 3.1 * 1.25f,
-        dst_shape, params.block_size));
+    if (!apple_info.IsFamilyApple1()) {
+      options.push_back(CreateWorkGroupSizeOption(
+          {16, 1, 1}, WorkGroupSizeOption::ThreadMapping::kLinearSpatial, 1.01f,
+          dst_shape, params.block_size));
+      options.push_back(CreateWorkGroupSizeOption(
+          {8, 1, 1}, WorkGroupSizeOption::ThreadMapping::kLinearSpatial, 1.25f,
+          dst_shape, params.block_size));
+      options.push_back(CreateWorkGroupSizeOption(
+          {32, 1, 1}, WorkGroupSizeOption::ThreadMapping::kLinearAll,
+          3.1 * 1.0f, dst_shape, params.block_size));
+      options.push_back(CreateWorkGroupSizeOption(
+          {16, 1, 1}, WorkGroupSizeOption::ThreadMapping::kLinearAll,
+          3.1 * 1.01f, dst_shape, params.block_size));
+      options.push_back(CreateWorkGroupSizeOption(
+          {8, 1, 1}, WorkGroupSizeOption::ThreadMapping::kLinearAll,
+          3.1 * 1.25f, dst_shape, params.block_size));
+    }
   }
 
   float optimum = options[0].work_groups_count * options[0].penalty *
@@ -1388,11 +1389,9 @@ ConvGeneric::ConvParams GetConvParamsForA7A8(const AppleInfo& apple_info,
   return params;
 }
 
-ConvGeneric::ConvParams GetConvParamsForA9AndHigher(const AppleInfo& apple_info,
-                                                    bool x_kernel_is_1,
-                                                    bool y_kernel_is_1,
-                                                    int src_slices,
-                                                    const BHWC& dst_shape) {
+ConvGeneric::ConvParams GetConvParamsForA9AndHigher(
+    const AppleInfo& apple_info, bool x_kernel_is_1, bool y_kernel_is_1,
+    bool different_weights_for_height, int src_slices, const BHWC& dst_shape) {
   const int dst_slices = DivideRoundUp(dst_shape.c, 4);
   int blk_total_size = GetRecommendedBlockSize(apple_info, dst_shape);
   int3 block_size = int3(1, 1, 1);
@@ -1433,17 +1432,19 @@ ConvGeneric::ConvParams GetConvParamsForA9AndHigher(const AppleInfo& apple_info,
   int g1 = GetGroupsCount(dst_shape, params.work_group_size, params.block_size);
   int g2 = GetGroupsCountForLinearWH(dst_shape, {32, 1, 1}, params.block_size);
   int g3 = GetGroupsCountForLinearWHS(dst_shape, {32, 1, 1}, params.block_size);
-  if (g2 < g1) {
-    params.linear_spatial = true;
-    params.work_group_size = int3(32, 1, 1);
-    params.work_group_launch_order = int3(0, 1, 2);
-  }
-  float precise_threshold = apple_info.IsBionic() ? 1.0f : 1.04f;
-  float precise_ratio = static_cast<float>(g2) / static_cast<float>(g3);
-  if (precise_ratio > precise_threshold) {
-    params.linear_spatial = false;
-    params.linear_all = true;
-    params.work_group_size = int3(32, 1, 1);
+  if (!different_weights_for_height) {
+    if (g2 < g1) {
+      params.linear_spatial = true;
+      params.work_group_size = int3(32, 1, 1);
+      params.work_group_launch_order = int3(0, 1, 2);
+    }
+    float precise_threshold = apple_info.IsBionic() ? 1.0f : 1.04f;
+    float precise_ratio = static_cast<float>(g2) / static_cast<float>(g3);
+    if (precise_ratio > precise_threshold) {
+      params.linear_spatial = false;
+      params.linear_all = true;
+      params.work_group_size = int3(32, 1, 1);
+    }
   }
   int total_elements = params.block_size.x * params.block_size.y *
                        params.block_size.z * params.block_size.w;
@@ -1480,10 +1481,12 @@ ConvGeneric::ConvParams ConvGeneric::GuessBestParamsApple(
     bool different_weights_for_height, const BHWC& dst_shape) {
   if (gpu_info.apple_info.IsLocalMemoryPreferredOverGlobal()) {
     return GetConvParamsForA7A8(gpu_info.apple_info, x_kernel_is_1,
-                                y_kernel_is_1, src_depth, dst_shape);
+                                y_kernel_is_1, different_weights_for_height,
+                                src_depth, dst_shape);
   } else {
-    return GetConvParamsForA9AndHigher(gpu_info.apple_info, x_kernel_is_1,
-                                       y_kernel_is_1, src_depth, dst_shape);
+    return GetConvParamsForA9AndHigher(
+        gpu_info.apple_info, x_kernel_is_1, y_kernel_is_1,
+        different_weights_for_height, src_depth, dst_shape);
   }
 }
 

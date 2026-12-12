@@ -213,8 +213,8 @@ struct AppleInfo {
   };
   AppleInfo() = default;
   explicit AppleInfo(const std::string& gpu_description);
-  AppleGpu gpu_type;
-  Family gpu_family;
+  AppleGpu gpu_type = AppleGpu::kUnknown;
+  Family gpu_family = Family::kApple1;
 
   bool IsFamilyApple1() const;
   bool IsFamilyApple2() const;
@@ -535,20 +535,23 @@ enum class MetalLanguageVersion {
 };
 
 struct MetalInfo {
-  MetalLanguageVersion language_version;
+  MetalLanguageVersion language_version = MetalLanguageVersion::kUnknown;
 
-  int max_work_group_size_x;
-  int max_work_group_size_y;
-  int max_work_group_size_z;
+  int max_work_group_size_x = 0;
+  int max_work_group_size_y = 0;
+  int max_work_group_size_z = 0;
 
-  uint64_t buffer_max_size;
+  uint64_t buffer_max_size = 0;
 
-  uint64_t image2d_max_width;
-  uint64_t image2d_max_height;
-  uint64_t image_array_max_layers;
-  uint64_t image3d_max_width;
-  uint64_t image3d_max_height;
-  uint64_t image3d_max_depth;
+  uint64_t image2d_max_width = 0;
+  uint64_t image2d_max_height = 0;
+  uint64_t image_array_max_layers = 0;
+  uint64_t image3d_max_width = 0;
+  uint64_t image3d_max_height = 0;
+  uint64_t image3d_max_depth = 0;
+
+  bool is_simulator = false;
+  bool is_paravirtual = false;
 
   bool IsSIMDMatMulSupported() const;
   // MSL is Metal shading language

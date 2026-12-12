@@ -16,6 +16,7 @@ limitations under the License.
 #include "tensorflow/lite/delegates/gpu/common/gpu_info.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cstdint>
 #include <map>
 #include <string>
@@ -28,6 +29,22 @@ limitations under the License.
 namespace tflite {
 namespace gpu {
 namespace {
+
+bool ContainsWholeToken(const std::string& text, const std::string& token) {
+  auto is_alnum = [](char c) {
+    return std::isalnum(static_cast<unsigned char>(c)) != 0;
+  };
+  for (std::string::size_type pos = text.find(token); pos != std::string::npos;
+       pos = text.find(token, pos + 1)) {
+    const std::string::size_type end = pos + token.size();
+    const bool start_ok = pos == 0 || !is_alnum(text[pos - 1]);
+    const bool end_ok = end == text.size() || !is_alnum(text[end]);
+    if (start_ok && end_ok) {
+      return true;
+    }
+  }
+  return false;
+}
 
 GpuVendor GetGpuVendor(const std::string& gpu_description) {
   const std::map<std::string, GpuVendor> kMapping = {
@@ -435,7 +452,7 @@ AppleInfo::AppleInfo(const std::string& gpu_description) {
   gpu_type = AppleGpu::kUnknown;
   std::string gpu_name = "";
   for (const auto& v : kMapping) {
-    if (gpu_description.find(v.first) != std::string::npos &&
+    if (ContainsWholeToken(gpu_description, v.first) &&
         v.first.size() > gpu_name.size()) {
       gpu_name = v.first;
       gpu_type = v.second;
@@ -471,7 +488,10 @@ AppleInfo::Family AppleInfo::GetGpuFamily() const {
              gpu_type == AppleGpu::kA20Pro) {
     return AppleInfo::Family::kApple10;
   }
-  return AppleInfo::Family::kApple1;
+  // Default unrecognized Apple GPUs to kApple4 (BUFFER storage and FP16
+  // compute without assuming Apple7+ simdgroup_matrix). MetalDevice refines
+  // this at runtime via [MTLDevice supportsFamily:].
+  return AppleInfo::Family::kApple4;
 }
 
 bool AppleInfo::IsFamilyApple1() const {
