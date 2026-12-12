@@ -197,6 +197,12 @@ def linspace_nd(start, stop, num, name=None, axis=0):
     # the result is sliced in the end so a correct result is returned for
     # num == 1, and num == 0.
     n_steps = gen_math_ops.maximum(num_int - 1, 1)
+    # Interpolate half and bfloat16 in float32, like the LinSpace kernel, and
+    # narrow once at the end; computing the step in the narrow dtype loses
+    # precision relative to np.linspace.
+    if start.dtype in (dtypes.float16, dtypes.bfloat16):
+      expanded_start = cast(expanded_start, dtypes.float32)
+      expanded_stop = cast(expanded_stop, dtypes.float32)
     delta = (expanded_stop - expanded_start) / cast(n_steps,
                                                     expanded_stop.dtype)
     # Re-cast tensors as delta.
@@ -226,7 +232,10 @@ def linspace_nd(start, stop, num, name=None, axis=0):
         (shape[0:axis], array_ops.reshape(num_int, [1]), shape[axis + 1 :]),
         axis=0,
     )
-    return array_ops.slice(concatenated, begin, size)
+    result = array_ops.slice(concatenated, begin, size)
+    if start.dtype in (dtypes.float16, dtypes.bfloat16):
+      result = cast(result, start.dtype)
+    return result
 
 
 linspace = linspace_nd
