@@ -3649,6 +3649,8 @@ PartitionConvOnBatchOrFeatureGroupedDims(
   if (original_hlo->feature_group_count() > 1 ||
       original_hlo->batch_group_count() > 1) {
     const auto& dnums = original_hlo->convolution_dimension_numbers();
+    const int64_t output_feature_shards =
+        ShardCountAtDim(output_sharding, dnums.output_feature_dimension());
     std::optional<DotConvolutionDimsInfo> new_dims_mapping;
     if (original_hlo->feature_group_count() > 1) {
       const int64_t input_feature_dim = dnums.input_feature_dimension();
@@ -3660,12 +3662,15 @@ PartitionConvOnBatchOrFeatureGroupedDims(
       // TODO(xla): Use halo exchange to solve this problem. Can be a
       // preprocessing that uses padding/slicing to make the shape evenly
       // shardable.
-      if (lhs.base_shape().dimensions(input_feature_dim) ==
-              rhs.base_shape().dimensions(kernel_output_feature_dim) ||
+      if ((lhs.base_shape().dimensions(input_feature_dim) ==
+               rhs.base_shape().dimensions(kernel_output_feature_dim) &&
+           original_hlo->feature_group_count() ==
+               lhs.base_shape().dimensions(input_feature_dim)) ||
           (lhs.sharding().IsTiled() &&
            original_hlo->feature_group_count() %
                    ShardCountAtDim(lhs.sharding(), input_feature_dim) ==
-               0)) {
+               0 &&
+           original_hlo->feature_group_count() % output_feature_shards == 0)) {
         new_dims_mapping =
             ConvertDimNumsWithFeatureGroupCount(dims_mapping, original_hlo);
       }
@@ -3675,12 +3680,15 @@ PartitionConvOnBatchOrFeatureGroupedDims(
       const int64_t input_batch_dim = dnums.input_batch_dimension();
       const int64_t kernel_output_feature_dim =
           dnums.kernel_output_feature_dimension();
-      if (lhs.base_shape().dimensions(input_batch_dim) ==
-              rhs.base_shape().dimensions(kernel_output_feature_dim) ||
+      if ((lhs.base_shape().dimensions(input_batch_dim) ==
+               rhs.base_shape().dimensions(kernel_output_feature_dim) &&
+           original_hlo->batch_group_count() ==
+               lhs.base_shape().dimensions(input_batch_dim)) ||
           (lhs.sharding().IsTiled() &&
            original_hlo->batch_group_count() %
                    ShardCountAtDim(lhs.sharding(), input_batch_dim) ==
-               0)) {
+               0 &&
+           original_hlo->batch_group_count() % output_feature_shards == 0)) {
         new_dims_mapping =
             ConvertDimNumsWithBatchGroupCount(dims_mapping, original_hlo);
       }
@@ -3863,7 +3871,7 @@ absl::StatusOr<std::optional<HloInstruction*>> PartitionConv(
     // 1 is not supported.
     const auto& dnums = original_hlo->convolution_dimension_numbers();
     if (original_hlo->feature_group_count() > 1 &&
-        rhs.hlo()->shape().dimensions(dnums.kernel_input_feature_dimension()) >
+        rhs.base_shape().dimensions(dnums.kernel_input_feature_dimension()) >
             1) {
       return nullptr;
     }
@@ -4258,6 +4266,40 @@ absl::StatusOr<HloInstruction*> PartitionDot(
   return nullptr;
 }
 
+bool CanReshardOperandsToMatchOutputSharding(
+    const DotConvolutionDimsInfo& dims_mapping,
+    const HloSharding& output_sharding, const HloInstruction* original_hlo) {
+  if (!dims_mapping.conv_spatial_dims.empty()) {
+    return false;
+  }
+  if (original_hlo == nullptr ||
+      original_hlo->opcode() != HloOpcode::kConvolution) {
+    return true;
+  }
+  const bool has_feature_groups = original_hlo->feature_group_count() > 1;
+  const bool has_batch_groups = original_hlo->batch_group_count() > 1;
+  if (!has_feature_groups && !has_batch_groups) {
+    return true;
+  }
+  // ConvertDimNumsWith{Feature,Batch}GroupCount rewrites the dims mapping with
+  // a synthetic group batch dim, which InferDotOperandSharding cannot consume.
+  if (absl::c_any_of(dims_mapping.batch_dims,
+                     [](const DotConvolutionDimsInfo::DimNums& dim) {
+                       return dim.spatial_dim < 0;
+                     })) {
+    return false;
+  }
+  const auto& dnums = original_hlo->convolution_dimension_numbers();
+  if (ShardCountAtDim(output_sharding, dnums.output_feature_dimension()) > 1) {
+    return false;
+  }
+  if (has_batch_groups &&
+      ShardCountAtDim(output_sharding, dnums.output_batch_dimension()) > 1) {
+    return false;
+  }
+  return true;
+}
+
 // Reshard the LHS and RHS to match the output sharding.
 template <typename PartitionedHloMaybeMX, typename CreateShardedFunctor>
 absl::StatusOr<HloInstruction*> ReshardLHSRHSToMatchOutputSharding(
@@ -4306,12 +4348,8 @@ absl::StatusOr<HloInstruction*> PartitionDot(
     }
   }
 
-  // Grouped convolutions cannot treat input_batch/output_batch or
-  // input_feature/output_feature as plain dot non-contracting dims.
-  if (dims_mapping.conv_spatial_dims.empty() &&
-      (original_hlo->opcode() != HloOpcode::kConvolution ||
-       (original_hlo->feature_group_count() == 1 &&
-        original_hlo->batch_group_count() == 1))) {
+  if (CanReshardOperandsToMatchOutputSharding(dims_mapping, output_sharding,
+                                              original_hlo)) {
     return ReshardLHSRHSToMatchOutputSharding(lhs, rhs, output_sharding,
                                               dims_mapping, create_sharded_dot,
                                               conv_window, b);
