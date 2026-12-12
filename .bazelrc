@@ -443,7 +443,12 @@ common:linux --copt="-Werror=switch"
 common:linux --repo_env=LLVM_VERSION=22
 common:linux --repo_env=SYSROOT_DIST=linux_glibc_2_27
 common:linux --@rules_ml_toolchain//common:stdlib=libc++
-common:linux --@rules_ml_toolchain//common:static_libcxx=true
+common:linux --@rules_ml_toolchain//common:static_libcxx=False
+common:linux --run_under=@rules_ml_toolchain//cc/libcxx:libcxx_wrapper
+# Override the default SONAME (libc++_hermetic.so.22) and private symbol version (LIBCXX_HERMETIC_22)
+common:linux --@rules_ml_toolchain//common:libcxx_soname=libc++_hermetic.so.22
+common:linux --@rules_ml_toolchain//common:libcxx_symbol_version=LIBCXX_HERMETIC_22
+
 
 # Linux ARM64 specific options
 common:linux_arm64 --copt="-mtune=generic" --copt="-march=armv8-a" --copt="-O3"
