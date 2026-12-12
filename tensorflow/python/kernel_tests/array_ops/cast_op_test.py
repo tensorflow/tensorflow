@@ -16,6 +16,7 @@
 
 import platform
 
+from absl.testing import parameterized
 import numpy as np
 
 from tensorflow.python.eager import context
@@ -220,7 +221,7 @@ class SparseTensorCastTest(test.TestCase):
     self.assertAllEqual(st_cast.dense_shape, [3])
 
 
-class SaturateCastTest(test.TestCase):
+class SaturateCastTest(test.TestCase, parameterized.TestCase):
 
   def testSaturate(self):
     in_types = dtypes.float32,
@@ -343,6 +344,168 @@ class SaturateCastTest(test.TestCase):
         u = y.astype(np_in_type)
         v = expected
         self.assertTrue(np.all(v == np.nextafter(u, v)))
+
+  @parameterized.named_parameters(
+      # 1 ULP below 2**63 = 2**(62 - mantissa_bits):
+      # float64 (52) -> 2**10, float32 (23) -> 2**39, bfloat16 (7) -> 2**55.
+      ("_float64", dtypes.float64, 2**63 - 2**10),
+      ("_float32", dtypes.float32, 2**63 - 2**39),
+      ("_bfloat16", dtypes.bfloat16, 2**63 - 2**55),
+  )
+  @test_util.run_in_graph_and_eager_modes
+  def testSaturateFloatToInt64(self, in_type, expected_max):
+    inf = float("inf")
+    min_int64 = -(2**63)
+    # Wider floats cannot represent 2**63 - 1, so saturate_cast nudges the
+    # upper limit down by 1 ULP to avoid UB on cast.
+    pairs = [
+        (-inf, min_int64),
+        (float(in_type.min), min_int64),
+        (float(min_int64), min_int64),
+        (-1.0, -1),
+        (0.0, 0),
+        (1.0, 1),
+        (float(expected_max), expected_max),
+        (2.0**63, expected_max),
+        (float(in_type.max), expected_max),
+        (inf, expected_max),
+    ]
+    values, expected = zip(*pairs, strict=True)
+    inputs = constant_op.constant(values, dtype=in_type)
+
+    actual = self.evaluate(math_ops.saturate_cast(inputs, dtype=dtypes.int64))
+
+    self.assertEqual(actual.dtype, np.int64)
+    self.assertAllEqual(np.array(expected, dtype=np.int64), actual)
+
+  @parameterized.named_parameters(
+      # 1 ULP below 2**64 = 2**(63 - mantissa_bits):
+      # float64 (52) -> 2**11, float32 (23) -> 2**40, bfloat16 (7) -> 2**56.
+      ("_float64", dtypes.float64, 2**64 - 2**11),
+      ("_float32", dtypes.float32, 2**64 - 2**40),
+      ("_bfloat16", dtypes.bfloat16, 2**64 - 2**56),
+  )
+  @test_util.run_in_graph_and_eager_modes
+  def testSaturateFloatToUint64(self, in_type, expected_max):
+    inf = float("inf")
+    # Wider floats cannot represent 2**64 - 1, so saturate_cast nudges the
+    # upper limit down by 1 ULP to avoid UB on cast.
+    pairs = [
+        (-inf, 0),
+        (float(in_type.min), 0),
+        (-1.0, 0),
+        (0.0, 0),
+        (1.0, 1),
+        (float(expected_max), expected_max),
+        (2.0**64, expected_max),
+        (float(in_type.max), expected_max),
+        (inf, expected_max),
+    ]
+    values, expected = zip(*pairs, strict=True)
+    inputs = constant_op.constant(values, dtype=in_type)
+
+    actual = self.evaluate(math_ops.saturate_cast(inputs, dtype=dtypes.uint64))
+
+    self.assertEqual(actual.dtype, np.uint64)
+    self.assertAllEqual(np.array(expected, dtype=np.uint64), actual)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="_int64",
+          out_type=dtypes.int64,
+          pairs=[
+              (-float("inf"), -65504),
+              (-65504.0, -65504),
+              (-1.0, -1),
+              (0.0, 0),
+              (1.0, 1),
+              (65504.0, 65504),
+              (float("inf"), 65504),
+          ],
+      ),
+      dict(
+          testcase_name="_uint64",
+          out_type=dtypes.uint64,
+          pairs=[
+              (-float("inf"), 0),
+              (-65504.0, 0),
+              (-1.0, 0),
+              (0.0, 0),
+              (1.0, 1),
+              (65504.0, 65504),
+              (float("inf"), 65504),
+          ],
+      ),
+  )
+  @test_util.run_in_graph_and_eager_modes
+  def testSaturateFloat16To64BitInt(self, out_type, pairs):
+    # float16 finite range fits inside int64 and uint64 without nudging.
+    values, expected = zip(*pairs, strict=True)
+    inputs = constant_op.constant(values, dtype=dtypes.float16)
+
+    actual = self.evaluate(math_ops.saturate_cast(inputs, dtype=out_type))
+
+    self.assertEqual(actual.dtype, out_type.as_numpy_dtype)
+    self.assertAllEqual(
+        np.array(expected, dtype=out_type.as_numpy_dtype), actual
+    )
+
+  @parameterized.named_parameters(
+      # Complex inputs discard imaginary parts and clamp real parts by 1 ULP
+      # below 2**63 (int64) or 2**64 (uint64) to avoid UB on cast.
+      dict(
+          testcase_name="_complex128_to_int64",
+          in_type=dtypes.complex128,
+          out_type=dtypes.int64,
+          expected_min=-(2**63),
+          expected_max=2**63 - 2**10,
+      ),
+      dict(
+          testcase_name="_complex64_to_int64",
+          in_type=dtypes.complex64,
+          out_type=dtypes.int64,
+          expected_min=-(2**63),
+          expected_max=2**63 - 2**39,
+      ),
+      dict(
+          testcase_name="_complex128_to_uint64",
+          in_type=dtypes.complex128,
+          out_type=dtypes.uint64,
+          expected_min=0,
+          expected_max=2**64 - 2**11,
+      ),
+      dict(
+          testcase_name="_complex64_to_uint64",
+          in_type=dtypes.complex64,
+          out_type=dtypes.uint64,
+          expected_min=0,
+          expected_max=2**64 - 2**40,
+      ),
+  )
+  @test_util.run_in_graph_and_eager_modes
+  def testSaturateComplexTo64BitInt(
+      self, in_type, out_type, expected_min, expected_max
+  ):
+    inf = float("inf")
+    real_in = in_type.real_dtype
+    pairs = [
+        (complex(-inf, 1.0), expected_min),
+        (complex(float(real_in.min), -1.0), expected_min),
+        (complex(0.0, 2.0), 0),
+        (complex(1.0, -3.0), 1),
+        (complex(float(expected_max), 4.0), expected_max),
+        (complex(float(real_in.max), 5.0), expected_max),
+        (complex(inf, 6.0), expected_max),
+    ]
+    values, expected = zip(*pairs, strict=True)
+    inputs = constant_op.constant(values, dtype=in_type)
+
+    actual = self.evaluate(math_ops.saturate_cast(inputs, dtype=out_type))
+
+    self.assertEqual(actual.dtype, out_type.as_numpy_dtype)
+    self.assertAllEqual(
+        np.array(expected, dtype=out_type.as_numpy_dtype), actual
+    )
 
   @test_util.disable_xla("Clamp is not implemented for C128 in XLA")
   def testSaturateComplexToComplex(self):
