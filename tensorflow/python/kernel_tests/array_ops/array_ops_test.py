@@ -2469,6 +2469,28 @@ class SortedSearchTest(test_util.TensorFlowTestCase):
 
     self.assertAllEqual(result, tf_result)
 
+  def testMismatchedOuterDimensions(self):
+    for sequence_shape, values_shape in [([1, 2], [1]), ([1, 2, 3], [2, 1, 1])]:
+      with self.subTest(sequence_shape=sequence_shape, values_shape=values_shape):
+        with self.assertRaisesRegex(ValueError, "matching outer dimensions"):
+          array_ops.searchsorted(array_ops.zeros(sequence_shape),
+                                 array_ops.zeros(values_shape))
+
+  def testMismatchedDynamicOuterDimensions(self):
+    spec = tensor_lib.TensorSpec(None, dtypes.int32)
+    searchsorted = def_function.function(
+        array_ops.searchsorted, input_signature=[spec, spec])
+    self.assertAllEqual([[1]], searchsorted([[0, 10]], [[5]]))
+    for sequence, values in [
+        ([[0, 10]], [5]),
+        ([[[0, 10]]], [[5]]),
+        ([[[0, 10], [0, 10]]], [[[5]], [[5]]]),
+    ]:
+      with self.subTest(sequence=sequence, values=values):
+        with self.assertRaisesRegex(errors.InvalidArgumentError,
+                                    "matching outer dimensions"):
+          self.evaluate(searchsorted(sequence, values))
+
   def testZeroSequenceSize(self):
     dtype = dtypes.int32
     for side in ("left", "right"):
