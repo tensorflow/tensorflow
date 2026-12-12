@@ -325,6 +325,14 @@ class RngSkipOp : public OpKernel {
           ctx, ctx->allocate_output(0, {RNG_MAX_COUNTER_SIZE + RNG_KEY_SIZE},
                                     &output));
       auto output_flat = output->flat<T>();
+      // The output holds the counter and key, so the state copied out of the
+      // variable cannot be longer than it. CheckState only constrains the state
+      // to be a 1-D int64 tensor, so a larger state would otherwise overrun the
+      // fixed-size output in the assignment below.
+      OP_REQUIRES(ctx, var_tensor->NumElements() <= output_flat.size(),
+                  absl::InvalidArgumentError(absl::StrCat(
+                      "RNG state size must be at most ", output_flat.size(),
+                      " but got ", var_tensor->NumElements())));
       if (RNG_MAX_COUNTER_SIZE > GetCounterSize(alg)) {
         functor::SetZeroFunctor<Device, T>()(ctx->eigen_device<Device>(),
                                              output_flat);
