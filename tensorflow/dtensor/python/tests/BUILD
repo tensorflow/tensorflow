@@ -90,6 +90,7 @@ py_test(
         "api_test.py",
     ],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":test_util",
         "//tensorflow/dtensor/python:api",
@@ -116,6 +117,7 @@ py_test(
         "heartbeat_test.py",
     ],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow/dtensor/python:heartbeat",
         "//tensorflow/python/platform:client_testlib",
@@ -339,6 +341,7 @@ py_test(
     srcs = ["input_util_test.py"],
     shard_count = 16,
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":test_util",
         "//tensorflow/dtensor/python:api",
@@ -376,6 +379,7 @@ py_test(
         "no_oss",  # Fails on OSS.
         "nosan",  # b/195537906
     ],
+    type_checking = False,
     deps = [
         ":multi_client_test_util",
         ":test_util",

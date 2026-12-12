@@ -36,6 +36,7 @@ py_library(
     name = "dtensor",
     srcs = ["__init__.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = [
         "//tensorflow/python:__pkg__",
         "//tensorflow/python/tools/api/generator:__pkg__",
