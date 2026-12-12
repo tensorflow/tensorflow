@@ -151,10 +151,7 @@ struct StablehloRefineShapesPass
     // Populate additional patterns for StableHLO extensions.
     std::function<void(RewritePatternSet*)> additionalPatternsFn =
         [&](RewritePatternSet* patterns) {
-          patterns->add<RefineDynamicReduceWindowOpPattern>(context);
-          patterns->add<RefineDynamicRngBitGeneratorOpPattern>(context);
-          patterns->add<RefineDynamicTopKOpPattern>(context);
-          populateSdyShapeRefinementPatterns(context, patterns);
+          populateStablehloExtAdditionalRefineShapesPatterns(patterns, context);
         };
 
     if (failed(stablehlo::refineEntryFunction(*context, func,
@@ -165,14 +162,19 @@ struct StablehloRefineShapesPass
 
 }  // namespace
 
-void populateStablehloExtRefineShapesPatterns(RewritePatternSet *patterns,
-                                              MLIRContext *context) {
-  stablehlo::populateStablehloRefineShapesPatterns(context, patterns);
-  stablehlo::populateStablehloShapeFolderPatterns(context, patterns);
+void populateStablehloExtAdditionalRefineShapesPatterns(
+    RewritePatternSet *patterns, MLIRContext *context) {
   patterns->add<RefineDynamicReduceWindowOpPattern>(context);
   patterns->add<RefineDynamicRngBitGeneratorOpPattern>(context);
   patterns->add<RefineDynamicTopKOpPattern>(context);
   populateSdyShapeRefinementPatterns(context, patterns);
+}
+
+void populateStablehloExtRefineShapesPatterns(RewritePatternSet *patterns,
+                                              MLIRContext *context) {
+  stablehlo::populateStablehloRefineShapesPatterns(context, patterns);
+  stablehlo::populateStablehloShapeFolderPatterns(context, patterns);
+  populateStablehloExtAdditionalRefineShapesPatterns(patterns, context);
 }
 
 }  // namespace stablehlo_ext

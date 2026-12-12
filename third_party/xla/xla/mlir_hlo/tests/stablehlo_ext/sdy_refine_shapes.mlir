@@ -216,7 +216,7 @@ func.func @main(%arg0: tensor<4xf32>) -> (tensor<?xf32>) {
   // CHECK-SAME:     out_shardings=[<@mesh, [{?}], replicated={"a"}>]
   // CHECK-SAME:     manual_axes={"a"} (%arg1: tensor<2xf32>, %arg2: tensor<i32>) {
   // CHECK-NEXT:   %[[CALL:.*]] = func.call @refine_call_callee(%arg2, %arg1) : (tensor<i32>, tensor<2xf32>) -> tensor<?xf32>
-  // CHECK-NEXT:   sdy.return %[[CALL:.*]] : tensor<?xf32>
+  // CHECK-NEXT:   sdy.return %[[CALL]] : tensor<?xf32>
   // CHECK-NEXT: } : (tensor<4xf32>, tensor<i32>) -> tensor<?xf32>
   // CHECK-NEXT: return %[[MC]] : tensor<?xf32>
   %0 = stablehlo.bitcast_convert %arg0 : (tensor<4xf32>) -> tensor<?xf32>
@@ -254,7 +254,7 @@ func.func @main(%arg0: tensor<4xf32>) -> (tensor<?xf32>) {
   // CHECK-NEXT: %[[CONVERT:.*]] = stablehlo.bitcast_convert %arg0 : (tensor<4xf32>) -> tensor<4xf32>
   // CHECK-NEXT: %[[NC:.*]] = sdy.named_computation<"foo">(%[[CONVERT]], %[[C]]) (%arg1: tensor<4xf32>, %arg2: tensor<i32>) {
   // CHECK-NEXT:   %[[CALL:.*]] = func.call @refine_call_callee(%arg2, %arg1) : (tensor<i32>, tensor<4xf32>) -> tensor<?xf32>
-  // CHECK-NEXT:   sdy.return %[[CALL:.*]] : tensor<?xf32>
+  // CHECK-NEXT:   sdy.return %[[CALL]] : tensor<?xf32>
   // CHECK-NEXT: } : (tensor<4xf32>, tensor<i32>) -> tensor<?xf32>
   // CHECK-NEXT: return %[[NC]] : tensor<?xf32>
   %0 = stablehlo.bitcast_convert %arg0 : (tensor<4xf32>) -> tensor<?xf32>
@@ -275,4 +275,57 @@ func.func @refine_call_callee(%arg0: tensor<i32>, %arg1: tensor<?xf32>) -> tenso
   %0 = stablehlo.reshape %arg0 : (tensor<i32>) -> tensor<1xi32>
   %1 = stablehlo.dynamic_iota %0, dim = 0 : (tensor<1xi32>) -> tensor<?xf32>
   return %1 : tensor<?xf32>
+}
+
+// -----
+
+// Token operand and result in sdy.manual_computation pass through unchanged.
+
+sdy.mesh @mesh = <["a"=2]>
+
+// CHECK-LABEL: func @main
+// CHECK-SAME:  (%arg0: tensor<8xf32>, %arg1: !stablehlo.token) -> (tensor<8xf32>, !stablehlo.token)
+func.func @main(%arg0: tensor<8xf32>, %arg1: !stablehlo.token) -> (tensor<?xf32>, !stablehlo.token) {
+  // CHECK: sdy.manual_computation
+  // CHECK-SAME: (%arg2: tensor<4xf32>, %arg3: !stablehlo.token)
+  // CHECK: } : (tensor<8xf32>, !stablehlo.token) -> (tensor<8xf32>, !stablehlo.token)
+  %0 = stablehlo.abs %arg0 : (tensor<8xf32>) -> tensor<?xf32>
+  %mc:2 = sdy.manual_computation(%0, %arg1)
+      in_shardings=[<@mesh, [{"a"}]>, <@mesh, []>]
+      out_shardings=[<@mesh, [{"a"}]>, <@mesh, []>]
+      manual_axes={"a"} (%arg2: tensor<?xf32>, %arg3: !stablehlo.token) {
+    %1 = stablehlo.add %arg2, %arg2 : tensor<?xf32>
+    sdy.return %1, %arg3 : tensor<?xf32>, !stablehlo.token
+  } : (tensor<?xf32>, !stablehlo.token) -> (tensor<?xf32>, !stablehlo.token)
+  return %mc#0, %mc#1 : tensor<?xf32>, !stablehlo.token
+}
+
+// -----
+
+// Nested sdy.manual_computation with stablehlo.case (exercises single-driver
+// convergence without nested applyPatternsGreedily).
+
+sdy.mesh @mesh = <["a"=2]>
+
+// CHECK-LABEL: func @main
+// CHECK-SAME:  (%arg0: tensor<8xf32>, %arg1: tensor<i32>) -> tensor<8xf32>
+func.func @main(%arg0: tensor<8xf32>, %arg1: tensor<i32>) -> tensor<?xf32> {
+  // CHECK: sdy.manual_computation
+  // CHECK: stablehlo.case
+  // CHECK: } : (tensor<8xf32>, tensor<i32>) -> tensor<8xf32>
+  %0 = stablehlo.abs %arg0 : (tensor<8xf32>) -> tensor<?xf32>
+  %mc = sdy.manual_computation(%0, %arg1)
+      in_shardings=[<@mesh, [{"a"}]>, <@mesh, []>]
+      out_shardings=[<@mesh, [{"a"}]>]
+      manual_axes={"a"} (%arg2: tensor<?xf32>, %arg3: tensor<i32>) {
+    %1 = "stablehlo.case"(%arg3) ({
+      %a = stablehlo.add %arg2, %arg2 : tensor<?xf32>
+      stablehlo.return %a : tensor<?xf32>
+    }, {
+      %b = stablehlo.negate %arg2 : tensor<?xf32>
+      stablehlo.return %b : tensor<?xf32>
+    }) : (tensor<i32>) -> tensor<?xf32>
+    sdy.return %1 : tensor<?xf32>
+  } : (tensor<?xf32>, tensor<i32>) -> tensor<?xf32>
+  return %mc : tensor<?xf32>
 }

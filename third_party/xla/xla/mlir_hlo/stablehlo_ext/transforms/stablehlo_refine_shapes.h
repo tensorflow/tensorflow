@@ -22,9 +22,17 @@ limitations under the License.
 namespace mlir {
 namespace stablehlo_ext {
 
-// Populates extension patterns for refining shapes of StableHLO and Shardy ops.
-void populateStablehloExtRefineShapesPatterns(RewritePatternSet *patterns,
-                                              MLIRContext *context);
+// Populates extension patterns for refining shapes of StableHLO and Shardy ops
+// together with base StableHLO refinement and folding patterns.
+void populateStablehloExtRefineShapesPatterns(RewritePatternSet* patterns,
+                                              MLIRContext* context);
+
+// Populates only the StableHLO-extension and Shardy shape-refinement patterns
+// (without re-adding base StableHLO patterns or float folding), intended for
+// callers passing an `additionalPatternsFn` to
+// `stablehlo::refineEntryFunction`.
+void populateStablehloExtAdditionalRefineShapesPatterns(
+    RewritePatternSet* patterns, MLIRContext* context);
 
 }  // namespace stablehlo_ext
 }  // namespace mlir
