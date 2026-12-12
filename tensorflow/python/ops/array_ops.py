@@ -6178,16 +6178,38 @@ def searchsorted(sorted_sequence,
                 If the total size of `values` exceeds `2^31 - 1` elements.
                 If the first `N-1` dimensions of the two tensors don't match.
   """
-  sequence_size = shape_internal(sorted_sequence)[-1]
+  sorted_sequence = ops.convert_to_tensor(sorted_sequence, name="sorted_sequence")
+  sequence_shape = shape_internal(sorted_sequence)
   values = ops.convert_to_tensor(values, name="values")
   values_shape = shape_internal(values)
 
   if values.shape.rank == 0:
     values = expand_dims(values, 0)
 
-  values_size = shape_internal(values)[-1]
-  sorted_sequence_2d = reshape(sorted_sequence, [-1, sequence_size])
-  values_2d = reshape(values, [-1, values_size])
+  sequence_outer = sorted_sequence.shape[:-1]
+  values_outer = values.shape[:-1]
+  message = "sorted_sequence and values must have matching outer dimensions."
+  if not sequence_outer.is_compatible_with(values_outer):
+    raise ValueError(f"{message} Got {sequence_outer} and {values_outer}.")
+
+  search_values_shape = shape_internal(values)
+  if not (sequence_outer.is_fully_defined() and values_outer.is_fully_defined()):
+    sequence_outer_shape = sequence_shape[:-1]
+    values_outer_shape = search_values_shape[:-1]
+    # Compare the lengths too, since Equal can broadcast a size-one shape.
+    same_rank = gen_math_ops.equal(
+        size(sequence_outer_shape), size(values_outer_shape))
+    same_dims = gen_math_ops.equal(
+        sequence_outer_shape, values_outer_shape, incompatible_shape_error=False)
+    all_dims_match = gen_math_ops._all(reshape(same_dims, [-1]), [0])  # pylint: disable=protected-access
+    outer_shapes_match = gen_logging_ops._assert(  # pylint: disable=protected-access
+        gen_math_ops.logical_and(same_rank, all_dims_match),
+        [message, sequence_outer_shape, values_outer_shape])
+    with ops.control_dependencies([outer_shapes_match]):
+      search_values_shape = identity(search_values_shape)
+
+  sorted_sequence_2d = reshape(sorted_sequence, [-1, sequence_shape[-1]])
+  values_2d = reshape(values, [-1, search_values_shape[-1]])
   if side == "right":
     output = gen_array_ops.upper_bound(sorted_sequence_2d, values_2d, out_type,
                                        name)
