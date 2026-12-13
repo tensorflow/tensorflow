@@ -20,6 +20,7 @@ Example usage:
 python visualize.py foo.tflite foo.html
 """
 
+import html
 import json
 import os
 import re
@@ -228,6 +229,24 @@ def BuiltinCodeToName(code):
   return None
 
 
+def _EscapeHtml(text):
+  """Escapes model-controlled text for safe embedding into the HTML output.
+
+  Model fields such as descriptions, tensor names and custom operator codes
+  are attacker controlled when visualizing an untrusted `.tflite` file, so
+  they must never be interpolated into the generated HTML without escaping.
+
+  Args:
+    text: value to escape; non-string values are converted with str().
+
+  Returns:
+    The escaped text, or the input unchanged when it is None.
+  """
+  if text is None:
+    return text
+  return html.escape(str(text))
+
+
 def NameListToString(name_list):
   """Converts a list of integers to the equivalent ASCII string."""
   if isinstance(name_list, str):
@@ -238,6 +257,11 @@ def NameListToString(name_list):
       for val in name_list:
         result = result + chr(int(val))
     return result
+
+
+def EscapedModelString(name_list):
+  """Converts a model string to a safely escaped HTML string."""
+  return _EscapeHtml(NameListToString(name_list))
 
 
 class OpCodeMapper:
@@ -255,7 +279,7 @@ class OpCodeMapper:
       s = "<UNKNOWN>"
     else:
       s = self.code_to_name[x]
-    return "%s (%d)" % (s, x)
+    return "%s (%d)" % (_EscapeHtml(s), x)
 
 
 class DataSizeMapper:
@@ -283,7 +307,7 @@ class TensorMapper:
     for i in x:
       tensor = self.data["tensors"][i]
       html += str(i) + " "
-      html += NameListToString(tensor["name"]) + " "
+      html += EscapedModelString(tensor["name"]) + " "
       html += TensorTypeToName(tensor["type"]) + " "
       html += (repr(tensor["shape"]) if "shape" in tensor else "[]")
       html += (repr(tensor["shape_signature"])
@@ -370,6 +394,9 @@ def GenerateGraph(subgraph_idx, g, opcode_mapper):
         "y": initial_y[0]
     })
   graph_str = json.dumps({"nodes": nodes, "edges": edges})
+  # Model-controlled strings are embedded in the JSON below. Escape angle
+  # brackets so they cannot terminate the surrounding <script> block early.
+  graph_str = graph_str.replace("<", "\\u003c").replace(">", "\\u003e")
 
   html = _D3_HTML_TEMPLATE % (graph_str, subgraph_idx)
   return html
@@ -502,13 +529,13 @@ def create_html(tflite_input, input_is_filepath=True):  # pylint: disable=invali
       mapping = lambda x: x
     val = mapping(data.get(key))
     html += ("<tr><th>%s</th><td><div class='cell-content'>%s</div></td></tr>\n"
-             % (key, val))
+             % (key, _EscapeHtml(val)))
   html += "</table>\n"
 
   # Spec on what keys to display
   buffer_keys_to_display = [("data", DataSizeMapper())]
   operator_keys_to_display = [("builtin_code", BuiltinCodeToName),
-                              ("custom_code", NameListToString),
+                              ("custom_code", EscapedModelString),
                               ("version", None)]
 
   # Update builtin code fields.
@@ -520,10 +547,11 @@ def create_html(tflite_input, input_is_filepath=True):  # pylint: disable=invali
     html += "<div class='subgraph'>"
     tensor_mapper = TensorMapper(g)
     opcode_mapper = OpCodeMapper(data)
-    op_keys_to_display = [("inputs", tensor_mapper), ("outputs", tensor_mapper),
-                          ("builtin_options", None),
+    op_keys_to_display = [("inputs", tensor_mapper),
+                          ("outputs", tensor_mapper),
+                          ("builtin_options", lambda x: _EscapeHtml(x)),
                           ("opcode_index", opcode_mapper)]
-    tensor_keys_to_display = [("name", NameListToString),
+    tensor_keys_to_display = [("name", EscapedModelString),
                               ("type", TensorTypeToName), ("shape", None),
                               ("shape_signature", None), ("buffer", None),
                               ("quantization", QuantizationMapper)]
