@@ -920,6 +920,50 @@ class ResizeBilinearGradHalfPixelCentersTest(
       out = sess.run(resized, {grads: grads_np})
       self.assertAllCloseAccordingToType(expected, out)
 
+  @parameterized.named_parameters(
+      ("4x4To12x12", 4, 4, 12, 12, True),
+      ("5x7To11x13", 5, 7, 11, 13, True),
+      ("8x8To24x24", 8, 8, 24, 24, True),
+      ("4x4To12x12NoHalfPixelCenters", 4, 4, 12, 12, False),
+      ("5x7To15x21NoHalfPixelCenters", 5, 7, 15, 21, False),
+  )
+  def testSamplesOnInputPixels(
+      self, src_y, src_x, dst_y, dst_x, half_pixel_centers
+  ):
+
+    def InterpolationMatrix(src, dst):
+      matrix = np.zeros((dst, src))
+      for i in range(dst):
+        if half_pixel_centers:
+          pos = (i + 0.5) * src / dst - 0.5
+        else:
+          pos = i * src / dst
+        lower = math.floor(pos)
+        frac = pos - lower
+        matrix[i, min(max(lower, 0), src - 1)] += 1 - frac
+        matrix[i, min(max(lower + 1, 0), src - 1)] += frac
+      return matrix
+
+    grads_np = np.random.default_rng(0).standard_normal(
+        (1, dst_y, dst_x, 1)
+    ).astype(np.float32)
+    expected = np.einsum(
+        "yi,xj,byxc->bijc",
+        InterpolationMatrix(src_y, dst_y),
+        InterpolationMatrix(src_x, dst_x),
+        grads_np,
+    )
+    with self.session() as sess, self.test_scope():
+      grads = array_ops.placeholder(np.float32)
+      resized = gen_image_ops.resize_bilinear_grad(
+          grads,
+          np.zeros(expected.shape, dtype=np.float32),
+          align_corners=False,
+          half_pixel_centers=half_pixel_centers,
+      )
+      out = sess.run(resized, {grads: grads_np})
+    self.assertAllClose(expected, out, rtol=1e-5, atol=1e-5)
+
   def test3x2To6x4(self):
     grad_data = [
         [0, 1, 2, 3],

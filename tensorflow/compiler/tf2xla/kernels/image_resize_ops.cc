@@ -348,6 +348,47 @@ void MakeAddCombiner(xla::PrimitiveType type,
   combiner_computation = cb.Build().value();
 }
 
+// Returns ceil(sample - 1) for each output index of a bilinear resize as
+// `type`, where `sample` is the output index mapped into the input.
+//
+// This is computed in integer arithmetic because `sample` is often exactly an
+// input index (for example every third output of a 3x upsample), and the
+// backend may evaluate a float form of it with or without a fused multiply-add
+// in each fusion that recomputes it. The gather or scatter indices and the
+// interpolation weights would then disagree by one pixel.
+xla::XlaOp BilinearSpanStart(xla::XlaBuilder* b, int64_t in_size,
+                             int64_t out_size, bool align_corners,
+                             bool half_pixel_centers, xla::PrimitiveType type) {
+  // sample - 1 == (index * numerator_step + numerator_offset) / denominator.
+  int64_t numerator_step, numerator_offset, denominator;
+  if (half_pixel_centers) {
+    numerator_step = 2 * in_size;
+    numerator_offset = in_size - 3 * out_size;
+    denominator = 2 * out_size;
+  } else if (align_corners && out_size > 1) {
+    numerator_step = in_size - 1;
+    numerator_offset = 1 - out_size;
+    denominator = out_size - 1;
+  } else {
+    numerator_step = in_size;
+    numerator_offset = -out_size;
+    denominator = out_size;
+  }
+  // The numerator is at least -1.5 * denominator. Shifting it by two
+  // denominators keeps it non-negative, so integer division rounds down.
+  const int64_t shift = 2;
+  xla::XlaOp index =
+      xla::Iota(b, xla::ShapeUtil::MakeShape(xla::S64, {out_size}), 0);
+  xla::XlaOp numerator =
+      xla::Add(xla::Mul(index, xla::ConstantR0<int64_t>(b, numerator_step)),
+               xla::ConstantR0<int64_t>(
+                   b, numerator_offset + (shift + 1) * denominator - 1));
+  xla::XlaOp span_start =
+      xla::Sub(xla::Div(numerator, xla::ConstantR0<int64_t>(b, denominator)),
+               xla::ConstantR0<int64_t>(b, shift));
+  return xla::ConvertElementType(span_start, type);
+}
+
 // Create the constant weight tensors for `GeneralCompile`/`GeneralCompileGrad`.
 // `GeneralCompileGrad` is the reverse of `GeneralCompile` so they can share the
 // same constant weights for their substeps. `concatted` is the weight used by
@@ -384,11 +425,8 @@ void GeneralCompileWeights(XlaOpKernelContext* ctx, bool align_corners,
   xla::XlaOp h_sample_f = xla::Mul(h_span_start, h_scale_op);
 
   if (is_kernel_bilinear) {
-    h_span_start = xla::Sub(h_sample_f, scalar_one_op);
-    if (half_pixel_centers) {
-      h_span_start = xla::Sub(h_span_start, scalar_half_op);
-    }
-    h_span_start = xla::Ceil(h_span_start);
+    h_span_start = BilinearSpanStart(b, in_size[0], out_size[0], align_corners,
+                                     half_pixel_centers, input_type);
   } else {
     h_span_start =
         align_corners ? xla::Round(h_sample_f) : xla::Floor(h_sample_f);
@@ -420,11 +458,8 @@ void GeneralCompileWeights(XlaOpKernelContext* ctx, bool align_corners,
       xla::ConvertElementType(xla::ConstantR0(b, w_scale), input_type);
   xla::XlaOp w_sample_f = xla::Mul(w_span_start, w_scale_op);
   if (is_kernel_bilinear) {
-    w_span_start = xla::Sub(w_sample_f, scalar_one_op);
-    if (half_pixel_centers) {
-      w_span_start = xla::Sub(w_span_start, scalar_half_op);
-    }
-    w_span_start = xla::Ceil(w_span_start);
+    w_span_start = BilinearSpanStart(b, in_size[1], out_size[1], align_corners,
+                                     half_pixel_centers, input_type);
   } else {
     w_span_start =
         align_corners ? xla::Round(w_sample_f) : xla::Floor(w_sample_f);
