@@ -1648,7 +1648,8 @@ absl::Status MatrixDiagPartV2Shape(shape_inference::InferenceContext* c) {
     dims.push_back(c->Dim(input_shape, i));
   }
   if (lower_diag_index < upper_diag_index) {
-    dims.push_back(c->MakeDim(upper_diag_index - lower_diag_index + 1));
+    dims.push_back(c->MakeDim(static_cast<int64_t>(upper_diag_index) -
+                              lower_diag_index + 1));
   }
   dims.push_back(c->MakeDim(max_diag_len));
   c->set_output(0, c->MakeShape(dims));
@@ -1684,10 +1685,11 @@ absl::Status MatrixDiagV2Shape(shape_inference::InferenceContext* c) {
   // lower_diag_index and upper_diag_index.
   const int32_t input_rank = c->Rank(input_shape);
   if (lower_diag_index < upper_diag_index) {
-    const int32_t num_diags = c->Value(c->Dim(input_shape, input_rank - 2));
-    const int32_t other_dim = c->Value(c->Dim(input_shape, input_rank - 1));
+    const int64_t num_diags = c->Value(c->Dim(input_shape, input_rank - 2));
+    const int64_t other_dim = c->Value(c->Dim(input_shape, input_rank - 1));
 
-    if (num_diags != (upper_diag_index - lower_diag_index + 1)) {
+    if (num_diags !=
+        static_cast<int64_t>(upper_diag_index) - lower_diag_index + 1) {
       return absl::InvalidArgumentError(absl::StrCat(
           "The number of rows of `diagonal` doesn't match the number of "
           "diagonals implied from `d_lower` and `d_upper`.\n",

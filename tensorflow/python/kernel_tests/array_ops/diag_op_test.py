@@ -1281,6 +1281,18 @@ class DiagGradPartOpTest(test.TestCase):
           padding_value=0.0,
       )
 
+  def testMatrixDiagV3DiagIndexSpanOverflow(self):
+    # k spans 2**32 diagonals, which wraps to zero in 32-bit arithmetic and
+    # then matches the zero-sized diagonal-count dimension of `diagonal`.
+    with self.assertRaises((errors.InvalidArgumentError, ValueError)):
+      array_ops.matrix_diag_v3(
+          diagonal=np.zeros([0, 5], dtype=np.float32),
+          k=[-2**31, 2**31 - 1],
+          num_rows=5,
+          num_cols=5,
+          padding_value=0.0,
+      )
+
 
 if __name__ == "__main__":
   test.main()

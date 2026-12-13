@@ -229,7 +229,13 @@ class MatrixDiagOp : public OpKernel {
     // Size validations.
     const TensorShape& diagonal_shape = diagonal.shape();
     const int diag_rank = diagonal_shape.dims();
-    const Eigen::Index num_diags = upper_diag_index - lower_diag_index + 1;
+    // Unlike MatrixDiagPart, this op takes num_rows and num_cols as inputs, so
+    // the diagonal indices are not bounded by an existing matrix before this
+    // point. The span is computed in 64 bits because an int32 subtraction wraps
+    // for a range such as [int32 min, int32 max] and then matches a zero-sized
+    // diagonal count below.
+    const Eigen::Index num_diags =
+        static_cast<Eigen::Index>(upper_diag_index) - lower_diag_index + 1;
     OP_REQUIRES(context, TensorShapeUtils::IsVectorOrHigher(diagonal_shape),
                 absl::InvalidArgumentError(absl::StrCat(
                     "diagonal must be at least 1-dim, received shape: ",
