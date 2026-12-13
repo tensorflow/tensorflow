@@ -44,6 +44,8 @@ limitations under the License.
 #include "absl/synchronization/mutex.h"
 #include "absl/types/span.h"
 #include "Eigen/Core"
+#include "third_party/gloop/util/gtl/c_memcpy.h"
+#include "third_party/gloop/util/gtl/c_memset.h"
 #include "xla/layout.h"
 #include "xla/layout_util.h"
 #include "xla/literal.h"
@@ -175,11 +177,11 @@ void RepackFromSparseCoreLayout(absl::Span<const uint32_t> input,
                                 absl::Span<uint8_t> output) {
   const size_t output_bytes = output.size();
   if constexpr (kPackingFactor <= 4) {
-    std::memcpy(output.data(), input.data(), output_bytes);
+    gtl::c_memcpy(output, input, output_bytes);
   } else {
     constexpr int kBitsPerElement = 32 / kPackingFactor;
     const size_t num_elements = output_bytes;
-    std::memset(output.data(), 0, output_bytes);
+    gtl::c_memset_n(output, 0, output_bytes);
     const uint8_t* input_bytes = reinterpret_cast<const uint8_t*>(input.data());
     for (size_t i = 0; i < num_elements; ++i) {
       size_t byte_idx = (i * kBitsPerElement) / CHAR_BIT;
@@ -294,7 +296,7 @@ void RepackToHostLayout(absl::Span<const uint32_t> input,
                   staging_buffer, partial_bytes_remaining);
     }
   } else {
-    std::memcpy(output.data(), input.data(), output.size());
+    gtl::c_memcpy(output, input, output.size());
   }
 }
 
@@ -499,7 +501,7 @@ bool HasUnpackedPackingSubtile(
     const int64_t payload_bytes = host_shape.dimensions(0) * byte_width;
     if (payload_bytes <= kFastPathMaxBytes) {
       if (prefix_size > 0) {
-        std::memset(dest.data(), pad_byte, prefix_size);
+        gtl::c_memset_n(dest, pad_byte, prefix_size);
       }
       absl::Span<uint8_t> dst = dest.subspan(prefix_size);
       TF_RET_CHECK(dst.size() >= static_cast<size_t>(payload_bytes));
@@ -507,8 +509,8 @@ bool HasUnpackedPackingSubtile(
         std::memcpy(dst.data(), data, payload_bytes);
       }
       if (dst.size() > static_cast<size_t>(payload_bytes)) {
-        std::memset(dst.data() + payload_bytes, pad_byte,
-                    dst.size() - static_cast<size_t>(payload_bytes));
+        gtl::c_memset_n(dst.subspan(payload_bytes), pad_byte,
+                        dst.size() - static_cast<size_t>(payload_bytes));
       }
       if (!dynamic_sizes.empty()) {
         absl::c_copy(dynamic_sizes,
@@ -621,7 +623,7 @@ bool HasUnpackedPackingSubtile(
   }
 
   if (prefix_size > 0) {
-    std::memset(dest.data(), pad_byte, prefix_size);
+    gtl::c_memset_n(dest, pad_byte, prefix_size);
   }
 
   absl::Span<uint8_t> dst = dest.subspan(prefix_size);
@@ -650,7 +652,7 @@ bool HasUnpackedPackingSubtile(
   }
   TF_RET_CHECK(dst.size() >= tiled_bytes);
   if (dst.size() > tiled_bytes) {
-    std::memset(dst.data() + tiled_bytes, pad_byte, dst.size() - tiled_bytes);
+    gtl::c_memset(dst.subspan(tiled_bytes), pad_byte);
   }
   if (plan->Parallelism() <= 1) {
     plan->Execute(data, dst.data());

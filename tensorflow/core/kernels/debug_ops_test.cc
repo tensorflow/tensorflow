@@ -18,6 +18,7 @@ limitations under the License.
 #include <fstream>
 #include <vector>
 
+#include "absl/strings/match.h"
 #include "tensorflow/core/debug/debug_io_utils.h"
 #include "tensorflow/core/debug/debug_node_key.h"
 #include "tensorflow/core/framework/fake_input.h"
@@ -107,8 +108,7 @@ TEST_F(DebugIdentityOpTest, Int32Success_6_FileURLs) {
     const std::string kDeviceDirPrefix = absl::StrCat(
         DebugNodeKey::kMetadataFilePrefix, DebugNodeKey::kDeviceTag);
     for (const std::string child : children) {
-      if (!strncmp(child.c_str(), kDeviceDirPrefix.c_str(),
-                   kDeviceDirPrefix.size())) {
+      if (absl::StartsWith(child, kDeviceDirPrefix)) {
         device_roots.push_back(io::JoinPath(dump_roots[i], child));
       }
     }

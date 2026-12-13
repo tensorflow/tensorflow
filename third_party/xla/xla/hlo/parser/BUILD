@@ -78,6 +78,7 @@ xla_cc_test(
     deps = [
         ":hlo_lexer",
         ":hlo_parser",
+        "//third_party/gloop/util/gtl:c_memcpy",
         "//xla:array",
         "//xla:comparison_util",
         "//xla:literal",

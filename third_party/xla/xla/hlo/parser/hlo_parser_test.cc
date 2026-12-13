@@ -38,6 +38,7 @@ limitations under the License.
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/notification.h"
 #include "absl/types/span.h"
+#include "third_party/gloop/util/gtl/c_memcpy.h"
 #include "xla/array.h"
 #include "xla/comparison_util.h"
 #include "xla/hlo/builder/xla_builder.h"
@@ -4157,7 +4158,7 @@ ENTRY main {
   auto words_then_bytes = [](std::vector<uint32_t> words,
                              std::vector<uint8_t> tail) {
     std::vector<uint8_t> bytes(words.size() * sizeof(uint32_t));
-    std::memcpy(bytes.data(), words.data(), bytes.size());
+    gtl::c_memcpy(bytes, words, bytes.size());
     bytes.insert(bytes.end(), tail.begin(), tail.end());
     return bytes;
   };
