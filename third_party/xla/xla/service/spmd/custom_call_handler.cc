@@ -56,6 +56,7 @@ limitations under the License.
 #include "xla/service/spmd/spmd_partitioner.h"
 #include "xla/service/spmd/spmd_partitioner_util.h"
 #include "xla/shape.h"
+#include "xla/shape_tree.h"
 #include "xla/shape_util.h"
 #include "xla/status_macros.h"
 #include "xla/tsl/platform/statusor.h"
@@ -159,6 +160,89 @@ bool IsTopKIndexOutputUsed(const HloInstruction* hlo) {
     }
   }
   return false;
+}
+
+absl::Status ValidatePassthroughCustomCall(const HloInstruction* hlo,
+                                           int64_t num_partitions) {
+  const absl::string_view target = hlo->custom_call_target();
+  const bool is_start = (target == "compute-on-start");
+  const bool is_done = (target == "compute-on-done");
+  if (!is_start && !is_done && target != "LayoutConstraint" &&
+      target != memory_annotations::kMoveToHostCustomCallTarget &&
+      target != memory_annotations::kMoveToDeviceCustomCallTarget &&
+      target != memory_annotations::kPinToDeviceCustomCallTarget &&
+      target != memory_annotations::kPinToDeviceSramCustomCallTarget) {
+    return absl::OkStatus();
+  }
+  if (!is_start &&
+      (hlo->operand_count() == 0 || (!is_done && hlo->operand_count() != 1))) {
+    return InvalidArgument("%s custom call has invalid operand count %d: %s",
+                           target, hlo->operand_count(), hlo->ToString());
+  }
+  if (!hlo->has_sharding()) {
+    return InvalidArgument("%s custom call must have a sharding: %s", target,
+                           hlo->ToString());
+  }
+  auto validate_sharding = [&](const Shape& shape, const HloSharding& sharding)
+      -> absl::StatusOr<ShapeTree<HloSharding>> {
+    if ((sharding.IsTuple() && !shape.IsTuple()) ||
+        (sharding.IsSingleDevice() && !sharding.UniqueDevice().has_value())) {
+      return InvalidArgument("%s invalid tuple/single-device sharding: %s",
+                             target, hlo->ToString());
+    }
+    ABSL_ASSIGN_OR_RETURN(ShapeTree<HloSharding> tree, sharding.AsShapeTree(shape));
+    for (const auto& [idx, leaf] : tree.leaves()) {
+      const Shape& subshape = ShapeUtil::GetSubshape(shape, idx);
+      if (leaf.IsTuple() || leaf.IsUnknownLeaf() ||
+          (!subshape.IsArray() && leaf.IsTiled()) ||
+          (subshape.IsOpaque() && leaf.IsSingleDeviceLeaf())) {
+        return InvalidArgument("%s has invalid leaf sharding: %s", target,
+                               hlo->ToString());
+      }
+    }
+    ABSL_RETURN_IF_ERROR(sharding.Validate(shape, num_partitions));
+    return tree;
+  };
+  ABSL_ASSIGN_OR_RETURN(ShapeTree<HloSharding> out_tree,
+                   validate_sharding(hlo->shape(), hlo->sharding()));
+  if (is_start) {
+    return absl::OkStatus();
+  }
+  for (const HloInstruction* operand : hlo->operands()) {
+    if (!operand->has_sharding() ||
+        !ShapeUtil::Compatible(operand->shape(), hlo->shape())) {
+      return InvalidArgument(
+          "%s operand missing sharding or shape mismatch: %s", target,
+          hlo->ToString());
+    }
+    ABSL_ASSIGN_OR_RETURN(ShapeTree<HloSharding> op_tree,
+                     validate_sharding(hlo->shape(), operand->sharding()));
+    for (const auto& [idx, op_leaf] : op_tree.leaves()) {
+      const HloSharding& out_leaf = out_tree.element(idx);
+      const bool op_sub = !op_leaf.IsManualLeaf() && op_leaf.IsManualSubgroup();
+      const bool out_sub =
+          !out_leaf.IsManualLeaf() && out_leaf.IsManualSubgroup();
+      if (op_leaf.IsManualLeaf() != out_leaf.IsManualLeaf() ||
+          op_sub != out_sub) {
+        return InvalidArgument("%s operand/output manual mode mismatch: %s",
+                               target, hlo->ToString());
+      }
+      if (op_sub) {
+        auto op_grp = hlo_sharding_util::GetManualSubgroupSharding(op_leaf);
+        auto out_grp = hlo_sharding_util::GetManualSubgroupSharding(out_leaf);
+        if (op_grp.device_groups.num_groups() !=
+                out_grp.device_groups.num_groups() ||
+            op_grp.device_groups.num_devices_per_group() !=
+                out_grp.device_groups.num_devices_per_group() ||
+            !AlignGroupsWithIfCompatible(out_grp, op_grp).has_value()) {
+          return InvalidArgument(
+              "%s incompatible manual-subgroup shardings: %s", target,
+              hlo->ToString());
+        }
+      }
+    }
+  }
+  return absl::OkStatus();
 }
 
 }  // namespace
@@ -1337,6 +1421,8 @@ absl::Status SpmdPartitioningVisitor::HandleCustomCall(HloInstruction* hlo) {
   if (hlo->custom_call_target() == kSPMDOpWrap) {
     return HandleCustomCallSPMDInternal_Wrap(hlo);
   }
+
+  ABSL_RETURN_IF_ERROR(ValidatePassthroughCustomCall(hlo, num_partitions_));
 
   if (hlo->sharding().IsSingleDevice()) {
     return HandleSingleDevice(hlo);

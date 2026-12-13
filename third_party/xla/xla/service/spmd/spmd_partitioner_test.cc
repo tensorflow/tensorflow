@@ -27095,6 +27095,139 @@ ENTRY entry {
               ElementsAre(ShapeUtil::MakeShapeWithDenseLayout(F32, {4}, {0})));
 }
 
+TEST_P(SpmdPartitioningTest, RejectsInvalidPassthroughCustomCalls) {
+  auto expect_invalid = [&](absl::string_view hlo, int64_t devices = 2) {
+    EXPECT_THAT(PartitionComputation(hlo, devices),
+                absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
+  };
+  for (absl::string_view target :
+       {"PinToDevice", "PinToDeviceSram", "MoveToDevice", "MoveToHost",
+        "LayoutConstraint", "compute-on-done"}) {
+    expect_invalid(absl::StrCat(
+        "HloModule m\nENTRY e {\n"
+        "  %p = f32[2,2,2,2,2,2,2,2,2,2] parameter(0),\n"
+        "    sharding={devices=[2,1,1,1,1,1,1,1,1,1]<=[2]}\n"
+        "  ROOT %cc = f32[2] custom-call(%p), custom_call_target=\"",
+        target, "\", sharding={replicated}\n}"));
+    expect_invalid(
+        absl::StrCat("HloModule m\nENTRY e {\n"
+                     "  %p = f32[2] parameter(0), sharding={replicated}\n"
+                     "  ROOT %cc = f32[2,2,2,2,2,2,2,2,2,2] custom-call(%p),\n"
+                     "    custom_call_target=\"",
+                     target, "\", sharding={replicated}\n}"));
+  }
+  static constexpr absl::string_view kInvalidCases[] = {
+      R"(HloModule m
+ENTRY e {
+  ROOT %cc = f32[2] custom-call(), custom_call_target="PinToDevice",
+    sharding={replicated}
+})",
+      R"(HloModule m
+ENTRY e {
+  ROOT %cc = f32[2] custom-call(), custom_call_target="compute-on-done",
+    sharding={replicated}
+})",
+      R"(HloModule m
+ENTRY e {
+  %p = f32[2] parameter(0), sharding={manual}
+  ROOT %cc = f32[2] custom-call(%p), custom_call_target="PinToDevice",
+    sharding={maximal device=0}
+})",
+      R"(HloModule m
+ENTRY e {
+  %p = f32[2] parameter(0), sharding={replicated}
+  ROOT %cc = f32[2] custom-call(%p), custom_call_target="PinToDevice",
+    sharding={manual}
+})",
+      R"(HloModule m
+ENTRY e {
+  %p0 = f32[4,8] parameter(0), sharding={devices=[2,1]<=[2]}
+  %p1 = f32[4,8] parameter(1), sharding={manual}
+  %t = (f32[4,8], f32[4,8]) tuple(%p0, %p1),
+    sharding={{devices=[2,1]<=[2]}, {manual}}
+  ROOT %cc = (f32[4,8], f32[4,8]) custom-call(%t),
+    custom_call_target="MoveToDevice", sharding={{replicated}, {replicated}}
+})",
+      R"(HloModule m
+ENTRY e {
+  %p = f32[4,8] parameter(0), sharding={unknown}
+  ROOT %cc = f32[4,8] custom-call(%p), custom_call_target="MoveToDevice",
+    sharding={replicated}
+})",
+      R"(HloModule m
+ENTRY e {
+  %p = token[] parameter(0), sharding={replicated}
+  ROOT %cc = token[] custom-call(%p), custom_call_target="LayoutConstraint",
+    sharding={devices=[2,1]<=[2]}
+})",
+      R"(HloModule m
+ENTRY e {
+  %p = token[] parameter(0), sharding={replicated}
+  ROOT %cc = token[] custom-call(%p), custom_call_target="LayoutConstraint",
+    sharding={{replicated}}
+})",
+      R"(HloModule m
+body {
+  ROOT %p = token[] parameter(0)
+}
+ENTRY e {
+  %p = token[] parameter(0), sharding={replicated}
+  ROOT %cc = token[] custom-call(%p), custom_call_target="compute-on-start",
+    to_apply=body, sharding={devices=[2,1]<=[2]}
+})",
+  };
+  for (absl::string_view hlo : kInvalidCases) {
+    expect_invalid(hlo);
+  }
+  constexpr absl::string_view kBadSubgroupTuple = R"(HloModule m
+ENTRY e {
+  %p0 = f32[4,8] parameter(0),
+    sharding={devices=[2,1,4]<=[8] last_tile_dims={manual}}
+  %p1 = f32[4,8] parameter(1), sharding={replicated}
+  %t = (f32[4,8], f32[4,8]) tuple(%p0, %p1),
+    sharding={{devices=[2,1,4]<=[8] last_tile_dims={manual}}, {replicated}}
+  ROOT %cc = (f32[4,8], f32[4,8]) custom-call(%t),
+    custom_call_target="MoveToDevice",
+    sharding={{devices=[2,2,2]<=[8] last_tile_dims={manual}}, {replicated}}
+})";
+  expect_invalid(kBadSubgroupTuple, /*devices=*/8);
+
+  HloModuleConfig config = GetModuleConfigForTest();
+  config.set_use_spmd_partitioning(true);
+  config.set_num_partitions(2);
+  SpmdPartitionerOptions options;
+  options.allow_module_signature_change = true;
+  constexpr absl::string_view kOpaqueTiled = R"(HloModule m
+ENTRY e {
+  %p = opaque[] parameter(0), sharding={replicated}
+  ROOT %cc = opaque[] custom-call(%p), custom_call_target="MoveToDevice",
+    sharding={devices=[2]<=[2]}
+})";
+  ASSERT_OK_AND_ASSIGN(auto opaque_mod,
+                       ParseAndReturnUnverifiedModule(kOpaqueTiled, config));
+  EXPECT_THAT(
+      SpmdPartitioner(2, 1, options, GetDefaultCollectiveOpsCreator(2, 1))
+          .Run(opaque_mod.get()),
+      absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
+
+  constexpr absl::string_view kValidHighRank = R"(HloModule m
+ENTRY e {
+  %p = f32[2,2,2,2,2,2,2,2,2,2] parameter(0),
+    sharding={devices=[2,1,1,1,1,1,1,1,1,1]<=[2]}
+  ROOT %cc = f32[2,2,2,2,2,2,2,2,2,2] custom-call(%p),
+    custom_call_target="PinToDevice", sharding={replicated}
+})";
+  EXPECT_OK(PartitionComputation(kValidHighRank, /*num_devices=*/2));
+
+  constexpr absl::string_view kValidManual = R"(HloModule m
+ENTRY e {
+  %p = f32[2] parameter(0), sharding={manual}
+  ROOT %cc = f32[2] custom-call(%p), custom_call_target="MoveToDevice",
+    sharding={manual}
+})";
+  EXPECT_OK(PartitionComputation(kValidManual, /*num_devices=*/2));
+}
+
 }  // namespace
 }  // namespace spmd
 }  // namespace xla

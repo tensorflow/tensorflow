@@ -57,6 +57,7 @@ cc_library(
         "//xla:literal",
         "//xla:literal_util",
         "//xla:protobuf_util",
+        "//xla:shape_tree",
         "//xla:shape_util",
         "//xla:shuffle",
         "//xla:side_effect_util",
