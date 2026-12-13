@@ -61,7 +61,6 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_schedule.h"
 #include "xla/hlo/ir/ptrvec.h"
 #include "xla/hlo/parser/hlo_lexer.h"
-#include "xla/literal.h"
 #include "xla/printer.h"
 #include "xla/service/hlo.pb.h"
 #include "xla/service/hlo_module_config.h"
@@ -893,11 +892,11 @@ absl::Status HloComputation::RemoveInstructionImpl(HloInstruction* instruction,
   instruction->MarkAsDead();
   instruction->set_parent(nullptr);
 
-  // If this instruction is a constant, clear the literal eagerly instead of
+  // If this instruction is a constant, drop the literal eagerly instead of
   // waiting for the instruction to be deleted in Cleanup(). This greatly
   // reduces the peak heap memory during constant folding.
   if (auto constant = DynCast<HloConstantInstruction>(instruction)) {
-    *constant->mutable_literal() = Literal();
+    constant->DropLiteral();
   }
   // Leave a hole: this is no longer part of "instructions()"
   info->inst_ = nullptr;

@@ -182,6 +182,8 @@ xla_cc_test(
     srcs = ["hlo_computation_test.cc"],
     deps = [
         ":hlo",
+        "//xla:literal",
+        "//xla:literal_util",
         "//xla:shape_util",
         "//xla:xla_data_proto_cc",
         "//xla/hlo/parser:hlo_parser",

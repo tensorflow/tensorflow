@@ -29,13 +29,17 @@ limitations under the License.
 #include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
+#include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_input_output_alias_config.h"
 #include "xla/hlo/ir/hlo_instruction.h"
+#include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/ir/hlo_print_options.h"
 #include "xla/hlo/parser/hlo_parser.h"
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
+#include "xla/literal.h"
+#include "xla/literal_util.h"
 #include "xla/service/hlo.pb.h"
 #include "xla/service/hlo_module_config.h"
 #include "xla/shape.h"
@@ -710,6 +714,53 @@ TEST_F(HLOComputationTest, RemoveInstructionClearsParameterSlot) {
   ASSERT_NE(p1, nullptr);
   ASSERT_OK(comp->ForceRemoveInstruction(p1));
   EXPECT_EQ(comp->parameter_instruction(1), nullptr);
+}
+
+TEST_F(HLOComputationTest, RemoveConstantWithDroppedLiteral) {
+  constexpr absl::string_view kHlo = R"hlo(
+    HloModule m
+    ENTRY main {
+      dead = f32[2,2] constant({{1, 2}, {3, 4}})
+      replacement = pred[] constant(true)
+      ROOT root = f32[2,2] constant({{5, 6}, {7, 8}})
+    }
+  )hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnUnverifiedModule(kHlo));
+  HloComputation* entry = module->entry_computation();
+  auto* dead =
+      Cast<HloConstantInstruction>(entry->GetInstructionWithName("dead"));
+  dead->DropLiteral();
+  ASSERT_OK(entry->RemoveInstruction(dead));
+
+  auto* root = Cast<HloConstantInstruction>(entry->root_instruction());
+  root->DropLiteral();
+  HloInstruction* replacement = entry->GetInstructionWithName("replacement");
+  ASSERT_OK(entry->ReplaceInstructionWithDifferentShape(root, replacement));
+  EXPECT_EQ(entry->root_instruction(), replacement);
+  EXPECT_EQ(entry->instruction_count(), 1);
+}
+
+TEST_F(HLOComputationTest, RemoveConstantDropsSharedAndUniqueLiteralsEagerly) {
+  std::unique_ptr<HloComputation> comp = MakeComputationWithParameters(1);
+  auto literal =
+      std::make_shared<Literal>(LiteralUtil::CreateR1<float>({1.0f, 2.0f}));
+  std::weak_ptr<Literal> weak = literal;
+  auto* original = Cast<HloConstantInstruction>(comp->AddInstruction(
+      std::make_unique<HloConstantInstruction>(literal, literal->shape())));
+  auto* clone =
+      Cast<HloConstantInstruction>(comp->AddInstruction(original->Clone()));
+  literal.reset();
+  ASSERT_EQ(weak.use_count(), 2);
+
+  ASSERT_OK(comp->RemoveInstruction(clone));
+  EXPECT_EQ(weak.use_count(), 1);
+  EXPECT_FALSE(clone->HasLiteral());
+  EXPECT_EQ(original->literal(), LiteralUtil::CreateR1<float>({1.0f, 2.0f}));
+
+  ASSERT_OK(comp->RemoveInstruction(original));
+  EXPECT_FALSE(original->HasLiteral());
+  EXPECT_TRUE(weak.expired());
 }
 
 std::vector<std::unique_ptr<HloComputation>> MakeNestedComputationChain(

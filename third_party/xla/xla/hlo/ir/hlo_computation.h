@@ -273,14 +273,14 @@ class HloComputation {
   // Remove an instruction from the computation. The instruction must have no
   // users. This call does not yet deallocate the instruction, but marks it as
   // deleted, so that the next call to Cleanup() will deallocate it. If the
-  // instruction is a constant, its literal is cleared.
+  // instruction is a constant, its literal is dropped.
   absl::Status RemoveInstruction(HloInstruction* instruction);
 
   // Removes an instruction from the computation. The instruction must have no
   // users. The instruction will be removed even if it is marked as not
   // removable. This call does not yet deallocate the instruction, but marks it
   // as deleted, so that the next call to Cleanup() will deallocate it. If the
-  // instruction is a constant, its literal is cleared.
+  // instruction is a constant, its literal is dropped.
   absl::Status ForceRemoveInstruction(HloInstruction* instruction);
 
   // Remove an instruction (including side effecting ones) from the computation
@@ -288,7 +288,7 @@ class HloComputation {
   // removing an instruction. The instruction must have no users. This call does
   // not yet deallocate the instruction, but marks it as deleted, so that the
   // next call to Cleanup() will deallocate it. If the instruction is a
-  // constant, its literal is cleared. If given, the cleanup routine is executed
+  // constant, its literal is dropped. If given, the cleanup routine is executed
   // on a removed instruction before its marked as deleted. If
   // ignore_control_dependencies is set to true, if will remove the unused
   // operands even when they have control dependencies, and transitively pass
