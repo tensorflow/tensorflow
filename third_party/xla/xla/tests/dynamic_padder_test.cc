@@ -2856,5 +2856,41 @@ TEST_F(DynamicPadderTest, DynamicTupleSortStaticResultShape) {
                                        ShapeUtil::MakeShape(PRED, {4})}));
 }
 
+TEST_F(DynamicPadderTest, DynamicReshapeStaticShape) {
+  constexpr absl::string_view kHlo = R"hlo(
+    HloModule StaticDynamicReshape
+
+    ENTRY main {
+      p0 = f32[2,3] parameter(0)
+      d0 = s32[] constant(3)
+      d1 = s32[] constant(2)
+      ROOT dr = f32[3,2] dynamic-reshape(p0, d0, d1)
+    }
+  )hlo";
+  ASSERT_OK_AND_ASSIGN(module_, ParseAndReturnVerifiedModule(kHlo));
+  EXPECT_THAT(RunPadder(), IsOkAndHolds(true));
+  EXPECT_THAT(module_->entry_computation()->root_instruction(),
+              op::Reshape(op::Parameter(0)));
+}
+
+TEST_F(DynamicPadderTest, DynamicConvolutionKernelGradStaticShape) {
+  constexpr absl::string_view kHlo = R"hlo(
+    HloModule StaticDynamicConvKernelGrad
+
+    ENTRY main {
+      activations = f32[1,4,4,1] parameter(0)
+      gradients = f32[1,4,4,1] parameter(1)
+      ROOT conv = f32[2,2,1,1] custom-call(activations, gradients),
+        window={size=4x4 pad=0_1x0_1},
+        dim_labels=f01b_i01o->01bf,
+        custom_call_target="DynamicConvolutionKernelGrad"
+    }
+  )hlo";
+  ASSERT_OK_AND_ASSIGN(module_, ParseAndReturnVerifiedModule(kHlo));
+  EXPECT_THAT(RunPadder(), IsOkAndHolds(true));
+  EXPECT_THAT(module_->entry_computation()->root_instruction(),
+              op::Convolution(op::Parameter(0), op::Parameter(1)));
+}
+
 }  // namespace
 }  // namespace xla

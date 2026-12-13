@@ -1123,8 +1123,8 @@ absl::StatusOr<bool> RewriteDynamicConvolutionKernelGrad(
     DynamicDimensionInference* dynamic_dimension_inference) {
   HloInstruction* activations = custom_call_conv->mutable_operand(0);
   HloInstruction* gradients = custom_call_conv->mutable_operand(1);
-  TF_RET_CHECK(dynamic_dimension_inference->HasDynamicDimension(activations));
-  TF_RET_CHECK(dynamic_dimension_inference->HasDynamicDimension(gradients));
+  TF_RET_CHECK(dynamic_dimension_inference->HasDynamicDimension(activations) ==
+               dynamic_dimension_inference->HasDynamicDimension(gradients));
   Window window = custom_call_conv->window();
   auto dnums = custom_call_conv->convolution_dimension_numbers();
   HloInstruction* zero =
@@ -2136,6 +2136,14 @@ absl::StatusOr<bool> DynamicPadder::RunImpl(
   XLA_VLOG_LINES(2, module->ToString());
 
   bool has_dynamic = [&]() {
+    static constexpr absl::string_view kDynamicCustomCalls[] = {
+        "SetBound",
+        "DynamicConvolutionInputGrad",
+        "DynamicConvolutionForward",
+        "DynamicConvolutionKernelGrad",
+        "DynamicReduceWindowSamePadding",
+        "DynamicSelectAndScatterSamePadding",
+    };
     for (HloComputation* computation :
          module->computations(execution_threads)) {
       for (HloInstruction* instruction : computation->instructions()) {
@@ -2144,7 +2152,8 @@ absl::StatusOr<bool> DynamicPadder::RunImpl(
         }
         if (instruction->opcode() == HloOpcode::kSetDimensionSize ||
             instruction->opcode() == HloOpcode::kGetDimensionSize ||
-            instruction->IsCustomCall("SetBound")) {
+            instruction->opcode() == HloOpcode::kDynamicReshape ||
+            instruction->IsCustomCall(kDynamicCustomCalls)) {
           return true;
         }
       }
