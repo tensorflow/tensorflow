@@ -27,7 +27,6 @@ limitations under the License.
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
 #include "llvm/ADT/ArrayRef.h"
-#include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringRef.h"
@@ -41,7 +40,6 @@ limitations under the License.
 #include "mlir/IR/Operation.h"
 #include "mlir/IR/OperationSupport.h"
 #include "mlir/IR/PatternMatch.h"
-#include "mlir/IR/SymbolTable.h"
 #include "mlir/IR/TypeRange.h"
 #include "mlir/IR/Visitors.h"
 #include "mlir/Support/LLVM.h"
@@ -55,7 +53,6 @@ limitations under the License.
 #include "xla/hlo/ir/mesh_and_axis.h"
 #include "xla/hlo/ir/named_sharding.h"
 #include "xla/hlo/translate/hlo_to_mhlo/hlo_utils.h"
-#include "xla/mlir_hlo/mhlo/IR/hlo_ops.h"
 #include "xla/mlir_hlo/mhlo/IR/register.h"
 #include "xla/service/spmd/shardy/constants.h"
 #include "xla/service/spmd/shardy/extensions/custom_call_extensions.h"
@@ -67,22 +64,15 @@ namespace sdy {
 using ::mlir::ArrayRef;
 using ::mlir::Attribute;
 using ::mlir::DictionaryAttr;
-using ::mlir::NamedAttribute;
 using ::mlir::NamedAttrList;
 using ::mlir::Operation;
 using ::mlir::SmallVector;
 using ::mlir::StringAttr;
 using ::mlir::StringRef;
-using ::mlir::SymbolTable;
 using ::mlir::func::CallOp;
 using ::mlir::func::FuncOp;
 using ::mlir::sdy::AxisRefAttr;
 using ::mlir::sdy::DimensionShardingAttr;
-using ::mlir::sdy::getFuncArgShardings;
-using ::mlir::sdy::getOriginalFuncName;
-using ::mlir::sdy::getSharding;
-using ::mlir::sdy::getTensorRank;
-using ::mlir::sdy::kShardingAttr;
 using ::mlir::sdy::MeshAttr;
 using ::mlir::sdy::MeshAxisAttr;
 using ::mlir::sdy::SubAxisInfoAttr;
@@ -434,8 +424,8 @@ mlir::sdy::MeshAttr toSdyMeshAttr(const Mesh& mesh,
       mesh.device_assignment().iota().has_value() &&
       mesh.device_assignment().iota()->reshape_dims().size() == 1;
   if (!isSimpleIota) {
-    LOG(WARNING) << "This branch is not expected as JAX is not known to use "
-                    "device lists";
+    VLOG(1) << "This branch is not expected as JAX is not known to use "
+               "device lists";
     deviceIds.reserve(mesh.device_assignment().num_elements());
     for (int64_t deviceId : mesh.device_assignment().array()) {
       deviceIds.push_back(deviceId);
@@ -466,7 +456,7 @@ mlir::sdy::TensorShardingAttr convertToSdyShardingAttr(
   // Replicated HloShardingV1/V2 are treated as placeholder shardings, allowing
   // modification. Since these are often added post JAX -> HLO lowering without
   // frontend attributes, they are simply ignored by Shardy import. To match
-  // this behavior we handle them explicity in HloShardingV3 case.
+  // this behavior we handle them explicitly in HloShardingV3 case.
   if (!hloSharding.UseNamedShardingLeaf()) {
     CHECK(hloSharding.IsReplicated())
         << "Expected HloShardingV3 during Shardy import when "

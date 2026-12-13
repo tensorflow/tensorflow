@@ -327,5 +327,63 @@ TEST(StablehloImportTest, NamedShardingEmptyDimShardings) {
             "#sdy.sharding<@mesh, [{}, {}], unreduced={\"x\", \"y\"}>");
 }
 
+TEST(StablehloImportTest, NamedShardingSingleDevice) {
+  MLIRContext context;
+  loadAllRequiredDialects(&context);
+  auto mesh = sdy::MeshAttr::get(&context, {});
+  llvm::SmallDenseMap<int64_t, mlir::StringRef> singleDeviceMap;
+  singleDeviceMap[3] = "single_device_3";
+
+  xla::HloSharding singleDevice =
+      xla::ParseSharding("{single_device[device_id=3]}").value();
+  EXPECT_EQ(attributeToString(xla::sdy::convertToSdySharding(
+                singleDevice, mesh, singleDeviceMap, /*rank=*/2,
+                /*openDims=*/false, /*inlineMesh=*/false)),
+            "#sdy.sharding<@single_device_3, []>");
+  EXPECT_EQ(attributeToString(xla::sdy::convertToSdySharding(
+                singleDevice, mesh, singleDeviceMap, /*rank=*/2,
+                /*openDims=*/false, /*inlineMesh=*/true)),
+            "#sdy.sharding<mesh<[], device_ids=[3]>, []>");
+}
+
+TEST(StablehloImportTest, NamedShardingInlineMeshPreservesDistinctMesh) {
+  MLIRContext context;
+  loadAllRequiredDialects(&context);
+  SmallVector<sdy::MeshAxisAttr> axes;
+  axes.emplace_back(mlir::sdy::MeshAxisAttr::get(&context, "x", 2));
+  auto globalMesh = sdy::MeshAttr::get(&context, axes);
+  llvm::SmallDenseMap<int64_t, mlir::StringRef> emptySingleDeviceMap;
+
+  xla::HloSharding customSharding =
+      xla::ParseSharding(
+          "{mesh['a'=2, 'b'=4], device_ids=(7,6,5,4,3,2,1,0), "
+          "[{'a'}, {'b':(1)2}]}")
+          .value();
+  EXPECT_EQ(attributeToString(xla::sdy::convertToSdySharding(
+                customSharding, globalMesh, emptySingleDeviceMap, /*rank=*/2,
+                /*openDims=*/false, /*inlineMesh=*/true)),
+            "#sdy.sharding<mesh<[\"a\"=2, \"b\"=4], device_ids=[7, 6, 5, 4, 3, "
+            "2, 1, 0]>, [{\"a\"}, {\"b\":(1)2}]>");
+}
+
+TEST(StablehloImportTest, ConvertOpShardingTupleMixedNamedMeshesInline) {
+  xla::HloSharding elem0 =
+      xla::ParseSharding("{mesh['x'=2], [{'x'}, {}]}").value();
+  xla::HloSharding elem1 =
+      xla::ParseSharding("{mesh['x'=2], device_ids=(1,0), [{}, {'x'}]}")
+          .value();
+  xla::Shape leafShape = xla::ShapeUtil::MakeShape(xla::F32, {4, 8});
+  xla::Shape tupleShape =
+      xla::ShapeUtil::MakeTupleShape({leafShape, leafShape});
+  xla::HloSharding tupleSharding =
+      xla::HloSharding::Tuple(tupleShape, {elem0, elem1});
+
+  EXPECT_EQ(
+      xla::sdy::convertToSdySharding(tupleSharding.ToProto(), tupleShape,
+                                     /*openDims=*/false, /*inlineMesh=*/true),
+      "#sdy.sharding_per_value<[<mesh<[\"x\"=2]>, [{\"x\"}, {}]>, "
+      "<mesh<[\"x\"=2], device_ids=[1, 0]>, [{}, {\"x\"}]>]>");
+}
+
 }  // namespace
 }  // namespace mlir::sdy

@@ -228,3 +228,47 @@ func.func @import_sharding_with_token_types(%arg0: !stablehlo.token {mhlo.shardi
   %1 = stablehlo.custom_call @Sharding(%0#1) {mhlo.sharding = "{replicated}"} : (!stablehlo.token) -> !stablehlo.token
   func.return %0#0, %1 : tensor<f32>, !stablehlo.token
 }
+
+// -----
+
+// CHECK: sdy.mesh @mesh = <["x"=2]>
+// CHECK-NEXT: sdy.mesh @mesh_0 = <["x"=2], device_ids=[1, 0]>
+// CHECK-NEXT: sdy.mesh @mesh_1 = <["a"=4]>
+// CHECK-NEXT: sdy.mesh @single_device_3 = <[], device_ids=[3]>
+
+// CHECK-LABEL: func @mixed_named_sharding_meshes_deterministic(
+// CHECK-SAME:      %arg0: tensor<8x8xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}, {}]>},
+// CHECK-SAME:      %arg1: tensor<8x8xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}, {}]>})
+// CHECK-SAME:  -> (tensor<8x8xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}, {}]>}) {
+func.func @mixed_named_sharding_meshes_deterministic(
+    %arg0: tensor<8x8xf32> {mhlo.sharding = "{mesh['x'=2], [{'x'}, {}]}"},
+    %arg1: tensor<8x8xf32> {mhlo.sharding = "{mesh[], replicated}"})
+    -> (tensor<8x8xf32> {mhlo.sharding = "{mesh['x'=2], [{'x'}, {}]}"}) {
+  // CHECK-NEXT: %[[SC:.*]] = stablehlo.custom_call @Sharding(%arg0)
+  // CHECK-SAME{LITERAL}: {sdy.sharding = #sdy.sharding_per_value<[<@mesh_0, [{}, {"x"}]>]>}
+  // CHECK-NEXT: %[[ADD:.*]] = stablehlo.add %[[SC]], %arg1
+  // CHECK-SAME{LITERAL}: {sdy.sharding = #sdy.sharding_per_value<[<@mesh_1, [{"a"}, {}]>]>}
+  // CHECK-NEXT: %[[SD:.*]] = stablehlo.negate %[[ADD]]
+  // CHECK-SAME{LITERAL}: {sdy.sharding = #sdy.sharding_per_value<[<@single_device_3, []>]>}
+  %0 = stablehlo.custom_call @Sharding(%arg0) {mhlo.sharding = "{mesh['x'=2], device_ids=(1,0), [{}, {'x'}]}"} : (tensor<8x8xf32>) -> tensor<8x8xf32>
+  %1 = stablehlo.add %0, %arg1 {mhlo.sharding = "{mesh['a'=4], [{'a'}, {}]}"} : (tensor<8x8xf32>, tensor<8x8xf32>) -> tensor<8x8xf32>
+  %2 = stablehlo.negate %1 {mhlo.sharding = "{single_device[device_id=3]}"} : tensor<8x8xf32>
+  return %2 : tensor<8x8xf32>
+}
+
+// -----
+
+// CHECK: sdy.mesh @mesh = <["x"=2]>
+// CHECK-NEXT: sdy.mesh @mesh_0 = <["a"=2]>
+
+// CHECK-LABEL: func @named_sharding_different_axis_names_same_devices(
+// CHECK-SAME:      %arg0: tensor<8x8xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}, {}]>})
+// CHECK-SAME:  -> (tensor<8x8xf32> {sdy.sharding = #sdy.sharding<@mesh_0, [{"a"}, {}]>}) {
+func.func @named_sharding_different_axis_names_same_devices(
+    %arg0: tensor<8x8xf32> {mhlo.sharding = "{mesh['x'=2], [{'x'}, {}]}"})
+    -> (tensor<8x8xf32> {mhlo.sharding = "{mesh['a'=2], [{'a'}, {}]}"}) {
+  // CHECK-NEXT: %[[ADD:.*]] = stablehlo.add %arg0, %arg0
+  // CHECK-SAME{LITERAL}: {sdy.sharding = #sdy.sharding_per_value<[<@mesh_0, [{"a"}, {}]>]>}
+  %0 = stablehlo.add %arg0, %arg0 {mhlo.sharding = "{mesh['a'=2], [{'a'}, {}]}"} : (tensor<8x8xf32>, tensor<8x8xf32>) -> tensor<8x8xf32>
+  return %0 : tensor<8x8xf32>
+}
