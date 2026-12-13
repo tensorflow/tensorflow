@@ -16,6 +16,7 @@ limitations under the License.
 #include "tensorflow/core/lib/png/fast_png.h"
 
 #include <cstdint>
+#include <cstring>
 #include <string>
 #include <utility>
 #include <vector>
@@ -57,13 +58,24 @@ constexpr int kMaxFastPngDim = 1000000;
 constexpr int kAnyFastLevel = 3;
 
 std::vector<uint8_t> MakeTestImage(int width, int height, int channels,
-                                   int row_bytes) {
+                                   int channel_bits, int row_bytes) {
   std::vector<uint8_t> src(height * row_bytes, kPaddingByte);
   for (int y = 0; y < height; ++y) {
     for (int x = 0; x < width; ++x) {
       for (int c = 0; c < channels; ++c) {
-        src[y * row_bytes + x * channels + c] =
+        const uint8_t lo =
             static_cast<uint8_t>(x * kXStep + y * kYStep + c * kChannelStep);
+        if (channel_bits == 8) {
+          src[y * row_bytes + x * channels + c] = lo;
+        } else {
+          // Asymmetric high byte so host-endian vs big-endian mismatches fail.
+          const uint8_t hi =
+              static_cast<uint8_t>(x * 53 + y * 29 + c * 71 + 0x40);
+          const uint16_t sample =
+              static_cast<uint16_t>(lo | (static_cast<uint16_t>(hi) << 8));
+          std::memcpy(&src[y * row_bytes + (x * channels + c) * 2], &sample,
+                      sizeof(sample));
+        }
       }
     }
   }
@@ -72,49 +84,52 @@ std::vector<uint8_t> MakeTestImage(int width, int height, int channels,
 
 void VerifyDecodedPixels(absl::string_view encoded,
                          const std::vector<uint8_t>& src, int width, int height,
-                         int channels, int row_bytes) {
+                         int channels, int channel_bits, int row_bytes) {
   DecodeContext decode;
-  ASSERT_TRUE(
-      CommonInitDecode(encoded, channels, /*desired_channel_bits=*/8, &decode));
+  ASSERT_TRUE(CommonInitDecode(encoded, channels,
+                               /*desired_channel_bits=*/channel_bits, &decode));
   EXPECT_EQ(decode.width, width);
   EXPECT_EQ(decode.height, height);
   EXPECT_EQ(decode.channels, channels);
+  EXPECT_EQ(decode.bit_depth, channel_bits);
 
-  std::vector<uint8_t> decoded(height * width * channels);
-  ASSERT_TRUE(CommonFinishDecode(decoded.data(), width * channels, &decode));
+  const int bytes_per_row = width * channels * (channel_bits / 8);
+  std::vector<uint8_t> decoded(height * bytes_per_row);
+  ASSERT_TRUE(CommonFinishDecode(decoded.data(), bytes_per_row, &decode));
 
   for (int y = 0; y < height; ++y) {
-    for (int x = 0; x < width; ++x) {
-      for (int c = 0; c < channels; ++c) {
-        ASSERT_EQ(decoded[(y * width + x) * channels + c],
-                  src[y * row_bytes + x * channels + c]);
-      }
+    for (int i = 0; i < bytes_per_row; ++i) {
+      ASSERT_EQ(decoded[y * bytes_per_row + i], src[y * row_bytes + i]);
     }
   }
 }
 
 void VerifyLosslessRoundTrip(int width, int height, int channels,
-                             int extra_stride_bytes, int compression) {
-  const int row_bytes = width * channels + extra_stride_bytes;
+                             int channel_bits, int extra_stride_bytes,
+                             int compression) {
+  const int row_bytes =
+      width * channels * (channel_bits / 8) + extra_stride_bytes;
   const std::vector<uint8_t> src =
-      MakeTestImage(width, height, channels, row_bytes);
+      MakeTestImage(width, height, channels, channel_bits, row_bytes);
 
   tstring encoded;
   ASSERT_TRUE(WriteImageToBuffer(src.data(), width, height, row_bytes, channels,
-                                 /*channel_bits=*/8, compression, &encoded,
+                                 channel_bits, compression, &encoded,
                                  /*metadata=*/nullptr));
   ASSERT_FALSE(encoded.empty());
   VerifyDecodedPixels(absl::string_view(encoded.data(), encoded.size()), src,
-                      width, height, channels, row_bytes);
+                      width, height, channels, channel_bits, row_bytes);
 }
 
 TEST(FastPngTest, LosslessRoundTripAcrossChannelsStridesAndLevels) {
-  for (int channels : {1, 2, 3, 4}) {
-    for (int extra_stride : {0, kOddStridePadding}) {
-      // Covers every fpnge-eligible level plus the libpng-only ones (0, 9).
-      for (int compression : {-1, 0, 1, 2, 3, 4, 5, 6, 9}) {
-        VerifyLosslessRoundTrip(kPrimeWidth, kPrimeHeight, channels,
-                                extra_stride, compression);
+  for (int channel_bits : {8, 16}) {
+    for (int channels : {1, 2, 3, 4}) {
+      for (int extra_stride : {0, kOddStridePadding}) {
+        // Covers every fpnge-eligible level (-1..6) plus a libpng-only one (9).
+        for (int compression : {-1, 0, 1, 2, 3, 4, 5, 6, 9}) {
+          VerifyLosslessRoundTrip(kPrimeWidth, kPrimeHeight, channels,
+                                  channel_bits, extra_stride, compression);
+        }
       }
     }
   }
@@ -125,23 +140,29 @@ TEST(FastPngTest, RejectsUnsupportedParametersWithoutMutatingOutput) {
   constexpr int kChannels = 3;
   constexpr int kRowBytes = kSide * kChannels;
   const std::vector<uint8_t> pixels =
-      MakeTestImage(kSide, kSide, kChannels, kRowBytes);
+      MakeTestImage(kSide, kSide, kChannels, /*channel_bits=*/8, kRowBytes);
   std::string out = "untouched";
-  // 16-bit samples.
+  // Unsupported bit depths.
   EXPECT_FALSE(TryFastEncodePng(pixels.data(), kSide, kSide, kRowBytes,
-                                kChannels, /*channel_bits=*/16, kAnyFastLevel,
+                                kChannels, /*channel_bits=*/4, kAnyFastLevel,
                                 &out));
-  // Uncompressed and high-compression levels stay on libpng.
+  EXPECT_FALSE(TryFastEncodePng(pixels.data(), kSide, kSide, kRowBytes * 3,
+                                kChannels, /*channel_bits=*/24, kAnyFastLevel,
+                                &out));
+  // Invalid and high-compression levels stay on libpng.
   EXPECT_FALSE(TryFastEncodePng(pixels.data(), kSide, kSide, kRowBytes,
                                 kChannels, /*channel_bits=*/8,
-                                /*compression=*/0, &out));
+                                /*compression=*/-2, &out));
   EXPECT_FALSE(TryFastEncodePng(pixels.data(), kSide, kSide, kRowBytes,
                                 kChannels, /*channel_bits=*/8,
                                 /*compression=*/7, &out));
-  // Stride shorter than one packed row.
+  // Stride shorter than one packed row (both 8-bit and 16-bit).
   EXPECT_FALSE(TryFastEncodePng(pixels.data(), kSide, kSide,
                                 /*row_bytes=*/kRowBytes - 1, kChannels,
                                 /*channel_bits=*/8, kAnyFastLevel, &out));
+  EXPECT_FALSE(TryFastEncodePng(pixels.data(), kSide, kSide,
+                                /*row_bytes=*/kRowBytes * 2 - 1, kChannels,
+                                /*channel_bits=*/16, kAnyFastLevel, &out));
   // Width past libpng's decoder limit.
   EXPECT_FALSE(TryFastEncodePng(pixels.data(), kMaxFastPngDim + 1,
                                 /*height=*/1,
@@ -161,26 +182,38 @@ TEST(FastPngTest, RejectsUnsupportedParametersWithoutMutatingOutput) {
 #if defined(TF_PNG_ENABLE_FPNGE)
 TEST(FastPngTest, DirectTryFastEncodePngCoversEdgeCasesAndLargeBuffers) {
   // Both std::string and tstring overloads, overwriting non-empty output,
-  // narrow widths (including 1x1), and levels 2 and 5.
-  for (int width : {1, 2, 3, 7, 16}) {
-    for (int height : {1, 5}) {
-      for (int channels : {1, 2, 3, 4}) {
-        const int row_bytes = width * channels + kSmallStridePadding;
-        const std::vector<uint8_t> src =
-            MakeTestImage(width, height, channels, row_bytes);
+  // 8-bit and 16-bit native-endian samples, narrow widths (including 1x1),
+  // and levels 0 (stored), 2, and 5.
+  for (int channel_bits : {8, 16}) {
+    for (int width : {1, 2, 3, 7, 16}) {
+      for (int height : {1, 5}) {
+        for (int channels : {1, 2, 3, 4}) {
+          const int row_bytes =
+              width * channels * (channel_bits / 8) + kSmallStridePadding;
+          const std::vector<uint8_t> src =
+              MakeTestImage(width, height, channels, channel_bits, row_bytes);
 
-        std::string std_out = "previous_contents_to_overwrite";
-        ASSERT_TRUE(TryFastEncodePng(src.data(), width, height, row_bytes,
-                                     channels, /*channel_bits=*/8,
-                                     /*compression=*/2, &std_out));
-        VerifyDecodedPixels(std_out, src, width, height, channels, row_bytes);
+          std::string std_out = "previous_contents_to_overwrite";
+          ASSERT_TRUE(TryFastEncodePng(src.data(), width, height, row_bytes,
+                                       channels, channel_bits,
+                                       /*compression=*/0, &std_out));
+          VerifyDecodedPixels(std_out, src, width, height, channels,
+                              channel_bits, row_bytes);
 
-        tstring tstr_out = "previous_tstring_contents";
-        ASSERT_TRUE(TryFastEncodePng(src.data(), width, height, row_bytes,
-                                     channels, /*channel_bits=*/8,
-                                     /*compression=*/5, &tstr_out));
-        VerifyDecodedPixels(absl::string_view(tstr_out.data(), tstr_out.size()),
-                            src, width, height, channels, row_bytes);
+          ASSERT_TRUE(TryFastEncodePng(src.data(), width, height, row_bytes,
+                                       channels, channel_bits,
+                                       /*compression=*/2, &std_out));
+          VerifyDecodedPixels(std_out, src, width, height, channels,
+                              channel_bits, row_bytes);
+
+          tstring tstr_out = "previous_tstring_contents";
+          ASSERT_TRUE(TryFastEncodePng(src.data(), width, height, row_bytes,
+                                       channels, channel_bits,
+                                       /*compression=*/5, &tstr_out));
+          VerifyDecodedPixels(
+              absl::string_view(tstr_out.data(), tstr_out.size()), src, width,
+              height, channels, channel_bits, row_bytes);
+        }
       }
     }
   }
@@ -191,23 +224,23 @@ TEST(FastPngTest, DirectTryFastEncodePngCoversEdgeCasesAndLargeBuffers) {
   constexpr int kLargeH = 1200;
   constexpr int kLargeC = 4;
   constexpr int kLargeRowBytes = kLargeW * kLargeC;
-  const std::vector<uint8_t> large_src =
-      MakeTestImage(kLargeW, kLargeH, kLargeC, kLargeRowBytes);
+  const std::vector<uint8_t> large_src = MakeTestImage(
+      kLargeW, kLargeH, kLargeC, /*channel_bits=*/8, kLargeRowBytes);
   tstring large_encoded;
   ASSERT_TRUE(TryFastEncodePng(large_src.data(), kLargeW, kLargeH,
                                kLargeRowBytes, kLargeC, /*channel_bits=*/8,
                                /*compression=*/-1, &large_encoded));
   VerifyDecodedPixels(
       absl::string_view(large_encoded.data(), large_encoded.size()), large_src,
-      kLargeW, kLargeH, kLargeC, kLargeRowBytes);
+      kLargeW, kLargeH, kLargeC, /*channel_bits=*/8, kLargeRowBytes);
 }
 #endif
 
 TEST(FastPngTest, MetadataFallsBackToLibpngAndPreservesTextChunks) {
   constexpr int kSide = 8;
   constexpr int kChannels = 3;
-  const std::vector<uint8_t> pixels =
-      MakeTestImage(kSide, kSide, kChannels, kSide * kChannels);
+  const std::vector<uint8_t> pixels = MakeTestImage(
+      kSide, kSide, kChannels, /*channel_bits=*/8, kSide * kChannels);
   std::vector<std::pair<std::string, std::string>> metadata = {
       {"Author", "TensorFlow"}};
   std::string encoded;
