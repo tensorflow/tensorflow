@@ -198,8 +198,7 @@ and `docs/contributing.md`):
             `.contains(key)` over `.find(key) != .end()` on associative
             containers when the value is not also looked up, and `requires`
             clauses over `std::enable_if` SFINAE.
-    *   **C++17 compatibility boundaries**: Keep `xla/tsl/` (shared with
-        TensorFlow mobile builds) and external-facing ABI headers under
+    *   **C++17 compatibility boundary**: Keep external-facing ABI headers under
         `xla/ffi/api/` compatible with C++17.
     *   **Braces and early returns**: Always enclose `if`, `for`, and `while`
         bodies in `{}` braces, even for single-line statements (preventing macro
