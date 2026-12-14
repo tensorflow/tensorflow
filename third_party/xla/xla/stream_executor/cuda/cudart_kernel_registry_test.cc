@@ -60,10 +60,22 @@ TEST(CudaRuntimeKernelRegistryTest, ResolveAndRunKernel) {
   const CudaComputeCapability cc =
       executor->GetDeviceDescription().cuda_compute_capability();
 
-  // 3. Resolve host function pointer to the single-arch CUBIN.
+  // 3. Resolve host function pointer to the single-arch CUBIN and verify that
+  // repeated lookups return the same stable buffer (including cached
+  // decompressed CUBINs).
   ASSERT_OK_AND_ASSIGN(auto cubin_spec, FindCudaRuntimeKernel(host_fn, cc));
   EXPECT_THAT(cubin_spec.kernel_name(), ::testing::HasSubstr("Write42Kernel"));
   EXPECT_EQ(cubin_spec.arity(), 2);
+  ASSERT_TRUE(cubin_spec.cuda_cubin_in_memory().has_value());
+  EXPECT_TRUE(IsCudaElf(cubin_spec.cuda_cubin_in_memory()->cubin_bytes));
+
+  ASSERT_OK_AND_ASSIGN(KernelLoaderSpec second_spec,
+                       FindCudaRuntimeKernel(host_fn, cc));
+  ASSERT_TRUE(second_spec.cuda_cubin_in_memory().has_value());
+  EXPECT_EQ(second_spec.cuda_cubin_in_memory()->cubin_bytes.data(),
+            cubin_spec.cuda_cubin_in_memory()->cubin_bytes.data());
+  EXPECT_EQ(second_spec.cuda_cubin_in_memory()->cubin_bytes.size(),
+            cubin_spec.cuda_cubin_in_memory()->cubin_bytes.size());
 
   // 4. Use StreamExecutor APIs to load the CUBIN and execute the kernel.
   ASSERT_OK_AND_ASSIGN(auto stream, executor->CreateStream());
