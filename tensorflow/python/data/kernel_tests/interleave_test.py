@@ -720,6 +720,87 @@ class InterleaveCheckpointTest(
     ):
       verify_fn(self, build_ds, num_outputs=30)
 
+  @combinations.generate(
+      combinations.times(
+          test_base.default_test_combinations(),
+          combinations.combine(cycle_length=1, num_parallel_calls=1)
+          + combinations.combine(
+              cycle_length=2,
+              num_parallel_calls=[2, dataset_ops.AUTOTUNE],
+          ),
+          combinations.combine(warm_start=[False, True]),
+      )
+  )
+  def testSymbolicCheckpointRestoreWithFutureElements(
+      self, cycle_length, num_parallel_calls, warm_start
+  ):
+    if sys.platform == "darwin":
+      self.skipTest(
+          "MacOS does not support symbolic checkpointing."
+      )  # b/284304023
+
+    # The zeros produce empty inner datasets.
+    input_values = np.array([3, 0, 3, 2, 0, 3, 2, 3], dtype=np.int64)
+
+    def _build_dataset():
+      dataset = dataset_ops.Dataset.from_tensor_slices(input_values)
+      dataset = dataset.interleave(
+          dataset_ops.Dataset.range,
+          cycle_length=cycle_length,
+          block_length=1,
+          num_parallel_calls=num_parallel_calls,
+          deterministic=True,
+      )
+      options = options_lib.Options()
+      options.experimental_symbolic_checkpoint = True
+      options.experimental_warm_start = warm_start
+      options.experimental_optimization.apply_default_optimizations = False
+      return dataset.with_options(options)
+
+    # The break points are spaced out so that elements prefetched before a
+    # checkpoint enter the interleave cycle after the iterator is restored.
+    self.verify_run_with_breaks(
+        _build_dataset,
+        break_points=[2, 8],
+        num_outputs=int(np.sum(input_values)),
+    )
+
+  @combinations.generate(test_base.default_test_combinations())
+  def testSymbolicCheckpointPipelineWithPrefetchAndParallelMap(self):
+    if sys.platform == "darwin":
+      self.skipTest(
+          "MacOS does not support symbolic checkpointing."
+      )  # b/284304023
+
+    input_values = np.array([3, 2, 3, 2, 3, 2, 3, 2, 3, 2], dtype=np.int64)
+
+    def _build_dataset():
+      dataset = dataset_ops.Dataset.from_tensor_slices(input_values)
+      dataset = dataset.interleave(
+          dataset_ops.Dataset.range,
+          cycle_length=4,
+          block_length=1,
+          num_parallel_calls=dataset_ops.AUTOTUNE,
+          deterministic=True,
+      )
+      dataset = dataset.prefetch(4)
+      dataset = dataset.map(
+          lambda x: x * 2,
+          num_parallel_calls=4,
+          deterministic=True,
+      )
+      options = options_lib.Options()
+      options.experimental_symbolic_checkpoint = True
+      return dataset.with_options(options)
+
+    # The break points are spaced out for the same reason as in
+    # `testSymbolicCheckpointRestoreWithFutureElements`.
+    self.verify_run_with_breaks(
+        _build_dataset,
+        break_points=[3, 12],
+        num_outputs=int(np.sum(input_values)),
+    )
+
 
 if __name__ == "__main__":
   test.main()

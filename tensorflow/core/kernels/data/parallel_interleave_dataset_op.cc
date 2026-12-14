@@ -827,7 +827,9 @@ class ParallelInterleaveDatasetOp::Dataset : public DatasetBase {
           future_element->cycle_index = cycle_index_;
           current_elements_[cycle_index_] = std::move(future_element);
           future_workers_cond_var_.notify_one();
-          if (!current_elements_[cycle_index_]->active) {
+          if (!current_elements_[cycle_index_]->active &&
+              NeedsProcessing(current_elements_[cycle_index_])) {
+            elements_to_process_.push_back(cycle_index_);
             current_workers_cond_var_.notify_one();
           }
         } else {

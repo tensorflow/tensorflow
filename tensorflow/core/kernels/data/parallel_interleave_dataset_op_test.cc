@@ -12,10 +12,21 @@ limitations under the License.
 #include "tensorflow/core/kernels/data/parallel_interleave_dataset_op.h"
 
 #include <algorithm>
+#include <cstdint>
 #include <memory>
+#include <optional>
+#include <string>
+#include <utility>
+#include <vector>
 
+#include "xla/tsl/lib/core/status_test_util.h"
 #include "tensorflow/core/data/dataset_test_base.h"
+#include "tensorflow/core/data/serialization_utils.h"
+#include "tensorflow/core/framework/dataset.h"
+#include "tensorflow/core/framework/variant_tensor_data.h"
 #include "tensorflow/core/graph/graph_def_builder.h"
+#include "tensorflow/core/platform/env.h"
+#include "tensorflow/core/platform/test.h"
 
 namespace tensorflow {
 namespace data {
@@ -898,6 +909,224 @@ TEST_F(ParallelInterleaveDatasetOpTest, InvalidArguments) {
     EXPECT_EQ(Initialize(dataset_params).code(),
               absl::StatusCode::kInvalidArgument);
   }
+}
+
+struct SymbolicCheckpointTestCase {
+  std::string name;
+  int64_t cycle_length;
+  int64_t block_length;
+  int64_t prefetch_input_elements;
+  int64_t num_parallel_calls;
+  bool warm_start;
+  std::vector<int64_t> expected_outputs;
+};
+
+// Creates params with 6 input slices of 3 elements each ({0, 1, 2} through
+// {15, 16, 17}) and `buffer_output_elements = 2`.
+ParallelInterleaveDatasetParams SymbolicCheckpointDatasetParams(
+    int64_t cycle_length, int64_t block_length, int64_t prefetch_input_elements,
+    int64_t num_parallel_calls) {
+  auto tensor_slice_dataset_params = TensorSliceDatasetParams(
+      /*components=*/{CreateTensor<int64_t>(TensorShape{6, 3, 1})},
+      /*node_name=*/"tensor_slice");
+  return ParallelInterleaveDatasetParams(
+      tensor_slice_dataset_params,
+      /*other_arguments=*/{},
+      /*cycle_length=*/cycle_length,
+      /*block_length=*/block_length,
+      /*buffer_output_elements=*/2,
+      /*prefetch_input_elements=*/prefetch_input_elements,
+      /*num_parallel_calls=*/num_parallel_calls,
+      /*func=*/
+      MakeTensorSliceDatasetFunc(
+          DataTypeVector({DT_INT64}),
+          std::vector<PartialTensorShape>({PartialTensorShape({1})})),
+      /*func_lib=*/{test::function::MakeTensorSliceDataset()},
+      /*type_arguments=*/{},
+      /*output_dtypes=*/{DT_INT64},
+      /*output_shapes=*/{PartialTensorShape({1})},
+      /*deterministic=*/DeterminismPolicy::kDeterministic,
+      /*node_name=*/kNodeName);
+}
+
+std::vector<Tensor> CreateExpectedTensors(const std::vector<int64_t>& values) {
+  std::vector<Tensor> tensors;
+  tensors.reserve(values.size());
+  for (int64_t value : values) {
+    tensors.push_back(CreateTensor<int64_t>(TensorShape{1}, {value}));
+  }
+  return tensors;
+}
+
+std::vector<SymbolicCheckpointTestCase> SymbolicCheckpointTestCases() {
+  return {{/*name=*/"Cycle2Block1",
+           /*cycle_length=*/2,
+           /*block_length=*/1,
+           /*prefetch_input_elements=*/2,
+           /*num_parallel_calls=*/2,
+           /*warm_start=*/false,
+           /*expected_outputs=*/
+           {0, 3, 1, 4, 2, 5, 6, 9, 7, 10, 8, 11, 12, 15, 13, 16, 14, 17}},
+          {/*name=*/"Cycle1Block1",
+           /*cycle_length=*/1,
+           /*block_length=*/1,
+           /*prefetch_input_elements=*/2,
+           /*num_parallel_calls=*/1,
+           /*warm_start=*/false,
+           /*expected_outputs=*/
+           {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17}},
+          {/*name=*/"AutotuneWarmStart",
+           /*cycle_length=*/2,
+           /*block_length=*/2,
+           /*prefetch_input_elements=*/model::kAutotune,
+           /*num_parallel_calls=*/model::kAutotune,
+           /*warm_start=*/true,
+           /*expected_outputs=*/
+           {0, 1, 3, 4, 2, 5, 6, 7, 9, 10, 8, 11, 12, 13, 15, 16, 14, 17}},
+          {/*name=*/"Cycle3Parallel1",
+           /*cycle_length=*/3,
+           /*block_length=*/1,
+           /*prefetch_input_elements=*/2,
+           /*num_parallel_calls=*/1,
+           /*warm_start=*/false,
+           /*expected_outputs=*/
+           {0, 3, 6, 1, 4, 7, 2, 5, 8, 9, 12, 15, 10, 13, 16, 11, 14, 17}}};
+}
+
+class ParameterizedSymbolicCheckpointTest
+    : public ParallelInterleaveDatasetOpTest,
+      public ::testing::WithParamInterface<SymbolicCheckpointTestCase> {};
+
+// Restores a symbolic checkpoint that contains future elements. Future elements
+// are restored without buffered results, so the iterator has to schedule them
+// for processing when they enter the cycle.
+TEST_P(ParameterizedSymbolicCheckpointTest,
+       RestoreWithPopulatedFutureElements) {
+  const SymbolicCheckpointTestCase& test_case = GetParam();
+  ParallelInterleaveDatasetParams dataset_params =
+      SymbolicCheckpointDatasetParams(
+          test_case.cycle_length, test_case.block_length,
+          test_case.prefetch_input_elements, test_case.num_parallel_calls);
+  TF_ASSERT_OK(Initialize(dataset_params));
+
+  IteratorContext::Params params(iterator_ctx_.get());
+  params.symbolic_checkpoint = true;
+  params.warm_start = test_case.warm_start;
+  iterator_ctx_ = std::make_unique<IteratorContext>(std::move(params));
+
+  TF_ASSERT_OK(dataset_->MakeIterator(iterator_ctx_.get(), /*parent=*/nullptr,
+                                      dataset_params.iterator_prefix(),
+                                      &iterator_));
+
+  std::vector<Tensor> out_tensors;
+  bool end_of_sequence = false;
+  std::vector<Tensor> first_element;
+  TF_ASSERT_OK(iterator_->GetNext(iterator_ctx_.get(), &first_element,
+                                  &end_of_sequence));
+  ASSERT_FALSE(end_of_sequence);
+  out_tensors.insert(out_tensors.end(), first_element.begin(),
+                     first_element.end());
+
+  // Wait until at least one future element has been prefetched so the symbolic
+  // checkpoint captures a non-empty `future_elements_` queue.
+  constexpr int kMaxPollAttempts = 5000;
+  constexpr int64_t kPollIntervalMicros = 1000;
+  std::optional<VariantTensorDataWriter> writer;
+  int64_t future_elements_size = 0;
+  for (int attempt = 0; attempt < kMaxPollAttempts && future_elements_size == 0;
+       ++attempt) {
+    if (attempt > 0) {
+      iterator_ctx_->env()->SleepForMicroseconds(kPollIntervalMicros);
+    }
+    iterator_ctx_->SaveCheckpoint(iterator_.get());
+    TF_ASSERT_OK(iterator_ctx_->checkpoint()->GetStatus());
+    writer.emplace();
+    TF_ASSERT_OK(iterator_ctx_->checkpoint()->Save(&*writer));
+    std::vector<const VariantTensorData*> checkpoint_data;
+    writer->GetData(&checkpoint_data);
+    VariantTensorDataReader reader(checkpoint_data);
+    TF_ASSERT_OK(reader.ReadScalar(iterator_->prefix(), "future_elements.size",
+                                   &future_elements_size));
+  }
+  ASSERT_GT(future_elements_size, 0)
+      << "Timed out waiting for future_elements_ to be populated after "
+      << kMaxPollAttempts << " attempts.";
+
+  std::vector<const VariantTensorData*> checkpoint_data;
+  writer->GetData(&checkpoint_data);
+  VariantTensorDataReader reader(checkpoint_data);
+  // Restore into a fresh `IteratorContext` (whose `MemoryCheckpoint` is empty)
+  // to mirror `IteratorResource::Restore`.
+  iterator_ctx_ = std::make_unique<IteratorContext>(*iterator_ctx_);
+  TF_ASSERT_OK(RestoreIterator(iterator_ctx_.get(), &reader,
+                               dataset_params.iterator_prefix(), *dataset_,
+                               &iterator_));
+
+  while (!end_of_sequence) {
+    std::vector<Tensor> next;
+    TF_ASSERT_OK(
+        iterator_->GetNext(iterator_ctx_.get(), &next, &end_of_sequence));
+    out_tensors.insert(out_tensors.end(), next.begin(), next.end());
+  }
+  TF_EXPECT_OK(ExpectEqual(out_tensors,
+                           CreateExpectedTensors(test_case.expected_outputs),
+                           /*compare_order=*/true));
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    ParallelInterleaveDatasetOpTest, ParameterizedSymbolicCheckpointTest,
+    ::testing::ValuesIn(SymbolicCheckpointTestCases()),
+    [](const ::testing::TestParamInfo<SymbolicCheckpointTestCase>& info) {
+      return info.param.name;
+    });
+
+TEST_F(ParallelInterleaveDatasetOpTest, SymbolicCheckpointSaveAndRestore) {
+  ParallelInterleaveDatasetParams dataset_params =
+      SymbolicCheckpointDatasetParams(
+          /*cycle_length=*/2, /*block_length=*/1, /*prefetch_input_elements=*/2,
+          /*num_parallel_calls=*/2);
+  TF_ASSERT_OK(Initialize(dataset_params));
+
+  IteratorContext::Params params(iterator_ctx_.get());
+  params.symbolic_checkpoint = true;
+  iterator_ctx_ = std::make_unique<IteratorContext>(std::move(params));
+
+  TF_ASSERT_OK(dataset_->MakeIterator(iterator_ctx_.get(), /*parent=*/nullptr,
+                                      dataset_params.iterator_prefix(),
+                                      &iterator_));
+
+  const std::vector<Tensor> expected_outputs = CreateExpectedTensors(
+      {0, 3, 1, 4, 2, 5, 6, 9, 7, 10, 8, 11, 12, 15, 13, 16, 14, 17});
+  const std::vector<int> breakpoints = {0, 2, 7, 13, 19};
+  bool end_of_sequence = false;
+  int iteration = 0;
+  std::vector<Tensor> out_tensors;
+  for (int breakpoint : breakpoints) {
+    SCOPED_TRACE(::testing::Message() << "breakpoint=" << breakpoint);
+    TF_ASSERT_OK(iterator_ctx_->checkpoint()->GetStatus());
+    VariantTensorDataWriter writer;
+    TF_ASSERT_OK(iterator_ctx_->checkpoint()->Save(&writer));
+    std::vector<const VariantTensorData*> checkpoint_data;
+    writer.GetData(&checkpoint_data);
+    VariantTensorDataReader reader(checkpoint_data);
+    // Restore into a fresh `IteratorContext` (whose `MemoryCheckpoint` is
+    // empty) to mirror `IteratorResource::Restore`.
+    iterator_ctx_ = std::make_unique<IteratorContext>(*iterator_ctx_);
+    TF_ASSERT_OK(RestoreIterator(iterator_ctx_.get(), &reader,
+                                 dataset_params.iterator_prefix(), *dataset_,
+                                 &iterator_));
+
+    while (iteration <= breakpoint) {
+      std::vector<Tensor> next;
+      TF_ASSERT_OK(
+          iterator_->GetNext(iterator_ctx_.get(), &next, &end_of_sequence));
+      out_tensors.insert(out_tensors.end(), next.begin(), next.end());
+      iteration++;
+    }
+  }
+  EXPECT_TRUE(end_of_sequence);
+  TF_EXPECT_OK(
+      ExpectEqual(out_tensors, expected_outputs, /*compare_order=*/true));
 }
 
 }  // namespace
