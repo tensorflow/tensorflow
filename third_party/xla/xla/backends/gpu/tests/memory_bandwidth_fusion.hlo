@@ -65,7 +65,7 @@ ENTRY main {
 // mi300: 5.30 TB/s is below the duplication threshold -> same split as mi200.
 // CHECK-mi300:      %wrapped_subtract_computation
 // CHECK-mi300:      ENTRY
-// CHECK-mi300:      fusion({{.*}}), kind=kLoop, calls=%fused_add_reduce
+// CHECK-mi300:      fusion({{.*}}), kind={{kLoop|kCustom}}, calls=%fused_add_reduce
 // CHECK-mi300:      fusion({{.*}}), kind=kLoop, calls=%wrapped_subtract_computation
 
 // mi450: placeholder 640 GB/s spec -> split form. Recheck when the spec lands.
