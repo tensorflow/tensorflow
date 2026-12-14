@@ -852,9 +852,8 @@ TEST(HloModuleTest, TestCallersAndCallees) {
   HloInstruction* call_h = uncalled->GetInstructionWithName("call.h");
 
   EXPECT_THAT(f->caller_instructions(),
-              UnorderedElementsAre(call_f_0, call_f_1, call_f_2));
-  EXPECT_THAT(g->caller_instructions(),
-              UnorderedElementsAre(call_g_0, call_g_1));
+              ElementsAre(call_f_0, call_f_1, call_f_2));
+  EXPECT_THAT(g->caller_instructions(), ElementsAre(call_g_0, call_g_1));
   EXPECT_THAT(h->caller_instructions(), ElementsAre(call_h));
   EXPECT_THAT(uncalled->caller_instructions(), IsEmpty());
 }

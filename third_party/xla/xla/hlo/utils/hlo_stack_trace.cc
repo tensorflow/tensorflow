@@ -170,18 +170,12 @@ void BuildStackTracesRecursive(
   current_path.push_back(std::string(parent_comp->name()));
   parts_added++;
 
-  if (parent_comp->caller_instructions().empty()) {
+  absl::InlinedVector<HloInstruction*, 1> callers =
+      parent_comp->caller_instructions();
+  if (callers.empty()) {
     all_traces.emplace_back(current_path.rbegin(), current_path.rend());
   } else {
-    absl::InlinedVector<HloInstruction*, 1> callers =
-        parent_comp->caller_instructions();
-    std::vector<const HloInstruction*> sorted_callers(callers.begin(),
-                                                      callers.end());
-    std::sort(sorted_callers.begin(), sorted_callers.end(),
-              [](const HloInstruction* a, const HloInstruction* b) {
-                return a->unique_id() < b->unique_id();
-              });
-    for (const HloInstruction* caller : sorted_callers) {
+    for (const HloInstruction* caller : callers) {
       BuildStackTracesRecursive(caller, current_path, all_traces);
     }
   }

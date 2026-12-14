@@ -176,13 +176,6 @@ absl::StatusOr<bool> FlattenCallGraph::RunImpl(
       continue;
     }
 
-    // The order of insertion into `callers` depends on the iteration order in
-    // `caller_instructions()`, which is a pointer-keyed map, so it's not
-    // stable. Sort `callers` by unique id to make the iteration order below
-    // deterministic.
-    absl::c_sort(callers, [](const HloInstruction* a, const HloInstruction* b) {
-      return a->unique_id() < b->unique_id();
-    });
     const bool has_non_inlineable_callers =
         absl::c_any_of(callers, [&](const HloInstruction* caller) {
           return ShouldSkipNonInlineableCall(caller);

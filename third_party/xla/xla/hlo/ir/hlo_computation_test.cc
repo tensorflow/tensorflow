@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -1008,6 +1009,91 @@ ENTRY non_async_comp {
   // Collective group computations are not restricted.
   EXPECT_FALSE(module->GetComputationWithName("collectives_group_comp")
                    ->IsRestrictedAsyncComputation());
+}
+
+TEST_F(HLOComputationTest, CallerInstructionsOrderedByUniqueIdAndOpcodeFilter) {
+  constexpr absl::string_view kHlo = R"(
+HloModule test
+
+callee {
+  p = f32[] parameter(0)
+  ROOT neg = f32[] negate(p)
+}
+
+other {
+  ROOT p = f32[] parameter(0)
+}
+
+helper {
+  p = f32[] parameter(0)
+  c0 = f32[] call(p), to_apply=callee
+  ROOT c1 = f32[] call(c0), to_apply=callee
+}
+
+ENTRY main {
+  p = f32[] parameter(0)
+  p1 = pred[] parameter(1)
+  c2 = f32[] call(p), to_apply=callee
+  h = f32[] call(c2), to_apply=helper
+  cond = f32[] conditional(p1, h, p), true_computation=callee,
+      false_computation=other
+  ROOT out = f32[] add(h, cond)
+})";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  HloComputation* callee = module->GetComputationWithName("callee");
+  HloComputation* helper = module->GetComputationWithName("helper");
+  HloComputation* main = module->entry_computation();
+  HloInstruction* c0 = helper->GetInstructionWithName("c0");
+  HloInstruction* c1 = helper->GetInstructionWithName("c1");
+  HloInstruction* c2 = main->GetInstructionWithName("c2");
+  HloInstruction* cond = main->GetInstructionWithName("cond");
+
+  EXPECT_THAT(callee->caller_instructions(),
+              ::testing::ElementsAre(c0, c1, c2, cond));
+  EXPECT_THAT(callee->caller_instructions(HloOpcode::kCall),
+              ::testing::ElementsAre(c0, c1, c2));
+  EXPECT_THAT(callee->caller_instructions(HloOpcode::kConditional),
+              ::testing::ElementsAre(cond));
+  EXPECT_EQ(callee->GetUniqueCaller(HloOpcode::kConditional), cond);
+  EXPECT_EQ(callee->GetUniqueCaller(HloOpcode::kCall), std::nullopt);
+  EXPECT_EQ(callee->GetUniqueCaller(HloOpcode::kFusion), std::nullopt);
+  EXPECT_FALSE(callee->IsFusionComputation());
+  EXPECT_FALSE(callee->IsAsyncComputation());
+}
+
+TEST_F(HLOComputationTest, CallerInstructionsWithDetachedCallerDoesNotCrash) {
+  constexpr absl::string_view kHlo = R"(
+HloModule test
+
+callee {
+  ROOT p = f32[] parameter(0)
+}
+
+ENTRY main {
+  p = f32[] parameter(0)
+  ROOT c = f32[] call(p), to_apply=callee
+})";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  HloComputation* callee = module->GetComputationWithName("callee");
+  HloInstruction* in_module_call =
+      module->entry_computation()->root_instruction();
+
+  const Shape shape = ShapeUtil::MakeShape(F32, {});
+  HloComputation::Builder detached_builder("detached");
+  HloInstruction* detached_param = detached_builder.AddInstruction(
+      HloInstruction::CreateParameter(0, shape, "p"));
+  HloInstruction* detached_call = detached_builder.AddInstruction(
+      HloInstruction::CreateCall(shape, {detached_param}, callee));
+  std::unique_ptr<HloComputation> detached_comp =
+      detached_builder.Build(detached_call);
+
+  EXPECT_THAT(callee->caller_instructions(),
+              ::testing::ElementsAre(detached_call, in_module_call));
+  // Clear detached_comp before module teardown so RemoveCallee runs while
+  // callee is still alive.
+  detached_comp.reset();
 }
 
 std::unique_ptr<HloComputation> MakeAddChainComputation(

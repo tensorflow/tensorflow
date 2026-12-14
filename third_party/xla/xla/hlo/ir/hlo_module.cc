@@ -350,9 +350,8 @@ void HloModule::ReplaceComputations(
     return lhs.first->unique_id() < rhs.first->unique_id();
   });
   for (const auto& [old_computation, new_computation] : sorted_replacements) {
-    auto caller_instructions = old_computation->caller_instructions();
-    absl::c_sort(caller_instructions, HloPtrComparator());
-    for (HloInstruction* caller_instruction : caller_instructions) {
+    for (HloInstruction* caller_instruction :
+         old_computation->caller_instructions()) {
       caller_instruction->ReplaceCalledComputations(
           [&](HloComputation* callee) {
             if (callee == old_computation) {

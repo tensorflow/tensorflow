@@ -375,9 +375,6 @@ struct PadRealToStaticResolver {
     if (callers.empty() || !active_stack.insert(value->id()).second) {
       return non_entry_error();
     }
-    absl::c_sort(callers, [](const HloInstruction* a, const HloInstruction* b) {
-      return a->unique_id() < b->unique_id();
-    });
 
     std::vector<const HloValue*> resolved_entry_values;
     absl::flat_hash_set<HloValue::Id> seen_local_entry_values;

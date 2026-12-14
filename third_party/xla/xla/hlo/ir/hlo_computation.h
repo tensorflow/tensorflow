@@ -954,7 +954,11 @@ class HloComputation {
     return caller_computations_;
   }
 
-  // The returned callers are in no particular order.
+  // Returns the instructions that call this computation, optionally filtered by
+  // opcode. The returned callers are ordered deterministically by
+  // (parent computation unique ID, instruction local ID), matching
+  // `HloPtrComparator` for in-module instructions, with pointer order used only
+  // as a fallback tie-breaker for detached computations.
   absl::InlinedVector<HloInstruction*, 1> caller_instructions(
       std::optional<HloOpcode> caller_opcode = std::nullopt) const;
 
@@ -1085,6 +1089,13 @@ class HloComputation {
   // `callers_` is empty or stores a single caller inline without a map.
   absl::flat_hash_map<HloInstruction*, int>* GetCallersMap();
   const absl::flat_hash_map<HloInstruction*, int>* GetCallersMap() const;
+
+  // Returns the single inline calling instruction, or nullptr if `callers_` is
+  // empty or backed by a map.
+  HloInstruction* GetInlineCaller() const;
+
+  // Returns true if any live caller instruction has one of `opcodes`.
+  bool HasCallerWithOpcode(absl::Span<const HloOpcode> opcodes) const;
 
   // Unique ID of this computation.
   // This is set to -1 if the computation is not in a module. Should only be

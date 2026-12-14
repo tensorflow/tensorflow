@@ -25,6 +25,7 @@ limitations under the License.
 #include <queue>
 #include <stack>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -379,17 +380,15 @@ void HloComputation::AddCallee(HloInstruction* caller, HloComputation* callee) {
 
   if (auto* map = callee->GetCallersMap()) {
     ++(*map)[caller];
-  } else if (callee->callers_ == 0) {
-    callee->callers_ = reinterpret_cast<uintptr_t>(caller);
-  } else {
+  } else if (HloInstruction* current_caller = callee->GetInlineCaller()) {
     // Convert the single instruction to a map.
-    auto* current_caller = reinterpret_cast<const HloInstruction*>(
-        callee->callers_ & ~kCallerTypeMask);
     auto* map = new absl::flat_hash_map<const HloInstruction*, int>();
     (*map)[current_caller] = 1;
     ++(*map)[caller];
     callee->callers_ = reinterpret_cast<uintptr_t>(map) |
                        static_cast<uintptr_t>(CallersType::kCallerCountHashMap);
+  } else {
+    callee->callers_ = reinterpret_cast<uintptr_t>(caller);
   }
 
   if (parent() != nullptr && callee->parent() == parent()) {
@@ -437,6 +436,14 @@ const absl::flat_hash_map<HloInstruction*, int>* HloComputation::GetCallersMap()
       CallersType::kCallerCountHashMap) {
     return reinterpret_cast<const absl::flat_hash_map<HloInstruction*, int>*>(
         callers_ & ~kCallerTypeMask);
+  }
+  return nullptr;
+}
+
+HloInstruction* HloComputation::GetInlineCaller() const {
+  if (static_cast<CallersType>(callers_ & kCallerTypeMask) ==
+      CallersType::kHloInstruction) {
+    return reinterpret_cast<HloInstruction*>(callers_ & ~kCallerTypeMask);
   }
   return nullptr;
 }
@@ -2586,8 +2593,25 @@ bool HloComputation::IsRestrictedAsyncComputation() const {
          !IsCollectivesGroupComputation(this);
 }
 
+bool HloComputation::HasCallerWithOpcode(
+    absl::Span<const HloOpcode> opcodes) const {
+  if (const absl::flat_hash_map<HloInstruction*, int>* map = GetCallersMap()) {
+    // NOLINTNEXTLINE(*-custom-deterministic-iteration-order)
+    for (const auto [instr, count] : *map) {
+      if (count > 0 && absl::c_linear_search(opcodes, instr->opcode())) {
+        return true;
+      }
+    }
+    return false;
+  }
+  if (HloInstruction* instr = GetInlineCaller()) {
+    return absl::c_linear_search(opcodes, instr->opcode());
+  }
+  return false;
+}
+
 bool HloComputation::IsFusionComputation() const {
-  return !caller_instructions(HloOpcode::kFusion).empty();
+  return HasCallerWithOpcode({HloOpcode::kFusion});
 }
 
 HloInstruction* HloComputation::FusionInstruction() const {
@@ -2596,9 +2620,8 @@ HloInstruction* HloComputation::FusionInstruction() const {
 }
 
 bool HloComputation::IsAsyncComputation() const {
-  return !caller_instructions(HloOpcode::kAsyncStart).empty() ||
-         !caller_instructions(HloOpcode::kAsyncDone).empty() ||
-         !caller_instructions(HloOpcode::kAsyncUpdate).empty();
+  return HasCallerWithOpcode(
+      {HloOpcode::kAsyncStart, HloOpcode::kAsyncDone, HloOpcode::kAsyncUpdate});
 }
 
 bool HloComputation::OnlyContainsSendRecv() const {
@@ -2609,7 +2632,6 @@ bool HloComputation::OnlyContainsSendRecv() const {
   });
 }
 
-// The returned callers are in no particular order.
 absl::InlinedVector<HloInstruction*, 1> HloComputation::caller_instructions(
     std::optional<HloOpcode> caller_opcode) const {
   if (const absl::flat_hash_map<HloInstruction*, int>* map = GetCallersMap()) {
@@ -2623,16 +2645,20 @@ absl::InlinedVector<HloInstruction*, 1> HloComputation::caller_instructions(
         result.push_back(instr);
       }
     }
+    if (result.size() > 1) {
+      absl::c_sort(result, [](const HloInstruction* lhs,
+                              const HloInstruction* rhs) {
+        return std::tuple(lhs->parent()->unique_id(), lhs->local_id(), lhs) <
+               std::tuple(rhs->parent()->unique_id(), rhs->local_id(), rhs);
+      });
+    }
     return result;
   }
 
-  if (callers_ == 0) {
-    return {};
-  }
-
-  auto* instr = reinterpret_cast<HloInstruction*>(callers_ & ~kCallerTypeMask);
-  if (!caller_opcode.has_value() || instr->opcode() == *caller_opcode) {
-    return {instr};
+  if (HloInstruction* instr = GetInlineCaller()) {
+    if (!caller_opcode.has_value() || instr->opcode() == *caller_opcode) {
+      return {instr};
+    }
   }
 
   return {};

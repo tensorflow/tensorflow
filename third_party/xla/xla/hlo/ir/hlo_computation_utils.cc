@@ -22,7 +22,6 @@ limitations under the License.
 
 #include "absl/algorithm/container.h"
 #include "absl/container/flat_hash_set.h"
-#include "absl/container/inlined_vector.h"
 #include "absl/functional/function_ref.h"
 #include "absl/log/check.h"
 #include "absl/strings/string_view.h"
@@ -106,13 +105,7 @@ bool SpecializeComputations(
   for (const auto& entry : special_clones) {
     HloComputation* computation = entry.first;
     HloComputation* clone = entry.second;
-    absl::InlinedVector<HloInstruction*, 1> callers =
-        computation->caller_instructions();
-    // Sort callers by unique_id for deterministic edge insertion.
-    absl::c_sort(callers, [](const HloInstruction* a, const HloInstruction* b) {
-      return a->unique_id() < b->unique_id();
-    });
-    for (HloInstruction* caller : callers) {
+    for (HloInstruction* caller : computation->caller_instructions()) {
       if (specials.contains(caller->parent()) ||
           (ordinaries.contains(caller->parent()) && is_special_call(caller))) {
         caller->ReplaceCalledComputations(

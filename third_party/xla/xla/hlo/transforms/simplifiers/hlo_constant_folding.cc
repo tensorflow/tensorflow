@@ -404,15 +404,19 @@ bool CanRewriteTupleUsers(const HloInstruction* instruction) {
 
 absl::StatusOr<bool> PropagateIdenticalConstantArguments(
     HloComputation* computation) {
+  auto caller_instructions = computation->caller_instructions();
+  if (caller_instructions.empty()) {
+    return false;
+  }
   // For each parameter, figure out if all the arguments passed to that
   // parameter in the various call sites are identical constants.
   std::vector<bool> identical_constant_parameters(computation->num_parameters(),
                                                   true);
   for (int i = 0; i < computation->num_parameters(); ++i) {
-    for (HloInstruction* call_site : computation->caller_instructions()) {
+    for (HloInstruction* call_site : caller_instructions) {
       if (call_site->operand(i)->opcode() != HloOpcode::kConstant ||
           (call_site->operand(i)->literal() !=
-           computation->caller_instructions()[0]->operand(i)->literal())) {
+           caller_instructions[0]->operand(i)->literal())) {
         identical_constant_parameters[i] = false;
         break;
       }
@@ -430,15 +434,6 @@ absl::StatusOr<bool> PropagateIdenticalConstantArguments(
       HloInstruction* parameter = computation->parameter_instruction(i);
       if (parameter->IsDead()) {
         continue;
-      }
-      auto caller_instructions = computation->caller_instructions();
-      if (caller_instructions.size() > 1) {
-        // Sort the caller instructions by their unique id to make the
-        // compilation deterministic.
-        absl::c_sort(caller_instructions,
-                     [](const HloInstruction* a, const HloInstruction* b) {
-                       return a->unique_id() < b->unique_id();
-                     });
       }
       const HloInstruction* constant = caller_instructions[0]->operand(i);
       ABSL_RETURN_IF_ERROR(parameter->ReplaceAllUsesWith(
@@ -465,15 +460,6 @@ absl::StatusOr<bool> SpecializeCalls(
         return instr->opcode() == HloOpcode::kCall;
       })) {
     return false;
-  }
-
-  if (caller_instructions.size() > 1) {
-    // Sort the caller instructions by their unique id to make the compilation
-    // deterministic.
-    absl::c_sort(caller_instructions,
-                 [](const HloInstruction* a, const HloInstruction* b) {
-                   return a->unique_id() < b->unique_id();
-                 });
   }
 
   bool changed = false;

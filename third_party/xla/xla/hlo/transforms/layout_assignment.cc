@@ -3259,7 +3259,6 @@ absl::Status LayoutAssignment::PrepareHloForLayoutAssignment(
     if (cond_callers.empty()) {
       continue;
     }
-    absl::c_sort(cond_callers, HloPtrComparator{});
     // If all unique caller instructions are conditionals that we want to clone,
     // leave the first one using the original computation to avoid redundant
     // cloning and prevent the original computation from becoming dead.

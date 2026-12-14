@@ -1478,9 +1478,6 @@ absl::StatusOr<bool> WhileLoopAllReduceCodeMotion::RunImpl(
     if (while_caller_instructions.empty()) {
       continue;
     }
-    // Sort by unique id so caller rewriting (and operand users_ swap-and-pop)
-    // is deterministic; caller_instructions() has unspecified order.
-    absl::c_sort(while_caller_instructions, HloPtrComparator{});
     std::vector<HloAllReduceInstructionBase*> while_body_all_reduces;
     for (HloInstruction* while_body_instruction :
          computation->MakeInstructionPostOrder()) {
