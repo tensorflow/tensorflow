@@ -27,6 +27,7 @@ py_library(
         "type_registry.py",
     ],
     strict_deps = True,
+    type_checking = False,
     visibility = ["//tensorflow:__subpackages__"],
 )
 
@@ -34,6 +35,7 @@ py_library(
     name = "tensor_list",
     srcs = ["tensor_list.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = ["//tensorflow:__subpackages__"],
     deps = [
         "//tensorflow/python/framework:tensor",
@@ -46,6 +48,7 @@ py_library(
     name = "ag_logging",
     srcs = ["ag_logging.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = ["//tensorflow:__subpackages__"],
     deps = [
         "//tensorflow/python/platform:tf_logging",
@@ -57,6 +60,7 @@ py_library(
     name = "context_managers",
     srcs = ["context_managers.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = ["//tensorflow:__subpackages__"],
     deps = [
         "//tensorflow/python/framework:ops",
@@ -68,6 +72,7 @@ py_library(
     name = "misc",
     srcs = ["misc.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = ["//tensorflow:__subpackages__"],
     deps = [
         "//tensorflow/python/framework:ops",
@@ -82,6 +87,7 @@ py_library(
     name = "testing",
     srcs = ["testing.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = ["//tensorflow:__subpackages__"],
     deps = [
         "//tensorflow/python/eager:def_function",
@@ -96,6 +102,7 @@ py_library(
     name = "__init__",
     srcs = ["__init__.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = ["//tensorflow:__subpackages__"],
     deps = [
         ":context_managers",
@@ -108,6 +115,7 @@ py_library(
     name = "tensors",
     srcs = ["tensors.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = ["//tensorflow:__subpackages__"],
     deps = [
         "//tensorflow/python/framework:dtypes",

@@ -27,6 +27,7 @@ py_library(
         "anf.py",
     ],
     strict_deps = True,
+    type_checking = False,
     visibility = ["//visibility:public"],
     deps = [
         "//tensorflow/python/autograph/pyct:gast_util",

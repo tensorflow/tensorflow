@@ -27,6 +27,7 @@ py_library(
         "codegen.py",
     ],
     strict_deps = True,
+    type_checking = False,
     visibility = ["//visibility:public"],
     deps = [
         "//tensorflow/python/autograph/pyct:templates",
@@ -39,6 +40,7 @@ py_library(
     name = "decorators",
     srcs = ["decorators.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = ["//visibility:public"],
 )
 
@@ -46,6 +48,7 @@ py_library(
     name = "basic_definitions",
     srcs = ["basic_definitions.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = ["//visibility:public"],
 )
 

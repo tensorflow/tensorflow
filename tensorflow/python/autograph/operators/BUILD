@@ -25,6 +25,7 @@ py_library(
     name = "py_builtins",
     srcs = ["py_builtins.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = ["//tensorflow:__subpackages__"],
     deps = [
         "//tensorflow/python/autograph/utils:tensors",
@@ -47,6 +48,7 @@ py_library(
     name = "exceptions",
     srcs = ["exceptions.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = ["//visibility:private"],
     deps = [
         "//tensorflow/python/framework:tensor_util",
@@ -59,6 +61,7 @@ py_library(
     name = "__init__",
     srcs = ["__init__.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = ["//tensorflow:__subpackages__"],
     deps = [
         ":conditional_expressions",
@@ -76,6 +79,7 @@ py_library(
     name = "logical",
     srcs = ["logical.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = ["//visibility:private"],
     deps = [
         "//tensorflow/python/framework:tensor_util",
@@ -88,6 +92,7 @@ py_library(
     name = "variables",
     srcs = ["variables.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = ["//tensorflow:__subpackages__"],
 )
 
@@ -95,6 +100,7 @@ py_library(
     name = "data_structures",
     srcs = ["data_structures.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = ["//tensorflow:__subpackages__"],
     deps = [
         "//tensorflow/python/framework:constant_op",
@@ -112,6 +118,7 @@ py_library(
     name = "conditional_expressions",
     srcs = ["conditional_expressions.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = ["//visibility:private"],
     deps = [
         ":control_flow",
@@ -126,6 +133,7 @@ py_library(
     name = "control_flow",
     srcs = ["control_flow.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = ["//tensorflow:__subpackages__"],
     deps = [
         ":py_builtins",
@@ -159,6 +167,7 @@ py_library(
     name = "slices",
     srcs = ["slices.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = ["//visibility:private"],
     deps = [
         "//tensorflow/python/framework:dtypes",

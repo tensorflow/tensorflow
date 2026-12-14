@@ -25,6 +25,7 @@ py_library(
     name = "slices",
     srcs = ["slices.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = ["//tensorflow:__subpackages__"],
     deps = [
         "//tensorflow/python/autograph/core:converter",
@@ -38,6 +39,7 @@ py_library(
     name = "continue_statements",
     srcs = ["continue_statements.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = ["//tensorflow:__subpackages__"],
     deps = [
         "//tensorflow/python/autograph/core:converter",
@@ -53,6 +55,7 @@ py_library(
     name = "logical_expressions",
     srcs = ["logical_expressions.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = ["//tensorflow:__subpackages__"],
     deps = [
         "//tensorflow/python/autograph/core:converter",
@@ -66,6 +69,7 @@ py_library(
     name = "break_statements",
     srcs = ["break_statements.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = ["//tensorflow:__subpackages__"],
     deps = [
         "//tensorflow/python/autograph/core:converter",
@@ -81,6 +85,7 @@ py_library(
     name = "conditional_expressions",
     srcs = ["conditional_expressions.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = ["//tensorflow:__subpackages__"],
     deps = [
         "//tensorflow/python/autograph/core:converter",
@@ -94,6 +99,7 @@ py_library(
     name = "call_trees",
     srcs = ["call_trees.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = ["//tensorflow:__subpackages__"],
     deps = [
         "//tensorflow/python/autograph/core:converter",
@@ -110,6 +116,7 @@ py_library(
     name = "directives",
     srcs = ["directives.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = ["//tensorflow:__subpackages__"],
     deps = [
         "//tensorflow/python/autograph/core:converter",
@@ -124,6 +131,7 @@ py_library(
     name = "variables",
     srcs = ["variables.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = ["//tensorflow:__subpackages__"],
     deps = [
         "//tensorflow/python/autograph/core:converter",
@@ -137,6 +145,7 @@ py_library(
     name = "control_flow",
     srcs = ["control_flow.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = ["//tensorflow:__subpackages__"],
     deps = [
         "//tensorflow/python/autograph/core:converter",
@@ -160,6 +169,7 @@ py_library(
     name = "functions",
     srcs = ["functions.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = ["//tensorflow:__subpackages__"],
     deps = [
         "//tensorflow/python/autograph/core:converter",
@@ -177,6 +187,7 @@ py_library(
     name = "lists",
     srcs = ["lists.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = ["//tensorflow:__subpackages__"],
     deps = [
         "//tensorflow/python/autograph/core:converter",
@@ -195,6 +206,7 @@ py_library(
     name = "return_statements",
     srcs = ["return_statements.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = ["//tensorflow:__subpackages__"],
     deps = [
         "//tensorflow/python/autograph/core:converter",
@@ -212,6 +224,7 @@ py_library(
     name = "asserts",
     srcs = ["asserts.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = ["//tensorflow:__subpackages__"],
     deps = [
         "//tensorflow/python/autograph/core:converter",

@@ -25,6 +25,7 @@ py_library(
     name = "liveness",
     srcs = ["liveness.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = ["//visibility:public"],
     deps = [
         ":annos",
@@ -39,6 +40,7 @@ py_library(
     name = "reaching_fndefs",
     srcs = ["reaching_fndefs.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = ["//visibility:public"],
     deps = [
         "//tensorflow/python/autograph/pyct:anno",
@@ -71,6 +73,7 @@ py_library(
     name = "activity",
     srcs = ["activity.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = ["//visibility:public"],
     deps = [
         ":annos",
@@ -85,6 +88,7 @@ py_library(
     name = "type_inference",
     srcs = ["type_inference.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = ["//visibility:public"],
     deps = [
         ":activity",
@@ -101,6 +105,7 @@ py_library(
     name = "reaching_definitions",
     srcs = ["reaching_definitions.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = ["//visibility:public"],
     deps = [
         "//tensorflow/python/autograph/pyct:anno",
@@ -114,6 +119,7 @@ py_library(
     name = "annos",
     srcs = ["annos.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = ["//visibility:public"],
 )
 

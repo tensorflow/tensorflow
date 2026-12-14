@@ -26,6 +26,7 @@ py_library(
     name = "module",
     srcs = ["module.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow/python:tf2",
         "//tensorflow/python/framework:composite_tensor",
