@@ -373,9 +373,17 @@ ConfigAssigner::Options GetConfigAssignerOptions(
       !debug_options.xla_gpu_exclude_nondeterministic_ops() &&
       debug_options.xla_gpu_autotune_level() > 0 && !is_deviceless;
 
-  options.prefer_estimated_configs =
-      debug_options.xla_gpu_experimental_cost_model_gemm_tiling_default() &&
-      !debug_options.xla_gpu_exhaustive_tiling_search();
+  // The flag covers GEMM tilings, so only the GEMM backends are listed to avoid
+  // picking up estimates from other backends.
+  if (debug_options.xla_gpu_experimental_cost_model_gemm_tiling_default() &&
+      !debug_options.xla_gpu_exhaustive_tiling_search()) {
+    options.backends_to_prefer_estimated_configs = {
+        autotuner::Backend::TRITON,
+        autotuner::Backend::CUBLASLT_FISSION,
+        autotuner::Backend::HIPBLASLT_FISSION,
+        autotuner::Backend::CUDNN_FISSION,
+    };
+  }
 
   // Like the other autotune cache fields, the new field takes precedence when
   // it is set, so that it can also override the deprecated one to false.

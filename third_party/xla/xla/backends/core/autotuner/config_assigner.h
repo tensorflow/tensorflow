@@ -52,7 +52,9 @@ class ConfigAssigner {
     // Fallback options include first supported config, default config or best
     // config estimated by by cost-model if enabled.
     bool allow_autotuning = true;
-    bool prefer_estimated_configs = false;
+    // Backends whose configs can be picked by their estimated runtime, without
+    // autotuning. If empty, no config is picked by its estimate.
+    std::vector<autotuner::Backend> backends_to_prefer_estimated_configs;
     bool expect_all_instructions_in_cache = false;
     // If true, the config-assigner will dump HLO modules before and after
     // applying the best config.
@@ -137,8 +139,8 @@ class ConfigAssigner {
       const HloInstruction* instr);
 
   // Attempts to compile estimated configs in sorted order with fastest first.
-  // Returns std::nullopt if prefer_estimated_configs is false or no estimated
-  // config compiles.
+  // Returns std::nullopt if backends_to_prefer_estimated_configs is empty or no
+  // estimated config compiles.
   // Estimated configs compile on the thread pool.
   // If autotuning is enabled, a compilable estimated config is inserted into
   // the cache.

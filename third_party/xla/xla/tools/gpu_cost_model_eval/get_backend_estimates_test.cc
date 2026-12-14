@@ -165,7 +165,7 @@ TEST_F(GetBackendEstimatesTest, EstimatesGemmConfigsFromAutotuneLog) {
               backend_config { gemm { algorithm: 0 } }
             }
           }
-          config_profiles { config { backend: BLOCK_LEVEL_EMITTER } }
+          config_profiles { config { backend: NATIVE_EMITTER } }
         }
         instruction_profiles {
           hlo_fingerprint: "fedcba9876543210fedcba9876543210"
@@ -269,16 +269,15 @@ TEST_F(GetBackendEstimatesTest, RecordsFailedStatusWhenEstimateConfigsErrors) {
 
 TEST_F(GetBackendEstimatesTest,
        OmitsMatchedInstructionWithNoSupportedBackends) {
-  EXPECT_THAT(
-      Estimate(absl::StrFormat(
-          R"pb(
-            instruction_profiles {
-              hlo_fingerprint: "%s"
-              config_profiles { config { backend: BLOCK_LEVEL_EMITTER } }
-              config_profiles { config { backend: CUSTOM_KERNEL } }
-            })pb",
-          fp_)),
-      IsOkAndHolds(EqualsProto("")));
+  EXPECT_THAT(Estimate(absl::StrFormat(
+                  R"pb(
+                    instruction_profiles {
+                      hlo_fingerprint: "%s"
+                      config_profiles { config { backend: NATIVE_EMITTER } }
+                      config_profiles { config { backend: CUSTOM_KERNEL } }
+                    })pb",
+                  fp_)),
+              IsOkAndHolds(EqualsProto("")));
 }
 
 TEST(LoadAutotuneProfilesTest, MergesAppendedMessages) {

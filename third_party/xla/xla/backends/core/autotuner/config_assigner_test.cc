@@ -72,6 +72,10 @@ using ::testing::UnorderedElementsAre;
 MATCHER_P(InstructionMatcher, opcode, "") { return arg.opcode() == opcode; }
 MATCHER_P(InstrPtrMatcher, opcode, "") { return arg->opcode() == opcode; }
 
+// The backend that MockCodegenBackend::backend() returns by default.
+constexpr autotuner::Backend kMockBackend =
+    autotuner::Backend::UNSPECIFIED_BACKEND;
+
 ConfigAssigner::Options GetTestConfigAssignerOptions() {
   ConfigAssigner::Options config;
   return config;
@@ -992,7 +996,7 @@ TEST_F(ConfigAssignerTest, DumpHlosPreservesLargeConstantsAndFingerprint) {
 
 TEST_F(ConfigAssignerTest, SelectFirstConfigWithEstimatesPicksLowestEstimate) {
   config_.allow_autotuning = false;
-  config_.prefer_estimated_configs = true;
+  config_.backends_to_prefer_estimated_configs = {kMockBackend};
 
   auto backend = std::make_unique<MockCodegenBackend>();
   EXPECT_CALL(*backend, GetSupportedConfigs(_))
@@ -1030,7 +1034,7 @@ TEST_F(ConfigAssignerTest, SelectFirstConfigWithEstimatesPicksLowestEstimate) {
 TEST_F(ConfigAssignerTest,
        SelectFirstConfigWithEstimatesFallsBackToFirstCompilableConfig) {
   config_.allow_autotuning = false;
-  config_.prefer_estimated_configs = true;
+  config_.backends_to_prefer_estimated_configs = {kMockBackend};
 
   auto backend = std::make_unique<MockCodegenBackend>();
   EXPECT_CALL(*backend, GetSupportedConfigs(_))
@@ -1073,7 +1077,7 @@ TEST_F(ConfigAssignerTest,
 TEST_F(ConfigAssignerTest,
        AutotuningWithEstimatesAppliesLowestEstimateWithoutProfilingAndCaches) {
   config_.allow_autotuning = true;
-  config_.prefer_estimated_configs = true;
+  config_.backends_to_prefer_estimated_configs = {kMockBackend};
 
   auto backend = std::make_unique<MockCodegenBackend>();
   EXPECT_CALL(*backend, GetSupportedConfigs(_))
@@ -1116,7 +1120,7 @@ TEST_F(ConfigAssignerTest,
 TEST_F(ConfigAssignerTest,
        AutotuningWithEstimatesFallsBackToTuningWhenNoEstimatesCompile) {
   config_.allow_autotuning = true;
-  config_.prefer_estimated_configs = true;
+  config_.backends_to_prefer_estimated_configs = {kMockBackend};
 
   tsl::thread::ThreadPool thread_pool(tsl::Env::Default(), "test", 4);
 
@@ -1189,7 +1193,7 @@ TEST_F(ConfigAssignerTest,
 TEST_F(ConfigAssignerTest,
        AutotuningWithEstimatesFallsBackToTuningWhenEstimationFails) {
   config_.allow_autotuning = true;
-  config_.prefer_estimated_configs = true;
+  config_.backends_to_prefer_estimated_configs = {kMockBackend};
 
   auto backend = std::make_unique<MockCodegenBackend>();
   EXPECT_CALL(*backend, GetSupportedConfigs(_))
@@ -1238,7 +1242,8 @@ TEST(ConfigAssignerOptionsTest, ToString) {
   ConfigAssigner::Options config;
   config.expect_all_instructions_in_cache = false;
   config.allow_autotuning = false;
-  config.prefer_estimated_configs = true;
+  config.backends_to_prefer_estimated_configs = {
+      autotuner::Backend::TRITON, autotuner::Backend::CUBLASLT_FISSION};
   config.dump_hlos = false;
   config.use_new_cache_format = false;
 
@@ -1246,13 +1251,46 @@ TEST(ConfigAssignerOptionsTest, ToString) {
       "{\n"
       "  \"expect_all_instructions_in_cache\": false,\n"
       "  \"allow_autotuning\": false,\n"
-      "  \"prefer_estimated_configs\": true,\n"
+      "  \"backends_to_prefer_estimated_configs\": [\"TRITON\", "
+      "\"CUBLASLT_FISSION\"],\n"
       "  \"dump_hlos\": false,\n"
       "  \"use_new_cache_format\": false,\n"
       "  \"compile_all_supported_configs\": false,\n"
       "  \"force_config\": \"\"\n"
       "}";
   EXPECT_EQ(config.ToString(), expected);
+}
+
+TEST_F(ConfigAssignerTest, EstimatedConfigsSkipBackendsOutsideAllowlist) {
+  config_.allow_autotuning = false;
+  config_.backends_to_prefer_estimated_configs = {autotuner::Backend::TRITON};
+
+  auto ble_backend = std::make_unique<MockCodegenBackend>();
+  EXPECT_CALL(*ble_backend, backend())
+      .WillRepeatedly(Return(autotuner::Backend::BLOCK_LEVEL_EMITTER));
+  EXPECT_CALL(*ble_backend, EstimateConfigs).Times(0);
+  // Only called once by the fallback path, not during estimation.
+  EXPECT_CALL(*ble_backend, GetSupportedConfigs(_))
+      .WillOnce([](const HloInstruction&) {
+        std::vector<std::unique_ptr<BackendConfig>> configs;
+        configs.push_back(GetTestConfig("first_config"));
+        configs.push_back(GetTestConfig("second_config"));
+        return configs;
+      });
+  EXPECT_CALL(*ble_backend, Compile(_, ConfigMatcher("first_config")))
+      .WillOnce(Return(std::unique_ptr<Executable>()));
+  EXPECT_CALL(*ble_backend, ApplyConfig(_, ConfigMatcher("first_config")))
+      .WillOnce(Return(absl::OkStatus()));
+
+  std::vector<std::unique_ptr<CodegenBackend>> backends;
+  backends.push_back(std::move(ble_backend));
+
+  ASSERT_OK_AND_ASSIGN(
+      auto config_assigner,
+      CreateConfigAssigner(std::move(backends), nullptr, config_, nullptr));
+
+  auto dummy_instr = HloInstruction::CreateConstant(LiteralUtil::CreateR0(1));
+  EXPECT_THAT(config_assigner->AssignConfig(dummy_instr.get()), IsOk());
 }
 
 TEST_F(ConfigAssignerTest, GetSupportedConfigsWithEstimates) {
@@ -1284,8 +1322,9 @@ TEST_F(ConfigAssignerTest, GetSupportedConfigsWithEstimates) {
                        CodegenOrchestrator::Create(std::move(backends), {}));
 
   auto instr = HloInstruction::CreateConstant(LiteralUtil::CreateR0(1));
-  ASSERT_OK_AND_ASSIGN(auto configs,
-                       orchestrator->GetSupportedConfigsWithEstimates(*instr));
+  ASSERT_OK_AND_ASSIGN(
+      auto configs,
+      orchestrator->GetSupportedConfigsWithEstimates(*instr, {kMockBackend}));
   ASSERT_EQ(configs.size(), 2);
   EXPECT_EQ(configs[0].config.codegen_backend, b1_ptr);
   EXPECT_EQ(configs[0].estimated_runtime, absl::Milliseconds(10));

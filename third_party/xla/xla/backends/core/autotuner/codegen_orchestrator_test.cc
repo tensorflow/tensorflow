@@ -149,7 +149,8 @@ TEST_F(CodegenOrchestratorTest, CandidateConfigsFileOverridesSupportedConfigs) {
 
   ASSERT_OK_AND_ASSIGN(
       auto supported_with_estimates,
-      orchestrator->GetSupportedConfigsWithEstimates(*dummy_instr));
+      orchestrator->GetSupportedConfigsWithEstimates(
+          *dummy_instr, {autotuner::Backend::UNSPECIFIED_BACKEND}));
   ASSERT_THAT(supported_with_estimates, SizeIs(2));
   EXPECT_THAT(*supported_with_estimates[0].config.backend_config,
               ConfigMatcher("test_candidate_1"));

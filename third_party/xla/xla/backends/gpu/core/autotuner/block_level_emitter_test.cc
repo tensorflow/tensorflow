@@ -17,14 +17,17 @@ limitations under the License.
 
 #include <algorithm>
 #include <memory>
+#include <optional>
 #include <vector>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include "absl/log/check.h"
+#include "absl/status/status.h"
 #include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
+#include "absl/time/time.h"
 #include "mlir/IR/MLIRContext.h"
 #include "xla/backends/core/autotuner/codegen_backend.h"
 #include "xla/backends/core/mlir_context_pool.h"
@@ -49,7 +52,14 @@ limitations under the License.
 namespace xla {
 namespace gpu {
 
+using ::absl_testing::StatusIs;
+using ::testing::AllOf;
 using ::testing::ElementsAre;
+using ::testing::Gt;
+using ::testing::IsEmpty;
+using ::testing::Lt;
+using ::testing::Not;
+using ::testing::Optional;
 using ::testing::Pointee;
 using ::tsl::proto_testing::EqualsProto;
 using ::xla::xtile::BlockLevelFusionConfig;
@@ -565,6 +575,74 @@ ENTRY %main {
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<BackendConfig> config,
                        backend_.GetDefaultConfig(fusion));
   EXPECT_TRUE(config->has_block_level());
+}
+
+TEST_F(TritonBlockLevelFusionEmitterBackendTest,
+       EstimateConfigsReturnsRunTimeForSupportedConfigs) {
+  HloModuleConfig config = GetModuleConfigForTest();
+  config.mutable_debug_options().set_xla_gpu_fusion_autotune_top_k_configs(4);
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(
+                                        kTritonSoftmaxWithConfigHlo, config));
+  const HloInstruction& fusion =
+      *module->entry_computation()->root_instruction();
+
+  ASSERT_OK_AND_ASSIGN(std::vector<std::unique_ptr<BackendConfig>> supported,
+                       backend_.GetSupportedConfigs(fusion));
+  ASSERT_THAT(supported, Not(IsEmpty()));
+
+  std::vector<const BackendConfig*> config_ptrs;
+  config_ptrs.reserve(supported.size());
+  for (const std::unique_ptr<BackendConfig>& cfg : supported) {
+    config_ptrs.push_back(cfg.get());
+  }
+
+  ASSERT_OK_AND_ASSIGN(std::vector<std::optional<absl::Duration>> estimates,
+                       backend_.EstimateConfigs(fusion, config_ptrs));
+  ASSERT_EQ(estimates.size(), supported.size());
+  for (const std::optional<absl::Duration>& estimate : estimates) {
+    EXPECT_THAT(estimate, Optional(AllOf(Gt(absl::ZeroDuration()),
+                                         Lt(absl::InfiniteDuration()))));
+  }
+}
+
+TEST_F(TritonBlockLevelFusionEmitterBackendTest,
+       EstimateConfigsReturnsNulloptForInvalidTilingsAndErrorsOtherwise) {
+  HloModuleConfig config = GetModuleConfigForTest();
+  config.mutable_debug_options().set_xla_gpu_fusion_autotune_top_k_configs(2);
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(
+                                        kTritonSoftmaxWithConfigHlo, config));
+  const HloInstruction& fusion =
+      *module->entry_computation()->root_instruction();
+  ASSERT_OK_AND_ASSIGN(std::vector<std::unique_ptr<BackendConfig>> supported,
+                       backend_.GetSupportedConfigs(fusion));
+  ASSERT_THAT(supported, Not(IsEmpty()));
+
+  BackendConfig missing_warps = *supported[0];
+  missing_warps.mutable_block_level()->set_num_warps(0);
+
+  BackendConfig empty_tiles = *supported[0];
+  empty_tiles.mutable_block_level()->clear_output_tiles();
+
+  BackendConfig wrong_rank = *supported[0];
+  wrong_rank.mutable_block_level()->mutable_output_tiles(0)->add_sizes(16);
+
+  ASSERT_OK_AND_ASSIGN(
+      std::vector<std::optional<absl::Duration>> estimates,
+      backend_.EstimateConfigs(fusion, {supported[0].get(), &missing_warps,
+                                        &empty_tiles, &wrong_rank}));
+  EXPECT_THAT(estimates, ElementsAre(Optional(Gt(absl::ZeroDuration())),
+                                     std::nullopt, std::nullopt, std::nullopt));
+
+  BackendConfig empty_config;
+  EXPECT_THAT(
+      backend_.EstimateConfigs(fusion, {supported[0].get(), &empty_config}),
+      StatusIs(absl::StatusCode::kInvalidArgument));
+
+  const HloInstruction* unsupported_instr =
+      fusion.called_computations()[0]->root_instruction();
+  EXPECT_THAT(backend_.EstimateConfigs(*unsupported_instr,
+                                       {supported[0].get(), &empty_config}),
+              StatusIs(absl::StatusCode::kInvalidArgument));
 }
 
 }  // namespace gpu

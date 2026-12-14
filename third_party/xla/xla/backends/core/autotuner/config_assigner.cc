@@ -369,7 +369,7 @@ ConfigAssigner::GetForcedOrCachedConfig(const HloInstruction* instr) {
 
 tsl::Future<std::optional<ConfigAssigner::Config>>
 ConfigAssigner::GetConfigUsingEstimations(const HloInstruction* instr) {
-  if (!options_.prefer_estimated_configs) {
+  if (options_.backends_to_prefer_estimated_configs.empty()) {
     return std::nullopt;
   }
   absl::StatusOr<std::vector<Config>> configs = GetEstimatedConfigs(instr);
@@ -467,7 +467,8 @@ absl::StatusOr<std::vector<ConfigAssigner::Config>>
 ConfigAssigner::GetEstimatedConfigs(const HloInstruction* instr) {
   ABSL_ASSIGN_OR_RETURN(
       std::vector<CodegenOrchestrator::EstimatedConfig> estimated_configs,
-      orchestrator_->GetSupportedConfigsWithEstimates(*instr));
+      orchestrator_->GetSupportedConfigsWithEstimates(
+          *instr, options_.backends_to_prefer_estimated_configs));
 
   // Order estimated configs putting configs with estimates first.
   absl::c_stable_sort(estimated_configs,
@@ -686,19 +687,23 @@ absl::Status ConfigAssigner::DumpHlo(const HloInstruction& instr,
 }
 
 std::string ConfigAssigner::Options::ToString() const {
+  std::string backends = absl::StrJoin(
+      backends_to_prefer_estimated_configs, ", ",
+      [](std::string* out, autotuner::Backend backend) {
+        absl::StrAppend(out, "\"", autotuner::Backend_Name(backend), "\"");
+      });
   return absl::StrFormat(
       R"json({
   "expect_all_instructions_in_cache": %v,
   "allow_autotuning": %v,
-  "prefer_estimated_configs": %v,
+  "backends_to_prefer_estimated_configs": [%s],
   "dump_hlos": %v,
   "use_new_cache_format": %v,
   "compile_all_supported_configs": %v,
   "force_config": "%s"
 })json",
-      expect_all_instructions_in_cache, allow_autotuning,
-      prefer_estimated_configs, dump_hlos, use_new_cache_format,
-      compile_all_supported_configs, force_config);
+      expect_all_instructions_in_cache, allow_autotuning, backends, dump_hlos,
+      use_new_cache_format, compile_all_supported_configs, force_config);
 }
 
 AutotunerCacheInterface::CacheStats ConfigAssigner::GetCacheStats() const {

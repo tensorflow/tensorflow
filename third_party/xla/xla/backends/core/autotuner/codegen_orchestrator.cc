@@ -163,7 +163,8 @@ CodegenOrchestrator::GetSupportedConfigs(const HloInstruction& instr) const {
 
 absl::StatusOr<std::vector<CodegenOrchestrator::EstimatedConfig>>
 CodegenOrchestrator::GetSupportedConfigsWithEstimates(
-    const HloInstruction& instr) const {
+    const HloInstruction& instr,
+    absl::Span<const autotuner::Backend> backends) const {
   if (!candidate_configs_.empty()) {
     ABSL_ASSIGN_OR_RETURN(std::vector<Config> configs, GetSupportedConfigs(instr));
     std::vector<EstimatedConfig> estimated_configs;
@@ -177,6 +178,9 @@ CodegenOrchestrator::GetSupportedConfigsWithEstimates(
   std::vector<EstimatedConfig> configs;
   std::vector<absl::Status> errors;
   for (auto& codegen_backend : codegen_backends_) {
+    if (!absl::c_linear_search(backends, codegen_backend->backend())) {
+      continue;
+    }
     absl::StatusOr<std::vector<std::unique_ptr<BackendConfig>>>
         per_backend_configs = codegen_backend->GetSupportedConfigs(instr);
     if (!per_backend_configs.ok()) {

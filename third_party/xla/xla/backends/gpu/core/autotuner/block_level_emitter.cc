@@ -31,10 +31,14 @@ limitations under the License.
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
+#include "absl/time/time.h"
+#include "absl/types/span.h"
 #include "xla/backends/core/autotuner/codegen_backend.h"
 #include "xla/backends/gpu/codegen/triton/support.h"
 #include "xla/backends/gpu/hlo/analysis/cost_model/gpu_indexing_performance_model.h"
+#include "xla/backends/gpu/hlo/analysis/cost_model/gpu_performance_model_base.h"
 #include "xla/codegen/tiling/tiling_util.h"
+#include "xla/codegen/xtile/block_level_parameters.h"
 #include "xla/codegen/xtile/xtile_config.pb.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_instruction.h"
@@ -157,6 +161,43 @@ BlockLevelEmitterBackend::GetSupportedConfigs(const HloInstruction& instr) {
     configs.push_back(Pack(*pre_existing_config));
   }
   return configs;
+}
+
+absl::StatusOr<std::vector<std::optional<absl::Duration>>>
+BlockLevelEmitterBackend::EstimateConfigs(
+    const HloInstruction& instr,
+    absl::Span<const BackendConfig* const> configs) {
+  if (!IsSupported(instr)) {
+    return absl::InvalidArgumentError(
+        "BlockLevelEmitterBackend does not support this instruction.");
+  }
+
+  auto fusion_adaptor =
+      HloFusionAdaptor::ForInstruction(Cast<HloFusionInstruction>(&instr));
+  std::vector<std::optional<absl::Duration>> results;
+  results.reserve(configs.size());
+  for (const BackendConfig* config : configs) {
+    if (!config->has_block_level()) {
+      return absl::InvalidArgumentError(
+          "Expected BlockLevelFusionConfig for BlockLevelEmitterBackend.");
+    }
+    const xla::xtile::BlockLevelParameters params =
+        xla::xtile::BlockLevelParameters::FromBlockLevelFusionConfig(
+            config->block_level());
+    if (params.num_warps <= 0 || params.output_tile_sizes.empty()) {
+      results.push_back(std::nullopt);
+      continue;
+    }
+    absl::StatusOr<EstimateRunTimeData> runtime_data =
+        indexing_performance_model_.EstimateRunTimeForTiledFusion(
+            *fusion_adaptor, params);
+    if (runtime_data.ok()) {
+      results.push_back(runtime_data->exec_time);
+    } else {
+      results.push_back(std::nullopt);
+    }
+  }
+  return results;
 }
 
 absl::StatusOr<BlockLevelFusionConfig>

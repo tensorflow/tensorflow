@@ -26,7 +26,9 @@ limitations under the License.
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/time/time.h"
+#include "absl/types/span.h"
 #include "xla/autotune_cache.pb.h"
+#include "xla/backends/core/autotuner/backends.pb.h"
 #include "xla/backends/core/autotuner/codegen_backend.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/service/executable.h"
@@ -76,10 +78,11 @@ class CodegenOrchestrator {
   absl::StatusOr<std::vector<Config>> GetSupportedConfigs(
       const HloInstruction& instr) const;
 
-  // Returns all supported configs with runtime estimates across all registered
-  // backends.
+  // Returns the supported configs of `backends` with their runtime estimates.
+  // Registered backends that are not in `backends` are skipped.
   absl::StatusOr<std::vector<EstimatedConfig>> GetSupportedConfigsWithEstimates(
-      const HloInstruction& instr) const;
+      const HloInstruction& instr,
+      absl::Span<const autotuner::Backend> backends) const;
 
   // Returns the default config from the first backend that supports it.
   absl::StatusOr<Config> GetDefaultConfig(const HloInstruction& instr) const;
