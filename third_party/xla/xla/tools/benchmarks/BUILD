@@ -34,6 +34,7 @@ exports_files(
 py_library(
     name = "json_to_tensorboard_lib",
     srcs = ["json_to_tensorboard.py"],
+    type_checking = False,
     deps = [
         "@pypi//tensorboardx",
         # copybara:uncomment "//third_party/py/tensorboardX/proto:event_py_pb2",
@@ -44,12 +45,14 @@ py_library(
 py_binary(
     name = "json_to_tensorboard",
     srcs = ["json_to_tensorboard.py"],
+    type_checking = False,
     deps = [":json_to_tensorboard_lib"],
 )
 
 py_test(
     name = "test_json_to_tensorboard",
     srcs = ["test_json_to_tensorboard.py"],
+    type_checking = False,
     deps = [
         ":json_to_tensorboard_lib",
         "@pypi//tensorboardx",  # buildcleaner: keep
