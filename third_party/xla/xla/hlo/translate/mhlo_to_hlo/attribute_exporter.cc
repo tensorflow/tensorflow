@@ -72,25 +72,37 @@ namespace {
 
 using ::mlir::sdy::MeshAttr;
 
+// Returns a null MeshAttr if the mesh cannot be resolved. The
+// xla.sdy.meshes dictionary is parsed from a free-form frontend
+// attribute string, so the referenced entry may be missing or hold an
+// attribute that is not a MeshAttr; neither may crash the compiler.
 MeshAttr getSdyMeshAttr(mlir::sdy::TensorShardingAttr sharding,
                         std::optional<mlir::DictionaryAttr> sdy_meshes) {
   mlir::Attribute mesh_or_ref = sharding.getMeshOrRef();
   if (auto mesh = mlir::dyn_cast<MeshAttr>(mesh_or_ref); mesh != nullptr) {
     return mesh;
   }
-  if (sdy_meshes.has_value()) {
-    auto mesh_ref = mlir::cast<mlir::FlatSymbolRefAttr>(mesh_or_ref);
-    return mlir::cast<MeshAttr>(sdy_meshes->get(mesh_ref.getValue()));
+  if (sdy_meshes.has_value() && *sdy_meshes != nullptr) {
+    auto mesh_ref = mlir::dyn_cast<mlir::FlatSymbolRefAttr>(mesh_or_ref);
+    if (mesh_ref != nullptr) {
+      return mlir::dyn_cast_or_null<MeshAttr>(
+          sdy_meshes->get(mesh_ref.getValue()));
+    }
   }
 
-  CHECK(false) << "Mesh not found with name: "
-               << mlir::sdy::attributeToString(mesh_or_ref);
+  return nullptr;
 }
 
-OpSharding CreateOpShardingFromSdySharding(
+std::optional<OpSharding> CreateOpShardingFromSdySharding(
     mlir::sdy::TensorShardingAttr sdy_sharding,
     std::optional<mlir::DictionaryAttr> sdy_meshes,
     mlir::DictionaryAttr frontend_attrs) {
+  // The mesh comes from the xla.sdy.meshes frontend attribute, which is
+  // user-controlled text: if it does not resolve to a MeshAttr, treat
+  // the sharding as absent instead of crashing in convertToHloSharding.
+  if (getSdyMeshAttr(sdy_sharding, sdy_meshes) == nullptr) {
+    return std::nullopt;
+  }
   std::function<MeshAttr(mlir::sdy::TensorShardingAttr)> get_mesh_attr =
       [&](mlir::sdy::TensorShardingAttr sharding) {
         return getSdyMeshAttr(sharding, sdy_meshes);
@@ -136,13 +148,17 @@ absl::StatusOr<mlir::sdy::MeshAttr> FindMeshInFrontendAttributes(
                            failed_lookup_name);
   }
 
+  // The dictionary values come from parsing the xla.sdy.meshes frontend
+  // attribute string and are not guaranteed to be MeshAttrs. A
+  // wrong-typed value leaves mesh_attr null and falls through to the
+  // InvalidArgument below.
   mlir::sdy::MeshAttr mesh_attr;
   if (auto mesh_val = parsed_dict.get(llvm::StringRef(
           failed_lookup_name.data(), failed_lookup_name.size()))) {
-    mesh_attr = mlir::cast<mlir::sdy::MeshAttr>(mesh_val);
+    mesh_attr = mlir::dyn_cast_or_null<mlir::sdy::MeshAttr>(mesh_val);
   } else if (parsed_dict.size() == 1) {
-    mesh_attr =
-        mlir::cast<mlir::sdy::MeshAttr>(parsed_dict.begin()->getValue());
+    mesh_attr = mlir::dyn_cast_or_null<mlir::sdy::MeshAttr>(
+        parsed_dict.begin()->getValue());
   }
 
   if (!mesh_attr) {
