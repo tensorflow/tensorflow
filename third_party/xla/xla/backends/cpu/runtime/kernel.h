@@ -109,6 +109,12 @@ class Kernel {
   template <bool num_workgroups_x_only>
   class Task;
 
+  ABSL_ATTRIBUTE_NO_SANITIZE_CFI
+  ABSL_ATTRIBUTE_ALWAYS_INLINE static XLA_CPU_KernelError* InvokeKernel(
+      XLA_CPU_Kernel* kernel, XLA_CPU_KernelCallFrame* call_frame) {
+    return (*kernel)(call_frame);
+  }
+
   std::unique_ptr<KernelFunction> function_;
   XLA_CPU_Kernel* kernel_;  // pointer to the kernel owned by `function_`
 
@@ -123,7 +129,7 @@ inline ABSL_ATTRIBUTE_ALWAYS_INLINE absl::Status Kernel::CallOnce(
   XLA_CPU_KernelCallFrame call_frame = {&num_workgroups, &workgroup_id,
                                         args.size(), args.data()};
 
-  XLA_CPU_KernelError* error = (*kernel_)(&call_frame);
+  XLA_CPU_KernelError* error = InvokeKernel(kernel_, &call_frame);
 
   if (ABSL_PREDICT_FALSE(error != nullptr)) {
     return absl::InternalError("Failed to call host kernel");
