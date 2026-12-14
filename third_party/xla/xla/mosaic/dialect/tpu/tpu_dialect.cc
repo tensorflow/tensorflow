@@ -67,10 +67,6 @@ void TPUDialect::initialize() {
 #define GET_TYPEDEF_LIST
 #include "xla/mosaic/dialect/tpu/tpu_type_defs.cc.inc"
       >();
-  addOperations<
-#define GET_OP_LIST
-#include "xla/mosaic/dialect/tpu/tpu_ops.cc.inc"
-      >();
 }
 
 /* static */ std::optional<CoreType> TPUDialect::GetCoreTypeAttr(

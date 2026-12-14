@@ -22,8 +22,10 @@ include "mlir/IR/BuiltinTypeInterfaces.td"
 def TPU_Dialect : Dialect {
   let name = "tpu";
   let cppNamespace = "::mlir::tpu";
+  let hasInitializer = 1;
   let useDefaultAttributePrinterParser = 1;
   let useDefaultTypePrinterParser = 1;
+  let useDefaultOperationRegistration = 1;
   let extraClassDeclaration = [{
     static constexpr StringRef GetMainKey() { return "tpu.main"; }
     static constexpr StringRef GetCoreTypeKey() { return "tpu.core_type"; }
