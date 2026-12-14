@@ -187,6 +187,30 @@ ENTRY entry {
   CheckCollectivePermuteCSE(hlo_string, expected);
 }
 
+TEST_F(CollectivePermuteCSETest, SubsetPermuteSliceOfSlicedOperand) {
+  // The small slice's bounds are relative to the large permute's operand, which
+  // is itself a slice with a non-zero start.
+  const absl::string_view hlo_string = R"(
+HloModule module
+
+ENTRY entry {
+  p0 = f32[1,8] parameter(0)
+  large = f32[1,2] slice(p0), slice={[0:1], [1:3]}
+  c_large = f32[1,2] collective-permute(large), channel_id=1, source_target_pairs={{1,0},{2,1},{3,2}}
+  small = f32[1,1] slice(large), slice={[0:1], [0:1]}
+  c_small = f32[1,1] collective-permute(small), channel_id=2, source_target_pairs={{1,0},{2,1},{3,2}}
+  ROOT root = (f32[1,2], f32[1,1]) tuple(c_large, c_small)
+}
+)";
+  const absl::string_view expected = R"(
+// CHECK: %[[LARGE:.*]] = {{.*}} slice(%{{.*}}), slice={[0:1], [1:3]}
+// CHECK: %[[C1:.*]] = {{.*}} collective-permute(%[[LARGE]])
+// CHECK: %[[SLICE:.*]] = f32[1,1]{{.*}} slice(%[[C1]]), slice={[0:1], [0:1]}
+// CHECK: ROOT {{.*}} tuple(%[[C1]], %[[SLICE]])
+)";
+  CheckCollectivePermuteCSE(hlo_string, expected);
+}
+
 TEST_F(CollectivePermuteCSETest, NestedSliceContained) {
   const absl::string_view hlo_string = R"(
 HloModule module

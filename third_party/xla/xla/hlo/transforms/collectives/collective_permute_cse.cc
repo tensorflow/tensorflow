@@ -408,6 +408,10 @@ absl::StatusOr<bool> CollectivePermuteCSE::RunImpl(
         HloInstruction* large = nullptr;
         HloInstruction* small = nullptr;
         bool is_slice_cse = false;
+        // Whether both operands are slices of the same array, so that the small
+        // slice's bounds are relative to that array rather than to the large
+        // permute's operand.
+        bool is_sibling_slice_cse = false;
 
         if (a->operand(0) == b->operand(0)) {
           large = a;
@@ -429,10 +433,12 @@ absl::StatusOr<bool> CollectivePermuteCSE::RunImpl(
             large = b;
             small = a;
             is_slice_cse = true;
+            is_sibling_slice_cse = true;
           } else if (IsContained(a->operand(0), b->operand(0))) {
             large = a;
             small = b;
             is_slice_cse = true;
+            is_sibling_slice_cse = true;
           }
         }
 
@@ -560,7 +566,7 @@ absl::StatusOr<bool> CollectivePermuteCSE::RunImpl(
             }
           } else if (is_slice_cse) {
             const HloInstruction* small_slice = small->operand(0);
-            if (large->operand(0)->opcode() == HloOpcode::kSlice) {
+            if (is_sibling_slice_cse) {
               const HloInstruction* large_slice = large->operand(0);
               std::vector<int64_t> new_starts, new_limits, new_strides;
               for (int64_t i = 0; i < small_slice->slice_starts().size(); ++i) {
