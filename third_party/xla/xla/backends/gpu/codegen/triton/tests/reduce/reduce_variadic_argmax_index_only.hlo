@@ -1,0 +1,47 @@
+// RUN: fusion_to_triton %s | FileCheck %s
+// RUN: triton_test_correctness %s
+
+// Argmax whose value output is not used: the fusion only returns the index, so
+// it is a single-output fusion with one accumulator pair inside.
+
+argmax {
+  acc_v = f32[] parameter(0)
+  acc_i = s32[] parameter(1)
+  v = f32[] parameter(2)
+  i = s32[] parameter(3)
+  ge = pred[] compare(acc_v, v), direction=GE
+  best_v = f32[] select(ge, acc_v, v)
+  eq = pred[] compare(acc_v, v), direction=EQ
+  min_i = s32[] minimum(acc_i, i)
+  ge_i = s32[] select(ge, acc_i, i)
+  best_i = s32[] select(eq, min_i, ge_i)
+  ROOT result = (f32[], s32[]) tuple(best_v, best_i)
+}
+
+fusion {
+  p = f32[8,20] parameter(0)
+  idx = s32[8,20] iota(), iota_dimension=1
+  lowest = f32[] constant(-inf)
+  zero = s32[] constant(0)
+  reduce = (f32[8], s32[8]) reduce(p, idx, lowest, zero), dimensions={1}, to_apply=argmax
+  ROOT index = s32[8] get-tuple-element(reduce), index=1
+}
+
+ENTRY main {
+  p = f32[8,20] parameter(0)
+  ROOT fusion = s32[8] fusion(p), kind=kCustom, calls=fusion,
+    backend_config={
+      "fusion_backend_config":{
+        "kind":"__triton",
+        "block_level_fusion_config":{
+          "output_tiles":[{"sizes":["4"]}],
+          "sequential_tile_sizes":["8"],
+          "num_warps":"1",
+          "num_ctas":"1",
+          "num_stages":"1"}}}
+}
+
+// CHECK: scf.for {{.*}} -> (tensor<4x8xf32>, tensor<4x8xi32>) {
+// CHECK: "tt.reduce"
+// CHECK: xtile.insert {{.*}} : tensor<4xi32> -> memref<8xi32>
+// CHECK-NOT: xtile.insert

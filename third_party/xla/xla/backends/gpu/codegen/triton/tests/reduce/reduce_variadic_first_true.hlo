@@ -1,0 +1,56 @@
+// RUN: fusion_to_triton %s | FileCheck %s
+// RUN: triton_test_correctness %s
+
+// "Index of the first true element": a variadic reduce whose value is a
+// boolean, so ties are the common case and the index tie-break decides. The
+// value input is computed inside the fusion and the index is offset, as in the
+// kernels extracted from models.
+
+first_true {
+  acc_v = pred[] parameter(0)
+  acc_i = s32[] parameter(1)
+  v = pred[] parameter(2)
+  i = s32[] parameter(3)
+  any = pred[] or(acc_v, v)
+  gt = pred[] compare(acc_v, v), direction=GT
+  eq = pred[] compare(acc_v, v), direction=EQ
+  lt = pred[] compare(acc_i, i), direction=LT
+  tie = pred[] and(eq, lt)
+  pick_i = pred[] or(gt, tie)
+  best_i = s32[] select(pick_i, acc_i, i)
+  ROOT result = (pred[], s32[]) tuple(any, best_i)
+}
+
+fusion {
+  p = f32[16,40] parameter(0)
+  offset = s32[] parameter(1)
+  threshold = f32[] constant(0.15)
+  threshold_bcast = f32[16,40] broadcast(threshold), dimensions={}
+  mask = pred[16,40] compare(p, threshold_bcast), direction=GT
+  iota = s32[16,40] iota(), iota_dimension=1
+  offset_bcast = s32[16,40] broadcast(offset), dimensions={}
+  idx = s32[16,40] add(iota, offset_bcast)
+  no = pred[] constant(false)
+  zero = s32[] constant(0)
+  ROOT reduce = (pred[16], s32[16]) reduce(mask, idx, no, zero), dimensions={1}, to_apply=first_true
+}
+
+ENTRY main {
+  p = f32[16,40] parameter(0)
+  offset = s32[] parameter(1)
+  ROOT fusion = (pred[16], s32[16]) fusion(p, offset), kind=kCustom, calls=fusion,
+    backend_config={
+      "fusion_backend_config":{
+        "kind":"__triton",
+        "block_level_fusion_config":{
+          "output_tiles":[{"sizes":["8"]}],
+          "sequential_tile_sizes":["16"],
+          "num_warps":"1",
+          "num_ctas":"1",
+          "num_stages":"1"}}}
+}
+
+// CHECK: scf.for
+// CHECK: "tt.reduce"
+// CHECK: (tensor<8x16xi1>, tensor<8x16xi32>) -> (tensor<8xi1>, tensor<8xi32>)
+// CHECK-COUNT-2: xtile.insert

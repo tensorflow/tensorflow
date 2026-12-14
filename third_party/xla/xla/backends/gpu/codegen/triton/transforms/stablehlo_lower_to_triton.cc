@@ -472,6 +472,9 @@ class LowerReduce : public mlir::OpRewritePattern<stablehlo::ReduceOp> {
         }
       }
 
+      // TODO(b/525357362): Study lowering argmax and argmin to separate
+      // single-input tt.reduce ops, as Triton's own argmax does (see
+      // `_argminmax_index` in python/triton/language/standard.py).
       triton_reduce_op = ttir::ReduceOp::create(
           rewriter, op.getLoc(), step_result_types, current_vals, axis,
           ttir::InThreadReductionAttr{});

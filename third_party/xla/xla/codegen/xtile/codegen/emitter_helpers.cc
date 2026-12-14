@@ -993,24 +993,26 @@ Value Bitcast(mlir::ImplicitLocOpBuilder& b, Value value, Type type) {
 }
 
 /*static */ absl::StatusOr<TileInfo> TileInfo::Construct(
-    EmitterContext& emitter_ctx, const gpu::TiledHloInstruction& tiled_hlo) {
-  const Shape& logical_shape = tiled_hlo.hlo()->shape();
+    EmitterContext& emitter_ctx, const gpu::TiledHloInstruction& tiled_hlo,
+    int64_t output_index) {
+  const Shape& logical_shape =
+      gpu::GetFirstShape(tiled_hlo.hlo(), output_index);
+  const gpu::Tile& tile = tiled_hlo.tile(output_index);
   ABSL_ASSIGN_OR_RETURN(SmallVector<int64_t> logical_tile_strides,
-                   tiled_hlo.tile().GetStaticTileStrides());
+                   tile.GetStaticTileStrides());
   ABSL_ASSIGN_OR_RETURN(SmallVector<int64_t> storage_tile_strides,
                    GetStorageTileStrides(logical_tile_strides, logical_shape));
   ABSL_ASSIGN_OR_RETURN(
       SmallVector<Value> logical_offsets,
-      emitter_ctx.EvaluateTilingParameters(tiled_hlo.tile().offsets(),
-                                           tiled_hlo.tile().constraints()));
-  ABSL_ASSIGN_OR_RETURN(SmallVector<Value> storage_offsets,
-                   GetStorageOffsets(emitter_ctx.b(), logical_shape,
-                                     tiled_hlo.tile().offsets(),
-                                     std::move(logical_offsets)));
+      emitter_ctx.EvaluateTilingParameters(tile.offsets(), tile.constraints()));
+  ABSL_ASSIGN_OR_RETURN(
+      SmallVector<Value> storage_offsets,
+      GetStorageOffsets(emitter_ctx.b(), logical_shape, tile.offsets(),
+                        std::move(logical_offsets)));
 
   // Triton requires that all block dimensions are a power of 2.
   ABSL_ASSIGN_OR_RETURN(SmallVector<int64_t> logical_tile_sizes,
-                   tiled_hlo.tile().GetStaticTileSizes());
+                   tile.GetStaticTileSizes());
   DCHECK(ArePowersOfTwo(logical_tile_sizes))
       << "Tile sizes must be a power of 2.";
 
@@ -1222,7 +1224,8 @@ absl::StatusOr<Type> GetMlirType(
 std::optional<RootPeerBufferInfo> GetRootPeerBufferInfo(
     const gpu::TilingSpace& tiling_space, const HloInstruction& root_hlo) {
   for (int64_t dim = 0;
-       dim < static_cast<int64_t>(root_hlo.shape().dimensions().size());
+       dim <
+       static_cast<int64_t>(gpu::GetFirstShape(&root_hlo).dimensions().size());
        ++dim) {
     const gpu::TilingSpace::DimensionInfo& dim_info =
         tiling_space.GetDimensionInfo(root_hlo, dim);
@@ -1333,16 +1336,60 @@ TensorValue EmitTiledTranspose(mlir::ImplicitLocOpBuilder& b,
                                               order);
 }
 
+SmallVector<Value> GetComputationResults(
+    const HloComputation& computation,
+    const absl::flat_hash_map<const HloInstruction*, TensorValue>& values) {
+  const HloInstruction* root = computation.root_instruction();
+  if (root->opcode() != HloOpcode::kTuple) {
+    return {values.at(root)};
+  }
+  SmallVector<Value> results;
+  for (const HloInstruction* operand : root->operands()) {
+    results.push_back(values.at(operand));
+  }
+  return results;
+}
+
+bool CombinerResultsUseAccumulatorAndInput(const HloComputation& combiner) {
+  constexpr int kAccumulator = 1;
+  constexpr int kInput = 2;
+  const int64_t num_inputs = combiner.num_parameters() / 2;
+  // Which kinds of parameters an instruction depends on.
+  absl::flat_hash_map<const HloInstruction*, int> uses;
+  for (const HloInstruction* instr : combiner.MakeInstructionPostOrder()) {
+    int use = 0;
+    if (instr->opcode() == HloOpcode::kParameter) {
+      use = instr->parameter_number() < num_inputs ? kAccumulator : kInput;
+    }
+    for (const HloInstruction* operand : instr->operands()) {
+      use |= uses.at(operand);
+    }
+    uses[instr] = use;
+  }
+  auto uses_both = [&](const HloInstruction* result) {
+    return uses.at(result) == (kAccumulator | kInput);
+  };
+  const HloInstruction* root = combiner.root_instruction();
+  return root->opcode() == HloOpcode::kTuple
+             ? absl::c_all_of(root->operands(), uses_both)
+             : uses_both(root);
+}
+
 absl::Status EmitReduceComputation(mlir::ImplicitLocOpBuilder& b,
-                                   PrimitiveType element_type,
                                    const HloComputation* reduction_computation,
                                    mlir::Operation* reduction) {
-  ABSL_ASSIGN_OR_RETURN(Type result_ty, PrimitiveTypeToMlirType(b, element_type));
-  result_ty = mlir::RankedTensorType::get({}, result_ty);
-
   mlir::Location loc = b.getLoc();
-  mlir::Block* reducer = b.createBlock(&reduction->getRegion(0), {},
-                                       {result_ty, result_ty}, {loc, loc});
+  SmallVector<Type> argument_types;
+  for (const HloInstruction* parameter :
+       reduction_computation->parameter_instructions()) {
+    ABSL_ASSIGN_OR_RETURN(
+        Type element_type,
+        PrimitiveTypeToMlirType(b, parameter->shape().element_type()));
+    argument_types.push_back(mlir::RankedTensorType::get({}, element_type));
+  }
+  mlir::Block* reducer =
+      b.createBlock(&reduction->getRegion(0), {}, argument_types,
+                    SmallVector<mlir::Location>(argument_types.size(), loc));
   b.setInsertionPointToStart(reducer);
 
   std::vector<const HloInstruction*> to_emit;
@@ -1350,10 +1397,8 @@ absl::Status EmitReduceComputation(mlir::ImplicitLocOpBuilder& b,
   for (const HloInstruction* instr :
        reduction_computation->MakeInstructionPostOrder()) {
     if (instr->opcode() == HloOpcode::kParameter) {
-      int parameter_number = instr->parameter_number();
-      TF_RET_CHECK(parameter_number < 2);
       auto argument = mlir::cast<mlir::TypedValue<mlir::RankedTensorType>>(
-          reducer->getArgument(parameter_number));
+          reducer->getArgument(instr->parameter_number()));
 
       if (!argument) {
         return Internal("Expected reducer argument to be a tensor.");
@@ -1367,8 +1412,9 @@ absl::Status EmitReduceComputation(mlir::ImplicitLocOpBuilder& b,
 
   TF_RET_CHECK(!to_emit.empty());
 
-  ABSL_ASSIGN_OR_RETURN(TensorValue result, EmitScope(b, to_emit, region_values));
-  mlir::stablehlo::ReturnOp::create(b, SmallVector<Value>({result}));
+  ABSL_RETURN_IF_ERROR(EmitScope(b, to_emit, region_values).status());
+  mlir::stablehlo::ReturnOp::create(
+      b, GetComputationResults(*reduction_computation, region_values));
   b.setInsertionPointAfter(reduction);
   return absl::OkStatus();
 }

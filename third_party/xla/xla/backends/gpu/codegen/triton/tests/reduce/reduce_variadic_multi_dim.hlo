@@ -1,0 +1,49 @@
+// RUN: fusion_to_triton %s | FileCheck %s
+// RUN: triton_test_correctness %s
+
+// Variadic reduce over two dimensions. Dimension 1 is tiled (6 elements in 2
+// tiles of 4), dimension 2 is covered by a single padded tile. Both the loop
+// and the final reductions are variadic.
+
+argmax {
+  acc_v = f32[] parameter(0)
+  acc_i = s32[] parameter(1)
+  v = f32[] parameter(2)
+  i = s32[] parameter(3)
+  gt = pred[] compare(acc_v, v), direction=GT
+  best_v = f32[] select(gt, acc_v, v)
+  eq = pred[] compare(acc_v, v), direction=EQ
+  lt = pred[] compare(acc_i, i), direction=LT
+  tie = pred[] and(eq, lt)
+  pick_i = pred[] or(gt, tie)
+  best_i = s32[] select(pick_i, acc_i, i)
+  ROOT result = (f32[], s32[]) tuple(best_v, best_i)
+}
+
+fusion {
+  p = f32[4,6,10] parameter(0)
+  q = s32[4,6,10] parameter(1)
+  lowest = f32[] constant(-inf)
+  zero = s32[] constant(0)
+  ROOT reduce = (f32[4], s32[4]) reduce(p, q, lowest, zero), dimensions={1,2}, to_apply=argmax
+}
+
+ENTRY main {
+  p = f32[4,6,10] parameter(0)
+  q = s32[4,6,10] parameter(1)
+  ROOT fusion = (f32[4], s32[4]) fusion(p, q), kind=kCustom, calls=fusion,
+    backend_config={
+      "fusion_backend_config":{
+        "kind":"__triton",
+        "block_level_fusion_config":{
+          "output_tiles":[{"sizes":["4"]}],
+          "sequential_tile_sizes":["4", "16"],
+          "num_warps":"1",
+          "num_ctas":"1",
+          "num_stages":"1"}}}
+}
+
+// CHECK: %[[FOR:.*]]:2 = scf.for
+// CHECK: %[[R2:.*]]:2 = "tt.reduce"(%[[FOR]]#0, %[[FOR]]#1) <{axis = 2 : i32}>
+// CHECK: "tt.reduce"(%[[R2]]#0, %[[R2]]#1) <{axis = 1 : i32}>
+// CHECK-COUNT-2: xtile.insert

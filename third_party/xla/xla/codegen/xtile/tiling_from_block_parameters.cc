@@ -162,7 +162,8 @@ absl::StatusOr<llvm::SmallVector<int64_t>> GetTilingSpaceConcreteSizes(
           // dimension at index 0.
           int64_t config_dim_idx = 0;
           if (dim.hlo->opcode() != HloOpcode::kScan) {
-            int64_t output_rank = dim.hlo->shape().dimensions().size();
+            int64_t output_rank =
+                gpu::GetFirstShape(dim.hlo).dimensions().size();
             config_dim_idx = dim.dim_position - output_rank;
           }
           if (config_dim_idx < 0 || config_dim_idx >= config.sizes_size()) {

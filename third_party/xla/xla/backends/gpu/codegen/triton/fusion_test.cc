@@ -133,6 +133,52 @@ ENTRY entry_computation {
   }
 }
 
+// A variadic reduce root has one `output_tiles` entry: its outputs have equal
+// tiles, so the launch grid is that of one output.
+TEST_F(TritonFusionTest, VariadicReduceRootLaunchConfigUsesOneOutput) {
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(R"(
+argmax {
+  acc_v = f32[] parameter(0)
+  acc_i = s32[] parameter(1)
+  v = f32[] parameter(2)
+  i = s32[] parameter(3)
+  ge = pred[] compare(acc_v, v), direction=GE
+  best_v = f32[] select(ge, acc_v, v)
+  best_i = s32[] select(ge, acc_i, i)
+  ROOT result = (f32[], s32[]) tuple(best_v, best_i)
+}
+
+triton_computation {
+  p = f32[10,24] parameter(0)
+  idx = s32[10,24] iota(), iota_dimension=1
+  lowest = f32[] constant(-inf)
+  zero = s32[] constant(0)
+  ROOT reduce = (f32[10], s32[10]) reduce(p, idx, lowest, zero), dimensions={1}, to_apply=argmax
+}
+
+ENTRY entry_computation {
+  p = f32[10,24] parameter(0)
+  ROOT fusion = (f32[10], s32[10]) fusion(p), kind=kCustom,
+    calls=triton_computation,
+    backend_config={"fusion_backend_config":{
+      "kind":"__triton",
+      "block_level_fusion_config":{"output_tiles":[{"sizes":["4"]}],
+                                   "num_warps":"1"}}}
+})"));
+
+  stream_executor::DeviceDescription device_info =
+      TestGpuDeviceInfo::RTXA6000DeviceInfo();
+
+  auto* root = module->entry_computation()->root_instruction();
+  HloFusionAnalysis analysis = HloFusionAnalysis::Create(*root, device_info);
+
+  std::optional<TritonFusion::LaunchConfig> launch_config =
+      TritonFusion::GetLaunchConfig(&analysis);
+  ASSERT_NE(launch_config, std::nullopt);
+  EXPECT_EQ(launch_config->launch_dimensions.num_blocks(),
+            /*ceil(10 / 4)=*/3);
+}
+
 // Each block of a scan fusion processes the whole scan dimension, so its output
 // tile sizes cover only the other dimensions.
 TEST_F(TritonFusionTest, ScanFusionLaunchConfigExcludesScanDimension) {

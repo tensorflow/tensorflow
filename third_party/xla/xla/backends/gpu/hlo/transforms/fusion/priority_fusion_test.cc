@@ -1559,6 +1559,39 @@ ENTRY main {
   EXPECT_TRUE(IsGenericTritonFusion(*root));
 }
 
+TEST_F(HerolessPriorityFusionTest, ProducerIsFusedIntoVariadicReduce) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(R"(
+HloModule m
+
+argmax {
+  acc_v = f32[] parameter(0)
+  acc_i = s32[] parameter(1)
+  v = f32[] parameter(2)
+  i = s32[] parameter(3)
+  ge = pred[] compare(acc_v, v), direction=GE
+  best_v = f32[] select(ge, acc_v, v)
+  best_i = s32[] select(ge, acc_i, i)
+  ROOT result = (f32[], s32[]) tuple(best_v, best_i)
+}
+
+ENTRY main {
+  p0 = f32[1024,128] parameter(0)
+  exp = f32[1024,128] exponential(p0)
+  idx = s32[1024,128] iota(), iota_dimension=1
+  lowest = f32[] constant(-inf)
+  zero = s32[] constant(0)
+  ROOT reduce = (f32[1024], s32[1024]) reduce(exp, idx, lowest, zero), dimensions={1}, to_apply=argmax
+})"));
+  EXPECT_THAT(priority_fusion_.Run(module.get()),
+              absl_testing::IsOkAndHolds(true));
+  EXPECT_THAT(verifier().Run(module.get()), absl_testing::IsOk());
+
+  HloInstruction* root = module->entry_computation()->root_instruction();
+  EXPECT_THAT(root, GmockMatch(m::Fusion(m::Parameter())));
+  EXPECT_TRUE(IsGenericTritonFusion(*root));
+}
+
 TEST_F(HerolessPriorityFusionTest, DoNotFuseIntoRoot) {
   auto module = *ParseAndReturnVerifiedModule(R"(
     HloModule test_module

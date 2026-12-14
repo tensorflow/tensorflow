@@ -445,13 +445,21 @@ std::optional<TritonFusion::LaunchConfig> TritonFusion::GetLaunchConfig(
 
   CHECK_EQ(analysis->fusion_root_count(),
            block_level_parameters.output_tile_sizes.size());
+  // `TilingSpace` tiles a tuple-shaped root over its first output. The other
+  // outputs have the same tiles (variadic reduce) or are not tiled (scan
+  // carries), so the first output gives the number of tiles.
+  // TODO(b/597047041): Compute the number of tiles in `codegen/tiling`.
+  auto root_dimensions = [&](int64_t i) {
+    const Shape& shape = analysis->fusion_root(i).shape();
+    return (shape.IsTuple() ? shape.tuple_shapes(0) : shape).dimensions();
+  };
   int64_t num_tiles =
-      GetNumberOfTiles(*analysis, analysis->fusion_root(0).shape().dimensions(),
+      GetNumberOfTiles(*analysis, root_dimensions(0),
                        block_level_parameters.output_tile_sizes[0]);
   for (int64_t i = 1; i < analysis->fusion_root_count(); ++i) {
-    int64_t root_tiles = GetNumberOfTiles(
-        *analysis, analysis->fusion_root(i).shape().dimensions(),
-        block_level_parameters.output_tile_sizes[i]);
+    int64_t root_tiles =
+        GetNumberOfTiles(*analysis, root_dimensions(i),
+                         block_level_parameters.output_tile_sizes[i]);
     if (analysis->fusion_backend_config().kind() ==
         kTritonCollectiveFusionKind) {
       // Variadic collective fusion: each output has its own tile size, and

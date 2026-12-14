@@ -426,42 +426,30 @@ CodegenDecision CanTritonHandleScan(
 CodegenDecision CanTritonHandleReduce(
     const HloReduceInstruction& reduce,
     const se::GpuComputeCapability& gpu_version) {
-  if (reduce.shape().element_type() == PrimitiveType::F8E4M3FN ||
-      reduce.shape().element_type() == PrimitiveType::F8E5M2 ||
-      (gpu_version.IsRocm() &&
-       reduce.shape().element_type() == PrimitiveType::F8E5M2FNUZ) ||
-      (gpu_version.IsRocm() &&
-       reduce.shape().element_type() == PrimitiveType::F8E4M3FNUZ)) {
-    return CodegenDecision::Forbid(
-        "F8E4M3FN and F8E5M2 are not supported for reductions.");
+  for (const HloInstruction* input : reduce.inputs()) {
+    PrimitiveType element_type = input->shape().element_type();
+    if (element_type == PrimitiveType::F8E4M3FN ||
+        element_type == PrimitiveType::F8E5M2 ||
+        (gpu_version.IsRocm() && element_type == PrimitiveType::F8E5M2FNUZ) ||
+        (gpu_version.IsRocm() && element_type == PrimitiveType::F8E4M3FNUZ)) {
+      return CodegenDecision::Forbid(
+          "F8E4M3FN and F8E5M2 are not supported for reductions.");
+    }
   }
 
-  // A reduction computation that just returns one of its parameters, e.g. the
-  // `(a, b) -> b` combiner of a "take last" reduction, has no neutral value.
-  // Emitting it requires masking the lanes past the end of a tile, and those
-  // lanes are masked with the init value, which such a combiner returns as-is:
-  // any padding would silently become the result. Whether a tile is padded is
-  // not known here, so always fall back to the native emitter.
-  if (reduce.to_apply()->root_instruction()->opcode() ==
-      HloOpcode::kParameter) {
+  // A combiner that ignores its accumulators or its inputs has no neutral
+  // value to mask the padding of a tile with, see
+  // `CombinerResultsUseAccumulatorAndInput`. Whether a tile is padded is not
+  // known here, so always fall back to the native emitter.
+  if (!xtile::CombinerResultsUseAccumulatorAndInput(*reduce.to_apply())) {
     return CodegenDecision::Forbid(
-        "Reduction computation that just returns a parameter is not "
-        "supported.");
+        "Each result of the reduction computation has to depend on an "
+        "accumulator and an input.");
   }
 
-  bool is_triton_supported_reduction_computation = absl::c_all_of(
-      reduce.to_apply()->instructions(), [&](const HloInstruction* instr) {
-        return IsTritonSupportedInstructionImpl(*instr, gpu_version)
-            .IsAllowed();
-      });
-  if (!is_triton_supported_reduction_computation) {
+  if (!IsTritonSupportedComputation(*reduce.to_apply(), gpu_version)) {
     return CodegenDecision::Forbid(
         "Unsupported reduction computation by Triton.");
-  }
-
-  if (reduce.operand_count() != 2) {
-    return CodegenDecision::Forbid(
-        "Reduction is not a reduction of a single operand.");
   }
 
   if (reduce.dimensions().empty()) {
@@ -1174,10 +1162,11 @@ CodegenDecision IsTritonSupportedComputation(
       continue;
     }
     if (instruction->opcode() == HloOpcode::kGetTupleElement &&
-        instruction->operand(0)->opcode() == HloOpcode::kScan &&
-        instruction->tuple_index() == 0) {
+        ((instruction->operand(0)->opcode() == HloOpcode::kScan &&
+          instruction->tuple_index() == 0) ||
+         instruction->operand(0)->opcode() == HloOpcode::kReduce)) {
       // While GetTupleElement is not generally supported by Triton codegen, it
-      // is supported for scan results.
+      // is supported for scan and variadic reduce results.
       continue;
     }
     if (CodegenDecision can_codegen =

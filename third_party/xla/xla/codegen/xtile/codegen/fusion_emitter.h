@@ -56,6 +56,8 @@ absl::StatusOr<mlir::OwningOpRef<mlir::ModuleOp>> EmitXTileModule(
 
 // Emits the instructions of one tiled HLO region and returns the tensors for
 // `roots`. Example: neg(p0) region -> extracts p0, negates it, returns [neg].
+// A tuple-shaped root, such as a variadic reduce, returns one tensor per
+// result.
 absl::StatusOr<std::vector<TensorValue>> EmitTiledComputation(
     EmitterContext& emitter_ctx, const ::xla::gpu::TiledHloRegion& region,
     absl::Span<const ::xla::gpu::TiledHloInstruction* const> roots);

@@ -1,0 +1,50 @@
+// RUN: fusion_to_triton %s | FileCheck %s
+// RUN: triton_test_correctness %s
+
+// Argmax as emitted by JAX: a variadic reduce of (value, index) that is the
+// root of the fusion. The reduction dimension is not a power of two, so the
+// tile is padded and the padding is masked with the init values.
+
+argmax {
+  acc_v = f32[] parameter(0)
+  acc_i = s32[] parameter(1)
+  v = f32[] parameter(2)
+  i = s32[] parameter(3)
+  gt = pred[] compare(acc_v, v), direction=GT
+  acc_nan = pred[] compare(acc_v, acc_v), direction=NE
+  pick_v = pred[] or(gt, acc_nan)
+  best_v = f32[] select(pick_v, acc_v, v)
+  eq = pred[] compare(acc_v, v), direction=EQ
+  lt = pred[] compare(acc_i, i), direction=LT
+  tie = pred[] and(eq, lt)
+  pick_i = pred[] or(pick_v, tie)
+  best_i = s32[] select(pick_i, acc_i, i)
+  ROOT result = (f32[], s32[]) tuple(best_v, best_i)
+}
+
+fusion {
+  p = f32[8,24] parameter(0)
+  idx = s32[8,24] iota(), iota_dimension=1
+  lowest = f32[] constant(-inf)
+  zero = s32[] constant(0)
+  ROOT reduce = (f32[8], s32[8]) reduce(p, idx, lowest, zero), dimensions={1}, to_apply=argmax
+}
+
+ENTRY main {
+  p = f32[8,24] parameter(0)
+  ROOT fusion = (f32[8], s32[8]) fusion(p), kind=kCustom, calls=fusion,
+    backend_config={
+      "fusion_backend_config":{
+        "kind":"__triton",
+        "block_level_fusion_config":{
+          "output_tiles":[{"sizes":["4"]}],
+          "num_warps":"1",
+          "num_ctas":"1",
+          "num_stages":"1"}}}
+}
+
+// CHECK: "tt.reduce"(%[[V:.*]], %[[I:.*]]) <{axis = 1 : i32}> ({
+// CHECK: ^bb0(%{{.*}}: f32, %{{.*}}: i32, %{{.*}}: f32, %{{.*}}: i32):
+// CHECK:   tt.reduce.return %{{.*}}, %{{.*}} : f32, i32
+// CHECK: }) : (tensor<4x32xf32>, tensor<4x32xi32>) -> (tensor<4xf32>, tensor<4xi32>)
+// CHECK-COUNT-2: xtile.insert
