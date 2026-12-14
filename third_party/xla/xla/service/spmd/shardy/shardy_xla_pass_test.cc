@@ -940,6 +940,150 @@ TEST_P(ShardyXLATest, ShardMap) {
               op::Sharding("{devices=[4,1,2]<=[8] last_tile_dim_replicate}"));
 }
 
+TEST_P(ShardyXLATest, DeduplicateManualComputations) {
+  const char* const hloString = R"(
+    HloModule sdy_dedup_manual_comp,
+      frontend_attributes={xla.sdy.meshes={mesh = #sdy.mesh<["a"=2, "b"=2]>}}
+
+    xla.sdy.manual_computation_body {
+      %arg0 = f32[4,8] parameter(0)
+      ROOT %add = f32[4,8] add(%arg0, %arg0)
+    }
+
+    xla.sdy.manual_computation_body.1 {
+      %arg0 = f32[4,8] parameter(0)
+      ROOT %mul = f32[4,8] multiply(%arg0, %arg0)
+    }
+
+    ENTRY %main {
+      %p0 = f32[8,8] parameter(0),
+        frontend_attributes={xla.sdy.sharding="#sdy.sharding<@mesh, [{\"a\"}, {\"b\"}]>"}
+      %p1 = f32[8,8] parameter(1),
+        frontend_attributes={xla.sdy.sharding="#sdy.sharding<@mesh, [{\"a\"}, {\"b\"}]>"}
+      %p2 = f32[4,8] parameter(2),
+        frontend_attributes={xla.sdy.sharding="#sdy.sharding<@mesh, [{}, {}]>"}
+      %p3 = f32[4,8] parameter(3),
+        frontend_attributes={xla.sdy.sharding="#sdy.sharding<@mesh, [{}, {}]>"}
+      %p4 = f32[8,8] parameter(4),
+        frontend_attributes={xla.sdy.sharding="#sdy.sharding<@mesh, [{\"a\"}, {\"b\"}]>"}
+
+      // Call 0: manual_axes={"a"}, propagated sharding=[{"a"}, {"b"}].
+      %g2l.0 = (f32[4,8]) custom-call(%p0), custom_call_target="xla.sdy.GlobalToLocalShape",
+        frontend_attributes={
+          xla.sdy.in_shardings="#sdy.sharding_per_value<[<@mesh, [{\"a\"}, {?}]>]>",
+          xla.sdy.manual_axes="#sdy<manual_axes{\"a\"}>"
+        }
+      %local.0 = f32[4,8] get-tuple-element(%g2l.0), index=0
+      %call.0 = f32[4,8] call(%local.0), to_apply=xla.sdy.manual_computation_body
+      %l2g.0 = f32[8,8] custom-call(%call.0), custom_call_target="xla.sdy.LocalToGlobalShape",
+        frontend_attributes={
+          xla.sdy.manual_axes="#sdy<manual_axes{\"a\"}>",
+          xla.sdy.out_shardings="#sdy.sharding_per_value<[<@mesh, [{\"a\"}, {?}]>]>"
+        }
+
+      // Call 1: same manual_axes={"a"} and propagated sharding as Call 0 ->
+      // not deduplicated.
+      %g2l.1 = (f32[4,8]) custom-call(%p1), custom_call_target="xla.sdy.GlobalToLocalShape",
+        frontend_attributes={
+          xla.sdy.in_shardings="#sdy.sharding_per_value<[<@mesh, [{\"a\"}, {?}]>]>",
+          xla.sdy.manual_axes="#sdy<manual_axes{\"a\"}>"
+        }
+      %local.1 = f32[4,8] get-tuple-element(%g2l.1), index=0
+      %call.1 = f32[4,8] call(%local.1), to_apply=xla.sdy.manual_computation_body
+      %l2g.1 = f32[8,8] custom-call(%call.1), custom_call_target="xla.sdy.LocalToGlobalShape",
+        frontend_attributes={
+          xla.sdy.manual_axes="#sdy<manual_axes{\"a\"}>",
+          xla.sdy.out_shardings="#sdy.sharding_per_value<[<@mesh, [{\"a\"}, {?}]>]>"
+        }
+
+      // Call 2: same manual_axes={"a"}, different propagated sharding=[{}, {}]
+      // -> not deduplicated.
+      %g2l.2 = (f32[4,8]) custom-call(%p2), custom_call_target="xla.sdy.GlobalToLocalShape",
+        frontend_attributes={
+          xla.sdy.in_shardings="#sdy.sharding_per_value<[<@mesh, [{}, {?}]>]>",
+          xla.sdy.manual_axes="#sdy<manual_axes{\"a\"}>"
+        }
+      %local.2 = f32[4,8] get-tuple-element(%g2l.2), index=0
+      %call.2 = f32[4,8] call(%local.2), to_apply=xla.sdy.manual_computation_body
+      %l2g.2 = f32[4,8] custom-call(%call.2), custom_call_target="xla.sdy.LocalToGlobalShape",
+        frontend_attributes={
+          xla.sdy.manual_axes="#sdy<manual_axes{\"a\"}>",
+          xla.sdy.out_shardings="#sdy.sharding_per_value<[<@mesh, [{}, {?}]>]>"
+        }
+
+      // Call 3: different manual_axes={"b"} with same sharding=[{}, {}] as
+      // Call 2 -> not deduplicated.
+      %g2l.3 = (f32[4,8]) custom-call(%p3), custom_call_target="xla.sdy.GlobalToLocalShape",
+        frontend_attributes={
+          xla.sdy.in_shardings="#sdy.sharding_per_value<[<@mesh, [{}, {?}]>]>",
+          xla.sdy.manual_axes="#sdy<manual_axes{\"b\"}>"
+        }
+      %local.3 = f32[4,8] get-tuple-element(%g2l.3), index=0
+      %call.3 = f32[4,8] call(%local.3), to_apply=xla.sdy.manual_computation_body
+      %l2g.3 = f32[4,8] custom-call(%call.3), custom_call_target="xla.sdy.LocalToGlobalShape",
+        frontend_attributes={
+          xla.sdy.manual_axes="#sdy<manual_axes{\"b\"}>",
+          xla.sdy.out_shardings="#sdy.sharding_per_value<[<@mesh, [{}, {?}]>]>"
+        }
+
+      // Call 4: different original body with same signature, manual_axes={"a"},
+      // and propagated sharding as Call 0 -> not deduplicated.
+      %g2l.4 = (f32[4,8]) custom-call(%p4), custom_call_target="xla.sdy.GlobalToLocalShape",
+        frontend_attributes={
+          xla.sdy.in_shardings="#sdy.sharding_per_value<[<@mesh, [{\"a\"}, {?}]>]>",
+          xla.sdy.manual_axes="#sdy<manual_axes{\"a\"}>"
+        }
+      %local.4 = f32[4,8] get-tuple-element(%g2l.4), index=0
+      %call.4 = f32[4,8] call(%local.4), to_apply=xla.sdy.manual_computation_body.1
+      %l2g.4 = f32[8,8] custom-call(%call.4), custom_call_target="xla.sdy.LocalToGlobalShape",
+        frontend_attributes={
+          xla.sdy.manual_axes="#sdy<manual_axes{\"a\"}>",
+          xla.sdy.out_shardings="#sdy.sharding_per_value<[<@mesh, [{\"a\"}, {?}]>]>"
+        }
+
+      ROOT %out = (f32[8,8], f32[8,8], f32[4,8], f32[4,8], f32[8,8]) tuple(%l2g.0, %l2g.1, %l2g.2, %l2g.3, %l2g.4)
+    })";
+  const char* const expected = R"(
+  // CHECK: %[[BODY0:xla\.sdy\.inlinable_manual_computation_body[^ ]*]] (
+  // CHECK-NEXT: %{{.*}} = f32[4,8] parameter(0), sharding={devices=[1,2,2]<=[2,2]T(1,0) last_tile_dims={manual}}
+  // CHECK-NEXT: ROOT %{{.*}} = f32[4,8] add({{.*}}), sharding={devices=[1,2,2]<=[2,2]T(1,0) last_tile_dims={manual}}
+  //
+  // CHECK: %[[BODY1:xla\.sdy\.inlinable_manual_computation_body[^ ]*]] (
+  // CHECK-NEXT: %{{.*}} = f32[4,8] parameter(0), sharding={devices=[1,2,2]<=[2,2]T(1,0) last_tile_dims={manual}}
+  // CHECK-NEXT: ROOT %{{.*}} = f32[4,8] add({{.*}}), sharding={devices=[1,2,2]<=[2,2]T(1,0) last_tile_dims={manual}}
+  //
+  // CHECK: %[[BODY2:xla\.sdy\.inlinable_manual_computation_body[^ ]*]] (
+  // CHECK-NEXT: %{{.*}} = f32[4,8] parameter(0), sharding={devices=[1,1,2,2]<=[4] last_tile_dims={manual, replicated}}
+  // CHECK-NEXT: ROOT %{{.*}} = f32[4,8] add({{.*}}), sharding={devices=[1,1,2,2]<=[4] last_tile_dims={manual, replicated}}
+  //
+  // CHECK: %[[BODY3:xla\.sdy\.inlinable_manual_computation_body[^ ]*]] (
+  // CHECK-NEXT: %{{.*}} = f32[4,8] parameter(0), sharding={devices=[1,1,2,2]<=[2,2]T(1,0) last_tile_dims={manual, replicated}}
+  // CHECK-NEXT: ROOT %{{.*}} = f32[4,8] add({{.*}}), sharding={devices=[1,1,2,2]<=[2,2]T(1,0) last_tile_dims={manual, replicated}}
+  //
+  // CHECK: %[[BODY4:xla\.sdy\.inlinable_manual_computation_body[^ ]*]] (
+  // CHECK-NEXT: %{{.*}} = f32[4,8] parameter(0), sharding={devices=[1,2,2]<=[2,2]T(1,0) last_tile_dims={manual}}
+  // CHECK-NEXT: ROOT %{{.*}} = f32[4,8] multiply({{.*}}), sharding={devices=[1,2,2]<=[2,2]T(1,0) last_tile_dims={manual}}
+  //
+  // CHECK-NOT: xla.sdy.inlinable_manual_computation_body
+  // CHECK: ENTRY %main
+  // CHECK: call({{.*}}), to_apply=%[[BODY0]]
+  // CHECK: call({{.*}}), to_apply=%[[BODY1]]
+  // CHECK: call({{.*}}), to_apply=%[[BODY2]]
+  // CHECK: call({{.*}}), to_apply=%[[BODY3]]
+  // CHECK: call({{.*}}), to_apply=%[[BODY4]]
+)";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(hloString));
+  runShardyWithSdyImport(module.get());
+  // Computations: 5 separate bodies (one per call) + ENTRY.
+  EXPECT_EQ(module->computation_count(), 6);
+  EXPECT_THAT(
+      RunFileCheck(module->ToString(
+                       HloPrintOptions{}.set_include_layout_in_shapes(false)),
+                   expected),
+      IsOkAndHolds(true));
+}
+
 // Be able to handle an empty computation layout and input_output_alias_config.
 TEST_P(ShardyXLATest, EmptyModule) {
   const char* const hloString = R"(

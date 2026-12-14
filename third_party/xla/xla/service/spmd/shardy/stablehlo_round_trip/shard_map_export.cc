@@ -308,6 +308,43 @@ Operation* createShardingConstraint(mlir::IRRewriter& rewriter,
   return CopyOp::create(rewriter, loc, value);
 }
 
+// Outlines the body of `op` into a private `FuncOp` with the given local
+// `funcType` and cumulative `regionManualAxesAttr`, returning its symbol name.
+StringAttr outlineManualComputationBody(ManualComputationOp op,
+                                        mlir::IRRewriter& rewriter,
+                                        mlir::SymbolTable& symbolTable,
+                                        mlir::FunctionType funcType,
+                                        ArrayRef<AxisRefAttr> regionManualAxes,
+                                        ManualAxesAttr regionManualAxesAttr,
+                                        MeshAttr mesh) {
+  rewriter.setInsertionPointToEnd(
+      &op->getParentOfType<ModuleOp>().getRegion().front());
+  auto funcOp = FuncOp::create(rewriter, op.getLoc(),
+                               kInlineableManualComputationFuncName, funcType);
+  funcOp.setVisibility(mlir::SymbolTable::Visibility::Private);
+  StringAttr funcName = symbolTable.insert(funcOp);
+  sdy::inlineRegionAndConvertTerminatorOp<mlir::func::ReturnOp>(
+      op.getBody(), funcOp.getBody());
+  auto setShardingAndManualAxes = [&](ArrayRef<TensorShardingAttr> shardings) {
+    return [&, shardings](mlir::NamedAttrList& attrs, int64_t index) {
+      if (TensorShardingAttr sharding = shardings[index]) {
+        attrs.set(kShardingAttr,
+                  eraseManualAxes(sharding, regionManualAxes, mesh));
+        if (!regionManualAxesAttr.empty()) {
+          attrs.set(kManualAxes, regionManualAxesAttr);
+        }
+        return true;
+      }
+      return false;
+    };
+  };
+  sdy::modifyAllArgAttrs(
+      funcOp, setShardingAndManualAxes(op.getInShardings().getShardings()));
+  sdy::modifyAllResultAttrs(
+      funcOp, setShardingAndManualAxes(op.getOutShardings().getShardings()));
+  return funcName;
+}
+
 // Converts `op` to the pattern that XLA recognizes.
 //
 // The pattern is:
@@ -377,39 +414,17 @@ void convertManualComputationOp(
     fullToShardResults.push_back(fullToShard.getResult(0));
   }
 
-  rewriter.setInsertionPointToEnd(
-      &op->getParentOfType<ModuleOp>().getRegion().front());
   Operation* terminator = sdy::getBodyTerminator(op);
-  auto funcOp =
-      FuncOp::create(rewriter, loc, kInlineableManualComputationFuncName,
-                     rewriter.getFunctionType(op.getBody().getArgumentTypes(),
-                                              terminator->getOperandTypes()));
-  funcOp.setVisibility(mlir::SymbolTable::Visibility::Private);
-  mlir::StringAttr funcName = symbolTable.insert(funcOp);
+  mlir::FunctionType funcType = rewriter.getFunctionType(
+      op.getBody().getArgumentTypes(), terminator->getOperandTypes());
+  StringAttr funcName = outlineManualComputationBody(
+      op, rewriter, symbolTable, funcType, manualAxes.region,
+      regionManualAxesAttr, mesh);
 
   rewriter.setInsertionPointAfter(op);
-  auto callOp = CallOp::create(rewriter, loc, terminator->getOperandTypes(),
-                               funcName, fullToShardResults);
+  auto callOp = CallOp::create(rewriter, loc, funcType.getResults(), funcName,
+                               fullToShardResults);
   setNonEmptyManualAxes(callOp, regionManualAxesAttr);
-  sdy::inlineRegionAndConvertTerminatorOp<mlir::func::ReturnOp>(
-      op.getBody(), funcOp.getBody());
-  auto setShardingAndManualAxes = [&](ArrayRef<TensorShardingAttr> shardings) {
-    return [&, shardings](mlir::NamedAttrList& attrs, int64_t index) {
-      if (TensorShardingAttr sharding = shardings[index]) {
-        attrs.set(kShardingAttr,
-                  eraseManualAxes(sharding, manualAxes.region, mesh));
-        if (!regionManualAxesAttr.empty()) {
-          attrs.set(kManualAxes, regionManualAxesAttr);
-        }
-        return true;
-      }
-      return false;
-    };
-  };
-  sdy::modifyAllArgAttrs(
-      funcOp, setShardingAndManualAxes(op.getInShardings().getShardings()));
-  sdy::modifyAllResultAttrs(
-      funcOp, setShardingAndManualAxes(op.getOutShardings().getShardings()));
 
   SmallVector<TensorShardingAttr> erasedManualAxisOutShardings;
   erasedManualAxisOutShardings.reserve(op.getNumResults());
