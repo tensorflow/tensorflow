@@ -60,7 +60,9 @@ class HloInstructionPtrEq {
   size_t operator()(const HloInstruction* instr1,
                     const HloInstruction* instr2) const {
     auto operands_eq = [](const HloInstruction* a, const HloInstruction* b) {
-      if (a == b) return true;
+      if (a == b) {
+        return true;
+      }
       return ShapeUtil::Equal(a->shape(), b->shape());
     };
 
