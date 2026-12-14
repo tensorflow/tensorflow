@@ -449,6 +449,15 @@ def _setup_rocm_distro_dir(repository_ctx):
     repository_ctx.report_progress("Downloading hermetic ROCm distribution: {}".format(rocm_distro_version))
     return _setup_rocm_distro_dir_impl(repository_ctx, rocm_redist[rocm_distro_version])
 
+def _hipcc_resource_dir(repository_ctx):
+    """Returns the directory of the resource headers of the distribution's clang.
+
+    hipcc compiles device code with them, so the crosstool has to declare them
+    as builtin includes. Their directory is named after the clang version.
+    """
+    versions = repository_ctx.path("rocm/rocm_dist/lib/llvm/lib/clang").readdir()
+    return sorted(versions, key = lambda path: path.basename)[-1].get_child("include")
+
 def _create_local_rocm_repository(repository_ctx):
     """Creates the repository containing files set up to build with ROCm."""
 
@@ -499,10 +508,16 @@ def _create_local_rocm_repository(repository_ctx):
     )
 
     # Only expand template variables in the BUILD file
+    hipcc_resource_dir = _hipcc_resource_dir(repository_ctx)
     repository_ctx.template(
         "crosstool/BUILD",
         tpl_paths["crosstool:BUILD.rocm"],
         {
+            "%{hipcc_resource_version}": hipcc_resource_dir.dirname.basename,
+            "%{hipcc_resource_dir}": str(hipcc_resource_dir),
+            # A dependency file can name the headers by the resolved path of a
+            # distribution that is symlinked into the repository.
+            "%{hipcc_resource_dir_realpath}": str(hipcc_resource_dir.realpath),
             "%{host_compiler_prefix}": get_host_environ(
                 repository_ctx,
                 _GCC_HOST_COMPILER_PREFIX,
