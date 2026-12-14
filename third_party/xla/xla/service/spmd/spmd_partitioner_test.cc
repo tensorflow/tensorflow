@@ -17836,6 +17836,101 @@ ENTRY entry {
               op::Tuple(copy_add0, copy_add1, copy_reshape, copy_transpose));
 }
 
+TEST_P(SpmdPartitioningTest, ReshardAfterShardToFullLocalBroadcast) {
+  absl::string_view full_manual_hlo = R"(
+HloModule full_manual
+ENTRY entry {
+  p = f32[2] parameter(0), sharding={devices=[2]<=[2]}
+  f2s = f32[1] custom-call(p), custom_call_target="SPMDFullToShardShape", sharding={manual}
+  r = f32[] reshape(f2s), sharding={manual}
+  b = f32[4] broadcast(r), dimensions={}, sharding={manual}
+  s2f = f32[8] custom-call(b), custom_call_target="SPMDShardToFullShape", sharding={devices=[2]0,1}
+  ROOT out = f32[8] reverse(s2f), dimensions={0}, sharding={devices=[2]0,1}
+})";
+  ASSERT_OK_AND_ASSIGN(
+      auto m1, PartitionComputation(full_manual_hlo, /*num_devices=*/2));
+  EXPECT_THAT(m1->entry_computation()->root_instruction(),
+              op::Reverse(op::Copy(op::Copy(op::Broadcast(_)))));
+
+  absl::string_view partial_manual_hlo = R"(
+HloModule partial_manual
+ENTRY entry {
+  p = f32[2,4] parameter(0), sharding={devices=[2,2]<=[4]}
+  f2s = f32[1,4] custom-call(p), custom_call_target="SPMDFullToShardShape", sharding={devices=[1,2,2]<=[2,2]T(1,0) last_tile_dims={manual}}
+  r = f32[4] reshape(f2s), sharding={devices=[2,2]<=[2,2]T(1,0) last_tile_dims={manual}}
+  b = f32[4,4] broadcast(r), dimensions={1}, sharding={devices=[1,2,2]<=[2,2]T(1,0) last_tile_dims={manual}}
+  s2f = f32[8,4] custom-call(b), custom_call_target="SPMDShardToFullShape", sharding={devices=[2,2]<=[4]}
+  ROOT out = f32[8,4] reverse(s2f), dimensions={0}, sharding={devices=[2,2]<=[4]}
+})";
+  ASSERT_OK_AND_ASSIGN(
+      auto m2, PartitionComputation(partial_manual_hlo, /*num_devices=*/4));
+  EXPECT_THAT(m2->entry_computation()->root_instruction(),
+              op::Reverse(op::Copy(op::Copy(op::Broadcast(_)))));
+}
+
+TEST_P(SpmdPartitioningTest, ReshardAfterCustomCallPartitionerLocalBroadcast) {
+  class LocalBroadcastPartitioner : public CustomCallPartitioner {
+   public:
+    absl::Status Partition(SpmdPartitioningVisitor* partitioner,
+                           HloInstruction* hlo) const override {
+      HloInstruction* in =
+          partitioner->GetPartitionedHlo(hlo->mutable_operand(0)).hlo();
+      SpmdBuilder* b = partitioner->builder();
+      HloInstruction* scalar = b->AddInstruction(
+          HloInstruction::CreateReshape(ShapeUtil::MakeShape(F32, {}), in));
+      HloInstruction* bcast = b->AddInstruction(HloInstruction::CreateBroadcast(
+          ShapeUtil::MakeShape(F32, {4}), scalar, {}));
+      bcast->set_sharding(hlo->operand(0)->sharding());
+      partitioner->SetPartitionedHlo(
+          hlo, PartitionedHlo(bcast, hlo->shape(),
+                              partitioner->MakePartitioningState())
+                   .Reshard(hlo->sharding()));
+      return absl::OkStatus();
+    }
+  };
+  constexpr absl::string_view kTarget = "test.local_broadcast_cp_elision";
+  if (GetCustomCallPartitioner(kTarget) == nullptr) {
+    RegisterCustomCallPartitioner(
+        kTarget, std::make_unique<LocalBroadcastPartitioner>());
+  }
+  absl::string_view hlo = R"(
+HloModule custom_part_bcast
+ENTRY entry {
+  p = f32[2] parameter(0), sharding={devices=[2]0,1}
+  cc = f32[8] custom-call(p), custom_call_target="test.local_broadcast_cp_elision", sharding={devices=[2]0,1}
+  ROOT out = f32[8] reverse(cc), dimensions={0}, sharding={devices=[2]0,1}
+})";
+  ASSERT_OK_AND_ASSIGN(auto module,
+                       PartitionComputation(hlo, /*num_devices=*/2));
+  EXPECT_THAT(module->entry_computation()->root_instruction(),
+              op::Reverse(op::Broadcast(_)));
+
+  absl::string_view rep_hlo = R"(
+HloModule custom_part_bcast_rep
+ENTRY entry {
+  p = f32[2] parameter(0), sharding={devices=[2]0,1}
+  ROOT cc = f32[8] custom-call(p), custom_call_target="test.local_broadcast_cp_elision", sharding={replicated}
+})";
+  ASSERT_OK_AND_ASSIGN(auto rep_module,
+                       PartitionComputation(rep_hlo, /*num_devices=*/2));
+  EXPECT_THAT(rep_module->entry_computation()->root_instruction(),
+              op::Broadcast(_));
+}
+
+TEST_P(SpmdPartitioningTest, ReshardAfterMaximalScalarBroadcast) {
+  absl::string_view maximal_hlo = R"(
+HloModule maximal_bcast
+ENTRY entry {
+  scalar = f32[] parameter(0), sharding={maximal device=0}
+  bcast = f32[4] broadcast(scalar), dimensions={}, sharding={maximal device=0}
+  ROOT out = f32[4] copy(bcast), sharding={replicated}
+})";
+  ASSERT_OK_AND_ASSIGN(auto module,
+                       PartitionComputation(maximal_hlo, /*num_devices=*/2));
+  EXPECT_THAT(module->entry_computation()->root_instruction(),
+              op::Copy(op::Broadcast(_)));
+}
+
 TEST_P(SpmdPartitioningTest,
        ConvolutionFilterIFOFPartitionedInputPartialReplicate) {
   absl::string_view hlo_string = R"(
