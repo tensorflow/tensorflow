@@ -16,7 +16,7 @@ limitations under the License.
 #ifndef XLA_STREAM_EXECUTOR_SYCL_SYCL_MATMUL_UTILS_H_
 #define XLA_STREAM_EXECUTOR_SYCL_SYCL_MATMUL_UTILS_H_
 
-#include "xla/service/gpu/matmul_utils.h"
+#include "xla/backends/gpu/libraries/cublas/gemm_config.h"
 #include "xla/stream_executor/device_address.h"
 #include "xla/stream_executor/sycl/onednn_util.h"
 #include "xla/xla_data.pb.h"

@@ -27,10 +27,11 @@ limitations under the License.
 #include "google/protobuf/text_format.h"
 #include "xla/autotuning.pb.h"
 #include "xla/backends/gpu/autotuner/triton/embed_default_configs.h"
-#include "xla/service/gpu/matmul_utils.h"
+#include "xla/backends/gpu/codegen/triton/triton_gemm_config.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/stream_executor/device_description.h"
 #include "xla/stream_executor/rocm/rocm_compute_capability.h"
+#include "tsl/platform/protobuf.h"
 
 namespace xla::gpu {
 namespace {

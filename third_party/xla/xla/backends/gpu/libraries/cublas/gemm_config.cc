@@ -13,7 +13,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "xla/service/gpu/matmul_utils.h"
+#include "xla/backends/gpu/libraries/cublas/gemm_config.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -25,35 +25,25 @@ limitations under the License.
 #include <vector>
 
 #include "absl/algorithm/container.h"
-#include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
-#include "absl/strings/str_cat.h"
+#include "absl/status/statusor.h"
 #include "absl/types/span.h"
-#include "xla/autotuning.pb.h"
-#include "xla/backends/gpu/hlo/transforms/dot_algorithm_rewriter.h"
 #include "xla/hlo/ir/hlo_instruction.h"
-#include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/primitive_util.h"
-#include "xla/service/algorithm_util.h"
 #include "xla/service/gpu/backend_configs.pb.h"
 #include "xla/service/matmul_indexing_utils.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
 #include "xla/status_macros.h"
 #include "xla/stream_executor/blas.h"
-#include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/stream_executor/device_address.h"
 #include "xla/stream_executor/device_description.h"
-#include "xla/stream_executor/engine_options.h"
 #include "xla/stream_executor/gpu/gpu_blas_lt.h"
-#include "xla/stream_executor/stream.h"
-#include "xla/stream_executor/stream_executor.h"
 #include "xla/tsl/platform/errors.h"
 #include "xla/tsl/platform/statusor.h"
-#include "xla/types.h"
 #include "xla/util.h"
 #include "xla/xla_data.pb.h"
 
@@ -408,15 +398,6 @@ absl::StatusOr<bool> CanFoldTransposeOperandIntoDot(const HloInstruction& dot,
 }
 
 namespace {
-
-bool IsTf32Allowed(PrecisionConfig::Algorithm algorithm,
-                   int64_t compute_precision) {
-  if (algorithm == PrecisionConfig::ALG_UNSET) {
-    return compute_precision <= 1;
-  }
-
-  return algorithm_util::HasTf32InputType(algorithm);
-}
 
 int64_t GetAlgorithm(const GemmBackendConfig& config) {
   if (config.algorithm_case() != GemmBackendConfig::ALGORITHM_NOT_SET) {
@@ -804,209 +785,6 @@ absl::StatusOr<GemmConfig::DescriptorsTuple> GemmConfig::GetMatrixDescriptors(
   return DescriptorsTuple{lhs_desc, rhs_desc, out_desc, must_swap_operands};
 }
 
-namespace {
-
-template <typename Scale, typename Input, typename Output>
-absl::Status DoGemmWithAlgorithm(const se::gpu::MatrixDescriptor& lhs,
-                                 const se::gpu::MatrixDescriptor& rhs,
-                                 const se::gpu::OutputMatrixDescriptor& output,
-                                 se::DeviceAddressBase workspace, Scale alpha,
-                                 Scale beta, se::Stream* stream,
-                                 PrecisionConfig::Algorithm precision_algorithm,
-                                 se::blas::AlgorithmType algorithm,
-                                 se::blas::ComputePrecision compute_precision,
-                                 const se::EngineOptions& engine_options,
-                                 se::blas::ProfileResult* profile_result,
-                                 se::blas::CallContext context) {
-  CHECK(output.transpose == se::blas::Transpose::kNoTranspose);
-  PrimitiveType lhs_type = primitive_util::NativeToPrimitiveType<Input>();
-  PrimitiveType output_type = primitive_util::NativeToPrimitiveType<Output>();
-  ABSL_ASSIGN_OR_RETURN(
-      se::blas::ComputationType computation_type,
-      se::gpu::GetBlasComputationType(
-          precision_algorithm, lhs_type, output_type, compute_precision,
-          stream->parent()->GetDeviceDescription().gpu_compute_capability()));
-  se::DeviceAddress<Output> output_data(output.data);
-
-  // Set a workspace for all Blas operations launched below.
-  auto* blas = stream->parent()->AsBlas();
-  if (blas == nullptr) {
-    return absl::InternalError("No Blas support for stream");
-  }
-
-  se::blas::BlasSupport::ScopedWorkspace scoped_workspace(blas, &workspace);
-
-  if (output.batch_size != 1) {
-    return blas->BlasGemmStridedBatchedWithAlgorithm(
-        stream, lhs.transpose, rhs.transpose, output.m, output.n, output.k,
-        alpha, lhs.cast<Input>(), lhs.leading_dim_stride, lhs.batch_stride,
-        rhs.cast<Input>(), rhs.leading_dim_stride, rhs.batch_stride, beta,
-        &output_data, output.leading_dim_stride, output.batch_stride,
-        output.batch_size, computation_type, algorithm, engine_options,
-        profile_result, context);
-  }
-  return blas->BlasGemmWithAlgorithm(
-      stream, lhs.transpose, rhs.transpose, output.m, output.n, output.k, alpha,
-      lhs.cast<Input>(), lhs.leading_dim_stride, rhs.cast<Input>(),
-      rhs.leading_dim_stride, beta, &output_data, output.leading_dim_stride,
-      computation_type, algorithm, engine_options, profile_result, context);
-}
-
-template <typename Scale, typename Input, typename Output>
-absl::Status DoGemm(const se::gpu::MatrixDescriptor& lhs,
-                    const se::gpu::MatrixDescriptor& rhs,
-                    const se::gpu::OutputMatrixDescriptor& output,
-                    se::DeviceAddressBase workspace, Scale alpha, Scale beta,
-                    se::Stream* stream,
-                    PrecisionConfig::Algorithm precision_algorithm,
-                    std::optional<se::blas::AlgorithmType> algorithm,
-                    se::blas::ComputePrecision compute_precision,
-                    const se::EngineOptions& engine_options,
-                    se::blas::ProfileResult* profile_result,
-                    se::blas::CallContext context) {
-  CHECK(output.transpose == se::blas::Transpose::kNoTranspose);
-  se::DeviceAddress<Output> output_data(output.data);
-  auto* blas = stream->parent()->AsBlas();
-  if (blas == nullptr) {
-    return absl::InternalError("No Blas support for stream");
-  }
-
-  if (algorithm) {
-    return DoGemmWithAlgorithm<Scale, Input, Output>(
-        lhs, rhs, output, workspace, alpha, beta, stream, precision_algorithm,
-        *algorithm, compute_precision, engine_options, profile_result, context);
-  }
-
-  // Set a workspace for all Blas operations launched below.
-  se::blas::BlasSupport::ScopedWorkspace scoped_workspace(blas, &workspace);
-
-  if (output.batch_size != 1) {
-    return blas->BlasGemmStridedBatched(
-        stream, lhs.transpose, rhs.transpose, output.m, output.n, output.k,
-        alpha, lhs.cast<Input>(), lhs.leading_dim_stride, lhs.batch_stride,
-        rhs.cast<Input>(), rhs.leading_dim_stride, rhs.batch_stride, beta,
-        &output_data, output.leading_dim_stride, output.batch_stride,
-        output.batch_size, engine_options, context);
-  }
-
-  return blas->BlasGemm(stream, lhs.transpose, rhs.transpose, output.m,
-                        output.n, output.k, alpha, lhs.cast<Input>(),
-                        lhs.leading_dim_stride, rhs.cast<Input>(),
-                        rhs.leading_dim_stride, beta, &output_data,
-                        output.leading_dim_stride, engine_options, context);
-}
-
-}  // namespace
-
-absl::Status RunGemm(const GemmConfig& config, se::DeviceAddressBase lhs_buffer,
-                     se::DeviceAddressBase rhs_buffer,
-                     se::DeviceAddressBase output_buffer,
-                     se::DeviceAddressBase workspace_buffer,
-                     bool deterministic_ops, se::Stream* stream,
-                     std::optional<se::blas::AlgorithmType> algorithm,
-                     se::blas::ProfileResult* profile_result) {
-  VLOG(2) << "Executing a GemmThunk";
-
-  ABSL_ASSIGN_OR_RETURN(
-      GemmConfig::DescriptorsTuple desc,
-      config.GetMatrixDescriptors(
-          lhs_buffer, rhs_buffer, output_buffer,
-          stream->parent()->GetDeviceDescription().gpu_compute_capability()));
-
-  se::EngineOptions engine_options{
-      deterministic_ops,
-      /*allow_tf32=*/
-      IsTf32Allowed(config.precision_algorithm, config.compute_precision),
-      /*require_command_buffer=*/false};
-
-  if (!algorithm) {
-    algorithm = config.algorithm;
-  }
-
-  se::blas::CallContext context = se::blas::CallContext::kNone;
-  if (config.grad_x) {
-    context = desc.operands_swapped ? se::blas::CallContext::kBackpropInput2
-                                    : se::blas::CallContext::kBackpropInput1;
-  }
-  if (config.grad_y) {
-    context = desc.operands_swapped ? se::blas::CallContext::kBackpropInput1
-                                    : se::blas::CallContext::kBackpropInput2;
-  }
-
-  std::tuple operand_types{config.lhs_layout.dtype, config.rhs_layout.dtype,
-                           config.output_layout.dtype};
-
-  // Skip degenerate gemm with memzero. In general this is not safe, because it
-  // will suppress NaN propagation, however cuBLAS internally has exactly the
-  // same optimization for compatibility with NETLIB implementation, so we are
-  // not making things worse (and cuBLAS optimization is incompatible with CUDA
-  // graphs, so we are making sure we do not trigger it).
-  if (config.alpha.real() == 0.0 && config.alpha.imag() == 0.0 &&
-      config.beta == 0.0) {
-    return stream->MemZero(&output_buffer, output_buffer.size());
-  }
-
-#define TYPED_GEMM(SCALENTYPE, ATYPE, BTYPE, CTYPE)                         \
-  if (operand_types == std::make_tuple(ATYPE, BTYPE, CTYPE)) {              \
-    using NativeScaleType =                                                 \
-        primitive_util::PrimitiveTypeToNative<SCALENTYPE>::type;            \
-    using NativeAType = primitive_util::PrimitiveTypeToNative<ATYPE>::type; \
-    using NativeCType = primitive_util::PrimitiveTypeToNative<CTYPE>::type; \
-    return DoGemm<NativeScaleType, NativeAType, NativeCType>(               \
-        desc.lhs, desc.rhs, desc.output, workspace_buffer,                  \
-        static_cast<NativeScaleType>(config.alpha.real()),                  \
-        static_cast<NativeScaleType>(config.beta), stream,                  \
-        config.precision_algorithm, algorithm, config.compute_precision,    \
-        engine_options, profile_result, context);                           \
-  }
-
-#define TYPED_GEMM_COMPLEX(SCALENTYPE, ATYPE, BTYPE, CTYPE)                 \
-  if (operand_types == std::make_tuple(ATYPE, BTYPE, CTYPE)) {              \
-    using NativeScaleType =                                                 \
-        primitive_util::PrimitiveTypeToNative<SCALENTYPE>::type;            \
-    using NativeAType = primitive_util::PrimitiveTypeToNative<ATYPE>::type; \
-    using NativeCType = primitive_util::PrimitiveTypeToNative<CTYPE>::type; \
-    return DoGemm<NativeScaleType, NativeAType, NativeCType>(               \
-        desc.lhs, desc.rhs, desc.output, workspace_buffer,                  \
-        static_cast<NativeScaleType>(config.alpha),                         \
-        static_cast<NativeScaleType>(config.beta), stream,                  \
-        config.precision_algorithm, algorithm, config.compute_precision,    \
-        engine_options, profile_result, context);                           \
-  }
-
-  if (config.output_layout.dtype == S32) {
-    if (!algorithm) {
-      algorithm = se::blas::kDefaultGemmAlgo;
-    }
-    // TODO(tdanyluk): Investigate why don't we use the actual precision (and
-    // algorithm) here? Why do we use the default?
-    return DoGemmWithAlgorithm<int32_t, int8_t, int32_t>(
-        desc.lhs, desc.rhs, desc.output, workspace_buffer,
-        static_cast<int32_t>(config.alpha.real()),
-        static_cast<int32_t>(config.beta), stream, PrecisionConfig::ALG_UNSET,
-        *algorithm, se::blas::kDefaultComputePrecision, engine_options,
-        profile_result, context);
-  }
-
-  TYPED_GEMM(F32, BF16, BF16, BF16)
-  TYPED_GEMM(F32, F16, F16, F16)
-  TYPED_GEMM(F32, S8, S8, F32)
-  TYPED_GEMM(F32, BF16, BF16, F32)
-  TYPED_GEMM(F32, F16, F16, F32)
-  TYPED_GEMM(F32, F32, F32, F32)
-  TYPED_GEMM(F64, F64, F64, F64)
-  TYPED_GEMM_COMPLEX(C64, C64, C64, C64)
-  TYPED_GEMM_COMPLEX(C128, C128, C128, C128)
-
-#undef TYPED_GEMM
-#undef TYPED_GEMM_COMPLEX
-  return Internal(
-      "Unexpected GEMM dtype: %s %s %s",
-      primitive_util::LowercasePrimitiveTypeName(config.lhs_layout.dtype),
-      primitive_util::LowercasePrimitiveTypeName(config.rhs_layout.dtype),
-      primitive_util::LowercasePrimitiveTypeName(config.output_layout.dtype));
-}  // namespace gpu
-
 namespace gpublas_lt {
 
 absl::StatusOr<bool> EpilogueAddsVectorBias(
@@ -1078,187 +856,6 @@ absl::StatusOr<se::gpu::BlasLt::Epilogue> AsBlasLtEpilogue(
 }
 
 }  // namespace gpublas_lt
-
-/*static*/ absl::StatusOr<TritonGemmConfig> TritonGemmConfig::FromProto(
-    const AutotuneResult::TritonGemmKey& proto) {
-  // Sanity check to avoid loading incomplete data.
-  TF_RET_CHECK(proto.block_m() > 0);
-  TF_RET_CHECK(proto.block_n() > 0);
-  TF_RET_CHECK(proto.block_k() > 0);
-  TF_RET_CHECK(proto.num_stages() > 0);
-  TF_RET_CHECK(proto.num_warps() > 0);
-  TF_RET_CHECK(proto.num_ctas() > 0);
-  TF_RET_CHECK(proto.waves_per_eu() >= 0);
-  // group_size == 0 in old protos (field absent) is treated as 1 (no reorder)
-  TF_RET_CHECK(proto.group_size() >= 0);
-  // Triton silently falls back to FMA on sizes with no MFMA, and skips its
-  // divisibility check on a forced size.
-  TF_RET_CHECK(proto.mfma_size() == 0 || proto.mfma_size() == 16)
-      << "mfma_size must be 0 or 16, got " << proto.mfma_size();
-  TF_RET_CHECK(proto.mfma_size() <= std::min(proto.block_m(), proto.block_n()))
-      << "mfma_size " << proto.mfma_size() << " exceeds the " << proto.block_m()
-      << "x" << proto.block_n() << " tile";
-  // kpack == 0 in old protos (field absent) is treated as 1.
-  TF_RET_CHECK(proto.kpack() >= 0 && proto.kpack() <= 2)
-      << "kpack must be 0, 1 or 2, got " << proto.kpack();
-
-  return TritonGemmConfig(
-      proto.block_m(), proto.block_n(), proto.block_k(), proto.num_stages(),
-      proto.num_warps(), proto.num_ctas(), proto.is_tma_allowed(),
-      proto.is_warp_specialization_allowed(), proto.waves_per_eu(),
-      /*group_size=*/std::max(static_cast<int64_t>(1), proto.group_size()),
-      proto.mfma_size(),
-      /*kpack=*/std::max(static_cast<int64_t>(1), proto.kpack()));
-}
-
-AutotuneResult::TritonGemmKey TritonGemmConfig::ToProto() const {
-  AutotuneResult::TritonGemmKey key;
-  key.set_block_m(block_m);
-  key.set_block_n(block_n);
-  key.set_block_k(block_k);
-  key.set_num_stages(num_stages);
-  key.set_num_warps(num_warps);
-  key.set_num_ctas(num_ctas);
-  key.set_is_tma_allowed(is_tma_allowed);
-  key.set_is_warp_specialization_allowed(is_warp_specialization_allowed);
-  key.set_waves_per_eu(waves_per_eu);
-  key.set_group_size(group_size);
-  key.set_mfma_size(mfma_size);
-  // Leave the default unset so non-ROCm and kpack-1 keys stay unchanged.
-  if (kpack != 1) {
-    key.set_kpack(kpack);
-  }
-  return key;
-}
-
-std::string TritonGemmConfig::ToString() const {
-  return absl::StrCat(
-      "{block_m:", block_m, ",block_n:", block_n, ",block_k:", block_k,
-      ",num_stages:", num_stages, ",num_warps:", num_warps,
-      ",num_ctas:", num_ctas, ",is_tma_allowed:", is_tma_allowed,
-      ",is_warp_specialization_allowed:", is_warp_specialization_allowed,
-      ",waves_per_eu:", waves_per_eu, ",group_size:", group_size,
-      ",mfma_size:", mfma_size, ",kpack:", kpack, "}");
-}
-
-absl::StatusOr<bool> IsMatrixMultiplicationTooSmallForRewriting(
-    const HloInstruction& dot, int64_t threshold) {
-  CHECK_EQ(dot.opcode(), HloOpcode::kDot);
-
-  const Shape& lhs_shape = dot.operand(0)->shape();
-  const Shape& rhs_shape = dot.operand(1)->shape();
-  const DotDimensionNumbers& dot_dims = dot.dot_dimension_numbers();
-
-  int64_t contracting_size = 1;
-  for (int64_t dim : dot_dims.lhs_contracting_dimensions()) {
-    contracting_size *= lhs_shape.dimensions(dim);
-  }
-
-  ABSL_ASSIGN_OR_RETURN(
-      std::vector<int64_t> lhs_non_contracting_dims,
-      GetNonContractingDims(lhs_shape, dot_dims.lhs_batch_dimensions(),
-                            dot_dims.lhs_contracting_dimensions()));
-  int64_t lhs_non_contracting_size = 1;
-  for (int64_t dim : lhs_non_contracting_dims) {
-    lhs_non_contracting_size *= lhs_shape.dimensions(dim);
-  }
-
-  ABSL_ASSIGN_OR_RETURN(
-      std::vector<int64_t> rhs_non_contracting_dims,
-      GetNonContractingDims(rhs_shape, dot_dims.rhs_batch_dimensions(),
-                            dot_dims.rhs_contracting_dimensions()));
-  int64_t rhs_non_contracting_size = 1;
-  for (int64_t dim : rhs_non_contracting_dims) {
-    rhs_non_contracting_size *= rhs_shape.dimensions(dim);
-  }
-
-  return (rhs_non_contracting_size + lhs_non_contracting_size) *
-             contracting_size <
-         threshold;
-}
-
-bool IsDotSupportedByClassicalEmitters(const HloInstruction& dot) {
-  if (!algorithm_util::IsSupportedByElementalDotEmitter(
-          dot.precision_config().algorithm())) {
-    return false;
-  }
-
-  // Let us be conservative and only throw float dots at the emitters.
-  switch (dot.shape().element_type()) {
-    case F16:
-    case F32:
-    case BF16:
-      return true;
-    default:
-      return false;
-  }
-}
-
-bool DotRequiresMinorContractingDims(
-    const HloInstruction& dot, const se::GpuComputeCapability& gpu_version) {
-  const PrimitiveType lhs = dot.operand(0)->shape().element_type();
-  const PrimitiveType rhs = dot.operand(1)->shape().element_type();
-  if (dot.shape().element_type() == S32 && lhs == S8 && rhs == S8) {
-    return true;
-  }
-  auto is_fp8 = [](PrimitiveType type) {
-    return type == F8E4M3FN || type == F8E5M2FNUZ;
-  };
-  const se::CudaComputeCapability* cc = gpu_version.cuda_compute_capability();
-  return is_fp8(lhs) && is_fp8(rhs) && !(cc && cc->IsBlackwell());
-}
-
-bool AreContractingDimsMinor(const Layout& layout,
-                             absl::Span<const int64_t> contracting_dims) {
-  return absl::c_all_of(layout.minor_to_major().first(contracting_dims.size()),
-                        [&](int64_t dim) {
-                          return absl::c_linear_search(contracting_dims, dim);
-                        });
-}
-
-PrimitiveType GetGemmAccumulatorType(const HloDotInstruction* dot) {
-  // Return the accumulator type if it is explicitly specified as dot algorithm.
-  auto accumulator_type = algorithm_util::GetDotAccumulatorType(
-      dot->precision_config().algorithm());
-  if (accumulator_type.ok()) {
-    return accumulator_type.value();
-  }
-
-  PrimitiveType shape_type = dot->shape().element_type();
-  // If the output type is a floating point type with less than or equal to 32
-  // bits, use f32 as the accumulator type.
-  if (primitive_util::IsFloatingPointType(shape_type) &&
-      primitive_util::BitWidth(shape_type) <= primitive_util::BitWidth(F32)) {
-    return F32;
-  }
-  return shape_type;
-}
-
-absl::StatusOr<HloInstruction*> MakeMultiplyForDotPrecisionAlgorithm(
-    HloInstruction* lhs, HloInstruction* rhs,
-    const PrecisionConfig::Algorithm& algorithm) {
-  switch (algorithm) {
-    case PrecisionConfig::ALG_DOT_BF16_BF16_F32:
-      return DotAlgorithmRewriter::MakeMultiplyForBF16BF16F32(lhs, rhs);
-    case PrecisionConfig::ALG_DOT_BF16_BF16_F32_X3:
-      return DotAlgorithmRewriter::MakeMultiplyForBF16BF16F32X3(lhs, rhs);
-    case PrecisionConfig::ALG_DOT_BF16_BF16_F32_X6:
-      return DotAlgorithmRewriter::MakeMultiplyForBF16BF16F32X6(lhs, rhs);
-    case PrecisionConfig::ALG_DOT_BF16_BF16_F32_X9:
-      return DotAlgorithmRewriter::MakeMultiplyForBF16BF16F32X9(lhs, rhs);
-    case PrecisionConfig::ALG_DOT_TF32_TF32_F32:
-      return DotAlgorithmRewriter::MakeMultiplyForTF32TF32F32(lhs, rhs);
-    case PrecisionConfig::ALG_DOT_TF32_TF32_F32_X3:
-      return DotAlgorithmRewriter::MakeMultiplyForTF32TF32F32X3(lhs, rhs);
-    case PrecisionConfig::ALG_DOT_F32_F32_F32:
-    case PrecisionConfig::ALG_UNSET:
-      return lhs->parent()->AddInstruction(HloInstruction::CreateBinary(
-          lhs->shape(), HloOpcode::kMultiply, lhs, rhs));
-    default:
-      return absl::InvalidArgumentError(
-          absl::StrCat("Unsupported dot precision algorithm: ", algorithm));
-  }
-}
 
 }  // namespace gpu
 }  // namespace xla

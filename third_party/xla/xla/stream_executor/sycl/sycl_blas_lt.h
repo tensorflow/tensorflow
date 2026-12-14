@@ -16,7 +16,7 @@ limitations under the License.
 #ifndef XLA_STREAM_EXECUTOR_SYCL_SYCL_BLAS_LT_H_
 #define XLA_STREAM_EXECUTOR_SYCL_SYCL_BLAS_LT_H_
 
-#include "xla/service/gpu/matmul_utils.h"
+#include "xla/backends/gpu/libraries/cublas/gemm_config.h"
 #include "xla/stream_executor/blas.h"
 #include "xla/stream_executor/gpu/gpu_blas_lt.h"
 #include "xla/stream_executor/stream_executor.h"

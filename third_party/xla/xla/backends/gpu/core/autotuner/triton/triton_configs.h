@@ -18,7 +18,7 @@ limitations under the License.
 
 #include <vector>
 
-#include "xla/service/gpu/matmul_utils.h"
+#include "xla/backends/gpu/codegen/triton/triton_gemm_config.h"
 #include "xla/stream_executor/device_description.h"
 
 namespace xla::gpu {

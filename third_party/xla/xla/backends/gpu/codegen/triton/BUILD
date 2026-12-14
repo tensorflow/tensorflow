@@ -182,9 +182,9 @@ cc_library(
         "//xla/backends/gpu/codegen/emitters/transforms:passes",
         "//xla/backends/gpu/codegen/triton/transforms:passes",
         "//xla/backends/gpu/codegen/triton/transforms:triton_xla_implement_extern_element_wise_pass",
+        "//xla/backends/gpu/libraries/cublas:gemm_config",
         "//xla/codegen/emitters/transforms:passes",
         "//xla/service:hlo_module_config",
-        "//xla/service/gpu:matmul_utils",
         "//xla/stream_executor:device_description",
         "//xla/stream_executor/cuda:cuda_compute_capability",
         "//xla/stream_executor/rocm:rocm_compute_capability",
@@ -524,6 +524,7 @@ cc_library(
     srcs = ["support_test_base.cc"],
     hdrs = ["support_test_base.h"],
     deps = [
+        ":triton_gemm_config",
         "//xla:shape_util",
         "//xla:xla_data_proto_cc",
         "//xla/hlo/ir:hlo",
@@ -531,7 +532,6 @@ cc_library(
         "//xla/hlo/utils:hlo_query",
         "//xla/service/gpu:backend_configs_cc",
         "//xla/service/gpu:ir_emission_utils",
-        "//xla/service/gpu:matmul_utils",
         "//xla/stream_executor:device_description",
         "//xla/tsl/platform:errors",
         "//xla/tsl/platform:statusor",
@@ -707,8 +707,8 @@ cc_library(
     srcs = ["tma_utils.cc"],
     hdrs = ["tma_utils.h"],
     deps = [
+        ":triton_gemm_config",
         "//xla/backends/gpu/codegen/triton/ir:triton_xla",
-        "//xla/service/gpu:matmul_utils",
         "//xla/stream_executor/gpu:tma_metadata",
         "//xla/tsl/platform:statusor",
         "@com_google_absl//absl/log:check",
@@ -876,5 +876,29 @@ xla_cc_test(
         "@com_google_googletest//:gtest_main",
         "@llvm-project//llvm:Support",
         "@llvm-project//mlir:IR",
+    ],
+)
+
+cc_library(
+    name = "triton_gemm_config",
+    srcs = ["triton_gemm_config.cc"],
+    hdrs = ["triton_gemm_config.h"],
+    deps = [
+        "//xla:autotuning_proto_cc",
+        "//xla:status_macros",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+    ],
+)
+
+xla_cc_test(
+    name = "triton_gemm_config_test",
+    srcs = ["triton_gemm_config_test.cc"],
+    deps = [
+        ":triton_gemm_config",
+        "//xla:autotuning_proto_cc",
+        "//xla/hlo/testlib:test",
+        "//xla/tsl/platform:statusor",
+        "@com_google_googletest//:gtest_main",
     ],
 )

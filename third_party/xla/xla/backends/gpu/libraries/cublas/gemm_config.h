@@ -13,35 +13,25 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#ifndef XLA_SERVICE_GPU_MATMUL_UTILS_H_
-#define XLA_SERVICE_GPU_MATMUL_UTILS_H_
+#ifndef XLA_BACKENDS_GPU_LIBRARIES_CUBLAS_GEMM_CONFIG_H_
+#define XLA_BACKENDS_GPU_LIBRARIES_CUBLAS_GEMM_CONFIG_H_
 
-#include <compare>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
-#include <string>
-#include <tuple>
 #include <utility>
 
-#include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/types/span.h"
-#include "xla/autotuning.pb.h"
 #include "xla/hlo/ir/hlo_instruction.h"
-#include "xla/hlo/ir/hlo_instructions.h"
-#include "xla/layout.h"
 #include "xla/service/gpu/backend_configs.pb.h"
 #include "xla/shape.h"
-#include "xla/stream_executor/blas.h"
 #include "xla/stream_executor/device_address.h"
 #include "xla/stream_executor/device_description.h"
 #include "xla/stream_executor/gpu/gpu_blas_lt.h"
-#include "xla/stream_executor/stream.h"
 #include "xla/xla_data.pb.h"
 
-namespace xla {
-namespace gpu {
+namespace xla::gpu {
 
 // Normalize shape to (batch, rows, columns) logical dimensions.
 absl::StatusOr<Shape> GetBatchRowColumnShape(
@@ -51,37 +41,6 @@ absl::StatusOr<Shape> GetBatchRowColumnShape(
 // GPU folding rule for the `TransposeFolding` pass.
 absl::StatusOr<bool> CanFoldTransposeOperandIntoDot(const HloInstruction& dot,
                                                     int64_t operand_idx);
-
-// Returns true if the sum of the sizes of the unbatched operand matrices
-// for the dot is smaller than the given threshold.
-absl::StatusOr<bool> IsMatrixMultiplicationTooSmallForRewriting(
-    const HloInstruction& dot, int64_t threshold);
-
-// Returns true if the backend can lower the dot. Currently the classical
-// emitters cannot handle some dots, e.g., i8[] x i8[] -> i32[] dots,
-// so we need to always use cuBLAS or Triton for those.
-bool IsDotSupportedByClassicalEmitters(const HloInstruction& dot);
-
-// Returns true if GEMMs require the contracting dimensions of both operands of
-// `dot` to be physically minor (s8 x s8 -> s32, and FP8 before Blackwell).
-bool DotRequiresMinorContractingDims(
-    const HloInstruction& dot, const se::GpuComputeCapability& gpu_version);
-
-// Returns true if the most minor physical dimensions of `layout` are exactly
-// `contracting_dims`.
-bool AreContractingDimsMinor(const Layout& layout,
-                             absl::Span<const int64_t> contracting_dims);
-
-// Returns the accumulator type for the given dot instruction (either extracted
-// from the dot algorithm or inferred from the output type).
-PrimitiveType GetGemmAccumulatorType(const HloDotInstruction* dot);
-
-// Makes algorithm specific set of instructions which would multiply lhs and rhs
-// like the dot with the given precision algorithm would. Useful e.g. rewriting
-// dot as multiply+reduce.
-absl::StatusOr<HloInstruction*> MakeMultiplyForDotPrecisionAlgorithm(
-    HloInstruction* lhs, HloInstruction* rhs,
-    const PrecisionConfig::Algorithm& algorithm);
 
 // extending plain MatrixLayout struct with creator functions
 struct MatrixLayout : public se::gpu::MatrixLayout {
@@ -200,18 +159,6 @@ struct GroupedGemmConfig : public se::gpu::GroupedGemmConfig {
       const se::GpuComputeCapability& gpu_version);
 };
 
-// Run the given GEMM instruction `gemm` subject to the configuration
-// in `gemm_config` and the passed buffers.
-//
-// If `algorithm` is provided, it overrides the one specified in `config`.
-absl::Status RunGemm(
-    const GemmConfig& config, se::DeviceAddressBase lhs_buffer,
-    se::DeviceAddressBase rhs_buffer, se::DeviceAddressBase output_buffer,
-    se::DeviceAddressBase workspace_buffer, bool deterministic_ops,
-    se::Stream* stream,
-    std::optional<se::blas::AlgorithmType> algorithm = std::nullopt,
-    se::blas::ProfileResult* profile_result = nullptr);
-
 namespace gpublas_lt {
 
 absl::StatusOr<bool> EpilogueAddsVectorBias(
@@ -224,87 +171,6 @@ absl::StatusOr<se::gpu::BlasLt::Epilogue> AsBlasLtEpilogue(
 
 }  // namespace gpublas_lt
 
-// We should use this in code instead of AutotuneResult::TritonGemmKey.
-// This has some advantages, for example it can be used in hashmaps.
-struct TritonGemmConfig {
-  constexpr TritonGemmConfig() = default;
-  constexpr TritonGemmConfig(int block_m, int block_n, int block_k,
-                             int num_stages, int num_warps, int num_ctas = 1,
-                             bool is_tma_allowed = false,
-                             bool is_warp_specialization_allowed = false,
-                             int waves_per_eu = 0, int group_size = 1,
-                             int mfma_size = 0, int kpack = 1)
-      : block_m(block_m),
-        block_n(block_n),
-        block_k(block_k),
-        num_stages(num_stages),
-        num_warps(num_warps),
-        num_ctas(num_ctas),
-        is_tma_allowed(is_tma_allowed),
-        is_warp_specialization_allowed(is_warp_specialization_allowed),
-        waves_per_eu(waves_per_eu),
-        group_size(group_size),
-        mfma_size(mfma_size),
-        kpack(kpack) {}
-  // LINT.IfChange
-  int block_m = 0;
-  int block_n = 0;
-  int block_k = 0;
-  int num_stages = 0;
-  int num_warps = 0;
-  // Number of blocks in a block cluster.
-  int num_ctas = 0;
-  // Allow/disallow TMA usage for all arguments of the kernel (where possible).
-  bool is_tma_allowed = false;
-  // Allow/disallow automatic warp specialization.
-  bool is_warp_specialization_allowed = false;
-  // Number of waves per execution unit (0 = no restriction).
-  int waves_per_eu = 0;
-  // Tile reordering group size for L2 locality (1 = no reordering).
-  // Only applicable to ragged-dot (group-GEMM) fusions.
-  int group_size = 1;
-  // AMD MFMA MN instruction size, 0 = auto or 16. Ignored on WMMA and on
-  // non-ROCm targets.
-  int mfma_size = 0;
-  // AMD MFMA K packing factor, 1 or 2. Ignored on WMMA, gfx950 and non-ROCm
-  // targets.
-  int kpack = 1;
-  // LINT.ThenChange(//tensorflow/compiler/xla/autotuning.proto)
+}  // namespace xla::gpu
 
-  // When adding new members, please update all methods, such as ToTuple,
-  // FromProto, ToProto, ToString, etc. Updating ToTuple is not enough.
-  // Please also add new members to AutotuneResult::TritonGemmKey in
-  // autotuning.proto. When the change is not backward compatible, kVersion has
-  // to be incremented in autotuner_util.cc and all the autotuning results
-  // stored in tests, repos, etc. will have to be updated.
-
- private:
-  auto ToTuple() const {
-    return std::make_tuple(block_m, block_n, block_k, num_stages, num_warps,
-                           num_ctas, is_tma_allowed,
-                           is_warp_specialization_allowed, waves_per_eu,
-                           group_size, mfma_size, kpack);
-  }
-
- public:
-  // Creates a TritonGemmConfig from the supplied proto, doing a simple sanity
-  // check.
-  static absl::StatusOr<TritonGemmConfig> FromProto(
-      const AutotuneResult::TritonGemmKey& proto);
-  AutotuneResult::TritonGemmKey ToProto() const;
-
-  std::string ToString() const;
-
-  std::strong_ordering operator<=>(const TritonGemmConfig& other) const =
-      default;
-
-  template <typename H>
-  friend H AbslHashValue(H h, const TritonGemmConfig& config) {
-    return H::combine(std::move(h), config.ToTuple());
-  }
-};
-
-}  // namespace gpu
-}  // namespace xla
-
-#endif  // XLA_SERVICE_GPU_MATMUL_UTILS_H_
+#endif  // XLA_BACKENDS_GPU_LIBRARIES_CUBLAS_GEMM_CONFIG_H_

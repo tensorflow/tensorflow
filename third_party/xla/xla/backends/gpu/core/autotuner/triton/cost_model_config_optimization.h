@@ -28,8 +28,8 @@ limitations under the License.
 #include "absl/time/time.h"
 #include "absl/types/span.h"
 #include "mlir/IR/MLIRContext.h"
+#include "xla/backends/gpu/codegen/triton/triton_gemm_config.h"
 #include "xla/hlo/ir/hlo_instructions.h"
-#include "xla/service/gpu/matmul_utils.h"
 #include "xla/stream_executor/device_description.h"
 #include "xla/xla.pb.h"
 

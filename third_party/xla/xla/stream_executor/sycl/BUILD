@@ -594,7 +594,7 @@ sycl_library(
         ":onemkl_util_headers",
         ":sycl_matmul_utils",
         ":sycl_platform_id",
-        "//xla/service/gpu:matmul_utils",
+        "//xla/backends/gpu/libraries/cublas:gemm_config",
         "//xla/stream_executor:blas",
         "//xla/stream_executor:device_address",
         "//xla/stream_executor:plugin_registry",
@@ -658,7 +658,7 @@ sycl_library(
     ],
     deps = [
         ":onemkl_util_headers",
-        "//xla/service/gpu:matmul_utils",
+        "//xla/backends/gpu/libraries/cublas:gemm_config",
         "//xla/stream_executor:stream_executor_h",
         "//xla/stream_executor/gpu:gpu_blas_lt",
         "@com_google_absl//absl/base",
@@ -789,7 +789,7 @@ sycl_library(
     deps = [
         ":onednn_util",
         "//xla:xla_data_proto_cc",
-        "//xla/service/gpu:matmul_utils",
+        "//xla/backends/gpu/libraries/cublas:gemm_config",
         "//xla/stream_executor:device_address",
         "//xla/tsl/platform:statusor",
         "@com_google_absl//absl/status",
