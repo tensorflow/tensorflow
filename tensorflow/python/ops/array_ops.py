@@ -981,7 +981,8 @@ def slice(input_, begin, size, name=None):
   perform slices, as it allows you to write `foo[3:7, :-2]` instead of
   `tf.slice(foo, [3, 0], [4, foo.get_shape()[1]-2])`.
 
-  `begin` is zero-based; `size` is one-based. If `size[i]` is -1,
+  `begin` is zero-based; `size` is a count of elements and may be zero, which
+  produces an empty slice along that dimension. If `size[i]` is -1,
   all remaining elements in dimension i are included in the
   slice. In other words, this is equivalent to setting:
 
