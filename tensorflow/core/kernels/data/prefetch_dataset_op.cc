@@ -250,10 +250,13 @@ class PrefetchDatasetOp::Dataset : public DatasetBase {
         // Wait until the next element in the buffer has been produced, or
         // we are shutting down or cancelled.
         int64_t wait_start_us = 0;
+        int64_t next_warning_deadline_us = 0;
         while (buffer_.empty() && !prefetch_thread_finished_ && !cancelled_ &&
                buffer_limit() != 0) {
           if (wait_start_us == 0) {
             wait_start_us = EnvTime::NowMicros();
+            next_warning_deadline_us =
+                wait_start_us + starvation_warning_threshold_us_;
           }
           if (legacy_autotune_) {
             auto_tuner_->RecordEmpty();
@@ -261,8 +264,10 @@ class PrefetchDatasetOp::Dataset : public DatasetBase {
           }
           RecordStop(ctx);
           if (starvation_warning_threshold_us_ > 0) {
+            int64_t remaining_us = std::max<int64_t>(
+                0, next_warning_deadline_us - EnvTime::NowMicros());
             std::cv_status status = cond_var_->wait_for(
-                l, std::chrono::microseconds(starvation_warning_threshold_us_));
+                l, std::chrono::microseconds(remaining_us));
             if (status == std::cv_status::timeout && buffer_.empty() &&
                 !prefetch_thread_finished_ && !cancelled_) {
               int64_t wait_time_us = EnvTime::NowMicros() - wait_start_us;
@@ -272,6 +277,8 @@ class PrefetchDatasetOp::Dataset : public DatasetBase {
                     << (wait_time_us / 1000000.0)
                     << " seconds for input because '" << dataset()->node_name()
                     << "' buffer was empty.";
+                next_warning_deadline_us =
+                    EnvTime::NowMicros() + starvation_warning_threshold_us_;
               }
             }
           } else {

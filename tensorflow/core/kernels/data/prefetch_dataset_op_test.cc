@@ -137,14 +137,26 @@ class EnvVarGuard {
       had_previous_value_ = true;
       previous_value_ = previous_value;
     }
+#if defined(_WIN32)
+    _putenv_s(name_, value);
+#else
     setenv(name_, value, /*overwrite=*/1);
+#endif
   }
 
   ~EnvVarGuard() {
     if (had_previous_value_) {
+#if defined(_WIN32)
+      _putenv_s(name_, previous_value_.c_str());
+#else
       setenv(name_, previous_value_.c_str(), /*overwrite=*/1);
+#endif
     } else {
+#if defined(_WIN32)
+      _putenv_s(name_, "");
+#else
       unsetenv(name_);
+#endif
     }
   }
 
@@ -447,6 +459,7 @@ TEST_F(PrefetchDatasetOpTest, CancelIterator) {
 }
 
 TEST_F(PrefetchDatasetOpTest, SlowConsumerDoesNotReportStarvation) {
+  EnvVarGuard threshold("TF_DATA_PREFETCH_STARVATION_THRESHOLD_US", "100000");
   auto dataset_params = PrefetchDatasetParams1();
   TF_ASSERT_OK(Initialize(dataset_params));
   std::vector<Tensor> next;
@@ -455,7 +468,7 @@ TEST_F(PrefetchDatasetOpTest, SlowConsumerDoesNotReportStarvation) {
       iterator_->GetNext(iterator_ctx_.get(), &next, &end_of_sequence));
 
   ::testing::internal::CaptureStderr();
-  Env::Default()->SleepForMicroseconds(11000000);
+  Env::Default()->SleepForMicroseconds(150000);
   absl::Status status =
       iterator_->GetNext(iterator_ctx_.get(), &next, &end_of_sequence);
   std::string logs = ::testing::internal::GetCapturedStderr();
