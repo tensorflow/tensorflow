@@ -982,7 +982,7 @@ TEST_P(ShardyXLATest, DeduplicateManualComputations) {
         }
 
       // Call 1: same manual_axes={"a"} and propagated sharding as Call 0 ->
-      // not deduplicated.
+      // deduplicated with Call 0.
       %g2l.1 = (f32[4,8]) custom-call(%p1), custom_call_target="xla.sdy.GlobalToLocalShape",
         frontend_attributes={
           xla.sdy.in_shardings="#sdy.sharding_per_value<[<@mesh, [{\"a\"}, {?}]>]>",
@@ -1049,34 +1049,30 @@ TEST_P(ShardyXLATest, DeduplicateManualComputations) {
   // CHECK-NEXT: ROOT %{{.*}} = f32[4,8] add({{.*}}), sharding={devices=[1,2,2]<=[2,2]T(1,0) last_tile_dims={manual}}
   //
   // CHECK: %[[BODY1:xla\.sdy\.inlinable_manual_computation_body[^ ]*]] (
-  // CHECK-NEXT: %{{.*}} = f32[4,8] parameter(0), sharding={devices=[1,2,2]<=[2,2]T(1,0) last_tile_dims={manual}}
-  // CHECK-NEXT: ROOT %{{.*}} = f32[4,8] add({{.*}}), sharding={devices=[1,2,2]<=[2,2]T(1,0) last_tile_dims={manual}}
-  //
-  // CHECK: %[[BODY2:xla\.sdy\.inlinable_manual_computation_body[^ ]*]] (
   // CHECK-NEXT: %{{.*}} = f32[4,8] parameter(0), sharding={devices=[1,1,2,2]<=[4] last_tile_dims={manual, replicated}}
   // CHECK-NEXT: ROOT %{{.*}} = f32[4,8] add({{.*}}), sharding={devices=[1,1,2,2]<=[4] last_tile_dims={manual, replicated}}
   //
-  // CHECK: %[[BODY3:xla\.sdy\.inlinable_manual_computation_body[^ ]*]] (
+  // CHECK: %[[BODY2:xla\.sdy\.inlinable_manual_computation_body[^ ]*]] (
   // CHECK-NEXT: %{{.*}} = f32[4,8] parameter(0), sharding={devices=[1,1,2,2]<=[2,2]T(1,0) last_tile_dims={manual, replicated}}
   // CHECK-NEXT: ROOT %{{.*}} = f32[4,8] add({{.*}}), sharding={devices=[1,1,2,2]<=[2,2]T(1,0) last_tile_dims={manual, replicated}}
   //
-  // CHECK: %[[BODY4:xla\.sdy\.inlinable_manual_computation_body[^ ]*]] (
+  // CHECK: %[[BODY3:xla\.sdy\.inlinable_manual_computation_body[^ ]*]] (
   // CHECK-NEXT: %{{.*}} = f32[4,8] parameter(0), sharding={devices=[1,2,2]<=[2,2]T(1,0) last_tile_dims={manual}}
   // CHECK-NEXT: ROOT %{{.*}} = f32[4,8] multiply({{.*}}), sharding={devices=[1,2,2]<=[2,2]T(1,0) last_tile_dims={manual}}
   //
   // CHECK-NOT: xla.sdy.inlinable_manual_computation_body
   // CHECK: ENTRY %main
   // CHECK: call({{.*}}), to_apply=%[[BODY0]]
+  // CHECK: call({{.*}}), to_apply=%[[BODY0]]
   // CHECK: call({{.*}}), to_apply=%[[BODY1]]
   // CHECK: call({{.*}}), to_apply=%[[BODY2]]
   // CHECK: call({{.*}}), to_apply=%[[BODY3]]
-  // CHECK: call({{.*}}), to_apply=%[[BODY4]]
 )";
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
                        ParseAndReturnVerifiedModule(hloString));
   runShardyWithSdyImport(module.get());
-  // Computations: 5 separate bodies (one per call) + ENTRY.
-  EXPECT_EQ(module->computation_count(), 6);
+  // Computations: 4 deduplicated bodies (Call 0 & 1 share one) + ENTRY.
+  EXPECT_EQ(module->computation_count(), 5);
   EXPECT_THAT(
       RunFileCheck(module->ToString(
                        HloPrintOptions{}.set_include_layout_in_shapes(false)),

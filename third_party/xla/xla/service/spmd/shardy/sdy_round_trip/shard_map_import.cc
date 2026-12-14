@@ -252,6 +252,8 @@ mlir::LogicalResult rewriteManualComputation(
   auto manualComputationOp =
       rewriter.replaceOpWithNewOp<sdy::ManualComputationOp>(
           callOp, resultTypes, operands, inShardings, outShardings, manualAxes);
+  manualComputationOp->setAttr(sdy::kOriginalFuncName,
+                               sdy::getOriginalFuncName(shmapBodyFunc));
   sdy::inlineRegionAndConvertTerminatorOp<sdy::ReturnOp>(
       shmapBodyFunc.getBody(), manualComputationOp.getRegion(), rewriter);
   if (localToGlobalShape) {

@@ -98,6 +98,22 @@ using sdy::TensorShardingPerValueAttr;
 using ManualComputationToParentManualAxes =
     llvm::SmallDenseMap<ManualComputationOp, SmallVector<AxisRefAttr>>;
 
+// Cache key for deduplicating exported manual computation functions that
+// originated from the same function and have matching manual axes, local
+// signature, and in/out shardings. Matches `UnflattenCallGraphPass`: if
+// propagation produced different interior shardings for the same boundary
+// contract (e.g., via differing user priorities or auto-partitioning), reusing
+// the first outlined body remains valid and trades those interior differences
+// for deduplication without O(body size) IR comparison.
+using ManualComputationKey = std::tuple<
+    StringAttr /*originalFuncName*/, ManualAxesAttr /*regionManualAxes*/,
+    mlir::FunctionType /*funcType*/, TensorShardingPerValueAttr /*inShardings*/,
+    TensorShardingPerValueAttr /*outShardings*/>;
+// Mapping from `ManualComputationKey` to the symbol name of the outlined
+// `FuncOp` created for that manual computation body.
+using ManualComputationCache =
+    llvm::SmallDenseMap<ManualComputationKey, StringAttr>;
+
 // Given an ManualComputationOp `op`, `op.getManualAxes()` is the local manual
 // axes. `parent` is the manual axes of its parent ManualComputationOp,
 // recursively. `region` is the concatenation of `parent` and
@@ -345,6 +361,32 @@ StringAttr outlineManualComputationBody(ManualComputationOp op,
   return funcName;
 }
 
+// Returns the symbol name of an existing outlined `FuncOp` matching `op` in
+// `manualCompCache`, or outlines `op`'s body into a new `FuncOp` and caches it
+// if `op` has an `sdy.original_func_name` attribute.
+StringAttr getOrOutlineManualComputationBody(
+    ManualComputationOp op, mlir::IRRewriter& rewriter,
+    mlir::SymbolTable& symbolTable, mlir::FunctionType funcType,
+    ArrayRef<AxisRefAttr> regionManualAxes, ManualAxesAttr regionManualAxesAttr,
+    MeshAttr mesh, ManualComputationCache& manualCompCache) {
+  auto originalFuncName = op->getAttrOfType<StringAttr>(sdy::kOriginalFuncName);
+  if (!originalFuncName) {
+    return outlineManualComputationBody(op, rewriter, symbolTable, funcType,
+                                        regionManualAxes, regionManualAxesAttr,
+                                        mesh);
+  }
+  ManualComputationKey cacheKey{originalFuncName, regionManualAxesAttr,
+                                funcType, op.getInShardings(),
+                                op.getOutShardings()};
+  auto [it, inserted] = manualCompCache.try_emplace(cacheKey);
+  if (inserted) {
+    it->second = outlineManualComputationBody(op, rewriter, symbolTable,
+                                              funcType, regionManualAxes,
+                                              regionManualAxesAttr, mesh);
+  }
+  return it->second;
+}
+
 // Converts `op` to the pattern that XLA recognizes.
 //
 // The pattern is:
@@ -362,7 +404,8 @@ StringAttr outlineManualComputationBody(ManualComputationOp op,
 void convertManualComputationOp(
     ManualComputationOp op,
     const ManualComputationToParentManualAxes& parentManualCompAxes,
-    mlir::SymbolTable& symbolTable, bool createHloShardingConstraints) {
+    mlir::SymbolTable& symbolTable, bool createHloShardingConstraints,
+    ManualComputationCache& manualCompCache) {
   MLIRContext* context = op.getContext();
   mlir::IRRewriter rewriter(op);
   TensorShardingAttr sharding = getFirstSharding(op);
@@ -417,9 +460,9 @@ void convertManualComputationOp(
   Operation* terminator = sdy::getBodyTerminator(op);
   mlir::FunctionType funcType = rewriter.getFunctionType(
       op.getBody().getArgumentTypes(), terminator->getOperandTypes());
-  StringAttr funcName = outlineManualComputationBody(
+  StringAttr funcName = getOrOutlineManualComputationBody(
       op, rewriter, symbolTable, funcType, manualAxes.region,
-      regionManualAxesAttr, mesh);
+      regionManualAxesAttr, mesh, manualCompCache);
 
   rewriter.setInsertionPointAfter(op);
   auto callOp = CallOp::create(rewriter, loc, funcType.getResults(), funcName,
@@ -503,9 +546,10 @@ class ShardMapExportPass
     // `ManualComputationOp`s. Inlining causes the walk order to change, which
     // invalidates the existing walk if it were a pre-order walk like the one
     // above.
+    ManualComputationCache manualCompCache;
     module->walk([&](ManualComputationOp op) {
       convertManualComputationOp(op, parentManualCompAxes, symbolTable,
-                                 createHloShardingConstraints);
+                                 createHloShardingConstraints, manualCompCache);
     });
   }
 

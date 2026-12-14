@@ -212,7 +212,7 @@ module @module_1 {
   // CHECK-SAME:        (%arg1: tensor<2x16xf32>) {
   // CHECK-NEXT:      %[[ADD:.*]] = stablehlo.add %arg1, %arg1 : tensor<2x16xf32>
   // CHECK-NEXT:      sdy.return %[[ADD]] : tensor<2x16xf32>
-  // CHECK-NEXT:    } : (tensor<8x16xf32>) -> tensor<8x16xf32>
+  // CHECK-NEXT:    } {sdy.original_func_name = "xla.sdy.manual_computation_body_hlo_v3"} : (tensor<8x16xf32>) -> tensor<8x16xf32>
   // CHECK-NEXT:    return %[[MAN_COMP]] : tensor<8x16xf32>
   // CHECK-NEXT:  }
   func.func @manual_computation_hlo_sharding_v3(%arg0: tensor<8x16xf32>) -> tensor<8x16xf32> {
