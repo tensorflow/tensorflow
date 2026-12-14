@@ -27,8 +27,9 @@ still work but will be removed in the future:
 --xla_autotune_cache_dir=your/directory
 ```
 
-Use and maintain a per-fusion autotune cache in the given directory. There will
-be one file per distinct fusion.
+Use and maintain a per-fusion autotune cache in the given directory. Autotune
+entries are batched into a single protobuf file per scope under
+`<device>/[<explicit_version>/]autotuner_cache.pb`.
 
 The main advantage of this approach is that you can use the same cache directory
 for multiple XLA runs (of different models) and your cache will grow with each

@@ -335,10 +335,12 @@ absl::Status RunAutotuning(const std::vector<std::string>& hlo_files,
                    CreateAutotunerEnvironment(debug_options));
 
   std::unique_ptr<AutotunerCacheInterface> autotuner_cache;
+  DirectoryStore* directory_store = nullptr;
   if (!cache_dir.empty()) {
     auto primary = std::make_unique<InMemoryStore>();
     auto secondary = std::make_unique<DirectoryStore>(std::string(cache_dir),
                                                       CacheMode::kReadWrite);
+    directory_store = secondary.get();
     KeyMatchingMode matching_mode =
         debug_options.xla_autotune_cache_require_strict_codegen_match()
             ? KeyMatchingMode::kStrict
@@ -385,6 +387,9 @@ absl::Status RunAutotuning(const std::vector<std::string>& hlo_files,
     combined_status.Update(InsertTuningResultsToCache(
         *results, autotuner_cache.get(),
         cache_dir.empty() ? nullptr : env.thread_pool.get()));
+    if (directory_store != nullptr) {
+      directory_store->Flush();
+    }
 
     env.compiler->ClearMlirContextPool();
     absl::Duration total_duration = absl::Now() - start_time;

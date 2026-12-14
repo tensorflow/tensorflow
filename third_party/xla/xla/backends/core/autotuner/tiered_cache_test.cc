@@ -37,12 +37,15 @@ limitations under the License.
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/stream_executor/device_description.h"
+#include "xla/tsl/platform/env.h"
 #include "xla/tsl/platform/test.h"
 #include "xla/tsl/testing/temporary_directory.h"
+#include "tsl/platform/path.h"
 
 namespace xla {
 namespace {
 
+using ::testing::ElementsAre;
 using MissReason = AutotunerCacheInterface::MissReason;
 
 const char* kHlo1 = R"(
@@ -223,9 +226,11 @@ TEST_F(TieredCacheTest, InsertWritesToAllTiers) {
   AutotuneCacheContext cache_ctx = CreateCacheContext("v1.0");
   AutotunerCacheInterface::Config config = CreateTestConfig();
 
-  std::unique_ptr<TieredCache> cache =
-      MakeTieredCache(cache_ctx, /*with_directory=*/true);
-  EXPECT_OK(cache->Insert(instr1, config));
+  {
+    std::unique_ptr<TieredCache> cache =
+        MakeTieredCache(cache_ctx, /*with_directory=*/true);
+    EXPECT_OK(cache->Insert(instr1, config));
+  }
 
   // In-memory tier populated.
   ASSERT_OK_AND_ASSIGN(std::vector<autotuner::AutotuneEntry> entries,
@@ -375,22 +380,26 @@ TEST_F(TieredCacheTest, WriteOnlySecondarySkipsLookupButAllowsInsert) {
   AutotunerCacheInterface::Config config = CreateTestConfig();
 
   // 1. Create a TieredCache where the secondary store is in kWriteOnly mode.
-  auto primary = std::make_unique<InMemoryStore>();
-  auto secondary =
-      std::make_unique<DirectoryStore>(cache_dir_, CacheMode::kWriteOnly);
-  TieredCache cache(cache_ctx, KeyMatchingMode::kLoose, std::move(primary),
-                    std::move(secondary));
+  {
+    auto primary = std::make_unique<InMemoryStore>();
+    auto secondary =
+        std::make_unique<DirectoryStore>(cache_dir_, CacheMode::kWriteOnly);
+    TieredCache cache(cache_ctx, KeyMatchingMode::kLoose, std::move(primary),
+                      std::move(secondary));
 
-  // 2. Insert an entry.
-  EXPECT_OK(cache.Insert(instr1, config));
+    // 2. Insert an entry.
+    EXPECT_OK(cache.Insert(instr1, config));
 
-  // 3. Clear the global in-memory store so lookup will fall back to secondary.
-  InMemoryStore::Clear();
+    // 3. Clear the global in-memory store so lookup will fall back to
+    // secondary.
+    InMemoryStore::Clear();
 
-  // 4. Lookup should miss (return std::nullopt) because secondary is WriteOnly.
-  EXPECT_FALSE(cache.Lookup(instr1).has_value());
-  EXPECT_EQ(cache.GetCacheStats().hits, 0);
-  EXPECT_EQ(cache.GetCacheStats().misses, 1);
+    // 4. Lookup should miss (return std::nullopt) because secondary is
+    // WriteOnly.
+    EXPECT_FALSE(cache.Lookup(instr1).has_value());
+    EXPECT_EQ(cache.GetCacheStats().hits, 0);
+    EXPECT_EQ(cache.GetCacheStats().misses, 1);
+  }
 
   // 5. Verify the entry was actually written to the directory store (by
   // creating a separate TieredCache with ReadWrite secondary store and looking
@@ -610,6 +619,55 @@ TEST_F(TieredCacheTest, VersionMismatchTakesPrecedenceOverReadError) {
   EXPECT_EQ(cache.GetCacheStats().miss_not_found, 0);
   EXPECT_EQ(cache.GetCacheStats().miss_version_mismatch, 1);
   EXPECT_EQ(cache.GetCacheStats().miss_read_error, 0);
+}
+
+TEST_F(TieredCacheTest, BatchesMultipleInstructionsIntoSingleCacheFile) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(R"(
+HloModule multi_instr
+ENTRY entry {
+  p0 = f32[10,10]{1,0} parameter(0)
+  p1 = f32[20,20]{1,0} parameter(1)
+  dot1 = f32[10,10]{1,0} dot(p0, p0), lhs_contracting_dims={1}, rhs_contracting_dims={0}
+  dot2 = f32[20,20]{1,0} dot(p1, p1), lhs_contracting_dims={1}, rhs_contracting_dims={0}
+  add = f32[10,10]{1,0} add(dot1, p0)
+  ROOT tuple = (f32[10,10]{1,0}, f32[20,20]{1,0}) tuple(add, dot2)
+}
+)"));
+  const HloInstruction* instr1 = FindInstruction(module.get(), "dot1");
+  const HloInstruction* instr2 = FindInstruction(module.get(), "dot2");
+  const HloInstruction* instr3 = FindInstruction(module.get(), "add");
+  AutotuneCacheContext cache_ctx = CreateCacheContext(/*explicit_version=*/"");
+  AutotunerCacheInterface::Config config = CreateTestConfig();
+
+  {
+    std::unique_ptr<TieredCache> cache =
+        MakeTieredCache(cache_ctx, /*with_directory=*/true);
+    EXPECT_OK(cache->Insert(instr1, config));
+    EXPECT_OK(cache->Insert(instr2, config));
+  }
+  {
+    std::unique_ptr<TieredCache> cache =
+        MakeTieredCache(cache_ctx, /*with_directory=*/true);
+    EXPECT_OK(cache->Insert(instr3, config));
+  }
+
+  std::vector<std::string> device_dirs;
+  ASSERT_OK(tsl::Env::Default()->GetChildren(cache_dir_, &device_dirs));
+  EXPECT_THAT(device_dirs, ElementsAre(cache_ctx.device()));
+  std::vector<std::string> cache_files;
+  ASSERT_OK(tsl::Env::Default()->GetChildren(
+      tsl::io::JoinPath(cache_dir_, cache_ctx.device()), &cache_files));
+  EXPECT_THAT(cache_files, ElementsAre("autotuner_cache.pb"));
+
+  InMemoryStore::Clear();
+  std::unique_ptr<TieredCache> fresh_cache =
+      MakeTieredCache(cache_ctx, /*with_directory=*/true);
+  EXPECT_TRUE(fresh_cache->Lookup(instr1).has_value());
+  EXPECT_TRUE(fresh_cache->Lookup(instr2).has_value());
+  EXPECT_TRUE(fresh_cache->Lookup(instr3).has_value());
+  EXPECT_EQ(fresh_cache->GetCacheStats().in_memory_hits, 0);
+  EXPECT_EQ(fresh_cache->GetCacheStats().hits, 3);
 }
 
 }  // namespace
