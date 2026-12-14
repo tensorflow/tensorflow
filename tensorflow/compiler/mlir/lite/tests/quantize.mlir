@@ -668,3 +668,20 @@ func.func @QuantizeDynamicUpdateSlice(%arg0: tensor<1x2x128x8x!quant.uniform<i8:
 // CHECK-NOT: tfl.quantize
 // CHECK: return %[[dus]]
 }
+
+// -----
+
+// CHECK-LABEL: QuantizeConcatenationQI16
+func.func @QuantizeConcatenationQI16(%arg0: tensor<1x2x!quant.uniform<i16:f32, 0.5>>, %arg1: tensor<1x2x!quant.uniform<i16:f32, 0.5>>) -> tensor<2x2x!quant.uniform<i16:f32, 0.5>> {
+  %0 = "tfl.dequantize"(%arg0) : (tensor<1x2x!quant.uniform<i16:f32, 0.5>>) -> tensor<1x2xf32>
+  %1 = "tfl.dequantize"(%arg1) : (tensor<1x2x!quant.uniform<i16:f32, 0.5>>) -> tensor<1x2xf32>
+  %2 = "tfl.concatenation"(%0, %1) {axis = 0 : i32, fused_activation_function = "NONE"} : (tensor<1x2xf32>, tensor<1x2xf32>) -> tensor<2x2xf32>
+  %3 = "tfl.quantize"(%2) {qtype = tensor<2x2x!quant.uniform<i16:f32, 0.5>>} : (tensor<2x2xf32>) -> tensor<2x2x!quant.uniform<i16:f32, 0.5>>
+  func.return %3 : tensor<2x2x!quant.uniform<i16:f32, 0.5>>
+
+// CHECK-NOT: tfl.dequantize
+// CHECK: %[[concat:.*]] = "tfl.concatenation"(%arg0, %arg1)
+// CHECK-SAME: (tensor<1x2x!quant.uniform<i16:f32, 5.000000e-01>>, tensor<1x2x!quant.uniform<i16:f32, 5.000000e-01>>) -> tensor<2x2x!quant.uniform<i16:f32, 5.000000e-01>>
+// CHECK-NOT: tfl.quantize
+// CHECK: return %[[concat]]
+}

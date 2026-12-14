@@ -1764,6 +1764,14 @@ func.func @testConcatQuantized(%arg0: tensor<1x2x!quant.uniform<i8:f32, 0.1:128>
 
 // -----
 
+func.func @testConcatQuantizedQI16(%arg0: tensor<1x2x!quant.uniform<i16:f32, 0.1>>, %arg1: tensor<1x2x!quant.uniform<i16:f32, 0.1>>) -> tensor<2x2x!quant.uniform<i16:f32, 0.1>> {
+  // CHECK: "tfl.concatenation"(%arg0, %arg1) <{axis = 0 : i32, fused_activation_function = "NONE"}>
+  %0 = "tfl.concatenation"(%arg0, %arg1) {axis = 0 : i32, fused_activation_function = "NONE"} : (tensor<1x2x!quant.uniform<i16:f32, 0.1>>, tensor<1x2x!quant.uniform<i16:f32, 0.1>>) -> tensor<2x2x!quant.uniform<i16:f32, 0.1>>
+  func.return %0 : tensor<2x2x!quant.uniform<i16:f32, 0.1>>
+}
+
+// -----
+
 func.func @testConcatInvalidOutputElementalType(%arg0: tensor<2xi32>, %arg1: tensor<2xi32>) -> tensor<?xf32> {
   // expected-error @+1 {{'tfl.concatenation' op failed to verify that values and output must have same element type}}
   %0 = "tfl.concatenation"(%arg0, %arg1) {axis = 0 : i32, fused_activation_function = "NONE"} : (tensor<2xi32>, tensor<2xi32>) -> tensor<?xf32>
@@ -1824,6 +1832,14 @@ func.func @testConcatInvalidScales(%arg0: tensor<*x!quant.uniform<i8:f32, 1.0>>,
   // expected-error @+1 {{'tfl.concatenation' op quantization parameters violate the same scale constraint: !quant.uniform<i8:f32, 1.000000e+00> vs. !quant.uniform<i8:f32, 2.000000e+00>}}
   %0 = "tfl.concatenation"(%arg0, %arg1) {axis = 3 : i32, fused_activation_function = "NONE"} : (tensor<*x!quant.uniform<i8:f32, 1.0>>, tensor<*x!quant.uniform<i8:f32, 2.0>>) -> tensor<*x!quant.uniform<i8:f32, 1.0>>
   func.return %0 : tensor<*x!quant.uniform<i8:f32, 1.0>>
+}
+
+// -----
+
+func.func @testConcatInvalidScalesQI16(%arg0: tensor<*x!quant.uniform<i16:f32, 1.0>>, %arg1: tensor<*x!quant.uniform<i16:f32, 2.0>>) -> tensor<*x!quant.uniform<i16:f32, 1.0>> {
+  // expected-error @+1 {{'tfl.concatenation' op quantization parameters violate the same scale constraint: !quant.uniform<i16:f32, 1.000000e+00> vs. !quant.uniform<i16:f32, 2.000000e+00>}}
+  %0 = "tfl.concatenation"(%arg0, %arg1) {axis = 3 : i32, fused_activation_function = "NONE"} : (tensor<*x!quant.uniform<i16:f32, 1.0>>, tensor<*x!quant.uniform<i16:f32, 2.0>>) -> tensor<*x!quant.uniform<i16:f32, 1.0>>
+  func.return %0 : tensor<*x!quant.uniform<i16:f32, 1.0>>
 }
 
 // -----
