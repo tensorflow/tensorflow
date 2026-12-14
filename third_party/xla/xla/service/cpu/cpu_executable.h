@@ -41,7 +41,6 @@ limitations under the License.
 #include "xla/service/custom_call_status.h"
 #include "xla/service/executable.h"
 #include "xla/service/hlo.pb.h"
-#include "xla/service/hlo_execution_profile.h"
 #include "xla/service/hlo_module_executable.h"
 #include "xla/service/hlo_profile_printer_data.pb.h"
 #include "xla/service/hlo_value.h"

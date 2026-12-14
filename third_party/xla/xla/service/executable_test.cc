@@ -26,7 +26,6 @@ limitations under the License.
 #include "absl/status/statusor.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
-#include "xla/service/hlo_execution_profile.h"
 #include "xla/service/hlo_module_executable.h"
 #include "xla/service/service_executable_run_options.h"
 #include "tsl/platform/env.h"

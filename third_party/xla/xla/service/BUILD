@@ -884,7 +884,6 @@ cc_library(
         ":dynamic_dimension_inference",
         ":executable",
         ":execution_tracker",
-        ":hlo_execution_profile",
         ":hlo_module_config",
         ":hlo_module_util",
         ":hlo_proto_cc",
@@ -1237,7 +1236,6 @@ xla_cc_test(
     srcs = ["executable_test.cc"],
     deps = [
         ":executable",
-        ":hlo_execution_profile",
         ":hlo_module_executable",
         "//xla/hlo/ir:hlo",
         "//xla/hlo/testlib:hlo_hardware_independent_test_base",
@@ -2242,23 +2240,6 @@ xla_cc_test(
 )
 
 cc_library(
-    name = "human_readable_profile_builder",
-    srcs = ["human_readable_profile_builder.cc"],
-    hdrs = ["human_readable_profile_builder.h"],
-    deps = [
-        "//xla:metric_table_report",
-        "//xla:types",
-        "//xla:util",
-        "@com_google_absl//absl/algorithm:container",
-        "@com_google_absl//absl/log",
-        "@com_google_absl//absl/strings",
-        "@com_google_absl//absl/strings:str_format",
-        "@tsl//tsl/platform:logging",
-        "@tsl//tsl/platform:numbers",
-    ],
-)
-
-cc_library(
     name = "generic_transfer_manager",
     srcs = ["generic_transfer_manager.cc"],
     hdrs = ["generic_transfer_manager.h"],
@@ -2370,42 +2351,6 @@ xla_cc_test(
         "@com_google_absl//absl/types:span",
         "@com_google_benchmark//:benchmark",
         "@com_google_googletest//:gtest",
-    ],
-)
-
-cc_library(
-    name = "hlo_execution_profile",
-    srcs = ["hlo_execution_profile.cc"],
-    hdrs = ["hlo_execution_profile.h"],
-    deps = [
-        ":hlo_cost_analysis",
-        ":hlo_execution_profile_data_cc",
-        ":hlo_profile_printer",
-        ":human_readable_profile_builder",
-        "//xla:types",
-        "//xla:util",
-        "//xla/hlo/ir:hlo",
-        "@com_google_absl//absl/algorithm:container",
-        "@com_google_absl//absl/container:flat_hash_map",
-    ],
-)
-
-xla_test(
-    name = "hlo_execution_profile_test",
-    srcs = ["hlo_execution_profile_test.cc"],
-    backends = ["cpu"] + GPU_DEFAULT_BACKENDS,
-    tags = [
-        "no_mac_arm64",
-        "nofixdeps",
-    ],
-    deps = [
-        ":hlo_cost_analysis",
-        ":hlo_execution_profile",
-        "//xla/tests:hlo_pjrt_test_base",
-        "//xla/tests:xla_test_backend_predicates",
-        "//xla/tsl/platform:test_main",
-        "@com_google_absl//absl/strings",
-        "@tsl//tsl/platform:platform_port",
     ],
 )
 
@@ -3132,19 +3077,6 @@ xla_cc_test(
         "@com_google_protobuf//:protobuf_lite",
         "@tsl//tsl/platform:fingerprint",
         "@tsl//tsl/platform:path",
-    ],
-)
-
-cc_library(
-    name = "hlo_profile_printer",
-    srcs = ["hlo_profile_printer.cc"],
-    hdrs = ["hlo_profile_printer.h"],
-    deps = [
-        ":hlo_profile_printer_data_cc",
-        ":human_readable_profile_builder",
-        "//xla:types",
-        "@com_google_absl//absl/algorithm:container",
-        "@com_google_absl//absl/strings",
     ],
 )
 

@@ -196,7 +196,6 @@ cc_library(
         "//xla/service:cpu_plugin",
         "//xla/service:dynamic_dimension_inference",
         "//xla/service:executable",
-        "//xla/service:hlo_execution_profile",
         "//xla/service:hlo_graph_dumper",
         "//xla/service:hlo_module_config",
         "//xla/service:hlo_profile_printer_data_cc",

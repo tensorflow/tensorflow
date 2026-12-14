@@ -137,7 +137,6 @@ cc_library(
         "//xla/service:dynamic_dimension_inference",
         "//xla/service:executable",
         "//xla/service:hlo_cost_analysis",
-        "//xla/service:hlo_execution_profile",
         "//xla/service:hlo_module_config",
         "//xla/service:shaped_buffer",
         "//xla/stream_executor:stream_executor_h",
