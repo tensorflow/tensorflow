@@ -163,6 +163,121 @@ TEST(ComparisonsTest, EqualInt16) {
   EXPECT_THAT(model.GetOutputShape(), ElementsAre(1, 1, 1, 4));
 }
 
+TEST(ComparisonsTest, UnquantizedUInt8) {
+  struct TestCase {
+    BuiltinOperator op;
+    std::initializer_list<uint8_t> lhs;
+    std::initializer_list<uint8_t> rhs;
+    std::vector<bool> expected;
+  };
+  const std::vector<TestCase> cases = {
+      {BuiltinOperator_EQUAL,
+       {0, 9, 7, 255},
+       {1, 2, 7, 255},
+       {false, false, true, true}},
+      {BuiltinOperator_NOT_EQUAL,
+       {0, 9, 7, 255},
+       {1, 2, 7, 255},
+       {true, true, false, false}},
+      {BuiltinOperator_LESS,
+       {0, 200, 7, 255},
+       {1, 100, 7, 255},
+       {true, false, false, false}},
+      {BuiltinOperator_LESS_EQUAL,
+       {0, 200, 7, 255},
+       {1, 100, 7, 255},
+       {true, false, true, true}},
+      {BuiltinOperator_GREATER,
+       {0, 200, 7, 255},
+       {1, 100, 7, 255},
+       {false, true, false, false}},
+      {BuiltinOperator_GREATER_EQUAL,
+       {0, 200, 7, 255},
+       {1, 100, 7, 255},
+       {false, true, true, true}},
+  };
+  for (const auto& tc : cases) {
+    SCOPED_TRACE(EnumNameBuiltinOperator(tc.op));
+    ComparisonOpModel model({1, 1, 1, 4}, {1, 1, 1, 4}, TensorType_UINT8,
+                            tc.op);
+    model.PopulateTensor<uint8_t>(model.input1(), tc.lhs);
+    model.PopulateTensor<uint8_t>(model.input2(), tc.rhs);
+    ASSERT_EQ(model.Invoke(), kTfLiteOk);
+    EXPECT_EQ(model.GetOutput(), tc.expected);
+    EXPECT_THAT(model.GetOutputShape(), ElementsAre(1, 1, 1, 4));
+  }
+}
+
+TEST(ComparisonsTest, UnquantizedUInt8Broadcast) {
+  struct TestCase {
+    BuiltinOperator op;
+    std::vector<bool> expected;
+  };
+  const std::vector<TestCase> cases = {
+      {BuiltinOperator_EQUAL, {false, true, false, true}},
+      {BuiltinOperator_NOT_EQUAL, {true, false, true, false}},
+      {BuiltinOperator_LESS, {true, false, false, false}},
+      {BuiltinOperator_LESS_EQUAL, {true, true, false, true}},
+      {BuiltinOperator_GREATER, {false, false, true, false}},
+      {BuiltinOperator_GREATER_EQUAL, {false, true, true, true}},
+  };
+  for (const auto& tc : cases) {
+    SCOPED_TRACE(EnumNameBuiltinOperator(tc.op));
+    ComparisonOpModel model({1, 1, 1, 4}, {1}, TensorType_UINT8, tc.op);
+    model.PopulateTensor<uint8_t>(model.input1(), {0, 7, 255, 7});
+    model.PopulateTensor<uint8_t>(model.input2(), {7});
+    ASSERT_EQ(model.Invoke(), kTfLiteOk);
+    EXPECT_EQ(model.GetOutput(), tc.expected);
+    EXPECT_THAT(model.GetOutputShape(), ElementsAre(1, 1, 1, 4));
+  }
+}
+
+TEST(ComparisonsTest, UnquantizedInt8) {
+  struct TestCase {
+    BuiltinOperator op;
+    std::vector<bool> expected;
+  };
+  const std::vector<TestCase> cases = {
+      {BuiltinOperator_EQUAL, {true, false, false, false}},
+      {BuiltinOperator_NOT_EQUAL, {false, true, true, true}},
+      {BuiltinOperator_LESS, {false, true, false, false}},
+      {BuiltinOperator_LESS_EQUAL, {true, true, false, false}},
+      {BuiltinOperator_GREATER, {false, false, true, true}},
+      {BuiltinOperator_GREATER_EQUAL, {true, false, true, true}},
+  };
+  for (const auto& tc : cases) {
+    SCOPED_TRACE(EnumNameBuiltinOperator(tc.op));
+    ComparisonOpModel model({1, 1, 1, 4}, {1, 1, 1, 4}, TensorType_INT8, tc.op);
+    model.PopulateTensor<int8_t>(model.input1(), {-128, -1, 0, 127});
+    model.PopulateTensor<int8_t>(model.input2(), {-128, 1, -1, 100});
+    ASSERT_EQ(model.Invoke(), kTfLiteOk);
+    EXPECT_EQ(model.GetOutput(), tc.expected);
+    EXPECT_THAT(model.GetOutputShape(), ElementsAre(1, 1, 1, 4));
+
+    ComparisonOpModel bcast({1, 1, 1, 4}, {1}, TensorType_INT8, tc.op);
+    bcast.PopulateTensor<int8_t>(bcast.input1(), {-128, -1, 0, 127});
+    bcast.PopulateTensor<int8_t>(bcast.input2(), {0});
+    ASSERT_EQ(bcast.Invoke(), kTfLiteOk);
+    EXPECT_THAT(bcast.GetOutputShape(), ElementsAre(1, 1, 1, 4));
+  }
+}
+
+TEST(ComparisonsTest, RejectsMixedQuantizedAndUnquantizedInputs) {
+  for (TensorType type :
+       {TensorType_UINT8, TensorType_INT8, TensorType_INT16}) {
+    SCOPED_TRACE(EnumNameTensorType(type));
+    ComparisonOpModel model({type,
+                             {1, 4},
+                             /*min=*/0.0f,
+                             /*max=*/0.0f,
+                             /*scale=*/0.5f,
+                             /*zero_point=*/0},
+                            {type, {1, 4}}, type, BuiltinOperator_EQUAL,
+                            /*allocate=*/false);
+    EXPECT_EQ(model.AllocateTensors(), kTfLiteError);
+  }
+}
+
 TEST(ComparisonsTest, EqualString) {
   if (SingleOpModel::GetForceUseNnapi()) {
     return;
