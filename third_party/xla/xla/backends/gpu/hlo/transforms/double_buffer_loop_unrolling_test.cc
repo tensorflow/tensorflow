@@ -20,6 +20,7 @@ limitations under the License.
 #include <memory>
 #include <optional>
 #include <set>
+#include <string>
 #include <vector>
 
 #include <gmock/gmock.h>
@@ -27,6 +28,8 @@ limitations under the License.
 #include "absl/container/flat_hash_set.h"
 #include "absl/log/log.h"
 #include "absl/status/status_matchers.h"
+#include "absl/strings/str_cat.h"
+#include "absl/strings/str_replace.h"
 #include "absl/strings/string_view.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
@@ -46,6 +49,7 @@ namespace xla {
 namespace gpu {
 namespace {
 
+using ::testing::UnorderedElementsAre;
 using ::tsl::proto_testing::EqualsProto;
 
 int64_t CountInstructions(HloComputation& computation, HloOpcode opcode) {
@@ -2346,6 +2350,144 @@ ENTRY main {
   // Outer loop should not be unrolled, the inner while count should be still
   // be 1.
   EXPECT_EQ(num_inner_whiles, 1);
+}
+
+std::string MakeAsyncCollectiveWhileHlo(int64_t trip_count,
+                                        std::optional<int64_t> channel_id) {
+  constexpr absl::string_view kModuleTemplate = R"hlo(
+HloModule async_collective_unroll
+
+ar_add {
+  lhs = f32[] parameter(0)
+  rhs = f32[] parameter(1)
+  ROOT add = f32[] add(lhs, rhs)
+}
+
+async_all_reduce {
+  p0 = f32[] parameter(0)
+  ROOT ar = f32[] all-reduce(p0),$CHANNEL_ID replica_groups={{0}}, to_apply=ar_add
+}
+
+condition {
+  input_tuple = (f32[], s32[]) parameter(0)
+  cond = s32[] get-tuple-element(input_tuple), index=1
+  trip_count = s32[] constant($TRIP_COUNT)
+  ROOT done = pred[] compare(cond, trip_count), direction=LT
+}
+
+body {
+  input_tuple = (f32[], s32[]) parameter(0)
+  param_0 = f32[] get-tuple-element(input_tuple), index=0
+  cond = s32[] get-tuple-element(input_tuple), index=1
+  ar_start = ((f32[]), f32[], u32[]) async-start(param_0), calls=async_all_reduce
+  ar_done = f32[] async-done(ar_start), calls=async_all_reduce
+  one = s32[] constant(1)
+  cond_plus_1 = s32[] add(cond, one)
+  ROOT output_tuple = (f32[], s32[]) tuple(ar_done, cond_plus_1)
+}
+
+ENTRY main {
+  param_0 = f32[] parameter(0)
+  c0 = s32[] constant(0)
+  tuple = (f32[], s32[]) tuple(param_0, c0)
+  ROOT while = (f32[], s32[]) while(tuple), condition=condition, body=body,
+      backend_config={"known_trip_count":{"n":"$TRIP_COUNT"},
+                      "known_induction_variable":{"tuple_index":"1"}}
+}
+)hlo";
+  std::string channel_attr =
+      channel_id.has_value() ? absl::StrCat(" channel_id=", *channel_id, ",")
+                             : "";
+  return absl::StrReplaceAll(kModuleTemplate,
+                             {{"$TRIP_COUNT", absl::StrCat(trip_count)},
+                              {"$CHANNEL_ID", channel_attr}});
+}
+
+struct AsyncCollectiveStats {
+  std::vector<std::optional<int64_t>> channel_ids;
+  int64_t async_done_count = 0;
+};
+
+AsyncCollectiveStats CollectAsyncStartChannelIds(const HloModule& module) {
+  AsyncCollectiveStats stats;
+  for (const HloComputation* comp : module.MakeNonfusionComputations()) {
+    for (const HloInstruction* instr : comp->instructions()) {
+      if (instr->opcode() == HloOpcode::kAsyncStart) {
+        const HloInstruction* wrapped = instr->async_wrapped_instruction();
+        EXPECT_NE(wrapped, nullptr);
+        if (wrapped != nullptr) {
+          stats.channel_ids.push_back(wrapped->channel_id());
+        }
+      } else if (instr->opcode() == HloOpcode::kAsyncDone) {
+        ++stats.async_done_count;
+        EXPECT_NE(instr->async_chain_start(), nullptr);
+      }
+    }
+  }
+  return stats;
+}
+
+TEST_F(GpuLoopDoubleBufferTransformerTest,
+       DoubleBufferingUnrollAsyncCollectiveWithChannelId) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(MakeAsyncCollectiveWhileHlo(
+                           /*trip_count=*/5, /*channel_id=*/8)));
+  DoubleBufferLoopUnrolling double_buffer(
+      DoubleBufferLoopUnrolling::UnrollStrategy::kDoubleBuffer);
+  EXPECT_THAT(double_buffer.Run(module.get()),
+              absl_testing::IsOkAndHolds(true));
+  EXPECT_THAT(verifier().Run(module.get()), absl_testing::IsOk());
+  // 1 peeled iteration in ENTRY + 2 iterations in the double-buffered body.
+  AsyncCollectiveStats stats = CollectAsyncStartChannelIds(*module);
+  EXPECT_THAT(stats.channel_ids, UnorderedElementsAre(8, 9, 10));
+  EXPECT_EQ(stats.async_done_count, 3);
+}
+
+TEST_F(GpuLoopDoubleBufferTransformerTest,
+       FullyUnrollAsyncCollectiveWithChannelId) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(MakeAsyncCollectiveWhileHlo(
+                           /*trip_count=*/3, /*channel_id=*/8)));
+  DoubleBufferLoopUnrolling double_buffer(
+      DoubleBufferLoopUnrolling::UnrollStrategy::kFullUnroll);
+  EXPECT_THAT(double_buffer.Run(module.get()),
+              absl_testing::IsOkAndHolds(true));
+  EXPECT_THAT(verifier().Run(module.get()), absl_testing::IsOk());
+  AsyncCollectiveStats stats = CollectAsyncStartChannelIds(*module);
+  EXPECT_THAT(stats.channel_ids, UnorderedElementsAre(8, 9, 10));
+  EXPECT_EQ(stats.async_done_count, 3);
+}
+
+TEST_F(GpuLoopDoubleBufferTransformerTest,
+       DoubleBufferingUnrollAsyncCollectiveWithoutChannelId) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(MakeAsyncCollectiveWhileHlo(
+                           /*trip_count=*/4, /*channel_id=*/std::nullopt)));
+  DoubleBufferLoopUnrolling double_buffer(
+      DoubleBufferLoopUnrolling::UnrollStrategy::kDoubleBuffer);
+  EXPECT_THAT(double_buffer.Run(module.get()),
+              absl_testing::IsOkAndHolds(true));
+  EXPECT_THAT(verifier().Run(module.get()), absl_testing::IsOk());
+  AsyncCollectiveStats stats = CollectAsyncStartChannelIds(*module);
+  EXPECT_THAT(stats.channel_ids,
+              UnorderedElementsAre(std::nullopt, std::nullopt));
+  EXPECT_EQ(stats.async_done_count, 2);
+}
+
+TEST_F(GpuLoopDoubleBufferTransformerTest,
+       FullyUnrollAsyncCollectiveWithoutChannelId) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(MakeAsyncCollectiveWhileHlo(
+                           /*trip_count=*/3, /*channel_id=*/std::nullopt)));
+  DoubleBufferLoopUnrolling double_buffer(
+      DoubleBufferLoopUnrolling::UnrollStrategy::kFullUnroll);
+  EXPECT_THAT(double_buffer.Run(module.get()),
+              absl_testing::IsOkAndHolds(true));
+  EXPECT_THAT(verifier().Run(module.get()), absl_testing::IsOk());
+  AsyncCollectiveStats stats = CollectAsyncStartChannelIds(*module);
+  EXPECT_THAT(stats.channel_ids,
+              UnorderedElementsAre(std::nullopt, std::nullopt, std::nullopt));
+  EXPECT_EQ(stats.async_done_count, 3);
 }
 
 }  // namespace

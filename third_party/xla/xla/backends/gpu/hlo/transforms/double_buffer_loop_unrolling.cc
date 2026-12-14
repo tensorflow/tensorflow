@@ -32,10 +32,8 @@ limitations under the License.
 #include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
-#include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_clone_context.h"
 #include "xla/hlo/ir/hlo_instruction.h"
-#include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/transforms/simplifiers/flatten_call_graph.h"
@@ -119,30 +117,16 @@ namespace {
 
 void SetChannelIdForNewCollective(HloInstruction* new_instr,
                                   const HloModule* module) {
-  // This is to track mappings of old->new channel id for async collectives
-  // wrapped in the form of HloAsyncInstruction, the start and done need to
-  // have the same unique channel id.
-  absl::flat_hash_map<int64_t, int64_t> old_to_new_channel_id_map;
-  absl::flat_hash_map<int64_t, HloComputation*> channel_id_comp_map;
-  if (new_instr->IsAsynchronous() && hlo_query::IsCollectiveCommunicationOp(
-                                         new_instr->async_wrapped_opcode())) {
-    HloInstruction* wrapped_instr =
-        DynCast<HloAsyncInstruction>(new_instr)->async_wrapped_instruction();
-    int64_t old_channel_id = *wrapped_instr->channel_id();
-    int64_t new_channel_id = old_to_new_channel_id_map[old_channel_id];
-    if (old_to_new_channel_id_map.find(old_channel_id) ==
-        old_to_new_channel_id_map.end()) {
-      new_channel_id = hlo_query::NextChannelId(*module);
-      VLOG(2) << "Generated new channel id " << new_channel_id;
-      old_to_new_channel_id_map[old_channel_id] = new_channel_id;
-    }
-
-    VLOG(2) << "Setting channel id to " << new_channel_id;
-
-    wrapped_instr->set_channel_id(new_channel_id);
-    if (channel_id_comp_map.find(new_channel_id) == channel_id_comp_map.end()) {
-      channel_id_comp_map[new_channel_id] =
-          new_instr->async_wrapped_computation();
+  // CloneWithNewOperands clones the wrapped computation only for kAsyncStart;
+  // kAsyncUpdate and kAsyncDone share that computation via the async chain.
+  if (new_instr->opcode() == HloOpcode::kAsyncStart &&
+      hlo_query::IsCollectiveCommunicationOp(
+          new_instr->async_wrapped_opcode())) {
+    HloInstruction* wrapped_instr = new_instr->async_wrapped_instruction();
+    if (wrapped_instr != nullptr && wrapped_instr->channel_id().has_value()) {
+      int64_t new_channel_id = hlo_query::NextChannelId(*module);
+      VLOG(2) << "Setting channel id to " << new_channel_id;
+      wrapped_instr->set_channel_id(new_channel_id);
     }
   } else if (hlo_query::IsCollectiveCommunicationOp(new_instr->opcode()) ||
              hlo_query::IsAsyncCollectiveStartOp(new_instr)) {
