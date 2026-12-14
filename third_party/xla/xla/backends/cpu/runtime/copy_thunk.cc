@@ -21,7 +21,6 @@ limitations under the License.
 #define EIGEN_USE_THREADS
 
 #include <algorithm>
-#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -41,6 +40,7 @@ limitations under the License.
 #include "unsupported/Eigen/CXX11/Tensor"
 #include "xla/backends/cpu/runtime/buffer_allocations.h"
 #include "xla/backends/cpu/runtime/thunk.h"
+#include "xla/backends/cpu/runtime/work_queue.h"
 #include "xla/pjrt/transpose.h"
 #include "xla/service/buffer_allocation.h"
 #include "xla/shape.h"
@@ -194,33 +194,17 @@ tsl::AsyncValueRef<Thunk::ExecuteEvent> CopyThunk::Execute(
   }
 
   // Use intra-op thread pool to run copy operation in parallel.
-  auto event = tsl::MakeConstructedAsyncValueRef<ExecuteEvent>();
-  auto counter = std::make_shared<std::atomic<int64_t>>(
-      parallel_block_params_.block_count);
-
-  // Executes copy operation for a single block.
-  auto execute = [this, event, counter, dst_data,
-                  src_data](int64_t block_index) {
-    auto [dst, src, size] = GetBlockCopyParameters(
-        parallel_block_params_, block_index, dst_data, src_data);
-
-    std::memcpy(dst, src, size);
-
-    if (counter->load() == 1 || counter->fetch_sub(1) == 1) {
-      event.SetStateConcrete();
-    }
-  };
-
-  // Launch parallel copy operations in the intra-op thread pool.
-  for (int64_t i = 1; i < parallel_block_params_.block_count; ++i) {
-    params.intra_op_threadpool->getPool()->Schedule(
-        [i, execute] { execute(i); });
-  }
-
-  // Execute the first memory copy task in the caller thread.
-  execute(0);
-
-  return event;
+  size_t num_workers =
+      std::min<size_t>(parallel_block_params_.block_count,
+                       params.intra_op_threadpool->numThreadsInPool());
+  return Worker::Parallelize(params.intra_op_threadpool->getPool(), num_workers,
+                             parallel_block_params_.block_count,
+                             [this, dst_data, src_data](size_t block_index) {
+                               auto [dst, src, size] = GetBlockCopyParameters(
+                                   parallel_block_params_, block_index,
+                                   dst_data, src_data);
+                               std::memcpy(dst, src, size);
+                             });
 }
 
 }  // namespace xla::cpu
