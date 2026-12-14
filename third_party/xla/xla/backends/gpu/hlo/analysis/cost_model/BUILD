@@ -575,6 +575,7 @@ cc_library(
         "//xla/backends/core:mlir_context_pool",
         "//xla/backends/gpu/codegen/triton:fusion",
         "//xla/backends/gpu/hlo/analysis:hlo_fusion_analysis",
+        "//xla/codegen/tiling:constraint_expression",
         "//xla/codegen/tiling:tile",
         "//xla/codegen/tiling:tiled_hlo",
         "//xla/codegen/xtile:block_level_parameters",

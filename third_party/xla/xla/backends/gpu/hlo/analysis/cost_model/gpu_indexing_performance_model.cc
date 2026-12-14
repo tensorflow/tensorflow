@@ -54,6 +54,7 @@ limitations under the License.
 #include "xla/backends/gpu/hlo/analysis/cost_model/gpu_performance_model_base.h"
 #include "xla/backends/gpu/hlo/analysis/cost_model/triton_emitter_constraints.h"
 #include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
+#include "xla/codegen/tiling/constraint_expression.h"
 #include "xla/codegen/tiling/tile.h"
 #include "xla/codegen/tiling/tiled_hlo.h"
 #include "xla/codegen/tiling/tiling_space.h"
@@ -205,15 +206,8 @@ llvm::SmallVector<int64_t> GetTilingSpaceVariableValues(
   const int64_t num_dimensions = tiling_space.num_dimensions();
   llvm::SmallVector<int64_t> variable_values(
       2 * num_dimensions + tiling_space.num_rt_vars(), 0);
-  // `tile_sizes` has no entries for replica dimensions, which have tile size 1
-  // (see `TilingSpace::AssignTileSizes`).
-  int64_t tile_size_index = 0;
-  for (const TilingSpace::DimensionInfo& dim : tiling_space.dimensions()) {
-    variable_values[num_dimensions + dim.id.value()] =
-        dim.type == TilingSpace::DimensionSemantics::kReplica
-            ? 1
-            : tile_sizes[tile_size_index++];
-  }
+  absl::c_copy(tiling_space.ExpandTileSizes(tile_sizes),
+               variable_values.begin() + num_dimensions);
   return variable_values;
 }
 
@@ -1330,12 +1324,59 @@ absl::StatusOr<std::optional<TiledRunTimeData>> EstimateTiledRunTimeDataImpl(
   return TiledRunTimeData{estimate_run_time_data, block_level_parameters};
 }
 
-// Returns the tile sizes to consider for the reduction dimension `dim`: its
-// full size (untiled), plus one smaller size if tiling is expected to pay off.
+bool SatisfiesConstraints(
+    int64_t tile_size, absl::Span<const ConstraintExpression> dim_constraints) {
+  return absl::c_all_of(dim_constraints,
+                        [tile_size](const ConstraintExpression& c) {
+                          return c.IsSatisfiedBy({tile_size});
+                        });
+}
+
+// Returns the largest power-of-two tile size <= `max_tile_size` that satisfies
+// all `dim_constraints`, or std::nullopt if none does.
+std::optional<int64_t> FindLargestSatisfyingTileSize(
+    int64_t max_tile_size,
+    absl::Span<const ConstraintExpression> dim_constraints) {
+  for (int64_t ts = max_tile_size; ts >= 1; ts /= 2) {
+    if (SatisfiesConstraints(ts, dim_constraints)) {
+      return ts;
+    }
+  }
+  return std::nullopt;
+}
+
+// Returns the tile sizes to consider for the reduction dimension `dim`: the
+// largest size that satisfies the tiling space's symbolic constraints (its
+// full size, i.e. untiled, when unconstrained), plus one smaller size if
+// tiling is expected to pay off.
 std::vector<int64_t> SelectReductionTileSizes(
-    const TilingSpace::DimensionInfo& dim) {
+    const TilingSpace::DimensionInfo& dim, const TilingSpace& tiling_space) {
   const Shape& operand_shape = dim.hlo->operand(0)->shape();
   const int64_t reduction_size = dim.dimension_size;
+  // GpuAlgebraicSimplifier replaces zero-sized reductions with broadcasts
+  // before fusion.
+  CHECK_GT(reduction_size, 0);
+  const int64_t padded_full_size =
+      static_cast<int64_t>(llvm::PowerOf2Ceil(reduction_size));
+
+  llvm::SmallVector<ConstraintExpression> dim_constraints;
+  for (const ConstraintExpression& factor : tiling_space.constraints()) {
+    ConstraintExpression necessary =
+        factor.ExtractNecessaryConstraintsForVar(dim.id.value());
+    if (!necessary.is_satisfiable()) {
+      return {};
+    }
+    if (!necessary.IsAlwaysSatisfied()) {
+      dim_constraints.push_back(std::move(necessary));
+    }
+  }
+
+  std::optional<int64_t> largest_size =
+      FindLargestSatisfyingTileSize(padded_full_size, dim_constraints);
+  if (!largest_size.has_value()) {
+    return {};
+  }
+
   int64_t minor_parallel_elements = 1;
   for (int64_t phys_dim : LayoutUtil::MinorToMajor(operand_shape)) {
     if (phys_dim == dim.hlo->dimensions(0)) {
@@ -1347,14 +1388,18 @@ std::vector<int64_t> SelectReductionTileSizes(
   // wider coalesced parallel tile; contiguous reductions remain untiled. The
   // `> 64` and `>= 32` cut-offs are empirical heuristics.
   if (reduction_size <= 64 || minor_parallel_elements < 32) {
-    return {reduction_size};
+    return {*largest_size};
   }
   // A loop of 16 to 31 iterations for any dimension size: the tile that has to
   // fit in registers is at least 16 times smaller than the untiled one, so the
   // parallel tile can be that much wider. 16 is an empirical heuristic.
   const int64_t tiled_size =
       absl::bit_floor(static_cast<uint64_t>(reduction_size / 16));
-  return {reduction_size, tiled_size};
+  if (tiled_size >= *largest_size ||
+      !SatisfiesConstraints(tiled_size, dim_constraints)) {
+    return {*largest_size};
+  }
+  return {*largest_size, tiled_size};
 }
 
 // Whether the tiling search for `fusion_adaptor` should enumerate tile sizes
@@ -1371,11 +1416,12 @@ bool ShouldTileReductionDimensions(const HloFusionAdaptor& fusion_adaptor) {
 // Returns power-of-two candidate tile sizes for a single dimension,
 // padded for the Triton emitter.
 absl::StatusOr<std::vector<int64_t>> SelectDimensionTileSizes(
-    const TilingSpace::DimensionInfo& dim, bool tile_reduction_dims) {
+    const TilingSpace::DimensionInfo& dim, bool tile_reduction_dims,
+    const TilingSpace& tiling_space) {
   std::vector<int64_t> sizes;
   if (dim.type == TilingSpace::DimensionSemantics::kSequential &&
       dim.hlo->opcode() == HloOpcode::kReduce) {
-    sizes = tile_reduction_dims ? SelectReductionTileSizes(dim)
+    sizes = tile_reduction_dims ? SelectReductionTileSizes(dim, tiling_space)
                                 : std::vector<int64_t>{dim.dimension_size};
   } else if (dim.type == TilingSpace::DimensionSemantics::kSequential &&
              dim.hlo->opcode() == HloOpcode::kScan &&
@@ -1598,16 +1644,18 @@ tsl::Future<TopKTiledRunTimeDataOrError> TryFindTopKBestTilingsWithTilingSpace(
           }) &&
       absl::c_count_if(
           base->tiling_space->dimensions(),
-          [](const TilingSpace::DimensionInfo& dim) {
+          [&candidate_tiling_space](const TilingSpace::DimensionInfo& dim) {
             return dim.type == TilingSpace::DimensionSemantics::kSequential &&
-                   SelectReductionTileSizes(dim).size() > 1;
+                   SelectReductionTileSizes(dim, candidate_tiling_space)
+                           .size() > 1;
           }) <= kMaxTiledReductions;
-  ABSL_ASSIGN_OR_RETURN(
-      auto tilings,
-      candidate_tiling_space.GetCandidateTilings(
-          [tile_reduction_dims](const TilingSpace::DimensionInfo& dim) {
-            return SelectDimensionTileSizes(dim, tile_reduction_dims);
-          }));
+  ABSL_ASSIGN_OR_RETURN(auto tilings,
+                   candidate_tiling_space.GetCandidateTilings(
+                       [tile_reduction_dims, &candidate_tiling_space](
+                           const TilingSpace::DimensionInfo& dim) {
+                         return SelectDimensionTileSizes(
+                             dim, tile_reduction_dims, candidate_tiling_space);
+                       }));
   VLOG(1) << absl::StrCat(
       "TryFindTopKBestTilingsForFusionAsync tiling_space evaluating ",
       tilings.size(), " tilings.");
