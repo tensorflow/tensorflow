@@ -1962,6 +1962,20 @@ class ResourceVariableOpsTest(test_util.TensorFlowTestCase,
         )
         self.evaluate(result)
 
+  @test_util.run_in_graph_and_eager_modes
+  def testInplaceAddSubErrorMessages(self) -> None:
+    var = resource_variable_ops.ResourceVariable(50)
+    with self.assertRaisesRegex(
+        RuntimeError,
+        r"variable\.assign_sub\(value\).*out = variable - value",
+    ):
+      var -= 5
+    with self.assertRaisesRegex(
+        RuntimeError,
+        r"variable\.assign_add\(value\).*out = variable \+ value",
+    ):
+      var += 5
+
 
 if __name__ == "__main__":
   test.main()

@@ -1632,7 +1632,7 @@ class BaseResourceVariable(variables.Variable, core.Tensor):
   def __isub__(self, unused_other):
     raise RuntimeError("`variable -= value` with `tf.Variable`s is not "
                        "supported. Use `variable.assign_sub(value)` to modify "
-                       "the variable, or `out = variable * value` if you "
+                       "the variable, or `out = variable - value` if you "
                        "need to get a new output Tensor.")
 
   def __imul__(self, unused_other):
