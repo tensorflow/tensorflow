@@ -84,7 +84,9 @@ threads decoded on parallel fibers) can be produced concurrently and interleaved
 in the stream as soon as each buffer or slice is ready. Long-running spans that
 cross chunk boundaries can be tagged with `kDurationPhaseBeginBit` and
 `kDurationPhaseEndBit` in `duration_ps`, making every emitted `XChunkEvents`
-slice immediately self-contained and renderable.
+slice immediately self-contained and renderable. A split span that never closes
+is removed by a piece with both bits set (`kDurationPhaseCancel`), at the same
+line, start and name as its Begin piece.
 
 ### 2\. Chunked & Parallel Decoding
 

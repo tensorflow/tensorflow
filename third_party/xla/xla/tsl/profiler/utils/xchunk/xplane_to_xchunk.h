@@ -165,12 +165,21 @@ void StreamXSpaceToXChunks(const tensorflow::profiler::XSpace& space,
 // `out_plane`. When `chunk.has_events()`, `current_plane` (if non-null)
 // provides the dense `event_metadata_ids` and `stat_metadata_ids` tables for
 // translating dense metadata indices back to XPlane metadata IDs.
+//
+// Single-event split-span contract: phase bits (`kDurationPhaseBeginBit`,
+// `kDurationPhaseEndBit`) are stripped per event without cross-chunk
+// stitching, and `kDurationPhaseCancel` tombstone events (along with their
+// stats) are dropped individually without retroactively removing earlier
+// `Begin` events. Callers requiring full split-span stitching/cancellation
+// must track and reconcile split pieces externally.
 void AppendXChunkToXPlane(
     const XChunk& chunk, const XChunkPlane* absl_nullable current_plane,
     tensorflow::profiler::XPlane* absl_nullable out_plane);
 
 // Stateful helper that accumulates a stream of XChunks for a single plane into
-// an `XPlane` proto.
+// an `XPlane` proto. Follows the same single-event split-span drop contract as
+// `AppendXChunkToXPlane` (phase bits are stripped per event and cancel
+// tombstones are dropped individually without removing prior `Begin` events).
 class XChunkToXPlaneConverter {
  public:
   explicit XChunkToXPlaneConverter(

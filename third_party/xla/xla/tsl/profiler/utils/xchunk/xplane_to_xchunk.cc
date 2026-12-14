@@ -1097,19 +1097,36 @@ void ApplyLineInfo(const XChunkLine& info, XLine* line) {
   }
 }
 
-template <typename ColT, typename SetFn>
+// Returns true if `duration_ps` encodes the cancel of a split span.
+bool IsPhaseCancel(int64_t duration_ps) {
+  return duration_ps >= 0 && (static_cast<uint64_t>(duration_ps) &
+                              kDurationPhaseMask) == kDurationPhaseCancel;
+}
+
+template <typename ColT, typename ResolveStatIdFn, typename SetFn>
 void AppendSparseStats(const ColT& col, int base_idx, uint32_t num_events,
-                       int64_t stat_id,
+                       absl::Span<const int> dst_idx,
+                       ResolveStatIdFn&& resolve_stat_id,
                        google::protobuf::RepeatedPtrField<XEvent>* proto_events,
                        SetFn&& set_fn) {
   const size_t n = std::min(col.event_indices.size(), col.value_items.size());
+  std::optional<int64_t> stat_id;
   for (size_t k = 0; k < n; ++k) {
     const uint32_t ev_idx = col.event_index(k);
     if (ABSL_PREDICT_FALSE(ev_idx >= num_events)) {
       continue;
     }
-    XStat* st = (*proto_events)[base_idx + ev_idx].add_stats();
-    st->set_metadata_id(stat_id);
+    const int target_idx = dst_idx.empty()
+                               ? (base_idx + static_cast<int>(ev_idx))
+                               : dst_idx[ev_idx];
+    if (target_idx < 0) {
+      continue;
+    }
+    if (!stat_id.has_value()) {
+      stat_id = resolve_stat_id();
+    }
+    XStat* st = (*proto_events)[target_idx].add_stats();
+    st->set_metadata_id(*stat_id);
     set_fn(st, col.values(k));
   }
 }
@@ -1193,11 +1210,28 @@ void AppendXChunkToXPlaneImpl(const XChunk& chunk,
   const auto* ev_meta_ids =
       current_plane != nullptr ? &current_plane->event_metadata_ids() : nullptr;
   int64_t offset_ps = 0;
+  // Maps chunk-local event index `i` -> destination index in `proto_events`
+  // (or -1 if dropped as a `kDurationPhaseCancel` tombstone). Allocated lazily
+  // only when a cancel is encountered so cancel-free chunks pay zero overhead.
+  std::vector<int> dst_idx;
   for (uint32_t i = 0; i < num_events; ++i) {
     offset_ps += evs.offset_ps_deltas(i);
+    const int64_t raw_dur_signed = evs.duration_ps(i);
+    if (ABSL_PREDICT_FALSE(IsPhaseCancel(raw_dur_signed))) {
+      if (dst_idx.empty()) {
+        dst_idx.resize(num_events, -1);
+        for (uint32_t prev = 0; prev < i; ++prev) {
+          dst_idx[prev] = base_idx + static_cast<int>(prev);
+        }
+      }
+      continue;
+    }
+    const int out_idx = proto_events->size();
+    if (ABSL_PREDICT_FALSE(!dst_idx.empty())) {
+      dst_idx[i] = out_idx;
+    }
     XEvent* ev = proto_events->Add();
     ev->set_offset_ps(offset_ps);
-    const int64_t raw_dur_signed = evs.duration_ps(i);
     const uint64_t raw_dur =
         raw_dur_signed < 0 ? 0ULL : static_cast<uint64_t>(raw_dur_signed);
     ev->set_duration_ps(static_cast<int64_t>(raw_dur & kDurationValueMask));
@@ -1220,17 +1254,18 @@ void AppendXChunkToXPlaneImpl(const XChunk& chunk,
         (stat_meta_ids != nullptr && dense_stat_idx < stat_meta_ids->size())
             ? (*stat_meta_ids)[dense_stat_idx]
             : static_cast<int64_t>(dense_stat_idx);
+    const auto fixed_stat_id = [stat_id]() { return stat_id; };
     if (std::holds_alternative<SparseInt64Column>(scol.values)) {
       AppendSparseStats(std::get<SparseInt64Column>(scol.values), base_idx,
-                        num_events, stat_id, proto_events,
+                        num_events, dst_idx, fixed_stat_id, proto_events,
                         [](XStat* st, int64_t v) { st->set_int64_value(v); });
     } else if (std::holds_alternative<SparseUint64Column>(scol.values)) {
       AppendSparseStats(std::get<SparseUint64Column>(scol.values), base_idx,
-                        num_events, stat_id, proto_events,
+                        num_events, dst_idx, fixed_stat_id, proto_events,
                         [](XStat* st, uint64_t v) { st->set_uint64_value(v); });
     } else if (std::holds_alternative<SparseDoubleColumn>(scol.values)) {
       AppendSparseStats(std::get<SparseDoubleColumn>(scol.values), base_idx,
-                        num_events, stat_id, proto_events,
+                        num_events, dst_idx, fixed_stat_id, proto_events,
                         [](XStat* st, double v) { st->set_double_value(v); });
     } else if (std::holds_alternative<SparseStringColumn>(scol.values)) {
       const auto& col = std::get<SparseStringColumn>(scol.values);
@@ -1241,7 +1276,13 @@ void AppendXChunkToXPlaneImpl(const XChunk& chunk,
         if (ABSL_PREDICT_FALSE(ev_idx >= num_events)) {
           continue;
         }
-        XStat* st = (*proto_events)[base_idx + ev_idx].add_stats();
+        const int target_idx = dst_idx.empty()
+                                   ? (base_idx + static_cast<int>(ev_idx))
+                                   : dst_idx[ev_idx];
+        if (target_idx < 0) {
+          continue;
+        }
+        XStat* st = (*proto_events)[target_idx].add_stats();
         st->set_metadata_id(stat_id);
         if (scol.has_ref_id(k)) {
           int64_t ref_id = static_cast<int64_t>(scol.ref_id(k));
@@ -1271,51 +1312,68 @@ void AppendXChunkToXPlaneImpl(const XChunk& chunk,
   }
 
   if (!evs.flow().empty()) {
-    const int64_t stat_id =
-        get_or_create_stat_id(tsl::profiler::GetStatTypeStr(StatType::kFlow));
-    AppendSparseStats(evs.flow(), base_idx, num_events, stat_id, proto_events,
-                      [](XStat* st, uint64_t v) { st->set_uint64_value(v); });
+    AppendSparseStats(
+        evs.flow(), base_idx, num_events, dst_idx,
+        [&]() {
+          return get_or_create_stat_id(
+              tsl::profiler::GetStatTypeStr(StatType::kFlow));
+        },
+        proto_events, [](XStat* st, uint64_t v) { st->set_uint64_value(v); });
   }
   if (!evs.group_id().empty()) {
-    const int64_t stat_id = get_or_create_stat_id(
-        tsl::profiler::GetStatTypeStr(StatType::kGroupId));
-    AppendSparseStats(evs.group_id(), base_idx, num_events, stat_id,
-                      proto_events,
-                      [](XStat* st, int64_t v) { st->set_int64_value(v); });
+    AppendSparseStats(
+        evs.group_id(), base_idx, num_events, dst_idx,
+        [&]() {
+          return get_or_create_stat_id(
+              tsl::profiler::GetStatTypeStr(StatType::kGroupId));
+        },
+        proto_events, [](XStat* st, int64_t v) { st->set_int64_value(v); });
   }
   if (evs.async_event_index_size() > 0) {
-    const int64_t stat_id = get_or_create_stat_id(
-        tsl::profiler::GetStatTypeStr(StatType::kIsAsync));
+    std::optional<int64_t> stat_id;
     for (int k = 0; k < evs.async_event_index_size(); ++k) {
       const uint32_t ev_idx = evs.async_event_index(k);
       if (ABSL_PREDICT_FALSE(ev_idx >= num_events)) {
         continue;
       }
-      XStat* st = (*proto_events)[base_idx + ev_idx].add_stats();
-      st->set_metadata_id(stat_id);
+      const int target_idx = dst_idx.empty()
+                                 ? (base_idx + static_cast<int>(ev_idx))
+                                 : dst_idx[ev_idx];
+      if (target_idx < 0) {
+        continue;
+      }
+      if (!stat_id.has_value()) {
+        stat_id = get_or_create_stat_id(
+            tsl::profiler::GetStatTypeStr(StatType::kIsAsync));
+      }
+      XStat* st = (*proto_events)[target_idx].add_stats();
+      st->set_metadata_id(*stat_id);
       st->set_int64_value(1);
     }
   }
   if (!evs.name_override().empty()) {
-    const int64_t stat_id = get_or_create_stat_id(
-        tsl::profiler::GetStatTypeStr(StatType::kStepName));
     AppendSparseStats(
-        evs.name_override(), base_idx, num_events, stat_id, proto_events,
+        evs.name_override(), base_idx, num_events, dst_idx,
+        [&]() {
+          return get_or_create_stat_id(
+              tsl::profiler::GetStatTypeStr(StatType::kStepName));
+        },
+        proto_events,
         [](XStat* st, absl::string_view v) { st->set_str_value(v); });
   }
 
   if (evs.stats().empty()) {
     if (!evs.counter_uint64().empty()) {
-      const int64_t stat_id = get_or_create_stat_id("value");
-      AppendSparseStats(evs.counter_uint64(), base_idx, num_events, stat_id,
-                        proto_events,
-                        [](XStat* st, uint64_t v) { st->set_uint64_value(v); });
+      AppendSparseStats(
+          evs.counter_uint64(), base_idx, num_events, dst_idx,
+          [&]() { return get_or_create_stat_id("value"); }, proto_events,
+          [](XStat* st, uint64_t v) { st->set_uint64_value(v); });
     }
     if (!evs.counter_double().empty()) {
-      const int64_t stat_id = get_or_create_stat_id("value");
-      AppendSparseStats(evs.counter_double(), base_idx, num_events, stat_id,
-                        proto_events,
-                        [](XStat* st, double v) { st->set_double_value(v); });
+      AppendSparseStats(
+          evs.counter_double(), base_idx, num_events, dst_idx,
+          [&]() { return get_or_create_stat_id("value"); }, proto_events,
+          [](XStat* st, double v) { st->set_double_value(v); });
     }
   }
 }

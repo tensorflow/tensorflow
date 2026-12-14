@@ -198,13 +198,16 @@ struct XChunkEventVisitor {
   uint64_t RawDurationPs() const {
     return duration_ps < 0 ? 0ULL : static_cast<uint64_t>(duration_ps);
   }
+  // Exactly one of IsPhaseBegin(), IsPhaseEnd() and IsPhaseCancel() is true for
+  // a piece of a split span; all are false for a complete event.
   bool IsPhaseBegin() const {
-    return duration_ps >= 0 &&
-           (static_cast<uint64_t>(duration_ps) & kDurationPhaseBeginBit) != 0;
+    return (RawDurationPs() & kDurationPhaseMask) == kDurationPhaseBeginBit;
   }
   bool IsPhaseEnd() const {
-    return duration_ps >= 0 &&
-           (static_cast<uint64_t>(duration_ps) & kDurationPhaseEndBit) != 0;
+    return (RawDurationPs() & kDurationPhaseMask) == kDurationPhaseEndBit;
+  }
+  bool IsPhaseCancel() const {
+    return (RawDurationPs() & kDurationPhaseMask) == kDurationPhaseCancel;
   }
   int64_t EndTimestampPs() const {
     return internal::SaturatingAddInt64(TimestampPs(), DurationPs());

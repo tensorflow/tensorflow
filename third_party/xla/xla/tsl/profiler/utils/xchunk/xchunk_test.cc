@@ -39,6 +39,7 @@ limitations under the License.
 #include "xla/tsl/profiler/utils/xplane_builder.h"
 #include "xla/tsl/profiler/utils/xplane_schema.h"
 #include "xla/tsl/profiler/utils/xplane_visitor.h"
+#include "xla/tsl/util/sorted_range.h"
 #include "tsl/profiler/protobuf/xplane.pb.h"
 
 namespace tsl::profiler::xchunk {
@@ -959,11 +960,14 @@ TEST(XChunkTest, VisitorMasksPhaseBitsAndSaturatesEpochNanoToPico) {
   XChunkEvents events;
   events.set_plane_index(0);
   events.set_line_id(1);
-  events.set_num_events(2);
+  events.set_num_events(3);
   events.add_offset_ps_deltas(500);
   events.add_offset_ps_deltas(1000);
+  events.add_offset_ps_deltas(0);
   events.add_duration_ps(static_cast<int64_t>(250ULL | kDurationPhaseBeginBit));
   events.add_duration_ps(static_cast<int64_t>(750ULL | kDurationPhaseEndBit));
+  events.add_duration_ps(static_cast<int64_t>(500ULL | kDurationPhaseCancel));
+  events.add_event_metadata_index(0);
   events.add_event_metadata_index(0);
   events.add_event_metadata_index(0);
 
@@ -971,6 +975,7 @@ TEST(XChunkTest, VisitorMasksPhaseBitsAndSaturatesEpochNanoToPico) {
   std::vector<uint64_t> raw_durations;
   std::vector<bool> phase_begins;
   std::vector<bool> phase_ends;
+  std::vector<bool> phase_cancels;
   std::vector<int64_t> timestamps;
   std::vector<int64_t> end_timestamps;
   ForEachEvent(plane_visitor, line_visitor, events,
@@ -979,19 +984,21 @@ TEST(XChunkTest, VisitorMasksPhaseBitsAndSaturatesEpochNanoToPico) {
                  raw_durations.push_back(ev.RawDurationPs());
                  phase_begins.push_back(ev.IsPhaseBegin());
                  phase_ends.push_back(ev.IsPhaseEnd());
+                 phase_cancels.push_back(ev.IsPhaseCancel());
                  timestamps.push_back(ev.TimestampPs());
                  end_timestamps.push_back(ev.EndTimestampPs());
                });
 
-  EXPECT_THAT(durations, ElementsAre(250, 750));
+  EXPECT_THAT(durations, ElementsAre(250, 750, 500));
   EXPECT_THAT(raw_durations, ElementsAre(250ULL | kDurationPhaseBeginBit,
-                                         750ULL | kDurationPhaseEndBit));
-  EXPECT_THAT(phase_begins, ElementsAre(true, false));
-  EXPECT_THAT(phase_ends, ElementsAre(false, true));
-  EXPECT_THAT(timestamps, ElementsAre(std::numeric_limits<int64_t>::max(),
-                                      std::numeric_limits<int64_t>::max()));
-  EXPECT_THAT(end_timestamps, ElementsAre(std::numeric_limits<int64_t>::max(),
-                                          std::numeric_limits<int64_t>::max()));
+                                         750ULL | kDurationPhaseEndBit,
+                                         500ULL | kDurationPhaseCancel));
+  EXPECT_THAT(phase_begins, ElementsAre(true, false, false));
+  EXPECT_THAT(phase_ends, ElementsAre(false, true, false));
+  EXPECT_THAT(phase_cancels, ElementsAre(false, false, true));
+  constexpr int64_t kMax = std::numeric_limits<int64_t>::max();
+  EXPECT_THAT(timestamps, ElementsAre(kMax, kMax, kMax));
+  EXPECT_THAT(end_timestamps, ElementsAre(kMax, kMax, kMax));
 
   // Also verify relative timestamps with phase bits return accurate
   // TimestampPs() and EndTimestampPs().
@@ -1004,15 +1011,48 @@ TEST(XChunkTest, VisitorMasksPhaseBitsAndSaturatesEpochNanoToPico) {
                [&](const XChunkEventVisitor& ev) {
                  rel_ends.push_back(ev.EndTimestampPs());
                });
-  EXPECT_THAT(rel_ends, ElementsAre(10000 + 500 + 250, 10000 + 1500 + 750));
+  EXPECT_THAT(rel_ends, ElementsAre(10000 + 500 + 250, 10000 + 1500 + 750,
+                                    10000 + 1500 + 500));
 
-  // Verify AppendXChunkToXPlane masks phase bits on reconstructed XEvents.
+  // Verify AppendXChunkToXPlane masks phase bits on reconstructed XEvents,
+  // drops the cancel along with its stats without registering orphan stat
+  // metadata, and preserves order and stats for kept events after the cancel.
+  XChunkEvents cancel_middle;
+  cancel_middle.set_plane_index(0);
+  cancel_middle.set_line_id(1);
+  cancel_middle.set_num_events(3);
+  cancel_middle.add_offset_ps_deltas(500);
+  cancel_middle.add_offset_ps_deltas(1000);
+  cancel_middle.add_offset_ps_deltas(500);
+  cancel_middle.add_duration_ps(
+      static_cast<int64_t>(250ULL | kDurationPhaseBeginBit));
+  cancel_middle.add_duration_ps(
+      static_cast<int64_t>(500ULL | kDurationPhaseCancel));
+  cancel_middle.add_duration_ps(
+      static_cast<int64_t>(750ULL | kDurationPhaseEndBit));
+  cancel_middle.add_event_metadata_index(0);
+  cancel_middle.add_event_metadata_index(0);
+  cancel_middle.add_event_metadata_index(0);
+  // Cancel-only flow stat (index 1) must not register "flow" stat metadata.
+  cancel_middle.mutable_flow()->Add(/*idx=*/1, /*val=*/99);
+  // Kept trailing event (index 2) retains its group_id stat.
+  cancel_middle.mutable_group_id()->Add(/*idx=*/1, /*val=*/8);
+  cancel_middle.mutable_group_id()->Add(/*idx=*/2, /*val=*/7);
   XPlane dst_plane;
-  AppendXChunkToXPlane(XChunk(events), &rel_plane, &dst_plane);
+  AppendXChunkToXPlane(XChunk(cancel_middle), &rel_plane, &dst_plane);
   ASSERT_EQ(dst_plane.lines_size(), 1);
   ASSERT_EQ(dst_plane.lines(0).events_size(), 2);
+  EXPECT_EQ(dst_plane.lines(0).events(0).offset_ps(), 500);
   EXPECT_EQ(dst_plane.lines(0).events(0).duration_ps(), 250);
+  EXPECT_EQ(dst_plane.lines(0).events(0).stats_size(), 0);
+  EXPECT_EQ(dst_plane.lines(0).events(1).offset_ps(), 2000);
   EXPECT_EQ(dst_plane.lines(0).events(1).duration_ps(), 750);
+  ASSERT_EQ(dst_plane.lines(0).events(1).stats_size(), 1);
+  EXPECT_EQ(dst_plane.lines(0).events(1).stats(0).int64_value(), 7);
+  for (const auto& [id, meta] :
+       tsl::KeySortedRange(dst_plane.stat_metadata())) {
+    EXPECT_NE(meta.name(), tsl::profiler::GetStatTypeStr(StatType::kFlow));
+  }
 }
 
 TEST(XChunkTest, AppendXChunkToXPlaneRegistersEmptyRefValueMetadata) {
@@ -1246,6 +1286,7 @@ TEST(XChunkTest, DurationValueMaskExcludesBit63AndClampsNegativeDurations) {
                  EXPECT_EQ(ev.RawDurationPs(), 0ULL);
                  EXPECT_FALSE(ev.IsPhaseBegin());
                  EXPECT_FALSE(ev.IsPhaseEnd());
+                 EXPECT_FALSE(ev.IsPhaseCancel());
                  EXPECT_EQ(ev.EndTimestampPs(), ev.TimestampPs());
                });
 
