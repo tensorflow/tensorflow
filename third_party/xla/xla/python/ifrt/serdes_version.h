@@ -68,12 +68,12 @@ class SerDesVersion {
 
   // Returns the minimum supported version.
   static SerDesVersion minimum() {
-    return SerDesVersion(SerDesVersionNumber(3));
+    return SerDesVersion(SerDesVersionNumber(4));
   }
 
   // Returns a version that was introduced at least 4 weeks ago.
   static SerDesVersion week_4_old() {
-    return SerDesVersion(SerDesVersionNumber(3));
+    return SerDesVersion(SerDesVersionNumber(4));
   }
 
   // Visibility-controlled accessors that can use an old version.
