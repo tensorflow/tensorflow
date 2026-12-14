@@ -3501,10 +3501,22 @@ tf_kernel_library(
     ],
     features = ["-layering_check"],
     deps = [
-        "//tensorflow/core:framework",
-        "//tensorflow/core/platform:regexp",
+        "//tensorflow/core:framework_internal_headers_lib",
+        "//tensorflow/core:framework_lite",
+        "//tensorflow/core:portable_gif_internal",
+        "//tensorflow/core:portable_jpeg_internal",
+        "//tensorflow/core/framework:resource_base",
+        "//tensorflow/core/platform:errors",
+        "//tensorflow/core/platform:path",
+        "//tensorflow/core/platform:status",
+        "//tensorflow/core/platform:statusor",
+        "@com_google_absl//absl/base:core_headers",
+        "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/log",
         "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
+        "@tsl//tsl/platform:regexp",
     ],
 )
 
@@ -3920,6 +3932,7 @@ tf_kernel_library(
     deps = MATH_DEPS + [
         "//tensorflow/core/framework:types_proto_cc",
         "//tensorflow/core/kernels/mlir_generated:cast_op",
+        "@com_google_absl//absl/status",
     ],
 )
 
@@ -4422,17 +4435,17 @@ tf_kernel_library(
         ":conv_2d",
         ":conv_3d",
         ":conv_grad_shape_utils",
-        ":cwise_lib_hdrs",
         ":fill_functor",
         ":fused_eigen_output_kernels",
         ":loose_headers",
         ":ops_util",
-        "//tensorflow/core:core_cpu",
+        "//tensorflow/core:core_cpu_lib",
         "//tensorflow/core:framework",
         "//tensorflow/core:lib",
         "//tensorflow/core:lib_internal",
         "//tensorflow/core/framework:bounds_check",
         "//tensorflow/core/framework:types_proto_cc",
+        "//tensorflow/core/platform:tensor_float_32_hdr_lib",
         "//tensorflow/core/profiler/lib:scoped_annotation",
         "//tensorflow/core/protobuf:autotuning_proto_cc",
         "//tensorflow/core/util:image_resizer_state",
@@ -4444,6 +4457,14 @@ tf_kernel_library(
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/synchronization",
         "@eigen_archive//:eigen3",
+        "@local_config_cuda//cuda:cudnn_header",
+        "@xla//xla/stream_executor:data_type",
+        "@xla//xla/stream_executor:device_memory",
+        "@xla//xla/stream_executor:dnn",
+        "@xla//xla/stream_executor:scratch_allocator",
+        "@xla//xla/stream_executor:stream",
+        "@xla//xla/stream_executor/gpu:asm_compiler",
+        "@xla//xla/stream_executor/gpu:gpu_asm_opts",
         "@xla//xla/tsl/framework/contraction:eigen_contraction_kernel",
     ] + if_cuda([
         ":numeric_options_utils",
@@ -4604,11 +4625,14 @@ tf_kernel_library(
     deps = NN_DEPS + [
         ":loose_headers",
         ":redux_functor",
+        "//tensorflow/core/framework:types_proto_cc",
         "//tensorflow/core/profiler/lib:scoped_annotation",
         "//tensorflow/core/util:determinism_for_kernels",
-        "//tensorflow/core/util:overflow",
+        "@com_google_absl//absl/container:inlined_vector",
+        "@com_google_absl//absl/log",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/time",
     ] + if_cuda_or_rocm([
         ":reduction_ops",
         "@xla//xla/stream_executor:event_based_timer",
@@ -5900,7 +5924,12 @@ STATE_DEPS = [
 tf_kernel_library(
     name = "count_up_to_op",
     prefix = "count_up_to_op",
-    deps = STATE_DEPS + [":variable_ops"],
+    deps = STATE_DEPS + [
+        ":variable_ops",
+        "//tensorflow/core/framework:types_proto_cc",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/strings",
+    ],
 )
 
 tf_kernel_library(
