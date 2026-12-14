@@ -103,6 +103,7 @@ limitations under the License.
 #include "xla/backends/gpu/hlo/transforms/collectives/collective_permute_cycle_decomposer.h"
 #include "xla/backends/gpu/hlo/transforms/collectives/collective_pipelining_analyzer.h"
 #include "xla/backends/gpu/hlo/transforms/collectives/convert_async_collectives_to_sync.h"
+#include "xla/backends/gpu/hlo/transforms/collectives/dot_reduce_scatter_rewriter.h"
 #include "xla/backends/gpu/hlo/transforms/collectives/gpu_collective_combiner_utils.h"
 #include "xla/backends/gpu/hlo/transforms/collectives/legalize_collective_domain.h"
 #include "xla/backends/gpu/hlo/transforms/collectives/reduce_scatter_combiner.h"
@@ -1383,6 +1384,9 @@ absl::Status RunCollectiveOptimizationPasses(
       layout_insensitive_algsimp_opts, gpu_version);
 
   collectives_pipeline.AddPass<ReduceScatterCreator>();
+  if (debug_options.xla_gpu_experimental_dot_reduce_scatter_rewrite()) {
+    collectives_pipeline.AddPass<DotReduceScatterRewriter>();
+  }
 
   collectives_pipeline.AddPass<AllGatherBroadcastReorder>();
   collectives_pipeline.AddPass<AllGatherRemoveDegenerateDims>();

@@ -181,6 +181,7 @@ cc_library(
         "//xla/backends/gpu/hlo/transforms/collectives:collective_permute_cycle_decomposer",
         "//xla/backends/gpu/hlo/transforms/collectives:collective_pipelining_analyzer",
         "//xla/backends/gpu/hlo/transforms/collectives:convert_async_collectives_to_sync",
+        "//xla/backends/gpu/hlo/transforms/collectives:dot_reduce_scatter_rewriter",
         "//xla/backends/gpu/hlo/transforms/collectives:gpu_all_gather_combiner",
         "//xla/backends/gpu/hlo/transforms/collectives:gpu_all_reduce_combiner",
         "//xla/backends/gpu/hlo/transforms/collectives:gpu_collective_combiner_utils",

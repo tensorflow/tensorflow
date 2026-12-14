@@ -484,6 +484,53 @@ xla_cc_test(
 )
 
 cc_library(
+    name = "dot_reduce_scatter_rewriter",
+    srcs = ["dot_reduce_scatter_rewriter.cc"],
+    hdrs = ["dot_reduce_scatter_rewriter.h"],
+    deps = [
+        ":collective_ops_utils",
+        "//xla:shape_util",
+        "//xla:side_effect_util",
+        "//xla:xla_data_proto_cc",
+        "//xla/core/collectives:reduction_kind",
+        "//xla/hlo/ir:hlo",
+        "//xla/hlo/pass:hlo_pass",
+        "//xla/hlo/utils:hlo_query",
+        "//xla/service:collective_combiner_utils",
+        "//xla/service:collective_ops_utils",
+        "//xla/service:hlo_module_config",
+        "//xla/service/gpu:backend_configs_cc",
+        "@com_google_absl//absl/algorithm:container",
+        "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/container:flat_hash_set",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings:string_view",
+    ],
+)
+
+xla_cc_test(
+    name = "dot_reduce_scatter_rewriter_test",
+    srcs = ["dot_reduce_scatter_rewriter_test.cc"],
+    deps = [
+        ":collective_ops_utils",
+        ":dot_reduce_scatter_rewriter",
+        ":legalize_collective_domain",
+        "//xla:side_effect_util",
+        "//xla/hlo/ir:hlo",
+        "//xla/hlo/testlib:hlo_hardware_independent_test_base",
+        "//xla/service:collective_ops_utils",
+        "//xla/service:device_assignment",
+        "//xla/service:hlo_module_config",
+        "//xla/service/gpu:backend_configs_cc",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_googletest//:gtest",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+cc_library(
     name = "all_gather_optimizer",
     srcs = ["all_gather_optimizer.cc"],
     hdrs = ["all_gather_optimizer.h"],

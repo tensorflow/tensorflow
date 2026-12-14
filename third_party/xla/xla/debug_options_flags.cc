@@ -622,6 +622,7 @@ DebugOptions DefaultDebugOptionsIgnoringFlags() {
   opts.set_xla_gpu_experimental_enable_raft_for_stable_topk(true);
   opts.set_xla_gpu_experimental_enable_tensor_ir(false);
   opts.set_xla_gpu_experimental_enable_reduction_dimension_tiling(true);
+  opts.set_xla_gpu_experimental_dot_reduce_scatter_rewrite(false);
   opts.set_xla_gpu_experimental_multi_phase_fusion(true);
   opts.set_xla_gpu_enable_nontemporal_hints(false);
   opts.set_xla_gpu_disable_layout_normalization(false);
@@ -4427,6 +4428,15 @@ void MakeDebugOptionsFlags(std::vector<tsl::Flag>* flag_list,
         "If true, require that BlasLt matmuls execute the exact algorithm "
         "described by BlasLtMatmulAlgorithmProto rather than falling back to "
         "the heuristic algorithm index."));
+    flag_list->push_back(tsl::Flag(
+        "xla_gpu_experimental_dot_reduce_scatter_rewrite",
+        bool_setter_for(
+            &DebugOptions::set_xla_gpu_experimental_dot_reduce_scatter_rewrite),
+        debug_options->xla_gpu_experimental_dot_reduce_scatter_rewrite(),
+        "Exchange BF16 batched-dot operands to produce a gradient shard "
+        "directly, including across NVLink domains, when the estimated "
+        "traffic savings are at least 75% and 128 MiB per partition. Allows "
+        "reassociating the dot and collective sum."));
     flag_list->push_back(tsl::Flag(
         "xla_gpu_experimental_enable_horizontal_fusion",
         bool_setter_for(

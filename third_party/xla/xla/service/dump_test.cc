@@ -434,6 +434,20 @@ TEST(DumpTest, GetNonDefaultDebugOptionsKeepsExplicitValueOfUnsetDefault) {
           "xla_gpu_command_buffer_keep_collectives_out_of_outputs: false"));
 }
 
+TEST(DumpTest, DotReduceScatterRewriteHasExplicitDisabledDefault) {
+  DebugOptions options = DefaultDebugOptionsIgnoringFlags();
+  EXPECT_TRUE(options.has_xla_gpu_experimental_dot_reduce_scatter_rewrite());
+  EXPECT_FALSE(options.xla_gpu_experimental_dot_reduce_scatter_rewrite());
+  options.set_xla_gpu_experimental_dot_reduce_scatter_rewrite(false);
+  EXPECT_THAT(GetNonDefaultDebugOptions(options),
+              testing::Not(HasSubstr(
+                  "xla_gpu_experimental_dot_reduce_scatter_rewrite")));
+  options.set_xla_gpu_experimental_dot_reduce_scatter_rewrite(true);
+  EXPECT_THAT(
+      GetNonDefaultDebugOptions(options),
+      HasSubstr("xla_gpu_experimental_dot_reduce_scatter_rewrite: true"));
+}
+
 TEST(DumpTest, GetNonDefaultDebugOptions) {
   DebugOptions options = GetDebugOptionsFromFlags();
   DebugOptions default_options = DefaultDebugOptionsIgnoringFlags();
