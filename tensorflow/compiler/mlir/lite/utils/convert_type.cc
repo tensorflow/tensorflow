@@ -17,9 +17,11 @@ limitations under the License.
 
 #include "llvm/Support/Casting.h"
 #include "llvm/Support/ErrorHandling.h"
+#include "mlir/Dialect/Quant/IR/QuantTypes.h"  // from @llvm-project
 #include "mlir/IR/Builders.h"  // from @llvm-project
 #include "mlir/IR/BuiltinTypeInterfaces.h"  // from @llvm-project
 #include "mlir/IR/BuiltinTypes.h"  // from @llvm-project
+#include "mlir/IR/TypeUtilities.h"  // from @llvm-project
 #include "mlir/IR/Types.h"  // from @llvm-project
 #include "mlir/IR/Value.h"  // from @llvm-project
 #include "mlir/Support/LLVM.h"  // from @llvm-project
@@ -152,13 +154,19 @@ bool NotFromQuantOpOrSameQuantType(mlir::Value val, mlir::TypeAttr qtype_attr) {
   auto val_defn_op = val.getDefiningOp();
   mlir::TFL::QuantizeOp q_op =
       llvm::dyn_cast_or_null<mlir::TFL::QuantizeOp>(val_defn_op);
-  if (!q_op) return true;
-
   // Ignore shape details - we're really only trying to
   // check if quantization is the same.
-  auto stripped_src_qtype = GetShapeStrippedType(q_op.getQtypeAttr());
-  auto stripped_qtype = GetShapeStrippedType(qtype_attr);
-  return stripped_src_qtype == stripped_qtype;
+  if (q_op) {
+    return GetShapeStrippedType(q_op.getQtypeAttr()) ==
+           GetShapeStrippedType(qtype_attr);
+  }
+  auto elem_type = mlir::getElementTypeOrSelf(val.getType());
+  if (mlir::isa<mlir::quant::QuantizedType, mlir::TFL::BlockwiseQuantType,
+                mlir::Float8E4M3FNType, mlir::Float8E5M2Type>(elem_type) ||
+      elem_type.isF16()) {
+    return elem_type == GetShapeStrippedType(qtype_attr);
+  }
+  return true;
 }
 
 }  // namespace tflite

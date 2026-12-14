@@ -41,8 +41,8 @@ mlir::Type ConvertElementType(tflite::TensorType type, mlir::Builder builder);
 // Returns element type from attribute Type 'type_attr'.
 mlir::Type GetShapeStrippedType(mlir::TypeAttr type_attr);
 
-// Returns true if 'val' is not from Quantize op or
-// from Quantize Op with same quant type as 'qtype_attr'
+// Returns true if 'val' is neither from a Quantize op nor quantized, or if its
+// quantization element type matches 'qtype_attr'.
 bool NotFromQuantOpOrSameQuantType(mlir::Value val, mlir::TypeAttr qtype_attr);
 
 }  // namespace tflite

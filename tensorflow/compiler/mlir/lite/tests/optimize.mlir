@@ -5553,3 +5553,56 @@ func.func @do_not_fuse_sum_mul_with_arbitrary_factor(%arg0: tensor<2x3x4xf32>) -
   // CHECK:     tfl.mul
   // CHECK-NOT: "tfl.mean"
 }
+
+// CHECK-LABEL: @preserveQDQWithDifferentScaleAfterSlice
+func.func @preserveQDQWithDifferentScaleAfterSlice(%arg0: tensor<1x4x4x16x!quant.uniform<i8:f32, 0.01:0>>) -> tensor<1x4x4x8x!quant.uniform<i8:f32, 0.05:0>> {
+  %begin = arith.constant dense<[0, 0, 0, 8]> : tensor<4xi32>
+  %size = arith.constant dense<[1, 4, 4, 8]> : tensor<4xi32>
+  %slice = "tfl.slice"(%arg0, %begin, %size) : (tensor<1x4x4x16x!quant.uniform<i8:f32, 0.01:0>>, tensor<4xi32>, tensor<4xi32>) -> tensor<1x4x4x8x!quant.uniform<i8:f32, 0.01:0>>
+  %dq = "tfl.dequantize"(%slice) : (tensor<1x4x4x8x!quant.uniform<i8:f32, 0.01:0>>) -> tensor<1x4x4x8xf32>
+  %q = "tfl.quantize"(%dq) <{qtype = tensor<1x4x4x8x!quant.uniform<i8:f32, 0.05:0>>}> : (tensor<1x4x4x8xf32>) -> tensor<1x4x4x8x!quant.uniform<i8:f32, 0.05:0>>
+  func.return %q : tensor<1x4x4x8x!quant.uniform<i8:f32, 0.05:0>>
+
+  // CHECK: %[[SLICE:.*]] = "tfl.slice"
+  // CHECK: %[[DQ:.*]] = "tfl.dequantize"(%[[SLICE]])
+  // CHECK: %[[Q:.*]] = "tfl.quantize"(%[[DQ]])
+  // CHECK-SAME: 5.000000e-02
+  // CHECK: return %[[Q]]
+}
+
+// CHECK-LABEL: @eliminateQDQWithSameScaleAfterSlice
+func.func @eliminateQDQWithSameScaleAfterSlice(%arg0: tensor<1x4x4x16x!quant.uniform<i8:f32, 0.01:0>>) -> tensor<1x4x4x8x!quant.uniform<i8:f32, 0.01:0>> {
+  %begin = arith.constant dense<[0, 0, 0, 8]> : tensor<4xi32>
+  %size = arith.constant dense<[1, 4, 4, 8]> : tensor<4xi32>
+  %slice = "tfl.slice"(%arg0, %begin, %size) : (tensor<1x4x4x16x!quant.uniform<i8:f32, 0.01:0>>, tensor<4xi32>, tensor<4xi32>) -> tensor<1x4x4x8x!quant.uniform<i8:f32, 0.01:0>>
+  %dq = "tfl.dequantize"(%slice) : (tensor<1x4x4x8x!quant.uniform<i8:f32, 0.01:0>>) -> tensor<1x4x4x8xf32>
+  %q = "tfl.quantize"(%dq) <{qtype = tensor<1x4x4x8x!quant.uniform<i8:f32, 0.01:0>>}> : (tensor<1x4x4x8xf32>) -> tensor<1x4x4x8x!quant.uniform<i8:f32, 0.01:0>>
+  func.return %q : tensor<1x4x4x8x!quant.uniform<i8:f32, 0.01:0>>
+
+  // CHECK: %[[SLICE:.*]] = "tfl.slice"
+  // CHECK-NOT: "tfl.dequantize"
+  // CHECK-NOT: "tfl.quantize"
+  // CHECK: return %[[SLICE]]
+}
+
+// CHECK-LABEL: @preserveQDQWithDifferentScaleBeforeConv2d
+func.func @preserveQDQWithDifferentScaleBeforeConv2d(
+    %arg0: tensor<1x4x4x16x!quant.uniform<i8:f32, 0.01:0>>,
+    %filter: tensor<8x1x1x8x!quant.uniform<i8<-127:127>:f32:0, {0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1}>>,
+    %bias: tensor<8x!quant.uniform<i32:f32:0, {0.005, 0.005, 0.005, 0.005, 0.005, 0.005, 0.005, 0.005}>>)
+    -> tensor<1x4x4x8x!quant.uniform<i8:f32, 0.02:0>> {
+  %begin = arith.constant dense<[0, 0, 0, 8]> : tensor<4xi32>
+  %size = arith.constant dense<[1, 4, 4, 8]> : tensor<4xi32>
+  %slice = "tfl.slice"(%arg0, %begin, %size) : (tensor<1x4x4x16x!quant.uniform<i8:f32, 0.01:0>>, tensor<4xi32>, tensor<4xi32>) -> tensor<1x4x4x8x!quant.uniform<i8:f32, 0.01:0>>
+  %dq = "tfl.dequantize"(%slice) : (tensor<1x4x4x8x!quant.uniform<i8:f32, 0.01:0>>) -> tensor<1x4x4x8xf32>
+  %q = "tfl.quantize"(%dq) <{qtype = tensor<1x4x4x8x!quant.uniform<i8:f32, 0.05:0>>}> : (tensor<1x4x4x8xf32>) -> tensor<1x4x4x8x!quant.uniform<i8:f32, 0.05:0>>
+  %conv = "tfl.conv_2d"(%q, %filter, %bias) <{dilation_h_factor = 1 : i32, dilation_w_factor = 1 : i32, fused_activation_function = "NONE", padding = "SAME", stride_h = 1 : i32, stride_w = 1 : i32}> : (tensor<1x4x4x8x!quant.uniform<i8:f32, 0.05:0>>, tensor<8x1x1x8x!quant.uniform<i8<-127:127>:f32:0, {0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1}>>, tensor<8x!quant.uniform<i32:f32:0, {0.005, 0.005, 0.005, 0.005, 0.005, 0.005, 0.005, 0.005}>>) -> tensor<1x4x4x8x!quant.uniform<i8:f32, 0.02:0>>
+  func.return %conv : tensor<1x4x4x8x!quant.uniform<i8:f32, 0.02:0>>
+
+  // CHECK: %[[SLICE:.*]] = "tfl.slice"
+  // CHECK: %[[DQ:.*]] = "tfl.dequantize"(%[[SLICE]])
+  // CHECK: %[[Q:.*]] = "tfl.quantize"(%[[DQ]])
+  // CHECK-SAME: 5.000000e-02
+  // CHECK: %[[CONV:.*]] = "tfl.conv_2d"(%[[Q]]
+  // CHECK: return %[[CONV]]
+}
