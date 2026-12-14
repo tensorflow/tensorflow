@@ -7136,6 +7136,23 @@ TEST(ComputeLogicalBufferUnpaddedSizesTest, NestedTuple) {
   EXPECT_EQ(sizes[5], 16);   // out-of-range {0, 99}: fallback -> 16 bytes
 }
 
+TEST(ComputeLogicalBufferUnpaddedSizesTest, UnknownInstructionId) {
+  HloModuleProto hlo;
+  BufferAssignmentProto proto;
+
+  LogicalBufferProto* buffer = proto.add_logical_buffers();
+  buffer->set_id(0);
+  buffer->mutable_defined_at()->set_instruction_id(99);
+  buffer->set_size(128);
+
+  EXPECT_THAT(ComputeLogicalBufferUnpaddedSizes(hlo, proto),
+              absl_testing::StatusIs(absl::StatusCode::kInternal,
+                                     HasSubstr("unknown instruction_id 99")));
+  EXPECT_THAT(ComputePeakMemorySizes(proto, hlo),
+              absl_testing::StatusIs(absl::StatusCode::kInternal,
+                                     HasSubstr("unknown instruction_id 99")));
+}
+
 TEST(ComputeTotalAllocationBytesTest, EmptyProto) {
   BufferAssignmentProto proto;
   EXPECT_EQ(ComputeTotalAllocationBytes(proto, /*memory_color=*/0), 0);

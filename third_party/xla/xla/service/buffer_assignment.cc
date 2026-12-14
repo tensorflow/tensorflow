@@ -4364,8 +4364,14 @@ ComputeLogicalBufferUnpaddedSizes(
   absl::flat_hash_map<int64_t, int64_t> logical_buffer_unpadded_sizes;
   for (const LogicalBufferProto& buffer_proto :
        buffer_assignment_proto.logical_buffers()) {
-    const HloInstructionProto* instruction_proto =
-        id_to_instruction.at(buffer_proto.defined_at().instruction_id());
+    int64_t instruction_id = buffer_proto.defined_at().instruction_id();
+    auto it = id_to_instruction.find(instruction_id);
+    if (it == id_to_instruction.end()) {
+      return Internal(
+          "LogicalBufferProto %d references unknown instruction_id %d",
+          buffer_proto.id(), instruction_id);
+    }
+    const HloInstructionProto* instruction_proto = it->second;
     const xla::ShapeProto* subshape_proto = &instruction_proto->shape();
 
     // If this buffer is returned as a part of a tuple, dig into said tuple to
