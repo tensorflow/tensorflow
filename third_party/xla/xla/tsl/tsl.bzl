@@ -820,6 +820,7 @@ def tsl_pybind_extension_opensource(
         deprecation = deprecation,
         restricted_to = restricted_to,
         compatible_with = compatible_with,
+        type_checking = False,
     )
 
 def nvtx_headers():

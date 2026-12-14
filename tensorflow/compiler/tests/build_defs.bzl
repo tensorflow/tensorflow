@@ -100,6 +100,7 @@ def tf_xla_py_test(
         srcs = srcs,
         deps = deps,
         testonly = 1,
+        type_checking = False,
     )
     for backend in backends:
         test_name = "{}_{}".format(name, backend)

@@ -106,5 +106,5 @@ def py_binary_tf_core(name, visibility = [], **kwargs):
     py_binary(
         name = wrapped_binary_name,
         visibility = visibility,
-        **kwargs
+        **({"type_checking": False} | kwargs)
     )
