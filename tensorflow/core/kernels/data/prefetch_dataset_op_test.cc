@@ -12,11 +12,23 @@ limitations under the License.
 
 #include "tensorflow/core/kernels/data/prefetch_dataset_op.h"
 
+#include <cstdint>
+#include <cstdlib>
+#include <string>
+#include <vector>
+
+#include <gmock/gmock.h>
+#include <gtest/gtest.h>
+#include "absl/status/status.h"
 #include "tensorflow/core/data/dataset_test_base.h"
+#include "tensorflow/core/platform/env.h"
 
 namespace tensorflow {
 namespace data {
 namespace {
+
+using ::testing::HasSubstr;
+using ::testing::Not;
 
 constexpr char kNodeName[] = "prefetch_dataset";
 
@@ -75,6 +87,92 @@ class PrefetchDatasetParams : public DatasetParams {
   bool legacy_autotune_;
   int64_t buffer_size_min_;
 };
+
+class SleepDatasetParams : public DatasetParams {
+ public:
+  template <typename T>
+  SleepDatasetParams(T input_dataset_params, int64_t sleep_microseconds,
+                     DataTypeVector output_dtypes,
+                     std::vector<PartialTensorShape> output_shapes,
+                     std::string node_name)
+      : DatasetParams(std::move(output_dtypes), std::move(output_shapes),
+                      std::move(node_name)),
+        sleep_microseconds_(sleep_microseconds) {
+    input_dataset_params_.push_back(std::make_unique<T>(input_dataset_params));
+    iterator_prefix_ =
+        name_utils::IteratorPrefix(input_dataset_params.dataset_type(),
+                                   input_dataset_params.iterator_prefix());
+  }
+
+  std::vector<Tensor> GetInputTensors() const override {
+    return {CreateTensor<int64_t>(TensorShape({}), {sleep_microseconds_})};
+  }
+
+  absl::Status GetInputNames(
+      std::vector<std::string>* input_names) const override {
+    input_names->clear();
+    input_names->emplace_back("input_dataset");
+    input_names->emplace_back("sleep_microseconds");
+    return absl::OkStatus();
+  }
+
+  absl::Status GetAttributes(AttributeVector* attr_vector) const override {
+    attr_vector->clear();
+    attr_vector->emplace_back("output_types", output_dtypes_);
+    attr_vector->emplace_back("output_shapes", output_shapes_);
+    return absl::OkStatus();
+  }
+
+  std::string dataset_type() const override { return "Sleep"; }
+
+ private:
+  int64_t sleep_microseconds_;
+};
+
+class EnvVarGuard {
+ public:
+  EnvVarGuard(const char* name, const char* value) : name_(name) {
+    const char* previous_value = std::getenv(name_);
+    if (previous_value != nullptr) {
+      had_previous_value_ = true;
+      previous_value_ = previous_value;
+    }
+    setenv(name_, value, /*overwrite=*/1);
+  }
+
+  ~EnvVarGuard() {
+    if (had_previous_value_) {
+      setenv(name_, previous_value_.c_str(), /*overwrite=*/1);
+    } else {
+      unsetenv(name_);
+    }
+  }
+
+ private:
+  const char* name_;
+  bool had_previous_value_ = false;
+  std::string previous_value_;
+};
+
+PrefetchDatasetParams SlowPrefetchDatasetParams() {
+  auto sleep_dataset_params = SleepDatasetParams(
+      TensorSliceDatasetParams(
+          /*components=*/{CreateTensor<int64_t>(TensorShape{2, 1}, {0, 1})},
+          /*node_name=*/"tensor_slice"),
+      /*sleep_microseconds=*/200000,
+      /*output_dtypes=*/{DT_INT64},
+      /*output_shapes=*/{PartialTensorShape({1})},
+      /*node_name=*/"sleep");
+  return PrefetchDatasetParams(
+      /*input_dataset_params=*/sleep_dataset_params,
+      /*buffer_size=*/1,
+      /*output_dtypes=*/{DT_INT64},
+      /*output_shapes=*/{PartialTensorShape({1})},
+      /*slack_period=*/0,
+      /*legacy_autotune=*/true,
+      /*buffer_size_min=*/0,
+      /*node_name=*/kNodeName);
+}
 
 // Test case 1: positive buffer size.
 PrefetchDatasetParams PrefetchDatasetParams1() {
@@ -346,6 +444,60 @@ TEST_F(PrefetchDatasetOpTest, CancelIterator) {
       iterator_->GetNext(iterator_ctx_.get(), &next, &end_of_sequence);
   EXPECT_EQ(status.code(), absl::StatusCode::kCancelled);
   EXPECT_FALSE(end_of_sequence);
+}
+
+TEST_F(PrefetchDatasetOpTest, SlowConsumerDoesNotReportStarvation) {
+  auto dataset_params = PrefetchDatasetParams1();
+  TF_ASSERT_OK(Initialize(dataset_params));
+  std::vector<Tensor> next;
+  bool end_of_sequence = false;
+  TF_ASSERT_OK(
+      iterator_->GetNext(iterator_ctx_.get(), &next, &end_of_sequence));
+
+  ::testing::internal::CaptureStderr();
+  Env::Default()->SleepForMicroseconds(11000000);
+  absl::Status status =
+      iterator_->GetNext(iterator_ctx_.get(), &next, &end_of_sequence);
+  std::string logs = ::testing::internal::GetCapturedStderr();
+
+  TF_EXPECT_OK(status);
+  EXPECT_FALSE(end_of_sequence);
+  EXPECT_THAT(logs, Not(HasSubstr("SEVERE STARVATION")));
+}
+
+TEST_F(PrefetchDatasetOpTest, EmptyBufferWaitReportsStarvation) {
+  EnvVarGuard threshold("TF_DATA_PREFETCH_STARVATION_THRESHOLD_US", "100000");
+  auto dataset_params = SlowPrefetchDatasetParams();
+  TF_ASSERT_OK(Initialize(dataset_params));
+  std::vector<Tensor> next;
+  bool end_of_sequence = false;
+
+  ::testing::internal::CaptureStderr();
+  absl::Status status =
+      iterator_->GetNext(iterator_ctx_.get(), &next, &end_of_sequence);
+  std::string logs = ::testing::internal::GetCapturedStderr();
+
+  TF_EXPECT_OK(status);
+  EXPECT_FALSE(end_of_sequence);
+  EXPECT_THAT(logs, HasSubstr("SEVERE STARVATION"));
+  EXPECT_THAT(logs, HasSubstr("buffer was empty"));
+}
+
+TEST_F(PrefetchDatasetOpTest, StarvationWarningsCanBeDisabled) {
+  EnvVarGuard threshold("TF_DATA_PREFETCH_STARVATION_THRESHOLD_US", "0");
+  auto dataset_params = SlowPrefetchDatasetParams();
+  TF_ASSERT_OK(Initialize(dataset_params));
+  std::vector<Tensor> next;
+  bool end_of_sequence = false;
+
+  ::testing::internal::CaptureStderr();
+  absl::Status status =
+      iterator_->GetNext(iterator_ctx_.get(), &next, &end_of_sequence);
+  std::string logs = ::testing::internal::GetCapturedStderr();
+
+  TF_EXPECT_OK(status);
+  EXPECT_FALSE(end_of_sequence);
+  EXPECT_THAT(logs, Not(HasSubstr("SEVERE STARVATION")));
 }
 
 }  // namespace
