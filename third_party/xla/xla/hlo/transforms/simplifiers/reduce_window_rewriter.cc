@@ -676,20 +676,29 @@ static absl::StatusOr<bool> TryOptimizeCumSumOrProd(
   return true;
 }
 
-// Returns true if it is safe to rewrite the scan as a tree reduction with
-// `init_source` as the seed. RewriteScanAsTreeReduction folds the init into
-// both tree levels, which changes the result unless the extra fold is a
-// no-op: the init is the combiner's identity, or the combiner is idempotent
-// in the init (min/max), or the init is absorbing.
-static bool IsTreeRewriteSafeInit(const HloScanInstruction* scan,
-                                  const HloInstruction* init_source) {
-  const HloInstruction* root = scan->to_apply()->root_instruction();
-  if (root->opcode() != HloOpcode::kTuple || root->operand_count() != 2 ||
-      root->operand(0) != root->operand(1) ||
-      root->operand(0)->operand_count() != 2) {
+// Returns true if `scan` can be safely lowered to a `reduce-window` with
+// `init_source` as the initial value. `reduce-window` pads with `init_value`
+// (and tree rewrites also fold it into both tree levels), which changes the
+// result unless extra folds of `init_source` are a no-op: the init is the
+// binary combiner's identity, the combiner is idempotent in the init (min/max),
+// or the init is absorbing.
+static bool IsReduceWindowSafeInit(const HloScanInstruction* scan,
+                                   const HloInstruction* init_source) {
+  const HloComputation* to_apply = scan->to_apply();
+  const HloInstruction* root = to_apply->root_instruction();
+  if (to_apply->num_parameters() != 2 || root->opcode() != HloOpcode::kTuple ||
+      root->operand_count() != 2 || root->operand(0) != root->operand(1)) {
     return false;
   }
-  switch (root->operand(0)->opcode()) {
+  const HloInstruction* combiner = root->operand(0);
+  const HloInstruction* p0 = to_apply->parameter_instruction(0);
+  const HloInstruction* p1 = to_apply->parameter_instruction(1);
+  if (combiner->operand_count() != 2 ||
+      !((combiner->operand(0) == p0 && combiner->operand(1) == p1) ||
+        (combiner->operand(0) == p1 && combiner->operand(1) == p0))) {
+    return false;
+  }
+  switch (combiner->opcode()) {
     case HloOpcode::kMinimum:
     case HloOpcode::kMaximum:
       // Idempotent: folding any init again is a no-op.
@@ -745,19 +754,18 @@ static absl::StatusOr<bool> TryOptimizeAssociativeScan(
     return false;
   }
 
+  if (!IsReduceWindowSafeInit(scan, init_source)) {
+    // Both the single reduce-window (which pads with the init value) and the
+    // tree rewrite (which also folds it into both levels) require extra folds
+    // of the init to be a no-op; leave other scans to ScanExpander.
+    return false;
+  }
+
   // Dynamic scan dimensions cannot use the tree rewrite (it reshapes the
   // scan dimension); keep the single reduce-window form.
   const bool use_single_reduce_window =
       base_length == 0 || scan_length <= base_length ||
       operand_shape.is_dynamic_dimension(scan_dim);
-  if (!use_single_reduce_window && !IsTreeRewriteSafeInit(scan, init_source)) {
-    // The tree rewrite folds the init into both tree levels, which is only
-    // correct when the extra fold is a no-op (an identity, idempotent, or
-    // absorbing init for the combiner). A single reduce-window handles any
-    // scalar init but is quadratic in the scan length, so past base_length
-    // the scan is left to ScanExpander.
-    return false;
-  }
 
   absl::StatusOr<HloComputation*> scan_to_apply_or =
       ScalarizeComputation(scan->to_apply(), parent);

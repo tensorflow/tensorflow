@@ -493,9 +493,9 @@ ENTRY entry (arg: f32[256], init: f32[]) -> f32[256] {
   )");
 }
 
-TEST_F(ReduceWindowRewriterTest, OptimizeShortScanWithNonConstantInit) {
-  // Below base_length the single reduce-window form folds the seed exactly
-  // once per output, which is correct for any scalar init.
+TEST_F(ReduceWindowRewriterTest, NoOptimizeShortScanWithNonConstantInit) {
+  // Even a single reduce-window pads with the init value, so non-identity
+  // inits cannot be lowered safely for non-idempotent combiners.
   const char* hlo = R"(
 HloModule scan
 
@@ -510,6 +510,49 @@ ENTRY entry (arg: f32[64], init: f32[]) -> f32[64] {
   arg = f32[64]{0} parameter(0)
   init = f32[] parameter(1)
   scan = (f32[64]{0}, f32[]) scan(f32[64]{0} %arg, f32[] %init), dimensions={0}, num_carries=1, to_apply=%add_float, is_associative=true
+  ROOT result = f32[64]{0} get-tuple-element(scan), index=0
+})";
+
+  CheckScanRewrite(hlo, std::nullopt);
+}
+
+TEST_F(ReduceWindowRewriterTest, NoOptimizeShortScanWithNonIdentityInit) {
+  const char* hlo = R"(
+HloModule scan
+
+add_float {
+  lhs = f32[] parameter(0)
+  rhs = f32[] parameter(1)
+  add = f32[] add(lhs, rhs)
+  ROOT tuple = (f32[], f32[]) tuple(add, add)
+}
+
+ENTRY entry (arg: f32[64]) -> f32[64] {
+  arg = f32[64]{0} parameter(0)
+  init = f32[] constant(7)
+  scan = (f32[64]{0}, f32[]) scan(f32[64]{0} %arg, f32[] %init), dimensions={0}, num_carries=1, to_apply=%add_float, is_associative=true
+  ROOT result = f32[64]{0} get-tuple-element(scan), index=0
+})";
+
+  CheckScanRewrite(hlo, std::nullopt);
+}
+
+TEST_F(ReduceWindowRewriterTest, OptimizeShortMinScanWithArbitraryInit) {
+  // Min is idempotent in the init and parameter order does not matter.
+  const char* hlo = R"(
+HloModule scan
+
+min_float {
+  lhs = f32[] parameter(0)
+  rhs = f32[] parameter(1)
+  min = f32[] minimum(rhs, lhs)
+  ROOT tuple = (f32[], f32[]) tuple(min, min)
+}
+
+ENTRY entry (arg: f32[64], init: f32[]) -> f32[64] {
+  arg = f32[64]{0} parameter(0)
+  init = f32[] parameter(1)
+  scan = (f32[64]{0}, f32[]) scan(f32[64]{0} %arg, f32[] %init), dimensions={0}, num_carries=1, to_apply=%min_float, is_associative=true
   ROOT result = f32[64]{0} get-tuple-element(scan), index=0
 })";
 
@@ -768,6 +811,76 @@ ENTRY entry {
 // CHECK-LABEL: %cumsum_b
 // CHECK: window={size=1x128 pad=0_0x127_0}
 )");
+}
+
+TEST_F(ReduceWindowRewriterTest, NoOptimizeScanWithCompoundAddBody) {
+  // (a + b) + 1 is associative with identity -1, not 0; the root add does not
+  // directly combine the two parameters.
+  CheckScanRewrite(R"hlo(
+HloModule shifted_add
+
+shifted_add {
+  inp = s32[] parameter(0)
+  car = s32[] parameter(1)
+  one = s32[] constant(1)
+  sum0 = s32[] add(car, inp)
+  sum1 = s32[] add(sum0, one)
+  ROOT out = (s32[], s32[]) tuple(sum1, sum1)
+}
+
+ENTRY entry {
+  p0 = s32[256]{0} parameter(0)
+  z = s32[] constant(0)
+  s = (s32[256]{0}, s32[]) scan(p0, z), dimensions={0}, num_carries=1,
+      to_apply=shifted_add, is_associative=true
+  ROOT r = s32[256]{0} get-tuple-element(s), index=0
+})hlo",
+                   std::nullopt);
+}
+
+TEST_F(ReduceWindowRewriterTest, NoOptimizeScanWithCompoundMinBody) {
+  // min(a + b, 100) ends in minimum, but is not idempotent in arbitrary inits.
+  CheckScanRewrite(R"hlo(
+HloModule clamped_add
+
+clamped_add {
+  inp = s32[] parameter(0)
+  car = s32[] parameter(1)
+  cap = s32[] constant(100)
+  sum = s32[] add(car, inp)
+  clamped = s32[] minimum(sum, cap)
+  ROOT out = (s32[], s32[]) tuple(clamped, clamped)
+}
+
+ENTRY entry {
+  p0 = s32[256]{0} parameter(0)
+  init = s32[] constant(5)
+  s = (s32[256]{0}, s32[]) scan(p0, init), dimensions={0}, num_carries=1,
+      to_apply=clamped_add, is_associative=true
+  ROOT r = s32[256]{0} get-tuple-element(s), index=0
+})hlo",
+                   std::nullopt);
+}
+
+TEST_F(ReduceWindowRewriterTest, NoOptimizeScanWithDuplicateParamCombiner) {
+  CheckScanRewrite(R"hlo(
+HloModule dup_param
+
+dup_add {
+  inp = s32[] parameter(0)
+  car = s32[] parameter(1)
+  doubled = s32[] add(inp, inp)
+  ROOT out = (s32[], s32[]) tuple(doubled, doubled)
+}
+
+ENTRY entry {
+  p0 = s32[256]{0} parameter(0)
+  z = s32[] constant(0)
+  s = (s32[256]{0}, s32[]) scan(p0, z), dimensions={0}, num_carries=1,
+      to_apply=dup_add, is_associative=true
+  ROOT r = s32[256]{0} get-tuple-element(s), index=0
+})hlo",
+                   std::nullopt);
 }
 
 }  // namespace

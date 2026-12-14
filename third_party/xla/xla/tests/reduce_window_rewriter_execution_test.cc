@@ -14,6 +14,7 @@ limitations under the License.
 ==============================================================================*/
 
 #include <cstdint>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -99,6 +100,66 @@ ENTRY entry {
   Literal expected = LiteralUtil::CreateR1<int32_t>(prefix_sums);
 
   EXPECT_EQ(result.ToStatic(), expected);
+}
+
+TEST_F(ReduceWindowRewriterExecutionTest, AssociativeScanCompoundCombiner) {
+  // (a + b) + 1 is associative with identity -1, not 0; its root add does not
+  // directly combine the two parameters, so AssociativeScanRewriter must not
+  // lower it as a tree of reduce-windows with init 0.
+  absl::string_view hlo_string = R"(
+HloModule shifted_add
+
+shifted_add {
+  inp = s32[2] parameter(0)
+  car = s32[2] parameter(1)
+  one = s32[] constant(1)
+  one_bcast = s32[2] broadcast(one), dimensions={}
+  sum0 = s32[2] add(car, inp)
+  sum1 = s32[2] add(sum0, one_bcast)
+  ROOT out = (s32[2], s32[2]) tuple(sum1, sum1)
+}
+
+ENTRY entry {
+  p0 = s32[64,2] parameter(0)
+  zero = s32[] constant(0)
+  init = s32[2] broadcast(zero), dimensions={}
+  s = (s32[64,2], s32[2]) scan(p0, init), dimensions={0}, num_carries=1,
+      to_apply=shifted_add, is_associative=true
+  ROOT r = s32[64,2] get-tuple-element(s), index=0
+}
+)";
+
+  EXPECT_TRUE(RunAndCompare(hlo_string, std::nullopt));
+}
+
+TEST_F(ReduceWindowRewriterExecutionTest,
+       ShortAssociativeScanOnPaddedInputWithNonIdentityInit) {
+  // Short associative scans must not lower to a single reduce-window with a
+  // non-identity init: downstream passes (such as AlgebraicSimplifier's pad
+  // folding) assume reduce-window's init is an identity and drop the padded
+  // elements when folding `pad` into the window padding.
+  absl::string_view hlo_string = R"(
+HloModule padded_short_scan
+
+add_s32 {
+  inp = s32[2] parameter(0)
+  car = s32[2] parameter(1)
+  sum = s32[2] add(car, inp)
+  ROOT out = (s32[2], s32[2]) tuple(sum, sum)
+}
+
+ENTRY entry {
+  p0 = s32[3,2] parameter(0)
+  five = s32[] constant(5)
+  padded = s32[4,2] pad(p0, five), padding=1_0_0x0_0_0
+  init = s32[2] broadcast(five), dimensions={}
+  s = (s32[4,2], s32[2]) scan(padded, init), dimensions={0}, num_carries=1,
+      to_apply=add_s32, is_associative=true
+  ROOT r = s32[4,2] get-tuple-element(s), index=0
+}
+)";
+
+  EXPECT_TRUE(RunAndCompare(hlo_string, std::nullopt));
 }
 
 }  // namespace
