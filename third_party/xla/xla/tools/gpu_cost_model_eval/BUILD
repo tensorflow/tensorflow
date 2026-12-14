@@ -129,7 +129,10 @@ xla_cc_test(
     name = "get_backend_estimates_test",
     srcs = ["get_backend_estimates_test.cc"],
     # Needs GPU build configuration for NVPTX/AMDGPU compiler and CUDA/ROCm deps.
-    tags = ["gpu"],
+    tags = [
+        "gpu",
+        "nomsan",  # Pulls in precompiled NVIDIA libraries which cause false positives in MSan.
+    ],
     deps = [
         ":config_estimates_proto_cc",
         ":get_backend_estimates_lib",
