@@ -137,8 +137,16 @@ std::unique_ptr<InterpreterClient> MakeAotAwareInterpreterClient(
        artifact_dir = std::string{artifact_dir},
        mode]() -> std::unique_ptr<HloEvaluatorInterface> {
         switch (mode) {
-          case AotMode::kDisabled:
-            return factory();
+          case AotMode::kDisabled: {
+            const char* disable_cache =
+                std::getenv("XLA_TEST_DISABLE_IN_MEMORY_EVALUATOR_CACHE");
+            if (disable_cache != nullptr && disable_cache[0] != '\0' &&
+                absl::string_view(disable_cache) != "0") {
+              return factory();
+            }
+            return std::make_unique<InMemoryCachingHloEvaluator>(
+                factory(), &InMemoryHloEvaluatorCache::Global());
+          }
           case AotMode::kCompile:
             return std::make_unique<CachingHloEvaluator>(
                 factory(), std::move(artifact_dir),

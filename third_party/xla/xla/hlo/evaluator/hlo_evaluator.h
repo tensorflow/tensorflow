@@ -25,6 +25,7 @@ limitations under the License.
 #include <memory>
 #include <optional>
 #include <random>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -256,6 +257,10 @@ class HloEvaluator : public ConstDfsHloVisitorWithDefault,
   // Enable the fast path for certain operations like dot or convolution.
   void set_use_fast_path(bool value) override { use_fast_path_ = value; }
 
+  bool use_fast_path() const { return use_fast_path_; }
+
+  std::optional<std::string> EvaluationCacheKey() const override;
+
   // Use fast path that doesn't use embedded evaluators in reduce.
   void set_reduce_use_fast_path(bool value) { use_fast_path_reduce_ = value; }
 
@@ -459,6 +464,10 @@ class HloEvaluator : public ConstDfsHloVisitorWithDefault,
   }
 
  protected:
+  // Returns a cache key encoding base HloEvaluator configuration, or
+  // std::nullopt when observers or non-default reduce paths are active.
+  std::optional<std::string> BaseEvaluationCacheKey() const;
+
   // Evaluates the given instruction, and stores the evaluation result in the
   // evaluation state.
   //

@@ -7663,4 +7663,20 @@ absl::Status HloEvaluator::HandlePad(const HloInstruction* pad) {
   return absl::OkStatus();
 }
 
+std::optional<std::string> HloEvaluator::BaseEvaluationCacheKey() const {
+  if (eval_literal_handler_ != nullptr || trace_mac_handler_ != nullptr ||
+      !use_fast_path_reduce_) {
+    return std::nullopt;
+  }
+  return absl::StrCat("HloEvaluator:", use_fast_path_, ":",
+                      max_loop_iterations_);
+}
+
+std::optional<std::string> HloEvaluator::EvaluationCacheKey() const {
+  if (typeid(*this) != typeid(HloEvaluator)) {
+    return std::nullopt;
+  }
+  return BaseEvaluationCacheKey();
+}
+
 }  // namespace xla

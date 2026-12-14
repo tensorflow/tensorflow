@@ -17,6 +17,8 @@ limitations under the License.
 #define XLA_HLO_EVALUATOR_HLO_EVALUATOR_INTERFACE_H_
 
 #include <functional>
+#include <optional>
+#include <string>
 
 #include "absl/status/statusor.h"
 #include "absl/types/span.h"
@@ -64,6 +66,14 @@ class HloEvaluatorInterface {
 
   // Sets a handler that is called during evaluation for each literal.
   virtual void set_eval_literal_handler(EvalLiteralHandler handler) {}
+
+  // Returns a key encoding evaluator configuration if pure evaluations are safe
+  // to memoize across calls, or std::nullopt to bypass caching. Defaults to
+  // std::nullopt so uninspected implementations and subclasses are never
+  // memoized without opting in.
+  virtual std::optional<std::string> EvaluationCacheKey() const {
+    return std::nullopt;
+  }
 };
 }  // namespace xla
 
