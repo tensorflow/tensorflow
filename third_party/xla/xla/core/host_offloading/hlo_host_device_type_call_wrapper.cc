@@ -336,13 +336,8 @@ absl::StatusOr<bool> CleanUpHostComputationDevicePlacementAnnotations(
             << redundant_annotation->ToString();
     CHECK_EQ(redundant_annotation->operand_count(), 1)
         << "A device placement annotation must have exactly one operand.";
-    for (HloInstruction* user : redundant_annotation->users()) {
-      for (int64_t operand_index :
-           user->operand_indices(redundant_annotation)) {
-        ABSL_RETURN_IF_ERROR(user->ReplaceOperandWith(
-            operand_index, redundant_annotation->mutable_operand(0)));
-      }
-    }
+    ABSL_RETURN_IF_ERROR(redundant_annotation->ReplaceAllUsesWith(
+        redundant_annotation->mutable_operand(0)));
     ABSL_RETURN_IF_ERROR(redundant_annotation->parent()->RemoveInstruction(
         redundant_annotation));
   }
@@ -364,17 +359,17 @@ absl::Status CloneAnnotationToDestination(
     HloInstruction* destination_computation_caller_instruction,
     const HloInstruction* original_annotation,
     HloInstruction* destination_instruction) {
+  // Snapshot users before adding `moved_annotation` and calling
+  // `ReplaceOperandWith`, which mutates `destination_instruction->users()`.
+  const std::vector<HloInstruction*> destination_users =
+      destination_instruction->users();
   HloInstruction* moved_annotation = destination_computation->AddInstruction(
       original_annotation->CloneWithNewOperands(original_annotation->shape(),
                                                 {destination_instruction},
                                                 "move_to_caller"));
 
   bool used_new_annotation = false;
-  for (HloInstruction* destination_user : destination_instruction->users()) {
-    if (destination_user == moved_annotation) {
-      // Do not replace the annotation with itself.
-      continue;
-    }
+  for (HloInstruction* destination_user : destination_users) {
     if (destination_user->IsCustomCall(memory_annotations::kDevicePlacement)) {
       // The destination already has an annotation.
       if (!DevicePlacementMemorySpaceIsSame(original_annotation,
