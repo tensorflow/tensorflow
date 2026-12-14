@@ -43,6 +43,7 @@ limitations under the License.
 #include "xla/service/compiled_module.h"
 #include "xla/service/hlo.pb.h"
 #include "xla/stream_executor/abi/executable_abi_version.h"
+#include "xla/tsl/concurrency/ref_count.h"
 
 namespace xla {
 
@@ -118,7 +119,7 @@ class StreamExecutorExecutable : public PjRtExecutable {
   absl::StatusOr<std::unique_ptr<PjRtExecutableAbiVersion>> GetAbiVersion()
       const override;
 
-  static absl::StatusOr<std::unique_ptr<StreamExecutorExecutable>> Deserialize(
+  static absl::StatusOr<tsl::RCReference<StreamExecutorExecutable>> Deserialize(
       riegeli::Any<riegeli::Reader*> reader,
       const PjRtTopologyDescription& topology,
       std::optional<CompileOptions> options = std::nullopt);

@@ -1494,8 +1494,11 @@ class PjRtLoadedExecutable {
   };
 
   PjRtLoadedExecutable() {
-    executable_forwarder_ = std::make_unique<PjRtExecutableForwarder>(this);
+    executable_forwarder_ = tsl::MakeRef<PjRtExecutableForwarder>(this);
   }
+
+  PjRtLoadedExecutable(const PjRtLoadedExecutable&) = delete;
+  PjRtLoadedExecutable& operator=(const PjRtLoadedExecutable&) = delete;
 
   virtual ~PjRtLoadedExecutable() = default;
 
@@ -1789,7 +1792,7 @@ class PjRtLoadedExecutable {
   };
 
  private:
-  std::unique_ptr<PjRtExecutableForwarder> executable_forwarder_;
+  tsl::RCReference<PjRtExecutableForwarder> executable_forwarder_;
 };
 
 // This class is used to provide a wrapper around a PjRtLoadedExecutable that

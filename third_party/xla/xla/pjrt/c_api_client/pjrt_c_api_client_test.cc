@@ -69,6 +69,7 @@ limitations under the License.
 #include "xla/shape.h"
 #include "xla/shape_util.h"
 #include "xla/tests/literal_test_util.h"
+#include "xla/tsl/concurrency/ref_count.h"
 #include "xla/tsl/lib/core/status_test_util.h"
 #include "xla/tsl/platform/env.h"
 #include "xla/tsl/platform/errors.h"
@@ -1425,10 +1426,10 @@ ENTRY main() -> f32[4] {
     return nullptr;
   };
 
-  PjRtCApiExecutable executable(
+  auto executable = tsl::MakeRef<PjRtCApiExecutable>(
       &mock_api, reinterpret_cast<PJRT_Executable*>(&serialized_proto));
   ASSERT_OK_AND_ASSIGN(std::vector<std::shared_ptr<HloModule>> modules,
-                       executable.GetHloModules());
+                       executable->GetHloModules());
   ASSERT_EQ(modules.size(), 1);
   const HloInstruction* root =
       modules[0]->entry_computation()->root_instruction();

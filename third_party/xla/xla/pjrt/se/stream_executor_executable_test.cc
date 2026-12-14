@@ -30,6 +30,7 @@ limitations under the License.
 #include "xla/service/mock_compiled_module.h"
 #include "xla/stream_executor/abi/executable_abi_version.h"
 #include "xla/stream_executor/abi/executable_abi_version.pb.h"
+#include "xla/tsl/concurrency/ref_count.h"
 #include "xla/tsl/util/proto/proto_matchers.h"
 
 namespace xla {
@@ -55,12 +56,12 @@ TEST(StreamExecutorExecutableTest, GetAbiVersion) {
       .WillRepeatedly(Return(hlo_module));
   EXPECT_CALL(*module, GetExecutableAbiVersion())
       .WillOnce(Return(executable_abi_version));
-  StreamExecutorExecutable executable(kPlatformId, CompileOptions(),
-                                      std::move(module), 0, 0, "name",
-                                      "fingerprint", "memory_kind");
+  auto executable = tsl::MakeRef<StreamExecutorExecutable>(
+      kPlatformId, CompileOptions(), std::move(module), 0, 0, "name",
+      "fingerprint", "memory_kind");
 
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtExecutableAbiVersion> abi_version,
-                       executable.GetAbiVersion());
+                       executable->GetAbiVersion());
   EXPECT_EQ(abi_version->platform_id(), kPlatformId);
 
   ASSERT_OK_AND_ASSIGN(PjRtExecutableAbiVersionProto proto,

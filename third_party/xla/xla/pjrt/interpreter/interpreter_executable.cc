@@ -59,6 +59,7 @@ limitations under the License.
 #include "xla/service/hlo_module_util.h"
 #include "xla/service/hlo_verifier.h"
 #include "xla/shape.h"
+#include "xla/tsl/concurrency/ref_count.h"
 #include "xla/tsl/lib/strings/proto_serialization.h"
 #include "xla/util.h"
 #include "xla/xla.pb.h"
@@ -158,7 +159,7 @@ absl::StatusOr<std::string> InterpreterExecutable::SerializeExecutable() const {
   return serialized_proto;
 }
 
-/*static*/ absl::StatusOr<std::unique_ptr<InterpreterExecutable>>
+/*static*/ absl::StatusOr<tsl::RCReference<InterpreterExecutable>>
 InterpreterExecutable::Deserialize(
     absl::string_view serialized,
     std::optional<InterpreterTopologyDescription> topology,
@@ -204,7 +205,7 @@ InterpreterExecutable::Deserialize(
             return OpDynamismSupport::kOptional;
           }));
 
-  return std::make_unique<InterpreterExecutable>(
+  return tsl::MakeRef<InterpreterExecutable>(
       std::move(hlo_module), std::move(dynamic_dimension_inference),
       std::move(compile_options),
       topology.has_value() ? *std::move(topology)
@@ -244,7 +245,7 @@ absl::StatusOr<Shape> ChooseCompactLayoutForShape(const Shape& shape) {
   return LayoutUtil::GetWithDefaultLayout(shape);
 }
 
-absl::StatusOr<std::unique_ptr<InterpreterExecutable>>
+absl::StatusOr<tsl::RCReference<InterpreterExecutable>>
 CompileInterpreterExecutableInternal(
     const XlaComputation& computation,
     const std::vector<const Shape*>& argument_shapes,
@@ -300,14 +301,14 @@ CompileInterpreterExecutableInternal(
             return OpDynamismSupport::kOptional;
           }));
 
-  return std::make_unique<InterpreterExecutable>(
+  return tsl::MakeRef<InterpreterExecutable>(
       std::move(hlo_module), std::move(dynamic_dimension_inference),
       std::move(options), topology);
 }
 
 }  // namespace
 
-absl::StatusOr<std::unique_ptr<InterpreterExecutable>>
+absl::StatusOr<tsl::RCReference<InterpreterExecutable>>
 CompileInterpreterExecutable(const XlaComputation& computation,
                              CompileOptions options,
                              const InterpreterTopologyDescription& topology) {
@@ -333,7 +334,7 @@ CompileInterpreterExecutable(const XlaComputation& computation,
       topology);
 }
 
-absl::StatusOr<std::unique_ptr<InterpreterExecutable>>
+absl::StatusOr<tsl::RCReference<InterpreterExecutable>>
 CompileInterpreterExecutable(MaybeOwningMlirModule module,
                              CompileOptions options,
                              const InterpreterTopologyDescription& topology) {

@@ -81,6 +81,7 @@ limitations under the License.
 #include "xla/stream_executor/platform/initialize.h"
 #include "xla/stream_executor/stream_executor.h"
 #include "xla/tsl/concurrency/async_value.h"
+#include "xla/tsl/concurrency/ref_count.h"
 #include "xla/tsl/lib/core/status_test_util.h"
 #include "xla/tsl/platform/env.h"
 #include "xla/tsl/platform/statusor.h"
@@ -649,7 +650,7 @@ TEST(PjRtStreamExecutorClientTest,
                    " --xla_gpu_executable_warn_stuck_timeout=15"
                    " --xla_gpu_executable_terminate_timeout=45"));
 
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<StreamExecutorExecutable> deserialized,
+  ASSERT_OK_AND_ASSIGN(tsl::RCReference<StreamExecutorExecutable> deserialized,
                        StreamExecutorExecutable::Deserialize(
                            riegeli::StringReader<>(serialized), *topology,
                            /*options=*/std::nullopt));
@@ -733,7 +734,7 @@ TEST(PjRtStreamExecutorClientTest,
   ScopedXlaFlags scoped_flags("--xla_gpu_execution_terminate_timeout=240s");
 
   ASSERT_OK_AND_ASSIGN(
-      std::unique_ptr<StreamExecutorExecutable> deserialized_empty,
+      tsl::RCReference<StreamExecutorExecutable> deserialized_empty,
       StreamExecutorExecutable::Deserialize(
           riegeli::StringReader<>(serialized_empty), *topology,
           /*options=*/std::nullopt));
@@ -745,7 +746,7 @@ TEST(PjRtStreamExecutorClientTest,
   EXPECT_FALSE(loaded_empty->build_options().has_debug_options());
 
   ASSERT_OK_AND_ASSIGN(
-      std::unique_ptr<StreamExecutorExecutable> deserialized_env_only,
+      tsl::RCReference<StreamExecutorExecutable> deserialized_env_only,
       StreamExecutorExecutable::Deserialize(
           riegeli::StringReader<>(serialized_env_only), *topology,
           /*options=*/std::nullopt));
@@ -788,7 +789,7 @@ TEST(PjRtStreamExecutorClientTest,
       {"xla_gpu_execution_terminate_timeout", std::string("300s")},
       {"xla_gpu_execution_progress_tracking", int64_t{5}},
   };
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<StreamExecutorExecutable> deserialized,
+  ASSERT_OK_AND_ASSIGN(tsl::RCReference<StreamExecutorExecutable> deserialized,
                        StreamExecutorExecutable::Deserialize(
                            riegeli::StringReader<>(serialized), *topology,
                            std::move(load_options)));

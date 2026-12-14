@@ -54,6 +54,7 @@ limitations under the License.
 #include "xla/service/hlo_runner_interface.h"
 #include "xla/service/test_compilation_environment.pb.h"
 #include "xla/shape_util.h"
+#include "xla/tsl/concurrency/ref_count.h"
 #include "xla/tsl/platform/env.h"
 #include "xla/tsl/platform/test.h"
 #include "xla/util.h"
@@ -250,7 +251,7 @@ class FakeClient : public PjRtClient {
   absl::StatusOr<PjRtExecutableRef> Compile(const XlaComputation& computation,
                                             CompileOptions options) override {
     ABSL_ASSIGN_OR_RETURN(std::unique_ptr<HloModule> module, CreateFakeModule());
-    return std::make_unique<Executable>(std::move(module), std::move(options));
+    return tsl::MakeRef<Executable>(std::move(module), std::move(options));
   }
 
   absl::StatusOr<PjRtExecutableRef> DeserializeExecutable(
@@ -258,7 +259,7 @@ class FakeClient : public PjRtClient {
       std::optional<CompileOptions> options) override {
     deserialize_callback_(serialized);
     ABSL_ASSIGN_OR_RETURN(std::unique_ptr<HloModule> module, CreateFakeModule());
-    return std::make_unique<Executable>(std::move(module));
+    return tsl::MakeRef<Executable>(std::move(module));
   }
 
   absl::StatusOr<std::unique_ptr<PjRtLoadedExecutable>> Load(

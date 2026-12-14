@@ -3060,6 +3060,7 @@ xla_cc_test(
         "//xla/pjrt:scoped_async_tracking_event",
         "//xla/runtime:chip_id",
         "//xla/runtime:device_id",
+        "//xla/tsl/concurrency:ref_count",
         "//xla/tsl/platform:env",
         "//xla/tsl/platform:test",
         "@com_google_absl//absl/status",

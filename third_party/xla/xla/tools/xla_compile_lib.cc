@@ -75,6 +75,7 @@ limitations under the License.
 #include "xla/stream_executor/sycl/sycl_platform_id.h"
 #include "xla/tools/hlo_module_loader.h"
 #include "xla/tools/xla_cpu_compile_lib.h"
+#include "xla/tsl/concurrency/ref_count.h"
 #include "xla/tsl/platform/env.h"
 #include "xla/tsl/platform/env_time.h"
 #include "xla/tsl/platform/errors.h"
@@ -212,13 +213,13 @@ static absl::StatusOr<std::string> CompileGpuExecutable(
           "Could not determine PjRtPlatformId for platform: ", platform_name));
     }
 
-    StreamExecutorExecutable stream_executor_executable(
+    auto stream_executor_executable = tsl::MakeRef<StreamExecutorExecutable>(
         pjrt_platform_id, compile_options, std::move(aot_results),
         /*num_replicas=*/num_replicas,
         /*num_partitions=*/num_partitions, /*name=*/"xla_compile",
         /*fingerprint=*/"fake_fingerprint",
         /*default_memory_kind=*/"fake_memory_kind");
-    return stream_executor_executable.SerializeExecutable();
+    return stream_executor_executable->SerializeExecutable();
   }
   ABSL_ASSIGN_OR_RETURN(
       auto platform,

@@ -57,6 +57,7 @@ limitations under the License.
 #include "xla/service/device_assignment.h"
 #include "xla/service/hlo_cost_analysis.h"
 #include "xla/shape_util.h"
+#include "xla/tsl/concurrency/ref_count.h"
 #include "xla/util.h"
 #include "xla/xla_data.pb.h"
 
@@ -294,7 +295,7 @@ class InterpreterLoadedExecutable final : public PjRtLoadedExecutable {
  public:
   explicit InterpreterLoadedExecutable(
       PjRtClient* absl_nonnull client,
-      std::shared_ptr<InterpreterExecutable> executable,
+      tsl::RCReference<InterpreterExecutable> executable,
       std::unique_ptr<HloEvaluatorInterface> hlo_evaluator,
       std::shared_ptr<DeviceAssignment> device_assignment,
       std::vector<PjRtDevice*> addressable_devices);
@@ -352,7 +353,7 @@ class InterpreterLoadedExecutable final : public PjRtLoadedExecutable {
   PjRtClient* client_ = nullptr;
   std::string name_;
   mutable absl::Mutex mutex_;
-  std::shared_ptr<InterpreterExecutable> executable_ ABSL_GUARDED_BY(mutex_);
+  tsl::RCReference<InterpreterExecutable> executable_ ABSL_GUARDED_BY(mutex_);
   std::unique_ptr<HloEvaluatorInterface> hlo_evaluator_ ABSL_GUARDED_BY(mutex_);
   std::shared_ptr<DeviceAssignment> device_assignment_;
   std::vector<PjRtDevice*> addressable_devices_;

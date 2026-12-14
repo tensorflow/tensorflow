@@ -61,6 +61,8 @@ limitations under the License.
 #include "xla/runtime/device_id.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
+#include "xla/tsl/concurrency/async_value_ref.h"
+#include "xla/tsl/concurrency/ref_count.h"
 #include "xla/types.h"
 #include "xla/util.h"
 #include "xla/xla_data.pb.h"
@@ -1345,6 +1347,93 @@ TEST(PjRtTwoPhaseCopyTest, IncompatibleDestination) {
       std::unique_ptr<PjRtBuffer> reused,
       overwrite->CopyToMemorySpace(/*donated_dst=*/src_buf.get()));
   EXPECT_THAT(reused->GetReadyFuture().Await(), IsOk());
+}
+
+class FakeExecutableA : public PjRtExecutable {
+ public:
+  explicit FakeExecutableA(int* destroy_count)
+      : destroy_count_(destroy_count) {}
+  ~FakeExecutableA() override { ++(*destroy_count_); }
+  int num_replicas() const override { return 1; }
+  int num_partitions() const override { return 1; }
+  int64_t SizeOfGeneratedCodeInBytes() const override { return 0; }
+  absl::string_view name() const override { return "fake_a"; }
+  absl::StatusOr<std::vector<std::vector<absl::string_view>>>
+  GetParameterMemoryKinds() const override {
+    return std::vector<std::vector<absl::string_view>>{};
+  }
+  absl::StatusOr<std::vector<std::vector<absl::string_view>>>
+  GetOutputMemoryKinds() const override {
+    return std::vector<std::vector<absl::string_view>>{};
+  }
+
+ private:
+  int* destroy_count_;
+};
+
+class FakeExecutableB : public PjRtExecutable {
+ public:
+  int num_replicas() const override { return 1; }
+  int num_partitions() const override { return 1; }
+  int64_t SizeOfGeneratedCodeInBytes() const override { return 0; }
+  absl::string_view name() const override { return "fake_b"; }
+  absl::StatusOr<std::vector<std::vector<absl::string_view>>>
+  GetParameterMemoryKinds() const override {
+    return std::vector<std::vector<absl::string_view>>{};
+  }
+  absl::StatusOr<std::vector<std::vector<absl::string_view>>>
+  GetOutputMemoryKinds() const override {
+    return std::vector<std::vector<absl::string_view>>{};
+  }
+};
+
+TEST(ToAsyncExecutableForTypeTest, NullReturnsInvalidArgument) {
+  tsl::AsyncValueRef<PjRtExecutable> av =
+      PjRtRawClient::ToAsyncExecutableForType<FakeExecutableA>(
+          PjRtExecutableRef(), "FakeExecutableA");
+  ASSERT_TRUE(av.IsError());
+  EXPECT_EQ(av.GetError().code(), absl::StatusCode::kInvalidArgument);
+}
+
+TEST(ToAsyncExecutableForTypeTest, MismatchReturnsErrorAndDropsRef) {
+  int destroy_count = 0;
+  PjRtExecutableRef ref = tsl::MakeRef<FakeExecutableA>(&destroy_count);
+  tsl::AsyncValueRef<PjRtExecutable> av =
+      PjRtRawClient::ToAsyncExecutableForType<FakeExecutableB>(
+          std::move(ref), "FakeExecutableB");
+  ASSERT_TRUE(av.IsError());
+  EXPECT_EQ(av.GetError().code(), absl::StatusCode::kInvalidArgument);
+  EXPECT_EQ(destroy_count, 1);
+}
+
+TEST(ToAsyncExecutableForTypeTest, MatchTransfersOwnership) {
+  int destroy_count = 0;
+  {
+    PjRtExecutableRef ref = tsl::MakeRef<FakeExecutableA>(&destroy_count);
+    tsl::AsyncValueRef<PjRtExecutable> av =
+        PjRtRawClient::ToAsyncExecutableForType<FakeExecutableA>(
+            std::move(ref), "FakeExecutableA");
+    ASSERT_TRUE(av.IsConcrete());
+    EXPECT_EQ(destroy_count, 0);
+    tsl::AsyncValueRef<PjRtExecutable> av_copy = av.CopyRef();
+    av.reset();
+    EXPECT_EQ(destroy_count, 0);
+  }
+  EXPECT_EQ(destroy_count, 1);
+
+  destroy_count = 0;
+  {
+    PjRtExecutableRef ref = tsl::MakeRef<FakeExecutableA>(&destroy_count);
+    PjRtExecutableRef ref_copy = ref;
+    tsl::AsyncValueRef<PjRtExecutable> av =
+        PjRtRawClient::ToAsyncExecutableForType<FakeExecutableA>(
+            std::move(ref), "FakeExecutableA");
+    ASSERT_TRUE(av.IsConcrete());
+    av.reset();
+    EXPECT_EQ(destroy_count, 0);
+    ref_copy.reset();
+    EXPECT_EQ(destroy_count, 1);
+  }
 }
 
 }  // namespace

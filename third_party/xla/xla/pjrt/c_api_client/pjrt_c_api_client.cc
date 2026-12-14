@@ -827,7 +827,7 @@ static absl::StatusOr<PjRtExecutableRef> InitializeArgsAndCompileAot(
 
   RETURN_STATUS_IF_PJRT_ERROR(c_api->PJRT_Compile(&args), c_api);
   PjRtExecutableRef ret =
-      std::make_unique<PjRtCApiExecutable>(c_api, args.executable);
+      tsl::MakeRef<PjRtCApiExecutable>(c_api, args.executable);
   return ret;
 }
 
@@ -925,7 +925,14 @@ absl::StatusOr<std::unique_ptr<PjRtLoadedExecutable>> PjRtCApiClient::Load(
         "the PjRT plugin");
   }
 
-  auto c_executable = std::static_pointer_cast<PjRtCApiExecutable>(executable);
+  if (executable == nullptr) {
+    return absl::InvalidArgumentError("executable cannot be null");
+  }
+  auto* c_executable = executable->down_cast<PjRtCApiExecutable>();
+  if (c_executable == nullptr) {
+    return absl::InvalidArgumentError(
+        "PjRtCApiClient::Load expects a PjRtCApiExecutable");
+  }
 
   PJRT_Client_Load_Args load_args;
   load_args.struct_size = PJRT_Client_Load_Args_STRUCT_SIZE;
@@ -3006,8 +3013,7 @@ PjRtCApiLoadedExecutable::PjRtCApiLoadedExecutable(
   args.executable = nullptr;
   pjrt::LogFatalIfPjrtError(
       pjrt_c_api()->PJRT_LoadedExecutable_GetExecutable(&args), pjrt_c_api());
-  executable_ =
-      std::make_unique<PjRtCApiExecutable>(pjrt_c_api(), args.executable);
+  executable_ = tsl::MakeRef<PjRtCApiExecutable>(pjrt_c_api(), args.executable);
   InitDevices();
   InitDeviceAssignment();
 }

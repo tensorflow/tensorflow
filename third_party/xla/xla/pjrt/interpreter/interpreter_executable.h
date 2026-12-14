@@ -32,6 +32,7 @@ limitations under the License.
 #include "xla/pjrt/pjrt_compiler.h"
 #include "xla/pjrt/pjrt_executable.h"
 #include "xla/service/dynamic_dimension_inference.h"
+#include "xla/tsl/concurrency/ref_count.h"
 
 namespace xla {
 
@@ -86,7 +87,7 @@ class InterpreterExecutable final : public PjRtExecutable {
 
   absl::StatusOr<std::string> SerializeExecutable() const override;
 
-  static absl::StatusOr<std::unique_ptr<InterpreterExecutable>> Deserialize(
+  static absl::StatusOr<tsl::RCReference<InterpreterExecutable>> Deserialize(
       absl::string_view serialized,
       std::optional<InterpreterTopologyDescription> topology = std::nullopt,
       std::optional<CompileOptions> options = std::nullopt);
@@ -101,12 +102,12 @@ class InterpreterExecutable final : public PjRtExecutable {
 absl::StatusOr<std::unique_ptr<HloModule>> RunInterpreterHloPasses(
     std::unique_ptr<HloModule> hlo_module);
 
-absl::StatusOr<std::unique_ptr<InterpreterExecutable>>
+absl::StatusOr<tsl::RCReference<InterpreterExecutable>>
 CompileInterpreterExecutable(const XlaComputation& computation,
                              CompileOptions options,
                              const InterpreterTopologyDescription& topology);
 
-absl::StatusOr<std::unique_ptr<InterpreterExecutable>>
+absl::StatusOr<tsl::RCReference<InterpreterExecutable>>
 CompileInterpreterExecutable(MaybeOwningMlirModule module,
                              CompileOptions options,
                              const InterpreterTopologyDescription& topology);

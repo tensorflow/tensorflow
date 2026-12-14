@@ -1023,7 +1023,7 @@ class PjRtCApiLoadedExecutable : public PjRtLoadedExecutable {
   PjRtCApiClient* client_;
   std::unique_ptr<PJRT_LoadedExecutable, ::pjrt::PJRT_LoadedExecutableDeleter>
       loaded_executable_;
-  std::unique_ptr<PjRtCApiExecutable> executable_;
+  tsl::RCReference<PjRtCApiExecutable> executable_;
   std::vector<PjRtDevice*> addressable_devices_;
   std::unique_ptr<const DeviceAssignment> device_assignment_;
 

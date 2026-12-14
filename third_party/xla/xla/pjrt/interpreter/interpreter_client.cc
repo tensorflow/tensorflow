@@ -61,6 +61,7 @@ limitations under the License.
 #include "xla/service/device_assignment.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
+#include "xla/tsl/concurrency/ref_count.h"
 #include "xla/util.h"
 #include "xla/xla_data.pb.h"
 
@@ -159,7 +160,7 @@ ExtractInterpreterInputLiteralsFromBuffers(
 
 InterpreterLoadedExecutable::InterpreterLoadedExecutable(
     PjRtClient* absl_nonnull client,
-    std::shared_ptr<InterpreterExecutable> executable,
+    tsl::RCReference<InterpreterExecutable> executable,
     std::unique_ptr<HloEvaluatorInterface> hlo_evaluator,
     std::shared_ptr<DeviceAssignment> device_assignment,
     std::vector<PjRtDevice*> addressable_devices)
@@ -216,7 +217,7 @@ void InterpreterLoadedExecutable::Delete() {
     hlo_evaluator_->set_dynamic_dimension_inference(nullptr);
     hlo_evaluator_ = nullptr;
   }
-  executable_ = nullptr;
+  executable_.reset();
 }
 
 bool InterpreterLoadedExecutable::IsDeleted() const {
@@ -271,7 +272,7 @@ InterpreterLoadedExecutable::ExecuteSharded(
     return absl::InvalidArgumentError(
         "ExecuteSharded expects a non-null device_assignment");
   }
-  std::shared_ptr<InterpreterExecutable> executable;
+  tsl::RCReference<InterpreterExecutable> executable;
   {
     absl::MutexLock lock(mutex_);
     if (!executable_ || !executable_->hlo_module()) {
@@ -493,12 +494,12 @@ absl::StatusOr<std::unique_ptr<PjRtLoadedExecutable>> InterpreterClient::Load(
     return absl::InvalidArgumentError(
         "InterpreterClient::Load expects an InterpreterExecutable");
   }
-  auto shared_interpreter_executable =
-      std::dynamic_pointer_cast<InterpreterExecutable>(executable);
+  tsl::RCReference<InterpreterExecutable> shared_interpreter_executable =
+      tsl::FormRef(interpreter_executable);
 
   auto evaluator = hlo_evaluator_factory_();
-  if (interpreter_executable->hlo_module()) {
-    evaluator->set_use_fast_path(interpreter_executable->hlo_module()
+  if (shared_interpreter_executable->hlo_module()) {
+    evaluator->set_use_fast_path(shared_interpreter_executable->hlo_module()
                                      ->config()
                                      .debug_options()
                                      .xla_hlo_evaluator_use_fast_path());
@@ -507,7 +508,8 @@ absl::StatusOr<std::unique_ptr<PjRtLoadedExecutable>> InterpreterClient::Load(
 
   std::shared_ptr<DeviceAssignment> device_assignment = nullptr;
   int num_replicas = 0, num_partitions = 0;
-  CompileOptions compile_options = interpreter_executable->compile_options();
+  CompileOptions compile_options =
+      shared_interpreter_executable->compile_options();
   ABSL_RETURN_IF_ERROR(ParseDeviceAssignmentCompileOptions(
       compile_options.compile_portable_executable,
       &compile_options.executable_build_options,

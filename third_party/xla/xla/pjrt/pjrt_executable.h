@@ -379,9 +379,9 @@ struct ExecuteOptions {
 };
 
 class PjRtExecutable;
-using PjRtExecutableRef = std::shared_ptr<PjRtExecutable>;
+using PjRtExecutableRef = tsl::RCReference<PjRtExecutable>;
 
-class PjRtExecutable {
+class PjRtExecutable : public tsl::ReferenceCounted<PjRtExecutable> {
  public:
   virtual ~PjRtExecutable() = default;
 

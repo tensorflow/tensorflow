@@ -68,6 +68,7 @@ limitations under the License.
 #include "xla/stream_executor/abi/runtime_abi_version.h"
 #include "xla/stream_executor/platform.h"
 #include "xla/stream_executor/platform_manager.h"
+#include "xla/tsl/concurrency/ref_count.h"
 #include "xla/tsl/platform/errors.h"
 #include "xla/tsl/platform/statusor.h"
 
@@ -369,7 +370,7 @@ absl::StatusOr<PjRtExecutableRef> StreamExecutorGpuCompiler::Compile(
         "CompileAheadOfTime returned multiple results, which is not supported "
         "by StreamExecutorExecutable.");
   }
-  return std::make_unique<StreamExecutorExecutable>(
+  return tsl::MakeRef<StreamExecutorExecutable>(
       pjrt_platform_id_, std::move(input_options),
       aot_results.empty() ? nullptr : std::move(aot_results[0]), num_replicas,
       num_partitions, name, fingerprint,

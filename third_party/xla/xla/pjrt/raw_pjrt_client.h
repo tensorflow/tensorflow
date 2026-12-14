@@ -31,6 +31,7 @@ limitations under the License.
 #include "absl/log/log.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
 #include "xla/executable_run_options.h"
@@ -648,6 +649,27 @@ class PjRtRawClient : public PjRtRawClientInterface {
 
   virtual tsl::AsyncValueRef<PjRtExecutable> ToAsyncExecutable(
       PjRtExecutableRef executable) const = 0;
+
+  // Downcasts `executable` to `T` and transfers its reference count into an
+  // available `AsyncValueRef` that calls `DropRef()` on destruction. Returns
+  // an `InvalidArgumentError` `AsyncValueRef` if `executable` is null or is not
+  // an instance of `T` (dropping the reference on mismatch).
+  template <typename T>
+  static tsl::AsyncValueRef<PjRtExecutable> ToAsyncExecutableForType(
+      PjRtExecutableRef executable, absl::string_view expected_type_name) {
+    if (executable == nullptr) {
+      return tsl::MakeErrorAsyncValueRef(absl::InvalidArgumentError(
+          absl::StrCat("Expected ", expected_type_name, ".")));
+    }
+    T* ptr = executable->down_cast<T>();
+    if (ptr == nullptr) {
+      return tsl::MakeErrorAsyncValueRef(absl::InvalidArgumentError(
+          absl::StrCat("Expected ", expected_type_name, ".")));
+    }
+    executable.release();
+    return tsl::MakeAvailableAsyncValueRef(
+        std::shared_ptr<T>(ptr, [](T* p) { p->DropRef(); }));
+  }
 
   using PjRtFulfillAsyncExecutableCallback =
       PjRtRawClientInterface::PjRtFulfillAsyncExecutableCallback;

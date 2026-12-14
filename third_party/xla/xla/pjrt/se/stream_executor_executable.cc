@@ -62,6 +62,7 @@ limitations under the License.
 #include "xla/shape.h"
 #include "xla/stream_executor/abi/executable_abi_version.h"
 #include "xla/stream_executor/platform_id.h"
+#include "xla/tsl/concurrency/ref_count.h"
 #include "xla/tsl/platform/errors.h"
 #include "xla/util.h"
 #include "xla/util/split_proto/split_executable_and_options_writer.h"
@@ -456,7 +457,7 @@ StreamExecutorExecutable::GetDefaultMemoryKind(
   }
 }
 
-absl::StatusOr<std::unique_ptr<StreamExecutorExecutable>>
+absl::StatusOr<tsl::RCReference<StreamExecutorExecutable>>
 StreamExecutorExecutable::Deserialize(riegeli::Any<riegeli::Reader*> reader,
                                       const PjRtTopologyDescription& topology,
                                       std::optional<CompileOptions> options) {
@@ -516,7 +517,7 @@ StreamExecutorExecutable::Deserialize(riegeli::Any<riegeli::Reader*> reader,
   std::string name = optimized_module->name();
   std::string fingerprint = optimized_module->GetFingerprint128();
 
-  return std::make_unique<StreamExecutorExecutable>(
+  return tsl::MakeRef<StreamExecutorExecutable>(
       platform_id, std::move(compile_options), std::move(aot_result),
       num_replicas, num_partitions, std::move(name), std::move(fingerprint),
       default_memory_space);

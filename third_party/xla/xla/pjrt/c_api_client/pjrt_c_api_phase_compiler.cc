@@ -50,6 +50,7 @@ limitations under the License.
 #include "xla/pjrt/proto/compile_options.pb.h"
 #include "xla/pjrt/proto/pjrt_partial_program.pb.h"
 #include "xla/pjrt/string_utils.h"
+#include "xla/tsl/concurrency/ref_count.h"
 #include "xla/util.h"
 #include "xla/xla_data.pb.h"
 
@@ -469,7 +470,7 @@ PjRtCApiPhaseCompiler::LinkRelocatables(
 
   RETURN_STATUS_IF_PJRT_ERROR(
       phase_compile_extension_->phase_compile_link_relocatables(&args), api_);
-  return std::make_unique<PjRtCApiExecutable>(api_, args.executable);
+  return tsl::MakeRef<PjRtCApiExecutable>(api_, args.executable);
 }
 
 // ------------------------------- Relocatables --------------------------------

@@ -2056,7 +2056,7 @@ absl::StatusOr<PjRtExecutableRef> PjRtStreamExecutorRawClient::CompileInternal(
       auto default_memory_space,
       StreamExecutorExecutable::GetDefaultMemoryKind(target_topology));
 
-  return std::make_unique<StreamExecutorExecutable>(
+  return tsl::MakeRef<StreamExecutorExecutable>(
       target_topology.platform_id(), std::move(input_options),
       xla_dump_hlo_unoptimized_snapshots
           ? std::make_optional(computation.proto())
@@ -2188,8 +2188,8 @@ PjRtStreamExecutorRawClient::MakeLoadState(const LoadOptions& load_options) {
 tsl::AsyncValueRef<PjRtExecutable>
 PjRtStreamExecutorRawClient::ToAsyncExecutable(
     PjRtExecutableRef executable) const {
-  return tsl::MakeAvailableAsyncValueRef(
-      std::static_pointer_cast<StreamExecutorExecutable>(executable));
+  return ToAsyncExecutableForType<StreamExecutorExecutable>(
+      std::move(executable), "StreamExecutorExecutable");
 }
 
 std::pair<tsl::AsyncValueRef<PjRtExecutable>,

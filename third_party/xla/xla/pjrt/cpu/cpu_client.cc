@@ -735,7 +735,7 @@ PjRtCpuExecutable::GetOutputMemoryKinds() const {
   return out;
 }
 
-/*static*/ absl::StatusOr<std::unique_ptr<PjRtCpuExecutable>>
+/*static*/ absl::StatusOr<tsl::RCReference<PjRtCpuExecutable>>
 PjRtCpuExecutable::Deserialize(riegeli::Any<riegeli::Reader*> reader,
                                const xla::CpuTopologyDescription& topology,
                                std::optional<CompileOptions>&& options) {
@@ -796,7 +796,7 @@ PjRtCpuExecutable::Deserialize(riegeli::Any<riegeli::Reader*> reader,
                                : nullptr);
   }
 
-  auto cpu_executable = std::make_unique<PjRtCpuExecutable>(
+  auto cpu_executable = tsl::MakeRef<PjRtCpuExecutable>(
       num_replicas, num_partitions, std::move(input_options),
       std::move(executable), std::move(result_buffer_indices), nullptr,
       topology);
@@ -805,8 +805,8 @@ PjRtCpuExecutable::Deserialize(riegeli::Any<riegeli::Reader*> reader,
 
 tsl::AsyncValueRef<PjRtExecutable> PjRtCpuRawClient::ToAsyncExecutable(
     PjRtExecutableRef executable) const {
-  return tsl::MakeAvailableAsyncValueRef(
-      std::static_pointer_cast<PjRtCpuExecutable>(executable));
+  return ToAsyncExecutableForType<PjRtCpuExecutable>(std::move(executable),
+                                                     "PjRtCpuExecutable");
 }
 
 std::pair<tsl::AsyncValueRef<PjRtExecutable>,
@@ -869,7 +869,7 @@ static absl::StatusOr<std::unique_ptr<xla::Executable>> CompileAheadOfTime(
   return std::move(*aot_result).LoadExecutable();
 }
 
-absl::StatusOr<std::unique_ptr<PjRtCpuExecutable>> PjRtCpuRawClient::Compile(
+absl::StatusOr<tsl::RCReference<PjRtCpuExecutable>> PjRtCpuRawClient::Compile(
     MaybeOwningMlirModule module, const CpuTopologyDescription& topology,
     int process_index, CompileOptions&& options) {
   if (!dynamic_cast<const CpuTopologyDescription*>(&topology)) {
@@ -891,7 +891,7 @@ absl::StatusOr<std::unique_ptr<PjRtCpuExecutable>> PjRtCpuRawClient::Compile(
                          /*aot_options=*/nullptr);
 }
 
-absl::StatusOr<std::unique_ptr<PjRtCpuExecutable>> PjRtCpuRawClient::Compile(
+absl::StatusOr<tsl::RCReference<PjRtCpuExecutable>> PjRtCpuRawClient::Compile(
     const XlaComputation& computation, const CpuTopologyDescription& topology,
     int process_index, CompileOptions&& options) {
   std::vector<const Shape*> argument_layout_pointers;
@@ -925,7 +925,8 @@ struct CpuCompilationParams {
   std::function<void(HloModuleConfig&)> customize_hlo_module_config = nullptr;
 };
 
-absl::StatusOr<std::unique_ptr<PjRtCpuExecutable>> CompileCpuExecutableInternal(
+absl::StatusOr<tsl::RCReference<PjRtCpuExecutable>>
+CompileCpuExecutableInternal(
     const XlaComputation& computation,
     const std::vector<const Shape*>& argument_layout_pointers,
     const CpuTopologyDescription& topology, CompileOptions&& options,
@@ -1036,7 +1037,7 @@ absl::StatusOr<std::unique_ptr<PjRtCpuExecutable>> CompileCpuExecutableInternal(
 
   options.executable_build_options.set_layout_canonicalization_callback(
       nullptr);
-  auto executable = std::make_unique<PjRtCpuExecutable>(
+  auto executable = tsl::MakeRef<PjRtCpuExecutable>(
       num_replicas, num_partitions, std::move(options),
       std::move(cpu_executable), std::move(result_buffer_indices),
       std::move(unoptimized_hlo_module), topology);
@@ -1044,7 +1045,7 @@ absl::StatusOr<std::unique_ptr<PjRtCpuExecutable>> CompileCpuExecutableInternal(
   return executable;
 }
 
-static absl::StatusOr<std::unique_ptr<PjRtCpuExecutable>>
+static absl::StatusOr<tsl::RCReference<PjRtCpuExecutable>>
 CompileCpuExecutableWithParams(
     const XlaComputation& computation,
     const std::vector<const Shape*>& argument_layout_pointers,
@@ -1062,7 +1063,7 @@ CompileCpuExecutableWithParams(
                                       std::move(params));
 }
 
-absl::StatusOr<std::unique_ptr<PjRtCpuExecutable>> CompileCpuExecutable(
+absl::StatusOr<tsl::RCReference<PjRtCpuExecutable>> CompileCpuExecutable(
     const XlaComputation& computation, CompileOptions&& options,
     const CpuTopologyDescription& topology,
     std::function<void(HloModuleConfig&)> customize_hlo_module_config) {
@@ -1075,7 +1076,7 @@ absl::StatusOr<std::unique_ptr<PjRtCpuExecutable>> CompileCpuExecutable(
       /*layout_canonicalization_callback=*/nullptr);
 }
 
-absl::StatusOr<std::unique_ptr<PjRtCpuExecutable>> CompileCpuExecutable(
+absl::StatusOr<tsl::RCReference<PjRtCpuExecutable>> CompileCpuExecutable(
     MaybeOwningMlirModule module, CompileOptions&& options,
     const CpuTopologyDescription& topology,
     std::function<void(HloModuleConfig&)> customize_hlo_module_config) {
@@ -1092,7 +1093,7 @@ absl::StatusOr<std::unique_ptr<PjRtCpuExecutable>> CompileCpuExecutable(
       std::move(setup.layout_callback));
 }
 
-absl::StatusOr<std::unique_ptr<PjRtCpuExecutable>>
+absl::StatusOr<tsl::RCReference<PjRtCpuExecutable>>
 PjRtCpuRawClient::CompileInternal(
     const XlaComputation& computation,
     const std::vector<const Shape*>& argument_layout_pointers,
