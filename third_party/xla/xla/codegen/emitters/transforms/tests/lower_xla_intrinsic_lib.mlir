@@ -735,3 +735,40 @@ func.func @non_f8_casts_untouched(%a: bf16, %b: f32) -> (f32, f16) {
 // CHECK-LABEL: @non_f8_casts_untouched
 // CHECK: arith.extf %arg0 : bf16 to f32
 // CHECK: arith.truncf %arg1 : f32 to f16
+
+// -----
+
+// Intrinsics nested in control flow must still be lowered when region
+// simplification is disabled for this pass.
+func.func @exp_in_if(%arg0: f64, %cond: i1) -> f64 {
+  %result = scf.if %cond -> (f64) {
+    %exp = math.exp %arg0 : f64
+    scf.yield %exp : f64
+  } else {
+    %exp = math.exp %arg0 : f64
+    scf.yield %exp : f64
+  }
+  return %result : f64
+}
+// CHECK-LABEL: @exp_in_if
+// CHECK: scf.if
+// CHECK: call @xla.exp.f64
+// CHECK: scf.yield
+// CHECK: } else {
+// CHECK: call @xla.exp.f64
+// CHECK: scf.yield
+
+// -----
+
+// Intrinsic lowering must not also simplify nested region block arguments.
+// This extra region work is pathological on large fusions with many nested regions.
+func.func @preserve_cfg_blocks(%arg0: f64) -> f64 {
+  cf.br ^next(%arg0 : f64)
+^next(%unused: f64):
+  %exp = math.exp %arg0 : f64
+  return %exp : f64
+}
+// CHECK-LABEL: @preserve_cfg_blocks
+// CHECK: cf.br ^[[NEXT:.*]](%arg0 : f64)
+// CHECK: ^[[NEXT]](%[[UNUSED:.*]]: f64):
+// CHECK: call @xla.exp.f64
