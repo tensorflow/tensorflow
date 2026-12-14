@@ -295,6 +295,22 @@ absl::Status OnecclCommunicator::LaunchReduceScatter(
   return absl::OkStatus();
 }
 
+absl::Status OnecclCommunicator::LaunchReduce(
+    se::DeviceAddressBase send_buffer, se::DeviceAddressBase recv_buffer,
+    PrimitiveType dtype, size_t count, ReductionKind reduction_kind,
+    RankId root, const Communicator::Executor& executor, bool is_rma) {
+  se::Stream* stream = ToStream(executor);
+  void* stream_handle = stream->platform_specific_handle().stream;
+  ::sycl::queue* sycl_queue = static_cast<::sycl::queue*>(stream_handle);
+  ABSL_ASSIGN_OR_RETURN(onecclDataType_t ccl_dtype,
+                   ToCclDataType(dtype, /*is_reduction_op=*/true));
+  ABSL_RETURN_IF_ERROR(XLA_ONECCL_STATUS(onecclReduce(
+      send_buffer.opaque(), recv_buffer.opaque(), ToOnecclCount(dtype, count),
+      ccl_dtype, ToCclReduction(reduction_kind), root.value(), comm_,
+      sycl_queue)));
+  return absl::OkStatus();
+}
+
 absl::Status OnecclCommunicator::LaunchAllGather(
     se::DeviceAddressBase send_buffer, se::DeviceAddressBase recv_buffer,
     PrimitiveType dtype, size_t count, const Communicator::Executor& executor,

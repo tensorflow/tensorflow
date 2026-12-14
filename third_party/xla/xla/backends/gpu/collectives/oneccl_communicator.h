@@ -115,6 +115,12 @@ class OnecclCommunicator : public GpuCommunicator {
                                    ReductionKind reduction_kind,
                                    const Executor& executor, bool is_rma) final;
 
+  absl::Status LaunchReduce(se::DeviceAddressBase send_buffer,
+                            se::DeviceAddressBase recv_buffer,
+                            PrimitiveType dtype, size_t count,
+                            ReductionKind reduction_kind, RankId root,
+                            const Executor& executor, bool is_rma) final;
+
   absl::Status LaunchAllGather(se::DeviceAddressBase send_buffer,
                                se::DeviceAddressBase recv_buffer,
                                PrimitiveType dtype, size_t count,
