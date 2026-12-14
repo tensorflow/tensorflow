@@ -190,6 +190,13 @@ class TilingSpace {
   // constraints.
   absl::Status AssignTileSizes(absl::Span<const int64_t> tile_sizes);
 
+  // Expands `tile_sizes` (which omits `kReplica` dimensions, matching
+  // `GetCandidateTilings` and `AssignTileSizes`) into a vector indexed by
+  // `DimensionInfo::id` (`0 .. num_dimensions() - 1`), with `1` for
+  // `kReplica` dimensions.
+  llvm::SmallVector<int64_t, 4> ExpandTileSizes(
+      absl::Span<const int64_t> tile_sizes) const;
+
   // Returns the runtime variable info for `hlo` that uses it and its
   // `operand_id`.
   std::optional<const RTVarInfo*> GetRTVarInfo(const HloInstruction& hlo,
@@ -373,7 +380,7 @@ class TilingSpace {
   //   first; multi-clause factors follow.
   llvm::SmallVector<ConstraintExpression, 4> constraints_;
 
-  mlir::MLIRContext* mlir_context_;
+  mlir::MLIRContext* mlir_context_ = nullptr;
 
   // Whether the tiling space is symbolic.
   bool is_symbolic_ = true;

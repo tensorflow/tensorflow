@@ -2089,6 +2089,38 @@ TEST_F(TilingSpaceTest, GetCandidateTilingsSkipsReplicaDimensionDuringPruning) {
   EXPECT_THAT(queried_dims, ElementsAre(TiledDimId(0), TiledDimId(1)));
 }
 
+TEST_F(TilingSpaceTest, ExpandTileSizesInsertsOnesForReplicaDimensions) {
+  HloInstruction* root = ParseAndGetRoot(R"hlo(
+    HloModule m
+    add {
+      p0 = f32[] parameter(0)
+      p1 = f32[] parameter(1)
+      ROOT sum = f32[] add(p0, p1)
+    }
+    f {
+      lhs = f32[8,16] parameter(0)
+      rhs = f32[16,4] parameter(1)
+      dot = f32[8,4] dot(lhs, rhs),
+        lhs_contracting_dims={1}, rhs_contracting_dims={0}
+      ROOT rs = f32[2,4] reduce-scatter(dot),
+        replica_groups={{0,1,2,3}}, dimensions={0}, to_apply=add
+    }
+    ENTRY e {
+      lhs = f32[8,16] parameter(0)
+      rhs = f32[16,4] parameter(1)
+      ROOT fusion = f32[2,4] fusion(lhs, rhs), kind=kCustom, calls=f
+    }
+  )hlo");
+  auto fusion_adaptor = HloFusionAdaptor::ForInstruction(root);
+  ASSERT_OK_AND_ASSIGN(auto tiling_space,
+                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  // Dimensions are: 0 (parallel, 2), 1 (parallel, 4), 2 (replica, 4),
+  // 3 (sequential, 16).
+  ASSERT_EQ(tiling_space->num_dimensions(), 4);
+  EXPECT_THAT(tiling_space->ExpandTileSizes({2, 4, 8}),
+              ElementsAre(2, 4, 1, 8));
+}
+
 TEST_F(TilingSpaceTest,
        AddConstraintIgnoresAlwaysSatisfiedAndConstraintsAfterUnsatisfiable) {
   ASSERT_OK_AND_ASSIGN(auto tiling_space, CreateTilingSpace(R"hlo(

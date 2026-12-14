@@ -528,6 +528,58 @@ TEST_F(VerifySubsetOfTritonConstraintsTest, MultiOutputFusionEvaluatedPerRoot) {
   EXPECT_TRUE(decision.IsAllowed()) << decision.Explain();
 }
 
+TEST_F(VerifySubsetOfTritonConstraintsTest, HandlesReplicaDimensions) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(R"(
+    HloModule m
+    add {
+      lhs = f32[] parameter(0)
+      rhs = f32[] parameter(1)
+      ROOT add = f32[] add(lhs, rhs)
+    }
+    f {
+      p0 = f32[32,512] parameter(0)
+      p1 = f32[512,16] parameter(1)
+      dot = f32[32,16] dot(p0, p1),
+        lhs_contracting_dims={1}, rhs_contracting_dims={0}
+      ROOT rs = f32[8,16] reduce-scatter(dot),
+        replica_groups={{0,1,2,3}}, dimensions={0}, to_apply=add
+    }
+    ENTRY e {
+      p0 = f32[32,512] parameter(0)
+      p1 = f32[512,16] parameter(1)
+      ROOT fusion = f32[8,16] fusion(p0, p1), kind=kCustom, calls=f
+    }
+  )"));
+  std::unique_ptr<HloFusionAdaptor> fusion_adaptor =
+      HloFusionAdaptor::ForInstruction(
+          module->entry_computation()->root_instruction());
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<TilingSpace> space,
+                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_EQ(space->num_dimensions(), 4);
+
+  // Dimensions are [kParallel(8), kParallel(16), kReplica(4),
+  // kSequential(512)]. `GetCandidateTilings` omits `kReplica` dimensions, so
+  // `padded_tile_sizes` has length 3 rather than `space->num_dimensions()` (4),
+  // and the contracting dimension of `dot` is indexed past `kReplica`.
+  Decision valid_decision = VerifySubsetOfTritonConstraints(
+      {8, 16, 128}, *space, device_description_);
+  EXPECT_TRUE(valid_decision.IsAllowed()) << valid_decision.Explain();
+
+  Decision mma_limit_decision = VerifySubsetOfTritonConstraints(
+      {8, 16, 512}, *space, device_description_);
+  EXPECT_TRUE(mma_limit_decision.IsForbidden());
+  EXPECT_THAT(mma_limit_decision.Explain(),
+              HasSubstr("exceeds the maximum MMA dimension size"));
+
+  Decision elements_limit_decision = VerifySubsetOfTritonConstraints(
+      {2048, 2048, 128}, *space, device_description_);
+  EXPECT_TRUE(elements_limit_decision.IsForbidden());
+  EXPECT_THAT(elements_limit_decision.Explain(),
+              HasSubstr("Padded tile size product exceeds the maximum number "
+                        "of elements of a Triton tensor"));
+}
+
 }  // namespace
 }  // namespace gpu
 }  // namespace xla

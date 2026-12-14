@@ -15,6 +15,7 @@ limitations under the License.
 
 #include "xla/codegen/tiling/tiling_space.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <memory>
@@ -610,6 +611,31 @@ bool TilingSpace::HasPerOutputTiles() const {
   });
 }
 
+llvm::SmallVector<int64_t, 4> TilingSpace::ExpandTileSizes(
+    absl::Span<const int64_t> tile_sizes) const {
+  llvm::SmallVector<int64_t, 4> full_tile_sizes;
+  full_tile_sizes.reserve(dimensions_.size());
+  size_t tile_size_index = 0;
+  for (const DimensionInfo& dim : dimensions_) {
+    if (dim.type == DimensionSemantics::kReplica) {
+      full_tile_sizes.push_back(1);
+    } else {
+      CHECK_LT(tile_size_index, tile_sizes.size())
+          << "Too few tile sizes provided for TilingSpace: got "
+          << tile_sizes.size() << " ([" << absl::StrJoin(tile_sizes, ", ")
+          << "]), expected one per non-replica dimension.\n"
+          << ToString();
+      full_tile_sizes.push_back(tile_sizes[tile_size_index++]);
+    }
+  }
+  CHECK_EQ(tile_size_index, tile_sizes.size())
+      << "Too many tile sizes provided for TilingSpace: got "
+      << tile_sizes.size() << " ([" << absl::StrJoin(tile_sizes, ", ")
+      << "]), expected " << tile_size_index << " non-replica dimensions.\n"
+      << ToString();
+  return full_tile_sizes;
+}
+
 absl::Status TilingSpace::AssignTileSizes(
     absl::Span<const int64_t> tile_sizes) {
   if (!is_symbolic_) {
@@ -628,16 +654,10 @@ absl::Status TilingSpace::AssignTileSizes(
   }
   is_symbolic_ = false;
 
-  int64_t tile_size_index = 0;
-  for (DimensionInfo& dim : dimensions_) {
-    if (dim.type == DimensionSemantics::kReplica) {
-      dim.tile_size = 1;
-    } else {
-      CHECK_LT(tile_size_index, tile_sizes.size());
-      dim.tile_size = tile_sizes[tile_size_index++];
-    }
+  llvm::SmallVector<int64_t, 4> full_tile_sizes = ExpandTileSizes(tile_sizes);
+  for (auto [dim, tile_size] : llvm::zip(dimensions_, full_tile_sizes)) {
+    dim.tile_size = tile_size;
   }
-  CHECK_EQ(tile_size_index, tile_sizes.size());
 
   llvm::DenseMap<SymbolicExpr, SymbolicExpr> replacement_map =
       GetTileSizeReplacementMap(*this);
@@ -1011,18 +1031,7 @@ bool TilingSpace::IsSatisfiedBy(absl::Span<const int64_t> tile_sizes) const {
   if (IsKnownUnsatisfiable()) {
     return false;
   }
-  llvm::SmallVector<int64_t, 4> full_tile_sizes;
-  full_tile_sizes.reserve(dimensions_.size());
-  int64_t tile_size_index = 0;
-  for (const DimensionInfo& dim : dimensions_) {
-    int64_t ts = 1;
-    if (dim.type != DimensionSemantics::kReplica) {
-      CHECK_LT(tile_size_index, tile_sizes.size());
-      ts = tile_sizes[tile_size_index++];
-    }
-    full_tile_sizes.push_back(ts);
-  }
-  CHECK_EQ(tile_size_index, tile_sizes.size());
+  llvm::SmallVector<int64_t, 4> full_tile_sizes = ExpandTileSizes(tile_sizes);
   return absl::c_all_of(constraints_, [&](const ConstraintExpression& factor) {
     return factor.IsSatisfiedBy(full_tile_sizes);
   });
