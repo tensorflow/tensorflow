@@ -297,6 +297,15 @@ std::optional<ConvolutionMatch> MatchBackwardInput(HloInstruction* conv) {
     return std::nullopt;
   }
 
+  // A batch-grouped convolution shrinks the batch by `batch_group_count`, so it
+  // cannot be expressed as a backward input convolution, where the gradient and
+  // the input gradient must have the same batch size. These convolutions show
+  // up as weight gradients; they are lowered to forward convolutions by
+  // ConvertBatchGroupedToFeatureGroupedConvolution instead.
+  if (conv->batch_group_count() > 1) {
+    return std::nullopt;
+  }
+
   // Match instruction pattern.
   CHECK_EQ(HloOpcode::kConvolution, conv->opcode());
   HloInstruction* reverse_filter = conv->mutable_operand(1);
