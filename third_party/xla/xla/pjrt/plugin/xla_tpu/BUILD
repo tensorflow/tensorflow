@@ -13,6 +13,7 @@
 # limitations under the License.
 # ==============================================================================
 
+load("@bazel_skylib//rules:common_settings.bzl", "bool_flag")
 load("//xla:xla.default.bzl", "xla_cc_test")
 load("//xla/tsl:tsl.bzl", "if_google")
 load("//xla/tsl:tsl.default.bzl", "get_compatible_with_libtpu_portable")
@@ -24,6 +25,20 @@ package(
     licenses = ["notice"],
 )
 
+# Forces `:xla_tpu_pjrt_client` to link `:tpu_dynamic_registration` (loading a
+# PJRT plugin from `TPU_LIBRARY_PATH`) instead of `:tpu_static_registration` in
+# builds where static registration is the default.
+bool_flag(
+    name = "force_tpu_dynamic_registration",
+    build_setting_default = False,
+)
+
+config_setting(
+    name = "use_tpu_dynamic_registration",
+    flag_values = {":force_tpu_dynamic_registration": "True"},
+    visibility = ["//visibility:private"],
+)
+
 cc_library(
     name = "xla_tpu_pjrt_client",
     srcs = [
@@ -32,20 +47,20 @@ cc_library(
     hdrs = ["xla_tpu_pjrt_client.h"],
     compatible_with = get_compatible_with_libtpu_portable(),
     deps = [
-        if_google(
-            ":tpu_static_registration",
-            ":tpu_dynamic_registration",
-        ),
-        "//xla/pjrt:pjrt_api",
         "//xla/pjrt:pjrt_client",
         "//xla/pjrt:pjrt_common",
-        "//xla/pjrt/c:pjrt_c_api_tpu_hdrs",
         "//xla/pjrt/c_api_client:pjrt_c_api_client",
         "//xla/pjrt/distributed:key_value_store_interface",
         "//xla/pjrt/plugin:plugin_names",
         "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/status:statusor",
-    ],
+    ] + if_google(
+        select({
+            ":use_tpu_dynamic_registration": [":tpu_dynamic_registration"],
+            "//conditions:default": [":tpu_static_registration"],
+        }),
+        [":tpu_dynamic_registration"],
+    ),
 )
 
 cc_library(
