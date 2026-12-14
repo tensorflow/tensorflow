@@ -15,12 +15,14 @@ limitations under the License.
 #include "xla/codegen/emitters/fusion_wrapper_base.h"
 
 #include <functional>
+#include <string>
 
 #include "absl/container/flat_hash_set.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
+#include "absl/strings/str_replace.h"
 #include "absl/strings/string_view.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_opcode.h"
@@ -58,8 +60,8 @@ absl::StatusOr<bool> FusionWrapperBase::RunImpl(
             instruction));
     fusion_instruction->fused_instructions_computation()->SetExecutionThread(
         computation->execution_thread());
-    const absl::string_view wrapped_opcode =
-        HloOpcodeString(instruction->opcode());
+    const std::string wrapped_opcode = absl::StrReplaceAll(
+        HloOpcodeString(instruction->opcode()), {{"-", "_"}});
     module->SetAndUniquifyInstrName(fusion_instruction,
                                     absl::StrCat("wrapped_", wrapped_opcode));
     module->SetAndUniquifyComputationName(

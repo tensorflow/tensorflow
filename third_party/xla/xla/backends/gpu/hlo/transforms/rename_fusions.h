@@ -28,10 +28,13 @@ namespace gpu {
 // An HLO pass that gives fusions and fused computations descriptive names.
 //
 // The name is based on hero instructions and the fusion kind, i.e.
-// Fusions get name "<fusion kind>_<hero instrucitons>_fusion",
+// Fusions get name "<fusion kind>_<hero instructions>_fusion",
 // and fused computations get name "fused_<hero instructions>".
 // In the case of multiple roots, the hero instructions in the name are
 // underscore-separated and alphabetically sorted.
+// Single-instruction fusions (containing only one non-parameter instruction)
+// match `FusionWrapper` naming: "wrapped_<opcode>" and
+// "wrapped_<opcode>_computation" (all underscore-separated).
 
 class RenameFusions : public HloModulePass {
   absl::string_view name() const override { return "rename_fusions"; }

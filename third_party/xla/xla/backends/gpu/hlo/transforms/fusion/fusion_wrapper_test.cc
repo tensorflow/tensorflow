@@ -271,6 +271,25 @@ TEST_F(FusionWrapperTest, AsyncComputationFusion) {
 )");
 }
 
+TEST_F(FusionWrapperTest, HyphenatedOpcodeUsesUnderscores) {
+  RunAndFilecheckHloRewrite(R"(
+      HloModule HyphenatedOpcode
+
+      ENTRY %main {
+        %p0 = f32[5]{0} parameter(0)
+        ROOT %bc = s32[5]{0} bitcast-convert(%p0)
+      })",
+                            FusionWrapper(device_description()), R"(
+// CHECK: %wrapped_bitcast_convert_computation {{.*}} {
+// CHECK:   %param_0 = f32[5]{0} parameter(0)
+// CHECK:   ROOT %bc.1 = s32[5]{0} bitcast-convert(%param_0)
+// CHECK: }
+// CHECK: ENTRY %main {{.*}} {
+// CHECK:   %p0 = f32[5]{0} parameter(0)
+// CHECK:   ROOT %wrapped_bitcast_convert = s32[5]{0} fusion(%p0), kind=kLoop, calls=%wrapped_bitcast_convert_computation
+// CHECK: })");
+}
+
 }  // namespace
 }  // namespace gpu
 }  // namespace xla

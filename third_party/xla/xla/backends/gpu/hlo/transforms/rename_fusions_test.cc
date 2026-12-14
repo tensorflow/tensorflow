@@ -33,19 +33,26 @@ TEST_F(RenameFusionsTest, FusionInstructionNames) {
   absl::string_view kHlo = R"(
       HloModule test_module
 
-      square {
+      square_and_exp {
+        p = f32[16384] parameter(0)
+        m = f32[16384] multiply(p, p)
+        ROOT e = f32[16384] exponential(m)
+      }
+
+      neg_and_log {
+        p = f32[16384] parameter(0)
+        n = f32[16384] negate(p)
+        ROOT l = f32[16384] log(n)
+      }
+
+      single_mul {
         p = f32[16384] parameter(0)
         ROOT m = f32[16384] multiply(p, p)
       }
 
-      exp {
+      single_bitcast_convert {
         p = f32[16384] parameter(0)
-        ROOT e = f32[16384] exponential(p)
-      }
-
-      log {
-        p = f32[16384] parameter(0)
-        ROOT l = f32[16384] log(p)
+        ROOT bc = s32[16384] bitcast-convert(p)
       }
 
       add {
@@ -64,17 +71,19 @@ TEST_F(RenameFusionsTest, FusionInstructionNames) {
         multiply = f32[1024,8192] multiply(broadcast, convert)
         reduce = f32[1024] reduce(multiply, c0), dimensions={1}, to_apply=add
         convert.1 = bf16[1024] convert(reduce)
-        s = f32[16384] fusion(p2), kind=kLoop, calls=square
-        e = f32[16384] fusion(s), kind=kLoop, calls=exp
-        l = f32[16384] fusion(s), kind=kInput, calls=log
-        ROOT result = (bf16[1024]{0}, f32[16384]{0}, f32[16384]{0}) tuple(convert.1, l, e)
+        s = f32[16384] fusion(p2), kind=kLoop, calls=single_mul
+        bc = s32[16384] fusion(s), kind=kLoop, calls=single_bitcast_convert
+        e = f32[16384] fusion(s), kind=kLoop, calls=square_and_exp
+        l = f32[16384] fusion(s), kind=kInput, calls=neg_and_log
+        ROOT result = (bf16[1024]{0}, s32[16384]{0}, f32[16384]{0}, f32[16384]{0}) tuple(convert.1, bc, l, e)
       })";
 
   RunAndFilecheckHloRewrite(kHlo, std::move(rename_fusions_), R"(
 CHECK: ENTRY %main
-CHECK: %loop_multiply_fusion{{.*}} calls=%fused_multiply
-CHECK: %input_log_fusion{{.*}} calls=%fused_log
-CHECK: %loop_exponential_fusion{{.*}} calls=%fused_exponential
+CHECK: %wrapped_multiply = {{.*}} calls=%wrapped_multiply_computation
+CHECK: %wrapped_bitcast_convert = {{.*}} calls=%wrapped_bitcast_convert_computation
+CHECK: %input_log_fusion = {{.*}} calls=%fused_log
+CHECK: %loop_exponential_fusion = {{.*}} calls=%fused_exponential
 CHECK: ROOT %result
   )");
 }

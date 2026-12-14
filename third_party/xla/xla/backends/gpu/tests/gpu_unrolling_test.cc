@@ -70,7 +70,7 @@ TEST_F(GpuUnrollingTest, UnrollDefaultTimes) {
   EXPECT_OK(CompileAndVerifyIr(
       std::move(hlo_module),
       absl::Substitute(MakePlatformSpecificLlvm(R"(
-; CHECK-LABEL: @{{[a-z_]*}}fusion
+; CHECK-LABEL: @wrapped_add
 ; CHECK-NOT: load float
 ; CHECK-NOT: store float
 ; CHECK: load <$0 x float>
