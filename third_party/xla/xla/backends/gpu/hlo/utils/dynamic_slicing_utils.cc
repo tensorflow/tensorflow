@@ -250,7 +250,8 @@ UseDefDataflowPaths GetSlicedOperandPaths(const HloInstruction& instr,
 
           maybe_sliced_operand_path.push_back(const_cast<HloInstruction*>(cur));
 
-          if (IsOpcodeAnyOf<HloOpcode::kDynamicSlice, HloOpcode::kSlice>(cur)) {
+          if (HloPredicateIsOp<HloOpcode::kDynamicSlice, HloOpcode::kSlice>(
+                  cur)) {
             if (IsAlignedSlice(cur) || !check_alignment) {
               slice_found = true;
               return slice_found;

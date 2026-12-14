@@ -72,11 +72,6 @@ H AbslHashValue(H h, const HloInstructionAdaptor& m) {
                     m.instruction_->unique_id());
 }
 
-template <HloOpcode op, HloOpcode... rest>
-bool IsOpcodeAnyOf(const HloInstruction* instr) {
-  return (instr->opcode() == op) || ((instr->opcode() == rest) || ...);
-}
-
 class HloFusionInstructionAdaptor;
 
 // Treats a set of HloInstructions as if they were fused.
