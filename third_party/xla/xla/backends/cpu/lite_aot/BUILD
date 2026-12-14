@@ -23,6 +23,29 @@ package(
 
 cc_library(
     name = "xla_aot_function",
+    srcs = ["xla_aot_function_orc.cc"],
+    hdrs = ["xla_aot_function.h"],
+    deps = [
+        ":xla_aot_function_no_orc",
+        "//xla:literal",
+        "//xla/backends/cpu/nanort:nanort_executable",
+        "//xla/service:executable",
+        "//xla/service/cpu:executable_proto_cc",
+        "//xla/service/cpu:function_library_loader",
+        "//xla/service/cpu:orc_function_library_loader",
+        "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/log:check",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings:string_view",
+    ],
+)
+
+# `xla_aot_function` without LLVM/ORC. Callers pass an explicit
+# `FunctionLibraryLoader` (such as `LoadFunctionLibraryWithSharedObject`) to
+# `XlaAotFunction::Create`.
+cc_library(
+    name = "xla_aot_function_no_orc",
     srcs = ["xla_aot_function.cc"],
     hdrs = ["xla_aot_function.h"],
     deps = [
@@ -33,7 +56,6 @@ cc_library(
         "//xla/service:executable",
         "//xla/service/cpu:executable_proto_cc",
         "//xla/service/cpu:function_library_loader",
-        "//xla/service/cpu:orc_function_library_loader",
         "//xla/tsl/concurrency:async_value",
         "//xla/tsl/platform:statusor",
         "@com_google_absl//absl/container:flat_hash_map",

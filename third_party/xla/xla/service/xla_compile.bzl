@@ -66,7 +66,10 @@ def xla_aot_compile_cpu(
         module,
         target_cpu = xla_compile_target_cpu(),
         target_features = "",
-        target_triple = target_llvm_triple()):
+        target_triple = target_llvm_triple(),
+        xla_flags = "",
+        tags = None,
+        target_compatible_with = None):
     """Runs xla_compile to compile an MHLO or StableHLO module into an AotCompilationResult for CPU
 
     Args:
@@ -75,6 +78,9 @@ def xla_aot_compile_cpu(
         target_cpu: The cpu name to compile for.
         target_triple: The target triple to compile for.
         target_features: The target features to compile for.
+        xla_flags: Additional XLA_FLAGS to set during compilation.
+        tags: Optional tags for the underlying genrule.
+        target_compatible_with: Optional platform constraints for the underlying genrule.
     """
 
     # Run xla_compile to generate the file containing an AotCompilationResult.
@@ -88,12 +94,16 @@ def xla_aot_compile_cpu(
            " --target_triple=" + target_triple +
            " --target_features=" + target_features +
            xla_compile_msan_flags())
+    if xla_flags:
+        cmd = "XLA_FLAGS=\"" + xla_flags + "\" " + cmd
 
     native.genrule(
         name = ("gen_" + name),
         srcs = srcs,
         outs = [name],
         cmd = cmd,
+        tags = tags,
+        target_compatible_with = target_compatible_with,
         tools = [xla_compile_tool],
     )
 

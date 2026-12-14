@@ -22,15 +22,13 @@ limitations under the License.
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include "absl/base/config.h"  // IWYU pragma: keep
-#include "absl/log/check.h"
 #include "absl/status/status.h"
 #include "absl/status/status_matchers.h"
 #include "xla/backends/cpu/alignment.h"
 #include "xla/backends/cpu/lite_aot/tests/add_aot_example_lib.h"
+#include "xla/backends/cpu/lite_aot/tests/aot_test_util.h"
 #include "xla/service/cpu/executable.pb.h"
-#include "xla/tsl/platform/env.h"
 #include "xla/xla_data.pb.h"
-#include "tsl/platform/path.h"
 #include "tsl/platform/platform.h"
 
 #ifdef ABSL_HAVE_MEMORY_SANITIZER
@@ -41,18 +39,6 @@ namespace xla::cpu {
 namespace {
 
 using ::absl_testing::StatusIs;
-
-std::string GetRootDir() {
-  std::string root_dir;
-  CHECK(tsl::io::GetTestWorkspaceDir(&root_dir));
-
-  std::string path_to_data_dir =
-      tsl::kIsOpenSource
-          ? "xla/backends/cpu/lite_aot/tests"
-          : "third_party/tensorflow/compiler/xla/backends/cpu/lite_aot/tests";
-
-  return tsl::io::JoinPath(root_dir, path_to_data_dir);
-}
 
 TEST(XlaAotFunctionTest, TestExampleLoadingModelFromLibrary) {
   ASSERT_OK_AND_ASSIGN(auto aot_function, xla::cpu::GetAddAotFunction());
@@ -73,9 +59,8 @@ TEST(XlaAotFunctionTest, TestExampleLoadingModelFromLibrary) {
 }
 
 TEST(XlaAotFunctionTest, TestManualModelLoading) {
-  xla::cpu::CompilationResultProto proto;
-  ASSERT_OK(tsl::ReadBinaryProto(
-      tsl::Env::Default(), tsl::io::JoinPath(GetRootDir(), "dot_aot"), &proto));
+  ASSERT_OK_AND_ASSIGN(xla::cpu::CompilationResultProto proto,
+                       ReadAotArtifact("dot_aot"));
   ASSERT_OK_AND_ASSIGN(auto aot_function,
                        xla::cpu::XlaAotFunction::Create(std::move(proto)));
 
@@ -152,10 +137,8 @@ TEST(XlaAotFunctionTest, TestErrorPropagation) {
 TEST(XlaAotFunctionTest, TestUserSetInputOutputNames) {
   std::vector<std::string> arg_names = {"arg0", "arg1"};
   std::vector<std::string> result_names = {"add", "multiply"};
-  xla::cpu::CompilationResultProto proto;
-  ASSERT_OK(tsl::ReadBinaryProto(
-      tsl::Env::Default(),
-      tsl::io::JoinPath(GetRootDir(), "multiple_outputs_aot"), &proto));
+  ASSERT_OK_AND_ASSIGN(xla::cpu::CompilationResultProto proto,
+                       ReadAotArtifact("multiple_outputs_aot"));
   ASSERT_OK_AND_ASSIGN(
       auto aot_function,
       xla::cpu::XlaAotFunction::Create(std::move(proto), std::move(arg_names),
@@ -184,10 +167,8 @@ TEST(XlaAotFunctionTest, TestUserSetInputOutputNames) {
 }
 
 TEST(XlaAotFunctionTest, TestSetInputOutputNamesInferredFromHlo) {
-  xla::cpu::CompilationResultProto proto;
-  ASSERT_OK(tsl::ReadBinaryProto(
-      tsl::Env::Default(),
-      tsl::io::JoinPath(GetRootDir(), "multiple_outputs_aot"), &proto));
+  ASSERT_OK_AND_ASSIGN(xla::cpu::CompilationResultProto proto,
+                       ReadAotArtifact("multiple_outputs_aot"));
   ASSERT_OK_AND_ASSIGN(auto aot_function,
                        xla::cpu::XlaAotFunction::Create(std::move(proto)));
 
@@ -214,10 +195,8 @@ TEST(XlaAotFunctionTest, TestSetInputOutputNamesInferredFromHlo) {
 TEST(XlaAotFunctionTest, TestDuplicateArgumentNames) {
   std::vector<std::string> arg_names = {"arg0", "arg0"};
   std::vector<std::string> result_names = {"add", "multiply"};
-  xla::cpu::CompilationResultProto proto;
-  ASSERT_OK(tsl::ReadBinaryProto(
-      tsl::Env::Default(),
-      tsl::io::JoinPath(GetRootDir(), "multiple_outputs_aot"), &proto));
+  ASSERT_OK_AND_ASSIGN(xla::cpu::CompilationResultProto proto,
+                       ReadAotArtifact("multiple_outputs_aot"));
   EXPECT_THAT(
       xla::cpu::XlaAotFunction::Create(std::move(proto), std::move(arg_names),
                                        std::move(result_names)),
@@ -228,10 +207,8 @@ TEST(XlaAotFunctionTest, TestDuplicateArgumentNames) {
 TEST(XlaAotFunctionTest, TestDuplicateResultNames) {
   std::vector<std::string> arg_names = {"arg0", "arg1"};
   std::vector<std::string> result_names = {"add", "add"};
-  xla::cpu::CompilationResultProto proto;
-  ASSERT_OK(tsl::ReadBinaryProto(
-      tsl::Env::Default(),
-      tsl::io::JoinPath(GetRootDir(), "multiple_outputs_aot"), &proto));
+  ASSERT_OK_AND_ASSIGN(xla::cpu::CompilationResultProto proto,
+                       ReadAotArtifact("multiple_outputs_aot"));
   EXPECT_THAT(
       xla::cpu::XlaAotFunction::Create(std::move(proto), std::move(arg_names),
                                        std::move(result_names)),
