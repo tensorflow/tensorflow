@@ -158,7 +158,7 @@ LLVMCommandLineOptionsLock::LLVMCommandLineOptionsLock(
 void LLVMCommandLineOptionsLock::ApplyLibraryOptions(
     llvm::LLVMContext& context) {
   absl::MutexLock lock(lock_);
-  context.getLibraryOptions().assign(*GetActiveLibraryOptions());
+  context.setLibraryOptions(*GetActiveLibraryOptions());
 }
 
 LLVMCommandLineOptionsLock::~LLVMCommandLineOptionsLock() {
