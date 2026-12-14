@@ -464,10 +464,13 @@ inline void LocalResponseNormalization(
   const int depth =
       MatchingDim(input_shape, trailing_dim, output_shape, trailing_dim);
 
+  const int64_t depth64 = static_cast<int64_t>(depth);
   for (int i = 0; i < outer_size; ++i) {
     for (int c = 0; c < depth; ++c) {
-      const int begin_input_c = std::max(0, c - op_params.range);
-      const int end_input_c = std::min(depth, c + op_params.range);
+      const int begin_input_c = static_cast<int>(std::clamp<int64_t>(
+          static_cast<int64_t>(c) - op_params.range, 0, depth64));
+      const int end_input_c = static_cast<int>(std::clamp<int64_t>(
+          static_cast<int64_t>(c) + op_params.range + 1, 0, depth64));
       float accum = 0.f;
       for (int input_c = begin_input_c; input_c < end_input_c; ++input_c) {
         const float input_val = input_data[i * depth + input_c];
