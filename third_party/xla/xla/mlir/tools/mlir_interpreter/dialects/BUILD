@@ -32,40 +32,116 @@ package_group(
 
 cc_library(
     name = "dialects",
-    srcs = glob(
-        [
-            "*.cc",
-        ],
-        exclude = [
-            "util.cc",
-            "symbol_finder_linux.cc",
-            "symbol_finder_windows.cc",
-            "symbol_finder_test.cc",
-        ],
-    ),
+    srcs = [
+        "affine.cc",
+        "bufferization.cc",
+        "builtin.cc",
+        "complex.cc",
+        "func.cc",
+        "linalg.cc",
+        "memref.cc",
+        "mhlo.cc",
+        "mhlo_binary_cwise.cc",
+        "mhlo_unary_cwise.cc",
+        "register_core_dialects.cc",
+        "tensor.cc",
+    ],
     deps = [
+        ":arith",
         ":dialect_utils",
+        ":math",
+        ":scf",
         ":symbol_finder",
+        ":vector",
         "//xla/mlir/tools/mlir_interpreter/framework",
         "//xla/mlir_hlo",
         "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/status:statusor",
         "@llvm-project//llvm:Support",
         "@llvm-project//mlir:AffineDialect",
-        "@llvm-project//mlir:AffineUtils",
-        "@llvm-project//mlir:ArithDialect",
         "@llvm-project//mlir:BufferizationDialect",
         "@llvm-project//mlir:ComplexDialect",
         "@llvm-project//mlir:FuncDialect",
         "@llvm-project//mlir:IR",
         "@llvm-project//mlir:LinalgDialect",
         "@llvm-project//mlir:MemRefDialect",
-        "@llvm-project//mlir:SCFDialect",
         "@llvm-project//mlir:Support",
         "@llvm-project//mlir:TensorDialect",
-        "@llvm-project//mlir:VectorDialect",
     ],
     alwayslink = 1,
+)
+
+cc_library(
+    name = "arith",
+    srcs = ["arith.cc"],
+    hdrs = ["arith.h"],
+    deps = [
+        ":dialect_utils",
+        "//xla/mlir/tools/mlir_interpreter/framework",
+        "@llvm-project//llvm:Support",
+        "@llvm-project//mlir:ArithDialect",
+        "@llvm-project//mlir:IR",
+        "@llvm-project//mlir:Support",
+    ],
+)
+
+cc_library(
+    name = "math",
+    srcs = ["math.cc"],
+    hdrs = ["math.h"],
+    deps = [
+        ":dialect_utils",
+        "//xla/mlir/tools/mlir_interpreter/framework",
+    ],
+)
+
+cc_library(
+    name = "scf",
+    srcs = ["scf.cc"],
+    hdrs = ["scf.h"],
+    deps = [
+        ":dialect_utils",
+        "//xla/mlir/tools/mlir_interpreter/framework",
+        "@llvm-project//llvm:Support",
+        "@llvm-project//mlir:IR",
+        "@llvm-project//mlir:SCFDialect",
+        "@llvm-project//mlir:Support",
+    ],
+)
+
+cc_library(
+    name = "vector",
+    srcs = ["vector.cc"],
+    hdrs = ["vector.h"],
+    deps = [
+        ":dialect_utils",
+        "//xla/mlir/tools/mlir_interpreter/framework",
+        "@llvm-project//llvm:Support",
+        "@llvm-project//mlir:IR",
+        "@llvm-project//mlir:Support",
+        "@llvm-project//mlir:VectorDialect",
+    ],
+)
+
+xla_cc_test(
+    name = "dialects_registration_test",
+    srcs = ["dialects_registration_test.cc"],
+    deps = [
+        ":arith",
+        ":dialect_utils",
+        ":math",
+        ":scf",
+        ":vector",
+        "//xla/mlir/tools/mlir_interpreter/framework",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_googletest//:gtest_main",
+        "@llvm-project//llvm:Support",
+        "@llvm-project//mlir:ArithDialect",
+        "@llvm-project//mlir:FuncDialect",
+        "@llvm-project//mlir:IR",
+        "@llvm-project//mlir:Parser",
+        "@llvm-project//mlir:SCFDialect",
+    ],
 )
 
 cc_library(

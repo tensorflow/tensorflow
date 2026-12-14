@@ -3,13 +3,14 @@
 MLIR interpreter is a development tool, mainly intended for debugging. As the
 name implies, it executes MLIR programs. What makes it special is that it
 implements dialects at all levels of abstraction and all standard data types
-(tensor, memref, vector, scalar). One use case is to track down compiler bugs
-by executing the IR after each one and looking for changed results.
+(tensor, memref, vector, scalar). One use case is to track down compiler bugs by
+executing the IR after each one and looking for changed results.
 
 Features:
-- Tensors, memrefs, vectors, scalars
-- Many dialects supported: from mhlo via linalg and scf all the way to arith.
-- Easy to extend (look at dialects/affine.cc for an example).
+
+-   Tensors, memrefs, vectors, scalars
+-   Many dialects supported: from mhlo via linalg and scf all the way to arith.
+-   Easy to extend (look at dialects/affine.cc for an example).
 
 ## Creating a new dialect
 
@@ -35,5 +36,14 @@ To create a new dialect, follow the following steps:
     -   Error handling:
         -   If some of the inputs are invalid, use
             `InterpreterState::AddFailure` to report this.
-1.  Register the ops: `REGISTER_MLIR_INTERPRETER_OP(YourOp)`.
+1.  Register the ops:
+    -   For dialects meant to be linked and reused independently without
+        `alwayslink` or the full `:dialects` umbrella (see
+        `dialects/arith.{h,cc}`), expose a `Register<Dialect>Ops(OpRegistry&)`
+        function in a standalone target and call it from
+        `dialects/register_core_dialects.cc` so `:dialects` continues to include
+        it.
+    -   For umbrella-only in-tree dialects or out-of-tree/test custom ops that
+        rely on the process-global registry, use
+        `REGISTER_MLIR_INTERPRETER_OP(YourOp)`.
 1.  Add test cases in `dialects/tests`.

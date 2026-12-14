@@ -13,7 +13,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "mlir/Dialect/SCF/IR/SCF.h"
+#include "xla/mlir/tools/mlir_interpreter/dialects/scf.h"
 
 #include <cassert>   // NOLINT
 #include <cstdint>   // NOLINT
@@ -24,7 +24,7 @@ limitations under the License.
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
-#include "mlir/Dialect/Affine/LoopUtils.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/Support/LLVM.h"
 #include "xla/mlir/tools/mlir_interpreter/dialects/util.h"
@@ -206,17 +206,20 @@ llvm::SmallVector<InterpreterValue> While(
   return loop_vars;
 }
 
-REGISTER_MLIR_INTERPRETER_OP("scf.condition", NoOpTerminator);
-REGISTER_MLIR_INTERPRETER_OP("scf.reduce.return", NoOpTerminator);
-REGISTER_MLIR_INTERPRETER_OP("scf.yield", NoOpTerminator);
-REGISTER_MLIR_INTERPRETER_OP(ForAll);
-REGISTER_MLIR_INTERPRETER_OP(InParallel);
-REGISTER_MLIR_INTERPRETER_OP(Parallel);
-REGISTER_MLIR_INTERPRETER_OP(Reduce);
-REGISTER_MLIR_INTERPRETER_OP(For);
-REGISTER_MLIR_INTERPRETER_OP(If);
-REGISTER_MLIR_INTERPRETER_OP(While);
-
 }  // namespace
+
+void RegisterScfOps(OpRegistry& registry) {
+  registry.Register("scf.condition", NoOpTerminator);
+  registry.Register("scf.reduce.return", NoOpTerminator);
+  registry.Register("scf.yield", NoOpTerminator);
+  registry.Register(ForAll);
+  registry.Register(InParallel);
+  registry.Register(Parallel);
+  registry.Register(Reduce);
+  registry.Register(For);
+  registry.Register(If);
+  registry.Register(While);
+}
+
 }  // namespace interpreter
 }  // namespace mlir

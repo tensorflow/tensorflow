@@ -13,12 +13,13 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "mlir/Dialect/Arith/IR/Arith.h"
+#include "xla/mlir/tools/mlir_interpreter/dialects/arith.h"
 
 #include <variant>  // NOLINT
 
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/ErrorHandling.h"
+#include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinTypeInterfaces.h"
@@ -266,46 +267,47 @@ InterpreterValue ExtF(InterpreterState&, arith::ExtFOp op,
       });
 }
 
-REGISTER_MLIR_INTERPRETER_OP("arith.addf", ApplyCwiseBinaryMap<Plus>);
-REGISTER_MLIR_INTERPRETER_OP("arith.andi", ApplyCwiseBinaryMap<BitAnd>);
-REGISTER_MLIR_INTERPRETER_OP("arith.divf", ApplyCwiseBinaryMap<Divide>);
-REGISTER_MLIR_INTERPRETER_OP("arith.extui", UiToFP);
-REGISTER_MLIR_INTERPRETER_OP("arith.maxf", ApplyCwiseBinaryMap<Max>);
-REGISTER_MLIR_INTERPRETER_OP("arith.minf", ApplyCwiseBinaryMap<Min>);
-REGISTER_MLIR_INTERPRETER_OP("arith.mulf", ApplyCwiseBinaryMap<Multiply>);
-REGISTER_MLIR_INTERPRETER_OP("arith.negf", ApplyCwiseMap<Neg>);
-REGISTER_MLIR_INTERPRETER_OP("arith.ori", ApplyCwiseBinaryMap<BitOr>);
-REGISTER_MLIR_INTERPRETER_OP("arith.remf", ApplyCwiseBinaryMap<Remainder>);
-REGISTER_MLIR_INTERPRETER_OP("arith.subf", ApplyCwiseBinaryMap<Minus>);
-REGISTER_MLIR_INTERPRETER_OP("arith.uitofp", UiToFP);
-REGISTER_MLIR_INTERPRETER_OP("arith.xori", ApplyCwiseBinaryMap<BitXor>);
-REGISTER_MLIR_INTERPRETER_OP("arith.shrui",
-                             ApplyCwiseBinaryMap<ShiftRightLogical>);
-REGISTER_MLIR_INTERPRETER_OP("arith.shrsi",
-                             ApplyCwiseBinaryMap<ShiftRightArith>);
-REGISTER_MLIR_INTERPRETER_OP("arith.shli", ApplyCwiseBinaryMap<ShiftLeft>);
-
-// The float implementations support ints too.
-REGISTER_MLIR_INTERPRETER_OP("arith.addi", "arith.addf");
-REGISTER_MLIR_INTERPRETER_OP("arith.divsi", "arith.divf");
-REGISTER_MLIR_INTERPRETER_OP("arith.maxsi", "arith.maxf");
-REGISTER_MLIR_INTERPRETER_OP("arith.minsi", "arith.minf");
-REGISTER_MLIR_INTERPRETER_OP("arith.muli", "arith.mulf");
-REGISTER_MLIR_INTERPRETER_OP("arith.remsi", "arith.remf");
-REGISTER_MLIR_INTERPRETER_OP("arith.subi", "arith.subf");
-
-REGISTER_MLIR_INTERPRETER_OP(Bitcast);
-REGISTER_MLIR_INTERPRETER_OP(CmpF);
-REGISTER_MLIR_INTERPRETER_OP(CmpI);
-REGISTER_MLIR_INTERPRETER_OP(Constant);
-REGISTER_MLIR_INTERPRETER_OP(ExtF);
-REGISTER_MLIR_INTERPRETER_OP(FloatCast<arith::FPToSIOp>);
-REGISTER_MLIR_INTERPRETER_OP(IntCast<arith::ExtSIOp>);
-REGISTER_MLIR_INTERPRETER_OP(IntCast<arith::IndexCastOp>);
-REGISTER_MLIR_INTERPRETER_OP(IntCast<arith::SIToFPOp>);
-REGISTER_MLIR_INTERPRETER_OP(IntCast<arith::TruncIOp>);
-REGISTER_MLIR_INTERPRETER_OP(Select);
-
 }  // namespace
+
+void RegisterArithOps(OpRegistry& registry) {
+  registry.Register("arith.addf", ApplyCwiseBinaryMap<Plus>);
+  registry.Register("arith.andi", ApplyCwiseBinaryMap<BitAnd>);
+  registry.Register("arith.divf", ApplyCwiseBinaryMap<Divide>);
+  registry.Register("arith.extui", UiToFP);
+  registry.Register("arith.maxf", ApplyCwiseBinaryMap<Max>);
+  registry.Register("arith.minf", ApplyCwiseBinaryMap<Min>);
+  registry.Register("arith.mulf", ApplyCwiseBinaryMap<Multiply>);
+  registry.Register("arith.negf", ApplyCwiseMap<Neg>);
+  registry.Register("arith.ori", ApplyCwiseBinaryMap<BitOr>);
+  registry.Register("arith.remf", ApplyCwiseBinaryMap<Remainder>);
+  registry.Register("arith.subf", ApplyCwiseBinaryMap<Minus>);
+  registry.Register("arith.uitofp", UiToFP);
+  registry.Register("arith.xori", ApplyCwiseBinaryMap<BitXor>);
+  registry.Register("arith.shrui", ApplyCwiseBinaryMap<ShiftRightLogical>);
+  registry.Register("arith.shrsi", ApplyCwiseBinaryMap<ShiftRightArith>);
+  registry.Register("arith.shli", ApplyCwiseBinaryMap<ShiftLeft>);
+
+  // The float implementations support ints too.
+  registry.RegisterAlias("arith.addi", "arith.addf");
+  registry.RegisterAlias("arith.divsi", "arith.divf");
+  registry.RegisterAlias("arith.maxsi", "arith.maxf");
+  registry.RegisterAlias("arith.minsi", "arith.minf");
+  registry.RegisterAlias("arith.muli", "arith.mulf");
+  registry.RegisterAlias("arith.remsi", "arith.remf");
+  registry.RegisterAlias("arith.subi", "arith.subf");
+
+  registry.Register(Bitcast);
+  registry.Register(CmpF);
+  registry.Register(CmpI);
+  registry.Register(Constant);
+  registry.Register(ExtF);
+  registry.Register(FloatCast<arith::FPToSIOp>);
+  registry.Register(IntCast<arith::ExtSIOp>);
+  registry.Register(IntCast<arith::IndexCastOp>);
+  registry.Register(IntCast<arith::SIToFPOp>);
+  registry.Register(IntCast<arith::TruncIOp>);
+  registry.Register(Select);
+}
+
 }  // namespace interpreter
 }  // namespace mlir

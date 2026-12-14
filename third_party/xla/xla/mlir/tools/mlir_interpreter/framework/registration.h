@@ -17,14 +17,15 @@ limitations under the License.
 
 #include <cstddef>
 #include <cstdint>
-#include <functional>
 #include <optional>
+#include <string>
 #include <type_traits>
 #include <utility>
 
 #include "absl/strings/str_cat.h"
 #include "llvm/ADT/Sequence.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/ADT/StringMap.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/Support/TypeName.h"
 #include "mlir/IR/Operation.h"
@@ -43,23 +44,12 @@ limitations under the License.
 
 namespace mlir {
 namespace interpreter {
+
 namespace detail {
 
 // The generic signature for interpreter functions. Typically the type-checked
 // form should be used instead.
 using ::mlir::interpreter::InterpreterFunction;
-
-// Returns the given registered function, or nullptr if not found.
-InterpreterFunction GetFunction(llvm::StringRef name);
-
-// Simple unary ops.
-void RegisterInterpreterOp(llvm::StringRef name,
-                           InterpreterValue (*fn)(const InterpreterValue&));
-
-// Simple binary ops.
-void RegisterInterpreterOp(llvm::StringRef name,
-                           InterpreterValue (*fn)(const InterpreterValue&,
-                                                  const InterpreterValue&));
 
 template <typename T>
 struct is_optional : std::false_type {};  // NOLINT
@@ -143,64 +133,131 @@ SmallVector<InterpreterValue> TypedInterpreterOpConvertRet(RetT ret) {
   }
 }
 
-// Adapts the given function to the generic handler signature
-// (SmallVector<InterpreterValue>(MutableArrayRef<InterpreterValue>, Operation*,
-// InterpreterState&)).
-// See the function below for usage.
-template <typename Op, typename Ret, typename... T, size_t... Indices>
-void RegisterTypedInterpreterOpImpl(Ret (*fn)(InterpreterState&, Op, T... args),
-                                    std::index_sequence<Indices...>) {
-  RegisterInterpreterOp(
-      Op::getOperationName(),
-      [fn](MutableArrayRef<InterpreterValue> args, mlir::Operation* op,
-           InterpreterState& state) -> SmallVector<InterpreterValue> {
-        auto cast = llvm::dyn_cast<Op>(op);
-        if (!cast) {
-          state.AddFailure(absl::StrCat(
-              "failed to cast op '", op->getName().getStringRef().str(),
-              "' to expected type (", llvm::getTypeName<Op>().str(), ")"));
-          return {};
-        }
-        int64_t used_args = 0;
-        for (auto i : llvm::seq<uint64_t>(0, sizeof...(T))) {
-          used_args += cast.getODSOperandIndexAndLength(i).second;
-        }
-        if (args.size() != used_args) {
-          state.AddFailure("Op handler did not use all arguments");
-          return {};
-        }
+}  // namespace detail
 
-        auto extract_arg = [&](auto index, auto* dummy) {
-          auto [pos, length] = cast.getODSOperandIndexAndLength(index);
-          using ArgT = std::decay_t<decltype(*dummy)>;
-          return TypedInterpreterOpConvertArg<ArgT>(args.slice(pos, length),
-                                                    state);
-        };
+// Per-instance registry mapping MLIR op names (and aliases) to interpreter
+// handlers. Callers can populate a local OpRegistry explicitly (for example via
+// RegisterArithOps) and query it or wire it into InterpreterOptions::op_lookup
+// without touching the process-global registry.
+class OpRegistry {
+ public:
+  OpRegistry() = default;
+  OpRegistry(const OpRegistry&) = delete;
+  OpRegistry& operator=(const OpRegistry&) = delete;
+  OpRegistry(OpRegistry&&) = default;
+  OpRegistry& operator=(OpRegistry&&) = default;
 
-        if constexpr (std::is_same_v<Ret, void>) {
-          fn(state, cast, extract_arg(Indices, (std::decay_t<T>*){nullptr})...);
-          return {};
-        } else {
-          Ret ret = fn(state, cast,
-                       extract_arg(Indices, (std::decay_t<T>*){nullptr})...);
-          return TypedInterpreterOpConvertRet(ret);
-        }
-      });
-}
+  // Returns true if neither direct handlers nor aliases have been registered.
+  [[nodiscard]] bool empty() const {
+    return functions_.empty() && aliases_.empty();
+  }
 
-// registers the given function. The function should take one argument per
-// Op operand, in the same order as the Op.
-// The argument types should match the operation's operand types:
-// - Variadic<...> becomes ArrayRef<...>
-// - Optional<...> becomes std::optional<...>
-// - Unboxing is optionally supported, e.g. an Optional<Index> operand can be
-//   passed to either a std::optional<int64_t> or a
-//   std::optional<InterpreterValue>.
-// Valid return types are InterpreterValue, SmallVector<InterpreterValue>, void,
-// and any type boxable in an InterpreterValue.
+  // Returns the registered handler for `name` (following aliases), or nullptr
+  // if not found. Direct registrations take precedence over aliases.
+  InterpreterFunction GetFunction(llvm::StringRef name) const;
+
+  // Simple unary ops.
+  void Register(llvm::StringRef name,
+                InterpreterValue (*fn)(const InterpreterValue&));
+
+  // Simple binary ops.
+  void Register(llvm::StringRef name,
+                InterpreterValue (*fn)(const InterpreterValue&,
+                                       const InterpreterValue&));
+
+  // Simple variadic ops (single output).
+  void Register(llvm::StringRef name,
+                InterpreterValue (*fn)(MutableArrayRef<InterpreterValue>));
+
+  // Generic ops.
+  void Register(llvm::StringRef name, InterpreterFunction fn);
+
+  // Registers a typed op handler taking one argument per Op operand, in the
+  // same order as the Op:
+  // - `Variadic<...>` becomes `ArrayRef<...>`
+  // - `Optional<...>` becomes `std::optional<...>`
+  // - Unboxing is supported (e.g., `Optional<Index>` as
+  //   `std::optional<int64_t>`)
+  // Valid return types are `InterpreterValue`, `SmallVector<InterpreterValue>`,
+  // `void`, and any type boxable in an `InterpreterValue`.
+  template <typename Op, typename Ret, typename... T>
+  void Register(Ret (*fn)(InterpreterState&, Op, T...)) {
+    RegisterTypedImpl(fn, std::index_sequence_for<T...>{});
+  }
+
+  // Aliases `name` to `original`. Resolved dynamically on lookup; direct
+  // registrations take precedence over aliases regardless of registration
+  // order.
+  void RegisterAlias(llvm::StringRef name, llvm::StringRef original);
+
+ private:
+  template <typename Op, typename Ret, typename... T, size_t... Indices>
+  void RegisterTypedImpl(Ret (*fn)(InterpreterState&, Op, T... args),
+                         std::index_sequence<Indices...>) {
+    Register(
+        Op::getOperationName(),
+        [fn](MutableArrayRef<InterpreterValue> args, mlir::Operation* op,
+             InterpreterState& state) -> SmallVector<InterpreterValue> {
+          auto cast = llvm::dyn_cast<Op>(op);
+          if (!cast) {
+            state.AddFailure(absl::StrCat(
+                "failed to cast op '", op->getName().getStringRef().str(),
+                "' to expected type (", llvm::getTypeName<Op>().str(), ")"));
+            return {};
+          }
+          int64_t used_args = 0;
+          for (auto i : llvm::seq<uint64_t>(0, sizeof...(T))) {
+            used_args += cast.getODSOperandIndexAndLength(i).second;
+          }
+          if (args.size() != used_args) {
+            state.AddFailure("Op handler did not use all arguments");
+            return {};
+          }
+
+          auto extract_arg = [&](auto index, auto* dummy) {
+            auto [pos, length] = cast.getODSOperandIndexAndLength(index);
+            using ArgT = std::decay_t<decltype(*dummy)>;
+            return detail::TypedInterpreterOpConvertArg<ArgT>(
+                args.slice(pos, length), state);
+          };
+
+          if constexpr (std::is_same_v<Ret, void>) {
+            fn(state, cast,
+               extract_arg(Indices, (std::decay_t<T>*){nullptr})...);
+            return {};
+          } else {
+            Ret ret = fn(state, cast,
+                         extract_arg(Indices, (std::decay_t<T>*){nullptr})...);
+            return detail::TypedInterpreterOpConvertRet(ret);
+          }
+        });
+  }
+
+  llvm::StringMap<InterpreterFunction> functions_;
+  llvm::StringMap<std::string> aliases_;
+};
+
+namespace detail {
+
+// Returns the process-global op registry used by REGISTER_MLIR_INTERPRETER_OP
+// and by RunInterpreter when InterpreterOptions::op_lookup is null.
+OpRegistry& GlobalOpRegistry();
+
+// Returns the given registered function, or nullptr if not found.
+InterpreterFunction GetFunction(llvm::StringRef name);
+
+// Simple unary ops.
+void RegisterInterpreterOp(llvm::StringRef name,
+                           InterpreterValue (*fn)(const InterpreterValue&));
+
+// Simple binary ops.
+void RegisterInterpreterOp(llvm::StringRef name,
+                           InterpreterValue (*fn)(const InterpreterValue&,
+                                                  const InterpreterValue&));
+
 template <typename Op, typename Ret, typename... T>
 void RegisterInterpreterOp(Ret (*fn)(InterpreterState&, Op, T...)) {
-  RegisterTypedInterpreterOpImpl(fn, std::index_sequence_for<T...>{});
+  GlobalOpRegistry().Register(fn);
 }
 
 // Simple variadic ops (single output).
@@ -209,11 +266,7 @@ void RegisterInterpreterOp(
     InterpreterValue (*fn)(MutableArrayRef<InterpreterValue>));
 
 // Generic ops.
-void RegisterInterpreterOp(
-    llvm::StringRef name,
-    std::function<llvm::SmallVector<InterpreterValue>(
-        MutableArrayRef<InterpreterValue>, mlir::Operation*, InterpreterState&)>
-        fn);
+void RegisterInterpreterOp(llvm::StringRef name, InterpreterFunction fn);
 
 void RegisterInterpreterOp(llvm::StringRef name, llvm::StringRef original);
 

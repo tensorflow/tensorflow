@@ -13,6 +13,8 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
+#include "xla/mlir/tools/mlir_interpreter/dialects/vector.h"
+
 #include <algorithm>
 #include <cassert>
 #include <cstdint>
@@ -784,36 +786,39 @@ InterpreterValue TypeCast(InterpreterState&, vector::TypeCastOp,
 
 uint64_t VScale(InterpreterState&, vector::VectorScaleOp) { return 1; }
 
-REGISTER_MLIR_INTERPRETER_OP("vector.yield", NoOpTerminator);
-REGISTER_MLIR_INTERPRETER_OP(Bitcast);
-REGISTER_MLIR_INTERPRETER_OP(Broadcast);
-REGISTER_MLIR_INTERPRETER_OP(CompressStore);
-REGISTER_MLIR_INTERPRETER_OP(ConstantMask);
-REGISTER_MLIR_INTERPRETER_OP(Contract);
-REGISTER_MLIR_INTERPRETER_OP(CreateMask);
-REGISTER_MLIR_INTERPRETER_OP(ExpandLoad);
-REGISTER_MLIR_INTERPRETER_OP(Extract);
-REGISTER_MLIR_INTERPRETER_OP(ExtractSlice);
-REGISTER_MLIR_INTERPRETER_OP(FusedMultiplyAdd);
-REGISTER_MLIR_INTERPRETER_OP(Gather);
-REGISTER_MLIR_INTERPRETER_OP(Insert);
-REGISTER_MLIR_INTERPRETER_OP(InsertSlice);
-REGISTER_MLIR_INTERPRETER_OP(Load);
-REGISTER_MLIR_INTERPRETER_OP(Mask);
-REGISTER_MLIR_INTERPRETER_OP(MaskedLoad);
-REGISTER_MLIR_INTERPRETER_OP(MaskedStore);
-REGISTER_MLIR_INTERPRETER_OP(MultiReduction);
-REGISTER_MLIR_INTERPRETER_OP(OuterProduct);
-REGISTER_MLIR_INTERPRETER_OP(Reduction);
-REGISTER_MLIR_INTERPRETER_OP(ShapeCast);
-REGISTER_MLIR_INTERPRETER_OP(Shuffle);
-REGISTER_MLIR_INTERPRETER_OP(Store);
-REGISTER_MLIR_INTERPRETER_OP(TransferRead);
-REGISTER_MLIR_INTERPRETER_OP(TransferWrite);
-REGISTER_MLIR_INTERPRETER_OP(Transpose);
-REGISTER_MLIR_INTERPRETER_OP(TypeCast);
-REGISTER_MLIR_INTERPRETER_OP(VScale);
-
 }  // namespace
+
+void RegisterVectorOps(OpRegistry& registry) {
+  registry.Register("vector.yield", NoOpTerminator);
+  registry.Register(Bitcast);
+  registry.Register(Broadcast);
+  registry.Register(CompressStore);
+  registry.Register(ConstantMask);
+  registry.Register(Contract);
+  registry.Register(CreateMask);
+  registry.Register(ExpandLoad);
+  registry.Register(Extract);
+  registry.Register(ExtractSlice);
+  registry.Register(FusedMultiplyAdd);
+  registry.Register(Gather);
+  registry.Register(Insert);
+  registry.Register(InsertSlice);
+  registry.Register(Load);
+  registry.Register(Mask);
+  registry.Register(MaskedLoad);
+  registry.Register(MaskedStore);
+  registry.Register(MultiReduction);
+  registry.Register(OuterProduct);
+  registry.Register(Reduction);
+  registry.Register(ShapeCast);
+  registry.Register(Shuffle);
+  registry.Register(Store);
+  registry.Register(TransferRead);
+  registry.Register(TransferWrite);
+  registry.Register(Transpose);
+  registry.Register(TypeCast);
+  registry.Register(VScale);
+}
+
 }  // namespace interpreter
 }  // namespace mlir
