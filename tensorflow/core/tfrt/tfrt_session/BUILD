@@ -135,6 +135,7 @@ tf_cc_shared_test(
 # py_library(
 #     name = "tfrt_session_py",
 #     strict_deps = True,
+#     type_checking = False,
 #     visibility = ["//visibility:public"],
 #     deps = [
 #         "//tensorflow/core/tfrt/tfrt_session",

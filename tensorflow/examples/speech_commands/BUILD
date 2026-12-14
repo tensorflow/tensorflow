@@ -32,6 +32,7 @@ py_binary(
     srcs = ["accuracy_utils.py"],
     main = "accuracy_utils.py",
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow:tensorflow_py",
         "//third_party/py/numpy",
@@ -42,6 +43,7 @@ py_library(
     name = "accuracy_utils_lib",
     srcs = ["accuracy_utils.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow:tensorflow_py",
         "//third_party/py/numpy",
@@ -53,6 +55,7 @@ py_binary(
     srcs = ["recognize_commands.py"],
     main = "recognize_commands.py",
     strict_deps = True,
+    type_checking = False,
     deps = ["//third_party/py/numpy"],
 )
 
@@ -60,6 +63,7 @@ py_library(
     name = "recognize_commands_lib",
     srcs = ["recognize_commands.py"],
     strict_deps = True,
+    type_checking = False,
     deps = ["//third_party/py/numpy"],
 )
 
@@ -68,6 +72,7 @@ py_binary(
     srcs = ["test_streaming_accuracy.py"],
     main = "test_streaming_accuracy.py",
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":accuracy_utils_lib",
         ":recognize_commands_lib",
@@ -83,6 +88,7 @@ py_library(
         "models.py",
     ],
     strict_deps = True,
+    type_checking = False,
     deps = ["//tensorflow:tensorflow_py"],
 )
 
@@ -104,6 +110,7 @@ py_library(
         "input_data.py",
     ],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow:tensorflow_py",
         "//tensorflow/python/ops:audio_ops_gen",
@@ -134,6 +141,7 @@ py_binary(
     name = "train",
     srcs = ["train.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [":train_main_lib"],
 )
 
@@ -143,6 +151,7 @@ py_library(
         "train.py",
     ],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":input_data",
         ":models",
@@ -172,6 +181,7 @@ py_binary(
     name = "freeze",
     srcs = ["freeze.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [":freeze_main_lib"],
 )
 
@@ -179,6 +189,7 @@ py_library(
     name = "freeze_main_lib",
     srcs = ["freeze.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":input_data",
         ":models",
@@ -196,6 +207,7 @@ py_library(
     tags = [
         "no_pip",  # b/131330719
     ],
+    type_checking = False,
     deps = [
         ":input_data",
         ":models",
@@ -224,6 +236,7 @@ py_binary(
     name = "wav_to_features",
     srcs = ["wav_to_features.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [":wav_to_features_main_lib"],
 )
 
@@ -231,6 +244,7 @@ py_library(
     name = "wav_to_features_main_lib",
     srcs = ["wav_to_features.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":input_data",
         ":models",
@@ -245,6 +259,7 @@ py_library(
         "wav_to_features.py",
     ],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":input_data",
         ":models",
@@ -272,6 +287,7 @@ py_binary(
     name = "generate_streaming_test_wav",
     srcs = ["generate_streaming_test_wav.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [":generate_streaming_test_wav_main_lib"],
 )
 
@@ -279,6 +295,7 @@ py_library(
     name = "generate_streaming_test_wav_main_lib",
     srcs = ["generate_streaming_test_wav.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":input_data",
         ":models",
@@ -293,6 +310,7 @@ py_library(
         "generate_streaming_test_wav.py",
     ],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":input_data",
         ":models",
@@ -338,6 +356,7 @@ py_binary(
     name = "label_wav",
     srcs = ["label_wav.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [":label_wav_main_lib"],
 )
 
@@ -345,6 +364,7 @@ py_library(
     name = "label_wav_main_lib",
     srcs = ["label_wav.py"],
     strict_deps = True,
+    type_checking = False,
     deps = ["//tensorflow:tensorflow_py_no_contrib"],
 )
 
@@ -354,6 +374,7 @@ py_library(
         "label_wav.py",
     ],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow:tensorflow_py",
     ],
@@ -466,6 +487,7 @@ tf_cc_binary(
 py_library(
     name = "test_lib",
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":freeze_main_lib",
         ":generate_streaming_test_wav_main_lib",
