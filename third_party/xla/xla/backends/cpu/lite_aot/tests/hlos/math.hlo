@@ -1,0 +1,15 @@
+HloModule math_module
+
+ENTRY %main (arg0: f32[64], arg1: f32[64]) -> (f32[64], f32[64], f32[64], f32[64], f32[64], f32[64], f32[64], f32[64]) {
+  %arg0 = f32[64] parameter(0)
+  %arg1 = f32[64] parameter(1)
+  %exp = f32[64] exponential(%arg0)
+  %log = f32[64] log(%arg1)
+  %tanh = f32[64] tanh(%arg0)
+  %pow = f32[64] power(%arg1, %arg0)
+  %atan2 = f32[64] atan2(%arg0, %arg1)
+  %sin = f32[64] sine(%arg0)
+  %cbrt = f32[64] cbrt(%arg1)
+  %remainder = f32[64] remainder(%arg1, %arg0)
+  ROOT %tuple = (f32[64], f32[64], f32[64], f32[64], f32[64], f32[64], f32[64], f32[64]) tuple(%exp, %log, %tanh, %pow, %atan2, %sin, %cbrt, %remainder)
+}

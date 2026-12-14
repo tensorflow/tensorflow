@@ -1178,6 +1178,21 @@ cc_library(
     ],
 )
 
+cc_library(
+    name = "shared_object_function_library_loader",
+    hdrs = ["shared_object_function_library_loader.h"],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":executable_proto_cc",
+        ":function_library_loader",
+        "//xla:util",
+        "//xla/backends/cpu/runtime:function_library",
+        "//xla/backends/cpu/runtime:shared_object_function_library",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:statusor",
+    ],
+)
+
 xla_cc_test(
     name = "cpu_aot_loader_test",
     srcs = ["cpu_aot_loader_test.cc"],
@@ -1193,6 +1208,40 @@ xla_cc_test(
         "@com_google_absl//absl/status:status_matchers",
         "@com_google_absl//absl/status:statusor",
         "@com_google_googletest//:gtest_main",
+    ],
+)
+
+xla_cc_test(
+    name = "cpu_aot_shared_object_loader_test",
+    srcs = ["cpu_aot_shared_object_loader_test.cc"],
+    data = [
+        "//xla/backends/cpu/lite_aot/tests:add_so_aot",
+        "//xla/backends/cpu/lite_aot/tests:dot_so_aot",
+        "//xla/backends/cpu/lite_aot/tests:math_so_aot",
+        "//xla/backends/cpu/lite_aot/tests:multiple_outputs_so_aot",
+    ],
+    tags = [
+        "no_mac",
+        "no_windows",
+        "not_run:arm",
+    ],
+    target_compatible_with = select({
+        "//xla/tsl:linux_aarch64": [],
+        "//xla/tsl:linux_x86_64": [],
+        "//conditions:default": ["@platforms//os:none"],
+    }),
+    deps = [
+        ":executable_proto_cc",
+        ":shared_object_function_library_loader",
+        "//xla/tsl/platform:env",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_googletest//:gtest_main",
+        "@tsl//tsl/platform",
+        "@tsl//tsl/platform:path",
     ],
 )
 
