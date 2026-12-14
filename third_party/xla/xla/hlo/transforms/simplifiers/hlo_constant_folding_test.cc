@@ -26,6 +26,7 @@ limitations under the License.
 #include "absl/types/span.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
+#include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/parser/hlo_parser.h"
 #include "xla/hlo/testlib/filecheck.h"
@@ -1462,6 +1463,68 @@ TEST_F(HloConstantFoldingTest, LateOptionsDontFoldGteWithControlDependency) {
   ASSERT_OK_AND_ASSIGN(bool result,
                        RunHloPass(&constant_folding, module.get()));
   EXPECT_FALSE(result);
+}
+
+// `Literal` stores elements in untiled linear order, so tiled bitcasts that
+// reinterpret dimensions, layouts, encodings, memory spaces, or bitwidths must
+// not fold.
+TEST_F(HloConstantFoldingTest, DontFoldTiledLayoutChangingBitcasts) {
+  constexpr absl::string_view kModuleStr = R"hlo(
+    HloModule test
+    ENTRY entry {
+      cf = f32[2,4]{1,0:T(2,2)} constant({{1, 2, 3, 4}, {5, 6, 7, 8}})
+      bf = f32[4,2]{1,0:T(2,2)} bitcast(cf)
+      tf = f32[2,4]{0,1:T(2,2)} bitcast(cf)
+      wf = bf16[4,4]{1,0:T(2,2)(2,1)} bitcast(cf)
+      cb = bf16[2,4]{1,0:T(2,2)(2,1)} constant({{1, 2, 3, 4}, {5, 6, 7, 8}})
+      bb = bf16[4,2]{1,0:T(2,2)(2,1)} bitcast(cb)
+      bcf = bf16[2,4,2]{2,1,0:T(2,2)(2,1)} bitcast-convert(cf)
+      msf = f32[2,4]{1,0:T(2,2)S(1)} bitcast(cf)
+      c1e = bf16[1]{0:T(2)E(32)} constant({1})
+      es1 = u16[1]{0:T(2)E(16)} bitcast(c1e)
+      c1u = f32[1]{0} constant({1})
+      ut1 = f32[1]{0:T(2)} bitcast(c1u)
+      cd = f64[2,2]{1,0:T(2,2)} constant({{1, 2}, {3, 4}})
+      ef64 = u64[2,2]{1,0:T(2,2)} bitcast(cd)
+      ROOT t = (f32[4,2]{1,0:T(2,2)}, f32[2,4]{0,1:T(2,2)},
+                bf16[4,4]{1,0:T(2,2)(2,1)}, bf16[4,2]{1,0:T(2,2)(2,1)},
+                bf16[2,4,2]{2,1,0:T(2,2)(2,1)}, f32[2,4]{1,0:T(2,2)S(1)},
+                u16[1]{0:T(2)E(16)}, f32[1]{0:T(2)},
+                u64[2,2]{1,0:T(2,2)}) tuple(bf, tf, wf, bb, bcf, msf, es1, ut1, ef64)
+    })hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnUnverifiedModule(kModuleStr));
+  HloConstantFolding constant_folding(LateFoldingOptions());
+  ASSERT_OK_AND_ASSIGN(bool result,
+                       RunHloPass(&constant_folding, module.get()));
+  EXPECT_FALSE(result);
+}
+
+TEST_F(HloConstantFoldingTest, LateOptionsFoldShapePreservingTiledBitcasts) {
+  constexpr absl::string_view kModuleStr = R"hlo(
+    HloModule test
+    ENTRY entry {
+      cu = u32[2,2]{1,0:T(2,2)} constant({{1, 2}, {3, 4}})
+      bci = s32[2,2]{1,0:T(2,2)} bitcast-convert(cu)
+      cb = bf16[2,4]{1,0:T(2,2)(2,1)} constant({{1, 2, 3, 4}, {5, 6, 7, 8}})
+      bcu = u16[2,4]{1,0:T(2,2)(2,1)} bitcast(cb)
+      cu0 = u32[2,4]{1,0} constant({{1, 2, 3, 4}, {5, 6, 7, 8}})
+      bu0 = u32[4,2]{1,0} bitcast(cu0)
+      ROOT t = (s32[2,2]{1,0:T(2,2)}, u16[2,4]{1,0:T(2,2)(2,1)},
+                u32[4,2]{1,0}) tuple(bci, bcu, bu0)
+    })hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnUnverifiedModule(kModuleStr));
+  HloConstantFolding constant_folding(LateFoldingOptions());
+  ASSERT_OK_AND_ASSIGN(bool result,
+                       RunHloPass(&constant_folding, module.get()));
+  EXPECT_TRUE(result);
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  EXPECT_THAT(root, op::Tuple(op::Constant(), op::Constant(), op::Constant()));
+  EXPECT_EQ(root->operand(0)->literal().Get<int32_t>({1, 0}), 3);
+  EXPECT_EQ(root->operand(0)->shape().layout().tiles().size(), 1);
+  EXPECT_EQ(root->operand(1)->shape().layout().tiles().size(), 2);
+  EXPECT_EQ(root->operand(2)->literal().Get<uint32_t>({1, 0}), 3u);
 }
 
 TEST_F(HloConstantFoldingTest, ComputationCalledTwiceOnDifferentConstants) {

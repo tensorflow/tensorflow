@@ -159,6 +159,42 @@ absl::Status RecursivelyRemoveDeadInstructionAndDeadOperands(
 
 namespace {
 
+// `Literal` always stores elements in linear `minor_to_major` order without
+// layout tiles, so `HloEvaluator` folds `kBitcast` and `kBitcastConvert` by
+// reinterpreting untiled linear bytes, whereas a runtime bitcast aliases the
+// tiled physical device buffer in place. Folding produces the same element
+// values as the runtime alias only when both shapes are static and tiled with
+// matching bitwidths, element encodings, and memory spaces, and either hold at
+// most one element or keep the same dimensions and tile layout.
+bool CanFoldTiledBitcast(const Shape& src, const Shape& dst) {
+  const bool src_tiled = src.has_layout() && !src.layout().tiles().empty();
+  const bool dst_tiled = dst.has_layout() && !dst.layout().tiles().empty();
+  if (!src_tiled && !dst_tiled) {
+    return true;
+  }
+  if (!src_tiled || !dst_tiled || !src.is_static() || !dst.is_static()) {
+    return false;
+  }
+  const PrimitiveType from = src.element_type();
+  const PrimitiveType to = dst.element_type();
+  if (primitive_util::BitWidth(from) != primitive_util::BitWidth(to) ||
+      (from == PRED) != (to == PRED) || (from == F64) != (to == F64)) {
+    return false;
+  }
+  const Layout& src_layout = src.layout();
+  const Layout& dst_layout = dst.layout();
+  if (src_layout.memory_space() != dst_layout.memory_space() ||
+      src_layout.element_size_in_bits() != dst_layout.element_size_in_bits() ||
+      src_layout.dynamic_shape_metadata_prefix_bytes() !=
+          dst_layout.dynamic_shape_metadata_prefix_bytes()) {
+    return false;
+  }
+  if (ShapeUtil::ElementsIn(src) <= 1 && ShapeUtil::ElementsIn(dst) <= 1) {
+    return true;
+  }
+  return Shape::Equal().IgnoreElementType()(src, dst);
+}
+
 // Ops that move, select, or reinterpret bytes without arithmetic; folding
 // them cannot change numerics for any element type. (Pad copies the padding
 // value verbatim, dynamic-slice start indices are clamped per spec, and
@@ -261,6 +297,10 @@ bool IsFoldable(
       if (primitive_util::BitWidth(from) != primitive_util::BitWidth(to) &&
           (primitive_util::IsSubByteNonPredType(from) ||
            primitive_util::IsSubByteNonPredType(to))) {
+        return false;
+      }
+      if (!CanFoldTiledBitcast(instruction->operand(0)->shape(),
+                               instruction->shape())) {
         return false;
       }
       break;
