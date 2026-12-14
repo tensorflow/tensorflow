@@ -910,6 +910,31 @@ TEST(BasicFlatBufferModel, TestReadMetadataFromModel) {
   ASSERT_EQ(metadata["reduced_precision_support"], "fp16bf16accfp32");
 }
 
+// Metadata.name is optional in the schema, so a verified model may omit it.
+TEST(BasicFlatBufferModel, TestMetadataWithoutName) {
+  flatbuffers::FlatBufferBuilder builder;
+  std::vector<flatbuffers::Offset<SubGraph>> subgraphs = {
+      CreateSubGraphDirect(builder)};
+  std::vector<flatbuffers::Offset<Buffer>> buffers = {
+      CreateBufferDirect(builder)};
+  std::vector<flatbuffers::Offset<Metadata>> metadata = {
+      CreateMetadata(builder, /*name=*/0, /*buffer=*/0)};
+  auto model = CreateModelDirect(builder, TFLITE_SCHEMA_VERSION,
+                                 /*operator_codes=*/nullptr, &subgraphs,
+                                 /*description=*/nullptr, &buffers,
+                                 /*metadata_buffer=*/nullptr, &metadata);
+  FinishModelBuffer(builder, model);
+  ::flatbuffers::Verifier verifier(builder.GetBufferPointer(),
+                                   builder.GetSize());
+  ASSERT_TRUE(VerifyModelBuffer(verifier));
+
+  auto flatbuffer_model =
+      FlatBufferModel::BuildFromModel(GetModel(builder.GetBufferPointer()));
+  ASSERT_TRUE(flatbuffer_model);
+  EXPECT_EQ(flatbuffer_model->GetMinimumRuntime(), "");
+  EXPECT_TRUE(flatbuffer_model->ReadAllMetadata().empty());
+}
+
 TEST(BasicFlatBufferModel, TestReadMetadataFromContext) {
   const std::string reduced_precision_meta_key = "reduced_precision_support";
   // First read a model that doesn't have any metadata.

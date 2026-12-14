@@ -489,7 +489,8 @@ class FlatBufferModelBase {
 
     for (int i = 0; i < model_->metadata()->size(); ++i) {
       auto metadata = model_->metadata()->Get(i);
-      if (metadata->name()->str() == tflite_metadata_min_runtime_version) {
+      if (metadata->name() &&
+          metadata->name()->str() == tflite_metadata_min_runtime_version) {
         auto buf = metadata->buffer();
         auto* buffer = (*model_->buffers())[buf];
         auto* array = buffer->data();
@@ -688,7 +689,8 @@ class FlatBufferModelBase {
 
     for (int i = 0; i < model->metadata()->size(); ++i) {
       auto metadata = model->metadata()->Get(i);
-      if (metadata->name()->str() == tflite_metadata_buffer_location) {
+      if (metadata->name() &&
+          metadata->name()->str() == tflite_metadata_buffer_location) {
         return true;
       }
     }
