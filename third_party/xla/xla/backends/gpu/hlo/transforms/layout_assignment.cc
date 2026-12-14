@@ -361,6 +361,27 @@ bool DotCanSupportShapeWithLayout(const HloInstruction* dot,
       .ok();
 }
 
+// Returns the unique operand index of `instruction` that is neither a rank-0
+// scalar nor a broadcast of an effective scalar, or std::nullopt if there is
+// not exactly one such operand.
+std::optional<int64_t> GetSingleNonScalarOperand(
+    const HloInstruction* instruction) {
+  std::optional<int64_t> result;
+  for (int64_t i = 0; i < instruction->operand_count(); ++i) {
+    const HloInstruction* operand = instruction->operand(i);
+    if (ShapeUtil::IsScalar(operand->shape()) ||
+        (HloPredicateIsOp<HloOpcode::kBroadcast>(operand) &&
+         ShapeUtil::IsEffectiveScalar(operand->operand(0)->shape()))) {
+      continue;
+    }
+    if (result.has_value()) {
+      return std::nullopt;
+    }
+    result = i;
+  }
+  return result;
+}
+
 // Checks whether some of the instruction predecessors (going up a chain of
 // unary or elementwise binary operations) are packed. An instruction is
 // considered packed if it results in a sub-byte type.
@@ -595,6 +616,154 @@ absl::Status GpuLayoutAssignment::AddScaledDotBackendConstraints(
   return SetDotLayout(instruction, constraints);
 }
 
+absl::Status GpuLayoutAssignment::AddTransposeBackendConstraints(
+    LayoutConstraints* constraints, const HloInstruction* instruction) {
+  struct ChainStep {
+    const HloInstruction* instruction;
+    int64_t operand_no;
+    Shape shape;
+  };
+  auto get_single_chain_operand =
+      [this](const HloInstruction* hlo) -> std::optional<int64_t> {
+    if (HloPredicateIsOp<HloOpcode::kReshape>(hlo)) {
+      return 0;
+    }
+    if (hlo->IsElementwise() && !InstructionCanChangeLayoutInstance(hlo)) {
+      return GetSingleNonScalarOperand(hlo);
+    }
+    return std::nullopt;
+  };
+
+  // The `user_count() == 1` guard keeps intermediate chains visited by distinct
+  // `kTranspose` instructions strictly vertex-disjoint (and traversal stops
+  // before any other `kTranspose`), so total work across the computation is
+  // O(V + E).
+  const HloInstruction* operand = instruction->operand(0);
+  absl::InlinedVector<ChainStep, 4> chain;
+  while (operand->user_count() == 1 && !operand->IsRoot()) {
+    std::optional<int64_t> operand_no = get_single_chain_operand(operand);
+    if (!operand_no.has_value()) {
+      break;
+    }
+    chain.push_back({operand, *operand_no, Shape()});
+    operand = operand->operand(*operand_no);
+  }
+  if (HloPredicateIsNotOp<HloOpcode::kDot>(operand) ||
+      operand->user_count() > 1 || operand->IsRoot()) {
+    return absl::OkStatus();
+  }
+
+  // If possible, set layout of the dot operation such that the transpose is a
+  // bitcast to its target output layout (either an existing constraint on the
+  // transpose or the default descending layout). Look through single-use
+  // reshapes (e.g. from degenerate-dimension removal or DotDimensionNormalizer)
+  // and layout-preserving elementwise ops whose other operands are scalars or
+  // scalar broadcasts (e.g. ReLU, clamp, or scalar scaling), so sibling
+  // branches such as gated MLPs receive matching layouts.
+  std::optional<Layout> target_output_layout;
+  if (const BufferLayoutConstraint* buffer_constraint =
+          GetBufferLayoutConstraint(
+              dataflow_analysis_->GetValueDefinedAt(instruction, {}));
+      buffer_constraint != nullptr &&
+      !buffer_constraint->layout().minor_to_major().empty()) {
+    target_output_layout = buffer_constraint->layout();
+  }
+  if (!target_output_layout.has_value() &&
+      (instruction->IsRoot() ||
+       absl::c_any_of(instruction->users(),
+                      HloPredicateIsOp<HloOpcode::kTuple>))) {
+    if (const ShapeLayout* result_layout = constraints->ResultLayout();
+        result_layout != nullptr) {
+      ShapeIndex result_index;
+      if (FindResultIndex(constraints->computation()->root_instruction(),
+                          instruction, result_index)) {
+        const Shape& subshape =
+            ShapeUtil::GetSubshape(result_layout->shape(), result_index);
+        if (subshape.has_layout() &&
+            !subshape.layout().minor_to_major().empty()) {
+          target_output_layout = subshape.layout();
+        }
+      }
+    }
+  }
+  if (!target_output_layout.has_value()) {
+    for (const HloInstruction* user : instruction->users()) {
+      for (int64_t i = 0; i < user->operand_count(); ++i) {
+        if (user->operand(i) != instruction) {
+          continue;
+        }
+        if (const ShapeLayout* user_constraint =
+                constraints->OperandLayout(user, i);
+            user_constraint != nullptr &&
+            user_constraint->MinorToMajorInLayoutIsSet()) {
+          target_output_layout = user_constraint->layout();
+          break;
+        }
+      }
+      if (target_output_layout.has_value()) {
+        break;
+      }
+    }
+  }
+  const Layout output_layout = target_output_layout.value_or(
+      LayoutUtil::GetDefaultLayoutForShape(instruction->shape()));
+
+  std::unique_ptr<Layout> transpose_operand_layout =
+      ChooseOperandLayoutFromOutputLayout(output_layout, instruction,
+                                          /*operand_no=*/0);
+  if (transpose_operand_layout == nullptr) {
+    return absl::OkStatus();
+  }
+  Shape shape = instruction->operand(0)->shape();
+  *shape.mutable_layout() = *transpose_operand_layout;
+
+  for (ChainStep& step : chain) {
+    std::unique_ptr<Layout> aligned_layout =
+        ChooseOperandLayoutFromOutputLayout(shape.layout(), step.instruction,
+                                            step.operand_no);
+    if (aligned_layout == nullptr) {
+      return absl::OkStatus();
+    }
+    step.shape = std::move(shape);
+    shape = step.instruction->operand(step.operand_no)->shape();
+    *shape.mutable_layout() = *aligned_layout;
+  }
+
+  if (!DotCanSupportShapeWithLayout(operand, shape)) {
+    return absl::OkStatus();
+  }
+
+  const HloInstruction* dot_user =
+      chain.empty() ? instruction : chain.back().instruction;
+  const int64_t dot_operand_no = chain.empty() ? 0 : chain.back().operand_no;
+  ABSL_RETURN_IF_ERROR(SetOperandLayout(shape, dot_user, dot_operand_no));
+  if (!chain.empty()) {
+    // Also constrain operand 0 of the transpose and every intermediate op's
+    // output so forward propagation from the dot, a shared scalar broadcast,
+    // or a later layout-constrained custom call cannot pick a different layout
+    // or degenerate-dimension order.
+    ABSL_RETURN_IF_ERROR(
+        SetOperandLayout(chain.front().shape, instruction, /*operand_no=*/0));
+    for (const ChainStep& step : chain) {
+      // Defer propagation to non-chain (scalar-broadcast) operands so a shared
+      // scalar broadcast does not propagate this branch's transposed layout
+      // into default-layout peer users ahead of mandatory/backend constraints.
+      for (int64_t i = 0; i < step.instruction->operand_count(); ++i) {
+        if (i != step.operand_no &&
+            step.instruction->operand(i)->shape().IsArray() &&
+            step.instruction->operand(i)->shape().dimensions().size() ==
+                step.shape.dimensions().size()) {
+          ABSL_RETURN_IF_ERROR(SetArrayOperandLayout(
+              step.shape.layout(), step.instruction, i, /*mandatory=*/true,
+              /*dfs=*/false));
+        }
+      }
+      ABSL_RETURN_IF_ERROR(SetInstructionLayout(step.shape, step.instruction));
+    }
+  }
+  return absl::OkStatus();
+}
+
 absl::Status GpuLayoutAssignment::AddBackendConstraints(
     LayoutConstraints* constraints) {
   // Add convolution constraints in reverse postorder that the earliest
@@ -644,21 +813,7 @@ absl::Status GpuLayoutAssignment::AddBackendConstraints(
       LayoutUtil::SetToDefaultLayout(&output_shape);
       ABSL_RETURN_IF_ERROR(SetInstructionLayout(output_shape, instruction));
     } else if (HloPredicateIsOp<HloOpcode::kTranspose>(instruction)) {
-      const HloInstruction* operand = instruction->operand(0);
-      if ((HloPredicateIsNotOp<HloOpcode::kDot>(operand)) ||
-          (operand->user_count() > 1)) {
-        continue;
-      }
-
-      // If possible, set layout of the dot operation such that the output of
-      // the transpose (as a bitcast) has the default layout.
-      Shape shape = operand->shape();
-      *shape.mutable_layout() =
-          LayoutUtil::MakeLayoutFromMajorToMinor(instruction->dimensions());
-
-      if (DotCanSupportShapeWithLayout(operand, shape)) {
-        ABSL_RETURN_IF_ERROR(SetOperandLayout(shape, instruction, /*operand_no=*/0));
-      }
+      ABSL_RETURN_IF_ERROR(AddTransposeBackendConstraints(constraints, instruction));
     } else if (HloPredicateIsOp<HloOpcode::kFft>(instruction)) {
       // cuFFT requires a dim0 major layout.
       Shape op0_shape = instruction->operand(0)->shape();

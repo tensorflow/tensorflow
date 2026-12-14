@@ -23,6 +23,7 @@ limitations under the License.
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include "absl/status/status_matchers.h"
+#include "absl/status/statusor.h"
 #include "absl/strings/str_join.h"
 #include "absl/strings/string_view.h"
 #include "absl/strings/substitute.h"
@@ -65,6 +66,15 @@ class LayoutAssignmentTest : public HloHardwareIndependentTestBase {
   const se::GpuComputeCapability default_gpu_cc_ = se::GpuComputeCapability();
   const se::DeviceDescription default_device_description_ =
       se::DeviceDescription();
+
+  absl::StatusOr<bool> RunLayoutAssignment(HloModule* module) {
+    ComputationLayout computation_layout(
+        module->entry_computation()->ComputeProgramShape(),
+        /*ignore_layouts=*/false);
+    GpuLayoutAssignment layout_assignment(&computation_layout, default_gpu_cc_,
+                                          default_device_description_);
+    return layout_assignment.Run(module);
+  }
 };
 
 TEST_F(LayoutAssignmentTest, Elementwise) {
@@ -280,6 +290,274 @@ TEST_F(LayoutAssignmentTest, TransposedDotLayout) {
                             m::Op().WithShape(F32, {5, 3, 4, 6}, {3, 2, 1, 0}))
                          .WithShape(F32, {5, 2, 4, 6}, {3, 2, 0, 1}))
                      .WithShape(F32, {2, 5, 4, 6}, {3, 2, 1, 0})));
+}
+
+TEST_F(LayoutAssignmentTest, TransposedDotThroughSplitDimReshapeLayout) {
+  const char* hlo_text = R"hlo(
+  HloModule DotLayout
+  ENTRY dot {
+    p0 = f32[5,2,3] parameter(0)
+    p1 = f32[5,3,24] parameter(1)
+    dot = f32[5,2,24] dot(p0, p1),
+      lhs_batch_dims={0}, lhs_contracting_dims={2},
+      rhs_batch_dims={0}, rhs_contracting_dims={1}
+    reshape = f32[5,2,4,6] reshape(dot)
+    ROOT out = f32[2,5,4,6] transpose(reshape), dimensions={1,0,2,3}
+  })hlo";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(hlo_text));
+  EXPECT_THAT(RunLayoutAssignment(module.get()),
+              absl_testing::IsOkAndHolds(true));
+  EXPECT_THAT(
+      module->entry_computation()->root_instruction(),
+      GmockMatch(m::Transpose(
+                     m::Reshape(m::Dot().WithShape(F32, {5, 2, 24}, {2, 0, 1}))
+                         .WithShape(F32, {5, 2, 4, 6}, {3, 2, 0, 1}))
+                     .WithShape(F32, {2, 5, 4, 6}, {3, 2, 1, 0})));
+}
+
+TEST_F(LayoutAssignmentTest, TransposedDotThroughReshapeChainLayout) {
+  const char* hlo_text = R"hlo(
+  HloModule DotLayout
+  ENTRY dot {
+    p0 = f32[2,3,8,5] parameter(0)
+    p1 = f32[2,3,4,5] parameter(1)
+    dot = f32[2,3,8,4] dot(p0, p1),
+      lhs_batch_dims={0,1}, lhs_contracting_dims={3},
+      rhs_batch_dims={0,1}, rhs_contracting_dims={3}
+    r1 = f32[2,1,3,8,4] reshape(dot)
+    r2 = f32[2,1,3,8,4,1] reshape(r1)
+    ROOT out = f32[2,1,3,1,4,8] transpose(r2), dimensions={0,1,2,5,4,3}
+  })hlo";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(hlo_text));
+  EXPECT_THAT(RunLayoutAssignment(module.get()),
+              absl_testing::IsOkAndHolds(true));
+  EXPECT_THAT(
+      module->entry_computation()->root_instruction(),
+      GmockMatch(
+          m::Transpose(
+              m::Reshape(m::Reshape(m::Dot().WithShape(F32, {2, 3, 8, 4},
+                                                       {2, 3, 1, 0}))
+                             .WithShape(F32, {2, 1, 3, 8, 4}, {3, 4, 2, 1, 0}))
+                  .WithShape(F32, {2, 1, 3, 8, 4, 1}, {3, 4, 5, 2, 1, 0}))
+              .WithShape(F32, {2, 1, 3, 1, 4, 8}, {5, 4, 3, 2, 1, 0})));
+}
+
+TEST_F(LayoutAssignmentTest, TransposedDotThroughReshapeUnsupportedBatchSplit) {
+  const char* hlo_text = R"hlo(
+  HloModule DotLayout
+  ENTRY dot {
+    p0 = f32[2,3,5,4] parameter(0)
+    p1 = f32[2,3,8,5] parameter(1)
+    dot = f32[2,3,4,8] dot(p0, p1),
+      lhs_batch_dims={0,1}, lhs_contracting_dims={2},
+      rhs_batch_dims={0,1}, rhs_contracting_dims={3}
+    reshape = f32[2,1,3,4,1,8] reshape(dot)
+    ROOT out = f32[2,1,8,3,1,4] transpose(reshape), dimensions={0,1,5,2,4,3}
+  })hlo";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(hlo_text));
+  EXPECT_THAT(RunLayoutAssignment(module.get()),
+              absl_testing::IsOkAndHolds(true));
+  // Batch dims {0, 1} would be separated by dim 3, which MatrixLayout rejects.
+  const HloInstruction* dot = FindInstruction(module.get(), HloOpcode::kDot);
+  ASSERT_THAT(dot, NotNull());
+  EXPECT_THAT(dot,
+              GmockMatch(m::Dot().WithShape(F32, {2, 3, 4, 8}, {3, 2, 1, 0})));
+}
+
+TEST_F(LayoutAssignmentTest, TransposedDotThroughNonBitcastReshapeUnchanged) {
+  const char* hlo_text = R"hlo(
+  HloModule DotLayout
+  ENTRY dot {
+    p0 = f32[2,8,3] parameter(0)
+    p1 = f32[2,3,24] parameter(1)
+    dot = f32[2,8,24] dot(p0, p1),
+      lhs_batch_dims={0}, lhs_contracting_dims={2},
+      rhs_batch_dims={0}, rhs_contracting_dims={1}
+    reshape = f32[2,8,4,6] reshape(dot)
+    ROOT out = f32[2,4,8,6] transpose(reshape), dimensions={0,2,1,3}
+  })hlo";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(hlo_text));
+  EXPECT_THAT(RunLayoutAssignment(module.get()),
+              absl_testing::IsOkAndHolds(true));
+  // Separating the split dims {4, 6} cannot be aligned into a bitcast reshape.
+  const HloInstruction* dot = FindInstruction(module.get(), HloOpcode::kDot);
+  ASSERT_THAT(dot, NotNull());
+  EXPECT_THAT(dot, GmockMatch(m::Dot().WithShape(F32, {2, 8, 24}, {2, 1, 0})));
+}
+
+TEST_F(LayoutAssignmentTest, TransposedDotThroughMultiUseReshapeUnchanged) {
+  const char* hlo_text = R"hlo(
+  HloModule DotLayout
+  ENTRY dot {
+    p0 = f32[2,3,8,5] parameter(0)
+    p1 = f32[2,3,4,5] parameter(1)
+    dot = f32[2,3,8,4] dot(p0, p1),
+      lhs_batch_dims={0,1}, lhs_contracting_dims={3},
+      rhs_batch_dims={0,1}, rhs_contracting_dims={3}
+    reshape = f32[2,1,3,8,4,1] reshape(dot)
+    transpose = f32[2,1,3,1,4,8] transpose(reshape), dimensions={0,1,2,5,4,3}
+    ROOT out = (f32[2,1,3,8,4,1], f32[2,1,3,1,4,8]) tuple(reshape, transpose)
+  })hlo";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(hlo_text));
+  EXPECT_THAT(RunLayoutAssignment(module.get()),
+              absl_testing::IsOkAndHolds(true));
+  const HloInstruction* dot = FindInstruction(module.get(), HloOpcode::kDot);
+  ASSERT_THAT(dot, NotNull());
+  EXPECT_THAT(dot,
+              GmockMatch(m::Dot().WithShape(F32, {2, 3, 8, 4}, {3, 2, 1, 0})));
+  const HloInstruction* reshape =
+      FindInstruction(module.get(), HloOpcode::kReshape);
+  ASSERT_THAT(reshape, NotNull());
+  EXPECT_THAT(reshape, GmockMatch(m::Reshape().WithShape(
+                           F32, {2, 1, 3, 8, 4, 1}, {5, 4, 3, 2, 1, 0})));
+}
+
+TEST_F(LayoutAssignmentTest,
+       TransposedDotThroughReluWithSharedScalarBroadcastLayout) {
+  const char* hlo_text = R"hlo(
+  HloModule SharedScalarBroadcastLayout
+  ENTRY main {
+    p0 = bf16[2,16,8] parameter(0)
+    p1 = bf16[2,4,16] parameter(1)
+    peer_in = bf16[2,8,4]{2,1,0} parameter(2)
+    dot = bf16[2,8,4] dot(p0, p1),
+      lhs_batch_dims={0}, lhs_contracting_dims={1},
+      rhs_batch_dims={0}, rhs_contracting_dims={2}
+    zero = bf16[] constant(0)
+    zero_b = bf16[2,8,4] broadcast(zero), dimensions={}
+    relu = bf16[2,8,4] maximum(dot, zero_b)
+    reshape = bf16[2,8,1,1,4] reshape(relu)
+    transpose = bf16[1,1,2,4,8] transpose(reshape), dimensions={2,3,0,4,1}
+    peer = bf16[2,8,4] maximum(peer_in, zero_b)
+    ROOT out = (bf16[1,1,2,4,8], bf16[2,8,4]) tuple(transpose, peer)
+  })hlo";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(hlo_text));
+  EXPECT_THAT(RunLayoutAssignment(module.get()),
+              absl_testing::IsOkAndHolds(true));
+  // Sharing `zero_b` with a default-layout peer must neither override the
+  // pinned transposed branch layouts nor pull the peer off its default layout.
+  EXPECT_THAT(
+      module->entry_computation()->root_instruction(),
+      GmockMatch(m::Tuple(
+          m::Transpose(
+              m::Reshape(
+                  m::Maximum(m::Dot().WithShape(BF16, {2, 8, 4}, {1, 2, 0}),
+                             m::Copy(m::Broadcast().WithShape(BF16, {2, 8, 4},
+                                                              {2, 1, 0}))
+                                 .WithShape(BF16, {2, 8, 4}, {1, 2, 0}))
+                      .WithShape(BF16, {2, 8, 4}, {1, 2, 0}))
+                  .WithShape(BF16, {2, 8, 1, 1, 4}, {1, 4, 0, 3, 2}))
+              .WithShape(BF16, {1, 1, 2, 4, 8}, {4, 3, 2, 1, 0}),
+          m::Maximum(m::Parameter(2),
+                     m::Broadcast().WithShape(BF16, {2, 8, 4}, {2, 1, 0}))
+              .WithShape(BF16, {2, 8, 4}, {2, 1, 0}))));
+}
+
+TEST_F(LayoutAssignmentTest,
+       TransposedDotThroughElementwiseScalarRhsAndClampLayout) {
+  const char* hlo_text = R"hlo(
+  HloModule DotLayout
+  ENTRY dot {
+    p0 = bf16[2,3,8,5] parameter(0)
+    p1 = bf16[2,3,4,5] parameter(1)
+    dot = bf16[2,3,8,4] dot(p0, p1),
+      lhs_batch_dims={0,1}, lhs_contracting_dims={3},
+      rhs_batch_dims={0,1}, rhs_contracting_dims={3}
+    zero = bf16[] constant(0)
+    six = bf16[] constant(6)
+    zero_b = bf16[2,3,8,4] broadcast(zero), dimensions={}
+    relu = bf16[2,3,8,4] maximum(zero_b, dot)
+    clamped = bf16[2,3,8,4] clamp(zero, relu, six)
+    conv = f32[2,3,8,4] convert(clamped)
+    ROOT out = f32[2,3,4,8] transpose(conv), dimensions={0,1,3,2}
+  })hlo";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(hlo_text));
+  EXPECT_THAT(RunLayoutAssignment(module.get()),
+              absl_testing::IsOkAndHolds(true));
+  EXPECT_THAT(
+      module->entry_computation()->root_instruction(),
+      GmockMatch(
+          m::Transpose(
+              m::Convert(
+                  m::Clamp(m::ConstantScalar(),
+                           m::Maximum(m::Broadcast().WithShape(
+                                          BF16, {2, 3, 8, 4}, {2, 3, 1, 0}),
+                                      m::Dot().WithShape(BF16, {2, 3, 8, 4},
+                                                         {2, 3, 1, 0}))
+                               .WithShape(BF16, {2, 3, 8, 4}, {2, 3, 1, 0}),
+                           m::ConstantScalar())
+                      .WithShape(BF16, {2, 3, 8, 4}, {2, 3, 1, 0}))
+                  .WithShape(F32, {2, 3, 8, 4}, {2, 3, 1, 0}))
+              .WithShape(F32, {2, 3, 4, 8}, {3, 2, 1, 0})));
+}
+
+TEST_F(LayoutAssignmentTest, TransposedDotThroughNonScalarBroadcastUnchanged) {
+  const char* hlo_text = R"hlo(
+  HloModule DotLayout
+  ENTRY dot {
+    p0 = f32[2,8,5] parameter(0)
+    p1 = f32[2,4,5] parameter(1)
+    bias = f32[4] parameter(2)
+    dot = f32[2,8,4] dot(p0, p1),
+      lhs_batch_dims={0}, lhs_contracting_dims={2},
+      rhs_batch_dims={0}, rhs_contracting_dims={2}
+    bias_b = f32[2,8,4] broadcast(bias), dimensions={2}
+    add = f32[2,8,4] add(dot, bias_b)
+    reshape = f32[2,8,1,4] reshape(add)
+    ROOT out = f32[2,1,4,8] transpose(reshape), dimensions={0,2,3,1}
+  })hlo";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(hlo_text));
+  EXPECT_THAT(RunLayoutAssignment(module.get()),
+              absl_testing::IsOkAndHolds(true));
+  // Non-scalar broadcasts (e.g. vector bias) are not traversed so epilogue
+  // fusion expectations are preserved.
+  const HloInstruction* dot = FindInstruction(module.get(), HloOpcode::kDot);
+  ASSERT_THAT(dot, NotNull());
+  EXPECT_THAT(dot, GmockMatch(m::Dot().WithShape(F32, {2, 8, 4}, {2, 1, 0})));
+}
+
+TEST_F(LayoutAssignmentTest,
+       TransposedDotThroughReshapeWithPreconstrainedOutputLayout) {
+  const char* hlo_text = R"hlo(
+  HloModule DotLayout
+  ENTRY dot {
+    p0 = f32[2,8,5] parameter(0)
+    p1 = f32[2,4,5] parameter(1)
+    dot = f32[2,8,4] dot(p0, p1),
+      lhs_batch_dims={0}, lhs_contracting_dims={2},
+      rhs_batch_dims={0}, rhs_contracting_dims={2}
+    reshape = f32[2,8,1,4] reshape(dot)
+    ROOT out = f32[2,1,4,8]{2,3,1,0} transpose(reshape), dimensions={0,2,3,1}
+  })hlo";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(hlo_text));
+  EXPECT_THAT(RunLayoutAssignment(module.get()),
+              absl_testing::IsOkAndHolds(true));
+  // Respecting the non-default result layout on `out` keeps `transpose` a
+  // bitcast without inserting a copy.
+  EXPECT_THAT(
+      module->entry_computation()->root_instruction(),
+      GmockMatch(
+          m::Transpose(m::Reshape(m::Dot().WithShape(F32, {2, 8, 4}, {2, 1, 0}))
+                           .WithShape(F32, {2, 8, 1, 4}, {3, 1, 2, 0}))
+              .WithShape(F32, {2, 1, 4, 8}, {2, 3, 1, 0})));
 }
 
 TEST_F(LayoutAssignmentTest, TransposedDotOfDotLayout) {

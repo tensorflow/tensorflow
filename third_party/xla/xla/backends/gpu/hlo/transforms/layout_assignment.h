@@ -91,6 +91,9 @@ class GpuLayoutAssignment : public LayoutAssignment {
   absl::Status AddScaledDotBackendConstraints(
       LayoutConstraints* constraints, HloScaledDotInstruction* instruction);
 
+  absl::Status AddTransposeBackendConstraints(
+      LayoutConstraints* constraints, const HloInstruction* instruction);
+
   const se::GpuComputeCapability gpu_version_;
   const se::DeviceDescription& device_description_;
 };
