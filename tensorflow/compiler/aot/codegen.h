@@ -53,9 +53,6 @@ struct CodegenOpts {
 
   // If true, sets this executable as an XLA Runtime one.
   bool use_xla_runtime = false;
-
-  // If true, use xla cpu nanort runtime.
-  bool use_xla_nanort_runtime = false;
 };
 
 // Describes a generated metadata object file.
@@ -75,11 +72,6 @@ struct MetadataResult {
   // C++ expression that evaluates to nullptr at runtime.
   // This is set only for AOT legacy.
   std::string hlo_profile_printer_data_access_shim;
-
-  // cpu_executable_access_shim is a C++ expression that constructs
-  // a protobuf required to construct a CpuExecutable.
-  // This is set only for AOT thunks.
-  std::string cpu_executable_access_shim;
 
   // The contents of the object (".o") file.
   std::string object_file_data;

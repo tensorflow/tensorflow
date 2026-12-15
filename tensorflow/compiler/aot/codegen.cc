@@ -628,7 +628,6 @@ absl::StatusOr<std::string> GetThunkSpecificConstantAllocationsInitializers(
 absl::Status ExtendRewrites(
     std::vector<std::pair<std::string, std::string>>& rewrites,
     const xla::cpu::CpuAotCompilationResult* aot_thunks,
-    const MetadataResult& metadata_result, const CodegenOpts& codegen_opts,
     const xla::EmbeddedConstantBuffers& embedded_constant_buffers) {
   std::vector<xla::cpu::SymbolProto> entry_point_symbols =
       ExtractEntryPointSymbols(aot_thunks->proto());
@@ -689,47 +688,13 @@ absl::Status ExtendRewrites(
     runtime_specific_includes.push_back(R"(#include <random>)");
   }
 
-  std::string executable_proto_getter = "";
-  std::string nanort_specific_static_data_setters = "";
-  std::string thunk_specific_static_data_setters = "";
-  std::string thunk_run_impl_getter = "";
-  std::string embedded_constant_buffers_initializer_getter = "";
-  std::string computation_class_base = "";
+  ThunkProtoExecutionDeserializer thunk_proto_execution_deserializer;
+  TF_ASSIGN_OR_RETURN(const std::string run_impl,
+                      std::move(thunk_proto_execution_deserializer)
+                          .GetThunkSpecificRunImpl(aot_thunks->proto()));
 
-  if (codegen_opts.use_xla_nanort_runtime) {
-    executable_proto_getter = absl::StrReplaceAll(
-        R"(static const ::xla::cpu::CompilationResultProto* StaticCompilationResultProto() {
-    static const ::xla::cpu::CompilationResultProto* kCompilationResultProto = {{EXECUTABLE_PROTO_SHIM_EXPRESSION}};
-    return kCompilationResultProto;
-  })",
-        {{"{{EXECUTABLE_PROTO_SHIM_EXPRESSION}}",
-          metadata_result.cpu_executable_access_shim}});
-
-    runtime_specific_includes.push_back(
-        R"(#include "tensorflow/compiler/tf2xla/xla_compiled_cpu_function_thunks.h")");
-
-    nanort_specific_static_data_setters =
-        "set_static_data_compilation_result_proto(data, "
-        "StaticCompilationResultProto());";
-
-    computation_class_base = "XlaCompiledCpuFunctionThunks";
-  } else {
-    ThunkProtoExecutionDeserializer thunk_proto_execution_deserializer;
-    TF_ASSIGN_OR_RETURN(const std::string run_impl,
-                        std::move(thunk_proto_execution_deserializer)
-                            .GetThunkSpecificRunImpl(aot_thunks->proto()));
-
-    nanort_specific_static_data_setters =
-        "set_static_data_compilation_result_proto(data, nullptr);";
-
-    computation_class_base = "XlaCompiledCpuFunction";
-
-    thunk_specific_static_data_setters =
-        R"(set_static_data_thunk_run_impl(data, ThunkRunImplFunction());
-        set_static_data_embedded_constant_buffers(data, EmbeddedConstantBuffers());)";
-
-    thunk_run_impl_getter = absl::StrReplaceAll(
-        R"(
+  const std::string thunk_run_impl_getter = absl::StrReplaceAll(
+      R"(
   static std::function<bool(
         void** buffer_table, xla::ExecutableRunOptions*,
         xla::cpu::RngState&)>
@@ -741,8 +706,7 @@ absl::Status ExtendRewrites(
     };
   }
   )",
-        {{"{{THUNK_RUN_IMPL}}", run_impl}});
-  }
+      {{"{{THUNK_RUN_IMPL}}", run_impl}});
 
   auto embedded_constant_buffers_initializer_getter_format = R"(
   static std::vector<std::pair<uint64_t, char*>> EmbeddedConstantBuffers() {
@@ -753,9 +717,10 @@ absl::Status ExtendRewrites(
   TF_ASSIGN_OR_RETURN(auto const_buffs_initializer,
                       GetThunkSpecificConstantAllocationsInitializers(
                           aot_thunks->proto(), embedded_constant_buffers));
-  embedded_constant_buffers_initializer_getter = absl::StrReplaceAll(
-      embedded_constant_buffers_initializer_getter_format,
-      {{"{{EMBEDDED_CONSTANT_BUFFERS}}", const_buffs_initializer}});
+  const std::string embedded_constant_buffers_initializer_getter =
+      absl::StrReplaceAll(
+          embedded_constant_buffers_initializer_getter_format,
+          {{"{{EMBEDDED_CONSTANT_BUFFERS}}", const_buffs_initializer}});
 
   std::vector<std::pair<std::string, std::string>> rewrites_thunks = {
       {"{{SYMBOL_MAP_INITIALIZER}}", symbol_map_initializer},
@@ -766,16 +731,10 @@ absl::Status ExtendRewrites(
                                         : "std::nullopt"},
       {"{{RUNTIME_SPECIFIC_INCLUDES}}",
        absl::StrJoin(runtime_specific_includes, "\n")},
-      {"{{EXECUTABLE_PROTO_GETTER}}", executable_proto_getter},
-      {"{{THUNK_SPECIFIC_STATIC_DATA_SETTERS}}",
-       thunk_specific_static_data_setters},
       {"{{THUNK_RUN_IMPL_GETTER}}", thunk_run_impl_getter},
       {"{{EMBEDDED_CONSTANT_BUFFERS_INITIALIZER_GETTER}}",
        embedded_constant_buffers_initializer_getter},
-      {"{{NANORT_SPECIFIC_STATIC_DATA_SETTERS}}",
-       nanort_specific_static_data_setters},
-      {"{{IS_THUNK_MODE}}", "true"},
-      {"{{COMPUTATION_CLASS_BASE}}", computation_class_base}};
+      {"{{IS_THUNK_MODE}}", "true"}};
 
   rewrites.insert(rewrites.end(), rewrites_thunks.begin(),
                   rewrites_thunks.end());
@@ -923,7 +882,7 @@ namespace xla { class ExecutableRunOptions; }
 //   arg bytes aligned:  {{ARG_BYTES_ALIGNED}}
 //   temp bytes total:   {{TEMP_BYTES_TOTAL}}
 //   temp bytes aligned: {{TEMP_BYTES_ALIGNED}}
-class {{CLASS}} final : public tensorflow::{{COMPUTATION_CLASS_BASE}} {
+class {{CLASS}} final : public tensorflow::XlaCompiledCpuFunction {
  public:
   // Number of input arguments for the compiled computation.
   static constexpr size_t kNumArgs = {{ARG_NUM}};
@@ -958,8 +917,9 @@ class {{CLASS}} final : public tensorflow::{{COMPUTATION_CLASS_BASE}} {
       set_static_data_variable_names(data, StaticVariableNames());
       set_static_data_result_names(data, StaticResultNames());
       set_static_data_program_shape(data, StaticProgramShape());
-      {{THUNK_SPECIFIC_STATIC_DATA_SETTERS}}
-      {{NANORT_SPECIFIC_STATIC_DATA_SETTERS}}
+      set_static_data_thunk_run_impl(data, ThunkRunImplFunction());
+      set_static_data_embedded_constant_buffers(data, EmbeddedConstantBuffers());
+      set_static_data_compilation_result_proto(data, nullptr);
       return data;
     }();
     return *kStaticData;
@@ -967,7 +927,7 @@ class {{CLASS}} final : public tensorflow::{{COMPUTATION_CLASS_BASE}} {
 
   {{CLASS}}(AllocMode alloc_mode =
             AllocMode::ARGS_VARIABLES_RESULTS_PROFILES_AND_TEMPS)
-      : {{COMPUTATION_CLASS_BASE}}(StaticData(), alloc_mode) {}
+      : XlaCompiledCpuFunction(StaticData(), alloc_mode) {}
 
   {{CLASS}}(const {{CLASS}}&) = delete;
   {{CLASS}}& operator=(const {{CLASS}}&) = delete;
@@ -1082,7 +1042,6 @@ class {{CLASS}} final : public tensorflow::{{COMPUTATION_CLASS_BASE}} {
     return kShape;
   }
 
-  {{EXECUTABLE_PROTO_GETTER}}
   {{THUNK_RUN_IMPL_GETTER}}
   {{EMBEDDED_CONSTANT_BUFFERS_INITIALIZER_GETTER}}
 
@@ -1140,7 +1099,6 @@ class {{CLASS}} final : public tensorflow::{{COMPUTATION_CLASS_BASE}} {
   };
 
   TF_RETURN_IF_ERROR(ExtendRewrites(rewrites, compile_result.aot.get(),
-                                    metadata_result, opts,
                                     embedded_constant_buffers));
   absl::StrReplaceAll(rewrites, header);
   return absl::OkStatus();
@@ -1226,9 +1184,6 @@ absl::Status GenerateMetadata(const CodegenOpts& opts,
   protobufs_to_embed.push_back(
       ProtobufToEmbed{CreateUniqueIdentifier(opts, "HloProfilePrinterData"),
                       "::xla::HloProfilePrinterData", nullptr});
-  protobufs_to_embed.push_back(ProtobufToEmbed{
-      CreateUniqueIdentifier(opts, "CompilationResultProto"),
-      "::xla::cpu::CompilationResultProto", &compile_result.aot->proto()});
 
   TF_ASSIGN_OR_RETURN(
       EmbeddedProtocolBuffers embedded_protobufs,
@@ -1243,11 +1198,6 @@ absl::Status GenerateMetadata(const CodegenOpts& opts,
       std::move(embedded_protobufs.cpp_shims[1].expression);
   metadata_result->header_variable_decls.emplace_back(
       std::move(embedded_protobufs.cpp_shims[1].variable_decl));
-
-  metadata_result->cpu_executable_access_shim =
-      std::move(embedded_protobufs.cpp_shims[2].expression);
-  metadata_result->header_variable_decls.emplace_back(
-      std::move(embedded_protobufs.cpp_shims[2].variable_decl));
 
   metadata_result->object_file_data =
       std::move(embedded_protobufs.object_file_data);

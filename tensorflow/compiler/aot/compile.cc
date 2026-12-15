@@ -343,7 +343,6 @@ absl::Status Main(const MainFlags& flags) {
   codegen_opts.gen_name_to_index = flags.gen_name_to_index;
   codegen_opts.gen_program_shape = flags.gen_program_shape;
   codegen_opts.target_triple = flags.target_triple;
-  codegen_opts.use_xla_nanort_runtime = flags.use_xla_nanort_runtime;
   // Set the XLA Runtime bit if this is an HloLowering.
   if (!flags.mlir_components.empty() && flags.mlir_components != "None") {
     for (auto component : absl::StrSplit(flags.mlir_components, ',')) {

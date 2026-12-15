@@ -96,9 +96,6 @@ void AppendMainFlags(std::vector<Flag>* flag_list, MainFlags* flags) {
        "Generate name-to-index data for Lookup{Arg,Result}Index methods."},
       {"gen_program_shape", &flags->gen_program_shape,
        "Generate program shape data for the ProgramShape method."},
-      {"use_xla_nanort_runtime", &flags->use_xla_nanort_runtime,
-       "Use xla cpu nanort runtime, otherwise each thunk execution gets "
-       "serialized directly into the header."},
   };
   flag_list->insert(flag_list->end(), tmp.begin(), tmp.end());
 }

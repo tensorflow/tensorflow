@@ -315,10 +315,6 @@ def _tf_library(
         testonly = testonly,
     )
 
-    use_xla_nanort_runtime = False
-    if tfcompile_flags and "--use_xla_nanort_runtime" in tfcompile_flags:
-        use_xla_nanort_runtime = True
-
     # The cc_library rule packaging up the header and object file, and needed
     # kernel implementations.
     cc_library(
@@ -354,8 +350,6 @@ def _tf_library(
             "@xla//xla/service/cpu:runtime_matmul",
             "@xla//xla/service/cpu:runtime_single_threaded_matmul",
             "@eigen_archive//:eigen3",
-        ] or []) + (use_xla_nanort_runtime and [
-            "//tensorflow/compiler/tf2xla:xla_compiled_cpu_function_thunks",
         ] or []) + (deps or []),
         tags = tags,
         copts = copts,

@@ -17,7 +17,6 @@ limitations under the License.
 #include <cstring>
 #include <vector>
 
-#if defined(ENABLE_XLA_THUNK_TEST)
 #include "tensorflow/compiler/aot/tests/test_graph_tfadd_thunks.h"
 #include "tensorflow/compiler/aot/tests/test_graph_tfadd_with_ckpt_saver_thunks.h"
 #include "tensorflow/compiler/aot/tests/test_graph_tfadd_with_ckpt_thunks.h"
@@ -35,28 +34,6 @@ limitations under the License.
 #include "tensorflow/compiler/aot/tests/test_graph_tfvariable_readonly_thunks.h"
 #include "tensorflow/compiler/aot/tests/test_graph_tfvariable_sequential_updates_thunks.h"
 #include "tensorflow/compiler/aot/tests/test_graph_tfvariable_thunks.h"
-
-#elif defined(ENABLE_XLA_NANORT_TEST)
-
-#include "tensorflow/compiler/aot/tests/test_graph_tfadd_nanort.h"
-#include "tensorflow/compiler/aot/tests/test_graph_tfadd_with_ckpt_nanort.h"
-#include "tensorflow/compiler/aot/tests/test_graph_tfadd_with_ckpt_saver_nanort.h"
-#include "tensorflow/compiler/aot/tests/test_graph_tfassert_eq_nanort.h"
-#include "tensorflow/compiler/aot/tests/test_graph_tfcond_nanort.h"
-#include "tensorflow/compiler/aot/tests/test_graph_tffunction_nanort.h"
-#include "tensorflow/compiler/aot/tests/test_graph_tfgather_nanort.h"
-#include "tensorflow/compiler/aot/tests/test_graph_tfmatmul_nanort.h"
-#include "tensorflow/compiler/aot/tests/test_graph_tfmatmul_with_constant_nanort.h"
-#include "tensorflow/compiler/aot/tests/test_graph_tfmatmulandadd_nanort.h"
-#include "tensorflow/compiler/aot/tests/test_graph_tfrandom_uniform_nanort.h"
-#include "tensorflow/compiler/aot/tests/test_graph_tfscatter_nanort.h"
-#include "tensorflow/compiler/aot/tests/test_graph_tfsplits_nanort.h"
-#include "tensorflow/compiler/aot/tests/test_graph_tftop_k_nanort.h"
-#include "tensorflow/compiler/aot/tests/test_graph_tfvariable_nanort.h"
-#include "tensorflow/compiler/aot/tests/test_graph_tfvariable_readonly_nanort.h"
-#include "tensorflow/compiler/aot/tests/test_graph_tfvariable_sequential_updates_nanort.h"
-
-#endif
 
 #include "absl/base/config.h"  // IWYU pragma: keep
 #include "tensorflow/compiler/tf2xla/xla_compiled_cpu_function.h"

@@ -55,7 +55,6 @@ struct MainFlags {
   // C++ codegen options
   bool gen_name_to_index = false;
   bool gen_program_shape = false;
-  bool use_xla_nanort_runtime = false;
 };
 
 // Appends to flag_list a tensorflow::Flag for each field in MainFlags.

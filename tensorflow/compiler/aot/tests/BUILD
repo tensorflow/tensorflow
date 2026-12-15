@@ -14,7 +14,7 @@
 # ==============================================================================
 
 load("@xla//third_party/rules_python/python:py_binary.bzl", "py_binary")
-load("//tensorflow:tensorflow.bzl", "if_google", "tf_cc_test")
+load("//tensorflow:tensorflow.bzl", "tf_cc_test")
 load("//tensorflow:tensorflow.default.bzl", "filegroup", "genrule")
 load("//tensorflow/compiler/aot:tfcompile.bzl", "tf_library")
 load("//tensorflow/compiler/mlir:glob_lit_test.bzl", "glob_lit_tests")
@@ -149,7 +149,6 @@ genrule(
 # suffix, mlir_component, xla_flags, tfcompile_flags
 tfcompile_test_dep_configs = [
     ("_thunks", "None", "--xla_cpu_use_thunk_runtime=true", ""),
-    ("_nanort", "None", "--xla_cpu_use_thunk_runtime=true", "--use_xla_nanort_runtime"),
 ]
 
 [
@@ -457,42 +456,14 @@ test_suite(
     ),
 ] for (bench_name, config_file, template_file, sed_replace) in tfcompile_bench_tfmatmul]
 
-# tfcompile_test.cc includes the headers of either the _thunks or the _nanort
-# test graphs, depending on ENABLE_XLA_THUNK_TEST / ENABLE_XLA_NANORT_TEST.
-# build_cleaner doesn't evaluate the #if, so each test below tells it to ignore
-# the other variant's headers.
-tfcompile_test_graphs = [
-    "tfadd",
-    "tfadd_with_ckpt",
-    "tfadd_with_ckpt_saver",
-    "tfassert_eq",
-    "tfcond",
-    "tffunction",
-    "tfgather",
-    "tfmatmul",
-    "tfmatmul_with_constant",
-    "tfmatmulandadd",
-    "tfrandom_uniform",
-    "tfscatter",
-    "tfsplits",
-    "tftop_k",
-    "tfvariable",
-    "tfvariable_readonly",
-    "tfvariable_sequential_updates",
-]
-
 tf_cc_test(
     name = "tfcompile_test_thunks",
     srcs = ["tfcompile_test.cc"],
-    extra_copts = ["-DENABLE_XLA_THUNK_TEST"],
     tags = [
         "manual",
         "no_mac",  # TODO(b/228273415)
         "not_run:arm",
-    ] + if_google([
-        "ignore_for_dep=third_party/tensorflow/compiler/aot/tests/test_graph_%s_nanort.h" % graph
-        for graph in tfcompile_test_graphs
-    ]),
+    ],
     deps = [
         ":test_graph_tfadd_thunks",
         ":test_graph_tfadd_with_ckpt_saver_thunks",
@@ -511,49 +482,6 @@ tf_cc_test(
         ":test_graph_tfvariable_readonly_thunks",
         ":test_graph_tfvariable_sequential_updates_thunks",
         ":test_graph_tfvariable_thunks",
-        "//tensorflow/compiler/tf2xla:xla_compiled_cpu_function",
-        "//tensorflow/core:portable_gif_internal",
-        "//tensorflow/core:test",
-        "//tensorflow/core:test_main",
-        "@com_google_absl//absl/base:config",
-        "@eigen_archive//:eigen3",
-        "@xla//xla:shape_util",
-        "@xla//xla/hlo/testlib:test",
-        "@xla//xla/tsl/platform:env",
-        "@xla//xla/tsl/platform:statusor",
-    ],
-)
-
-tf_cc_test(
-    name = "tfcompile_test_nanort",
-    srcs = ["tfcompile_test.cc"],
-    extra_copts = ["-DENABLE_XLA_NANORT_TEST"],
-    tags = [
-        "manual",
-        "no_mac",  # TODO(b/228273415)
-        "not_run:arm",
-    ] + if_google([
-        "ignore_for_dep=third_party/tensorflow/compiler/aot/tests/test_graph_%s_thunks.h" % graph
-        for graph in tfcompile_test_graphs
-    ]),
-    deps = [
-        ":test_graph_tfadd_nanort",
-        ":test_graph_tfadd_with_ckpt_nanort",
-        ":test_graph_tfadd_with_ckpt_saver_nanort",
-        ":test_graph_tfassert_eq_nanort",
-        ":test_graph_tfcond_nanort",
-        ":test_graph_tffunction_nanort",
-        ":test_graph_tfgather_nanort",
-        ":test_graph_tfmatmul_nanort",
-        ":test_graph_tfmatmul_with_constant_nanort",
-        ":test_graph_tfmatmulandadd_nanort",
-        ":test_graph_tfrandom_uniform_nanort",
-        ":test_graph_tfscatter_nanort",
-        ":test_graph_tfsplits_nanort",
-        ":test_graph_tftop_k_nanort",
-        ":test_graph_tfvariable_nanort",
-        ":test_graph_tfvariable_readonly_nanort",
-        ":test_graph_tfvariable_sequential_updates_nanort",
         "//tensorflow/compiler/tf2xla:xla_compiled_cpu_function",
         "//tensorflow/core:portable_gif_internal",
         "//tensorflow/core:test",
