@@ -308,14 +308,10 @@ absl::StatusOr<PjRtExecutableRef> StreamExecutorGpuCompiler::Compile(
                                       options.executable_build_options));
 
   HloModuleProto hlo_module_proto = computation.proto();
-  // Remap instruction IDs sequentially in proto order to match
-  // CreateModuleFromProto (used by JIT), so passes breaking ties on unique_id
-  // produce the same result for AOT and JIT.
-  ABSL_ASSIGN_OR_RETURN(
-      std::unique_ptr<HloModule> hlo_module,
-      HloModule::CreateFromProto(hlo_module_proto, *hlo_config,
-                                 /*buffer_assignment_proto=*/nullptr,
-                                 /*preserve_instruction_ids=*/false));
+  ABSL_ASSIGN_OR_RETURN(std::unique_ptr<HloModule> hlo_module,
+                   CreateModuleFromProto(
+                       hlo_module_proto, *hlo_config,
+                       options.executable_build_options.run_backend_only()));
   hlo_module->mutable_config()
       .mutable_debug_options()
       .set_xla_pjrt_allow_auto_layout_in_hlo(true);
