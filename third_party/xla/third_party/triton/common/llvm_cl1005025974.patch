@@ -40,7 +40,7 @@
 
 --- a/python/src/llvm.cc
 +++ b/python/src/llvm.cc
-@@ -208,11 +208,11 @@ public:
+@@ -231,11 +231,11 @@ public:
  
    bool isEnabled() const override { return true; }
  
@@ -55,7 +55,7 @@
    }
  };
  
-@@ -689,8 +689,8 @@ void init_triton_llvm(py::module_ &m) {
+@@ -713,8 +713,8 @@ void init_triton_llvm(py::module_ &m) {
          if (!arch.empty())
            targetMachine =
                createTargetMachine(mod, arch, enable_fp_fusion, features);

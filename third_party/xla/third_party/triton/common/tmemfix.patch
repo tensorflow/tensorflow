@@ -157,7 +157,7 @@ This patch allows to use CUDA 12.8 with PTXAS 8.7 instead of CUDA 13.2
 
 --- a/python/test/unit/language/test_compile_only.py
 +++ b/python/test/unit/language/test_compile_only.py
-@@ -535,7 +535,7 @@ def test_compile_only_dot_mxfp() -> None:
+@@ -561,7 +561,7 @@ def test_compile_only_dot_mxfp() -> None:
      assert re.search(pattern, str(ttgir)), "The TTGIR does not match the expected pattern."
  
      ptx = k.asm["ptx"]
@@ -169,15 +169,15 @@ This patch allows to use CUDA 12.8 with PTXAS 8.7 instead of CUDA 13.2
 
 --- a/python/test/unit/language/test_core.py
 +++ b/python/test/unit/language/test_core.py
-@@ -4669,10 +4669,7 @@ def get_test_small_dots_cases():
-     if not is_cuda():
-         return []
+@@ -4783,10 +4783,7 @@ def get_test_small_dots_cases():
      return [(2, 4, 32, 1, False, False, 'None', 'ieee', 'float16', 'float32', 1, None),
--            (1, 2, 32, 1, False, False, 'None', 'ieee', 'float8e5', 'float32', 1, None),
+             (1, 2, 32, 1, False, False, 'None', 'ieee', 'float8e5', 'float32', 1, None),
+             (16, 8, 8, 1, False, False, 'none', 'bf16x3', 'float32', 'float32', 1, None),
+-            (16, 8, 8, 1, False, False, 'none', 'bf16x6', 'float32', 'float32', 1, None),
 -            # N=8: TF32 K=8 (wgmma.m64n8k8, sm90+) and FP16 K=16 (wgmma.m64n8k16)
 -            (64, 8, 8, 4, False, False, 'None', 'tf32', 'float32', 'float32', 1, None),
 -            (64, 8, 16, 4, False, False, 'None', 'ieee', 'float16', 'float32', 1, None)]
-+            (1, 2, 32, 1, False, False, 'None', 'ieee', 'float8e5', 'float32', 1, None)]
++            (16, 8, 8, 1, False, False, 'none', 'bf16x6', 'float32', 'float32', 1, None)]
  
  
  @pytest.mark.interpreter
@@ -193,7 +193,7 @@ This patch allows to use CUDA 12.8 with PTXAS 8.7 instead of CUDA 13.2
  
      if not is_rubin() and BLOCK_N == 256 and BLOCK_K == 256:
          NUM_STAGES = min(NUM_STAGES, 2)
-@@ -1756,6 +1758,8 @@ def test_batched_mxfp(BATCH_SIZE, BLOCK_BATCH_SIZE, BLOCK_M, BLOCK_N, BLOCK_K, N
+@@ -1758,6 +1760,8 @@ def test_batched_mxfp(BATCH_SIZE, BLOCK_BATCH_SIZE, BLOCK_M, BLOCK_N, BLOCK_K, N
      kernel_kwargs = {}
      if is_hip():
          kernel_kwargs["matrix_instr_nonkdim"] = nonKDim
@@ -496,7 +496,7 @@ This patch allows to use CUDA 12.8 with PTXAS 8.7 instead of CUDA 13.2
 
 --- a/test/TritonGPU/accelerate-matmul.mlir
 +++ b/test/TritonGPU/accelerate-matmul.mlir
-@@ -1288,40 +1288,6 @@ module attributes {"ttg.target" = "cuda:80", "ttg.num-warps" = 4 : i32} {
+@@ -1302,40 +1302,6 @@ module attributes {"ttg.target" = "cuda:80", "ttg.num-warps" = 4 : i32} {
  
  // -----
  
@@ -537,7 +537,7 @@ This patch allows to use CUDA 12.8 with PTXAS 8.7 instead of CUDA 13.2
  #blocked = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [32, 1], warpsPerCTA = [4, 1], order = [0, 1]}>
  #blocked1 = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [16, 2], warpsPerCTA = [4, 1], order = [1, 0]}>
  #blocked2 = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [2, 16], warpsPerCTA = [4, 1], order = [1, 0]}>
-@@ -1425,27 +1391,6 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
+@@ -1439,27 +1405,6 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
  
  // -----
  

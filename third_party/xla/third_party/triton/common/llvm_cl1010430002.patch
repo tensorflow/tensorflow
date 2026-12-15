@@ -4,7 +4,7 @@ integrated in cl/1010605363). Remove once Triton integrates LLVM >= r643249.
 
 --- a/python/test/unit/language/test_core.py
 +++ b/python/test/unit/language/test_core.py
-@@ -1341,7 +1341,9 @@ def test_fdiv_approx(approx, reciprocal, enable_fp_fusion, device):
+@@ -1453,7 +1453,9 @@ def test_fdiv_approx(approx, reciprocal, enable_fp_fusion, device):
      np.testing.assert_array_max_ulp(to_numpy(z_tri), expected, maxulp=maxulp)
      if is_cuda() and not is_interpreter():
          instruction = "rcp.approx.f32" if reciprocal else "div.approx.f32"

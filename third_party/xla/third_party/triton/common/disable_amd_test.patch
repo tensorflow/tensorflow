@@ -4,7 +4,7 @@ would not be able to get run on presubmit anyway.
 
 --- a/python/test/unit/language/test_compile_only.py
 +++ b/python/test/unit/language/test_compile_only.py
-@@ -94,6 +94,7 @@ def test_compile_only_sm100() -> None:
+@@ -120,6 +120,7 @@ def test_compile_only_sm100() -> None:
      assert k.asm["cubin"] != b""
  
  
@@ -12,7 +12,7 @@ would not be able to get run on presubmit anyway.
  @pytest.mark.parametrize("arch", ["gfx942", "gfx950"])
  @pytest.mark.parametrize("transpose", [False, True])
  def test_compile_only_amd_static_lds_metadata(arch, transpose):
-@@ -565,6 +566,7 @@ def test_signature_ordering():
+@@ -591,6 +592,7 @@ def test_signature_ordering():
      triton.compile(src=src, target=target)
  
  
@@ -20,4 +20,12 @@ would not be able to get run on presubmit anyway.
  def test_fp8_compiles_for_multiple_architectures_hip():
      """
      Validate FP8 compilation succeeds for architectures with different
+@@ -610,6 +612,7 @@ def test_fp8_compiles_for_multiple_architectures_hip():
+     triton.compile(src, target=GPUTarget("hip", "gfx942", 64))
+ 
+ 
++@pytest.mark.skip("we don't build triton's native amd backend")
+ @pytest.mark.parametrize("instrumentation_mode", ["gsan", "fpsan,gsan"])
+ def test_gsan_unsupported_on_hip(instrumentation_mode):
+ 
 

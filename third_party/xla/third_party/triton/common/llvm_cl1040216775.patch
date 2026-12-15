@@ -1,6 +1,6 @@
 --- a/python/src/llvm.cc
 +++ b/python/src/llvm.cc
-@@ -591,32 +591,56 @@
+@@ -615,32 +615,56 @@ void init_triton_llvm(py::module_ &m) {
  #endif
    });
  
@@ -40,7 +40,17 @@
 -        options.enableFlagsFromDisableLLVMOptEnv();
 -        options.enablePrintAfterAllIfRequested();
 -        ScopedLLVMOptions optionScope(options.settings);
--
++      [createDataLayout](llvm::Module* mod, const std::string triple,
++                         const std::string proc, const std::string features,
++                         const std::vector<std::string>& flags,
++                         const std::string& abi) {
++        mod->setDataLayout(
++            createDataLayout(triple, proc, features, flags, abi));
++      },
++      py::arg("mod"), py::arg("triple"), py::arg("proc"), py::arg("features"),
++      py::arg("flags") = std::vector<std::string>{}, py::arg("abi") = "",
++      py::call_guard<py::gil_scoped_release>());
+ 
 -        std::string error;
 -        llvm::Triple targetTriple(triple);
 -        auto target = llvm::TargetRegistry::lookupTarget(targetTriple, error);
@@ -56,17 +66,6 @@
 -                                        llvm::Reloc::PIC_, std::nullopt,
 -                                        llvm::CodeGenOptLevel::None)};
 -        mod->setDataLayout(machine->createDataLayout());
-+      [createDataLayout](llvm::Module* mod, const std::string triple,
-+                         const std::string proc, const std::string features,
-+                         const std::vector<std::string>& flags,
-+                         const std::string& abi) {
-+        mod->setDataLayout(
-+            createDataLayout(triple, proc, features, flags, abi));
-+      },
-+      py::arg("mod"), py::arg("triple"), py::arg("proc"), py::arg("features"),
-+      py::arg("flags") = std::vector<std::string>{}, py::arg("abi") = "",
-+      py::call_guard<py::gil_scoped_release>());
-+
 +  m.def(
 +      "attach_datalayout",
 +      [createDataLayout](mlir::ModuleOp& mod, const std::string triple,
@@ -84,7 +83,7 @@
 
 --- a/third_party/amd/backend/compiler.py
 +++ b/third_party/amd/backend/compiler.py
-@@ -735,13 +735,13 @@
+@@ -739,13 +739,13 @@ class HIPBackend(BaseBackend):
          # LLVM-IR (MLIR) -> LLVM-IR (LLVM)
          llvm.init_targets()
          context = llvm.context()
@@ -104,7 +103,7 @@
 
 --- a/third_party/nvidia/backend/compiler.py
 +++ b/third_party/nvidia/backend/compiler.py
-@@ -498,13 +498,12 @@
+@@ -495,13 +495,12 @@ class CUDABackend(BaseBackend):
          if knobs.compilation.enable_asan:
              raise RuntimeError(
                  "Address Sanitizer Error: Address sanitizer is currently only supported on the AMD backend")

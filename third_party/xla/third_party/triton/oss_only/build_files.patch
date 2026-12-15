@@ -5,7 +5,7 @@ diff --git b/BUILD b/BUILD
 new file mode 100644
 --- /dev/null
 +++ b/BUILD
-@@ -0,0 +1,1314 @@
+@@ -0,0 +1,1315 @@
 +# This package imports OpenAI's Triton (https://github.com/triton-lang/triton).
 +
 +# copybara:uncomment load("@rules:copybara.bzl", "copybara_config_test")
@@ -720,6 +720,7 @@ new file mode 100644
 +        "@llvm-project//llvm:Support",
 +        "@llvm-project//mlir:ArithDialect",
 +        "@llvm-project//mlir:ControlFlowDialect",
++        "@llvm-project//mlir:DialectUtils",
 +        "@llvm-project//mlir:FuncTransforms",
 +        "@llvm-project//mlir:FunctionInterfaces",
 +        "@llvm-project//mlir:IR",
@@ -1325,7 +1326,7 @@ diff --git b/python/BUILD b/python/BUILD
 new file mode 100644
 --- /dev/null
 +++ b/python/BUILD
-@@ -0,0 +1,261 @@
+@@ -0,0 +1,262 @@
 +# NOTE: Do not depend on any targets from this directory,
 +# but use //third_party/py/triton instead.
 +
@@ -1398,6 +1399,7 @@ new file mode 100644
 +        "triton/experimental/gsan/src/Compat.h",
 +        "triton/experimental/gsan/src/GSan.h",
 +        "triton/experimental/gsan/src/GSanAllocator.cc",
++        "triton/experimental/gsan/src/GSanDriver.h",
 +    ],
 +    copts = select({
 +        "@triton//:compiler_is_msvc": [],
@@ -2126,7 +2128,7 @@ diff --git b/third_party/amd/BUILD b/third_party/amd/BUILD
 new file mode 100644
 --- /dev/null
 +++ b/third_party/amd/BUILD
-@@ -0,0 +1,403 @@
+@@ -0,0 +1,397 @@
 +load("@rules_cc//cc:cc_library.bzl", "cc_library")
 +load("@llvm-project//mlir:tblgen.bzl", "gentbl_cc_library", "td_library")
 +
@@ -2219,11 +2221,8 @@ new file mode 100644
 +        [
 +            "lib/TritonAMDGPUToLLVM/TDMUtility.*",
 +        ],
-+    ) + [
-+        "lib/Dialect/TritonAMDGPU/IR/TargetFeatures.cpp",
-+    ],
++    ),
 +    hdrs = [
-+        "include/Dialect/TritonAMDGPU/IR/TargetFeatures.h",
 +        "lib/TritonAMDGPUToLLVM/TDMUtility.h",
 +        "lib/TritonAMDGPUToLLVM/TargetInfo.h",
 +    ],
@@ -2233,6 +2232,7 @@ new file mode 100644
 +        "lib/TritonAMDGPUToLLVM",
 +    ],
 +    deps = [
++        ":TritonAMDGPU",
 +        "@llvm-project//llvm:Support",
 +        "@llvm-project//llvm:TargetParser",
 +        "@llvm-project//mlir:IR",
@@ -2247,12 +2247,9 @@ new file mode 100644
 +
 +cc_library(
 +    name = "TritonAMDGPU",
-+    srcs = glob(
-+        [
-+            "lib/Dialect/TritonAMDGPU/**/*.cpp",
-+        ],
-+        exclude = ["lib/Dialect/TritonAMDGPU/IR/TargetFeatures.cpp"],
-+    ),
++    srcs = glob([
++        "lib/Dialect/TritonAMDGPU/**/*.cpp",
++    ]),
 +    hdrs = glob([
 +        "include/Dialect/TritonAMDGPU/**/*.h",
 +        "include/Utils/**/*.h",
@@ -2263,7 +2260,6 @@ new file mode 100644
 +        "include",
 +    ],
 +    deps = [
-+        ":TDMUtility",
 +        ":triton_amdgpu_attr_def_inc_gen",
 +        ":triton_amdgpu_dialect_inc_gen",
 +        ":triton_amdgpu_op_interfaces_inc_gen",
@@ -2633,7 +2629,7 @@ diff --git b/third_party/nvidia/BUILD b/third_party/nvidia/BUILD
 new file mode 100644
 --- /dev/null
 +++ b/third_party/nvidia/BUILD
-@@ -0,0 +1,487 @@
+@@ -0,0 +1,488 @@
 +load("@rules_cc//cc:cc_library.bzl", "cc_library")
 +load("@llvm-project//mlir:tblgen.bzl", "gentbl_cc_library", "td_library")
 +
@@ -2746,6 +2742,7 @@ new file mode 100644
 +        "include/TritonNVIDIAGPUToLLVM/*.h",
 +    ]) + [
 +        "lib/TritonNVIDIAGPUToLLVM/DotOpToLLVM/MMAHelpers.h",
++        "lib/TritonNVIDIAGPUToLLVM/DotOpToLLVM/MMAv2.h",
 +        "lib/TritonNVIDIAGPUToLLVM/TargetInfo.h",
 +        "lib/TritonNVIDIAGPUToLLVM/Utility.h",
 +    ],

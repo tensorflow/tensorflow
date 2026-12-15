@@ -1,6 +1,6 @@
 --- a/python/test/unit/test_stages_inspection.py
 +++ b/python/test/unit/test_stages_inspection.py
-@@ -3,6 +3,7 @@
+@@ -3,6 +3,7 @@ import triton
  import os
  import pathlib
  import hashlib
@@ -8,7 +8,7 @@
  import pytest
  from triton._internal_testing import is_cuda
  from triton._instrumentation import instrument, is_enabled, register_instrumentation, unregister_instrumentation
-@@ -86,5 +87,10 @@
+@@ -86,5 +87,10 @@ def test_inspection(monkeypatch, fresh_knobs, tmp_path: pathlib.Path):
      assert os.path.exists(curr_repro_path)
      hook_repro = curr_repro_path.read_text()
  

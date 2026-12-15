@@ -5,7 +5,7 @@ SM90+ ptxas miscompilation for cp.async with L2::cache_hint.
 
 --- a/lib/Dialect/TritonGPU/Transforms/RemoveLayoutConversions.cpp
 +++ b/lib/Dialect/TritonGPU/Transforms/RemoveLayoutConversions.cpp
-@@ -708,6 +708,9 @@ void LayoutRematerialization::rewriteSlice(
+@@ -710,6 +710,9 @@ void LayoutRematerialization::rewriteSlice(
    for (const auto &[value, encoding] : layout) {
      if (Value remat = existingRemats.lookup({value, encoding}))
        mapping.map(value, remat);
@@ -15,7 +15,7 @@ SM90+ ptxas miscompilation for cp.async with L2::cache_hint.
    }
  
    SetVector<Operation *> opsToRewrite;
-@@ -1238,6 +1241,8 @@ bool LayoutRematerialization::hoistConvertDotOperand(
+@@ -1252,6 +1255,8 @@ bool LayoutRematerialization::hoistConvertDotOperand(
      ConvertLayoutOp convertOp) {
    auto targetType = convertOp.getType();
    // The pass is targeted to MMA dot operands
@@ -24,7 +24,7 @@ SM90+ ptxas miscompilation for cp.async with L2::cache_hint.
  
    auto canBePipelined = [&](ConvertLayoutOp convertOp) {
      // FIXME: Check that the parent is a for loop
-@@ -1336,6 +1341,9 @@ bool LayoutRematerialization::hoistConvertDotOperand(
+@@ -1350,6 +1355,9 @@ bool LayoutRematerialization::hoistConvertDotOperand(
      mapping.map(loadOp->getResult(0), newConvertOp.getResult());
    }
  

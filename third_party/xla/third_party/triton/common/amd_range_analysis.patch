@@ -12,15 +12,7 @@ Lifecycle: Upstream this fix to triton-lang/triton and remove the patch in the n
 
 --- a/third_party/amd/lib/Analysis/RangeAnalysis.cpp
 +++ b/third_party/amd/lib/Analysis/RangeAnalysis.cpp
-@@ -12,6 +12,7 @@
- #include "triton/Dialect/TritonGPU/IR/Dialect.h"
- #include "llvm/ADT/TypeSwitch.h"
- #include "llvm/Support/Debug.h"
-+#include "llvm/Support/MathExtras.h"
- 
- #include <algorithm>
- #include <numeric>
-@@ -314,13 +315,16 @@ TritonIntegerRangeAnalysis::maybeGetTripCount(LoopLikeOpInterface loop) {
+@@ -315,13 +315,16 @@ TritonIntegerRangeAnalysis::maybeGetTripCount(LoopLikeOpInterface loop) {
    // loop can run. Over-estimating is safe because extra backedges only widen
    // loop carried values; under-estimating is not. Loops which may not run at
    // all are handled by always propagating the init args.
@@ -43,26 +35,4 @@ Lifecycle: Upstream this fix to triton-lang/triton and remove the patch in the n
  }
  
  bool isEmptyInitializedRange(ConstantIntRanges rv) {
-@@ -379,11 +383,16 @@ int64_t
- TritonIntegerRangeAnalysis::getTotalLoopTripCount(LoopLikeOpInterface loop) {
-   SmallVector<LoopLikeOpInterface> loops{loop};
-   getEnclosingLoops(*loop, loops);
--  return std::accumulate(loops.begin(), loops.end(), (int64_t)1,
--                         [this](int64_t accum, LoopLikeOpInterface loop) {
--                           return accum * maybeGetTripCount(loop).value_or(
--                                              kDefaultMaxTripCount + 1);
--                         });
-+  int64_t total = 1;
-+  bool overflowed = false;
-+  for (LoopLikeOpInterface l : loops) {
-+    int64_t tripCount = maybeGetTripCount(l).value_or(kDefaultMaxTripCount + 1);
-+    if (tripCount == 0)
-+      return 0;
-+    if (overflowed || llvm::MulOverflow(total, tripCount, total))
-+      overflowed = true;
-+  }
-+  return overflowed ? kDefaultMaxTripCount + 1 : total;
- }
- 
- int64_t
 
