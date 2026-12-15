@@ -31,6 +31,7 @@ limitations under the License.
 #include "absl/synchronization/notification.h"
 #include "absl/time/time.h"
 #include "xla/tsl/platform/env.h"
+#include "tsl/profiler/lib/traceme.h"
 
 namespace stream_executor::gpu {
 
@@ -186,6 +187,7 @@ class StreamStatusMonitor {
 
 namespace {
 static constexpr auto kCudaCallback = [](void* data) {
+  tsl::profiler::TraceMe trace("HostCallback");
   auto* callback =
       // Casting here is a CUDA API requirement.
       // NOLINTNEXTLINE(custom-reinterpret-cast)
