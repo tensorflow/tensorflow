@@ -16,6 +16,7 @@ limitations under the License.
 #include "xla/service/constant_value.h"
 
 #include <cstdint>
+#include <optional>
 #include <string>
 
 #include "absl/base/casts.h"
@@ -63,13 +64,48 @@ ConstantValue ConstantValue::mod(const ConstantValue& other) const {
       bitwidth_, is_signed_);
 }
 ConstantValue ConstantValue::mul(const ConstantValue& other) const {
-  if (!is_signed_) {
-    return ConstantValue(value_ * other.value_, bitwidth_, is_signed_);
+  return ConstantValue(value_ * other.value_, bitwidth_, is_signed_);
+}
+
+std::optional<ConstantValue> ConstantValue::CheckedAdd(
+    const ConstantValue& other) const {
+  if (is_signed_ != other.is_signed_ || bitwidth_ != other.bitwidth_) {
+    return std::nullopt;
   }
-  return ConstantValue(
-      absl::bit_cast<uint64_t>(absl::bit_cast<int64_t>(value_) *
-                               absl::bit_cast<int64_t>(other.value_)),
-      bitwidth_, is_signed_);
+  ConstantValue result = add(other);
+  const bool rhs_is_negative = is_signed_ && other.GetSignedValue() < 0;
+  if (rhs_is_negative ? lt(result) : result.lt(*this)) {
+    return std::nullopt;
+  }
+  return result;
+}
+std::optional<ConstantValue> ConstantValue::CheckedSub(
+    const ConstantValue& other) const {
+  if (is_signed_ != other.is_signed_ || bitwidth_ != other.bitwidth_) {
+    return std::nullopt;
+  }
+  ConstantValue result = sub(other);
+  const bool rhs_is_negative = is_signed_ && other.GetSignedValue() < 0;
+  if (rhs_is_negative ? result.lt(*this) : lt(result)) {
+    return std::nullopt;
+  }
+  return result;
+}
+std::optional<ConstantValue> ConstantValue::CheckedMul(
+    const ConstantValue& other) const {
+  if (is_signed_ != other.is_signed_ || bitwidth_ != other.bitwidth_) {
+    return std::nullopt;
+  }
+  ConstantValue result = mul(other);
+  if (other.GetUnsignedValue() == 0) {
+    return result;
+  }
+  if ((is_signed_ && other.GetSignedValue() < 0 && result == *this &&
+       GetSignedValue() < 0) ||
+      !result.div(other).eq(*this)) {
+    return std::nullopt;
+  }
+  return result;
 }
 bool ConstantValue::lt(const ConstantValue& other) const {
   if (!is_signed_) {
