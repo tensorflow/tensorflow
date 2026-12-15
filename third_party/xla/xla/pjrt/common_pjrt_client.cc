@@ -1195,8 +1195,9 @@ absl::Status CommonPjRtClient::ResolveAddressableDevices(
     }
     int num_replicas = device_assignment->replica_count();
     int num_partitions = device_assignment->computation_count();
-    addressable_device_logical_ids.reserve(num_replicas * num_partitions);
-    addressable_devices.reserve(num_replicas * num_partitions);
+    // Do not reserve the output vectors: only local devices are appended, and
+    // callers move both vectors into the loaded executable, retaining unused
+    // capacity for its lifetime.
     for (int replica = 0; replica < num_replicas; ++replica) {
       for (int partition = 0; partition < num_partitions; ++partition) {
         int64_t raw_device_id = (*device_assignment)(replica, partition);
