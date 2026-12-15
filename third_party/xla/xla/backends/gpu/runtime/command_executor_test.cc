@@ -104,8 +104,9 @@ class DependencyRecordingCmd final : public Command {
  public:
   explicit DependencyRecordingCmd(
       std::vector<std::vector<const se::CommandBuffer::Command*>>*
-          recorded_dependencies)
-      : recorded_dependencies_(recorded_dependencies) {}
+          recorded_dependencies,
+      Command::BufferUses uses = {})
+      : recorded_dependencies_(recorded_dependencies), uses_(std::move(uses)) {}
 
   absl::StatusOr<const se::CommandBuffer::Command*> Record(
       const Thunk::ExecuteParams&, const RecordParams&, RecordAction action,
@@ -123,11 +124,12 @@ class DependencyRecordingCmd final : public Command {
     return &recorded_command_;
   }
 
-  BufferUses buffer_uses() const override { return {}; }
+  BufferUses buffer_uses() const override { return uses_; }
 
  private:
   std::vector<std::vector<const se::CommandBuffer::Command*>>*
       recorded_dependencies_;
+  Command::BufferUses uses_;
   FakeRecordedCommand recorded_command_;
 };
 
@@ -257,6 +259,208 @@ TEST(CommandExecutorTest, SerializeRecordUsesLinearPredecessorChain) {
   EXPECT_THAT(recorded_dependencies[1], ::testing::ElementsAre(first_recorded));
   EXPECT_THAT(recorded_dependencies[2],
               ::testing::ElementsAre(second_recorded));
+}
+
+TEST(CommandExecutorTest, EmptyExecutorRecordCreateForwardsDependencies) {
+  for (auto mode : {kSerialize, kConcurrent}) {
+    ASSERT_OK_AND_ASSIGN(CommandExecutor executor,
+                         CommandExecutor::Create({}, mode));
+    BufferAllocations allocations({}, /*device_ordinal=*/0,
+                                  /*memory_allocator=*/nullptr);
+    ServiceExecutableRunOptions run_options;
+    Thunk::ExecuteParams execute_params = Thunk::ExecuteParams::Create(
+        run_options, allocations, /*stream=*/nullptr,
+        /*command_buffer_trace_stream=*/nullptr,
+        /*collective_params=*/nullptr, /*collective_cliques=*/nullptr,
+        /*collective_memory=*/nullptr);
+    CommandStateManager state_manager;
+    Command::RecordParams record_params{state_manager};
+    ::testing::NiceMock<se::MockCommandBuffer> command_buffer;
+    ON_CALL(command_buffer, state())
+        .WillByDefault(::testing::Return(se::CommandBuffer::State::kCreate));
+
+    FakeRecordedCommand dep0;
+    FakeRecordedCommand dep1;
+    std::vector<const se::CommandBuffer::Command*> dependencies = {&dep0,
+                                                                   &dep1};
+    ASSERT_OK_AND_ASSIGN(std::vector<const se::CommandBuffer::Command*> sinks,
+                         executor.RecordCreate(execute_params, record_params,
+                                               &command_buffer, dependencies));
+    EXPECT_THAT(sinks, ::testing::ElementsAre(&dep0, &dep1));
+  }
+}
+
+TEST(CommandExecutorTest, NoOpCommandsForwardDependencies) {
+  BufferAllocations allocations({}, /*device_ordinal=*/0,
+                                /*memory_allocator=*/nullptr);
+  ServiceExecutableRunOptions run_options;
+  Thunk::ExecuteParams execute_params = Thunk::ExecuteParams::Create(
+      run_options, allocations, /*stream=*/nullptr,
+      /*command_buffer_trace_stream=*/nullptr,
+      /*collective_params=*/nullptr, /*collective_cliques=*/nullptr,
+      /*collective_memory=*/nullptr);
+  CommandStateManager state_manager;
+  auto make_command_buffer = [] {
+    auto cb = std::make_unique<::testing::NiceMock<se::MockCommandBuffer>>();
+    ON_CALL(*cb, state())
+        .WillByDefault(::testing::Return(se::CommandBuffer::State::kCreate));
+    ON_CALL(*cb, mode())
+        .WillByDefault(::testing::Return(se::CommandBuffer::Mode::kPrimary));
+    return cb;
+  };
+
+  FakeRecordedCommand ext_dep;
+  std::vector<const se::CommandBuffer::Command*> external_deps = {&ext_dep};
+
+  // Source no-op followed by a command that records a real command.
+  {
+    auto command_buffer = make_command_buffer();
+    std::vector<std::vector<const se::CommandBuffer::Command*>>
+        recorded_dependencies;
+    CommandSequence commands;
+    commands.Emplace<FakeCmd>();
+    auto second =
+        std::make_unique<DependencyRecordingCmd>(&recorded_dependencies);
+    const se::CommandBuffer::Command* second_recorded =
+        second->recorded_command();
+    commands.Append(std::move(second));
+
+    ASSERT_OK_AND_ASSIGN(
+        CommandExecutor executor,
+        CommandExecutor::Create(std::move(commands), kSerialize));
+    Command::RecordParams record_params{state_manager};
+    ASSERT_OK_AND_ASSIGN(
+        std::vector<const se::CommandBuffer::Command*> sinks,
+        executor.RecordCreate(execute_params, record_params,
+                              command_buffer.get(), external_deps));
+    ASSERT_EQ(recorded_dependencies.size(), 1);
+    EXPECT_THAT(recorded_dependencies[0], ::testing::ElementsAre(&ext_dep));
+    EXPECT_THAT(sinks, ::testing::ElementsAre(second_recorded));
+  }
+
+  // Single no-op sink forwards external dependencies.
+  {
+    auto command_buffer = make_command_buffer();
+    CommandSequence commands;
+    commands.Emplace<FakeCmd>();
+    ASSERT_OK_AND_ASSIGN(
+        CommandExecutor executor,
+        CommandExecutor::Create(std::move(commands), kSerialize));
+    Command::RecordParams record_params{state_manager};
+    ASSERT_OK_AND_ASSIGN(
+        std::vector<const se::CommandBuffer::Command*> sinks,
+        executor.RecordCreate(execute_params, record_params,
+                              command_buffer.get(), external_deps));
+    EXPECT_THAT(sinks, ::testing::ElementsAre(&ext_dep));
+  }
+
+  // Real command followed by a no-op sink forwards the real command.
+  {
+    auto command_buffer = make_command_buffer();
+    std::vector<std::vector<const se::CommandBuffer::Command*>>
+        recorded_dependencies;
+    CommandSequence commands;
+    auto first =
+        std::make_unique<DependencyRecordingCmd>(&recorded_dependencies);
+    const se::CommandBuffer::Command* first_recorded =
+        first->recorded_command();
+    commands.Append(std::move(first));
+    commands.Emplace<FakeCmd>();
+
+    ASSERT_OK_AND_ASSIGN(
+        CommandExecutor executor,
+        CommandExecutor::Create(std::move(commands), kSerialize));
+    Command::RecordParams record_params{state_manager};
+    ASSERT_OK_AND_ASSIGN(
+        std::vector<const se::CommandBuffer::Command*> sinks,
+        executor.RecordCreate(execute_params, record_params,
+                              command_buffer.get(), external_deps));
+    EXPECT_THAT(sinks, ::testing::ElementsAre(first_recorded));
+  }
+}
+
+TEST(CommandExecutorTest, NoOpCommandsDeduplicateDependencies) {
+  BufferAllocation alloc0(/*index=*/0, /*size=*/1024, /*color=*/0);
+  BufferAllocation alloc1(/*index=*/1, /*size=*/1024, /*color=*/0);
+  Shape shape = ShapeUtil::MakeShape(U8, {100});
+  auto slice0 = BufferAllocation::Slice(&alloc0, 0, 100);
+  auto slice1 = BufferAllocation::Slice(&alloc1, 0, 100);
+
+  BufferAllocations allocations({}, /*device_ordinal=*/0,
+                                /*memory_allocator=*/nullptr);
+  ServiceExecutableRunOptions run_options;
+  Thunk::ExecuteParams execute_params = Thunk::ExecuteParams::Create(
+      run_options, allocations, /*stream=*/nullptr,
+      /*command_buffer_trace_stream=*/nullptr,
+      /*collective_params=*/nullptr, /*collective_cliques=*/nullptr,
+      /*collective_memory=*/nullptr);
+  CommandStateManager state_manager;
+  auto make_command_buffer = [] {
+    auto cb = std::make_unique<::testing::NiceMock<se::MockCommandBuffer>>();
+    ON_CALL(*cb, state())
+        .WillByDefault(::testing::Return(se::CommandBuffer::State::kCreate));
+    ON_CALL(*cb, mode())
+        .WillByDefault(::testing::Return(se::CommandBuffer::Mode::kPrimary));
+    return cb;
+  };
+
+  FakeRecordedCommand ext_dep0;
+  FakeRecordedCommand ext_dep1;
+  std::vector<const se::CommandBuffer::Command*> external_deps = {&ext_dep0,
+                                                                  &ext_dep1};
+
+  // Parallel no-op sinks forwarding the same external dependencies deduplicate
+  // the returned sink list while preserving order.
+  {
+    auto command_buffer = make_command_buffer();
+    CommandSequence commands;
+    commands.Emplace<FakeCmd>(
+        Command::BufferUses{BufferUse::Write(slice0, shape)});
+    commands.Emplace<FakeCmd>(
+        Command::BufferUses{BufferUse::Write(slice1, shape)});
+    ASSERT_OK_AND_ASSIGN(
+        CommandExecutor executor,
+        CommandExecutor::Create(std::move(commands), kConcurrent));
+    Command::RecordParams record_params{state_manager};
+    ASSERT_OK_AND_ASSIGN(
+        std::vector<const se::CommandBuffer::Command*> sinks,
+        executor.RecordCreate(execute_params, record_params,
+                              command_buffer.get(), external_deps));
+    EXPECT_THAT(sinks, ::testing::ElementsAre(&ext_dep0, &ext_dep1));
+  }
+
+  // Parallel no-op predecessors converging on a downstream command deduplicate
+  // the resolved dependency list while preserving order.
+  {
+    auto command_buffer = make_command_buffer();
+    std::vector<std::vector<const se::CommandBuffer::Command*>>
+        recorded_dependencies;
+    CommandSequence commands;
+    commands.Emplace<FakeCmd>(
+        Command::BufferUses{BufferUse::Write(slice0, shape)});
+    commands.Emplace<FakeCmd>(
+        Command::BufferUses{BufferUse::Write(slice1, shape)});
+    auto downstream = std::make_unique<DependencyRecordingCmd>(
+        &recorded_dependencies,
+        Command::BufferUses{BufferUse::Read(slice0, shape),
+                            BufferUse::Read(slice1, shape)});
+    const se::CommandBuffer::Command* downstream_recorded =
+        downstream->recorded_command();
+    commands.Append(std::move(downstream));
+
+    ASSERT_OK_AND_ASSIGN(
+        CommandExecutor executor,
+        CommandExecutor::Create(std::move(commands), kConcurrent));
+    Command::RecordParams record_params{state_manager};
+    ASSERT_OK_AND_ASSIGN(
+        std::vector<const se::CommandBuffer::Command*> sinks,
+        executor.RecordCreate(execute_params, record_params,
+                              command_buffer.get(), external_deps));
+    ASSERT_EQ(recorded_dependencies.size(), 1);
+    EXPECT_THAT(recorded_dependencies[0],
+                ::testing::ElementsAre(&ext_dep0, &ext_dep1));
+    EXPECT_THAT(sinks, ::testing::ElementsAre(downstream_recorded));
+  }
 }
 
 class CommandExecutorUpdateTest : public ::testing::Test {
