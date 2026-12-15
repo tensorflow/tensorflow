@@ -80,7 +80,11 @@ cc_toolchain_config(
     coverage_link_flags = ["--coverage"],
     cpu = "local",
     # Include directories detected from local clang + ROCm includes
-    cxx_builtin_include_directories = _LOCAL_CLANG.include_directories,
+    cxx_builtin_include_directories = _LOCAL_CLANG.include_directories + [
+        "%package(@local_config_rocm//rocm)%/rocm_dist/lib/llvm/lib/clang/%{hipcc_resource_version}/include",
+        "%{hipcc_resource_dir}",
+        "%{hipcc_resource_dir_realpath}",
+    ],
     cxx_flags = ["-std=c++17"],
     dbg_compile_flags = ["-g"],
     host_compiler_path = "clang/bin/crosstool_wrapper_driver_is_not_gcc",
