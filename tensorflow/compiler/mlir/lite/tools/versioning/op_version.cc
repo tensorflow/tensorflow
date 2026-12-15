@@ -72,6 +72,10 @@ bool Needs16x8BiasTypeVersion(const OpSignature& op_sig,
 
 }  // namespace
 
+// A node can use several versioned features at once, and it needs the highest
+// version among them. Each case returns at its first matching rule, so a rule
+// must come before every rule with a lower version that can match the same
+// node; otherwise the lower version hides the higher one.
 int GetBuiltinOperatorVersion(const OpSignature& op_sig) {
   switch (op_sig.op) {
     case BuiltinOperator_CONV_2D: {
@@ -91,6 +95,13 @@ int GetBuiltinOperatorVersion(const OpSignature& op_sig) {
         }
       }
 
+      // If the op has signed int8 and int4 op_sig.inputs and op_sig.outputs,
+      // its version 7. A grouped convolution with int4 weights needs it too.
+      if (op_sig.inputs.at(0).type == kTfLiteInt8 &&
+          op_sig.inputs.at(1).type == kTfLiteInt4 &&
+          op_sig.outputs.at(0).type == kTfLiteInt8) {
+        return 7;
+      }
       if (op_sig.ext_options.conv_2d.is_grouped_convolution) {
         return 6;
       }
@@ -108,13 +119,6 @@ int GetBuiltinOperatorVersion(const OpSignature& op_sig) {
           op_sig.inputs.at(1).type == kTfLiteInt8 &&
           op_sig.outputs.at(0).type == kTfLiteInt8) {
         return 3;
-      }
-      // If the op has signed int8 and int4 op_sig.inputs and op_sig.outputs,
-      // its version 7.
-      if (op_sig.inputs.at(0).type == kTfLiteInt8 &&
-          op_sig.inputs.at(1).type == kTfLiteInt4 &&
-          op_sig.outputs.at(0).type == kTfLiteInt8) {
-        return 7;
       }
       // If the op is a signed int8 hybrid operation, we need to return
       // version 2 or 5 if per channel.
@@ -179,11 +183,14 @@ int GetBuiltinOperatorVersion(const OpSignature& op_sig) {
       if (op_sig.ext_options.embedding_lookup.is_blockwise_quantized) {
         return 6;
       }
+      // Int2 is checked before per-channel: a per-channel int2 table needs
+      // version 5.
+      if (op_sig.inputs.at(1).type == kTfLiteInt2) {
+        return 5;
+      }
       if (op_sig.inputs.at(1).type == kTfLiteInt4 ||
           op_sig.ext_options.embedding_lookup.is_per_channel_quantized) {
         return 4;
-      } else if (op_sig.inputs.at(1).type == kTfLiteInt2) {
-        return 5;
       }
       return 1;
     }
@@ -275,6 +282,23 @@ int GetBuiltinOperatorVersion(const OpSignature& op_sig) {
         }
       }
 
+      // If the op has signed int8 and int4 op_sig.inputs and op_sig.outputs,
+      // its version 10.
+      if (op_sig.inputs.at(0).type == kTfLiteInt8 &&
+          op_sig.inputs.at(1).type == kTfLiteInt4 &&
+          op_sig.outputs.at(0).type == kTfLiteInt8) {
+        return 10;
+      }
+
+      // A signed int8 hybrid operation is version 3, or 9 with the updated
+      // quantization scheme.
+      const bool is_hybrid = op_sig.inputs.at(0).type == kTfLiteFloat32 &&
+                             op_sig.inputs.at(1).type == kTfLiteInt8 &&
+                             op_sig.outputs.at(0).type == kTfLiteFloat32;
+      if (is_hybrid && fully_connected_params->asymmetric_quantize_inputs) {
+        return 9;
+      }
+
       // FullyConnected with sparse weight is supported at version 8.
       if (op_sig.ext_options.fully_connected.sparse_weight) {
         return 8;
@@ -306,23 +330,7 @@ int GetBuiltinOperatorVersion(const OpSignature& op_sig) {
         return 4;
       }
 
-      // If the op has signed int8 and int4 op_sig.inputs and op_sig.outputs,
-      // its version 7.
-      if (op_sig.inputs.at(0).type == kTfLiteInt8 &&
-          op_sig.inputs.at(1).type == kTfLiteInt4 &&
-          op_sig.outputs.at(0).type == kTfLiteInt8) {
-        return 10;
-      }
-
-      // If the op is a signed int8 hybrid operation, we need to return
-      // version 3.
-      if (op_sig.inputs.at(0).type == kTfLiteFloat32 &&
-          op_sig.inputs.at(1).type == kTfLiteInt8 &&
-          op_sig.outputs.at(0).type == kTfLiteFloat32) {
-        if (fully_connected_params->asymmetric_quantize_inputs) {
-          // This is to use the updated quantization scheme.
-          return 9;
-        }
+      if (is_hybrid) {
         return 3;
       }
       // For float and uint8 fixed point kernels, if the weight is

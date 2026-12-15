@@ -958,7 +958,15 @@ TEST(OpVersionTest, VersioningEmbeddingLookupTest) {
   EXPECT_EQ(GetBuiltinOperatorVersion(fake_op_sig), 4);
 
   fake_op_sig.inputs = CreateOpSignatureTensorSpecs(
+      std::vector<TfLiteType>{kTfLiteInt32, kTfLiteInt8});
+  fake_op_sig.ext_options.embedding_lookup.is_per_channel_quantized = true;
+  EXPECT_EQ(GetBuiltinOperatorVersion(fake_op_sig), 4);
+
+  // A per-channel int2 table needs version 5, the version that added int2.
+  fake_op_sig.inputs = CreateOpSignatureTensorSpecs(
       std::vector<TfLiteType>{kTfLiteInt32, kTfLiteInt2});
+  EXPECT_EQ(GetBuiltinOperatorVersion(fake_op_sig), 5);
+  fake_op_sig.ext_options.embedding_lookup.is_per_channel_quantized = false;
   EXPECT_EQ(GetBuiltinOperatorVersion(fake_op_sig), 5);
 
   // An N-D blockwise quantized table is version 6 regardless of its type.
@@ -973,6 +981,79 @@ TEST(OpVersionTest, VersioningEmbeddingLookupTest) {
     fake_op_sig.ext_options.embedding_lookup.is_blockwise_quantized = true;
     EXPECT_EQ(GetBuiltinOperatorVersion(fake_op_sig), 6);
   }
+}
+
+// A node that uses several versioned features needs the highest of their
+// versions.
+TEST(OpVersionTest, VersioningFullyConnectedCombinedFeaturesTest) {
+  TfLiteFullyConnectedParams fully_connected_params = {};
+  // Int8 activations with int4 weights are version 10, without a bias...
+  OpSignature fake_op_sig = {
+      .op = BuiltinOperator_FULLY_CONNECTED,
+      .inputs = CreateOpSignatureTensorSpecs(
+          std::vector<TfLiteType>{kTfLiteInt8, kTfLiteInt4}),
+      .outputs = CreateOpSignatureTensorSpecs(kTfLiteInt8),
+      .builtin_data = reinterpret_cast<void*>(&fully_connected_params),
+  };
+  EXPECT_EQ(GetBuiltinOperatorVersion(fake_op_sig), 10);
+  // ...with `keep_num_dims` (version 5)...
+  fake_op_sig.inputs = CreateOpSignatureTensorSpecs(
+      std::vector<TfLiteType>{kTfLiteInt8, kTfLiteInt4, kTfLiteInt32});
+  fully_connected_params.keep_num_dims = true;
+  EXPECT_EQ(GetBuiltinOperatorVersion(fake_op_sig), 10);
+  // ...and with sparse weights (version 8).
+  fully_connected_params.keep_num_dims = false;
+  fake_op_sig.ext_options.fully_connected.sparse_weight = true;
+  EXPECT_EQ(GetBuiltinOperatorVersion(fake_op_sig), 10);
+
+  // A hybrid op with asymmetric input quantization is version 9 in the same
+  // combinations.
+  fake_op_sig = {
+      .op = BuiltinOperator_FULLY_CONNECTED,
+      .inputs = CreateOpSignatureTensorSpecs(
+          std::vector<TfLiteType>{kTfLiteFloat32, kTfLiteInt8}),
+      .outputs = CreateOpSignatureTensorSpecs(kTfLiteFloat32),
+      .builtin_data = reinterpret_cast<void*>(&fully_connected_params),
+  };
+  fully_connected_params.asymmetric_quantize_inputs = true;
+  EXPECT_EQ(GetBuiltinOperatorVersion(fake_op_sig), 9);
+  fake_op_sig.inputs = CreateOpSignatureTensorSpecs(
+      std::vector<TfLiteType>{kTfLiteFloat32, kTfLiteInt8, kTfLiteFloat32});
+  fully_connected_params.keep_num_dims = true;
+  EXPECT_EQ(GetBuiltinOperatorVersion(fake_op_sig), 9);
+  fully_connected_params.keep_num_dims = false;
+  fake_op_sig.ext_options.fully_connected.sparse_weight = true;
+  EXPECT_EQ(GetBuiltinOperatorVersion(fake_op_sig), 9);
+
+  // Without asymmetric quantization, a hybrid op without a bias is version 6.
+  fully_connected_params.asymmetric_quantize_inputs = false;
+  fake_op_sig.ext_options.fully_connected.sparse_weight = false;
+  fake_op_sig.inputs = CreateOpSignatureTensorSpecs(
+      std::vector<TfLiteType>{kTfLiteFloat32, kTfLiteInt8});
+  EXPECT_EQ(GetBuiltinOperatorVersion(fake_op_sig), 6);
+}
+
+TEST(OpVersionTest, VersioningConv2DCombinedFeaturesTest) {
+  // A grouped convolution (version 6) with int4 weights (version 7).
+  OpSignature fake_op_sig = {
+      .op = BuiltinOperator_CONV_2D,
+      .inputs = CreateOpSignatureTensorSpecs(
+          std::vector<TfLiteType>{kTfLiteInt8, kTfLiteInt4}),
+      .outputs = CreateOpSignatureTensorSpecs(kTfLiteInt8),
+  };
+  fake_op_sig.ext_options.conv_2d.is_grouped_convolution = true;
+  EXPECT_EQ(GetBuiltinOperatorVersion(fake_op_sig), 7);
+
+  // A grouped per-channel hybrid convolution stays at version 6.
+  fake_op_sig = {
+      .op = BuiltinOperator_CONV_2D,
+      .inputs = CreateOpSignatureTensorSpecs(
+          std::vector<TfLiteType>{kTfLiteFloat32, kTfLiteInt8}),
+      .outputs = CreateOpSignatureTensorSpecs(kTfLiteFloat32),
+  };
+  fake_op_sig.ext_options.conv_2d.is_grouped_convolution = true;
+  fake_op_sig.ext_options.conv_2d.is_per_channel_quantized = true;
+  EXPECT_EQ(GetBuiltinOperatorVersion(fake_op_sig), 6);
 }
 
 TEST(OpVersionTest, VersioningDequantizeTest) {
