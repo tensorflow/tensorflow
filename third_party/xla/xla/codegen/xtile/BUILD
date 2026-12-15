@@ -146,6 +146,7 @@ cc_library(
         ":tiling_from_block_parameters",
         ":xtile_config_proto_cc",
         "//xla:shape_util",
+        "//xla:util",
         "//xla:xla_data_proto_cc",
         "//xla/codegen/tiling:tile",
         "//xla/codegen/tiling:tiled_hlo",

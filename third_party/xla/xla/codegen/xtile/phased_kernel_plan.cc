@@ -56,6 +56,7 @@ limitations under the License.
 #include "xla/service/hlo_module_config.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
+#include "xla/util.h"
 #include "xla/xla_data.pb.h"
 
 namespace xla::xtile {
@@ -287,6 +288,108 @@ void CollectBoundaryLeaves(const gpu::TiledHloRegion& region,
   }
 }
 
+// Finds the output dim whose tiles each read from a single GPU.
+// Example: 2 GPUs, out = f32[256,128] with 16x16 tiles reads
+// x = f32[2,128,128]. Rows 0-127 come from GPU 0 and rows 128-255 from GPU
+// 1, so tile row t reads GPU t / 8 -> returns dim 0.
+//  - Returns nullopt if no dim lines up like that.
+std::optional<int64_t> MatchLoadPeerDim(
+    const gpu::TiledHloInstruction& tiled_load, const Shape& root_shape,
+    absl::Span<const int64_t> root_tile, int32_t world_size) {
+  const SymbolicExpr offset0 = tiled_load.tile().dim_tiles()[0].offset;
+  llvm::DenseSet<VariableID> vars;
+  offset0.GetUsedVariables(vars);
+  if (vars.size() != 1) {
+    return std::nullopt;
+  }
+  const int64_t g = *vars.begin();
+  const int64_t rank = root_shape.dimensions().size();
+  // TODO(b/579307586): Handle outputs where only part of the dim comes from
+  // other GPUs. Example, 2 GPUs, tile 8:
+  //   out = f32[24]: rows 0-7 from GPU 0, rows 8-15 from GPU 1, rows 16-23
+  //   from a local input.
+  //   Tile 0 reads GPU 0, tile 1 reads GPU 1, tile 2 reads only local data.
+  // Every tile reads at most one GPU, but the check below assumes each GPU
+  // owns 24 / 2 = 12 rows. 12 isn't a multiple of 8, so the reader waits for
+  // all GPUs. One fix: take each GPU's row count from the @all_to_all (8
+  // here) instead of dividing the output size.
+  if (g < 0 || g >= rank || root_shape.dimensions(g) % world_size != 0 ||
+      (root_shape.dimensions(g) / world_size) % root_tile[g] != 0) {
+    return std::nullopt;
+  }
+  const int64_t inner_g =
+      (root_shape.dimensions(g) / world_size) / root_tile[g];
+  const SymbolicExpr dim_g = CreateDimExpr(g, tiled_load.tile().mlir_context());
+  return offset0 == dim_g.floorDiv(inner_g) ? std::make_optional(g)
+                                            : std::nullopt;
+}
+
+// Example: out reads x split by GPU on dim 0 -> out.peer_dim = 0 and its
+// edge waits for one GPU.
+//  - Sets peer_dim on node `id` and the wait kind on each incoming edge.
+void ClassifyIncomingEdges(const PeerOpGraph& graph, int32_t id,
+                           PeerOpTiling& tiling) {
+  const PeerOpNode& node = graph.nodes[id];
+  TiledPeerOpNode& tnode = tiling.nodes[id];
+  const Shape& shape = node.root->shape();
+  const bool is_store = node.sends();
+  if (is_store && graph.world_size > 1) {
+    tnode.peer_dim = 0;
+  }
+  std::optional<int64_t> shared_peer_dim;
+  bool all_edges_match = true;
+  for (size_t e : graph.incoming_edges[id]) {
+    std::optional<int64_t> edge_peer_dim;
+    for (const gpu::TiledHloInstruction* tl : tiling.edge_tiled_loads[e]) {
+      std::optional<int64_t> load_peer_dim =
+          MatchLoadPeerDim(*tl, shape, tnode.tile_sizes, graph.world_size);
+      if (!load_peer_dim.has_value() ||
+          (edge_peer_dim.has_value() && *edge_peer_dim != *load_peer_dim)) {
+        edge_peer_dim = std::nullopt;
+        break;
+      }
+      edge_peer_dim = *load_peer_dim;
+    }
+    if (edge_peer_dim.has_value() &&
+        (!is_store || tnode.peer_dim == edge_peer_dim)) {
+      tiling.edge_needs[e] = EdgePeerNeed::kOnePeer;
+      if (!shared_peer_dim.has_value()) {
+        shared_peer_dim = *edge_peer_dim;
+      }
+      all_edges_match &= (*shared_peer_dim == *edge_peer_dim);
+    } else {
+      tiling.edge_needs[e] = EdgePeerNeed::kAllPeers;
+      all_edges_match = false;
+    }
+  }
+  if (!is_store && all_edges_match && shared_peer_dim.has_value()) {
+    tnode.peer_dim = *shared_peer_dim;
+  } else if (!tnode.peer_dim.has_value()) {
+    for (size_t e : graph.incoming_edges[id]) {
+      tiling.edge_needs[e] = EdgePeerNeed::kAllPeers;
+    }
+  }
+}
+
+// Example: f32[256,128], tile {16,16}, peer_dim 0, 2 GPUs -> counts {8, 8}
+// per GPU, 128 tiles in total.
+void CountNodeTiles(const Shape& shape, int32_t world_size,
+                    TiledPeerOpNode& tnode) {
+  const int64_t rank = shape.dimensions().size();
+  tnode.dim_tile_counts.resize(rank);
+  int64_t per_group = 1;
+  for (int64_t d = 0; d < rank; ++d) {
+    const int64_t cnt =
+        (tnode.peer_dim == d)
+            ? shape.dimensions(d) / world_size / tnode.tile_sizes[d]
+            : CeilOfRatio(shape.dimensions(d), tnode.tile_sizes[d]);
+    tnode.dim_tile_counts[d] = cnt;
+    per_group *= cnt;
+  }
+  tnode.num_tiles =
+      tnode.peer_dim.has_value() ? world_size * per_group : per_group;
+}
+
 }  // namespace
 
 absl::StatusOr<PeerOpGraph> BuildPeerOpGraph(
@@ -356,7 +459,7 @@ absl::StatusOr<PeerOpTiling> TilePeerOpGraph(
     node_tile_sizes[graph.output_node_ids[i]] = output_tile_sizes[i];
   }
 
-  // Walk the nodes from last to first, so readers come before senders.
+  // 1. Walk the nodes from last to first, so readers come before senders.
   // For each node:
   //  - Tile it from its output back to the parameters and @all_to_all
   //    results it reads.
@@ -429,7 +532,16 @@ absl::StatusOr<PeerOpTiling> TilePeerOpGraph(
     tiling.nodes.push_back({.tile_sizes = std::move(node_tile_sizes[i]),
                             .tiled = *std::move(node_tiled[i])});
   }
+  tiling.edge_needs.assign(graph.edges.size(), EdgePeerNeed::kNone);
   tiling.edge_tiled_loads = std::move(edge_tiled_loads);
+
+  // 2. For each node, decide which output dim, if any, is cut by GPU, and
+  // what each reader waits for.
+  for (int32_t id = 0; id < static_cast<int32_t>(graph.nodes.size()); ++id) {
+    ClassifyIncomingEdges(graph, id, tiling);
+    CountNodeTiles(graph.nodes[id].root->shape(), graph.world_size,
+                   tiling.nodes[id]);
+  }
   return tiling;
 }
 
