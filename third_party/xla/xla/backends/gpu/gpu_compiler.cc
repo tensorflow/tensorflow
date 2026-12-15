@@ -1593,13 +1593,15 @@ absl::Status RunPostFusionPasses(
 
   pipeline.AddPass<CollectiveDomainAssigner>(gpu_topology);
 
+  // Runs before grouping so that the concatenate and slices of contiguous
+  // all-reduces stay outside of collectives groups.
+  pipeline.AddPass<AllReduceContiguous>();
+
   // Form async collective groups from collectives sharing a
   // `collective_group_key` frontend attribute; runs after the combiner so
   // combined collectives are grouped as a unit. Domain assignment runs first
   // so collectives from different communication domains are grouped separately.
   pipeline.AddPass<GroupCollectivesByKey>();
-
-  pipeline.AddPass<AllReduceContiguous>();
 
   int32_t blueconnect_num_devices_per_host =
       hlo_module->config()

@@ -13,11 +13,12 @@ IncludeCategories:
   - Regex:    '^<[a-z_]+>$'
     Priority: 2
     SortPriority: 2
-  # Priority 3: All other headers (no blank lines between them, sorted by SortPriority)
-  # gtest/gmock headers (angle brackets, but not standard headers)
+  # gtest/gmock headers sort with C system headers, matching Google-internal
+  # formatting, so headers don't move between OSS and internal formatting.
   - Regex:    '^<g(test|mock)/.*>$'
-    Priority: 3
-    SortPriority: 3
+    Priority: 1
+    SortPriority: 1
+  # Priority 3: All other headers (no blank lines between them, sorted by SortPriority)
   # absl headers
   - Regex:    '^"absl/.*"$'
     Priority: 3
@@ -46,10 +47,6 @@ IncludeCategories:
   - Regex:    '^"xla/.*"$'
     Priority: 3
     SortPriority: 100
-  # tsl headers (without xla/ prefix)
-  - Regex:    '^"tsl/.*"$'
-    Priority: 3
-    SortPriority: 101
   # triton headers
   - Regex:    '^"triton/.*"$'
     Priority: 3
