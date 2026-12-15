@@ -654,6 +654,131 @@ INSTANTIATE_TEST_SUITE_P(
     }),
     [](const auto& info) { return info.param.name; });
 
+struct ReduceTilingCase {
+  std::string name;
+  std::string hlo;
+  std::vector<int64_t> out_tile;
+  std::vector<int64_t> expected_send_tile;
+  std::vector<std::optional<int64_t>> expected_seq_tiles;
+};
+class ReducePeerOpTilingTest
+    : public PhasedKernelPlanTest,
+      public testing::WithParamInterface<ReduceTilingCase> {};
+
+TEST_P(ReducePeerOpTilingTest, PicksUnitTileOnlyWhenReducingGpuDim) {
+  const ReduceTilingCase& tc = GetParam();
+  ASSERT_OK_AND_ASSIGN(const HloFusionInstruction* fusion,
+                       ParseFusionBody(tc.hlo));
+  ASSERT_OK_AND_ASSIGN(PeerOpGraph graph, BuildPeerOpGraph(*fusion));
+  ASSERT_OK_AND_ASSIGN(PeerOpTiling tiling,
+                       TilePeerOpGraph(graph, {tc.out_tile},
+                                       kTestMaxTileElements, &mlir_context_));
+  EXPECT_THAT(tiling.nodes[0].tile_sizes,
+              ElementsAreArray(tc.expected_send_tile));
+  EXPECT_THAT(SequentialTileSizes(tiling),
+              ElementsAreArray(tc.expected_seq_tiles));
+}
+
+INSTANTIATE_TEST_SUITE_P(ReducePeerOpTilingTests, ReducePeerOpTilingTest,
+                         testing::ValuesIn<ReduceTilingCase>({
+                             {.name = "GpuDim",
+                              .hlo = PeerHlo(R"(
+           add {
+             a = f32[] parameter(0)
+             b = f32[] parameter(1)
+             ROOT s = f32[] add(a, b)
+           }
+           ENTRY f {
+             p0 = f32[256] parameter(0)
+             r = f32[4,64] reshape(p0)
+             ld = f32[4,64] custom-call(r), custom_call_target="%1$s", backend_config=%2$s
+             z = f32[] constant(0)
+             ROOT out = f32[64] reduce(ld, z), dimensions={0}, to_apply=add
+           })",
+                                             4),
+                              .out_tile = {16},
+                              .expected_send_tile = {1, 16},
+                              .expected_seq_tiles = {1}},
+                             {.name = "NonGpuDim",
+                              .hlo = PeerHlo(R"(
+           add {
+             a = f32[] parameter(0)
+             b = f32[] parameter(1)
+             ROOT s = f32[] add(a, b)
+           }
+           ENTRY f {
+             p0 = f32[128] parameter(0)
+             r = f32[2,64] reshape(p0)
+             x = f32[2,64] custom-call(r), custom_call_target="%1$s", backend_config=%2$s
+             z = f32[] constant(0)
+             ROOT out = f32[2] reduce(x, z), dimensions={1}, to_apply=add
+           })",
+                                             2),
+                              .out_tile = {1},
+                              .expected_send_tile = {1, 64},
+                              .expected_seq_tiles = {64}},
+                             {.name = "TransposedGpuDim",
+                              .hlo = PeerHlo(R"(
+           add {
+             a = f32[] parameter(0)
+             b = f32[] parameter(1)
+             ROOT s = f32[] add(a, b)
+           }
+           ENTRY f {
+             p0 = f32[256] parameter(0)
+             r = f32[4,64] reshape(p0)
+             x = f32[4,64] custom-call(r), custom_call_target="%1$s", backend_config=%2$s
+             t = f32[64,4] transpose(x), dimensions={1,0}
+             z = f32[] constant(0)
+             ROOT out = f32[64] reduce(t, z), dimensions={1}, to_apply=add
+           })",
+                                             4),
+                              .out_tile = {16},
+                              .expected_send_tile = {1, 16},
+                              .expected_seq_tiles = {1}},
+                             {.name = "GpuAndNonGpuDims",
+                              .hlo = PeerHlo(R"(
+           add {
+             a = f32[] parameter(0)
+             b = f32[] parameter(1)
+             ROOT s = f32[] add(a, b)
+           }
+           ENTRY f {
+             p0 = f32[4,8,16] parameter(0)
+             x = f32[4,8,16] custom-call(p0), custom_call_target="%1$s", backend_config=%2$s
+             z = f32[] constant(0)
+             ROOT out = f32[16] reduce(x, z), dimensions={0,1}, to_apply=add
+           })",
+                                             4),
+                              .out_tile = {8},
+                              .expected_send_tile = {1, 8, 8},
+                              .expected_seq_tiles = {1, 8}},
+                             {.name = "VariadicGpuDim",
+                              .hlo = PeerHlo(R"(
+           add2 {
+             a0 = f32[] parameter(0)
+             a1 = f32[] parameter(1)
+             b0 = f32[] parameter(2)
+             b1 = f32[] parameter(3)
+             sum0 = f32[] add(a0, b0)
+             sum1 = f32[] add(a1, b1)
+             ROOT t = (f32[], f32[]) tuple(sum0, sum1)
+           }
+           ENTRY f {
+             p0 = f32[256] parameter(0)
+             r = f32[4,64] reshape(p0)
+             ld = f32[4,64] custom-call(r), custom_call_target="%1$s", backend_config=%2$s
+             z = f32[] constant(0)
+             red = (f32[64], f32[64]) reduce(r, ld, z, z), dimensions={0}, to_apply=add2
+             ROOT out = f32[64] get-tuple-element(red), index=0
+           })",
+                                             4),
+                              .out_tile = {16},
+                              .expected_send_tile = {1, 16},
+                              .expected_seq_tiles = {1}},
+                         }),
+                         [](const auto& info) { return info.param.name; });
+
 struct InvalidTilingCase {
   std::string name;
   std::string hlo;
@@ -737,6 +862,24 @@ INSTANTIATE_TEST_SUITE_P(
                         2),
          .out_tiles = {{1, 2}},
          .err = "Conflicting tiles for"},
+        {.name = "UndefinedReduceIndexingMap",
+         .hlo = PeerHlo(R"(
+           add {
+             a = f32[] parameter(0)
+             b = f32[] parameter(1)
+             ROOT s = f32[] add(a, b)
+           }
+           ENTRY f {
+             p0 = f32[256] parameter(0)
+             r = f32[4,64] reshape(p0)
+             x = f32[4,64] custom-call(r), custom_call_target="%1$s", backend_config=%2$s
+             c = f32[4,64] custom-call(x), custom_call_target="opaque"
+             z = f32[] constant(0)
+             ROOT out = f32[64] reduce(c, z), dimensions={0}, to_apply=add
+           })",
+                        4),
+         .out_tiles = {{16}},
+         .err = "Undefined indexing map"},
     }),
     [](const auto& info) { return info.param.name; });
 

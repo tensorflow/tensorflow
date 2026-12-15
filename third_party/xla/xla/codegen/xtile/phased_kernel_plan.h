@@ -142,6 +142,7 @@ struct PeerOpTiling {
 //    exceed `max_tile_elements`.
 //  - A send node gets the tile its reader loads from the @all_to_all. Dim 0
 //    of that tile is the GPU dim and must be 1.
+//  - A reduce over the GPU dim of an @all_to_all gets tile size 1 on that dim.
 //  - `mlir_context` and the HLO ops inside `graph` must outlive the returned
 //    PeerOpTiling.
 // Example: 2 GPUs, out = f32[256,128] with 16x16 tiles reads

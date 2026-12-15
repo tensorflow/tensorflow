@@ -42,6 +42,11 @@ limitations under the License.
 #include "xla/codegen/xtile/peer_ops.h"
 #include "xla/codegen/xtile/tiling_from_block_parameters.h"
 #include "xla/codegen/xtile/xtile_config.pb.h"
+#include "xla/hlo/analysis/indexing_analysis.h"
+#include "xla/hlo/analysis/indexing_map.h"
+#include "xla/hlo/analysis/symbolic_expr.h"
+#include "xla/hlo/analysis/symbolic_map.h"
+#include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
@@ -166,12 +171,60 @@ void AddIncomingEdges(
   graph.num_stages = std::max(graph.num_stages, node.stage + 1);
 }
 
+// Returns true if `reduce` reduces over dim 0 (the GPU dim) of an @all_to_all
+// result. Example: x = f32[4,64] from 4 GPUs: reduce over dimensions={0} ->
+// true, dimensions={1} -> false.
+//  - `input_dim` is the reduced dim of the reduce's input.
+//  - `bounds` are the fusion's boundary @all_to_all ops in deterministic order.
+//  - Fails if the link from `reduce` back to an @all_to_all in `bounds` can't
+//    be computed.
+absl::StatusOr<bool> ReducesAllToAllPeerDim(
+    const HloFusionAdaptor& adaptor, const HloReduceInstruction& reduce,
+    int64_t input_dim, absl::Span<const HloInstruction* const> bounds,
+    mlir::MLIRContext* mlir_context) {
+  if (bounds.empty()) {
+    return false;
+  }
+  for (const HloInstruction* input : reduce.inputs()) {
+    GroupedByOpIndexing grouped = ComputeGroupedOutputToInputIndexing(
+        adaptor, HloInstructionAdaptor(*input, &adaptor), mlir_context);
+    bool reduces_peer = false;
+    for (const HloInstruction* exchange : bounds) {
+      auto it = grouped.find(exchange);
+      if (it == grouped.end()) {
+        continue;
+      }
+      const OperandIndexingSet& maps = it->second;
+      if (absl::c_any_of(maps, [](const OperandIndexing& idx) {
+            return idx.IsUndefined();
+          })) {
+        return absl::InvalidArgumentError(
+            absl::StrCat("Undefined indexing map between ", reduce.name(),
+                         " and ", exchange->name()));
+      }
+      reduces_peer =
+          reduces_peer ||
+          absl::c_any_of(maps, [input_dim](const OperandIndexing& idx) {
+            return idx.map().GetSymbolicMap().GetResult(0).IsFunctionOfVariable(
+                input_dim);
+          });
+    }
+    if (reduces_peer) {
+      return true;
+    }
+  }
+  return false;
+}
+
 // Tiles one node, from `root` back to what it reads.
 //  - Stops at the @all_to_all results in `bounds`; fusion parameters are
 //    reached as usual.
 //  - `tile` is the output tile; sizes are rounded up to a power of two.
+//  - A reduce that reduces over the GPU dim of an @all_to_all gets tile
+//    size 1 on that dim.
 // Example: tile {16, 16} on f32[256,128] -> 16x16 tiles of `root` and of
-// everything it reads.
+// everything it reads; reduce-scatter on 4 GPUs reading f32[4,64] -> loop
+// reduces 4 rows one at a time.
 absl::StatusOr<gpu::TiledHloComputation> TilePeerSubgraph(
     const HloInstruction* root, absl::Span<const HloInstruction* const> bounds,
     absl::Span<const int64_t> tile, mlir::MLIRContext* mlir_context) {
@@ -185,6 +238,26 @@ absl::StatusOr<gpu::TiledHloComputation> TilePeerSubgraph(
       llvm::SmallVector<int64_t> sizes,
       GetTilingSpaceConcreteSizes(
           *space, params, /*enable_same_shape_multi_output_fusion=*/false));
+  size_t idx = 0;
+  for (const gpu::TilingSpace::DimensionInfo& dim : space->dimensions()) {
+    if (dim.type == gpu::TilingSpace::DimensionSemantics::kReplica) {
+      continue;
+    }
+    if (dim.type == gpu::TilingSpace::DimensionSemantics::kSequential &&
+        dim.hlo->opcode() == HloOpcode::kReduce) {
+      const auto* reduce = Cast<HloReduceInstruction>(dim.hlo);
+      const int64_t out_rank = GetOutputShape(dim.hlo, 0).dimensions().size();
+      const int64_t red_idx = dim.dim_position - out_rank;
+      ABSL_ASSIGN_OR_RETURN(const bool reduces_peer,
+                       ReducesAllToAllPeerDim(*adaptor, *reduce,
+                                              reduce->dimensions()[red_idx],
+                                              bounds, mlir_context));
+      if (reduces_peer) {
+        sizes[idx] = 1;
+      }
+    }
+    ++idx;
+  }
   // A loop dim can have size 0 (e.g. a reduce over f32[2,0]);
   // GetPaddedTileSizes turns 0 into 1. The caller already checked `tile` with
   // GetCheckedPaddedTileSizes.
