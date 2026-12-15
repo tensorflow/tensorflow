@@ -2791,6 +2791,14 @@ func.func @fully_connected_with_int64_num_elements(%arg0: tensor<2048x128xf32>, 
 
 // -----
 
+// 16x8 quantization: int16 activations and int8 weights with an int64 bias.
+func.func @fully_connected_int16_with_int64_bias(%arg0: tensor<1x37x!quant.uniform<i16:f32, 0.1>>, %arg1: tensor<40x37x!quant.uniform<i8:f32, 0.1>>, %arg2: tensor<40xi64>) -> tensor<1x40x!quant.uniform<i16:f32, 0.1>> {
+  %0 = "tfl.fully_connected"(%arg0, %arg1, %arg2) {fused_activation_function = "NONE", keep_num_dims = false, weights_format = "DEFAULT"} : (tensor<1x37x!quant.uniform<i16:f32, 0.1>>, tensor<40x37x!quant.uniform<i8:f32, 0.1>>, tensor<40xi64>) -> tensor<1x40x!quant.uniform<i16:f32, 0.1>>
+  func.return %0 : tensor<1x40x!quant.uniform<i16:f32, 0.1>>
+}
+
+// -----
+
 func.func @fully_connected_no_bias(%arg0: tensor<2x2x10xf32>, %arg1: tensor<40x40xf32>, %arg2: none) -> tensor<1x40xf32> {
   %0 = "tfl.fully_connected"(%arg0, %arg1, %arg2) {fused_activation_function = "NONE", keep_num_dims = false, weights_format = "DEFAULT"} : (tensor<2x2x10xf32>, tensor<40x40xf32>, none) -> tensor<1x40xf32>
   func.return %0 : tensor<1x40xf32>
