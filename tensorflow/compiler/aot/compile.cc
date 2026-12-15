@@ -52,6 +52,7 @@ limitations under the License.
 #include "xla/tsl/platform/statusor.h"
 #include "xla/util.h"
 #include "xla/util/embedded_constant_buffers.h"
+#include "xla/xla.pb.h"
 #include "xla/xla_data.pb.h"
 #include "tensorflow/core/framework/graph.pb.h"
 #include "tensorflow/core/lib/core/errors.h"
@@ -199,6 +200,12 @@ absl::Status CompileGraph(GraphDef graph_def, const tf2xla::Config& config,
       flags.target_triple, flags.target_cpu, flags.target_features,
       flags.entry_point,
       xla::cpu::CpuAotCompilationOptions::RelocationModel::BigPic);
+
+  // tfcompile codegen executes thunks sequentially with no ThunkExecutor, so
+  // any non-memory-optimized schedule wastes temp memory for no runtime
+  // benefit.
+  aot_opts.mutable_debug_options()->set_xla_cpu_scheduler_type(
+      xla::DebugOptions::CPU_SCHEDULER_TYPE_MEMORY_OPTIMIZED);
 
   if (flags.sanitize_dataflow) {
     aot_opts.set_sanitize_dataflow(flags.sanitize_dataflow);
