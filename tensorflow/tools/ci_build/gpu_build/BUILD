@@ -17,6 +17,10 @@
 # TensorFlow is a computational framework, primarily for use in machine
 # learning applications.
 
+# copybara:comment_begin(oss-only)
+load("@rules_ml_toolchain//cc/libcxx:libcxx_wrapper.bzl", "libcxx_wrapper")
+# copybara:comment_end
+
 load("@rules_shell//shell:sh_binary.bzl", "sh_binary")
 
 package(
@@ -24,10 +28,24 @@ package(
     licenses = ["notice"],
 )
 
+# copybara:comment_begin(oss-only)
 sh_binary(
-    name = "parallel_gpu_execute",
+    name = "parallel_gpu_execute_bin",
     srcs = ["parallel_gpu_execute.sh"],
 )
+
+libcxx_wrapper(
+    name = "parallel_gpu_execute",
+    run_under = ":parallel_gpu_execute_bin",
+    tags = [],
+    visibility = ["//visibility:public"],
+)
+# copybara:comment_end_and_uncomment_begin
+# sh_binary(
+# name = "parallel_gpu_execute",
+# srcs = ["parallel_gpu_execute.sh"],
+# )
+# copybara:uncomment_end
 
 filegroup(
     name = "all_files",
