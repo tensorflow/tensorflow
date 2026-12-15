@@ -261,6 +261,53 @@ static void BM_Atan(benchmark::State& state, const HloBenchmarkOptions& options,
                            options));
 }
 
+static void BM_Pow(benchmark::State& state, const HloBenchmarkOptions& options,
+                   PrimitiveType type) {
+  int64_t d0 = state.range(0);
+  std::string type_name = absl::AsciiStrToLower(PrimitiveType_Name(type));
+
+  absl::string_view hlo = R"(
+    HloModule pow_$type_$d0
+
+    ENTRY e {
+      p0 = $type[1,2,1,$d0,256] parameter(0)
+      p1 = $type[1,2,1,$d0,256] parameter(1)
+      ROOT root = $type[1,2,1,$d0,256] power(p0, p1)
+    }
+  )";
+
+  std::minstd_rand0 engine;
+  auto shape = ShapeUtil::MakeShape(type, {1, 2, 1, d0, 256});
+
+  auto make_random = [&](double mean,
+                         double stddev) -> absl::StatusOr<Literal> {
+    switch (type) {
+      case F32:
+        return LiteralUtil::CreateRandomLiteral<F32>(
+            shape, &engine, static_cast<float>(mean),
+            static_cast<float>(stddev));
+      case BF16:
+        return LiteralUtil::CreateRandomLiteral<BF16>(
+            shape, &engine, static_cast<float>(mean),
+            static_cast<float>(stddev));
+      case F64:
+        return LiteralUtil::CreateRandomLiteral<F64>(shape, &engine, mean,
+                                                     stddev);
+      default:
+        return absl::InvalidArgumentError(
+            absl::StrCat("Unsupported type: ", PrimitiveType_Name(type)));
+    }
+  };
+
+  ASSERT_OK_AND_ASSIGN(Literal p0, make_random(2.0, 0.25));
+  ASSERT_OK_AND_ASSIGN(Literal p1, make_random(1.5, 0.5));
+
+  std::vector<const Literal*> args = {&p0, &p1};
+  CHECK_OK(RunHloBenchmark(state, hlo, args,
+                           {{"$d0", absl::StrCat(d0)}, {"$type", type_name}},
+                           options));
+}
+
 // Registers `fn` in JIT and AOT modes for all benchmarked sizes.
 template <typename Func, typename... Args>
 static void RegisterWithSizes(absl::string_view name, Func&& fn,
@@ -315,6 +362,7 @@ static void RegisterUnaryOpBenchmarks(PrimitiveType type) {
                       op.opcode);
   }
   RegisterWithSizes(absl::StrCat("BM_Atan", type_name), BM_Atan, type);
+  RegisterWithSizes(absl::StrCat("BM_Pow", type_name), BM_Pow, type);
 }
 
 // This file is built into several targets (see BUILD), each registering the
