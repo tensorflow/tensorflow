@@ -507,7 +507,6 @@ tf_cc_test(
     deps = [
         ":scale_and_translate_op",
         "@com_google_benchmark//:benchmark",
-        "@tsl//tsl/platform:test_benchmark",
         "@xla//xla/tsl/platform:test_main",
     ] + IMAGE_TEST_DEPS,
 )
@@ -530,6 +529,8 @@ tf_cuda_cc_test(
     srcs = ["resize_op_benchmark_test.cc"],
     deps = [
         ":image",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_benchmark//:benchmark",
     ] + IMAGE_TEST_DEPS,
 )
 
