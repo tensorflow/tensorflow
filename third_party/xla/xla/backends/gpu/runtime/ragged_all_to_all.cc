@@ -58,16 +58,19 @@ absl::StatusOr<RaggedAllToAllLaunchParams> ComputeRaggedAllToAllLaunchParams(
     PrimitiveType element_type, int64_t num_outputs,
     int64_t num_updates_per_output, int64_t num_input_rows,
     int64_t num_row_elements) {
-  static constexpr size_t kThreads = 128;
+  constexpr int kThreads = se::gpu::kRaggedAllToAllThreadsPerBlock;
 
   int64_t num_vectorized_row_elements = num_row_elements;
   int64_t vector_size_bytes = xla::primitive_util::ByteWidth(element_type);
-  while (num_vectorized_row_elements % 2 == 0 && vector_size_bytes < 8) {
+  // XLA GPU buffers are at least 16-byte aligned. Choose the widest vector
+  // that preserves alignment at every row offset.
+  while (num_vectorized_row_elements % 2 == 0 && vector_size_bytes < 16) {
     num_vectorized_row_elements /= 2;
     vector_size_bytes *= 2;
   }
   if (vector_size_bytes != 1 && vector_size_bytes != 2 &&
-      vector_size_bytes != 4 && vector_size_bytes != 8) {
+      vector_size_bytes != 4 && vector_size_bytes != 8 &&
+      vector_size_bytes != 16) {
     return absl::InvalidArgumentError(absl::StrCat(
         "Unsupported element type: ",
         primitive_util::LowercasePrimitiveTypeName(element_type),
@@ -133,6 +136,8 @@ auto WithVectorSize(int64_t vector_size_bytes, Fn&& fn)
       return fn(std::integral_constant<int64_t, 4>{});
     case 8:
       return fn(std::integral_constant<int64_t, 8>{});
+    case 16:
+      return fn(std::integral_constant<int64_t, 16>{});
     default:
       return absl::InternalError("Unreachable vector_size_bytes");
   }

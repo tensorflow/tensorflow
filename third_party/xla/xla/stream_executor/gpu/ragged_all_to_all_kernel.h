@@ -28,6 +28,8 @@ limitations under the License.
 
 namespace stream_executor::gpu {
 inline constexpr int64_t kMaxNumRaggedAllToAllOutputPtrs = 8;
+// Shared by the striped copy launch and both kernel launch bounds.
+inline constexpr int kRaggedAllToAllThreadsPerBlock = 256;
 
 using RaggedAllToAllOutputPtrs =
     std::array<void*, kMaxNumRaggedAllToAllOutputPtrs>;
