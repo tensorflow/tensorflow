@@ -30,7 +30,6 @@ string_flag(
     build_setting_default = "system",
     values = [
         "hermetic",
-        "multiple",
         "system",
         "link_only",
     ],
@@ -40,13 +39,6 @@ config_setting(
     name = "build_hermetic",
     flag_values = {
         ":rocm_path_type": "hermetic",
-    },
-)
-
-config_setting(
-    name = "multiple_rocm_paths",
-    flag_values = {
-        ":rocm_path_type": "multiple",
     },
 )
 
@@ -169,19 +161,16 @@ _ROCM_STAGED_RPATHS = [
     "-Wl,-rpath,{}/lib".format(_ROCM.rocm_execroot_path),
 ]
 
-# The original installations behind TF_ROCM_MULTIPLE_PATHS, which the staged
+# Extra rpaths from TF_ROCM_CUSTOM_RPATHS, e.g. host directories that the staged
 # tree only symlinks to. Empty unless that variable was set.
-_ROCM_HOST_LIB_RPATHS = [
-    "-Wl,-rpath={}".format(_ROCM.rocm_lib_paths),
-] if _ROCM.rocm_lib_paths else []
+_ROCM_CUSTOM_RPATHS = ["-Wl,-rpath," + path for path in _ROCM.rocm_custom_rpaths]
 
 cc_library(
     name = "rocm_rpath",
     linkopts = select({
-        ":build_hermetic": _ROCM_STAGED_RPATHS,
+        ":build_hermetic": _ROCM_STAGED_RPATHS + _ROCM_CUSTOM_RPATHS,
         ":link_only": [],
-        ":multiple_rocm_paths": _ROCM_STAGED_RPATHS + _ROCM_HOST_LIB_RPATHS,
-        "//conditions:default": _ROCM_STAGED_RPATHS + ["-Wl,-rpath,/opt/rocm/lib"],
+        "//conditions:default": _ROCM_STAGED_RPATHS + _ROCM_CUSTOM_RPATHS + ["-Wl,-rpath,/opt/rocm/lib"],
     }),
     visibility = ["//visibility:public"],
     tags = [
@@ -648,9 +637,6 @@ filegroup(
 # that link a sysdeps library directly (see :drm, :drm_amdgpu, :numa). As with
 # /opt/rocm/lib in :rocm_rpath, the /opt/rocm entry lets binaries run outside
 # runfiles against a local TheRock install; it is skipped on classic ROCm.
-# Also rocm_path_type=multiple is not rooted at /opt/rocm, so that flag embeds the
-# host directories from TF_ROCM_MULTIPLE_PATHS and TF_ROCM_SYSDEPS_PATHS
-# instead of /opt/rocm/lib/rocm_sysdeps/lib.
 cc_library(
     name = "system_libs",
     data = [":system_libs_data"],
@@ -659,9 +645,6 @@ cc_library(
         ":build_hermetic": [
             "-Wl,-rpath,{}/lib/rocm_sysdeps/lib".format(_ROCM.rocm_runfiles_path),
         ],
-        ":multiple_rocm_paths": [
-            "-Wl,-rpath,{}/lib/rocm_sysdeps/lib".format(_ROCM.rocm_runfiles_path),
-        ] + _ROCM_HOST_LIB_RPATHS,
         "//conditions:default": [
             "-Wl,-rpath,{}/lib/rocm_sysdeps/lib".format(_ROCM.rocm_runfiles_path),
             "-Wl,-rpath,/opt/rocm/lib/rocm_sysdeps/lib",
@@ -676,7 +659,7 @@ cc_library(
 # System libraries needed by consumers like MORI's libhsakmt.a (drm/numa
 # symbols), exposed as real link targets (not just runtime data). Link the
 # copy under lib/rocm_sysdeps/lib when the glob finds it (TheRock 7.10+, or
-# any older tree staged from TF_ROCM_SYSDEPS_PATHS). When that glob is empty,
+# any older tree that stages them). When that glob is empty,
 # pass -ldrm / -ldrm_amdgpu / -lnuma through to the host linker.
 _DRM_LIBS = glob(
     [rocm_path("lib/rocm_sysdeps/lib/libdrm.so")],
