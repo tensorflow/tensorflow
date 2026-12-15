@@ -53,6 +53,7 @@ limitations under the License.
 #include "tensorflow/compiler/mlir/tensorflow/utils/string_util.h"
 #include "tensorflow/compiler/mlir/tf2xla/transforms/passes.h"
 #include "tensorflow/compiler/tf2xla/xla_op_registry.h"
+#include "tensorflow/core/framework/kernel_def.pb.h"
 #include "tensorflow/core/lib/monitoring/gauge.h"
 
 namespace tensorflow {

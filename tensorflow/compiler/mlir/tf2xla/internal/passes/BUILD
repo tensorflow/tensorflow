@@ -319,6 +319,7 @@ cc_library(
         "//tensorflow/compiler/tf2xla/kernels:xla_ops",  # buildcleaner: keep
         "//tensorflow/core:framework",
         "//tensorflow/core:lib",
+        "//tensorflow/core:protos_all_cc",
         "@com_google_absl//absl/log",
         "@com_google_absl//absl/strings",
         "@llvm-project//llvm:Support",
