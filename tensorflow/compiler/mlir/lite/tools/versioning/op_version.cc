@@ -14,6 +14,7 @@ limitations under the License.
 ==============================================================================*/
 #include "tensorflow/compiler/mlir/lite/tools/versioning/op_version.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <vector>
@@ -51,6 +52,24 @@ bool IsFloat8Type(TfLiteType type) {
   return type == kTfLiteFloat8E4M3FN || type == kTfLiteFloat8E5M2;
 }
 
+// Returns whether a 16x8 node (int16 activations, int8 weights) needs the
+// version that introduced `quantized_bias_type`. The option parsers turn the
+// schema default of the option (FLOAT32) into kTfLiteFloat32, which the kernels
+// read as "not set", so only an explicit bias type counts. An int32 bias tensor
+// counts as well: the 16x8 kernels took only an int64 bias until TF 2.10, and
+// earlier runtimes rejected an int32 bias or, for FULLY_CONNECTED, read it as
+// int64. No version marked that change; the option's version documents it.
+bool Needs16x8BiasTypeVersion(const OpSignature& op_sig,
+                              TfLiteType quantized_bias_type,
+                              size_t bias_index) {
+  if (quantized_bias_type != kTfLiteNoType &&
+      quantized_bias_type != kTfLiteFloat32) {
+    return true;
+  }
+  return op_sig.inputs.size() > bias_index &&
+         op_sig.inputs.at(bias_index).type == kTfLiteInt32;
+}
+
 }  // namespace
 
 int GetBuiltinOperatorVersion(const OpSignature& op_sig) {
@@ -59,11 +78,15 @@ int GetBuiltinOperatorVersion(const OpSignature& op_sig) {
       if (op_sig.inputs.at(0).type == kTfLiteInt16 &&
           op_sig.inputs.at(1).type == kTfLiteInt8 &&
           op_sig.outputs.at(0).type == kTfLiteInt16) {
-        // `quantized_bias_type` is supported at version 8.
+        // `quantized_bias_type` is supported at version 8. A caller that
+        // passes no options (no `builtin_data`) leaves it unset.
         auto conv_params =
             reinterpret_cast<TfLiteConvParams*>(op_sig.builtin_data);
-        TFLITE_DCHECK(conv_params != nullptr);
-        if (conv_params->quantized_bias_type) {
+        const TfLiteType quantized_bias_type =
+            conv_params != nullptr ? conv_params->quantized_bias_type
+                                   : kTfLiteNoType;
+        if (Needs16x8BiasTypeVersion(op_sig, quantized_bias_type,
+                                     /*bias_index=*/2)) {
           return 8;
         }
       }
@@ -71,11 +94,11 @@ int GetBuiltinOperatorVersion(const OpSignature& op_sig) {
       if (op_sig.ext_options.conv_2d.is_grouped_convolution) {
         return 6;
       }
-      // If the op has signed int16 op_sig.inputs and op_sig.outputs, its
-      // version 4.
+      // If the op has signed int16 activations and signed int8 weights (16x8
+      // quantization), its version 4.
       if (op_sig.inputs.at(0).type == kTfLiteInt16 &&
-          op_sig.inputs.at(1).type == kTfLiteInt16 &&
-          op_sig.outputs.at(1).type == kTfLiteInt16) {
+          op_sig.inputs.at(1).type == kTfLiteInt8 &&
+          op_sig.outputs.at(0).type == kTfLiteInt16) {
         return 4;
       }
 
@@ -106,10 +129,11 @@ int GetBuiltinOperatorVersion(const OpSignature& op_sig) {
       return 1;
     }
     case BuiltinOperator_DEPTHWISE_CONV_2D: {
-      // If the op accepts int16, we return version 5.
+      // If the op has signed int16 activations and signed int8 weights (16x8
+      // quantization), we return version 5.
       if (op_sig.inputs.at(0).type == kTfLiteInt16 &&
-          op_sig.inputs.at(1).type == kTfLiteInt16 &&
-          op_sig.outputs.at(1).type == kTfLiteInt16) {
+          op_sig.inputs.at(1).type == kTfLiteInt8 &&
+          op_sig.outputs.at(0).type == kTfLiteInt16) {
         return 5;
       }
 
@@ -184,9 +208,14 @@ int GetBuiltinOperatorVersion(const OpSignature& op_sig) {
       // | Quantized Int8  |                  4 |                        4 |
       // +-----------------+--------------------+--------------------------+
 
-      auto fully_connected_params =
-          reinterpret_cast<TfLiteFullyConnectedParams*>(op_sig.builtin_data);
-      TFLITE_DCHECK(fully_connected_params != nullptr);
+      // A caller that passes no options (no `builtin_data`) leaves all of
+      // them unset.
+      const TfLiteFullyConnectedParams unset_params = {};
+      const auto* fully_connected_params =
+          op_sig.builtin_data != nullptr
+              ? reinterpret_cast<const TfLiteFullyConnectedParams*>(
+                    op_sig.builtin_data)
+              : &unset_params;
 
       // Static range quantized int8 input with float32 or float16 output
       // requires version 18 (including blockwise weights).
@@ -239,7 +268,9 @@ int GetBuiltinOperatorVersion(const OpSignature& op_sig) {
           op_sig.inputs.at(1).type == kTfLiteInt8 &&
           op_sig.outputs.at(0).type == kTfLiteInt16) {
         // `quantized_bias_type` is supported at version 11.
-        if (fully_connected_params->quantized_bias_type) {
+        if (Needs16x8BiasTypeVersion(
+                op_sig, fully_connected_params->quantized_bias_type,
+                /*bias_index=*/2)) {
           return 11;
         }
       }
@@ -249,9 +280,12 @@ int GetBuiltinOperatorVersion(const OpSignature& op_sig) {
         return 8;
       }
 
-      // Int16 fully fixed point kernel is at version 7.
+      // Int16 fully fixed point kernel is at version 7: int16 activations
+      // with int8 weights (16x8 quantization). Int16 weights also report
+      // version 7, although the kernel only runs them since March 2026.
       if (op_sig.inputs.at(0).type == kTfLiteInt16 &&
-          op_sig.inputs.at(1).type == kTfLiteInt16 &&
+          (op_sig.inputs.at(1).type == kTfLiteInt8 ||
+           op_sig.inputs.at(1).type == kTfLiteInt16) &&
           op_sig.outputs.at(0).type == kTfLiteInt16) {
         return 7;
       }
@@ -453,12 +487,22 @@ int GetBuiltinOperatorVersion(const OpSignature& op_sig) {
     case BuiltinOperator_TRANSPOSE_CONV: {
       auto transpose_conv_params =
           reinterpret_cast<TfLiteTransposeConvParams*>(op_sig.builtin_data);
-      if (op_sig.inputs.at(0).type == kTfLiteInt16 &&
-          op_sig.inputs.at(1).type == kTfLiteInt8 &&
-          op_sig.outputs.at(0).type == kTfLiteInt16) {
-        // `quantized_bias_type` is supported at version 5.
-        TFLITE_DCHECK(transpose_conv_params != nullptr);
-        if (transpose_conv_params->quantized_bias_type) {
+      // The inputs are the output shape, the weights, the activations and an
+      // optional bias, in that order.
+      const bool is_16x8 = op_sig.inputs.size() > 2 &&
+                           op_sig.inputs.at(2).type == kTfLiteInt16 &&
+                           op_sig.inputs.at(1).type == kTfLiteInt8 &&
+                           !op_sig.outputs.empty() &&
+                           op_sig.outputs.at(0).type == kTfLiteInt16;
+      if (is_16x8) {
+        // `quantized_bias_type` is supported at version 5. A caller that
+        // passes no options (no `builtin_data`) leaves it unset.
+        const TfLiteType quantized_bias_type =
+            transpose_conv_params != nullptr
+                ? transpose_conv_params->quantized_bias_type
+                : kTfLiteNoType;
+        if (Needs16x8BiasTypeVersion(op_sig, quantized_bias_type,
+                                     /*bias_index=*/3)) {
           return 5;
         }
       }
@@ -471,6 +515,11 @@ int GetBuiltinOperatorVersion(const OpSignature& op_sig) {
 
       if (op_sig.inputs.size() == 4 &&
           op_sig.inputs.at(3).type != kTfLiteNoType) {
+        return 3;
+      }
+      // Int16 activations with int8 weights (16x8 quantization) first ran in
+      // the release that registered version 3.
+      if (is_16x8) {
         return 3;
       }
       // If the op takes int8 input, it is version 2.
