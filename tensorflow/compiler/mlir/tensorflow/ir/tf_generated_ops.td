@@ -21486,7 +21486,9 @@ either be empty or have the same number of elements as `keys`.}]>:$alternate_key
     StrAttr:$file_path,
     DefaultValuedOptionalAttr<BoolAttr, "false">:$write_vector_predictions,
     DefaultValuedOptionalAttr<F32Attr, "1.0f">:$sample_rate,
-    DefaultValuedOptionalAttr<StrAttr, "\"\"">:$date
+    DefaultValuedOptionalAttr<StrAttr, "\"\"">:$date,
+    DefaultValuedOptionalAttr<I64Attr, "1">:$num_writers,
+    DefaultValuedOptionalAttr<StrAttr, "\"\"">:$compression_spec
   );
 
   let results = (outs);
