@@ -879,6 +879,11 @@ absl::Status RunOptimizationPasses(
   // would do.
   pipeline.AddPass<PermutationSortExpander>();
 
+  // TODO(phawkins): replace QR and Eigh decompositions with calls to
+  // cuSOLVER.
+  pipeline.AddPass<QrExpander>();
+  pipeline.AddPass<EighExpander>();
+
   if (debug_options.xla_gpu_enable_cub_radix_sort()) {
     pipeline.AddPass<SortRewriter>(gpu_target_config.device_description,
                                    is_deviceless, is_early_exit_with_layouts);
@@ -910,11 +915,6 @@ absl::Status RunOptimizationPasses(
   }
   // Scatters unsupported on XLA:GPU are eliminated.
   pipeline.AddPass<GpuScatterExpander>();
-
-  // TODO(phawkins): replace QR and Eigh decompositions with calls to
-  // cuSOLVER.
-  pipeline.AddPass<QrExpander>();
-  pipeline.AddPass<EighExpander>();
 
   pipeline.AddPass<DynamicIndexSplitter>();
 
