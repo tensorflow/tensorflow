@@ -146,6 +146,17 @@ cc_library(
     ],
 )
 
+tsl_cc_test(
+    name = "xplane_schema_test",
+    size = "small",
+    srcs = ["xplane_schema_test.cc"],
+    deps = [
+        ":xplane_schema",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
 cc_library(
     name = "trace_filter_utils",
     hdrs = ["trace_filter_utils.h"],

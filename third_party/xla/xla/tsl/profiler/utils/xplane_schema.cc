@@ -302,6 +302,8 @@ const StatTypeMap& GetStatTypeMap() {
        {"tracing_count", kTfFunctionTracingCount},
        {"flops", kFlops},
        {"model_flops", kModelFlops},
+       {"mxu_flops", kMxuFlops},
+       {"vpu_flops", kVpuFlops},
        {"bytes_accessed", kBytesAccessed},
        {"raw_bytes_accessed", kRawBytesAccessed},
        {"memory_access_breakdown", kMemoryAccessBreakdown},
@@ -340,6 +342,8 @@ const StatTypeMap& GetStatTypeMap() {
        {"compute_cap_major", kDevCapComputeCapMajor},
        {"compute_cap_minor", kDevCapComputeCapMinor},
        {"peak_teraflops_per_second", kDevCapPeakTeraflopsPerSecond},
+       {"peak_mxu_teraflops_per_second", kDevCapPeakMxuTeraflopsPerSecond},
+       {"peak_vpu_teraflops_per_second", kDevCapPeakVpuTeraflopsPerSecond},
        {"peak_hbm_bw_gigabytes_per_second", kDevCapPeakHbmBwGigabytesPerSecond},
        {"peak_cmem_rd_bw_gigabytes_per_second",
         kDevCapPeakCmemRdBwGigabytesPerSecond},
@@ -610,6 +614,8 @@ bool IsInternalStat(std::optional<int64_t> stat_type) {
     case StatType::kConsumerId:
     case StatType::kIsRoot:
     case StatType::kFlops:
+    case StatType::kMxuFlops:
+    case StatType::kVpuFlops:
     case StatType::kProgramId:
     case StatType::kSymbolId:
       return true;
