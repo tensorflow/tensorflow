@@ -17,13 +17,41 @@ limitations under the License.
 #include <array>
 #include <cstdint>
 #include <cstring>
+#include <memory>
+#include <optional>
+#include <string>
+#include <utility>
+#include <vector>
 
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include "absl/base/thread_annotations.h"
+#include "absl/status/status.h"
+#include "absl/status/status_matchers.h"
+#include "absl/status/statusor.h"
+#include "absl/strings/string_view.h"
+#include "absl/synchronization/blocking_counter.h"
+#include "absl/synchronization/mutex.h"
+#include "absl/synchronization/notification.h"
+#include "absl/types/span.h"
+#include "xla/future.h"
 #include "xla/pjrt/c/pjrt_c_api.h"
+#include "xla/pjrt/c/pjrt_c_api_status_utils.h"
 #include "xla/pjrt/c/pjrt_c_api_test.h"
+#include "xla/pjrt/c/pjrt_c_api_wrapper_impl.h"  // IWYU pragma: keep
+#include "xla/pjrt/pjrt_client.h"
+#include "xla/pjrt/pjrt_executable.h"
+#include "xla/pjrt/proto/compile_options.pb.h"
+#include "xla/service/device_assignment.h"
+#include "xla/tsl/platform/env.h"
+#include "xla/tsl/platform/threadpool.h"
 
 namespace pjrt {
 namespace {
+
+using ::absl_testing::IsOk;
+using ::absl_testing::StatusIs;
+using ::testing::HasSubstr;
 
 const bool kUnused = (RegisterPjRtCApiTestFactory([]() { return GetPjrtApi(); },
                                                   /*platform_name=*/"cpu"),
@@ -262,7 +290,7 @@ struct CpuCApiTestContext {
   std::array<float, 4> host_input = {10.0f, 20.0f, 30.0f, 40.0f};
   int64_t dim = 4;
 
-  void SetUp() {
+  void SetUp(bool compile_portable_executable = false) {
     PJRT_NamedValue create_option{};
     create_option.struct_size = PJRT_NamedValue_STRUCT_SIZE;
     create_option.name = "cpu_device_count";
@@ -314,13 +342,21 @@ struct CpuCApiTestContext {
     program.format = "mlir";
     program.format_size = 4;
 
-    static constexpr char kCompileOptions[] = "\x1a\x04\x20\x01\x28\x01";
+    xla::CompileOptionsProto compile_options_proto;
+    compile_options_proto.set_compile_portable_executable(
+        compile_portable_executable);
+    compile_options_proto.mutable_executable_build_options()->set_num_replicas(
+        1);
+    compile_options_proto.mutable_executable_build_options()
+        ->set_num_partitions(1);
+    std::string serialized_compile_options =
+        compile_options_proto.SerializeAsString();
     PJRT_Client_Compile_Args compile_args{};
     compile_args.struct_size = PJRT_Client_Compile_Args_STRUCT_SIZE;
     compile_args.client = client;
     compile_args.program = &program;
-    compile_args.compile_options = kCompileOptions;
-    compile_args.compile_options_size = sizeof(kCompileOptions) - 1;
+    compile_args.compile_options = serialized_compile_options.data();
+    compile_args.compile_options_size = serialized_compile_options.size();
     ASSERT_EQ(api->PJRT_Client_Compile(&compile_args), nullptr);
     executable = compile_args.executable;
   }
@@ -459,6 +495,227 @@ TEST(PjRtCApiCpuTest, ExecuteSingleAndMultiDevicePaths) {
   ASSERT_NE(single_ctx_out_ptrs[0], nullptr);
   EXPECT_EQ(ctx.ReadBuffer(single_ctx_out_ptrs[0]), expected);
   DestroyBuffer(ctx.api, single_ctx_out_ptrs[0]);
+}
+
+class CountingLoadedExecutable final : public xla::PjRtLoadedExecutable {
+ public:
+  explicit CountingLoadedExecutable(
+      std::shared_ptr<xla::PjRtLoadedExecutable> wrapped,
+      std::optional<absl::Status> get_compile_options_error = std::nullopt)
+      : wrapped_(std::move(wrapped)),
+        get_compile_options_error_(std::move(get_compile_options_error)) {}
+
+  int get_compile_options_calls() const {
+    absl::MutexLock lock(mu_);
+    return get_compile_options_calls_;
+  }
+  int execute_sharded_calls() const {
+    absl::MutexLock lock(mu_);
+    return execute_sharded_calls_;
+  }
+  int execute_portable_calls() const {
+    absl::MutexLock lock(mu_);
+    return execute_portable_calls_;
+  }
+
+  xla::PjRtClient* client() const override { return wrapped_->client(); }
+  const xla::DeviceAssignment& device_assignment() const override {
+    return wrapped_->device_assignment();
+  }
+  absl::Span<xla::PjRtDevice* const> addressable_devices() const override {
+    return wrapped_->addressable_devices();
+  }
+  absl::StatusOr<absl::Span<const LogicalDeviceIds>>
+  addressable_device_logical_ids() const override {
+    return wrapped_->addressable_device_logical_ids();
+  }
+  int num_replicas() const override { return wrapped_->num_replicas(); }
+  int num_partitions() const override { return wrapped_->num_partitions(); }
+  int64_t SizeOfGeneratedCodeInBytes() const override {
+    return wrapped_->SizeOfGeneratedCodeInBytes();
+  }
+  absl::string_view name() const override { return wrapped_->name(); }
+  absl::StatusOr<std::vector<std::vector<absl::string_view>>>
+  GetParameterMemoryKinds() const override {
+    return wrapped_->GetParameterMemoryKinds();
+  }
+  absl::StatusOr<std::vector<std::vector<absl::string_view>>>
+  GetOutputMemoryKinds() const override {
+    return wrapped_->GetOutputMemoryKinds();
+  }
+  absl::StatusOr<xla::CompileOptions> GetCompileOptions() const override {
+    {
+      absl::MutexLock lock(mu_);
+      ++get_compile_options_calls_;
+    }
+    if (get_compile_options_error_.has_value()) {
+      return *get_compile_options_error_;
+    }
+    return wrapped_->GetCompileOptions();
+  }
+  absl::StatusOr<std::vector<std::vector<std::unique_ptr<xla::PjRtBuffer>>>>
+  Execute(absl::Span<const std::vector<xla::PjRtBuffer*>> argument_handles,
+          const xla::ExecuteOptions& options,
+          std::optional<std::vector<xla::Future<>>>& returned_futures)
+      const override {
+    return wrapped_->Execute(argument_handles, options, returned_futures);
+  }
+  absl::StatusOr<std::vector<std::unique_ptr<xla::PjRtBuffer>>> ExecuteSharded(
+      absl::Span<xla::PjRtBuffer* const> argument_handles,
+      xla::PjRtDevice* device, const xla::ExecuteOptions& options,
+      std::optional<xla::Future<>>& returned_future,
+      bool fill_future) const override {
+    {
+      absl::MutexLock lock(mu_);
+      ++execute_sharded_calls_;
+    }
+    return wrapped_->ExecuteSharded(argument_handles, device, options,
+                                    returned_future, fill_future);
+  }
+  absl::StatusOr<std::vector<std::unique_ptr<xla::PjRtBuffer>>> ExecutePortable(
+      absl::Span<xla::PjRtBuffer* const> argument_handles,
+      xla::PjRtDevice* device, const xla::ExecuteOptions& options,
+      std::optional<xla::Future<>>& returned_future,
+      bool fill_future) const override {
+    {
+      absl::MutexLock lock(mu_);
+      ++execute_portable_calls_;
+    }
+    return wrapped_->ExecutePortable(argument_handles, device, options,
+                                     returned_future, fill_future);
+  }
+  void Delete() override { wrapped_->Delete(); }
+  bool IsDeleted() const override { return wrapped_->IsDeleted(); }
+
+ private:
+  std::shared_ptr<xla::PjRtLoadedExecutable> wrapped_;
+  std::optional<absl::Status> get_compile_options_error_;
+  mutable absl::Mutex mu_;
+  mutable int get_compile_options_calls_ ABSL_GUARDED_BY(mu_) = 0;
+  mutable int execute_sharded_calls_ ABSL_GUARDED_BY(mu_) = 0;
+  mutable int execute_portable_calls_ ABSL_GUARDED_BY(mu_) = 0;
+};
+
+TEST(PjRtCApiCpuTest, ExecuteSingleDeviceCachesCompileOptionsPortability) {
+  constexpr int kThreads = 4;
+  constexpr int kItersPerThread = 3;
+  constexpr int kTotalLaunches = kThreads * kItersPerThread;
+  const std::array<float, 4> expected = {11.0f, 21.0f, 31.0f, 41.0f};
+
+  for (bool compile_portable : {false, true}) {
+    SCOPED_TRACE(compile_portable ? "portable" : "non-portable");
+    CpuCApiTestContext ctx;
+    ASSERT_NO_FATAL_FAILURE(ctx.SetUp(compile_portable));
+
+    std::shared_ptr<CountingLoadedExecutable> counting_cpp_exec =
+        std::make_shared<CountingLoadedExecutable>(ctx.executable->executable);
+    PJRT_LoadedExecutable wrapped_exec(counting_cpp_exec, ctx.client);
+    EXPECT_EQ(counting_cpp_exec->get_compile_options_calls(), 0);
+
+    PJRT_ExecuteOptions options = ctx.MakeValidExecuteOptions();
+    PJRT_Buffer* arg_ptrs[1] = {ctx.input_buffer};
+    PJRT_Buffer* const* arg_lists[1] = {arg_ptrs};
+
+    absl::BlockingCounter ready(kThreads);
+    absl::Notification start;
+    {
+      tsl::thread::ThreadPool thread_pool(tsl::Env::Default(),
+                                          "ExecuteCachesPortability", kThreads);
+      for (int t = 0; t < kThreads; ++t) {
+        thread_pool.Schedule([&]() {
+          ready.DecrementCount();
+          start.WaitForNotification();
+          for (int i = 0; i < kItersPerThread; ++i) {
+            PJRT_Buffer* out_ptrs[1] = {nullptr};
+            PJRT_Buffer** out_lists[1] = {out_ptrs};
+            PJRT_LoadedExecutable_Execute_Args args =
+                ctx.MakeValidExecuteArgs(&options, arg_lists, out_lists);
+            args.executable = &wrapped_exec;
+            args.execute_device = ctx.device;
+            std::unique_ptr<PJRT_Error, PJRT_ErrorDeleter> err(
+                ctx.api->PJRT_LoadedExecutable_Execute(&args),
+                MakeErrorDeleter(ctx.api));
+            EXPECT_THAT(PjrtErrorToStatus(err.get(), ctx.api), IsOk());
+            if (err != nullptr) {
+              continue;
+            }
+            EXPECT_NE(out_ptrs[0], nullptr);
+            if (out_ptrs[0] != nullptr) {
+              EXPECT_EQ(ctx.ReadBuffer(out_ptrs[0]), expected);
+              DestroyBuffer(ctx.api, out_ptrs[0]);
+            }
+          }
+        });
+      }
+      ready.Wait();
+      start.Notify();
+    }
+
+    EXPECT_EQ(counting_cpp_exec->get_compile_options_calls(), 1);
+    EXPECT_EQ(counting_cpp_exec->execute_portable_calls(),
+              compile_portable ? kTotalLaunches : 0);
+    EXPECT_EQ(counting_cpp_exec->execute_sharded_calls(),
+              compile_portable ? 0 : kTotalLaunches);
+
+    // GetDeviceAssignment shares the cached portability check.
+    PJRT_LoadedExecutable_GetDeviceAssignment_Args da_args{};
+    da_args.struct_size =
+        PJRT_LoadedExecutable_GetDeviceAssignment_Args_STRUCT_SIZE;
+    da_args.executable = &wrapped_exec;
+    std::unique_ptr<PJRT_Error, PJRT_ErrorDeleter> da_err(
+        ctx.api->PJRT_LoadedExecutable_GetDeviceAssignment(&da_args),
+        MakeErrorDeleter(ctx.api));
+    ASSERT_THAT(PjrtErrorToStatus(da_err.get(), ctx.api), IsOk());
+    ASSERT_NE(da_args.serialized_device_assignment_deleter, nullptr);
+    if (compile_portable) {
+      EXPECT_EQ(da_args.serialized_bytes_size, 0u);
+    } else {
+      EXPECT_GT(da_args.serialized_bytes_size, 0u);
+    }
+    da_args.serialized_device_assignment_deleter(
+        da_args.serialized_device_assignment);
+    EXPECT_EQ(counting_cpp_exec->get_compile_options_calls(), 1);
+  }
+
+  // Error statuses from GetCompileOptions are cached and propagated too.
+  CpuCApiTestContext err_ctx;
+  ASSERT_NO_FATAL_FAILURE(err_ctx.SetUp(/*compile_portable_executable=*/false));
+  std::shared_ptr<CountingLoadedExecutable> failing_cpp_exec =
+      std::make_shared<CountingLoadedExecutable>(
+          err_ctx.executable->executable,
+          absl::UnimplementedError("no compile options"));
+  PJRT_LoadedExecutable failing_exec(failing_cpp_exec, err_ctx.client);
+  PJRT_ExecuteOptions options = err_ctx.MakeValidExecuteOptions();
+  PJRT_Buffer* arg_ptrs[1] = {err_ctx.input_buffer};
+  PJRT_Buffer* const* arg_lists[1] = {arg_ptrs};
+
+  for (int i = 0; i < 2; ++i) {
+    PJRT_Buffer* out_ptrs[1] = {nullptr};
+    PJRT_Buffer** out_lists[1] = {out_ptrs};
+    PJRT_LoadedExecutable_Execute_Args args =
+        err_ctx.MakeValidExecuteArgs(&options, arg_lists, out_lists);
+    args.executable = &failing_exec;
+    args.execute_device = err_ctx.device;
+    std::unique_ptr<PJRT_Error, PJRT_ErrorDeleter> err(
+        err_ctx.api->PJRT_LoadedExecutable_Execute(&args),
+        MakeErrorDeleter(err_ctx.api));
+    EXPECT_THAT(PjrtErrorToStatus(err.get(), err_ctx.api),
+                StatusIs(absl::StatusCode::kUnimplemented,
+                         HasSubstr("no compile options")));
+  }
+  PJRT_LoadedExecutable_GetDeviceAssignment_Args da_args{};
+  da_args.struct_size =
+      PJRT_LoadedExecutable_GetDeviceAssignment_Args_STRUCT_SIZE;
+  da_args.executable = &failing_exec;
+  std::unique_ptr<PJRT_Error, PJRT_ErrorDeleter> da_err(
+      err_ctx.api->PJRT_LoadedExecutable_GetDeviceAssignment(&da_args),
+      MakeErrorDeleter(err_ctx.api));
+  EXPECT_THAT(PjrtErrorToStatus(da_err.get(), err_ctx.api),
+              StatusIs(absl::StatusCode::kUnimplemented,
+                       HasSubstr("no compile options")));
+  EXPECT_EQ(failing_cpp_exec->get_compile_options_calls(), 1);
+  EXPECT_EQ(failing_cpp_exec->execute_portable_calls(), 0);
+  EXPECT_EQ(failing_cpp_exec->execute_sharded_calls(), 0);
 }
 
 }  // namespace

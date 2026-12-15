@@ -28,6 +28,7 @@ limitations under the License.
 #include <vector>
 
 #include "absl/base/attributes.h"
+#include "absl/base/call_once.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/container/inlined_vector.h"
@@ -2524,10 +2525,8 @@ PJRT_Error* PJRT_LoadedExecutable_Execute(
     bool fill_future = args->device_complete_events != nullptr ||
                        cpp_hlo_output_callbacks != nullptr ||
                        execute_context != nullptr;
-    PJRT_ASSIGN_OR_RETURN(
-        xla::CompileOptions compile_options,
-        args->executable->get()->GetExecutable()->GetCompileOptions());
-    if (compile_options.compile_portable_executable) {
+    PJRT_ASSIGN_OR_RETURN(bool is_portable, args->executable->IsPortable());
+    if (is_portable) {
       PJRT_ASSIGN_OR_RETURN(cpp_buffer_list,
                             args->executable->get()->ExecutePortable(
                                 cpp_argument_list, args->execute_device->device,
@@ -3472,10 +3471,8 @@ PJRT_Error* PJRT_LoadedExecutable_GetDeviceAssignment(
 
   // A portable executable doesn't have a device assignment. Return an empty
   // assignment and no-op deleter in this case.
-  PJRT_ASSIGN_OR_RETURN(
-      xla::CompileOptions compile_options,
-      args->executable->executable->GetExecutable()->GetCompileOptions());
-  if (compile_options.compile_portable_executable) {
+  PJRT_ASSIGN_OR_RETURN(bool is_portable, args->executable->IsPortable());
+  if (is_portable) {
     args->serialized_bytes_size = 0;
     args->serialized_device_assignment = nullptr;
     args->serialized_device_assignment_deleter =
@@ -3839,6 +3836,19 @@ PJRT_LoadedExecutable::PJRT_LoadedExecutable(
     : executable(std::move(executable)), client(client) {
   pjrt::PopulatePjrtExecutableAddressableDevices(this);
   PopulatePjrtExecutableAddressableDeviceLogicalIds(this);
+}
+
+absl::StatusOr<bool> PJRT_LoadedExecutable::IsPortable() const {
+  absl::call_once(is_portable_once, [this]() {
+    absl::StatusOr<xla::CompileOptions> compile_options =
+        executable->GetCompileOptions();
+    if (!compile_options.ok()) {
+      is_portable = compile_options.status();
+    } else {
+      is_portable = compile_options->compile_portable_executable;
+    }
+  });
+  return is_portable;
 }
 
 namespace pjrt {
