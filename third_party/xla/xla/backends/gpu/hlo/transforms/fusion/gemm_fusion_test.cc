@@ -782,6 +782,76 @@ ENTRY e {
       GmockMatch((m::Fusion(m::Parameter(), m::Parameter(), m::Parameter()))));
 }
 
+TEST_F(GemmFusionTest, ConvertOfDynamicSliceOfParameterIsFused) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(R"(
+ENTRY e {
+  dot_lhs = bf16[16,4096] parameter(0)
+  weights = f32[32,4096,4096] parameter(1)
+  layer = s32[] parameter(2)
+  c0 = s32[] constant(0)
+  dynamic_slice = f32[1,4096,4096] dynamic-slice(weights, layer, c0, c0),
+                  dynamic_slice_sizes={1,4096,4096}
+  reshape = f32[4096,4096] reshape(dynamic_slice)
+  convert = bf16[4096,4096] convert(reshape)
+  ROOT dot = bf16[16,4096] dot(dot_lhs, convert),
+             lhs_contracting_dims={1}, rhs_contracting_dims={0}
+})"));
+
+  EXPECT_THAT(GemmFusion(device_info_).Run(module.get()), IsOkAndHolds(true));
+  // The GEMM reads the f32 weights itself instead of a converted copy.
+  EXPECT_THAT(
+      module->entry_computation()->root_instruction(),
+      GmockMatch((m::Fusion(m::Parameter(), m::Parameter(), m::Parameter()))));
+}
+
+TEST_F(GemmFusionTest, ConvertOfLoopCarriedDynamicSliceIsFused) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(R"(
+body {
+  p = (s32[], bf16[16,256], f32[4,256,256], bf16[16,256]) parameter(0)
+  i = s32[] get-tuple-element(p), index=0
+  x = bf16[16,256] get-tuple-element(p), index=1
+  w = f32[4,256,256] get-tuple-element(p), index=2
+  c0 = s32[] constant(0)
+  ds = f32[1,256,256] dynamic-slice(w, i, c0, c0), dynamic_slice_sizes={1,256,256}
+  r = f32[256,256] reshape(ds)
+  wb = bf16[256,256] convert(r)
+  d = bf16[16,256] dot(x, wb), lhs_contracting_dims={1}, rhs_contracting_dims={0}
+  c1 = s32[] constant(1)
+  next = s32[] add(i, c1)
+  ROOT t = (s32[], bf16[16,256], f32[4,256,256], bf16[16,256]) tuple(next, x, w, d)
+}
+
+cond {
+  p = (s32[], bf16[16,256], f32[4,256,256], bf16[16,256]) parameter(0)
+  i = s32[] get-tuple-element(p), index=0
+  c4 = s32[] constant(4)
+  ROOT lt = pred[] compare(i, c4), direction=LT
+}
+
+ENTRY e {
+  c0 = s32[] constant(0)
+  x = bf16[16,256] parameter(0)
+  w = f32[4,256,256] parameter(1)
+  y = bf16[16,256] parameter(2)
+  init = (s32[], bf16[16,256], f32[4,256,256], bf16[16,256]) tuple(c0, x, w, y)
+  ROOT loop = (s32[], bf16[16,256], f32[4,256,256], bf16[16,256]) while(init),
+              condition=cond, body=body
+})"));
+
+  EXPECT_THAT(GemmFusion(device_info_).Run(module.get()), IsOkAndHolds(true));
+  // The weights are also passed through the root tuple; that is not a second
+  // reader, so the convert and the dynamic slice still go into the GEMM.
+  const HloInstruction* dot_fusion =
+      module->GetComputationWithName("body")->root_instruction()->operand(3);
+  ASSERT_EQ(dot_fusion->opcode(), HloOpcode::kFusion);
+  for (const HloInstruction* operand : dot_fusion->operands()) {
+    EXPECT_EQ(operand->opcode(), HloOpcode::kGetTupleElement)
+        << operand->ToString();
+  }
+}
+
 TEST_F(GemmFusionTest, DynamicSlicesAreFusedEvenIfTheyShareIndices) {
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
                        ParseAndReturnVerifiedModule(R"(
