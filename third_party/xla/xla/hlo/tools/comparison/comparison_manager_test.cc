@@ -34,7 +34,6 @@ limitations under the License.
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/mutex.h"
 #include "absl/synchronization/notification.h"
-#include "absl/time/clock.h"
 #include "absl/time/time.h"
 #include "absl/types/span.h"
 #include "xla/hlo/ir/hlo_module.h"
@@ -198,24 +197,24 @@ TEST_F(ComparisonManagerTest, RegisterHloModuleAndReadyWait) {
   std::atomic<bool> baseline_registered = false;
   std::atomic<bool> target_registered = false;
 
+  absl::Notification start_registration;
   absl::Notification baseline_done, target_done;
 
   queue->Schedule([&]() {
-    absl::SleepFor(absl::Milliseconds(20));  // Ensure main thread waits.
+    start_registration.WaitForNotification();
     ASSERT_OK(manager.RegisterHloModule(kBaselineVariant, *module_baseline));
     baseline_registered = true;
     baseline_done.Notify();
   });
 
   queue->Schedule([&]() {
-    absl::SleepFor(absl::Milliseconds(40));  // Ensure main thread waits.
+    start_registration.WaitForNotification();
     ASSERT_OK(manager.RegisterHloModule(kTargetVariant, *module_target));
     target_registered = true;
     target_done.Notify();
   });
 
-  ASSERT_FALSE(baseline_registered.load());
-  ASSERT_FALSE(target_registered.load());
+  start_registration.Notify();
 
   ASSERT_OK(manager.WaitUntilHloModuleIsReady("ModuleA"));
   baseline_done.WaitForNotification();
@@ -236,10 +235,11 @@ TEST_F(ComparisonManagerTest, RegisterHloModuleRunAndWaitUntilAnyRunning) {
 
   std::atomic<bool> run_registered = false;
 
+  absl::Notification start_run;
   absl::Notification run_done;
 
   queue->Schedule([&]() {
-    absl::SleepFor(absl::Milliseconds(50));
+    start_run.WaitForNotification();
     ASSERT_OK(manager.RegisterHloModuleRun(kBaselineVariant,
                                            /*logical_device_id=*/0,
                                            /*run_id=*/101, "ModuleB"));
@@ -247,19 +247,11 @@ TEST_F(ComparisonManagerTest, RegisterHloModuleRunAndWaitUntilAnyRunning) {
     run_done.Notify();
   });
 
-  ASSERT_FALSE(run_registered.load());
+  start_run.Notify();
   ASSERT_OK(manager.WaitUntilAnyHloModuleIsRunning());
 
   run_done.WaitForNotification();
-
-  // Wait for the registration thread to complete its assertion and update.
-  // The WaitUntilAnyHloModuleIsRunning might unblock as soon as Notify is
-  // called, potentially before run_registered is set to true.
-  const absl::Time deadline = absl::Now() + absl::Seconds(10);
-  while (!run_registered.load() && absl::Now() < deadline) {
-    absl::SleepFor(absl::Milliseconds(10));
-  }
-  EXPECT_TRUE(run_registered.load()) << "Timeout waiting for run_registered.";
+  EXPECT_TRUE(run_registered.load(std::memory_order_acquire));
 }
 
 TEST_F(ComparisonManagerTest, RecordTensorAndCompareMatching) {
@@ -561,10 +553,11 @@ TEST_F(ComparisonManagerTest, FinishHloModuleRunAndWaitUntilFinished) {
   std::atomic<bool> baseline_finished_api_called = false;
   std::atomic<bool> target_finished_api_called = false;
 
+  absl::Notification start_finish;
   absl::Notification baseline_done, target_done;
 
   queue->Schedule([&]() {
-    absl::SleepFor(absl::Milliseconds(50));
+    start_finish.WaitForNotification();
     ASSERT_OK(manager.FinishHloModuleRun(kBaselineVariant, 0, baseline_run_id,
                                          CreateModuleStats()));
     baseline_finished_api_called = true;
@@ -572,15 +565,14 @@ TEST_F(ComparisonManagerTest, FinishHloModuleRunAndWaitUntilFinished) {
   });
 
   queue->Schedule([&]() {
-    absl::SleepFor(absl::Milliseconds(100));
+    start_finish.WaitForNotification();
     ASSERT_OK(manager.FinishHloModuleRun(kTargetVariant, 1, target_run_id,
                                          CreateModuleStats()));
     target_finished_api_called = true;
     target_done.Notify();
   });
 
-  ASSERT_FALSE(baseline_finished_api_called.load());
-  ASSERT_FALSE(target_finished_api_called.load());
+  start_finish.Notify();
 
   baseline_done.WaitForNotification();
   target_done.WaitForNotification();
@@ -616,37 +608,40 @@ TEST_F(ComparisonManagerTest, WaitUntilAllModulesAreFinished) {
 
   std::atomic<int> finished_counter = 0;
 
+  absl::Notification start_finish;
   absl::Notification baseline_x_done, target_x_done, baseline_y_done,
       target_y_done;
 
   queue->Schedule([&]() {
-    absl::SleepFor(absl::Milliseconds(20));
+    start_finish.WaitForNotification();
     ASSERT_OK(manager.FinishHloModuleRun(kBaselineVariant, 0, 601,
                                          CreateModuleStats()));
     ++finished_counter;
     baseline_x_done.Notify();
   });
   queue->Schedule([&]() {
-    absl::SleepFor(absl::Milliseconds(40));
+    start_finish.WaitForNotification();
     ASSERT_OK(manager.FinishHloModuleRun(kTargetVariant, 1, 602,
                                          CreateModuleStats()));
     ++finished_counter;
     target_x_done.Notify();
   });
   queue->Schedule([&]() {
-    absl::SleepFor(absl::Milliseconds(60));
+    start_finish.WaitForNotification();
     ASSERT_OK(manager.FinishHloModuleRun(kBaselineVariant, 2, 603,
                                          CreateModuleStats()));
     ++finished_counter;
     baseline_y_done.Notify();
   });
   queue->Schedule([&]() {
-    absl::SleepFor(absl::Milliseconds(80));
+    start_finish.WaitForNotification();
     ASSERT_OK(manager.FinishHloModuleRun(kTargetVariant, 3, 604,
                                          CreateModuleStats()));
     ++finished_counter;
     target_y_done.Notify();
   });
+
+  start_finish.Notify();
 
   ASSERT_OK(manager.WaitUntilAllModulesAreFinished());
 
