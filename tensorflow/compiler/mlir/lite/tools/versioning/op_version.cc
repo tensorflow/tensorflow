@@ -675,6 +675,12 @@ int GetBuiltinOperatorVersion(const OpSignature& op_sig) {
       return 1;
 
     case BuiltinOperator_QUANTIZE:
+      // Requantizing int8 or uint8 to int16 is version 6.
+      if ((op_sig.inputs.at(0).type == kTfLiteInt8 ||
+           op_sig.inputs.at(0).type == kTfLiteUInt8) &&
+          op_sig.outputs.at(0).type == kTfLiteInt16) {
+        return 6;
+      }
       if (op_sig.inputs.at(0).type == kTfLiteUInt4 ||
           op_sig.outputs.at(0).type == kTfLiteUInt4) {
         return 5;
