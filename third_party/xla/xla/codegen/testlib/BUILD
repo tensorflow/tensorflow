@@ -56,6 +56,8 @@ tsl_pybind_extension(
     deps = [
         ":kernel_runner",
         # placeholder for index annotation deps  # buildcleaner: keep
+        "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/container:flat_hash_set",
         "@com_google_absl//absl/log:check",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/strings",

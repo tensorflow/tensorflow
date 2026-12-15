@@ -21,6 +21,8 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include "absl/container/flat_hash_map.h"
+#include "absl/container/flat_hash_set.h"
 #include "absl/log/check.h"
 #include "absl/status/status.h"
 #include "absl/strings/str_cat.h"
@@ -148,22 +150,91 @@ class DummyAddKernelRunner final : public KernelRunner {
   }
 };
 
-std::unique_ptr<HloComputation> BuildComputation(
-    std::unique_ptr<HloInstruction> root, nanobind::args instructions) {
-  HloComputation::Builder builder(absl::StrCat(root->name(), "_computation"));
-  for (nanobind::handle handle : instructions) {
-    builder.AddInstruction(
-        nanobind::cast<std::unique_ptr<HloInstruction>>(handle));
+// Iteratively clones `root` and its transitive operands into `builder` in
+// postorder, reusing already-cloned entries from `cloned_map` so shared
+// operands are cloned once. Throws `std::invalid_argument` on null operands,
+// operand cycles, or instructions whose cloning requires an `HloCloneContext`.
+HloInstruction* CloneInstruction(
+    const HloInstruction& root, HloComputation::Builder& builder,
+    absl::flat_hash_map<const HloInstruction*, HloInstruction*>& cloned_map) {
+  if (auto it = cloned_map.find(&root); it != cloned_map.end()) {
+    return it->second;
   }
-  builder.AddInstruction(std::move(root));
 
-  // Annoyingly if we don't clone the computation, nanobind thinks
-  // that the object has been destroyed and will raise an exception
-  // after we call get_root_instruction. See
-  // https://github.com/wjakob/nanobind/issues/879.
-  // TODO(willfroom): Remove the clone once the nanobind bug is
-  // fixed and integrated.
-  return builder.Build()->Clone();
+  struct DfsFrame {
+    const HloInstruction* instr;
+    bool expanded;
+  };
+  absl::flat_hash_set<const HloInstruction*> visiting;
+  std::vector<DfsFrame> dfs_stack;
+  dfs_stack.push_back({&root, /*expanded=*/false});
+
+  while (!dfs_stack.empty()) {
+    DfsFrame frame = dfs_stack.back();
+    dfs_stack.pop_back();
+    const HloInstruction* cur = frame.instr;
+    if (cloned_map.contains(cur)) {
+      continue;
+    }
+    if (frame.expanded) {
+      std::vector<HloInstruction*> new_operands;
+      new_operands.reserve(cur->operand_count());
+      for (const HloInstruction* operand : cur->operands()) {
+        new_operands.push_back(cloned_map.at(operand));
+      }
+      cloned_map[cur] = builder.AddInstruction(
+          cur->CloneWithNewOperands(cur->shape(), new_operands, /*suffix=*/""));
+      visiting.erase(cur);
+      continue;
+    }
+    if (!visiting.insert(cur).second) {
+      throw std::invalid_argument(absl::StrCat(
+          "Cycle detected in HloInstruction operands at ", cur->name()));
+    }
+    if (cur->opcode() == HloOpcode::kFusion ||
+        cur->opcode() == HloOpcode::kAsyncStart ||
+        (cur->opcode() == HloOpcode::kCustomCall &&
+         !cur->called_computations().empty())) {
+      throw std::invalid_argument(absl::StrCat(
+          "Cloning ", HloOpcodeString(cur->opcode()),
+          " instructions with called computations without an HloCloneContext "
+          "is not supported: ",
+          cur->name()));
+    }
+    dfs_stack.push_back({cur, /*expanded=*/true});
+    // Push operands in reverse order so operand 0 is cloned first.
+    const HloInstruction::InstructionVector& operands = cur->operands();
+    for (auto it = operands.rbegin(); it != operands.rend(); ++it) {
+      const HloInstruction* operand = *it;
+      if (operand == nullptr) {
+        throw std::invalid_argument(
+            absl::StrCat("Instruction ", cur->name(), " has a null operand"));
+      }
+      if (!cloned_map.contains(operand)) {
+        dfs_stack.push_back({operand, /*expanded=*/false});
+      }
+    }
+  }
+  return cloned_map.at(&root);
+}
+
+// Builds a new HloComputation by non-destructively cloning `root`, its
+// transitive operands, and any additional `instructions` (for example, to
+// control instruction ordering or include unused parameters). Returns the newly
+// constructed computation with the cloned `root` as its root instruction;
+// Python callers retain ownership of the input instructions. Callers remain
+// responsible for attaching any computations referenced by `kCall`/`kScatter`
+// instructions to the owning `HloModule`.
+std::unique_ptr<HloComputation> BuildComputation(const HloInstruction& root,
+                                                 nanobind::args instructions) {
+  HloComputation::Builder builder(absl::StrCat(root.name(), "_computation"));
+  absl::flat_hash_map<const HloInstruction*, HloInstruction*> cloned_map;
+  for (nanobind::handle handle : instructions) {
+    CloneInstruction(nanobind::cast<const HloInstruction&>(handle), builder,
+                     cloned_map);
+  }
+  HloInstruction* cloned_root = CloneInstruction(root, builder, cloned_map);
+  return builder.Build(cloned_root);
 }
 
 }  // namespace
