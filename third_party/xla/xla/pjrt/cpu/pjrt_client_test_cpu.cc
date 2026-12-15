@@ -26,7 +26,6 @@ namespace {
 const bool kUnused = (RegisterTestClientFactory([]() {
                         CpuClientOptions options;
                         options.cpu_device_count = 4;
-                        options.enable_swap_memory_space = true;
                         return GetPjRtCpuClient(std::move(options));
                       }),
                       true);

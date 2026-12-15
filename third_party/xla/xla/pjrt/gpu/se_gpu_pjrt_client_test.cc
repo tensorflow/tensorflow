@@ -360,7 +360,7 @@ TEST(StreamExecutorGpuClientTest, MemorySpace) {
     EXPECT_THAT(
         device->memory_space_by_kind(StreamExecutorGpuHbmMemorySpace::kKind),
         absl_testing::IsOkAndHolds(memory_space));
-    EXPECT_EQ(device->memory_spaces().size(), 3);
+    ASSERT_EQ(device->memory_spaces().size(), 4);
     PjRtMemorySpace* pinned = device->memory_spaces()[1];
     EXPECT_EQ(pinned->kind_id(), PinnedHostMemorySpace::kKindId);
     EXPECT_THAT(device->memory_space_by_kind(PinnedHostMemorySpace::kKind),
@@ -369,16 +369,6 @@ TEST(StreamExecutorGpuClientTest, MemorySpace) {
     EXPECT_EQ(unpinned->kind_id(), UnpinnedHostMemorySpace::kKindId);
     EXPECT_THAT(device->memory_space_by_kind(UnpinnedHostMemorySpace::kKind),
                 absl_testing::IsOkAndHolds(unpinned));
-    EXPECT_THAT(device->memory_space_by_kind(SwapMemorySpace::kKind),
-                absl_testing::StatusIs(absl::StatusCode::kInternal));
-  }
-
-  GpuClientOptions swap_options = GetTestGpuClientOptions();
-  swap_options.enable_swap_memory_space = true;
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> swap_client,
-                       GetStreamExecutorGpuClient(swap_options));
-  for (PjRtDevice* device : swap_client->devices()) {
-    ASSERT_EQ(device->memory_spaces().size(), 4);
     PjRtMemorySpace* swap = device->memory_spaces()[3];
     EXPECT_EQ(swap->kind_id(), SwapMemorySpace::kKindId);
     EXPECT_THAT(device->memory_space_by_kind(SwapMemorySpace::kKind),
@@ -5931,10 +5921,8 @@ TEST(StreamExecutorGpuClientTest,
 
 TEST(StreamExecutorGpuClientTest,
      SwapMemorySpacePreservesLayoutAndSubBytePackingAcrossDeviceAndPinnedHost) {
-  GpuClientOptions options = GetTestGpuClientOptions();
-  options.enable_swap_memory_space = true;
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client,
-                       GetStreamExecutorGpuClient(options));
+                       GetStreamExecutorGpuClient(GetTestGpuClientOptions()));
   PjRtDevice* device = client->addressable_devices()[0];
   ASSERT_OK_AND_ASSIGN(PjRtMemorySpace * device_space,
                        device->default_memory_space());
@@ -5998,10 +5986,8 @@ TEST(StreamExecutorGpuClientTest,
 
 TEST(StreamExecutorGpuClientTest,
      DeferredSwapCopyMaterializesAllocationEventWhenScheduled) {
-  GpuClientOptions options = GetTestGpuClientOptions();
-  options.enable_swap_memory_space = true;
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client,
-                       GetStreamExecutorGpuClient(options));
+                       GetStreamExecutorGpuClient(GetTestGpuClientOptions()));
   auto* raw_client = absl::down_cast<CommonPjRtClient*>(client.get())
                          ->raw_client()
                          ->down_cast<PjRtStreamExecutorRawClient>();

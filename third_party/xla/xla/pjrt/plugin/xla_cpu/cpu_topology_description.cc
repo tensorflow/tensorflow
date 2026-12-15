@@ -65,13 +65,11 @@ REGISTER_PJRT_TOPOLOGY_DESERIALIZER(
 
 CpuTopologyDescription::CpuTopologyDescription(
     PjRtPlatformId platform_id, absl::string_view platform_name,
-    absl::string_view platform_version, const CpuTopology& cpu_topology,
-    bool enable_swap_memory_space)
+    absl::string_view platform_version, const CpuTopology& cpu_topology)
     : platform_id_(platform_id),
       platform_name_(platform_name),
       platform_version_(platform_version),
-      cpu_topology_(cpu_topology),
-      enable_swap_memory_space_(enable_swap_memory_space) {}
+      cpu_topology_(cpu_topology) {}
 
 absl::StatusOr<Layout> CpuTopologyDescription::GetDefaultLayout(
     PrimitiveType element_type, absl::Span<const int64_t> dims) const {
@@ -123,15 +121,9 @@ absl::StatusOr<absl::string_view> CpuTopologyDescription::KindIdToKind(
 }
 
 absl::Span<const int> CpuTopologyDescription::GetMemorySpaceKindIds() const {
-  if (enable_swap_memory_space_) {
-    static const int kCpuMemorySpaceKindIdsWithSwap[] = {
-        CpuDeviceMemorySpace::kKindId, PinnedHostMemorySpace::kKindId,
-        UnpinnedHostMemorySpace::kKindId, SwapMemorySpace::kKindId};
-    return absl::MakeConstSpan(kCpuMemorySpaceKindIdsWithSwap);
-  }
   static const int kCpuMemorySpaceKindIds[] = {
       CpuDeviceMemorySpace::kKindId, PinnedHostMemorySpace::kKindId,
-      UnpinnedHostMemorySpace::kKindId};
+      UnpinnedHostMemorySpace::kKindId, SwapMemorySpace::kKindId};
   return absl::MakeConstSpan(kCpuMemorySpaceKindIds);
 }
 
