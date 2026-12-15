@@ -19,8 +19,8 @@ PROJECT(pthreadpool-download NONE)
 
 INCLUDE(ExternalProject)
 ExternalProject_Add(pthreadpool
-  URL https://github.com/google/pthreadpool/archive/15a6644ba1c45f1acc16ac1e883efc3e56c6bed2.zip
-  URL_HASH SHA256=9b9fb1179b71021c0c048504eab636424c58e9c8374404754ece6d7cd90f26d4
+  URL https://github.com/google/pthreadpool/archive/29d52fac2d329118e0223a9348c5ca761bceda5e.zip
+  URL_HASH SHA256=6b6b7b72541624fc11b063dd549ed4cd55af63ca0af4945315a9097891280172
   SOURCE_DIR "${CMAKE_BINARY_DIR}/pthreadpool-source"
   BINARY_DIR "${CMAKE_BINARY_DIR}/pthreadpool"
   CONFIGURE_COMMAND ""
