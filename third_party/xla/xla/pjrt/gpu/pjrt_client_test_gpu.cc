@@ -21,11 +21,12 @@ limitations under the License.
 namespace xla {
 namespace {
 
-const bool kUnused =
-    (RegisterTestClientFactory([]() {
-       return GetStreamExecutorGpuClient(GetTestGpuClientOptions(2));
-     }),
-     true);
+const bool kUnused = (RegisterTestClientFactory([]() {
+                        GpuClientOptions options = GetTestGpuClientOptions(2);
+                        options.enable_swap_memory_space = true;
+                        return GetStreamExecutorGpuClient(options);
+                      }),
+                      true);
 
 }  // namespace
 }  // namespace xla

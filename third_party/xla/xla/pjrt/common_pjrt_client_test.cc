@@ -349,8 +349,10 @@ TEST(CommonPjRtClientDelinearizeTest,
 
 TEST(CommonPjRtClientDelinearizeTest,
      SubByteBufferFromHostLiteralToLiteralRoundTrip) {
+  CpuClientOptions options;
+  options.enable_swap_memory_space = true;
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client,
-                       GetXlaPjrtCpuClient({}));
+                       GetXlaPjrtCpuClient(std::move(options)));
   const std::vector<s4> palette = {s4(-8), s4(-5), s4(-1), s4(0),
                                    s4(2),  s4(4),  s4(7)};
   Shape host_shape = ShapeUtil::MakeShape(S4, {3, 5});
@@ -880,8 +882,10 @@ TEST(PjRtFulfillAliasRawBufferCallbackTest, EmptyCallableProducesNullHandle) {
 }
 
 TEST(CommonPjRtClientTest, SwapMemorySpaceRejectsMakeUndonatable) {
+  CpuClientOptions options;
+  options.enable_swap_memory_space = true;
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client,
-                       GetXlaPjrtCpuClient({}));
+                       GetXlaPjrtCpuClient(std::move(options)));
   PjRtDevice* device = client->addressable_devices()[0];
   ASSERT_OK_AND_ASSIGN(PjRtMemorySpace * swap_space,
                        device->memory_space_by_kind(SwapMemorySpace::kKind));

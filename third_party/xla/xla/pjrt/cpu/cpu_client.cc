@@ -390,7 +390,8 @@ absl::StatusOr<std::unique_ptr<PjRtClient>> GetPjRtCpuClient(
     topology = std::make_unique<CpuTopologyDescription>(
         xla::CpuPlatformId(), xla::CpuPlatformName(), xla::CpuPlatformVersion(),
         CpuTopology(cpu_topology_devices,
-                    cpu::TargetMachineOptions(GetDebugOptionsFromFlags())));
+                    cpu::TargetMachineOptions(GetDebugOptionsFromFlags())),
+        options.enable_swap_memory_space);
   } else {
     topology = std::make_unique<CpuTopologyDescription>(*options.topology);
     if (topology->cpu_topology().number_of_devices() != cpu_device_count) {
@@ -398,6 +399,14 @@ absl::StatusOr<std::unique_ptr<PjRtClient>> GetPjRtCpuClient(
           "Number of devices in topology (%d) does not match "
           "cpu_device_count (%d)",
           topology->cpu_topology().number_of_devices(), cpu_device_count);
+    }
+    if (topology->enable_swap_memory_space() !=
+        options.enable_swap_memory_space) {
+      return InvalidArgument(
+          "enable_swap_memory_space in topology (%d) does not match "
+          "CpuClientOptions (%d)",
+          topology->enable_swap_memory_space(),
+          options.enable_swap_memory_space);
     }
   }
 
@@ -582,7 +591,8 @@ std::unique_ptr<CommonPjRtClient> CreatePjRtCpuClient(
   std::vector<std::unique_ptr<PjRtDevice>> generic_devices;
   generic_devices.reserve(topology->cpu_topology().number_of_devices());
   std::vector<std::unique_ptr<PjRtMemorySpace>> memory_spaces;
-  constexpr int num_memory_spaces = 4;
+  const bool enable_swap_memory_space = topology->enable_swap_memory_space();
+  const int num_memory_spaces = enable_swap_memory_space ? 4 : 3;
 
   for (const auto& topology_device : topology->cpu_topology().devices()) {
     auto description = std::make_unique<CpuDeviceDescription>(
@@ -612,10 +622,12 @@ std::unique_ptr<CommonPjRtClient> CreatePjRtCpuClient(
       device->AttachMemorySpace(unpinned_memory_space.get());
       memory_spaces.push_back(std::move(unpinned_memory_space));
 
-      auto swap_memory_space = std::make_unique<SwapMemorySpace>(
-          id * num_memory_spaces + 3, device.get());
-      device->AttachMemorySpace(swap_memory_space.get());
-      memory_spaces.push_back(std::move(swap_memory_space));
+      if (enable_swap_memory_space) {
+        auto swap_memory_space = std::make_unique<SwapMemorySpace>(
+            id * num_memory_spaces + 3, device.get());
+        device->AttachMemorySpace(swap_memory_space.get());
+        memory_spaces.push_back(std::move(swap_memory_space));
+      }
     }
     generic_devices.push_back(std::move(device));
   }
