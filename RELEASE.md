@@ -70,7 +70,11 @@
 *   `tf.dtypes.saturate_cast`: `int64` inputs no longer get a wrong upper limit
     on x86 when the output dtype can hold the `int64` maximum, which clamped
     every value to the `int64` minimum. `uint32` and `uint64` inputs no longer
-    raise `NotFoundError`.
+    raise `NotFoundError`. Floating-point and complex casts to `int64` or
+    `uint64` now clamp overflowing positive values to one input ULP below 2^63
+    or 2^64 on all backends (matching 32-bit casts) to avoid undefined behavior.
+    Backends with saturating conversions (GPU, XLA, arm64) previously returned
+    the exact `int64`/`uint64` maximum.
 *   `tf.data.experimental.CsvDataset` and `make_csv_dataset`: restoring an
     iterator from a checkpoint with `header=True` no longer loses rows or fails
     with a parse error.
