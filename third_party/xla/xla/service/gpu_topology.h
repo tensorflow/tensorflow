@@ -95,6 +95,9 @@ class GpuTopology {
   GpuTopologyProto ToProto() const;
 
   absl::string_view platform_version() const { return platform_version_; }
+  // Returns the number of hardware NVLink domains (fast-interconnect slices).
+  // Note: this is a physical topology count and is not the same as
+  // `num_partitions` in `HloModuleConfig` (logical SPMD/MPMD shards).
   int32_t num_partitions() const { return num_partitions_; }
   int32_t num_hosts_per_partition() const { return num_hosts_per_partition_; }
   int32_t num_devices_per_host() const { return num_devices_per_host_; }
