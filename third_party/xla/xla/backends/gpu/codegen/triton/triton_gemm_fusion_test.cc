@@ -838,6 +838,47 @@ ENTRY e {
   EXPECT_TRUE(RunAndCompare(kHloText, ErrorSpec{/*aabs=*/1e-3, /*arel=*/1e-3}));
 }
 
+TEST_F(TritonGemmTest, DoNotFuseCopyFromReduceDecomposerPastDynamicSlice) {
+  constexpr absl::string_view kHloText = R"(
+HloModule m
+
+add {
+  lhs = f32[] parameter(0)
+  rhs = f32[] parameter(1)
+  ROOT sum = f32[] add(lhs, rhs)
+}
+
+ENTRY e {
+  p0 = f32[16,16,32]{2,1,0} parameter(0)
+  p1 = f32[16,32]{1,0} parameter(1)
+  offset = s32[] parameter(2)
+  transpose = f32[16,16,32]{2,0,1} transpose(p0), dimensions={1,0,2}
+  reshape = f32[4,4,4,4,32]{4,1,0,3,2} reshape(transpose)
+  zero = f32[] constant(0)
+  reduce = f32[4,4,32]{2,1,0} reduce(reshape, zero),
+    dimensions={1,3}, to_apply=add
+  lhs_reshaped = f32[16,32]{1,0} reshape(reduce)
+  c0 = s32[] constant(0)
+  lhs = f32[16,16]{1,0} dynamic-slice(lhs_reshaped, c0, offset),
+    dynamic_slice_sizes={16,16}
+  ROOT dot = f32[16,32]{1,0} dot(lhs, p1),
+    lhs_contracting_dims={0}, rhs_contracting_dims={0}
+})";
+
+  MatchOptimizedHlo(kHloText, R"(
+; CHECK: %fused_computation.gemm_fusion_dot_computation
+; CHECK-NOT: copy(
+; CHECK-NOT: transpose(
+; CHECK: dynamic-slice(
+; CHECK: ROOT {{.*}} = {{.*}} dot(
+; CHECK: ENTRY
+; CHECK: ROOT {{.*}} = {{.*}} fusion(
+; CHECK-SAME: kind=kCustom
+; CHECK-SAME: "__triton_nested_gemm_fusion"
+)");
+  EXPECT_TRUE(RunAndCompare(kHloText, ErrorSpec{/*aabs=*/1e-3, /*arel=*/1e-3}));
+}
+
 // TODO(b/393299275): this is a pure test of fusion logic. It should be moved to
 // a separate, fusion-specific, deviceless test.
 TEST_F(TritonGemmTest, DoNotFuseSplitRhsContractingTranspose) {
