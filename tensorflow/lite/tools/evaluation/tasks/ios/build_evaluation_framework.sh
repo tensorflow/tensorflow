@@ -40,7 +40,7 @@ function build_framework() {
   pushd "${WORKSPACE_ROOT}"
 
 # Build the framework.
-  bazel build --config=ios_arm64 -c opt --cxxopt=-std=c++17 \
+  bazel build --config=ios_arm64 -c opt \
       "//${EVALUATION_DIR}/ios:${FRAMEWORK_TARGET}"
 
 # Get the generated framework path.
