@@ -25,7 +25,6 @@ limitations under the License.
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
-#include "xla/shape.h"
 #include "xla/stream_executor/device_address.h"
 #include "xla/stream_executor/device_address_allocator.h"
 #include "xla/stream_executor/scratch_allocator.h"
@@ -108,12 +107,6 @@ class RedzoneAllocator : public ScratchAllocator {
   absl::StatusOr<RedzoneCheckStatus> CheckRedzones() const;
 
   Stream* stream() const { return stream_; }
-
-  // Create a buffer for a given operation using redzone checker, initialize
-  // based on a given rng state.
-  absl::StatusOr<DeviceAddressBase> CreateBuffer(const xla::Shape& shape,
-                                                 bool initialize_buffers,
-                                                 int64_t& rng_state);
 
  private:
   const int device_ordinal_;

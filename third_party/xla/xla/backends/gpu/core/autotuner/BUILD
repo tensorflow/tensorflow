@@ -1403,6 +1403,7 @@ cc_library(
         "//xla:util",
         "//xla:xla_data_proto_cc",
         "//xla:xla_proto_cc",
+        "//xla/backends/gpu/runtime:stream_executor_util",
         "//xla/hlo/ir:hlo",
         "//xla/stream_executor:device_address",
         "//xla/stream_executor:device_address_allocator",

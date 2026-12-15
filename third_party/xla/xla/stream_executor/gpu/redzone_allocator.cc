@@ -31,9 +31,6 @@ limitations under the License.
 #include "absl/status/statusor.h"
 #include "absl/strings/str_format.h"
 #include "absl/strings/string_view.h"
-#include "xla/backends/gpu/runtime/stream_executor_util.h"
-#include "xla/shape.h"
-#include "xla/shape_util.h"
 #include "xla/stream_executor/device_address.h"
 #include "xla/stream_executor/device_address_allocator.h"
 #include "xla/stream_executor/device_address_handle.h"
@@ -254,17 +251,6 @@ static absl::StatusOr<RedzoneCheckStatus> CheckRedzonesForBuffer(
   }
 
   return RedzoneCheckStatus::OK();
-}
-
-absl::StatusOr<DeviceAddressBase> RedzoneAllocator::CreateBuffer(
-    const xla::Shape& shape, bool initialize_buffers, int64_t& rng_state) {
-  ABSL_ASSIGN_OR_RETURN(stream_executor::DeviceAddressBase buffer,
-                   AllocateBytes(xla::ShapeUtil::ByteSizeOf(shape)));
-  if (initialize_buffers) {
-    xla::gpu::InitializeBuffer(stream(), shape.element_type(), &rng_state,
-                               buffer);
-  }
-  return buffer;
 }
 
 absl::StatusOr<RedzoneCheckStatus> RedzoneAllocator::CheckRedzones() const {
