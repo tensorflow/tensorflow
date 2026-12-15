@@ -13,7 +13,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "xla/service/gpu/gpu_float_support.h"
+#include "xla/backends/gpu/hlo/utils/gpu_float_support.h"
 
 #include <utility>
 
