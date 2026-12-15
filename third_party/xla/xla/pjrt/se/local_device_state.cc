@@ -17,13 +17,16 @@ limitations under the License.
 
 #include <cstddef>
 #include <cstdint>
+#include <iterator>
 #include <memory>
 #include <optional>
 #include <string>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "absl/base/casts.h"
+#include "absl/container/btree_set.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/functional/any_invocable.h"
 #include "absl/log/check.h"
@@ -106,25 +109,42 @@ LocalDeviceState::LocalDeviceState(se::StreamExecutor* executor,
       stream_options.has_value() ? stream_options->num_device_to_device_streams
                                  : kNumDeviceToDeviceStreams;
 
+  // Remove duplicate priority values and sort them in ascending order.
+  absl::btree_set<int> compute_stream_priorities;
+  if (stream_options.has_value()) {
+    compute_stream_priorities.insert(
+        stream_options->compute_stream_priorities.begin(),
+        stream_options->compute_stream_priorities.end());
+  }
+
   auto create_stream =
-      [executor, &stream_options](
+      [executor, &compute_stream_priorities](
           const std::string& name,
-          std::optional<se::StreamPriority> stream_priority_override =
+          std::optional<std::variant<se::StreamPriority, int>> priority =
               std::nullopt) {
-        std::unique_ptr<stream_executor::Stream> stream;
-        if (stream_priority_override.has_value()) {
-          stream = executor->CreateStream(*stream_priority_override).value();
-        } else if (stream_options.has_value()) {
-          stream = executor->CreateStream(stream_options->priority).value();
-        } else {
-          stream = executor->CreateStream().value();
+        if (!priority.has_value() && !compute_stream_priorities.empty()) {
+          // If no priority is given and priorities are specified, use the
+          // largest priority value.
+          priority = *compute_stream_priorities.rbegin();
         }
-        if (stream) {
-          stream->SetName(name);
+        absl::StatusOr<std::unique_ptr<se::Stream>> stream =
+            executor->CreateStream(priority);
+        CHECK_OK(stream) << "Failed to create stream: " << name;
+        if (*stream != nullptr) {
+          (*stream)->SetName(name);
         }
-        return stream;
+        return std::move(*stream);
       };
-  compute_stream_ = create_stream("Compute");
+  if (compute_stream_priorities.empty()) {
+    // One compute stream at the platform's default priority, keyed by 0.
+    compute_streams_.emplace(0, create_stream("Compute"));
+  }
+  for (int priority : compute_stream_priorities) {
+    compute_streams_.emplace(
+        priority,
+        create_stream(absl::StrFormat("Compute (priority %d)", priority),
+                      priority));
+  }
   host_to_device_stream_ = create_stream("Host-to-device");
   if (use_callback_stream) {
     callback_stream_map_ =
@@ -219,7 +239,11 @@ LocalDeviceState::~LocalDeviceState() {
     }
   }
   host_to_device_stream_.reset();
-  compute_stream_.reset();
+  // Destroy the compute streams but keep their entries, so `compute_stream()`
+  // still finds its entry and returns nullptr.
+  for (auto& [priority, stream] : compute_streams_) {
+    stream.reset();
+  }
 
   // 3. Join callback/cleanup threads to execute all pending tasks.
   callback_thread_.reset();
@@ -234,9 +258,11 @@ absl::Status LocalDeviceState::SynchronizeAllActivity() {
   // TODO(phawkins): in theory the call to SynchronizeAllActivity below should
   // suffice. However on the Host platform SynchronizeAllActivity is a dummy
   // implementation that doesn't actually block. To make sure activity has
-  // stopped, also block on the compute stream. If SynchronizeAllActivity is
+  // stopped, also block on the compute streams. If SynchronizeAllActivity is
   // fixed, we could remove the BlockHostUntilDone call.
-  status.Update(compute_stream_->BlockHostUntilDone());
+  for (const auto& [priority, stream] : compute_streams_) {
+    status.Update(stream->BlockHostUntilDone());
+  }
   if (callback_stream_map_.has_value()) {
     absl::MutexLock lock(callback_stream_map_mu_);
     for (auto& callback_stream : callback_stream_map_.value()) {
@@ -246,7 +272,7 @@ absl::Status LocalDeviceState::SynchronizeAllActivity() {
   for (auto& stream : device_to_host_streams_) {
     status.Update(stream->BlockHostUntilDone());
   }
-  bool ok = compute_stream_->parent()->SynchronizeAllActivity();
+  bool ok = compute_stream()->parent()->SynchronizeAllActivity();
   if (!ok) {
     status.Update(Unknown("SynchronizeAllActivity failed."));
   }
@@ -308,6 +334,27 @@ absl::Status LocalDeviceState::ThenExecuteCallback(
         worker->Schedule(std::move(callback));
       },
       std::move(error_cb));
+}
+
+se::Stream* LocalDeviceState::ComputeStreamForPriority(int priority) const {
+  // `compute_streams_` is ordered from the smallest to the largest value.
+  // `lower_bound` returns the first element with a key >= `priority`.
+  auto at_or_above = compute_streams_.lower_bound(priority);
+  // If `priority` <= the first element's key, we use the first element.
+  if (at_or_above == compute_streams_.begin()) {
+    return at_or_above->second.get();
+  }
+  auto below = std::prev(at_or_above);
+  // If `priority` > all the keys, we use the last element.
+  if (at_or_above == compute_streams_.end()) {
+    return below->second.get();
+  }
+  const int64_t distance_above = int64_t{at_or_above->first} - priority;
+  const int64_t distance_below = int64_t{priority} - below->first;
+  // Return the stream with the smaller distance. If the distances are equal,
+  // return the stream with the higher priority.
+  return distance_above < distance_below ? at_or_above->second.get()
+                                         : below->second.get();
 }
 
 se::Stream* LocalDeviceState::GetDeviceToHostStream() {
@@ -386,7 +433,7 @@ std::unique_ptr<se::Stream> LocalDeviceState::BorrowStreamFromPool() {
 
   // The stream pool is empty, create a new stream.
   absl::StatusOr<std::unique_ptr<se::Stream>> stream =
-      compute_stream_->parent()->CreateStream();
+      compute_stream()->parent()->CreateStream();
   CHECK_OK(stream);
   (*stream)->SetName("Pool stream");
   return std::move(*stream);
