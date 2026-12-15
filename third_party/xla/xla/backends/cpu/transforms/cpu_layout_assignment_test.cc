@@ -663,5 +663,47 @@ ENTRY main {
             LayoutUtil::MakeLayout({0, 2, 1}));
   EXPECT_EQ(ag->operand(1)->shape().layout(), LayoutUtil::MakeLayout({0, 1}));
 }
+
+TEST_F(CpuLayoutAssignmentTest, FftMustHaveRowMajorLayout) {
+  constexpr absl::string_view kHlo = R"(
+HloModule FftMustHaveRowMajorLayout
+
+add {
+  lhs = c128[] parameter(0)
+  rhs = c128[] parameter(1)
+  ROOT sum = c128[] add(lhs, rhs)
+}
+
+ENTRY main {
+  p0 = c128[4,4,2,1]{3,2,1,0} parameter(0)
+  t = c128[2,1,4,4]{3,2,1,0} transpose(p0), dimensions={2,3,1,0}
+  fft_ag = c128[2,1,4,4]{0,2,3,1} fft(t), fft_type=FFT, fft_length={4,4}
+  ag = c128[2,2,4,4]{0,1,2,3} all-gather(fft_ag), dimensions={1},
+      replica_groups={{0,1}}
+  fft_rs = c128[2,2,4,4]{0,2,3,1} fft(ag), fft_type=FFT, fft_length={4,4}
+  rs = c128[2,1,4,4]{3,2,1,0} reduce-scatter(fft_rs), dimensions={1},
+      replica_groups={{0,1}}, to_apply=add
+  ROOT out = (c128[2,2,4,4]{3,2,1,0}, c128[2,1,4,4]{3,2,1,0}) tuple(ag, rs)
+}
+)";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo, /*replica_count=*/2));
+  AssignLayouts(module.get());
+
+  const Layout row_major = LayoutUtil::MakeLayout({3, 2, 1, 0});
+  for (absl::string_view name : {"fft_ag", "fft_rs"}) {
+    const HloInstruction* fft = FindInstruction(module.get(), name);
+    EXPECT_EQ(fft->shape().layout(), row_major);
+    EXPECT_EQ(fft->operand(0)->shape().layout(), row_major);
+  }
+  const HloInstruction* ag = FindInstruction(module.get(), "ag");
+  EXPECT_EQ(ag->shape().layout(), LayoutUtil::MakeLayout({0, 2, 3, 1}));
+  EXPECT_EQ(ag->operand(0)->shape().layout(),
+            LayoutUtil::MakeLayout({0, 2, 3, 1}));
+  const HloInstruction* rs = FindInstruction(module.get(), "rs");
+  EXPECT_EQ(rs->shape().layout(), LayoutUtil::MakeLayout({3, 2, 0, 1}));
+  EXPECT_EQ(rs->operand(0)->shape().layout(),
+            LayoutUtil::MakeLayout({3, 2, 0, 1}));
+}
 }  // namespace
 }  // namespace xla

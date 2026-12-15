@@ -102,6 +102,10 @@ static bool OperandsAndResultMustHaveRowMajorLayout(
     return DotOperandsAndResultMustHaveRowMajorLayout(
         instr, target_machine_features, /*allow_runtime_calls=*/true);
   }
+  if (instr.opcode() == HloOpcode::kFft) {
+    // FftThunk requires descending (dim-0-major) input and output layouts.
+    return true;
+  }
   if (instr.opcode() == HloOpcode::kCustomCall) {
     return instr.custom_call_target() == "TopK";
   }

@@ -245,10 +245,12 @@ xla_test(
     backends = ["cpu"],
     deps = [
         "//xla:array3d",
+        "//xla:array4d",
         "//xla:debug_options_flags",
         "//xla:error_spec",
         "//xla:literal",
         "//xla:literal_util",
+        "//xla:types",
         "//xla/hlo/ir:hlo",
         "//xla/service:hlo_module_config",
         "//xla/service:hlo_runner_interface",
@@ -260,6 +262,7 @@ xla_test(
         "//xla/tsl/platform:test",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/types:span",
     ],
 )
 
