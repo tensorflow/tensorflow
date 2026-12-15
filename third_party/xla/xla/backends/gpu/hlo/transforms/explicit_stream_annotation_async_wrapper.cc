@@ -61,9 +61,7 @@ bool IsLocalityAnnotation(absl::string_view annotation) {
 
 bool HasStreamAnnotation(const HloInstruction* instr,
                          absl::string_view annotation) {
-  auto it = instr->frontend_attributes().map().find(kXlaStreamAnnotationAttr);
-  return it != instr->frontend_attributes().map().end() &&
-         it->second == annotation;
+  return instr->get_frontend_attribute(kXlaStreamAnnotationAttr) == annotation;
 }
 
 bool IsMatchingLocalityAsyncPair(const HloInstruction* instr,
@@ -207,9 +205,7 @@ static absl::StatusOr<bool> AsynchronizeInstruction(HloInstruction* instr) {
           "Locality-domain stream annotation requires an existing kCall; got ",
           HloOpcodeString(instr->opcode()), " on ", instr->name()));
     }
-    auto inlineable_it = instr->frontend_attributes().map().find("inlineable");
-    if (inlineable_it == instr->frontend_attributes().map().end() ||
-        inlineable_it->second != "false") {
+    if (instr->get_frontend_attribute("inlineable") != "false") {
       return absl::InvalidArgumentError(absl::StrCat(
           "Locality-domain stream annotation requires a non-inlineable kCall "
           "with inlineable=\"false\": ",

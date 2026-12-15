@@ -2941,10 +2941,8 @@ TEST_F(GpuHloScheduleTest, SchedulingAnnotationsKeepRaggedDotTritonFusion) {
 
   // A ragged-dot XTile fusion is a matmul and keeps its annotation, like a
   // Triton GEMM fusion. Other generic Triton fusions do not.
-  EXPECT_TRUE(
-      ragged->frontend_attributes().map().contains("_scheduling_group_id"));
-  EXPECT_FALSE(
-      generic->frontend_attributes().map().contains("_scheduling_group_id"));
+  EXPECT_TRUE(ragged->has_frontend_attribute("_scheduling_group_id"));
+  EXPECT_FALSE(generic->has_frontend_attribute("_scheduling_group_id"));
   EXPECT_TRUE(order.ExecutesBefore(ag_start, ragged));
   EXPECT_TRUE(order.ExecutesBefore(ragged, ag_done));
 }
