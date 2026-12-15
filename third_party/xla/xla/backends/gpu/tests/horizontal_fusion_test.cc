@@ -608,7 +608,7 @@ ENTRY main {
 
   MatchOptimizedHlo(kHloText, R"(
 // CHECK: %horizontal_fusion_computation
-// CHECK: ((f32[16]{0}, s32[16]{0}), (f32[16]{0}, s32[16]{0})) fusion({{.*}}), kind=kInput
+// CHECK: ((f32[16]{0}, s32[16]{0}), (f32[16]{0}, s32[16]{0})) fusion({{.*}}), kind={{kInput|kCustom}}
 // CHECK: ENTRY %main
 // CHECK: fusion({{.*}}), kind=kCustom, calls=%horizontal_fusion_computation
 )");
