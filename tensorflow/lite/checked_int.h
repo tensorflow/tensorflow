@@ -58,8 +58,7 @@ namespace tflite {
 #endif
 
 // Disables the reports of unsigned wrapping by Clang's
-// `-fsanitize=unsigned-integer-overflow`. GCC has no such check and warns about
-// the attribute.
+// `-fsanitize=unsigned-integer-overflow`.
 #if defined(__clang__)
 #define TFLITE_CHECKED_INT_NO_SANITIZE_UNSIGNED_WRAP \
   __attribute__((no_sanitize("unsigned-integer-overflow")))
@@ -547,6 +546,53 @@ bool DivOverflow(A a, B b, R* res) noexcept {
   }
 }
 
+template <class R>
+bool ModOverflow(R a, R b, R* res) noexcept {
+  bool special = b == 0;
+  if constexpr (std::is_signed_v<R>) {
+    // `a % -1` is 0 for a signed `R`.
+    special = special || b == -1;
+  }
+  if (TFLITE_EXPECT_FALSE(special)) {
+    if (b != 0) {
+      *res = 0;
+    }
+    return b == 0;
+  }
+  *res = static_cast<R>(a % b);
+  return false;
+}
+
+// The remainder has the sign of `a`.
+template <class A, class B, class R>
+bool ModOverflow(A a, B b, R* res) noexcept {
+  if constexpr (kFitsIn<A, R> && kFitsIn<B, R>) {
+    return ModOverflow<R>(static_cast<R>(a), static_cast<R>(b), res);
+  } else if constexpr (kFitsIn<A, R> && kWrapsInto<B, R>) {
+    if (b < 0) {
+      *res = static_cast<R>(a) % WrappingNeg(static_cast<R>(b));
+      return false;
+    }
+    return ModOverflow<R>(static_cast<R>(a), static_cast<R>(b), res);
+  } else if constexpr (kWrapsInto<A, R> && kFitsIn<B, R>) {
+    // Modulo by zero is left to the same-type primitive.
+    if (a < 0 && b != 0) {
+      const R r = WrappingNeg(static_cast<R>(a)) % static_cast<R>(b);
+      *res = WrappingNeg(r);
+      return r != 0;
+    }
+    return ModOverflow<R>(static_cast<R>(a), static_cast<R>(b), res);
+  } else {
+    const SignMagnitude x = ToSignMagnitude(a);
+    const SignMagnitude y = ToSignMagnitude(b);
+    if (y.magnitude == 0) {
+      return true;
+    }
+    return FromSignMagnitude(x.negative, x.magnitude % y.magnitude,
+                             /*wide=*/false, res);
+  }
+}
+
 }  // namespace checked_int_internal
 
 // Wraps an integer value and allows checking if standard arithmetic operations
@@ -624,6 +670,11 @@ class CheckedInt {
     return *this = *this / b;
   }
 
+  template <class U>
+  CheckedInt& operator%=(const CheckedInt<U>& b) noexcept {
+    return *this = *this % b;
+  }
+
   template <class U, typename = std::enable_if_t<std::is_integral_v<U>>>
   CheckedInt& operator+=(U b) noexcept {
     return *this += CheckedInt<U>(b);
@@ -644,6 +695,11 @@ class CheckedInt {
     return *this /= CheckedInt<U>(b);
   }
 
+  template <class U, typename = std::enable_if_t<std::is_integral_v<U>>>
+  CheckedInt& operator%=(U b) noexcept {
+    return *this %= CheckedInt<U>(b);
+  }
+
  private:
   // Helper constructor for operators.
   CheckedInt(T val, bool overflow) : value_(val), overflow_(overflow) {}
@@ -662,6 +718,10 @@ class CheckedInt {
 
   template <class V, class U>
   friend CheckedInt<std::common_type_t<V, U>> operator/(
+      const CheckedInt<V>& a, const CheckedInt<U>& b) noexcept;
+
+  template <class V, class U>
+  friend CheckedInt<std::common_type_t<V, U>> operator%(
       const CheckedInt<V>& a, const CheckedInt<U>& b) noexcept;
 
   template <class U>
@@ -746,6 +806,7 @@ class CheckedInt {
   TFLITE_OVERFLOW_AWARE_INT_MIXED_OP(-)
   TFLITE_OVERFLOW_AWARE_INT_MIXED_OP(*)
   TFLITE_OVERFLOW_AWARE_INT_MIXED_OP(/)
+  TFLITE_OVERFLOW_AWARE_INT_MIXED_OP(%)
   TFLITE_OVERFLOW_AWARE_INT_MIXED_CMP_OP(==)
   TFLITE_OVERFLOW_AWARE_INT_MIXED_CMP_OP(!=)
   TFLITE_OVERFLOW_AWARE_INT_MIXED_CMP_OP(<)
@@ -805,6 +866,19 @@ CheckedInt<std::common_type_t<T, U>> operator/(
   CheckedInt<std::common_type_t<T, U>> res;
   if (TFLITE_EXPECT_FALSE(
           checked_int_internal::DivOverflow(a.value_, b.value_, &res.value_))) {
+    res.overflow_ = true;
+  } else {
+    res.overflow_ = TFLITE_CHECKED_INT_MERGE_OVERFLOW(a.overflow_, b.overflow_);
+  }
+  return res;
+}
+
+template <class T, class U>
+CheckedInt<std::common_type_t<T, U>> operator%(
+    const CheckedInt<T>& a, const CheckedInt<U>& b) noexcept {
+  CheckedInt<std::common_type_t<T, U>> res;
+  if (TFLITE_EXPECT_FALSE(
+          checked_int_internal::ModOverflow(a.value_, b.value_, &res.value_))) {
     res.overflow_ = true;
   } else {
     res.overflow_ = TFLITE_CHECKED_INT_MERGE_OVERFLOW(a.overflow_, b.overflow_);
