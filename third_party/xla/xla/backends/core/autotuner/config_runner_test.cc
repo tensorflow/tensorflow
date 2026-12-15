@@ -47,6 +47,7 @@ namespace {
 
 using absl_testing::StatusIs;
 using ::testing::_;
+using ::testing::ElementsAreArray;
 using ::testing::HasSubstr;
 using ::testing::Not;
 using ::testing::Return;
@@ -799,6 +800,82 @@ TEST_F(ConfigRunnerTest,
   t2.reset();
   ASSERT_OK(status1);
   ASSERT_OK(status2);
+}
+
+class DestroyRecordingProfiler : public MockProfiler {
+ public:
+  MOCK_METHOD(void, DestroyExecutable, (std::unique_ptr<Executable> executable),
+              (override));
+};
+
+TEST_F(ConfigRunnerTest, ProfileAllDestroysEveryCandidateThroughProfiler) {
+  std::atomic<int> executable_destroy_count{0};
+  auto profiler = std::make_unique<DestroyRecordingProfiler>();
+  EXPECT_CALL(*profiler, CreateInputBuffers(_, _)).WillOnce([] {
+    return std::make_unique<InputBuffers>();
+  });
+  EXPECT_CALL(*profiler, Profile(_, _))
+      .WillOnce(Return(ProfileResult(
+          {absl::Seconds(1), ScopedShapedBuffer(Shape(), nullptr, 0)})))
+      .WillOnce(Return(absl::InternalError("execution crash")))
+      .WillOnce(Return(ProfileResult(
+          {absl::Seconds(1), ScopedShapedBuffer(Shape(), nullptr, 0)})));
+  EXPECT_CALL(*profiler, CheckInputBuffers(_))
+      .WillOnce(Return(absl::OkStatus()))
+      .WillOnce(Return(absl::OkStatus()))
+      .WillOnce(Return(absl::InternalError("out of bounds buffer write")));
+  EXPECT_CALL(*profiler, RecordValidatedCandidate(_, _))
+      .Times(::testing::AnyNumber());
+  std::vector<const Executable*> destroyed_executables;
+  EXPECT_CALL(*profiler, DestroyExecutable(_))
+      .Times(3)
+      .WillRepeatedly(
+          [&destroyed_executables](std::unique_ptr<Executable> executable) {
+            destroyed_executables.push_back(executable.get());
+          });
+
+  ConfigRunner::CorrectnessCheckOptions options;
+  options.enable_correctness_check = true;
+  ASSERT_OK_AND_ASSIGN(auto runner,
+                       ConfigRunner::Create(std::move(profiler), options));
+
+  MockCodegenBackend backend;
+  auto succeeds =
+      std::make_unique<CountingDestructorExecutable>(&executable_destroy_count);
+  auto fails_execution =
+      std::make_unique<CountingDestructorExecutable>(&executable_destroy_count);
+  auto fails_redzone_check =
+      std::make_unique<CountingDestructorExecutable>(&executable_destroy_count);
+  const std::vector<const Executable*> executables = {
+      succeeds.get(), fails_execution.get(), fails_redzone_check.get()};
+  std::vector<ConfigRunner::ExecutableCandidate> candidates;
+  candidates.push_back({
+      /*config=*/{&backend, GetTestConfig("succeeds")},
+      /*executable=*/std::move(succeeds),
+  });
+  candidates.push_back({
+      /*config=*/{&backend, GetTestConfig("fails_execution")},
+      /*executable=*/std::move(fails_execution),
+  });
+  candidates.push_back({
+      /*config=*/{&backend, GetTestConfig("fails_redzone_check")},
+      /*executable=*/std::move(fails_redzone_check),
+  });
+
+  ASSERT_OK_AND_ASSIGN(auto profiles,
+                       runner->ProfileAll(std::move(candidates)));
+  ASSERT_THAT(profiles, SizeIs(3));
+  EXPECT_FALSE(profiles[0].failure.has_value());
+  ASSERT_TRUE(profiles[1].failure.has_value());
+  EXPECT_EQ(profiles[1].failure->kind,
+            ConfigRunner::FailureKind::kExecutionFailed);
+  ASSERT_TRUE(profiles[2].failure.has_value());
+  EXPECT_EQ(profiles[2].failure->kind,
+            ConfigRunner::FailureKind::kRedzoneCheckFailed);
+  // Every candidate is destroyed through the profiler before ProfileAll()
+  // returns, including the candidates that failed.
+  EXPECT_THAT(destroyed_executables, ElementsAreArray(executables));
+  EXPECT_EQ(executable_destroy_count.load(std::memory_order_relaxed), 3);
 }
 
 }  // namespace

@@ -25,6 +25,7 @@ limitations under the License.
 
 #include "google/protobuf/any.pb.h"
 #include "absl/algorithm/container.h"
+#include "absl/cleanup/cleanup.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/memory/memory.h"
@@ -137,6 +138,13 @@ ConfigRunner::ConfigProfile ConfigRunner::ProfileCandidate(
     ConfigRunner::ExecutableCandidate candidate, InputBuffers& input_buffers,
     std::vector<OutputCluster>& clusters, bool is_trusted_config,
     bool allow_new_cluster) {
+  // Destroy the executable through the profiler on every return path, so that
+  // device-specific teardown (e.g. unloading device code) does not overlap with
+  // measurements on other threads. This applies to the executable only: the
+  // output buffer in `profile_result` is released through its allocator.
+  absl::Cleanup destroy_executable = [profiler = profiler_.get(), &candidate] {
+    profiler->DestroyExecutable(std::move(candidate.executable));
+  };
   absl::StatusOr<ProfileResult> profile_result =
       profiler_->Profile(candidate.executable.get(), input_buffers);
 

@@ -92,6 +92,11 @@ class GpuProfiler : public Profiler {
                                  ScopedShapedBuffer& reference,
                                  float rtol) override;
 
+  // Destroys the executable while holding a shared lock on the GPU mutex, so
+  // that unloading its device code does not overlap with a timed run on
+  // another thread. Does not take the lock if `executable` is null.
+  void DestroyExecutable(std::unique_ptr<Executable> executable) override;
+
  private:
   explicit GpuProfiler(
       se::StreamExecutor* stream_executor,

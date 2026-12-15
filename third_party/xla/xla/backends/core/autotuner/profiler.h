@@ -18,7 +18,9 @@ limitations under the License.
 
 #include <memory>
 #include <optional>
+#include <utility>
 
+#include "absl/cleanup/cleanup.h"
 #include "absl/log/check.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
@@ -74,9 +76,13 @@ class Profiler {
  public:
   virtual ~Profiler() = default;
 
-  // Profiles a single executable.
+  // Profiles a single executable. The executable is destroyed through
+  // `DestroyExecutable` before this returns, also if profiling fails.
   virtual absl::StatusOr<ProfileResult> Profile(
       std::unique_ptr<Executable> executable) {
+    absl::Cleanup destroy_executable = [this, &executable] {
+      DestroyExecutable(std::move(executable));
+    };
     ABSL_ASSIGN_OR_RETURN(std::unique_ptr<InputBuffers> buffers,
                      CreateInputBuffers(executable.get()));
     return Profile(executable.get(), *buffers);
@@ -116,6 +122,19 @@ class Profiler {
   virtual absl::Status CheckOutputBuffer(ScopedShapedBuffer& output,
                                          ScopedShapedBuffer& reference,
                                          float rtol) = 0;
+
+  // Destroys an executable that was profiled by this profiler. Profilers whose
+  // device can be used by several profiling threads at the same time can
+  // override this to keep the teardown (e.g. unloading device code) from
+  // overlapping with measurements on other threads. Must not be called while
+  // holding the device lock of the profiler.
+  //
+  // Only executables are destroyed through the profiler. Device buffers that
+  // are created for profiling (input and output buffers) are released by their
+  // owners, through the allocator they were allocated from.
+  virtual void DestroyExecutable(std::unique_ptr<Executable> executable) {
+    executable.reset();
+  }
 };
 }  // namespace xla
 

@@ -704,6 +704,24 @@ absl::Status GpuProfiler::CheckOutputBuffer(ScopedShapedBuffer& output,
       });
 }
 
+void GpuProfiler::DestroyExecutable(std::unique_ptr<Executable> executable) {
+  // There is nothing to destroy, so do not wait for the GPU lock.
+  if (executable == nullptr) {
+    return;
+  }
+  // Destroying an executable that has run unloads its device modules. While a
+  // timed run on another thread is in progress, the unload blocks inside the
+  // driver, and it blocks the timed run in turn until the delay kernel of that
+  // run times out. Timed runs hold the GPU mutex exclusively, so a shared lock
+  // keeps the unload out of them.
+  //
+  // Buffers that are released while profiling (outputs of the warm-up and
+  // timed runs, input buffers) are not handled here. They go back to
+  // `allocator_` without the GPU lock.
+  absl::ReaderMutexLock gpu_lock(GetGpuMutex(stream_executor_));
+  executable.reset();
+}
+
 }  // namespace gpu
 
 }  // namespace xla

@@ -19,6 +19,7 @@ limitations under the License.
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -26,6 +27,7 @@ limitations under the License.
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include "absl/base/casts.h"
+#include "absl/functional/any_invocable.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
@@ -34,11 +36,13 @@ limitations under the License.
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "absl/strings/substitute.h"
+#include "absl/synchronization/mutex.h"
 #include "absl/time/time.h"
 #include "absl/types/span.h"
 #include "xla/backends/core/autotuner/profiler.h"
 #include "xla/backends/gpu/core/autotuner/redzone_buffers.h"
 #include "xla/backends/gpu/gpu_compiler.h"
+#include "xla/backends/gpu/runtime/stream_executor_util.h"
 #include "xla/executable_run_options.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_module.h"
@@ -61,6 +65,7 @@ limitations under the License.
 #include "xla/stream_executor/stream.h"
 #include "xla/stream_executor/stream_executor.h"
 #include "xla/stream_executor/stream_executor_address_allocator.h"
+#include "xla/tsl/platform/env.h"
 #include "xla/xla_data.pb.h"
 
 namespace xla {
@@ -214,6 +219,47 @@ class RecordingAllocator : public se::DeviceAddressAllocator {
   uint64_t live_bytes_ = 0;
   uint64_t peak_live_bytes_ = 0;
   std::vector<AllocationRecord> allocations_;
+};
+
+// Whether another thread could acquire the GPU mutex at the time of a probe,
+// in exclusive and in shared mode.
+struct GpuLockProbe {
+  bool exclusive_available = false;
+  bool shared_available = false;
+};
+
+// Probes the GPU mutex of `stream_exec` from a helper thread, so that the
+// result does not depend on whether the calling thread holds the mutex.
+GpuLockProbe ProbeGpuLock(const se::StreamExecutor* stream_exec) {
+  GpuLockProbe probe;
+  absl::Mutex& mu = GetGpuMutex(stream_exec);
+  std::unique_ptr<tsl::Thread> thread(
+      tsl::Env::Default()->StartThread({}, "probe_gpu_lock", [&]() {
+        if (mu.try_lock()) {
+          probe.exclusive_available = true;
+          mu.unlock();
+        }
+        if (mu.try_lock_shared()) {
+          probe.shared_available = true;
+          mu.unlock_shared();
+        }
+      }));
+  thread.reset();  // Joins the helper thread.
+  return probe;
+}
+
+// A `MockExecutable` that runs a callback when it is destroyed.
+class DestructionCallbackExecutable : public MockExecutable {
+ public:
+  DestructionCallbackExecutable(std::shared_ptr<HloModule> module,
+                                absl::AnyInvocable<void() &&> on_destruction)
+      : MockExecutable(std::move(module), /*duration_ns=*/1000),
+        on_destruction_(std::move(on_destruction)) {}
+
+  ~DestructionCallbackExecutable() override { std::move(on_destruction_)(); }
+
+ private:
+  absl::AnyInvocable<void() &&> on_destruction_;
 };
 
 int CountCacheFlushAllocations(const RecordingAllocator& allocator,
@@ -1093,6 +1139,44 @@ TEST_F(GpuProfilerTest, CheckScratchBytesAreDeDuplicated) {
                                           kGemmBackendConfig, kScratchBytes);
 
   EXPECT_THAT(GetScratchBytes(hlo_text), IsOkAndHolds(kScratchBytes));
+}
+
+TEST_F(GpuProfilerTest, DestroysExecutableUnderSharedGpuLock) {
+  auto profiler =
+      GpuProfiler::Create(stream_exec_, ProfileOptions(), allocator_.get());
+  ASSERT_NE(profiler, nullptr);
+  std::optional<GpuLockProbe> probe;
+  profiler->DestroyExecutable(std::make_unique<DestructionCallbackExecutable>(
+      /*module=*/nullptr, [&]() { probe = ProbeGpuLock(stream_exec_); }));
+  ASSERT_TRUE(probe.has_value()) << "The executable was not destroyed.";
+  EXPECT_FALSE(probe->exclusive_available) << "The GPU mutex was not held.";
+  EXPECT_TRUE(probe->shared_available)
+      << "The GPU mutex was held in exclusive mode.";
+}
+
+TEST_F(GpuProfilerTest, OwningProfileDestroysExecutableUnderSharedGpuLock) {
+  constexpr absl::string_view kHloModule = R"hlo(
+    HloModule module
+    ENTRY main {
+      ROOT c = s32[] constant(1)
+    }
+  )hlo";
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHloModule));
+  auto profiler =
+      GpuProfiler::Create(stream_exec_, ProfileOptions(), allocator_.get());
+  ASSERT_NE(profiler, nullptr);
+  std::optional<GpuLockProbe> probe;
+  auto executable = std::make_unique<DestructionCallbackExecutable>(
+      std::move(module), [&]() { probe = ProbeGpuLock(stream_exec_); });
+  // The `Profile` overload that takes ownership of the executable is declared
+  // in `Profiler` and hidden by the overload that `GpuProfiler` declares.
+  Profiler& base_profiler = *profiler;
+  ASSERT_OK(base_profiler.Profile(std::move(executable)));
+  ASSERT_TRUE(probe.has_value()) << "The executable was not destroyed.";
+  EXPECT_FALSE(probe->exclusive_available) << "The GPU mutex was not held.";
+  EXPECT_TRUE(probe->shared_available)
+      << "The GPU mutex was held in exclusive mode.";
 }
 
 }  // namespace
