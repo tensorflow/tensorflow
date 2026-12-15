@@ -51,6 +51,7 @@ limitations under the License.
 #include "xla/shape.h"
 #include "xla/shape_util.h"
 #include "xla/side_effect_util.h"
+#include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/stream_executor/device_description.h"
 #include "xla/stream_executor/semantic_version.h"
 #include "xla/util.h"
@@ -108,8 +109,8 @@ int64_t MaxUnrollFactor(const HloFusionAnalysis* analysis) {
     return kDefaultUnrollFactor;
   }
 
-  // On Blackwell we would like to increase the maximum unroll factor to 8, as
-  // we need more vectorization for full performance.
+  // On Blackwell and newer architectures we would like to increase the maximum
+  // unroll factor to 8, as we need more vectorization for full performance.
   // However we need to check additional conditions:
   //   - Unrolling is potentially bad for fusions with reductions, where one
   //     thread will handle the full reduction dimension, so more unrolling
@@ -135,14 +136,14 @@ int64_t MaxUnrollFactor(const HloFusionAnalysis* analysis) {
   // On PTX level, we can efficiently vectorize up to 128/256 bits (v4/v8.b32).
   // So we allow aggressive unrolling for narrow types to reach this width.
   const int64_t max_vector_bit_width =
-      (analysis->device_info().cuda_compute_capability().IsBlackwell() &&
+      (analysis->device_info().cuda_compute_capability().IsAtLeastBlackwell() &&
        analysis->device_info().compile_time_toolkit_version() >=
            stream_executor::SemanticVersion(12, 9, 0))
           ? 256
           : 128;
   const int max_bits_for_aggressive_unrolling =
       max_vector_bit_width / kDefaultUnrollFactor;
-  if (analysis->device_info().cuda_compute_capability().IsBlackwell() &&
+  if (analysis->device_info().cuda_compute_capability().IsAtLeastBlackwell() &&
       (analysis->emitter_fusion_kind() ==
            HloFusionAnalysis::EmitterFusionKind::kLoop ||
        analysis->emitter_fusion_kind() ==
