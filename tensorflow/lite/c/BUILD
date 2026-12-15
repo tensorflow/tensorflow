@@ -452,6 +452,7 @@ filegroup(
     srcs = [
         "builtin_op_data.h",
         "c_api.h",
+        "c_api_opaque.h",
         "c_api_types.h",
         "common.h",
     ],
