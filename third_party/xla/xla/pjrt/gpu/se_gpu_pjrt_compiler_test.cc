@@ -83,10 +83,12 @@ namespace xla {
 namespace {
 using ::absl_testing::IsOk;
 using ::absl_testing::IsOkAndHolds;
+using ::absl_testing::StatusIs;
 using ::testing::_;
 using ::testing::AllOf;
 using ::testing::ByMove;
 using ::testing::ElementsAre;
+using ::testing::HasSubstr;
 using ::testing::IsNull;
 using ::testing::Optional;
 using ::testing::Property;
@@ -869,6 +871,104 @@ ENTRY Computation() -> s32[] {
                                 Property(&HloInstruction::local_id, 1)),
                           AllOf(Property(&HloInstruction::name, root_name),
                                 Property(&HloInstruction::local_id, 2))));
+}
+
+TEST(StreamExecutorGpuCompilerTest,
+     DevicelessCompilationRejectsInvalidHloModule) {
+  auto mock_compiler = std::make_unique<MockCompiler>();
+  MockCompiler& mock_compiler_ref = *mock_compiler;
+
+  StreamExecutorGpuCompiler pjrt_compiler(CudaId(), std::move(mock_compiler));
+
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<GpuTopology> gpu_topology,
+                       GetSampleH100basedGpuTopology());
+
+  StreamExecutorGpuTopologyDescription topology_description(
+      CudaId(), CudaName(), kFakePlatformVersion, std::move(gpu_topology));
+
+  EXPECT_CALL(mock_compiler_ref, Compile).Times(0);
+  EXPECT_CALL(mock_compiler_ref, CompileAheadOfTime).Times(0);
+
+  constexpr absl::string_view kInvalidSelectAndScatter = R"hlo(
+    HloModule InvalidSelectAndScatter
+
+    select {
+      lhs = f32[] parameter(0)
+      rhs = f32[] parameter(1)
+      ROOT cmp = pred[] compare(lhs, rhs), direction=GE
+    }
+
+    scatter {
+      lhs = f32[] parameter(0)
+      rhs = f32[] parameter(1)
+      ROOT add = f32[] add(lhs, rhs)
+    }
+
+    ENTRY main {
+      operand = f32[4] constant({1.0, 2.0, 3.0, 4.0})
+      source = f32[3,5] parameter(0)
+      init = f32[] constant(0.0)
+      ROOT sas = f32[4] select-and-scatter(operand, source, init),
+        window={size=2 stride=1}, select=select, scatter=scatter
+    }
+  )hlo";
+  ASSERT_OK_AND_ASSIGN(XlaComputation computation,
+                       GetXlaComputation(kInvalidSelectAndScatter));
+  EXPECT_THAT(pjrt_compiler.Compile(CompileOptions(), computation,
+                                    topology_description, /*client=*/nullptr),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("Source shape does not match")));
+}
+
+TEST(StreamExecutorGpuCompilerTest,
+     DevicelessCompilationForwardsRunBackendOnlyFlag) {
+  auto mock_compiler = std::make_unique<MockCompiler>();
+  MockCompiler& mock_compiler_ref = *mock_compiler;
+
+  StreamExecutorGpuCompiler pjrt_compiler(CudaId(), std::move(mock_compiler));
+
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<GpuTopology> gpu_topology,
+                       GetSampleH100basedGpuTopology());
+
+  StreamExecutorGpuTopologyDescription topology_description(
+      CudaId(), CudaName(), kFakePlatformVersion, std::move(gpu_topology));
+
+  constexpr absl::string_view kMixedPrecisionAdd = R"hlo(
+    HloModule MixedPrecisionAdd
+
+    ENTRY main {
+      p0 = f16[4] parameter(0)
+      p1 = f16[4] parameter(1)
+      ROOT add = f32[4] add(p0, p1)
+    }
+  )hlo";
+  ASSERT_OK_AND_ASSIGN(XlaComputation computation,
+                       GetXlaComputation(kMixedPrecisionAdd));
+
+  EXPECT_CALL(mock_compiler_ref, Compile).Times(0);
+  EXPECT_CALL(mock_compiler_ref, CompileAheadOfTime).Times(0);
+
+  CompileOptions default_options{};
+  EXPECT_THAT(
+      pjrt_compiler.Compile(default_options, computation, topology_description,
+                            /*client=*/nullptr),
+      StatusIs(
+          absl::StatusCode::kInternal,
+          HasSubstr("Expected instruction to have shape equal to f16[4]")));
+
+  EXPECT_CALL(mock_compiler_ref, PlatformId)
+      .WillRepeatedly(Return(stream_executor::cuda::kCudaPlatformId));
+  EXPECT_CALL(mock_compiler_ref, CompileAheadOfTime)
+      .WillOnce([&](std::unique_ptr<HloModule> module,
+                    const AotCompilationOptions& options) {
+        return MakeMockCompiledModule(std::move(module));
+      });
+
+  CompileOptions run_backend_only_options{};
+  run_backend_only_options.executable_build_options.set_run_backend_only(true);
+  EXPECT_THAT(pjrt_compiler.Compile(run_backend_only_options, computation,
+                                    topology_description, /*client=*/nullptr),
+              IsOk());
 }
 
 }  // namespace

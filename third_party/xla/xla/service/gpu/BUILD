@@ -67,14 +67,6 @@ xla_cc_test(
     ],
 )
 
-cc_library(
-    name = "gpu_memory_space_assignment",
-    hdrs = ["gpu_memory_space_assignment.h"],
-    compatible_with = get_compatible_with_portable(),
-    tags = if_google(["avoid_dep"]),
-    deps = ["//xla/backends/gpu/hlo/analysis:gpu_memory_space_assignment"],
-)
-
 # Forwarding proto target kept temporarily for downstream consumers (e.g. JAX).
 tf_proto_library(
     name = "launch_dimensions_proto",
