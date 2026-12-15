@@ -18,8 +18,8 @@
 load("//third_party:repo.bzl", "tf_http_archive", "tf_mirror_urls")
 
 def repo():
-    STABLEHLO_COMMIT = "d6996792bc1ffa58f498fd63b802e4d53292439b"
-    STABLEHLO_SHA256 = "84a2fe62e868907634670f3aecc6cc7ae0c001fc4df48b536951ba1af47852db"
+    STABLEHLO_COMMIT = "83c53018c05458b00484b9162e6b54d13a352cff"
+    STABLEHLO_SHA256 = "eb00f9a6defd7a5fad2fb4696b1ab3e65ac3e07dc9af9ef95ae9614ecf47b628"
 
     tf_http_archive(
         name = "stablehlo",
