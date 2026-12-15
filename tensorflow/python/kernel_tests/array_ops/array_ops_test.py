@@ -2471,7 +2471,8 @@ class SortedSearchTest(test_util.TensorFlowTestCase):
 
   def testMismatchedOuterDimensions(self):
     for sequence_shape, values_shape in [([1, 2], [1]), ([1, 2, 3], [2, 1, 1])]:
-      with self.subTest(sequence_shape=sequence_shape, values_shape=values_shape):
+      with self.subTest(
+          sequence_shape=sequence_shape, values_shape=values_shape):
         with self.assertRaisesRegex(ValueError, "matching outer dimensions"):
           array_ops.searchsorted(array_ops.zeros(sequence_shape),
                                  array_ops.zeros(values_shape))
