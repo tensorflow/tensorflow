@@ -41,7 +41,7 @@ absl::StatusOr<Tiles> PropagateTilesToInputs(
     TilingSpace& tiling_space, const HloInstruction& hlo,
     absl::Span<const Tile> output_tiles);
 
-absl::StatusOr<Tiles> PropagateTileToOutput(const TilingSpace& tiling_space,
+absl::StatusOr<Tiles> PropagateTileToOutput(TilingSpace& tiling_space,
                                             const HloInstruction& hlo,
                                             const Tile& input_tile,
                                             int64_t input_index);

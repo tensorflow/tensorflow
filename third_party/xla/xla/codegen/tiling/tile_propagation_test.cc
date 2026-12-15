@@ -1338,17 +1338,24 @@ TEST_F(TilePropagationTest, AllowSymbolicTilingOfRehsapeButRejectsConcrete) {
       TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
                           &mlir_context_));
 
-  // Before AssignTileSizes: ACCEPTED as the tiling space is symbolic.
-  EXPECT_TRUE(PropagateTileToInput(*tiling_space, *root,
-                                   tiling_space->tiled_roots()[0], 0)
-                  .ok());
+  EXPECT_OK(PropagateTileToInput(*tiling_space, *root,
+                                 tiling_space->tiled_roots()[0], 0));
+  EXPECT_FALSE(tiling_space->IsSatisfiedBy({10}));
+  EXPECT_TRUE(tiling_space->IsSatisfiedBy({16}));
+  EXPECT_THAT(tiling_space->AssignTileSizes({10}),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("do not satisfy constraint")));
 
-  // After AssignTileSizes: REJECTED as "Multiple dimensions are partially tiled
-  // tile_size [1, 1, 3, 2], dims [4, 4, 4, 4]".
-  ASSERT_OK(tiling_space->AssignTileSizes({10}));
-  Tile input_tile = tiling_space->tiled_roots()[0];
+  // Without symbolic constraints, concrete propagation rejects tile size 10
+  // as "Multiple dimensions are partially tiled".
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<TilingSpace> concrete_space,
+      TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
+                          &mlir_context_));
+  ASSERT_OK(concrete_space->AssignTileSizes({10}));
+  Tile input_tile = concrete_space->tiled_roots()[0];
   input_tile.Simplify();
-  EXPECT_THAT(PropagateTileToInput(*tiling_space, *root, input_tile, 0),
+  EXPECT_THAT(PropagateTileToInput(*concrete_space, *root, input_tile, 0),
               StatusIs(absl::StatusCode::kUnimplemented));
 }
 

@@ -16,11 +16,24 @@ limitations under the License.
 #include "xla/codegen/tiling/reshape_analysis.h"
 
 #include <cstdint>
+#include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include "absl/log/check.h"
+#include "absl/status/statusor.h"
+#include "mlir/IR/MLIRContext.h"
+#include "xla/codegen/tiling/tile.h"
+#include "xla/codegen/tiling/tiling_space.h"
+#include "xla/hlo/analysis/interval.h"
+#include "xla/hlo/analysis/symbolic_expr.h"
+#include "xla/hlo/analysis/symbolic_map.h"
+#include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
+#include "xla/hlo/testlib/verified_hlo_module.h"
+#include "xla/hlo/utils/hlo_traversal.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
 #include "xla/xla_data.pb.h"
@@ -29,6 +42,8 @@ namespace xla::gpu {
 namespace {
 
 using ::testing::Eq;
+using ::testing::IsEmpty;
+using ::testing::Not;
 using ::testing::Pointwise;
 
 struct ReshapeTestCase {
@@ -116,6 +131,191 @@ INSTANTIATE_TEST_SUITE_P(
     [](const ::testing::TestParamInfo<ReshapeAnalysisTest::ParamType>& info) {
       return info.param.name;
     });
+
+class CollapseReshapeConstraintTest : public HloHardwareIndependentTestBase {
+ public:
+  CollapseReshapeConstraintTest() {
+    RegisterSymbolicExprStorage(&mlir_context_);
+  }
+
+  std::unique_ptr<TilingSpace> CreateTwoDimTilingSpace() {
+    absl::StatusOr<std::unique_ptr<VerifiedHloModule>> module =
+        ParseAndReturnVerifiedModule(R"(
+      HloModule m
+      ENTRY e {
+        p0 = f32[8, 4] parameter(0)
+        ROOT a0 = f32[8, 4] exponential(p0)
+      }
+    )");
+    CHECK_OK(module);
+    module_ = *std::move(module);
+    auto fusion_adaptor = HloFusionAdaptor::ForInstruction(
+        module_->entry_computation()->root_instruction());
+    absl::StatusOr<std::unique_ptr<TilingSpace>> tiling_space =
+        TilingSpace::Create(*fusion_adaptor, &mlir_context_);
+    CHECK_OK(tiling_space);
+    return *std::move(tiling_space);
+  }
+
+  DimTile MakeDimTile(SymbolicExpr size, int64_t upper_bound,
+                      int64_t stride = 1) {
+    return DimTile{
+        /*offset=*/CreateSymbolicConstant(0, &mlir_context_),
+        /*size=*/size,
+        /*stride=*/CreateSymbolicConstant(stride, &mlir_context_),
+        /*upper_bound=*/CreateSymbolicConstant(upper_bound, &mlir_context_),
+    };
+  }
+
+  mlir::MLIRContext mlir_context_;
+  std::unique_ptr<VerifiedHloModule> module_;
+};
+
+TEST_F(CollapseReshapeConstraintTest, PositiveConstantInnerDimMatchesFullDim) {
+  std::unique_ptr<TilingSpace> tiling_space = CreateTwoDimTilingSpace();
+  // Tile size variable for dim 0 is var_id = num_dims + 0 = 2.
+  SymbolicExpr ts0 = CreateSymbolicVariable(2, &mlir_context_);
+  SymbolicExpr const4 = CreateSymbolicConstant(4, &mlir_context_);
+  std::vector<DimTile> source_tiles = {MakeDimTile(ts0, 8),
+                                       MakeDimTile(const4, 4)};
+
+  AddCollapseReshapeConstraint(*tiling_space, /*source_dims=*/{8, 4},
+                               source_tiles);
+
+  EXPECT_THAT(tiling_space->constraints(), IsEmpty());
+  EXPECT_TRUE(tiling_space->IsSatisfiedBy({1, 4}));
+  EXPECT_TRUE(tiling_space->IsSatisfiedBy({2, 4}));
+  EXPECT_TRUE(tiling_space->IsSatisfiedBy({8, 4}));
+}
+
+TEST_F(CollapseReshapeConstraintTest, PositiveConstantInnerDimIsPartial) {
+  std::unique_ptr<TilingSpace> tiling_space = CreateTwoDimTilingSpace();
+  SymbolicExpr ts0 = CreateSymbolicVariable(2, &mlir_context_);
+  SymbolicExpr const2 = CreateSymbolicConstant(2, &mlir_context_);
+  std::vector<DimTile> source_tiles = {MakeDimTile(ts0, 8),
+                                       MakeDimTile(const2, 4)};
+
+  AddCollapseReshapeConstraint(*tiling_space, /*source_dims=*/{8, 4},
+                               source_tiles);
+
+  EXPECT_THAT(tiling_space->constraints(), Not(IsEmpty()));
+  EXPECT_TRUE(tiling_space->IsSatisfiedBy({1, 2}));
+  EXPECT_FALSE(tiling_space->IsSatisfiedBy({2, 2}));
+  EXPECT_FALSE(tiling_space->IsSatisfiedBy({8, 2}));
+}
+
+TEST_F(CollapseReshapeConstraintTest, PositiveConstantOuterDimIsPartial) {
+  std::unique_ptr<TilingSpace> tiling_space = CreateTwoDimTilingSpace();
+  SymbolicExpr const2 = CreateSymbolicConstant(2, &mlir_context_);
+  // Tile size variable for dim 1 is var_id = num_dims + 1 = 3.
+  SymbolicExpr ts1 = CreateSymbolicVariable(3, &mlir_context_);
+  std::vector<DimTile> source_tiles = {MakeDimTile(const2, 8),
+                                       MakeDimTile(ts1, 4)};
+
+  AddCollapseReshapeConstraint(*tiling_space, /*source_dims=*/{8, 4},
+                               source_tiles);
+
+  EXPECT_THAT(tiling_space->constraints(), Not(IsEmpty()));
+  EXPECT_TRUE(tiling_space->IsSatisfiedBy({2, 1}));
+  EXPECT_FALSE(tiling_space->IsSatisfiedBy({2, 2}));
+  EXPECT_TRUE(tiling_space->IsSatisfiedBy({2, 4}));
+}
+
+TEST_F(CollapseReshapeConstraintTest, SkipsWhenOuterDimHasNonUnitStride) {
+  std::unique_ptr<TilingSpace> tiling_space = CreateTwoDimTilingSpace();
+  SymbolicExpr ts0 = CreateSymbolicVariable(2, &mlir_context_);
+  SymbolicExpr ts1 = CreateSymbolicVariable(3, &mlir_context_);
+  std::vector<DimTile> source_tiles = {
+      MakeDimTile(ts0, /*upper_bound=*/8, /*stride=*/2),
+      MakeDimTile(ts1, /*upper_bound=*/4)};
+
+  AddCollapseReshapeConstraint(*tiling_space, /*source_dims=*/{8, 4},
+                               source_tiles);
+
+  EXPECT_THAT(tiling_space->constraints(), IsEmpty());
+}
+
+class ExpandReshapeConstraintTest : public HloHardwareIndependentTestBase {
+ public:
+  ExpandReshapeConstraintTest() { RegisterSymbolicExprStorage(&mlir_context_); }
+
+  std::unique_ptr<TilingSpace> CreateOneDimTilingSpace() {
+    absl::StatusOr<std::unique_ptr<VerifiedHloModule>> module =
+        ParseAndReturnVerifiedModule(R"(
+      HloModule m
+      ENTRY e {
+        p0 = f32[12] parameter(0)
+        ROOT a0 = f32[12] exponential(p0)
+      }
+    )");
+    CHECK_OK(module);
+    module_ = *std::move(module);
+    auto fusion_adaptor = HloFusionAdaptor::ForInstruction(
+        module_->entry_computation()->root_instruction());
+    absl::StatusOr<std::unique_ptr<TilingSpace>> tiling_space =
+        TilingSpace::Create(*fusion_adaptor, &mlir_context_);
+    CHECK_OK(tiling_space);
+    return *std::move(tiling_space);
+  }
+
+  mlir::MLIRContext mlir_context_;
+  std::unique_ptr<VerifiedHloModule> module_;
+};
+
+TEST_F(ExpandReshapeConstraintTest, SkipsWhenStrideIsNonUnit) {
+  std::unique_ptr<TilingSpace> tiling_space = CreateOneDimTilingSpace();
+  SymbolicExpr tid0 = CreateDimExpr(0, &mlir_context_);
+  SymbolicExpr ts0 = CreateSymbolicVariable(1, &mlir_context_);
+  DimTile source_dt{
+      /*offset=*/tid0 * ts0,
+      /*size=*/ts0,
+      /*stride=*/CreateSymbolicConstant(2, &mlir_context_),
+      /*upper_bound=*/CreateSymbolicConstant(12, &mlir_context_),
+  };
+
+  AddExpandReshapeConstraint(*tiling_space, /*source_dim_size=*/12, source_dt,
+                             /*source_constraints=*/{},
+                             /*target_dims=*/{3, 4});
+
+  EXPECT_THAT(tiling_space->constraints(), IsEmpty());
+}
+
+TEST_F(ExpandReshapeConstraintTest, SkipsWhenOffsetIsNonCanonical) {
+  std::unique_ptr<TilingSpace> tiling_space = CreateOneDimTilingSpace();
+  SymbolicExpr tid0 = CreateDimExpr(0, &mlir_context_);
+  SymbolicExpr ts0 = CreateSymbolicVariable(1, &mlir_context_);
+  DimTile source_dt{
+      /*offset=*/tid0 * ts0 + CreateSymbolicConstant(1, &mlir_context_),
+      /*size=*/ts0,
+      /*stride=*/CreateSymbolicConstant(1, &mlir_context_),
+      /*upper_bound=*/CreateSymbolicConstant(12, &mlir_context_),
+  };
+
+  AddExpandReshapeConstraint(*tiling_space, /*source_dim_size=*/12, source_dt,
+                             /*source_constraints=*/{},
+                             /*target_dims=*/{3, 4});
+
+  EXPECT_THAT(tiling_space->constraints(), IsEmpty());
+}
+
+TEST_F(ExpandReshapeConstraintTest, SkipsWhenSourceConstraintRestrictsDomain) {
+  std::unique_ptr<TilingSpace> tiling_space = CreateOneDimTilingSpace();
+  SymbolicExpr tid0 = CreateDimExpr(0, &mlir_context_);
+  SymbolicExpr ts0 = CreateSymbolicVariable(1, &mlir_context_);
+  DimTile source_dt{
+      /*offset=*/tid0 * ts0,
+      /*size=*/ts0,
+      /*stride=*/CreateSymbolicConstant(1, &mlir_context_),
+      /*upper_bound=*/CreateSymbolicConstant(12, &mlir_context_),
+  };
+  std::vector<std::pair<SymbolicExpr, Interval>> source_constraints = {
+      {tid0 * ts0, Interval{0, 5}}};
+
+  AddExpandReshapeConstraint(*tiling_space, /*source_dim_size=*/12, source_dt,
+                             source_constraints, /*target_dims=*/{3, 4});
+
+  EXPECT_THAT(tiling_space->constraints(), IsEmpty());
+}
 
 }  // namespace
 }  // namespace xla::gpu

@@ -1,6 +1,7 @@
 // RUN: hlo-opt %s --platform=gpu --xla_gpu_target_config_filename=%S/../../../../target_config/specs/h100_sxm.txtpb --logtostderr --vmodule=tile_propagation=2 2>&1 | FileCheck %s
 
-// CHECK: Skipping reshape contiguity check as tile sizes are not assigned yet.
+// CHECK: Constraints:
+// CHECK-NEXT: 256 mod v3 in [0, 0] || v3 mod 256 in [0, 0]
 // CHECK: ROOT {{.*}} = bf16[4096,16,4096]{{.*}} fusion({{.*}}), kind=kCustom, calls=%{{.*}}gemm_fusion_tmp_11_computation, backend_config={{{.*}}"kind":"__triton_nested_gemm_fusion"
 
 gemm_fusion_tmp_11_computation {

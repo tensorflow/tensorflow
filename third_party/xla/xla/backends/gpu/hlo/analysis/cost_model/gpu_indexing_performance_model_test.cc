@@ -2061,6 +2061,86 @@ ENTRY main {
 }
 
 TEST_F(GpuIndexingPerformanceModelTest,
+       TryFindBestTilingForFusionAsync_ReduceBelowMinTileSizeFloorRejected) {
+  // Concatenate operands of sizes 10 and 14 along the reduction dimension have
+  // gcd = 2, so the largest power-of-two tile size satisfying the constraints
+  // is 2, which is below the minimum reduction tile size floor (4).
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(R"hlo(
+HloModule m
+
+add {
+  p0 = f32[] parameter(0)
+  p1 = f32[] parameter(1)
+  ROOT add = f32[] add(p0, p1)
+}
+
+reduce_fusion {
+  p0 = f32[64,10] parameter(0)
+  p1 = f32[64,14] parameter(1)
+  concat = f32[64,24] concatenate(p0, p1), dimensions={1}
+  init = f32[] constant(0)
+  ROOT reduce = f32[64] reduce(concat, init), dimensions={1}, to_apply=add
+}
+
+ENTRY main {
+  p0 = f32[64,10] parameter(0)
+  p1 = f32[64,14] parameter(1)
+  ROOT fusion = f32[64] fusion(p0, p1), kind=kCustom, calls=reduce_fusion,
+    backend_config={"fusion_backend_config":{"kind":"__triton"}}
+})hlo"));
+
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  ASSERT_OK_AND_ASSIGN(TiledRunTimeDataOrError tiled_runtime_data_or_error,
+                       indexing_cost_model_
+                           .TryFindBestTilingForFusionAsync(
+                               *HloFusionAdaptor::ForInstruction(root))
+                           .Await());
+  EXPECT_TRUE(
+      std::holds_alternative<FusionDecision>(tiled_runtime_data_or_error));
+}
+
+TEST_F(GpuIndexingPerformanceModelTest,
+       TryFindBestTilingForFusionAsync_TinyUntiledReduceSucceeds) {
+  // Unconstrained reduction with reduction_size == 2 (< min reduction tile size
+  // floor) still succeeds untiled.
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(R"hlo(
+HloModule m
+
+add {
+  p0 = f32[] parameter(0)
+  p1 = f32[] parameter(1)
+  ROOT add = f32[] add(p0, p1)
+}
+
+reduce_fusion {
+  p0 = f32[64,2] parameter(0)
+  init = f32[] constant(0)
+  ROOT reduce = f32[64] reduce(p0, init), dimensions={1}, to_apply=add
+}
+
+ENTRY main {
+  p0 = f32[64,2] parameter(0)
+  ROOT fusion = f32[64] fusion(p0), kind=kCustom, calls=reduce_fusion,
+    backend_config={"fusion_backend_config":{"kind":"__triton"}}
+})hlo"));
+
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  ASSERT_OK_AND_ASSIGN(TiledRunTimeDataOrError tiled_runtime_data_or_error,
+                       indexing_cost_model_
+                           .TryFindBestTilingForFusionAsync(
+                               *HloFusionAdaptor::ForInstruction(root))
+                           .Await());
+  ASSERT_TRUE(
+      std::holds_alternative<TiledRunTimeData>(tiled_runtime_data_or_error));
+  const TiledRunTimeData& tiled_runtime_data =
+      std::get<TiledRunTimeData>(tiled_runtime_data_or_error);
+  EXPECT_THAT(tiled_runtime_data.block_level_parameters.sequential_tile_sizes,
+              IsEmpty());
+}
+
+TEST_F(GpuIndexingPerformanceModelTest,
        EstimateRunTimeForTiledFusion_DotWithEpilogue) {
   ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(R"(
 HloModule m

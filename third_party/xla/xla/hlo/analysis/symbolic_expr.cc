@@ -1135,6 +1135,21 @@ bool SymbolicExpr::IsMultipleOf(int64_t factor) const {
   return GetLargestKnownDivisor(*this) % SafeAbs(factor) == 0;
 }
 
+std::optional<int64_t> SymbolicExpr::TryGetConstantValue() const {
+  if (!*this) {
+    return std::nullopt;
+  }
+  SymbolicExpr canonical = Canonicalize();
+  if (canonical.GetType() == SymbolicExprType::kConstant) {
+    return canonical.GetValue();
+  }
+  return std::nullopt;
+}
+
+bool SymbolicExpr::IsConstantValue(int64_t value) const {
+  return TryGetConstantValue() == value;
+}
+
 void SymbolicExpr::Walk(
     const std::function<void(SymbolicExpr)>& callback) const {
   if (!*this) {

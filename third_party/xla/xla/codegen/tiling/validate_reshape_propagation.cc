@@ -162,20 +162,29 @@ absl::Status ValidateConfig(const Shape& from_shape, const Shape& to_shape,
       Tiles input_tiles,
       PropagateTileToInput(*tiling_space, *reshape, output_tile, 0));
   CHECK_EQ(input_tiles.size(), 1);
-  Tile input_tile = input_tiles[0];
-  ABSL_RETURN_IF_ERROR(tiling_space->AssignTileSizes(config.sizes));
-  llvm::DenseMap<SymbolicExpr, SymbolicExpr> replacement_map =
-      GetTileSizeReplacementMap(*tiling_space);
 
+  // Assign concrete tile sizes on a separate unconstrained TilingSpace so
+  // symbolic reshape constraints added during symbolic propagation do not
+  // reject configs before equivalence and concrete propagation are compared.
+  ABSL_ASSIGN_OR_RETURN(
+      std::unique_ptr<TilingSpace> concrete_space,
+      TilingSpace::Create(*HloFusionAdaptor::ForInstruction(reshape),
+                          mlir_context));
+  ABSL_RETURN_IF_ERROR(concrete_space->AssignTileSizes(config.sizes));
+  llvm::DenseMap<SymbolicExpr, SymbolicExpr> replacement_map =
+      GetTileSizeReplacementMap(*concrete_space);
+
+  Tile input_tile = input_tiles[0].CloneWithNewTilingSpace(*concrete_space);
   input_tile.Replace(replacement_map);
   input_tile.Simplify();
+  output_tile = output_tile.CloneWithNewTilingSpace(*concrete_space);
   output_tile.Replace(replacement_map);
   output_tile.Simplify();
 
   absl::Status equivalent = VerifyTileEquivalence(
-      output_tile, from_shape, input_tile, to_shape, tiling_space.get());
+      output_tile, from_shape, input_tile, to_shape, concrete_space.get());
   absl::StatusOr<Tiles> concrete_propagation_result =
-      PropagateTileToInput(*tiling_space, *reshape, output_tile, 0);
+      PropagateTileToInput(*concrete_space, *reshape, output_tile, 0);
   if (equivalent.ok() == concrete_propagation_result.ok()) {
     if (equivalent.ok()) {
       stats.true_positives++;

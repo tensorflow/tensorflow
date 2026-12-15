@@ -470,6 +470,25 @@ TEST_F(SymbolicExprTest, IsMultipleOf) {
   EXPECT_FALSE(((v0 * 10).ceilDiv(2)).IsMultipleOf(2));
 }
 
+TEST_F(SymbolicExprTest, TryGetAndIsConstantValue) {
+  EXPECT_EQ(SymbolicExpr().TryGetConstantValue(), std::nullopt);
+  EXPECT_FALSE(SymbolicExpr().IsConstantValue(0));
+
+  EXPECT_EQ(c5.TryGetConstantValue(), 5);
+  EXPECT_TRUE(c5.IsConstantValue(5));
+  EXPECT_FALSE(c5.IsConstantValue(3));
+
+  SymbolicExpr simplifies_to_const = (v0 - v0) + 5;
+  EXPECT_EQ(simplifies_to_const.TryGetConstantValue(), 5);
+  EXPECT_TRUE(simplifies_to_const.IsConstantValue(5));
+  EXPECT_FALSE(simplifies_to_const.IsConstantValue(0));
+
+  EXPECT_EQ(v0.TryGetConstantValue(), std::nullopt);
+  EXPECT_FALSE(v0.IsConstantValue(0));
+  EXPECT_EQ((v0 + 1).TryGetConstantValue(), std::nullopt);
+  EXPECT_FALSE((v0 + 1).IsConstantValue(1));
+}
+
 TEST_F(SymbolicExprTest, Hashing) {
   absl::flat_hash_set<SymbolicExpr> set;
 

@@ -123,6 +123,14 @@ class SymbolicExpr {
   // Return true if the expression is a multiple of `factor`.
   bool IsMultipleOf(int64_t factor) const;
 
+  // Returns the constant value of this expression if it simplifies to one
+  // (after canonicalization), or `std::nullopt` otherwise.
+  std::optional<int64_t> TryGetConstantValue() const;
+
+  // Returns true if this expression simplifies to the given constant `value`
+  // (after canonicalization).
+  bool IsConstantValue(int64_t value) const;
+
   SymbolicExpr operator+(int64_t v) const;
   SymbolicExpr operator+(SymbolicExpr other) const;
   SymbolicExpr operator-() const;

@@ -95,15 +95,6 @@ DimTile GetDimTile(const TilingSpace::DimensionInfo& dim_info,
       /*upper_bound=*/CreateSymbolicConstant(dim_info.dimension_size, ctx)};
 }
 
-// Returns the constant value of the symbolic expr if it simplifies to one.
-std::optional<int64_t> TryGetConstantValue(const SymbolicExpr& expr) {
-  auto canonical = expr.Canonicalize();
-  if (canonical.GetType() == SymbolicExprType::kConstant) {
-    return canonical.GetValue();
-  }
-  return std::nullopt;
-}
-
 // Computes the interval of values `expr` can take over the concrete
 // `tiling_space`. Returns an infeasible interval if the domain under
 // `constraints` is known to be empty. Requires `!tiling_space.IsSymbolic()`.
@@ -146,28 +137,6 @@ Interval ComputeExpressionRange(
   }
   return indexing_map.GetRangeEvaluator().ComputeExpressionRange(
       indexing_map.GetSymbolicMap().GetResult(0));
-}
-
-// Returns true if the symbolic expression simplifies to the given constant.
-bool IsConstantValue(const SymbolicExpr& expr, int64_t value) {
-  auto val = TryGetConstantValue(expr);
-  return val.has_value() && *val == value;
-}
-
-// Returns true if the tile fully covers the given dimension size.
-// This is the case if size == dim or size * stride == dim.
-bool DimIsFullyCovered(const DimTile& tile, int64_t dim) {
-  auto size_val = TryGetConstantValue(tile.size);
-  if (!size_val.has_value()) {
-    return false;
-  }
-
-  if (*size_val == dim) {
-    return true;
-  }
-
-  auto stride_val = TryGetConstantValue(tile.stride);
-  return stride_val.has_value() && (*size_val * *stride_val) == dim;
 }
 
 Tiles PropagateTileToInputForCwiseOp(const HloInstruction& hlo,
@@ -303,7 +272,7 @@ absl::Status ConstrainOrVerifyConcatenateAlignment(
   }
   SymbolicExpr base_offset_expr = offset_expr.Replace(zero_map);
   std::optional<int64_t> base_offset_val =
-      TryGetConstantValue(base_offset_expr);
+      base_offset_expr.TryGetConstantValue();
   if (!base_offset_val.has_value()) {
     // TODO(b/592958831): Support symbolic concatenate constraints for `reverse`
     // (where `base_offset_expr` depends on tile size symbols `s_r`). Currently
@@ -391,7 +360,7 @@ absl::Status ConstrainOrVerifyConcatenateAlignment(
     }
 
     if (std::optional<int64_t> tile_size =
-            TryGetConstantValue(*remapped_tile_size);
+            remapped_tile_size->TryGetConstantValue();
         tile_size.has_value() && *tile_size <= 0) {
       return absl::FailedPreconditionError(absl::StrCat(
           "Tiling propagation rejected for ", concatenate.ToString(),
@@ -408,7 +377,7 @@ absl::Status ConstrainOrVerifyConcatenateAlignment(
   // Concrete tile sizes case.
   SymbolicExpr relative_offset =
       (offset_expr - CreateSymbolicConstant(base_offset, ctx)).Canonicalize();
-  std::optional<int64_t> tile_size_val = TryGetConstantValue(tile_size_expr);
+  std::optional<int64_t> tile_size_val = tile_size_expr.TryGetConstantValue();
   if (!tile_size_val.has_value()) {
     return absl::FailedPreconditionError(absl::StrCat(
         "Tiling propagation rejected for ", concatenate.ToString(),
@@ -532,9 +501,9 @@ absl::StatusOr<Tiles> PropagateTileToInputForConcatenateOp(
           output_tile.constraints());
       if (offset_range.IsFeasible() && offset_range.lower < 0) {
         std::optional<int64_t> tile_size =
-            TryGetConstantValue(op_tile.dim_tiles()[concat_dim].size);
+            op_tile.dim_tiles()[concat_dim].size.TryGetConstantValue();
         std::optional<int64_t> stride =
-            TryGetConstantValue(op_tile.dim_tiles()[concat_dim].stride);
+            op_tile.dim_tiles()[concat_dim].stride.TryGetConstantValue();
         if (tile_size.has_value() && *tile_size >= 1 && stride.has_value() &&
             *stride > 0) {
           min_offset = -(*tile_size - 1) * *stride;
@@ -708,7 +677,7 @@ Tiles PropagateTileToInputForDynamicUpdateSliceOp(
     // Since slice_offset is clamped to [0, base_dim - update_dim],
     // base_dim - slice_offset >= update_dim always holds.
     std::optional<int64_t> result_ub =
-        TryGetConstantValue(result_dim_tile.upper_bound);
+        result_dim_tile.upper_bound.TryGetConstantValue();
     SymbolicExpr upper_bound =
         (result_ub.has_value() && *result_ub >= base_dim)
             ? CreateSymbolicConstant(update_dim, ctx)
@@ -796,7 +765,7 @@ absl::StatusOr<Tiles> PropagateTileToInputForGatherOp(
     }
     DimTile batch_tile = output_tile.dim_tiles()[out_dim];
     batch_tile.Simplify(tiling_space, output_tile.constraints());
-    if (!tiling_space.IsSymbolic() && !IsConstantValue(batch_tile.size, 1)) {
+    if (!tiling_space.IsSymbolic() && !batch_tile.size.IsConstantValue(1)) {
       return absl::UnimplementedError(absl::StrCat(
           "Gather batch dimension ", out_dim,
           " must have tile size 1, got size=", batch_tile.size.ToString()));
@@ -1377,7 +1346,7 @@ absl::StatusOr<DimTile> PropagateDimTileToInputForReduceWindow(
   if (!tiling_space.IsSymbolic()) {
     simplified.Simplify(tiling_space, output_tile.constraints());
   }
-  const bool is_size_one = IsConstantValue(simplified.size, 1);
+  const bool is_size_one = simplified.size.IsConstantValue(1);
   const int64_t operand_dim =
       reduce_window.inputs()[0]->shape().dimensions(dim);
   const int64_t valid_upper_bound = std::max<int64_t>(
@@ -1405,7 +1374,7 @@ absl::StatusOr<DimTile> PropagateDimTileToInputForReduceWindow(
   // gcd(0, window_dilation) == window_dilation.
   std::optional<int64_t> stride_const =
       is_size_one ? std::optional<int64_t>(0)
-                  : TryGetConstantValue(simplified.stride);
+                  : simplified.stride.TryGetConstantValue();
   if (stride_const.has_value()) {
     const int64_t scaled_stride = *stride_const * window_dim.stride();
     const int64_t in_stride =
@@ -1419,7 +1388,7 @@ absl::StatusOr<DimTile> PropagateDimTileToInputForReduceWindow(
       in_size = ((result_dim_tile.size - 1) * out_step + (win_span + 1))
                     .Canonicalize();
     } else {
-      std::optional<int64_t> size_const = TryGetConstantValue(simplified.size);
+      std::optional<int64_t> size_const = simplified.size.TryGetConstantValue();
       if (!size_const.has_value() || *size_const < 1) {
         return absl::InternalError(absl::StrCat(
             "Expected positive constant tile size for dimension ", dim, " in ",
@@ -1597,247 +1566,17 @@ NonTrivialDimInfo GetNonTrivialDimInfo(
   return result;
 }
 
-/// Checks whether a minimal reshape (Collapse or Expand) has a supported
-/// contiguity pattern.
-//
-// =============================================================================
-//                       RESHAPE TILING PROPAGATION
-// =============================================================================
-// Tiling propagation maps tiles between a 1D "linear" side and a
-// "multidimensional" side (e.g., [12] <-> [3, 4]).
-//
-// We support two distinct tiling patterns for collapse and expand reshapes:
-//
-// -----------------------------------------------------------------------------
-// PATTERN 1: CONTIGUOUS TILING
-// -----------------------------------------------------------------------------
-// All active dimensions have stride 1. We allow AT MOST ONE partially tiled
-// dimension on the multidim side.
-//
-// Visual layout of multidim tiles (from left/outermost to right/innermost):
-//
-//   [  1,  1,  ...,  1,   Partially Tiled,   Full,  Full,  ...,  Full  ]
-//    \________________/  \_______________/  \_________________________/
-//      Outer Skipped       At most one dim        Inner Fully Covered
-//       (size == 1)       (1 < size < dim)       (size*stride == dim)
-//                    ^                        ^
-//              Index i                  Index j
-//
-// --- Concrete Collapse Examples ([3, 4] -> [12]) ---
-//   * SUPPORTED:
-//     - multidim tile: [1, 2] -> linear tile: [2]
-//       Tiling only the innermost dimension partially.
-//     - multidim tile: [2, 4] -> linear tile: [8]
-//       Tiling the outer dimension partially, innermost is fully covered.
-//     - multidim tile: [3, 4] -> linear tile: [12]
-//       All fully covered.
-//   * UNSUPPORTED:
-//     - multidim tile: [2, 2] -> linear tile would have holes/gaps!
-//
-// -----------------------------------------------------------------------------
-// PATTERN 2: STRIDED (NON-CONTIGUOUS) TILING
-// -----------------------------------------------------------------------------
-// We allow EXACTLY ONE dimension on the multidim side to have a stride > 1.
-// This is the "strided" dimension.
-//
-// --- Collapse [3, 4] -> [12] ---
-// Assume source strides are [2, 1].
-//   * SUPPORTED:
-//     - multidim tile stride [2, 1] with multidim tile sizes [2, 1].
-//       Linear indices: { 0, 8 } (size 2, stride 8).
-//   * UNSUPPORTED:
-//     - multidim tile strides [2, 1] with multidim tile sizes [2, 2].
-//       Linear indices: { 0, 8, 1, 9 } does not have a constant stride.
-//
-// --- Expand [12] -> [3, 4] ---
-// The flat strides of target [3, 4] are [4, 1]. If the linear source tile has a
-// stride > 1, it MUST match one of these flat strides.
-//   * SUPPORTED:
-//     - Linear tile has stride 4.
-//       Matches flat stride of target Dim 0. Target Dim 0 is the strided dim.
-//       Target tiles: Dim 0 (tiled size > 1), Dim 1 (must be size 1).
-//       Linear Source:  [ X . . . X . . . X ]  (stride 4)
-//                        |       |       |
-//       Target [3, 4]:  (0,0)   (1,0)   (2,0)  (Stepped along Dim 0)
-//   * NOTE on restricting to flat strides:
-//     - About flat strides: For a target shape [D0, D1, D2], the flat strides
-//       are [D1*D2, D2, 1].
-//     - Mathematically, any stride that is a multiple of a target flat stride
-//       (e.g. linear stride 8) is also valid. It would map onto target Dim 0
-//       with a mapped stride of 2 (matching indices at (0,0) and (2,0)).
-//     - For simplicity, the current implementation
-//       strictly enforces that the linear stride must equal the flat stride
-//       (i.e. mapped target stride is always 1), as stride multiples are not
-//       generated during tiling propagation.
-//   * UNSUPPORTED:
-//     - Linear tile has stride 2.
-//
-absl::Status VerifyReshapeContiguity(absl::Span<const int64_t> source_dims,
-                                     absl::Span<const DimTile> source_tiles,
-                                     absl::Span<const int64_t> target_dims,
-                                     absl::Span<const DimTile> target_tiles) {
-  const bool is_collapse = target_tiles.size() < source_tiles.size();
-
-  absl::Span<const int64_t> multidim_side_dims =
-      is_collapse ? source_dims : target_dims;
-  absl::Span<const DimTile> multidim_side_tiles =
-      is_collapse ? source_tiles : target_tiles;
-  absl::Span<const DimTile> linear_side_tiles =
-      is_collapse ? target_tiles : source_tiles;
-
-  auto FormatError = [&](auto... args) {
-    return absl::UnimplementedError(absl::StrCat(
-        "Reshape is non-contiguous [", absl::StrJoin(source_dims, ", "),
-        "] -> [", absl::StrJoin(target_dims, ", "), "], tiling ",
-        absl::StrJoin(source_tiles, "; "), " -> ",
-        absl::StrJoin(target_tiles, "; "), ": ", args...));
-  };
-
-  if (linear_side_tiles.size() != 1) {
-    return FormatError("Expected linear side to have 1 tile, got ",
-                       linear_side_tiles.size(), ".");
-  }
-  if (multidim_side_tiles.empty()) {
-    return FormatError("Expected multidim side to be non-empty.");
-  }
-
-  // ===========================================================================
-  // 1. Stride Verification & Strided Dimension Identification
-  // ===========================================================================
-  int n = static_cast<int>(multidim_side_tiles.size());
-  auto source_stride_check_span =
-      is_collapse ? multidim_side_tiles.subspan(0, n - 1) : linear_side_tiles;
-
-  // Extract and validate source strides.
-  std::vector<int64_t> source_strides;
-  for (const auto& source_stride : source_stride_check_span) {
-    std::optional<int64_t> source_stride_val =
-        TryGetConstantValue(source_stride.stride);
-    if (!source_stride_val.has_value()) {
-      return FormatError("Expect constant source tile stride. Got: ",
-                         source_stride.stride.ToString());
-    }
-    CHECK_GT(*source_stride_val, 0) << source_stride;
-    source_strides.push_back(*source_stride_val);
-  }
-
-  // Identify which dimensions (if any) are strided (stride > 1).
-  // - In Collapse: any outer source dimension (except the innermost) with
-  //   stride > 1 is strided.
-  // - In Expand: the single linear source stride must match one of the flat
-  //   strides of the target dimensions to identify which target dimension is
-  //   strided. For target shape [D0, D1, D2], flat strides are [D1*D2, D2, 1].
-  std::vector<int> strided_dims;
-  if (is_collapse) {
-    for (int j = 0; j < source_strides.size(); ++j) {
-      if (source_strides[j] > 1) {
-        strided_dims.push_back(j);
-      }
-    }
-  } else if (source_strides[0] > 1) {
-    int64_t flat_stride = 1;
-    for (int i = n - 2; i >= 0; --i) {
-      flat_stride *= multidim_side_dims[i + 1];
-      if (source_strides[0] == flat_stride) {
-        strided_dims.push_back(i);
-        break;
-      }
-    }
-    if (strided_dims.empty()) {
-      return FormatError(
-          "Source tile stride (=", source_strides[0],
-          ") does not match any of the flat strides of the target dimensions");
-    }
-  }
-
-  // We only support at most one strided dimension.
-  if (strided_dims.size() > 1) {
-    return FormatError(
-        "At most one dimension can have stride >1, found strided dimensions: [",
-        absl::StrJoin(strided_dims, ", "), "]");
-  }
-
-  // ===========================================================================
-  // 2. Non-Contiguous Tiling Verification (Has Strided Dimension)
-  // ===========================================================================
-  // If a strided dimension is present, we enforce a strict rule: No other
-  // dimension on the multidim side can be tiled (all others must have size 1).
-  if (!strided_dims.empty()) {
-    int strided_dim = strided_dims[0];
-    for (int j = 0; j < n; ++j) {
-      if (j != strided_dim &&
-          !IsConstantValue(multidim_side_tiles[j].size, 1)) {
-        return FormatError(
-            "For non-contiguous source tile stride, only the strided "
-            "dimension ",
-            strided_dim, " can have size > 1. Found: dim ", j, " has size ",
-            multidim_side_tiles[j].size.ToString(), ".");
-      }
-    }
-    return absl::OkStatus();
-  }
-
-  // ===========================================================================
-  // 3. Contiguous Tiling Verification (All strides are 1)
-  // ===========================================================================
-  // Verify that the multidim side has at most one partially tiled dimension.
-  // - In Expand: we allow inner dimensions to be fully covered.
-  // - In Collapse: we allow the inner dimensions to be fully covered, or
-  //   partially tiled with size 1 ONLY if they are at the innermost boundary
-  //   (i.e., not sandwiched between other tiled dimensions).
-  //   A sandwiched size-1 tile is a partially tiled dimension that introduces
-  //   irregular gaps in the access pattern (non-contiguous collapse), whereas
-  //   an innermost size-1 tile only introduces a regular stride multiplier.
-  int i = 0;
-  while (i < n && IsConstantValue(multidim_side_tiles[i].size, 1)) {
-    ++i;
-  }
-
-  int j = n - 1;
-  // Tracks if all dimensions processed so far (from right to left) have a tile
-  // size of 1. If we encounter any dimension with tile size > 1, this becomes
-  // false, meaning any subsequent size-1 dimensions are "sandwiched" (have a
-  // tiled dimension to their right).
-  bool all_suffix_is_size_1 = true;
-  while (j >= 0) {
-    auto size_val = TryGetConstantValue(multidim_side_tiles[j].size);
-    if (!size_val.has_value()) {
-      break;
-    }
-    if (DimIsFullyCovered(multidim_side_tiles[j], multidim_side_dims[j])) {
-      if (*size_val > 1) {
-        all_suffix_is_size_1 = false;
-      }
-      --j;
-    } else if (is_collapse && *size_val == 1 && all_suffix_is_size_1) {
-      // We can skip a size-1 dimension during collapse only if it is not
-      // sandwiched (all_suffix_is_size_1 is still true).
-      --j;
-    } else {
-      break;
-    }
-  }
-
-  // All dimensions before i are size 1 and all dimensions after j are full.
-  // If i >= j, then only index k=i=j potentially partially tiled.
-  if (i < j) {
-    return FormatError("Multiple dimensions are partially tiled");
-  }
-
-  return absl::OkStatus();
-}
-
 absl::Status PropagateTileThroughMinimalReshape(
-    mlir::MLIRContext* mlir_context, const MinimalReshape& minimal_reshape,
+    TilingSpace& tiling_space, const MinimalReshape& minimal_reshape,
     const Shape& source_shape, const Shape& target_shape,
     const Tile& source_tile, llvm::SmallVector<DimTile>& target_dim_tiles) {
+  mlir::MLIRContext* mlir_context = tiling_space.mlir_context();
   const DimensionRange& source_range = minimal_reshape.input_dim_ids;
   const DimensionRange& target_range = minimal_reshape.output_dim_ids;
   auto source_info =
       GetNonTrivialDimInfo(source_shape, source_range, source_tile.dim_tiles());
   auto target_info = GetNonTrivialDimInfo(target_shape, target_range,
                                           absl::MakeSpan(target_dim_tiles));
-  const TilingSpace& tiling_space = source_tile.tiling_space();
 
   switch (minimal_reshape.category) {
     // 1-to-1 mapping of the "significant" dimensions (size > 1).
@@ -1872,7 +1611,7 @@ absl::Status PropagateTileThroughMinimalReshape(
       SymbolicExpr collapsed_stride = source_info.tiles.back().stride;
       int64_t multiplier = 1;
       for (int64_t idx = source_info.tiles.size() - 1; idx >= 0; --idx) {
-        if (!IsConstantValue(source_info.tiles[idx].size, 1)) {
+        if (!source_info.tiles[idx].size.IsConstantValue(1)) {
           collapsed_stride = source_info.tiles[idx].stride * multiplier;
           break;
         }
@@ -1886,8 +1625,8 @@ absl::Status PropagateTileThroughMinimalReshape(
           1;
 
       if (tiling_space.IsSymbolic()) {
-        VLOG(2) << "Skipping reshape contiguity check as tile sizes are not "
-                   "assigned yet.";
+        AddCollapseReshapeConstraint(tiling_space, source_info.dims,
+                                     source_info.tiles);
         return absl::OkStatus();
       }
 
@@ -1938,8 +1677,8 @@ absl::Status PropagateTileThroughMinimalReshape(
       }
 
       if (tiling_space.IsSymbolic()) {
-        VLOG(2) << "Skipping reshape contiguity check as tile sizes are not "
-                   "assigned yet.";
+        AddExpandReshapeConstraint(tiling_space, source_info.dims[0], source_dt,
+                                   source_tile.constraints(), target_info.dims);
         return absl::OkStatus();
       }
 
@@ -1962,7 +1701,8 @@ absl::Status PropagateTileThroughMinimalReshape(
   }
 }
 
-absl::StatusOr<Tile> PropagateTileThroughReshape(const Tile& tile,
+absl::StatusOr<Tile> PropagateTileThroughReshape(TilingSpace& tiling_space,
+                                                 const Tile& tile,
                                                  const Shape& src,
                                                  const Shape& dst) {
   VLOG(2) << "PropagateTileThroughReshape:\n"
@@ -1994,14 +1734,13 @@ absl::StatusOr<Tile> PropagateTileThroughReshape(const Tile& tile,
   ABSL_RETURN_IF_ERROR(IsSupportedReshape(reshapes));
   SmallVector<DimTile> target_dim_tiles;
   target_dim_tiles.reserve(reshape_dims.size());
-  const TilingSpace& tiling_space = tile.tiling_space();
   mlir::MLIRContext* mlir_context = tiling_space.mlir_context();
   for (int64_t dim_size : reshape_dims) {
     target_dim_tiles.push_back(GetFullDimTile(dim_size, mlir_context));
   }
   for (const auto& minimal_reshape : reshapes) {
     ABSL_RETURN_IF_ERROR(PropagateTileThroughMinimalReshape(
-        mlir_context, minimal_reshape, src, reshape_shape, tile,
+        tiling_space, minimal_reshape, src, reshape_shape, tile,
         target_dim_tiles));
   }
   Tile reshape_tile(tiling_space, std::move(target_dim_tiles),
@@ -2011,26 +1750,29 @@ absl::StatusOr<Tile> PropagateTileThroughReshape(const Tile& tile,
 }
 
 absl::StatusOr<Tiles> PropagateTileToInputForReshapeOp(
-    const HloInstruction& hlo, const Tile& output_tile) {
+    TilingSpace& tiling_space, const HloInstruction& hlo,
+    const Tile& output_tile) {
   const Shape& input_shape = hlo.operand(0)->shape();
   const Shape& output_shape = hlo.shape();
-  ABSL_ASSIGN_OR_RETURN(
-      auto input_tile,
-      PropagateTileThroughReshape(output_tile, output_shape, input_shape));
+  ABSL_ASSIGN_OR_RETURN(auto input_tile,
+                   PropagateTileThroughReshape(tiling_space, output_tile,
+                                               output_shape, input_shape));
   return Tiles{std::move(input_tile)};
 }
 
 absl::StatusOr<Tiles> PropagateTileToOutputForReshapeOp(
-    const HloInstruction& hlo, const Tile& input_tile) {
+    TilingSpace& tiling_space, const HloInstruction& hlo,
+    const Tile& input_tile) {
   const Shape& input_shape = hlo.operand(0)->shape();
   const Shape& output_shape = hlo.shape();
-  ABSL_ASSIGN_OR_RETURN(
-      auto output_tile,
-      PropagateTileThroughReshape(input_tile, input_shape, output_shape));
+  ABSL_ASSIGN_OR_RETURN(auto output_tile,
+                   PropagateTileThroughReshape(tiling_space, input_tile,
+                                               input_shape, output_shape));
   return Tiles{std::move(output_tile)};
 }
 
-absl::StatusOr<Tile> PropagateTileForBitcastOp(const Tile& tile,
+absl::StatusOr<Tile> PropagateTileForBitcastOp(TilingSpace& tiling_space,
+                                               const Tile& tile,
                                                const Shape& src,
                                                const Shape& dst) {
   if (!ShapeUtil::IsDecomposableBitcast(src, dst)) {
@@ -2046,7 +1788,7 @@ absl::StatusOr<Tile> PropagateTileForBitcastOp(const Tile& tile,
   }
   // Bitcast is reshape.
   if (ShapeUtil::ReshapeIsBitcast(src, dst, /*ignore_element_type=*/true)) {
-    return PropagateTileThroughReshape(tile, src, dst);
+    return PropagateTileThroughReshape(tiling_space, tile, src, dst);
   }
   // Bitcast is transpose-reshape-transpose.
   auto maybe_trt = ShapeUtil::DecomposeBitcastToTrt(src, dst);
@@ -2056,30 +1798,33 @@ absl::StatusOr<Tile> PropagateTileForBitcastOp(const Tile& tile,
   const ShapeUtil::BitcastDecompositionTrt& trt = maybe_trt.value();
   Tile transpose1_tile = PropagateTileThroughTransposeOp(
       tile, InversePermutation(trt.transpose1_dims));
-  ABSL_ASSIGN_OR_RETURN(auto reshape_tile, PropagateTileThroughReshape(
-                                          transpose1_tile, trt.transpose1_shape,
-                                          trt.reshape_shape));
+  ABSL_ASSIGN_OR_RETURN(
+      auto reshape_tile,
+      PropagateTileThroughReshape(tiling_space, transpose1_tile,
+                                  trt.transpose1_shape, trt.reshape_shape));
   return PropagateTileThroughTransposeOp(
       reshape_tile, InversePermutation(trt.transpose2_dims));
 }
 
 absl::StatusOr<Tiles> PropagateTileToInputForBitcastOp(
-    const HloInstruction& hlo, const Tile& output_tile) {
+    TilingSpace& tiling_space, const HloInstruction& hlo,
+    const Tile& output_tile) {
   const Shape& input_shape = hlo.operand(0)->shape();
   const Shape& output_shape = hlo.shape();
-  ABSL_ASSIGN_OR_RETURN(
-      auto input_tile,
-      PropagateTileForBitcastOp(output_tile, output_shape, input_shape));
+  ABSL_ASSIGN_OR_RETURN(auto input_tile,
+                   PropagateTileForBitcastOp(tiling_space, output_tile,
+                                             output_shape, input_shape));
   return Tiles{std::move(input_tile)};
 }
 
 absl::StatusOr<Tiles> PropagateTileToOutputForBitcastOp(
-    const HloInstruction& hlo, const Tile& input_tile) {
+    TilingSpace& tiling_space, const HloInstruction& hlo,
+    const Tile& input_tile) {
   const Shape& input_shape = hlo.operand(0)->shape();
   const Shape& output_shape = hlo.shape();
-  ABSL_ASSIGN_OR_RETURN(
-      auto output_tile,
-      PropagateTileForBitcastOp(input_tile, input_shape, output_shape));
+  ABSL_ASSIGN_OR_RETURN(auto output_tile,
+                   PropagateTileForBitcastOp(tiling_space, input_tile,
+                                             input_shape, output_shape));
   return Tiles{std::move(output_tile)};
 }
 
@@ -2089,11 +1834,11 @@ absl::Status EnforceUnitStride(
     TilingSpace& tiling_space, DimTile& dim_tile,
     ArrayRef<std::pair<SymbolicExpr, Interval>> constraints,
     const HloInstruction& hlo) {
-  if (IsConstantValue(dim_tile.stride, 1)) {
+  if (dim_tile.stride.IsConstantValue(1)) {
     return absl::OkStatus();
   }
   dim_tile.Simplify(tiling_space, constraints);
-  if (IsConstantValue(dim_tile.stride, 1)) {
+  if (dim_tile.stride.IsConstantValue(1)) {
     return absl::OkStatus();
   }
   if (!tiling_space.IsSymbolic()) {
@@ -2182,7 +1927,7 @@ absl::StatusOr<Tiles> PropagateTileToInputForReduceScatterOp(
       (scatter_tile.upper_bound * num_replicas).Canonicalize();
 
   if (!tiling_space.IsSymbolic()) {
-    std::optional<int64_t> size = TryGetConstantValue(scatter_tile.size);
+    std::optional<int64_t> size = scatter_tile.size.TryGetConstantValue();
     if (!size.has_value() || shard_size % *size != 0 ||
         !scatter_tile.offset.IsMultipleOf(*size)) {
       return absl::FailedPreconditionError(absl::StrCat(
@@ -2397,7 +2142,7 @@ absl::StatusOr<Tiles> PropagateTileToInput(TilingSpace& tiling_space,
         output_index);
   }
   if (hlo.opcode() == HloOpcode::kBitcast) {
-    return PropagateTileToInputForBitcastOp(hlo, output_tile);
+    return PropagateTileToInputForBitcastOp(tiling_space, hlo, output_tile);
   }
   if (hlo.opcode() == HloOpcode::kBroadcast) {
     return PropagateTileToInputForBroadcastOp(
@@ -2450,7 +2195,7 @@ absl::StatusOr<Tiles> PropagateTileToInput(TilingSpace& tiling_space,
     return PropagateTileToInputForSliceOp(hlo, output_tile);
   }
   if (hlo.opcode() == HloOpcode::kReshape) {
-    return PropagateTileToInputForReshapeOp(hlo, output_tile);
+    return PropagateTileToInputForReshapeOp(tiling_space, hlo, output_tile);
   }
   if (hlo.opcode() == HloOpcode::kReverse) {
     return PropagateTileThroughReverseOp(*Cast<HloReverseInstruction>(&hlo),
@@ -2501,7 +2246,7 @@ absl::StatusOr<Tiles> PropagateTilesToInputs(
   return PropagateTileToInput(tiling_space, hlo, output_tiles[0], 0);
 }
 
-absl::StatusOr<Tiles> PropagateTileToOutput(const TilingSpace& tiling_space,
+absl::StatusOr<Tiles> PropagateTileToOutput(TilingSpace& tiling_space,
                                             const HloInstruction& hlo,
                                             const Tile& input_tile,
                                             int64_t input_index) {
@@ -2515,7 +2260,7 @@ absl::StatusOr<Tiles> PropagateTileToOutput(const TilingSpace& tiling_space,
     return PropagateTileToOutputForCwiseOp(hlo, input_tile, input_index);
   }
   if (hlo.opcode() == HloOpcode::kBitcast) {
-    return PropagateTileToOutputForBitcastOp(hlo, input_tile);
+    return PropagateTileToOutputForBitcastOp(tiling_space, hlo, input_tile);
   }
   if (hlo.opcode() == HloOpcode::kBroadcast) {
     return PropagateTileToOutputForBroadcastOp(
@@ -2538,7 +2283,7 @@ absl::StatusOr<Tiles> PropagateTileToOutput(const TilingSpace& tiling_space,
         *Cast<HloConcatenateInstruction>(&hlo), input_tile, input_index);
   }
   if (hlo.opcode() == HloOpcode::kReshape) {
-    return PropagateTileToOutputForReshapeOp(hlo, input_tile);
+    return PropagateTileToOutputForReshapeOp(tiling_space, hlo, input_tile);
   }
   if (hlo.opcode() == HloOpcode::kReverse) {
     return PropagateTileThroughReverseOp(*Cast<HloReverseInstruction>(&hlo),

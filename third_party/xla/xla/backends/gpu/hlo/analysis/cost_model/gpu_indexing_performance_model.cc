@@ -1332,12 +1332,18 @@ bool SatisfiesConstraints(
                         });
 }
 
-// Returns the largest power-of-two tile size <= `max_tile_size` that satisfies
+// Returns the largest power-of-two tile size in
+// [`min_power_of_two_tile_size`, `max_power_of_two_tile_size`] that satisfies
 // all `dim_constraints`, or std::nullopt if none does.
 std::optional<int64_t> FindLargestSatisfyingTileSize(
-    int64_t max_tile_size,
+    int64_t max_power_of_two_tile_size, int64_t min_power_of_two_tile_size,
     absl::Span<const ConstraintExpression> dim_constraints) {
-  for (int64_t ts = max_tile_size; ts >= 1; ts /= 2) {
+  CHECK(
+      absl::has_single_bit(static_cast<uint64_t>(max_power_of_two_tile_size)));
+  CHECK(
+      absl::has_single_bit(static_cast<uint64_t>(min_power_of_two_tile_size)));
+  for (int64_t ts = max_power_of_two_tile_size;
+       ts >= min_power_of_two_tile_size; ts /= 2) {
     if (SatisfiesConstraints(ts, dim_constraints)) {
       return ts;
     }
@@ -1371,8 +1377,12 @@ std::vector<int64_t> SelectReductionTileSizes(
     }
   }
 
-  std::optional<int64_t> largest_size =
-      FindLargestSatisfyingTileSize(padded_full_size, dim_constraints);
+  // TODO(b/592467685): Determine a reasonable minimum reduction tile size
+  // (e.g., 4 vs 16).
+  constexpr int64_t kMinReductionTileSize = 4;
+  std::optional<int64_t> largest_size = FindLargestSatisfyingTileSize(
+      padded_full_size, std::min(padded_full_size, kMinReductionTileSize),
+      dim_constraints);
   if (!largest_size.has_value()) {
     return {};
   }

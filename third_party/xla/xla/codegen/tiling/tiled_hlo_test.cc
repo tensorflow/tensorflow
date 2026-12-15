@@ -2211,10 +2211,10 @@ TEST_F(TiledHloTest, ConcatenateWithReverseHasApproximateConstraints) {
 }
 
 TEST_F(TiledHloTest, ConcatenateWithReshapeHasApproximateConstraints) {
-  // Expanding reshape in backward propagation (`[2, 6] -> [12]`) makes
-  // `tile_size_expr` depend on tile ID `d_0`, so symbolic propagation skips the
-  // constraint (leaving invalid tile sizes 4, 8, 12 unfiltered until concrete
-  // tiling).
+  // Expanding reshape in backward propagation (`[12] -> [2, 6]`) prunes 4 and
+  // 8 via its symbolic constraint, while concatenate's `tile_size_expr` depends
+  // on tile ID `d_0` so symbolic propagation skips the concat constraint
+  // (leaving invalid tile size 12 unfiltered until concrete tiling).
   ASSERT_OK_AND_ASSIGN(ValidTilings tilings, EvaluateTilings(R"hlo(
     HloModule m
     f {
@@ -2231,16 +2231,174 @@ TEST_F(TiledHloTest, ConcatenateWithReshapeHasApproximateConstraints) {
   EXPECT_THAT(tilings.candidates, IsSupersetOf(tilings.accepted));
   EXPECT_NE(tilings.candidates, tilings.accepted);
   EXPECT_THAT(tilings.candidates,
-              ElementsAre(ElementsAre(1), ElementsAre(2), ElementsAre(4),
-                          ElementsAre(8), ElementsAre(12)));
+              ElementsAre(ElementsAre(1), ElementsAre(2), ElementsAre(12)));
+}
+
+TEST_F(TiledHloTest, ReshapeCollapse3DExactConstraints) {
+  // Backward propagation through `reshape([24] -> [2, 3, 4])` is a 3D collapse.
+  // Trailing size-1 dims (e.g. [2, 3, 1], [2, 1, 1]) are valid, while
+  // sandwiched size-1 dims (e.g. [2, 1, 4]) are pruned.
+  ASSERT_OK_AND_ASSIGN(ValidTilings tilings, EvaluateTilings(R"hlo(
+    HloModule m
+    f {
+      p0 = f32[24] parameter(0)
+      ROOT reshaped = f32[2,3,4] reshape(p0)
+    }
+    ENTRY e {
+      p0 = f32[24] parameter(0)
+      ROOT fusion = f32[2,3,4] fusion(p0), kind=kCustom, calls=f
+    })hlo"));
+  EXPECT_EQ(tilings.candidates, tilings.accepted);
+  EXPECT_THAT(tilings.candidates,
+              ElementsAre(ElementsAre(1, 1, 1), ElementsAre(1, 1, 2),
+                          ElementsAre(1, 1, 4), ElementsAre(1, 2, 1),
+                          ElementsAre(1, 2, 4), ElementsAre(1, 3, 1),
+                          ElementsAre(1, 3, 4), ElementsAre(2, 1, 1),
+                          ElementsAre(2, 3, 1), ElementsAre(2, 3, 4)));
+}
+
+TEST_F(TiledHloTest, ReshapeExpand3DExactConstraints) {
+  // Backward propagation through `reshape([2, 3, 4] -> [24])` is a 3D expand
+  // with flat strides [12, 4, 1]: 8 and 16 are pruned.
+  ASSERT_OK_AND_ASSIGN(ValidTilings tilings, EvaluateTilings(R"hlo(
+    HloModule m
+    f {
+      p0 = f32[2,3,4] parameter(0)
+      ROOT reshaped = f32[24] reshape(p0)
+    }
+    ENTRY e {
+      p0 = f32[2,3,4] parameter(0)
+      ROOT fusion = f32[24] fusion(p0), kind=kCustom, calls=f
+    })hlo"));
+  EXPECT_EQ(tilings.candidates, tilings.accepted);
+  EXPECT_THAT(tilings.candidates, ElementsAre(ElementsAre(1), ElementsAre(2),
+                                              ElementsAre(4), ElementsAre(24)));
+}
+
+TEST_F(TiledHloTest, BitcastTrtReshapeExactConstraints) {
+  // Bitcast from [3, 4]{0, 1} to [12]{0} decomposes as transpose([3, 4] ->
+  // [4, 3]) followed by reshape([4, 3] -> [12]), pruning 2, 4, and 8.
+  ASSERT_OK_AND_ASSIGN(ValidTilings tilings, EvaluateTilings(R"hlo(
+    HloModule m
+    f {
+      p0 = f32[3,4]{0,1} parameter(0)
+      ROOT bc = f32[12]{0} bitcast(p0)
+    }
+    ENTRY e {
+      p0 = f32[3,4]{0,1} parameter(0)
+      ROOT fusion = f32[12]{0} fusion(p0), kind=kCustom, calls=f
+    })hlo"));
+  EXPECT_EQ(tilings.candidates, tilings.accepted);
+  EXPECT_THAT(tilings.candidates, ElementsAre(ElementsAre(1), ElementsAre(12)));
+}
+
+TEST_F(TiledHloTest, ReshapeNestedCollapseThenExpandDoesNotFalselyReject) {
+  // Backward: r2 is collapse [3, 4] -> [12], r1 is expand [12] -> [3, 4].
+  // For tile [3, 1], r2 produces concrete stride 4 (strided expand in r1),
+  // which is valid. Symbolic propagation must not falsely reject [3, 1].
+  ASSERT_OK_AND_ASSIGN(ValidTilings tilings, EvaluateTilings(R"hlo(
+    HloModule m
+    f {
+      p0 = f32[3,4] parameter(0)
+      r1 = f32[12] reshape(p0)
+      e = f32[12] negate(r1)
+      ROOT r2 = f32[3,4] reshape(e)
+    }
+    ENTRY e {
+      p0 = f32[3,4] parameter(0)
+      ROOT fusion = f32[3,4] fusion(p0), kind=kCustom, calls=f
+    })hlo"));
+  EXPECT_EQ(tilings.candidates, tilings.accepted);
+  EXPECT_THAT(tilings.accepted, Contains(ElementsAre(3, 1)));
+}
+
+TEST_F(TiledHloTest, ReshapeNestedCollapseDoesNotFalselyReject) {
+  // Backward: r2 is collapse [2, 3, 4] -> [2, 12], r1 is collapse [2, 12] ->
+  // [24]. For tile [2, 3, 1], r2 produces concrete stride 4 on dim 1 of r1,
+  // which is valid. Symbolic propagation must not falsely reject [2, 3, 1].
+  ASSERT_OK_AND_ASSIGN(ValidTilings tilings, EvaluateTilings(R"hlo(
+    HloModule m
+    f {
+      p0 = f32[24] parameter(0)
+      r1 = f32[2,12] reshape(p0)
+      e = f32[2,12] negate(r1)
+      ROOT r2 = f32[2,3,4] reshape(e)
+    }
+    ENTRY e {
+      p0 = f32[24] parameter(0)
+      ROOT fusion = f32[2,3,4] fusion(p0), kind=kCustom, calls=f
+    })hlo"));
+  EXPECT_THAT(tilings.candidates, IsSupersetOf(tilings.accepted));
+  EXPECT_THAT(tilings.accepted, Contains(ElementsAre(2, 3, 1)));
+}
+
+TEST_F(TiledHloTest, ReshapeExpandBelowSmallSliceDoesNotFalselyReject) {
+  // Slice of size 3 (< inner dim 4) allows tile size 3 (single tile [0, 2]
+  // inside row 0), even though 4 % 3 != 0.
+  ASSERT_OK_AND_ASSIGN(ValidTilings tilings, EvaluateTilings(R"hlo(
+    HloModule m
+    f {
+      p0 = f32[3,4] parameter(0)
+      r = f32[12] reshape(p0)
+      ROOT s = f32[3] slice(r), slice={[0:3]}
+    }
+    ENTRY e {
+      p0 = f32[3,4] parameter(0)
+      ROOT fusion = f32[3] fusion(p0), kind=kCustom, calls=f
+    })hlo"));
+  EXPECT_EQ(tilings.candidates, tilings.accepted);
+  EXPECT_THAT(tilings.accepted,
+              ElementsAre(ElementsAre(1), ElementsAre(2), ElementsAre(3)));
+}
+
+TEST_F(TiledHloTest, ConcatenateOverReshapeExpandExactConstraints) {
+  // Concatenate passes `tid_0 * ts_0 in [0, 11]` in `source_constraints` to
+  // operand 0 (`reshape([2, 6] -> [12])`). Because that interval covers the
+  // full reshape input `[0, 11]`, `AddExpandReshapeConstraint` still emits
+  // its constraint and prunes tile size 4 (which concatenate alone allows).
+  ASSERT_OK_AND_ASSIGN(ValidTilings tilings, EvaluateTilings(R"hlo(
+    HloModule m
+    f {
+      p0 = f32[2,6] parameter(0)
+      r = f32[12] reshape(p0)
+      p1 = f32[12] parameter(1)
+      ROOT c = f32[24] concatenate(r, p1), dimensions={0}
+    }
+    ENTRY e {
+      p0 = f32[2,6] parameter(0)
+      p1 = f32[12] parameter(1)
+      ROOT fusion = f32[24] fusion(p0, p1), kind=kCustom, calls=f
+    })hlo"));
+  EXPECT_EQ(tilings.candidates, tilings.accepted);
+  EXPECT_THAT(tilings.candidates, ElementsAre(ElementsAre(1), ElementsAre(2)));
+}
+
+TEST_F(TiledHloTest, ReshapeCollapseWithStridedInnermostDimExactConstraints) {
+  // Slice with stride 2 on dim 1 of [3, 4] produces inner stride 2 on the
+  // collapse [3, 4] -> [12]: tile size [3, 2] spans 2 * 2 == 4 (fully covered)
+  // and must be accepted.
+  ASSERT_OK_AND_ASSIGN(ValidTilings tilings, EvaluateTilings(R"hlo(
+    HloModule m
+    f {
+      p0 = f32[12] parameter(0)
+      r = f32[3,4] reshape(p0)
+      ROOT s = f32[3,2] slice(r), slice={[0:3:1], [0:4:2]}
+    }
+    ENTRY e {
+      p0 = f32[12] parameter(0)
+      ROOT fusion = f32[3,2] fusion(p0), kind=kCustom, calls=f
+    })hlo"));
+  EXPECT_EQ(tilings.candidates, tilings.accepted);
+  EXPECT_THAT(tilings.accepted, Contains(ElementsAre(3, 2)));
 }
 
 TEST_F(TiledHloTest, ConcatenateWithCollapseReshapeConstraints) {
   // Collapsing reshape in backward propagation (`[4, 4] -> [16]`) produces
   // `tile_size_expr = ts_0 * ts_1`, which `ConvertTileExprToTileSizeExpr` maps
   // to `v0 * v1`. Symbolic propagation adds `8 % (v0 * v1) == 0`, filtering out
-  // `(4, 4)` while keeping `(2, 4)` (and reshape-non-contiguous candidates
-  // filtered later by concrete tiling).
+  // `(4, 4)`, and `AddCollapseReshapeConstraint` prunes `(2, 2)` and `(4, 2)`
+  // before concrete tiling, leaving `(2, 1)` and `(4, 1)` (strided collapses
+  // filtered by concrete concatenate tiling).
   ASSERT_OK_AND_ASSIGN(ValidTilings tilings, EvaluateTilings(R"hlo(
     HloModule m
     f {
@@ -2258,8 +2416,7 @@ TEST_F(TiledHloTest, ConcatenateWithCollapseReshapeConstraints) {
   EXPECT_THAT(
       tilings.candidates,
       ElementsAre(ElementsAre(1, 1), ElementsAre(1, 2), ElementsAre(1, 4),
-                  ElementsAre(2, 1), ElementsAre(2, 2), ElementsAre(2, 4),
-                  ElementsAre(4, 1), ElementsAre(4, 2)));
+                  ElementsAre(2, 1), ElementsAre(2, 4), ElementsAre(4, 1)));
   EXPECT_THAT(tilings.accepted,
               ElementsAre(ElementsAre(1, 1), ElementsAre(1, 2),
                           ElementsAre(1, 4), ElementsAre(2, 4)));
