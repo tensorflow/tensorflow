@@ -61,9 +61,11 @@ struct TpuDialectBindings {
   using EnqueueIndirectDMAOp = tpu::EnqueueIndirectDMAOp;
   using MemorySpace = tpu::MemorySpace;
   using MemorySpaceAttr = tpu::MemorySpaceAttr;
+  using PackFormat = tpu::PackFormat;
   using PackSubelementsOp = tpu::PackSubelementsOp;
   using ReductionKind = tpu::ReductionKind;
   using SemaphoreType = tpu::SemaphoreType;
+  using SubelementPairing = tpu::SubelementPairing;
   using TiledLayoutAttr = tpu::TiledLayoutAttr;
   using WaitIndirectDMAOp = tpu::WaitIndirectDMAOp;
 

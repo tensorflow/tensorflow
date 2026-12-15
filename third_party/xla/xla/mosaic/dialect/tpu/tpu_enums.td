@@ -99,6 +99,20 @@ def TPU_PackFormatEnum : EnumAttr<TPU_Dialect, TPU_PackFormat, "pack_format"> {
     let assemblyFormat = "`<` $value `>`";
 }
 
+def TPU_SubelementPairing : I32EnumAttr<"SubelementPairing",
+    "Subelement pairing for interleaved unpack", [
+  I32EnumAttrCase<"kStrided", 0, "strided">,
+  I32EnumAttrCase<"kContiguous", 1, "contiguous">
+]> {
+    let genSpecializedAttr = 0;
+    let cppNamespace = "::mlir::tpu";
+}
+
+def TPU_SubelementPairingEnum
+    : EnumAttr<TPU_Dialect, TPU_SubelementPairing, "subelement_pairing"> {
+    let assemblyFormat = "`<` $value `>`";
+}
+
 def TPU_TiledCase   : I32EnumAttrCase<"tiled", 0>;
 def TPU_LaneCase    : I32EnumAttrCase<"lanes", 1>;
 def TPU_SublaneCase : I32EnumAttrCase<"sublanes", 2>;

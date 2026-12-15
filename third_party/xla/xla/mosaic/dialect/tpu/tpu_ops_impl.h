@@ -99,8 +99,9 @@ FailureOr<bool> isGather(Operation& op, MemorySpaceT source_memory_space,
 // which supplies the types and hooks they depend on as static members (see
 // `TpuDialectBindings` in tpu_ops.cc):
 //   - Type aliases: `DMASemaphoreType`, `EnqueueIndirectDMAOp`, `MemorySpace`,
-//     `MemorySpaceAttr`, `PackSubelementsOp`, `ReductionKind`,
-//     `SemaphoreType`, `TiledLayoutAttr` and `WaitIndirectDMAOp`.
+//     `MemorySpaceAttr`, `PackFormat`, `PackSubelementsOp`, `ReductionKind`,
+//     `SemaphoreType`, `SubelementPairing`, `TiledLayoutAttr` and
+//     `WaitIndirectDMAOp`.
 //   - Static hooks: `getTypeBitwidth`, `getElementTypeBitwidth`,
 //     `getMemRefType` and `HasMemorySpace`.
 // `MemorySpace` must provide `kAny`, `kHbm`, `kSmem`, `kVmem` and
@@ -111,9 +112,11 @@ struct OpVerifiers : private DialectBindings {
   using typename DialectBindings::EnqueueIndirectDMAOp;
   using typename DialectBindings::MemorySpace;
   using typename DialectBindings::MemorySpaceAttr;
+  using typename DialectBindings::PackFormat;
   using typename DialectBindings::PackSubelementsOp;
   using typename DialectBindings::ReductionKind;
   using typename DialectBindings::SemaphoreType;
+  using typename DialectBindings::SubelementPairing;
   using typename DialectBindings::TiledLayoutAttr;
   using typename DialectBindings::WaitIndirectDMAOp;
 
@@ -2281,8 +2284,9 @@ struct OpVerifiers : private DialectBindings {
 
   template <typename UnpackSubelementsOpT>
   static LogicalResult verifyUnpackSubelementsOp(UnpackSubelementsOpT op) {
-    const int packing_factor = getElementTypeBitwidth(op.getType()) /
-                               getElementTypeBitwidth(op.getSource().getType());
+    const int src_bitwidth = getElementTypeBitwidth(op.getSource().getType());
+    const int dst_bitwidth = getElementTypeBitwidth(op.getType());
+    const int packing_factor = dst_bitwidth / src_bitwidth;
     if (auto index = op.getIndex(); index >= packing_factor) {
       return op.emitOpError("Index must be between 0 and the packing factor (")
              << packing_factor << "), got " << index;
@@ -2292,6 +2296,13 @@ struct OpVerifiers : private DialectBindings {
       return op.emitOpError(
           "unsigned_integers can only be set when the source type is an "
           "integer");
+    }
+    if (op.getSubelementPairing() == SubelementPairing::kContiguous &&
+        (op.getPackFormat() != PackFormat::kInterleaved || src_bitwidth != 8 ||
+         dst_bitwidth != 16 || !op.getIntegerExtended())) {
+      return op.emitOpError(
+          "contiguous subelement_pairing is only supported for 8-bit to "
+          "16-bit interleaved unpacks with integer_extended = true");
     }
     return success();
   }

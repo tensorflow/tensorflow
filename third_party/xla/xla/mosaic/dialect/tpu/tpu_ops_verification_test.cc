@@ -35,6 +35,7 @@ limitations under the License.
 #include "mlir/IR/BuiltinAttributeInterfaces.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinTypeInterfaces.h"
+#include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/Diagnostics.h"
 #include "mlir/IR/DialectRegistry.h"
 #include "mlir/IR/Location.h"
@@ -976,6 +977,53 @@ TEST_F(TpuOpsVerificationTest, UnpackSubelementsInvalidIndex) {
       VerifyOp(unpack),
       StatusIs(
           _, HasSubstr("Index must be between 0 and the packing factor (2)")));
+}
+
+TEST_F(TpuOpsVerificationTest, UnpackSubelementsContiguousPairing) {
+  Float8E4M3FNType f8_ty = Float8E4M3FNType::get(builder().getContext());
+  VectorType v64i4_ty = VectorType::get({64}, builder().getI4Type());
+  VectorType v32f8_ty = VectorType::get({32}, f8_ty);
+  VectorType v16i16_ty = VectorType::get({16}, builder().getI16Type());
+  VectorType v16bf16_ty = VectorType::get({16}, builder().getBF16Type());
+  VectorType v8i32_ty = VectorType::get({8}, i32());
+  Value src_i4 = Create<arith::ConstantOp>(
+      v64i4_ty,
+      DenseElementsAttr::get(
+          v64i4_ty, builder().getIntegerAttr(builder().getI4Type(), 0)));
+  Value src_i8 = ConstantI8Vector({32}, {0});
+  Value src_f8 = Create<arith::ConstantOp>(
+      v32f8_ty,
+      DenseElementsAttr::get(v32f8_ty, builder().getFloatAttr(f8_ty, 0.0)));
+
+  auto verify_contiguous = [&](Value src, VectorType result_ty,
+                               PackFormat format, bool integer_extended) {
+    return VerifyOp(
+        Create<UnpackSubelementsOp>(result_ty, src, 0, format, integer_extended,
+                                    false, SubelementPairing::kContiguous));
+  };
+
+  EXPECT_THAT(
+      verify_contiguous(src_i8, v16i16_ty, PackFormat::kInterleaved, true),
+      absl_testing::IsOk());
+  EXPECT_THAT(
+      verify_contiguous(src_f8, v16bf16_ty, PackFormat::kInterleaved, true),
+      absl_testing::IsOk());
+  EXPECT_THAT(
+      verify_contiguous(src_i8, v16i16_ty, PackFormat::kCompressed, true),
+      StatusIs(_,
+               HasSubstr("contiguous subelement_pairing is only supported")));
+  EXPECT_THAT(
+      verify_contiguous(src_i8, v8i32_ty, PackFormat::kInterleaved, true),
+      StatusIs(_,
+               HasSubstr("contiguous subelement_pairing is only supported")));
+  EXPECT_THAT(
+      verify_contiguous(src_i4, v16i16_ty, PackFormat::kInterleaved, true),
+      StatusIs(_,
+               HasSubstr("contiguous subelement_pairing is only supported")));
+  EXPECT_THAT(
+      verify_contiguous(src_i8, v16i16_ty, PackFormat::kInterleaved, false),
+      StatusIs(_,
+               HasSubstr("contiguous subelement_pairing is only supported")));
 }
 
 TEST_F(TpuOpsVerificationTest, VectorLoadIdxVerificationWorks) {
