@@ -6336,6 +6336,60 @@ ENTRY entry {
   }
 }
 
+TEST_P(SpmdPartitioningTest, NoPartitionSortInTopKWithMultipleGteUsers) {
+  constexpr absl::string_view kHeader = R"hlo(
+HloModule module
+
+%compare (lhs: s32[], rhs: s32[], idx_lhs: s32[], idx_rhs: s32[]) -> pred[] {
+  %idx_lhs = s32[] parameter(2)
+  %idx_rhs = s32[] parameter(3)
+  %lhs = s32[] parameter(0)
+  %rhs = s32[] parameter(1)
+  ROOT %cmp = pred[] compare(%lhs, %rhs), direction=GT
+}
+
+ENTRY entry {
+  %arg = s32[2,32] parameter(0), sharding={devices=[1,4]<=[4]}
+  %iota = s32[2,32] iota(), iota_dimension=1, sharding={devices=[1,4]<=[4]}
+  %sort = (s32[2,32], s32[2,32]) sort(%arg, %iota), dimensions={1},
+    is_stable=true, to_apply=%compare,
+    sharding={{devices=[1,4]<=[4]}, {devices=[1,4]<=[4]}}
+  %gte.0 = s32[2,32] get-tuple-element(%sort), index=0,
+    sharding={devices=[1,4]<=[4]}
+  %slice.0 = s32[2,1] slice(%gte.0), slice={[0:2], [0:1]}, sharding={replicated}
+)hlo";
+
+  for (absl::string_view tail : {
+           // CSE merged top_k(x, 1) and top_k(x, 4) sharing %gte.0.
+           R"hlo(
+  %slice.1 = s32[2,4] slice(%gte.0), slice={[0:2], [0:4]}, sharding={replicated}
+  ROOT %t = (s32[2,1], s32[2,4]) tuple(%slice.0, %slice.1),
+    sharding={{replicated}, {replicated}}
+})hlo",
+           // Logit margin: top_k(x, 2) folded into [0:1] and [1:2] on %gte.0.
+           R"hlo(
+  %slice.1 = s32[2,1] slice(%gte.0), slice={[0:2], [1:2]}, sharding={replicated}
+  ROOT %diff = s32[2,1] subtract(%slice.0, %slice.1), sharding={replicated}
+})hlo",
+           // Prefix slice paired with a non slice consumer of %gte.0.
+           R"hlo(
+  %neg = s32[2,32] negate(%gte.0), sharding={devices=[1,4]<=[4]}
+  ROOT %t = (s32[2,1], s32[2,32]) tuple(%slice.0, %neg),
+    sharding={{replicated}, {devices=[1,4]<=[4]}}
+})hlo",
+       }) {
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<HloModule> module,
+        PartitionComputation(absl::StrCat(kHeader, tail), /*num_devices=*/4));
+    EXPECT_EQ(NumOfInstructions(module.get(), HloOpcode::kSort), 1);
+    const HloInstruction* sort =
+        FindInstruction(module.get(), HloOpcode::kSort);
+    ASSERT_NE(sort, nullptr);
+    EXPECT_EQ(sort->operand(0)->shape().dimensions(1), 32);
+    EXPECT_EQ(sort->operand(1)->shape().dimensions(1), 32);
+  }
+}
+
 TEST_P(SpmdPartitioningTest, SortShardedOnSortDim_SlowSortBug) {
   // Test with the sort in b/258523376 (same comparator, shapes, and sharding)
   absl::string_view hlo_string = R"(

@@ -2166,7 +2166,7 @@ bool IsNanSafeGt(HloComputation* comp) {
 std::optional<int64_t> GetKValueInTopKWhenPartitionSortDim(
     HloInstruction* hlo) {
   HloSortInstruction* sort = DynCast<HloSortInstruction>(hlo);
-  if (sort == nullptr || sort->operand_count() != 2) {
+  if (sort == nullptr || sort->operand_count() != 2 || sort->IsRoot()) {
     return std::nullopt;
   }
   if (!IsNanSafeGt(sort->to_apply())) {
@@ -2192,7 +2192,8 @@ std::optional<int64_t> GetKValueInTopKWhenPartitionSortDim(
   bool supported = true;
   std::optional<int64_t> k;
   for (HloInstruction* gte : sort->users()) {
-    if (gte->opcode() != HloOpcode::kGetTupleElement) {
+    if (gte->opcode() != HloOpcode::kGetTupleElement || gte->IsRoot() ||
+        gte->user_count() != 1) {
       supported = false;
       break;
     }

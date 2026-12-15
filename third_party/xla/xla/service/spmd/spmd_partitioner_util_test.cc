@@ -25,17 +25,21 @@ limitations under the License.
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include "absl/algorithm/container.h"
+#include "absl/strings/str_cat.h"
+#include "absl/strings/string_view.h"
 #include "xla/array.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
+#include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/ir/hlo_sharding.h"
 #include "xla/hlo/ir/mesh_and_axis.h"
 #include "xla/hlo/ir/named_sharding.h"
 #include "xla/hlo/ir/replica_group.h"
 #include "xla/hlo/ir/tile_assignment.h"
+#include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
 #include "xla/hlo/utils/hlo_sharding_util.h"
 #include "xla/service/spmd/spmd_partitioner_util_internal.h"
 #include "xla/shape.h"
@@ -1264,6 +1268,66 @@ TEST(SPMDPartitionerUtilTest, PopRotateDimensionRelaysControlDependencies) {
   EXPECT_EQ(result, p0);
   EXPECT_THAT(p0->control_predecessors(), ElementsAre(p1));
   EXPECT_THAT(p0->control_successors(), ElementsAre(neg));
+}
+
+TEST_F(HloHardwareIndependentTestBase, GetKValueInTopKRejectsRootAndDeadGte) {
+  constexpr absl::string_view kHeader = R"hlo(
+HloModule module
+%compare (lhs: s32[], rhs: s32[], idx_lhs: s32[], idx_rhs: s32[]) -> pred[] {
+  %idx_lhs = s32[] parameter(2)
+  %idx_rhs = s32[] parameter(3)
+  %lhs = s32[] parameter(0)
+  %rhs = s32[] parameter(1)
+  ROOT %cmp = pred[] compare(%lhs, %rhs), direction=GT
+}
+ENTRY entry {
+  %arg = s32[2,32] parameter(0), sharding={devices=[1,4]<=[4]}
+  %iota = s32[2,32] iota(), iota_dimension=1, sharding={devices=[1,4]<=[4]}
+)hlo";
+
+  struct Case {
+    absl::string_view body;
+    std::optional<int64_t> expected_k;
+  };
+  for (const Case& test_case : {
+           // Positive control: single prefix slice user on each GTE.
+           Case{R"hlo(
+  %sort = (s32[2,32], s32[2,32]) sort(%arg, %iota), dimensions={1}, to_apply=%compare
+  %gte.0 = s32[2,32] get-tuple-element(%sort), index=0
+  ROOT %s0 = s32[2,2] slice(%gte.0), slice={[0:2], [0:2]}
+})hlo",
+                2},
+           // Dead GTE with zero users must not read users()[0] out of bounds.
+           Case{R"hlo(
+  %sort = (s32[2,32], s32[2,32]) sort(%arg, %iota), dimensions={1}, to_apply=%compare
+  %gte.0 = s32[2,32] get-tuple-element(%sort), index=0
+  %gte.1 = s32[2,32] get-tuple-element(%sort), index=1
+  ROOT %s0 = s32[2,2] slice(%gte.0), slice={[0:2], [0:2]}
+})hlo",
+                std::nullopt},
+           // GTE is computation root in addition to feeding a prefix slice.
+           Case{R"hlo(
+  %sort = (s32[2,32], s32[2,32]) sort(%arg, %iota), dimensions={1}, to_apply=%compare
+  ROOT %gte.0 = s32[2,32] get-tuple-element(%sort), index=0
+  %s0 = s32[2,2] slice(%gte.0), slice={[0:2], [0:2]}
+})hlo",
+                std::nullopt},
+           // Sort is computation root in addition to feeding GTE -> slice.
+           Case{R"hlo(
+  ROOT %sort = (s32[2,32], s32[2,32]) sort(%arg, %iota), dimensions={1}, to_apply=%compare
+  %gte.0 = s32[2,32] get-tuple-element(%sort), index=0
+  %s0 = s32[2,2] slice(%gte.0), slice={[0:2], [0:2]}
+})hlo",
+                std::nullopt},
+       }) {
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<HloModule> module,
+        ParseAndReturnVerifiedModule(absl::StrCat(kHeader, test_case.body)));
+    HloInstruction* sort =
+        module->entry_computation()->GetInstructionWithName("sort");
+    ASSERT_NE(sort, nullptr);
+    EXPECT_EQ(GetKValueInTopKWhenPartitionSortDim(sort), test_case.expected_k);
+  }
 }
 
 }  // namespace
