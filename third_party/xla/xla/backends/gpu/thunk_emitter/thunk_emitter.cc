@@ -311,6 +311,11 @@ bool IsHostExecuteCustomCall(const HloInstruction& hlo) {
                              // the TPU one
 }
 
+bool IsCustomCallToPtxKernel(const HloInstruction& hlo) {
+  return hlo.opcode() == HloOpcode::kCustomCall &&
+         hlo.custom_call_target() == "__gpu$xla.gpu.ptx";
+}
+
 bool IsImplicitAsyncSendRecvStart(const HloInstruction* instr) {
   // A device send/recv outside an async computation implicitly acts as an
   // async-start even though its HLO opcode does not spell out "start". Inside

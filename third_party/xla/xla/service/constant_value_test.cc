@@ -16,7 +16,10 @@ limitations under the License.
 #include "xla/service/constant_value.h"
 
 #include <cstdint>
+#include <limits>
+#include <optional>
 
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include "xla/literal_util.h"
 
@@ -359,6 +362,87 @@ TEST_F(ConstantValueTest, LtGtEq) {
   // Test inequality signed numbers.
   EXPECT_FALSE(lhs.eq(rhs));
   EXPECT_FALSE(rhs.eq(lhs));
+}
+
+TEST_F(ConstantValueTest, CheckedAddSubMul) {
+  ConstantValue s32_min = ConstantValue::GetSigned(-2147483648LL, 32);
+  ConstantValue s32_max = ConstantValue::GetSigned(2147483647LL, 32);
+  ConstantValue s32_one = ConstantValue::GetSigned(1, 32);
+  ConstantValue s32_neg_one = ConstantValue::GetSigned(-1, 32);
+  ConstantValue s32_zero = ConstantValue::GetSigned(0, 32);
+
+  EXPECT_FALSE(s32_max.CheckedAdd(s32_one).has_value());
+  EXPECT_FALSE(s32_min.CheckedAdd(s32_neg_one).has_value());
+  EXPECT_THAT(s32_max.CheckedAdd(s32_neg_one),
+              ::testing::Optional(ConstantValue::GetSigned(2147483646LL, 32)));
+
+  EXPECT_FALSE(s32_min.CheckedSub(s32_one).has_value());
+  EXPECT_FALSE(s32_max.CheckedSub(s32_neg_one).has_value());
+  EXPECT_FALSE(s32_zero.CheckedSub(s32_min).has_value());
+  EXPECT_THAT(s32_min.CheckedSub(s32_neg_one),
+              ::testing::Optional(ConstantValue::GetSigned(-2147483647LL, 32)));
+
+  EXPECT_FALSE(s32_min.CheckedMul(s32_neg_one).has_value());
+  EXPECT_FALSE(s32_max.CheckedMul(ConstantValue::GetSigned(2, 32)).has_value());
+  EXPECT_THAT(s32_min.CheckedMul(s32_zero),
+              ::testing::Optional(ConstantValue::GetSigned(0, 32)));
+  EXPECT_THAT(ConstantValue::GetSigned(-10, 32).CheckedMul(
+                  ConstantValue::GetSigned(3, 32)),
+              ::testing::Optional(ConstantValue::GetSigned(-30, 32)));
+
+  ConstantValue u16_max = ConstantValue::GetUnsigned(65535, 16);
+  ConstantValue u16_one = ConstantValue::GetUnsigned(1, 16);
+  ConstantValue u16_zero = ConstantValue::GetUnsigned(0, 16);
+  EXPECT_FALSE(u16_max.CheckedAdd(u16_one).has_value());
+  EXPECT_FALSE(u16_zero.CheckedSub(u16_one).has_value());
+  EXPECT_FALSE(
+      u16_max.CheckedMul(ConstantValue::GetUnsigned(2, 16)).has_value());
+
+  // Mismatched bitwidths return nullopt symmetrically.
+  ConstantValue u64_too_wide = ConstantValue::GetUnsigned(65536, 64);
+  EXPECT_FALSE(u64_too_wide.CheckedAdd(u16_one).has_value());
+  EXPECT_FALSE(u16_one.CheckedAdd(u64_too_wide).has_value());
+  EXPECT_FALSE(u64_too_wide.CheckedSub(u16_one).has_value());
+  EXPECT_FALSE(u64_too_wide.CheckedMul(u16_one).has_value());
+  ConstantValue s64_too_wide = ConstantValue::GetSigned(32768, 64);
+  ConstantValue s16_one = ConstantValue::GetSigned(1, 16);
+  EXPECT_FALSE(s64_too_wide.CheckedAdd(s16_one).has_value());
+  EXPECT_FALSE(s16_one.CheckedAdd(s64_too_wide).has_value());
+  EXPECT_FALSE(s64_too_wide.CheckedSub(s16_one).has_value());
+  EXPECT_FALSE(s64_too_wide.CheckedMul(s16_one).has_value());
+  ConstantValue u32_five = ConstantValue::GetUnsigned(5, 32);
+  ConstantValue u16_half = ConstantValue::GetUnsigned(32768, 16);
+  EXPECT_FALSE(u32_five.CheckedAdd(u16_half).has_value());
+  EXPECT_FALSE(u16_half.CheckedAdd(u32_five).has_value());
+  EXPECT_FALSE(u32_five.CheckedSub(u16_half).has_value());
+  EXPECT_FALSE(u32_five.CheckedMul(u16_half).has_value());
+
+  // 64 bit signed multiplication overflow (including INT64_MIN * -1) wraps in
+  // mul() without undefined behavior and returns nullopt in CheckedMul().
+  ConstantValue s64_min =
+      ConstantValue::GetSigned(std::numeric_limits<int64_t>::min(), 64);
+  ConstantValue s64_max =
+      ConstantValue::GetSigned(std::numeric_limits<int64_t>::max(), 64);
+  ConstantValue s64_neg_one = ConstantValue::GetSigned(-1, 64);
+  ConstantValue s64_two = ConstantValue::GetSigned(2, 64);
+  EXPECT_EQ(s64_min.mul(s64_neg_one), s64_min);
+  EXPECT_EQ(s64_max.mul(s64_two).GetSignedValue(), -2);
+  EXPECT_FALSE(s64_min.CheckedMul(s64_neg_one).has_value());
+  EXPECT_FALSE(s64_max.CheckedMul(s64_two).has_value());
+
+  // Mixed signedness returns nullopt symmetrically across CheckedAdd,
+  // CheckedSub, and CheckedMul.
+  ConstantValue s64_ten = ConstantValue::GetSigned(10, 64);
+  ConstantValue u64_high = ConstantValue::GetUnsigned(
+      static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) + 5, 64);
+  ConstantValue s64_neg_three = ConstantValue::GetSigned(-3, 64);
+  ConstantValue u64_five = ConstantValue::GetUnsigned(5, 64);
+  EXPECT_FALSE(s64_ten.CheckedAdd(u64_high).has_value());
+  EXPECT_FALSE(u64_high.CheckedAdd(s64_ten).has_value());
+  EXPECT_FALSE(s64_neg_three.CheckedAdd(u64_five).has_value());
+  EXPECT_FALSE(u64_five.CheckedAdd(s64_neg_three).has_value());
+  EXPECT_FALSE(s64_ten.CheckedSub(u64_five).has_value());
+  EXPECT_FALSE(s64_ten.CheckedMul(u64_five).has_value());
 }
 
 }  // namespace

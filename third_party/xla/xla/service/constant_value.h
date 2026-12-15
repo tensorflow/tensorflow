@@ -16,6 +16,8 @@ limitations under the License.
 #ifndef XLA_SERVICE_CONSTANT_VALUE_H_
 #define XLA_SERVICE_CONSTANT_VALUE_H_
 
+#include <cstdint>
+#include <optional>
 #include <string>
 
 #include "absl/base/casts.h"
@@ -67,6 +69,11 @@ class ConstantValue {
   ConstantValue div(const ConstantValue& other) const;
   ConstantValue mod(const ConstantValue& other) const;
   ConstantValue mul(const ConstantValue& other) const;
+  // Returns the result at the shared bitwidth, or `std::nullopt` on mismatched
+  // bitwidth or signedness or arithmetic overflow or underflow.
+  std::optional<ConstantValue> CheckedAdd(const ConstantValue& other) const;
+  std::optional<ConstantValue> CheckedSub(const ConstantValue& other) const;
+  std::optional<ConstantValue> CheckedMul(const ConstantValue& other) const;
   bool lt(const ConstantValue& other) const;
   bool gt(const ConstantValue& other) const;
   bool eq(const ConstantValue& other) const { return *this == other; }

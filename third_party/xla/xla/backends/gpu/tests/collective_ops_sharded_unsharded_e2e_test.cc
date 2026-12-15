@@ -267,11 +267,13 @@ int64_t CountOpcode(const HloModule& module, HloOpcode opcode) {
   return count;
 }
 
-// Fills a BF16 tensor with small integers that depend on the rank, the operand
-// and every index. Products and sums stay below 256, so both accumulation
-// orders are exact, and a wrong shard or sender order changes the result.
+// Fills a floating-point tensor with small integers that depend on the rank,
+// the operand and every index. Products and sums stay below 256, so both
+// accumulation orders are exact, and a wrong shard or sender order changes the
+// result.
 absl::StatusOr<Literal> MakeGradientInput(absl::Span<const int64_t> dims,
-                                          int rank, int operand) {
+                                          int rank, int operand,
+                                          PrimitiveType type) {
   Literal input = Literal::CreateFromShape(ShapeUtil::MakeShape(BF16, dims));
   ABSL_RETURN_IF_ERROR(
       input.Populate<bfloat16>([&](absl::Span<const int64_t> index) {
@@ -281,12 +283,20 @@ absl::StatusOr<Literal> MakeGradientInput(absl::Span<const int64_t> dims,
         }
         return bfloat16(static_cast<float>(value % 7 - 3));
       }));
-  return input;
+  return input.Convert(type);
 }
 
-class DotReduceScatterRewriterExecutionTest : public CollectiveOpsE2ETestBase {
+struct GradientType {
+  PrimitiveType type;
+  absl::string_view name;
+  int64_t features;
+};
+
+class DotReduceScatterRewriterExecutionTest
+    : public CollectiveOpsE2ETestBase,
+      public ::testing::WithParamInterface<GradientType> {
  protected:
-  // The baseline needs space for the 288 MiB gradient and its 144 MiB shard.
+  // The baseline needs space for the full gradient and its shard.
   DotReduceScatterRewriterExecutionTest()
       : CollectiveOpsE2ETestBase(/*memory_size=*/512 * kMB,
                                  /*collectives_memory_size=*/0) {}
@@ -297,10 +307,11 @@ class DotReduceScatterRewriterExecutionTest : public CollectiveOpsE2ETestBase {
 // shards. The operand layouts cover a batch or contracting dimension that is
 // not leading, a free dimension before the contracting dimensions, and several
 // contracting dimensions whose order differs between the operands.
-TEST_F(DotReduceScatterRewriterExecutionTest, MatchesReduceScatter) {
+TEST_P(DotReduceScatterRewriterExecutionTest, MatchesReduceScatter) {
   if (device_count() < 2) {
     GTEST_SKIP() << "Test requires two GPUs";
   }
+  const auto [element_type, type_name, features] = GetParam();
   struct Case {
     absl::string_view name;
     std::vector<int64_t> lhs_dims;
@@ -309,18 +320,18 @@ TEST_F(DotReduceScatterRewriterExecutionTest, MatchesReduceScatter) {
   };
   const std::vector<Case> cases = {
       {"canonical",
-       {9, 2, 4096},
-       {9, 2, 4096},
+       {9, 2, features},
+       {9, 2, features},
        "lhs_batch_dims={0}, rhs_batch_dims={0}, lhs_contracting_dims={1}, "
        "rhs_contracting_dims={1}"},
       {"permuted_batch_and_contracting",
-       {2, 9, 4096},
-       {4096, 2, 9},
+       {2, 9, features},
+       {features, 2, 9},
        "lhs_batch_dims={1}, rhs_batch_dims={2}, lhs_contracting_dims={0}, "
        "rhs_contracting_dims={1}"},
       {"free_first_two_contracting",
-       {4096, 9, 2, 3},
-       {3, 9, 4096, 2},
+       {features, 9, 2, 3},
+       {3, 9, features, 2},
        "lhs_batch_dims={1}, rhs_batch_dims={1}, lhs_contracting_dims={2,3}, "
        "rhs_contracting_dims={3,0}"},
   };
@@ -329,16 +340,16 @@ TEST_F(DotReduceScatterRewriterExecutionTest, MatchesReduceScatter) {
 HloModule gradients, num_partitions=2
 
 sum {
-  a = bf16[] parameter(0)
-  b = bf16[] parameter(1)
-  ROOT c = bf16[] add(a, b)
+  a = $5[] parameter(0)
+  b = $5[] parameter(1)
+  ROOT c = $5[] add(a, b)
 }
 ENTRY main {
-  x = bf16[$0] parameter(0)
-  g = bf16[$1] parameter(1)
-  product = bf16[9,4096,4096] dot(x, g), $2
-  shard = bf16[$3] reduce-scatter(product), dimensions={$4}, replica_groups={{0,1}}, channel_id=1, use_global_device_ids=true, to_apply=sum
-  ROOT sample = bf16[9,4,4] slice(shard), slice={[0:9], [0:1537:512], [0:1537:512]}
+  x = $5[$0] parameter(0)
+  g = $5[$1] parameter(1)
+  product = $5[9,$6,$6] dot(x, g), $2
+  shard = $5[$3] reduce-scatter(product), dimensions={$4}, replica_groups={{0,1}}, channel_id=1, use_global_device_ids=true, to_apply=sum
+  ROOT sample = $5[9,4,4] slice(shard), slice={[0:9], [0:$7:$8], [0:$7:$8]}
 })";
 
   HloModuleConfig baseline_config =
@@ -355,10 +366,12 @@ ENTRY main {
     std::vector<std::vector<Literal>> inputs(2);
     std::vector<std::vector<Literal*>> args(2);
     for (int rank = 0; rank < 2; ++rank) {
-      ASSERT_OK_AND_ASSIGN(Literal lhs,
-                           MakeGradientInput(test_case.lhs_dims, rank, 0));
-      ASSERT_OK_AND_ASSIGN(Literal rhs,
-                           MakeGradientInput(test_case.rhs_dims, rank, 1));
+      ASSERT_OK_AND_ASSIGN(
+          Literal lhs,
+          MakeGradientInput(test_case.lhs_dims, rank, 0, element_type));
+      ASSERT_OK_AND_ASSIGN(
+          Literal rhs,
+          MakeGradientInput(test_case.rhs_dims, rank, 1, element_type));
       inputs[rank].push_back(std::move(lhs));
       inputs[rank].push_back(std::move(rhs));
       for (Literal& input : inputs[rank]) {
@@ -367,10 +380,15 @@ ENTRY main {
     }
     for (int axis : {1, 2}) {
       SCOPED_TRACE(absl::StrCat(test_case.name, " scatter axis ", axis));
+      const std::string shard_dims =
+          axis == 1 ? absl::StrCat("9,", features / 2, ",", features)
+                    : absl::StrCat("9,", features, ",", features / 2);
+      const int64_t sample_stride = features / 8;
       const std::string text = absl::Substitute(
           hlo, absl::StrJoin(test_case.lhs_dims, ","),
           absl::StrJoin(test_case.rhs_dims, ","), test_case.dot_dimensions,
-          axis == 1 ? "9,2048,4096" : "9,4096,2048", axis);
+          shard_dims, axis, type_name, features, 3 * sample_stride + 1,
+          sample_stride);
       ASSERT_OK_AND_ASSIGN(auto baseline,
                            ParseAndReturnVerifiedModule(text, baseline_config));
       ASSERT_OK_AND_ASSIGN(
@@ -399,6 +417,17 @@ ENTRY main {
     }
   }
 }
+
+// Scale the feature sizes to keep the gradient between 272.25 and 288 MiB.
+INSTANTIATE_TEST_SUITE_P(
+    FloatingPoint, DotReduceScatterRewriterExecutionTest,
+    ::testing::Values(GradientType{BF16, "bf16", 4096},
+                      GradientType{F16, "f16", 4096},
+                      GradientType{F32, "f32", 2816},
+                      GradientType{F64, "f64", 2048}),
+    [](const ::testing::TestParamInfo<GradientType>& info) {
+      return std::string(info.param.name);
+    });
 
 TEST_F(CollectiveOpsTestE2EShardedUnsharded, DotBatchAndBatch) {
   const std::string hlo_text = R"(

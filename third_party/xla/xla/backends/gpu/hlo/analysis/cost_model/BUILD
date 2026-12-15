@@ -68,6 +68,7 @@ cc_library(
         ":matmul_interpolator",
         ":sol_gpu_cost_model",
         "//xla:util",
+        "//xla/backends/gpu/hlo/analysis:hlo_fusion_analysis",
         "//xla/backends/gpu/hlo/transforms/collectives:collective_ops_utils",
         "//xla/backends/gpu/hlo/utils:flag_utils",
         "//xla/hlo/analysis:hlo_dataflow_analysis",

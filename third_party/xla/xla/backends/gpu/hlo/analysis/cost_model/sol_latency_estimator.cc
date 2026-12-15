@@ -35,6 +35,7 @@ limitations under the License.
 #include "xla/backends/gpu/hlo/analysis/cost_model/hlo_op_profiles.h"
 #include "xla/backends/gpu/hlo/analysis/cost_model/matmul_interpolator.h"
 #include "xla/backends/gpu/hlo/analysis/cost_model/sol_gpu_cost_model.h"
+#include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
 #include "xla/backends/gpu/hlo/transforms/collectives/collective_ops_utils.h"
 #include "xla/backends/gpu/hlo/utils/flag_utils.h"
 #include "xla/hlo/analysis/hlo_dataflow_analysis.h"

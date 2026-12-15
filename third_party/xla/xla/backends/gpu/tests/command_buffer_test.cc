@@ -580,6 +580,94 @@ TEST_P(CommandBufferTest, WhileLoop) {
                               /*run_hlo_passes=*/false);
 }
 
+// Tests a while loop that carries its loop predicate in the loop state and
+// updates it inside `body`, leaving `cond` with no executable commands (just a
+// `get-tuple-element`). This pattern is observed in real workloads, e.g.:
+//   - Lowering stateful conditions (e.g. JAX `while_loop` conditions that
+//     mutate refs, since HLO `cond` can only return `pred[]`).
+//   - Carrying convergence/termination flags already computed in `body` to
+//     avoid recomputing them in `cond` (e.g. iterative solvers and samplers).
+//   - Emulating in-place conditionals as 0/1-iteration `while` loops.
+//   - Constant-folding a compound `cond` down to a single carried predicate.
+TEST_P(CommandBufferTest, WhileLoopWithEmptyCondition) {
+  if (IsRocm()) {
+    GTEST_SKIP() << "Graph conditionals are not yet supported on HIP graphs";
+  }
+  constexpr absl::string_view hlo_text = R"(
+  HloModule m, is_scheduled=true
+
+  compare_fusion {
+    p0 = s32[] parameter(0)
+    ten = s32[] constant(10)
+    ROOT compare = pred[] compare(p0, ten), direction=LT
+  }
+
+  add_one {
+    p0 = s32[] parameter(0)
+    one = s32[] constant(1)
+    ROOT add = s32[] add(p0, one)
+  }
+
+  add_two {
+    p0 = f32[] parameter(0)
+    two = f32[] constant(2.0)
+    ROOT add = f32[] add(p0, two)
+  }
+
+  body {
+    p0 = (pred[], s32[], f32[]) parameter(0)
+    cnt = get-tuple-element(p0), index=1
+    val = get-tuple-element(p0), index=2
+    add_cnt = s32[] fusion(cnt), kind=kLoop, calls=add_one
+    add_val = f32[] fusion(val), kind=kLoop, calls=add_two
+    next_pred = pred[] fusion(add_cnt), kind=kLoop, calls=compare_fusion
+    ROOT tuple = (pred[], s32[], f32[]) tuple(next_pred, add_cnt, add_val)
+  }
+
+  cond {
+    p0 = (pred[], s32[], f32[]) parameter(0)
+    ROOT cond_pred = pred[] get-tuple-element(p0), index=0
+  }
+
+  command_buffer {
+    p0 = (s32[], f32[]) parameter(0)
+    cnt = get-tuple-element(p0), index=0
+    val = get-tuple-element(p0), index=1
+    init_pred = pred[] constant(true)
+    init_tuple = (pred[], s32[], f32[]) tuple(init_pred, cnt, val)
+    while = (pred[], s32[], f32[]) while(init_tuple), condition=cond, body=body
+    out_cnt = s32[] get-tuple-element(while), index=1
+    out_val = f32[] get-tuple-element(while), index=2
+    ROOT out = (s32[], f32[]) tuple(out_cnt, out_val)
+  }
+
+  ENTRY main {
+    p0 = (s32[], f32[]) parameter(0)
+    ROOT call = (s32[], f32[]) call(p0), to_apply=command_buffer
+  })";
+
+  HloModuleConfig config;
+  DebugOptions debug_options = GetDebugOptionsForTest();
+  debug_options.clear_xla_gpu_enable_command_buffer();
+  debug_options.add_xla_gpu_enable_command_buffer(DebugOptions::FUSION);
+  debug_options.add_xla_gpu_enable_command_buffer(DebugOptions::WHILE);
+  config.set_debug_options(debug_options);
+
+  ASSERT_OK_AND_ASSIGN(auto module,
+                       ParseAndReturnVerifiedModule(hlo_text, config));
+
+  Literal cnt = LiteralUtil::CreateR0<int32_t>(0);
+  Literal value = LiteralUtil::CreateR0<float>(0.0);
+  Literal argument = LiteralUtil::MakeTuple({&cnt, &value});
+
+  Literal expected_cnt = LiteralUtil::CreateR0<int32_t>(10);
+  Literal expected_value = LiteralUtil::CreateR0<float>(20.0);
+  Literal expected = LiteralUtil::MakeTuple({&expected_cnt, &expected_value});
+
+  ExecuteThreePhasesAndExpect(std::move(module), {&argument}, expected,
+                              /*run_hlo_passes=*/false);
+}
+
 TEST_P(CommandBufferTest, ControlDependencyTest) {
   constexpr absl::string_view module_str = R"(
 HloModule m

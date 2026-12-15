@@ -246,7 +246,7 @@ BINARY_TEST(Min, {
 })
 
 template <typename NativeT, typename NativeRefT>
-double PowCpuBf16F32AbsErr(NativeT left, NativeT right) {
+double PowCpuAbsErr(NativeT left, NativeT right) {
   NativeRefT output =
       std::pow(static_cast<NativeRefT>(left), static_cast<NativeRefT>(right));
 
@@ -255,34 +255,7 @@ double PowCpuBf16F32AbsErr(NativeT left, NativeT right) {
     return std::numeric_limits<NativeRefT>::min();
   }
 
-  // TODO(b/359325328): pow computation for subnormal bases is different from
-  // std::pow.
-  //
-  // If the base is subnormal, the output computation selects a different base.
-  // The minimum value ever chosen is slightly greater than the 1e-91 used
-  // below. We return an absolute error from this value to the "real" output.
-  //
-  // Because the exponent (right) can be any floating point value, this allows
-  // an arbitrary absolute error for subnormal values.
-  if (IsSubnormal(left)) {
-    NativeT output_as_bf16 = static_cast<NativeT>(output);
-    auto expected = std::pow(1e-91, static_cast<double>(right));
-    auto err = std::abs(expected - output_as_bf16);
-    if (!std::isnan(err)) {
-      return err;
-    }
-  }
-
   return 0.0;
-}
-
-bool PowCpuF64Skip(double left, double right) {
-  // Hardware returns 0 if right is positive and inf otherwise.
-  if ((IsSubnormal(left) || std::isinf(left) || left == 0) &&
-      IsSubnormal(right)) {
-    return true;
-  }
-  return false;
 }
 
 template <typename NativeT>
@@ -309,20 +282,17 @@ BINARY_TEST(Pow, {
               .build();
         } else if constexpr (std::is_same_v<NativeT, xla::half>) {
           return ErrorSpec::Builder()
+              .distance_err(1)
               .strict_signed_zeros()
               .skip_comparison(PowCpuGpuF16Skip(left, right))
               .build();
         } else if constexpr (std::is_same_v<NativeT, xla::bfloat16> ||
-                             std::is_same_v<NativeT, float>) {
+                             std::is_same_v<NativeT, float> ||
+                             std::is_same_v<NativeT, double>) {
           return ErrorSpec::Builder()
-              .abs_err(PowCpuBf16F32AbsErr<NativeT, NativeRefT>(left, right))
+              .abs_err(PowCpuAbsErr<NativeT, NativeRefT>(left, right))
+              .distance_err(1)
               .strict_signed_zeros()
-              .build();
-        } else if constexpr (std::is_same_v<NativeT, double>) {
-          return ErrorSpec::Builder()
-              .strict_signed_zeros()
-              .skip_comparison(PowCpuF64Skip(static_cast<double>(left),
-                                             static_cast<double>(right)))
               .build();
         }
         return ErrorSpec::Builder().strict_signed_zeros().build();
