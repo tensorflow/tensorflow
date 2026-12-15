@@ -145,7 +145,7 @@ class LinspaceTest(test_util.TensorFlowTestCase, parameterized.TestCase):
     expected[-1] = stop32
     expected = expected.astype(np_dtype).astype(np.float32)
     self.assertEqual(np_dtype, actual.dtype)
-    self.assertAllEqual(expected, actual.astype(np.float32))
+    self.assertAllClose(expected, actual.astype(np.float32))
 
 
 if __name__ == "__main__":

@@ -200,7 +200,8 @@ def linspace_nd(start, stop, num, name=None, axis=0):
     # Interpolate half and bfloat16 in float32, like the LinSpace kernel, and
     # narrow once at the end; computing the step in the narrow dtype loses
     # precision relative to np.linspace.
-    if start.dtype in (dtypes.float16, dtypes.bfloat16):
+    orig_dtype = start.dtype
+    if orig_dtype in (dtypes.float16, dtypes.bfloat16):
       expanded_start = cast(expanded_start, dtypes.float32)
       expanded_stop = cast(expanded_stop, dtypes.float32)
     delta = (expanded_stop - expanded_start) / cast(n_steps,
@@ -233,8 +234,8 @@ def linspace_nd(start, stop, num, name=None, axis=0):
         axis=0,
     )
     result = array_ops.slice(concatenated, begin, size)
-    if start.dtype in (dtypes.float16, dtypes.bfloat16):
-      result = cast(result, start.dtype)
+    if orig_dtype in (dtypes.float16, dtypes.bfloat16):
+      result = cast(result, orig_dtype)
     return result
 
 
