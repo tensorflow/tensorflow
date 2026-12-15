@@ -2609,6 +2609,44 @@ ENTRY e { %l = f32[1,1,6,1] parameter(0), sharding={devices=[1,1,2,1,4]<=[8] las
 }
 
 TEST_P(SpmdPartitioningTest,
+       ConvolutionTiledOutputResultTypeWiderThanOperands) {
+  // The LHS is padded for the windowed reshard, so the pad value must have the
+  // LHS element type even when the convolution result type is wider.
+  static constexpr absl::string_view kHlos[] = {
+      R"hlo(HloModule m
+ENTRY e {
+  %lhs = bf16[1,1,6] parameter(0), sharding={replicated}
+  %rhs = bf16[1,1,6] parameter(1), sharding={replicated}
+  ROOT %conv = f32[1,1,11] convolution(%lhs, %rhs),
+    window={size=6 pad=5_5}, dim_labels=bf0_oi0->bf0,
+    sharding={devices=[1,1,2]<=[2]}
+})hlo",
+      R"hlo(HloModule m
+ENTRY e {
+  %lhs = s8[1,1,6] parameter(0), sharding={replicated}
+  %rhs = s8[1,1,6] parameter(1), sharding={replicated}
+  ROOT %conv = f32[1,1,11] convolution(%lhs, %rhs),
+    window={size=6 pad=5_5}, dim_labels=bf0_oi0->bf0,
+    sharding={devices=[1,1,2]<=[2]}
+})hlo",
+  };
+  for (const absl::string_view hlo : kHlos) {
+    SCOPED_TRACE(hlo);
+    ASSERT_OK_AND_ASSIGN(auto module,
+                         PartitionComputation(hlo, /*num_devices=*/2));
+    VLOG(1) << module->ToString();
+    const HloInstruction* pad = FindInstruction(module.get(), HloOpcode::kPad);
+    ASSERT_NE(pad, nullptr);
+    EXPECT_EQ(pad->operand(1)->shape().element_type(),
+              pad->operand(0)->shape().element_type());
+    const HloInstruction* conv =
+        FindInstruction(module.get(), HloOpcode::kConvolution);
+    ASSERT_NE(conv, nullptr);
+    EXPECT_THAT(conv, op::Shape("f32[1,1,6]"));
+  }
+}
+
+TEST_P(SpmdPartitioningTest,
        ConvolutionTiledOutputBatchGroupCountOutputBatchSharded) {
   const auto first_collective = [](HloModule* m) -> HloInstruction* {
     auto post = m->entry_computation()->MakeInstructionPostOrder();
@@ -7357,7 +7395,7 @@ ge { %a = f32[] parameter(0)  %b = f32[] parameter(1)  ROOT %c = pred[] compare(
           {"sas_ctrl_2dev", R"hlo(HloModule select_and_scatter_ctrl_f32_2dev
 ge { %a = f32[] parameter(0)  %b = f32[] parameter(1)  ROOT %c = pred[] compare(%a, %b), direction=GE }  add { %a = f32[] parameter(0)  %b = f32[] parameter(1)  ROOT %s = f32[] add(%a, %b) }  ENTRY e { %d = f32[16] parameter(0), sharding={devices=[2]<=[2]}  %s = f32[8] parameter(1), sharding={devices=[2]<=[2]}  %z = f32[] constant(0)  ROOT %r = f32[16] select-and-scatter(%d, %s, %z), window={size=2 stride=2 pad=1_0}, select=ge, scatter=add, sharding={devices=[2]<=[2]} })hlo",
            2},
-      };
+  };
   const auto first_cp = [](HloModule* m) -> HloInstruction* {
     for (HloInstruction* i :
          m->entry_computation()->MakeInstructionPostOrder()) {
@@ -15367,12 +15405,12 @@ ENTRY entry {
   const auto root = module->entry_computation()->root_instruction();
   EXPECT_THAT(
       root,
-              AllOf(op::Shape("f32[12,16]"),
-                    op::DynamicSlice(
-                        AllOf(op::Shape("f32[24,16]"),
+      AllOf(op::Shape("f32[12,16]"),
+            op::DynamicSlice(
+                AllOf(op::Shape("f32[24,16]"),
                       op::AllReduce(op::Dot(
                           masked_lhs, op::CollectivePermute(masked_rhs)))),
-                        _, _)));
+                _, _)));
 }
 
 TEST_P(SpmdPartitioningTest,
@@ -20101,7 +20139,7 @@ add { %a = f32[] parameter(0)  %b = f32[] parameter(1)  ROOT %s = f32[] add(%a, 
           {"s8_int_min_2dev", R"hlo(HloModule sorted_scatter_s8_int_min_2dev
 add { %a = f32[] parameter(0)  %b = f32[] parameter(1)  ROOT %s = f32[] add(%a, %b) }  ENTRY e { %op = f32[8,4] parameter(0), sharding={devices=[2,1]<=[2]}  %idx = s8[4,1] constant({{-128}, {0}, {4}, {6}}), sharding={replicated}  %upd = f32[4,4] parameter(1), sharding={replicated}  ROOT %r = f32[8,4] scatter(%op, %idx, %upd), update_window_dims={1}, inserted_window_dims={0}, scatter_dims_to_operand_dims={0}, index_vector_dim=1, indices_are_sorted=true, to_apply=add, sharding={devices=[2,1]<=[2]} })hlo",
            2},
-      };
+  };
   const auto make_lit = [](const Shape& s, int64_t bias) {
     Literal f = Literal::CreateFromShape(ShapeUtil::ChangeElementType(s, F32));
     for (int64_t i = 0; i < f.element_count(); ++i) {

@@ -836,8 +836,10 @@ absl::StatusOr<HloInstruction*> PartitionConvolutionTiledOutput(
         conv_window.dimensions(i);
   }
 
+  // The pad value is used to pad the LHS, so it must have the LHS element
+  // type, which can differ from the output type.
   auto zero = b->AddInstruction(HloInstruction::CreateConstant(
-      LiteralUtil::Zero(output_base_shape.element_type())));
+      LiteralUtil::Zero(lhs.hlo()->shape().element_type())));
   auto resharded_operand_and_window =
       lhs.ReshardAsWindowedInput(operand_window, target_operand_sharding, zero);
   if (!resharded_operand_and_window.has_value()) {
