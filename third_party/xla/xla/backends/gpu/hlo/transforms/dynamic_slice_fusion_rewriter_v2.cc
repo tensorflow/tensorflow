@@ -38,6 +38,7 @@ limitations under the License.
 #include "absl/types/span.h"
 #include "xla/backends/gpu/hlo/analysis/gpu_memory_space_assignment.h"
 #include "xla/backends/gpu/hlo/transforms/dynamic_slice_fusion.h"
+#include "xla/backends/gpu/hlo/utils/dynamic_slicing_utils.h"
 #include "xla/backends/gpu/runtime/gpu_constants.h"
 #include "xla/codegen/xtile/xtile_config.pb.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"

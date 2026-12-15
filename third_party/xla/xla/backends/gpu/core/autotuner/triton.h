@@ -31,6 +31,7 @@ limitations under the License.
 #include "xla/backends/core/mlir_context_pool.h"
 #include "xla/backends/gpu/codegen/triton/triton_gemm_config.h"
 #include "xla/backends/gpu/core/autotuner/gpu_codegen_backend.h"
+#include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
 #include "xla/hlo/analysis/alias_info.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_module.h"

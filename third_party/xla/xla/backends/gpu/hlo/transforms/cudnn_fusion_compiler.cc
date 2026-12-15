@@ -41,6 +41,7 @@ limitations under the License.
 #include "third_party/cudnn_frontend/include/cudnn_frontend_utils.h"
 #include "third_party/cudnn_frontend/include/cudnn_frontend_version.h"
 #include "third_party/gpus/cudnn/cudnn_version.h"
+#include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
 #include "xla/backends/gpu/hlo/transforms/block_scaling_rewriter.h"
 #include "xla/backends/gpu/hlo/transforms/compiled_cudnn_graph_cache.h"
 #include "xla/backends/gpu/hlo/transforms/cudnn_fusion_utils.h"

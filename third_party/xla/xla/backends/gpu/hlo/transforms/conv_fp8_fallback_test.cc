@@ -37,6 +37,7 @@ limitations under the License.
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
+#include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
 #include "xla/backends/gpu/hlo/transforms/conv_kind_assignment.h"
 #include "xla/backends/gpu/hlo/transforms/fusion/conv_fusion_rewriter.h"
 #include "xla/backends/gpu/target_config/target_config.h"

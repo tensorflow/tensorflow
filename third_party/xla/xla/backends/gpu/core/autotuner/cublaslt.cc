@@ -38,6 +38,7 @@ limitations under the License.
 #include "xla/backends/gpu/core/autotuner/triton/triton_configs.h"
 #include "xla/backends/gpu/hlo/analysis/cost_model/gpu_dot_fusion_cost_model.h"
 #include "xla/backends/gpu/hlo/analysis/cost_model/gpu_performance_model_base.h"
+#include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
 #include "xla/backends/gpu/hlo/transforms/convert_triton_gemm_config.h"
 #include "xla/backends/gpu/libraries/cublas/gemm_config.h"
 #include "xla/codegen/xtile/block_level_parameters.h"

@@ -42,6 +42,10 @@ absl::InlinedVector<HloInstruction*, 8> GetSlicedOperandPaths(
         HloOpcode::kBitcast, HloOpcode::kTuple, HloOpcode::kGetTupleElement>,
     bool check_alignment = true);
 
+// Returns true if `instr` is a slice (or dynamic slice) instruction and
+// operates on a contiguous slice of the input buffer.
+bool IsContiguousSlice(const HloInstruction& instr);
+
 }  // namespace xla::gpu
 
 #endif  // XLA_BACKENDS_GPU_HLO_UTILS_DYNAMIC_SLICING_UTILS_H_
