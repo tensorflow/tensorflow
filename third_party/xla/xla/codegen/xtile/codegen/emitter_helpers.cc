@@ -62,6 +62,7 @@ limitations under the License.
 #include "xla/codegen/tiling/tile.h"
 #include "xla/codegen/tiling/tiled_hlo.h"
 #include "xla/codegen/tiling/tiling_space.h"
+#include "xla/codegen/tiling/tiling_util.h"
 #include "xla/codegen/xtile/ir/xtile_attrs.h"
 #include "xla/codegen/xtile/ir/xtile_ops.h"
 #include "xla/comparison_util.h"
@@ -271,16 +272,6 @@ Value MaybeBroadcastScalarToShape(mlir::ImplicitLocOpBuilder& b, Value input,
 }
 
 }  // namespace
-
-SmallVector<int64_t> GetPaddedTileSizes(ArrayRef<int64_t> tile_sizes) {
-  SmallVector<int64_t> result;
-  result.reserve(tile_sizes.size());
-  for (int64_t value : tile_sizes) {
-    // If tile size is 0, treat it as 1 to avoid crash and empty tensors.
-    result.push_back(value == 0 ? 1 : llvm::PowerOf2Ceil(value));
-  }
-  return result;
-}
 
 bool IsAdditiveScanCombiner(const HloComputation& combiner) {
   const HloInstruction* root = combiner.root_instruction();

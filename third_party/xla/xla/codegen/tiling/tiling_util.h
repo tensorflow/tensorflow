@@ -16,12 +16,44 @@ limitations under the License.
 #ifndef XLA_CODEGEN_TILING_TILING_UTIL_H_
 #define XLA_CODEGEN_TILING_TILING_UTIL_H_
 
+#include <cstdint>
+
+#include "absl/status/status.h"
+#include "absl/status/statusor.h"
+#include "absl/strings/string_view.h"
+#include "absl/types/source_location.h"
 #include "absl/types/span.h"
+#include "llvm/ADT/ArrayRef.h"
+#include "llvm/ADT/SmallVector.h"
+#include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/utils/hlo_traversal.h"
 #include "xla/shape.h"
 
 namespace xla {
+
+// Triton requires that all block dimensions are a power of 2.
+// TODO(b/353484968): Delete this function once we have constraints to only
+// propagate tile sizes that are a power of 2.
+llvm::SmallVector<int64_t> GetPaddedTileSizes(
+    llvm::ArrayRef<int64_t> tile_sizes);
+
+// Example: op x, tile {0, 16}, reason "sizes must be > 0" ->
+// "Bad tile for x: sizes must be > 0 (tile {0,16}, shape f32[2,8])".
+absl::Status BadTileError(
+    const HloInstruction& op, absl::Span<const int64_t> tile,
+    absl::string_view reason,
+    absl::SourceLocation loc = absl::SourceLocation::current());
+
+// Rounds tile sizes up to powers of two.
+// Example: {3, 16, 5} -> {4, 16, 8}.
+// Fails with BadTileError if the padded tile has more than `max_tile_elements`
+// elements. The error records the caller's location. A size <= 0 is a bug in
+// the caller and crashes.
+absl::StatusOr<llvm::SmallVector<int64_t>> GetCheckedPaddedTileSizes(
+    const HloInstruction& op, absl::Span<const int64_t> tile_sizes,
+    int64_t max_tile_elements,
+    absl::SourceLocation loc = absl::SourceLocation::current());
 
 // Returns true if `roots` represents a multi-output fusion (i.e. has more than
 // one root) and all roots have the same shape according to `eq`.

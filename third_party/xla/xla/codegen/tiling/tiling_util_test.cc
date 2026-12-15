@@ -15,10 +15,16 @@ limitations under the License.
 
 #include "xla/codegen/tiling/tiling_util.h"
 
+#include <cstdint>
 #include <memory>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include "absl/status/status.h"
+#include "absl/status/status_matchers.h"
+#include "absl/strings/string_view.h"
+#include "absl/types/source_location.h"
+#include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
 #include "xla/hlo/utils/hlo_traversal.h"
@@ -27,6 +33,10 @@ limitations under the License.
 namespace xla {
 namespace {
 
+using ::absl_testing::IsOkAndHolds;
+using ::testing::ElementsAre;
+using ::testing::EndsWith;
+using ::testing::Property;
 using TilingUtilTest = HloHardwareIndependentTestBase;
 
 TEST_F(TilingUtilTest, IsSameShapeMultiOutputFusion_SameShapes) {
@@ -120,6 +130,37 @@ TEST_F(TilingUtilTest, IsSameShapeMultiOutputFusion_SingleOutput) {
       module->entry_computation()->root_instruction());
   EXPECT_FALSE(
       IsSameShapeMultiOutputFusion(adaptor->GetRoots(), Shape::Equal()));
+}
+
+TEST_F(TilingUtilTest, GetCheckedPaddedTileSizes) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(R"(
+    HloModule m
+    ENTRY entry {
+      ROOT p0 = f32[64,64] parameter(0)
+    }
+  )"));
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  constexpr int64_t kMaxElements = 1024;
+  EXPECT_THAT(GetCheckedPaddedTileSizes(*root, {3, 16, 5}, kMaxElements),
+              IsOkAndHolds(ElementsAre(4, 16, 8)));
+  EXPECT_THAT(GetCheckedPaddedTileSizes(*root, {32, 32}, kMaxElements),
+              IsOkAndHolds(ElementsAre(32, 32)));
+  auto expect_bad_tile = [](const absl::Status& status,
+                            absl::string_view expected_msg) {
+    EXPECT_EQ(status.code(), absl::StatusCode::kInvalidArgument);
+    EXPECT_EQ(status.message(), expected_msg);
+    EXPECT_THAT(status.GetSourceLocations(),
+                ElementsAre(Property(&absl::SourceLocation::file_name,
+                                     EndsWith("tiling_util_test.cc"))));
+  };
+  expect_bad_tile(
+      BadTileError(*root, {0, 16}, "sizes must be > 0"),
+      "Bad tile for p0: sizes must be > 0 (tile {0,16}, shape f32[64,64])");
+  expect_bad_tile(
+      GetCheckedPaddedTileSizes(*root, {32, 64}, kMaxElements).status(),
+      "Bad tile for p0: padded tile exceeds the 1024-element limit "
+      "(tile {32,64}, shape f32[64,64])");
 }
 
 }  // namespace

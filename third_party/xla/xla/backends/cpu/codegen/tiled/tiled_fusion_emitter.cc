@@ -52,8 +52,8 @@ limitations under the License.
 #include "xla/codegen/tiling/tile.h"
 #include "xla/codegen/tiling/tiled_hlo.h"
 #include "xla/codegen/tiling/tiling_space.h"
+#include "xla/codegen/tiling/tiling_util.h"
 #include "xla/codegen/xtile/block_level_parameters.h"
-#include "xla/codegen/xtile/codegen/emitter_helpers.h"
 #include "xla/codegen/xtile/codegen/fusion_emitter.h"
 #include "xla/codegen/xtile/tiling_from_block_parameters.h"
 #include "xla/hlo/analysis/symbolic_expr.h"
@@ -376,7 +376,7 @@ absl::StatusOr<ge::TiledHloComputation> GetTiledHloComputation(
   std::vector<Candidate> evaluated_candidates;
   evaluated_candidates.reserve(candidates.size());
   for (const auto& tile_sizes : candidates) {
-    auto padded_tile_sizes = xla::xtile::GetPaddedTileSizes(tile_sizes);
+    auto padded_tile_sizes = GetPaddedTileSizes(tile_sizes);
     // Skip large tiles, because we tile to the vector level.
     if (!bypass_tile_filter &&
         (Product(padded_tile_sizes) > 512 ||

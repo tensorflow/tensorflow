@@ -4733,6 +4733,7 @@ cc_library(
         "//xla/backends/gpu/core:launch_dimensions",
         "//xla/backends/gpu/hlo/analysis/cost_model:triton_emitter_constraints",
         "//xla/backends/gpu/hlo/transforms/collectives:collective_ops_utils",
+        "//xla/codegen/tiling:tiling_util",
         "//xla/hlo/ir:hlo",
         "//xla/service:device_assignment",
         "//xla/service:gpu_topology",
@@ -4744,6 +4745,8 @@ cc_library(
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:str_format",
+        "@com_google_absl//absl/types:source_location",
+        "@com_google_absl//absl/types:span",
         "@llvm-project//llvm:Support",
     ],
 )
@@ -4939,6 +4942,7 @@ xla_cc_test(
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:str_format",
+        "@com_google_absl//absl/types:source_location",
         "@com_google_googletest//:gtest",
     ],
 )

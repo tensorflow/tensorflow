@@ -26,6 +26,8 @@ limitations under the License.
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
+#include "absl/types/source_location.h"
+#include "absl/types/span.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/bit.h"
 #include "xla/backends/gpu/codegen/triton/support.h"
@@ -34,6 +36,7 @@ limitations under the License.
 #include "xla/backends/gpu/hlo/transforms/collectives/collective_ops_utils.h"
 #include "xla/backends/gpu/runtime/collective_params.h"
 #include "xla/backends/gpu/runtime/gpu_constants.h"
+#include "xla/codegen/tiling/tiling_util.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/ir/hlo_module.h"
@@ -236,16 +239,16 @@ absl::StatusOr<AllGatherInfo> BuildAllGatherInfo(
                        *all_gather, all_gather->all_gather_dimension(),
                        num_devices, static_cast<int32_t>(grid.num_blocks)));
   for (const llvm::SmallVector<int64_t>& tile_sizes : output_tiles) {
-    int64_t padded_tile_elements = 1;
-    for (int64_t dim_tile : tile_sizes) {
-      const int64_t padded_dim =
-          static_cast<int64_t>(llvm::bit_ceil(static_cast<uint64_t>(dim_tile)));
-      if (padded_dim > kMaxTensorNumElements / padded_tile_elements) {
-        return absl::UnimplementedError(absl::StrFormat(
-            "All-gather padded tile exceeds Triton's %d-element limit.",
-            kMaxTensorNumElements));
-      }
-      padded_tile_elements *= padded_dim;
+    absl::StatusOr<llvm::SmallVector<int64_t>> padded =
+        GetCheckedPaddedTileSizes(*all_gather, tile_sizes,
+                                  kMaxTensorNumElements);
+    if (!padded.ok()) {
+      const absl::Span<const absl::SourceLocation> locs =
+          padded.status().GetSourceLocations();
+      return absl::Status(
+          absl::StatusCode::kUnimplemented,
+          absl::StrCat("All-gather: ", padded.status().message()),
+          locs.empty() ? absl::SourceLocation::current() : locs.front());
     }
   }
 

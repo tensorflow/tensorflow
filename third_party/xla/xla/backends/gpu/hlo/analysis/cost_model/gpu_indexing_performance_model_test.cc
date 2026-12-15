@@ -44,8 +44,8 @@ limitations under the License.
 #include "xla/backends/gpu/hlo/analysis/cost_model/gpu_performance_model_base.h"
 #include "xla/codegen/tiling/tiled_hlo.h"
 #include "xla/codegen/tiling/tiling_space.h"
+#include "xla/codegen/tiling/tiling_util.h"
 #include "xla/codegen/xtile/block_level_parameters.h"
-#include "xla/codegen/xtile/codegen/emitter_helpers.h"
 #include "xla/hlo/analysis/symbolic_expr.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_computation.h"
@@ -121,8 +121,8 @@ class GpuIndexingPerformanceModelTest : public HloHardwareIndependentTestBase {
       absl::Span<const int64_t> tile_sizes) {
     ABSL_ASSIGN_OR_RETURN(std::unique_ptr<TilingSpace> tiling_space,
                      TilingSpace::Create(fusion_adaptor, &mlir_context_));
-    ABSL_RETURN_IF_ERROR(tiling_space->AssignTileSizes(
-        xla::xtile::GetPaddedTileSizes(tile_sizes)));
+    ABSL_RETURN_IF_ERROR(
+        tiling_space->AssignTileSizes(GetPaddedTileSizes(tile_sizes)));
     ABSL_ASSIGN_OR_RETURN(
         TiledHloComputation tiled_hlo_computation,
         TiledHloComputation::Tile(fusion_adaptor, std::move(tiling_space)));
@@ -3563,8 +3563,7 @@ TEST_P(RegisterFitConsistencyTest, PreFilterMatchesExactFitCheck) {
   EXPECT_FALSE(passes_check(too_large_tile_sizes));
 
   for (const llvm::SmallVector<int64_t, 4>& tiling : tilings) {
-    llvm::SmallVector<int64_t, 4> tile_sizes =
-        xla::xtile::GetPaddedTileSizes(tiling);
+    llvm::SmallVector<int64_t, 4> tile_sizes = GetPaddedTileSizes(tiling);
     if (!tile(tile_sizes).ok()) {
       // Not all tilings from `GetCandidateTilings` can be tiled.
       continue;

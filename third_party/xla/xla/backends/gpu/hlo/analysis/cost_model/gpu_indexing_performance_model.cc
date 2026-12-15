@@ -58,8 +58,8 @@ limitations under the License.
 #include "xla/codegen/tiling/tile.h"
 #include "xla/codegen/tiling/tiled_hlo.h"
 #include "xla/codegen/tiling/tiling_space.h"
+#include "xla/codegen/tiling/tiling_util.h"
 #include "xla/codegen/xtile/block_level_parameters.h"
-#include "xla/codegen/xtile/codegen/emitter_helpers.h"
 #include "xla/codegen/xtile/tiling_from_block_parameters.h"
 #include "xla/hlo/analysis/symbolic_expr.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
@@ -1441,7 +1441,7 @@ absl::StatusOr<std::vector<int64_t>> SelectDimensionTileSizes(
     ABSL_ASSIGN_OR_RETURN(sizes, GetPowerOf2TileSizesInRange(dim.dimension_size));
   }
   // Triton emitter requires powers of two sizes.
-  llvm::SmallVector<int64_t> padded = xla::xtile::GetPaddedTileSizes(sizes);
+  llvm::SmallVector<int64_t> padded = GetPaddedTileSizes(sizes);
   return std::vector<int64_t>(padded.begin(), padded.end());
 }
 
@@ -1848,8 +1848,8 @@ GpuPerformanceModelWithIndexingAnalysis::EstimateRunTimeForTiledFusion(
       GetTilingSpaceConcreteSizes(*tiling_space, block_level_parameters,
                                   enable_same_shape_multi_output_fusion_));
   // Assign padded tile size as that what is a Triton emitter requirement.
-  ABSL_RETURN_IF_ERROR(tiling_space->AssignTileSizes(
-      xla::xtile::GetPaddedTileSizes(tile_sizes)));
+  ABSL_RETURN_IF_ERROR(
+      tiling_space->AssignTileSizes(GetPaddedTileSizes(tile_sizes)));
 
   ABSL_ASSIGN_OR_RETURN(
       TiledHloComputation tiled_hlo_computation,

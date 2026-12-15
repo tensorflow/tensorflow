@@ -96,6 +96,7 @@ limitations under the License.
 #include "xla/codegen/llvm_kernel_source.h"
 #include "xla/codegen/tiling/tiled_hlo.h"
 #include "xla/codegen/tiling/tiling_space.h"
+#include "xla/codegen/tiling/tiling_util.h"
 #include "xla/codegen/xtile/block_level_parameters.h"
 #include "xla/codegen/xtile/codegen/emitter_helpers.h"
 #include "xla/codegen/xtile/codegen/fusion_emitter.h"
@@ -345,7 +346,7 @@ absl::StatusOr<mlir::OwningOpRef<mlir::ModuleOp>> TileAndEmitXTileModule(
       GetTilingSpaceConcreteSizes(*tiling_space, block_level_parameters,
                                   enable_same_shape_multi_output_fusion));
   ABSL_RETURN_IF_ERROR(
-      tiling_space->AssignTileSizes(xtile::GetPaddedTileSizes(tile_sizes)));
+      tiling_space->AssignTileSizes(GetPaddedTileSizes(tile_sizes)));
 
   ABSL_ASSIGN_OR_RETURN(
       TiledHloComputation tiled_computation,

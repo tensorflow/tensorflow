@@ -288,12 +288,6 @@ class TileInfo {
         storage_type_(std::move(storage_type)) {}
 };
 
-// Triton requires that all block dimensions are a power of 2.
-// TODO(b/353484968): Delete this function once we have constraints to only
-// propagate tile sizes that are a power of 2.
-llvm::SmallVector<int64_t> GetPaddedTileSizes(
-    llvm::ArrayRef<int64_t> tile_sizes);
-
 // XLA -> MLIR type conversions.
 absl::StatusOr<mlir::Type> PrimitiveTypeToMlirType(
     mlir::ImplicitLocOpBuilder& b, PrimitiveType t,

@@ -38,6 +38,7 @@ limitations under the License.
 #include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
 #include "xla/codegen/tiling/tiled_hlo.h"
 #include "xla/codegen/tiling/tiling_space.h"
+#include "xla/codegen/tiling/tiling_util.h"
 #include "xla/codegen/xtile/block_level_parameters.h"
 #include "xla/codegen/xtile/codegen/emitter_helpers.h"
 #include "xla/codegen/xtile/codegen/fusion_emitter.h"
@@ -101,7 +102,7 @@ XTileTestBase::CreateXTileIrAndFileCheck(
               .debug_options()
               .xla_gpu_experimental_enable_same_shape_multi_output_fusion()));
   ABSL_RETURN_IF_ERROR(
-      tiling_space->AssignTileSizes(xtile::GetPaddedTileSizes(concrete_sizes)));
+      tiling_space->AssignTileSizes(GetPaddedTileSizes(concrete_sizes)));
   ABSL_ASSIGN_OR_RETURN(
       TiledHloComputation tiled_computation,
       TiledHloComputation::Tile(*fusion_adaptor, std::move(tiling_space)));
