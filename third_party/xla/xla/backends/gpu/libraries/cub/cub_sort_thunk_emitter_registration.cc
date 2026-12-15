@@ -14,8 +14,8 @@ limitations under the License.
 ==============================================================================*/
 
 #include "xla/backends/gpu/libraries/cub/cub_sort_thunk_emitter.h"
+#include "xla/backends/gpu/libraries/cub/cub_support_utils.h"
 #include "xla/backends/gpu/libraries/native_custom_call_thunks/native_custom_call_handler_registration.h"
-#include "xla/service/gpu/cublas_cudnn.h"
 
 namespace xla::gpu {
 namespace {

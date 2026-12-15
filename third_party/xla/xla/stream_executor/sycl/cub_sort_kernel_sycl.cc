@@ -25,10 +25,10 @@ limitations under the License.
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "xla/backends/gpu/ffi/ffi.h"
+#include "xla/backends/gpu/libraries/cub/cub_support_utils.h"
 #include "xla/ffi/ffi.h"
 #include "xla/ffi/ffi_api.h"  // IWYU pragma: keep
 #include "xla/primitive_util.h"
-#include "xla/service/gpu/cublas_cudnn.h"
 #include "xla/xla_data.pb.h"
 
 namespace stream_executor::sycl {

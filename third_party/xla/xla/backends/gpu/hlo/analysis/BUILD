@@ -77,9 +77,9 @@ cc_library(
     deps = [
         ":alias_info",
         "//xla:shape_util",
+        "//xla/backends/gpu/libraries/cublas:cublas_support_utils",
         "//xla/hlo/ir:hlo",
         "//xla/service/gpu:backend_configs_cc",
-        "//xla/service/gpu:cublas_cudnn",
         "//xla/stream_executor:device_description",
         "@com_google_absl//absl/algorithm:container",
     ],

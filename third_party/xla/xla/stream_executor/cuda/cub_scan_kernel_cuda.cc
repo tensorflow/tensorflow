@@ -24,8 +24,8 @@ limitations under the License.
 #include "absl/status/statusor.h"
 #include "third_party/gpus/cuda/include/cuda.h"
 #include "xla/backends/gpu/ffi/ffi.h"
+#include "xla/backends/gpu/libraries/cub/cub_support_utils.h"
 #include "xla/ffi/ffi.h"
-#include "xla/service/gpu/cublas_cudnn.h"
 #include "xla/xla_data.pb.h"
 
 XLA_FFI_REGISTER_ENUM_ATTR_DECODING(stream_executor::cuda::CubScanKind);

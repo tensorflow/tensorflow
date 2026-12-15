@@ -20,10 +20,10 @@ limitations under the License.
 
 #include "absl/algorithm/container.h"
 #include "xla/backends/gpu/hlo/analysis/alias_info.h"
+#include "xla/backends/gpu/libraries/cublas/cublas_support_utils.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/service/gpu/backend_configs.pb.h"
-#include "xla/service/gpu/cublas_cudnn.h"
 #include "xla/shape_util.h"
 
 namespace xla::gpu {
