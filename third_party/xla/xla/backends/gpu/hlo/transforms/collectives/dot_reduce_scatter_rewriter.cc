@@ -78,19 +78,22 @@ HloInstruction* Transpose(HloInstruction* input,
 }
 HloInstruction* Reshape(HloInstruction* input,
                         std::initializer_list<int64_t> dims) {
-  return input->parent()->AddInstruction(
-      HloInstruction::CreateReshape(ShapeUtil::MakeShape(BF16, dims), input));
+  return input->parent()->AddInstruction(HloInstruction::CreateReshape(
+      ShapeUtil::MakeShape(input->shape().element_type(), dims), input));
 }
 
 absl::StatusOr<bool> Eligible(const HloReduceScatterInstruction* rs,
                               const HloDotInstruction* dot,
                               int64_t partitions) {
-  // TODO(shawnw): Generalize the BF16-only rewrite to F16, F32, and wider
-  // floating-point types, including generated shapes and communication costs,
-  // after validating correctness and performance for those types.
-  if (!dot || rs->operand_count() != 1 ||
-      rs->shape().dimensions().size() != 3 ||
-      rs->shape().element_type() != BF16 || rs->scatter_dimension() < 1 ||
+  if (!dot || rs->operand_count() != 1) {
+    return false;
+  }
+  const PrimitiveType type = rs->shape().element_type();
+  if (type != BF16 && type != F16 && type != F32 && type != F64) {
+    return false;
+  }
+  if (dot->shape().element_type() != type ||
+      rs->shape().dimensions().size() != 3 || rs->scatter_dimension() < 1 ||
       rs->scatter_dimension() > 2 || !rs->use_global_device_ids() ||
       !rs->channel_id() || rs->constrain_layout() ||
       rs->HasControlDependencies() || dot->HasControlDependencies() ||
@@ -149,7 +152,7 @@ absl::StatusOr<bool> Eligible(const HloReduceScatterInstruction* rs,
   }
   for (auto* operand : dot->operands()) {
     if (!operand->shape().is_static() ||
-        operand->shape().element_type() != BF16 ||
+        operand->shape().element_type() != type ||
         ShapeUtil::ElementsIn(operand->shape()) == 0) {
       return false;
     }
@@ -202,7 +205,8 @@ bool IsProfitable(const HloDotInstruction& dot, int split, int64_t group_size) {
       ShapeUtil::ElementsIn(dot.operand(1 - split)->shape());
   const double bytes_saved =
       (scatter_elements_per_peer - exchange_elements_per_peer) *
-      (group_size - 1) * ShapeUtil::ByteSizeOfPrimitiveType(BF16);
+      (group_size - 1) *
+      ShapeUtil::ByteSizeOfPrimitiveType(dot.shape().element_type());
   // Require a fourfold reduction in logical traffic to leave headroom for the
   // second collective launch, operand repacking, and the changed GEMM shape.
   // A small byte saving alone does not imply a faster execution, even when
@@ -291,7 +295,8 @@ absl::StatusOr<bool> DotReduceScatterRewriter::RunImpl(
         } else {
           HloInstruction* gathered =
               comp->AddInstruction(HloInstruction::CreateAllGather(
-                  ShapeUtil::MakeShape(BF16, {e, group_size * tokens, f[i]}),
+                  ShapeUtil::MakeShape(x->shape().element_type(),
+                                       {e, group_size * tokens, f[i]}),
                   {x}, 1, rs->device_list(), false, next_channel++, true));
           gathered->set_metadata(rs->metadata());
           collective = gathered;

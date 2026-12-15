@@ -2161,7 +2161,8 @@ message DebugOptions {
   }
   optional TempBufferMode xla_gpu_experimental_temp_buffer_mode = 593;
 
-  // Permit moving a BF16 sum-scatter into a batched dot. Changes rounding.
+  // Permit moving a sum reduce-scatter into a BF16, F16, F32, or F64 batched
+  // dot. Reassociation can change floating-point rounding and overflow.
   optional bool xla_gpu_experimental_dot_reduce_scatter_rewrite = 597;
 
   // Kernels issued after a collective wait until the collective kernel is
