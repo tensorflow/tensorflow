@@ -245,6 +245,32 @@ absl::Status ValidatePassthroughCustomCall(const HloInstruction* hlo,
   return absl::OkStatus();
 }
 
+absl::Status ValidateLocalShardForHaloExchange(
+    const HloInstruction* local_input, const Shape& pre_wrap_shape,
+    const HloSharding& element_sharding, int64_t dim) {
+  TF_RET_CHECK(local_input != nullptr)
+      << "Halo exchange requires a non-null local input.";
+  TF_RET_CHECK(pre_wrap_shape.IsArray())
+      << "Halo exchange requires an array pre-wrap shape.";
+  TF_RET_CHECK(dim >= 0 && dim < pre_wrap_shape.dimensions().size())
+      << "Halo exchange dimension " << dim << " out of bounds for rank "
+      << pre_wrap_shape.dimensions().size();
+  TF_RET_CHECK(!element_sharding.IsTuple() && element_sharding.IsTiled())
+      << "Halo Exchange requires sharding along the wrap dimension.";
+  TF_RET_CHECK(element_sharding.TiledDataRank() ==
+               pre_wrap_shape.dimensions().size())
+      << "Halo exchange sharding rank " << element_sharding.TiledDataRank()
+      << " does not match shape rank " << pre_wrap_shape.dimensions().size();
+  TF_RET_CHECK(ShapeUtil::Compatible(
+      local_input->shape(),
+      MakePartitionedShape(pre_wrap_shape, element_sharding)))
+      << "Halo exchange local input shape " << local_input->shape().ToString()
+      << " does not match partitioned shape for " << pre_wrap_shape.ToString();
+  TF_RET_CHECK(local_input->shape().dimensions(dim) > 0)
+      << "Halo exchange requires a non-empty shard along dimension " << dim;
+  return absl::OkStatus();
+}
+
 }  // namespace
 
 absl::Status SpmdPartitioningVisitor::HandleCustomCallTopK(
@@ -700,17 +726,28 @@ SpmdPartitioningVisitor::ConstructHaloExchangeSuperShard(
     int64_t right_amount, bool handle_last_shard, int64_t max_start_index,
     int64_t post_halo_shard_size, HloInstruction* pad_value,
     bool first_shard_uses_pad_value) {
-  PartitionedHlo input = GetPartitionedHlo(input_operand);
-  HloSharding element_sharding = input_operand->sharding();
-
-  TF_RET_CHECK(!element_sharding.IsReplicatedOrSingleDevice())
+  const HloSharding& element_sharding = input_operand->sharding();
+  TF_RET_CHECK(!element_sharding.IsTuple() && element_sharding.IsTiled())
       << "Halo Exchange requires sharding along the wrap dimension.";
+  return ConstructHaloExchangeSuperShard(
+      GetPartitionedHlo(input_operand).Reshard(element_sharding).hlo(),
+      input_operand->shape(), element_sharding, dim, left_amount, right_amount,
+      handle_last_shard, max_start_index, post_halo_shard_size, pad_value,
+      first_shard_uses_pad_value);
+}
 
-  input = input.Reshard(element_sharding);
+absl::StatusOr<std::pair<HloInstruction*, HloInstruction*>>
+SpmdPartitioningVisitor::ConstructHaloExchangeSuperShard(
+    HloInstruction* local_input, const Shape& pre_wrap_shape,
+    HloSharding element_sharding, int64_t dim, int64_t left_amount,
+    int64_t right_amount, bool handle_last_shard, int64_t max_start_index,
+    int64_t post_halo_shard_size, HloInstruction* pad_value,
+    bool first_shard_uses_pad_value) {
+  ABSL_RETURN_IF_ERROR(ValidateLocalShardForHaloExchange(local_input, pre_wrap_shape,
+                                                    element_sharding, dim));
 
-  const Shape& pre_wrap_shape = input_operand->shape();
   const int64_t full_pre_wrap_size = pre_wrap_shape.dimensions(dim);
-  const int64_t shard_size = input.hlo()->shape().dimensions(dim);
+  const int64_t shard_size = local_input->shape().dimensions(dim);
 
   const int64_t participating_shards =
       CeilOfRatio(full_pre_wrap_size, shard_size);
@@ -731,8 +768,6 @@ SpmdPartitioningVisitor::ConstructHaloExchangeSuperShard(
     TF_RET_CHECK(right_amount <= final_shard_size)
         << "Right amount must be entirely within final shard";
   }
-
-  HloInstruction* local_input = input.hlo();
 
   HloInstruction* right_halo = nullptr;
   if (right_amount > 0) {
@@ -1301,47 +1336,34 @@ absl::Status SpmdPartitioningVisitor::HandleCustomCallSPMDInternal_MultiPad(
   return absl::OkStatus();
 }
 
-absl::Status SpmdPartitioningVisitor::HandleCustomCallSPMDInternal_Wrap(
-    HloInstruction* hlo) {
-  ABSL_ASSIGN_OR_RETURN(auto attrs, ParseOpaqueAsAttributes(hlo));
-  auto dim_it = attrs.find("dimension");
-  TF_RET_CHECK(dim_it != attrs.end())
-      << "No dimension attribute in SPMD wrap op";
-  int64_t dim = dim_it->second;
-
-  auto left_amount_it = attrs.find("left_amount");
-  TF_RET_CHECK(left_amount_it != attrs.end())
-      << "No left_amount attribute in SPMD wrap op";
-  int64_t left_amount = left_amount_it->second;
-
-  auto right_amount_it = attrs.find("right_amount");
-  TF_RET_CHECK(right_amount_it != attrs.end())
-      << "No right_amount attribute in SPMD wrap op";
-  int64_t right_amount = right_amount_it->second;
-
-  const HloInstruction* input_operand = hlo->operand(0);
+absl::StatusOr<HloInstruction*> SpmdPartitioningVisitor::EmitWrapOnLocalShard(
+    HloInstruction* local_input, const Shape& pre_wrap_shape,
+    const HloSharding& element_sharding, int64_t dim, int64_t left_amount,
+    int64_t right_amount) {
+  ABSL_RETURN_IF_ERROR(ValidateLocalShardForHaloExchange(local_input, pre_wrap_shape,
+                                                    element_sharding, dim));
   TF_RET_CHECK(left_amount >= 0 && right_amount >= 0)
       << "Wrap amounts must be non-negative in SPMD wrap op";
-  TF_RET_CHECK(hlo->sharding() == input_operand->sharding())
-      << "SPMD wrap op input and output shardings must match";
-  PartitionedHlo input = GetPartitionedHlo(input_operand);
-  const Shape& pre_wrap_shape = input_operand->shape();
   const int64_t full_pre_wrap_size = pre_wrap_shape.dimensions(dim);
-  const int64_t shard_size = input.hlo()->shape().dimensions(dim);
+  const int64_t shard_size = local_input->shape().dimensions(dim);
+  TF_RET_CHECK(left_amount <=
+                   std::numeric_limits<int64_t>::max() - full_pre_wrap_size &&
+               right_amount <= std::numeric_limits<int64_t>::max() -
+                                   full_pre_wrap_size - left_amount)
+      << "Wrap amounts overflow post-wrap size in SPMD wrap op";
 
   const int64_t participating_shards =
       CeilOfRatio(full_pre_wrap_size, shard_size);
 
-  const int64_t post_wrap_size = hlo->shape().dimensions(dim);
-  const int64_t wrap_growth = post_wrap_size - full_pre_wrap_size;
-  TF_RET_CHECK(wrap_growth >= left_amount &&
-               wrap_growth - left_amount == right_amount)
-      << "SPMD wrap op result size does not match its wrap amounts";
+  const int64_t post_wrap_size =
+      full_pre_wrap_size + left_amount + right_amount;
   int64_t post_wrap_shard_size =
       CeilOfRatio(post_wrap_size, participating_shards);
+  Shape post_wrap_shape = pre_wrap_shape;
+  post_wrap_shape.set_dimensions(dim, post_wrap_size);
   TF_RET_CHECK(
       post_wrap_shard_size ==
-      MakePartitionedShape(hlo->shape(), hlo->sharding()).dimensions(dim))
+      MakePartitionedShape(post_wrap_shape, element_sharding).dimensions(dim))
       << "SPMD wrap op output shard size does not match output sharding";
   int64_t max_start_index =
       (post_wrap_shard_size - shard_size) * (participating_shards - 1);
@@ -1366,8 +1388,9 @@ absl::Status SpmdPartitioningVisitor::HandleCustomCallSPMDInternal_Wrap(
   ABSL_ASSIGN_OR_RETURN(
       auto super_shard_and_offset,
       ConstructHaloExchangeSuperShard(
-          hlo->operand(0), dim, left_amount, right_halo_amount,
-          /*handle_last_shard=*/true, max_start_index, post_wrap_shard_size));
+          local_input, pre_wrap_shape, element_sharding, dim, left_amount,
+          right_halo_amount, /*handle_last_shard=*/true, max_start_index,
+          post_wrap_shard_size));
   auto&& [super_shard, shard_offset] = super_shard_and_offset;
   HloInstruction* zero_offset = b_.AddInstruction(
       HloInstruction::CreateConstant(LiteralUtil::CreateR0<int32_t>(0)));
@@ -1391,8 +1414,47 @@ absl::Status SpmdPartitioningVisitor::HandleCustomCallSPMDInternal_Wrap(
                                    super_shard->shape().dimensions().end());
   slice_sizes[dim] = post_wrap_shard_size;
 
-  HloInstruction* result = b_.AddInstruction(HloInstruction::CreateDynamicSlice(
+  return b_.AddInstruction(HloInstruction::CreateDynamicSlice(
       slice_shape, super_shard, start_indices, slice_sizes));
+}
+
+absl::Status SpmdPartitioningVisitor::HandleCustomCallSPMDInternal_Wrap(
+    HloInstruction* hlo) {
+  ABSL_ASSIGN_OR_RETURN(auto attrs, ParseOpaqueAsAttributes(hlo));
+  auto dim_it = attrs.find("dimension");
+  TF_RET_CHECK(dim_it != attrs.end())
+      << "No dimension attribute in SPMD wrap op";
+  int64_t dim = dim_it->second;
+
+  auto left_amount_it = attrs.find("left_amount");
+  TF_RET_CHECK(left_amount_it != attrs.end())
+      << "No left_amount attribute in SPMD wrap op";
+  int64_t left_amount = left_amount_it->second;
+
+  auto right_amount_it = attrs.find("right_amount");
+  TF_RET_CHECK(right_amount_it != attrs.end())
+      << "No right_amount attribute in SPMD wrap op";
+  int64_t right_amount = right_amount_it->second;
+
+  const HloInstruction* input_operand = hlo->operand(0);
+  TF_RET_CHECK(left_amount >= 0 && right_amount >= 0)
+      << "Wrap amounts must be non-negative in SPMD wrap op";
+  TF_RET_CHECK(hlo->sharding() == input_operand->sharding())
+      << "SPMD wrap op input and output shardings must match";
+  const int64_t wrap_growth =
+      hlo->shape().dimensions(dim) - input_operand->shape().dimensions(dim);
+  TF_RET_CHECK(wrap_growth >= left_amount &&
+               wrap_growth - left_amount == right_amount)
+      << "SPMD wrap op result size does not match its wrap amounts";
+  const HloSharding& element_sharding = input_operand->sharding();
+  TF_RET_CHECK(!element_sharding.IsTuple() && element_sharding.IsTiled())
+      << "Halo Exchange requires sharding along the wrap dimension.";
+  ABSL_ASSIGN_OR_RETURN(
+      HloInstruction * result,
+      EmitWrapOnLocalShard(
+          GetPartitionedHlo(input_operand).Reshard(element_sharding).hlo(),
+          input_operand->shape(), element_sharding, dim, left_amount,
+          right_amount));
 
   SetPartitionedHlo(hlo, result);
   return absl::OkStatus();

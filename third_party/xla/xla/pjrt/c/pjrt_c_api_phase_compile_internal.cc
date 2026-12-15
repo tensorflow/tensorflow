@@ -678,7 +678,8 @@ static PJRT_Error* PJRT_PhaseCompile_LinkRelocatables(
                         args->phase_compiler->compiler->LinkRelocatables(
                             std::move(options), *args->topology->topology,
                             std::move(entrypoint), std::move(dependencies)));
-  args->executable = new PJRT_Executable(std::move(executable));
+  args->executable =
+      executable != nullptr ? executable.release()->ToCApiPtr() : nullptr;
   return nullptr;
 }
 

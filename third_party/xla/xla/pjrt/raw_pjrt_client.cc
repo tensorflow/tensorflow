@@ -437,7 +437,7 @@ absl::Status PjRtExecutableLoadStateInterface::ClearExecutionState() {
 }
 
 absl::Status PjRtExecutableLoadStateInterface::Preload(
-    PjRtExecutable* executable) {
+    PjRtExecutableInterface* executable) {
   if (auto* cpp = down_cast<PjRtExecutableLoadState>()) {
     return cpp->Preload(executable);
   }
@@ -445,7 +445,7 @@ absl::Status PjRtExecutableLoadStateInterface::Preload(
 }
 
 absl::Status PjRtExecutableLoadStateInterface::SetupMultiSliceConfig(
-    PjRtExecutable* executable,
+    PjRtExecutableInterface* executable,
     const MultiSliceConfig* multi_slice_config) const {
   if (const auto* cpp = down_cast<PjRtExecutableLoadState>()) {
     return cpp->SetupMultiSliceConfig(executable, multi_slice_config);
@@ -1489,7 +1489,7 @@ PjRtRawClientInterface::MakeLoadState(const LoadOptions& load_options) {
 
 absl::StatusOr<GlobalDeviceId>
 PjRtRawClientInterface::TranslateSubsliceDeviceId(
-    int64_t subslice_device_id, const PjRtExecutable* executable,
+    int64_t subslice_device_id, const PjRtExecutableInterface* executable,
     const PjRtDeviceDimensions& computation_origin) const {
   if (const auto* cpp = down_cast<PjRtRawClient>()) {
     return cpp->TranslateSubsliceDeviceId(subslice_device_id, executable,

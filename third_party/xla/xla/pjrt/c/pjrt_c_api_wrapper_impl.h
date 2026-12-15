@@ -123,15 +123,12 @@ struct PJRT_ExecuteContext {
   std::shared_ptr<xla::ExecuteContext> execute_context;
 };
 
-struct PJRT_Executable {
-  // Must be shared_ptr so that we can share with PJRT_LoadedExecutable.
-  xla::PjRtExecutableRef shared_executable;
-  xla::PjRtExecutable* executable;
-
-  absl::StatusOr<std::string> fingerprint;
-
+struct PJRT_Executable_LocalState {
   // Used to synchronize concurrent setting of cached values.
   mutable absl::Mutex mutex;
+
+  bool fingerprint_ran ABSL_GUARDED_BY(mutex) = false;
+  absl::StatusOr<std::string> fingerprint;
 
   // Cost analysis properties and name strings are populated after cost analysis
   // has been run. These are returned from cost analysis calls, and do not
@@ -175,11 +172,8 @@ struct PJRT_Executable {
   std::vector<const char*> parameter_memory_kinds;
   std::vector<size_t> parameter_memory_kind_sizes;
 
-  explicit PJRT_Executable(xla::PjRtExecutableRef executable);
-  explicit PJRT_Executable(xla::PjRtExecutable* executable);
-
-  const xla::PjRtExecutable* get() const { return executable; }
-  xla::PjRtExecutable* get() { return executable; }
+  PJRT_Executable_LocalState();
+  ~PJRT_Executable_LocalState();
 };
 
 struct PJRT_LoadedExecutable {
