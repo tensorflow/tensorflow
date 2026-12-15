@@ -32,21 +32,29 @@ class LSHProjectionOpModel : public SingleOpModel {
   LSHProjectionOpModel(LSHProjectionType type,
                        std::initializer_list<int> hash_shape,
                        std::initializer_list<int> input_shape,
-                       std::initializer_list<int> weight_shape) {
-    hash_ = AddInput(TensorType_FLOAT32);
+                       std::initializer_list<int> weight_shape,
+                       TensorType hash_type = TensorType_FLOAT32,
+                       TensorType weight_type = TensorType_FLOAT32,
+                       TensorType output_type = TensorType_INT32,
+                       bool allocate_and_delegate = true) {
+    hash_ = AddInput(hash_type);
     input_ = AddInput(TensorType_INT32);
     if (weight_shape.size() > 0) {
-      weight_ = AddInput(TensorType_FLOAT32);
+      weight_ = AddInput(weight_type);
     }
-    output_ = AddOutput(TensorType_INT32);
+    output_ = AddOutput(output_type);
 
     SetBuiltinOp(BuiltinOperator_LSH_PROJECTION,
                  BuiltinOptions_LSHProjectionOptions,
                  CreateLSHProjectionOptions(builder_, type).Union());
     if (weight_shape.size() > 0) {
-      BuildInterpreter({hash_shape, input_shape, weight_shape});
+      BuildInterpreter({hash_shape, input_shape, weight_shape},
+                       /*num_threads=*/-1, /*allow_fp32_relax_to_fp16=*/false,
+                       /*apply_delegate=*/true, allocate_and_delegate);
     } else {
-      BuildInterpreter({hash_shape, input_shape});
+      BuildInterpreter({hash_shape, input_shape}, /*num_threads=*/-1,
+                       /*allow_fp32_relax_to_fp16=*/false,
+                       /*apply_delegate=*/true, allocate_and_delegate);
     }
 
     output_size_ = 1;
@@ -130,6 +138,38 @@ TEST(LSHProjectionOpTest2, Sparse3DInputs) {
 #else
   EXPECT_THAT(m.GetOutput(), ElementsAre(0 + 2, 4 + 1, 8 + 1));
 #endif
+}
+
+TEST(LSHProjectionOpTest2, RejectsOutputThatIsNotInt32) {
+  // The kernel writes int32 signatures through out_tensor->data.i32. An int8
+  // output is sized for one byte per element, so the write ran three bytes
+  // past the end of every element.
+  LSHProjectionOpModel m(LSHProjectionType_SPARSE, {3, 2}, {5}, {},
+                         /*hash_type=*/TensorType_FLOAT32,
+                         /*weight_type=*/TensorType_FLOAT32,
+                         /*output_type=*/TensorType_INT8,
+                         /*allocate_and_delegate=*/false);
+  EXPECT_EQ(m.AllocateTensors(), kTfLiteError);
+}
+
+TEST(LSHProjectionOpTest2, RejectsHashThatIsNotFloat32) {
+  // The hash seeds are read as float, four bytes per element, so an int8 hash
+  // tensor was read three quarters past its end.
+  LSHProjectionOpModel m(LSHProjectionType_SPARSE, {3, 2}, {5}, {},
+                         /*hash_type=*/TensorType_INT8,
+                         /*weight_type=*/TensorType_FLOAT32,
+                         /*output_type=*/TensorType_INT32,
+                         /*allocate_and_delegate=*/false);
+  EXPECT_EQ(m.AllocateTensors(), kTfLiteError);
+}
+
+TEST(LSHProjectionOpTest2, RejectsWeightThatIsNotFloat32) {
+  LSHProjectionOpModel m(LSHProjectionType_SPARSE, {3, 2}, {5}, {5},
+                         /*hash_type=*/TensorType_FLOAT32,
+                         /*weight_type=*/TensorType_INT8,
+                         /*output_type=*/TensorType_INT32,
+                         /*allocate_and_delegate=*/false);
+  EXPECT_EQ(m.AllocateTensors(), kTfLiteError);
 }
 
 }  // namespace

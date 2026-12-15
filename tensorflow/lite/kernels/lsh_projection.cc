@@ -75,6 +75,7 @@ TfLiteStatus Resize(TfLiteContext* context, TfLiteNode* node) {
 
   const TfLiteTensor* hash;
   TF_LITE_ENSURE_OK(context, GetInputSafe(context, node, 0, &hash));
+  TF_LITE_ENSURE_TYPES_EQ(context, hash->type, kTfLiteFloat32);
   TF_LITE_ENSURE_EQ(context, NumDimensions(hash), 2);
   // Support up to 32 bits.
   TF_LITE_ENSURE(context, SizeOfDimension(hash, 1) <= 32);
@@ -87,6 +88,7 @@ TfLiteStatus Resize(TfLiteContext* context, TfLiteNode* node) {
   if (NumInputs(node) == 3) {
     const TfLiteTensor* weight;
     TF_LITE_ENSURE_OK(context, GetInputSafe(context, node, 2, &weight));
+    TF_LITE_ENSURE_TYPES_EQ(context, weight->type, kTfLiteFloat32);
     TF_LITE_ENSURE_EQ(context, NumDimensions(weight), 1);
     TF_LITE_ENSURE_EQ(context, SizeOfDimension(weight, 0),
                       SizeOfDimension(input, 0));
@@ -94,6 +96,7 @@ TfLiteStatus Resize(TfLiteContext* context, TfLiteNode* node) {
 
   TfLiteTensor* output;
   TF_LITE_ENSURE_OK(context, GetOutputSafe(context, node, 0, &output));
+  TF_LITE_ENSURE_TYPES_EQ(context, output->type, kTfLiteInt32);
   TfLiteIntArray* outputSize = TfLiteIntArrayCreate(1);
   switch (params->type) {
     case kTfLiteLshProjectionSparse:
