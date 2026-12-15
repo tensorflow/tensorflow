@@ -18,7 +18,6 @@ limitations under the License.
 #include <cstddef>
 #include <cstdint>
 #include <memory>
-#include <vector>
 
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
@@ -41,17 +40,16 @@ namespace {
 
 namespace ffi = ::xla::ffi;
 
-using SortKeysFn = absl::Status (*)(void* d_temp_storage, size_t& temp_bytes,
-                                    const void* d_keys_in, void* d_keys_out,
-                                    size_t num_items, bool descending,
-                                    size_t batch_size, hipStream_t stream);
+using SortKeysFn = hipError_t (*)(void* d_temp_storage, size_t& temp_bytes,
+                                  const void* d_keys_in, void* d_keys_out,
+                                  size_t num_items, bool descending,
+                                  size_t batch_size, hipStream_t stream);
 
-using SortPairsFn = absl::Status (*)(void* d_temp_storage, size_t& temp_bytes,
-                                     const void* d_keys_in, void* d_keys_out,
-                                     const void* d_values_in,
-                                     void* d_values_out, size_t num_items,
-                                     bool descending, size_t batch_size,
-                                     hipStream_t stream);
+using SortPairsFn = hipError_t (*)(void* d_temp_storage, size_t& temp_bytes,
+                                   const void* d_keys_in, void* d_keys_out,
+                                   const void* d_values_in, void* d_values_out,
+                                   size_t num_items, bool descending,
+                                   size_t batch_size, hipStream_t stream);
 
 absl::StatusOr<SortKeysFn> GetSortKeysFn(xla::PrimitiveType key_type) {
   switch (key_type) {
@@ -139,54 +137,35 @@ absl::Status VerifySortPairsBuffers(ffi::AnyBuffer keys, ffi::AnyBuffer values,
                      ffi::match::Buffer().Like(values));
 }
 
-// Computes the scratch buffer size needed for CUB sort, including batch
-// offsets if batch_size > 1.
-absl::StatusOr<int64_t> ComputeScratchSize(SortKeysFn fn, int64_t num_items,
-                                           int64_t batch_size) {
-  size_t temp_bytes = 0;
-  ABSL_RETURN_IF_ERROR(fn(nullptr, temp_bytes, nullptr, nullptr, num_items, false,
-                     batch_size, nullptr));
-  int64_t scratch_size = temp_bytes;
+// Adds the space that runtimes built before December 2026 use for the segment
+// offsets of a batched sort: alignment to int32_t, then batch_size + 1 offsets.
+int64_t AddSegmentedSortOffsetsToScratchSize(int64_t scratch_size,
+                                             int64_t batch_size) {
   if (batch_size > 1) {
     scratch_size += sizeof(int32_t) - scratch_size % sizeof(int32_t);
     scratch_size += (batch_size + 1) * sizeof(int32_t);
   }
   return scratch_size;
+}
+
+// Computes the scratch buffer size needed for CUB sort. The segment offsets
+// space is unused, but runtimes built before December 2026 write the offsets
+// there. Can be removed in January 2027 (2-week forward compatibility window).
+absl::StatusOr<int64_t> ComputeScratchSize(SortKeysFn fn, int64_t num_items,
+                                           int64_t batch_size) {
+  size_t temp_bytes = 0;
+  ABSL_RETURN_IF_ERROR(gpu::ToStatus(fn(nullptr, temp_bytes, nullptr, nullptr,
+                                   num_items, false, batch_size, nullptr)));
+  return AddSegmentedSortOffsetsToScratchSize(temp_bytes, batch_size);
 }
 
 absl::StatusOr<int64_t> ComputeScratchSize(SortPairsFn fn, int64_t num_items,
                                            int64_t batch_size) {
   size_t temp_bytes = 0;
-  ABSL_RETURN_IF_ERROR(fn(nullptr, temp_bytes, nullptr, nullptr, nullptr, nullptr,
-                     num_items, false, batch_size, nullptr));
-  int64_t scratch_size = temp_bytes;
-  if (batch_size > 1) {
-    scratch_size += sizeof(int32_t) - scratch_size % sizeof(int32_t);
-    scratch_size += (batch_size + 1) * sizeof(int32_t);
-  }
-  return scratch_size;
-}
-
-// N pairs of [start_offset, end_offset) require (N+1) storage.
-int64_t GetOffsetsSize(int64_t batch_size) {
-  return (batch_size + 1) * sizeof(int32_t);
-}
-
-// Copies segment offsets [0, segment_size, 2*segment_size, ...] to device
-// memory at the end of the scratch buffer for batched segmented sort.
-absl::Status CopyOffsets(void* scratch, size_t scratch_bytes,
-                         int64_t batch_size, int64_t segment_size,
-                         hipStream_t stream) {
-  int64_t offsets_size = GetOffsetsSize(batch_size);
-  char* offsets_buffer =
-      static_cast<char*>(scratch) + scratch_bytes - offsets_size;
-  std::vector<int32_t> h_offsets(batch_size + 1);
-  for (int32_t i = 0; i <= batch_size; ++i) {
-    h_offsets[i] = i * segment_size;
-  }
-  return gpu::ToStatus(hipMemcpyAsync(offsets_buffer, h_offsets.data(),
-                                      offsets_size, hipMemcpyHostToDevice,
-                                      stream));
+  ABSL_RETURN_IF_ERROR(
+      gpu::ToStatus(fn(nullptr, temp_bytes, nullptr, nullptr, nullptr, nullptr,
+                       num_items, false, batch_size, nullptr)));
+  return AddSegmentedSortOffsetsToScratchSize(temp_bytes, batch_size);
 }
 
 //===----------------------------------------------------------------------===//
@@ -219,14 +198,9 @@ absl::Status CubSortKeysExecute(
   ABSL_ASSIGN_OR_RETURN(auto fn, GetSortKeysFn(d_keys_in.element_type()));
   size_t num_items = d_keys_in.element_count();
   size_t temp_bytes = d_temp_storage->size_bytes();
-  if (batch_size > 1) {
-    ABSL_RETURN_IF_ERROR(CopyOffsets(d_temp_storage->untyped_data(), temp_bytes,
-                                batch_size, num_items / batch_size, stream));
-    temp_bytes -= GetOffsetsSize(batch_size);
-  }
-  return fn(d_temp_storage->untyped_data(), temp_bytes,
-            d_keys_in.untyped_data(), d_keys_out->untyped_data(), num_items,
-            descending, batch_size, stream);
+  return gpu::ToStatus(fn(d_temp_storage->untyped_data(), temp_bytes,
+                          d_keys_in.untyped_data(), d_keys_out->untyped_data(),
+                          num_items, descending, batch_size, stream));
 }
 
 absl::Status CubSortDummyExecuteFfiHandler() {
@@ -308,15 +282,10 @@ absl::Status CubSortPairsExecute(
                                                d_values_in.element_type())));
   size_t num_items = d_keys_in.element_count();
   size_t temp_bytes = d_temp_storage->size_bytes();
-  if (batch_size > 1) {
-    ABSL_RETURN_IF_ERROR(CopyOffsets(d_temp_storage->untyped_data(), temp_bytes,
-                                batch_size, num_items / batch_size, stream));
-    temp_bytes -= GetOffsetsSize(batch_size);
-  }
-  return fn(d_temp_storage->untyped_data(), temp_bytes,
-            d_keys_in.untyped_data(), d_keys_out->untyped_data(),
-            d_values_in.untyped_data(), d_values_out->untyped_data(), num_items,
-            descending, batch_size, stream);
+  return gpu::ToStatus(fn(
+      d_temp_storage->untyped_data(), temp_bytes, d_keys_in.untyped_data(),
+      d_keys_out->untyped_data(), d_values_in.untyped_data(),
+      d_values_out->untyped_data(), num_items, descending, batch_size, stream));
 }
 
 XLA_FFI_DEFINE_HANDLER(kCubSortPairsInstantiate, CubSortPairsInstantiate,

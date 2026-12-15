@@ -19,7 +19,6 @@ limitations under the License.
 #include <cstddef>
 #include <cstdint>
 
-#include "absl/status/status.h"
 #include "rocm/include/hip/hip_bfloat16.h"
 #include "rocm/include/hip/hip_fp16.h"
 #include "rocm/include/hip/hip_runtime.h"
@@ -35,25 +34,25 @@ namespace rocm {
 // units.
 
 template <typename KeyT>
-absl::Status CubSortKeys(void* d_temp_storage, size_t& temp_bytes,
-                         const void* d_keys_in, void* d_keys_out,
-                         size_t num_items, bool descending, size_t batch_size,
-                         hipStream_t stream);
+hipError_t CubSortKeys(void* d_temp_storage, size_t& temp_bytes,
+                       const void* d_keys_in, void* d_keys_out,
+                       size_t num_items, bool descending, size_t batch_size,
+                       hipStream_t stream);
 
 template <typename KeyT, typename ValT>
-absl::Status CubSortPairs(void* d_temp_storage, size_t& temp_bytes,
-                          const void* d_keys_in, void* d_keys_out,
-                          const void* d_values_in, void* d_values_out,
-                          size_t num_items, bool descending, size_t batch_size,
-                          hipStream_t stream);
+hipError_t CubSortPairs(void* d_temp_storage, size_t& temp_bytes,
+                        const void* d_keys_in, void* d_keys_out,
+                        const void* d_values_in, void* d_values_out,
+                        size_t num_items, bool descending, size_t batch_size,
+                        hipStream_t stream);
 
 // Helper macros for extern template declarations.
-#define XLA_CUB_EXTERN_SORT_KEYS(type)            \
-  extern template absl::Status CubSortKeys<type>( \
+#define XLA_CUB_EXTERN_SORT_KEYS(type)          \
+  extern template hipError_t CubSortKeys<type>( \
       void*, size_t&, const void*, void*, size_t, bool, size_t, hipStream_t)
 
 #define XLA_CUB_EXTERN_SORT_PAIRS(type1, type2)                             \
-  extern template absl::Status CubSortPairs<type1, type2>(                  \
+  extern template hipError_t CubSortPairs<type1, type2>(                    \
       void*, size_t&, const void*, void*, const void*, void*, size_t, bool, \
       size_t, hipStream_t)
 

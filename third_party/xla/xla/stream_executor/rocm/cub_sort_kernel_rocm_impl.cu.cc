@@ -16,53 +16,42 @@ limitations under the License.
 #include <cstddef>
 #include <cstdint>
 
-#include "absl/status/status.h"
-#include "Eigen/Core"
 #include "rocm/include/hip/hip_runtime.h"
 #include "rocm/include/hipcub/backend/rocprim/device/device_radix_sort.hpp"
 #include "rocm/include/hipcub/backend/rocprim/device/device_segmented_radix_sort.hpp"
-#include "rocm/include/rocprim/thread/radix_key_codec.hpp"
-#include "rocm/include/rocprim/type_traits.hpp"
+#include "rocm/include/rocprim/iterator/counting_iterator.hpp"
+#include "rocm/include/rocprim/iterator/transform_iterator.hpp"
 #include "xla/stream_executor/rocm/cub_sort_kernel_rocm.h"
-#include "xla/stream_executor/rocm/rocm_status.h"
-#include "tsl/platform/bfloat16.h"
-
-// Required for sorting Eigen::half and bfloat16.
-namespace rocprim {
-
-namespace traits {
-
-template <>
-struct define<Eigen::half> {
-  using float_bit_mask =
-      rocprim::traits::float_bit_mask::values<uint16_t, 0x8000, 0x7C00, 0x03FF>;
-  using is_arithmetic = rocprim::traits::is_arithmetic::values<true>;
-  using number_format = rocprim::traits::number_format::values<
-      traits::number_format::kind::floating_point_type>;
-};
-
-template <>
-struct define<tsl::bfloat16> {
-  using float_bit_mask =
-      rocprim::traits::float_bit_mask::values<uint16_t, 0x8000, 0x7F80, 0x007F>;
-  using is_arithmetic = rocprim::traits::is_arithmetic::values<true>;
-  using number_format = rocprim::traits::number_format::values<
-      traits::number_format::kind::floating_point_type>;
-};
-
-}  // namespace traits
-
-};  // namespace rocprim
 
 namespace stream_executor {
 namespace rocm {
 namespace {
 
+// Start offset of segment `i` of equally sized segments.
+struct SegmentOffset {
+  int segment_size;
+  __host__ __device__ int operator()(int i) const { return i * segment_size; }
+};
+
+using SegmentOffsetIterator =
+    rocprim::transform_iterator<rocprim::counting_iterator<int>, SegmentOffset,
+                                int>;
+
+SegmentOffsetIterator SegmentBegins(int segment_size) {
+  return SegmentOffsetIterator(rocprim::counting_iterator<int>(0),
+                               SegmentOffset{segment_size});
+}
+
+SegmentOffsetIterator SegmentEnds(int segment_size) {
+  return SegmentOffsetIterator(rocprim::counting_iterator<int>(1),
+                               SegmentOffset{segment_size});
+}
+
 template <typename KeyT>
-absl::Status CubSortKeysImpl(void* d_temp_storage, size_t& temp_bytes,
-                             const void* d_keys_in, void* d_keys_out,
-                             size_t num_items, bool descending,
-                             hipStream_t stream) {
+hipError_t CubSortKeysImpl(void* d_temp_storage, size_t& temp_bytes,
+                           const void* d_keys_in, void* d_keys_out,
+                           size_t num_items, bool descending,
+                           hipStream_t stream) {
   auto err =
       descending
           ? hipcub::DeviceRadixSort::SortKeysDescending<KeyT>(
@@ -73,43 +62,40 @@ absl::Status CubSortKeysImpl(void* d_temp_storage, size_t& temp_bytes,
                 d_temp_storage, temp_bytes, static_cast<const KeyT*>(d_keys_in),
                 static_cast<KeyT*>(d_keys_out), num_items, /*begin_bit=*/0,
                 /*end_bit=*/sizeof(KeyT) * 8, stream);
-  return stream_executor::gpu::ToStatus(err);
+  return err;
 }
 
 template <typename KeyT>
-absl::Status CubSortKeysImpl(void* d_temp_storage, size_t& temp_bytes,
-                             const void* d_keys_in, void* d_keys_out,
-                             size_t num_items, bool descending,
-                             size_t batch_size, hipStream_t stream) {
+hipError_t CubSortKeysImpl(void* d_temp_storage, size_t& temp_bytes,
+                           const void* d_keys_in, void* d_keys_out,
+                           size_t num_items, bool descending, size_t batch_size,
+                           hipStream_t stream) {
   if (batch_size == 1) {
     return CubSortKeysImpl<KeyT>(d_temp_storage, temp_bytes, d_keys_in,
                                  d_keys_out, num_items, descending, stream);
   }
-  void* d_offsets = static_cast<char*>(d_temp_storage) + temp_bytes;
-  int* start_offsets =
-      d_temp_storage != nullptr ? static_cast<int*>(d_offsets) : nullptr;
-  int* end_offsets = start_offsets != nullptr ? start_offsets + 1 : nullptr;
+  const int segment_size = static_cast<int>(num_items / batch_size);
   auto err =
       descending
           ? hipcub::DeviceSegmentedRadixSort::SortKeysDescending<KeyT>(
                 d_temp_storage, temp_bytes, static_cast<const KeyT*>(d_keys_in),
                 static_cast<KeyT*>(d_keys_out), num_items, batch_size,
-                start_offsets, end_offsets, /*begin_bit=*/0,
-                /*end_bit=*/sizeof(KeyT) * 8, stream)
+                SegmentBegins(segment_size), SegmentEnds(segment_size),
+                /*begin_bit=*/0, /*end_bit=*/sizeof(KeyT) * 8, stream)
           : hipcub::DeviceSegmentedRadixSort::SortKeys<KeyT>(
                 d_temp_storage, temp_bytes, static_cast<const KeyT*>(d_keys_in),
                 static_cast<KeyT*>(d_keys_out), num_items, batch_size,
-                start_offsets, end_offsets, /*begin_bit=*/0,
-                /*end_bit=*/sizeof(KeyT) * 8, stream);
-  return stream_executor::gpu::ToStatus(err);
+                SegmentBegins(segment_size), SegmentEnds(segment_size),
+                /*begin_bit=*/0, /*end_bit=*/sizeof(KeyT) * 8, stream);
+  return err;
 }
 
 template <typename KeyT, typename ValT>
-absl::Status CubSortPairsImpl(void* d_temp_storage, size_t& temp_bytes,
-                              const void* d_keys_in, void* d_keys_out,
-                              const void* d_values_in, void* d_values_out,
-                              size_t num_items, bool descending,
-                              hipStream_t stream) {
+hipError_t CubSortPairsImpl(void* d_temp_storage, size_t& temp_bytes,
+                            const void* d_keys_in, void* d_keys_out,
+                            const void* d_values_in, void* d_values_out,
+                            size_t num_items, bool descending,
+                            hipStream_t stream) {
   auto err =
       descending
           ? hipcub::DeviceRadixSort::SortPairsDescending<KeyT, ValT>(
@@ -124,24 +110,21 @@ absl::Status CubSortPairsImpl(void* d_temp_storage, size_t& temp_bytes,
                 static_cast<const ValT*>(d_values_in),
                 static_cast<ValT*>(d_values_out), num_items, /*begin_bit=*/0,
                 /*end_bit=*/sizeof(KeyT) * 8, stream);
-  return stream_executor::gpu::ToStatus(err);
+  return err;
 }
 
 template <typename KeyT, typename ValT>
-absl::Status CubSortPairsImpl(void* d_temp_storage, size_t& temp_bytes,
-                              const void* d_keys_in, void* d_keys_out,
-                              const void* d_values_in, void* d_values_out,
-                              size_t num_items, bool descending,
-                              size_t batch_size, hipStream_t stream) {
+hipError_t CubSortPairsImpl(void* d_temp_storage, size_t& temp_bytes,
+                            const void* d_keys_in, void* d_keys_out,
+                            const void* d_values_in, void* d_values_out,
+                            size_t num_items, bool descending,
+                            size_t batch_size, hipStream_t stream) {
   if (batch_size == 1) {
     return CubSortPairsImpl<KeyT, ValT>(d_temp_storage, temp_bytes, d_keys_in,
                                         d_keys_out, d_values_in, d_values_out,
                                         num_items, descending, stream);
   }
-  void* d_offsets = static_cast<char*>(d_temp_storage) + temp_bytes;
-  int* start_offsets =
-      d_temp_storage != nullptr ? static_cast<int*>(d_offsets) : nullptr;
-  int* end_offsets = start_offsets != nullptr ? start_offsets + 1 : nullptr;
+  const int segment_size = static_cast<int>(num_items / batch_size);
   auto err =
       descending
           ? hipcub::DeviceSegmentedRadixSort::SortPairsDescending<KeyT, ValT>(
@@ -149,26 +132,26 @@ absl::Status CubSortPairsImpl(void* d_temp_storage, size_t& temp_bytes,
                 static_cast<KeyT*>(d_keys_out),
                 static_cast<const ValT*>(d_values_in),
                 static_cast<ValT*>(d_values_out), num_items, batch_size,
-                start_offsets, end_offsets, /*begin_bit=*/0,
-                /*end_bit=*/sizeof(KeyT) * 8, stream)
+                SegmentBegins(segment_size), SegmentEnds(segment_size),
+                /*begin_bit=*/0, /*end_bit=*/sizeof(KeyT) * 8, stream)
           : hipcub::DeviceSegmentedRadixSort::SortPairs<KeyT, ValT>(
                 d_temp_storage, temp_bytes, static_cast<const KeyT*>(d_keys_in),
                 static_cast<KeyT*>(d_keys_out),
                 static_cast<const ValT*>(d_values_in),
                 static_cast<ValT*>(d_values_out), num_items, batch_size,
-                start_offsets, end_offsets, /*begin_bit=*/0,
-                /*end_bit=*/sizeof(KeyT) * 8, stream);
-  return stream_executor::gpu::ToStatus(err);
+                SegmentBegins(segment_size), SegmentEnds(segment_size),
+                /*begin_bit=*/0, /*end_bit=*/sizeof(KeyT) * 8, stream);
+  return err;
 }
 
 }  // namespace
 
 // Template instantiations for CubSortKeys
 template <typename KeyT>
-absl::Status CubSortKeys(void* d_temp_storage, size_t& temp_bytes,
-                         const void* d_keys_in, void* d_keys_out,
-                         size_t num_items, bool descending, size_t batch_size,
-                         hipStream_t stream) {
+hipError_t CubSortKeys(void* d_temp_storage, size_t& temp_bytes,
+                       const void* d_keys_in, void* d_keys_out,
+                       size_t num_items, bool descending, size_t batch_size,
+                       hipStream_t stream) {
   return CubSortKeysImpl<KeyT>(d_temp_storage, temp_bytes, d_keys_in,
                                d_keys_out, num_items, descending, batch_size,
                                stream);
@@ -176,22 +159,22 @@ absl::Status CubSortKeys(void* d_temp_storage, size_t& temp_bytes,
 
 // Template instantiations for CubSortPairs
 template <typename KeyT, typename ValT>
-absl::Status CubSortPairs(void* d_temp_storage, size_t& temp_bytes,
-                          const void* d_keys_in, void* d_keys_out,
-                          const void* d_values_in, void* d_values_out,
-                          size_t num_items, bool descending, size_t batch_size,
-                          hipStream_t stream) {
+hipError_t CubSortPairs(void* d_temp_storage, size_t& temp_bytes,
+                        const void* d_keys_in, void* d_keys_out,
+                        const void* d_values_in, void* d_values_out,
+                        size_t num_items, bool descending, size_t batch_size,
+                        hipStream_t stream) {
   return CubSortPairsImpl<KeyT, ValT>(
       d_temp_storage, temp_bytes, d_keys_in, d_keys_out, d_values_in,
       d_values_out, num_items, descending, batch_size, stream);
 }
 
-#define XLA_CUB_DEFINE_SORT_KEYS(type)                                        \
-  template absl::Status CubSortKeys<type>(void*, size_t&, const void*, void*, \
-                                          size_t, bool, size_t, hipStream_t);
+#define XLA_CUB_DEFINE_SORT_KEYS(type)                                      \
+  template hipError_t CubSortKeys<type>(void*, size_t&, const void*, void*, \
+                                        size_t, bool, size_t, hipStream_t);
 
 #define XLA_CUB_DEFINE_SORT_PAIRS(type1, type2)                             \
-  template absl::Status CubSortPairs<type1, type2>(                         \
+  template hipError_t CubSortPairs<type1, type2>(                           \
       void*, size_t&, const void*, void*, const void*, void*, size_t, bool, \
       size_t, hipStream_t);
 
