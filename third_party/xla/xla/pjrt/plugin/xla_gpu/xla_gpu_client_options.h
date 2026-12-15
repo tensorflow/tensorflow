@@ -21,7 +21,10 @@ limitations under the License.
 #include <set>
 #include <string>
 
+#include "absl/functional/any_invocable.h"
+#include "absl/status/statusor.h"
 #include "absl/time/time.h"
+#include "xla/pjrt/async_work_runner.h"
 #include "xla/pjrt/distributed/key_value_store_interface.h"
 #include "xla/pjrt/gpu/allocator_config.h"
 #include "xla/pjrt/host_memory_allocator.h"
@@ -32,6 +35,10 @@ class DistributedRuntimeClient;
 
 // Options for creating a XLA:GPU PjRtClient.
 struct GpuClientOptions {
+  using AsyncWorkRunnerFactory =
+      absl::AnyInvocable<absl::StatusOr<std::unique_ptr<AsyncWorkRunner>>()
+                             const>;
+
   GpuAllocatorConfig allocator_config;
 
   int node_id = 0;
@@ -47,6 +54,32 @@ struct GpuClientOptions {
   // Optional factory for a host memory allocator to use for transfer. Used only
   // if `should_stage_host_to_device_transfers` is true.
   HostMemoryAllocator::Factory host_memory_allocator_factory;
+
+  // Optional factory for the async work runner used for asynchronous host work
+  // (such as H2D/D2H transfer staging and event callbacks). Wrapped in a
+  // `std::shared_ptr` so `GpuClientOptions` remains copyable. If unset (null or
+  // empty) or if it returns nullptr, a default unbounded work queue runner with
+  // a 512 KiB thread stack is created.
+  //
+  // Requirements on the returned runner:
+  // - `Execute()` must be thread-safe and execute tasks asynchronously off the
+  //   caller thread. Note that `tsl::thread::ThreadPool` and
+  //   `ThreadPoolAsyncWorkRunner` do not strictly satisfy this requirement,
+  //   because Eigen's `NonBlockingThreadPool` falls back to inline execution on
+  //   the caller thread when a worker queue rejects a push, risking mutex
+  //   self-deadlocks or illegal inline GPU runtime calls.
+  // - Submitted tasks may block (for example, send-callback dispatch waits on
+  //   host/device synchronization and invokes user callbacks), so small
+  //   fixed-size thread pools can starve or deadlock.
+  // - Its destructor must block until all tasks previously submitted to it have
+  //   completed and destroyed their captures. During teardown,
+  //   `PjRtStreamExecutorRawClient` destroys the runner before tearing down
+  //   `LocalDeviceState`s and allocators, though callers must still ensure
+  //   in-flight operations and remote transfers have completed before
+  //   destroying the client (derived GPU client members are destroyed before
+  //   the runner, and `LocalDeviceState` streams and threads are torn down
+  //   afterward).
+  std::shared_ptr<AsyncWorkRunnerFactory> async_work_runner_factory = nullptr;
 
   // kv_store must be non-null if num_nodes > 1.
   std::shared_ptr<KeyValueStoreInterface> kv_store = nullptr;

@@ -86,6 +86,7 @@ limitations under the License.
 #include "xla/literal_util.h"
 #include "xla/parse_flags_from_env.h"
 #include "xla/pjrt/abstract_tracked_device_buffer.h"
+#include "xla/pjrt/async_work_runner.h"
 #include "xla/pjrt/common_pjrt_client.h"
 #include "xla/pjrt/device_event.h"
 #include "xla/pjrt/gpu/allocator_config.h"
@@ -107,6 +108,7 @@ limitations under the License.
 #include "xla/pjrt/se/pjrt_stream_executor_client.h"
 #include "xla/pjrt/se/stream_executor_executable.h"
 #include "xla/pjrt/strided_gather.h"
+#include "xla/pjrt/thread_pool_async_work_runner.h"
 #include "xla/runtime/device_id.h"
 #include "xla/service/gpu_topology.h"
 #include "xla/service/gpu_topology.pb.h"
@@ -5957,6 +5959,127 @@ TEST(StreamExecutorGpuClientTest,
   ASSERT_OK_AND_ASSIGN(std::shared_ptr<Literal> h2d_actual,
                        dev_dst->ToLiteral().Await());
   EXPECT_EQ(*h2d_actual, expected);
+}
+
+class CountingAsyncWorkRunner final : public AsyncWorkRunner {
+ public:
+  CountingAsyncWorkRunner(std::atomic<int>* tasks_executed, bool* destroyed)
+      : tasks_executed_(tasks_executed),
+        destroyed_(destroyed),
+        delegate_(MakeUnboundedAsyncWorkRunner("custom_pjrt_async_work",
+                                               {/*stack_size=*/512 * 1024})) {}
+
+  ~CountingAsyncWorkRunner() override {
+    delegate_.reset();
+    *destroyed_ = true;
+  }
+
+  void Execute(Task task) override {
+    delegate_->Execute(
+        [tasks_executed = tasks_executed_, task = std::move(task)]() mutable {
+          tasks_executed->fetch_add(1, std::memory_order_relaxed);
+          std::move(task)();
+        });
+  }
+
+ private:
+  std::atomic<int>* tasks_executed_;
+  bool* destroyed_;
+  std::unique_ptr<UnboundedAsyncWorkRunner> delegate_;
+};
+
+TEST(StreamExecutorGpuClientTest, CustomAsyncWorkRunnerFactoryIsUsed) {
+  GpuClientOptions options = GetTestGpuClientOptions();
+  options.should_stage_host_to_device_transfers = true;
+  std::atomic<int> tasks_executed = 0;
+  bool runner_destroyed = false;
+  AsyncWorkRunner* injected_runner = nullptr;
+  options.async_work_runner_factory =
+      std::make_shared<GpuClientOptions::AsyncWorkRunnerFactory>(
+          [&]() -> absl::StatusOr<std::unique_ptr<AsyncWorkRunner>> {
+            auto runner = std::make_unique<CountingAsyncWorkRunner>(
+                &tasks_executed, &runner_destroyed);
+            injected_runner = runner.get();
+            return runner;
+          });
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client,
+                       GetStreamExecutorGpuClient(options));
+  auto* raw_client = absl::down_cast<CommonPjRtClient*>(client.get())
+                         ->raw_client()
+                         ->down_cast<PjRtStreamExecutorRawClient>();
+  EXPECT_EQ(raw_client->async_work_runner(), injected_runner);
+
+  std::vector<int32_t> data = {1, 2, 3, 4};
+  Shape shape = ShapeUtil::MakeShape(S32, {4});
+  ASSERT_OK_AND_ASSIGN(
+      auto* device_space,
+      client->addressable_devices()[0]->default_memory_space());
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> buffer,
+      client->BufferFromHostBuffer(
+          data.data(), shape.element_type(), shape.dimensions(),
+          /*byte_strides=*/std::nullopt,
+          PjRtClient::HostBufferSemantics::kImmutableOnlyDuringCall,
+          /*on_done_with_host_buffer=*/nullptr, device_space,
+          /*device_layout=*/nullptr));
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<Literal> actual,
+                       buffer->ToLiteral().Await());
+  EXPECT_TRUE(
+      LiteralTestUtil::Equal(LiteralUtil::CreateR1<int32_t>(data), *actual));
+  EXPECT_GT(tasks_executed.load(std::memory_order_relaxed), 0);
+
+  buffer.reset();
+  client.reset();
+  EXPECT_TRUE(runner_destroyed);
+}
+
+TEST(StreamExecutorGpuClientTest, CustomAsyncWorkRunnerFactoryErrorPropagates) {
+  GpuClientOptions options = GetTestGpuClientOptions();
+  options.async_work_runner_factory =
+      std::make_shared<GpuClientOptions::AsyncWorkRunnerFactory>(
+          []() -> absl::StatusOr<std::unique_ptr<AsyncWorkRunner>> {
+            return absl::FailedPreconditionError(
+                "injected async work runner failure");
+          });
+
+  EXPECT_THAT(GetStreamExecutorGpuClient(options),
+              StatusIs(absl::StatusCode::kFailedPrecondition,
+                       HasSubstr("injected async work runner failure")));
+}
+
+TEST(StreamExecutorGpuClientTest,
+     CustomAsyncWorkRunnerFactoryNullptrFallsBackToDefault) {
+  GpuClientOptions options = GetTestGpuClientOptions();
+  bool factory_called = false;
+  options.async_work_runner_factory =
+      std::make_shared<GpuClientOptions::AsyncWorkRunnerFactory>(
+          [&]() -> absl::StatusOr<std::unique_ptr<AsyncWorkRunner>> {
+            factory_called = true;
+            return nullptr;
+          });
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client,
+                       GetStreamExecutorGpuClient(options));
+  EXPECT_TRUE(factory_called);
+  auto* raw_client = absl::down_cast<CommonPjRtClient*>(client.get())
+                         ->raw_client()
+                         ->down_cast<PjRtStreamExecutorRawClient>();
+  EXPECT_NE(raw_client->async_work_runner(), nullptr);
+}
+
+TEST(StreamExecutorGpuClientTest,
+     CustomAsyncWorkRunnerFactoryEmptyCallableFallsBackToDefault) {
+  GpuClientOptions options = GetTestGpuClientOptions();
+  options.async_work_runner_factory =
+      std::make_shared<GpuClientOptions::AsyncWorkRunnerFactory>();
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client,
+                       GetStreamExecutorGpuClient(options));
+  auto* raw_client = absl::down_cast<CommonPjRtClient*>(client.get())
+                         ->raw_client()
+                         ->down_cast<PjRtStreamExecutorRawClient>();
+  EXPECT_NE(raw_client->async_work_runner(), nullptr);
 }
 
 }  // namespace

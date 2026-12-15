@@ -2472,6 +2472,12 @@ absl::StatusOr<std::unique_ptr<PjRtClient>> GetStreamExecutorGpuClient(
     kv_store = std::make_shared<InMemoryKeyValueStore>();
   }
 
+  std::unique_ptr<AsyncWorkRunner> async_work_runner;
+  if (options.async_work_runner_factory != nullptr &&
+      *options.async_work_runner_factory != nullptr) {
+    ABSL_ASSIGN_OR_RETURN(async_work_runner, (*options.async_work_runner_factory)());
+  }
+
   auto error_already_fired = std::make_shared<std::atomic<bool>>(false);
 
   ABSL_ASSIGN_OR_RETURN(
@@ -2630,10 +2636,10 @@ absl::StatusOr<std::unique_ptr<PjRtClient>> GetStreamExecutorGpuClient(
       std::move(devices_and_topology.local_device_states), std::move(allocator),
       xla_client, std::move(host_memory_allocator),
       options.should_stage_host_to_device_transfers,
-      confidential_computing_enabled,
-      /*async_work_runner=*/nullptr, first_executor, kv_store,
-      preallocate_device_memory, options.abort_collectives_on_failure,
-      std::move(gpu_run_options), std::move(memory_registration),
+      confidential_computing_enabled, std::move(async_work_runner),
+      first_executor, kv_store, preallocate_device_memory,
+      options.abort_collectives_on_failure, std::move(gpu_run_options),
+      std::move(memory_registration),
       std::move(devices_and_topology.multi_slice_config),
       std::move(dma_buf_cache));
   VLOG(1) << absl::StreamFormat(
