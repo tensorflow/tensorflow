@@ -16,9 +16,11 @@ limitations under the License.
 #include <cstdint>
 #include <limits>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
+#include "xla/tests/xla_test_backend_predicates.h"
 #include "absl/log/check.h"
 #include "absl/strings/ascii.h"
 #include "absl/strings/str_cat.h"
@@ -28,11 +30,14 @@ limitations under the License.
 #include "xla/array2d.h"
 #include "xla/array3d.h"
 #include "xla/error_spec.h"
+#include "xla/hlo/builder/lib/arithmetic.h"
+#include "xla/hlo/builder/lib/constants.h"
 #include "xla/hlo/builder/lib/matrix.h"
 #include "xla/hlo/builder/xla_builder.h"
 #include "xla/hlo/testlib/test.h"
 #include "xla/literal.h"
 #include "xla/literal_util.h"
+#include "xla/primitive_util.h"
 #include "xla/tests/client_library_test_runner_mixin.h"
 #include "xla/tests/hlo_pjrt_interpreter_reference_mixin.h"
 #include "xla/tests/hlo_pjrt_test_base.h"
@@ -533,6 +538,158 @@ INSTANTIATE_TEST_SUITE_P(
           absl::AsciiStrToLower(
               TriangularSolveOptions_Transpose_Name(spec.transpose_a)));
       return name;
+    });
+
+// Batched solves with more than 65535 entries. rocBLAS trsm_batched returns
+// wrong results for some of these, so the ROCm backend splits them into
+// batches of at most 65535 entries. Batch entries alternate between two
+// systems, so an entry that is solved with another entry's data also fails.
+struct LargeBatchTestSpec {
+  PrimitiveType type;
+  int64_t batch;  // Must be even.
+  int64_t m;      // a is m x m.
+  int64_t n;      // Number of right-hand sides.
+  bool left_side;
+  bool lower;
+  TriangularSolveOptions::Transpose transpose_a;
+  bool unit_diagonal;
+};
+
+template <typename T>
+T MakeValue(double re, [[maybe_unused]] double im) {
+  if constexpr (std::is_same_v<T, complex128>) {
+    return T(re, im);
+  } else {
+    return T(re);
+  }
+}
+
+class TriangularSolveLargeBatchTest
+    : public ClientLibraryTestRunnerMixin<
+          HloInterpreterReferenceMixin<HloTestBase>>,
+      public ::testing::WithParamInterface<LargeBatchTestSpec> {
+ protected:
+  // T is double for real types and complex128 for complex types. The inputs
+  // are converted to spec.type in the computation.
+  template <typename T>
+  void Run(const LargeBatchTestSpec& spec) {
+    const int64_t m = spec.m;
+    const int64_t rows = spec.left_side ? m : spec.n;
+    const int64_t cols = spec.left_side ? spec.n : m;
+    Array3D<T> a(2, m, m, T(0));
+    Array3D<T> x(2, rows, cols);
+    Array3D<T> b(2, rows, cols, T(0));
+    for (int64_t v = 0; v < 2; ++v) {
+      for (int64_t i = 0; i < m; ++i) {
+        for (int64_t j = 0; j < m; ++j) {
+          if (i == j) {
+            a(v, i, j) = spec.unit_diagonal ? T(1) : T(2);
+          } else if (spec.lower ? j < i : j > i) {
+            a(v, i, j) = MakeValue<T>(0.01 * ((i + 2 * j + 3 * v) % 7 - 3),
+                                      0.01 * ((2 * i + j + v) % 5 - 2));
+          }
+        }
+      }
+      for (int64_t i = 0; i < rows; ++i) {
+        for (int64_t j = 0; j < cols; ++j) {
+          x(v, i, j) = MakeValue<T>((i * cols + j + 5 * v) % 11 - 5,
+                                    (i + 3 * j + v) % 7 - 3);
+        }
+      }
+      auto op_a = [&](int64_t i, int64_t j) -> T {
+        switch (spec.transpose_a) {
+          case TriangularSolveOptions::NO_TRANSPOSE:
+            return a(v, i, j);
+          case TriangularSolveOptions::TRANSPOSE:
+            return a(v, j, i);
+          default:
+            if constexpr (std::is_same_v<T, complex128>) {
+              return std::conj(a(v, j, i));
+            } else {
+              return a(v, j, i);
+            }
+        }
+      };
+      for (int64_t i = 0; i < rows; ++i) {
+        for (int64_t j = 0; j < cols; ++j) {
+          T sum = T(0);
+          for (int64_t l = 0; l < m; ++l) {
+            sum += spec.left_side ? op_a(i, l) * x(v, l, j)
+                                  : x(v, i, l) * op_a(l, j);
+          }
+          b(v, i, j) = sum;
+        }
+      }
+    }
+
+    XlaBuilder builder(TestName());
+    // [2, rows, cols] -> [batch, rows, cols], entry i uses system i % 2.
+    auto expand = [&](const Array3D<T>& values) {
+      XlaOp op = ConvertElementType(ConstantR3FromArray3D<T>(&builder, values),
+                                    spec.type);
+      return Reshape(Broadcast(op, {spec.batch / 2}),
+                     {spec.batch, values.n2(), values.n3()});
+    };
+    XlaOp solution =
+        TriangularSolve(expand(a), expand(b), spec.left_side, spec.lower,
+                        spec.unit_diagonal, spec.transpose_a);
+    // The largest absolute error of each batch entry.
+    const PrimitiveType error_type =
+        primitive_util::IsComplexType(spec.type)
+            ? primitive_util::ComplexComponentType(spec.type)
+            : spec.type;
+    Reduce(Abs(Sub(solution, expand(x))), Zero(&builder, error_type),
+           CreateScalarMaxComputation(error_type, &builder), {1, 2});
+    const double tolerance = error_type == F32 ? 1e-3 : 1e-9;
+    ComputeAndCompareLiteral(
+        &builder, LiteralUtil::CreateFromDimensions(error_type, {spec.batch}),
+        {}, ErrorSpec(tolerance, tolerance));
+  }
+};
+
+TEST_P(TriangularSolveLargeBatchTest, AllEntriesCorrect) {
+  if (!test::DeviceTypeIs(test::kGpu)) {
+    GTEST_SKIP() << "Covers batched solves in GPU BLAS libraries.";
+  }
+  const LargeBatchTestSpec& spec = GetParam();
+  if (primitive_util::IsComplexType(spec.type)) {
+    Run<complex128>(spec);
+  } else {
+    Run<double>(spec);
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    TriangularSolveLargeBatchTestInstantiation, TriangularSolveLargeBatchTest,
+    ::testing::Values(
+        // rocBLAS trsm_batched alone gets entries 0 and 65535 wrong for these.
+        // rocBLAS misreads a when m differs from its internal block size. The
+        // block sizes are fixed values that don't include 65, so m = 65
+        // triggers the bug.
+        LargeBatchTestSpec{F32, 65536, 65, 8, true, true,
+                           TriangularSolveOptions::NO_TRANSPOSE, true},
+        LargeBatchTestSpec{F32, 65536, 65, 8, true, false,
+                           TriangularSolveOptions::TRANSPOSE, true},
+        LargeBatchTestSpec{C64, 65536, 65, 8, true, false,
+                           TriangularSolveOptions::ADJOINT, false},
+        // rocBLAS trsm_batched alone gets entry 0 wrong for these.
+        LargeBatchTestSpec{F32, 65536, 65, 8, true, false,
+                           TriangularSolveOptions::NO_TRANSPOSE, false},
+        LargeBatchTestSpec{F32, 65536, 65, 8, true, true,
+                           TriangularSolveOptions::TRANSPOSE, false},
+        // A batch that the ROCm backend splits into three calls.
+        LargeBatchTestSpec{F32, 131072, 8, 4, true, true,
+                           TriangularSolveOptions::NO_TRANSPOSE, false}),
+    [](const ::testing::TestParamInfo<LargeBatchTestSpec>& info) {
+      const LargeBatchTestSpec& spec = info.param;
+      return absl::StrCat(
+          primitive_util::LowercasePrimitiveTypeName(spec.type), "_",
+          spec.batch, "x", spec.m, "x", spec.n, "_",
+          spec.left_side ? "left" : "right", "_",
+          spec.lower ? "lower" : "upper", "_",
+          absl::AsciiStrToLower(
+              TriangularSolveOptions_Transpose_Name(spec.transpose_a)),
+          spec.unit_diagonal ? "_unit" : "");
     });
 
 }  // namespace

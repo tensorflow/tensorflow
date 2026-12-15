@@ -1146,6 +1146,13 @@ bool ROCMBlas::DoBlasGemmBatched(
   return status.ok();
 }
 
+// For small left-side solves, rocBLAS trsm_batched uses substitution kernels
+// that handle batch entries past 65535 in a second pass, and that pass returns
+// wrong results, including for entry 0, not just the entries past 65535. Every
+// batched TRSM call is therefore split into calls of at most 65535 entries.
+// TODO: This chunking strategy can be removed when rocBLAS is fixed.
+constexpr int kMaxTrsmBatchCount = 65535;
+
 #define IMPL_DoBlasGemmBatched(T, Fun)                                       \
   bool ROCMBlas::DoBlasGemmBatched(                                          \
       Stream* stream, blas::Transpose transa, blas::Transpose transb,        \
@@ -1187,11 +1194,23 @@ IMPL_DoBlasGemmBatched(float, wrap::rocblas_sgemm_strided_batched)
       blas::Transpose transa, blas::Diagonal diag, uint64_t m, uint64_t n,   \
       T alpha, const DeviceAddress<T*>& as, int lda, DeviceAddress<T*>* bs,  \
       int ldb, int batch_count) {                                            \
-    return DoBlasInternal(Fun2, stream, true /* = pointer_mode_host */,      \
+    if (batch_count < 0) {                                                   \
+      LOG(ERROR) << "DoBlasTrsmBatched called with negative batch_count: "   \
+                 << batch_count;                                             \
+      return false;                                                          \
+    }                                                                        \
+    for (int i = 0; i < batch_count;) {                                      \
+      const int count = std::min(batch_count - i, kMaxTrsmBatchCount);       \
+      if (!DoBlasInternal(Fun2, stream, true /* = pointer_mode_host */,      \
                           ROCMBlasSide(side), ROCMBlasUpperLower(uplo),      \
                           ROCMBlasTranspose(transa), ROCMBlasDiagonal(diag), \
-                          m, n, complex_cast(alpha), complex_cast(as), lda,  \
-                          complex_cast(*bs), ldb, batch_count);              \
+                          m, n, complex_cast(alpha), complex_cast(as) + i,   \
+                          lda, complex_cast(*bs) + i, ldb, count)) {         \
+        return false;                                                        \
+      }                                                                      \
+      i += count;                                                            \
+    }                                                                        \
+    return true;                                                             \
   }
 
                 IMPL_DoBlasTrsm(float, wrap::rocblas_strsm,
