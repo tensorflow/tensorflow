@@ -2785,17 +2785,36 @@ GetDotGroupPartitionContractingOutputShardings(
     }
   }
 
+  bool replicate_dim_grouped = absl::c_linear_search(
+      output_slice_dims, output_base_shape.dimensions().size());
+  // Remove the replication group dim and any unsharded (size 1) dims.
+  std::erase_if(output_slice_dims, [&](int64_t dim) {
+    return dim == output_base_shape.dimensions().size() ||
+           ShardCountAtDim(outer_output_tmp_sharding, dim) <= 1;
+  });
+  // Clear output_slice_dims up front when an actually sliced batch dim is
+  // still sharded on an inner operand: inner batch parallel or batch grouping
+  // paths (or InferDotOperandSharding on non contracting grouping) can leave
+  // that dim sharded on the leaf, interleaving local shards if sliced early.
+  if (!output_slice_dims.empty() &&
+      absl::c_any_of(dims_mapping.batch_dims, [&](const auto& dim) {
+        return dim.output >= 0 &&
+               absl::c_linear_search(output_slice_dims, dim.output) &&
+               ((dim.lhs >= 0 &&
+                 ShardCountAtDim(lhs_grouped.sharding, dim.lhs) > 1) ||
+                (dim.rhs >= 0 &&
+                 ShardCountAtDim(rhs_grouped.sharding, dim.rhs) > 1));
+      })) {
+    outer_output_tmp_sharding =
+        hlo_sharding_util::PartiallyReplicateTiledShardingOnDims(
+            outer_output_tmp_sharding, output_slice_dims);
+    output_slice_dims.clear();
+    replicate_dim_grouped = false;
+  }
   if (output_replicate_dim_grouped) {
-    *output_replicate_dim_grouped = absl::c_linear_search(
-        output_slice_dims, output_base_shape.dimensions().size());
+    *output_replicate_dim_grouped = replicate_dim_grouped;
   }
   if (output_slice_dims_out) {
-    if (output_sharding.ReplicateOnLastTileDim()) {
-      // Remove the replication group dim.
-      std::erase_if(output_slice_dims, [&](int64_t dim) {
-        return dim == output_base_shape.dimensions().size();
-      });
-    }
     (*output_slice_dims_out) = std::move(output_slice_dims);
   }
   return std::make_pair(inner_output_sharding, outer_output_tmp_sharding);
@@ -3447,8 +3466,12 @@ bool PrioritizeContractingDimensionsPartitioning(
                                .xla_enable_rgv3_materialization();
   auto all_gather_subgroups = GetPartitionGroupsForReplication(
       other_sharding, ag_replication_dims, enable_rgv3);
-  auto reduce_scatter_subgroups = GetPartitionGroupsForReplication(
-      outer_output_tmp_sharding, output_slice_dims, enable_rgv3);
+  auto reduce_scatter_subgroups =
+      output_slice_dims.empty()
+          ? GetPartitionGroupsForReplication(lhs_sharding, lhs_dims,
+                                             enable_rgv3)
+          : GetPartitionGroupsForReplication(outer_output_tmp_sharding,
+                                             output_slice_dims, enable_rgv3);
   const double all_gather_time_in_ms = visitor->GetCommunicationTimeInMilliSec(
       all_gather_bytes, *all_gather_subgroups);
   const double reduce_scatter_time_in_ms =

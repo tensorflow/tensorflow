@@ -612,9 +612,9 @@ ENTRY entry {
       sharding={devices=[2,4,1]<=[8]}
 })",
        /*expected_dot_batch_size=*/2,
-       /*expected_all_reduce_user_opcode=*/HloOpcode::kDynamicSlice,
-       /*expected_root_opcode=*/HloOpcode::kReshape,
-       /*expected_root_operand_batch_size=*/4},
+       /*expected_all_reduce_user_opcode=*/HloOpcode::kReshape,
+       /*expected_root_opcode=*/HloOpcode::kDynamicSlice,
+       /*expected_root_operand_batch_size=*/8},
       {"rhs_nc_b8",
        R"(
 HloModule rhs_nc_b8
@@ -627,9 +627,9 @@ ENTRY entry {
       sharding={devices=[2,1,4]<=[8]}
 })",
        /*expected_dot_batch_size=*/2,
-       /*expected_all_reduce_user_opcode=*/HloOpcode::kDynamicSlice,
-       /*expected_root_opcode=*/HloOpcode::kReshape,
-       /*expected_root_operand_batch_size=*/4},
+       /*expected_all_reduce_user_opcode=*/HloOpcode::kReshape,
+       /*expected_root_opcode=*/HloOpcode::kDynamicSlice,
+       /*expected_root_operand_batch_size=*/8},
       {"small_b4",
        R"(
 HloModule small_b4
@@ -642,8 +642,8 @@ ENTRY entry {
       sharding={devices=[2,4,1]<=[8]}
 })",
        /*expected_dot_batch_size=*/1,
-       /*expected_all_reduce_user_opcode=*/HloOpcode::kPad,
-       /*expected_root_opcode=*/HloOpcode::kSlice,
+       /*expected_all_reduce_user_opcode=*/HloOpcode::kReshape,
+       /*expected_root_opcode=*/HloOpcode::kDynamicSlice,
        /*expected_root_operand_batch_size=*/4},
       {"uneven_b6",
        R"(
@@ -657,9 +657,9 @@ ENTRY entry {
       sharding={devices=[2,4,1]<=[8]}
 })",
        /*expected_dot_batch_size=*/2,
-       /*expected_all_reduce_user_opcode=*/HloOpcode::kDynamicSlice,
-       /*expected_root_opcode=*/HloOpcode::kSlice,
-       /*expected_root_operand_batch_size=*/4},
+       /*expected_all_reduce_user_opcode=*/HloOpcode::kReshape,
+       /*expected_root_opcode=*/HloOpcode::kDynamicSlice,
+       /*expected_root_operand_batch_size=*/6},
       {"multi_batch_4x2",
        R"(
 HloModule multi_batch_4x2
@@ -672,9 +672,9 @@ ENTRY entry {
       sharding={devices=[2,1,4,1]<=[8]}
 })",
        /*expected_dot_batch_size=*/2,
-       /*expected_all_reduce_user_opcode=*/HloOpcode::kDynamicSlice,
+       /*expected_all_reduce_user_opcode=*/HloOpcode::kAllGather,
        /*expected_root_opcode=*/HloOpcode::kDynamicSlice,
-       /*expected_root_operand_batch_size=*/2},
+       /*expected_root_operand_batch_size=*/4},
       {"two_batch_group_on_batch",
        R"(
 HloModule two_batch_group_on_batch
@@ -687,9 +687,9 @@ ENTRY entry {
       sharding={devices=[2,4,1,1]<=[8]}
 })",
        /*expected_dot_batch_size=*/2,
-       /*expected_all_reduce_user_opcode=*/HloOpcode::kDynamicSlice,
-       /*expected_root_opcode=*/HloOpcode::kReshape,
-       /*expected_root_operand_batch_size=*/4},
+       /*expected_all_reduce_user_opcode=*/HloOpcode::kReshape,
+       /*expected_root_opcode=*/HloOpcode::kDynamicSlice,
+       /*expected_root_operand_batch_size=*/8},
   };
   for (const Case& test_case : kCases) {
     SCOPED_TRACE(test_case.name);
@@ -738,12 +738,11 @@ ENTRY entry {
       FindInstruction(module.get(), HloOpcode::kAllReduce);
   ASSERT_NE(all_reduce, nullptr);
   ASSERT_EQ(all_reduce->user_count(), 1);
-  EXPECT_EQ(all_reduce->users()[0]->opcode(), HloOpcode::kDynamicSlice);
-  EXPECT_EQ(all_reduce->users()[0]->shape().dimensions(0), 1);
+  EXPECT_EQ(all_reduce->users()[0]->opcode(), HloOpcode::kAllGather);
+  EXPECT_EQ(all_reduce->users()[0]->shape().dimensions(0), 8);
   const HloInstruction* root = module->entry_computation()->root_instruction();
   EXPECT_EQ(root->opcode(), HloOpcode::kCollectivePermute);
-  EXPECT_EQ(root->operand(0)->opcode(), HloOpcode::kAllGather);
-  EXPECT_EQ(root->operand(0)->shape().dimensions(0), 2);
+  EXPECT_EQ(root->operand(0)->opcode(), HloOpcode::kDynamicSlice);
   EXPECT_EQ(root->operand(0)->operand(0), all_reduce->users()[0]);
   EXPECT_EQ(
       CountInstructions(*module->entry_computation(), HloOpcode::kAllReduce),
