@@ -1175,7 +1175,6 @@ cc_library(
         "//xla/service:xla_compile_result_proto_cc_impl",
         "//xla/service/cpu:cpu_compiler",
         "//xla/service/cpu:cpu_symbol_repository",
-        "//xla/service/gpu:gpu_symbol_repository",
         "//xla/stream_executor:device_description_proto_cc",
         "//xla/stream_executor:platform",
         "//xla/stream_executor:platform_manager",
@@ -1266,10 +1265,7 @@ xla_test(
     ],
     deps = [
         ":xla_compile_lib",
-        "//xla:autotune_results_proto_cc",
         "//xla:util",
-        "//xla:xla_proto_cc",
-        "//xla/backends/gpu/core/autotuner:autotuner_cache",
         "//xla/hlo/ir:hlo",
         "//xla/service:compiler",
         "//xla/service:hlo_module_config",
@@ -1277,7 +1273,6 @@ xla_test(
         "//xla/service:symbol_repository",
         "//xla/service:xla_compile_result_proto_cc",
         "//xla/service:xla_compile_result_proto_cc_impl",
-        "//xla/service/gpu:gpu_symbol_repository",
         "//xla/stream_executor:device_description_proto_cc",
         "//xla/tests:hlo_pjrt_test_base",
         "//xla/tests:xla_internal_test_main",  # fixdeps: keep

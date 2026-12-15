@@ -442,14 +442,6 @@ TEST_F(XlaCompileLibTest, MainForCpuWithSymbolRepoAndTargetCpuKeepsTriple) {
   EXPECT_TRUE(result.has_hlo_module());
 }
 
-TEST_F(XlaCompileLibTest, LoadAutotuneDataCpu) {
-  HloModuleAndMetadata mod;
-  mod.hlo_module = std::move(module_);
-
-  EXPECT_THAT(internal::LoadAutotuneDataFromModule(&mod, BackendType::kCpu),
-              absl_testing::IsOkAndHolds(false));
-}
-
 constexpr absl::string_view kLibmHlo = R"(
 HloModule libm_ops
 

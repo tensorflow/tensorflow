@@ -203,14 +203,3 @@ cc_library(
     tags = if_google(["avoid_dep"]),
     deps = ["//xla/backends/gpu/runtime/transfer_manager:gpu_transfer_manager"],
 )
-
-cc_library(
-    name = "gpu_symbol_repository",
-    hdrs = ["gpu_symbol_repository.h"],
-    compatible_with = get_compatible_with_portable(),
-    deps = [
-        "//xla:autotune_results_proto_cc",
-        "//xla:xla_proto_cc",
-        "//xla/service:symbol_repository",
-    ],
-)

@@ -86,12 +86,11 @@ int main(int argc, char* argv[]) {
       tsl::Flag("symbol_reference", &options.repo_options.symbol_id,
                 "Symbol ID to look up in a SymbolRepository. Overrides "
                 "--module_file."),
-      tsl::Flag(
-          "optimized_symbol_reference",
-          &options.repo_options.optimized_symbol_id,
-          "Optimized symbol ID to look up in a SymbolRepository. Overrides "
-          "--autotune_results_path. Any autotuning results that are present "
-          "will be used as long as autotuning is enabled in XLA_FLAGS."),
+      tsl::Flag("optimized_symbol_reference",
+                &options.repo_options.optimized_symbol_id,
+                "Optimized symbol ID to look up in a SymbolRepository for CPU "
+                "target machine options when --symbol_reference does not "
+                "provide them."),
 
       tsl::Flag("use_attached_device", &options.gpu_options.use_attached_device,
                 "Whether to use the attached GPU or not. Overrides the "

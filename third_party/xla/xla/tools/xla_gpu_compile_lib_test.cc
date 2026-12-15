@@ -23,11 +23,8 @@ limitations under the License.
 #include "absl/status/status.h"
 #include "absl/status/status_matchers.h"
 #include "absl/strings/string_view.h"
-#include "xla/autotune_results.pb.h"
-#include "xla/backends/gpu/core/autotuner/autotuner_cache.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/service/compiler.h"
-#include "xla/service/gpu/gpu_symbol_repository.h"
 #include "xla/service/hlo_module_config.h"
 #include "xla/service/hlo_runner_interface.h"
 #include "xla/service/symbol_repository.h"
@@ -40,7 +37,6 @@ limitations under the License.
 #include "xla/tsl/protobuf/error_codes.pb.h"
 #include "xla/tsl/protobuf/status.pb.h"
 #include "xla/util.h"
-#include "xla/xla.pb.h"
 #include "tsl/platform/path.h"
 
 namespace xla {
@@ -168,72 +164,6 @@ TEST_F(XlaCompileLibTest, MainForGpu) {
   ASSERT_OK(tsl::ReadBinaryProto(tsl::Env::Default(), result_file, &result));
   EXPECT_TRUE(result.has_status());
   EXPECT_EQ(result.status().code(), tensorflow::error::OK);
-}
-
-TEST_F(XlaCompileLibTest, LoadAutotuneDataGpuDataPresentAndAutotuningDisabled) {
-  gpu::AutotunerCache::ClearAutotuneResults();
-
-  HloModuleAndMetadata mod;
-  mod.hlo_module = std::move(module_);
-
-  DebugOptions opts = mod.hlo_module->config().debug_options();
-  opts.set_xla_gpu_autotune_level(0);
-  mod.hlo_module->mutable_config().set_debug_options(opts);
-
-  EXPECT_THAT(internal::LoadAutotuneDataFromModule(&mod, BackendType::kGpu),
-              absl_testing::IsOkAndHolds(false));
-  EXPECT_TRUE(gpu::AutotunerCache::ResultCacheIsEmpty());
-}
-
-TEST_F(XlaCompileLibTest,
-       LoadAutotuneDataGpuDataNotPresentAndAutotuningEnabled) {
-  gpu::AutotunerCache::ClearAutotuneResults();
-
-  HloModuleAndMetadata mod;
-  mod.hlo_module = std::move(module_);
-
-  DebugOptions opts = mod.hlo_module->config().debug_options();
-  opts.set_xla_gpu_autotune_level(3);
-  mod.hlo_module->mutable_config().set_debug_options(opts);
-
-  EXPECT_THAT(internal::LoadAutotuneDataFromModule(&mod, BackendType::kGpu),
-              absl_testing::IsOkAndHolds(false));
-  EXPECT_TRUE(gpu::AutotunerCache::ResultCacheIsEmpty());
-}
-
-TEST_F(XlaCompileLibTest,
-       LoadAutotuneDataGpuDataNotPresentAndAutotuningDisabled) {
-  gpu::AutotunerCache::ClearAutotuneResults();
-
-  HloModuleAndMetadata mod;
-  mod.hlo_module = std::move(module_);
-
-  DebugOptions opts = mod.hlo_module->config().debug_options();
-  opts.set_xla_gpu_autotune_level(0);
-  mod.hlo_module->mutable_config().set_debug_options(opts);
-
-  EXPECT_THAT(internal::LoadAutotuneDataFromModule(&mod, BackendType::kGpu),
-              absl_testing::IsOkAndHolds(false));
-  EXPECT_TRUE(gpu::AutotunerCache::ResultCacheIsEmpty());
-}
-
-TEST_F(XlaCompileLibTest,
-       LoadAutotuneDataGpuDataPresentEmptyAndAutotuningEnabled) {
-  gpu::AutotunerCache::ClearAutotuneResults();
-
-  HloModuleAndMetadata mod;
-  mod.hlo_module = std::move(module_);
-  auto data = std::make_unique<gpu::GpuBackendSpecificData>();
-  data->autotune_results.emplace();  // empty results
-  mod.backend_specific_data = std::move(data);
-
-  DebugOptions opts = mod.hlo_module->config().debug_options();
-  opts.set_xla_gpu_autotune_level(3);
-  mod.hlo_module->mutable_config().set_debug_options(opts);
-
-  EXPECT_THAT(internal::LoadAutotuneDataFromModule(&mod, BackendType::kGpu),
-              absl_testing::IsOkAndHolds(false));
-  EXPECT_TRUE(gpu::AutotunerCache::ResultCacheIsEmpty());
 }
 
 TEST_F(XlaCompileLibTest, MainForGpuForceAutoLayout) {

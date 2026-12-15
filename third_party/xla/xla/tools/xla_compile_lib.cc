@@ -57,7 +57,6 @@ limitations under the License.
 #include "xla/service/cpu/cpu_compiler.h"
 #include "xla/service/cpu/cpu_symbol_repository.h"
 #include "xla/service/executable.h"
-#include "xla/service/gpu/gpu_symbol_repository.h"
 #include "xla/service/gpu_topology.h"
 #include "xla/service/hlo.pb.h"
 #include "xla/service/hlo_module_config.h"
@@ -337,17 +336,6 @@ ReadModuleFromSymbolRepo(absl::string_view symbol_repo,
   return mod;
 }
 
-static std::unique_ptr<Compiler::GpuTargetConfig> ReadGpuTargetConfigFromModule(
-    HloModuleAndMetadata* mod) {
-  if (auto* data = absl::down_cast<gpu::GpuBackendSpecificData*>(
-          mod->backend_specific_data.get());
-      data != nullptr) {
-    return std::move(mod->target_config);
-  }
-
-  return nullptr;
-}
-
 static std::unique_ptr<Compiler::CpuTargetConfig> ReadCpuTargetConfigFromModule(
     HloModuleAndMetadata* mod) {
   if (auto* data = absl::down_cast<cpu::CpuBackendSpecificData*>(
@@ -361,23 +349,6 @@ static std::unique_ptr<Compiler::CpuTargetConfig> ReadCpuTargetConfigFromModule(
 }
 
 namespace internal {
-
-absl::StatusOr<bool> LoadAutotuneDataFromModule(HloModuleAndMetadata* mod,
-                                                BackendType backend) {
-  if (backend == BackendType::kGpu) {
-    if (auto* data = absl::down_cast<gpu::GpuBackendSpecificData*>(
-            mod->backend_specific_data.get());
-        data != nullptr && data->autotune_results.has_value() &&
-        !data->autotune_results->results().empty() &&
-        mod->hlo_module->config().debug_options().xla_gpu_autotune_level() >
-            0) {
-      ABSL_RETURN_IF_ERROR(
-          gpu::AutotunerCache::LoadAutotuneResults(*data->autotune_results));
-      return true;
-    }
-  }
-  return false;
-}
 
 static absl::once_flag targets_init;
 
@@ -471,9 +442,8 @@ absl::Status XlaCompileMain(const XlaCompileOptions& options) {
 
     hlo_module = std::move(mod->hlo_module);
     if (backend == BackendType::kGpu) {
-      if (auto target_config = ReadGpuTargetConfigFromModule(mod.get());
-          target_config != nullptr) {
-        gpu_cfg = std::move(*target_config);
+      if (mod->target_config != nullptr) {
+        gpu_cfg = std::move(*mod->target_config);
       }
     } else if (backend == BackendType::kCpu) {
       if (auto target_config = ReadCpuTargetConfigFromModule(mod.get());
@@ -506,23 +476,17 @@ absl::Status XlaCompileMain(const XlaCompileOptions& options) {
     use_shardy_partitioner = loaded_config->use_shardy_partitioner();
   }
 
-  bool found_autotune = false;
-
   if (absl::string_view optimized_symbol_id =
           options.repo_options.optimized_symbol_id;
+      backend == BackendType::kCpu && !cpu_cfg.has_value() &&
       !optimized_symbol_id.empty()) {
     ABSL_ASSIGN_OR_RETURN(
         std::unique_ptr<HloModuleAndMetadata> optimized_mod,
         ReadModuleFromSymbolRepo(symbol_repo, optimized_symbol_id, backend));
 
-    ABSL_ASSIGN_OR_RETURN(found_autotune, internal::LoadAutotuneDataFromModule(
-                                         optimized_mod.get(), backend));
-    if (backend == BackendType::kCpu && !cpu_cfg.has_value()) {
-      if (auto target_config =
-              ReadCpuTargetConfigFromModule(optimized_mod.get());
-          target_config != nullptr) {
-        cpu_cfg = std::move(*target_config);
-      }
+    if (auto target_config = ReadCpuTargetConfigFromModule(optimized_mod.get());
+        target_config != nullptr) {
+      cpu_cfg = std::move(*target_config);
     }
   }
 
@@ -554,7 +518,7 @@ absl::Status XlaCompileMain(const XlaCompileOptions& options) {
 
       if (absl::string_view autotune_results_path =
               options.gpu_options.autotune_results_path;
-          !found_autotune && !autotune_results_path.empty() &&
+          !autotune_results_path.empty() &&
           hlo_module->config().debug_options().xla_gpu_autotune_level() > 0) {
         ABSL_RETURN_IF_ERROR(gpu::AutotunerCache::LoadAutotuneResultsFromFile(
             autotune_results_path));
