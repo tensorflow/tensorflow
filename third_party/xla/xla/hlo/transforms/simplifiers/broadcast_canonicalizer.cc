@@ -24,6 +24,7 @@ limitations under the License.
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
+#include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_opcode.h"
@@ -44,6 +45,18 @@ absl::StatusOr<bool> BroadcastCanonicalizer::RunImpl(
   // original shape back.
   for (const auto& computation :
        module->MakeNonfusionComputations(execution_threads)) {
+    bool has_unsorted_broadcast = false;
+    for (const HloInstructionInfo& info :
+         computation->instructions_with_info()) {
+      if (info.opcode() == HloOpcode::kBroadcast &&
+          !absl::c_is_sorted(info->dimensions())) {
+        has_unsorted_broadcast = true;
+        break;
+      }
+    }
+    if (!has_unsorted_broadcast) {
+      continue;
+    }
     for (HloInstruction* hlo : computation->MakeInstructionPostOrder()) {
       if (hlo->opcode() != HloOpcode::kBroadcast) {
         continue;
