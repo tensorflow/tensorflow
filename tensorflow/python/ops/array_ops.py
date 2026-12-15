@@ -6178,7 +6178,8 @@ def searchsorted(sorted_sequence,
                 If the total size of `values` exceeds `2^31 - 1` elements.
                 If the first `N-1` dimensions of the two tensors don't match.
   """
-  sorted_sequence = ops.convert_to_tensor(sorted_sequence, name="sorted_sequence")
+  sorted_sequence = ops.convert_to_tensor(
+      sorted_sequence, name="sorted_sequence")
   sequence_shape = shape_internal(sorted_sequence)
   values = ops.convert_to_tensor(values, name="values")
   values_shape = shape_internal(values)
@@ -6194,14 +6195,16 @@ def searchsorted(sorted_sequence,
   if not sequence_outer.is_compatible_with(values_outer):
     raise ValueError(f"{message} Got {sequence_outer} and {values_outer}.")
 
-  if not (sequence_outer.is_fully_defined() and values_outer.is_fully_defined()):
+  if not (sequence_outer.is_fully_defined() and
+          values_outer.is_fully_defined()):
     sequence_outer_shape = sequence_shape[:-1]
     values_outer_shape = search_values_shape[:-1]
     # Compare the lengths too, since Equal can broadcast a size-one shape.
     same_rank = gen_math_ops.equal(
         size(sequence_outer_shape), size(values_outer_shape))
     same_dims = gen_math_ops.equal(
-        sequence_outer_shape, values_outer_shape, incompatible_shape_error=False)
+        sequence_outer_shape, values_outer_shape,
+        incompatible_shape_error=False)
     all_dims_match = gen_math_ops._all(reshape(same_dims, [-1]), [0])  # pylint: disable=protected-access
     outer_shapes_match = gen_logging_ops._assert(  # pylint: disable=protected-access
         gen_math_ops.logical_and(same_rank, all_dims_match),
