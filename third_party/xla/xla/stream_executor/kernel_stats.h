@@ -26,6 +26,8 @@ struct KernelStats {
   int store_bytes_spilled = 0;
   // The number of spilled register bytes in the kernel for loads.
   int load_bytes_spilled = 0;
+
+  friend bool operator==(const KernelStats&, const KernelStats&) = default;
 };
 
 // Map from a function/kernel name to its kernel stats.

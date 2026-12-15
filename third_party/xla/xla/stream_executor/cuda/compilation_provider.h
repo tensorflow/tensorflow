@@ -36,15 +36,8 @@ namespace stream_executor::cuda {
 struct RelocatableModule {
   std::vector<uint8_t> cubin;
 
-  friend bool operator==(const RelocatableModule& lhs,
-                         const RelocatableModule& rhs) {
-    return lhs.cubin == rhs.cubin && lhs.compilation_log == rhs.compilation_log;
-  }
-
-  friend bool operator!=(const RelocatableModule& lhs,
-                         const RelocatableModule& rhs) {
-    return lhs.cubin != rhs.cubin && lhs.compilation_log != rhs.compilation_log;
-  }
+  friend bool operator==(const RelocatableModule&,
+                         const RelocatableModule&) = default;
 
   // An optional error/informational log of the compilation process that
   // produced this CUBIN.
@@ -58,13 +51,7 @@ struct RelocatableModule {
 struct Assembly {
   std::vector<uint8_t> cubin;
 
-  friend bool operator==(const Assembly& lhs, const Assembly& rhs) {
-    return lhs.cubin == rhs.cubin && lhs.compilation_log == rhs.compilation_log;
-  }
-
-  friend bool operator!=(const Assembly& lhs, const Assembly& rhs) {
-    return lhs.cubin != rhs.cubin && lhs.compilation_log != rhs.compilation_log;
-  }
+  friend bool operator==(const Assembly&, const Assembly&) = default;
 
   // An optional error/informational log of the compilation process that
   // produced this CUBIN.
