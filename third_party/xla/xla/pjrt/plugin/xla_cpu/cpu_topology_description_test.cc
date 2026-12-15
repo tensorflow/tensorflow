@@ -182,19 +182,9 @@ TEST(CpuTopologyDescriptionTest, MemorySpaceKindIds) {
   EXPECT_THAT(
       topology.GetMemorySpaceKindIds(),
       ElementsAre(CpuDeviceMemorySpace::kKindId, PinnedHostMemorySpace::kKindId,
-                  UnpinnedHostMemorySpace::kKindId));
+                  UnpinnedHostMemorySpace::kKindId, SwapMemorySpace::kKindId));
   EXPECT_EQ(topology.GetDefaultMemorySpaceKindId(),
             CpuDeviceMemorySpace::kKindId);
-
-  CpuTopologyDescription swap_topology(
-      xla::CpuId(), "cpu", "1.0",
-      CpuTopology(cpu_devices, target_machine_options),
-      /*enable_swap_memory_space=*/true);
-  EXPECT_THAT(
-      swap_topology.GetMemorySpaceKindIds(),
-      ElementsAre(CpuDeviceMemorySpace::kKindId, PinnedHostMemorySpace::kKindId,
-                  UnpinnedHostMemorySpace::kKindId, SwapMemorySpace::kKindId));
-  EXPECT_NE(topology, swap_topology);
 }
 
 TEST(CpuTopologyDescriptionTest, ProcessIdAndIndexOnProcess) {

@@ -127,7 +127,7 @@ TEST(PjRtCpuClientTest, MemorySpace) {
   ASSERT_GE(client->devices().size(), 1);
 
   ASSERT_EQ(client->memory_spaces().size(),
-            client->addressable_devices().size() * 3);
+            client->addressable_devices().size() * 4);
   for (auto* device : client->devices()) {
     TF_ASSERT_OK_AND_ASSIGN(auto* default_memory_space,
                             device->default_memory_space());
@@ -144,29 +144,6 @@ TEST(PjRtCpuClientTest, MemorySpace) {
         device->memory_space_by_kind(PinnedHostMemorySpace::kKind));
     TF_ASSERT_OK_AND_ASSIGN(
         auto unpinned_host_memory_space,
-        device->memory_space_by_kind(UnpinnedHostMemorySpace::kKind));
-    EXPECT_THAT(device->memory_space_by_kind(SwapMemorySpace::kKind),
-                StatusIs(absl::StatusCode::kInternal));
-    EXPECT_THAT(device->memory_spaces(),
-                ElementsAre(cpu_device_memory_space, pinned_host_memory_space,
-                            unpinned_host_memory_space));
-  }
-
-  CpuClientOptions swap_options;
-  swap_options.enable_swap_memory_space = true;
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> swap_client,
-                       GetPjRtCpuClient(std::move(swap_options)));
-  ASSERT_EQ(swap_client->memory_spaces().size(),
-            swap_client->addressable_devices().size() * 4);
-  for (PjRtDevice* device : swap_client->devices()) {
-    ASSERT_OK_AND_ASSIGN(
-        PjRtMemorySpace * cpu_device_memory_space,
-        device->memory_space_by_kind(CpuDeviceMemorySpace::kKind));
-    ASSERT_OK_AND_ASSIGN(
-        PjRtMemorySpace * pinned_host_memory_space,
-        device->memory_space_by_kind(PinnedHostMemorySpace::kKind));
-    ASSERT_OK_AND_ASSIGN(
-        PjRtMemorySpace * unpinned_host_memory_space,
         device->memory_space_by_kind(UnpinnedHostMemorySpace::kKind));
     ASSERT_OK_AND_ASSIGN(PjRtMemorySpace * swap_memory_space,
                          device->memory_space_by_kind(SwapMemorySpace::kKind));
@@ -439,7 +416,6 @@ TEST(PjRtCpuClientTest, ArgumentMemorySpace) {
 
   CpuClientOptions cpu_options;
   cpu_options.cpu_device_count = 1;
-  cpu_options.enable_swap_memory_space = true;
   TF_ASSERT_OK_AND_ASSIGN(auto client,
                           GetPjRtCpuClient(std::move(cpu_options)));
   TF_ASSERT_OK_AND_ASSIGN(auto hlo_module,
