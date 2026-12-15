@@ -38,6 +38,7 @@ limitations under the License.
 #include "absl/log/check.h"
 #include "absl/status/status.h"
 #include "absl/status/status_matchers.h"
+#include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/notification.h"
 #include "absl/types/span.h"
@@ -80,8 +81,10 @@ limitations under the License.
 #include "xla/tsl/platform/test.h"
 #include "xla/tsl/platform/test_benchmark.h"
 #include "xla/tsl/platform/threadpool.h"
+#include "xla/tsl/testing/temporary_directory.h"
 #include "xla/types.h"
 #include "xla/util.h"
+#include "xla/xla.pb.h"
 #include "xla/xla_data.pb.h"
 #include "tsl/platform/path.h"
 
@@ -101,6 +104,7 @@ using ::testing::IsEmpty;
 using ::testing::IsFalse;
 using ::testing::Ne;
 using ::testing::Not;
+using ::testing::SizeIs;
 
 static absl::Status TestError(ffi::AnyBuffer, ffi::Result<ffi::AnyBuffer>,
                               ffi::Result<ffi::AnyBuffer>) {
@@ -682,6 +686,366 @@ TEST(PjRtCpuClientTest, DumpOnDeserialize) {
                                        &deserialize_dump_contents));
   }
   EXPECT_EQ(compile_dump_contents, deserialize_dump_contents);
+}
+
+struct SnapshotLiterals {
+  std::vector<Literal> arguments;
+  Literal result;
+};
+
+absl::Status ExecuteSingleOutput(PjRtLoadedExecutable& executable,
+                                 PjRtBuffer* arg0, PjRtBuffer* arg1) {
+  absl::StatusOr<std::vector<std::vector<std::unique_ptr<PjRtBuffer>>>> result =
+      executable.Execute({{arg0, arg1}}, /*options=*/{});
+  if (!result.ok()) {
+    return result.status();
+  }
+  if (result->size() != 1) {
+    return Internal("Expected 1 replica/device result, got %d.",
+                    result->size());
+  }
+  if ((*result)[0].size() != 1) {
+    return Internal("Expected 1 output buffer, got %d.", (*result)[0].size());
+  }
+  return (*result)[0][0]->GetReadyFuture().Await();
+}
+
+absl::StatusOr<std::vector<std::string>> GetSnapshotPaths(
+    tsl::Env* env, absl::string_view dir) {
+  std::vector<std::string> paths;
+  absl::Status status =
+      env->GetMatchingPaths(tsl::io::JoinPath(dir, "*.snapshot.*.pb"), &paths);
+  if (!status.ok()) {
+    return status;
+  }
+  return paths;
+}
+
+absl::StatusOr<SnapshotLiterals> ReadSnapshotLiterals(tsl::Env* env,
+                                                      absl::string_view path) {
+  HloSnapshot snapshot;
+  absl::Status status = tsl::ReadBinaryProto(env, path, &snapshot);
+  if (!status.ok()) {
+    return status;
+  }
+  SnapshotLiterals literals;
+  literals.arguments.reserve(snapshot.arguments_size());
+  for (const LiteralProto& arg_proto : snapshot.arguments()) {
+    absl::StatusOr<Literal> arg = Literal::CreateFromProto(arg_proto);
+    if (!arg.ok()) {
+      return arg.status();
+    }
+    literals.arguments.push_back(*std::move(arg));
+  }
+  absl::StatusOr<Literal> result = Literal::CreateFromProto(snapshot.result());
+  if (!result.ok()) {
+    return result.status();
+  }
+  literals.result = *std::move(result);
+  return literals;
+}
+
+struct AddSnapshotTestContext {
+  std::unique_ptr<PjRtClient> client;
+  tsl::testing::TemporaryDirectory temp_dir;
+  std::string compile_dir;
+  std::string deserialize_dir;
+  std::string serialized_executable;
+  std::unique_ptr<PjRtBuffer> arg0;
+  std::unique_ptr<PjRtBuffer> arg1;
+};
+
+SnapshotLiterals ExpectedAddSnapshotLiterals() {
+  SnapshotLiterals expected;
+  expected.arguments.reserve(2);
+  expected.arguments.push_back(
+      LiteralUtil::CreateR2<float>({{1.0, 2.0}, {3.0, 4.0}, {5.0, 6.0}}));
+  expected.arguments.push_back(
+      LiteralUtil::CreateR2<float>({{10.0, 20.0}, {30.0, 40.0}, {50.0, 60.0}}));
+  expected.result =
+      LiteralUtil::CreateR2<float>({{11.0, 22.0}, {33.0, 44.0}, {55.0, 66.0}});
+  return expected;
+}
+
+absl::StatusOr<AddSnapshotTestContext> PrepareSerializedAddForSnapshotTest(
+    CompileOptions compile_options) {
+  constexpr absl::string_view kProgram = R"(
+    HloModule add
+    ENTRY add {
+      x = f32[3,2] parameter(0)
+      y = f32[3,2] parameter(1)
+      ROOT add = f32[3,2] add(x, y)
+    })";
+  absl::StatusOr<std::unique_ptr<PjRtClient>> client =
+      GetPjRtCpuClient(CpuClientOptions());
+  if (!client.ok()) {
+    return client.status();
+  }
+  absl::StatusOr<std::unique_ptr<HloModule>> hlo_module =
+      ParseAndReturnUnverifiedModule(kProgram, {});
+  if (!hlo_module.ok()) {
+    return hlo_module.status();
+  }
+  XlaComputation xla_computation((*hlo_module)->ToProto());
+
+  absl::StatusOr<tsl::testing::TemporaryDirectory> temp_dir =
+      tsl::testing::TemporaryDirectory::CreateForCurrentTestcase();
+  if (!temp_dir.ok()) {
+    return temp_dir.status();
+  }
+  tsl::Env* env = tsl::Env::Default();
+  std::string compile_dir = tsl::io::JoinPath(temp_dir->path(), "compile");
+  std::string deserialize_dir =
+      tsl::io::JoinPath(temp_dir->path(), "deserialize");
+  if (absl::Status status = env->CreateDir(compile_dir); !status.ok()) {
+    return status;
+  }
+  if (absl::Status status = env->CreateDir(deserialize_dir); !status.ok()) {
+    return status;
+  }
+
+  compile_options.executable_build_options.mutable_debug_options()
+      ->set_xla_dump_to(compile_dir);
+  absl::StatusOr<std::unique_ptr<PjRtLoadedExecutable>> executable =
+      (*client)->CompileAndLoad(xla_computation, compile_options);
+  if (!executable.ok()) {
+    return executable.status();
+  }
+  absl::StatusOr<std::string> serialized_executable =
+      (*executable)->SerializeExecutable();
+  if (!serialized_executable.ok()) {
+    return serialized_executable.status();
+  }
+
+  std::vector<float> arg0_values{1.0, 2.0, 3.0, 4.0, 5.0, 6.0};
+  std::vector<float> arg1_values{10.0, 20.0, 30.0, 40.0, 50.0, 60.0};
+  Shape shape = ShapeUtil::MakeShape(F32, {3, 2});
+  absl::StatusOr<std::unique_ptr<PjRtBuffer>> arg0 =
+      (*client)->BufferFromHostBuffer(
+          arg0_values.data(), shape.element_type(), shape.dimensions(),
+          /*byte_strides=*/std::nullopt,
+          PjRtClient::HostBufferSemantics::kImmutableOnlyDuringCall, nullptr,
+          (*client)->memory_spaces()[0], /*device_layout=*/nullptr);
+  if (!arg0.ok()) {
+    return arg0.status();
+  }
+  absl::StatusOr<std::unique_ptr<PjRtBuffer>> arg1 =
+      (*client)->BufferFromHostBuffer(
+          arg1_values.data(), shape.element_type(), shape.dimensions(),
+          /*byte_strides=*/std::nullopt,
+          PjRtClient::HostBufferSemantics::kImmutableOnlyDuringCall, nullptr,
+          (*client)->memory_spaces()[0], /*device_layout=*/nullptr);
+  if (!arg1.ok()) {
+    return arg1.status();
+  }
+
+  return AddSnapshotTestContext{
+      std::move(*client),
+      std::move(*temp_dir),
+      std::move(compile_dir),
+      std::move(deserialize_dir),
+      std::move(*serialized_executable),
+      std::move(*arg0),
+      std::move(*arg1),
+  };
+}
+
+TEST(PjRtCpuClientTest, HloSnapshotDeserializeEnableOverride) {
+  CompileOptions compile_options;
+  compile_options.executable_build_options.mutable_debug_options()
+      ->set_xla_dump_hlo_snapshots(false);
+  ASSERT_OK_AND_ASSIGN(
+      AddSnapshotTestContext context,
+      PrepareSerializedAddForSnapshotTest(std::move(compile_options)));
+
+  CompileOptions deserialize_options;
+  DebugOptions* deserialize_debug =
+      deserialize_options.executable_build_options.mutable_debug_options();
+  deserialize_debug->set_xla_dump_to(context.deserialize_dir);
+  deserialize_debug->set_xla_dump_hlo_snapshots(true);
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtLoadedExecutable> reloaded_executable,
+      context.client->LoadSerializedExecutable(
+          context.serialized_executable, deserialize_options, LoadOptions()));
+
+  ASSERT_OK(ExecuteSingleOutput(*reloaded_executable, context.arg0.get(),
+                                context.arg1.get()));
+  tsl::Env* env = tsl::Env::Default();
+  EXPECT_THAT(GetSnapshotPaths(env, context.compile_dir),
+              IsOkAndHolds(IsEmpty()));
+  ASSERT_OK_AND_ASSIGN(std::vector<std::string> paths,
+                       GetSnapshotPaths(env, context.deserialize_dir));
+  ASSERT_THAT(paths, SizeIs(1));
+  ASSERT_OK_AND_ASSIGN(SnapshotLiterals actual,
+                       ReadSnapshotLiterals(env, paths[0]));
+  SnapshotLiterals expected = ExpectedAddSnapshotLiterals();
+  ASSERT_THAT(actual.arguments, SizeIs(2));
+  EXPECT_EQ(actual.arguments[0], expected.arguments[0]);
+  EXPECT_EQ(actual.arguments[1], expected.arguments[1]);
+  EXPECT_EQ(actual.result, expected.result);
+}
+
+TEST(PjRtCpuClientTest, HloSnapshotDeserializeEnvOptionOverride) {
+  CompileOptions compile_options;
+  compile_options.executable_build_options.mutable_debug_options()
+      ->set_xla_dump_hlo_snapshots(false);
+  ASSERT_OK_AND_ASSIGN(
+      AddSnapshotTestContext context,
+      PrepareSerializedAddForSnapshotTest(std::move(compile_options)));
+
+  CompileOptions deserialize_options;
+  deserialize_options.env_option_overrides = {
+      {"xla_dump_to", context.deserialize_dir},
+      {"xla_dump_hlo_snapshots", true},
+  };
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtLoadedExecutable> reloaded_executable,
+      context.client->LoadSerializedExecutable(
+          context.serialized_executable, deserialize_options, LoadOptions()));
+
+  ASSERT_OK(ExecuteSingleOutput(*reloaded_executable, context.arg0.get(),
+                                context.arg1.get()));
+  tsl::Env* env = tsl::Env::Default();
+  EXPECT_THAT(GetSnapshotPaths(env, context.compile_dir),
+              IsOkAndHolds(IsEmpty()));
+  ASSERT_OK_AND_ASSIGN(std::vector<std::string> paths,
+                       GetSnapshotPaths(env, context.deserialize_dir));
+  ASSERT_THAT(paths, SizeIs(1));
+  ASSERT_OK_AND_ASSIGN(SnapshotLiterals actual,
+                       ReadSnapshotLiterals(env, paths[0]));
+  SnapshotLiterals expected = ExpectedAddSnapshotLiterals();
+  ASSERT_THAT(actual.arguments, SizeIs(2));
+  EXPECT_EQ(actual.arguments[0], expected.arguments[0]);
+  EXPECT_EQ(actual.arguments[1], expected.arguments[1]);
+  EXPECT_EQ(actual.result, expected.result);
+}
+
+TEST(PjRtCpuClientTest, HloSnapshotDeserializeDisableOverride) {
+  CompileOptions compile_options;
+  compile_options.executable_build_options.mutable_debug_options()
+      ->set_xla_dump_hlo_snapshots(true);
+  ASSERT_OK_AND_ASSIGN(
+      AddSnapshotTestContext context,
+      PrepareSerializedAddForSnapshotTest(std::move(compile_options)));
+
+  CompileOptions deserialize_options;
+  DebugOptions* deserialize_debug =
+      deserialize_options.executable_build_options.mutable_debug_options();
+  deserialize_debug->set_xla_dump_to(context.deserialize_dir);
+  deserialize_debug->set_xla_dump_hlo_snapshots(false);
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtLoadedExecutable> reloaded_executable,
+      context.client->LoadSerializedExecutable(
+          context.serialized_executable, deserialize_options, LoadOptions()));
+
+  ASSERT_OK(ExecuteSingleOutput(*reloaded_executable, context.arg0.get(),
+                                context.arg1.get()));
+  tsl::Env* env = tsl::Env::Default();
+  EXPECT_THAT(GetSnapshotPaths(env, context.compile_dir),
+              IsOkAndHolds(IsEmpty()));
+  EXPECT_THAT(GetSnapshotPaths(env, context.deserialize_dir),
+              IsOkAndHolds(IsEmpty()));
+}
+
+TEST(PjRtCpuClientTest, HloSnapshotDeserializeRedirectOverride) {
+  CompileOptions compile_options;
+  compile_options.executable_build_options.mutable_debug_options()
+      ->set_xla_dump_hlo_snapshots(true);
+  ASSERT_OK_AND_ASSIGN(
+      AddSnapshotTestContext context,
+      PrepareSerializedAddForSnapshotTest(std::move(compile_options)));
+
+  CompileOptions deserialize_options;
+  DebugOptions* deserialize_debug =
+      deserialize_options.executable_build_options.mutable_debug_options();
+  deserialize_debug->set_xla_dump_to(context.deserialize_dir);
+  deserialize_debug->set_xla_dump_hlo_snapshots(true);
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtLoadedExecutable> reloaded_executable,
+      context.client->LoadSerializedExecutable(
+          context.serialized_executable, deserialize_options, LoadOptions()));
+
+  ASSERT_OK(ExecuteSingleOutput(*reloaded_executable, context.arg0.get(),
+                                context.arg1.get()));
+  tsl::Env* env = tsl::Env::Default();
+  EXPECT_THAT(GetSnapshotPaths(env, context.compile_dir),
+              IsOkAndHolds(IsEmpty()));
+  ASSERT_OK_AND_ASSIGN(std::vector<std::string> paths,
+                       GetSnapshotPaths(env, context.deserialize_dir));
+  ASSERT_THAT(paths, SizeIs(1));
+  ASSERT_OK_AND_ASSIGN(SnapshotLiterals actual,
+                       ReadSnapshotLiterals(env, paths[0]));
+  SnapshotLiterals expected = ExpectedAddSnapshotLiterals();
+  ASSERT_THAT(actual.arguments, SizeIs(2));
+  EXPECT_EQ(actual.arguments[0], expected.arguments[0]);
+  EXPECT_EQ(actual.arguments[1], expected.arguments[1]);
+  EXPECT_EQ(actual.result, expected.result);
+}
+
+TEST(PjRtCpuClientTest, HloSnapshotDeserializeModuleFilterSuppresses) {
+  CompileOptions compile_options;
+  compile_options.executable_build_options.mutable_debug_options()
+      ->set_xla_dump_hlo_snapshots(true);
+  ASSERT_OK_AND_ASSIGN(
+      AddSnapshotTestContext context,
+      PrepareSerializedAddForSnapshotTest(std::move(compile_options)));
+
+  CompileOptions deserialize_options;
+  DebugOptions* deserialize_debug =
+      deserialize_options.executable_build_options.mutable_debug_options();
+  deserialize_debug->set_xla_dump_to(context.deserialize_dir);
+  deserialize_debug->set_xla_dump_hlo_snapshots(true);
+  deserialize_debug->set_xla_dump_hlo_module_re("other_module");
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtLoadedExecutable> reloaded_executable,
+      context.client->LoadSerializedExecutable(
+          context.serialized_executable, deserialize_options, LoadOptions()));
+
+  ASSERT_OK(ExecuteSingleOutput(*reloaded_executable, context.arg0.get(),
+                                context.arg1.get()));
+  tsl::Env* env = tsl::Env::Default();
+  EXPECT_THAT(GetSnapshotPaths(env, context.compile_dir),
+              IsOkAndHolds(IsEmpty()));
+  EXPECT_THAT(GetSnapshotPaths(env, context.deserialize_dir),
+              IsOkAndHolds(IsEmpty()));
+}
+
+TEST(PjRtCpuClientTest, HloSnapshotDeserializeModuleFilterEnables) {
+  CompileOptions compile_options;
+  DebugOptions* compile_debug =
+      compile_options.executable_build_options.mutable_debug_options();
+  compile_debug->set_xla_dump_hlo_snapshots(true);
+  compile_debug->set_xla_dump_hlo_module_re("other_module");
+  ASSERT_OK_AND_ASSIGN(
+      AddSnapshotTestContext context,
+      PrepareSerializedAddForSnapshotTest(std::move(compile_options)));
+
+  CompileOptions deserialize_options;
+  DebugOptions* deserialize_debug =
+      deserialize_options.executable_build_options.mutable_debug_options();
+  deserialize_debug->set_xla_dump_to(context.deserialize_dir);
+  deserialize_debug->set_xla_dump_hlo_snapshots(true);
+  deserialize_debug->set_xla_dump_hlo_module_re("add");
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtLoadedExecutable> reloaded_executable,
+      context.client->LoadSerializedExecutable(
+          context.serialized_executable, deserialize_options, LoadOptions()));
+
+  ASSERT_OK(ExecuteSingleOutput(*reloaded_executable, context.arg0.get(),
+                                context.arg1.get()));
+  tsl::Env* env = tsl::Env::Default();
+  EXPECT_THAT(GetSnapshotPaths(env, context.compile_dir),
+              IsOkAndHolds(IsEmpty()));
+  ASSERT_OK_AND_ASSIGN(std::vector<std::string> paths,
+                       GetSnapshotPaths(env, context.deserialize_dir));
+  ASSERT_THAT(paths, SizeIs(1));
+  ASSERT_OK_AND_ASSIGN(SnapshotLiterals actual,
+                       ReadSnapshotLiterals(env, paths[0]));
+  SnapshotLiterals expected = ExpectedAddSnapshotLiterals();
+  ASSERT_THAT(actual.arguments, SizeIs(2));
+  EXPECT_EQ(actual.arguments[0], expected.arguments[0]);
+  EXPECT_EQ(actual.arguments[1], expected.arguments[1]);
+  EXPECT_EQ(actual.result, expected.result);
 }
 
 TEST(PjRtCpuClientTest, AsyncTransferRawData) {

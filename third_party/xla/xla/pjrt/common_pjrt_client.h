@@ -71,6 +71,7 @@ limitations under the License.
 #include "xla/tsl/concurrency/async_value.h"
 #include "xla/tsl/concurrency/async_value_ref.h"
 #include "xla/tsl/concurrency/ref_count.h"
+#include "xla/xla.pb.h"
 #include "xla/xla_data.pb.h"
 
 namespace xla {
@@ -1021,6 +1022,7 @@ class CommonPjRtLoadedExecutable : public PjRtLoadedExecutable {
         extras_(std::move(info.extras)),
         input_hlo_snapshot_bits_(std::move(info.input_hlo_snapshot_bits)),
         dump_hlo_snapshots_(info.dump_hlo_snapshots),
+        snapshot_debug_options_(std::move(info.snapshot_debug_options)),
         executable_(std::move(executable)),
         load_state_(std::move(load_state)) {}
 
@@ -1340,6 +1342,7 @@ class CommonPjRtLoadedExecutable : public PjRtLoadedExecutable {
 
   std::unique_ptr<DispatchInfo::InputHloSnapshotBits> input_hlo_snapshot_bits_;
   bool dump_hlo_snapshots_ = false;
+  std::unique_ptr<DebugOptions> snapshot_debug_options_;
 
   tsl::AsyncValueRef<PjRtExecutable> executable_;
   PjRtExecutableLoadStateRef load_state_;

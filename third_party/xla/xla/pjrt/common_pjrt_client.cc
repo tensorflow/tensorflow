@@ -109,6 +109,7 @@ limitations under the License.
 #include "xla/tsl/platform/errors.h"
 #include "xla/tsl/platform/statusor.h"
 #include "xla/util.h"
+#include "xla/xla.pb.h"
 #include "xla/xla_data.pb.h"
 #include "tsl/platform/context.h"
 #include "tsl/profiler/lib/connected_traceme.h"
@@ -1405,10 +1406,13 @@ CommonPjRtClient::LoadInternal(
              device_assignment->computation_count() == 1)
           : (executable->num_replicas() == 1 &&
              executable->num_partitions() == 1);
+  const DebugOptions& snapshot_debug_options =
+      ex_options.has_debug_options() ? ex_options.debug_options()
+                                     : hlo_module->config().debug_options();
   const bool dump_hlo_snapshots =
-      is_single_device &&
-      hlo_module->config().debug_options().xla_dump_hlo_snapshots() &&
-      DumpingEnabledForHloModule(*hlo_module);
+      is_single_device && snapshot_debug_options.xla_enable_dumping() &&
+      snapshot_debug_options.xla_dump_hlo_snapshots() &&
+      DumpingEnabledForHloModule(hlo_module->name(), snapshot_debug_options);
 
   ABSL_ASSIGN_OR_RETURN(
       auto dispatch_info,
@@ -1420,6 +1424,10 @@ CommonPjRtClient::LoadInternal(
           compile_options.parameter_is_tupled_arguments,
           std::move(input_hlo_snapshot_bits)));
   dispatch_info.dump_hlo_snapshots = dump_hlo_snapshots;
+  if (dump_hlo_snapshots && ex_options.has_debug_options()) {
+    dispatch_info.snapshot_debug_options =
+        std::make_unique<DebugOptions>(ex_options.debug_options());
+  }
   // TODO(parkers): Clear cpu memory spaces because CPU previously would
   // accept inputs on any memory space. If this is fixed at some point, remove
   // this.
@@ -4336,10 +4344,11 @@ static absl::Status ValidateHostTransferCallbacks(
 
 namespace {
 
-void WriteHloSnapshotFile(const HloModule& module, RunId run_id,
-                          const HloSnapshot& hlo_snapshot) {
+void WriteHloSnapshotFile(
+    const HloModule& module, RunId run_id, const HloSnapshot& hlo_snapshot,
+    const DebugOptions* absl_nullable debug_options_override) {
   DumpToFileInDir(module, "", absl::StrCat("snapshot.", run_id.ToInt(), ".pb"),
-                  hlo_snapshot.SerializeAsString());
+                  hlo_snapshot.SerializeAsString(), debug_options_override);
 }
 
 // Captures `module` and `arguments` into an `HloSnapshot` and writes it to
@@ -4349,7 +4358,8 @@ void WriteHloSnapshotFile(const HloModule& module, RunId run_id,
 // Returns `std::nullopt` if any argument literal cannot be read.
 std::optional<HloSnapshot> DumpHloSnapshotInputs(
     const HloModule& module, RunId run_id,
-    absl::Span<PjRtBuffer* const> arguments) {
+    absl::Span<PjRtBuffer* const> arguments,
+    const DebugOptions* absl_nullable debug_options_override) {
   HloSnapshot hlo_snapshot;
   *hlo_snapshot.mutable_hlo()->mutable_hlo_module() = module.ToProto();
 
@@ -4383,7 +4393,7 @@ std::optional<HloSnapshot> DumpHloSnapshotInputs(
         LiteralUtil::MakeTupleOwned(std::move(argument_literals)).ToProto();
   }
 
-  WriteHloSnapshotFile(module, run_id, hlo_snapshot);
+  WriteHloSnapshotFile(module, run_id, hlo_snapshot, debug_options_override);
   return hlo_snapshot;
 }
 
@@ -4391,7 +4401,8 @@ std::optional<HloSnapshot> DumpHloSnapshotInputs(
 // `<module>.snapshot.<run_id>.pb`.
 void DumpHloSnapshotOutputs(
     const HloModule& module, RunId run_id, HloSnapshot hlo_snapshot,
-    absl::Span<const std::unique_ptr<PjRtBuffer>> results) {
+    absl::Span<const std::unique_ptr<PjRtBuffer>> results,
+    const DebugOptions* absl_nullable debug_options_override) {
   if (module.result_shape().IsTuple()) {
     std::vector<Literal> result_literals;
     result_literals.reserve(results.size());
@@ -4427,7 +4438,7 @@ void DumpHloSnapshotOutputs(
     *hlo_snapshot.mutable_result() = (*literal)->ToProto();
   }
 
-  WriteHloSnapshotFile(module, run_id, hlo_snapshot);
+  WriteHloSnapshotFile(module, run_id, hlo_snapshot, debug_options_override);
 }
 
 }  // namespace
@@ -4455,14 +4466,21 @@ CommonPjRtLoadedExecutable::ExecuteHelperOnSingleDevice(
         executable_.get().num_partitions() == 1) {
       absl::StatusOr<std::shared_ptr<HloModule>> hlo_module =
           executable_.get().GetHloModule();
-      if (hlo_module.ok() && *hlo_module != nullptr &&
-          (*hlo_module)->config().debug_options().xla_dump_hlo_snapshots() &&
-          DumpingEnabledForHloModule(**hlo_module)) {
-        snapshot_hlo_module = *std::move(hlo_module);
-        // Dump once before running (and before input donation), in case there's
-        // a crash.
-        hlo_snapshot = DumpHloSnapshotInputs(*snapshot_hlo_module, run_id,
-                                             argument_handles);
+      if (hlo_module.ok() && *hlo_module != nullptr) {
+        const DebugOptions& debug_options =
+            snapshot_debug_options_ != nullptr
+                ? *snapshot_debug_options_
+                : (*hlo_module)->config().debug_options();
+        if (debug_options.xla_enable_dumping() &&
+            debug_options.xla_dump_hlo_snapshots() &&
+            DumpingEnabledForHloModule((*hlo_module)->name(), debug_options)) {
+          snapshot_hlo_module = *std::move(hlo_module);
+          // Dump once before running (and before input donation), in case
+          // there's a crash.
+          hlo_snapshot = DumpHloSnapshotInputs(*snapshot_hlo_module, run_id,
+                                               argument_handles,
+                                               snapshot_debug_options_.get());
+        }
       }
     }
   }
@@ -4475,7 +4493,8 @@ CommonPjRtLoadedExecutable::ExecuteHelperOnSingleDevice(
       ExecuteLaunch(*launch_args, fill_future, donated_buffer_infos));
   if (hlo_snapshot.has_value() && snapshot_hlo_module != nullptr) {
     DumpHloSnapshotOutputs(*snapshot_hlo_module, run_id,
-                           *std::move(hlo_snapshot), result.buffers);
+                           *std::move(hlo_snapshot), result.buffers,
+                           snapshot_debug_options_.get());
   }
   return result;
 }

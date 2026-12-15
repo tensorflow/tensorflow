@@ -262,6 +262,7 @@ cc_library(
         "//xla:shape_util",
         "//xla:util",
         "//xla:xla_data_proto_cc",
+        "//xla:xla_proto_cc",
         "//xla/backends/cpu:alignment",
         "//xla/error:error_codes",
         "//xla/hlo/ir:hlo",

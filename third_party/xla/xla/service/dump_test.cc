@@ -60,6 +60,7 @@ namespace {
 using ::testing::ElementsAre;
 using ::testing::HasSubstr;
 using ::testing::IsEmpty;
+using ::testing::SizeIs;
 using ::tsl::proto_testing::EqualsProto;
 
 TEST(DumpHloIfEnabled, LargeConstantElided) {
@@ -913,6 +914,53 @@ TEST(DumpTest, FilenameForSanitizesPathComponents) {
   EXPECT_FALSE(absl::StrContains(truncated, "/"));
   EXPECT_THAT(truncated, HasSubstr("pre_fix.module_0001"));
   EXPECT_THAT(truncated, HasSubstr(".suf_fix"));
+}
+
+TEST(DumpTest, DumpToFileInDirUsesDebugOptionsOverride) {
+  ASSERT_OK_AND_ASSIGN(
+      tsl::testing::TemporaryDirectory temp_dir,
+      tsl::testing::TemporaryDirectory::CreateForCurrentTestcase());
+  tsl::Env* env = tsl::Env::Default();
+  std::string compile_dir = tsl::io::JoinPath(temp_dir.path(), "compile");
+  std::string override_dir = tsl::io::JoinPath(temp_dir.path(), "override");
+  ASSERT_OK(env->CreateDir(compile_dir));
+  ASSERT_OK(env->CreateDir(override_dir));
+
+  HloModuleConfig config;
+  DebugOptions compile_options = GetDebugOptionsFromFlags();
+  compile_options.set_xla_dump_to(compile_dir);
+  compile_options.set_xla_dump_hlo_to_subfolder(false);
+  config.set_debug_options(compile_options);
+  constexpr absl::string_view kModuleStr = R"(
+    HloModule my_module
+    ENTRY main {
+      p0 = s32[4] parameter(0)
+      ROOT x = s32[4] negate(p0)
+    }
+  )";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnUnverifiedModule(kModuleStr, config));
+
+  DebugOptions override_options = GetDebugOptionsFromFlags();
+  override_options.set_xla_dump_to(override_dir);
+  override_options.set_xla_dump_hlo_to_subfolder(true);
+
+  DumpToFileInDir(*module, /*file_prefix=*/"", "snapshot.1.pb", "payload",
+                  &override_options);
+
+  std::vector<std::string> compile_paths;
+  ASSERT_OK(env->GetMatchingPaths(tsl::io::JoinPath(compile_dir, "*"),
+                                  &compile_paths));
+  EXPECT_THAT(compile_paths, IsEmpty());
+
+  std::vector<std::string> override_paths;
+  ASSERT_OK(env->GetMatchingPaths(
+      tsl::io::JoinPath(override_dir, "my_module", "*", "*.snapshot.1.pb"),
+      &override_paths));
+  ASSERT_THAT(override_paths, SizeIs(1));
+  std::string contents;
+  ASSERT_OK(tsl::ReadFileToString(env, override_paths[0], &contents));
+  EXPECT_EQ(contents, "payload");
 }
 
 }  // namespace

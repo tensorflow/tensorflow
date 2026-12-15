@@ -829,9 +829,10 @@ std::string FilenameFor(const HloModule& module, string_view prefix,
 }
 
 void DumpToFileInDir(const HloModule& module, string_view file_prefix,
-                     string_view file_suffix, string_view contents) {
+                     string_view file_suffix, string_view contents,
+                     const DebugOptions* debug_options_override) {
   DumpToFileInDirImpl(FilenameFor(module, file_prefix, file_suffix), contents,
-                      GetDumpOptions(module));
+                      GetDumpOptions(module, debug_options_override));
 }
 
 void DumpToFileInDir(const DebugOptions& debug_options,

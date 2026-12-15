@@ -66,11 +66,13 @@ std::string FilenameFor(const HloModule& module, absl::string_view prefix,
                         absl::string_view suffix);
 
 // Writes the given string to a file in the xla_dump_to directory specified by
-// module's DebugOptions.
+// module's DebugOptions (or `debug_options_override`, if non-null).
 //
-// If module doesn't have an xla_dump_to directory, does nothing.
+// If the effective DebugOptions doesn't have an xla_dump_to directory, does
+// nothing.
 void DumpToFileInDir(const HloModule& module, absl::string_view file_prefix,
-                     absl::string_view file_suffix, absl::string_view contents);
+                     absl::string_view file_suffix, absl::string_view contents,
+                     const DebugOptions* debug_options_override = nullptr);
 void DumpToFileInDir(const DebugOptions& debug_options,
                      absl::string_view filename, absl::string_view contents);
 

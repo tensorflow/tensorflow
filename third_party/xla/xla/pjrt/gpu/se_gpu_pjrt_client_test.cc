@@ -669,6 +669,63 @@ struct HloSnapshotExecutionResult {
   bool first_argument_deleted = false;
 };
 
+// Executes `executable` with two `f32[3,2]` buffers (`{1..6}` and `{10..60}`),
+// reads the single `*.snapshot.*.pb` dumped in `dump_dir`, and returns it
+// along with whether the first argument buffer was deleted.
+absl::StatusOr<HloSnapshotExecutionResult> ExecuteLoadedAndReadHloSnapshot(
+    PjRtClient& client, PjRtLoadedExecutable& executable,
+    absl::string_view dump_dir) {
+  std::vector<float> arg0_values{1.0, 2.0, 3.0, 4.0, 5.0, 6.0};
+  std::vector<float> arg1_values{10.0, 20.0, 30.0, 40.0, 50.0, 60.0};
+  Shape shape = ShapeUtil::MakeShape(F32, {3, 2});
+  PjRtMemorySpace* memory_space =
+      client.addressable_devices()[0]->memory_spaces()[0];
+  ABSL_ASSIGN_OR_RETURN(
+      std::unique_ptr<PjRtBuffer> buffer0,
+      client.BufferFromHostBuffer(
+          arg0_values.data(), shape.element_type(), shape.dimensions(),
+          /*byte_strides=*/std::nullopt,
+          PjRtClient::HostBufferSemantics::kImmutableOnlyDuringCall,
+          /*on_done_with_host_buffer=*/nullptr, memory_space,
+          /*device_layout=*/nullptr));
+  ABSL_ASSIGN_OR_RETURN(
+      std::unique_ptr<PjRtBuffer> buffer1,
+      client.BufferFromHostBuffer(
+          arg1_values.data(), shape.element_type(), shape.dimensions(),
+          /*byte_strides=*/std::nullopt,
+          PjRtClient::HostBufferSemantics::kImmutableOnlyDuringCall,
+          /*on_done_with_host_buffer=*/nullptr, memory_space,
+          /*device_layout=*/nullptr));
+
+  ABSL_ASSIGN_OR_RETURN(
+      std::vector<std::vector<std::unique_ptr<PjRtBuffer>>> result,
+      executable.Execute({{buffer0.get(), buffer1.get()}}, /*options=*/{}));
+  bool first_argument_deleted = buffer0->IsDeleted();
+  if (result.size() != 1) {
+    return absl::InternalError(absl::StrFormat(
+        "Expected 1 replica/device result, got %d.", result.size()));
+  }
+  if (result[0].size() != 1) {
+    return absl::InternalError(
+        absl::StrFormat("Expected 1 output buffer, got %d.", result[0].size()));
+  }
+  ABSL_RETURN_IF_ERROR(result[0][0]->GetReadyFuture().Await());
+
+  std::vector<std::string> paths;
+  ABSL_RETURN_IF_ERROR(tsl::Env::Default()->GetMatchingPaths(
+      tsl::io::JoinPath(dump_dir, "*.snapshot.*.pb"), &paths));
+  if (paths.size() != 1) {
+    return absl::InternalError(absl::StrFormat(
+        "Expected 1 snapshot file in %s, got %d.", dump_dir, paths.size()));
+  }
+
+  HloSnapshotExecutionResult output;
+  output.first_argument_deleted = first_argument_deleted;
+  ABSL_RETURN_IF_ERROR(
+      tsl::ReadBinaryProto(tsl::Env::Default(), paths[0], &output.snapshot));
+  return output;
+}
+
 // Compiles `program` with `--xla_dump_hlo_snapshots`, executes it with two
 // `f32[3,2]` buffers (`{1..6}` and `{10..60}`), and returns the dumped
 // `HloSnapshot` along with whether the first argument buffer was deleted.
@@ -685,57 +742,7 @@ absl::StatusOr<HloSnapshotExecutionResult> ExecuteAndReadHloSnapshot(
   debug_opts->set_xla_dump_hlo_snapshots(true);
   ABSL_ASSIGN_OR_RETURN(std::unique_ptr<PjRtLoadedExecutable> executable,
                    CompileExecutable(program, *client, std::move(options)));
-
-  std::vector<float> arg0_values{1.0, 2.0, 3.0, 4.0, 5.0, 6.0};
-  std::vector<float> arg1_values{10.0, 20.0, 30.0, 40.0, 50.0, 60.0};
-  Shape shape = ShapeUtil::MakeShape(F32, {3, 2});
-  PjRtMemorySpace* memory_space =
-      client->addressable_devices()[0]->memory_spaces()[0];
-  ABSL_ASSIGN_OR_RETURN(
-      std::unique_ptr<PjRtBuffer> buffer0,
-      client->BufferFromHostBuffer(
-          arg0_values.data(), shape.element_type(), shape.dimensions(),
-          /*byte_strides=*/std::nullopt,
-          PjRtClient::HostBufferSemantics::kImmutableOnlyDuringCall,
-          /*on_done_with_host_buffer=*/nullptr, memory_space,
-          /*device_layout=*/nullptr));
-  ABSL_ASSIGN_OR_RETURN(
-      std::unique_ptr<PjRtBuffer> buffer1,
-      client->BufferFromHostBuffer(
-          arg1_values.data(), shape.element_type(), shape.dimensions(),
-          /*byte_strides=*/std::nullopt,
-          PjRtClient::HostBufferSemantics::kImmutableOnlyDuringCall,
-          /*on_done_with_host_buffer=*/nullptr, memory_space,
-          /*device_layout=*/nullptr));
-
-  ABSL_ASSIGN_OR_RETURN(
-      std::vector<std::vector<std::unique_ptr<PjRtBuffer>>> result,
-      executable->Execute({{buffer0.get(), buffer1.get()}}, /*options=*/{}));
-  bool first_argument_deleted = buffer0->IsDeleted();
-  if (result.size() != 1) {
-    return absl::InternalError(absl::StrFormat(
-        "Expected 1 replica/device result, got %d.", result.size()));
-  }
-  if (result[0].size() != 1) {
-    return absl::InternalError(
-        absl::StrFormat("Expected 1 output buffer, got %d.", result[0].size()));
-  }
-  ABSL_RETURN_IF_ERROR(result[0][0]->GetReadyFuture().Await());
-
-  std::vector<std::string> paths;
-  ABSL_RETURN_IF_ERROR(tsl::Env::Default()->GetMatchingPaths(
-      tsl::io::JoinPath(temp_dir.path(), "*.snapshot.*.pb"), &paths));
-  if (paths.size() != 1) {
-    return absl::InternalError(
-        absl::StrFormat("Expected 1 snapshot file in %s, got %d.",
-                        temp_dir.path(), paths.size()));
-  }
-
-  HloSnapshotExecutionResult output;
-  output.first_argument_deleted = first_argument_deleted;
-  ABSL_RETURN_IF_ERROR(
-      tsl::ReadBinaryProto(tsl::Env::Default(), paths[0], &output.snapshot));
-  return output;
+  return ExecuteLoadedAndReadHloSnapshot(*client, *executable, temp_dir.path());
 }
 
 TEST(StreamExecutorGpuClientTest, HloSnapshot) {
@@ -823,6 +830,74 @@ TEST(StreamExecutorGpuClientTest, HloSnapshotTupledArguments) {
           LiteralUtil::CreateR2<float>({{1.0, 2.0}, {3.0, 4.0}, {5.0, 6.0}}),
           LiteralUtil::CreateR2<float>(
               {{10.0, 20.0}, {30.0, 40.0}, {50.0, 60.0}})));
+  ASSERT_OK_AND_ASSIGN(Literal snapshot_result,
+                       Literal::CreateFromProto(snapshot.result()));
+  EXPECT_EQ(snapshot_result, LiteralUtil::CreateR2<float>(
+                                 {{11.0, 22.0}, {33.0, 44.0}, {55.0, 66.0}}));
+}
+
+TEST(StreamExecutorGpuClientTest, HloSnapshotDeserializeOverride) {
+  constexpr absl::string_view kProgram = R"(
+    HloModule add
+    ENTRY add {
+      x = f32[3,2] parameter(0)
+      y = f32[3,2] parameter(1)
+      ROOT add = f32[3,2] add(x, y)
+    })";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client,
+                       GetStreamExecutorGpuClient(GetTestGpuClientOptions()));
+
+  ASSERT_OK_AND_ASSIGN(
+      tsl::testing::TemporaryDirectory temp_dir,
+      tsl::testing::TemporaryDirectory::CreateForCurrentTestcase());
+  tsl::Env* env = tsl::Env::Default();
+  std::string compile_dir = tsl::io::JoinPath(temp_dir.path(), "compile");
+  std::string deserialize_dir =
+      tsl::io::JoinPath(temp_dir.path(), "deserialize");
+  ASSERT_OK(env->CreateDir(compile_dir));
+  ASSERT_OK(env->CreateDir(deserialize_dir));
+
+  CompileOptions compile_options;
+  DebugOptions* compile_debug_opts =
+      compile_options.executable_build_options.mutable_debug_options();
+  compile_debug_opts->set_xla_dump_to(compile_dir);
+  compile_debug_opts->set_xla_dump_hlo_snapshots(false);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtLoadedExecutable> executable,
+                       CompileExecutable(kProgram, *client, compile_options));
+  ASSERT_OK_AND_ASSIGN(std::string serialized,
+                       executable->SerializeExecutable());
+
+  CompileOptions deserialize_options;
+  DebugOptions* deserialize_debug_opts =
+      deserialize_options.executable_build_options.mutable_debug_options();
+  deserialize_debug_opts->set_xla_dump_to(deserialize_dir);
+  deserialize_debug_opts->set_xla_dump_hlo_snapshots(true);
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtLoadedExecutable> reloaded_executable,
+      client->LoadSerializedExecutable(serialized, deserialize_options,
+                                       LoadOptions()));
+
+  ASSERT_OK_AND_ASSIGN(HloSnapshotExecutionResult execution,
+                       ExecuteLoadedAndReadHloSnapshot(
+                           *client, *reloaded_executable, deserialize_dir));
+
+  std::vector<std::string> compile_paths;
+  ASSERT_OK(env->GetMatchingPaths(
+      tsl::io::JoinPath(compile_dir, "*.snapshot.*.pb"), &compile_paths));
+  EXPECT_THAT(compile_paths, IsEmpty());
+
+  const HloSnapshot& snapshot = execution.snapshot;
+
+  ASSERT_THAT(snapshot.arguments(), SizeIs(2));
+  ASSERT_OK_AND_ASSIGN(Literal arg0,
+                       Literal::CreateFromProto(snapshot.arguments(0)));
+  EXPECT_EQ(arg0,
+            LiteralUtil::CreateR2<float>({{1.0, 2.0}, {3.0, 4.0}, {5.0, 6.0}}));
+  ASSERT_OK_AND_ASSIGN(Literal arg1,
+                       Literal::CreateFromProto(snapshot.arguments(1)));
+  EXPECT_EQ(arg1, LiteralUtil::CreateR2<float>(
+                      {{10.0, 20.0}, {30.0, 40.0}, {50.0, 60.0}}));
   ASSERT_OK_AND_ASSIGN(Literal snapshot_result,
                        Literal::CreateFromProto(snapshot.result()));
   EXPECT_EQ(snapshot_result, LiteralUtil::CreateR2<float>(
