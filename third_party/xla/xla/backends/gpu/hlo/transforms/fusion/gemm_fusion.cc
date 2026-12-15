@@ -1258,6 +1258,43 @@ std::optional<ShapeTracker> ComputeUserTracker(
   return std::nullopt;
 }
 
+bool DependsOnInstruction(const HloInstruction* root,
+                          const HloInstruction* target) {
+  absl::flat_hash_set<const HloInstruction*> visited;
+  std::vector<const HloInstruction*> worklist = {root};
+  while (!worklist.empty()) {
+    const HloInstruction* curr = worklist.back();
+    worklist.pop_back();
+    if (curr == target) {
+      return true;
+    }
+    if (!visited.insert(curr).second) {
+      continue;
+    }
+    for (const HloInstruction* operand : curr->operands()) {
+      worklist.push_back(operand);
+    }
+  }
+  return false;
+}
+
+bool IsUnaryChainOfEffectiveParamOrConst(const HloInstruction& instr) {
+  const HloInstruction* curr = &instr;
+  while (true) {
+    if (curr->opcode() == HloOpcode::kConstant ||
+        hlo_query::IsEffectiveParameter(*curr)) {
+      return true;
+    }
+    if (curr->operand_count() == 1 &&
+        (curr->IsElementwise() ||
+         HloPredicateIsOp<HloOpcode::kBitcast, HloOpcode::kReshape>(curr))) {
+      curr = curr->operand(0);
+      continue;
+    }
+    return false;
+  }
+}
+
 FusionDecision ShouldFuseUser(const HloInstruction* user,
                               const HloInstruction& original_user,
                               const HloInstruction* fusion,
@@ -1282,16 +1319,21 @@ FusionDecision ShouldFuseUser(const HloInstruction* user,
     if (i == src_operand_index) {
       continue;
     }
-    // Currently only
+    const HloInstruction* stripped = SkipBitcasts(operand);
+    // Currently only:
     //  - effective parameters
-    //  - broadcasts of effective parameters
-    //  - broadcasts of scalars
-    // are accepted as other inputs of non-unary operations in
-    // the output fusion.
-    if ((operand->opcode() == HloOpcode::kBroadcast &&
-         (ShapeUtil::IsScalar(operand->operand(0)->shape()) ||
-          hlo_query::IsEffectiveParameter(*operand->operand(0)))) ||
-        hlo_query::IsEffectiveParameter(*operand)) {
+    //  - broadcasts of scalars or unary chains of effective
+    //    parameters/constants (optionally bitcasted)
+    //  - elementwise residual operands of kAdd that do not depend on `fusion`
+    // are accepted as other inputs of non-unary operations in the output
+    // fusion.
+    if (hlo_query::IsEffectiveParameter(*operand) ||
+        (stripped->opcode() == HloOpcode::kBroadcast &&
+         (IsUnaryChainOfEffectiveParamOrConst(*stripped->operand(0)) ||
+          (ShapeUtil::IsScalar(stripped->operand(0)->shape()) &&
+           !DependsOnInstruction(stripped->operand(0), fusion)))) ||
+        (user->opcode() == HloOpcode::kAdd && stripped->IsElementwise() &&
+         !DependsOnInstruction(operand, fusion))) {
       continue;
     }
     return FusionDecision::Forbid(
