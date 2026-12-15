@@ -55,7 +55,11 @@ NcclRegisteredMemory::Create(std::shared_ptr<NcclCommState> comm_state,
 NcclRegisteredMemory::~NcclRegisteredMemory() {
   VLOG(3) << absl::StrFormat("Destroy %v", *this);
   absl::MutexLock lock(comm_->mutex);
-  if (comm_->comm == nullptr) {
+  if (comm_->comm == nullptr || !comm_->pending_windows.empty()) {
+    // Skip ncclCommDeregister if the communicator is already torn down or has
+    // an interrupted async window registration whose NCCL background thread may
+    // still be mutating registration state; communicator teardown cleans up
+    // remaining registrations.
     return;
   }
   XLA_NCCL_LOG_IF_ERROR(ncclCommDeregister(comm_->comm, handle_));

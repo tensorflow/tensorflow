@@ -67,7 +67,8 @@ absl::StatusOr<std::vector<std::unique_ptr<GpuCommunicator>>>
 CreateCommunicators(absl::Span<se::StreamExecutor* const> executors,
                     std::vector<GlobalDeviceId> device_ids, bool blocking,
                     size_t num_ids, GpuCollectives* custom_backend,
-                    bool use_minimal_resource) {
+                    bool use_minimal_resource,
+                    std::shared_ptr<CancellationToken> cancel) {
   CHECK_EQ(executors.size(), device_ids.size());
 
   GpuCollectives* collectives = custom_backend;
@@ -100,9 +101,12 @@ CreateCommunicators(absl::Span<se::StreamExecutor* const> executors,
   config.async_execution = !blocking;
   config.use_minimal_resource = use_minimal_resource;
 
+  if (cancel == nullptr) {
+    cancel = std::make_shared<CancellationToken>();
+  }
   ABSL_ASSIGN_OR_RETURN(auto comms, collectives->CreateCommunicatorsWithCancel(
                                    clique_key, clique_ids, device_ranks, config,
-                                   std::make_shared<CancellationToken>()));
+                                   std::move(cancel)));
   return DowncastComms(std::move(comms));
 }
 

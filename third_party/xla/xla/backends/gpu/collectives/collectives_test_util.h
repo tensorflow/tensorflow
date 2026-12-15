@@ -22,6 +22,7 @@ limitations under the License.
 
 #include "absl/status/statusor.h"
 #include "absl/types/span.h"
+#include "xla/backends/gpu/collectives/cancellation_token.h"
 #include "xla/backends/gpu/collectives/gpu_collectives.h"
 #include "xla/backends/gpu/collectives/gpu_communicator.h"
 #include "xla/core/collectives/communicator.h"
@@ -47,7 +48,8 @@ CreateCommunicators(absl::Span<se::StreamExecutor* const> executors,
                     std::vector<GlobalDeviceId> device_ids,
                     bool blocking = true, size_t num_ids = 1,
                     GpuCollectives* custom_backend = nullptr,
-                    bool use_minimal_resource = false);
+                    bool use_minimal_resource = false,
+                    std::shared_ptr<CancellationToken> cancel = nullptr);
 
 absl::StatusOr<std::vector<std::unique_ptr<GpuCommunicator>>>
 SplitCommunicators(

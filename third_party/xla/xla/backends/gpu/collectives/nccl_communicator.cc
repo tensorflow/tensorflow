@@ -434,7 +434,8 @@ NcclCommunicator::CreateSymmetricMemory(se::DeviceAddressBase addr,
         }
 
         return NcclSymmetricMemory::Create(comm_, addr, executor_,
-                                           stream_executor_, symmetric_window);
+                                           stream_executor_, symmetric_window,
+                                           cancel_.get());
       });
 }
 
@@ -543,8 +544,6 @@ absl::StatusOr<std::unique_ptr<NcclCommunicator>> NcclCommunicator::Create(
 }
 
 NcclCommunicator::~NcclCommunicator() {
-  ClearCachedSymmetricMemories();
-
   auto f = [this]() -> absl::Status {
     if (comm_ == nullptr) {
       XLA_VLOG_DEVICE(1, stream_executor_->device_ordinal())
@@ -576,13 +575,35 @@ NcclCommunicator::~NcclCommunicator() {
         << "Destroy " << description;
     ncclComm_t comm = std::exchange(comm_->comm, nullptr);
     comm_->num_symmetric_windows = 0;
-    return XLA_NCCL_STATUS(ncclCommDestroy(comm));
+    // ncclCommDestroy does not set abortFlag or abort an in-progress async
+    // window registration job. If any registration stopped polling early or the
+    // communicator's cancellation token was triggered, abort the communicator
+    // so NCCL joins its background thread before we free the pending output
+    // slots (and peers tearing down after shared cancellation do not block in
+    // commDestroySync).
+    absl::Status status =
+        (comm_->pending_windows.empty() && !cancel_->IsCancelled())
+            ? XLA_NCCL_STATUS(ncclCommDestroy(comm))
+            : XLA_NCCL_STATUS(ncclCommAbort(comm));
+    if (!status.ok() && !comm_->pending_windows.empty()) {
+      XLA_LOG_DEVICE(WARNING, stream_executor_->device_ordinal())
+          << "Leaking " << comm_->pending_windows.size()
+          << " NCCL window output slot(s) after failed teardown: " << status;
+      for (std::unique_ptr<ncclWindow_t>& win : comm_->pending_windows) {
+        (void)win.release();
+      }
+    }
+    comm_->pending_windows.clear();
+    return status;
   };
 
   if (absl::Status s = Execute(f).Await(); !s.ok()) {
     XLA_LOG_DEVICE(ERROR, stream_executor_->device_ordinal())
         << "NcclCommunicator::~NcclCommunicator: " << s;
   }
+
+  // Clear cached windows after teardown joins any background NCCL thread.
+  ClearCachedSymmetricMemories();
 }
 
 absl::StatusOr<ncclComm_t> NcclCommunicator::Split(int color, int key,
@@ -660,7 +681,19 @@ absl::Status NcclCommunicator::Abort() {
     absl::MutexLock lock(comm_->mutex);
     ncclComm_t comm = std::exchange(comm_->comm, nullptr);
     comm_->num_symmetric_windows = 0;
-    return XLA_NCCL_STATUS(ncclCommAbort(comm));
+    absl::Status status = XLA_NCCL_STATUS(ncclCommAbort(comm));
+    if (!status.ok() && !comm_->pending_windows.empty()) {
+      // If ncclCommAbort failed to join NCCL's background thread, retain the
+      // 8-byte output slots rather than risking a use-after-free.
+      XLA_LOG_DEVICE(WARNING, stream_executor_->device_ordinal())
+          << "Leaking " << comm_->pending_windows.size()
+          << " NCCL window output slot(s) after failed abort: " << status;
+      for (std::unique_ptr<ncclWindow_t>& win : comm_->pending_windows) {
+        (void)win.release();
+      }
+    }
+    comm_->pending_windows.clear();
+    return status;
   });
 
   ClearCachedSymmetricMemories();
@@ -1614,7 +1647,12 @@ NcclDeviceCommunicator::~NcclDeviceCommunicator() {
     auto activation = stream_executor_->Activate();
     {
       absl::MutexLock lock(parent_comm_->mutex);
-      if (parent_comm_->comm == nullptr) {
+      if (parent_comm_->comm == nullptr ||
+          !parent_comm_->pending_windows.empty()) {
+        // Skip ncclDevCommDestroy if the communicator is already torn down or
+        // has an interrupted async window registration whose NCCL background
+        // thread may still be mutating device-runtime state; communicator
+        // teardown cleans up remaining device communicators.
         return absl::OkStatus();
       }
       return XLA_NCCL_STATUS(

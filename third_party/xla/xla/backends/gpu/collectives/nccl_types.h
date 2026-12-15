@@ -17,6 +17,8 @@ limitations under the License.
 #define XLA_BACKENDS_GPU_COLLECTIVES_NCCL_TYPES_H_
 
 #include <cstddef>
+#include <memory>
+#include <vector>
 
 #include "absl/base/thread_annotations.h"
 #include "absl/status/statusor.h"
@@ -41,6 +43,13 @@ struct NcclCommState {
   // Neither symmetric kernels (`symk`) nor Copy Engine collectives can activate
   // unless at least one symmetric window is registered on `comm`.
   int num_symmetric_windows ABSL_GUARDED_BY(mutex) = 0;
+
+  // Output slots for non-blocking ncclCommWindowRegister calls whose poll
+  // stopped early (e.g. on cancellation or an async error). Kept alive until
+  // ncclCommAbort joins NCCL's background thread (or released if teardown
+  // fails) so NCCL cannot write to freed memory.
+  std::vector<std::unique_ptr<ncclWindow_t>> pending_windows
+      ABSL_GUARDED_BY(mutex);
 
   // NCCL API restricts concurrent usage with the same communicator.
   // See:

@@ -41,7 +41,6 @@ limitations under the License.
 #include "absl/synchronization/barrier.h"
 #include "absl/synchronization/blocking_counter.h"
 #include "absl/synchronization/notification.h"
-#include "absl/time/time.h"
 #include "absl/types/span.h"
 #include "third_party/gpus/cuda/include/cuda.h"
 #include "third_party/nccl/nccl.h"
@@ -1045,9 +1044,7 @@ absl::StatusOr<TeardownResources> CreateTeardownResources(
     resources.registered_memories.push_back(std::move(registered));
   }
 
-  // NCCL window registration on a non-blocking communicator returns a null
-  // window, so symmetric memories and device comms need a blocking one.
-  if (blocking && executors[0]->CanEnablePeerAccessTo(executors[1]) &&
+  if (executors[0]->CanEnablePeerAccessTo(executors[1]) &&
       resources.comms[0]->SupportsDeviceComm() &&
       resources.comms[1]->SupportsDeviceComm()) {
     tsl::thread::ThreadPool pool(tsl::Env::Default(), "nccl_test",
@@ -1070,17 +1067,22 @@ absl::StatusOr<TeardownResources> CreateTeardownResources(
     ABSL_RETURN_IF_ERROR(
         AcquireSymmetricMemory(exec, resources.comms, cached_addrs).status());
 
-    GpuDeviceCommunicator::Requirements reqs;
-    reqs.lsa_barrier_count = 8;
-    std::vector<Future<std::unique_ptr<GpuDeviceCommunicator>>> futures;
-    futures.reserve(executors.size());
-    for (size_t i = 0; i < executors.size(); ++i) {
-      futures.push_back(MakeFutureOn(
-          exec, [&, i] { return resources.comms[i]->CreateDeviceComm(reqs); }));
+    // NCCL device comm creation on a non-blocking communicator does not yet
+    // poll to completion, so device comms still require a blocking one.
+    if (blocking) {
+      GpuDeviceCommunicator::Requirements reqs;
+      reqs.lsa_barrier_count = 8;
+      std::vector<Future<std::unique_ptr<GpuDeviceCommunicator>>> futures;
+      futures.reserve(executors.size());
+      for (size_t i = 0; i < executors.size(); ++i) {
+        futures.push_back(MakeFutureOn(exec, [&, i] {
+          return resources.comms[i]->CreateDeviceComm(reqs);
+        }));
+      }
+      ABSL_ASSIGN_OR_RETURN(resources.device_comms,
+                       JoinFutures(absl::MakeSpan(futures)).Await());
     }
-    ABSL_ASSIGN_OR_RETURN(resources.device_comms,
-                     JoinFutures(absl::MakeSpan(futures)).Await());
-  } else if (blocking) {
+  } else {
     LOG(WARNING) << "Skipping symmetric memory and device comm teardown "
                     "coverage: requires peer access and device comm support";
   }
@@ -1204,6 +1206,54 @@ TEST(NcclCommunicatorTest, CftHandleQueriesAndDestroyedComm) {
               StatusIs(absl::StatusCode::kFailedPrecondition));
   EXPECT_THAT(sym_mems[0]->peer_cft_handle(RankId(0)),
               StatusIs(absl::StatusCode::kFailedPrecondition));
+}
+
+TEST(NcclCommunicatorTest, NonBlockingSymmetricMemory) {
+  ASSERT_OK_AND_ASSIGN(se::Platform * platform,
+                       se::PlatformManager::PlatformWithName("CUDA"));
+  constexpr int kNumDevices = 2;
+  if (platform->VisibleDeviceCount() < kNumDevices) {
+    GTEST_SKIP() << "Test requires at least " << kNumDevices << " GPUs";
+  }
+  ASSERT_OK_AND_ASSIGN(auto executors, CreateExecutors(platform, kNumDevices));
+  if (!executors[0]->CanEnablePeerAccessTo(executors[1])) {
+    GTEST_SKIP() << "Test requires peer access between devices";
+  }
+  ASSERT_OK_AND_ASSIGN(auto comms,
+                       CreateCommunicators(executors, {kD0, kD1}, false));
+  if (!comms[0]->SupportsDeviceComm() || !comms[1]->SupportsDeviceComm()) {
+    GTEST_SKIP() << "Test requires NCCL device communicator support";
+  }
+  ASSERT_OK_AND_ASSIGN(auto allocators, CreateMemoryAllocators(executors));
+  ASSERT_OK_AND_ASSIGN(auto default_allocs, Allocate(allocators, 4096));
+  ASSERT_OK_AND_ASSIGN(auto sym_allocs, Allocate(allocators, 4096));
+  tsl::thread::ThreadPool pool(tsl::Env::Default(), "nccl_nonblocking_symm",
+                               kNumDevices);
+  tsl::Executor& exec = *pool.AsExecutor();
+  ASSERT_OK_AND_ASSIGN(auto default_mems,
+                       AwaitSymmetricMemory(CreateSymmetricMemory(
+                           exec, comms, default_allocs, false)));
+  ASSERT_OK_AND_ASSIGN(
+      auto sym_mems, AwaitSymmetricMemory(
+                         CreateSymmetricMemory(exec, comms, sym_allocs, true)));
+  for (int i = 0; i < kNumDevices; ++i) {
+    ASSERT_NE(default_mems[i], nullptr);
+    EXPECT_EQ(default_mems[i]->addr(), default_allocs[i]->address());
+    EXPECT_THAT(default_mems[i]->peer_addr(RankId(1 - i)), IsOk());
+    ASSERT_NE(sym_mems[i], nullptr);
+    EXPECT_EQ(sym_mems[i]->addr(), sym_allocs[i]->address());
+    EXPECT_THAT(sym_mems[i]->peer_addr(RankId(1 - i)), IsOk());
+  }
+  // Creating symmetric memory on an aborted comm hits the fast-path cancel
+  // check.
+  default_mems.clear();
+  sym_mems.clear();
+  for (int i = 0; i < kNumDevices; ++i) {
+    ASSERT_OK(comms[i]->Abort());
+    EXPECT_THAT(
+        comms[i]->CreateSymmetricMemory(default_allocs[i]->address(), false),
+        StatusIs(absl::StatusCode::kFailedPrecondition));
+  }
 }
 
 }  // namespace
