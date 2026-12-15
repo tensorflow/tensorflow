@@ -274,6 +274,61 @@ TEST_F(DotSearchSpaceTest, ScalesDesiredWarpsWithHardwareDerivedRidgePoint) {
               ::testing::HasSubstr("desired_total_warps: 1056"));
 }
 
+TEST_F(DotSearchSpaceTest, KeepsLowOccupancyTilesForMemoryBoundProblem) {
+  // Memory-bound: tilings with >= 14 result tiles (of 132 cores) are kept.
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<VerifiedHloModule> module,
+      GetDefaultDotModule(/*lhs_parallel_dim=*/6144, /*rhs_parallel_dim=*/32,
+                          /*contracting_dim=*/1024));
+  TritonDotFusionSearchSpace search_space = MakeSearchSpace(module.get());
+
+  EXPECT_THAT(search_space.GenerateConfigs(),
+              AllOf(Contains(AllOf(BlockMIs(Eq(128)), BlockNIs(Eq(32)))),
+                    Not(Contains(BlockMIs(Ge(2048))))));
+}
+
+TEST_F(DotSearchSpaceTest, EliminatesLowOccupancyTilesForComputeBoundProblem) {
+  // Compute-bound. The expensive LHS gives enough tilings for the pruning.
+  constexpr const char* kModuleText = R"hlo(
+ENTRY e {
+  p0 = f16[1024,1024] parameter(0)
+  e0 = f16[1024,1024] exponential(p0)
+  p1 = f16[1024,1024] parameter(1)
+  ROOT r = f16[1024,1024] dot(e0, p1),
+    lhs_contracting_dims={1}, rhs_contracting_dims={0}
+})hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(kModuleText));
+  TritonDotFusionSearchSpace search_space = MakeSearchSpace(module.get());
+
+  EXPECT_THAT(
+      search_space.GenerateConfigs(),
+      AllOf(Not(IsEmpty()),
+            Not(Contains(AllOf(BlockMIs(Ge(128)), BlockNIs(Ge(128)))))));
+}
+
+TEST_F(DotSearchSpaceTest,
+       KeepsLowOccupancyTilesForMemoryBoundProblemWithHardwareDerivedRidge) {
+  // Memory-bound on MI350: tilings with >= 26 result tiles (of 256) are kept.
+  constexpr const char* kModuleText = R"hlo(
+ENTRY e {
+  p0 = bf16[4,6144,1024] parameter(0)
+  p1 = bf16[4,1024,32] parameter(1)
+  ROOT r = f32[4,6144,32] dot(p0, p1),
+    lhs_batch_dims={0}, rhs_batch_dims={0},
+    lhs_contracting_dims={2}, rhs_contracting_dims={1}
+})hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(kModuleText));
+  TritonDotFusionSearchSpace search_space(
+      TestGpuDeviceInfo::AMDMI350DeviceInfo(), GetDot(module.get()));
+
+  EXPECT_THAT(
+      search_space.GenerateConfigs(),
+      AllOf(Contains(AllOf(BlockMIs(Eq(128)), BlockNIs(Eq(32)))),
+            Not(Contains(AllOf(BlockMIs(Ge(1024)), BlockNIs(Eq(32)))))));
+}
+
 TEST_F(DotSearchSpaceTest, ReturnsValidConfigList) {
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
                        GetDefaultDotModule());

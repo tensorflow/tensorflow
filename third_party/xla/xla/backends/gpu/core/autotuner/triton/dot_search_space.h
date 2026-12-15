@@ -91,7 +91,7 @@ class TritonDotFusionSearchSpace {
   // consider while generating the search space.
   struct ConfigWithNotes {
     TritonGemmConfig config;
-    // This config does not have enough tiles for all cores to be occupied.
+    // Too few result tiles to keep the cores this dot can use busy.
     bool not_enough_tiles = false;
 
     std::string ToString() const { return config.ToString(); }
@@ -143,6 +143,9 @@ class TritonDotFusionSearchSpace {
   // where the dot transitions from memory-bound to compute-bound, based on
   // device peak matrix ops and memory bandwidth.
   double GetRidgePoint() const;
+
+  // Arithmetic intensity over the ridge point, clamped to [0, 1].
+  double GetComputeIntensityRatio() const;
 
   // Computes the maximum sensible size of the output tile (block_m, block_n)
   // based on the dot shape and element type, and the available registers on

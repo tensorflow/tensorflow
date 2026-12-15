@@ -320,14 +320,15 @@ double TritonDotFusionSearchSpace::GetRidgePoint() const {
   return operand_bitwidth_ > 0 ? 4800.0 / operand_bitwidth_ : 300.0;
 }
 
+double TritonDotFusionSearchSpace::GetComputeIntensityRatio() const {
+  const double ridge_point = GetRidgePoint();
+  CHECK_GT(ridge_point, 0.0);
+  return std::clamp(GetArithmeticIntensity() / ridge_point, 0.0, 1.0);
+}
+
 int TritonDotFusionSearchSpace::GetDesiredTotalWarps() const {
   constexpr int kSchedulersPerCore = 4;
-  const double arithmetic_intensity = GetArithmeticIntensity();
-  const double ridge_point = GetRidgePoint();
-  const double compute_intensity_ratio =
-      ridge_point > 0.0
-          ? std::clamp(arithmetic_intensity / ridge_point, 0.0, 1.0)
-          : 1.0;
+  const double compute_intensity_ratio = GetComputeIntensityRatio();
 
   // Memory-bound dots benefit from higher warp oversubscription (up to
   // kMaxWarpsPerScheduler) to overlap memory latency, while compute-bound dots
@@ -529,6 +530,10 @@ void TritonDotFusionSearchSpace::AddOutputTilings(
     const ConfigWithNotes& config,
     std::vector<ConfigWithNotes>& updated_configs) const {
   ConfigWithNotes new_config = config;
+  // Roofline: with t busy cores the math dominates the memory traffic only
+  // while t < core_count * arithmetic_intensity / ridge_point.
+  const int64_t min_result_tiles = static_cast<int64_t>(
+      std::ceil(device_description_.core_count() * GetComputeIntensityRatio()));
   for (int m = min_out_tile_.lhs_dim; m <= max_out_tile_.lhs_dim; m *= 2) {
     int min_n = min_out_tile_.rhs_dim;
     int max_n = max_out_tile_.rhs_dim;
@@ -561,8 +566,7 @@ void TritonDotFusionSearchSpace::AddOutputTilings(
     }
     for (int n = min_n; n <= max_n; n *= 2) {
       OutputTile tile = {m, n};
-      new_config.not_enough_tiles =
-          GetNumResultTiles(tile) < device_description_.core_count();
+      new_config.not_enough_tiles = GetNumResultTiles(tile) < min_result_tiles;
       new_config.config.block_m = m;
       new_config.config.block_n = n;
       VLOG(10) << "Adding output tiling: config = " << new_config.ToString();
@@ -677,7 +681,7 @@ void TritonDotFusionSearchSpace::EliminateLowOccupancyConfigs(
   ConfigWithNotes last_config = configs.back();
   auto has_too_few_tiles = [](const ConfigWithNotes& config) {
     if (config.not_enough_tiles) {
-      VLOG(10) << "Skipping due to fewer tiles than cores, config = "
+      VLOG(10) << "Skipping due to too few result tiles, config = "
                << config.ToString();
     }
     return config.not_enough_tiles;
