@@ -138,6 +138,7 @@ cc_library(
     hdrs = ["fusion_pipeline.h"],
     deps = [
         ":conv_fusion_rewriter",
+        ":fusion_wrapper",
         ":hoist_fusion_boundary_bitcasts",
         ":multi_output_fusion",
         ":multi_phase_fusion",

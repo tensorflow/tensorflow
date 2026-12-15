@@ -346,14 +346,14 @@ TEST_F(BlasAlgorithmTest, Algorithm_BF16_BF16_F32) {
   switch (cc.major) {
     case CudaComputeCapabilities::kBlackwell:
       EXPECT_THAT(kernel_names, ::testing::UnorderedElementsAre(
-                                    ::testing::Eq("wrapped_convert"),
-                                    ::testing::Eq("wrapped_convert_1"),
+                                    ::testing::HasSubstr("wrapped_convert"),
+                                    ::testing::HasSubstr("wrapped_convert"),
                                     ::testing::HasSubstr("nvjet")));
       break;
     case CudaComputeCapabilities::kAmpere:
       EXPECT_THAT(kernel_names, ::testing::UnorderedElementsAre(
-                                    ::testing::Eq("wrapped_convert"),
-                                    ::testing::Eq("wrapped_convert_1"),
+                                    ::testing::HasSubstr("wrapped_convert"),
+                                    ::testing::HasSubstr("wrapped_convert"),
                                     ::testing::HasSubstr("gemm_bf16_")));
       break;
     case CudaComputeCapabilities::kHopper:
