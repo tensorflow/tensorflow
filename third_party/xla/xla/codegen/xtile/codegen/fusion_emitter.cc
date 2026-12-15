@@ -1924,28 +1924,69 @@ TensorValue EmitReverse(mlir::ImplicitLocOpBuilder& b,
                                       b.getDenseI64ArrayAttr(non_trivial_dims));
 }
 
-// Returns the integer type to use for the pad bounds mask computation
-// `iota * tile_stride < pad_input_dim_size - tile_offset` of a single
-// dimension. Returns `i32` if all intermediate values are statically known to
-// fit in `i32`, and `i64` otherwise.
-Type GetPadMaskComparisonType(mlir::ImplicitLocOpBuilder& b,
-                              int64_t pad_input_dim_size, int64_t tile_size,
-                              int64_t tile_stride, Value tile_offset) {
+// Returns `i32` if all intermediate values for mask comparisons
+// (`iota * tile_stride`, `tile_offset`, and `dim_size - tile_offset`) are
+// statically known to fit in `i32`, and `i64` otherwise.
+Type GetMaskComparisonType(mlir::ImplicitLocOpBuilder& b, int64_t dim_size,
+                           int64_t tile_size, int64_t tile_stride,
+                           Value tile_offset) {
   std::optional<Interval> offset_range = GetRange(tile_offset);
   if (!offset_range.has_value() || !offset_range->IsFeasible()) {
     return b.getI64Type();
   }
   constexpr Interval kI32Range{std::numeric_limits<int32_t>::min(),
                                std::numeric_limits<int32_t>::max()};
-  Interval input_dim_range{pad_input_dim_size, pad_input_dim_size};
+  Interval dim_range{dim_size, dim_size};
   Interval scaled_iota_range{0, tile_stride * (tile_size - 1)};
-  if (kI32Range.Contains(input_dim_range) &&
-      kI32Range.Contains(*offset_range) &&
-      kI32Range.Contains(input_dim_range - *offset_range) &&
+  if (kI32Range.Contains(dim_range) && kI32Range.Contains(*offset_range) &&
+      kI32Range.Contains(dim_range - *offset_range) &&
       kI32Range.Contains(scaled_iota_range)) {
     return b.getI32Type();
   }
   return b.getI64Type();
+}
+
+TensorValue EmitDimBoundsMask(ImplicitLocOpBuilder& b, int64_t dim_size,
+                              int64_t tile_size, int64_t tile_stride,
+                              Value tile_offset, bool check_low,
+                              bool check_high) {
+  if (!check_low && !check_high) {
+    return TensorValue{};
+  }
+  Type int_type =
+      GetMaskComparisonType(b, dim_size, tile_size, tile_stride, tile_offset);
+  TensorValue range =
+      mlir::cast<TensorValue>(Cast(b, Iota(b, tile_size), int_type));
+  if (tile_stride != 1) {
+    range = mlir::cast<TensorValue>(
+        arith::MulIOp::create(
+            b, range, CreateConst(b, int_type, tile_stride, {tile_size}))
+            .getResult());
+  }
+
+  Value offset_int = Cast(b, tile_offset, int_type);
+  auto emit_bound_check = [&](int64_t bound, arith::CmpIPredicate predicate) {
+    Value threshold =
+        arith::SubIOp::create(b, CreateConst(b, int_type, bound), offset_int);
+    TensorValue splat = xtile::Splat(b, threshold, {tile_size});
+    return mlir::cast<TensorValue>(
+        arith::CmpIOp::create(b, predicate, range, splat).getResult());
+  };
+
+  TensorValue dim_mask;
+  if (check_low) {
+    dim_mask = emit_bound_check(0, arith::CmpIPredicate::sge);
+  }
+  if (check_high) {
+    TensorValue high_cmp =
+        emit_bound_check(dim_size, arith::CmpIPredicate::slt);
+    dim_mask =
+        dim_mask
+            ? mlir::cast<TensorValue>(
+                  stablehlo::AndOp::create(b, dim_mask, high_cmp).getResult())
+            : high_cmp;
+  }
+  return dim_mask;
 }
 
 absl::StatusOr<TensorValue> EmitPad(EmitterContext& emitter_ctx,
@@ -1986,30 +2027,11 @@ absl::StatusOr<TensorValue> EmitPad(EmitterContext& emitter_ctx,
       continue;
     }
 
-    Type int_type = GetPadMaskComparisonType(b, pad_input_dim_size, tile_size,
-                                             tile_stride, tile_offset);
-
-    // LHS for the compare is a 1D iota (scaled by the tile stride).
-    TensorValue range =
-        mlir::cast<TensorValue>(Cast(b, Iota(b, tile_size), int_type));
-    if (tile_stride != 1) {
-      range = mlir::cast<TensorValue>(
-          arith::MulIOp::create(
-              b, range, CreateConst(b, int_type, tile_stride, {tile_size}))
-              .getResult());
-    }
-
-    // Compare in 1D against splat(pad_input_dim_size - tile_offset), then
-    // broadcast the i1 mask to the output tile shape.
-    Value tile_offset_int = Cast(b, tile_offset, int_type);
-    Value threshold = arith::SubIOp::create(
-        b, CreateConst(b, int_type, pad_input_dim_size), tile_offset_int);
-    TensorValue threshold_splat = xtile::Splat(b, threshold, {tile_size});
-    Value cmp_1d = arith::CmpIOp::create(b, arith::CmpIPredicate::slt, range,
-                                         threshold_splat);
-    TensorValue cmp =
-        xtile::BroadcastInDims(b, mlir::cast<TensorValue>(cmp_1d), tile_sizes,
-                               {static_cast<int64_t>(dim_index)});
+    TensorValue cmp_1d = EmitDimBoundsMask(
+        b, pad_input_dim_size, tile_size, tile_stride, tile_offset,
+        /*check_low=*/false, /*check_high=*/true);
+    TensorValue cmp = xtile::BroadcastInDims(b, cmp_1d, tile_sizes,
+                                             {static_cast<int64_t>(dim_index)});
     mask = mask ? stablehlo::AndOp::create(b, mask, cmp) : cmp;
   }
   if (!mask) {
@@ -2024,6 +2046,75 @@ absl::StatusOr<TensorValue> EmitPad(EmitterContext& emitter_ctx,
                               emitter_ctx.TiledHloToTensorValue(*tiled_operand),
                               pad_value_splat)
           .getResult());
+}
+
+// Emits a 1D mask of size `tile_size` for a single dimension of
+// `dynamic-update-slice`, or a null TensorValue if no masking is needed.
+TensorValue EmitDynamicUpdateSliceDimMask(
+    ImplicitLocOpBuilder& b, int64_t base_dim_size, int64_t update_dim_size,
+    int64_t tile_size, Value update_offset, int64_t tile_stride) {
+  // Full-dimension update: start index is clamped to 0, so the update covers
+  // the entire dimension.
+  if (update_dim_size == base_dim_size) {
+    return TensorValue{};
+  }
+  bool needs_low_check = true;
+  bool needs_high_check = true;
+  if (std::optional<Interval> offset_range = GetRange(update_offset);
+      offset_range.has_value() && offset_range->IsFeasible()) {
+    Interval index_range =
+        *offset_range +
+        Interval{0, tile_size - 1} * Interval{tile_stride, tile_stride};
+    needs_low_check = index_range.lower < 0;
+    needs_high_check = index_range.upper >= update_dim_size;
+    if (!needs_low_check && !needs_high_check) {
+      return TensorValue{};
+    }
+  }
+  return EmitDimBoundsMask(b, update_dim_size, tile_size, tile_stride,
+                           update_offset, needs_low_check, needs_high_check);
+}
+
+absl::StatusOr<TensorValue> EmitDynamicUpdateSlice(
+    EmitterContext& emitter_ctx, const gpu::TiledHloInstruction& tiled_dus) {
+  const auto* dus =
+      xla::Cast<HloDynamicUpdateSliceInstruction>(tiled_dus.hlo());
+  const gpu::TiledHloInstruction& tiled_base = *tiled_dus.operand(0);
+  const gpu::TiledHloInstruction& tiled_update = *tiled_dus.operand(1);
+
+  ABSL_ASSIGN_OR_RETURN(SmallVector<int64_t> tile_sizes,
+                   tiled_dus.tile().GetStaticTileSizes());
+  ABSL_ASSIGN_OR_RETURN(TileInfo update_tile_info,
+                   TileInfo::Construct(emitter_ctx, tiled_update));
+
+  ImplicitLocOpBuilder& b = emitter_ctx.b();
+  absl::Span<const int64_t> base_shape = dus->operand(0)->shape().dimensions();
+  absl::Span<const int64_t> update_shape = dus->update()->shape().dimensions();
+
+  Value mask;
+  for (auto [dim_index, values] : llvm::enumerate(llvm::zip(
+           base_shape, update_shape, tile_sizes, update_tile_info.offsets(),
+           update_tile_info.tile_strides()))) {
+    auto [base_dim_size, update_dim_size, tile_size, update_offset,
+          tile_stride] = values;
+    TensorValue dim_mask =
+        EmitDynamicUpdateSliceDimMask(b, base_dim_size, update_dim_size,
+                                      tile_size, update_offset, tile_stride);
+    if (!dim_mask) {
+      continue;
+    }
+    TensorValue dim_mask_nd = xtile::BroadcastInDims(
+        b, dim_mask, tile_sizes, {static_cast<int64_t>(dim_index)});
+    mask = mask ? stablehlo::AndOp::create(b, mask, dim_mask_nd) : dim_mask_nd;
+  }
+
+  TensorValue update_tile = emitter_ctx.TiledHloToTensorValue(tiled_update);
+  if (!mask) {
+    return update_tile;
+  }
+  TensorValue base_tile = emitter_ctx.TiledHloToTensorValue(tiled_base);
+  return mlir::cast<TensorValue>(
+      arith::SelectOp::create(b, mask, update_tile, base_tile).getResult());
 }
 
 absl::StatusOr<TensorValue> EmitBitcast(
@@ -2732,6 +2823,9 @@ EmitTiledHloInstructionImpl(EmitterContext& emitter_ctx,
     }
     case HloOpcode::kDynamicSlice: {
       return emitter_ctx.TiledHloToTensorValue(*tiled_hlo.operand(0));
+    }
+    case HloOpcode::kDynamicUpdateSlice: {
+      return EmitDynamicUpdateSlice(emitter_ctx, tiled_hlo);
     }
     case HloOpcode::kIota: {
       return EmitIota(emitter_ctx, tiled_hlo);

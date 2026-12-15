@@ -119,6 +119,7 @@ CodegenDecision IsTritonSupportedDataTypeForOpcode(
       case HloOpcode::kConstant:
       case HloOpcode::kCopy:
       case HloOpcode::kDynamicSlice:
+      case HloOpcode::kDynamicUpdateSlice:
       case HloOpcode::kPad:
       case HloOpcode::kParameter:
       case HloOpcode::kReshape:
@@ -874,8 +875,8 @@ CodegenDecision IsTritonSupportedConcatenate(
   return CodegenDecision::Allow();
 }
 
-CodegenDecision IsTritonSupportedDynamicSlice(
-    const HloDynamicSliceInstruction& instr) {
+CodegenDecision IsTritonSupportedDynamicIndex(
+    const HloDynamicIndexInstruction& instr) {
   for (const HloInstruction* index_operand : instr.index_operands()) {
     switch (index_operand->shape().element_type()) {
       case S8:
@@ -889,8 +890,8 @@ CodegenDecision IsTritonSupportedDynamicSlice(
         break;  // supported
       default:
         return CodegenDecision::Forbid(
-            "Dynamic slice is only supported with S8, S16, S32, S64, U8, U16, "
-            "U32, or U64 offsets.");
+            "Dynamic slice/update-slice is only supported with S8, S16, S32, "
+            "S64, U8, U16, U32, or U64 offsets.");
     }
   }
   return CodegenDecision(instr.shape().element_type() != S4,
@@ -1005,8 +1006,9 @@ CodegenDecision IsTritonSupportedInstructionImpl(
     case HloOpcode::kParameter:
       return CodegenDecision::Allow();
     case HloOpcode::kDynamicSlice:
-      return IsTritonSupportedDynamicSlice(
-          *Cast<HloDynamicSliceInstruction>(&instr));
+    case HloOpcode::kDynamicUpdateSlice:
+      return IsTritonSupportedDynamicIndex(
+          *Cast<HloDynamicIndexInstruction>(&instr));
     case HloOpcode::kBitcast:
       if (ShapeUtil::ElementsIn(instr.operand(0)->shape()) !=
           ShapeUtil::ElementsIn(instr.shape())) {
@@ -1081,7 +1083,6 @@ bool IsTritonUnsupportedOpcode(HloOpcode opcode) {
   switch (opcode) {
     case HloOpcode::kDotGeneral:
     case HloOpcode::kDynamicReshape:
-    case HloOpcode::kDynamicUpdateSlice:
     case HloOpcode::kExp2:
     case HloOpcode::kGather:
     case HloOpcode::kLog2:
@@ -1144,6 +1145,15 @@ CodegenDecision IsTritonSupportedInstructionForFusion(
     return CodegenDecision::Forbid(
         "Shift ops are temporarily disallowed during Triton fusion due to "
         "PriorityFusion compile-time regressions.");
+  }
+  // TODO(b/538565333): Remove this filter once PriorityFusion handles
+  // dynamic-update-slice fusions without regressing existing schedules/compile
+  // time. DynamicUpdateSlice remains supported by
+  // `IsTritonSupportedInstruction` so block-level autotuning can evaluate
+  // fusions containing it.
+  if (instr.opcode() == HloOpcode::kDynamicUpdateSlice) {
+    return CodegenDecision::Forbid(
+        "DynamicUpdateSlice is temporarily disallowed during Triton fusion.");
   }
   return IsTritonSupportedInstruction(instr, gpu_version);
 }

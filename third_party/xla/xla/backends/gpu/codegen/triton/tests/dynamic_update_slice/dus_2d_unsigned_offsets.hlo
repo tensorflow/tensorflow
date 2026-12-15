@@ -1,0 +1,24 @@
+// RUN: triton_test_correctness %s
+
+fusion {
+  p0 = f32[19,37] parameter(0)
+  p1 = f32[5,13] parameter(1)
+  off0 = u32[] parameter(2)
+  off1 = u32[] parameter(3)
+  ROOT r = f32[19,37] dynamic-update-slice(p0, p1, off0, off1)
+}
+
+ENTRY main {
+  p0 = f32[19,37] parameter(0)
+  p1 = f32[5,13] parameter(1)
+  // Exceeds INT32_MAX (clamps to 19 - 5 = 14); signed clamping would wrongly clamp to 0.
+  off0 = u32[] constant(3000000000)
+  // In-bounds offset straddling the dim-1 tile boundary at 16.
+  off1 = u32[] constant(10)
+  ROOT fusion = f32[19,37] fusion(p0, p1, off0, off1),
+    kind=kCustom, calls=fusion,
+    backend_config={"fusion_backend_config":{"kind":"__triton",
+      "block_level_fusion_config":{
+        "output_tiles":[{"sizes":["8","16"]}],
+        "num_warps":1,"num_ctas":1,"num_stages":1}}}
+}

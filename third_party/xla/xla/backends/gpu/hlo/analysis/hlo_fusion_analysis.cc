@@ -207,10 +207,7 @@ HloFusionAnalysis::EmitterFusionKind GetEmitterFusionKind(
     return HloFusionAnalysis::EmitterFusionKind::kCustomFusion;
   }
 
-  if (fusion_backend_config.kind() == kTritonFusionKind ||
-      fusion_backend_config.kind() == kTritonGemmFusionKind ||
-      fusion_backend_config.kind() == kTritonNestedGemmFusionKind ||
-      fusion_backend_config.kind() == kTritonCollectiveFusionKind) {
+  if (IsTritonFusionKind(fusion_backend_config.kind())) {
     return HloFusionAnalysis::EmitterFusionKind::kTriton;
   }
 
@@ -329,6 +326,21 @@ bool IsGpuFusionKind(const HloInstruction& hlo, absl::string_view kind) {
     return false;
   }
   return gpu_config->fusion_backend_config().kind() == kind;
+}
+
+bool IsTritonFusionKind(absl::string_view kind) {
+  return kind == kTritonFusionKind || kind == kTritonGemmFusionKind ||
+         kind == kTritonNestedGemmFusionKind ||
+         kind == kTritonCollectiveFusionKind;
+}
+
+bool IsAnyTritonFusion(const HloInstruction& hlo) {
+  if (!hlo.IsCustomFusion()) {
+    return false;
+  }
+  auto gpu_config = hlo.backend_config<GpuBackendConfig>();
+  return gpu_config.ok() &&
+         IsTritonFusionKind(gpu_config->fusion_backend_config().kind());
 }
 
 HloFusionAnalysis::HloFusionAnalysis(

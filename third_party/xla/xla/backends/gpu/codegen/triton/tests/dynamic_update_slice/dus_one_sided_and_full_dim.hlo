@@ -1,0 +1,37 @@
+// RUN: fusion_to_triton %s | FileCheck %s
+// RUN: triton_test_correctness %s
+
+fusion {
+  p0 = f32[64,64,16] parameter(0)
+  p1 = f32[32,32,16] parameter(1)
+  // Dim 0: slice [32:40] with off0 in [0, 32] has update_offset in [0, 32]
+  // and index_range in [0, 39] (needs_high_check only).
+  // Dim 1: slice [0:8] with off1 in [0, 32] has update_offset in [-32, 0]
+  // and index_range in [-32, 7] (needs_low_check only).
+  // Dim 2: full-dimension update (16 == 16), no mask.
+  off0 = s32[] parameter(2)
+  off1 = s32[] parameter(3)
+  off2 = s32[] parameter(4)
+  dus = f32[64,64,16] dynamic-update-slice(p0, p1, off0, off1, off2)
+  ROOT slice = f32[8,8,16] slice(dus), slice={[32:40], [0:8], [0:16]}
+}
+// CHECK-LABEL: xtile.entry_func @triton_fn(
+// CHECK-DAG:     arith.cmpi slt, %{{.*}}, %{{.*}} : tensor<8xi32>
+// CHECK-DAG:     arith.cmpi sge, %{{.*}}, %{{.*}} : tensor<8xi32>
+// CHECK:         arith.andi
+// CHECK:         arith.select %{{.*}}, %{{.*}}, %{{.*}} : tensor<8x8x16xi1>, tensor<8x8x16xf32>
+// CHECK:         xtile.return
+
+ENTRY main {
+  p0 = f32[64,64,16] parameter(0)
+  p1 = f32[32,32,16] parameter(1)
+  off0 = s32[] parameter(2)
+  off1 = s32[] parameter(3)
+  off2 = s32[] parameter(4)
+  ROOT fusion = f32[8,8,16] fusion(p0, p1, off0, off1, off2),
+    kind=kCustom, calls=fusion,
+    backend_config={"fusion_backend_config":{"kind":"__triton",
+      "block_level_fusion_config":{
+        "output_tiles":[{"sizes":["8","8","16"]}],
+        "num_warps":1,"num_ctas":1,"num_stages":1}}}
+}

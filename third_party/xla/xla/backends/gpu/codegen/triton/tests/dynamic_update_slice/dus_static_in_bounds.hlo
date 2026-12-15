@@ -1,0 +1,27 @@
+// RUN: fusion_to_triton %s | FileCheck %s
+// RUN: triton_test_correctness %s
+
+fusion {
+  p0 = f32[64] parameter(0)
+  p1 = f32[48] parameter(1)
+  off = s32[] parameter(2)
+  // `off` clamps to [0, 16]; slice [20:28] has update index range [4, 27],
+  // which is statically within [0, 48), so the mask and select are elided.
+  dus = f32[64] dynamic-update-slice(p0, p1, off)
+  ROOT slice = f32[8] slice(dus), slice={[20:28]}
+}
+// CHECK-LABEL: xtile.entry_func @triton_fn(
+// CHECK-NOT:     arith.select
+// CHECK:         xtile.insert
+// CHECK:         xtile.return
+
+ENTRY main {
+  p0 = f32[64] parameter(0)
+  p1 = f32[48] parameter(1)
+  off = s32[] parameter(2)
+  ROOT fusion = f32[8] fusion(p0, p1, off), kind=kCustom, calls=fusion,
+    backend_config={"fusion_backend_config":{"kind":"__triton",
+      "block_level_fusion_config":{
+        "output_tiles":[{"sizes":["8"]}],
+        "num_warps":1,"num_ctas":1,"num_stages":1}}}
+}

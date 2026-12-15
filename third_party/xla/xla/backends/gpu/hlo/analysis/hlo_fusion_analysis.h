@@ -83,6 +83,13 @@ inline constexpr absl::string_view kPhasedBlockClusterFusionKind =
 // given one.
 bool IsGpuFusionKind(const HloInstruction& hlo, absl::string_view kind);
 
+// Returns true if `kind` is one of the Triton fusion backend config kinds.
+bool IsTritonFusionKind(absl::string_view kind);
+
+// Returns true if `hlo` is a custom fusion with any Triton fusion backend
+// config kind.
+bool IsAnyTritonFusion(const HloInstruction& hlo);
+
 // Returns true for the ragged-dot fusions that GemmRewriter emits for the
 // Triton XTile backend: a kCustom fusion carrying the generic Triton fusion
 // kind whose computation contains a kRaggedDot.  Such fusions have a fixed

@@ -163,6 +163,15 @@ std::optional<bool> FusionCanShareBufferHint(
   if (non_bitcast_root->opcode() == HloOpcode::kBitcast) {
     non_bitcast_root = non_bitcast_root->operand(0);
   }
+  const bool is_triton_fusion = analysis.emitter_fusion_kind() ==
+                                HloFusionAnalysis::EmitterFusionKind::kTriton;
+  // Triton fusions emit dynamic-update-slice out-of-place across CTAs and
+  // annotate distinct kernel arguments with `noalias`. Sharing the base and
+  // output buffers would introduce LLVM `noalias` UB and cross-CTA races.
+  if (is_triton_fusion &&
+      non_bitcast_root->opcode() == HloOpcode::kDynamicUpdateSlice) {
+    return false;
+  }
   std::queue<std::pair<HloInstruction*, bool>> q;
   absl::flat_hash_set<HloInstruction*> non_ds_visited;
   absl::flat_hash_set<HloInstruction*> ds_visited;
@@ -191,6 +200,9 @@ std::optional<bool> FusionCanShareBufferHint(
       continue;
     }
     for (HloInstruction* hlo : hlo_operand->users()) {
+      if (is_triton_fusion && hlo->opcode() == HloOpcode::kDynamicUpdateSlice) {
+        return false;
+      }
       // For scatter, we can share the buffer if the path goes through one of
       // the scatter inputs.
       if (!from_ds && hlo == non_bitcast_root &&
@@ -371,11 +383,12 @@ GpuAliasInfo::GetNonDefaultInPlaceInputOutputPairs(
     const HloInstruction* user) const {
   if (user->IsCustomFusion() &&
       (IsGpuFusionKind(*user, kPhasedBlockClusterFusionKind) ||
-       IsGpuFusionKind(*user, kThreadBlockSpecializedFusionKind))) {
-    // ThreadBlockSpecializedFusion lowers nested sub-kernels out-of-place
-    // (never via in-place DUS or scatter emitters). Return empty so AliasInfo
-    // does not infer must-aliases from nested dynamic-update-slice sub-kernels,
-    // which would alias buffers across phases or concurrently executing CTAs.
+       IsGpuFusionKind(*user, kThreadBlockSpecializedFusionKind) ||
+       IsAnyTritonFusion(*user))) {
+    // These custom fusion kinds lower nested sub-kernels / DUS out-of-place.
+    // Return empty so AliasInfo does not infer must-aliases from
+    // dynamic-update-slice, which would alias buffers across phases or
+    // concurrently executing CTAs.
     return std::vector<std::pair<HloOperandIndex, ShapeIndex>>{};
   }
   return std::nullopt;

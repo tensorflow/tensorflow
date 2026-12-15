@@ -1,0 +1,36 @@
+// RUN: fusion_to_triton %s | FileCheck %s
+// RUN: triton_test_correctness %s --abs_error_bound=1e-5 --rel_error_bound=1e-5
+
+add_reducer {
+  a = f32[] parameter(0)
+  b = f32[] parameter(1)
+  ROOT sum = f32[] add(a, b)
+}
+
+fusion {
+  p0 = f32[8,40] parameter(0)
+  p1 = f32[3,12] parameter(1)
+  c1 = f32[] constant(1.0)
+  b1 = f32[3,12] broadcast(c1), dimensions={}
+  upd = f32[3,12] add(p1, b1)
+  off0 = s32[] parameter(2)
+  off1 = s32[] parameter(3)
+  dus = f32[8,40] dynamic-update-slice(p0, upd, off0, off1)
+  zero = f32[] constant(0.0)
+  ROOT red = f32[8] reduce(dus, zero), dimensions={1}, to_apply=add_reducer
+}
+// CHECK-LABEL: xtile.entry_func @triton_fn
+// CHECK:         arith.select
+// CHECK:         tt.reduce
+
+ENTRY main {
+  p0 = f32[8,40] parameter(0)
+  p1 = f32[3,12] parameter(1)
+  off0 = s32[] parameter(2)
+  off1 = s32[] parameter(3)
+  ROOT fusion = f32[8] fusion(p0, p1, off0, off1), kind=kCustom, calls=fusion,
+    backend_config={"fusion_backend_config":{"kind":"__triton",
+      "block_level_fusion_config":{
+        "output_tiles":[{"sizes":["4"]}],
+        "num_warps":1,"num_ctas":1,"num_stages":1}}}
+}
