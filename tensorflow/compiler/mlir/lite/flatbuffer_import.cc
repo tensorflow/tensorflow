@@ -19,12 +19,15 @@ limitations under the License.
 #include <cassert>
 #include <cctype>
 #include <climits>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <set>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -38,11 +41,14 @@ limitations under the License.
 #include "absl/strings/str_join.h"
 #include "absl/strings/str_split.h"
 #include "absl/strings/string_view.h"
+#include "flatbuffers/base.h"  // from @flatbuffers
+#include "flatbuffers/verifier.h"  // from @flatbuffers
 #include "llvm/ADT/APFloat.h"
 #include "llvm/ADT/APInt.h"
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/ADT/StringRef.h"
@@ -84,7 +90,6 @@ limitations under the License.
 #include "tensorflow/compiler/mlir/lite/experimental/remat/metadata_util.h"
 #include "tensorflow/compiler/mlir/lite/flatbuffer_operator.h"
 #include "tensorflow/compiler/mlir/lite/ir/tfl_ops.h"
-#include "tensorflow/compiler/mlir/lite/offset_buffer.h"
 #include "tensorflow/compiler/mlir/lite/quantization/common/quantization_lib/quantization_traits.h"
 #include "tensorflow/compiler/mlir/lite/quantization/ir/QuantOps.h"
 #include "tensorflow/compiler/mlir/lite/schema/mutable/debug_metadata_generated.h"
@@ -109,7 +114,6 @@ limitations under the License.
 #include "tensorflow/core/framework/tensor.pb.h"
 #include "tensorflow/core/framework/tensor_shape.pb.h"
 #include "tensorflow/core/framework/types.pb.h"
-#include "tensorflow/core/platform/errors.h"
 
 using absl::Status;
 using absl::StatusOr;
@@ -128,7 +132,6 @@ using mlir::func::FuncOp;
 using tflite::OperatorT;
 using tflite::TensorT;
 
-namespace errors = tensorflow::errors;
 namespace tfl = mlir::TFL;
 
 namespace {
@@ -137,7 +140,110 @@ constexpr char kScatterRegionFuncName[] = "update_computation_func_name";
 
 using ::mlir::tf_saved_model::kTfSavedModelExportedNamesAttr;
 using ::mlir::tf_saved_model::kTfSavedModelIndexPathAttr;
-using ::tflite::IsValidBufferOffset;
+
+// Offsets 0 (unset) and 1 (exporter sentinel) denote inline data; any uint64_t
+// offset > 1 references an external slice in the model allocation. Checking in
+// uint64_t avoids signed narrowing of values >= 2^63.
+bool HasExternalBufferOffset(uint64_t offset) { return offset > 1; }
+
+template <typename IndexT, typename ContainerT>
+bool IsValidIndex(IndexT index, const ContainerT& container) {
+  if constexpr (std::is_signed_v<IndexT>) {
+    if (index < 0) return false;
+  }
+  return static_cast<uint64_t>(index) < static_cast<uint64_t>(container.size());
+}
+
+// Returns the static element count of `type`, or std::nullopt if `type` is
+// dynamically shaped or its element count overflows int64_t.
+std::optional<int64_t> GetStaticElementCount(mlir::ShapedType type) {
+  if (!type.hasStaticShape()) return std::nullopt;
+  return type.tryGetNumElements();
+}
+
+// Returns a validated slice [offset, offset + size) within the model's
+// underlying allocation.
+StatusOr<llvm::ArrayRef<uint8_t>> GetExternalBufferSlice(
+    const std::unique_ptr<tfl::FlatBufferModelAbslError>& model_ptr,
+    uint64_t offset, uint64_t size) {
+  if (model_ptr == nullptr || model_ptr->allocation() == nullptr ||
+      model_ptr->allocation()->base() == nullptr) {
+    return absl::InvalidArgumentError(
+        "Missing model allocation for external buffer.");
+  }
+  const uint64_t total_bytes =
+      static_cast<uint64_t>(model_ptr->allocation()->bytes());
+  if (offset > total_bytes || size > total_bytes - offset ||
+      size > std::numeric_limits<size_t>::max()) {
+    return absl::InvalidArgumentError(
+        absl::StrCat("External buffer offset ", offset, " and size ", size,
+                     " exceed allocation size ", total_bytes));
+  }
+  if (size == 0) {
+    return llvm::ArrayRef<uint8_t>();
+  }
+  const uint8_t* file_begin_ptr =
+      reinterpret_cast<const uint8_t*>(model_ptr->allocation()->base());
+  return llvm::ArrayRef<uint8_t>(file_begin_ptr + offset,
+                                 static_cast<size_t>(size));
+}
+
+// Returns the byte slice for `buffers[buffer_index]`, validating both the
+// buffer table index and any external offset/size range.
+StatusOr<llvm::ArrayRef<uint8_t>> GetBufferSlice(
+    const std::vector<std::unique_ptr<tflite::BufferT>>& buffers,
+    uint32_t buffer_index,
+    const std::unique_ptr<tfl::FlatBufferModelAbslError>& model_ptr) {
+  if (!IsValidIndex(buffer_index, buffers)) {
+    return absl::InvalidArgumentError(
+        absl::StrCat("Invalid buffer index: ", buffer_index));
+  }
+  const tflite::BufferT& buffer = *buffers[buffer_index];
+  if (HasExternalBufferOffset(buffer.offset)) {
+    return GetExternalBufferSlice(model_ptr, buffer.offset, buffer.size);
+  }
+  return llvm::ArrayRef<uint8_t>(buffer.data);
+}
+
+// Validates the TFLite dynamic string tensor buffer layout:
+//   [0..3]: int32 num_strings (>= 0)
+//   [4..(num_strings+2)*4 - 1]: (num_strings + 1) non-decreasing int32 offsets
+//                               within [0, buffer.size()]
+Status ValidateStringTensorBuffer(llvm::ArrayRef<uint8_t> buffer) {
+  if (buffer.size() < sizeof(int32_t)) {
+    return absl::InvalidArgumentError(
+        "String tensor buffer is smaller than header size.");
+  }
+  int32_t num_strings = 0;
+  std::memcpy(&num_strings, buffer.data(), sizeof(int32_t));
+  if (num_strings < 0) {
+    return absl::InvalidArgumentError(
+        absl::StrCat("Negative string count in tensor buffer: ", num_strings));
+  }
+  if (num_strings == 0) {
+    return absl::OkStatus();
+  }
+  const uint64_t header_bytes =
+      (static_cast<uint64_t>(num_strings) + 2) * sizeof(int32_t);
+  if (header_bytes > buffer.size()) {
+    return absl::InvalidArgumentError(
+        "String tensor buffer header exceeds buffer size.");
+  }
+  int32_t prev_offset = 0;
+  for (uint64_t i = 0; i <= static_cast<uint64_t>(num_strings); ++i) {
+    int32_t cur_offset = 0;
+    std::memcpy(&cur_offset,
+                buffer.data() + static_cast<size_t>(i + 1) * sizeof(int32_t),
+                sizeof(int32_t));
+    if (cur_offset < 0 || static_cast<uint64_t>(cur_offset) > buffer.size() ||
+        (i > 0 && cur_offset < prev_offset)) {
+      return absl::InvalidArgumentError(
+          "Invalid string offset in tensor buffer.");
+    }
+    prev_offset = cur_offset;
+  }
+  return absl::OkStatus();
+}
 
 struct DebugMetadata {
   // Debug metadata locations.
@@ -229,6 +335,11 @@ StatusOr<mlir::Location> BuildLocation(
       auto file_line_col_loc =
           static_cast<const debug_metadata::FileLineColLoc*>(
               location.location());
+      if (file_line_col_loc == nullptr ||
+          file_line_col_loc->filename() == nullptr) {
+        return absl::InternalError(
+            "Invalid/corrupt DebugMetadata, missing FileLineColLoc filename");
+      }
       return mlir::FileLineColLoc::get(
           builder.getContext(),
           builder.getStringAttr(file_line_col_loc->filename()->string_view()),
@@ -238,7 +349,8 @@ StatusOr<mlir::Location> BuildLocation(
     case debug_metadata::LocationType_CallSiteLoc: {
       auto callsite_loc =
           static_cast<const debug_metadata::CallSiteLoc*>(location.location());
-      if (!attribute_location_idx_map.contains(callsite_loc->callee_index()) ||
+      if (callsite_loc == nullptr ||
+          !attribute_location_idx_map.contains(callsite_loc->callee_index()) ||
           !attribute_location_idx_map.contains(callsite_loc->caller_index())) {
         return absl::InternalError(
             "Invalid/corrupt DebugMetadata, expected invariant broken (callee "
@@ -254,10 +366,11 @@ StatusOr<mlir::Location> BuildLocation(
     case debug_metadata::LocationType_NameLoc: {
       auto name_loc =
           static_cast<const debug_metadata::NameLoc*>(location.location());
-      if (!attribute_location_idx_map.contains(name_loc->child_index())) {
+      if (name_loc == nullptr || name_loc->name() == nullptr ||
+          !attribute_location_idx_map.contains(name_loc->child_index())) {
         return absl::InternalError(
             "Invalid/corrupt DebugMetadata, expected invariant broken (child "
-            "index of a NameLoc is not valid)");
+            "index or name of a NameLoc is not valid)");
       }
       return mlir::NameLoc::get(
           builder.getStringAttr(name_loc->name()->string_view()),
@@ -268,20 +381,26 @@ StatusOr<mlir::Location> BuildLocation(
     case debug_metadata::LocationType_FusedLoc: {
       auto fused_loc =
           static_cast<const debug_metadata::FusedLoc*>(location.location());
+      if (fused_loc == nullptr) {
+        return absl::InternalError(
+            "Invalid/corrupt DebugMetadata, missing FusedLoc payload");
+      }
       auto fused_location_indexes = fused_loc->location_indexes();
       std::vector<mlir::Location> fused_locations;
-      fused_locations.reserve(fused_location_indexes->size());
-      for (int fused_loc_idx = 0;
-           fused_loc_idx < fused_location_indexes->size(); ++fused_loc_idx) {
-        if (!attribute_location_idx_map.contains(
-                fused_location_indexes->Get(fused_loc_idx))) {
-          return absl::InternalError(
-              "Invalid/corrupt DebugMetadata, expected invariant broken "
-              "(location index of a FusedLoc is not valid)");
+      if (fused_location_indexes != nullptr) {
+        fused_locations.reserve(fused_location_indexes->size());
+        for (flatbuffers::uoffset_t fused_loc_idx = 0;
+             fused_loc_idx < fused_location_indexes->size(); ++fused_loc_idx) {
+          if (!attribute_location_idx_map.contains(
+                  fused_location_indexes->Get(fused_loc_idx))) {
+            return absl::InternalError(
+                "Invalid/corrupt DebugMetadata, expected invariant broken "
+                "(location index of a FusedLoc is not valid)");
+          }
+          fused_locations.push_back(
+              debug_metadata_locations[attribute_location_idx_map.at(
+                  fused_location_indexes->Get(fused_loc_idx))]);
         }
-        fused_locations.push_back(
-            debug_metadata_locations[attribute_location_idx_map.at(
-                fused_location_indexes->Get(fused_loc_idx))]);
       }
       return mlir::FusedLoc::get(
           fused_locations, mlir::StringAttr::get(builder.getContext(), ""),
@@ -300,52 +419,80 @@ Status ParseAndBuildLocation(
     Builder builder,
     const debug_metadata::ConversionDebugMetadata* conversion_debug_metadata,
     DebugMetadata& debug_metadata_var) {
+  if (conversion_debug_metadata == nullptr) {
+    return absl::InternalError(
+        "Invalid/corrupt DebugMetadata, missing ConversionDebugMetadata");
+  }
   auto attribute_types = conversion_debug_metadata->attributes_type();
   auto attributes = conversion_debug_metadata->attributes();
+  if ((attribute_types == nullptr) != (attributes == nullptr) ||
+      (attribute_types != nullptr &&
+       attribute_types->size() != attributes->size())) {
+    return absl::InternalError(
+        "Invalid/corrupt DebugMetadata, mismatched attributes vectors");
+  }
 
   auto& debug_metadata_locations = debug_metadata_var.debug_metadata_locations;
-  debug_metadata_locations.reserve(attribute_types->size());
-
   // Map index in the attribute_vector to the index in the data structure we
   // are building: DebugMetadata::debug_metadata_locations.
   absl::flat_hash_map<unsigned int, unsigned int> attribute_location_idx_map;
 
-  for (int i = 0; i < attribute_types->size(); ++i) {
-    if (attribute_types->Get(i) == debug_metadata::Attribute_Location) {
-      auto location =
-          static_cast<const debug_metadata::Location*>(attributes->Get(i));
-      TF_ASSIGN_OR_RETURN(
-          auto mlir_location,
-          BuildLocation(builder, *location, debug_metadata_locations,
-                        attribute_location_idx_map));
-      debug_metadata_locations.push_back(mlir_location);
+  if (attribute_types != nullptr) {
+    debug_metadata_locations.reserve(attribute_types->size());
+    for (flatbuffers::uoffset_t i = 0; i < attribute_types->size(); ++i) {
+      if (attribute_types->Get(i) == debug_metadata::Attribute_Location) {
+        auto location =
+            static_cast<const debug_metadata::Location*>(attributes->Get(i));
+        if (location == nullptr) {
+          return absl::InternalError(
+              "Invalid/corrupt DebugMetadata, null Location attribute");
+        }
+        TF_ASSIGN_OR_RETURN(
+            auto mlir_location,
+            BuildLocation(builder, *location, debug_metadata_locations,
+                          attribute_location_idx_map));
+        debug_metadata_locations.push_back(mlir_location);
 
-      // Create index mapping.
-      attribute_location_idx_map[i] = debug_metadata_locations.size() - 1;
+        // Create index mapping.
+        attribute_location_idx_map[i] = debug_metadata_locations.size() - 1;
+      }
     }
   }
 
   // Collect the top location idx of each operator.
   auto subgraphs_debug_metadata =
       conversion_debug_metadata->subgraphs_debug_metadata();
-  for (int subgraph_idx = 0; subgraph_idx < subgraphs_debug_metadata->size();
-       ++subgraph_idx) {
+  if (subgraphs_debug_metadata == nullptr) {
+    return absl::OkStatus();
+  }
+  for (flatbuffers::uoffset_t subgraph_idx = 0;
+       subgraph_idx < subgraphs_debug_metadata->size(); ++subgraph_idx) {
     const auto* subgraph_debug_metadata =
         subgraphs_debug_metadata->Get(subgraph_idx);
+    if (subgraph_debug_metadata == nullptr) continue;
     auto operators_debug_metadata =
         subgraph_debug_metadata->operators_debug_metadata();
-    for (int operator_idx = 0; operator_idx < operators_debug_metadata->size();
-         ++operator_idx) {
+    if (operators_debug_metadata == nullptr) continue;
+    for (flatbuffers::uoffset_t operator_idx = 0;
+         operator_idx < operators_debug_metadata->size(); ++operator_idx) {
       const auto* operator_debug_metadata =
           operators_debug_metadata->Get(operator_idx);
+      if (operator_debug_metadata == nullptr) continue;
+      auto attribute_metadata_indexes =
+          operator_debug_metadata->attribute_metadata_indexes();
+      if (attribute_metadata_indexes == nullptr) continue;
       // Find the location attribute of the operator. Note that there should
       // be at most one idx pointing to location attribute for each operator.
       std::vector<unsigned int> location_attribute_idxs;
-      for (int i = 0;
-           i < operator_debug_metadata->attribute_metadata_indexes()->size();
+      for (flatbuffers::uoffset_t i = 0; i < attribute_metadata_indexes->size();
            ++i) {
-        auto attribute_idx =
-            operator_debug_metadata->attribute_metadata_indexes()->Get(i);
+        auto attribute_idx = attribute_metadata_indexes->Get(i);
+        if (attribute_types == nullptr ||
+            attribute_idx >= attribute_types->size()) {
+          return absl::InternalError(
+              "Invalid/corrupt DebugMetadata, expected invariant broken "
+              "(attribute index of an operator is out of range)");
+        }
         if (attribute_types->Get(attribute_idx) ==
             debug_metadata::Attribute_Location) {
           location_attribute_idxs.push_back(attribute_idx);
@@ -377,26 +524,44 @@ Status ParseAndBuildLocation(
 // `debug_metadata`.
 Status ParseDebugMetadata(Builder builder, const char* data, size_t size,
                           DebugMetadata& debug_metadata_var) {
-  auto debug_metadata_fb = debug_metadata::GetDebugMetadata(data);
+  if (data == nullptr || size == 0 || size >= FLATBUFFERS_MAX_BUFFER_SIZE) {
+    return absl::InvalidArgumentError(
+        "Invalid/corrupt DebugMetadata: empty or oversized buffer");
+  }
+  flatbuffers::Verifier verifier(reinterpret_cast<const uint8_t*>(data), size);
+  if (!debug_metadata::VerifyDebugMetadataBuffer(verifier)) {
+    return absl::InvalidArgumentError(
+        "Invalid/corrupt DebugMetadata FlatBuffer");
+  }
 
-  if (debug_metadata_fb->debug_metadata_type()->size() !=
-      debug_metadata_fb->debug_metadata()->size()) {
+  auto debug_metadata_fb = debug_metadata::GetDebugMetadata(data);
+  if (debug_metadata_fb == nullptr) {
+    return absl::InvalidArgumentError(
+        "Invalid/corrupt DebugMetadata FlatBuffer");
+  }
+
+  auto types = debug_metadata_fb->debug_metadata_type();
+  auto entries = debug_metadata_fb->debug_metadata();
+  if (types == nullptr && entries == nullptr) {
+    return absl::OkStatus();
+  }
+  if (types == nullptr || entries == nullptr ||
+      types->size() != entries->size()) {
     return absl::InternalError(
         "Invalid/corrupt DebugMetadata, expected invariant broken (size of "
         "debug_metadata_type and debug_metadata not equal)");
   }
 
-  for (int i = 0; i < debug_metadata_fb->debug_metadata_type()->size(); ++i) {
-    if (debug_metadata_fb->debug_metadata_type()->Get(i) ==
+  for (flatbuffers::uoffset_t i = 0; i < types->size(); ++i) {
+    if (types->Get(i) ==
         debug_metadata::DebugMetadataType_ConversionDebugMetadata) {
       auto conversion_debug_metadata =
           static_cast<const debug_metadata::ConversionDebugMetadata*>(
-              debug_metadata_fb->debug_metadata()->Get(i));
+              entries->Get(i));
       TF_RETURN_IF_ERROR(ParseAndBuildLocation(
           builder, conversion_debug_metadata, debug_metadata_var));
     } else {
-      LOG(WARNING) << "Unsupported DebugMetadataType: "
-                   << debug_metadata_fb->debug_metadata_type()->Get(i);
+      LOG(WARNING) << "Unsupported DebugMetadataType: " << types->Get(i);
     }
   }
 
@@ -470,16 +635,22 @@ Location OpLoc(const OperatorT& op, Builder builder,
     int location_idx =
         debug_metadata.operator_location_map[subgraph_debug_metadata_idx]
                                             [op.debug_metadata_index];
-    Location child_loc = debug_metadata.debug_metadata_locations[location_idx];
+    Location child_loc =
+        IsValidIndex(location_idx, debug_metadata.debug_metadata_locations)
+            ? debug_metadata.debug_metadata_locations[location_idx]
+            : base;
 
     llvm::SmallVector<Location, 4> locations;
     if (!op.outputs.empty()) {
       locations.reserve(op.outputs.size());
       for (auto tensor_index : op.outputs) {
-        locations.push_back(
-            TensorLoc(*subgraph.tensors[tensor_index], builder, child_loc));
+        if (IsValidIndex(tensor_index, subgraph.tensors)) {
+          locations.push_back(
+              TensorLoc(*subgraph.tensors[tensor_index], builder, child_loc));
+        }
       }
-    } else {
+    }
+    if (locations.empty()) {
       // For ops with no outputs, we can't create a TensorLoc.
       // We'll just wrap the original location directly to carry the marker.
       mlir::Attribute marker =
@@ -499,9 +670,12 @@ Location OpLoc(const OperatorT& op, Builder builder,
     llvm::SmallVector<Location, 4> locations;
     locations.reserve(op.outputs.size());
     for (auto tensor_index : op.outputs) {
-      locations.push_back(
-          TensorLoc(*subgraph.tensors[tensor_index], builder, base));
+      if (IsValidIndex(tensor_index, subgraph.tensors)) {
+        locations.push_back(
+            TensorLoc(*subgraph.tensors[tensor_index], builder, base));
+      }
     }
+    if (locations.empty()) return base;
     return mlir::FusedLoc::get(builder.getContext(), locations);
   }
 }
@@ -516,8 +690,9 @@ mlir::Operation* ConvertMinMaxToStatsOp(const TensorT& tensor, OpBuilder b,
   // min/max stats is just for comments, so ignore it.
   if (!tensor.quantization || tfl::IsQuantized(tensor)) return nullptr;
   // If the result isn't float and unquantizable, the min/max is ignored.
-  if (!llvm::isa<mlir::FloatType>(
-          llvm::cast<mlir::ShapedType>(res.getType()).getElementType())) {
+  auto shaped_type = llvm::dyn_cast<mlir::ShapedType>(res.getType());
+  if (!shaped_type ||
+      !llvm::isa<mlir::FloatType>(shaped_type.getElementType())) {
     return nullptr;
   }
   auto mins = tensor.quantization->min;
@@ -599,13 +774,17 @@ StatusOr<Operation*> BuildExternalConstOpWithExternalBuffer(
 
   tflite::ExternalBufferT* external_buffer = nullptr;
   for (const auto& extbuf : model.external_buffers) {
-    if (extbuf->id == tensor.external_buffer) {
+    if (extbuf != nullptr && extbuf->id == tensor.external_buffer) {
       external_buffer = extbuf.get();
       break;
     }
   }
   if (external_buffer == nullptr) {
     return absl::InternalError("External buffer not found");
+  }
+  if (!IsValidIndex(external_buffer->group, model.external_buffer_groups)) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "Invalid external buffer group index: ", external_buffer->group));
   }
 
   std::string group_name =
@@ -636,6 +815,17 @@ StatusOr<Operation*> BuildVariableOp(const tflite::TensorT& tensor,
   if (!shaped_type) {
     return absl::InternalError("Constant doesn't have a shape");
   }
+  if (!GetStaticElementCount(shaped_type).has_value()) {
+    return absl::InvalidArgumentError(
+        "Variable constant must have a valid static shape.");
+  }
+  mlir::Type elem_type = shaped_type.getElementType();
+  if (!elem_type.isSignlessInteger() &&
+      !llvm::isa<mlir::FloatType>(elem_type) &&
+      !llvm::isa<mlir::quant::QuantizedType>(elem_type)) {
+    return absl::InvalidArgumentError(
+        "Unsupported variable constant element type.");
+  }
 
   static int stateful_variable_idx = 0;
   mlir::ElementsAttr value =
@@ -659,17 +849,29 @@ StatusOr<Operation*> BuildVariableOp(const tflite::TensorT& tensor,
 static StatusOr<std::vector<int32_t>> ConvertSparseIndexVector(
     const tflite::SparseIndexVectorUnion& sparse_index_vector) {
   if (sparse_index_vector.type == tflite::SparseIndexVector_Int32Vector) {
-    return sparse_index_vector.AsInt32Vector()->values;
+    const auto* vec = sparse_index_vector.AsInt32Vector();
+    if (vec == nullptr) {
+      return absl::InvalidArgumentError("Null Int32Vector in sparse index.");
+    }
+    return vec->values;
   } else if (sparse_index_vector.type ==
              tflite::SparseIndexVector_Uint16Vector) {
-    const auto& inputs = sparse_index_vector.AsUint16Vector()->values;
+    const auto* vec = sparse_index_vector.AsUint16Vector();
+    if (vec == nullptr) {
+      return absl::InvalidArgumentError("Null Uint16Vector in sparse index.");
+    }
+    const auto& inputs = vec->values;
     std::vector<int32_t> outputs(inputs.size());
     std::transform(inputs.begin(), inputs.end(), outputs.begin(),
                    [](auto x) { return static_cast<int32_t>(x); });
     return outputs;
   } else if (sparse_index_vector.type ==
              tflite::SparseIndexVector_Uint8Vector) {
-    const auto& inputs = sparse_index_vector.AsUint8Vector()->values;
+    const auto* vec = sparse_index_vector.AsUint8Vector();
+    if (vec == nullptr) {
+      return absl::InvalidArgumentError("Null Uint8Vector in sparse index.");
+    }
+    const auto& inputs = vec->values;
     std::vector<int32_t> outputs(inputs.size());
     std::transform(inputs.begin(), inputs.end(), outputs.begin(),
                    [](auto x) { return static_cast<int32_t>(x); });
@@ -696,6 +898,25 @@ static StatusOr<Operation*> BuildSparseConstOp(const tflite::TensorT& tensor,
                                                /*is_intermediate=*/false,
                                                /*get_storage=*/true));
   auto value_type = mlir::dyn_cast<mlir::RankedTensorType>(type);
+  if (!value_type) {
+    return absl::InternalError("Constant doesn't have a shape");
+  }
+  if (!GetStaticElementCount(shaped_type).has_value() ||
+      !GetStaticElementCount(value_type).has_value()) {
+    return absl::InvalidArgumentError(
+        "Sparse constant must have a static shape.");
+  }
+  if (!value_type.getElementType().isIntOrFloat() ||
+      value_type.getElementType().getIntOrFloatBitWidth() < CHAR_BIT) {
+    return absl::InvalidArgumentError(
+        "Unsupported sparse constant storage element type");
+  }
+  if (!tfl::IsQuantized(tensor) &&
+      (!shaped_type.getElementType().isIntOrFloat() ||
+       shaped_type.getElementTypeBitWidth() < CHAR_BIT)) {
+    return absl::InvalidArgumentError(
+        "Unsupported sparse constant element type");
+  }
 
   tensorflow::TensorProto repr = tfl::ConvertTfliteConstTensor(tensor, buffer);
   repr.clear_tensor_shape();
@@ -712,6 +933,9 @@ static StatusOr<Operation*> BuildSparseConstOp(const tflite::TensorT& tensor,
   const int dim_metadata_size = tensor.sparsity->dim_metadata.size();
   std::vector<mlir::TFL::DimensionMetadataAttr> dim_metadata(dim_metadata_size);
   for (int i = 0; i < dim_metadata_size; i++) {
+    if (tensor.sparsity->dim_metadata[i] == nullptr) {
+      return absl::InvalidArgumentError("Null sparsity dimension metadata.");
+    }
     if (tensor.sparsity->dim_metadata[i]->format ==
         tflite::DimensionType_DENSE) {
       dim_metadata[i] = tfl::DimensionMetadataAttr::get(
@@ -824,6 +1048,7 @@ StatusOr<Operation*> BuildConstOp(
   } else if (llvm::isa<mlir::IntegerType>(elem_type)) {
     TF_ASSIGN_OR_RETURN(value, tfl::ConvertIntBuffer(shaped_type, buffer));
   } else if (llvm::isa<mlir::TF::StringType>(elem_type)) {
+    TF_RETURN_IF_ERROR(ValidateStringTensorBuffer(buffer));
     tensorflow::TensorProto repr =
         tfl::ConvertTfliteConstTensor(tensor, buffer);
     std::vector<llvm::StringRef> refs;
@@ -832,6 +1057,13 @@ StatusOr<Operation*> BuildConstOp(
     for (const auto& ref : repr.string_val())
       refs.push_back({ref.data(), ref.size()});
 
+    std::optional<int64_t> num_elements = GetStaticElementCount(shaped_type);
+    if (!num_elements.has_value() ||
+        (refs.size() != 1 &&
+         static_cast<int64_t>(refs.size()) != *num_elements)) {
+      return absl::InvalidArgumentError(
+          "String tensor buffer element count does not match tensor shape.");
+    }
     value = mlir::DenseStringElementsAttr::get(shaped_type, refs);
   } else if (llvm::isa<mlir::ComplexType, mlir::TF::TensorFlowType>(
                  elem_type)) {
@@ -848,8 +1080,19 @@ StatusOr<Operation*> BuildConstOp(
     mlir::StablehloVhloTypeConverter vhlo_type_converter;
     llvm::ArrayRef<char> val_ref(reinterpret_cast<const char*>(buffer.data()),
                                  buffer.size());
+    if (!GetStaticElementCount(shaped_type).has_value() ||
+        !llvm::isa<mlir::DenseElementType>(shaped_type.getElementType()) ||
+        !DenseElementsAttr::isValidRawBuffer(shaped_type, val_ref)) {
+      return absl::InvalidArgumentError(
+          "Constant buffer or type is not valid for a StableHLO constant.");
+    }
+    mlir::Type vhlo_type = vhlo_type_converter.convertType(shaped_type);
+    if (!vhlo_type) {
+      return absl::InvalidArgumentError(
+          "Unsupported element type for StableHLO constant.");
+    }
     auto vhlo_val = mlir::vhlo::TensorV1Attr::get(
-        builder.getContext(), vhlo_type_converter.convertType(shaped_type),
+        builder.getContext(), vhlo_type,
         DenseElementsAttr::getFromRawBuffer(shaped_type, val_ref));
     auto op =
         mlir::vhlo::ConstantOpV1::create(builder, loc, shaped_type, vhlo_val);
@@ -864,31 +1107,31 @@ ConvertSubgraphIdxsToFunctionAttrs(tflite::BuiltinOptionsUnion options,
                                    const std::vector<std::string>& func_names,
                                    Builder builder) {
   if (auto* opts = options.AsCallOnceOptions()) {
-    uint32_t init_idx = opts->init_subgraph_index;
-    if (init_idx >= func_names.size()) {
+    int32_t init_idx = opts->init_subgraph_index;
+    if (!IsValidIndex(init_idx, func_names)) {
       return absl::InvalidArgumentError(
           absl::StrCat("subgraph with index not found: ", init_idx));
     }
-    auto init_attr = builder.getStringAttr(func_names.at(init_idx));
+    auto init_attr = builder.getStringAttr(func_names[init_idx]);
 
     return llvm::SmallVector<mlir::NamedAttribute, 4>{
         builder.getNamedAttr("session_init_function", init_attr)};
   }
   if (auto* opts = options.AsIfOptions()) {
-    uint32_t then_idx = opts->then_subgraph_index;
-    if (then_idx >= func_names.size()) {
+    int32_t then_idx = opts->then_subgraph_index;
+    if (!IsValidIndex(then_idx, func_names)) {
       return absl::InvalidArgumentError(
           absl::StrCat("subgraph with index not found: ", then_idx));
     }
     auto then_attr =
-        mlir::SymbolRefAttr::get(builder.getContext(), func_names.at(then_idx));
-    uint32_t else_idx = opts->else_subgraph_index;
-    if (else_idx >= func_names.size()) {
+        mlir::SymbolRefAttr::get(builder.getContext(), func_names[then_idx]);
+    int32_t else_idx = opts->else_subgraph_index;
+    if (!IsValidIndex(else_idx, func_names)) {
       return absl::InvalidArgumentError(
           absl::StrCat("subgraph with index not found: ", else_idx));
     }
     auto else_attr =
-        mlir::SymbolRefAttr::get(builder.getContext(), func_names.at(else_idx));
+        mlir::SymbolRefAttr::get(builder.getContext(), func_names[else_idx]);
 
     return llvm::SmallVector<mlir::NamedAttribute, 4>{
         builder.getNamedAttr("then_branch", then_attr),
@@ -897,20 +1140,20 @@ ConvertSubgraphIdxsToFunctionAttrs(tflite::BuiltinOptionsUnion options,
         builder.getNamedAttr("is_stateless", builder.getBoolAttr(false))};
   }
   if (auto* opts = options.AsWhileOptions()) {
-    uint32_t cond_idx = opts->cond_subgraph_index;
-    if (cond_idx >= func_names.size()) {
+    int32_t cond_idx = opts->cond_subgraph_index;
+    if (!IsValidIndex(cond_idx, func_names)) {
       return absl::InvalidArgumentError(
           absl::StrCat("subgraph with index not found: ", cond_idx));
     }
     auto cond_attr =
-        mlir::SymbolRefAttr::get(builder.getContext(), func_names.at(cond_idx));
-    uint32_t body_idx = opts->body_subgraph_index;
-    if (body_idx >= func_names.size()) {
+        mlir::SymbolRefAttr::get(builder.getContext(), func_names[cond_idx]);
+    int32_t body_idx = opts->body_subgraph_index;
+    if (!IsValidIndex(body_idx, func_names)) {
       return absl::InvalidArgumentError(
           absl::StrCat("subgraph with index not found: ", body_idx));
     }
     auto body_attr =
-        mlir::SymbolRefAttr::get(builder.getContext(), func_names.at(body_idx));
+        mlir::SymbolRefAttr::get(builder.getContext(), func_names[body_idx]);
 
     return llvm::SmallVector<mlir::NamedAttribute, 4>{
         builder.getNamedAttr("cond", cond_attr),
@@ -924,12 +1167,12 @@ Status ConvertSubgraphIdxToStablehloRegion(
     Builder builder, OperationState& op_state) {
   if (auto* opts = op.builtin_options_2.AsStablehloReduceOptions()) {
     int32_t body_idx = opts->body_subgraph_index;
-    if (body_idx >= func_names.size()) {
+    if (!IsValidIndex(body_idx, func_names)) {
       return absl::AbortedError("subgraph with index not found: " +
                                 std::to_string(body_idx));
     }
     auto body_attr =
-        mlir::SymbolRefAttr::get(builder.getContext(), func_names.at(body_idx));
+        mlir::SymbolRefAttr::get(builder.getContext(), func_names[body_idx]);
 
     op_state.addAttribute("body", body_attr);
 
@@ -937,12 +1180,12 @@ Status ConvertSubgraphIdxToStablehloRegion(
   }
   if (auto* opts = op.builtin_options_2.AsStablehloReduceWindowOptions()) {
     int32_t body_idx = opts->body_subgraph_index;
-    if (body_idx >= func_names.size()) {
+    if (!IsValidIndex(body_idx, func_names)) {
       return absl::AbortedError("subgraph with index not found: " +
                                 std::to_string(body_idx));
     }
     auto body_attr =
-        mlir::SymbolRefAttr::get(builder.getContext(), func_names.at(body_idx));
+        mlir::SymbolRefAttr::get(builder.getContext(), func_names[body_idx]);
 
     op_state.addAttribute("body", body_attr);
 
@@ -950,12 +1193,12 @@ Status ConvertSubgraphIdxToStablehloRegion(
   }
   if (auto* opts = op.builtin_options_2.AsStablehloSortOptions()) {
     int32_t comparator_idx = opts->comparator_subgraph_index;
-    if (comparator_idx >= func_names.size()) {
+    if (!IsValidIndex(comparator_idx, func_names)) {
       return absl::AbortedError("subgraph with index not found: " +
                                 std::to_string(comparator_idx));
     }
-    auto comparator_attr = mlir::SymbolRefAttr::get(
-        builder.getContext(), func_names.at(comparator_idx));
+    auto comparator_attr = mlir::SymbolRefAttr::get(builder.getContext(),
+                                                    func_names[comparator_idx]);
 
     op_state.addAttribute("comparator", comparator_attr);
 
@@ -964,18 +1207,18 @@ Status ConvertSubgraphIdxToStablehloRegion(
   if (auto* opts = op.builtin_options_2.AsStablehloWhileOptions()) {
     int32_t body_idx = opts->body_subgraph_index;
     int32_t cond_idx = opts->cond_subgraph_index;
-    if (body_idx >= func_names.size()) {
+    if (!IsValidIndex(body_idx, func_names)) {
       return absl::AbortedError("subgraph with index not found: " +
                                 std::to_string(body_idx));
     }
-    if (cond_idx >= func_names.size()) {
+    if (!IsValidIndex(cond_idx, func_names)) {
       return absl::AbortedError("subgraph with index not found: " +
                                 std::to_string(cond_idx));
     }
     auto body_attr =
-        mlir::SymbolRefAttr::get(builder.getContext(), func_names.at(body_idx));
+        mlir::SymbolRefAttr::get(builder.getContext(), func_names[body_idx]);
     auto cond_attr =
-        mlir::SymbolRefAttr::get(builder.getContext(), func_names.at(cond_idx));
+        mlir::SymbolRefAttr::get(builder.getContext(), func_names[cond_idx]);
 
     op_state.addAttribute("body", body_attr);
     op_state.addAttribute("cond", cond_attr);
@@ -983,14 +1226,14 @@ Status ConvertSubgraphIdxToStablehloRegion(
     return absl::OkStatus();
   }
   if (auto* opts = op.builtin_options_2.AsStablehloScatterOptions()) {
-    uint32_t subgraph_idx = opts->update_computation_subgraph_index;
+    int32_t subgraph_idx = opts->update_computation_subgraph_index;
 
-    if (subgraph_idx >= func_names.size()) {
+    if (!IsValidIndex(subgraph_idx, func_names)) {
       return absl::AbortedError(
           absl::StrCat("subgraph with index not found: ", subgraph_idx));
     }
     mlir::FlatSymbolRefAttr subgraph_attr = mlir::SymbolRefAttr::get(
-        builder.getContext(), func_names.at(subgraph_idx));
+        builder.getContext(), func_names[subgraph_idx]);
 
     op_state.addAttribute(kScatterRegionFuncName, subgraph_attr);
 
@@ -999,12 +1242,12 @@ Status ConvertSubgraphIdxToStablehloRegion(
   if (auto* opts = op.builtin_options_2.AsStablehloCaseOptions()) {
     llvm::SmallVector<mlir::Attribute, 4> branches;
     for (int32_t branch_idx : opts->branch_subgraph_indices) {
-      if (branch_idx >= func_names.size()) {
+      if (!IsValidIndex(branch_idx, func_names)) {
         return absl::AbortedError("subgraph with index not found: " +
                                   std::to_string(branch_idx));
       }
       branches.push_back(mlir::SymbolRefAttr::get(builder.getContext(),
-                                                  func_names.at(branch_idx)));
+                                                  func_names[branch_idx]));
     }
     op_state.addAttribute("branches", builder.getArrayAttr(branches));
     return absl::OkStatus();
@@ -1055,7 +1298,12 @@ StatusOr<Operation*> ConvertOp(
   llvm::SmallVector<Value, 4> operands;
   llvm::SmallVector<mlir::Type, 2> outputTypes;
 
-  const tflite::OperatorCodeT& op_code = *op_codes.at(op.opcode_index);
+  if (!IsValidIndex(op.opcode_index, op_codes)) {
+    auto err = absl::InvalidArgumentError(
+        absl::StrCat("Invalid opcode index: ", op.opcode_index));
+    return emitError(loc, err.ToString()), err;
+  }
+  const tflite::OperatorCodeT& op_code = *op_codes[op.opcode_index];
 
   const std::string op_name = GetMlirOpName(op, op_code);
 
@@ -1063,15 +1311,29 @@ StatusOr<Operation*> ConvertOp(
 
   for (auto input_num : op.inputs) {
     if (input_num == -1) {
-      assert(optional_arg_marker != nullptr);
+      if (optional_arg_marker == nullptr) {
+        auto err =
+            absl::InvalidArgumentError("Missing optional argument marker.");
+        return emitError(loc, err.ToString()), err;
+      }
       op_state.addOperands({optional_arg_marker});
     } else {
-      op_state.addOperands({vals_map.at(input_num)});
+      if (!IsValidIndex(input_num, vals_map) || !vals_map[input_num]) {
+        auto err = absl::InvalidArgumentError(
+            absl::StrCat("Invalid operator input tensor index: ", input_num));
+        return emitError(loc, err.ToString()), err;
+      }
+      op_state.addOperands({vals_map[input_num]});
     }
   }
 
   for (auto output_num : op.outputs) {
-    auto& tensor = *tensors.at(output_num);
+    if (!IsValidIndex(output_num, tensors)) {
+      auto err = absl::InvalidArgumentError(
+          absl::StrCat("Invalid operator output tensor index: ", output_num));
+      return emitError(loc, err.ToString()), err;
+    }
+    auto& tensor = *tensors[output_num];
     auto type_or_err = tfl::GetTensorType(tensor, builder);
     if (!type_or_err.ok()) {
       return emitError(loc, type_or_err.status().ToString()),
@@ -1086,7 +1348,13 @@ StatusOr<Operation*> ConvertOp(
       // Special case for reshape: the second op is optional in the old
       // converter and kernel, so we create the second operand, which is
       // required by the new converter, from the reshape op's option.
-      auto new_shape = op.builtin_options.AsReshapeOptions()->new_shape;
+      const auto* reshape_options = op.builtin_options.AsReshapeOptions();
+      if (reshape_options == nullptr) {
+        auto err = absl::InvalidArgumentError(
+            "Missing ReshapeOptions for tfl.reshape with 1 operand.");
+        return emitError(loc, err.ToString()), err;
+      }
+      auto new_shape = reshape_options->new_shape;
       auto shape_type = tensorflow::GetTypeFromTFTensorShape(
           {static_cast<int64_t>(new_shape.size())}, builder.getIntegerType(32));
 
@@ -1124,8 +1392,8 @@ StatusOr<Operation*> ConvertOp(
   if (op_name == "tfl.lstm") {
     // TODO(b/147587779): add the right region if region is empty.
     op_state.addRegion();
-    CHECK_OK(AddOpIntermediatesForLstm(op, intermediate_types, op_state, loc,
-                                       builder));
+    TF_RETURN_IF_ERROR(AddOpIntermediatesForLstm(op, intermediate_types,
+                                                 op_state, loc, builder));
   }
   if (op_name == "tfl.while") {
     // Adds two empty regions for "tfl.while". We will fill the regions after
@@ -1136,10 +1404,10 @@ StatusOr<Operation*> ConvertOp(
     op_state.addRegion();
   }
   if (op_name == "tfl.unidirectional_sequence_lstm") {
-    CHECK_OK(AddOpIntermediatesForLstm(op, intermediate_types, op_state, loc,
-                                       builder));
+    TF_RETURN_IF_ERROR(AddOpIntermediatesForLstm(op, intermediate_types,
+                                                 op_state, loc, builder));
   }
-  if (op_name == "tfl.reshape") {
+  if (op_name == "tfl.reshape" && op_state.operands.size() > 1) {
     // Flattens reshape ops when more than one dimension shape operand is given.
     mlir::DenseIntElementsAttr shape_attr;
     if (matchPattern(op_state.operands[1], m_Constant(&shape_attr))) {
@@ -1172,7 +1440,7 @@ StatusOr<Operation*> ConvertOp(
   }
   if (op_name == "vhlo.case_v1") {
     if (auto* opts = op.builtin_options_2.AsStablehloCaseOptions()) {
-      for (int i = 0; i < opts->branch_subgraph_indices.size(); ++i) {
+      for (size_t i = 0; i < opts->branch_subgraph_indices.size(); ++i) {
         op_state.addRegion();
       }
     }
@@ -1185,11 +1453,15 @@ StatusOr<Operation*> ConvertOp(
 
     llvm::ArrayRef<uint8_t> custom_options;
 
-    if (IsValidBufferOffset(op.large_custom_options_offset)) {
-      custom_options = llvm::ArrayRef<uint8_t>(
-          reinterpret_cast<const uint8_t*>(model_ptr->allocation()->base()) +
-              op.large_custom_options_offset,
-          op.large_custom_options_size);
+    if (HasExternalBufferOffset(op.large_custom_options_offset)) {
+      auto slice_or_err =
+          GetExternalBufferSlice(model_ptr, op.large_custom_options_offset,
+                                 op.large_custom_options_size);
+      if (!slice_or_err.ok()) {
+        return emitError(loc, slice_or_err.status().ToString()),
+               slice_or_err.status();
+      }
+      custom_options = *slice_or_err;
     } else {
       custom_options = op.custom_options;
     }
@@ -1206,10 +1478,20 @@ StatusOr<Operation*> ConvertOp(
 
   if (builtin_code == tflite::BuiltinOperator_STABLEHLO_COMPOSITE) {
     auto composite_options = op.builtin_options_2.AsStableHLOCompositeOptions();
+    if (composite_options == nullptr) {
+      auto err = absl::InvalidArgumentError(
+          "Missing StableHLOCompositeOptions for STABLEHLO_COMPOSITE op.");
+      return emitError(loc, err.ToString()), err;
+    }
+    const int32_t decomp_idx = composite_options->decomposition_subgraph_index;
     std::string decomposition = "";
-    if (composite_options->decomposition_subgraph_index > -1) {
-      decomposition =
-          func_names.at(composite_options->decomposition_subgraph_index);
+    if (decomp_idx != -1) {
+      if (!IsValidIndex(decomp_idx, func_names)) {
+        auto err = absl::InvalidArgumentError(
+            absl::StrCat("Invalid decomposition subgraph index: ", decomp_idx));
+        return emitError(loc, err.ToString()), err;
+      }
+      decomposition = func_names[decomp_idx];
     }
 
     attrs.emplace_back(builder.getNamedAttr(
@@ -1242,7 +1524,9 @@ StatusOr<std::vector<int>> GetTensorIndices(
     const std::vector<std::string>& tensor_names) {
   absl::flat_hash_map<std::string, int> name_to_index;
   for (const auto& index_and_tensor : llvm::enumerate(subgraph.tensors)) {
-    name_to_index[index_and_tensor.value()->name] = index_and_tensor.index();
+    if (index_and_tensor.value() != nullptr) {
+      name_to_index[index_and_tensor.value()->name] = index_and_tensor.index();
+    }
   }
 
   std::vector<int> indices;
@@ -1266,7 +1550,8 @@ StatusOr<std::vector<int>> GetTensorIndices(
 bool HasNonEmptyNames(const tflite::SubGraphT& subgraph,
                       ArrayRef<int32_t> indices) {
   return llvm::any_of(indices, [&](int i) {
-    return i != -1 && !subgraph.tensors.at(i)->name.empty();
+    return IsValidIndex(i, subgraph.tensors) &&
+           !subgraph.tensors[i]->name.empty();
   });
 }
 
@@ -1275,8 +1560,11 @@ bool HasNonEmptyNames(const tflite::SubGraphT& subgraph,
 mlir::NamedAttribute BuildTFEntryFunctionAttribute(
     const tflite::SubGraphT& subgraph, Builder* builder,
     const std::string& name, ArrayRef<int32_t> indices) {
-  auto tensor_names = llvm::map_range(indices, [&](int i) {
-    return i == -1 ? "" : subgraph.tensors.at(i)->name;
+  auto tensor_names = llvm::map_range(indices, [&](int i) -> llvm::StringRef {
+    if (!IsValidIndex(i, subgraph.tensors)) {
+      return "";
+    }
+    return subgraph.tensors[i]->name;
   });
   return builder->getNamedAttr(
       name, builder->getStringAttr(llvm::join(tensor_names, ",")));
@@ -1290,6 +1578,7 @@ StatusOr<absl::flat_hash_set<const tflite::OperatorT*>> PruneSubgraph(
   // Create a map from tensor index to defining op.
   absl::flat_hash_map<int32_t, const tflite::OperatorT*> defining_op;
   for (const auto& op : subgraph.operators) {
+    if (op == nullptr) continue;
     for (int32_t output : op->outputs) {
       if (!llvm::is_contained(input_indices, output)) {
         defining_op[output] = op.get();
@@ -1436,9 +1725,19 @@ void SetSignature(
       GetStringsFromAttrWithSeparator(dict_attr, /*attr_key=*/"outputs");
 
   for (const auto& input_pair : llvm::enumerate(signature->inputs)) {
-    const int arg_index = GetTensorIndex(
-        tensors[input_pair.value()->tensor_index]->name, input_names);
-    if (arg_index == -1) {
+    if (input_pair.value() == nullptr) {
+      func->emitWarning("Invalid signature tensors specified.");
+      return;
+    }
+    const int32_t tensor_index = input_pair.value()->tensor_index;
+    if (!IsValidIndex(tensor_index, tensors)) {
+      func->emitWarning("Invalid signature tensors specified.");
+      return;
+    }
+    const int arg_index =
+        GetTensorIndex(tensors[tensor_index]->name, input_names);
+    if (arg_index < 0 ||
+        static_cast<unsigned>(arg_index) >= func.getNumArguments()) {
       func->emitWarning("Invalid signature tensors specified.");
       return;
     }
@@ -1451,10 +1750,19 @@ void SetSignature(
   // signature output attribute at the same index by maintaining a set.
   std::set<int> seen_indices;
   for (const auto& output_pair : llvm::enumerate(signature->outputs)) {
+    if (output_pair.value() == nullptr) {
+      func->emitWarning("Invalid signature tensors specified.");
+      return;
+    }
+    const int32_t tensor_index = output_pair.value()->tensor_index;
+    if (!IsValidIndex(tensor_index, tensors)) {
+      func->emitWarning("Invalid signature tensors specified.");
+      return;
+    }
     const int arg_index =
-        GetTensorIndex(tensors[output_pair.value()->tensor_index]->name,
-                       output_names, seen_indices);
-    if (arg_index == -1) {
+        GetTensorIndex(tensors[tensor_index]->name, output_names, seen_indices);
+    if (arg_index < 0 ||
+        static_cast<unsigned>(arg_index) >= func.getNumResults()) {
       func->emitWarning("Invalid signature tensors specified.");
       return;
     }
@@ -1514,8 +1822,9 @@ mlir::ResultRange MaybeWrapInControlNode(mlir::Operation* op,
   // populated.
   llvm::SmallVector<Value, 2> control_tokens;
   for (const int incoming : maybe_control_node->second.incoming) {
-    if (const auto& outgoing = (*control_nodes)[incoming].outgoing; outgoing) {
-      control_tokens.push_back(*outgoing);
+    auto it = control_nodes->find(incoming);
+    if (it != control_nodes->end() && it->second.outgoing) {
+      control_tokens.push_back(*it->second.outgoing);
     }
   }
 
@@ -1557,26 +1866,30 @@ StatusOr<FuncOp> ConvertSubgraph(
     const tflite::ControlEdges& control_edges,
     const std::unique_ptr<tfl::FlatBufferModelAbslError>& model_ptr,
     bool use_stablehlo_constant, DebugMetadata& debug_metadata) {
+  for (const auto& tensor : subgraph.tensors) {
+    if (tensor == nullptr) {
+      return absl::InvalidArgumentError("Subgraph contains a null tensor.");
+    }
+  }
+  for (const auto& op : subgraph.operators) {
+    if (op == nullptr) {
+      return absl::InvalidArgumentError("Subgraph contains a null operator.");
+    }
+  }
+
   // Returns the data of the constant tensor at `index` in the subgraph.
   auto get_tensor_buffer =
       [&](int32_t index) -> absl::StatusOr<llvm::ArrayRef<uint8_t>> {
+    if (!IsValidIndex(index, subgraph.tensors)) {
+      return absl::InvalidArgumentError(
+          absl::StrCat("Invalid tensor index: ", index));
+    }
     const tflite::TensorT& tensor = *subgraph.tensors[index];
     if (tensor.external_buffer != 0) {
       return absl::UnimplementedError(
           "Quantization parameters in external buffers are not supported");
     }
-    if (tensor.buffer >= buffers.size()) {
-      return absl::InvalidArgumentError(
-          absl::StrCat("Tensor ", index, " refers to an invalid buffer"));
-    }
-    const tflite::BufferT& buffer = *buffers[tensor.buffer];
-    if (IsValidBufferOffset(buffer.offset)) {
-      const uint8_t* file_begin_ptr =
-          reinterpret_cast<const uint8_t*>(model_ptr->allocation()->base());
-      return llvm::ArrayRef<uint8_t>(file_begin_ptr + buffer.offset,
-                                     buffer.size);
-    }
-    return llvm::ArrayRef<uint8_t>(buffer.data);
+    return GetBufferSlice(buffers, tensor.buffer, model_ptr);
   };
 
   // Returns the type of the function argument or result `tensor`. Blockwise
@@ -1599,9 +1912,16 @@ StatusOr<FuncOp> ConvertSubgraph(
     return type.clone(element_type);
   };
 
-  // Populate from metadata.
+  // Populate from metadata, validating operator indices before DenseMap
+  // insertion (DenseMap<int> reserves INT_MAX and INT_MIN as sentinel keys).
   ControlNodes control_nodes;
   for (const auto [from, to] : control_edges) {
+    if (!IsValidIndex(from, subgraph.operators) ||
+        !IsValidIndex(to, subgraph.operators)) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          "Invalid control edge operator index (", from, " -> ", to,
+          ") for subgraph with ", subgraph.operators.size(), " operators."));
+    }
     control_nodes.try_emplace(from);
     control_nodes[to].incoming.insert(from);
   }
@@ -1626,7 +1946,12 @@ StatusOr<FuncOp> ConvertSubgraph(
       input_types.push_back(builder.getNoneType());
       continue;
     }
-    auto& tensor = *subgraph.tensors.at(input);
+    if (!IsValidIndex(input, subgraph.tensors)) {
+      auto err = absl::InvalidArgumentError(
+          absl::StrCat("Invalid subgraph input tensor index: ", input));
+      return emitError(func_loc, err.ToString()), err;
+    }
+    auto& tensor = *subgraph.tensors[input];
     auto type_or_err = get_io_type(tensor, /*is_constant=*/false);
     if (!type_or_err.ok()) {
       emitError(func_loc, "error reading argument types")
@@ -1640,6 +1965,11 @@ StatusOr<FuncOp> ConvertSubgraph(
   llvm::SmallVector<bool, 16> is_op_output(subgraph.tensors.size(), false);
   for (auto& op : subgraph.operators) {
     for (auto output : op->outputs) {
+      if (!IsValidIndex(output, subgraph.tensors)) {
+        auto err = absl::InvalidArgumentError(
+            absl::StrCat("Invalid operator output tensor index: ", output));
+        return emitError(func_loc, err.ToString()), err;
+      }
       is_op_output[output] = true;
     }
   }
@@ -1655,11 +1985,16 @@ StatusOr<FuncOp> ConvertSubgraph(
       ret_types.push_back(builder.getNoneType());
       continue;
     }
+    if (!IsValidIndex(output, subgraph.tensors)) {
+      auto err = absl::InvalidArgumentError(
+          absl::StrCat("Invalid subgraph output tensor index: ", output));
+      return emitError(func_loc, err.ToString()), err;
+    }
     const bool is_func_input = std::find(func_inputs.begin(), func_inputs.end(),
                                          output) != func_inputs.end();
     bool is_constant = !is_op_output[output] && !is_func_input;
 
-    auto type_or_err = get_io_type(*subgraph.tensors.at(output), is_constant);
+    auto type_or_err = get_io_type(*subgraph.tensors[output], is_constant);
     if (!type_or_err.ok()) {
       emitError(func_loc, "error reading return types")
           << type_or_err.status().ToString();
@@ -1670,11 +2005,52 @@ StatusOr<FuncOp> ConvertSubgraph(
   }
   auto func_type = builder.getFunctionType(input_types, ret_types);
 
-  // Construct function object
-  auto func = FuncOp::create(func_loc, name, func_type, /* attrs= */ {});
+  // Construct function object. Owned until returned so error paths do not leak.
+  OwningOpRef<FuncOp> func_owner(
+      FuncOp::create(func_loc, name, func_type, /* attrs= */ {}));
+  FuncOp func = func_owner.get();
   func.addEntryBlock();
   auto& body = func.getBody();
   OpBuilder op_builder{body};
+
+  auto build_const_op = [&](int32_t tensor_index) -> StatusOr<Operation*> {
+    auto& const_tensor = *subgraph.tensors[tensor_index];
+    auto const_loc = TensorLoc(const_tensor, builder, base_loc);
+    StatusOr<Operation*> op_or_err;
+    // Check if constant tensor is stored outside of the flatbuffers.
+    if (const_tensor.external_buffer != 0) {
+      op_or_err = BuildExternalConstOpWithExternalBuffer(model, const_tensor,
+                                                         op_builder, const_loc);
+    } else if (use_external_constant) {
+      if (!IsValidIndex(const_tensor.buffer, buffers)) {
+        auto err = absl::InvalidArgumentError(
+            absl::StrCat("Invalid buffer index ", const_tensor.buffer,
+                         " for tensor ", tensor_index));
+        return emitError(const_loc, err.ToString()), err;
+      }
+      op_or_err = BuildExternalConstOpWithBufferIndex(
+          const_tensor, const_tensor.buffer, op_builder, const_loc);
+    } else {
+      auto buffer_or_err =
+          GetBufferSlice(buffers, const_tensor.buffer, model_ptr);
+      if (!buffer_or_err.ok()) {
+        return emitError(const_loc, buffer_or_err.status().ToString()),
+               buffer_or_err.status();
+      }
+      op_or_err =
+          BuildConstOp(const_tensor, *buffer_or_err, const_tensor.is_variable,
+                       op_builder, const_loc, use_stablehlo_constant,
+                       &subgraph.tensors, get_tensor_buffer);
+    }
+
+    if (!op_or_err.ok()) {
+      return emitError(const_loc, op_or_err.status().ToString()),
+             op_or_err.status();
+    }
+    op_or_err.value()->setLoc(AttachTfliteTensorLoc(builder, subgraph_index,
+                                                    tensor_index, const_loc));
+    return op_or_err.value();
+  };
 
   std::vector<Value> vals_map(subgraph.tensors.size(), nullptr);
   Value maybe_optional_arg_marker = nullptr;
@@ -1754,43 +2130,13 @@ StatusOr<FuncOp> ConvertSubgraph(
                                            builder.getUnitAttr())
                   .getResult();
         }
-      } else if (!vals_map.at(input_num)) {
-        auto& const_tensor = *subgraph.tensors[input_num];
-        auto const_loc = TensorLoc(const_tensor, builder, base_loc);
-        StatusOr<Operation*> op_or_err;
-        llvm::ArrayRef<uint8_t> buffer;
-        // Check if constant tensor is stored outside of the flatbuffers.
-        if (const_tensor.external_buffer != 0) {
-          op_or_err = BuildExternalConstOpWithExternalBuffer(
-              model, const_tensor, op_builder, const_loc);
-        } else {
-          if (IsValidBufferOffset(buffers[const_tensor.buffer]->offset)) {
-            const uint8_t* file_begin_ptr = reinterpret_cast<const uint8_t*>(
-                model_ptr->allocation()->base());
-
-            buffer = llvm::ArrayRef<uint8_t>(
-                file_begin_ptr + buffers[const_tensor.buffer]->offset,
-                buffers[const_tensor.buffer]->size);
-          } else {
-            buffer = buffers[const_tensor.buffer]->data;
-          }
-          op_or_err =
-              use_external_constant
-                  ? BuildExternalConstOpWithBufferIndex(const_tensor,
-                                                        const_tensor.buffer,
-                                                        op_builder, const_loc)
-                  : BuildConstOp(const_tensor, buffer, const_tensor.is_variable,
-                                 op_builder, const_loc, use_stablehlo_constant,
-                                 &subgraph.tensors, get_tensor_buffer);
-        }
-
-        if (!op_or_err.ok()) {
-          return emitError(const_loc, op_or_err.status().ToString()),
-                 op_or_err.status();
-        }
-        op_or_err.value()->setLoc(AttachTfliteTensorLoc(builder, subgraph_index,
-                                                        input_num, const_loc));
-        vals_map[input_num] = op_or_err.value()->getResult(0);
+      } else if (!IsValidIndex(input_num, subgraph.tensors)) {
+        auto err = absl::InvalidArgumentError(
+            absl::StrCat("Invalid operator input tensor index: ", input_num));
+        return emitError(func_loc, err.ToString()), err;
+      } else if (!vals_map[input_num]) {
+        TF_ASSIGN_OR_RETURN(Operation * const_op, build_const_op(input_num));
+        vals_map[input_num] = const_op->getResult(0);
       }
     }
 
@@ -1799,6 +2145,11 @@ StatusOr<FuncOp> ConvertSubgraph(
     std::vector<mlir::TensorType> intermediate_types;
     intermediate_types.reserve(5);
     for (auto intermediate : op->intermediates) {
+      if (!IsValidIndex(intermediate, subgraph.tensors)) {
+        auto err = absl::InvalidArgumentError(
+            absl::StrCat("Invalid intermediate tensor index: ", intermediate));
+        return emitError(func_loc, err.ToString()), err;
+      }
       TF_ASSIGN_OR_RETURN(
           mlir::TensorType type,
           tfl::GetTensorType(*subgraph.tensors[intermediate], builder,
@@ -1807,7 +2158,12 @@ StatusOr<FuncOp> ConvertSubgraph(
       intermediate_types.emplace_back(type);
     }
 
-    const tflite::OperatorCodeT& op_code = *op_codes.at(op->opcode_index);
+    if (!IsValidIndex(op->opcode_index, op_codes)) {
+      auto err = absl::InvalidArgumentError(
+          absl::StrCat("Invalid opcode index: ", op->opcode_index));
+      return emitError(func_loc, err.ToString()), err;
+    }
+    const tflite::OperatorCodeT& op_code = *op_codes[op->opcode_index];
     auto original_op_loc =
         OpLoc(*op, builder, debug_metadata, subgraph, base_loc);
     auto op_loc = AttachTfliteOpLoc(builder, subgraph_index, it.index(),
@@ -1831,6 +2187,12 @@ StatusOr<FuncOp> ConvertSubgraph(
     // created, then the result of the stats op is used.
     for (const auto& pair : llvm::enumerate(MaybeWrapInControlNode(
              mlir_op, op_builder, it.index(), op_loc, &control_nodes))) {
+      if (pair.index() >= op->outputs.size()) {
+        auto err = absl::InvalidArgumentError(
+            "Operator produced more results than outputs listed in "
+            "FlatBuffer.");
+        return emitError(op_loc, err.ToString()), err;
+      }
       int output_tensor_index = op->outputs[pair.index()];
       auto& tensor = *subgraph.tensors[output_tensor_index];
       if (auto stats_op =
@@ -1856,49 +2218,18 @@ StatusOr<FuncOp> ConvertSubgraph(
       return_operands.push_back(maybe_optional_arg_marker);
       continue;
     }
-    if (!vals_map.at(index)) {
-      auto& const_tensor = *subgraph.tensors[index];
-      auto const_loc = TensorLoc(const_tensor, builder, base_loc);
-      StatusOr<Operation*> op_or_err;
-      llvm::ArrayRef<uint8_t> buffer;
-      // Check if constant tensor is stored outside of the flatbuffers.
-      if (const_tensor.external_buffer != 0) {
-        op_or_err = BuildExternalConstOpWithExternalBuffer(
-            model, const_tensor, op_builder, const_loc);
-      } else {
-        if (IsValidBufferOffset(buffers[const_tensor.buffer]->offset)) {
-          const uint8_t* file_begin_ptr =
-              reinterpret_cast<const uint8_t*>(model_ptr->allocation()->base());
-
-          buffer = llvm::ArrayRef<uint8_t>(
-              file_begin_ptr + buffers[const_tensor.buffer]->offset,
-              buffers[const_tensor.buffer]->size);
-        } else {
-          buffer = buffers[const_tensor.buffer]->data;
-        }
-        op_or_err =
-            use_external_constant
-                ? BuildExternalConstOpWithBufferIndex(
-                      const_tensor, const_tensor.buffer, op_builder, const_loc)
-                : BuildConstOp(const_tensor, buffer, const_tensor.is_variable,
-                               op_builder, const_loc, use_stablehlo_constant,
-                               &subgraph.tensors, get_tensor_buffer);
-      }
-
-      if (!op_or_err.ok()) {
-        return emitError(const_loc, op_or_err.status().ToString()),
-               op_or_err.status();
-      }
-      op_or_err.value()->setLoc(
-          AttachTfliteTensorLoc(builder, subgraph_index, index, const_loc));
-      vals_map[index] = op_or_err.value()->getResult(0);
+    if (!vals_map[index]) {
+      TF_ASSIGN_OR_RETURN(Operation * const_op, build_const_op(index));
+      vals_map[index] = const_op->getResult(0);
     }
     return_operands.push_back(vals_map[index]);
   }
 
   mlir::func::ReturnOp::create(op_builder, base_loc, return_operands);
 
-  return PostProcessFuncOp(func);
+  TF_ASSIGN_OR_RETURN(FuncOp processed_func, PostProcessFuncOp(func));
+  (void)func_owner.release();
+  return processed_func;
 }
 
 // TFLite subgraphs do not necessarily have names, though MLIR functions must
@@ -1931,119 +2262,195 @@ void AddCallOpInWhileOpRegion(mlir::Region& region, mlir::func::FuncOp func) {
   mlir::TFL::YieldOp::create(op_builder, loc, call_op.getResults());
 }
 
-void InlineVhloOpRegion(mlir::Region& region, mlir::func::FuncOp func,
-                        mlir::IRMapping& mapper) {
+Status InlineVhloOpRegion(mlir::Region& region, mlir::func::FuncOp func,
+                          mlir::IRMapping& mapper) {
   OpBuilder op_builder{region};
   func.getBody().cloneInto(&region, mapper);
+  if (region.empty() || region.back().empty()) {
+    return absl::InvalidArgumentError(
+        "Callee function body is empty when inlining VHLO region.");
+  }
   mlir::Operation& return_op = region.back().back();
   mlir::Location loc = return_op.getLoc();
   op_builder.setInsertionPointToEnd(&region.back());
   mlir::vhlo::ReturnOpV1::create(op_builder, loc, return_op.getOperands());
   return_op.erase();
+  return absl::OkStatus();
 }
 
-void InlineVhloOpRegion(mlir::Region& region, mlir::func::FuncOp func) {
+Status InlineVhloOpRegion(mlir::Region& region, mlir::func::FuncOp func) {
   mlir::IRMapping mapper;
-  InlineVhloOpRegion(region, func, mapper);
+  return InlineVhloOpRegion(region, func, mapper);
+}
+
+StatusOr<mlir::func::FuncOp> LookupRegionCallee(mlir::SymbolTable& symbol_table,
+                                                mlir::Operation* op,
+                                                llvm::StringRef attr_name) {
+  auto sym_attr = op->getAttrOfType<mlir::FlatSymbolRefAttr>(attr_name);
+  if (!sym_attr) {
+    return absl::InvalidArgumentError(
+        absl::StrCat("Missing symbol reference attribute: ",
+                     absl::string_view(attr_name.data(), attr_name.size())));
+  }
+  auto func = symbol_table.lookup<mlir::func::FuncOp>(sym_attr.getValue());
+  if (!func) {
+    return absl::InvalidArgumentError(
+        absl::StrCat("Callee function not found for attribute: ",
+                     absl::string_view(attr_name.data(), attr_name.size())));
+  }
+  return func;
 }
 
 // TFL::WhileOp has regions, so we add CallOp to call the FuncOp in the regions
 // if we have while ops.
-void AddRegionsForTflWhileOp(mlir::ModuleOp module) {
+Status AddRegionsForTflWhileOp(mlir::ModuleOp module) {
   mlir::SymbolTable symbol_table(module);
-  module.walk([&](mlir::TFL::WhileOp while_op) {
-    auto cond = symbol_table.lookup<mlir::func::FuncOp>(
-        llvm::cast<mlir::FlatSymbolRefAttr>(while_op->getAttr("cond"))
-            .getValue());
-    AddCallOpInWhileOpRegion(while_op.getCond(), cond);
+  Status status = absl::OkStatus();
+  module.walk([&](mlir::TFL::WhileOp while_op) -> mlir::WalkResult {
+    auto cond = LookupRegionCallee(symbol_table, while_op, "cond");
+    if (!cond.ok()) {
+      status = cond.status();
+      return mlir::WalkResult::interrupt();
+    }
+    AddCallOpInWhileOpRegion(while_op.getCond(), *cond);
     while_op->removeAttr("cond");
-    auto body = symbol_table.lookup<mlir::func::FuncOp>(
-        llvm::cast<mlir::FlatSymbolRefAttr>(while_op->getAttr("body"))
-            .getValue());
-    AddCallOpInWhileOpRegion(while_op.getBody(), body);
+    auto body = LookupRegionCallee(symbol_table, while_op, "body");
+    if (!body.ok()) {
+      status = body.status();
+      return mlir::WalkResult::interrupt();
+    }
+    AddCallOpInWhileOpRegion(while_op.getBody(), *body);
     while_op->removeAttr("body");
+    return mlir::WalkResult::advance();
   });
+  return status;
 }
 
-void AddRegionsForStableHLOOp(mlir::ModuleOp module) {
+Status AddRegionsForStableHLOOp(mlir::ModuleOp module) {
   mlir::SymbolTable symbol_table(module);
+  llvm::SmallPtrSet<mlir::Operation*, 8> seen_funcs;
   std::vector<mlir::func::FuncOp> to_delete_funcs;
+  auto mark_for_deletion = [&](mlir::func::FuncOp func) {
+    if (seen_funcs.insert(func.getOperation()).second) {
+      to_delete_funcs.push_back(func);
+    }
+  };
+  Status status = absl::OkStatus();
+  auto inline_single_region = [&](mlir::Operation* op, mlir::Region& region,
+                                  llvm::StringRef attr_name) {
+    auto callee = LookupRegionCallee(symbol_table, op, attr_name);
+    if (!callee.ok()) {
+      status = callee.status();
+      return mlir::WalkResult::interrupt();
+    }
+    if ((*callee)->isAncestor(op)) {
+      status = absl::InvalidArgumentError(
+          "Region callee function cannot enclose the calling VHLO op.");
+      return mlir::WalkResult::interrupt();
+    }
+    Status inline_status = InlineVhloOpRegion(region, *callee);
+    if (!inline_status.ok()) {
+      status = inline_status;
+      return mlir::WalkResult::interrupt();
+    }
+    op->removeAttr(attr_name);
+    mark_for_deletion(*callee);
+    return mlir::WalkResult::advance();
+  };
+
   module.walk([&](mlir::vhlo::ReduceOpV1 reduce_op) {
-    auto body = symbol_table.lookup<mlir::func::FuncOp>(
-        llvm::cast<mlir::FlatSymbolRefAttr>(reduce_op->getAttr("body"))
-            .getValue());
-    InlineVhloOpRegion(reduce_op.getBody(), body);
-    reduce_op->removeAttr("body");
-    to_delete_funcs.push_back(body);
+    return inline_single_region(reduce_op, reduce_op.getBody(), "body");
   });
+  if (!status.ok()) return status;
+
   module.walk([&](mlir::vhlo::ReduceWindowOpV1 reduce_window_op) {
-    auto body = symbol_table.lookup<mlir::func::FuncOp>(
-        llvm::cast<mlir::FlatSymbolRefAttr>(reduce_window_op->getAttr("body"))
-            .getValue());
-    InlineVhloOpRegion(reduce_window_op.getBody(), body);
-    reduce_window_op->removeAttr("body");
-    to_delete_funcs.push_back(body);
+    return inline_single_region(reduce_window_op, reduce_window_op.getBody(),
+                                "body");
   });
+  if (!status.ok()) return status;
+
   module.walk([&](mlir::vhlo::ScatterOpV1 scatter_op) {
-    auto update_computation = symbol_table.lookup<mlir::func::FuncOp>(
-        llvm::cast<mlir::FlatSymbolRefAttr>(
-            scatter_op->getAttr(kScatterRegionFuncName))
-            .getValue());
-    InlineVhloOpRegion(scatter_op.getUpdateComputation(), update_computation);
-    scatter_op->removeAttr(kScatterRegionFuncName);
-    to_delete_funcs.push_back(update_computation);
+    return inline_single_region(scatter_op, scatter_op.getUpdateComputation(),
+                                kScatterRegionFuncName);
   });
+  if (!status.ok()) return status;
+
   module.walk([&](mlir::vhlo::SortOpV1 sort_op) {
-    auto comparator = symbol_table.lookup<mlir::func::FuncOp>(
-        llvm::cast<mlir::FlatSymbolRefAttr>(sort_op->getAttr("comparator"))
-            .getValue());
-    InlineVhloOpRegion(sort_op.getComparator(), comparator);
-    sort_op->removeAttr("comparator");
-    to_delete_funcs.push_back(comparator);
+    return inline_single_region(sort_op, sort_op.getComparator(), "comparator");
   });
-  module.walk([&](mlir::vhlo::CaseOpV1 case_op) {
-    auto branches = llvm::cast<mlir::ArrayAttr>(case_op->getAttr("branches"));
-    for (int i = 0; i < branches.size(); ++i) {
-      auto branch_func_name =
-          llvm::cast<mlir::SymbolRefAttr>(branches[i]).getLeafReference();
-      auto branch_func =
-          symbol_table.lookup<mlir::func::FuncOp>(branch_func_name);
+  if (!status.ok()) return status;
+
+  module.walk([&](mlir::vhlo::CaseOpV1 case_op) -> mlir::WalkResult {
+    auto branches = case_op->getAttrOfType<mlir::ArrayAttr>("branches");
+    if (!branches || branches.size() != case_op.getNumRegions()) {
+      status = absl::InvalidArgumentError(
+          "Missing or mismatched branches attribute on vhlo.case_v1.");
+      return mlir::WalkResult::interrupt();
+    }
+    for (size_t i = 0; i < branches.size(); ++i) {
+      auto branch_sym = llvm::dyn_cast<mlir::SymbolRefAttr>(branches[i]);
+      if (!branch_sym) {
+        status = absl::InvalidArgumentError(
+            "Invalid branch symbol reference on vhlo.case_v1.");
+        return mlir::WalkResult::interrupt();
+      }
+      auto branch_func = symbol_table.lookup<mlir::func::FuncOp>(
+          branch_sym.getLeafReference());
+      if (!branch_func) {
+        status = absl::InvalidArgumentError(
+            "Branch callee function not found on vhlo.case_v1.");
+        return mlir::WalkResult::interrupt();
+      }
+      if (branch_func->isAncestor(case_op)) {
+        status = absl::InvalidArgumentError(
+            "Branch callee function cannot enclose vhlo.case_v1.");
+        return mlir::WalkResult::interrupt();
+      }
+      if (branch_func.getNumArguments() + 1 > case_op->getNumOperands()) {
+        status = absl::InvalidArgumentError(
+            "Insufficient operands on vhlo.case_v1 for branch arguments.");
+        return mlir::WalkResult::interrupt();
+      }
 
       mlir::IRMapping mapper;
-      for (int j = 0; j < branch_func.getNumArguments(); ++j) {
+      for (unsigned j = 0; j < branch_func.getNumArguments(); ++j) {
         mapper.map(branch_func.getArgument(j), case_op->getOperand(j + 1));
       }
 
-      InlineVhloOpRegion(case_op.getRegion(i), branch_func, mapper);
+      Status inline_status =
+          InlineVhloOpRegion(case_op.getRegion(i), branch_func, mapper);
+      if (!inline_status.ok()) {
+        status = inline_status;
+        return mlir::WalkResult::interrupt();
+      }
       if (!case_op.getRegion(i).empty() &&
           case_op.getRegion(i).front().getNumArguments() > 0) {
         case_op.getRegion(i).front().eraseArguments(
             [](mlir::BlockArgument arg) { return true; });
       }
-      to_delete_funcs.push_back(branch_func);
+      mark_for_deletion(branch_func);
     }
     case_op->removeAttr("branches");
     while (case_op->getNumOperands() > 1) {
       case_op->eraseOperand(1);
     }
+    return mlir::WalkResult::advance();
   });
-  module.walk([&](mlir::vhlo::WhileOpV1 while_op) {
-    auto cond = symbol_table.lookup<mlir::func::FuncOp>(
-        llvm::cast<mlir::FlatSymbolRefAttr>(while_op->getAttr("cond"))
-            .getValue());
-    InlineVhloOpRegion(while_op.getCond(), cond);
-    while_op->removeAttr("cond");
-    auto body = symbol_table.lookup<mlir::func::FuncOp>(
-        llvm::cast<mlir::FlatSymbolRefAttr>(while_op->getAttr("body"))
-            .getValue());
-    InlineVhloOpRegion(while_op.getBody(), body);
-    while_op->removeAttr("body");
-    to_delete_funcs.push_back(body);
-    to_delete_funcs.push_back(cond);
+  if (!status.ok()) return status;
+
+  module.walk([&](mlir::vhlo::WhileOpV1 while_op) -> mlir::WalkResult {
+    if (inline_single_region(while_op, while_op.getCond(), "cond")
+            .wasInterrupted()) {
+      return mlir::WalkResult::interrupt();
+    }
+    return inline_single_region(while_op, while_op.getBody(), "body");
   });
+  if (!status.ok()) return status;
+
   for (auto& func : to_delete_funcs) {
     func.erase();
   }
+  return absl::OkStatus();
 }
 }  // namespace
 
@@ -2076,6 +2483,9 @@ OwningOpRef<mlir::ModuleOp> tflite::FlatBufferToMlir(
   }
 
   std::unique_ptr<ModelT> model(model_ptr->GetModel()->UnPack());
+  if (model == nullptr) {
+    return emitError(base_loc, "couldn't unpack flatbuffer model"), nullptr;
+  }
 
   auto builder = Builder(context);
 
@@ -2088,11 +2498,18 @@ OwningOpRef<mlir::ModuleOp> tflite::FlatBufferToMlir(
   mlir::StringSet<> seen_attr;
   DebugMetadata debug_metadata;
   for (const auto& metadata : model->metadata) {
+    if (metadata == nullptr) {
+      return emitError(base_loc, "null metadata entry"), nullptr;
+    }
     if (metadata->name == tflite::kModelControlDependenciesMetadataKey) {
+      if (!IsValidIndex(metadata->buffer, model->buffers)) {
+        return emitError(base_loc, "invalid metadata buffer index"), nullptr;
+      }
       llvm::ArrayRef<uint8_t> data(model->buffers[metadata->buffer]->data);
       if (!ParseModelControlDependencies(
               reinterpret_cast<const char*>(data.data()), data.size(),
-              &model_control_dependencies)) {
+              &model_control_dependencies) ||
+          model_control_dependencies.size() != model->subgraphs.size()) {
         return emitError(base_loc,
                          "invalid model_control_dependencies metadata"),
                nullptr;
@@ -2109,6 +2526,10 @@ OwningOpRef<mlir::ModuleOp> tflite::FlatBufferToMlir(
       metadata_attrs.emplace_back(builder.getStringAttr(metadata->name),
                                   builder.getStringAttr("true"));
       continue;
+    }
+
+    if (!IsValidIndex(metadata->buffer, model->buffers)) {
+      return emitError(base_loc, "invalid metadata buffer index"), nullptr;
     }
 
     if (metadata->name == "debug_metadata") {
@@ -2131,32 +2552,37 @@ OwningOpRef<mlir::ModuleOp> tflite::FlatBufferToMlir(
 
   std::vector<std::string> func_names;
   for (auto& subgraph : model->subgraphs) {
+    if (subgraph == nullptr) {
+      return emitError(base_loc, "null subgraph in model"), nullptr;
+    }
     func_names.push_back(subgraph->name);
   }
 
-  auto module = mlir::ModuleOp::create(base_loc);
+  OwningOpRef<mlir::ModuleOp> module = mlir::ModuleOp::create(base_loc);
   // We currently don't use this to make decisions, but we could
   // use it in exports or if there are breaking changes
-  module->setAttr("tfl.schema_version",
-                  builder.getI32IntegerAttr(model->version));
+  (*module)->setAttr("tfl.schema_version",
+                     builder.getI32IntegerAttr(model->version));
   if (!model->description.empty()) {
-    module->setAttr("tfl.description",
-                    builder.getStringAttr(model->description));
+    (*module)->setAttr("tfl.description",
+                       builder.getStringAttr(model->description));
   }
 
   if (!metadata_attrs.empty()) {
-    module->setAttr("tfl.metadata", builder.getDictionaryAttr(metadata_attrs));
+    (*module)->setAttr("tfl.metadata",
+                       builder.getDictionaryAttr(metadata_attrs));
   }
 
   if (!model->signature_defs.empty()) {
-    module->setAttr("tf_saved_model.semantics",
-                    mlir::UnitAttr::get(builder.getContext()));
+    (*module)->setAttr("tf_saved_model.semantics",
+                       mlir::UnitAttr::get(builder.getContext()));
   }
 
   absl::flat_hash_map<uint32_t, tflite::SignatureDefT*>
       subgraph_to_signature_map;
-  for (int i = 0; i < model->signature_defs.size(); i++) {
+  for (size_t i = 0; i < model->signature_defs.size(); i++) {
     auto* signature_def = model->signature_defs[i].get();
+    if (signature_def == nullptr) continue;
     const uint32_t subgraph_index = signature_def->subgraph_index;
     subgraph_to_signature_map[subgraph_index] = signature_def;
   }
@@ -2187,18 +2613,22 @@ OwningOpRef<mlir::ModuleOp> tflite::FlatBufferToMlir(
                  << subgraph->name << ": " << func_or_error.status().message(),
              nullptr;
     }
-    module.push_back(std::move(func_or_error).value());
+    module->push_back(std::move(func_or_error).value());
   }
-  AddRegionsForTflWhileOp(module);
-  AddRegionsForStableHLOOp(module);
+  if (Status status = AddRegionsForTflWhileOp(*module); !status.ok()) {
+    return emitError(base_loc, std::string(status.message())), nullptr;
+  }
+  if (Status status = AddRegionsForStableHLOOp(*module); !status.ok()) {
+    return emitError(base_loc, std::string(status.message())), nullptr;
+  }
   if (!disable_vhlo_to_stablehlo) {
-    mlir::PassManager pass_manager(module.getContext());
+    mlir::PassManager pass_manager(module->getContext());
     pass_manager.addPass(mlir::odml::createLegalizeVhloToStablehloPass());
     pass_manager.addPass(mlir::createReconcileUnrealizedCastsPass());
-    auto result = pass_manager.run(module);
+    auto result = pass_manager.run(*module);
     if (failed(result)) {
       return nullptr;
     }
   }
-  return OwningOpRef<mlir::ModuleOp>(module);
+  return module;
 }
