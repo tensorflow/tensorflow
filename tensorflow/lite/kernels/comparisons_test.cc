@@ -987,5 +987,108 @@ TEST(ComparisonsTest, QuantizedInt8LessEqualWithBroadcast) {
         << "With shape number " << i;
   }
 }
+
+TEST(QuantizedComparisonsTest, GreaterInt8QuantizedScaleGreaterThanOne) {
+  ComparisonOpModel model({TensorType_INT8, {1, 1, 1, 4}, 0, 0, 2.925f, -128},
+                          {TensorType_INT8, {1, 1, 1, 4}, 0, 0, 12.705f, -128},
+                          TensorType_INT8, BuiltinOperator_GREATER);
+  // Real values:
+  // input1: {0, 292.5, 585.0, 745.875}
+  // input2: {0, 381.15, 508.2, 3239.775}
+  model.PopulateTensor<int8_t>(model.input1(), {-128, -28, 72, 127});
+  model.PopulateTensor<int8_t>(model.input2(), {-128, -98, -88, 127});
+  ASSERT_EQ(model.Invoke(), kTfLiteOk);
+
+  EXPECT_THAT(model.GetOutput(), ElementsAre(false, false, true, false));
+}
+
+TEST(QuantizedComparisonsTest,
+     GreaterInt8QuantizedScaleGreaterThanOneWithBroadcast) {
+  ComparisonOpModel model({TensorType_INT8, {1, 2, 2, 1}, 0, 0, 2.5f, 0},
+                          {TensorType_INT8, {}, 0, 0, 5.0f, 0}, TensorType_INT8,
+                          BuiltinOperator_GREATER);
+  // Real values: input1 = {-25, 25, 30, 50}, input2 = {25}.
+  model.PopulateTensor<int8_t>(model.input1(), {-10, 10, 12, 20});
+  model.PopulateTensor<int8_t>(model.input2(), {5});
+  ASSERT_EQ(model.Invoke(), kTfLiteOk);
+
+  EXPECT_THAT(model.GetOutput(), ElementsAre(false, false, true, true));
+}
+
+TEST(QuantizedComparisonsTest, LessInt8QuantizedUnitScaleAndZeroPoint) {
+  ComparisonOpModel model({TensorType_INT8, {1, 1, 1, 2}, 0, 0, 1.f, -50},
+                          {TensorType_INT8, {1, 1, 1, 2}, 0, 0, 0.5f, 0},
+                          TensorType_INT8, BuiltinOperator_LESS);
+  // Real values: input1 = {50, 5}, input2 = {10, 10}.
+  model.PopulateTensor<int8_t>(model.input1(), {0, -45});
+  model.PopulateTensor<int8_t>(model.input2(), {20, 20});
+  ASSERT_EQ(model.Invoke(), kTfLiteOk);
+
+  EXPECT_THAT(model.GetOutput(), ElementsAre(false, true));
+}
+
+TEST(QuantizedComparisonsTest, EqualUInt8QuantizedScaleGreaterThanOne) {
+  ComparisonOpModel model({TensorType_UINT8, {1, 1, 1, 4}, 0, 0, 2.f, 0},
+                          {TensorType_UINT8, {1, 1, 1, 4}, 0, 0, 4.f, 0},
+                          TensorType_UINT8, BuiltinOperator_EQUAL);
+  // Real values: input1 = {0, 20, 40, 50}, input2 = {0, 20, 44, 48}.
+  model.PopulateTensor<uint8_t>(model.input1(), {0, 10, 20, 25});
+  model.PopulateTensor<uint8_t>(model.input2(), {0, 5, 11, 12});
+  ASSERT_EQ(model.Invoke(), kTfLiteOk);
+
+  EXPECT_THAT(model.GetOutput(), ElementsAre(true, true, false, false));
+}
+
+TEST(QuantizedComparisonsTest, EqualInt8QuantizedSmallScale) {
+  // Adjacent quantized values must stay distinct even when the scale is small.
+  ComparisonOpModel model({TensorType_INT8, {1, 2, 2, 1}, 0, 0, 1e-4f, 0},
+                          {TensorType_INT8, {1, 2, 2, 1}, 0, 0, 1e-4f, 0},
+                          TensorType_INT8, BuiltinOperator_EQUAL);
+  model.PopulateTensor<int8_t>(model.input1(), {0, 1, 50, -128});
+  model.PopulateTensor<int8_t>(model.input2(), {1, 1, 51, -127});
+  ASSERT_EQ(model.Invoke(), kTfLiteOk);
+
+  EXPECT_THAT(model.GetOutput(), ElementsAre(false, true, false, false));
+}
+
+TEST(QuantizedComparisonsTest, InvalidScalesRejectedInPrepare) {
+  const float invalid_scales[] = {0.0f, -1.0f,
+                                  std::numeric_limits<float>::infinity(),
+                                  std::numeric_limits<float>::quiet_NaN()};
+  for (float bad_scale : invalid_scales) {
+    ComparisonOpModel model({TensorType_INT8, {1, 4}, 0, 0, bad_scale, 0},
+                            {TensorType_INT8, {1, 4}, 0, 0, 1.0f, 0},
+                            TensorType_INT8, BuiltinOperator_GREATER,
+                            /*allocate=*/false);
+    EXPECT_EQ(model.AllocateTensors(), kTfLiteError);
+  }
+}
+
+TEST(QuantizedComparisonsTest, OutOfRangeZeroPointRejectedInPrepare) {
+  ComparisonOpModel int8_model({TensorType_INT8, {1, 4}, 0, 0, 1.0f, 2049},
+                               {TensorType_INT8, {1, 4}, 0, 0, 1.0f, 0},
+                               TensorType_INT8, BuiltinOperator_GREATER,
+                               /*allocate=*/false);
+  EXPECT_EQ(int8_model.AllocateTensors(), kTfLiteError);
+
+  ComparisonOpModel uint8_model({TensorType_UINT8, {1, 4}, 0, 0, 1.0f, -1},
+                                {TensorType_UINT8, {1, 4}, 0, 0, 1.0f, 0},
+                                TensorType_UINT8, BuiltinOperator_EQUAL,
+                                /*allocate=*/false);
+  EXPECT_EQ(uint8_model.AllocateTensors(), kTfLiteError);
+
+  ComparisonOpModel int16_model({TensorType_INT16, {1, 4}, 0, 0, 1.0f, 40000},
+                                {TensorType_INT16, {1, 4}, 0, 0, 1.0f, 0},
+                                TensorType_INT16, BuiltinOperator_LESS,
+                                /*allocate=*/false);
+  EXPECT_EQ(int16_model.AllocateTensors(), kTfLiteError);
+}
+
+TEST(QuantizedComparisonsTest, Int16MismatchedQuantizationRejectedInPrepare) {
+  ComparisonOpModel model({TensorType_INT16, {1, 4}, 0, 0, 1.0f, 0},
+                          {TensorType_INT16, {1, 4}}, TensorType_INT16,
+                          BuiltinOperator_EQUAL, /*allocate=*/false);
+  EXPECT_EQ(model.AllocateTensors(), kTfLiteError);
+}
 }  // namespace
 }  // namespace tflite
