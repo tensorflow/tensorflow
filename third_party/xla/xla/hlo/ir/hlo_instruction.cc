@@ -5570,6 +5570,9 @@ static UseKind OperandElementUse(const HloInstruction& instr,
         }
       }
       return UseKind::kReuse;
+    case HloOpcode::kDynamicSlice:
+      // Dynamic-slice reuses only start_indices.
+      return operand_num == 0 ? UseKind::kUse : UseKind::kReuse;
     case HloOpcode::kDynamicUpdateSlice:
       // Dynamic-update-slice reuses only start_indices.
       if (operand_num == 0 || operand_num == 1) {

@@ -2684,6 +2684,24 @@ TEST_F(HloInstructionTest, GatherDoesNotReuseElements) {
   EXPECT_FALSE(root->ReusesOperandElements(1));
 }
 
+TEST_F(HloInstructionTest, DynamicSliceReusesOnlyStartIndices) {
+  constexpr char kHloString[] = R"(
+  HloModule test_module
+
+  ENTRY test {
+    input = f32[8,4] parameter(0)
+    start0 = s32[] parameter(1)
+    start1 = s32[] parameter(2)
+    ROOT slice = f32[2,4] dynamic-slice(input, start0, start1),
+      dynamic_slice_sizes={2,4}
+  })";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHloString));
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  EXPECT_FALSE(root->ReusesOperandElements(0));
+  EXPECT_TRUE(root->ReusesOperandElements(1));
+  EXPECT_TRUE(root->ReusesOperandElements(2));
+}
+
 TEST_F(HloInstructionTest, BackendConfigCanContainNonFiniteFloats) {
   HloComputation::Builder b(TestName());
   Shape shape = ShapeUtil::MakeShape(F32, {2, 2});
