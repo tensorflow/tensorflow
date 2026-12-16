@@ -869,10 +869,6 @@ class DefaultSchedulerCore : public SchedulerCore {
       std::shared_ptr<const HloReachabilityMap> reachability = nullptr) const;
   virtual void LogInstruction(const HloInstruction* instr) const;
 
-  // Schedules the given annotated node.
-  absl::Status AnnotatedSchedulingStep(
-      HloGraphNode* node,
-      DefaultSchedulerCore::SchedulingState* sched_state) const;
   // Schedules all of the nodes with the given annotation in computation.
   absl::Status ScheduleAnnotation(
       const HloComputation* computation, int64_t annotation,

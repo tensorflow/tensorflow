@@ -3380,9 +3380,6 @@ LatencyHidingScheduler::LatencyHidingStatistics(
     return it;
   };
   absl::flat_hash_map<AsyncKind, double> wasted_time_per_collective;
-  SchedulerConfig config;
-  config.schedule_send_recvs = true;
-  config.use_real_cost_model = true;
   auto instructions_post_order = computation->MakeInstructionPostOrder();
   HloScheduleGraph* schedule_graph;
   std::unique_ptr<HloScheduleGraph> schedule_graph_ptr;
