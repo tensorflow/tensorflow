@@ -42,6 +42,36 @@ xla_aot_compile_cpu(
     module = ":hlos/multiple_outputs.hlo",
 )
 
+xla_aot_compile_cpu(
+    name = "math_aot",
+    module = ":hlos/math.hlo",
+)
+
+# Same modules with a linked shared object (`SharedObjectProto`) in addition to
+# the object files.
+[
+    xla_aot_compile_cpu(
+        name = hlo + "_so_aot",
+        module = ":hlos/" + hlo + ".hlo",
+        tags = [
+            "no_mac",
+            "no_windows",
+        ],
+        target_compatible_with = select({
+            "//xla/tsl:linux_aarch64": [],
+            "//xla/tsl:linux_x86_64": [],
+            "//conditions:default": ["@platforms//os:none"],
+        }),
+        xla_flags = "--xla_cpu_aot_emit_shared_object=true",
+    )
+    for hlo in [
+        "add",
+        "dot",
+        "math",
+        "multiple_outputs",
+    ]
+]
+
 # Used to test that libraries can handle loading the aot files.
 # This test is here mostly as an example of how one might want to use the generated files.
 cc_library(
@@ -86,6 +116,49 @@ xla_cc_test(
         "@com_google_absl//absl/log:check",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_matchers",
+        "@com_google_googletest//:gtest_main",
+        "@tsl//tsl/platform",
+        "@tsl//tsl/platform:path",
+    ],
+)
+
+xla_cc_test(
+    name = "xla_aot_function_shared_object_test",
+    srcs = ["xla_aot_function_shared_object_test.cc"],
+    data = [
+        ":add_aot",
+        ":add_so_aot",
+        ":dot_aot",
+        ":dot_so_aot",
+        ":math_aot",
+        ":math_so_aot",
+        ":multiple_outputs_aot",
+        ":multiple_outputs_so_aot",
+    ],
+    tags = [
+        "no_mac",
+        "no_windows",
+        "not_run:arm",
+    ],
+    target_compatible_with = select({
+        "//xla/tsl:linux_aarch64": [],
+        "//xla/tsl:linux_x86_64": [],
+        "//conditions:default": ["@platforms//os:none"],
+    }),
+    deps = [
+        "//xla/backends/cpu:alignment",
+        "//xla/backends/cpu/lite_aot:xla_aot_function",
+        "//xla/backends/cpu/runtime/thunk_serdes:dot_thunk_serdes",  # buildcleaner: keep
+        "//xla/service/cpu:executable_proto_cc",
+        "//xla/service/cpu:function_library_loader",
+        "//xla/service/cpu:orc_function_library_loader",
+        "//xla/service/cpu:shared_object_function_library_loader",
+        "//xla/tsl/platform:env",
+        "@com_google_absl//absl/log:check",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
         "@com_google_googletest//:gtest_main",
         "@tsl//tsl/platform",
         "@tsl//tsl/platform:path",
