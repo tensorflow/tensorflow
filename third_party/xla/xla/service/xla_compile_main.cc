@@ -133,6 +133,15 @@ int main(int argc, char* argv[]) {
       tsl::Flag("num_replicas", &options.num_replicas,
                 "The number of replicas."),
       tsl::Flag(
+          "gpu_topology", &options.gpu_options.gpu_topology,
+          "Target GPU topology for AOT compilation: either an inline spec "
+          "([<platform>:]<slices>x<hosts_per_slice>x<gpus_per_host>, where a "
+          "slice is an fast-interconnect(NVlink) domain, e.g. 'gb300:1x2x4') "
+          "or "
+          "a GpuTopologyProto file. This is needed for multi-host "
+          "modules otherwise the topology is derived from the module which "
+          "assumes a single host."),
+      tsl::Flag(
           "target_platform_version",
           &options.gpu_options.target_platform_version,
           "The name of the target platform version, e.g. 'oberon_b200'. If "

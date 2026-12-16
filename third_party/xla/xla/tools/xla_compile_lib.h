@@ -26,6 +26,7 @@ limitations under the License.
 #include "absl/strings/string_view.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/service/compiler.h"
+#include "xla/service/gpu_topology.h"
 #include "xla/service/symbol_repository.h"
 #include "xla/service/xla_compile_result.pb.h"
 #include "xla/tools/xla_cpu_compile_lib.h"
@@ -52,7 +53,8 @@ absl::StatusOr<std::string> CompileExecutable(
     int32_t num_partitions, int32_t num_replicas, CompilationResult& result,
     absl::string_view target_platform_version = "",
     bool use_attached_device = false,
-    const CpuSanitizerOptions& cpu_sanitizer_options = {});
+    const CpuSanitizerOptions& cpu_sanitizer_options = {},
+    std::optional<GpuTopology> gpu_topology = std::nullopt);
 
 // Merges the measured duration into compilation_result and writes
 // compilation_result to result_output_file in the wire format.
@@ -90,6 +92,11 @@ struct XlaCompileOptions {
     bool use_attached_device = false;
     std::string autotune_results_path;
     std::string target_platform_version;
+    // Target GPU topology for AOT compilation, as accepted by
+    // ParseGpuTopology: an inline spec
+    // `[<platform>:]<slices>x<hosts_per_slice>x<gpus_per_host>` or a
+    // GpuTopologyProto file. A slice is a fast-interconnect(NVlink) domain.
+    std::string gpu_topology;
   };
 
   // CPU-specific options.
