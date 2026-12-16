@@ -19,7 +19,6 @@ limitations under the License.
 #include <utility>
 
 #include "mlir/IR/MLIRContext.h"
-#include "xla/backends/core/mlir_context_pool.h"
 #include "xla/backends/gpu/hlo/analysis/alias_info.h"
 #include "xla/backends/gpu/hlo/analysis/cost_model/gpu_hlo_cost_analysis.h"
 #include "xla/backends/gpu/hlo/transforms/config_aware_cse.h"
@@ -33,6 +32,7 @@ limitations under the License.
 #include "xla/backends/gpu/hlo/transforms/ragged_dot_fusion_rewriter.h"
 #include "xla/backends/gpu/hlo/transforms/sort_iota_fusion.h"
 #include "xla/backends/gpu/hlo/transforms/variadic_op_splitter.h"
+#include "xla/core/mlir_context_pool.h"
 #include "xla/hlo/pass/hlo_pass_fix.h"
 #include "xla/hlo/pass/hlo_pass_pipeline.h"
 #include "xla/hlo/transforms/layout_assignment.h"

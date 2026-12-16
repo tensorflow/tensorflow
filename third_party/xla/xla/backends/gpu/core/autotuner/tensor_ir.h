@@ -22,9 +22,9 @@ limitations under the License.
 
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
-#include "xla/backends/core/autotuner/backends.pb.h"
-#include "xla/backends/core/autotuner/codegen_backend.h"
 #include "xla/backends/gpu/core/autotuner/gpu_codegen_backend.h"
+#include "xla/core/autotuner/backends.pb.h"
+#include "xla/core/autotuner/codegen_backend.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/service/compiler.h"
 #include "xla/xla.pb.h"

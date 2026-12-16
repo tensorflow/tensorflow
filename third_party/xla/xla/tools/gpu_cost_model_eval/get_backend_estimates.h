@@ -18,8 +18,8 @@ limitations under the License.
 
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
-#include "xla/backends/core/autotuner/autotuning.pb.h"
 #include "xla/backends/gpu/target_config/target_config.h"
+#include "xla/core/autotuner/autotuning.pb.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/tools/gpu_cost_model_eval/config_estimates.pb.h"
 #include "xla/xla.pb.h"

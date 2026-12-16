@@ -18,8 +18,8 @@ syntax = "proto3";
 package xla.gpu;
 
 import "google/protobuf/duration.proto";
-import "xla/backends/core/autotuner/backend_config.proto";
-import "xla/backends/core/autotuner/backends.proto";
+import "xla/core/autotuner/backend_config.proto";
+import "xla/core/autotuner/backends.proto";
 
 // Runtime estimate produced by a CodegenBackend for a single config.
 message ConfigEstimate {

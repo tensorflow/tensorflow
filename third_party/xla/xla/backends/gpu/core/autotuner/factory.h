@@ -22,9 +22,9 @@ limitations under the License.
 
 #include "absl/types/span.h"
 #include "mlir/IR/MLIRContext.h"
-#include "xla/backends/core/autotuner/backends.pb.h"
-#include "xla/backends/core/autotuner/codegen_backend.h"
 #include "xla/backends/gpu/hlo/analysis/cost_model/gpu_indexing_performance_model.h"
+#include "xla/core/autotuner/backends.pb.h"
+#include "xla/core/autotuner/codegen_backend.h"
 #include "xla/hlo/analysis/alias_info.h"
 #include "xla/service/compiler.h"
 #include "xla/service/hlo_cost_analysis.h"

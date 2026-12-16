@@ -29,8 +29,8 @@ from absl import app
 from absl import flags
 from google.protobuf import text_format
 
-from xla.backends.core.autotuner import autotuning_pb2
-from xla.backends.core.autotuner import backends_pb2
+from xla.core.autotuner import autotuning_pb2
+from xla.core.autotuner import backends_pb2
 from xla.tools.gpu_cost_model_eval import config_estimates_pb2
 
 _DUMP_DIR = flags.DEFINE_string(

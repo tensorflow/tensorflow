@@ -26,8 +26,8 @@ limitations under the License.
 #include <gtest/gtest.h>
 #include "absl/status/status.h"
 #include "xla/autotuning.pb.h"
-#include "xla/backends/core/autotuner/autotuner_cache_interface.h"
-#include "xla/backends/core/autotuner/backends.pb.h"
+#include "xla/core/autotuner/autotuner_cache_interface.h"
+#include "xla/core/autotuner/backends.pb.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/parser/hlo_parser.h"
 #include "xla/literal_util.h"

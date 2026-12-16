@@ -18,7 +18,7 @@ limitations under the License.
 
 #include <optional>
 
-#include "xla/backends/core/autotuner/backends.pb.h"
+#include "xla/core/autotuner/backends.pb.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 
 namespace xla::gpu {

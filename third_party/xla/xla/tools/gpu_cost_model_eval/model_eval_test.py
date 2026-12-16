@@ -19,7 +19,7 @@ from unittest import mock
 from absl.testing import absltest
 from google.protobuf import text_format
 
-from xla.backends.core.autotuner import autotuning_pb2
+from xla.core.autotuner import autotuning_pb2
 from xla.tools.gpu_cost_model_eval import config_estimates_pb2
 from xla.tools.gpu_cost_model_eval import model_eval
 

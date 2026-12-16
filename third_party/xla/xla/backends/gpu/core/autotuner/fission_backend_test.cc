@@ -35,13 +35,12 @@ limitations under the License.
 #include "mlir/IR/MLIRContext.h"
 #include "xla/autotune_results.pb.h"
 #include "xla/autotuning.pb.h"
-#include "xla/backends/core/autotuner/codegen_backend.h"
+#include "xla/core/autotuner/codegen_backend.h"
 #if GOOGLE_CUDA
 #include "xla/backends/gpu/core/autotuner/cublaslt.h"
 #elif TENSORFLOW_USE_ROCM
 #include "xla/backends/gpu/core/autotuner/hipblaslt.h"
 #endif
-#include "xla/backends/core/mlir_context_pool.h"
 #include "xla/backends/gpu/codegen/emitters/mlir_kernel_emitter.h"
 #include "xla/backends/gpu/core/autotuner/gpu_codegen_backend.h"
 #include "xla/backends/gpu/hlo/analysis/alias_info.h"
@@ -49,6 +48,7 @@ limitations under the License.
 #include "xla/backends/gpu/hlo/transforms/gemm_rewriter.h"
 #include "xla/backends/gpu/hlo/transforms/scaled_dot_rewriter.h"
 #include "xla/backends/gpu/runtime/gpu_executable.h"
+#include "xla/core/mlir_context_pool.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_module.h"
