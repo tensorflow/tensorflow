@@ -1357,30 +1357,50 @@ class CommonPjRtLoadedExecutable : public PjRtLoadedExecutable {
 
 class CommonPjRtRawBufferImpl : public PjRtRawBuffer {
  public:
+  struct HostToDeviceChunk {
+    // Source bytes in host memory.
+    absl::Span<const uint8_t> data;
+
+    // Destination byte offset in this raw buffer.
+    int64_t device_offset;
+  };
+
+  struct DeviceToHostChunk {
+    // Destination bytes in host memory.
+    absl::Span<uint8_t> data;
+
+    // Source byte offset in this raw buffer.
+    int64_t device_offset;
+  };
+
   Future<> CopyRawHostToDevice(const void* src, int64_t offset,
                                int64_t transfer_size) override;
 
   Future<> CopyRawDeviceToHost(void* dst, int64_t offset,
                                int64_t transfer_size) override;
 
-  // Copies sequential host `chunks` into this buffer starting at offset 0 after
-  // `dependencies` become ready, or returns `std::nullopt` if batched chunk
-  // copies are not supported. The caller must keep the memory referenced by
-  // `chunks` alive until the returned event completes.
+  // Copies host `chunks` into this buffer at each chunk's `device_offset`
+  // after `dependencies` become ready, or returns `std::nullopt` if batched
+  // chunk copies are not supported. Each chunk's device range must be within
+  // bounds; device ranges may be in any order and leave gaps, but must not
+  // overlap. The caller must keep the memory referenced by `chunks` alive
+  // until the returned event completes.
   virtual std::optional<absl::StatusOr<PjRtDeviceEventRef>>
   CopyChunksFromHostToDeviceAndReturnEvent(
-      absl::Span<const absl::Span<const uint8_t>> chunks,
+      absl::Span<const HostToDeviceChunk> chunks,
       PjRtDeviceEventRefVector dependencies) {
     return std::nullopt;
   }
 
-  // Copies from this buffer starting at offset 0 into sequential host `chunks`
+  // Copies from this buffer at each chunk's `device_offset` into host `chunks`
   // after `dependencies` become ready, or returns `std::nullopt` if batched
-  // chunk copies are not supported. The caller must keep the memory referenced
-  // by `chunks` alive until the returned event completes.
+  // chunk copies are not supported. Each chunk's device range must be within
+  // bounds; device ranges may be in any order, leave gaps, and overlap, while
+  // destination host ranges must not overlap. The caller must keep the memory
+  // referenced by `chunks` alive until the returned event completes.
   virtual std::optional<absl::StatusOr<PjRtDeviceEventRef>>
   CopyChunksFromDeviceToHostAndReturnEvent(
-      absl::Span<const absl::Span<uint8_t>> chunks,
+      absl::Span<const DeviceToHostChunk> chunks,
       PjRtDeviceEventRefVector dependencies) {
     return std::nullopt;
   }

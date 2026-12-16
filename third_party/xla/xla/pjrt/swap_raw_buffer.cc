@@ -120,15 +120,23 @@ void ForEachChunkSpan(const SwapChunkStorage& storage, int64_t abs_offset,
   }
 }
 
-template <typename ByteT>
-absl::InlinedVector<absl::Span<ByteT>, 8> BuildChunkSpans(
+// Builds contiguous chunk descriptors covering `[abs_offset, abs_offset +
+// byte_size)` in `storage`, with `device_offset` starting at 0 (relative to
+// `abs_offset`).
+template <typename ChunkT>
+absl::InlinedVector<ChunkT, 8> BuildDeviceChunks(
     const SwapChunkStorage& storage, int64_t abs_offset, size_t byte_size) {
-  absl::InlinedVector<absl::Span<ByteT>, 8> chunks;
-  ForEachChunkSpan(storage, abs_offset, byte_size,
-                   [&chunks](uint8_t* chunk_ptr, int64_t /*rel_offset*/,
-                             int64_t copy_bytes) {
-                     chunks.push_back(absl::Span<ByteT>(chunk_ptr, copy_bytes));
-                   });
+  absl::InlinedVector<ChunkT, 8> chunks;
+  ForEachChunkSpan(
+      storage, abs_offset, byte_size,
+      [&chunks](uint8_t* chunk_ptr, int64_t rel_offset, int64_t copy_bytes) {
+        using SpanT = decltype(ChunkT::data);
+        ChunkT chunk = {
+            .data = SpanT(chunk_ptr, copy_bytes),
+            .device_offset = rel_offset,
+        };
+        chunks.push_back(chunk);
+      });
   return chunks;
 }
 
@@ -292,21 +300,19 @@ void CompleteCopyWithEvent(absl::StatusOr<PjRtDeviceEventRef> transfer_event,
   primary_promise.Set(std::move(event));
 }
 
-template <typename TransferOneFn>
+template <typename ChunkT, typename TransferOneFn>
 absl::StatusOr<PjRtDeviceEventRef> CopyChunksWithEvents(
-    PjRtMemorySpace* memory_space, absl::Span<const absl::Span<uint8_t>> chunks,
+    PjRtMemorySpace* memory_space, absl::Span<const ChunkT> chunks,
     TransferOneFn transfer_one) {
   absl::InlinedVector<PjRtDeviceEventRef, 8> chunk_events;
   chunk_events.reserve(chunks.size());
-  int64_t offset = 0;
-  for (absl::Span<uint8_t> chunk : chunks) {
-    absl::StatusOr<PjRtDeviceEventRef> ev = transfer_one(chunk, offset);
+  for (const ChunkT& chunk : chunks) {
+    absl::StatusOr<PjRtDeviceEventRef> ev = transfer_one(chunk);
     if (!ev.ok()) {
       return JoinChunkEvents(memory_space, std::move(chunk_events),
                              ev.status());
     }
     chunk_events.push_back(*std::move(ev));
-    offset += chunk.size();
   }
   return JoinChunkEvents(memory_space, std::move(chunk_events));
 }
@@ -626,8 +632,9 @@ void SwapRawBuffer::ScheduleCopyTo(
       byte_size_ == dst_raw_buffer->GetOnDeviceSizeInBytes()) {
     if (auto* common_dst =
             dst_raw_buffer->down_cast<CommonPjRtRawBufferImpl>()) {
-      absl::InlinedVector<absl::Span<const uint8_t>, 8> chunks =
-          BuildChunkSpans<const uint8_t>(storage(), slice_offset_, byte_size_);
+      absl::InlinedVector<HostToDeviceChunk, 8> chunks =
+          BuildDeviceChunks<HostToDeviceChunk>(storage(), slice_offset_,
+                                               byte_size_);
       if (std::optional<absl::StatusOr<PjRtDeviceEventRef>> maybe_h2d_event =
               common_dst->CopyChunksFromHostToDeviceAndReturnEvent(
                   chunks, transfer_dependency_events);
@@ -692,14 +699,15 @@ void SwapRawBuffer::ScheduleCopyTo(
           return;
         }
 
-        absl::InlinedVector<absl::Span<uint8_t>, 8> chunks =
-            BuildChunkSpans<uint8_t>(src_buf->storage(), src_buf->slice_offset_,
-                                     src_buf->byte_size_);
+        absl::InlinedVector<HostToDeviceChunk, 8> chunks =
+            BuildDeviceChunks<HostToDeviceChunk>(src_buf->storage(),
+                                                 src_buf->slice_offset_,
+                                                 src_buf->byte_size_);
         absl::StatusOr<PjRtDeviceEventRef> h2d_event = CopyChunksWithEvents(
-            dst_raw_buffer->memory_space(), chunks,
-            [&](absl::Span<uint8_t> chunk, int64_t offset) {
+            dst_raw_buffer->memory_space(), absl::MakeConstSpan(chunks),
+            [&](const HostToDeviceChunk& chunk) {
               return dst_raw_buffer->CopyRawHostToDeviceAndReturnEvent(
-                  chunk.data(), offset, chunk.size());
+                  chunk.data.data(), chunk.device_offset, chunk.data.size());
             });
         CompleteCopyWithEvent(std::move(h2d_event), std::move(src_buf),
                               std::move(dst_raw_buffer),
@@ -718,8 +726,9 @@ void SwapRawBuffer::ScheduleCopyFrom(
       byte_size_ == src_raw_buffer->GetOnDeviceSizeInBytes()) {
     if (auto* common_src =
             src_raw_buffer->down_cast<CommonPjRtRawBufferImpl>()) {
-      absl::InlinedVector<absl::Span<uint8_t>, 8> chunks =
-          BuildChunkSpans<uint8_t>(storage(), slice_offset_, byte_size_);
+      absl::InlinedVector<DeviceToHostChunk, 8> chunks =
+          BuildDeviceChunks<DeviceToHostChunk>(storage(), slice_offset_,
+                                               byte_size_);
       if (std::optional<absl::StatusOr<PjRtDeviceEventRef>> maybe_d2h_event =
               common_src->CopyChunksFromDeviceToHostAndReturnEvent(
                   chunks, transfer_dependency_events);
@@ -784,14 +793,15 @@ void SwapRawBuffer::ScheduleCopyFrom(
           return;
         }
 
-        absl::InlinedVector<absl::Span<uint8_t>, 8> chunks =
-            BuildChunkSpans<uint8_t>(dst_buf->storage(), dst_buf->slice_offset_,
-                                     dst_buf->byte_size_);
+        absl::InlinedVector<DeviceToHostChunk, 8> chunks =
+            BuildDeviceChunks<DeviceToHostChunk>(dst_buf->storage(),
+                                                 dst_buf->slice_offset_,
+                                                 dst_buf->byte_size_);
         absl::StatusOr<PjRtDeviceEventRef> d2h_event = CopyChunksWithEvents(
-            src_raw_buffer->memory_space(), chunks,
-            [&](absl::Span<uint8_t> chunk, int64_t offset) {
+            src_raw_buffer->memory_space(), absl::MakeConstSpan(chunks),
+            [&](const DeviceToHostChunk& chunk) {
               return src_raw_buffer->CopyRawDeviceToHostAndReturnEvent(
-                  chunk.data(), offset, chunk.size());
+                  chunk.data.data(), chunk.device_offset, chunk.data.size());
             });
         CompleteCopyWithEvent(std::move(d2h_event), std::move(dst_buf),
                               std::move(src_raw_buffer),

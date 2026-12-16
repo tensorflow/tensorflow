@@ -112,12 +112,12 @@ class PjRtStreamExecutorRawBuffer : public CommonPjRtRawBufferImpl {
 
   std::optional<absl::StatusOr<PjRtDeviceEventRef>>
   CopyChunksFromHostToDeviceAndReturnEvent(
-      absl::Span<const absl::Span<const uint8_t>> chunks,
+      absl::Span<const HostToDeviceChunk> chunks,
       PjRtDeviceEventRefVector dependencies) override;
 
   std::optional<absl::StatusOr<PjRtDeviceEventRef>>
   CopyChunksFromDeviceToHostAndReturnEvent(
-      absl::Span<const absl::Span<uint8_t>> chunks,
+      absl::Span<const DeviceToHostChunk> chunks,
       PjRtDeviceEventRefVector dependencies) override;
 
   absl::StatusOr<PjRtDeviceEventRef> MakeAllocationReadyEvent() override;
