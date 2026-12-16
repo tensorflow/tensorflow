@@ -116,7 +116,7 @@ class SymbolicExpr {
   // Returns true if this expression depends on the given variable.
   bool IsFunctionOfVariable(VariableID var_id) const;
 
-  // Traverses the expression tree and calls the callback for each
+  // Traverses the expression DAG and calls the callback for each unique
   // subexpression in postorder.
   void Walk(const std::function<void(SymbolicExpr)>& callback) const;
 
