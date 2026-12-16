@@ -17,6 +17,7 @@ limitations under the License.
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
@@ -2771,6 +2772,90 @@ ENTRY main {
   EXPECT_TRUE(mlir_check) << mlir_str;
 
   if (HasHopperClusterSupport()) {
+    EXPECT_TRUE(RunAndCompareNoHloPasses(kHlo, ErrorSpec{1e-4, 1e-4}));
+  }
+}
+
+TEST_F(ThreadBlockSpecializedFusionTest,
+       PhasedBlockClusterEmitsSingleEntryPdlWait) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule m
+
+phase0 {
+  p0 = f32[3,3]{1,0} parameter(0)
+  ROOT neg = f32[3,3]{1,0} negate(p0)
+}
+
+phase1 {
+  p0 = f32[3,3]{1,0} parameter(0)
+  p1 = f32[3,6]{1,0} parameter(1)
+  ROOT dot = f32[3,6]{1,0} dot(p0, p1),
+    lhs_contracting_dims={0}, rhs_contracting_dims={0}
+}
+
+phased_comp {
+  p0 = f32[3,3]{1,0} parameter(0)
+  p1 = f32[3,6]{1,0} parameter(1)
+  f0 = f32[3,3]{1,0} fusion(p0), kind=kLoop, calls=phase0
+  f1 = f32[3,6]{1,0} fusion(f0, p1), kind=kLoop, calls=phase1
+  ROOT t = (f32[3,3]{1,0}, f32[3,6]{1,0}) tuple(f0, f1)
+}
+
+ENTRY main {
+  p0 = f32[3,3]{1,0} parameter(0)
+  p1 = f32[3,6]{1,0} parameter(1)
+  ROOT phased = (f32[3,3]{1,0}, f32[3,6]{1,0})
+    fusion(p0, p1), kind=kCustom, calls=phased_comp,
+    backend_config={"fusion_backend_config":{"kind":"__phased_block_cluster"}}
+}
+)hlo";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  module->mutable_config().mutable_debug_options().set_xla_gpu_enable_pdl(true);
+  const auto* fusion = Cast<HloFusionInstruction>(
+      module->entry_computation()->root_instruction());
+  se::DeviceDescription h100 = TestGpuDeviceInfo::H100SXMDeviceInfo();
+  ThreadBlockSpecializedFusion emitter(
+      HloFusionAnalysis::Create(*fusion, h100));
+
+  ASSERT_OK_AND_ASSIGN(
+      mlir::OwningOpRef<mlir::ModuleOp> mlir_module,
+      emitter.CreateAndLowerMLIRModule(*mlir_context_, *fusion, "fusion",
+                                       /*buffer_assignment=*/nullptr));
+  std::string mlir_str;
+  llvm::raw_string_ostream(mlir_str) << *mlir_module;
+  ASSERT_OK_AND_ASSIGN(bool mlir_check, RunFileCheck(mlir_str, R"(
+    // CHECK-LABEL: llvm.func @fusion(
+    // CHECK-NOT:     llvm.icmp
+    // CHECK-NOT:     llvm.cond_br
+    // CHECK-NOT:     llvm.call
+    // CHECK:         nvvm.griddepcontrol wait
+    // CHECK-NOT:     nvvm.griddepcontrol
+    // CHECK:         llvm.icmp "ult"
+    // CHECK:         llvm.call @fusion_nested_0(
+    // CHECK:         nvvm.barrier id =
+    // CHECK:         llvm.call @fusion_nested_1(
+    // CHECK-LABEL: llvm.func internal @fusion_nested_0(
+    // CHECK-NOT:     nvvm.griddepcontrol
+    // CHECK-LABEL: llvm.func internal @fusion_nested_1(
+    // CHECK-NOT:     nvvm.griddepcontrol
+  )"));
+  EXPECT_TRUE(mlir_check) << mlir_str;
+
+  if (HasHopperClusterSupport()) {
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> ptx_module,
+                         ParseAndReturnVerifiedModule(kHlo));
+    ptx_module->mutable_config().mutable_debug_options().set_xla_gpu_enable_pdl(
+        true);
+    CompileAndOptionallyVerifyPtx(std::move(ptx_module), R"(
+      CHECK-LABEL: .visible .entry phased(
+      CHECK-NOT:   ld.global
+      CHECK-NOT:   bra
+      CHECK:       griddepcontrol.wait;
+      CHECK-NOT:   griddepcontrol.wait;
+    )",
+                                  /*run_optimization_passes=*/false);
     EXPECT_TRUE(RunAndCompareNoHloPasses(kHlo, ErrorSpec{1e-4, 1e-4}));
   }
 }

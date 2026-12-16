@@ -170,3 +170,43 @@ e {
     }
   ROOT a = f16[15, 17] fusion(triton_gemm), kind=kLoop, calls=add
 }
+
+// -----
+
+// Phased block clusters emit a single unconditional PDL wait at launcher entry
+// and strip per-leaf waits from nested sub-kernels.
+// CHECK-LABEL: define ptx_kernel void @phased_cluster(
+// CHECK-NOT: call void @llvm.nvvm.griddepcontrol.wait()
+// CHECK-SM90-LABEL: define ptx_kernel void @phased_cluster(
+// CHECK-SM90-NEXT: call void @llvm.nvvm.griddepcontrol.wait()
+// CHECK-SM90-NOT: call void @llvm.nvvm.griddepcontrol.wait()
+
+HloModule m_phased_cluster, is_scheduled=true
+
+phase0 {
+  p0 = f32[3,3]{1,0} parameter(0)
+  ROOT neg = f32[3,3]{1,0} negate(p0)
+}
+
+phase1 {
+  p0 = f32[3,3]{1,0} parameter(0)
+  p1 = f32[3,6]{1,0} parameter(1)
+  ROOT dot = f32[3,6]{1,0} dot(p0, p1),
+    lhs_contracting_dims={0}, rhs_contracting_dims={0}
+}
+
+phased_comp {
+  p0 = f32[3,3]{1,0} parameter(0)
+  p1 = f32[3,6]{1,0} parameter(1)
+  f0 = f32[3,3]{1,0} fusion(p0), kind=kLoop, calls=phase0
+  f1 = f32[3,6]{1,0} fusion(f0, p1), kind=kLoop, calls=phase1
+  ROOT t = (f32[3,3]{1,0}, f32[3,6]{1,0}) tuple(f0, f1)
+}
+
+e {
+  p0 = f32[3,3]{1,0} parameter(0)
+  p1 = f32[3,6]{1,0} parameter(1)
+  ROOT phased_cluster = (f32[3,3]{1,0}, f32[3,6]{1,0})
+    fusion(p0, p1), kind=kCustom, calls=phased_comp,
+    backend_config={"fusion_backend_config":{"kind":"__phased_block_cluster"}}
+}

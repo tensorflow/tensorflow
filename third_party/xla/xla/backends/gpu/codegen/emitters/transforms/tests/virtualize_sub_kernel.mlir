@@ -169,3 +169,26 @@ module {
     llvm.return
   }
 }
+
+// -----
+
+module {
+  llvm.func @sub_kernel(%arg0: !llvm.ptr, %arg1: !llvm.ptr) attributes {nvvm.kernel = 1 : ui1, xla.entry} {
+    nvvm.griddepcontrol wait
+    llvm.return
+  }
+}
+
+// CHECK-LABEL: llvm.func @sub_kernel(
+// CHECK-NOT: nvvm.griddepcontrol
+// CHECK: llvm.return
+
+// -----
+
+module {
+  llvm.func @sub_kernel(%arg0: !llvm.ptr, %arg1: !llvm.ptr) attributes {nvvm.kernel = 1 : ui1, xla.entry} {
+    // expected-error @+1 {{Non-wait nvvm.griddepcontrol ops are not supported in virtualized sub-kernels.}}
+    nvvm.griddepcontrol launch_dependents
+    llvm.return
+  }
+}

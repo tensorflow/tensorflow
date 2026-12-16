@@ -406,7 +406,30 @@ class VirtualizeSubKernelPass
       return;
     }
 
-    // 6. Pack shared memory globals and record `"xla.shared_memory_bytes"`.
+    // 6. Strip PDL wait ops from sub-kernels; the enclosing launcher emits a
+    // single unconditional wait at kernel entry so waits do not land inside
+    // divergent phase or block guards.
+    llvm::SmallVector<mlir::NVVM::GriddepcontrolOp> pdl_waits;
+    mlir::WalkResult gdc_walk =
+        module.walk([&](mlir::NVVM::GriddepcontrolOp op) {
+          if (op.getKind() == mlir::NVVM::GridDepActionKind::wait) {
+            pdl_waits.push_back(op);
+            return mlir::WalkResult::advance();
+          }
+          op.emitError(
+              "Non-wait nvvm.griddepcontrol ops are not supported in "
+              "virtualized sub-kernels.");
+          return mlir::WalkResult::interrupt();
+        });
+    if (gdc_walk.wasInterrupted()) {
+      signalPassFailure();
+      return;
+    }
+    for (mlir::NVVM::GriddepcontrolOp op : pdl_waits) {
+      op.erase();
+    }
+
+    // 7. Pack shared memory globals and record `"xla.shared_memory_bytes"`.
     int64_t packed_bytes = PackSubKernelSharedMemory(module);
     int64_t ttg_shared_bytes = 0;
     if (auto ttg_shared =

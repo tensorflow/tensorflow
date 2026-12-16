@@ -747,6 +747,12 @@ absl::Status ThreadBlockSpecializedFusion::EmitLauncherBody(
   mlir::Block* entry_block = entry_function.addEntryBlock();
   b.setInsertionPointToStart(entry_block);
 
+  if (IsPdlEnabled(fusion.GetModule()->config().debug_options(),
+                   device_info_.gpu_compute_capability())) {
+    mlir::NVVM::GriddepcontrolOp::create(b,
+                                         mlir::NVVM::GridDepActionKind::wait);
+  }
+
   // Add unrealized casts to LLVM pointers to be used when calling leaf kernels
   // as llvm functions.
   llvm::SmallVector<mlir::Value> arg_ptrs;
