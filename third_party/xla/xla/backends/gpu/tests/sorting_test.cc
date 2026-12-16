@@ -170,7 +170,7 @@ TEST_F(SortingTest, SortFusionWithIotaOperand) {
     sort_fusion {
       p0 = s32[16384]{0} parameter(0)
       iota = s32[16384]{0} iota(), iota_dimension=0
-      ROOT sort = (s32[16384]{0}, s32[16384]{0}) sort(p0, iota), dimensions={0}, is_stable=true, to_apply=sorting_computation
+      ROOT sort = (s32[16384]{0}, s32[16384]{0}) sort(p0, iota), dimensions={0}, is_stable=false, to_apply=sorting_computation
     }
 
     ENTRY main {
@@ -200,7 +200,7 @@ TEST_F(SortingTest, SortFusionWithIotaOperandTinySortDim) {
     sort_fusion {
       p0 = s32[2]{0} parameter(0)
       iota = s32[2]{0} iota(), iota_dimension=0
-      ROOT sort = (s32[2]{0}, s32[2]{0}) sort(p0, iota), dimensions={0}, is_stable=true, to_apply=sorting_computation
+      ROOT sort = (s32[2]{0}, s32[2]{0}) sort(p0, iota), dimensions={0}, is_stable=false, to_apply=sorting_computation
     }
 
     ENTRY main {
@@ -265,7 +265,7 @@ TEST_F(SortingTest, MultiStageNonDefaultLayout) {
       iota = s64[2, 2048]{0, 1} iota(), iota_dimension=1
       ROOT sort = (s64[2, 2048]{0, 1}, s64[2, 2048]{0, 1},
                    s64[2, 2048]{0, 1}, s64[2, 2048]{0, 1})
-          sort(p0, iota, iota, iota), dimensions={1}, is_stable=true,
+          sort(p0, iota, iota, iota), dimensions={1}, is_stable=false,
           to_apply=compare
     }
 
@@ -301,7 +301,7 @@ TEST_F(SortingTest, SortFusionWithPartialLastTile) {
       p0 = s32[3,5000]{1,0} parameter(0)
       iota = s32[3,5000]{1,0} iota(), iota_dimension=1
       ROOT sort = (s32[3,5000]{1,0}, s32[3,5000]{1,0}) sort(p0, iota),
-          dimensions={1}, is_stable=true, to_apply=compare
+          dimensions={1}, is_stable=false, to_apply=compare
     }
 
     ENTRY main {
@@ -346,35 +346,35 @@ INSTANTIATE_TEST_SUITE_P(
       p0 = s32[3,5000]{1,0} parameter(0)
       iota = s32[3,5000]{1,0} iota(), iota_dimension=1
       ROOT sort = (s32[3,5000]{1,0}, s32[3,5000]{1,0}) sort(p0, iota),
-          dimensions={1}, is_stable=true, to_apply=compare
+          dimensions={1}, is_stable=false, to_apply=compare
     }
 
     sort_fusion.1 {
       p0 = s32[3,5000]{1,0} parameter(0)
       iota = s32[3,5000]{1,0} iota(), iota_dimension=1
       ROOT sort = (s32[3,5000]{1,0}, s32[3,5000]{1,0}) sort(p0, iota),
-          dimensions={1}, is_stable=true, to_apply=compare
+          dimensions={1}, is_stable=false, to_apply=compare
     }
 
     sort_fusion.2 {
       p0 = s32[3,700]{1,0} parameter(0)
       iota = s32[3,700]{1,0} iota(), iota_dimension=1
       ROOT sort = (s32[3,700]{1,0}, s32[3,700]{1,0}) sort(p0, iota),
-          dimensions={1}, is_stable=true, to_apply=compare
+          dimensions={1}, is_stable=false, to_apply=compare
     }
 
     sort_fusion.3 {
       p0 = s32[3,5000]{1,0} parameter(0)
       iota = s32[3,5000]{1,0} iota(), iota_dimension=0
       ROOT sort = (s32[3,5000]{1,0}, s32[3,5000]{1,0}) sort(p0, iota),
-          dimensions={1}, is_stable=true, to_apply=compare
+          dimensions={1}, is_stable=false, to_apply=compare
     }
 
     sort_fusion.4 {
       p0 = s32[3,5000]{1,0} parameter(0)
       iota = s32[3,5000]{1,0} iota(), iota_dimension=1
       ROOT sort = (s32[3,5000]{1,0}, s32[3,5000]{1,0}) sort(iota, p0),
-          dimensions={1}, is_stable=true, to_apply=compare
+          dimensions={1}, is_stable=false, to_apply=compare
     }
 
     ENTRY main {
@@ -468,7 +468,7 @@ TEST_F(SortingTest, SortFusionWithMultipleTilesAndPartialTile) {
       iota = s64[2, 2500]{1, 0} iota(), iota_dimension=1
       ROOT sort = (s64[2, 2500]{1, 0}, s64[2, 2500]{1, 0},
                    s64[2, 2500]{1, 0}, s64[2, 2500]{1, 0})
-          sort(p0, iota, iota, iota), dimensions={1}, is_stable=true,
+          sort(p0, iota, iota, iota), dimensions={1}, is_stable=false,
           to_apply=compare
     }
 
@@ -511,7 +511,7 @@ TEST_F(SortingTest, SortFusionWithPartialClusterFullTiles) {
       iota = s64[25, 7168]{1, 0} iota(), iota_dimension=1
       ROOT sort = (s64[25, 7168]{1, 0}, s64[25, 7168]{1, 0},
                    s64[25, 7168]{1, 0}, s64[25, 7168]{1, 0})
-          sort(p0, iota, iota, iota), dimensions={1}, is_stable=true,
+          sort(p0, iota, iota, iota), dimensions={1}, is_stable=false,
           to_apply=compare
     }
 

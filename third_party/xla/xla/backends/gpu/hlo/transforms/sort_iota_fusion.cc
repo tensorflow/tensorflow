@@ -25,7 +25,9 @@ limitations under the License.
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
 #include "xla/hlo/ir/dfs_hlo_visitor_with_default.h"
+#include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_instruction.h"
+#include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 
@@ -36,6 +38,9 @@ class SortIotaFusionGroupVisitor : public DfsHloRewriteVisitor {
  public:
   absl::Status HandleSort(HloInstruction* sort) override {
     VLOG(4) << "Input: " << sort->ToString();
+    if (Cast<HloSortInstruction>(sort)->is_stable()) {
+      return absl::OkStatus();
+    }
     std::vector<HloInstruction*> iota_operands;
     absl::flat_hash_set<HloInstruction*> different_iotas;
     for (HloInstruction* operand : sort->mutable_operands()) {

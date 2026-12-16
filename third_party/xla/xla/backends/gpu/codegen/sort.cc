@@ -1227,6 +1227,9 @@ uint64_t ChooseClusterSize(const se::DeviceDescription& device_info,
 
 AsyncThunkSequence EmitBitonicSort(const HloSortInstruction* sort,
                                    ThunkEmitterContext* thunk_emitter_context) {
+  if (sort->is_stable()) {
+    return Internal("Stable sort not supported. Did stable-sort-expander run?");
+  }
   std::string op_name(sort->name());
 
   int64_t dimension_to_sort = sort->sort_dimension();

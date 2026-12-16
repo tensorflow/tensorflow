@@ -53,7 +53,7 @@ TEST_F(SortIotaFusionTest, FuseIota) {
       p0 = s32[16384]{0} parameter(0)
       neg = s32[16384]{0} negate(p0)
       iota = s32[16384]{0} iota(), iota_dimension=0
-      ROOT sort = (s32[16384]{0}, s32[16384]{0}, s32[16384]{0}) sort(neg, iota, iota), dimensions={0}, is_stable=true, to_apply=sorting_computation
+      ROOT sort = (s32[16384]{0}, s32[16384]{0}, s32[16384]{0}) sort(neg, iota, iota), dimensions={0}, is_stable=false, to_apply=sorting_computation
     }
   )");
   EXPECT_THAT(SortIotaFusion().Run(module.get()),
@@ -65,6 +65,28 @@ TEST_F(SortIotaFusionTest, FuseIota) {
   EXPECT_EQ(fusion->fusion_kind(), HloInstruction::FusionKind::kCustom);
   EXPECT_THAT(fusion->fused_expression_root(),
               GmockMatch(m::Sort(m::Parameter(), m::Iota(), m::Iota())));
+}
+
+TEST_F(SortIotaFusionTest, DoNotFuseStableSort) {
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(R"(
+    HloModule module
+
+    compare {
+      %lhs_key = s32[] parameter(0)
+      %rhs_key = s32[] parameter(1)
+      %lhs_index = s32[] parameter(2)
+      %rhs_index = s32[] parameter(3)
+      ROOT lt = pred[] compare(%lhs_key, %rhs_key), direction=LT
+    }
+
+    ENTRY main {
+      p0 = s32[16384]{0} parameter(0)
+      iota = s32[16384]{0} iota(), iota_dimension=0
+      ROOT sort = (s32[16384]{0}, s32[16384]{0}) sort(p0, iota), dimensions={0}, is_stable=true, to_apply=compare
+    }
+  )"));
+  EXPECT_THAT(SortIotaFusion().Run(module.get()),
+              absl_testing::IsOkAndHolds(false));
 }
 
 }  // namespace
