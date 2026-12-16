@@ -87,6 +87,9 @@ BFCAllocator::BFCAllocator(std::unique_ptr<SubAllocator> sub_allocator,
       coalesce_regions_(sub_allocator->SupportsCoalescing()),
       allocation_granularity_(std::max(
           sub_allocator->GetAllocationGranularity(), kMinAllocationSize)),
+      max_region_bytes_(opts.allow_growth && opts.max_region_bytes > 0
+                            ? std::min(opts.max_region_bytes, total_memory)
+                            : total_memory),
       sub_allocator_(std::move(sub_allocator)),
       name_(name),
       unused_chunk_handle_head_(kInvalidChunkHandle),
@@ -100,10 +103,10 @@ BFCAllocator::BFCAllocator(std::unique_ptr<SubAllocator> sub_allocator,
         << "initial_region_bytes must be a multiple of the granularity";
     curr_region_allocation_bytes_ = opts.initial_region_bytes;
   } else if (opts.allow_growth) {
-    // 2MiB smallest initial allocation, unless total memory available
-    // is less.
+    // 2MiB smallest initial allocation, unless total memory available or
+    // max_region_bytes is less.
     curr_region_allocation_bytes_ =
-        RoundedBytes(std::min(total_memory, size_t{2 << 20}));
+        std::min(max_region_bytes_, size_t{2 << 20});
   } else {
     curr_region_allocation_bytes_ = RoundedBytes(total_memory);
   }
@@ -275,24 +278,35 @@ bool BFCAllocator::Extend(size_t alignment, size_t rounded_bytes,
   // If curr_region_allocation_bytes_ is not enough to satisfy the
   // allocation, keep multiplying by a power of two until that is
   // sufficient. Aim for the full request but never past the remaining
-  // capacity, so repeated over-cap requests cannot inflate the region size.
+  // capacity or max_region_bytes_, so repeated over-cap requests cannot
+  // inflate the region size past the cap. Requests larger than
+  // max_region_bytes_ are still satisfied below without raising future growth
+  // targets past max_region_bytes_.
   const size_t growth_target =
       std::min(std::min(std::max(rounded_bytes, min_bytes), available_bytes),
-               memory_limit_);
+               max_region_bytes_);
   bool increased_allocation = false;
   while (growth_target > curr_region_allocation_bytes_) {
     if (curr_region_allocation_bytes_ == 0) {
       curr_region_allocation_bytes_ = growth_target;
-    } else if (curr_region_allocation_bytes_ <= memory_limit_ / 2) {
+    } else if (curr_region_allocation_bytes_ <= max_region_bytes_ / 2) {
       curr_region_allocation_bytes_ *= 2;
     } else {
-      curr_region_allocation_bytes_ = memory_limit_;
+      curr_region_allocation_bytes_ = max_region_bytes_;
     }
     increased_allocation = true;
   }
 
-  // Try allocating.
-  size_t bytes = std::min(curr_region_allocation_bytes_, available_bytes);
+  // Try allocating. Aim for at least the full request rounded up to
+  // granularity even when it exceeds max_region_bytes_ and may_complete_tail
+  // yields a smaller floor_bytes, because SupportsCoalescing does not promise
+  // adjacency; the backpedal loop can still shrink down to floor_bytes.
+  const size_t request_bytes =
+      rounded_bytes <= std::numeric_limits<size_t>::max() - (granularity - 1)
+          ? (rounded_bytes + granularity - 1) / granularity * granularity
+          : std::numeric_limits<size_t>::max();
+  size_t bytes = std::min(
+      std::max(curr_region_allocation_bytes_, request_bytes), available_bytes);
   bytes = std::max(bytes - bytes % granularity, floor_bytes);
   size_t bytes_received;
   void* mem_addr = sub_allocator_->Alloc(alignment, bytes, &bytes_received);
@@ -351,19 +365,20 @@ bool BFCAllocator::Extend(size_t alignment, size_t rounded_bytes,
                    << strings::HumanReadableNumBytes(opts_.initial_region_bytes)
                    << "; collective (lower-end) capacity is limited to it.";
     }
-    // After preallocation, use BFC's normal growth sizing (starting at 2 MiB).
+    // After preallocation, use BFC's normal growth sizing (starting at 2 MiB,
+    // capped by max_region_bytes_).
     curr_region_allocation_bytes_ =
-        RoundedBytes(std::min(memory_limit_, size_t{2 << 20}));
+        std::min(max_region_bytes_, size_t{2 << 20});
   } else if (!increased_allocation &&
              bytes_received >= curr_region_allocation_bytes_) {
     // Only double the next region target when the full target was obtained
     // (not clamped by `available_bytes`, backpedaled, or capped by the
-    // suballocator), saturating at `memory_limit_` to prevent `size_t`
-    // overflow.
+    // suballocator), saturating at `max_region_bytes_` to prevent `size_t`
+    // overflow and honor `Options::max_region_bytes`.
     curr_region_allocation_bytes_ =
-        curr_region_allocation_bytes_ <= memory_limit_ / 2
+        curr_region_allocation_bytes_ <= max_region_bytes_ / 2
             ? curr_region_allocation_bytes_ * 2
-            : memory_limit_;
+            : max_region_bytes_;
   }
 
   CHECK_EQ(absl::bit_cast<uintptr_t>(mem_addr) & (kMinAllocationSize - 1), 0)

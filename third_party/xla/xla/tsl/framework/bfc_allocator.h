@@ -206,6 +206,16 @@ class BFCAllocator : public Allocator {
     // regions. Must be a multiple of the suballocator granularity.
     size_t initial_region_bytes = 0;
 
+    // If non-zero and allow_growth is true, caps the region size chosen by
+    // automatic region growth (including the initial 2 MiB default, except for
+    // initial_region_bytes in growable spatial arenas). Effective capped region
+    // sizes are rounded down to the suballocator granularity (at least
+    // kMinAllocationSize) and floored at one granule. A single allocation
+    // larger than this cap can still allocate a larger region sized to satisfy
+    // the request (rounded up to the suballocator granularity) without raising
+    // the target size for subsequent extensions past this cap.
+    size_t max_region_bytes = 0;
+
     // Policies for owned-hole reuse and gap carves, independent of placement
     // direction. By default, owned holes use the BFC heuristic and gap carves
     // split exactly.
@@ -913,6 +923,9 @@ class BFCAllocator : public Allocator {
   // Suballocator configuration, including any VA reservation, must be complete
   // before BFC construction. Region sizes also obey kMinAllocationSize.
   const size_t allocation_granularity_;
+
+  // Upper bound on `curr_region_allocation_bytes_` during region growth.
+  const size_t max_region_bytes_;
 
   std::unique_ptr<SubAllocator> sub_allocator_;
   std::string name_;
