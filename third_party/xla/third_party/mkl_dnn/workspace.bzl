@@ -30,9 +30,9 @@ def repo():
     tf_http_archive(
         name = "onednn_async",
         build_file = "//third_party/mkl_dnn:mkldnn_v1_async.BUILD",
-        sha256 = "3f2bc020ecc3d3ffcee48075d6bd0bf6894007b95a04bdf3531ebb0fd2ef00ac",
-        strip_prefix = "oneDNN-3.14.1",
-        urls = tf_mirror_urls("https://github.com/oneapi-src/oneDNN/archive/refs/tags/v3.14.1.tar.gz"),
+        sha256 = "ed509c84b9d73bacabff00e6aaedbde570568e26dedb129030fee9c8c196f168",
+        strip_prefix = "oneDNN-3.14.2",
+        urls = tf_mirror_urls("https://github.com/oneapi-src/oneDNN/archive/refs/tags/v3.14.2.tar.gz"),
     )
 
     tf_http_archive(

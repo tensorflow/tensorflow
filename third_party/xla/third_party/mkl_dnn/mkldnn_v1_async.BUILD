@@ -136,8 +136,8 @@ expand_template(
     substitutions = {
         "@DNNL_VERSION_MAJOR@": "3",
         "@DNNL_VERSION_MINOR@": "14",
-        "@DNNL_VERSION_PATCH@": "1",
-        "@DNNL_VERSION_HASH@": "a190d4ab9b001e930d91a9c323089602b6c3d730",
+        "@DNNL_VERSION_PATCH@": "2",
+        "@DNNL_VERSION_HASH@": "4db284662a37cf46401655b5ee99391d9de52c00",
     },
     template = "include/oneapi/dnnl/dnnl_version.h.in",
 )
@@ -146,7 +146,7 @@ expand_template(
     name = "dnnl_version_hash_h",
     out = "include/oneapi/dnnl/dnnl_version_hash.h",
     substitutions = {
-        "@DNNL_VERSION_HASH@": "a190d4ab9b001e930d91a9c323089602b6c3d730",
+        "@DNNL_VERSION_HASH@": "4db284662a37cf46401655b5ee99391d9de52c00",
     },
     template = "include/oneapi/dnnl/dnnl_version_hash.h.in",
 )
