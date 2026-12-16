@@ -715,18 +715,20 @@ SpmdPartitioningVisitor::ConstructHaloExchangeSuperShard(
   const int64_t participating_shards =
       CeilOfRatio(full_pre_wrap_size, shard_size);
 
-  TF_RET_CHECK(left_amount <= shard_size)
-      << "Left amount must be entirely within a shard";
-
   bool divisible_by_participating_shards =
       full_pre_wrap_size % participating_shards == 0;
 
   if (divisible_by_participating_shards || !handle_last_shard) {
+    TF_RET_CHECK(left_amount <= shard_size)
+        << "Left amount must be entirely within a shard";
     TF_RET_CHECK(right_amount <= shard_size)
         << "Right amount must be entirely within a shard";
   } else {
-    TF_RET_CHECK(right_amount <=
-                 full_pre_wrap_size - ((participating_shards - 1) * shard_size))
+    const int64_t final_shard_size =
+        full_pre_wrap_size - ((participating_shards - 1) * shard_size);
+    TF_RET_CHECK(left_amount <= final_shard_size)
+        << "Left amount must be entirely within final shard";
+    TF_RET_CHECK(right_amount <= final_shard_size)
         << "Right amount must be entirely within final shard";
   }
 
@@ -1318,6 +1320,10 @@ absl::Status SpmdPartitioningVisitor::HandleCustomCallSPMDInternal_Wrap(
   int64_t right_amount = right_amount_it->second;
 
   const HloInstruction* input_operand = hlo->operand(0);
+  TF_RET_CHECK(left_amount >= 0 && right_amount >= 0)
+      << "Wrap amounts must be non-negative in SPMD wrap op";
+  TF_RET_CHECK(hlo->sharding() == input_operand->sharding())
+      << "SPMD wrap op input and output shardings must match";
   PartitionedHlo input = GetPartitionedHlo(input_operand);
   const Shape& pre_wrap_shape = input_operand->shape();
   const int64_t full_pre_wrap_size = pre_wrap_shape.dimensions(dim);
@@ -1326,14 +1332,41 @@ absl::Status SpmdPartitioningVisitor::HandleCustomCallSPMDInternal_Wrap(
   const int64_t participating_shards =
       CeilOfRatio(full_pre_wrap_size, shard_size);
 
+  const int64_t post_wrap_size = hlo->shape().dimensions(dim);
+  const int64_t wrap_growth = post_wrap_size - full_pre_wrap_size;
+  TF_RET_CHECK(wrap_growth >= left_amount &&
+               wrap_growth - left_amount == right_amount)
+      << "SPMD wrap op result size does not match its wrap amounts";
   int64_t post_wrap_shard_size =
-      CeilOfRatio(hlo->shape().dimensions(dim), participating_shards);
+      CeilOfRatio(post_wrap_size, participating_shards);
+  TF_RET_CHECK(
+      post_wrap_shard_size ==
+      MakePartitionedShape(hlo->shape(), hlo->sharding()).dimensions(dim))
+      << "SPMD wrap op output shard size does not match output sharding";
   int64_t max_start_index =
       (post_wrap_shard_size - shard_size) * (participating_shards - 1);
+  const int64_t active_output_shards =
+      CeilOfRatio(post_wrap_size, post_wrap_shard_size);
+  const int64_t last_active_shard = active_output_shards - 1;
+  // Result shards are longer than operand shards, so each active result shard
+  // starts further into its super shard than the previous one. Bound the right
+  // halo by the active result shards; trailing all-padding shards are filled by
+  // `result_right_padding`.
+  int64_t right_halo_amount = right_amount;
+  if (last_active_shard > 0) {
+    right_halo_amount = std::max(
+        right_halo_amount,
+        last_active_shard * (post_wrap_shard_size - shard_size) - left_amount);
+  }
+  if (last_active_shard < participating_shards - 1) {
+    right_halo_amount = std::max(
+        right_halo_amount,
+        post_wrap_size - (last_active_shard + 1) * shard_size - left_amount);
+  }
   ABSL_ASSIGN_OR_RETURN(
       auto super_shard_and_offset,
       ConstructHaloExchangeSuperShard(
-          hlo->operand(0), dim, left_amount, right_amount,
+          hlo->operand(0), dim, left_amount, right_halo_amount,
           /*handle_last_shard=*/true, max_start_index, post_wrap_shard_size));
   auto&& [super_shard, shard_offset] = super_shard_and_offset;
   HloInstruction* zero_offset = b_.AddInstruction(

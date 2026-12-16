@@ -31,6 +31,7 @@ limitations under the License.
 #include <gtest/gtest.h>
 #include "absl/algorithm/container.h"
 #include "absl/base/casts.h"
+#include "absl/container/flat_hash_map.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
@@ -38,7 +39,10 @@ limitations under the License.
 #include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
+#include "absl/strings/str_join.h"
 #include "absl/strings/string_view.h"
+#include "absl/strings/substitute.h"
+#include "absl/types/span.h"
 #include "xla/hlo/evaluator/hlo_evaluator.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_computation.h"
@@ -66,6 +70,7 @@ limitations under the License.
 #include "xla/service/spmd/sharding_format_picker.h"
 #include "xla/service/spmd/spmd_prepare.h"
 #include "xla/shape.h"
+#include "xla/shape_util.h"
 #include "xla/side_effect_util.h"
 #include "xla/tsl/platform/errors.h"
 #include "xla/types.h"
@@ -195,6 +200,186 @@ class SpmdPartitioningTest
       count += NumOfInstructions(computation, opcode);
     }
     return count;
+  }
+
+  // Partitions `hlo_module` and runs the result once per device with the HLO
+  // evaluator, emulating collective-permutes by exchanging their evaluated
+  // operands. Returns the partitioned module if the valid part of every
+  // device's result equals the matching window of `reference_module` evaluated
+  // on unpartitioned inputs. `reference_module` defaults to `hlo_module`; pass
+  // one when `hlo_module` has custom calls that the evaluator cannot run.
+  // Every parameter and the root must be an f32 array.
+  absl::StatusOr<std::unique_ptr<HloModule>> PartitionAndCheckValues(
+      absl::string_view hlo_module, int64_t num_devices,
+      absl::string_view reference_module = "") {
+    ABSL_ASSIGN_OR_RETURN(std::unique_ptr<HloModule> original,
+                     ParseAndReturnVerifiedModule(hlo_module));
+    ABSL_ASSIGN_OR_RETURN(std::unique_ptr<HloModule> reference,
+                     ParseAndReturnVerifiedModule(reference_module.empty()
+                                                      ? hlo_module
+                                                      : reference_module));
+    const HloComputation* entry = original->entry_computation();
+    const int64_t num_params = entry->num_parameters();
+
+    // Every input element is distinct, so that a misplaced one shows.
+    std::vector<Literal> inputs;
+    for (int64_t p = 0; p < num_params; ++p) {
+      Literal& input =
+          inputs.emplace_back(entry->parameter_instruction(p)->shape());
+      float next = 1000000.0f * (p + 1);
+      ABSL_RETURN_IF_ERROR(input.Populate<float>(
+          [&](absl::Span<const int64_t>) { return next++; }));
+    }
+    ABSL_ASSIGN_OR_RETURN(Literal expected,
+                     HloEvaluator().Evaluate(*reference, inputs));
+
+    ABSL_ASSIGN_OR_RETURN(std::unique_ptr<HloModule> module,
+                     PartitionComputation(hlo_module, num_devices));
+    std::vector<std::unique_ptr<HloModule>> device_modules;
+    std::vector<std::vector<Literal>> device_inputs(num_devices);
+    for (int64_t d = 0; d < num_devices; ++d) {
+      HloComputation* device_entry =
+          device_modules.emplace_back(module->Clone())->entry_computation();
+      for (HloInstruction* inst : device_entry->MakeInstructionPostOrder()) {
+        if (inst->opcode() == HloOpcode::kPartitionId) {
+          ABSL_RETURN_IF_ERROR(device_entry->ReplaceWithNewInstruction(
+              inst, HloInstruction::CreateConstant(
+                        LiteralUtil::CreateR0<uint32_t>(d))));
+        }
+      }
+      for (int64_t p = 0; p < num_params; ++p) {
+        const HloInstruction* param = entry->parameter_instruction(p);
+        const ShardWindow window =
+            GetShardWindow(param->shape(), param->sharding(), d);
+        // Nothing may depend on the padding of a partial shard, so it holds a
+        // value that no input has.
+        Literal& shard = device_inputs[d].emplace_back(window.shard_shape);
+        shard.PopulateWithValue(-1.0f);
+        if (!window.IsEmpty()) {
+          ABSL_RETURN_IF_ERROR(shard.CopySliceFrom(
+              inputs[p], window.starts,
+              std::vector<int64_t>(window.starts.size(), 0), window.sizes));
+        }
+      }
+    }
+
+    const auto first_collective_permute =
+        [](const HloModule& device_module) -> HloInstruction* {
+      std::vector<HloInstruction*> post_order =
+          device_module.entry_computation()->MakeInstructionPostOrder();
+      auto it = absl::c_find_if(
+          post_order, HloPredicateIsOp<HloOpcode::kCollectivePermute>);
+      return it == post_order.end() ? nullptr : *it;
+    };
+    while (const HloInstruction* permute =
+               first_collective_permute(*device_modules[0])) {
+      std::vector<Literal> sent(num_devices);
+      std::vector<Literal> received(num_devices);
+      for (int64_t d = 0; d < num_devices; ++d) {
+        const HloComputation* device_entry =
+            device_modules[d]->entry_computation();
+        absl::flat_hash_map<const HloInstruction*, const LiteralBase*>
+            substitutions;
+        for (int64_t p = 0; p < num_params; ++p) {
+          substitutions[device_entry->parameter_instruction(p)] =
+              &device_inputs[d][p];
+        }
+        ABSL_ASSIGN_OR_RETURN(
+            sent[d],
+            HloEvaluator().Evaluate(
+                first_collective_permute(*device_modules[d])->operand(0), {},
+                /*recursively_evaluate_nonconstant_operands=*/true,
+                substitutions));
+        received[d] = Literal::CreateFromShape(permute->shape());
+      }
+      for (const auto& [source, target] : permute->source_target_pairs()) {
+        received[target] = sent[source].Clone();
+      }
+      for (int64_t d = 0; d < num_devices; ++d) {
+        ABSL_RETURN_IF_ERROR(
+            device_modules[d]->entry_computation()->ReplaceWithNewInstruction(
+                first_collective_permute(*device_modules[d]),
+                HloInstruction::CreateConstant(std::move(received[d]))));
+      }
+    }
+
+    const HloInstruction* root = entry->root_instruction();
+    for (int64_t d = 0; d < num_devices; ++d) {
+      ABSL_ASSIGN_OR_RETURN(
+          Literal actual,
+          HloEvaluator().Evaluate(*device_modules[d], device_inputs[d]));
+      const ShardWindow window =
+          GetShardWindow(root->shape(), root->sharding(), d);
+      if (!ShapeUtil::Compatible(actual.shape(), window.shard_shape)) {
+        return absl::InternalError(absl::StrCat(
+            "device ", d, " returns ", ShapeUtil::HumanString(actual.shape()),
+            ", want ", ShapeUtil::HumanString(window.shard_shape)));
+      }
+      if (window.IsEmpty()) {
+        continue;
+      }
+      std::vector<int64_t> limits(window.starts);
+      for (int64_t i = 0, rank = limits.size(); i < rank; ++i) {
+        limits[i] += window.sizes[i];
+      }
+      const Literal want = expected.Slice(window.starts, limits);
+      const Literal got = actual.Slice(
+          std::vector<int64_t>(window.sizes.size(), 0), window.sizes);
+      int64_t num_mismatches = 0;
+      std::string first_mismatch;
+      want.EachCell<float>([&](absl::Span<const int64_t> index, float value) {
+        if (got.Get<float>(index) != value && num_mismatches++ == 0) {
+          first_mismatch = absl::StrCat("[", absl::StrJoin(index, ","), "] is ",
+                                        got.GetAsString(index), ", want ",
+                                        want.GetAsString(index));
+        }
+      });
+      if (num_mismatches > 0) {
+        return absl::InternalError(absl::StrCat(
+            "device ", d, " has ", num_mismatches, " wrong cells of ",
+            ShapeUtil::ElementsIn(want.shape()), "; shard cell ",
+            first_mismatch));
+      }
+    }
+    return module;
+  }
+
+ private:
+  // The part of an array that one device holds.
+  struct ShardWindow {
+    Shape shard_shape;
+    std::vector<int64_t> starts;
+    // Smaller than `shard_shape` where the shard is partly or fully padding.
+    std::vector<int64_t> sizes;
+
+    bool IsEmpty() const { return absl::c_linear_search(sizes, 0); }
+  };
+
+  static ShardWindow GetShardWindow(const Shape& shape,
+                                    const HloSharding& sharding,
+                                    int64_t device) {
+    const int64_t rank = shape.dimensions().size();
+    std::vector<int64_t> tile_index(rank, 0);
+    if (sharding.IsTiled()) {
+      sharding.EachTile(
+          [&](absl::Span<const int64_t> index, int64_t tile_device) {
+            if (tile_device == device) {
+              tile_index.assign(index.begin(), index.begin() + rank);
+            }
+          });
+    }
+    ShardWindow window;
+    window.shard_shape = shape;
+    for (int64_t i = 0; i < rank; ++i) {
+      const int64_t num_tiles = sharding.IsTiled() ? sharding.dimension(i) : 1;
+      const int64_t shard_size =
+          CeilOfRatio<int64_t>(shape.dimensions(i), num_tiles);
+      window.shard_shape.set_dimensions(i, shard_size);
+      window.starts.push_back(tile_index[i] * shard_size);
+      window.sizes.push_back(std::clamp<int64_t>(
+          shape.dimensions(i) - window.starts[i], 0, shard_size));
+    }
+    return window;
   }
 };
 
@@ -5325,7 +5510,7 @@ HloModule module
 
 ENTRY entry {
   %param0 = f32[12] parameter(0), sharding={devices=[4]<=[4]}
-  ROOT %custom-call = f32[20] custom-call(%param0),
+  ROOT %custom-call = f32[14] custom-call(%param0),
     custom_call_target="_SPMDInternalOp_Wrap",
     backend_config="dimension=0,left_amount=1,right_amount=1",
     sharding={devices=[4]<=[4]}
@@ -5343,7 +5528,155 @@ ENTRY entry {
   auto super_shard = op::Concatenate(op::CollectivePermute(_), op::Parameter(0),
                                      op::CollectivePermute(_));
   EXPECT_THAT(root, AllOf(op::DynamicSlice(op::Pad(super_shard, _), slice_idx),
-                          op::Shape("f32[5]")));
+                          op::Shape("f32[4]")));
+}
+
+TEST_P(SpmdPartitioningTest, CustomCallWrapValues) {
+  struct Case {
+    int64_t size;
+    int64_t num_shards;
+    int64_t left_amount;
+    int64_t right_amount;
+  };
+  static constexpr Case kCases[] = {
+      {16, 4, 1, 1},
+      {16, 4, 2, 2},
+      {16, 4, 2, 0},
+      {16, 4, 0, 2},
+      {64, 8, 1, 1},
+      // The last operand shard is partly padding.
+      {15, 4, 1, 1},
+      // The last result shard is all padding.
+      {4, 4, 1, 0},
+  };
+  for (const Case& c : kCases) {
+    SCOPED_TRACE(absl::StrCat("size=", c.size, " num_shards=", c.num_shards,
+                              " left_amount=", c.left_amount,
+                              " right_amount=", c.right_amount));
+    const int64_t wrapped_size = c.size + c.left_amount + c.right_amount;
+    const std::string hlo = absl::Substitute(
+        R"hlo(
+HloModule module
+
+ENTRY entry {
+  %param0 = f32[4,$0] parameter(0), sharding={devices=[2,$1]<=[$1,2]T(1,0)}
+  ROOT %wrap = f32[4,$2] custom-call(%param0),
+    custom_call_target="_SPMDInternalOp_Wrap",
+    backend_config="dimension=1,left_amount=$3,right_amount=$4",
+    sharding={devices=[2,$1]<=[$1,2]T(1,0)}
+})hlo",
+        c.size, c.num_shards, wrapped_size, c.left_amount, c.right_amount);
+    const std::string reference = absl::Substitute(
+        R"hlo(
+HloModule module
+
+ENTRY entry {
+  %param0 = f32[4,$0] parameter(0)
+  %left = f32[4,$1] slice(%param0), slice={[0:4], [$2:$0]}
+  %right = f32[4,$3] slice(%param0), slice={[0:4], [0:$3]}
+  ROOT %wrap = f32[4,$4] concatenate(%left, %param0, %right), dimensions={1}
+})hlo",
+        c.size, c.left_amount, c.size - c.left_amount, c.right_amount,
+        wrapped_size);
+    EXPECT_OK(PartitionAndCheckValues(hlo, 2 * c.num_shards, reference));
+  }
+}
+
+TEST_P(SpmdPartitioningTest, CustomCallWrapAcrossSeveralShardsFails) {
+  // Active shard 5 reads 5 elements past its operand shard, which is more than
+  // the 2 elements that its right neighbor holds.
+  absl::string_view hlo_string = R"hlo(
+HloModule module
+
+ENTRY entry {
+  %param0 = f32[16] parameter(0), sharding={devices=[8]<=[8]}
+  ROOT %wrap = f32[18] custom-call(%param0),
+    custom_call_target="_SPMDInternalOp_Wrap",
+    backend_config="dimension=0,left_amount=1,right_amount=1",
+    sharding={devices=[8]<=[8]}
+})hlo";
+
+  EXPECT_THAT(PartitionComputation(hlo_string, /*num_devices=*/8),
+              absl_testing::StatusIs(
+                  absl::StatusCode::kInternal,
+                  HasSubstr("Right amount must be entirely within a shard")));
+}
+
+TEST_P(SpmdPartitioningTest, CustomCallWrapWithInvalidConfigFails) {
+  struct Case {
+    absl::string_view name;
+    absl::string_view hlo;
+    int64_t num_devices;
+    absl::string_view expected_error;
+  };
+  static constexpr Case kCases[] = {
+      {"MismatchedResultSize",
+       R"hlo(
+HloModule module
+
+ENTRY entry {
+  %param0 = f32[12] parameter(0), sharding={devices=[4]<=[4]}
+  ROOT %wrap = f32[20] custom-call(%param0),
+    custom_call_target="_SPMDInternalOp_Wrap",
+    backend_config="dimension=0,left_amount=1,right_amount=1",
+    sharding={devices=[4]<=[4]}
+})hlo",
+       4, "result size does not match its wrap amounts"},
+      {"NegativeWrapAmount",
+       R"hlo(
+HloModule module
+
+ENTRY entry {
+  %param0 = f32[12] parameter(0), sharding={devices=[4]<=[4]}
+  ROOT %wrap = f32[12] custom-call(%param0),
+    custom_call_target="_SPMDInternalOp_Wrap",
+    backend_config="dimension=0,left_amount=-1,right_amount=1",
+    sharding={devices=[4]<=[4]}
+})hlo",
+       4, "Wrap amounts must be non-negative"},
+      {"TrailingPaddingOperandShard",
+       R"hlo(
+HloModule module
+
+ENTRY entry {
+  %param0 = f32[12] parameter(0), sharding={devices=[5]<=[5]}
+  ROOT %wrap = f32[14] custom-call(%param0),
+    custom_call_target="_SPMDInternalOp_Wrap",
+    backend_config="dimension=0,left_amount=1,right_amount=1",
+    sharding={devices=[5]<=[5]}
+})hlo",
+       5, "output shard size does not match output sharding"},
+      {"MismatchedSharding",
+       R"hlo(
+HloModule module
+
+ENTRY entry {
+  %param0 = f32[12] parameter(0), sharding={devices=[4]<=[4]}
+  ROOT %wrap = f32[14] custom-call(%param0),
+    custom_call_target="_SPMDInternalOp_Wrap",
+    backend_config="dimension=0,left_amount=1,right_amount=1",
+    sharding={replicated}
+})hlo",
+       4, "input and output shardings must match"},
+      {"LeftAmountExceedsFinalShard",
+       R"hlo(
+HloModule module
+
+ENTRY entry {
+  %param0 = f32[13] parameter(0), sharding={devices=[4]<=[4]}
+  ROOT %wrap = f32[15] custom-call(%param0),
+    custom_call_target="_SPMDInternalOp_Wrap",
+    backend_config="dimension=0,left_amount=2,right_amount=0",
+    sharding={devices=[4]<=[4]}
+})hlo",
+       4, "Left amount must be entirely within final shard"},
+  };
+  for (const Case& c : kCases) {
+    SCOPED_TRACE(c.name);
+    EXPECT_THAT(PartitionComputation(c.hlo, c.num_devices),
+                absl_testing::StatusIs(absl::StatusCode::kInternal,
+                                       HasSubstr(c.expected_error)));
+  }
 }
 
 TEST_P(SpmdPartitioningTest, CustomCallMultiSlice) {
