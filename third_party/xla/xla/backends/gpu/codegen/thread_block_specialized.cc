@@ -531,10 +531,14 @@ NestedKernelSpec BuildNestedKernelSpecImpl(
             spec.input_arg_indices[operand->parameter_number()]);
         continue;
       }
+      const HloInstruction* unwrapped = operand;
+      while (unwrapped->opcode() == HloOpcode::kBitcast) {
+        unwrapped = unwrapped->operand(0);
+      }
 
       CHECK(spec.kind == NestedKernelSpec::Kind::kPhased);
       auto [prod_inst, prod_shape_index] =
-          operand->LatestNonGteAncestorAndIndex();
+          unwrapped->LatestNonGteAncestorAndIndex();
       CHECK(absl::c_any_of(spec.children, [&](const NestedKernelSpec& c) {
         return c.fusion == prod_inst;
       }));

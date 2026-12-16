@@ -985,5 +985,96 @@ ENTRY main {
                   1)));
 }
 
+TEST_F(MultiPhaseFusionTest, FusesChainThroughBitcastsAndPreservesExternalUse) {
+  // `f0` produces a 2-tuple `(gte0, gte1)`; `f1` consumes `gte0` through
+  // chained bitcasts (including a layout-changing bitcast), `f2` consumes `f1`
+  // through a bitcast, and `bc1` is also exported externally in the root tuple.
+  constexpr absl::string_view kHlo = R"hlo(
+mof_0 {
+  p0 = f32[4,8]{1,0} parameter(0)
+  ROOT t = (f32[4,8]{1,0}, f32[4,8]{1,0}) tuple(f32[4,8]{1,0} negate(p0), f32[4,8]{1,0} cosine(p0))
+}
+phase_1 {
+  ROOT exp = f32[2,16]{1,0} exponential(f32[2,16]{1,0} parameter(0))
+}
+phase_2 {
+  ROOT add = f32[32]{0} add(f32[32]{0} parameter(0), f32[32]{0} parameter(1))
+}
+
+ENTRY main {
+  p0 = f32[4,8]{1,0} parameter(0)
+  f0 = (f32[4,8]{1,0}, f32[4,8]{1,0}) fusion(p0), kind=kLoop, calls=mof_0
+  gte0 = f32[4,8]{1,0} get-tuple-element(f0), index=0
+  gte1 = f32[4,8]{1,0} get-tuple-element(f0), index=1
+  bc0 = f32[8,4]{0,1} bitcast(gte0)
+  bc1 = f32[2,16]{1,0} bitcast(bc0)
+  f1 = f32[2,16]{1,0} fusion(bc1), kind=kLoop, calls=phase_1
+  bc2 = f32[32]{0} bitcast(f1)
+  bc3 = f32[32]{0} bitcast(gte1)
+  f2 = f32[32]{0} fusion(bc2, bc3), kind=kLoop, calls=phase_2
+  ROOT out = (f32[2,16]{1,0}, f32[32]{0}) tuple(bc1, f2)
+}
+)hlo";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  MultiPhaseFusion pass(device_info_);
+  EXPECT_THAT(RunHloPass(&pass, module.get()), IsOkAndHolds(true));
+
+  const HloInstruction* multi_phase_fusion = nullptr;
+  ASSERT_THAT(
+      module->entry_computation()->root_instruction(),
+      GmockMatch(m::Tuple(
+          // External chain `bc1(bc0(gte0))` stays outside the MultiPhaseFusion.
+          m::Bitcast(m::Bitcast(
+              m::GetTupleElement(m::Fusion(&multi_phase_fusion, m::Parameter(0))
+                                     .WithPredicate(IsPhasedBlockClusterFusion),
+                                 0))),
+          m::GetTupleElement(
+              m::Fusion().WithPredicate(IsPhasedBlockClusterFusion), 3))));
+  ASSERT_NE(multi_phase_fusion, nullptr);
+  EXPECT_EQ(multi_phase_fusion->operand_count(), 1);
+
+  const HloInstruction* f0_nested = nullptr;
+  const HloInstruction* f1_nested = nullptr;
+  const HloInstruction* f2_nested = nullptr;
+  EXPECT_THAT(
+      multi_phase_fusion->fused_expression_root(),
+      GmockMatch(m::Tuple(
+          m::GetTupleElement(
+              m::Fusion(&f0_nested, m::Parameter(0))
+                  .WithFusionKind(HloInstruction::FusionKind::kLoop),
+              0),
+          m::GetTupleElement(m::Fusion(), 1),
+          m::Fusion(&f1_nested, m::Bitcast(m::GetTupleElement(m::Fusion(), 0)))
+              .WithFusionKind(HloInstruction::FusionKind::kLoop),
+          m::Fusion(&f2_nested, m::Bitcast(m::Fusion()),
+                    m::Bitcast(m::GetTupleElement(m::Fusion(), 1)))
+              .WithFusionKind(HloInstruction::FusionKind::kLoop))));
+  EXPECT_EQ(f1_nested->operand(0)->operand(0)->operand(0), f0_nested);
+  EXPECT_EQ(f2_nested->operand(0)->operand(0), f1_nested);
+  EXPECT_EQ(f2_nested->operand(1)->operand(0)->operand(0), f0_nested);
+}
+
+TEST_F(MultiPhaseFusionTest, DoesNotFuseThroughBitcastWhenCycleWouldBeFormed) {
+  constexpr absl::string_view kHlo = R"hlo(
+comp_0 { ROOT neg = f32[4,8]{1,0} negate(f32[4,8]{1,0} parameter(0)) }
+comp_1 { ROOT add = f32[32]{0} add(f32[32]{0} parameter(0), f32[32]{0} parameter(1)) }
+
+ENTRY main {
+  p0 = f32[4,8]{1,0} parameter(0)
+  f0 = f32[4,8]{1,0} fusion(p0), kind=kLoop, calls=comp_0
+  bc = f32[32]{0} bitcast(f0)
+  custom_call = f32[32]{0} custom-call(bc), custom_call_target="dummy"
+  ROOT f1 = f32[32]{0} fusion(bc, custom_call), kind=kLoop, calls=comp_1
+}
+)hlo";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  MultiPhaseFusion pass(device_info_);
+  EXPECT_THAT(RunHloPass(&pass, module.get()), IsOkAndHolds(false));
+}
+
 }  // namespace
 }  // namespace xla::gpu

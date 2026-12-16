@@ -2689,5 +2689,91 @@ ENTRY main {
   EXPECT_EQ(fusion_emitter.launch_dimensions().cluster_dims(), std::nullopt);
 }
 
+TEST_F(ThreadBlockSpecializedFusionTest,
+       PhasedBlockClusterWithBitcastBetweenTritonAndNativeStages) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule m
+
+add_f32 {
+  lhs = f32[] parameter(0)
+  rhs = f32[] parameter(1)
+  ROOT sum = f32[] add(lhs, rhs)
+}
+
+nested_triton {
+  p0 = f32[4,32]{1,0} parameter(0)
+  ROOT neg = f32[4,32]{1,0} negate(p0)
+}
+
+nested_reduce {
+  p0 = f32[32,4]{0,1} parameter(0)
+  zero = f32[] constant(0.0)
+  ROOT red = f32[4]{0} reduce(p0, zero), dimensions={0}, to_apply=add_f32
+}
+
+nested_loop {
+  p0 = f32[2,2]{1,0} parameter(0)
+  ROOT exp = f32[2,2]{1,0} exponential(p0)
+}
+
+phased_comp {
+  p0 = f32[4,32]{1,0} parameter(0)
+  f0 = f32[4,32]{1,0} fusion(p0), kind=kCustom, calls=nested_triton,
+    backend_config={"fusion_backend_config":{
+      "kind":"__triton",
+      "block_level_fusion_config":{"output_tiles":[{"sizes":["1","32"]}],
+                                   "num_warps":"2",
+                                   "num_ctas":"1",
+                                   "num_stages":"1"}}}
+  bc0 = f32[32,4]{0,1} bitcast(f0)
+  f1 = f32[4]{0} fusion(bc0), kind=kInput, calls=nested_reduce
+  bc1 = f32[2,2]{1,0} bitcast(f1)
+  f2 = f32[2,2]{1,0} fusion(bc1), kind=kLoop, calls=nested_loop
+  ROOT t = (f32[4,32]{1,0}, f32[4]{0}, f32[2,2]{1,0}) tuple(f0, f1, f2)
+}
+
+ENTRY main {
+  p0 = f32[4,32]{1,0} parameter(0)
+  phased = (f32[4,32]{1,0}, f32[4]{0}, f32[2,2]{1,0})
+    fusion(p0), kind=kCustom, calls=phased_comp,
+    backend_config={"fusion_backend_config":{"kind":"__phased_block_cluster"}}
+  ROOT out = f32[2,2]{1,0} get-tuple-element(phased), index=2
+}
+)hlo";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  const auto* fusion = Cast<HloFusionInstruction>(
+      module->entry_computation()->root_instruction()->operand(0));
+  se::DeviceDescription h100 = TestGpuDeviceInfo::H100SXMDeviceInfo();
+  HloFusionAnalysis analysis = HloFusionAnalysis::Create(*fusion, h100);
+  ThreadBlockSpecializedFusion emitter(analysis);
+
+  ASSERT_OK_AND_ASSIGN(
+      mlir::OwningOpRef<mlir::ModuleOp> mlir_module,
+      emitter.CreateAndLowerMLIRModule(*mlir_context_, *fusion, "fusion",
+                                       /*buffer_assignment=*/nullptr));
+  std::string mlir_str;
+  llvm::raw_string_ostream(mlir_str) << *mlir_module;
+  ASSERT_OK_AND_ASSIGN(bool mlir_check, RunFileCheck(mlir_str, R"(
+    // CHECK-LABEL: llvm.func @fusion(
+    // CHECK-SAME:    %[[ARG0:[^:]+]]: !llvm.ptr {llvm.noalias},
+    // CHECK-SAME:    %[[OUT0:[^:]+]]: !llvm.ptr,
+    // CHECK-SAME:    %[[OUT1:[^:]+]]: !llvm.ptr,
+    // CHECK-SAME:    %[[OUT2:[^:]+]]: !llvm.ptr {llvm.noalias})
+    // CHECK:         llvm.call @fusion_nested_0(%[[ARG0]], %[[OUT0]],
+    // CHECK:         nvvm.cluster.arrive aligned
+    // CHECK:         nvvm.cluster.wait aligned
+    // CHECK:         llvm.call @fusion_nested_1(%[[OUT0]], %[[OUT1]],
+    // CHECK:         nvvm.barrier id =
+    // CHECK:         llvm.call @fusion_nested_2(%[[OUT1]], %[[OUT2]],
+  )"));
+  EXPECT_TRUE(mlir_check) << mlir_str;
+
+  if (HasHopperClusterSupport()) {
+    EXPECT_TRUE(RunAndCompareNoHloPasses(kHlo, ErrorSpec{1e-4, 1e-4}));
+  }
+}
+
 }  // namespace
 }  // namespace xla::gpu

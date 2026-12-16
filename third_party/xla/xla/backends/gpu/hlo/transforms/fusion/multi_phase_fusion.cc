@@ -30,6 +30,7 @@ limitations under the License.
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "llvm/ADT/SetVector.h"
+#include "llvm/ADT/SmallVector.h"
 #include "xla/backends/gpu/codegen/emitters/mlir_kernel_emitter.h"
 #include "xla/backends/gpu/codegen/fusions.h"
 #include "xla/backends/gpu/codegen/thread_block_specialized.h"
@@ -87,19 +88,22 @@ bool HasValidStageOutputShape(const Shape& shape) {
                          [](const Shape& sub) { return sub.IsArray(); }));
 }
 
-// Unwraps a `get-tuple-element` projection to its tuple producer, or returns
-// `instr` unchanged.
-HloInstruction* MaybeUnwrapGetTupleElement(HloInstruction* instr) {
-  return instr->opcode() == HloOpcode::kGetTupleElement
-             ? instr->mutable_operand(0)
-             : instr;
+// Unwraps `bitcast` and `get-tuple-element` ops to their underlying producer
+// instruction, or returns `instr` unchanged.
+HloInstruction* MaybeUnwrapGteOrBitcast(HloInstruction* instr) {
+  while (HloPredicateIsOp<HloOpcode::kBitcast, HloOpcode::kGetTupleElement>(
+      instr)) {
+    instr = instr->mutable_operand(0);
+  }
+  return instr;
 }
 
-// Returns the stage producing `operand`, looking through `get-tuple-element`
-// ops, if needed. Returns nullptr if no such stage exists in `stages`.
+// Returns the stage producing `operand`, looking through `bitcast` and
+// `get-tuple-element` ops, if needed. Returns nullptr if no such stage exists
+// in `stages`.
 HloInstruction* FindProducerStage(
     HloInstruction* operand, const llvm::SetVector<HloInstruction*>& stages) {
-  HloInstruction* prod = MaybeUnwrapGetTupleElement(operand);
+  HloInstruction* prod = MaybeUnwrapGteOrBitcast(operand);
   return stages.contains(prod) ? prod : nullptr;
 }
 
@@ -198,17 +202,10 @@ bool TryAddStage(
     return false;
   }
 
-  int64_t internalized_operands = 0;
-  if (candidate->shape().IsTuple()) {
-    for (HloInstruction* user : candidate->users()) {
-      if (user->opcode() == HloOpcode::kGetTupleElement &&
-          dag.outer_operands.contains(user)) {
-        ++internalized_operands;
-      }
-    }
-  } else if (dag.outer_operands.contains(candidate)) {
-    internalized_operands = 1;
-  }
+  const int64_t internalized_operands =
+      absl::c_count_if(dag.outer_operands, [&](HloInstruction* operand) {
+        return MaybeUnwrapGteOrBitcast(operand) == candidate;
+      });
 
   llvm::SmallSetVector<HloInstruction*, 8> added_outer_operands;
   for (HloInstruction* operand : candidate->operands()) {
@@ -235,26 +232,42 @@ bool TryAddStage(
     }
   }
   for (HloInstruction* operand : dag.outer_operands) {
-    if (MaybeUnwrapGetTupleElement(operand) != candidate &&
+    if (MaybeUnwrapGteOrBitcast(operand) != candidate &&
         reachability.IsReachable(candidate, operand)) {
       return false;
     }
   }
 
-  if (candidate->shape().IsTuple()) {
-    for (HloInstruction* user : candidate->users()) {
-      if (user->opcode() == HloOpcode::kGetTupleElement) {
-        dag.outer_operands.remove(user);
-      }
-    }
-  } else {
-    dag.outer_operands.remove(candidate);
-  }
+  dag.outer_operands.remove_if([&](HloInstruction* operand) {
+    return MaybeUnwrapGteOrBitcast(operand) == candidate;
+  });
   dag.outer_operands.insert(added_outer_operands.begin(),
                             added_outer_operands.end());
   dag.stages.insert(candidate);
   dag.total_outputs = new_outputs;
   return true;
+}
+
+// Returns consumers of `stage` reachable through arbitrary chains of
+// `get-tuple-element` and `bitcast` ops. Unlike `MaybeUnwrapGteOrBitcast`,
+// which walks upstream through operands, this walks downstream through users
+// so BFS discovers multi-stage chains separated by bitcasts when seeding in
+// post-order.
+llvm::SmallVector<HloInstruction*> FindConsumersThroughGteOrBitcast(
+    HloInstruction* stage) {
+  llvm::SmallVector<HloInstruction*> consumers;
+  llvm::SmallVector<HloInstruction*> worklist = {stage};
+  for (size_t idx = 0; idx < worklist.size(); ++idx) {
+    for (HloInstruction* user : worklist[idx]->users()) {
+      if (HloPredicateIsOp<HloOpcode::kBitcast, HloOpcode::kGetTupleElement>(
+              user)) {
+        worklist.push_back(user);
+      } else {
+        consumers.push_back(user);
+      }
+    }
+  }
+  return consumers;
 }
 
 // Greedily grows a connected DAG of eligible stages around `seed` in both
@@ -277,21 +290,11 @@ PhaseDag BuildPhaseDag(
     worklist.pop();
 
     for (HloInstruction* operand : stage->operands()) {
-      try_add_stage_and_enqueue(MaybeUnwrapGetTupleElement(operand));
+      try_add_stage_and_enqueue(MaybeUnwrapGteOrBitcast(operand));
     }
 
-    if (stage->shape().IsTuple()) {
-      for (HloInstruction* user : stage->users()) {
-        if (user->opcode() == HloOpcode::kGetTupleElement) {
-          for (HloInstruction* gte_user : user->users()) {
-            try_add_stage_and_enqueue(gte_user);
-          }
-        }
-      }
-    } else {
-      for (HloInstruction* user : stage->users()) {
-        try_add_stage_and_enqueue(user);
-      }
+    for (HloInstruction* consumer : FindConsumersThroughGteOrBitcast(stage)) {
+      try_add_stage_and_enqueue(consumer);
     }
   }
   return dag;
@@ -331,10 +334,25 @@ absl::Status CreateMultiPhaseFusion(
   tuple_elements.reserve(dag.total_outputs);
   for (size_t i = 0; i < sorted_stages.size(); ++i) {
     HloInstruction* stage = sorted_stages[i];
+    // Maps an outer `operand` of `stage` into the fused computation: external
+    // operands become outer parameters, while outputs of an earlier stage in
+    // `dag` are wired directly to that stage's cloned output (re-materializing
+    // a single `bitcast` if `operand` reshaped it through bitcast chains).
     auto map_operand = [&](HloInstruction* operand) -> HloInstruction* {
       if (const HloInstruction* prod = FindProducerStage(operand, dag.stages)) {
         const std::vector<HloInstruction*>& outputs = stage_outputs.at(prod);
-        return operand == prod ? outputs[0] : outputs[operand->tuple_index()];
+        HloInstruction* base = operand;
+        while (base->opcode() == HloOpcode::kBitcast) {
+          base = base->mutable_operand(0);
+        }
+        HloInstruction* mapped =
+            base == prod ? outputs[0] : outputs[base->tuple_index()];
+        if (operand == base ||
+            ShapeUtil::Equal(operand->shape(), mapped->shape())) {
+          return mapped;
+        }
+        return builder.AddInstruction(
+            HloInstruction::CreateBitcast(operand->shape(), mapped));
       }
       return param_map.at(operand);
     };
