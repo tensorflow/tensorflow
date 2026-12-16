@@ -29,14 +29,18 @@ limitations under the License.
 // unhonored hint as -Wpass-failed, which -Werror turns into a build break. That
 // diagnostic is attributed to whatever source location the loop has after
 // inlining (the enclosing function when built with -g0), so it cannot be
-// reliably silenced with `#pragma clang diagnostic`. The hint is therefore
-// omitted entirely in instrumented builds, where the loops stay correct when
-// left scalar.
+// reliably silenced with `#pragma clang diagnostic`. Size-optimized builds
+// (`-Os` / `-Oz`, which define `__OPTIMIZE_SIZE__`) similarly refuse to emit
+// runtime alias checks or loop versioning for forced vectorization, and under
+// ThinLTO (`ld.lld -Wl,--fatal-warnings`) that diagnostic is not suppressed by
+// per-TU `-Wno-pass-failed`. The hint is therefore omitted in instrumented and
+// size-optimized builds, where the loops stay correct when left scalar.
 #if defined(__clang__)
 #if __has_feature(address_sanitizer) || __has_feature(hwaddress_sanitizer) || \
     __has_feature(thread_sanitizer) || __has_feature(memory_sanitizer) ||     \
     __has_feature(undefined_behavior_sanitizer) ||                            \
-    __has_feature(dataflow_sanitizer) || __has_feature(coverage_sanitizer)
+    __has_feature(dataflow_sanitizer) || __has_feature(coverage_sanitizer) || \
+    defined(__OPTIMIZE_SIZE__)
 #define TFLITE_XNNPACK_MOE_VECTORIZE_LOOP
 #else
 #define TFLITE_XNNPACK_MOE_VECTORIZE_LOOP \
