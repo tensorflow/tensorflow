@@ -415,6 +415,43 @@ TEST_F(DotSearchSpaceTest, HonorsMinimumOutputTileSizeForTinyProblem) {
       AllOf(Not(IsEmpty()), Each(BlockMIs(Ge(16))), Each(BlockNIs(Ge(8)))));
 }
 
+TEST_F(DotSearchSpaceTest, HonorsMinimumContractingTileSizeFor8BitDots) {
+  constexpr absl::string_view kInt8DotHlo = R"(
+ENTRY e {
+  p0 = s8[80,16] parameter(0)
+  p1 = s8[16,36] parameter(1)
+  ROOT r = s32[80,36] dot(p0, p1),
+    lhs_contracting_dims={1}, rhs_contracting_dims={0}
+})";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> int8_module,
+                       ParseAndReturnVerifiedModule(kInt8DotHlo));
+  TritonDotFusionSearchSpace int8_space = MakeSearchSpace(int8_module.get());
+
+  EXPECT_THAT(int8_space.GenerateConfigs(),
+              AllOf(Not(IsEmpty()), Each(BlockKIs(Ge(32)))));
+
+  TritonGemmConfig small_k_hint = {
+      /*block_m=*/64,   /*block_n=*/32,  /*block_k=*/16,
+      /*num_stages=*/1, /*num_warps=*/2,
+      /*num_ctas=*/1};
+  EXPECT_THAT(int8_space.GenerateAndOptimizeConfigs({small_k_hint}),
+              ElementsAre(BlockKIs(Eq(32))));
+
+  constexpr absl::string_view kFp8DotHlo = R"(
+ENTRY e {
+  p0 = f8e4m3fn[80,16] parameter(0)
+  p1 = f8e4m3fn[16,36] parameter(1)
+  ROOT r = f32[80,36] dot(p0, p1),
+    lhs_contracting_dims={1}, rhs_contracting_dims={0}
+})";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> fp8_module,
+                       ParseAndReturnVerifiedModule(kFp8DotHlo));
+  TritonDotFusionSearchSpace fp8_space = MakeSearchSpace(fp8_module.get());
+
+  EXPECT_THAT(fp8_space.GenerateConfigs(),
+              AllOf(Not(IsEmpty()), Each(BlockKIs(Ge(32)))));
+}
+
 TEST_F(DotSearchSpaceTest, DoesNotBreakCtaSizeLimits) {
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
                        GetDefaultDotModule(/*lhs_parallel_dim=*/1024 * 16,
@@ -789,6 +826,22 @@ TEST_F(RocmDotSearchSpaceTest, Gfx950DoesNotGenerateKpackConfigs) {
 
   EXPECT_THAT(search_space.GenerateConfigs(),
               AllOf(Not(IsEmpty()), Each(KpackIs(Eq(1)))));
+}
+
+TEST_F(RocmDotSearchSpaceTest, AllowsBlockK16For8BitDot) {
+  constexpr absl::string_view kInt8DotHlo = R"(
+ENTRY e {
+  p0 = s8[80,16] parameter(0)
+  p1 = s8[16,36] parameter(1)
+  ROOT r = s32[80,36] dot(p0, p1),
+    lhs_contracting_dims={1}, rhs_contracting_dims={0}
+})";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(kInt8DotHlo));
+  TritonDotFusionSearchSpace search_space = MakeSearchSpace(module.get());
+
+  EXPECT_THAT(search_space.GenerateConfigs(),
+              AllOf(Not(IsEmpty()), Contains(BlockKIs(Eq(16)))));
 }
 
 }  // namespace
