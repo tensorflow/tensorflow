@@ -24,8 +24,14 @@ on:
       - main
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.head_ref || github.ref }}
-  cancel-in-progress: ${{ github.ref != 'main' }}
+  # Same block as upstream openxla/xla postsubmit_benchmark.yml, which has the
+  # same triggers (push to main, workflow_dispatch):
+  # https://github.com/openxla/xla/blob/0269f84427/.github/workflows/postsubmit_benchmark.yml#L52-L57
+  # Push runs share one group per branch ref and queue instead of cancelling, so
+  # each commit on `main` is tested. Each workflow_dispatch run gets its own
+  # group via run_id, so manual runs neither block nor cancel the postsubmit.
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name == 'workflow_dispatch' && github.run_id || 'push' }}
+  cancel-in-progress: false
 
 jobs:
   Tests:
