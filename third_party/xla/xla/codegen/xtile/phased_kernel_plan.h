@@ -27,9 +27,11 @@ limitations under the License.
 #include "llvm/ADT/SmallVector.h"
 #include "mlir/IR/MLIRContext.h"
 #include "xla/codegen/tiling/tiled_hlo.h"
+#include "xla/codegen/xtile/ir/xtile_attrs.h"
 #include "xla/codegen/xtile/xtile_config.pb.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
+#include "xla/util.h"
 
 namespace xla::xtile {
 
@@ -176,6 +178,96 @@ absl::StatusOr<PeerOpTiling> TilePeerOpGraph(
     const PeerOpGraph& graph,
     absl::Span<const std::vector<int64_t>> output_tile_sizes,
     int64_t max_tile_elements, mlir::MLIRContext* absl_nonnull mlir_context);
+
+// Which tiles each block handles in one phase.
+// Example: out = f32[256,128], 16x16 tiles, 16 blocks -> block 0 gets tiles
+// 0-7, block 1 gets tiles 8-15.
+//  - Tiles are numbered row by row: tiles 0-7 are the first row of 8.
+//  - Each block takes the next run of tile numbers.
+//  - With num_groups > 1 there is one group of blocks per GPU, and group g
+//    handles GPU g's part of group_dim.
+struct PeerSchedule {
+  // Blocks this phase runs on; the same for every phase in a stage (<= 128).
+  int32_t num_blocks = 0;
+  // 1 = blocks are not split by GPU; world_size = one group of blocks per GPU.
+  int32_t num_groups = 1;
+  // Block in each group that gets the group's first tile.
+  // Example: previous phase's extra tiles ended at block 2 -> this phase starts
+  // at block 3, so extra tiles don't always land on block 0.
+  int32_t start_block = 0;
+  // Output dim split between groups (parallel dims only). Unused if
+  // num_groups == 1.
+  int64_t group_dim = 0;
+  // Tiles each group handles in this phase, counting every node in it.
+  // Example: 2 GPUs, 3 merged outputs of 128 tiles each -> 3 * 128 / 2 = 192.
+  int64_t tiles_per_group = 0;
+
+  int32_t stride() const {
+    return num_groups > 1 ? num_blocks / num_groups : 0;
+  }
+  int64_t num_tiles() const { return tiles_per_group * num_groups; }
+  int64_t MaxTilesPerBlock() const {
+    const int32_t blocks_per_group =
+        num_groups > 0 ? num_blocks / num_groups : 0;
+    return (blocks_per_group > 0 && tiles_per_group > 0)
+               ? CeilOfRatio<int64_t>(tiles_per_group, blocks_per_group)
+               : 0;
+  }
+};
+
+// The barrier that runs between two stages.
+// Example: 2 GPUs, 2 blocks per group -> {kPairwiseSymmetric, 2}: block 2 on
+// GPU 0 waits for block 0 on GPU 1.
+//  - Block b is local block j = b % signal_stride in group
+//    h = (b / signal_stride) % world_size.
+//  - symmetric (signal_stride 0): block b waits for block b on every GPU.
+//  - pairwise: local block j in group h on GPU r waits for local block j in
+//    group r on GPU h.
+//  - producer_symmetric: local block j on GPU r waits for local block j in
+//    group r on every GPU.
+//  - The kernel must run the barrier on all grid_size blocks, outside any
+//    phase, and start both phases at block 0.
+//  - The kernel must pass slot = (block / signal_stride) % world_size.
+struct BarrierStep {
+  BarrierMode mode = BarrierMode::kSymmetric;
+  int32_t signal_stride = 0;
+};
+
+// Whether reader blocks load tiles in the same order the sender blocks wrote
+// them. Example: reshape between them -> kSame; transpose -> kDifferent.
+enum class TileOrder { kSame, kDifferent };
+
+// Picks the cheapest barrier that makes each reader block wait for the blocks
+// that wrote the tiles it reads. See BarrierStep for what each barrier waits
+// for and what the kernel must do.
+// Example: 2 GPUs, both sides in 2 groups of 2 blocks with the same tiles per
+// block, kOnePeer -> {kPairwiseSymmetric, 2}.
+//  - kOnePeer: pairwise when both sides have one group of blocks per GPU,
+//    laid out the same way (or 1 block per group).
+//  - kAllPeers: producer_symmetric when the sender has one group of blocks
+//    per GPU; symmetric only on 1 GPU or with 1 sender block.
+//  - For pairwise and producer_symmetric, grid_size must be a positive
+//    multiple of the sender's block count.
+//  - Both schedules need num_groups of 1 or world_size.
+//  - Returns InvalidArgumentError if no barrier fits.
+absl::StatusOr<BarrierStep> ResolveEdgeBarrier(const PeerSchedule& producer,
+                                               const PeerSchedule& consumer,
+                                               EdgePeerNeed need,
+                                               TileOrder tile_order,
+                                               int32_t world_size,
+                                               int64_t grid_size);
+
+// Picks one barrier that is safe for two edges crossing the same stage
+// boundary.
+// Example: edge A needs pairwise (stride 64), edge B needs producer-symmetric
+// (stride 64) -> producer-symmetric (stride 64) works for both.
+//  - Same barrier -> that barrier.
+//  - Pairwise and producer-symmetric with the same stride -> producer-
+//    symmetric. It waits for the same block in group r on every GPU, which
+//    includes the one peer GPU pairwise waits for.
+//  - Anything else -> nullopt (no single barrier fits).
+std::optional<BarrierStep> MergeEdgeBarriers(const BarrierStep& a,
+                                             const BarrierStep& b);
 
 }  // namespace xla::xtile
 

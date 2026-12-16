@@ -29,6 +29,7 @@ limitations under the License.
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
+#include "absl/strings/str_format.h"
 #include "absl/types/span.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
@@ -39,6 +40,7 @@ limitations under the License.
 #include "xla/codegen/tiling/tiling_space.h"
 #include "xla/codegen/tiling/tiling_util.h"
 #include "xla/codegen/xtile/block_level_parameters.h"
+#include "xla/codegen/xtile/ir/xtile_attrs.h"
 #include "xla/codegen/xtile/peer_ops.h"
 #include "xla/codegen/xtile/tiling_from_block_parameters.h"
 #include "xla/codegen/xtile/xtile_config.pb.h"
@@ -543,6 +545,93 @@ absl::StatusOr<PeerOpTiling> TilePeerOpGraph(
                    tiling.nodes[id]);
   }
   return tiling;
+}
+
+absl::StatusOr<BarrierStep> ResolveEdgeBarrier(const PeerSchedule& producer,
+                                               const PeerSchedule& consumer,
+                                               EdgePeerNeed need,
+                                               TileOrder tile_order,
+                                               int32_t world_size,
+                                               int64_t grid_size) {
+  // Each side is either not split by GPU, or split into one group per GPU with
+  // the same number of blocks in every group.
+  auto is_bad_split = [world_size](const PeerSchedule& s) {
+    return (s.num_groups != 1 && s.num_groups != world_size) ||
+           (s.num_groups > 1 && s.num_blocks % s.num_groups != 0);
+  };
+  if (world_size <= 0 || is_bad_split(producer) || is_bad_split(consumer)) {
+    return absl::InvalidArgumentError(absl::StrFormat(
+        "Barrier needs num_groups of 1 or world_size with a whole positive "
+        "number of blocks per group (producer=%d blocks/%d groups, "
+        "consumer=%d blocks/%d groups, W=%d).",
+        producer.num_blocks, producer.num_groups, consumer.num_blocks,
+        consumer.num_groups, world_size));
+  }
+  const int32_t producer_stride = producer.stride();
+  const int32_t consumer_stride = consumer.stride();
+  const int32_t producer_blocks = producer.num_blocks;
+  const int32_t consumer_blocks = consumer.num_blocks;
+  const bool same_work = producer.start_block == consumer.start_block &&
+                         producer.tiles_per_group == consumer.tiles_per_group &&
+                         tile_order == TileOrder::kSame;
+  // The sender has one group of blocks per GPU. grid_size may be a multiple
+  // of its block count: the extra blocks only pair up with each other.
+  const bool producer_grouped =
+      producer.num_groups > 1 && producer_stride > 0 &&
+      producer_blocks == int64_t{world_size} * producer_stride &&
+      grid_size > 0 && grid_size % producer_blocks == 0;
+  // One producer block per group (producer_stride == 1), or one producer
+  // block in total (producer_blocks == 1):
+  //  - That block writes every tile of its group before it signals.
+  //  - So the reader can wait for just that block, whatever order it reads in.
+  if (need == EdgePeerNeed::kOnePeer && producer_grouped &&
+      consumer.num_groups > 1 && consumer_blocks == producer_blocks &&
+      (same_work || producer_stride == 1)) {
+    return BarrierStep{BarrierMode::kPairwiseSymmetric, producer_stride};
+  }
+  const bool consumer_matches_stride =
+      consumer.num_groups > 1 ? (consumer_blocks == producer_blocks)
+                              : (consumer_blocks == producer_stride);
+  if (need == EdgePeerNeed::kAllPeers && producer_grouped &&
+      ((consumer_matches_stride && same_work) ||
+       (producer_stride == 1 && consumer_blocks > 0 &&
+        consumer_blocks <= producer_blocks))) {
+    return BarrierStep{BarrierMode::kProducerSymmetric, producer_stride};
+  }
+  if (need == EdgePeerNeed::kAllPeers && producer.num_groups == 1 &&
+      consumer.num_groups == 1 && producer_blocks > 0 &&
+      producer_blocks == consumer_blocks && grid_size >= producer_blocks &&
+      // Else each sender block would have to write every tile to every GPU.
+      (producer_blocks == 1 || (world_size == 1 && same_work))) {
+    return BarrierStep{BarrierMode::kSymmetric, 0};
+  }
+  return absl::InvalidArgumentError(absl::StrFormat(
+      "No valid barrier mode (producer stride=%d blocks=%d tiles=%d, "
+      "consumer stride=%d blocks=%d tiles=%d, need=%d, same_order=%d, W=%d, "
+      "grid=%d).",
+      producer_stride, producer_blocks, producer.tiles_per_group,
+      consumer_stride, consumer_blocks, consumer.tiles_per_group,
+      static_cast<int>(need), tile_order == TileOrder::kSame, world_size,
+      grid_size));
+}
+
+std::optional<BarrierStep> MergeEdgeBarriers(const BarrierStep& a,
+                                             const BarrierStep& b) {
+  if (a.signal_stride != b.signal_stride) {
+    return std::nullopt;
+  }
+  if (a.mode == b.mode) {
+    return a;
+  }
+  const bool pairwise_and_producer =
+      (a.mode == BarrierMode::kPairwiseSymmetric &&
+       b.mode == BarrierMode::kProducerSymmetric) ||
+      (a.mode == BarrierMode::kProducerSymmetric &&
+       b.mode == BarrierMode::kPairwiseSymmetric);
+  if (pairwise_and_producer) {
+    return BarrierStep{BarrierMode::kProducerSymmetric, a.signal_stride};
+  }
+  return std::nullopt;
 }
 
 }  // namespace xla::xtile

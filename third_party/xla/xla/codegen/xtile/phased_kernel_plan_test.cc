@@ -40,6 +40,7 @@ limitations under the License.
 #include "mlir/IR/MLIRContext.h"
 #include "xla/codegen/tiling/tiled_hlo.h"
 #include "xla/codegen/tiling/tiling_space.h"
+#include "xla/codegen/xtile/ir/xtile_attrs.h"
 #include "xla/codegen/xtile/peer_ops.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_computation.h"
@@ -53,6 +54,7 @@ limitations under the License.
 namespace xla::xtile {
 namespace {
 
+using ::absl_testing::IsOkAndHolds;
 using ::absl_testing::StatusIs;
 using ::testing::AllOf;
 using ::testing::Contains;
@@ -60,6 +62,7 @@ using ::testing::Each;
 using ::testing::ElementsAre;
 using ::testing::ElementsAreArray;
 using ::testing::EndsWith;
+using ::testing::FieldsAre;
 using ::testing::HasSubstr;
 using ::testing::IsEmpty;
 using ::testing::Not;
@@ -1150,6 +1153,242 @@ INSTANTIATE_TEST_SUITE_P(
          .err = "Undefined indexing map"},
     }),
     [](const auto& info) { return info.param.name; });
+
+PeerSchedule Schedule(int32_t num_blocks, int32_t num_groups,
+                      int32_t start_block, int64_t tiles_per_group) {
+  return {.num_blocks = num_blocks,
+          .num_groups = num_groups,
+          .start_block = start_block,
+          .tiles_per_group = tiles_per_group};
+}
+
+// One ResolveEdgeBarrier case.
+//  - Defaults match a 2-GPU, 4-block, kAllPeers, kSame edge expecting an error
+//    (expected == nullopt means InvalidArgumentError).
+struct BarrierCase {
+  std::string name;
+  PeerSchedule producer;
+  PeerSchedule consumer;
+  EdgePeerNeed need = EdgePeerNeed::kAllPeers;
+  TileOrder tile_order = TileOrder::kSame;
+  int32_t world_size = 2;
+  int64_t grid_size = 4;
+  std::optional<BarrierStep> expected = std::nullopt;
+};
+
+std::vector<BarrierCase> BarrierCases() {
+  constexpr EdgePeerNeed kOnePeer = EdgePeerNeed::kOnePeer;
+  constexpr EdgePeerNeed kNone = EdgePeerNeed::kNone;
+  constexpr TileOrder kDifferent = TileOrder::kDifferent;
+  const BarrierStep symmetric{BarrierMode::kSymmetric, 0};
+  const BarrierStep pairwise_1{BarrierMode::kPairwiseSymmetric, 1};
+  const BarrierStep pairwise_2{BarrierMode::kPairwiseSymmetric, 2};
+  const BarrierStep producer_1{BarrierMode::kProducerSymmetric, 1};
+  const BarrierStep producer_2{BarrierMode::kProducerSymmetric, 2};
+  // Common 4-tile-per-group schedules on 2 GPUs.
+  const PeerSchedule grouped = Schedule(4, 2, 0, 4);
+  const PeerSchedule one_per_group = Schedule(2, 2, 0, 4);
+  const PeerSchedule one_block = Schedule(1, 1, 0, 4);
+  const PeerSchedule two_blocks = Schedule(2, 1, 0, 4);
+  const PeerSchedule four_blocks = Schedule(4, 1, 0, 4);
+  const PeerSchedule three_groups = Schedule(6, 3, 0, 4);
+  return {
+      // Pairwise: kOnePeer with matching grouped sender and reader.
+      {.name = "Pairwise",
+       .producer = grouped,
+       .consumer = grouped,
+       .need = kOnePeer,
+       .expected = pairwise_2},
+      {.name = "PairwiseFourGpus",
+       .producer = Schedule(8, 4, 0, 4),
+       .consumer = Schedule(8, 4, 0, 4),
+       .need = kOnePeer,
+       .world_size = 4,
+       .grid_size = 8,
+       .expected = pairwise_2},
+      {.name = "PairwiseOneBlockPerGroupTransposed",
+       .producer = one_per_group,
+       .consumer = one_per_group,
+       .need = kOnePeer,
+       .tile_order = kDifferent,
+       .grid_size = 2,
+       .expected = pairwise_1},
+      {.name = "PairwiseDoubleGrid",
+       .producer = grouped,
+       .consumer = grouped,
+       .need = kOnePeer,
+       .grid_size = 8,
+       .expected = pairwise_2},
+      {.name = "PairwiseTransposedRejected",
+       .producer = grouped,
+       .consumer = grouped,
+       .need = kOnePeer,
+       .tile_order = kDifferent},
+      {.name = "PairwiseReaderStart",
+       .producer = grouped,
+       .consumer = Schedule(4, 2, 1, 4),
+       .need = kOnePeer},
+      {.name = "PairwiseGridNotMultiple",
+       .producer = grouped,
+       .consumer = grouped,
+       .need = kOnePeer,
+       .grid_size = 5},
+      {.name = "PairwiseZeroGrid",
+       .producer = grouped,
+       .consumer = grouped,
+       .need = kOnePeer,
+       .grid_size = 0},
+      {.name = "FewerReaderTiles",
+       .producer = grouped,
+       .consumer = Schedule(4, 2, 0, 2),
+       .need = kOnePeer},
+      {.name = "OnePeerUngroupedReader",
+       .producer = grouped,
+       .consumer = four_blocks,
+       .need = kOnePeer},
+      // Producer-symmetric: kAllPeers with a grouped sender.
+      {.name = "ProducerSymmetric",
+       .producer = grouped,
+       .consumer = grouped,
+       .expected = producer_2},
+      {.name = "ProducerSymmetricUngroupedReader",
+       .producer = grouped,
+       .consumer = two_blocks,
+       .expected = producer_2},
+      {.name = "OneBlockPerGroupGroupedReader",
+       .producer = one_per_group,
+       .consumer = one_per_group,
+       .tile_order = kDifferent,
+       .grid_size = 2,
+       .expected = producer_1},
+      {.name = "OneBlockPerGroupUngroupedReader",
+       .producer = one_per_group,
+       .consumer = two_blocks,
+       .tile_order = kDifferent,
+       .grid_size = 2,
+       .expected = producer_1},
+      {.name = "ReaderStartsAtBlock1",
+       .producer = grouped,
+       .consumer = Schedule(4, 2, 1, 4)},
+      {.name = "UngroupedReaderBlocksDifferFromStride",
+       .producer = grouped,
+       .consumer = four_blocks},
+      {.name = "GroupedReaderBlocksDifferFromSender",
+       .producer = grouped,
+       .consumer = one_per_group},
+      {.name = "GroupedReaderFewerBlocksThanGpus",
+       .producer = one_per_group,
+       .consumer = Schedule(1, 2, 0, 4),
+       .grid_size = 2},
+      {.name = "Stride1MoreReaderBlocksThanSender",
+       .producer = one_per_group,
+       .consumer = four_blocks},
+      // Symmetric: 1 GPU or 1 sender block.
+      {.name = "OneSenderBlock",
+       .producer = one_block,
+       .consumer = one_block,
+       .tile_order = kDifferent,
+       .grid_size = 1,
+       .expected = symmetric},
+      {.name = "OneGpu",
+       .producer = two_blocks,
+       .consumer = two_blocks,
+       .world_size = 1,
+       .grid_size = 2,
+       .expected = symmetric},
+      {.name = "ReaderStartsAtBlock1On1Gpu",
+       .producer = two_blocks,
+       .consumer = Schedule(2, 1, 1, 4),
+       .world_size = 1,
+       .grid_size = 2},
+      {.name = "SymmetricBlockCountMismatch",
+       .producer = one_block,
+       .consumer = two_blocks,
+       .grid_size = 2},
+      {.name = "SymmetricGridSmallerThanBlocks",
+       .producer = two_blocks,
+       .consumer = two_blocks,
+       .world_size = 1,
+       .grid_size = 1},
+      {.name = "UngroupedOnManyGpus",
+       .producer = four_blocks,
+       .consumer = four_blocks},
+      // Invalid inputs or non-GPU edges.
+      {.name = "NoPeerNeed",
+       .producer = grouped,
+       .consumer = grouped,
+       .need = kNone},
+      {.name = "NoPeerNeedOn1Gpu",
+       .producer = two_blocks,
+       .consumer = two_blocks,
+       .need = kNone,
+       .world_size = 1,
+       .grid_size = 2},
+      {.name = "ThreeGroupsOn2Gpus",
+       .producer = three_groups,
+       .consumer = three_groups,
+       .need = kOnePeer,
+       .grid_size = 6},
+      {.name = "ZeroGpus",
+       .producer = two_blocks,
+       .consumer = two_blocks,
+       .world_size = 0,
+       .grid_size = 2},
+      {.name = "GroupedSenderBlocksNotMultipleOfWorldSize",
+       .producer = Schedule(3, 2, 0, 4),
+       .consumer = Schedule(3, 2, 0, 4),
+       .need = kOnePeer,
+       .grid_size = 6},
+  };
+}
+
+class ResolveEdgeBarrierTest : public testing::TestWithParam<BarrierCase> {};
+
+TEST_P(ResolveEdgeBarrierTest, PicksCheapestSafeBarrier) {
+  const BarrierCase& test_case = GetParam();
+  absl::StatusOr<BarrierStep> got = ResolveEdgeBarrier(
+      test_case.producer, test_case.consumer, test_case.need,
+      test_case.tile_order, test_case.world_size, test_case.grid_size);
+  if (test_case.expected.has_value()) {
+    EXPECT_THAT(got,
+                IsOkAndHolds(FieldsAre(test_case.expected->mode,
+                                       test_case.expected->signal_stride)));
+  } else {
+    EXPECT_THAT(got, StatusIs(absl::StatusCode::kInvalidArgument));
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(ResolveEdgeBarrierTests, ResolveEdgeBarrierTest,
+                         testing::ValuesIn(BarrierCases()),
+                         [](const auto& info) { return info.param.name; });
+
+TEST_F(PhasedKernelPlanTest, MergeEdgeBarriers) {
+  const BarrierStep pairwise{BarrierMode::kPairwiseSymmetric, 2};
+  const BarrierStep producer_symmetric{BarrierMode::kProducerSymmetric, 2};
+  const BarrierStep consumer_symmetric{BarrierMode::kConsumerSymmetric, 2};
+  const BarrierStep symmetric{BarrierMode::kSymmetric, 0};
+  EXPECT_THAT(MergeEdgeBarriers(pairwise, pairwise),
+              Optional(FieldsAre(BarrierMode::kPairwiseSymmetric, 2)));
+  EXPECT_THAT(MergeEdgeBarriers(symmetric, symmetric),
+              Optional(FieldsAre(BarrierMode::kSymmetric, 0)));
+  EXPECT_THAT(MergeEdgeBarriers(pairwise, producer_symmetric),
+              Optional(FieldsAre(BarrierMode::kProducerSymmetric, 2)));
+  EXPECT_THAT(MergeEdgeBarriers(producer_symmetric, pairwise),
+              Optional(FieldsAre(BarrierMode::kProducerSymmetric, 2)));
+  const std::vector<std::pair<BarrierStep, BarrierStep>> incompatible = {
+      {pairwise, {BarrierMode::kPairwiseSymmetric, 1}},
+      {pairwise, {BarrierMode::kProducerSymmetric, 1}},
+      {symmetric, producer_symmetric},
+      {pairwise, symmetric},
+      {pairwise, consumer_symmetric},
+      {producer_symmetric, consumer_symmetric},
+      {symmetric, {BarrierMode::kPairwiseSymmetric, 0}},
+      {symmetric, {BarrierMode::kProducerSymmetric, 0}},
+  };
+  for (const auto& [a, b] : incompatible) {
+    EXPECT_EQ(MergeEdgeBarriers(a, b), std::nullopt);
+  }
+}
 
 }  // namespace
 }  // namespace xla::xtile
