@@ -14,10 +14,13 @@
 # ==============================================================================
 """Evaluates GPU backend cost models against an autotuner dump directory."""
 
+import bisect
 import collections
 from collections.abc import Mapping, Sequence
 import dataclasses
+import itertools
 import os
+import statistics
 import subprocess
 import tempfile
 from typing import TypeAlias
@@ -56,6 +59,11 @@ class EstimationStats:
     num_inf: Number of configs with a non-finite runtime estimate.
     num_error: Number of configs that failed with an estimation error.
     mape_percent: Mean absolute percentage error, or None if nothing succeeded.
+    norm_mape_percent: Normalized MAPE minimizing error under a scalar
+      multiplier, or None if no positive runtime estimate succeeded.
+    norm_mape_coeff: Multiplier used for normalized MAPE (< 1 means the model
+      overestimates, > 1 means it underestimates), or None if no positive
+      runtime estimate succeeded.
   """
 
   num_success: int
@@ -63,6 +71,8 @@ class EstimationStats:
   num_inf: int
   num_error: int
   mape_percent: float | None
+  norm_mape_percent: float | None
+  norm_mape_coeff: float | None
 
   @property
   def num_configs(self) -> int:
@@ -87,15 +97,32 @@ class EvalSummary:
   stats_by_backend: Mapping[str, EstimationStats]
 
 
+def _calculate_normalized_mape(
+    ratios: Sequence[float],
+) -> tuple[float | None, float | None]:
+  """Returns normalized MAPE (percent) and scale coefficient, or Nones."""
+  # Minimizing mean(|1 - c * r|) = mean(r * |c - 1/r|) is the weighted median
+  # of 1/r with weights r.
+  positive_ratios = sorted(ratio for ratio in ratios if ratio > 0)
+  if not positive_ratios:
+    return None, None
+  cumulative = list(itertools.accumulate(positive_ratios))
+  median_index = bisect.bisect_left(cumulative, cumulative[-1] / 2.0)
+  coeff = 1.0 / positive_ratios[median_index]
+  norm_mape = statistics.mean(
+      abs(1.0 - coeff * ratio) * 100.0 for ratio in ratios
+  )
+  return norm_mape, coeff
+
+
 @dataclasses.dataclass
 class _StatsAccumulator:
-  """Mutable accumulator for estimation counts and relative error."""
+  """Mutable accumulator for estimation counts and estimate/measured ratios."""
 
-  num_success: int = 0
   num_unsupported: int = 0
   num_inf: int = 0
   num_error: int = 0
-  total_relative_error: float = 0.0
+  ratios: list[float] = dataclasses.field(default_factory=list)
 
   def record(
       self,
@@ -105,8 +132,7 @@ class _StatsAccumulator:
     """Records one config estimate."""
     if config_estimate.HasField('run_time'):
       estimated_ns = config_estimate.run_time.ToNanoseconds()
-      self.num_success += 1
-      self.total_relative_error += abs(estimated_ns - measured_ns) / measured_ns
+      self.ratios.append(estimated_ns / measured_ns)
       return
     match config_estimate.error_status:
       case config_estimates_pb2.ConfigEstimate.ERROR_STATUS_INFINITE:
@@ -122,16 +148,21 @@ class _StatsAccumulator:
         )
 
   def to_stats(self) -> EstimationStats:
+    """Computes aggregated `EstimationStats` from recorded ratios and counts."""
+    mape_percent = (
+        statistics.mean(abs(ratio - 1.0) * 100.0 for ratio in self.ratios)
+        if self.ratios
+        else None
+    )
+    norm_mape_percent, norm_mape_coeff = _calculate_normalized_mape(self.ratios)
     return EstimationStats(
-        num_success=self.num_success,
+        num_success=len(self.ratios),
         num_unsupported=self.num_unsupported,
         num_inf=self.num_inf,
         num_error=self.num_error,
-        mape_percent=(
-            100.0 * self.total_relative_error / self.num_success
-            if self.num_success
-            else None
-        ),
+        mape_percent=mape_percent,
+        norm_mape_percent=norm_mape_percent,
+        norm_mape_coeff=norm_mape_coeff,
     )
 
 
@@ -279,10 +310,10 @@ def evaluate_estimates(
     ):
       num_instructions += 1
 
+  overall_ratios: list[float] = []
+  for accumulator in accumulators.values():
+    overall_ratios.extend(accumulator.ratios)
   overall_accumulator = _StatsAccumulator(
-      num_success=sum(
-          accumulator.num_success for accumulator in accumulators.values()
-      ),
       num_unsupported=sum(
           accumulator.num_unsupported for accumulator in accumulators.values()
       ),
@@ -290,10 +321,7 @@ def evaluate_estimates(
       num_error=sum(
           accumulator.num_error for accumulator in accumulators.values()
       ),
-      total_relative_error=sum(
-          accumulator.total_relative_error
-          for accumulator in accumulators.values()
-      ),
+      ratios=overall_ratios,
   )
   return EvalSummary(
       num_instructions=num_instructions,
@@ -317,8 +345,18 @@ def _format_stats_section(name: str, stats: EstimationStats) -> str:
   ):
     if count > 0:
       lines.append(f'  {count} ({100.0 * count / total:.1f}%) {label}')
-  if stats.mape_percent is not None:
-    lines.append(f'Metrics:\n  MAPE: {stats.mape_percent:.2f}%')
+  mape = 'N/A' if stats.mape_percent is None else f'{stats.mape_percent:.2f}%'
+  norm_mape = 'N/A'
+  if stats.norm_mape_percent is not None and stats.norm_mape_coeff is not None:
+    norm_mape = (
+        f'{stats.norm_mape_percent:.2f}%'
+        f' (coefficient: {stats.norm_mape_coeff:.3f})'
+    )
+  lines.extend([
+      'Metrics:',
+      f'  MAPE: {mape}',
+      f'  Normalized MAPE: {norm_mape}',
+  ])
   return '\n'.join(lines)
 
 
@@ -329,7 +367,9 @@ def format_eval_summary(summary: EvalSummary) -> str:
   sections = [
       (
           f'Evaluated {summary.overall_stats.num_configs} configs across'
-          f' {summary.num_instructions} instructions.'
+          f' {summary.num_instructions} instructions.\n'
+          'Note: Normalized MAPE coefficient < 1 means the model'
+          ' overestimates, > 1 means it underestimates.'
       ),
       *(
           _format_stats_section(name, stats)
