@@ -1125,8 +1125,6 @@ absl::StatusOr<bool> ConditionalCodeMotion::MoveUserInstructionsIn(
         }
       }
     }
-    new_root->set_original_value(
-        OriginalValue::CreateFromInstruction(new_root));
     VLOG(2) << "setting new root: " << new_root->ToString() << "\n";
     computation->set_root_instruction(new_root,
                                       /*accept_different_shape=*/true);
@@ -1158,8 +1156,6 @@ absl::StatusOr<bool> ConditionalCodeMotion::MoveUserInstructionsIn(
         HloInstruction* new_root = computation->root_instruction();
         new_root->AppendOperand(new_op);
         *new_root->mutable_shape()->add_tuple_shapes() = new_op->shape();
-        new_root->set_original_value(
-            OriginalValue::CreateFromInstruction(new_root));
         UpdateShardingForWidenedBranchArgument(new_root, new_root);
         VLOG(2) << "Extending conditional root " << i << " : "
                 << new_root->ToString() << "\n";
@@ -1178,6 +1174,16 @@ absl::StatusOr<bool> ConditionalCodeMotion::MoveUserInstructionsIn(
       if (conditional->parent()->root_instruction() == op) {
         conditional->parent()->set_root_instruction(gtr);
       }
+    }
+  }
+  // Each modified branch root now returns its final set of values, so assemble
+  // its OriginalValue once from its operands.
+  for (int i = 0; i < branch_count; ++i) {
+    HloInstruction* branch_root =
+        conditional->branch_computation(i)->root_instruction();
+    if (branch_root != b_old_root[i] || !moved_in_original_values.empty()) {
+      branch_root->set_original_value(
+          OriginalValue::CreateFromInstruction(branch_root));
     }
   }
   VLOG(2) << "Done copying instructions inside branch: "
