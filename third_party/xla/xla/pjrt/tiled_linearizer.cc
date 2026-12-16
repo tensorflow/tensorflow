@@ -32,7 +32,7 @@ limitations under the License.
 
 #include "absl/algorithm/container.h"
 #include "absl/base/attributes.h"
-#include "absl/base/thread_annotations.h"
+#include "absl/base/no_destructor.h"
 #include "absl/container/inlined_vector.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
@@ -41,7 +41,6 @@ limitations under the License.
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
 #include "absl/strings/str_join.h"
-#include "absl/synchronization/mutex.h"
 #include "absl/types/span.h"
 #include "Eigen/Core"
 #include "xla/layout.h"
@@ -298,13 +297,7 @@ void RepackToHostLayout(absl::Span<const uint32_t> input,
   }
 }
 
-struct LinearizerCache {
-  LinearizerCache() : cache(1024) {}
-  absl::Mutex mu;
-  TransposePlanCache cache ABSL_GUARDED_BY(mu);
-};
-
-LinearizerCache* linearizer_cache = new LinearizerCache;
+absl::NoDestructor<ThreadSafeTransposePlanCache> linearizer_cache(1024);
 
 // Returns true if `tilings` (after appending any implicit `(packing_factor, 1)`
 // subtile) uses an element bit width and sub-byte word packing that
@@ -614,11 +607,8 @@ bool HasUnpackedPackingSubtile(
   options.transformation = transformation;
   options.num_threads = parallelism_options.max_parallelism;
   options.tile_padding = pad_byte;
-  std::shared_ptr<TransposePlan> plan;
-  {
-    absl::MutexLock lock(linearizer_cache->mu);
-    ABSL_ASSIGN_OR_RETURN(plan, linearizer_cache->cache.GetOrCreate(options));
-  }
+  ABSL_ASSIGN_OR_RETURN(std::shared_ptr<TransposePlan> plan,
+                   linearizer_cache->GetOrCreate(options));
 
   if (prefix_size > 0) {
     std::memset(dest.data(), pad_byte, prefix_size);
@@ -864,11 +854,8 @@ absl::Status
   }
   options.transformation = transformation;
   options.num_threads = parallelism_options.max_parallelism;
-  std::shared_ptr<TransposePlan> plan;
-  {
-    absl::MutexLock lock(linearizer_cache->mu);
-    ABSL_ASSIGN_OR_RETURN(plan, linearizer_cache->cache.GetOrCreate(options));
-  }
+  ABSL_ASSIGN_OR_RETURN(std::shared_ptr<TransposePlan> plan,
+                   linearizer_cache->GetOrCreate(options));
   if (lead_dims > 0) {
     const size_t num_planes = size_t{1} << lead_dims;
     const size_t tiled_bytes =

@@ -2746,6 +2746,89 @@ TEST(TransposePlanCache, Basics) {
   EXPECT_EQ(p_pad_ff, p_pad_ff_again);
 }
 
+class ThreadSafeTransposePlanCacheTest : public testing::TestWithParam<int> {};
+
+TEST_P(ThreadSafeTransposePlanCacheTest, ConcurrentGetOrCreate) {
+  const int num_shards = GetParam();
+  constexpr int kNumThreads = 8;
+  constexpr int kIterations = 100;
+
+  // High-capacity cache: concurrent callers racing on misses and subsequent
+  // hits for the same keys should converge on identical cached plan instances.
+  {
+    ThreadSafeTransposePlanCache cache(/*capacity=*/128, num_shards);
+    const std::vector<int64_t> dims = {4, 5, 6};
+    const std::array<std::array<int64_t, 3>, 4> perms = {
+        std::array<int64_t, 3>{2, 1, 0},
+        std::array<int64_t, 3>{1, 2, 0},
+        std::array<int64_t, 3>{0, 2, 1},
+        std::array<int64_t, 3>{2, 0, 1},
+    };
+    std::vector<std::array<std::shared_ptr<TransposePlan>, 4>> observed(
+        kNumThreads);
+    std::vector<std::unique_ptr<tsl::Thread>> threads;
+    threads.reserve(kNumThreads);
+    for (int t = 0; t < kNumThreads; ++t) {
+      threads.emplace_back(tsl::Env::Default()->StartThread(
+          {}, "transpose_cache_hit_worker", [&, t]() {
+            for (int iter = 0; iter < kIterations; ++iter) {
+              for (int p = 0; p < static_cast<int>(perms.size()); ++p) {
+                TransposePlan::Options o;
+                o.elem_size_in_bytes = 4;
+                o.dims = dims;
+                o.permutation = perms[p];
+                ASSERT_OK_AND_ASSIGN(std::shared_ptr<TransposePlan> plan,
+                                     cache.GetOrCreate(o));
+                if (iter == 0) {
+                  observed[t][p] = plan;
+                } else {
+                  EXPECT_EQ(observed[t][p].get(), plan.get());
+                }
+              }
+            }
+          }));
+    }
+    threads.clear();
+
+    for (int p = 0; p < static_cast<int>(perms.size()); ++p) {
+      ASSERT_NE(observed[0][p], nullptr);
+      for (int t = 1; t < kNumThreads; ++t) {
+        EXPECT_EQ(observed[0][p].get(), observed[t][p].get());
+      }
+    }
+  }
+
+  // Distinct-key misses + small-capacity eviction stress.
+  {
+    ThreadSafeTransposePlanCache cache(/*capacity=*/std::max(2, num_shards * 2),
+                                       num_shards);
+    const std::array<int64_t, 3> perm = {2, 1, 0};
+    std::vector<std::unique_ptr<tsl::Thread>> threads;
+    threads.reserve(kNumThreads);
+    for (int t = 0; t < kNumThreads; ++t) {
+      threads.emplace_back(tsl::Env::Default()->StartThread(
+          {}, "transpose_cache_evict_worker", [&, t]() {
+            for (int iter = 0; iter < kIterations; ++iter) {
+              const std::array<int64_t, 3> dims = {2 + ((t + iter) % 6),
+                                                   3 + (iter % 4), 4 + (t % 3)};
+              TransposePlan::Options o;
+              o.elem_size_in_bytes = 4;
+              o.dims = dims;
+              o.permutation = perm;
+              ASSERT_OK_AND_ASSIGN(std::shared_ptr<TransposePlan> plan,
+                                   cache.GetOrCreate(o));
+              EXPECT_EQ(plan->ElemSizeInBytes(), 4);
+              EXPECT_EQ(plan->InputNumElems(), dims[0] * dims[1] * dims[2]);
+            }
+          }));
+    }
+    threads.clear();
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(ShardCounts, ThreadSafeTransposePlanCacheTest,
+                         testing::Values(1, 16));
+
 void TestPackIntN(
     int bits_per_element, absl::Span<const int64_t> dims,
     absl::Span<const int64_t> permutation,

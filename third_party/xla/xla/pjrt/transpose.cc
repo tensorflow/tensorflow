@@ -70,6 +70,7 @@ limitations under the License.
 
 #include "xla/pjrt/transpose.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -82,10 +83,12 @@ limitations under the License.
 #include "absl/base/attributes.h"
 #include "absl/base/optimization.h"
 #include "absl/functional/function_ref.h"
+#include "absl/hash/hash.h"
 #include "absl/log/check.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/synchronization/blocking_counter.h"
+#include "absl/synchronization/mutex.h"
 #include "absl/types/span.h"
 #include "xla/permutation_util.h"
 #include "xla/pjrt/transpose_kernels.h"
@@ -260,12 +263,9 @@ H AbslHashValue(H h, const TransposePlanCacheKey& key) {
                     key.input_striding, key.output_tiling);
 }
 
-TransposePlanCache::TransposePlanCache(int capacity)
-    : lru_list_(capacity), cache_(&lru_list_) {}
+namespace {
 
-TransposePlanCache::~TransposePlanCache() = default;
-
-absl::StatusOr<std::shared_ptr<TransposePlan>> TransposePlanCache::GetOrCreate(
+TransposePlanCacheKey MakeTransposePlanCacheKey(
     const TransposePlan::Options& o) {
   TransposePlanCacheKey key;
   key.elem_size_in_bytes = o.elem_size_in_bytes;
@@ -291,6 +291,19 @@ absl::StatusOr<std::shared_ptr<TransposePlan>> TransposePlanCache::GetOrCreate(
   key.num_threads = o.num_threads;
   key.chunk_contiguity = o.chunk_contiguity;
   key.tile_padding = o.tile_padding;
+  return key;
+}
+
+}  // namespace
+
+TransposePlanCache::TransposePlanCache(int capacity)
+    : lru_list_(capacity), cache_(&lru_list_) {}
+
+TransposePlanCache::~TransposePlanCache() = default;
+
+absl::StatusOr<std::shared_ptr<TransposePlan>> TransposePlanCache::GetOrCreate(
+    const TransposePlan::Options& o) {
+  TransposePlanCacheKey key = MakeTransposePlanCacheKey(o);
   return cache_.GetOrCreateIfAbsent(
       key,
       [&](const TransposePlanCacheKey& key)
@@ -299,6 +312,50 @@ absl::StatusOr<std::shared_ptr<TransposePlan>> TransposePlanCache::GetOrCreate(
                          TransposePlan::Create(o));
         return std::shared_ptr<TransposePlan>(std::move(plan));
       });
+}
+
+ThreadSafeTransposePlanCache::ThreadSafeTransposePlanCache(int capacity,
+                                                           int num_shards) {
+  const int effective_shards = std::clamp(num_shards, 1, std::max(1, capacity));
+  shards_.reserve(effective_shards);
+  const int base = capacity / effective_shards;
+  const int rem = capacity % effective_shards;
+  for (int i = 0; i < effective_shards; ++i) {
+    shards_.push_back(std::make_unique<Shard>(base + (i < rem ? 1 : 0)));
+  }
+}
+
+ThreadSafeTransposePlanCache::~ThreadSafeTransposePlanCache() = default;
+
+ThreadSafeTransposePlanCache::HashedKey::HashedKey(TransposePlanCacheKey key)
+    : key_(std::move(key)), hash_(absl::HashOf(key_)) {}
+
+absl::StatusOr<std::shared_ptr<TransposePlan>>
+ThreadSafeTransposePlanCache::GetOrCreate(
+    const TransposePlan::Options& options) {
+  const HashedKey hashed_key(MakeTransposePlanCacheKey(options));
+  const size_t shard_idx =
+      shards_.size() == 1 ? 0 : hashed_key.hash() % shards_.size();
+  Shard& shard = *shards_[shard_idx];
+  {
+    absl::MutexLock lock(shard.mu);
+    if (std::optional<absl::StatusOr<std::shared_ptr<TransposePlan>>> cached =
+            shard.cache.Get(hashed_key);
+        cached.has_value()) {
+      return *std::move(cached);
+    }
+  }
+  // Release shard.mu during TransposePlan::Create so concurrent callers can hit
+  // other cached plans while this plan is being built.
+  absl::StatusOr<std::shared_ptr<TransposePlan>> created =
+      [&]() -> absl::StatusOr<std::shared_ptr<TransposePlan>> {
+    ABSL_ASSIGN_OR_RETURN(std::unique_ptr<TransposePlan> plan,
+                     TransposePlan::Create(options));
+    return std::shared_ptr<TransposePlan>(std::move(plan));
+  }();
+  absl::MutexLock lock(shard.mu);
+  return shard.cache.GetOrCreateIfAbsent(
+      hashed_key, [&](const HashedKey&) { return created; });
 }
 
 }  // namespace xla

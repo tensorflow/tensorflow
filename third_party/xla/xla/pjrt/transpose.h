@@ -34,10 +34,12 @@ limitations under the License.
 #include <string>
 #include <vector>
 
+#include "absl/base/thread_annotations.h"
 #include "absl/container/inlined_vector.h"
 #include "absl/functional/function_ref.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
+#include "absl/synchronization/mutex.h"
 #include "absl/types/span.h"
 #include "xla/pjrt/lru_cache.h"
 #include "xla/pjrt/transpose_kernels.h"
@@ -317,6 +319,56 @@ class TransposePlanCache {
   LRUCache<TransposePlanCacheKey,
            absl::StatusOr<std::shared_ptr<TransposePlan>>>
       cache_;
+};
+
+// A thread-safe LRU cache for transpose plans.
+class ThreadSafeTransposePlanCache {
+ public:
+  explicit ThreadSafeTransposePlanCache(int capacity, int num_shards = 1);
+  ~ThreadSafeTransposePlanCache();
+
+  ThreadSafeTransposePlanCache(const ThreadSafeTransposePlanCache&) = delete;
+  ThreadSafeTransposePlanCache(ThreadSafeTransposePlanCache&&) = delete;
+  ThreadSafeTransposePlanCache& operator=(const ThreadSafeTransposePlanCache&) =
+      delete;
+  ThreadSafeTransposePlanCache& operator=(ThreadSafeTransposePlanCache&&) =
+      delete;
+
+  // Creates or returns a cached copy of a transpose plan.
+  absl::StatusOr<std::shared_ptr<TransposePlan>> GetOrCreate(
+      const TransposePlan::Options& options);
+
+ private:
+  class HashedKey {
+   public:
+    explicit HashedKey(TransposePlanCacheKey key);
+    const TransposePlanCacheKey& key() const { return key_; }
+    size_t hash() const { return hash_; }
+
+   private:
+    TransposePlanCacheKey key_;
+    size_t hash_;
+  };
+  struct PassThroughHash {
+    size_t operator()(const HashedKey& k) const { return k.hash(); }
+  };
+  struct HashedKeyEq {
+    bool operator()(const HashedKey& a, const HashedKey& b) const {
+      return a.hash() == b.hash() && a.key() == b.key();
+    }
+  };
+  using Cache =
+      LRUCache<HashedKey, absl::StatusOr<std::shared_ptr<TransposePlan>>,
+               PassThroughHash, HashedKeyEq>;
+
+  struct alignas(64) Shard {
+    explicit Shard(int capacity) : lru_list(capacity), cache(&lru_list) {}
+    absl::Mutex mu;
+    Cache::LRUList lru_list ABSL_GUARDED_BY(mu);
+    Cache cache ABSL_GUARDED_BY(mu);
+  };
+
+  std::vector<std::unique_ptr<Shard>> shards_;
 };
 
 }  // namespace xla

@@ -22,12 +22,10 @@ limitations under the License.
 
 #include "absl/algorithm/container.h"
 #include "absl/base/no_destructor.h"
-#include "absl/base/thread_annotations.h"
 #include "absl/container/inlined_vector.h"
 #include "absl/log/check.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
-#include "absl/synchronization/mutex.h"
 #include "absl/types/span.h"
 #include "xla/layout.h"
 #include "xla/pjrt/tiled_linearizer.h"
@@ -40,13 +38,7 @@ limitations under the License.
 namespace xla {
 namespace {
 
-struct ChunkedPlanCache {
-  ChunkedPlanCache() : cache(1024) {}
-  absl::Mutex mu;
-  TransposePlanCache cache ABSL_GUARDED_BY(mu);
-};
-
-absl::NoDestructor<ChunkedPlanCache> chunked_plan_cache;
+absl::NoDestructor<ThreadSafeTransposePlanCache> chunked_plan_cache(1024);
 
 }  // namespace
 
@@ -173,16 +165,12 @@ TiledLinearizer::CreateChunkedTransposePlan(
   options.dims = plan_dims;
   options.permutation = permutation;
 
-  std::shared_ptr<TransposePlan> plan;
-  {
-    absl::MutexLock lock(chunked_plan_cache->mu);
-    absl::StatusOr<std::shared_ptr<TransposePlan>> cached =
-        chunked_plan_cache->cache.GetOrCreate(options);
-    if (!cached.ok() || (*cached)->Parallelism() <= 1) {
-      return nullptr;
-    }
-    plan = *std::move(cached);
+  absl::StatusOr<std::shared_ptr<TransposePlan>> cached =
+      chunked_plan_cache->GetOrCreate(options);
+  if (!cached.ok() || (*cached)->Parallelism() <= 1) {
+    return nullptr;
   }
+  std::shared_ptr<TransposePlan> plan = *std::move(cached);
   offset_alignment = std::max<int64_t>(1, offset_alignment);
   size_alignment =
       std::max(offset_alignment, std::max<int64_t>(1, size_alignment));

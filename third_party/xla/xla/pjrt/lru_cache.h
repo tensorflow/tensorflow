@@ -19,6 +19,7 @@ limitations under the License.
 #include <cstddef>
 #include <functional>
 #include <memory>
+#include <optional>
 
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/hash_container_defaults.h"
@@ -131,6 +132,9 @@ class LRUCache {
   LRUCache(LRUCache&&) = delete;
   LRUCache& operator=(const LRUCache&) = delete;
   LRUCache& operator=(LRUCache&&) = delete;
+
+  // Returns the `value` associated with `key`, or `std::nullopt` if absent.
+  std::optional<Value> Get(const Key& key);
 
   // Returns the `value` associated with `key`. Creates a value with `factory`
   // and inserts it if absent.
@@ -272,6 +276,22 @@ void LRUCache<Key, Value, Hash, Eq>::Remove(const Key& key) {
   if (bucket.empty()) {
     buckets_.erase(it);
   }
+}
+
+template <typename Key, typename Value, typename Hash, typename Eq>
+std::optional<Value> LRUCache<Key, Value, Hash, Eq>::Get(const Key& key) {
+  auto it = buckets_.find(hasher_(key));
+  if (it == buckets_.end()) {
+    return std::nullopt;
+  }
+  for (std::unique_ptr<Node>& node : it->second) {
+    if (equals_(key, node->key)) {
+      RemoveNode(*node);
+      AppendNode(*node);
+      return node->value;
+    }
+  }
+  return std::nullopt;
 }
 
 template <typename Key, typename Value, typename Hash, typename Eq>
