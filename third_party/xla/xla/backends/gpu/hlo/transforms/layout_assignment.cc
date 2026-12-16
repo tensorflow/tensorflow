@@ -34,7 +34,9 @@ limitations under the License.
 #include "absl/log/log.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
+#include "absl/strings/string_view.h"
 #include "absl/types/span.h"
+#include "xla/backends/gpu/hlo/transforms/block_scaling_rewriter.h"
 #include "xla/backends/gpu/hlo/utils/conv_utils.h"
 #include "xla/backends/gpu/hlo/utils/dot_utils.h"
 #include "xla/backends/gpu/libraries/cub/cub_support_utils.h"
@@ -424,6 +426,16 @@ bool IsCustomCallToMemoryPlacement(const HloInstruction* hlo) {
          target == memory_annotations::kMoveToHostCustomCallTarget;
 }
 
+bool IsCustomCallToBlockScaling(const HloInstruction& hlo) {
+  if (hlo.opcode() != HloOpcode::kCustomCall) {
+    return false;
+  }
+  absl::string_view target = hlo.custom_call_target();
+  return target == BlockScalingRewriter::kQuantizeCustomCallTarget ||
+         target == BlockScalingRewriter::kDequantizeCustomCallTarget ||
+         target == BlockScalingRewriter::kBlockScaledDotCustomCallTarget;
+}
+
 // Go up the chain of elementwise instructions or transposes or reshapes or
 // concats to check whether hit any parameter with AUTO layout.
 bool ChainEndsWithAutoLayout(const HloInstruction* instruction,
@@ -805,7 +817,8 @@ absl::Status GpuLayoutAssignment::AddBackendConstraints(
       ABSL_RETURN_IF_ERROR(SetOperandLayout(op0_shape, instruction, 0));
       ABSL_RETURN_IF_ERROR(SetOperandLayout(op1_shape, instruction, 1));
       ABSL_RETURN_IF_ERROR(SetInstructionLayout(output_shape, instruction));
-    } else if (IsCudnnFusion(*instruction)) {
+    } else if (IsCudnnFusion(*instruction) ||
+               IsCustomCallToBlockScaling(*instruction)) {
       for (int64_t i = 0; i < instruction->operand_count(); ++i) {
         Shape operand_shape = instruction->operand(i)->shape();
         LayoutUtil::SetToDefaultLayout(&operand_shape);

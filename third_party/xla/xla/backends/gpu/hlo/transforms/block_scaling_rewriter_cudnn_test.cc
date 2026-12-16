@@ -31,8 +31,9 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/ir/hlo_module.h"
-#include "xla/tests/hlo_pjrt_interpreter_reference_mixin.h"
-#include "xla/tests/hlo_pjrt_test_base.h"
+#include "xla/stream_executor/dnn.h"
+#include "xla/tests/hlo_interpreter_reference_mixin.h"
+#include "xla/tests/hlo_test_base.h"
 
 namespace xla::gpu {
 namespace {
@@ -76,6 +77,35 @@ ENTRY main {
                             "CHECK-NOT: __cudnn$blockScaledDot");
   RunAndFilecheckHloRewrite(hlo_string, BlockScalingRewriter(kCudnnVersion),
                             "CHECK: __cudnn$blockScaledDot");
+}
+
+TEST_F(BlockScalingRewriterCudnnTest, Mxfp8_NonDefaultLayouts) {
+  constexpr absl::string_view hlo_string = R"(
+HloModule test, entry_computation_layout={(f8e4m3fn[256,256]{0,1}, f8e4m3fn[256,256]{0,1}, f8e8m0fnu[256,8]{0,1}, f8e8m0fnu[256,8]{0,1})->f32[256,256]{0,1}}
+
+ENTRY main {
+  %lhs = f8e4m3fn[256,256] parameter(0)
+  %rhs = f8e4m3fn[256,256] parameter(1)
+  %lhs_scale = f8e8m0fnu[256,8] parameter(2)
+  %rhs_scale = f8e8m0fnu[256,8] parameter(3)
+  ROOT %result = f32[256,256] custom-call(%lhs, %rhs, %lhs_scale, %rhs_scale),
+      custom_call_target="__op$block_scaled_dot"
+})";
+
+  EXPECT_TRUE(RunAndCompare(
+      hlo_string, ErrorSpec(/*aabs=*/1e-4, /*arel=*/1e-5),
+      /*reference_preprocessor=*/
+      [](HloModule* reference_module) {
+        BlockScalingRewriter pass(kCudnnDisabled);
+        EXPECT_THAT(RunHloPass(&pass, reference_module),
+                    absl_testing::IsOkAndHolds(true));
+      },
+      /*test_preprocessor=*/
+      [](HloModule* test_module) {
+        test_module->mutable_config()
+            .mutable_debug_options()
+            .set_xla_gpu_disable_layout_normalization(true);
+      }));
 }
 
 TEST_F(BlockScalingRewriterCudnnTest, Mxfp8_MixedTypes) {

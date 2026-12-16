@@ -1908,6 +1908,94 @@ INSTANTIATE_TEST_SUITE_P(
       return info.param.name;
     });
 
+TEST_F(LayoutAssignmentTest, BlockScalingQuantizeGetsDefaultLayout) {
+  const char* hlo_text = R"(
+  HloModule test, entry_computation_layout={(f32[10,256]{0,1})->(f8e4m3fn[10,256]{0,1}, f8e5m2[10,8]{0,1})}
+  ENTRY main {
+    input = f32[10,256] parameter(0)
+    ROOT result = (f8e4m3fn[10,256], f8e5m2[10,8]) custom-call(input),
+        custom_call_target="__op$quantize"
+  })";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(hlo_text));
+  ComputationLayout* computation_layout =
+      module->mutable_entry_computation_layout();
+  GpuLayoutAssignment layout_assignment(computation_layout, default_gpu_cc_,
+                                        default_device_description_);
+  EXPECT_THAT(layout_assignment.Run(module.get()),
+              absl_testing::IsOkAndHolds(true));
+
+  const HloInstruction* call =
+      FindInstruction(module.get(), HloOpcode::kCustomCall);
+  ASSERT_THAT(call, NotNull());
+  EXPECT_TRUE(
+      LayoutUtil::IsMonotonicWithDim0Major(call->operand(0)->shape().layout()));
+  EXPECT_TRUE(LayoutUtil::IsMonotonicWithDim0Major(
+      call->shape().tuple_shapes(0).layout()));
+  EXPECT_TRUE(LayoutUtil::IsMonotonicWithDim0Major(
+      call->shape().tuple_shapes(1).layout()));
+}
+
+TEST_F(LayoutAssignmentTest, BlockScalingDequantizeGetsDefaultLayout) {
+  const char* hlo_text = R"(
+  HloModule test, entry_computation_layout={(f8e4m3fn[10,256]{0,1}, f8e5m2[10,8]{0,1})->f32[10,256]{0,1}}
+  ENTRY main {
+    input = f8e4m3fn[10,256] parameter(0)
+    scale = f8e5m2[10,8] parameter(1)
+    ROOT result = f32[10,256] custom-call(input, scale),
+        custom_call_target="__op$dequantize"
+  })";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(hlo_text));
+  ComputationLayout* computation_layout =
+      module->mutable_entry_computation_layout();
+  GpuLayoutAssignment layout_assignment(computation_layout, default_gpu_cc_,
+                                        default_device_description_);
+  EXPECT_THAT(layout_assignment.Run(module.get()),
+              absl_testing::IsOkAndHolds(true));
+
+  const HloInstruction* call =
+      FindInstruction(module.get(), HloOpcode::kCustomCall);
+  ASSERT_THAT(call, NotNull());
+  EXPECT_TRUE(
+      LayoutUtil::IsMonotonicWithDim0Major(call->operand(0)->shape().layout()));
+  EXPECT_TRUE(
+      LayoutUtil::IsMonotonicWithDim0Major(call->operand(1)->shape().layout()));
+  EXPECT_TRUE(LayoutUtil::IsMonotonicWithDim0Major(call->shape().layout()));
+}
+
+TEST_F(LayoutAssignmentTest, BlockScaledDotCustomCallGetsDefaultLayout) {
+  const char* hlo_text = R"(
+  HloModule test, entry_computation_layout={(f8e4m3fn[4,128,256]{2,0,1}, f8e4m3fn[4,128,256]{0,1,2}, f8e8m0fnu[4,128,8]{2,0,1}, f8e8m0fnu[4,128,8]{0,1,2}, f32[])->f32[4,128,128]{1,2,0}}
+  ENTRY main {
+    lhs = f8e4m3fn[4,128,256] parameter(0)
+    rhs = f8e4m3fn[4,128,256] parameter(1)
+    lhs_scale = f8e8m0fnu[4,128,8] parameter(2)
+    rhs_scale = f8e8m0fnu[4,128,8] parameter(3)
+    global_scale = f32[] parameter(4)
+    ROOT result = f32[4,128,128] custom-call(lhs, rhs, lhs_scale, rhs_scale, global_scale),
+        custom_call_target="__op$block_scaled_dot"
+  })";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(hlo_text));
+  ComputationLayout* computation_layout =
+      module->mutable_entry_computation_layout();
+  GpuLayoutAssignment layout_assignment(computation_layout, default_gpu_cc_,
+                                        default_device_description_);
+  EXPECT_THAT(layout_assignment.Run(module.get()),
+              absl_testing::IsOkAndHolds(true));
+
+  const HloInstruction* call =
+      FindInstruction(module.get(), HloOpcode::kCustomCall);
+  ASSERT_THAT(call, NotNull());
+  for (int i = 0; i < 4; ++i) {
+    EXPECT_TRUE(LayoutUtil::IsMonotonicWithDim0Major(
+        call->operand(i)->shape().layout()))
+        << "operand " << i;
+  }
+  EXPECT_TRUE(LayoutUtil::IsMonotonicWithDim0Major(call->shape().layout()));
+}
+
 }  // namespace
 }  // namespace gpu
 }  // namespace xla
