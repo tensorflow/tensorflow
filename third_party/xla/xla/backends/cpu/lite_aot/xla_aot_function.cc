@@ -37,7 +37,6 @@ limitations under the License.
 #include "xla/literal.h"
 #include "xla/service/cpu/executable.pb.h"
 #include "xla/service/cpu/function_library_loader.h"
-#include "xla/service/cpu/orc_function_library_loader.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
 #include "xla/tsl/concurrency/async_value_ref.h"
@@ -214,18 +213,6 @@ absl::StatusOr<std::unique_ptr<XlaAotFunction>> XlaAotFunction::Create(
   return absl::WrapUnique(new XlaAotFunction(
       std::move(nanort_executable), std::move(results_literals),
       std::move(temp_literal), std::move(arg_names), std::move(result_names)));
-}
-
-absl::StatusOr<std::unique_ptr<XlaAotFunction>> XlaAotFunction::Create(
-    const CompilationResultProto& compilation_result) {
-  return Create(compilation_result, LoadFunctionLibraryWithOrc);
-}
-
-absl::StatusOr<std::unique_ptr<XlaAotFunction>> XlaAotFunction::Create(
-    const CompilationResultProto& compilation_result,
-    std::vector<std::string> arg_names, std::vector<std::string> result_names) {
-  return Create(compilation_result, LoadFunctionLibraryWithOrc,
-                std::move(arg_names), std::move(result_names));
 }
 
 XlaAotFunction::XlaAotFunction(std::unique_ptr<NanoRtExecutable> executable,
