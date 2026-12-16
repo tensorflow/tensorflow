@@ -56,6 +56,7 @@ limitations under the License.
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/stream_executor/device_description.h"
 #include "xla/stream_executor/device_description.pb.h"
+#include "xla/stream_executor/rocm/rocm_compute_capability.h"
 
 namespace xla {
 namespace gpu {
@@ -176,44 +177,85 @@ mlir::VectorType GetVectorType(mlir::RankedTensorType tensor_type,
   return mlir::VectorType::get({*vector_size}, tensor_type.getElementType());
 }
 
-// Support 2xf32 and 4xf32 vectors as described in
+// The result of matching an atomic_rmw loop for vectorization: the loop's
+// `accumulator` (vector<N>) is added to memory with N / `atom_width` atomics.
+// `atom_width` is N on CUDA and 2 on ROCm (packed 16-bit atomics).
+struct AtomicVectorization {
+  mlir::VectorType accumulator;
+  int atom_width;
+};
+
+bool TypeHasPackedAtomics(mlir::Type elem,
+                          const se::RocmComputeCapability& rocm_cc) {
+  return (elem.isF16() && rocm_cc.has_packed_fp16_atomics_support()) ||
+         (elem.isBF16() && rocm_cc.has_packed_bf16_atomics_support());
+}
+
+// Support 2xf32 and 4xf32 vectors on CUDA (Hopper+) as described in
 // https://docs.nvidia.com/cuda/parallel-thread-execution/#parallel-synchronization-and-communication-instructions-atom
-// Support for more vector types and architectures can be added here if needed.
-mlir::VectorType GetVectorTypeForAtomicRMW(mlir::RankedTensorType tensor_type,
-                                           scf::ForOp loop) {
+// and 2x/4x/8x f16/bf16 on ROCm GPUs with packed 16-bit atomics (paired into
+// `vector<2>` atomics). Support for more vector types can be added here.
+std::optional<AtomicVectorization> GetVectorTypeForAtomicRMW(
+    mlir::RankedTensorType tensor_type, scf::ForOp loop,
+    const se::GpuComputeCapability& gpu_cc) {
   if (tensor_type.getEncoding()) {
-    return nullptr;
+    return std::nullopt;
   }
   if (tensor_type.getRank() != 1) {
-    return nullptr;
+    return std::nullopt;
   }
-
-  if (tensor_type.getElementType() !=
-      mlir::Float32Type::get(loop.getContext())) {
-    return nullptr;
-  }
-
   if (mlir::getConstantIntValue(loop.getStep()) != 1 ||
       mlir::getConstantIntValue(loop.getLowerBound()) != 0) {
-    return nullptr;
+    return std::nullopt;
   }
 
+  mlir::Type elem = tensor_type.getElementType();
   std::optional<int> vector_size =
       mlir::getConstantIntValue(loop.getUpperBound());
-  if (vector_size != 2 && vector_size != 4) {
-    return nullptr;
+
+  int atom_width = 0;
+  if (const auto* cuda_cc = gpu_cc.cuda_compute_capability();
+      cuda_cc != nullptr) {
+    // CUDA Hopper+: 2xf32 and 4xf32, a single vectorized atomic.
+    if (!cuda_cc->IsAtLeastHopper()) {
+      return std::nullopt;
+    }
+    if (elem != mlir::Float32Type::get(loop.getContext())) {
+      return std::nullopt;
+    }
+    if (vector_size != 2 && vector_size != 4) {
+      return std::nullopt;
+    }
+    atom_width = *vector_size;
+  } else if (const auto* rocm_cc = gpu_cc.rocm_compute_capability();
+             rocm_cc != nullptr) {
+    // ROCm: 2x/4x/8x f16/bf16 where the arch has packed 16-bit atomics, paired
+    // into `vector<2>` atomics.
+    if (!TypeHasPackedAtomics(elem, *rocm_cc)) {
+      return std::nullopt;
+    }
+    if (vector_size != 2 && vector_size != 4 && vector_size != 8) {
+      return std::nullopt;
+    }
+    atom_width = 2;
+  } else {
+    return std::nullopt;
   }
 
   // Misaligned start indices.
   if (tensor_type.getShape().back() < *vector_size ||
-      tensor_type.getShape().back() % *vector_size) {
-    return nullptr;
+      tensor_type.getShape().back() % atom_width) {
+    return std::nullopt;
   }
-  return mlir::VectorType::get({*vector_size}, tensor_type.getElementType());
+  return AtomicVectorization{mlir::VectorType::get({*vector_size}, elem),
+                             atom_width};
 }
 
+// Returns `index` with the induction variable of `loop` replaced by 0, if
+// `index` is contiguous in the induction variable and the rest of it is a
+// multiple of `alignment` elements.
 std::optional<Value> GetVectorBaseIndices(Value index, scf::ForOp loop,
-                                          mlir::VectorType vector_type,
+                                          int64_t alignment,
                                           mlir::ImplicitLocOpBuilder& b) {
   Value induction_var = loop.getInductionVar();
   if (index == induction_var) {
@@ -259,7 +301,7 @@ std::optional<Value> GetVectorBaseIndices(Value index, scf::ForOp loop,
   }
 
   if (GetAlignmentOfRemainder(map.GetResult(0), induction_var_expr) %
-      vector_type.getNumElements()) {
+      alignment) {
     return std::nullopt;
   }
 
@@ -333,8 +375,8 @@ class VectorizeLoad : public mlir::OpRewritePattern<mlir::tensor::ExtractOp> {
 
     mlir::ImplicitLocOpBuilder b(op.getLoc(), rewriter);
     b.setInsertionPoint(loop);
-    auto vector_index =
-        GetVectorBaseIndices(op.getIndices().front(), loop, vector_type, b);
+    auto vector_index = GetVectorBaseIndices(op.getIndices().front(), loop,
+                                             vector_type.getNumElements(), b);
     if (!vector_index) {
       return rewriter.notifyMatchFailure(
           op, "the instruction does not access contiguous elements");
@@ -378,13 +420,6 @@ class VectorizeAtomicRMW : public mlir::OpRewritePattern<AtomicRMWOp> {
 
   mlir::LogicalResult matchAndRewrite(
       AtomicRMWOp op, mlir::PatternRewriter& rewriter) const override {
-    const se::CudaComputeCapability* cuda_cc =
-        gpu_cc_.cuda_compute_capability();
-    if (cuda_cc == nullptr || !cuda_cc->IsAtLeastHopper()) {
-      return rewriter.notifyMatchFailure(
-          op,
-          "atomic vectorization currently only supported on Hopper or later");
-    }
     if (op.getCurrentValue().getType() != op.getType().getElementType() ||
         op.getIndices().size() != 1) {
       return rewriter.notifyMatchFailure(op, "expected scalar 1D atomic_rmw");
@@ -402,10 +437,12 @@ class VectorizeAtomicRMW : public mlir::OpRewritePattern<AtomicRMWOp> {
       return rewriter.notifyMatchFailure(op, "write may be read back by loop");
     }
 
-    auto vector_type = GetVectorTypeForAtomicRMW(op.getType(), loop);
-    if (!vector_type) {
+    auto vectorization = GetVectorTypeForAtomicRMW(op.getType(), loop, gpu_cc_);
+    if (!vectorization) {
       return rewriter.notifyMatchFailure(op, "loop is not vectorizable");
     }
+    mlir::VectorType vector_type = vectorization->accumulator;
+    const int atom_width = vectorization->atom_width;
 
     mlir::ImplicitLocOpBuilder b(op.getLoc(), rewriter);
     b.setInsertionPoint(loop);
@@ -420,7 +457,7 @@ class VectorizeAtomicRMW : public mlir::OpRewritePattern<AtomicRMWOp> {
     }
 
     auto vector_index =
-        GetVectorBaseIndices(op.getIndices().front(), loop, vector_type, b);
+        GetVectorBaseIndices(op.getIndices().front(), loop, atom_width, b);
     if (!vector_index) {
       return rewriter.notifyMatchFailure(
           op, "the instruction does not access contiguous elements");
@@ -451,17 +488,39 @@ class VectorizeAtomicRMW : public mlir::OpRewritePattern<AtomicRMWOp> {
     b.setInsertionPointAfter(new_for);
     rewriter.replaceOp(op, op->getOpOperand(0).get());
 
-    auto filled_vector = new_for->getResults().back();
-    auto new_atomic_rmw = AtomicRMWOp::create(
-        b, new_for.getInits()[result_index], *vector_index, vector_type);
-    mlir::ImplicitLocOpBuilder body_builder(new_atomic_rmw.getLoc(),
-                                            new_atomic_rmw.getBodyBuilder());
-    auto addf_op =
-        arith::AddFOp::create(body_builder, body_builder.getLoc(), vector_type,
-                              new_atomic_rmw.getCurrentValue(), filled_vector);
-    xla::YieldOp::create(body_builder, addf_op.getResult());
-    new_for->getResult(result_index)
-        .replaceAllUsesWith(new_atomic_rmw.getResult());
+    Value filled_vector = new_for->getResults().back();
+    mlir::Type elem_type = vector_type.getElementType();
+    const int num_elements = vector_type.getNumElements();
+    auto atom_type = mlir::VectorType::get({atom_width}, elem_type);
+
+    // Emit N / atom_width chained atomics: a single one on CUDA, and N / 2
+    // `vector<2>` packed atomics on ROCm. GetVectorBaseIndices proved that the
+    // base index is a multiple of atom_width, so every chunk starts on an
+    // atom_width boundary.
+    Value cur_tensor = new_for.getInits()[result_index];
+    for (int offset = 0; offset < num_elements; offset += atom_width) {
+      Value idx = *vector_index;
+      if (offset != 0) {
+        idx = arith::AddIOp::create(b, idx,
+                                    arith::ConstantIndexOp::create(b, offset));
+      }
+      Value modifier_chunk = filled_vector;
+      if (atom_width != num_elements) {
+        modifier_chunk = mlir::vector::ExtractStridedSliceOp::create(
+            b, filled_vector, /*offsets=*/llvm::SmallVector<int64_t>{offset},
+            /*sizes=*/llvm::SmallVector<int64_t>{atom_width},
+            /*strides=*/llvm::SmallVector<int64_t>{1});
+      }
+      auto atom = AtomicRMWOp::create(b, cur_tensor, idx, atom_type);
+      mlir::ImplicitLocOpBuilder body_builder(atom.getLoc(),
+                                              atom.getBodyBuilder());
+      auto addf_op =
+          arith::AddFOp::create(body_builder, body_builder.getLoc(), atom_type,
+                                atom.getCurrentValue(), modifier_chunk);
+      xla::YieldOp::create(body_builder, addf_op.getResult());
+      cur_tensor = atom.getResult();
+    }
+    new_for->getResult(result_index).replaceAllUsesWith(cur_tensor);
 
     return mlir::success();
   }
@@ -504,8 +563,8 @@ class VectorizeStore : public mlir::OpRewritePattern<mlir::tensor::InsertOp> {
 
     mlir::ImplicitLocOpBuilder b(op.getLoc(), rewriter);
     b.setInsertionPoint(loop);
-    auto vector_index =
-        GetVectorBaseIndices(op.getIndices().front(), loop, vector_type, b);
+    auto vector_index = GetVectorBaseIndices(op.getIndices().front(), loop,
+                                             vector_type.getNumElements(), b);
     if (!vector_index) {
       return rewriter.notifyMatchFailure(
           op, "the instruction does not access contiguous elements");

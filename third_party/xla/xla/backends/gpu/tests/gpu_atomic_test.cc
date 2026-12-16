@@ -27,6 +27,7 @@ limitations under the License.
 #include "xla/literal.h"
 #include "xla/literal_util.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
+#include "xla/stream_executor/rocm/rocm_compute_capability.h"
 #include "xla/types.h"
 
 namespace xla {
@@ -194,6 +195,47 @@ CHECK: atomicrmw fadd ptr {{.*}}, {{(<2 x bfloat>|bfloat)}} %[[VALUE:.*]] syncsc
 )"
                                                              : R"(
 CHECK: atomicrmw fadd ptr %[[ADDR:.*]], bfloat %[[VALUE:.*]] monotonic{{.*}}!atomic.ignore.denormal.mode
+)"));
+}
+
+// A thread only gets several contiguous elements when there are at least as
+// many updates as GPU threads, so this is far above that on current GPUs.
+constexpr absl::string_view kPairedBF16ScatterHlo = R"(
+    HloModule PairedScatter
+
+    add_bf16 (lhs: bf16[], rhs: bf16[]) -> bf16[] {
+      lhs = bf16[] parameter(0)
+      rhs = bf16[] parameter(1)
+      ROOT add = bf16[] add(lhs, rhs)
+    }
+
+    ENTRY main {
+      operand = bf16[40,1500] parameter(0)
+      indices = s32[1024,1] parameter(1)
+      updates = bf16[1024,20,1000] parameter(2)
+      ROOT scatter = bf16[40,1500] scatter(operand, indices, updates),
+          to_apply=add_bf16,
+          update_window_dims={1,2},
+          inserted_window_dims={},
+          scatter_dims_to_operand_dims={0},
+          index_vector_dim=1, unique_indices=false
+    }
+)";
+
+// On ROCm GPUs with packed bf16 atomics, the contiguous elements a thread
+// scatters are paired, two live elements per `<2 x bfloat>` atomic. Unpaired,
+// each element gets its own atomic whose operand is an i32 holding one live
+// half, bitcast to `<2 x bfloat>`.
+TEST_F(GpuAtomicTest, TestAddAtomicBF16Paired) {
+  if (!IsBuiltWithRocm() || !device_description()
+                                 .rocm_compute_capability()
+                                 .has_packed_bf16_atomics_support()) {
+    GTEST_SKIP() << "Requires a ROCm GPU with packed bf16 atomics.";
+  }
+  ASSERT_OK(CompileAndVerifyIr(kPairedBF16ScatterHlo, R"(
+CHECK-NOT: bitcast i32 {{.*}} to <2 x bfloat>
+CHECK: atomicrmw fadd ptr {{.*}}, <2 x bfloat> {{.*}} syncscope("agent-one-as") monotonic, align 4{{.*}}!atomic.ignore.denormal.mode
+CHECK-NOT: bitcast i32 {{.*}} to <2 x bfloat>
 )"));
 }
 

@@ -1,0 +1,42 @@
+// RUN: gpu_fusion_to_mlir %s | emitters_opt -xla-test-optimize \
+// RUN:    -xla-gpu-test-transform-loops="gpu_device_info='rocm_compute_capability {gcn_arch_name: \"gfx942:sramecc+:xnack\"}'" \
+// RUN:    | FileCheck %s
+// Racy f16 atomic adds are reassociated, so outputs that get several updates
+// differ from the sequential reference by a few f16 roundings (epsilon ~1e-3).
+// The operand is tall enough that each output gets about two updates, which
+// keeps that error below 0.003.
+// RUN: gpu_test_correctness %s --bijection_inputs=scatter:2 \
+// RUN:   --abs_error_bound=0.01 --rel_error_bound=0.01
+
+// The updates must outnumber the GPU's threads (about 623k on MI300X) for the
+// emitter to give each thread several contiguous elements, which get paired.
+
+add {
+  %p0 = f16[] parameter(0)
+  %p1 = f16[] parameter(1)
+  ROOT %sum = f16[] add(%p0, %p1)
+}
+
+scatter {
+  %operand = f16[640,1500] parameter(0)
+  %indices = s32[64,1] parameter(1)
+  %update = f16[64,20,1000] parameter(2)
+
+  ROOT %scatter = f16[640,1500] scatter(
+      f16[640,1500] %operand,
+      s32[64,1] %indices,
+      f16[64,20,1000] %update
+    ),
+    update_window_dims={1,2},
+    inserted_window_dims={},
+    scatter_dims_to_operand_dims={0},
+    index_vector_dim=1,
+    unique_indices=false,
+    to_apply=add
+}
+// CHECK:      offsets = [0], sizes = [2], strides = [1] : vector<4xf16> to vector<2xf16>
+// CHECK:      %[[A0:.*]] = xla.atomic_rmw
+// CHECK-NEXT: ^bb0(%{{.*}}: vector<2xf16>):
+// CHECK:      offsets = [2], sizes = [2], strides = [1] : vector<4xf16> to vector<2xf16>
+// CHECK:      xla.atomic_rmw %[[A0]]
+// CHECK-NEXT: ^bb0(%{{.*}}: vector<2xf16>):

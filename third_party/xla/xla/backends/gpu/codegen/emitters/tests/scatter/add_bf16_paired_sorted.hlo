@@ -1,0 +1,51 @@
+// RUN: gpu_fusion_to_mlir %s | emitters_opt -xla-test-optimize \
+// RUN:    -xla-gpu-test-transform-loops="gpu_device_info='rocm_compute_capability {gcn_arch_name: \"gfx942:sramecc+:xnack\"}'" \
+// RUN:    | FileCheck %s
+// Racy bf16 atomic adds are reassociated, so outputs that get several updates
+// differ from the sequential reference by a few bf16 roundings (epsilon
+// ~8e-3). The operand has half as many rows as there are indices, so each
+// output gets about two updates, which keeps that error below 0.02.
+// RUN: gpu_test_correctness %s --bijection_inputs=scatter:2 \
+// RUN:   --abs_error_bound=0.05 --rel_error_bound=0.05
+
+// Sorted, non-unique indices select the distributed-indices emitter only with
+// more than 4 * core_count slices (1216 on MI300X). Its 8-wide bf16 vectors are
+// paired into four atomics. The 1500-element rows leave the vectors only
+// 4-element aligned, which is enough for pairs.
+
+add {
+  %p0 = bf16[] parameter(0)
+  %p1 = bf16[] parameter(1)
+  ROOT %sum = bf16[] add(%p0, %p1)
+}
+
+scatter {
+  %operand = bf16[1024,1500] parameter(0)
+  %indices = s32[2048,1] parameter(1)
+  %update = bf16[2048,1,1000] parameter(2)
+
+  ROOT %scatter = bf16[1024,1500] scatter(
+      bf16[1024,1500] %operand,
+      s32[2048,1] %indices,
+      bf16[2048,1,1000] %update
+    ),
+    update_window_dims={1,2},
+    inserted_window_dims={},
+    scatter_dims_to_operand_dims={0},
+    index_vector_dim=1,
+    indices_are_sorted=true,
+    unique_indices=false,
+    to_apply=add
+}
+// CHECK:      offsets = [0], sizes = [2], strides = [1] : vector<8xbf16> to vector<2xbf16>
+// CHECK:      %[[A0:.*]] = xla.atomic_rmw
+// CHECK-NEXT: ^bb0(%{{.*}}: vector<2xbf16>):
+// CHECK:      offsets = [2], sizes = [2], strides = [1] : vector<8xbf16> to vector<2xbf16>
+// CHECK:      %[[A1:.*]] = xla.atomic_rmw %[[A0]]
+// CHECK-NEXT: ^bb0(%{{.*}}: vector<2xbf16>):
+// CHECK:      offsets = [4], sizes = [2], strides = [1] : vector<8xbf16> to vector<2xbf16>
+// CHECK:      %[[A2:.*]] = xla.atomic_rmw %[[A1]]
+// CHECK-NEXT: ^bb0(%{{.*}}: vector<2xbf16>):
+// CHECK:      offsets = [6], sizes = [2], strides = [1] : vector<8xbf16> to vector<2xbf16>
+// CHECK:      xla.atomic_rmw %[[A2]]
+// CHECK-NEXT: ^bb0(%{{.*}}: vector<2xbf16>):

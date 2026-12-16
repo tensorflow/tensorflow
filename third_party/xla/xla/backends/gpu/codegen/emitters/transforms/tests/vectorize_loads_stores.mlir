@@ -24,6 +24,14 @@
 // RUN: -xla-gpu-vectorize-loads-stores="gpu_compute_capability='oneapi_compute_capability {architecture: \"xe2hpg\"}'" -cse -canonicalize \
 // RUN: | FileCheck %s --check-prefix=CHECK-ONEAPI
 
+// RUN: emitters_opt %s --allow-unregistered-dialect -split-input-file \
+// RUN: -xla-gpu-vectorize-loads-stores="gpu_compute_capability='rocm_compute_capability {gcn_arch_name: \"gfx942:sramecc+:xnack\"}'" -cse -canonicalize \
+// RUN: | FileCheck %s --check-prefix=CHECK-GFX942
+
+// RUN: emitters_opt %s --allow-unregistered-dialect -split-input-file \
+// RUN: -xla-gpu-vectorize-loads-stores="gpu_compute_capability='rocm_compute_capability {gcn_arch_name: \"gfx90a:sramecc+:xnack\"}'" -cse -canonicalize \
+// RUN: | FileCheck %s --check-prefix=CHECK-GFX90A
+
 #map = #xla.indexing_map<"(d0)[s0] -> (d0 * 2 + s0),"
   "domain: d0 in [0, 63], s0 in [0, 1]">
 func.func @simple_read(%arg0: tensor<128xf32>) -> (f32) {
@@ -989,3 +997,336 @@ func.func @no_fold_mismatched_vector_size(
 // CHECK: scf.for {{.*}} -> (vector<2xf32>)
 // CHECK: vector.transfer_write {{.*}} : vector<2xf32>, tensor<16xf32>
 // CHECK-NOT: vector.transfer_write {{.*}} : vector<4xf32>
+
+// -----
+
+// ROCm: a bf16 atomic_rmw loop of 2 becomes a single vector<2xbf16> packed
+// atomic (two live elements), with no masking and no strided slice.
+func.func @bf16_atomic_rmw_v2(%arg0: tensor<2xbf16>, %arg1: bf16)
+    -> tensor<2xbf16> {
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  %c2 = arith.constant 2 : index
+  %loop = scf.for %j = %c0 to %c2 step %c1 iter_args(%iter = %arg0)
+      -> tensor<2xbf16> {
+    %rmw = xla.atomic_rmw %iter[%j] : tensor<2xbf16> {
+      ^bb0(%cur: bf16):
+        %add = arith.addf %cur, %arg1 : bf16
+        xla.yield %add : bf16
+    }
+    scf.yield %rmw : tensor<2xbf16>
+  }
+  return %loop : tensor<2xbf16>
+}
+// CHECK-GFX942-LABEL: @bf16_atomic_rmw_v2
+// CHECK-GFX942-SAME:    (%[[ARG0:.*]]: tensor{{.*}}, %[[ARG1:.*]]: bf16)
+// CHECK-GFX942:       %[[INIT:.*]] = arith.constant dense<0.000000e+00> : vector<2xbf16>
+// CHECK-GFX942:       %[[LOOP:.*]] = scf.for
+// CHECK-GFX942-SAME:    iter_args(%[[ITER:.*]] = %[[INIT]])
+// CHECK-GFX942-NEXT:     vector.insert
+// CHECK-GFX942-NEXT:     scf.yield
+// CHECK-GFX942:       xla.atomic_rmw %[[ARG0]]
+// CHECK-GFX942-NEXT:    ^bb0(%[[CUR:.*]]: vector<2xbf16>):
+// CHECK-GFX942-NEXT:      arith.addf %[[CUR]], %[[LOOP]]
+// CHECK-GFX942-NOT:   vector.extract_strided_slice
+
+// -----
+
+// ROCm: a bf16 atomic_rmw loop of 4 is paired into TWO vector<2xbf16> atomics,
+// at element offsets 0 and 2, chained on the destination tensor.
+func.func @bf16_atomic_rmw_v4(%arg0: tensor<4xbf16>, %arg1: bf16)
+    -> tensor<4xbf16> {
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  %c4 = arith.constant 4 : index
+  %loop = scf.for %j = %c0 to %c4 step %c1 iter_args(%iter = %arg0)
+      -> tensor<4xbf16> {
+    %rmw = xla.atomic_rmw %iter[%j] : tensor<4xbf16> {
+      ^bb0(%cur: bf16):
+        %add = arith.addf %cur, %arg1 : bf16
+        xla.yield %add : bf16
+    }
+    scf.yield %rmw : tensor<4xbf16>
+  }
+  return %loop : tensor<4xbf16>
+}
+// CHECK-GFX942-LABEL: @bf16_atomic_rmw_v4
+// CHECK-GFX942-DAG:   %[[C0:.*]] = arith.constant 0 : index
+// CHECK-GFX942-DAG:   %[[C2:.*]] = arith.constant 2 : index
+// CHECK-GFX942:       %[[LOOP:.*]] = scf.for
+// CHECK-GFX942-SAME:    -> (vector<4xbf16>)
+// CHECK-GFX942:       vector.extract_strided_slice %[[LOOP]] offsets = [0], sizes = [2], strides = [1]
+// CHECK-GFX942:       %[[A0:.*]] = xla.atomic_rmw %{{.*}}[%[[C0]]]
+// CHECK-GFX942-NEXT:    ^bb0(%{{.*}}: vector<2xbf16>):
+// CHECK-GFX942:       vector.extract_strided_slice %[[LOOP]] offsets = [2], sizes = [2], strides = [1]
+// CHECK-GFX942:       xla.atomic_rmw %[[A0]][%[[C2]]]
+// CHECK-GFX942-NEXT:    ^bb0(%{{.*}}: vector<2xbf16>):
+
+// -----
+
+// ROCm: an 8-wide loop (the sorted scatter's width for 16-bit types) is paired
+// into four vector<2xbf16> atomics at base + 0, 2, 4 and 6.
+#map = #xla.indexing_map<"(d0)[s0] -> (d0 * 8 + s0),"
+  "domain: d0 in [0, 63], s0 in [0, 7]">
+func.func @bf16_atomic_rmw_v8(%arg0: tensor<512xbf16>, %arg1: bf16, %i: index)
+    -> tensor<512xbf16> {
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  %c8 = arith.constant 8 : index
+  %loop = scf.for %j = %c0 to %c8 step %c1 iter_args(%iter = %arg0)
+      -> tensor<512xbf16> {
+    %idx = xla.apply_indexing #map(%i)[%j]
+    %rmw = xla.atomic_rmw %iter[%idx] : tensor<512xbf16> {
+      ^bb0(%cur: bf16):
+        %add = arith.addf %cur, %arg1 : bf16
+        xla.yield %add : bf16
+    }
+    scf.yield %rmw : tensor<512xbf16>
+  }
+  return %loop : tensor<512xbf16>
+}
+// CHECK-GFX942-LABEL: @bf16_atomic_rmw_v8
+// CHECK-GFX942-DAG:   %[[C2:.*]] = arith.constant 2 : index
+// CHECK-GFX942-DAG:   %[[C4:.*]] = arith.constant 4 : index
+// CHECK-GFX942-DAG:   %[[C6:.*]] = arith.constant 6 : index
+// CHECK-GFX942:       %[[BASE:.*]] = xla.apply_indexing
+// CHECK-GFX942:       %[[LOOP:.*]] = scf.for
+// CHECK-GFX942-SAME:    -> (vector<8xbf16>)
+// CHECK-GFX942:       vector.extract_strided_slice %[[LOOP]] offsets = [0], sizes = [2], strides = [1]
+// CHECK-GFX942:       %[[A0:.*]] = xla.atomic_rmw %{{.*}}[%[[BASE]]]
+// CHECK-GFX942:       %[[I1:.*]] = arith.addi %[[BASE]], %[[C2]]
+// CHECK-GFX942:       vector.extract_strided_slice %[[LOOP]] offsets = [2], sizes = [2], strides = [1]
+// CHECK-GFX942:       %[[A1:.*]] = xla.atomic_rmw %[[A0]][%[[I1]]]
+// CHECK-GFX942:       %[[I2:.*]] = arith.addi %[[BASE]], %[[C4]]
+// CHECK-GFX942:       vector.extract_strided_slice %[[LOOP]] offsets = [4], sizes = [2], strides = [1]
+// CHECK-GFX942:       %[[A2:.*]] = xla.atomic_rmw %[[A1]][%[[I2]]]
+// CHECK-GFX942:       %[[I3:.*]] = arith.addi %[[BASE]], %[[C6]]
+// CHECK-GFX942:       vector.extract_strided_slice %[[LOOP]] offsets = [6], sizes = [2], strides = [1]
+// CHECK-GFX942:       %[[A3:.*]] = xla.atomic_rmw %[[A2]][%[[I3]]]
+// CHECK-GFX942:       return %[[A3]]
+
+// -----
+
+// ROCm: each packed atomic only needs its own two elements aligned, so an
+// 8-wide loop over rows of 1500 elements (a multiple of 2 but not of 8) is
+// still paired.
+#map = #xla.indexing_map<"(d0)[s0] -> (d0 * 1500 + s0),"
+  "domain: d0 in [0, 2], s0 in [0, 7]">
+func.func @bf16_atomic_rmw_v8_row_stride_1500(%arg0: tensor<4500xbf16>, %arg1: bf16, %i: index)
+    -> tensor<4500xbf16> {
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  %c8 = arith.constant 8 : index
+  %loop = scf.for %j = %c0 to %c8 step %c1 iter_args(%iter = %arg0)
+      -> tensor<4500xbf16> {
+    %idx = xla.apply_indexing #map(%i)[%j]
+    %rmw = xla.atomic_rmw %iter[%idx] : tensor<4500xbf16> {
+      ^bb0(%cur: bf16):
+        %add = arith.addf %cur, %arg1 : bf16
+        xla.yield %add : bf16
+    }
+    scf.yield %rmw : tensor<4500xbf16>
+  }
+  return %loop : tensor<4500xbf16>
+}
+// CHECK-GFX942-LABEL: @bf16_atomic_rmw_v8_row_stride_1500
+// CHECK-GFX942:       %[[LOOP:.*]] = scf.for
+// CHECK-GFX942-SAME:    -> (vector<8xbf16>)
+// CHECK-GFX942:       vector.extract_strided_slice %[[LOOP]] offsets = [0], sizes = [2], strides = [1]
+// CHECK-GFX942:       xla.atomic_rmw
+// CHECK-GFX942-NEXT:    ^bb0(%{{.*}}: vector<2xbf16>):
+// CHECK-GFX942:       vector.extract_strided_slice %[[LOOP]] offsets = [2], sizes = [2], strides = [1]
+// CHECK-GFX942:       xla.atomic_rmw
+// CHECK-GFX942-NEXT:    ^bb0(%{{.*}}: vector<2xbf16>):
+// CHECK-GFX942:       vector.extract_strided_slice %[[LOOP]] offsets = [4], sizes = [2], strides = [1]
+// CHECK-GFX942:       xla.atomic_rmw
+// CHECK-GFX942-NEXT:    ^bb0(%{{.*}}: vector<2xbf16>):
+// CHECK-GFX942:       vector.extract_strided_slice %[[LOOP]] offsets = [6], sizes = [2], strides = [1]
+// CHECK-GFX942:       xla.atomic_rmw
+// CHECK-GFX942-NEXT:    ^bb0(%{{.*}}: vector<2xbf16>):
+
+// -----
+
+// ROCm: with an odd row stride the base index is not 2-element aligned, so the
+// atomics are not vectorized.
+#map = #xla.indexing_map<"(d0)[s0] -> (d0 * 1499 + s0),"
+  "domain: d0 in [0, 2], s0 in [0, 7]">
+func.func @bf16_atomic_rmw_v8_odd_row_stride_not_vectorized(%arg0: tensor<4498xbf16>, %arg1: bf16, %i: index)
+    -> tensor<4498xbf16> {
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  %c8 = arith.constant 8 : index
+  %loop = scf.for %j = %c0 to %c8 step %c1 iter_args(%iter = %arg0)
+      -> tensor<4498xbf16> {
+    %idx = xla.apply_indexing #map(%i)[%j]
+    %rmw = xla.atomic_rmw %iter[%idx] : tensor<4498xbf16> {
+      ^bb0(%cur: bf16):
+        %add = arith.addf %cur, %arg1 : bf16
+        xla.yield %add : bf16
+    }
+    scf.yield %rmw : tensor<4498xbf16>
+  }
+  return %loop : tensor<4498xbf16>
+}
+// CHECK-GFX942-LABEL: @bf16_atomic_rmw_v8_odd_row_stride_not_vectorized
+// CHECK-GFX942-NOT:   vector<
+// CHECK-GFX942:       xla.atomic_rmw
+// CHECK-GFX942-NEXT:    ^bb0(%{{.*}}: bf16):
+
+// -----
+
+// ROCm: fsub negates the modifier, then pairs like fadd.
+func.func @bf16_sub_atomic_rmw_v4(%arg0: tensor<4xbf16>, %arg1: bf16)
+    -> tensor<4xbf16> {
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  %c4 = arith.constant 4 : index
+  %loop = scf.for %j = %c0 to %c4 step %c1 iter_args(%iter = %arg0)
+      -> tensor<4xbf16> {
+    %rmw = xla.atomic_rmw %iter[%j] : tensor<4xbf16> {
+      ^bb0(%cur: bf16):
+        %sub = arith.subf %cur, %arg1 : bf16
+        xla.yield %sub : bf16
+    }
+    scf.yield %rmw : tensor<4xbf16>
+  }
+  return %loop : tensor<4xbf16>
+}
+// CHECK-GFX942-LABEL: @bf16_sub_atomic_rmw_v4
+// CHECK-GFX942:       arith.negf %[[ARG1:.*]] : bf16
+// CHECK-GFX942:       vector.extract_strided_slice
+// CHECK-GFX942:       xla.atomic_rmw
+// CHECK-GFX942-NEXT:    ^bb0(%{{.*}}: vector<2xbf16>):
+// CHECK-GFX942:       xla.atomic_rmw
+// CHECK-GFX942-NEXT:    ^bb0(%{{.*}}: vector<2xbf16>):
+
+// -----
+
+// ROCm: f32 has no packed atomic on gfx942, so it is not vectorized.
+func.func @f32_atomic_rmw_not_vectorized_on_amd(%arg0: tensor<4xf32>, %arg1: f32)
+    -> tensor<4xf32> {
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  %c4 = arith.constant 4 : index
+  %loop = scf.for %j = %c0 to %c4 step %c1 iter_args(%iter = %arg0)
+      -> tensor<4xf32> {
+    %rmw = xla.atomic_rmw %iter[%j] : tensor<4xf32> {
+      ^bb0(%cur: f32):
+        %add = arith.addf %cur, %arg1 : f32
+        xla.yield %add : f32
+    }
+    scf.yield %rmw : tensor<4xf32>
+  }
+  return %loop : tensor<4xf32>
+}
+// CHECK-GFX942-LABEL: @f32_atomic_rmw_not_vectorized_on_amd
+// CHECK-GFX942-NOT:   vector<2xf32>
+// CHECK-GFX942:       xla.atomic_rmw
+// CHECK-GFX942-NEXT:    ^bb0(%{{.*}}: f32):
+
+// -----
+
+// ROCm: shared-memory atomics are never vectorized.
+func.func @bf16_shared_memory_atomic_rmw_not_vectorized(%out: tensor<2xbf16>, %x: bf16)
+    -> tensor<2xbf16> {
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  %c2 = arith.constant 2 : index
+  %sh = xla_gpu.allocate_shared : tensor<2xbf16>
+  %loop = scf.for %j = %c0 to %c2 step %c1 iter_args(%iter = %sh)
+      -> tensor<2xbf16> {
+    %rmw = xla.atomic_rmw %iter[%j] : tensor<2xbf16> {
+      ^bb0(%cur: bf16):
+        %add = arith.addf %cur, %x : bf16
+        xla.yield %add : bf16
+    }
+    scf.yield %rmw : tensor<2xbf16>
+  }
+  %synced = xla_gpu.sync_threads %loop : tensor<2xbf16>
+  %v = tensor.extract %synced[%c0] : tensor<2xbf16>
+  %res = tensor.insert %v into %out[%c0] : tensor<2xbf16>
+  return %res : tensor<2xbf16>
+}
+// CHECK-GFX942-LABEL: @bf16_shared_memory_atomic_rmw_not_vectorized
+// CHECK-GFX942-NOT:   vector<2xbf16>
+// CHECK-GFX942:       xla.atomic_rmw
+// CHECK-GFX942-NEXT:    ^bb0(%{{.*}}: bf16):
+
+// -----
+
+// ROCm: a misaligned destination (odd tensor size) is not vectorized.
+func.func @bf16_misaligned_not_vectorized(%arg0: tensor<3xbf16>, %arg1: bf16)
+    -> tensor<3xbf16> {
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  %c2 = arith.constant 2 : index
+  %loop = scf.for %j = %c0 to %c2 step %c1 iter_args(%iter = %arg0)
+      -> tensor<3xbf16> {
+    %rmw = xla.atomic_rmw %iter[%j] : tensor<3xbf16> {
+      ^bb0(%cur: bf16):
+        %add = arith.addf %cur, %arg1 : bf16
+        xla.yield %add : bf16
+    }
+    scf.yield %rmw : tensor<3xbf16>
+  }
+  return %loop : tensor<3xbf16>
+}
+// CHECK-GFX942-LABEL: @bf16_misaligned_not_vectorized
+// CHECK-GFX942-NOT:   vector<2xbf16>
+// CHECK-GFX942:       xla.atomic_rmw
+// CHECK-GFX942-NEXT:    ^bb0(%{{.*}}: bf16):
+
+// -----
+
+// ROCm gfx90a has packed fp16 atomics, so f16 vectorizes there...
+func.func @f16_atomic_rmw_v2_gfx90a(%arg0: tensor<2xf16>, %arg1: f16)
+    -> tensor<2xf16> {
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  %c2 = arith.constant 2 : index
+  %loop = scf.for %j = %c0 to %c2 step %c1 iter_args(%iter = %arg0)
+      -> tensor<2xf16> {
+    %rmw = xla.atomic_rmw %iter[%j] : tensor<2xf16> {
+      ^bb0(%cur: f16):
+        %add = arith.addf %cur, %arg1 : f16
+        xla.yield %add : f16
+    }
+    scf.yield %rmw : tensor<2xf16>
+  }
+  return %loop : tensor<2xf16>
+}
+// CHECK-GFX90A-LABEL: @f16_atomic_rmw_v2_gfx90a
+// CHECK-GFX90A:       arith.constant dense<0.000000e+00> : vector<2xf16>
+// CHECK-GFX90A:       xla.atomic_rmw
+// CHECK-GFX90A-NEXT:    ^bb0(%{{.*}}: vector<2xf16>):
+// CHECK-GFX942-LABEL: @f16_atomic_rmw_v2_gfx90a
+// CHECK-GFX942:       xla.atomic_rmw
+// CHECK-GFX942-NEXT:    ^bb0(%{{.*}}: vector<2xf16>):
+
+// -----
+
+// ...but gfx90a has NO packed bf16 atomics, so bf16 is not vectorized there
+// (while gfx942 does vectorize it).
+func.func @bf16_atomic_rmw_v2_gfx90a_scalar(%arg0: tensor<2xbf16>, %arg1: bf16)
+    -> tensor<2xbf16> {
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  %c2 = arith.constant 2 : index
+  %loop = scf.for %j = %c0 to %c2 step %c1 iter_args(%iter = %arg0)
+      -> tensor<2xbf16> {
+    %rmw = xla.atomic_rmw %iter[%j] : tensor<2xbf16> {
+      ^bb0(%cur: bf16):
+        %add = arith.addf %cur, %arg1 : bf16
+        xla.yield %add : bf16
+    }
+    scf.yield %rmw : tensor<2xbf16>
+  }
+  return %loop : tensor<2xbf16>
+}
+// CHECK-GFX90A-LABEL: @bf16_atomic_rmw_v2_gfx90a_scalar
+// CHECK-GFX90A-NOT:   vector<2xbf16>
+// CHECK-GFX90A:       xla.atomic_rmw
+// CHECK-GFX90A-NEXT:    ^bb0(%{{.*}}: bf16):
+// CHECK-GFX942-LABEL: @bf16_atomic_rmw_v2_gfx90a_scalar
+// CHECK-GFX942:       xla.atomic_rmw
+// CHECK-GFX942-NEXT:    ^bb0(%{{.*}}: vector<2xbf16>):
