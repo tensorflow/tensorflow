@@ -15,6 +15,7 @@ limitations under the License.
 
 #include "xla/backends/gpu/hlo/transforms/cudnn_fusion_compiler.h"
 
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <vector>
@@ -852,6 +853,233 @@ TEST_F(CudnnFusionCompilerNonGemmTest,
   EXPECT_FALSE(ContainsPointwiseNode(graph, "IDENTITY"));
 }
 
+const nlohmann::json* FindTensorByName(const nlohmann::json& graph,
+                                       absl::string_view name) {
+  for (const auto& [key, tensor] : graph["tensors"].items()) {
+    if (tensor.value("name", "") == name) {
+      return &tensor;
+    }
+  }
+  return nullptr;
+}
+
+std::vector<const nlohmann::json*> FindNodesByTag(const nlohmann::json& graph,
+                                                  absl::string_view tag) {
+  std::vector<const nlohmann::json*> result;
+  for (const auto& node : graph["nodes"]) {
+    if (node.value("tag", "") == tag) {
+      result.push_back(&node);
+    }
+  }
+  return result;
+}
+
+TEST_F(CudnnFusionCompilerNonGemmTest,
+       BitcastOnNonDefaultLayoutIntermediatePurePermutation) {
+  constexpr absl::string_view kHlo = R"(
+  fusion_bitcast {
+    p0 = f32[4,8]{0,1} parameter(0)
+    p1 = f32[4,8]{0,1} parameter(1)
+    sum = f32[4,8]{0,1} add(p0, p1)
+    bc = f32[8,4]{1,0} bitcast(sum)
+    ROOT neg = f32[8,4]{1,0} negate(bc)
+  }
+
+  ENTRY e {
+    p0 = f32[4,8]{0,1} parameter(0)
+    p1 = f32[4,8]{0,1} parameter(1)
+    ROOT _ = f32[8,4]{1,0} fusion(p0, p1), kind=kCustom, calls=fusion_bitcast,
+      backend_config={"fusion_backend_config": {"kind": "__cudnn$fusion"}}
+  })";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> hlo_module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  ASSERT_OK_AND_ASSIGN(nlohmann::json graph,
+                       CompileAndGetCudnnGraph(stream_executor(), *hlo_module));
+  std::vector<const nlohmann::json*> transposes =
+      FindNodesByTag(graph, "TRANSPOSE");
+  ASSERT_EQ(transposes.size(), 1);
+  EXPECT_THAT((*transposes[0])["permutation"].get<std::vector<int64_t>>(),
+              ElementsAre(1, 0));
+  EXPECT_TRUE(FindNodesByTag(graph, "RESHAPE").empty());
+
+  const nlohmann::json* bc = FindTensorByName(graph, "bc");
+  ASSERT_NE(bc, nullptr);
+  EXPECT_THAT((*bc)["dim"].get<std::vector<int64_t>>(), ElementsAre(8, 4));
+  EXPECT_THAT((*bc)["stride"].get<std::vector<int64_t>>(), ElementsAre(4, 1));
+}
+
+TEST_F(CudnnFusionCompilerNonGemmTest,
+       BitcastOnNonDefaultLayoutIntermediateWithReshape) {
+  constexpr absl::string_view kHlo = R"(
+  fusion_bitcast {
+    p0 = f32[4,8]{0,1} parameter(0)
+    p1 = f32[4,8]{0,1} parameter(1)
+    sum = f32[4,8]{0,1} add(p0, p1)
+    bc = f32[2,4,4]{2,1,0} bitcast(sum)
+    ROOT neg = f32[2,4,4]{2,1,0} negate(bc)
+  }
+
+  ENTRY e {
+    p0 = f32[4,8]{0,1} parameter(0)
+    p1 = f32[4,8]{0,1} parameter(1)
+    ROOT _ = f32[2,4,4]{2,1,0} fusion(p0, p1), kind=kCustom,
+      calls=fusion_bitcast,
+      backend_config={"fusion_backend_config": {"kind": "__cudnn$fusion"}}
+  })";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> hlo_module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  ASSERT_OK_AND_ASSIGN(nlohmann::json graph,
+                       CompileAndGetCudnnGraph(stream_executor(), *hlo_module));
+  std::vector<const nlohmann::json*> transposes =
+      FindNodesByTag(graph, "TRANSPOSE");
+  ASSERT_EQ(transposes.size(), 1);
+  EXPECT_THAT((*transposes[0])["permutation"].get<std::vector<int64_t>>(),
+              ElementsAre(1, 0));
+  std::vector<const nlohmann::json*> reshapes =
+      FindNodesByTag(graph, "RESHAPE");
+  ASSERT_EQ(reshapes.size(), 1);
+  EXPECT_EQ((*reshapes[0])["reshape_mode"], "LOGICAL");
+
+  const nlohmann::json* in_phys = FindTensorByName(graph, "bc_in_phys");
+  ASSERT_NE(in_phys, nullptr);
+  EXPECT_THAT((*in_phys)["dim"].get<std::vector<int64_t>>(), ElementsAre(8, 4));
+  EXPECT_THAT((*in_phys)["stride"].get<std::vector<int64_t>>(),
+              ElementsAre(4, 1));
+
+  const nlohmann::json* bc = FindTensorByName(graph, "bc");
+  ASSERT_NE(bc, nullptr);
+  EXPECT_THAT((*bc)["dim"].get<std::vector<int64_t>>(), ElementsAre(2, 4, 4));
+  EXPECT_THAT((*bc)["stride"].get<std::vector<int64_t>>(),
+              ElementsAre(16, 4, 1));
+}
+
+TEST_F(CudnnFusionCompilerNonGemmTest,
+       BitcastDefaultToNonDefaultLayoutIntermediate) {
+  constexpr absl::string_view kHlo = R"(
+  fusion_bitcast {
+    p0 = f32[2,4,4]{2,1,0} parameter(0)
+    p1 = f32[2,4,4]{2,1,0} parameter(1)
+    sum = f32[2,4,4]{2,1,0} add(p0, p1)
+    bc = f32[4,8]{0,1} bitcast(sum)
+    ROOT neg = f32[4,8]{0,1} negate(bc)
+  }
+
+  ENTRY e {
+    p0 = f32[2,4,4]{2,1,0} parameter(0)
+    p1 = f32[2,4,4]{2,1,0} parameter(1)
+    ROOT _ = f32[4,8]{0,1} fusion(p0, p1), kind=kCustom, calls=fusion_bitcast,
+      backend_config={"fusion_backend_config": {"kind": "__cudnn$fusion"}}
+  })";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> hlo_module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  ASSERT_OK_AND_ASSIGN(nlohmann::json graph,
+                       CompileAndGetCudnnGraph(stream_executor(), *hlo_module));
+  std::vector<const nlohmann::json*> reshapes =
+      FindNodesByTag(graph, "RESHAPE");
+  ASSERT_EQ(reshapes.size(), 1);
+  EXPECT_EQ((*reshapes[0])["reshape_mode"], "LOGICAL");
+  std::vector<const nlohmann::json*> transposes =
+      FindNodesByTag(graph, "TRANSPOSE");
+  ASSERT_EQ(transposes.size(), 1);
+  EXPECT_THAT((*transposes[0])["permutation"].get<std::vector<int64_t>>(),
+              ElementsAre(1, 0));
+
+  const nlohmann::json* out_phys = FindTensorByName(graph, "bc_out_phys");
+  ASSERT_NE(out_phys, nullptr);
+  EXPECT_THAT((*out_phys)["dim"].get<std::vector<int64_t>>(),
+              ElementsAre(8, 4));
+  EXPECT_THAT((*out_phys)["stride"].get<std::vector<int64_t>>(),
+              ElementsAre(4, 1));
+
+  const nlohmann::json* bc = FindTensorByName(graph, "bc");
+  ASSERT_NE(bc, nullptr);
+  EXPECT_THAT((*bc)["dim"].get<std::vector<int64_t>>(), ElementsAre(4, 8));
+  EXPECT_THAT((*bc)["stride"].get<std::vector<int64_t>>(), ElementsAre(1, 4));
+}
+
+TEST_F(CudnnFusionCompilerNonGemmTest,
+       BitcastNonDefaultToNonDefaultLayoutIntermediate) {
+  constexpr absl::string_view kHlo = R"(
+  fusion_bitcast {
+    p0 = f32[3,8]{0,1} parameter(0)
+    p1 = f32[3,8]{0,1} parameter(1)
+    sum = f32[3,8]{0,1} add(p0, p1)
+    bc = f32[2,3,4]{1,0,2} bitcast(sum)
+    ROOT neg = f32[2,3,4]{1,0,2} negate(bc)
+  }
+
+  ENTRY e {
+    p0 = f32[3,8]{0,1} parameter(0)
+    p1 = f32[3,8]{0,1} parameter(1)
+    ROOT _ = f32[2,3,4]{1,0,2} fusion(p0, p1), kind=kCustom,
+      calls=fusion_bitcast,
+      backend_config={"fusion_backend_config": {"kind": "__cudnn$fusion"}}
+  })";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> hlo_module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  ASSERT_OK_AND_ASSIGN(nlohmann::json graph,
+                       CompileAndGetCudnnGraph(stream_executor(), *hlo_module));
+  std::vector<const nlohmann::json*> transposes =
+      FindNodesByTag(graph, "TRANSPOSE");
+  ASSERT_EQ(transposes.size(), 2);
+  EXPECT_THAT((*transposes[0])["permutation"].get<std::vector<int64_t>>(),
+              ElementsAre(1, 0));
+  EXPECT_THAT((*transposes[1])["permutation"].get<std::vector<int64_t>>(),
+              ElementsAre(1, 2, 0));
+  ASSERT_EQ(FindNodesByTag(graph, "RESHAPE").size(), 1);
+
+  const nlohmann::json* out_phys = FindTensorByName(graph, "bc_out_phys");
+  ASSERT_NE(out_phys, nullptr);
+  EXPECT_THAT((*out_phys)["dim"].get<std::vector<int64_t>>(),
+              ElementsAre(4, 2, 3));
+  EXPECT_THAT((*out_phys)["stride"].get<std::vector<int64_t>>(),
+              ElementsAre(6, 3, 1));
+
+  const nlohmann::json* bc = FindTensorByName(graph, "bc");
+  ASSERT_NE(bc, nullptr);
+  EXPECT_THAT((*bc)["dim"].get<std::vector<int64_t>>(), ElementsAre(2, 3, 4));
+  EXPECT_THAT((*bc)["stride"].get<std::vector<int64_t>>(),
+              ElementsAre(3, 1, 6));
+}
+
+TEST_F(CudnnFusionCompilerNonGemmTest,
+       BitcastOnNonDefaultLayoutParameterWithMultipleUsers) {
+  constexpr absl::string_view kHlo = R"(
+  fusion_bitcast {
+    p0 = f32[4,8]{0,1} parameter(0)
+    p1 = f32[4,8]{0,1} parameter(1)
+    sum = f32[4,8]{0,1} add(p0, p1)
+    bc_sum = f32[8,4]{1,0} bitcast(sum)
+    bc_p0 = f32[8,4]{1,0} bitcast(p0)
+    ROOT prod = f32[8,4]{1,0} multiply(bc_p0, bc_sum)
+  }
+
+  ENTRY e {
+    p0 = f32[4,8]{0,1} parameter(0)
+    p1 = f32[4,8]{0,1} parameter(1)
+    ROOT _ = f32[8,4]{1,0} fusion(p0, p1), kind=kCustom, calls=fusion_bitcast,
+      backend_config={"fusion_backend_config": {"kind": "__cudnn$fusion"}}
+  })";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> hlo_module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  ASSERT_OK_AND_ASSIGN(nlohmann::json graph,
+                       CompileAndGetCudnnGraph(stream_executor(), *hlo_module));
+  // Parameter p0 must retain its original non-default layout since it is also
+  // consumed by `sum`.
+  const nlohmann::json* p0 = FindTensorByName(graph, "p0");
+  ASSERT_NE(p0, nullptr);
+  EXPECT_THAT((*p0)["dim"].get<std::vector<int64_t>>(), ElementsAre(4, 8));
+  EXPECT_THAT((*p0)["stride"].get<std::vector<int64_t>>(), ElementsAre(1, 4));
+
+  std::vector<const nlohmann::json*> transposes =
+      FindNodesByTag(graph, "TRANSPOSE");
+  EXPECT_EQ(transposes.size(), 2);
+}
 }  // namespace
 }  // namespace gpu
 }  // namespace xla

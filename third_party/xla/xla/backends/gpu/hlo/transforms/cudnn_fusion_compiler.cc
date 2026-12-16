@@ -22,6 +22,7 @@ limitations under the License.
 #include <optional>
 #include <string>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "absl/algorithm/container.h"
@@ -912,6 +913,65 @@ HandleMaximumToCudnnGraph(
                              .set_compute_data_type(compute_dtype));
 }
 
+absl::StatusOr<std::shared_ptr<graph::Tensor_attributes>>
+LowerBitcastDecomposition(const ShapeUtil::BitcastDecompositionReshape&,
+                          const HloInstruction& hlo,
+                          std::shared_ptr<graph::Tensor_attributes> operand,
+                          graph::Graph& graph) {
+  return absl::InternalError(
+      absl::StrCat("Unexpected reshape bitcast: ", hlo.ToShortString()));
+}
+
+absl::StatusOr<std::shared_ptr<graph::Tensor_attributes>>
+LowerBitcastDecomposition(const ShapeUtil::BitcastDecompositionTranspose& t,
+                          const HloInstruction& hlo,
+                          std::shared_ptr<graph::Tensor_attributes> operand,
+                          graph::Graph& graph) {
+  return graph.transpose(
+      std::move(operand),
+      graph::Transpose_attributes().set_permutation(t.transpose_dims));
+}
+
+absl::StatusOr<std::shared_ptr<graph::Tensor_attributes>>
+LowerBitcastDecomposition(const ShapeUtil::BitcastDecompositionTrt& trt,
+                          const HloInstruction& hlo,
+                          std::shared_ptr<graph::Tensor_attributes> operand,
+                          graph::Graph& graph) {
+  const std::optional<fe::DataType_t> data_type =
+      ToCudnnDataType(hlo.shape().element_type());
+  if (!data_type.has_value()) {
+    return absl::UnimplementedError(
+        absl::StrCat("Unimplemented data type: ",
+                     PrimitiveType_Name(hlo.shape().element_type()),
+                     " in instruction: ", hlo.ToString()));
+  }
+  std::shared_ptr<graph::Tensor_attributes> current = std::move(operand);
+  if (!trt.IsTranspose1Identity()) {
+    current = graph.transpose(
+        std::move(current),
+        graph::Transpose_attributes().set_permutation(trt.transpose1_dims));
+    const CudnnTensorLayout dims = DimensionsAndStrides(trt.transpose1_shape);
+    current->set_dim(dims.sizes)
+        .set_stride(dims.strides)
+        .set_data_type(*data_type)
+        .set_name(absl::StrCat(hlo.name(), "_in_phys"));
+  }
+  current = graph.reshape(
+      std::move(current),
+      graph::Reshape_attributes().set_reshape_mode(fe::ReshapeMode_t::LOGICAL));
+  const CudnnTensorLayout reshape_dims =
+      DimensionsAndStrides(trt.reshape_shape);
+  current->set_dim(reshape_dims.sizes).set_stride(reshape_dims.strides);
+  if (!trt.IsTranspose2Identity()) {
+    current->set_data_type(*data_type)
+        .set_name(absl::StrCat(hlo.name(), "_out_phys"));
+    current = graph.transpose(
+        std::move(current),
+        graph::Transpose_attributes().set_permutation(trt.transpose2_dims));
+  }
+  return current;
+}
+
 // Traverses fusion computations and creates cuDNN graphs out of them.
 absl::StatusOr<se::gpu::CudnnGraph> HloFusionToCuDnnGraph(
     const HloFusionInstruction& fusion) {
@@ -1433,10 +1493,9 @@ absl::StatusOr<se::gpu::CudnnGraph> HloFusionToCuDnnGraph(
       std::vector<int64_t> output_dims(hlo->shape().dimensions().cbegin(),
                                        hlo->shape().dimensions().cend());
       std::vector<int64_t> output_strides = Strides(hlo->shape());
-      if (LayoutUtil::IsMonotonicWithDim0Major(
-              hlo->operand(0)->shape().layout())) {
-        // Bitcast on a default (row-major) layout operand: emit a reshape
-        // node, whether the operand is a parameter or an intermediate tensor.
+      if (ShapeUtil::ReshapeIsBitcast(hlo->operand(0)->shape(), hlo->shape())) {
+        // Bitcast is equivalent to a logical reshape: emit a reshape node,
+        // whether the operand is a parameter or an intermediate tensor.
         const auto attrs = graph::Reshape_attributes().set_reshape_mode(
             fe::ReshapeMode_t::LOGICAL);
         hlo_to_cudnn[hlo] = graph.reshape(operand(0), attrs);
@@ -1445,22 +1504,11 @@ absl::StatusOr<se::gpu::CudnnGraph> HloFusionToCuDnnGraph(
         } else {
           hlo_to_cudnn[hlo]->set_dim(output_dims).set_stride(output_strides);
         }
-      } else if (HloPredicateIsOp<HloOpcode::kParameter>(hlo->operand(0))) {
-        // Reject if the parameter has any other user: the parameter tensor's
-        // dims/strides are updated in place below, which would corrupt the
-        // view seen by other consumers (e.g. a second bitcast or an
-        // elementwise op reading the parameter in its original layout).
-        if (absl::c_any_of(
-                hlo->operand(0)->users(),
-                [hlo](const HloInstruction* user) { return user != hlo; })) {
-          return absl::UnimplementedError(absl::StrCat(
-              "Parameter with non-default layout has multiple users, not "
-              "supported: ",
-              hlo->operand(0)->ToShortString()));
-        }
-        // Bitcast directly on a non-default-layout parameter: nop at the
-        // graph level. Update the parameter tensor's dims/strides to reflect
-        // the bitcast output layout and reuse the same tensor.
+      } else if (HloPredicateIsOp<HloOpcode::kParameter>(hlo->operand(0)) &&
+                 hlo->operand(0)->user_count() == 1) {
+        // Bitcast directly on a single-user non-default-layout parameter: nop
+        // at the graph level. Update the parameter tensor's dims/strides to
+        // reflect the bitcast output layout and reuse the same tensor.
         if (output_dims.empty()) {
           hlo_to_cudnn[hlo->operand(0)]->set_dim({1}).set_stride({1});
         } else {
@@ -1470,12 +1518,18 @@ absl::StatusOr<se::gpu::CudnnGraph> HloFusionToCuDnnGraph(
         }
         hlo_to_cudnn[hlo] = operand(0);
       } else {
-        // Bitcast on a non-default-layout intermediate tensor is not
-        // supported.
-        return absl::UnimplementedError(
-            absl::StrCat("Bitcast on non-default-layout intermediate tensor is "
-                         "not supported: ",
-                         hlo->ToShortString()));
+        ShapeUtil::BitcastDecomposition decomposition =
+            ShapeUtil::DecomposeBitcast(hlo->operand(0)->shape(), hlo->shape());
+        if (!decomposition.has_value()) {
+          return absl::UnimplementedError(absl::StrCat(
+              "Unsupported bitcast in cuDNN fusion: ", hlo->ToShortString()));
+        }
+        auto lower_bitcast_decomposition = [&](const auto& d) {
+          return LowerBitcastDecomposition(d, *hlo, operand(0), graph);
+        };
+        ABSL_ASSIGN_OR_RETURN(
+            hlo_to_cudnn[hlo],
+            std::visit(lower_bitcast_decomposition, *decomposition));
       }
     } else if (HloPredicateIsOp<HloOpcode::kTranspose>(hlo)) {
       std::vector<int64_t> permutation(hlo->dimensions().begin(),
