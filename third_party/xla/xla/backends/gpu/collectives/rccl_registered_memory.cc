@@ -17,39 +17,92 @@ limitations under the License.
 
 #include <memory>
 #include <string>
+#include <utility>
 
+#include "absl/functional/any_invocable.h"
 #include "absl/log/log.h"
 #include "absl/memory/memory.h"
+#include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_format.h"
+#include "absl/synchronization/mutex.h"
 #include "rocm/include/rccl/rccl.h"
 #include "xla/backends/gpu/collectives/rccl_errors.h"
+#include "xla/backends/gpu/collectives/rccl_types.h"
+#include "xla/future.h"
 #include "xla/stream_executor/device_address.h"
+#include "xla/tsl/concurrency/executor.h"
 #include "xla/util.h"
 
 namespace xla::gpu {
 
+namespace {
+
+Future<> Execute(absl::AnyInvocable<absl::Status() &&> f,
+                 tsl::Executor* executor) {
+  return executor != nullptr ? MakeFutureOn<void>(*executor, std::move(f))
+                             : Future<>(std::move(f)());
+}
+
+}  // namespace
+
 RcclRegisteredMemory::RcclRegisteredMemory(
-    ncclComm_t comm, void* handle, stream_executor::DeviceAddressBase addr)
-    : comm_(comm), handle_(handle), addr_(addr) {}
+    std::shared_ptr<RcclCommState> comm, void* handle,
+    stream_executor::DeviceAddressBase addr,
+    std::shared_ptr<tsl::Executor> executor)
+    : comm_(std::move(comm)),
+      handle_(handle),
+      addr_(addr),
+      executor_(std::move(executor)) {}
 
 absl::StatusOr<std::unique_ptr<RcclRegisteredMemory>>
-RcclRegisteredMemory::Create(ncclComm_t comm,
-                             stream_executor::DeviceAddressBase addr) {
-  VLOG(3) << absl::StrFormat(
-      "Create RCCL registered memory on comm=%p from: ptr=%p; size=%ld", comm,
-      addr.opaque(), addr.size());
-
+RcclRegisteredMemory::Create(std::shared_ptr<RcclCommState> comm_state,
+                             stream_executor::DeviceAddressBase addr,
+                             std::shared_ptr<tsl::Executor> executor) {
+  if (comm_state == nullptr) {
+    return absl::InvalidArgumentError("RCCL comm state is null.");
+  }
   void* handle = nullptr;
-  XLA_RCCL_RETURN_IF_ERROR(
-      ncclCommRegister(comm, addr.opaque(), addr.size(), &handle));
-
-  return absl::WrapUnique(new RcclRegisteredMemory(comm, handle, addr));
+  {
+    absl::MutexLock lock(comm_state->mutex);
+    if (comm_state->comm == nullptr) {
+      return absl::FailedPreconditionError(
+          "RCCL communicator has been aborted or destroyed.");
+    }
+    VLOG(3) << absl::StrFormat(
+        "Create RCCL registered memory on comm=%p from: ptr=%p; size=%ld",
+        comm_state->comm, addr.opaque(), addr.size());
+    XLA_RCCL_RETURN_IF_ERROR(ncclCommRegister(comm_state->comm, addr.opaque(),
+                                              addr.size(), &handle));
+  }
+  return absl::WrapUnique(new RcclRegisteredMemory(
+      std::move(comm_state), handle, addr, std::move(executor)));
 }
 
 RcclRegisteredMemory::~RcclRegisteredMemory() {
-  VLOG(3) << absl::StrFormat("Destroy %v", *this);
-  XLA_RCCL_LOG_IF_ERROR(ncclCommDeregister(comm_, handle_));
+  // The deregistration below is posted to executor_ and awaited. If this
+  // destructor ran on executor_'s thread (e.g. released inside another
+  // Execute callback), that would self-deadlock.
+  //
+  // The communicator may have been aborted or destroyed while this
+  // registration was still alive, which resets comm_->comm to nullptr.
+  absl::Status status =
+      Execute(
+          [this] {
+            // ToString() takes comm_->mutex, which is not reentrant.
+            VLOG(3) << absl::StrFormat("Destroy %v executor=%p", *this,
+                                       executor_.get());
+            absl::MutexLock lock(comm_->mutex);
+            if (comm_->comm != nullptr) {
+              XLA_RCCL_LOG_IF_ERROR(ncclCommDeregister(comm_->comm, handle_));
+            }
+            return absl::OkStatus();
+          },
+          executor_.get())
+          .Await();
+  if (!status.ok()) {
+    LOG(ERROR) << "Failed to destroy RCCL registered memory: " << status;
+  }
 }
 
 stream_executor::DeviceAddressBase RcclRegisteredMemory::addr() const {
@@ -57,8 +110,13 @@ stream_executor::DeviceAddressBase RcclRegisteredMemory::addr() const {
 }
 
 std::string RcclRegisteredMemory::ToString() const {
+  ncclComm_t comm;
+  {
+    absl::MutexLock lock(comm_->mutex);
+    comm = comm_->comm;
+  }
   return absl::StrFormat(
-      "RcclRegisteredMemory(comm=%p, handle=%p, ptr=%p, size=%ld)", comm_,
+      "RcclRegisteredMemory(comm=%p, handle=%p, ptr=%p, size=%ld)", comm,
       handle_, addr_.opaque(), addr_.size());
 }
 

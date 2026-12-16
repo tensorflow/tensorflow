@@ -22,6 +22,7 @@ limitations under the License.
 #include <string>
 #include <utility>
 
+#include "absl/base/thread_annotations.h"
 #include "absl/container/inlined_vector.h"
 #include "absl/functional/any_invocable.h"
 #include "absl/functional/function_ref.h"
@@ -242,7 +243,7 @@ class RcclCommunicator : public GpuCommunicator {
   std::shared_ptr<CancellationToken> cancel_;
 
   // Has comm_ been aborted?
-  bool aborted_ = false;
+  bool aborted_ ABSL_GUARDED_BY(comm_->mutex) = false;
 };
 
 }  // namespace xla::gpu

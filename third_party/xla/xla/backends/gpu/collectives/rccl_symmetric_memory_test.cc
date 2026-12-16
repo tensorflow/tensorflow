@@ -22,6 +22,7 @@ limitations under the License.
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include "absl/cleanup/cleanup.h"
 #include "absl/status/status.h"
 #include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
@@ -30,8 +31,10 @@ limitations under the License.
 #include "rocm/include/rccl/rccl.h"
 #include "xla/backends/gpu/collectives/cancellation_token.h"
 #include "xla/backends/gpu/collectives/rccl_communicator.h"
+#include "xla/backends/gpu/collectives/rccl_registered_memory.h"
 #include "xla/backends/gpu/collectives/rccl_types.h"
 #include "xla/core/collectives/rank_id.h"
+#include "xla/core/collectives/registered_memory.h"
 #include "xla/stream_executor/device_address.h"
 #include "xla/tsl/concurrency/executor.h"
 
@@ -237,6 +240,9 @@ TEST_F(RcclSymmetricMemoryTest, MultimemAddrIsUnimplemented) {
 TEST_F(RcclSymmetricMemoryTest, TwoWindowsHaveDistinctHandles) {
   void* buf2_ptr = nullptr;
   ASSERT_EQ(ncclMemAlloc(&buf2_ptr, buf_size_), ncclSuccess);
+  // Declared before the windows below so that they are deregistered before the
+  // buffer they cover is freed.
+  absl::Cleanup free_buf2 = [&] { (void)ncclMemFree(buf2_ptr); };
 
   se::DeviceAddressBase addr1(buf_ptr_, buf_size_);
   se::DeviceAddressBase addr2(buf2_ptr, buf_size_);
@@ -245,7 +251,6 @@ TEST_F(RcclSymmetricMemoryTest, TwoWindowsHaveDistinctHandles) {
   auto result2 = CreateSymmetricMemory(addr2);
   if (SymmetricMemoryUnavailable(result1.status()) ||
       SymmetricMemoryUnavailable(result2.status())) {
-    (void)ncclMemFree(buf2_ptr);
     GTEST_SKIP() << "Symmetric (LSA) memory is not available for this "
                     "communicator; skipping distinctness check.";
   }
@@ -257,8 +262,6 @@ TEST_F(RcclSymmetricMemoryTest, TwoWindowsHaveDistinctHandles) {
   EXPECT_NE(symm1->win(), symm2->win());
   EXPECT_EQ(symm1->addr().opaque(), buf_ptr_);
   EXPECT_EQ(symm2->addr().opaque(), buf2_ptr);
-
-  (void)ncclMemFree(buf2_ptr);
 }
 
 // Verifies that peer_addr() resolves this rank's own address: a successful
@@ -349,7 +352,73 @@ TEST_F(RcclSymmetricMemoryTest, DestroyAfterCommunicatorAbort) {
   ASSERT_OK_AND_ASSIGN(auto symm_mem, std::move(result));
 
   ASSERT_OK(comm->Abort());
+  // peer_addr() must reject the aborted communicator rather than let RCCL
+  // resolve the window against the freed ncclComm_t.
+  EXPECT_THAT(symm_mem->peer_addr(RankId(0)),
+              StatusIs(absl::StatusCode::kFailedPrecondition));
   symm_mem.reset();
+}
+
+// Same, for a plain (non-symmetric) registration: ~RcclRegisteredMemory must
+// not deregister through the ncclComm_t freed by Abort().
+TEST_F(RcclSymmetricMemoryTest, DeregisterAfterCommunicatorAbort) {
+  ncclComm_t raw_comm = ReleaseComm();
+  auto cancel = std::make_shared<CancellationToken>();
+  ASSERT_OK_AND_ASSIGN(auto comm,
+                       RcclCommunicator::Create([raw_comm] { return raw_comm; },
+                                                cancel, /*is_async=*/false));
+
+  se::DeviceAddressBase addr(buf_ptr_, buf_size_);
+  auto result = comm->CreateRegisteredMemory(addr);
+  if (!result.ok()) {
+    GTEST_SKIP() << "Buffer registration is unavailable for this communicator: "
+                 << result.status();
+  }
+  std::unique_ptr<RegisteredMemory> reg = *std::move(result);
+
+  ASSERT_OK(comm->Abort());
+  // Under ASan a regression back to a raw comm pointer shows up here.
+  reg.reset();
+
+  // A new registration must be refused rather than run on the freed comm.
+  EXPECT_THAT(comm->CreateRegisteredMemory(addr),
+              StatusIs(absl::StatusCode::kFailedPrecondition));
+}
+
+// Verifies that a non-null executor is used for registered memory
+// deregistration.
+TEST_F(RcclSymmetricMemoryTest,
+       CreateRegisteredMemoryWithExecutorDeregistersOnExecutor) {
+  auto executor = std::make_shared<RecordingInlineExecutor>();
+  se::DeviceAddressBase addr(buf_ptr_, buf_size_);
+  auto result = RcclRegisteredMemory::Create(comm_state_, addr, executor);
+  if (!result.ok()) {
+    GTEST_SKIP() << "Buffer registration is unavailable for this communicator: "
+                 << result.status();
+  }
+  ASSERT_OK_AND_ASSIGN(auto reg_mem, std::move(result));
+  EXPECT_EQ(executor->num_executed(), 0);
+  reg_mem.reset();
+  EXPECT_EQ(executor->num_executed(), 1);
+}
+
+// Verifies that RcclRegisteredMemory::Create() rejects a null RcclCommState.
+TEST_F(RcclSymmetricMemoryTest, CreateRegisteredMemoryWithNullCommStateFails) {
+  se::DeviceAddressBase addr(buf_ptr_, buf_size_);
+  EXPECT_THAT(RcclRegisteredMemory::Create(/*comm_state=*/nullptr, addr,
+                                           /*executor=*/nullptr),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
+// Verifies that RcclRegisteredMemory::Create() rejects an aborted/destroyed
+// communicator.
+TEST_F(RcclSymmetricMemoryTest,
+       CreateRegisteredMemoryOnDestroyedCommunicatorFails) {
+  auto comm_state = std::make_shared<RcclCommState>(nullptr);
+  se::DeviceAddressBase addr(buf_ptr_, buf_size_);
+  EXPECT_THAT(
+      RcclRegisteredMemory::Create(comm_state, addr, /*executor=*/nullptr),
+      StatusIs(absl::StatusCode::kFailedPrecondition));
 }
 
 }  // namespace

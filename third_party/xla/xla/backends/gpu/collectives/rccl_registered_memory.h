@@ -21,8 +21,10 @@ limitations under the License.
 
 #include "absl/status/statusor.h"
 #include "rocm/include/rccl/rccl.h"
+#include "xla/backends/gpu/collectives/rccl_types.h"
 #include "xla/core/collectives/registered_memory.h"
 #include "xla/stream_executor/device_address.h"
+#include "xla/tsl/concurrency/executor.h"
 
 namespace xla::gpu {
 
@@ -40,20 +42,29 @@ class RcclRegisteredMemory final : public RegisteredMemory {
  public:
   ~RcclRegisteredMemory() final;
 
+  // `executor` is the communicator's single-threaded executor (may be null for
+  // blocking/synchronous communicators). Callers must invoke Create() on
+  // `executor`'s thread; `executor` is retained so that deregistration in
+  // ~RcclRegisteredMemory() is dispatched onto the communicator's owning
+  // thread.
   static absl::StatusOr<std::unique_ptr<RcclRegisteredMemory>> Create(
-      ncclComm_t comm, stream_executor::DeviceAddressBase addr);
+      std::shared_ptr<RcclCommState> comm_state,
+      stream_executor::DeviceAddressBase addr,
+      std::shared_ptr<tsl::Executor> executor);
 
   stream_executor::DeviceAddressBase addr() const final;
 
   std::string ToString() const final;
 
  private:
-  RcclRegisteredMemory(ncclComm_t comm, void* handle,
-                       stream_executor::DeviceAddressBase addr);
+  RcclRegisteredMemory(std::shared_ptr<RcclCommState> comm, void* handle,
+                       stream_executor::DeviceAddressBase addr,
+                       std::shared_ptr<tsl::Executor> executor);
 
-  ncclComm_t comm_;
+  std::shared_ptr<RcclCommState> comm_;
   void* handle_;
   stream_executor::DeviceAddressBase addr_;
+  std::shared_ptr<tsl::Executor> executor_;
 };
 
 }  // namespace xla::gpu

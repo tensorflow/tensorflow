@@ -24,7 +24,6 @@ limitations under the License.
 #include "absl/log/log.h"
 #include "absl/memory/memory.h"
 #include "absl/status/status.h"
-#include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
@@ -149,7 +148,9 @@ RcclSymmetricMemory::Create(std::shared_ptr<RcclCommState> comm_state,
       return absl::FailedPreconditionError(kCuMemDisabledError);
     }
 
-    ncclWindow_t win = nullptr;
+    // Heap-allocated so the output stays valid if we return before the
+    // registration completes; see the poll below.
+    auto win = std::make_unique<ncclWindow_t>(nullptr);
     {
       absl::MutexLock lock(comm_state->mutex);
       ncclComm_t comm = comm_state->comm;
@@ -162,7 +163,7 @@ RcclSymmetricMemory::Create(std::shared_ptr<RcclCommState> comm_state,
       int win_flags =
           symmetric_window ? NCCL_WIN_COLL_SYMMETRIC : NCCL_WIN_DEFAULT;
       if (absl::Status status = XLA_RCCL_STATUS(ncclCommWindowRegister(
-              comm, addr.opaque(), addr.size(), &win, win_flags));
+              comm, addr.opaque(), addr.size(), win.get(), win_flags));
           !status.ok()) {
         // Carry the hint in the status, not just in the log: the status is what
         // reaches the user, the log line may be buried in other ranks' output.
@@ -177,13 +178,22 @@ RcclSymmetricMemory::Create(std::shared_ptr<RcclCommState> comm_state,
       }
 
       // On a non-blocking communicator the registration is asynchronous
-      // (XLA_RCCL_STATUS maps ncclInProgress to OK) and `win` is only populated
-      // once the communicator reports done.
-      ABSL_RETURN_IF_ERROR(PollUntilDone(comm, cancel));
+      // (XLA_RCCL_STATUS maps ncclInProgress to OK) and `*win` is only
+      // populated once the communicator reports done.
+      if (absl::Status status = PollUntilDone(comm, cancel); !status.ok()) {
+        // The registration may still be in flight, so RCCL can write through
+        // the output pointer after we return. Leave the storage allocated and
+        // unread.
+        LOG(WARNING) << "Leaking RCCL window output storage after a failed "
+                        "registration poll: "
+                     << status;
+        (void)win.release();
+        return status;
+      }
 
       // RCCL returns ncclSuccess with a null window when the communicator does
       // not support symmetric memory at all.
-      if (win == nullptr) {
+      if (*win == nullptr) {
         return absl::FailedPreconditionError(absl::StrFormat(
             "ncclCommWindowRegister returned a null window on comm=%p (ptr=%p, "
             "size=%ld): this communicator does not support symmetric memory.",
@@ -205,17 +215,17 @@ RcclSymmetricMemory::Create(std::shared_ptr<RcclCommState> comm_state,
       if (absl::Status status =
               XLA_RCCL_STATUS(ncclCommUserRank(comm, &self_rank));
           !status.ok()) {
-        XLA_RCCL_LOG_IF_ERROR(ncclCommWindowDeregister(comm, win));
+        XLA_RCCL_LOG_IF_ERROR(ncclCommWindowDeregister(comm, *win));
         return status;
       }
 
       void* self_peer_addr = nullptr;
       ncclResult_t probe_status =
-          GetPeerDevicePointer(win, 0, self_rank, &self_peer_addr);
+          GetPeerDevicePointer(*win, 0, self_rank, &self_peer_addr);
       if (probe_status != ncclSuccess || self_peer_addr == nullptr) {
         // The window is not a usable symmetric/LSA window. Deregister it and
         // fail cleanly rather than leaking the window or crashing later.
-        XLA_RCCL_LOG_IF_ERROR(ncclCommWindowDeregister(comm, win));
+        XLA_RCCL_LOG_IF_ERROR(ncclCommWindowDeregister(comm, *win));
         const char* rccl_err = probe_status != ncclSuccess
                                    ? ncclGetErrorString(probe_status)
                                    : "null peer pointer";
@@ -233,7 +243,7 @@ RcclSymmetricMemory::Create(std::shared_ptr<RcclCommState> comm_state,
       }
     }
 
-    return absl::WrapUnique(new RcclSymmetricMemory(std::move(comm_state), win,
+    return absl::WrapUnique(new RcclSymmetricMemory(std::move(comm_state), *win,
                                                     addr, std::move(executor)));
   }
 }
@@ -289,6 +299,13 @@ RcclSymmetricMemory::peer_addr(RankId peer) const {
       return absl::FailedPreconditionError(
           "Cannot get peer address from null RCCL window.");
     }
+    // The window belongs to comm_state_->comm; RCCL looks the communicator up
+    // from the window, so an aborted comm would be dereferenced after free.
+    absl::MutexLock lock(comm_state_->mutex);
+    if (comm_state_->comm == nullptr) {
+      return absl::FailedPreconditionError(
+          "Cannot get peer address from a destroyed RCCL communicator.");
+    }
     void* peer_addr = nullptr;
     XLA_RCCL_RETURN_IF_ERROR(
         GetPeerDevicePointer(win_, 0, peer.value(), &peer_addr));
@@ -302,10 +319,14 @@ RcclSymmetricMemory::peer_addr(RankId peer) const {
 }
 
 std::string RcclSymmetricMemory::ToString() const {
-  absl::MutexLock lock(comm_state_->mutex);
+  ncclComm_t comm;
+  {
+    absl::MutexLock lock(comm_state_->mutex);
+    comm = comm_state_->comm;
+  }
   return absl::StrFormat(
-      "RcclSymmetricMemory(comm=%p, win=%p, ptr=%p, size=%ld)",
-      comm_state_->comm, win_, addr_.opaque(), addr_.size());
+      "RcclSymmetricMemory(comm=%p, win=%p, ptr=%p, size=%ld)", comm, win_,
+      addr_.opaque(), addr_.size());
 }
 
 RcclSymmetricMemory::PackedKernelArg RcclSymmetricMemory::PackKernelArg()

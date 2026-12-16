@@ -131,15 +131,14 @@ absl::StatusOr<std::unique_ptr<RcclCommunicator>> RcclCommunicator::Create(
 
 RcclCommunicator::~RcclCommunicator() {
   auto f = [this]() -> absl::Status {
-    if (aborted_) {
-      VLOG(1) << "Skipping destruction; already aborted " << *this;
-      return absl::OkStatus();
-    }
-
     // RcclCommunicator::ToString() acquires comm_->mutex, which is not
     // reentrant, so obtain the description before locking.
     const std::string description = ToString();
     absl::MutexLock lock(comm_->mutex);
+    if (aborted_) {
+      VLOG(1) << "Skipping destruction; already aborted " << description;
+      return absl::OkStatus();
+    }
     if (comm_->comm == nullptr) {
       VLOG(1) << "Skipping destruction; null comm " << description;
       return absl::OkStatus();
@@ -164,13 +163,13 @@ absl::Status RcclCommunicator::Abort() {
 
   return ExecuteAwait([this]() -> absl::Status {
     VLOG(1) << "Abort RCCL communicator: " << *this;
+    // Note that we intentionally don't call PollUntilDone. Once comm_
+    // has been aborted, we can no longer safely touch it.
+    absl::MutexLock lock(comm_->mutex);
     if (aborted_) {
       return FailedPrecondition("RcclCommunicator already aborted");
     }
     aborted_ = true;
-    // Note that we intentionally don't call PollUntilDone. Once comm_
-    // has been aborted, we can no longer safely touch it.
-    absl::MutexLock lock(comm_->mutex);
     ncclComm_t comm = std::exchange(comm_->comm, nullptr);
     if (comm == nullptr) {
       return absl::OkStatus();
@@ -701,8 +700,17 @@ RcclCommunicator::CreateSymmetricMemory(se::DeviceAddressBase addr,
 
 absl::StatusOr<std::unique_ptr<RegisteredMemory>>
 RcclCommunicator::CreateRegisteredMemory(se::DeviceAddressBase addr) {
-  absl::MutexLock lock(comm_->mutex);
-  return RcclRegisteredMemory::Create(comm_->comm, addr);
+  // RCCL requires that all operations on comm_ - including buffer registration
+  // - run on the communicator's owning thread (executor_). We therefore create
+  // the registered memory on executor_ and pass executor_ to
+  // RcclRegisteredMemory so that deregistration also runs on the same thread.
+  return ExecuteAwait<std::unique_ptr<RegisteredMemory>>(
+      [this, addr]() -> absl::StatusOr<std::unique_ptr<RegisteredMemory>> {
+        if (cancel_->IsCancelled()) {
+          return FailedPrecondition("RcclCommunicator aborted");
+        }
+        return RcclRegisteredMemory::Create(comm_, addr, executor_);
+      });
 }
 
 std::string RcclCommunicator::ToString() const {
