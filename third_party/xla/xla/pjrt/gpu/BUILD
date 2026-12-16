@@ -244,6 +244,7 @@ cc_library(
         "//xla/pjrt:device_event",
         "//xla/pjrt:host_memory_allocator",
         "//xla/pjrt:host_memory_spaces",
+        "//xla/pjrt:linearize_throttler",
         "//xla/pjrt:maybe_owning_mlir_module",
         "//xla/pjrt:pjrt_abi_version",
         "//xla/pjrt:pjrt_client",

@@ -92,6 +92,7 @@ limitations under the License.
 #include "xla/pjrt/host_memory_allocator.h"
 #include "xla/pjrt/host_memory_spaces.h"
 #include "xla/pjrt/host_to_device_transfer_manager.h"
+#include "xla/pjrt/linearize_throttler.h"
 #include "xla/pjrt/maybe_owning_mlir_module.h"
 #include "xla/pjrt/pjrt_abi_version.h"
 #include "xla/pjrt/pjrt_client.h"
@@ -2377,12 +2378,20 @@ std::unique_ptr<PjRtClient> MakeStreamExecutorGpuClient(
   attrs.attributes["allows_execute_recursion"] = true;
   attrs.attributes["use_stream_based_compaction"] = true;
   attrs.attributes["dump_on_deserialize"] = true;
+  const bool should_stage_host_to_device_transfers =
+      raw_client->should_stage_host_to_device_transfers() &&
+      !raw_client->confidential_computing_enabled();
   attrs.attributes["should_stage_host_to_device_transfers"] =
-      raw_client->should_stage_host_to_device_transfers();
+      should_stage_host_to_device_transfers;
+  std::optional<LinearizeThrottler::Options> throttler_options;
+  if (should_stage_host_to_device_transfers &&
+      raw_client->GetHostMemoryAllocator() != nullptr) {
+    throttler_options.emplace();
+  }
   auto result = std::make_unique<CommonPjRtClient>(
       tsl::Fingerprint64(platform_name), platform_name, platform_version,
       process_index, std::move(topology), std::move(raw_client),
-      std::move(kv_store), std::move(attrs));
+      std::move(kv_store), std::move(attrs), throttler_options);
   std::vector<std::unique_ptr<PjRtDevice>> devices_copy;
   devices_copy.reserve(devices.size());
   std::vector<std::unique_ptr<PjRtMemorySpace>> memory_spaces;
