@@ -18,14 +18,17 @@ limitations under the License.
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 
+#include "absl/container/flat_hash_map.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
+#include "xla/backends/profiler/gpu/gpu_kernel_launch.pb.h"
 #include "xla/hlo/testlib/verified_hlo_module.h"
 #include "xla/service/hlo.pb.h"
 #include "xla/service/hlo_profiling_utils.h"
@@ -58,6 +61,7 @@ using tsl::profiler::StatType;
 using tsl::profiler::XEventBuilder;
 using tsl::profiler::XLineBuilder;
 using tsl::profiler::XPlaneBuilder;
+using ::xla::profiler::GpuInstructionKernelsProto;
 
 std::atomic<int64_t> next_unique_id;
 int64_t GetUniqueId() { return next_unique_id.fetch_add(1); }
@@ -432,6 +436,281 @@ TEST(XplaneToProfiledInstructionsProtoTest, UsesSchedulingNames) {
   ASSERT_EQ(profile_proto.costs_size(), 1);
   EXPECT_EQ(profile_proto.costs(0).name(), "custom-call-start");
   EXPECT_EQ(profile_proto.costs(0).cost_us(), 10);
+}
+
+// Adds a device event of `hlo_op` running `kernel`, with a `kernel_details`
+// stat if given, as the GPU tracers attach it to kernel events.
+void AddDeviceEvent(XPlaneBuilder& plane, XLineBuilder& line,
+                    absl::string_view hlo_op, absl::string_view kernel,
+                    int64_t scope_range_id, int64_t timestamp_ns,
+                    int64_t duration_ns,
+                    std::optional<absl::string_view> kernel_details) {
+  XEventBuilder event = line.AddEvent(*plane.GetOrCreateEventMetadata(kernel));
+  event.SetTimestampNs(timestamp_ns);
+  event.SetDurationNs(duration_ns);
+  event.AddStatValue(
+      *plane.GetOrCreateStatMetadata(GetStatTypeStr(StatType::kHloOp)),
+      *plane.GetOrCreateStatMetadata(hlo_op));
+  event.AddStatValue(
+      *plane.GetOrCreateStatMetadata(GetStatTypeStr(StatType::kHloModule)),
+      *plane.GetOrCreateStatMetadata("test_module"));
+  event.AddStatValue(
+      *plane.GetOrCreateStatMetadata(GetStatTypeStr(StatType::kScopeRangeId)),
+      scope_range_id);
+  if (kernel_details.has_value()) {
+    event.AddStatValue(*plane.GetOrCreateStatMetadata(
+                           GetStatTypeStr(StatType::kKernelDetails)),
+                       *plane.GetOrCreateStatMetadata(*kernel_details));
+  }
+}
+
+absl::flat_hash_map<std::string, InstructionCost> CostsByName(
+    const tensorflow::profiler::ProfiledInstructionsProto& profile) {
+  absl::flat_hash_map<std::string, InstructionCost> costs;
+  for (const InstructionCost& cost : profile.costs()) {
+    costs[cost.name()] = cost;
+  }
+  return costs;
+}
+
+// Returns the GPU kernels packed into `cost`, if any.
+std::optional<GpuInstructionKernelsProto> KernelsOf(
+    const InstructionCost& cost) {
+  GpuInstructionKernelsProto kernels;
+  if (!cost.has_platform_specific_info() ||
+      !cost.platform_specific_info().UnpackTo(&kernels)) {
+    return std::nullopt;
+  }
+  return kernels;
+}
+
+TEST(XplaneToProfiledInstructionsProtoTest, RecordsKernelLaunches) {
+  XSpace xspace;
+  XPlaneBuilder device_plane(xspace.add_planes());
+  device_plane.SetName(GpuPlaneName(0));
+  XLineBuilder stream = device_plane.GetOrCreateLine(30);
+  stream.SetName("gpu stream 1");
+  XLineBuilder other_stream = device_plane.GetOrCreateLine(31);
+  other_stream.SetName("gpu stream 2");
+
+  // A GEMM that runs twice, for 10 and 30 us.
+  constexpr absl::string_view kGemmDetails =
+      "regs:255 static_shared:0 dynamic_shared:213240 grid:128,1,1 "
+      "block:256,1,1 occ_pct:12.5";
+  AddDeviceEvent(device_plane, stream, "gemm", "nvjet", GetUniqueId(), 100000,
+                 10000, kGemmDetails);
+  AddDeviceEvent(device_plane, stream, "gemm", "nvjet", GetUniqueId(), 150000,
+                 30000, kGemmDetails);
+  // An instruction that launches a wide kernel and then, on a stream that is
+  // visited earlier, a reduction kernel twice.
+  int64_t fusion_scope = GetUniqueId();
+  constexpr absl::string_view kReduceDetails =
+      "regs:32 static_shared:16 dynamic_shared:0 grid:1,1,1 block:128,1,1 "
+      "occ_pct:100";
+  AddDeviceEvent(device_plane, other_stream, "fusion", "wide", fusion_scope,
+                 196000, 3000,
+                 "regs:45 static_shared:0 dynamic_shared:0 grid:64,32,2 "
+                 "block:128,1,1 occ_pct:62.5");
+  AddDeviceEvent(device_plane, stream, "fusion", "reduce", fusion_scope, 200000,
+                 1000, kReduceDetails);
+  AddDeviceEvent(device_plane, stream, "fusion", "reduce", fusion_scope, 206000,
+                 2000, kReduceDetails);
+  // A memcpy launches no kernel.
+  AddDeviceEvent(device_plane, stream, "copy", "MemcpyD2D", GetUniqueId(),
+                 300000, 1000, std::nullopt);
+  // Unparseable details are ignored rather than recorded as zeros.
+  AddDeviceEvent(device_plane, stream, "broken", "k", GetUniqueId(), 400000,
+                 1000, "regs:16 grid:abc block:1,1,1");
+  // So are the parsed kernels of an instruction that also launched one with
+  // unparseable details, since the list would be incomplete.
+  int64_t partial_scope = GetUniqueId();
+  AddDeviceEvent(device_plane, stream, "partial", "nvjet", partial_scope,
+                 500000, 1000, kGemmDetails);
+  AddDeviceEvent(device_plane, stream, "partial", "k", partial_scope, 502000,
+                 1000, "regs:16 grid:0,1,1 block:1,1,1");
+
+  tensorflow::profiler::ProfiledInstructionsProto profile_proto;
+  ASSERT_THAT(
+      ConvertXplaneToProfiledInstructionsProto({xspace}, &profile_proto),
+      IsOk());
+  absl::flat_hash_map<std::string, InstructionCost> costs =
+      CostsByName(profile_proto);
+  ASSERT_EQ(costs.size(), 5);
+
+  std::optional<GpuInstructionKernelsProto> gemm = KernelsOf(costs["gemm"]);
+  ASSERT_TRUE(gemm.has_value());
+  ASSERT_EQ(gemm->kernels_size(), 1);
+  EXPECT_EQ(gemm->kernels(0).kernel_name(), "nvjet");
+  EXPECT_EQ(gemm->kernels(0).duration_us(), 20);
+  EXPECT_EQ(gemm->kernels(0).num_blocks(), 128);
+  EXPECT_EQ(gemm->kernels(0).registers_per_thread(), 255);
+
+  std::optional<GpuInstructionKernelsProto> fusion = KernelsOf(costs["fusion"]);
+  ASSERT_TRUE(fusion.has_value());
+  ASSERT_EQ(fusion->kernels_size(), 2);
+  EXPECT_EQ(fusion->kernels(0).kernel_name(), "wide");
+  EXPECT_EQ(fusion->kernels(0).duration_us(), 3);
+  EXPECT_EQ(fusion->kernels(0).num_blocks(), 64 * 32 * 2);
+  EXPECT_EQ(fusion->kernels(0).registers_per_thread(), 45);
+  // Both launches of the reduction, summed.
+  EXPECT_EQ(fusion->kernels(1).kernel_name(), "reduce");
+  EXPECT_EQ(fusion->kernels(1).duration_us(), 3);
+  EXPECT_EQ(fusion->kernels(1).num_blocks(), 1);
+
+  // The profile records kernel details, so an instruction without kernels
+  // launched none.
+  std::optional<GpuInstructionKernelsProto> copy = KernelsOf(costs["copy"]);
+  ASSERT_TRUE(copy.has_value());
+  EXPECT_EQ(copy->kernels_size(), 0);
+  // Unknown rather than none or incomplete.
+  EXPECT_FALSE(costs["broken"].has_platform_specific_info());
+  EXPECT_FALSE(costs["partial"].has_platform_specific_info());
+}
+
+TEST(XplaneToProfiledInstructionsProtoTest,
+     RecordsNoKernelsWithoutKernelDetails) {
+  XSpace xspace;
+  XPlaneBuilder device_plane(xspace.add_planes());
+  device_plane.SetName(GpuPlaneName(0));
+  XLineBuilder stream = device_plane.GetOrCreateLine(30);
+  stream.SetName("gpu stream 1");
+  // A profile made before kernel details were recorded.
+  AddDeviceEvent(device_plane, stream, "gemm", "nvjet", GetUniqueId(), 100000,
+                 10000, std::nullopt);
+  AddDeviceEvent(device_plane, stream, "copy", "MemcpyD2D", GetUniqueId(),
+                 200000, 1000, std::nullopt);
+
+  tensorflow::profiler::ProfiledInstructionsProto profile_proto;
+  ASSERT_THAT(
+      ConvertXplaneToProfiledInstructionsProto({xspace}, &profile_proto),
+      IsOk());
+  ASSERT_EQ(profile_proto.costs_size(), 2);
+  for (const InstructionCost& cost : profile_proto.costs()) {
+    EXPECT_FALSE(cost.has_platform_specific_info()) << cost.name();
+  }
+}
+
+TEST(XplaneToProfiledInstructionsProtoTest,
+     RecordsNoKernelsIfAHostLacksKernelDetails) {
+  constexpr absl::string_view kDetails =
+      "regs:32 static_shared:0 dynamic_shared:0 grid:1,1,1 block:128,1,1 "
+      "occ_pct:100";
+  // Returns a host's profile in which "gemm" runs `kernel` for 10 us, and
+  // "copy" launches no kernel.
+  auto host = [&](std::optional<absl::string_view> details) {
+    XSpace xspace;
+    XPlaneBuilder device_plane(xspace.add_planes());
+    device_plane.SetName(GpuPlaneName(0));
+    XLineBuilder stream = device_plane.GetOrCreateLine(30);
+    stream.SetName("gpu stream 1");
+    AddDeviceEvent(device_plane, stream, "gemm", "nvjet", GetUniqueId(), 100000,
+                   10000, details);
+    AddDeviceEvent(device_plane, stream, "copy", "MemcpyD2D", GetUniqueId(),
+                   200000, 1000, std::nullopt);
+    return xspace;
+  };
+
+  // With a host that does not record kernel details, the kernels of its
+  // executions are unknown rather than none.
+  tensorflow::profiler::ProfiledInstructionsProto mixed;
+  ASSERT_THAT(ConvertXplaneToProfiledInstructionsProto(
+                  {host(kDetails), host(std::nullopt)}, &mixed),
+              IsOk());
+  ASSERT_EQ(mixed.costs_size(), 2);
+  for (const InstructionCost& cost : mixed.costs()) {
+    EXPECT_FALSE(cost.has_platform_specific_info()) << cost.name();
+  }
+
+  // With all hosts recording them, they are kept.
+  tensorflow::profiler::ProfiledInstructionsProto recorded;
+  ASSERT_THAT(ConvertXplaneToProfiledInstructionsProto(
+                  {host(kDetails), host(kDetails)}, &recorded),
+              IsOk());
+  absl::flat_hash_map<std::string, InstructionCost> costs =
+      CostsByName(recorded);
+  std::optional<GpuInstructionKernelsProto> gemm = KernelsOf(costs["gemm"]);
+  ASSERT_TRUE(gemm.has_value());
+  ASSERT_EQ(gemm->kernels_size(), 1);
+  EXPECT_EQ(gemm->kernels(0).duration_us(), 10);
+  std::optional<GpuInstructionKernelsProto> copy = KernelsOf(costs["copy"]);
+  ASSERT_TRUE(copy.has_value());
+  EXPECT_EQ(copy->kernels_size(), 0);
+}
+
+TEST(XplaneToProfiledInstructionsProtoTest,
+     KeepsKernelLaunchOrderAcrossOverlappingExecutions) {
+  XSpace xspace;
+  XPlaneBuilder device_plane(xspace.add_planes());
+  device_plane.SetName(GpuPlaneName(0));
+  XLineBuilder stream = device_plane.GetOrCreateLine(30);
+  stream.SetName("gpu stream 1");
+  XLineBuilder other_stream = device_plane.GetOrCreateLine(31);
+  other_stream.SetName("gpu stream 2");
+
+  constexpr absl::string_view kDetails =
+      "regs:32 static_shared:0 dynamic_shared:0 grid:1,1,1 block:128,1,1 "
+      "occ_pct:100";
+  // One execution launches "a" and "c", and an overlapping one launches "b"
+  // in between.
+  int64_t first_scope = GetUniqueId();
+  AddDeviceEvent(device_plane, stream, "fusion", "a", first_scope, 100000, 1000,
+                 kDetails);
+  AddDeviceEvent(device_plane, stream, "fusion", "c", first_scope, 300000, 1000,
+                 kDetails);
+  AddDeviceEvent(device_plane, other_stream, "fusion", "b", GetUniqueId(),
+                 200000, 1000, kDetails);
+
+  tensorflow::profiler::ProfiledInstructionsProto profile_proto;
+  ASSERT_THAT(
+      ConvertXplaneToProfiledInstructionsProto({xspace}, &profile_proto),
+      IsOk());
+  ASSERT_EQ(profile_proto.costs_size(), 1);
+  std::optional<GpuInstructionKernelsProto> fusion =
+      KernelsOf(profile_proto.costs(0));
+  ASSERT_TRUE(fusion.has_value());
+  ASSERT_EQ(fusion->kernels_size(), 3);
+  EXPECT_EQ(fusion->kernels(0).kernel_name(), "a");
+  EXPECT_EQ(fusion->kernels(1).kernel_name(), "b");
+  EXPECT_EQ(fusion->kernels(2).kernel_name(), "c");
+}
+
+TEST(XplaneToProfiledInstructionsProtoTest,
+     KeepsKernelLaunchOrderAcrossExecutions) {
+  XSpace xspace;
+  XPlaneBuilder device_plane(xspace.add_planes());
+  device_plane.SetName(GpuPlaneName(0));
+  XLineBuilder stream = device_plane.GetOrCreateLine(30);
+  stream.SetName("gpu stream 1");
+
+  constexpr absl::string_view kDetails =
+      "regs:32 static_shared:0 dynamic_shared:0 grid:1,1,1 block:128,1,1 "
+      "occ_pct:100";
+  // The first execution launches "wide" and then "reduce"; later executions
+  // launch only "reduce". With many later executions, visiting them in hash
+  // map order would almost always record "reduce" first.
+  int64_t first_scope = GetUniqueId();
+  AddDeviceEvent(device_plane, stream, "fusion", "wide", first_scope, 100000,
+                 1000, kDetails);
+  AddDeviceEvent(device_plane, stream, "fusion", "reduce", first_scope, 102000,
+                 1000, kDetails);
+  for (int i = 1; i <= 16; ++i) {
+    AddDeviceEvent(device_plane, stream, "fusion", "reduce", GetUniqueId(),
+                   100000 + i * 10000, 1000, kDetails);
+  }
+
+  tensorflow::profiler::ProfiledInstructionsProto profile_proto;
+  ASSERT_THAT(
+      ConvertXplaneToProfiledInstructionsProto({xspace}, &profile_proto),
+      IsOk());
+  ASSERT_EQ(profile_proto.costs_size(), 1);
+  std::optional<GpuInstructionKernelsProto> fusion =
+      KernelsOf(profile_proto.costs(0));
+  ASSERT_TRUE(fusion.has_value());
+  ASSERT_EQ(fusion->kernels_size(), 2);
+  EXPECT_EQ(fusion->kernels(0).kernel_name(), "wide");
+  EXPECT_DOUBLE_EQ(fusion->kernels(0).duration_us(), 1.0 / 17);
+  EXPECT_EQ(fusion->kernels(1).kernel_name(), "reduce");
+  EXPECT_DOUBLE_EQ(fusion->kernels(1).duration_us(), 1);
 }
 
 }  // namespace

@@ -72,6 +72,12 @@ absl::StatusOr<ScheduleMetadata> ScheduleGpuModule(
 
 HloInstructionSequence PostProcessSchedule(const HloInstructionSequence& input);
 
+// Returns the costs in `profile` that apply to the module whose fingerprint
+// before scheduling is `fingerprint`, named by instruction name alone.
+tensorflow::profiler::ProfiledInstructionsProto FilterWithFingerprint(
+    const tensorflow::profiler::ProfiledInstructionsProto& profile,
+    absl::string_view fingerprint);
+
 }  // namespace gpu
 }  // namespace xla
 
