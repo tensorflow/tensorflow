@@ -27,7 +27,9 @@ limitations under the License.
 namespace xla {
 
 // Constructs a HloRunnerPjRt depending on the value of env vars
-// XLA_TEST_HLO_RUNNER_AOT_MODE and XLA_TEST_HLO_RUNNER_AOT_DIR
+// XLA_TEST_HLO_RUNNER_AOT_MODE, XLA_TEST_HLO_RUNNER_AOT_DIR, and
+// XLA_TEST_HLO_RUNNER_AOT_COMPILE_IF_NOT_FOUND (default true in execute mode;
+// false fails with NotFoundError on a cache miss).
 // If XLA_TEST_HLO_RUNNER_AOT_MODE is not set / set to "disabled", this
 // function returns a standard HloRunnerPjRt.
 std::unique_ptr<HloRunner> MakeAotAwareHloRunner(

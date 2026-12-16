@@ -3659,10 +3659,29 @@ cc_library(
         "//xla/pjrt/interpreter:interpreter_client",
         "//xla/service:hlo_runner",
         "//xla/service:hlo_runner_pjrt",
+        "//xla/tsl/util:env_var",
         "@com_google_absl//absl/base:no_destructor",
         "@com_google_absl//absl/functional:any_invocable",
         "@com_google_absl//absl/log",
+        "@com_google_absl//absl/status",
         "@com_google_absl//absl/strings:string_view",
+    ],
+)
+
+xla_cc_test(
+    name = "aot_utils_test",
+    srcs = ["aot_utils_test.cc"],
+    deps = [
+        ":aot_utils",
+        "//xla/hlo/ir:hlo",
+        "//xla/hlo/parser:hlo_parser",
+        "//xla/pjrt/interpreter:interpreter_client",
+        "//xla/service:hlo_runner",
+        "//xla/tsl/platform:env",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_googletest//:gtest_main",
     ],
 )
 

@@ -25,12 +25,14 @@ limitations under the License.
 #include "absl/base/no_destructor.h"
 #include "absl/functional/any_invocable.h"
 #include "absl/log/log.h"
+#include "absl/status/status.h"
 #include "absl/strings/string_view.h"
 #include "xla/hlo/evaluator/caching_hlo_evaluator.h"
 #include "xla/hlo/evaluator/hlo_evaluator_interface.h"
 #include "xla/pjrt/interpreter/interpreter_client.h"
 #include "xla/pjrt/pjrt_client.h"
 #include "xla/service/hlo_runner.h"
+#include "xla/tsl/util/env_var.h"
 
 namespace xla {
 namespace {
@@ -41,14 +43,27 @@ enum class AotMode : uint8_t {
   // AoT compilation is enabled. The runner will run in compile-only mode and
   // persist the executable to disk.
   kCompile,
-  // AoT execution is enabled. The runner will run in execute-only mode and load
-  // the executable from disk, falling back to performing compilation
-  // if the executable is not found.
+  // AoT execution is enabled. The runner will run in execute mode and load the
+  // executable from disk, falling back to compilation if the executable is not
+  // found.
   kExecute
 };
 
 constexpr absl::string_view kModeEnvVar = "XLA_TEST_HLO_RUNNER_AOT_MODE";
 constexpr absl::string_view kDirEnvVar = "XLA_TEST_HLO_RUNNER_AOT_DIR";
+constexpr absl::string_view kCompileIfNotFoundEnvVar =
+    "XLA_TEST_HLO_RUNNER_AOT_COMPILE_IF_NOT_FOUND";
+
+bool GetCompileIfNotFound() {
+  bool compile_if_not_found = true;
+  if (const absl::Status status =
+          tsl::ReadBoolFromEnvVar(kCompileIfNotFoundEnvVar,
+                                  /*default_val=*/true, &compile_if_not_found);
+      !status.ok()) {
+    LOG(WARNING) << status;
+  }
+  return compile_if_not_found;
+}
 
 AotMode GetAotMode() {
   // Mode is presumed to stay the same for the lifetime of the program.
@@ -113,8 +128,8 @@ std::unique_ptr<HloRunner> MakeAotAwareHloRunner(
       return std::make_unique<CompilePhaseHloRunner>(std::move(client),
                                                      std::move(artifact_dir));
     case AotMode::kExecute:
-      return std::make_unique<ExecutePhaseHloRunner>(std::move(client),
-                                                     std::move(artifact_dir));
+      return std::make_unique<ExecutePhaseHloRunner>(
+          std::move(client), std::move(artifact_dir), GetCompileIfNotFound());
   }
   return nullptr;  // Should not reach here.
 }
