@@ -24,7 +24,7 @@ limitations under the License.
 #include "xla/backends/core/autotuner/backends.pb.h"
 #include "xla/backends/gpu/hlo/analysis/gpu_fusible.h"
 #include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
-#include "xla/codegen/tiling/tiling_util.h"
+#include "xla/hlo/analysis/tiling/tiling_util.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"

@@ -13,7 +13,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "xla/codegen/tiling/tiling_util.h"
+#include "xla/hlo/analysis/tiling/tiling_util.h"
 
 #include <cstdint>
 #include <memory>
@@ -37,6 +37,7 @@ using ::absl_testing::IsOkAndHolds;
 using ::testing::ElementsAre;
 using ::testing::EndsWith;
 using ::testing::Property;
+
 using TilingUtilTest = HloHardwareIndependentTestBase;
 
 TEST_F(TilingUtilTest, IsSameShapeMultiOutputFusion_SameShapes) {

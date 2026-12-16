@@ -26,9 +26,9 @@ limitations under the License.
 #include "absl/types/span.h"
 #include "llvm/ADT/SmallVector.h"
 #include "mlir/IR/MLIRContext.h"
-#include "xla/codegen/tiling/tiled_hlo.h"
 #include "xla/codegen/xtile/ir/xtile_attrs.h"
 #include "xla/codegen/xtile/xtile_config.pb.h"
+#include "xla/hlo/analysis/tiling/tiled_hlo.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/util.h"
@@ -146,7 +146,7 @@ struct TiledPeerOpNode {
   int64_t num_tiles = 0;
   std::optional<int64_t> peer_dim;
   std::vector<int64_t> dim_tile_counts;
-  gpu::TiledHloComputation tiled;
+  TiledHloComputation tiled;
 };
 
 // Tiling of every node in a PeerOpGraph, plus what each edge's reader waits
@@ -156,7 +156,7 @@ struct PeerOpTiling {
   std::vector<EdgePeerNeed> edge_needs;
   // For each edge: where the reader loads that @all_to_all result inside
   // its tiled computation (nodes[edge.to].tiled).
-  std::vector<llvm::SmallVector<const gpu::TiledHloInstruction*, 1>>
+  std::vector<llvm::SmallVector<const TiledHloInstruction*, 1>>
       edge_tiled_loads;
 };
 

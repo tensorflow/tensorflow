@@ -13,7 +13,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "xla/codegen/tiling/tiled_hlo.h"
+#include "xla/hlo/analysis/tiling/tiled_hlo.h"
 
 #include <cstdint>
 #include <memory>
@@ -33,11 +33,11 @@ limitations under the License.
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
 #include "mlir/IR/MLIRContext.h"
-#include "xla/codegen/tiling/test_utils.h"
-#include "xla/codegen/tiling/tile.h"
-#include "xla/codegen/tiling/tile_propagation.h"
-#include "xla/codegen/tiling/tiling_space.h"
 #include "xla/hlo/analysis/symbolic_expr.h"
+#include "xla/hlo/analysis/tiling/test_utils.h"
+#include "xla/hlo/analysis/tiling/tile.h"
+#include "xla/hlo/analysis/tiling/tile_propagation.h"
+#include "xla/hlo/analysis/tiling/tiling_space.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/parser/hlo_parser.h"
@@ -48,7 +48,7 @@ limitations under the License.
 #include "xla/util.h"
 #include "xla/xla.pb.h"
 
-namespace xla::gpu {
+namespace xla {
 namespace {
 
 using ::absl_testing::IsOkAndHolds;
@@ -163,7 +163,7 @@ TEST_F(TiledHloTest, MultiTileInstruction) {
       auto tiling_space,
       TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
                           &mlir_context_));
-  Tile root_tile = GetTestTile(*tiling_space, root->shape().dimensions());
+  OpTile root_tile = GetTestTile(*tiling_space, root->shape().dimensions());
   ASSERT_OK_AND_ASSIGN(
       Tiles tiled_operands,
       PropagateTileToInput(*tiling_space, *root, root_tile, 0));
@@ -211,8 +211,8 @@ TEST_F(TiledHloTest, TiledHloRegionInvalidRootFailsCheck) {
   auto fusion_adaptor = HloFusionAdaptor::ForInstruction(root);
   ASSERT_OK_AND_ASSIGN(auto tiling_space,
                        TilingSpace::Create(*fusion_adaptor, &mlir_context_));
-  TiledHloInstruction member_instr(root, Tile(*tiling_space, {}));
-  TiledHloInstruction outside_instr(root, Tile(*tiling_space, {}));
+  TiledHloInstruction member_instr(root, OpTile(*tiling_space, {}));
+  TiledHloInstruction outside_instr(root, OpTile(*tiling_space, {}));
 
   EXPECT_DEATH(TiledHloRegion({&member_instr}, {&member_instr, &outside_instr}),
                "must be present in the region");
@@ -2568,4 +2568,4 @@ TEST_F(TiledHloTest,
 }
 
 }  // namespace
-}  // namespace xla::gpu
+}  // namespace xla

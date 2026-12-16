@@ -13,8 +13,8 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#ifndef XLA_CODEGEN_TILING_TEST_UTILS_H_
-#define XLA_CODEGEN_TILING_TEST_UTILS_H_
+#ifndef XLA_HLO_ANALYSIS_TILING_TEST_UTILS_H_
+#define XLA_HLO_ANALYSIS_TILING_TEST_UTILS_H_
 
 #include <cstdint>
 #include <string>
@@ -24,13 +24,13 @@ limitations under the License.
 #include "absl/status/status.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
-#include "xla/codegen/tiling/tile.h"
-#include "xla/codegen/tiling/tiling_space.h"
 #include "xla/hlo/analysis/indexing_test_utils.h"
+#include "xla/hlo/analysis/tiling/tile.h"
+#include "xla/hlo/analysis/tiling/tiling_space.h"
 #include "xla/shape.h"
 #include "xla/util.h"
 
-namespace xla::gpu {
+namespace xla {
 
 MATCHER_P(MatchString, expected, "") {
   const absl::string_view expected_string = expected;
@@ -60,19 +60,19 @@ MATCHER_P(MatchToString, expected, "") {
   return matches;
 }
 
-Tile GetTestTile(const TilingSpace& tiling_space,
-                 absl::Span<const int64_t> shape);
+OpTile GetTestTile(const TilingSpace& tiling_space,
+                   absl::Span<const int64_t> shape);
 
 bool BumpCoordinates(absl::Span<const int64_t> limits,
                      absl::Span<int64_t> coordinates);
 
 absl::StatusOr<std::vector<int64_t>> EvaluateAccessedIndexesForTile(
-    DimensionVector dim_values, const Tile& tile, const Shape& shape);
+    DimensionVector dim_values, const OpTile& tile, const Shape& shape);
 
-absl::Status VerifyTileEquivalence(const Tile& tile_a, const Shape& shape_a,
-                                   const Tile& tile_b, const Shape& shape_b,
+absl::Status VerifyTileEquivalence(const OpTile& tile_a, const Shape& shape_a,
+                                   const OpTile& tile_b, const Shape& shape_b,
                                    TilingSpace* tiling_space);
 
-}  // namespace xla::gpu
+}  // namespace xla
 
-#endif  // XLA_CODEGEN_TILING_TEST_UTILS_H_
+#endif  // XLA_HLO_ANALYSIS_TILING_TEST_UTILS_H_

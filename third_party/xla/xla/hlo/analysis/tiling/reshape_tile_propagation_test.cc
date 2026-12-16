@@ -33,13 +33,13 @@ limitations under the License.
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringRef.h"
 #include "mlir/IR/MLIRContext.h"
-#include "xla/codegen/tiling/test_utils.h"
-#include "xla/codegen/tiling/tile.h"
-#include "xla/codegen/tiling/tile_propagation.h"
-#include "xla/codegen/tiling/tiling_space.h"
 #include "xla/hlo/analysis/symbolic_expr.h"
 #include "xla/hlo/analysis/symbolic_map.h"
 #include "xla/hlo/analysis/symbolic_map_serialization.h"
+#include "xla/hlo/analysis/tiling/test_utils.h"
+#include "xla/hlo/analysis/tiling/tile.h"
+#include "xla/hlo/analysis/tiling/tile_propagation.h"
+#include "xla/hlo/analysis/tiling/tiling_space.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
 #include "xla/hlo/testlib/verified_hlo_module.h"
@@ -49,7 +49,7 @@ limitations under the License.
 #include "xla/status_macros.h"
 #include "xla/xla_data.pb.h"
 
-namespace xla::gpu {
+namespace xla {
 namespace {
 
 using ::llvm::SmallVector;
@@ -71,11 +71,11 @@ struct ReshapeTestCase {
   std::string expected_error;
 };
 
-absl::StatusOr<Tile> CreateTile(absl::Span<const int64_t> sizes,
-                                absl::Span<const std::string> offsets,
-                                absl::Span<const int64_t> strides,
-                                absl::Span<const std::string> upper_bounds,
-                                const TilingSpace& tiling_space) {
+absl::StatusOr<OpTile> CreateTile(absl::Span<const int64_t> sizes,
+                                  absl::Span<const std::string> offsets,
+                                  absl::Span<const int64_t> strides,
+                                  absl::Span<const std::string> upper_bounds,
+                                  const TilingSpace& tiling_space) {
   int64_t num_dims = offsets.size();
   TF_RET_CHECK(offsets.size() == num_dims);
   TF_RET_CHECK(upper_bounds.size() == num_dims);
@@ -115,12 +115,12 @@ absl::StatusOr<Tile> CreateTile(absl::Span<const int64_t> sizes,
         DimTile{offset, ts_exprs[i], stride, upper_bound});
   }
 
-  return Tile(tiling_space, std::move(input_dim_tiles));
+  return OpTile(tiling_space, std::move(input_dim_tiles));
 }
 
-absl::StatusOr<Tile> RunPropagation(const HloInstruction& reshape,
-                                    const Tile& input_tile,
-                                    TilingSpace& tiling_space) {
+absl::StatusOr<OpTile> RunPropagation(const HloInstruction& reshape,
+                                      const OpTile& input_tile,
+                                      TilingSpace& tiling_space) {
   ABSL_ASSIGN_OR_RETURN(Tiles output_tiles,
                    PropagateTileToOutput(tiling_space, reshape, input_tile, 0));
   TF_RET_CHECK(output_tiles.size() == 1)
@@ -172,10 +172,10 @@ TEST_P(ReshapeExamplesTilePropagationTest, PropagateReshape) {
   }
 
   ASSERT_OK_AND_ASSIGN(
-      Tile input_tile,
+      OpTile input_tile,
       CreateTile(param.tile_sizes, param.offsets, param.strides,
                  param.upper_bounds, *tiling_space));
-  absl::StatusOr<Tile> output_tile =
+  absl::StatusOr<OpTile> output_tile =
       RunPropagation(*reshape, input_tile, *tiling_space);
 
   if (!param.expected_error.empty()) {
@@ -473,7 +473,7 @@ TEST_F(ReshapeTilePropagationTest, UnsupportedReshapeErrorFormat) {
   SmallVector<DimTile> input_dim_tiles =
       llvm::to_vector(tiling_space->tiled_roots()[0].dim_tiles());
   input_dim_tiles[0].stride = CreateSymbolicConstant(1, &mlir_context);
-  Tile input_tile = Tile(*tiling_space, std::move(input_dim_tiles));
+  OpTile input_tile = OpTile(*tiling_space, std::move(input_dim_tiles));
   auto output_tiles =
       PropagateTileToOutput(*tiling_space, *reshape, input_tile, 0);
 
@@ -488,4 +488,4 @@ TEST_F(ReshapeTilePropagationTest, UnsupportedReshapeErrorFormat) {
 }
 
 }  // namespace
-}  // namespace xla::gpu
+}  // namespace xla

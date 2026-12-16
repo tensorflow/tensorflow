@@ -13,7 +13,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "xla/codegen/tiling/tiled_hlo.h"
+#include "xla/hlo/analysis/tiling/tiled_hlo.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -46,11 +46,11 @@ limitations under the License.
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/Sequence.h"
 #include "llvm/ADT/SmallVector.h"
-#include "xla/codegen/tiling/tile.h"
-#include "xla/codegen/tiling/tile_propagation.h"
-#include "xla/codegen/tiling/tiling_space.h"
 #include "xla/hlo/analysis/interval.h"
 #include "xla/hlo/analysis/symbolic_expr.h"
+#include "xla/hlo/analysis/tiling/tile.h"
+#include "xla/hlo/analysis/tiling/tile_propagation.h"
+#include "xla/hlo/analysis/tiling/tiling_space.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
@@ -59,7 +59,7 @@ limitations under the License.
 #include "xla/service/name_uniquer.h"
 #include "xla/util.h"
 
-namespace xla::gpu {
+namespace xla {
 
 using ::llvm::ArrayRef;
 using ::llvm::SmallVector;
@@ -134,13 +134,13 @@ class OrderedTiledHloPtrSet {
   // (or the element that prevented insertion) and a bool indicating whether the
   // element was inserted.
   std::pair<TiledHloInstruction*, bool> Insert(const HloInstruction* hlo,
-                                               Tile tile) {
+                                               OpTile tile) {
     if (!HasUniformOutputTiles(*hlo)) {
-      return Insert(hlo, llvm::SmallVector<Tile, 2>{std::move(tile)});
+      return Insert(hlo, llvm::SmallVector<OpTile, 2>{std::move(tile)});
     }
     std::pair<TiledHloInstruction*, bool> result = Insert(
         hlo,
-        llvm::SmallVector<Tile, 2>(hlo->shape().tuple_shapes().size(), tile));
+        llvm::SmallVector<OpTile, 2>(hlo->shape().tuple_shapes().size(), tile));
     uniform_tile_producers_.try_emplace(hlo, result.first);
     return result;
   }
@@ -156,7 +156,7 @@ class OrderedTiledHloPtrSet {
   // only marks the producer as newly inserted once all outputs have been tiled.
   absl::StatusOr<std::pair<TiledHloInstruction*, bool>> InsertOperand(
       const HloInstruction& user, const HloInstructionAdaptor& operand_adaptor,
-      Tile tile) {
+      OpTile tile) {
     const HloInstruction* operand_hlo = &operand_adaptor.instruction();
     if (!operand_hlo->shape().IsTuple()) {
       return Insert(operand_hlo, std::move(tile));
@@ -183,7 +183,7 @@ class OrderedTiledHloPtrSet {
       // also describe the same tile, so they are compared again after
       // simplification.
       if (!tile.tiling_space().IsSymbolic() && it->second->tile() != tile) {
-        Tile existing_tile = it->second->tile();
+        OpTile existing_tile = it->second->tile();
         existing_tile.Simplify();
         tile.Simplify();
         if (existing_tile != tile) {
@@ -200,7 +200,7 @@ class OrderedTiledHloPtrSet {
     if (pending.tiled_hlo == nullptr) {
       pending.tiles.resize(num_outputs);
       pending.tiled_hlo = &instructions_.emplace_back(
-          operand_hlo, llvm::SmallVector<Tile, 2>{});
+          operand_hlo, llvm::SmallVector<OpTile, 2>{});
     }
 
     const int64_t index = user.tuple_index();
@@ -224,9 +224,9 @@ class OrderedTiledHloPtrSet {
       return std::make_pair(pending.tiled_hlo, false);
     }
 
-    llvm::SmallVector<Tile, 2> tiles;
+    llvm::SmallVector<OpTile, 2> tiles;
     tiles.reserve(num_outputs);
-    for (const std::optional<Tile>& t : pending.tiles) {
+    for (const std::optional<OpTile>& t : pending.tiles) {
       tiles.push_back(*t);
     }
     pending.tiled_hlo->set_tiles(std::move(tiles));
@@ -253,7 +253,7 @@ class OrderedTiledHloPtrSet {
 
  private:
   std::pair<TiledHloInstruction*, bool> Insert(
-      const HloInstruction* hlo, llvm::SmallVector<Tile, 2> tiles) {
+      const HloInstruction* hlo, llvm::SmallVector<OpTile, 2> tiles) {
     TiledHloInstruction& candidate =
         instructions_.emplace_back(hlo, std::move(tiles));
     auto [it, inserted] = hash_set_.insert(&candidate);
@@ -281,7 +281,7 @@ class OrderedTiledHloPtrSet {
 
   struct PendingTupleProducer {
     TiledHloInstruction* tiled_hlo = nullptr;
-    llvm::SmallVector<std::optional<Tile>, 2> tiles;
+    llvm::SmallVector<std::optional<OpTile>, 2> tiles;
     int64_t num_assigned = 0;
   };
 
@@ -567,7 +567,7 @@ struct RegionContext {
 
 // Returns the outermost region into which an instruction with the given `tile`
 // can be hoisted from `current`.
-RegionContext* FindTargetRegion(RegionContext* current, const Tile& tile) {
+RegionContext* FindTargetRegion(RegionContext* current, const OpTile& tile) {
   // Regions that are not loop bodies (e.g. concatenate branches) are barriers.
   while (current->parent != nullptr && !current->loop_dim_ids.empty() &&
          !tile.DependsOnVariables(current->loop_dim_ids)) {
@@ -593,7 +593,7 @@ RegionContext* GetRootRegion(RegionContext* current) {
 //
 // Instructions are not ordered.
 absl::StatusOr<TiledHloRegion> CreateHloRegion(
-    llvm::SmallVector<std::pair<const HloInstruction*, Tile>, 4> roots,
+    llvm::SmallVector<std::pair<const HloInstruction*, OpTile>, 4> roots,
     const HloFusionAdaptor& fusion, TilingSpace& tiling_space,
     std::deque<TiledHloInstruction>& instruction_storage,
     absl::flat_hash_map<int64_t,
@@ -640,7 +640,8 @@ absl::StatusOr<TiledHloRegion> CreateHloRegion(
         hlo->operand_count(), nullptr);
 
     for (const auto& region_root_ids : spec.region_roots) {
-      llvm::SmallVector<std::pair<const HloInstruction*, Tile>, 4> region_roots;
+      llvm::SmallVector<std::pair<const HloInstruction*, OpTile>, 4>
+          region_roots;
       region_roots.reserve(region_root_ids.size());
       for (int64_t id : region_root_ids) {
         region_roots.emplace_back(&operands[id].instruction(),
@@ -700,7 +701,7 @@ absl::StatusOr<TiledHloRegion> CreateHloRegion(
 
 void TiledHloRegion::Simplify() {
   for (TiledHloInstruction* instruction : instructions_) {
-    for (Tile& tile : instruction->tiles()) {
+    for (OpTile& tile : instruction->tiles()) {
       tile.Simplify();
     }
     for (auto& region : instruction->hlo_regions()) {
@@ -720,7 +721,7 @@ void TiledHloRegion::SortInstructionsPostOrder() {
 
 /*static*/ absl::StatusOr<TiledHloComputation> TiledHloComputation::Tile(
     const HloFusionAdaptor& fusion, std::unique_ptr<TilingSpace> tiling_space) {
-  llvm::SmallVector<std::pair<const HloInstruction*, xla::gpu::Tile>, 4>
+  llvm::SmallVector<std::pair<const HloInstruction*, xla::OpTile>, 4>
       tiled_roots;
   tiled_roots.reserve(fusion.GetRoots().size());
   for (const auto& [root, tile] :
@@ -766,4 +767,4 @@ std::string TiledHloComputation::ToString() const {
   return ss.str();
 }
 
-}  // namespace xla::gpu
+}  // namespace xla

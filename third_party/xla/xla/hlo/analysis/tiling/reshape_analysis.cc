@@ -13,7 +13,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "xla/codegen/tiling/reshape_analysis.h"
+#include "xla/hlo/analysis/tiling/reshape_analysis.h"
 
 #include <cstdint>
 #include <optional>
@@ -33,16 +33,16 @@ limitations under the License.
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
 #include "mlir/IR/MLIRContext.h"
-#include "xla/codegen/tiling/constraint_expression.h"
-#include "xla/codegen/tiling/tile.h"
-#include "xla/codegen/tiling/tiling_space.h"
 #include "xla/hlo/analysis/interval.h"
 #include "xla/hlo/analysis/symbolic_expr.h"
 #include "xla/hlo/analysis/symbolic_map.h"
+#include "xla/hlo/analysis/tiling/constraint_expression.h"
+#include "xla/hlo/analysis/tiling/tile.h"
+#include "xla/hlo/analysis/tiling/tiling_space.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
 
-namespace xla::gpu {
+namespace xla {
 namespace {
 
 using ::llvm::SmallVector;
@@ -511,4 +511,4 @@ absl::Status VerifyReshapeContiguity(absl::Span<const int64_t> source_dims,
   return absl::OkStatus();
 }
 
-}  // namespace xla::gpu
+}  // namespace xla

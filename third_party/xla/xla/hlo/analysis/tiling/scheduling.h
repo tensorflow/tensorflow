@@ -13,8 +13,8 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#ifndef XLA_CODEGEN_TILING_SCHEDULING_H_
-#define XLA_CODEGEN_TILING_SCHEDULING_H_
+#ifndef XLA_HLO_ANALYSIS_TILING_SCHEDULING_H_
+#define XLA_HLO_ANALYSIS_TILING_SCHEDULING_H_
 
 #include <cstdint>
 #include <string>
@@ -22,11 +22,11 @@ limitations under the License.
 #include "absl/log/check.h"
 #include "absl/status/statusor.h"
 #include "llvm/ADT/MapVector.h"
-#include "xla/codegen/tiling/tiled_hlo.h"
 #include "xla/hlo/analysis/interval.h"
 #include "xla/hlo/analysis/symbolic_expr.h"
+#include "xla/hlo/analysis/tiling/tiled_hlo.h"
 
-namespace xla::gpu {
+namespace xla {
 
 struct Schedule {
   // Maps from the parallel dimension ID to the symbolic expression that depends
@@ -124,11 +124,6 @@ absl::StatusOr<Schedule> GetScheduleForNumPids(
     const TiledHloComputation& tiled_computation,
     const BlockRangeScheduleOptions& options);
 
-}  // namespace xla::gpu
-
-namespace xla {
-using ::xla::gpu::GetSchedule;
-using ::xla::gpu::Schedule;
 }  // namespace xla
 
-#endif  // XLA_CODEGEN_TILING_SCHEDULING_H_
+#endif  // XLA_HLO_ANALYSIS_TILING_SCHEDULING_H_

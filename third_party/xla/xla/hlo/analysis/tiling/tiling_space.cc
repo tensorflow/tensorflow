@@ -13,7 +13,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "xla/codegen/tiling/tiling_space.h"
+#include "xla/hlo/analysis/tiling/tiling_space.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -44,14 +44,14 @@ limitations under the License.
 #include "llvm/Support/MathExtras.h"
 #include "mlir/IR/MLIRContext.h"
 #include "mlir/Support/LLVM.h"
-#include "xla/codegen/tiling/constraint_expression.h"
-#include "xla/codegen/tiling/tile.h"
-#include "xla/codegen/tiling/tiling_util.h"
 #include "xla/core/collectives/reduction_kind.h"
 #include "xla/hlo/analysis/indexing_map.h"
 #include "xla/hlo/analysis/interval.h"
 #include "xla/hlo/analysis/symbolic_expr.h"
 #include "xla/hlo/analysis/symbolic_map.h"
+#include "xla/hlo/analysis/tiling/constraint_expression.h"
+#include "xla/hlo/analysis/tiling/tile.h"
+#include "xla/hlo/analysis/tiling/tiling_util.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
@@ -67,7 +67,7 @@ limitations under the License.
 #include "xla/xla.pb.h"
 #include "xla/xla_data.pb.h"
 
-namespace xla::gpu {
+namespace xla {
 namespace {
 
 std::string HloPtrToString(const HloInstruction* hlo) {
@@ -125,11 +125,11 @@ bool RequiresFullDimensionTile(const TilingSpace::DimensionInfo& dim) {
 }
 
 bool IsTwoShotCollective(const HloInstruction& hlo) {
-  absl::StatusOr<GpuBackendConfig> gpu_config =
-      hlo.backend_config<GpuBackendConfig>();
+  absl::StatusOr<gpu::GpuBackendConfig> gpu_config =
+      hlo.backend_config<gpu::GpuBackendConfig>();
   return gpu_config.ok() &&
          gpu_config->collective_backend_config().kernel_strategy() ==
-             CollectiveBackendConfig::KERNEL_STRATEGY_TRITON_TWO_SHOT;
+             gpu::CollectiveBackendConfig::KERNEL_STRATEGY_TRITON_TWO_SHOT;
 }
 
 }  // namespace
@@ -786,7 +786,7 @@ absl::StatusOr<std::unique_ptr<TilingSpace>> TilingSpace::Create(
           tiling_space->GetDimensionInfo(root.instruction(), index);
       dim_tiles.push_back(tiling_space->GetDefaultRootDimTile(dim_info, dim));
     }
-    Tile root_tile{*tiling_space, std::move(dim_tiles)};
+    OpTile root_tile{*tiling_space, std::move(dim_tiles)};
     const Shape& root_shape = root.shape();
     if (root_shape.IsTuple()) {
       for (int64_t i = 0, e = root_shape.tuple_shapes().size(); i < e; ++i) {
@@ -855,7 +855,7 @@ std::unique_ptr<TilingSpace> TilingSpace::Clone(
           cloned->dimensions_[dim_tile.size.GetValue() - num_dimensions()],
           dim_tile.upper_bound.GetValue()));
     }
-    cloned->tiled_roots_.push_back(Tile{*cloned, std::move(dim_tiles)});
+    cloned->tiled_roots_.push_back(OpTile{*cloned, std::move(dim_tiles)});
   }
 
   cloned->dim_vars_indexing_ = dim_vars_indexing_;
@@ -1125,4 +1125,4 @@ TilingSpace::GetCandidateTilings() const {
     return GetPowerOf2TileSizesInRange(dim.dimension_size);
   });
 }
-}  // namespace xla::gpu
+}  // namespace xla

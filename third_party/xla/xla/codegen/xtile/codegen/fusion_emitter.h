@@ -30,9 +30,9 @@ limitations under the License.
 #include "mlir/IR/OwningOpRef.h"
 #include "mlir/IR/Value.h"
 #include "xla/autotuning.pb.h"
-#include "xla/codegen/tiling/tiled_hlo.h"
 #include "xla/codegen/xtile/codegen/emitter_helpers.h"
 #include "xla/codegen/xtile/ir/xtile_ops.h"
+#include "xla/hlo/analysis/tiling/tiled_hlo.h"
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/stream_executor/device_description.h"
 
@@ -49,7 +49,7 @@ namespace xla::xtile {
 // is_cpu: Whether the target backend is CPU.
 absl::StatusOr<mlir::OwningOpRef<mlir::ModuleOp>> EmitXTileModule(
     absl::string_view fn_name, const HloFusionInstruction& fusion,
-    const ::xla::gpu::TiledHloComputation& tiled_computation,
+    const ::xla::TiledHloComputation& tiled_computation,
     mlir::MLIRContext& mlir_context, const CollectiveEntrySpec& collective_spec,
     const std::optional<stream_executor::GpuComputeCapability>& gpu_cc,
     int num_tiles_per_pid, bool is_cpu = false);
@@ -59,15 +59,15 @@ absl::StatusOr<mlir::OwningOpRef<mlir::ModuleOp>> EmitXTileModule(
 // A tuple-shaped root, such as a variadic reduce, returns one tensor per
 // result.
 absl::StatusOr<std::vector<TensorValue>> EmitTiledComputation(
-    EmitterContext& emitter_ctx, const ::xla::gpu::TiledHloRegion& region,
-    absl::Span<const ::xla::gpu::TiledHloInstruction* const> roots);
+    EmitterContext& emitter_ctx, const ::xla::TiledHloRegion& region,
+    absl::Span<const ::xla::TiledHloInstruction* const> roots);
 
 // Binds sequential dims whose tile covers the full dim to 0.
 // Example: reduce over dim 0 of f32[5,3] with tile size 5 -> binds dim 0 to 0.
 absl::StatusOr<std::vector<ScopedSequentialDimBinding>>
 EmitFullyTiledSequentialDimensions(
     mlir::ImplicitLocOpBuilder& b, EmitterContext& emitter_ctx,
-    const ::xla::gpu::TiledHloComputation& tiled_computation);
+    const ::xla::TiledHloComputation& tiled_computation);
 
 // Creates an XTile module and entry function, then lets `emit_body` fill it.
 // Example: EmitXTileModule passes a body that emits one generic schedule.

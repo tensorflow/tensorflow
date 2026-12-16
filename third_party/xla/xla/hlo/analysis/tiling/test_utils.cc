@@ -13,7 +13,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "xla/codegen/tiling/test_utils.h"
+#include "xla/hlo/analysis/tiling/test_utils.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -30,22 +30,22 @@ limitations under the License.
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
 #include "mlir/IR/MLIRContext.h"
-#include "xla/codegen/tiling/tile.h"
 #include "xla/hlo/analysis/symbolic_expr.h"
 #include "xla/hlo/analysis/symbolic_map.h"
+#include "xla/hlo/analysis/tiling/tile.h"
 #include "xla/index_util.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
 #include "xla/util.h"
 #include "xla/xla_data.pb.h"
 
-namespace xla::gpu {
+namespace xla {
 
 using ::llvm::SmallVector;
 using ::mlir::MLIRContext;
 
-Tile GetTestTile(const TilingSpace& tiling_space,
-                 absl::Span<const int64_t> shape) {
+OpTile GetTestTile(const TilingSpace& tiling_space,
+                   absl::Span<const int64_t> shape) {
   MLIRContext* mlir_context = tiling_space.mlir_context();
   CHECK(mlir_context != nullptr);
   int64_t rank = shape.size();
@@ -59,7 +59,7 @@ Tile GetTestTile(const TilingSpace& tiling_space,
                                 CreateSymbolicConstant(index + 1, mlir_context),
                                 CreateSymbolicConstant(dim, mlir_context)});
   }
-  return Tile{tiling_space, std::move(dim_tiles)};
+  return OpTile{tiling_space, std::move(dim_tiles)};
 }
 
 bool BumpCoordinates(absl::Span<const int64_t> limits,
@@ -75,10 +75,10 @@ bool BumpCoordinates(absl::Span<const int64_t> limits,
 }
 
 absl::StatusOr<std::vector<int64_t>> EvaluateAccessedIndexesForTile(
-    DimensionVector dim_values, const Tile& tile, const Shape& shape) {
+    DimensionVector dim_values, const OpTile& tile, const Shape& shape) {
   VLOG(2) << "EvaluateAccessedIndexesForTile, dim_values = "
           << absl::StrJoin(dim_values, ",");
-  Tile simplified_tile = tile;
+  OpTile simplified_tile = tile;
   simplified_tile.Simplify();
 
   size_t tile_rank = simplified_tile.dim_tiles().size();
@@ -133,8 +133,8 @@ absl::StatusOr<std::vector<int64_t>> EvaluateAccessedIndexesForTile(
   return accessed_indexes;
 }
 
-absl::Status VerifyTileEquivalence(const Tile& tile_a, const Shape& shape_a,
-                                   const Tile& tile_b, const Shape& shape_b,
+absl::Status VerifyTileEquivalence(const OpTile& tile_a, const Shape& shape_a,
+                                   const OpTile& tile_b, const Shape& shape_b,
                                    TilingSpace* tiling_space) {
   CHECK(!tiling_space->IsSymbolic());
   CHECK(tiling_space->num_parallel_dimensions() ==
@@ -190,4 +190,4 @@ absl::Status VerifyTileEquivalence(const Tile& tile_a, const Shape& shape_a,
   return absl::OkStatus();
 }
 
-}  // namespace xla::gpu
+}  // namespace xla

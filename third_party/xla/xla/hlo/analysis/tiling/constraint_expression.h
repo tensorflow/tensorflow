@@ -13,8 +13,8 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#ifndef XLA_CODEGEN_TILING_CONSTRAINT_EXPRESSION_H_
-#define XLA_CODEGEN_TILING_CONSTRAINT_EXPRESSION_H_
+#ifndef XLA_HLO_ANALYSIS_TILING_CONSTRAINT_EXPRESSION_H_
+#define XLA_HLO_ANALYSIS_TILING_CONSTRAINT_EXPRESSION_H_
 
 #include <cstddef>
 #include <cstdint>
@@ -210,4 +210,4 @@ inline ConstraintExpression operator||(
 
 }  // namespace xla
 
-#endif  // XLA_CODEGEN_TILING_CONSTRAINT_EXPRESSION_H_
+#endif  // XLA_HLO_ANALYSIS_TILING_CONSTRAINT_EXPRESSION_H_

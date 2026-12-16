@@ -39,14 +39,14 @@ limitations under the License.
 #include "xla/backends/gpu/codegen/fusions.h"
 #include "xla/backends/gpu/hlo/analysis/gpu_fusible.h"
 #include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
-#include "xla/codegen/tiling/tile.h"
-#include "xla/codegen/tiling/tiled_hlo.h"
-#include "xla/codegen/tiling/tiling_space.h"
 #include "xla/hlo/analysis/indexing_analysis.h"
 #include "xla/hlo/analysis/indexing_map.h"
 #include "xla/hlo/analysis/interval.h"
 #include "xla/hlo/analysis/symbolic_expr.h"
 #include "xla/hlo/analysis/symbolic_map.h"
+#include "xla/hlo/analysis/tiling/tile.h"
+#include "xla/hlo/analysis/tiling/tiled_hlo.h"
+#include "xla/hlo/analysis/tiling/tiling_space.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/layout.h"
@@ -116,7 +116,7 @@ bool IsReadCoalescedHeuristic(HloFusionAnalysis::EmitterFusionKind fusion_kind,
 double BandwidthUtilizationRateHeuristicForTiledMemoryAccess(
     const TiledHloInstruction& hbm_access_instr,
     const se::DeviceDescription& device_info, int64_t output_index) {
-  const Tile& tile = hbm_access_instr.tile(output_index);
+  const OpTile& tile = hbm_access_instr.tile(output_index);
   const Shape& shape = GetFirstShape(hbm_access_instr.hlo(), output_index);
 
   absl::StatusOr<llvm::SmallVector<int64_t>> tile_sizes =

@@ -13,8 +13,8 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#ifndef XLA_CODEGEN_TILING_RESHAPE_ANALYSIS_H_
-#define XLA_CODEGEN_TILING_RESHAPE_ANALYSIS_H_
+#ifndef XLA_HLO_ANALYSIS_TILING_RESHAPE_ANALYSIS_H_
+#define XLA_HLO_ANALYSIS_TILING_RESHAPE_ANALYSIS_H_
 
 #include <cstdint>
 #include <string>
@@ -26,13 +26,13 @@ limitations under the License.
 #include "absl/types/span.h"
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/SmallVector.h"
-#include "xla/codegen/tiling/tile.h"
-#include "xla/codegen/tiling/tiling_space.h"
 #include "xla/hlo/analysis/interval.h"
 #include "xla/hlo/analysis/symbolic_expr.h"
+#include "xla/hlo/analysis/tiling/tile.h"
+#include "xla/hlo/analysis/tiling/tiling_space.h"
 #include "xla/shape.h"
 
-namespace xla::gpu {
+namespace xla {
 
 // Categorizes a "minimal" reshape.
 enum class MinimalReshapeCategory {
@@ -239,14 +239,6 @@ absl::Status VerifyReshapeContiguity(absl::Span<const int64_t> source_dims,
                                      absl::Span<const int64_t> target_dims,
                                      absl::Span<const DimTile> target_tiles);
 
-}  // namespace xla::gpu
-
-namespace xla {
-using ::xla::gpu::DimensionRange;
-using ::xla::gpu::GetMinimalReshapes;
-using ::xla::gpu::MinimalReshape;
-using ::xla::gpu::MinimalReshapeCategory;
-using ::xla::gpu::PositionsOfNonTrivialDims;
 }  // namespace xla
 
-#endif  // XLA_CODEGEN_TILING_RESHAPE_ANALYSIS_H_
+#endif  // XLA_HLO_ANALYSIS_TILING_RESHAPE_ANALYSIS_H_

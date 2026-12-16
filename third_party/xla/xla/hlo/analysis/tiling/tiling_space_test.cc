@@ -13,7 +13,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "xla/codegen/tiling/tiling_space.h"
+#include "xla/hlo/analysis/tiling/tiling_space.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -32,13 +32,13 @@ limitations under the License.
 #include "absl/strings/substitute.h"
 #include "llvm/ADT/SmallVector.h"
 #include "mlir/IR/MLIRContext.h"
-#include "xla/codegen/tiling/constraint_expression.h"
-#include "xla/codegen/tiling/tile.h"
 #include "xla/hlo/analysis/indexing_test_utils.h"
 #include "xla/hlo/analysis/interval.h"
 #include "xla/hlo/analysis/symbolic_expr.h"
 #include "xla/hlo/analysis/symbolic_map.h"
 #include "xla/hlo/analysis/symbolic_map_serialization.h"
+#include "xla/hlo/analysis/tiling/constraint_expression.h"
+#include "xla/hlo/analysis/tiling/tile.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/testlib/filecheck.h"
@@ -47,7 +47,7 @@ limitations under the License.
 #include "xla/hlo/utils/hlo_traversal.h"
 #include "xla/xla.pb.h"
 
-namespace xla::gpu {
+namespace xla {
 namespace {
 
 using ::absl_testing::IsOkAndHolds;
@@ -2243,4 +2243,4 @@ TEST_F(TilingSpaceTest,
   EXPECT_THAT(candidate_tilings, Not(Contains(ElementsAre(2, 4, 8, 2))));
 }
 }  // namespace
-}  // namespace xla::gpu
+}  // namespace xla

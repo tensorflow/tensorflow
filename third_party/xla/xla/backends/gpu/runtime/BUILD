@@ -4732,7 +4732,7 @@ cc_library(
         "//xla/backends/gpu/core:launch_dimensions",
         "//xla/backends/gpu/hlo/analysis/cost_model:triton_emitter_constraints",
         "//xla/backends/gpu/hlo/transforms/collectives:collective_ops_utils",
-        "//xla/codegen/tiling:tiling_util",
+        "//xla/hlo/analysis/tiling:tiling_util",
         "//xla/hlo/ir:hlo",
         "//xla/service:device_assignment",
         "//xla/service:gpu_topology",

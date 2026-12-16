@@ -58,11 +58,6 @@ limitations under the License.
 #include "mlir/Support/LLVM.h"
 #include "stablehlo/dialect/StablehloOps.h"
 #include "xla/codegen/emitters/elemental_hlo_to_mlir.h"
-#include "xla/codegen/tiling/reshape_analysis.h"
-#include "xla/codegen/tiling/tile.h"
-#include "xla/codegen/tiling/tiled_hlo.h"
-#include "xla/codegen/tiling/tiling_space.h"
-#include "xla/codegen/tiling/tiling_util.h"
 #include "xla/codegen/xtile/ir/xtile_attrs.h"
 #include "xla/codegen/xtile/ir/xtile_ops.h"
 #include "xla/comparison_util.h"
@@ -70,6 +65,11 @@ limitations under the License.
 #include "xla/hlo/analysis/interval.h"
 #include "xla/hlo/analysis/symbolic_expr.h"
 #include "xla/hlo/analysis/symbolic_map.h"
+#include "xla/hlo/analysis/tiling/reshape_analysis.h"
+#include "xla/hlo/analysis/tiling/tile.h"
+#include "xla/hlo/analysis/tiling/tiled_hlo.h"
+#include "xla/hlo/analysis/tiling/tiling_space.h"
+#include "xla/hlo/analysis/tiling/tiling_util.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
@@ -101,7 +101,6 @@ using ::stream_executor::GpuComputeCapability;
 
 namespace ma = ::mlir::arith;
 namespace mh = ::mlir::mhlo;
-namespace gpu = ::xla::gpu;
 namespace mm = ::mlir::math;
 
 namespace {
@@ -458,7 +457,7 @@ absl::StatusOr<SmallVector<Value>> EmitterContext::EvaluateTilingParameters(
   // Then plug in pid, sequential and runtime values.
 
   MLIRContext* mlir_context = tiled_computation_.GetMLIRContext();
-  const gpu::TilingSpace& tiling_space = tiled_computation_.tiling_space();
+  const TilingSpace& tiling_space = tiled_computation_.tiling_space();
   int64_t num_dimensions = tiling_space.num_dimensions();
   int64_t num_parallel_dimensions = tiling_space.num_parallel_dimensions();
   // Get all dimension and symbol IDs from all of the expressions and
@@ -503,14 +502,14 @@ absl::StatusOr<SmallVector<Value>> EmitterContext::EvaluateTilingParameters(
                                              default_replacement);
   for (const int64_t dim : dim_ids) {
     switch (tiling_space.dimensions()[dim].type) {
-      case gpu::TilingSpace::DimensionSemantics::kParallel:
-      case gpu::TilingSpace::DimensionSemantics::kReplica:
+      case TilingSpace::DimensionSemantics::kParallel:
+      case TilingSpace::DimensionSemantics::kReplica:
         dim_replacements[dim] = schedule_.GetPidExpr(dim);
         break;
-      case gpu::TilingSpace::DimensionSemantics::kSequential: {
+      case TilingSpace::DimensionSemantics::kSequential: {
         dim_replacements[dim] =
             CreateSymbolExpr(symbol_count++, dim_values.size(), mlir_context);
-        auto [value, range] = GetSequentialDimValue(gpu::TiledDimId(dim));
+        auto [value, range] = GetSequentialDimValue(TiledDimId(dim));
         symbol_values.push_back(value);
         symbol_variables.push_back(IndexingMap::Variable{
             range, absl::StrCat("k_", dim - num_parallel_dimensions)});
@@ -984,11 +983,10 @@ Value Bitcast(mlir::ImplicitLocOpBuilder& b, Value value, Type type) {
 }
 
 /*static */ absl::StatusOr<TileInfo> TileInfo::Construct(
-    EmitterContext& emitter_ctx, const gpu::TiledHloInstruction& tiled_hlo,
+    EmitterContext& emitter_ctx, const TiledHloInstruction& tiled_hlo,
     int64_t output_index) {
-  const Shape& logical_shape =
-      gpu::GetFirstShape(tiled_hlo.hlo(), output_index);
-  const gpu::Tile& tile = tiled_hlo.tile(output_index);
+  const Shape& logical_shape = GetFirstShape(tiled_hlo.hlo(), output_index);
+  const OpTile& tile = tiled_hlo.tile(output_index);
   ABSL_ASSIGN_OR_RETURN(SmallVector<int64_t> logical_tile_strides,
                    tile.GetStaticTileStrides());
   ABSL_ASSIGN_OR_RETURN(SmallVector<int64_t> storage_tile_strides,
@@ -1213,17 +1211,15 @@ absl::StatusOr<Type> GetMlirType(
 }
 
 std::optional<RootPeerBufferInfo> GetRootPeerBufferInfo(
-    const gpu::TilingSpace& tiling_space, const HloInstruction& root_hlo) {
+    const TilingSpace& tiling_space, const HloInstruction& root_hlo) {
   for (int64_t dim = 0;
-       dim <
-       static_cast<int64_t>(gpu::GetFirstShape(&root_hlo).dimensions().size());
+       dim < static_cast<int64_t>(GetFirstShape(&root_hlo).dimensions().size());
        ++dim) {
-    const gpu::TilingSpace::DimensionInfo& dim_info =
+    const TilingSpace::DimensionInfo& dim_info =
         tiling_space.GetDimensionInfo(root_hlo, dim);
     if (dim_info.peer_dim.has_value() &&
-        dim_info.peer_dim->mode ==
-            gpu::TilingSpace::PeerIndexing::kPerPeerBuffer) {
-      gpu::TiledDimId replica_dim_id = dim_info.peer_dim->dim_id;
+        dim_info.peer_dim->mode == TilingSpace::PeerIndexing::kPerPeerBuffer) {
+      TiledDimId replica_dim_id = dim_info.peer_dim->dim_id;
       return RootPeerBufferInfo{
           dim, replica_dim_id,
           tiling_space.dimensions()[replica_dim_id.value()].dimension_size};
@@ -1295,7 +1291,7 @@ absl::StatusOr<TensorValue> EmitTiledBroadcastedReshape(
   SmallVector<int64_t> padded_output_tile_sizes =
       GetPaddedTileSizes(output_tile_sizes);
   SmallVector<int64_t> dim_positions =
-      gpu::PositionsOfNonTrivialDims(output_shape.dimensions());
+      PositionsOfNonTrivialDims(output_shape.dimensions());
   // If all output dimensions are non-trivial, no broadcast expansion is needed.
   if (dim_positions.size() == padded_output_tile_sizes.size()) {
     return EmitTiledReshape(b, padded_output_tile_sizes, input);

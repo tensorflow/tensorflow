@@ -13,7 +13,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "xla/codegen/tiling/tile.h"
+#include "xla/hlo/analysis/tiling/tile.h"
 
 #include <cstdint>
 #include <memory>
@@ -25,17 +25,17 @@ limitations under the License.
 #include "absl/strings/str_cat.h"
 #include "llvm/ADT/DenseMap.h"
 #include "mlir/IR/MLIRContext.h"
-#include "xla/codegen/tiling/tiling_space.h"
 #include "xla/hlo/analysis/indexing_test_utils.h"
 #include "xla/hlo/analysis/interval.h"
 #include "xla/hlo/analysis/symbolic_expr.h"
 #include "xla/hlo/analysis/symbolic_map.h"
+#include "xla/hlo/analysis/tiling/tiling_space.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
 #include "xla/hlo/testlib/verified_hlo_module.h"
 #include "xla/hlo/utils/hlo_traversal.h"
 
-namespace xla::gpu {
+namespace xla {
 namespace {
 
 class TileTest : public HloHardwareIndependentTestBase {
@@ -70,9 +70,9 @@ TEST_F(TileTest, StringFormat) {
   auto c16 = CreateSymbolicConstant(16, &mlir_context_);
   auto c32 = CreateSymbolicConstant(32, &mlir_context_);
 
-  Tile tile{*tiling_space,
-            {DimTile{tid0 * ts0, ts0, c1, c16},
-             DimTile{rt + tid1 * ts1, ts1, c1, c32}}};
+  OpTile tile{*tiling_space,
+              {DimTile{tid0 * ts0, ts0, c1, c16},
+               DimTile{rt + tid1 * ts1, ts1, c1, c32}}};
 
   EXPECT_THAT(tile.ToString(), MatchIndexingString(R"(
     (tid_0, tid_1){rt_0} ->
@@ -107,11 +107,11 @@ TEST_F(TileTest, CloneWithNewTilingSpaceWorksCorrectly) {
   auto c1 = CreateSymbolicConstant(1, &mlir_context_);
   auto c16 = CreateSymbolicConstant(16, &mlir_context_);
 
-  Tile tile{*space1, {DimTile{c0, c8, c1, c16}}};
+  OpTile tile{*space1, {DimTile{c0, c8, c1, c16}}};
   tile.AddConstraint(CreateDimExpr(0, &mlir_context_), Interval{0, 10});
   EXPECT_EQ(&tile.tiling_space(), space1.get());
 
-  Tile cloned_tile = tile.CloneWithNewTilingSpace(*space2);
+  OpTile cloned_tile = tile.CloneWithNewTilingSpace(*space2);
   EXPECT_EQ(&cloned_tile.tiling_space(), space2.get());
   EXPECT_EQ(cloned_tile.dim_tiles(), tile.dim_tiles());
   EXPECT_EQ(cloned_tile.replica_ids(), tile.replica_ids());
@@ -127,7 +127,7 @@ TEST_F(TileTest, ConstraintsAreUsedInEqualityAndHash) {
   auto c1 = CreateSymbolicConstant(1, &mlir_context_);
   auto c16 = CreateSymbolicConstant(16, &mlir_context_);
 
-  Tile tile{*space, {DimTile{c0, c8, c1, c16}}};
+  OpTile tile{*space, {DimTile{c0, c8, c1, c16}}};
   EXPECT_EQ(tile.num_constraints(), 0);
   EXPECT_TRUE(tile.constraints().empty());
 
@@ -143,21 +143,21 @@ TEST_F(TileTest, ConstraintsAreUsedInEqualityAndHash) {
   EXPECT_EQ(tile.constraints()[0].second, (Interval{5, 10}));
 
   // CloneWithNewDims preserves constraints.
-  Tile cloned = tile.CloneWithNewDims({DimTile{c0, c8, c1, c16}});
+  OpTile cloned = tile.CloneWithNewDims({DimTile{c0, c8, c1, c16}});
   EXPECT_EQ(cloned.num_constraints(), 1);
   EXPECT_EQ(cloned.constraints()[0], tile.constraints()[0]);
 
   // Constraints are taken into account for equality and hash.
-  Tile unconstrained_tile{*space, {DimTile{c0, c8, c1, c16}}};
+  OpTile unconstrained_tile{*space, {DimTile{c0, c8, c1, c16}}};
   EXPECT_NE(tile, unconstrained_tile);
   EXPECT_NE(absl::HashOf(tile), absl::HashOf(unconstrained_tile));
 
-  Tile same_constrained_tile{*space, {DimTile{c0, c8, c1, c16}}};
+  OpTile same_constrained_tile{*space, {DimTile{c0, c8, c1, c16}}};
   same_constrained_tile.AddConstraint(tid0, Interval{5, 10});
   EXPECT_EQ(tile, same_constrained_tile);
   EXPECT_EQ(absl::HashOf(tile), absl::HashOf(same_constrained_tile));
 
-  Tile different_constrained_tile{*space, {DimTile{c0, c8, c1, c16}}};
+  OpTile different_constrained_tile{*space, {DimTile{c0, c8, c1, c16}}};
   different_constrained_tile.AddConstraint(tid0, Interval{0, 5});
   EXPECT_NE(tile, different_constrained_tile);
   EXPECT_NE(absl::HashOf(tile), absl::HashOf(different_constrained_tile));
@@ -172,7 +172,7 @@ TEST_F(TileTest, ReplaceWithConstraints) {
   auto c16 = CreateSymbolicConstant(16, &mlir_context_);
   auto c10 = CreateSymbolicConstant(10, &mlir_context_);
 
-  Tile tile{*space, {DimTile{tid0 * ts0, ts0, c1, c16}}};
+  OpTile tile{*space, {DimTile{tid0 * ts0, ts0, c1, c16}}};
   tile.AddConstraint(tid0 * ts0, Interval{0, 9});
 
   llvm::DenseMap<SymbolicExpr, SymbolicExpr> map;
@@ -197,7 +197,7 @@ TEST_F(TileTest, DependsOnVariablesIncludesConstraints) {
   auto c16 = CreateSymbolicConstant(16, &mlir_context_);
 
   // Variable IDs: tid_0 = 0, tid_1 = 1, ts_0 = 2, ts_1 = 3, rt_0 = 4.
-  Tile tile{*space, {DimTile{tid0 * ts0, ts0, c1, c16}}};
+  OpTile tile{*space, {DimTile{tid0 * ts0, ts0, c1, c16}}};
   EXPECT_FALSE(tile.DependsOnVariables({}));
   EXPECT_TRUE(tile.DependsOnVariables({0}));
   EXPECT_TRUE(tile.DependsOnVariables({2}));
@@ -220,7 +220,7 @@ TEST_F(TileTest, ToStringWithMultipleConstraints) {
   auto c1 = CreateSymbolicConstant(1, &mlir_context_);
   auto c16 = CreateSymbolicConstant(16, &mlir_context_);
 
-  Tile tile{*space, {DimTile{c0, c8, c1, c16}}};
+  OpTile tile{*space, {DimTile{c0, c8, c1, c16}}};
   tile.AddConstraint(tid0, Interval{0, 5});
   tile.AddConstraint(tid1, Interval{0, 10});
 
@@ -275,13 +275,13 @@ TEST_F(TileTest, SimplifyCanonicalizesStrideForSizeOne) {
 
   // Tile::Simplify normalizes both positive constant and symbolic strides to 1
   // when size == 1, and preserves stride when size > 1 or size is symbolic.
-  Tile tile{*space,
-            {
-                DimTile{c0, c1, c4, c16},
-                DimTile{c0, c1, ts0, c16},
-                DimTile{c0, c2, c4, c16},
-                DimTile{c0, ts0, c4, c16},
-            }};
+  OpTile tile{*space,
+              {
+                  DimTile{c0, c1, c4, c16},
+                  DimTile{c0, c1, ts0, c16},
+                  DimTile{c0, c2, c4, c16},
+                  DimTile{c0, ts0, c4, c16},
+              }};
   tile.Simplify();
   EXPECT_EQ(tile.dim_tiles()[0].stride, c1);
   EXPECT_EQ(tile.dim_tiles()[1].stride, c1);
@@ -316,7 +316,7 @@ TEST_F(TileTest, SimplifyCanonicalizesStrideForSizeOneWhenDomainIsEmpty) {
   // `SimplifyExpressions` returns `is_known_empty == true` and leaves
   // expressions unsimplified. Stride must still be canonicalized to 1 for
   // size-1 tiles.
-  Tile tile{*space, {DimTile{tid0 * c2, c1, c4, c16}}};
+  OpTile tile{*space, {DimTile{tid0 * c2, c1, c4, c16}}};
   tile.AddConstraint(tid0, Interval{10, 20});
   ASSERT_TRUE(space->SimplifyExpressions({tid0 * c2}, tile.constraints())
                   .is_known_empty);
@@ -329,4 +329,4 @@ TEST_F(TileTest, SimplifyCanonicalizesStrideForSizeOneWhenDomainIsEmpty) {
 }
 
 }  // namespace
-}  // namespace xla::gpu
+}  // namespace xla

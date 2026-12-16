@@ -29,9 +29,9 @@ limitations under the License.
 #include "absl/types/span.h"
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/SmallVector.h"
-#include "xla/codegen/tiling/tiling_space.h"
 #include "xla/codegen/xtile/block_level_parameters.h"
 #include "xla/codegen/xtile/xtile_config.pb.h"
+#include "xla/hlo/analysis/tiling/tiling_space.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/status_macros.h"
@@ -42,10 +42,10 @@ namespace xla::xtile {
 namespace {
 
 using ::xla::xtile::BlockLevelParameters;
-using DimensionSemantics = ::xla::gpu::TilingSpace::DimensionSemantics;
+using DimensionSemantics = ::xla::TilingSpace::DimensionSemantics;
 
 absl::StatusOr<llvm::SmallVector<int64_t>> GetParallelTileSizes(
-    const ::xla::gpu::TilingSpace& tiling_space,
+    const ::xla::TilingSpace& tiling_space,
     const BlockLevelParameters& block_level_parameters,
     bool enable_same_shape_multi_output_fusion) {
   TF_RET_CHECK(!block_level_parameters.output_tile_sizes.empty())
@@ -101,7 +101,7 @@ absl::StatusOr<llvm::SmallVector<int64_t>> GetParallelTileSizes(
 }  // namespace
 
 absl::StatusOr<llvm::SmallVector<int64_t>> GetTilingSpaceConcreteSizes(
-    const ::xla::gpu::TilingSpace& tiling_space,
+    const ::xla::TilingSpace& tiling_space,
     const BlockLevelParameters& block_level_parameters,
     bool enable_same_shape_multi_output_fusion) {
   ABSL_ASSIGN_OR_RETURN(llvm::SmallVector<int64_t> parallel_tile_sizes,
@@ -130,8 +130,7 @@ absl::StatusOr<llvm::SmallVector<int64_t>> GetTilingSpaceConcreteSizes(
   tile_sizes.reserve(tiling_space.dimensions().size());
   int parallel_dim_count = 0;
   int sequential_dim_count = 0;
-  for (const xla::gpu::TilingSpace::DimensionInfo& dim :
-       tiling_space.dimensions()) {
+  for (const xla::TilingSpace::DimensionInfo& dim : tiling_space.dimensions()) {
     switch (dim.type) {
       case DimensionSemantics::kParallel:
         tile_sizes.push_back(parallel_tile_sizes[parallel_dim_count]);
@@ -162,8 +161,7 @@ absl::StatusOr<llvm::SmallVector<int64_t>> GetTilingSpaceConcreteSizes(
           // dimension at index 0.
           int64_t config_dim_idx = 0;
           if (dim.hlo->opcode() != HloOpcode::kScan) {
-            int64_t output_rank =
-                gpu::GetFirstShape(dim.hlo).dimensions().size();
+            int64_t output_rank = GetFirstShape(dim.hlo).dimensions().size();
             config_dim_idx = dim.dim_position - output_rank;
           }
           if (config_dim_idx < 0 || config_dim_idx >= config.sizes_size()) {

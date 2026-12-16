@@ -35,10 +35,6 @@ limitations under the License.
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "mlir/IR/MLIRContext.h"
-#include "xla/codegen/tiling/tile.h"
-#include "xla/codegen/tiling/tiled_hlo.h"
-#include "xla/codegen/tiling/tiling_space.h"
-#include "xla/codegen/tiling/tiling_util.h"
 #include "xla/codegen/xtile/block_level_parameters.h"
 #include "xla/codegen/xtile/ir/xtile_attrs.h"
 #include "xla/codegen/xtile/peer_ops.h"
@@ -48,6 +44,10 @@ limitations under the License.
 #include "xla/hlo/analysis/indexing_map.h"
 #include "xla/hlo/analysis/symbolic_expr.h"
 #include "xla/hlo/analysis/symbolic_map.h"
+#include "xla/hlo/analysis/tiling/tile.h"
+#include "xla/hlo/analysis/tiling/tiled_hlo.h"
+#include "xla/hlo/analysis/tiling/tiling_space.h"
+#include "xla/hlo/analysis/tiling/tiling_util.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
@@ -228,13 +228,13 @@ absl::StatusOr<bool> ReducesAllToAllPeerDim(
 // Example: tile {16, 16} on f32[256,128] -> 16x16 tiles of `root` and of
 // everything it reads; reduce-scatter on 4 GPUs reading f32[4,64] -> loop
 // reduces 4 rows one at a time.
-absl::StatusOr<gpu::TiledHloComputation> TilePeerSubgraph(
+absl::StatusOr<TiledHloComputation> TilePeerSubgraph(
     const HloInstruction* root, absl::Span<const HloInstruction* const> bounds,
     absl::Span<const int64_t> tile, mlir::MLIRContext* mlir_context) {
   std::unique_ptr<HloFusionAdaptor> adaptor =
       HloFusionAdaptor::ForSubgraph({root}, bounds);
-  ABSL_ASSIGN_OR_RETURN(std::unique_ptr<gpu::TilingSpace> space,
-                   gpu::TilingSpace::Create(*adaptor, mlir_context));
+  ABSL_ASSIGN_OR_RETURN(std::unique_ptr<TilingSpace> space,
+                   TilingSpace::Create(*adaptor, mlir_context));
   BlockLevelParameters params;
   params.output_tile_sizes.emplace_back(tile.begin(), tile.end());
   ABSL_ASSIGN_OR_RETURN(
@@ -242,11 +242,11 @@ absl::StatusOr<gpu::TiledHloComputation> TilePeerSubgraph(
       GetTilingSpaceConcreteSizes(
           *space, params, /*enable_same_shape_multi_output_fusion=*/false));
   size_t idx = 0;
-  for (const gpu::TilingSpace::DimensionInfo& dim : space->dimensions()) {
-    if (dim.type == gpu::TilingSpace::DimensionSemantics::kReplica) {
+  for (const TilingSpace::DimensionInfo& dim : space->dimensions()) {
+    if (dim.type == TilingSpace::DimensionSemantics::kReplica) {
       continue;
     }
-    if (dim.type == gpu::TilingSpace::DimensionSemantics::kSequential &&
+    if (dim.type == TilingSpace::DimensionSemantics::kSequential &&
         dim.hlo->opcode() == HloOpcode::kReduce) {
       const auto* reduce = Cast<HloReduceInstruction>(dim.hlo);
       const int64_t out_rank = GetOutputShape(dim.hlo, 0).dimensions().size();
@@ -266,8 +266,8 @@ absl::StatusOr<gpu::TiledHloComputation> TilePeerSubgraph(
   // GetCheckedPaddedTileSizes.
   sizes = GetPaddedTileSizes(sizes);
   ABSL_RETURN_IF_ERROR(space->AssignTileSizes(sizes));
-  ABSL_ASSIGN_OR_RETURN(gpu::TiledHloComputation tiled,
-                   gpu::TiledHloComputation::Tile(*adaptor, std::move(space)));
+  ABSL_ASSIGN_OR_RETURN(TiledHloComputation tiled,
+                   TiledHloComputation::Tile(*adaptor, std::move(space)));
   tiled.Simplify();
   tiled.SortInstructionsPostOrder();
   return tiled;
@@ -275,16 +275,16 @@ absl::StatusOr<gpu::TiledHloComputation> TilePeerSubgraph(
 
 using LeafInstMap =
     llvm::DenseMap<const HloInstruction*,
-                   llvm::SmallVector<const gpu::TiledHloInstruction*, 1>>;
+                   llvm::SmallVector<const TiledHloInstruction*, 1>>;
 
-void CollectBoundaryLeaves(const gpu::TiledHloRegion& region,
+void CollectBoundaryLeaves(const TiledHloRegion& region,
                            absl::Span<const HloInstruction* const> boundaries,
                            LeafInstMap& leaves) {
-  for (const gpu::TiledHloInstruction* ti : region.instructions()) {
+  for (const TiledHloInstruction* ti : region.instructions()) {
     if (absl::c_linear_search(boundaries, ti->hlo())) {
       leaves[ti->hlo()].push_back(ti);
     }
-    for (const gpu::TiledHloRegion& sub : ti->hlo_regions()) {
+    for (const TiledHloRegion& sub : ti->hlo_regions()) {
       CollectBoundaryLeaves(sub, boundaries, leaves);
     }
   }
@@ -295,9 +295,10 @@ void CollectBoundaryLeaves(const gpu::TiledHloRegion& region,
 // x = f32[2,128,128]. Rows 0-127 come from GPU 0 and rows 128-255 from GPU
 // 1, so tile row t reads GPU t / 8 -> returns dim 0.
 //  - Returns nullopt if no dim lines up like that.
-std::optional<int64_t> MatchLoadPeerDim(
-    const gpu::TiledHloInstruction& tiled_load, const Shape& root_shape,
-    absl::Span<const int64_t> root_tile, int32_t world_size) {
+std::optional<int64_t> MatchLoadPeerDim(const TiledHloInstruction& tiled_load,
+                                        const Shape& root_shape,
+                                        absl::Span<const int64_t> root_tile,
+                                        int32_t world_size) {
   const SymbolicExpr offset0 = tiled_load.tile().dim_tiles()[0].offset;
   llvm::DenseSet<VariableID> vars;
   offset0.GetUsedVariables(vars);
@@ -342,7 +343,7 @@ void ClassifyIncomingEdges(const PeerOpGraph& graph, int32_t id,
   bool all_edges_match = true;
   for (size_t e : graph.incoming_edges[id]) {
     std::optional<int64_t> edge_peer_dim;
-    for (const gpu::TiledHloInstruction* tl : tiling.edge_tiled_loads[e]) {
+    for (const TiledHloInstruction* tl : tiling.edge_tiled_loads[e]) {
       std::optional<int64_t> load_peer_dim =
           MatchLoadPeerDim(*tl, shape, tnode.tile_sizes, graph.world_size);
       if (!load_peer_dim.has_value() ||
@@ -453,9 +454,9 @@ absl::StatusOr<PeerOpTiling> TilePeerOpGraph(
   }
 
   std::vector<std::vector<int64_t>> node_tile_sizes(graph.nodes.size());
-  std::vector<std::optional<gpu::TiledHloComputation>> node_tiled(
+  std::vector<std::optional<TiledHloComputation>> node_tiled(
       graph.nodes.size());
-  std::vector<llvm::SmallVector<const gpu::TiledHloInstruction*, 1>>
+  std::vector<llvm::SmallVector<const TiledHloInstruction*, 1>>
       edge_tiled_loads(graph.edges.size());
   for (size_t i = 0; i < graph.output_node_ids.size(); ++i) {
     node_tile_sizes[graph.output_node_ids[i]] = output_tile_sizes[i];
@@ -514,7 +515,7 @@ absl::StatusOr<PeerOpTiling> TilePeerOpGraph(
         return absl::InvalidArgumentError(
             absl::StrCat("Missing tiled leaf ", exchange->name()));
       }
-      for (const gpu::TiledHloInstruction* ti : it->second) {
+      for (const TiledHloInstruction* ti : it->second) {
         ABSL_ASSIGN_OR_RETURN(llvm::SmallVector<int64_t> ts,
                          ti->tile().GetStaticTileSizes());
         if (from_tile.empty()) {

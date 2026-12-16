@@ -13,7 +13,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "xla/codegen/tiling/scheduling.h"
+#include "xla/hlo/analysis/tiling/scheduling.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -41,12 +41,12 @@ limitations under the License.
 #include "llvm/ADT/Sequence.h"
 #include "llvm/ADT/SmallVector.h"
 #include "mlir/IR/MLIRContext.h"
-#include "xla/codegen/tiling/tile.h"
-#include "xla/codegen/tiling/tiled_hlo.h"
-#include "xla/codegen/tiling/tiling_space.h"
 #include "xla/hlo/analysis/indexing_analysis.h"
 #include "xla/hlo/analysis/symbolic_expr.h"
 #include "xla/hlo/analysis/symbolic_map.h"
+#include "xla/hlo/analysis/tiling/tile.h"
+#include "xla/hlo/analysis/tiling/tiled_hlo.h"
+#include "xla/hlo/analysis/tiling/tiling_space.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
@@ -58,7 +58,7 @@ limitations under the License.
 #include "xla/util.h"
 #include "xla/xla_data.pb.h"
 
-namespace xla::gpu {
+namespace xla {
 
 namespace {
 
@@ -346,7 +346,7 @@ absl::StatusOr<IndexWiseVariadicInfo> BuildIndexWiseVariadicInfo(
     const HloInstruction& hlo = *instruction->hlo();
     for (const auto& [output_index, operand] :
          llvm::enumerate(instruction->operands())) {
-      const Tile& tile = operand->tile();
+      const OpTile& tile = operand->tile();
       if (tile.num_replica_ids() == 0) {
         // The output tile is not associated with a single peer; nothing to
         // factor out of its tile ids.
@@ -860,4 +860,4 @@ absl::StatusOr<Schedule> GetScheduleForNumPids(
   return schedule;
 }
 
-}  // namespace xla::gpu
+}  // namespace xla

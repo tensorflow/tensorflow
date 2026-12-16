@@ -13,8 +13,8 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#ifndef XLA_CODEGEN_TILING_TILING_SPACE_H_
-#define XLA_CODEGEN_TILING_TILING_SPACE_H_
+#ifndef XLA_HLO_ANALYSIS_TILING_TILING_SPACE_H_
+#define XLA_HLO_ANALYSIS_TILING_TILING_SPACE_H_
 
 #include <cstdint>
 #include <deque>
@@ -33,16 +33,16 @@ limitations under the License.
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallVector.h"
 #include "mlir/IR/MLIRContext.h"
-#include "xla/codegen/tiling/constraint_expression.h"
-#include "xla/codegen/tiling/tile.h"
 #include "xla/hlo/analysis/indexing_map.h"
 #include "xla/hlo/analysis/interval.h"
 #include "xla/hlo/analysis/symbolic_expr.h"
+#include "xla/hlo/analysis/tiling/constraint_expression.h"
+#include "xla/hlo/analysis/tiling/tile.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/utils/hlo_traversal.h"
 #include "xla/shape.h"
 
-namespace xla::gpu {
+namespace xla {
 
 // Scan dimensions up to this size are covered by a single row-local tile
 // without a sequential loop; PriorityFusion relies on this invariant to fuse
@@ -233,7 +233,7 @@ class TilingSpace {
 
   mlir::MLIRContext* mlir_context() const { return mlir_context_; }
 
-  llvm::ArrayRef<Tile> tiled_roots() const { return tiled_roots_; }
+  llvm::ArrayRef<OpTile> tiled_roots() const { return tiled_roots_; }
 
   int64_t num_dimensions() const { return dimensions_.size(); }
   int64_t num_parallel_dimensions() const;
@@ -360,7 +360,7 @@ class TilingSpace {
   // Symbolic tiles for the fusion roots.
   // For tuple roots, there will be one tile per tuple element. Otherwise,
   // there will be only one symbolic tile.
-  llvm::SmallVector<Tile, 2> tiled_roots_;
+  llvm::SmallVector<OpTile, 2> tiled_roots_;
 
   // Conjunction of independent `ConstraintExpression`s for tile sizes.
   // Storing a conjunction of `ConstraintExpression`s avoids the exponential
@@ -426,16 +426,6 @@ absl::StatusOr<std::vector<int64_t>> GetPowerOf2TileSizesInRange(
     int64_t dim_size, int64_t min_tile_size = 1,
     int64_t max_tile_size = std::numeric_limits<int64_t>::max());
 
-}  // namespace xla::gpu
-
-namespace xla {
-using ::xla::gpu::GetFirstShape;
-using ::xla::gpu::GetPowerOf2TileSizesInRange;
-using ::xla::gpu::GetResultDimensionOffset;
-using ::xla::gpu::GetTileSizeReplacementMap;
-using ::xla::gpu::HasUniformOutputTiles;
-using ::xla::gpu::IsIndexWiseVariadic;
-using ::xla::gpu::TilingSpace;
 }  // namespace xla
 
-#endif  // XLA_CODEGEN_TILING_TILING_SPACE_H_
+#endif  // XLA_HLO_ANALYSIS_TILING_TILING_SPACE_H_

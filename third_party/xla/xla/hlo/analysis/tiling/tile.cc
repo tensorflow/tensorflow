@@ -13,7 +13,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "xla/codegen/tiling/tile.h"
+#include "xla/hlo/analysis/tiling/tile.h"
 
 #include <cstdint>
 #include <optional>
@@ -35,12 +35,12 @@ limitations under the License.
 #include "llvm/Support/raw_ostream.h"
 #include "mlir/IR/MLIRContext.h"
 #include "mlir/Support/LLVM.h"
-#include "xla/codegen/tiling/tiling_space.h"
 #include "xla/hlo/analysis/interval.h"
 #include "xla/hlo/analysis/symbolic_expr.h"
 #include "xla/hlo/analysis/symbolic_map.h"
+#include "xla/hlo/analysis/tiling/tiling_space.h"
 
-namespace xla::gpu {
+namespace xla {
 namespace {
 
 using ::llvm::ArrayRef;
@@ -119,9 +119,9 @@ std::string DimTile::ToString() const {
                       "], upper bound [", upper_bound.ToString(), "]");
 }
 
-Tile::Tile(const TilingSpace& tiling_space, ArrayRef<SymbolicExpr> offsets,
-           ArrayRef<SymbolicExpr> sizes, ArrayRef<SymbolicExpr> strides,
-           ArrayRef<SymbolicExpr> upper_bounds)
+OpTile::OpTile(const TilingSpace& tiling_space, ArrayRef<SymbolicExpr> offsets,
+               ArrayRef<SymbolicExpr> sizes, ArrayRef<SymbolicExpr> strides,
+               ArrayRef<SymbolicExpr> upper_bounds)
     : tiling_space_(&tiling_space) {
   dim_tiles_.reserve(offsets.size());
   for (auto [offset, size, stride, upper_bound] :
@@ -130,20 +130,20 @@ Tile::Tile(const TilingSpace& tiling_space, ArrayRef<SymbolicExpr> offsets,
   }
 }
 
-Tile::Tile(const TilingSpace& tiling_space,
-           llvm::SmallVector<DimTile> dim_tiles,
-           llvm::SmallVector<DimTile> replica_ids,
-           llvm::ArrayRef<std::pair<SymbolicExpr, Interval>> constraints)
+OpTile::OpTile(const TilingSpace& tiling_space,
+               llvm::SmallVector<DimTile> dim_tiles,
+               llvm::SmallVector<DimTile> replica_ids,
+               llvm::ArrayRef<std::pair<SymbolicExpr, Interval>> constraints)
     : tiling_space_(&tiling_space),
       dim_tiles_(std::move(dim_tiles)),
       replica_ids_(std::move(replica_ids)),
       constraints_(constraints.begin(), constraints.end()) {}
 
-MLIRContext* Tile::mlir_context() const {
+MLIRContext* OpTile::mlir_context() const {
   return tiling_space_->mlir_context();
 }
 
-std::string Tile::ToString(bool print_variables) const {
+std::string OpTile::ToString(bool print_variables) const {
   int64_t num_dimensions = tiling_space_->num_dimensions();
   auto tid_names = GetVarNames(num_dimensions, "tid_");
   auto ts_names = GetVarNames(num_dimensions, "ts_");
@@ -206,7 +206,7 @@ std::string Tile::ToString(bool print_variables) const {
   return ss.str();
 }
 
-SmallVector<SymbolicExpr> Tile::offsets(DimTileType type) const {
+SmallVector<SymbolicExpr> OpTile::offsets(DimTileType type) const {
   SmallVector<SymbolicExpr> offsets;
   offsets.reserve(TilesOf(type).size());
   for (const DimTile& dim_tile : TilesOf(type)) {
@@ -215,7 +215,7 @@ SmallVector<SymbolicExpr> Tile::offsets(DimTileType type) const {
   return offsets;
 }
 
-SmallVector<SymbolicExpr> Tile::sizes(DimTileType type) const {
+SmallVector<SymbolicExpr> OpTile::sizes(DimTileType type) const {
   SmallVector<SymbolicExpr> sizes;
   llvm::ArrayRef<DimTile> tiles = TilesOf(type);
   sizes.reserve(tiles.size());
@@ -225,7 +225,7 @@ SmallVector<SymbolicExpr> Tile::sizes(DimTileType type) const {
   return sizes;
 }
 
-SmallVector<SymbolicExpr> Tile::strides(DimTileType type) const {
+SmallVector<SymbolicExpr> OpTile::strides(DimTileType type) const {
   SmallVector<SymbolicExpr> strides;
   llvm::ArrayRef<DimTile> tiles = TilesOf(type);
   strides.reserve(tiles.size());
@@ -235,7 +235,7 @@ SmallVector<SymbolicExpr> Tile::strides(DimTileType type) const {
   return strides;
 }
 
-SmallVector<SymbolicExpr> Tile::upper_bounds(DimTileType type) const {
+SmallVector<SymbolicExpr> OpTile::upper_bounds(DimTileType type) const {
   SmallVector<SymbolicExpr> upper_bounds;
   llvm::ArrayRef<DimTile> tiles = TilesOf(type);
   upper_bounds.reserve(tiles.size());
@@ -245,15 +245,16 @@ SmallVector<SymbolicExpr> Tile::upper_bounds(DimTileType type) const {
   return upper_bounds;
 }
 
-absl::StatusOr<llvm::SmallVector<int64_t>> Tile::GetStaticTileSizes() const {
+absl::StatusOr<llvm::SmallVector<int64_t>> OpTile::GetStaticTileSizes() const {
   return ConvertSymbolicExprsToInts(sizes());
 }
 
-absl::StatusOr<llvm::SmallVector<int64_t>> Tile::GetStaticTileStrides() const {
+absl::StatusOr<llvm::SmallVector<int64_t>> OpTile::GetStaticTileStrides()
+    const {
   return ConvertSymbolicExprsToInts(strides());
 }
 
-void Tile::Replace(const llvm::DenseMap<SymbolicExpr, SymbolicExpr>& map) {
+void OpTile::Replace(const llvm::DenseMap<SymbolicExpr, SymbolicExpr>& map) {
   for (DimTile& dim_tile : llvm::concat<DimTile>(dim_tiles_, replica_ids_)) {
     dim_tile.offset = dim_tile.offset.Replace(map);
     dim_tile.size = dim_tile.size.Replace(map);
@@ -267,7 +268,7 @@ void Tile::Replace(const llvm::DenseMap<SymbolicExpr, SymbolicExpr>& map) {
   }
 }
 
-bool Tile::DependsOnVariables(llvm::ArrayRef<VariableID> variables) const {
+bool OpTile::DependsOnVariables(llvm::ArrayRef<VariableID> variables) const {
   for (const DimTile& dim_tile :
        llvm::concat<const DimTile>(dim_tiles_, replica_ids_)) {
     for (SymbolicExpr expr : {dim_tile.offset, dim_tile.size, dim_tile.stride,
@@ -351,11 +352,11 @@ void DimTile::Simplify(
   SimplifyDimTiles(*this, space, constraints);
 }
 
-void Tile::Simplify() {
+void OpTile::Simplify() {
   SimplifyDimTiles({dim_tiles_, replica_ids_}, *tiling_space_, constraints_);
 }
 
-void Tile::AddConstraint(SymbolicExpr expr, Interval range) {
+void OpTile::AddConstraint(SymbolicExpr expr, Interval range) {
   auto it = llvm::find_if(constraints_,
                           [&](const auto& c) { return c.first == expr; });
   if (it != constraints_.end()) {
@@ -365,14 +366,15 @@ void Tile::AddConstraint(SymbolicExpr expr, Interval range) {
   }
 }
 
-Tile Tile::CloneWithNewDims(llvm::SmallVector<DimTile> new_dim_tiles) const {
-  Tile ret{*tiling_space_, std::move(new_dim_tiles), replica_ids_,
-           constraints_};
+OpTile OpTile::CloneWithNewDims(
+    llvm::SmallVector<DimTile> new_dim_tiles) const {
+  OpTile ret{*tiling_space_, std::move(new_dim_tiles), replica_ids_,
+             constraints_};
   return ret;
 }
 
-Tile Tile::CloneWithNewTilingSpace(const TilingSpace& new_space) const {
-  return Tile(new_space, dim_tiles_, replica_ids_, constraints_);
+OpTile OpTile::CloneWithNewTilingSpace(const TilingSpace& new_space) const {
+  return OpTile(new_space, dim_tiles_, replica_ids_, constraints_);
 }
 
-}  // namespace xla::gpu
+}  // namespace xla

@@ -13,8 +13,8 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#ifndef XLA_CODEGEN_TILING_TILED_HLO_H_
-#define XLA_CODEGEN_TILING_TILED_HLO_H_
+#ifndef XLA_HLO_ANALYSIS_TILING_TILED_HLO_H_
+#define XLA_HLO_ANALYSIS_TILING_TILED_HLO_H_
 
 #include <cstdint>
 #include <deque>
@@ -32,14 +32,14 @@ limitations under the License.
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/SmallVector.h"
 #include "mlir/IR/MLIRContext.h"
-#include "xla/codegen/tiling/tile.h"
-#include "xla/codegen/tiling/tiling_space.h"
 #include "xla/hlo/analysis/interval.h"
+#include "xla/hlo/analysis/tiling/tile.h"
+#include "xla/hlo/analysis/tiling/tiling_space.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/utils/hlo_traversal.h"
 #include "xla/util.h"
 
-namespace xla::gpu {
+namespace xla {
 
 class TiledHloInstruction;
 
@@ -86,23 +86,23 @@ class TiledHloRegion {
 // with different tiling parameters.
 class TiledHloInstruction {
  public:
-  TiledHloInstruction(const HloInstruction* hlo, Tile tile)
+  TiledHloInstruction(const HloInstruction* hlo, OpTile tile)
       : hlo_(hlo), tiles_({std::move(tile)}) {}
 
   TiledHloInstruction(const HloInstruction* hlo,
-                      llvm::SmallVector<Tile, 2> tiles)
+                      llvm::SmallVector<OpTile, 2> tiles)
       : hlo_(hlo), tiles_(std::move(tiles)) {}
 
   const HloInstruction* hlo() const { return hlo_; }
 
-  const Tile& tile(int64_t output_idx = 0) const {
+  const OpTile& tile(int64_t output_idx = 0) const {
     CHECK_GE(output_idx, 0);
     CHECK_LT(output_idx, tiles_.size());
     return tiles_[output_idx];
   }
-  absl::Span<const Tile> tiles() const { return tiles_; }
-  absl::Span<Tile> tiles() { return absl::MakeSpan(tiles_); }
-  void set_tiles(llvm::SmallVector<Tile, 2> tiles) {
+  absl::Span<const OpTile> tiles() const { return tiles_; }
+  absl::Span<OpTile> tiles() { return absl::MakeSpan(tiles_); }
+  void set_tiles(llvm::SmallVector<OpTile, 2> tiles) {
     tiles_ = std::move(tiles);
   }
 
@@ -141,7 +141,7 @@ class TiledHloInstruction {
   const HloInstruction* hlo_;
 
   // Symbolic tile(s), one per tiled output.
-  llvm::SmallVector<Tile, 2> tiles_;
+  llvm::SmallVector<OpTile, 2> tiles_;
 
   // Operands of the instruction in the tiled computation graph.
   llvm::SmallVector<const TiledHloInstruction*, 2> operands_;
@@ -259,12 +259,6 @@ class TiledHloComputation {
       rt_symbol_to_tiled_hlo_;
 };
 
-}  // namespace xla::gpu
-
-namespace xla {
-using ::xla::gpu::TiledHloComputation;
-using ::xla::gpu::TiledHloInstruction;
-using ::xla::gpu::TiledHloRegion;
 }  // namespace xla
 
-#endif  // XLA_CODEGEN_TILING_TILED_HLO_H_
+#endif  // XLA_HLO_ANALYSIS_TILING_TILED_HLO_H_

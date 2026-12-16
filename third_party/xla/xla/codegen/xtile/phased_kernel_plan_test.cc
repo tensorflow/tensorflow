@@ -38,10 +38,10 @@ limitations under the License.
 #include "absl/types/source_location.h"
 #include "absl/types/span.h"
 #include "mlir/IR/MLIRContext.h"
-#include "xla/codegen/tiling/tiled_hlo.h"
-#include "xla/codegen/tiling/tiling_space.h"
 #include "xla/codegen/xtile/ir/xtile_attrs.h"
 #include "xla/codegen/xtile/peer_ops.h"
+#include "xla/hlo/analysis/tiling/tiled_hlo.h"
+#include "xla/hlo/analysis/tiling/tiling_space.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
@@ -292,7 +292,7 @@ TEST_F(PhasedKernelPlanTest, TilesDiamondAndTwoStageChain) {
   for (size_t e = 0; e < graph.edges.size(); ++e) {
     const PeerOpEdge& edge = graph.edges[e];
     ASSERT_EQ(tiling.edge_tiled_loads[e].size(), 1);
-    const gpu::TiledHloInstruction* load = tiling.edge_tiled_loads[e][0];
+    const TiledHloInstruction* load = tiling.edge_tiled_loads[e][0];
     ASSERT_NE(load, nullptr);
     EXPECT_EQ(load->hlo(), graph.nodes[edge.from].root);
     EXPECT_THAT(tiling.nodes[edge.to].tiled.instructions(), Contains(load));
@@ -561,9 +561,9 @@ INSTANTIATE_TEST_SUITE_P(
 std::vector<std::optional<int64_t>> SequentialTileSizes(
     const PeerOpTiling& tiling) {
   std::vector<std::optional<int64_t>> sizes;
-  for (const gpu::TilingSpace::DimensionInfo& dim :
+  for (const TilingSpace::DimensionInfo& dim :
        tiling.nodes.back().tiled.tiling_space().dimensions()) {
-    if (dim.type == gpu::TilingSpace::DimensionSemantics::kSequential) {
+    if (dim.type == TilingSpace::DimensionSemantics::kSequential) {
       sizes.push_back(dim.tile_size);
     }
   }

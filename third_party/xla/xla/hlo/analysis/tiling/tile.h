@@ -13,8 +13,8 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#ifndef XLA_CODEGEN_TILING_TILE_H_
-#define XLA_CODEGEN_TILING_TILE_H_
+#ifndef XLA_HLO_ANALYSIS_TILING_TILE_H_
+#define XLA_HLO_ANALYSIS_TILING_TILE_H_
 
 #include <algorithm>
 #include <cstddef>
@@ -36,7 +36,7 @@ limitations under the License.
 #include "xla/hlo/analysis/interval.h"
 #include "xla/hlo/analysis/symbolic_expr.h"
 
-namespace xla::gpu {
+namespace xla {
 
 // Tiled dimension ID within tiling space. Separate type for safety to not
 // confuse dimension ID in the tiling space with e.g. position of dimension
@@ -160,18 +160,19 @@ void SimplifyDimTiles(
 // Tile is a collection of tilings for every dimension of output tensor
 // of an HLO instruction. TiledHloInstruction associates a Tile
 // with an HLO instruction.
-class Tile {
+class OpTile {
   // Differentiate between dimensions and replica IDs.
   enum class DimTileType { kSpatial, kReplicaId };
 
  public:
-  Tile(const TilingSpace& tiling_space, llvm::SmallVector<DimTile> dim_tiles,
-       llvm::SmallVector<DimTile> replica_ids = {},
-       llvm::ArrayRef<std::pair<SymbolicExpr, Interval>> constraints = {});
+  OpTile(const TilingSpace& tiling_space, llvm::SmallVector<DimTile> dim_tiles,
+         llvm::SmallVector<DimTile> replica_ids = {},
+         llvm::ArrayRef<std::pair<SymbolicExpr, Interval>> constraints = {});
 
-  Tile(const TilingSpace& tiling_space, llvm::ArrayRef<SymbolicExpr> offsets,
-       llvm::ArrayRef<SymbolicExpr> sizes, llvm::ArrayRef<SymbolicExpr> strides,
-       llvm::ArrayRef<SymbolicExpr> upper_bounds);
+  OpTile(const TilingSpace& tiling_space, llvm::ArrayRef<SymbolicExpr> offsets,
+         llvm::ArrayRef<SymbolicExpr> sizes,
+         llvm::ArrayRef<SymbolicExpr> strides,
+         llvm::ArrayRef<SymbolicExpr> upper_bounds);
 
   std::string ToString(bool print_variables = true) const;
 
@@ -222,16 +223,16 @@ class Tile {
   // When we are propagating a tile to an input, we need to adjust the offsets
   // and upper bounds according to the input. The other fields are copied from
   // the original tile.
-  Tile CloneWithNewDims(llvm::SmallVector<DimTile> new_dim_tiles) const;
+  OpTile CloneWithNewDims(llvm::SmallVector<DimTile> new_dim_tiles) const;
 
   // Creates a copy of the tile associated with a new tiling space.
-  Tile CloneWithNewTilingSpace(const TilingSpace& new_space) const;
+  OpTile CloneWithNewTilingSpace(const TilingSpace& new_space) const;
 
-  friend bool operator==(const Tile&, const Tile&) = default;
+  friend bool operator==(const OpTile&, const OpTile&) = default;
 
   // This allows GUnit to print the tile.
   template <typename Sink>
-  friend void AbslStringify(Sink& sink, const Tile& tile) {
+  friend void AbslStringify(Sink& sink, const OpTile& tile) {
     sink.Append(tile.ToString());
   }
 
@@ -247,7 +248,7 @@ class Tile {
 };
 
 template <typename H>
-H AbslHashValue(H h, const Tile& tile) {
+H AbslHashValue(H h, const OpTile& tile) {
   h = H::combine(std::move(h), &tile.tiling_space());
   for (const DimTile& dim_tile :
        llvm::concat<const DimTile>(tile.dim_tiles(), tile.replica_ids())) {
@@ -281,14 +282,6 @@ DimTile GetDefaultDimTile(TiledDimId id, SymbolicExpr tile_size,
 std::optional<SymbolicExpr> ConvertTileExprToTileSizeExpr(
     SymbolicExpr expr, const TilingSpace& tiling_space);
 
-}  // namespace xla::gpu
-
-namespace xla {
-using ::xla::gpu::ConvertTileExprToTileSizeExpr;
-using ::xla::gpu::DimTile;
-using ::xla::gpu::GetDefaultDimTile;
-using ::xla::gpu::GetFullDimTile;
-using ::xla::gpu::TiledDimId;
 }  // namespace xla
 
-#endif  // XLA_CODEGEN_TILING_TILE_H_
+#endif  // XLA_HLO_ANALYSIS_TILING_TILE_H_

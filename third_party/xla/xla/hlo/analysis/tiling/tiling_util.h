@@ -13,8 +13,8 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#ifndef XLA_CODEGEN_TILING_TILING_UTIL_H_
-#define XLA_CODEGEN_TILING_TILING_UTIL_H_
+#ifndef XLA_HLO_ANALYSIS_TILING_TILING_UTIL_H_
+#define XLA_HLO_ANALYSIS_TILING_TILING_UTIL_H_
 
 #include <cstdint>
 
@@ -31,6 +31,14 @@ limitations under the License.
 #include "xla/shape.h"
 
 namespace xla {
+
+// Returns true if `roots` represents a multi-output fusion (i.e. has more than
+// one root) and all roots have the same shape according to `eq`.
+bool IsSameShapeMultiOutputFusion(absl::Span<const HloInstructionAdaptor> roots,
+                                  Shape::Equal eq);
+
+bool IsSameShapeMultiOutputFusion(const HloFusionInstruction& fusion,
+                                  Shape::Equal eq);
 
 // Triton requires that all block dimensions are a power of 2.
 // TODO(b/353484968): Delete this function once we have constraints to only
@@ -55,14 +63,6 @@ absl::StatusOr<llvm::SmallVector<int64_t>> GetCheckedPaddedTileSizes(
     int64_t max_tile_elements,
     absl::SourceLocation loc = absl::SourceLocation::current());
 
-// Returns true if `roots` represents a multi-output fusion (i.e. has more than
-// one root) and all roots have the same shape according to `eq`.
-bool IsSameShapeMultiOutputFusion(absl::Span<const HloInstructionAdaptor> roots,
-                                  Shape::Equal eq);
-
-bool IsSameShapeMultiOutputFusion(const HloFusionInstruction& fusion,
-                                  Shape::Equal eq);
-
 }  // namespace xla
 
-#endif  // XLA_CODEGEN_TILING_TILING_UTIL_H_
+#endif  // XLA_HLO_ANALYSIS_TILING_TILING_UTIL_H_

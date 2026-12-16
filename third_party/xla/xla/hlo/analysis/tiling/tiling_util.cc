@@ -13,7 +13,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "xla/codegen/tiling/tiling_util.h"
+#include "xla/hlo/analysis/tiling/tiling_util.h"
 
 #include <cstdint>
 #include <string>
@@ -36,6 +36,30 @@ limitations under the License.
 #include "xla/shape.h"
 
 namespace xla {
+
+bool IsSameShapeMultiOutputFusion(absl::Span<const HloInstructionAdaptor> roots,
+                                  Shape::Equal eq) {
+  if (roots.size() <= 1) {
+    return false;
+  }
+  return absl::c_all_of(roots.subspan(1),
+                        [&](const HloInstructionAdaptor& root) {
+                          return eq(roots[0].shape(), root.shape());
+                        });
+}
+
+bool IsSameShapeMultiOutputFusion(const HloFusionInstruction& fusion,
+                                  Shape::Equal eq) {
+  const Shape& root_shape = fusion.shape();
+  if (!root_shape.IsTuple() || root_shape.tuple_shapes().size() <= 1) {
+    return false;
+  }
+
+  const Shape& first_subshape = root_shape.tuple_shapes()[0];
+  return absl::c_all_of(
+      absl::MakeSpan(root_shape.tuple_shapes()).subspan(1),
+      [&](const Shape& shape) { return eq(first_subshape, shape); });
+}
 
 llvm::SmallVector<int64_t> GetPaddedTileSizes(
     llvm::ArrayRef<int64_t> tile_sizes) {
@@ -82,30 +106,6 @@ absl::StatusOr<llvm::SmallVector<int64_t>> GetCheckedPaddedTileSizes(
     product *= dim;
   }
   return padded;
-}
-
-bool IsSameShapeMultiOutputFusion(absl::Span<const HloInstructionAdaptor> roots,
-                                  Shape::Equal eq) {
-  if (roots.size() <= 1) {
-    return false;
-  }
-  return absl::c_all_of(roots.subspan(1),
-                        [&](const HloInstructionAdaptor& root) {
-                          return eq(roots[0].shape(), root.shape());
-                        });
-}
-
-bool IsSameShapeMultiOutputFusion(const HloFusionInstruction& fusion,
-                                  Shape::Equal eq) {
-  const Shape& root_shape = fusion.shape();
-  if (!root_shape.IsTuple() || root_shape.tuple_shapes().size() <= 1) {
-    return false;
-  }
-
-  const Shape& first_subshape = root_shape.tuple_shapes()[0];
-  return absl::c_all_of(
-      absl::MakeSpan(root_shape.tuple_shapes()).subspan(1),
-      [&](const Shape& shape) { return eq(first_subshape, shape); });
 }
 
 }  // namespace xla

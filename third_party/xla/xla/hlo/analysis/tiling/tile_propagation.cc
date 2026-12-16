@@ -13,7 +13,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "xla/codegen/tiling/tile_propagation.h"
+#include "xla/hlo/analysis/tiling/tile_propagation.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -44,15 +44,15 @@ limitations under the License.
 #include "llvm/Support/MathExtras.h"
 #include "mlir/IR/AffineExpr.h"
 #include "mlir/IR/MLIRContext.h"
-#include "xla/codegen/tiling/constraint_expression.h"
-#include "xla/codegen/tiling/reshape_analysis.h"
-#include "xla/codegen/tiling/tile.h"
-#include "xla/codegen/tiling/tiling_space.h"
 #include "xla/hlo/analysis/indexing_analysis.h"
 #include "xla/hlo/analysis/indexing_map.h"
 #include "xla/hlo/analysis/interval.h"
 #include "xla/hlo/analysis/symbolic_expr.h"
 #include "xla/hlo/analysis/symbolic_map.h"
+#include "xla/hlo/analysis/tiling/constraint_expression.h"
+#include "xla/hlo/analysis/tiling/reshape_analysis.h"
+#include "xla/hlo/analysis/tiling/tile.h"
+#include "xla/hlo/analysis/tiling/tiling_space.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
@@ -64,7 +64,7 @@ limitations under the License.
 #include "xla/shape.h"
 #include "xla/xla_data.pb.h"
 
-namespace xla::gpu {
+namespace xla {
 namespace {
 
 using ::llvm::ArrayRef;
@@ -140,7 +140,7 @@ Interval ComputeExpressionRange(
 }
 
 Tiles PropagateTileToInputForCwiseOp(const HloInstruction& hlo,
-                                     const Tile& output_tile) {
+                                     const OpTile& output_tile) {
   Tiles input_tiles;
   input_tiles.reserve(hlo.operand_count());
   for (const HloInstruction* operand : hlo.operands()) {
@@ -156,7 +156,7 @@ Tiles PropagateTileToInputForCwiseOp(const HloInstruction& hlo,
 }
 
 Tiles PropagateTileToInputForBroadcastOp(const HloBroadcastInstruction& bcast,
-                                         const Tile& output_tile) {
+                                         const OpTile& output_tile) {
   SmallVector<DimTile> dim_tiles;
   dim_tiles.reserve(bcast.operand(0)->shape().dimensions().size());
   for (auto broadcast_dim : bcast.dimensions()) {
@@ -166,9 +166,9 @@ Tiles PropagateTileToInputForBroadcastOp(const HloBroadcastInstruction& bcast,
   return {output_tile.CloneWithNewDims(std::move(dim_tiles))};
 }
 
-Tile PropagateTileToOutputForBroadcastOpImpl(
+OpTile PropagateTileToOutputForBroadcastOpImpl(
     const Shape& output_shape, absl::Span<const int64_t> bcast_dims,
-    const Tile& input_tile) {
+    const OpTile& input_tile) {
   int64_t output_rank = output_shape.dimensions().size();
 
   SmallVector<DimTile> dim_tiles;
@@ -190,13 +190,13 @@ Tile PropagateTileToOutputForBroadcastOpImpl(
 }
 
 Tiles PropagateTileToOutputForBroadcastOp(const HloBroadcastInstruction& bcast,
-                                          const Tile& input_tile) {
+                                          const OpTile& input_tile) {
   return {PropagateTileToOutputForBroadcastOpImpl(
       bcast.shape(), bcast.dimensions(), input_tile)};
 }
 
 Tiles PropagateTileToOutputForCwiseOp(const HloInstruction& hlo,
-                                      const Tile& input_tile,
+                                      const OpTile& input_tile,
                                       int64_t input_index) {
   const Shape& operand_shape = hlo.operand(input_index)->shape();
   if (operand_shape.IsArray() && operand_shape.dimensions().empty() &&
@@ -209,7 +209,7 @@ Tiles PropagateTileToOutputForCwiseOp(const HloInstruction& hlo,
 
 absl::Status ConstrainOrVerifyConcatenateAlignment(
     TilingSpace& tiling_space, const HloConcatenateInstruction& concatenate,
-    const Tile& output_tile) {
+    const OpTile& output_tile) {
   int64_t num_operands = concatenate.operand_count();
   int64_t concat_dim = concatenate.concatenate_dimension();
 
@@ -472,7 +472,7 @@ absl::Status ConstrainOrVerifyConcatenateAlignment(
 
 absl::StatusOr<Tiles> PropagateTileToInputForConcatenateOp(
     TilingSpace& tiling_space, const HloConcatenateInstruction& concatenate,
-    const Tile& output_tile) {
+    const OpTile& output_tile) {
   ABSL_RETURN_IF_ERROR(ConstrainOrVerifyConcatenateAlignment(
       tiling_space, concatenate, output_tile));
   int64_t num_operands = concatenate.operand_count();
@@ -489,7 +489,7 @@ absl::StatusOr<Tiles> PropagateTileToInputForConcatenateOp(
     int64_t operand_dim_size = operand->shape().dimensions(concat_dim);
     dim_tiles[concat_dim].upper_bound =
         (upper_bound - offset).min(operand_dim_size).max(0);
-    Tile op_tile = output_tile.CloneWithNewDims(std::move(dim_tiles));
+    OpTile op_tile = output_tile.CloneWithNewDims(std::move(dim_tiles));
     // Operand 0 can receive left-masked tiles starting at negative offsets
     // overlapping `[0, operand_dim_size)` (e.g. from a reverse below the
     // concatenate). All subsequent operand boundaries are tile-aligned, so
@@ -525,7 +525,7 @@ absl::StatusOr<Tiles> PropagateTileToInputForConcatenateOp(
 }
 
 Tiles PropagateTileToOutputForConcatenateOp(
-    const HloConcatenateInstruction& concatenate, const Tile& input_tile,
+    const HloConcatenateInstruction& concatenate, const OpTile& input_tile,
     int64_t input_index) {
   // Offsets and upper bounds need to be adjusted in the concatenate dimension
   // for the output.
@@ -557,9 +557,9 @@ SmallVector<T> Concat(ArrayRef<T> c1, ArrayRef<T> c2) {
   return result;
 }
 
-Tile PropagateTileToInputForSliceImpl(ArrayRef<SymbolicExpr> slice_offsets,
-                                      ArrayRef<int64_t> slice_strides,
-                                      const Tile& output_tile) {
+OpTile PropagateTileToInputForSliceImpl(ArrayRef<SymbolicExpr> slice_offsets,
+                                        ArrayRef<int64_t> slice_strides,
+                                        const OpTile& output_tile) {
   int64_t num_dim_tiles = output_tile.num_dim_tiles();
 
   SmallVector<DimTile> dim_tiles;
@@ -588,7 +588,7 @@ Tile PropagateTileToInputForSliceImpl(ArrayRef<SymbolicExpr> slice_offsets,
 }
 
 Tiles PropagateTileToInputForSliceOp(const HloInstruction& slice,
-                                     const Tile& output_tile) {
+                                     const OpTile& output_tile) {
   SmallVector<SymbolicExpr, 3> slice_offset_exprs;
   slice_offset_exprs.reserve(slice.shape().dimensions().size());
   for (int64_t slice_offset : slice.slice_starts()) {
@@ -610,7 +610,7 @@ std::optional<int64_t> GetInt64FromConstant(const HloInstruction& hlo) {
 
 SmallVector<SymbolicExpr, 3> GetDynamicIndexOffsetExprs(
     const TilingSpace& tiling_space, const HloDynamicIndexInstruction& hlo,
-    const Tile& output_tile) {
+    const OpTile& output_tile) {
   const int64_t first_index_operand_number = hlo.first_index_operand_number();
   MLIRContext* ctx = output_tile.mlir_context();
   int64_t num_dim_tiles = output_tile.num_dim_tiles();
@@ -646,14 +646,15 @@ SmallVector<SymbolicExpr, 3> GetDynamicIndexOffsetExprs(
 
 Tiles PropagateTileToInputForDynamicSliceOp(
     const TilingSpace& tiling_space,
-    const HloDynamicSliceInstruction& dynamic_slice, const Tile& output_tile) {
+    const HloDynamicSliceInstruction& dynamic_slice,
+    const OpTile& output_tile) {
   int64_t num_dim_tiles = output_tile.num_dim_tiles();
   SmallVector<SymbolicExpr, 3> slice_offset_exprs =
       GetDynamicIndexOffsetExprs(tiling_space, dynamic_slice, output_tile);
 
   Tiles operand_tiles{PropagateTileToInputForSliceImpl(
       slice_offset_exprs, SmallVector<int64_t>(num_dim_tiles, 1), output_tile)};
-  Tile scalar_tensor_tile{output_tile.tiling_space(), {}, {}, {}, {}};
+  OpTile scalar_tensor_tile{output_tile.tiling_space(), {}, {}, {}, {}};
   for (int i = 0; i < num_dim_tiles; ++i) {
     operand_tiles.push_back(scalar_tensor_tile);
   }
@@ -662,7 +663,7 @@ Tiles PropagateTileToInputForDynamicSliceOp(
 
 Tiles PropagateTileToInputForDynamicUpdateSliceOp(
     const TilingSpace& tiling_space,
-    const HloDynamicUpdateSliceInstruction& dus, const Tile& output_tile) {
+    const HloDynamicUpdateSliceInstruction& dus, const OpTile& output_tile) {
   MLIRContext* ctx = output_tile.mlir_context();
   const Shape& input_shape = dus.operand(0)->shape();
   const Shape& update_shape = dus.update()->shape();
@@ -698,7 +699,7 @@ Tiles PropagateTileToInputForDynamicUpdateSliceOp(
   operand_tiles.push_back(
       output_tile.CloneWithNewDims(std::move(update_dim_tiles)));
   operand_tiles.resize(dus.operand_count(),
-                       Tile{output_tile.tiling_space(), {}, {}, {}, {}});
+                       OpTile{output_tile.tiling_space(), {}, {}, {}, {}});
   return operand_tiles;
 }
 
@@ -724,7 +725,7 @@ Tiles PropagateTileToInputForDynamicUpdateSliceOp(
 //        `rt_0`.
 absl::StatusOr<Tiles> PropagateTileToInputForGatherOp(
     const TilingSpace& tiling_space, const HloGatherInstruction& gather,
-    const Tile& output_tile) {
+    const OpTile& output_tile) {
   const GatherDimensionNumbers& dnums = gather.gather_dimension_numbers();
   // Multi-indexed gather (`start_index_map_size() > 1`) requires significant
   // cross-layer work (`TilingSpace` keys runtime variables by `(hlo,
@@ -782,7 +783,7 @@ absl::StatusOr<Tiles> PropagateTileToInputForGatherOp(
       indices_dim_tiles.push_back(batch_dim_tiles[batch_idx++]);
     }
   }
-  Tile indices_tile =
+  OpTile indices_tile =
       output_tile.CloneWithNewDims(std::move(indices_dim_tiles));
 
   std::optional<const TilingSpace::RTVarInfo*> rt_var_info =
@@ -817,13 +818,13 @@ absl::StatusOr<Tiles> PropagateTileToInputForGatherOp(
     }
     operand_dim_tiles.push_back(std::move(dim_tile));
   }
-  Tile operand_tile =
+  OpTile operand_tile =
       output_tile.CloneWithNewDims(std::move(operand_dim_tiles));
   return Tiles{std::move(operand_tile), std::move(indices_tile)};
 }
 
 absl::StatusOr<Tiles> PropagateTileToInputForPadOp(const HloPadInstruction& pad,
-                                                   const Tile& output_tile) {
+                                                   const OpTile& output_tile) {
   MLIRContext* ctx = output_tile.mlir_context();
   const PaddingConfig& padding_config = pad.padding_config();
 
@@ -842,17 +843,17 @@ absl::StatusOr<Tiles> PropagateTileToInputForPadOp(const HloPadInstruction& pad,
                 result_dim_tile.size, result_dim_tile.stride,
                 CreateSymbolicConstant(operand_dim, ctx)});
   }
-  Tile operand_tile = output_tile.CloneWithNewDims(std::move(dim_tiles));
+  OpTile operand_tile = output_tile.CloneWithNewDims(std::move(dim_tiles));
 
   // Pad also has a padding value, but it is a scalar, therefore we only need
   // to propagate the inputs.
-  Tile padding_value_tile{output_tile.tiling_space(), {}, {}, {}, {}};
+  OpTile padding_value_tile{output_tile.tiling_space(), {}, {}, {}, {}};
 
   return Tiles{operand_tile, padding_value_tile};
 }
 
-Tile PropagateTileThroughTransposeOp(const Tile& tile,
-                                     absl::Span<const int64_t> permutation) {
+OpTile PropagateTileThroughTransposeOp(const OpTile& tile,
+                                       absl::Span<const int64_t> permutation) {
   SmallVector<DimTile> dim_tiles(tile.num_dim_tiles());
   for (const auto [dim, permutated_dim] : llvm::enumerate(permutation)) {
     dim_tiles[permutated_dim] = tile.dim_tiles()[dim];
@@ -861,21 +862,21 @@ Tile PropagateTileThroughTransposeOp(const Tile& tile,
 }
 
 Tiles PropagateTileToInputForTransposeOp(const HloInstruction& transpose,
-                                         const Tile& output_tile) {
+                                         const OpTile& output_tile) {
   auto operand_tile =
       PropagateTileThroughTransposeOp(output_tile, transpose.dimensions());
   return {operand_tile};
 }
 
 Tiles PropagateTileToOutputForTransposeOp(const HloInstruction& transpose,
-                                          const Tile& input_tile) {
+                                          const OpTile& input_tile) {
   auto output_tile = PropagateTileThroughTransposeOp(
       input_tile, InversePermutation(transpose.dimensions()));
   return {output_tile};
 }
 
 Tiles PropagateTileThroughReverseOp(const HloReverseInstruction& reverse,
-                                    const Tile& tile) {
+                                    const OpTile& tile) {
   MLIRContext* ctx = tile.mlir_context();
   SmallVector<DimTile> dim_tiles(tile.dim_tiles().begin(),
                                  tile.dim_tiles().end());
@@ -896,7 +897,7 @@ Tiles PropagateTileThroughReverseOp(const HloReverseInstruction& reverse,
 
 Tiles PropagateTileToInputForDotOp(const TilingSpace& tiling_space,
                                    const HloInstruction& hlo,
-                                   const Tile& output_tile) {
+                                   const OpTile& output_tile) {
   MLIRContext* ctx = output_tile.mlir_context();
   const DotDimensionNumbers& dim_numbers = hlo.dot_dimension_numbers();
   absl::Span<const int64_t> lhs_contracting_dims(
@@ -967,8 +968,8 @@ Tiles PropagateTileToInputForDotOp(const TilingSpace& tiling_space,
 
 // Helper function for PropagateTileToInputForScaledDotOp to compute the
 // scale tile from the operand tile.
-Tile ComputeTileForScale(const Shape& scale_shape, const Shape& operand_shape,
-                         const Tile& operand_tile, MLIRContext* ctx) {
+OpTile ComputeTileForScale(const Shape& scale_shape, const Shape& operand_shape,
+                           const OpTile& operand_tile, MLIRContext* ctx) {
   SmallVector<DimTile> scale_dim_tiles;
   scale_dim_tiles.reserve(scale_shape.dimensions().size());
   for (auto [dim, operand_dim_tile] :
@@ -998,7 +999,7 @@ Tile ComputeTileForScale(const Shape& scale_shape, const Shape& operand_shape,
 
 Tiles PropagateTileToInputForScaledDotOp(const TilingSpace& tiling_space,
                                          const HloInstruction& hlo,
-                                         const Tile& output_tile) {
+                                         const OpTile& output_tile) {
   Tiles operand_tiles =
       PropagateTileToInputForDotOp(tiling_space, hlo, output_tile);
 
@@ -1035,7 +1036,7 @@ Tiles PropagateTileToInputForScaledDotOp(const TilingSpace& tiling_space,
 //   group_sizes tile: scalar slice at output G dim.
 absl::StatusOr<Tiles> PropagateTileToInputForRaggedDotOp(
     const TilingSpace& tiling_space, const HloInstruction& hlo,
-    const Tile& output_tile) {
+    const OpTile& output_tile) {
   const auto* ragged_dot = Cast<HloRaggedDotInstruction>(&hlo);
   const RaggedDotDimensionNumbers& ragged_dims =
       ragged_dot->ragged_dot_dimension_numbers();
@@ -1294,7 +1295,7 @@ absl::StatusOr<Tiles> PropagateTileToInputForRaggedDotOp(
 
 Tiles PropagateTileToInputForReduceOp(const TilingSpace& tiling_space,
                                       const HloReduceInstruction& reduce,
-                                      const Tile& output_tile) {
+                                      const OpTile& output_tile) {
   MLIRContext* ctx = output_tile.mlir_context();
   SmallVector<int64_t, 2> reduce_dims_ids(reduce.dimensions().begin(),
                                           reduce.dimensions().end());
@@ -1321,7 +1322,7 @@ Tiles PropagateTileToInputForReduceOp(const TilingSpace& tiling_space,
     }
     input_dim_tiles[input_dim_id] = output_tile.dim_tiles()[output_dim_id++];
   }
-  Tile init_value_tile{output_tile.tiling_space(), {}, {}, {}, {}};
+  OpTile init_value_tile{output_tile.tiling_space(), {}, {}, {}, {}};
 
   Tiles operand_tiles(reduce.input_count(),
                       output_tile.CloneWithNewDims(std::move(input_dim_tiles)));
@@ -1337,7 +1338,7 @@ Tiles PropagateTileToInputForReduceOp(const TilingSpace& tiling_space,
 // `in_offset + i * (out_stride * window_stride) + w * window_dilation`.
 absl::StatusOr<DimTile> PropagateDimTileToInputForReduceWindow(
     const TilingSpace& tiling_space,
-    const HloReduceWindowInstruction& reduce_window, const Tile& output_tile,
+    const HloReduceWindowInstruction& reduce_window, const OpTile& output_tile,
     int64_t dim) {
   MLIRContext* ctx = output_tile.mlir_context();
   const WindowDimension& window_dim = reduce_window.window().dimensions(dim);
@@ -1418,7 +1419,8 @@ absl::StatusOr<DimTile> PropagateDimTileToInputForReduceWindow(
 
 absl::StatusOr<Tiles> PropagateTileToInputForReduceWindowOp(
     const TilingSpace& tiling_space,
-    const HloReduceWindowInstruction& reduce_window, const Tile& output_tile) {
+    const HloReduceWindowInstruction& reduce_window,
+    const OpTile& output_tile) {
   if (reduce_window.input_count() != 1) {
     return absl::UnimplementedError(
         absl::StrCat("Variadic reduce-window is not supported in ",
@@ -1446,13 +1448,14 @@ absl::StatusOr<Tiles> PropagateTileToInputForReduceWindowOp(
     input_dim_tiles.push_back(std::move(input_dim_tile));
   }
 
-  Tile operand_tile = output_tile.CloneWithNewDims(std::move(input_dim_tiles));
-  Tile init_value_tile{output_tile.tiling_space(), {}, {}, {}, {}};
+  OpTile operand_tile =
+      output_tile.CloneWithNewDims(std::move(input_dim_tiles));
+  OpTile init_value_tile{output_tile.tiling_space(), {}, {}, {}, {}};
   return Tiles{std::move(operand_tile), std::move(init_value_tile)};
 }
 
 Tiles PropagateTileToOutputForReduceOp(const HloReduceInstruction& reduce,
-                                       const Tile& input_tile) {
+                                       const OpTile& input_tile) {
   absl::flat_hash_set<int64_t> reduce_dims(reduce.dimensions().begin(),
                                            reduce.dimensions().end());
 
@@ -1466,7 +1469,7 @@ Tiles PropagateTileToOutputForReduceOp(const HloReduceInstruction& reduce,
   return {input_tile.CloneWithNewDims(std::move(output_dim_tiles))};
 }
 
-Tiles GetScanTiles(const HloScanInstruction& scan, const Tile& main_tile) {
+Tiles GetScanTiles(const HloScanInstruction& scan, const OpTile& main_tile) {
   int64_t num_carries = scan.num_carries();
   int64_t num_inputs = scan.operand_count() - num_carries;
   int64_t scan_dim = scan.scan_dimension();
@@ -1477,8 +1480,8 @@ Tiles GetScanTiles(const HloScanInstruction& scan, const Tile& main_tile) {
       carry_dim_tiles.push_back(dim_tile);
     }
   }
-  Tile carry_tile{main_tile.tiling_space(), std::move(carry_dim_tiles),
-                  llvm::to_vector(main_tile.replica_ids())};
+  OpTile carry_tile{main_tile.tiling_space(), std::move(carry_dim_tiles),
+                    llvm::to_vector(main_tile.replica_ids())};
 
   Tiles tiles;
   tiles.reserve(scan.operand_count());
@@ -1492,7 +1495,7 @@ Tiles GetScanTiles(const HloScanInstruction& scan, const Tile& main_tile) {
 }
 
 absl::StatusOr<Tiles> PropagateTileToInputForScanOp(const HloInstruction& scan,
-                                                    const Tile& output_tile,
+                                                    const OpTile& output_tile,
                                                     int64_t output_index) {
   const auto& scan_inst = *Cast<HloScanInstruction>(&scan);
   if (output_index >= scan.operand_count() - scan_inst.num_carries()) {
@@ -1504,7 +1507,7 @@ absl::StatusOr<Tiles> PropagateTileToInputForScanOp(const HloInstruction& scan,
 }
 
 absl::StatusOr<Tiles> PropagateTileToOutputForScanOp(const HloInstruction& scan,
-                                                     const Tile& input_tile,
+                                                     const OpTile& input_tile,
                                                      int64_t input_index) {
   const auto& scan_inst = *Cast<HloScanInstruction>(&scan);
   if (input_index >= scan.operand_count() - scan_inst.num_carries()) {
@@ -1516,12 +1519,12 @@ absl::StatusOr<Tiles> PropagateTileToOutputForScanOp(const HloInstruction& scan,
 }
 
 Tiles PropagateTileToInputForGetTupleElementOp(const HloInstruction& gte,
-                                               const Tile& output_tile) {
+                                               const OpTile& output_tile) {
   return Tiles{output_tile};
 }
 
 Tiles PropagateTileToOutputForGetTupleElementOp(const HloInstruction& gte,
-                                                const Tile& input_tile) {
+                                                const OpTile& input_tile) {
   return Tiles{input_tile};
 }
 
@@ -1569,7 +1572,7 @@ NonTrivialDimInfo GetNonTrivialDimInfo(
 absl::Status PropagateTileThroughMinimalReshape(
     TilingSpace& tiling_space, const MinimalReshape& minimal_reshape,
     const Shape& source_shape, const Shape& target_shape,
-    const Tile& source_tile, llvm::SmallVector<DimTile>& target_dim_tiles) {
+    const OpTile& source_tile, llvm::SmallVector<DimTile>& target_dim_tiles) {
   mlir::MLIRContext* mlir_context = tiling_space.mlir_context();
   const DimensionRange& source_range = minimal_reshape.input_dim_ids;
   const DimensionRange& target_range = minimal_reshape.output_dim_ids;
@@ -1701,10 +1704,10 @@ absl::Status PropagateTileThroughMinimalReshape(
   }
 }
 
-absl::StatusOr<Tile> PropagateTileThroughReshape(TilingSpace& tiling_space,
-                                                 const Tile& tile,
-                                                 const Shape& src,
-                                                 const Shape& dst) {
+absl::StatusOr<OpTile> PropagateTileThroughReshape(TilingSpace& tiling_space,
+                                                   const OpTile& tile,
+                                                   const Shape& src,
+                                                   const Shape& dst) {
   VLOG(2) << "PropagateTileThroughReshape:\n"
           << "  src: " << src.ToString() << "\n"
           << "  dst: " << dst.ToString() << "\n"
@@ -1743,15 +1746,15 @@ absl::StatusOr<Tile> PropagateTileThroughReshape(TilingSpace& tiling_space,
         tiling_space, minimal_reshape, src, reshape_shape, tile,
         target_dim_tiles));
   }
-  Tile reshape_tile(tiling_space, std::move(target_dim_tiles),
-                    llvm::to_vector(tile.replica_ids()), tile.constraints());
+  OpTile reshape_tile(tiling_space, std::move(target_dim_tiles),
+                      llvm::to_vector(tile.replica_ids()), tile.constraints());
   return PropagateTileToOutputForBroadcastOpImpl(dst, non_trivial_dim_positions,
                                                  reshape_tile);
 }
 
 absl::StatusOr<Tiles> PropagateTileToInputForReshapeOp(
     TilingSpace& tiling_space, const HloInstruction& hlo,
-    const Tile& output_tile) {
+    const OpTile& output_tile) {
   const Shape& input_shape = hlo.operand(0)->shape();
   const Shape& output_shape = hlo.shape();
   ABSL_ASSIGN_OR_RETURN(auto input_tile,
@@ -1762,7 +1765,7 @@ absl::StatusOr<Tiles> PropagateTileToInputForReshapeOp(
 
 absl::StatusOr<Tiles> PropagateTileToOutputForReshapeOp(
     TilingSpace& tiling_space, const HloInstruction& hlo,
-    const Tile& input_tile) {
+    const OpTile& input_tile) {
   const Shape& input_shape = hlo.operand(0)->shape();
   const Shape& output_shape = hlo.shape();
   ABSL_ASSIGN_OR_RETURN(auto output_tile,
@@ -1771,10 +1774,10 @@ absl::StatusOr<Tiles> PropagateTileToOutputForReshapeOp(
   return Tiles{std::move(output_tile)};
 }
 
-absl::StatusOr<Tile> PropagateTileForBitcastOp(TilingSpace& tiling_space,
-                                               const Tile& tile,
-                                               const Shape& src,
-                                               const Shape& dst) {
+absl::StatusOr<OpTile> PropagateTileForBitcastOp(TilingSpace& tiling_space,
+                                                 const OpTile& tile,
+                                                 const Shape& src,
+                                                 const Shape& dst) {
   if (!ShapeUtil::IsDecomposableBitcast(src, dst)) {
     return absl::InvalidArgumentError("Bitcast is not decomposable.");
   }
@@ -1796,7 +1799,7 @@ absl::StatusOr<Tile> PropagateTileForBitcastOp(TilingSpace& tiling_space,
     return absl::InvalidArgumentError("Bitcast is not decomposable to TRT.");
   }
   const ShapeUtil::BitcastDecompositionTrt& trt = maybe_trt.value();
-  Tile transpose1_tile = PropagateTileThroughTransposeOp(
+  OpTile transpose1_tile = PropagateTileThroughTransposeOp(
       tile, InversePermutation(trt.transpose1_dims));
   ABSL_ASSIGN_OR_RETURN(
       auto reshape_tile,
@@ -1808,7 +1811,7 @@ absl::StatusOr<Tile> PropagateTileForBitcastOp(TilingSpace& tiling_space,
 
 absl::StatusOr<Tiles> PropagateTileToInputForBitcastOp(
     TilingSpace& tiling_space, const HloInstruction& hlo,
-    const Tile& output_tile) {
+    const OpTile& output_tile) {
   const Shape& input_shape = hlo.operand(0)->shape();
   const Shape& output_shape = hlo.shape();
   ABSL_ASSIGN_OR_RETURN(auto input_tile,
@@ -1819,7 +1822,7 @@ absl::StatusOr<Tiles> PropagateTileToInputForBitcastOp(
 
 absl::StatusOr<Tiles> PropagateTileToOutputForBitcastOp(
     TilingSpace& tiling_space, const HloInstruction& hlo,
-    const Tile& input_tile) {
+    const OpTile& input_tile) {
   const Shape& input_shape = hlo.operand(0)->shape();
   const Shape& output_shape = hlo.shape();
   ABSL_ASSIGN_OR_RETURN(auto output_tile,
@@ -1892,8 +1895,8 @@ absl::Status EnforceUnitStride(
 // operands, so the same mapping applies to each of them independently.
 absl::StatusOr<Tiles> PropagateTileToInputForReduceScatterOp(
     TilingSpace& tiling_space,
-    const HloReduceScatterInstruction& reduce_scatter, const Tile& output_tile,
-    int64_t output_index) {
+    const HloReduceScatterInstruction& reduce_scatter,
+    const OpTile& output_tile, int64_t output_index) {
   if (output_index < 0 || output_index >= reduce_scatter.operand_count()) {
     return absl::InvalidArgumentError(
         absl::StrCat("Output index ", output_index, " is out of range for ",
@@ -1955,7 +1958,7 @@ namespace {
 // Maps a one-shot all-gather output tile back to its input tile: each output
 // tile reads from peer `offset / local_size`'s remote buffer at `offset %
 // local_size`, so we attach `offset / local_size` to `replica_ids`.
-Tiles PropagateAllGatherTile(const Tile& output_tile, int64_t gather_dim,
+Tiles PropagateAllGatherTile(const OpTile& output_tile, int64_t gather_dim,
                              int64_t local_size, int64_t output_dim_size,
                              int64_t num_replicas) {
   const DimTile& output_dim_tile = output_tile.dim_tiles()[gather_dim];
@@ -1990,8 +1993,8 @@ Tiles PropagateAllGatherTile(const Tile& output_tile, int64_t gather_dim,
     }
   }
 
-  Tile input_tile(output_tile.tiling_space(), std::move(input_dim_tiles),
-                  std::move(replica_id_dim_tiles), output_tile.constraints());
+  OpTile input_tile(output_tile.tiling_space(), std::move(input_dim_tiles),
+                    std::move(replica_id_dim_tiles), output_tile.constraints());
   return Tiles{input_tile};
 }
 
@@ -1999,7 +2002,7 @@ Tiles PropagateAllGatherTile(const Tile& output_tile, int64_t gather_dim,
 
 absl::StatusOr<Tiles> PropagateTileToInputForAllGatherOp(
     const TilingSpace& tiling_space, const HloInstruction& hlo,
-    const Tile& output_tile, int64_t output_index) {
+    const OpTile& output_tile, int64_t output_index) {
   const auto& all_gather = *Cast<HloAllGatherInstruction>(&hlo);
   int64_t gather_dim = all_gather.all_gather_dimension();
   if (output_index < 0 || output_index >= hlo.operand_count()) {
@@ -2041,7 +2044,7 @@ absl::StatusOr<Tiles> PropagateTileToInputForAllGatherOp(
 
 absl::StatusOr<Tiles> PropagateTileToInputForAllToAllOp(
     TilingSpace& tiling_space, const HloInstruction& hlo,
-    const Tile& output_tile, int64_t output_index) {
+    const OpTile& output_tile, int64_t output_index) {
   const auto& all_to_all = *Cast<HloAllToAllInstruction>(&hlo);
   if (!all_to_all.split_dimension().has_value()) {
     return absl::UnimplementedError(absl::StrCat(
@@ -2108,15 +2111,15 @@ absl::StatusOr<Tiles> PropagateTileToInputForAllToAllOp(
       CreateSymbolicConstant(num_replicas, ctx),
   });
 
-  Tile input_tile(output_tile.tiling_space(), std::move(input_dim_tiles),
-                  std::move(replica_id_dim_tiles), output_tile.constraints());
+  OpTile input_tile(output_tile.tiling_space(), std::move(input_dim_tiles),
+                    std::move(replica_id_dim_tiles), output_tile.constraints());
 
   return Tiles{input_tile};
 }
 
 absl::StatusOr<Tiles> PropagateTileToInput(TilingSpace& tiling_space,
                                            const HloInstruction& hlo,
-                                           const Tile& output_tile,
+                                           const OpTile& output_tile,
                                            int64_t output_index) {
   VLOG(1) << "PropagateTileToInput:\n"
           << "  hlo: " << hlo.ToString() << "\n"
@@ -2214,7 +2217,7 @@ absl::StatusOr<Tiles> PropagateTileToInput(TilingSpace& tiling_space,
 
 absl::StatusOr<Tiles> PropagateTilesToInputs(
     TilingSpace& tiling_space, const HloInstruction& hlo,
-    absl::Span<const Tile> output_tiles) {
+    absl::Span<const OpTile> output_tiles) {
   if (IsIndexWiseVariadic(hlo)) {
     if (output_tiles.size() != hlo.operand_count()) {
       return absl::InvalidArgumentError(
@@ -2248,7 +2251,7 @@ absl::StatusOr<Tiles> PropagateTilesToInputs(
 
 absl::StatusOr<Tiles> PropagateTileToOutput(TilingSpace& tiling_space,
                                             const HloInstruction& hlo,
-                                            const Tile& input_tile,
+                                            const OpTile& input_tile,
                                             int64_t input_index) {
   VLOG(1) << "PropagateTileToOutput:\n"
           << "  hlo: " << hlo.ToString() << "\n"
@@ -2299,4 +2302,4 @@ absl::StatusOr<Tiles> PropagateTileToOutput(TilingSpace& tiling_space,
       "Input to output tile propagation not implemented for ", hlo.opcode()));
 }
 
-}  // namespace xla::gpu
+}  // namespace xla
