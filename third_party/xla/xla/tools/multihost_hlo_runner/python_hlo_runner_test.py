@@ -26,6 +26,7 @@ except ImportError:
 
 
 def _register_transformer_engine_custom_calls():
+  assert transformer_engine_jax is not None
   for name, value in transformer_engine_jax.registrations().items():
     py_hlo_multihost_runner.register_custom_call_target(
         name, value, platform="CUDA", api_version=1
