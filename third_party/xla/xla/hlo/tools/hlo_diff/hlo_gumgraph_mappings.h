@@ -71,10 +71,10 @@ struct HloGumgraphMappings {
 
   // Maps two nodes if they are not already mapped. Returns true if mapping
   // was performed.
-  inline bool MapInstructionsIfAbsent(
-      const HloInstructionNode* left, const HloInstructionNode* right,
-      const MatcherType matcher_type,
-      absl::string_view matcher_debug_info = "") {
+  bool MapInstructionsIfAbsent(const HloInstructionNode* left,
+                               const HloInstructionNode* right,
+                               const MatcherType matcher_type,
+                               absl::string_view matcher_debug_info = "") {
     HloInstructionNodeMappingProps props;
     props.matcher_type = matcher_type;
     props.matcher_debug_info = std::string(matcher_debug_info);
@@ -83,7 +83,7 @@ struct HloGumgraphMappings {
 
   // Maps two CallGraphNodes if they are not already mapped. Returns true if
   // mapping was performed.
-  inline bool MapComputationsIfAbsent(
+  bool MapComputationsIfAbsent(
       const CallGraphNode& left, const CallGraphNode& right,
       const ComputationMatchType computation_match_type) {
     HloCallGraphNodeMappingProps props;
@@ -92,14 +92,12 @@ struct HloGumgraphMappings {
   }
 
   // Returns true if the left node is mapped to a right node.
-  inline bool InstructionMapContainsLeft(
-      const HloInstructionNode* left_node) const {
+  bool InstructionMapContainsLeft(const HloInstructionNode* left_node) const {
     return left_to_right_instruction_map.ContainsLeft(left_node);
   }
 
   // Returns true if the right node is mapped to a left node.
-  inline bool InstructionMapContainsRight(
-      const HloInstructionNode* right_node) const {
+  bool InstructionMapContainsRight(const HloInstructionNode* right_node) const {
     return left_to_right_instruction_map.ContainsRight(right_node);
   }
 };
