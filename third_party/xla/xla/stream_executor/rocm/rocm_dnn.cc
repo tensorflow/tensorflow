@@ -20,7 +20,6 @@ limitations under the License.
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
-#include <iterator>
 #include <map>
 #include <memory>
 #include <optional>
@@ -548,20 +547,9 @@ absl::StatusOr<ScopedTensorDescriptor> scope(
       std::vector<int64_t> dims64 =
           batch_descriptor.full_dims(dnn::DataLayout::kBatchDepthYX);
 
-#if MIOPEN_BETA_API
       status = miopenSetTensorDescriptorV2(obj.handle_, data_type, nd,
                                            (const size_t*)dims64.data(),
                                            (const size_t*)strides64.data());
-#else
-      // MIOpen requires arrays of ints.
-      std::vector<int> strides(nd);
-      std::vector<int> dims(nd);
-      absl::c_transform(strides64, strides.begin(),
-                        &CheckedNarrowing<int64_t, int>);
-      absl::c_transform(dims64, dims.begin(), &CheckedNarrowing<int64_t, int>);
-      status = miopenSetTensorDescriptor(obj.handle_, data_type, nd,
-                                         dims.data(), strides.data());
-#endif
       if (status != miopenStatusSuccess) {
         return absl::InternalError(
             "could not convert BatchDescriptor " + batch_descriptor.ToString() +
@@ -629,21 +617,9 @@ absl::StatusOr<ScopedFilterDescriptor> scope(
       std::vector<int64_t> dims64 =
           filter_descriptor.full_dims(dnn::FilterLayout::kOutputInputYX);
 
-#if MIOPEN_BETA_API
       status = miopenSetTensorDescriptorV2(obj.handle_, data_type, nd,
                                            (const size_t*)dims64.data(),
                                            (const size_t*)strides64.data());
-#else
-      // MIOpen requires arrays of ints.
-      std::vector<int> strides;
-      std::vector<int> dims;
-      absl::c_transform(strides64, std::back_inserter(strides),
-                        &CheckedNarrowing<int64_t, int>);
-      absl::c_transform(dims64, std::back_inserter(dims),
-                        &CheckedNarrowing<int64_t, int>);
-      status = miopenSetTensorDescriptor(obj.handle_, data_type, nd,
-                                         dims.data(), strides.data());
-#endif
       if (status != miopenStatusSuccess) {
         LOG(FATAL) << "could not convert FilterDescriptor "
                    << filter_descriptor.ToString()

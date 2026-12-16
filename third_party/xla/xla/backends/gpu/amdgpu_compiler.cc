@@ -75,7 +75,6 @@ class ConvBfloat16Support : public FloatSupport {
  public:
   explicit ConvBfloat16Support(const se::RocmComputeCapability& rocm)
       : FloatSupport(BF16),
-        // TODO: MIOpen does not support bf16 convolutions yet
         is_conv_bf16_supported_(rocm.has_bf16_dtype_support()) {}
 
   bool SupportsLowPrecisionOperand(const HloInstruction& hlo,

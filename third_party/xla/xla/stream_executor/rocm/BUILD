@@ -664,6 +664,9 @@ cc_library(
         # setting of template depth 256
         "-ftemplate-depth-512",
     ],
+    local_defines = [
+        "MIOPEN_BETA_API=1",
+    ],
     tags = [
         "gpu",
         "rocm-only",
