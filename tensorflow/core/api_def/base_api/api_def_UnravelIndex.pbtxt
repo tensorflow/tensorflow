@@ -17,11 +17,11 @@ END
   out_arg {
     name: "output"
     description: <<END
-An 2-D (or 1-D if indices is 0-D) tensor where each row has the
-same shape as the indices array.
+A 2-D (or 1-D if indices is 0-D) integer tensor containing the coordinates,
+with shape `[len(dims), len(indices)]` (or `[len(dims)]` if `indices` is 0-D).
 END
   }
-  summary: "Converts an array of flat indices into a tuple of coordinate arrays."
+  summary: "Converts an array of flat indices into a tensor of coordinate arrays."
   description: <<END
 
 Example:
