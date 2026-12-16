@@ -70,6 +70,7 @@ namespace xla::cpu {
 namespace {
 using ::absl_testing::StatusIs;
 using ::testing::Each;
+using ::testing::ElementsAre;
 using ::testing::Eq;
 
 constexpr int kNumParticipants = 2;
@@ -206,6 +207,166 @@ class CountingGlooCommunicator final : public GlooCommunicator {
   absl::Status status_;
 };
 
+class CountingGatherCommunicator final : public GlooCommunicator {
+ public:
+  explicit CountingGatherCommunicator(bool fail = false)
+      : GlooCommunicator(/*context=*/nullptr, /*rank=*/0, /*num_ranks=*/2),
+        fail_(fail) {}
+
+  Future<> AllGather(se::DeviceAddressBase send, se::DeviceAddressBase receive,
+                     PrimitiveType dtype, size_t count,
+                     const Executor&) override {
+    ++calls_;
+    if (count_only_) {
+      return absl::OkStatus();
+    }
+    EXPECT_EQ(dtype, U8);
+    EXPECT_EQ(count, send.size());
+    EXPECT_EQ(receive.size(), 2 * send.size());
+    if (fail_) {
+      return absl::UnavailableError("injected all-gather failure");
+    }
+    auto* output = static_cast<char*>(receive.opaque());
+    std::memcpy(output, send.opaque(), send.size());
+    std::memset(output + send.size(), 0, send.size());
+    return absl::OkStatus();
+  }
+
+  int calls() const { return calls_; }
+  void set_count_only(bool count_only) { count_only_ = count_only; }
+
+ private:
+  int calls_ = 0;
+  bool count_only_ = false;
+  bool fail_;
+};
+
+TEST(GlooCollectives, AllGatherManyPacksMixedTypesAndRestoresRankOrder) {
+  CountingGatherCommunicator communicator;
+  Communicator::Executor executor;
+  std::vector<int32_t> a = {10, 20}, out_a(4);
+  std::vector<uint8_t> b = {3, 4, 5}, out_b(6);
+  const std::vector<Communicator::AllGatherBuffer> buffers = {
+      {AsDeviceMemory(a), AsDeviceMemory(out_a), S32, a.size()},
+      {AsDeviceMemory(b), AsDeviceMemory(out_b), U8, b.size()},
+      {se::DeviceAddressBase(), se::DeviceAddressBase(), F32, 0}};
+  ASSERT_OK(communicator.AllGatherMany(buffers, executor).Await());
+  EXPECT_EQ(communicator.calls(), 1);
+  EXPECT_THAT(out_a, ElementsAre(10, 20, 0, 0));
+  EXPECT_THAT(out_b, ElementsAre(3, 4, 5, 0, 0, 0));
+}
+
+TEST(GlooCollectives, AllGatherManyFallbackCallsEachBuffer) {
+  CountingGatherCommunicator communicator;
+  communicator.set_count_only(true);
+  Communicator::Executor executor;
+  std::vector<uint8_t> input(3 * 1024 * 1024), output(2 * input.size());
+  const Communicator::AllGatherBuffer large = {
+      AsDeviceMemory(input), AsDeviceMemory(output), U8, input.size()};
+  const Communicator::AllGatherBuffer small = {AsDeviceMemory(input),
+                                               AsDeviceMemory(output), U8, 1};
+  const Communicator::AllGatherBuffer subbyte = {AsDeviceMemory(input),
+                                                 AsDeviceMemory(output), S4, 1};
+  const Communicator::AllGatherBuffer empty = {se::DeviceAddressBase(),
+                                               se::DeviceAddressBase(), U8, 0};
+  ASSERT_OK(communicator.AllGatherMany({&large, 1}, executor).Await());
+  EXPECT_EQ(communicator.calls(), 1);
+  ASSERT_OK(communicator.AllGatherMany({small, subbyte}, executor).Await());
+  EXPECT_EQ(communicator.calls(), 3);
+  ASSERT_OK(communicator.AllGatherMany({large, large}, executor).Await());
+  EXPECT_EQ(communicator.calls(), 5);
+  ASSERT_OK(communicator.Communicator::AllGatherMany({large, empty}, executor)
+                .Await());
+  EXPECT_EQ(communicator.calls(), 7);
+}
+
+TEST(GlooCollectives, AllGatherManyAcceptsAnEmptyBatch) {
+  GlooCommunicator communicator(/*context=*/nullptr, /*rank=*/0,
+                                /*num_ranks=*/2);
+  const Communicator::AllGatherBuffer empty = {se::DeviceAddressBase(),
+                                               se::DeviceAddressBase(), U8, 0};
+  CpuCollectives::Executor executor(
+      MakeRendezvousKey({GlobalDeviceId(0), GlobalDeviceId(1)}), kTimeout);
+  ASSERT_OK(communicator.AllGatherMany({empty, empty}, executor).Await());
+}
+
+TEST(GlooCollectives, AllGatherManyOverTransport) {
+  const std::vector<GlobalDeviceId> devices = {GlobalDeviceId(0),
+                                               GlobalDeviceId(1)};
+  auto kv_store = std::make_shared<xla::InMemoryKeyValueStore>();
+
+  tsl::thread::ThreadPool thread_pool(tsl::Env::Default(), "BatchedAllGather",
+                                      2);
+  for (int rank = 0; rank < 2; ++rank) {
+    thread_pool.Schedule([&, rank] {
+      ASSERT_OK_AND_ASSIGN(auto communicator,
+                           GetCommunicator(devices, kv_store, rank));
+      CpuCollectives::Executor executor(MakeRendezvousKey(devices), kTimeout);
+      const Communicator::AllGatherBuffer empty = {
+          se::DeviceAddressBase(), se::DeviceAddressBase(), U8, 0};
+      for (int round = 0; round < 3; ++round) {
+        ASSERT_OK(
+            communicator->AllGatherMany({empty, empty}, executor).Await());
+        const std::vector<int32_t> ints = {100 * round + rank};
+        const std::vector<uint8_t> bytes = {static_cast<uint8_t>(rank + 10),
+                                            static_cast<uint8_t>(rank + 20)};
+        std::vector<int32_t> int_output(2);
+        std::vector<uint8_t> byte_output(4);
+        const Communicator::AllGatherBuffer int_buffer = {
+            AsDeviceMemory(ints), AsDeviceMemory(int_output), S32, ints.size()};
+        const Communicator::AllGatherBuffer byte_buffer = {
+            AsDeviceMemory(bytes), AsDeviceMemory(byte_output), U8,
+            bytes.size()};
+        ASSERT_OK(
+            communicator
+                ->AllGatherMany({int_buffer, empty, byte_buffer}, executor)
+                .Await());
+        EXPECT_THAT(int_output, ElementsAre(100 * round, 100 * round + 1));
+        EXPECT_THAT(byte_output, ElementsAre(10, 20, 11, 21));
+      }
+    });
+  }
+}
+
+TEST(GlooCollectives, AllGatherManyRejectsInvalidBuffers) {
+  CountingGatherCommunicator communicator;
+  Communicator::Executor executor;
+  std::vector<uint8_t> input(1), output(2);
+  const Communicator::AllGatherBuffer valid = {AsDeviceMemory(input),
+                                               AsDeviceMemory(output), U8, 1};
+  auto invalid = valid;
+  invalid.count = 2;
+  EXPECT_THAT(communicator.AllGatherMany({valid, invalid}, executor).Await(),
+              absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
+  invalid = valid;
+  invalid.send_buffer = se::DeviceAddressBase(nullptr, 1);
+  EXPECT_THAT(communicator.AllGatherMany({valid, invalid}, executor).Await(),
+              absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
+  const Communicator::AllGatherBuffer subbyte = {AsDeviceMemory(input),
+                                                 AsDeviceMemory(output), S4, 1};
+  EXPECT_THAT(communicator.AllGatherMany({subbyte, invalid}, executor).Await(),
+              absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
+  const Communicator::AllGatherBuffer undersized_subbyte = {
+      AsDeviceMemory(input), AsDeviceMemory(output), S4, 2};
+  EXPECT_THAT(
+      communicator.AllGatherMany({valid, undersized_subbyte}, executor).Await(),
+      absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_EQ(communicator.calls(), 0);
+}
+
+TEST(GlooCollectives, AllGatherManyLeavesOutputsOnTransportFailure) {
+  CountingGatherCommunicator communicator(/*fail=*/true);
+  Communicator::Executor executor;
+  std::vector<uint8_t> input = {4}, first = {5, 6}, second = {7, 8};
+  const std::vector<Communicator::AllGatherBuffer> buffers = {
+      {AsDeviceMemory(input), AsDeviceMemory(first), U8, input.size()},
+      {AsDeviceMemory(input), AsDeviceMemory(second), U8, input.size()}};
+  EXPECT_THAT(communicator.AllGatherMany(buffers, executor).Await(),
+              absl_testing::StatusIs(absl::StatusCode::kUnavailable));
+  EXPECT_THAT(first, ElementsAre(5, 6));
+  EXPECT_THAT(second, ElementsAre(7, 8));
+}
+
 TEST(GlooCollectives, AllReduceManyCoalescesBuffers) {
   CountingGlooCommunicator communicator;
   Communicator::Executor executor;
@@ -293,6 +454,46 @@ TEST(GlooCollectives, AllReduceManyRejectsOverflowCount) {
           .Await(),
       StatusIs(absl::StatusCode::kInvalidArgument));
   EXPECT_EQ(communicator.calls(), 0);
+}
+
+TEST(GlooCollectives, AllGatherManyAcrossFourRanks) {
+  constexpr int ranks = 4;
+  auto kv_store = std::make_shared<InMemoryKeyValueStore>();
+  std::vector<GlobalDeviceId> devices;
+  for (int rank = 0; rank < ranks; ++rank) {
+    devices.emplace_back(rank);
+  }
+  tsl::thread::ThreadPool pool(tsl::Env::Default(), "AllGatherMany", ranks);
+  for (int rank = 0; rank < ranks; ++rank) {
+    pool.Schedule([&, rank] {
+      ASSERT_OK_AND_ASSIGN(auto communicator,
+                           GetCommunicator(devices, kv_store, rank));
+      const RendezvousKey key = MakeRendezvousKey(devices);
+      CpuCollectives::Executor executor(key, kTimeout);
+      std::vector<int32_t> ids{rank};
+      std::vector<int32_t> gathered_ids(ranks);
+      std::vector<std::vector<uint8_t>> input(32), output(32);
+      std::vector<Communicator::AllGatherBuffer> buffers;
+      buffers.push_back(
+          {AsDeviceMemory(ids), AsDeviceMemory(gathered_ids), S32, ids.size()});
+      for (size_t i = 0; i < input.size(); ++i) {
+        input[i].assign(i, static_cast<uint8_t>(rank * 32 + i));
+        output[i].resize(i * ranks);
+        buffers.push_back({AsDeviceMemory(input[i]), AsDeviceMemory(output[i]),
+                           U8, input[i].size()});
+      }
+      ASSERT_OK(communicator->AllGatherMany(buffers, executor).Await());
+      for (int peer = 0; peer < ranks; ++peer) {
+        EXPECT_EQ(gathered_ids[peer], peer);
+        for (size_t i = 0; i < output.size(); ++i) {
+          for (size_t j = 0; j < i; ++j) {
+            EXPECT_EQ(output[i][peer * i + j],
+                      static_cast<uint8_t>(peer * 32 + i));
+          }
+        }
+      }
+    });
+  }
 }
 
 TEST(GlooCollectives, AllReduceManyAcrossRanks) {

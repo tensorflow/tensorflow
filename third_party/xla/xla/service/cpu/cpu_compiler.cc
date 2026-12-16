@@ -107,6 +107,7 @@ limitations under the License.
 #include "xla/hlo/pass/hlo_pass_pipeline.h"
 #include "xla/hlo/transforms/call_inliner.h"
 #include "xla/hlo/transforms/change_op_data_type.h"
+#include "xla/hlo/transforms/collectives/all_gather_combiner.h"
 #include "xla/hlo/transforms/collectives/all_reduce_promotion.h"
 #include "xla/hlo/transforms/collectives/all_to_all_decomposer.h"
 #include "xla/hlo/transforms/collectives/async_collective_custom_call_rewriter.h"
@@ -1034,6 +1035,15 @@ absl::Status CpuCompiler::RunHloPassesAfterLayoutAssn(
   constexpr int64_t kCombineBytes = std::numeric_limits<int64_t>::max();
   constexpr int64_t kCombineCount = 256;
   pipeline.AddPass<CpuAllReduceCombiner>(kCombineBytes, kCombineCount);
+  const int64_t all_gather_threshold =
+      module->config()
+          .debug_options()
+          .xla_cpu_all_gather_combine_threshold_bytes();
+  if (all_gather_threshold > 0) {
+    pipeline.AddPass<AllGatherCombiner>(all_gather_threshold,
+                                        /*combine_threshold_count=*/64,
+                                        /*combine_by_dim=*/true);
+  }
   pipeline.AddPass<TupleSimplifier>();
 
   // The LayoutAssignment pass may leave behind kCopy instructions which are

@@ -47,6 +47,7 @@ limitations under the License.
 #include "gloo/types.h"
 #include "xla/backends/cpu/collectives/cpu_collectives.h"
 #include "xla/backends/cpu/collectives/gloo_reduce_scatter.h"
+#include "xla/backends/cpu/collectives/packed_all_gather.h"
 #include "xla/core/collectives/communicator.h"
 #include "xla/core/collectives/rank_id.h"
 #include "xla/core/collectives/reduction_kind.h"
@@ -66,6 +67,60 @@ GlooCommunicator::GlooCommunicator(std::shared_ptr<gloo::Context> context,
     : context_(std::move(context)), rank_(rank), num_ranks_(num_ranks) {}
 
 GlooCommunicator::~GlooCommunicator() = default;
+
+Future<> GlooCommunicator::AllGatherMany(
+    absl::Span<const AllGatherBuffer> buffers, const Executor& executor) {
+  if (buffers.size() <= 1) {
+    return Communicator::AllGatherMany(buffers, executor);
+  }
+  if (num_ranks_ == 0) {
+    return absl::InvalidArgumentError("All-gather requires at least one rank");
+  }
+
+  std::vector<PackedAllGather::Buffer> copies;
+  copies.reserve(buffers.size());
+  bool has_subbyte = false;
+  for (const AllGatherBuffer& buffer : buffers) {
+    if (!primitive_util::IsArrayType(buffer.dtype)) {
+      return absl::InvalidArgumentError("Invalid all-gather datatype");
+    }
+    if (primitive_util::IsSubByteNonPredType(buffer.dtype)) {
+      has_subbyte = true;
+    }
+    const size_t width = primitive_util::ByteWidth(buffer.dtype);
+    if (width == 0 || buffer.count > buffer.send_buffer.size() / width ||
+        buffer.count > buffer.recv_buffer.size() / width / num_ranks_) {
+      return absl::InvalidArgumentError("Invalid all-gather buffer size");
+    }
+    const size_t bytes = buffer.count * width;
+    if (bytes != 0 &&
+        (!buffer.send_buffer.opaque() || !buffer.recv_buffer.opaque())) {
+      return absl::InvalidArgumentError("Null all-gather buffer");
+    }
+    copies.push_back(
+        {buffer.send_buffer.opaque(), buffer.recv_buffer.opaque(), bytes});
+  }
+  if (has_subbyte) {
+    return Communicator::AllGatherMany(buffers, executor);
+  }
+
+  constexpr size_t kScratchLimit = 8 * 1024 * 1024;
+  std::optional<PackedAllGather> layout =
+      PackedAllGather::Create(copies, num_ranks_, kScratchLimit);
+  if (!layout || layout->packet_bytes() == 0) {
+    return Communicator::AllGatherMany(buffers, executor);
+  }
+  auto send = std::make_unique_for_overwrite<char[]>(layout->packet_bytes());
+  auto receive =
+      std::make_unique_for_overwrite<char[]>(layout->receive_bytes());
+  ABSL_RETURN_IF_ERROR(layout->Pack(copies, send.get()));
+  auto input = se::DeviceAddressBase(send.get(), layout->packet_bytes());
+  auto output = se::DeviceAddressBase(receive.get(), layout->receive_bytes());
+  ABSL_RETURN_IF_ERROR(
+      AllGather(input, output, U8, layout->packet_bytes(), executor).Await());
+  ABSL_RETURN_IF_ERROR(layout->Unpack(copies, receive.get()));
+  return absl::OkStatus();
+}
 
 Future<> GlooCommunicator::AllReduceMany(
     absl::Span<const AllReduceBuffer> buffers, PrimitiveType dtype,
@@ -396,6 +451,10 @@ Future<> GlooCommunicator::AllGather(se::DeviceAddressBase send_buffer,
   ABSL_ASSIGN_OR_RETURN(auto cpu_executor, CpuCollectives::TryCast(&executor));
   uint32_t tag = NextTag(cpu_executor->rendezvous_key());
   size_t chunk_bytes = count * primitive_util::ByteWidth(dtype);
+
+  if (chunk_bytes == 0) {
+    return absl::OkStatus();
+  }
 
   gloo::AllgatherOptions options(context_);
   options.setTag(tag);

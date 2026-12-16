@@ -150,6 +150,26 @@ class Communicator {
                              PrimitiveType dtype, size_t count,
                              const Executor& executor) = 0;
 
+  struct AllGatherBuffer {
+    se::DeviceAddressBase send_buffer;
+    se::DeviceAddressBase recv_buffer;
+    PrimitiveType dtype;
+    size_t count;
+  };
+
+  // Independent buffers in identical order on all ranks. Descriptors are
+  // consumed before returning; buffers remain live until completion.
+  virtual Future<> AllGatherMany(absl::Span<const AllGatherBuffer> buffers,
+                                 const Executor& executor) {
+    absl::InlinedVector<Future<>, 4> futures;
+    futures.reserve(buffers.size());
+    for (const auto& buffer : buffers) {
+      futures.push_back(AllGather(buffer.send_buffer, buffer.recv_buffer,
+                                  buffer.dtype, buffer.count, executor));
+    }
+    return JoinFutures(futures);
+  }
+
   // Sends data from `send_buffer` to `target_ranks` and receives data from
   // `source_rank` into `recv_buffer`. If `source_rank` is not specified, the
   // output is filled with zeros.

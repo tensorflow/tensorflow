@@ -205,6 +205,7 @@ cc_library(
         "//xla/hlo/transforms:topk_rewriter",
         "//xla/hlo/transforms:while_loop_invariant_code_motion",
         "//xla/hlo/transforms:while_loop_trip_count_annotator",
+        "//xla/hlo/transforms/collectives:all_gather_combiner",
         "//xla/hlo/transforms/collectives:all_reduce_promotion",
         "//xla/hlo/transforms/collectives:all_to_all_decomposer",
         "//xla/hlo/transforms/collectives:async_collective_custom_call_rewriter",

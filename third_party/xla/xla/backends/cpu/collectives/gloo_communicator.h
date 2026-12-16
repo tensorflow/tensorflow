@@ -74,6 +74,9 @@ class GlooCommunicator : public Communicator {
                      se::DeviceAddressBase recv_buffer, PrimitiveType dtype,
                      size_t count, const Executor& executor) override;
 
+  Future<> AllGatherMany(absl::Span<const AllGatherBuffer> buffers,
+                         const Executor& executor) override;
+
   Future<> ReduceScatter(se::DeviceAddressBase send_buffer,
                          se::DeviceAddressBase recv_buffer, PrimitiveType dtype,
                          size_t count, ReductionKind reduction_kind,

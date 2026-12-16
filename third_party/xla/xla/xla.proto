@@ -220,7 +220,7 @@ message DebugOptions {
   }
 
   // clang-format off
-  // go/keep-sorted start newline_separated=yes skip_lines=1 ignore_prefixes=["optional bool","optional int32","optional string", "optional XnnGraphFusionMode", "repeated LibraryFusionType", "optional CpuSchedulerType"]
+  // go/keep-sorted start newline_separated=yes skip_lines=1 ignore_prefixes=["optional bool","optional int32","optional int64","optional string", "optional XnnGraphFusionMode", "repeated LibraryFusionType", "optional CpuSchedulerType"]
   // clang-format on
   enum CpuSchedulerType {
     // Balances memory consumption and concurrency.
@@ -249,6 +249,10 @@ message DebugOptions {
 
   // XLA:CPU optimization preset.
   optional CpuOptPreset xla_cpu_opt_preset = 467;
+
+  // Maximum result bytes in an opt-in CPU all-gather combination.
+  // Zero disables combining.
+  optional int64 xla_cpu_all_gather_combine_threshold_bytes = 598;
 
   // When true, XLA:CPU bundles all compiled kernels into a single shared
   // object.
@@ -2172,7 +2176,7 @@ message DebugOptions {
   // buffers.
   optional bool xla_gpu_experimental_explicit_launch_ordering = 595;
 
-  // Next id: 598
+  // Next id: 599
 
   // Extra options to pass to the compilation backend (e.g. LLVM); specific
   // interpretation of these values is left to the backend.

@@ -280,6 +280,27 @@ xla_cc_test(
 )
 
 cc_library(
+    name = "packed_all_gather",
+    srcs = ["packed_all_gather.cc"],
+    hdrs = ["packed_all_gather.h"],
+    deps = [
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/types:span",
+    ],
+)
+
+xla_cc_test(
+    name = "packed_all_gather_test",
+    srcs = ["packed_all_gather_test.cc"],
+    deps = [
+        ":packed_all_gather",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+cc_library(
     name = "gloo_communicator",
     srcs = [
         "gloo_communicator.cc",
@@ -296,6 +317,7 @@ cc_library(
     features = ["-use_header_modules"],
     deps = [
         ":cpu_collectives",
+        ":packed_all_gather",
         "//xla:executable_run_options",
         "//xla:future",
         "//xla:shape_util",

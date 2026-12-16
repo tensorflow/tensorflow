@@ -15,10 +15,10 @@ limitations under the License.
 
 #include "xla/backends/cpu/runtime/all_gather_thunk.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <utility>
-#include <vector>
 
 #include "absl/container/inlined_vector.h"
 #include "absl/log/log.h"
@@ -78,15 +78,15 @@ tsl::AsyncValueRef<AllGatherThunk::ExecuteEvent> AllGatherThunk::Execute(
       [&](const RendezvousKey& key, Communicator& comm) {
         CpuCollectives::Executor executor(key, DefaultCollectiveTimeout());
 
-        std::vector<Future<>> futures(data.source.size());
-        for (int32_t i = 0; i < data.source.size(); ++i) {
+        absl::InlinedVector<Communicator::AllGatherBuffer, 4> buffers;
+        buffers.reserve(data.source.size());
+        for (size_t i = 0; i < data.source.size(); ++i) {
           const Shape& shape = source_shape(i);
-          futures[i] = comm.AllGather(data.source[i], data.destination[i],
-                                      shape.element_type(),
-                                      ShapeUtil::ElementsIn(shape), executor);
+          buffers.push_back(
+              {data.source[i], data.destination[i], shape.element_type(),
+               static_cast<size_t>(ShapeUtil::ElementsIn(shape))});
         }
-
-        return JoinFutures(futures);
+        return comm.AllGatherMany(buffers, executor);
       });
 
   return ToExecuteEvent(future);
