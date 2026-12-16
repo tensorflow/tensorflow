@@ -178,7 +178,8 @@ bool IsSupportedCudnnFusion(const HloInstruction& instr,
   }
 
   if (hero->opcode() == HloOpcode::kConvolution) {
-    return true;
+    // Only fusions built by ConvFusionRewriter are supported.
+    return IsCudnnFusion(instr);
   }
 
   if (hero->opcode() == HloOpcode::kRaggedDot) {

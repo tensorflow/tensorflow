@@ -486,8 +486,8 @@ class ConvDimensionAdapter {
     ConvolutionKind convolution_kind =
         DynCast<HloConvolutionInstruction>(maybe_conv)->convolution_kind();
     if (convolution_kind == CONVOLUTION_KIND_UNSET) {
-      LOG(ERROR) << "Conv kind is not set.";
-      return std::nullopt;
+      return absl::UnimplementedError(absl::StrCat(
+          "Conv kind is not set for instruction: ", maybe_conv->ToString()));
     }
 
     ConvolutionDimensionNumbers dnums_for_layout =

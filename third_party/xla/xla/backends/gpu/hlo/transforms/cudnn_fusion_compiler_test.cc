@@ -49,6 +49,7 @@ namespace {
 
 using ::absl_testing::StatusIs;
 using ::testing::ElementsAre;
+using ::testing::HasSubstr;
 
 // Runs CuDnnFusionCompiler on the module's single cuDNN fusion and returns the
 // serialized cuDNN graph as JSON.
@@ -493,6 +494,33 @@ TEST_F(CudnnFusionCompilerConstTest,
                   stream_executor()->AsDnn(),
                   stream_executor()->GetDeviceDescription(), *fusion),
               StatusIs(absl::StatusCode::kUnimplemented));
+}
+
+TEST_F(CudnnFusionCompilerConstTest,
+       GetAvailablePlanCountRejectsUnsetConvKind) {
+  constexpr absl::string_view kHlo = R"(
+  fusion1 {
+    p0 = f32[4,48,48,64] parameter(0)
+    p1 = f32[64,3,3,64] parameter(1)
+    ROOT conv = f32[4,48,48,64] convolution(p0, p1),
+      window={size=3x3 pad=1_1x1_1}, dim_labels=b01f_o01i->b01f
+  }
+
+  ENTRY e {
+    p0 = f32[4,48,48,64] parameter(0)
+    p1 = f32[64,3,3,64] parameter(1)
+    ROOT _ = f32[4,48,48,64] fusion(p0, p1), kind=kCustom, calls=fusion1,
+      backend_config={"fusion_backend_config": {"kind": "__cudnn$fusion"}}
+  })";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> hlo_module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  auto* fusion = Cast<HloFusionInstruction>(
+      hlo_module->entry_computation()->root_instruction());
+  EXPECT_THAT(CuDnnFusionCompiler::GetAvailablePlanCount(
+                  stream_executor()->AsDnn(),
+                  stream_executor()->GetDeviceDescription(), *fusion),
+              StatusIs(absl::StatusCode::kUnimplemented,
+                       HasSubstr("Conv kind is not set")));
 }
 
 TEST_F(CudnnFusionCompilerConstTest, ReusesGraphsFromCache) {
