@@ -24,6 +24,7 @@ limitations under the License.
 #include <vector>
 
 #include <gtest/gtest.h>
+#include "absl/cleanup/cleanup.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/status_matchers.h"
@@ -39,6 +40,7 @@ limitations under the License.
 #include "xla/future.h"
 #include "xla/hlo/builder/xla_computation.h"
 #include "xla/hlo/ir/hlo_module.h"
+#include "xla/hlo/ir/hlo_sharding.h"
 #include "xla/hlo/parser/hlo_parser.h"
 #include "xla/literal.h"
 #include "xla/literal_util.h"
@@ -49,6 +51,7 @@ limitations under the License.
 #include "xla/pjrt/scoped_async_tracking_event.h"
 #include "xla/runtime/chip_id.h"
 #include "xla/runtime/device_id.h"
+#include "xla/service/compilation_environments.h"
 #include "xla/service/device_assignment.h"
 #include "xla/service/fake_multi_host_pjrt_client.h"
 #include "xla/service/hlo_runner_interface.h"
@@ -66,6 +69,7 @@ namespace xla {
 namespace {
 
 using ::absl_testing::StatusIs;
+using ::testing::EndsWith;
 using ::testing::Optional;
 using ::testing::StartsWith;
 
@@ -276,16 +280,6 @@ class FakeClient : public PjRtClient {
   PjRtPlatformId platform_id_ = tsl::Fingerprint64(platform_name_);
 };
 
-// Fake module with run_hlo_passes=false.
-constexpr absl::string_view kModuleSerializedName =
-    "a83d1d9a594b0f1fbc4227408abcdc6a.bin.gz";
-// Fake module with run_hlo_passes=true.
-constexpr absl::string_view kModuleWithRunHloPassesSerializedName =
-    "1f51ba5f389ad07cbe268573dd21a94e.bin.gz";
-// Fake module with a compilation environment set.
-constexpr absl::string_view kModuleWithCompEnvSerializedName =
-    "9385c25a58e7d6d47e56af1dd950b7d1.bin.gz";
-
 class ArtifactDirTest : public ::testing::Test {
  public:
   void SetUp() override {
@@ -304,17 +298,28 @@ class ArtifactDirTest : public ::testing::Test {
 
 using CompilePhaseHloRunnerTest = ArtifactDirTest;
 
-// Tests that a call to CreateExecutable places the file in the right location.
+// Tests that a call to CreateExecutable deterministically writes a .bin.gz
+// artifact file.
 TEST_F(CompilePhaseHloRunnerTest, CreateExecutablePlacesFileCorrectly) {
   CompilePhaseHloRunner runner(std::make_unique<FakeClient>(), artifact_dir_);
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> m, CreateFakeModule());
-  ASSERT_OK(
-      runner.CreateExecutable(std::move(m), /*run_hlo_passes=*/false).status());
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> m1, CreateFakeModule());
+  ASSERT_OK(runner.CreateExecutable(std::move(m1), /*run_hlo_passes=*/false)
+                .status());
 
   std::vector<std::string> children;
   ASSERT_OK(tsl::Env::Default()->GetChildren(artifact_dir_, &children));
   ASSERT_EQ(children.size(), 1);
-  ASSERT_EQ(children[0], kModuleSerializedName);
+  EXPECT_THAT(children[0], EndsWith(".bin.gz"));
+  EXPECT_EQ(children[0].size(), 32 + absl::string_view(".bin.gz").size());
+
+  // Recompiling an identical module must produce the exact same filename.
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> m2, CreateFakeModule());
+  ASSERT_OK(runner.CreateExecutable(std::move(m2), /*run_hlo_passes=*/false)
+                .status());
+  std::vector<std::string> children_after_recompile;
+  ASSERT_OK(tsl::Env::Default()->GetChildren(artifact_dir_,
+                                             &children_after_recompile));
+  EXPECT_EQ(children_after_recompile, children);
 }
 
 // Tests that a CreateExecutable call with different run_hlo_passes value places
@@ -322,22 +327,21 @@ TEST_F(CompilePhaseHloRunnerTest, CreateExecutablePlacesFileCorrectly) {
 TEST_F(CompilePhaseHloRunnerTest,
        CreateExecutablePlacesFilesCorrectlyWithDifferentRunHloPasses) {
   CompilePhaseHloRunner runner(std::make_unique<FakeClient>(), artifact_dir_);
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> m, CreateFakeModule());
-  ASSERT_OK(runner.CreateExecutable(std::move(m), /*run_hlo_passes=*/true));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> m1, CreateFakeModule());
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> m2, CreateFakeModule());
+  ASSERT_OK(runner.CreateExecutable(std::move(m1), /*run_hlo_passes=*/false));
+  ASSERT_OK(runner.CreateExecutable(std::move(m2), /*run_hlo_passes=*/true));
 
   std::vector<std::string> children;
   ASSERT_OK(tsl::Env::Default()->GetChildren(artifact_dir_, &children));
-  ASSERT_EQ(children.size(), 1);
-  ASSERT_EQ(children[0], kModuleWithRunHloPassesSerializedName);
+  EXPECT_EQ(children.size(), 2);
 }
 
 // Tests that a CreateExecutable call with a different compilation
 // environment places the file in a different location.
 TEST_F(CompilePhaseHloRunnerTest,
        CreateExecutablePlacesFilesCorrectlyWithCompilationEnvironment) {
-  CompilePhaseHloRunner runner(std::make_unique<FakeClient>(), artifact_dir_);
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> m, CreateFakeModule());
-  m->comp_envs().RegisterProcessNewEnvFn(
+  CompilationEnvironments::RegisterProcessNewEnvFn(
       test::TestCompilationEnvironment1::GetDescriptor(),
       [](std::unique_ptr<tsl::protobuf::Message> msg) {
         std::unique_ptr<test::TestCompilationEnvironment1> env(
@@ -346,16 +350,94 @@ TEST_F(CompilePhaseHloRunnerTest,
         if (env == nullptr) {
           env = std::make_unique<test::TestCompilationEnvironment1>();
         }
-        env->set_some_flag(42);
         return env;
       });
-  ASSERT_OK(m->comp_envs().InitializeAllKnownEnvs());
-  ASSERT_OK(runner.CreateExecutable(std::move(m), /*run_hlo_passes=*/false));
+  absl::Cleanup deregister = []() {
+    CompilationEnvironments::DeregisterProcessNewEnvFn(
+        test::TestCompilationEnvironment1::GetDescriptor());
+  };
+
+  CompilePhaseHloRunner runner(std::make_unique<FakeClient>(), artifact_dir_);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> m1, CreateFakeModule());
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> m2, CreateFakeModule());
+  m2->comp_envs()
+      .GetMutableEnv<test::TestCompilationEnvironment1>()
+      .set_some_flag(42);
+  ASSERT_OK(runner.CreateExecutable(std::move(m1), /*run_hlo_passes=*/false));
+  ASSERT_OK(runner.CreateExecutable(std::move(m2), /*run_hlo_passes=*/false));
 
   std::vector<std::string> children;
   ASSERT_OK(tsl::Env::Default()->GetChildren(artifact_dir_, &children));
-  ASSERT_EQ(children.size(), 1);
-  ASSERT_EQ(children[0], kModuleWithCompEnvSerializedName);
+  EXPECT_EQ(children.size(), 2);
+}
+
+// Tests that non semantic dump options do not change the AOT key, so test time
+// dump flags still hit precompiled artifacts.
+TEST_F(CompilePhaseHloRunnerTest,
+       CreateExecutableIgnoresNonSemanticDumpDebugOptions) {
+  CompilePhaseHloRunner compile_runner(std::make_unique<FakeClient>(),
+                                       artifact_dir_);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> compile_module,
+                       CreateFakeModule());
+  ASSERT_OK(compile_runner.CreateExecutable(std::move(compile_module),
+                                            /*run_hlo_passes=*/false));
+
+  ExecutePhaseHloRunner execute_runner(std::make_unique<FakeClient>(),
+                                       artifact_dir_,
+                                       /*compile_if_not_found=*/false);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> execute_module,
+                       CreateFakeModule());
+  execute_module->mutable_config().mutable_debug_options().set_xla_dump_to(
+      "/tmp/xla_dump");
+  execute_module->mutable_config()
+      .mutable_debug_options()
+      .set_xla_dump_hlo_as_text(true);
+  EXPECT_OK(execute_runner.CreateExecutable(std::move(execute_module),
+                                            /*run_hlo_passes=*/false));
+}
+
+// Tests that two HLO modules differing only in a large (>10 element) constant
+// produce distinct artifact filenames rather than colliding on `{...}`.
+TEST_F(CompilePhaseHloRunnerTest,
+       CreateExecutablePlacesFilesCorrectlyWithLargeConstants) {
+  constexpr absl::string_view kHlo1 = R"(
+HloModule large_constant_module, entry_computation_layout={()->s32[16]}
+
+ENTRY %entry () -> s32[16] {
+  ROOT %c = s32[16] constant({0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15})
+}
+)";
+  constexpr absl::string_view kHlo2 = R"(
+HloModule large_constant_module, entry_computation_layout={()->s32[16]}
+
+ENTRY %entry () -> s32[16] {
+  ROOT %c = s32[16] constant({0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 99})
+}
+)";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> m1,
+                       ParseAndReturnUnverifiedModule(kHlo1));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> m2,
+                       ParseAndReturnUnverifiedModule(kHlo2));
+
+  CompilePhaseHloRunner compile_runner(std::make_unique<FakeClient>(),
+                                       artifact_dir_);
+  ASSERT_OK(compile_runner.CreateExecutable(m1->Clone(""),
+                                            /*run_hlo_passes=*/false));
+  ASSERT_OK(compile_runner.CreateExecutable(m2->Clone(""),
+                                            /*run_hlo_passes=*/false));
+
+  std::vector<std::string> children;
+  ASSERT_OK(tsl::Env::Default()->GetChildren(artifact_dir_, &children));
+  EXPECT_EQ(children.size(), 2);
+
+  ExecutePhaseHloRunner execute_runner(std::make_unique<FakeClient>(),
+                                       artifact_dir_,
+                                       /*compile_if_not_found=*/false,
+                                       /*fail_duplicate_loads=*/true);
+  EXPECT_OK(
+      execute_runner.CreateExecutable(std::move(m1), /*run_hlo_passes=*/false));
+  EXPECT_OK(
+      execute_runner.CreateExecutable(std::move(m2), /*run_hlo_passes=*/false));
 }
 
 // Tests that a CreateExecutable call with a different device assignment
@@ -377,9 +459,76 @@ TEST_F(CompilePhaseHloRunnerTest,
   ASSERT_OK(runner.CreateExecutable(std::move(m1), /*run_hlo_passes=*/false));
   ASSERT_OK(runner.CreateExecutable(std::move(m2), /*run_hlo_passes=*/false));
 
+  // Verify fields omitted by HloModuleConfig::ToProto() also separate keys.
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> m3, CreateFakeModule());
+  m3->mutable_config().set_static_device_assignment(da1);
+  m3->mutable_config().set_page_size_kib(64);
+  ASSERT_OK(runner.CreateExecutable(std::move(m3), /*run_hlo_passes=*/false));
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> m4, CreateFakeModule());
+  m4->mutable_config().set_static_device_assignment(da1);
+  m4->mutable_config().set_pre_simulation_device_assignment(da2);
+  ASSERT_OK(runner.CreateExecutable(std::move(m4), /*run_hlo_passes=*/false));
+
   std::vector<std::string> children;
   ASSERT_OK(tsl::Env::Default()->GetChildren(artifact_dir_, &children));
-  EXPECT_EQ(children.size(), 2);
+  EXPECT_EQ(children.size(), 4);
+}
+
+// Tests that identical HLO modules differing in HloModuleConfig fields produce
+// distinct artifact filenames.
+TEST_F(CompilePhaseHloRunnerTest,
+       CreateExecutablePlacesFilesCorrectlyWithDifferentModuleConfig) {
+  CompilePhaseHloRunner runner(std::make_unique<FakeClient>(), artifact_dir_);
+  const std::vector<std::function<void(HloModule*)>> mutators = {
+      [](HloModule*) {},
+      [](HloModule* m) {
+        m->mutable_config()
+            .mutable_debug_options()
+            .set_xla_disable_all_hlo_passes(
+                !m->config().debug_options().xla_disable_all_hlo_passes());
+      },
+      [](HloModule* m) {
+        m->mutable_config().set_use_spmd_partitioning(
+            !m->config().use_spmd_partitioning());
+      },
+      [](HloModule* m) {
+        m->mutable_config().set_fdo_profile("custom_fdo_profile");
+      },
+  };
+  for (const auto& mutate : mutators) {
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> m, CreateFakeModule());
+    mutate(m.get());
+    ASSERT_OK(runner.CreateExecutable(std::move(m), /*run_hlo_passes=*/false));
+  }
+
+  std::vector<std::string> children;
+  ASSERT_OK(tsl::Env::Default()->GetChildren(artifact_dir_, &children));
+  EXPECT_EQ(children.size(), mutators.size());
+}
+
+// Tests that identical HLO modules differing only in module-level SPMD
+// shardings produce distinct artifact filenames.
+TEST_F(CompilePhaseHloRunnerTest,
+       CreateExecutablePlacesFilesCorrectlyWithSpmdShardings) {
+  CompilePhaseHloRunner runner(std::make_unique<FakeClient>(), artifact_dir_);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> m1, CreateFakeModule());
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> m2, CreateFakeModule());
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> m3, CreateFakeModule());
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> m4, CreateFakeModule());
+
+  m2->set_spmd_output_sharding(HloSharding::Replicate());
+  m3->set_spmd_parameters_shardings({HloSharding::Replicate()});
+  m4->set_spmd_parameters_shardings({HloSharding::SingleDevice(0)});
+
+  ASSERT_OK(runner.CreateExecutable(std::move(m1), /*run_hlo_passes=*/false));
+  ASSERT_OK(runner.CreateExecutable(std::move(m2), /*run_hlo_passes=*/false));
+  ASSERT_OK(runner.CreateExecutable(std::move(m3), /*run_hlo_passes=*/false));
+  ASSERT_OK(runner.CreateExecutable(std::move(m4), /*run_hlo_passes=*/false));
+
+  std::vector<std::string> children;
+  ASSERT_OK(tsl::Env::Default()->GetChildren(artifact_dir_, &children));
+  EXPECT_EQ(children.size(), 4);
 }
 
 using ExecutePhaseHloRunnerTest = ArtifactDirTest;
@@ -387,8 +536,13 @@ using ExecutePhaseHloRunnerTest = ArtifactDirTest;
 // Tests that a call to CreateExecutable reads the file from the correct path
 // and deserializes the right contents.
 TEST_F(ExecutePhaseHloRunnerTest, CreateExecutableReadsFileCorrectly) {
-  ASSERT_OK(CompilePhaseHloRunner::WriteCompressedExecutable(
-      tsl::io::JoinPath(artifact_dir_, kModuleSerializedName), "hello world"));
+  CompilePhaseHloRunner compile_runner(std::make_unique<FakeClient>(),
+                                       artifact_dir_);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> compile_module,
+                       CreateFakeModule());
+  ASSERT_OK(compile_runner.CreateExecutable(std::move(compile_module),
+                                            /*run_hlo_passes=*/false));
+
   absl::Notification notification;
   std::optional<std::string> serialized_representation_read = std::nullopt;
   ExecutePhaseHloRunner runner(
@@ -398,7 +552,7 @@ TEST_F(ExecutePhaseHloRunnerTest, CreateExecutableReadsFileCorrectly) {
             serialized_representation_read = serialized;
             notification.Notify();
           }),
-      artifact_dir_);
+      artifact_dir_, /*compile_if_not_found=*/false);
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> m, CreateFakeModule());
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<OpaqueExecutable> executable,
@@ -406,14 +560,20 @@ TEST_F(ExecutePhaseHloRunnerTest, CreateExecutableReadsFileCorrectly) {
 
   ASSERT_TRUE(notification.WaitForNotificationWithTimeout(absl::Seconds(5)));
   ASSERT_TRUE(serialized_representation_read.has_value());
-  ASSERT_EQ(*serialized_representation_read, "hello world");
+  ASSERT_EQ(*serialized_representation_read, "serialized executable");
 }
 
 TEST_F(ExecutePhaseHloRunnerTest,
        CreateExecutableFailsOnDuplicateLoadIfFeatureEnabled) {
-  ASSERT_OK(CompilePhaseHloRunner::WriteCompressedExecutable(
-      tsl::io::JoinPath(artifact_dir_, kModuleSerializedName), "hello world"));
-  ExecutePhaseHloRunner runner(std::make_unique<FakeClient>(), artifact_dir_);
+  CompilePhaseHloRunner compile_runner(std::make_unique<FakeClient>(),
+                                       artifact_dir_);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> compile_module,
+                       CreateFakeModule());
+  ASSERT_OK(compile_runner.CreateExecutable(std::move(compile_module),
+                                            /*run_hlo_passes=*/false));
+
+  ExecutePhaseHloRunner runner(std::make_unique<FakeClient>(), artifact_dir_,
+                               /*compile_if_not_found=*/false);
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> m, CreateFakeModule());
   ASSERT_OK(runner.CreateExecutable(m->Clone(""), /*run_hlo_passes=*/false));
   EXPECT_THAT(
@@ -427,8 +587,13 @@ TEST_F(ExecutePhaseHloRunnerTest,
 
 TEST_F(ExecutePhaseHloRunnerTest,
        CreateExecutableSucceedsOnDuplicateLoadIfFeatureDisabled) {
-  ASSERT_OK(CompilePhaseHloRunner::WriteCompressedExecutable(
-      tsl::io::JoinPath(artifact_dir_, kModuleSerializedName), "hello world"));
+  CompilePhaseHloRunner compile_runner(std::make_unique<FakeClient>(),
+                                       artifact_dir_);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> compile_module,
+                       CreateFakeModule());
+  ASSERT_OK(compile_runner.CreateExecutable(std::move(compile_module),
+                                            /*run_hlo_passes=*/false));
+
   ExecutePhaseHloRunner runner(std::make_unique<FakeClient>(), artifact_dir_,
                                /*compile_if_not_found=*/false,
                                /*fail_duplicate_loads=*/false);
