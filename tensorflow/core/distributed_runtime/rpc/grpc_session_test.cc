@@ -955,8 +955,6 @@ TEST(SessionTest, SharedVarWithMultipleLearnerReplicas) {
   std::string get_name;
 
   std::string var_server_device = "/job:variable_server/replica:0/task:0";
-  std::string learner_0_device = "/job:learner/replica:0/task:0";
-  std::string learner_1_device = "/job:learner/replica:1/task:0";
 
   LOG(INFO) << "Learners: " << absl::StrJoin(cluster->targets("learner"), "; ");
   {
