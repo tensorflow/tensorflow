@@ -833,6 +833,23 @@ xla_cc_test(
     ],
 )
 
+xla_cc_test(
+    name = "cuda_blas_lt_cpu_test",
+    srcs = ["cuda_blas_lt_cpu_test.cc"],
+    tags = [
+        "cuda-only",
+        "gpu",
+    ],
+    deps = [
+        ":cublas_plugin",
+        "//xla:xla_data_proto_cc",
+        "//xla/stream_executor:blas",
+        "//xla/stream_executor/gpu:gpu_blas_lt",
+        "@com_google_googletest//:gtest_main",
+        "@local_config_cuda//cuda:cuda_headers",
+    ],
+)
+
 xla_test(
     name = "cuda_blas_lt_test",
     srcs = ["cuda_blas_lt_test.cc"],
