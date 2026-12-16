@@ -589,8 +589,16 @@ CopyRemover::CopyRemover(
   if (module.has_entry_computation()) {
     assign_ids(module.entry_computation());
   }
-  for (HloComputation* comp : module.MakeComputationSorted(execution_threads)) {
-    assign_ids(comp);
+  // Skip the expensive MakeComputationSorted() call when the DFS from the entry
+  // computation already visited every computation in `execution_threads`, since
+  // `assign_ids` immediately returns for already-visited computations.
+  if (absl::c_any_of(
+          module.computations(execution_threads),
+          [&](HloComputation* comp) { return !visited.contains(comp); })) {
+    for (HloComputation* comp :
+         module.MakeComputationSorted(execution_threads)) {
+      assign_ids(comp);
+    }
   }
 
   auto get_id = [&](const HloValue* v) -> int64_t {
