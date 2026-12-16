@@ -36,7 +36,7 @@ INSTANTIATE_TEST_SUITE_P(FloatConversionParamSuite, FloatConversionParamTest,
                                            "f4e2m1fn", "f8e5m2", "f8e5m2fnuz",
                                            "f8e4m3", "f8e4m3fn", "f8e4m3fnuz",
                                            "f8e4m3b11fnuz", "f8e3m4",
-                                           "f8e8m0fnu"));
+                                           "f8e5m3fnu", "f8e8m0fnu"));
 
 TEST_P(FloatConversionParamTest, FloatToF16) {
   auto type_name = GetParam();

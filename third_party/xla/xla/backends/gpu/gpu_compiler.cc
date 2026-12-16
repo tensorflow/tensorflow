@@ -2121,6 +2121,7 @@ absl::Status GpuCompiler::OptimizeHloPostLayoutAssignment(
   const GpuFloatSupport u4_support(gpu_version, U4, U8);
   const GpuFloatSupport f4e2m1fn_support(gpu_version, F4E2M1FN, F16);
   const GpuFloatSupport f8e8m0fnu_support(gpu_version, F8E8M0FNU, F32);
+  const GpuFloatSupport f8e5m3fnu_support(gpu_version, F8E5M3FNU, F32);
   auto add_float_normalization = [&](HloPassPipeline& pipeline) {
     auto& sub_pipeline =
         pipeline.AddPass<HloPassPipeline>("float_normalization");
@@ -2136,6 +2137,7 @@ absl::Status GpuCompiler::OptimizeHloPostLayoutAssignment(
     sub_pipeline.AddPass<FloatNormalization>(&u4_support);
     sub_pipeline.AddPass<FloatNormalization>(&f4e2m1fn_support);
     sub_pipeline.AddPass<FloatNormalization>(&f8e8m0fnu_support);
+    sub_pipeline.AddPass<FloatNormalization>(&f8e5m3fnu_support);
     // Remove `f32 -> bf16 -> f32` casts inserted by bf16 normalization.
     if (debug_options.xla_allow_excess_precision()) {
       sub_pipeline.AddPass<SimplifyFPConversions>();
