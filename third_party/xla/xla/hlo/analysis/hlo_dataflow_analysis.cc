@@ -1561,11 +1561,7 @@ bool HloDataflowAnalysis::UpdateCollectivePermuteDoneValueSet(
   return changed;
 }
 
-// TODO(asrao): Implement the remaining forwarding opcodes:
-//   kAddDependency, kAsyncUpdate, kCopy (tuple-shaped only), kAllGatherStart,
-//   kAllGatherDone, kAllReduceDone, kCollectivePermuteStart,
-//   kCollectivePermuteDone, kCopyStart, kCopyDone, kSend, kRecvDone, and the
-//   call-marker custom calls (kCallMarkerBeforeTarget/kCallMarkerAfterTarget).
+// TODO(asrao): Implement forwarding for kAsyncUpdate.
 // TODO(asrao): Make UpdateInstructionValueSet call this to prevent drift
 // between the two functions.
 std::vector<std::pair<HloOperandIndex, ShapeIndex>>
@@ -1614,6 +1610,84 @@ GetForwardedInputOutputPairs(const HloInstruction* instruction) {
       break;
     case HloOpcode::kOptimizationBarrier:
       // Forward operand to result. kOptimizationBarrier takes only one operand.
+      pairs.push_back({HloOperandIndex{0, {}}, {}});
+      break;
+    case HloOpcode::kAddDependency:
+      // Operand 0 is forwarded to the output; operand 1 only adds an ordering
+      // dependency.
+      pairs.push_back({HloOperandIndex{0, {}}, {}});
+      break;
+    case HloOpcode::kCopy:
+      // Copy defines its top-level value, so an array copy forwards nothing,
+      // while a tuple copy is shallow and forwards each element.
+      if (instruction->shape().IsTuple()) {
+        for (int64_t i = 0;
+             i < ShapeUtil::TupleElementCount(instruction->shape()); ++i) {
+          pairs.push_back({HloOperandIndex{0, {i}}, {i}});
+        }
+      }
+      break;
+    case HloOpcode::kCustomCall:
+      if (instruction->IsCustomCall(kCallMarkerBeforeTarget)) {
+        // Operand i is forwarded to element i.
+        for (int64_t i = 0; i < instruction->operand_count(); ++i) {
+          pairs.push_back({HloOperandIndex{i, {}}, {i}});
+        }
+      } else if (instruction->IsCustomCall(kCallMarkerAfterTarget)) {
+        // Operand 0 is forwarded.
+        pairs.push_back({HloOperandIndex{0, {}}, {}});
+      }
+      break;
+    case HloOpcode::kSend:
+      // The sent operand is forwarded to the output at {0}.
+      pairs.push_back({HloOperandIndex{0, {}}, {0}});
+      break;
+    case HloOpcode::kRecvDone:
+      // The receive buffer is forwarded to the first output.
+      pairs.push_back({HloOperandIndex{0, {0}}, {0}});
+      break;
+    case HloOpcode::kCopyStart:
+      // The source buffer is forwarded to the output at {1}.
+      pairs.push_back({HloOperandIndex{0, {}}, {1}});
+      break;
+    case HloOpcode::kCopyDone:
+      // The destination buffer at {0} of copy-start's output is forwarded.
+      pairs.push_back({HloOperandIndex{0, {0}}, {}});
+      break;
+    case HloOpcode::kAllGatherStart:
+      // Operands are forwarded to the output at {0}: directly if there is one
+      // operand, otherwise operand i to {0, i}.
+      if (instruction->operand_count() == 1) {
+        pairs.push_back({HloOperandIndex{0, {}}, {0}});
+      } else {
+        for (int64_t i = 0; i < instruction->operand_count(); ++i) {
+          pairs.push_back({HloOperandIndex{i, {}}, {0, i}});
+        }
+      }
+      break;
+    case HloOpcode::kCollectivePermuteStart:
+      if (!Cast<HloCollectivePermuteInstruction>(instruction)->inplace() &&
+          instruction->operand_count() > 1) {
+        // Forward operand i to {0, i}.
+        for (int64_t i = 0; i < instruction->operand_count(); ++i) {
+          pairs.push_back({HloOperandIndex{i, {}}, {0, i}});
+        }
+      } else {
+        // The op is either in-place or has one operand.
+        // Only the source operand is forwarded. For the in-place case, the
+        // output buffer is not forwarded because the instruction writes to it
+        // and thus defines a new value.
+        pairs.push_back({HloOperandIndex{0, {}}, {0}});
+      }
+      break;
+    case HloOpcode::kAllGatherDone:
+    case HloOpcode::kCollectivePermuteDone:
+      // The destination buffers at {1} of the start's output are forwarded.
+      pairs.push_back({HloOperandIndex{0, {1}}, {}});
+      break;
+    case HloOpcode::kAllReduceDone:
+      // All-reduce-start's output holds only the destination buffer(s), and
+      // it is forwarded whole.
       pairs.push_back({HloOperandIndex{0, {}}, {}});
       break;
     default:

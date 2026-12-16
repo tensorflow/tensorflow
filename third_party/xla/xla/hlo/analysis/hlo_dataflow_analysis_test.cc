@@ -6139,7 +6139,20 @@ ENTRY main {
   p0_gte = f32[4] get-tuple-element(tuple0_gte), index=0
   p1_gte = f32[4] get-tuple-element(barrier), index=1
 
-  ROOT sum = f32[4] add(p0_gte, p1_gte)
+  tok = token[] after-all()
+  dep = f32[4] add-dependency(p1_gte, tok)
+  before = (f32[4], f32[4]) custom-call(p0_gte, dep),
+    custom_call_target="__xla_internal_call_marker_before",
+    custom_call_has_side_effect=true,
+    frontend_attributes={xla_call_marked_computation="marked_add"}
+  before_gte0 = f32[4] get-tuple-element(before), index=0
+  before_gte1 = f32[4] get-tuple-element(before), index=1
+  marked = f32[4] add(before_gte0, before_gte1)
+  ROOT after = f32[4] custom-call(marked),
+    custom_call_target="__xla_internal_call_marker_after",
+    custom_call_has_side_effect=true,
+    frontend_attributes={xla_call_marked_computation="marked_add",
+                         xla_call_marked_instruction_name="call"}
 }
 )hlo";
   ASSERT_OK_AND_ASSIGN(module_, ParseAndReturnVerifiedModule(
@@ -6181,8 +6194,311 @@ ENTRY main {
   EXPECT_THAT(GetForwardedInputOutputPairs(p1_gte),
               ElementsAre(Pair(HloOperandIndex{0, {1}}, ShapeIndex{})));
 
-  const HloInstruction* sum = FindInstruction(module_.get(), "sum");
-  EXPECT_THAT(GetForwardedInputOutputPairs(sum), IsEmpty());
+  const HloInstruction* dep = FindInstruction(module_.get(), "dep");
+  EXPECT_THAT(GetForwardedInputOutputPairs(dep),
+              ElementsAre(Pair(HloOperandIndex{0, {}}, ShapeIndex{})));
+
+  const HloInstruction* before = FindInstruction(module_.get(), "before");
+  EXPECT_THAT(GetForwardedInputOutputPairs(before),
+              ElementsAre(Pair(HloOperandIndex{0, {}}, ShapeIndex{0}),
+                          Pair(HloOperandIndex{1, {}}, ShapeIndex{1})));
+
+  const HloInstruction* marked = FindInstruction(module_.get(), "marked");
+  EXPECT_THAT(GetForwardedInputOutputPairs(marked), IsEmpty());
+
+  const HloInstruction* after = FindInstruction(module_.get(), "after");
+  EXPECT_THAT(GetForwardedInputOutputPairs(after),
+              ElementsAre(Pair(HloOperandIndex{0, {}}, ShapeIndex{})));
+}
+
+TEST_P(HloDataflowAnalysisTest, GetForwardedInputOutputPairsSendRecv) {
+  const char* hlo_text = R"hlo(
+HloModule module
+
+ENTRY main {
+  p0 = f32[4] parameter(0)
+  tok = token[] after-all()
+
+  recv = (f32[4], u32[], token[]) recv(tok), channel_id=1,
+    frontend_attributes={_xla_send_recv_source_target_pairs={{0,1}}}
+  send = (f32[4], u32[], token[]) send(p0, tok), channel_id=1,
+    control-predecessors={recv},
+    frontend_attributes={_xla_send_recv_source_target_pairs={{0,1}}}
+  recv_done = (f32[4], token[]) recv-done(recv), channel_id=1
+  send_done = token[] send-done(send), channel_id=1,
+    control-predecessors={recv_done}
+  ROOT recv_data = f32[4] get-tuple-element(recv_done), index=0
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(
+      module_, ParseAndReturnVerifiedModule(
+                   hlo_text, GetModuleConfigForTest(/*replica_count=*/2)));
+
+  // For all instructions, the analysis respects forwarding rules.
+  const HloDataflowAnalysis& analysis =
+      RunAnalysis(GetParam(), /*bitcast_defines_value=*/false,
+                  /*run_dce=*/false);
+  for (const HloComputation* computation : module_->computations()) {
+    for (const HloInstruction* instruction : computation->instructions()) {
+      ExpectForwardedPairsMatchAnalysis(analysis, instruction);
+    }
+  }
+
+  // Check specific instructions' forwarded (operand, output) pairs.
+  const HloInstruction* send = FindInstruction(module_.get(), "send");
+  EXPECT_THAT(GetForwardedInputOutputPairs(send),
+              ElementsAre(Pair(HloOperandIndex{0, {}}, ShapeIndex{0})));
+
+  const HloInstruction* send_done = FindInstruction(module_.get(), "send_done");
+  EXPECT_THAT(GetForwardedInputOutputPairs(send_done), IsEmpty());
+
+  const HloInstruction* recv = FindInstruction(module_.get(), "recv");
+  EXPECT_THAT(GetForwardedInputOutputPairs(recv), IsEmpty());
+
+  const HloInstruction* recv_done = FindInstruction(module_.get(), "recv_done");
+  EXPECT_THAT(GetForwardedInputOutputPairs(recv_done),
+              ElementsAre(Pair(HloOperandIndex{0, {0}}, ShapeIndex{0})));
+}
+
+TEST_P(HloDataflowAnalysisTest, GetForwardedInputOutputPairsCopy) {
+  const char* hlo_text = R"hlo(
+HloModule module
+
+ENTRY main {
+  p0 = f32[4] parameter(0)
+  p1 = f32[2] parameter(1)
+  array_copy = f32[4] copy(p0)
+
+  inner = (f32[4], f32[2]) tuple(p0, p1)
+  outer = (f32[4], (f32[4], f32[2])) tuple(array_copy, inner)
+  ROOT tuple_copy = (f32[4], (f32[4], f32[2])) copy(outer)
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(module_, ParseAndReturnVerifiedModule(
+                                    hlo_text, GetModuleConfigForTest()));
+  const HloDataflowAnalysis& analysis =
+      RunAnalysis(GetParam(), /*bitcast_defines_value=*/false,
+                  /*run_dce=*/false);
+
+  // For all instructions, the analysis respects forwarding rules.
+  for (const HloComputation* computation : module_->computations()) {
+    for (const HloInstruction* instruction : computation->instructions()) {
+      ExpectForwardedPairsMatchAnalysis(analysis, instruction);
+    }
+  }
+
+  // An array copy defines a new value and forwards nothing.
+  const HloInstruction* array_copy =
+      FindInstruction(module_.get(), "array_copy");
+  EXPECT_TRUE(analysis.ValueIsDefinedAt(array_copy));
+  EXPECT_THAT(GetForwardedInputOutputPairs(array_copy), IsEmpty());
+
+  // A tuple copy defines only its top-level tuple and forwards each element,
+  // including nested tuples.
+  const HloInstruction* tuple_copy =
+      FindInstruction(module_.get(), "tuple_copy");
+  EXPECT_TRUE(analysis.ValueIsDefinedAt(tuple_copy, {}));
+  EXPECT_FALSE(analysis.ValueIsDefinedAt(tuple_copy, {1}));
+  EXPECT_THAT(GetForwardedInputOutputPairs(tuple_copy),
+              ElementsAre(Pair(HloOperandIndex{0, {0}}, ShapeIndex{0}),
+                          Pair(HloOperandIndex{0, {1}}, ShapeIndex{1})));
+}
+
+TEST_P(HloDataflowAnalysisTest, GetForwardedInputOutputPairsAsyncCollectives) {
+  const char* hlo_text = R"hlo(
+HloModule module
+
+add {
+  x = f32[] parameter(0)
+  y = f32[] parameter(1)
+  ROOT add = f32[] add(x, y)
+}
+
+ENTRY main {
+  p0 = f32[2] parameter(0)
+  p1 = bf16[2] parameter(1)
+  p2 = f32[2] parameter(2)
+
+  ag_start = (f32[2], f32[4]) all-gather-start(p0), dimensions={0}
+  ag_done = f32[4] all-gather-done(ag_start)
+
+  ag_tuple_start = ((f32[2], bf16[2]), (f32[4], bf16[4]))
+    all-gather-start(p0, p1), dimensions={0}
+  ag_tuple_done = (f32[4], bf16[4]) all-gather-done(ag_tuple_start)
+
+  ar_start = f32[2] all-reduce-start(p0), to_apply=add
+  ar_done = f32[2] all-reduce-done(ar_start)
+  ar_tuple_start = (f32[2], f32[2]) all-reduce-start(p0, p2), to_apply=add
+  ar_tuple_done = (f32[2], f32[2]) all-reduce-done(ar_tuple_start)
+
+  copy_start = (f32[2], f32[2], u32[]) copy-start(p0)
+  ROOT copy_done = f32[2] copy-done(copy_start)
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(
+      module_, ParseAndReturnVerifiedModule(
+                   hlo_text, GetModuleConfigForTest(/*replica_count=*/2)));
+  const HloDataflowAnalysis& analysis =
+      RunAnalysis(GetParam(), /*bitcast_defines_value=*/false,
+                  /*run_dce=*/false);
+
+  // For all instructions, the analysis respects forwarding rules.
+  for (const HloComputation* computation : module_->computations()) {
+    for (const HloInstruction* instruction : computation->instructions()) {
+      ExpectForwardedPairsMatchAnalysis(analysis, instruction);
+    }
+  }
+
+  // Check specific instructions' forwarded (operand, output) pairs.
+  const HloInstruction* ag_start = FindInstruction(module_.get(), "ag_start");
+  EXPECT_THAT(GetForwardedInputOutputPairs(ag_start),
+              ElementsAre(Pair(HloOperandIndex{0, {}}, ShapeIndex{0})));
+
+  const HloInstruction* ag_done = FindInstruction(module_.get(), "ag_done");
+  EXPECT_THAT(GetForwardedInputOutputPairs(ag_done),
+              ElementsAre(Pair(HloOperandIndex{0, {1}}, ShapeIndex{})));
+
+  const HloInstruction* ag_tuple_start =
+      FindInstruction(module_.get(), "ag_tuple_start");
+  EXPECT_THAT(GetForwardedInputOutputPairs(ag_tuple_start),
+              ElementsAre(Pair(HloOperandIndex{0, {}}, ShapeIndex{0, 0}),
+                          Pair(HloOperandIndex{1, {}}, ShapeIndex{0, 1})));
+
+  const HloInstruction* ag_tuple_done =
+      FindInstruction(module_.get(), "ag_tuple_done");
+  EXPECT_THAT(GetForwardedInputOutputPairs(ag_tuple_done),
+              ElementsAre(Pair(HloOperandIndex{0, {1}}, ShapeIndex{})));
+
+  // All-reduce-start defines its output instead of forwarding its operands.
+  const HloInstruction* ar_start = FindInstruction(module_.get(), "ar_start");
+  EXPECT_THAT(GetForwardedInputOutputPairs(ar_start), IsEmpty());
+
+  const HloInstruction* ar_done = FindInstruction(module_.get(), "ar_done");
+  EXPECT_THAT(GetForwardedInputOutputPairs(ar_done),
+              ElementsAre(Pair(HloOperandIndex{0, {}}, ShapeIndex{})));
+
+  const HloInstruction* ar_tuple_start =
+      FindInstruction(module_.get(), "ar_tuple_start");
+  EXPECT_THAT(GetForwardedInputOutputPairs(ar_tuple_start), IsEmpty());
+
+  const HloInstruction* ar_tuple_done =
+      FindInstruction(module_.get(), "ar_tuple_done");
+  EXPECT_THAT(GetForwardedInputOutputPairs(ar_tuple_done),
+              ElementsAre(Pair(HloOperandIndex{0, {}}, ShapeIndex{})));
+
+  const HloInstruction* copy_start =
+      FindInstruction(module_.get(), "copy_start");
+  EXPECT_THAT(GetForwardedInputOutputPairs(copy_start),
+              ElementsAre(Pair(HloOperandIndex{0, {}}, ShapeIndex{1})));
+
+  const HloInstruction* copy_done = FindInstruction(module_.get(), "copy_done");
+  EXPECT_THAT(GetForwardedInputOutputPairs(copy_done),
+              ElementsAre(Pair(HloOperandIndex{0, {0}}, ShapeIndex{})));
+}
+
+TEST_P(HloDataflowAnalysisTest,
+       GetForwardedInputOutputPairsCollectivePermuteStartDone) {
+  const char* hlo_text = R"hlo(
+HloModule module
+
+ENTRY main {
+  p0 = f32[2] parameter(0)
+  p1 = f32[2] parameter(1)
+
+  cp_start = (f32[2], f32[2], u32[], u32[]) collective-permute-start(p0),
+    source_target_pairs={{0,1},{1,0}}
+  cp_done = f32[2] collective-permute-done(cp_start)
+
+  cp_combined_start = ((f32[2], f32[2]), (f32[2], f32[2]))
+    collective-permute-start(p0, p1), source_target_pairs={{0,1},{1,0}}
+  cp_combined_done = (f32[2], f32[2]) collective-permute-done(cp_combined_start)
+
+  buf_in = f32[8,8] parameter(2)
+  buf_out = f32[8,8] parameter(3)
+  zero = s32[] constant(0)
+  four = s32[] constant(4)
+  read_offset = (s32[], s32[]) tuple(zero, zero)
+  write_offset = (s32[], s32[]) tuple(four, zero)
+  cp_inplace_start = (f32[8,8], f32[8,8], u32[], u32[])
+    collective-permute-start(buf_in, buf_out, read_offset, write_offset),
+    channel_id=1, source_target_pairs={{0,1}}, slice_sizes={{4,8}}
+  cp_inplace_done = f32[8,8] collective-permute-done(cp_inplace_start)
+
+  bufs_in = (f32[8,8], f32[8,8]) tuple(buf_in, buf_in)
+  bufs_out = (f32[8,8], f32[8,8]) tuple(buf_out, buf_out)
+  read_offsets = ((s32[], s32[]), (s32[], s32[]))
+    tuple(read_offset, read_offset)
+  write_offsets = ((s32[], s32[]), (s32[], s32[]))
+    tuple(write_offset, write_offset)
+  cp_inplace_tuple_start = ((f32[8,8], f32[8,8]), (f32[8,8], f32[8,8]),
+                            u32[], u32[])
+    collective-permute-start(bufs_in, bufs_out, read_offsets, write_offsets),
+    channel_id=2, source_target_pairs={{0,1}}, slice_sizes={{4,8},{4,8}}
+  ROOT cp_inplace_tuple_done = (f32[8,8], f32[8,8])
+    collective-permute-done(cp_inplace_tuple_start)
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(
+      module_, ParseAndReturnVerifiedModule(
+                   hlo_text, GetModuleConfigForTest(/*replica_count=*/2)));
+  const HloDataflowAnalysis& analysis =
+      RunAnalysis(GetParam(), /*bitcast_defines_value=*/false,
+                  /*run_dce=*/false);
+
+  // For all instructions, the analysis respects forwarding rules.
+  for (const HloComputation* computation : module_->computations()) {
+    for (const HloInstruction* instruction : computation->instructions()) {
+      ExpectForwardedPairsMatchAnalysis(analysis, instruction);
+    }
+  }
+
+  // One operand, not in-place: the operand is forwarded to {0}.
+  const HloInstruction* cp_start = FindInstruction(module_.get(), "cp_start");
+  EXPECT_THAT(GetForwardedInputOutputPairs(cp_start),
+              ElementsAre(Pair(HloOperandIndex{0, {}}, ShapeIndex{0})));
+
+  const HloInstruction* cp_done = FindInstruction(module_.get(), "cp_done");
+  EXPECT_THAT(GetForwardedInputOutputPairs(cp_done),
+              ElementsAre(Pair(HloOperandIndex{0, {1}}, ShapeIndex{})));
+
+  // Several operands, not in-place: operand i is forwarded to {0, i}.
+  const HloInstruction* cp_combined_start =
+      FindInstruction(module_.get(), "cp_combined_start");
+  EXPECT_THAT(GetForwardedInputOutputPairs(cp_combined_start),
+              ElementsAre(Pair(HloOperandIndex{0, {}}, ShapeIndex{0, 0}),
+                          Pair(HloOperandIndex{1, {}}, ShapeIndex{0, 1})));
+
+  const HloInstruction* cp_combined_done =
+      FindInstruction(module_.get(), "cp_combined_done");
+  EXPECT_THAT(GetForwardedInputOutputPairs(cp_combined_done),
+              ElementsAre(Pair(HloOperandIndex{0, {1}}, ShapeIndex{})));
+
+  // In-place: only the source operand is forwarded. The output buffer
+  // (operand 1) must alias {1}, but {1} is a new value since it is written.
+  const HloInstruction* cp_inplace_start =
+      FindInstruction(module_.get(), "cp_inplace_start");
+  EXPECT_THAT(GetForwardedInputOutputPairs(cp_inplace_start),
+              ElementsAre(Pair(HloOperandIndex{0, {}}, ShapeIndex{0})));
+  EXPECT_TRUE(analysis.ValueIsDefinedAt(cp_inplace_start, {1}));
+
+  const HloInstruction* cp_inplace_done =
+      FindInstruction(module_.get(), "cp_inplace_done");
+  EXPECT_THAT(GetForwardedInputOutputPairs(cp_inplace_done),
+              ElementsAre(Pair(HloOperandIndex{0, {1}}, ShapeIndex{})));
+
+  // In-place with tuple buffers: the source tuple is forwarded to {0}, and
+  // each element of the output buffers tuple is a new value.
+  const HloInstruction* cp_inplace_tuple_start =
+      FindInstruction(module_.get(), "cp_inplace_tuple_start");
+  EXPECT_THAT(GetForwardedInputOutputPairs(cp_inplace_tuple_start),
+              ElementsAre(Pair(HloOperandIndex{0, {}}, ShapeIndex{0})));
+  EXPECT_TRUE(analysis.ValueIsDefinedAt(cp_inplace_tuple_start, {1, 0}));
+  EXPECT_TRUE(analysis.ValueIsDefinedAt(cp_inplace_tuple_start, {1, 1}));
+
+  const HloInstruction* cp_inplace_tuple_done =
+      FindInstruction(module_.get(), "cp_inplace_tuple_done");
+  EXPECT_THAT(GetForwardedInputOutputPairs(cp_inplace_tuple_done),
+              ElementsAre(Pair(HloOperandIndex{0, {1}}, ShapeIndex{})));
 }
 
 TEST_P(HloDataflowAnalysisTest,
