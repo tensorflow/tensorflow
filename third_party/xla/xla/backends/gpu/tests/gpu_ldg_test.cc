@@ -28,7 +28,7 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_opcode.h"
-#include "xla/literal_util.h"
+#include "xla/hlo/testlib/verified_hlo_module.h"
 #include "xla/service/hlo_module_config.h"
 #include "xla/shape_util.h"
 #include "xla/tsl/platform/test.h"
@@ -107,69 +107,44 @@ TEST_F(GpuLdgTest, LdgForNonParamRead) {
 // Check that reading a buffer that's modified in-place does not produce
 // ld.global.nc.
 //
-// We do this by creating a reduce that feeds into an add.  We don't currently
-// fuse add into reduce, and the add is elementwise, so it reuses its input
-// buffer as its output.
-//
-// It seems like a fair bet that we won't start fusing add into the output of
-// reduce in the foreseeable future.  But if that turns out to be wrong, I give
-// you, future reader, permission to delete this test.
+// We skip HLO optimization passes so `reduce` and `negate` remain separate
+// kernels and buffer assignment reuses `reduce`'s output buffer in-place for
+// `negate`.
 //
 // On the ROCM platform the "ptx" string is not populated for the compiled
-// executable, and hence the call to CompileAdnVerifyPtx does not do the
-// "VerifyPtx" part, it merely compiles the executable
-//
+// executable, and hence the call to CompileAndOptionallyVerifyPtx does not do
+// the "VerifyPtx" part, it merely compiles the executable.
 TEST_F(GpuLdgTest, NoLdgWhenSharingBuffer) {
-  auto hlo_module = CreateNewVerifiedModule();
-  DebugOptions& debug_options =
-      hlo_module->mutable_config().mutable_debug_options();
-  // TODO(b/480040242): Decide whether to keep disabling multi-phase fusion
-  // here, update this test, or remove it (see comment above).
-  debug_options.set_xla_gpu_experimental_multi_phase_fusion(false);
-  // Allow ROOT add to reuse reduce's temp buffer in place.
-  debug_options.set_xla_gpu_experimental_temp_buffer_mode(
-      DebugOptions::TEMPS_MAY_SHARE_OUTPUTS);
-  HloComputation::Builder builder(TestName());
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> hlo_module,
+                       ParseAndReturnVerifiedModule(R"(
+HloModule NoLdgWhenSharingBuffer
 
-  HloComputation* reduce_computation;
-  {
-    auto embedded_builder = HloComputation::Builder("add");
-    auto lhs = embedded_builder.AddInstruction(HloInstruction::CreateParameter(
-        0, ShapeUtil::MakeShape(F32, {}), "lhs"));
-    auto rhs = embedded_builder.AddInstruction(HloInstruction::CreateParameter(
-        1, ShapeUtil::MakeShape(F32, {}), "rhs"));
-    embedded_builder.AddInstruction(
-        HloInstruction::CreateBinary(lhs->shape(), HloOpcode::kAdd, lhs, rhs));
-    reduce_computation =
-        hlo_module->AddEmbeddedComputation(embedded_builder.Build());
-  }
+add_f32 {
+  lhs = f32[] parameter(0)
+  rhs = f32[] parameter(1)
+  ROOT sum = f32[] add(lhs, rhs)
+}
 
-  auto param_shape = ShapeUtil::MakeShape(F32, {32, 32});
-  auto reduce_shape = ShapeUtil::MakeShape(F32, {32});
-  HloInstruction* param = builder.AddInstruction(
-      HloInstruction::CreateParameter(0, param_shape, "x"));
-  HloInstruction* param2 = builder.AddInstruction(
-      HloInstruction::CreateParameter(1, reduce_shape, "y"));
-  HloInstruction* reduce = builder.AddInstruction(HloInstruction::CreateReduce(
-      reduce_shape,
-      builder.AddInstruction(HloInstruction::CreateBinary(
-          param_shape, HloOpcode::kAdd, param, param)),
-      builder.AddInstruction(
-          HloInstruction::CreateConstant(LiteralUtil::CreateR0<float>(0))),
-      {0}, reduce_computation));
-  builder.AddInstruction(HloInstruction::CreateBinary(
-      reduce_shape, HloOpcode::kAdd, reduce, param2));
-
-  std::unique_ptr<HloComputation> computation = builder.Build();
-  hlo_module->AddEntryComputation(std::move(computation));
+ENTRY main {
+  x = f32[32,32] parameter(0)
+  zero = f32[] constant(0)
+  red = f32[32] reduce(x, zero), dimensions={0}, to_apply=add_f32
+  ROOT neg = f32[32] negate(red)
+})"));
+  // Allow ROOT neg to reuse reduce's temp buffer in place.
+  hlo_module->mutable_config()
+      .mutable_debug_options()
+      .set_xla_gpu_experimental_temp_buffer_mode(
+          DebugOptions::TEMPS_MAY_SHARE_OUTPUTS);
 
   CompileAndOptionallyVerifyPtx(std::move(hlo_module), R"(
-    CHECK-LABEL: .entry wrapped_add
+    CHECK-LABEL: .entry wrapped_negate
     CHECK: {
     CHECK-NOT: ld.global.nc.b32
     CHECK: ld.global.b32
     CHECK: }
-  )");
+  )",
+                                /*run_optimization_passes=*/false);
 }
 
 class NonInvariantLdgTest : public GpuLdgTest {

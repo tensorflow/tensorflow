@@ -604,12 +604,12 @@ xla_test(
     backends = GPU_DEFAULT_BACKENDS,
     deps = [
         ":gpu_pjrt_codegen_test",
-        "//xla:literal_util",
         "//xla:shape_util",
         "//xla:xla_data_proto_cc",
         "//xla:xla_proto_cc",
         "//xla/backends/core/autotuner:backends_proto_cc",
         "//xla/hlo/ir:hlo",
+        "//xla/hlo/testlib:verified_hlo_module",
         "//xla/service:hlo_module_config",
         "//xla/tsl/platform:test",
         "@com_google_absl//absl/status:statusor",
