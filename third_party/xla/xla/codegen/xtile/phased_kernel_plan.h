@@ -237,6 +237,19 @@ struct BarrierStep {
 // them. Example: reshape between them -> kSame; transpose -> kDifferent.
 enum class TileOrder { kSame, kDifferent };
 
+template <typename Sink>
+void AbslStringify(Sink& sink, TileOrder order) {
+  switch (order) {
+    case TileOrder::kSame:
+      sink.Append("kSame");
+      return;
+    case TileOrder::kDifferent:
+      sink.Append("kDifferent");
+      return;
+  }
+  sink.Append("unknown");
+}
+
 // Picks the cheapest barrier that makes each reader block wait for the blocks
 // that wrote the tiles it reads. See BarrierStep for what each barrier waits
 // for and what the kernel must do.
@@ -268,6 +281,23 @@ absl::StatusOr<BarrierStep> ResolveEdgeBarrier(const PeerSchedule& producer,
 //  - Anything else -> nullopt (no single barrier fits).
 std::optional<BarrierStep> MergeEdgeBarriers(const BarrierStep& a,
                                              const BarrierStep& b);
+
+// Checks whether every tile the reader loads has the same tile number the
+// sender wrote it under.
+// Example: 2 GPUs, 16x16 tiles, x = f32[2,128,64] is the exchanged data.
+//
+//   out = reshape(x) to f32[256,64]  -> kSame
+//   out = transpose of that reshape  -> kDifferent
+//
+// With the reshape, reader tile 5 reads sender tile 5; the transpose breaks
+// that.
+//  - `graph` and `tiling` must come from BuildPeerOpGraph and TilePeerOpGraph.
+//  - Dim 0 of the exchange is skipped (it is the GPU dim, handled by the
+//    barrier).
+//  - Conservative: returns kDifferent whenever equality cannot be proved
+//    statically.
+TileOrder CompareTileOrder(const PeerOpGraph& graph, const PeerOpTiling& tiling,
+                           size_t edge_index);
 
 }  // namespace xla::xtile
 

@@ -25,6 +25,7 @@ limitations under the License.
 
 #include "absl/algorithm/container.h"
 #include "absl/base/nullability.h"
+#include "absl/log/check.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
@@ -42,6 +43,7 @@ limitations under the License.
 #include "xla/codegen/xtile/xtile_config.pb.h"
 #include "xla/hlo/analysis/indexing_analysis.h"
 #include "xla/hlo/analysis/indexing_map.h"
+#include "xla/hlo/analysis/interval.h"
 #include "xla/hlo/analysis/symbolic_expr.h"
 #include "xla/hlo/analysis/symbolic_map.h"
 #include "xla/hlo/analysis/tiling/tile.h"
@@ -243,9 +245,10 @@ absl::StatusOr<TiledHloComputation> TilePeerSubgraph(
           *space, params, /*enable_same_shape_multi_output_fusion=*/false));
   size_t idx = 0;
   for (const TilingSpace::DimensionInfo& dim : space->dimensions()) {
-    if (dim.type == TilingSpace::DimensionSemantics::kReplica) {
-      continue;
-    }
+    CHECK(dim.type != TilingSpace::DimensionSemantics::kReplica)
+        << "peer-op subgraph rooted at " << root->name()
+        << " has a replica dim; peer-op fusions should never contain the "
+           "replica dim, which is deprecated";
     if (dim.type == TilingSpace::DimensionSemantics::kSequential &&
         dim.hlo->opcode() == HloOpcode::kReduce) {
       const auto* reduce = Cast<HloReduceInstruction>(dim.hlo);
@@ -633,6 +636,219 @@ std::optional<BarrierStep> MergeEdgeBarriers(const BarrierStep& a,
     return BarrierStep{BarrierMode::kProducerSymmetric, a.signal_stride};
   }
   return std::nullopt;
+}
+
+namespace {
+
+// Named variables for the reader's tile position, used to write tile numbers
+// as symbolic expressions.
+// Example: reader f32[256,64], 16x16 tiles, 2 GPUs, split on dim 0:
+//
+//   peer = GPU whose part holds the tile   (0-1)
+//   c0   = tile row inside that part       (0-7)
+//   c1   = tile column                     (0-3)
+//   full tile row = peer * 8 + c0
+struct ReaderVariables {
+  // One per reader tile dim: c0, c1, ...
+  std::vector<IndexingMap::Variable> dims;
+  // `peer` first, then one per sequential dim (a reduced dim or a dot's
+  // contracting dim).
+  std::vector<IndexingMap::Variable> symbols;
+  // The reader's tile coordinates.
+  llvm::SmallVector<SymbolicExpr> coords;
+  // What replaces each tiling dim in a load's offset. Empty means "keep it".
+  llvm::SmallVector<SymbolicExpr> substitutions;
+};
+
+void CheckReaderTilingInvariants(const TiledPeerOpNode& consumer_node,
+                                 int32_t world_size) {
+  const llvm::SmallVector<TilingSpace::DimensionInfo, 4> space_dims =
+      consumer_node.tiled.tiling_space().dimensions();
+  const int64_t rank = consumer_node.dim_tile_counts.size();
+  CHECK_GT(world_size, 0) << "peer-op graph must have at least 1 GPU";
+  CHECK_GE(static_cast<int64_t>(space_dims.size()), rank)
+      << "tiling space has fewer dims than the reader's output rank";
+  for (int64_t d = 0; d < static_cast<int64_t>(space_dims.size()); ++d) {
+    if (d < rank) {
+      CHECK(space_dims[d].type == TilingSpace::DimensionSemantics::kParallel)
+          << "tiling dim " << d << " should be the parallel dim for output dim "
+          << d << "; output dims must come first";
+      CHECK_EQ(space_dims[d].dim_position, d)
+          << "tiling dim " << d << " maps to output dim "
+          << space_dims[d].dim_position << "; output dims must be in order";
+      CHECK_GT(consumer_node.dim_tile_counts[d], 0)
+          << "output dim " << d << " has no tiles";
+    } else {
+      CHECK(space_dims[d].type == TilingSpace::DimensionSemantics::kSequential)
+          << "tiling dim " << d
+          << " after the output dims should be a reduce or contracting dim";
+    }
+  }
+}
+
+// Adds reader parallel dims 0..rank-1 in output order.
+// Example: 2 GPUs, peer_dim 0, 8 tiles/GPU -> c0 in [0,7], peer in [0,1],
+// substitutions[0] = peer * 8 + c0.
+void AddReaderParallelDims(const TiledPeerOpNode& consumer_node,
+                           int32_t world_size, mlir::MLIRContext* mlir_context,
+                           ReaderVariables& vars) {
+  const int64_t consumer_rank = consumer_node.dim_tile_counts.size();
+  for (int64_t d = 0; d < consumer_rank; ++d) {
+    const int64_t tile_count = consumer_node.dim_tile_counts[d];
+    vars.dims.emplace_back(Interval{0, tile_count - 1}, absl::StrCat("c", d));
+    vars.coords.push_back(CreateDimExpr(d, mlir_context));
+    if (consumer_node.peer_dim == d) {
+      vars.symbols.emplace_back(Interval{0, world_size - 1}, "peer");
+      SymbolicExpr peer_symbol =
+          CreateSymbolExpr(0, consumer_rank, mlir_context);
+      vars.substitutions[d] = peer_symbol * tile_count + vars.coords[d];
+    }
+  }
+}
+
+// Adds the remaining tiling dims as sequential symbols (reduced or contracting
+// dims).
+// Example: 4 reduce steps after peer -> k1 in [0,3], substitutions[d] = k1.
+bool AddReaderSequentialDims(
+    const TilingSpace& tiling_space,
+    absl::Span<const TilingSpace::DimensionInfo> space_dims,
+    int64_t consumer_rank, mlir::MLIRContext* mlir_context,
+    ReaderVariables& vars) {
+  for (int64_t d = consumer_rank; d < static_cast<int64_t>(space_dims.size());
+       ++d) {
+    const int64_t num_tiles = tiling_space.GetNumTiles(space_dims[d]);
+    // Empty ranges (e.g. a 0-sized reduce dim) make IndexingMap simplify every
+    // expression to 0 and falsely report kSame.
+    if (num_tiles <= 0) {
+      return false;
+    }
+    const int64_t symbol_id = vars.symbols.size();
+    vars.symbols.emplace_back(Interval{0, num_tiles - 1},
+                              absl::StrCat("k", symbol_id));
+    vars.substitutions[d] =
+        CreateSymbolExpr(symbol_id, consumer_rank, mlir_context);
+  }
+  return true;
+}
+
+// Gives each reader tiling dim a symbolic variable and range.
+// Example: 2 GPUs, 8 tiles/GPU on peer_dim 0, 4 reduce steps -> c0 in [0,7],
+// peer in [0,1], k1 in [0,3], substitutions = {peer * 8 + c0, k1}.
+//  - Returns nullopt if the tiling uses runtime offsets (e.g. dynamic-slice).
+//  - Returns nullopt if a reduce dim has 0 steps.
+std::optional<ReaderVariables> BuildReaderVariables(
+    const TiledPeerOpNode& consumer_node, int32_t world_size) {
+  const TilingSpace& tiling_space = consumer_node.tiled.tiling_space();
+  if (tiling_space.num_rt_vars() != 0) {
+    return std::nullopt;
+  }
+  CheckReaderTilingInvariants(consumer_node, world_size);
+  const llvm::SmallVector<TilingSpace::DimensionInfo, 4> space_dims =
+      tiling_space.dimensions();
+  const int64_t consumer_rank = consumer_node.dim_tile_counts.size();
+  mlir::MLIRContext* mlir_context = tiling_space.mlir_context();
+  ReaderVariables vars;
+  vars.dims.reserve(consumer_rank);
+  vars.coords.reserve(consumer_rank);
+  vars.substitutions.resize(space_dims.size());
+  AddReaderParallelDims(consumer_node, world_size, mlir_context, vars);
+  if (!AddReaderSequentialDims(tiling_space, space_dims, consumer_rank,
+                               mlir_context, vars)) {
+    return std::nullopt;
+  }
+  return vars;
+}
+
+// Simplifies `expr` using the ranges of the reader's variables.
+// Example: c0 in [0,7] -> (c0 * 16) floordiv 16 becomes c0.
+SymbolicExpr SimplifyWithReaderRanges(SymbolicExpr expr,
+                                      const ReaderVariables& vars,
+                                      mlir::MLIRContext* mlir_context) {
+  IndexingMap indexing_map(SymbolicMap::Get(mlir_context, vars.dims.size(),
+                                            vars.symbols.size(), {expr}),
+                           vars.dims, vars.symbols, {});
+  indexing_map.Simplify();
+  return indexing_map.GetSymbolicMap().GetResult(0);
+}
+
+// Which sender tile a load reads, written in the reader's variables.
+// Example: sender tiles of 1x16, load offset c0 * 16 on dim 1 -> sender tile
+// coords {0, c0}.
+//  - Dim 0 is the GPU dim; it is left as 0 (the barrier handles it).
+//  - Returns nullopt if the load's rank differs, it doesn't start on a sender
+//    tile boundary, or it skips elements (stride != 1).
+std::optional<llvm::SmallVector<SymbolicExpr>> SenderTileCoords(
+    const TiledHloInstruction& load,
+    absl::Span<const int64_t> sender_tile_sizes, const ReaderVariables& vars,
+    mlir::MLIRContext* mlir_context) {
+  const int64_t sender_rank = sender_tile_sizes.size();
+  if (load.tile().num_dim_tiles() != sender_rank) {
+    return std::nullopt;
+  }
+  const SymbolicExpr zero = CreateSymbolicConstant(0, mlir_context);
+  const SymbolicExpr one = CreateSymbolicConstant(1, mlir_context);
+  llvm::SmallVector<SymbolicExpr> sender_coords(sender_rank, zero);
+  for (int64_t dim = 1; dim < sender_rank; ++dim) {
+    const DimTile& dim_tile = load.tile().dim_tiles()[dim];
+    const SymbolicExpr offset =
+        dim_tile.offset.ReplaceVariables(vars.substitutions);
+    const SymbolicExpr stride =
+        dim_tile.stride.ReplaceVariables(vars.substitutions);
+    const int64_t tile_size = sender_tile_sizes[dim];
+    if (tile_size > 1 &&
+        (SimplifyWithReaderRanges(stride, vars, mlir_context) != one ||
+         SimplifyWithReaderRanges(offset % tile_size, vars, mlir_context) !=
+             zero)) {
+      return std::nullopt;
+    }
+    sender_coords[dim] = SimplifyWithReaderRanges(offset.floorDiv(tile_size),
+                                                  vars, mlir_context);
+  }
+  return sender_coords;
+}
+
+}  // namespace
+
+TileOrder CompareTileOrder(const PeerOpGraph& graph, const PeerOpTiling& tiling,
+                           size_t edge_index) {
+  const PeerOpEdge& edge = graph.edges[edge_index];
+  const TiledPeerOpNode& producer_node = tiling.nodes[edge.from];
+  const TiledPeerOpNode& consumer_node = tiling.nodes[edge.to];
+  absl::Span<const TiledHloInstruction* const> tiled_loads =
+      tiling.edge_tiled_loads[edge_index];
+  if (tiled_loads.empty()) {
+    return TileOrder::kDifferent;
+  }
+  // 1. Give each reader tile dim a variable.
+  //    Example: 2 GPUs, 8 tiles per GPU -> tile = peer * 8 + c0.
+  std::optional<ReaderVariables> vars =
+      BuildReaderVariables(consumer_node, graph.world_size);
+  if (!vars.has_value()) {
+    return TileOrder::kDifferent;
+  }
+  // 2. Write the reader's tile number row by row (last dim fastest).
+  //    Example: 16x8 tiles -> c0 * 8 + c1.
+  mlir::MLIRContext* mlir_context =
+      consumer_node.tiled.tiling_space().mlir_context();
+  const SymbolicExpr zero = CreateSymbolicConstant(0, mlir_context);
+  const SymbolicExpr reader_tile =
+      LinearizeShape(consumer_node.dim_tile_counts, vars->coords, mlir_context);
+  // 3. Check that every load reads the sender tile with the same tile number.
+  for (const TiledHloInstruction* tiled_load : tiled_loads) {
+    std::optional<llvm::SmallVector<SymbolicExpr>> sender_coords =
+        SenderTileCoords(*tiled_load, producer_node.tile_sizes, *vars,
+                         mlir_context);
+    if (!sender_coords.has_value()) {
+      return TileOrder::kDifferent;
+    }
+    const SymbolicExpr sender_tile = LinearizeShape(
+        producer_node.dim_tile_counts, *sender_coords, mlir_context);
+    if (SimplifyWithReaderRanges(sender_tile - reader_tile, *vars,
+                                 mlir_context) != zero) {
+      return TileOrder::kDifferent;
+    }
+  }
+  return TileOrder::kSame;
 }
 
 }  // namespace xla::xtile

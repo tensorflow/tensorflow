@@ -1390,5 +1390,204 @@ TEST_F(PhasedKernelPlanTest, MergeEdgeBarriers) {
   }
 }
 
+// One CompareTileOrder case (checks edge 0).
+//  - out_tile: tile size of the fusion output.
+//  - hlo must have at least one @all_to_all edge.
+struct TileOrderCase {
+  std::string name;
+  std::string hlo;
+  std::vector<int64_t> out_tile;
+  TileOrder expected_order;
+};
+
+class CompareTileOrderTest : public PhasedKernelPlanTest,
+                             public testing::WithParamInterface<TileOrderCase> {
+};
+
+TEST_P(CompareTileOrderTest, MatchesSenderAndReaderTileOrder) {
+  const TileOrderCase& test_case = GetParam();
+  ASSERT_OK_AND_ASSIGN(const HloFusionInstruction* fusion,
+                       ParseFusionBody(test_case.hlo));
+  ASSERT_OK_AND_ASSIGN(PeerOpGraph graph, BuildPeerOpGraph(*fusion));
+  ASSERT_OK_AND_ASSIGN(PeerOpTiling tiling,
+                       TilePeerOpGraph(graph, {test_case.out_tile},
+                                       kTestMaxTileElements, &mlir_context_));
+  ASSERT_THAT(graph.edges, Not(IsEmpty()));
+  ASSERT_THAT(tiling.edge_tiled_loads[0], Not(IsEmpty()));
+  EXPECT_EQ(CompareTileOrder(graph, tiling, /*edge_index=*/0),
+            test_case.expected_order);
+}
+
+// 1-D exchange on 2 GPUs; %3$s is the rest of the body after `ld`.
+constexpr absl::string_view kExchange64Hlo = R"(
+  ENTRY f {
+    p0 = f32[64] parameter(0)
+    b = f32[2,64] broadcast(p0), dimensions={1}
+    ld = f32[2,64] custom-call(b), custom_call_target="%1$s", backend_config=%2$s
+    %3$s
+  })";
+
+// 2 GPUs, f32[128,64] reduced over dim 1; %3$s is extra reduce attributes.
+constexpr absl::string_view kReduceRowsHlo = R"(
+  add {
+    a = f32[] parameter(0)
+    b = f32[] parameter(1)
+    ROOT s = f32[] add(a, b)
+  }
+  ENTRY f {
+    p0 = f32[64,64] parameter(0)
+    b = f32[2,64,64] broadcast(p0), dimensions={1,2}
+    ld = f32[2,64,64] custom-call(b), custom_call_target="%1$s", backend_config=%2$s
+    r = f32[128,64] reshape(ld)
+    z = f32[] constant(0)
+    ROOT out = f32[128] reduce(r, z), dimensions={1}, to_apply=add%3$s
+  })";
+
+INSTANTIATE_TEST_SUITE_P(
+    CompareTileOrderTests, CompareTileOrderTest,
+    testing::ValuesIn<TileOrderCase>({
+        {.name = "NestedReshape4x4x8To128",
+         .hlo = PeerHlo(R"(
+           ENTRY f {
+             p0 = f32[4,4,8] parameter(0)
+             b = f32[2,4,4,8] broadcast(p0), dimensions={1,2,3}
+             ld = f32[2,4,4,8] custom-call(b), custom_call_target="%1$s", backend_config=%2$s
+             ROOT out = f32[256] bitcast(ld)
+           })",
+                        2),
+         .out_tile = {8},
+         .expected_order = TileOrder::kSame},
+        {.name = "NestedReshape2x4x8To64",
+         .hlo = PeerHlo(R"(
+           ENTRY f {
+             p0 = f32[2,4,8] parameter(0)
+             b = f32[2,2,4,8] broadcast(p0), dimensions={1,2,3}
+             ld = f32[2,2,4,8] custom-call(b), custom_call_target="%1$s", backend_config=%2$s
+             ROOT out = f32[128] bitcast(ld)
+           })",
+                        2),
+         .out_tile = {1},
+         .expected_order = TileOrder::kSame},
+        {.name = "AllGatherDim1",
+         .hlo = PeerHlo(R"(
+           ENTRY f {
+             p0 = f32[64,16] parameter(0)
+             b = f32[2,64,16] broadcast(p0), dimensions={1,2}
+             ld = f32[2,64,16] custom-call(b), custom_call_target="%1$s", backend_config=%2$s
+             tr = f32[64,2,16] transpose(ld), dimensions={1,0,2}
+             ROOT out = f32[64,32] reshape(tr)
+           })",
+                        2),
+         .out_tile = {16, 8},
+         .expected_order = TileOrder::kSame},
+        {.name = "ReduceScatter",
+         .hlo = PeerHlo(kReduceScatterHlo, 4),
+         .out_tile = {16},
+         .expected_order = TileOrder::kSame},
+        {.name = "SingleStepReduceOverDataDim",
+         .hlo = PeerHlo(kReduceRowsHlo, 2, ""),
+         .out_tile = {16},
+         .expected_order = TileOrder::kSame},
+        // 4 reduce steps of 16 columns: one reader tile reads 4 sender tiles.
+        {.name = "RejectsMultiStepReduceOverDataDim",
+         .hlo = PeerHlo(kReduceRowsHlo, 2,
+                        R"(, backend_config={"sizes":["16"]})"),
+         .out_tile = {64},
+         .expected_order = TileOrder::kDifferent},
+        {.name = "RejectsGpuDimInDataOffset",
+         .hlo = PeerHlo(R"(
+           ENTRY f {
+             p0 = f32[2,2,64] parameter(0)
+             x0 = f32[2,2,64] custom-call(p0), custom_call_target="%1$s", backend_config=%2$s
+             tr = f32[2,2,64] transpose(x0), dimensions={1,0,2}
+             sl = f32[2,1,64] slice(tr), slice={[0:2],[0:1],[0:64]}
+             x1 = f32[2,1,64] custom-call(sl), custom_call_target="%1$s", backend_config=%2$s
+             ROOT out = f32[2,1,64] negate(x1)
+           })",
+                        2),
+         .out_tile = {1, 1, 64},
+         .expected_order = TileOrder::kDifferent},
+        {.name = "WorldSizeOne",
+         .hlo = PeerHlo(kWorldSizeOneHlo, 1),
+         .out_tile = {16},
+         .expected_order = TileOrder::kSame},
+        {.name = "RejectsRuntimeOffset",
+         .hlo = PeerHlo(R"(
+           ENTRY f {
+             p0 = f32[64] parameter(0)
+             p1 = s32[] parameter(1)
+             b = f32[2,64] broadcast(p0), dimensions={1}
+             ld = f32[2,64] custom-call(b), custom_call_target="%1$s", backend_config=%2$s
+             z = s32[] constant(0)
+             ds = f32[2,32] dynamic-slice(ld, z, p1), dynamic_slice_sizes={2,32}
+             ROOT out = f32[64] reshape(ds)
+           })",
+                        2),
+         .out_tile = {16},
+         .expected_order = TileOrder::kDifferent},
+        {.name = "RejectsTransposedDataDims",
+         .hlo = PeerHlo(R"(
+           ENTRY f {
+             p0 = f32[32,32] parameter(0)
+             b = f32[2,32,32] broadcast(p0), dimensions={1,2}
+             ld = f32[2,32,32] custom-call(b), custom_call_target="%1$s", backend_config=%2$s
+             tr = f32[2,32,32] transpose(ld), dimensions={0,2,1}
+             ROOT out = f32[64,32] bitcast(tr)
+           })",
+                        2),
+         .out_tile = {16, 16},
+         .expected_order = TileOrder::kDifferent},
+        {.name = "Exchange64Reshape",
+         .hlo = PeerHlo(kExchange64Hlo, 2, "ROOT out = f32[128] reshape(ld)"),
+         .out_tile = {16},
+         .expected_order = TileOrder::kSame},
+        {.name = "RejectsReverseDataDim",
+         .hlo = PeerHlo(kExchange64Hlo, 2,
+                        R"(rev = f32[2,64] reverse(ld), dimensions={1}
+                           ROOT out = f32[128] reshape(rev))"),
+         .out_tile = {16},
+         .expected_order = TileOrder::kDifferent},
+        {.name = "RejectsUnalignedSlice",
+         .hlo = PeerHlo(kExchange64Hlo, 2,
+                        R"(sl = f32[2,32] slice(ld), slice={[0:2],[8:40]}
+                           ROOT out = f32[64] reshape(sl))"),
+         .out_tile = {16},
+         .expected_order = TileOrder::kDifferent},
+        {.name = "RejectsStridedLoad",
+         .hlo = PeerHlo(kExchange64Hlo, 2,
+                        R"(sl = f32[2,32] slice(ld), slice={[0:2],[0:64:2]}
+                           ROOT out = f32[64] reshape(sl))"),
+         .out_tile = {32},
+         .expected_order = TileOrder::kDifferent},
+        {.name = "RejectsMultiLoadSecondLoadReversed",
+         .hlo = PeerHlo(kExchange64Hlo, 2,
+                        R"(rev = f32[2,64] reverse(ld), dimensions={1}
+                           sum = f32[2,64] add(ld, rev)
+                           ROOT out = f32[128] reshape(sum))"),
+         .out_tile = {16},
+         .expected_order = TileOrder::kDifferent},
+        {.name = "RejectsZeroSizedSequentialDim",
+         .hlo = PeerHlo(R"(
+           add {
+             a = f32[] parameter(0)
+             b = f32[] parameter(1)
+             ROOT s = f32[] add(a, b)
+           }
+           ENTRY f {
+             p0 = f32[2,4] parameter(0)
+             p1 = f32[2,0] parameter(1)
+             x = f32[2,4] custom-call(p0), custom_call_target="%1$s", backend_config=%2$s
+             rev = f32[2,4] reverse(x), dimensions={1}
+             z = f32[] constant(0)
+             r = f32[2] reduce(p1, z), dimensions={1}, to_apply=add
+             b = f32[2,4] broadcast(r), dimensions={0}
+             ROOT out = f32[2,4] add(rev, b)
+           })",
+                        2),
+         .out_tile = {1, 1},
+         .expected_order = TileOrder::kDifferent},
+    }),
+    [](const auto& info) { return info.param.name; });
+
 }  // namespace
 }  // namespace xla::xtile
