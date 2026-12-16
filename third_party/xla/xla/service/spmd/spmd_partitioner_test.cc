@@ -18341,6 +18341,109 @@ ENTRY entry {
   EXPECT_TRUE(has_fft);
 }
 
+std::string MakeSharded3DFftHlo(absl::string_view element_type,
+                                int64_t fft_length) {
+  return absl::StrCat(
+      "HloModule module\n\n"
+      "ENTRY entry {\n"
+      "  input = ",
+      element_type, "[1,1,", fft_length,
+      "] parameter(0),\n"
+      "    sharding={devices=[1,1,2]<=[2]}\n"
+      "  ROOT fft = ",
+      element_type, "[1,1,", fft_length,
+      "] fft(input), fft_type=FFT,\n"
+      "    fft_length={",
+      fft_length,
+      "}, sharding={devices=[1,1,2]<=[2]}\n"
+      "}\n");
+}
+
+TEST_P(SpmdPartitioningTest, Fft3DLargeShardFallsBackToReplicated) {
+  const std::string hlo_string = MakeSharded3DFftHlo("c64", 4294967296);
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       PartitionComputation(hlo_string, /*num_devices=*/2));
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  auto full_fft = AllOf(op::Fft(AllOf(op::AllGather(op::Parameter()),
+                                      op::Shape("c64[1,1,4294967296]"))),
+                        op::Shape("c64[1,1,4294967296]"));
+  EXPECT_THAT(
+      root, AllOf(op::DynamicSlice(full_fft, op::Constant(), op::Constant(), _),
+                  op::Shape("c64[1,1,2147483648]")));
+  for (const HloInstruction* instr :
+       module->entry_computation()->instructions()) {
+    EXPECT_NE(instr->opcode(), HloOpcode::kDot);
+    EXPECT_NE(instr->opcode(), HloOpcode::kWhile);
+  }
+}
+
+TEST_P(SpmdPartitioningTest, Fft3DC64MatrixOverflowFallsBackToReplicated) {
+  // Per-partition size is 2^30: S32[2^30,2^30] fits in int64_t bytes (2^62),
+  // but C64[2^30,2^30] overflows int64_t bytes (2^63).
+  const std::string hlo_string = MakeSharded3DFftHlo("c64", 2147483648);
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       PartitionComputation(hlo_string, /*num_devices=*/2));
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  auto full_fft = AllOf(op::Fft(AllOf(op::AllGather(op::Parameter()),
+                                      op::Shape("c64[1,1,2147483648]"))),
+                        op::Shape("c64[1,1,2147483648]"));
+  EXPECT_THAT(
+      root, AllOf(op::DynamicSlice(full_fft, op::Constant(), op::Constant(), _),
+                  op::Shape("c64[1,1,1073741824]")));
+  for (const HloInstruction* instr :
+       module->entry_computation()->instructions()) {
+    EXPECT_NE(instr->opcode(), HloOpcode::kDot);
+    EXPECT_NE(instr->opcode(), HloOpcode::kWhile);
+  }
+}
+
+TEST_P(SpmdPartitioningTest, Fft3DC128MatrixOverflowFallsBackToReplicated) {
+  // Per-partition size is 759250126: C128[N,N] overflows int64_t bytes while
+  // C64[N,N] and S32[N,N] fit.
+  const std::string hlo_string = MakeSharded3DFftHlo("c128", 1518500252);
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       PartitionComputation(hlo_string, /*num_devices=*/2));
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  auto full_fft = AllOf(op::Fft(AllOf(op::AllGather(op::Parameter()),
+                                      op::Shape("c128[1,1,1518500252]"))),
+                        op::Shape("c128[1,1,1518500252]"));
+  EXPECT_THAT(
+      root, AllOf(op::DynamicSlice(full_fft, op::Constant(), op::Constant(), _),
+                  op::Shape("c128[1,1,759250126]")));
+  for (const HloInstruction* instr :
+       module->entry_computation()->instructions()) {
+    EXPECT_NE(instr->opcode(), HloOpcode::kDot);
+    EXPECT_NE(instr->opcode(), HloOpcode::kWhile);
+  }
+}
+
+TEST_P(SpmdPartitioningTest,
+       Fft3DLargeUnevenShardWithHaloExchangeFallsBackToReplicated) {
+  // Per-partition size is 2^30 - 1 (odd): C64[N,N] fits in int64_t bytes before
+  // padding, while the padded size 2^30 overflows and triggers replicated
+  // fallback before halo exchange.
+  const std::string hlo_string = MakeSharded3DFftHlo("c64", 2147483646);
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       PartitionComputation(hlo_string, /*num_devices=*/2));
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  auto full_fft = AllOf(op::Fft(AllOf(op::AllGather(op::Parameter()),
+                                      op::Shape("c64[1,1,2147483646]"))),
+                        op::Shape("c64[1,1,2147483646]"));
+  EXPECT_THAT(
+      root, AllOf(op::DynamicSlice(full_fft, op::Constant(), op::Constant(), _),
+                  op::Shape("c64[1,1,1073741823]")));
+  for (const HloInstruction* instr :
+       module->entry_computation()->instructions()) {
+    EXPECT_NE(instr->opcode(), HloOpcode::kCollectivePermute);
+    EXPECT_NE(instr->opcode(), HloOpcode::kDot);
+    EXPECT_NE(instr->opcode(), HloOpcode::kWhile);
+  }
+}
+
 TEST_P(SpmdPartitioningTest, DotInputsAreIdentical) {
   absl::string_view hlo_string = R"(
 HloModule module

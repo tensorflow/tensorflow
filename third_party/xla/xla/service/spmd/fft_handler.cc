@@ -26,6 +26,7 @@ limitations under the License.
 #include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
+#include "absl/status/statusor.h"
 #include "absl/types/span.h"
 #include "xla/comparison_util.h"
 #include "xla/hlo/ir/hlo_computation.h"
@@ -420,6 +421,25 @@ absl::Status SpmdPartitioningVisitor::HandleFft(HloInstruction* hlo) {
   auto partitioned_input =
       GetPartitionedHlo(hlo->operand(0))
           .PadWithValue(CreateR0WithType(hlo->shape().element_type(), 0, &b_));
+
+  const int64_t padded_size_per_partition =
+      CeilOfRatio(partitioned_input.hlo()->shape().dimensions().back(),
+                  num_partitions_) *
+      num_partitions_;
+  // TODO(b/597452430): Replace ShuffleWithinEachPartitionUsingOneHot with
+  // Reshape + Transpose + Reshape to avoid materializing the O(N^2) shuffle
+  // matrix.
+  // FftType::FFT uses C64 or C128, both strictly wider than S32, so a valid
+  // {N, N} matrix shape also keeps the S32 index matrix and S32 iota indices in
+  // bounds.
+  if (!ShapeUtil::MakeValidatedShape(
+           partitioned_input.hlo()->shape().element_type(),
+           {padded_size_per_partition, padded_size_per_partition})
+           .ok()) {
+    return fallback_to_replicated(
+        "the per-partition one-hot shuffle matrix exceeds the maximum "
+        "supported shape size");
+  }
 
   // 1.a. Use right halo exchange to shuffle data first and slice with
   // valid data. Data shuffling ensures an in-order transform that the sequences
