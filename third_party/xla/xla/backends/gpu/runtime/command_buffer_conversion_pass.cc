@@ -1042,10 +1042,31 @@ absl::StatusOr<bool> CommandBufferConversionPass::RunImpl(
   ThunkSequence current_command_buffer_thunks;
   ThunkSequence new_thunks;
 
+  // A positive max graph size splits a run of convertible thunks into several
+  // command buffers. It must not be below the min graph size, so that every
+  // full command buffer is large enough to be captured.
+  const int32_t max_graph_size = debug_options.xla_gpu_graph_max_graph_size();
+  if (max_graph_size > 0 &&
+      max_graph_size < debug_options.xla_gpu_graph_min_graph_size()) {
+    return InvalidArgument(
+        "xla_gpu_graph_max_graph_size (%d) must not be smaller than "
+        "xla_gpu_graph_min_graph_size (%d)",
+        max_graph_size, debug_options.xla_gpu_graph_min_graph_size());
+  }
+
   auto flush_command_buffer = [&]() -> absl::Status {
     return FlushCommandBuffer(
         synchronization_mode, debug_options, devices_in_process_,
         current_command_buffer_thunks, new_thunks, changed);
+  };
+
+  auto maybe_flush_on_max_size = [&]() -> absl::Status {
+    if (max_graph_size > 0 &&
+        CountCommandBufferSize(current_command_buffer_thunks) >=
+            max_graph_size) {
+      return flush_command_buffer();
+    }
+    return absl::OkStatus();
   };
 
   auto& original_thunks = *thunk_sequence;
@@ -1103,6 +1124,7 @@ absl::StatusOr<bool> CommandBufferConversionPass::RunImpl(
           i += region.size() - 1;
           absl::c_move(region,
                        std::back_inserter(current_command_buffer_thunks));
+          ABSL_RETURN_IF_ERROR(maybe_flush_on_max_size());
           continue;
         }
       }
@@ -1119,6 +1141,7 @@ absl::StatusOr<bool> CommandBufferConversionPass::RunImpl(
     if (!is_async_boundary && IsConvertible(*thunk, config) &&
         !ContainsAsyncStartOnStreams(*thunk, open_streams)) {
       current_command_buffer_thunks.push_back(std::move(thunk));
+      ABSL_RETURN_IF_ERROR(maybe_flush_on_max_size());
       continue;
     }
 

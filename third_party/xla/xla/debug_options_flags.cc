@@ -305,6 +305,7 @@ DebugOptions DefaultDebugOptionsIgnoringFlags() {
   opts.add_xla_gpu_unsupported_use_cross_host_one_shot_kernel(
       DebugOptions::ALLCOLLECTIVES);
   opts.set_xla_gpu_graph_min_graph_size(5);
+  opts.set_xla_gpu_graph_max_graph_size(0);
   opts.set_xla_gpu_command_buffer_scheduling_mode(DebugOptions::LHS);
   opts.set_xla_gpu_command_buffer_unroll_loops(false);
   // `xla_gpu_command_buffer_keep_collectives_out_of_outputs` is left unset on
@@ -2391,6 +2392,14 @@ void MakeDebugOptionsFlags(std::vector<tsl::Flag>* flag_list,
         debug_options->xla_gpu_graph_min_graph_size(),
         "Capture a region as a function to be launched as cuda graph if the "
         "number of moved instructions reaches this threshold."));
+
+    flag_list->push_back(tsl::Flag(
+        "xla_gpu_graph_max_graph_size",
+        int32_setter_for(&DebugOptions::set_xla_gpu_graph_max_graph_size),
+        debug_options->xla_gpu_graph_max_graph_size(),
+        "Split a region captured as cuda graph when the number of moved "
+        "instructions reaches this threshold. 0 means no limit; otherwise it "
+        "must be at least xla_gpu_graph_min_graph_size."));
 
     flag_list->push_back(
         tsl::Flag("xla_gpu_graph_enable_concurrent_region",

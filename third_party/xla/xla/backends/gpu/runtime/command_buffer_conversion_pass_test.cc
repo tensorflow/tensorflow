@@ -2331,6 +2331,48 @@ TEST(CommandBufferConversionPassTest,
   EXPECT_THAT(thunks, ThunkKindsAre(Thunk::kAsyncStart, Thunk::kAsyncDone));
 }
 
+TEST(CommandBufferConversionPassTest, SplitsCommandBuffersByMaxGraphSize) {
+  BufferAllocation alloc0(0, 1024, 0);
+  ThunkSequence thunks;
+  for (int i = 0; i < 5; ++i) {
+    thunks.push_back(CreateCopyThunk(alloc0));
+  }
+
+  DebugOptions debug_options = xla::GetDebugOptionsFromFlags();
+  debug_options.set_xla_gpu_graph_min_graph_size(2);
+  debug_options.set_xla_gpu_graph_max_graph_size(2);
+  debug_options.clear_xla_gpu_enable_command_buffer();
+  debug_options.add_xla_gpu_enable_command_buffer(DebugOptions::FUSION);
+
+  se::DeviceDescription device_info = TestGpuDeviceInfo::CudaOrRocmDeviceInfo();
+  FakeErrorAllocator allocator;
+  CommandBufferConversionPass pass("test", /*devices_in_process=*/1,
+                                   /*slice_size=*/1);
+  ASSERT_THAT(pass.Run(&thunks, debug_options, /*hlo_module=*/nullptr,
+                       device_info, allocator),
+              IsOkAndHolds(true));
+  // The last copy stays a thunk because it is below the min graph size.
+  EXPECT_THAT(thunks, ThunkKindsAre(Thunk::kCommandBuffer,
+                                    Thunk::kCommandBuffer, Thunk::kCopy));
+}
+
+TEST(CommandBufferConversionPassTest, RejectsMaxGraphSizeBelowMinGraphSize) {
+  ThunkSequence thunks;
+  DebugOptions debug_options = xla::GetDebugOptionsFromFlags();
+  debug_options.set_xla_gpu_graph_min_graph_size(3);
+  debug_options.set_xla_gpu_graph_max_graph_size(2);
+
+  se::DeviceDescription device_info = TestGpuDeviceInfo::CudaOrRocmDeviceInfo();
+  FakeErrorAllocator allocator;
+  CommandBufferConversionPass pass("test", /*devices_in_process=*/1,
+                                   /*slice_size=*/1);
+  EXPECT_THAT(pass.Run(&thunks, debug_options, /*hlo_module=*/nullptr,
+                       device_info, allocator),
+              absl_testing::StatusIs(
+                  absl::StatusCode::kInvalidArgument,
+                  ::testing::HasSubstr("xla_gpu_graph_max_graph_size")));
+}
+
 }  // namespace
 }  // namespace gpu
 }  // namespace xla
