@@ -3,7 +3,6 @@ similarity index 100%
 rename from src/device/common.cu
 rename to src/device/common.cu.cc
 diff --git a/src/device/common.h b/src/device/common.h
-index 1c1f5d6f..700c27a7 100644
 --- a/src/device/common.h
 +++ b/src/device/common.h
 @@ -26,9 +26,9 @@
@@ -19,10 +18,9 @@ index 1c1f5d6f..700c27a7 100644
  
  struct ncclShmemGroup {
 diff --git a/src/device/generate.py b/src/device/generate.py
-index 88ddcef9..73b88d2b 100755
 --- a/src/device/generate.py
 +++ b/src/device/generate.py
-@@ -207,8 +207,8 @@ kernel_funcs = sorted(set(best_kernel(*fn) for fn in primary_funcs))
+@@ -233,8 +233,8 @@
  
  ################################################################################
  
@@ -33,7 +31,7 @@ index 88ddcef9..73b88d2b 100755
    out = f.write
    out('#include "common.h"\n')
    out("\n")
-@@ -227,9 +227,9 @@ with open(os.path.join(gensrc, "device_table.cu"), "w") as f:
+@@ -253,9 +253,9 @@
    # an internal array + pointer alias.  On Linux/GCC the array is named directly
    # to avoid an extra device-memory indirection on every kernel dispatch.
    out("#if defined(NCCL_OS_WINDOWS)\n")
@@ -45,9 +43,24 @@ index 88ddcef9..73b88d2b 100755
    out("#endif\n")
    index = 0
    for fn in primary_funcs:
-@@ -292,8 +292,16 @@ with open(os.path.join(gensrc, "host_table.cc"), "w") as f:
+@@ -271,7 +271,7 @@
+   out("\n")
+ 
+   out("#if defined(NCCL_OS_WINDOWS)\n")
+-  out("__device__ ncclDevFuncPtr_t const * ncclDevFuncTable = ncclDevFuncTableData;\n")
++  out("__device__ ncclDevFuncPtr_t* ncclDevFuncTable = ncclDevFuncTableData;\n")
+   out("#endif\n")
+   out("\n")
+ 
+@@ -317,14 +317,21 @@
+ 
+   # List of all kernel function pointers.
+   out("extern int const ncclDevKernelCount = %d;\n" % len(kernel_funcs))
+-  out("void* ncclDevKernelList[] = {\n")
+   index = 0
+   for kfn in kernel_funcs:
      cudart, _ = required_cuda(*kfn)
-     sym = paste("_", "ncclDevKernel", *kfn)
+     sym = kernel_full_name(kfn)
      if cudart != 0: out("#if CUDART_VERSION >= %d\n" % cudart)
 -    out("/*%4d*/ (void*)%s,\n" % (index, sym));
 -    if cudart != 0: out("#else\n" "/*%4d*/ nullptr,\n" "#endif\n" % index)
@@ -56,15 +69,15 @@ index 88ddcef9..73b88d2b 100755
 +      out("#else\n/*%4d*/ void* %s_ptr = nullptr;\n#endif\n" % (index, sym));
 +    index += 1
 +
-+  out("extern void* const ncclDevKernelList[] = {\n")
++  out("void* ncclDevKernelList[] = {\n")
 +  index = 0
 +  for kfn in kernel_funcs:
-+    sym = paste("_", "ncclDevKernel", *kfn)
++    sym = kernel_full_name(kfn)
 +    out("/*%4d*/ %s_ptr,\n" % (index, sym));
      index += 1
    out("nullptr};\n")
    out("\n")
-@@ -307,15 +315,23 @@ with open(os.path.join(gensrc, "host_table.cc"), "w") as f:
+@@ -338,15 +345,23 @@
    out("\n")
  
    # Maps primary id to kernel function pointer.
@@ -72,7 +85,7 @@ index 88ddcef9..73b88d2b 100755
    index = 0
    for fn in primary_funcs:
      kfn = best_kernel(*fn)
-     sym = paste("_", "ncclDevKernel", *kfn)
+     sym = kernel_full_name(kfn)
      cudart, _ = required_cuda(*kfn)
      if cudart != 0: out("#if CUDART_VERSION >= %d\n" % cudart)
 -    out("/*%4d*/ (void*)%s,\n" % (index, sym))
@@ -86,12 +99,12 @@ index 88ddcef9..73b88d2b 100755
 +  index = 0
 +  for fn in primary_funcs:
 +    kfn = best_kernel(*fn)
-+    sym = paste("_", "ncclDevKernel", *kfn)
++    sym = kernel_full_name(kfn)
 +    out("/*%4d*/ %s_ptr_%d,\n" % (index, sym, index))
      index += 1
    out("nullptr};\n")
    out("\n")
-@@ -334,7 +350,7 @@ with open(os.path.join(gensrc, "host_table.cc"), "w") as f:
+@@ -365,7 +380,7 @@
  # "coll" is reflected in the name: formally that no two funcs having different
  # coll's map to the same filename.
  def impl_filename(coll, redop, ty, algo, proto):
@@ -100,7 +113,7 @@ index 88ddcef9..73b88d2b 100755
  
  # Partition the functions and kernels to the .cu filenames. The partition is
  # a dictionary mapping filename to (coll, func-tuple list)
-@@ -366,7 +382,7 @@ if os.environ.get("NCCL_USE_CMAKE", "0") != "1":
+@@ -397,7 +412,7 @@
    with open(os.path.join(gensrc, "rules.mk"), "w") as f:
      out = f.write
      impl_names = sorted(name_to_funcs.keys())
@@ -109,15 +122,102 @@ index 88ddcef9..73b88d2b 100755
      out("LIB_OBJS_GEN = $(patsubst %,$(OBJDIR)/genobj/%.o,{names})\n"
          .format(names=" ".join(names)))
      out("\n")
+diff --git a/src/device/general/generate.py b/src/device/general/generate.py
+--- a/src/device/general/generate.py
++++ b/src/device/general/generate.py
+@@ -122,12 +122,12 @@
+   parts = [coll_to_lower[k.coll]]
+   if k.coll in reductions:
+     parts += [k.red, k.ty]
+-  return paste('_', *parts) + '.cu'
++  return paste('_', *parts) + '.cu.cc'
+ 
+ 
+ def profile_fname(fname):
+-  assert fname.endswith('.cu')
+-  return fname[:-len('.cu')] + '_profile.cu'
++  assert fname.endswith('.cu.cc')
++  return fname[:-len('.cu.cc')] + '_profile.cu.cc'
+ 
+ 
+ def kernel_cname(k):
+@@ -211,7 +211,7 @@
+   # Generate dependency-only sources for collectives whose instantiations are
+   # split by reduction operation and datatype.
+   for fbase in set(kernel_fbase(k) for k in kernels):
+-    fname = fbase + '.cu'
++    fname = fbase + '.cu.cc'
+     if (fname, fbase) not in kernels_by_file:
+       kernels_by_file[fname, fbase] = []
+ 
+diff --git a/src/device/symmetric/generate.py b/src/device/symmetric/generate.py
+--- a/src/device/symmetric/generate.py
++++ b/src/device/symmetric/generate.py
+@@ -150,7 +150,7 @@
+ 
+ def kernel_fname(k):
+   fbase = alltoall_gin_fbase(k)
+-  if fbase is not None: return fbase + '.cu'
++  if fbase is not None: return fbase + '.cu.cc'
+   parts = [coll_to_lower[k.coll]]
+   if is_gin_kernel(k): parts += ['gin']
+   if k.coll in reductions:
+@@ -158,13 +158,13 @@
+       parts += [k.red, k.ty, k.algo]
+     else:
+       parts += [k.red, k.ty]
+-  return paste('_', *parts) + '.cu'
++  return paste('_', *parts) + '.cu.cc'
+ 
+ # Sibling .cu holding the instrumented (_profile) instantiations, kept separate so
+ # `make -j` compiles the default and profile variants concurrently.
+ def profile_fname(fname):
+-  assert fname.endswith('.cu')
+-  return fname[:-len('.cu')] + '_profile.cu'
++  assert fname.endswith('.cu.cc')
++  return fname[:-len('.cu.cc')] + '_profile.cu.cc'
+ 
+ def kernel_gencode(k):
+   if k.coll in reductions and k.algo in ldmc_algos and k.ty.startswith('f8'):
+@@ -271,9 +271,9 @@
+ kernels_to_build = [k for k in enumerate_kernels() if not (exclude_gin and is_gin_kernel(k))]
+ kernels_by_file = partition(kernels_to_build, lambda k: (kernel_fname(k), kernel_fbase(k)))
+ 
+-# Add dependency only files (e.g. allreduce.cu)
+-for fbase in set(kernel_fbase(k) for k in kernels_to_build):
+-  fname = fbase + '.cu'
++# Add dependency only files (e.g. allreduce.cu.cc)
++for fbase in sorted(set(kernel_fbase(k) for k in kernels_to_build)):
++  fname = fbase + '.cu.cc'
+   if (fname, fbase) not in kernels_by_file:
+     kernels_by_file[fname, fbase] = []
+ 
+@@ -311,9 +311,16 @@
+   emitln(f, '')
+ 
+   emitln(f, 'extern int const ncclSymkKernelCount = %d;' % len(kernel_list))
++
++  index = 0
++  for k in kernel_list:
++    kernel_name = kernel_cname(k)
++    emitln(f, "/*%4d*/ void* %s_ptr = (void*)%s;\n" % (index, kernel_name, kernel_name))
++    index += 1
++
+   emitln(f, 'void* ncclSymkKernelList[] = {')
+   for k in kernel_list:
+-    emitln(f, '(void*){cname},'.format(cname=kernel_cname(k)))
++    emitln(f, '{cname}_ptr,'.format(cname=kernel_cname(k)))
+   emitln(f, 'nullptr};')
+   emitln(f, '')
+ 
 diff --git a/src/device/onerank.cu b/src/device/onerank.cu.cc
 similarity index 100%
 rename from src/device/onerank.cu
 rename to src/device/onerank.cu.cc
 diff --git a/src/device/symmetric/data_ops.cuh b/src/device/symmetric/data_ops.cuh
-index 25b6a922..315b04d4 100644
 --- a/src/device/symmetric/data_ops.cuh
 +++ b/src/device/symmetric/data_ops.cuh
-@@ -41,7 +41,7 @@ static __device__ __forceinline__ T loadMem(GMemTag, T* p) {
+@@ -41,7 +41,7 @@
      for (int i = 0; i < sizeof(T) / 4; i++) u32[i] = __ldcs((uint32_t*)p + i);
      break;
    case 8:
@@ -126,7 +226,7 @@ index 25b6a922..315b04d4 100644
      break;
    case 16:
      for (int i = 0; i < sizeof(T) / 16; i++) u32v4[i] = __ldcs((uint4*)p + i);
-@@ -89,7 +89,7 @@ static __device__ __forceinline__ void storeMem(GMemTag, T* p, T val) {
+@@ -89,7 +89,7 @@
      for (int i = 0; i < sizeof(T) / 4; i++) __stcs((uint32_t*)p + i, u32[i]);
      break;
    case 8:
@@ -136,7 +236,6 @@ index 25b6a922..315b04d4 100644
    case 16:
      for (int i = 0; i < sizeof(T) / 16; i++) __stcs((uint4*)p + i, u32v4[i]);
 diff --git a/src/include/nccl_common.h b/src/include/nccl_common.h
-index 70b669a5..2667e055 100644
 --- a/src/include/nccl_common.h
 +++ b/src/include/nccl_common.h
 @@ -11,7 +11,9 @@
@@ -150,25 +249,23 @@ index 70b669a5..2667e055 100644
  #define _GLIBCXX_VISIBILITY(V)
  #endif
 diff --git a/src/include/nccl_device/gin/proxy/gin_proxy.h b/src/include/nccl_device/gin/proxy/gin_proxy.h
-index 8a6d7dd2..78bd809e 100644
 --- a/src/include/nccl_device/gin/proxy/gin_proxy.h
 +++ b/src/include/nccl_device/gin/proxy/gin_proxy.h
-@@ -85,8 +85,8 @@ NCCL_DEVICE_INLINE void postGfd(Coop coop, ncclGinProxyGpuCtx_t* proxyCtx, ncclG
-     // ncclGinProxyGfd_t is declared __attribute__((packed, aligned(16))) in
-     // gin_proxy_device_host_common.h; static_asserts there enforce the contract.
+@@ -124,8 +124,8 @@
+     // Both descriptor types are declared __attribute__((packed, aligned(16)))
+     // in gin_proxy_device_host_common.h.
      NVCC_PRAGMA_UNROLL_AUTO
--    for (uint8_t i = 0; i < sizeof(ncclGinProxyGfd_t) / sizeof(uint4); i++) {
+-    for (uint8_t i = 0; i < sizeof(ncclGinProxyGfdShort_t) / sizeof(uint4); i++) {
 -      __stwt((uint4*)&q[gfdIdx] + i, ((uint4*)gfd)[i]);
-+    for (uint8_t i = 0; i < 16; i++) {
++    for (uint8_t i = 0; i < sizeof(ncclGinProxyGfdShort_t) / sizeof(__half2); i++) {
 +      __stwt((__half2*)&q[gfdIdx] + i, ((__half2*)gfd)[i]);
      }
      if (isGet) {
        // Atomic max with rolling logic.
 diff --git a/src/include/nccl_device/gin/gpi/gin_gpi.h b/src/include/nccl_device/gin/gpi/gin_gpi.h
-index c004b4cb..7357c4c0 100644
 --- a/src/include/nccl_device/gin/gpi/gin_gpi.h
 +++ b/src/include/nccl_device/gin/gpi/gin_gpi.h
-@@ -212,7 +212,7 @@ __device__ static inline void gpi_gpu_channel_post_gfd_thread(gpi_gpu_channel_t*
+@@ -223,7 +223,7 @@
      // Manual PTX for MMIO 128-bit store (b128 needs CUDA 12.3+ / PTX 8.3)
      uint64_t val_lo = segment[0].raw;
      uint64_t val_hi = segment[1].raw;
