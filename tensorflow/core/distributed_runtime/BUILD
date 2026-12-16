@@ -129,6 +129,22 @@ cc_library(
     ],
 )
 
+tf_cc_test(
+    name = "worker_session_test",
+    size = "small",
+    srcs = ["worker_session_test.cc"],
+    deps = [
+        ":worker_session",
+        "//tensorflow/core:core_cpu_base",
+        "//tensorflow/core:framework",
+        "//tensorflow/core:protos_all_cc",
+        "//tensorflow/core:test",
+        "//tensorflow/core:test_main",
+        "//tensorflow/core/framework:resource_base",
+        "@com_google_absl//absl/status",
+    ],
+)
+
 cc_library(
     name = "cluster_function_library_runtime",
     srcs = ["cluster_function_library_runtime.cc"],

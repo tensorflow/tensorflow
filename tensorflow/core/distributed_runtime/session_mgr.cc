@@ -102,7 +102,8 @@ SessionMgr::SessionMgr(
             return std::make_unique<ClusterFunctionLibraryRuntime>(
                 worker_session, create_worker_session_called,
                 remote_device_mgr);
-          })),
+          },
+          /*isolate_session_state=*/false)),
       worker_cache_factory_(std::move(worker_cache_factory)),
       coordination_handler_(coordination_handler) {}
 
@@ -258,7 +259,8 @@ absl::Status SessionMgr::CreateSession(
             -> std::unique_ptr<DistributedFunctionLibraryRuntime> {
           return std::make_unique<ClusterFunctionLibraryRuntime>(
               worker_session, create_worker_session_called, remote_device_mgr);
-        });
+        },
+        /*isolate_session_state=*/false);
   }
 
   sessions_.insert(std::make_pair(session, std::move(worker_session)));

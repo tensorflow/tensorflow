@@ -42,9 +42,9 @@ class WorkerSession {
 
   // Collection of local devices. These devices are typically
   // RenamedDevices in all except the SessionMgr.legacy_session_ and
-  // sessions created with `isolate_session_state == false`. In the
-  // those cases, this method returns a pointer to a borrowed
-  // DeviceMgr (typically the `worker_env.device_mgr`).
+  // sessions created with `isolate_session_state == false`. Returns the
+  // owned `device_mgr_` if set, or `borrowed_device_mgr_` otherwise (e.g.,
+  // `worker_env.device_mgr` or a caller-retained per-session DeviceMgr).
   DeviceMgr* device_mgr() {
     return device_mgr_ ? device_mgr_.get() : borrowed_device_mgr_;
   }
@@ -71,12 +71,19 @@ class WorkerSession {
                 std::unique_ptr<DynamicDeviceMgr> remote_device_mgr,
                 DistributedFunctionLibraryRuntimeCreator cluster_flr_creator);
 
+  // Creates a WorkerSession that borrows `borrowed_device_mgr` instead of
+  // owning it. `borrowed_device_mgr` must outlive the returned WorkerSession.
+  // When `isolate_session_state` is true, ~WorkerSession() clears each
+  // borrowed device's ResourceMgr without destroying the DeviceMgr; callers
+  // must ensure `borrowed_device_mgr` is not shared with other active
+  // sessions.
   static std::shared_ptr<WorkerSession> CreateWithBorrowedDeviceMgr(
       const std::string& session_name, const std::string& worker_name,
       std::unique_ptr<WorkerCacheInterface> worker_cache,
       DeviceMgr* borrowed_device_mgr, std::unique_ptr<GraphMgr> graph_mgr,
       std::unique_ptr<DynamicDeviceMgr> remote_device_mgr,
-      DistributedFunctionLibraryRuntimeCreator cluster_flr_creator);
+      DistributedFunctionLibraryRuntimeCreator cluster_flr_creator,
+      bool isolate_session_state);
 
   // In the eager runtime we allow WorkerSession to be updated, where the
   // worker cache will be recreated. If WorkerSession upate is expected and a
@@ -103,7 +110,8 @@ class WorkerSession {
                 DeviceMgr* borrowed_device_mgr,
                 std::unique_ptr<GraphMgr> graph_mgr,
                 std::unique_ptr<DynamicDeviceMgr> remote_device_mgr,
-                DistributedFunctionLibraryRuntimeCreator cluster_flr_creator);
+                DistributedFunctionLibraryRuntimeCreator cluster_flr_creator,
+                bool isolate_session_state);
 
   // The name of the session.
   const std::string session_name_;
@@ -126,6 +134,7 @@ class WorkerSession {
 
   const std::unique_ptr<DeviceMgr> device_mgr_;
   DeviceMgr* const borrowed_device_mgr_;  // Not owned.
+  const bool isolate_session_state_ = false;
   std::unique_ptr<DynamicDeviceMgr> remote_device_mgr_;
 };
 

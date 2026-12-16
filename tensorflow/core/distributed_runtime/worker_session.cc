@@ -171,11 +171,12 @@ std::shared_ptr<WorkerSession> WorkerSession::CreateWithBorrowedDeviceMgr(
     std::unique_ptr<WorkerCacheInterface> worker_cache,
     DeviceMgr* borrowed_device_mgr, std::unique_ptr<GraphMgr> graph_mgr,
     std::unique_ptr<DynamicDeviceMgr> remote_device_mgr,
-    DistributedFunctionLibraryRuntimeCreator cluster_flr_creator) {
+    DistributedFunctionLibraryRuntimeCreator cluster_flr_creator,
+    bool isolate_session_state) {
   return std::shared_ptr<WorkerSession>(new WorkerSession(
       session_name, worker_name, std::move(worker_cache), borrowed_device_mgr,
       std::move(graph_mgr), std::move(remote_device_mgr),
-      std::move(cluster_flr_creator)));
+      std::move(cluster_flr_creator), isolate_session_state));
 }
 
 WorkerSession::WorkerSession(
@@ -183,7 +184,8 @@ WorkerSession::WorkerSession(
     std::unique_ptr<WorkerCacheInterface> worker_cache,
     DeviceMgr* borrowed_device_mgr, std::unique_ptr<GraphMgr> graph_mgr,
     std::unique_ptr<DynamicDeviceMgr> remote_device_mgr,
-    DistributedFunctionLibraryRuntimeCreator cluster_flr_creator)
+    DistributedFunctionLibraryRuntimeCreator cluster_flr_creator,
+    bool isolate_session_state)
     : session_name_(session_name),
       worker_name_(worker_name),
       worker_cache_(new WorkerFreeListCache(std::move(worker_cache))),
@@ -192,6 +194,7 @@ WorkerSession::WorkerSession(
                                        remote_device_mgr.get())),
       device_mgr_(nullptr),
       borrowed_device_mgr_(borrowed_device_mgr),
+      isolate_session_state_(isolate_session_state),
       remote_device_mgr_(std::move(remote_device_mgr)) {
   // Starts exporting metrics through a platform-specific monitoring API (if
   // provided). For builds using "tensorflow/compiler/xla/tsl/platform/default",
@@ -207,6 +210,9 @@ WorkerSession::~WorkerSession() {
     if (!s.ok()) {
       LOG(WARNING) << "Error during worker session deletion: " << s;
     }
+  }
+  if (isolate_session_state_ && borrowed_device_mgr_ != nullptr) {
+    borrowed_device_mgr_->ClearResourceMgrs();
   }
 }
 
