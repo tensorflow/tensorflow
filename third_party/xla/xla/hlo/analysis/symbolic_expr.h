@@ -54,6 +54,10 @@ enum class SymbolicExprType {
 class SymbolicExpr {
  public:
   using ImplType = SymbolicExprStorage;
+  using EvaluateCache = llvm::SmallDenseMap<SymbolicExpr, int64_t, 16>;
+  using ReplaceCache = llvm::SmallDenseMap<SymbolicExpr, SymbolicExpr, 16>;
+  using VisitedSet = llvm::SmallDenseSet<SymbolicExpr, 16>;
+
   // NOLINTNEXTLINE(google-explicit-constructor)
   /* implicit */ SymbolicExpr(const ImplType* impl = nullptr) : impl_(impl) {}
 
@@ -76,6 +80,8 @@ class SymbolicExpr {
   std::string ToString(absl::Span<const std::string> dim_names,
                        absl::Span<const std::string> sym_names) const;
   int64_t Evaluate(absl::Span<const int64_t> variable_values) const;
+  int64_t Evaluate(absl::Span<const int64_t> variable_values,
+                   EvaluateCache& cache) const;
 
   // Safely evaluates this expression, returning `std::nullopt` if the
   // expression is null or the result is undefined (e.g., division by zero or
@@ -98,23 +104,38 @@ class SymbolicExpr {
       absl::Span<const SymbolicExpr> sym_replacements = {},
       std::optional<int64_t> num_old_dims = std::nullopt,
       std::optional<int64_t> num_new_dims = std::nullopt) const;
+  SymbolicExpr ReplaceDimsAndSymbols(
+      absl::Span<const SymbolicExpr> dim_replacements,
+      absl::Span<const SymbolicExpr> sym_replacements,
+      std::optional<int64_t> num_old_dims, std::optional<int64_t> num_new_dims,
+      ReplaceCache& cache) const;
 
   SymbolicExpr Canonicalize() const;
 
   /// Sparse replace method. Replace `expr` by `replacement` and return the
   /// modified expression tree.
   SymbolicExpr Replace(SymbolicExpr expr, SymbolicExpr replacement) const;
+  SymbolicExpr Replace(SymbolicExpr expr, SymbolicExpr replacement,
+                       ReplaceCache& cache) const;
 
   /// Sparse replace method. If `*this` appears in `map` replaces it by
   /// `map[*this]` and return the modified expression tree. Otherwise traverse
   /// `*this` and apply replace with `map` on its subexpressions.
   SymbolicExpr Replace(
       const llvm::DenseMap<SymbolicExpr, SymbolicExpr>& replacements) const;
+  SymbolicExpr Replace(
+      const llvm::DenseMap<SymbolicExpr, SymbolicExpr>& replacements,
+      ReplaceCache& cache) const;
 
   void GetUsedVariables(llvm::DenseSet<VariableID>& used_vars) const;
+  void GetUsedVariables(llvm::DenseSet<VariableID>& used_vars,
+                        VisitedSet& visited) const;
 
   // Returns true if this expression depends on the given variable.
   bool IsFunctionOfVariable(VariableID var_id) const;
+  // `visited` caches subexpressions known not to depend on `var_id` and must
+  // only be shared across queries for the same `var_id`.
+  bool IsFunctionOfVariable(VariableID var_id, VisitedSet& visited) const;
 
   // Traverses the expression DAG and calls the callback for each unique
   // subexpression in postorder.

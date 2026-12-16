@@ -47,10 +47,11 @@ llvm::SmallVector<SymbolicExpr> CreateVariableRange(mlir::MLIRContext* ctx,
 }
 
 llvm::DenseSet<VariableID> GetUsedVariablesFromExpressions(
-    const SymbolicMap& map) {
+    absl::Span<const SymbolicExpr> expressions) {
   llvm::DenseSet<VariableID> used_vars;
-  for (const auto& expr : map.GetResults()) {
-    expr.GetUsedVariables(used_vars);
+  SymbolicExpr::VisitedSet visited;
+  for (const auto& expr : expressions) {
+    expr.GetUsedVariables(used_vars, visited);
   }
   return used_vars;
 }
@@ -108,8 +109,9 @@ bool SymbolicMap::IsConstant() const {
 }
 
 bool SymbolicMap::IsFunctionOfDim(int64_t dim_id) const {
+  SymbolicExpr::VisitedSet visited;
   for (const auto& expr : exprs_) {
-    if (expr.IsFunctionOfVariable(dim_id)) {
+    if (expr.IsFunctionOfVariable(dim_id, visited)) {
       return true;
     }
   }
@@ -117,8 +119,9 @@ bool SymbolicMap::IsFunctionOfDim(int64_t dim_id) const {
 }
 
 bool SymbolicMap::IsFunctionOfSymbol(int64_t symbol_id) const {
+  SymbolicExpr::VisitedSet visited;
   for (const auto& expr : exprs_) {
-    if (expr.IsFunctionOfVariable(num_dimensions_ + symbol_id)) {
+    if (expr.IsFunctionOfVariable(num_dimensions_ + symbol_id, visited)) {
       return true;
     }
   }
@@ -148,8 +151,9 @@ llvm::SmallVector<int64_t> SymbolicMap::Evaluate(
 
   llvm::SmallVector<int64_t> results;
   results.reserve(GetNumResults());
+  SymbolicExpr::EvaluateCache cache;
   for (SymbolicExpr expr : exprs_) {
-    results.push_back(expr.Evaluate(variable_values));
+    results.push_back(expr.Evaluate(variable_values, cache));
   }
   return results;
 }
@@ -160,12 +164,21 @@ SymbolicMap SymbolicMap::ReplaceDimsAndSymbols(
     int64_t num_result_symbols) const {
   CHECK(dim_replacements.empty() || dim_replacements.size() == num_dimensions_);
   CHECK(sym_replacements.empty() || sym_replacements.size() == num_symbols_);
+  if (dim_replacements.empty() && sym_replacements.empty() &&
+      num_result_dims == num_dimensions_) {
+    if (num_result_symbols == num_symbols_) {
+      return *this;
+    }
+    return SymbolicMap(ctx_, num_result_dims, num_result_symbols, exprs_);
+  }
 
   llvm::SmallVector<SymbolicExpr> new_exprs;
   new_exprs.reserve(exprs_.size());
+  SymbolicExpr::ReplaceCache cache;
   for (const auto& expr : exprs_) {
-    new_exprs.push_back(expr.ReplaceDimsAndSymbols(
-        dim_replacements, sym_replacements, num_dimensions_, num_result_dims));
+    new_exprs.push_back(
+        expr.ReplaceDimsAndSymbols(dim_replacements, sym_replacements,
+                                   num_dimensions_, num_result_dims, cache));
   }
   return SymbolicMap(ctx_, num_result_dims, num_result_symbols,
                      std::move(new_exprs));
@@ -210,11 +223,15 @@ SymbolicMap SymbolicMap::GetSliceMap(size_t start, size_t length) const {
 
 SymbolicMap SymbolicMap::Replace(SymbolicExpr expr,
                                  SymbolicExpr replacement) const {
+  if (expr == replacement) {
+    return *this;
+  }
+  SymbolicExpr::ReplaceCache cache;
   llvm::SmallVector<SymbolicExpr> new_exprs;
   new_exprs.reserve(exprs_.size());
   bool changed = false;
   for (const auto& e : exprs_) {
-    SymbolicExpr new_expr = e.Replace(expr, replacement);
+    SymbolicExpr new_expr = e.Replace(expr, replacement, cache);
     changed |= new_expr != e;
     new_exprs.push_back(std::move(new_expr));
   }
@@ -227,10 +244,14 @@ SymbolicMap SymbolicMap::Replace(SymbolicExpr expr,
 
 SymbolicMap SymbolicMap::Replace(
     const llvm::DenseMap<SymbolicExpr, SymbolicExpr>& map) const {
+  if (map.empty()) {
+    return *this;
+  }
+  SymbolicExpr::ReplaceCache cache;
   llvm::SmallVector<SymbolicExpr> new_exprs;
   new_exprs.reserve(exprs_.size());
   for (const auto& expr : exprs_) {
-    new_exprs.push_back(expr.Replace(map));
+    new_exprs.push_back(expr.Replace(map, cache));
   }
   return SymbolicMap(ctx_, GetNumDims(), GetNumSymbols(), std::move(new_exprs));
 }
@@ -252,7 +273,8 @@ llvm::SmallBitVector GetUnusedDimensionsBitVector(const SymbolicMap& map) {
     return unused_dims;
   }
 
-  llvm::DenseSet<VariableID> used_vars = GetUsedVariablesFromExpressions(map);
+  llvm::DenseSet<VariableID> used_vars =
+      GetUsedVariablesFromExpressions(map.GetResults());
   for (int i = 0; i < map.GetNumDims(); ++i) {
     if (used_vars.contains(i)) {
       unused_dims[i] = false;
@@ -267,7 +289,8 @@ llvm::SmallBitVector GetUnusedSymbolsBitVector(const SymbolicMap& map) {
     return unused_symbols;
   }
 
-  llvm::DenseSet<VariableID> used_vars = GetUsedVariablesFromExpressions(map);
+  llvm::DenseSet<VariableID> used_vars =
+      GetUsedVariablesFromExpressions(map.GetResults());
   int64_t num_dims = map.GetNumDims();
   for (int i = 0; i < map.GetNumSymbols(); ++i) {
     if (used_vars.contains(num_dims + i)) {

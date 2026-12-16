@@ -111,7 +111,7 @@ std::optional<int64_t> SafeEvaluateBinaryOp(SymbolicExprType type, int64_t lhs,
 
 int64_t EvaluateImpl(SymbolicExpr expr,
                      absl::Span<const int64_t> variable_values,
-                     llvm::SmallDenseMap<SymbolicExpr, int64_t, 16>& cache) {
+                     SymbolicExpr::EvaluateCache& cache) {
   switch (expr.GetType()) {
     case SymbolicExprType::kConstant:
       return expr.GetValue();
@@ -195,7 +195,7 @@ SymbolicExpr ReplaceImpl(SymbolicExpr current, const LookupFn& lookup,
 }
 
 bool IsFunctionOfVariableImpl(SymbolicExpr expr, VariableID var_id,
-                              llvm::SmallDenseSet<SymbolicExpr, 16>& visited) {
+                              SymbolicExpr::VisitedSet& visited) {
   if (!expr) {
     return false;
   }
@@ -207,16 +207,20 @@ bool IsFunctionOfVariableImpl(SymbolicExpr expr, VariableID var_id,
     default:
       break;
   }
-  if (!visited.insert(expr).second) {
+  if (visited.contains(expr)) {
     return false;
   }
-  return IsFunctionOfVariableImpl(expr.GetLHS(), var_id, visited) ||
-         IsFunctionOfVariableImpl(expr.GetRHS(), var_id, visited);
+  if (IsFunctionOfVariableImpl(expr.GetLHS(), var_id, visited) ||
+      IsFunctionOfVariableImpl(expr.GetRHS(), var_id, visited)) {
+    return true;
+  }
+  visited.insert(expr);
+  return false;
 }
 
 void GetUsedVariablesImpl(SymbolicExpr expr,
                           llvm::DenseSet<VariableID>& used_vars,
-                          llvm::SmallDenseSet<SymbolicExpr, 16>& visited) {
+                          SymbolicExpr::VisitedSet& visited) {
   if (!expr) {
     return;
   }
@@ -990,7 +994,12 @@ std::string SymbolicExpr::ToString(
 
 int64_t SymbolicExpr::Evaluate(
     absl::Span<const int64_t> variable_values) const {
-  llvm::SmallDenseMap<SymbolicExpr, int64_t, 16> cache;
+  EvaluateCache cache;
+  return Evaluate(variable_values, cache);
+}
+
+int64_t SymbolicExpr::Evaluate(absl::Span<const int64_t> variable_values,
+                               EvaluateCache& cache) const {
   return EvaluateImpl(*this, variable_values, cache);
 }
 
@@ -1010,43 +1019,68 @@ SymbolicExpr SymbolicExpr::ReplaceDimsAndSymbols(
     absl::Span<const SymbolicExpr> sym_replacements,
     std::optional<int64_t> num_old_dims,
     std::optional<int64_t> num_new_dims) const {
+  ReplaceCache cache;
+  return ReplaceDimsAndSymbols(dim_replacements, sym_replacements, num_old_dims,
+                               num_new_dims, cache);
+}
+
+SymbolicExpr SymbolicExpr::ReplaceDimsAndSymbols(
+    absl::Span<const SymbolicExpr> dim_replacements,
+    absl::Span<const SymbolicExpr> sym_replacements,
+    std::optional<int64_t> num_old_dims, std::optional<int64_t> num_new_dims,
+    ReplaceCache& cache) const {
   int64_t old_dims = num_old_dims.value_or(dim_replacements.size());
   int64_t new_dims = num_new_dims.value_or(old_dims);
   CHECK_LE(dim_replacements.size(), old_dims);
+  if (dim_replacements.empty() && sym_replacements.empty() &&
+      old_dims == new_dims) {
+    return *this;
+  }
 
-  mlir::MLIRContext* ctx = GetContext();
-  ExprCache cache;
   return ReplaceImpl(
       *this,
-      [&](SymbolicExpr current) -> std::optional<SymbolicExpr> {
+      [dim_replacements, sym_replacements, old_dims,
+       new_dims](SymbolicExpr current) -> std::optional<SymbolicExpr> {
         if (current.GetType() != SymbolicExprType::kVariable) {
           return std::nullopt;
         }
         const VariableID var_id = current.GetValue();
         if (var_id < old_dims) {
-          return (var_id >= 0 && var_id < dim_replacements.size() &&
-                  dim_replacements[var_id])
-                     ? dim_replacements[var_id]
-                     : current;
+          if (var_id >= 0 &&
+              static_cast<size_t>(var_id) < dim_replacements.size() &&
+              dim_replacements[var_id]) {
+            return dim_replacements[var_id];
+          }
+          return std::nullopt;
         }
         const int64_t sym_id = var_id - old_dims;
-        if (sym_id < sym_replacements.size() && sym_replacements[sym_id]) {
+        if (static_cast<size_t>(sym_id) < sym_replacements.size() &&
+            sym_replacements[sym_id]) {
           return sym_replacements[sym_id];
         }
         if (sym_replacements.empty() && new_dims != old_dims) {
-          return CreateSymbolicVariable(new_dims + sym_id, ctx);
+          return CreateSymbolicVariable(new_dims + sym_id,
+                                        current.GetContext());
         }
-        return current;
+        return std::nullopt;
       },
       cache);
 }
 
 SymbolicExpr SymbolicExpr::Replace(SymbolicExpr expr,
                                    SymbolicExpr replacement) const {
-  ExprCache cache;
+  ReplaceCache cache;
+  return Replace(expr, replacement, cache);
+}
+
+SymbolicExpr SymbolicExpr::Replace(SymbolicExpr expr, SymbolicExpr replacement,
+                                   ReplaceCache& cache) const {
+  if (expr == replacement) {
+    return *this;
+  }
   return ReplaceImpl(
       *this,
-      [&](SymbolicExpr current) -> std::optional<SymbolicExpr> {
+      [expr, replacement](SymbolicExpr current) -> std::optional<SymbolicExpr> {
         if (current == expr) {
           return replacement;
         }
@@ -1057,10 +1091,19 @@ SymbolicExpr SymbolicExpr::Replace(SymbolicExpr expr,
 
 SymbolicExpr SymbolicExpr::Replace(
     const llvm::DenseMap<SymbolicExpr, SymbolicExpr>& replacements) const {
-  ExprCache cache;
+  ReplaceCache cache;
+  return Replace(replacements, cache);
+}
+
+SymbolicExpr SymbolicExpr::Replace(
+    const llvm::DenseMap<SymbolicExpr, SymbolicExpr>& replacements,
+    ReplaceCache& cache) const {
+  if (replacements.empty()) {
+    return *this;
+  }
   return ReplaceImpl(
       *this,
-      [&](SymbolicExpr current) -> std::optional<SymbolicExpr> {
+      [&replacements](SymbolicExpr current) -> std::optional<SymbolicExpr> {
         if (auto it = replacements.find(current); it != replacements.end()) {
           return it->second;
         }
@@ -1070,13 +1113,23 @@ SymbolicExpr SymbolicExpr::Replace(
 }
 
 bool SymbolicExpr::IsFunctionOfVariable(VariableID var_id) const {
-  llvm::SmallDenseSet<SymbolicExpr, 16> visited;
+  VisitedSet visited;
+  return IsFunctionOfVariable(var_id, visited);
+}
+
+bool SymbolicExpr::IsFunctionOfVariable(VariableID var_id,
+                                        VisitedSet& visited) const {
   return IsFunctionOfVariableImpl(*this, var_id, visited);
 }
 
 void SymbolicExpr::GetUsedVariables(
     llvm::DenseSet<VariableID>& used_vars) const {
-  llvm::SmallDenseSet<SymbolicExpr, 16> visited;
+  VisitedSet visited;
+  GetUsedVariables(used_vars, visited);
+}
+
+void SymbolicExpr::GetUsedVariables(llvm::DenseSet<VariableID>& used_vars,
+                                    VisitedSet& visited) const {
   GetUsedVariablesImpl(*this, used_vars, visited);
 }
 
@@ -1279,6 +1332,13 @@ bool SymbolicExpr::IsConstantValue(int64_t value) const {
 
 void SymbolicExpr::Walk(
     const std::function<void(SymbolicExpr)>& callback) const {
+  if (!*this) {
+    return;
+  }
+  if (!IsBinaryOp()) {
+    callback(*this);
+    return;
+  }
   llvm::SmallDenseSet<SymbolicExpr, 32> visited;
   WalkImpl(*this, callback, visited);
 }
