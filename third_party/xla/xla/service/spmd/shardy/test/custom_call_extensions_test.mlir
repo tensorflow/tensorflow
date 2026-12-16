@@ -199,6 +199,47 @@ func.func @custom_call_topk_target_name(%arg0: tensor<16x8xf32>) -> (tensor<16x2
   return %0#0, %0#1 : tensor<16x2xf32>, tensor<16x2xi32>
 }
 
+// CHECK-LABEL: func @custom_call_topk_k_equals_last_dim
+// CHECK-SAME: (%[[ARG0:.*]]: tensor<16x8xf32>) -> (tensor<16x8xf32>, tensor<16x8xi32>)
+func.func @custom_call_topk_k_equals_last_dim(%arg0: tensor<16x8xf32>) -> (tensor<16x8xf32>, tensor<16x8xi32>) {
+  // CHECK-NEXT: %[[TOPK:.*]]:2 = stablehlo.custom_call @TopK(%[[ARG0]]) {mhlo.attributes = {k = 8 : i64, largest = true}, mhlo.version = 1 : i64, sdy.sharding_rule = #sdy.op_sharding_rule<([i, j])->([i, j], [i, j]) {i=16, j=8} need_replication={j} blocked_propagation={j}>} : (tensor<16x8xf32>) -> (tensor<16x8xf32>, tensor<16x8xi32>)
+  // CHECK-NEXT: return %[[TOPK]]#0, %[[TOPK]]#1 : tensor<16x8xf32>, tensor<16x8xi32>
+  %0:2 = stablehlo.custom_call @TopK(%arg0) {
+    mhlo.attributes = {
+        k = 8 : i64,
+        largest = true},
+    mhlo.version = 1 : i64}
+    : (tensor<16x8xf32>) -> (tensor<16x8xf32>, tensor<16x8xi32>)
+  return %0#0, %0#1 : tensor<16x8xf32>, tensor<16x8xi32>
+}
+
+// Dynamic, unranked, rank-0, wrong-arity, or mismatched-rank/shape @TopK
+// custom calls skip rule attachment cleanly without crashing.
+// CHECK-LABEL: func @custom_call_topk_invalid_shapes_no_rule
+// CHECK-SAME: (%[[ARG0:.*]]: tensor<?x8xf32>, %[[ARG1:.*]]: tensor<*xf32>, %[[ARG2:.*]]: tensor<f32>, %[[ARG3:.*]]: tensor<16x8xf32>) -> (tensor<?x2xf32>, tensor<*xf32>, tensor<f32>, tensor<16x2xf32>, tensor<16xf32>, tensor<8x2xf32>, tensor<16x2xf32>)
+func.func @custom_call_topk_invalid_shapes_no_rule(
+    %arg0: tensor<?x8xf32>, %arg1: tensor<*xf32>, %arg2: tensor<f32>,
+    %arg3: tensor<16x8xf32>)
+    -> (tensor<?x2xf32>, tensor<*xf32>, tensor<f32>, tensor<16x2xf32>,
+        tensor<16xf32>, tensor<8x2xf32>, tensor<16x2xf32>) {
+  // CHECK-NEXT: %[[R0:.*]]:2 = stablehlo.custom_call @TopK(%[[ARG0]]) : (tensor<?x8xf32>) -> (tensor<?x2xf32>, tensor<?x2xi32>)
+  // CHECK-NEXT: %[[R1:.*]]:2 = stablehlo.custom_call @TopK(%[[ARG1]]) : (tensor<*xf32>) -> (tensor<*xf32>, tensor<*xi32>)
+  // CHECK-NEXT: %[[R2:.*]]:2 = stablehlo.custom_call @TopK(%[[ARG2]]) : (tensor<f32>) -> (tensor<f32>, tensor<i32>)
+  // CHECK-NEXT: %[[R3:.*]] = stablehlo.custom_call @TopK(%[[ARG3]]) : (tensor<16x8xf32>) -> tensor<16x2xf32>
+  // CHECK-NEXT: %[[R4:.*]]:2 = stablehlo.custom_call @TopK(%[[ARG3]]) : (tensor<16x8xf32>) -> (tensor<16xf32>, tensor<16xi32>)
+  // CHECK-NEXT: %[[R5:.*]]:2 = stablehlo.custom_call @TopK(%[[ARG3]]) : (tensor<16x8xf32>) -> (tensor<8x2xf32>, tensor<8x2xi32>)
+  // CHECK-NEXT: %[[R6:.*]]:2 = stablehlo.custom_call @TopK(%[[ARG3]]) : (tensor<16x8xf32>) -> (tensor<16x2xf32>, tensor<16x4xi32>)
+  // CHECK-NEXT: return %[[R0]]#0, %[[R1]]#0, %[[R2]]#0, %[[R3]], %[[R4]]#0, %[[R5]]#0, %[[R6]]#0 : tensor<?x2xf32>, tensor<*xf32>, tensor<f32>, tensor<16x2xf32>, tensor<16xf32>, tensor<8x2xf32>, tensor<16x2xf32>
+  %0:2 = stablehlo.custom_call @TopK(%arg0) : (tensor<?x8xf32>) -> (tensor<?x2xf32>, tensor<?x2xi32>)
+  %1:2 = stablehlo.custom_call @TopK(%arg1) : (tensor<*xf32>) -> (tensor<*xf32>, tensor<*xi32>)
+  %2:2 = stablehlo.custom_call @TopK(%arg2) : (tensor<f32>) -> (tensor<f32>, tensor<i32>)
+  %3 = stablehlo.custom_call @TopK(%arg3) : (tensor<16x8xf32>) -> tensor<16x2xf32>
+  %4:2 = stablehlo.custom_call @TopK(%arg3) : (tensor<16x8xf32>) -> (tensor<16xf32>, tensor<16xi32>)
+  %5:2 = stablehlo.custom_call @TopK(%arg3) : (tensor<16x8xf32>) -> (tensor<8x2xf32>, tensor<8x2xi32>)
+  %6:2 = stablehlo.custom_call @TopK(%arg3) : (tensor<16x8xf32>) -> (tensor<16x2xf32>, tensor<16x4xi32>)
+  return %0#0, %1#0, %2#0, %3, %4#0, %5#0, %6#0 : tensor<?x2xf32>, tensor<*xf32>, tensor<f32>, tensor<16x2xf32>, tensor<16xf32>, tensor<8x2xf32>, tensor<16x2xf32>
+}
+
 // CHECK-LABEL: func @custom_call_partial_reduce
 func.func @custom_call_partial_reduce(%arg0: tensor<16x4xf32>, %arg1: tensor<16x4xf32>, %arg2: tensor<f32>, %arg3: tensor<i32>) -> (tensor<16x2xf32>, tensor<16x2xf32>) {
   // CHECK: sdy.sharding_rule = #sdy.op_sharding_rule<([i, j], [i, j], [], [])->([i, k], [i, k]) {i=16, j=4, k=2} need_replication={k} permutation={j} blocked_propagation={k}>}
@@ -312,6 +353,24 @@ func.func @custom_call_topk_batch_major_small_k_insert_explicit_reshards(%arg0: 
   // CHECK-NEXT: return %[[RESHARD2]] : tensor<16x4xi32>
   %0 = stablehlo.custom_call @TopKBatchMajorSmallK(%arg0) {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"y"}, {}]>]>} : (tensor<16x512xi32>) -> tensor<16x4xi32>
   return %0 : tensor<16x4xi32>
+}
+
+// CHECK-LABEL: func @custom_call_topk_k_equals_last_dim_insert_explicit_reshards
+// CHECK-SAME: (%[[ARG0:.*]]: tensor<16x8xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}, {"y"}]>}) -> (tensor<16x8xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}, {"y"}]>}, tensor<16x8xi32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}, {"y"}]>})
+func.func @custom_call_topk_k_equals_last_dim_insert_explicit_reshards(%arg0: tensor<16x8xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}, {"y"}]>}) -> (tensor<16x8xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}, {"y"}]>}, tensor<16x8xi32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}, {"y"}]>}) {
+  // CHECK-NEXT: %[[RESHARD0:.*]] = sdy.reshard %[[ARG0]] <@mesh, [{"x", "y"}, {}]> : tensor<16x8xf32>
+  // CHECK-NEXT: %[[TOPK:.*]]:2 = stablehlo.custom_call @TopK(%[[RESHARD0]]) {mhlo.attributes = {k = 8 : i64, largest = true}, mhlo.version = 1 : i64, sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x", "y"}, {}]>, <@mesh, [{"x", "y"}, {}]>]>, sdy.sharding_rule = #sdy.op_sharding_rule<([i, j])->([i, j], [i, j]) {i=16, j=8} need_replication={j} blocked_propagation={j}>} : (tensor<16x8xf32>) -> (tensor<16x8xf32>, tensor<16x8xi32>)
+  // CHECK-NEXT: %[[RESHARD1:.*]] = sdy.reshard %[[TOPK]]#0 <@mesh, [{"x"}, {"y"}]> : tensor<16x8xf32>
+  // CHECK-NEXT: %[[RESHARD2:.*]] = sdy.reshard %[[TOPK]]#1 <@mesh, [{"x"}, {"y"}]> : tensor<16x8xi32>
+  // CHECK-NEXT: return %[[RESHARD1]], %[[RESHARD2]] : tensor<16x8xf32>, tensor<16x8xi32>
+  %0:2 = stablehlo.custom_call @TopK(%arg0) {
+    mhlo.attributes = {
+        k = 8 : i64,
+        largest = true},
+    mhlo.version = 1 : i64,
+    sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}, {"y"}]>, <@mesh, [{"x"}, {"y"}]>]>}
+    : (tensor<16x8xf32>) -> (tensor<16x8xf32>, tensor<16x8xi32>)
+  return %0#0, %0#1 : tensor<16x8xf32>, tensor<16x8xi32>
 }
 
 // CHECK-LABEL: func @custom_call_qr_decomposition_block_insert_explicit_reshards

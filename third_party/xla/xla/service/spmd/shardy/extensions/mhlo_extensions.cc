@@ -235,6 +235,14 @@ struct RaggedDotShardingRuleOpInterface
         break;
       }
       case RaggedDotMode::kBatch: {
+        // group_sizes is unused by batch-mode lowering (lowered to
+        // dot_general), so require replication on every dimension explicitly
+        // rather than leaving it unmapped.
+        for (int64_t dim = 0; dim < groupSizesType.getRank(); ++dim) {
+          builder.addFactor({kNullDim, kNullDim, dim}, kNullDim,
+                            groupSizesType.getDimSize(dim),
+                            FactorType::kNeedReplication);
+        }
         break;
       }
     }
@@ -545,6 +553,7 @@ bool isShapePreservingScan(mhlo::ScanOp scan) {
   mlir::ValueRange inputs = scan.getInputs();
   mlir::ValueRange inits = scan.getInits();
   mlir::ValueRange outputs = scan.getOutputs();
+  mlir::ValueRange carries = scan.getCarries();
   int64_t numInputs = inputs.size();
   int64_t numInits = inits.size();
   if (numInputs == 0) {
@@ -555,7 +564,9 @@ bool isShapePreservingScan(mhlo::ScanOp scan) {
   if (!representative || scanDim < 0 || scanDim >= representative.getRank()) {
     return false;
   }
-  if (numInputs != outputs.size() || numInputs != numInits) {
+  if (numInputs != static_cast<int64_t>(outputs.size()) ||
+      numInputs != numInits ||
+      numInits != static_cast<int64_t>(carries.size())) {
     return false;
   }
   for (int64_t i = 0; i < numInputs; ++i) {
@@ -571,8 +582,10 @@ bool isShapePreservingScan(mhlo::ScanOp scan) {
   }
   for (int64_t j = 0; j < numInits; ++j) {
     auto initT = llvm::dyn_cast<mlir::RankedTensorType>(inits[j].getType());
+    auto carryT = llvm::dyn_cast<mlir::RankedTensorType>(carries[j].getType());
     auto inT = llvm::dyn_cast<mlir::RankedTensorType>(inputs[j].getType());
-    if (!initT || !inT || inT.getRank() != initT.getRank() + 1) {
+    if (!initT || !carryT || !inT || initT.getShape() != carryT.getShape() ||
+        inT.getRank() != initT.getRank() + 1) {
       return false;
     }
     for (int64_t d = 0, m = 0; d < inT.getRank(); ++d) {
@@ -778,43 +791,57 @@ mlir::Value createSliceAlongDim(mlir::IRRewriter& rewriter, mlir::Location loc,
 // slices and scalars); for other bodies the non-scan dimensions are marked
 // `kNeedReplication` and Shardy inserts the reshards up front.
 //
-// For shape-changing scans, we fall back to a conservative rule that only
-// constrains the scan dim and blocks propagation through every other dim.
+// For shape-changing scans, we fall back to a conservative rule that requires
+// replication on the scan dim and on every non-scan dim of every operand and
+// result.
 struct ScanShardingRuleOpInterface
     : public mlir::sdy::ShardingRuleOpInterface::ExternalModel<
           ScanShardingRuleOpInterface, mhlo::ScanOp> {
   mlir::sdy::OpShardingRuleAttr getShardingRule(mlir::Operation* op) const {
     mhlo::ScanOp scan = llvm::cast<mhlo::ScanOp>(op);
-    OpShardingRuleBuilder builder(scan);
 
-    // The `mhlo.scan` verifier rejects the both-empty case
-    // (`inputs.empty() && outputs.empty()`); defensively bail out with an
-    // empty (no-factor) rule for malformed IR rather than crashing on
-    // `.front()`.
+    // OpShardingRuleAttr requires at least one operand and one result, and
+    // static ranked tensor shapes. Bail out with a null rule for 0-operand,
+    // 0-result, malformed, or dynamically shaped scans rather than crashing or
+    // synthesizing invalid rules.
     mlir::ValueRange inputs = scan.getInputs();
     mlir::ValueRange outputs = scan.getOutputs();
-    if (inputs.empty() && outputs.empty()) {
-      return builder.build();
+    if ((inputs.empty() && outputs.empty()) || scan->getNumOperands() == 0 ||
+        scan->getNumResults() == 0) {
+      return mlir::sdy::OpShardingRuleAttr();
     }
+    int64_t scanDim = scan.getDimension();
+    if (scanDim < 0) {
+      return mlir::sdy::OpShardingRuleAttr();
+    }
+    auto isStaticRankedTensor = [](mlir::Type type) {
+      auto rankedType = llvm::dyn_cast<mlir::RankedTensorType>(type);
+      return rankedType && rankedType.hasStaticShape();
+    };
+    if (!llvm::all_of(scan->getOperandTypes(), isStaticRankedTensor) ||
+        !llvm::all_of(scan->getResultTypes(), isStaticRankedTensor)) {
+      return mlir::sdy::OpShardingRuleAttr();
+    }
+    auto hasScanDim = [scanDim](mlir::Type type) {
+      return llvm::cast<mlir::RankedTensorType>(type).getRank() > scanDim;
+    };
+    if (!llvm::all_of(inputs.getTypes(), hasScanDim) ||
+        !llvm::all_of(outputs.getTypes(), hasScanDim)) {
+      return mlir::sdy::OpShardingRuleAttr();
+    }
+
     mlir::ValueRange inits = scan.getInits();
     mlir::ValueRange carries = scan.getCarries();
-    int64_t scanDim = scan.getDimension();
     int64_t numInputs = inputs.size();
     int64_t numInits = inits.size();
+    int64_t numOutputs = outputs.size();
+    if (static_cast<int64_t>(carries.size()) != numInits) {
+      return mlir::sdy::OpShardingRuleAttr();
+    }
     bool isAssociative = scan.getIsAssociative().value_or(false);
 
-    // Pick a representative input/output tensor to derive the rank and the
-    // scan dim size. Bail out with an empty (no-factor) rule if the
-    // representative is not a ranked tensor; in well-formed `mhlo.scan` IR
-    // it always is.
-    auto representative = llvm::dyn_cast<mlir::RankedTensorType>(
+    auto representative = llvm::cast<mlir::RankedTensorType>(
         (!inputs.empty() ? inputs.front() : outputs.front()).getType());
-    if (!representative) {
-      return builder.build();
-    }
-    if (scanDim < 0 || scanDim >= representative.getRank()) {
-      return builder.build();
-    }
     int64_t rank = representative.getRank();
     int64_t scanDimSize = representative.getDimSize(scanDim);
     bool isShapePreserving = isShapePreservingScan(scan);
@@ -833,19 +860,52 @@ struct ScanShardingRuleOpInterface
     //   operandDims = [input_0, ..., input_{N-1}, init_0, ..., init_{M-1}]
     //   resultDims  = [output_0, ..., output_{N-1}, carry_0, ..., carry_{M-1}]
     int64_t numOperands = numInputs + numInits;
-    int64_t numResults = outputs.size() + carries.size();
+    int64_t numResults = numOutputs + carries.size();
     mlir::SmallVector<int64_t> operandDims(numOperands, kNullDim);
     mlir::SmallVector<int64_t> resultDims(numResults, kNullDim);
+    OpShardingRuleBuilder builder(scan);
 
     if (!isShapePreserving) {
-      // Conservative fallback: only model the scan dim factor (which we know
-      // is shared across all inputs and outputs at position `scanDim`), and
-      // leave every other dim unmapped. Unmapped dims are treated as needing
-      // replication by Shardy, which is safe for arbitrary body shapes.
+      // Conservative fallback: model the shared scan dimension across all
+      // inputs and outputs, and explicitly require replication on every
+      // non-scan dimension of every operand and result so propagation and
+      // explicit reshard insertion replicate them safely for arbitrary body
+      // shapes.
       std::fill_n(operandDims.begin(), numInputs, scanDim);
-      std::fill_n(resultDims.begin(), outputs.size(), scanDim);
+      std::fill_n(resultDims.begin(), numOutputs, scanDim);
       builder.addFactor(operandDims, resultDims, scanDimSize,
                         scanDimFactorType);
+
+      llvm::fill(operandDims, kNullDim);
+      llvm::fill(resultDims, kNullDim);
+      for (auto [opIdx, operandType] :
+           llvm::enumerate(scan->getOperandTypes())) {
+        auto type = llvm::cast<mlir::RankedTensorType>(operandType);
+        bool isInput = static_cast<int64_t>(opIdx) < numInputs;
+        for (int64_t dim = 0; dim < type.getRank(); ++dim) {
+          if (isInput && dim == scanDim) {
+            continue;
+          }
+          operandDims[opIdx] = dim;
+          builder.addFactor(operandDims, resultDims, type.getDimSize(dim),
+                            FactorType::kNeedReplication);
+        }
+        operandDims[opIdx] = kNullDim;
+      }
+      for (auto [resIdx, resultType] :
+           llvm::enumerate(scan->getResultTypes())) {
+        auto type = llvm::cast<mlir::RankedTensorType>(resultType);
+        bool isOutput = static_cast<int64_t>(resIdx) < numOutputs;
+        for (int64_t dim = 0; dim < type.getRank(); ++dim) {
+          if (isOutput && dim == scanDim) {
+            continue;
+          }
+          resultDims[resIdx] = dim;
+          builder.addFactor(operandDims, resultDims, type.getDimSize(dim),
+                            FactorType::kNeedReplication);
+        }
+        resultDims[resIdx] = kNullDim;
+      }
       return builder.build();
     }
 
