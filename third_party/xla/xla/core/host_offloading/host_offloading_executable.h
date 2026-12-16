@@ -45,8 +45,9 @@ namespace xla {
 // Sets up host-offloading-specific options in HLO module config.
 inline void SetHostOffloadingHloModuleConfig(HloModuleConfig& config) {
   auto& debug_options = config.mutable_debug_options();
-  // TODO(b/374556751): Megascale custom calls do not have correct data
-  // dependencies and can be scheduled in wrong order.
+  // Minimize transient host temporary memory: offloaded graphs (e.g., wide
+  // parallel parameter/optimizer updates) can run concurrently across all
+  // devices sharing a host, with per-invocation temp buffer allocations.
   debug_options.set_xla_cpu_scheduler_type(
       DebugOptions::CPU_SCHEDULER_TYPE_MEMORY_OPTIMIZED);
   debug_options.mutable_xla_backend_extra_options()->insert(
