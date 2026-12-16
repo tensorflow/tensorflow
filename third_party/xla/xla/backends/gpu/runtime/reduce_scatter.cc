@@ -27,7 +27,6 @@ limitations under the License.
 #include "absl/status/statusor.h"
 #include "absl/strings/str_format.h"
 #include "llvm/ADT/STLExtras.h"
-#include "llvm/ADT/bit.h"
 #include "xla/backends/gpu/core/launch_dimensions.h"
 #include "xla/backends/gpu/hlo/transforms/collectives/collective_ops_utils.h"
 #include "xla/backends/gpu/runtime/all_reduce.h"
@@ -126,31 +125,9 @@ absl::Status IsReduceScatterKernelSupported(
     bool is_local,                                   //
     const std::vector<ReplicaGroup>& replica_groups  //
 ) {
-  if (!device_info.cuda_compute_capability().IsAtLeastHopper()) {
-    return absl::UnimplementedError(absl::StrFormat(
-        "Triton reduce-scatter requires CUDA compute capability >= 9.0. "
-        "Got: %s.",
-        device_info.gpu_compute_capability().ToString()));
-  }
-  if (replica_groups.empty()) {
-    return absl::UnimplementedError(
-        "Replica groups must be explicitly provided for collective kernels.");
-  }
-  if (!is_local) {
-    return absl::UnimplementedError(
-        "Cross-host symmetric memory collectives are not supported.");
-  }
-  if (num_devices == 1) {
-    return absl::UnimplementedError(
-        "Degenerate collectives with a single device per replica group are not "
-        "supported by collective kernels.");
-  }
-  if (!llvm::has_single_bit(static_cast<uint64_t>(num_devices))) {
-    return absl::UnimplementedError(absl::StrFormat(
-        "Collective kernels are only supported for power of 2 number of "
-        "devices. Got %d.",
-        num_devices));
-  }
+  ABSL_RETURN_IF_ERROR(ValidateCollectiveKernelDeviceAndGroup(
+      device_info, num_devices, is_local, replica_groups,
+      CollectiveKernelRocmSupport::kDisallowed));
   if (!reduction_kind.has_value()) {
     return absl::UnimplementedError(
         "Unsupported reduction computation for the reduce-scatter kernel.");
@@ -214,11 +191,6 @@ absl::StatusOr<ReduceScatterInfo> BuildReduceScatterInfo(
     return absl::UnimplementedError(absl::StrFormat(
         "Reduce-scatter kernel supports at most %d operands. Got %d.",
         kReduceScatterMaxNumOperands, num_operands));
-  }
-  if (device_info.device_interconnect_info().active_links <= 0) {
-    return absl::UnimplementedError(
-        "Collective kernels are only supported on devices with NVLink "
-        "support.");
   }
   // A variadic reduce-scatter applies a single `to_apply` to all operands, so
   // every operand has the same element type.

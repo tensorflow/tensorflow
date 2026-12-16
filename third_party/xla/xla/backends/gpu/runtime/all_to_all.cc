@@ -21,7 +21,6 @@ limitations under the License.
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
-#include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
 #include "llvm/ADT/bit.h"
 #include "xla/backends/gpu/core/launch_dimensions.h"
@@ -54,23 +53,9 @@ absl::Status IsAllToAllKernelSupported(
   static constexpr int64_t kMaxAllToAllSizeBytes =
       256LL * 1024 * 1024;  // 256 MB
 
-  // Check if the device supports Triton collective codegen:
-  // CUDA: Requires compute capability 9.0+ (Hopper or newer)
-  if (!device_info.cuda_compute_capability().IsAtLeastHopper() &&
-      !device_info.gpu_compute_capability().IsRocm()) {
-    return absl::UnimplementedError(absl::StrFormat(
-        "Triton collective codegen requires CUDA compute capability >= 9.0 "
-        "(Hopper or newer) or a supported ROCm device. Got: %s.",
-        device_info.gpu_compute_capability().ToString()));
-  }
-
-  if (const auto* rocm_cc =
-          device_info.gpu_compute_capability().rocm_compute_capability();
-      rocm_cc != nullptr && !rocm_cc->has_peer_visible_atomics()) {
-    return absl::UnimplementedError(
-        absl::StrCat("Collective kernels are not supported on ",
-                     rocm_cc->gfx_version(), "."));
-  }
+  ABSL_RETURN_IF_ERROR(ValidateCollectiveKernelDeviceAndGroup(
+      device_info, num_devices, is_local, replica_groups,
+      CollectiveKernelRocmSupport::kAllowed));
   if (num_operands != 1) {
     return absl::UnimplementedError(absl::StrFormat(
         "Collective kernel is not supported for number of operands not equal "
@@ -80,25 +65,6 @@ absl::Status IsAllToAllKernelSupported(
   if (!has_split_dimension) {
     return absl::UnimplementedError(
         "All-to-all kernel requires a split dimension (array all-to-all).");
-  }
-  if (replica_groups.empty()) {
-    return absl::UnimplementedError(
-        "Replica groups must be explicitly provided for collective kernels.");
-  }
-  if (!is_local) {
-    return absl::UnimplementedError(
-        "Cross-host symmetric memory collectives are not supported.");
-  }
-  if (num_devices == 1) {
-    return absl::UnimplementedError(
-        "Degenerate collectives with a single device per replica group are not "
-        "supported by collective kernels.");
-  }
-  if (!llvm::has_single_bit(static_cast<uint64_t>(num_devices))) {
-    return absl::UnimplementedError(absl::StrFormat(
-        "Collective kernels are only supported for power of 2 number of "
-        "devices. Got %d.",
-        num_devices));
   }
   if (per_rank_split_dim_size <= 0 ||
       !llvm::has_single_bit(static_cast<uint64_t>(per_rank_split_dim_size))) {
@@ -171,11 +137,6 @@ absl::StatusOr<AllToAllInfo> BuildAllToAllInfo(
   }
   const PrimitiveType element_type =
       all_to_all->operand(0)->shape().element_type();
-  if (device_info.device_interconnect_info().active_links <= 0) {
-    return absl::UnimplementedError(
-        "Collective kernels are only supported on devices with NVLink/UALink "
-        "support.");
-  }
   ABSL_ASSIGN_OR_RETURN(
       const bool is_local,
       AreAllReplicasOnSameSlice(gpu_topology, *all_to_all, device_assignment));

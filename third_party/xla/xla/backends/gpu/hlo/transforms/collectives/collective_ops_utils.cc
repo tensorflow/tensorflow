@@ -567,6 +567,68 @@ absl::StatusOr<absl::flat_hash_set<HloOpcode>> OpcodesForTritonCollectives(
   return instructions_to_annotate;
 }
 
+absl::Status ValidateCollectiveKernelDeviceAndGroup(
+    const se::DeviceDescription& device_info, int64_t num_devices,
+    bool is_local, absl::Span<const ReplicaGroup> replica_groups,
+    CollectiveKernelRocmSupport rocm_support) {
+  const bool allow_rocm = rocm_support == CollectiveKernelRocmSupport::kAllowed;
+  const bool is_supported_device =
+      device_info.cuda_compute_capability().IsAtLeastHopper() ||
+      (allow_rocm && device_info.gpu_compute_capability().IsRocm());
+  if (!is_supported_device) {
+    if (allow_rocm) {
+      return absl::UnimplementedError(absl::StrFormat(
+          "Triton collective codegen requires CUDA compute capability >= 9.0 "
+          "(Hopper or newer) or a supported ROCm device. Got: %s.",
+          device_info.gpu_compute_capability().ToString()));
+    }
+    return absl::UnimplementedError(absl::StrFormat(
+        "Triton collective codegen requires CUDA compute capability >= 9.0. "
+        "Got: %s.",
+        device_info.gpu_compute_capability().ToString()));
+  }
+  // ROCm: the cross-device barrier relies on a system-scope release store
+  // becoming visible to peers without extra cache maintenance, which gfx90a
+  // does not guarantee.
+  if (const se::RocmComputeCapability* rocm_cc =
+          device_info.gpu_compute_capability().rocm_compute_capability();
+      rocm_cc != nullptr && !rocm_cc->has_peer_visible_atomics()) {
+    return absl::UnimplementedError(
+        absl::StrCat("Collective kernels are not supported on ",
+                     rocm_cc->gfx_version(), "."));
+  }
+  if (device_info.device_interconnect_info().active_links <= 0) {
+    return absl::UnimplementedError(
+        "Collective kernels are only supported on devices with NVLink/UALink "
+        "support.");
+  }
+  if (replica_groups.empty()) {
+    return absl::UnimplementedError(
+        "Replica groups must be explicitly provided for collective kernels.");
+  }
+  if (!is_local) {
+    return absl::UnimplementedError(
+        "Cross-host symmetric memory collectives are not supported.");
+  }
+  if (num_devices <= 0) {
+    return absl::UnimplementedError(absl::StrFormat(
+        "Collective kernels require a positive number of devices. Got %d.",
+        num_devices));
+  }
+  if (num_devices == 1) {
+    return absl::UnimplementedError(
+        "Degenerate collectives with a single device per replica group are not "
+        "supported by collective kernels.");
+  }
+  if (!llvm::has_single_bit(static_cast<uint64_t>(num_devices))) {
+    return absl::UnimplementedError(absl::StrFormat(
+        "Collective kernels are only supported for power of 2 number of "
+        "devices. Got %d.",
+        num_devices));
+  }
+  return absl::OkStatus();
+}
+
 llvm::SmallVector<int64_t> GreedyPowerOfTwoTiles(const Shape& output_shape,
                                                  int32_t num_blocks) {
   CHECK_GT(num_blocks, 0) << "num_blocks must be positive. Was " << num_blocks;

@@ -77,44 +77,9 @@ absl::Status IsAllGatherKernelSupported(
     int64_t num_output_elements, int64_t per_rank_gather_dim_size,
     PrimitiveType element_type, bool is_local,
     const std::vector<ReplicaGroup>& replica_groups) {
-  // Check if the device supports Triton collective codegen:
-  // CUDA: Requires compute capability 9.0+ (Hopper or newer)
-  if (!device_info.cuda_compute_capability().IsAtLeastHopper() &&
-      !device_info.gpu_compute_capability().IsRocm()) {
-    return absl::UnimplementedError(absl::StrFormat(
-        "Triton collective codegen requires CUDA compute capability >= 9.0 "
-        "(Hopper or newer) or a supported ROCm device. Got: %s.",
-        device_info.gpu_compute_capability().ToString()));
-  }
-  // ROCm: the cross-device barrier relies on a system-scope release store
-  // becoming visible to peers without extra cache maintenance, which gfx90a
-  // does not guarantee.
-  if (const auto* rocm_cc =
-          device_info.gpu_compute_capability().rocm_compute_capability();
-      rocm_cc != nullptr && !rocm_cc->has_peer_visible_atomics()) {
-    return absl::UnimplementedError(
-        absl::StrCat("Collective kernels are not supported on ",
-                     rocm_cc->gfx_version(), "."));
-  }
-  if (replica_groups.empty()) {
-    return absl::UnimplementedError(
-        "Replica groups must be explicitly provided for collective kernels.");
-  }
-  if (!is_local) {
-    return absl::UnimplementedError(
-        "Cross-host symmetric memory collectives are not supported.");
-  }
-  if (num_devices == 1) {
-    return absl::UnimplementedError(
-        "Degenerate collectives with a single device per replica group are not "
-        "supported by collective kernels.");
-  }
-  if (!llvm::has_single_bit(static_cast<uint64_t>(num_devices))) {
-    return absl::UnimplementedError(absl::StrFormat(
-        "Collective kernels are only supported for power of 2 number of "
-        "devices. Got %d.",
-        num_devices));
-  }
+  ABSL_RETURN_IF_ERROR(ValidateCollectiveKernelDeviceAndGroup(
+      device_info, num_devices, is_local, replica_groups,
+      CollectiveKernelRocmSupport::kAllowed));
   // Triton pads tile sizes to powers of 2, so each rank's slice along the
   // gather dimension must be a power of 2.
   if (!llvm::has_single_bit(static_cast<uint64_t>(per_rank_gather_dim_size))) {
@@ -205,11 +170,6 @@ absl::StatusOr<AllGatherInfo> BuildAllGatherInfo(
     return absl::UnimplementedError(absl::StrFormat(
         "All-gather kernel supports at most %d operands. Got %d.",
         kAllGatherMaxNumOperands, all_gather->operand_count()));
-  }
-  if (device_info.device_interconnect_info().active_links <= 0) {
-    return absl::UnimplementedError(
-        "Collective kernels are only supported on devices with NVLink/UALink "
-        "support.");
   }
   ABSL_ASSIGN_OR_RETURN(
       const bool is_local,

@@ -22,6 +22,7 @@ limitations under the License.
 
 #include "absl/base/attributes.h"
 #include "absl/container/flat_hash_set.h"
+#include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/types/span.h"
 #include "llvm/ADT/SmallVector.h"
@@ -171,6 +172,20 @@ bool IsTritonTwoShotAllGather(const HloInstruction& instr);
 // Returns the set of HloOpcodes that should be fused.
 absl::StatusOr<absl::flat_hash_set<HloOpcode>> OpcodesForTritonCollectives(
     const DebugOptions& debug_options);
+
+// Controls whether ROCm devices with peer-visible atomics are accepted by
+// `ValidateCollectiveKernelDeviceAndGroup`.
+enum class CollectiveKernelRocmSupport {
+  kDisallowed,
+  kAllowed,
+};
+
+// Validates common device, interconnect, locality, replica-group, and
+// device-count preconditions for symmetric-memory collective kernels.
+absl::Status ValidateCollectiveKernelDeviceAndGroup(
+    const se::DeviceDescription& device_info, int64_t num_devices,
+    bool is_local, absl::Span<const ReplicaGroup> replica_groups,
+    CollectiveKernelRocmSupport rocm_support);
 
 // Heuristic maximum warps per block across collective kernels.
 // Triton expects a power of 2 for num_warps.

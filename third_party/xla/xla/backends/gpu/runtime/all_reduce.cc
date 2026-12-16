@@ -29,7 +29,6 @@ limitations under the License.
 #include "absl/strings/str_format.h"
 #include "absl/types/span.h"
 #include "llvm/ADT/STLExtras.h"
-#include "llvm/ADT/bit.h"
 #include "xla/backends/gpu/core/launch_dimensions.h"
 #include "xla/backends/gpu/hlo/transforms/collectives/collective_ops_utils.h"
 #include "xla/backends/gpu/runtime/collective_params.h"
@@ -147,36 +146,15 @@ absl::Status IsAllReduceKernelSupported(
     bool is_multimem_enabled,                        //
     const std::vector<ReplicaGroup>& replica_groups  //
 ) {
-  // Check if the device supports Triton collective codegen:
-  // CUDA: Requires compute capability 9.0+ (Hopper or newer)
-  if (!device_info.cuda_compute_capability().IsAtLeastHopper() &&
-      !device_info.gpu_compute_capability().IsRocm()) {
-    return absl::UnimplementedError(absl::StrCat(
-        "Triton collective codegen requires CUDA compute capability >= 9.0 "
-        "(Hopper or newer) or a supported ROCm device. "
-        "Got: ",
-        device_info.gpu_compute_capability().ToString(), "."));
-  }
-  // ROCm: the cross-device barrier relies on a system-scope release store
-  // becoming visible to peers without extra cache maintenance, which gfx90a
-  // does not guarantee.
-  if (const auto* rocm_cc =
-          device_info.gpu_compute_capability().rocm_compute_capability();
-      rocm_cc != nullptr && !rocm_cc->has_peer_visible_atomics()) {
-    return absl::UnimplementedError(
-        absl::StrCat("Collective kernels are not supported on ",
-                     rocm_cc->gfx_version(), "."));
-  }
+  ABSL_RETURN_IF_ERROR(ValidateCollectiveKernelDeviceAndGroup(
+      device_info, num_devices, is_local, replica_groups,
+      CollectiveKernelRocmSupport::kAllowed));
   // TODO(b/383125489): Support variadic arguments.
   if (num_operands != 1) {
     return absl::UnimplementedError(
         absl::StrCat("Collective kernel is not supported for number of "
                      "operands not equal to 1. Got ",
                      num_operands, "."));
-  }
-  if (replica_groups.empty()) {
-    return absl::UnimplementedError(
-        "Replica groups must be explicitly provided for collective kernels.");
   }
   // The kernel bakes world_size (from the first replica group) at codegen and
   // sizes its buffers the same way, so it cannot serve cliques of different
@@ -191,21 +169,6 @@ absl::Status IsAllReduceKernelSupported(
   }
   if (!reduction_kind.has_value()) {
     return absl::UnimplementedError("Could not match reduction computation.");
-  }
-  if (!is_local) {
-    return absl::UnimplementedError(
-        "Cross-host symmetric memory collectives are not supported.");
-  }
-  if (num_devices == 1) {
-    return absl::UnimplementedError(
-        "Degenerate collectives with a single device per replica group are not "
-        "supported by collective kernels.");
-  }
-  if (!llvm::has_single_bit(static_cast<uint64_t>(num_devices))) {
-    return absl::UnimplementedError(
-        absl::StrCat("Collective kernels are only supported for power of 2 "
-                     "number of devices. Got ",
-                     num_devices, "."));
   }
   const int64_t byte_size =
       num_elements * primitive_util::ByteWidth(element_type);
@@ -255,11 +218,6 @@ absl::StatusOr<AllReduceInfo> BuildAllReduceInfo(
   ABSL_ASSIGN_OR_RETURN(
       const bool is_local,
       AreAllReplicasOnSameSlice(gpu_topology, *all_reduce, device_assignment));
-  if (device_info.device_interconnect_info().active_links <= 0) {
-    return absl::UnimplementedError(
-        "Collective kernels are only supported on devices with NVLink/UALink "
-        "support.");
-  }
   ABSL_RETURN_IF_ERROR(IsAllReduceKernelSupported(device_info,                  //
                                              num_operands,                 //
                                              reduction_kind,               //
