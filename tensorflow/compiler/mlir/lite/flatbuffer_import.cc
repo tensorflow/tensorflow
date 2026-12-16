@@ -1020,7 +1020,8 @@ StatusOr<Operation*> BuildConstOp(
     TF_ASSIGN_OR_RETURN(value, tfl::ConvertIntBuffer(shaped_type, buffer));
     TF_ASSIGN_OR_RETURN(
         mlir::Type blockwise_type,
-        tfl::GetBlockwiseQuantizedType(tensor, builder, value.getElementType(),
+        tfl::GetBlockwiseQuantizedType(tensor, shaped_type.getShape(), builder,
+                                       value.getElementType(),
                                        *subgraph_tensors, *get_tensor_buffer));
     auto op = tfl::QConstOp::create(
         builder, loc, mlir::TypeAttr::get(shaped_type.clone(blockwise_type)),
@@ -1905,11 +1906,17 @@ StatusOr<FuncOp> ConvertSubgraph(
                                            /*is_constant=*/false,
                                            /*is_intermediate=*/false,
                                            /*get_storage=*/true));
+    auto ranked_type = mlir::dyn_cast<mlir::RankedTensorType>(type);
+    if (!ranked_type) {
+      return absl::InvalidArgumentError(
+          "Blockwise quantized tensor must be ranked.");
+    }
     TF_ASSIGN_OR_RETURN(
         mlir::Type element_type,
-        tfl::GetBlockwiseQuantizedType(tensor, builder, type.getElementType(),
+        tfl::GetBlockwiseQuantizedType(tensor, ranked_type.getShape(), builder,
+                                       ranked_type.getElementType(),
                                        subgraph.tensors, get_tensor_buffer));
-    return type.clone(element_type);
+    return ranked_type.clone(element_type);
   };
 
   // Populate from metadata, validating operator indices before DenseMap

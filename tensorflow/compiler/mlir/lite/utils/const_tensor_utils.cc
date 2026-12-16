@@ -15,7 +15,6 @@ limitations under the License.
 
 #include "tensorflow/compiler/mlir/lite/utils/const_tensor_utils.h"
 
-#include <algorithm>
 #include <cassert>
 #include <climits>
 #include <cstddef>
@@ -29,15 +28,19 @@ limitations under the License.
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
+#include "absl/strings/string_view.h"
 #include "Eigen/Core"  // from @eigen_archive
 #include "llvm/ADT/APInt.h"
+#include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/bit.h"
 #include "llvm/Support/Endian.h"
 #include "llvm/Support/ErrorHandling.h"
+#include "llvm/Support/MathExtras.h"
 #include "mlir/Dialect/Quant/IR/QuantTypes.h"  // from @llvm-project
 #include "mlir/IR/Builders.h"  // from @llvm-project
 #include "mlir/IR/BuiltinAttributeInterfaces.h"  // from @llvm-project
+#include "mlir/IR/BuiltinAttributes.h"  // from @llvm-project
 #include "mlir/IR/BuiltinTypeInterfaces.h"  // from @llvm-project
 #include "mlir/IR/BuiltinTypes.h"  // from @llvm-project
 #include "mlir/IR/Diagnostics.h"  // from @llvm-project
@@ -51,9 +54,9 @@ limitations under the License.
 #include "tensorflow/compiler/mlir/lite/utils/string_utils.h"
 #include "tensorflow/compiler/mlir/lite/utils/tf_convert_type.h"
 #include "tensorflow/compiler/mlir/tensorflow/ir/tf_types.h"
+#include "xla/tsl/platform/statusor.h"
 #include "tensorflow/core/framework/tensor.pb.h"
 #include "tensorflow/core/framework/tensor_shape.pb.h"
-#include "tsl/platform/statusor.h"
 
 namespace mlir {
 namespace TFL {
@@ -69,7 +72,7 @@ using ::tflite::TensorT;
 // The read_size parameter is present to allow reading both float16 and float32
 // without a case split.
 template <typename T>
-llvm::SmallVector<mlir::APInt> ReadAsHostEndian(ArrayRef<uint8_t> bytes) {
+llvm::SmallVector<mlir::APInt> ReadAsHostEndian(llvm::ArrayRef<uint8_t> bytes) {
   llvm::SmallVector<mlir::APInt> ret;
   size_t read_size = sizeof(T);
   size_t bytes_len = bytes.size();
@@ -115,6 +118,214 @@ void truncateLimitedIntegerAPInt(llvm::SmallVector<mlir::APInt>& values) {
     }
     break;
   }
+}
+
+// Returns a non-null pointer to `tensor`'s `BlockwiseQuantizationT` details,
+// which remains valid for the lifetime of `tensor`.
+//
+// Returns `InvalidArgumentError` if `tensor` does not have blockwise
+// quantization or if its blockwise quantization details payload is null.
+StatusOr<const tflite::BlockwiseQuantizationT*> GetBlockwiseQuantizationDetails(
+    const TensorT& tensor) {
+  if (!HasBlockwiseQuantization(tensor)) {
+    return absl::InvalidArgumentError("Tensor is not blockwise quantized.");
+  }
+  const tflite::BlockwiseQuantizationT* blockwise =
+      tensor.quantization->details.AsBlockwiseQuantization();
+  if (blockwise == nullptr) {
+    return absl::InvalidArgumentError(
+        "Blockwise quantization details are missing.");
+  }
+  return blockwise;
+}
+
+// N-D block grid layout for legacy V1 last-axis blocking
+// (`[1, ..., 1, block_size]`).
+struct LastAxisBlockGrid {
+  // Per-axis block counts: equals `tensor_shape` on leading axes and
+  // `ceil(tensor_shape.back() / block_size)` on the last axis.
+  llvm::SmallVector<int64_t> grid_shape;
+  // Total number of blocks in the grid (product of `grid_shape` dimensions).
+  uint64_t flat_num_blocks = 0;
+};
+
+// Computes the N-D block grid shape and total block count for legacy V1
+// last-axis blocking (`[1, ..., 1, block_size]`).
+//
+// Requires `block_size > 0`. On success, `grid_shape` equals `tensor_shape` on
+// all leading axes and `ceil(tensor_shape.back() / block_size)` on the last
+// axis, and `flat_num_blocks` holds the product of `grid_shape` (empty with
+// `flat_num_blocks == 1` when `tensor_shape` is empty).
+//
+// Returns `InvalidArgumentError` if any dimension in `tensor_shape` is
+// non-positive (including dynamic dimensions) or if the total block count
+// overflows `uint64_t`.
+StatusOr<LastAxisBlockGrid> ComputeLastAxisBlockGridShape(
+    llvm::ArrayRef<int64_t> tensor_shape, int64_t block_size) {
+  LastAxisBlockGrid result;
+  result.grid_shape.reserve(tensor_shape.size());
+  uint64_t flat_num_blocks = 1;
+  for (size_t dim = 0; dim < tensor_shape.size(); ++dim) {
+    const int64_t tensor_dim = tensor_shape[dim];
+    if (tensor_dim <= 0) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          "Blockwise quantization requires positive tensor dimensions when "
+          "deriving block_shape, got tensor dim ",
+          tensor_dim, " at axis ", dim, "."));
+    }
+    const uint64_t grid_dim =
+        (dim + 1 == tensor_shape.size())
+            ? llvm::divideCeil(static_cast<uint64_t>(tensor_dim),
+                               static_cast<uint64_t>(block_size))
+            : static_cast<uint64_t>(tensor_dim);
+    bool overflowed = false;
+    flat_num_blocks =
+        llvm::SaturatingMultiply(flat_num_blocks, grid_dim, &overflowed);
+    if (overflowed) {
+      return absl::InvalidArgumentError(
+          "Blockwise quantization block grid size overflows uint64.");
+    }
+    result.grid_shape.push_back(static_cast<int64_t>(grid_dim));
+  }
+  result.flat_num_blocks = flat_num_blocks;
+  return result;
+}
+
+// Derives an N-D `block_shape` (a rank-sized vector of 1s with `block_size` on
+// one blocked axis) from legacy V1 `block_size` quantization metadata.
+//
+// Supports two `scales_shape` layouts:
+// - Flattened 1D last-axis scales (`tensor_shape.size() > 1` and
+//   `scales_shape.size() == 1`): validates that `scales_shape[0]` equals the
+//   last-axis block grid count and returns `[1, ..., 1, block_size]`.
+// - Rank-matched N-D scales (`scales_shape.size() == tensor_shape.size()`):
+//   infers the single axis whose scales dimension matches
+//   `ceil(tensor_dim / block_size)`. When multiple axes could be blocked (for
+//   example, unit dimensions when `block_size > 1`), prefers the innermost
+//   candidate axis other than `raw_quantized_dimension` (normalized by adding
+//   rank when negative).
+//
+// Returns `InvalidArgumentError` if `block_size <= 0`, `tensor_shape` is
+// empty, any dimension in `tensor_shape` or `scales_shape` is non-positive,
+// the block count overflows `uint64_t`, `scales_shape` has an incompatible
+// rank or dimensions, no axis matches `block_size`, or more than one axis
+// requires blocking.
+StatusOr<llvm::SmallVector<int64_t>> ResolveLegacyV1BlockwiseShape(
+    int64_t block_size, int32_t raw_quantized_dimension,
+    llvm::ArrayRef<int64_t> tensor_shape,
+    llvm::ArrayRef<int64_t> scales_shape) {
+  if (block_size <= 0) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "Blockwise quantization requires a non-empty block_shape or a positive "
+        "block_size, got block_size = ",
+        block_size, "."));
+  }
+
+  const size_t rank = tensor_shape.size();
+  if (rank == 0) {
+    return absl::InvalidArgumentError(
+        "Blockwise quantization with block_size requires a ranked tensor with "
+        "at least one dimension.");
+  }
+
+  if (rank > 1 && scales_shape.size() == 1) {
+    if (scales_shape[0] <= 0) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          "Blockwise quantization requires positive tensor and scales "
+          "dimensions when deriving block_shape, got scales dim ",
+          scales_shape[0], " at axis 0."));
+    }
+    TF_ASSIGN_OR_RETURN(LastAxisBlockGrid grid, ComputeLastAxisBlockGridShape(
+                                                    tensor_shape, block_size));
+    if (static_cast<uint64_t>(scales_shape[0]) != grid.flat_num_blocks) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          "Blockwise quantization flattened 1D scales length (",
+          scales_shape[0], ") does not match expected block count (",
+          grid.flat_num_blocks, ") for block_size ", block_size, "."));
+    }
+    llvm::SmallVector<int64_t> block_shape(rank, 1);
+    block_shape.back() = block_size;
+    return block_shape;
+  }
+
+  if (scales_shape.size() != rank) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "Blockwise quantization scales rank (", scales_shape.size(),
+        ") must match tensor rank (", rank, ") when deriving block_shape."));
+  }
+
+  llvm::SmallVector<size_t> must_be_blocked;
+  llvm::SmallVector<size_t> can_be_blocked;
+  for (size_t dim = 0; dim < rank; ++dim) {
+    const int64_t tensor_dim = tensor_shape[dim];
+    const int64_t scales_dim = scales_shape[dim];
+    if (tensor_dim <= 0 || scales_dim <= 0) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          "Blockwise quantization requires positive tensor and scales "
+          "dimensions when deriving block_shape, got tensor dim ",
+          tensor_dim, " and scales dim ", scales_dim, " at axis ", dim, "."));
+    }
+    const int64_t expected_blocks = llvm::divideCeil(
+        static_cast<uint64_t>(tensor_dim), static_cast<uint64_t>(block_size));
+    const bool matches_unblocked = (scales_dim == tensor_dim);
+    const bool matches_blocked = (scales_dim == expected_blocks);
+    if (!matches_unblocked && !matches_blocked) {
+      return absl::InvalidArgumentError(
+          absl::StrCat("Blockwise quantization scales dimension ", scales_dim,
+                       " at axis ", dim, " does not match tensor dimension ",
+                       tensor_dim, " or expected block count ", expected_blocks,
+                       " for block_size ", block_size, "."));
+    }
+    if (matches_blocked) {
+      can_be_blocked.push_back(dim);
+      if (!matches_unblocked) {
+        must_be_blocked.push_back(dim);
+      }
+    }
+  }
+
+  if (must_be_blocked.size() > 1) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "Blockwise quantization with block_size ", block_size,
+        " can only block one dimension, but ", must_be_blocked.size(),
+        " dimensions differ from tensor shape."));
+  }
+
+  llvm::SmallVector<int64_t> block_shape(rank, 1);
+  if (must_be_blocked.size() == 1) {
+    block_shape[must_be_blocked[0]] = block_size;
+    return block_shape;
+  }
+
+  if (can_be_blocked.empty()) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "Blockwise quantization scales shape has no dimension matching "
+        "block_size ",
+        block_size, "."));
+  }
+
+  if (can_be_blocked.size() == 1 || block_size == 1) {
+    block_shape[can_be_blocked.back()] = block_size;
+    return block_shape;
+  }
+
+  // Multiple unit dimensions satisfy both unblocked and blocked constraints
+  // (e.g. tensor [1, 1] with scales [1, 1]). Prefer the innermost candidate
+  // axis that is not the channel `quantized_dimension` (matching TFLite V1's
+  // last-dimension blocking convention when `quantized_dimension == 0`).
+  int64_t quantized_dim = raw_quantized_dimension;
+  if (quantized_dim < 0) {
+    quantized_dim += static_cast<int64_t>(rank);
+  }
+  size_t blocked_dim = can_be_blocked.back();
+  for (auto it = can_be_blocked.rbegin(); it != can_be_blocked.rend(); ++it) {
+    if (static_cast<int64_t>(*it) != quantized_dim) {
+      blocked_dim = *it;
+      break;
+    }
+  }
+  block_shape[blocked_dim] = block_size;
+  return block_shape;
 }
 
 }  // namespace
@@ -226,7 +437,13 @@ StatusOr<mlir::TensorType> GetTensorType(const TensorT& tensor, Builder builder,
     }
     elem_type = mlir::TF::VariantType::get(tensor_types, builder.getContext());
   }
-  if (IsQuantized(tensor) && !get_storage) {
+  if (HasBlockwiseQuantization(tensor)) {
+    if (!get_storage) {
+      return absl::InvalidArgumentError(
+          "Blockwise quantized tensor requires subgraph context to resolve "
+          "its quantization parameters.");
+    }
+  } else if (IsQuantized(tensor) && !get_storage) {
     TF_ASSIGN_OR_RETURN(elem_type,
                         GetQuantizedType(tensor, builder, is_constant));
   } else if (IsQuantized(tensor) && get_storage) {
@@ -238,7 +455,7 @@ StatusOr<mlir::TensorType> GetTensorType(const TensorT& tensor, Builder builder,
   // Intermediate tensors with calibration value (but not scale and zero points)
   // should return calibrated quantized type.
   if (is_intermediate && tensor.quantization != nullptr &&
-      !IsQuantized(tensor)) {
+      !IsQuantized(tensor) && !HasBlockwiseQuantization(tensor)) {
     TF_ASSIGN_OR_RETURN(elem_type, GetCalibratedQuantizedType(tensor, builder));
   }
 
@@ -268,16 +485,64 @@ bool IsBlockwiseQuantizedWithBlockShape(const TensorT& tensor) {
   return blockwise != nullptr && !blockwise->block_shape.empty();
 }
 
+bool HasBlockwiseQuantization(const TensorT& tensor) {
+  return tensor.quantization != nullptr &&
+         tensor.quantization->details.type ==
+             tflite::QuantizationDetails_BlockwiseQuantization;
+}
+
+StatusOr<llvm::SmallVector<int64_t>> ResolveBlockwiseShape(
+    const TensorT& tensor, llvm::ArrayRef<int64_t> tensor_shape,
+    llvm::ArrayRef<int64_t> scales_shape) {
+  TF_ASSIGN_OR_RETURN(const tflite::BlockwiseQuantizationT* blockwise,
+                      GetBlockwiseQuantizationDetails(tensor));
+
+  if (!blockwise->block_shape.empty()) {
+    if (blockwise->block_shape.size() != tensor_shape.size()) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          "Blockwise quantization block_shape rank (",
+          blockwise->block_shape.size(), ") must match tensor rank (",
+          tensor_shape.size(), ")."));
+    }
+    if (blockwise->block_shape.size() != scales_shape.size()) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          "Blockwise quantization block_shape rank (",
+          blockwise->block_shape.size(), ") must match scales rank (",
+          scales_shape.size(), ")."));
+    }
+    llvm::SmallVector<int64_t> block_shape;
+    block_shape.reserve(blockwise->block_shape.size());
+    for (size_t dim = 0; dim < blockwise->block_shape.size(); ++dim) {
+      const int64_t tensor_dim = tensor_shape[dim];
+      if (tensor_dim < 0 && !mlir::ShapedType::isDynamic(tensor_dim)) {
+        return absl::InvalidArgumentError(absl::StrCat(
+            "Blockwise quantization tensor dimension must be non-negative or "
+            "ShapedType::kDynamic, got ",
+            tensor_dim, " at axis ", dim, "."));
+      }
+      const int64_t block_dim = blockwise->block_shape[dim];
+      if (block_dim <= 0) {
+        return absl::InvalidArgumentError(absl::StrCat(
+            "Blockwise quantization block_shape must be positive, got ",
+            block_dim, " at axis ", dim, "."));
+      }
+      block_shape.push_back(block_dim);
+    }
+    return block_shape;
+  }
+
+  return ResolveLegacyV1BlockwiseShape(blockwise->block_size,
+                                       tensor.quantization->quantized_dimension,
+                                       tensor_shape, scales_shape);
+}
+
 StatusOr<mlir::Type> GetBlockwiseQuantizedType(
-    const TensorT& tensor, Builder builder, mlir::Type storage_type,
+    const TensorT& tensor, llvm::ArrayRef<int64_t> tensor_shape,
+    Builder builder, mlir::Type storage_type,
     const std::vector<std::unique_ptr<TensorT>>& subgraph_tensors,
     TensorBufferResolver get_tensor_buffer) {
-  if (!IsBlockwiseQuantizedWithBlockShape(tensor)) {
-    return absl::InvalidArgumentError(
-        "Tensor is not blockwise quantized with a block_shape.");
-  }
-  const tflite::BlockwiseQuantizationT& blockwise =
-      *tensor.quantization->details.AsBlockwiseQuantization();
+  TF_ASSIGN_OR_RETURN(const tflite::BlockwiseQuantizationT* blockwise,
+                      GetBlockwiseQuantizationDetails(tensor));
 
   // Reads the constant tensor at `index` holding quantization parameters.
   auto read_params = [&](int32_t index,
@@ -309,16 +574,43 @@ StatusOr<mlir::Type> GetBlockwiseQuantizedType(
   };
 
   TF_ASSIGN_OR_RETURN(ElementsAttr scales,
-                      read_params(blockwise.scales, "scales"));
+                      read_params(blockwise->scales, "scales"));
   ElementsAttr zero_points;
   // A negative index means that the zero point is 0 everywhere.
-  if (blockwise.zero_points >= 0) {
+  if (blockwise->zero_points >= 0) {
     TF_ASSIGN_OR_RETURN(zero_points,
-                        read_params(blockwise.zero_points, "zero points"));
+                        read_params(blockwise->zero_points, "zero points"));
   }
 
-  llvm::SmallVector<int64_t> block_shape(blockwise.block_shape.begin(),
-                                         blockwise.block_shape.end());
+  const llvm::ArrayRef<int64_t> scales_shape =
+      scales.getShapedType().getShape();
+  TF_ASSIGN_OR_RETURN(
+      llvm::SmallVector<int64_t> block_shape,
+      ResolveBlockwiseShape(tensor, tensor_shape, scales_shape));
+  if (blockwise->block_shape.empty() && tensor_shape.size() > 1 &&
+      scales_shape.size() == 1) {
+    TF_ASSIGN_OR_RETURN(
+        LastAxisBlockGrid grid,
+        ComputeLastAxisBlockGridShape(tensor_shape, blockwise->block_size));
+    auto scales_type = mlir::cast<RankedTensorType>(scales.getType());
+    scales = mlir::cast<DenseElementsAttr>(scales).reshape(
+        scales_type.clone(grid.grid_shape));
+    if (zero_points) {
+      auto zp_type = mlir::cast<RankedTensorType>(zero_points.getType());
+      const llvm::ArrayRef<int64_t> zp_shape = zp_type.getShape();
+      if (zp_shape.size() == 1) {
+        const uint64_t zp_len = static_cast<uint64_t>(zp_shape[0]);
+        if (zp_len == grid.flat_num_blocks) {
+          zero_points = mlir::cast<DenseElementsAttr>(zero_points)
+                            .reshape(zp_type.clone(grid.grid_shape));
+        } else if (zp_len == 1) {
+          llvm::SmallVector<int64_t> unit_shape(tensor_shape.size(), 1);
+          zero_points = mlir::cast<DenseElementsAttr>(zero_points)
+                            .reshape(zp_type.clone(unit_shape));
+        }
+      }
+    }
+  }
   auto emit_error = [&] { return mlir::emitError(builder.getUnknownLoc()); };
   auto type = BlockwiseQuantType::getChecked(emit_error, builder.getContext(),
                                              storage_type, builder.getF32Type(),
@@ -327,8 +619,7 @@ StatusOr<mlir::Type> GetBlockwiseQuantizedType(
     return absl::InvalidArgumentError(
         "Invalid blockwise quantization parameters.");
   }
-  llvm::SmallVector<int64_t> shape(tensor.shape.begin(), tensor.shape.end());
-  if (failed(type.verifyForShape(emit_error, shape))) {
+  if (mlir::failed(type.verifyForShape(emit_error, tensor_shape))) {
     return absl::InvalidArgumentError(
         "Blockwise quantization parameters do not match the tensor shape.");
   }
