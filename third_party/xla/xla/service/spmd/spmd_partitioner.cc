@@ -5341,23 +5341,69 @@ absl::StatusOr<HloInstruction*> SpmdPartitioningVisitor::ProcessUpdatePiece(
     padding_dim->set_edge_padding_high(padding_high);
   }
 
-  const Shape operand_pred_shape =
-      ShapeUtil::ChangeElementType(target_shape, PRED);
-  const Shape update_pred_shape =
-      ShapeUtil::ChangeElementType(piece_update_tensor->shape(), PRED);
-
-  HloInstruction* zeroOperand = CreateZero(update_pred_shape, &b_);
-  zeroOperand->set_sharding(HloSharding::Replicate());
-
-  HloInstruction* paddingValue = CreateOne(Shape(PRED, {}), &b_);
-  HloInstruction* maskOp = PadHelper(
-      *this,
-      PartitionedHlo(zeroOperand, update_pred_shape, MakePartitioningState()),
-      paddingValue, padding_config, operand_pred_shape, hlo->sharding());
-  if (!maskOp) {
-    maskOp = add_hlo(HloInstruction::CreatePad(operand_pred_shape, zeroOperand,
-                                               paddingValue, padding_config));
-    maskOp->set_sharding(hlo->sharding());
+  // Build the predicate mask (true outside the update box, false inside)
+  // directly at the shard shape, from the index of each shard element in the
+  // full shape. Padding a replicated full-shape mask instead would materialize
+  // a tensor that grows with the number of shards on every partition.
+  const Shape shard_result_shape =
+      MakePartitionedShape(target_shape, hlo->sharding());
+  const Shape shard_pred_shape =
+      ShapeUtil::ChangeElementType(shard_result_shape, PRED);
+  auto or_into = [&](HloInstruction* mask, HloInstruction* term) {
+    return mask == nullptr ? term
+                           : add_hlo(HloInstruction::CreateBinary(
+                                 term->shape(), HloOpcode::kOr, mask, term));
+  };
+  HloInstruction* maskOp = nullptr;
+  for (int64_t d = 0; d < target_shape.dimensions().size(); ++d) {
+    const int64_t start = piece_dus_starts[d];
+    const int64_t limit = start + piece_update_tensor->shape().dimensions(d);
+    const int64_t num_shards = ShardCountAtDim(hlo->sharding(), d);
+    const int64_t shard_dim = shard_result_shape.dimensions(d);
+    // Uneven sharding pads the dimension to `padded_dim`; that padding is
+    // outside the box as well.
+    const int64_t padded_dim = num_shards * shard_dim;
+    const bool check_start = start > 0;
+    const bool check_limit = limit < padded_dim;
+    if (!check_start && !check_limit) {
+      continue;
+    }
+    const Shape index_shape =
+        ShapeUtil::MakeShape(GetOffsetType({padded_dim}), {shard_dim});
+    const Shape pred_shape = ShapeUtil::MakeShape(PRED, {shard_dim});
+    // Index of each shard element along `d` in the full shape.
+    HloInstruction* index =
+        add_hlo(HloInstruction::CreateIota(index_shape, /*iota_dimension=*/0));
+    if (num_shards > 1) {
+      const int64_t dims_for_offset[] = {d};
+      HloInstruction* offset = MakePartitionOffsets(
+          target_shape, hlo->sharding(), MakePartitioningState().partition_id,
+          &b_, index_shape.element_type(), dims_for_offset)[d];
+      index = add_hlo(HloInstruction::CreateBinary(
+          index_shape, HloOpcode::kAdd, index,
+          add_hlo(HloInstruction::CreateBroadcast(index_shape, offset, {}))));
+    }
+    auto compare = [&](int64_t bound, ComparisonDirection direction) {
+      HloInstruction* bound_hlo = add_hlo(HloInstruction::CreateConstant(
+          LiteralUtil::CreateR0(index_shape.element_type(), bound)));
+      return add_hlo(HloInstruction::CreateCompare(
+          pred_shape, index,
+          add_hlo(HloInstruction::CreateBroadcast(index_shape, bound_hlo, {})),
+          direction));
+    };
+    HloInstruction* outside = nullptr;
+    if (check_start) {
+      outside = compare(start, ComparisonDirection::kLt);
+    }
+    if (check_limit) {
+      outside = or_into(outside, compare(limit, ComparisonDirection::kGe));
+    }
+    maskOp = or_into(maskOp, add_hlo(HloInstruction::CreateBroadcast(
+                                 shard_pred_shape, outside, {d})));
+  }
+  if (maskOp == nullptr) {
+    maskOp = add_hlo(HloInstruction::CreateBroadcast(
+        shard_pred_shape, CreateZero(Shape(PRED, {}), &b_), {}));
   }
 
   auto zeroElemOp = add_hlo(HloInstruction::CreateConstant(
@@ -5385,7 +5431,6 @@ absl::StatusOr<HloInstruction*> SpmdPartitioningVisitor::ProcessUpdatePiece(
     newOperand->set_sharding(hlo->sharding());
   }
 
-  auto shard_result_shape = MakePartitionedShape(target_shape, hlo->sharding());
   auto result = add_hlo(
       HloInstruction::CreateTernary(shard_result_shape, HloOpcode::kSelect,
                                     maskOp, current_input, newOperand));

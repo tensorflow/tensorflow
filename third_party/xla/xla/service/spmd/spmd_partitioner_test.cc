@@ -12333,13 +12333,8 @@ TEST_P(SpmdPartitioningTest, DynamicUpdateSliceOfConstantInRange) {
   const auto root = module->entry_computation()->root_instruction();
   auto sharded_input = AllOf(op::Parameter(0), op::Shape("s32[128,32]"));
   auto sharded_update = AllOf(op::Parameter(1), op::Shape("s32[10,5]"));
-  auto zero_one_mask = AllOf(op::Pad(op::Broadcast(_), op::Constant()),
-                             op::Shape("pred[10,64]"));
-  auto sliced_mask_based_on_partition_id =
-      AllOf(op::DynamicSlice(zero_one_mask, _, _), op::Shape("pred[10,32]"));
-  auto padded_dus_range_for_partition_id =
-      AllOf(op::Pad(sliced_mask_based_on_partition_id, op::Constant()),
-            op::Shape("pred[128,32]"));
+  auto shard_local_mask = AllOf(op::Or(op::Broadcast(_), op::Broadcast(_)),
+                                op::Shape("pred[128,32]"));
   auto padded_sharded_update =
       AllOf(op::Pad(sharded_update, op::Constant()), op::Shape("s32[10,59]"));
   auto sharded_update_for_partition_id =
@@ -12351,7 +12346,7 @@ TEST_P(SpmdPartitioningTest, DynamicUpdateSliceOfConstantInRange) {
             op::Shape("s32[128,32]"));
 
   EXPECT_THAT(root,
-              AllOf(op::Select(padded_dus_range_for_partition_id, sharded_input,
+              AllOf(op::Select(shard_local_mask, sharded_input,
                                fully_padded_sharded_update_for_partition_id),
                     op::Shape("s32[128,32]")));
 }
@@ -12597,7 +12592,7 @@ TEST_P(SpmdPartitioningTest, DynamicUpdateSliceSingleDimensionWithEnzymeOpt) {
   auto sharded_update = AllOf(op::Parameter(1), op::Shape("s32[2]"));
   auto c3 = AllOf(op::Constant(), op::Shape("s32[]"));
   auto per_partition_padded_mask =
-      AllOf(op::DynamicSlice(op::Pad(_, _), op::Multiply(_, _)));
+      AllOf(op::Broadcast(op::Or(_, _)), op::Shape("pred[4]"));
   auto sliced_sharded_update_fwd_edge = AllOf(
       op::CollectivePermute(op::Slice(sharded_update)), op::Shape("s32[1]"));
   auto sharded_update_bwd_edge =
@@ -12681,9 +12676,8 @@ TEST_P(SpmdPartitioningTest, DynamicUpdateSliceOfSliceUpdateCommunicationFree) {
 
   // The sharded input is op::Parameter(0) [shape s32[4]].
   // The sharded update replacement is op::Parameter(1) [shape s32[4]].
-  EXPECT_THAT(root,
-              op::Select(op::DynamicSlice(op::Pad(op::Broadcast(_), _), _),
-                         op::Parameter(0), op::Parameter(1)));
+  EXPECT_THAT(root, op::Select(op::Broadcast(op::Or(_, _)), op::Parameter(0),
+                               op::Parameter(1)));
 }
 
 TEST_P(SpmdPartitioningTest, DynamicUpdateSliceOfSliceUpdateSingleShardFree) {
@@ -12724,9 +12718,8 @@ TEST_P(SpmdPartitioningTest, DynamicUpdateSliceOfSliceUpdateSingleShardFree) {
   // -> local_pad_low=0.
   auto expected_replacement =
       op::Pad(op::Slice(op::Parameter(1)), op::Constant());
-  EXPECT_THAT(root,
-              op::Select(op::DynamicSlice(op::Pad(op::Broadcast(_), _), _),
-                         op::Parameter(0), expected_replacement));
+  EXPECT_THAT(root, op::Select(op::Broadcast(op::Or(_, _)), op::Parameter(0),
+                               expected_replacement));
 }
 
 TEST_P(SpmdPartitioningTest, DusOfSliceWithEnzymeOpt) {
@@ -12752,11 +12745,13 @@ TEST_P(SpmdPartitioningTest, DusOfSliceWithEnzymeOpt) {
   const auto root = module->entry_computation()->root_instruction();
   auto sharded_input = AllOf(op::Parameter(0), op::Shape("f32[20,768,1536]"));
   auto sharded_dus_in = AllOf(op::Parameter(1), op::Shape("f32[20,768,1528]"));
-  EXPECT_THAT(root, AllOf(op::Select(op::Pad(_, _), sharded_dus_in,
-                                     op::Pad(op::Slice(op::DynamicSlice(
-                                                 sharded_input, _, _, _)),
-                                             _)),
-                          op::Shape("f32[20,768,1528]")));
+  EXPECT_THAT(
+      root,
+      AllOf(
+          op::Select(
+              op::Or(op::Broadcast(_), op::Broadcast(_)), sharded_dus_in,
+              op::Pad(op::Slice(op::DynamicSlice(sharded_input, _, _, _)), _)),
+          op::Shape("f32[20,768,1528]")));
 }
 
 TEST_P(SpmdPartitioningTest, DusOfSliceOfUnshardedTupleElementWithEnzymeOpt) {
@@ -13225,12 +13220,13 @@ TEST_P(SpmdPartitioningTest, DusOfSliceWithEnzymeOpt2) {
   auto sharded_dus_in = AllOf(op::Parameter(1), op::Shape("f32[20,768,1528]"));
   EXPECT_THAT(
       root,
-      AllOf(op::Select(op::Pad(_, _), sharded_dus_in,
-                       op::Pad(op::Slice(
+      AllOf(
+          op::Select(op::Or(op::Broadcast(_), op::Broadcast(_)), sharded_dus_in,
+                     op::Pad(op::Slice(
 
-                                   op::DynamicSlice(sharded_input, _, _, _)),
-                               _)),
-            op::Shape("f32[20,768,1528]")));
+                                 op::DynamicSlice(sharded_input, _, _, _)),
+                             _)),
+          op::Shape("f32[20,768,1528]")));
 }
 
 TEST_P(SpmdPartitioningTest, UnpartitionedGather) {
@@ -23392,11 +23388,12 @@ ENTRY entry {
                                             SpmdPartitionerOptions(),
                                             /*enable_enzyme_opt=*/true));
 
-  EXPECT_THAT(module->entry_computation()->root_instruction(),
-              AllOf(op::Copy(op::Select(op::DynamicSlice(_, _, _, _, _),
-                                        op::DynamicSlice(_, _, _, _, _),
-                                        op::DynamicSlice(_, _, _, _, _))),
-                    op::Shape("bf16[8,112,112,384]")));
+  EXPECT_THAT(
+      module->entry_computation()->root_instruction(),
+      AllOf(op::Copy(op::Select(op::Or(op::Broadcast(_), op::Broadcast(_)),
+                                op::DynamicSlice(_, _, _, _, _),
+                                op::DynamicSlice(_, _, _, _, _))),
+            op::Shape("bf16[8,112,112,384]")));
 }
 
 TEST_P(SpmdPartitioningTest, DusOfBroadcastWithEnzymeOpt) {
@@ -23422,9 +23419,10 @@ TEST_P(SpmdPartitioningTest, DusOfBroadcastWithEnzymeOpt) {
   const auto root = module->entry_computation()->root_instruction();
   auto sharded_input = AllOf(op::Parameter(1), op::Shape("f32[]"));
   auto sharded_dus_in = AllOf(op::Parameter(0), op::Shape("f32[20,40,50]"));
-  EXPECT_THAT(root, AllOf(op::Select(op::Pad(_, _), sharded_dus_in,
-                                     op::Broadcast(sharded_input)),
-                          op::Shape("f32[20,40,50]")));
+  EXPECT_THAT(root,
+              AllOf(op::Select(op::Or(op::Broadcast(_), op::Broadcast(_)),
+                               sharded_dus_in, op::Broadcast(sharded_input)),
+                    op::Shape("f32[20,40,50]")));
 }
 
 TEST_P(SpmdPartitioningTest, DusOfBroadcastWithEnzymeOptNotSinglePartition) {
@@ -23450,9 +23448,10 @@ TEST_P(SpmdPartitioningTest, DusOfBroadcastWithEnzymeOptNotSinglePartition) {
   const auto root = module->entry_computation()->root_instruction();
   auto sharded_input = AllOf(op::Parameter(1), op::Shape("f32[]"));
   auto sharded_dus_in = AllOf(op::Parameter(0), op::Shape("f32[20,40,50]"));
-  EXPECT_THAT(root, AllOf(op::Select(op::Pad(_, _), sharded_dus_in,
-                                     op::Broadcast(sharded_input)),
-                          op::Shape("f32[20,40,50]")));
+  EXPECT_THAT(root,
+              AllOf(op::Select(op::Or(op::Broadcast(_), op::Broadcast(_)),
+                               sharded_dus_in, op::Broadcast(sharded_input)),
+                    op::Shape("f32[20,40,50]")));
 }
 
 TEST_P(SpmdPartitioningTest, DusOfSliceWithEnzymeOptNotSinglePartition) {
@@ -23478,9 +23477,9 @@ TEST_P(SpmdPartitioningTest, DusOfSliceWithEnzymeOptNotSinglePartition) {
   const auto root = module->entry_computation()->root_instruction();
   auto sharded_input = AllOf(op::Parameter(1), op::Shape("f32[20,40,50]"));
   auto sharded_dus_in = AllOf(op::Parameter(0), op::Shape("f32[20,40,50]"));
-  EXPECT_THAT(root,
-              AllOf(op::Select(op::Pad(_, _), sharded_dus_in, sharded_input),
-                    op::Shape("f32[20,40,50]")));
+  EXPECT_THAT(root, AllOf(op::Select(op::Or(op::Broadcast(_), op::Broadcast(_)),
+                                     sharded_dus_in, sharded_input),
+                          op::Shape("f32[20,40,50]")));
 }
 
 TEST_P(SpmdPartitioningTest, DusOfNestedDusOverPadWithEnzymeOpt) {
@@ -25919,22 +25918,218 @@ ENTRY %module {
                                    << module->ToString();
 
   auto check_str = R"(
-// CHECK: %[[CF:.*]] = pred[] constant(false)
-// CHECK: %[[BCAST:.*]] = pred[6,116]{1,0} broadcast(%[[CF]]), dimensions={}
-// CHECK: %[[CT:.*]] = pred[] constant(true)
-// CHECK: %[[PAD:.*]] = pred[6,128]{1,0} pad(%[[BCAST]], %[[CT]]), padding=0_0x8_4
-// CHECK: %[[C0:.*]] = s32[] constant(0)
-// CHECK: %[[C01:.*]] = s32[2]{0} constant({0, 1})
+// CHECK: %[[IOTA0:.*]] = s32[8]{0} iota(), iota_dimension=0
+// CHECK: %[[C6:.*]] = s32[] constant(6)
+// CHECK: %[[B_C6:.*]] = s32[8]{0} broadcast(%[[C6]]), dimensions={}
+// CHECK: %[[CMP0:.*]] = pred[8]{0} compare(%[[IOTA0]], %[[B_C6]]), direction=GE
+// CHECK: %[[B0:.*]] = pred[8,64]{1,0} broadcast(%[[CMP0]]), dimensions={0}
+// CHECK: %[[IOTA1:.*]] = s32[64]{0} iota(), iota_dimension=0
 // CHECK: %[[PID:.*]] = u32[] partition-id()
-// CHECK: %[[DS2:.*]] = s32[1]{0} dynamic-slice(%[[C01]], %[[PID]]), dynamic_slice_sizes={1}
-// CHECK: %[[RS1:.*]] = s32[] reshape(%[[DS2]])
-// CHECK: %[[C64:.*]] = s32[] constant(64)
-// CHECK: %[[MUL2:.*]] = s32[] multiply(%[[RS1]], %[[C64]])
-// CHECK: %[[DS3:.*]] = pred[6,64]{1,0} dynamic-slice(%[[PAD]], %[[C0]], %[[MUL2]]), dynamic_slice_sizes={6,64}
-// CHECK: %[[PAD1:.*]] = pred[8,64]{1,0} pad(%[[DS3]], %[[CT]]), padding=0_2x0_0
+// CHECK: %[[OFFSET:.*]] = s32[1]{0} dynamic-slice({{.*}}, %[[PID]]), dynamic_slice_sizes={1}
+// CHECK: %[[BASE:.*]] = s32[] reshape(%[[OFFSET]])
+// CHECK: %[[B_BASE:.*]] = s32[64]{0} broadcast(%[[BASE]]), dimensions={}
+// CHECK: %[[ADD:.*]] = s32[64]{0} add(%[[IOTA1]], %[[B_BASE]])
+// CHECK: %[[C8:.*]] = s32[] constant(8)
+// CHECK: %[[B_C8:.*]] = s32[64]{0} broadcast(%[[C8]]), dimensions={}
+// CHECK: %[[CMP_LO:.*]] = pred[64]{0} compare(%[[ADD]], %[[B_C8]]), direction=LT
+// CHECK: %[[C124:.*]] = s32[] constant(124)
+// CHECK: %[[B_C124:.*]] = s32[64]{0} broadcast(%[[C124]]), dimensions={}
+// CHECK: %[[CMP_HI:.*]] = pred[64]{0} compare(%[[ADD]], %[[B_C124]]), direction=GE
+// CHECK: %[[OR1:.*]] = pred[64]{0} or(%[[CMP_LO]], %[[CMP_HI]])
+// CHECK: %[[B1:.*]] = pred[8,64]{1,0} broadcast(%[[OR1]]), dimensions={1}
+// CHECK: %[[MASK:.*]] = pred[8,64]{1,0} or(%[[B0]], %[[B1]])
 // CHECK: %[[PARAM:.*]] = f32[8,64]{1,0} parameter(0)
 // CHECK: %[[REV:.*]] = f32[8,64]{1,0} reverse(%[[PARAM]]), dimensions={0}
-// CHECK: ROOT {{.*}} = f32[8,64]{1,0} select(%[[PAD1]], %[[PARAM]], %[[REV]])
+// CHECK: ROOT {{.*}} = f32[8,64]{1,0} select(%[[MASK]], %[[PARAM]], %[[REV]])
+  )";
+  EXPECT_TRUE(RunFileCheck(module->ToString(), check_str).value())
+      << "PARTITIONED MODULE:\n"
+      << module->ToString();
+}
+
+TEST_P(SpmdPartitioningTest, DusMaskIsShardLocalO1Memory) {
+  absl::string_view hlo_string = R"(
+HloModule module
+
+ENTRY %module {
+  %dst = f32[64,1024] parameter(0), sharding={devices=[1,16]<=[16]}
+  %src = f32[64,1024] parameter(1), sharding={devices=[1,16]<=[16]}
+  %upd = f32[64,1020] slice(%src), slice={[0:64], [2:1022]}, sharding={devices=[1,16]<=[16]}
+  %c0 = s32[] constant(0)
+  %c2 = s32[] constant(2)
+  ROOT %dus = f32[64,1024] dynamic-update-slice(%dst, %upd, %c0, %c2), sharding={devices=[1,16]<=[16]}
+}
+)";
+  ASSERT_OK_AND_ASSIGN(auto module,
+                       PartitionComputation(hlo_string, /*num_devices=*/16,
+                                            SpmdPartitionerOptions(),
+                                            /*enable_enzyme_opt=*/true));
+  int64_t num_pred_arrays = 0;
+  for (const HloInstruction* inst :
+       module->entry_computation()->instructions()) {
+    if (inst->shape().IsArray() && inst->shape().element_type() == PRED) {
+      ++num_pred_arrays;
+      EXPECT_LE(ShapeUtil::ElementsIn(inst->shape()), 64 * 64)
+          << "Unexpected global PRED mask: " << inst->ToString();
+    }
+  }
+  EXPECT_GT(num_pred_arrays, 0) << "Expected shard-local PRED mask:\n"
+                                << module->ToString();
+
+  auto check_str = R"(
+// CHECK: %[[IOTA:.*]] = s32[64]{0} iota(), iota_dimension=0
+// CHECK: %[[PID:.*]] = u32[] partition-id()
+// CHECK: %[[OFFSET:.*]] = s32[1]{0} dynamic-slice({{.*}}, %[[PID]]), dynamic_slice_sizes={1}
+// CHECK: %[[BASE:.*]] = s32[] reshape(%[[OFFSET]])
+// CHECK: %[[B_BASE:.*]] = s32[64]{0} broadcast(%[[BASE]]), dimensions={}
+// CHECK: %[[ADD:.*]] = s32[64]{0} add(%[[IOTA]], %[[B_BASE]])
+// CHECK: %[[C2:.*]] = s32[] constant(2)
+// CHECK: %[[B_C2:.*]] = s32[64]{0} broadcast(%[[C2]]), dimensions={}
+// CHECK: %[[CMP_LO:.*]] = pred[64]{0} compare(%[[ADD]], %[[B_C2]]), direction=LT
+// CHECK: %[[C1022:.*]] = s32[] constant(1022)
+// CHECK: %[[B_C1022:.*]] = s32[64]{0} broadcast(%[[C1022]]), dimensions={}
+// CHECK: %[[CMP_HI:.*]] = pred[64]{0} compare(%[[ADD]], %[[B_C1022]]), direction=GE
+// CHECK: %[[OR:.*]] = pred[64]{0} or(%[[CMP_LO]], %[[CMP_HI]])
+// CHECK: %[[MASK:.*]] = pred[64,64]{1,0} broadcast(%[[OR]]), dimensions={1}
+// CHECK: ROOT {{.*}} = f32[64,64]{1,0} select(%[[MASK]], {{.*}}, {{.*}})
+  )";
+  EXPECT_TRUE(RunFileCheck(module->ToString(), check_str).value())
+      << "PARTITIONED MODULE:\n"
+      << module->ToString();
+
+  // Verify exact shard outputs across all 16 partitions.
+  Literal dst_shard(ShapeUtil::MakeShape(F32, {64, 64}));
+  Literal src_shard(ShapeUtil::MakeShape(F32, {64, 64}));
+  dst_shard.PopulateWithValue(1.0f);
+  src_shard.PopulateWithValue(2.0f);
+  for (uint32_t d = 0; d < 16; ++d) {
+    SCOPED_TRACE(d);
+    std::unique_ptr<HloModule> dev_mod = module->Clone();
+    for (HloInstruction* inst :
+         dev_mod->entry_computation()->MakeInstructionPostOrder()) {
+      if (inst->opcode() == HloOpcode::kPartitionId) {
+        ASSERT_OK(dev_mod->entry_computation()->ReplaceWithNewInstruction(
+            inst, HloInstruction::CreateConstant(
+                      LiteralUtil::CreateR0<uint32_t>(d))));
+      }
+    }
+    ASSERT_OK_AND_ASSIGN(
+        Literal actual,
+        HloEvaluator().Evaluate(*dev_mod, {&dst_shard, &src_shard}));
+    for (int64_t col = 0; col < 64; ++col) {
+      int64_t global_col = static_cast<int64_t>(d) * 64 + col;
+      float expected = (global_col < 2 || global_col >= 1022) ? 1.0f : 2.0f;
+      EXPECT_EQ(actual.Get<float>({0, col}), expected) << "col=" << col;
+      EXPECT_EQ(actual.Get<float>({63, col}), expected) << "col=" << col;
+    }
+  }
+}
+
+TEST_P(SpmdPartitioningTest, DusMaskUnevenShardingPaddingLanes) {
+  absl::string_view hlo_string = R"(
+HloModule module
+
+ENTRY %module {
+  %dst = f32[4,10] parameter(0), sharding={devices=[1,4]<=[4]}
+  %src = f32[4,10] parameter(1), sharding={devices=[1,4]<=[4]}
+  %upd = f32[4,8] slice(%src), slice={[0:4], [2:10]}, sharding={devices=[1,4]<=[4]}
+  %c0 = s32[] constant(0)
+  %c2 = s32[] constant(2)
+  ROOT %dus = f32[4,10] dynamic-update-slice(%dst, %upd, %c0, %c2), sharding={devices=[1,4]<=[4]}
+}
+)";
+  // Uneven sharding: shard_dim = ceil(10 / 4) = 3, padded_full_dim = 12.
+  // Even though end_d == target_dim (10), end_d < padded_full_dim (12) so the
+  // high bound check must still be emitted to preserve padding lanes 10 and 11
+  // on partition 3.
+  ASSERT_OK_AND_ASSIGN(auto module,
+                       PartitionComputation(hlo_string, /*num_devices=*/4,
+                                            SpmdPartitionerOptions(),
+                                            /*enable_enzyme_opt=*/true));
+  auto check_str = R"(
+// CHECK: %[[IOTA:.*]] = s32[3]{0} iota(), iota_dimension=0
+// CHECK: %[[PID:.*]] = u32[] partition-id()
+// CHECK: %[[OFFSET:.*]] = s32[1]{0} dynamic-slice({{.*}}, %[[PID]]), dynamic_slice_sizes={1}
+// CHECK: %[[BASE:.*]] = s32[] reshape(%[[OFFSET]])
+// CHECK: %[[B_BASE:.*]] = s32[3]{0} broadcast(%[[BASE]]), dimensions={}
+// CHECK: %[[ADD:.*]] = s32[3]{0} add(%[[IOTA]], %[[B_BASE]])
+// CHECK: %[[C2:.*]] = s32[] constant(2)
+// CHECK: %[[B_C2:.*]] = s32[3]{0} broadcast(%[[C2]]), dimensions={}
+// CHECK: %[[CMP_LO:.*]] = pred[3]{0} compare(%[[ADD]], %[[B_C2]]), direction=LT
+// CHECK: %[[C10:.*]] = s32[] constant(10)
+// CHECK: %[[B_C10:.*]] = s32[3]{0} broadcast(%[[C10]]), dimensions={}
+// CHECK: %[[CMP_HI:.*]] = pred[3]{0} compare(%[[ADD]], %[[B_C10]]), direction=GE
+// CHECK: %[[OR:.*]] = pred[3]{0} or(%[[CMP_LO]], %[[CMP_HI]])
+// CHECK: %[[MASK:.*]] = pred[4,3]{1,0} broadcast(%[[OR]]), dimensions={1}
+// CHECK: ROOT {{.*}} = f32[4,3]{1,0} select(%[[MASK]], {{.*}}, {{.*}})
+  )";
+  EXPECT_TRUE(RunFileCheck(module->ToString(), check_str).value())
+      << "PARTITIONED MODULE:\n"
+      << module->ToString();
+
+  Literal dst_shard(ShapeUtil::MakeShape(F32, {4, 3}));
+  Literal src_shard(ShapeUtil::MakeShape(F32, {4, 3}));
+  dst_shard.PopulateWithValue(10.0f);
+  src_shard.PopulateWithValue(20.0f);
+  for (uint32_t d = 0; d < 4; ++d) {
+    SCOPED_TRACE(d);
+    std::unique_ptr<HloModule> dev_mod = module->Clone();
+    for (HloInstruction* inst :
+         dev_mod->entry_computation()->MakeInstructionPostOrder()) {
+      if (inst->opcode() == HloOpcode::kPartitionId) {
+        ASSERT_OK(dev_mod->entry_computation()->ReplaceWithNewInstruction(
+            inst, HloInstruction::CreateConstant(
+                      LiteralUtil::CreateR0<uint32_t>(d))));
+      }
+    }
+    ASSERT_OK_AND_ASSIGN(
+        Literal actual,
+        HloEvaluator().Evaluate(*dev_mod, {&dst_shard, &src_shard}));
+    for (int64_t row = 0; row < 4; ++row) {
+      for (int64_t col = 0; col < 3; ++col) {
+        int64_t global_col = static_cast<int64_t>(d) * 3 + col;
+        float expected = (global_col < 2 || global_col >= 10) ? 10.0f : 20.0f;
+        EXPECT_EQ(actual.Get<float>({row, col}), expected)
+            << "row=" << row << " col=" << col;
+      }
+    }
+  }
+}
+
+TEST_P(SpmdPartitioningTest,
+       DusMaskUsesS64IndicesWhenPaddedDimExceedsInt32Max) {
+  absl::string_view hlo_string = R"(
+HloModule module
+
+ENTRY %module {
+  %dst = f32[2147483650] parameter(0), sharding={devices=[2]<=[2]}
+  %src = f32[2147483650] parameter(1), sharding={devices=[2]<=[2]}
+  %upd = f32[2147483645] slice(%src), slice={[4:2147483649]}, sharding={devices=[2]<=[2]}
+  %c4 = s64[] constant(4)
+  ROOT %dus = f32[2147483650] dynamic-update-slice(%dst, %upd, %c4), sharding={devices=[2]<=[2]}
+}
+)";
+  ASSERT_OK_AND_ASSIGN(auto module,
+                       PartitionComputation(hlo_string, /*num_devices=*/2,
+                                            SpmdPartitionerOptions(),
+                                            /*enable_enzyme_opt=*/true));
+  auto check_str = R"(
+// CHECK: %[[IOTA:.*]] = s64[1073741825]{0} iota(), iota_dimension=0
+// CHECK: %[[OFFSETS:.*]] = s64[2]{0} constant({0, 1073741825})
+// CHECK: %[[PID:.*]] = u32[] partition-id()
+// CHECK: %[[OFFSET:.*]] = s64[1]{0} dynamic-slice(%[[OFFSETS]], %[[PID]]), dynamic_slice_sizes={1}
+// CHECK: %[[BASE:.*]] = s64[] reshape(%[[OFFSET]])
+// CHECK: %[[B_BASE:.*]] = s64[1073741825]{0} broadcast(%[[BASE]]), dimensions={}
+// CHECK: %[[ADD:.*]] = s64[1073741825]{0} add(%[[IOTA]], %[[B_BASE]])
+// CHECK: %[[C4:.*]] = s64[] constant(4)
+// CHECK: %[[B_C4:.*]] = s64[1073741825]{0} broadcast(%[[C4]]), dimensions={}
+// CHECK: %[[CMP_LO:.*]] = pred[1073741825]{0} compare(%[[ADD]], %[[B_C4]]), direction=LT
+// CHECK: %[[C_END:.*]] = s64[] constant(2147483649)
+// CHECK: %[[B_END:.*]] = s64[1073741825]{0} broadcast(%[[C_END]]), dimensions={}
+// CHECK: %[[CMP_HI:.*]] = pred[1073741825]{0} compare(%[[ADD]], %[[B_END]]), direction=GE
+// CHECK: %[[OR:.*]] = pred[1073741825]{0} or(%[[CMP_LO]], %[[CMP_HI]])
+// CHECK: %[[MASK:.*]] = pred[1073741825]{0} broadcast(%[[OR]]), dimensions={0}
+// CHECK: ROOT {{.*}} = f32[1073741825]{0} select(%[[MASK]], {{.*}}, {{.*}})
   )";
   EXPECT_TRUE(RunFileCheck(module->ToString(), check_str).value())
       << "PARTITIONED MODULE:\n"
