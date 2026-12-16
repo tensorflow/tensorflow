@@ -199,7 +199,7 @@ class RamFileSystem : public FileSystem {
     while (it != fs_.end() && StartsWith(it->first, dir)) {
       auto filename = StripPrefix(StripPrefix(it->first, dir), "/");
       // It is not either (a) the parent directory itself or (b) a subdirectory
-      if (!filename.empty() && filename.find("/") == std::string::npos) {
+      if (!filename.empty() && filename.find('/') == std::string::npos) {
         result->push_back(filename);
       }
       ++it;
