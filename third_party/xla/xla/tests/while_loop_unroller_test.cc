@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <cstdint>
 #include <iterator>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -1146,6 +1147,84 @@ TEST_F(WhileLoopUnrollerTest, LoopWithCollective2) {
     VLOG(1) << "Group id: " << group_id << " num instrs: " << num_instrs;
   }
   EXPECT_EQ(num_instrs_per_group.size(), 8);
+}
+
+TEST_F(WhileLoopUnrollerTest, InterleavedSchedulingGroups) {
+  constexpr absl::string_view kHloString = R"hlo(
+  HloModule module
+
+  body {
+    param = (s32[], f32[4]) parameter(0)
+    idx = s32[] get-tuple-element(param), index=0
+    one = s32[] constant(1)
+    next_idx = s32[] add(idx, one)
+    val = f32[4] get-tuple-element(param), index=1
+    a1 = f32[4] negate(val), frontend_attributes={_scheduling_group_id="1"}
+    b1 = f32[4] abs(val), frontend_attributes={_scheduling_group_id="2"}
+    a2 = f32[4] exponential(a1), frontend_attributes={_scheduling_group_id="1"}
+    b2 = f32[4] tanh(b1), frontend_attributes={_scheduling_group_id="2"}
+    sum = f32[4] add(a2, b2)
+    ROOT result = (s32[], f32[4]) tuple(next_idx, sum)
+  }
+
+  cond {
+    param = (s32[], f32[4]) parameter(0)
+    idx = s32[] get-tuple-element(param), index=0
+    limit = s32[] constant(2)
+    ROOT lt = pred[] compare(idx, limit), direction=LT
+  }
+
+  ENTRY main {
+    init_idx = s32[] constant(0)
+    init_val = f32[4] parameter(0)
+    init_tuple = (s32[], f32[4]) tuple(init_idx, init_val)
+    ROOT loop = (s32[], f32[4]) while(init_tuple), condition=cond, body=body
+  }
+  )hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(kHloString));
+
+  ASSERT_OK_AND_ASSIGN(
+      bool changed, WhileLoopUnroller(/*unroll_factor=*/-1).Run(module.get()));
+  EXPECT_TRUE(changed);
+
+  std::map<int64_t, std::vector<const HloInstruction*>> instrs_per_group;
+  for (const HloInstruction* instr :
+       module->entry_computation()->instructions()) {
+    ASSERT_OK_AND_ASSIGN(std::optional<int64_t> id,
+                         GetSchedulingAnnotationGroupId(instr));
+    if (id.has_value()) {
+      instrs_per_group[*id].push_back(instr);
+    }
+  }
+
+  // 2 iterations x 2 scheduling groups = 4 distinct groups, each containing
+  // either {negate, exponential(negate)} or {abs, tanh(abs)}.
+  ASSERT_EQ(instrs_per_group.size(), 4);
+  int num_negate_exp_groups = 0;
+  int num_abs_tanh_groups = 0;
+  for (const auto& [group_id, instrs] : instrs_per_group) {
+    SCOPED_TRACE(absl::StrCat("group_id=", group_id));
+    EXPECT_GE(group_id, 3);
+    ASSERT_EQ(instrs.size(), 2);
+    const HloInstruction* a = instrs[0];
+    const HloInstruction* b = instrs[1];
+    if (a->opcode() == HloOpcode::kExp || a->opcode() == HloOpcode::kTanh) {
+      std::swap(a, b);
+    }
+    if (a->opcode() == HloOpcode::kNegate) {
+      ASSERT_EQ(b->opcode(), HloOpcode::kExp);
+      EXPECT_EQ(b->operand(0), a);
+      num_negate_exp_groups++;
+    } else {
+      EXPECT_EQ(a->opcode(), HloOpcode::kAbs);
+      ASSERT_EQ(b->opcode(), HloOpcode::kTanh);
+      EXPECT_EQ(b->operand(0), a);
+      num_abs_tanh_groups++;
+    }
+  }
+  EXPECT_EQ(num_negate_exp_groups, 2);
+  EXPECT_EQ(num_abs_tanh_groups, 2);
 }
 
 TEST_F(WhileLoopUnrollerTest, MatchShapeCoveringDS) {

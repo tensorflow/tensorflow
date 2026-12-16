@@ -210,7 +210,7 @@ UnrollSingleIterationOfTrivialLoop(HloInstruction* while_op,
                                           induction_value_constant,
                                           config.induction_var_idx));
 
-  absl::flat_hash_set<int64_t> seen_scheduling_ids;
+  absl::flat_hash_map<int64_t, int64_t> remapped_scheduling_ids;
   for (HloInstruction* body_inst : while_body_clone->instructions()) {
     // We need to assign a unique channel_id for the collective ops that are
     // unrolled within the while loop body or fusions containing collectives.
@@ -227,12 +227,12 @@ UnrollSingleIterationOfTrivialLoop(HloInstruction* while_op,
     ABSL_ASSIGN_OR_RETURN(std::optional<int64_t> scheduling_id,
                      GetSchedulingAnnotationGroupId(body_inst));
     if (scheduling_id.has_value()) {
-      if (!seen_scheduling_ids.contains(scheduling_id.value())) {
-        seen_scheduling_ids.insert(scheduling_id.value());
+      auto [it, inserted] = remapped_scheduling_ids.try_emplace(
+          *scheduling_id, next_scheduling_id);
+      if (inserted) {
         next_scheduling_id++;
       }
-      ABSL_RETURN_IF_ERROR(
-          SetSchedulingAnnotationGroupId(body_inst, next_scheduling_id));
+      ABSL_RETURN_IF_ERROR(SetSchedulingAnnotationGroupId(body_inst, it->second));
     }
 
     // Handle DynamicGte and DynamicTuple custom-calls created during unstacking
