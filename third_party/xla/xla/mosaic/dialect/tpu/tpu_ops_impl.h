@@ -28,6 +28,7 @@ limitations under the License.
 #include "absl/numeric/int128.h"
 #include "absl/strings/str_format.h"
 #include "absl/strings/str_join.h"
+#include "llvm/ADT/APFloat.h"
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLExtras.h"
@@ -1581,6 +1582,12 @@ struct OpVerifiers : private DialectBindings {
     if (acc_ty != res_ty) {
       return op.emitOpError("Conv acc and result have different types: ")
              << acc_ty << " vs " << res_ty;
+    }
+    if (auto float_ty = dyn_cast<FloatType>(lhs_ty.getElementType());
+        float_ty &&
+        !llvm::APFloat::semanticsHasZero(float_ty.getFloatSemantics())) {
+      return op.emitOpError("Expected lhs element type to support zero, got ")
+             << float_ty;
     }
 
     const auto dnums = op.getDimensionNumbers();

@@ -2926,6 +2926,47 @@ TEST_F(TpuOpsVerificationTest, ConvOpSpatialExtentOverflow) {
   EXPECT_OK(VerifyOp(make_conv(kMax, -kMax, 1, 1)));
 }
 
+TEST_F(TpuOpsVerificationTest, ConvOpRejectsZerolessLhsElementType) {
+  auto e8m0_ty = builder().getType<Float8E8M0FNUType>();
+  auto e8m0_lhs_ty = VectorType::get({1, 3, 128}, e8m0_ty);
+  Value e8m0_lhs = Create<arith::ConstantOp>(
+      e8m0_lhs_ty, SplatElementsAttr::get(
+                       e8m0_lhs_ty, builder().getFloatAttr(e8m0_ty, 1.0)));
+  Value rhs = ConstantF32Vector({2, 128, 128}, {1.0f});
+  Value acc = ConstantF32Vector({1, 2, 128}, {1.0f});
+  auto dnums = ConvDimensionNumbersAttr::get(
+      builder().getContext(),
+      /*input_batch_dimension=*/0, /*input_feature_dimension=*/2,
+      /*input_spatial_dimensions=*/{1},
+      /*kernel_input_feature_dimension=*/1,
+      /*kernel_output_feature_dimension=*/2,
+      /*kernel_spatial_dimensions=*/{0},
+      /*output_batch_dimension=*/0, /*output_feature_dimension=*/2,
+      /*output_spatial_dimensions=*/{1});
+  auto make_conv = [&](Value lhs) {
+    return Create<ConvOp>(acc.getType(), lhs, rhs, acc, dnums,
+                          /*window_strides=*/ArrayRef<int64_t>{1},
+                          /*padding=*/ArrayRef<int64_t>{0, 0},
+                          /*lhs_dilation=*/ArrayRef<int64_t>{1},
+                          /*rhs_dilation=*/ArrayRef<int64_t>{1},
+                          /*window_reversal=*/ArrayRef<bool>{false},
+                          /*feature_group_count=*/1, /*batch_group_count=*/1,
+                          /*precision=*/nullptr);
+  };
+  EXPECT_THAT(
+      VerifyOp(make_conv(e8m0_lhs)),
+      StatusIs(
+          _,
+          HasSubstr(
+              "Expected lhs element type to support zero, got 'f8E8M0FNU'")));
+
+  auto fp6_exmy_ty = Float8EXMYType::get(builder().getContext(),
+                                         builder().getType<Float6E3M2FNType>());
+  Value fp6_lhs = Create<BitcastOp>(VectorType::get({1, 3, 128}, fp6_exmy_ty),
+                                    ConstantI8Vector({1, 3, 128}, {0}));
+  EXPECT_OK(VerifyOp(make_conv(fp6_lhs)));
+}
+
 TEST_F(TpuOpsVerificationTest, AnnotateOpVerification) {
   Value vmem_ref = AllocaI32({8, 128}, MemorySpace::kVmem);
   Value smem_ref = AllocaI32({8, 128}, MemorySpace::kSmem);
