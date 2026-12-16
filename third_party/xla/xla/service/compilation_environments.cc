@@ -154,9 +154,13 @@ CompilationEnvironments::CreateFromProto(
         return absl::AlreadyExistsError(absl::StrCat(
             "Replacing unknown CompilationEnvironment of type ", fullname));
       }
-      LOG(WARNING) << "Preserving unknown CompilationEnvironment message type "
-                      "as opaque bytes: "
-                   << fullname;
+      // Expected whenever a PJRT plugin returns environments that this binary
+      // does not link. It can occur on every compilation, so log only once per
+      // process to avoid spamming.
+      LOG_FIRST_N(WARNING, 1)
+          << "Preserving unknown CompilationEnvironment message type "
+             "as opaque bytes: "
+          << fullname;
       continue;
     }
 
