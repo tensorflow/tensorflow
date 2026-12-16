@@ -2131,20 +2131,6 @@ cc_library(
 )
 
 cc_library(
-    name = "stream_executor_executable",
-    hdrs = ["stream_executor_executable.h"],
-    visibility = internal_visibility([":friends"]),
-    deps = ["//xla/pjrt/se:stream_executor_executable"],
-    alwayslink = 1,
-)
-
-alias(
-    name = "stream_executor_executable_proto_cc",
-    actual = "//xla/pjrt/se:stream_executor_executable_proto_cc",
-    visibility = ["//visibility:public"],
-)
-
-cc_library(
     name = "pjrt_compiler_variant",
     srcs = ["pjrt_compiler_variant.cc"],
     hdrs = ["pjrt_compiler_variant.h"],

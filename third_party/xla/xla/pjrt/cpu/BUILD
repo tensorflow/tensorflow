@@ -100,11 +100,6 @@ xla_cc_test(
     ],
 )
 
-alias(
-    name = "tracked_cpu_device_buffer_test",
-    actual = ":cpu_device_memory_test",
-)
-
 cc_library(
     name = "abstract_cpu_buffer",
     srcs = [

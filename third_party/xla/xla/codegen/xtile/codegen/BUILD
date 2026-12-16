@@ -145,11 +145,6 @@ cc_library(
     ],
 )
 
-alias(
-    name = "experimental_fusion_emitter",
-    actual = ":fusion_emitter",
-)
-
 cc_library(
     name = "peer_ops_emitter",
     srcs = ["peer_ops_emitter.cc"],

@@ -87,8 +87,3 @@ xla_cc_binary(
         "@tsl//tsl/platform:platform_port",
     ],
 )
-
-alias(
-    name = "hlo_to_tiled_hlo",
-    actual = ":fusion_to_tiled_hlo",
-)
