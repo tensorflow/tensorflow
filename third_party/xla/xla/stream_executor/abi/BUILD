@@ -126,18 +126,6 @@ xla_cc_test(
 )
 
 cc_library(
-    name = "mock_runtime_abi_version_resolver",
-    testonly = True,
-    hdrs = ["mock_runtime_abi_version_resolver.h"],
-    deps = [
-        ":runtime_abi_version",
-        ":runtime_abi_version_resolver",
-        "@com_google_absl//absl/status:statusor",
-        "@com_google_googletest//:gtest_for_library",
-    ],
-)
-
-cc_library(
     name = "mock_runtime_abi_version",
     testonly = True,
     hdrs = ["mock_runtime_abi_version.h"],

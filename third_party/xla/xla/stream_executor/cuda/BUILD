@@ -2658,29 +2658,6 @@ xla_cc_test(
 )
 
 cc_library(
-    name = "driver_compilation",
-    srcs = ["driver_compilation.cc"],
-    hdrs = ["driver_compilation.h"],
-    tags = [
-        "cuda-only",
-        "gpu",
-    ],
-    deps = [
-        ":cuda_status",
-        "//xla/stream_executor:activate_context",
-        "//xla/stream_executor:device_description",
-        "//xla/stream_executor:stream_executor_h",
-        "@com_google_absl//absl/base",
-        "@com_google_absl//absl/log",
-        "@com_google_absl//absl/status:status_macros",
-        "@com_google_absl//absl/status:statusor",
-        "@com_google_absl//absl/types:span",
-        "@local_config_cuda//cuda:cuda_headers",
-        "@tsl//tsl/platform:errors",
-    ],
-)
-
-cc_library(
     name = "compilation_options",
     hdrs = ["compilation_options.h"],
     visibility = internal_visibility([
@@ -2950,43 +2927,6 @@ xla_cc_test(
         "@com_google_googletest//:gtest_main",
         "@tsl//tsl/platform:statusor",
         "@tsl//tsl/platform:test",
-    ],
-)
-
-cc_library(
-    name = "caching_compilation_provider",
-    srcs = ["caching_compilation_provider.cc"],
-    hdrs = ["caching_compilation_provider.h"],
-    deps = [
-        ":compilation_options",
-        ":compilation_provider",
-        ":cuda_compute_capability",
-        "//xla/stream_executor:device_description",
-        "//xla/tsl/platform:statusor",
-        "@com_google_absl//absl/base:core_headers",
-        "@com_google_absl//absl/container:node_hash_map",
-        "@com_google_absl//absl/status",
-        "@com_google_absl//absl/status:status_macros",
-        "@com_google_absl//absl/status:statusor",
-        "@com_google_absl//absl/strings",
-        "@com_google_absl//absl/synchronization",
-        "@com_google_absl//absl/types:span",
-    ],
-)
-
-xla_cc_test(
-    name = "caching_compilation_provider_test",
-    srcs = ["caching_compilation_provider_test.cc"],
-    deps = [
-        ":caching_compilation_provider",
-        ":compilation_options",
-        ":compilation_provider",
-        ":cuda_compute_capability",
-        ":mock_compilation_provider",
-        "//xla/tsl/platform:env",
-        "@com_google_absl//absl/status:status_matchers",
-        "@com_google_absl//absl/synchronization",
-        "@com_google_googletest//:gtest_main",
     ],
 )
 
