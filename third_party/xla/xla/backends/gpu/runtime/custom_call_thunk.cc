@@ -418,6 +418,11 @@ InvokeContext CustomCallThunk::BuildInvokeContext(
     }
   }
 
+  const auto* device_placement =
+      collective_params && collective_params->device_placement
+          ? &*collective_params->device_placement
+          : nullptr;
+
   // `called_computation_` is forwarded to the FFI handler both for direct
   // ExecuteOnStream and for TracedCommand::Record (which traces ExecuteOnStream
   // onto a command-buffer trace stream). The old CustomCallCmd path hard-coded
@@ -439,7 +444,9 @@ InvokeContext CustomCallThunk::BuildInvokeContext(
                                   initialize_state},
       called_computation_,
       execution_context,
-      custom_options};
+      custom_options,
+      /*extension_start=*/nullptr,
+      device_placement};
 }
 
 absl::Status CustomCallThunk::ExecuteFfiHandler(

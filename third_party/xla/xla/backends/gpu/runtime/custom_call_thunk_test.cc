@@ -41,6 +41,7 @@ limitations under the License.
 #include "xla/backends/gpu/runtime/command.h"
 #include "xla/backends/gpu/runtime/command_buffer_requests.h"
 #include "xla/backends/gpu/runtime/command_state.h"
+#include "xla/backends/gpu/runtime/gpu_executable_run_options.h"
 #include "xla/backends/gpu/runtime/thunk.h"
 #include "xla/backends/gpu/runtime/thunk.pb.h"
 #include "xla/backends/gpu/runtime/thunk_test_utils.h"
@@ -61,11 +62,13 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/runtime/device_id.h"
 #include "xla/service/buffer_allocation.h"
+#include "xla/service/device_assignment.h"
 #include "xla/service/hlo_module_config.h"
 #include "xla/service/platform_util.h"
 #include "xla/service/service_executable_run_options.h"
 #include "xla/service/shaped_slice.h"
 #include "xla/shape_util.h"
+#include "xla/stream_executor/command_buffer.h"
 #include "xla/stream_executor/device_address.h"
 #include "xla/stream_executor/device_description.h"
 #include "xla/stream_executor/gpu/gpu_test_kernels_fatbin.h"
@@ -308,6 +311,91 @@ TEST(CustomCallThunkTest, CustomCallWithOwnedHandlers) {
   EXPECT_EQ(initialize_calls, 1);
   EXPECT_EQ(instantiate_calls, 1);
   EXPECT_EQ(prepare_calls, 1);
+  EXPECT_EQ(execute_calls, 1);
+}
+
+TEST(CustomCallThunkTest, ForwardsLogicalDeviceInfoToAllRuntimeStages) {
+  ASSERT_OK_AND_ASSIGN(se::StreamExecutor * executor, GpuExecutor());
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<se::Stream> stream,
+                       executor->CreateStream());
+
+  int prepare_calls = 0;
+  int initialize_calls = 0;
+  int execute_calls = 0;
+  int record_calls = 0;
+  auto check_device_info = [](int& calls) {
+    return [&calls](ffi::LogicalDeviceInfo info) {
+      ++calls;
+      EXPECT_EQ(info.replica_id, 1);
+      EXPECT_EQ(info.partition_id, 2);
+      EXPECT_EQ(info.replica_count, 2);
+      EXPECT_EQ(info.partition_count, 3);
+      return absl::OkStatus();
+    };
+  };
+  CustomCallThunk::OwnedHandlerBundle bundle;
+  bundle.prepare = ffi::Ffi::BindPrepare().Ctx<ffi::LogicalDeviceInfo>().To(
+      check_device_info(prepare_calls));
+  bundle.initialize =
+      ffi::Ffi::BindInitialize().Ctx<ffi::LogicalDeviceInfo>().To(
+          check_device_info(initialize_calls));
+  bundle.execute = ffi::Ffi::BindExecute().Ctx<ffi::LogicalDeviceInfo>().To(
+      check_device_info(execute_calls));
+  bundle.record = ffi::Ffi::BindRecord().Ctx<ffi::LogicalDeviceInfo>().To(
+      check_device_info(record_calls));
+  ASSERT_OK_AND_ASSIGN(
+      auto thunk,
+      CustomCallThunk::Create(
+          Thunk::ThunkInfo(), "logical_device_info", std::move(bundle),
+          /*operands=*/{}, /*results=*/{}, /*attributes=*/{},
+          /*called_computation=*/nullptr, se::GpuComputeCapability()));
+
+  DeviceAssignment assignment(/*replica_count=*/2, /*computation_count=*/3);
+  assignment(0, 0) = 9;
+  assignment(0, 1) = 4;
+  assignment(0, 2) = 8;
+  assignment(1, 0) = 3;
+  assignment(1, 1) = 6;
+  assignment(1, 2) = 7;
+  GpuExecutableRunOptions gpu_options;
+  gpu_options.set_gpu_global_device_ids(GpuExecutableRunOptions::DeviceIdMap{
+      {LocalDeviceId(executor->device_ordinal()), GlobalDeviceId(7)}});
+  ServiceExecutableRunOptions run_options;
+  run_options.mutable_run_options()->set_stream(stream.get());
+  run_options.mutable_run_options()->set_device_assignment(&assignment);
+  run_options.mutable_run_options()->set_gpu_executable_run_options(
+      &gpu_options);
+  ASSERT_OK_AND_ASSIGN(
+      CollectiveParams collective_params,
+      CollectiveParams::Create(run_options, /*async_streams=*/{},
+                               LocalDeviceId(executor->device_ordinal())));
+
+  se::StreamExecutorAddressAllocator allocator(executor);
+  BufferAllocations buffer_allocations({}, executor->device_ordinal(),
+                                       &allocator);
+  TestThunkParams thunk_params(executor, &buffer_allocations, stream.get());
+  thunk_params.WithRunOptions(&run_options)
+      .WithCommandBufferTraceStream(stream.get())
+      .WithCollectiveParams(&collective_params);
+  ASSERT_OK(thunk->Prepare(thunk_params.PrepareParams()));
+  EXPECT_EQ(prepare_calls, 1);
+
+  ASSERT_OK(thunk->Initialize(thunk_params.InitializeParams()));
+  EXPECT_EQ(initialize_calls, 1);
+
+  Thunk::ExecuteParams execute_params = thunk_params.ExecuteParams();
+  ASSERT_OK(thunk->ExecuteOnStream(execute_params));
+  EXPECT_EQ(execute_calls, 1);
+
+  CommandStateManager state;
+  Command::RecordParams record_params = {state};
+  ASSERT_OK_AND_ASSIGN(
+      auto command_buffer,
+      executor->CreateCommandBuffer(se::CommandBuffer::Mode::kPrimary));
+  ASSERT_OK(thunk->Record(execute_params, record_params,
+                          Command::RecordCreate{/*dependencies=*/{}},
+                          command_buffer.get()));
+  EXPECT_EQ(record_calls, 1);
   EXPECT_EQ(execute_calls, 1);
 }
 

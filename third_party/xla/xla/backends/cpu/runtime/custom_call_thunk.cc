@@ -347,6 +347,10 @@ tsl::AsyncValueRef<Thunk::ExecuteEvent> CustomCallThunk::CallTypedFFI(
 
   // Forward ExecutableRunOptions to the FFI handlers via the call options.
   CustomCallExecuteParams* custom_call_params = params.custom_call_params;
+  const auto* device_placement =
+      params.collective_params && params.collective_params->device_placement
+          ? &*params.collective_params->device_placement
+          : nullptr;
   ffi::InvokeContext invoke_context = {
       custom_call_params->run_id,
       custom_call_params->device_ordinal,
@@ -354,7 +358,9 @@ tsl::AsyncValueRef<Thunk::ExecuteEvent> CustomCallThunk::CallTypedFFI(
       ffi::InvokeContext::StateContext{execution_state_.get()},
       /*called_computation=*/nullptr,
       custom_call_params->ffi_execution_context,
-      params.custom_options};
+      params.custom_options,
+      /*extension_start=*/nullptr,
+      device_placement};
 
   ffi::HandlerRegistration& handler = std::get<1>(target_);
   auto future = ffi::InvokeAsync(ffi::GetXlaFfiApi(), handler.bundle.execute,

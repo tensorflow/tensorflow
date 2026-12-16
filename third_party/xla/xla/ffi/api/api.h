@@ -1849,6 +1849,59 @@ struct HasExtensionSupport<
 }  // namespace internal
 
 //===----------------------------------------------------------------------===//
+// Logical device information
+//===----------------------------------------------------------------------===//
+
+// Logical coordinates and dimensions in the executable's device assignment,
+// independent of communicator groups and physical device topology.
+//
+// Without a device assignment, binding .Ctx<LogicalDeviceInfo>() fails before
+// the handler runs. Bind .Ctx() and call ctx.get<LogicalDeviceInfo>() when the
+// handler can proceed without placement.
+//
+// Changing the device assignment alone does not trigger a GPU command buffer
+// update or stream retrace. Values embedded during Record or stream capture
+// are reused on replay until the command is re-recorded or evicted.
+struct LogicalDeviceInfo {
+  int32_t replica_id;
+  int32_t partition_id;
+  int32_t replica_count;
+  int32_t partition_count;
+};
+
+template <>
+struct internal::IsStageCompatibleCtx<LogicalDeviceInfo,
+                                      ExecutionStage::kInstantiate>
+    : std::false_type {};
+
+template <>
+struct CtxDecoding<LogicalDeviceInfo> {
+  using Type = LogicalDeviceInfo;
+
+  static std::optional<Type> Decode(const XLA_FFI_Api* api,
+                                    XLA_FFI_InvokeContext* ctx,
+                                    DiagnosticEngine& diagnostic) {
+    if (api->struct_size <
+            XLA_FFI_STRUCT_SIZE(XLA_FFI_Api, XLA_FFI_LogicalDeviceInfo_Get) ||
+        api->XLA_FFI_LogicalDeviceInfo_Get == nullptr) {
+      return diagnostic.Emit(
+          "Logical device information is not supported by this FFI API");
+    }
+    XLA_FFI_LogicalDeviceInfo_Get_Args args = {};
+    args.struct_size = XLA_FFI_LogicalDeviceInfo_Get_Args_STRUCT_SIZE;
+    args.ctx = ctx;
+    if (XLA_FFI_Error* error = api->XLA_FFI_LogicalDeviceInfo_Get(&args)) {
+      diagnostic.Emit("Failed to get logical device information: ")
+          << internal::GetErrorMessage(api, error);
+      internal::DestroyError(api, error);
+      return std::nullopt;
+    }
+    return LogicalDeviceInfo{args.replica_id, args.partition_id,
+                             args.replica_count, args.partition_count};
+  }
+};
+
+//===----------------------------------------------------------------------===//
 // Decoding for Extensions
 //===----------------------------------------------------------------------===//
 
@@ -2938,9 +2991,9 @@ auto DictionaryDecoder(Members... m) {
 // TODO(ezhulenev): Add a callback so that end users can log registration error
 // to appropriate logging destination, e.g. LOG(FATAL) for duplicate internal
 // FFI handlers.
-#define XLA_FFI_REGISTER_HANDLER(API, NAME, PLATFORM, FUNC, ...)    \
-  XLA_FFI_REGISTER_HANDLER_(API, NAME, PLATFORM, FUNC, __COUNTER__, \
-                            ##__VA_ARGS__)
+#define XLA_FFI_REGISTER_HANDLER(API, NAME, PLATFORM, FUNC, ...) \
+  XLA_FFI_REGISTER_HANDLER_(API, NAME, PLATFORM, FUNC,           \
+                            __COUNTER__, ##__VA_ARGS__)
 #define XLA_FFI_REGISTER_HANDLER_(API, NAME, PLATFORM, FUNC, N, ...) \
   XLA_FFI_REGISTER_HANDLER__(API, NAME, PLATFORM, FUNC, N, ##__VA_ARGS__)
 #define XLA_FFI_REGISTER_HANDLER__(API, NAME, PLATFORM, FUNC, N, ...)       \
