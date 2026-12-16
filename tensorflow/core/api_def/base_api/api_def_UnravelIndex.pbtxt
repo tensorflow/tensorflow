@@ -18,7 +18,8 @@ END
     name: "output"
     description: <<END
 A 2-D (or 1-D if indices is 0-D) integer tensor containing the coordinates,
-with shape `[len(dims), len(indices)]` (or `[len(dims)]` if `indices` is 0-D).
+with shape `[dims.shape[0], indices.shape[0]]` (or `[dims.shape[0]]` if
+`indices` is 0-D).
 END
   }
   summary: "Converts an array of flat indices into a tensor of coordinate arrays."
