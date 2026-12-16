@@ -1435,6 +1435,112 @@ TEST(QuantizedBatchMatMulOpTest, Int8ToFloat32BroadcastRhsUnitBatch) {
               ElementsAreArray(ArrayFloatNear(expected, 1e-5f)));
 }
 
+TEST(QuantizedBatchMatMulOpTest, Int8ToFloat32DynamicRhsUpdatesAcrossInvokes) {
+  const float lhs_scale = 0.25f;
+  const int32_t lhs_zp = -3;
+  const float rhs_scale = 0.5f;
+  const int32_t rhs_zp = 2;
+
+  for (bool adj_y : {false, true}) {
+    // Batched QK^T-like shape: LHS [2, 2, 3], RHS [2, 3, 2] (!adj_y) or
+    // [2, 2, 3] (adj_y), output [2, 2, 2].
+    const std::vector<int> rhs_shape =
+        adj_y ? std::vector<int>{2, 2, 3} : std::vector<int>{2, 3, 2};
+    QuantizedBatchMatMulOpModel m(
+        /*lhs=*/{TensorType_INT8, {2, 2, 3}, 0, 0, lhs_scale, lhs_zp},
+        /*rhs=*/{TensorType_INT8, rhs_shape, 0, 0, rhs_scale, rhs_zp},
+        /*output=*/{TensorType_FLOAT32}, /*adj_x=*/false, /*adj_y=*/adj_y);
+
+    const std::vector<int8_t> lhs_q = {1, -5, 7, -3, 0, 9, 4, -2, 6, -1, 3, -4};
+    const std::vector<std::vector<int8_t>> rhs_batches = {
+        {2, -2, 6, 0, -4, 4, 2, -6, 10, 2, -2, 8},
+        {-7, 5, -1, 9, 3, -3, 6, 1, -8, 4, 0, -5},
+    };
+    m.PopulateTensor<int8_t>(m.lhs(), lhs_q);
+
+    for (const auto& rhs_q : rhs_batches) {
+      m.PopulateTensor<int8_t>(m.rhs(), rhs_q);
+      ASSERT_EQ(m.Invoke(), kTfLiteOk);
+
+      std::vector<float> expected;
+      for (int b = 0; b < 2; ++b) {
+        for (int row = 0; row < 2; ++row) {
+          for (int col = 0; col < 2; ++col) {
+            double acc = 0.0;
+            for (int k = 0; k < 3; ++k) {
+              const double x =
+                  lhs_scale *
+                  (static_cast<int32_t>(lhs_q[(b * 2 + row) * 3 + k]) - lhs_zp);
+              const int rhs_idx =
+                  adj_y ? (b * 2 + col) * 3 + k : (b * 3 + k) * 2 + col;
+              const double w =
+                  rhs_scale * (static_cast<int32_t>(rhs_q[rhs_idx]) - rhs_zp);
+              acc += x * w;
+            }
+            expected.push_back(static_cast<float>(acc));
+          }
+        }
+      }
+      EXPECT_THAT(m.GetOutput<float>(),
+                  ElementsAreArray(ArrayFloatNear(expected, 1e-5f)));
+    }
+  }
+}
+
+TEST(QuantizedBatchMatMulOpTest, Int8ToFloat16DynamicRhsUpdatesAcrossInvokes) {
+  const float lhs_scale = 0.25f;
+  const int32_t lhs_zp = -3;
+  const float rhs_scale = 0.5f;
+  const int32_t rhs_zp = 2;
+
+  for (bool adj_y : {false, true}) {
+    const std::vector<int> rhs_shape =
+        adj_y ? std::vector<int>{2, 2, 3} : std::vector<int>{2, 3, 2};
+    QuantizedBatchMatMulOpModel m(
+        /*lhs=*/{TensorType_INT8, {2, 2, 3}, 0, 0, lhs_scale, lhs_zp},
+        /*rhs=*/{TensorType_INT8, rhs_shape, 0, 0, rhs_scale, rhs_zp},
+        /*output=*/{TensorType_FLOAT16}, /*adj_x=*/false, /*adj_y=*/adj_y);
+
+    const std::vector<int8_t> lhs_q = {1, -5, 7, -3, 0, 9, 4, -2, 6, -1, 3, -4};
+    const std::vector<std::vector<int8_t>> rhs_batches = {
+        {2, -2, 6, 0, -4, 4, 2, -6, 10, 2, -2, 8},
+        {-7, 5, -1, 9, 3, -3, 6, 1, -8, 4, 0, -5},
+    };
+    m.PopulateTensor<int8_t>(m.lhs(), lhs_q);
+
+    for (const auto& rhs_q : rhs_batches) {
+      m.PopulateTensor<int8_t>(m.rhs(), rhs_q);
+      ASSERT_EQ(m.Invoke(), kTfLiteOk);
+
+      std::vector<float> expected;
+      for (int b = 0; b < 2; ++b) {
+        for (int row = 0; row < 2; ++row) {
+          for (int col = 0; col < 2; ++col) {
+            double acc = 0.0;
+            for (int k = 0; k < 3; ++k) {
+              const double x =
+                  lhs_scale *
+                  (static_cast<int32_t>(lhs_q[(b * 2 + row) * 3 + k]) - lhs_zp);
+              const int rhs_idx =
+                  adj_y ? (b * 2 + col) * 3 + k : (b * 3 + k) * 2 + col;
+              const double w =
+                  rhs_scale * (static_cast<int32_t>(rhs_q[rhs_idx]) - rhs_zp);
+              acc += x * w;
+            }
+            expected.push_back(
+                static_cast<float>(half(static_cast<float>(acc))));
+          }
+        }
+      }
+      std::vector<float> actual;
+      for (half v : m.GetOutput<half>()) {
+        actual.push_back(static_cast<float>(v));
+      }
+      EXPECT_THAT(actual, ElementsAreArray(ArrayFloatNear(expected, 1e-3f)));
+    }
+  }
+}
+
 TEST(QuantizedBatchMatMulOpTest, Int8ToInt32RawAccumulationUnchanged) {
   // Regression test: int8 -> int32 output keeps raw EvalInt8Int32 semantics
   // (ignoring input scales).
