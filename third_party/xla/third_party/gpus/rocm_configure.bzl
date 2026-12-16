@@ -449,6 +449,52 @@ def _setup_rocm_distro_dir(repository_ctx):
     repository_ctx.report_progress("Downloading hermetic ROCm distribution: {}".format(rocm_distro_version))
     return _setup_rocm_distro_dir_impl(repository_ctx, rocm_redist[rocm_distro_version])
 
+def _parse_clang_version(version_name):
+    """Returns a comparable key for numeric-aware sorting of clang versions."""
+    return [
+        (1, int(part), "") if part.isdigit() else (0, 0, part)
+        for part in version_name.split(".")
+    ]
+
+def _hipcc_resource_include_dirs(repository_ctx, rocm_toolkit_path):
+    """Returns builtin include directories for the distribution's clang.
+
+    hipcc compiles device code with them, so the crosstool has to declare them
+    as builtin includes when present. Their directory is named after the clang
+    version.
+    """
+    rocm_toolkit_rel = _remove_root_dir(rocm_toolkit_path, "rocm")
+    for clang_rel_dir in ("lib/llvm/lib/clang", "llvm/lib/clang"):
+        clang_dir = repository_ctx.path("{}/{}".format(rocm_toolkit_path, clang_rel_dir))
+        if not clang_dir.exists or not clang_dir.is_dir:
+            continue
+        candidates = []
+        for entry in clang_dir.readdir():
+            if not entry.is_dir:
+                continue
+            include_dir = entry.get_child("include")
+            if include_dir.exists and include_dir.is_dir:
+                candidates.append(include_dir)
+        if candidates:
+            include_dir = sorted(
+                candidates,
+                key = lambda path: _parse_clang_version(path.dirname.basename),
+            )[-1]
+            version = include_dir.dirname.basename
+            include_dirs = [
+                "%package(@local_config_rocm//rocm)%/{}/{}/{}/include".format(
+                    rocm_toolkit_rel,
+                    clang_rel_dir,
+                    version,
+                ),
+                str(include_dir),
+                # A dependency file can name the headers by the resolved path of
+                # a distribution that is symlinked into the repository.
+                str(include_dir.realpath),
+            ]
+            return list({d: None for d in include_dirs}.keys())
+    return []
+
 def _create_local_rocm_repository(repository_ctx):
     """Creates the repository containing files set up to build with ROCm."""
 
@@ -499,10 +545,15 @@ def _create_local_rocm_repository(repository_ctx):
     )
 
     # Only expand template variables in the BUILD file
+    hipcc_resource_include_dirs = _hipcc_resource_include_dirs(
+        repository_ctx,
+        rocm_config.rocm_toolkit_path,
+    )
     repository_ctx.template(
         "crosstool/BUILD",
         tpl_paths["crosstool:BUILD.rocm"],
         {
+            "%{hipcc_resource_include_dirs}": str(hipcc_resource_include_dirs),
             "%{host_compiler_prefix}": get_host_environ(
                 repository_ctx,
                 _GCC_HOST_COMPILER_PREFIX,

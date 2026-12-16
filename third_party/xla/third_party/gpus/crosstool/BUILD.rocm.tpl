@@ -80,7 +80,7 @@ cc_toolchain_config(
     coverage_link_flags = ["--coverage"],
     cpu = "local",
     # Include directories detected from local clang + ROCm includes
-    cxx_builtin_include_directories = _LOCAL_CLANG.include_directories,
+    cxx_builtin_include_directories = _LOCAL_CLANG.include_directories + %{hipcc_resource_include_dirs},
     cxx_flags = ["-std=c++17"],
     dbg_compile_flags = ["-g"],
     host_compiler_path = "clang/bin/crosstool_wrapper_driver_is_not_gcc",
