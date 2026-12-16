@@ -1365,10 +1365,10 @@ HloModule module
 ENTRY entry_computation {
   lhs = f8e4m3fn[64,128] parameter(0)
   rhs = f8e4m3fn[128,64] parameter(1)
-  lhs_scale = f8e8m0fnu[4000000000,4000000000] parameter(2)
+  lhs_scale = f8e8m0fnu[0,4000000000,4000000000] parameter(2)
   ROOT dot = bf16[64,64] dot-general(lhs, rhs, lhs_scale),
     lhs_contracting_dims={1}, rhs_contracting_dims={0},
-    block_scaling_config={lhs={scale_idx=2 block_sizes=1x32 scale_subdimensions={{0,1},{}}}}
+    block_scaling_config={lhs={scale_idx=2 block_sizes=1x32 scale_subdimensions={{1,2},{0}}}}
 })"));
   EXPECT_THAT(verifier().Run(module.get()).status(),
               StatusIs(absl::StatusCode::kInvalidArgument,
