@@ -93,6 +93,7 @@ limitations under the License.
 #include "xla/pjrt/staging_buffer.h"
 #include "xla/pjrt/strided_gather.h"
 #include "xla/pjrt/swap_raw_buffer.h"
+#include "xla/pjrt/thread_pool_async_work_runner.h"
 #include "xla/pjrt/tiled_linearizer.h"
 #include "xla/pjrt/transpose.h"
 #include "xla/pjrt/undonatable_common_pjrt_buffer.h"
@@ -106,12 +107,16 @@ limitations under the License.
 #include "xla/tsl/concurrency/async_value.h"
 #include "xla/tsl/concurrency/async_value_ref.h"
 #include "xla/tsl/concurrency/ref_count.h"
+#include "xla/tsl/platform/env.h"
 #include "xla/tsl/platform/errors.h"
 #include "xla/tsl/platform/statusor.h"
 #include "xla/util.h"
 #include "xla/xla.pb.h"
 #include "xla/xla_data.pb.h"
 #include "tsl/platform/context.h"
+#include "tsl/platform/cpu_info.h"
+#include "tsl/platform/denormal.h"
+#include "tsl/platform/numa.h"
 #include "tsl/profiler/lib/connected_traceme.h"
 #include "tsl/profiler/lib/context_types.h"
 #include "tsl/profiler/lib/scoped_memory_debug_annotation.h"
@@ -119,6 +124,28 @@ limitations under the License.
 
 namespace xla {
 namespace {
+
+// Wraps an AsyncWorkRunner so tasks run with denormal flushing disabled.
+// tsl::thread::ThreadPool enables ScopedFlushDenormal (FTZ+DAZ), which loses
+// subnormal low terms during F64 <-> EF57 conversions.
+// TODO(phawkins): Add support for non-FTZ semantics to tsl::thread::ThreadPool
+// and remove this wrapper.
+class DontFlushDenormalAsyncWorkRunner final : public AsyncWorkRunner {
+ public:
+  explicit DontFlushDenormalAsyncWorkRunner(
+      std::unique_ptr<AsyncWorkRunner> runner)
+      : runner_(std::move(runner)) {}
+
+  void Execute(Task task) override {
+    runner_->Execute([task = std::move(task)]() mutable {
+      tsl::port::ScopedDontFlushDenormal dont_flush;
+      std::move(task)();
+    });
+  }
+
+ private:
+  std::unique_ptr<AsyncWorkRunner> runner_;
+};
 
 class CommonHostMemoryForDeviceManager : public PjRtHostMemoryForDeviceManager {
  public:
@@ -225,12 +252,12 @@ class PipelinedChunkedTransfer {
   using HostPtr = std::variant<const void*, void*>;
 
   PipelinedChunkedTransfer(
-      CommonPjRtClient* client, std::shared_ptr<TransposePlan> plan,
+      AsyncWorkRunner* runner, std::shared_ptr<TransposePlan> plan,
       HostPtr host_ptr, int total_chunks, int num_stages, size_t slot_bytes,
       uint64_t context_id, tsl::AsyncValueRef<PjRtStagingBuffer> staging_buf,
       PjRtRawBufferRef raw_buffer, PjRtDeviceEventPromiseRef dma_promise,
       absl::AnyInvocable<void(const absl::Status&) &&> on_host_done)
-      : client_(client),
+      : runner_(runner),
         plan_(std::move(plan)),
         host_ptr_(host_ptr),
         total_chunks_(total_chunks),
@@ -338,8 +365,7 @@ class PipelinedChunkedTransfer {
 
   void IssueChunk(std::shared_ptr<PipelinedChunkedTransfer> self, int chunk_id,
                   uint8_t* slot) {
-    client_->async_work_runner()->Execute([this, self = std::move(self),
-                                           chunk_id, slot]() mutable {
+    runner_->Execute([this, self = std::move(self), chunk_id, slot]() mutable {
       tsl::WithContext wc(context_);
       const size_t bytes = DeviceChunkSizeBytes(*plan_, is_h2d_, chunk_id);
       tsl::profiler::TraceMeConsumer traceme(
@@ -420,7 +446,7 @@ class PipelinedChunkedTransfer {
           return CompleteStage2Chunk(std::move(self), slot, absl::OkStatus());
         }
         CompleteStage1Chunk();
-        client_->async_work_runner()->Execute(
+        runner_->Execute(
             [this, self = std::move(self), chunk_id, slot, bytes]() mutable {
               tsl::WithContext wc(context_);
               tsl::profiler::TraceMeConsumer traceme(
@@ -439,7 +465,7 @@ class PipelinedChunkedTransfer {
     });
   }
 
-  CommonPjRtClient* const client_;
+  AsyncWorkRunner* const runner_;
   const std::shared_ptr<TransposePlan> plan_;
   const HostPtr host_ptr_;
   const int total_chunks_;
@@ -505,17 +531,19 @@ void RunPipelinedChunkedTransfer(
     }
   }
 
+  AsyncWorkRunner* runner =
+      client->GetLinearizeWorkRunner(raw_buffer->memory_space());
   tsl::RCReference<tsl::AsyncValue> staging_ready = staging.CopyRCRef();
-  client->async_work_runner()->ExecuteWhenReady(
+  runner->ExecuteWhenReady(
       {std::move(staging_ready)},
-      [client, plan = std::move(plan), host_ptr, total_chunks, num_stages,
+      [runner, plan = std::move(plan), host_ptr, total_chunks, num_stages,
        slot_bytes, context_id, staging = std::move(staging),
        raw_buffer = std::move(raw_buffer), dma_promise = std::move(dma_promise),
        on_host_done = std::move(on_host_done)]() mutable {
         absl::StatusOr<tsl::AsyncValueRef<PjRtStagingBuffer>> staging_buf =
             std::move(staging).Allocate();
         auto transfer = std::make_shared<PipelinedChunkedTransfer>(
-            client, std::move(plan), host_ptr, total_chunks, num_stages,
+            runner, std::move(plan), host_ptr, total_chunks, num_stages,
             slot_bytes, context_id,
             staging_buf.ok()
                 ? *std::move(staging_buf)
@@ -710,8 +738,9 @@ static void DelinearizeWhenReady(
       staging_buffer.reset();
       promise.Set(status);
     };
-    if (client->async_work_runner() != nullptr) {
-      client->async_work_runner()->Execute(std::move(run_delinearize));
+    AsyncWorkRunner* runner = client->GetLinearizeWorkRunner(memory_space);
+    if (runner != nullptr) {
+      runner->Execute(std::move(run_delinearize));
     } else {
       run_delinearize();
     }
@@ -823,6 +852,18 @@ std::shared_ptr<TransposePlan> CommonPjRtClient::CreateChunkedTransposePlan(
   return TiledLinearizer::CreateChunkedTransposePlan(
       is_h2d, host_shape, host_byte_strides, device_shape,
       chunked_transfer_target_bytes_, offset_alignment, size_alignment);
+}
+
+AsyncWorkRunner* CommonPjRtClient::GetLinearizeWorkRunner(
+    const PjRtMemorySpace* memory_space) const {
+  const int numa_node =
+      raw_client_->GetNumaNode(memory_space->devices()[0]->local_device_id());
+  if (numa_node >= 0 &&
+      static_cast<size_t>(numa_node) < linearize_work_runners_.size()) {
+    DCHECK(linearize_work_runners_[numa_node] != nullptr);
+    return linearize_work_runners_[numa_node].get();
+  }
+  return async_work_runner();
 }
 
 absl::Status CommonPjRtClient::Linearize(
@@ -1602,20 +1643,28 @@ absl::StatusOr<PjRtDeviceEventRef> CommonPjRtClient::LinearizeIntoImpl(
                 HostBufferSemantics::kImmutableOnlyDuringCall,
             device_shape, byte_strides.value_or(absl::Span<const int64_t>()),
             raw_buffer));
+    // Linearize tiny transfers inline in the caller when staging credit is
+    // immediately available, avoiding thread-pool handoff overhead.
+    constexpr int64_t kMaxInlineLinearizeBytes = 64 * 1024;
     // TODO(parkers): IsCpuId because the linearization pool shares with the
     // execute pool on cpu, so we have potential deadlocks.
     if (host_buffer_semantics ==
             HostBufferSemantics::kImmutableOnlyDuringCall ||
         IsCpuId(platform_id()) ||
-        memory_space->kind_id() == UnpinnedHostMemorySpace::kKindId) {
+        memory_space->kind_id() == UnpinnedHostMemorySpace::kKindId ||
+        (reservation.IsAvailable() &&
+         raw_buffer->GetOnDeviceSizeInBytes() <= kMaxInlineLinearizeBytes)) {
       if (!reservation.IsAvailable()) {
         tsl::BlockUntilReady(reservation.GetAsyncValue());
       }
       ABSL_ASSIGN_OR_RETURN(linearized, std::move(reservation).Allocate());
-      ABSL_RETURN_IF_ERROR(
-          Linearize(linearized->data(), data,
-                    byte_strides.value_or(absl::Span<const int64_t>()),
-                    device_shape, dynamic_sizes, memory_space));
+      {
+        tsl::port::ScopedDontFlushDenormal dont_flush;
+        ABSL_RETURN_IF_ERROR(
+            Linearize(linearized->data(), data,
+                      byte_strides.value_or(absl::Span<const int64_t>()),
+                      device_shape, dynamic_sizes, memory_space));
+      }
       if (on_done_with_host_buffer) {
         std::move(on_done_with_host_buffer)();
         on_done_with_host_buffer = nullptr;
@@ -1634,7 +1683,8 @@ absl::StatusOr<PjRtDeviceEventRef> CommonPjRtClient::LinearizeIntoImpl(
       // null reference and crash in RunWhenReady.
       tsl::RCReference<tsl::AsyncValue> reservation_dep =
           reservation.CopyRCRef();
-      async_work_runner()->ExecuteWhenReady(
+      AsyncWorkRunner* runner = GetLinearizeWorkRunner(memory_space);
+      runner->ExecuteWhenReady(
           {std::move(reservation_dep)},
           [this, reservation = std::move(reservation), copy_event_promise,
            raw_buffer = std::move(raw_buffer), data,
@@ -6971,6 +7021,31 @@ void CommonPjRtClient::AttachDevices(
   for (const std::unique_ptr<PjRtMemorySpace>& memory_space :
        owned_memory_spaces_) {
     memory_spaces_.push_back(memory_space.get());
+  }
+
+  if (IsTpuId(platform_id()) && tsl::port::NUMAEnabled()) {
+    constexpr int kMaxLinearizeThreadsPerNumaNode = 16;
+    for (const PjRtDevice* device : addressable_devices_) {
+      const int node = raw_client_->GetNumaNode(device->local_device_id());
+      if (node < 0) {
+        continue;
+      }
+      if (static_cast<size_t>(node) >= linearize_work_runners_.size()) {
+        linearize_work_runners_.resize(static_cast<size_t>(node) + 1);
+      }
+      if (linearize_work_runners_[node] == nullptr) {
+        tsl::ThreadOptions opts;
+        opts.numa_node = node;
+        const int num_threads = std::clamp(tsl::port::MaxParallelism(node), 1,
+                                           kMaxLinearizeThreadsPerNumaNode);
+        linearize_work_runners_[node] =
+            std::make_unique<DontFlushDenormalAsyncWorkRunner>(
+                MakeThreadPoolAsyncWorkRunner(
+                    tsl::Env::Default(),
+                    absl::StrCat("pjrt_linearize_numa_", node), num_threads,
+                    opts));
+      }
+    }
   }
 }
 

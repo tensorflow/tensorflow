@@ -1166,17 +1166,15 @@ TEST(
   PjRtMemorySpace* memory_space = client->memory_spaces()[0];
 
   std::vector<int32_t> data(256, 1);
-  absl::Notification done;
-  ASSERT_OK_AND_ASSIGN(
-      std::unique_ptr<PjRtBuffer> buf,
+  bool on_done_called = false;
+  EXPECT_THAT(
       client->BufferFromHostBuffer(
           data.data(), S32, {256}, /*byte_strides=*/std::nullopt,
           PjRtClient::HostBufferSemantics::kImmutableUntilTransferCompletes,
-          [&]() { done.Notify(); }, memory_space,
-          /*device_layout=*/nullptr));
-  done.WaitForNotification();
-  EXPECT_THAT(buf->GetReadyFuture().Await(),
-              StatusIs(absl::StatusCode::kResourceExhausted));
+          [&]() { on_done_called = true; }, memory_space,
+          /*device_layout=*/nullptr),
+      StatusIs(absl::StatusCode::kResourceExhausted));
+  EXPECT_FALSE(on_done_called);
 }
 
 TEST(PjRtStreamExecutorClientTest,
