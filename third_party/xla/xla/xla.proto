@@ -2183,7 +2183,15 @@ message DebugOptions {
 
   optional bool xla_gpu_enable_miopen_fused_convs = 599;
 
-  // Next id: 601
+  // If true, WhileLoopConstantSinking in the GPU optimization pipeline
+  // (RunOptimizationPasses) also sinks loop-invariant broadcasts of constants,
+  // such as zero buffers hoisted out of a scan body, into while loops, so the
+  // loops stop carrying them as state buffers. A broadcast stays in the loop
+  // state when no use of it in the body can fuse it (every use is an operand
+  // updated in place, or an operand of a custom call, dot or convolution).
+  optional bool xla_gpu_experimental_while_loop_sink_broadcast_constants = 601;
+
+  // Next id: 602
 
   // Extra options to pass to the compilation backend (e.g. LLVM); specific
   // interpretation of these values is left to the backend.
