@@ -102,9 +102,9 @@ xla_cc_binary(
     testonly = True,
     srcs = ["fusion_to_mlir.cc"],
     deps = [
+        "//xla/backends/cpu/codegen:device_spec",
         "//xla/backends/cpu/codegen:fusion_compiler",
         "//xla/backends/cpu/codegen:fusion_emitter",
-        "//xla/codegen:device_spec",
         "//xla/codegen:kernel_definition",
         "//xla/codegen/tools:test_lib",
         "//xla/hlo/ir:hlo",

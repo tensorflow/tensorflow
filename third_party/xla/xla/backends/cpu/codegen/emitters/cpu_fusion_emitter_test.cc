@@ -51,6 +51,7 @@ limitations under the License.
 #include "mlir/Target/LLVMIR/Dialect/Builtin/BuiltinToLLVMIRTranslation.h"
 #include "mlir/Target/LLVMIR/Dialect/LLVMIR/LLVMToLLVMIRTranslation.h"
 #include "xla/backends/cpu/alignment.h"
+#include "xla/backends/cpu/codegen/device_spec.h"
 #include "xla/backends/cpu/codegen/emitters/cpu_scatter_emitter.h"
 #include "xla/backends/cpu/codegen/fusion_compiler.h"
 #include "xla/backends/cpu/codegen/fusion_emitter.h"
@@ -59,7 +60,6 @@ limitations under the License.
 #include "xla/backends/cpu/runtime/function_library.h"
 #include "xla/backends/cpu/runtime/kernel_c_api.h"
 #include "xla/backends/cpu/target_machine_options.h"
-#include "xla/codegen/device_spec.h"
 #include "xla/codegen/kernel_definition.h"
 #include "xla/codegen/llvm_kernel_source.h"
 #include "xla/codegen/mlir_kernel_source.h"
@@ -195,7 +195,7 @@ TEST_F(CpuFusionEmitterTest, ScatterMlir) {
       hlo_module->entry_computation()->root_instruction());
   auto mlir_context = FusionCompiler::CreateContext();
   CpuScatterFusion emitter(*buffer_assignment, fusion, mlir_context.get(),
-                           CpuDeviceSpec{});
+                           DeviceSpec{});
   TF_ASSERT_OK_AND_ASSIGN(KernelDefinition kernel_definition,
                           emitter.EmitKernelDefinition());
   const auto& mlir_source = kernel_definition.source();
@@ -223,7 +223,7 @@ TEST_F(CpuFusionEmitterTest, ScatterLlvm) {
       hlo_module->entry_computation()->root_instruction());
   auto mlir_context = FusionCompiler::CreateContext();
   CpuScatterFusion emitter(*buffer_assignment, fusion, mlir_context.get(),
-                           CpuDeviceSpec{});
+                           DeviceSpec{});
   TF_ASSERT_OK_AND_ASSIGN(KernelDefinition kernel_definition,
                           emitter.EmitKernelDefinition());
   FusionCompiler compiler(mlir_context.get(),
@@ -275,7 +275,7 @@ TEST_F(CpuFusionEmitterTest,
       hlo_module->entry_computation()->root_instruction());
   auto mlir_context = FusionCompiler::CreateContext();
   CpuScatterFusion emitter(*buffer_assignment, fusion, mlir_context.get(),
-                           CpuDeviceSpec{});
+                           DeviceSpec{});
   ASSERT_OK_AND_ASSIGN(KernelDefinition<MlirKernelSource> kernel_definition,
                        emitter.EmitKernelDefinition());
   EXPECT_FALSE(kernel_definition.spec().invariant_arguments().contains(0));
@@ -568,7 +568,7 @@ TEST_F(CpuFusionEmitterTest, ScatterEmptyShapesShortCircuit) {
     std::unique_ptr<mlir::MLIRContext> mlir_context =
         FusionCompiler::CreateContext();
     CpuScatterFusion emitter(*buffer_assignment, fusion, mlir_context.get(),
-                             CpuDeviceSpec{});
+                             DeviceSpec{});
     ASSERT_OK_AND_ASSIGN(KernelDefinition<MlirKernelSource> kernel_definition,
                          emitter.EmitKernelDefinition());
     EXPECT_THAT(RunFileCheck(kernel_definition.source().ToString(), R"(
@@ -620,7 +620,7 @@ TEST_F(CpuFusionEmitterTest, ScatterRankZeroOperandEmitsLoop) {
       KernelDefinition<MlirKernelSource> kernel_definition,
       EmitFusionKernel(*mlir_context, *fusion, buffer_assignment.get(),
                        /*use_unique_c_name=*/false,
-                       /*enable_tiled_emitter=*/false, CpuDeviceSpec{}));
+                       /*enable_tiled_emitter=*/false, DeviceSpec{}));
   EXPECT_THAT(RunFileCheck(kernel_definition.source().ToString(), R"(
     CHECK: func.func @wrapped_scatter(
     CHECK:   xla.loop
@@ -728,7 +728,7 @@ TEST_F(CpuFusionEmitterTest, ScatterVectorSizeUsesWidestOperandOrUpdateType) {
     std::unique_ptr<mlir::MLIRContext> mlir_context =
         FusionCompiler::CreateContext();
     CpuScatterFusion emitter(*buffer_assignment, fusion, mlir_context.get(),
-                             CpuDeviceSpec{});
+                             DeviceSpec{});
     ASSERT_OK_AND_ASSIGN(KernelDefinition<MlirKernelSource> kernel_definition,
                          emitter.EmitKernelDefinition());
     EXPECT_THAT(
@@ -851,7 +851,7 @@ TEST_F(CpuFusionEmitterTest, ScatterEmitterRejectsUnsupportedScatters) {
     std::unique_ptr<mlir::MLIRContext> mlir_context =
         FusionCompiler::CreateContext();
     CpuScatterFusion emitter(*buffer_assignment, fusion, mlir_context.get(),
-                             CpuDeviceSpec{});
+                             DeviceSpec{});
     EXPECT_THAT(emitter.EmitKernelDefinition(),
                 absl_testing::StatusIs(absl::StatusCode::kInternal,
                                        HasSubstr(tc.expected_error_substr)));
@@ -1038,7 +1038,7 @@ TEST_P(CpuFusionEmitterTest, WorkDimensionsTest) {
       KernelDefinition<MlirKernelSource> kernel_definition,
       EmitFusionKernel(*mlir_context, *fusion, buffer_assignment.get(),
                        /*use_unique_c_name=*/false,
-                       /*enable_tiled_emitter=*/false, CpuDeviceSpec{}));
+                       /*enable_tiled_emitter=*/false, DeviceSpec{}));
   const WorkDimensions& dims = kernel_definition.spec().work_dimensions();
   EXPECT_EQ(dims.num_work_groups.x, tc.expected_num_work_groups);
   EXPECT_THAT(dims.work_tile_size.dimensions,
@@ -1282,7 +1282,7 @@ TEST_F(CpuFusionEmitterTest, ConcatenateMatchingLayoutEmitsMemcpy) {
       KernelDefinition<MlirKernelSource> kernel_definition,
       EmitFusionKernel(*mlir_context, *fusion, buffer_assignment.get(),
                        /*use_unique_c_name=*/false,
-                       /*enable_tiled_emitter=*/false, CpuDeviceSpec{}));
+                       /*enable_tiled_emitter=*/false, DeviceSpec{}));
   EXPECT_EQ(kernel_definition.spec().work_dimensions().num_work_groups.x, 2);
   EXPECT_THAT(
       RunFileCheck(kernel_definition.source().ToString(), kExpectedMlir),
@@ -1330,7 +1330,7 @@ TEST_F(CpuFusionEmitterTest,
       KernelDefinition<MlirKernelSource> kernel_definition,
       EmitFusionKernel(*mlir_context, *fusion, buffer_assignment.get(),
                        /*use_unique_c_name=*/false,
-                       /*enable_tiled_emitter=*/false, CpuDeviceSpec{}));
+                       /*enable_tiled_emitter=*/false, DeviceSpec{}));
   EXPECT_EQ(kernel_definition.spec().work_dimensions().num_work_groups.x, 1);
 
   FusionCompiler compiler(mlir_context.get(),
@@ -1372,7 +1372,7 @@ TEST_F(CpuFusionEmitterTest, ConcatenateMismatchedLayoutFallsBackToLoop) {
       KernelDefinition<MlirKernelSource> kernel_definition,
       EmitFusionKernel(*mlir_context, *fusion, buffer_assignment.get(),
                        /*use_unique_c_name=*/false,
-                       /*enable_tiled_emitter=*/false, CpuDeviceSpec{}));
+                       /*enable_tiled_emitter=*/false, DeviceSpec{}));
   EXPECT_THAT(
       RunFileCheck(kernel_definition.source().ToString(), kExpectedMlir),
       absl_testing::IsOkAndHolds(true));
@@ -1417,7 +1417,7 @@ TEST_F(CpuFusionEmitterTest,
       KernelDefinition<MlirKernelSource> kernel_definition,
       EmitFusionKernel(*mlir_context, *fusion, buffer_assignment.get(),
                        /*use_unique_c_name=*/false,
-                       /*enable_tiled_emitter=*/false, CpuDeviceSpec{}));
+                       /*enable_tiled_emitter=*/false, DeviceSpec{}));
   EXPECT_EQ(kernel_definition.spec().work_dimensions().num_work_groups.x, 2);
   EXPECT_THAT(
       RunFileCheck(kernel_definition.source().ToString(), kExpectedMlir),
@@ -1460,7 +1460,7 @@ TEST_F(CpuFusionEmitterTest, ConcatenateComplexAndNarrowFloatCompileToMemcpy) {
         KernelDefinition<MlirKernelSource> kernel_definition,
         EmitFusionKernel(*mlir_context, *fusion, buffer_assignment.get(),
                          /*use_unique_c_name=*/false,
-                         /*enable_tiled_emitter=*/false, CpuDeviceSpec{}));
+                         /*enable_tiled_emitter=*/false, DeviceSpec{}));
     FusionCompiler compiler(mlir_context.get(),
                             FusionCompiler::Options{512, 1, true});
     ASSERT_OK_AND_ASSIGN(
@@ -1595,8 +1595,8 @@ TEST_F(CpuFusionEmitterTest,
       {c64_vals.data(), c64_vals.size() * sizeof(complex64)},
   };
   MlirJitRunOptions run_opts;
-  run_opts.fusion_options.cpu_device_spec = {/*max_atomic_store_bit_width=*/64,
-                                             /*max_atomic_rmw_bit_width=*/64};
+  run_opts.fusion_options.device_spec = {/*max_atomic_store_bit_width=*/64,
+                                         /*max_atomic_rmw_bit_width=*/64};
   run_opts.check_pre_opt = [](const LlvmKernelSource& llvm_source) {
     EXPECT_THAT(RunFileCheck(llvm_source.ToString(), R"(
       CHECK: load atomic i8, ptr %[[S4_ADDR:.*]] monotonic, align 1
@@ -1660,7 +1660,7 @@ TEST_F(CpuFusionEmitterTest,
   // __llvm_memcpy_element_unordered_atomic_4 symbol on x86_64 if unordered
   // ordering is used instead of monotonic.
   MlirJitRunOptions run_opts;
-  run_opts.fusion_options.cpu_device_spec.max_atomic_store_bit_width = 64;
+  run_opts.fusion_options.device_spec.max_atomic_store_bit_width = 64;
   run_opts.check_pre_opt = [](const LlvmKernelSource& llvm_source) {
     EXPECT_THAT(RunFileCheck(llvm_source.ToString(), R"(
       CHECK: store atomic float %{{.*}}, ptr %{{.*}} monotonic, align 4
@@ -1710,7 +1710,7 @@ TEST_F(CpuFusionEmitterTest, ScatterMultiWorkGroupMlirAndFailClosedDefault) {
         reducer_body, unique ? ", unique_indices=true" : "", num_updates);
   };
   auto emit = [&](absl::string_view hlo,
-                  const CpuDeviceSpec& spec) -> absl::StatusOr<EmittedScatter> {
+                  const DeviceSpec& spec) -> absl::StatusOr<EmittedScatter> {
     ABSL_ASSIGN_OR_RETURN(std::unique_ptr<HloModule> module,
                      ParseAndReturnVerifiedModule(hlo));
     ABSL_ASSIGN_OR_RETURN(std::unique_ptr<BufferAssignment> ba,
@@ -1726,11 +1726,11 @@ TEST_F(CpuFusionEmitterTest, ScatterMultiWorkGroupMlirAndFailClosedDefault) {
                           def.source().ToString()};
   };
 
-  constexpr CpuDeviceSpec kDisabled{};
-  constexpr CpuDeviceSpec kEnabled{/*max_atomic_store_bit_width=*/128,
-                                   /*max_atomic_rmw_bit_width=*/128};
+  constexpr DeviceSpec kDisabled{};
+  constexpr DeviceSpec kEnabled{/*max_atomic_store_bit_width=*/128,
+                                /*max_atomic_rmw_bit_width=*/128};
 
-  // Default CpuDeviceSpec clamps non unique scatters to 1 workgroup.
+  // Default DeviceSpec clamps non unique scatters to 1 workgroup.
   ASSERT_OK_AND_ASSIGN(
       EmittedScatter default_rmw,
       emit(make_hlo("ROOT r = f32[] add(lhs, rhs)", /*unique=*/false),

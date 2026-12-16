@@ -171,6 +171,11 @@ xla_cc_test(
 )
 
 cc_library(
+    name = "device_spec",
+    hdrs = ["device_spec.h"],
+)
+
+cc_library(
     name = "cpu_features",
     srcs = ["cpu_features.cc"],
     hdrs = ["cpu_features.h"],
@@ -311,6 +316,7 @@ cc_library(
     srcs = ["fusion_compiler.cc"],
     hdrs = ["fusion_compiler.h"],
     deps = [
+        ":device_spec",
         ":kernel_api_ir_builder",
         "//xla:status_macros",
         "//xla:util",
@@ -318,7 +324,6 @@ cc_library(
         "//xla/backends/cpu/codegen/emitters/transforms:lower_standard_to_llvm_pass",
         "//xla/backends/cpu/codegen/emitters/transforms:passes",
         "//xla/backends/cpu/codegen/tiled/transforms:passes",
-        "//xla/codegen:device_spec",
         "//xla/codegen:ir_printing",
         "//xla/codegen:llvm_kernel_source",
         "//xla/codegen:mlir_kernel_source",
@@ -478,8 +483,8 @@ cc_library(
     srcs = ["target_machine_features.cc"],
     hdrs = ["target_machine_features.h"],
     deps = [
+        ":device_spec",
         "//xla/backends/cpu:alignment",
-        "//xla/codegen:device_spec",
         "//xla/service/llvm_ir:llvm_type_conversion_util",
         "@com_google_absl//absl/strings",
         "@llvm-project//llvm:MC",
@@ -513,9 +518,9 @@ xla_cc_test(
     name = "target_machine_features_test",
     srcs = ["target_machine_features_test.cc"],
     deps = [
+        ":device_spec",
         ":target_machine_features",
         ":target_machine_test_base",
-        "//xla/codegen:device_spec",
         "@com_google_absl//absl/strings:string_view",
         "@com_google_googletest//:gtest_main",
         "@llvm-project//llvm:Target",
@@ -994,6 +999,7 @@ cc_library(
     srcs = ["fusion_emitter.cc"],
     hdrs = ["fusion_emitter.h"],
     deps = [
+        ":device_spec",
         ":kernel_api_ir_builder",
         ":symbol_name_util",
         ":work_dimensions_util",
@@ -1004,7 +1010,6 @@ cc_library(
         "//xla/backends/cpu:alignment",
         "//xla/backends/cpu/codegen/emitters:cpu_fusion_emitters",
         "//xla/backends/cpu/codegen/tiled:tiled_fusion_emitter",
-        "//xla/codegen:device_spec",
         "//xla/codegen:hlo_fusion_spec",
         "//xla/codegen:kernel_definition",
         "//xla/codegen:mlir_kernel_source",

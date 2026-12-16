@@ -24,11 +24,11 @@ limitations under the License.
 #include <gtest/gtest.h>
 #include "absl/status/status.h"
 #include "absl/strings/string_view.h"
+#include "xla/backends/cpu/codegen/device_spec.h"
 #include "xla/backends/cpu/codegen/jit_compiler.h"
 #include "xla/backends/cpu/codegen/target_machine_features.h"
 #include "xla/backends/cpu/testlib/llvm_ir_kernel_emitter.h"
 #include "xla/backends/cpu/testlib/mlir_kernel_emitter.h"
-#include "xla/codegen/device_spec.h"
 #include "xla/codegen/kernel_definition.h"
 #include "xla/codegen/llvm_kernel_source.h"
 #include "xla/codegen/mlir_kernel_source.h"
@@ -149,8 +149,8 @@ TEST(KernelRunnerTest, MlirAtomic128C128StoreAndAdd) {
 
   ASSERT_OK_AND_ASSIGN(JitCompiler compiler,
                        KernelRunner::CreateJitCompiler(HloModuleConfig()));
-  CpuDeviceSpec host_spec =
-      CpuDeviceSpecFromTargetMachine(*compiler.target_machine());
+  DeviceSpec host_spec =
+      DeviceSpecFromTargetMachine(*compiler.target_machine());
   if (host_spec.max_atomic_rmw_bit_width < 128) {
     GTEST_SKIP() << "Host CPU does not support native 128 bit atomic CAS.";
   }

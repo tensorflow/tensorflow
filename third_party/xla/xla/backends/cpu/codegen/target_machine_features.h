@@ -20,7 +20,7 @@ limitations under the License.
 #include <string>
 
 #include "llvm/Target/TargetMachine.h"
-#include "xla/codegen/device_spec.h"
+#include "xla/backends/cpu/codegen/device_spec.h"
 
 namespace xla::cpu {
 
@@ -30,7 +30,7 @@ std::string GetEnabledTargetFeatures(const llvm::TargetMachine& target_machine);
 
 // Derives inline CPU atomic bit widths from `target_machine`'s triple and
 // subtarget info (including features implied by the target CPU model).
-CpuDeviceSpec CpuDeviceSpecFromTargetMachine(
+DeviceSpec DeviceSpecFromTargetMachine(
     const llvm::TargetMachine& target_machine);
 
 // Resolves target and alignment properties from the LLVM TargetMachine.
@@ -63,7 +63,7 @@ class TargetMachineFeatures {
   // features, including those implied by the target CPU model.
   virtual std::string get_enabled_target_features() const;
 
-  virtual CpuDeviceSpec cpu_device_spec() const { return cpu_device_spec_; }
+  virtual DeviceSpec device_spec() const { return device_spec_; }
   virtual bool has_avx512bf16() const { return has_avx512bf16_; }
   virtual bool has_avx512fp16() const { return has_avx512fp16_; }
   virtual bool has_amx_fp16() const { return has_amx_fp16_; }
@@ -72,7 +72,7 @@ class TargetMachineFeatures {
  private:
   llvm::TargetMachine* target_machine_;
 
-  CpuDeviceSpec cpu_device_spec_;
+  DeviceSpec device_spec_;
 
   // Store availability of popular features here for efficient checks.
   bool has_avx512bf16_ = false;

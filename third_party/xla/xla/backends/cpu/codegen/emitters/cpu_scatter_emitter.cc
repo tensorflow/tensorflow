@@ -47,9 +47,9 @@ limitations under the License.
 #include "mlir/IR/OwningOpRef.h"
 #include "mlir/IR/Value.h"
 #include "mlir/IR/ValueRange.h"
+#include "xla/backends/cpu/codegen/device_spec.h"
 #include "xla/backends/cpu/codegen/emitters/cpu_fusion_emitter.h"
 #include "xla/backends/cpu/codegen/kernel_api_ir_builder.h"
-#include "xla/codegen/device_spec.h"
 #include "xla/codegen/emitters/computation_partitioner.h"
 #include "xla/codegen/emitters/elemental_hlo_to_mlir.h"
 #include "xla/codegen/emitters/ir/xla_attrs.h.inc"
@@ -153,11 +153,11 @@ std::vector<emitters::EpilogueSpecification> CpuScatterFusion::GetEpilogues(
 CpuScatterFusion::CpuScatterFusion(const BufferAssignment& buffer_assignment,
                                    const HloFusionInstruction* fusion,
                                    MLIRContext* mlir_context,
-                                   const CpuDeviceSpec& cpu_device_spec)
+                                   const DeviceSpec& device_spec)
     : buffer_assignment_(buffer_assignment),
       fusion_(fusion),
       mlir_context_(mlir_context),
-      num_threads_(GetCpuScatterEffectiveWorkGroups(*fusion, cpu_device_spec)) {
+      num_threads_(GetCpuScatterEffectiveWorkGroups(*fusion, device_spec)) {
   if (VLOG_IS_ON(5)) {
     llvm::errs() << "\nnum_threads_: " << num_threads_ << "\n\n";
   }

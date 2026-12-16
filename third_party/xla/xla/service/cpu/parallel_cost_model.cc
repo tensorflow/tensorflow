@@ -37,10 +37,10 @@ limitations under the License.
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
 #include "llvm/Analysis/TargetLibraryInfo.h"
+#include "xla/backends/cpu/codegen/device_spec.h"
 #include "xla/backends/cpu/codegen/target_machine_features.h"
 #include "xla/backends/cpu/codegen/tiled/tiled_fusion_support.h"
 #include "xla/backends/cpu/codegen/work_dimensions_util.h"
-#include "xla/codegen/device_spec.h"
 #include "xla/codegen/intrinsic/intrinsic.h"
 #include "xla/codegen/intrinsic_lib.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
@@ -450,7 +450,7 @@ class DefaultCostModel final : public ParallelCostModel {
                    const HloCostAnalysis::ShapeSizeFunction& shape_size,
                    int64_t effective_vector_bytes,
                    TargetIntrinsicWidths intrinsic_widths, bool has_avx512bf16,
-                   bool enable_tiled_emitter, CpuDeviceSpec cpu_device_spec)
+                   bool enable_tiled_emitter, DeviceSpec device_spec)
       : max_parallelism_(max_parallelism),
         max_memory_tasks_(ComputeMaxMemoryBandwidthTasks(max_parallelism)),
         shape_size_(shape_size),
@@ -458,7 +458,7 @@ class DefaultCostModel final : public ParallelCostModel {
         intrinsic_widths_(std::move(intrinsic_widths)),
         has_avx512bf16_(has_avx512bf16),
         enable_tiled_emitter_(enable_tiled_emitter),
-        cpu_device_spec_(cpu_device_spec) {}
+        device_spec_(device_spec) {}
   ~DefaultCostModel() override = default;
 
   int64_t GetParallelTaskCount(HloInstruction* instruction) override {
@@ -1805,7 +1805,7 @@ class DefaultCostModel final : public ParallelCostModel {
 
   int64_t ChooseScatterTaskCount(const HloFusionInstruction& fusion) const {
     const int64_t max_scatter_wg =
-        GetCpuScatterMaxWorkGroups(fusion, max_parallelism_, cpu_device_spec_);
+        GetCpuScatterMaxWorkGroups(fusion, max_parallelism_, device_spec_);
     if (max_scatter_wg < 2) {
       return 1;
     }
@@ -1898,7 +1898,7 @@ class DefaultCostModel final : public ParallelCostModel {
   const TargetIntrinsicWidths intrinsic_widths_;
   const bool has_avx512bf16_;
   const bool enable_tiled_emitter_;
-  const CpuDeviceSpec cpu_device_spec_;
+  const DeviceSpec device_spec_;
 };
 
 }  // namespace
@@ -1947,7 +1947,7 @@ std::unique_ptr<ParallelCostModel> CreateDefaultParallelCostModel(
       max_parallelism, shape_size, effective_vector_bytes,
       std::move(intrinsic_widths), has_avx512bf16,
       options::EnableTiledEmitter(module.config()),
-      target_machine_features.cpu_device_spec());
+      target_machine_features.device_spec());
 }
 
 }  // namespace xla::cpu

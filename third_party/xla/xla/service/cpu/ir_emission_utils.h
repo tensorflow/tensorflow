@@ -18,8 +18,8 @@ limitations under the License.
 
 #include <cstdint>
 
+#include "xla/backends/cpu/codegen/device_spec.h"
 #include "xla/backends/cpu/codegen/target_machine_features.h"
-#include "xla/codegen/device_spec.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/shape.h"
@@ -64,7 +64,7 @@ bool IsCpuScatterDirectAtomicRmw(const HloScatterInstruction& scatter);
 // execution stays bitwise reproducible across runs.
 int64_t GetCpuScatterMaxWorkGroups(const HloFusionInstruction& fusion,
                                    int64_t requested_workgroups,
-                                   const CpuDeviceSpec& cpu_device_spec);
+                                   const DeviceSpec& device_spec);
 
 // Returns the active workgroup count in `[1, max(1, num_updates)]` for a CPU
 // scatter fusion, checking simplified scatter layout, exclusive operand
@@ -73,7 +73,7 @@ int64_t GetCpuScatterMaxWorkGroups(const HloFusionInstruction& fusion,
 // from `CopyInsertion`, and returns 1 when multi workgroup emission is
 // unsupported.
 int64_t GetCpuScatterEffectiveWorkGroups(const HloFusionInstruction& fusion,
-                                         const CpuDeviceSpec& cpu_device_spec);
+                                         const DeviceSpec& device_spec);
 
 }  // namespace cpu
 }  // namespace xla

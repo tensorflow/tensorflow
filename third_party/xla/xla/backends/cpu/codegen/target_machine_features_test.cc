@@ -24,8 +24,8 @@ limitations under the License.
 #include <gtest/gtest.h>
 #include "absl/strings/string_view.h"
 #include "llvm/Target/TargetMachine.h"
+#include "xla/backends/cpu/codegen/device_spec.h"
 #include "xla/backends/cpu/codegen/target_machine_test_base.h"
-#include "xla/codegen/device_spec.h"
 
 namespace xla::cpu {
 namespace {
@@ -228,13 +228,13 @@ TEST_F(SubtargetFeaturesTest, EnabledTargetFeaturesIncludeCpuImpliedFeatures) {
 }
 
 TEST(CpuAtomicSupportNullTest, DefaultAndNullTargetMachineAreDisabled) {
-  CpuDeviceSpec default_spec;
+  DeviceSpec default_spec;
   EXPECT_EQ(default_spec.max_atomic_store_bit_width, 0);
   EXPECT_EQ(default_spec.max_atomic_rmw_bit_width, 0);
 
   TargetMachineFeatures null_features(/*target_machine=*/nullptr);
-  EXPECT_EQ(null_features.cpu_device_spec().max_atomic_store_bit_width, 0);
-  EXPECT_EQ(null_features.cpu_device_spec().max_atomic_rmw_bit_width, 0);
+  EXPECT_EQ(null_features.device_spec().max_atomic_store_bit_width, 0);
+  EXPECT_EQ(null_features.device_spec().max_atomic_rmw_bit_width, 0);
 }
 
 struct CpuAtomicTestSpec {
@@ -261,7 +261,7 @@ TEST_P(CpuAtomicSupportTest, DetectsNativeAtomicCapabilities) {
   std::unique_ptr<TargetMachineFeatures> features =
       CreateTargetMachineFeatures(spec.triple, spec.cpu_name, spec.features);
   ASSERT_NE(features->target_machine(), nullptr);
-  CpuDeviceSpec cpu_spec = features->cpu_device_spec();
+  DeviceSpec cpu_spec = features->device_spec();
   EXPECT_EQ(cpu_spec.max_atomic_store_bit_width, spec.max_store_bits);
   EXPECT_EQ(cpu_spec.max_atomic_rmw_bit_width, spec.max_rmw_bits);
 }

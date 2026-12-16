@@ -22,8 +22,8 @@ limitations under the License.
 #include <utility>
 
 #include "absl/log/log.h"
+#include "xla/backends/cpu/codegen/device_spec.h"
 #include "xla/backends/cpu/codegen/target_machine_features.h"
-#include "xla/codegen/device_spec.h"
 
 namespace xla::cpu {
 
@@ -53,7 +53,7 @@ class TargetMachineFeaturesStub : public TargetMachineFeatures {
     LOG(FATAL) << "Unexpected call to " << __func__;
   }
 
-  CpuDeviceSpec cpu_device_spec() const final {
+  DeviceSpec device_spec() const final {
     LOG(FATAL) << "Unexpected call to " << __func__;
   }
   const llvm::TargetMachine* target_machine() const final {

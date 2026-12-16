@@ -66,7 +66,7 @@ absl::StatusOr<LlvmKernelSource> LowerToLlvm(
   options.verification_level = 1;
   options.fast_min_max = true;
   options.cpu_features = target_machine.getTargetFeatureString().str();
-  options.cpu_device_spec = CpuDeviceSpecFromTargetMachine(target_machine);
+  options.device_spec = DeviceSpecFromTargetMachine(target_machine);
   FusionCompiler fusion_compiler(mlir_kernel_source.module().getContext(),
                                  std::move(options));
   ABSL_ASSIGN_OR_RETURN(

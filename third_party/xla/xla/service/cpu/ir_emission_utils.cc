@@ -20,8 +20,8 @@ limitations under the License.
 
 #include "absl/log/check.h"
 #include "xla/backends/cpu/alignment.h"
+#include "xla/backends/cpu/codegen/device_spec.h"
 #include "xla/backends/cpu/codegen/work_dimensions_util.h"
-#include "xla/codegen/device_spec.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
@@ -168,7 +168,7 @@ namespace {
 
 int64_t ClampCpuScatterWorkGroups(const HloFusionInstruction& fusion,
                                   int64_t requested_workgroups,
-                                  const CpuDeviceSpec& cpu_device_spec) {
+                                  const DeviceSpec& device_spec) {
   if (requested_workgroups <= 1 ||
       !fusion.output_to_operand_aliasing().empty()) {
     return 1;
@@ -215,8 +215,8 @@ int64_t ClampCpuScatterWorkGroups(const HloFusionInstruction& fusion,
     // float stores still lower via 8 bit CAS.
     const int64_t max_bits =
         (IsCpuScatterOverwrite(*scatter) && !primitive_util::IsF6Type(type))
-            ? cpu_device_spec.max_atomic_store_bit_width
-            : cpu_device_spec.max_atomic_rmw_bit_width;
+            ? device_spec.max_atomic_store_bit_width
+            : device_spec.max_atomic_rmw_bit_width;
     if (byte_width > static_cast<int64_t>(MinAlign()) ||
         byte_width * 8 > max_bits) {
       return 1;
@@ -285,9 +285,9 @@ bool IsCpuScatterDirectAtomicRmw(const HloScatterInstruction& scatter) {
 
 int64_t GetCpuScatterMaxWorkGroups(const HloFusionInstruction& fusion,
                                    int64_t requested_workgroups,
-                                   const CpuDeviceSpec& cpu_device_spec) {
+                                   const DeviceSpec& device_spec) {
   const int64_t workgroups =
-      ClampCpuScatterWorkGroups(fusion, requested_workgroups, cpu_device_spec);
+      ClampCpuScatterWorkGroups(fusion, requested_workgroups, device_spec);
   if (workgroups <= 1) {
     return 1;
   }
@@ -308,9 +308,9 @@ int64_t GetCpuScatterMaxWorkGroups(const HloFusionInstruction& fusion,
 }
 
 int64_t GetCpuScatterEffectiveWorkGroups(const HloFusionInstruction& fusion,
-                                         const CpuDeviceSpec& cpu_device_spec) {
+                                         const DeviceSpec& device_spec) {
   return ClampCpuScatterWorkGroups(fusion, GetCpuFusionWorkGroupCount(fusion),
-                                   cpu_device_spec);
+                                   device_spec);
 }
 
 }  // namespace cpu

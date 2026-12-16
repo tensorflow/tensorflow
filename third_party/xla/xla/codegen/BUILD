@@ -30,15 +30,6 @@ package_group(
 )
 
 cc_library(
-    name = "device_spec",
-    hdrs = ["device_spec.h"],
-    deps = [
-        "//xla/stream_executor:device_description",
-        "//xla/tsl/platform:logging",
-    ],
-)
-
-cc_library(
     name = "kernel_emitter",
     hdrs = ["kernel_emitter.h"],
     deps = [

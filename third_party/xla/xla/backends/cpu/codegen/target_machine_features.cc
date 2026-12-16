@@ -29,7 +29,7 @@ limitations under the License.
 #include "llvm/TargetParser/SubtargetFeature.h"
 #include "llvm/TargetParser/Triple.h"
 #include "xla/backends/cpu/alignment.h"
-#include "xla/codegen/device_spec.h"
+#include "xla/backends/cpu/codegen/device_spec.h"
 #include "xla/service/llvm_ir/llvm_type_conversion_util.h"
 
 namespace xla::cpu {
@@ -43,7 +43,7 @@ std::string GetEnabledTargetFeatures(
       });
 }
 
-CpuDeviceSpec CpuDeviceSpecFromTargetMachine(
+DeviceSpec DeviceSpecFromTargetMachine(
     const llvm::TargetMachine& target_machine) {
   const llvm::Triple& triple = target_machine.getTargetTriple();
   const llvm::MCSubtargetInfo& subtarget = target_machine.getMCSubtargetInfo();
@@ -55,7 +55,7 @@ CpuDeviceSpec CpuDeviceSpecFromTargetMachine(
     const bool has_cx16 = subtarget.checkFeatures("+cx16");
     const bool has_direct_128 =
         has_cx16 && subtarget.checkFeatures("+avx,-soft-float");
-    return CpuDeviceSpec{
+    return DeviceSpec{
         /*max_atomic_store_bit_width=*/has_direct_128 ? 128 : 64,
         /*max_atomic_rmw_bit_width=*/has_cx16 ? 128 : 64,
     };
@@ -66,7 +66,7 @@ CpuDeviceSpec CpuDeviceSpecFromTargetMachine(
     // +lse emits __aarch64_cas*/ld* calls that the JIT does not resolve.
     const bool has_inline_rmw = subtarget.checkFeatures("+lse") ||
                                 !subtarget.checkFeatures("+outline-atomics");
-    return CpuDeviceSpec{
+    return DeviceSpec{
         /*max_atomic_store_bit_width=*/subtarget.checkFeatures("+lse2") ? 128
                                                                         : 64,
         /*max_atomic_rmw_bit_width=*/has_inline_rmw ? 128 : 0,
@@ -88,7 +88,7 @@ TargetMachineFeatures::TargetMachineFeatures(
     has_avx512fp16_ = absl::StrContains(feature_string, "+avx512fp16");
     has_amx_fp16_ = absl::StrContains(feature_string, "+amx-fp16");
     has_amx_fp8_ = absl::StrContains(feature_string, "+amx-fp8");
-    cpu_device_spec_ = CpuDeviceSpecFromTargetMachine(*target_machine_);
+    device_spec_ = DeviceSpecFromTargetMachine(*target_machine_);
   }
 }
 

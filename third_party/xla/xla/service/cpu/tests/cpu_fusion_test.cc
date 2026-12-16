@@ -32,13 +32,13 @@ limitations under the License.
 #include "llvm/Support/CodeGen.h"
 #include "llvm/Target/TargetMachine.h"
 #include "llvm/Target/TargetOptions.h"
+#include "xla/backends/cpu/codegen/device_spec.h"
 #include "xla/backends/cpu/codegen/ir_compiler.h"
 #include "xla/backends/cpu/codegen/target_machine_features.h"
 #include "xla/backends/cpu/runtime/kernel_thunk.h"
 #include "xla/backends/cpu/runtime/thunk.h"
 #include "xla/backends/cpu/target_machine_options.h"
 #include "xla/backends/cpu/transforms/cpu_instruction_fusion.h"
-#include "xla/codegen/device_spec.h"
 #include "xla/debug_options_flags.h"
 #include "xla/error_spec.h"
 #include "xla/hlo/analysis/alias_info.h"
@@ -866,12 +866,12 @@ class CpuScatterMultiWorkgroupTest : public HloTestBase {
     return infos;
   }
 
-  absl::StatusOr<CpuDeviceSpec> HostCpuDeviceSpec() const {
+  absl::StatusOr<DeviceSpec> HostDeviceSpec() const {
     ABSL_ASSIGN_OR_RETURN(std::unique_ptr<llvm::TargetMachine> tm,
                      IrCompiler::InferTargetMachine(
                          llvm::TargetOptions(), llvm::CodeGenOptLevel::Default,
                          TargetMachineOptions(GetDebugOptionsFromFlags())));
-    return CpuDeviceSpecFromTargetMachine(*tm);
+    return DeviceSpecFromTargetMachine(*tm);
   }
 
   absl::StatusOr<Literal> ExecuteWithExpectedWorkGroups(
@@ -933,7 +933,7 @@ class CpuScatterMultiWorkgroupTest : public HloTestBase {
     return lit;
   }
 
-  static uint64_t ExpectedAtomicWorkGroups(const CpuDeviceSpec& host_spec,
+  static uint64_t ExpectedAtomicWorkGroups(const DeviceSpec& host_spec,
                                            PrimitiveType type,
                                            bool is_overwrite,
                                            uint64_t requested) {
@@ -944,7 +944,7 @@ class CpuScatterMultiWorkgroupTest : public HloTestBase {
 
   template <typename T>
   void CheckOrderIndependentInt(PrimitiveType type, absl::string_view op,
-                                const CpuDeviceSpec& host_spec) {
+                                const DeviceSpec& host_spec) {
     const std::string ty = primitive_util::LowercasePrimitiveTypeName(type);
     const std::string body =
         absl::Substitute("ROOT r = $0[] $1(lhs, rhs)", ty, op);
@@ -970,7 +970,7 @@ class CpuScatterMultiWorkgroupTest : public HloTestBase {
 };
 
 TEST_F(CpuScatterMultiWorkgroupTest, IntegerAndPredAtomics) {
-  ASSERT_OK_AND_ASSIGN(const CpuDeviceSpec host_spec, HostCpuDeviceSpec());
+  ASSERT_OK_AND_ASSIGN(const DeviceSpec host_spec, HostDeviceSpec());
   // Cover direct integer atomicrmw (signed and unsigned, widths 8..64, add,
   // subtract, min, max, bitwise) plus multiply (cmpxchg fallback).
   CheckOrderIndependentInt<int8_t>(S8, "add", host_spec);
@@ -1048,7 +1048,7 @@ TEST_F(CpuScatterMultiWorkgroupTest, IntegerAndPredAtomics) {
 }
 
 TEST_F(CpuScatterMultiWorkgroupTest, FloatAndComplexAtomics) {
-  ASSERT_OK_AND_ASSIGN(const CpuDeviceSpec host_spec, HostCpuDeviceSpec());
+  ASSERT_OK_AND_ASSIGN(const DeviceSpec host_spec, HostDeviceSpec());
   constexpr int64_t kBins = 16;
   constexpr int64_t kUpdates = 257;
   const Literal col_idx = MakeCollidingIndices(kUpdates, kBins);
@@ -1296,7 +1296,7 @@ TEST_F(CpuScatterMultiWorkgroupTest, VariadicSlicesSubByteClampAndKernelCache) {
       ROOT out = (s32[64]{0}, s32[64]{0}, s32[64]{0}) tuple(f1, f8a, f8b)
     }
   )hlo";
-  ASSERT_OK_AND_ASSIGN(const CpuDeviceSpec host_spec, HostCpuDeviceSpec());
+  ASSERT_OK_AND_ASSIGN(const DeviceSpec host_spec, HostDeviceSpec());
   const uint64_t s32_rmw_wg =
       ExpectedAtomicWorkGroups(host_spec, S32, /*is_overwrite=*/false, 8);
   ASSERT_OK_AND_ASSIGN(std::vector<KernelThunkInfo> thunks,

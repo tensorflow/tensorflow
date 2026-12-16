@@ -24,7 +24,7 @@ limitations under the License.
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
 #include "absl/strings/substitute.h"
-#include "xla/codegen/device_spec.h"
+#include "xla/backends/cpu/codegen/device_spec.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
@@ -37,13 +37,13 @@ limitations under the License.
 namespace xla {
 namespace {
 
-constexpr CpuDeviceSpec kFullAtomics = {
+constexpr cpu::DeviceSpec kFullAtomics = {
     /*max_atomic_store_bit_width=*/128,
     /*max_atomic_rmw_bit_width=*/128,
 };
 
 int64_t EvalEffectiveWorkGroups(const HloModule& module,
-                                const CpuDeviceSpec& spec = kFullAtomics) {
+                                const cpu::DeviceSpec& spec = kFullAtomics) {
   const auto* fusion = Cast<HloFusionInstruction>(
       module.entry_computation()->root_instruction());
   return cpu::GetCpuScatterEffectiveWorkGroups(*fusion, spec);
@@ -182,7 +182,7 @@ TEST_F(IrEmitterTest, ScatterWorkGroupClampingAndShapeGuards) {
           backend_config={"outer_dimension_partitions":["4"]}
       })hlo",
                              unique ? "true" : "false")));
-    EXPECT_EQ(EvalEffectiveWorkGroups(*mod, CpuDeviceSpec{}), unique ? 4 : 1);
+    EXPECT_EQ(EvalEffectiveWorkGroups(*mod, cpu::DeviceSpec{}), unique ? 4 : 1);
   }
 }
 
@@ -190,7 +190,7 @@ TEST_F(IrEmitterTest, ScatterAtomicBitWidthGating) {
   constexpr absl::string_view kPart4 =
       R"(, backend_config={"outer_dimension_partitions":["4"]})";
   auto eval = [&](absl::string_view ty, absl::string_view op, bool unique,
-                  CpuDeviceSpec spec) -> absl::StatusOr<int64_t> {
+                  cpu::DeviceSpec spec) -> absl::StatusOr<int64_t> {
     const std::string body =
         op == "overwrite"
             ? absl::Substitute("ROOT r = $0[] copy(rhs)", ty)
@@ -211,17 +211,17 @@ TEST_F(IrEmitterTest, ScatterAtomicBitWidthGating) {
   }
 
   // Default disabled spec allows unique scatters and clamps non unique ones.
-  EXPECT_THAT(eval("c128", "add", /*unique=*/true, CpuDeviceSpec{}),
+  EXPECT_THAT(eval("c128", "add", /*unique=*/true, cpu::DeviceSpec{}),
               absl_testing::IsOkAndHolds(4));
-  EXPECT_THAT(eval("s32", "add", /*unique=*/false, CpuDeviceSpec{}),
+  EXPECT_THAT(eval("s32", "add", /*unique=*/false, cpu::DeviceSpec{}),
               absl_testing::IsOkAndHolds(1));
-  EXPECT_THAT(eval("f32", "overwrite", /*unique=*/false, CpuDeviceSpec{}),
+  EXPECT_THAT(eval("f32", "overwrite", /*unique=*/false, cpu::DeviceSpec{}),
               absl_testing::IsOkAndHolds(1));
 
   // Store only specs allow direct overwrites up to max_atomic_store_bit_width
   // and reject RMW, identity reducers, and CAS backed 6 bit float overwrites.
-  constexpr CpuDeviceSpec kStore64{64, 0};
-  constexpr CpuDeviceSpec kStore128{128, 0};
+  constexpr cpu::DeviceSpec kStore64{64, 0};
+  constexpr cpu::DeviceSpec kStore128{128, 0};
   for (absl::string_view ty : {"pred", "f8e5m2", "bf16", "f32", "f64", "c64"}) {
     EXPECT_THAT(eval(ty, "overwrite", false, kStore64),
                 absl_testing::IsOkAndHolds(4))
@@ -240,16 +240,16 @@ TEST_F(IrEmitterTest, ScatterAtomicBitWidthGating) {
 
   // RMW bit widths: {64, 128} allows c128 RMW without allowing c128 overwrite
   // (no cmpxchg fallback for overwrite); {32, 32} allows 32 bit and rejects 64.
-  constexpr CpuDeviceSpec kStore64Rmw128{64, 128};
+  constexpr cpu::DeviceSpec kStore64Rmw128{64, 128};
   EXPECT_THAT(eval("c128", "add", false, kStore64Rmw128),
               absl_testing::IsOkAndHolds(4));
   EXPECT_THAT(eval("c128", "overwrite", false, kStore64Rmw128),
               absl_testing::IsOkAndHolds(1));
-  EXPECT_THAT(eval("c128", "add", false, CpuDeviceSpec{64, 64}),
+  EXPECT_THAT(eval("c128", "add", false, cpu::DeviceSpec{64, 64}),
               absl_testing::IsOkAndHolds(1));
-  EXPECT_THAT(eval("s32", "add", false, CpuDeviceSpec{32, 32}),
+  EXPECT_THAT(eval("s32", "add", false, cpu::DeviceSpec{32, 32}),
               absl_testing::IsOkAndHolds(4));
-  EXPECT_THAT(eval("s64", "add", false, CpuDeviceSpec{32, 32}),
+  EXPECT_THAT(eval("s64", "add", false, cpu::DeviceSpec{32, 32}),
               absl_testing::IsOkAndHolds(1));
 }
 

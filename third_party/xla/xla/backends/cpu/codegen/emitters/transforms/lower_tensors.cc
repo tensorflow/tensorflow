@@ -24,8 +24,8 @@ limitations under the License.
 #include "mlir/Dialect/Vector/IR/VectorOps.h"  // IWYU pragma: keep
 #include "mlir/Pass/Pass.h"  // IWYU pragma: keep
 #include "mlir/Support/LogicalResult.h"
+#include "xla/backends/cpu/codegen/device_spec.h"
 #include "xla/backends/cpu/codegen/emitters/transforms/passes.h"
-#include "xla/codegen/device_spec.h"
 #include "xla/codegen/emitters/ir/xla_dialect.h"  // IWYU pragma: keep
 #include "xla/codegen/emitters/transforms/lower_tensors_common.h"
 
@@ -63,11 +63,10 @@ class LowerTensorsPass : public impl::LowerTensorsPassBase<LowerTensorsPass> {
 }  // namespace
 
 std::unique_ptr<mlir::Pass> createLowerTensorsPass(
-    const CpuDeviceSpec& cpu_device_spec) {
+    const DeviceSpec& device_spec) {
   LowerTensorsPassOptions options;
-  options.max_atomic_store_bit_width_ =
-      cpu_device_spec.max_atomic_store_bit_width;
-  options.max_atomic_rmw_bit_width_ = cpu_device_spec.max_atomic_rmw_bit_width;
+  options.max_atomic_store_bit_width_ = device_spec.max_atomic_store_bit_width;
+  options.max_atomic_rmw_bit_width_ = device_spec.max_atomic_rmw_bit_width;
   return createLowerTensorsPass(options);
 }
 

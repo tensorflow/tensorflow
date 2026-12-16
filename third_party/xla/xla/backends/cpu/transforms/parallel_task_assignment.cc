@@ -260,7 +260,7 @@ bool ParallelTaskAssigner::AssignParallelTasksHelper(
       // never create idle tasks.
       total_partition_count = GetCpuScatterMaxWorkGroups(
           *Cast<HloFusionInstruction>(instruction), target_parallel_task_count,
-          target_machine_features_.cpu_device_spec());
+          target_machine_features_.device_spec());
       dim_partition_counts = {total_partition_count};
     } else {
       const Shape& indexing_shape =
