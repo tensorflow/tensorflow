@@ -74,6 +74,7 @@ xla/third_party/eigen3/LICENSE:
 xla/third_party/eigen3/eigen_archive.BUILD:
 xla/third_party/gpus/check_cuda_libs.py:
 xla/third_party/gpus/compiler_common_tools.bzl:
+xla/third_party/gpus/create_rocm_dir_from_spack.py:
 xla/third_party/gpus/crosstool/BUILD.rocm.tpl:
 xla/third_party/gpus/crosstool/BUILD.sycl.tpl:
 xla/third_party/gpus/crosstool/BUILD.tpl:

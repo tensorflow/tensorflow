@@ -22,9 +22,8 @@ def rocm_info():
         this repository.
       rocm_version: The composite ROCm version number, e.g. 70200 for 7.2.0.
       rocm_toolkit_path: Absolute path of the ROCm toolkit on the host.
-      rocm_lib_paths: Colon-separated host library directories to add to the
-        rpath when building against multiple ROCm installations. Empty unless
-        TF_ROCM_MULTIPLE_PATHS was set.
+      rocm_custom_rpaths: List of directories to add as rpaths for ROCm
+        libraries. Empty unless TF_ROCM_CUSTOM_RPATHS was set.
       rocm_rbe_docker_image: Docker image used by the RBE execution platform.
       rocm_rbe_pool: RBE pool used by the RBE execution platform.
       rocm_runfiles_path: Path of the ROCm toolkit relative to a binary's
@@ -35,7 +34,7 @@ def rocm_info():
         rocm_root = _ROCM_ROOT,
         rocm_version = %{rocm_version_number},
         rocm_toolkit_path = "%{rocm_toolkit_path}",
-        rocm_lib_paths = "%{rocm_lib_paths}",
+        rocm_custom_rpaths = %{rocm_custom_rpaths},
         rocm_rbe_docker_image = "%{rocm_rbe_docker_image}",
         rocm_rbe_pool = "%{rocm_rbe_pool}",
         rocm_runfiles_path = "../{}/rocm/{}".format(
