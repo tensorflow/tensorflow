@@ -156,10 +156,8 @@ TEST(RocmTracerOptionsUtilsTest, NumGpusBelowDeviceCountIsAppliedWithCaveat) {
   EXPECT_THAT(f.diagnostics.errors, IsEmpty());
   ASSERT_THAT(f.diagnostics.warnings,
               ElementsAre(MentionsKey("gpu_num_chips_to_profile_per_task")));
-  // The collector keeps a run of ids from the lowest one seen, not from GPU 0.
   EXPECT_THAT(f.diagnostics.warnings[0],
-              HasSubstr("2 consecutive GPU ids are kept, starting at the "
-                        "lowest id that recorded an event"));
+              HasSubstr("only events from GPU ids below 2 are kept"));
 }
 
 TEST(RocmTracerOptionsUtilsTest, NumGpusEqualToDeviceCountIsQuiet) {

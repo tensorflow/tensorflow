@@ -19,9 +19,17 @@ limitations under the License.
 #include <functional>
 #include <string>
 #include <utility>
+#include <vector>
 
+#include "absl/algorithm/container.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
+#include "absl/status/status.h"
+#include "absl/status/statusor.h"
+#include "absl/strings/ascii.h"
+#include "absl/strings/numbers.h"
+#include "absl/strings/str_cat.h"
+#include "absl/strings/str_split.h"
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/mutex.h"
 #include "absl/types/span.h"
@@ -168,6 +176,42 @@ void AnnotationMap::Reset(uint64_t max_annotation_strings) {
   map_.scope_range_id_tree.clear();
   map_.annotations.clear();
   max_annotation_strings_ = max_annotation_strings;
+}
+
+namespace {
+
+// SimpleHexAtoi alone also accepts whitespace, a sign and a "0x" prefix.
+bool ParseHexField(absl::string_view field, uint32_t* value) {
+  return absl::c_all_of(field, absl::ascii_isxdigit) &&
+         absl::SimpleHexAtoi(field, value);
+}
+
+}  // namespace
+
+absl::StatusOr<PciAddress> ParsePciBusId(absl::string_view bus_id) {
+  auto invalid = [&]() {
+    return absl::InvalidArgumentError(
+        absl::StrCat("not a PCI bus id: \"", bus_id, "\""));
+  };
+  const std::vector<absl::string_view> fields = absl::StrSplit(bus_id, ':');
+  if (fields.size() != 3) {
+    return invalid();
+  }
+  const std::vector<absl::string_view> device_function =
+      absl::StrSplit(fields[2], '.');
+  PciAddress pci;
+  if (device_function.size() != 2 || !ParseHexField(fields[0], &pci.domain) ||
+      !ParseHexField(fields[1], &pci.bus) ||
+      !ParseHexField(device_function[0], &pci.device) ||
+      !ParseHexField(device_function[1], &pci.function)) {
+    return invalid();
+  }
+  return pci;
+}
+
+PciAddress PciAddressOfLocation(uint32_t domain, uint32_t location_id) {
+  return {domain, (location_id >> 8) & 0xff, (location_id >> 3) & 0x1f,
+          location_id & 0x7};
 }
 
 }  // namespace profiler

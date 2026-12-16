@@ -18,6 +18,7 @@ limitations under the License.
 
 #include "absl/log/log.h"
 #include "absl/status/status.h"
+#include "absl/status/status_macros.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_join.h"
 #include "xla/backends/profiler/gpu/rocm_collector.h"
@@ -99,6 +100,9 @@ RocmTraceCollectorOptions GpuTracer::GetRocmTraceCollectorOptions(
 }
 
 absl::Status GpuTracer::DoStart() {
+  // Before NumGpus() and GpuAgents(): the tracer has no GPUs until it has
+  // found HIP's devices among its agents.
+  ABSL_RETURN_IF_ERROR(rocm_tracer_->SortAgentsByHipDevice());
   // The flag sets the defaults; a gpu_* key overrides its own limit.
   RocmTraceCollectorOptions trace_collector_options =
       GetRocmTraceCollectorOptions(rocm_tracer_->NumGpus());

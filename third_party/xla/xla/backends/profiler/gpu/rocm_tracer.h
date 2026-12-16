@@ -19,7 +19,9 @@ limitations under the License.
 #include <atomic>
 #include <cstdint>
 #include <string>
+#include <vector>
 
+#include "absl/base/call_once.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/status/status.h"
 #include "absl/strings/string_view.h"
@@ -51,7 +53,13 @@ class RocmTracer {
   void Disable();
 
   static uint64_t GetTimestamp();
-  uint32_t NumGpus() const { return num_gpus_; }
+  // Finds the agent of each HIP device, by PCI address. Fails unless each HIP
+  // device has exactly one. Only the first call does the work, and it makes HIP
+  // calls. Enable() calls it too, and if it fails, traces without GPU numbers.
+  absl::Status SortAgentsByHipDevice();
+  // The agents of HIP's devices: GPU k is HIP device k. Empty until
+  // SortAgentsByHipDevice() has succeeded.
+  uint32_t NumGpus() const { return static_cast<uint32_t>(gpu_agents_.size()); }
   const std::vector<rocprofiler_agent_v0_t>& GpuAgents() const {
     return gpu_agents_;
   }
@@ -104,8 +112,18 @@ class RocmTracer {
 
  private:
   absl::Status InitProfiling(void* tool_data);
+  // Sets gpu_agents_ from all_gpu_agents_ and HIP's devices.
+  absl::Status FindHipDeviceAgents();
+  // The HIP device number of `agent`, or kInvalidDeviceId.
+  uint32_t HipDeviceOf(rocprofiler_agent_id_t agent) const;
 
-  uint32_t num_gpus_{0};
+  // Every GPU agent, in SDK order. Written by InitProfiling() only.
+  std::vector<rocprofiler_agent_v0_t> all_gpu_agents_;
+  absl::once_flag hip_order_once_;
+  absl::Status hip_order_status_;
+  // Written once, by SortAgentsByHipDevice(); record callbacks read it without
+  // a lock.
+  std::vector<rocprofiler_agent_v0_t> gpu_agents_;
   RocmTraceCollector* collector_{nullptr};
   absl::Mutex collector_mutex_;
 
@@ -141,9 +159,6 @@ class RocmTracer {
   using kernel_info_map_t =
       absl::flat_hash_map<rocprofiler_kernel_id_t, ProfilerKernelInfo>;
 
-  using agent_info_map_t =
-      absl::flat_hash_map<uint64_t, rocprofiler_agent_v0_t>;
-
   using callback_name_info = rocprofiler::sdk::callback_name_info;
 
   rocprofiler_client_id_t* client_id_{nullptr};
@@ -161,8 +176,6 @@ class RocmTracer {
   absl::Mutex kernel_lock_;
 
   callback_name_info name_info_;
-  agent_info_map_t agents_;
-  std::vector<rocprofiler_agent_v0_t> gpu_agents_;
 
  public:
   // Disable copy and move.

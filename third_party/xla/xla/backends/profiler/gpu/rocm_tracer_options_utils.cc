@@ -230,17 +230,13 @@ RocmTracerOptionDiagnostics UpdateRocmTracerOptionsFromProfilerOptions(
     } else {
       collector_options.num_gpus = static_cast<uint32_t>(*value);
       if (*value < device_count) {
-        // RocmTraceCollectorImpl::Flush() numbers devices from the lowest
-        // device id among the collected events, not from GPU 0.
         diagnostics.warnings.push_back(KeyMessage(
             "gpu_num_chips_to_profile_per_task",
             absl::StrCat(
                 "is ", *value, ". All ", device_count,
                 " GPUs are still traced, so tracing overhead is unchanged. "
-                "After collection, only events from ",
-                *value,
-                " consecutive GPU ids are kept, starting at the lowest id "
-                "that recorded an event; the rest are dropped.")));
+                "After collection, only events from GPU ids below ",
+                *value, " are kept; the rest are dropped.")));
       }
     }
   }
