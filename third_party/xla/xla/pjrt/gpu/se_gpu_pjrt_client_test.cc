@@ -72,6 +72,7 @@ limitations under the License.
 #include "riegeli/bytes/string_writer.h"
 #include "xla/backends/gpu/ffi/ffi.h"
 #include "xla/backends/gpu/hlo/analysis/gpu_memory_space_assignment.h"
+#include "xla/backends/gpu/runtime/gpu_constants.h"
 #include "xla/backends/gpu/runtime/gpu_executable_run_options.h"
 #include "xla/debug_options_flags.h"
 #include "xla/ffi/ffi.h"
@@ -540,6 +541,16 @@ TEST(StreamExecutorGpuClientTest,
 }
 
 #endif  // GOOGLE_CUDA
+
+TEST(StreamExecutorGpuClientTest, DeviceAddressAlignment) {
+  ASSERT_OK_AND_ASSIGN(auto client,
+                       GetStreamExecutorGpuClient(GetTestGpuClientOptions()));
+  EXPECT_THAT(
+      absl::down_cast<CommonPjRtClient*>(client.get())
+          ->raw_client()
+          ->GetDeviceAddressAlignment(),
+      IsOkAndHolds(static_cast<size_t>(gpu::kXlaAllocatedBufferAlignBytes)));
+}
 
 TEST(StreamExecutorGpuClientTest, NumaNode) {
   TF_ASSERT_OK_AND_ASSIGN(
