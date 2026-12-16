@@ -383,22 +383,6 @@ class MIOpenSupport : public dnn::DnnSupport {
       DeviceAddress<uint8_t>* reserve_space_data,
       ScratchAllocator* workspace_allocator) override;
 
-  absl::Status DoFusedConvolve(
-      Stream* stream, dnn::DataType input_type, dnn::DataType side_input_type,
-      dnn::DataType bias_type, dnn::DataType output_type,
-      const dnn::BatchDescriptor& conv_input_descriptor,
-      DeviceAddressBase conv_input_data, double conv_input_scale,
-      const dnn::FilterDescriptor& filter_descriptor,
-      DeviceAddressBase filter_data,
-      const dnn::ConvolutionDescriptor& convolution_descriptor,
-      DeviceAddressBase side_input_data, double side_input_scale,
-      const dnn::BatchDescriptor& bias_descriptor, DeviceAddressBase biases,
-      dnn::ActivationMode activation_mode,
-      const dnn::BatchDescriptor& output_descriptor,
-      DeviceAddressBase output_data, ScratchAllocator* scratch_allocator,
-      const dnn::AlgorithmConfig& algorithm_config,
-      dnn::ProfileResult* output_profile_result) override;
-
   absl::Status GetFusedConvolveRunners(
       dnn::ConvolutionKind kind, dnn::DataType input_type,
       dnn::DataType bias_type, dnn::DataType output_type, double conv_scale,
@@ -453,13 +437,6 @@ class MIOpenSupport : public dnn::DnnSupport {
       const dnn::FilterDescriptor& filter_descriptor,
       const dnn::ConvolutionDescriptor& convolution_descriptor,
       dnn::BatchDescriptor* output_batch_descriptor);
-
-  bool DoTransformTensor(Stream* stream, const dnn::BatchDescriptor& input_desc,
-                         dnn::DataType input_type,
-                         const DeviceAddressBase& input_data,
-                         const dnn::BatchDescriptor& output_desc,
-                         dnn::DataType output_type, float scale,
-                         DeviceAddressBase* output_data) override;
 
   StreamExecutor* GetParentExecutor() { return parent_; }
 
