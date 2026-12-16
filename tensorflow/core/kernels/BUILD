@@ -6226,7 +6226,7 @@ tf_cc_test(
 tf_kernel_library(
     name = "string_split_op",
     prefix = "string_split_op",
-    deps = STRING_DEPS,
+    deps = STRING_DEPS + ["@com_google_absl//absl/strings:string_view"],
 )
 
 tf_cc_test(
