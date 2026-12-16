@@ -233,6 +233,15 @@ int GetBuiltinOperatorVersion(const OpSignature& op_sig) {
         return 18;
       }
 
+      // Static range quantized int8 input with float32 or float16 output
+      // requires version 18 (including blockwise weights).
+      if (!op_sig.inputs.empty() && !op_sig.outputs.empty() &&
+          op_sig.inputs.at(0).type == kTfLiteInt8 &&
+          (op_sig.outputs.at(0).type == kTfLiteFloat32 ||
+           op_sig.outputs.at(0).type == kTfLiteFloat16)) {
+        return 18;
+      }
+
       // A weight with N-D blockwise quantization is only understood by
       // runtimes at version 16 or above, whatever the weight's storage type.
       // The dynamic range (float32 or float16 input) variant needs version 17.
