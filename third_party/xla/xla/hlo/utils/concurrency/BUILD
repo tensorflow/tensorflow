@@ -33,20 +33,6 @@ package_group(
 )
 
 cc_library(
-    name = "tsl_task_executor",
-    srcs = ["tsl_task_executor.cc"],
-    hdrs = ["tsl_task_executor.h"],
-    # copybara:uncomment compatible_with = get_compatible_with_portable(),
-    deps = [
-        "//xla/tsl/concurrency:executor",
-        "//xla/tsl/platform:env",
-        "@com_google_absl//absl/base:core_headers",
-        "@com_google_absl//absl/strings:string_view",
-        "@tsl//tsl/platform:platform_port",
-    ],
-)
-
-cc_library(
     name = "concurrency_utils",
     srcs = ["concurrency_utils.cc"],
     hdrs = ["concurrency_utils.h"],
