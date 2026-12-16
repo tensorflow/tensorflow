@@ -15,6 +15,8 @@ cc_library(
     srcs = [
         "attention.cc",
         "attention.h",
+        "cache_update.cc",
+        "cache_update.h",
         "copy.cc",
         "copy.h",
         "dot.cc",
@@ -144,6 +146,22 @@ cc_test(
         "//tensorflow/lite/c:c_api_types",
         "//tensorflow/lite/c:common",
         "//tensorflow/lite/schema:schema_fbs",
+        "@com_google_googletest//:gtest_main",
+        "@flatbuffers//:runtime_cc",
+    ],
+)
+
+cc_test(
+    name = "cache_update_test",
+    srcs = ["cache_update_test.cc"],
+    copts = tflite_copts(),
+    deps = [
+        ":ynnpack_delegate",
+        "//tensorflow/lite:framework",
+        "//tensorflow/lite/core/c:common",
+        "//tensorflow/lite/kernels:builtin_ops",
+        "//tensorflow/lite/schema:schema_fbs",
+        "@com_google_absl//absl/log:absl_check",
         "@com_google_googletest//:gtest_main",
         "@flatbuffers//:runtime_cc",
     ],
