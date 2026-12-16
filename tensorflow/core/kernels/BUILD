@@ -2356,7 +2356,6 @@ tf_cc_test(
         ":debug_ops",
         ":ops_testutil",
         ":ops_util",
-        "//tensorflow/core:core_cpu",
         "//tensorflow/core:debug_ops_op_lib",
         "//tensorflow/core:framework",
         "//tensorflow/core:lib",
@@ -2366,6 +2365,7 @@ tf_cc_test(
         "//tensorflow/core:testlib",
         "//tensorflow/core/debug:debug_io_utils",
         "//tensorflow/core/debug:debug_node_key",
+        "@com_google_absl//absl/strings",
     ],
 )
 
