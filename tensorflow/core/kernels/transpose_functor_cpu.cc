@@ -15,8 +15,16 @@ limitations under the License.
 
 #define EIGEN_USE_THREADS
 
+#include <algorithm>
 #include <complex>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <type_traits>
+#include <utility>
 
+#include "absl/types/span.h"
 #include "unsupported/Eigen/CXX11/Tensor"  // from @eigen_archive
 #include "tensorflow/core/framework/attr_value.pb.h"
 #include "tensorflow/core/framework/tensor.h"
@@ -25,6 +33,12 @@ limitations under the License.
 #include "tensorflow/core/lib/core/status.h"
 #include "tensorflow/core/lib/gtl/array_slice.h"
 #include "tensorflow/core/lib/gtl/inlined_vector.h"
+#if !defined(IS_MOBILE_PLATFORM)
+#include "absl/base/no_destructor.h"
+#include "absl/container/inlined_vector.h"
+#include "absl/status/statusor.h"
+#include "xla/pjrt/transpose.h"
+#endif
 
 typedef Eigen::ThreadPoolDevice CPUDevice;
 
@@ -68,12 +82,77 @@ void TransposeSimple(const CPUDevice& device, const Tensor& in,
   device.parallelFor(in.NumElements(), cost, std::move(transpose_fn));
 }
 
+#if !defined(IS_MOBILE_PLATFORM)
+bool TryTransposeUsingXla(const CPUDevice& d, const Tensor& in,
+                          const absl::Span<const int32_t> perm,
+                          size_t elem_size_in_bytes, Tensor* out) {
+  if (in.NumElements() == 0) return true;
+
+  const int ndims = in.dims();
+  absl::InlinedVector<int64_t, 8> dims(ndims);
+  absl::InlinedVector<int64_t, 8> perm64(ndims);
+  for (int i = 0; i < ndims; ++i) {
+    dims[i] = in.dim_size(i);
+    perm64[i] = perm[i];
+  }
+
+  // TransposePlan uses a 64 MiB/thread threshold under kNone, which keeps
+  // multi-ms sub-64 MiB transposes single-threaded. Request kOutput contiguity
+  // above 2 MiB (1 MiB/thread) so Eigen thread-pool wakeups only happen when
+  // work exceeds dispatch overhead, without false sharing across chunks.
+  constexpr int64_t kMinBytesPerThread = 1 << 20;
+  const int max_threads = std::max<int>(1, d.numThreads());
+  const int target_threads =
+      max_threads > 1 && in.TotalBytes() >= 2 * kMinBytesPerThread
+          ? std::min<int>(max_threads, static_cast<int>(in.TotalBytes() /
+                                                        kMinBytesPerThread))
+          : 1;
+
+  xla::TransposePlan::Options options;
+  options.elem_size_in_bytes = elem_size_in_bytes;
+  options.dims = dims;
+  options.permutation = perm64;
+  options.num_threads = target_threads;
+  if (target_threads > 1) {
+    options.chunk_contiguity = xla::TransposePlan::ChunkContiguity::kOutput;
+  }
+
+  static absl::NoDestructor<xla::ThreadSafeTransposePlanCache> plan_cache(
+      /*capacity=*/1024);
+  absl::StatusOr<std::shared_ptr<xla::TransposePlan>> plan =
+      plan_cache->GetOrCreate(options);
+  if (!plan.ok()) return false;
+
+  const void* in_ptr = in.tensor_data().data();
+  void* out_ptr = const_cast<char*>(out->tensor_data().data());
+  if ((*plan)->Parallelism() <= 1) {
+    (*plan)->ExecuteChunk(0, in_ptr, out_ptr, /*input_is_global=*/true,
+                          /*output_is_global=*/true);
+    return true;
+  }
+
+  (*plan)->Execute(in_ptr, out_ptr, [&](std::function<void()> fn) {
+    d.getPool()->Schedule(std::move(fn));
+  });
+  return true;
+}
+#endif
+
 }  // namespace
 
 template <typename T, bool conjugate>
 struct Transpose<CPUDevice, T, conjugate> {
   static void run(const CPUDevice& d, const Tensor& in,
                   const absl::Span<const int32_t> perm, Tensor* out) {
+#if !defined(IS_MOBILE_PLATFORM)
+    if constexpr (!conjugate && std::is_trivially_copyable_v<T> &&
+                  (sizeof(T) == 1 || sizeof(T) == 2 || sizeof(T) == 4 ||
+                   sizeof(T) == 8 || sizeof(T) == 16)) {
+      if (TryTransposeUsingXla(d, in, perm, sizeof(T), out)) {
+        return;
+      }
+    }
+#endif
     switch (in.dims()) {
       case 2:
         internal::TransposeUsingEigen<CPUDevice, T, 2>(d, in, perm, conjugate,
@@ -138,6 +217,5 @@ struct Transpose<CPUDevice, T, conjugate> {
   }
 
 INSTANTIATE(CPUDevice)
-
 
 }  // namespace tensorflow
