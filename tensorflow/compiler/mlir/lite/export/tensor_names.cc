@@ -224,9 +224,8 @@ bool PrefersHierarchicalName(Value value, StringRef signature_name) {
 }
 
 void TensorNamer::SetName(Value value, StringRef name) {
-  auto [it, inserted] = name_counts_.try_emplace(name, 0);
-  ++it->second;
-  names_.try_emplace(value, it->first());
+  if (name.empty() || names_.contains(value)) return;
+  names_[value] = MakeUnique(name);
 }
 
 StringRef TensorNamer::GetName(Value value) {

@@ -45,8 +45,8 @@ bool PrefersHierarchicalName(Value value, llvm::StringRef signature_name);
 // Names tensors, uniquely across the whole model.
 class TensorNamer {
  public:
-  // Names `value` as `name`, unless it is already named. Names set this way
-  // are used verbatim, even if not unique.
+  // Names `value` as `name` (made unique across the model if `name` is already
+  // in use), unless `value` is already named or `name` is empty.
   void SetName(Value value, llvm::StringRef name);
 
   // Returns the name of `value`, deriving a unique one from its location if it
@@ -57,9 +57,11 @@ class TensorNamer {
   // `source` is reused if `source` isn't named yet.
   llvm::StringRef GetName(Value value, Value source);
 
- private:
+  // Returns `name` if unused, or `name` with a numeric suffix that is unique
+  // across the model.
   llvm::StringRef MakeUnique(llvm::StringRef name);
 
+ private:
   llvm::DenseMap<Value, llvm::StringRef> names_;
   // Number of times each name was requested; owns the name strings.
   llvm::StringMap<int> name_counts_;
