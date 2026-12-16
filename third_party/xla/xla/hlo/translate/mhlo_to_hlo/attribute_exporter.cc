@@ -72,31 +72,41 @@ namespace {
 
 using ::mlir::sdy::MeshAttr;
 
+// Returns a null MeshAttr if the mesh cannot be resolved from the
+// parsed xla.sdy.meshes frontend attribute.
 MeshAttr getSdyMeshAttr(mlir::sdy::TensorShardingAttr sharding,
                         std::optional<mlir::DictionaryAttr> sdy_meshes) {
   mlir::Attribute mesh_or_ref = sharding.getMeshOrRef();
   if (auto mesh = mlir::dyn_cast<MeshAttr>(mesh_or_ref); mesh != nullptr) {
     return mesh;
   }
-  if (sdy_meshes.has_value()) {
-    auto mesh_ref = mlir::cast<mlir::FlatSymbolRefAttr>(mesh_or_ref);
-    return mlir::cast<MeshAttr>(sdy_meshes->get(mesh_ref.getValue()));
+  if (sdy_meshes.has_value() && *sdy_meshes != nullptr) {
+    auto mesh_ref = mlir::dyn_cast<mlir::FlatSymbolRefAttr>(mesh_or_ref);
+    if (mesh_ref != nullptr) {
+      return mlir::dyn_cast_or_null<MeshAttr>(
+          sdy_meshes->get(mesh_ref.getValue()));
+    }
   }
 
-  CHECK(false) << "Mesh not found with name: "
-               << mlir::sdy::attributeToString(mesh_or_ref);
+  return nullptr;
 }
 
-OpSharding CreateOpShardingFromSdySharding(
+absl::StatusOr<OpSharding> CreateOpShardingFromSdySharding(
     mlir::sdy::TensorShardingAttr sdy_sharding,
     std::optional<mlir::DictionaryAttr> sdy_meshes,
     mlir::DictionaryAttr frontend_attrs) {
-  std::function<MeshAttr(mlir::sdy::TensorShardingAttr)> get_mesh_attr =
-      [&](mlir::sdy::TensorShardingAttr sharding) {
-        return getSdyMeshAttr(sharding, sdy_meshes);
-      };
-
-  return xla::sdy::convertToHloSharding(sdy_sharding, get_mesh_attr).ToProto();
+  // An unresolvable mesh reference is an InvalidArgument, matching
+  // FindMeshInFrontendAttributes.
+  MeshAttr mesh = getSdyMeshAttr(sdy_sharding, sdy_meshes);
+  if (mesh == nullptr) {
+    return InvalidArgument(
+        "Could not resolve mesh referenced by Shardy sharding: %s",
+        mlir::sdy::attributeToString(sdy_sharding.getMeshOrRef()));
+  }
+  return xla::sdy::convertToHloSharding(
+             sdy_sharding,
+             [mesh](mlir::sdy::TensorShardingAttr) { return mesh; })
+      .ToProto();
 }
 
 // Looks up a mesh in the module's frontend attributes.
@@ -136,13 +146,15 @@ absl::StatusOr<mlir::sdy::MeshAttr> FindMeshInFrontendAttributes(
                            failed_lookup_name);
   }
 
+  // A wrong-typed dictionary value leaves mesh_attr null and falls
+  // through to the InvalidArgument below.
   mlir::sdy::MeshAttr mesh_attr;
   if (auto mesh_val = parsed_dict.get(llvm::StringRef(
           failed_lookup_name.data(), failed_lookup_name.size()))) {
-    mesh_attr = mlir::cast<mlir::sdy::MeshAttr>(mesh_val);
+    mesh_attr = mlir::dyn_cast_or_null<mlir::sdy::MeshAttr>(mesh_val);
   } else if (parsed_dict.size() == 1) {
-    mesh_attr =
-        mlir::cast<mlir::sdy::MeshAttr>(parsed_dict.begin()->getValue());
+    mesh_attr = mlir::dyn_cast_or_null<mlir::sdy::MeshAttr>(
+        parsed_dict.begin()->getValue());
   }
 
   if (!mesh_attr) {
@@ -895,7 +907,8 @@ absl::StatusOr<std::vector<int64_t>> ConvertMlirArrayAttrToInt64Array(
   return converted_array;
 }
 
-std::optional<xla::OpSharding> ExtractShardyArgShardingFromFrontendAttrs(
+absl::StatusOr<std::optional<xla::OpSharding>>
+ExtractShardyArgShardingFromFrontendAttrs(
     mlir::func::FuncOp function, int64_t arg_num,
     std::optional<mlir::DictionaryAttr> sdy_meshes) {
   if (mlir::DictionaryAttr arg_frontend_attrs =
@@ -914,7 +927,8 @@ std::optional<xla::OpSharding> ExtractShardyArgShardingFromFrontendAttrs(
   return std::nullopt;
 }
 
-std::optional<xla::OpSharding> ExtractShardyResultShardingFromFrontendAttrs(
+absl::StatusOr<std::optional<xla::OpSharding>>
+ExtractShardyResultShardingFromFrontendAttrs(
     mlir::func::FuncOp function, int64_t res_num,
     std::optional<mlir::DictionaryAttr> sdy_meshes) {
   // If the result has a sharding, then the result will come from a custom call

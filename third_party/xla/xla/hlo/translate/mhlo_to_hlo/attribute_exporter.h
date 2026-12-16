@@ -93,15 +93,19 @@ std::optional<xla::OpSharding> ConvertSharding(mlir::StringRef sharding);
 
 // Returns an OpSharding that represents the Shardy sharding contained within
 // the frontend attributes of the argument at `arg_num` in `function`. Returns
-// std::nullopt if no sharding is found.
-std::optional<xla::OpSharding> ExtractShardyArgShardingFromFrontendAttrs(
+// std::nullopt if no sharding is found, or InvalidArgument if the sharding
+// references a mesh that cannot be resolved from `sdy_meshes`.
+absl::StatusOr<std::optional<xla::OpSharding>>
+ExtractShardyArgShardingFromFrontendAttrs(
     mlir::func::FuncOp function, int64_t arg_num,
     std::optional<mlir::DictionaryAttr> sdy_meshes);
 
 // Returns an OpSharding that represents the Shardy sharding contained within
 // the frontend attributes of the result at `res_num` in `function`. Returns
-// std::nullopt if no sharding is found.
-std::optional<xla::OpSharding> ExtractShardyResultShardingFromFrontendAttrs(
+// std::nullopt if no sharding is found, or InvalidArgument if the sharding
+// references a mesh that cannot be resolved from `sdy_meshes`.
+absl::StatusOr<std::optional<xla::OpSharding>>
+ExtractShardyResultShardingFromFrontendAttrs(
     mlir::func::FuncOp function, int64_t res_num,
     std::optional<mlir::DictionaryAttr> sdy_meshes);
 

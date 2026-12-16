@@ -1371,8 +1371,10 @@ std::optional<xla::OpSharding> CreateOpShardingFromAttribute(
   return xla::ConvertSharding(shardingAttr.getValue());
 }
 
-// Extracts argument and result shardings from function.
-void ExtractShardingsFromFunction(
+// Extracts argument and result shardings from function. Returns
+// InvalidArgument if a Shardy sharding references a mesh that cannot be
+// resolved from the module's xla.sdy.meshes frontend attribute.
+absl::Status ExtractShardingsFromFunction(
     mlir::func::FuncOp function,
     llvm::SmallVectorImpl<std::optional<xla::OpSharding>>* arg_shardings,
     llvm::SmallVectorImpl<std::optional<xla::OpSharding>>* ret_shardings,
@@ -1399,8 +1401,10 @@ void ExtractShardingsFromFunction(
       // functions just use the OpShardings to populate the HloInstructionProto
       // sharding field.
     } else if (is_entry_function) {
-      if (auto sharding = xla::ExtractShardyArgShardingFromFrontendAttrs(
-              function, i, sdy_meshes)) {
+      ABSL_ASSIGN_OR_RETURN(std::optional<xla::OpSharding> sharding,
+                       xla::ExtractShardyArgShardingFromFrontendAttrs(
+                           function, i, sdy_meshes));
+      if (sharding.has_value()) {
         (*arg_shardings)[i] = sharding;
       }
     }
@@ -1417,12 +1421,15 @@ void ExtractShardingsFromFunction(
         (*ret_shardings)[i] = xla::ConvertSharding(sharding.getValue());
       }
     } else if (is_entry_function) {
-      if (auto sharding = xla::ExtractShardyResultShardingFromFrontendAttrs(
-              function, i, sdy_meshes)) {
+      ABSL_ASSIGN_OR_RETURN(std::optional<xla::OpSharding> sharding,
+                       xla::ExtractShardyResultShardingFromFrontendAttrs(
+                           function, i, sdy_meshes));
+      if (sharding.has_value()) {
         (*ret_shardings)[i] = sharding;
       }
     }
   }
+  return absl::OkStatus();
 }
 
 struct OpLoweringContext {
@@ -5932,8 +5939,11 @@ LogicalResult ConvertToHloModule::RunOnFunction(mlir::func::FuncOp f) {
       value_original_values_[f.getArgument(i)] = *arg_original_value_protos[i];
     }
   }
-  ExtractShardingsFromFunction(f, &arg_shardings, &ret_shardings,
-                               entry_function, this);
+  absl::Status shardings_status = ExtractShardingsFromFunction(
+      f, &arg_shardings, &ret_shardings, entry_function, this);
+  if (!shardings_status.ok()) {
+    return f.emitError(xla::ToStringRef(shardings_status.message()));
+  }
   xla::XlaComputationId computation;
   if (failed(LowerBasicBlockAsFunction(
           &f.front(), builder.get(), entry_function, false,
