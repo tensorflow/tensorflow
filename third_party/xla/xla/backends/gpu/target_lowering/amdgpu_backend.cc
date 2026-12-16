@@ -616,6 +616,16 @@ absl::Status AMDGPUTargetModuleLinker(llvm::Module* module,
     return xla::Internal("Incompatible compute capability was specified.");
   }
 
+  llvm::Triple::SubArchType subarch =
+      llvm::AMDGPU::getSubArchFromGPUName(compute_capability->gfx_version());
+  if (subarch == llvm::Triple::NoSubArch) {
+    return xla::Internal("Cannot get subarch from gfx version: %s",
+                         compute_capability->gfx_version());
+  }
+  llvm::Triple module_triple(module->getTargetTriple());
+  module_triple.setArch(llvm::Triple::amdgpu, subarch);
+  module->setTargetTriple(module_triple);
+
   ABSL_RETURN_IF_ERROR(amdgpu::LinkROCDLIfNecessary(
       module, compute_capability->gfx_version(), debug_options));
 

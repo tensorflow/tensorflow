@@ -375,6 +375,38 @@ xla_cc_test(
 )
 
 xla_cc_test(
+    name = "amdgpu_backend_test",
+    size = "small",
+    srcs = ["amdgpu_backend_test.cc"],
+    data = [
+        "tests_data/amdgpu_xla_loop_fusion.ll",
+    ],
+    tags = if_google([
+        "notap",
+        "manual",
+        "nobuilder",
+    ]) + [
+        "gpu",
+        "rocm-only",
+    ],
+    deps = [
+        ":amdgpu_backend",
+        ":load_ir_module",
+        "//xla:debug_options_flags",
+        "//xla:xla_proto_cc",
+        "//xla/stream_executor:device_description",
+        "//xla/stream_executor/rocm:rocm_compute_capability",
+        "//xla/tsl/platform:test",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_googletest//:gtest_main",
+        "@llvm-project//llvm:Core",
+        "@llvm-project//llvm:Support",
+        "@tsl//tsl/platform:path",
+    ],
+)
+
+xla_cc_test(
     name = "load_ir_module_test",
     size = "small",
     srcs = ["load_ir_module_test.cc"],
