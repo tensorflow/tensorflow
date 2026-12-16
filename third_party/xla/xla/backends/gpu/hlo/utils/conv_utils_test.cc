@@ -15,8 +15,10 @@ limitations under the License.
 
 #include "xla/backends/gpu/hlo/utils/conv_utils.h"
 
+#include <memory>
 #include <optional>
 
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include "absl/log/check.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
@@ -24,6 +26,7 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
+#include "xla/hlo/testlib/verified_hlo_module.h"
 #include "xla/service/hlo.pb.h"
 #include "xla/service/shape_inference.h"
 #include "xla/shape_util.h"
@@ -305,6 +308,38 @@ TEST_F(ConvUtilsTest, BackwardInputConvolveUnevenPaddingOnActivations) {
   EXPECT_EQ(1, backward_conv_col_dim.padding_high());
   EXPECT_EQ(restored_dims.kernel_input_feature_dimension(), 2);
   EXPECT_EQ(restored_dims.kernel_output_feature_dimension(), 3);
+}
+
+TEST_F(ConvUtilsTest, MatchBackwardInputRejects4DSpatial) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(R"hlo(
+    HloModule Test
+    ENTRY Test {
+      grad_output = f32[1,3,3,3,3,4] parameter(0)
+      filter = f32[2,2,2,2,8,4] parameter(1)
+      rev_filter = f32[2,2,2,2,8,4] reverse(filter), dimensions={0,1,2,3}
+      ROOT conv = f32[1,4,4,4,4,8] convolution(grad_output, rev_filter),
+          window={size=2x2x2x2 pad=1_1x1_1x1_1x1_1},
+          dim_labels=b0123f_0123oi->b0123f
+    })hlo"));
+  EXPECT_FALSE(
+      MatchBackwardInput(module->entry_computation()->root_instruction())
+          .has_value());
+}
+
+TEST_F(ConvUtilsTest, MatchBackwardFilterRejects4DSpatial) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(R"hlo(
+    HloModule Test
+    ENTRY Test {
+      input = f32[2,4,4,4,4,4] parameter(0)
+      grad_output = f32[2,3,3,3,3,8] parameter(1)
+      ROOT conv = f32[2,2,2,2,4,8] convolution(input, grad_output),
+          window={size=3x3x3x3}, dim_labels=f0123b_i0123o->0123bf
+    })hlo"));
+  EXPECT_FALSE(
+      MatchBackwardFilter(module->entry_computation()->root_instruction())
+          .has_value());
 }
 
 }  // anonymous namespace
