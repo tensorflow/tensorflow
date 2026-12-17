@@ -250,6 +250,19 @@ tf_kernel_library(
     ],
 )
 
+tf_cc_test(
+    name = "decode_image_op_test",
+    size = "small",
+    srcs = ["decode_image_op_test.cc"],
+    deps = [
+        ":decode_image_op",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
+    ] + IMAGE_TEST_DEPS,
+)
+
 tf_kernel_library(
     name = "draw_bounding_box_op",
     prefix = "draw_bounding_box_op",
