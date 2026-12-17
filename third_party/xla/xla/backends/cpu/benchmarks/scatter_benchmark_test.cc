@@ -39,7 +39,7 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/parser/hlo_parser.h"
-#include "xla/hlo/transforms/expanders/scatter_simplifier.h"
+#include "xla/hlo/utils/hlo_invariants.h"
 #include "xla/literal.h"
 #include "xla/literal_util.h"
 #include "xla/shape.h"
@@ -611,8 +611,7 @@ void BM_SimpleScatterReduceF32_R3(benchmark::State& state,
     CHECK_OK(module.status());
     const HloInstruction* scatter =
         (*module)->entry_computation()->root_instruction();
-    CHECK(ScatterSimplifier::IsSimplifiedScatter(
-        Cast<HloScatterInstruction>(scatter)));
+    CHECK(IsSimplifiedScatter(Cast<HloScatterInstruction>(scatter)));
   }
 
   std::minstd_rand0 engine;

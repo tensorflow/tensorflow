@@ -139,7 +139,7 @@ py_library(
     name = "eager_pip",
     strict_deps = True,
     type_checking = False,
-    visibility = ["//tensorflow:internal"],
+    visibility = ["//visibility:private"],
     deps = [
         ":backprop",
         ":benchmarks_test_base",

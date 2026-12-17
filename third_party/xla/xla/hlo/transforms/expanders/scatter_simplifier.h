@@ -77,8 +77,6 @@ class ScatterSimplifier : public OpExpanderPass {
 
   absl::string_view name() const override { return "scatter_simplifier"; }
 
-  static bool IsSimplifiedScatter(const HloScatterInstruction* scatter);
-
   // Returns the length of the contiguous run of operand elements that each
   // scatter index writes, assuming default (descending) layouts, if the
   // operand dimensions were reordered by `permutation`. An empty
