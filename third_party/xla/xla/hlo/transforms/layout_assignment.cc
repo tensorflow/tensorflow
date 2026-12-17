@@ -49,8 +49,6 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/ir/hlo_sharding.h"
-#include "xla/hlo/transforms/simplifiers/hlo_dce.h"
-#include "xla/hlo/transforms/simplifiers/tuple_simplifier.h"
 #include "xla/layout.h"
 #include "xla/layout_util.h"
 #include "xla/map_util.h"
@@ -794,16 +792,14 @@ absl::Status LayoutAssignment::AddCallConstraints(HloInstruction* instruction) {
   }
   const ComputationLayout& called_computation_layout =
       computation_constraints(instruction->to_apply()).computation_layout();
-  auto result_shape = UnShardedShape(
-      instruction, called_computation_layout.result_layout().shape(), -1);
-  ABSL_RETURN_IF_ERROR(SetInstructionLayout(result_shape, instruction));
+  ABSL_RETURN_IF_ERROR(SetInstructionLayout(
+      called_computation_layout.result_layout().shape(), instruction));
   TF_RET_CHECK(instruction->operand_count() ==
                called_computation_layout.parameter_count());
   for (int64_t i = 0; i < instruction->operand_count(); ++i) {
-    auto operand_shape = UnShardedShape(
-        instruction, called_computation_layout.parameter_layout(i).shape(), i);
-    ABSL_RETURN_IF_ERROR(SetOperandLayout(operand_shape, instruction, i,
-                                     /*mandatory=*/true, /*dfs=*/true));
+    ABSL_RETURN_IF_ERROR(SetOperandLayout(
+        called_computation_layout.parameter_layout(i).shape(), instruction, i,
+        /*mandatory=*/true, /*dfs=*/true));
   }
   return absl::OkStatus();
 }
@@ -1214,7 +1210,6 @@ absl::StatusOr<HloInstruction*> LayoutAssignment::CreateCopyWithNewLayout(
     HloInstruction* copy =
         instruction->parent()->AddInstruction(HloInstruction::CreateUnary(
             instruction->shape(), HloOpcode::kCopy, instruction));
-    RegisterAddedCopy(copy);
     SetupCopiedInstruction(*instruction, copy, {});
     LayoutUtil::ClearLayout(copy->mutable_shape());
     ABSL_RETURN_IF_ERROR(LayoutUtil::CopyLayoutBetweenShapes(shape_with_layout,
@@ -1503,13 +1498,12 @@ absl::Status LayoutAssignment::CheckLayouts(
             for (int64_t i = 0; i < boundary.num_parameters(); ++i) {
               TF_RET_CHECK(
                   callee_layout.parameter_layout(i).MatchesLayoutInShape(
-                      ShardedShape(instruction,
-                                   boundary.caller_operand(i)->shape(), i),
+                      boundary.caller_operand(i)->shape(),
                       /*minor_to_major_only=*/true));
             }
             if (boundary.root_feeds_callsite) {
               TF_RET_CHECK(callee_layout.result_layout().MatchesLayoutInShape(
-                  ShardedShape(instruction, instruction->shape(), -1),
+                  instruction->shape(),
                   /*minor_to_major_only=*/true));
               TF_RET_CHECK(callee_layout.result_layout().MatchesLayoutInShape(
                   boundary.callee_root()->shape(),
@@ -2831,8 +2825,6 @@ absl::Status LayoutAssignment::AssignLayouts(LayoutConstraints& constraints) {
     }
 
     VLOG(3) << "Resulting instruction:" << instruction->ToString() << "\n";
-    // Execute extra verification step once the layout has been finalized.
-    ABSL_RETURN_IF_ERROR(Verify(instruction));
 
     // Shape must be valid.
     ABSL_RETURN_IF_ERROR(
@@ -3075,13 +3067,6 @@ absl::Status LayoutAssignment::AddCustomCallConstraints(
     }
   }
   return absl::OkStatus();
-}
-
-void LayoutAssignment::RecordUnconstrainedLayoutInstructions() {
-  for (HloValue::Id buffer_id : unconstrained_buffer_ids_) {
-    unconstrained_layout_instructions_.insert(
-        dataflow_analysis_->GetValue(buffer_id).instruction());
-  }
 }
 
 absl::Status LayoutAssignment::AssignLayoutsToUnconstrainedBuffers(
@@ -3386,7 +3371,7 @@ absl::StatusOr<bool> LayoutAssignment::RunImpl(
     const absl::flat_hash_set<absl::string_view>& execution_threads) {
   // All layouts are reset then reassigned by this pass.
   VLOG(2) << "Running layout assignment on module " << module->name();
-  ABSL_RETURN_IF_ERROR(Init(module));
+  Init(module);
 
   ABSL_RETURN_IF_ERROR(PrepareHloForLayoutAssignment(module, execution_threads));
 
@@ -3427,7 +3412,6 @@ absl::StatusOr<bool> LayoutAssignment::RunImpl(
     // before assigning any default unconstrained layouts.
     ABSL_RETURN_IF_ERROR(HloDataflowPropagation::Run(computations_to_work));
 
-    RecordUnconstrainedLayoutInstructions();
     propagate_cross_computation_constraints_ = true;
     ABSL_RETURN_IF_ERROR(AssignLayoutsToUnconstrainedBuffers(entry_constraints));
     propagate_cross_computation_constraints_ = false;
@@ -3645,7 +3629,7 @@ bool LayoutAssignment::IsAtMostRank1(const Shape& shape) {
   return true;
 }
 
-absl::Status LayoutAssignment::Init(HloModule* module) {
+void LayoutAssignment::Init(HloModule* module) {
   copy_disabled_while_computations_ =
       WhileUtil::GetCopyDisabledWhileLoopComputations(module);
   entry_computation_ = nullptr;
@@ -3653,30 +3637,6 @@ absl::Status LayoutAssignment::Init(HloModule* module) {
   conditional_mismatch_.clear();
   current_priority_ = LayoutConstraint::kBeginningPriority;
   while_layout_changed_ = false;
-  // Clear all the copies which have been added, and all the related
-  // instructions (like GTE and tuples).
-  if (!added_copies_.empty()) {
-    std::vector<HloInstruction*> copies_to_remove(added_copies_.begin(),
-                                                  added_copies_.end());
-    // Ensure determinism.
-    absl::c_sort(copies_to_remove,
-                 [](const HloInstruction* a, const HloInstruction* b) {
-                   return a->unique_id() < b->unique_id();
-                 });
-    for (HloInstruction* instruction : copies_to_remove) {
-      VLOG(5) << "Removing added copy: " << instruction->ToString();
-      HloComputation* computation = instruction->parent();
-      ABSL_RETURN_IF_ERROR(
-          instruction->ReplaceAllUsesWith(instruction->mutable_operand(0)));
-      ABSL_RETURN_IF_ERROR(computation->RemoveInstruction(instruction));
-    }
-    added_copies_.clear();
-    TupleSimplifier tuple_simplifier;
-    HloDCE dce;
-    ABSL_RETURN_IF_ERROR(tuple_simplifier.Run(module).status());
-    ABSL_RETURN_IF_ERROR(dce.Run(module).status());
-  }
-  return absl::OkStatus();
 }
 
 absl::Status LayoutAssignment::ClearPreviousPassSideEffects(
@@ -3689,7 +3649,6 @@ absl::Status LayoutAssignment::ClearPreviousPassSideEffects(
     }
   }
   ClearAddedConstraints();
-  unconstrained_layout_instructions_.clear();
   unconstrained_buffer_ids_.clear();
   buffer_constraints_.Clear();
   // buffer_sets_cache_ stays: it depends only on dataflow_analysis_, which
