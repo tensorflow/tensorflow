@@ -648,6 +648,9 @@ Schedule MakeRowMajorSchedule(
     schedule.dim_id_to_pid_expr[dim_id] = expr;
   }
   schedule.num_tiles = Product(block_counts);
+  if (!block_counts.empty()) {
+    schedule.innermost_block_count = block_counts.back();
+  }
   return schedule;
 }
 

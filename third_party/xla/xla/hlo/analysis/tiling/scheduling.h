@@ -67,6 +67,11 @@ struct Schedule {
   // block's index counted from the phase's first block.
   SymbolicExpr num_tiles_for_pid_expr;
 
+  // Block count of the fastest-varying component of the flat tile id, i.e. the
+  // last of the block counts the tile id is delinearized over. 0 when the
+  // schedule is not a plain row-major delinearization of a single flat grid.
+  int64_t innermost_block_count = 0;
+
   // This allows GUnit to print the tile.
   template <typename Sink>
   friend void AbslStringify(Sink& sink, const Schedule& tiled_hlo) {

@@ -1,0 +1,38 @@
+// RUN: fusion_to_triton %s | FileCheck %s
+
+// 15 M-tiles x 3 N-tiles with group_size 2, so the last group holds a single
+// row and `rows_in_group` has to clamp.
+// CHECK-DAG: #xla.indexing_map<"(pid) -> ((pid / 3) * 32), domain: pid in [0, 44]">
+// CHECK-DAG: #xla.indexing_map<"(pid) -> ((pid mod 3) * 32), domain: pid in [0, 44]">
+// CHECK-LABEL: xtile.entry_func @triton_fn(
+// CHECK-SAME:    %[[PID:[a-zA-Z0-9]*]]: index {xla.range = [0 : index, 44 : index]})
+// CHECK:      %[[PID_I32:.*]] = arith.index_cast %[[PID]] : index to i32
+// CHECK:      %[[GROUP:.*]] = arith.divsi %[[PID_I32]], %c6_i32
+// CHECK:      %[[FIRST:.*]] = arith.muli %[[GROUP]], %c2_i32
+// CHECK:      %[[REM:.*]] = arith.remsi %[[PID_I32]], %c6_i32
+// CHECK:      %[[LEFT:.*]] = arith.subi %c15_i32, %[[FIRST]]
+// CHECK:      %[[SIZE:.*]] = arith.minsi %[[LEFT]], %c2_i32
+// CHECK:      %[[OFFSET:.*]] = arith.remsi %[[REM]], %[[SIZE]]
+// CHECK:      %[[ROW:.*]] = arith.addi %[[FIRST]], %[[OFFSET]]
+// CHECK:      %[[COL:.*]] = arith.divsi %[[REM]], %[[SIZE]]
+// CHECK:      %[[SCALED:.*]] = arith.muli %[[ROW]], %c3_i32
+// CHECK:      %[[FLAT:.*]] = arith.addi %[[SCALED]], %[[COL]]
+// CHECK:      %[[REMAPPED:.*]] = arith.index_cast %[[FLAT]] {xla.range = [0 : index, 44 : index]} : i32 to index
+// CHECK-NOT:  xla.apply_indexing #{{.*}}(%[[PID]])
+// CHECK:      xla.apply_indexing #{{.*}}(%[[REMAPPED]])
+// CHECK-NOT:  xla.apply_indexing #{{.*}}(%[[PID]])
+// CHECK:      xtile.return
+
+fusion {
+  lhs = f32[480,256] parameter(0)
+  rhs = f32[4,256,96] parameter(1)
+  gs = s32[4] parameter(2)
+  ROOT rd = f32[480,96] ragged-dot(lhs, rhs, gs), lhs_contracting_dims={1}, rhs_contracting_dims={1}, lhs_ragged_dims={0}, rhs_group_dims={0}
+}
+ENTRY main {
+  p0 = f32[480,256] parameter(0)
+  p1 = f32[4,256,96] parameter(1)
+  p2 = s32[4] parameter(2)
+  ROOT fusion = f32[480,96] fusion(p0, p1, p2), kind=kCustom, calls=fusion,
+    backend_config={"fusion_backend_config":{"kind":"__triton","block_level_fusion_config":{"output_tiles":[{"sizes":["32","32"]}],"sequential_tile_sizes":["1","32"],"num_warps":"4","num_ctas":1,"num_stages":1,"group_size":2}}}
+}

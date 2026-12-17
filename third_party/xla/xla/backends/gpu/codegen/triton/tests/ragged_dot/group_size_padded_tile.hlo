@@ -1,0 +1,36 @@
+// RUN: fusion_to_triton %s | FileCheck %s
+
+// The M tile size 24 is padded to 32 before the tiling space is built, so the
+// schedule has ceil(384/32) = 12 M-tiles, not the ceil(384/24) = 16 the
+// configured size suggests. The swizzle has to use the schedule's count, or it
+// maps program ids past the end of the grid.
+// CHECK-DAG: #xla.indexing_map<"(pid) -> ((pid / 3) * 32), domain: pid in [0, 35]">
+// CHECK-LABEL: xtile.entry_func @triton_fn(
+// CHECK-SAME:    %[[PID:[a-zA-Z0-9]*]]: index {xla.range = [0 : index, 35 : index]})
+// CHECK:      %[[PID_I32:.*]] = arith.index_cast %[[PID]] : index to i32
+// CHECK:      %[[GROUP:.*]] = arith.divsi %[[PID_I32]], %c6_i32
+// CHECK:      %[[FIRST:.*]] = arith.muli %[[GROUP]], %c2_i32
+// CHECK:      %[[REM:.*]] = arith.remsi %[[PID_I32]], %c6_i32
+// CHECK:      %[[LEFT:.*]] = arith.subi %c12_i32, %[[FIRST]]
+// CHECK:      %[[SIZE:.*]] = arith.minsi %[[LEFT]], %c2_i32
+// CHECK:      %[[OFFSET:.*]] = arith.remsi %[[REM]], %[[SIZE]]
+// CHECK:      %[[ROW:.*]] = arith.addi %[[FIRST]], %[[OFFSET]]
+// CHECK:      %[[COL:.*]] = arith.divsi %[[REM]], %[[SIZE]]
+// CHECK:      %[[SCALED:.*]] = arith.muli %[[ROW]], %c3_i32
+// CHECK:      %[[FLAT:.*]] = arith.addi %[[SCALED]], %[[COL]]
+// CHECK:      %[[REMAPPED:.*]] = arith.index_cast %[[FLAT]] {xla.range = [0 : index, 35 : index]} : i32 to index
+// CHECK:      xtile.return
+
+fusion {
+  lhs = f32[384,256] parameter(0)
+  rhs = f32[4,256,96] parameter(1)
+  gs = s32[4] parameter(2)
+  ROOT rd = f32[384,96] ragged-dot(lhs, rhs, gs), lhs_contracting_dims={1}, rhs_contracting_dims={1}, lhs_ragged_dims={0}, rhs_group_dims={0}
+}
+ENTRY main {
+  p0 = f32[384,256] parameter(0)
+  p1 = f32[4,256,96] parameter(1)
+  p2 = s32[4] parameter(2)
+  ROOT fusion = f32[384,96] fusion(p0, p1, p2), kind=kCustom, calls=fusion,
+    backend_config={"fusion_backend_config":{"kind":"__triton","block_level_fusion_config":{"output_tiles":[{"sizes":["24","32"]}],"sequential_tile_sizes":["1","32"],"num_warps":"4","num_ctas":1,"num_stages":1,"group_size":2}}}
+}
