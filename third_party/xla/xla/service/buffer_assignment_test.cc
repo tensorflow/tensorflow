@@ -35,6 +35,7 @@ limitations under the License.
 #include "absl/status/statusor.h"
 #include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
+#include "absl/strings/str_join.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
 #include "xla/comparison_util.h"
@@ -7944,6 +7945,266 @@ TEST_F(BufferAssignmentTest,
                        buffers->GetUniqueTopLevelSlice(b));
   EXPECT_EQ(b_slice.allocation()->page_id(), 1);
   EXPECT_EQ(b_slice.offset(), 512);
+}
+
+// Returns the sorted [start_page, end_page) ranges of all preallocated temp
+// allocations in `buffers`.
+std::vector<std::pair<int64_t, int64_t>> CollectTempPageRanges(
+    const BufferAssignment& buffers) {
+  std::vector<std::pair<int64_t, int64_t>> ranges;
+  for (const BufferAllocation& alloc : buffers.Allocations()) {
+    if (alloc.IsPreallocatedTempBuffer()) {
+      ranges.push_back({alloc.page_id(),
+                        alloc.page_id() + buffers.AllocationNumPages(alloc)});
+    }
+  }
+  absl::c_sort(ranges);
+  return ranges;
+}
+
+// A temp buffer larger than the page size gets its own run of consecutive
+// pages after the single pages, and unpaged temp allocations (such as tuples)
+// that overflow page 0 pack into fresh pages after the multi page range.
+TEST_F(BufferAssignmentTest, MultiPageBufferLargerThanPage) {
+  constexpr absl::string_view kHloText = R"(
+HloModule test, is_scheduled=true
+
+ENTRY main {
+  input = f32[600] parameter(0)
+  large_temp = f32[600] negate(input)
+  small_temp_0 = f32[255] slice(large_temp), slice={[0:255]}
+  small_temp_1 = f32[255] negate(small_temp_0)
+  tuple_0 = (f32[255], f32[255]) tuple(small_temp_1, small_temp_1)
+  tuple_1 = (f32[600], f32[255]) tuple(input, small_temp_1)
+  ROOT root_slice = f32[1] slice(small_temp_1), slice={[0:1]}
+}
+)";
+  constexpr int64_t kPageSizeBytes = 1024;
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHloText));
+  module->mutable_config().set_page_size_kib(kPageSizeBytes / 1024);
+  std::unique_ptr<BufferAssignment> buffers =
+      RunBufferAssignmentWithSequentialOrdering(module.get());
+
+  // small_temp_0 and small_temp_1 fill page 0 (1020 B), large_temp (2400 B)
+  // spans pages [1, 4), and both 16 B tuple tables pack into page 4.
+  EXPECT_THAT(CollectTempPageRanges(*buffers),
+              ElementsAre(Pair(0, 1), Pair(1, 4), Pair(4, 5)));
+  EXPECT_EQ(buffers->AllocationNumPages(BufferAllocation(0, 0, 0)), 1);
+  EXPECT_EQ(buffers->AllocationNumPages(BufferAllocation(0, kPageSizeBytes, 0)),
+            1);
+  EXPECT_EQ(
+      buffers->AllocationNumPages(BufferAllocation(0, kPageSizeBytes + 1, 0)),
+      2);
+  EXPECT_EQ(buffers->AllocationNumPages(
+                BufferAllocation(0, kPageSizeBytes + 1, /*color=*/1)),
+            1);
+}
+
+// Verifies CombineTempAllocations edge cases under paging:
+// 1. Without single page heap allocations, unpaged tuples do not join a multi
+//    page allocation on page 0.
+// 2. Alignment rounding pushes a near full single page allocation over
+//    page_size and moves the tuple to a fresh page.
+// 3. An unpaged multi page tuple moves past taken pages without overlap.
+TEST_F(BufferAssignmentTest, MultiPageBufferCombiningAndAlignmentEdgeCases) {
+  constexpr int64_t kPageSizeBytes = 1024;
+  auto run_and_collect = [&](absl::string_view hlo_text, int64_t alignment = 1)
+      -> absl::StatusOr<std::vector<std::pair<int64_t, int64_t>>> {
+    auto module = ParseAndReturnVerifiedModule(hlo_text);
+    if (!module.ok()) {
+      return module.status();
+    }
+    (*module)->mutable_config().set_page_size_kib(kPageSizeBytes / 1024);
+    std::unique_ptr<BufferAssignment> buffers =
+        RunBufferAssignmentWithSequentialOrdering(module->get(), alignment);
+    return CollectTempPageRanges(*buffers);
+  };
+
+  // Case 1: Only a multi page temp buffer (large_temp) and a tuple table.
+  EXPECT_THAT(run_and_collect(R"(
+HloModule no_single_page, is_scheduled=true
+
+ENTRY main {
+  input = f32[600] parameter(0)
+  large_temp = f32[600] negate(input)
+  tuple_0 = (f32[600], f32[600]) tuple(large_temp, input)
+  ROOT root_slice = f32[1] slice(large_temp), slice={[0:1]}
+}
+)"),
+              absl_testing::IsOkAndHolds(ElementsAre(Pair(0, 3), Pair(3, 4))));
+
+  // Case 2: Alignment rounding (512 B) pushes 516 B to 1024 B, so adding a
+  // 16 B tuple exceeds 1024 B and moves the tuple to page 1.
+  EXPECT_THAT(run_and_collect(R"(
+HloModule align_overflow, is_scheduled=true
+
+ENTRY main {
+  input = f32[129] parameter(0)
+  small_temp = f32[129] negate(input)
+  tuple_0 = (f32[129], f32[129]) tuple(small_temp, input)
+  ROOT root_slice = f32[1] slice(small_temp), slice={[0:1]}
+}
+)",
+                              /*alignment=*/512),
+              absl_testing::IsOkAndHolds(ElementsAre(Pair(0, 1), Pair(1, 2))));
+
+  // Case 3: A large unpaged tuple (> 1 page: 129 elements * 8 B = 1032 B)
+  // collides with small_temp on page 0 and moves immediately to [1, 3) without
+  // leaving an empty page hole.
+  const std::string huge_tuple_hlo = absl::StrCat(
+      "HloModule huge_tuple, is_scheduled=true\nENTRY main {\n"
+      "  input = f32[10] parameter(0)\n"
+      "  small_temp = f32[10] negate(input)\n"
+      "  large_tuple = (",
+      absl::StrJoin(std::vector<absl::string_view>(129, "f32[10]"), ", "),
+      ") tuple(",
+      absl::StrJoin(std::vector<absl::string_view>(129, "small_temp"), ", "),
+      ")\n"
+      "  ROOT root_slice = f32[1] slice(small_temp), slice={[0:1]}\n"
+      "}\n");
+  EXPECT_THAT(run_and_collect(huge_tuple_hlo),
+              absl_testing::IsOkAndHolds(ElementsAre(Pair(0, 1), Pair(1, 3))));
+
+  // Case 4: Three concurrent multi page heaps (3, 2, and 2 pages) get
+  // contiguous non overlapping page ranges without holes.
+  EXPECT_THAT(run_and_collect(R"(
+HloModule three_multi_page, is_scheduled=true
+
+ENTRY main {
+  input = f32[600] parameter(0)
+  a = f32[600] negate(input)
+  b = f32[400] slice(input), slice={[0:400]}
+  c = f32[400] negate(b)
+  a_slice = f32[1] slice(a), slice={[0:1]}
+  b_slice = f32[1] slice(b), slice={[0:1]}
+  c_slice = f32[1] slice(c), slice={[0:1]}
+  ab = f32[1] add(a_slice, b_slice)
+  ROOT out = f32[1] add(ab, c_slice)
+}
+)"),
+              absl_testing::IsOkAndHolds(
+                  ElementsAre(Pair(0, 1), Pair(1, 4), Pair(4, 6), Pair(6, 8))));
+
+  // Case 5: Under FAST_MERGE (which preserves live range start order for
+  // unpaged tuples), CombineTempAllocations orders unpaged kPagingColor
+  // allocations largest first so (400, 400, 600, 600) packs into 2 pages.
+  auto tuple_of = [](int count, absl::string_view type,
+                     absl::string_view elem) {
+    return absl::StrCat(
+        "(", absl::StrJoin(std::vector<absl::string_view>(count, type), ", "),
+        ") tuple(",
+        absl::StrJoin(std::vector<absl::string_view>(count, elem), ", "), ")");
+  };
+  const std::string unpaged_size_sort_hlo = absl::StrCat(
+      "HloModule unpaged_size_sort, is_scheduled=true\nENTRY main {\n"
+      "  p = f32[10] parameter(0)\n"
+      "  t0 = ",
+      tuple_of(50, "f32[10]", "p"), "\n  t1 = ", tuple_of(50, "f32[10]", "p"),
+      "\n  t2 = ", tuple_of(75, "f32[10]", "p"),
+      "\n  t3 = ", tuple_of(75, "f32[10]", "p"),
+      "\n"
+      "  g0 = f32[10] get-tuple-element(t0), index=0\n"
+      "  g1 = f32[10] get-tuple-element(t1), index=0\n"
+      "  g2 = f32[10] get-tuple-element(t2), index=0\n"
+      "  g3 = f32[10] get-tuple-element(t3), index=0\n"
+      "  ROOT r = (f32[10], f32[10], f32[10], f32[10]) tuple(g0, g1, g2, g3)\n"
+      "}\n");
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> unpaged_module,
+                       ParseAndReturnVerifiedModule(unpaged_size_sort_hlo));
+  unpaged_module->mutable_config().set_page_size_kib(kPageSizeBytes / 1024);
+  BufferAssigner::Options fast_opts;
+  fast_opts.allocate_buffers_for_constants = true;
+  fast_opts.colorer = BufferAssigner::DefaultColorer();
+  fast_opts.assignment_algorithm_for_computations_without_ordering =
+      buffer_assignment::
+          AssignmentAlgorithmForComputationsWithoutOrderingProto::FAST_MERGE;
+  fast_opts.supports_fast_buffer_assignment = [](LogicalBuffer::Color) {
+    return true;
+  };
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<BufferAssignment> unpaged_buffers,
+      BufferAssigner::Run(
+          unpaged_module.get(),
+          std::make_unique<SequentialHloOrdering>(unpaged_module->schedule()),
+          &BufferSizeBytes, &alias_info_,
+          [](LogicalBuffer::Color) { return 1; }, std::move(fast_opts)));
+  EXPECT_THAT(CollectTempPageRanges(*unpaged_buffers),
+              ElementsAre(Pair(0, 1), Pair(1, 2)));
+}
+
+TEST_F(BufferAssignmentTest,
+       MultiPageCombineTempAllocationsPreservesNonPagingFixedZeroOffsetFirst) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule MultiPageCombineTempAllocationsPreservesNonPagingFixedZeroOffsetFirst, is_scheduled=true
+
+ENTRY main {
+  p0 = f32[150]{0:S(0)} parameter(0)
+  sflag_heap = f32[32]{0:S(8)} custom-call(p0), custom_call_target="HeapTemp"
+  sflag_fixed = f32[16]{0:S(8)} custom-call(p0), custom_call_target="FixedZero"
+  hbm_heap = f32[32]{0:S(0)} custom-call(p0), custom_call_target="HbmHeapTemp"
+  hbm_fixed = f32[16]{0:S(0)} custom-call(p0), custom_call_target="HbmFixedZero"
+  use_heap = f32[32]{0:S(8)} negate(sflag_heap)
+  use_heap_slice = f32[16]{0:S(8)} slice(use_heap), slice={[0:16]}
+  use_fixed = f32[16]{0:S(8)} negate(sflag_fixed)
+  out_s8 = f32[16]{0:S(8)} add(use_heap_slice, use_fixed)
+  use_hbm_heap = f32[32]{0:S(0)} negate(hbm_heap)
+  use_hbm_heap_slice = f32[16]{0:S(0)} slice(use_hbm_heap), slice={[0:16]}
+  use_hbm_fixed = f32[16]{0:S(0)} negate(hbm_fixed)
+  out_s0 = f32[16]{0:S(0)} add(use_hbm_heap_slice, use_hbm_fixed)
+  out_s8_copy = f32[16]{0:S(0)} copy(out_s8)
+  ROOT out = f32[16]{0:S(0)} add(out_s8_copy, out_s0)
+}
+)hlo";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  module->mutable_config().set_page_size_kib(1);
+
+  const HloInstruction* sflag_fixed =
+      module->entry_computation()->GetInstructionWithName("sflag_fixed");
+  const HloInstruction* sflag_heap =
+      module->entry_computation()->GetInstructionWithName("sflag_heap");
+  const HloInstruction* hbm_fixed =
+      module->entry_computation()->GetInstructionWithName("hbm_fixed");
+  const HloInstruction* hbm_heap =
+      module->entry_computation()->GetInstructionWithName("hbm_heap");
+
+  BufferAssigner::Options opts;
+  opts.allocate_buffers_for_constants = true;
+  opts.colorer = BufferAssigner::DefaultColorer();
+  opts.fixed_offset = [sflag_fixed, hbm_fixed](
+                          const HloAliasAnalysis&, const HloInstruction* inst,
+                          const ShapeIndex& index) -> std::optional<int64_t> {
+    if ((inst == sflag_fixed || inst == hbm_fixed) && index.empty()) {
+      return 0;
+    }
+    return std::nullopt;
+  };
+
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<BufferAssignment> buffers,
+      BufferAssigner::Run(
+          module.get(),
+          std::make_unique<SequentialHloOrdering>(module->schedule()),
+          &BufferSizeBytes, &alias_info_,
+          [](LogicalBuffer::Color) { return 1; }, std::move(opts)));
+
+  ASSERT_OK_AND_ASSIGN(BufferAllocation::Slice fixed_slice,
+                       buffers->GetUniqueTopLevelSlice(sflag_fixed));
+  ASSERT_OK_AND_ASSIGN(BufferAllocation::Slice heap_slice,
+                       buffers->GetUniqueTopLevelSlice(sflag_heap));
+  ASSERT_OK_AND_ASSIGN(BufferAllocation::Slice hbm_fixed_slice,
+                       buffers->GetUniqueTopLevelSlice(hbm_fixed));
+  ASSERT_OK_AND_ASSIGN(BufferAllocation::Slice hbm_heap_slice,
+                       buffers->GetUniqueTopLevelSlice(hbm_heap));
+
+  EXPECT_EQ(fixed_slice.offset(), 0);
+  EXPECT_EQ(heap_slice.index(), fixed_slice.index());
+  EXPECT_GE(heap_slice.offset(), fixed_slice.size());
+  EXPECT_EQ(hbm_fixed_slice.offset(), 0);
+  EXPECT_EQ(hbm_fixed_slice.allocation()->page_id(), 0);
+  EXPECT_EQ(hbm_heap_slice.index(), hbm_fixed_slice.index());
+  EXPECT_GE(hbm_heap_slice.offset(), hbm_fixed_slice.size());
 }
 
 // Verifies that BufferAssignment builds successfully when using a dependency

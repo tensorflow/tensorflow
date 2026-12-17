@@ -1866,6 +1866,132 @@ TEST_F(ConstrainedGlobalDecreasingSizeBestFitHeapTest,
   EXPECT_EQ(0, result.heap_results[0].chunk_map.at(buffer_c_).offset);
 }
 
+TEST_F(ConstrainedGlobalDecreasingSizeBestFitHeapTest,
+       OversizedHeapsShareOnlyWithBuffersNeedingAllPages) {
+  // a (size 40, colocated with e of size 120) and b (size 110) each need 3
+  // pages of 50 and share one heap of 150. c (100, exact 2 page boundary where
+  // 100 + 50 == 150), d (30, 1 page), and f (0) are all temporally disjoint
+  // from a+e and b so offset == 0 and chunk_end <= 150; only the page count
+  // guard keeps them out of the 3 page heap.
+  ConstrainedGlobalDecreasingSizeBestFitHeap heap(
+      /*size_limit_per_heap=*/50, /*alignment=*/1,
+      GlobalDecreasingSizeBestFitHeap<HloValue>::kSpatial);
+  heap.Alloc(buffer_a_, 40);
+  heap.Free(buffer_a_, 40);
+  heap.ShareWith(buffer_e_, buffer_a_, 120);
+  heap.Free(buffer_e_, 120);
+  heap.Alloc(buffer_b_, 110);
+  heap.Free(buffer_b_, 110);
+  heap.Alloc(buffer_c_, 100);
+  heap.Free(buffer_c_, 100);
+  heap.Alloc(buffer_d_, 30);
+  heap.Free(buffer_d_, 30);
+  heap.Alloc(buffer_f_, 0);
+  heap.Free(buffer_f_, 0);
+
+  ASSERT_OK_AND_ASSIGN(const HeapSimulator::Result<HloValue> result,
+                       heap.Finish());
+  ASSERT_EQ(result.heap_results.size(), 3);
+  EXPECT_EQ(result.heap_results[0].heap_size, 30);
+  EXPECT_TRUE(result.heap_results[0].chunk_map.contains(buffer_d_));
+  EXPECT_TRUE(result.heap_results[0].chunk_map.contains(buffer_f_));
+  EXPECT_EQ(result.heap_results[1].heap_size, 120);
+  EXPECT_EQ(result.heap_results[1].chunk_map.at(buffer_a_).offset, 0);
+  EXPECT_EQ(result.heap_results[1].chunk_map.at(buffer_e_).offset, 0);
+  EXPECT_EQ(result.heap_results[1].chunk_map.at(buffer_b_).offset, 0);
+  EXPECT_EQ(result.heap_results[2].heap_size, 100);
+  EXPECT_TRUE(result.heap_results[2].chunk_map.contains(buffer_c_));
+
+  // Under kPhaseWindow, small and 2 page buffers precede and follow the 3 page
+  // buffer in schedule order while remaining temporally disjoint, and still
+  // stay in heaps matching their own page count.
+  ConstrainedGlobalDecreasingSizeBestFitHeap phase_window_heap(
+      /*size_limit_per_heap=*/50, /*alignment=*/1,
+      GlobalDecreasingSizeBestFitHeap<HloValue>::kPhaseWindow);
+  phase_window_heap.Alloc(buffer_d_, 30);
+  phase_window_heap.Free(buffer_d_, 30);
+  phase_window_heap.Alloc(buffer_a_, 120);
+  phase_window_heap.Free(buffer_a_, 120);
+  phase_window_heap.Alloc(buffer_c_, 90);
+  phase_window_heap.Free(buffer_c_, 90);
+  phase_window_heap.Alloc(buffer_b_, 110);
+  phase_window_heap.Free(buffer_b_, 110);
+
+  ASSERT_OK_AND_ASSIGN(
+      const HeapSimulator::Result<HloValue> phase_window_result,
+      phase_window_heap.Finish());
+  ASSERT_EQ(phase_window_result.heap_results.size(), 3);
+  EXPECT_EQ(phase_window_result.heap_results[0].heap_size, 30);
+  EXPECT_TRUE(
+      phase_window_result.heap_results[0].chunk_map.contains(buffer_d_));
+  EXPECT_EQ(phase_window_result.heap_results[1].heap_size, 120);
+  EXPECT_TRUE(
+      phase_window_result.heap_results[1].chunk_map.contains(buffer_a_));
+  EXPECT_TRUE(
+      phase_window_result.heap_results[1].chunk_map.contains(buffer_b_));
+  EXPECT_EQ(phase_window_result.heap_results[2].heap_size, 90);
+  EXPECT_TRUE(
+      phase_window_result.heap_results[2].chunk_map.contains(buffer_c_));
+
+  // Even without single page buffers, a 0 byte buffer stays in its own single
+  // page heap rather than joining an oversized heap.
+  ConstrainedGlobalDecreasingSizeBestFitHeap zero_and_oversized_heap(
+      /*size_limit_per_heap=*/50, /*alignment=*/1,
+      GlobalDecreasingSizeBestFitHeap<HloValue>::kSpatial);
+  zero_and_oversized_heap.Alloc(buffer_f_, 0);
+  zero_and_oversized_heap.Free(buffer_f_, 0);
+  zero_and_oversized_heap.Alloc(buffer_a_, 120);
+  zero_and_oversized_heap.Free(buffer_a_, 120);
+
+  ASSERT_OK_AND_ASSIGN(
+      const HeapSimulator::Result<HloValue> zero_and_oversized_result,
+      zero_and_oversized_heap.Finish());
+  ASSERT_EQ(zero_and_oversized_result.heap_results.size(), 2);
+  EXPECT_EQ(zero_and_oversized_result.heap_results[0].heap_size, 0);
+  EXPECT_TRUE(
+      zero_and_oversized_result.heap_results[0].chunk_map.contains(buffer_f_));
+  EXPECT_EQ(zero_and_oversized_result.heap_results[1].heap_size, 120);
+  EXPECT_TRUE(
+      zero_and_oversized_result.heap_results[1].chunk_map.contains(buffer_a_));
+}
+
+TEST_F(ConstrainedGlobalDecreasingSizeBestFitHeapTest,
+       FastSplitReservesMaxColocationSizeFromPhaseOne) {
+  // Under kFastSplit with an unconstrained heap, phase 1 must reserve the full
+  // colocation size (100, not buffer_a_'s 50) so phase 2 does not overlap
+  // buffer_b_.
+  ConstrainedGlobalDecreasingSizeBestFitHeap heap(
+      /*size_limit_per_heap=*/UINT64_MAX, /*alignment=*/1,
+      GlobalDecreasingSizeBestFitHeap<HloValue>::kFastSplit);
+  heap.Alloc(buffer_a_, 50);
+  heap.Free(buffer_a_, 50);
+  heap.ShareWith(buffer_b_, buffer_a_, 100);
+  heap.Free(buffer_b_, 100);
+  // 501st non colocated buffer enters phase 2 (`fast_pass_sorted_buffers`).
+  std::vector<std::unique_ptr<HloValue>> extra_buffers;
+  std::vector<std::unique_ptr<HloInstruction>> extra_insts;
+  for (int i = 0; i < 501; ++i) {
+    extra_insts.push_back(HloInstruction::CreateParameter(
+        i + 10, ShapeUtil::MakeShape(F32, {1}), absl::StrFormat("extra%d", i)));
+    extra_buffers.push_back(std::make_unique<HloValue>(
+        100 + i, extra_insts.back().get(), ShapeIndex{}, /*is_phi=*/false));
+    const int64_t sz = i == 500 ? 1 : 2;
+    heap.Alloc(extra_buffers.back().get(), sz);
+    heap.Free(extra_buffers.back().get(), sz);
+  }
+
+  ASSERT_OK_AND_ASSIGN(const HeapSimulator::Result<HloValue> result,
+                       heap.Finish());
+  ASSERT_EQ(result.heap_results.size(), 1);
+  // Phase 1 placed buffer_a (size 50, colocation max 100) at offset 0 and the
+  // 500 size 2 buffers; phase 2 places the size 1 buffer starting at
+  // max_end == 100.
+  EXPECT_EQ(result.heap_results[0].heap_size, 101);
+  EXPECT_EQ(
+      result.heap_results[0].chunk_map.at(extra_buffers.back().get()).offset,
+      100);
+}
+
 TEST_F(ConstrainedGlobalDecreasingSizeBestFitHeapTest, ColocatedII) {
   // space
   //   ^

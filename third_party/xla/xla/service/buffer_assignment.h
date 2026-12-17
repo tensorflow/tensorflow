@@ -150,6 +150,11 @@ class BufferAssignment {
         interferes;
   };
 
+  // Returns the number of pages spanned by `allocation` under this module's
+  // `page_size_kib` (returns 1 when paging is disabled or `allocation` is not
+  // in `kPagingColor`).
+  int64_t AllocationNumPages(const BufferAllocation& allocation) const;
+
   // Returns the vector containing all buffer allocations in this assignment.
   const std::vector<BufferAllocation>& Allocations() const {
     return allocations_;
