@@ -475,19 +475,19 @@ sdy.mesh @mesh_b = <["b"=2]>
 func.func @main() -> (tensor<?xf32>, tensor<i32>, tensor<?xf32>, tensor<i32>) {
   // CHECK: sdy.manual_computation
   // CHECK: stablehlo.dynamic_iota {{.*}} -> tensor<4xf32>
-  // CHECK: sdy.replicated_to_unreduced {"b"} %arg0
+  // CHECK: sdy.all_reduce {"b"} %arg0
   // CHECK: sdy.named_computation<"foo">
   // CHECK: stablehlo.dynamic_iota {{.*}} -> tensor<4xf32>
   // CHECK: sdy.all_reduce {"a"} %arg0
   %c = stablehlo.constant dense<4> : tensor<i32>
   %mc:2 = sdy.manual_computation(%c)
       in_shardings=[<@mesh_b, []>]
-      out_shardings=[<@mesh_b, [{}]>, <@mesh_b, [], unreduced={"b"}>]
+      out_shardings=[<@mesh_b, [{}]>, <@mesh_b, []>]
       manual_axes={} (%arg0: tensor<i32>) {
     %shape = stablehlo.reshape %arg0 : (tensor<i32>) -> tensor<1xi32>
     %iota = stablehlo.dynamic_iota %shape, dim = 0 : (tensor<1xi32>) -> tensor<?xf32>
-    %r2u = sdy.replicated_to_unreduced {"b"} %arg0 out_sharding=<@mesh_b, [], unreduced={"b"}> : tensor<i32>
-    sdy.return %iota, %r2u : tensor<?xf32>, tensor<i32>
+    %ar = sdy.all_reduce {"b"} %arg0 out_sharding=<@mesh_b, []> : tensor<i32>
+    sdy.return %iota, %ar : tensor<?xf32>, tensor<i32>
   } : (tensor<i32>) -> (tensor<?xf32>, tensor<i32>)
   %sc = sdy.sharding_constraint %c <@mesh_b, []> : tensor<i32>
   %nc:2 = sdy.named_computation<"foo">(%sc) (%arg0: tensor<i32>) {
@@ -684,7 +684,7 @@ func.func @main(%arg0: tensor<4xf32>, %dyn: tensor<?xi32>) -> (tensor<?xf32>, te
   // CHECK: %[[SC0:.*]] = sdy.sharding_constraint {{.*}} <@mesh, []>
   // CHECK: stablehlo.compare GT, %[[SC0]], %{{.*}}, FLOAT
   // CHECK: %[[SDS:.*]] = stablehlo.set_dimension_size %arg0, %[[SC0]], dim = 0
-  // CHECK: sdy.replicated_to_unreduced {"b"} %[[SDS]]
+  // CHECK: sdy.all_reduce {"b"} %[[SDS]]
   %c4_1d = stablehlo.constant dense<4> : tensor<1xi32>
   %c0_1d = stablehlo.constant dense<0> : tensor<1xi32>
   %sc1 = sdy.sharding_constraint %c4_1d <@mesh, [{}]> : tensor<1xi32>
@@ -702,8 +702,8 @@ func.func @main(%arg0: tensor<4xf32>, %dyn: tensor<?xi32>) -> (tensor<?xf32>, te
   %cmp = stablehlo.compare GT, %sc0, %c0, FLOAT : (tensor<i32>, tensor<i32>) -> tensor<i1>
   stablehlo.custom_call @shape_assertion(%cmp, %sc0) {error_message = "dim > 0", has_side_effect = true} : (tensor<i1>, tensor<i32>) -> ()
   %sds = stablehlo.set_dimension_size %arg0, %sc0, dim = 0 {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}]>]>} : (tensor<4xf32>, tensor<i32>) -> tensor<4xf32>
-  %r2u = sdy.replicated_to_unreduced {"b"} %sds out_sharding=<@mesh, [{}], unreduced={"b"}> : tensor<4xf32>
-  return %i0, %i1, %i2, %r2u : tensor<?xf32>, tensor<?xf32>, tensor<?xf32>, tensor<4xf32>
+  %ar = sdy.all_reduce {"b"} %sds out_sharding=<@mesh, [{}]> : tensor<4xf32>
+  return %i0, %i1, %i2, %ar : tensor<?xf32>, tensor<?xf32>, tensor<?xf32>, tensor<4xf32>
 }
 
 // -----
