@@ -1,17 +1,3 @@
-diff --git a/include/nccl_device/gin/proxy/gin_proxy.h b/include/nccl_device/gin/proxy/gin_proxy.h
---- a/include/nccl_device/gin/proxy/gin_proxy.h
-+++ b/include/nccl_device/gin/proxy/gin_proxy.h
-@@ -124,8 +124,8 @@
-     // Both descriptor types are declared __attribute__((packed, aligned(16)))
-     // in gin_proxy_device_host_common.h.
-     NVCC_PRAGMA_UNROLL_AUTO
--    for (uint8_t i = 0; i < sizeof(ncclGinProxyGfdShort_t) / sizeof(uint4); i++) {
--      __stwt((uint4*)&q[gfdIdx] + i, ((uint4*)gfd)[i]);
-+    for (uint8_t i = 0; i < sizeof(ncclGinProxyGfdShort_t) / sizeof(__half2); i++) {
-+      __stwt((__half2*)&q[gfdIdx] + i, ((__half2*)gfd)[i]);
-     }
-     if (isGet) {
-       // Atomic max with rolling logic.
 diff --git a/include/nccl_device/gin/gpi/gin_gpi_device_host_common.h b/include/nccl_device/gin/gpi/gin_gpi_device_host_common.h
 --- a/include/nccl_device/gin/gpi/gin_gpi_device_host_common.h
 +++ b/include/nccl_device/gin/gpi/gin_gpi_device_host_common.h

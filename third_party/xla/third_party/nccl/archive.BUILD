@@ -58,6 +58,15 @@ expand_template(
     template = "src/nccl.h.in",
 )
 
+write_file(
+    name = "nccl_git_version_header",
+    out = "src/include/nccl_git_version.h",
+    content = [
+        "#define NCCL_GIT_BRANCH \"unknown\"",
+        "#define NCCL_GIT_COMMIT_HASH \"unknown\"",
+    ],
+)
+
 # This additional header allows us to determine the configured NCCL version
 # without including the rest of NCCL.
 write_file(
@@ -80,8 +89,18 @@ cc_library(
     hdrs = [
         "src/include/collectives.h",
         "src/nccl.h",
-    ],
-    strip_include_prefix = "src",
+    ] + glob(
+        [
+            "src/**/*.cuh",
+            "src/**/*.h",
+        ],
+        exclude = [
+            "src/device/**",
+            "src/include/**",
+            "src/transport/net_ib/gdaki/doca-gpunetio/**",
+        ],
+    ),
+    includes = ["src"],
     tags = [
         "cuda-only",
         "gpu",
@@ -90,11 +109,11 @@ cc_library(
 
 cc_library(
     name = "include_hdrs",
-    hdrs = glob(
-        include = ["src/include/**"],
-        exclude = ["src/include/plugin/**"],
-    ),
-    strip_include_prefix = "src/include",
+    hdrs = glob([
+        "src/device/symmetric/gin_scratch*.h",
+        "src/include/**",
+    ]) + ["src/include/nccl_git_version.h"],
+    includes = ["src/include"],
     tags = [
         "cuda-only",
         "gpu",
@@ -115,12 +134,52 @@ cc_library(
 
 cc_library(
     name = "device_hdrs",
-    hdrs = glob(["src/device/**/*.h"]),
+    hdrs = glob([
+        "src/device/**/*.cuh",
+        "src/device/**/*.h",
+    ]),
     strip_include_prefix = "src/device",
     tags = [
         "cuda-only",
         "gpu",
     ],
+)
+
+cc_library(
+    name = "doca_device_hdrs",
+    hdrs = glob([
+        "src/transport/net_ib/gdaki/doca-gpunetio/include/**/*.cuh",
+        "src/transport/net_ib/gdaki/doca-gpunetio/include/**/*.h",
+    ]),
+    include_prefix = "doca_gpunetio",
+    strip_include_prefix = "src/transport/net_ib/gdaki/doca-gpunetio/include",
+    tags = [
+        "cuda-only",
+        "gpu",
+    ],
+)
+
+cc_library(
+    name = "gdaki",
+    srcs = glob(["src/transport/net_ib/gdaki/doca-gpunetio/src/*.cpp"]),
+    hdrs = glob([
+        "src/transport/net_ib/gdaki/doca-gpunetio/**/*.h",
+        "src/transport/net_ib/gdaki/doca-gpunetio/**/*.hpp",
+    ]),
+    includes = [
+        "src/transport/net_ib/gdaki/doca-gpunetio/include",
+        "src/transport/net_ib/gdaki/doca-gpunetio/src",
+    ],
+    linkopts = ["-ldl"],
+    local_defines = [
+        "DOCA_GPUNETIO_USE_CUDA_WRAPPER",
+        "DOCA_VERBS_USE_NET_WRAPPER",
+    ],
+    tags = [
+        "cuda-only",
+        "gpu",
+    ],
+    deps = ["@local_config_cuda//cuda:cuda_headers"],
 )
 
 py_binary(
@@ -193,20 +252,34 @@ genrule(
     cmd = EXTRACT_CMD,
 )
 
+genrule(
+    name = "diag_p2p_cu_cc",
+    srcs = ["src/diagnostics/device/p2p.cu"],
+    outs = ["src/diagnostics/device/p2p.cu.cc"],
+    cmd = "sed 's|#include \"../p2p.h\"|#include \"diagnostics/p2p.h\"|' $< > $@",
+)
+
 cuda_rdc_library(
     name = "device",
     srcs = [
+        ":diag_p2p_cu_cc",
         ":generated_files",
     ] + glob(include = [
         "src/device/**/*.cu.cc",
     ]),
+    local_defines = ["NCCL_OS_LINUX"] + select({
+        "@local_config_cuda//cuda:using_clang": ["__CUDACC_EXTENDED_LAMBDA__"],
+        "//conditions:default": [],
+    }),
     tags = [
         "cuda-only",
         "gpu",
     ],
     deps = [
         ":device_hdrs",
+        ":doca_device_hdrs",
         ":include_hdrs",
+        ":plugin_hdrs",
         ":src_hdrs",
         "@local_config_cuda//cuda:cuda_headers",
     ],
@@ -219,6 +292,7 @@ cc_library(
         "src/transport/net.cc",
     ],
     linkopts = ["-lrt"],
+    local_defines = ["NCCL_OS_LINUX"],
     tags = [
         "cuda-only",
         "gpu",
@@ -274,11 +348,18 @@ cc_library(
             "src/device/**",
             "src/transport/coll_net.cc",
             "src/transport/net.cc",
-            "src/enqueue.cc",
+            "src/enqueue/enqueue.cc",
+            "src/init.cc",
+            "src/os/linux_enhcompat.cc",
+            "src/os/windows*.cc",
+            "src/param/ncclparam.cc",
             # RAS is a health-checking system (starting from NCCL 2.24:
             # https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/troubleshooting/ras.html
             # It's not reqired for NCCL to work.
             "src/ras/client.cc",
+            "src/transport/net_ib_stub.cc",
+            "src/transport/net_nd/**",
+            "src/transport/net_socket_stub.cc",
         ],
     ) + [
         # Required for header inclusion checking (see
@@ -291,6 +372,7 @@ cc_library(
     hdrs = ["src/nccl.h"],
     include_prefix = "third_party/nccl",
     linkopts = ["-lrt"],
+    local_defines = ["NCCL_OS_LINUX"],
     strip_include_prefix = "src",
     tags = [
         "cuda-only",
@@ -300,6 +382,7 @@ cc_library(
     deps = [
         ":device",
         ":enqueue",
+        ":gdaki",
         ":include_hdrs",
         ":net",
         ":plugin_hdrs",
@@ -319,11 +402,13 @@ alias(
 # Specifically, the host-side kernel launch stub (host-side representation of
 # the kernel) ends up having the name which does not match the actual kernel
 # name. In order to correctly refer to the kernel the referring code must be
-# compiled as CUDA.
+# compiled as CUDA. Both enqueue.cc and init.cc (ncclProgressCounterCaptureGpuTime)
+# reference __global__ kernels directly.
 cuda_library(
     name = "enqueue_clang",
     srcs = [
-        "src/enqueue.cc",
+        "src/enqueue/enqueue.cc",
+        "src/init.cc",
     ],
     hdrs = ["src/nccl.h"],
     copts = [
@@ -334,7 +419,10 @@ cuda_library(
     # The following definition is needed to enable placeholder literals such as
     # PRIx64 defined at the inttypes.h since Tensorflow docker image uses
     # an old version of glibc.
-    local_defines = ["__STDC_FORMAT_MACROS"],
+    local_defines = [
+        "__STDC_FORMAT_MACROS",
+        "NCCL_OS_LINUX",
+    ],
     strip_include_prefix = "src",
     tags = [
         "cuda-only",
@@ -356,11 +444,13 @@ cuda_library(
 cc_library(
     name = "enqueue_nvcc",
     srcs = [
-        "src/enqueue.cc",
+        "src/enqueue/enqueue.cc",
+        "src/init.cc",
     ],
     hdrs = ["src/nccl.h"],
     include_prefix = "third_party/nccl",
     linkopts = ["-lrt"],
+    local_defines = ["NCCL_OS_LINUX"],
     strip_include_prefix = "src",
     tags = [
         "cuda-only",

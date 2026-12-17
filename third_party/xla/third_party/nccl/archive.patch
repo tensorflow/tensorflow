@@ -226,42 +226,43 @@ diff --git a/src/device/symmetric/data_ops.cuh b/src/device/symmetric/data_ops.c
      break;
    case 16:
      for (int i = 0; i < sizeof(T) / 16; i++) u32v4[i] = __ldcs((uint4*)p + i);
-@@ -89,7 +89,7 @@
-     for (int i = 0; i < sizeof(T) / 4; i++) __stcs((uint32_t*)p + i, u32[i]);
-     break;
-   case 8:
--    for (int i = 0; i < sizeof(T) / 8; i++) __stcs((uint64_t*)p + i, u64[i]);
-+    for (int i = 0; i < sizeof(T) / 8; i++) __stcs((unsigned long long*)p + i, u64[i]);
-     break;
-   case 16:
-     for (int i = 0; i < sizeof(T) / 16; i++) __stcs((uint4*)p + i, u32v4[i]);
+@@ -67,6 +67,13 @@
+ static __device__ __forceinline__ void storeMem(GMemTemporalTag, T* p, T val) {
+   *p = val;
+ }
++#if defined(__clang__) && defined(__CUDA__) && !defined(__NVCC__) && __clang_major__ < 23
++static __device__ __forceinline__ void __stcs(uint8_t* p, uint8_t v) { asm("st.global.cs.u8 [%0], %1;" :: "l"(p), "r"((unsigned int)v) : "memory"); }
++static __device__ __forceinline__ void __stcs(uint16_t* p, uint16_t v) { asm("st.global.cs.u16 [%0], %1;" :: "l"(p), "h"(v) : "memory"); }
++static __device__ __forceinline__ void __stcs(uint32_t* p, uint32_t v) { asm("st.global.cs.u32 [%0], %1;" :: "l"(p), "r"(v) : "memory"); }
++static __device__ __forceinline__ void __stcs(uint64_t* p, uint64_t v) { asm("st.global.cs.u64 [%0], %1;" :: "l"(p), "l"(v) : "memory"); }
++static __device__ __forceinline__ void __stcs(uint4* p, uint4 v) { asm("st.global.cs.v4.u32 [%0], {%1,%2,%3,%4};" :: "l"(p), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w) : "memory"); }
++#endif
+ template <typename T>
+ static __device__ __forceinline__ void storeMem(GMemTag, T* p, T val) {
+   union {
 diff --git a/src/include/nccl_common.h b/src/include/nccl_common.h
 --- a/src/include/nccl_common.h
 +++ b/src/include/nccl_common.h
-@@ -11,7 +11,9 @@
+@@ -8,15 +8,16 @@
+ #ifndef NCCL_DEBUG_H_
+ #define NCCL_DEBUG_H_
+ 
++#include <cstdint>
++
  #ifdef NCCL_OS_LINUX
    // Workaround for libstdc++ trying to force public visibility of std:: symbols.  We don't want to do that in
    // libnccl.so.
+-#include <bits/c++config.h>
 +#if defined(__GLIBCXX__)
- #include <bits/c++config.h>
-+#endif
  #undef _GLIBCXX_VISIBILITY
  #define _GLIBCXX_VISIBILITY(V)
  #endif
-diff --git a/src/include/nccl_device/gin/proxy/gin_proxy.h b/src/include/nccl_device/gin/proxy/gin_proxy.h
---- a/src/include/nccl_device/gin/proxy/gin_proxy.h
-+++ b/src/include/nccl_device/gin/proxy/gin_proxy.h
-@@ -124,8 +124,8 @@
-     // Both descriptor types are declared __attribute__((packed, aligned(16)))
-     // in gin_proxy_device_host_common.h.
-     NVCC_PRAGMA_UNROLL_AUTO
--    for (uint8_t i = 0; i < sizeof(ncclGinProxyGfdShort_t) / sizeof(uint4); i++) {
--      __stwt((uint4*)&q[gfdIdx] + i, ((uint4*)gfd)[i]);
-+    for (uint8_t i = 0; i < sizeof(ncclGinProxyGfdShort_t) / sizeof(__half2); i++) {
-+      __stwt((__half2*)&q[gfdIdx] + i, ((__half2*)gfd)[i]);
-     }
-     if (isGet) {
-       // Atomic max with rolling logic.
+-
+-#include <cstdint>
++#endif
+ 
+ // Windows compatibility: define ssize_t if not available
+ #ifdef NCCL_OS_WINDOWS
 diff --git a/src/include/nccl_device/gin/gpi/gin_gpi.h b/src/include/nccl_device/gin/gpi/gin_gpi.h
 --- a/src/include/nccl_device/gin/gpi/gin_gpi.h
 +++ b/src/include/nccl_device/gin/gpi/gin_gpi.h
@@ -274,3 +275,87 @@ diff --git a/src/include/nccl_device/gin/gpi/gin_gpi.h b/src/include/nccl_device
      asm volatile(R"YYY(
        .reg .b128 _v%=;
        mov.b128 _v%=, {%1, %2};
+diff --git a/src/include/nccl_device/gin/efa_gda/gin_efa_gda.h b/src/include/nccl_device/gin/efa_gda/gin_efa_gda.h
+--- a/src/include/nccl_device/gin/efa_gda/gin_efa_gda.h
++++ b/src/include/nccl_device/gin/efa_gda/gin_efa_gda.h
+@@ -26,7 +26,7 @@
+ #include "gin_efa_gda_wqe.h"
+ 
+ /* efa-dp-direct device functions (inline implementations) */
+-#include "../../transport/net_efa_gda/efa-dp-direct/include/device/efa_cuda_dp_impl.cuh"
++#include "transport/net_efa_gda/efa-dp-direct/include/device/efa_cuda_dp_impl.cuh"
+ 
+ namespace nccl {
+ namespace gin {
+diff --git a/src/include/nccl_device/gin/efa_gda/gin_efa_gda_wqe.h b/src/include/nccl_device/gin/efa_gda/gin_efa_gda_wqe.h
+--- a/src/include/nccl_device/gin/efa_gda/gin_efa_gda_wqe.h
++++ b/src/include/nccl_device/gin/efa_gda/gin_efa_gda_wqe.h
+@@ -16,7 +16,7 @@
+ #include <cstdint>
+ 
+ #include "../../utility.h"
+-#include "../../transport/net_efa_gda/efa-dp-direct/include/device/efa_cuda_dp_impl.cuh"
++#include "transport/net_efa_gda/efa-dp-direct/include/device/efa_cuda_dp_impl.cuh"
+ 
+ namespace nccl {
+ namespace gin {
+diff --git a/src/include/gdrwrap.h b/src/include/gdrwrap.h
+--- a/src/include/gdrwrap.h
++++ b/src/include/gdrwrap.h
+@@ -33,7 +33,7 @@
+ } while(false)
+ 
+ // This is required as the GDR memory is mapped WC
+-#if !defined(__CUDACC__)
++#if !defined(__CUDACC__) || defined(__clang__)
+ #if defined(__PPC__)
+ static inline void wc_store_fence(void) { asm volatile("sync" : : : "memory"); }
+ #elif defined(_MSC_VER) && defined(_M_ARM64)
+diff --git a/src/include/nccl_device/utility.h b/src/include/nccl_device/utility.h
+--- a/src/include/nccl_device/utility.h
++++ b/src/include/nccl_device/utility.h
+@@ -93,7 +93,7 @@
+ #endif
+ 
+ template <typename T>
+-T&& declval() noexcept {
++NCCL_HOST_DEVICE_INLINE T&& declval() noexcept {
+   static_assert(sizeof(T) != sizeof(T), "You can't evaluate declval.");
+ }
+ 
+diff --git a/src/device/symmetric/gin_scratch__funcs.h b/src/device/symmetric/gin_scratch__funcs.h
+--- a/src/device/symmetric/gin_scratch__funcs.h
++++ b/src/device/symmetric/gin_scratch__funcs.h
+@@ -245,7 +245,7 @@
+     int nElts = getEltCount(i, peer);
+     this->gin.put(this->team, peer,
+                   /*dst=*/this->getBufSymPtr(monoStep), /*src=*/(ncclSymPtr<char>)srcPtr,
+-                  /*size=*/nElts * (int)sizeof(decltype(srcPtr)::ElementType),
++                  /*size=*/nElts * (int)sizeof(typename decltype(srcPtr)::ElementType),
+                   ncclGin_SignalInc{this->getR2RSignal(monoStep)}, getCompletion(i, peer));
+     afterPost(i, peer);
+   }
+diff --git a/src/device/symmetric/reduce_scatter_gin.cuh b/src/device/symmetric/reduce_scatter_gin.cuh
+--- a/src/device/symmetric/reduce_scatter_gin.cuh
++++ b/src/device/symmetric/reduce_scatter_gin.cuh
+@@ -237,7 +237,7 @@
+ 
+   if (stage == 0) {
+     if (lsa.nRanks == 1) outbox.waitRecentRequests(coopRole);
+-    outbox.template ~ncclGinOutboxSession<ncclCoopWarpSpan>();
++    outbox.~ncclGinOutboxSession<ncclCoopWarpSpan>();
+   }
+ 
+   if NCCL_IF_CONSTEXPR (EnableProfiler) ncclSymkProfilerPhase(args, NCCL_KERNEL_PHASE_BEFORE_CLOSE);
+diff --git a/src/device/reduce_kernel.h b/src/device/reduce_kernel.h
+--- a/src/device/reduce_kernel.h
++++ b/src/device/reduce_kernel.h
+@@ -282,7 +282,7 @@
+   template <> \
+   struct Apply_Cast<A, B, EltPerPack> { \
+     __device__ __forceinline__ static BytePack<sizeof(B) * EltPerPack> cast(BytePack<sizeof(A) * EltPerPack> a) { \
+-      return toPack(VecB(fromPack<VecA>(a))); \
++      return toPack(static_cast<VecB>(fromPack<VecA>(a))); \
+     } \
+   }; \
+   template <> \
