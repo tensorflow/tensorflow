@@ -1252,6 +1252,70 @@ TEST(ShapeUtilTest, InsertDimensionAtIndex) {
   EXPECT_EQ(
       ShapeUtil::InsertDimensionAtIndex(shape, 0, 40),
       ShapeUtil::MakeShapeWithDenseLayout(F32, {40, 10, 20, 30}, {3, 2, 1, 0}));
+
+  shape = ShapeUtil::MakeShapeWithDenseLayout(
+      S4, {10, 20}, {1, 0}, /*tiles=*/{Tile({8, 128})},
+      /*tail_padding_alignment_in_elements=*/2, /*element_size_in_bits=*/4,
+      /*memory_space=*/Layout::kGenericFastMemorySpace);
+  shape.mutable_layout()->set_dynamic_shape_metadata_prefix_bytes(16);
+  Shape expected = ShapeUtil::MakeShapeWithDenseLayout(
+      S4, {10, 30, 20}, {2, 1, 0}, /*tiles=*/{Tile({8, 128})},
+      /*tail_padding_alignment_in_elements=*/2, /*element_size_in_bits=*/4,
+      /*memory_space=*/Layout::kGenericFastMemorySpace);
+  expected.mutable_layout()->set_dynamic_shape_metadata_prefix_bytes(16);
+  EXPECT_EQ(ShapeUtil::InsertDimensionAtIndex(shape, 1, 30), expected);
+
+  shape = ShapeUtil::MakeShapeWithDenseLayout(F32, {10, 20}, {1, 0});
+  shape.set_dynamic_dimension(0, true);
+  expected = ShapeUtil::MakeShapeWithDenseLayout(F32, {10, 30, 20}, {2, 1, 0});
+  expected.set_dynamic_dimension(0, true);
+  EXPECT_EQ(ShapeUtil::InsertDimensionAtIndex(shape, 1, 30), expected);
+
+  shape = ShapeUtil::MakeShape(F32, {10, 20});
+  shape.mutable_layout()->clear_minor_to_major();
+  shape.mutable_layout()->set_memory_space(Layout::kGenericFastMemorySpace);
+  expected = ShapeUtil::MakeShape(F32, {10, 20, 30});
+  expected.mutable_layout()->clear_minor_to_major();
+  expected.mutable_layout()->set_memory_space(Layout::kGenericFastMemorySpace);
+  EXPECT_EQ(ShapeUtil::InsertDimensionAtIndex(shape, 2, 30), expected);
+
+  shape = ShapeUtil::MakeShape(F32, {10, 20});
+  shape.clear_layout();
+  expected = ShapeUtil::MakeShape(F32, {10, 30, 20});
+  expected.clear_layout();
+  EXPECT_EQ(ShapeUtil::InsertDimensionAtIndex(shape, 1, 30), expected);
+
+  shape = ShapeUtil::MakeShapeWithDenseLayout(F32, {10, 20}, {1, 0});
+  expected = ShapeUtil::MakeShapeWithDenseLayout(
+      F32, {10, Shape::kUnboundedSize, 20}, {2, 1, 0});
+  expected.set_unbounded_dynamic_dimension(1);
+  EXPECT_EQ(ShapeUtil::InsertDimensionAtIndex(shape, 1, Shape::kUnboundedSize),
+            expected);
+
+  shape = ShapeUtil::MakeShapeWithDenseLayout(
+      F32, {10, 1024, 20}, {2, 1, 0}, /*tiles=*/{},
+      /*tail_padding_alignment_in_elements=*/1, /*element_size_in_bits=*/0,
+      /*memory_space=*/0,
+      /*split_configs=*/
+      {SplitConfig(/*dimension=*/0, /*split_indices=*/{5}),
+       SplitConfig(/*dimension=*/1, /*split_indices=*/{512})});
+  expected = ShapeUtil::MakeShapeWithDenseLayout(
+      F32, {10, 30, 1024, 20}, {3, 2, 1, 0}, /*tiles=*/{},
+      /*tail_padding_alignment_in_elements=*/1, /*element_size_in_bits=*/0,
+      /*memory_space=*/0,
+      /*split_configs=*/
+      {SplitConfig(/*dimension=*/0, /*split_indices=*/{5}),
+       SplitConfig(/*dimension=*/2, /*split_indices=*/{512})});
+  EXPECT_EQ(ShapeUtil::InsertDimensionAtIndex(shape, 1, 30), expected);
+
+  expected = ShapeUtil::MakeShapeWithDenseLayout(
+      F32, {10, 1024, 20, 30}, {3, 2, 1, 0}, /*tiles=*/{},
+      /*tail_padding_alignment_in_elements=*/1, /*element_size_in_bits=*/0,
+      /*memory_space=*/0,
+      /*split_configs=*/
+      {SplitConfig(/*dimension=*/0, /*split_indices=*/{5}),
+       SplitConfig(/*dimension=*/1, /*split_indices=*/{512})});
+  EXPECT_EQ(ShapeUtil::InsertDimensionAtIndex(shape, 3, 30), expected);
 }
 
 TEST(ShapeUtilTest, InsertDimensionsAtIndex) {
@@ -1278,6 +1342,16 @@ TEST(ShapeUtilTest, InsertDimensionsAtIndex) {
   EXPECT_EQ(ShapeUtil::InsertDimensionsAtIndex(shape, 0, {40, 50}),
             ShapeUtil::MakeShapeWithDenseLayout(F32, {40, 50, 10, 20, 30},
                                                 {4, 3, 2, 1, 0}));
+
+  shape = ShapeUtil::MakeShapeWithDenseLayout(
+      S4, {10, 20}, {1, 0}, /*tiles=*/{},
+      /*tail_padding_alignment_in_elements=*/1, /*element_size_in_bits=*/4,
+      /*memory_space=*/Layout::kHostMemorySpace);
+  Shape expected = ShapeUtil::MakeShapeWithDenseLayout(
+      S4, {10, 30, 40, 20}, {3, 2, 1, 0}, /*tiles=*/{},
+      /*tail_padding_alignment_in_elements=*/1, /*element_size_in_bits=*/4,
+      /*memory_space=*/Layout::kHostMemorySpace);
+  EXPECT_EQ(ShapeUtil::InsertDimensionsAtIndex(shape, 1, {30, 40}), expected);
 }
 
 TEST(ShapeUtilTest, DeleteDimensions) {

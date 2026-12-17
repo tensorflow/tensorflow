@@ -597,47 +597,67 @@ Shape ShapeUtil::PrependMajorDimension(int64_t bound, Shape shape) {
 /* static */ Shape ShapeUtil::InsertDimensionAtIndex(Shape shape,
                                                      int64_t dim_idx,
                                                      int64_t bound) {
-  return InsertDimensionsAtIndex(shape, dim_idx, {bound});
+  return InsertDimensionsAtIndex(std::move(shape), dim_idx, {bound});
 }
 
 /* static */ [[nodiscard]] Shape ShapeUtil::InsertDimensionsAtIndex(
     Shape shape, int64_t dim_idx, absl::Span<const int64_t> bounds) {
   CHECK(shape.IsArray());
+  const int64_t orig_rank = shape.dimensions().size();
   CHECK_GE(dim_idx, 0);
-  CHECK_LE(dim_idx, shape.dimensions().size());
+  CHECK_LE(dim_idx, orig_rank);
 
-  const auto& dims = shape.dimensions();
-  std::vector<int64_t> new_dims(dims.begin(), dims.begin() + dim_idx);
-  new_dims.insert(new_dims.end(), bounds.begin(), bounds.end());
-  new_dims.insert(new_dims.end(), dims.begin() + dim_idx, dims.end());
-  Shape new_shape(shape.element_type(), new_dims);
+  Shape new_shape = shape;
+  new_shape.clear_dimensions();
+  for (int64_t i = 0; i < dim_idx; ++i) {
+    new_shape.add_dimensions(shape.dimensions(i),
+                             shape.is_dynamic_dimension(i));
+  }
+  for (int64_t bound : bounds) {
+    new_shape.add_dimensions(bound,
+                             /*is_dynamic=*/bound == Shape::kUnboundedSize);
+  }
+  for (int64_t i = dim_idx; i < orig_rank; ++i) {
+    new_shape.add_dimensions(shape.dimensions(i),
+                             shape.is_dynamic_dimension(i));
+  }
 
-  if (shape.has_layout()) {
-    auto* layout = new_shape.mutable_layout();
+  if (LayoutUtil::HasMinorToMajorSetInLayout(shape)) {
+    Layout* layout = new_shape.mutable_layout();
+    layout->clear_minor_to_major();
     const int64_t num_new_dims = bounds.size();
 
     // When dim_idx is at the end, the new dimensions are made the most minor,
     // and the rest of the layout is preserved.
-    if (dim_idx == shape.dimensions().size()) {
+    if (dim_idx == orig_rank) {
       for (int64_t i = num_new_dims - 1; i >= 0; --i) {
         layout->add_minor_to_major(dim_idx + i);
       }
     }
 
-    for (int64_t dim : shape.layout().minor_to_major()) {
+    int64_t inserted_physical_dim = orig_rank;
+    for (int64_t i = 0; i < orig_rank; ++i) {
+      const int64_t dim = shape.layout().minor_to_major(i);
       layout->add_minor_to_major(dim >= dim_idx ? dim + num_new_dims : dim);
       // When inserting in the middle, the loop finds the original dimension at
       // dim_idx, shifts it and all more major dimensions up, and inserts the
       // new dimensions to be "next major" to the original one.
       if (dim == dim_idx) {
-        for (int64_t i = num_new_dims - 1; i >= 0; --i) {
-          layout->add_minor_to_major(dim_idx + i);
+        inserted_physical_dim = orig_rank - 1 - i;
+        for (int64_t j = num_new_dims - 1; j >= 0; --j) {
+          layout->add_minor_to_major(dim_idx + j);
         }
+      }
+    }
+    for (int i = 0; i < layout->split_configs().size(); ++i) {
+      SplitConfig* split_config = layout->mutable_split_configs(i);
+      if (split_config->dimension() >= inserted_physical_dim) {
+        split_config->set_dimension(split_config->dimension() + num_new_dims);
       }
     }
   }
 
-  DCHECK_OK(ValidateShape(new_shape));
+  DCHECK_OK(ValidateShapeWithOptionalLayout(new_shape));
   return new_shape;
 }
 
