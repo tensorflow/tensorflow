@@ -36,6 +36,8 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_opcode.h"
+#include "xla/hlo/transforms/hlo_verifier.h"
+#include "xla/hlo/transforms/layout_assignment.h"
 #include "xla/layout.h"
 #include "xla/layout_util.h"
 #include "xla/literal.h"
@@ -1087,6 +1089,36 @@ absl::StatusOr<bool> LayoutNormalization::RunImpl(
     ABSL_RETURN_IF_ERROR(computation->Accept(&visitor));
   }
   return visitor.changed();
+}
+
+namespace {
+bool InstructionCanChangeLayoutAfterLayoutNormalization(
+    const HloInstruction* instruction) {
+  if (instruction->opcode() == HloOpcode::kCopy) {
+    // LayoutNormalization and CopyToTransposeRewriter skip restricted async
+    // computations to avoid inserting bitcasts into them.
+    return instruction->parent()->IsRestrictedAsyncComputation();
+  }
+  return LayoutAssignment::InstructionCanChangeLayout(instruction);
+}
+
+absl::Status GpuCopyCanChangeMemorySpace(const HloInstruction* instruction,
+                                         int64_t operand_memory_space,
+                                         int64_t result_memory_space) {
+  TF_RET_CHECK(instruction->opcode() == HloOpcode::kCopy)
+      << "Expected kCopy instruction, got: " << instruction->ToString();
+  return absl::OkStatus();
+}
+}  // namespace
+
+HloVerifierOpts EnableGPULayoutChecks(HloVerifierOpts opts) {
+  return std::move(opts)
+      .MakeLayoutSensitive()
+      .WithInstructionCanChangeLayout(
+          InstructionCanChangeLayoutAfterLayoutNormalization)
+      // Disallowing layout changes on kCopy triggers memory-space verification;
+      // allow GPU copies to change memory spaces freely.
+      .WithCopyCanChangeMemorySpace(GpuCopyCanChangeMemorySpace);
 }
 
 }  // namespace xla::gpu

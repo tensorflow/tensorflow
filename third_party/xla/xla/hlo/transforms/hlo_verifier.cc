@@ -5152,7 +5152,12 @@ absl::Status InstructionVerifier::VerifyConsistentSharding(
 
 absl::Status InstructionVerifier::HostOffloadInstructionCanChangeMemorySpace(
     const HloInstruction* instruction, const int64_t operand_memory_space,
-    const int64_t result_memory_space) {
+    const int64_t result_memory_space) const {
+  if (instruction->opcode() == HloOpcode::kCopy &&
+      opts_.copy_can_change_memory_space) {
+    return opts_.copy_can_change_memory_space(instruction, operand_memory_space,
+                                              result_memory_space);
+  }
   TF_RET_CHECK(!(operand_memory_space == Layout::kGenericFastMemorySpace &&
                  result_memory_space != Layout::kGenericFastMemorySpace) ||
                (operand_memory_space != Layout::kGenericFastMemorySpace &&

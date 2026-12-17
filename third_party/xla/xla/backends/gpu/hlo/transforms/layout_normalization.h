@@ -21,6 +21,7 @@ limitations under the License.
 #include "absl/strings/string_view.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/pass/hlo_pass_interface.h"
+#include "xla/hlo/transforms/hlo_verifier.h"
 
 namespace xla::gpu {
 
@@ -40,6 +41,10 @@ class LayoutNormalization : public HloModulePass {
       HloModule* module,
       const absl::flat_hash_set<absl::string_view>& execution_threads) override;
 };
+
+// Makes the verifier layout-sensitive and checks that no layout-changing copies
+// are present.
+HloVerifierOpts EnableGPULayoutChecks(HloVerifierOpts opts);
 
 }  // namespace xla::gpu
 

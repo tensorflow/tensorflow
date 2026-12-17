@@ -77,19 +77,30 @@ TEST_F(GpuCopyTest, CopyTranspose) {
   const char* hlo_text = R"(
     HloModule Test
 
+    ENTRY main {
+      a = f32[100,200,300]{2,1,0} parameter(0)
+      ROOT b = f32[100,200,300]{2,0,1} copy(a)
+    })";
+  EXPECT_TRUE(RunAndCompare(hlo_text, ErrorSpec{1e-5, 1e-5}));
+}
+
+TEST_F(GpuCopyTest, FusedTransposeBitcast) {
+  const char* hlo_text = R"(
+    HloModule Test
+
     fused_computation {
       param_0 = f32[100,200,300]{2,1,0} parameter(0)
-      ROOT b.1 = f32[100,200,300]{2,0,1} copy(f32[100,200,300]{2,1,0} param_0)
+      t = f32[200,100,300]{2,1,0} transpose(param_0), dimensions={1,0,2}
+      ROOT b.1 = f32[100,200,300]{2,0,1} bitcast(t)
     }
 
     ENTRY main {
-      a = f32[100, 200, 300]{2,1,0} parameter(0)
-      ROOT wrapped_b = f32[100,200,300]{2,0,1} fusion(f32[100,200,300]{2,1,0} %a), kind=kLoop, calls=fused_computation
+      a = f32[100,200,300]{2,1,0} parameter(0)
+      ROOT wrapped_b = f32[100,200,300]{2,0,1} fusion(a), kind=kLoop, calls=fused_computation
     })";
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> optimized_module,
-                       ParseAndReturnVerifiedModule(hlo_text));
-
-  EXPECT_TRUE(RunAndCompare(hlo_text, ErrorSpec{1e-5, 1e-5}));
+  // Use RunAndCompareNoHloPasses instead of RunAndCompare as the latter clears
+  // layouts before layout assignment, but we need to keep the bitcast layout.
+  EXPECT_TRUE(RunAndCompareNoHloPasses(hlo_text, ErrorSpec{1e-5, 1e-5}));
 }
 
 TEST_F(GpuCopyTest, UseMemcpyForTrivialStaticSliceFusion) {
