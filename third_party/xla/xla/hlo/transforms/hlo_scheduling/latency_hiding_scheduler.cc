@@ -2474,10 +2474,16 @@ absl::StatusOr<HloGraphNode::TimeCost> DefaultSchedulerCore::ScheduleNode(
   }
 
   // If this node is an instruction that occupies/releases resource(s), then
-  // handle the increase/decrease.
+  // handle the increase/decrease. Clamp releases at INT64_MAX so unlimited
+  // resources cannot overflow on unpaired releases in pipelined loops, while
+  // still decrementing on occupy so in-order resource checks can detect
+  // in-flight operations (`available < total_capacity`).
   for (auto& resource : n->GetNetResources()) {
     if (resource.second == ResourceUsageType::kResourceRelease) {
-      ++(sched_state->max_concurrent_resource[resource.first]);
+      int64_t& available = sched_state->max_concurrent_resource[resource.first];
+      if (available != std::numeric_limits<int64_t>::max()) {
+        ++available;
+      }
     } else if (resource.second == ResourceUsageType::kResourceOccupy) {
       --(sched_state->max_concurrent_resource[resource.first]);
       --(sched_state->resource_users_in_queue[resource.first]);

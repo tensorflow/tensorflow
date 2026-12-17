@@ -21,6 +21,7 @@ limitations under the License.
 #include <ctime>
 #include <functional>
 #include <iterator>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -7999,6 +8000,160 @@ ENTRY %main (x: f32[4]) -> ((f32[4], f32[4]), f32[4]) {
   EXPECT_EQ(no_rerun_result.num_initializations, 1);
   EXPECT_EQ(no_rerun_result.final_memory_limit, 25000);
   EXPECT_LE(no_rerun_result.final_memory_peak, 25000);
+}
+
+// Verifies that DefaultSchedulerCore leaves INT64_MAX resource limits unchanged
+// on unpaired releases in pipelined loops so subsequent ops occupying the same
+// unlimited resource do not deadlock on signed overflow.
+TEST_F(LatencyHidingSchedulerTest,
+       UnpairedReleaseDoesNotOverflowUnlimitedResource) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule unpaired_release_unlimited, is_scheduled=true, replica_count=2
+
+add_f32 {
+  lhs = f32[] parameter(0)
+  rhs = f32[] parameter(1)
+  ROOT sum = f32[] add(lhs, rhs)
+}
+
+ar_comp {
+  p = f32[8] parameter(0)
+  ROOT ar = f32[8] all-reduce(p), to_apply=add_f32, replica_groups={{0,1}}
+}
+
+while_cond {
+  state = (((f32[8]), f32[8], u32[])) parameter(0)
+  ROOT cond = pred[] constant(false)
+}
+
+while_body {
+  state = (((f32[8]), f32[8], u32[])) parameter(0)
+  pending = ((f32[8]), f32[8], u32[]) get-tuple-element(state), index=0
+  unpaired_done = f32[8] async-done(pending), calls=ar_comp
+  next_start = ((f32[8]), f32[8], u32[]) async-start(unpaired_done), calls=ar_comp
+  ROOT next_state = (((f32[8]), f32[8], u32[])) tuple(next_start)
+}
+
+ENTRY main {
+  p0 = f32[8] parameter(0)
+  prologue_start = ((f32[8]), f32[8], u32[]) async-start(p0), calls=ar_comp
+  init_state = (((f32[8]), f32[8], u32[])) tuple(prologue_start)
+  loop = (((f32[8]), f32[8], u32[])) while(init_state), condition=while_cond, body=while_body
+  epilogue_pending = ((f32[8]), f32[8], u32[]) get-tuple-element(loop), index=0
+  ROOT epilogue_done = f32[8] async-done(epilogue_pending), calls=ar_comp
+}
+)hlo";
+
+  for (bool top_down : {false, true}) {
+    ASSERT_OK_AND_ASSIGN(auto hlo_module, ParseHloText(kHlo));
+    SchedulerConfig config = GetDefaultSchedConfig();
+    config.top_down_scheduling = top_down;
+    config.all_reduce_overlap_limit = std::numeric_limits<int64_t>::max();
+    ASSERT_OK(RunScheduler(hlo_module.get(), config,
+                           std::make_unique<ApproximateLatencyEstimator>(),
+                           /*async_tracker=*/nullptr,
+                           /*legalizer_config=*/nullptr,
+                           /*skip_async_collective_creator=*/true));
+  }
+}
+
+// Verifies that occupying a kInOrder resource with an INT64_MAX limit still
+// decrements available capacity below total capacity so a nested synchronous
+// call using the same resource is not scheduled inside the outer async range.
+TEST_F(LatencyHidingSchedulerTest,
+       UnlimitedInOrderResourceBlocksNestedCallOverlap) {
+  class InOrderAsyncTracker : public AsyncTracker {
+   public:
+    using AsyncTracker::AsyncTracker;
+
+    int64_t GetNumTargetDefinedResources() const override { return 1; }
+
+    int64_t GetNumAvailableResources(int64_t resource_type) const override {
+      if (resource_type == GetTargetDefinedResourceTypeBegin()) {
+        return std::numeric_limits<int64_t>::max();
+      }
+      return AsyncTracker::GetNumAvailableResources(resource_type);
+    }
+
+    ResourceHazardType GetResourceHazardType(
+        int64_t resource_type) const override {
+      if (resource_type == GetTargetDefinedResourceTypeBegin()) {
+        return ResourceHazardType::kInOrder;
+      }
+      return AsyncTracker::GetResourceHazardType(resource_type);
+    }
+
+    ResourcesVector GetResourcesFromInstructionImpl(
+        const HloInstruction& hlo) const override {
+      ResourcesVector rv = AsyncTracker::GetResourcesFromInstructionImpl(hlo);
+      const int64_t resource = GetTargetDefinedResourceTypeBegin();
+      if (hlo.opcode() == HloOpcode::kAsyncStart) {
+        rv.push_back({resource, config_.top_down_scheduling
+                                    ? ResourceUsageType::kResourceOccupy
+                                    : ResourceUsageType::kResourceRelease});
+      } else if (hlo.opcode() == HloOpcode::kAsyncDone) {
+        rv.push_back({resource, config_.top_down_scheduling
+                                    ? ResourceUsageType::kResourceRelease
+                                    : ResourceUsageType::kResourceOccupy});
+      }
+      return rv;
+    }
+  };
+
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule inorder_unlimited, is_scheduled=true, replica_count=2
+
+add_f32 {
+  lhs = f32[] parameter(0)
+  rhs = f32[] parameter(1)
+  ROOT sum = f32[] add(lhs, rhs)
+}
+
+ar_comp {
+  p = f32[128,128] parameter(0)
+  ROOT ar = f32[128,128] all-reduce(p), to_apply=add_f32, replica_groups={{0,1}}
+}
+
+nested_comp {
+  p = f32[128,128] parameter(0)
+  inner_start = ((f32[128,128]), f32[128,128], u32[]) async-start(p), calls=ar_comp
+  inner_done = f32[128,128] async-done(inner_start), calls=ar_comp
+  ROOT d = f32[128,128] dot(inner_done, p), lhs_contracting_dims={1}, rhs_contracting_dims={0}
+}
+
+ENTRY main {
+  p0 = f32[128,128] parameter(0)
+  p1 = f32[128,128] parameter(1)
+  outer_start = ((f32[128,128]), f32[128,128], u32[]) async-start(p0), calls=ar_comp
+  nested = f32[128,128] call(p1), to_apply=nested_comp
+  outer_done = f32[128,128] async-done(outer_start), calls=ar_comp
+  ROOT out = (f32[128,128], f32[128,128]) tuple(outer_done, nested)
+}
+)hlo";
+
+  for (bool top_down : {false, true}) {
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> hlo_module,
+                         ParseHloText(kHlo));
+    SchedulerConfig config = GetDefaultSchedConfig();
+    config.top_down_scheduling = top_down;
+    config.all_reduce_overlap_limit = std::numeric_limits<int64_t>::max();
+    ASSERT_OK(RunScheduler(hlo_module.get(), config,
+                           std::make_unique<ApproximateLatencyEstimator>(),
+                           std::make_unique<InOrderAsyncTracker>(config),
+                           /*legalizer_config=*/nullptr,
+                           /*skip_async_collective_creator=*/true));
+
+    const absl::Span<HloInstruction* const> seq =
+        hlo_module->schedule()
+            .sequence(hlo_module->entry_computation())
+            .instructions();
+    const int start_idx = GetIndex(seq, "outer_start");
+    const int nested_idx = GetIndex(seq, "nested");
+    const int done_idx = GetIndex(seq, "outer_done");
+    EXPECT_FALSE(start_idx < nested_idx && nested_idx < done_idx)
+        << "top_down=" << top_down << " outer_start=" << start_idx
+        << " nested=" << nested_idx << " outer_done=" << done_idx;
+  }
 }
 
 }  // namespace
