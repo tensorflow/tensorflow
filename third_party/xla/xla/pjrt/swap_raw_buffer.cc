@@ -20,11 +20,9 @@ limitations under the License.
 #include <cstdint>
 #include <cstring>
 #include <optional>
-#include <tuple>
 #include <utility>
 #include <vector>
 
-#include "absl/base/casts.h"
 #include "absl/container/inlined_vector.h"
 #include "absl/functional/any_invocable.h"
 #include "absl/log/check.h"
@@ -35,12 +33,12 @@ limitations under the License.
 #include "absl/types/span.h"
 #include "xla/pjrt/async_work_runner.h"
 #include "xla/pjrt/c/pjrt_c_api.h"
+#include "xla/pjrt/chunk_transfer_utils.h"
 #include "xla/pjrt/common_pjrt_client.h"
 #include "xla/pjrt/cpu_event.h"
 #include "xla/pjrt/device_event.h"
 #include "xla/pjrt/device_event_utils.h"
 #include "xla/pjrt/host_memory_allocator.h"
-#include "xla/pjrt/pjrt_client.h"
 #include "xla/pjrt/raw_buffer.h"
 #include "xla/pjrt/raw_pjrt_client.h"
 #include "xla/runtime/device_id.h"
@@ -198,122 +196,6 @@ absl::StatusOr<PjRtDeviceEventRef> CopyRawAndReturnEvent(
                      event.emplace();
                    });
   return PjRtDeviceEventRef(std::move(event));
-}
-
-// Joins per-chunk device events into a single event on `memory_space`. If
-// `partial_error` is non-OK, waits for any already-launched `events` to finish
-// before surfacing `partial_error` so in-flight DMAs cannot outlive buffers.
-absl::StatusOr<PjRtDeviceEventRef> JoinChunkEvents(
-    PjRtMemorySpace* memory_space,
-    absl::InlinedVector<PjRtDeviceEventRef, 8> events,
-    absl::Status partial_error = absl::OkStatus()) {
-  auto* common_client =
-      absl::down_cast<CommonPjRtClient*>(memory_space->client());
-  if (events.empty()) {
-    if (!partial_error.ok()) {
-      return partial_error;
-    }
-    PjRtDeviceEventPromiseRef promise;
-    PjRtDeviceEventRef ready_event;
-    ABSL_ASSIGN_OR_RETURN(
-        std::tie(promise, ready_event),
-        common_client->CreateLinkedEventPromise(memory_space, "CopyChunks"));
-    promise.SetReady();
-    return ready_event;
-  }
-  if (partial_error.ok() && events.size() == 1) {
-    return std::move(events[0]);
-  }
-
-  // Copy dependency refs before moving `events` into the lambda capture so
-  // argument evaluation order cannot pass an empty moved-from span.
-  absl::InlinedVector<PjRtDeviceEventRef, 8> deps = events;
-  PjRtDeviceEventPromiseRef promise;
-  PjRtDeviceEventRef combined_event;
-  ABSL_ASSIGN_OR_RETURN(
-      std::tie(promise, combined_event),
-      common_client->CreateLinkedEventPromise(memory_space, "CopyChunks"));
-  if (common_client->event_tracking_enabled()) {
-    common_client->AddEventDependencies(memory_space, promise.event(), events);
-  }
-  ExecuteWhenReady(
-      absl::MakeConstSpan(deps), common_client->async_work_runner(),
-      [promise = std::move(promise), events = std::move(events),
-       partial_error = std::move(partial_error)]() mutable {
-        if (!partial_error.ok()) {
-          promise.SetError(std::move(partial_error));
-        } else if (absl::Status status = GetErrors(events); !status.ok()) {
-          promise.SetError(std::move(status));
-        } else {
-          promise.SetReady();
-        }
-      });
-  return combined_event;
-}
-
-void SignalAllocationEventWhenReady(
-    AsyncWorkRunner* async_work_runner, const absl::Status& launch_status,
-    PjRtDeviceEventRefVector transfer_dependency_events,
-    absl::AnyInvocable<void(absl::Status) &&> allocation_event) {
-  if (!allocation_event) {
-    return;
-  }
-  if (!launch_status.ok()) {
-    std::move(allocation_event)(launch_status);
-    return;
-  }
-  if (transfer_dependency_events.empty()) {
-    std::move(allocation_event)(absl::OkStatus());
-    return;
-  }
-  ExecuteWhenReady(
-      PjRtDeviceEventSpan(transfer_dependency_events), async_work_runner,
-      [allocation_event = std::move(allocation_event),
-       transfer_dependency_events = transfer_dependency_events]() mutable {
-        std::move(allocation_event)(GetErrors(transfer_dependency_events));
-      });
-}
-
-void CompleteCopyWithEvent(absl::StatusOr<PjRtDeviceEventRef> transfer_event,
-                           tsl::RCReference<SwapRawBuffer> swap_buf,
-                           PjRtRawBufferRef peer_raw_buffer,
-                           PjRtDeviceEventPromiseRef primary_promise,
-                           PjRtDeviceEventPromiseRef secondary_promise) {
-  if (!transfer_event.ok()) {
-    primary_promise.SetError(transfer_event.status());
-    secondary_promise.SetError(transfer_event.status());
-    return;
-  }
-  PjRtDeviceEventRef event = *std::move(transfer_event);
-  PjRtDeviceEventRef event_copy = event;
-  event.AndThen([swap_buf = std::move(swap_buf),
-                 peer_raw_buffer = std::move(peer_raw_buffer),
-                 secondary_promise = std::move(secondary_promise),
-                 ev = std::move(event_copy)]() {
-    if (std::optional<absl::Status> error = ev.GetErrorIfPresent()) {
-      secondary_promise.SetError(std::move(*error));
-    } else {
-      secondary_promise.SetReady();
-    }
-  });
-  primary_promise.Set(std::move(event));
-}
-
-template <typename ChunkT, typename TransferOneFn>
-absl::StatusOr<PjRtDeviceEventRef> CopyChunksWithEvents(
-    PjRtMemorySpace* memory_space, absl::Span<const ChunkT> chunks,
-    TransferOneFn transfer_one) {
-  absl::InlinedVector<PjRtDeviceEventRef, 8> chunk_events;
-  chunk_events.reserve(chunks.size());
-  for (const ChunkT& chunk : chunks) {
-    absl::StatusOr<PjRtDeviceEventRef> ev = transfer_one(chunk);
-    if (!ev.ok()) {
-      return JoinChunkEvents(memory_space, std::move(chunk_events),
-                             ev.status());
-    }
-    chunk_events.push_back(*std::move(ev));
-  }
-  return JoinChunkEvents(memory_space, std::move(chunk_events));
 }
 
 }  // namespace
@@ -546,13 +428,13 @@ void SwapRawBuffer::ScheduleCopyTo(
               common_dst->CopyChunksFromHostToDeviceAndReturnEvent(
                   chunks, transfer_dependency_events);
           maybe_h2d_event.has_value()) {
-        SignalAllocationEventWhenReady(
+        internal::SignalAllocationEventWhenReady(
             async_work_runner_, maybe_h2d_event->status(),
             std::move(transfer_dependency_events), std::move(allocation_event));
-        CompleteCopyWithEvent(*std::move(maybe_h2d_event), tsl::FormRef(this),
-                              std::move(dst_raw_buffer),
-                              std::move(definition_event_promise),
-                              std::move(src_usage_event_promise));
+        internal::CompleteCopyWithEvent(
+            *std::move(maybe_h2d_event), tsl::FormRef(this),
+            std::move(dst_raw_buffer), std::move(definition_event_promise),
+            std::move(src_usage_event_promise));
         return;
       }
     }
@@ -610,16 +492,18 @@ void SwapRawBuffer::ScheduleCopyTo(
             BuildDeviceChunks<HostToDeviceChunk>(src_buf->storage(),
                                                  src_buf->slice_offset_,
                                                  src_buf->byte_size_);
-        absl::StatusOr<PjRtDeviceEventRef> h2d_event = CopyChunksWithEvents(
-            dst_raw_buffer->memory_space(), absl::MakeConstSpan(chunks),
-            [&](const HostToDeviceChunk& chunk) {
-              return dst_raw_buffer->CopyRawHostToDeviceAndReturnEvent(
-                  chunk.data.data(), chunk.device_offset, chunk.data.size());
-            });
-        CompleteCopyWithEvent(std::move(h2d_event), std::move(src_buf),
-                              std::move(dst_raw_buffer),
-                              std::move(definition_event_promise),
-                              std::move(src_usage_event_promise));
+        absl::StatusOr<PjRtDeviceEventRef> h2d_event =
+            internal::CopyChunksWithEvents(
+                dst_raw_buffer->memory_space(), absl::MakeConstSpan(chunks),
+                [&](const HostToDeviceChunk& chunk) {
+                  return dst_raw_buffer->CopyRawHostToDeviceAndReturnEvent(
+                      chunk.data.data(), chunk.device_offset,
+                      chunk.data.size());
+                });
+        internal::CompleteCopyWithEvent(
+            std::move(h2d_event), std::move(src_buf), std::move(dst_raw_buffer),
+            std::move(definition_event_promise),
+            std::move(src_usage_event_promise));
       });
 }
 
@@ -640,13 +524,13 @@ void SwapRawBuffer::ScheduleCopyFrom(
               common_src->CopyChunksFromDeviceToHostAndReturnEvent(
                   chunks, transfer_dependency_events);
           maybe_d2h_event.has_value()) {
-        SignalAllocationEventWhenReady(
+        internal::SignalAllocationEventWhenReady(
             async_work_runner_, maybe_d2h_event->status(),
             std::move(transfer_dependency_events), std::move(allocation_event));
-        CompleteCopyWithEvent(*std::move(maybe_d2h_event), tsl::FormRef(this),
-                              std::move(src_raw_buffer),
-                              std::move(src_usage_event_promise),
-                              std::move(definition_event_promise));
+        internal::CompleteCopyWithEvent(
+            *std::move(maybe_d2h_event), tsl::FormRef(this),
+            std::move(src_raw_buffer), std::move(src_usage_event_promise),
+            std::move(definition_event_promise));
         return;
       }
     }
@@ -704,16 +588,18 @@ void SwapRawBuffer::ScheduleCopyFrom(
             BuildDeviceChunks<DeviceToHostChunk>(dst_buf->storage(),
                                                  dst_buf->slice_offset_,
                                                  dst_buf->byte_size_);
-        absl::StatusOr<PjRtDeviceEventRef> d2h_event = CopyChunksWithEvents(
-            src_raw_buffer->memory_space(), absl::MakeConstSpan(chunks),
-            [&](const DeviceToHostChunk& chunk) {
-              return src_raw_buffer->CopyRawDeviceToHostAndReturnEvent(
-                  chunk.data.data(), chunk.device_offset, chunk.data.size());
-            });
-        CompleteCopyWithEvent(std::move(d2h_event), std::move(dst_buf),
-                              std::move(src_raw_buffer),
-                              std::move(src_usage_event_promise),
-                              std::move(definition_event_promise));
+        absl::StatusOr<PjRtDeviceEventRef> d2h_event =
+            internal::CopyChunksWithEvents(
+                src_raw_buffer->memory_space(), absl::MakeConstSpan(chunks),
+                [&](const DeviceToHostChunk& chunk) {
+                  return src_raw_buffer->CopyRawDeviceToHostAndReturnEvent(
+                      chunk.data.data(), chunk.device_offset,
+                      chunk.data.size());
+                });
+        internal::CompleteCopyWithEvent(
+            std::move(d2h_event), std::move(dst_buf), std::move(src_raw_buffer),
+            std::move(src_usage_event_promise),
+            std::move(definition_event_promise));
       });
 }
 

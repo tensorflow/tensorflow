@@ -216,6 +216,8 @@ cc_library(
     name = "common_pjrt_client",
     srcs = [
         "abstract_tracked_device_buffer.cc",
+        "chunk_transfer_utils.cc",
+        "chunk_transfer_utils.h",
         "common_pjrt_client.cc",
         "host_to_device_transfer_manager.cc",
         "swap_raw_buffer.cc",
