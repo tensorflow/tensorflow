@@ -1311,19 +1311,41 @@ TfLiteStatus PrepareBlockwiseFilter(
                           accum_depth);
 }
 
+// A non-owning reference to a callable `void(int b, int n, double acc)` that
+// receives the accumulator of output element (b, n). The callable has to
+// outlive the reference.
+class BlockwiseStoreRef {
+ public:
+  template <typename F>
+  BlockwiseStoreRef(const F& store)  // NOLINT(google-explicit-constructor)
+      : store_(&store), call_([](const void* store, int b, int n, double acc) {
+          (*static_cast<const F*>(store))(b, n, acc);
+        }) {}
+
+  void operator()(int b, int n, double acc) const { call_(store_, b, n, acc); }
+
+ private:
+  const void* store_;
+  void (*call_)(const void* store, int b, int n, double acc);
+};
+
 // Accumulates the blockwise FULLY_CONNECTED for one weight storage type and
 // calls `store(b, n, acc)` with the accumulator of each output element, in
 // units of the input scale. Input row `b` has zero point
 // `row_zero_points[b]`, or `input_zero_point` if `row_zero_points` is null.
 // The accumulation of each block is exact; it is scaled and summed in double.
-template <typename WeightT, typename StoreFn>
+//
+// `store` is passed as a BlockwiseStoreRef rather than as a template parameter
+// so that this is instantiated once per weight type, not once per weight type
+// and caller.
+template <typename WeightT>
 void AccumulateBlockwiseFilter(
     const int8_t* input_data, int32_t input_zero_point,
     const int32_t* row_zero_points, const WeightT* weights, int batches,
     int num_units, int accum_depth, int unit_block_size, int depth_block_size,
     const std::vector<float>& scales, const std::vector<int64_t>& scale_strides,
     const std::vector<float>& zero_points,
-    const std::vector<int64_t>& zero_point_strides, StoreFn store) {
+    const std::vector<int64_t>& zero_point_strides, BlockwiseStoreRef store) {
   const int num_depth_blocks =
       (accum_depth == 0) ? 0 : (1 + (accum_depth - 1) / depth_block_size);
   std::vector<int32_t> centered_input(accum_depth);
@@ -1465,7 +1487,8 @@ TfLiteStatus EvalBlockwiseFilter(
   // Dispatches on the type rather than on which pointer is set: an empty
   // filter has null data.
   auto accumulate = [&](const int8_t* input_data, int32_t input_zero_point,
-                        const int32_t* row_zero_points, auto store) {
+                        const int32_t* row_zero_points,
+                        BlockwiseStoreRef store) {
     auto run = [&](const auto* weights) {
       AccumulateBlockwiseFilter(
           input_data, input_zero_point, row_zero_points, weights, batches,
