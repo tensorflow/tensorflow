@@ -18,6 +18,7 @@ limitations under the License.
 #include <algorithm>
 #include <cstddef>
 
+#include "tensorflow/lite/core/macros.h"
 #include "tensorflow/lite/kernels/internal/compatibility.h"
 #include "tensorflow/lite/kernels/internal/runtime_shape.h"
 
@@ -85,15 +86,36 @@ inline bool CanFuseLoops(size_t output_dim, size_t dim, size_t stride,
   }
 }
 
-template <typename Pointer1, typename Pointer2, typename OutputType,
-          typename BinaryOp>
-inline void BroadcastBinaryOpSimple(const RuntimeShape& input1_shape,
-                                    Pointer1 input1_data,
-                                    const RuntimeShape& input2_shape,
-                                    Pointer2 input2_data,
-                                    const RuntimeShape& output_shape,
-                                    OutputType* output_data, BinaryOp op) {
-  constexpr int kMaxRank = 8;
+// The loop nest that ComputeBroadcastLoopPlan() builds for RunBinaryOp().
+struct BroadcastLoopPlan {
+  static constexpr int kMaxRank = 8;
+
+  size_t a_strides[kMaxRank];
+  size_t b_strides[kMaxRank];
+  size_t o_strides[kMaxRank];
+  size_t o_shape[kMaxRank];
+  // Index of the outermost loop, i.e. the `dim` to start RunBinaryOp() with.
+  int next_dim_idx = -1;
+};
+
+enum class BroadcastLoopKind {
+  // All shapes have rank 0: the op is applied to the single element.
+  kScalar,
+  // A dimension is empty: there is nothing to compute.
+  kEmpty,
+  // The loop nest in the plan has to be run.
+  kLoop,
+};
+
+// Computes the loop nest for a broadcasting binary op.
+//
+// This is deliberately neither a template nor inlined. Nothing here depends on
+// the element types or on the op, so every instantiation of
+// BroadcastBinaryOpSimple() shares this one copy instead of carrying its own.
+TFLITE_NOINLINE inline BroadcastLoopKind ComputeBroadcastLoopPlan(
+    const RuntimeShape& input1_shape, const RuntimeShape& input2_shape,
+    const RuntimeShape& output_shape, BroadcastLoopPlan* plan) {
+  constexpr int kMaxRank = BroadcastLoopPlan::kMaxRank;
 
   int dims_count = std::max(
       output_shape.DimensionsCount(),
@@ -102,8 +124,7 @@ inline void BroadcastBinaryOpSimple(const RuntimeShape& input1_shape,
   TFLITE_CHECK_LE(dims_count, kMaxRank);
 
   if (dims_count <= 0) {
-    *output_data = op(*input1_data, *input2_data);
-    return;
+    return BroadcastLoopKind::kScalar;
   }
 
   const RuntimeShape extended_output_shape =
@@ -119,10 +140,10 @@ inline void BroadcastBinaryOpSimple(const RuntimeShape& input1_shape,
   // - For all remaining dimensions, if the loop can be fused with the previous
   //   loop do that.
   // - Otherwise, make a new loop.
-  size_t a_strides[kMaxRank];
-  size_t b_strides[kMaxRank];
-  size_t o_strides[kMaxRank];
-  size_t o_shape[kMaxRank];
+  size_t* const a_strides = plan->a_strides;
+  size_t* const b_strides = plan->b_strides;
+  size_t* const o_strides = plan->o_strides;
+  size_t* const o_shape = plan->o_shape;
 
   size_t a_accum_stride = 1;
   size_t b_accum_stride = 1;
@@ -134,7 +155,7 @@ inline void BroadcastBinaryOpSimple(const RuntimeShape& input1_shape,
     const int output_dim = extended_output_shape.Dims(i);
     if (input1_dim <= 0 || input2_dim <= 0 || output_dim <= 0) {
       // Empty operation.
-      return;
+      return BroadcastLoopKind::kEmpty;
     }
     size_t a_stride = (input1_dim == 1 && output_dim != 1) ? 0 : a_accum_stride;
     size_t b_stride = (input2_dim == 1 && output_dim != 1) ? 0 : b_accum_stride;
@@ -162,8 +183,32 @@ inline void BroadcastBinaryOpSimple(const RuntimeShape& input1_shape,
     o_accum_stride *= output_dim;
   }
 
-  RunBinaryOp(input1_data, input2_data, output_data, a_strides, b_strides,
-              o_strides, o_shape, next_dim_idx, op);
+  plan->next_dim_idx = next_dim_idx;
+  return BroadcastLoopKind::kLoop;
+}
+
+template <typename Pointer1, typename Pointer2, typename OutputType,
+          typename BinaryOp>
+inline void BroadcastBinaryOpSimple(const RuntimeShape& input1_shape,
+                                    Pointer1 input1_data,
+                                    const RuntimeShape& input2_shape,
+                                    Pointer2 input2_data,
+                                    const RuntimeShape& output_shape,
+                                    OutputType* output_data, BinaryOp op) {
+  BroadcastLoopPlan plan;
+  switch (ComputeBroadcastLoopPlan(input1_shape, input2_shape, output_shape,
+                                   &plan)) {
+    case BroadcastLoopKind::kScalar:
+      *output_data = op(*input1_data, *input2_data);
+      break;
+    case BroadcastLoopKind::kEmpty:
+      break;
+    case BroadcastLoopKind::kLoop:
+      RunBinaryOp(input1_data, input2_data, output_data, plan.a_strides,
+                  plan.b_strides, plan.o_strides, plan.o_shape,
+                  plan.next_dim_idx, op);
+      break;
+  }
 }
 
 }  // namespace reference_ops
