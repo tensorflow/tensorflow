@@ -480,7 +480,7 @@ cc_library(
         "//xla/hlo/analysis:interval",
         "//xla/hlo/analysis:symbolic_map",
         "//xla/hlo/ir:hlo",
-        "//xla/hlo/transforms/expanders:scatter_simplifier",
+        "//xla/hlo/utils:hlo_invariants",
         "//xla/service/gpu:ir_emission_utils",
         "//xla/stream_executor:device_description",
         "//xla/stream_executor:launch_dim",

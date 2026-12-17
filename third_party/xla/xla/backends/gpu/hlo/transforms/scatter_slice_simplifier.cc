@@ -34,7 +34,7 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/ir/hlo_opcode.h"
-#include "xla/hlo/transforms/expanders/scatter_simplifier.h"
+#include "xla/hlo/utils/hlo_invariants.h"
 #include "xla/service/hlo_creation_utils.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
@@ -68,8 +68,7 @@ class ScatterSliceMatcher {
   // If any of the users are not truncation slices, return `nullopt`.
   std::optional<Shape> InferShape() {
     VLOG(10) << "Evaluating scatter " << scatter_->name();
-    if (!ScatterSimplifier::IsSimplifiedScatter(scatter_) ||
-        !AreAllUsersValid(scatter_)) {
+    if (!IsSimplifiedScatter(scatter_) || !AreAllUsersValid(scatter_)) {
       return std::nullopt;
     }
     std::vector<Shape> result_shapes;

@@ -27,6 +27,7 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/parser/hlo_parser.h"
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
+#include "xla/hlo/utils/hlo_invariants.h"
 #include "xla/literal.h"
 #include "xla/literal_util.h"
 #include "xla/tests/literal_test_util.h"
@@ -275,8 +276,7 @@ TEST_F(ScatterSimplifierTest,
     })";
   auto module = ParseAndReturnUnverifiedModule(kModuleStr).value();
   auto scatter = module->entry_computation()->root_instruction();
-  EXPECT_FALSE(ScatterSimplifier::IsSimplifiedScatter(
-      Cast<HloScatterInstruction>(scatter)));
+  EXPECT_FALSE(IsSimplifiedScatter(Cast<HloScatterInstruction>(scatter)));
 }
 
 TEST_F(ScatterSimplifierTest, ScatterIntoScalar) {
@@ -731,8 +731,7 @@ TEST_F(SimpleScatterExampleTest, 1x1d) {
     })";
   ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_text));
   auto scatter = module->entry_computation()->root_instruction();
-  EXPECT_TRUE(ScatterSimplifier::IsSimplifiedScatter(
-      Cast<HloScatterInstruction>(scatter)));
+  EXPECT_TRUE(IsSimplifiedScatter(Cast<HloScatterInstruction>(scatter)));
   Literal operand = LiteralUtil::CreateR1<int32_t>({1, 2, 3, 4});
   Literal scatter_indices = LiteralUtil::CreateR2<int32_t>({{2}});
   Literal updates = LiteralUtil::CreateR2<int32_t>({{2, 3}});
@@ -767,8 +766,7 @@ TEST_F(SimpleScatterExampleTest, 2x2d) {
     })";
   ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_text));
   auto scatter = module->entry_computation()->root_instruction();
-  EXPECT_TRUE(ScatterSimplifier::IsSimplifiedScatter(
-      Cast<HloScatterInstruction>(scatter)));
+  EXPECT_TRUE(IsSimplifiedScatter(Cast<HloScatterInstruction>(scatter)));
   Literal operand = LiteralUtil::CreateR2<int32_t>({{1, 2}, {3, 4}});
   Literal scatter_indices = LiteralUtil::CreateR2<int32_t>({{0, 0}, {0, 0}});
   Literal updates = LiteralUtil::CreateR3<int32_t>(
@@ -806,8 +804,7 @@ TEST_F(SimpleScatterExampleTest, 2x2d_n_less_than_N) {
     })";
   ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_text));
   auto scatter = module->entry_computation()->root_instruction();
-  EXPECT_TRUE(ScatterSimplifier::IsSimplifiedScatter(
-      Cast<HloScatterInstruction>(scatter)));
+  EXPECT_TRUE(IsSimplifiedScatter(Cast<HloScatterInstruction>(scatter)));
   Literal operand = LiteralUtil::CreateR2<int32_t>({{1, 2}, {3, 4}});
   Literal scatter_indices = LiteralUtil::CreateR2<int32_t>({{0}, {0}});
   Literal updates = LiteralUtil::CreateR3<int32_t>(
@@ -845,8 +842,7 @@ TEST_F(SimpleScatterExampleTest, 2x2d_nofit) {
     })";
   ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_text));
   auto scatter = module->entry_computation()->root_instruction();
-  EXPECT_TRUE(ScatterSimplifier::IsSimplifiedScatter(
-      Cast<HloScatterInstruction>(scatter)));
+  EXPECT_TRUE(IsSimplifiedScatter(Cast<HloScatterInstruction>(scatter)));
   Literal operand = LiteralUtil::CreateR2<int32_t>({{1, 2}, {3, 4}});
 
   // Note: the 2nd update slice won't fit.
@@ -886,8 +882,7 @@ TEST_F(SimpleScatterExampleTest, 3x1d) {
     })";
   ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_text));
   auto scatter = module->entry_computation()->root_instruction();
-  EXPECT_TRUE(ScatterSimplifier::IsSimplifiedScatter(
-      Cast<HloScatterInstruction>(scatter)));
+  EXPECT_TRUE(IsSimplifiedScatter(Cast<HloScatterInstruction>(scatter)));
   Literal operand = LiteralUtil::CreateR1<int32_t>({1, 2, 3, 4});
   Literal scatter_indices = LiteralUtil::CreateR2<int32_t>({{0}, {1}, {2}});
   Literal updates =
