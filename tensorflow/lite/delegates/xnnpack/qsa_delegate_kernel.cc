@@ -699,21 +699,26 @@ class SparseSdpaKernel : public QsaDelegateKernel::Impl {
   TfLiteStatus Invoke(TfLiteContext* context) override {
     const TfLiteTensor& k = context->tensors[key_id_];
     const TfLiteTensor& v = context->tensors[value_id_];
+    // The scheduling in InvokeImpl() is shared by the three KV element types;
+    // only the attention kernel differs.
+    float k_scale = 1.0f;
+    float v_scale = 1.0f;
+    size_t kv_elem_size = sizeof(float);
+    AttendFn attend = &SparseSdpaKernel::AttendErased<float>;
     if (k.type == kTfLiteInt8) {
-      float k_scale = 1.0f;
-      float v_scale = 1.0f;
       if (!GetSymmetricPerTensorInt8Scale(k, &k_scale) ||
           !GetSymmetricPerTensorInt8Scale(v, &v_scale)) {
         TF_LITE_KERNEL_LOG(context, "%s invalid int8 KV quantization",
                            kSparseSdpaName);
         return kTfLiteError;
       }
-      return InvokeTyped<int8_t>(context, k_scale, v_scale);
+      kv_elem_size = sizeof(int8_t);
+      attend = &SparseSdpaKernel::AttendErased<int8_t>;
+    } else if (k.type == kTfLiteFloat16) {
+      kv_elem_size = sizeof(uint16_t);
+      attend = &SparseSdpaKernel::AttendErased<uint16_t>;
     }
-    if (k.type == kTfLiteFloat16) {
-      return InvokeTyped<uint16_t>(context, /*k_scale=*/1.0f, /*v_scale=*/1.0f);
-    }
-    return InvokeTyped<float>(context, /*k_scale=*/1.0f, /*v_scale=*/1.0f);
+    return InvokeImpl(context, k_scale, v_scale, kv_elem_size, attend);
   }
 
  private:
@@ -980,17 +985,34 @@ class SparseSdpaKernel : public QsaDelegateKernel::Impl {
     return SoftmaxState{base, base + g.groups, base + 2 * g.groups};
   }
 
+  // Attend<KV>() behind a signature that does not depend on the KV element
+  // type, so that the scheduling in InvokeImpl() is compiled once.
+  using AttendFn = void (*)(const SparseSdpaKernel*, const Geometry&,
+                            const void*, const void*, const Segment*, size_t,
+                            SdpaScratch*, SoftmaxState*);
+
   template <typename KV>
-  TfLiteStatus InvokeTyped(TfLiteContext* context, float k_scale,
-                           float v_scale) {
+  static void AttendErased(const SparseSdpaKernel* kernel, const Geometry& g,
+                           const void* k_head, const void* v_head,
+                           const Segment* segments, size_t num_segments,
+                           SdpaScratch* scratch, SoftmaxState* st) {
+    kernel->Attend(g, static_cast<const KV*>(k_head),
+                   static_cast<const KV*>(v_head), segments, num_segments,
+                   scratch, st);
+  }
+
+  // `kv_elem_size` is the size of one K/V element and `attend` the kernel for
+  // that element type.
+  TfLiteStatus InvokeImpl(TfLiteContext* context, float k_scale, float v_scale,
+                          size_t kv_elem_size, AttendFn attend) {
     const TfLiteTensor& q = context->tensors[query_id_];
     const TfLiteTensor& k = context->tensors[key_id_];
     const TfLiteTensor& v = context->tensors[value_id_];
     const TfLiteTensor& topk_tensor = context->tensors[topk_id_];
     const TfLiteTensor& mask_tensor = context->tensors[mask_id_];
     TfLiteTensor& out = context->tensors[output_id_];
-    const KV* k_data = GetTensorData<KV>(&k);
-    const KV* v_data = GetTensorData<KV>(&v);
+    const uint8_t* k_data = GetTensorData<uint8_t>(&k);
+    const uint8_t* v_data = GetTensorData<uint8_t>(&v);
     const int32_t* topk = GetTensorData<int32_t>(&topk_tensor);
     if (q.data.raw_const == nullptr || k_data == nullptr || v_data == nullptr ||
         topk == nullptr || mask_tensor.data.raw_const == nullptr ||
@@ -1018,8 +1040,9 @@ class SparseSdpaKernel : public QsaDelegateKernel::Impl {
     }
 
     const MaskView mask(mask_tensor);
-    const size_t head_stride = static_cast<size_t>(g.kv_len) * g.head_dim;
-    auto head_ptr = [&](const KV* base, int b, int h) {
+    const size_t head_stride =
+        static_cast<size_t>(g.kv_len) * g.head_dim * kv_elem_size;
+    auto head_ptr = [&](const uint8_t* base, int b, int h) {
       return base + (static_cast<size_t>(b) * g.num_kv_heads + h) * head_stride;
     };
 
@@ -1048,7 +1071,7 @@ class SparseSdpaKernel : public QsaDelegateKernel::Impl {
             for (int h = 0; h < g.num_kv_heads; ++h) {
               LoadQuery(g, q, b, sq, h, query_scale, &s);
               ResetState(g, &st);
-              Attend(g, head_ptr(k_data, b, h), head_ptr(v_data, b, h),
+              attend(this, g, head_ptr(k_data, b, h), head_ptr(v_data, b, h),
                      s.segments.data(), s.segments.size(), &s, &st);
               WriteOutput(g, out, b, sq, h, v_scale, st);
             }
@@ -1111,7 +1134,7 @@ class SparseSdpaKernel : public QsaDelegateKernel::Impl {
             SoftmaxState st = StateView(g, partials.data() + item * state_size);
             ResetState(g, &st);
             const size_t seg_count = chunk_offsets[c + 1] - chunk_offsets[c];
-            Attend(g, head_ptr(k_data, b, h), head_ptr(v_data, b, h),
+            attend(this, g, head_ptr(k_data, b, h), head_ptr(v_data, b, h),
                    seg_count == 0 ? nullptr
                                   : chunk_segments.data() + chunk_offsets[c],
                    seg_count, &s, &st);
