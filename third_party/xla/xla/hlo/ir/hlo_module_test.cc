@@ -72,8 +72,10 @@ limitations under the License.
 namespace xla {
 namespace {
 
+using ::absl_testing::StatusIs;
 using ::testing::ElementsAre;
 using ::testing::Eq;
+using ::testing::HasSubstr;
 using ::testing::IsEmpty;
 using ::testing::Pointwise;
 using ::testing::Property;
@@ -3210,6 +3212,87 @@ TEST(HloModuleTest, SortComputationsByContentPreservesEqualFingerprintOrder) {
   ASSERT_EQ(expected_post_order.size(), 32);
   EXPECT_EQ(layer_order(*mod_a, /*sorted=*/true), expected_post_order);
   EXPECT_EQ(layer_order(*mod_b, /*sorted=*/true), expected_post_order);
+}
+
+TEST(HloModuleTest, CreateFromProtoValidatesCrossProgramPrefetches) {
+  constexpr absl::string_view kHlo = R"hlo(
+    HloModule m
+    ENTRY main {
+      p0 = f32[2,3] parameter(0)
+      p1 = (f32[2,3], s32[]) parameter(1)
+      gte = f32[2,3] get-tuple-element(p1), index=0
+      ROOT add = f32[2,3] add(p0, gte)
+    })hlo";
+  ASSERT_OK_AND_ASSIGN(HloModuleProto base_proto, ParseHloToProto(kHlo));
+  const DebugOptions debug_options = GetDebugOptionsFromFlags();
+  ASSERT_OK_AND_ASSIGN(
+      const HloModuleConfig config,
+      HloModule::CreateModuleConfigFromProto(base_proto, debug_options));
+
+  {
+    HloModuleProto proto = base_proto;
+    auto* prefetch = proto.add_cross_program_prefetches();
+    prefetch->set_parameter(-1);
+    EXPECT_THAT(HloModule::CreateFromProto(proto, config),
+                StatusIs(absl::StatusCode::kInvalidArgument,
+                         HasSubstr("out of bounds")));
+  }
+
+  {
+    HloModuleProto proto = base_proto;
+    auto* prefetch = proto.add_cross_program_prefetches();
+    prefetch->set_parameter(2);
+    EXPECT_THAT(HloModule::CreateFromProto(proto, config),
+                StatusIs(absl::StatusCode::kInvalidArgument,
+                         HasSubstr("out of bounds")));
+  }
+
+  {
+    HloModuleProto proto = base_proto;
+    auto* prefetch = proto.add_cross_program_prefetches();
+    prefetch->set_parameter(1337);
+    EXPECT_THAT(HloModule::CreateFromProto(proto, config),
+                StatusIs(absl::StatusCode::kInvalidArgument,
+                         HasSubstr("out of bounds")));
+  }
+
+  {
+    HloModuleProto proto = base_proto;
+    auto* prefetch = proto.add_cross_program_prefetches();
+    prefetch->set_parameter(1);
+    prefetch->add_index(2);
+    EXPECT_THAT(HloModule::CreateFromProto(proto, config),
+                StatusIs(absl::StatusCode::kInvalidArgument));
+  }
+
+  {
+    HloModuleProto proto = base_proto;
+    auto* prefetch = proto.add_cross_program_prefetches();
+    prefetch->set_parameter(1);
+    // Empty index refers to the tuple itself rather than a leaf buffer.
+    EXPECT_THAT(
+        HloModule::CreateFromProto(proto, config),
+        StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("tuple shape")));
+  }
+
+  {
+    HloModuleProto proto = base_proto;
+    auto* p0_prefetch = proto.add_cross_program_prefetches();
+    p0_prefetch->set_parameter(0);
+    p0_prefetch->set_offset(64);
+    auto* p1_prefetch = proto.add_cross_program_prefetches();
+    p1_prefetch->set_parameter(1);
+    p1_prefetch->add_index(0);
+    p1_prefetch->set_offset(128);
+    ASSERT_OK_AND_ASSIGN(const std::unique_ptr<HloModule> module,
+                         HloModule::CreateFromProto(proto, config));
+    ASSERT_EQ(module->CrossProgramPrefetches().size(), 2);
+    EXPECT_EQ(module->CrossProgramPrefetches()[0].parameter, 0);
+    EXPECT_EQ(module->CrossProgramPrefetches()[0].alt_memory_offset, 64);
+    EXPECT_EQ(module->CrossProgramPrefetches()[1].parameter, 1);
+    EXPECT_EQ(module->CrossProgramPrefetches()[1].index, ShapeIndex({0}));
+    EXPECT_EQ(module->CrossProgramPrefetches()[1].alt_memory_offset, 128);
+  }
 }
 
 }  // namespace

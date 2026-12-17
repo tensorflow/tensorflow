@@ -1130,10 +1130,10 @@ absl::StatusOr<std::unique_ptr<HloModule>> HloModule::CreateFromProto(
   }
 
   for (const auto& prefetch : proto.cross_program_prefetches()) {
-    module->AddCrossProgramPrefetch(
-        prefetch.parameter(),
-        ShapeIndex(prefetch.index().begin(), prefetch.index().end()),
-        prefetch.offset());
+    int64_t parameter = prefetch.parameter();
+    ShapeIndex index(prefetch.index().begin(), prefetch.index().end());
+    ABSL_RETURN_IF_ERROR(ValidateCrossProgramPrefetch(*entry, parameter, index));
+    module->AddCrossProgramPrefetch(parameter, index, prefetch.offset());
   }
 
   module->set_is_dynamic(proto.is_dynamic());
@@ -2267,6 +2267,28 @@ bool HloModule::IsEntryComputationUnboundedDynamic() const {
     return false;
   }
   return (*computations().begin())->IsEntryInstUnboundedDynamic();
+}
+
+/* static */ absl::Status HloModule::ValidateCrossProgramPrefetch(
+    const HloComputation& entry_computation, int64_t parameter,
+    const ShapeIndex& index) {
+  if (parameter < 0 || parameter >= entry_computation.num_parameters()) {
+    return InvalidArgument(
+        "CrossProgramPrefetch parameter %d is out of bounds for entry "
+        "computation with %d parameters.",
+        parameter, entry_computation.num_parameters());
+  }
+  const Shape& param_shape =
+      entry_computation.parameter_instruction(parameter)->shape();
+  ABSL_ASSIGN_OR_RETURN(const Shape* subshape,
+                   ShapeUtil::TryGetSubshape(param_shape, index));
+  if (subshape->IsTuple()) {
+    return InvalidArgument(
+        "CrossProgramPrefetch index %s for parameter %d refers to a tuple "
+        "shape %s, expected an array/leaf shape.",
+        index.ToString(), parameter, ShapeUtil::HumanString(param_shape));
+  }
+  return absl::OkStatus();
 }
 
 }  // namespace xla

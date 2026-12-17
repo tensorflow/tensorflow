@@ -26,10 +26,10 @@ namespace xla {
 // Imports the HLO module config into the MLIR module as module attributes
 // prefixed with `mhlo.`.
 // TODO (b/345755258) Support roundtrip of all HLO module config fields.
-void ImportCrossProgramPrefetches(const HloModule& hlo_module,
-                                  mlir::ModuleOp module,
-                                  bool flatten_computation_args_result,
-                                  mlir::Builder builder);
+absl::Status ImportCrossProgramPrefetches(const HloModule& hlo_module,
+                                          mlir::ModuleOp module,
+                                          bool flatten_computation_args_result,
+                                          mlir::Builder builder);
 
 void ImportEntryComputationLayoutAndTiles(const HloModule& hlo_module,
                                           mlir::ModuleOp module,

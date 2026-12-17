@@ -51,6 +51,7 @@ limitations under the License.
 #include "xla/hlo/ir/mesh_and_axis.h"
 #include "xla/hlo/ir/named_sharding.h"
 #include "xla/hlo/ir/tile_assignment.h"
+#include "xla/hlo/parser/hlo_parser.h"
 #include "xla/hlo/testlib/filecheck.h"
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
 #include "xla/hlo/testlib/verified_hlo_module.h"
@@ -188,6 +189,62 @@ TEST_F(ShardyXLATestV2Only,
           "{devices=[2,2,1,2]<=[2,2,2]T(0,2,1) last_tile_dim_replicate}"));
   EXPECT_THAT(module->entry_computation()->root_instruction(),
               op::Sharding("{devices=[2,2,2]<=[8]}"));
+}
+
+TEST_F(ShardyXLATestV2Only, RejectsInvalidCrossProgramPrefetch) {
+  const char* const hloString = R"(
+    HloModule module
+    ENTRY %main {
+      %p0 = f32[8,256] parameter(0)
+      ROOT %neg = f32[8,256] negate(%p0)
+    })";
+
+  {
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         ParseAndReturnUnverifiedModule(hloString));
+    module->AddCrossProgramPrefetch(1337, ShapeIndex{}, 0);
+    EXPECT_THAT(verifier().Run(module.get()),
+                StatusIs(absl::StatusCode::kInvalidArgument,
+                         HasSubstr("out of bounds")));
+    EXPECT_THAT(ShardyXLA(/*runSdyShardingPropagation=*/true).Run(module.get()),
+                StatusIs(absl::StatusCode::kInvalidArgument,
+                         HasSubstr("out of bounds")));
+  }
+
+  {
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         ParseAndReturnUnverifiedModule(hloString));
+    module->AddCrossProgramPrefetch(-1, ShapeIndex{}, 0);
+    EXPECT_THAT(verifier().Run(module.get()),
+                StatusIs(absl::StatusCode::kInvalidArgument,
+                         HasSubstr("out of bounds")));
+    EXPECT_THAT(ShardyXLA(/*runSdyShardingPropagation=*/true).Run(module.get()),
+                StatusIs(absl::StatusCode::kInvalidArgument,
+                         HasSubstr("out of bounds")));
+  }
+
+  {
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         ParseAndReturnUnverifiedModule(hloString));
+    module->AddCrossProgramPrefetch(1, ShapeIndex{}, 0);
+    EXPECT_THAT(verifier().Run(module.get()),
+                StatusIs(absl::StatusCode::kInvalidArgument,
+                         HasSubstr("out of bounds")));
+    EXPECT_THAT(ShardyXLA(/*runSdyShardingPropagation=*/true).Run(module.get()),
+                StatusIs(absl::StatusCode::kInvalidArgument,
+                         HasSubstr("out of bounds")));
+  }
+
+  {
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         ParseAndReturnUnverifiedModule(hloString));
+    module->AddCrossProgramPrefetch(0, ShapeIndex{0}, 0);
+    EXPECT_THAT(verifier().Run(module.get()),
+                StatusIs(absl::StatusCode::kInvalidArgument));
+    EXPECT_THAT(ShardyXLA(/*runSdyShardingPropagation=*/true).Run(module.get()),
+                StatusIs(absl::StatusCode::kInvalidArgument,
+                         HasSubstr("not a valid leaf shape index")));
+  }
 }
 
 namespace {

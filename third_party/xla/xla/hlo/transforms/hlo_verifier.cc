@@ -54,6 +54,7 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instruction_utils.h"
 #include "xla/hlo/ir/hlo_instructions.h"
+#include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/ir/hlo_schedule.h"
 #include "xla/hlo/transforms/collectives/collective_permute_cycle.h"
@@ -3941,6 +3942,22 @@ absl::Status VerifyOriginalValue(const HloModule& module) {
   return absl::OkStatus();
 }
 
+// Verifies that each CrossProgramPrefetch references a valid entry computation
+// parameter and a valid non-tuple subshape index.
+absl::Status VerifyCrossProgramPrefetches(const HloModule& module) {
+  const HloComputation* entry = module.entry_computation();
+  if (entry == nullptr) {
+    return InvalidArgument("Module %s has no entry computation.",
+                           module.name());
+  }
+  for (const auto& [parameter, index, alt_memory_offset] :
+       module.CrossProgramPrefetches()) {
+    ABSL_RETURN_IF_ERROR(
+        HloModule::ValidateCrossProgramPrefetch(*entry, parameter, index));
+  }
+  return absl::OkStatus();
+}
+
 // Checks various invariants of channel instructions (send/recv and
 // collectives).
 absl::Status VerifyChannels(const HloModule& module,
@@ -5255,6 +5272,7 @@ absl::StatusOr<bool> HloVerifier::RunImpl(
     ABSL_RETURN_IF_ERROR(module->buffer_donor_config().Verify(*module));
     ABSL_RETURN_IF_ERROR(VerifyLayoutConstrainedAllReduce(*module));
     ABSL_RETURN_IF_ERROR(VerifyOriginalValue(*module));
+    ABSL_RETURN_IF_ERROR(VerifyCrossProgramPrefetches(*module));
     return false;
   }();
   if (status_or_changed.ok()) {

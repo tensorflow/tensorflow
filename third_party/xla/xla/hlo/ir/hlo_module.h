@@ -854,6 +854,12 @@ class HloModule {
     return cross_program_prefetches_;
   }
 
+  // Validates that a cross-program prefetch references an in-bounds parameter
+  // of `entry_computation` and a valid non-tuple subshape index.
+  static absl::Status ValidateCrossProgramPrefetch(
+      const HloComputation& entry_computation, int64_t parameter,
+      const ShapeIndex& index);
+
   const HloModuleMetadata& metadata() const { return metadata_; }
   HloModuleMetadata* metadata() { return &metadata_; }
 

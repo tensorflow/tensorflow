@@ -23,10 +23,12 @@ limitations under the License.
 #include "absl/container/flat_hash_map.h"
 #include "absl/log/check.h"
 #include "absl/status/status.h"
+#include "absl/status/status_macros.h"
+#include "absl/status/statusor.h"
 #include "absl/types/span.h"
+#include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
-#include "llvm/ADT/StringRef.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/AffineMap.h"
 #include "mlir/IR/Attributes.h"
@@ -56,7 +58,7 @@ namespace {
 // All constants must be registered in:
 //   xla/mlir_hlo/utils/unregistered_attributes.h
 
-mlir::ArrayAttr ConvertCrossProgramPrefetches(
+absl::StatusOr<mlir::ArrayAttr> ConvertCrossProgramPrefetches(
     const absl::Span<const HloModule::CrossProgramPrefetchInfo> prefetches,
     const HloComputation& entryComputation, mlir::Builder* builder,
     bool flatten_computation_args_result) {
@@ -76,13 +78,32 @@ mlir::ArrayAttr ConvertCrossProgramPrefetches(
                                   });
     }
     for (const auto& [parameter, index, alt_memory_offset] : prefetches) {
+      if (parameter < 0 ||
+          parameter >=
+              static_cast<int64_t>(
+                  original_param_index_to_flattened_arg_index.size())) {
+        return InvalidArgument(
+            "CrossProgramPrefetch parameter %d is out of bounds for entry "
+            "computation with %d parameters.",
+            parameter, original_param_index_to_flattened_arg_index.size());
+      }
+      const auto& param_map =
+          original_param_index_to_flattened_arg_index[parameter];
+      auto it = param_map.find(index);
+      if (it == param_map.end()) {
+        return InvalidArgument(
+            "CrossProgramPrefetch index %s is not a valid leaf shape index for "
+            "parameter %d.",
+            index.ToString(), parameter);
+      }
       shapes.push_back(mlir::mhlo::CrossProgramPrefetchAttr::get(
-          builder->getContext(),
-          original_param_index_to_flattened_arg_index[parameter][index],
+          builder->getContext(), it->second,
           /*indices=*/{}, alt_memory_offset));
     }
   } else {
     for (const auto& [parameter, index, alt_memory_offset] : prefetches) {
+      ABSL_RETURN_IF_ERROR(HloModule::ValidateCrossProgramPrefetch(
+          entryComputation, parameter, index));
       shapes.push_back(mlir::mhlo::CrossProgramPrefetchAttr::get(
           builder->getContext(), parameter,
           llvm::ArrayRef<int64_t>(index.data(), index.size()),
@@ -194,15 +215,20 @@ void ImportEntryComputationResultLayoutAndTiles(
 
 }  // namespace
 
-void ImportCrossProgramPrefetches(const HloModule& hlo_module,
-                                  mlir::ModuleOp module,
-                                  bool flatten_computation_args_result,
-                                  mlir::Builder builder) {
-  module->setAttr(
-      xla::kMhloCrossProgramPrefetches,
+absl::Status ImportCrossProgramPrefetches(const HloModule& hlo_module,
+                                          mlir::ModuleOp module,
+                                          bool flatten_computation_args_result,
+                                          mlir::Builder builder) {
+  if (hlo_module.entry_computation() == nullptr) {
+    return InvalidArgument("HloModule has no entry computation.");
+  }
+  ABSL_ASSIGN_OR_RETURN(
+      mlir::ArrayAttr prefetches_attr,
       ConvertCrossProgramPrefetches(hlo_module.CrossProgramPrefetches(),
                                     *hlo_module.entry_computation(), &builder,
                                     flatten_computation_args_result));
+  module->setAttr(xla::kMhloCrossProgramPrefetches, prefetches_attr);
+  return absl::OkStatus();
 }
 
 void ImportEntryComputationLayoutAndTiles(const HloModule& hlo_module,

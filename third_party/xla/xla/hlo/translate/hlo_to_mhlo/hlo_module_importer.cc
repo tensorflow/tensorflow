@@ -78,8 +78,8 @@ absl::Status HloModuleImporter::Import(const HloModule& hlo_module) {
   auto module = llvm::cast<mlir::ModuleOp>(symbol_table_.getOp());
   module.setName(hlo_module.name());
 
-  ImportCrossProgramPrefetches(hlo_module, module,
-                               flatten_computation_args_result_, builder_);
+  ABSL_RETURN_IF_ERROR(ImportCrossProgramPrefetches(
+      hlo_module, module, flatten_computation_args_result_, builder_));
   ImportFrontendAttributes(hlo_module, module, builder_);
   ImportInputOutputAlias(hlo_module, module, builder_);
   ImportIsDynamic(hlo_module, module, builder_);
