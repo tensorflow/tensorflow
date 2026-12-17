@@ -354,7 +354,13 @@ absl::Status DecodeLin16WaveAsFloatVector(const std::string& wav_string,
         (*float_values)[i] = Int16SampleToFloat(single_channel_value);
       }
     } else {
-      offset += chunk_size;
+      // Use the same overflow/bounds-checked helper every other offset
+      // advance in this function uses, rather than a raw addition: this
+      // chunk's declared size is attacker-controlled (any value up to
+      // INT32_MAX, per the check above), so it must be validated against
+      // the remaining buffer before being applied to `offset`.
+      TF_RETURN_IF_ERROR(
+          IncrementOffset(offset, chunk_size, wav_string.size(), &offset));
     }
   }
   if (!was_data_found) {

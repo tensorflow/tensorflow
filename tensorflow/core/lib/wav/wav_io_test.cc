@@ -239,6 +239,49 @@ TEST(WavIO, BasicStereo) {
   EXPECT_EQ(expected, result);
 }
 
+// Regression test for a chunk-skipping site that bypassed IncrementOffset().
+// A chunk encountered after the "data" chunk that is not itself "data" is
+// skipped by advancing `offset` by its declared `chunk_size`. Before this
+// fix, that advance was a raw `offset += chunk_size` instead of the
+// overflow/bounds-checked `IncrementOffset()` every other offset advance in
+// this function uses (including the equivalent padding-chunk-skip loop
+// earlier in the same function, between "WAVE" and "fmt "). A trailing
+// chunk that declares a size larger than the number of bytes actually
+// remaining must be rejected, the same way it already is when it occurs
+// before "fmt ". Before the fix, the unchecked addition could make
+// `offset` compare as "already past the end" against the buffer's
+// (unsigned) size for reasons unrelated to real validation, so the
+// function fell through to returning absl::OkStatus() instead of
+// correctly reporting that the input was malformed.
+TEST(WavIO, TrailingChunkClaimsMoreDataThanAvailable) {
+  std::vector<uint8_t> wav_data = {
+      'R', 'I', 'F', 'F', 44, 0, 0, 0,  // ChunkID, ChunkSize
+      'W', 'A', 'V', 'E',               // Format
+      'f', 'm', 't', ' ', 16, 0, 0, 0,  // Subchunk1ID, Subchunk1Size
+      1, 0,                              // AudioFormat: PCM
+      1, 0,                              // NumChannels
+      0x44, 0xac, 0, 0,                 // SampleRate: 44100
+      0x88, 0x58, 0x1, 0,                // BytesPerSecond
+      2, 0,                              // BytesPerSample
+      16, 0,                             // BitsPerSample
+      'd', 'a', 't', 'a', 8, 0, 0, 0,    // Subchunk2ID, Subchunk2Size
+      0, 0, 0xff, 0x7f, 0, 0, 0x00, 0x80,  // 4 valid samples
+      // Trailing chunk, declaring far more data than actually follows it.
+      'J', 'U', 'N', 'K', 0xff, 0xff, 0xff, 0x7f,  // chunk_size = INT32_MAX
+  };
+  std::string test_string(wav_data.begin(), wav_data.end());
+  std::vector<float> decoded_audio;
+  uint32_t decoded_sample_count;
+  uint16_t decoded_channel_count;
+  uint32_t decoded_sample_rate;
+  absl::Status status = DecodeLin16WaveAsFloatVector(
+      test_string, &decoded_audio, &decoded_sample_count,
+      &decoded_channel_count, &decoded_sample_rate);
+  // A chunk that declares more data than the buffer actually contains must
+  // be rejected, not silently accepted.
+  EXPECT_FALSE(status.ok());
+}
+
 // Test how chunk sizes larger than 2GB are handled, since they're stored as
 // unsigned int32s, so there are lots of ways for conversions to confuse the
 // decoding logic. The expected behavior is to fail with an error, since such
