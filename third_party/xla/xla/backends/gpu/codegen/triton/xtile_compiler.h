@@ -44,6 +44,12 @@ namespace xla::gpu {
 // Load the MLIR dialects required for Triton IR generation.
 void LoadMlirDialectsForTriton(mlir::MLIRContext& mlir_context);
 
+// Parses a Triton MLIR module from `ir` and renames the function `call_name` to
+// `kernel_name`.
+absl::StatusOr<TritonKernelSource> ParseTritonModule(
+    absl::string_view ir, absl::string_view call_name,
+    absl::string_view kernel_name, mlir::MLIRContext& mlir_context);
+
 // Generate Triton IR by running the provided generator and compile it into LLVM
 // IR.
 absl::StatusOr<TritonWrapperResult> TritonWrapper(

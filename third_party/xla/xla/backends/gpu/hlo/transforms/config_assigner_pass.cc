@@ -546,6 +546,7 @@ std::vector<autotuner::Backend> GetEnabledBackendTypes(
   }
 
   if (!EnsureTritonSupportsComputeCapability(gpu_version).ok()) {
+    disabled_autotune_backends.push_back(autotuner::Backend::TRITON);
     disabled_autotune_backends.push_back(
         autotuner::Backend::BLOCK_LEVEL_EMITTER);
   }

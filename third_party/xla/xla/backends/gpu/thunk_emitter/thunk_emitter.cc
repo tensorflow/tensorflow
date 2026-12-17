@@ -36,7 +36,6 @@ limitations under the License.
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
-#include "absl/strings/escaping.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
 #include "absl/strings/string_view.h"
@@ -66,7 +65,6 @@ limitations under the License.
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/MLIRContext.h"
 #include "mlir/IR/OwningOpRef.h"
-#include "mlir/Parser/Parser.h"
 #include "mlir/Pass/PassManager.h"
 #include "mlir/Support/LLVM.h"
 #include "mlir/Target/LLVMIR/Dialect/Builtin/BuiltinToLLVMIRTranslation.h"
@@ -179,7 +177,6 @@ limitations under the License.
 #include "xla/layout.h"
 #include "xla/layout_util.h"
 #include "xla/literal.h"
-#include "xla/mlir/utils/error_util.h"
 #include "xla/mlir_hlo/transforms/gpu_passes.h"
 #include "xla/primitive_util.h"
 #include "xla/runtime/device_id.h"
@@ -217,7 +214,6 @@ limitations under the License.
 #include "tsl/platform/path.h"
 #include "tsl/profiler/lib/scoped_annotation.h"
 #include "tsl/profiler/lib/traceme.h"
-#include "triton/Dialect/Triton/IR/Dialect.h"
 
 namespace xla::gpu {
 namespace {
@@ -277,32 +273,6 @@ void AppendGlobalConstant(llvm::Module* module, int64_t num_elements,
                                /*isExternallyInitialized=*/false);
   global_for_const->setAlignment(llvm::Align(kConstantBufferAlignBytes));
   module->insertGlobalVariable(global_for_const);
-}
-
-absl::StatusOr<TritonKernelSource> EmitTritonFrom(
-    const TritonCall& call, const std::string& kernel_name,
-    mlir::MLIRContext& mlir_context) {
-  VLOG(3) << "Generating: " << kernel_name;
-
-  mlir::OwningOpRef<mlir::ModuleOp> triton_module;
-  {
-    mlir::BaseScopedDiagnosticHandler diagnostic_handler(&mlir_context);
-    triton_module =
-        mlir::parseSourceString<mlir::ModuleOp>(call.ir, &mlir_context);
-    if (!triton_module) {
-      return absl::InvalidArgumentError(
-          absl::StrCat("Failed to parse Triton module: ",
-                       diagnostic_handler.ConsumeStatus().message(),
-                       "\ninput ir: \"", absl::CHexEscape(call.ir), "\""));
-    }
-  }
-
-  auto triton_fn = triton_module->lookupSymbol<mlir::triton::FuncOp>(call.name);
-  TF_RET_CHECK(triton_fn) << "Call name not found in the Triton module: "
-                          << call.name;
-  triton_fn.setName(kernel_name);
-
-  return TritonKernelSource(std::move(triton_module));
 }
 
 // TODO: move into a host_execute specific file.
@@ -1730,8 +1700,9 @@ Future<ThunkSequence> ThunkEmitter::EmitTritonCustomCall(
     std::string kernel_name =
         thunk_emitter_context_->GetSanitizedUniqueName(call.name);
 
-    ABSL_ASSIGN_OR_RETURN(TritonKernelSource triton_source,
-                     EmitTritonFrom(call, kernel_name, **borrowed_context));
+    ABSL_ASSIGN_OR_RETURN(
+        TritonKernelSource triton_source,
+        ParseTritonModule(call.ir, call.name, kernel_name, **borrowed_context));
 
     HloModule* hlo_module = instr->GetModule();
 

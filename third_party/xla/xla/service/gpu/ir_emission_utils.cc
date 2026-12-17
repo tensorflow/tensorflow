@@ -42,6 +42,7 @@ limitations under the License.
 #include "llvm/IR/Value.h"
 #include "llvm/IR/Verifier.h"
 #include "llvm/Support/raw_ostream.h"
+#include "xla/backends/gpu/codegen/triton/triton_build_config.h"
 #include "xla/codegen/ir_emission_utils.h"
 #include "xla/codegen/xtile/xtile_config.pb.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
@@ -121,6 +122,9 @@ bool IsRaggedDotWgrad(const RaggedDotDimensionNumbers& dnums) {
 bool IsTritonSupportedRaggedDot(
     const se::GpuComputeCapability& gpu_compute_capability,
     const HloInstruction& instr) {
+  if (!IsTritonEnabledInBuild()) {
+    return false;
+  }
   if (instr.opcode() != HloOpcode::kRaggedDot) {
     return false;
   }

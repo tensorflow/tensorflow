@@ -30,6 +30,7 @@ limitations under the License.
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
 #include "llvm/ADT/STLExtras.h"
+#include "xla/backends/gpu/codegen/triton/triton_build_config.h"
 #include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
 #include "xla/codegen/xtile/codegen/emitter_helpers.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
@@ -1103,6 +1104,10 @@ bool IsTritonUnsupportedOpcode(HloOpcode opcode) {
 
 absl::Status EnsureTritonSupportsComputeCapability(
     const se::GpuComputeCapability& gpu_compute_capability) {
+  if (!IsTritonEnabledInBuild()) {
+    return absl::FailedPreconditionError(
+        "XLA was built without Triton support.");
+  }
   auto cuda_compute_capability =
       gpu_compute_capability.cuda_compute_capability();
   auto rocm_compute_capability =
@@ -1125,6 +1130,9 @@ absl::Status EnsureTritonSupportsComputeCapability(
 
 CodegenDecision IsTritonSupportedInstruction(
     const HloInstruction& instr, const se::GpuComputeCapability& gpu_version) {
+  if (!IsTritonEnabledInBuild()) {
+    return CodegenDecision::Forbid("XLA was built without Triton support.");
+  }
   CodegenDecision decision =
       IsTritonSupportedInstructionImpl(instr, gpu_version);
   VLOG(2) << absl::StrCat("IsTritonSupportedInstruction: ", instr.ToString(),
@@ -1161,6 +1169,9 @@ CodegenDecision IsTritonSupportedInstructionForFusion(
 CodegenDecision IsTritonSupportedComputation(
     const HloComputation& computation,
     const se::GpuComputeCapability& gpu_compute_capability) {
+  if (!IsTritonEnabledInBuild()) {
+    return CodegenDecision::Forbid("XLA was built without Triton support.");
+  }
   VLOG(3) << "IsTritonSupportedComputation: " << computation.ToString();
   for (const auto* instruction : computation.instructions()) {
     // TODO(b/452478982): This check can be removed if we support Tuple ops

@@ -40,7 +40,6 @@ cc_library(
         "//xla:shape_util",
         "//xla:util",
         "//xla:xla_data_proto_cc",
-        "//xla/backends/gpu/codegen/triton:tma_utils",
         "//xla/backends/gpu/codegen/triton:triton_gemm_config",
         "//xla/backends/gpu/hlo/analysis/cost_model:gpu_performance_model_base",
         "//xla/hlo/ir:hlo",

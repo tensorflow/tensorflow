@@ -23,7 +23,9 @@ limitations under the License.
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
+#include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
+#include "xla/hlo/utils/hlo_invariants.h"
 #include "xla/literal_util.h"
 #include "xla/service/gather_scatter_utils.h"
 #include "xla/service/hlo_creation_utils.h"
@@ -118,23 +120,6 @@ absl::StatusOr<HloInstruction*> GatherSimplifier::ExpandInstruction(
     }
   }
   return MaybeTranspose(result, output_perm);
-}
-
-bool GatherSimplifier::IsSimplifiedGather(const HloGatherInstruction* gather) {
-  auto* start_indices = gather->operands()[1];
-  const auto& dims = gather->gather_dimension_numbers();
-  // A gather from a scalar (rank-0) operand is not in simplified form; it is
-  // rewritten to a broadcast of the operand by ExpandInstruction. Returning
-  // false here also avoids dereferencing an empty offset_dims below.
-  const int64_t operand_rank =
-      dims.collapsed_slice_dims().size() + dims.offset_dims().size();
-  if (operand_rank == 0) {
-    return false;
-  }
-  return start_indices->shape().dimensions().size() == 2 &&
-         dims.index_vector_dim() == 1 && dims.collapsed_slice_dims().empty() &&
-         *dims.offset_dims().begin() == 1 &&
-         *dims.offset_dims().rbegin() == dims.offset_dims().size();
 }
 
 bool GatherSimplifier::InstructionMatchesPattern(HloInstruction* inst) {

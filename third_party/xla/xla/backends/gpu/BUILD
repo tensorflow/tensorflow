@@ -89,6 +89,7 @@ cc_library(
         "//xla/backends/gpu/codegen:kernel_compiler",
         "//xla/backends/gpu/codegen/emitters:mlir_kernel_emitter",
         "//xla/backends/gpu/codegen/triton:support",
+        "//xla/backends/gpu/codegen/triton:triton_build_config",
         "//xla/backends/gpu/core:metrics",
         "//xla/backends/gpu/core/autotuner:autotuner_cache",
         "//xla/backends/gpu/executable:dense_data_intermediate",
