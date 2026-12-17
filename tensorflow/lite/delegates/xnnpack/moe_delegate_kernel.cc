@@ -1263,6 +1263,36 @@ class MoeExpertsDelegateKernel::Impl {
     return DotExpertWeightRowFp32(src_row, input_channels, input);
   }
 
+  // Copies output channels `[out_begin, out_end)` of `expert` into `dst`
+  // (`[output_channels, input_channels]`) as FP32, dequantizing according to
+  // the weight type of this node.
+  void CopyExpertWeightRowsRangeDispatch(const void* weight,
+                                         const MoeScaleView& scale,
+                                         size_t expert, size_t output_channels,
+                                         size_t out_begin, size_t out_end,
+                                         size_t input_channels,
+                                         float* dst) const {
+    const size_t num_experts = static_cast<size_t>(attr_.num_experts);
+    if (attr_.weight_type == MoeExpertsAttributes::WeightType::kInt2) {
+      CopyAndDequantizeExpertWeightRowsInt2RangeDispatch(
+          static_cast<const int8_t*>(weight), scale, num_experts, expert,
+          output_channels, out_begin, out_end, input_channels,
+          attr_.weight_zero_point, dst);
+    } else if (attr_.weight_type == MoeExpertsAttributes::WeightType::kInt4) {
+      CopyAndDequantizeExpertWeightRowsInt4RangeDispatch(
+          static_cast<const int8_t*>(weight), scale, num_experts, expert,
+          output_channels, out_begin, out_end, input_channels, dst);
+    } else if (attr_.weight_type == MoeExpertsAttributes::WeightType::kInt8) {
+      CopyAndDequantizeExpertWeightRowsInt8RangeDispatch(
+          static_cast<const int8_t*>(weight), scale, num_experts, expert,
+          output_channels, out_begin, out_end, input_channels, dst);
+    } else {
+      CopyExpertWeightRowsRange(static_cast<const float*>(weight), num_experts,
+                                expert, out_begin, out_end, input_channels,
+                                dst);
+    }
+  }
+
   void CopyGateUpExpertWeight(const void* gate_weight,
                               const MoeScaleView& gate_scale,
                               const void* ff1_weight,
@@ -1270,105 +1300,36 @@ class MoeExpertsDelegateKernel::Impl {
                               MoeScratchBuffers* scratch) {
     const size_t hidden_dim = static_cast<size_t>(attr_.hidden_dim);
     const size_t model_dim = static_cast<size_t>(attr_.model_dim);
-    const size_t num_experts = static_cast<size_t>(attr_.num_experts);
     const size_t rows = 2 * hidden_dim;
     EnsureSize(&scratch->kernel_buffer, rows * model_dim);
     float* gate_dst = scratch->kernel_buffer.data();
     float* ff1_dst = gate_dst + hidden_dim * model_dim;
 
     constexpr size_t kRowTile = 16;
-    if (attr_.weight_type == MoeExpertsAttributes::WeightType::kInt2) {
-      ParallelFor(threadpool_, hidden_dim, kRowTile,
-                  [&](size_t offset, size_t size) {
-                    const size_t out_end = offset + size;
-                    CopyAndDequantizeExpertWeightRowsInt2RangeDispatch(
-                        static_cast<const int8_t*>(gate_weight), gate_scale,
-                        num_experts, expert, hidden_dim, offset, out_end,
-                        model_dim, attr_.weight_zero_point, gate_dst);
-                    CopyAndDequantizeExpertWeightRowsInt2RangeDispatch(
-                        static_cast<const int8_t*>(ff1_weight), ff1_scale,
-                        num_experts, expert, hidden_dim, offset, out_end,
-                        model_dim, attr_.weight_zero_point, ff1_dst);
-                  });
-    } else if (attr_.weight_type == MoeExpertsAttributes::WeightType::kInt4) {
-      ParallelFor(threadpool_, hidden_dim, kRowTile,
-                  [&](size_t offset, size_t size) {
-                    const size_t out_end = offset + size;
-                    CopyAndDequantizeExpertWeightRowsInt4RangeDispatch(
-                        static_cast<const int8_t*>(gate_weight), gate_scale,
-                        num_experts, expert, hidden_dim, offset, out_end,
-                        model_dim, gate_dst);
-                    CopyAndDequantizeExpertWeightRowsInt4RangeDispatch(
-                        static_cast<const int8_t*>(ff1_weight), ff1_scale,
-                        num_experts, expert, hidden_dim, offset, out_end,
-                        model_dim, ff1_dst);
-                  });
-    } else if (attr_.weight_type == MoeExpertsAttributes::WeightType::kInt8) {
-      ParallelFor(threadpool_, hidden_dim, kRowTile,
-                  [&](size_t offset, size_t size) {
-                    const size_t out_end = offset + size;
-                    CopyAndDequantizeExpertWeightRowsInt8RangeDispatch(
-                        static_cast<const int8_t*>(gate_weight), gate_scale,
-                        num_experts, expert, hidden_dim, offset, out_end,
-                        model_dim, gate_dst);
-                    CopyAndDequantizeExpertWeightRowsInt8RangeDispatch(
-                        static_cast<const int8_t*>(ff1_weight), ff1_scale,
-                        num_experts, expert, hidden_dim, offset, out_end,
-                        model_dim, ff1_dst);
-                  });
-    } else {
-      ParallelFor(
-          threadpool_, hidden_dim, kRowTile, [&](size_t offset, size_t size) {
-            const size_t out_end = offset + size;
-            CopyExpertWeightRowsRange(static_cast<const float*>(gate_weight),
-                                      num_experts, expert, offset, out_end,
-                                      model_dim, gate_dst);
-            CopyExpertWeightRowsRange(static_cast<const float*>(ff1_weight),
-                                      num_experts, expert, offset, out_end,
-                                      model_dim, ff1_dst);
-          });
-    }
+    ParallelFor(
+        threadpool_, hidden_dim, kRowTile, [&](size_t offset, size_t size) {
+          const size_t out_end = offset + size;
+          CopyExpertWeightRowsRangeDispatch(gate_weight, gate_scale, expert,
+                                            hidden_dim, offset, out_end,
+                                            model_dim, gate_dst);
+          CopyExpertWeightRowsRangeDispatch(ff1_weight, ff1_scale, expert,
+                                            hidden_dim, offset, out_end,
+                                            model_dim, ff1_dst);
+        });
   }
 
   void CopyExpertWeight(const void* weight, const MoeScaleView& scale,
                         size_t expert, size_t output_channels,
                         size_t input_channels, MoeScratchBuffers* scratch) {
-    const size_t num_experts = static_cast<size_t>(attr_.num_experts);
     EnsureSize(&scratch->kernel_buffer, output_channels * input_channels);
     float* dst = scratch->kernel_buffer.data();
     constexpr size_t kRowTile = 16;
-    if (attr_.weight_type == MoeExpertsAttributes::WeightType::kInt2) {
-      ParallelFor(threadpool_, output_channels, kRowTile,
-                  [&](size_t offset, size_t size) {
-                    CopyAndDequantizeExpertWeightRowsInt2RangeDispatch(
-                        static_cast<const int8_t*>(weight), scale, num_experts,
-                        expert, output_channels, offset, offset + size,
-                        input_channels, attr_.weight_zero_point, dst);
-                  });
-    } else if (attr_.weight_type == MoeExpertsAttributes::WeightType::kInt4) {
-      ParallelFor(threadpool_, output_channels, kRowTile,
-                  [&](size_t offset, size_t size) {
-                    CopyAndDequantizeExpertWeightRowsInt4RangeDispatch(
-                        static_cast<const int8_t*>(weight), scale, num_experts,
-                        expert, output_channels, offset, offset + size,
-                        input_channels, dst);
-                  });
-    } else if (attr_.weight_type == MoeExpertsAttributes::WeightType::kInt8) {
-      ParallelFor(threadpool_, output_channels, kRowTile,
-                  [&](size_t offset, size_t size) {
-                    CopyAndDequantizeExpertWeightRowsInt8RangeDispatch(
-                        static_cast<const int8_t*>(weight), scale, num_experts,
-                        expert, output_channels, offset, offset + size,
-                        input_channels, dst);
-                  });
-    } else {
-      ParallelFor(threadpool_, output_channels, kRowTile,
-                  [&](size_t offset, size_t size) {
-                    CopyExpertWeightRowsRange(
-                        static_cast<const float*>(weight), num_experts, expert,
-                        offset, offset + size, input_channels, dst);
-                  });
-    }
+    ParallelFor(threadpool_, output_channels, kRowTile,
+                [&](size_t offset, size_t size) {
+                  CopyExpertWeightRowsRangeDispatch(
+                      weight, scale, expert, output_channels, offset,
+                      offset + size, input_channels, dst);
+                });
   }
 
   bool RunDynamicFullyConnected(TfLiteContext* context, xnn_operator_t op,
