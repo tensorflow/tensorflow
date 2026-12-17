@@ -1016,6 +1016,18 @@ class SpmdPartitioningVisitor : public DfsHloVisitorWithDefault {
       std::vector<int64_t> piece_dus_starts, HloInstruction* current_input,
       const Shape* region_shape = nullptr);
 
+  // Builds `piece_update_tensor`, written at `piece_dus_starts` into a target
+  // of `target_shape` partitioned like `hlo`, on the shards that it is written
+  // to. This applies to an update that is narrow: along at least one
+  // partitioned dimension it lies within one shard of the target. Only what
+  // the update reads from other shards is then moved, with collective-permutes.
+  // Returns the update padded to the shard shape of the target, or nullptr if
+  // the update is not narrow or is not computed from ops that this handles.
+  absl::StatusOr<HloInstruction*> TryLocalizeNarrowBoundaryUpdate(
+      const HloInstruction* hlo, const HloInstruction* piece_update_tensor,
+      const std::vector<int64_t>& piece_dus_starts, const Shape& target_shape,
+      HloInstruction* zero_elem_op);
+
   absl::StatusOr<HloInstruction*> ProcessUpdatePieceExtractOperand(
       HloInstruction* hlo, const HloInstruction* input_tensor,
       const HloInstruction* piece_update_tensor,
