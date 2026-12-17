@@ -1458,6 +1458,10 @@ class CommonPjRtBufferImpl : public CommonPjRtBuffer {
   absl::StatusOr<std::unique_ptr<PjRtBuffer>> DonateWithControlDependency(
       Future<> dependency) override;
 
+  absl::StatusOr<std::unique_ptr<PjRtBuffer>> DonateToExternalWrite(
+      absl::FunctionRef<Future<>(PjRtRawBufferRef raw, Future<> writable)> cb)
+      override;
+
   Future<> GetReadyFuture() override;
 
   // The implementation of logical_on_device_shape may involve a blocking

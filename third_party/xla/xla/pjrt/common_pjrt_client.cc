@@ -6923,6 +6923,104 @@ CommonPjRtBufferImpl::DonateWithControlDependency(Future<> dependency) {
       on_device_shape_, std::move(*tracked_buffer), memory_space());
 }
 
+absl::StatusOr<std::unique_ptr<PjRtBuffer>>
+CommonPjRtBufferImpl::DonateToExternalWrite(
+    absl::FunctionRef<Future<>(PjRtRawBufferRef raw, Future<> writable)> cb) {
+  if (!on_device_shape().IsArray()) {
+    return InvalidArgument(
+        "DonateToExternalWrite only supports array buffers: %s",
+        on_device_shape().ToString());
+  }
+  if (client()->RequiresRuntimeShapeMetadata(on_device_shape(),
+                                             memory_space())) {
+    return InvalidArgument(
+        "Dynamic shapes with runtime metadata are not supported in "
+        "DonateToExternalWrite: %s",
+        on_device_shape().ToString());
+  }
+  ScopedHold hold = GetBufferWithHold(ScopedHold::kDonation);
+  if (!hold.ok()) {
+    return InvalidArgument(
+        "DonateToExternalWrite cannot donate this buffer: %s",
+        hold.status().ToString());
+  }
+  PjRtRawBufferRef raw_buffer = hold.buffer()->raw_buffer();
+  if (!raw_buffer) {
+    return InvalidArgument(
+        "DonateToExternalWrite called on a buffer without a raw buffer");
+  }
+  if (!raw_buffer->is_mutable()) {
+    return InvalidArgument(
+        "DonateToExternalWrite called on an immutable buffer");
+  }
+
+  CommonPjRtClient* buf_client = client();
+  PjRtDeviceEventPromiseRef definition_event_promise;
+  PjRtDeviceEventRef definition_event;
+  ABSL_ASSIGN_OR_RETURN(std::tie(definition_event_promise, definition_event),
+                   buf_client->CreateLinkedEventPromise(
+                       memory_space(), "DonateToExternalWrite"));
+  // The write may start once this buffer is defined and all of its readers are
+  // done. Taking these events under the donation hold makes sure no new reader
+  // is added afterwards. Errors on usage events are ignored so a failed reader
+  // does not poison `writable` or the new buffer.
+  PjRtDeviceEventRefVector def_events;
+  absl::InlinedVector<PjRtDeviceEventRef, 2> new_definition_events;
+  for (const auto& ev : hold.buffer()->definition_events()) {
+    if (ev) {
+      def_events.push_back(ev);
+      new_definition_events.push_back(ev);
+    }
+  }
+  PjRtDeviceEventRefVector usage_events;
+  for (const auto& ev : hold.buffer()->usage_events()) {
+    if (ev) {
+      usage_events.push_back(ev);
+    }
+  }
+  PjRtDeviceEventRefVector all_events =
+      hold.buffer()->GetAsyncValueDefinitionAndUsageDeviceEvents();
+  if (buf_client->event_tracking_enabled()) {
+    buf_client->AddEventDependencies(
+        memory_space(), definition_event_promise.event(), all_events);
+  }
+  new_definition_events.push_back(definition_event);
+  ABSL_ASSIGN_OR_RETURN(
+      std::unique_ptr<PjRtBuffer> new_buffer,
+      buf_client->DefineBuffer(on_device_shape_, memory_space(), raw_buffer,
+                               std::move(new_definition_events)));
+  hold.ConfirmDonation();
+
+  auto [writable_promise, writable] = MakePromise<>();
+  RunWhenReady(all_events,
+               [def_events = std::move(def_events),
+                writable_promise = std::move(writable_promise)]() mutable {
+                 writable_promise.Set(GetErrors(def_events));
+               });
+
+  Future<> write_done = cb(raw_buffer, std::move(writable));
+  // Keep the memory alive and delay the new buffer's readiness until both the
+  // external write and all earlier readers have finished, even if the new
+  // buffer is deleted first.
+  write_done.OnReady(
+      [raw_buffer = std::move(raw_buffer),
+       usage_events = std::move(usage_events),
+       definition_event_promise =
+           std::move(definition_event_promise)](absl::Status status) mutable {
+        RunWhenReady(usage_events, [raw_buffer = std::move(raw_buffer),
+                                    definition_event_promise =
+                                        std::move(definition_event_promise),
+                                    status = std::move(status)]() mutable {
+          if (!status.ok()) {
+            definition_event_promise.SetError(std::move(status));
+            return;
+          }
+          definition_event_promise.SetReady();
+        });
+      });
+  return new_buffer;
+}
+
 Future<> CommonPjRtBufferImpl::GetReadyFuture() {
   absl::MutexLock lock(mu_);
   if (!device_buffer()) {

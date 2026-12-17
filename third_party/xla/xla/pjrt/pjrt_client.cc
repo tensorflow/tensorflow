@@ -272,6 +272,12 @@ PjRtBuffer::AcquireRawBufferUsage() {
       "PjRtBuffer::AcquireRawBufferUsage is not implemented");
 }
 
+absl::StatusOr<std::unique_ptr<PjRtBuffer>> PjRtBuffer::DonateToExternalWrite(
+    absl::FunctionRef<Future<>(PjRtRawBufferRef raw, Future<> writable)> cb) {
+  return absl::UnimplementedError(
+      "PjRtBuffer::DonateToExternalWrite is not implemented");
+}
+
 absl::StatusOr<std::unique_ptr<PjRtBuffer>>
 PjRtClient::CreateBufferFromExternalWrite(
     const Shape& shape, PjRtMemorySpace* memory_space,
