@@ -725,6 +725,7 @@ build:pjrt_aarch64 --cpu=aarch64
 build:pjrt_aarch64 --platform_mappings=tools/toolchains/cross_compile/config/platform_mappings
 
 build:pjrt_cuda12 --config=cuda_nvcc
+build:pjrt_cuda12 --//xla/backends/gpu/codegen/triton:enable_triton=false
 build:pjrt_cuda12 --repo_env=HERMETIC_CUDA_VERSION="12.9.1"
 build:pjrt_cuda12 --repo_env=HERMETIC_CUDNN_VERSION="9.8.0"
 build:pjrt_cuda12 --repo_env=HERMETIC_NVSHMEM_VERSION="3.2.5"
