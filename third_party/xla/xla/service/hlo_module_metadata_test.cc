@@ -138,5 +138,22 @@ TEST(HloModuleMetadata, CopiesRunningPrepartitioningPasses) {
                                    StrEq("finished pass"))));
 }
 
+TEST(HloModuleMetadata, CopyAssignmentClearsPreviousRunningPasses) {
+  HloModuleMetadata dst(tsl::Env::Default());
+  dst.RecordPassStart();
+  EXPECT_IS_OK(dst.set_current_pass_name("stale dst pass"));
+
+  HloModuleMetadata src(tsl::Env::Default());
+  src.RecordPassStart();
+  EXPECT_IS_OK(src.set_current_pass_name("src pass"));
+
+  dst = src;
+  EXPECT_IS_OK(dst.RecordPassEnd());
+  EXPECT_EQ(dst.RecordPassEnd().code(), tsl::error::NOT_FOUND);
+  EXPECT_THAT(
+      dst.proto().pass_metadata(),
+      ElementsAre(Property(&HloPassMetadata::pass_name, StrEq("src pass"))));
+}
+
 }  // namespace
 }  // namespace xla

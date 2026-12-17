@@ -192,6 +192,7 @@ class HloModuleMetadata {
 
  private:
   void CopyFrom(const HloModuleMetadata& other) {
+    running_passes_.clear();
     module_metadata_ = other.module_metadata_;
     env_ = other.env_;
     next_pass_id_ = other.next_pass_id_;
