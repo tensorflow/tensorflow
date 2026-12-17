@@ -17,9 +17,13 @@ limitations under the License.
 
 #include <stdbool.h>
 
+#include <functional>
+#include <utility>
+
 #include "absl/container/flat_hash_set.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
+#include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/pass/hlo_pass_interface.h"
 #include "xla/status_macros.h"
@@ -45,6 +49,10 @@ struct SpaceToBatchController {
   // batch, so that downstream passes can lower the 2D convolution using a
   // spatial-minor layout instead.
   int64_t disable_backprop_filter_propagation_max_batch_size = 0;
+  // Optional predicate to leave selected convolutions untouched by both
+  // initial conversion and downstream propagation. Always called with a non
+  // null original `HloOpcode::kConvolution` instruction at most once per visit.
+  std::function<bool(const HloInstruction*)> should_skip_conv = nullptr;
 };
 
 // Represents the different dimension mappings. Can be extended as needed.
@@ -58,7 +66,8 @@ enum class SpaceToBatchDimMap : uint8_t {
 // batch.
 class SpaceToBatchConverter : public HloModulePass {
  public:
-  explicit SpaceToBatchConverter(SpaceToBatchController ctrl) : ctrl_(ctrl) {}
+  explicit SpaceToBatchConverter(SpaceToBatchController ctrl)
+      : ctrl_(std::move(ctrl)) {}
 
   absl::string_view name() const override { return "space-to-batch-converter"; }
 

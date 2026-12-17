@@ -243,7 +243,7 @@ class ConvolutionVisitor {
 
   ~ConvolutionVisitor() = default;
 
-  explicit ConvolutionVisitor(SpaceToBatchController ctrl,
+  explicit ConvolutionVisitor(const SpaceToBatchController& ctrl,
                               HloComputation* computation);
 
   int64_t GetFirstChosenSpatialDim(HloInstruction* convolution) {
@@ -329,22 +329,47 @@ class ConvolutionVisitor {
   // Penalty on size for base dilated convs
   static constexpr int64_t kMultiplierOnSpaceForBaseDilation = 3;
 
+  // Memoizes `ctrl_.should_skip_conv` per original convolution so
+  // `CanPropagate` and `Propagate` always observe the same decision without
+  // redundant calls, ignoring newly synthesized convolutions created during the
+  // visit.
+  bool ShouldSkipConv(const HloInstruction* conv) {
+    if (!ctrl_.should_skip_conv || !original_convs_.contains(conv)) {
+      return false;
+    }
+    auto [it, inserted] = skip_conv_cache_.emplace(conv, false);
+    if (inserted) {
+      it->second = ctrl_.should_skip_conv(conv);
+    }
+    return it->second;
+  }
+
   // Cache for <instruction, depth, seen_reshape> ==> unpropagatability
   // decision.
   absl::flat_hash_map<std::tuple<HloInstruction*, int64_t, bool>, bool>
       unpropagatability_cache_;
 
+  // Original `kConvolution` instructions present when the visitor was created,
+  // populated only when `ctrl_.should_skip_conv` is set.
+  absl::flat_hash_set<const HloInstruction*> original_convs_;
+
+  // Cache for `ctrl_.should_skip_conv` decisions keyed by original convolution.
+  absl::flat_hash_map<const HloInstruction*, bool> skip_conv_cache_;
+
   // Controller for various knobs.
-  SpaceToBatchController ctrl_;
+  const SpaceToBatchController& ctrl_;
 };
 
-ConvolutionVisitor::ConvolutionVisitor(SpaceToBatchController ctrl,
-                                       HloComputation* computation) {
-  ctrl_ = ctrl;
+ConvolutionVisitor::ConvolutionVisitor(const SpaceToBatchController& ctrl,
+                                       HloComputation* computation)
+    : ctrl_(ctrl) {
   computation_ = computation;
   for (HloInstruction* inst : computation->MakeInstructionPostOrder()) {
     if (inst->opcode() != HloOpcode::kConvolution) {
       continue;
+    }
+    if (ctrl_.should_skip_conv) {
+      original_convs_.insert(inst);
     }
 
     auto convolution = inst;
@@ -484,6 +509,10 @@ bool ConvolutionVisitor::IsConvSuitableForSpaceToBatch(
         kMultiplierOnSpaceForBaseDilation * ctrl_.number_of_splits) {
       return false;
     }
+  }
+
+  if (ShouldSkipConv(convolution)) {
+    return false;
   }
 
   VLOG(1) << "Legal space-to-batch convolution " << convolution->ToString();
@@ -1204,6 +1233,9 @@ bool ConvolutionVisitor::CanPropagate(HloInstruction* consumer,
   }
 
   if (consumer->opcode() == HloOpcode::kConvolution) {
+    if (ShouldSkipConv(consumer)) {
+      return false;
+    }
     if (!ConsumeFuel("space-to-batch-converter", [&] {
           return "Skipping space-to-batch propagation because fuel over\n";
         })) {
@@ -2125,6 +2157,7 @@ absl::StatusOr<bool> ConvolutionVisitor::Propagate(HloInstruction* consumer,
   }
 
   if (consumer->opcode() == HloOpcode::kConvolution) {
+    DCHECK(!ShouldSkipConv(consumer));
     if (IsConvSuitableForSpaceToBatch(consumer)) {
       CHECK_OK(PropagateOnConv(consumer));
       return true;
@@ -3968,7 +4001,8 @@ bool ConvolutionVisitor::DoesConvolutionFeedUnpropagatableOp(
   }
 
   for (auto user : instr->users()) {
-    if (IsOpcodeNonPropagatable(user)) {
+    if (IsOpcodeNonPropagatable(user) ||
+        (user->opcode() == HloOpcode::kConvolution && ShouldSkipConv(user))) {
       unpropagatability_cache_[key] = true;
       return true;
     }

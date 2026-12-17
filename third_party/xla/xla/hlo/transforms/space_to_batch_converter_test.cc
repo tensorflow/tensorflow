@@ -18,8 +18,10 @@ limitations under the License.
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <vector>
 
 #include <gmock/gmock.h>
+#include "absl/algorithm/container.h"
 #include "absl/status/status_matchers.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
@@ -33,6 +35,7 @@ namespace xla {
 namespace {
 
 using ::absl_testing::IsOkAndHolds;
+using ::testing::Not;
 using SpaceToBatchConverterTest = HloHardwareIndependentTestBase;
 namespace op = testing::opcode_matchers;
 
@@ -1070,5 +1073,170 @@ ENTRY computation {
   ASSERT_THAT(int_root, op::Reshape(op::Convolution()));
   EXPECT_EQ(int_root->operand(0)->shape().dimensions().size(), 5);
 }
+
+TEST_F(SpaceToBatchConverterTest,
+       ShouldSkipConvReturnsFalseAndMemoizesWhenAllConvsSkipped) {
+  const std::string hlo_string = R"hlo(
+HloModule module
+ENTRY computation {
+  %p0 = bf16[1,258,258,32] parameter(0)
+  %p1 = bf16[3,3,32,32] parameter(1)
+  ROOT %conv = bf16[1,256,256,32] convolution(%p0, %p1), window={size=3x3},
+    dim_labels=b01f_01io->b01f
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(hlo_string));
+
+  int calls = 0;
+  SpaceToBatchController ctrl{
+      /*enable_propagations_on_base_dilations=*/true,
+      /*enable_propagations_on_window_dilations=*/true,
+      /*enable_propagations_on_trivial_window_dilations=*/true,
+      /*disable_starting_on_small_chains=*/false,
+      /*limit_on_batch_size=*/8};
+  ctrl.should_skip_conv = [&calls](const HloInstruction*) {
+    ++calls;
+    return true;
+  };
+  EXPECT_THAT(SpaceToBatchConverter(ctrl).Run(module.get()),
+              IsOkAndHolds(false));
+  EXPECT_EQ(calls, 1);
+}
+
+TEST_F(SpaceToBatchConverterTest,
+       ShouldSkipConvStopsForwardConsumerPropagation) {
+  const std::string hlo_string = R"hlo(
+HloModule module
+ENTRY computation {
+  %p0 = bf16[1,258,258,32] parameter(0)
+  %p1 = bf16[3,3,32,32] parameter(1)
+  %start = bf16[1,256,256,32] convolution(%p0, %p1), window={size=3x3},
+    dim_labels=b01f_01io->b01f
+  %p2 = bf16[3,3,32,32] parameter(2)
+  ROOT %consumer = bf16[1,254,254,32] convolution(%start, %p2),
+    window={size=3x3}, dim_labels=b01f_01io->b01f
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(hlo_string));
+  int calls = 0;
+  SpaceToBatchController ctrl{true, true, true, false, 8};
+  ctrl.should_skip_conv = [&calls](const HloInstruction* conv) {
+    if (conv->name() == "consumer") {
+      ++calls;
+      return true;
+    }
+    return false;
+  };
+  EXPECT_THAT(SpaceToBatchConverter(ctrl).Run(module.get()),
+              IsOkAndHolds(true));
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  ASSERT_THAT(root, op::Convolution(op::Transpose(), op::Parameter(2)));
+  EXPECT_EQ(root->shape().dimensions().size(), 4);
+  EXPECT_EQ(calls, 1);
+}
+
+TEST_F(SpaceToBatchConverterTest,
+       ShouldSkipConvStopsBackpropFilterPropagationOnLhs) {
+  const std::string hlo_string = R"hlo(
+HloModule module
+ENTRY computation {
+  %p0 = bf16[1,258,258,32] parameter(0)
+  %p1 = bf16[3,3,32,32] parameter(1)
+  %start = bf16[1,256,256,32] convolution(%p0, %p1), window={size=3x3},
+    dim_labels=b01f_01io->b01f
+  %p2 = bf16[1,254,254,32] parameter(2)
+  ROOT %backprop_filter = bf16[3,3,32,32] convolution(%start, %p2),
+    window={size=254x254}, dim_labels=f01b_i01o->01bf
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(hlo_string));
+  SpaceToBatchController ctrl{true, true, true, false, 8};
+  ctrl.should_skip_conv = [](const HloInstruction* conv) {
+    return conv->name() == "backprop_filter";
+  };
+  EXPECT_THAT(SpaceToBatchConverter(ctrl).Run(module.get()),
+              IsOkAndHolds(true));
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  ASSERT_THAT(root, op::Convolution(op::Transpose(), op::Parameter(2)));
+  EXPECT_EQ(root->shape().dimensions().size(), 4);
+}
+
+TEST_F(SpaceToBatchConverterTest,
+       ShouldSkipConvAllowsDownstreamConvAfterSkippedProducer) {
+  const std::string hlo_string = R"hlo(
+HloModule module
+ENTRY computation {
+  %p0 = bf16[1,258,258,32] parameter(0)
+  %p1 = bf16[3,3,32,32] parameter(1)
+  %skip_producer = bf16[1,256,256,32] convolution(%p0, %p1), window={size=3x3},
+    dim_labels=b01f_01io->b01f
+  %p2 = bf16[3,3,32,32] parameter(2)
+  ROOT %next = bf16[1,254,254,32] convolution(%skip_producer, %p2),
+    window={size=3x3}, dim_labels=b01f_01io->b01f
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(hlo_string));
+  SpaceToBatchController ctrl{true, true, true, false, 8};
+  ctrl.should_skip_conv = [](const HloInstruction* conv) {
+    return conv->name() == "skip_producer";
+  };
+  EXPECT_THAT(SpaceToBatchConverter(ctrl).Run(module.get()),
+              IsOkAndHolds(true));
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  EXPECT_THAT(root, Not(op::Convolution()));
+  const HloInstruction* producer =
+      module->entry_computation()->GetInstructionWithName("skip_producer");
+  ASSERT_NE(producer, nullptr);
+  EXPECT_THAT(producer, op::Convolution(op::Parameter(0), op::Parameter(1)));
+  EXPECT_EQ(producer->shape().dimensions().size(), 4);
+}
+
+TEST_F(SpaceToBatchConverterTest,
+       ShouldSkipConvIgnoresSynthesizedConvolutions) {
+  // `%conv1` (LHS of `%conv2`) is visited before `%conv0` (RHS of `%conv2`).
+  // Propagating `%conv1` into `%conv2` attaches a newly synthesized convolution
+  // to `%conv0->users()` before `Run()` calls
+  // `DoesConvolutionFeedUnpropagatableOp(%conv0)`. The predicate must only ever
+  // observe convolutions present in the original computation.
+  const std::string hlo_string = R"hlo(
+HloModule module
+ENTRY computation {
+  %p0 = bf16[1,258,258,32] parameter(0)
+  %p1 = bf16[3,3,32,32] parameter(1)
+  %conv1 = bf16[1,256,256,32] convolution(%p0, %p1), window={size=3x3},
+    dim_labels=b01f_01io->b01f
+  %p2 = bf16[1,256,256,32] parameter(2)
+  %conv0 = bf16[1,254,254,32] convolution(%p2, %p1), window={size=3x3},
+    dim_labels=b01f_01io->b01f
+  ROOT %conv2 = bf16[3,3,32,32] convolution(%conv1, %conv0),
+    window={size=254x254}, dim_labels=f01b_i01o->01bf
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(hlo_string));
+  std::vector<const HloInstruction*> original_convs;
+  for (const HloInstruction* inst :
+       module->entry_computation()->instructions()) {
+    if (inst->opcode() == HloOpcode::kConvolution) {
+      original_convs.push_back(inst);
+    }
+  }
+  bool saw_synthesized = false;
+  SpaceToBatchController ctrl{true, true, true, true, 8};
+  ctrl.should_skip_conv = [&](const HloInstruction* conv) {
+    if (!absl::c_linear_search(original_convs, conv)) {
+      saw_synthesized = true;
+    }
+    return false;
+  };
+  EXPECT_THAT(SpaceToBatchConverter(ctrl).Run(module.get()),
+              IsOkAndHolds(true));
+  EXPECT_FALSE(saw_synthesized);
+}
+
 }  // namespace
 }  // namespace xla
